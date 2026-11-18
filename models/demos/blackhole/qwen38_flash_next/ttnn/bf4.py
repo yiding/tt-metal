@@ -2795,6 +2795,286 @@ class Qwen38BF4GroupResidentSet:
                 ttnn.deallocate(tensor)
 
 
+# ---------------------------------------------------------------- double-buffered streaming (layer-major prefill)
+
+# Slot sets of the prefill streamer: layer k of the offloaded sequence uploads into set k % 2 while the layer before
+# it computes on the other.
+PREFILL_STREAM_SLOT_SETS = 2
+
+
+def prefill_stream_bytes_per_device(tp_size: int, *, ring_size: int = 8) -> int:
+    """DRAM per device of the prefill streamer's two slot sets: ``2 * 4/TP`` groups (TP2 1.416 GB, TP1 2.831 GB)."""
+
+    shapes = bf4_pack.group_shard_shapes(ring_size=ring_size)
+    group = sum(_packed_payload_bytes(shape) for shape in shapes.values())
+    return PREFILL_STREAM_SLOT_SETS * group_slots_per_device(tp_size) * group
+
+
+@dataclass
+class Qwen38BF4StreamUpload:
+    """One offloaded layer's upload in a prefill: the slot set it went into, its bytes per device and the host
+    wall time the blocking writes took (the wait for the slot's previous layer included)."""
+
+    namespace: str
+    layer_index: int
+    slot_set: int
+    bytes_per_device: int
+    host_ms: float
+
+
+class Qwen38BF4PrefillStreamer:
+    """The routed experts of a layer-major prefill: resident layers from ``resident`` (any owner with
+    ``resident_layers`` and a ``layer(index, namespace=)`` context, e.g. :class:`Qwen38BF4GroupResidentSet`), every
+    other layer streamed into one of two caller-sized group slot sets, uploaded on ``upload_cq`` while the compute
+    command queue (0) runs the layers before it.
+
+    Contract (``ttnn/streamed_prefill.py`` drives it; a layer's ``forward_chunk_generic`` enters :meth:`layer`):
+
+    - :meth:`begin` once per prompt (or per layer-major group of passes);
+    - ``layer(i)`` yields the layer's slots: a resident layer delegates to ``resident``; on the first entry of an
+      offloaded layer in the group it uploads the layer into slot set ``k % 2`` (``k`` its rank among the offloaded
+      layers): ``cq1 waits for the set's previous layer to finish on cq0``, the blocking > 32 MB writes,
+      ``record_event(cq1)``, ``cq0 waits for it``.  The host blocks in the writes while cq0 runs everything already
+      enqueued (the previous layer's passes and this layer's first attention), so the upload of layer k overlaps
+      the compute of layer k - 1;
+    - :meth:`layer_done` after the layer's last pass is enqueued: ``record_event(cq0)`` frees its slot set for the
+      layer two ahead.
+
+    Each offloaded layer is uploaded at most once per :meth:`begin`.  Outside a group (no :meth:`begin`, or after
+    :meth:`end`) ``layer(i)`` of an offloaded layer uploads it synchronously on cq0 into the set it does not hold last
+    (unless a set still holds it): a plain correctness streamer for the pass-major reference and the slab admission
+    probe.  The slot sets are allocated here (two times ``allocate_group_slots``: 1.416 GB per device at TP2, 2.831 GB
+    at TP1) and released by :meth:`close`.  Keep the ``cache`` alive across prompts: its mmapped host tensors stay
+    pinned (``TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES`` must cover the offloaded layers' bytes, or the LRU re-pins
+    every layer at the first-upload rate).
+    """
+
+    def __init__(
+        self,
+        cache: Qwen38BF4GroupCache,
+        mesh_device,
+        mesh_contract: Qwen38MeshContract,
+        *,
+        resident=None,
+        upload_cq: int = 1,
+    ) -> None:
+        if upload_cq not in (0, 1):
+            raise ValueError(f"upload_cq must be 0 or 1, got {upload_cq!r}")
+        self.cache = cache
+        self.mesh_device = mesh_device
+        self.mesh_contract = mesh_contract
+        self.resident = resident
+        self.upload_cq = upload_cq
+        self._sets: list[tuple[tuple[Any, ...], tuple[Any, ...]]] = []
+        try:
+            for _ in range(PREFILL_STREAM_SLOT_SETS):
+                self._sets.append(allocate_group_slots(mesh_device, mesh_contract))
+        except BaseException:
+            self._release_sets()
+            raise
+        self._order: dict[tuple[str, int], int] = {}  # offloaded key -> rank in this group
+        self._set_of: dict[tuple[str, int], int] = {}  # uploaded key -> slot set
+        self._done_events: list[Any | None] = [None] * PREFILL_STREAM_SLOT_SETS
+        self._holder: list[tuple[str, int] | None] = [None] * PREFILL_STREAM_SLOT_SETS
+        self._active: tuple[str, int] | None = None
+        self._first_set = 0
+        self._last_set: int | None = None
+        self._grouped = False
+        self.uploads: list[Qwen38BF4StreamUpload] = []
+        # One offloaded layer's upload per device: its 4 / TP groups.
+        self.layer_bytes_per_device = (
+            prefill_stream_bytes_per_device(int(mesh_device.shape[1]), ring_size=live_ring_size(mesh_device))
+            // PREFILL_STREAM_SLOT_SETS
+        )
+        self.closed = False
+
+    # ------------------------------------------------------------------ residency
+
+    def resident_keys(self) -> frozenset[tuple[str, int]]:
+        if self.resident is None:
+            return frozenset()
+        return frozenset(tuple(key) for key in self.resident.resident_layers)
+
+    def is_resident(self, layer_index: int, namespace: str = "backbone") -> bool:
+        return (namespace, layer_index) in self.resident_keys()
+
+    @property
+    def slot_sets(self) -> tuple[tuple[tuple[Any, ...], tuple[Any, ...]], ...]:
+        return tuple(self._sets)
+
+    # ------------------------------------------------------------------ the driver's calls
+
+    def begin(self, keys) -> tuple[tuple[str, int], ...]:
+        """Start a group over the MoE layers ``keys`` (in compute order): returns the offloaded ones, which are
+        uploaded once each in this order.  A slot set still held by the previous group stays fenced by its event."""
+
+        self._require_open("begin")
+        if self._active is not None:
+            raise RuntimeError(f"prefill streamer layer {self._active} is still active")
+        resident = self.resident_keys()
+        offloaded = tuple((ns, index) for ns, index in keys if (ns, index) not in resident)
+        if len(set(offloaded)) != len(offloaded):
+            raise ValueError(f"a layer appears twice in the streamed group {offloaded}")
+        for namespace, index in offloaded:
+            validate_bf4_layer_request(namespace, index)
+        # The first offloaded layer of this group takes the set the previous group's last upload did not use, so
+        # that layer's slots are overwritten last (each set's event fences its reuse either way).
+        if self.upload_cq != 0:
+            # A set filled outside a group (cq0 uploads, read by cq0 work) is fenced from cq1 by an event now.
+            for slot_set, holder in enumerate(self._holder):
+                if holder is not None and self._done_events[slot_set] is None:
+                    self._done_events[slot_set] = ttnn.record_event(self.mesh_device, cq_id=0)
+        self._order = {key: rank for rank, key in enumerate(offloaded)}
+        self._first_set = 0 if self._last_set is None else (self._last_set + 1) % PREFILL_STREAM_SLOT_SETS
+        self._set_of = {}
+        self.uploads = []
+        self._grouped = True
+        return offloaded
+
+    def _upload(self, key: tuple[str, int], *, slot_set: int | None = None, cq_id: int | None = None) -> int:
+        if slot_set is None:
+            slot_set = (self._first_set + self._order[key]) % PREFILL_STREAM_SLOT_SETS
+        cq_id = self.upload_cq if cq_id is None else cq_id
+        started = time.perf_counter_ns()
+        done = self._done_events[slot_set]
+        if done is not None:
+            # The set's previous layer must be finished on the compute queue before its slots are overwritten.
+            ttnn.wait_for_event(cq_id, done)
+        self._holder[slot_set] = None
+        upload_layer_into_slots(self.cache, key[0], key[1], self._sets[slot_set], cq_id=cq_id)
+        if cq_id != 0:
+            uploaded = ttnn.record_event(self.mesh_device, cq_id=cq_id)
+            ttnn.wait_for_event(0, uploaded)
+        self._done_events[slot_set] = None
+        self._holder[slot_set] = key
+        self._set_of[key] = slot_set
+        self._last_set = slot_set
+        self.uploads.append(
+            Qwen38BF4StreamUpload(
+                key[0],
+                key[1],
+                slot_set,
+                self.layer_bytes_per_device,
+                (time.perf_counter_ns() - started) / 1e6,
+            )
+        )
+        return slot_set
+
+    def stage(self, layer_index: int, *, namespace: str = "backbone") -> None:
+        """Upload an offloaded layer of the current group now (profiling: the upload timed on its own); a no-op for a
+        resident layer or one already uploaded."""
+
+        key = (namespace, layer_index)
+        if key in self.resident_keys() or key in self._set_of:
+            return
+        if not self._grouped or key not in self._order:
+            raise RuntimeError(f"prefill streamer: layer {key} is offloaded but not in the current group")
+        self._upload(key)
+
+    @contextmanager
+    def layer(self, layer_index: int, *, namespace: str = "backbone"):
+        """The decoder layer's seam: ``with streamer.layer(i) as packed: moe.forward(h, *packed)``."""
+
+        validate_bf4_layer_request(namespace, layer_index)
+        self._require_open("layer")
+        if self._active is not None:
+            raise RuntimeError(f"prefill streamer already has active layer {self._active}")
+        key = (namespace, layer_index)
+        if key in self.resident_keys():
+            with self.resident.layer(layer_index, namespace=namespace) as packed:
+                self._active = key
+                try:
+                    yield packed
+                finally:
+                    self._active = None
+            return
+        if not self._grouped:
+            # Synchronous form: the set holding the layer, else an upload on cq0 into the set not uploaded last.
+            if key in self._holder:
+                slot_set = self._holder.index(key)
+            else:
+                slot_set = 0 if self._last_set is None else (self._last_set + 1) % PREFILL_STREAM_SLOT_SETS
+                self._set_of.pop(self._holder[slot_set], None)
+                slot_set = self._upload(key, slot_set=slot_set, cq_id=0)
+        elif key not in self._order:
+            raise RuntimeError(f"prefill streamer: layer {key} is offloaded but not in the current group")
+        else:
+            slot_set = self._set_of.get(key)
+            if slot_set is None:
+                slot_set = self._upload(key)
+            elif self._holder[slot_set] != key:
+                raise RuntimeError(f"prefill streamer: layer {key}'s slots were reused by {self._holder[slot_set]}")
+        self._active = key
+        try:
+            yield self._sets[slot_set]
+        finally:
+            self._active = None
+
+    def layer_done(self, layer_index: int, *, namespace: str = "backbone") -> None:
+        """After the layer's last pass is enqueued on cq0: its slot set may take the layer two ahead."""
+
+        key = (namespace, layer_index)
+        slot_set = self._set_of.get(key)
+        if slot_set is None:
+            return  # resident, or offloaded and never entered (no pass reached its MoE)
+        if self.upload_cq == 0:
+            self._done_events[slot_set] = None  # one queue: program order fences the next write
+        else:
+            self._done_events[slot_set] = ttnn.record_event(self.mesh_device, cq_id=0)
+
+    def prefetch(self, after_layer: int, *, namespace: str = "backbone") -> tuple[str, int] | None:
+        """After layer ``after_layer``'s passes are enqueued: upload the next offloaded layer of the group now if its
+        slot set is free (never used, or its holder's passes were enqueued *before* ``after_layer``, so cq0 has
+        ``after_layer``'s work queued behind the event the upload waits for).  At most one upload per call, so the
+        host keeps enqueuing between the blocking writes.  Returns the layer uploaded, or None."""
+
+        if not self._grouped:
+            return None
+        pending = [key for key in self._order if key not in self._set_of]
+        if not pending:
+            return None
+        key = min(pending, key=self._order.__getitem__)
+        slot_set = (self._first_set + self._order[key]) % PREFILL_STREAM_SLOT_SETS
+        holder = self._holder[slot_set]
+        if holder is not None:
+            if holder == (namespace, after_layer):
+                return None  # the device would idle in the upload: nothing is queued behind its last pass
+            if self.upload_cq != 0 and self._done_events[slot_set] is None:
+                return None  # the holder's passes are not all enqueued yet
+        self._upload(key)
+        return key
+
+    def end(self) -> tuple[Qwen38BF4StreamUpload, ...]:
+        """Close the group: its uploads; the slot sets keep their last layers (fenced by their events)."""
+
+        self._grouped = False
+        self._order = {}
+        return tuple(self.uploads)
+
+    # ------------------------------------------------------------------ lifetime
+
+    def _require_open(self, operation: str) -> None:
+        if self.closed:
+            raise RuntimeError(f"prefill streamer {operation} after close")
+
+    def _release_sets(self) -> None:
+        while self._sets:
+            w01, w2 = self._sets.pop()
+            for tensor in w01 + w2:
+                ttnn.deallocate(tensor)
+
+    def close(self) -> None:
+        """Release both slot sets (synchronize first if a prefill may still read them)."""
+
+        if self._active is not None:
+            raise RuntimeError(f"cannot close the prefill streamer while layer {self._active} is active")
+        self._release_sets()
+        self._done_events = [None] * PREFILL_STREAM_SLOT_SETS
+        self._holder = [None] * PREFILL_STREAM_SLOT_SETS
+        self._last_set = None
+        self.closed = True
+
+
 # ---------------------------------------------------------------- host fallback for the routed experts
 
 

@@ -93,6 +93,8 @@ class Qwen38PrefillResult:
     ple_context: tuple[int, int] | None  # the n-gram context of the committed stream
     timing: Qwen38PrefillTiming
     stopped: str | None = None  # the should_stop reason that ended the prefill after the chunks already replayed
+    # The layer-major streamed prefill's statistics (ttnn/streamed_prefill.Qwen38StreamedPrefillStats); None here.
+    streamed: Any = None
 
 
 class Qwen38ChunkPrefill:

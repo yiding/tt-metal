@@ -187,6 +187,28 @@ def wide_prefill_matmul_program_config(mesh_device, rows: int, k: int, n: int):
     )
 
 
+# A 2D-multicast slab linear's static circular buffers per core, estimated from its program config: the in0 and in1
+# blocks double-buffered, the output block and its fp32 intermediate. Off TP4, a linear whose estimate exceeds the budget
+# runs in row blocks (``Qwen38TTNNPrefillDense.linear``): the TP1 gated-residual up projection ([2048 rows] x
+# [384, 10240], BF16 weight) needs ~2.3 MB of a core's 1.5 MB in one call.  TP4 keeps its one-call programs.
+SLAB_L1_BUDGET_BYTES = 1_350_000
+TILE_BYTES_BY_DTYPE = {ttnn.bfloat16: 2048, ttnn.float32: 4096, ttnn.bfloat8_b: 1088, ttnn.bfloat4_b: 576}
+
+
+def slab_linear_l1_bytes(config, *, activation_tile_bytes: int, weight_tile_bytes: int, out_tile_bytes: int) -> int:
+    """The estimate of a 2D-multicast linear's per-core circular buffers (0 for a config without the per-core fields)."""
+
+    per_core_m, per_core_n = getattr(config, "per_core_M", None), getattr(config, "per_core_N", None)
+    block_w = getattr(config, "in0_block_w", None)
+    if per_core_m is None or per_core_n is None or block_w is None:
+        return 0
+    return (
+        2 * per_core_m * block_w * activation_tile_bytes
+        + 2 * block_w * per_core_n * weight_tile_bytes
+        + per_core_m * per_core_n * (out_tile_bytes + TILE_BYTES_BY_DTYPE[ttnn.float32])
+    )
+
+
 class Qwen38TTNNPrefillDenseWeights:
     """The resident prefill weights of one module: name -> (device tensor, spec).  Empty in every module but the QSA
     and the MoE."""
@@ -250,6 +272,64 @@ class Qwen38TTNNPrefillDense:
         if key not in self._program_configs:
             self._program_configs[key] = wide_prefill_matmul_program_config(self.mesh_device, rows, k, n)
         return self._program_configs[key]
+
+    def block_rows(self, rows: int, k: int, n: int, *, weight_dtype, out_dtype=None) -> int:
+        """The rows one slab linear call takes: ``rows`` at TP4, else halved (whole row tiles) until the per-core
+        circular-buffer estimate fits ``SLAB_L1_BUDGET_BYTES``."""
+
+        if TP_SIZE == 4:
+            return rows
+        out_bytes = TILE_BYTES_BY_DTYPE.get(out_dtype or ttnn.bfloat16, 4096)
+        block = rows
+        while block > ttnn.TILE_SIZE and block % (2 * ttnn.TILE_SIZE) == 0:
+            estimate = slab_linear_l1_bytes(
+                self.program_config(block, k, n),
+                activation_tile_bytes=TILE_BYTES_BY_DTYPE[ttnn.bfloat16],
+                weight_tile_bytes=TILE_BYTES_BY_DTYPE.get(weight_dtype, 2048),
+                out_tile_bytes=out_bytes,
+            )
+            if estimate <= SLAB_L1_BUDGET_BYTES:
+                break
+            block //= 2
+        return block
+
+    def linear(self, activation, weight, rows: int, k: int, n: int, *, compute_kernel_config, dtype=None):
+        """``decode_matmul.prefill_linear`` over the slab rows on the wide config, in row blocks when one call would
+        not fit L1 (:meth:`block_rows`; the same per-row products, concatenated on the rows)."""
+
+        block = self.block_rows(rows, k, n, weight_dtype=weight.dtype, out_dtype=dtype)
+        if block == rows:
+            return decode_matmul.prefill_linear(
+                activation,
+                weight,
+                self.program_config(rows, k, n),
+                compute_kernel_config=compute_kernel_config,
+                dtype=dtype,
+            )
+        dram = ttnn.DRAM_MEMORY_CONFIG
+        weight_interleaved = ttnn.to_memory_config(weight, dram)
+        parts = []
+        try:
+            for start in range(0, rows, block):
+                part = ttnn.slice(activation, (0, 0, start, 0), (1, 1, start + block, k), memory_config=dram)
+                parts.append(
+                    ttnn.linear(
+                        part,
+                        weight_interleaved,
+                        memory_config=dram,
+                        program_config=self.program_config(block, k, n),
+                        compute_kernel_config=compute_kernel_config,
+                        dtype=dtype,
+                    )
+                )
+                ttnn.deallocate(part)
+            result = ttnn.concat(parts, dim=2, memory_config=dram)
+        finally:
+            ttnn.deallocate(weight_interleaved)
+            for part in parts:
+                ttnn.deallocate(part)
+        result.update_tensor_topology(activation.tensor_topology())
+        return result
 
     def resident(self, name: str):
         """The resident prefill weight ``name`` holds, or None (the per-slab copy)."""

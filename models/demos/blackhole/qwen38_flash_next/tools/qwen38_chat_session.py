@@ -1912,6 +1912,9 @@ class Qwen38ChainMTP:
     sampled_fallbacks: int = 0
     device_accept_passes: int = 0  # sampled passes the device decided (counted in the sampled_* counters too)
     device_accept_guard_deviations: int = 0  # rows of those passes whose kept minimum did not clear the shard floor
+    # U6: the hybrid (eager) chain's pass loop runs the bodies eagerly (mtp_v2.Qwen38TTNNMTPEagerBodies): the forms'
+    # traces are its pseudo ids and the outputs above its stand-ins.
+    eager_bodies: Any = None
 
     @property
     def alignment(self) -> mtp_v2.Qwen38TTNNVerifyAlignment:
@@ -2099,6 +2102,8 @@ class Qwen38TracedChain:
         if self.eager:
             if self._eager_head is not None:
                 raise Qwen38ChatChainError("eager HEAD run twice without its TAIL")
+            if self.mtp is not None and not self.mtp.step_written:
+                self.write_mtp_next_token(None)  # U6: a device-token step: the MTP row takes the resolved argmax
             self._eager_head = self.built_target.model.forward_decode_generic_head(self.prepared, self.state)
             return
         if self.mtp is not None and not self.mtp.step_written:
@@ -2131,10 +2136,28 @@ class Qwen38TracedChain:
         if head is None:
             raise Qwen38ChatChainError("eager TAIL without its HEAD")
         model = self.built_target.model
-        output = model.forward_decode_generic_tail(head, self.prepared, self.state)
+        output = model.forward_decode_generic_tail(head, self.prepared, self.state, retain_mtp_inputs=self.mtp is not None)
         if output.logits is None:
             raise Qwen38ChatChainError("eager TAIL returned no logits")
-        if self.sampling is not None:
+        if self.mtp is not None:
+            # U6: the MTP chain's TAIL epilogue (the captured one at TP4), eagerly: the step's MTP-layer row, the device
+            # greedy resolve into the token row and, with sampling, the candidate row; the logits stay per residue.
+            candidates, token_row, row = mtp_tail_epilogue(
+                model, model.model_io.lm_head, self.mtp, output, self.token_row_io, self.sampling
+            )
+            self.mtp.step_written = False
+            for tensor in {id(t): t for t in (token_row, row) if t is not None}.values():
+                ttnn.deallocate(tensor)
+            logits = output.logits
+            if self.sampling is not None:
+                output.logits = None  # kept per residue below; the retained MTP inputs go with the output
+            output.release_tensors()
+            if self.sampling is not None:
+                previous = self.sampling.trace_logits[residue]
+                if previous is not None:
+                    ttnn.deallocate(previous.tensor)
+                self.sampling.trace_logits[residue] = logits
+        elif self.sampling is not None:
             candidates, row, greedy_row, token_row = self.sampling._epilogue(output.logits, self.token_row_io)
             for tensor in {id(t): t for t in (row, greedy_row, token_row)}.values():
                 ttnn.deallocate(tensor)
@@ -2346,19 +2369,21 @@ class Qwen38TracedChain:
             traces, verify_output = mtp.split_traces, mtp.split_verify_output
             head_output, decision = mtp.head_output, decide
         early_reader = None
-        if mtp.ple_early and decide is None:
+        if mtp.ple_early and decide is None and mtp.eager_bodies is None:
             # The verify lanes read on the second queue under the draft. Not for the host-decided split: its head
             # readback blocks the host before the tail.
             early_reader = mtp_v2.Qwen38TTNNEarlyRowsReader(self.mesh, verify_output.readback, cq_id=1, main_cq_id=0)
+        # U6: the hybrid chain runs the pass loop's bodies eagerly (their pseudo trace ids), one at a time
+        eager = mtp.eager_bodies is not None
         mtp.chain = mtp_v2.Qwen38TTNNMTPChain(
             model,
             mtp.verify,
             mtp.draft,
             traces,
             verify_output,
-            replay=self._replay,
+            replay=mtp.eager_bodies.replay if eager else self._replay,
             position=position,
-            enqueue=self._enqueue,
+            enqueue=None if eager else self._enqueue,
             head_output=head_output,
             decide=decision,
             before_verify_sampled=before_verify_sampled,
@@ -2388,13 +2413,15 @@ class Qwen38TracedChain:
             raise Qwen38ChatChainError("the MTP pass loop is not active")
         mtp.chain = None
         mtp.step_written = False
+        if mtp.eager_bodies is not None:
+            mtp.eager_bodies.release()  # a pass loop left mid-pass keeps no stand-in tensor
         return mtp_v2.leave_verify_mode(
             self.built_target.model,
             self.state,
             mtp.verify,
             position=position,
             committed_rows=committed_rows,
-            commit=lambda: self._replay(mtp.traces.commit),
+            commit=(lambda: self._replay(mtp.traces.commit)) if mtp.eager_bodies is None else mtp.eager_bodies.commit,
         )
 
     # -- open / close ------------------------------------------------------------------------
@@ -2477,7 +2504,9 @@ class Qwen38TracedChain:
         if segmented_decode and not eager:
             raise ValueError("segmented decode traces serve the eager (hybrid) chain; TP4 captures its HEAD / TAIL")
         if eager and mtp is not None:
-            raise ValueError("the eager (hybrid) chain serves no MTP drafting")
+            # U6: the hybrid chain drafts with MTP through the eager pass loop (mtp_v2.Qwen38TTNNMTPEagerBodies); the
+            # early PLE rows read needs a captured readback row and the second queue (the streamed prefill's here)
+            mtp_ple_early = False
         if eager and slab_rows is not None and streamed_prefill_cq is None:
             raise ValueError("the eager chain's slab forms run in the streamed prefill (streamed_prefill_cq)")
         if not eager and (streamed_prefill_cq is not None or len(slab_forms) > 1):
@@ -2542,16 +2571,29 @@ class Qwen38TracedChain:
             # Admission on the live allocator; the measured growth of the MTP build, states and traces is checked
             # against its estimate below.
             forms = mtp_verify_forms(mtp_sampled, mtp_device_accept)
-            mtp_admission = mtp_capacity_admission(
-                model.allocated_context,
-                drafts=mtp,
-                ring_size=builder.identity.ring_size,
-                live=dram_free_view(),
-                verify_forms=len(forms),
-                long_chunks=long_chunks,
-                slab_rows=slab_rows,  # the twin's slab form under --prefill-slab: the default chain's
-                gdn_rows_scan=fused_module.enabled(gdn_rows_scan_module.NAME),
-            )
+            if eager:
+                # U6: no traces; the MTP states are allocated before the hybrid placement, whose residency budget takes
+                # what they leave (the MTP layer's MoE first): the placement is the admission.
+                mtp_admission = {
+                    "eager": True,
+                    "fits": True,
+                    "decided_by": "the hybrid residency budget, placed after the MTP states",
+                    "verify_forms": len(forms),
+                    "mtp_moe_rows": mtp_v2.moe_rows_for(mtp + 1),
+                    "mtp_growth_estimate_bytes_per_bank": {"traces": 0},
+                    "live_before_mtp": dram_free_view(),
+                }
+            else:
+                mtp_admission = mtp_capacity_admission(
+                    model.allocated_context,
+                    drafts=mtp,
+                    ring_size=builder.identity.ring_size,
+                    live=dram_free_view(),
+                    verify_forms=len(forms),
+                    long_chunks=long_chunks,
+                    slab_rows=slab_rows,  # the twin's slab form under --prefill-slab: the default chain's
+                    gdn_rows_scan=fused_module.enabled(gdn_rows_scan_module.NAME),
+                )
             mtp_admission["verify_forms_captured"] = list(forms)
             # printed admitted or not: a refused or crashed open has only this record
             print(
@@ -2567,7 +2609,7 @@ class Qwen38TracedChain:
             mtp_components = builder.build_mtp_components()
             synchronize()
             mtp_dram_bytes_per_bank["components"] = dram_allocated_per_bank() - allocated_before_mtp_build
-            if resident_owner.cache_load_success_count != MTP_EXPECTED_CACHE_LOADS:
+            if not hybrid and resident_owner.cache_load_success_count != MTP_EXPECTED_CACHE_LOADS:
                 raise Qwen38ChatChainError(
                     f"resident expert pairs loaded with the MTP layer {resident_owner.cache_load_success_count}, "
                     f"expected {MTP_EXPECTED_CACHE_LOADS}"
@@ -3209,6 +3251,19 @@ class Qwen38TracedChain:
                 }
                 marker("after-chat-streamed-prefill-warm-pass")
                 chain.reset_and_seed(SEED_TOKEN_ID)
+            if chain_mtp is not None:
+                # U6: the pass loop's forms run eagerly; the stand-ins take the captured outputs' places.
+                bodies = mtp_v2.Qwen38TTNNMTPEagerBodies(
+                    model, chain_mtp.verify, chain_mtp.draft, state, accept_constants=accept_constants
+                )
+                chain_mtp.eager_bodies = bodies
+                chain_mtp.traces, chain_mtp.verify_output = bodies.traces, bodies.verify_output
+                if bodies.split_traces is not None:
+                    chain_mtp.split_traces, chain_mtp.split_verify_output = bodies.split_traces, bodies.verify_output
+                    chain_mtp.head_output = bodies.head_output
+                if bodies.sampled_traces is not None:
+                    chain_mtp.sampled_traces = bodies.sampled_traces
+                    chain_mtp.sampled_verify_output = bodies.verify_output
             chain.program_cache_entries = resident_decode.program_cache_count(mesh)
             if chain.expert_residency is not None:
                 free, _banks, contiguous = hybrid_module.dram_free_bytes_per_device(mesh)
@@ -3531,6 +3586,12 @@ class Qwen38TracedChain:
                     if logits is not None:
                         ttnn.deallocate(logits.tensor)
                 self.sampling.trace_logits = []
+            if self.mtp is not None and self.mtp.eager_bodies is not None:
+                # U6: the eager pass loop's stand-ins hold no captured tensor: release what a body left live
+                self.mtp.eager_bodies.release()
+                self.mtp.eager_bodies = None
+                for name in ("verify_output", "split_verify_output", "sampled_verify_output", "head_output"):
+                    setattr(self.mtp, name, None)
         if self.misses_forbidden:
             mesh.set_program_cache_misses_allowed(True)
             self.misses_forbidden = False

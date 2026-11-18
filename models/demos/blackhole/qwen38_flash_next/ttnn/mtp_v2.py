@@ -2789,6 +2789,149 @@ class Qwen38TTNNMTPChain:
         return emitted[:max_new_tokens]
 
 
+# --------------------------------------------------------------------------- the eager pass loop (hybrid TP1 / TP2)
+# The hybrid chain's offloaded MoE layers read the routing back and add the CPU's routed sum mid-body, so its bodies
+# cannot be one trace (U1's segmented traces are the follow-up). The pass loop runs the very bodies the traces capture,
+# eagerly, behind Qwen38TTNNMTPChain's ``replay(trace_id)`` contract: pseudo trace ids name the bodies. The outputs a
+# capture would hold at fixed addresses are held by mutable stand-ins whose tensors each body run replaces.
+
+EAGER_VERIFY_FIRST = -101  # forward_verify(catch_up=False): the commit form's verify (after forward_commit)
+EAGER_VERIFY_CATCH_UP = -102  # forward_verify(catch_up=True)
+EAGER_COMMIT = -103  # forward_commit
+EAGER_DRAFT = -104  # forward_draft on the last verify's readback row (derive_history=True)
+EAGER_VERIFY_HEAD = -105  # forward_verify_head (the host-decided split form)
+EAGER_VERIFY_TAIL = -106  # forward_verify_tail on the live head
+EAGER_VERIFY_SAMPLED = -107  # forward_verify_sampled (the device-decided form)
+EAGER_BODY_NAMES = {
+    EAGER_VERIFY_FIRST: "verify_first",
+    EAGER_VERIFY_CATCH_UP: "verify_catch_up",
+    EAGER_COMMIT: "commit",
+    EAGER_DRAFT: "draft",
+    EAGER_VERIFY_HEAD: "verify_head",
+    EAGER_VERIFY_TAIL: "verify_tail",
+    EAGER_VERIFY_SAMPLED: "verify_sampled",
+}
+
+
+class Qwen38TTNNMTPEagerBodies:
+    """The pass loop's bodies run eagerly for :class:`Qwen38TTNNMTPChain` (``replay=bodies.replay``, no ``enqueue``,
+    no early rows reader: the second queue carries the streamed prefill's uploads on the hybrid chain).
+
+    ``traces`` (fused: commit, verify, draft), ``split_traces`` (with the verify state's split buffers: commit, head,
+    host decision, tail, draft) and ``sampled_traces`` (with ``accept_constants``: commit, head + device accept + tail,
+    draft) hold pseudo ids; ``verify_output`` / ``head_output`` are the stand-ins the chain and the session read (their
+    tensors are the last body run's: a verify's readback row lives until the draft that reads it, a head's tensors until
+    its tail). ``timings_ns`` accumulates the wall time per body for the lab numbers.
+    """
+
+    def __init__(
+        self,
+        model: Qwen38TTNNTextModel,
+        verify: Qwen38TTNNVerifyState,
+        draft: Qwen38TTNNDraftState,
+        state: Qwen38TTNNTextModelGenericState,
+        *,
+        accept_constants: Any = None,
+        clock_ns: Callable[[], int] = time.perf_counter_ns,
+    ) -> None:
+        _validate_draft_state(model, verify, draft)
+        if accept_constants is not None and verify.split is None:
+            raise ValueError("the device-decided sampled form needs the verify state's split buffers")
+        self.model, self.verify, self.draft, self.state = model, verify, draft, state
+        self.accept_constants = accept_constants
+        self.clock_ns = clock_ns
+        self.verify_output = Qwen38TTNNVerifyOutput(readback=None, active=False)
+        self.head_output = (
+            None if verify.split is None else Qwen38TTNNVerifyHeadOutput(None, None, None, active=False)
+        )
+        self.traces = Qwen38TTNNMTPTraces(verify_first=EAGER_VERIFY_FIRST, draft=EAGER_DRAFT, commit=EAGER_COMMIT)
+        self.split_traces = (
+            None
+            if verify.split is None
+            else Qwen38TTNNMTPTraces(
+                verify_first=None,
+                draft=EAGER_DRAFT,
+                commit=EAGER_COMMIT,
+                verify_head=EAGER_VERIFY_HEAD,
+                verify_tail=EAGER_VERIFY_TAIL,
+            )
+        )
+        self.sampled_traces = (
+            None
+            if accept_constants is None
+            else Qwen38TTNNMTPTraces(
+                verify_first=None, draft=EAGER_DRAFT, commit=EAGER_COMMIT, verify_sampled=EAGER_VERIFY_SAMPLED
+            )
+        )
+        self.timings_ns: dict[str, int] = {name: 0 for name in EAGER_BODY_NAMES.values()}
+        self.runs: dict[str, int] = {name: 0 for name in EAGER_BODY_NAMES.values()}
+
+    def _land_verify(self, output: Qwen38TTNNVerifyOutput) -> None:
+        if self.verify_output.active:
+            raise RuntimeError("an eager verify ran before the draft read the previous verify's readback row")
+        self.verify_output.readback, self.verify_output.active = output.readback, True
+
+    def _release_head(self) -> None:
+        if self.head_output is not None and self.head_output.active:
+            self.head_output.release_tensors()
+
+    def replay(self, trace_id: int) -> None:
+        """Run the body ``trace_id`` names (eagerly: its device ops are enqueued, nothing is synchronized)."""
+
+        name = EAGER_BODY_NAMES.get(trace_id)
+        if name is None:
+            raise ValueError(f"no eager MTP body has the pseudo trace id {trace_id!r}")
+        started = self.clock_ns()
+        model, verify, state = self.model, self.verify, self.state
+        if trace_id == EAGER_VERIFY_FIRST or trace_id == EAGER_VERIFY_CATCH_UP:
+            self._land_verify(forward_verify(model, verify, state, catch_up=trace_id == EAGER_VERIFY_CATCH_UP))
+        elif trace_id == EAGER_COMMIT:
+            forward_commit(model, verify, state)
+        elif trace_id == EAGER_DRAFT:
+            if not self.verify_output.active:
+                raise RuntimeError("the eager draft needs the verify body's readback row")
+            forward_draft(model, verify, self.draft, state, self.verify_output)
+            # the draft landed the verify row in the pass row: the readback buffer is free
+            self.verify_output.release_tensors()
+        elif trace_id == EAGER_VERIFY_HEAD:
+            if self.head_output is None:
+                raise RuntimeError("the split verify needs the verify state's split buffers")
+            self._release_head()
+            head = forward_verify_head(model, verify, state, catch_up=False)
+            self.head_output.readback, self.head_output.roots = head.readback, head.roots
+            self.head_output.logits, self.head_output.active = head.logits, True
+        elif trace_id == EAGER_VERIFY_TAIL:
+            if self.head_output is None or not self.head_output.active:
+                raise RuntimeError("the eager verify tail needs the live head output")
+            self._land_verify(forward_verify_tail(model, verify, state, self.head_output, catch_up=False))
+            self._release_head()
+        else:  # EAGER_VERIFY_SAMPLED
+            if self.accept_constants is None:
+                raise RuntimeError("the device-decided sampled form needs the accept constants")
+            self._land_verify(forward_verify_sampled(model, verify, state, self.accept_constants, catch_up=False))
+        self.timings_ns[name] += self.clock_ns() - started
+        self.runs[name] += 1
+
+    def commit(self) -> None:
+        """The leave's commit (``leave_verify_mode(commit=...)``)."""
+
+        self.replay(EAGER_COMMIT)
+
+    def release(self) -> None:
+        """Release the stand-ins' live tensors (a pass loop left mid-pass, the chain's close)."""
+
+        if self.verify_output.active:
+            self.verify_output.release_tensors()
+        self._release_head()
+
+    def summary(self) -> dict[str, Any]:
+        return {
+            name: {"runs": self.runs[name], "ms": round(self.timings_ns[name] / 1e6, 1)}
+            for name in EAGER_BODY_NAMES.values()
+            if self.runs[name]
+        }
+
+
 # --------------------------------------------------------------------------- the served chain
 # A chat server drafting with MTP runs the 1-row decode traces for prefill and the verify / draft / commit traces for
 # generation. The MTP layer must have consumed every position the target consumed before a pass can align at P: the
@@ -3051,15 +3194,21 @@ class Qwen38TTNNMTPChunkExtension:
 
     def write_slab_tokens(self, model: Qwen38TTNNTextModel, token_ids: Sequence[int], features=None) -> None:
         """Host write of a slab's ``slab_rows`` MTP tokens (the tokens at P + 1 .. P + slab_rows) into the slab token
-        tiles, 128 per slice, with their feature rows (the slab form of :meth:`write_tokens`)."""
+        tiles, 128 per slice, with their feature rows (the slab form of :meth:`write_tokens`).
+
+        A smaller slab (a multiple of 128 rows, the hybrid chain's several slab forms) fills the leading tiles."""
 
         if not self.slab_rows:
             raise ValueError("this MTP chunk extension has no slab form (allocate it with slab_rows)")
         token_ids = [int(token) for token in token_ids]
-        if len(token_ids) != self.slab_rows:
-            raise ValueError(f"a {self.slab_rows}-row MTP slab takes {self.slab_rows} tokens, got {len(token_ids)}")
+        if not 0 < len(token_ids) <= self.slab_rows or len(token_ids) % LONG_CHUNK_ROWS:
+            raise ValueError(
+                f"a {self.slab_rows}-row MTP slab form takes a multiple of {LONG_CHUNK_ROWS} tokens up to "
+                f"{self.slab_rows}, got {len(token_ids)}"
+            )
         cursor = 0
-        for index, (tile, feature_rows) in enumerate(zip(self.slab_token_rows, self.slab_feature_rows)):
+        slices = len(token_ids) // LONG_CHUNK_ROWS
+        for index, (tile, feature_rows) in enumerate(zip(self.slab_token_rows[:slices], self.slab_feature_rows)):
             slice_ids = token_ids[index * LONG_CHUNK_ROWS : (index + 1) * LONG_CHUNK_ROWS]
             slice_features, cursor = vision_splice.split_features(slice_ids, features, cursor)
             self._write_rows(model, slice_ids, slice_features, tile, feature_rows)
@@ -3067,16 +3216,27 @@ class Qwen38TTNNMTPChunkExtension:
     def forward_slab_rows(self, model: Qwen38TTNNTextModel, residual_rows, *, rope_rows, position_scalar):
         """The MTP layer's rows of a slab, inside the slab body after layer 47: ``slab_rows / 128`` slices, each
         exactly the 128-row form of :meth:`forward_chunk_rows` on its cut of the layer-47 residual and ``rope_rows``,
-        so the MTP layer's KV rows land where the 128-row chunks would write them."""
+        so the MTP layer's KV rows land where the 128-row chunks would write them.
+
+        A smaller slab (the hybrid chain's several slab forms, ``residual_rows`` a multiple of 128 rows up to
+        ``slab_rows``) runs its leading slices (:meth:`write_slab_tokens` filled their tiles)."""
 
         if self.rows != LONG_CHUNK_ROWS or not self.slab_rows:
             raise ValueError("the slab form runs on the 128-row MTP chunk extension allocated with slab_rows")
-        residual_shape = (1, RESIDUAL_BRANCHES, self.slab_rows, LOCAL_HIDDEN_SIZE)
-        if _shape(residual_rows) != residual_shape:
-            raise RuntimeError(f"MTP slab roots must be {residual_shape}, got {tensor_metadata(residual_rows)}")
-        slices = self.slab_rows // LONG_CHUNK_ROWS
+        slab_rows = _shape(residual_rows)[2]
+        residual_shape = (1, RESIDUAL_BRANCHES, slab_rows, LOCAL_HIDDEN_SIZE)
+        if (
+            _shape(residual_rows) != residual_shape
+            or not 0 < slab_rows <= self.slab_rows
+            or slab_rows % LONG_CHUNK_ROWS
+        ):
+            raise RuntimeError(
+                f"MTP slab roots must be {(1, RESIDUAL_BRANCHES, self.slab_rows, LOCAL_HIDDEN_SIZE)} (or a multiple "
+                f"of {LONG_CHUNK_ROWS} rows below), got {tensor_metadata(residual_rows)}"
+            )
+        slices = slab_rows // LONG_CHUNK_ROWS
         blocks_per_slice = LONG_CHUNK_ROWS // qsa_module.COMPRESS_RATIO
-        rows_shape = (1, 1, self.slab_rows, qsa_module.ROPE_DIM)
+        rows_shape = (1, 1, slab_rows, qsa_module.ROPE_DIM)
         block_shape = (1, 1, slices * blocks_per_slice, qsa_module.ROPE_DIM)
         for name, tensor, shape in (
             ("cos", rope_rows.cos, rows_shape),
@@ -3293,6 +3453,7 @@ __all__ = [
     "decide_greedy",
     "DEVICE_ACCEPT_ARITHMETIC",
     "DEFAULT_DRAFTS",
+    "EAGER_BODY_NAMES",
     "enter_verify_mode",
     "forward_commit",
     "forward_draft",
@@ -3316,6 +3477,7 @@ __all__ = [
     "Qwen38TTNNAcceptStatistics",
     "Qwen38TTNNMTPChain",
     "Qwen38TTNNMTPChunkExtension",
+    "Qwen38TTNNMTPEagerBodies",
     "Qwen38TTNNMTPPassRecord",
     "Qwen38TTNNMTPStepInputs",
     "Qwen38TTNNMTPTraces",

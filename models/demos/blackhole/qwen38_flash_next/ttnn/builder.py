@@ -1581,7 +1581,9 @@ class Qwen38TTNNBuilder:
                 expert_streamer=self.expert_streamer,
                 ple=None,
             )
-            if self.expert_residency == "resident":
+            if isinstance(self.expert_streamer, Qwen38HybridExperts):
+                pass  # U6: the hybrid owner places the MTP layer with the backbone's (require_mtp_layer above)
+            elif self.expert_residency == "resident":
                 if not isinstance(self.expert_streamer, Qwen38BF4ResidentSet):
                     raise RuntimeError("resident builder did not retain the exact BF4 resident owner")
                 self.expert_streamer.preload_mtp()

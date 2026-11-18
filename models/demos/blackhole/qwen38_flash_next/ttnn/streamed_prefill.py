@@ -29,6 +29,12 @@ state, so the decode state after it is exactly the pass-major one.
 Eager only (uploads and events cannot be captured).  A prompt whose residual rows would not fit the free DRAM runs in
 several layer-major groups of passes (each uploads the offloaded layers once).
 
+With MTP drafting (U6: the chain's ``mtp`` / ``long_mtp`` chunk extensions) the MTP layer runs as a 49th layer after
+layer 47: per pass, its rows on that pass's layer-47 residual rows with the tokens one position ahead (the driver's
+rule: the prompt shifted by one, then ``following_token``; the padded tail pads them), the 32-row extension for the
+32-row passes, the 128-row twin for the 128-row passes and the twin's slab form (128-row slices) for a slab.  Its MoE
+(flat MoE layer 48) is resident or streamed like any other layer; the hand-off includes the MTP layer's.
+
 Entry point for the session (TP != 4): :class:`Qwen38StreamedPrefill` -- the chunked driver's constructor and ``run``
 signature, plus the streamer.
 """
@@ -249,7 +255,9 @@ class Qwen38StreamedPrefill:
     ``state``, the 32-row ``chunk_state`` (required: the tail and the hand-off), optional ``long_chunk_state`` and
     ``slab_state`` (allocated beside it with ``base=chunk_state``; here also a sequence of slab states of different
     row counts, the largest run first), ``forced_step`` for the alignment steps -- plus
-    ``streamer`` (``bf4.Qwen38BF4PrefillStreamer``).  No traces, MTP, lanes or vision (TP4 features).
+    ``streamer`` (``bf4.Qwen38BF4PrefillStreamer``).  ``mtp`` / ``long_mtp`` are the MTP-drafting chain's chunk
+    extensions (``mtp_v2.Qwen38TTNNMTPChunkExtension``: the 32-row one and its 128-row twin, with the slab form when
+    there is a slab).  No traces, lanes or vision (TP4 features).
 
     ``group_rows`` caps the prompt rows held between layers (None: the whole prompt when the free DRAM holds its
     residual rows, else groups sized from it); ``profile`` synchronizes around every layer and upload to time them
@@ -270,6 +278,8 @@ class Qwen38StreamedPrefill:
         pad_token_id: int = CHUNK_PAD_TOKEN_ID,
         group_rows: int | None = None,
         profile: bool = False,
+        mtp: Any | None = None,
+        long_mtp: Any | None = None,
     ) -> None:
         if chunk_state is None or int(chunk_state.rows) != CHUNK_ROWS:
             raise ValueError(f"the streamed prefill needs the {CHUNK_ROWS}-row chunk state (the tail and the hand-off)")
@@ -282,6 +292,22 @@ class Qwen38StreamedPrefill:
             raise ValueError(f"group_rows must be a positive int or None, got {group_rows!r}")
         if streamer is None or not callable(getattr(streamer, "layer", None)):
             raise ValueError("the streamed prefill needs a prefill streamer (bf4.Qwen38BF4PrefillStreamer)")
+        if mtp is not None:
+            if int(mtp.rows) != CHUNK_ROWS:
+                raise ValueError(f"the MTP chunk extension must be the {CHUNK_ROWS}-row one, got {mtp.rows} rows")
+            if long_chunk_state is not None and (long_mtp is None or int(long_mtp.rows) != LONG_CHUNK_ROWS):
+                raise ValueError("a long chunk state with MTP drafting needs the 128-row MTP chunk extension")
+            largest_slab = max((int(form.rows) for form in _slab_forms(slab_state)), default=0)
+            if largest_slab and int(getattr(long_mtp, "slab_rows", 0)) < largest_slab:
+                raise ValueError(
+                    f"a {largest_slab}-row slab with MTP drafting needs the 128-row twin's slab form of at least that "
+                    f"many rows, got {getattr(long_mtp, 'slab_rows', None)!r}"
+                )
+        elif long_mtp is not None:
+            raise ValueError("the 128-row MTP chunk extension needs the 32-row one")
+        self.mtp = mtp
+        self.long_mtp = long_mtp
+        self._mtp_ahead: list[int] | None = None
         self.model = model
         self.mesh = mesh
         self.state = state
@@ -329,15 +355,18 @@ class Qwen38StreamedPrefill:
 
         ``should_stop`` is polled before the device work and after the hand-off: a layer-major prefill has no pass
         boundary to stop at, so a stop asked during the layer loop takes effect after the whole prompt is committed
-        (``stopped`` set, the position the full prompt's).  ``following_token`` (MTP) is not used: no drafting here.
-        ``between_chunks`` (lanes) and ``features`` (images) are TP4 features and refused."""
+        (``stopped`` set, the position the full prompt's).  ``following_token`` is the MTP layer's token after the
+        last prefilled one (required with ``mtp``).  ``between_chunks`` (lanes) and ``features`` (images) are TP4
+        features and refused."""
 
-        del time_each_chunk, following_token  # pass-major options: no per-chunk replays here, no MTP rows
+        del time_each_chunk  # a pass-major option: no per-chunk replays here
         if between_chunks is not None:
             raise ValueError("the streamed prefill runs no lanes admission (between_chunks is a TP4 lanes hook)")
         if features is not None:
             raise ValueError("the streamed prefill takes text prompts only (vision is a TP4 feature)")
         tokens = [int(token) for token in token_ids]
+        if self.mtp is not None and following_token is None:
+            raise ValueError("an MTP-drafting chain's prefill needs the token following the prefilled ones")
         if isinstance(start_position, bool) or type(start_position) is not int or start_position < 0:
             raise ValueError(f"start position must be a non-negative int, got {start_position!r}")
         if start_position + len(tokens) > self.model.allocated_context:
@@ -373,6 +402,8 @@ class Qwen38StreamedPrefill:
                 )
             stopped = None if should_stop is None else should_stop()
             if stopped is None:
+                # The MTP layer's tokens sit one position ahead: the rows shifted by one, then the following token.
+                self._mtp_ahead = None if self.mtp is None else remaining[1:] + [int(following_token)]
                 ple_context, handoff_ms = self._prefill(passes, ple_context, positions)
                 position += len(remaining)
                 stopped = None if should_stop is None else should_stop()
@@ -426,15 +457,20 @@ class Qwen38StreamedPrefill:
                 forms.append(item.chunk_state)
         for form in forms:
             model.reset_chunk_state_inplace(state, form)
+        if self.mtp is not None:
+            self.mtp.reset_chunk()
+            if self.long_mtp is not None and len(forms) > 1:
+                self.long_mtp.reset_chunk()
 
         groups = group_passes(passes, self.max_group_rows())
         layer_timings: list[Qwen38StreamedLayerTiming] = []
         uploads = []
         inputs_ms = loop_ms = 0.0
-        originals = [layer.expert_streamer for layer in model.layers]
+        layers = list(model.layers) + ([] if self.mtp is None else [self.mtp.alignment.layer])
+        originals = [layer.expert_streamer for layer in layers]
         processed = 0
         try:
-            for layer in model.layers:
+            for layer in layers:
                 layer.expert_streamer = streamer
             index = 0
             for group in groups:
@@ -450,7 +486,7 @@ class Qwen38StreamedPrefill:
         except BaseException as error:
             model._mark_poisoned("streamed prefill", processed, error)
         finally:
-            for layer, original in zip(model.layers, originals):
+            for layer, original in zip(layers, originals):
                 layer.expert_streamer = original
 
         drain_started = time.perf_counter_ns()
@@ -460,6 +496,8 @@ class Qwen38StreamedPrefill:
         prefilled = passes[-1].start + passes[-1].real_rows + passes[0].position
         rope_shift = 0 if positions is None else min(positions.shift_at(prefilled), prefilled & ~3)
         model.finish_prefill(state, self.chunk_state, prefilled, rope_shift=rope_shift)
+        if self.mtp is not None:
+            self.mtp.finish_chunk(model, prefilled=prefilled)  # the MTP layer's hand-off (the driver's)
         ttnn.synchronize_device(mesh)
         handoff_ms = (time.perf_counter_ns() - handoff_started) / 1e6
         resident = sum(1 for timing in layer_timings[:BACKBONE_LAYERS] if timing.resident)
@@ -528,6 +566,9 @@ class Qwen38StreamedPrefill:
         residuals, ropes, scalars, selectors, owned = self._group_inputs(group, prepared)
         inputs_ms = (time.perf_counter_ns() - inputs_started) / 1e6
         keys = [(layer.namespace.value, layer.layer_index) for layer in model.layers]
+        mtp_layer = None if self.mtp is None else self.mtp.alignment.layer
+        if mtp_layer is not None:
+            keys.append((mtp_layer.namespace.value, mtp_layer.layer_index))  # the 49th layer: ("mtp", 0)
         streamer.begin(keys)
         resident = streamer.resident_keys()
         timings: list[Qwen38StreamedLayerTiming] = []
@@ -584,6 +625,20 @@ class Qwen38StreamedPrefill:
                 timings.append(
                     Qwen38StreamedLayerTiming(layer.layer_index, is_resident, elapsed - upload_ms, upload_ms, device_ms)
                 )
+            if mtp_layer is not None:
+                key = keys[-1]
+                uploads_before = len(streamer.uploads)
+                layer_started = time.perf_counter_ns()
+                for index, item in enumerate(group):
+                    self._mtp_rows(item, residuals[index], ropes[index], scalars[index], selectors[index])
+                streamer.layer_done(mtp_layer.layer_index, namespace=key[0])
+                elapsed = (time.perf_counter_ns() - layer_started) / 1e6
+                upload_ms = sum(upload.host_ms for upload in streamer.uploads[uploads_before:])
+                if self.profile:
+                    ttnn.synchronize_device(mesh)
+                timings.append(
+                    Qwen38StreamedLayerTiming(BACKBONE_LAYERS, key in resident, elapsed - upload_ms, upload_ms, None)
+                )
         finally:
             loop_ms = (time.perf_counter_ns() - loop_started) / 1e6
             for residual in residuals:
@@ -596,6 +651,26 @@ class Qwen38StreamedPrefill:
             for tensor in owned:
                 ttnn.deallocate(tensor)
         return timings, list(streamer.end()), inputs_ms, loop_ms
+
+    def _mtp_rows(self, item, residual, rope, scalar, selectors) -> None:
+        """The MTP layer's rows of one pass on its layer-47 residual rows (not consumed): the tokens one position
+        ahead, the extension of the pass's form (a slab: the 128-row twin's slab form, 128-row slices)."""
+
+        model = self.model
+        ahead = self._mtp_ahead[item.start : item.start + item.rows]
+        ahead = ahead + [self.pad_token_id] * (item.rows - len(ahead))  # the padded tail pads its MTP tokens too
+        if item.kind == "slab":
+            self.long_mtp.write_slab_tokens(model, ahead)
+            self.long_mtp.forward_slab_rows(model, residual, rope_rows=rope, position_scalar=scalar)
+            return
+        extension = self.mtp if item.kind == "short" else self.long_mtp
+        extension.write_tokens(model, ahead)
+        constants = item.chunk_state.qsa_chunk_constants
+        qsa_chunk = qsa_module.derive_qsa_chunk_inputs(scalar, model.qsa_position_constants, constants)
+        extension.forward_chunk_rows(
+            model, residual, rope_rows=rope, qsa_chunk=qsa_chunk, qsa_chunk_constants=constants, selectors=selectors
+        )
+        qsa_chunk.deallocate()
 
 
 # Below these prompt rows (after the alignment steps) the streamed prefill hands the prompt to the eager pass-major
@@ -641,6 +716,7 @@ def streamed_prefill_runner(
         if rows < threshold:
             runner.last_stats = None
             # the chain's segmented chunk traces when it captured them (TP1 / TP2 traced decode), else eager bodies
+            chain_mtp = getattr(chain, "mtp", None)
             return Qwen38ChunkPrefill(
                 chain.built_target.model,
                 chain.mesh,
@@ -651,10 +727,14 @@ def streamed_prefill_runner(
                 verify_allocations=False,
                 long_chunk_state=getattr(chain, "long_chunk_state", None),
                 long_chunk_trace_id=getattr(chain, "long_chunk_trace_id", None),
+                # U6: the MTP-drafting chain's chunk extensions (the MTP layer's rows of every chunk)
+                mtp=None if chain_mtp is None else chain_mtp.chunk_extension,
+                long_mtp=None if chain_mtp is None else chain_mtp.long_chunk_extension,
             ).run(
                 token_ids,
                 start_position=start_position,
                 ple_context=ple_context,
+                following_token=following_token,
                 should_stop=should_stop,
                 positions=positions,
                 features=features,
@@ -672,6 +752,8 @@ def streamed_prefill_runner(
             slab_state=getattr(chain, "slab_states", None) or getattr(chain, "slab_state", None),
             group_rows=group_rows,
             profile=profile,
+            mtp=None if getattr(chain, "mtp", None) is None else chain.mtp.chunk_extension,
+            long_mtp=None if getattr(chain, "mtp", None) is None else chain.mtp.long_chunk_extension,
         )
         result = prefill.run(
             token_ids,

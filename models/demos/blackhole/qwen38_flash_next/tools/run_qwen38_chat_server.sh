@@ -11,7 +11,8 @@
 #                           derived at start
 #   --profile qb2           p300-based box (QuietBox 2, or a 4x p300 host with --instance 0|1) -- UNTESTED, see README
 #   --profile p150-x2-tp2   two p150 joined by one 400G cable: TP2 on the 1x2 line (FABRIC_1D, the shipped two-channel
-#                           descriptor); text prefill and single-stream decode only (no --mtp, --lanes or images)
+#                           descriptor); text prefill and single-stream decode (--mtp drafts through the eager pass
+#                           loop; no --lanes or images)
 #   --profile p150-x2-tp1   one p150 (UMD's first card: KMD node 1 on the q38fn box): TP1 on the 1x1 mesh, no fabric;
 #                           same scope as tp2
 #                           (both export QWEN38_TP; QWEN38_TTNN_CHECKOUT names the checkout whose build provides ttnn

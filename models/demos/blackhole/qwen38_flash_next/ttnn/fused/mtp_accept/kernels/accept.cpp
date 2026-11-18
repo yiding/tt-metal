@@ -10,7 +10,7 @@
 // sums) with the second uniform v; with every draft accepted x* is drawn from the bonus row with v.  Outputs are the
 // split verify's decision buffers as write_verify_decision writes them (accept tile, accept index, next token, the
 // alignment lanes [d_1 .. d_a*, x*, sentinel ...]) and a statistics row.
-// Named compile-time args: cb_stage, rows (k + 1), lanes (128), table_size.  Compile-time args: TensorAccessorArgs of
+// Named compile-time args: cb_stage, rows (k + 1), lanes (32 x TP: 128 / 64 / 32), table_size.  Compile-time args: TensorAccessorArgs of
 // candidate_rows, draft_row, policy, uniforms, table, accept_tile, accept_index, next_token, alignment, stats.  Runtime
 // args: the ten addresses in that order.
 
@@ -53,6 +53,7 @@ constexpr uint32_t work_weights = work_sorted_values + max_top_k, work_inclusive
 constexpr uint32_t work_chunk = work_inclusive + max_top_k, work_end = work_chunk + max_top_k;
 constexpr uint32_t stage_bytes = work_end * 4;
 static_assert(rows >= 2 && rows <= 6, "a pass has 1..5 drafts and its bonus row");
+static_assert(lanes % shard_lanes == 0 && lanes >= shard_lanes && lanes <= 4 * shard_lanes, "1..4 shards of 32");
 static_assert(drafts + 2 <= 32, "the uniforms row holds u_0 .. u_{k-1} and v");
 
 // statistics lanes
@@ -139,7 +140,7 @@ void build_row(
                 floor_key = shard_min_key;
             }
         }
-        uint32_t taken[lanes / 32] = {0, 0, 0, 0};
+        uint32_t taken[lanes / 32] = {};  // one bit per lane, all clear (TP4: the four words of before)
         for (uint32_t k = 0; k < top_k; ++k) {
             uint32_t best = lanes, best_key = 0, best_id = 0;
             for (uint32_t j = 0; j < lanes; ++j) {

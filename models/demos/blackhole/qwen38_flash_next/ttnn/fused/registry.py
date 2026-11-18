@@ -121,6 +121,13 @@ TP_ADMITTED["ple"] = frozenset({1, 2, 4})
 TP_ADMITTED["position_derive"] = frozenset({1, 2, 4})
 # ---- end U4 (dense) ----
 
+# --- U6 (MTP) ---------------------------------------------------------------------------------------------------------
+# mtp_accept takes its lane count (32 x TP) from the candidate row's width: bitwise its host mirror at 32 / 64 / 128 lanes
+# on the 1-chip and 4-chip simulators (tests/test_mtp_accept_device.py). The pass calls it directly (the device-decided
+# sampled form, QWEN38_MTP_DEVICE_ACCEPT=1); this entry records the widths it serves.
+TP_ADMITTED["mtp_accept"] = frozenset({1, 2, 4})
+# --- end U6 (MTP) -----------------------------------------------------------------------------------------------------
+
 
 def tp_admitted(name: str) -> frozenset[int]:
     """The TP widths ``name`` serves at (TP4 only unless ``TP_ADMITTED`` names more)."""

@@ -21,14 +21,19 @@ import torch
 
 import ttnn
 
+from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import TP_SIZE
+
 from .. import program as fp
 from ..registry import BITWISE, FusedKernel, register
 
 NAME = "mtp_accept"
 KERNEL = fp.kernel_source(NAME, "accept.cpp")
 CB_STAGE = 0
-LANES = 128  # device_sampler.LANES
 SHARD_LANES = 32
+# device_sampler.LANES: 32 candidates per shard, one shard per device (TP4 128, TP2 64, TP1 32). The program and the host
+# mirror take the lane count from the candidate rows' width (2 x lanes), so one process can check every width.
+LANES = TP_SIZE * SHARD_LANES
+ADMITTED_LANES = (SHARD_LANES, 2 * SHARD_LANES, 4 * SHARD_LANES)
 MAX_TOP_K = 32  # device_sampler.MAX_TOP_K
 TABLE_SIZE = 65536  # device_sampler.TABLE_SIZE
 DELTA_GRID = 1024  # device_sampler.DELTA_GRID
@@ -52,13 +57,21 @@ GRAIN = 64
 TILE_BYTES = 4096
 
 
-def stage_bytes(rows: int) -> int:
+def stage_bytes(rows: int, lanes: int = LANES) -> int:
     """The kernel's L1 stage size; must match accept.cpp's STAGE_BYTES."""
 
-    work_words = 3 * LANES + 5 * MAX_TOP_K
+    work_words = 3 * lanes + 5 * MAX_TOP_K
     return (
-        TILE_BYTES + rows * ROW_LANES * 4 + 3 * 128 + 3 * GRAIN + STATS_LANES * 4 + MAX_TOP_K * GRAIN + work_words * 4
+        TILE_BYTES + rows * 2 * lanes * 4 + 3 * 128 + 3 * GRAIN + STATS_LANES * 4 + MAX_TOP_K * GRAIN + work_words * 4
     )
+
+
+def lanes_of_row(width: int) -> int:
+    """The candidate lanes of a candidate row ``width`` lanes wide (values and ids per shard): 1..4 shards of 32."""
+
+    if width % 2 or width // 2 not in ADMITTED_LANES:
+        raise ValueError(f"a candidate row holds 2 x {ADMITTED_LANES} lanes, got {width}")
+    return width // 2
 
 
 def _shape(tensor) -> tuple[int, ...]:
@@ -104,12 +117,14 @@ def _order_key(values: torch.Tensor) -> torch.Tensor:
 def row_kept_set(values: torch.Tensor, ids: torch.Tensor, policy, table: torch.Tensor) -> RowKeptSet:
     """The device sampler's kept set of one candidate row, plus the kernel's guard.
 
-    ``values`` fp32 ``[128]`` and ``ids`` int64 ``[128]`` in lane order; ``policy`` has no presence penalty."""
+    ``values`` fp32 ``[lanes]`` and ``ids`` int64 ``[lanes]`` in lane order (``lanes`` = 32 x TP); ``policy`` has no
+    presence penalty."""
 
-    if tuple(values.shape) != (LANES,) or values.dtype != torch.float32:
-        raise ValueError(f"values must be fp32 [{LANES}], got {values.dtype} {tuple(values.shape)}")
-    if tuple(ids.shape) != (LANES,) or ids.dtype != torch.int64:
-        raise ValueError(f"ids must be int64 [{LANES}], got {ids.dtype} {tuple(ids.shape)}")
+    lanes = int(values.shape[0]) if values.dim() == 1 else -1
+    if lanes not in ADMITTED_LANES or values.dtype != torch.float32:
+        raise ValueError(f"values must be fp32 [{ADMITTED_LANES}], got {values.dtype} {tuple(values.shape)}")
+    if tuple(ids.shape) != (lanes,) or ids.dtype != torch.int64:
+        raise ValueError(f"ids must be int64 [{lanes}], got {ids.dtype} {tuple(ids.shape)}")
     if policy.presence_penalty != 0:
         raise ValueError("mtp_accept v1 takes no presence penalty (the admission keeps penalised requests on the host)")
     table = table.reshape(-1)
@@ -130,7 +145,7 @@ def row_kept_set(values: torch.Tensor, ids: torch.Tensor, policy, table: torch.T
     k_m = int((weights.to(torch.float32) >= _f32(policy.min_weight)).sum())
     kept = max(1, min(k_p, k_m))
     total = int(inclusive[kept - 1])
-    floor_key = int(keys.reshape(LANES // SHARD_LANES, SHARD_LANES).min(dim=1).values.max())
+    floor_key = int(keys.reshape(lanes // SHARD_LANES, SHARD_LANES).min(dim=1).values.max())
     guard_failed = int(keys[order[kept - 1]]) <= floor_key
     top = policy.top_k
     return RowKeptSet(
@@ -201,14 +216,16 @@ def accept_reference(
 ) -> AcceptReference:
     """The kernel's decision on the host.
 
-    ``candidate_rows`` fp32 ``[k + 1, 256]`` (per shard 32 values then 32 ids), ``uniforms`` ``[u_0 .. u_{k-1}, v]``
-    (multiples of ``2**-24``), ``sentinel`` the token the alignment lanes past ``a*`` hold."""
+    ``candidate_rows`` fp32 ``[k + 1, 2 x lanes]`` (per shard 32 values then 32 ids; 256 at TP4), ``uniforms``
+    ``[u_0 .. u_{k-1}, v]`` (multiples of ``2**-24``), ``sentinel`` the token the alignment lanes past ``a*`` hold."""
 
     k = len(drafts)
     if not MIN_DRAFTS <= k <= MAX_DRAFTS:
         raise ValueError(f"a pass proposes {MIN_DRAFTS}..{MAX_DRAFTS} drafts, got {k}")
-    if tuple(candidate_rows.shape) != (k + 1, ROW_LANES) or candidate_rows.dtype != torch.float32:
-        raise ValueError(f"candidate rows must be fp32 [{k + 1}, {ROW_LANES}], got {tuple(candidate_rows.shape)}")
+    width = int(candidate_rows.shape[-1]) if candidate_rows.dim() == 2 else -1
+    if width < 0 or int(candidate_rows.shape[0]) != k + 1 or candidate_rows.dtype != torch.float32:
+        raise ValueError(f"candidate rows must be fp32 [{k + 1}, 2 x lanes], got {tuple(candidate_rows.shape)}")
+    lanes = lanes_of_row(width)
     if len(uniforms) != k + 1:
         raise ValueError(f"{k} drafts take {k + 1} uniforms (u_0 .. u_{k - 1}, v), got {len(uniforms)}")
     uniforms = [_check_uniform(u) for u in uniforms]
@@ -216,9 +233,9 @@ def accept_reference(
         from models.demos.blackhole.qwen38_flash_next.ttnn.device_sampler import weight_table
 
         table = weight_table(policy.temperature)
-    packs = candidate_rows.reshape(k + 1, LANES // SHARD_LANES, 2, SHARD_LANES)
-    values = packs[:, :, 0].reshape(k + 1, LANES).to(torch.float32)
-    ids = packs[:, :, 1].reshape(k + 1, LANES).to(torch.int64)
+    packs = candidate_rows.reshape(k + 1, lanes // SHARD_LANES, 2, SHARD_LANES)
+    values = packs[:, :, 0].reshape(k + 1, lanes).to(torch.float32)
+    ids = packs[:, :, 1].reshape(k + 1, lanes).to(torch.int64)
     weights: list[int] = []
     totals: list[int] = []
     guard_mask = 0
@@ -275,13 +292,15 @@ def mtp_accept(
 ):
     """The decision program; writes the four decision buffers in place and returns ``statistics``.
 
-    ``candidate_rows`` fp32 ROW_MAJOR ``[1,1,k+1,256]``, ``draft_lanes`` fp32 ROW_MAJOR ``[1,1,1,32]``
-    (``[d_1 .. d_k, sentinel ...]``), ``constants`` the sampler tail's."""
+    ``candidate_rows`` fp32 ROW_MAJOR ``[1,1,k+1,2 x lanes]`` (lanes = 32 x TP: 256 wide at TP4, 128 at TP2, 64 at
+    TP1), ``draft_lanes`` fp32 ROW_MAJOR ``[1,1,1,32]`` (``[d_1 .. d_k, sentinel ...]``), ``constants`` the sampler
+    tail's."""
 
     rows = _shape(candidate_rows)[2] if len(_shape(candidate_rows)) == 4 else 0
     if not MIN_DRAFTS + 1 <= rows <= MAX_DRAFTS + 1:
         raise ValueError(f"candidate rows must hold k + 1 in {MIN_DRAFTS + 1}..{MAX_DRAFTS + 1} rows, got {rows}")
-    _expect(candidate_rows, (1, 1, rows, ROW_LANES), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT, "candidate rows")
+    lanes = lanes_of_row(_shape(candidate_rows)[3])
+    _expect(candidate_rows, (1, 1, rows, 2 * lanes), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT, "candidate rows")
     _expect(draft_lanes, TOKEN_ROW_SHAPE, ttnn.float32, ttnn.ROW_MAJOR_LAYOUT, "draft lanes")
     _expect(accept_tile, (1, 1, 1, 1), ttnn.float32, ttnn.TILE_LAYOUT, "accept tile")
     _expect(accept_index, (1, 1, 1, 1), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, "accept index")
@@ -303,9 +322,9 @@ def mtp_accept(
         one,
         [a for tensor in accessed for a in fp.accessor_args(tensor)],
         [(core, [tensor.buffer_address() for tensor in accessed])],
-        named={"cb_stage": CB_STAGE, "rows": rows, "lanes": LANES, "table_size": TABLE_SIZE},
+        named={"cb_stage": CB_STAGE, "rows": rows, "lanes": lanes, "table_size": TABLE_SIZE},
     )
-    pages = -(-stage_bytes(rows) // TILE_BYTES)
+    pages = -(-stage_bytes(rows, lanes) // TILE_BYTES)
     fp.run_program(
         accessed,
         fp.program_descriptor([kernel], cbs=[fp.cb_descriptor(CB_STAGE, ttnn.float32, TILE_BYTES, pages, one)]),
@@ -331,6 +350,9 @@ register(
 )
 
 __all__ = [
+    "ADMITTED_LANES",
+    "LANES",
+    "lanes_of_row",
     "NAME",
     "STATS_LANES",
     "AcceptReference",

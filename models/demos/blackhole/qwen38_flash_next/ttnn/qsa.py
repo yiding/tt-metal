@@ -1,16 +1,21 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
-"""TP4 Qwen Sparse Attention for Qwen3.8-Flash-Next.
+"""Qwen Sparse Attention for Qwen3.8-Flash-Next at TP4 (the validated 1x4 mesh), TP2 (1x2) and TP1 (one device).
 
-24 query heads are sharded six per device; the two K/V heads are pair-grouped (``[kv0, kv0, kv1, kv1]``, then
-sharded); the four 128-wide index queries are sharded one per device, scored with
-:func:`ttnn.experimental.indexer_score_dsa` and summed over TP. Four-token compressed blocks expand back to token
-indices with the incomplete causal tail appended unscored, and ``sparse_sdpa`` reads ``q=[zeros(256)|Q(256)]`` against
-``kv=[V(256)|K(256)]``. ``sparse_sdpa`` needs a row-major cache, so tokens go through a 32-token staging tile written
-with ``update_padded_kv_cache``. States are metadata views over shared append-only caches: bytes past
+24 query heads are sharded ``24 / TP`` per device. Each device holds the K/V heads its query heads read
+(:data:`LOCAL_KV_HEADS`): at TP4 the two heads are pair-grouped (``[kv0, kv0, kv1, kv1]``, then sharded), at TP2 each
+device holds one head, at TP1 the one device holds both. The four 128-wide index queries are sharded ``4 / TP`` per
+device, scored with :func:`ttnn.experimental.indexer_score_dsa` (which sums its local heads) and summed over TP.
+Four-token compressed blocks expand back to token indices with the incomplete causal tail appended unscored, and
+``sparse_sdpa`` reads one row-major cache per device whose rows are ``[V_0 .. V_{n-1} | K_0 .. K_{n-1}]`` for the
+``n`` local KV heads (:data:`KV_ROW_WIDTH`); a query head of local group ``g`` reads ``q = [zeros | Q at K_g]`` and
+takes its output from the ``V_g`` columns, so one call serves every local group (``n = 1``: ``[zeros(256) | Q(256)]``
+against ``[V(256) | K(256)]``). ``sparse_sdpa`` needs a row-major cache, so tokens go through a 32-token staging tile
+written with ``update_padded_kv_cache``. States are metadata views over shared append-only caches: bytes past
 ``next_position`` / ``compressed_blocks`` are ignored and overwritten on replay, so old views stay valid for rollback;
-callers that retain an input state must pass ``retain_input_state``.
+callers that retain an input state must pass ``retain_input_state``. At TP1 every collective is skipped; the MTP verify
+and the lane bodies are TP4 only.
 """
 
 from __future__ import annotations
@@ -35,6 +40,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import (
     MAX_LANES,
     MESH_SHAPE,
     POSITION_INDEX_ROW_SHAPE,
+    TP_SIZE,
     Qwen38MeshContract,
     TensorPlacement,
     chunk_row_tiles,
@@ -45,6 +51,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import (
     tensor_metadata,
 )
 from models.demos.blackhole.qwen38_flash_next.ttnn.decode_matmul import (
+    TWO_WORKER_PROJECTIONS,
     dense_dtype_tag,
     dense_math_fidelity_name,
     dense_weight_name,
@@ -58,47 +65,68 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.decode_matmul import (
 )
 from models.demos.blackhole.qwen38_flash_next.ttnn.prefill_dense import Qwen38TTNNPrefillDense, slab_working_set_bytes
 
-TP_SIZE = 4
+# Every per-device width below follows contracts.TP_SIZE (QWEN38_TP: 4, 2 or 1).
 # The slab scores and selects its blocks in row blocks of this many query rows: the score all-reduce's [4, rows,
 # blocks] transient stays at 32 MB per block at 32k (256 MB at 256k) instead of four times that.
 SLAB_SCORE_BLOCK_ROWS = 512
 TP_AXIS = 1
-STAGING_AXIS = 0  # the admitted mesh is 1x4, so this axis has extent one
+STAGING_AXIS = 0  # the admitted mesh is 1 x TP_SIZE, so this axis has extent one
+# One device has no peer: at TP1 the hidden gather, the block-score all-reduce and the output reduce-scatter are skipped
+# (each is the identity on a single device).
+TP_COLLECTIVES = TP_SIZE > 1
 
 HIDDEN_SIZE = 2560
+LOCAL_HIDDEN_SIZE = HIDDEN_SIZE // TP_SIZE
 QUERY_HEADS = 24
 QUERY_HEADS_PER_DEVICE = QUERY_HEADS // TP_SIZE
 KV_HEADS = 2
-EXPANDED_KV_HEADS = TP_SIZE
+QUERY_HEADS_PER_KV_HEAD = QUERY_HEADS // KV_HEADS
+# The K/V heads a device's query heads read: one at TP4 (devices 0/1 read head 0 and 2/3 head 1, each projecting and
+# caching its own copy) and at TP2 (one head per device), both at TP1.
+LOCAL_KV_HEADS = max(1, KV_HEADS // TP_SIZE)
+LOCAL_GROUP_QUERY_HEADS = QUERY_HEADS_PER_DEVICE // LOCAL_KV_HEADS  # query heads per local K/V head: 6, 12, 12
+EXPANDED_KV_HEADS = TP_SIZE * LOCAL_KV_HEADS
 HEAD_DIM = 256
 ROPE_DIM = 64
 QUERY_WIDTH = QUERY_HEADS * HEAD_DIM
 LOCAL_QUERY_WIDTH = QUERY_WIDTH // TP_SIZE
+# The local K (or V) projection width, and sparse_sdpa's v_dim: the V columns of every local head.
+LOCAL_KV_WIDTH = LOCAL_KV_HEADS * HEAD_DIM
+# One packed cache row, [V_0 .. V_{n-1} | K_0 .. K_{n-1}] over the n local K/V heads: 512 bf16 at TP4/TP2, 1024 at
+# TP1 (2048 bytes per token per layer: the two heads' caches side by side).
+KV_ROW_WIDTH = 2 * LOCAL_KV_WIDTH
+SPARSE_QUERY_HEADS = 32  # sparse_sdpa's query heads: the local heads padded to one tile row of heads
 
 INDEX_QUERY_HEADS = 4
-INDEX_QUERY_HEADS_PER_DEVICE = 1
+INDEX_QUERY_HEADS_PER_DEVICE = INDEX_QUERY_HEADS // TP_SIZE
+if QUERY_HEADS % TP_SIZE or INDEX_QUERY_HEADS % TP_SIZE or QUERY_HEADS_PER_DEVICE > SPARSE_QUERY_HEADS:
+    raise ValueError(f"QSA heads do not shard over TP={TP_SIZE}")
 INDEX_KV_HEADS = 1
 INDEX_HEAD_DIM = 128
 COMPRESS_RATIO = 4
 TOKEN_BUDGET = 2048
 BLOCK_TOPK = TOKEN_BUDGET // COMPRESS_RATIO
 
-# The served fused decode path runs one token's five K = 2560 projections as one DRAM-sharded linear against a merged
-# weight: device d's columns are [index_q_d | index_k | qg_d | k_pair_d | v_pair_d] (index_k is the same on every
-# device), and the fused tails read their windows of the one L1 output shard by first tile.  The five separate
-# weights stay for the composed chain and the prefill chunk path.
+# The served fused decode path (TP4 only: FUSED_TP_ADMITTED) runs one token's five K = 2560 projections as one
+# DRAM-sharded linear against a merged weight: device d's columns are [index_q_d | index_k | qg_d | k_pair_d |
+# v_pair_d] (index_k is the same on every device), and the fused tails read their windows of the one L1 output shard
+# by first tile.  The five separate weights stay for the composed chain and the prefill chunk path; at TP2/TP1 the
+# merged weight is not built.
 PROJECTION_COLUMNS = (
     ("index_q", INDEX_QUERY_HEADS_PER_DEVICE * INDEX_HEAD_DIM),
     ("index_k", INDEX_HEAD_DIM),
     ("qg", 2 * LOCAL_QUERY_WIDTH),
-    ("k", HEAD_DIM),
-    ("v", HEAD_DIM),
+    ("k", LOCAL_KV_WIDTH),
+    ("v", LOCAL_KV_WIDTH),
 )
-PROJECTIONS_WIDTH = sum(width for _, width in PROJECTION_COLUMNS)  # 3840
+PROJECTIONS_WIDTH = sum(width for _, width in PROJECTION_COLUMNS)  # 3840 at TP4
 PROJECTION_FIRST_TILE = {
     name: sum(width for _, width in PROJECTION_COLUMNS[:index]) // ttnn.TILE_SIZE
     for index, (name, _) in enumerate(PROJECTION_COLUMNS)
-}  # index_q 0, index_k 4, qg 8, k 104, v 112
+}  # TP4: index_q 0, index_k 4, qg 8, k 104, v 112
+# The ttnn/fused/qsa_* programs are built for TP4's six local heads, one local K/V head and one index head; at TP2 and
+# TP1 the module runs the composed chains whatever QWEN38_FUSED says (fused.qsa_block.tp_admitted).
+FUSED_TP_ADMITTED = TP_SIZE == 4
 
 MAX_CONTEXT = 262144
 MAX_COMPRESSED_BLOCKS = MAX_CONTEXT // COMPRESS_RATIO
@@ -125,6 +153,14 @@ INDEXER_MASK_VALUE = -3.3895313892515355e38
 KV_ROW_MASK = CACHE_WRITE_ROWS - 1
 KV_BLOCK_START_MASK = 0xFFFFFFFF ^ KV_ROW_MASK
 ALL_ONES_U32 = 0xFFFFFFFF
+
+
+def require_tp4_body(body: str) -> None:
+    """The MTP verify and the batched-lane bodies (and their fused programs) are built for TP4 only: at TP2/TP1 they
+    refuse cleanly (hybrid mode serves text prefill and single-stream decode)."""
+
+    if TP_SIZE != 4:
+        raise NotImplementedError(f"the QSA {body} is TP4 only; this process runs QWEN38_TP={TP_SIZE}")
 
 
 def validate_qsa_cache_capacity(allocated_context: int) -> int:
@@ -288,7 +324,7 @@ def _cache_dir(
         / f"index-{INDEX_SHA256}"
         / f"config-{checkpoint.config.config_sha256}"
         / f"tt-metal-{tt_metal_sha}"
-        / f"mesh-1x4-physical-{physical}"
+        / f"mesh-1x{TP_SIZE}-physical-{physical}"
         / source_kind
         / f"layer-{layer_index:02d}"
     )
@@ -332,7 +368,7 @@ def _retag_tensor(tensor, *, reference, shard_dim: int | None) -> None:
 
 
 def _canonicalize_zero_allocation_topology(tensor, mesh_contract: Qwen38MeshContract) -> None:
-    """Give a ``ttnn.zeros`` result the canonical replicated ``(1, 4)`` topology without moving bytes.
+    """Give a ``ttnn.zeros`` result the canonical replicated ``(1, TP_SIZE)`` topology without moving bytes.
 
     The host fill reports the four workers as one distribution axis while keeping their 2-D mesh coordinates: accept
     only that exact flat representation and relabel it. The device fill (TILE bfloat16/float32 of at least 128 KiB
@@ -348,7 +384,7 @@ def _canonicalize_zero_allocation_topology(tensor, mesh_contract: Qwen38MeshCont
         expected_coordinates = tuple((0, column) for column in range(TP_SIZE))
         if coordinates != expected_coordinates or placements != ("PlacementReplicate",):
             raise RuntimeError(
-                "device zero allocation topology is not the exact flat replicated TP4 form: "
+                f"device zero allocation topology is not the exact flat replicated TP{TP_SIZE} form: "
                 f"distribution={distribution} coordinates={coordinates} placements={placements}"
             )
         tensor.update_tensor_topology(
@@ -361,20 +397,48 @@ def _canonicalize_zero_allocation_topology(tensor, mesh_contract: Qwen38MeshCont
     mesh_contract.validate_tensor(tensor, placement=TensorPlacement.REPLICATED)
 
 
-def _expanded_pair_kv(weight: torch.Tensor) -> torch.Tensor:
-    """Return checkpoint rows as ``[kv0, kv0, kv1, kv1]``.
+def kv_head_of(device: int, slot: int = 0) -> int:
+    """The checkpoint K/V head of local K/V slot ``slot`` on device ``device``: the head the slot's query heads read
+    (TP4: ``device // 2``; TP2: ``device``; TP1: ``slot``)."""
 
-    The resulting four-head tensor can be sharded over TP.  Devices 0/1 then
-    own independent copies of KV head 0 while devices 2/3 own head 1.  This is
-    intentional pair grouping and is represented as a sharded topology.
+    if not (0 <= device < TP_SIZE and 0 <= slot < LOCAL_KV_HEADS):
+        raise ValueError(f"no local K/V slot {slot} on device {device} at TP={TP_SIZE}")
+    return (device * QUERY_HEADS_PER_DEVICE + slot * LOCAL_GROUP_QUERY_HEADS) // QUERY_HEADS_PER_KV_HEAD
+
+
+def _expanded_pair_kv(weight: torch.Tensor) -> torch.Tensor:
+    """Return checkpoint rows as the device-major local K/V heads (:func:`kv_head_of`).
+
+    TP4: ``[kv0, kv0, kv1, kv1]``, so devices 0/1 own independent copies of KV head 0 while devices 2/3 own head 1
+    (intentional pair grouping, represented as a sharded topology). TP2 and TP1: ``[kv0, kv1]``, one head per device
+    or both on the one device. The result shards over TP on its rows.
     """
 
     if tuple(weight.shape) != (KV_HEADS * HEAD_DIM, HIDDEN_SIZE):
         raise ValueError(f"QSA K/V checkpoint weight has unexpected shape {tuple(weight.shape)}")
     heads = weight.reshape(KV_HEADS, HEAD_DIM, HIDDEN_SIZE)
-    return torch.stack((heads[0], heads[0], heads[1], heads[1]), dim=0).reshape(
-        EXPANDED_KV_HEADS * HEAD_DIM, HIDDEN_SIZE
-    )
+    order = [kv_head_of(device, slot) for device in range(TP_SIZE) for slot in range(LOCAL_KV_HEADS)]
+    return torch.stack([heads[head] for head in order], dim=0).reshape(EXPANDED_KV_HEADS * HEAD_DIM, HIDDEN_SIZE)
+
+
+def qsa_device_weight_blocks(
+    qg: torch.Tensor, k: torch.Tensor, v: torch.Tensor, out: torch.Tensor, index_qk: torch.Tensor
+) -> dict[str, tuple[torch.Tensor, int | None]]:
+    """The host ``[1, 1, K_total, N_total]`` blocks of the device projection weights from the checkpoint ``[out, in]``
+    tensors, each with its mesh shard axis (3 or 2; None: replicated): device d's local ``[K, N]`` is the d-th slice
+    (``qg`` heads [q_h | gate_h], the local K/V heads of :func:`_expanded_pair_kv`, ``out`` row-parallel, the device's
+    index-query heads, the one index key replicated)."""
+
+    index_q = index_qk[: INDEX_QUERY_HEADS * INDEX_HEAD_DIM]
+    index_k = index_qk[INDEX_QUERY_HEADS * INDEX_HEAD_DIM :]
+    return {
+        "qg": (qg.transpose(0, 1).reshape(1, 1, HIDDEN_SIZE, 2 * QUERY_WIDTH), 3),
+        "k": (_expanded_pair_kv(k).transpose(0, 1).reshape(1, 1, HIDDEN_SIZE, TP_SIZE * LOCAL_KV_WIDTH), 3),
+        "v": (_expanded_pair_kv(v).transpose(0, 1).reshape(1, 1, HIDDEN_SIZE, TP_SIZE * LOCAL_KV_WIDTH), 3),
+        "out": (out.transpose(0, 1).reshape(1, 1, QUERY_WIDTH, HIDDEN_SIZE), 2),
+        "index_q": (index_q.transpose(0, 1).reshape(1, 1, HIDDEN_SIZE, INDEX_QUERY_HEADS * INDEX_HEAD_DIM), 3),
+        "index_k": (index_k.transpose(0, 1).reshape(1, 1, HIDDEN_SIZE, INDEX_HEAD_DIM), None),
+    }
 
 
 def _merged_projections(
@@ -389,8 +453,8 @@ def _merged_projections(
     per_device = {
         "index_q": index_q.transpose(0, 1).reshape(HIDDEN_SIZE, TP_SIZE, -1),
         "qg": qg.transpose(0, 1).reshape(HIDDEN_SIZE, TP_SIZE, -1),
-        "k": _expanded_pair_kv(k).transpose(0, 1).reshape(HIDDEN_SIZE, TP_SIZE, HEAD_DIM),
-        "v": _expanded_pair_kv(v).transpose(0, 1).reshape(HIDDEN_SIZE, TP_SIZE, HEAD_DIM),
+        "k": _expanded_pair_kv(k).transpose(0, 1).reshape(HIDDEN_SIZE, TP_SIZE, LOCAL_KV_WIDTH),
+        "v": _expanded_pair_kv(v).transpose(0, 1).reshape(HIDDEN_SIZE, TP_SIZE, LOCAL_KV_WIDTH),
     }
     replicated = {"index_k": index_k.transpose(0, 1)}
     blocks = []
@@ -434,7 +498,8 @@ def qsa_selection_geometry(context_length: int) -> Qwen38QSASelectionGeometry:
 
 @dataclass(frozen=True)
 class Qwen38TTNNQSAWeights:
-    """Static BF16 QSA tensors with exact TP4 placement."""
+    """Static QSA tensors with the exact placement of the process's TP (``k_pair_grouped`` / ``v_pair_grouped``: the
+    device's local K/V heads, :func:`_expanded_pair_kv`)."""
 
     source_kind: str
     layer_index: int
@@ -572,29 +637,30 @@ class Qwen38TTNNQSAWeights:
 
         # Projection weights are DRAM width-sharded for the decode matmul program, under tensorbin names no interleaved
         # cache uses.
+        blocks = qsa_device_weight_blocks(qg, k, v, out, index_qk)
         qg_tt = upload(
-            qg.transpose(0, 1).reshape(1, 1, HIDDEN_SIZE, 2 * QUERY_WIDTH),
+            blocks["qg"][0],
             "qg_dram_sharded",
             output_mapper,
             dram_sharded_weight_memory_config(mesh_device, HIDDEN_SIZE, 2 * LOCAL_QUERY_WIDTH),
             dtype=weight_dtype,
         )
         k_tt = upload(
-            _expanded_pair_kv(k).transpose(0, 1).reshape(1, 1, HIDDEN_SIZE, TP_SIZE * HEAD_DIM),
+            blocks["k"][0],
             "k_pair_grouped_dram_sharded",
             output_mapper,
-            dram_sharded_weight_memory_config(mesh_device, HIDDEN_SIZE, HEAD_DIM),
+            dram_sharded_weight_memory_config(mesh_device, HIDDEN_SIZE, LOCAL_KV_WIDTH),
             dtype=weight_dtype,
         )
         v_tt = upload(
-            _expanded_pair_kv(v).transpose(0, 1).reshape(1, 1, HIDDEN_SIZE, TP_SIZE * HEAD_DIM),
+            blocks["v"][0],
             "v_pair_grouped_dram_sharded",
             output_mapper,
-            dram_sharded_weight_memory_config(mesh_device, HIDDEN_SIZE, HEAD_DIM),
+            dram_sharded_weight_memory_config(mesh_device, HIDDEN_SIZE, LOCAL_KV_WIDTH),
             dtype=weight_dtype,
         )
         out_tt = upload(
-            out.transpose(0, 1).reshape(1, 1, QUERY_WIDTH, HIDDEN_SIZE),
+            blocks["out"][0],
             "out_dram_sharded",
             input_mapper,
             dram_sharded_weight_memory_config(mesh_device, LOCAL_QUERY_WIDTH, HIDDEN_SIZE),
@@ -604,26 +670,31 @@ class Qwen38TTNNQSAWeights:
         index_q = index_qk[: INDEX_QUERY_HEADS * INDEX_HEAD_DIM]
         index_k = index_qk[INDEX_QUERY_HEADS * INDEX_HEAD_DIM :]
         index_q_tt = upload(
-            index_q.transpose(0, 1).reshape(1, 1, HIDDEN_SIZE, INDEX_QUERY_HEADS * INDEX_HEAD_DIM),
+            blocks["index_q"][0],
             "index_q_dram_sharded",
             output_mapper,
             dram_sharded_weight_memory_config(mesh_device, HIDDEN_SIZE, INDEX_QUERY_HEADS_PER_DEVICE * INDEX_HEAD_DIM),
             dtype=weight_dtype,
         )
         index_k_tt = upload(
-            index_k.transpose(0, 1).reshape(1, 1, HIDDEN_SIZE, INDEX_HEAD_DIM),
+            blocks["index_k"][0],
             "index_k_dram_sharded",
             replicate_mapper,
             dram_sharded_weight_memory_config(mesh_device, HIDDEN_SIZE, INDEX_HEAD_DIM),
             dtype=weight_dtype,
         )
         # The served fused path's one-linear form of the five projections above: the same device blocks side by side.
-        projections_tt = upload(
-            _merged_projections(qg, k, v, index_q, index_k),
-            "qsa_proj_dram_sharded",
-            output_mapper,
-            dram_sharded_weight_memory_config(mesh_device, HIDDEN_SIZE, PROJECTIONS_WIDTH),
-            dtype=weight_dtype,
+        # Only the TP4 fused tails read it; at TP2/TP1 it is not built (the chains run the five linears).
+        projections_tt = (
+            upload(
+                _merged_projections(qg, k, v, index_q, index_k),
+                "qsa_proj_dram_sharded",
+                output_mapper,
+                dram_sharded_weight_memory_config(mesh_device, HIDDEN_SIZE, PROJECTIONS_WIDTH),
+                dtype=weight_dtype,
+            )
+            if FUSED_TP_ADMITTED
+            else None
         )
 
         # Qwen4Exp norms are zero-centred: the checkpoint stores delta-gamma.
@@ -641,7 +712,8 @@ class Qwen38TTNNQSAWeights:
         mesh_contract.validate_tensor(v_tt, placement=TensorPlacement.KV_PAIR_GROUPED, shard_dim=3)
         mesh_contract.validate_tensor(out_tt, placement=TensorPlacement.HEAD_SHARDED, shard_dim=2)
         mesh_contract.validate_tensor(index_q_tt, placement=TensorPlacement.HEAD_SHARDED, shard_dim=3)
-        mesh_contract.validate_tensor(projections_tt, placement=TensorPlacement.HEAD_SHARDED, shard_dim=3)
+        if projections_tt is not None:
+            mesh_contract.validate_tensor(projections_tt, placement=TensorPlacement.HEAD_SHARDED, shard_dim=3)
         for value in (index_k_tt, q_norm_tt, k_norm_tt, index_q_norm_tt, index_k_norm_tt):
             mesh_contract.validate_tensor(value, placement=TensorPlacement.REPLICATED)
         result = cls(
@@ -695,10 +767,16 @@ class Qwen38TTNNQSAWeights:
             raise RuntimeError(f"unknown QSA weight source {self.source_kind!r}")
         expected = (
             ("qg", self.qg, TensorPlacement.HEAD_SHARDED, 3, (1, 1, HIDDEN_SIZE, 2 * LOCAL_QUERY_WIDTH)),
-            ("k", self.k_pair_grouped, TensorPlacement.KV_PAIR_GROUPED, 3, (1, 1, HIDDEN_SIZE, HEAD_DIM)),
-            ("v", self.v_pair_grouped, TensorPlacement.KV_PAIR_GROUPED, 3, (1, 1, HIDDEN_SIZE, HEAD_DIM)),
+            ("k", self.k_pair_grouped, TensorPlacement.KV_PAIR_GROUPED, 3, (1, 1, HIDDEN_SIZE, LOCAL_KV_WIDTH)),
+            ("v", self.v_pair_grouped, TensorPlacement.KV_PAIR_GROUPED, 3, (1, 1, HIDDEN_SIZE, LOCAL_KV_WIDTH)),
             ("out", self.out, TensorPlacement.HEAD_SHARDED, 2, (1, 1, LOCAL_QUERY_WIDTH, HIDDEN_SIZE)),
-            ("index_q", self.index_q, TensorPlacement.HEAD_SHARDED, 3, (1, 1, HIDDEN_SIZE, INDEX_HEAD_DIM)),
+            (
+                "index_q",
+                self.index_q,
+                TensorPlacement.HEAD_SHARDED,
+                3,
+                (1, 1, HIDDEN_SIZE, INDEX_QUERY_HEADS_PER_DEVICE * INDEX_HEAD_DIM),
+            ),
         )
         if self.projections is not None:
             # a dim-3 shard like qg is the topology the contract checks; the column windows inside keep their own
@@ -1305,7 +1383,7 @@ class Qwen38TTNNQSAChunkConstants:
                     for block in range(0 if slab else chunk_blocks(rows))
                 ),
                 zero_value_half_rows=upload_bf16(
-                    torch.zeros(1, QUERY_HEADS_PER_DEVICE, rows, HEAD_DIM), "QSA chunk zero value half rows"
+                    torch.zeros(1, LOCAL_GROUP_QUERY_HEADS, rows, HEAD_DIM), "QSA chunk zero value half rows"
                 ),
                 arange_blocks_row=upload_uint32("arange_blocks_row", ttnn.TILE_LAYOUT),
                 row_index_col=upload_uint32("row_index_col"),
@@ -3038,7 +3116,7 @@ class Qwen38TTNNQSALaneVerifyState:
 
 
 class Qwen38TTNNQSA:
-    """One exact global-B1 QSA decode layer on an admitted 1x4 mesh."""
+    """One exact global-B1 QSA decode layer on an admitted 1 x TP_SIZE mesh."""
 
     max_context = MAX_CONTEXT
     allocated_context = MAX_CONTEXT
@@ -3154,18 +3232,26 @@ class Qwen38TTNNQSA:
         # one eight-core activation shard of the gathered hidden state.
         workers = validate_decode_dram_workers(decode_dram_workers_per_bank)
         self.decode_dram_workers_per_bank = workers
+        # Two readers per bank serve only the (K, N) the decode_matmul table qualified (the TP4 query-gate and output
+        # projections); the TP2/TP1 widths run one reader.
+        qg_workers = workers if (HIDDEN_SIZE, 2 * LOCAL_QUERY_WIDTH) in TWO_WORKER_PROJECTIONS else 1
+        out_workers = workers if (LOCAL_QUERY_WIDTH, HIDDEN_SIZE) in TWO_WORKER_PROJECTIONS else 1
         validate_dram_sharded_weight(
-            weights.qg, mesh_device, HIDDEN_SIZE, 2 * LOCAL_QUERY_WIDTH, num_workers_per_dram_bank=workers
+            weights.qg, mesh_device, HIDDEN_SIZE, 2 * LOCAL_QUERY_WIDTH, num_workers_per_dram_bank=qg_workers
         )
         validate_dram_sharded_weight(
-            weights.out, mesh_device, LOCAL_QUERY_WIDTH, HIDDEN_SIZE, num_workers_per_dram_bank=workers
+            weights.out, mesh_device, LOCAL_QUERY_WIDTH, HIDDEN_SIZE, num_workers_per_dram_bank=out_workers
         )
         self.hidden_act_memory_config, self.qg_program_config = dram_sharded_matmul_configs(
-            mesh_device, HIDDEN_SIZE, 2 * LOCAL_QUERY_WIDTH, num_cores=8, num_workers_per_dram_bank=workers
+            mesh_device, HIDDEN_SIZE, 2 * LOCAL_QUERY_WIDTH, num_cores=8, num_workers_per_dram_bank=qg_workers
         )
-        _, self.kv_program_config = dram_sharded_matmul_configs(mesh_device, HIDDEN_SIZE, HEAD_DIM, num_cores=8)
+        _, self.kv_program_config = dram_sharded_matmul_configs(mesh_device, HIDDEN_SIZE, LOCAL_KV_WIDTH, num_cores=8)
+        # index_k is one 128-wide head everywhere; index_q is the device's INDEX_QUERY_HEADS_PER_DEVICE heads
         _, self.index_program_config = dram_sharded_matmul_configs(
             mesh_device, HIDDEN_SIZE, INDEX_HEAD_DIM, num_cores=8
+        )
+        _, self.index_q_program_config = dram_sharded_matmul_configs(
+            mesh_device, HIDDEN_SIZE, INDEX_QUERY_HEADS_PER_DEVICE * INDEX_HEAD_DIM, num_cores=8
         )
         # the served fused path's merged projection (_project_merged): one reader per bank whatever the builder's
         # count (3840 columns are not in the two-reader table), 15 output tiles per storage core, no padding
@@ -3177,11 +3263,15 @@ class Qwen38TTNNQSA:
             mesh_device, HIDDEN_SIZE, PROJECTIONS_WIDTH, num_cores=8
         )
         self.out_act_memory_config, self.out_program_config = dram_sharded_matmul_configs(
-            mesh_device, LOCAL_QUERY_WIDTH, HIDDEN_SIZE, num_cores=16, num_workers_per_dram_bank=workers
+            mesh_device, LOCAL_QUERY_WIDTH, HIDDEN_SIZE, num_cores=16, num_workers_per_dram_bank=out_workers
         )
 
+        # indexer_score_dsa's per-head weights [1, 1, Sq, Hi]: 1/sqrt(128) for every local index head (the kernel sums
+        # its heads' ReLU scores; the TP sum follows)
         self.index_gate = ttnn.from_torch(
-            torch.full((1, 1, ttnn.TILE_SIZE, 1), INDEX_HEAD_DIM**-0.5, dtype=torch.bfloat16),
+            torch.full(
+                (1, 1, ttnn.TILE_SIZE, INDEX_QUERY_HEADS_PER_DEVICE), INDEX_HEAD_DIM**-0.5, dtype=torch.bfloat16
+            ),
             dtype=ttnn.bfloat16,
             layout=ttnn.TILE_LAYOUT,
             device=mesh_device,
@@ -3189,11 +3279,13 @@ class Qwen38TTNNQSA:
             mesh_mapper=replicate_tensor_2d_mesh_mapper(mesh_device),
         )
         mesh_contract.validate_tensor(self.index_gate, placement=TensorPlacement.REPLICATED)
-        _require_shape(self.index_gate, (1, 1, ttnn.TILE_SIZE, 1), "QSA index score gate")
+        _require_shape(
+            self.index_gate, (1, 1, ttnn.TILE_SIZE, INDEX_QUERY_HEADS_PER_DEVICE), "QSA index score gate"
+        )
         if self.index_gate.dtype != ttnn.bfloat16 or self.index_gate.layout != ttnn.TILE_LAYOUT:
             raise RuntimeError("QSA index score gate must be BF16 TILE")
-        # The zero V half of the sparse_sdpa query row, one per local head.
-        self.zero_value_half = self._allocate_replicated_tile_zeros((1, QUERY_HEADS_PER_DEVICE, 1, HEAD_DIM))
+        # One zero head-dim block of the sparse_sdpa query rows of one local K/V group (the V half at one local head).
+        self.zero_value_half = self._allocate_replicated_tile_zeros((1, LOCAL_GROUP_QUERY_HEADS, 1, HEAD_DIM))
         self.uint32_rows = {
             name: _upload_uint32(mesh_device, mesh_contract, values, layout=ttnn.ROW_MAJOR_LAYOUT)
             for name, values in qsa_row_constants().items()
@@ -3214,23 +3306,26 @@ class Qwen38TTNNQSA:
         # chain methods below stay the composed reference it is gated against.
         from models.demos.blackhole.qwen38_flash_next.ttnn import fused as fused_kernels
 
-        if fused_kernels.enabled("qsa_index_tail"):
+        # The programs are admitted at TP4 only (their head, K/V and device counts are TP4's): at TP2/TP1 every
+        # handle stays None and the composed chains serve, whatever QWEN38_FUSED / QWEN38_FUSED_OFF say.
+        fused_admitted = fused_kernels.qsa_block.tp_admitted()
+        if fused_admitted and fused_kernels.enabled("qsa_index_tail"):
             self._index_tail_fused = fused_kernels.kernel("qsa_index_tail").fused
-        if fused_kernels.enabled("qsa_main_tail"):
+        if fused_admitted and fused_kernels.enabled("qsa_main_tail"):
             self._main_tail_fused = fused_kernels.kernel("qsa_main_tail").fused
             self._post_attention_fused = fused_kernels.kernel("qsa_post_attention").fused
-        elif fused_kernels.enabled("qsa_post_attention"):
+        elif fused_admitted and fused_kernels.enabled("qsa_post_attention"):
             raise ValueError(
                 "qsa_post_attention reads the gates from the fused main tail's qg shard: enable qsa_main_tail too"
             )
-        if fused_kernels.enabled("qsa_widen_partial"):
+        if fused_admitted and fused_kernels.enabled("qsa_widen_partial"):
             self._widen_partial_fused = fused_kernels.kernel("qsa_widen_partial").fused
-        if fused_kernels.enabled("qsa_selection_row"):
+        if fused_admitted and fused_kernels.enabled("qsa_selection_row"):
             self._selection_row_fused = fused_kernels.kernel("qsa_selection_row").fused
-        if fused_kernels.enabled("qsa_score_merge"):
+        if fused_admitted and fused_kernels.enabled("qsa_score_merge"):
             self._score_merge_fused = fused_kernels.kernel("qsa_score_merge").fused
             self._lane_score_rows_of = fused_kernels.qsa_block.lane_score_rows_of
-        if fused_kernels.enabled("qsa_rows"):
+        if fused_admitted and fused_kernels.enabled("qsa_rows"):
             # the verify-form rows family (forward_verify_generic's glue on the 32-row tile), program by program
             self._rows_fused = fused_kernels.qsa_rows
             self._post_attention_rows_admits = fused_kernels.qsa_rows.post_attention_rows_admits
@@ -3389,7 +3484,7 @@ class Qwen38TTNNQSA:
         for _ in range(count):
             self._trace_rollover_staging.append(
                 self._allocate_pair_grouped(
-                    (1, 1, CACHE_WRITE_ROWS, 2 * HEAD_DIM),
+                    (1, 1, CACHE_WRITE_ROWS, KV_ROW_WIDTH),
                     layout=ttnn.ROW_MAJOR_LAYOUT,
                 )
             )
@@ -3432,7 +3527,7 @@ class Qwen38TTNNQSA:
     def _take_next_kv_staging(self) -> Any:
         if not self._trace_input_retention_active:
             return self._allocate_pair_grouped(
-                (1, 1, CACHE_WRITE_ROWS, 2 * HEAD_DIM),
+                (1, 1, CACHE_WRITE_ROWS, KV_ROW_WIDTH),
                 layout=ttnn.ROW_MAJOR_LAYOUT,
             )
         if not self._trace_rollover_staging:
@@ -3454,11 +3549,11 @@ class Qwen38TTNNQSA:
         """Allocate this layer's persistent caches and empty decode staging."""
 
         packed_kv = self._allocate_pair_grouped(
-            (1, 1, self.allocated_context, 2 * HEAD_DIM),
+            (1, 1, self.allocated_context, KV_ROW_WIDTH),
             layout=ttnn.ROW_MAJOR_LAYOUT,
         )
         compressed = self._allocate_replicated_tile_zeros((1, 1, self.allocated_compressed_blocks, INDEX_HEAD_DIM))
-        staging = self._allocate_pair_grouped((1, 1, CACHE_WRITE_ROWS, 2 * HEAD_DIM), layout=ttnn.ROW_MAJOR_LAYOUT)
+        staging = self._allocate_pair_grouped((1, 1, CACHE_WRITE_ROWS, KV_ROW_WIDTH), layout=ttnn.ROW_MAJOR_LAYOUT)
         epoch = self._next_epoch
         self._next_epoch += 1
         self._live_epochs.add(epoch)
@@ -3510,13 +3605,13 @@ class Qwen38TTNNQSA:
             layer_index=self.layer_index,
             epoch=epoch,
             packed_kv_cache=self._allocate_pair_grouped(
-                (1, 1, self.allocated_context, 2 * HEAD_DIM),
+                (1, 1, self.allocated_context, KV_ROW_WIDTH),
                 layout=ttnn.ROW_MAJOR_LAYOUT,
             ),
             compressed_index_cache=self._allocate_replicated_tile_zeros(
                 (1, 1, self.allocated_compressed_blocks + ttnn.TILE_SIZE, INDEX_HEAD_DIM)
             ),
-            kv_staging=self._allocate_pair_grouped((1, 1, CACHE_WRITE_ROWS, 2 * HEAD_DIM), layout=ttnn.TILE_LAYOUT),
+            kv_staging=self._allocate_pair_grouped((1, 1, CACHE_WRITE_ROWS, KV_ROW_WIDTH), layout=ttnn.TILE_LAYOUT),
             raw_key_ring=self._allocate_replicated_tile_zeros((1, 1, CACHE_WRITE_ROWS, INDEX_HEAD_DIM)),
         )
 
@@ -3545,13 +3640,13 @@ class Qwen38TTNNQSA:
         if state.epoch not in self._live_generic_epochs:
             raise ValueError(f"QSA generic state epoch {state.epoch} was not allocated by this module")
         expected = (
-            ("packed QSA cache", state.packed_kv_cache, (1, 1, self.allocated_context, 2 * HEAD_DIM)),
+            ("packed QSA cache", state.packed_kv_cache, (1, 1, self.allocated_context, KV_ROW_WIDTH)),
             (
                 "compressed index cache",
                 state.compressed_index_cache,
                 (1, 1, self.allocated_compressed_blocks + ttnn.TILE_SIZE, INDEX_HEAD_DIM),
             ),
-            ("QSA KV staging", state.kv_staging, (1, 1, CACHE_WRITE_ROWS, 2 * HEAD_DIM)),
+            ("QSA KV staging", state.kv_staging, (1, 1, CACHE_WRITE_ROWS, KV_ROW_WIDTH)),
             ("QSA raw-key ring", state.raw_key_ring, (1, 1, CACHE_WRITE_ROWS, INDEX_HEAD_DIM)),
         )
         for label, tensor, shape in expected:
@@ -3764,7 +3859,7 @@ class Qwen38TTNNQSA:
             self.mesh_contract.validate_tensor(state.raw_index_tail, placement=TensorPlacement.REPLICATED)
         _require_shape(
             state.packed_kv_cache,
-            (1, 1, self.allocated_context, 2 * HEAD_DIM),
+            (1, 1, self.allocated_context, KV_ROW_WIDTH),
             "packed QSA cache",
         )
         _require_shape(
@@ -3772,7 +3867,7 @@ class Qwen38TTNNQSA:
             (1, 1, self.allocated_compressed_blocks, INDEX_HEAD_DIM),
             "compressed index cache",
         )
-        _require_shape(state.kv_staging, (1, 1, CACHE_WRITE_ROWS, 2 * HEAD_DIM), "QSA KV staging")
+        _require_shape(state.kv_staging, (1, 1, CACHE_WRITE_ROWS, KV_ROW_WIDTH), "QSA KV staging")
         self.mesh_contract.validate_tensor(
             state.packed_kv_cache, placement=TensorPlacement.KV_PAIR_GROUPED, shard_dim=1
         )
@@ -3845,18 +3940,238 @@ class Qwen38TTNNQSA:
             raise RuntimeError("source sparse QSA indices must be UINT32 ROW_MAJOR")
         self.mesh_contract.validate_tensor(selection.sparse_indices, placement=TensorPlacement.REPLICATED)
 
+    def _gather_hidden(self, hidden_sharded, memory_config):
+        """The TP all-gather of the hidden-sharded rows into ``memory_config``; at TP1 the rows are already the whole
+        hidden state and are copied there (a new tensor: the caller releases it, the input stays the caller's)."""
+
+        if TP_COLLECTIVES:
+            return ttnn.all_gather(hidden_sharded, dim=3, cluster_axis=TP_AXIS, memory_config=memory_config)
+        if memory_config == ttnn.DRAM_MEMORY_CONFIG:
+            full_hidden = ttnn.clone(hidden_sharded, memory_config=memory_config)
+        else:
+            full_hidden = ttnn.to_memory_config(hidden_sharded, memory_config)
+        if same_buffer(full_hidden, hidden_sharded):
+            raise RuntimeError("QSA TP1 hidden copy returned its input")
+        _retag_tensor(full_hidden, reference=hidden_sharded, shard_dim=None)
+        return full_hidden
+
+    def _sum_partials(self, partial):
+        """The TP sum (all_reduce, DRAM) of per-device partial rows already marked local partial; consumes
+        ``partial``. At TP1 the one partial is the sum."""
+
+        if not TP_COLLECTIVES:
+            return partial
+        total = ttnn.all_reduce(
+            partial,
+            cluster_axis=TP_AXIS,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            topology=self.collective_topology,
+        )
+        _deallocate(partial)
+        return total
+
+    def _scatter_output(self, local_partial, full_hidden, rows: int):
+        """The out-projection's BF16 DRAM partial ``[1, 1, rows, 2560]`` -> the hidden-sharded BF16 output
+        ``[1, 1, rows, 2560 / TP]``; consumes ``local_partial``.
+
+        ttnn.reduce_scatter accumulates in its operand dtype at every hop of the line, so BF16 partials would round at
+        every hop: the partials are widened to FP32 (exact), summed in FP32 and the shard rounded to BF16 once, an FP32
+        host sum of the same partials up to that one rounding. At TP1 the partial is the output (the FP32 round trip
+        of one partial is the identity)."""
+
+        self.mesh_contract.mark_local_partial(
+            local_partial, replicated_reference=full_hidden, expected_shape=(1, 1, rows, HIDDEN_SIZE)
+        )
+        if not TP_COLLECTIVES:
+            _retag_tensor(local_partial, reference=full_hidden, shard_dim=3)
+            self.mesh_contract.validate_tensor(local_partial, placement=TensorPlacement.HIDDEN_SHARDED, shard_dim=3)
+            return local_partial
+        local_partial_fp32 = ttnn.typecast(local_partial, ttnn.float32, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        _deallocate(local_partial)
+        return self._scatter_fp32_partial(local_partial_fp32, full_hidden, rows)
+
+    def _scatter_fp32_partial(self, local_partial_fp32, full_hidden, rows: int):
+        """:meth:`_scatter_output` from the FP32 partial on (the fused widen's output); TP > 1 only."""
+
+        self.mesh_contract.mark_local_partial(
+            local_partial_fp32, replicated_reference=full_hidden, expected_shape=(1, 1, rows, HIDDEN_SIZE)
+        )
+        output_fp32 = ttnn.reduce_scatter(
+            local_partial_fp32,
+            dim=3,
+            cluster_axis=TP_AXIS,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            topology=self.collective_topology,
+        )
+        _deallocate(local_partial_fp32)
+        self.mesh_contract.mark_collective_shard(
+            output_fp32,
+            replicated_reference=full_hidden,
+            shard_dim=3,
+            expected_local_shape=(1, 1, rows, LOCAL_HIDDEN_SIZE),
+        )
+        if output_fp32.dtype != ttnn.float32:
+            raise RuntimeError(f"QSA output reduce_scatter must sum FP32 partials, got {tensor_metadata(output_fp32)}")
+        output = ttnn.typecast(output_fp32, ttnn.bfloat16, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        _retag_tensor(output, reference=output_fp32, shard_dim=3)
+        _deallocate(output_fp32)
+        return output
+
+    @staticmethod
+    def _split_heads(flat, heads: int, width: int, rows: int):
+        """``[1, 1, rows, heads * width]`` TILE -> ``[1, heads, rows, width]``: whole-tile column slices stacked on dim
+        1 (literal bounds, no padded intermediate); consumes ``flat``. One head: ``flat`` itself."""
+
+        if heads == 1:
+            return flat
+        parts = [
+            ttnn.slice(flat, (0, 0, 0, h * width), (1, 1, rows, (h + 1) * width), memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            for h in range(heads)
+        ]
+        _deallocate(flat)
+        stacked = ttnn.concat(parts, dim=1, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        _deallocate(*parts)
+        return stacked
+
+    @staticmethod
+    def _merge_heads(stacked, heads: int, width: int, rows: int):
+        """The inverse of :meth:`_split_heads`; consumes ``stacked``."""
+
+        if heads == 1:
+            return stacked
+        parts = [
+            ttnn.slice(stacked, (0, h, 0, 0), (1, h + 1, rows, width), memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            for h in range(heads)
+        ]
+        _deallocate(stacked)
+        flat = ttnn.concat(parts, dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        _deallocate(*parts)
+        return flat
+
+    def _normed_rotated_keys(self, key, cos, sin, rows: int, reference):
+        """The local keys ``[1, 1, rows, LOCAL_KV_WIDTH]`` -> per-head RMS norm and partial RoPE, back in the same
+        flat layout (the K half of the packed cache row); consumes ``key``."""
+
+        heads = self._split_heads(key, LOCAL_KV_HEADS, HEAD_DIM, rows)
+        _retag_tensor(heads, reference=reference, shard_dim=1)
+        normed = ttnn.rms_norm(
+            heads,
+            epsilon=self.rms_norm_eps,
+            weight=self.weights.k_norm,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            compute_kernel_config=self.compute_config,
+        )
+        _deallocate(heads)
+        rotated = apply_partial_rope_prefill(normed, cos, sin, LOCAL_KV_HEADS, ROPE_DIM)
+        _deallocate(normed)
+        flat = self._merge_heads(rotated, LOCAL_KV_HEADS, HEAD_DIM, rows)
+        _retag_tensor(flat, reference=reference, shard_dim=1)
+        self.mesh_contract.validate_tensor(flat, placement=TensorPlacement.KV_PAIR_GROUPED, shard_dim=1)
+        _require_shape(flat, (1, 1, rows, LOCAL_KV_WIDTH), "rotated local QSA keys")
+        return flat
+
+    def _sparse_query(self, query, zero_block, rows: int, reference):
+        """The rotated local queries ``[1, Hq, rows, 256]`` (TILE) -> sparse_sdpa's ROW_MAJOR ``[1, 32, rows,
+        KV_ROW_WIDTH]`` query: a head of local K/V group ``g`` is zero except for ``Q`` at the ``K_g`` columns of the
+        packed row ``[V_0 .. V_{n-1} | K_0 .. K_{n-1}]``; the heads past Hq are zero. ``zero_block`` is one group's zero
+        ``[1, LOCAL_GROUP_QUERY_HEADS, rows, 256]``. Consumes ``query``."""
+
+        if LOCAL_KV_HEADS == 1:
+            sparse_query_tiled = ttnn.concat([zero_block, query], dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            _deallocate(query)
+        else:
+            groups = []
+            for group in range(LOCAL_KV_HEADS):
+                group_query = ttnn.slice(
+                    query,
+                    (0, group * LOCAL_GROUP_QUERY_HEADS, 0, 0),
+                    (1, (group + 1) * LOCAL_GROUP_QUERY_HEADS, rows, HEAD_DIM),
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                )
+                pieces = (
+                    [zero_block] * (LOCAL_KV_HEADS + group)
+                    + [group_query]
+                    + [zero_block] * (LOCAL_KV_HEADS - 1 - group)
+                )
+                groups.append(ttnn.concat(pieces, dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG))
+                _deallocate(group_query)
+            _deallocate(query)
+            sparse_query_tiled = ttnn.concat(groups, dim=1, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            _deallocate(*groups)
+        _retag_tensor(sparse_query_tiled, reference=reference, shard_dim=1)
+        _require_shape(
+            sparse_query_tiled, (1, QUERY_HEADS_PER_DEVICE, rows, KV_ROW_WIDTH), "local sparse QSA query rows"
+        )
+        sparse_query_row_major = ttnn.to_layout(
+            sparse_query_tiled, ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG
+        )
+        _deallocate(sparse_query_tiled)
+        # the zero heads appended in ROW_MAJOR, whose device pad is one program on any dim: +0.0 bf16 everywhere Q is not
+        sparse_query = ttnn.pad(
+            sparse_query_row_major,
+            [(0, 0), (0, SPARSE_QUERY_HEADS - QUERY_HEADS_PER_DEVICE), (0, 0), (0, 0)],
+            0.0,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        _deallocate(sparse_query_row_major)
+        _retag_tensor(sparse_query, reference=reference, shard_dim=1)
+        _require_shape(sparse_query, (1, SPARSE_QUERY_HEADS, rows, KV_ROW_WIDTH), "padded sparse QSA query rows")
+        if sparse_query.layout != ttnn.ROW_MAJOR_LAYOUT:
+            raise RuntimeError(f"padded sparse QSA query rows must be ROW_MAJOR, got {tensor_metadata(sparse_query)}")
+        return sparse_query
+
+    def _sparse_sdpa(self, sparse_query, packed_kv_cache, sparse_indices):
+        """sparse_sdpa of the padded query over the packed cache rows the indices name; its ``[1, 32, rows,
+        LOCAL_KV_WIDTH]`` ROW_MAJOR output holds every local group's V columns. Consumes ``sparse_query``."""
+
+        sparse_output = ttnn.transformer.sparse_sdpa(
+            sparse_query,
+            packed_kv_cache,
+            sparse_indices,
+            LOCAL_KV_WIDTH,
+            kv_format=ttnn.transformer.SparseKVFormat.BF16,
+            scale=HEAD_DIM**-0.5,
+            k_chunk_size=ttnn.TILE_SIZE,
+            compute_kernel_config=self.compute_config,
+        )
+        _deallocate(sparse_query)
+        return sparse_output
+
+    @staticmethod
+    def _local_attention_heads(sparse_output, rows: int):
+        """sparse_sdpa's output -> the local heads' attention ``[1, Hq, rows, 256]`` ROW_MAJOR: group ``g``'s heads
+        take the ``V_g`` columns; consumes ``sparse_output``."""
+
+        if LOCAL_KV_HEADS == 1:
+            local = ttnn.slice(
+                sparse_output,
+                (0, 0, 0, 0),
+                (1, QUERY_HEADS_PER_DEVICE, rows, HEAD_DIM),
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+            _deallocate(sparse_output)
+            return local
+        groups = [
+            ttnn.slice(
+                sparse_output,
+                (0, group * LOCAL_GROUP_QUERY_HEADS, 0, group * HEAD_DIM),
+                (1, (group + 1) * LOCAL_GROUP_QUERY_HEADS, rows, (group + 1) * HEAD_DIM),
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+            for group in range(LOCAL_KV_HEADS)
+        ]
+        _deallocate(sparse_output)
+        local = ttnn.concat(groups, dim=1, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        _deallocate(*groups)
+        return local
+
     def _all_gather_hidden(self, hidden_sharded):
-        _require_shape(hidden_sharded, (1, 1, 1, HIDDEN_SIZE // TP_SIZE), "QSA hidden input")
+        _require_shape(hidden_sharded, (1, 1, 1, LOCAL_HIDDEN_SIZE), "QSA hidden input")
         self.mesh_contract.validate_tensor(hidden_sharded, placement=TensorPlacement.HIDDEN_SHARDED, shard_dim=3)
         # The gather writes the eight-core activation shard the index and main
         # projections read; the tensor stays allocated through the layer (20 KB
         # per core), as the GDN and MoE gathers do.
-        full_hidden = ttnn.all_gather(
-            hidden_sharded,
-            dim=3,
-            cluster_axis=TP_AXIS,
-            memory_config=self.hidden_act_memory_config,
-        )
+        full_hidden = self._gather_hidden(hidden_sharded, self.hidden_act_memory_config)
         _require_shape(full_hidden, (1, 1, 1, HIDDEN_SIZE), "QSA hidden all-gather")
         self.mesh_contract.validate_tensor(full_hidden, placement=TensorPlacement.REPLICATED)
         return full_hidden
@@ -3866,7 +4181,7 @@ class Qwen38TTNNQSA:
             full_hidden,
             self.weights.index_q,
             memory_config=ttnn.L1_WIDTH_SHARDED_MEMORY_CONFIG,
-            program_config=self.index_program_config,
+            program_config=self.index_q_program_config,
             compute_kernel_config=self.projection_compute_config,
         )
         raw_key_ws = ttnn.linear(
@@ -3881,8 +4196,9 @@ class Qwen38TTNNQSA:
         _deallocate(index_q_ws, raw_key_ws)
         self.mesh_contract.validate_tensor(index_q, placement=TensorPlacement.HEAD_SHARDED, shard_dim=3)
         self.mesh_contract.validate_tensor(raw_key, placement=TensorPlacement.REPLICATED)
-        _require_shape(index_q, (1, 1, 1, INDEX_HEAD_DIM), "local index query")
+        _require_shape(index_q, (1, 1, 1, INDEX_QUERY_HEADS_PER_DEVICE * INDEX_HEAD_DIM), "local index query")
         _require_shape(raw_key, (1, 1, 1, INDEX_HEAD_DIM), "raw index key")
+        index_q = self._split_heads(index_q, INDEX_QUERY_HEADS_PER_DEVICE, INDEX_HEAD_DIM, 1)
         _retag_tensor(index_q, reference=full_hidden, shard_dim=1)
 
         normalized = ttnn.rms_norm(
@@ -3976,8 +4292,8 @@ class Qwen38TTNNQSA:
         self.mesh_contract.validate_tensor(k, placement=TensorPlacement.KV_PAIR_GROUPED, shard_dim=3)
         self.mesh_contract.validate_tensor(v, placement=TensorPlacement.KV_PAIR_GROUPED, shard_dim=3)
         _require_shape(qg, (1, 1, 1, 2 * LOCAL_QUERY_WIDTH), "local QSA query/gate")
-        _require_shape(k, (1, 1, 1, HEAD_DIM), "local pair-grouped K")
-        _require_shape(v, (1, 1, 1, HEAD_DIM), "local pair-grouped V")
+        _require_shape(k, (1, 1, 1, LOCAL_KV_WIDTH), "local pair-grouped K")
+        _require_shape(v, (1, 1, 1, LOCAL_KV_WIDTH), "local pair-grouped V")
 
         # One head per tile row: the [q_h | gate_h] pairs land as [1, heads, 1,
         # 512] (one tiled-reshape program) and the two tile-aligned last-dim
@@ -4014,19 +4330,11 @@ class Qwen38TTNNQSA:
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
             compute_kernel_config=self.compute_config,
         )
-        k_norm = ttnn.rms_norm(
-            k,
-            epsilon=self.rms_norm_eps,
-            weight=self.weights.k_norm,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            compute_kernel_config=self.compute_config,
-        )
-        _deallocate(q, k)
+        _deallocate(q)
+        k_rotated = self._normed_rotated_keys(k, cos, sin, 1, full_hidden)
         q_rotated = apply_partial_rope_prefill(q_norm, cos, sin, QUERY_HEADS_PER_DEVICE, ROPE_DIM)
-        k_rotated = apply_partial_rope_prefill(k_norm, cos, sin, 1, ROPE_DIM)
-        _deallocate(q_norm, k_norm)
+        _deallocate(q_norm)
         _retag_tensor(q_rotated, reference=full_hidden, shard_dim=1)
-        _retag_tensor(k_rotated, reference=full_hidden, shard_dim=1)
         for value in (k_rotated, v):
             self.mesh_contract.validate_tensor(value, placement=TensorPlacement.KV_PAIR_GROUPED, shard_dim=1)
         return q_rotated, gate, k_rotated, v
@@ -4043,7 +4351,7 @@ class Qwen38TTNNQSA:
         packed = ttnn.to_layout(packed_tiled, ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         _deallocate(packed_tiled)
         _retag_tensor(packed, reference=state.packed_kv_cache, shard_dim=1)
-        _require_shape(packed, (1, 1, 1, 2 * HEAD_DIM), "current packed QSA KV")
+        _require_shape(packed, (1, 1, 1, KV_ROW_WIDTH), "current packed QSA KV")
 
         row = state.next_position % CACHE_WRITE_ROWS
         pieces = []
@@ -4052,7 +4360,7 @@ class Qwen38TTNNQSA:
             prefix = ttnn.slice(
                 state.kv_staging,
                 (0, 0, 0, 0),
-                (1, 1, row, 2 * HEAD_DIM),
+                (1, 1, row, KV_ROW_WIDTH),
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
             )
             pieces.append(prefix)
@@ -4062,7 +4370,7 @@ class Qwen38TTNNQSA:
             suffix = ttnn.slice(
                 state.kv_staging,
                 (0, 0, row + 1, 0),
-                (1, 1, CACHE_WRITE_ROWS, 2 * HEAD_DIM),
+                (1, 1, CACHE_WRITE_ROWS, KV_ROW_WIDTH),
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
             )
             pieces.append(suffix)
@@ -4072,7 +4380,7 @@ class Qwen38TTNNQSA:
         if _tensor_key(stage) != _tensor_key(packed):
             _deallocate(packed)
         _retag_tensor(stage, reference=state.packed_kv_cache, shard_dim=1)
-        _require_shape(stage, (1, 1, CACHE_WRITE_ROWS, 2 * HEAD_DIM), "filled QSA KV staging")
+        _require_shape(stage, (1, 1, CACHE_WRITE_ROWS, KV_ROW_WIDTH), "filled QSA KV staging")
         self.mesh_contract.validate_tensor(stage, placement=TensorPlacement.KV_PAIR_GROUPED, shard_dim=1)
 
         block_start = state.next_position - row
@@ -4173,13 +4481,7 @@ class Qwen38TTNNQSA:
             replicated_reference=state.compressed_index_cache,
             expected_shape=(1, 1, 1, self.allocated_compressed_blocks),
         )
-        scores = ttnn.all_reduce(
-            score_row,
-            cluster_axis=TP_AXIS,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            topology=self.collective_topology,
-        )
-        _deallocate(score_row)
+        scores = self._sum_partials(score_row)
         self.mesh_contract.validate_tensor(scores, placement=TensorPlacement.REPLICATED)
         # All BLOCK_TOPK slots are expanded at fixed width; slots past the
         # selected count (top-k sentinels below the valid length) are masked
@@ -4321,46 +4623,11 @@ class Qwen38TTNNQSA:
         )
 
     def _sparse_value_attention(self, query, gate, sparse_indices, state):
-        # q = [zeros(256) | Q(256)] per local head (tile-aligned concat), untilized, then the 26 zero heads appended in
-        # ROW_MAJOR, whose device pad is one program on any dim: +0.0 bf16 everywhere Q is not.
-        sparse_query_tiled = ttnn.concat([self.zero_value_half, query], dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-        _deallocate(query)
-        _retag_tensor(sparse_query_tiled, reference=state.packed_kv_cache, shard_dim=1)
-        _require_shape(sparse_query_tiled, (1, QUERY_HEADS_PER_DEVICE, 1, 2 * HEAD_DIM), "local sparse QSA query")
-        sparse_query_row_major = ttnn.to_layout(
-            sparse_query_tiled, ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG
-        )
-        _deallocate(sparse_query_tiled)
-        sparse_query = ttnn.pad(
-            sparse_query_row_major,
-            [(0, 0), (0, 32 - QUERY_HEADS_PER_DEVICE), (0, 0), (0, 0)],
-            0.0,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        )
-        _deallocate(sparse_query_row_major)
-        _retag_tensor(sparse_query, reference=state.packed_kv_cache, shard_dim=1)
-        _require_shape(sparse_query, (1, 32, 1, 2 * HEAD_DIM), "padded sparse QSA query")
-        if sparse_query.layout != ttnn.ROW_MAJOR_LAYOUT:
-            raise RuntimeError(f"padded sparse QSA query must be ROW_MAJOR, got {tensor_metadata(sparse_query)}")
-
-        sparse_output = ttnn.transformer.sparse_sdpa(
-            sparse_query,
-            state.packed_kv_cache,
-            sparse_indices,
-            HEAD_DIM,
-            kv_format=ttnn.transformer.SparseKVFormat.BF16,
-            scale=HEAD_DIM**-0.5,
-            k_chunk_size=ttnn.TILE_SIZE,
-            compute_kernel_config=self.compute_config,
-        )
-        _deallocate(sparse_query)
-        local = ttnn.slice(
-            sparse_output,
-            (0, 0, 0, 0),
-            (1, QUERY_HEADS_PER_DEVICE, 1, HEAD_DIM),
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        )
-        _deallocate(sparse_output)
+        # q = [zeros | Q at its group's K columns] per local head (tile-aligned concats), untilized, then the zero heads
+        # appended in ROW_MAJOR (_sparse_query); every local head's output from its group's V columns.
+        sparse_query = self._sparse_query(query, self.zero_value_half, 1, state.packed_kv_cache)
+        sparse_output = self._sparse_sdpa(sparse_query, state.packed_kv_cache, sparse_indices)
+        local = self._local_attention_heads(sparse_output, 1)
         local_tiled = ttnn.to_layout(local, ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         _deallocate(local)
         _retag_tensor(local_tiled, reference=gate, shard_dim=1)
@@ -4469,41 +4736,9 @@ class Qwen38TTNNQSA:
         _deallocate(attention_ws)
         local_partial = ttnn.to_memory_config(local_partial_ws, ttnn.DRAM_MEMORY_CONFIG)
         _deallocate(local_partial_ws)
-        self.mesh_contract.mark_local_partial(
-            local_partial,
-            replicated_reference=full_hidden,
-            expected_shape=(1, 1, 1, HIDDEN_SIZE),
-        )
-        # ttnn.reduce_scatter accumulates in its operand dtype at every hop of the line, so BF16 partials would round
-        # three times. Widen the four BF16 partials to FP32 (exact), sum in FP32 and round the H/4 shard to BF16 once:
-        # the result is an FP32 host sum of the same partials up to that one rounding.
-        local_partial_fp32 = ttnn.typecast(local_partial, ttnn.float32, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-        _deallocate(local_partial)
-        self.mesh_contract.mark_local_partial(
-            local_partial_fp32,
-            replicated_reference=full_hidden,
-            expected_shape=(1, 1, 1, HIDDEN_SIZE),
-        )
-        output_fp32 = ttnn.reduce_scatter(
-            local_partial_fp32,
-            dim=3,
-            cluster_axis=TP_AXIS,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            topology=self.collective_topology,
-        )
-        _deallocate(local_partial_fp32)
-        self.mesh_contract.mark_collective_shard(
-            output_fp32,
-            replicated_reference=full_hidden,
-            shard_dim=3,
-            expected_local_shape=(1, 1, 1, HIDDEN_SIZE // TP_SIZE),
-        )
-        if output_fp32.dtype != ttnn.float32:
-            raise RuntimeError(f"QSA output reduce_scatter must sum FP32 partials, got {tensor_metadata(output_fp32)}")
-        output = ttnn.typecast(output_fp32, ttnn.bfloat16, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-        _retag_tensor(output, reference=output_fp32, shard_dim=3)
-        _deallocate(output_fp32)
-        _require_shape(output, (1, 1, 1, HIDDEN_SIZE // TP_SIZE), "QSA output projection")
+        # FP32 reduce-scatter of the BF16 partials, one BF16 rounding (the identity at TP1)
+        output = self._scatter_output(local_partial, full_hidden, 1)
+        _require_shape(output, (1, 1, 1, LOCAL_HIDDEN_SIZE), "QSA output projection")
         if output.dtype != ttnn.bfloat16:
             raise RuntimeError(f"QSA output projection must return BF16, got {tensor_metadata(output)}")
         self.mesh_contract.validate_tensor(output, placement=TensorPlacement.HIDDEN_SHARDED, shard_dim=3)
@@ -4833,34 +5068,12 @@ class Qwen38TTNNQSA:
         if self._widen_partial_fused is not None:
             local_partial_fp32 = self._widen_partial_fused(local_partial_ws)
             _deallocate(local_partial_ws)
+            output = self._scatter_fp32_partial(local_partial_fp32, full_hidden, rows)
         else:
             local_partial = ttnn.to_memory_config(local_partial_ws, ttnn.DRAM_MEMORY_CONFIG)
             _deallocate(local_partial_ws)
-            local_partial_fp32 = ttnn.typecast(local_partial, ttnn.float32, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-            _deallocate(local_partial)
-        self.mesh_contract.mark_local_partial(
-            local_partial_fp32,
-            replicated_reference=full_hidden,
-            expected_shape=(1, 1, rows, HIDDEN_SIZE),
-        )
-        output_fp32 = ttnn.reduce_scatter(
-            local_partial_fp32,
-            dim=3,
-            cluster_axis=TP_AXIS,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            topology=self.collective_topology,
-        )
-        _deallocate(local_partial_fp32)
-        self.mesh_contract.mark_collective_shard(
-            output_fp32,
-            replicated_reference=full_hidden,
-            shard_dim=3,
-            expected_local_shape=(1, 1, rows, HIDDEN_SIZE // TP_SIZE),
-        )
-        output = ttnn.typecast(output_fp32, ttnn.bfloat16, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-        _retag_tensor(output, reference=output_fp32, shard_dim=3)
-        _deallocate(output_fp32)
-        _require_shape(output, (1, 1, rows, HIDDEN_SIZE // TP_SIZE), "QSA output projection")
+            output = self._scatter_output(local_partial, full_hidden, rows)
+        _require_shape(output, (1, 1, rows, LOCAL_HIDDEN_SIZE), "QSA output projection")
         self.mesh_contract.validate_tensor(output, placement=TensorPlacement.HIDDEN_SHARDED, shard_dim=3)
         return output
 
@@ -4901,13 +5114,7 @@ class Qwen38TTNNQSA:
             replicated_reference=state.compressed_index_cache,
             expected_shape=(1, 1, 1, self.allocated_compressed_blocks),
         )
-        scores = ttnn.all_reduce(
-            score_row,
-            cluster_axis=TP_AXIS,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            topology=self.collective_topology,
-        )
-        _deallocate(score_row)
+        scores = self._sum_partials(score_row)
         self.mesh_contract.validate_tensor(scores, placement=TensorPlacement.REPLICATED)
         masked = ttnn.add(
             scores,
@@ -4960,21 +5167,21 @@ class Qwen38TTNNQSA:
     ) -> None:
         packed_tiled = ttnn.concat([value, key], dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         _deallocate(value, key)
-        _require_shape(packed_tiled, (1, 1, 1, 2 * HEAD_DIM), "current packed QSA KV")
+        _require_shape(packed_tiled, (1, 1, 1, KV_ROW_WIDTH), "current packed QSA KV")
         # Staging row P % 32 <- packed row (exact one-hot select, in place on
         # the TILE staging), then one untilize feeds the ROW_MAJOR cache write
         # at row P & ~31, read on device from the metadata tensors.
         kept = ttnn.multiply(state.kv_staging, position.kv_row_keep, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         placed = ttnn.multiply(packed_tiled, position.kv_row_hit, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         _deallocate(packed_tiled)
-        _require_shape(placed, (1, 1, CACHE_WRITE_ROWS, 2 * HEAD_DIM), "placed packed QSA KV")
+        _require_shape(placed, (1, 1, CACHE_WRITE_ROWS, KV_ROW_WIDTH), "placed packed QSA KV")
         staged = ttnn.add(kept, placed, output_tensor=state.kv_staging, fast_and_approximate_mode=False)
         if _tensor_key(staged) != _tensor_key(state.kv_staging):
             raise RuntimeError("QSA KV staging update was not in place")
         _deallocate(kept, placed)
         stage_row_major = ttnn.to_layout(state.kv_staging, ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         _retag_tensor(stage_row_major, reference=state.packed_kv_cache, shard_dim=1)
-        _require_shape(stage_row_major, (1, 1, CACHE_WRITE_ROWS, 2 * HEAD_DIM), "filled QSA KV staging")
+        _require_shape(stage_row_major, (1, 1, CACHE_WRITE_ROWS, KV_ROW_WIDTH), "filled QSA KV staging")
         self.mesh_contract.validate_tensor(stage_row_major, placement=TensorPlacement.KV_PAIR_GROUPED, shard_dim=1)
         result = ttnn.experimental.deepseek_prefill.update_padded_kv_cache(
             state.packed_kv_cache,
@@ -5003,38 +5210,8 @@ class Qwen38TTNNQSA:
         _deallocate(attention_ws)
         local_partial = ttnn.to_memory_config(local_partial_ws, ttnn.DRAM_MEMORY_CONFIG)
         _deallocate(local_partial_ws)
-        self.mesh_contract.mark_local_partial(
-            local_partial,
-            replicated_reference=full_hidden,
-            expected_shape=(1, 1, 1, HIDDEN_SIZE),
-        )
-        local_partial_fp32 = ttnn.typecast(local_partial, ttnn.float32, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-        _deallocate(local_partial)
-        self.mesh_contract.mark_local_partial(
-            local_partial_fp32,
-            replicated_reference=full_hidden,
-            expected_shape=(1, 1, 1, HIDDEN_SIZE),
-        )
-        output_fp32 = ttnn.reduce_scatter(
-            local_partial_fp32,
-            dim=3,
-            cluster_axis=TP_AXIS,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            topology=self.collective_topology,
-        )
-        _deallocate(local_partial_fp32)
-        self.mesh_contract.mark_collective_shard(
-            output_fp32,
-            replicated_reference=full_hidden,
-            shard_dim=3,
-            expected_local_shape=(1, 1, 1, HIDDEN_SIZE // TP_SIZE),
-        )
-        if output_fp32.dtype != ttnn.float32:
-            raise RuntimeError(f"QSA output reduce_scatter must sum FP32 partials, got {tensor_metadata(output_fp32)}")
-        output = ttnn.typecast(output_fp32, ttnn.bfloat16, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-        _retag_tensor(output, reference=output_fp32, shard_dim=3)
-        _deallocate(output_fp32)
-        _require_shape(output, (1, 1, 1, HIDDEN_SIZE // TP_SIZE), "QSA output projection")
+        output = self._scatter_output(local_partial, full_hidden, 1)
+        _require_shape(output, (1, 1, 1, LOCAL_HIDDEN_SIZE), "QSA output projection")
         if output.dtype != ttnn.bfloat16:
             raise RuntimeError(f"QSA output projection must return BF16, got {tensor_metadata(output)}")
         self.mesh_contract.validate_tensor(output, placement=TensorPlacement.HIDDEN_SHARDED, shard_dim=3)
@@ -5154,7 +5331,7 @@ class Qwen38TTNNQSA:
             layer_index=self.layer_index,
             epoch=epoch,
             rows=rows,
-            kept_kv=self._allocate_pair_grouped((1, 1, rows, 2 * HEAD_DIM), layout=ttnn.TILE_LAYOUT),
+            kept_kv=self._allocate_pair_grouped((1, 1, rows, KV_ROW_WIDTH), layout=ttnn.TILE_LAYOUT),
             kept_raw=self._allocate_replicated_tile_zeros((1, 1, rows, INDEX_HEAD_DIM)),
         )
 
@@ -5168,7 +5345,7 @@ class Qwen38TTNNQSA:
             raise ValueError(f"QSA chunk state belongs to layer {state.layer_index}, expected {self.layer_index}")
         if state.epoch not in self._live_generic_epochs:
             raise ValueError(f"QSA chunk state epoch {state.epoch} was not allocated by this module")
-        _require_shape(state.kept_kv, (1, 1, state.rows, 2 * HEAD_DIM), "QSA chunk kept KV slab")
+        _require_shape(state.kept_kv, (1, 1, state.rows, KV_ROW_WIDTH), "QSA chunk kept KV slab")
         _require_shape(state.kept_raw, (1, 1, state.rows, INDEX_HEAD_DIM), "QSA chunk kept raw keys")
         for label, tensor in (("QSA chunk kept KV slab", state.kept_kv), ("QSA chunk kept raw keys", state.kept_raw)):
             if tensor.dtype != ttnn.bfloat16 or tensor.layout != ttnn.TILE_LAYOUT:
@@ -5260,13 +5437,10 @@ class Qwen38TTNNQSA:
         rows = constants.rows
         # One tile lands in the decode linears' activation shard; the long chunk's four tiles are gathered
         # interleaved and moved into that shard one tile at a time by every DRAM-sharded linear.
-        _require_shape(hidden_rows, (1, 1, rows, HIDDEN_SIZE // TP_SIZE), "QSA hidden rows")
+        _require_shape(hidden_rows, (1, 1, rows, LOCAL_HIDDEN_SIZE), "QSA hidden rows")
         self.mesh_contract.validate_tensor(hidden_rows, placement=TensorPlacement.HIDDEN_SHARDED, shard_dim=3)
-        full_hidden = ttnn.all_gather(
-            hidden_rows,
-            dim=3,
-            cluster_axis=TP_AXIS,
-            memory_config=self.hidden_act_memory_config if rows == CHUNK_ROWS else ttnn.DRAM_MEMORY_CONFIG,
+        full_hidden = self._gather_hidden(
+            hidden_rows, self.hidden_act_memory_config if rows == CHUNK_ROWS else ttnn.DRAM_MEMORY_CONFIG
         )
         _require_shape(full_hidden, (1, 1, rows, HIDDEN_SIZE), "QSA hidden rows all-gather")
         self.mesh_contract.validate_tensor(full_hidden, placement=TensorPlacement.REPLICATED)
@@ -5338,15 +5512,18 @@ class Qwen38TTNNQSA:
     def _index_projection_rows(self, full_hidden, hidden_tiles, cos, sin, constants: Qwen38TTNNQSAChunkConstants):
         rows = constants.rows
         index_q = self._linear_rows(
-            full_hidden, self.weights.index_q, self.index_program_config, hidden_tiles, exact=True
+            full_hidden, self.weights.index_q, self.index_q_program_config, hidden_tiles, exact=True
         )
         raw_key = self._linear_rows(
             full_hidden, self.weights.index_k, self.index_program_config, hidden_tiles, exact=True
         )
         self.mesh_contract.validate_tensor(index_q, placement=TensorPlacement.HEAD_SHARDED, shard_dim=3)
         self.mesh_contract.validate_tensor(raw_key, placement=TensorPlacement.REPLICATED)
-        _require_shape(index_q, (1, 1, rows, INDEX_HEAD_DIM), "local index query rows")
+        _require_shape(
+            index_q, (1, 1, rows, INDEX_QUERY_HEADS_PER_DEVICE * INDEX_HEAD_DIM), "local index query rows"
+        )
         _require_shape(raw_key, (1, 1, rows, INDEX_HEAD_DIM), "raw index key rows")
+        index_q = self._split_heads(index_q, INDEX_QUERY_HEADS_PER_DEVICE, INDEX_HEAD_DIM, rows)
         _retag_tensor(index_q, reference=full_hidden, shard_dim=1)
         normalized = ttnn.rms_norm(
             index_q,
@@ -5360,7 +5537,7 @@ class Qwen38TTNNQSA:
         _deallocate(normalized)
         _retag_tensor(rotated, reference=full_hidden, shard_dim=1)
         self.mesh_contract.validate_tensor(rotated, placement=TensorPlacement.HEAD_SHARDED, shard_dim=1)
-        _require_shape(rotated, (1, 1, rows, INDEX_HEAD_DIM), "rotated index query rows")
+        _require_shape(rotated, (1, INDEX_QUERY_HEADS_PER_DEVICE, rows, INDEX_HEAD_DIM), "rotated index query rows")
         return rotated, raw_key
 
     def _write_compressed_index_chunk(
@@ -5459,7 +5636,7 @@ class Qwen38TTNNQSA:
                 else ttnn.slice(
                     index_query,
                     (0, 0, start, 0),
-                    (1, 1, start + CHUNK_ROWS, INDEX_HEAD_DIM),
+                    (1, INDEX_QUERY_HEADS_PER_DEVICE, start + CHUNK_ROWS, INDEX_HEAD_DIM),
                     memory_config=ttnn.DRAM_MEMORY_CONFIG,
                 )
             )
@@ -5501,13 +5678,7 @@ class Qwen38TTNNQSA:
             self.mesh_contract.validate_tensor(masked, placement=TensorPlacement.REPLICATED)
             _require_shape(masked, (1, 1, rows, self.allocated_compressed_blocks), "masked QSA chunk block scores")
             return masked
-        scores = ttnn.all_reduce(
-            score_rows,
-            cluster_axis=TP_AXIS,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            topology=self.collective_topology,
-        )
-        _deallocate(score_rows)
+        scores = self._sum_partials(score_rows)
         self.mesh_contract.validate_tensor(scores, placement=TensorPlacement.REPLICATED)
         masked = ttnn.add(
             scores,
@@ -5544,7 +5715,7 @@ class Qwen38TTNNQSA:
                 query_tile = ttnn.slice(
                     index_query,
                     (0, 0, tile_start, 0),
-                    (1, 1, tile_start + CHUNK_ROWS, INDEX_HEAD_DIM),
+                    (1, INDEX_QUERY_HEADS_PER_DEVICE, tile_start + CHUNK_ROWS, INDEX_HEAD_DIM),
                     memory_config=dram,
                 )
                 local_scores = ttnn.experimental.indexer_score_dsa(
@@ -5570,10 +5741,7 @@ class Qwen38TTNNQSA:
             # The mask: block b of row j is hidden when b >= complete(j) (slab_block_mask), the layer's own (derived
             # after the all-reduce) or the hoisted one (bitwise: the same function on the same operands, once per slab).
             hoisted = bool(chunk.block_masks)
-            scores = ttnn.all_reduce(
-                score_rows, cluster_axis=TP_AXIS, memory_config=dram, topology=self.collective_topology
-            )
-            _deallocate(score_rows)
+            scores = self._sum_partials(score_rows)
             mask = (
                 chunk.block_masks[start // SLAB_SCORE_BLOCK_ROWS]
                 if hoisted
@@ -5670,7 +5838,8 @@ class Qwen38TTNNQSA:
     def _main_projection_rows(self, full_hidden, hidden_tiles, cos, sin, constants: Qwen38TTNNQSAChunkConstants):
         rows = constants.rows
         qg = self._linear_rows(full_hidden, self.weights.qg, self.qg_program_config, hidden_tiles, exact=False)
-        if is_slab_rows(rows) and self.prefill_dense.resident("kv") is not None:
+        # the resident [k | v] sibling (prefill_dense) holds one K/V head per device: TP1's two heads run the two linears
+        if is_slab_rows(rows) and LOCAL_KV_HEADS == 1 and self.prefill_dense.resident("kv") is not None:
             k, v = self._fused_kv_rows(full_hidden, rows)
         else:
             k = self._linear_rows(
@@ -5683,8 +5852,8 @@ class Qwen38TTNNQSA:
         self.mesh_contract.validate_tensor(k, placement=TensorPlacement.KV_PAIR_GROUPED, shard_dim=3)
         self.mesh_contract.validate_tensor(v, placement=TensorPlacement.KV_PAIR_GROUPED, shard_dim=3)
         _require_shape(qg, (1, 1, rows, 2 * LOCAL_QUERY_WIDTH), "local QSA query/gate rows")
-        _require_shape(k, (1, 1, rows, HEAD_DIM), "local pair-grouped K rows")
-        _require_shape(v, (1, 1, rows, HEAD_DIM), "local pair-grouped V rows")
+        _require_shape(k, (1, 1, rows, LOCAL_KV_WIDTH), "local pair-grouped K rows")
+        _require_shape(v, (1, 1, rows, LOCAL_KV_WIDTH), "local pair-grouped V rows")
         # Head h's [q_h | gate_h] columns are two tile-aligned slices of the row set; the heads stack on
         # dim 1 (whole 32-row tile blocks), so no padded intermediate reaches a reshape or permute.
         q_heads, gate_heads = [], []
@@ -5719,23 +5888,15 @@ class Qwen38TTNNQSA:
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
             compute_kernel_config=self.compute_config,
         )
-        k_norm = ttnn.rms_norm(
-            k,
-            epsilon=self.rms_norm_eps,
-            weight=self.weights.k_norm,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            compute_kernel_config=self.compute_config,
-        )
-        _deallocate(q, k)
+        _deallocate(q)
+        k_rotated = self._normed_rotated_keys(k, cos, sin, rows, full_hidden)
         q_rotated = apply_partial_rope_prefill(q_norm, cos, sin, QUERY_HEADS_PER_DEVICE, ROPE_DIM)
-        k_rotated = apply_partial_rope_prefill(k_norm, cos, sin, 1, ROPE_DIM)
-        _deallocate(q_norm, k_norm)
+        _deallocate(q_norm)
         _retag_tensor(q_rotated, reference=full_hidden, shard_dim=1)
-        _retag_tensor(k_rotated, reference=full_hidden, shard_dim=1)
         for value in (k_rotated, v):
             self.mesh_contract.validate_tensor(value, placement=TensorPlacement.KV_PAIR_GROUPED, shard_dim=1)
         _require_shape(q_rotated, (1, QUERY_HEADS_PER_DEVICE, rows, HEAD_DIM), "rotated QSA query head rows")
-        _require_shape(k_rotated, (1, 1, rows, HEAD_DIM), "rotated pair-grouped K rows")
+        _require_shape(k_rotated, (1, 1, rows, LOCAL_KV_WIDTH), "rotated pair-grouped K rows")
         return q_rotated, gate, k_rotated, v
 
     def _write_packed_kv_chunk(
@@ -5749,7 +5910,7 @@ class Qwen38TTNNQSA:
         rows = chunk.rows
         packed_tiled = ttnn.concat([value, key], dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         _deallocate(value, key)
-        _require_shape(packed_tiled, (1, 1, rows, 2 * HEAD_DIM), "packed QSA chunk KV slab")
+        _require_shape(packed_tiled, (1, 1, rows, KV_ROW_WIDTH), "packed QSA chunk KV slab")
         kept = ttnn.copy(packed_tiled, chunk_state.kept_kv)
         if kept is not None and _tensor_key(kept) != _tensor_key(chunk_state.kept_kv):
             raise RuntimeError("QSA chunk KV slab was not kept in place")
@@ -5757,7 +5918,7 @@ class Qwen38TTNNQSA:
         slab_row_major = ttnn.to_layout(packed_tiled, ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         _deallocate(packed_tiled)
         _retag_tensor(slab_row_major, reference=state.packed_kv_cache, shard_dim=1)
-        _require_shape(slab_row_major, (1, 1, rows, 2 * HEAD_DIM), "row-major QSA chunk KV slab")
+        _require_shape(slab_row_major, (1, 1, rows, KV_ROW_WIDTH), "row-major QSA chunk KV slab")
         self.mesh_contract.validate_tensor(slab_row_major, placement=TensorPlacement.KV_PAIR_GROUPED, shard_dim=1)
         result = ttnn.experimental.deepseek_prefill.update_padded_kv_cache(
             state.packed_kv_cache,
@@ -5783,44 +5944,16 @@ class Qwen38TTNNQSA:
         sparse_query=None,
         qg_ws=None,
     ):
-        # q = [zeros(256) | Q(256)] per local head over the rows, untilized, 26 zero heads appended -- unless the fused
-        # main tail of the verify rows built it (``sparse_query``; ``query`` is None then).
+        # q = [zeros | Q at its group's K columns] per local head over the rows, untilized, the zero heads appended
+        # (_sparse_query) -- unless the fused main tail of the verify rows built it (``sparse_query``; ``query`` is None
+        # then).
         rows = constants.rows
         if sparse_query is None:
-            sparse_query_tiled = ttnn.concat(
-                [constants.zero_value_half_rows, query], dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG
-            )
-            _deallocate(query)
-            _retag_tensor(sparse_query_tiled, reference=state.packed_kv_cache, shard_dim=1)
-            _require_shape(
-                sparse_query_tiled, (1, QUERY_HEADS_PER_DEVICE, rows, 2 * HEAD_DIM), "local sparse QSA query rows"
-            )
-            sparse_query_row_major = ttnn.to_layout(
-                sparse_query_tiled, ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG
-            )
-            _deallocate(sparse_query_tiled)
-            sparse_query = ttnn.pad(
-                sparse_query_row_major,
-                [(0, 0), (0, 32 - QUERY_HEADS_PER_DEVICE), (0, 0), (0, 0)],
-                0.0,
-                memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            )
-            _deallocate(sparse_query_row_major)
-            _retag_tensor(sparse_query, reference=state.packed_kv_cache, shard_dim=1)
-        _require_shape(sparse_query, (1, 32, rows, 2 * HEAD_DIM), "padded sparse QSA query rows")
+            sparse_query = self._sparse_query(query, constants.zero_value_half_rows, rows, state.packed_kv_cache)
+        _require_shape(sparse_query, (1, SPARSE_QUERY_HEADS, rows, KV_ROW_WIDTH), "padded sparse QSA query rows")
         if sparse_query.layout != ttnn.ROW_MAJOR_LAYOUT:
             raise RuntimeError(f"padded sparse QSA query rows must be ROW_MAJOR, got {tensor_metadata(sparse_query)}")
-        sparse_output = ttnn.transformer.sparse_sdpa(
-            sparse_query,
-            state.packed_kv_cache,
-            sparse_indices,
-            HEAD_DIM,
-            kv_format=ttnn.transformer.SparseKVFormat.BF16,
-            scale=HEAD_DIM**-0.5,
-            k_chunk_size=ttnn.TILE_SIZE,
-            compute_kernel_config=self.compute_config,
-        )
-        _deallocate(sparse_query)
+        sparse_output = self._sparse_sdpa(sparse_query, state.packed_kv_cache, sparse_indices)
         if qg_ws is not None:
             # the verify tile under program 5 (qsa_rows_post_attention): the qg shard came instead of the chain's
             # gate.  The program serves the row-tile form it admits; any other form takes the chain's gate from it.
@@ -5832,13 +5965,7 @@ class Qwen38TTNNQSA:
                 _require_shape(local_flat, (1, 1, rows, LOCAL_QUERY_WIDTH), "fused gated QSA attention rows")
                 return local_flat
             gate = self._gate_from_qg(qg_ws, rows, state.packed_kv_cache)
-        local = ttnn.slice(
-            sparse_output,
-            (0, 0, 0, 0),
-            (1, QUERY_HEADS_PER_DEVICE, rows, HEAD_DIM),
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        )
-        _deallocate(sparse_output)
+        local = self._local_attention_heads(sparse_output, rows)
         local_tiled = ttnn.to_layout(local, ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         _deallocate(local)
         _retag_tensor(local_tiled, reference=gate, shard_dim=1)
@@ -5902,34 +6029,8 @@ class Qwen38TTNNQSA:
         else:
             local_partial = ttnn.concat(partial_tiles, dim=2, memory_config=ttnn.DRAM_MEMORY_CONFIG)
             _deallocate(*partial_tiles)
-        self.mesh_contract.mark_local_partial(
-            local_partial, replicated_reference=full_hidden, expected_shape=(1, 1, rows, HIDDEN_SIZE)
-        )
-        local_partial_fp32 = ttnn.typecast(local_partial, ttnn.float32, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-        _deallocate(local_partial)
-        self.mesh_contract.mark_local_partial(
-            local_partial_fp32, replicated_reference=full_hidden, expected_shape=(1, 1, rows, HIDDEN_SIZE)
-        )
-        output_fp32 = ttnn.reduce_scatter(
-            local_partial_fp32,
-            dim=3,
-            cluster_axis=TP_AXIS,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            topology=self.collective_topology,
-        )
-        _deallocate(local_partial_fp32)
-        self.mesh_contract.mark_collective_shard(
-            output_fp32,
-            replicated_reference=full_hidden,
-            shard_dim=3,
-            expected_local_shape=(1, 1, rows, HIDDEN_SIZE // TP_SIZE),
-        )
-        if output_fp32.dtype != ttnn.float32:
-            raise RuntimeError(f"QSA output reduce_scatter must sum FP32 partials, got {tensor_metadata(output_fp32)}")
-        output = ttnn.typecast(output_fp32, ttnn.bfloat16, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-        _retag_tensor(output, reference=output_fp32, shard_dim=3)
-        _deallocate(output_fp32)
-        _require_shape(output, (1, 1, rows, HIDDEN_SIZE // TP_SIZE), "QSA output projection rows")
+        output = self._scatter_output(local_partial, full_hidden, rows)
+        _require_shape(output, (1, 1, rows, LOCAL_HIDDEN_SIZE), "QSA output projection rows")
         if output.dtype != ttnn.bfloat16:
             raise RuntimeError(f"QSA output projection rows must be BF16, got {tensor_metadata(output)}")
         self.mesh_contract.validate_tensor(output, placement=TensorPlacement.HIDDEN_SHARDED, shard_dim=3)
@@ -6049,6 +6150,7 @@ class Qwen38TTNNQSA:
     # (P & ~31 + 64 <= allocated_context); the host stops verify passes before that.
 
     def allocate_verify_state(self) -> Qwen38TTNNQSAVerifyState:
+        require_tp4_body("MTP verify state")
         epoch = self._next_epoch
         self._next_epoch += 1
         self._live_generic_epochs.add(epoch)
@@ -6542,6 +6644,7 @@ class Qwen38TTNNQSA:
         ``kv_scratch_rows`` (a multiple of 32) appends that many rows past the last lane's KV region: the MTP lanes
         verify's redirect target for an inactive lane's block writes (the plain lane body never addresses them)."""
 
+        require_tp4_body("lane state")
         lanes = require_lane_count(lanes, label="QSA lane count")
         if isinstance(kv_scratch_rows, bool) or type(kv_scratch_rows) is not int or kv_scratch_rows < 0:
             raise ValueError(f"QSA lane KV scratch rows must be a non-negative int, got {kv_scratch_rows!r}")
@@ -7078,6 +7181,7 @@ class Qwen38TTNNQSA:
     # ------------------------------------------------------------------ lane verify (B lanes x R rows, one tile)
 
     def allocate_lane_verify_state(self, lanes: int) -> Qwen38TTNNQSALaneVerifyState:
+        require_tp4_body("lane verify state")
         lanes = require_lane_count(lanes, label="QSA lane verify lanes")
         epoch = self._next_epoch
         self._next_epoch += 1

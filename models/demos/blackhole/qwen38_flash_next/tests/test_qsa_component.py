@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
+from dataclasses import replace
+
 import pytest
 import torch
 
@@ -27,19 +29,30 @@ def _transformers_attention(weights, checkpoint_dir):
     return oracle
 
 
-def test_exact_qsa_tp4_shards_and_two_kv_groups(weights):
+# per TP: (query heads, index heads per device, K/V heads of each device)
+TP_SHARDS = {4: (6, 1, ((0,), (0,), (1,), (1,))), 2: (12, 2, ((0,), (1,))), 1: (24, 4, ((0, 1),))}
+
+
+@pytest.mark.parametrize("tp", sorted(TP_SHARDS, reverse=True))
+def test_exact_qsa_tp_shards_and_kv_groups(weights, tp):
+    """The oracle's device split at TP4 (KV pair-grouped), TP2 (one KV head per device) and TP1 (both on one)."""
+
+    weights = replace(weights, dimensions=replace(weights.dimensions, tp_size=tp))
+    query_heads, index_heads, kv_heads = TP_SHARDS[tp]
     assert weights.dimensions.query_heads == 24
     assert weights.dimensions.kv_heads == 2
-    assert weights.dimensions.query_heads_per_device == 6
-    assert weights.dimensions.index_query_heads_per_device == 1
+    assert weights.dimensions.query_heads_per_device == query_heads
+    assert weights.dimensions.index_query_heads_per_device == index_heads
 
-    shards = [weights.device_shard(index) for index in range(4)]
-    assert [shard.kv_head_index for shard in shards] == [0, 0, 1, 1]
-    assert all(shard.qg.shape == (3072, 2560) for shard in shards)
-    assert all(shard.k.shape == (256, 2560) for shard in shards)
-    assert all(shard.v.shape == (256, 2560) for shard in shards)
-    assert all(shard.out.shape == (2560, 1536) for shard in shards)
-    assert all(shard.index_q.shape == (128, 2560) for shard in shards)
+    shards = [weights.device_shard(index) for index in range(tp)]
+    assert tuple(shard.kv_head_indices for shard in shards) == kv_heads
+    if tp == 4:
+        assert [shard.kv_head_index for shard in shards] == [0, 0, 1, 1]
+    assert all(shard.qg.shape == (2 * query_heads * 256, 2560) for shard in shards)
+    assert all(shard.k.shape == (256 * len(heads), 2560) for shard, heads in zip(shards, kv_heads))
+    assert all(shard.v.shape == (256 * len(heads), 2560) for shard, heads in zip(shards, kv_heads))
+    assert all(shard.out.shape == (2560, query_heads * 256) for shard in shards)
+    assert all(shard.index_q.shape == (index_heads * 128, 2560) for shard in shards)
     assert all(shard.index_k.shape == (128, 2560) for shard in shards)
 
     query, gate = zip(*(shard.split_query_gate() for shard in shards))
@@ -47,10 +60,14 @@ def test_exact_qsa_tp4_shards_and_two_kv_groups(weights):
     torch.testing.assert_close(torch.cat(query), full_query, rtol=0, atol=0)
     torch.testing.assert_close(torch.cat(gate), full_gate, rtol=0, atol=0)
     torch.testing.assert_close(torch.cat([shard.out for shard in shards], dim=1), weights.out, rtol=0, atol=0)
-    torch.testing.assert_close(shards[0].k, shards[1].k, rtol=0, atol=0)
-    torch.testing.assert_close(shards[2].k, shards[3].k, rtol=0, atol=0)
-    assert not torch.equal(shards[0].k, shards[2].k)
-    torch.testing.assert_close(shards[0].index_k, shards[3].index_k, rtol=0, atol=0)
+    for shard, heads in zip(shards, kv_heads):
+        rows = torch.cat([weights.k[256 * head : 256 * (head + 1)] for head in heads])
+        torch.testing.assert_close(shard.k, rows, rtol=0, atol=0)
+    if tp == 4:
+        torch.testing.assert_close(shards[0].k, shards[1].k, rtol=0, atol=0)
+        torch.testing.assert_close(shards[2].k, shards[3].k, rtol=0, atol=0)
+        assert not torch.equal(shards[0].k, shards[2].k)
+    torch.testing.assert_close(shards[0].index_k, shards[-1].index_k, rtol=0, atol=0)
     torch.testing.assert_close(torch.cat([shard.index_q for shard in shards]), weights.index_qk[:512], rtol=0, atol=0)
 
 

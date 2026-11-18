@@ -1,7 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
-"""No-device ordering and lifetime gates for production TP4 MoE fences."""
+"""No-device ordering and lifetime gates for the production MoE fences.
+
+The exact event sequences are the collective (TP2/TP4) form's: the ``moe`` fixture runs forward with ``TP_SIZE`` 4
+whatever ``QWEN38_TP`` is; the TP1 form (no collective) and the host-routed form have their own tests below."""
 
 from __future__ import annotations
 
@@ -78,6 +81,7 @@ def _bare_moe() -> Qwen38TTNNMoE:
 def moe(monkeypatch):
     """A bare one-row MoE whose forward stages, fences, collectives and releases are fakes logging to ``events``; the
     fence named ``failing_fence`` raises."""
+    monkeypatch.setattr(moe_module, "TP_SIZE", 4)
     module = _bare_moe()
     contract = module.row_contract
     tensors = {
@@ -395,3 +399,55 @@ def test_final_fence_failure_releases_unreturned_output_and_live_inputs(expect_e
     released = _released(moe.events)
     assert released == ["routed_partial", "shared_partial", "output", "local_sum", "full_hidden", "scores", "indices"]
     assert not set(released) & NEVER_RELEASED
+
+
+def test_tp1_forward_has_no_collective_and_returns_the_local_sum(moe, monkeypatch) -> None:
+    """One device: the local sum is the output (marked hidden-sharded), nothing reduces it and it is never released;
+    the six fences stay six."""
+
+    monkeypatch.setattr(moe_module, "TP_SIZE", 1)
+    monkeypatch.setattr(moe_module, "LOCAL_HIDDEN_SIZE", HIDDEN_SIZE)
+    result = moe.forward(return_routing=True)
+    events = moe.events
+    assert result.hidden_sharded is moe.tensors["local_sum"]
+    assert not any(event[0] == "all-reduce" for event in events), events
+    assert ("mark-collective", "local_sum") in events
+    assert [event[1] for event in events if event[0] == "fence"] == list(MOE_STAGE_FENCES)
+    assert "local_sum" not in _released(events) and not set(_released(events)) & NEVER_RELEASED
+
+
+@pytest.mark.parametrize("tp_size", [1, 2, 4])
+def test_host_routed_forward_reads_once_and_adds_the_routed_sum_after_the_collective(moe, monkeypatch, tp_size):
+    """The host-routed form: the router and the shared expert on the device, one readback, the host's routed sum,
+    the shared partial alone through the collective (none at TP1), then the routed sum added to the hidden shard."""
+
+    monkeypatch.setattr(moe_module, "TP_SIZE", tp_size)
+    monkeypatch.setattr(moe_module, "LOCAL_HIDDEN_SIZE", HIDDEN_SIZE // tp_size)
+    module, tensors, events = moe.module, moe.tensors, moe.events
+    readback = _FakeTensor("readback", (1, 1, 1, HIDDEN_SIZE + 32))
+    summed = _FakeTensor("summed", module.row_contract.output_sharded)
+    tensors["output"].shape = module.row_contract.output_sharded
+    module._routed_partial.side_effect = AssertionError("the device routed experts must not run")
+    module._host_routed_readback = lambda full, routing: events.append(("readback", full.name)) or readback
+    module._host_routed_sum = lambda back, experts: events.append(("host-sum", back.name, experts.layer)) or "routed"
+    module._add_host_routed = lambda out, routed, full: events.append(("add-routed", out.name, routed)) or summed
+    experts = moe_module.Qwen38HostRoutedExperts(7, lambda *args: None)
+    result = module.forward(tensors["hidden_sharded"], experts, None)
+    assert result.hidden_sharded is summed
+    collective_input = "shared_partial"
+    expected = [("readback", "full_hidden"), ("host-sum", "readback", 7)]
+    if tp_size == 1:
+        expected.append(("add-routed", collective_input, "routed"))
+    else:
+        expected += [("all-reduce", collective_input), ("add-routed", "output", "routed")]
+    order = [event for event in events if event[0] in ("readback", "host-sum", "all-reduce", "add-routed")]
+    assert order == expected, order
+    assert not any(event[0] == "add" for event in events)
+    assert _released(events).count("readback") == 1
+    assert not set(_released(events)) & NEVER_RELEASED
+
+
+def test_host_routed_forward_refuses_device_weights_beside_it(moe, expect_error) -> None:
+    experts = moe_module.Qwen38HostRoutedExperts(0, lambda *args: None)
+    with expect_error(ValueError, match="no packed_w2"):
+        moe.module.forward(moe.tensors["hidden_sharded"], experts, moe.tensors["packed_w2"])

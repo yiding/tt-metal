@@ -93,6 +93,16 @@ def _noc_rectangle(noc, rect) -> tuple[int, int, int, int] | None:
     return (xs[0], ys[0], xs[-1], ys[-1])
 
 
+def _require_tp4() -> None:
+    """The composite's down linear is sized for TP4's 160 local shared columns (``K_TILES = 5``); TP1/TP2 serve the
+    composed chain (the MoE's admission, ``ttnn/moe.py`` ``FUSED_MOE_TP_SIZES``), so a call there is refused."""
+
+    from ...contracts import TP_SIZE
+
+    if TP_SIZE != 4:
+        raise RuntimeError(f"fused {NAME} is proven at TP4 only; TP{TP_SIZE} serves the composed chain")
+
+
 def plan_for(mesh) -> DensePlan:
     """The placement on ``mesh``, memoized (call before any capture).
 
@@ -314,6 +324,8 @@ def moe_dense(
     Returns ``(scores, indices, partial, sigmoid, sparse_rows)``: the top-k of ``logits`` in the pre-allocated
     ROW_MAJOR ``scores`` / ``indices``, the ungated ``partial`` in ``partial_memory_config`` with the sigmoid tile, and
     the gathered hidden's rows (ROW_MAJOR bf16, DRAM). ``down`` is DRAM width-sharded ``[160, 2560]``."""
+
+    _require_tp4()
 
     rows = _check(logits, gate_up_scalar_ws, down, full_hidden, scores, indices, top_k)
     mesh = logits.device()

@@ -113,7 +113,7 @@ def verify(args) -> int:
 
     from models.demos.blackhole.qwen38_flash_next.tools.qwen38_reference_corpus import bfp4_round
     from models.demos.blackhole.qwen38_flash_next.tt.moe import Qwen38MoEWeights
-    from models.demos.blackhole.qwen38_flash_next.ttnn.bf4 import _fresh_expert_bf4_bytes
+    from models.demos.blackhole.qwen38_flash_next.ttnn.bf4 import _fresh_expert_bf4_bytes, decode_expert
     from models.demos.blackhole.qwen38_flash_next.ttnn import bf4_pack
     import tempfile
 
@@ -150,7 +150,7 @@ def verify(args) -> int:
                 weights = Qwen38MoEWeights(checkpoint, None, mtp_layer_index=key[1], tp_size=4)
             for expert in torch.linspace(0, 511, args.decode).round().long().tolist():
                 raw = cache.expert_bytes(*key, expert)
-                values = bf4_pack.decode_expert(raw["w0_w1"], raw["w2"], ring_size=args.ring_size)
+                values = decode_expert(raw["w0_w1"], raw["w2"], ring_size=args.ring_size)
                 source = weights.expert(expert)
                 gate_up = bfp4_round(source.gate_up).float()
                 down = bfp4_round(source.down).float()

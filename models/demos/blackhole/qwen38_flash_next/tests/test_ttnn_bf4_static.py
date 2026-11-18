@@ -41,6 +41,13 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import (
     replicate_tensor_2d_mesh_mapper,
 )
 
+# The EP4 per-device cache (``Qwen38BF4Cache``) is the 1x4 mesh's: its identity pins (1, 4) and four device ids. TP1 and
+# TP2 use the topology-free group cache (tests/test_bf4_group_cache_static.py).
+pytestmark = pytest.mark.skipif(
+    contracts_module.TP_SIZE != 4, reason="the EP4 per-device BF4 cache serves the 1x4 mesh only"
+)
+
+
 RING7_WORKERS = ((0, 0), (1, 0), (2, 0), (3, 0), (4, 0), (5, 0), (6, 0))
 RING7_ORDER = (6, 5, 4, 3, 2, 1, 0)  # RING7_WORKERS as the packing orders it: banks by worker (y, x) descending
 EXPERT_RANGES = ((0, 128), (128, 256), (256, 384), (384, 512))
@@ -259,8 +266,9 @@ class _NamedTensor(_FakeBackingTensor):
 def _fast_sparse_hashes():
     # Sparse fixtures preserve the exact multi-GiB file-size/header contract without reading holes.  Production
     # continues to use full SHA-256.
-    with mock.patch.object(bf4_module, "_sha256_fd", side_effect=_fast_sparse_digest_fd), mock.patch.object(
-        contracts_module.ttnn, "get_device_tensors", side_effect=lambda tensor: tensor.locals
+    with (
+        mock.patch.object(bf4_module, "_sha256_fd", side_effect=_fast_sparse_digest_fd),
+        mock.patch.object(contracts_module.ttnn, "get_device_tensors", side_effect=lambda tensor: tensor.locals),
     ):
         yield
 
@@ -586,8 +594,9 @@ def test_bf4_load_retains_verified_fds_through_topology_validation(layer0):
         assert len(layer0.retained) == 2 and all(fd.open for fd in layer0.retained)
         return original_validate(tensor, placement=placement, shard_dim=shard_dim)
 
-    with _patched_load(layer0) as deallocate, mock.patch.object(
-        layer0.contract, "validate_tensor", side_effect=validate_while_retained
+    with (
+        _patched_load(layer0) as deallocate,
+        mock.patch.object(layer0.contract, "validate_tensor", side_effect=validate_while_retained),
     ):
         tensors = layer0.cache.load_layer(layer0.mesh, layer_index=0)
     assert len(tensors) == 2
@@ -625,8 +634,9 @@ def test_bf4_load_rejects_path_replacement_after_native_reads_and_closes_fds(exp
             os.replace(replacement, artifact)
         return tensor
 
-    with _patched_load(layer0, replace_after_both_reads) as deallocate, expect_error(
-        RuntimeError, "identity changed while its descriptor was retained"
+    with (
+        _patched_load(layer0, replace_after_both_reads) as deallocate,
+        expect_error(RuntimeError, "identity changed while its descriptor was retained"),
     ):
         layer0.cache.load_layer(layer0.mesh, layer_index=0)
     assert len(layer0.loaded) == 2
@@ -657,8 +667,9 @@ def test_bf4_load_rechecks_in_place_mutation_after_topology_validation(expect_er
 
 
 def test_bf4_load_failure_closes_both_fds_and_releases_first_tensor(expect_error, layer0):
-    with _patched_load(layer0, _second_load_fails(layer0, "synthetic second load failure")) as deallocate, expect_error(
-        RuntimeError, "synthetic second load failure"
+    with (
+        _patched_load(layer0, _second_load_fails(layer0, "synthetic second load failure")) as deallocate,
+        expect_error(RuntimeError, "synthetic second load failure"),
     ):
         layer0.cache.load_layer(layer0.mesh, layer_index=0)
     deallocate.assert_called_once_with(layer0.loaded[0])

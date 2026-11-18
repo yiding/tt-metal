@@ -16,6 +16,10 @@ Run (hardware):  /data/tools/tt-hw -n T4 env QWEN38_TP=2 QWEN38_FUSED_DEVICE_TES
                  pytest models/demos/blackhole/qwen38_flash_next/tests/test_moe_ep_device.py -s
 Run (simulator): add TT_METAL_SIMULATOR=/data/config/libttsim_bh.so (TP1) or libttsim_bh_x2.so (TP2) and
                  QWEN38_MOE_TEST_ROWS=1 (a 128-row chunk is minutes per variant there).
+
+The CPU oracle is slow (minutes for 128 rows), so its results are cached under ``QWEN38_MOE_ORACLE_DIR`` (default
+``<cache root>/test-oracles``, TP-independent): compute them first without the hardware lock with
+``QWEN38_MOE_ORACLE_ONLY=1 pytest ...::test_moe_ep_prepare_oracles``.
 """
 
 from __future__ import annotations
@@ -56,13 +60,64 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.moe import (
     allocate_local_combine_output,
 )
 
-pytestmark = pytest.mark.skipif(
-    os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1",
+ORACLE_ONLY = os.environ.get("QWEN38_MOE_ORACLE_ONLY") == "1"
+device_test = pytest.mark.skipif(
+    os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1" or ORACLE_ONLY,
     reason="a device test: set QWEN38_FUSED_DEVICE_TEST=1 with the mesh (or the simulator) held",
 )
 
 LAYER_INDEX = int(os.environ.get("QWEN38_MOE_TEST_LAYER", "0"))
 ROWS = tuple(int(value) for value in os.environ.get("QWEN38_MOE_TEST_ROWS", "1,32,128").split(","))
+CACHE_ROOT = Path(os.environ.get("QWEN38_CACHE_ROOT", "/data/models/qwen38-cache"))
+ORACLE_DIR = Path(os.environ.get("QWEN38_MOE_ORACLE_DIR", CACHE_ROOT / "test-oracles"))
+
+
+def _seeds(variant: str, rows: int) -> tuple[tuple[int, int], ...]:
+    """The (layer, seed) cases of one variant at ``rows``."""
+
+    if variant == "resident":
+        return ((LAYER_INDEX, 4000 + rows),)
+    if variant == "streamed":
+        return tuple((LAYER_INDEX + (step > 0), 5000 + 10 * rows + step) for step in range(3))
+    return ((LAYER_INDEX, 6000 + rows),)
+
+
+_ORACLES: dict = {}
+
+
+def _checkpoint() -> Qwen38Checkpoint:
+    return Qwen38Checkpoint(
+        os.environ.get("QWEN38_CHECKPOINT") or os.environ.get("MODEL_WEIGHTS_DIR") or "/data/models/Qwen3.8-Flash-Next"
+    )
+
+
+def oracle_case(layer: int, rows: int, seed: int) -> dict:
+    """The input rows, the BF4 oracle's output and its top-10 for one case (computed once, cached on disk)."""
+
+    path = ORACLE_DIR / f"moe-L{layer:02d}-R{rows}-S{seed}.pt"
+    if path.exists():
+        return torch.load(path)
+    if layer not in _ORACLES:
+        _ORACLES[layer] = Qwen38MoE(
+            Qwen38MoEWeights(_checkpoint(), None, layer_index=layer, tp_size=1), bf4_experts=True
+        )
+    hidden = _hidden(rows, seed)
+    expected, routing = _ORACLES[layer](hidden)
+    case = {"hidden": hidden, "expected": expected.float(), "indices": routing.indices}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    torch.save(case, path)
+    return case
+
+
+@pytest.mark.skipif(not ORACLE_ONLY, reason="set QWEN38_MOE_ORACLE_ONLY=1 to precompute the oracles (no device)")
+@pytest.mark.parametrize("rows", ROWS)
+def test_moe_ep_prepare_oracles(rows):
+    for variant in ("resident", "streamed", "host"):
+        for layer, seed in _seeds(variant, rows):
+            case = oracle_case(layer, rows, seed)
+            assert tuple(case["expected"].shape) == (rows, HIDDEN_SIZE)
+
+
 PCC_FLOOR = 0.98  # pcc_thresholds.json test_moe_tp (the BF16-weight oracle); the BF4 oracle is tighter in practice
 RESULTS: list[str] = []
 
@@ -76,12 +131,9 @@ def pcc(actual: torch.Tensor, expected: torch.Tensor) -> float:
 class _Env:
     def __init__(self, mesh, tmp: Path) -> None:
         self.mesh = mesh
-        self.checkpoint = Qwen38Checkpoint(
-            os.environ.get("QWEN38_CHECKPOINT") or os.environ.get("MODEL_WEIGHTS_DIR") or "/data/models/Qwen3.8-Flash-Next"
-        )
+        self.checkpoint = _checkpoint()
         self.contract = Qwen38MeshContract(tuple(int(device) for device in mesh.get_device_ids()))
-        cache_root = Path(os.environ.get("QWEN38_CACHE_ROOT", "/data/models/qwen38-cache")) / "caches"
-        self.cache = Qwen38BF4GroupCache(cache_root, BF4GroupCacheIdentity.for_ring(live_ring_size(mesh)))
+        self.cache = Qwen38BF4GroupCache(CACHE_ROOT / "caches", BF4GroupCacheIdentity.for_ring(live_ring_size(mesh)))
         self.small_cache = tmp
         self.tt_ccl = None
         if TP_SIZE > 1:
@@ -89,7 +141,6 @@ class _Env:
 
             self.tt_ccl = TT_CCL(mesh)
         self.weights = {}
-        self.oracles = {}
         self.fallback = Qwen38BF4TorchRoutedExperts(self.cache)
 
     def layer_weights(self, layer: int) -> Qwen38TTNNMoEWeights:
@@ -106,11 +157,6 @@ class _Env:
                 tt_metal_sha="0" * 40,
             )
         return self.weights[layer]
-
-    def oracle(self, layer: int) -> Qwen38MoE:
-        if layer not in self.oracles:
-            self.oracles[layer] = Qwen38MoE(Qwen38MoEWeights(self.checkpoint, None, layer_index=layer), bf4_experts=True)
-        return self.oracles[layer]
 
     def moe(self, layer: int, rows: int, combine=None) -> Qwen38TTNNMoE:
         return Qwen38TTNNMoE(
@@ -163,12 +209,12 @@ def _hidden(rows: int, seed: int) -> torch.Tensor:
     return torch.randn((rows, HIDDEN_SIZE), generator=generator).to(torch.bfloat16)
 
 
-def _check(env: _Env, layer: int, rows: int, variant: str, hidden: torch.Tensor, result, seconds: float) -> None:
+def _check(env: _Env, layer: int, rows: int, variant: str, case: dict, result, seconds: float) -> None:
     got = env.download(result.hidden_sharded)
-    expected, routing = env.oracle(layer)(hidden)
+    expected = case["expected"]
     indices = ttnn.to_torch(ttnn.get_device_tensors(result.routing.indices)[0]).to(torch.int64).reshape(rows, -1)
     overlap = min(
-        len(set(indices[row].tolist()) & set(routing.indices[row].tolist())) for row in range(rows)
+        len(set(indices[row].tolist()) & set(case["indices"][row].tolist())) for row in range(rows)
     )  # the worst row's top-10 agreement (a bf16 near-tie may swap one expert)
     score = pcc(got, expected)
     line = (
@@ -183,17 +229,19 @@ def _check(env: _Env, layer: int, rows: int, variant: str, hidden: torch.Tensor,
     assert score >= PCC_FLOOR, line
 
 
+@device_test
 @pytest.mark.parametrize("rows", ROWS)
 def test_moe_ep_resident(env, rows):
-    slots = load_layer_groups(env.cache, env.mesh, env.contract, "backbone", LAYER_INDEX)
-    moe = env.moe(LAYER_INDEX, rows)
-    hidden = _hidden(rows, 4000 + rows)
-    device_hidden = env.upload(hidden)
+    ((layer, seed),) = _seeds("resident", rows)
+    case = oracle_case(layer, rows, seed)
+    slots = load_layer_groups(env.cache, env.mesh, env.contract, "backbone", layer)
+    moe = env.moe(layer, rows)
+    device_hidden = env.upload(case["hidden"])
     try:
         started = time.monotonic()
         result = moe.forward(device_hidden, *slots, return_routing=True)
         ttnn.synchronize_device(env.mesh)
-        _check(env, LAYER_INDEX, rows, "resident", hidden, result, time.monotonic() - started)
+        _check(env, layer, rows, "resident", case, result, time.monotonic() - started)
     finally:
         ttnn.deallocate(device_hidden)
         moe.release_owned_buffers()
@@ -201,12 +249,14 @@ def test_moe_ep_resident(env, rows):
             ttnn.deallocate(tensor)
 
 
+@device_test
 @pytest.mark.parametrize("rows", ROWS)
 def test_moe_ep_streamed(env, rows):
     """Two caller-owned slot sets with the resident spec, two layers' experts alternated through one cached program
     (the prefill double buffer's pattern), then the second layer re-uploaded into the first set (a stale-content check:
     the slot must now compute the second layer)."""
 
+    cases = [(layer, oracle_case(layer, rows, seed)) for layer, seed in _seeds("streamed", rows)]
     layers = (LAYER_INDEX, LAYER_INDEX + 1)
     slot_sets = (allocate_group_slots(env.mesh, env.contract), allocate_group_slots(env.mesh, env.contract))
     combine = allocate_local_combine_output(env.mesh, env.contract, rows if rows <= 32 else 128)
@@ -214,16 +264,16 @@ def test_moe_ep_streamed(env, rows):
     try:
         for layer, slots in zip(layers, slot_sets):
             upload_layer_into_slots(env.cache, "backbone", layer, slots, cq_id=0)
-        for step, (layer, slots) in enumerate(((layers[0], 0), (layers[1], 1), (layers[1], 0))):
+        for step, slots in enumerate((0, 1, 0)):
+            layer, case = cases[step]
             if step == 2:
                 upload_layer_into_slots(env.cache, "backbone", layer, slot_sets[slots], cq_id=0)
-            hidden = _hidden(rows, 5000 + 10 * rows + step)
-            device_hidden = env.upload(hidden)
+            device_hidden = env.upload(case["hidden"])
             started = time.monotonic()
             result = instances[layer].forward(device_hidden, *slot_sets[slots], return_routing=True)
             ttnn.synchronize_device(env.mesh)
             ttnn.deallocate(device_hidden)
-            _check(env, layer, rows, f"stream{'AB'[slots]}", hidden, result, time.monotonic() - started)
+            _check(env, layer, rows, f"stream{'AB'[slots]}", case, result, time.monotonic() - started)
     finally:
         for moe in instances.values():
             moe.release_owned_buffers()
@@ -233,11 +283,13 @@ def test_moe_ep_streamed(env, rows):
                 ttnn.deallocate(tensor)
 
 
+@device_test
 @pytest.mark.parametrize("rows", ROWS)
 def test_moe_ep_host_routed(env, rows):
-    moe = env.moe(LAYER_INDEX, rows)
-    hidden = _hidden(rows, 6000 + rows)
-    device_hidden = env.upload(hidden)
+    ((layer, seed),) = _seeds("host", rows)
+    case = oracle_case(layer, rows, seed)
+    moe = env.moe(layer, rows)
+    device_hidden = env.upload(case["hidden"])
     calls = []
 
     def routed(layer, hidden_rows, indices, scores, out=None):
@@ -246,11 +298,11 @@ def test_moe_ep_host_routed(env, rows):
 
     try:
         started = time.monotonic()
-        experts = Qwen38HostRoutedExperts(moe_layer_number("backbone", LAYER_INDEX), routed)
+        experts = Qwen38HostRoutedExperts(moe_layer_number("backbone", layer), routed)
         result = moe.forward(device_hidden, experts, return_routing=True)
         ttnn.synchronize_device(env.mesh)
-        _check(env, LAYER_INDEX, rows, "host", hidden, result, time.monotonic() - started)
-        assert calls == [(LAYER_INDEX, (rows, HIDDEN_SIZE), (rows, 10))], calls
+        _check(env, layer, rows, "host", case, result, time.monotonic() - started)
+        assert calls == [(layer, (rows, HIDDEN_SIZE), (rows, 10))], calls
     finally:
         ttnn.deallocate(device_hidden)
         moe.release_owned_buffers()

@@ -66,6 +66,16 @@ def concat_shared_weights(
     return torch.cat(blocks, dim=1).contiguous()
 
 
+def _require_tp4() -> None:
+    """The fused programs are sized for TP4's 160 local shared columns (one tile per storage core); TP1/TP2 serve the
+    composed chain (the MoE's admission, ``ttnn/moe.py`` ``FUSED_MOE_TP_SIZES``), so a call there is refused."""
+
+    from ...contracts import TP_SIZE
+
+    if TP_SIZE != 4:
+        raise RuntimeError(f"fused {NAME} is proven at TP4 only; TP{TP_SIZE} serves the composed chain")
+
+
 def shared_eltwise_program(gate_up_scalar_ws, intermediate, sigmoid) -> "ttnn.ProgramDescriptor":
     cores_list = [ttnn.CoreCoord(c, 0) for c in range(STORAGE_CORES)]  # the intermediate shard's storage cores
     cores = ttnn.CoreRangeSet([ttnn.CoreRange(cores_list[0], cores_list[-1])])
@@ -113,6 +123,8 @@ def shared_expert(
 ):
     """``(partial, sigmoid)``: the down linear's ungated ``[1, 1, rows, 2560]`` bf16 L1 width shard and the
     ``[1, 1, 32, 32]`` bf16 TILE whose row ``r`` holds ``sigmoid(scalar_r)`` in every column (DRAM)."""
+
+    _require_tp4()
 
     rows = fp.rows_of(hidden)
     mesh = hidden.device()

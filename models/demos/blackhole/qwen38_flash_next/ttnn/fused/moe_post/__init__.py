@@ -50,10 +50,21 @@ WRITER_ARGS = ("out", "tile_col")
 
 
 def owner_rows(devices: int = 4) -> torch.Tensor:
-    """``[devices, 512]`` uint16: row ``d`` marks the experts device ``d`` owns (the 128-expert EP4 shards)."""
+    """``[devices, 512]`` uint16: row ``d`` marks the experts device ``d`` owns (contiguous ``512 / devices``-expert
+    shards: the 128-expert EP4 shards at four devices)."""
 
-    experts = torch.arange(EXPERTS) // EXPERTS_PER_DEVICE
+    experts = torch.arange(EXPERTS) // (EXPERTS // devices)
     return (experts.unsqueeze(0) == torch.arange(devices).unsqueeze(1)).to(torch.int16)
+
+
+def _require_tp4() -> None:
+    """The fused program is proven on the 1x4 line only (EP4 owner rows); TP1/TP2 serve the composed chain (the MoE's
+    admission, ``ttnn/moe.py`` ``FUSED_MOE_TP_SIZES``), so a call there is refused rather than trusted unproven."""
+
+    from ...contracts import TP_SIZE
+
+    if TP_SIZE != 4:
+        raise RuntimeError(f"fused {NAME} is proven at TP4 only; TP{TP_SIZE} serves the composed chain")
 
 
 def routing_rows_of(scores, indices) -> int:
@@ -182,6 +193,7 @@ def moe_post(pages, scores, indices, owner, shared, *, sigmoid=None, memory_conf
     ``shared``. ``shared`` is the gated shared partial, or the ungated down-linear shard when ``sigmoid`` (its
     column-broadcast sigmoid tile) is given; ``owner`` is this device's ``[1, 512]`` uint16 expert owner row."""
 
+    _require_tp4()
     rows = _check_inputs(pages, scores, indices, owner, shared, sigmoid)
     mesh = pages.device()
     out = fp.stamp_topology(fp.allocate((1, 1, rows, HIDDEN), BF16, ttnn.TILE_LAYOUT, mesh, memory_config), pages)

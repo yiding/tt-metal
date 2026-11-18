@@ -21,6 +21,11 @@ def weights(release_checkpoint, release_placement):
     return Qwen38MoEWeights(release_checkpoint, release_placement, layer_index=0)
 
 
+@pytest.fixture(scope="module")
+def tp4_weights(release_checkpoint):
+    return Qwen38MoEWeights(release_checkpoint, None, layer_index=0, tp_size=4)
+
+
 class _LazyExpertAxis:
     def __init__(self, weights, projection):
         self.weights = weights
@@ -31,7 +36,8 @@ class _LazyExpertAxis:
         return getattr(expert, self.projection)
 
 
-def test_exact_moe_tp4_weight_placement_has_no_routed_replication(weights):
+def test_exact_moe_tp4_weight_placement_has_no_routed_replication(tp4_weights):
+    weights = tp4_weights
     assert weights.expert_ranges == ((0, 128), (128, 256), (256, 384), (384, 512))
     assert weights.bf4_routed_payload_bytes_per_device == 353_894_400
     assert torch.equal(torch.cat([weights.router_shard(device) for device in range(4)]), weights.router_weight)
@@ -52,8 +58,53 @@ def test_exact_moe_tp4_weight_placement_has_no_routed_replication(weights):
     assert weights.expert(128).down.shape == (2560, 640)
 
 
+@pytest.mark.parametrize("tp_size", [1, 2])
+def test_exact_moe_tp1_tp2_placement_groups_and_decomposition(release_checkpoint, tp_size):
+    """TP1/TP2: the device owns 512 / TP contiguous experts (4 / TP groups of 128), the shared intermediate splits
+    640 / TP; the EP decomposition sums to the exact MoE; the groups are topology-free."""
+
+    weights = Qwen38MoEWeights(release_checkpoint, None, layer_index=0, tp_size=tp_size)
+    per_device = 512 // tp_size
+    assert weights.expert_ranges == tuple((d * per_device, (d + 1) * per_device) for d in range(tp_size))
+    assert weights.group_ranges == ((0, 128), (128, 256), (256, 384), (384, 512))
+    assert weights.bf4_routed_payload_bytes_per_device == 353_894_400 * 4 // tp_size
+    shared = [weights.shared_shard(device) for device in range(tp_size)]
+    assert all(shard.gate_proj.shape == (640 // tp_size, 2560) for shard in shared)
+    assert torch.equal(torch.cat([shard.down_proj for shard in shared], dim=1), weights.shared_down_proj)
+    assert weights.owner(per_device - 1) == 0 and weights.owner(511) == tp_size - 1
+    gate_up, down = weights.routed_group_checkpoint(3)
+    assert gate_up.shape == (128, 1280, 2560) and down.shape == (128, 2560, 640)
+    assert torch.equal(gate_up[127], weights.expert(511).gate_up)
+
+    model = Qwen38MoE(weights)
+    hidden = (torch.randn((1, 2, 2560), generator=torch.Generator().manual_seed(tp_size)) * 0.02).to(torch.bfloat16)
+    output, routing = model(hidden)
+    split = model.expert_parallel_forward(hidden)
+    assert len(split.hidden_shards) == tp_size and torch.equal(split.routing.indices, routing.indices)
+    assert sum(len(local) for local in split.local_selected_experts) == 20
+    torch.testing.assert_close(torch.cat(split.hidden_shards, dim=-1), output, atol=0.05, rtol=0.02)
+
+
+def test_bf4_oracle_rounds_only_the_routed_experts(release_checkpoint):
+    """``bf4_experts``: the routed weights take their BF4 values (idempotent), the router and shared expert do not."""
+
+    from models.demos.blackhole.qwen38_flash_next.tools.qwen38_reference_corpus import bfp4_round
+
+    weights = Qwen38MoEWeights(release_checkpoint, None, layer_index=0, tp_size=4)
+    oracle = Qwen38MoE(weights, bf4_experts=True)
+    expert = oracle.expert(7)
+    assert torch.equal(expert.gate_up, bfp4_round(weights.expert(7).gate_up))
+    assert torch.equal(bfp4_round(expert.down), expert.down)
+    assert not torch.equal(expert.down, weights.expert(7).down)
+    hidden = (torch.randn((3, 2560), generator=torch.Generator().manual_seed(1)) * 0.02).to(torch.bfloat16)
+    routing = oracle.route(hidden)
+    routed = oracle.routed(hidden, routing.indices, routing.scores)
+    assert routed.dtype == torch.float32 and routed.shape == (3, 2560)
+
+
 @requires_transformers
-def test_exact_checkpoint_moe_and_ep4_decomposition_match_pinned_transformers(weights):
+def test_exact_checkpoint_moe_and_ep4_decomposition_match_pinned_transformers(tp4_weights):
+    weights = tp4_weights
     _, reference = qwen4_exp_transformers()
     model = Qwen38MoE(weights)
 

@@ -178,6 +178,8 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                             blocks = blocks[: args.blocks]
                         slot_errors: list[float] = []
                         sums = {"routed_rel": [], "reduce_rel": [], "router_rows_differing": 0, "router_swaps": 0}
+                        swap_margins: list[float] = []  # fp32 logit of the expert dropped minus the one taken
+                        boundary_gaps: list[float] = []  # fp32 logit gap between the 10th and the 11th expert
                         worst: list[tuple[float, int, int]] = []
                         try:
                             for block_index, hidden in enumerate(blocks):
@@ -219,12 +221,21 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                                 sums["reduce_rel"].append(
                                     float((partial - weighted_dev).norm() / weighted_dev.norm().clamp_min(1e-30))
                                 )
-                                probabilities = torch.softmax(hidden.float() @ router_weight.T, dim=-1)
-                                fp32_indices = torch.topk(probabilities, indices.shape[1], dim=-1).indices
-                                for a, b in zip(indices, fp32_indices):
-                                    difference = len(set(a.tolist()) - set(b.tolist()))
-                                    sums["router_rows_differing"] += difference > 0
-                                    sums["router_swaps"] += difference
+                                logits = hidden.float() @ router_weight.T
+                                ranked = torch.argsort(logits, dim=-1, descending=True)
+                                fp32_indices = ranked[:, : indices.shape[1]]
+                                for row, (a, b) in enumerate(zip(indices, fp32_indices)):
+                                    taken = sorted(set(a.tolist()) - set(b.tolist()), key=lambda e: -logits[row, e])
+                                    dropped = sorted(set(b.tolist()) - set(a.tolist()), key=lambda e: logits[row, e])
+                                    sums["router_rows_differing"] += len(taken) > 0
+                                    sums["router_swaps"] += len(taken)
+                                    swap_margins.extend(
+                                        float(logits[row, d] - logits[row, t]) for d, t in zip(dropped, taken)
+                                    )
+                                    k = indices.shape[1]
+                                    boundary_gaps.append(
+                                        float(logits[row, ranked[row, k - 1]] - logits[row, ranked[row, k]])
+                                    )
                             # moe_compute time per call (the forward's group calls; resident, synchronized per forward)
                             device_hidden = ttnn.from_torch(
                                 blocks[0].reshape(1, 1, rows, HIDDEN_SIZE),
@@ -258,10 +269,14 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                             "router_rows_differing": sums["router_rows_differing"],
                             "router_swaps": sums["router_swaps"],
                             "router_rows": len(blocks) * rows,
+                            "router_swap_margins": swap_margins,
+                            "router_boundary_gap_median": statistics.median(boundary_gaps) if boundary_gaps else None,
                             **timing,
                         }
                         report["cases"].append(case)
-                        _log("case", **{k: v for k, v in case.items() if k != "worst_slots"})
+                        _log(
+                            "case", **{k: v for k, v in case.items() if k not in ("worst_slots", "router_swap_margins")}
+                        )
             finally:
                 for tensor in slots[0] + slots[1]:
                     ttnn.deallocate(tensor)

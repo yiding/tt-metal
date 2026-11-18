@@ -327,7 +327,7 @@ class Oracle:
 
 
 def run_oracle(args: argparse.Namespace) -> None:
-    if args.prompts:
+    if args.prompts or args.sequences:
         run_oracle_set(args)
         return
     tokens, prompt_len = forced_tokens(args.prompt, args.continuation)
@@ -378,40 +378,79 @@ def run_oracle(args: argparse.Namespace) -> None:
     _log("oracle_done", seconds=round(time.monotonic() - started, 1))
 
 
-def run_oracle_set(args: argparse.Namespace) -> None:
-    """An evaluation set: per prompt ``<out>/<prompt>/logits.pt`` (position -> fp32 row) from the last prompt position
-    on (``--from-prompt-end``, the device's first decode step after a chunked prefill) or from 0."""
+def oracle_sequence(
+    oracle: Oracle, tokens: list[int], first: int, out: Path, *, chunk: int, routing: bool, meta: dict[str, Any]
+) -> int:
+    """``tokens`` through the oracle: ``<out>/logits.pt`` (position -> fp32 row) from ``first`` on, ``meta.json``,
+    and with ``routing`` the oracle's routing at those positions (``routing.pt``, ``OracleRoutingCapture``)."""
 
-    oracle = Oracle(args.precision, threads=args.threads, cpu_threads=args.cpu_threads)
-    if args.round_weights:
-        _log("rounded_weights", **oracle.round_weights(args.round_weights))
-    for prompt in args.prompts:
-        started = time.monotonic()
-        tokens, prompt_len = forced_tokens(prompt, args.continuation)
-        first = prompt_len - 1 if args.from_prompt_end else 0
-        out = Path(args.out) / prompt
-        out.mkdir(parents=True, exist_ok=True)
-        rows: dict[int, torch.Tensor] = {}
-        state = None
-        for start in range(0, len(tokens), args.chunk):
-            hidden, state = oracle.forward(tokens[start : start + args.chunk], state)
+    started = time.monotonic()
+    out.mkdir(parents=True, exist_ok=True)
+    capture = OracleRoutingCapture(oracle.oracle, oracle.config.num_hidden_layers, first) if routing else None
+    rows: dict[int, torch.Tensor] = {}
+    state = None
+    try:
+        for start in range(0, len(tokens), chunk):
+            if capture is not None:
+                capture.start = start
+            hidden, state = oracle.forward(tokens[start : start + chunk], state)
             end = start + hidden.shape[1]
             if end > first:
                 keep = hidden[:, max(first, start) - start :]
                 for offset, row in enumerate(oracle.logits(keep)):
                     rows[max(first, start) + offset] = row.float()
-        torch.save(rows, out / "logits.pt")
-        meta = {
-            "kind": "oracle",
-            "precision": args.precision,
-            "prompt": prompt,
-            "prompt_tokens": prompt_len,
-            "tokens": tokens,
-            "first_position": first,
-            "seconds": round(time.monotonic() - started, 1),
-        }
-        (out / "meta.json").write_text(json.dumps(meta, indent=1))
-        _log("oracle_prompt", prompt=prompt, positions=len(rows), seconds=meta["seconds"])
+    finally:
+        if capture is not None:
+            capture.uninstall()
+    torch.save(rows, out / "logits.pt")
+    meta = {
+        "kind": "oracle",
+        "precision": oracle.precision,
+        "tokens": tokens,
+        "first_position": first,
+        **meta,
+        "seconds": round(time.monotonic() - started, 1),
+    }
+    if capture is not None:
+        capture.save(out / "routing.pt", meta=meta)
+    (out / "meta.json").write_text(json.dumps(meta, indent=1))
+    return len(rows)
+
+
+def run_oracle_set(args: argparse.Namespace) -> None:
+    """An evaluation set: per prompt ``<out>/<prompt>/logits.pt`` (position -> fp32 row) from the last prompt position
+    on (``--from-prompt-end``, the device's first decode step after a chunked prefill) or from 0; ``--capture-routing``
+    adds the oracle's routing there (``routing.pt``). ``--sequences``: the token sequences of a device run's greedy
+    generations (``<dir>/<fix set>/greedy/<prompt>/greedy.pt``) instead, mirrored under ``<out>``."""
+
+    oracle = Oracle(args.precision, threads=args.threads, cpu_threads=args.cpu_threads)
+    if args.round_weights:
+        _log("rounded_weights", **oracle.round_weights(args.round_weights))
+    jobs: list[tuple[Path, list[int], int, dict[str, Any]]] = []
+    if args.sequences:
+        root = Path(args.sequences)
+        for path in sorted(root.glob("**/greedy.pt")):
+            record = torch.load(path)
+            relative = path.parent.relative_to(root)
+            jobs.append(
+                (
+                    Path(args.out) / relative,
+                    [int(t) for t in record["tokens"]],
+                    int(record["prompt_tokens"]) - 1,
+                    {"prompt": record["prompt"], "prompt_tokens": int(record["prompt_tokens"]), "source": str(path)},
+                )
+            )
+    else:
+        for prompt in args.prompts:
+            tokens, prompt_len = forced_tokens(prompt, args.continuation)
+            first = prompt_len - 1 if args.from_prompt_end else 0
+            jobs.append((Path(args.out) / prompt, tokens, first, {"prompt": prompt, "prompt_tokens": prompt_len}))
+    for out, tokens, first, meta in jobs:
+        started = time.monotonic()
+        positions = oracle_sequence(
+            oracle, tokens, first, out, chunk=args.chunk, routing=args.capture_routing, meta=meta
+        )
+        _log("oracle_prompt", out=str(out), positions=positions, seconds=round(time.monotonic() - started, 1))
 
 
 # ---------------------------------------------------------------- logits sets
@@ -589,18 +628,34 @@ LAYER_FIELDS = (
 )  # fmt: skip
 
 
-class ComponentCapture:
-    """Collects ``[rows, width]`` tensors per ``"<layer>.<field>"`` key, in position order; ``save`` stacks them."""
+# The routing capture's fields: the MoE input (the GR read's block output), the selected experts and their weights.
+ROUTING_FIELDS = frozenset({"mlp_in", "router_idx", "router_scores"})
 
-    def __init__(self, config, positions=None):
+
+class ComponentCapture:
+    """Collects ``[rows, width]`` tensors per ``"<layer>.<field>"`` key, in position order; ``save`` stacks them.
+    ``fields``: record only these fields (``ROUTING_FIELDS``: the routing capture; the device reads back nothing else).
+    """
+
+    def __init__(self, config, positions=None, fields: frozenset[str] | None = None):
         self.config = config
+        self.fields = fields
         self.parts: dict[str, list[torch.Tensor]] = {}
         self.active = True
         self.positions: list[int] = []  # device: the position of each recorded decode step
         self._restore: list[Callable[[], None]] = []
 
+    def want(self, key: str) -> bool:
+        return self.active and (self.fields is None or key.split(".", 1)[-1] in self.fields)
+
+    def reset(self) -> None:
+        """Drop what was recorded (the next prompt of a set)."""
+
+        self.parts.clear()
+        self.positions.clear()
+
     def put(self, key: str, tensor: torch.Tensor, dtype=torch.float32) -> None:
-        if not self.active:
+        if not self.want(key):
             return
         tensor = tensor.detach()
         rows = tensor.reshape(-1, tensor.shape[-1]) if tensor.ndim != 1 else tensor.reshape(1, -1)
@@ -724,7 +779,7 @@ class ComponentCapture:
         from models.demos.blackhole.qwen38_flash_next.ttnn.layer import Qwen38TTNNDecoderLayer
         from models.demos.blackhole.qwen38_flash_next.ttnn.moe import Qwen38TTNNMoE
 
-        put = self.put
+        put, want = self.put, self.want
         on = lambda: self.active  # noqa: E731  (readbacks only inside a recorded decode step)
         layer_of: dict[int, int] = {}
         gr_of: dict[int, tuple[int, str]] = {}
@@ -758,10 +813,10 @@ class ComponentCapture:
 
         def layer_decode(self_, residual_sharded, state, **kwargs):
             index = layer_of.get(id(self_))
-            if on() and index in (0, ple_layer):
+            if on() and index in (0, ple_layer) and want(f"{index}.res_pre"):
                 put(f"{index}.res_pre", hidden(residual_sharded))
             output = decode(self_, residual_sharded, state, **kwargs)
-            if on() and index is not None:
+            if on() and index is not None and want(f"{index}.res_out"):
                 put(f"{index}.res_out", hidden(output))
             return output
 
@@ -772,16 +827,20 @@ class ComponentCapture:
         def read(self_, residual):
             key = gr_of.get(id(self_)) if on() else None
             if key is not None:
-                put(f"{key[0]}.{'res_in' if key[1] == 'attn' else 'res_mid'}", hidden(residual))
+                residual_key = f"{key[0]}.{'res_in' if key[1] == 'attn' else 'res_mid'}"
+                if want(residual_key):
+                    put(residual_key, hidden(residual))
             block, state = gr_read(self_, residual)
             if key is not None:
-                put(f"{key[0]}.{key[1]}_in", hidden(block))
-                put(f"{key[0]}.inj_{key[1]}", replicated(state.injection).float())
+                if want(f"{key[0]}.{key[1]}_in"):
+                    put(f"{key[0]}.{key[1]}_in", hidden(block))
+                if want(f"{key[0]}.inj_{key[1]}"):
+                    put(f"{key[0]}.inj_{key[1]}", replicated(state.injection).float())
             return block, state
 
         def write(self_, block_output, state):
             key = gr_of.get(id(self_)) if on() else None
-            if key is not None:
+            if key is not None and want(f"{key[0]}.{key[1]}_out"):
                 put(f"{key[0]}.{key[1]}_out", hidden(block_output))
             return gr_write(self_, block_output, state)
 
@@ -794,7 +853,7 @@ class ComponentCapture:
         def moe_route(self_, full_hidden, **kwargs):
             routing = route(self_, full_hidden, **kwargs)
             index = moe_of.get(id(self_)) if on() else None
-            if index is not None:
+            if index is not None and want(f"{index}.router_idx"):
                 put(f"{index}.router_idx", replicated(routing.indices).to(torch.int64) & 0xFFFF, torch.int64)
                 put(f"{index}.router_scores", replicated(routing.scores).float())
             return routing
@@ -802,7 +861,7 @@ class ComponentCapture:
         def moe_shared(self_, hidden_sharded, full_hidden, hidden_tiles=None):
             out = shared_partial(self_, hidden_sharded, full_hidden, hidden_tiles)
             index = moe_of.get(id(self_)) if on() else None
-            if index is not None:
+            if index is not None and want(f"{index}.shared"):
                 if hasattr(out, "partial"):  # fused shared expert (TP4): partial x sigmoid
                     put(f"{index}.shared", partial_sum(out.partial) * replicated(out.sigmoid).float()[..., :1])
                 else:
@@ -812,14 +871,14 @@ class ComponentCapture:
         def moe_routed(self_, full_hidden, routing, packed_w0_w1, packed_w2, **kwargs):
             out = routed_partial(self_, full_hidden, routing, packed_w0_w1, packed_w2, **kwargs)
             index = moe_of.get(id(self_)) if on() else None
-            if index is not None:
+            if index is not None and want(f"{index}.routed"):
                 put(f"{index}.routed", partial_sum(out))
             return out
 
         def moe_host_sum(self_, readback, experts):
             out = host_sum(self_, readback, experts)
             index = moe_of.get(id(self_)) if on() else None
-            if index is not None:
+            if index is not None and want(f"{index}.routed"):
                 put(f"{index}.routed", torch.as_tensor(out).float())
             return out
 
@@ -832,11 +891,56 @@ class ComponentCapture:
 
         def mixer(self_, residual):
             out = mixer_call(self_, residual)
-            if on():
+            if on() and want("final.hidden"):
                 put("final.hidden", hidden(out))
             return out
 
         self._patch(Qwen38TTNNFinalMixer, "__call__", mixer)
+
+
+class OracleRoutingCapture:
+    """The oracle's routing at the positions from ``first`` on: per layer the MoE input (``mlp_in``), the full router
+    logits (``router_logits``, fp32), the selected experts and their weights. ``start`` is the absolute position of the
+    next forward's first row (the oracle runs in chunks)."""
+
+    def __init__(self, oracle_model, layers: int, first: int):
+        self.first = first
+        self.start = 0
+        self.parts: dict[str, list[torch.Tensor]] = {}
+        self.positions: list[int] = []
+        self._restore: list[Callable[[], None]] = []
+        for index in range(layers):
+            mlp = oracle_model.layer(index).mlp
+            route = mlp.route
+
+            def mlp_route(hidden, _route=route, _index=index):
+                routing = _route(hidden)
+                flat = hidden.reshape(-1, hidden.shape[-1])
+                skip = max(0, self.first - self.start)
+                if skip < flat.shape[0]:
+                    if _index == 0:
+                        self.positions.extend(range(self.start + skip, self.start + flat.shape[0]))
+                    for field, value, dtype in (
+                        ("mlp_in", flat, torch.float32),
+                        ("router_logits", routing.logits, torch.float32),
+                        ("router_idx", routing.indices, torch.int64),
+                        ("router_scores", routing.scores, torch.float32),
+                    ):
+                        rows = value.reshape(flat.shape[0], -1)[skip:]
+                        self.parts.setdefault(f"{_index}.{field}", []).append(rows.detach().to(dtype).clone())
+                return routing
+
+            mlp.route = mlp_route
+            self._restore.append(lambda _mlp=mlp: _mlp.__dict__.pop("route", None))
+
+    def uninstall(self) -> None:
+        for restore in self._restore:
+            restore()
+        self._restore.clear()
+
+    def save(self, path: Path, *, meta: dict[str, Any]) -> None:
+        tensors = {key: torch.cat(parts) for key, parts in self.parts.items()}
+        torch.save({"meta": {**meta, "positions": self.positions}, "tensors": tensors}, path)
 
 
 def load_capture(path: str | Path) -> tuple[dict[str, Any], dict[str, torch.Tensor]]:
@@ -866,6 +970,47 @@ def apply_fix_set(name: str) -> None:
     gates = FIX_SETS[name]
     ple.PER_BRANCH_NORM_GAMMA = gates["ple"]
     _log("fix_set", name=name, **gates)
+
+
+def device_greedy(session, prompt: str, max_tokens: int) -> dict[str, Any]:
+    """Greedy generation on the chain: the prompt prefilled (chunked, as the server does), then the device's own argmax
+    fed back one forced step at a time until an EOS or ``max_tokens``. Per generated position the device's top-5 logits
+    (its margin at a divergence from the oracle). The forced steps are the routing capture's steps."""
+
+    from models.demos.blackhole.qwen38_flash_next.chat import EOS_TOKEN_IDS
+    from models.demos.blackhole.qwen38_flash_next.tools.qwen38_chat_session import RESIDUE_CLASSES
+
+    prompt_ids, _ = forced_tokens(prompt, 0)
+    last = len(prompt_ids) - 1
+    started = time.monotonic()
+    rows = session.teacher_force(prompt_ids, positions=[last], prefill_mode="chunked", full_logits=True)
+    prefill_seconds = time.monotonic() - started
+    token = int(rows.rows[last][0])
+    top = {last: torch.topk(rows.full_logits[last].float().reshape(-1), 5)}
+    generated = [token]
+    decode_started = time.monotonic()
+    with session.chain.loop_guard():
+        while len(generated) < max_tokens and token not in EOS_TOKEN_IDS:
+            session._forced_step(token)
+            position = len(session.committed) - 1
+            token = int(session.chain.read_token_row())
+            top[position] = torch.topk(
+                session.sampling.read_full_logits(position % RESIDUE_CLASSES).float().reshape(-1), 5
+            )
+            generated.append(token)
+    decode_seconds = time.monotonic() - decode_started
+    session.row_unconsumed = True
+    session.row_token = None
+    return {
+        "prompt": prompt,
+        "prompt_tokens": len(prompt_ids),
+        "tokens": prompt_ids + generated,
+        "generated": generated,
+        "top5_values": {p: v.values for p, v in top.items()},
+        "top5_ids": {p: v.indices for p, v in top.items()},
+        "prefill_seconds": round(prefill_seconds, 2),
+        "decode_seconds": round(decode_seconds, 2),
+    }
 
 
 def run_device(args: argparse.Namespace) -> None:
@@ -932,19 +1077,32 @@ def run_device(args: argparse.Namespace) -> None:
         _log("chain_open", seconds=round(time.monotonic() - started, 1), residency=chain.expert_residency)
         session = Qwen38ChatSession(chain, template, prefill_mode="chunked")
         config = Qwen38Checkpoint(CHECKPOINT).config
-        capture = ComponentCapture(config) if not (args.no_capture or args.prompts) else None
+        set_mode = bool(args.prompts or args.greedy_prompts or args.prefill_timing)
+        if set_mode:
+            fields = ROUTING_FIELDS if args.capture_routing else None
+            capture = ComponentCapture(config, fields=fields) if args.capture_routing else None
+        else:
+            capture = ComponentCapture(config) if not args.no_capture else None
         if capture is not None:
             capture.install_device(chain.built_target.model)
             capture.install_session(session)
-        if args.prompts:  # an evaluation set: logits only, one directory per prompt (per fix set)
+
+        def save_routing(path: Path, meta: dict[str, Any]) -> None:
+            if capture is not None:
+                capture.save(path, meta=meta)
+                capture.reset()
+
+        if set_mode:  # an evaluation set: logits only, one directory per prompt (per fix set)
             for fixes in args.fix_sets or [None]:
                 set_out = out if fixes is None else out / fixes
                 if fixes is not None:
                     apply_fix_set(fixes)
-                for prompt in args.prompts:
+                for prompt in args.prompts or []:
                     set_tokens, set_prompt_len = forced_tokens(prompt, args.continuation)
                     set_first = set_prompt_len - 1 if args.from_prompt_end else 0
                     prompt_started = time.monotonic()
+                    if capture is not None:
+                        capture.reset()
                     rows = session.teacher_force(
                         set_tokens,
                         positions=list(range(set_first, len(set_tokens))),
@@ -955,6 +1113,7 @@ def run_device(args: argparse.Namespace) -> None:
                     torch.save(
                         {int(p): row.float() for p, row in rows.full_logits.items()}, set_out / prompt / "logits.pt"
                     )
+                    save_routing(set_out / prompt / "routing.pt", {"prompt": prompt, "tokens": set_tokens})
                     _log(
                         "prompt_done",
                         fixes=fixes,
@@ -962,10 +1121,52 @@ def run_device(args: argparse.Namespace) -> None:
                         positions=len(rows.full_logits),
                         seconds=round(time.monotonic() - prompt_started, 1),
                     )
+                for prompt in args.greedy_prompts or []:
+                    greedy_out = set_out / "greedy" / prompt
+                    greedy_out.mkdir(parents=True, exist_ok=True)
+                    if capture is not None:
+                        capture.reset()
+                    record = device_greedy(session, prompt, args.greedy_tokens)
+                    torch.save(record, greedy_out / "greedy.pt")
+                    save_routing(greedy_out / "routing.pt", {"prompt": prompt, "tokens": record["tokens"]})
+                    _log(
+                        "greedy_done",
+                        fixes=fixes,
+                        prompt=prompt,
+                        generated=len(record["generated"]),
+                        prefill_seconds=record["prefill_seconds"],
+                        decode_seconds=record["decode_seconds"],
+                    )
+                timings = []
+                for prompt in args.prefill_timing or []:
+                    tokens_t, prompt_len_t = forced_tokens(prompt, 0)
+                    saved_fields = None if capture is None else capture.fields
+                    if capture is not None:
+                        capture.fields = frozenset()  # no readbacks inside the timed prefill
+                    try:
+                        for repeat in range(args.prefill_repeats):
+                            timed_started = time.monotonic()
+                            session.teacher_force(
+                                tokens_t, positions=[prompt_len_t - 1], prefill_mode="chunked", full_logits=False
+                            )
+                            seconds = round(time.monotonic() - timed_started, 2)
+                            timings.append(
+                                {"prompt": prompt, "tokens": prompt_len_t, "repeat": repeat, "seconds": seconds}
+                            )
+                            _log("prefill_timing", fixes=fixes, prompt=prompt, tokens=prompt_len_t, seconds=seconds)
+                    finally:
+                        if capture is not None:
+                            capture.fields = saved_fields
+                            capture.reset()
+                if timings:
+                    set_out.mkdir(parents=True, exist_ok=True)
+                    (set_out / "prefill.json").write_text(json.dumps(timings, indent=1))
             meta = {
                 "kind": "device-set",
                 "tp": TP_SIZE,
                 "prompts": args.prompts,
+                "greedy_prompts": args.greedy_prompts,
+                "greedy_tokens": args.greedy_tokens,
                 "continuation": args.continuation,
                 "from_prompt_end": args.from_prompt_end,
                 "streamed": streamed,
@@ -1387,6 +1588,8 @@ def main(argv: list[str] | None = None) -> int:
     oracle.add_argument("--capture", action="store_true", help="also save the per-layer component tensors")
     oracle.add_argument("--prompts", nargs="*", default=None, help="an evaluation set: <out>/<prompt>/logits.pt")
     oracle.add_argument("--from-prompt-end", action="store_true", help="(sets) logits from the last prompt position")
+    oracle.add_argument("--capture-routing", action="store_true", help="(sets) also the routing: routing.pt")
+    oracle.add_argument("--sequences", default=None, help="(sets) a device run's greedy generations, teacher-forced")
     oracle.add_argument(
         "--round-weights",
         nargs="*",
@@ -1412,6 +1615,11 @@ def main(argv: list[str] | None = None) -> int:
     device.add_argument("--streamed", action="store_true", help="the server's chain: streamed prefill + slab forms")
     device.add_argument("--no-capture", action="store_true", help="logits only")
     device.add_argument("--prompts", nargs="*", default=None, help="an evaluation set (logits only, one chain)")
+    device.add_argument("--capture-routing", action="store_true", help="(sets) the routing capture: routing.pt")
+    device.add_argument("--greedy-prompts", nargs="*", default=None, help="(sets) greedy generations of these prompts")
+    device.add_argument("--greedy-tokens", type=int, default=128)
+    device.add_argument("--prefill-timing", nargs="*", default=None, help="(sets) time these prompts' prefills")
+    device.add_argument("--prefill-repeats", type=int, default=2)
     device.add_argument(
         "--fix-sets", nargs="*", choices=tuple(FIX_SETS), default=None, help="(sets) A/B passes: <out>/<fix set>/..."
     )

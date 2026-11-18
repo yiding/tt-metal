@@ -6,7 +6,8 @@
 ``residual [1, 4, rows, H/TP] + block_output [1, 1, rows, H/TP] * injection [1, 1, rows, 4]`` (bf16 TILE; 640 wide at
 TP4), bitwise equal to the ``reshape / permute -> multiply -> add`` chain of ``Qwen38TTNNGatedResidual.write`` /
 ``write_rows``. Rows 1..32 (one tile row) only; more rows keep the chain. One output tile per core at TP4 (80 tiles); at
-TP2 / TP1 the 160 / 320 tiles split over the compute grid (the kernels loop over a core's units).
+TP2 / TP1 the 160 / 320 tiles split over the compute grid (the kernels loop over a core's units), and the reader reads
+the injection tile once per core instead of once per unit (``staged``; the TP4 program is unchanged).
 """
 
 from __future__ import annotations
@@ -33,6 +34,11 @@ CBS = (("cb_block", 0), ("cb_res", 1), ("cb_coef", 2), ("cb_upd", 3), ("cb_out",
 CB_PAGES = 2
 CB_INDEX = dict(CBS)
 NAMED = dict(CBS, hidden_tiles=HIDDEN_TILES, branches=BRANCHES)
+# A core with more than one unit stages the injection tile (cb_injection, one page) and fills each coefficient page
+# from it: all cores re-reading DRAM page 0 per unit made TP1's write 18.0 us against the chain's 13.1; staged 10.2
+# (TP2: 10.2 -> 8.7, chain 12.2; hardware, trace replay, lab note "q38fn fused dense").
+STAGED_DEFINE = "GR_WRITE_STAGED_INJECTION"
+CB_INJECTION = 4
 READER_ARGS = ("block_addr", "residual_addr", "injection_addr", "first_unit", "units")
 WRITER_ARGS = ("out_addr", "first_unit", "units")
 COMPUTE_ARGS = ("units",)
@@ -60,10 +66,23 @@ def rows_of(block_output, residual, injection) -> int:
     return rows
 
 
+def staged(work) -> bool:
+    """Whether the reader stages the injection tile: some core has more than one unit (TP2 / TP1 on the 110-core
+    grid; TP4's 80 units are one per core, so its program has no staging define, CB or named args)."""
+
+    return max(w.count for w in work) > 1
+
+
 def gr_write_program(block_output, residual, injection, output, *, cores: int) -> "ttnn.ProgramDescriptor":
     work = fp.split_work(UNITS, residual.device(), cores=cores)
     grid = fp.core_rectangle(work, residual.device())
-    cbs = [fp.cb_descriptor(index, ttnn.bfloat16, fp.TILE_BYTES[ttnn.bfloat16], CB_PAGES, grid) for _name, index in CBS]
+    tile_bytes = fp.TILE_BYTES[ttnn.bfloat16]
+    cbs = [fp.cb_descriptor(index, ttnn.bfloat16, tile_bytes, CB_PAGES, grid) for _name, index in CBS]
+    reader_named, reader_defines = NAMED, ()
+    if staged(work):
+        cbs.append(fp.cb_descriptor(CB_INJECTION, ttnn.bfloat16, tile_bytes, 1, grid))
+        reader_named = dict(NAMED, cb_injection=CB_INJECTION, coef_pages=CB_PAGES)
+        reader_defines = ((STAGED_DEFINE, "1"),)
     reader = fp.reader_kernel(
         KERNELS["reader"],
         grid,
@@ -81,7 +100,8 @@ def gr_write_program(block_output, residual, injection, output, *, cores: int) -
             )
             for w in work
         ],
-        named=NAMED,
+        defines=reader_defines,
+        named=reader_named,
     )
     writer = fp.writer_kernel(
         KERNELS["writer"],

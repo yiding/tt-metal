@@ -8,6 +8,8 @@ device proofs ran with (lab note ``2026-11-18 - q38fn fused dense``)."""
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 
 from models.demos.blackhole.qwen38_flash_next.ttnn import fused
@@ -183,6 +185,17 @@ def test_gr_write_geometry() -> None:
     assert (w.LOCAL_HIDDEN, w.HIDDEN_TILES, w.UNITS) == {4: (640, 20, 80), 2: (1280, 40, 160), 1: (2560, 80, 320)}[
         TP_SIZE
     ]
+
+
+def test_gr_write_stages_the_injection_only_off_tp4() -> None:
+    """On the p150's 110-core grid TP4's 80 units are one per core (the program keeps its single per-unit injection
+    read: no define, CB or named args); TP2's 160 / TP1's 320 put 2 / 3 on a core, which stage the tile once."""
+
+    w = fused.gr_write
+    mesh = SimpleNamespace(compute_with_storage_grid_size=lambda: SimpleNamespace(x=11, y=10))
+    work = fused.program.split_work(w.UNITS, mesh, cores=min(w.UNITS, 110))
+    assert (max(c.count for c in work), w.staged(work)) == {4: (1, False), 2: (2, True), 1: (3, True)}[TP_SIZE]
+    assert w.CB_INJECTION not in dict(w.CBS).values()
 
 
 def test_moe_fused_gates() -> None:

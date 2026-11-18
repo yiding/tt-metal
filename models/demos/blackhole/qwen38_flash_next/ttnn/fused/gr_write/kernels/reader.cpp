@@ -3,8 +3,12 @@
 //
 // Per output tile (branch, column): the block tile `column`, the residual tile hidden_tiles * branch + column and the
 // injection tile with its column `branch` copied into column 0 (rows 0..31), which the compute column-broadcasts.
-// Named compile-time args: cb_block, cb_res, cb_coef, hidden_tiles, branches.  Compile-time args: TensorAccessorArgs
-// for block, residual, injection, chained from 0.
+// GR_WRITE_STAGED_INJECTION (set when a core has more than one unit: TP2 / TP1): the injection tile is read from DRAM
+// once per core into cb_injection, copied whole into each of the coef_pages coefficient pages on their first use, and
+// each unit then only writes column 0; the pages hold the same bytes as the per-unit read. Every core reading DRAM page
+// 0 once per unit queued on one bank (lab note "q38fn fused dense"). Unset (TP4, one unit per core): one read per unit.
+// Named compile-time args: cb_block, cb_res, cb_coef, hidden_tiles, branches (+ cb_injection, coef_pages when staged).
+// Compile-time args: TensorAccessorArgs for block, residual, injection, chained from 0.
 // Runtime args: 0 block addr, 1 residual addr, 2 injection addr, 3 first unit, 4 units; unit u = (column u / branches,
 // branch u % branches).
 
@@ -42,6 +46,16 @@ void kernel_main() {
     DataflowBuffer residual_tile(cb_res);
     DataflowBuffer injection_tile(cb_coef);
 
+#ifdef GR_WRITE_STAGED_INJECTION
+    constexpr uint32_t cb_injection = get_named_compile_time_arg_val("cb_injection");
+    constexpr uint32_t coef_pages = get_named_compile_time_arg_val("coef_pages");
+    DataflowBuffer staged_tile(cb_injection);
+    staged_tile.reserve_back(1);  // scratch for the whole program: never pushed
+    const uint32_t staged_addr = staged_tile.get_write_ptr();
+    noc.async_read(injection, staged_tile, tile_bytes, {.page_id = 0}, {.offset_bytes = 0});
+    noc.async_read_barrier();
+    const CoreLocalMem<volatile uint16_t> source_words(staged_addr);
+#endif
     for (uint32_t u = first_unit; u < first_unit + units; ++u) {
         const uint32_t branch = u % branches;
         const uint32_t column = u / branches;
@@ -51,13 +65,28 @@ void kernel_main() {
         noc.async_read(block, block_tile, tile_bytes, {.page_id = column}, {.offset_bytes = 0});
         noc.async_read(
             residual, residual_tile, tile_bytes, {.page_id = hidden_tiles * branch + column}, {.offset_bytes = 0});
+#ifdef GR_WRITE_STAGED_INJECTION
+        if (u - first_unit < coef_pages) {  // each page of the coefficient CB once; later units rewrite column 0 only
+            noc.async_read(
+                CoreLocalMem<uint32_t>(staged_addr),
+                CoreLocalMem<uint32_t>(injection_tile.get_write_ptr()),
+                tile_bytes,
+                {},
+                {});
+        }
+#else
         noc.async_read(injection, injection_tile, tile_bytes, {.page_id = 0}, {.offset_bytes = 0});
+#endif
         noc.async_read_barrier();
         // bf16 tile element (r, c) is 16-bit word (r >> 4) * 512 + (c >> 4) * 256 + (r & 15) * 16 + (c & 15)
         const CoreLocalMem<volatile uint16_t> injection_words(injection_tile.get_write_ptr());
         for (uint32_t r = 0; r < 32; ++r) {
             const uint32_t row_start = (r >> 4) * 512 + (r & 15) * 16;
+#ifdef GR_WRITE_STAGED_INJECTION
+            injection_words[row_start] = source_words[row_start + branch];
+#else
             injection_words[row_start] = injection_words[row_start + branch];
+#endif
         }
         block_tile.push_back(1);
         residual_tile.push_back(1);

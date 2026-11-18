@@ -3323,8 +3323,8 @@ class Qwen38TTNNGDN:
         rows = self._validate_rows_state(rows_state)
         selectors.validate(rows)
         # Each form is selected by the admission its forward body ran under (fused.*.admits on this rows state and
-        # state), never by attached buffers alone: off the programs' TP4 geometry nothing is admitted and the chain's
-        # buffers hold the pass.
+        # state), never by attached buffers alone: where a program is not admitted (the registry's widths, its compiled
+        # geometry) nothing is admitted and the chain's buffers hold the pass.
         wrap = fused.gdn_rows_wrap.admitted_buffers(rows_state, state.recurrent)
         if (step_committed_rows or step_on_full_rejection) and wrap is not None:
             # Both anchor forms read the chain's q / k / beta / g layouts, which the wrap does not write.

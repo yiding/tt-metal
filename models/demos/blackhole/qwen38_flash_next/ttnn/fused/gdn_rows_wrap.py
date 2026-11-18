@@ -104,7 +104,7 @@ def geometry_admitted() -> bool:
 
 def qualifies(rows_state) -> bool:
     """Whether a rows state is the 32-row verify tile in head-major layouts (not a shared slab body) on the programs'
-    TP4 head geometry; shapes only."""
+    head geometry (the process width's); shapes only."""
 
     if not geometry_admitted():
         return False
@@ -261,10 +261,10 @@ def rows_body_wrap(gdn, full_hidden, rows_state, state, *, full_tile: bool = Fal
 
 
 def admits(gdn, full_hidden, rows_state, state, *, full_tile: bool = False) -> bool:
-    """Whether the rows state carries the wrap's buffers on its TP4 geometry and the state is the single-lane fp32
-    recurrent tensor.
+    """Whether the rows state carries the wrap's buffers on the programs' head geometry and the state is the
+    single-lane fp32 recurrent tensor.
 
-    Shapes only; host fakes, every other row count and TP1 / TP2 take the composed chain. ``gdn.py``'s commit and
+    Shapes only; host fakes and every other row count take the composed chain. ``gdn.py``'s commit and
     recurrence select the wrap by this same predicate (``admitted_buffers``), never by the buffers alone."""
 
     if buffers_of(rows_state) is None or not qualifies(rows_state):

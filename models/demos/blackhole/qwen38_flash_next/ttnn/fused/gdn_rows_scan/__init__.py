@@ -509,7 +509,7 @@ def geometry_admitted() -> bool:
 
 def qualifies(rows_state) -> bool:
     """Whether a rows state is the fold's form: the 32-row verify tile with its own body, up to MAX_ROWS real rows,
-    device tensors, on the program's TP4 head geometry. Shapes only."""
+    device tensors, on the program's head geometry (the process width's). Shapes only."""
 
     if not geometry_admitted():
         return False

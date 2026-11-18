@@ -173,3 +173,24 @@ def test_the_mixer_normalizes_the_whole_10240_wide_hidden_row_at_every_tp(verify
     if TP_SIZE != 4:
         # one RMS per (whole) row, not one per chunk: the per-chunk RMS would differ
         assert torch.allclose(out, expected, atol=0.05, rtol=0.02)
+
+
+def test_the_residency_budget_sees_the_verify_folds_prefix_states() -> None:
+    """The verify-rows fold (gdn_rows_scan, admitted at every TP) keeps k + 1 fp32 prefix states per GDN layer: 566 /
+    283 / 141 MB per device at TP1 / TP2 / TP4 for k = 4. They are attached when the verify state is allocated, which
+    the eager open does before the hybrid placement measures what is left (the placement is the MTP admission)."""
+
+    import inspect
+
+    from models.demos.blackhole.qwen38_flash_next.tools import qwen38_chat_session as session
+    from models.demos.blackhole.qwen38_flash_next.ttnn.fused import gdn_rows_scan
+
+    assert gdn_rows_scan.HEADS == 48 // TP_SIZE
+    per_device = session.fold_prefix_states_bytes_per_bank(4) * session.RESIDENT_DRAM_BANKS
+    assert per_device == {1: 566_231_040, 2: 283_115_520, 4: 141_557_760}[TP_SIZE]
+    assert per_device == gdn_rows_scan.prefix_states_bytes(5, layers=36)
+    opened = inspect.getsource(session.Qwen38TracedChain.open)
+    states, placement = opened.index("mtp_v2.allocate_verify_state("), opened.index(".place_from_budget(")
+    assert states < placement
+    # the eager admission records the fold's term and the states the placement saw
+    assert '"fold_prefix_states_bytes_per_bank": (' in opened and 'mtp_admission["states_bytes_per_bank"]' in opened

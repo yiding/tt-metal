@@ -2578,7 +2578,10 @@ class Qwen38TracedChain:
             forms = mtp_verify_forms(mtp_sampled, mtp_device_accept)
             if eager:
                 # U6: no traces; the MTP states are allocated before the hybrid placement, whose residency budget takes
-                # what they leave (the MTP layer's MoE first): the placement is the admission.
+                # what they leave (the MTP layer's MoE first): the placement is the admission. The verify-rows fold's
+                # prefix states (gdn_rows_scan, admitted at every TP: k + 1 fp32 states per GDN layer, 566 MB per
+                # device at TP1 for k = 4) are attached by the verify state's allocation, so they are in the states
+                # term the placement sees.
                 mtp_admission = {
                     "eager": True,
                     "fits": True,
@@ -2586,6 +2589,9 @@ class Qwen38TracedChain:
                     "verify_forms": len(forms),
                     "mtp_moe_rows": mtp_v2.moe_rows_for(mtp + 1),
                     "mtp_growth_estimate_bytes_per_bank": {"traces": 0},
+                    "fold_prefix_states_bytes_per_bank": (
+                        fold_prefix_states_bytes_per_bank(mtp) if fused_module.enabled(gdn_rows_scan_module.NAME) else 0
+                    ),
                     "live_before_mtp": dram_free_view(),
                 }
             else:
@@ -2686,6 +2692,8 @@ class Qwen38TracedChain:
                 )
             synchronize()
             mtp_dram_bytes_per_bank["states"] = dram_allocated_per_bank() - allocated_before_mtp_states
+            if eager:
+                mtp_admission["states_bytes_per_bank"] = mtp_dram_bytes_per_bank["states"]  # before the placement
         # The sampling extension builds the device acceptance from QWEN38_MTP_DEVICE_ACCEPT; the caller's switch must
         # agree with it.
         device_acceptance = None if sampling_extension is None else getattr(sampling_extension, "device_accept", None)

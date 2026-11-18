@@ -93,6 +93,16 @@ TP_ADMITTED.update(
     }
 )
 
+# ---- U4 (dense): GR, PLE, MoE dense, sampling tails; proofs in the lab note "2026-11-18 - q38fn fused dense" ----
+# router_tail: TP-free (the replicated router logits); bitwise the chain on the 1- and 2-chip sim and on hardware.
+TP_ADMITTED["router_tail"] = frozenset({1, 2, 4})
+# gr_read: TP-parametrized (local hidden 2560/TP, 5 x HIDDEN_TILES/5 gate cores, 1/2560 RMS scaler); off TP4 it follows
+# the current chain's exact fp32 partial reloads and device sum; bitwise the chain at TP2. TP1: L1 (see the note).
+TP_ADMITTED["gr_read"] = frozenset({2, 4})
+# gr_write: local hidden 2560/TP; bitwise the chain at TP1 and TP2.
+TP_ADMITTED["gr_write"] = frozenset({1, 2, 4})
+# ---- end U4 (dense) ----
+
 
 def tp_admitted(name: str) -> frozenset[int]:
     """The TP widths ``name`` serves at (TP4 only unless ``TP_ADMITTED`` names more)."""

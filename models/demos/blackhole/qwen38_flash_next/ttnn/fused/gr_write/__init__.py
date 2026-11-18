@@ -3,9 +3,10 @@
 
 """``gr_write``: the gated-residual write as one program.
 
-``residual [1, 4, rows, 640] + block_output [1, 1, rows, 640] * injection [1, 1, rows, 4]`` (bf16 TILE), bitwise equal
-to the ``reshape / permute -> multiply -> add`` chain of ``Qwen38TTNNGatedResidual.write`` / ``write_rows``. Rows 1..32
-(one tile row) only; more rows keep the chain. One output tile per core.
+``residual [1, 4, rows, H/TP] + block_output [1, 1, rows, H/TP] * injection [1, 1, rows, 4]`` (bf16 TILE; 640 wide at
+TP4), bitwise equal to the ``reshape / permute -> multiply -> add`` chain of ``Qwen38TTNNGatedResidual.write`` /
+``write_rows``. Rows 1..32 (one tile row) only; more rows keep the chain. One output tile per core at TP4 (80 tiles); at
+TP2 / TP1 the 160 / 320 tiles split over the compute grid (the kernels loop over a core's units).
 """
 
 from __future__ import annotations
@@ -15,15 +16,18 @@ import os
 
 import ttnn
 
+from models.demos.blackhole.qwen38_flash_next.config import tp_size_from_env
+
 from .. import program as fp
 from ..registry import BITWISE, FusedKernel, GateSpec, register
 
 NAME = "gr_write"
+TP_SIZE = tp_size_from_env()  # the process's TP width (registry.TP_ADMITTED says where the kernel serves)
 BRANCHES = 4
 HIDDEN = 2560
-LOCAL_HIDDEN = HIDDEN // 4
-HIDDEN_TILES = LOCAL_HIDDEN // fp.TILE  # 20
-UNITS = BRANCHES * HIDDEN_TILES  # 80 output tiles
+LOCAL_HIDDEN = HIDDEN // TP_SIZE  # 640 at TP4
+HIDDEN_TILES = LOCAL_HIDDEN // fp.TILE  # 20 at TP4
+UNITS = BRANCHES * HIDDEN_TILES  # 80 output tiles at TP4
 KERNELS = {name: fp.kernel_source(NAME, f"{name}.cpp") for name in ("reader", "compute", "writer")}
 CBS = (("cb_block", 0), ("cb_res", 1), ("cb_coef", 2), ("cb_upd", 3), ("cb_out", 16))
 CB_PAGES = 2

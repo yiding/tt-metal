@@ -1,12 +1,18 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
-"""``gr_read``: the TP4 gated-residual read as three compute programs around the chain's two collectives.
+"""``gr_read``: the gated-residual read as three compute programs around the chain's two collectives.
 
 ``stats`` -> all_gather -> ``normalize_down`` -> all_gather_async -> ``low_rank_gate`` repeat the LLK sequence of
 ``Qwen38TTNNGatedResidual._read_composed`` on the same tiles, so the output is bitwise equal to the chain. Rows 1..32:
-the residual ``[1, 4, rows, 640]`` is four branch row-blocks of one row tile each. The builders take device tensors
+the residual ``[1, 4, rows, H/TP]`` is four branch row-blocks of one row tile each. The builders take device tensors
 only, so one chip can run the four device slices in turn with host gathers between them.
+
+TP geometry (``QWEN38_TP``): the local hidden is ``2560 / TP`` (640 at TP4, 1280 at TP2), one gate core per local
+hidden tile (a 5 x ``HIDDEN_TILES / 5`` rectangle: 5 x 4 at TP4, 5 x 8 at TP2), the RMS mean is over the global
+hidden (``1 / 2560`` at every width), and the K-block spills follow the chain's decode-matmul configs
+(``in0_block_w``: down 8 / up 6 at TP4, down 8 / up 3 at TP2). TP4's values are the ones this kernel was validated
+with. TP1 is refused (registry): the normalize/down program's CBs (the 320-tile flat row on every core) overflow L1.
 """
 
 from __future__ import annotations
@@ -15,25 +21,31 @@ import struct
 
 import ttnn
 
+from models.demos.blackhole.qwen38_flash_next.config import tp_size_from_env
+
 from .. import program as fp
 from ..registry import BITWISE, FusedKernel, register
 
 NAME = "gr_read"
-TP_SIZE = 4  # the TP4 layout this kernel is written for; refused at TP1 / TP2 (registry.TP_ADMITTED)
+TP_SIZE = tp_size_from_env()  # the process's TP width (registry.TP_ADMITTED says where the kernel serves)
 TP_AXIS = 1
 BRANCHES = 4
-LOCAL_HIDDEN = 640
-FLAT_WIDTH = BRANCHES * LOCAL_HIDDEN  # 2560
+HIDDEN = 2560
+LOCAL_HIDDEN = HIDDEN // TP_SIZE  # 640 at TP4
+FLAT_WIDTH = BRANCHES * LOCAL_HIDDEN  # 2560 at TP4
 RANK = 320
 PARTIAL_WIDTH = 384
 TILE = fp.TILE
-HIDDEN_TILES = LOCAL_HIDDEN // TILE  # 20
-FLAT_TILES = FLAT_WIDTH // TILE  # 80
+HIDDEN_TILES = LOCAL_HIDDEN // TILE  # 20 at TP4
+FLAT_TILES = FLAT_WIDTH // TILE  # 80 at TP4
 PARTIAL_TILES = PARTIAL_WIDTH // TILE  # 12
 INJECT_TILE = RANK // TILE  # 10: the inject columns 320-323 sit in this partial tile
 STATS_TILES = TP_SIZE  # gathered stats tiles per branch row-block
 LOW_RANK_CORES = 4
 LOW_RANK_TILES_PER_CORE = PARTIAL_TILES // LOW_RANK_CORES  # 3
+# The low-rank-gate consumers: one core per local hidden tile on a GATE_COLUMNS-wide rectangle (5 x 4 at TP4).
+GATE_COLUMNS = 5
+GATE_ROWS = HIDDEN_TILES // GATE_COLUMNS
 EPS = 1e-6
 BF16, FP32 = ttnn.bfloat16, ttnn.float32
 TILE_BF16, TILE_FP32 = fp.TILE_BYTES[BF16], fp.TILE_BYTES[FP32]
@@ -49,9 +61,16 @@ MCAST_READER = fp.kernel_source(NAME, "mcast_reader.cpp")
 NOC_PROBE = fp.kernel_source(NAME, "noc_probe.cpp")
 _NOC_MAPS: dict[int, dict[tuple[int, int], tuple[int, int]]] = {}
 NONE_CB = 0xFF
-# The chain's DRAM-sharded linears spill the fp32 partial to a CB between K blocks (8 tiles for down+inject, 6 for up)
-# and reload it through SrcA, which rounds it; the kernels reproduce that to stay bitwise.
+# The chain's DRAM-sharded linears spill the fp32 partial to a CB between K blocks (8 tiles for down+inject, 6 for up
+# at TP4: the linears' in0_block_w) and reload it through SrcA, which rounds it; the kernels reproduce that to stay
+# bitwise. These are the TP4 values the kernel was validated with. The tt-metal build of milestone 2 reloads the fp32
+# partials of the DRAM-sharded factory into the dest unrounded (UnpackToDest: "reload_partials_to_dest"), so its
+# chain accumulates a split K exactly as one block: off TP4 (a new admission, proven against that build) the kernels
+# spill nowhere (``chain_spills``). TP4 keeps its validated values (see the lab note "q38fn fused dense").
 DOWN_SPILL, UP_SPILL = 8, 6
+# The low-rank stage's device sum: off TP4 fast_reduce_nc's current exact fp32 path (kernels/lowrank_compute.cpp,
+# GR_EXACT_FP32_SUM); TP4 keeps the validated program (no define, no UnpackToDest).
+LOWRANK_SUM = {} if TP_SIZE == 4 else {"defines": [("GR_EXACT_FP32_SUM", "1")], "unpack_to_dest_fp32": (0,)}
 CONST_SCALER, CONST_COL_SCALAR, CONST_ZERO = 1, 2, 3
 
 
@@ -59,7 +78,9 @@ def _bits(value: float) -> int:
     return struct.unpack("<I", struct.pack("<f", value))[0]
 
 
-AVG_SCALER_BITS = _bits(1.0 / FLAT_WIDTH)  # 0x39CCCCCD; truncated to the bf16 scaler 0x39CC like the chain's
+# The RMS mean over the global hidden (the chain's reduce factor: local width x devices = 2560 at every TP width);
+# 0x39CCCCCD, truncated to the bf16 scaler 0x39CC like the chain's.
+AVG_SCALER_BITS = _bits(1.0 / HIDDEN)
 
 
 def residual_rows(residual) -> int:
@@ -275,9 +296,10 @@ def _mcast_reader(cores, streams, runtime, *, recv_cb, recv_tiles, senders, zero
     )
 
 
-def normalize_down(residual, gathered_stats, norm_scale, down_inject):
+def normalize_down(residual, gathered_stats, norm_scale, down_inject, *, down_spill: int = DOWN_SPILL):
     """Stages 2a+2b as one program: the four norm cores multicast the normalized row into the twelve matmul cores'
-    CB (and write it for stage 3) while those cores prefetch their weight column."""
+    CB (and write it for stage 3) while those cores prefetch their weight column. ``down_spill``: the chain's down
+    linear's in0_block_w."""
 
     rows = residual_rows(residual)
     _expect(gathered_stats, (1, BRANCHES, rows, TILE * STATS_TILES), BF16, "GR gathered stats")
@@ -342,7 +364,11 @@ def normalize_down(residual, gathered_stats, norm_scale, down_inject):
         recv_tiles=FLAT_TILES,
         senders=BRANCHES,
     )
-    down = fp.compute_kernel(DOWN, w_set, [FLAT_TILES, 8, 8, 9, 17, DOWN_SPILL, 10], fp32_dest=True)
+    if FLAT_TILES % down_spill or down_spill % 8:
+        raise ValueError(
+            f"GR down spill {down_spill} must be a multiple of the 8-tile weight push dividing {FLAT_TILES}"
+        )
+    down = fp.compute_kernel(DOWN, w_set, [FLAT_TILES, 8, 8, 9, 17, down_spill, 10], fp32_dest=True)
     writer = _writer(w_set, [(partial, 17)], [(core, [(1, w, 1, 1)]) for w, core in enumerate(workers)])
     meta = fp.program_meta(
         NAME,
@@ -359,9 +385,10 @@ def normalize_down(residual, gathered_stats, norm_scale, down_inject):
     return normalized, partial
 
 
-def low_rank_gate(gathered_partials, normalized, up):
-    """Stages 3a+3b as one program: the four row cores multicast the low-rank row into the twenty gate cores' CB
-    while those cores prefetch their weight columns and normalized tiles; the injection tile comes from row core 3."""
+def low_rank_gate(gathered_partials, normalized, up, *, up_spill: int = UP_SPILL):
+    """Stages 3a+3b as one program: the four row cores multicast the low-rank row into the gate cores' CB (one per
+    local hidden tile: twenty at TP4) while those cores prefetch their weight columns and normalized tiles; the
+    injection tile comes from row core 3. ``up_spill``: the chain's up linear's in0_block_w."""
 
     shape = tuple(gathered_partials.shape)
     if len(shape) != 4 or shape[:2] != (TP_SIZE, 1) or shape[3] != PARTIAL_WIDTH or gathered_partials.dtype != FP32:
@@ -377,7 +404,7 @@ def low_rank_gate(gathered_partials, normalized, up):
     n_tiles = _tiles_wide(up)
     # 5 x 4, not 10 x 2: a multicast needs one NoC rectangle and the harvested p150's contiguous virtual column span
     # is 7 wide; the runtime args depend only on the consumers' order (x-major).
-    workers, producers, rect = _rectangle(mesh, 5, 4, rows_above=LOW_RANK_CORES)
+    workers, producers, rect = _rectangle(mesh, GATE_COLUMNS, GATE_ROWS, rows_above=LOW_RANK_CORES)
     plain = [c for i, c in enumerate(producers) if i != inject_core]
     inject = [producers[inject_core]]
     w_set, p_set, all_set = _core_set(workers), _core_set(producers), _core_set(workers + producers)
@@ -408,8 +435,8 @@ def low_rank_gate(gathered_partials, normalized, up):
         ],
     )
     computes = [
-        fp.compute_kernel(LOWRANK, plain_set, [t, TP_SIZE, t, 16, 17], fp32_dest=True),
-        fp.compute_kernel(LOWRANK, inject_set, [t, TP_SIZE, inject_local, 16, 17], fp32_dest=True),
+        fp.compute_kernel(LOWRANK, plain_set, [t, TP_SIZE, t, 16, 17], fp32_dest=True, **LOWRANK_SUM),
+        fp.compute_kernel(LOWRANK, inject_set, [t, TP_SIZE, inject_local, 16, 17], fp32_dest=True, **LOWRANK_SUM),
     ]
     senders = [
         _mcast_writer(
@@ -450,7 +477,7 @@ def low_rank_gate(gathered_partials, normalized, up):
     gate_k = fp.compute_kernel(
         GATE,
         w_set,
-        [PARTIAL_TILES, BRANCHES, 8, 9, 10, 11, 12, 13, 14, 18, UP_SPILL, 15],
+        [PARTIAL_TILES, BRANCHES, 8, 9, 10, 11, 12, 13, 14, 18, up_spill, 15],
         fp32_dest=True,
         unpack_to_dest_fp32=(10, 12, 13),
     )
@@ -472,6 +499,20 @@ def low_rank_gate(gathered_partials, normalized, up):
     return block, injection
 
 
+def chain_spills(module) -> tuple[int, int]:
+    """The K-block spills of the down+inject and up stages: TP4's validated ``(DOWN_SPILL, UP_SPILL)`` (the module's
+    linears' ``in0_block_w``); off TP4 none (the whole K in one block: the chain's exact fp32 partial reload)."""
+
+    if TP_SIZE == 4:
+        spills = (int(module.down_inject_program_config.in0_block_w), int(module.up_program_config.in0_block_w))
+        if spills != (DOWN_SPILL, UP_SPILL):
+            raise RuntimeError(
+                f"GR read at TP4 was validated with spills {(DOWN_SPILL, UP_SPILL)}, the chain has {spills}"
+            )
+        return spills
+    return FLAT_TILES, PARTIAL_TILES
+
+
 def gr_read_fused(module, residual, *, read_front=None):
     """The model-level read: the fused programs around the chain's two collectives; returns (block input, state).
 
@@ -483,6 +524,7 @@ def gr_read_fused(module, residual, *, read_front=None):
 
     rows = residual_rows(residual)
     module.mesh_contract.validate_tensor(residual, placement=TensorPlacement.HIDDEN_SHARDED, shard_dim=3)
+    down_spill, up_spill = chain_spills(module)
     gamma_rows = module.weights.norm_scale_rows
     if gamma_rows is None:
         raise RuntimeError("the fused GR read needs weights.norm_scale_rows (gamma/4 repeated over the tile rows)")
@@ -495,7 +537,9 @@ def gr_read_fused(module, residual, *, read_front=None):
         )
         ttnn.deallocate(stats_local)
         module.mesh_contract.validate_tensor(gathered_stats, placement=TensorPlacement.REPLICATED)
-        normalized, partial = normalize_down(residual, gathered_stats, gamma_rows, module.weights.down_inject)
+        normalized, partial = normalize_down(
+            residual, gathered_stats, gamma_rows, module.weights.down_inject, down_spill=down_spill
+        )
         ttnn.deallocate(gathered_stats)
         module._mark_partial(partial, (1, 1, rows, PARTIAL_WIDTH))
         if module.collective_topology != ttnn.Topology.Linear or module.tt_ccl is None:
@@ -515,7 +559,7 @@ def gr_read_fused(module, residual, *, read_front=None):
             num_buffers_per_channel=2,
         )
         ttnn.deallocate(partial)
-    block, injection = low_rank_gate(gathered_partials, normalized, module.weights.up)
+    block, injection = low_rank_gate(gathered_partials, normalized, module.weights.up, up_spill=up_spill)
     ttnn.deallocate(gathered_partials)
     ttnn.deallocate(normalized)
     module.mesh_contract.validate_tensor(block, placement=TensorPlacement.HIDDEN_SHARDED, shard_dim=3)

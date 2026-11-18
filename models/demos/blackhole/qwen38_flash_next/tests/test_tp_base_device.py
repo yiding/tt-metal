@@ -7,7 +7,8 @@ conv/token state carried on both sides), the token embedding (device-token and h
 the greedy resolve (host and device) and the sampling candidate row.
 
 The same file serves TP4, TP2 and TP1: the process width is ``QWEN38_TP`` and the mesh is ``MESH_SHAPE``. At TP1 / TP2
-every fused kernel is refused by admission (``ttnn/fused/registry.py`` TP_ADMITTED), so the composed chains run.
+the fused kernels ``ttnn/fused/registry.py`` TP_ADMITTED does not name there are refused by admission (their composed
+chains run).
 
 Run (hardware, under /data/tools/tt-hw):
     QWEN38_TP=2 QWEN38_FUSED_DEVICE_TEST=1 QWEN38_CHECKPOINT=/data/models/Qwen3.8-Flash-Next \\
@@ -63,6 +64,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.embedding import (
     Qwen38TTNNModelIOWeights,
     Qwen38TTNNSamplingCandidateConstants,
 )
+from models.demos.blackhole.qwen38_flash_next.ttnn.fused import registry as fused_registry
 from models.demos.blackhole.qwen38_flash_next.ttnn.final_mixer import (
     Qwen38TTNNFinalMixer,
     Qwen38TTNNFinalMixerWeights,
@@ -117,7 +119,7 @@ def _gr_pair(harness, block: str):
 def test_gr_tp_base(tp_harness, block):
     harness = tp_harness
     module, reference = _gr_pair(harness, block)
-    assert (module._read_fused is not None) == (TP_SIZE == 4), "fused gr_read must serve at TP4 only"
+    assert (module._read_fused is not None) == fused_registry.enabled("gr_read"), "fused gr_read serves where admitted"
     generator = torch.Generator().manual_seed(7100 + TP_SIZE)
     residual = torch.randn((1, 1, RESIDUAL_WIDTH), generator=generator).to(torch.bfloat16)
     block_output = torch.randn((1, 1, HIDDEN_SIZE), generator=generator).to(torch.bfloat16)

@@ -7,6 +7,9 @@
 // CBs: 0 partials (fp32, low_rank_tiles x devices, device-minor), 1 zero (fp32, 1), 2 staged bf16 (low_rank_tiles),
 // 16 low rank (bf16, low_rank_tiles), 17 injection (bf16, 1).  Compile-time args: 0 low_rank_tiles, 1 devices, 2 the
 // local index of the injection tile (>= low_rank_tiles: none), 3 the low-rank cb, 4 the injection cb.
+// GR_EXACT_FP32_SUM (defined off TP4): the device sum as fast_reduce_nc's fp32 path now does it (tt-metal #62664): the
+// partials unpacked to the 32-bit dest (CB 0 UnpackToDest), the first copied, the rest added on the SFPU, so the sum is
+// exact fp32 instead of the FPU's TF32 source registers; TP4 keeps the validated FPU sum with the zero tile.
 
 #include <cstdint>
 
@@ -15,6 +18,9 @@
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/eltwise_unary/typecast.h"
 #include "api/compute/eltwise_unary/binop_with_scalar.h"
+#ifdef GR_EXACT_FP32_SUM
+#include "api/compute/eltwise_binary_sfpu.h"
+#endif
 #include "api/dataflow/dataflow_buffer.h"
 
 void kernel_main() {
@@ -40,12 +46,23 @@ void kernel_main() {
         zero.wait_front(1);
         pg.wait_front(low_rank_tiles * devices);
         for (uint32_t t = 0; t < low_rank_tiles; ++t) {
+#ifdef GR_EXACT_FP32_SUM
+            copy_init(c_pg);
+            add_binary_tile_init();
+            tile_regs_acquire();
+            copy_tile(c_pg, t * devices, 0);
+            for (uint32_t d = 1; d < devices; ++d) {
+                copy_tile(c_pg, t * devices + d, 1);
+                add_binary_tile(0, 1, 0);
+            }
+#else
             add_init(c_pg, c_zero, true);
             reconfig_data_format(c_pg, c_zero);
             tile_regs_acquire();
             for (uint32_t d = 0; d < devices; ++d) {
                 add_tiles(c_pg, c_zero, t * devices + d, 0, 0);
             }
+#endif
             typecast_tile_init<fp32, bf16>();
             typecast_tile<fp32, bf16>(0);
             tile_regs_commit();

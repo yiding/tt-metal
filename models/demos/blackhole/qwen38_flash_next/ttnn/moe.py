@@ -73,9 +73,23 @@ LOCAL_HIDDEN_SIZE = HIDDEN_SIZE // TP_SIZE
 LOCAL_INTERMEDIATE_SIZE = INTERMEDIATE_SIZE // TP_SIZE
 # A group call's mapping value for the experts it does not hold: never a device's linearized coordinate.
 NOT_LOCAL_EXPERT = 0xFFFF
-# The TP widths the fused MoE kernels (router_tail, moe_post, shared_expert, moe_dense) are proven at; elsewhere the
-# composed chains serve whatever the registry says (moe_post.owner_rows and the 160-column shared kernels are TP4's).
-FUSED_MOE_TP_SIZES = (4,)
+# The TP widths each fused MoE kernel is proven at in this module's call shapes; elsewhere its composed chain serves
+# whatever the registry says (on top of registry.TP_ADMITTED). The router tail works on the replicated router logits
+# (TP-free); moe_post's expert ownership and the 160-column shared kernels are TP4's.
+FUSED_MOE_TP_SIZES: dict[str, tuple[int, ...]] = {
+    "router_tail": (1, 2, 4),
+    "moe_post": (4,),
+    "shared_expert": (4,),
+    "moe_dense": (4,),
+}
+
+
+def moe_fused_admitted(name: str) -> bool:
+    """Whether the fused MoE kernel ``name`` may serve at this process's TP width (``FUSED_MOE_TP_SIZES``)."""
+
+    return TP_SIZE in FUSED_MOE_TP_SIZES[name]
+
+
 TOP_K = 10
 LOCAL_COMBINE_AXIS = 0
 # The one-call slab's weighted reduce runs in blocks of this many rows: the fused reduce keeps one score table per
@@ -504,7 +518,10 @@ class Qwen38TTNNMoEWeights:
         mesh_contract.validate_tensor(shared_down, placement=TensorPlacement.INTERMEDIATE_SHARDED, shard_dim=2)
         mesh_contract.validate_tensor(shared_scalar_gate, placement=TensorPlacement.REPLICATED)
         shared_gate_up_scalar = None
-        if TP_SIZE in FUSED_MOE_TP_SIZES and fused.resolve("shared_expert") is fused.kernel("shared_expert").fused:
+        if (
+            moe_fused_admitted("shared_expert")
+            and fused.resolve("shared_expert") is fused.kernel("shared_expert").fused
+        ):
             # the fused shared expert's one linear (ttnn/fused/shared_expert): device d's [gate | up | scalar | 0]
             shared_gate_up_scalar = upload(
                 fused.shared_expert.concat_shared_weights(
@@ -635,18 +652,23 @@ class Qwen38TTNNMoE:
         # The one-tile router tail (rows <= 32): the fused program (ttnn/fused/router_tail) by default, the composed
         # chain under QWEN38_FUSED_OFF=router_tail; the long chunk and the slab keep their inline chain. The fused MoE
         # kernels serve only at the TP widths they are proven at (FUSED_MOE_TP_SIZES); elsewhere the composed chains.
-        fused_admitted = TP_SIZE in FUSED_MOE_TP_SIZES
         self._route_tail = fused.resolve("router_tail") if self.row_contract.row_tiles == 1 else None
-        if self._route_tail is not None and not fused_admitted:
+        if self._route_tail is not None and not moe_fused_admitted("router_tail"):
             self._route_tail = fused.kernel("router_tail").composed
         if self._route_tail is fused.kernel("router_tail").fused:
             fused.router_tail.router_tail_prepare(mesh_device)  # the constant index tiles, before any trace capture
         # One-tile rows only: the MoE post program (ttnn/fused/moe_post: fill, tilize, weighted reduce and partial add
         # as one program) and the fused shared expert (ttnn/fused/shared_expert: one concatenated linear, one eltwise
         # program, the down linear); with the fused tail the routing rows land in moe_compute's drain-core shards.
-        one_tile = self.row_contract.row_tiles == 1 and fused_admitted
-        self.moe_post_fused = one_tile and fused.resolve("moe_post") is fused.kernel("moe_post").fused
-        self.shared_expert_fused = one_tile and fused.resolve("shared_expert") is fused.kernel("shared_expert").fused
+        one_tile = self.row_contract.row_tiles == 1
+        self.moe_post_fused = (
+            one_tile and moe_fused_admitted("moe_post") and fused.resolve("moe_post") is fused.kernel("moe_post").fused
+        )
+        self.shared_expert_fused = (
+            one_tile
+            and moe_fused_admitted("shared_expert")
+            and fused.resolve("shared_expert") is fused.kernel("shared_expert").fused
+        )
         self.routing_in_l1 = self.moe_post_fused and self._route_tail is fused.kernel("router_tail").fused
         if self.shared_expert_fused and weights.shared_gate_up_scalar is None:
             raise ValueError("the fused shared expert needs weights loaded with it on (shared_gate_up_scalar is None)")
@@ -656,6 +678,7 @@ class Qwen38TTNNMoE:
         self.moe_dense_fused = (
             self.routing_in_l1
             and self.shared_expert_fused
+            and moe_fused_admitted("moe_dense")
             and fused.resolve("moe_dense") is fused.kernel("moe_dense").fused
         )
         if self.moe_dense_fused:

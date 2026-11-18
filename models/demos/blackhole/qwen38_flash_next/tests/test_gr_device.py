@@ -1,7 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
-"""Gated-residual write program versus the module's chain on the line's hidden shards, with trace reuse."""
+"""Gated-residual write program versus the module's chain on the line's hidden shards, with trace reuse, on the
+process's mesh (``MESH_SHAPE``: 1x4 at TP4, 1x2 at TP2, 1x1 at TP1)."""
 
 import os
 
@@ -14,17 +15,34 @@ from models.demos.blackhole.qwen38_flash_next.tests.helpers.tp_harness import (
     assert_program_cache_stable,
     assert_shards_equal,
     replay_trace,
-    upload,
 )
 from models.demos.blackhole.qwen38_flash_next.ttnn import fused, gr
-from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import Qwen38MeshContract, TensorPlacement
+from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import MESH_SHAPE, Qwen38MeshContract, TensorPlacement
 
-pytestmark = pytest.mark.skipif(os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-die mesh")
+pytestmark = pytest.mark.skipif(os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires a held mesh")
 
 BRANCHES = gr.RESIDUAL_BRANCHES
 
 
-@pytest.mark.parametrize("mesh_device", [(1, 4)], indirect=True)
+def upload(mesh, host, dtype, *, shard_dim=None):
+    """The model's placements on the process's mesh (a 1x1 mesh too): hidden-sharded on ``shard_dim`` or replicated."""
+
+    mapper = (
+        ttnn.ReplicateTensorToMesh(mesh)
+        if shard_dim is None
+        else ttnn.ShardTensor2dMesh(mesh, mesh_shape=MESH_SHAPE, dims=(None, shard_dim))
+    )
+    return ttnn.from_torch(
+        host.contiguous(),
+        dtype=dtype,
+        layout=ttnn.TILE_LAYOUT,
+        device=mesh,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        mesh_mapper=mapper,
+    )
+
+
+@pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
 @pytest.mark.parametrize("device_params", [{**DEVICE_PARAMS, "trace_region_size": 2_000_000}], indirect=True)
 @pytest.mark.parametrize("rows", [1, 5, 32])
 def test_gr_write_against_chain(mesh_device, rows):

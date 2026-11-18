@@ -416,8 +416,11 @@ double tsc_per_us() {
 }
 
 struct Job {
-    virtual void run(int tid) = 0;  // claim and run units until none is left
-    virtual void wait() = 0;        // caller: until the published call is complete
+    // Claim and run units until none is left. Runs on pool workers, possibly late (after the call it was woken for
+    // has completed): it must only touch state that lives until Pool::shutdown() has joined the workers, and never
+    // the Pool's owner (`nthreads` is passed in for that reason).
+    virtual void run(int tid, int nthreads) = 0;
+    virtual void wait() = 0;  // caller: until the published call is complete
 };
 
 void spin_pause(uint32_t& spins) {
@@ -445,11 +448,21 @@ struct Pool {
         while (started.load() < nthreads - 1) std::this_thread::yield();
     }
 
-    ~Pool() {
-        stop.store(true);
-        gen.fetch_add(1);
+    ~Pool() { shutdown(); }
+
+    // Stop and join every worker. Idempotent. Must run before anything a worker may touch is freed: the owner calls
+    // it explicitly while the Pool (and its own state) is still fully alive.
+    void shutdown() {
+        if (stop.exchange(true, std::memory_order_seq_cst)) {
+            for (auto& t : threads)
+                if (t.joinable()) t.join();
+            return;
+        }
+        gen.fetch_add(1, std::memory_order_seq_cst);
         futex_op(&gen, FUTEX_WAKE_PRIVATE, INT_MAX);
-        for (auto& t : threads) t.join();
+        for (auto& t : threads)
+            if (t.joinable()) t.join();
+        job.store(nullptr, std::memory_order_release);
     }
 
     void set_spin_us(double us) { spin_ticks.store(uint64_t(std::max(0.0, us) * tsc_per_us())); }
@@ -487,7 +500,7 @@ struct Pool {
             seen = g;
             if (stop.load(std::memory_order_acquire)) return;
             wake_some(2);
-            if (Job* j = job.load(std::memory_order_acquire)) j->run(tid);
+            if (Job* j = job.load(std::memory_order_acquire)) j->run(tid, nthreads);
         }
     }
 
@@ -500,7 +513,7 @@ struct Pool {
     void run(Job* j) {
         job.store(j, std::memory_order_release);
         if (nthreads > 1) notify();
-        j->run(0);
+        j->run(0, nthreads);
         j->wait();
     }
 };
@@ -552,7 +565,7 @@ struct Engine;
 
 struct CallJob final : Job {
     Engine* eng = nullptr;
-    void run(int tid) override;
+    void run(int tid, int nthreads) override;
     void wait() override;
 };
 
@@ -612,6 +625,10 @@ struct Engine {
     }
 
     ~Engine() {
+        // Join the workers first, with `pool` still set: a late worker may still be inside run_job (it reads the
+        // work lists and, until this fix, `pool->nthreads`: std::unique_ptr::reset() nulls the pointer *before*
+        // ~Pool joins, so that read was a null dereference). Only then free scratch and unmap.
+        pool->shutdown();
         pool.reset();
         free(gu);
         free(hbuf);
@@ -680,8 +697,7 @@ struct Engine {
         }
     }
 
-    void run_job() {
-        const int ways = pool->nthreads;
+    void run_job(int ways) {
         int count = 0;
         for (int i; (i = list1.claim(ways, count)) >= 0;)
             for (int j = i; j < i + count; ++j) {
@@ -856,7 +872,7 @@ struct Engine {
     }
 };
 
-void CallJob::run(int) { eng->run_job(); }
+void CallJob::run(int, int nthreads) { eng->run_job(nthreads); }
 void CallJob::wait() { eng->wait_complete(); }
 
 thread_local std::string g_last_error;

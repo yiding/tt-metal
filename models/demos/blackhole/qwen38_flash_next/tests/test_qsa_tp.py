@@ -9,10 +9,11 @@ device needs the block's first-token RoPE for that) and positions 4 and 5 attend
 length the 2,048-token budget covers every causal token, so the device's sparse selection and the reference's dense
 attention see the same keys.
 
-``test_qsa_tp_prefill_decode``: the served forms of one layer: a prefill of 32/128-row chunks (``short``) or of two
-1024-row slabs, a 128-row and a 32-row chunk (``long``), the eager hand-off, then position-generic decode steps; every
-pass's rows and every step against the dense reference over the whole sequence.  The long plan ends at position 2213:
-from 2052 on the top-k keeps 512 of more complete blocks, so the selection drops keys the reference also drops.
+``test_qsa_tp_prefill_decode``: the served forms of one layer: a prefill of 32/128-row chunks (``short``), of two
+1024-row slabs, a 128-row and a 32-row chunk (``long``) or of one 2048-row slab and the same chunks (``slab2048``), the
+eager hand-off, then position-generic decode steps; every pass's rows and every step against the dense reference over
+the whole sequence.  The long plans end at position 2213: from 2052 on the top-k keeps 512 of more complete blocks, so
+the selection drops keys the reference also drops.
 
 test_qsa_component.py proves ``Qwen38QSA`` against the pinned Transformers module on the CPU; this is the device side.
 
@@ -234,6 +235,8 @@ def test_qsa_tp(qsa_harness, layer_index, pcc_thresholds):
 PREFILL_PLANS = {
     "short": ([(32, 0), (128, 32), (32, 160)], 5),
     "long": ([(1024, 0), (1024, 1024), (128, 2048), (32, 2176)], 6),
+    # the largest slab (its query-gate linear runs in row blocks at TP2 and TP1); the long plan's tokens
+    "slab2048": ([(2048, 0), (128, 2048), (32, 2176)], 6),
 }
 PREFILL_LAYER = 3
 PREFILL_SEED = 3100
@@ -255,8 +258,10 @@ def _prefill_inputs(config, plan: str):
 
 
 def _oracle_path(plan: str) -> Path | None:
+    """The reference rows depend only on the sequence (its length seeds the inputs): plans of one length share them."""
+
     root = os.environ.get("QWEN38_QSA_ORACLE_CACHE")
-    return None if not root else Path(root) / f"qsa-l{PREFILL_LAYER}-{plan}-{_prefill_length(plan)}.pt"
+    return None if not root else Path(root) / f"qsa-l{PREFILL_LAYER}-s{PREFILL_SEED}-{_prefill_length(plan)}.pt"
 
 
 def _oracle_rows(checkpoint: Qwen38Checkpoint, plan: str) -> torch.Tensor:
@@ -294,7 +299,7 @@ def precompute_oracles(checkpoint_root: str | None = None) -> None:
 @pytest.mark.timeout(1800)
 @pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
 @pytest.mark.parametrize("device_params", [QSA_DEVICE_PARAMS], indirect=True)
-@pytest.mark.parametrize("plan", ["short", "long"])
+@pytest.mark.parametrize("plan", sorted(PREFILL_PLANS))
 def test_qsa_tp_prefill_decode(qsa_harness, plan, pcc_thresholds):
     harness = qsa_harness
     passes, steps = PREFILL_PLANS[plan]

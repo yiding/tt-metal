@@ -126,7 +126,8 @@ def fake(monkeypatch):
     )
     fake = make_qsa_ttnn()
     fake.linear = _linear_fp64
-    fake.MatmulMultiCoreReuseMultiCastProgramConfig = lambda **fields: ("mcast", tuple(sorted(fields)))
+    # the slab's 2D-multicast config with its fields readable (the row-block split reads per_core_M / per_core_N)
+    fake.MatmulMultiCoreReuseMultiCastProgramConfig = lambda **fields: SimpleNamespace(**fields)
     patch_ttnn(
         monkeypatch, fake, qsa_module, contracts_module, rope_module, decode_matmul_module, prefill_dense_module
     )
@@ -450,3 +451,20 @@ def test_tp_prefill_then_generic_decode_matches_the_oracle(fake, plan: str) -> N
     for rows, chunk_state in chunk_states.items():
         qsa.release_chunk_state(chunk_state)
     qsa.release_generic_state(state)
+
+
+def test_tp_slab_linears_over_row_blocks_are_the_one_call(fake) -> None:
+    """A slab linear whose per-core output block outgrows L1 runs over row blocks: the same rows, bitwise. On the fake's
+    11 x 10 grid the 1024-row query-gate projection splits at TP1 (39-tile columns) and stays one call at TP2/TP4."""
+
+    qsa = _Layer(8).qsa
+    rows, width = 1024, 2 * LOCAL_QUERY_WIDTH
+    blocks = qsa._slab_block_rows(rows, HIDDEN_SIZE, width, exact=False)
+    assert blocks == {1: 512, 2: 1024, 4: 1024}[TP_SIZE]
+    assert qsa._slab_block_rows(rows, LOCAL_QUERY_WIDTH, HIDDEN_SIZE, exact=False) == rows  # the out projection
+    hidden = replicated(torch.randn(1, 1, rows, HIDDEN_SIZE, generator=torch.Generator().manual_seed(5)), BF16)
+    got = qsa._linear_rows(hidden, qsa.weights.qg, None, None, exact=False)
+    want = _linear_fp64(hidden, qsa.weights.qg)
+    blocked = qsa._linear_row_blocks(hidden, qsa.weights.qg, 256, exact=False)
+    for tensor in (got, blocked):
+        assert all(torch.equal(a, b) for a, b in zip(tensor.torch_shards(), want.torch_shards()))

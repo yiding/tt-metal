@@ -69,6 +69,10 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.prefill_dense import Qwen38TT
 # The slab scores and selects its blocks in row blocks of this many query rows: the score all-reduce's [4, rows,
 # blocks] transient stays at 32 MB per block at 32k (256 MB at 256k) instead of four times that.
 SLAB_SCORE_BLOCK_ROWS = 512
+# A slab linear runs over row blocks whose per-core output block (per_core_M x per_core_N tiles of the 2D-multicast
+# program) is at most this: the TP4 query-gate projection at 2048 rows (8 x 10 tiles), the largest served block. TP4's
+# slab linears all fit it; TP2's query-gate projection splits 2048-row slabs, TP1's every slab past 512 rows.
+SLAB_OUTPUT_TILES_PER_CORE = 80
 TP_AXIS = 1
 STAGING_AXIS = 0  # the admitted mesh is 1 x TP_SIZE, so this axis has extent one
 # One device has no peer: at TP1 the hidden gather, the block-score all-reduce and the output reduce-scatter are skipped
@@ -5468,6 +5472,51 @@ class Qwen38TTNNQSA:
                 configs[key] = self.prefill_dense.program_config(rows, k, n)
         return configs[key]
 
+    def _slab_block_rows(self, rows: int, k: int, n: int, *, exact: bool) -> int:
+        """The rows one slab linear call takes: ``rows``, halved until the 2D-multicast program's per-core output block
+        is at most SLAB_OUTPUT_TILES_PER_CORE tiles (its static circular buffers grow with that block and with the
+        weight block per_core_N x in0_block_w; at TP1 the 12288-column query-gate projection over 1024 rows needs
+        1.88 MB of a core's 1.5 MB). A config without the per-core fields (a host stand-in) keeps every row."""
+
+        block_rows = rows
+        while block_rows > CHUNK_ROWS:
+            config = self._slab_program_config(block_rows, k, n, exact=exact)
+            per_core_m, per_core_n = getattr(config, "per_core_M", None), getattr(config, "per_core_N", None)
+            if per_core_m is None or per_core_n is None or per_core_m * per_core_n <= SLAB_OUTPUT_TILES_PER_CORE:
+                break
+            block_rows //= 2
+        return block_rows
+
+    def _linear_row_blocks(self, full_hidden, weight, block_rows: int, *, exact: bool):
+        """:func:`prefill_linear` over ``block_rows``-row blocks of the slab rows against one interleaved copy of the
+        weight, the outputs concatenated on the rows (the same per-row products)."""
+
+        rows, k = _shape(full_hidden)[2], _shape(full_hidden)[3]
+        n = _shape(weight)[3]
+        config = self._slab_program_config(block_rows, k, n, exact=exact)
+        weight_interleaved = ttnn.to_memory_config(weight, ttnn.DRAM_MEMORY_CONFIG)
+        parts = []
+        try:
+            for start in range(0, rows, block_rows):
+                block = ttnn.slice(
+                    full_hidden, (0, 0, start, 0), (1, 1, start + block_rows, k), memory_config=ttnn.DRAM_MEMORY_CONFIG
+                )
+                parts.append(
+                    ttnn.linear(
+                        block,
+                        weight_interleaved,
+                        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                        program_config=config,
+                        compute_kernel_config=self.projection_compute_config,
+                    )
+                )
+                _deallocate(block)
+        finally:
+            _deallocate(weight_interleaved)
+        projected = ttnn.concat(parts, dim=2, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        _deallocate(*parts)
+        return projected
+
     def _linear_rows(self, full_hidden, weight, program_config, hidden_tiles, *, exact: bool):
         """A DRAM-sharded decode linear over the chunk rows: one call on the gathered shard at 32 rows, one
         call per row tile (``hidden_tiles``, from :meth:`_hidden_row_tiles`) at 128 rows, the outputs
@@ -5476,13 +5525,18 @@ class Qwen38TTNNQSA:
 
         rows = _shape(full_hidden)[2]
         if is_slab_rows(rows):
-            # The slab: one 2D-multicast matmul over every row on an interleaved copy of the weight.
-            return prefill_linear(
-                full_hidden,
-                weight,
-                self._slab_program_config(rows, _shape(weight)[2], _shape(weight)[3], exact=exact),
-                compute_kernel_config=self.projection_compute_config,
-            )
+            # The slab: one 2D-multicast matmul over every row on an interleaved copy of the weight, or over row blocks
+            # of it when the per-core output block would outgrow L1 (TP2/TP1's wider query-gate projection).
+            k, n = _shape(weight)[2], _shape(weight)[3]
+            block_rows = self._slab_block_rows(rows, k, n, exact=exact)
+            if block_rows == rows:
+                return prefill_linear(
+                    full_hidden,
+                    weight,
+                    self._slab_program_config(rows, k, n, exact=exact),
+                    compute_kernel_config=self.projection_compute_config,
+                )
+            return self._linear_row_blocks(full_hidden, weight, block_rows, exact=exact)
         if hidden_tiles is None:
             projected_ws = ttnn.linear(
                 full_hidden,

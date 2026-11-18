@@ -1,7 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
-"""QSA decode and verify glue programs versus their chains per row and per die, with trace reuse of the decode forms."""
+"""QSA decode and verify glue programs versus their chains per row and per die, with trace reuse of the decode forms.
+
+On the 1 x QWEN38_TP mesh: the TP-agnostic programs (widen_partial, selection_row, lane_score_rows_of) run at any TP; the
+score merge forms read four devices' pages and run at TP4 only (the QSA module refuses every program at TP2/TP1; these
+runs are the evidence a later re-enable would start from)."""
 
 import os
 
@@ -20,7 +24,7 @@ from models.demos.blackhole.qwen38_flash_next.tests.helpers.tp_harness import (
     upload,
 )
 from models.demos.blackhole.qwen38_flash_next.ttnn import fused, qsa
-from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import MESH_SHAPE, Qwen38MeshContract
+from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import MESH_SHAPE, TP_SIZE, Qwen38MeshContract
 from models.demos.blackhole.qwen38_flash_next.ttnn.decode_matmul import (
     dram_sharded_matmul_configs,
     dram_sharded_weight_memory_config,
@@ -34,7 +38,16 @@ DIES = MESH_SHAPE[1]
 TP_AXIS = 1
 BLOCKS = 2048  # resident compressed blocks: an 8192-token cache, two 1024-column score pages
 POSITION = 6000  # row 0's position; every row has more complete blocks than its top-k selects
-TRACED = {**DEVICE_PARAMS, "trace_region_size": 2_000_000}
+# a 1x1 mesh opens without fabric (no collective runs on one device)
+MESH_PARAMS = (
+    DEVICE_PARAMS
+    if TP_SIZE > 1
+    else {
+        k: v for k, v in DEVICE_PARAMS.items() if k not in ("fabric_config", "reliability_mode", "fabric_tensix_config")
+    }
+)
+TRACED = {**MESH_PARAMS, "trace_region_size": 2_000_000}
+tp4_only = pytest.mark.skipif(TP_SIZE != 4, reason="the score merge reads four devices' pages: TP4 only")
 BF16, U32, RM = ttnn.bfloat16, ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT
 
 
@@ -56,7 +69,7 @@ def _position_rows(rows, name):
     )
 
 
-@pytest.mark.parametrize("mesh_device", [(1, 4)], indirect=True)
+@pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
 @pytest.mark.parametrize("device_params", [TRACED], indirect=True)
 @pytest.mark.parametrize("rows", [1, 5, 32])
 def test_widen_partial_against_chain(mesh_device, rows):
@@ -114,7 +127,7 @@ def test_widen_partial_against_chain(mesh_device, rows):
             _free(owned)
 
 
-@pytest.mark.parametrize("mesh_device", [(1, 4)], indirect=True)
+@pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
 @pytest.mark.parametrize("device_params", [TRACED], indirect=True)
 @pytest.mark.parametrize("rows", [1, 5, 32])
 def test_selection_row_against_chain_per_row(mesh_device, rows):
@@ -170,7 +183,8 @@ def test_selection_row_against_chain_per_row(mesh_device, rows):
             _free(owned)
 
 
-@pytest.mark.parametrize("mesh_device", [(1, 4)], indirect=True)
+@tp4_only
+@pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
 @pytest.mark.parametrize("device_params", [TRACED], indirect=True)
 @pytest.mark.parametrize("rows", [1, 2, 5, 32])
 def test_score_merge_against_chain_per_row(mesh_device, rows):
@@ -216,7 +230,7 @@ LANES = 4
 LANE_CACHE_ROWS = BLOCKS + 32  # a lane's blocks and its never-written tile in the flat compressed cache
 
 
-@pytest.mark.parametrize("mesh_device", [(1, 4)], indirect=True)
+@pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
 @pytest.mark.parametrize("device_params", [TRACED], indirect=True)
 @pytest.mark.parametrize(
     "lanes_of_rows",
@@ -260,8 +274,9 @@ def test_lane_score_rows_of_against_chain(mesh_device, lanes_of_rows):
 # The verify forms (the MTP rows of one tile) are compared eagerly.
 
 
-@pytest.mark.parametrize("mesh_device", [(1, 4)], indirect=True)
-@pytest.mark.parametrize("device_params", [DEVICE_PARAMS], indirect=True)
+@tp4_only
+@pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
+@pytest.mark.parametrize("device_params", [MESH_PARAMS], indirect=True)
 @pytest.mark.parametrize("rows", [1, 5, 32])
 def test_score_blocks_rows_against_all_reduce(mesh_device, rows):
     entry = fused.kernel(qr.NAME)

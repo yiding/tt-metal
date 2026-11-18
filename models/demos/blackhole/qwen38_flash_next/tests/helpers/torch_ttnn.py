@@ -684,14 +684,16 @@ def _fast_reduce_nc(pad_rows=False):
 def _indexer_score_dsa(
     q, k, gate, *, chunk_start_idx, compute_kernel_config, seq_shard_axes, cache_batch_idx=None, kv_len=None
 ):
-    """Per head ReLU(q . k) times the gate, summed over the local heads, causal past ``chunk_start_idx + s``."""
+    """Per head ReLU(q . k) times the head's gate column (``weights[b, 0, s, h]``), summed over the local heads, causal
+    past ``chunk_start_idx + s``."""
 
     results = []
     for qs, ks, gs in zip(q.torch_shards(), k.torch_shards(), gate.torch_shards()):
         keys = ks[0 if cache_batch_idx is None else cache_batch_idx, 0].double()  # [T, D]
         scores = torch.zeros(qs.shape[2], keys.shape[0], dtype=torch.float64)
+        assert gs.shape[-1] == qs.shape[1], (tuple(gs.shape), tuple(qs.shape))
         for head in range(qs.shape[1]):
-            scores += torch.relu(qs[0, head].double() @ keys.T) * gs[0, head].double()
+            scores += torch.relu(qs[0, head].double() @ keys.T) * gs[0, 0, :, head : head + 1].double()
         visible = torch.arange(keys.shape[0])[None, :] <= chunk_start_idx + torch.arange(qs.shape[2])[:, None]
         results.append(torch.where(visible, scores, torch.zeros_like(scores)).to(qs.dtype).reshape(1, 1, *scores.shape))
     return FakeTensor(results, q.dtype, ROW_MAJOR)
@@ -722,12 +724,12 @@ def _sparse_sdpa(q, kv, indices, v_dim, *, kv_format, scale, k_chunk_size, compu
                 continue
             assert int(valid.max()) < cache.shape[0], (int(valid.max()), cache.shape[0])
             gathered = cache[valid]  # [n, K_DIM]
-            for head in range(heads):
-                query = qs[0, head, row].double()
-                if not torch.any(query != 0):
-                    continue
-                weights = torch.softmax((gathered @ query) * scale, dim=0)
-                out[0, head, row] = weights @ gathered[:, :v_dim]
+            queries = qs[0, :, row].double()  # [heads, K_DIM]; the all-zero (padding) heads stay zero
+            live = torch.any(queries != 0, dim=1)
+            if not torch.any(live):
+                continue
+            weights = torch.softmax((gathered @ queries[live].T) * scale, dim=0)  # [n, live heads], per head
+            out[0, live, row] = weights.T @ gathered[:, :v_dim]
         results.append(out.to(qs.dtype))
     return FakeTensor(results, q.dtype, ROW_MAJOR)
 
@@ -915,6 +917,45 @@ def make_gr_ttnn() -> SimpleNamespace:
     return fake
 
 
+def _topk_large_indices(scores, *, k, valid_length=None):
+    """Top-k column ids per row (sorted); ``valid_length`` ranks only the first columns (the slots past it are
+    columns past the valid length, which every consumer masks)."""
+
+    results = []
+    for x in scores.torch_shards():
+        x = x.float()
+        if valid_length is not None:
+            x = x.clone()
+            x[..., valid_length:] = -torch.inf
+        results.append(torch.topk(x, k, dim=-1, largest=True, sorted=True).indices)
+    return FakeTensor(results, U32, ROW_MAJOR)
+
+
+def _paged_fill_cache(cache, source, page_table, *, batch_idx):
+    """Block i of ``source`` (its rows i * B .. i * B + B - 1, B the cache's block rows) into cache block
+    ``page_table[batch_idx, i]``; ``cache`` is a block view ``[blocks, 1, B, W]`` (in place: the aliasing view)."""
+
+    for target, part, table in zip(cache.locals, source.torch_shards(), page_table.torch_shards()):
+        block_rows = target.shape[2]
+        rows = part.reshape(-1, part.shape[-1])
+        for index, page in enumerate(table.reshape(table.shape[0], -1)[batch_idx].tolist()):
+            target[int(page), 0] = rows[index * block_rows : (index + 1) * block_rows]
+    return cache
+
+
+def _mean(t, dim, keepdim=True, *, memory_config=None, compute_kernel_config=None):
+    assert keepdim
+    return FakeTensor([x.double().mean(dim=dim, keepdim=True).to(x.dtype) for x in t.torch_shards()], t.dtype, t.layout)
+
+
+def _update_cache(cache, row, index: int):
+    """``ttnn.update_cache``: the one-row ``row`` [1, 1, 1, W] at row ``index`` of the cache, in place."""
+
+    for target, source in zip(cache.locals, row.torch_shards()):
+        target[0, 0, int(index)] = source[0, 0, 0]
+    return cache
+
+
 def make_qsa_ttnn() -> SimpleNamespace:
     """The exact ttnn of the QSA layer: UINT32 arithmetic wraps, float ops run per row in fp64 rounded once to the
     op's dtype, so no result depends on the tensor shape it sits in."""
@@ -946,11 +987,10 @@ def make_qsa_ttnn() -> SimpleNamespace:
     fake.experimental.view = _view_aliasing
     fake.experimental.rotary_embedding_hf = _rotary_embedding_hf  # qwen36's rope_tp
     fake.experimental.indexer_score_dsa = _indexer_score_dsa
-    fake.experimental.topk_large_indices = lambda scores, *, k: FakeTensor(
-        [torch.topk(x.float(), k, dim=-1, largest=True, sorted=True).indices for x in scores.torch_shards()],
-        U32,
-        ROW_MAJOR,
-    )
+    fake.experimental.topk_large_indices = _topk_large_indices
+    fake.experimental.paged_fill_cache = _paged_fill_cache
+    fake.mean = _mean
+    fake.update_cache = _update_cache
     return fake
 
 

@@ -217,6 +217,11 @@ def _lane_view(name: str, shard: torch.Tensor, lane: int, position: int) -> torc
     return shard[:, :, start : start + CACHE_WRITE_ROWS]
 
 
+# The lane body (batched decode) is TP4 only: at TP2/TP1 the module refuses a lane state (qsa.require_tp4_body).
+tp4_only = pytest.mark.skipif(TP != 4, reason="the QSA lane body is TP4 only (hybrid TP2/TP1 serves one stream)")
+
+
+@tp4_only
 @pytest.mark.parametrize(
     "lanes,indexer_form", [(1, "wide"), (2, "wide"), (4, "wide"), (8, "wide"), (2, "per_lane"), (8, "per_lane")]
 )
@@ -326,6 +331,7 @@ def test_lane_body_rows_and_regions_are_bitwise_the_one_row_steps(fake, lanes: i
     lane_constants.deallocate()
 
 
+@tp4_only
 def test_the_fused_lane_body_takes_its_score_windows_from_qsa_score_merge(expect_error, fake, monkeypatch) -> None:
     """The fused lane body is bound only with qsa_score_merge's score windows, under every admitted switch subset."""
 
@@ -352,6 +358,7 @@ def test_the_fused_lane_body_takes_its_score_windows_from_qsa_score_merge(expect
     assert any(bodies) and not all(bodies), bodies
 
 
+@tp4_only
 def test_lane_state_contract_and_the_entry_point_run_the_layer(expect_error, fake) -> None:
     layer = _Layer()
     qsa = layer.qsa
@@ -541,13 +548,13 @@ class _ContractMesh:
         return TP
 
     def get_device_ids(self):
-        return (0, 1, 2, 3)
+        return tuple(range(TP))
 
 
 def _canonicalize_on_contract_mesh(tensor) -> None:
     mesh = _ContractMesh()
     tensor.device = lambda: mesh
-    qsa_module._canonicalize_zero_allocation_topology(tensor, Qwen38MeshContract((0, 1, 2, 3)))
+    qsa_module._canonicalize_zero_allocation_topology(tensor, Qwen38MeshContract(tuple(range(TP))))
 
 
 @pytest.mark.parametrize(

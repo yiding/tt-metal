@@ -7,6 +7,11 @@
 for call, which keeps the programs bitwise. The tail programs take the first tile of each projection's window in the
 tensor they are handed (``index_q_first``, ``qg_first``, ...): 0 for a separate projection shard, the window's tile
 for the merged projection shard passed in every slot.
+
+The programs are TP4's: six local query heads (``LOCAL_HEADS``), one local K/V head (``KV_WIDTH``), one local index head
+(the 128-column index window) and four devices' score pages (``DEVICES``). :func:`tp_admitted` is the admission: at
+TP2/TP1 the QSA module runs the composed chains, and the TP-shaped programs refuse a direct call
+(``require_tp_admitted``) instead of silently serving the first six heads, the first index head or four pages.
 """
 
 from __future__ import annotations
@@ -15,9 +20,25 @@ import struct
 
 import ttnn
 
+from ...contracts import TP_SIZE
 from .. import program as fp
 from ..gr_read import CONST_COL_SCALAR, CONST_SCALER, NOC_PROBE, _reader, _stream, _writer
 from ..registry import BITWISE, FusedKernel, register
+
+
+def tp_admitted() -> bool:
+    """Whether the process's TP is the one the qsa_block / qsa_rows programs are built for (TP4)."""
+
+    return TP_SIZE == 4
+
+
+def require_tp_admitted(name: str) -> None:
+    if not tp_admitted():
+        raise ValueError(
+            f"{name} is built for TP4 (six local query heads, one K/V head, one index head, four devices); "
+            f"this process runs QWEN38_TP={TP_SIZE}: use the composed chain"
+        )
+
 
 NAME = "qsa_block"
 RMS_NORM = fp.kernel_source(NAME, "rms_norm_compute.cpp")
@@ -336,8 +357,9 @@ def index_tail(
     """The fused index tail on ``rows`` lanes; returns the rotated index query [1, 1, rows, 128] bf16 TILE.
 
     Updates ``ring`` [1, rows, 32, 128] and ``compressed_cache`` [rows, 1, H, 128] in place. ``position`` carries
-    ``kv_block_start`` and ``kv_row_hit`` (see ``_position_inputs``)."""
+    ``kv_block_start`` and ``kv_row_hit`` (see ``_position_inputs``). TP4 only: it scores one 128-column index head."""
 
+    require_tp_admitted("qsa_index_tail")
     rows = fp.rows_of(index_q_ws)
     if fp.rows_of(raw_key_ws) != rows:
         raise ValueError("index_tail takes the index query and raw key as row tiles of the same rows")
@@ -679,8 +701,10 @@ def main_tail(
     """The fused main tail on ``rows`` lanes; returns the sparse query [1, 32, rows, 512] bf16 ROW_MAJOR.
 
     Updates ``staging`` [1, rows, 32, 512] TILE and ``kv_cache`` [1, 1, C, 512] ROW_MAJOR (lane r's block at
-    r * lane_rows + (P_r & ~31)) in place. The gate halves stay in ``qg_ws`` for the post-attention program."""
+    r * lane_rows + (P_r & ~31)) in place. The gate halves stay in ``qg_ws`` for the post-attention program. TP4
+    only."""
 
+    require_tp_admitted("qsa_main_tail")
     rows = fp.rows_of(qg_ws)
     if fp.rows_of(k_ws) != rows or fp.rows_of(v_ws) != rows:
         raise ValueError("main_tail takes qg, k and v as row tiles of the same rows")
@@ -977,8 +1001,9 @@ def post_attention(attention, qg_ws, *, memory_config=None, qg_first: int = 0):
     """sigmoid(gate) x attention for the 6 local heads -> the head-major [1, 1, rows, 1536] bf16 TILE row.
 
     ``attention`` is sparse_sdpa's ROW_MAJOR [1, 32, rows, 256]; the gates are the second 256 columns of each head's
-    512 in ``qg_ws``."""
+    512 in ``qg_ws``. TP4 only."""
 
+    require_tp_admitted("qsa_post_attention")
     rows = fp.rows_of(qg_ws)
     _window(qg_ws, qg_first, QG_WIDTH, "qg")
     if (
@@ -1231,8 +1256,10 @@ def score_merge(gathered, mask):
     """Gathered score pages + mask -> the masked block scores ``[1, 1, rows, W]`` bf16 ROW_MAJOR for the top-k.
 
     ``gathered`` is ``[1, 1, 4 * rows * chunks, 1024]`` bf16 ROW_MAJOR with device d's row r, chunk c at page
-    ``(d * rows + r) * chunks + c``; ``mask`` is ``[1, 1, >= rows, W]``, rows 0 .. rows-1 read."""
+    ``(d * rows + r) * chunks + c``; ``mask`` is ``[1, 1, >= rows, W]``, rows 0 .. rows-1 read. TP4 only (four
+    devices' pages)."""
 
+    require_tp_admitted("qsa_score_merge")
     shape, mshape = tuple(gathered.shape), tuple(mask.shape)
     if (
         len(mshape) != 4

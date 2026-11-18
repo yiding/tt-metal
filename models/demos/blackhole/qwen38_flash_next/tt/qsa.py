@@ -1,14 +1,16 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
-"""Exact Qwen Sparse Attention checkpoint contract and TP4 placement.
+"""Exact Qwen Sparse Attention checkpoint contract and its TP placement (TP4, TP2 or TP1).
 
 The CPU value oracle and host-side weight packing for the TTNN port. :class:`Qwen38QSA`'s dense matrix is a
-short-context oracle only; token selection is the exact QSA indexer.
+short-context oracle only; token selection is the exact QSA indexer. The oracle's forward is TP-independent; only
+:meth:`Qwen38QSAWeights.device_shard` follows the TP.
 """
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 
 import torch
@@ -17,7 +19,24 @@ import torch.nn.functional as F
 from models.demos.blackhole.qwen38_flash_next.checkpoint import Qwen38Checkpoint
 from models.demos.blackhole.qwen38_flash_next.reference import qsa_selected_token_mask, zero_centered_rms_norm
 
-TP_SIZE = 4
+TP_SIZES = (1, 2, 4)
+
+
+def process_tp_size(environ=os.environ) -> int:
+    """``QWEN38_TP`` (1, 2 or 4; default 4): the rule of ``ttnn/contracts.tp_size_from_env``, read here without
+    importing ttnn (the oracle is CPU-only)."""
+
+    raw = environ.get("QWEN38_TP", "4")
+    try:
+        value = int(raw)
+    except ValueError:
+        raise ValueError(f"QWEN38_TP must be one of {TP_SIZES}, got {raw!r}") from None
+    if value not in TP_SIZES:
+        raise ValueError(f"QWEN38_TP must be one of {TP_SIZES}, got {value}")
+    return value
+
+
+TP_SIZE = process_tp_size()
 
 
 def _rotate_half(tensor: torch.Tensor) -> torch.Tensor:
@@ -49,10 +68,10 @@ class Qwen38QSADimensions:
     tp_size: int = TP_SIZE
 
     def __post_init__(self) -> None:
-        if self.tp_size != TP_SIZE:
-            raise ValueError(f"Qwen3.8-Flash-Next QSA requires TP={TP_SIZE}, got {self.tp_size}")
+        if self.tp_size not in TP_SIZES:
+            raise ValueError(f"Qwen3.8-Flash-Next QSA runs TP in {TP_SIZES}, got {self.tp_size}")
         if self.query_heads % self.tp_size or self.index_query_heads % self.tp_size:
-            raise ValueError("QSA query/index-query heads must divide exactly over four devices")
+            raise ValueError(f"QSA query/index-query heads must divide exactly over {self.tp_size} devices")
         if self.query_heads % self.kv_heads:
             raise ValueError("QSA query heads must group exactly over KV heads")
         if self.kv_heads != 2 or self.index_kv_heads != 1:
@@ -82,11 +101,19 @@ class Qwen38QSADimensions:
     def kv_repeat(self) -> int:
         return self.query_heads // self.kv_heads
 
+    def kv_heads_of_device(self, device_index: int) -> tuple[int, ...]:
+        """The K/V heads device ``device_index``'s query heads read: TP4 ``(d // 2,)`` (pair-local replication, never
+        four-way), TP2 ``(d,)``, TP1 ``(0, 1)``."""
+
+        first = device_index * self.query_heads_per_device
+        last = first + self.query_heads_per_device - 1
+        return tuple(range(first // self.kv_repeat, last // self.kv_repeat + 1))
+
 
 @dataclass(frozen=True)
 class Qwen38QSADeviceShard:
     device_index: int
-    kv_head_index: int
+    kv_head_indices: tuple[int, ...]
     dimensions: Qwen38QSADimensions
     qg: torch.Tensor
     k: torch.Tensor
@@ -98,6 +125,14 @@ class Qwen38QSADeviceShard:
     index_k: torch.Tensor
     index_q_norm: torch.Tensor
     index_k_norm: torch.Tensor
+
+    @property
+    def kv_head_index(self) -> int:
+        """The one K/V head of a TP4 or TP2 shard (a TP1 shard holds both: ``kv_head_indices``)."""
+
+        if len(self.kv_head_indices) != 1:
+            raise ValueError(f"device {self.device_index} holds K/V heads {self.kv_head_indices}")
+        return self.kv_head_indices[0]
 
     def split_query_gate(self) -> tuple[torch.Tensor, torch.Tensor]:
         heads = self.dimensions.query_heads_per_device
@@ -121,7 +156,11 @@ class Qwen38QSAWeights:
     index_k_norm: torch.Tensor
 
     @classmethod
-    def from_checkpoint(cls, checkpoint: Qwen38Checkpoint, layer_idx: int) -> "Qwen38QSAWeights":
+    def from_checkpoint(
+        cls, checkpoint: Qwen38Checkpoint, layer_idx: int, *, tp_size: int | None = None
+    ) -> "Qwen38QSAWeights":
+        """``tp_size`` (default: the process's ``QWEN38_TP``) only sets :meth:`device_shard`'s split."""
+
         config = checkpoint.config
         if not 0 <= layer_idx < config.num_hidden_layers:
             raise ValueError(f"QSA layer index is outside [0, {config.num_hidden_layers}): {layer_idx}")
@@ -138,6 +177,7 @@ class Qwen38QSAWeights:
             index_head_dim=config.index_head_dim,
             token_budget=config.index_budget,
             compress_ratio=config.index_compress_ratio,
+            tp_size=TP_SIZE if tp_size is None else tp_size,
         )
         prefix = f"model.language_model.layers.{layer_idx}.self_attn."
         tensors = {
@@ -182,23 +222,24 @@ class Qwen38QSAWeights:
         return shaped[:, : dims.head_dim].flatten(0, 1), shaped[:, dims.head_dim :].flatten(0, 1)
 
     def device_shard(self, device_index: int) -> Qwen38QSADeviceShard:
-        if not 0 <= device_index < self.dimensions.tp_size:
-            raise ValueError(f"device_index must be in [0, 4), got {device_index}")
         dims = self.dimensions
+        if not 0 <= device_index < dims.tp_size:
+            raise ValueError(f"device_index must be in [0, {dims.tp_size}), got {device_index}")
         qg_rows = 2 * dims.query_width_per_device
         qg_start = device_index * qg_rows
         query_start = device_index * dims.query_width_per_device
         query_end = query_start + dims.query_width_per_device
-        # KV head 0 serves query devices 0/1, KV head 1 serves 2/3: pair-local replication, never four-way.
-        kv_head_index = device_index // 2
-        kv_start = kv_head_index * dims.head_dim
-        kv_end = kv_start + dims.head_dim
-        index_q_start = device_index * dims.index_head_dim
-        index_q_end = index_q_start + dims.index_head_dim
+        # The K/V heads this device's query heads read (TP4: KV head 0 serves query devices 0/1 and head 1 serves 2/3,
+        # pair-local replication; TP2 one head per device; TP1 both), contiguous rows of k/v.
+        kv_head_indices = dims.kv_heads_of_device(device_index)
+        kv_start = kv_head_indices[0] * dims.head_dim
+        kv_end = (kv_head_indices[-1] + 1) * dims.head_dim
+        index_q_start = device_index * dims.index_query_heads_per_device * dims.index_head_dim
+        index_q_end = index_q_start + dims.index_query_heads_per_device * dims.index_head_dim
         index_k_start = dims.index_query_heads * dims.index_head_dim
         return Qwen38QSADeviceShard(
             device_index=device_index,
-            kv_head_index=kv_head_index,
+            kv_head_indices=kv_head_indices,
             dimensions=dims,
             qg=self.qg[qg_start : qg_start + qg_rows].contiguous(),
             k=self.k[kv_start:kv_end].contiguous(),

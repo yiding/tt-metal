@@ -46,6 +46,7 @@ def score_blocks_rows(score_rows, mask, *, cluster_axis: int):
     The rows are all-gathered as 1024-column pages and merged by ``qsa_block.score_merge``; ``mask`` has the same
     shape and masks the rows past R as the chain does."""
 
+    qsa_block.require_tp_admitted(NAME)
     rows, blocks = _score_rows_shape(score_rows, mask)
     pages = blocks // PAGE
     # row r's chunk c at page r * pages + c; the gather stacks the devices' page runs, device-major
@@ -135,17 +136,26 @@ from .post_attention_rows import (  # noqa: E402
 
 
 def post_attention_rows_admits(attention, qg_ws, qg_first: int = 0) -> bool:
-    """Program 5's input contract: the qg projection as one row tile ``[1, 1, 1..32, 3072]`` and sparse_sdpa's
-    ROW_MAJOR ``[1, 32, rows, 256]``; any other form keeps the op chain."""
+    """Program 5's input contract: TP4 (the program serves six local heads), the qg projection as one row tile
+    ``[1, 1, 1..32, 3072]`` (its own shard, ``qg_first`` 0) or the merged projection shard holding the 3072-column window
+    from tile ``qg_first``, and sparse_sdpa's ROW_MAJOR ``[1, 32, rows, 256]``; any other form keeps the op chain.
 
+    The TP gate is what refuses a TP2 tile: its 6144-column qg shard holds a 3072-column window too, and the program
+    would gate six of its twelve heads."""
+
+    if not qsa_block.tp_admitted():
+        return False
     if not (fp.is_row_tile(qg_ws) and fp.is_tile_width(qg_ws) and qg_ws.layout == ttnn.TILE_LAYOUT):
         return False  # the linear's tile shard, one row tile wide enough for the qg window
     rows = int(qg_ws.shape[-2])
+    window_tiles = qsa_block.QG_WIDTH // fp.TILE
+    width_tiles = fp.tile_width_of(qg_ws) // fp.TILE
     return (
         tuple(attention.shape) == (1, qsa_block.SPARSE_HEADS, rows, qsa_block.HEAD_DIM)
         and attention.dtype == ttnn.bfloat16
         and attention.layout == ttnn.ROW_MAJOR_LAYOUT
-        and qg_first + qsa_block.QG_WIDTH // fp.TILE <= fp.tile_width_of(qg_ws) // fp.TILE
+        and qg_first + window_tiles <= width_tiles
+        and (qg_first > 0 or width_tiles == window_tiles)  # a bare qg shard is exactly the six heads' 3072 columns
     )
 
 
@@ -155,6 +165,7 @@ def post_attention_rows(attention, qg_ws, *, memory_config=None, qg_first: int =
     ``attention`` is sparse_sdpa's ROW_MAJOR ``[1, 32, rows, 256]``; the gates are the second 256 columns of each head's
     512 in ``qg_ws`` from tile ``qg_first``. One core per (head, tile column)."""
 
+    qsa_block.require_tp_admitted(PA_NAME)
     rows = _pa_inputs(attention, qg_ws, qg_first)
     mesh = qg_ws.device()
     out = fp.allocate(

@@ -57,9 +57,10 @@ RESIDUAL_LOCAL_SHAPE = (1, 1, RESIDUAL_BRANCHES, LOCAL_HIDDEN_SIZE)
 # with branch 0's gamma (the GR and the final mixer work around the same broadcast). Where this is True the chain
 # normalizes to the unscaled RMS unit (fp32) and applies the per-branch gamma elementwise. The fused ``ple`` body
 # follows this flag (``fused/ple.per_branch_gamma``: the same fp32 unit x gamma on the SFPU, bitwise this chain), so
-# TP1 / TP2 is per-branch with the fused kernel on or off. TP4 (fused and chain) keeps the broadcast pending a decision
-# (lab note "q38fn numerics").
-PER_BRANCH_NORM_GAMMA = TP_SIZE != 4
+# the PLE is per-branch with the fused kernel on or off. On at every TP width (TP4 too, by the user's decision; lab
+# notes "q38fn numerics" and "q38fn fused dense"); False is the old broadcast, kept for A/B runs
+# (``tools/qwen38_numerics.py``).
+PER_BRANCH_NORM_GAMMA = True
 
 
 def _shape(tensor) -> tuple[int, ...]:
@@ -1255,7 +1256,7 @@ class Qwen38TTNNPLE:
     # ``forward_prepared_rows`` runs the 1-row device PLE on token-major ``[1,rows,4,640]``. The dilated conv reads the
     # window ``[9 history rows | rows new rows]`` with four slices (taps at offsets 0, 3, 6, 9); ``commit_rows``
     # selects the next history ``window[c : c + 9]``, ``c = accepted + 1``, by an exact one-hot multiply/add. The
-    # [1,1,4,640] per-branch norm weight is reused for every token (``_post_all_gather_norm``: per branch row with
+    # [1,1,4,W] per-branch norm weight is reused for every token (``_post_all_gather_norm``: per branch row with
     # PER_BRANCH_NORM_GAMMA, else branch 0's row over every branch, the post-all-gather kernel's row broadcast).
 
     def allocate_rows_state(self, rows: int, *, history=None) -> Qwen38TTNNPLERowsState:

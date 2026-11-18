@@ -9,8 +9,8 @@ of ``_gate`` after the key/query norm all_gathers as one program on one core (se
 TP geometry (``QWEN38_TP``): the local hidden is ``2560 / TP`` (640 at TP4), the gathered stats ``TP`` tiles per
 row-block, the conv's one column tile per core over ``LOCAL_TILES`` cores (the injected form's branch block stride is
 ``PLE_BRANCH_TILES``, a define TP4 does not set), and the decode body's gathers go through ``contracts.TPCollectives``
-(TP1: no collective). Off TP4 the group norms apply the per-branch gamma (``per_branch_gamma``; TP4 keeps its
-validated row-0 broadcast pending a decision)."""
+(TP1: no collective). The group norms apply the per-branch gamma (``per_branch_gamma``, at every TP width since the
+user's decision to fix TP4 too; the row-0 broadcast form remains for ``PER_BRANCH_NORM_GAMMA = False``)."""
 
 from __future__ import annotations
 
@@ -52,9 +52,9 @@ _CONSTANTS: dict[int, tuple] = {}
 
 def per_branch_gamma() -> bool:
     """Whether the group norms scale branch r by row r of the ``[1,1,4,W]`` gamma: the chain's
-    ``ttnn.ple.PER_BRANCH_NORM_GAMMA`` (TP1 / TP2; rms_norm_post_all_gather's FUSE_GAMMA broadcasts gamma row 0 over
-    the branches, lab note "q38fn numerics"), read at program-build time so the fused body and the chain always agree.
-    TP4 keeps the broadcast (its validated chain, pending a decision)."""
+    ``ttnn.ple.PER_BRANCH_NORM_GAMMA`` (on at every TP width; rms_norm_post_all_gather's FUSE_GAMMA broadcasts gamma
+    row 0 over the branches, lab note "q38fn numerics"), read at program-build time so the fused body and the chain
+    always agree. Off, the kernel is the old broadcast form (TP4's former validated program)."""
 
     from models.demos.blackhole.qwen38_flash_next.ttnn import ple as ple_module  # ttnn.ple imports this package
 
@@ -133,8 +133,8 @@ def stats(x):
 def normalize(x, gathered_stats, weight):
     """``rms_norm_post_all_gather(x, gathered, eps, weight=)`` of one row-block, then the chain's FUSE_GAMMA multiply.
 
-    ``weight`` fp32 TILE ``[1,1,4,640]``; its row 0 scales every row (TP4), or with :func:`per_branch_gamma` row r
-    scales row r (the chain's unit in fp32 times the weight, binary_ng's fp32 multiply)."""
+    ``weight`` fp32 TILE ``[1,1,4,W]``; with :func:`per_branch_gamma` row r scales row r (the chain's unit in fp32
+    times the weight, binary_ng's fp32 multiply), else its row 0 scales every row (the old broadcast)."""
 
     from .. import gr_read as gr
 

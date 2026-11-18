@@ -8,8 +8,8 @@
 // CBs: 0 x (bf16, local_tiles), 1 stats (bf16, stats_tiles), 2 scaler (bf16 or fp32, 1), 3 eps (bf16, 1), 4 gamma
 // (fp32, local_tiles), 5 variance (fp32, 1), 6 inverse_root (rsqrt, fp32, 1), 7 unit (fp32, local_tiles),
 // 16 normalized (bf16, local_tiles).
-// PLE_PER_BRANCH_GAMMA (off TP4, with CBs 4 and 7 UnpackToDest fp32): the gamma stage multiplies elementwise on the
-// SFPU (row r of the gamma scales row r) instead of the FUSE_GAMMA row-0 broadcast.
+// PLE_PER_BRANCH_GAMMA (ttnn.ple.PER_BRANCH_NORM_GAMMA, every TP; with CBs 4 and 7 UnpackToDest fp32): the gamma
+// stage multiplies elementwise on the SFPU (row r of the gamma scales row r) instead of the FUSE_GAMMA row-0 broadcast.
 // Compile-time args: 0 local_tiles (the builder's LOCAL_TILES), 1 stats_tiles (STATS_TILES), 2 tiles_per_block
 // (divides local_tiles), 3 the output cb.
 #include <cstdint>

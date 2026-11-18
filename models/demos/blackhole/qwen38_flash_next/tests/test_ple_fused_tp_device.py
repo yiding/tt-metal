@@ -6,9 +6,10 @@ four decode positions with the conv state carried on both sides, the residual de
 equal on every device, both against the ``tt/ple.py`` oracle (PCC), with trace reuse. The fused body is called
 directly, whatever the registry admits (the proof an admission rests on).
 
-Off TP4 the chain is the per-branch-gamma form (``ttnn/ple.py`` ``PER_BRANCH_NORM_GAMMA``, task U5's fix of the
-post-all-gather gamma broadcast) and so is the fused body (``fused/ple.per_branch_gamma`` reads the same flag); TP4
-keeps the broadcast on both sides, so its oracle PCC is only logged.
+The chain is the per-branch-gamma form (``ttnn/ple.py`` ``PER_BRANCH_NORM_GAMMA``, task U5's fix of the
+post-all-gather gamma broadcast; at every TP width, TP4 too by the user's decision) and so is the fused body
+(``fused/ple.per_branch_gamma`` reads the same flag). The delta is also compared with the broadcast model (branch 0's
+gamma in all three group norms): the broadcast form matches that one to ~0.4 % and the oracle only to 15-39 %.
 
 Run (hardware, under /data/tools/tt-hw):
     QWEN38_TP=2 QWEN38_FUSED_DEVICE_TEST=1 QWEN38_CHECKPOINT=/data/models/Qwen3.8-Flash-Next \\
@@ -44,6 +45,10 @@ TOKENS = (151644, 872, 198, 17)
 RESIDUAL_WIDTH = RESIDUAL_BRANCHES * HIDDEN_SIZE
 
 
+def _relative(actual: torch.Tensor, expected: torch.Tensor) -> float:
+    return float((actual.float() - expected.float()).norm() / expected.float().norm())
+
+
 @pytest.mark.timeout(1800)
 @pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
 @pytest.mark.parametrize("device_params", [{**DEVICE_PARAMS, "trace_region_size": 2_000_000}], indirect=True)
@@ -57,9 +62,14 @@ def test_ple_fused_against_chain(tp_harness):
     module = Qwen38TTNNPLE(mesh, harness.contract, host, weights, collective_topology=harness.topology)
     module._fused_forward_prepared = None  # forward_prepared: the composed chain whatever the registry bound
     reference = Qwen38PLE(host, Qwen38PLEWeights.from_checkpoint(harness.checkpoint))
+    # the broadcast model: branch 0's gamma row in all three group norms (what rms_norm_post_all_gather's weight= does)
+    branch0 = Qwen38PLE(host, Qwen38PLEWeights.from_checkpoint(harness.checkpoint))
+    for name in ("norm_key", "norm_query", "norm_conv"):
+        gamma = getattr(branch0.weights, name).reshape(RESIDUAL_BRANCHES, HIDDEN_SIZE)
+        object.__setattr__(branch0.weights, name, gamma[:1].expand(RESIDUAL_BRANCHES, -1).reshape(-1).clone())
     generator = torch.Generator().manual_seed(7500 + TP_SIZE)
     states = {name: module.allocate_state() for name in ("chain", "fused", "chain-inject", "fused-inject")}
-    reference_state = None
+    reference_state = branch0_state = None
     try:
         for position, token in enumerate(TOKENS):
             hidden = torch.randn((1, 1, RESIDUAL_WIDTH), generator=generator).to(torch.bfloat16)
@@ -83,14 +93,17 @@ def test_ple_fused_against_chain(tp_harness):
                 assert_shards_equal(got, want, f"PLE conv state row {row}, position {position}")
             got = harness.download_sharded(deltas["fused"]).reshape(1, 1, RESIDUAL_WIDTH)
             expected, reference_state = reference.forward(hidden, token_id, reference_state)
+            broadcast, branch0_state = branch0.forward(hidden, token_id, branch0_state)
             score = pcc(got, expected)
+            error, broadcast_error = _relative(got, expected), _relative(got, broadcast)
             logger.info(
-                f"TP{TP_SIZE} fused PLE position {position} token {token}: bitwise the chain, PCC {score:.6f} "
+                f"TP{TP_SIZE} fused PLE position {position} token {token}: bitwise the chain, PCC {score:.6f}, delta "
+                f"rel. error vs the per-branch model {error:.4f}, vs the branch-0 model {broadcast_error:.4f} "
                 f"(per-branch gamma: {fused_ple.per_branch_gamma()})"
             )
-            # TP4's chain (and kernel) scale every branch by gamma row 0 (lab note "q38fn numerics": the PCC drops to
-            # ~0.98 at some positions); the oracle bound holds where the per-branch gamma is applied
-            assert score >= 0.999 or not fused_ple.per_branch_gamma(), f"PLE vs the oracle: PCC {score:.6f}"
+            # the broadcast form (every branch scaled by gamma row 0) is 15-39 % off the oracle's delta (TP4, sim)
+            assert score >= 0.999 and error < 0.02, f"PLE vs the oracle: PCC {score:.6f}, delta {error:.4f}"
+            assert broadcast_error > 2 * error, f"PLE delta closer to the broadcast model ({broadcast_error:.4f})"
             for tensor in (residual, deltas["chain"], deltas["fused"]):
                 ttnn.deallocate(tensor)
 
@@ -140,3 +153,4 @@ def test_ple_fused_against_chain(tp_harness):
         ttnn.deallocate(traced.residual_delta)
     finally:
         weights.deallocate()
+

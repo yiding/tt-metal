@@ -12,6 +12,7 @@ import pytest
 
 from models.demos.blackhole.qwen38_flash_next.ttnn import fused
 from models.demos.blackhole.qwen38_flash_next.ttnn import moe as moe_module
+from models.demos.blackhole.qwen38_flash_next.ttnn import ple as ple_chain
 from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import TP_SIZE
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import registry
 
@@ -142,21 +143,24 @@ def test_ple_geometry() -> None:
     assert ple.CONV_DEFINES == (() if TP_SIZE == 4 else (("PLE_BRANCH_TILES", str(ple.LOCAL_TILES)),))
 
 
-def test_ple_norm_gamma_per_branch_off_tp4(monkeypatch) -> None:
-    """Off TP4 the group norms scale branch r by gamma row r (the chain's per-branch form, U5's fix); TP4's norm program
-    keeps the validated FUSE_GAMMA broadcast (no define, no UnpackToDest CBs)."""
+def test_ple_norm_gamma_per_branch(monkeypatch) -> None:
+    """The group norms scale branch r by gamma row r (the chain's per-branch form, U5's fix) at every TP width (TP4
+    since the user's decision); the flag off gives the old FUSE_GAMMA broadcast program (no define, no UnpackToDest)."""
 
     ple = fused.ple
-    assert ple.per_branch_gamma() == (TP_SIZE != 4)
-    captured = []
-    monkeypatch.setattr(ple.fp, "compute_kernel", lambda *args, **kwargs: captured.append((args, kwargs)))
-    ple._norm_compute("cores")
-    (args, kwargs), = captured
-    assert args == (ple.NORM_COMPUTE, "cores", [ple.LOCAL_TILES, ple.STATS_TILES, 4, 16])
-    if TP_SIZE == 4:
-        assert kwargs == {"defines": (), "fp32_dest": True, "unpack_to_dest_fp32": ()}
-    else:
-        assert kwargs == {"defines": (("PLE_PER_BRANCH_GAMMA", "1"),), "fp32_dest": True, "unpack_to_dest_fp32": (4, 7)}
+    assert ple.per_branch_gamma()
+
+    def norm_program():
+        captured = []
+        monkeypatch.setattr(ple.fp, "compute_kernel", lambda *args, **kwargs: captured.append((args, kwargs)))
+        ple._norm_compute("cores")
+        ((args, kwargs),) = captured
+        assert args == (ple.NORM_COMPUTE, "cores", [ple.LOCAL_TILES, ple.STATS_TILES, 4, 16])
+        return kwargs
+
+    assert norm_program() == {"defines": (("PLE_PER_BRANCH_GAMMA", "1"),), "fp32_dest": True, "unpack_to_dest_fp32": (4, 7)}
+    monkeypatch.setattr(ple_chain, "PER_BRANCH_NORM_GAMMA", False)
+    assert norm_program() == {"defines": (), "fp32_dest": True, "unpack_to_dest_fp32": ()}
 
 
 def test_greedy_tail_scan_staging() -> None:

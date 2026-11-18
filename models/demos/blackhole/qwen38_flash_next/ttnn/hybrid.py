@@ -1,0 +1,379 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+
+"""Routed experts of the hybrid TP1 / TP2 model: a per-layer residency map over the BF4 group cache.
+
+Each backbone MoE layer is either **resident** (its ``4 / TP`` BF4 group slots per device live in DRAM: the
+``moe_compute`` group calls) or **offloaded** (decode and the eager chunk prefill run its routed experts on the host CPU:
+the device computes the routing and the shared expert, ``Qwen38CpuMoE`` the routed sum; ``Qwen38TTNNMoE``'s
+host-routed form). The map is chosen once, after the dense build, from the free DRAM less a workspace reserve and the
+two layer-sized streaming slots the streamed prefill (layer-major, double-buffered) owns. ``QWEN38_RESIDENT_EXPERT_LAYERS``
+overrides it: a count (the lowest-numbered layers), ``all``, ``none``, or an explicit list such as ``0-11,20``.
+
+``Qwen38HybridExperts`` is the builder's ``expert_backend`` at TP1 / TP2 and the layers' shared ``expert_streamer``
+(``layer(index, namespace=)``, the EP4 streamers' contract). TP4 keeps its EP4 BF4 cache (the validated release path).
+"""
+
+from __future__ import annotations
+
+import os
+import time
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass, field
+from typing import Any, Sequence
+
+import torch
+
+import ttnn
+from models.demos.blackhole.qwen38_flash_next.ttnn.bf4 import (
+    BF4GroupCacheIdentity,
+    Qwen38BF4GroupCache,
+    Qwen38BF4GroupResidentSet,
+    live_ring_size,
+)
+from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import TP_SIZE, Qwen38MeshContract
+
+BACKBONE_MOE_LAYERS = 48
+EXPERT_GROUPS = 4
+# One 128-expert group's BF4 bytes per device on an 8-bank die (w0_w1 235,929,600 + w2 117,964,800; bf4 layout v2).
+EXPERT_GROUP_BYTES = 353_894_400
+RESIDENT_LAYERS_ENV = "QWEN38_RESIDENT_EXPERT_LAYERS"
+WORKSPACE_ENV = "QWEN38_HYBRID_WORKSPACE_GIB"
+CPU_THREADS_ENV = "QWEN38_CPU_MOE_THREADS"
+# DRAM per device kept free beyond the persistent allocations for the eager bodies' transients (decode, the 32- and
+# 128-row chunks); see the lab note for the measured headroom.
+DEFAULT_WORKSPACE_BYTES_PER_DEVICE = 2 << 30
+# The streamed prefill's double buffer: two slots of one layer's groups per device (allocated by the streamer).
+STREAMING_SLOTS = 2
+CPU_MAX_ROWS = 32  # Qwen38CpuMoE.routed rows per call
+
+
+def expert_layer_bytes_per_device(tp_size: int = TP_SIZE) -> int:
+    """One MoE layer's BF4 groups on one device: ``4 / TP`` groups (TP2 0.708 GB, TP1 1.416 GB)."""
+
+    return EXPERT_GROUP_BYTES * (EXPERT_GROUPS // tp_size)
+
+
+def parse_resident_override(value: str | None, layers: int = BACKBONE_MOE_LAYERS) -> tuple[int, ...] | None:
+    """``QWEN38_RESIDENT_EXPERT_LAYERS``: None (unset: the budget decides), a count N (layers 0..N-1), ``all``,
+    ``none``, or comma-separated layers / ranges (``0-11,20``)."""
+
+    if value is None or not value.strip():
+        return None
+    text = value.strip().lower()
+    if text == "all":
+        return tuple(range(layers))
+    if text == "none":
+        return ()
+    if text.isdigit():
+        count = int(text)
+        if count > layers:
+            raise ValueError(f"{RESIDENT_LAYERS_ENV}={value!r}: at most {layers} layers")
+        return tuple(range(count))
+    chosen: set[int] = set()
+    for part in text.split(","):
+        part = part.strip()
+        if "-" in part:
+            first, last = (int(bound) for bound in part.split("-", 1))
+            chosen.update(range(first, last + 1))
+        elif part:
+            chosen.add(int(part))
+    if any(not 0 <= layer < layers for layer in chosen):
+        raise ValueError(f"{RESIDENT_LAYERS_ENV}={value!r}: layers must lie in [0, {layers})")
+    return tuple(sorted(chosen))
+
+
+@dataclass(frozen=True)
+class Qwen38ExpertResidencyPlan:
+    """The residency map: flat MoE layer numbers (backbone 0..47) resident on device / offloaded to the CPU, and the
+    numbers it was decided on (per device)."""
+
+    resident: tuple[int, ...]
+    offloaded: tuple[int, ...]
+    source: str  # "budget" or "override:<value>"
+    free_bytes_per_device: int
+    workspace_bytes_per_device: int
+    streaming_slot_bytes_per_device: int
+    unallocated_state_bytes_per_device: int
+    expert_budget_bytes_per_device: int
+    expert_layer_bytes_per_device: int
+    budget_layers: int  # what the budget alone admits
+
+    def summary(self) -> dict[str, Any]:
+        data = asdict(self)
+        data["resident_count"] = len(self.resident)
+        data["offloaded_count"] = len(self.offloaded)
+        return data
+
+
+def dram_free_bytes_per_device(mesh_device) -> tuple[int, int, int]:
+    """``(free bytes per device, banks, largest contiguous free bytes per bank)`` of the mesh's DRAM allocator."""
+
+    view = ttnn.get_memory_view(mesh_device, ttnn.BufferType.DRAM)
+    banks = int(view.num_banks)
+    return banks * int(view.total_bytes_free_per_bank), banks, int(view.largest_contiguous_bytes_free_per_bank)
+
+
+def plan_residency(
+    *,
+    free_bytes_per_device: int,
+    unallocated_state_bytes_per_device: int = 0,
+    workspace_bytes_per_device: int | None = None,
+    override: tuple[int, ...] | None = None,
+    override_source: str | None = None,
+    tp_size: int = TP_SIZE,
+    layers: int = BACKBONE_MOE_LAYERS,
+) -> Qwen38ExpertResidencyPlan:
+    """The lowest-numbered layers that fit ``free - state still to allocate - workspace - 2 streaming slots``, or the
+    override (refused when it does not fit the free DRAM less the workspace)."""
+
+    if workspace_bytes_per_device is None:
+        workspace_bytes_per_device = workspace_bytes_from_env()
+    layer_bytes = expert_layer_bytes_per_device(tp_size)
+    slots = STREAMING_SLOTS * layer_bytes
+    budget = max(0, free_bytes_per_device - unallocated_state_bytes_per_device - workspace_bytes_per_device - slots)
+    budget_layers = min(layers, budget // layer_bytes)
+    if override is None:
+        resident = tuple(range(budget_layers))
+        source = "budget"
+    else:
+        resident = tuple(override)
+        source = f"override:{override_source}"
+        hard_limit = free_bytes_per_device - unallocated_state_bytes_per_device - workspace_bytes_per_device
+        if len(resident) * layer_bytes > hard_limit:
+            raise RuntimeError(
+                f"{RESIDENT_LAYERS_ENV}={override_source!r}: {len(resident)} resident layers need "
+                f"{len(resident) * layer_bytes} B per device, {hard_limit} B are free beyond the workspace "
+                f"({free_bytes_per_device} free, {unallocated_state_bytes_per_device} state to allocate, "
+                f"{workspace_bytes_per_device} workspace)"
+            )
+    return Qwen38ExpertResidencyPlan(
+        resident=resident,
+        offloaded=tuple(layer for layer in range(layers) if layer not in resident),
+        source=source,
+        free_bytes_per_device=free_bytes_per_device,
+        workspace_bytes_per_device=workspace_bytes_per_device,
+        streaming_slot_bytes_per_device=slots,
+        unallocated_state_bytes_per_device=unallocated_state_bytes_per_device,
+        expert_budget_bytes_per_device=budget,
+        expert_layer_bytes_per_device=layer_bytes,
+        budget_layers=budget_layers,
+    )
+
+
+def workspace_bytes_from_env() -> int:
+    value = os.environ.get(WORKSPACE_ENV)
+    if value is None or not value.strip():
+        return DEFAULT_WORKSPACE_BYTES_PER_DEVICE
+    gib = float(value)
+    if gib < 0:
+        raise ValueError(f"{WORKSPACE_ENV} must be non-negative, got {value!r}")
+    return int(gib * (1 << 30))
+
+
+@dataclass
+class Qwen38HybridCPUCounters:
+    """What the offloaded layers cost on the host: CPU routed calls and their wall time."""
+
+    calls: int = 0
+    rows: int = 0
+    ns: int = 0
+    per_layer_ns: dict[int, int] = field(default_factory=dict)
+
+    def reset(self) -> None:
+        self.calls = self.rows = self.ns = 0
+        self.per_layer_ns.clear()
+
+    def snapshot(self) -> dict[str, Any]:
+        return {"calls": self.calls, "rows": self.rows, "ms": self.ns / 1e6}
+
+
+class Qwen38HybridRoutedCPU:
+    """The host-routed callable (``routed(layer, hidden, indices, scores) -> [R, 2560] fp32``): ``Qwen38CpuMoE`` in
+    blocks of at most 32 rows (the 128-row chunk calls it with 128), timed."""
+
+    def __init__(self, cpu) -> None:
+        self.cpu = cpu
+        self.counters = Qwen38HybridCPUCounters()
+
+    def __call__(self, layer: int, hidden, indices, scores, out=None) -> torch.Tensor:
+        started = time.perf_counter_ns()
+        rows = int(hidden.shape[0])
+        if rows <= CPU_MAX_ROWS:
+            result = self.cpu.routed(layer, hidden, indices, scores, out=out)
+        else:
+            result = torch.empty((rows, hidden.shape[1]), dtype=torch.float32) if out is None else out
+            for start in range(0, rows, CPU_MAX_ROWS):
+                stop = min(rows, start + CPU_MAX_ROWS)
+                self.cpu.routed(
+                    layer,
+                    hidden[start:stop],
+                    indices[start:stop],
+                    scores[start:stop],
+                    out=result[start:stop],
+                )
+        elapsed = time.perf_counter_ns() - started
+        counters = self.counters
+        counters.calls += 1
+        counters.rows += rows
+        counters.ns += elapsed
+        counters.per_layer_ns[layer] = counters.per_layer_ns.get(layer, 0) + elapsed
+        return result
+
+
+class Qwen38HybridExperts:
+    """The TP1 / TP2 routed-expert owner: the BF4 group cache, the resident group slots of the layers the residency map
+    keeps on device, and one shared ``Qwen38CpuMoE`` for the offloaded layers.
+
+    Construct it as the builder's ``expert_backend`` (:func:`hybrid_expert_backend`); it is placed once with
+    :meth:`place` (the builder does it after the dense build, or the chat chain after its states are allocated, on the
+    measured free DRAM)."""
+
+    def __init__(self, cache: Qwen38BF4GroupCache, mesh_device, mesh_contract: Qwen38MeshContract) -> None:
+        if TP_SIZE == 4:
+            raise RuntimeError("the hybrid expert residency serves TP1 / TP2; TP4 keeps its EP4 BF4 cache")
+        self.cache = cache
+        self.mesh_device = mesh_device
+        self.mesh_contract = mesh_contract
+        self.plan: Qwen38ExpertResidencyPlan | None = None
+        self.cpu = None
+        self.routed: Qwen38HybridRoutedCPU | None = None
+        self.resident_set = Qwen38BF4GroupResidentSet(cache, mesh_device, mesh_contract, routed=self._routed)
+        self.place_seconds: float | None = None
+        self.closed = False
+
+    def _routed(self, layer: int, hidden, indices, scores, out=None):
+        if self.routed is None:
+            raise RuntimeError(f"MoE layer {layer} is offloaded but no CPU MoE is mapped")
+        return self.routed(layer, hidden, indices, scores, out=out)
+
+    # -- the residency ------------------------------------------------------------------------
+
+    @property
+    def placed(self) -> bool:
+        return self.plan is not None
+
+    @property
+    def resident_layers(self) -> tuple[tuple[str, int], ...]:
+        return self.resident_set.resident_layers
+
+    def place(self, plan: Qwen38ExpertResidencyPlan, *, cpu_threads: int | None = None) -> Qwen38ExpertResidencyPlan:
+        """Upload the resident layers' groups and map the offloaded layers into the CPU kernel (once)."""
+
+        if self.plan is not None:
+            raise RuntimeError("the hybrid experts are already placed")
+        started = time.monotonic()
+        for layer in plan.resident + plan.offloaded:
+            self.cache.verify_layer("backbone", layer)
+        self.resident_set.preload(("backbone", layer) for layer in plan.resident)
+        if plan.offloaded:
+            from models.demos.blackhole.qwen38_flash_next.cpu import Qwen38CpuMoE
+
+            if cpu_threads is None and os.environ.get(CPU_THREADS_ENV):
+                cpu_threads = int(os.environ[CPU_THREADS_ENV])
+            self.cpu = Qwen38CpuMoE(self.cache.root, layers=plan.offloaded, threads=cpu_threads)
+            self.routed = Qwen38HybridRoutedCPU(self.cpu)
+        self.plan = plan
+        self.place_seconds = time.monotonic() - started
+        return plan
+
+    def place_from_budget(
+        self, *, unallocated_state_bytes_per_device: int = 0, workspace_bytes_per_device: int | None = None
+    ) -> Qwen38ExpertResidencyPlan:
+        """Plan on the live allocator (or the ``QWEN38_RESIDENT_EXPERT_LAYERS`` override) and place."""
+
+        override_text = os.environ.get(RESIDENT_LAYERS_ENV)
+        free, _banks, _contiguous = dram_free_bytes_per_device(self.mesh_device)
+        plan = plan_residency(
+            free_bytes_per_device=free,
+            unallocated_state_bytes_per_device=unallocated_state_bytes_per_device,
+            workspace_bytes_per_device=workspace_bytes_per_device,
+            override=parse_resident_override(override_text),
+            override_source=override_text,
+        )
+        return self.place(plan)
+
+    def summary(self) -> dict[str, Any]:
+        if self.plan is None:
+            return {"placed": False}
+        free, banks, contiguous = dram_free_bytes_per_device(self.mesh_device)
+        return {
+            "placed": True,
+            "tp": TP_SIZE,
+            **self.plan.summary(),
+            "free_bytes_per_device_after_place": free,
+            "largest_contiguous_bytes_per_bank_after_place": contiguous,
+            "place_seconds": None if self.place_seconds is None else round(self.place_seconds, 2),
+            "cpu_threads": None if self.cpu is None else self.cpu.threads,
+            "cache_root": str(self.cache.root),
+        }
+
+    # -- the streamer contract ----------------------------------------------------------------
+
+    @contextmanager
+    def layer(self, layer_index: int, *, namespace: str = "backbone"):
+        if self.plan is None:
+            raise RuntimeError("the hybrid experts are not placed yet (Qwen38HybridExperts.place)")
+        if namespace != "backbone":
+            raise RuntimeError(f"the hybrid model serves the backbone MoE layers only, got {namespace!r}")
+        if self.cpu is not None and layer_index in self.plan.offloaded:
+            self.cpu.wake()  # the workers spin again while the device runs up to this layer's readback
+        with self.resident_set.layer(layer_index, namespace=namespace) as packed:
+            yield packed
+
+    def close(self) -> None:
+        if self.closed:
+            return
+        self.resident_set.close()
+        if self.cpu is not None:
+            self.cpu.close()
+            self.cpu = None
+        self.closed = True
+
+
+def hybrid_group_cache(builder) -> Qwen38BF4GroupCache:
+    """The BF4 group cache next to the builder's routed-BF4 root (``<cache root>/caches/bf4-groups/<key>``)."""
+
+    return Qwen38BF4GroupCache(
+        builder.cache_roots.routed_bf4.parent, BF4GroupCacheIdentity.for_ring(live_ring_size(builder.mesh_device))
+    )
+
+
+def hybrid_expert_backend(builder) -> tuple[None, Qwen38HybridExperts]:
+    """``Qwen38TTNNBuilder(expert_backend=hybrid_expert_backend)`` at TP1 / TP2: no builder BF4 cache, the hybrid
+    owner as the expert streamer (placed after the dense build)."""
+
+    cache = hybrid_group_cache(builder)
+    missing = [layer for layer in range(BACKBONE_MOE_LAYERS) if cache.record("backbone", layer) is None]
+    if missing:
+        raise RuntimeError(
+            f"the BF4 group cache {cache.root} lacks backbone layers {missing}: build it host-side with "
+            "`python -m models.demos.blackhole.qwen38_flash_next.tools.bf4_group_cache convert --all`"
+        )
+    return None, Qwen38HybridExperts(cache, builder.mesh_device, builder.mesh_contract)
+
+
+def streamer_mesh_contract(streamer) -> Qwen38MeshContract:
+    """The mesh contract an expert streamer serves: its own (hybrid, group sets) or its EP4 cache's."""
+
+    contract = getattr(streamer, "mesh_contract", None)
+    return contract if contract is not None else streamer.cache.mesh_contract
+
+
+__all__ = [
+    "DEFAULT_WORKSPACE_BYTES_PER_DEVICE",
+    "EXPERT_GROUP_BYTES",
+    "RESIDENT_LAYERS_ENV",
+    "STREAMING_SLOTS",
+    "WORKSPACE_ENV",
+    "Qwen38ExpertResidencyPlan",
+    "Qwen38HybridExperts",
+    "Qwen38HybridRoutedCPU",
+    "dram_free_bytes_per_device",
+    "expert_layer_bytes_per_device",
+    "hybrid_expert_backend",
+    "hybrid_group_cache",
+    "parse_resident_override",
+    "plan_residency",
+    "streamer_mesh_contract",
+]

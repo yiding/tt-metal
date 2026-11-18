@@ -54,6 +54,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.embedding import (
 )
 from models.demos.blackhole.qwen38_flash_next.ttnn.final_mixer import Qwen38TTNNFinalMixer
 from models.demos.blackhole.qwen38_flash_next.ttnn.gr import block_rows_shape, residual_rows_shape
+from models.demos.blackhole.qwen38_flash_next.ttnn.hybrid import streamer_mesh_contract
 from models.demos.blackhole.qwen38_flash_next.ttnn.lanes import Qwen38LaneLayout
 from models.demos.blackhole.qwen38_flash_next.ttnn.layer import (
     BACKBONE_LAYERS,
@@ -1017,7 +1018,7 @@ class Qwen38TTNNTextModel:
                     )
             if layer.expert_streamer is not shared_streamer:
                 raise ValueError("all target layers must share one BF4_B streamer and its single active slot")
-        if shared_streamer.mesh_device is not mesh_device or shared_streamer.cache.mesh_contract != mesh_contract:
+        if shared_streamer.mesh_device is not mesh_device or streamer_mesh_contract(shared_streamer) != mesh_contract:
             raise ValueError("BF4_B streamer belongs to a different live physical mesh")
 
         qsa_capacities = tuple(

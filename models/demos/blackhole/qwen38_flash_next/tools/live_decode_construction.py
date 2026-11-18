@@ -36,6 +36,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.builder import (
     Qwen38TTNNBuilder,
 )
 from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import MESH_SHAPE, TP_SIZE, Qwen38MeshContract
+from models.demos.blackhole.qwen38_flash_next.ttnn.hybrid import hybrid_expert_backend
 from models.demos.blackhole.qwen38_flash_next.ttnn.embedding import (
     PINNED_CHECKPOINT_REVISION,
     PINNED_TENSOR_MANIFEST_SHA256,
@@ -218,8 +219,12 @@ class Qwen38LiveDecodeConstruction:
 
 
 def missing_bf4_layers(builder: Qwen38TTNNBuilder) -> tuple[tuple[str, int], ...]:
-    """The slots the builder's BF4 cache does not hold yet (each ``verify_layer`` hashes a present record)."""
+    """The slots the builder's BF4 cache does not hold yet (each ``verify_layer`` hashes a present record); at TP1 /
+    TP2 the backbone layers the hybrid experts' group cache lacks (the MTP layer is not served there)."""
 
+    if TP_SIZE != 4:
+        cache = builder.expert_streamer.cache
+        return tuple(slot for slot in EXPECTED_SLOTS[:BACKBONE_LAYERS] if cache.record(*slot) is None)
     return tuple(slot for slot in EXPECTED_SLOTS if builder.bf4_cache.verify_layer(*slot) is None)
 
 
@@ -257,8 +262,25 @@ def construct_live_decode(
         collective_topology=collective_topology,
         expert_residency=prepared.expert_residency,
         qsa_cache_capacity=prepared.qsa_cache_capacity,
+        # TP1 / TP2: the BF4 group cache with the per-layer residency map and the CPU-offloaded layers (ttnn/hybrid.py)
+        expert_backend=None if TP_SIZE == 4 else hybrid_expert_backend,
     )
     _mark(marker, "after-live-builder-construction")
+    if TP_SIZE != 4:
+        # The group cache is converted host-side (tools/bf4_group_cache.py); hybrid_expert_backend refused a missing
+        # backbone layer. One expert re-packed by this runtime proves the cached bytes are this converter's output.
+        experts = builder.expert_streamer
+        _mark(marker, "before-bf4-group-cache-admission")
+        admission = experts.cache.admit_converted_bytes(prepared.checkpoint, namespace="backbone", layer_index=0)
+        _mark(marker, f"after-bf4-group-cache-admission-expert-{admission['expert']}-{admission['seconds']}s")
+        return Qwen38LiveDecodeConstruction(
+            prepared=prepared,
+            builder=builder,
+            bf4_cache=experts.cache,
+            expert_streamer=experts,
+            staged_bf4_layers=(),
+            bf4_admission=admission,
+        )
     bf4_cache = builder.bf4_cache
     staged: list[tuple[str, int]] = []
     admission = None

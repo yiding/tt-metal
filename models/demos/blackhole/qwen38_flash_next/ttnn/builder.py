@@ -74,6 +74,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.embedding import (
 from models.demos.blackhole.qwen38_flash_next.ttnn.final_mixer import Qwen38TTNNFinalMixer, Qwen38TTNNFinalMixerWeights
 from models.demos.blackhole.qwen38_flash_next.ttnn.gdn import Qwen38TTNNGDN, Qwen38TTNNGDNWeights
 from models.demos.blackhole.qwen38_flash_next.ttnn.gr import Qwen38TTNNGatedResidual, Qwen38TTNNGatedResidualWeights
+from models.demos.blackhole.qwen38_flash_next.ttnn.hybrid import Qwen38HybridExperts
 from models.demos.blackhole.qwen38_flash_next.ttnn.layer import Qwen38TTNNDecoderLayer, Qwen38TTNNLayerNamespace
 from models.demos.blackhole.qwen38_flash_next.ttnn.model import Qwen38TTNNTextModel
 from models.demos.blackhole.qwen38_flash_next.ttnn.moe import (
@@ -96,6 +97,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.qsa import (
     COMPRESS_RATIO,
     HEAD_DIM,
     INDEX_HEAD_DIM,
+    KV_ROW_WIDTH,
     MAX_CONTEXT,
     ROPE_DIM,
     Qwen38TTNNQSA,
@@ -128,8 +130,10 @@ RESIDENT_DEFAULT_RESERVE_BYTES_PER_DEVICE = 5 << 30
 RESIDENT_CONTEXT_HEADROOM = 64
 QSA_LAYERS = BACKBONE_LAYERS // 4
 # QSA KV heads each device stores (Qwen38Placement.qsa_kv_head_ranges): one at TP4 (each head on a device pair) and
-# TP2, both at TP1.
+# TP2, both at TP1. The packed cache row is qsa.KV_ROW_WIDTH = 2 * HEAD_DIM per stored head ([V0|V1|K0|K1] at TP1).
 QSA_KV_HEADS_PER_DEVICE = {4: 1, 2: 1, 1: 2}[TP_SIZE]
+if KV_ROW_WIDTH != 2 * HEAD_DIM * QSA_KV_HEADS_PER_DEVICE:
+    raise RuntimeError(f"qsa.KV_ROW_WIDTH {KV_ROW_WIDTH} is not two head widths per stored KV head at TP{TP_SIZE}")
 # One expert group's BF4 bytes per device (128 experts, the 8-bank packing; bf4.py layout v2): 353.9 MB. A layer is four
 # groups: 1.416 GB, held by TP / 4 ... all of them on one device at TP1.
 EXPERT_GROUP_BYTES = 353_894_400
@@ -189,10 +193,10 @@ class Qwen38ResidentContext:
 
     @property
     def packed_kv_cache_bytes(self) -> int:
-        """One QSA layer's BF16 ``[1,1,allocated_context,2*HEAD_DIM]`` packed cache per device and KV head it stores
-        (``QSA_KV_HEADS_PER_DEVICE``: two at TP1)."""
+        """One QSA layer's BF16 ``[1,1,allocated_context,KV_ROW_WIDTH]`` packed cache per device (``qsa.KV_ROW_WIDTH``:
+        one ``[V|K]`` head pair, both heads' at TP1)."""
 
-        return self.allocated_context * 2 * HEAD_DIM * 2 * QSA_KV_HEADS_PER_DEVICE
+        return self.allocated_context * KV_ROW_WIDTH * 2
 
     @property
     def compressed_index_cache_bytes(self) -> int:
@@ -207,7 +211,7 @@ class Qwen38ResidentContext:
         return (
             self.packed_kv_cache_bytes
             + self.compressed_index_cache_bytes
-            + CACHE_WRITE_ROWS * 2 * HEAD_DIM * 2
+            + CACHE_WRITE_ROWS * KV_ROW_WIDTH * 2
             + CACHE_WRITE_ROWS * INDEX_HEAD_DIM * 2
         )
 
@@ -506,9 +510,9 @@ class Qwen38TTNNTargetComponents:
     final_mixer: Qwen38TTNNFinalMixer
 
     def close_resident_experts(self) -> None:
-        """Close the optional static BF4 owner before mesh teardown."""
+        """Close the optional static BF4 owner (TP4) or the hybrid experts (TP1 / TP2) before mesh teardown."""
 
-        if not isinstance(self.expert_streamer, Qwen38BF4ResidentSet):
+        if not isinstance(self.expert_streamer, (Qwen38BF4ResidentSet, Qwen38HybridExperts)):
             raise RuntimeError("target components do not own resident BF4 experts")
         self.expert_streamer.close()
 
@@ -780,6 +784,10 @@ class Qwen38TTNNBuilder:
     # The vision tower's residency in this process (enable_vision, before the chain is constructed); None = no
     # image path: nothing of the tower is read, allocated or compiled.
     vision_residency: Qwen38VisionResidency | None = None
+    # TP1 / TP2: the hybrid experts' residency is planned right after the dense build on the allocator's free DRAM less
+    # the context state still to allocate (an estimate); the chat chain sets this and places them itself once its
+    # states are allocated (measured).
+    defer_expert_placement: bool = False
 
     def __init__(
         self,
@@ -1430,7 +1438,16 @@ class Qwen38TTNNBuilder:
         if tuple(index for index, layer in enumerate(layers) if layer.ple is not None) != (PLE_LAYER,):
             raise RuntimeError("constructed target does not place PLE only at checkpoint layer 1")
         final_mixer = self._build_final_mixer(namespace="backbone")
-        if self.expert_residency == "resident":
+        if isinstance(self.expert_streamer, Qwen38HybridExperts):
+            if not self.defer_expert_placement and not self.expert_streamer.placed:
+                try:
+                    context = Qwen38ResidentContext(self.qsa_cache_capacity)
+                except ValueError:
+                    context = Qwen38ResidentContext()
+                self.expert_streamer.place_from_budget(
+                    unallocated_state_bytes_per_device=context.context_state_bytes_per_device
+                )
+        elif self.expert_residency == "resident":
             if not isinstance(self.expert_streamer, Qwen38BF4ResidentSet):
                 raise RuntimeError("resident builder did not retain the exact BF4 resident owner")
             self.expert_streamer.preload_backbone()

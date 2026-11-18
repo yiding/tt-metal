@@ -55,6 +55,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.gr import (
     residual_rows_shape,
 )
 from models.demos.blackhole.qwen38_flash_next.ttnn.moe import SUPPORTED_ROWS, Qwen38TTNNMoE, Qwen38TTNNRouting
+from models.demos.blackhole.qwen38_flash_next.ttnn.hybrid import streamer_mesh_contract
 from models.demos.blackhole.qwen38_flash_next.ttnn.ple import (
     Qwen38TTNNPLE,
     Qwen38TTNNPLELanesPreparedInput,
@@ -296,7 +297,7 @@ class Qwen38TTNNDecoderLayer:
             "attention_gr": attention_gr.mesh_contract,
             "mlp": mlp.mesh_contract,
             "mlp_gr": mlp_gr.mesh_contract,
-            "expert_streamer": expert_streamer.cache.mesh_contract,
+            "expert_streamer": streamer_mesh_contract(expert_streamer),
         }
         if ple is not None:
             component_contracts["ple"] = ple.mesh_contract

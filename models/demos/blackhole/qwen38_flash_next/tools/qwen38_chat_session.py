@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
@@ -49,6 +50,7 @@ from models.demos.blackhole.qwen38_flash_next.tools.qwen38_prefill_driver import
 )
 from models.demos.blackhole.qwen38_flash_next.ttnn import fused as fused_module
 from models.demos.blackhole.qwen38_flash_next.ttnn import gdn as gdn_module
+from models.demos.blackhole.qwen38_flash_next.ttnn import hybrid as hybrid_module
 from models.demos.blackhole.qwen38_flash_next.ttnn import mtp_v2
 from models.demos.blackhole.qwen38_flash_next.ttnn.bf4 import (
     BF4_TILE_BYTES,
@@ -767,7 +769,9 @@ class Qwen38ChatSession:
         self.context_limit = context_limit
         self.clock_ns = clock_ns
         # A chain without the chunk trace (teacher-forced open, the scripted test chain) serves teacher forcing.
-        self.chunk_trace_available = getattr(chain, "chunk_trace_id", None) is not None
+        self.chunk_trace_available = getattr(chain, "chunk_trace_id", None) is not None or bool(
+            getattr(chain, "chunk_prefill_available", False)
+        )
         self.prefill_mode = prefill_mode if self.chunk_trace_available else "teacher_forced"
         self.sampling = getattr(chain, "sampling", None)  # the candidate-row extension, or None: greedy only
         self.mtp = getattr(chain, "mtp", None)  # the MTP drafting extension (verify / draft / commit traces), or None
@@ -1988,6 +1992,15 @@ class Qwen38TracedChain:
     mtp: Qwen38ChainMTP | None = None
     # The prompt-end snapshot buffers, allocated before the warm pass.
     snapshot: Any = None
+    # The hybrid (TP1 / TP2) chain runs the same HEAD / TAIL bodies eagerly instead of replaying traces: offloaded MoE
+    # layers read the routing back mid-body and add the CPU's routed sum (ttnn/hybrid.py); the chunked prefill runs
+    # the eager chunk bodies. ``expert_residency`` is the residency map's summary.
+    eager: bool = False
+    expert_residency: dict | None = None
+    # An alternative prefill for the eager chain: ``prefill_runner(chain, token_ids, **chunk_prefill kwargs)`` returning
+    # a Qwen38PrefillResult (the streamed layer-major prefill plugs in here); None runs the eager chunk driver.
+    prefill_runner: Callable[..., Qwen38PrefillResult] | None = None
+    _eager_head: Any = field(default=None, repr=False)
     closed: bool = field(default=False, repr=False)
 
     @property
@@ -2012,14 +2025,51 @@ class Qwen38TracedChain:
         self.mtp.step_written = True
 
     def execute_head(self, residue: int) -> None:
+        if self.eager:
+            if self._eager_head is not None:
+                raise Qwen38ChatChainError("eager HEAD run twice without its TAIL")
+            self._eager_head = self.built_target.model.forward_decode_generic_head(self.prepared, self.state)
+            return
         if self.mtp is not None and not self.mtp.step_written:
             self.write_mtp_next_token(None)  # a device-token step: the MTP row takes the resolved argmax
         ttnn._ttnn_execute_trace(self.mesh, self.head_trace_ids[residue], cq_id=0, blocking=False)
 
     def execute_tail(self, residue: int) -> None:
+        if self.eager:
+            self._eager_tail(residue)
+            return
         ttnn._ttnn_execute_trace(self.mesh, self.tail_trace_ids[residue], cq_id=0, blocking=False)
         if self.mtp is not None:
             self.mtp.step_written = False
+
+    def _eager_tail(self, residue: int) -> None:
+        """The TAIL body and the captured epilogue's ops, eagerly: device greedy resolve into the token row, and with
+        sampling the candidate row into its readback row; the step's logits stay at ``trace_logits[residue]`` for the
+        fallback gather (as the captured TAIL's would)."""
+
+        head, self._eager_head = self._eager_head, None
+        if head is None:
+            raise Qwen38ChatChainError("eager TAIL without its HEAD")
+        model = self.built_target.model
+        output = model.forward_decode_generic_tail(head, self.prepared, self.state)
+        if output.logits is None:
+            raise Qwen38ChatChainError("eager TAIL returned no logits")
+        if self.sampling is not None:
+            candidates, row, greedy_row, token_row = self.sampling._epilogue(output.logits, self.token_row_io)
+            for tensor in {id(t): t for t in (row, greedy_row, token_row)}.values():
+                ttnn.deallocate(tensor)
+            previous = self.sampling.trace_logits[residue]
+            if previous is not None:
+                ttnn.deallocate(previous.tensor)
+            self.sampling.trace_logits[residue] = output.logits
+        else:
+            lm_head = model.model_io.lm_head
+            candidates = lm_head.greedy_candidates(output.logits)
+            resolved = lm_head.resolve_greedy_on_device(candidates, into=self.token_row_io)
+            ttnn.deallocate(resolved)
+            output.release_tensors()
+        ttnn.deallocate(candidates.local_indices)
+        ttnn.deallocate(candidates.local_values)
 
     def refresh_ple_row(self, token_id: int, context: tuple[int, int] | None) -> tuple[int, int]:
         """Scalar n-gram hash of (x_t, context), 16 PLE rows by pread, 5,120 B ROW_MAJOR write behind HEAD(t)."""
@@ -2051,8 +2101,11 @@ class Qwen38TracedChain:
         return self.state.position.read()
 
     def loop_guard(self):
-        """Replay-loop guard: only the loop's own host I/O stays callable, a synchronize fails."""
+        """Replay-loop guard: only the loop's own host I/O stays callable, a synchronize fails. The eager chain's
+        bodies read and write the host mid-body (offloaded layers): no guard."""
 
+        if self.eager:
+            return nullcontext([])
         return resident_decode.forbid_trace_body_host_io_and_sync(
             phase="chat request device loop", allowed=resident_decode.REPLAY_LOOP_HOST_IO_CALLS
         )
@@ -2107,9 +2160,24 @@ class Qwen38TracedChain:
         features=None,
     ) -> Qwen38PrefillResult:
         """Run the chunk driver on this chain (not under the loop guard): alignment steps through ``forced_step``,
-        the seed, chunk replays, the padded tail and the hand-off."""
+        the seed, chunk replays, the padded tail and the hand-off. The eager chain runs the chunk bodies eagerly (no
+        trace ids), or its ``prefill_runner``."""
 
-        if self.chunk_trace_id is None:
+        if self.eager and self.prefill_runner is not None:
+            return self.prefill_runner(
+                self,
+                token_ids,
+                start_position=start_position,
+                ple_context=ple_context,
+                forced_step=forced_step,
+                following_token=following_token,
+                should_stop=should_stop,
+                between_chunks=between_chunks,
+                event_rows=event_rows,
+                positions=positions,
+                features=features,
+            )
+        if self.chunk_trace_id is None and not (self.eager and self.chunk_state is not None):
             raise Qwen38ChatChainError("the chain was opened without the chunk trace")
         return Qwen38ChunkPrefill(
             self.built_target.model,
@@ -2139,6 +2207,12 @@ class Qwen38TracedChain:
         )
 
     # -- the MTP pass loop primitives (mtp chains) ---------------------------------------------
+
+    @property
+    def chunk_prefill_available(self) -> bool:
+        """The session's chunked prefill: the captured chunk trace, or the eager chain's chunk state."""
+
+        return self.chunk_trace_id is not None or (self.eager and self.chunk_state is not None)
 
     def mtp_pass_fits(self, position: int) -> bool:
         return mtp_v2.verify_pass_fits(position, self.built_target.model.allocated_context)
@@ -2263,8 +2337,12 @@ class Qwen38TracedChain:
         mtp_sampled: bool = False,
         mtp_device_accept: bool = False,
         mtp_ple_early: bool = False,
+        eager: bool | None = None,
     ) -> Qwen38TracedChain:
         """Build the target, allocate the states, run the warm pass under the miss guard and capture the traces.
+
+        ``eager`` (default: at TP1 / TP2) runs the bodies eagerly instead: the warm passes, then no capture; the
+        hybrid experts are placed on the measured free DRAM once every state is allocated.
 
         Every state is allocated before any capture: the traces bake their addresses in. Chunk, sampling and MTP
         programs compile in the warm pass and are checked there against host references; ``warm_hook`` runs after
@@ -2301,15 +2379,22 @@ class Qwen38TracedChain:
             raise ValueError(f"mtp_ple_early must be a bool, got {mtp_ple_early!r}")
         if mtp_ple_early and mtp is None:
             raise ValueError("mtp_ple_early needs mtp: the early rows are the MTP pass loop's")
+        if eager is None:
+            eager = TP_SIZE != 4
+        if eager and (mtp is not None or slab_rows is not None):
+            raise ValueError("the eager (hybrid) chain serves the 1-row decode and the 32 / 128-row chunks only")
         started_ns = clock_ns()
         runtime_surface = resident_decode.b5b_runtime_surface()
         if runtime_surface["nonblocking_read"] != "ttnn.from_device(local, blocking=False)":
             raise Qwen38ChatChainError(
                 f"the binary offers {runtime_surface['nonblocking_read']!r}, expected ttnn.from_device(blocking=False)"
             )
-        if not TRACE_ALLOC_TRACKING:
+        if not TRACE_ALLOC_TRACKING and not eager:
             raise Qwen38ChatChainError("TT_METAL_TRACE_ALLOC_TRACKING=1 is required for the trace chain")
         builder = construction.builder
+        hybrid = isinstance(builder.expert_streamer, hybrid_module.Qwen38HybridExperts)
+        if hybrid:
+            builder.defer_expert_placement = True  # placed below on the measured free DRAM, after the states
         mesh = builder.mesh_device
         set_misses_allowed = getattr(mesh, "set_program_cache_misses_allowed", None)
         if not callable(set_misses_allowed):
@@ -2343,7 +2428,7 @@ class Qwen38TracedChain:
         resident_owner = builder.expert_streamer
         if len(built_target.components.layers) != 48 or built_target.components.expert_streamer is not resident_owner:
             raise Qwen38ChatChainError(f"target graph has {len(built_target.components.layers)} layers, expected 48")
-        if resident_owner.cache_load_success_count != resident_decode.EXPECTED_CACHE_LOADS:
+        if not hybrid and resident_owner.cache_load_success_count != resident_decode.EXPECTED_CACHE_LOADS:
             raise Qwen38ChatChainError(
                 f"resident expert pairs loaded {resident_owner.cache_load_success_count}, "
                 f"expected {resident_decode.EXPECTED_CACHE_LOADS}"
@@ -2496,7 +2581,28 @@ class Qwen38TracedChain:
             chunk_gdn_step_anchor=chunk_gdn_step_anchor,
             mtp=chain_mtp,
             snapshot=snapshot,
+            eager=eager,
         )
+        if eager:
+            chain.long_chunk_state = long_chunk_state  # the eager driver runs it without a trace
+            if chain.sampling is not None:
+                chain.sampling.trace_logits = [None] * RESIDUE_CLASSES  # the eager TAIL's logits per residue
+        if hybrid:
+            # Every persistent state is allocated: the residency map takes what the allocator has left, less the
+            # transient workspace and the streamed prefill's two layer slots.
+            synchronize()
+            marker("before-chat-expert-placement")
+            resident_owner.place_from_budget()
+            synchronize()
+            chain.expert_residency = resident_owner.summary()
+            print(
+                json.dumps({"utc": utc_now(), "event": "hybrid_expert_residency", **chain.expert_residency}),
+                flush=True,
+            )
+            marker(
+                f"after-chat-expert-placement-resident-{len(resident_owner.plan.resident)}-"
+                f"offloaded-{len(resident_owner.plan.offloaded)}"
+            )
 
         def warm_step(position: int, warm_token_id: int, ple_context, *, mtp_next: int | None):
             """One eager 1-row step: PLE row (checked against the host oracle), the body, the epilogue's ops."""
@@ -2777,6 +2883,15 @@ class Qwen38TracedChain:
         # Pre-capture reset, the tracker's acknowledgements of every host- or trace-written buffer, then the miss
         # guard closes.
         chain.reset_and_seed(SEED_TOKEN_ID)
+        if eager:
+            # No capture: the eager bodies compile nothing new per position (program cache misses stay allowed).
+            chain.program_cache_entries = resident_decode.program_cache_count(mesh)
+            if chain.expert_residency is not None:
+                free, _banks, contiguous = hybrid_module.dram_free_bytes_per_device(mesh)
+                chain.expert_residency["free_bytes_per_device_after_warm"] = free
+                chain.expert_residency["largest_contiguous_bytes_per_bank_after_warm"] = contiguous
+            chain.open_seconds = (clock_ns() - started_ns) / 1e9
+            return chain
         for tensor in (prepared.ple.embedding_sharded, token_row_io, state.position.scalar):
             acknowledge_corruptible(tensor)
         if chunked_prefill:
@@ -3106,6 +3221,15 @@ class Qwen38TracedChain:
             return
         mesh = self.mesh
         ttnn.synchronize_device(mesh)
+        if self.eager:
+            if self._eager_head is not None:
+                self._eager_head.release_tensors()
+                self._eager_head = None
+            if self.sampling is not None:
+                for logits in self.sampling.trace_logits:
+                    if logits is not None:
+                        ttnn.deallocate(logits.tensor)
+                self.sampling.trace_logits = []
         if self.misses_forbidden:
             mesh.set_program_cache_misses_allowed(True)
             self.misses_forbidden = False

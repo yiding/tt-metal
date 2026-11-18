@@ -11,7 +11,9 @@ object; ``Qwen38TracedChain`` is the hardware one.
 
 from __future__ import annotations
 
+import importlib.util
 import json
+import os
 import time
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
@@ -80,6 +82,22 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.model import GENERIC_HEAD_LAY
 
 # Device positions must stay below allocated_context (RoPE lookup, KV write). CONTEXT_LIMIT is the default build's;
 # a session derives its own from the chain's allocated context.
+# TP1 / TP2: the layer-major streamed prefill (ttnn/streamed_prefill.py, task T6) serves the eager chain's chunked
+# prefill when the module is present, unless QWEN38_STREAMED_PREFILL=0 (then the eager chunk driver with the offloaded
+# layers' routed experts on the CPU serves it).
+STREAMED_PREFILL_VARIABLE = "QWEN38_STREAMED_PREFILL"
+STREAMED_PREFILL_MODULE = "models.demos.blackhole.qwen38_flash_next.ttnn.streamed_prefill"
+
+
+def streamed_prefill_wanted() -> bool:
+    """Whether a TP1 / TP2 chain attaches the streamed prefill (the server opens its mesh with a second command queue
+    for the uploads then)."""
+
+    if TP_SIZE == 4 or os.environ.get(STREAMED_PREFILL_VARIABLE, "1") == "0":
+        return False
+    return importlib.util.find_spec(STREAMED_PREFILL_MODULE) is not None
+
+
 CONTEXT_HEADROOM = RESIDENT_CONTEXT_HEADROOM
 CONTEXT_LIMIT = Qwen38ResidentContext().context_limit
 PREFILL_EVENT_INTERVAL = 16
@@ -1756,8 +1774,8 @@ def open_partition_b_mesh(
     """Open the profile's devices as the logical ``MESH_SHAPE`` (1 x TP) mesh in the profile's route order: FABRIC_1D
     on the 1x4 and 1x2 lines, no fabric on the 1x1 mesh (TP1 runs no collective).
 
-    ``command_queues=2`` opens a second queue for the MTP pass's early rows read; nothing but buffer reads may run on
-    it. A check before the fabric enable raises with the fabric untouched; a failure after it disables the fabric
+    ``command_queues=2`` opens a second queue for the MTP pass's early rows read (TP4; nothing but buffer reads run
+    on it there) or the streamed prefill's expert uploads (TP1 / TP2). A check before the fabric enable raises with the fabric untouched; a failure after it disables the fabric
     before re-raising, so the caller owns the fabric only once this returns.
     """
 
@@ -3222,6 +3240,10 @@ class Qwen38TracedChain:
         mesh = self.mesh
         ttnn.synchronize_device(mesh)
         if self.eager:
+            streamer = getattr(self.prefill_runner, "streamer", None)
+            if streamer is not None:  # the streamed prefill's two slot sets (detach_streamed_prefill's release)
+                streamer.close()
+                self.prefill_runner = None
             if self._eager_head is not None:
                 self._eager_head.release_tensors()
                 self._eager_head = None
@@ -3311,8 +3333,12 @@ def construct_chain(
     mtp_device_accept: bool = False,
     mtp_ple_early: bool = False,
     warm_hook: Callable[[Qwen38TracedChain], None] | None = None,
+    streamed_prefill_cq: int | None = None,
 ) -> Qwen38TracedChain:
-    """Live construction on the open mesh (missing BF4 layers converted first), then the chain open."""
+    """Live construction on the open mesh (missing BF4 layers converted first), then the chain open.
+
+    ``streamed_prefill_cq`` (TP1 / TP2, :func:`streamed_prefill_wanted`): attach the streamed prefill once the chain is
+    open, its uploads on that command queue (1 needs the mesh opened with two)."""
 
     construction = construct_live_decode(
         prepared,
@@ -3321,7 +3347,7 @@ def construct_chain(
         marker=marker,
         bf4_stage_limit=bf4_stage_limit,
     )
-    return Qwen38TracedChain.open(
+    chain = Qwen38TracedChain.open(
         construction,
         marker=marker,
         chunked_prefill=chunked_prefill,
@@ -3336,3 +3362,9 @@ def construct_chain(
         mtp_ple_early=mtp_ple_early,
         warm_hook=warm_hook,
     )
+    if streamed_prefill_cq is not None and chain.eager:
+        streamed_prefill = importlib.import_module(STREAMED_PREFILL_MODULE)
+        marker("before-chat-streamed-prefill-attach")
+        streamed_prefill.attach_streamed_prefill(chain, upload_cq=streamed_prefill_cq)
+        marker("after-chat-streamed-prefill-attach")
+    return chain

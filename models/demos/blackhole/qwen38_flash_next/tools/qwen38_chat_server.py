@@ -77,6 +77,7 @@ from models.demos.blackhole.qwen38_flash_next.tools.qwen38_chat_session import (
     mtp_verify_forms,
     open_partition_b_mesh,
     resolve_route,
+    streamed_prefill_wanted,
     template_decoder,
 )
 from models.demos.blackhole.qwen38_flash_next.tools.qwen38_lane_scheduler import (
@@ -2567,8 +2568,10 @@ def main() -> int:
     uncertain = False
     cleanup_errors: list[str] = []
     try:
+        # TP1 / TP2 with the streamed prefill: its expert uploads run on the second command queue
+        streamed_prefill = streamed_prefill_wanted() and not args.prepare_only
         mesh, report["topology"] = open_partition_b_mesh(
-            marker, hardware_profile, command_queues=2 if mtp_ple_early else 1
+            marker, hardware_profile, command_queues=2 if mtp_ple_early or streamed_prefill else 1
         )
         fabric_enabled = True
         if args.prepare_only:
@@ -2685,6 +2688,7 @@ def main() -> int:
             mtp_device_accept=mtp_device_accept,
             mtp_ple_early=mtp_ple_early,
             warm_hook=warm_hook,
+            streamed_prefill_cq=1 if streamed_prefill else None,
         )
         if chain.allocated_context != resident_context.allocated_context:
             raise Qwen38ChatChainError(
@@ -2751,6 +2755,7 @@ def main() -> int:
             "dram_workers_placement": chain.construction.builder.decode_dram_workers_placement,
             "dense_weight_dtype": chain.construction.builder.dense_weight_plan.describe(),
             "eager": bool(getattr(chain, "eager", False)),
+            "streamed_prefill": getattr(chain, "prefill_runner", None) is not None,
             "hybrid": getattr(chain, "expert_residency", None),
             "mtp": (
                 None

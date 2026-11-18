@@ -199,6 +199,12 @@ elif [[ "$tp" != 4 ]]; then
     unset TT_MESH_GRAPH_DESC_PATH  # the 1x1 mesh: an inherited (two-card) descriptor cannot embed into one chip
 fi
 export TT_METAL_TRACE_ALLOC_TRACKING=1
+if [[ "$tp" != 4 && -z "${TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES:-}" ]]; then
+    # TP1 / TP2: the streamed prefill re-uploads every offloaded MoE layer per prompt from pinned BF4 cache pages; the
+    # pins must outlive a prompt (default 4 GiB LRU: re-pinned every time, ~2.3x slower uploads). TP2 ~12 and TP1 ~35
+    # offloaded layers of 1.416 GB.
+    if [[ "$tp" == 2 ]]; then export TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES=$((24 << 30)); else export TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES=$((64 << 30)); fi
+fi
 export TT_METAL_CACHE="$cache_root/jit-cache"
 export TT_METAL_LOGS_PATH="$run_dir/metal-logs"
 export TMPDIR="$run_dir/tmp"

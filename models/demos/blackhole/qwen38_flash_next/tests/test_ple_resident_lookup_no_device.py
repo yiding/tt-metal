@@ -19,6 +19,7 @@ from safetensors.torch import save_file
 from torch import nn
 
 from models.demos.blackhole.qwen38_flash_next.checkpoint import Qwen38Checkpoint, Qwen38CheckpointRowReader
+from models.demos.blackhole.qwen38_flash_next.config import tp_size_from_env
 from models.demos.blackhole.qwen38_flash_next.reference import build_ngram_hash_spec, ngram_token_ids
 from models.demos.blackhole.qwen38_flash_next.tests.helpers.model import (
     link_into_hub_blobs,
@@ -83,8 +84,9 @@ def test_exact_host_ngram_lookup_is_split_invariant_and_shards_640_per_device(em
     torch.testing.assert_close(second_context, full_context, rtol=0, atol=0)
     assert full.shape == (1, 6, 2560)
     device_parts = embedding.shard_result(full)
-    assert len(device_parts) == 4
-    assert all(part.shape == (1, 6, 640) for part in device_parts)
+    tp_size = tp_size_from_env()
+    assert len(device_parts) == tp_size
+    assert all(part.shape == (1, 6, 2560 // tp_size) for part in device_parts)
     torch.testing.assert_close(torch.cat(device_parts, dim=-1), full, rtol=0, atol=0)
 
 

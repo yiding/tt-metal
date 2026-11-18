@@ -1,15 +1,16 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
-"""Exact Qwen4Exp Gated DeltaNet contract and TP4 checkpoint packing.
+"""Exact Qwen4Exp Gated DeltaNet contract and TP checkpoint packing (TP 1, 2 or 4).
 
-The CPU forward is the numerical oracle for the TTNN GDN. Q/K/V heads are contiguous per device, the recurrence is
-local to each value head, and only the row-parallel output projection needs a four-device reduction. Only the
-128-wide gated RMSNorm weight, shared by all value heads, is replicated.
+The CPU forward is the numerical oracle for the TTNN GDN; it does not depend on the mesh. Q/K/V heads are contiguous
+per device, the recurrence is local to each value head, and only the row-parallel output projection needs a
+TP-device reduction. Only the 128-wide gated RMSNorm weight, shared by all value heads, is replicated.
 """
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 
 import torch
@@ -18,7 +19,25 @@ import torch.nn.functional as F
 from models.demos.blackhole.qwen38_flash_next.checkpoint import Qwen38Checkpoint
 from models.demos.blackhole.qwen38_flash_next.reference import causal_depthwise_conv1d, gated_delta_recurrent
 
-TP_SIZE = 4
+# The mesh widths the model admits (ttnn/contracts.py TP_SIZES; that module imports ttnn, this one stays torch-only).
+TP_SIZES = (1, 2, 4)
+
+
+def process_tp_size(environ=os.environ) -> int:
+    """``QWEN38_TP`` (1, 2 or 4; default 4): the process's mesh width, read as ``ttnn/contracts.tp_size_from_env``
+    reads it."""
+
+    raw = environ.get("QWEN38_TP", "4")
+    try:
+        value = int(raw)
+    except ValueError:
+        raise ValueError(f"QWEN38_TP must be one of {TP_SIZES}, got {raw!r}") from None
+    if value not in TP_SIZES:
+        raise ValueError(f"QWEN38_TP must be one of {TP_SIZES}, got {value}")
+    return value
+
+
+TP_SIZE = process_tp_size()
 
 
 @dataclass(frozen=True)
@@ -32,10 +51,10 @@ class Qwen38GDNDimensions:
     tp_size: int = TP_SIZE
 
     def __post_init__(self) -> None:
-        if self.tp_size != TP_SIZE:
-            raise ValueError(f"Qwen3.8-Flash-Next GDN requires TP={TP_SIZE}, got {self.tp_size}")
+        if self.tp_size not in TP_SIZES:
+            raise ValueError(f"Qwen3.8-Flash-Next GDN admits TP in {TP_SIZES}, got {self.tp_size}")
         if self.q_heads % self.tp_size or self.value_heads % self.tp_size:
-            raise ValueError("GDN head counts must divide exactly over four devices")
+            raise ValueError(f"GDN head counts must divide exactly over {self.tp_size} devices")
         if self.value_heads % self.q_heads:
             raise ValueError("GDN value heads must be an integer multiple of Q/K heads")
 
@@ -132,7 +151,12 @@ class Qwen38GDNWeights:
     norm: torch.Tensor
 
     @classmethod
-    def from_checkpoint(cls, checkpoint: Qwen38Checkpoint, layer_idx: int) -> "Qwen38GDNWeights":
+    def from_checkpoint(
+        cls, checkpoint: Qwen38Checkpoint, layer_idx: int, *, tp_size: int | None = None
+    ) -> "Qwen38GDNWeights":
+        """One checkpoint layer; ``tp_size`` (the process's ``QWEN38_TP`` when None) sets only ``device_shard``'s
+        packing, never the forward."""
+
         config = checkpoint.config
         if not 0 <= layer_idx < config.num_hidden_layers:
             raise ValueError(f"GDN layer index is outside [0, {config.num_hidden_layers}): {layer_idx}")
@@ -145,6 +169,7 @@ class Qwen38GDNWeights:
             key_head_dim=config.gdn_key_head_dim,
             value_head_dim=config.gdn_value_head_dim,
             conv_kernel=config.gdn_conv_kernel,
+            tp_size=TP_SIZE if tp_size is None else tp_size,
         )
         prefix = f"model.language_model.layers.{layer_idx}.linear_attn."
         tensors = {
@@ -188,7 +213,7 @@ class Qwen38GDNWeights:
 
     def device_shard(self, device_index: int) -> Qwen38GDNDeviceShard:
         if not 0 <= device_index < self.dimensions.tp_size:
-            raise ValueError(f"device_index must be in [0, 4), got {device_index}")
+            raise ValueError(f"device_index must be in [0, {self.dimensions.tp_size}), got {device_index}")
         dims = self.dimensions
         q0 = device_index * dims.key_width_per_device
         q1 = q0 + dims.key_width_per_device

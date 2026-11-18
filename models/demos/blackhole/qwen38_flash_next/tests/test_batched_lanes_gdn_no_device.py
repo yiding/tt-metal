@@ -465,13 +465,15 @@ def test_gdn_fused_lanes_body_is_the_one_row_fused_walk_on_b_rows_and_binds_unde
     assert "ttnn.slice" not in unsplit and unsplit.count("ttnn.linear") == 1
     assert function_calls(cls._out_project_lanes).count("ttnn.reduce_scatter") == 1
     assert "lanes" in fused.kernel("gdn_step").replaces and "_forward_decode_lanes_fused" in gdn_step_module.__doc__
-    # The binding: the one ``if fused.enabled("gdn_step")`` of the constructor assigns the partial over the class
-    # attribute; QWEN38_FUSED_OFF=gdn_step unbinds it and the class body runs the lane chain.
+    # The binding: the one ``if fused.enabled("gdn_step") and <TP4 head geometry>`` of the constructor assigns the
+    # partial over the class attribute; QWEN38_FUSED_OFF=gdn_step (or TP1 / TP2, whose head split the program is not
+    # written for) unbinds it and the class body runs the lane chain.
     init = ast.parse(textwrap.dedent(inspect.getsource(cls.__init__)))
     binds = [
         node
         for node in ast.walk(init)
-        if isinstance(node, ast.If) and ast.unparse(node.test) == "fused.enabled('gdn_step')"
+        if isinstance(node, ast.If)
+        and ast.unparse(node.test) == "fused.enabled('gdn_step') and fused.gdn_step.geometry_admitted()"
     ]
     assert len(binds) == 1 and len(binds[0].body) == 1 and not binds[0].orelse
     assert ast.unparse(binds[0].body[0]) == (

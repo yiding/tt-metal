@@ -280,15 +280,18 @@ def test_the_layer_resolves_the_fold_once_and_dispatches_through_it():
 def test_the_commit_under_the_fold_is_the_pick_and_the_history_advance():
     methods = _methods()
     commit = methods["commit_rows"]
-    fold = commit[commit.index("scan = fused.gdn_rows_scan.buffers_of(rows_state)") :]
+    # the pick is selected by the forward body's admission on the same rows state and state, never by the buffers alone
+    fold = commit[commit.index("scan = fused.gdn_rows_scan.admitted_buffers(rows_state, state)") :]
     fold = fold[: fold.index("if step_committed_rows:")]
     assert "fused.gdn_rows_scan.commit(self, rows_state, scan, state, selectors)" in fold
     assert "self._advance_history_rows(rows_state, selectors)" in fold and "state.validate()" in fold
     assert "raise ValueError" in fold and "step_on_full_rejection" in fold  # the 1-row anchors are refused
     assert "_chunk_rows" not in fold  # no masked re-run
     full = methods["commit_rows_full"]
+    assert "scan = fused.gdn_rows_scan.admitted_buffers(rows_state, state)" in full
     assert "if final_state is None and scan is not None:" in full
     assert "fused.gdn_rows_scan.commit_all_rows(scan, state)" in full
+    assert "buffers_of(" not in commit and "buffers_of(" not in full
     # the fused body returns no final state: the rows result says so
     assert ", None\n" in inspect.getsource(module.rows_body_scan)
     assert "under the verify-rows fold" in GDN_SOURCE
@@ -542,7 +545,7 @@ def test_the_lane_layer_attaches_the_fold_and_dispatches_the_body_and_the_commit
     lane_state.scan_buffers = module.LaneBuffers(prefix=None, constants=None, gated_memory_config=None, lanes=4, rows=5)
     assert module.admits(None, None, lane_state, _lane_state()) is True
     commit = methods["commit_rows_lanes"]
-    fold = commit[commit.index("scan = fused.gdn_rows_scan.lane_buffers_of(rows_state)") :]
+    fold = commit[commit.index("scan = fused.gdn_rows_scan.admitted_lane_buffers(rows_state, state)") :]
     assert "fused.gdn_rows_scan.commit_lanes(self, rows_state, scan, state, selectors)" in fold
     assert fold.index("commit_lanes(") < fold.index("_chunk_rows_lanes(")  # the pick, else the masked re-run
     assert "self._lane_conv_window(rows_state)" in fold and "state.validate()" in fold  # the history advance stays

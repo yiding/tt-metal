@@ -6,7 +6,8 @@
 Shared by the rows kernels (``gdn_pre_rows`` / ``gdn_post_rows``) and the verify-rows scan. Each function is one chain
 op and packs where that op packs; where the device arithmetic inside an op is a hardware rule, the function takes a
 :class:`Rounding` policy naming the candidate rules. Exact functions (row shifts, the GQA copy, layouts) take none.
-Shapes are per-device local; ``T`` is the pass's rows. Besides the chain's ``DEFAULT``, ``ORACLE`` is tt/gdn.py's
+Shapes are per-device local at the process width (``gdn_geometry``; the docstrings give TP4's); ``T`` is the pass's
+rows. Besides the chain's ``DEFAULT``, ``ORACLE`` is tt/gdn.py's
 rounding points and ``GDN_STEP`` the fused gdn_step program's.
 """
 
@@ -19,16 +20,22 @@ from typing import Callable
 import torch
 import torch.nn.functional as F
 
-TILE = 32
-HEADS = 12  # value heads per device
-QK_HEADS = 4  # key heads per device
-HEAD_DIM = 128
-QK_WIDTH = QK_HEADS * HEAD_DIM  # 512
-VALUE_WIDTH = HEADS * HEAD_DIM  # 1536
-QKV_WIDTH = 2 * QK_WIDTH + VALUE_WIDTH  # 2560
-A_COLUMN = QKV_WIDTH + VALUE_WIDTH  # 4096
-B_COLUMN = A_COLUMN + TILE  # 4128
-PROJECTION_WIDTH = B_COLUMN + TILE  # 4160
+from models.demos.blackhole.qwen38_flash_next.config import tp_size_from_env
+
+from . import gdn_geometry
+
+# The process width's per-device geometry (gdn_geometry; the TP4 values in the comments).
+GEOMETRY = gdn_geometry.for_tp(tp_size_from_env())
+TILE = gdn_geometry.TILE
+HEADS = GEOMETRY.value_heads  # value heads per device: 12
+QK_HEADS = GEOMETRY.qk_heads  # key heads per device: 4
+HEAD_DIM = gdn_geometry.HEAD_DIM
+QK_WIDTH = GEOMETRY.qk_width  # 512
+VALUE_WIDTH = GEOMETRY.value_width  # 1536
+QKV_WIDTH = GEOMETRY.qkv_width  # 2560
+A_COLUMN = GEOMETRY.a_column  # 4096
+B_COLUMN = GEOMETRY.b_column  # 4128 (a and b each take whole tiles: two at TP1)
+PROJECTION_WIDTH = GEOMETRY.projection_width  # 4160
 CONV_KERNEL = 4
 HISTORY_ROWS = CONV_KERNEL - 1
 QK_L2_NORM_EPS = 1.0e-6  # gdn.py QK_L2_NORM_EPS; the op gets eps / HEAD_DIM

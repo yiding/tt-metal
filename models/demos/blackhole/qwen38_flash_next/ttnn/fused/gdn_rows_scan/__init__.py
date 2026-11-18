@@ -8,6 +8,11 @@ rounding points and DST accumulation order, so it is bitwise ``rows`` sequential
 tile it writes the prefix states ``prefix[a]`` (the state after ``a + 1`` rows, ``[rows, 12, 128, 128]`` fp32), so the
 commit copies slot ``accepted`` into ``state.recurrent`` (``pick``) and ``forward_rows`` returns ``final_state=None``.
 Admission is fixed when the rows state is allocated (``attach``).
+
+The kernels are compiled for the process width's head geometry (``gdn_step.GEOMETRY``: 12 / 24 / 48 value heads at
+TP4 / TP2 / TP1; named compile-time args); the single form puts one (value head, column block) item per core with
+``SPLIT`` blocks per head where the grid holds them (TP4 48, TP2 96 items) and whole heads otherwise (TP1: 48 items).
+The lanes form is TP4-only (lanes are refused at TP1 / TP2).
 """
 
 from __future__ import annotations
@@ -47,8 +52,9 @@ PICK_LANES = fp.kernel_source(NAME, "pick_lanes.cpp")
 TILE = fp.TILE  # the verify tile: 32 rows
 HT = HEAD_DIM // TILE  # 4 column tiles per head
 HISTORY_ROWS = 3  # the FIR history rows before row 0
-# State column blocks per value head: 1 = one head per core (12 items), 4 = one 32-column block per core (48 items,
-# the faster form on device); ``run(..., split=1)`` gives the 12-item form.
+# State column blocks per value head: 1 = one head per core (12 items at TP4), 4 = one 32-column block per core (48
+# items, the faster form on device); ``run(..., split=1)`` gives the head-per-core form, which ``run`` also takes when
+# the grid cannot hold HEADS x SPLIT items (TP1: 192 > 110).
 SPLIT = 4
 # The most verify rows the fold admits (k + 1; the prefix states are rows x 786 KB per layer per device).
 MAX_ROWS = 8
@@ -119,6 +125,19 @@ def _items(split: int) -> list[tuple[int, int]]:
     return [(head, vb) for head in range(HEADS) for vb in range(split)]
 
 
+def default_split(mesh) -> int:
+    """``SPLIT`` where the grid holds HEADS x SPLIT items (one per core), else 1 (one whole head per core)."""
+
+    grid = mesh.compute_with_storage_grid_size()
+    return SPLIT if HEADS * SPLIT <= grid.x * grid.y else 1
+
+
+def _geometry_named() -> dict[str, int]:
+    """The reader's named compile-time args: ``gdn_step``'s geometry (the process width's)."""
+
+    return gdn_step.GEOMETRY.named_args()
+
+
 def run(projected, history, taps, constants, norm, recurrent, prefix, out, *, split: int | None = None):
     """The scan program on explicit tensors (local shapes).
 
@@ -128,7 +147,7 @@ def run(projected, history, taps, constants, norm, recurrent, prefix, out, *, sp
     rows); ``out`` [1,1,32,1536] bf16 (rows >= rows exact zeros). ``split`` overrides ``SPLIT``."""
 
     rows = int(prefix.shape[0])
-    split = SPLIT if split is None else int(split)
+    split = default_split(projected.device()) if split is None else int(split)
     if split not in (1, 4):
         raise ValueError(f"{NAME} split is 1 (one head per core) or 4 (one column block per core), got {split}")
     if not 1 <= rows <= MAX_ROWS:
@@ -202,10 +221,20 @@ def run(projected, history, taps, constants, norm, recurrent, prefix, out, *, sp
         )
     )
     reader = fp.reader_kernel(
-        READER, cores, reader_cta, [(w.core, [*reader_addrs, w.count, *pairs(w)]) for w in work], defines=defines
+        READER,
+        cores,
+        reader_cta,
+        [(w.core, [*reader_addrs, w.count, *pairs(w)]) for w in work],
+        defines=defines,
+        named=_geometry_named(),
     )
     writer = fp.writer_kernel(
-        WRITER, cores, writer_cta, [(w.core, [*writer_addrs, w.count, *writer_args(w)]) for w in work], defines=defines
+        WRITER,
+        cores,
+        writer_cta,
+        [(w.core, [*writer_addrs, w.count, *writer_args(w)]) for w in work],
+        defines=defines,
+        named={"value_heads": HEADS},
     )
     compute = fp.compute_kernel(
         COMPUTE,
@@ -257,7 +286,9 @@ def run_pick(accepted, prefix, recurrent):
         fp.cb_descriptor(0, FP32, fp.TILE_BYTES[FP32], 1, cores),
         fp.cb_descriptor(1, FP32, fp.TILE_BYTES[FP32], HT, cores),
     ]
-    kernel = fp.reader_kernel(PICK, cores, cta, [(w.core, [*addrs, w.count, *pairs(w)]) for w in work])
+    kernel = fp.reader_kernel(
+        PICK, cores, cta, [(w.core, [*addrs, w.count, *pairs(w)]) for w in work], named={"value_heads": HEADS}
+    )
     meta = fp.program_meta(
         NAME,
         "commit_pick",
@@ -358,10 +389,20 @@ def run_lanes(projected, history, taps, constants, norm, recurrent, prefix, out,
         )
     )
     reader = fp.reader_kernel(
-        READER_LANES, cores, reader_cta, [(w.core, [*reader_addrs, w.count, *pairs(w)]) for w in work], defines=defines
+        READER_LANES,
+        cores,
+        reader_cta,
+        [(w.core, [*reader_addrs, w.count, *pairs(w)]) for w in work],
+        defines=defines,
+        named=_geometry_named(),
     )
     writer = fp.writer_kernel(
-        WRITER_LANES, cores, writer_cta, [(w.core, [*writer_addrs, w.count, *pairs(w)]) for w in work], defines=defines
+        WRITER_LANES,
+        cores,
+        writer_cta,
+        [(w.core, [*writer_addrs, w.count, *pairs(w)]) for w in work],
+        defines=defines,
+        named={"value_heads": HEADS},
     )
     compute = fp.compute_kernel(
         COMPUTE,
@@ -421,7 +462,9 @@ def run_pick_lanes(counts, prefix, recurrent, *, lanes: int, rows: int):
         fp.cb_descriptor(0, FP32, fp.TILE_BYTES[FP32], lanes, cores),
         fp.cb_descriptor(1, FP32, fp.TILE_BYTES[FP32], HT, cores),
     ]
-    kernel = fp.reader_kernel(PICK_LANES, cores, cta, [(w.core, [*addrs, w.count, *triples(w)]) for w in work])
+    kernel = fp.reader_kernel(
+        PICK_LANES, cores, cta, [(w.core, [*addrs, w.count, *triples(w)]) for w in work], named={"value_heads": HEADS}
+    )
     meta = fp.program_meta(
         NAME,
         "commit_pick_lanes",
@@ -452,13 +495,14 @@ class Buffers:
         _release(self.prefix)
 
 
-# The widths the fold's kernels are written for (their head counts are literals: 12 value heads).
-KERNEL_TP = (4,)
+# The widths the fold's kernels are written for (their head geometry is named compile-time args); where the fold serves
+# is the registry's TP_ADMITTED.
+KERNEL_TP = (1, 2, 4)
 
 
 def geometry_admitted() -> bool:
     """Whether the process's mesh is a width the fold's kernels are written for (``KERNEL_TP``) on ``gdn_step``'s
-    geometry; TP1 / TP2 rows states never qualify (the fold's kernels are 12-value-head programs)."""
+    geometry."""
 
     return gdn_step.geometry_admitted(kernel_tp=KERNEL_TP)
 
@@ -529,9 +573,9 @@ class LaneBuffers:
 
 def qualifies_lanes(rows_state) -> bool:
     """Whether a lane rows state is the lanes fold's form: the 32-row lane-major verify tile within the admission,
-    device tensors, on the program's TP4 head geometry. Shapes only."""
+    device tensors, on the TP4 head geometry (lanes are TP4-only: ``gdn_step.lanes_admitted``). Shapes only."""
 
-    if not geometry_admitted():
+    if not (geometry_admitted() and gdn_step.lanes_admitted()):
         return False
     constants = getattr(rows_state, "constants", None)
     lane_constants = getattr(rows_state, "lane_constants", None)

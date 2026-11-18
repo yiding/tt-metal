@@ -64,10 +64,14 @@ DEFAULT_ON: frozenset[str] = frozenset(
 TP4_ONLY = frozenset({4})
 TP_ADMITTED: dict[str, frozenset[int]] = {}
 
-# U2 (GDN): the fused decode step, compiled for each width's head geometry (gdn_geometry: 12 / 24 / 48 value heads per
-# device), proven against the tt/ oracle at TP1 / TP2 on the simulators and the p150s; TP4 bitwise unchanged
-# (notes: 2026-11-18 - q38fn fused gdn). The rows programs (gdn_rows_wrap, gdn_rows_scan) stay TP4-only.
+# U2 (GDN): the fused GDN programs compiled for each width's head geometry (gdn_geometry: 12 / 24 / 48 value heads per
+# device): the decode step, the 32-row wrap (gdn_pre_rows / gdn_post_rows around the public recurrence) and the
+# verify-rows fold, proven against the tt/ oracle (and the wrap bitwise against its chain) at TP1 / TP2 on the
+# simulators and the p150s; TP4 bitwise unchanged (notes: 2026-11-18 - q38fn fused gdn). The fold's lanes form stays
+# TP4-only (gdn_step.lanes_admitted).
 TP_ADMITTED["gdn_step"] = frozenset({1, 2, 4})
+TP_ADMITTED["gdn_rows_wrap"] = frozenset({1, 2, 4})
+TP_ADMITTED["gdn_rows_scan"] = frozenset({1, 2, 4})
 
 
 def tp_admitted(name: str) -> frozenset[int]:

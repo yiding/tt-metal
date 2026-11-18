@@ -169,41 +169,48 @@ def _verify_rows_state(rows: int = 5):
 
 
 @pytest.mark.parametrize("tp", [1, 2, 4])
-def test_fused_gdn_rows_programs_are_admitted_only_at_tp4(monkeypatch, tp: int) -> None:
-    """The rows programs (the wrap's pre / post programs, the fold) are 12-value-head programs: refused off TP4, at
-    the process width and under a monkeypatched one; the decode step is written for every width but serves only the
-    geometry its module constants describe (the process width)."""
+def test_fused_gdn_programs_serve_the_geometry_they_are_compiled_for(monkeypatch, tp: int) -> None:
+    """Every fused GDN program (the step, the wrap's pre / post programs, the fold) is compiled for the process width's
+    head geometry: admitted at that width, refused under any other (a monkeypatched width whose split the module
+    constants do not describe); the fold's lanes form and the fused lanes body only at TP4 (lanes)."""
 
     monkeypatch.setattr(gdn_step, "TP_SIZE", tp)
-    tp4 = tp == 4 == TP
-    assert gdn_step.geometry_admitted() is (tp == TP) and gdn_step.geometry_admitted(tp) is (tp == TP)
-    assert gdn_step.lanes_admitted() is tp4
-    assert gdn_rows_wrap.geometry_admitted() is tp4 and gdn_rows_scan.geometry_admitted() is tp4
+    served = tp == TP
+    lanes = served and tp == 4
+    assert gdn_step.geometry_admitted() is served and gdn_step.geometry_admitted(tp) is served
+    assert gdn_step.lanes_admitted() is lanes
+    assert gdn_rows_wrap.geometry_admitted() is served and gdn_rows_scan.geometry_admitted() is served
     rows_state = _verify_rows_state()
-    assert gdn_rows_wrap.qualifies(rows_state) is tp4 and gdn_rows_scan.qualifies(rows_state) is tp4
-    # attach allocates nothing off TP4 (the buffers are 12-value-head layouts)
+    assert gdn_rows_wrap.qualifies(rows_state) is served and gdn_rows_scan.qualifies(rows_state) is served
+    # attach allocates the process geometry's buffers, and nothing under another width
     allocated = []
     monkeypatch.setattr(gdn_rows_scan.fp, "allocate", lambda *a, **k: allocated.append(a) or _Device(a[0], a[1]))
     monkeypatch.setattr(gdn_rows_scan.fp, "stamp_topology", lambda tensor, reference, shard_dim=None: tensor)
     monkeypatch.setattr(gdn_step, "_constants", lambda gdn: "tiles")
     gdn = SimpleNamespace(mesh_device="mesh", out_proj_act_memory_config="shard")
     attached = gdn_rows_scan.attach(gdn, rows_state, {})
-    assert (attached is not None) is tp4 and bool(allocated) is tp4
-    # with buffers in place (as a wrongly gated attach would leave them) admission still refuses off TP4
+    assert (attached is not None) is served and bool(allocated) is served
+    if served:
+        assert allocated[0][0] == (5, GDN_HEADS, 128, 128)
+    # with buffers in place (as a wrongly gated attach would leave them) admission still refuses another width
     rows_state.scan_buffers = rows_state.scan_buffers or "buffers"
     rows_state.wrap_buffers = "buffers"
     recurrent = _Device((1, gdn_step.HEADS, 128, 128), gdn_rows_scan.FP32)
     state = SimpleNamespace(recurrent=recurrent)
-    assert gdn_rows_scan.admits(None, None, rows_state, state) is tp4
-    assert gdn_rows_wrap.admits(None, None, rows_state, state) is tp4
-    assert (gdn_rows_scan.admitted_buffers(rows_state, state) is not None) is tp4
-    assert (gdn_rows_wrap.admitted_buffers(rows_state, recurrent) is not None) is tp4
+    assert gdn_rows_scan.admits(None, None, rows_state, state) is served
+    assert gdn_rows_wrap.admits(None, None, rows_state, state) is served
+    assert (gdn_rows_scan.admitted_buffers(rows_state, state) is not None) is served
+    assert (gdn_rows_wrap.admitted_buffers(rows_state, recurrent) is not None) is served
+    # a state of another geometry's head count is refused even at the served width
+    other = SimpleNamespace(recurrent=_Device((1, 12 if GDN_HEADS != 12 else 24, 128, 128), gdn_rows_scan.FP32))
+    assert not gdn_rows_scan.admits(None, None, rows_state, other)
+    assert not gdn_rows_wrap.admits(None, None, rows_state, other)
     # the step: a call shaped for the process geometry is admitted at the process width only
     projected = _Device((1, 1, 32, gdn_step.PROJECTION_WIDTH), "bf16")
     monkeypatch.setattr(gdn_step.fp, "is_row_tile", lambda tensor: True)
     monkeypatch.setattr(gdn_step.fp, "is_tile_width", lambda tensor, width: tensor.shape[-1] == width)
     step_state = SimpleNamespace(recurrent=_Device((32, gdn_step.HEADS, 128, 128), gdn_step.FP32))
-    assert gdn_step.admits(None, projected, (0, 1, 2, 3), step_state) is (tp == TP)
+    assert gdn_step.admits(None, projected, (0, 1, 2, 3), step_state) is served
 
 
 def test_the_step_geometry_is_this_widths_and_tp4_keeps_its_literals() -> None:
@@ -228,9 +235,10 @@ def test_the_step_geometry_is_this_widths_and_tp4_keeps_its_literals() -> None:
         named = gdn_geometry.for_tp(width).named_args()
         assert {key: named[key] for key in args} == args, width
         assert named["projection_tiles"] * 32 == gdn_geometry.for_tp(width).projection_width
-    # the step is served wherever the registry admits it; the rows programs only at TP4
-    assert fused.registry.tp_admitted("gdn_step") == frozenset({1, 2, 4})
-    assert fused.registry.tp_admitted("gdn_rows_wrap") == fused.registry.tp_admitted("gdn_rows_scan") == {4}
+    # every GDN program serves at every width (TP_ADMITTED's U2 block)
+    for name in ("gdn_step", "gdn_rows_wrap", "gdn_rows_scan"):
+        assert fused.registry.tp_admitted(name) == frozenset({1, 2, 4}), name
+        assert fused.enabled(name, {}), name
     assert fused.enabled("gdn_step", {}) and gdn_step.geometry_admitted()
     assert not fused.enabled("gdn_step", {"QWEN38_FUSED_OFF": "gdn_step"})
 
@@ -255,18 +263,18 @@ def test_the_step_kernels_read_the_geometry_as_named_args() -> None:
     assert "geometry = gdn_geometry.for_value_heads(recurrent.shape[1])" in source
 
 
-def test_this_widths_layer_resolves_the_fused_step_and_the_rows_chains(rows_fake, gdn_weights) -> None:
-    """The constructor's step follows the registry at every width; the rows programs' constants and buffers only at
-    TP4 (the wrap's prim-layout constants are TP4-only)."""
+def test_this_widths_layer_resolves_the_fused_forms(rows_fake, gdn_weights) -> None:
+    """The constructor's step and the rows forms follow the registry at every width: the fused step (through its
+    admission), the wrap's prim-layout constants on the 32-row form."""
 
     module = make_gdn_module(gdn_weights[1])
     # make_gdn_module skips __init__: _gdn_step resolves through the registry's admission
     step = module._gdn_step()
     assert isinstance(step, fused.AdmittedStep) and step.fused is gdn_step.gdn_step
-    if TP != 4:
-        assert gdn_step.geometry_admitted() and not gdn_rows_wrap.geometry_admitted()
-        constants = module.allocate_rows_constants(32)
-        assert constants.arange_c is None
+    assert gdn_step.geometry_admitted() and gdn_rows_wrap.geometry_admitted() and gdn_rows_scan.geometry_admitted()
+    constants = module.allocate_rows_constants(32)
+    assert constants.arange_c is not None and tuple(constants.arange_c.shape) == (GDN_HEADS, 1, 32, 1)
+    assert module.allocate_rows_constants(128).arange_c is None  # the wrap serves the 32-row form only
 
 
 # --------------------------------------------------------------------------- commit selection by admission

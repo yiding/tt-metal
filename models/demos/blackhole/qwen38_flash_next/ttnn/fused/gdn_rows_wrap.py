@@ -25,11 +25,11 @@ from .registry import BITWISE, FusedKernel, enabled, register
 NAME = "gdn_rows_wrap"
 
 TILE = pre.TILE  # 32: the verify tile, one chunk, NC = 1
-HEADS = pre.HEADS  # 12 value heads per device
+HEADS = pre.HEADS  # 12 value heads per device at TP4 (the process width's)
 HEAD_DIM = pre.HEAD_DIM  # 128
 VALUE_WIDTH = pre.VALUE_WIDTH  # 1536
 QKV_WIDTH = pre.QKV_WIDTH  # 2560
-PROJECTION_WIDTH = pre.PROJECTION_WIDTH  # 4160
+PROJECTION_WIDTH = pre.PROJECTION_WIDTH  # 4160 (TP4)
 BF16, FP32 = ttnn.bfloat16, ttnn.float32
 
 
@@ -88,14 +88,14 @@ class Buffers:
         _release(*self.tensors)
 
 
-# The widths the pre / post programs are written for (their head counts are literals: 12 value heads).
-KERNEL_TP = (4,)
+# The widths the pre / post programs are written for (their head geometry is named compile-time args).
+KERNEL_TP = (1, 2, 4)
 
 
 def geometry_admitted() -> bool:
     """Whether the process's mesh is a width the pre / post programs are written for (``KERNEL_TP``) on
-    ``gdn_step``'s geometry: the pre / post programs are 12-value-head programs, so TP1 / TP2 rows states never
-    qualify."""
+    ``gdn_step``'s geometry, the pre / post programs' geometry being the same (both the process width's). Where the
+    wrap serves is the registry's ``TP_ADMITTED``."""
 
     return (
         gdn_step.geometry_admitted(kernel_tp=KERNEL_TP) and HEADS == gdn_step.HEADS and pre.QK_HEADS == gdn_step.QK_HEADS

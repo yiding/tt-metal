@@ -11,8 +11,8 @@
 // CBs: in 0, sel 1, tap 2, tapfull 3, shift 4, conv 5, x 6, xmm2 7, scaler 8, eps 9, scale 10, ex2 11, ex2pe 12,
 // unit 13, out 14, mask 15, maskfull 16.  cb_in is the reader's window: the previous tile row at 0..3, this
 // one at 4..7.
-// Compile-time args: none (the page maps live in the reader and the writer).  Runtime args: 0 units, then
-// (column group, tile row) pairs.
+// Compile-time args: none (the page maps live in the reader and the writer); named: qk_heads (4 at TP4), which
+// sorts a column group into q, k or v.  Runtime args: 0 units, then (column group, tile row) pairs.
 
 #include <cstdint>
 
@@ -45,7 +45,7 @@ constexpr uint32_t cb_unit = 13, cb_out = 14, cb_mask = 15, cb_maskfull = 16;
 constexpr uint32_t head_tiles = 4;  // 128 / 32: Wt of the q/k norm
 constexpr uint32_t conv_taps = 4;
 constexpr uint32_t history_rows = 3;  // the three shifted taps
-constexpr uint32_t qk_heads = 4, qk_groups = 8;
+constexpr uint32_t qk_heads = get_named_compile_time_arg_val("qk_heads"), qk_groups = 2 * qk_heads;  // 4, 8
 constexpr uint32_t tap_tiles = conv_taps * head_tiles;
 constexpr uint32_t window_tiles = 2 * head_tiles;  // cb_in: the previous tile row at 0..3, this one at 4..7
 constexpr uint32_t select_current = 0, select_previous = 1, select_history = 2, select_kinds = 3;

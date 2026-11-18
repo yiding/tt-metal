@@ -11,6 +11,7 @@
 // zeroed tile and write each to its column's page of ``history_next`` [1, 1, 32, 2560].  A bf16 tile row r is two
 // 32-byte segments: face (r >> 4) * 2 + {0, 1} at element offset (r & 15) * 16.
 // CBs: cb_proj (5, the projection tiles), cb_out (16, the gated tiles), cb_hist (17, the history scratch).
+// (TP4 numbers; the named compile-time args value_tiles, history_heads give the device's.)
 // Compile-time args: TensorAccessorArgs of gated, history_next, chained from 0.  Runtime args: 0 gated address,
 // 1 history_next address, 2 chunks (NC), 3 rows, 4 history, 5 units on this core, 6 first unit.
 
@@ -24,8 +25,8 @@ namespace {
 constexpr uint32_t cb_proj = 5, cb_out = 16, cb_hist = 17;
 constexpr uint32_t tile_rows = 32;
 constexpr uint32_t head_tiles = 4;    // 128 / 32
-constexpr uint32_t value_tiles = 48;  // 1536 / 32
-constexpr uint32_t history_heads = 10;
+constexpr uint32_t value_tiles = get_named_compile_time_arg_val("value_tiles");      // 48: 1536 / 32
+constexpr uint32_t history_heads = get_named_compile_time_arg_val("history_heads");  // 10
 constexpr uint32_t history_columns = 8;
 constexpr uint32_t history_rows = 3;
 constexpr uint32_t bf16_tile_bytes = 2048;

@@ -16,7 +16,8 @@
 namespace {
 constexpr uint32_t cb_accept = 0, cb_tiles = 1;
 constexpr uint32_t rows = get_compile_time_arg_val(0);
-constexpr uint32_t value_heads = 12, head_tiles = 4, head_state_tiles = head_tiles * head_tiles;
+constexpr uint32_t value_heads = get_named_compile_time_arg_val("value_heads");  // 12 at TP4
+constexpr uint32_t head_tiles = 4, head_state_tiles = head_tiles * head_tiles;
 constexpr uint32_t fp32_tile_bytes = 4096;
 }  // namespace
 

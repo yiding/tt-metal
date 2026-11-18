@@ -6,11 +6,13 @@
 // 4 d + t, re-read only when the column group changes) and one cb_in window: the previous tile row's four column tiles
 // (the history tile's at tile row 0) at 0..3, then this tile row's at 4..7. A v group also gets the chain's row-mask
 // tile (cb_mask).
-// Column tiles of group g: q key head g at 4 g, k key head g - 4 at 16 + 4 (g - 4), v value head g - 8 at
-// 32 + 4 (g - 8). Projection page of tile row c = c * 130 + column tile; the history and the taps are one tile row.
+// Column tiles of group g (TP4 values; the device's head geometry in general): q key head g at 4 g, k key head g - 4
+// at k_tile0 (16) + 4 (g - 4), v value head g - 8 at v_tile0 (32) + 4 (g - 8). Projection page of tile row c =
+// c * projection_tiles (130) + column tile; the history and the taps are one tile row.
 //
 // Compile-time args: TensorAccessorArgs of projected, history, tap0..tap3, selects, scalars (no chunk count:
-// a projection page is c * 130 + column tile, whose stride does not depend on NC).
+// a projection page is c * 130 + column tile, whose stride does not depend on NC). Named compile-time args: the head
+// geometry (gdn_pre_rows.NAMED_ARGS: qk_heads, k_tile0, v_tile0, projection_tiles, ...).
 // Runtime args: 0 projected, 1 history, 2-5 tap, 6 selects, 7 scalars addresses, 8 rows, 9 units, then
 // (group, tile row) pairs.
 
@@ -22,9 +24,13 @@
 
 namespace {
 constexpr uint32_t cb_in = 0, cb_sel = 1, cb_tap = 2, cb_scaler = 8, cb_eps = 9, cb_scale = 10, cb_mask = 15;
-constexpr uint32_t head_tiles = 4, conv_taps = 4, qk_heads = 4, qk_groups = 8;
+constexpr uint32_t head_tiles = 4, conv_taps = 4;
+constexpr uint32_t qk_heads = get_named_compile_time_arg_val("qk_heads");  // 4 at TP4
+constexpr uint32_t qk_groups = 2 * qk_heads;                               // 8: the q, then the k key heads
 constexpr uint32_t window_tiles = 2 * head_tiles;  // the previous tile row's four column tiles, then this one's
-constexpr uint32_t k_tile0 = 16, v_tile0 = 32, projection_tiles = 130;
+constexpr uint32_t k_tile0 = get_named_compile_time_arg_val("k_tile0");                    // 16
+constexpr uint32_t v_tile0 = get_named_compile_time_arg_val("v_tile0");                    // 32
+constexpr uint32_t projection_tiles = get_named_compile_time_arg_val("projection_tiles");  // 130
 constexpr uint32_t select_tiles = 9, bf16_tile_bytes = 2048;
 constexpr uint32_t tile_rows = 32, face_elements = 256, face_columns = 16;
 constexpr uint16_t bf16_one_bits = 0x3F80;

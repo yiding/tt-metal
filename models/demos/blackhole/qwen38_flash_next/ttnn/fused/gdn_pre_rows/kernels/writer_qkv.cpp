@@ -6,6 +6,7 @@
 //   * a v group (8..19, value head g - 8) -> `v` (`values` here) [1, 1, T, 1536] token-major, page c * 48 + 4 hv + d;
 //   * a q or k group (key head g or g - 4) -> value heads 3 kh .. 3 kh + 2 of `q_c` / `k_c` [12, NC, 32, 128], page
 //     (hv * NC + c) * 4 + d. This copy is the GQA expand, so one unit writes 12 pages.
+// (TP4 numbers; the named compile-time args give the device's: qk_heads, value_heads, value_tiles.)
 //
 // Compile-time args: 0 chunks (NC); then TensorAccessorArgs of q_c, k_c, v.  Runtime args: 0 q_c, 1 k_c, 2 v
 // addresses, 3 rows, 4 units, then (column group, tile row) pairs.
@@ -18,8 +19,11 @@
 
 namespace {
 constexpr uint32_t cb_out = 14;
-constexpr uint32_t head_tiles = 4, qk_heads = 4, qk_groups = 8, value_heads_per_key_head = 3;
-constexpr uint32_t value_tiles = 48, tile_rows = 32, face_elements = 256, face_columns = 16, bf16_tile_bytes = 2048;
+constexpr uint32_t head_tiles = 4;
+constexpr uint32_t qk_heads = get_named_compile_time_arg_val("qk_heads"), qk_groups = 2 * qk_heads;  // 4, 8
+constexpr uint32_t value_heads_per_key_head = get_named_compile_time_arg_val("value_heads") / qk_heads;  // 3
+constexpr uint32_t value_tiles = get_named_compile_time_arg_val("value_tiles");                       // 48
+constexpr uint32_t tile_rows = 32, face_elements = 256, face_columns = 16, bf16_tile_bytes = 2048;
 
 constexpr uint32_t face_element(uint32_t row, uint32_t col) {
     return ((row >> 4) * 2 + (col >> 4)) * face_elements + (row & 15) * face_columns + (col & 15);

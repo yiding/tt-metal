@@ -4,13 +4,15 @@
 // Group B compute: the gates and the z sigmoid in a 32-bit DEST with APPROX = false, the chain's configuration for
 // every op here. Every fp32 CB read with copy_tile is in the program's unpack_to_dest_fp32, so fp32 operands arrive
 // exactly instead of through the FPU's 19-bit source path.
-// Unit kind 0 (the a/b tile): beta = sigmoid(fp32(b)); g = neg_exp_A * softplus(fp32(a) + dt_bias, beta = 1,
-// threshold = 20). The chain packs fp32 between these ops, which is lossless, so fusing them in DEST is bitwise.
-// Unit kind 1..12 (one z value head): bf16(sigmoid(fp32(z))) with the explicit RNE of typecast_tile.
+// Unit kind j < gate_tiles (the a/b tiles of gate tile j; kind 0 alone at TP4): beta = sigmoid(fp32(b));
+// g = neg_exp_A * softplus(fp32(a) + dt_bias, beta = 1, threshold = 20). The chain packs fp32 between these ops, which
+// is lossless, so fusing them in DEST is bitwise.
+// Unit kind gate_tiles + hv (one z value head, 1..12 at TP4): bf16(sigmoid(fp32(z))) with the explicit RNE of
+// typecast_tile.
 //
-// CBs: ab 20, z 21, const 22 (dt_bias tile 0, neg_exp_A tile 1), beta 23, g 24, sig 25.
-// Compile-time args: none (the page maps live in the reader and the writer).  Runtime args: 0 units, then
-// (tile row, kind) pairs.
+// CBs: ab 20, z 21, const 22 (dt_bias tiles 0..gate_tiles-1, then the neg_exp_A tiles), beta 23, g 24, sig 25.
+// Compile-time args: none (the page maps live in the reader and the writer); named: gate_tiles.  Runtime args:
+// 0 units, then (tile row, kind) pairs.
 
 #include <cstdint>
 
@@ -29,15 +31,17 @@ using namespace ckernel;
 
 namespace {
 constexpr uint32_t cb_ab = 20, cb_z = 21, cb_const = 22, cb_beta = 23, cb_g = 24, cb_sig = 25;
-constexpr uint32_t head_tiles = 4, dt_bias_index = 0, neg_exp_a_index = 1;
+constexpr uint32_t head_tiles = 4;
+constexpr uint32_t gate_tiles = get_named_compile_time_arg_val("gate_tiles");  // 1 (2 at TP1)
+constexpr uint32_t constant_tiles = 2 * gate_tiles;  // dt_bias tile j at j, neg_exp_A tile j at gate_tiles + j
 constexpr uint32_t a_index = 0, b_index = 1;
 constexpr uint32_t one_bits = 0x3F800000u, twenty_bits = 0x41A00000u;  // beta = 1, 1 / beta, threshold = 20
 constexpr uint32_t fp32_format = (uint32_t)DataFormat::Float32, bf16_format = (uint32_t)DataFormat::Float16_b;
 constexpr uint32_t dst0 = 0, dst1 = 1;
 
-ALWI void gates() {
+ALWI void gates(uint32_t gate_tile) {
+    const uint32_t dt_bias_index = gate_tile, neg_exp_a_index = gate_tiles + gate_tile;
     CircularBuffer(cb_ab).wait_front(2);
-    CircularBuffer(cb_const).wait_front(2);
 
     // beta = sigmoid(fp32(b))
     {
@@ -111,12 +115,12 @@ void kernel_main() {
     constexpr uint32_t first_pair_arg = 1;
 
     compute_kernel_hw_startup(cb_ab, cb_const, cb_beta);
-    CircularBuffer(cb_const).wait_front(2);
+    CircularBuffer(cb_const).wait_front(constant_tiles);
 
     for (uint32_t unit = 0; unit < units; ++unit) {
         const uint32_t kind = get_arg_val<uint32_t>(first_pair_arg + 2 * unit + 1);
-        if (kind == 0) {
-            gates();
+        if (kind < gate_tiles) {
+            gates(kind);
         } else {
             z_sigmoid();
         }

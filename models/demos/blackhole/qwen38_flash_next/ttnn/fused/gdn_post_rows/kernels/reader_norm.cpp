@@ -9,6 +9,7 @@
 // ``sig`` tiles (pages c * 48 + 4h + d of the token-major order).  For the history units (the last tile row,
 // heads 0..9) also the eight projection tiles of that tile row's q|k|v columns 8h .. 8h + 7.
 // CBs: cb_x (0), cb_sig (1), cb_scaler (2), cb_eps (3), cb_gamma (4), cb_proj (5); all bf16.
+// (TP4 numbers; the named compile-time args value_tiles, projection_tiles, history_heads give the device's.)
 // Compile-time args: TensorAccessorArgs of o16, sig, norm, scalars, projected, chained from 0.
 // Runtime args: 0-4 those addresses, 5 chunks (NC), 6 history, 7 units on this core, 8 first unit.
 
@@ -20,9 +21,9 @@
 namespace {
 constexpr uint32_t cb_x = 0, cb_sig = 1, cb_scaler = 2, cb_eps = 3, cb_gamma = 4, cb_proj = 5;
 constexpr uint32_t head_tiles = 4;          // 128 / 32
-constexpr uint32_t value_tiles = 48;        // 1536 / 32
-constexpr uint32_t projection_tiles = 130;  // 4160 / 32
-constexpr uint32_t history_heads = 10;      // 80 q|k|v column tiles over 8 tiles per head
+constexpr uint32_t value_tiles = get_named_compile_time_arg_val("value_tiles");            // 48: 1536 / 32
+constexpr uint32_t projection_tiles = get_named_compile_time_arg_val("projection_tiles");  // 130: 4160 / 32
+constexpr uint32_t history_heads = get_named_compile_time_arg_val("history_heads");  // 10: 80 q|k|v tiles / 8
 constexpr uint32_t history_columns = 8;
 constexpr uint32_t bf16_tile_bytes = 2048;
 }  // namespace

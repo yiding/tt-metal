@@ -11,8 +11,9 @@
 // multiplication and NaN * 0 = NaN reaches all of S_new through k^T delta, so pad rows and other lanes' rows are
 // assembled from real projection / history rows, never left as stale L1.
 // Compile-time args: 0 rows (R, rows per lane), 1 block_tiles (= 4, the builder's vbt), 2 lanes (B); then
-// TensorAccessorArgs of projected, history, tap0..tap3, dtna, norm, state.  Runtime args: 0 projected, 1 history,
-// 2-5 taps, 6 dtna, 7 norm, 8 state addresses, 9 items, then (head, lane) pairs.
+// TensorAccessorArgs of projected, history, tap0..tap3, dtna, norm, state; named: the head geometry (as reader.cpp;
+// the lanes form is admitted on the TP4 geometry only).  Runtime args: 0 projected, 1 history, 2-5 taps, 6 dtna,
+// 7 norm, 8 state addresses, 9 items, then (head, lane) pairs.
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
@@ -27,9 +28,15 @@ constexpr uint32_t cb_mask = 8, cb_scaler = 9, cb_gall = 13, cb_beta = 18, cb_de
 constexpr uint32_t rows = get_compile_time_arg_val(0);
 constexpr uint32_t block_tiles = get_compile_time_arg_val(1);
 constexpr uint32_t lanes = get_compile_time_arg_val(2);
-constexpr uint32_t value_heads = 12, head_tiles = 4, qk_tiles = 2 * head_tiles, conv_tiles = qk_tiles + block_tiles;
+constexpr uint32_t value_heads = get_named_compile_time_arg_val("value_heads");  // 12 at TP4
+constexpr uint32_t qk_repeat = value_heads / get_named_compile_time_arg_val("qk_heads");  // 3 at every width
+constexpr uint32_t head_tiles = 4, qk_tiles = 2 * head_tiles, conv_tiles = qk_tiles + block_tiles, tile_columns = 32;
 constexpr uint32_t block_state_tiles = head_tiles * block_tiles, history_rows = 3;
-constexpr uint32_t k_tile0 = 16, v_tile0 = 32, z_tile0 = 80, a_tile = 128, b_tile = 129;
+constexpr uint32_t k_tile0 = get_named_compile_time_arg_val("k_tile0");  // 16
+constexpr uint32_t v_tile0 = get_named_compile_time_arg_val("v_tile0");  // 32
+constexpr uint32_t z_tile0 = get_named_compile_time_arg_val("z_tile0");  // 80
+constexpr uint32_t a_tile = get_named_compile_time_arg_val("a_tile");    // 128
+constexpr uint32_t b_tile = get_named_compile_time_arg_val("b_tile");    // 129
 constexpr uint32_t qkv_tiles = 80;  // column tiles of one lane's history tile row
 constexpr uint32_t bf16_tile_bytes = 2048, fp32_tile_bytes = 4096;
 constexpr uint32_t face_bytes = fused_rows::face_bytes, half_row_bytes = fused_rows::half_row_bytes, face_rows = 16;
@@ -234,7 +241,7 @@ void kernel_main() {
     for (uint32_t item = 0; item < items; ++item) {
         const uint32_t head = get_arg_val<uint32_t>(arg++);
         const uint32_t lane = get_arg_val<uint32_t>(arg++);
-        const uint32_t qk_head = head / 3;
+        const uint32_t qk_head = head / qk_repeat;
         const uint32_t row0 = lane * rows;  // lane u's first tile row
         const uint32_t history_page0 = lane * qkv_tiles;
 
@@ -293,13 +300,13 @@ void kernel_main() {
             projected,
             CircularBuffer(cb_ab),
             projected.get_aligned_page_size(),
-            {.page_id = a_tile},
+            {.page_id = a_tile + head / tile_columns},
             {.offset_bytes = 0});
         noc.async_read(
             projected,
             CircularBuffer(cb_ab),
             projected.get_aligned_page_size(),
-            {.page_id = b_tile},
+            {.page_id = b_tile + head / tile_columns},
             {.offset_bytes = bf16_tile_bytes});
         const uint32_t dtna_pages[2] = {head, value_heads + head};
         read_pages(cb_dtna, dtna, dtna_pages, 2, fp32_tile_bytes);
@@ -335,7 +342,7 @@ void kernel_main() {
             const uint32_t beta_l1 = CircularBuffer(cb_beta).get_write_ptr();
             const uint32_t decay_l1 = CircularBuffer(cb_decay).get_write_ptr();
             for (uint32_t r = 0; r < rows; ++r) {
-                const uint32_t element = fused_rows::face_element(row0 + r, head);
+                const uint32_t element = fused_rows::face_element(row0 + r, head % tile_columns);
                 fill_tile_words(beta_l1 + r * fp32_tile_bytes, gates[element]);
                 fill_tile_words(decay_l1 + r * fp32_tile_bytes, gates[fp32_tile_bytes / 4 + element]);
                 CircularBuffer(cb_beta).push_back(1);

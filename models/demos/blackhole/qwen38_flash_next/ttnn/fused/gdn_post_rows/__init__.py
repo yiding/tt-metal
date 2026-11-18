@@ -13,7 +13,9 @@ in a 16-bit destination, as the ops' default configs do. Both kernels are the op
 operand order with one pack per op, so the class is bitwise; ``chain_on_device`` is the bitwise oracle and
 ``reference`` only a structural bound.
 
-Page maps (per device local shapes; T = 32 * NC):
+The programs are compiled for the process width's head geometry (``gdn_geometry``): the value heads, the value and
+projection tile widths and the history heads are named compile-time args. Page maps (per device local shapes at TP4;
+T = 32 * NC; 12 -> H value heads, 48 -> 4 H, 130 -> the projection tiles, 80 -> the q|k|v tiles in general):
 
 ===================  ========================  =========================================
 tensor               shape                     page of a tile
@@ -25,7 +27,8 @@ tensor               shape                     page of a tile
 ===================  ========================  =========================================
 
 A work unit is one (value head, tile row) = four column tiles, unit ``u = h * NC + c``, so a core's run is contiguous
-in head-major order and the ten history units (the last tile row, heads 0..9) land on ten different cores.
+in head-major order and the ten history units (the last tile row, heads 0..9; q|k|v tiles / 8 in general: 20 at TP2,
+40 at TP1) land on different cores.
 """
 
 from __future__ import annotations
@@ -72,7 +75,9 @@ VALUE_TILES = VALUE_WIDTH // TILE  # 48
 QKV_TILES = QKV_WIDTH // TILE  # 80
 PROJECTION_TILES = PROJECTION_WIDTH // TILE  # 130
 HISTORY_COLUMNS = 8  # projection column tiles per history unit
-HISTORY_HEADS = QKV_TILES // HISTORY_COLUMNS  # 10 of the 12 heads carry the history
+HISTORY_HEADS = QKV_TILES // HISTORY_COLUMNS  # 10 of the 12 heads carry the history (20 of 24, 40 of 48)
+# The norm kernels' named compile-time args.
+NORM_NAMED_ARGS = {"value_tiles": VALUE_TILES, "projection_tiles": PROJECTION_TILES, "history_heads": HISTORY_HEADS}
 SCALAR_TILES = 2  # the reduce scaler tile and the eps tile, side by side
 RECIP_HEAD_DIM_BITS = 0x3C000000  # bit_cast<uint32_t>(1.0f / 128), numeric.h's row_wise_mean epilogue
 
@@ -323,12 +328,14 @@ def post_norm(o16, sig, norm, scalars, projected, gated, history_next=None, *, r
         cores,
         reader_cta,
         [(w.core, [*reader_addrs, chunks, flag, w.count, w.start]) for w in work],
+        named=NORM_NAMED_ARGS,
     )
     writer = fp.writer_kernel(
         WRITER_NORM,
         cores,
         writer_cta,
         [(w.core, [*writer_addrs, chunks, rows, flag, w.count, w.start]) for w in work],
+        named=NORM_NAMED_ARGS,
     )
     compute = fp.compute_kernel(
         COMPUTE_NORM,

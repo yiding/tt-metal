@@ -27,9 +27,13 @@ NAME = module.NAME
 KERNELS = Path(module.__file__).parent / "kernels"
 TILE, HEADS, HEAD_DIM = module.TILE, module.HEADS, module.HEAD_DIM
 GDN_SOURCE = Path(gdn_module.__file__).read_text(encoding="utf-8")
-# The fold's admission holds on its TP4 head geometry only; off TP4 every form refuses (test_gdn_tp_no_device.py).
+# The single form is compiled for every width's head geometry (test_gdn_tp_no_device.py); the lanes form only for TP4's
+# (lanes are refused at TP1 / TP2).
 tp4_programs = pytest.mark.skipif(
-    not module.geometry_admitted(), reason="pins the TP4 programs' admission; QWEN38_TP != 4 refuses them"
+    not module.geometry_admitted(), reason="the fold's programs are not compiled for this width"
+)
+tp4_lanes = pytest.mark.skipif(
+    not gdn_step.lanes_admitted(), reason="pins the lanes form's admission; QWEN38_TP != 4 refuses lanes"
 )
 
 
@@ -96,7 +100,9 @@ def test_cb_indices_agree_between_kernels_and_python():
     )
     reader_text = (KERNELS / "reader.cpp").read_text()
     assert "CircularBuffer(cb_gall).wait_front(2);" in reader_text and "fill_tile_words(" in reader_text
-    assert "fused_rows::face_element(r, head)" in reader_text and "CircularBuffer(cb_ab).push_back(2);" in reader_text
+    assert "fused_rows::face_element(r, gate_column)" in reader_text and "CircularBuffer(cb_ab).push_back(2);" in reader_text
+    # head h's gates are column h % 32 of gate tile h / 32 (two gate tiles at TP1)
+    assert "{.page_id = a_tile + gate_tile}" in reader_text and "{.page_id = b_tile + gate_tile}" in reader_text
     assert reader["CB_GALL"] == compute["CB_GALL"] == 13 and reader["CB_BETA"] == 18 and reader["CB_DECAY"] == 19
 
 
@@ -142,7 +148,20 @@ def test_the_builder_passes_the_rows_and_the_split_as_compile_time_args():
     assert module.SPLIT in (1, 4) and module.HT % module.SPLIT == 0
     assert module.MAX_ROWS == 8 and module.PROGRAMS_PER_LAYER == 7 and module.COMMIT_PROGRAMS_PER_LAYER == 3
     pick = inspect.getsource(module.run_pick)
-    assert 'fp.program_meta(\n        NAME,\n        "commit_pick",' in pick and "fp.reader_kernel(PICK" in pick
+    assert 'fp.program_meta(\n        NAME,\n        "commit_pick",' in pick and "fp.reader_kernel(\n        PICK," in pick
+    # the geometry: the reader takes gdn_step's named args, the writer and the pick the value heads; the split is
+    # SPLIT where the grid holds HEADS x SPLIT items, else one whole head per core
+    assert "named=_geometry_named()" in source and 'named={"value_heads": HEADS}' in source
+    assert 'named={"value_heads": HEADS}' in pick
+    assert "default_split(projected.device()) if split is None else int(split)" in source
+    grid = SimpleNamespace(compute_with_storage_grid_size=lambda: SimpleNamespace(x=11, y=10))
+    assert module.default_split(grid) == (module.SPLIT if HEADS * module.SPLIT <= 110 else 1)
+    for name in ("reader.cpp", "reader_lanes.cpp", "writer.cpp", "writer_lanes.cpp", "pick.cpp", "pick_lanes.cpp"):
+        text = (KERNELS / name).read_text()
+        assert 'get_named_compile_time_arg_val("value_heads")' in text and "value_heads = 12" not in text, name
+    for name in ("reader.cpp", "reader_lanes.cpp"):
+        text = (KERNELS / name).read_text()
+        assert "head / qk_repeat" in text and "head / 3" not in text and "a_tile = 128" not in text, name
 
 
 # --------------------------------------------------------------------------------------- the registry entry
@@ -397,7 +416,7 @@ def test_lanes_form_shares_the_compute_kernel_and_leaves_the_single_form_untouch
     pick = inspect.getsource(module.run_pick_lanes)
     assert (
         'fp.program_meta(\n        NAME,\n        "commit_pick_lanes",' in pick
-        and "fp.reader_kernel(PICK_LANES" in pick
+        and "fp.reader_kernel(\n        PICK_LANES," in pick
     )
     assert "outputs=((recurrent, 1),)," in pick
 
@@ -412,7 +431,7 @@ def test_lanes_kernel_argument_layouts_and_the_finiteness_rule():
     assert "(lane * value_heads + head) * head_tiles * head_tiles + kt * head_tiles + c" in reader
     assert "history_page0 + conv_pages[t + 1]" in reader
     assert "one_hot_row_bf16(mask_l1 + r * bf16_tile_bytes, row0 + r)" in reader
-    assert "fused_rows::face_element(row0 + r, head)" in reader
+    assert "fused_rows::face_element(row0 + r, head % tile_columns)" in reader
     # the per-lane patch after the assembly's barrier, RISC word copies, no-op for lane 0
     assert "patch_lane_rows(conv_l1.slots + (3 * t) * bf16_tile_bytes, row0)" in reader and "if (lane > 0)" in reader
     assert reader.index("noc.async_read_barrier();  // group t + 1") < reader.index("patch_lane_rows(conv_l1")
@@ -475,7 +494,7 @@ def _lane_state(lanes=4, dtype=ttnn.float32):
     return SimpleNamespace(recurrent=_Fake((lanes, HEADS, HEAD_DIM, HEAD_DIM), dtype))
 
 
-@tp4_programs
+@tp4_lanes
 def test_qualifies_lanes_is_the_lane_major_verify_form_within_the_admission():
     assert module.qualifies_lanes(_LaneRowsState()) and module.qualifies_lanes(_LaneRowsState(lanes=8, rows=4))
     assert module.qualifies_lanes(_LaneRowsState(lanes=2, rows=8))
@@ -489,7 +508,7 @@ def test_qualifies_lanes_is_the_lane_major_verify_form_within_the_admission():
     assert not module.qualifies_lanes(SimpleNamespace())
 
 
-@tp4_programs
+@tp4_lanes
 def test_attach_lanes_needs_the_form_and_honours_the_shared_off_switch(monkeypatch):
     allocated = []
     monkeypatch.setattr(
@@ -514,7 +533,7 @@ def test_attach_lanes_needs_the_form_and_honours_the_shared_off_switch(monkeypat
     assert module.lane_buffers_of(single) is None and module.buffers_of(state) is state.scan_buffers
 
 
-@tp4_programs
+@tp4_lanes
 def test_admits_lanes_is_the_lane_bodys_input_contract(expect_error):
     state = _LaneRowsState()
     assert module.admits_lanes(state, _lane_state()) is False  # no buffers attached
@@ -537,7 +556,7 @@ def test_commit_lanes_needs_the_selectors_committed_counts(expect_error):
     assert "self.committed_counts," in inspect.getsource(gdn_module.Qwen38TTNNRowsSelectorsLanes.deallocate)
 
 
-@tp4_programs
+@tp4_lanes
 def test_the_lane_layer_attaches_the_fold_and_dispatches_the_body_and_the_commit():
     methods = _methods()
     assert "fused.gdn_rows_scan.attach_lanes(self, rows_state)" in methods["allocate_lane_rows_state"]

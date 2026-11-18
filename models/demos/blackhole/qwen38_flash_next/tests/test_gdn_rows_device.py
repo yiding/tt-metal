@@ -1,7 +1,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
-"""GDN row SFPU calls versus their composed TTNN operations, including trace/address reuse."""
+"""GDN row SFPU calls versus their composed TTNN operations, including trace/address reuse.
+
+``gdn_pre_rows`` / ``gdn_post_rows`` (the verify-rows wrap's two programs) against the chain op for op, bitwise, at the
+process's width (``QWEN38_TP`` = 4, 2 or 1: the programs compiled for 12 / 24 / 48 value heads); TP1 opens one device
+without fabric. Every device holds the same inputs (the programs are per-device).
+
+Run:  QWEN38_FUSED_DEVICE_TEST=1 QWEN38_TP=2 pytest models/demos/blackhole/qwen38_flash_next/tests/test_gdn_rows_device.py
+"""
 
 import os
 
@@ -10,30 +17,32 @@ import torch
 
 import ttnn
 from models.demos.blackhole.qwen38_flash_next.tests.helpers.tp_harness import DEVICE_PARAMS, download_replica
+from models.demos.blackhole.qwen38_flash_next.tests.helpers.tp_harness import upload as upload_to_mesh
+from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import MESH_SHAPE, TP_SIZE
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import gdn_post_rows as post
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import gdn_pre_rows as pre
 
-pytestmark = pytest.mark.skipif(os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-die mesh")
+pytestmark = pytest.mark.skipif(
+    os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires a held 1 x QWEN38_TP mesh"
+)
+ROWS_DEVICE_PARAMS = {
+    **DEVICE_PARAMS,
+    **({"fabric_config": None, "reliability_mode": None, "fabric_tensix_config": None} if TP_SIZE == 1 else {}),
+    "trace_region_size": 2_000_000,
+}
 
 
-@pytest.mark.parametrize("mesh_device", [(1, 4)], indirect=True)
-@pytest.mark.parametrize("device_params", [{**DEVICE_PARAMS, "trace_region_size": 2_000_000}], indirect=True)
-@pytest.mark.parametrize("rows", [32, 128])
-def test_gdn_rows_sfpu_and_reuse(mesh_device, rows):
+@pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
+@pytest.mark.parametrize("device_params", [ROWS_DEVICE_PARAMS], indirect=True)
+@pytest.mark.parametrize("rows,valid", [(32, 32), (32, 5), (128, 128)])
+def test_gdn_rows_sfpu_and_reuse(mesh_device, rows, valid):
     cached = None
     for seed in (711, 712):
         rng = torch.Generator().manual_seed(seed)
         owned = []
 
         def upload(value, dtype=ttnn.bfloat16):
-            tensor = ttnn.from_torch(
-                value,
-                dtype=dtype,
-                layout=ttnn.TILE_LAYOUT,
-                device=mesh_device,
-                memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
-            )
+            tensor = upload_to_mesh(mesh_device, value, dtype)  # replicated (plain on one device)
             owned.append(tensor)
             return tensor
 
@@ -49,7 +58,7 @@ def test_gdn_rows_sfpu_and_reuse(mesh_device, rows):
             constants = pre.upload_constants(mesh_device, dt, neg_a)
             outputs = pre.allocate_outputs(mesh_device, rows)
             owned.extend((*constants, *outputs))
-            reference = pre.chain_on_device(mesh_device, projected, history, taps, dt, neg_a)
+            reference = pre.chain_on_device(mesh_device, projected, history, taps, dt, neg_a, rows=valid)
             owned.extend(reference)
             o = upload(random((post.HEADS, rows, post.HEAD_DIM)), ttnn.float32)
             z = upload(random((1, 1, rows, post.VALUE_WIDTH)))
@@ -60,7 +69,7 @@ def test_gdn_rows_sfpu_and_reuse(mesh_device, rows):
             owned.extend((*post_reference, scalars, *post_outputs.values()))
 
             def execute():
-                pre.run(projected, history, taps, *constants, *outputs, rows=rows)
+                pre.run(projected, history, taps, *constants, *outputs, rows=valid)
                 post.post_cast(o, post_outputs["o16"])
                 post.post_norm(
                     post_outputs["o16"],
@@ -70,18 +79,22 @@ def test_gdn_rows_sfpu_and_reuse(mesh_device, rows):
                     projected,
                     post_outputs["gated"],
                     post_outputs["history_next"],
-                    rows=rows,
+                    rows=valid,
                 )
 
             def compare():
                 for label, actual, expected in zip(("q", "k", "v", "beta", "g", "sig"), outputs, reference):
                     assert torch.equal(
                         download_replica(actual), download_replica(expected)
-                    ), f"{label}, rows={rows}, seed={seed}"
+                    ), f"{label}, rows={rows}, valid={valid}, seed={seed}"
                 for label, expected in zip(("gated", "history_next"), post_reference[:2]):
+                    want = download_replica(expected)
+                    if label == "gated" and valid < rows:
+                        want = want.clone()
+                        want[..., valid:, :] = 0.0  # the chain's row mask: x * 0.0 = +0
                     assert torch.equal(
-                        download_replica(post_outputs[label]), download_replica(expected)
-                    ), f"{label}, rows={rows}, seed={seed}"
+                        download_replica(post_outputs[label]), want
+                    ), f"{label}, rows={rows}, valid={valid}, seed={seed}"
 
             execute()
             compare()

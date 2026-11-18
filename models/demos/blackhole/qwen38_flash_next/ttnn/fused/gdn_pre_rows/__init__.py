@@ -10,7 +10,11 @@ page maps and the beta/g column transposes are data movement.
 
 Two core groups on disjoint rectangles: group A (``*_qkv`` kernels, 16-bit DEST) runs the conv, SiLU and q/k norms and
 scales per (column group, tile row) unit; group B (``*_gates`` kernels, fp32 DEST) runs the beta / log-decay gates and
-the z sigmoid. The kernels' data-format constants are ``bf16_format`` / ``fp32_format``, clear of the JIT's ``BF16`` /
+the z sigmoid.
+
+The program is compiled for the process width's head geometry (``gdn_geometry``; named compile-time args, TP4's values
+in the comments): 2 x QK_HEADS + HEADS column groups (20 / 40 / 80 at TP4 / TP2 / TP1) and GATE_TILES + HEADS gate
+units per tile row, the a/b units first (one per gate tile: 1 at TP4 / TP2, 2 at TP1). The kernels' data-format constants are ``bf16_format`` / ``fp32_format``, clear of the JIT's ``BF16`` /
 ``FP32`` macros.
 
 ``v`` keeps the chain's row-mask multiply because its ``0 * x = +0`` clamp turns a SiLU ``-0.0`` into ``+0.0``; the
@@ -50,6 +54,7 @@ HISTORY_ROWS = ref.HISTORY_ROWS  # 3
 QK_SCALE = ref.QK_SCALE  # 128 ** -0.5
 NORM_EPS = ref.QK_L2_NORM_EPS / HEAD_DIM  # the epsilon ttnn.rms_norm is given
 
+GEOMETRY = ref.GEOMETRY
 HEAD_TILES = HEAD_DIM // TILE  # 4 column tiles per head
 PROJECTION_TILES = PROJECTION_WIDTH // TILE  # 130 column tiles per tile row
 QKV_TILES = QKV_WIDTH // TILE  # 80
@@ -59,10 +64,13 @@ V_TILE0 = 2 * K_TILE0  # 32
 Z_TILE0 = QKV_TILES  # 80
 A_TILE = A_COLUMN // TILE  # 128
 B_TILE = B_COLUMN // TILE  # 129
+GATE_TILES = GEOMETRY.gate_tiles  # 1: the a block's (and the b block's) tiles, two at TP1 (heads 32..47 in the second)
 
 QK_GROUPS = 2 * QK_HEADS  # column groups 0..3 = q key heads, 4..7 = k key heads
 GROUPS = QK_GROUPS + HEADS  # 20 column groups of four tiles
-GATE_UNITS = 1 + HEADS  # per tile row: the a/b unit, then the 12 z units
+GATE_UNITS = GATE_TILES + HEADS  # per tile row: the a/b unit(s), then the 12 z units
+# The kernels' named compile-time args: the geometry's head counts and tile offsets, plus the gate tile count.
+NAMED_ARGS = {**GEOMETRY.named_args(), "value_tiles": VALUE_TILES, "gate_tiles": GATE_TILES}
 
 # The nine 0/1 selection tiles, in the order ``selection_tiles`` stacks them (and the pages of ``selects``).
 SELECT_CUR, SELECT_PREV, SELECT_HIST = 0, 1, 2
@@ -71,9 +79,10 @@ SELECT_TILES = HISTORY_ROWS * SELECT_KINDS  # 9
 # The three small tiles of ``scalars``, in page order.
 SCALAR_REDUCE, SCALAR_EPS, SCALAR_SCALE = 0, 1, 2
 SCALAR_TILES = 3
-# The two full fp32 constant tiles of ``constants``, in page order.
-CONST_DT_BIAS, CONST_NEG_EXP_A = 0, 1
-CONST_TILES = 2
+# The full fp32 constant tiles of ``constants``, in page order: the dt_bias tiles (one per gate tile), then the
+# neg_exp_A tiles (2 tiles at TP4 / TP2, 4 at TP1).
+CONST_DT_BIAS, CONST_NEG_EXP_A = 0, GATE_TILES
+CONST_TILES = 2 * GATE_TILES
 
 # Grid columns group B takes (group A takes every column before them): the split that minimizes max(A, B), from a
 # device measurement.
@@ -112,7 +121,7 @@ CBS = (
     ("out", 14, BF16, 2 * HEAD_TILES, "A"),
     ("mask", 15, BF16, 2, "A"),  # the chain's row_mask_bf16_col tile for a v unit's tile row
     ("maskfull", 16, BF16, 2, "A"),  # the same column broadcast across the tile, as binary_ng materialises it
-    ("ab", 20, BF16, 2, "B"),  # the a and b column tiles of the tile row
+    ("ab", 20, BF16, 2, "B"),  # the a and b column tiles of one gate tile of the tile row
     ("z", 21, BF16, HEAD_TILES, "B"),  # one z value head's four column tiles
     ("const", 22, FP32, CONST_TILES, "B"),  # dt_bias and neg_exp_A as full fp32 tiles, pushed once
     ("beta", 23, FP32, 2, "B"),
@@ -257,16 +266,21 @@ def scalar_tiles(eps_bits: int = EPS_BITS, scale_bits: int = SCALE_BF16_BITS) ->
 
 
 def constant_row_tiles(dt_bias: torch.Tensor, neg_exp_A: torch.Tensor) -> torch.Tensor:
-    """The two full fp32 constant tiles ``[2, 32, 32]``: the row ``[dt_bias[0..11], 0 x 20]`` in all 32 rows, and the
-    same for ``neg_exp_A``.
+    """The full fp32 constant tiles ``[2 GATE_TILES, 32, 32]`` (``[2, 32, 32]`` at TP4): dt_bias tile j holds the row
+    ``[dt_bias[32 j .. 32 j + 31]]`` (zeros past the heads; ``[dt_bias[0..11], 0 x 20]`` at TP4) in all 32 rows, and
+    the neg_exp_A tiles the same after them.
 
     These are the tiles binary_ng's row-broadcast reader builds for the chain's fp32 ``add`` / ``multiply`` (a bit copy
-    of row 0), so building them on the host gives the same bits.
+    of row 0) on each 32-column tile of the gates, so building them on the host gives the same bits.
     """
 
     tiles = torch.zeros(CONST_TILES, TILE, TILE, dtype=torch.float32)
-    tiles[CONST_DT_BIAS, :, :HEADS] = dt_bias.float().reshape(-1)[:HEADS]
-    tiles[CONST_NEG_EXP_A, :, :HEADS] = neg_exp_A.float().reshape(-1)[:HEADS]
+    dt, na = dt_bias.float().reshape(-1)[:HEADS], neg_exp_A.float().reshape(-1)[:HEADS]
+    for gate_tile in range(GATE_TILES):
+        heads = slice(gate_tile * TILE, min((gate_tile + 1) * TILE, HEADS))
+        width = heads.stop - heads.start
+        tiles[CONST_DT_BIAS + gate_tile, :, :width] = dt[heads]
+        tiles[CONST_NEG_EXP_A + gate_tile, :, :width] = na[heads]
     return tiles
 
 
@@ -288,8 +302,9 @@ def _upload(host: torch.Tensor, dtype, mesh, *, per_device: bool):
 
 
 def constant_tiles(mesh, dt_bias, neg_exp_A):
-    """The per-device ``constants`` tensor ``[1, 2, 32, 32]`` fp32 from the layer's device ``dt_bias`` and
-    ``neg_exp_A`` ``[1, 1, 1, 12]`` fp32 (one upload per layer, resident before a trace capture)."""
+    """The per-device ``constants`` tensor ``[1, CONST_TILES, 32, 32]`` fp32 (``[1, 2, 32, 32]`` at TP4) from the
+    layer's device ``dt_bias`` and ``neg_exp_A`` ``[1, 1, 1, HEADS]`` fp32 (one upload per layer, resident before a
+    trace capture)."""
 
     def per_device(tensor):
         return [ttnn.to_torch(local).float().reshape(-1)[:HEADS] for local in ttnn.get_device_tensors(tensor)]
@@ -325,8 +340,8 @@ def group_a_units(chunks: int) -> list[tuple[int, int]]:
 
 
 def group_b_units(chunks: int) -> list[tuple[int, int]]:
-    """The (tile row, kind) units of group B: kind 0 is the a/b gate unit of the tile row, kinds 1..12 its z value
-    heads."""
+    """The (tile row, kind) units of group B: kinds 0..GATE_TILES-1 are the a/b gate units of the tile row (one per
+    gate tile; kind 0 alone at TP4), the next HEADS kinds its z value heads (1..12 at TP4)."""
 
     return [(chunk, kind) for chunk in range(chunks) for kind in range(GATE_UNITS)]
 
@@ -593,7 +608,7 @@ def run(
     def pairs(units, w):
         return [value for item in units[w.start : w.start + w.count] for value in item]
 
-    reader_a_cta = []  # the readers address the projection by its fixed 130-tile row stride, not by NC
+    reader_a_cta = []  # the readers address the projection by its fixed row stride (130 tiles at TP4), not by NC
     for tensor in (projected, history, *taps, selects, scalars):
         reader_a_cta.extend(fp.accessor_args(tensor))
     reader_a_addrs = [
@@ -621,12 +636,14 @@ def run(
             split.a_cores,
             reader_a_cta,
             [(w.core, [*reader_a_addrs, w.count, *pairs(split.a_units, w)]) for w in split.a_work],
+            named=NAMED_ARGS,
         ),
         fp.compute_kernel(
             KERNELS["compute_qkv"],
             split.a_cores,
             [],
             [(w.core, [w.count, *pairs(split.a_units, w)]) for w in split.a_work],
+            named=NAMED_ARGS,
             fidelity=ttnn.MathFidelity.HiFi4,
             fp32_dest=False,
             approx=False,
@@ -636,12 +653,14 @@ def run(
             split.a_cores,
             writer_a_cta,
             [(w.core, [*writer_a_addrs, w.count, *pairs(split.a_units, w)]) for w in split.a_work],
+            named=NAMED_ARGS,
         ),
         fp.reader_kernel(
             KERNELS["reader_gates"],
             split.b_cores,
             reader_b_cta,
             [(w.core, [*reader_b_addrs, w.count, *pairs(split.b_units, w)]) for w in split.b_work],
+            named=NAMED_ARGS,
         ),
         fp.compute_kernel(
             KERNELS["compute_gates"],
@@ -649,6 +668,7 @@ def run(
             [],
             [(w.core, [w.count, *pairs(split.b_units, w)]) for w in split.b_work],
             defines=[("INP_FLOAT32", "1")],
+            named=NAMED_ARGS,
             fidelity=ttnn.MathFidelity.HiFi4,
             fp32_dest=True,
             approx=False,
@@ -659,6 +679,7 @@ def run(
             split.b_cores,
             writer_b_cta,
             [(w.core, [*writer_b_addrs, w.count, *pairs(split.b_units, w)]) for w in split.b_work],
+            named=NAMED_ARGS,
         ),
     ]
     io = [projected, history, *taps, constants, selects, scalars, q_c, k_c, v, beta_c, g_c, sig]

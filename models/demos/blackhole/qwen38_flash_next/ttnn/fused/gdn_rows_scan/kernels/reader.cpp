@@ -4,11 +4,12 @@
 // Per (value head, state column block) item of the verify rows: the conv tiles with the three FIR slots assembled as
 // shifted windows of [history rows 0..2 | projection rows 0..31] in L1 (slot i, row j = window row j + i; rows
 // >= `rows` are padding, masked downstream), then the taps, z, a / b, dt_bias / neg_exp_A, state tiles, row masks and
-// per-row replicated gate tiles. Tile ids of the [1,1,32,4160] projection: q 4(h/3)+c, k 16+4(h/3)+c, v 32+4h+c, z
-// 80+4h+c, a 128, b 129; history tile ids are the q|k|v column tiles' (0..79); state tile (kt, vt) of head h at page
-// h*16 + kt*4 + vt. Compile-time args: 0 rows, 1 block_tiles (the builder's vbt); then TensorAccessorArgs of
-// projected, history, tap0..tap3, dtna, norm, state. Runtime args: 0 projected, 1 history, 2-5 taps, 6 dtna, 7 norm,
-// 8 state addresses, 9 items, then (head, block) pairs.
+// per-row replicated gate tiles. Tile ids of the [1,1,32,4160] projection (TP4; the named compile-time args give the
+// device's geometry): q 4(h/3)+c, k 16+4(h/3)+c, v 32+4h+c, z 80+4h+c, a 128+h/32, b 129+h/32 (column h%32);
+// history tile ids are the q|k|v column tiles' (0..79); state tile (kt, vt) of head h at page h*16 + kt*4 + vt.
+// Compile-time args: 0 rows, 1 block_tiles (the builder's vbt); then TensorAccessorArgs of projected, history,
+// tap0..tap3, dtna, norm, state; named: the head geometry (gdn_geometry.GDNGeometry.named_args). Runtime args:
+// 0 projected, 1 history, 2-5 taps, 6 dtna, 7 norm, 8 state addresses, 9 items, then (head, block) pairs.
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
@@ -22,9 +23,15 @@ constexpr uint32_t cb_p = 0, cb_s = 1, cb_t = 2, cb_z = 3, cb_ab = 4, cb_dtna = 
 constexpr uint32_t cb_mask = 8, cb_scaler = 9, cb_gall = 13, cb_beta = 18, cb_decay = 19;
 constexpr uint32_t rows = get_compile_time_arg_val(0);
 constexpr uint32_t block_tiles = get_compile_time_arg_val(1);
-constexpr uint32_t value_heads = 12, head_tiles = 4, qk_tiles = 2 * head_tiles, conv_tiles = qk_tiles + block_tiles;
+constexpr uint32_t value_heads = get_named_compile_time_arg_val("value_heads");  // 12 at TP4
+constexpr uint32_t qk_repeat = value_heads / get_named_compile_time_arg_val("qk_heads");  // 3 at every width
+constexpr uint32_t head_tiles = 4, qk_tiles = 2 * head_tiles, conv_tiles = qk_tiles + block_tiles, tile_columns = 32;
 constexpr uint32_t block_state_tiles = head_tiles * block_tiles, history_rows = 3;
-constexpr uint32_t k_tile0 = 16, v_tile0 = 32, z_tile0 = 80, a_tile = 128, b_tile = 129;
+constexpr uint32_t k_tile0 = get_named_compile_time_arg_val("k_tile0");  // 16
+constexpr uint32_t v_tile0 = get_named_compile_time_arg_val("v_tile0");  // 32
+constexpr uint32_t z_tile0 = get_named_compile_time_arg_val("z_tile0");  // 80
+constexpr uint32_t a_tile = get_named_compile_time_arg_val("a_tile");    // 128
+constexpr uint32_t b_tile = get_named_compile_time_arg_val("b_tile");    // 129
 constexpr uint32_t bf16_tile_bytes = 2048, fp32_tile_bytes = 4096;
 constexpr uint32_t face_bytes = fused_rows::face_bytes, half_row_bytes = fused_rows::half_row_bytes, face_rows = 16;
 
@@ -202,7 +209,7 @@ void kernel_main() {
     for (uint32_t item = 0; item < items; ++item) {
         const uint32_t head = get_arg_val<uint32_t>(arg++);
         const uint32_t block = get_arg_val<uint32_t>(arg++);
-        const uint32_t qk_head = head / 3;
+        const uint32_t qk_head = head / qk_repeat;
 
         uint32_t conv_pages[conv_tiles];
         for (uint32_t c = 0; c < head_tiles; ++c) {
@@ -240,19 +247,21 @@ void kernel_main() {
             z_pages[c] = z_tile0 + head * head_tiles + c;
         }
         read_pages(cb_z, projected, z_pages, head_tiles, bf16_tile_bytes);
-        // the a and b tiles once: the compute's gates take every row of every head in one pass
+        // the a and b tiles once: the compute's gates take every row of every head in one pass; head h is column
+        // h % 32 of gate tile h / 32 (two gate tiles at TP1's 48 heads)
+        const uint32_t gate_tile = head / tile_columns, gate_column = head % tile_columns;
         CircularBuffer(cb_ab).reserve_back(2);
         noc.async_read(
             projected,
             CircularBuffer(cb_ab),
             projected.get_aligned_page_size(),
-            {.page_id = a_tile},
+            {.page_id = a_tile + gate_tile},
             {.offset_bytes = 0});
         noc.async_read(
             projected,
             CircularBuffer(cb_ab),
             projected.get_aligned_page_size(),
-            {.page_id = b_tile},
+            {.page_id = b_tile + gate_tile},
             {.offset_bytes = bf16_tile_bytes});
         const uint32_t dtna_pages[2] = {head, value_heads + head};
         read_pages(cb_dtna, dtna, dtna_pages, 2, fp32_tile_bytes);
@@ -288,7 +297,7 @@ void kernel_main() {
             const uint32_t beta_l1 = CircularBuffer(cb_beta).get_write_ptr();
             const uint32_t decay_l1 = CircularBuffer(cb_decay).get_write_ptr();
             for (uint32_t r = 0; r < rows; ++r) {
-                const uint32_t element = fused_rows::face_element(r, head);
+                const uint32_t element = fused_rows::face_element(r, gate_column);
                 fill_tile_words(beta_l1 + r * fp32_tile_bytes, gates[element]);
                 fill_tile_words(decay_l1 + r * fp32_tile_bytes, gates[fp32_tile_bytes / 4 + element]);
                 CircularBuffer(cb_beta).push_back(1);

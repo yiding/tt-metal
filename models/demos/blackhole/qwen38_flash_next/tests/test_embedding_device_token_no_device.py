@@ -91,13 +91,20 @@ def test_all_reduce_owner_select_sums_partials_then_partitions() -> None:
     helper = _slice(
         EMBEDDING_SOURCE, "def _all_reduce_owner_select_hidden(", "\ndef _all_gather_owner_select_hidden_fallback("
     )
-    assert "ttnn.all_reduce(" in helper
-    assert "ttnn.mesh_partition(" in helper
-    assert "cluster_axis=TP_AXIS" in helper
+    # the TP-axis collectives through the module's TPCollectives (cluster_axis=TP_AXIS; the identities at TP1)
+    assert "_tp.all_reduce(" in helper
+    assert "_tp.mesh_partition(" in helper
     assert "placement=TensorPlacement.LOCAL_PARTIAL" in helper
     assert "mark_collective_shard(" in helper
     # A token-dependent slice or any host transfer would break trace identity.
-    for forbidden in ("ttnn.slice(", "ttnn.all_gather(", "ttnn.to_torch(", "ttnn.from_torch(", "active_vocab_shard"):
+    for forbidden in (
+        "ttnn.slice(",
+        "ttnn.all_gather(",
+        "_tp.all_gather(",
+        "ttnn.to_torch(",
+        "ttnn.from_torch(",
+        "active_vocab_shard",
+    ):
         assert forbidden not in helper
 
 
@@ -171,7 +178,7 @@ def test_prepared_inputs_and_forward_decode_route_the_device_token() -> None:
     assert "ttnn.repeat_interleave(" in embed
     assert "dim=1" in embed and "dim=2" not in embed
     assert "dim=1" in host_embed and "dim=2" not in host_embed
-    assert "RESIDUAL_LOCAL_SHAPE != (1, 4, 1, 640)" in inspect.getsource(model_module)
+    assert "RESIDUAL_LOCAL_SHAPE != (1, 4, 1, local_hidden)" in inspect.getsource(model_module)
 
 
 # --- Fail-closed contracts ------------------------------------------------------

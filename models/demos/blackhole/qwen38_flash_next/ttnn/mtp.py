@@ -28,6 +28,7 @@ from models.demos.blackhole.qwen38_flash_next.checkpoint import (
     Qwen38Checkpoint,
 )
 from models.demos.blackhole.qwen38_flash_next.config import CONFIG_SHA256, Qwen38Placement
+from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import require_tp4
 from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import (
     CHUNK_ROW_COUNTS,
     MESH_SHAPE,
@@ -318,6 +319,7 @@ class Qwen38TTNNMTPInputWeights:
         ttnn_runtime_sha256: str,
         projection_dtype=None,
     ) -> "Qwen38TTNNMTPInputWeights":
+        require_tp4("MTP drafting")
         mesh_contract.validate_mesh(mesh_device)
         if projection_dtype is None:
             projection_dtype = ttnn.bfloat16  # the production path

@@ -1,12 +1,17 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
-"""Fail-closed construction for the exact four-P150 Qwen3.8 target.
+"""Fail-closed construction for the exact Qwen3.8 target on the ``1 x TP`` mesh (TP4: four P150s; TP2 / TP1: the
+hybrid one- and two-card meshes).
 
-The caller supplies the pinned checkpoint and provenance digests, an already-leased ``1x4`` Blackhole mesh and its
+The caller supplies the pinned checkpoint and provenance digests, an already-leased ``1 x TP`` Blackhole mesh and its
 collective topology, stages each routed-expert layer with :meth:`Qwen38TTNNBuilder.stage_bf4_layer`, then calls
 :meth:`Qwen38TTNNBuilder.build_target` once all 48 backbone artifacts are hash-valid. The builder never opens devices,
 takes locks or picks IDs; construction queries the live mesh, so it must run inside the device lease.
+
+At TP1 / TP2 the routed experts come from an ``expert_backend`` (the per-layer residency integration: resident,
+streamed or CPU-routed layers); without one the builder builds every dense component and refuses only what needs the
+routed experts.
 """
 
 from __future__ import annotations
@@ -16,7 +21,7 @@ import inspect
 import json
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Literal, Sequence
+from typing import Any, Callable, Literal, Sequence
 
 import ttnn
 from models.demos.blackhole.qwen38_flash_next.checkpoint import (
@@ -27,6 +32,7 @@ from models.demos.blackhole.qwen38_flash_next.checkpoint import (
 from models.demos.blackhole.qwen38_flash_next.config import CONFIG_SHA256, LAYER_PATTERN, Qwen38Placement
 from models.demos.blackhole.qwen38_flash_next.tt.ple import Qwen38HostPLEEmbedding
 from models.demos.blackhole.qwen38_flash_next.ttnn.bf4 import (
+    BLACKHOLE_RING_SIZES,
     BF4CacheIdentity,
     BF4CleanupError,
     BF4LayerRecord,
@@ -34,13 +40,16 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.bf4 import (
     Qwen38BF4ResidentSet,
     Qwen38BF4Streamer,
     bf4_converter_source_identity,
+    dram_bank_ring_order,
     qualify_live_bf4_ring,
 )
 from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import (
     MESH_SHAPE,
     SLAB_ROWS_RULE,
+    TP_SIZE,
     Qwen38MeshContract,
     is_slab_rows,
+    require_tp4,
 )
 from models.demos.blackhole.qwen38_flash_next.ttnn.decode_matmul import (  # noqa: E402  (the placement source, READY)
     DEFAULT_WORKERS_PER_DRAM_BANK,
@@ -96,14 +105,13 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.qsa import (
 from models.demos.blackhole.qwen38_flash_next.ttnn.vision_residency import VISION_ROW_BUCKETS, Qwen38VisionResidency
 from models.ttt_compat.tt.ccl import TT_CCL
 
-TP_SIZE = 4
 BACKBONE_LAYERS = 48
 MTP_LAYERS = 1
 PLE_LAYER = 1
 HIDDEN_SIZE = 2560
 VOCAB_SIZE = 248_320
 ROUTED_EXPERTS = 512
-EXPERTS_PER_DEVICE = 128
+EXPERTS_PER_DEVICE = ROUTED_EXPERTS // TP_SIZE
 TOP_K = 10
 BUILDER_FORMAT_VERSION = 1
 # The resident build allocates one of RESIDENT_QSA_CACHE_CAPACITIES (32,768 by default). The state grows by 1,088 bytes
@@ -119,6 +127,13 @@ RESIDENT_DEFAULT_RESERVE_BYTES_PER_DEVICE = 5 << 30
 # and a little slack are the headroom the chat session keeps.
 RESIDENT_CONTEXT_HEADROOM = 64
 QSA_LAYERS = BACKBONE_LAYERS // 4
+# QSA KV heads each device stores (Qwen38Placement.qsa_kv_head_ranges): one at TP4 (each head on a device pair) and
+# TP2, both at TP1.
+QSA_KV_HEADS_PER_DEVICE = {4: 1, 2: 1, 1: 2}[TP_SIZE]
+# A routed-expert backend: ``backend(builder) -> (bf4_cache, expert_streamer)``, called once at the end of
+# construction. ``expert_streamer`` serves ``layer(index, namespace=...)`` (decoder_layer's contract); ``bf4_cache`` may
+# be None when the backend keeps no BF4 cache of the builder's kind. TP4 builds the BF4 cache itself when none is given.
+ExpertBackend = Callable[["Qwen38TTNNBuilder"], tuple[Any, Any]]
 
 AttentionKind = Literal["gdn", "qsa"]
 Namespace = Literal["backbone", "mtp"]
@@ -168,9 +183,10 @@ class Qwen38ResidentContext:
 
     @property
     def packed_kv_cache_bytes(self) -> int:
-        """One QSA layer's BF16 ``[1,1,allocated_context,2*HEAD_DIM]`` packed cache per device."""
+        """One QSA layer's BF16 ``[1,1,allocated_context,2*HEAD_DIM]`` packed cache per device and KV head it stores
+        (``QSA_KV_HEADS_PER_DEVICE``: two at TP1)."""
 
-        return self.allocated_context * 2 * HEAD_DIM * 2
+        return self.allocated_context * 2 * HEAD_DIM * 2 * QSA_KV_HEADS_PER_DEVICE
 
     @property
     def compressed_index_cache_bytes(self) -> int:
@@ -421,7 +437,7 @@ class Qwen38LiveBuildIdentity:
 
     provenance: Qwen38BuildProvenance
     mesh_shape: tuple[int, int]
-    physical_ids: tuple[int, int, int, int]
+    physical_ids: tuple[int, ...]
     collective_topology: str
     dram_bank_ring_order: tuple[int, ...]
     ring_size: int
@@ -443,7 +459,9 @@ class Qwen38LiveBuildIdentity:
                 for device_id in self.physical_ids
             )
         ):
-            raise ValueError(f"live builder identity requires four distinct physical IDs, got {self.physical_ids}")
+            raise ValueError(
+                f"live builder identity requires {TP_SIZE} distinct physical IDs, got {self.physical_ids}"
+            )
         if self.ring_size not in (7, 8):
             raise ValueError(f"live Blackhole DRAM ring must contain seven or eight workers, got {self.ring_size}")
         if any(isinstance(bank, bool) or not isinstance(bank, int) for bank in self.dram_bank_ring_order) or sorted(
@@ -564,15 +582,14 @@ def validate_builder_static_contract() -> None:
             raise RuntimeError(f"builder layer {spec.layer_index} object graph drifted: {actual} != {expected}")
     if graph.model_io != "vocab-row-sharded-untied" or graph.final_mixer_namespace != "backbone":
         raise RuntimeError("builder model-I/O or terminal-mixer graph drifted")
-    if (TP_SIZE, HIDDEN_SIZE, VOCAB_SIZE, ROUTED_EXPERTS, EXPERTS_PER_DEVICE, TOP_K) != (
-        4,
+    if TP_SIZE not in (1, 2, 4) or (HIDDEN_SIZE, VOCAB_SIZE, ROUTED_EXPERTS, EXPERTS_PER_DEVICE, TOP_K) != (
         2560,
         248_320,
         512,
-        128,
+        512 // TP_SIZE,
         10,
     ):
-        raise RuntimeError("builder TP4/model/MoE geometry drifted from the pinned target")
+        raise RuntimeError(f"builder TP{TP_SIZE}/model/MoE geometry drifted from the pinned target")
 
 
 def validate_builder_constructor_contract() -> None:
@@ -714,10 +731,37 @@ def validate_checkpoint_and_placement(checkpoint: Qwen38Checkpoint, placement: Q
             raise ValueError(f"pinned builder requires config {name}={expected!r}, got {actual!r}")
     if tuple(placement.mesh_shape) != MESH_SHAPE:
         raise ValueError(f"numerical placement must be {MESH_SHAPE}, got {placement.mesh_shape}")
-    expected_expert_ranges = tuple((index * EXPERTS_PER_DEVICE, (index + 1) * EXPERTS_PER_DEVICE) for index in range(4))
+    expected_expert_ranges = tuple(
+        (index * EXPERTS_PER_DEVICE, (index + 1) * EXPERTS_PER_DEVICE) for index in range(TP_SIZE)
+    )
     if tuple(placement.expert_ranges) != expected_expert_ranges:
-        raise ValueError(f"routed experts must be sharded as 128/card, got {tuple(placement.expert_ranges)}")
+        raise ValueError(
+            f"routed experts must be sharded as {EXPERTS_PER_DEVICE}/card, got {tuple(placement.expert_ranges)}"
+        )
     validate_terminal_architecture(checkpoint)
+
+
+def live_dram_ring_order(mesh_device) -> tuple[int, ...]:
+    """The DRAM bank ring order every device of the mesh shares (the live identity's ``dram_bank_ring_order``).
+
+    TP4 keeps the BF4 cache qualification (``bf4.qualify_live_bf4_ring``, which also binds the BF4 cache identity);
+    TP1 / TP2 read the same per-device bank -> worker assignment over their one or two devices."""
+
+    if TP_SIZE == 4:
+        return qualify_live_bf4_ring(mesh_device)
+    orders = {}
+    for column in range(TP_SIZE):
+        coordinate = ttnn.MeshCoordinate(0, column)
+        assignment = mesh_device.get_optimal_dram_bank_to_logical_worker_assignment(
+            ttnn.NOC.RISCV_0_default, coordinate
+        )
+        signature = tuple((int(assignment[bank].x), int(assignment[bank].y)) for bank in sorted(assignment))
+        if len(signature) not in BLACKHOLE_RING_SIZES or len(set(signature)) != len(signature):
+            raise RuntimeError(f"mesh coordinate (0, {column}) has unsupported DRAM worker order {signature}")
+        orders[column] = dram_bank_ring_order(signature)
+    if len(set(orders.values())) != 1:
+        raise RuntimeError(f"mixed Blackhole DRAM ring orders across the mesh: {orders}")
+    return orders[0]
 
 
 class Qwen38TTNNBuilder:
@@ -747,6 +791,7 @@ class Qwen38TTNNBuilder:
         qsa_cache_capacity: int = MAX_CONTEXT,
         decode_dram_workers_per_bank: int | None = None,
         dense_weight_plan: DenseWeightPlan | None = None,
+        expert_backend: ExpertBackend | None = None,
     ) -> None:
         # The decode linears' DRAM readers per bank (decode_matmul): the serving default unless the caller names the
         # count; the GDN weights, the QSA and the LM head (backbone and MTP) run it.
@@ -786,8 +831,8 @@ class Qwen38TTNNBuilder:
         topology_identity = _topology_identity(collective_topology)
         mesh_contract.validate_mesh(mesh_device)
         if mesh_device.arch() != ttnn.Arch.BLACKHOLE:
-            raise ValueError("Qwen3.8 four-P150 construction requires a Blackhole mesh")
-        ring_order = qualify_live_bf4_ring(mesh_device)
+            raise ValueError("Qwen3.8 construction requires a Blackhole mesh")
+        ring_order = live_dram_ring_order(mesh_device)
         # Two readers per bank need one validated bank -> worker placement on every device (decode_matmul).
         decode_dram_workers_per_bank, decode_dram_workers_fallback = qualify_decode_dram_workers(
             mesh_device, decode_dram_workers_per_bank
@@ -825,18 +870,20 @@ class Qwen38TTNNBuilder:
         component_cache_root = cache_roots.component_weights / live_identity.key
         routed_cache_root = cache_roots.routed_bf4
         io_cache_root = cache_roots.model_io / live_identity.key
-        bf4_identity = BF4CacheIdentity(
-            checkpoint_revision=provenance.checkpoint_revision,
-            checkpoint_config_sha256=provenance.checkpoint_config_sha256,
-            checkpoint_file_manifest_sha256=provenance.checkpoint_file_manifest_sha256,
-            checkpoint_hash_manifest_sha256=provenance.checkpoint_hash_manifest_sha256,
-            converter_sources=bf4_converter_source_identity(),
-            mesh_shape=tuple(mesh_contract.mesh_shape),
-            physical_ids=mesh_contract.physical_ids,
-            ring_size=len(ring_order),
-            dram_bank_ring_order=ring_order,
-        )
-        bf4_cache = Qwen38BF4Cache(routed_cache_root, bf4_identity, mesh_contract)
+        bf4_cache = None
+        if expert_backend is None and TP_SIZE == 4:
+            bf4_identity = BF4CacheIdentity(
+                checkpoint_revision=provenance.checkpoint_revision,
+                checkpoint_config_sha256=provenance.checkpoint_config_sha256,
+                checkpoint_file_manifest_sha256=provenance.checkpoint_file_manifest_sha256,
+                checkpoint_hash_manifest_sha256=provenance.checkpoint_hash_manifest_sha256,
+                converter_sources=bf4_converter_source_identity(),
+                mesh_shape=tuple(mesh_contract.mesh_shape),
+                physical_ids=mesh_contract.physical_ids,
+                ring_size=len(ring_order),
+                dram_bank_ring_order=ring_order,
+            )
+            bf4_cache = Qwen38BF4Cache(routed_cache_root, bf4_identity, mesh_contract)
         io_identity = Qwen38IOCacheIdentity(
             checkpoint_revision=provenance.checkpoint_revision,
             checkpoint_config_sha256=provenance.checkpoint_config_sha256,
@@ -870,7 +917,11 @@ class Qwen38TTNNBuilder:
         self.component_cache_root = component_cache_root
         self.bf4_cache = bf4_cache
         self.io_cache = Qwen38IOCache(io_cache_root, io_identity, mesh_contract)
-        if expert_residency == "resident":
+        # The routed-expert owner: TP4's BF4 cache (resident or streamed) by default; at TP1 / TP2 the expert_backend's
+        # (attached below, last), or none: every dense component still builds, the routed experts refuse.
+        if bf4_cache is None:
+            self.expert_streamer = None
+        elif expert_residency == "resident":
             self.expert_streamer = Qwen38BF4ResidentSet(bf4_cache, mesh_device)
         else:
             self.expert_streamer = Qwen38BF4Streamer(bf4_cache, mesh_device)
@@ -883,6 +934,20 @@ class Qwen38TTNNBuilder:
         self._built_mtp = False
         self._resident_build_failed = False
         self._resident_build_failure: tuple[str, BaseException, bool, bool, str] | None = None
+        self.expert_backend = expert_backend
+        if expert_backend is not None:
+            self.bf4_cache, self.expert_streamer = expert_backend(self)
+            if self.expert_streamer is None or not callable(getattr(self.expert_streamer, "layer", None)):
+                raise TypeError("expert_backend must return (bf4_cache, expert_streamer) with a layer() context")
+
+    def _require_routed_experts(self, operation: str) -> None:
+        """Refuse ``operation`` when no routed-expert owner is attached (TP1 / TP2 without an expert_backend)."""
+
+        if self.expert_streamer is None:
+            raise RuntimeError(
+                f"{operation} needs the routed experts: at TP{TP_SIZE} pass Qwen38TTNNBuilder(expert_backend=...) "
+                "(the per-layer residency backend); the dense components build without one"
+            )
 
     def _resident_graph_is_published(self) -> bool:
         return self._target_components_published or self._built_target or self._built_mtp
@@ -897,6 +962,7 @@ class Qwen38TTNNBuilder:
         """Give this process the vision tower: its weights read from the host now, the residency decided and made in
         the chain's warm hook (``vision_residency.vision_warm_hook``). Called at most once per builder."""
 
+        require_tp4("vision")
         self._assert_resident_builder_usable()
         if self.vision_residency is not None:
             raise RuntimeError("the vision tower is already enabled on this builder")
@@ -980,6 +1046,9 @@ class Qwen38TTNNBuilder:
     ) -> BF4LayerRecord:
         """Convert/cache one layer and release both returned BF4_B tensors."""
 
+        self._require_routed_experts("BF4 layer staging")
+        if self.bf4_cache is None:
+            raise RuntimeError("this builder's expert backend keeps no builder BF4 cache to stage into")
         self._validate_layer_request(namespace, layer_index)
         tensors: tuple[Any, Any] | None = None
         try:
@@ -1024,6 +1093,9 @@ class Qwen38TTNNBuilder:
         indices = tuple(layer_indices)
         if not indices or len(set(indices)) != len(indices):
             raise ValueError("BF4 requirement needs a nonempty sequence of unique layer indices")
+        self._require_routed_experts(f"{namespace} layers {indices}")
+        if self.bf4_cache is None:
+            return ()  # the expert backend proves its own layers
         records: list[BF4LayerRecord] = []
         missing: list[int] = []
         for layer_index in indices:
@@ -1374,6 +1446,7 @@ class Qwen38TTNNBuilder:
     def build_mtp_components(self) -> Qwen38TTNNMTPComponents:
         """Build MTP components and close the shared resident owner on failure."""
 
+        require_tp4("MTP drafting")
         self._assert_resident_builder_usable()
         # Pure one-shot/precondition failures must not retire or mutate a live
         # previously published graph.

@@ -1,13 +1,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
-"""Exact TP4 token embedding and vocabulary-parallel LM head.
+"""Exact TP token embedding and vocabulary-parallel LM head (TP4; TP2 and TP1 by the same chain).
 
 The untied ``[248320, 2560]`` input and output tables are sharded by contiguous vocabulary rows over mesh axis 1.
-Each embedding shard holds ``62080`` rows plus one zero sentinel row on either side, so a non-owning coordinate's
-lookup is exactly zero; the four partials are owner-selected or summed into hidden-sharded ``[1, 1, S, 640]``. The LM
-head computes only its local vocabulary columns; greedy decode reads back one ``(value, index)`` candidate per shard
-(lowest global index on ties) and never gathers the logits. There is no standalone final RMSNorm: the terminal
+Each embedding shard holds ``248320 / TP`` rows (62080 at TP4) plus one zero sentinel row on either side, so a
+non-owning coordinate's lookup is exactly zero; the TP partials are owner-selected or summed into hidden-sharded
+``[1, 1, S, 2560 / TP]``. At TP1 the one shard owns every token and no collective runs. The LM head computes only its
+local vocabulary columns; greedy decode reads back one ``(value, index)`` candidate per shard (lowest global index on
+ties) and never gathers the logits. There is no standalone final RMSNorm: the terminal
 normalization lives in the final GR mixer (:func:`validate_terminal_architecture`).
 """
 
@@ -40,7 +41,11 @@ from models.demos.blackhole.qwen38_flash_next.config import CONFIG_SHA256, Qwen3
 from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import (
     CHUNK_ROWS,
     MESH_SHAPE,
+    TP_AXIS,
+    TP_COLLECTIVES,
+    TP_SIZE,
     Qwen38MeshContract,
+    TPCollectives,
     TensorPlacement,
     chunk_row_tiles,
     replicate_tensor_2d_mesh_mapper,
@@ -56,8 +61,8 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.decode_matmul import (
 )
 from models.ttt_compat.tt.ccl import tt_all_reduce
 
-TP_AXIS = 1
-TP_SIZE = 4
+# The TP-axis collectives through this module's ttnn (TP1: identities; see contracts.TPCollectives).
+_tp = TPCollectives(globals())
 HIDDEN_SIZE = 2560
 LOCAL_HIDDEN_SIZE = HIDDEN_SIZE // TP_SIZE
 VOCAB_SIZE = 248_320
@@ -96,8 +101,9 @@ IO_CACHE_LOCK_TIMEOUT_SECONDS = 60.0
 
 # LM-head column chunks: each stays under the wide-N L1 limits and spans a multiple of four tiles per DRAM bank, so the
 # two-tile K blocks page at the 16 KB NOC burst (must match dram_sharded_matmul_configs over 40 storage cores).
-# 5 * 8192 + 3 * 7040 = 62080 pads the fewest tiles of any such split.
-LM_HEAD_CHUNK_COLUMNS = (8192,) * 5 + (7040,) * 3
+# 5 * 8192 + 3 * 7040 = 62080 pads the fewest tiles of any such split. A TP2 / TP1 shard is two / four TP4 shards wide
+# and repeats that plan (16 / 32 chunks), so every chunk keeps the qualified TP4 program.
+LM_HEAD_CHUNK_COLUMNS = ((8192,) * 5 + (7040,) * 3) * (4 // TP_SIZE)
 TILE_SIZE = 32
 
 # A "token row" is a replicated FP32 TILE [1,1,1,32] holding one global token id
@@ -209,20 +215,16 @@ def _all_reduce_owner_select_hidden(
         raise RuntimeError("device-token owner select requires Linear topology")
     mesh_contract.validate_tensor(local_partial, placement=TensorPlacement.LOCAL_PARTIAL)
     mesh_contract.validate_tensor(replicated_reference, placement=TensorPlacement.REPLICATED)
-    reduced = ttnn.all_reduce(
-        local_partial,
-        cluster_axis=TP_AXIS,
-        memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        topology=collective_topology,
+    # TP1: the one shard's lookup is the embedding (both steps are the identity, the partial passes through).
+    reduced = _tp.all_reduce(
+        local_partial, memory_config=ttnn.DRAM_MEMORY_CONFIG, topology=collective_topology, consume=True
     )
-    _deallocate(local_partial)
     mesh_contract.validate_tensor(reduced, placement=TensorPlacement.REPLICATED)
     if _shape(reduced) != (1, 1, rows, HIDDEN_SIZE):
         raise RuntimeError(
             f"device-token owner all-reduce must return [1,1,{rows},{HIDDEN_SIZE}], got {_metadata(reduced)}"
         )
-    hidden = ttnn.mesh_partition(reduced, dim=3, cluster_axis=TP_AXIS, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-    _deallocate(reduced)
+    hidden = _tp.mesh_partition(reduced, dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG, consume=True)
     if (
         _shape(hidden) != (1, 1, rows, LOCAL_HIDDEN_SIZE)
         or hidden.dtype != ttnn.bfloat16
@@ -288,6 +290,16 @@ def _all_gather_owner_select_hidden_fallback(
         raise RuntimeError(
             f"S=1 embedding owner coordinate must be logical {expected_coordinate}, got {active_vocab_coordinate!r}"
         )
+    if not TP_COLLECTIVES:
+        # TP1: the one shard owns the token; its lookup (the partial, consumed) is the hidden-sharded result.
+        mesh_contract.validate_tensor(local_partial, placement=TensorPlacement.LOCAL_PARTIAL)
+        mesh_contract.mark_collective_shard(
+            local_partial,
+            replicated_reference=replicated_reference,
+            shard_dim=3,
+            expected_local_shape=(1, 1, 1, LOCAL_HIDDEN_SIZE),
+        )
+        return local_partial
     available_links = tt_ccl.get_num_links(cluster_axis=TP_AXIS)
     if type(available_links) is not int or available_links < 1:
         raise RuntimeError("embedding all-gather fallback requires at least one verified axis-1 link")
@@ -434,9 +446,9 @@ def _all_gather_owner_select_hidden_fallback(
 
 
 def _localize_token_ids_on_host(input_ids: torch.Tensor) -> torch.Tensor:
-    """Return exact sentinel indices for all four vocabulary shards from range-checked CPU token IDs.
+    """Return exact sentinel indices for all TP vocabulary shards from range-checked CPU token IDs.
 
-    Axis 1 is the TP4 vocabulary axis, so ``ShardTensor2dMesh`` gives every coordinate one local ``[1, 1, sequence]``
+    Axis 1 is the TP vocabulary axis, so ``ShardTensor2dMesh`` gives every coordinate one local ``[1, 1, sequence]``
     UINT32 index tensor.
     """
 
@@ -457,7 +469,7 @@ def _localize_token_ids_on_host(input_ids: torch.Tensor) -> torch.Tensor:
     localized = torch.clamp(global_ids - starts_minus_one, min=0, max=LOCAL_VOCAB_SIZE + 1)
     real_rows = (localized > 0) & (localized < LOCAL_VOCAB_SIZE + 1)
     if not bool(torch.all(real_rows.sum(dim=1) == 1)):
-        raise AssertionError("each range-checked token must select exactly one TP4 vocabulary shard")
+        raise AssertionError(f"each range-checked token must select exactly one TP{TP_SIZE} vocabulary shard")
     return localized.to(torch.uint32).contiguous()
 
 
@@ -650,7 +662,7 @@ def resolve_greedy_lanes_on_device(
     dram = ttnn.DRAM_MEMORY_CONFIG
     quad = (1, 1, rows, TP_SIZE)
 
-    gathered_values = ttnn.all_gather(candidates.local_values, dim=3, cluster_axis=TP_AXIS, memory_config=dram)
+    gathered_values = _tp.all_gather(candidates.local_values, dim=3, memory_config=dram)
     mesh_contract.validate_tensor(gathered_values, placement=TensorPlacement.REPLICATED)
     if _shape(gathered_values) != quad:
         raise RuntimeError(f"lane greedy value gather returned {_shape(gathered_values)}, expected {list(quad)}")
@@ -669,7 +681,7 @@ def resolve_greedy_lanes_on_device(
         raise RuntimeError(f"lane greedy owner argmax must be UINT32 [1,1,{rows},1], got {_metadata(owner)}")
 
     index_column = ttnn.reshape(candidates.local_indices, (1, 1, rows, 1))
-    gathered_indices = ttnn.all_gather(index_column, dim=3, cluster_axis=TP_AXIS, memory_config=dram)
+    gathered_indices = _tp.all_gather(index_column, dim=3, memory_config=dram)
     mesh_contract.validate_tensor(gathered_indices, placement=TensorPlacement.REPLICATED)
     if _shape(gathered_indices) != quad:
         raise RuntimeError(f"lane greedy index gather returned {_shape(gathered_indices)}, expected {list(quad)}")
@@ -733,7 +745,7 @@ def _validate_exact_config(checkpoint: Qwen38Checkpoint, placement: Qwen38Placem
     if tuple(placement.mesh_shape) != MESH_SHAPE or tuple(placement.vocab_ranges) != tuple(
         (device * LOCAL_VOCAB_SIZE, (device + 1) * LOCAL_VOCAB_SIZE) for device in range(TP_SIZE)
     ):
-        raise ValueError("placement does not define the exact contiguous TP4 vocabulary ranges")
+        raise ValueError(f"placement does not define the exact contiguous TP{TP_SIZE} vocabulary ranges")
 
 
 def validate_terminal_architecture(checkpoint: Qwen38Checkpoint) -> None:
@@ -767,7 +779,7 @@ class Qwen38IOCacheIdentity:
     tt_metal_revision: str
     ttnn_runtime_sha256: str
     mesh_shape: tuple[int, int]
-    physical_ids: tuple[int, int, int, int]
+    physical_ids: tuple[int, ...]
     dtype: str = "BFLOAT16"
     format_version: int = IO_CACHE_FORMAT_VERSION
 
@@ -793,7 +805,7 @@ class Qwen38IOCacheIdentity:
             or len(set(self.physical_ids)) != TP_SIZE
             or any(not isinstance(device_id, int) or device_id < 0 for device_id in self.physical_ids)
         ):
-            raise ValueError(f"model I/O cache requires four distinct physical IDs, got {self.physical_ids}")
+            raise ValueError(f"model I/O cache requires {TP_SIZE} distinct physical IDs, got {self.physical_ids}")
         if self.dtype != "BFLOAT16" or self.format_version != IO_CACHE_FORMAT_VERSION:
             raise ValueError("model I/O cache dtype or format version is unsupported")
 
@@ -1607,6 +1619,8 @@ class Qwen38TTNNTokenEmbedding:
                 _retain_async_failure_owners=self._retain_async_failure_owners,
             )
             resident_async_result = synchronization_policy is Qwen38TTNNEmbeddingSyncPolicy.RESIDENT_ASYNC
+        elif not TP_COLLECTIVES:
+            hidden_shard = embedded  # TP1: the one shard owns every token, its lookup is the embedding
         else:
             # Multi-token embedding uses the whole-line collective; tt_all_reduce consumes its input tensor, including
             # any metadata view's backing allocation. It names the line's link count (axis 0's is one on (1,4)).
@@ -1768,12 +1782,7 @@ class Qwen38TTNNLMHead:
             shard_dim=3,
         )
         rows = shape[2]
-        full_hidden = ttnn.all_gather(
-            hidden_shard,
-            dim=3,
-            cluster_axis=TP_AXIS,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        )
+        full_hidden = _tp.all_gather(hidden_shard, dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         self.mesh_contract.validate_tensor(full_hidden, placement=TensorPlacement.REPLICATED)
         if _shape(full_hidden) != (1, 1, rows, HIDDEN_SIZE):
             raise RuntimeError(f"LM-head hidden gather has shape {_shape(full_hidden)}, expected [1,1,{rows},2560]")
@@ -1814,7 +1823,7 @@ class Qwen38TTNNLMHead:
             or logits.vocab_ranges != self.weights.vocab_ranges
             or _shape(logits.tensor) != (1, 1, rows, LOCAL_VOCAB_SIZE)
         ):
-            raise ValueError("sharded-logit shape or vocabulary ownership differs from the exact TP4 contract")
+            raise ValueError(f"sharded-logit shape or vocabulary ownership differs from the exact TP{TP_SIZE} contract")
         self.mesh_contract.validate_tensor(
             logits.tensor,
             placement=TensorPlacement.VOCAB_SHARDED,
@@ -1826,12 +1835,7 @@ class Qwen38TTNNLMHead:
         """Correctness-only full gather; ordinary greedy decode does not call it."""
 
         rows = self._validate_logits(logits)
-        gathered = ttnn.all_gather(
-            logits.tensor,
-            dim=3,
-            cluster_axis=TP_AXIS,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        )
+        gathered = _tp.all_gather(logits.tensor, dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         self.mesh_contract.validate_tensor(gathered, placement=TensorPlacement.REPLICATED)
         if _shape(gathered) != (1, 1, rows, VOCAB_SIZE):
             raise RuntimeError("full-logit correctness gather did not reconstruct the exact vocabulary")
@@ -1946,9 +1950,7 @@ class Qwen38TTNNLMHead:
 
         # Gather the four local maxima, widen to FP32 and lower owner d's by d * GREEDY_TIE_BREAK_EPS, so the ROW_MAJOR
         # argmax over the exact width-four row picks the lowest owner on ties.
-        gathered_values = ttnn.all_gather(
-            candidates.local_values, dim=3, cluster_axis=TP_AXIS, memory_config=ttnn.DRAM_MEMORY_CONFIG
-        )
+        gathered_values = _tp.all_gather(candidates.local_values, dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         self.mesh_contract.validate_tensor(gathered_values, placement=TensorPlacement.REPLICATED)
         if _shape(gathered_values) != (1, 1, 1, TP_SIZE):
             raise RuntimeError(f"greedy value gather returned {_shape(gathered_values)}, expected [1,1,1,{TP_SIZE}]")
@@ -1973,9 +1975,7 @@ class Qwen38TTNNLMHead:
 
         # Gather the four local indices and rebase each to its global vocabulary id.
         index_scalar = ttnn.reshape(candidates.local_indices, (1, 1, 1, 1))
-        gathered_indices = ttnn.all_gather(
-            index_scalar, dim=3, cluster_axis=TP_AXIS, memory_config=ttnn.DRAM_MEMORY_CONFIG
-        )
+        gathered_indices = _tp.all_gather(index_scalar, dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         self.mesh_contract.validate_tensor(gathered_indices, placement=TensorPlacement.REPLICATED)
         if _shape(gathered_indices) != (1, 1, 1, TP_SIZE):
             raise RuntimeError(f"greedy index gather returned {_shape(gathered_indices)}, expected [1,1,1,{TP_SIZE}]")
@@ -2039,7 +2039,10 @@ class Qwen38TTNNLMHead:
         require(target, row_shape, ttnn.float32, ttnn.ROW_MAJOR_LAYOUT, "sampling candidates readback")
         local_values, local_ids = ttnn.topk(logits.tensor, k, dim=-1, largest=True, sorted=True)
         require(local_values, (1, 1, rows, k), ttnn.bfloat16, ttnn.TILE_LAYOUT, "sampling top-k values")
-        require(local_ids, (1, 1, rows, k), ttnn.uint16, ttnn.TILE_LAYOUT, "sampling top-k ids")
+        # topk's index dtype follows the width: UINT16 up to 65535 columns (the TP4 shard, 62080), UINT32 beyond (the
+        # TP2 / TP1 shards); either widens exactly to FP32 (every id < 2**24).
+        index_dtype = ttnn.uint16 if LOCAL_VOCAB_SIZE <= 0xFFFF else ttnn.uint32
+        require(local_ids, (1, 1, rows, k), index_dtype, ttnn.TILE_LAYOUT, "sampling top-k ids")
         values = ttnn.typecast(local_values, ttnn.float32, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         _deallocate(local_values)
         ids_fp32 = ttnn.typecast(local_ids, ttnn.float32, memory_config=ttnn.DRAM_MEMORY_CONFIG)
@@ -2052,8 +2055,7 @@ class Qwen38TTNNLMHead:
         pack = ttnn.to_layout(packed, ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         _deallocate(packed)
         require(pack, (1, 1, rows, 2 * k), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT, "sampling shard pack")
-        row = ttnn.all_gather(pack, dim=3, cluster_axis=TP_AXIS, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-        _deallocate(pack)
+        row = _tp.all_gather(pack, dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG, consume=True)
         require(row, row_shape, ttnn.float32, ttnn.ROW_MAJOR_LAYOUT, "sampling candidate row")
         self.mesh_contract.validate_tensor(row, placement=TensorPlacement.REPLICATED)
         ttnn.copy(row, target)
@@ -2078,7 +2080,7 @@ class Qwen38TTNNLMHead:
         dram = ttnn.DRAM_MEMORY_CONFIG
         rows = candidates.rows
 
-        gathered_values = ttnn.all_gather(candidates.local_values, dim=3, cluster_axis=TP_AXIS, memory_config=dram)
+        gathered_values = _tp.all_gather(candidates.local_values, dim=3, memory_config=dram)
         self.mesh_contract.validate_tensor(gathered_values, placement=TensorPlacement.REPLICATED)
         if _shape(gathered_values) != (1, 1, rows, TP_SIZE):
             raise RuntimeError(
@@ -2104,7 +2106,7 @@ class Qwen38TTNNLMHead:
             raise RuntimeError(f"greedy owner argmax must be UINT32 [1,1,{rows},1], got {_metadata(owner)}")
 
         index_column = ttnn.reshape(candidates.local_indices, (1, 1, rows, 1))
-        gathered_indices = ttnn.all_gather(index_column, dim=3, cluster_axis=TP_AXIS, memory_config=dram)
+        gathered_indices = _tp.all_gather(index_column, dim=3, memory_config=dram)
         self.mesh_contract.validate_tensor(gathered_indices, placement=TensorPlacement.REPLICATED)
         if _shape(gathered_indices) != (1, 1, rows, TP_SIZE):
             raise RuntimeError(

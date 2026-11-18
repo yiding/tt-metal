@@ -13,6 +13,7 @@ import torch
 import torch.nn.functional as F
 
 from models.demos.blackhole.qwen38_flash_next.checkpoint import Qwen38Checkpoint
+from models.demos.blackhole.qwen38_flash_next.config import tp_size_from_env
 from models.demos.blackhole.qwen38_flash_next.reference import (
     NGramHashSpec,
     build_ngram_hash_spec,
@@ -21,7 +22,8 @@ from models.demos.blackhole.qwen38_flash_next.reference import (
     zero_centered_rms_norm,
 )
 
-TP_SIZE = 4
+# The process TP width (QWEN38_TP; the host table never touches the device, only the result split depends on it).
+TP_SIZE = tp_size_from_env()
 
 
 class Qwen38HostPLEEmbedding:
@@ -102,10 +104,10 @@ class Qwen38HostPLEEmbedding:
         return embeddings, next_context
 
     @staticmethod
-    def shard_result(embeddings: torch.Tensor) -> tuple[torch.Tensor, ...]:
+    def shard_result(embeddings: torch.Tensor, tp_size: int = TP_SIZE) -> tuple[torch.Tensor, ...]:
         if embeddings.shape[-1] != 2560:
             raise ValueError(f"PLE embeddings must have width 2560, got {embeddings.shape[-1]}")
-        return tuple(part.contiguous() for part in embeddings.chunk(TP_SIZE, dim=-1))
+        return tuple(part.contiguous() for part in embeddings.chunk(tp_size, dim=-1))
 
 
 @dataclass(frozen=True)

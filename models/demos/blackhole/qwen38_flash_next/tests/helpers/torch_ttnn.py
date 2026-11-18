@@ -140,7 +140,7 @@ class FakeContract:
     """Shape/topology validation is the modules' own ``_require_shape``; placement checks are no-ops here."""
 
     mesh_shape = (1, TP)
-    physical_ids = (0, 1, 2, 3)
+    physical_ids = tuple(range(TP))
 
     def validate_mesh(self, mesh_device) -> None:
         pass
@@ -357,7 +357,15 @@ def use_aliasing_view(fake_ttnn) -> None:
     fake_ttnn.experimental.view = _view_aliasing
 
 
+def _no_fabric(name: str) -> None:
+    """The 1x1 mesh (TP1) opens without fabric: every collective refuses on device, so the fake refuses it too."""
+
+    if TP == 1:
+        raise RuntimeError(f"{name} on the 1x1 mesh: TP1 runs no collective (contracts.tp_all_gather & co)")
+
+
 def _all_gather(tensor, *, dim, cluster_axis, memory_config=None):
+    _no_fabric("all_gather")
     full = torch.cat(tensor.torch_shards(), dim=dim)
     return FakeTensor([full.clone() for _ in range(TP)], tensor.dtype, tensor.layout)
 
@@ -640,6 +648,7 @@ def _device_sum(t, acc) -> torch.Tensor:
 
 def _all_reduce(acc):
     def op(t, *, cluster_axis, memory_config=None, topology=None):
+        _no_fabric("all_reduce")
         total = _device_sum(t, acc)
         return FakeTensor([total.clone() for _ in range(TP)], t.dtype, t.layout)
 
@@ -648,6 +657,7 @@ def _all_reduce(acc):
 
 def _reduce_scatter(acc):
     def op(t, *, dim, cluster_axis, memory_config=None, topology=None):
+        _no_fabric("reduce_scatter")
         total = _device_sum(t, acc)
         return FakeTensor([piece.clone() for piece in torch.chunk(total, TP, dim=dim)], t.dtype, t.layout, dim)
 
@@ -806,7 +816,10 @@ def _ttnn(**ops) -> SimpleNamespace:
         rsub=_mapped(lambda x, value: (value - x.double()).to(x.dtype)),
         all_gather=_all_gather,
         all_reduce=_all_reduce(torch.float32),
-        mesh_partition=lambda t, *, dim, cluster_axis, memory_config=None: FakeTensor(
+        # one device: ttnn's mesh_partition returns its input (the same buffer), as on the 1x1 mesh
+        mesh_partition=lambda t, *, dim, cluster_axis, memory_config=None: t
+        if TP == 1
+        else FakeTensor(
             [torch.chunk(x, TP, dim=dim)[i].clone() for i, x in enumerate(t.torch_shards())], t.dtype, t.layout, dim
         ),
         experimental=SimpleNamespace(

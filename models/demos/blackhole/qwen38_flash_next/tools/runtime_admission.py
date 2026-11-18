@@ -26,6 +26,16 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.builder import RESIDENT_MAX_Q
 REPO_ROOT = Path(__file__).resolve().parents[5]
 # The head of a tree without git history (a container image).
 DECLARED_HEAD_VARIABLE = "QWEN38_TT_METAL_SHA"
+# A checkout other than this one whose build provides ttnn (a jj workspace of the model sharing one tt-metal build): the
+# runtime identity is that checkout's; this checkout is recorded as the model source.
+TTNN_CHECKOUT_VARIABLE = "QWEN38_TTNN_CHECKOUT"
+
+
+def ttnn_checkout_root() -> Path:
+    """The checkout whose build ttnn must come from: ``QWEN38_TTNN_CHECKOUT`` when set, else this one."""
+
+    named = os.environ.get(TTNN_CHECKOUT_VARIABLE)
+    return REPO_ROOT if not named else Path(named).resolve(strict=True)
 SCHEMA = "qwen38-runtime-identity/v1"
 # Expected values a launcher may pass; the admitted identity must match each one given.
 EXPECTATIONS = (
@@ -112,14 +122,16 @@ def checkout_identity() -> dict[str, Any]:
 
     module = Path(ttnn.__file__).resolve(strict=True)
     extension = Path(ttnn._ttnn.__file__).resolve(strict=True)
-    outside = [str(path) for path in (module, extension) if not path.is_relative_to(REPO_ROOT)]
+    root = ttnn_checkout_root()
+    outside = [str(path) for path in (module, extension) if not path.is_relative_to(root)]
     if outside:
         raise RuntimeAdmissionError(
-            f"ttnn is not this checkout's build: {outside} are outside {REPO_ROOT}; run the launcher of the checkout "
-            "whose python_env imports it, or build this one (build_metal.sh, create_venv.sh)"
+            f"ttnn is not this checkout's build: {outside} are outside {root}; run the launcher of the checkout "
+            f"whose python_env imports it, build this one (build_metal.sh, create_venv.sh), or name the building "
+            f"checkout in {TTNN_CHECKOUT_VARIABLE}"
         )
-    git = git_identity()
-    return {
+    git = git_identity(root)
+    identity = {
         "schema": SCHEMA,
         "source": "checkout",
         **git,
@@ -128,6 +140,10 @@ def checkout_identity() -> dict[str, Any]:
         "extension": str(extension),
         "extension_sha256": sha256_of(extension),
     }
+    if root != REPO_ROOT:
+        identity["source"] = "ttnn-checkout"
+        identity["model_source"] = git_identity(REPO_ROOT)
+    return identity
 
 
 def admit_runtime(args: argparse.Namespace) -> dict[str, Any]:

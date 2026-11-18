@@ -16,6 +16,8 @@ import re
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping
 
+from models.demos.blackhole.qwen38_flash_next.config import tp_size_from_env
+
 ENV = "QWEN38_FUSED"
 OFF_ENV = "QWEN38_FUSED_OFF"
 ALL = "all"
@@ -52,6 +54,21 @@ DEFAULT_ON: frozenset[str] = frozenset(
         "moe_dense",
     }
 )
+
+
+# The tensor-parallel widths each kernel is proven correct at. Every kernel was written for and validated on the TP4
+# (1x4) layout; at TP1 / TP2 a kernel runs only when this table names it there (a device proof at that width against
+# the composed chain or the tt/ oracle), otherwise it is refused by admission and its composed chain serves. Several
+# kernels are silently wrong at another width (gr_read's 1/H scaler, greedy_tail's staging, qsa_index_tail's head 0,
+# the GDN rows buffers), so the default is refusal. An explicit QWEN38_FUSED request for a refused kernel raises.
+TP4_ONLY = frozenset({4})
+TP_ADMITTED: dict[str, frozenset[int]] = {}
+
+
+def tp_admitted(name: str) -> frozenset[int]:
+    """The TP widths ``name`` serves at (TP4 only unless ``TP_ADMITTED`` names more)."""
+
+    return TP_ADMITTED.get(name, TP4_ONLY)
 
 
 @dataclass(frozen=True)
@@ -144,10 +161,22 @@ def default_names() -> frozenset[str]:
     return DEFAULT_ON
 
 
-def enabled_names(environ: Mapping[str, str] = os.environ) -> frozenset[str]:
-    """The kernels that run: ``DEFAULT_ON`` plus ``QWEN38_FUSED``, less ``QWEN38_FUSED_OFF``."""
+def enabled_names(environ: Mapping[str, str] = os.environ, *, tp: int | None = None) -> frozenset[str]:
+    """The kernels that run: ``DEFAULT_ON`` plus ``QWEN38_FUSED``, less ``QWEN38_FUSED_OFF``, less every kernel not
+    admitted at the process's TP width (``tp``: default ``QWEN38_TP``; see ``TP_ADMITTED``)."""
 
-    return (default_names() | _names(environ, ENV)) - _names(environ, OFF_ENV)
+    tp = tp_size_from_env(environ) if tp is None else tp
+    off = _names(environ, OFF_ENV)
+    requested = _names(environ, ENV) - off
+    refused = sorted(name for name in requested if tp not in tp_admitted(name))
+    if refused:
+        raise ValueError(
+            f"{ENV} requests fused kernels {refused}, which are not admitted at TP{tp} (TP_ADMITTED); "
+            "their composed chains serve there"
+        )
+    return frozenset(
+        name for name in (default_names() | requested) - off if tp in tp_admitted(name)
+    )
 
 
 def enabled(name: str, environ: Mapping[str, str] = os.environ) -> bool:

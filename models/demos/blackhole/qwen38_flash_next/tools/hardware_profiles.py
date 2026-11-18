@@ -1,12 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
-"""Hardware profiles: which four Blackhole chips make the model's 1x4 mesh, and how the host wires them.
+"""Hardware profiles: which Blackhole chips make the model's 1 x TP mesh, and how the host wires them.
 
-A profile pins the KMD device nodes, the route derivation (``physical_route``), the derived route to expect and the
-system mesh shape ttnn discovers.  The public table holds the QuietBox, the 4x p150 line and the QuietBox 2
-profiles; a private table (a module named by ``QWEN38_HARDWARE_PROFILE_TABLE`` exposing ``HARDWARE_PROFILES``)
-extends it for other hosts.
+A profile pins the KMD device nodes (four for the TP4 release mesh; two for the hybrid TP2 1x2 line; one for TP1), the
+route derivation (``physical_route``), the derived route to expect and the system mesh shape ttnn discovers.  The
+public table holds the QuietBox, the 4x p150 line, the QuietBox 2 and the two-p150 (400G link) hybrid profiles; a
+private table (a module named by ``QWEN38_HARDWARE_PROFILE_TABLE`` exposing ``HARDWARE_PROFILES``) extends it for
+other hosts.
 """
 from __future__ import annotations
 
@@ -30,24 +31,25 @@ class HardwareProfileError(RuntimeError):
 
 @dataclass(frozen=True)
 class ResidentHardwareProfile:
-    """One four-chip mesh.
+    """One 1 x N mesh (N = ``len(device_nodes)`` = the TP width it serves: 4, 2 or 1).
 
     ``partition`` names the lane on the host (``"qb"``: the whole box; ``"a"``/``"b"`` or ``"0"``/``"1"``: four
-    chips of a larger host).  ``ethernet_graph`` selects the route derivation (``"line"`` or ``"ring"``).  ``route`` /
-    ``route_nodes`` pin the derived order; ``None`` derives it at start and records it.  ``boards``, ``bdfs`` and
-    ``numa_node`` are optional identity checks; ``required_locks`` are exclusive flocks the launcher must hold (fd ->
-    path).  ``lan_serving`` allows a non-loopback bind without ``--allow-lan``.  ``mesh_graph_descriptor`` names the
-    descriptor next to this module the launcher exports as ``TT_MESH_GRAPH_DESC_PATH`` (``None``: auto-discovery).
+    chips of a larger host).  ``ethernet_graph`` selects the route derivation (``"line"``, ``"ring"``, or ``"single"``
+    for one chip).  ``route`` / ``route_nodes`` pin the derived order; ``None`` derives it at start and records it.
+    ``boards``, ``bdfs`` and ``numa_node`` are optional identity checks; ``required_locks`` are exclusive flocks the
+    launcher must hold (fd -> path).  ``lan_serving`` allows a non-loopback bind without ``--allow-lan``.
+    ``mesh_graph_descriptor`` names the descriptor next to this module the launcher exports as
+    ``TT_MESH_GRAPH_DESC_PATH`` (``None``: auto-discovery; the launcher unsets an inherited one).
     """
 
     host: str
     partition: str
     visible_devices: str
-    device_nodes: tuple[int, int, int, int]
+    device_nodes: tuple[int, ...]
     numa_node: int | None
     ethernet_graph: str
-    route: tuple[int, int, int, int] | None
-    route_nodes: tuple[int, int, int, int] | None
+    route: tuple[int, ...] | None
+    route_nodes: tuple[int, ...] | None
     system_mesh_local_shape: tuple[int, int]
     boards: Mapping[int, str] = field(default_factory=dict)
     bdfs: Mapping[int, str] = field(default_factory=dict)
@@ -60,13 +62,25 @@ class ResidentHardwareProfile:
     def lane(self) -> str:
         return f"{self.host} partition-{self.partition.upper()}"
 
-    def with_device_nodes(
-        self, nodes: tuple[int, int, int, int], *, present: Sequence[int] | None = None
-    ) -> "ResidentHardwareProfile":
-        """The same profile on other KMD nodes (four chips of a larger host)."""
+    @property
+    def tp_size(self) -> int:
+        """The TP width this profile's mesh serves: its chip count."""
 
-        if len(nodes) != 4 or len(set(nodes)) != 4 or any(type(node) is not int or node < 0 for node in nodes):
-            raise HardwareProfileError(f"device nodes must be four distinct non-negative ints, got {nodes!r}")
+        return len(self.device_nodes)
+
+    def with_device_nodes(
+        self, nodes: tuple[int, ...], *, present: Sequence[int] | None = None
+    ) -> "ResidentHardwareProfile":
+        """The same profile on other KMD nodes (the same chip count of a larger host)."""
+
+        count = len(self.device_nodes)
+        words = {1: "one", 2: "two", 4: "four"}.get(count, str(count))
+        if (
+            len(nodes) != count
+            or len(set(nodes)) != count
+            or any(type(node) is not int or node < 0 for node in nodes)
+        ):
+            raise HardwareProfileError(f"device nodes must be {words} distinct non-negative ints, got {nodes!r}")
         # ``TT_VISIBLE_DEVICES`` takes UMD's indices 0..N-1 over the nodes present under /dev/tenstorrent.  When the
         # host presents exactly four nodes (a container) they are 0..3 whatever their names; otherwise the node
         # numbers, which these hosts number without gaps.
@@ -155,11 +169,42 @@ def _quietbox_2_instance(instance: int) -> ResidentHardwareProfile:
     )
 
 
+# Two p150 cards joined by one 400G cable (two 200G ethernet channels between the pair; the q38fn development box):
+# the hybrid TP2 1x2 line on FABRIC_1D through the shipped two-channel 1x2 descriptor (auto-discovery wants the full
+# 800G link), and TP1 on one card with the fabric off. The TP1 profile shows the process only its own card
+# (``TT_VISIBLE_DEVICES``, no descriptor: the 1x2 descriptor cannot embed into one chip); the other card stays free.
+P150_X2_TP2 = ResidentHardwareProfile(
+    host="p150-x2",
+    partition="tp2",
+    visible_devices="0,1",
+    device_nodes=(0, 1),
+    numa_node=None,
+    ethernet_graph="line",
+    route=None,
+    route_nodes=None,
+    system_mesh_local_shape=(1, 2),
+    mesh_graph_descriptor="p150_x2_400g_1x2_line_mesh_graph_descriptor.textproto",
+)
+P150_X2_TP1 = ResidentHardwareProfile(
+    host="p150-x2",
+    partition="tp1",
+    visible_devices="0",
+    device_nodes=(0,),
+    numa_node=None,
+    ethernet_graph="single",
+    route=None,
+    route_nodes=None,
+    system_mesh_local_shape=(1, 1),
+)
+
+
 HARDWARE_PROFILES: dict[str, ResidentHardwareProfile] = {
     "tt-quietbox": QUIETBOX,
     "p150-line": P150_LINE,
     "tt-quietbox-2": _quietbox_2_instance(0),
     "tt-quietbox-2-instance-1": _quietbox_2_instance(1),
+    "p150-x2-tp2": P150_X2_TP2,
+    "p150-x2-tp1": P150_X2_TP1,
 }
 
 
@@ -263,6 +308,8 @@ def live_mapping(
 
     if profile.route is None or profile.route_nodes is None:
         raise HardwareProfileError(f"profile {profile.lane} has no route yet (resolve it before the mesh opens)")
+    if len(profile.route) != len(profile.device_nodes):
+        raise HardwareProfileError(f"profile {profile.lane} route {profile.route} does not cover its device nodes")
     mapping = []
     for column, physical_id in enumerate(profile.route):
         coordinate = ttnn.MeshCoordinate(0, column)
@@ -276,7 +323,8 @@ def live_mapping(
             board_link = Path(f"/dev/tenstorrent/by-id/blackhole-{board}")
             if not board_link.is_symlink() or int(board_link.resolve(strict=True).name) != node:
                 raise HardwareProfileError(f"board identity differs for node {node}: {board_link}")
-        fabric = mesh.get_fabric_node_id(coordinate)
+        # a single chip opens without fabric: it has no fabric node to record
+        fabric = None if profile.ethernet_graph == "single" else mesh.get_fabric_node_id(coordinate)
         record = {
             "mesh_coordinate": [0, column],
             "ttnn_physical_id": actual_id,
@@ -284,8 +332,8 @@ def live_mapping(
             "bdf": sysfs.name.lower(),
             "numa_node": int((sysfs / "numa_node").read_text(encoding="ascii").strip()),
             "board_id": board,
-            "fabric_mesh_id": int(fabric.mesh_id),
-            "fabric_chip_id": int(fabric.chip_id),
+            "fabric_mesh_id": None if fabric is None else int(fabric.mesh_id),
+            "fabric_chip_id": None if fabric is None else int(fabric.chip_id),
         }
         expected_bdf = profile.bdfs.get(node)
         if (expected_bdf is not None and record["bdf"] != expected_bdf) or (
@@ -299,7 +347,7 @@ def live_mapping(
         raise HardwareProfileError(f"canonical route changed: {mapping} vs nodes {profile.route_nodes}")
     if profile.ethernet_graph == "ring":
         fabric = [(item["fabric_mesh_id"], item["fabric_chip_id"]) for item in mapping]
-        expected = [(RING_FABRIC_MESH_ID, chip_id) for chip_id in range(4)]
+        expected = [(RING_FABRIC_MESH_ID, chip_id) for chip_id in range(len(profile.route))]
         if fabric != expected:
             raise HardwareProfileError(
                 f"{profile.lane} mesh is not in the fabric's line order: fabric (mesh, chip) by coordinate "
@@ -308,7 +356,7 @@ def live_mapping(
     return mapping
 
 
-def symmetric_mesh_dram_memory(mesh: Any, route: tuple[int, int, int, int]) -> dict[str, Any]:
+def symmetric_mesh_dram_memory(mesh: Any, route: tuple[int, ...]) -> dict[str, Any]:
     """One MeshDevice allocator observation that applies to every card.
 
     MeshDevice owns one virtual allocator cloned from the reference physical device; mesh buffers reserve the same
@@ -317,7 +365,7 @@ def symmetric_mesh_dram_memory(mesh: Any, route: tuple[int, int, int, int]) -> d
     """
 
     device_ids = tuple(int(value) for value in mesh.get_device_ids())
-    if len(device_ids) != 4 or set(device_ids) != set(route):
+    if len(device_ids) != len(route) or set(device_ids) != set(route):
         raise HardwareProfileError(f"mesh allocator does not cover the canonical physical IDs: {device_ids}")
     for column, physical_id in enumerate(route):
         if int(mesh.get_device_id(ttnn.MeshCoordinate(0, column))) != physical_id:

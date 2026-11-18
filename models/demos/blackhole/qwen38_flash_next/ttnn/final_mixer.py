@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
-"""Exact TP4 terminal hyper-connection mixer for backbone and MTP."""
+"""Exact TP terminal hyper-connection mixer for backbone and MTP (TP4; TP2 and TP1 by the same chain)."""
 
 from __future__ import annotations
 
@@ -17,8 +17,11 @@ from models.demos.blackhole.qwen38_flash_next.config import Qwen38Placement
 from models.demos.blackhole.qwen38_flash_next.tt.model import Qwen38FinalMixerWeights
 from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import (
     MESH_SHAPE,
+    TP_SIZE,
     Qwen38MeshContract,
+    TPCollectives,
     TensorPlacement,
+    mesh_cache_label,
     replicate_tensor_2d_mesh_mapper,
     require_lane_count,
     same_buffer,
@@ -30,8 +33,8 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.decode_matmul import (
     dram_sharded_weight_memory_config,
 )
 
-TP_AXIS = 1
-TP_SIZE = 4
+# The TP-axis collectives through this module's ttnn (TP1: identities; see contracts.TPCollectives).
+_tp = TPCollectives(globals())
 HIDDEN_SIZE = 2560
 LOCAL_HIDDEN_SIZE = HIDDEN_SIZE // TP_SIZE
 RESIDUAL_BRANCHES = 4
@@ -93,7 +96,6 @@ def _cache_directory(
         raise ValueError(f"unsupported final-mixer namespace {namespace!r}")
     if len(tt_metal_sha) != 40 or any(character not in "0123456789abcdef" for character in tt_metal_sha):
         raise ValueError(f"tt_metal_sha must be a lowercase 40-hex revision, got {tt_metal_sha!r}")
-    physical = "-".join(str(value) for value in mesh_contract.physical_ids)
     path = (
         Path(root).resolve()
         / "final-mixer"
@@ -101,7 +103,7 @@ def _cache_directory(
         / f"index-{INDEX_SHA256}"
         / f"config-{checkpoint.config.config_sha256}"
         / f"tt-metal-{tt_metal_sha}"
-        / f"mesh-1x4-physical-{physical}"
+        / mesh_cache_label(mesh_contract.physical_ids)
     )
     path.mkdir(parents=True, exist_ok=True)
     return path
@@ -313,13 +315,7 @@ class Qwen38TTNNFinalMixer:
         )
         stats = ttnn.reshape(stats, (1, RESIDUAL_BRANCHES, 1, 32))
         self.mesh_contract.validate_tensor(stats, placement=TensorPlacement.HIDDEN_SHARDED, shard_dim=3)
-        gathered = ttnn.all_gather(
-            stats,
-            dim=3,
-            cluster_axis=TP_AXIS,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        )
-        _deallocate(stats)
+        gathered = _tp.all_gather(stats, dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG, consume=True)
         self.mesh_contract.validate_tensor(gathered, placement=TensorPlacement.REPLICATED)
         # The fused post kernel broadcasts one gamma row-block over every branch block, so the per-branch scale (which
         # carries the 1/4 branch mean) is applied elementwise after the unscaled RMS unit, through the flat views,
@@ -370,13 +366,9 @@ class Qwen38TTNNFinalMixer:
             replicated_reference=self.weights.replicated_anchor,
             expected_shape=(1, 1, 1, RESIDUAL_RANK),
         )
-        down = ttnn.all_reduce(
-            partial,
-            cluster_axis=TP_AXIS,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            topology=self.collective_topology,
+        down = _tp.all_reduce(
+            partial, memory_config=ttnn.DRAM_MEMORY_CONFIG, topology=self.collective_topology, consume=True
         )
-        _deallocate(partial)
         self.mesh_contract.validate_tensor(down, placement=TensorPlacement.REPLICATED)
         # One BF16 rounding of the TP sum; the row already carries the 1/4
         # branch mean through the folded gamma.
@@ -456,8 +448,7 @@ class Qwen38TTNNFinalMixer:
         )
         stats = ttnn.reshape(stats, (1, RESIDUAL_BRANCHES, rows, 32))
         self.mesh_contract.validate_tensor(stats, placement=TensorPlacement.HIDDEN_SHARDED, shard_dim=3)
-        gathered = ttnn.all_gather(stats, dim=3, cluster_axis=TP_AXIS, memory_config=dram)
-        _deallocate(stats)
+        gathered = _tp.all_gather(stats, dim=3, memory_config=dram, consume=True)
         self.mesh_contract.validate_tensor(gathered, placement=TensorPlacement.REPLICATED)
         unit = ttnn.rms_norm_post_all_gather(
             residual_rows,
@@ -507,8 +498,7 @@ class Qwen38TTNNFinalMixer:
         self.mesh_contract.mark_local_partial(
             partial, replicated_reference=self.weights.replicated_anchor, expected_shape=(1, 1, rows, RESIDUAL_RANK)
         )
-        down = ttnn.all_reduce(partial, cluster_axis=TP_AXIS, memory_config=dram, topology=self.collective_topology)
-        _deallocate(partial)
+        down = _tp.all_reduce(partial, memory_config=dram, topology=self.collective_topology, consume=True)
         self.mesh_contract.validate_tensor(down, placement=TensorPlacement.REPLICATED)
         down_bf16 = ttnn.typecast(down, ttnn.bfloat16, memory_config=dram)
         _deallocate(down)

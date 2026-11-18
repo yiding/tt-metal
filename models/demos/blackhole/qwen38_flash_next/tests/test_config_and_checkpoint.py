@@ -77,11 +77,42 @@ def test_exact_tp4_placement_contract(release_placement):
 
 @pytest.mark.parametrize(
     ("shape", "physical_ids", "message"),
-    [((1, 2), (0, 1), "exactly four"), ((2, 2), (0, 1, 2, 3), "1x4"), ((1, 4), (0, 1, 1, 3), "distinct")],
+    [
+        ((1, 4), (0, 1), "exactly four"),
+        ((1, 2), (0, 1, 2), "exactly two"),
+        ((1, 1), (0, 1), "exactly one"),
+        ((2, 2), (0, 1, 2, 3), "1x4"),
+        ((1, 3), (0, 1, 2), "1x4"),
+        ((1, 4), (0, 1, 1, 3), "distinct"),
+        ((1, 2), (1, 1), "distinct"),
+    ],
 )
 def test_placement_rejects_wrong_or_ambiguous_mesh(shape, physical_ids, message, expect_error, release_checkpoint):
     with expect_error(ValueError, message):
         Qwen38Placement(release_checkpoint.config, mesh_shape=shape, physical_ids=physical_ids)
+
+
+def test_tp2_and_tp1_placement_contracts(release_checkpoint):
+    """The hybrid meshes: the same contiguous rule over two devices and one (QSA: one KV head per device at TP2, both
+    on the one device at TP1; experts in groups of 128, TP2 device d owning groups 2d and 2d+1)."""
+
+    tp2 = Qwen38Placement(release_checkpoint.config, mesh_shape=(1, 2), physical_ids=(1, 0))
+    assert tp2.tp_size == 2 and tp2.hidden_ranges == ((0, 1280), (1280, 2560))
+    assert tp2.vocab_ranges == ((0, 124160), (124160, 248320))
+    assert tp2.expert_ranges == ((0, 256), (256, 512)) and tp2.expert_group_devices == (0, 0, 1, 1)
+    assert tp2.expert_group_ranges == ((0, 128), (128, 256), (256, 384), (384, 512))
+    assert tp2.gdn_qk_head_ranges == ((0, 8), (8, 16)) and tp2.gdn_value_head_ranges == ((0, 24), (24, 48))
+    assert tp2.qsa_query_head_ranges == ((0, 12), (12, 24))
+    assert tp2.qsa_kv_head_ranges == ((0, 1), (1, 2)) and tp2.qsa_kv_device_groups == ((0,), (1,))
+    assert tp2.index_query_head_ranges == ((0, 2), (2, 4)) and tp2.index_key_replicas == (0, 1)
+    tp1 = Qwen38Placement(release_checkpoint.config, mesh_shape=(1, 1), physical_ids=(0,))
+    assert tp1.tp_size == 1 and tp1.hidden_ranges == ((0, 2560),) and tp1.vocab_ranges == ((0, 248320),)
+    assert tp1.expert_ranges == ((0, 512),) and tp1.expert_group_devices == (0, 0, 0, 0)
+    assert tp1.qsa_query_head_ranges == ((0, 24),) and tp1.qsa_kv_head_ranges == ((0, 2),)
+    assert tp1.qsa_kv_device_groups == ((0,), (0,)) and tp1.index_query_head_ranges == ((0, 4),)
+    assert tp1.index_key_replicas == (0,) and tp1.ple_result_ranges == tp1.hidden_ranges
+    tp4 = Qwen38Placement(release_checkpoint.config, mesh_shape=(1, 4), physical_ids=(0, 1, 2, 3))
+    assert tp4.qsa_kv_head_ranges == ((0, 1), (0, 1), (1, 2), (1, 2)) and tp4.expert_group_devices == (0, 1, 2, 3)
 
 
 def test_checkpoint_headers_and_exact_release_totals(release_checkpoint):

@@ -53,10 +53,12 @@ GDN_TRACE_FORBIDDEN_BODY_CALLS = (
 REPLAY_LOOP_HOST_IO_CALLS = ("copy_host_to_device_tensor", "from_device", "from_torch", "to_torch")
 
 
-# One token per TP4 vocabulary owner: the warm pass checks the device-token
-# embedding against the host-token path on every coordinate's real and
-# sentinel rows.
-SEQUENTIAL_TRACE_WARM_EMBEDDING_TOKEN_IDS = tuple(WARM_TOKEN_ID + shard * LOCAL_VOCAB_SIZE for shard in range(TP_SIZE))
+# One warm position per GDN ring residue (four), position p embedding a token of vocabulary owner p mod TP: the warm
+# pass checks the device-token embedding against the host-token path on every coordinate's real and sentinel rows
+# (TP4: one token per owner, as always; TP2 / TP1 cycle their two / one owners over the four positions).
+SEQUENTIAL_TRACE_WARM_EMBEDDING_TOKEN_IDS = tuple(
+    WARM_TOKEN_ID + (position % TP_SIZE) * LOCAL_VOCAB_SIZE for position in range(4)
+)
 
 
 # The GDN conv ring binds its four slot buffers by conv_phase = position mod 4

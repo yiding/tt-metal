@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
-"""Exact Qwen4Exp gated-residual equations and TP4 ownership."""
+"""Exact Qwen4Exp gated-residual equations and TP ownership (the placement's TP width: 4, 2 or 1)."""
 
 from __future__ import annotations
 
@@ -14,8 +14,6 @@ import torch.nn.functional as F
 from models.demos.blackhole.qwen38_flash_next.checkpoint import Qwen38Checkpoint
 from models.demos.blackhole.qwen38_flash_next.config import Qwen38Placement
 from models.demos.blackhole.qwen38_flash_next.reference import gated_residual_read
-
-TP_SIZE = 4
 
 
 @dataclass(frozen=True)
@@ -128,8 +126,8 @@ class Qwen38GatedResidualWeights:
         return self.placement.config
 
     def device_shard(self, device_index: int) -> Qwen38GatedResidualDeviceShard:
-        if not 0 <= device_index < TP_SIZE:
-            raise IndexError(f"device index is outside TP4: {device_index}")
+        if not 0 <= device_index < self.placement.tp_size:
+            raise IndexError(f"device index is outside TP{self.placement.tp_size}: {device_index}")
         branches = self.config.residual_branches
         hidden = self.config.hidden_size
         start, end = self.placement.hidden_ranges[device_index]
@@ -165,6 +163,7 @@ class Qwen38GatedResidual:
     def __init__(self, weights: Qwen38GatedResidualWeights):
         self.weights = weights
         self.config = weights.config
+        self.tp_size = weights.placement.tp_size
 
     def read(self, residual: torch.Tensor) -> tuple[torch.Tensor, Qwen38GatedResidualState]:
         block_input, normalized = gated_residual_read(
@@ -196,7 +195,7 @@ class Qwen38GatedResidual:
         )
 
     def combine_residual_shards(self, shards: tuple[torch.Tensor, ...]) -> torch.Tensor:
-        local_width = self.config.hidden_size // TP_SIZE
+        local_width = self.config.hidden_size // self.tp_size
         self._validate_residual_shards(shards)
         branches = [shard.unflatten(-1, (self.config.residual_branches, local_width)) for shard in shards]
         return torch.cat(branches, dim=-1).flatten(-2)
@@ -212,7 +211,7 @@ class Qwen38GatedResidual:
         self._validate_residual_shards(residual_shards)
         branches = self.config.residual_branches
         hidden = self.config.hidden_size
-        local_width = hidden // TP_SIZE
+        local_width = hidden // self.tp_size
         local_residuals = [shard.unflatten(-1, (branches, local_width)) for shard in residual_shards]
 
         variance = sum(local.float().square().sum(dim=-1, keepdim=True) for local in local_residuals) / hidden
@@ -241,9 +240,9 @@ class Qwen38GatedResidual:
     def write_tp4(
         self, block_output_shards: tuple[torch.Tensor, ...], state: Qwen38GatedResidualTP4State
     ) -> tuple[torch.Tensor, ...]:
-        if len(block_output_shards) != TP_SIZE or len(state.residual_shards) != TP_SIZE:
-            raise ValueError("GR TP4 write requires exactly four shards")
-        local_width = self.config.hidden_size // TP_SIZE
+        if len(block_output_shards) != self.tp_size or len(state.residual_shards) != self.tp_size:
+            raise ValueError(f"GR TP{self.tp_size} write requires exactly {self.tp_size} shards")
+        local_width = self.config.hidden_size // self.tp_size
         outputs = []
         for block_output, residual in zip(block_output_shards, state.residual_shards):
             if block_output.shape[-1] != local_width or block_output.shape[:-1] != residual.shape[:-1]:
@@ -254,9 +253,14 @@ class Qwen38GatedResidual:
         return tuple(outputs)
 
     def _validate_residual_shards(self, shards: tuple[torch.Tensor, ...]) -> None:
-        expected_width = self.config.residual_width // TP_SIZE
-        if len(shards) != TP_SIZE:
-            raise ValueError(f"GR TP4 requires four residual shards, got {len(shards)}")
+        expected_width = self.config.residual_width // self.tp_size
+        if len(shards) != self.tp_size:
+            raise ValueError(f"GR TP{self.tp_size} requires {self.tp_size} residual shards, got {len(shards)}")
         prefix = shards[0].shape[:-1]
         if any(shard.shape[:-1] != prefix or shard.shape[-1] != expected_width for shard in shards):
             raise ValueError(f"GR residual shards must share a prefix and width {expected_width}")
+
+
+# The TP-generic names of the sharded read / write (the ``_tp4`` names predate TP1/TP2 and serve any placement).
+Qwen38GatedResidual.read_tp = Qwen38GatedResidual.read_tp4
+Qwen38GatedResidual.write_tp = Qwen38GatedResidual.write_tp4

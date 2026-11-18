@@ -101,12 +101,28 @@ TP_DECODE_PROGRAMS: dict[tuple[int, int, int], TPDecodeProgram] = {
     (2560, 6144, 8): TPDecodeProgram(2, 5),  # QSA q-gate: 163.9 -> 52.1 us
     (5120, 384, 5): TPDecodeProgram(2, 16),  # GR down_inject (fp32 out): 25.3 -> 15.9 us
     (384, 5120, 2): TPDecodeProgram(2, 3),  # GR up: 24.5 -> 19.0 us
+    (2560, 256, 8): TPDecodeProgram(1, 40),  # QSA K, V, index q: 14.5 -> 7.5 us
+    (2560, 320, 5): TPDecodeProgram(2, 16),  # shared gate, up: 10.7 -> 8.0 us
+    (320, 2560, 5): TPDecodeProgram(2, 10),  # shared down: 11.3 -> 6.4 us
+    (2560, 672, 5): TPDecodeProgram(3, 16),  # shared [gate | up | scalar] (fused shared expert): 13.2 -> 10.0 us
+    (5120, 320, 5): TPDecodeProgram(2, 32),  # final mixer down: 19.1 -> 11.2 us
+    (320, 5120, 2): TPDecodeProgram(2, 5),  # final mixer up: 30.5 -> 11.7 us
+    # TP1 and TP2
+    (2560, 128, 8): TPDecodeProgram(1, 40),  # QSA index k: 13.7 -> 7.4 us
+    (2560, 512, 5): TPDecodeProgram(2, 16),  # router (BF16): 13.7 -> 12.3 us
+    (2560, 1, 5): TPDecodeProgram(1, 16),  # shared scalar gate: 9.5 -> 6.9 us
     # TP1
     (2560, 16512, 8): TPDecodeProgram(3, 2),  # GDN in (66-tile banks: TP_DECODE_LAYOUT_CHANGES): 457.5 -> 169.9 us
     (6144, 2560, 16): TPDecodeProgram(2, 6),  # GDN out, QSA out: 98.1 -> 57.4 us
     (2560, 12288, 8): TPDecodeProgram(3, 5),  # QSA q-gate: 543.9 -> 111.9 us
     (10240, 384, 5): TPDecodeProgram(2, 16),  # GR down_inject (fp32 out): 48.2 -> 28.6 us
     (384, 10240, 2): TPDecodeProgram(2, 2),  # GR up: 55.6 -> 35.1 us
+    (2560, 512, 8): TPDecodeProgram(2, 40),  # QSA K, V, index q: 14.7 -> 7.9 us
+    (2560, 640, 5): TPDecodeProgram(1, 16),  # shared gate, up: 13.2 -> 11.1 us
+    (640, 2560, 5): TPDecodeProgram(2, 4),  # shared down: 14.1 -> 10.1 us
+    (2560, 1312, 5): TPDecodeProgram(2, 16),  # shared [gate | up | scalar] (fused shared expert): 22.1 -> 13.9 us
+    (10240, 320, 5): TPDecodeProgram(2, 64),  # final mixer down: 35.9 -> 18.1 us
+    (320, 10240, 2): TPDecodeProgram(2, 5),  # final mixer up: 58.5 -> 20.9 us
 }
 # (K, N) whose TP_DECODE_PROGRAMS layout is wider than the one-reader layout (their call sites name the cache file by
 # weight_layout_tag and validate the loaded members): the TP1 GDN in-projection, 516 column tiles in 8 x 66 (three

@@ -93,7 +93,7 @@ class _ResidentSet:
 
 def _owner(plan, *, serve_mtp: bool):
     owner = object.__new__(hybrid.Qwen38HybridExperts)
-    owner.plan, owner.serve_mtp, owner._probe_slots = plan, serve_mtp, None
+    owner.plan, owner.serve_mtp, owner._probe_slots, owner._recorder = plan, serve_mtp, None, None
     owner.cpu = SimpleNamespace(woken=0)
     owner.cpu.wake = lambda: setattr(owner.cpu, "woken", owner.cpu.woken + 1)
     owner.resident_set = _ResidentSet()

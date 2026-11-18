@@ -2357,7 +2357,7 @@ def main() -> int:
             f"--prefill-slab runs only on the TP4 (1x4) mesh (its fused prefill weights are TP4 layouts); this server "
             f"runs TP{TP_SIZE}: the 128- and 32-row chunks serve its prefill"
         )
-    if TP_SIZE != 4 and args.lanes is not None:
+    if TP_SIZE != 4 and args.lanes:
         raise SystemExit(f"--lanes (concurrent lanes) runs only on the TP4 (1x4) mesh; this server runs TP{TP_SIZE}")
 
     def marker(phase: str) -> None:
@@ -2674,7 +2674,9 @@ def main() -> int:
             chunked_prefill=args.prefill_mode == "chunked",
             sampling=bool(args.sampling),
             bf4_stage_limit=args.bf4_stage_limit,
-            long_chunks=bool(args.long_chunks) or args.prefill_slab is not None,
+            # the hybrid TP1 / TP2 chain always takes the 128-row chunks (its eager prefill is dispatch-bound: 2.2x the
+            # 32-row chunks' tokens per second at TP2)
+            long_chunks=bool(args.long_chunks) or args.prefill_slab is not None or TP_SIZE != 4,
             slab_rows=args.prefill_slab,
             mtp=args.mtp,
             mtp_gdn_anchor=args.mtp_gdn_anchor,

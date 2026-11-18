@@ -236,6 +236,7 @@ def run_device(args: argparse.Namespace) -> None:
     mesh, topology = open_partition_b_mesh(marker, profile)
     report["topology"] = {k: topology[k] for k in ("canonical_logical_route", "canonical_device_node_route", "fabric_config")}
     chain = None
+    streaming_slots: list = []
     try:
         open_started = time.monotonic()
         chain = construct_chain(
@@ -251,6 +252,15 @@ def run_device(args: argparse.Namespace) -> None:
         save()
         session = Qwen38ChatSession(chain, template, prefill_mode="chunked")
         experts = chain.construction.builder.expert_streamer
+        if args.allocate_streaming_slots:
+            # what the streamed prefill will hold: two slot sets of one layer's groups per device, in the reserve
+            from models.demos.blackhole.qwen38_flash_next.ttnn.bf4 import allocate_group_slots
+            from models.demos.blackhole.qwen38_flash_next.ttnn.hybrid import dram_free_bytes_per_device
+
+            streaming_slots = [allocate_group_slots(mesh, chain.construction.builder.mesh_contract) for _ in range(2)]
+            free, _banks, contiguous = dram_free_bytes_per_device(mesh)
+            report["streaming_slots_allocated"] = {"free_bytes_per_device": free, "largest_contiguous_per_bank": contiguous}
+            _log("streaming_slots_allocated", **report["streaming_slots_allocated"])
         record = acceptance_record(args.prompt)
         prompt = [int(token) for token in record["prompt_token_ids"]]
 
@@ -392,6 +402,9 @@ def run_device(args: argparse.Namespace) -> None:
             _log("device_time", **report["device_time"])
             save()
     finally:
+        for w01, w2 in streaming_slots:
+            for tensor in w01 + w2:
+                ttnn.deallocate(tensor)
         if chain is not None:
             try:
                 chain.close()
@@ -604,6 +617,7 @@ def main(argv: list[str] | None = None) -> int:
     device.add_argument("--profile-steps", type=int, default=0, help="cProfile this many decode tokens after the split")
     device.add_argument("--allocated-context", type=int, default=32768)
     device.add_argument("--long-chunks", action="store_true")
+    device.add_argument("--allocate-streaming-slots", action="store_true", help="hold the two streaming slot sets")
     device.add_argument("--prefill-lengths", type=int, nargs="*", default=[1024, 4096])
     device.add_argument("--acceptance-prompts", nargs="*", default=None)
     device.add_argument(

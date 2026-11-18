@@ -95,7 +95,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.builder import (
     RESIDENT_QSA_CACHE_CAPACITIES,
     Qwen38ResidentContext,
 )
-from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import SLAB_ROWS_RULE, is_slab_rows
+from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import SLAB_ROWS_RULE, TP_SIZE, is_slab_rows
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import gdn_rows_scan as gdn_rows_scan_module
 from models.demos.blackhole.qwen38_flash_next.ttnn.vision_residency import (
     PEAK_ACTIVATION_BYTES_PER_ROW_PER_DIE,
@@ -550,6 +550,8 @@ class Qwen38ChatHTTPServer(http.server.ThreadingHTTPServer):
         prewarmed row bucket); None when it can."""
 
         if self.vision is None:
+            if TP_SIZE != 4:
+                return f"vision runs only on the TP4 (1x4) mesh; this server runs TP{TP_SIZE} (text only)"
             return "the vision tower is not resident in this process"
         for image in images:
             grid = image.grid
@@ -2329,6 +2331,22 @@ def main() -> int:
             )
         except (ValueError, hardware_profiles.HardwareProfileError) as error:
             raise SystemExit(f"--device-nodes {args.device_nodes!r}: {error}") from error
+    # The process TP width (QWEN38_TP) must be the profile's chip count; the hybrid TP1 / TP2 serve text prefill and
+    # single-stream decode only (greedy and sampled): MTP drafting, lanes and vision refuse there.
+    if hardware_profile.tp_size != TP_SIZE:
+        raise SystemExit(
+            f"hardware profile {hardware_profile.lane} has {hardware_profile.tp_size} chips but QWEN38_TP={TP_SIZE}; "
+            f"set QWEN38_TP={hardware_profile.tp_size} or pick a {TP_SIZE}-chip profile"
+        )
+    if TP_SIZE != 4 and args.mtp is not None:
+        raise SystemExit(f"--mtp (MTP drafting) runs only on the TP4 (1x4) mesh; this server runs TP{TP_SIZE}")
+    if TP_SIZE != 4 and args.prefill_slab is not None:
+        raise SystemExit(
+            f"--prefill-slab runs only on the TP4 (1x4) mesh (its fused prefill weights are TP4 layouts); this server "
+            f"runs TP{TP_SIZE}: the 128- and 32-row chunks serve its prefill"
+        )
+    if TP_SIZE != 4 and args.lanes is not None:
+        raise SystemExit(f"--lanes (concurrent lanes) runs only on the TP4 (1x4) mesh; this server runs TP{TP_SIZE}")
 
     def marker(phase: str) -> None:
         append_marker(args.phase_log, phase)
@@ -2634,7 +2652,8 @@ def main() -> int:
                 prewarm_seconds=[round(row["ready_seconds_measured"], 2) for row in summary["vision"]["prewarm"]],
             )
 
-        warm_hook = compose_warm_hooks(warm_hook, vision_warm_hook)
+        if TP_SIZE == 4:  # the hybrid TP1 / TP2 serve text only (vision_refusal names why)
+            warm_hook = compose_warm_hooks(warm_hook, vision_warm_hook)
 
         chain = construct_chain(
             prepared,

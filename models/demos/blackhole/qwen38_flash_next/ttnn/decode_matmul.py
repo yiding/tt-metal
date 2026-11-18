@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from typing import Any, Mapping
 
 import ttnn
+from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import TP_SIZE
 
 
 def _dram_bank_count(mesh_device) -> int:
@@ -42,11 +43,30 @@ TWO_WORKER_PROJECTIONS: dict[tuple[int, int], int] = {
     (2560, 8192): 40,
     (2560, 7040): 40,
 }
-# Decode linears, by (K, N), that run tt-metal's multi-core DRAM-sharded pipeline (``use_multicore_pipeline``) on
-# PIPELINE_WORKERS_PER_DRAM_BANK cores per bank: the LM-head chunks and the final mixer's up projection. The per-layer
-# projections keep the single-reader program, because on the pipeline their served greedy streams change.
+# Decode linears, by (K, N, activation storage cores), that run tt-metal's multi-core DRAM-sharded pipeline
+# (``use_multicore_pipeline``) on PIPELINE_WORKERS_PER_DRAM_BANK cores per bank: the LM-head chunks (40 cores) and the
+# TP4 final mixer's up projection (2 cores). The per-layer projections keep the single-reader program, because on the
+# pipeline their served greedy streams change. The storage-core count is part of the key: the TP2 QSA merged
+# projection is also K=2560 x N=7040 (on 8 cores) and must not take the LM-head program.
 PIPELINE_WORKERS_PER_DRAM_BANK = 3
-PIPELINE_PROJECTIONS: frozenset[tuple[int, int]] = frozenset({(2560, 8192), (2560, 7040), (320, 2560)})
+PIPELINE_PROJECTIONS: frozenset[tuple[int, int, int]] = frozenset({(2560, 8192, 40), (2560, 7040, 40), (320, 2560, 2)})
+# At TP1/TP2 the decode linears are wider (N or K scale by 4 / TP) and the in1 circular buffer of the DRAM-sharded
+# program (``per-worker N tiles x in0_block_w x 3`` weight tiles) can outgrow a core's L1. There ``in0_block_w`` is the
+# largest one whose in1 buffer fits this budget at BF16 tiles (the widest dense dtype); TP4 keeps its qualified
+# programs unchanged.
+TP_WIDE_IN1_CB_BUDGET_BYTES = 512 * 1024
+_BF16_TILE_BYTES = 2048
+
+
+def qualified_workers_per_dram_bank(k: int, n: int, requested: int) -> int:
+    """The readers per bank a ``K x N`` decode linear runs with: ``requested``, except that at TP1/TP2 a shape outside
+    ``TWO_WORKER_PROJECTIONS`` (only the TP4 shapes and the LM-head chunks were qualified for two readers) runs one.
+    At TP4 an unqualified two-reader request still raises in ``bank_tiles``."""
+
+    validate_decode_dram_workers(requested)
+    if TP_SIZE != 4 and requested != 1 and (k, n) not in TWO_WORKER_PROJECTIONS:
+        return 1
+    return requested
 
 
 def validate_decode_dram_workers(value) -> int:
@@ -234,7 +254,7 @@ def qualify_decode_dram_workers(mesh_device, requested: int) -> tuple[int, str |
 def bank_tiles(mesh_device, k: int, n: int, num_workers_per_dram_bank: int = 1) -> int:
     """Weight tiles per DRAM bank: ``n`` over the banks, padded to whole tiles per reader."""
 
-    validate_decode_dram_workers(num_workers_per_dram_bank)
+    num_workers_per_dram_bank = qualified_workers_per_dram_bank(k, n, num_workers_per_dram_bank)
     banks = _dram_bank_count(mesh_device)
     if num_workers_per_dram_bank != 1 and (banks != 8 or (k, n) not in TWO_WORKER_PROJECTIONS):
         raise ValueError(f"two readers per DRAM bank are not qualified for banks={banks}, K={k}, N={n}")
@@ -282,6 +302,7 @@ def dram_sharded_matmul_configs(mesh_device, k: int, n: int, *, num_cores: int, 
     per core. ``per_core_N`` is the activation grid's share of ``n`` with one reader, the bank's tiles with two.
     """
 
+    num_workers_per_dram_bank = qualified_workers_per_dram_bank(k, n, num_workers_per_dram_bank)
     tiles = bank_tiles(mesh_device, k, n, num_workers_per_dram_bank)
     if num_workers_per_dram_bank != 1 and num_cores != TWO_WORKER_PROJECTIONS[(k, n)]:
         raise ValueError(
@@ -297,7 +318,13 @@ def dram_sharded_matmul_configs(mesh_device, k: int, n: int, *, num_cores: int, 
     if k % (ttnn.TILE_SIZE * num_cores):
         raise ValueError(f"K={k} does not split into whole tiles over {num_cores} storage cores")
     k_tiles_per_core = k // (ttnn.TILE_SIZE * num_cores)
-    in0_block_w = next(width for width in range(8, 0, -1) if k_tiles_per_core % width == 0)
+    widths = [width for width in range(8, 0, -1) if k_tiles_per_core % width == 0]
+    in0_block_w = widths[0]
+    if TP_SIZE != 4:
+        banks = _dram_bank_count(mesh_device)
+        sender_tiles = math.ceil(math.ceil(n / ttnn.TILE_SIZE) / (banks * num_workers_per_dram_bank))
+        fitting = [w for w in widths if sender_tiles * w * 3 * _BF16_TILE_BYTES <= TP_WIDE_IN1_CB_BUDGET_BYTES]
+        in0_block_w = fitting[0] if fitting else widths[-1]
     activation_memory_config = ttnn.create_sharded_memory_config(
         (ttnn.TILE_SIZE, k // num_cores),
         storage_grid,
@@ -305,7 +332,7 @@ def dram_sharded_matmul_configs(mesh_device, k: int, n: int, *, num_cores: int, 
         ttnn.ShardOrientation.ROW_MAJOR,
         use_height_and_width_as_shard_shape=True,
     )
-    if (k, n) in PIPELINE_PROJECTIONS:
+    if (k, n, num_cores) in PIPELINE_PROJECTIONS:
         workers = {"num_workers_per_dram_bank": PIPELINE_WORKERS_PER_DRAM_BANK, "use_multicore_pipeline": True}
     else:
         # one reader leaves the field at its default (1)

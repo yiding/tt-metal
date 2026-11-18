@@ -4,8 +4,8 @@
 """Exact host-lookup/device-compute PLE for Qwen3.8-Flash-Next.
 
 The 51.2B-parameter n-gram table stays on the host: one token's sixteen 160-wide rows are read, concatenated and
-uploaded as four 640-wide ROW_MAJOR BF16 shards, which the captured body tilizes first. Projection, gating, dilated
-convolution and residual arithmetic run on the 1x4 mesh.
+uploaded as TP hidden-sharded ROW_MAJOR BF16 shards (four 640-wide at TP4), which the captured body tilizes first.
+Projection, gating, dilated convolution and residual arithmetic run on the 1 x TP mesh.
 """
 
 from __future__ import annotations
@@ -28,16 +28,19 @@ from models.demos.blackhole.qwen38_flash_next.tt.ple import Qwen38HostPLEEmbeddi
 from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import (
     LONG_CHUNK_ROWS,
     MESH_SHAPE,
+    TP_SIZE,
     Qwen38MeshContract,
+    TPCollectives,
     TensorPlacement,
     is_slab_rows,
+    mesh_cache_label,
     replicate_tensor_2d_mesh_mapper,
     require_lane_count,
 )
 from models.demos.blackhole.qwen38_flash_next.ttnn.gdn import Qwen38TTNNRowsSelectors, Qwen38TTNNRowsSelectorsLanes
 
-TP_AXIS = 1
-TP_SIZE = 4
+# The TP-axis collectives through this module's ttnn (TP1: identities; see contracts.TPCollectives).
+_tp = TPCollectives(globals())
 HIDDEN_SIZE = 2560
 LOCAL_HIDDEN_SIZE = HIDDEN_SIZE // TP_SIZE
 RESIDUAL_BRANCHES = 4
@@ -95,14 +98,13 @@ def _cache_directory(
     tt_metal_sha: str,
 ) -> Path:
     _require_hex_revision(tt_metal_sha, label="tt_metal_sha")
-    physical = "-".join(str(value) for value in mesh_contract.physical_ids)
     path = (
         Path(root).resolve()
         / "ple"
         / f"index-{INDEX_SHA256}"
         / f"config-{checkpoint.config.config_sha256}"
         / f"tt-metal-{tt_metal_sha}"
-        / f"mesh-1x4-physical-{physical}"
+        / mesh_cache_label(mesh_contract.physical_ids)
         / "layer-01"
     )
     path.mkdir(parents=True, exist_ok=True)
@@ -988,13 +990,7 @@ class Qwen38TTNNPLE:
         )
         stats = ttnn.reshape(stats, (1, 1, RESIDUAL_BRANCHES, 32))
         self.mesh_contract.validate_tensor(stats, placement=TensorPlacement.HIDDEN_SHARDED, shard_dim=3)
-        gathered = ttnn.all_gather(
-            stats,
-            dim=3,
-            cluster_axis=TP_AXIS,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        )
-        _deallocate(stats)
+        gathered = _tp.all_gather(stats, dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG, consume=True)
         self.mesh_contract.validate_tensor(gathered, placement=TensorPlacement.REPLICATED)
         normalized = ttnn.rms_norm_post_all_gather(
             tensor,
@@ -1038,13 +1034,7 @@ class Qwen38TTNNPLE:
         return tensor
 
     def _project(self, embedding_tile):
-        full_embedding = ttnn.all_gather(
-            embedding_tile,
-            dim=3,
-            cluster_axis=TP_AXIS,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        )
-        _deallocate(embedding_tile)
+        full_embedding = _tp.all_gather(embedding_tile, dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG, consume=True)
         self.mesh_contract.validate_tensor(full_embedding, placement=TensorPlacement.REPLICATED)
         if _shape(full_embedding) != (1, 1, 1, EMBEDDING_WIDTH):
             raise RuntimeError("PLE embedding all-gather did not reconstruct width 2560")
@@ -1152,18 +1142,8 @@ class Qwen38TTNNPLE:
     def _gate(self, key, query, value):
         key_norm = self._distributed_group_norm(key, self.weights.norm_key)
         query_norm = self._distributed_group_norm(query, self.weights.norm_query)
-        key_global = ttnn.all_gather(
-            key_norm,
-            dim=3,
-            cluster_axis=TP_AXIS,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        )
-        query_global = ttnn.all_gather(
-            query_norm,
-            dim=3,
-            cluster_axis=TP_AXIS,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        )
+        key_global = _tp.all_gather(key_norm, dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        query_global = _tp.all_gather(query_norm, dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         _deallocate(key_norm, query_norm)
         global_shape = (1, 1, RESIDUAL_BRANCHES, HIDDEN_SIZE)
         for label, tensor in (("key", key_global), ("query", query_global)):
@@ -1335,8 +1315,7 @@ class Qwen38TTNNPLE:
         )
         stats = ttnn.reshape(stats, (1, rows, RESIDUAL_BRANCHES, 32))
         self.mesh_contract.validate_tensor(stats, placement=TensorPlacement.HIDDEN_SHARDED, shard_dim=3)
-        gathered = ttnn.all_gather(stats, dim=3, cluster_axis=TP_AXIS, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-        _deallocate(stats)
+        gathered = _tp.all_gather(stats, dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG, consume=True)
         self.mesh_contract.validate_tensor(gathered, placement=TensorPlacement.REPLICATED)
         normalized = ttnn.rms_norm_post_all_gather(
             tensor,
@@ -1352,10 +1331,7 @@ class Qwen38TTNNPLE:
         return normalized
 
     def _project_rows(self, embedding_tile, rows: int):
-        full_embedding = ttnn.all_gather(
-            embedding_tile, dim=3, cluster_axis=TP_AXIS, memory_config=ttnn.DRAM_MEMORY_CONFIG
-        )
-        _deallocate(embedding_tile)
+        full_embedding = _tp.all_gather(embedding_tile, dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG, consume=True)
         self.mesh_contract.validate_tensor(full_embedding, placement=TensorPlacement.REPLICATED)
         if _shape(full_embedding) != (1, 1, rows, EMBEDDING_WIDTH):
             raise RuntimeError(
@@ -1397,8 +1373,8 @@ class Qwen38TTNNPLE:
         dram = ttnn.DRAM_MEMORY_CONFIG
         key_norm = self._distributed_group_norm_rows(key, self.weights.norm_key, rows)
         query_norm = self._distributed_group_norm_rows(query, self.weights.norm_query, rows)
-        key_global = ttnn.all_gather(key_norm, dim=3, cluster_axis=TP_AXIS, memory_config=dram)
-        query_global = ttnn.all_gather(query_norm, dim=3, cluster_axis=TP_AXIS, memory_config=dram)
+        key_global = _tp.all_gather(key_norm, dim=3, memory_config=dram)
+        query_global = _tp.all_gather(query_norm, dim=3, memory_config=dram)
         _deallocate(key_norm, query_norm)
         global_shape = (1, rows, RESIDUAL_BRANCHES, HIDDEN_SIZE)
         for label, tensor in (("key", key_global), ("query", query_global)):
@@ -1881,9 +1857,9 @@ def validate_ple_static_contract() -> None:
         "state": CONV_STATE_LENGTH,
     }
     expected = {
-        "tp": 4,
+        "tp": TP_SIZE,
         "hidden": 2560,
-        "local_hidden": 640,
+        "local_hidden": 2560 // TP_SIZE,
         "branches": 4,
         "residual": 10240,
         "embedding": 2560,

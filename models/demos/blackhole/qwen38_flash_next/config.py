@@ -1,15 +1,41 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
-"""Fail-closed configuration and four-device placement for Qwen3.8-Flash-Next."""
+"""Fail-closed configuration and the 1 x TP device placement (TP 1, 2 or 4) for Qwen3.8-Flash-Next."""
 
 from __future__ import annotations
 
 import hashlib
 import json
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+# Tensor-parallel widths of the model: 4 is the validated 1x4 mesh; 1 (one card) and 2 (a 1x2 mesh) are the hybrid
+# CPU-offload configurations. The process-wide width is ``QWEN38_TP`` (``ttnn/contracts.py`` TP_SIZE reads it once
+# through ``tp_size_from_env``); it lives here, with no ttnn import, so host-only code can read it too.
+TP_SIZES = (1, 2, 4)
+TP_ENV = "QWEN38_TP"
+# Routed experts are owned in groups of 128 (one group = today's per-device EP4 BF4 shard); TP4 device g owns group g,
+# TP2 device d owns groups {2d, 2d+1}, TP1 owns all four.
+EXPERT_GROUP_SIZE = 128
+
+
+def tp_size_from_env(environ=os.environ) -> int:
+    """``QWEN38_TP`` (1, 2 or 4; default 4)."""
+
+    raw = environ.get(TP_ENV, "4")
+    try:
+        value = int(raw)
+    except ValueError:
+        raise ValueError(f"{TP_ENV} must be one of {TP_SIZES}, got {raw!r}") from None
+    if value not in TP_SIZES:
+        raise ValueError(f"{TP_ENV} must be one of {TP_SIZES}, got {value}")
+    return value
+
+
+_COUNT_WORDS = {1: "one", 2: "two", 4: "four"}
 
 CONFIG_SHA256 = "889658f2508e8c61d409b02e70e0d78d8d4452ec65aaafbe129805d213d2e74b"
 LAYER_PATTERN = ("linear_attention", "linear_attention", "linear_attention", "full_attention") * 12
@@ -224,57 +250,111 @@ def _ranges(total: int, parts: int) -> tuple[tuple[int, int], ...]:
 
 @dataclass(frozen=True)
 class Qwen38Placement:
-    """Numerical TP4/EP4 placement; runtime topology assertions bind it to hardware."""
+    """Numerical TP/EP placement over the ``(1, tp)`` mesh (``tp`` in ``TP_SIZES``, read from ``mesh_shape``);
+    runtime topology assertions bind it to hardware.
+
+    Every range property is per mesh column (device) ``d``: contiguous, equal and in column order, so a
+    ``ShardTensor2dMesh`` split of the full axis gives device ``d`` exactly its range. TP4 is the validated layout; the
+    TP2/TP1 values are the same rule over fewer devices (QSA: TP2 holds one KV head per device, TP1 both KV heads on
+    its one device).
+    """
 
     config: Qwen38Config
     mesh_shape: tuple[int, int]
     physical_ids: tuple[int, ...]
 
     def __post_init__(self) -> None:
-        if len(self.physical_ids) != 4:
-            raise ValueError(f"Qwen3.8-Flash-Next requires exactly four physical devices, got {len(self.physical_ids)}")
-        if tuple(self.mesh_shape) != (1, 4):
-            raise ValueError(f"Qwen3.8-Flash-Next requires a 1x4 mesh, got {self.mesh_shape}")
-        if len(set(self.physical_ids)) != 4:
-            raise ValueError(f"physical IDs must be four distinct devices, got {self.physical_ids}")
+        shape = tuple(self.mesh_shape)
+        if len(shape) != 2 or shape[0] != 1 or shape[1] not in TP_SIZES:
+            raise ValueError(
+                f"Qwen3.8-Flash-Next requires a 1xTP mesh with TP in {TP_SIZES} (the 1x4 release mesh), "
+                f"got {self.mesh_shape}"
+            )
+        tp = shape[1]
+        if len(self.physical_ids) != tp:
+            raise ValueError(
+                f"Qwen3.8-Flash-Next on a 1x{tp} mesh requires exactly {_COUNT_WORDS[tp]} physical devices, "
+                f"got {len(self.physical_ids)}"
+            )
+        if len(set(self.physical_ids)) != tp:
+            raise ValueError(f"physical IDs must be {_COUNT_WORDS[tp]} distinct devices, got {self.physical_ids}")
+
+    @property
+    def tp_size(self) -> int:
+        return int(self.mesh_shape[1])
 
     @property
     def hidden_ranges(self) -> tuple[tuple[int, int], ...]:
-        return _ranges(self.config.hidden_size, 4)
+        return _ranges(self.config.hidden_size, self.tp_size)
 
     @property
     def vocab_ranges(self) -> tuple[tuple[int, int], ...]:
-        return _ranges(self.config.vocab_size, 4)
+        return _ranges(self.config.vocab_size, self.tp_size)
 
     @property
     def expert_ranges(self) -> tuple[tuple[int, int], ...]:
-        return _ranges(self.config.num_experts, 4)
+        """The routed experts device ``d`` owns: its expert groups, contiguous (TP4 128, TP2 256, TP1 all 512)."""
+
+        return _ranges(self.config.num_experts, self.tp_size)
+
+    @property
+    def expert_group_ranges(self) -> tuple[tuple[int, int], ...]:
+        """The expert groups ``g`` (``EXPERT_GROUP_SIZE`` experts each, whatever the TP)."""
+
+        return _ranges(self.config.num_experts, self.config.num_experts // EXPERT_GROUP_SIZE)
+
+    @property
+    def expert_group_devices(self) -> tuple[int, ...]:
+        """The device (mesh column) owning each expert group: ``g // (groups / tp)``."""
+
+        groups = len(self.expert_group_ranges)
+        if groups % self.tp_size:
+            raise ValueError(f"{groups} expert groups do not divide over {self.tp_size} devices")
+        return tuple(group // (groups // self.tp_size) for group in range(groups))
 
     @property
     def gdn_qk_head_ranges(self) -> tuple[tuple[int, int], ...]:
-        return _ranges(self.config.gdn_qk_heads, 4)
+        return _ranges(self.config.gdn_qk_heads, self.tp_size)
 
     @property
     def gdn_value_head_ranges(self) -> tuple[tuple[int, int], ...]:
-        return _ranges(self.config.gdn_value_heads, 4)
+        return _ranges(self.config.gdn_value_heads, self.tp_size)
 
     @property
     def qsa_query_head_ranges(self) -> tuple[tuple[int, int], ...]:
-        return _ranges(self.config.qsa_query_heads, 4)
+        return _ranges(self.config.qsa_query_heads, self.tp_size)
 
     @property
-    def qsa_kv_device_groups(self) -> tuple[tuple[int, int], ...]:
-        # KV head 0 serves Q heads 0..11 on devices 0/1; KV head 1 serves
-        # Q heads 12..23 on devices 2/3.
-        return ((0, 1), (2, 3))
+    def qsa_kv_head_ranges(self) -> tuple[tuple[int, int], ...]:
+        """The KV heads device ``d`` stores: those its query heads attend through (GQA, 12 query heads per KV head).
+
+        TP4 ``((0,1),(0,1),(1,2),(1,2))`` (each KV head on a device pair), TP2 ``((0,1),(1,2))`` (one KV head per
+        device), TP1 ``((0,2),)`` (both KV heads on the one device)."""
+
+        group = self.config.qsa_query_heads // self.config.qsa_kv_heads
+        return tuple((start // group, -(-end // group)) for start, end in self.qsa_query_head_ranges)
+
+    @property
+    def qsa_kv_device_groups(self) -> tuple[tuple[int, ...], ...]:
+        """Per KV head, the devices that store it: TP4 ``((0, 1), (2, 3))`` (KV head 0 serves Q heads 0..11 on devices
+        0/1, KV head 1 Q heads 12..23 on devices 2/3); TP2 ``((0,), (1,))``; TP1 ``((0,), (0,))``."""
+
+        return tuple(
+            tuple(device for device, (start, end) in enumerate(self.qsa_kv_head_ranges) if start <= head < end)
+            for head in range(self.config.qsa_kv_heads)
+        )
 
     @property
     def index_query_head_ranges(self) -> tuple[tuple[int, int], ...]:
-        return _ranges(self.config.index_query_heads, 4)
+        """The indexer query heads per device: one at TP4, two at TP2, all four at TP1."""
+
+        return _ranges(self.config.index_query_heads, self.tp_size)
 
     @property
     def index_key_replicas(self) -> tuple[int, ...]:
-        return (0, 1, 2, 3)
+        """The devices holding a replica of the (one) index key projection: every device."""
+
+        return tuple(range(self.tp_size))
 
     @property
     def ple_result_ranges(self) -> tuple[tuple[int, int], ...]:

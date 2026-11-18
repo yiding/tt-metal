@@ -34,6 +34,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import (
     CHUNK_ROWS,
     LONG_CHUNK_ROWS,
     MESH_SHAPE,
+    TP_SIZE,
     Qwen38MeshContract,
     Qwen38TTNNDevicePosition,
     Qwen38TTNNDevicePositionRow,
@@ -43,6 +44,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import (
     replicate_tensor_2d_mesh_mapper,
     require_lane_count,
     require_rope_shift,
+    require_tp4,
     tensor_metadata,
 )
 from models.demos.blackhole.qwen38_flash_next.ttnn.embedding import (
@@ -75,7 +77,6 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.ple import (
     Qwen38TTNNPLERowsPreparedInput,
 )
 
-TP_SIZE = 4
 HIDDEN_SIZE = 2560
 LOCAL_HIDDEN_SIZE = HIDDEN_SIZE // TP_SIZE
 RESIDUAL_BRANCHES = 4
@@ -2261,6 +2262,7 @@ class Qwen38TTNNTextModel:
         """The host tensor of a chunk's feature rows (``vision_splice.feature_rows_image``: ``[1,1,rows,2560]`` BF16),
         hidden-sharded for the copy into a chunk's persistent feature rows (the backbone's or the MTP extension's)."""
 
+        require_tp4("vision")
         return ttnn.from_torch(
             feature_image,
             dtype=ttnn.bfloat16,
@@ -2819,6 +2821,7 @@ class Qwen38TTNNTextModel:
         """Allocate the position row, every layer's lane state, the lane constants and the host-written inputs of
         B lanes (before any capture).  The first call also builds the model-lifetime generic constants."""
 
+        require_tp4("concurrent lanes")
         self._require_healthy()
         lanes = require_lane_count(lanes, label="text-model lanes")
         if self.rope_table is None:
@@ -3221,9 +3224,12 @@ def validate_model_static_contract() -> None:
         QSA_COMPRESS_RATIO,
         ROPE_THETA,
         MAX_CONTEXT,
-    ) != (4, 48, 2560, 640, 4, 248320, 62080, 64, 4, 10_000_000, 262144):
+    ) != (TP_SIZE, 48, 2560, 2560 // TP_SIZE, 4, 248320, 248320 // TP_SIZE, 64, 4, 10_000_000, 262144) or (
+        TP_SIZE not in (1, 2, 4)
+    ):
         raise RuntimeError("Qwen3.8 TTNN text-model geometry drifted")
-    if RESIDUAL_LOCAL_SHAPE != (1, 4, 1, 640) or BLOCK_LOCAL_SHAPE != (1, 1, 1, 640):
+    local_hidden = 2560 // TP_SIZE
+    if RESIDUAL_LOCAL_SHAPE != (1, 4, 1, local_hidden) or BLOCK_LOCAL_SHAPE != (1, 1, 1, local_hidden):
         raise RuntimeError("Qwen3.8 TTNN text-model local shapes drifted")
     if EXPECTED_LAYER_PATTERN != tuple(LAYER_PATTERN) or len(EXPECTED_LAYER_PATTERN) != BACKBONE_LAYERS:
         raise RuntimeError("Qwen3.8 TTNN text-model layer order drifted")
@@ -3231,7 +3237,12 @@ def validate_model_static_contract() -> None:
         range(3, BACKBONE_LAYERS, QSA_COMPRESS_RATIO)
     ):
         raise RuntimeError("Qwen3.8 TTNN QSA layer locations drifted")
-    if EXPECTED_VOCAB_RANGES != ((0, 62080), (62080, 124160), (124160, 186240), (186240, 248320)):
+    expected_vocab_ranges = {
+        4: ((0, 62080), (62080, 124160), (124160, 186240), (186240, 248320)),
+        2: ((0, 124160), (124160, 248320)),
+        1: ((0, 248320),),
+    }[TP_SIZE]
+    if EXPECTED_VOCAB_RANGES != expected_vocab_ranges:
         raise RuntimeError("Qwen3.8 TTNN vocabulary placement drifted")
     # The split: HEAD is GDN-only (reads no position), the first TAIL layer is the PLE consumer.
     if GENERIC_HEAD_LAYERS != 1 or GENERIC_HEAD_LAYERS != PLE_CHECKPOINT_LAYER:
@@ -3239,7 +3250,7 @@ def validate_model_static_contract() -> None:
     if set(EXPECTED_LAYER_PATTERN[:GENERIC_HEAD_LAYERS]) != {"linear_attention"}:
         raise RuntimeError("Qwen3.8 TTNN HEAD layers must all be GDN layers")
     if [(handoff.name, handoff.shape, handoff.padded_shape) for handoff in GENERIC_HEAD_HANDOFF] != [
-        ("layer_0_output_residual", (1, 4, 1, 640), (1, 4, 32, 640))
+        ("layer_0_output_residual", (1, 4, 1, local_hidden), (1, 4, 32, local_hidden))
     ]:
         raise RuntimeError("Qwen3.8 TTNN HEAD/TAIL handoff drifted")
 

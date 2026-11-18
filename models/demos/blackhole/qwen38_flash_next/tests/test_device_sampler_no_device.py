@@ -454,7 +454,16 @@ def test_reference_agrees_with_the_host_sampler_except_at_quantization_boundarie
             for _ in range(8):
                 uniform = stream.next_uniform()
                 expected = ds.device_sampler_reference(values, ids, policy, uniform)
-                host = sample_candidates(row, parameters, generator=_one_shot(uniform))
+                try:
+                    host = sample_candidates(row, parameters, generator=_one_shot(uniform))
+                except Qwen38CandidateFallback:
+                    # TP1 reads one shard's 32 candidates: a top-k at the row width reaches its floor and the host
+                    # sampler takes the (exact) full vocabulary. Its guard is the conservative one (the kept top-k
+                    # minimum against the floor); the device's guards the kept set, so it may serve a step whose
+                    # floor ties only the candidates outside the kept set.
+                    assert TP_SIZE == 1 and policy.top_k == SAMPLING_CANDIDATES_PER_DEVICE, (policy, expected)
+                    classes["full_vocabulary_fallback"] += 1
+                    continue
                 assert host.uniform == uniform
                 total += 1
                 if host.token_id == expected.token_id:

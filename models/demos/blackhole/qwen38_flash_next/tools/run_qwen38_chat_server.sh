@@ -1,13 +1,21 @@
 #!/usr/bin/env bash
-# Start the Qwen3.8-Flash-Next chat server on one 1x4 mesh of Blackhole chips, from this checkout's build.
+# Start the Qwen3.8-Flash-Next chat server on one 1x4 mesh of Blackhole chips (or the hybrid 1x2 / 1x1 meshes of two
+# p150 cards), from this checkout's build.
 #
-#   tools/run_qwen38_chat_server.sh --profile tt-quietbox|p150-line|qb2 --checkpoint DIR --cache-root DIR [options]
+#   tools/run_qwen38_chat_server.sh --profile tt-quietbox|p150-line|qb2|p150-x2-tp2|p150-x2-tp1 --checkpoint DIR
+#                                   --cache-root DIR [options]
 #
 #   --profile tt-quietbox   QuietBox, 4x p150b in an ethernet ring (verified; opened as a 1x4 line through the shipped
 #                           mesh graph descriptor)
 #   --profile p150-line     4x p150 in one host as an ethernet line, ttnn's default descriptor; the route is
 #                           derived at start
 #   --profile qb2           p300-based box (QuietBox 2, or a 4x p300 host with --instance 0|1) -- UNTESTED, see README
+#   --profile p150-x2-tp2   two p150 joined by one 400G cable: TP2 on the 1x2 line (FABRIC_1D, the shipped two-channel
+#                           descriptor); text prefill and single-stream decode only (no --mtp, --lanes or images)
+#   --profile p150-x2-tp1   one p150 (UMD's first card: KMD node 1 on the q38fn box): TP1 on the 1x1 mesh, no fabric;
+#                           same scope as tp2
+#                           (both export QWEN38_TP; QWEN38_TTNN_CHECKOUT names the checkout whose build provides ttnn
+#                           when it is not this one, e.g. a jj workspace of the model sharing one tt-metal build)
 #   --devices A,B,C,D       run p150-line on these four KMD device nodes (four chips of a larger host); a container
 #                           that presents exactly four nodes runs p150-line on them without it
 #   --checkpoint DIR        the ModelScope checkpoint directory (tools/download_checkpoint.py)
@@ -62,7 +70,7 @@ readonly SERVER="$HERE/qwen38_chat_server.py"
 readonly DEVICE_ROOT=/dev/tenstorrent
 
 die() { printf 'run_qwen38_chat_server: %s\n' "$*" >&2; exit 2; }
-usage() { sed -n '2,52p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+usage() { sed -n '2,59p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 
 profile= instance=0 devices= checkpoint= cache_root= allocated_context=32768 mtp= port=8000 host=0.0.0.0 long_chunks=
 prefill_slab=
@@ -113,13 +121,19 @@ done
 [[ "$stall_seconds" =~ ^[0-9]+$ ]] || die "--stall-seconds must be a whole number of seconds (0 disables the watchdog)"
 [[ -z "$lanes" || "$lanes" =~ ^[1-9][0-9]*$ ]] || die "--lanes must be a positive integer"
 [[ -z "$acceptance" || -z "$acceptance_prompts" ]] || die "--acceptance and --acceptance-prompts are alternatives"
-[[ -z "${TT_METAL_HOME:-}" || "$(cd -- "$TT_METAL_HOME" && pwd -P)" == "$REPO_ROOT" ]] \
-    || die "TT_METAL_HOME=$TT_METAL_HOME is not this checkout ($REPO_ROOT); unset it or run that checkout's launcher"
+# The checkout whose build provides ttnn: this one, or QWEN38_TTNN_CHECKOUT (a model workspace sharing one build).
+TTNN_ROOT="$REPO_ROOT"
+if [[ -n "${QWEN38_TTNN_CHECKOUT:-}" ]]; then
+    TTNN_ROOT="$(cd -- "$QWEN38_TTNN_CHECKOUT" && pwd -P)" || die "QWEN38_TTNN_CHECKOUT=$QWEN38_TTNN_CHECKOUT is not a directory"
+fi
+readonly TTNN_ROOT
+[[ -z "${TT_METAL_HOME:-}" || "$(cd -- "$TT_METAL_HOME" && pwd -P)" == "$TTNN_ROOT" ]] \
+    || die "TT_METAL_HOME=$TT_METAL_HOME is not the ttnn checkout ($TTNN_ROOT); unset it or run that checkout's launcher"
 for name in checkpoint cache_root acceptance_prompts python agreement_reference agreement_full_logits; do
     [[ -z "${!name}" || "${!name}" == /* ]] || printf -v "$name" '%s/%s' "$PWD" "${!name}"
 done
 cd "$REPO_ROOT"  # from here on the real ttnn package comes first, not the model's own ttnn/
-python=${python:-$REPO_ROOT/python_env/bin/python}
+python=${python:-$TTNN_ROOT/python_env/bin/python}
 [[ -x "$python" ]] || die "no python at $python: build this checkout (build_metal.sh, create_venv.sh) or pass --python"
 
 case "$profile" in
@@ -142,22 +156,32 @@ case "$profile" in
         printf 'run_qwen38_chat_server: the qb2 profile is UNTESTED (no QuietBox 2 was available); the first run prints the derived route to pin\n' >&2
         if [[ "$instance" == 0 ]]; then hardware_profile=tt-quietbox-2 visible_devices=0,1,2,3; else hardware_profile=tt-quietbox-2-instance-1 visible_devices=4,5,6,7; fi
         descriptor="$HERE/qb2_p300_1x4_line_mesh_graph_descriptor.textproto" ;;
-    *) die "--profile must be tt-quietbox, p150-line or qb2" ;;
+    p150-x2-tp2)
+        [[ "$instance" == 0 && -z "$devices" ]] || die "--instance and --devices do not apply to --profile p150-x2-tp2"
+        hardware_profile=p150-x2-tp2 visible_devices=0,1 tp=2
+        descriptor="$HERE/p150_x2_400g_1x2_line_mesh_graph_descriptor.textproto" ;;
+    p150-x2-tp1)
+        [[ "$instance" == 0 && -z "$devices" ]] || die "--instance and --devices do not apply to --profile p150-x2-tp1"
+        # one card shown to the process (UMD's index 0), no descriptor: the 1x2 one cannot embed into one chip, and an
+        # inherited one is unset below
+        hardware_profile=p150-x2-tp1 visible_devices=0 tp=1 descriptor= ;;
+    *) die "--profile must be tt-quietbox, p150-line, qb2, p150-x2-tp2 or p150-x2-tp1" ;;
 esac
+tp=${tp:-4}
 
 # -- the checkout identity the server admits (printed here, proven there) -----------------------------------------
-if [[ -e "$REPO_ROOT/.git" ]]; then
-    head=$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null) || die "$REPO_ROOT is not a git checkout"
-    dirty=$(git -C "$REPO_ROOT" status --porcelain=v1 --untracked-files=no | wc -l | tr -d ' ')
+if [[ -e "$TTNN_ROOT/.git" ]]; then
+    head=$(git -C "$TTNN_ROOT" rev-parse HEAD 2>/dev/null) || die "$TTNN_ROOT is not a git checkout"
+    dirty=$(git -C "$TTNN_ROOT" status --porcelain=v1 --untracked-files=no | wc -l | tr -d ' ')
 else  # a tree without git history, such as a CI image: the server admits the head declared in QWEN38_TT_METAL_SHA
     head=${QWEN38_TT_METAL_SHA:-} dirty=0
     [[ "$head" =~ ^[0-9a-f]{40}$ ]] \
-        || die "$REPO_ROOT has no git history: set QWEN38_TT_METAL_SHA to the commit it was built from"
+        || die "$TTNN_ROOT has no git history: set QWEN38_TT_METAL_SHA to the commit it was built from"
 fi
 extension=$("$python" -c 'import ttnn._ttnn as m; print(m.__file__)') || die "$python cannot import ttnn"
 case "$(readlink -f -- "$extension")" in
-    "$REPO_ROOT"/*) ;;
-    *) die "$python imports ttnn from $extension, not from this checkout; build it or pass the checkout's --python" ;;
+    "$TTNN_ROOT"/*) ;;
+    *) die "$python imports ttnn from $extension, not from $TTNN_ROOT; build it or pass the checkout's --python" ;;
 esac
 
 # -- caches, run directory, environment ---------------------------------------------------------------------------------
@@ -166,9 +190,14 @@ caches="$cache_root/caches/$label"
 run_dir="$cache_root/runs/q38-chat-server-$hardware_profile-$(date -u +%Y%m%dT%H%M%SZ)-$$"
 mkdir -p "$caches/components" "$cache_root/caches/bf4-experts" "$caches/model-io" "$cache_root/jit-cache" "$run_dir/tmp"
 
-export TT_METAL_HOME="$REPO_ROOT"
+export TT_METAL_HOME="$TTNN_ROOT"
 export TT_VISIBLE_DEVICES="$visible_devices"
-[[ -z "$descriptor" ]] || export TT_MESH_GRAPH_DESC_PATH="$descriptor"
+export QWEN38_TP="$tp"
+if [[ -n "$descriptor" ]]; then
+    export TT_MESH_GRAPH_DESC_PATH="$descriptor"
+elif [[ "$tp" != 4 ]]; then
+    unset TT_MESH_GRAPH_DESC_PATH  # the 1x1 mesh: an inherited (two-card) descriptor cannot embed into one chip
+fi
 export TT_METAL_TRACE_ALLOC_TRACKING=1
 export TT_METAL_CACHE="$cache_root/jit-cache"
 export TT_METAL_LOGS_PATH="$run_dir/metal-logs"
@@ -225,7 +254,7 @@ fi
 
 printf 'run_qwen38_chat_server: checkout %s (%s) head %s%s\n' "$REPO_ROOT" "$(git -C "$REPO_ROOT" rev-parse --abbrev-ref HEAD 2>/dev/null)" "$head" "$([[ "$dirty" == 0 ]] || printf ' (%s modified files)' "$dirty")" >&2
 printf 'run_qwen38_chat_server: python %s, ttnn extension %s\n' "$python" "$extension" >&2
-printf 'run_qwen38_chat_server: profile %s devices %s context %s run %s\n' "$hardware_profile" "$visible_devices" "$allocated_context" "$run_dir" >&2
+printf 'run_qwen38_chat_server: profile %s devices %s TP%s context %s run %s\n' "$hardware_profile" "$visible_devices" "$tp" "$allocated_context" "$run_dir" >&2
 [[ -z "${QWEN38_DENSE_WEIGHT_DTYPE:-}" ]] || printf 'run_qwen38_chat_server: QWEN38_DENSE_WEIGHT_DTYPE=%s (resident dense matmul weights; default bf8)\n' "$QWEN38_DENSE_WEIGHT_DTYPE" >&2
 if [[ -n "$serve_seconds" ]]; then
     exec timeout --signal=TERM "$serve_seconds" "$python" "$SERVER" "${args[@]}"

@@ -35,13 +35,13 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.builder import (
     Qwen38CacheRoots,
     Qwen38TTNNBuilder,
 )
-from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import Qwen38MeshContract
+from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import MESH_SHAPE, TP_SIZE, Qwen38MeshContract
 from models.demos.blackhole.qwen38_flash_next.ttnn.embedding import (
     PINNED_CHECKPOINT_REVISION,
     PINNED_TENSOR_MANIFEST_SHA256,
 )
 
-EXPECTED_MESH_SHAPE = (1, 4)
+EXPECTED_MESH_SHAPE = MESH_SHAPE  # (1, TP): the 1x4 release mesh, or the hybrid 1x2 / 1x1
 EXPECTED_SLOTS = tuple(("backbone", index) for index in range(BACKBONE_LAYERS)) + (("mtp", 0),)
 
 Marker = Callable[[str], None]
@@ -142,7 +142,7 @@ def prepare_live_decode(
     runtime_extension: Path,
     runtime_sha256: str,
     allocated_context: int = RESIDENT_MAX_QSA_CACHE_CAPACITY,
-    physical_ids: tuple[int, int, int, int],
+    physical_ids: tuple[int, ...],
     marker: Marker | None = None,
 ) -> Qwen38PreparedLiveDecode:
     """Bind every software input before the caller opens its mesh.
@@ -157,11 +157,11 @@ def prepare_live_decode(
     _require_hex(runtime_sha256, 64, "runtime_sha256")
     if (
         not isinstance(physical_ids, tuple)
-        or len(physical_ids) != 4
+        or len(physical_ids) != TP_SIZE
         or any(isinstance(value, bool) or type(value) is not int or value < 0 for value in physical_ids)
-        or len(set(physical_ids)) != 4
+        or len(set(physical_ids)) != TP_SIZE
     ):
-        raise ValueError(f"physical_ids must be four distinct non-negative ints, got {physical_ids!r}")
+        raise ValueError(f"physical_ids must be {TP_SIZE} distinct non-negative ints, got {physical_ids!r}")
     if allocated_context not in RESIDENT_QSA_CACHE_CAPACITIES:
         raise ValueError(f"allocated_context must be one of {RESIDENT_QSA_CACHE_CAPACITIES}, got {allocated_context!r}")
 

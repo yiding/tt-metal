@@ -20,7 +20,7 @@ import ttnn
 from .. import program as fp
 
 NAME = "gr_fold"
-TP_SIZE = 4
+TP_SIZE = 4  # the TP4 layout this kernel is written for; refused at TP1 / TP2 (registry.TP_ADMITTED)
 TP_AXIS = 1
 SEM_GO, SEM_SCRATCH, SEM_DONE = (
     0,

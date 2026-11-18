@@ -1,11 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
-"""Exact TP4 gated residual for Qwen3.8-Flash-Next decode.
+"""Exact TP gated residual for Qwen3.8-Flash-Next decode (TP4; TP2 and TP1 by the same chain).
 
-The persistent residual is ``[1, 4, 1, 640]`` per coordinate (dim 1: the four hyper-connection branches, each holding
-the coordinate's hidden slice); its tiles also read as one flat ``[1, 1, 1, 2560]`` (branch, local hidden) row for the
-decode matmuls. The 1/4 branch mean is folded into the RMS gamma (a power-of-two scale is exact in BF16). The down and
+The persistent residual is ``[1, 4, 1, H/TP]`` per coordinate (dim 1: the four hyper-connection branches, each holding
+the coordinate's hidden slice; 640 at TP4); its tiles also read as one flat ``[1, 1, 1, 4 * H/TP]`` (branch, local
+hidden) row for the decode matmuls (2560 at TP4). The 1/4 branch mean is folded into the RMS gamma (a power-of-two scale is exact in BF16). The down and
 injection projections are row-parallel: their outputs are partial sums until the explicit all-reduce.
 """
 
@@ -26,9 +26,14 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import (
     CHUNK_ROW_COUNTS,
     CHUNK_ROWS,
     MESH_SHAPE,
+    TP_AXIS,
+    TP_COLLECTIVES,
+    TP_SIZE,
     Qwen38MeshContract,
+    TPCollectives,
     TensorPlacement,
     is_slab_rows,
+    mesh_cache_label,
     replicate_tensor_2d_mesh_mapper,
     require_lane_count,
     same_buffer,
@@ -41,8 +46,8 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.decode_matmul import (
 )
 from models.demos.blackhole.qwen38_flash_next.ttnn.prefill_dense import Qwen38TTNNPrefillDense
 
-TP_AXIS = 1
-TP_SIZE = 4
+# The TP-axis collectives through this module's ttnn (TP1: identities; see contracts.TPCollectives).
+_tp = TPCollectives(globals())
 HIDDEN_SIZE = 2560
 LOCAL_HIDDEN_SIZE = HIDDEN_SIZE // TP_SIZE
 RESIDUAL_BRANCHES = 4
@@ -163,14 +168,13 @@ def _cache_dir(
         raise ValueError("GR layer index must be nonnegative")
     if len(tt_metal_sha) != 40 or any(character not in "0123456789abcdef" for character in tt_metal_sha):
         raise ValueError(f"tt_metal_sha must be a lowercase 40-hex revision, got {tt_metal_sha!r}")
-    physical = "-".join(str(value) for value in mesh_contract.physical_ids)
     path = (
         Path(root).resolve()
         / "gr"
         / f"index-{INDEX_SHA256}"
         / f"config-{checkpoint.config.config_sha256}"
         / f"tt-metal-{tt_metal_sha}"
-        / f"mesh-1x4-physical-{physical}"
+        / mesh_cache_label(mesh_contract.physical_ids)
         / namespace
         / f"layer-{layer_index:02d}"
         / f"{block}-gr"
@@ -411,7 +415,7 @@ class Qwen38TTNNGatedResidualState:
 
 
 class Qwen38TTNNGatedResidual:
-    """One exact global-B1 TP4 gated-residual module."""
+    """One exact global-B1 TP gated-residual module (TP4; TP2 and TP1 run the composed chain)."""
 
     # The prefill slab's dense linears (ttnn/prefill_dense); the decode linears never read it.
     prefill_dense: Qwen38TTNNPrefillDense | None = None
@@ -524,37 +528,37 @@ class Qwen38TTNNGatedResidual:
                 f"got {_shape(tensor)}/{_padded_shape(tensor)} {tensor.dtype} {tensor.layout}"
             )
         if self.collective_topology != ttnn.Topology.Linear:
-            raise RuntimeError("GR partial reduction is qualified only for TP4 Linear topology")
+            raise RuntimeError("GR partial reduction is qualified only for the Linear topology")
         if self.tt_ccl is None:
             raise RuntimeError("GR partial reduction requires the builder-owned TT-CCL manager")
-        num_links = self.tt_ccl.get_num_links(TP_AXIS)
-        if type(num_links) is not int or num_links < 1:
-            raise RuntimeError(f"GR partial reduction received invalid TP-axis link count {num_links!r}")
+        if not TP_COLLECTIVES:
+            # TP1: the one device's partial is the whole sum (a copy: the caller releases its partial).
+            reduced = ttnn.clone(tensor, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        else:
+            num_links = self.tt_ccl.get_num_links(TP_AXIS)
+            if type(num_links) is not int or num_links < 1:
+                raise RuntimeError(f"GR partial reduction received invalid TP-axis link count {num_links!r}")
 
-        original_shape = tensor.shape
-        gathered = ttnn.experimental.all_gather_async(
-            tensor,
-            persistent_output_buffer=None,
-            dim=0,
-            multi_device_global_semaphore=self.tt_ccl.get_and_cycle_ag_semaphore_handles(TP_AXIS),
-            num_links=num_links,
-            cluster_axis=TP_AXIS,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            topology=ttnn.Topology.Linear,
-            barrier_semaphore=self.tt_ccl.get_and_cycle_barrier_semaphore_handle(TP_AXIS),
-            chunks_per_sync=1,
-            num_workers_per_link=1,
-            num_buffers_per_channel=2,
-        )
-        reduced = ttnn.experimental.fast_reduce_nc(
-            gathered,
-            dims=[0],
-            output=None,
-            compute_kernel_config=self.compute_config,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        )
-        reduced = ttnn.reshape(reduced, original_shape, reduced.padded_shape)
-        _deallocate(gathered)
+            original_shape = tensor.shape
+            gathered = _tp.all_gather_async(
+                tensor,
+                dim=0,
+                tt_ccl=self.tt_ccl,
+                num_links=num_links,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                chunks_per_sync=1,
+                num_workers_per_link=1,
+                num_buffers_per_channel=2,
+            )
+            reduced = ttnn.experimental.fast_reduce_nc(
+                gathered,
+                dims=[0],
+                output=None,
+                compute_kernel_config=self.compute_config,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+            reduced = ttnn.reshape(reduced, original_shape, reduced.padded_shape)
+            _deallocate(gathered)
         self.mesh_contract.validate_tensor(reduced, placement=TensorPlacement.REPLICATED)
         if (
             _shape(reduced) != expected_shape
@@ -586,16 +590,13 @@ class Qwen38TTNNGatedResidual:
         )
         stats = ttnn.reshape(stats, (1, RESIDUAL_BRANCHES, 1, 32))
         self.mesh_contract.validate_tensor(stats, placement=TensorPlacement.HIDDEN_SHARDED, shard_dim=3)
-        gathered_stats = ttnn.all_gather(
-            stats,
-            dim=3,
-            cluster_axis=TP_AXIS,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        )
-        _deallocate(stats)
+        # TP1: the local statistics are the global ones (consumed in place, no copy).
+        gathered_stats = _tp.all_gather(stats, dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG, consume=True)
         self.mesh_contract.validate_tensor(gathered_stats, placement=TensorPlacement.REPLICATED)
         if _shape(gathered_stats) != (1, RESIDUAL_BRANCHES, 1, 32 * TP_SIZE):
-            raise RuntimeError(f"GR gathered RMS statistics have shape {_shape(gathered_stats)}, expected [1,4,1,128]")
+            raise RuntimeError(
+                f"GR gathered RMS statistics have shape {_shape(gathered_stats)}, expected [1,4,1,{32 * TP_SIZE}]"
+            )
         unit = ttnn.rms_norm_post_all_gather(
             residual,
             gathered_stats,
@@ -784,11 +785,12 @@ class Qwen38TTNNGatedResidual:
         )
         stats = ttnn.reshape(stats, (1, RESIDUAL_BRANCHES, rows, 32))
         self.mesh_contract.validate_tensor(stats, placement=TensorPlacement.HIDDEN_SHARDED, shard_dim=3)
-        gathered_stats = ttnn.all_gather(stats, dim=3, cluster_axis=TP_AXIS, memory_config=dram)
-        _deallocate(stats)
+        gathered_stats = _tp.all_gather(stats, dim=3, memory_config=dram, consume=True)
         self.mesh_contract.validate_tensor(gathered_stats, placement=TensorPlacement.REPLICATED)
         if _shape(gathered_stats) != (1, RESIDUAL_BRANCHES, rows, 32 * TP_SIZE):
-            raise RuntimeError(f"GR rows RMS statistics have shape {_shape(gathered_stats)}, expected [1,4,{rows},128]")
+            raise RuntimeError(
+                f"GR rows RMS statistics have shape {_shape(gathered_stats)}, expected [1,4,{rows},{32 * TP_SIZE}]"
+            )
         unit = ttnn.rms_norm_post_all_gather(
             residual_rows,
             gathered_stats,
@@ -845,7 +847,7 @@ class Qwen38TTNNGatedResidual:
                 f"expected {flat_rows_shape} in the down+inject activation layout"
             )
         if self.collective_topology != ttnn.Topology.Linear or self.tt_ccl is None:
-            raise RuntimeError("GR rows partial reduction requires the TP4 Linear topology and the TT-CCL manager")
+            raise RuntimeError("GR rows partial reduction requires the Linear topology and the TT-CCL manager")
 
         slab = is_slab_rows(rows)
         normalized_tiles = (
@@ -901,32 +903,30 @@ class Qwen38TTNNGatedResidual:
         # The 1-row partial reduction over the row tiles: the same gather + fast reduce, the logical shape already the
         # padded one. The slab gathers the same [4, rows, 384] fp32 bytes in the same page order with the generic
         # all_gather, which is faster there than the async op.
-        if slab:
-            gathered = ttnn.all_gather(partial, dim=0, cluster_axis=TP_AXIS, memory_config=dram)
+        if not TP_COLLECTIVES:
+            reduced = partial  # TP1: the one device's partial is the whole sum
         else:
-            gathered = ttnn.experimental.all_gather_async(
-                partial,
-                persistent_output_buffer=None,
-                dim=0,
-                multi_device_global_semaphore=self.tt_ccl.get_and_cycle_ag_semaphore_handles(TP_AXIS),
-                num_links=self.tt_ccl.get_num_links(TP_AXIS),
-                cluster_axis=TP_AXIS,
-                memory_config=dram,
-                topology=ttnn.Topology.Linear,
-                barrier_semaphore=self.tt_ccl.get_and_cycle_barrier_semaphore_handle(TP_AXIS),
-                chunks_per_sync=1,
-                num_workers_per_link=1,
-                num_buffers_per_channel=2,
+            if slab:
+                gathered = _tp.all_gather(partial, dim=0, memory_config=dram)
+            else:
+                gathered = _tp.all_gather_async(
+                    partial,
+                    dim=0,
+                    tt_ccl=self.tt_ccl,
+                    memory_config=dram,
+                    chunks_per_sync=1,
+                    num_workers_per_link=1,
+                    num_buffers_per_channel=2,
+                )
+            _deallocate(partial)
+            if slab and _shape(gathered) != (TP_SIZE, 1, rows, PARTIAL_WIDTH):
+                raise RuntimeError(
+                    f"GR rows partial gather returned {_shape(gathered)}, expected [{TP_SIZE},1,{rows},{PARTIAL_WIDTH}]"
+                )
+            reduced = ttnn.experimental.fast_reduce_nc(
+                gathered, dims=[0], output=None, compute_kernel_config=self.compute_config, memory_config=dram
             )
-        _deallocate(partial)
-        if slab and _shape(gathered) != (TP_SIZE, 1, rows, PARTIAL_WIDTH):
-            raise RuntimeError(
-                f"GR rows partial gather returned {_shape(gathered)}, expected [4,1,{rows},{PARTIAL_WIDTH}]"
-            )
-        reduced = ttnn.experimental.fast_reduce_nc(
-            gathered, dims=[0], output=None, compute_kernel_config=self.compute_config, memory_config=dram
-        )
-        _deallocate(gathered)
+            _deallocate(gathered)
         if rows < CHUNK_ROWS and _shape(reduced) == partial_rows_padded:
             reduced = ttnn.reshape(reduced, partial_rows_shape, reduced.padded_shape)  # the tile reported as rows
         self.mesh_contract.validate_tensor(reduced, placement=TensorPlacement.REPLICATED)

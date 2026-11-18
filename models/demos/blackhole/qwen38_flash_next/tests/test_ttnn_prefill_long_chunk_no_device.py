@@ -123,7 +123,8 @@ def test_gdn_long_chunk_matches_four_chunks_and_commits_every_row(expect_error, 
     assert torch.count_nonzero(constants.row_mask_fp32.torch_shards()[0]) == 128
     rows_state = module.allocate_rows_state(constants, history=short_state.history)
     assert rows_state.history is short_state.history and not rows_state.owns_history
-    assert rows_state.qkv.shape == (1, 1, 128, 2560) and rows_state.q.shape == (1, 128, 12, 128)
+    # per device: q|k|v = (2 * 16 * 128 + 48 * 128) / TP columns, 48 / TP value heads (GQA-expanded q)
+    assert rows_state.qkv.shape == (1, 1, 128, 10240 // TP) and rows_state.q.shape == (1, 128, 48 // TP, 128)
     with expect_error(RuntimeError):  # allow-pytest.raises: a 32-row hidden tile is not the 128-row input
         module.forward_rows(hidden_sharded(torch.zeros(1, 32, 2560).to(torch.bfloat16)), state_long, rows_state)
     result = module.forward_rows(hidden_sharded(hidden), state_long, rows_state)
@@ -132,7 +133,7 @@ def test_gdn_long_chunk_matches_four_chunks_and_commits_every_row(expect_error, 
     long_output = cat_shards(result.hidden_rows, 3)
     assert long_output.shape == (1, 1, 128, 2560) and result.hidden_rows is rows_state.output
     with expect_error(RuntimeError):  # allow-pytest.raises: the full commit needs the pass's final state
-        module.commit_rows_full(state_long, rows_state, FakeTensor([torch.zeros(1, 12, 1, 128)] * TP, FP32, TILE))
+        module.commit_rows_full(state_long, rows_state, FakeTensor([torch.zeros(1, 48 // TP, 1, 128)] * TP, FP32, TILE))
     module.commit_rows_full(state_long, rows_state, result.final_state)
     assert len(rows_fake.chunk.calls) == four_kernel_calls + 1  # no re-run at the commit
 
@@ -179,7 +180,7 @@ def test_ple_long_chunk_matches_four_chunks_and_commits_the_last_nine_rows(expec
     long_state = module.allocate_rows_state(LONG_CHUNK_ROWS, history=short_state.history)
     assert long_state.history is short_state.history and not long_state.owns_history and long_state.rows == 128
     prepared = module.prepare_rows_input(tokens, long_state)
-    assert prepared.embedding_rows.shape == (1, 1, 128, 640) and len(prepared.contexts) == 129
+    assert prepared.embedding_rows.shape == (1, 1, 128, 2560 // TP) and len(prepared.contexts) == 129
     result = module.forward_prepared_rows(residual_rows(residual), prepared, long_state)
     module.commit_rows_full(long_state)
     long_state.token_context = prepared.contexts[-1]

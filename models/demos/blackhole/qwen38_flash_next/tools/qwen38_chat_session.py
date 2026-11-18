@@ -64,6 +64,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.builder import (
 from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import (
     CHUNK_ROWS,
     FABRIC_CONFIG,
+    FABRIC_CONFIG_NAME,
     LONG_CHUNK_ROWS,
     MESH_SHAPE,
     TP_SIZE,
@@ -1715,10 +1716,12 @@ def resolve_route(hardware_profile: ResidentHardwareProfile) -> tuple[ResidentHa
     descriptor_path = Path(ttnn.cluster.serialize_cluster_descriptor()).resolve(strict=True)
     document = yaml.safe_load(descriptor_path.read_bytes())
     chips_with_mmio = physical_route.parse_chips_with_mmio(
-        document, expected_device_nodes=set(hardware_profile.device_nodes)
+        document,
+        expected_device_nodes=set(hardware_profile.device_nodes),
+        count=len(hardware_profile.device_nodes),
     )
     derivation: dict[str, Any] = {"cluster_descriptor": str(descriptor_path), "chips_with_mmio": chips_with_mmio}
-    if hardware_profile.ethernet_graph == "line":
+    if hardware_profile.ethernet_graph in ("line", "single"):  # one chip is its own (trivial) line
         route = physical_route.derive_canonical_line_route(document, chips_with_mmio)
         derivation["route_derivation"] = physical_route.derive_canonical_line_route.__name__
     else:
@@ -1746,7 +1749,8 @@ def resolve_route(hardware_profile: ResidentHardwareProfile) -> tuple[ResidentHa
 def open_partition_b_mesh(
     marker: Marker, hardware_profile: ResidentHardwareProfile, *, command_queues: int = 1
 ) -> tuple[Any, dict]:
-    """Open the profile's four devices as the logical 1x4 mesh on FABRIC_1D, in the profile's route order.
+    """Open the profile's devices as the logical ``MESH_SHAPE`` (1 x TP) mesh in the profile's route order: FABRIC_1D
+    on the 1x4 and 1x2 lines, no fabric on the 1x1 mesh (TP1 runs no collective).
 
     ``command_queues=2`` opens a second queue for the MTP pass's early rows read; nothing but buffer reads may run on
     it. A check before the fabric enable raises with the fabric untouched; a failure after it disables the fabric
@@ -1756,9 +1760,14 @@ def open_partition_b_mesh(
     if isinstance(command_queues, bool) or type(command_queues) is not int or command_queues not in (1, 2):
         raise Qwen38ChatChainError(f"the mesh opens with 1 or 2 command queues, got {command_queues!r}")
     lane = f"{hardware_profile.host} partition-{hardware_profile.partition.upper()}"
+    chips = len(hardware_profile.device_nodes)
+    if chips != TP_SIZE:
+        raise Qwen38ChatChainError(
+            f"{lane} has {chips} chips but this process runs TP{TP_SIZE} (QWEN38_TP); pick the profile of that width"
+        )
     discovered = (int(ttnn.GetNumAvailableDevices()), int(ttnn.get_num_pcie_devices()), int(ttnn.get_num_devices()))
-    if discovered != (4, 4, 4):
-        raise Qwen38ChatChainError(f"{lane} visibility actual={discovered} expected=(4, 4, 4)")
+    if discovered != (chips,) * 3:
+        raise Qwen38ChatChainError(f"{lane} visibility actual={discovered} expected={(chips,) * 3}")
     descriptor = ttnn._ttnn.multi_device.SystemMeshDescriptor()
     physical_shape = tuple(int(value) for value in descriptor.local_shape())
     if physical_shape != hardware_profile.system_mesh_local_shape or not bool(descriptor.all_local()):
@@ -1804,7 +1813,7 @@ def open_partition_b_mesh(
         "ring_walk_route": derivation.get("ring_walk_route"),
         "ring_walk_agrees": derivation.get("ring_walk_agrees"),
         "cluster_descriptor": derivation["cluster_descriptor"],
-        "fabric_config": "FABRIC_1D",
+        "fabric_config": FABRIC_CONFIG_NAME,
         "collective_topology": "Linear",
         "live_mapping": live_mapping,
         "preopen_runner_lock_proof": lock_proof,
@@ -2553,11 +2562,11 @@ class Qwen38TracedChain:
         # Warm pass, eager, misses allowed: every kernel of the generic body compiles here.
         marker("before-chat-warm-pass")
         ple_context: tuple[int, int] | None = None
-        warm_tokens = [resident_decode.SEQUENTIAL_TRACE_WARM_EMBEDDING_TOKEN_IDS[p % TP_SIZE] for p in range(TP_SIZE)]
+        warm_tokens = list(resident_decode.SEQUENTIAL_TRACE_WARM_EMBEDDING_TOKEN_IDS)  # one per ring residue
         for position in range(resident_decode.SINGLE_TRACE_WARM_POSITIONS):
             # The MTP row takes the next warm token as a prompt token would, the argmax at the last position.
             mtp_next = warm_tokens[position + 1] if position + 1 < len(warm_tokens) else None
-            resolved, ple_context = warm_step(position, warm_tokens[position % TP_SIZE], ple_context, mtp_next=mtp_next)
+            resolved, ple_context = warm_step(position, warm_tokens[position], ple_context, mtp_next=mtp_next)
         synchronize()
         marker("after-chat-warm-pass")
         if warm_hook is not None:

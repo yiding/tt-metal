@@ -29,6 +29,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.builder import RESIDENT_DEFAU
 from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import (
     FABRIC_CONFIG,
     MESH_SHAPE,
+    TP_COLLECTIVES,
     Qwen38MeshContract,
     TensorPlacement,
     replicate_tensor_2d_mesh_mapper,
@@ -37,13 +38,20 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.model import Qwen38TTNNRoPE
 
 HIDDEN_SIZE = 2560
 RESIDUAL_BRANCHES = 4
-# open_partition_b_mesh's parameters (tools/qwen38_chat_session.py) with the second command queue of the MTP form.
+# open_partition_b_mesh's parameters (tools/qwen38_chat_session.py) with the second command queue of the MTP form. The
+# 1x1 mesh (QWEN38_TP=1) opens without fabric.
 DEVICE_PARAMS = {
     "l1_small_size": 24576,
     "num_command_queues": 2,
-    "fabric_config": FABRIC_CONFIG["config"],
-    "reliability_mode": FABRIC_CONFIG["reliability_mode"],
-    "fabric_tensix_config": FABRIC_CONFIG["fabric_tensix_config"],
+    **(
+        {
+            "fabric_config": FABRIC_CONFIG["config"],
+            "reliability_mode": FABRIC_CONFIG["reliability_mode"],
+            "fabric_tensix_config": FABRIC_CONFIG["fabric_tensix_config"],
+        }
+        if TP_COLLECTIVES
+        else {}
+    ),
     "trace_region_size": 0,
 }
 
@@ -80,7 +88,8 @@ class Qwen38TPHarness:
         self.component_cache_root = tmp_path if self.caches is None else self.caches / self.cache_label / "components"
 
     def upload_sharded(self, host: torch.Tensor):
-        """``[1,B,R,2560]`` to the HIDDEN_SHARDED placement: each device its 640-column slice, BF16 DRAM tiles.
+        """``[1,B,R,2560]`` to the HIDDEN_SHARDED placement: each device its 2560/TP-column slice (640 at TP4), BF16
+        DRAM tiles.
         Block activations are ``[1,1,R,2560]``; the layer's branch-major residual is ``[1,4,1,2560]``."""
 
         assert host.ndim == 4 and host.shape[0] == 1 and host.shape[3] == HIDDEN_SIZE, tuple(host.shape)
@@ -108,7 +117,7 @@ class Qwen38TPHarness:
         return tensor
 
     def download_sharded(self, tensor) -> torch.Tensor:
-        """The four device shards concatenated on the hidden axis, FP32."""
+        """The TP device shards concatenated on the hidden axis, FP32."""
 
         return torch.cat([ttnn.to_torch(shard).to(torch.float32) for shard in ttnn.get_device_tensors(tensor)], dim=3)
 

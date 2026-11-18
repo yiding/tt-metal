@@ -1,0 +1,350 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+
+"""The TP base layer at the process width (``QWEN38_TP`` = 1, 2 or 4; run this file at each): the TP collectives'
+TP1 identities, the fused-kernel TP admission, the decode-matmul program choices at TP != 4, the 1- and 2-chip routes
+and the p150 x2 profiles, and the composed gated residual / final mixer chains on the torch fake against the ``tt/``
+oracles (random weights, the real module code, the fake's collectives over 1 x TP shards).
+
+    QWEN38_TP=2 pytest models/demos/blackhole/qwen38_flash_next/tests/test_tp_base_no_device.py
+"""
+
+from __future__ import annotations
+
+import math
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from models.demos.blackhole.qwen38_flash_next.config import Qwen38Placement
+from models.demos.blackhole.qwen38_flash_next.tests.helpers.torch_ttnn import (
+    BF16,
+    FP32,
+    TILE,
+    TP,
+    FakeContract,
+    FakeTensor,
+    cat_shards,
+    make_gr_ttnn,
+    sharded,
+    use_tile_padding,
+)
+from models.demos.blackhole.qwen38_flash_next.tools import hardware_profiles
+from models.demos.blackhole.qwen38_flash_next.tools.physical_route import (
+    PhysicalRouteError,
+    derive_canonical_line_route,
+    parse_chips_with_mmio,
+    route_device_nodes,
+)
+from models.demos.blackhole.qwen38_flash_next.tt.gr import Qwen38GatedResidual, Qwen38GatedResidualWeights
+from models.demos.blackhole.qwen38_flash_next.tt.model import Qwen38FinalMixer
+from models.demos.blackhole.qwen38_flash_next.tt.model import Qwen38FinalMixerWeights as FinalMixerSource
+from models.demos.blackhole.qwen38_flash_next.ttnn import contracts
+from models.demos.blackhole.qwen38_flash_next.ttnn import decode_matmul as decode_matmul_module
+from models.demos.blackhole.qwen38_flash_next.ttnn import final_mixer as final_mixer_module
+from models.demos.blackhole.qwen38_flash_next.ttnn import fused
+from models.demos.blackhole.qwen38_flash_next.ttnn import gr as gr_module
+from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import (
+    MESH_SHAPE,
+    TP_SIZE,
+    Qwen38MeshContract,
+    Qwen38TPUnsupported,
+    TPCollectives,
+    mesh_cache_label,
+    require_tp4,
+)
+
+HIDDEN = 2560
+BRANCHES = 4
+RANK = 320
+LOCAL = HIDDEN // TP
+
+
+def test_the_process_width_drives_the_mesh_and_the_fake() -> None:
+    assert TP == TP_SIZE and MESH_SHAPE == (1, TP_SIZE)
+    assert contracts.TP_COLLECTIVES == (TP_SIZE > 1)
+    assert contracts.FABRIC_CONFIG_NAME == ("FABRIC_1D" if TP_SIZE > 1 else "DISABLED")
+    contract = Qwen38MeshContract(tuple(range(TP_SIZE)))
+    assert contract.mesh_shape == MESH_SHAPE and contract.physical_ids == tuple(range(TP_SIZE))
+    with pytest.raises(ValueError, match=f"expected {TP_SIZE} distinct physical IDs"):
+        Qwen38MeshContract(tuple(range(TP_SIZE + 1)))
+    # TP4 keeps the cache path every existing cache was written under
+    assert mesh_cache_label((3, 1, 0, 2)[:TP_SIZE]) == f"mesh-1x{TP_SIZE}-physical-" + "-".join(
+        str(value) for value in (3, 1, 0, 2)[:TP_SIZE]
+    )
+    if TP_SIZE == 4:
+        assert mesh_cache_label((0, 1, 2, 3)) == "mesh-1x4-physical-0-1-2-3"
+
+
+def test_tp4_only_features_refuse_elsewhere() -> None:
+    if TP_SIZE == 4:
+        require_tp4("MTP drafting")
+    else:
+        with pytest.raises(Qwen38TPUnsupported, match=rf"MTP drafting runs only on the TP4 .* TP{TP_SIZE}"):
+            require_tp4("MTP drafting")
+
+
+def test_tp_collectives_are_the_identity_at_tp1_and_the_collective_elsewhere() -> None:
+    fake = make_gr_ttnn()
+    collectives = TPCollectives({"ttnn": fake})
+    x = sharded(torch.randn(1, 1, 32, 64 * TP))
+    gathered = collectives.all_gather(x, dim=3, memory_config=fake.DRAM_MEMORY_CONFIG)
+    assert gathered is not x and x.alive
+    if TP_SIZE == 1:
+        assert torch.equal(gathered.torch_shards()[0], x.torch_shards()[0])
+        assert collectives.all_reduce(x, consume=True) is x  # consumed in place: no copy
+        assert collectives.mesh_partition(x, dim=3, consume=True) is x
+        with pytest.raises(RuntimeError, match="TP1 runs no collective"):
+            fake.all_gather(x, dim=3, cluster_axis=1)
+    else:
+        full = cat_shards(x)
+        assert all(torch.equal(shard, full) for shard in gathered.torch_shards())
+        reduced = collectives.all_reduce(x, consume=True)
+        assert not x.alive and reduced.shape == (1, 1, 32, 64)
+
+
+def test_fused_kernels_serve_only_where_admitted() -> None:
+    assert fused.enabled_names({}, tp=4) == fused.default_names()
+    for tp in (1, 2):
+        assert fused.enabled_names({}, tp=tp) == frozenset()
+        with pytest.raises(ValueError, match=f"not admitted at TP{tp}"):
+            fused.enabled_names({"QWEN38_FUSED": "gr_read"}, tp=tp)
+    assert fused.enabled("gr_read") == (TP_SIZE == 4)
+
+
+def _fake_mesh(banks: int = 8):
+    return SimpleNamespace(dram_grid_size=lambda: SimpleNamespace(x=banks, y=1))
+
+
+def test_decode_matmul_programs_at_this_width(monkeypatch) -> None:
+    captured = []
+
+    def program_config(**fields):
+        captured.append(fields)
+        return fields
+
+    monkeypatch.setattr(
+        decode_matmul_module.ttnn, "MatmulMultiCoreReuseMultiCastDRAMShardedProgramConfig", program_config
+    )
+    monkeypatch.setattr(decode_matmul_module.ttnn, "create_sharded_memory_config", lambda *a, **k: "sharded")
+    mesh = _fake_mesh()
+    # the LM-head chunks keep the pipeline at every width; the TP2 QSA merged projection (2560 x 7040 on 8 storage
+    # cores) never takes it
+    decode_matmul_module.dram_sharded_matmul_configs(mesh, 2560, 7040, num_cores=40)
+    assert captured[-1].get("use_multicore_pipeline") is True
+    decode_matmul_module.dram_sharded_matmul_configs(mesh, 2560, 7040, num_cores=8)
+    assert "use_multicore_pipeline" not in captured[-1]
+    # GR up (K = 384 over two cores, N = 4 x the local hidden): the in1 buffer stays under the TP1/TP2 budget
+    decode_matmul_module.dram_sharded_matmul_configs(mesh, 384, 4 * LOCAL, num_cores=2)
+    width = captured[-1]["in0_block_w"]
+    sender = math.ceil(4 * LOCAL / 32 / 8)
+    if TP_SIZE == 4:
+        assert width == 6  # the qualified TP4 program
+    else:
+        assert sender * width * 3 * 2048 <= decode_matmul_module.TP_WIDE_IN1_CB_BUDGET_BYTES and 6 % width == 0
+    # two readers per bank only on the qualified shapes; elsewhere at TP1/TP2 one reader, at TP4 a refusal
+    assert decode_matmul_module.qualified_workers_per_dram_bank(2560, 8192, 2) == 2
+    if TP_SIZE == 4:
+        with pytest.raises(ValueError, match="two readers per DRAM bank are not qualified"):
+            decode_matmul_module.bank_tiles(mesh, 2560, 6144, 2)
+    else:
+        assert decode_matmul_module.qualified_workers_per_dram_bank(2560, 6144, 2) == 1
+        assert decode_matmul_module.bank_tiles(mesh, 2560, 6144, 2) == decode_matmul_module.bank_tiles(
+            mesh, 2560, 6144, 1
+        )
+
+
+def _links(pairs):
+    return [[{"chip": a, "chan": ca}, {"chip": b, "chan": cb}] for (a, ca), (b, cb) in pairs]
+
+
+def test_one_and_two_chip_routes_of_the_p150_x2_box() -> None:
+    # As read on this box: logical chip 0 is KMD node 1, two 200G channels between the pair.
+    descriptor = {
+        "chips_with_mmio": [{0: 1}, {1: 0}],
+        "ethernet_connections": _links([((0, 4), (1, 4)), ((0, 6), (1, 6))]),
+    }
+    chips = parse_chips_with_mmio(descriptor, expected_device_nodes={0, 1}, count=2)
+    route = derive_canonical_line_route(descriptor, chips)
+    assert route == (0, 1) and route_device_nodes(route, chips) == (1, 0)
+    with pytest.raises(PhysicalRouteError, match="expected four distinct local chips"):
+        parse_chips_with_mmio(descriptor)
+    single = {"chips_with_mmio": [{0: 0}], "ethernet_connections": []}
+    chips = parse_chips_with_mmio(single, expected_device_nodes={0}, count=1)
+    assert derive_canonical_line_route(single, chips) == (0,) and route_device_nodes((0,), chips) == (0,)
+    two_profile = hardware_profiles.HARDWARE_PROFILES["p150-x2-tp2"]
+    one_profile = hardware_profiles.HARDWARE_PROFILES["p150-x2-tp1"]
+    assert two_profile.tp_size == 2 and two_profile.system_mesh_local_shape == (1, 2)
+    assert hardware_profiles.mesh_graph_descriptor_path(two_profile).is_file()
+    assert one_profile.tp_size == 1 and one_profile.mesh_graph_descriptor is None
+    # UMD's first card (TT_VISIBLE_DEVICES=0) is KMD node 1 on that box
+    assert one_profile.ethernet_graph == "single" and one_profile.visible_devices == "0"
+    assert one_profile.device_nodes == (1,)
+
+
+# --------------------------------------------------------------------------- the composed chains on the fake
+
+
+def _placement() -> Qwen38Placement:
+    config = SimpleNamespace(
+        hidden_size=HIDDEN,
+        residual_branches=BRANCHES,
+        residual_rank=RANK,
+        residual_width=BRANCHES * HIDDEN,
+        rms_norm_eps=1e-6,
+        vocab_size=248320,
+        num_experts=512,
+    )
+    return Qwen38Placement(config, mesh_shape=MESH_SHAPE, physical_ids=tuple(range(TP_SIZE)))
+
+
+def _bf16(*shape, scale=1.0):
+    return (torch.randn(*shape) * scale).to(torch.bfloat16)
+
+
+def _gr_source(placement) -> Qwen38GatedResidualWeights:
+    torch.manual_seed(5)
+    width = BRANCHES * HIDDEN
+    return Qwen38GatedResidualWeights(
+        placement=placement,
+        layer_index=0,
+        block="attn",
+        norm=_bf16(width, scale=0.1),
+        down=_bf16(RANK, width, scale=width**-0.5),
+        up=_bf16(width, RANK, scale=RANK**-0.5),
+        inject=_bf16(BRANCHES, width, scale=width**-0.5),
+    )
+
+
+def _device(host: torch.Tensor, dim: int, dtype=BF16) -> FakeTensor:
+    return sharded(host, dim=dim, dtype=dtype)
+
+
+def _pcc(actual: torch.Tensor, expected: torch.Tensor) -> float:
+    stacked = torch.stack((actual.float().flatten(), expected.float().flatten()))
+    return float(torch.corrcoef(stacked)[0, 1])
+
+
+@pytest.fixture
+def chain_fake(monkeypatch):
+    use_tile_padding(monkeypatch)
+    fake = make_gr_ttnn()
+    for module in (gr_module, final_mixer_module, decode_matmul_module):
+        monkeypatch.setattr(module, "ttnn", fake)
+    return fake
+
+
+def test_gated_residual_chain_matches_the_oracle_at_this_width(chain_fake) -> None:
+    placement = _placement()
+    source = _gr_source(placement)
+    prepared = gr_module._prepare_host_weights(source)
+    flat = gr_module.FLAT_LOCAL_WIDTH
+    weights = gr_module.Qwen38TTNNGatedResidualWeights(
+        norm_scale=_device(prepared["norm_scale"].float(), 3, FP32),
+        down_inject=_device(prepared["down_inject"], 2),
+        up=_device(prepared["up"], 3),
+        replicated_anchor=FakeTensor([torch.zeros(1, 1, 1, 1, dtype=torch.bfloat16)] * TP, BF16, TILE),
+        epsilon=1e-6,
+        layer_index=0,
+        block="attn",
+        namespace="backbone",
+    )
+    module = object.__new__(gr_module.Qwen38TTNNGatedResidual)
+    module.mesh_device, module.mesh_contract, module.weights = "mesh", FakeContract(), weights
+    module.tt_ccl = SimpleNamespace(
+        get_num_links=lambda axis: 1,
+        get_and_cycle_ag_semaphore_handles=lambda axis: "ag",
+        get_and_cycle_barrier_semaphore_handle=lambda axis: "barrier",
+    )
+    module.collective_topology, module.compute_config = "linear", "compute"
+    module.down_inject_act_memory_config = module.up_act_memory_config = chain_fake.DRAM_MEMORY_CONFIG
+    module.down_inject_program_config, module.up_program_config = "down", "up"
+    module.norm_scale_flat = chain_fake.experimental.view(weights.norm_scale, (1, 1, 1, flat))
+    reference = Qwen38GatedResidual(source)
+
+    torch.manual_seed(9)
+    residual = _bf16(1, 1, BRANCHES * HIDDEN)
+    block_output = _bf16(1, 1, HIDDEN)
+    device_residual = _device(residual.reshape(1, BRANCHES, 1, HIDDEN), 3)
+    block_input, state = module.read(device_residual)
+    expected_input, expected_state = reference.read(residual)
+    assert block_input.shape == (1, 1, 1, LOCAL)
+    assert _pcc(cat_shards(block_input), expected_input) > 0.9999
+    written = module.write(_device(block_output.reshape(1, 1, 1, HIDDEN), 3), state)
+    expected_written = reference.write(block_output, expected_state)
+    got = cat_shards(written).reshape(1, 1, BRANCHES * HIDDEN)
+    assert _pcc(got - residual.float(), expected_written.float() - residual.float()) > 0.9999
+
+
+def test_final_mixer_chain_matches_the_oracle_at_this_width(chain_fake) -> None:
+    placement = _placement()
+    torch.manual_seed(13)
+    width = BRANCHES * HIDDEN
+    source = FinalMixerSource(
+        placement=placement,
+        norm=_bf16(width, scale=0.1),
+        down=_bf16(RANK, width, scale=width**-0.5),
+        up=_bf16(width, RANK, scale=RANK**-0.5),
+    )
+    prepared = final_mixer_module._prepare(source)
+    weights = SimpleNamespace(
+        norm_scale=_device(prepared["norm_scale"].float(), 3, FP32),
+        down=_device(prepared["down"], 2),
+        up=_device(prepared["up"], 3),
+        replicated_anchor=FakeTensor([torch.zeros(1, 1, 1, 1, dtype=torch.bfloat16)] * TP, BF16, TILE),
+    )
+    module = object.__new__(final_mixer_module.Qwen38TTNNFinalMixer)
+    module.mesh_device, module.mesh_contract, module.weights = "mesh", FakeContract(), weights
+    module.collective_topology, module.compute_config, module.weight_compute_config = "linear", "c", "c"
+    module.down_act_memory_config = module.up_act_memory_config = chain_fake.DRAM_MEMORY_CONFIG
+    module.down_program_config, module.up_program_config = "down", "up"
+    module.norm_scale_flat = chain_fake.experimental.view(
+        weights.norm_scale, (1, 1, 1, final_mixer_module.FLAT_LOCAL_WIDTH)
+    )
+    reference = Qwen38FinalMixer(source)
+
+    residual = _bf16(1, 1, width)
+    output = module(_device(residual.reshape(1, BRANCHES, 1, HIDDEN), 3))
+    assert output.shape == (1, 1, 1, LOCAL)
+    assert _pcc(cat_shards(output), reference(residual)) > 0.9999
+    rows = _bf16(1, 8, width)
+    device_rows = _device(rows.reshape(8, BRANCHES, HIDDEN).permute(1, 0, 2).reshape(1, BRANCHES, 8, HIDDEN), 3)
+    rows_output = module.rows(device_rows)
+    assert rows_output.shape == (1, 1, 8, LOCAL)
+    assert _pcc(cat_shards(rows_output).reshape(1, 8, HIDDEN), reference(rows)) > 0.9999
+
+
+def test_tp2_reduce_scatters_take_l1_small_semaphores_and_all_reduce_composes_them() -> None:
+    """At TP2 every reduce-scatter allocates its semaphores in L1_SMALL (the TP2 chain race: semaphores allocated in
+    L1 at enqueue over temporaries earlier ops still read), and an all-reduce whose last dim splits into whole tiles
+    per device is that reduce-scatter + an all-gather; TP4 keeps the plain ttnn calls."""
+
+    calls = []
+
+    def record(name):
+        def op(tensor, **kwargs):
+            calls.append((name, kwargs))
+            return SimpleNamespace(shape=tensor.shape, name=name)
+
+        return op
+
+    fake = SimpleNamespace(
+        reduce_scatter=record("reduce_scatter"),
+        all_gather=record("all_gather"),
+        all_reduce=record("all_reduce"),
+        deallocate=lambda tensor: calls.append(("deallocate", {})),
+    )
+    collectives = TPCollectives({"ttnn": fake})
+    if TP_SIZE == 1:
+        return  # no collective runs at TP1 (the identity tests above)
+    partial = SimpleNamespace(shape=(1, 1, 1, 320))
+    collectives.reduce_scatter(partial, dim=3, memory_config="dram")
+    collectives.all_reduce(partial, memory_config="dram", topology="linear")
+    names = [name for name, _ in calls]
+    if TP_SIZE == 2:
+        assert calls[0][1]["use_l1_small_for_semaphores"] is True
+        assert names[1:] == ["reduce_scatter", "all_gather", "deallocate"]
+        assert calls[1][1]["use_l1_small_for_semaphores"] is True and calls[2][1]["dim"] == 3
+    else:
+        assert "use_l1_small_for_semaphores" not in calls[0][1] and names[1:] == ["all_reduce"]

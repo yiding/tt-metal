@@ -1,0 +1,289 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+
+"""CPU BF4 MoE (``cpu/``): tile map vs the port's packer, kernel vs the fp32 ``tt/moe.py`` oracle on synthetic and
+real (checkpoint-packed) BF4 group shards, determinism, API contracts.
+
+The real-layer tests need the checkpoint (``QWEN38_CHECKPOINT``) and packed layers 0 and 47 in the T4 group-cache
+file format under ``QWEN38_CPU_MOE_FIXTURES`` (default ``/data/models/qwen38-cache/t5-fixtures``, made by
+``python -m models.demos.blackhole.qwen38_flash_next.cpu.fixtures``); they skip otherwise.
+"""
+
+import os
+from pathlib import Path
+
+import pytest
+import torch
+
+from models.demos.blackhole.qwen38_flash_next.cpu import cache_format
+from models.demos.blackhole.qwen38_flash_next.cpu.moe import Qwen38CpuMoE, kernel_tile_map
+from models.demos.blackhole.qwen38_flash_next.cpu.reference import (
+    bf4_oracle_routed,
+    expert_from_group_shards,
+    packer_tile_luts,
+    routed_float64,
+)
+from models.demos.blackhole.qwen38_flash_next.tt.moe import Qwen38ExpertWeights
+
+W01_BYTES, W2_BYTES = cache_format.GROUP_BYTES["w0_w1"], cache_format.GROUP_BYTES["w2"]
+W01_RUN, W2_RUN = 230_400, 115_200
+FIXTURES = Path(os.environ.get("QWEN38_CPU_MOE_FIXTURES", "/data/models/qwen38-cache/t5-fixtures"))
+REAL_LAYERS = (0, 47)
+
+
+@pytest.fixture(scope="module")
+def luts():
+    return packer_tile_luts(8)
+
+
+def _routing(generator, rows, *, shared=0):
+    """Distinct top-10 experts per row; with ``shared``, every row repeats row 0's first ``shared`` experts
+    (consecutive tokens sharing experts, MTP verify-like)."""
+
+    first = torch.randperm(512, generator=generator)[:10]
+    indices = [first]
+    for _ in range(rows - 1):
+        keep = first[:shared]
+        rest = torch.randperm(512, generator=generator)
+        rest = rest[~torch.isin(rest, keep)][: 10 - shared]
+        indices.append(torch.cat([keep, rest]))
+    scores = torch.rand(rows, 10, generator=generator) + 0.05
+    return torch.stack(indices), scores / scores.sum(1, keepdim=True)
+
+
+def _error(out, ref):
+    out, ref = out.double(), ref.double()
+    return ((out - ref).abs().max() / ref.abs().max()).item(), ((out - ref).norm() / ref.norm()).item()
+
+
+# Kernel vs the fp32 oracle: both carry fp32 rounding (each ~5e-7 of the norm vs float64 on these shapes).
+MAX_REL, NORM_REL = 3e-6, 2e-6
+
+
+def _check(out, x, idx, sc, expert, label=""):
+    """The kernel against the fp32 ``tt/moe.py`` oracle, and against float64 no worse than that oracle (+10%)."""
+
+    ref32 = bf4_oracle_routed(x, idx, sc, expert)
+    max_rel, norm_rel = _error(out, ref32)
+    assert max_rel < MAX_REL and norm_rel < NORM_REL, (label, max_rel, norm_rel)
+    ref64 = routed_float64(x, idx, sc, expert)
+    kernel64, oracle64 = _error(out, ref64)[1], _error(ref32, ref64)[1]
+    assert kernel64 <= 1.1 * oracle64 + 1e-7, (label, kernel64, oracle64)
+
+
+def test_kernel_tile_map_matches_packer(luts):
+    for name in ("w0_w1", "w2"):
+        assert torch.equal(kernel_tile_map(name), luts[name]), name
+
+
+# -- synthetic shards ----------------------------------------------------------------------------------------------
+
+
+class _SyntheticLayer:
+    """Zeroed full-size group shards with random valid Bfp4_b bytes in the runs of the experts that get used."""
+
+    def __init__(self, seed):
+        self.generator = torch.Generator().manual_seed(seed)
+        self.w01 = [torch.zeros(W01_BYTES, dtype=torch.uint8) for _ in range(4)]
+        self.w2 = [torch.zeros(W2_BYTES, dtype=torch.uint8) for _ in range(4)]
+        self.filled = set()
+
+    def fill(self, experts):
+        for e in {int(x) for x in experts.flatten()} - self.filled:
+            g, l = divmod(e, 128)
+            for shard, run in ((self.w01[g], W01_RUN), (self.w2[g], W2_RUN)):
+                for b in range(8):
+                    start = (b * 128 + l) * run
+                    tiles = torch.randint(0, 256, (run // 576, 576), dtype=torch.uint8, generator=self.generator)
+                    tiles[:, :64] = torch.randint(115, 125, (run // 576, 64), dtype=torch.uint8, generator=self.generator)
+                    shard[start : start + run] = tiles.reshape(-1)
+            self.filled.add(e)
+
+    def pointers(self):
+        return ([t.data_ptr() for t in self.w01], [t.data_ptr() for t in self.w2])
+
+
+@pytest.fixture(scope="module")
+def synthetic():
+    return _SyntheticLayer(seed=5)
+
+
+@pytest.mark.parametrize("rows", [1, 5, 32])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_synthetic_matches_oracle(synthetic, luts, rows, dtype):
+    generator = torch.Generator().manual_seed(rows)
+    indices, scores = _routing(generator, rows, shared=5)
+    synthetic.fill(indices)
+    hidden = torch.randn(rows, 2560, generator=generator).to(dtype)
+    decoded = {}
+
+    def expert(e):
+        if e not in decoded:
+            g, l = divmod(e, 128)
+            decoded[e] = expert_from_group_shards(synthetic.w01[g], synthetic.w2[g], l, luts)
+        return decoded[e]
+
+    with Qwen38CpuMoE.from_pointers([synthetic.pointers()], threads=8) as cpu:
+        out = cpu.routed(0, hidden, indices, scores)
+    _check(out, hidden, indices, scores, expert, f"R={rows} {dtype}")
+
+
+def test_duplicate_expert_in_a_row_is_summed(synthetic):
+    """Real top-k rows are distinct; a repeated expert in a row is summed over its slots, like the oracle."""
+
+    generator = torch.Generator().manual_seed(21)
+    indices, scores = _routing(generator, 32, shared=10)
+    indices[:, 9] = indices[:, 0]  # every row lists expert indices[0, 0] twice: 64 pairs for one expert
+    synthetic.fill(indices)
+    hidden = torch.randn(32, 2560, generator=generator)
+    merged_scores = scores.clone()
+    merged_scores[:, 0] += merged_scores[:, 9]
+    merged_scores[:, 9] = 0
+    with Qwen38CpuMoE.from_pointers([synthetic.pointers()], threads=4) as cpu:
+        out = cpu.routed(0, hidden, indices, scores)
+        merged = cpu.routed(0, hidden, indices, merged_scores)
+    max_rel, _ = _error(out, merged)
+    assert max_rel < 1e-6
+
+
+def test_deterministic_across_threads_and_inputs(synthetic):
+    generator = torch.Generator().manual_seed(11)
+    indices, scores = _routing(generator, 7, shared=4)
+    synthetic.fill(indices)
+    hidden = torch.randn(7, 2560, generator=generator).to(torch.bfloat16)
+    outs = []
+    for threads in (1, 3, 16):
+        with Qwen38CpuMoE.from_pointers([synthetic.pointers()], threads=threads, spin_us=0) as cpu:
+            outs.append(cpu.routed(0, hidden, indices, scores))
+            outs.append(cpu.routed(0, hidden.float(), indices.to(torch.int32), scores))  # bf16 == its fp32 value
+            out = torch.empty(7, 2560)
+            assert cpu.routed(0, hidden, indices.to(torch.int16), scores, out=out) is out
+            outs.append(out)
+    for other in outs[1:]:
+        assert torch.equal(outs[0], other)
+    # rows are independent: a row's result does not depend on the other rows of the call
+    with Qwen38CpuMoE.from_pointers([synthetic.pointers()], threads=4) as cpu:
+        single = cpu.routed(0, hidden[3:4], indices[3:4], scores[3:4])
+    assert torch.equal(single[0], outs[0][3])
+
+
+def test_api_contracts(synthetic):
+    generator = torch.Generator().manual_seed(3)
+    indices, scores = _routing(generator, 2)
+    synthetic.fill(indices)
+    hidden = torch.randn(2, 2560)
+    with Qwen38CpuMoE.from_pointers([synthetic.pointers()], threads=2) as cpu:
+        assert cpu.threads == 2
+        assert cpu.routed(0, hidden[:0], indices[:0], scores[:0]).shape == (0, 2560)
+        with pytest.raises(KeyError):
+            cpu.routed(1, hidden, indices, scores)
+        with pytest.raises(ValueError, match="outside"):
+            cpu.routed(0, hidden, torch.full((2, 10), 512), scores)
+        with pytest.raises(ValueError, match="exceeds"):
+            cpu.routed(0, torch.zeros(33, 2560), torch.zeros(33, 10, dtype=torch.long), torch.zeros(33, 10))
+        with pytest.raises(ValueError):
+            cpu.routed(0, hidden[:, :2559], indices, scores)
+        with pytest.raises(TypeError):
+            cpu.routed(0, hidden.half(), indices, scores)
+        with pytest.raises(ValueError, match="out must be"):
+            cpu.routed(0, hidden, indices, scores, out=torch.empty(2, 2560, dtype=torch.bfloat16))
+        cpu.wake()
+        # strided inputs are accepted (made contiguous)
+        wide = torch.randn(2, 5120)[:, ::2]
+        assert torch.equal(cpu.routed(0, wide, indices, scores), cpu.routed(0, wide.contiguous(), indices, scores))
+
+
+# -- real layers (checkpoint + fixtures) ---------------------------------------------------------------------------
+
+
+def _fixture_root():
+    if not (FIXTURES / "backbone" / f"layer-{REAL_LAYERS[-1]:02d}" / "w2.tensorbin").exists():
+        pytest.skip(f"no BF4 fixtures under {FIXTURES} (python -m models.demos.blackhole.qwen38_flash_next.cpu.fixtures)")
+    return FIXTURES
+
+
+def test_cache_format_reads_group_tensorbins():
+    root = _fixture_root()
+    shards = cache_format.resolve_layer(root, 0)
+    for name, refs in (("w0_w1", shards.w0_w1), ("w2", shards.w2)):
+        header = cache_format.read_tensorbin_header(refs[0].path)
+        assert header.dtype == cache_format.DTYPE_BFLOAT4_B
+        assert header.shape == cache_format.GROUP_SHAPES[name]
+        assert len(header.shards) == 4 and header.data_offset % 64 == 0
+        assert [r.offset for r in refs] == [header.data_offset + g * cache_format.GROUP_BYTES[name] for g in range(4)]
+    with pytest.raises(cache_format.CacheFormatError):
+        cache_format.resolve_layer(root, 5)
+    assert cache_format.moe_layer_key(48) == ("mtp", 0)
+
+
+@pytest.fixture(scope="module")
+def real_engine():
+    root = _fixture_root()
+    cpu = Qwen38CpuMoE(root, layers=REAL_LAYERS, threads=16)
+    yield cpu
+    cpu.close()
+
+
+class _CheckpointBF4Experts:
+    """fp32 ``bfp4_round`` of the checkpoint's expert weights (the bit-exact torch BF4 oracle)."""
+
+    def __init__(self, checkpoint, layer):
+        from models.demos.blackhole.qwen38_flash_next.tools.qwen38_reference_corpus import bfp4_round
+
+        self.checkpoint, self.bfp4_round = checkpoint, bfp4_round
+        self.prefix = f"model.language_model.layers.{layer}.mlp"
+        self.cache = {}
+
+    def raw(self, e):
+        sl = (slice(e, e + 1), slice(None), slice(None))
+        gate_up = self.checkpoint.tensor_slice(f"{self.prefix}.experts.gate_up_proj", sl).squeeze(0)
+        down = self.checkpoint.tensor_slice(f"{self.prefix}.experts.down_proj", sl).squeeze(0)
+        return gate_up, down
+
+    def __call__(self, e):
+        if e not in self.cache:
+            gate_up, down = self.raw(e)
+            self.cache[e] = Qwen38ExpertWeights(
+                self.bfp4_round(gate_up).float(), self.bfp4_round(down).float(), 640
+            )
+        return self.cache[e]
+
+
+@pytest.mark.parametrize("layer", REAL_LAYERS)
+def test_real_fixture_bytes_decode_to_bfp4_round(release_checkpoint, luts, layer):
+    root = _fixture_root()
+    shards = cache_format.resolve_layer(root, layer)
+    oracle = _CheckpointBF4Experts(release_checkpoint, layer)
+    for e in (0, 200, 511):
+        g, l = divmod(e, 128)
+        w01 = torch.from_file(str(shards.w0_w1[g].path), size=shards.w0_w1[g].offset + W01_BYTES, dtype=torch.uint8)
+        w2 = torch.from_file(str(shards.w2[g].path), size=shards.w2[g].offset + W2_BYTES, dtype=torch.uint8)
+        got = expert_from_group_shards(w01[shards.w0_w1[g].offset :], w2[shards.w2[g].offset :], l, luts)
+        assert torch.equal(got.gate_up, oracle(e).gate_up), e
+        assert torch.equal(got.down, oracle(e).down), e
+
+
+@pytest.mark.parametrize("layer", REAL_LAYERS)
+@pytest.mark.parametrize("rows", [1, 5, 32])
+def test_real_layer_matches_bf4_oracle(release_checkpoint, real_engine, layer, rows):
+    """Real BF4 weights, two input kinds: router-chosen experts for RMS-normalized-like hidden rows (real-like), and
+    uniform random experts for gaussian rows (random)."""
+
+    from models.demos.blackhole.qwen38_flash_next.tt.moe import Qwen38MoE
+
+    oracle = _CheckpointBF4Experts(release_checkpoint, layer)
+    router = release_checkpoint.tensor(f"{oracle.prefix}.gate.weight")
+    generator = torch.Generator().manual_seed(100 * layer + rows)
+    # real-like: unit-RMS rows with a few outlier channels, routed by the real router (fp32 softmax top-10)
+    hidden = torch.randn(rows, 2560, generator=generator)
+    hidden[:, torch.randint(0, 2560, (8,), generator=generator)] *= 20
+    hidden = (hidden / hidden.pow(2).mean(-1, keepdim=True).sqrt()).to(torch.bfloat16)
+    moe = Qwen38MoE.__new__(Qwen38MoE)
+    moe.weights = type("W", (), {"router_weight": router})()
+    moe.config = type("C", (), {"hidden_size": 2560, "top_k": 10, "norm_topk_prob": True})()
+    routing = moe.route(hidden)
+    cases = [("real-like", hidden, routing.indices, routing.scores.float())]
+    indices, scores = _routing(generator, rows, shared=3)
+    cases.append(("random", torch.randn(rows, 2560, generator=generator), indices, scores))
+    for label, x, idx, sc in cases:
+        _check(real_engine.routed(layer, x, idx, sc), x, idx, sc, oracle, label)

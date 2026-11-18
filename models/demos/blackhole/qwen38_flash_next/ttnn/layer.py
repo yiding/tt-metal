@@ -32,6 +32,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import (
     CHUNK_ROWS,
     LONG_CHUNK_ROWS,
     MESH_SHAPE,
+    TP_SIZE,
     Qwen38MeshContract,
     TensorPlacement,
     is_slab_rows,
@@ -70,7 +71,6 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.qsa import Qwen38TTNNQSA, Qwe
 BACKBONE_LAYERS = 48
 MTP_LAYERS = 1
 HIDDEN_SIZE = 2560
-TP_SIZE = 4
 LOCAL_HIDDEN_SIZE = HIDDEN_SIZE // TP_SIZE
 RESIDUAL_BRANCHES = 4
 RESIDUAL_LOCAL_SHAPE = (1, RESIDUAL_BRANCHES, 1, LOCAL_HIDDEN_SIZE)
@@ -1718,9 +1718,10 @@ class Qwen38TTNNDecoderLayer:
 def validate_layer_static_contract() -> None:
     """No-device guard for exact layer order and local shapes."""
 
-    if (BACKBONE_LAYERS, MTP_LAYERS, HIDDEN_SIZE, TP_SIZE, RESIDUAL_BRANCHES) != (48, 1, 2560, 4, 4):
+    if (BACKBONE_LAYERS, MTP_LAYERS, HIDDEN_SIZE, RESIDUAL_BRANCHES) != (48, 1, 2560, 4) or TP_SIZE not in (1, 2, 4):
         raise RuntimeError("Qwen3.8 decoder-layer geometry drifted")
-    if RESIDUAL_LOCAL_SHAPE != (1, 4, 1, 640) or BLOCK_LOCAL_SHAPE != (1, 1, 1, 640):
+    local_hidden = 2560 // TP_SIZE
+    if RESIDUAL_LOCAL_SHAPE != (1, 4, 1, local_hidden) or BLOCK_LOCAL_SHAPE != (1, 1, 1, local_hidden):
         raise RuntimeError("Qwen3.8 decoder-layer local shapes drifted")
     if tuple(_expected_layer_type(Qwen38TTNNLayerNamespace.BACKBONE, index).value for index in range(8)) != (
         "linear_attention",

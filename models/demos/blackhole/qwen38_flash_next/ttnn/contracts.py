@@ -11,7 +11,6 @@ uploads, cache loads, layout changes, and collectives.
 from __future__ import annotations
 
 import operator
-import os
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Iterable
@@ -19,35 +18,189 @@ from typing import Any, Iterable
 import torch
 
 import ttnn
+from models.demos.blackhole.qwen38_flash_next.config import TP_SIZES, tp_size_from_env  # noqa: F401 (re-exported)
 
-# Tensor-parallel width of the process: 4 is the validated 1x4 mesh; 1 (one card) and 2 (a 1x2 mesh) are the
-# hybrid CPU-offload configurations. Chosen once per process by QWEN38_TP; every module derives its per-device
-# widths from this one value.
-TP_SIZES = (1, 2, 4)
-
-
-def tp_size_from_env(environ=os.environ) -> int:
-    """``QWEN38_TP`` (1, 2 or 4; default 4)."""
-
-    raw = environ.get("QWEN38_TP", "4")
-    try:
-        value = int(raw)
-    except ValueError:
-        raise ValueError(f"QWEN38_TP must be one of {TP_SIZES}, got {raw!r}") from None
-    if value not in TP_SIZES:
-        raise ValueError(f"QWEN38_TP must be one of {TP_SIZES}, got {value}")
-    return value
-
-
+# Tensor-parallel width of the process: 4 is the validated 1x4 mesh; 1 (one card) and 2 (a 1x2 mesh) are the hybrid
+# CPU-offload configurations. Chosen once per process by QWEN38_TP (config.tp_size_from_env); every module derives its
+# per-device widths from this one value.
 TP_SIZE = tp_size_from_env()
 MESH_SHAPE = (1, TP_SIZE)
+# The tensor-parallel mesh axis every collective runs on (the column of the (1, TP_SIZE) mesh).
+TP_AXIS = 1
+# Whether this process runs collectives at all. The 1x1 mesh (TP1) opens without fabric, and every fabric CCL refuses
+# there (``fabric_context_ != nullptr``), so each collective is replaced by its TP1 identity (see ``TPCollectives``).
+TP_COLLECTIVES = TP_SIZE > 1
 # The fused kernels use all compute cores; fabric must not reserve Tensix cores.
-# Serving workers apply these model defaults before opening the mesh.
+# Serving workers apply these model defaults before opening the mesh. The 1x2 and 1x4 lines run FABRIC_1D; the 1x1
+# mesh opens with the fabric DISABLED (``set_fabric_config(**FABRIC_CONFIG)`` is then a no-op).
 FABRIC_CONFIG = {
-    "config": ttnn.FabricConfig.FABRIC_1D,
+    "config": ttnn.FabricConfig.FABRIC_1D if TP_COLLECTIVES else ttnn.FabricConfig.DISABLED,
     "reliability_mode": ttnn.FabricReliabilityMode.STRICT_INIT,
     "fabric_tensix_config": ttnn.FabricTensixConfig.DISABLED,
 }
+FABRIC_CONFIG_NAME = "FABRIC_1D" if TP_COLLECTIVES else "DISABLED"
+
+
+class Qwen38TPUnsupported(RuntimeError):
+    """A feature that serves only on the TP4 (1x4) mesh was requested at TP1 / TP2."""
+
+
+# Features out of the hybrid (TP1 / TP2) scope: they refuse there with Qwen38TPUnsupported.
+TP4_ONLY_FEATURES = ("MTP drafting", "concurrent lanes", "vision")
+
+
+def require_tp4(feature: str) -> None:
+    """Refuse a TP4-only path (MTP drafting, concurrent lanes, vision) at TP1 / TP2 with a clear error."""
+
+    if TP_SIZE != 4:
+        raise Qwen38TPUnsupported(
+            f"{feature} runs only on the TP4 (1x4) mesh; this process runs TP{TP_SIZE} (QWEN38_TP={TP_SIZE}): "
+            "text prefill and single-stream decode are the hybrid TP1 / TP2 scope"
+        )
+
+
+def mesh_cache_label(physical_ids) -> str:
+    """The mesh part of a component cache path: ``mesh-1x<TP>-physical-<ids>`` (``mesh-1x4-...`` is the TP4 form every
+    existing cache was written under, so TP4 keeps its caches)."""
+
+    return f"mesh-1x{TP_SIZE}-physical-" + "-".join(str(int(value)) for value in physical_ids)
+
+
+# --------------------------------------------------------------------------- TP collectives (TP1 = identity)
+#
+# Every collective on the TP axis goes through ``TPCollectives``. At TP2/TP4 each is the ttnn collective on
+# ``cluster_axis=TP_AXIS``; at TP1 (one device, no fabric) the collective is the identity on the local tensor, and the
+# call returns a fresh copy in the requested memory config, so the caller owns and frees input and result exactly as
+# around the collective. ``consume=True`` instead releases the input: at TP2/TP4 after the collective, at TP1 by
+# returning the input itself (no copy) when its memory config is already the requested one. Never call a ttnn
+# collective directly in a module that must run at TP1.
+#
+# A module binds one instance to its own globals, ``_tp = TPCollectives(globals())``, and calls ``_tp.all_gather(...)``:
+# the ops resolve through the module's ``ttnn`` at call time, so a no-device test that swaps the module's ``ttnn`` for
+# the torch fake swaps its collectives too (the fake refuses every collective at TP1, as the device does). The
+# module-level ``tp_all_gather`` & co use this module's ``ttnn``.
+
+
+class TPCollectives:
+    """The TP-axis collectives through a module's ``ttnn`` (``namespace``: the module's ``globals()``; None: this
+    module's ``ttnn``)."""
+
+    def __init__(self, namespace: dict | None = None) -> None:
+        self._namespace = namespace
+
+    @property
+    def ttnn(self):
+        return ttnn if self._namespace is None else self._namespace["ttnn"]
+
+    def identity(self, tensor, memory_config=None, consume: bool = False):
+        """The TP1 stand-in of a collective whose result is its input: a copy in ``memory_config`` (default: the
+        input's), or with ``consume`` the input itself (moved, and the source released, only when the config
+        differs)."""
+
+        ops = self.ttnn
+        target = memory_config if memory_config is not None else tensor.memory_config()
+        if tensor.memory_config() == target:
+            return tensor if consume else ops.clone(tensor, memory_config=target)
+        moved = ops.to_memory_config(tensor, target)
+        if consume:
+            ops.deallocate(tensor)
+        return moved
+
+    def _done(self, result, tensor, consume: bool):
+        if consume:
+            self.ttnn.deallocate(tensor)
+        return result
+
+    def all_gather(self, tensor, *, dim: int, memory_config=None, consume: bool = False, **kwargs):
+        """``ttnn.all_gather`` over the TP axis; at TP1 the local tensor (a copy unless ``consume``)."""
+
+        if not TP_COLLECTIVES:
+            return self.identity(tensor, memory_config, consume)
+        result = self.ttnn.all_gather(tensor, dim=dim, cluster_axis=TP_AXIS, memory_config=memory_config, **kwargs)
+        return self._done(result, tensor, consume)
+
+    def all_reduce(self, tensor, *, memory_config=None, consume: bool = False, **kwargs):
+        """``ttnn.all_reduce`` over the TP axis; at TP1 the local tensor (a copy unless ``consume``).
+
+        At TP2 it is composed as :meth:`reduce_scatter` (L1_SMALL semaphores, see there) + ``all_gather`` on the last
+        dim when that splits into whole tiles per device: ``ttnn.all_reduce`` cannot take the semaphore flag, and its
+        reduce-scatter path allocates them in L1. Other shapes keep ``ttnn.all_reduce``. TP4 is unchanged."""
+
+        if not TP_COLLECTIVES:
+            return self.identity(tensor, memory_config, consume)
+        width = int(tuple(tensor.shape)[-1])
+        if TP_SIZE != 4 and width % (TP_SIZE * 32) == 0:
+            dim = len(tuple(tensor.shape)) - 1
+            scattered = self.reduce_scatter(tensor, dim=dim, memory_config=memory_config, **kwargs)
+            result = self.ttnn.all_gather(
+                scattered, dim=dim, cluster_axis=TP_AXIS, memory_config=memory_config, **kwargs
+            )
+            self.ttnn.deallocate(scattered)
+            return self._done(result, tensor, consume)
+        result = self.ttnn.all_reduce(tensor, cluster_axis=TP_AXIS, memory_config=memory_config, **kwargs)
+        return self._done(result, tensor, consume)
+
+    def reduce_scatter(self, tensor, *, dim: int, memory_config=None, consume: bool = False, **kwargs):
+        """``ttnn.reduce_scatter`` over the TP axis; at TP1 the local tensor (a copy unless ``consume``).
+
+        At TP2 its internal global semaphores go to L1_SMALL (``use_l1_small_for_semaphores=True`` unless the caller
+        names it): allocated in L1 at enqueue they can land on freed temporaries earlier ops of the chain still use,
+        and the neighbour's start-barrier increment arrives early (T2 measured GDN decode PCC 0.53 at TP2 without it,
+        0.99996 with). TP4 keeps the default."""
+
+        if not TP_COLLECTIVES:
+            return self.identity(tensor, memory_config, consume)
+        if TP_SIZE != 4:
+            kwargs.setdefault("use_l1_small_for_semaphores", True)
+        result = self.ttnn.reduce_scatter(tensor, dim=dim, cluster_axis=TP_AXIS, memory_config=memory_config, **kwargs)
+        return self._done(result, tensor, consume)
+
+    def mesh_partition(self, tensor, *, dim: int, memory_config=None, consume: bool = False):
+        """``ttnn.mesh_partition`` over the TP axis; at TP1 the local tensor (a copy unless ``consume``).
+
+        ttnn's own TP1 ``mesh_partition`` returns its input (the same buffer): never free the input of a direct
+        call."""
+
+        if not TP_COLLECTIVES:
+            return self.identity(tensor, memory_config, consume)
+        result = self.ttnn.mesh_partition(tensor, dim=dim, cluster_axis=TP_AXIS, memory_config=memory_config)
+        return self._done(result, tensor, consume)
+
+    def all_gather_async(
+        self, tensor, *, dim: int, tt_ccl, memory_config=None, consume: bool = False, barrier: bool = True, **kwargs
+    ):
+        """``ttnn.experimental.all_gather_async`` over the TP axis on ``tt_ccl``'s AG semaphores (and its barrier
+        semaphore unless ``barrier=False``), Linear, ``num_links`` from ``tt_ccl`` unless given; at TP1 the local tensor
+        (a copy unless ``consume``) and ``tt_ccl`` is never touched (its semaphores and links need the fabric)."""
+
+        if not TP_COLLECTIVES:
+            return self.identity(tensor, memory_config, consume)
+        semaphores = tt_ccl.get_and_cycle_ag_semaphore_handles(TP_AXIS)
+        if "num_links" not in kwargs:
+            kwargs["num_links"] = tt_ccl.get_num_links(TP_AXIS)
+        if barrier and "barrier_semaphore" not in kwargs:
+            kwargs["barrier_semaphore"] = tt_ccl.get_and_cycle_barrier_semaphore_handle(TP_AXIS)
+        result = self.ttnn.experimental.all_gather_async(
+            tensor,
+            persistent_output_buffer=kwargs.pop("persistent_output_buffer", None),
+            dim=dim,
+            multi_device_global_semaphore=semaphores,
+            cluster_axis=TP_AXIS,
+            memory_config=memory_config,
+            topology=kwargs.pop("topology", self.ttnn.Topology.Linear),
+            **kwargs,
+        )
+        return self._done(result, tensor, consume)
+
+
+_TP = TPCollectives()
+tp_all_gather = _TP.all_gather
+tp_all_reduce = _TP.all_reduce
+tp_reduce_scatter = _TP.reduce_scatter
+tp_mesh_partition = _TP.mesh_partition
+tp_all_gather_async = _TP.all_gather_async
+
+
 POSITION_SCALAR_SHAPE = (1, 1, 1, 1)
 POSITION_INDEX_ROW_SHAPE = (1, 1, 1, ttnn.TILE_SIZE)
 # P & ~3 lane mask.  Kept in a tensor: values >= 2**31 must not take the scalar
@@ -197,7 +350,7 @@ class Qwen38TensorBackingIdentity:
 
 
 def qwen38_tensor_backing_identity(tensor: Any) -> Qwen38TensorBackingIdentity:
-    """Return the exact ordered 1x4 physical backing identity of ``tensor``.
+    """Return the exact ordered ``MESH_SHAPE`` (1 x TP_SIZE) physical backing identity of ``tensor``.
 
     Fails closed: a device object without the topology and buffer-address APIs stays owned until mesh teardown.
     """
@@ -233,7 +386,7 @@ def qwen38_tensor_backing_identity(tensor: Any) -> Qwen38TensorBackingIdentity:
         or len(local_tensors) != TP_SIZE
     ):
         raise RuntimeError(
-            "distributed tensor backing topology differs from exact 1x4: "
+            f"distributed tensor backing topology differs from exact 1x{TP_SIZE}: "
             f"distribution={distribution_shape} device={mesh_shape} coordinates={coordinates} "
             f"physical_ids={physical_ids} local_count={len(local_tensors)}"
         )
@@ -274,7 +427,7 @@ def qwen38_tensor_backing_identity(tensor: Any) -> Qwen38TensorBackingIdentity:
 
 
 def replicate_tensor_2d_mesh_mapper(mesh_device):
-    """Replicate over both axes of the model's explicit ``(1, 4)`` topology."""
+    """Replicate over both axes of the model's explicit ``(1, TP_SIZE)`` topology."""
 
     return ttnn.create_mesh_mapper(
         mesh_device,
@@ -287,20 +440,22 @@ def replicate_tensor_2d_mesh_mapper(mesh_device):
 
 @dataclass(frozen=True)
 class Qwen38MeshContract:
-    """The physical and logical mesh admitted by the four-P150 model.
+    """The physical and logical mesh admitted by the model: ``(1, TP_SIZE)`` (TP4: four P150s; TP2: the two-card 1x2
+    line; TP1: one card).
 
     ``physical_ids`` are ``MeshDevice.get_device_ids`` in mesh-coordinate order.
     """
 
-    physical_ids: tuple[int, int, int, int]
+    physical_ids: tuple[int, ...]
     mesh_shape: tuple[int, int] = MESH_SHAPE
 
     def __post_init__(self) -> None:
         canonical_mesh_shape = _shape_tuple(self.mesh_shape, label="mesh_shape", error_type=ValueError)
         if canonical_mesh_shape != MESH_SHAPE:
             raise ValueError(f"Qwen3.8-Flash-Next requires mesh {MESH_SHAPE}, got {self.mesh_shape}")
+        expected = f"expected {TP_SIZE} distinct physical IDs"
         if not isinstance(self.physical_ids, tuple):
-            raise ValueError(f"expected four distinct physical IDs, got {self.physical_ids}")
+            raise ValueError(f"{expected}, got {self.physical_ids}")
         try:
             canonical_physical_ids = _shape_tuple(
                 self.physical_ids,
@@ -308,13 +463,13 @@ class Qwen38MeshContract:
                 error_type=ValueError,
             )
         except ValueError as error:
-            raise ValueError(f"expected four distinct physical IDs, got {self.physical_ids}") from error
+            raise ValueError(f"{expected}, got {self.physical_ids}") from error
         if (
             len(canonical_physical_ids) != TP_SIZE
             or len(set(canonical_physical_ids)) != TP_SIZE
             or any(device_id < 0 for device_id in canonical_physical_ids)
         ):
-            raise ValueError(f"expected four distinct physical IDs, got {self.physical_ids}")
+            raise ValueError(f"{expected}, got {self.physical_ids}")
         object.__setattr__(self, "mesh_shape", canonical_mesh_shape)
         object.__setattr__(self, "physical_ids", canonical_physical_ids)
 
@@ -341,8 +496,10 @@ class Qwen38MeshContract:
     ) -> None:
         """Validate the actual ``tensor_topology()``, not only its values.
 
-        The distribution shape is ``(1, 4)``: a sharded tensor replicates over the row and shards over the column; a
-        replicated tensor replicates on both axes. Pair-grouped KV is an expanded two-head tensor sharded on heads.
+        The distribution shape is ``(1, TP_SIZE)``: a sharded tensor replicates over the row and shards over the column;
+        a replicated tensor replicates on both axes. Pair-grouped KV is an expanded two-head tensor sharded on heads.
+        On the 1x1 mesh (TP1) a shard over one device is the whole tensor, so either placement satisfies either check
+        (the TP1 identity of a collective keeps its input's placement; see ``tp_all_gather``).
         """
 
         device = tensor.device()
@@ -370,6 +527,12 @@ class Qwen38MeshContract:
         names = tuple(_placement_name(item) for item in placements)
         if len(placements) != 2:
             raise RuntimeError(f"{placement.value} tensor must have two placement axes, got {names}")
+        if not TP_COLLECTIVES:
+            if names[0] != "PlacementReplicate" or names[1] not in ("PlacementReplicate", "PlacementShard"):
+                raise RuntimeError(f"{placement.value} tensor has unexpected placements {names}")
+            if placement not in (TensorPlacement.REPLICATED, TensorPlacement.LOCAL_PARTIAL) and shard_dim is None:
+                raise ValueError(f"shard_dim is required for {placement.value}")
+            return
         if placement in (TensorPlacement.REPLICATED, TensorPlacement.LOCAL_PARTIAL):
             if names != ("PlacementReplicate", "PlacementReplicate"):
                 raise RuntimeError(f"{placement.value} tensor has unexpected placements {names}")

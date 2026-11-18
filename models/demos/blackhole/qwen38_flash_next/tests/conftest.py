@@ -9,6 +9,44 @@ from pathlib import Path
 
 import pytest
 
+# Test modules of the features that serve only on the TP4 (1x4) mesh (``contracts.require_tp4``: MTP drafting, the
+# concurrent lanes, the prefill slab, and the MTP pass's candidate distributions / speculative sampling): skipped when
+# the process runs QWEN38_TP=1 or 2, where those features refuse.
+TP4_ONLY_TEST_MODULES = frozenset(
+    {
+        "test_batched_lanes_gdn_no_device",
+        "test_batched_lanes_no_device",
+        "test_candidate_distributions_no_device",
+        "test_gdn_lanes_device",
+        "test_lane_lifecycle_no_device",
+        "test_mtp_lanes_no_device",
+        "test_mtp_long_chunks_no_device",
+        "test_mtp_sampled_session_no_device",
+        "test_mtp_v2_step4_rows_no_device",
+        "test_mtp_v2_step5_verify_no_device",
+        "test_mtp_v2_step6_draft_no_device",
+        "test_qwen38_lanes_server_no_device",
+        "test_qwen38_mtp_device_accept_no_device",
+        "test_speculative_sampling_no_device",
+        "test_ttnn_prefill_slab_no_device",
+        "test_ttnn_qsa_lanes_no_device",
+    }
+)
+
+
+def pytest_collection_modifyitems(config, items):
+    from models.demos.blackhole.qwen38_flash_next.config import tp_size_from_env
+
+    tp = tp_size_from_env()
+    if tp == 4:
+        return
+    skip = pytest.mark.skip(
+        reason=f"a TP4-only feature (MTP, lanes, the prefill slab); this process runs QWEN38_TP={tp}"
+    )
+    for item in items:
+        if Path(str(item.fspath)).stem in TP4_ONLY_TEST_MODULES:
+            item.add_marker(skip)
+
 
 @contextmanager
 def _expect_error(expected_exception, match=None):

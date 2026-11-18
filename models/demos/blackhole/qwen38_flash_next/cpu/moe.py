@@ -1,0 +1,359 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+
+"""``Qwen38CpuMoE``: routed experts of offloaded MoE layers on the host CPU, from the BF4 cache bytes (decode).
+
+    cpu = Qwen38CpuMoE(cache_root, layers=[...], threads=None)
+    routed = cpu.routed(layer, hidden, indices, scores, out=None)
+    #   hidden  [R, 2560] bf16/fp32 (post-norm MoE input), indices [R, 10] int (0..511), scores [R, 10] fp32/bf16
+    #   returns [R, 2560] fp32 = sum_k scores[:, k] * expert_{indices[:, k]}(hidden)   (routed only), R <= 32
+
+The packed group shards are mmapped read-only (page cache, shared with the prefill streamer); nothing is converted.
+The kernel (``bf4_moe.cpp``) runs on its own persistent thread pool; the calling thread is worker 0 and the GIL is
+released for the call. See the lab note ``2026-11-18 - q38fn cpu moe``.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import os
+from collections.abc import Callable, Iterable, Sequence
+from pathlib import Path
+
+import torch
+
+from models.demos.blackhole.qwen38_flash_next.cpu import cache_format
+from models.demos.blackhole.qwen38_flash_next.cpu.build import library_path
+
+HIDDEN = 2560
+TOP_K = 10
+NUM_EXPERTS = 512
+MAX_ROWS = 32
+
+_DT_F32, _DT_BF16, _DT_I16, _DT_I32, _DT_I64, _DT_U16 = range(6)
+_HIDDEN_DTYPES = {torch.float32: _DT_F32, torch.bfloat16: _DT_BF16}
+_SCORE_DTYPES = {torch.float32: _DT_F32, torch.bfloat16: _DT_BF16}
+_INDEX_DTYPES = {torch.int16: _DT_I16, torch.int32: _DT_I32, torch.int64: _DT_I64}
+if hasattr(torch, "uint16"):
+    _INDEX_DTYPES[torch.uint16] = _DT_U16
+
+_LIB = None
+
+
+def _lib() -> ctypes.CDLL:
+    global _LIB
+    if _LIB is None:
+        lib = ctypes.CDLL(str(library_path()))
+        vp, i, d, u64 = ctypes.c_void_p, ctypes.c_int, ctypes.c_double, ctypes.c_uint64
+        lib.q38_last_error.restype = ctypes.c_char_p
+        lib.q38_cpu_supported.restype = i
+        lib.q38_create.argtypes = [i, ctypes.POINTER(i), i, d, i]
+        lib.q38_create.restype = vp
+        lib.q38_destroy.argtypes = [vp]
+        lib.q38_threads.argtypes = [vp]
+        lib.q38_threads.restype = i
+        lib.q38_set_spin_us.argtypes = [vp, d]
+        lib.q38_wake.argtypes = [vp]
+        lib.q38_map_file.argtypes = [vp, ctypes.c_char_p, ctypes.POINTER(u64), i]
+        lib.q38_map_file.restype = vp
+        lib.q38_populate.argtypes = [vp, u64]
+        lib.q38_populate.restype = i
+        lib.q38_set_layer.argtypes = [vp, i, ctypes.POINTER(vp), ctypes.POINTER(vp)]
+        lib.q38_set_layer.restype = i
+        lib.q38_routed.argtypes = [vp, i, vp, i, i, vp, i, vp, i, vp]
+        lib.q38_routed.restype = i
+        lib.q38_set_prefetch.argtypes = [i]
+        lib.q38_set_order.argtypes = [i]
+        lib.q38_group_bytes.argtypes = [i]
+        lib.q38_group_bytes.restype = u64
+        lib.q38_tile_map.argtypes = [i, vp]
+        lib.q38_tile_map.restype = i
+        if not lib.q38_cpu_supported():
+            raise RuntimeError("Qwen38CpuMoE needs AVX-512 F/BW/VBMI")
+        _LIB = lib
+    return _LIB
+
+
+def kernel_tile_map(which: str) -> torch.Tensor:
+    """The kernel's view of one expert's packed tiles in file order: ``[n_tiles, 3]`` (mat 0 gate / 1 up / 2 down,
+    kt, nt), the same convention as the survey's packer LUT (``expert_tile_luts``)."""
+
+    n = 3200 if which == "w0_w1" else 1600
+    out = torch.empty((n, 3), dtype=torch.int32)
+    got = _lib().q38_tile_map(0 if which == "w0_w1" else 1, out.data_ptr())
+    assert got == n
+    return out
+
+
+def _physical_cores(cpus) -> int:
+    cores = set()
+    for cpu in cpus:
+        base = Path(f"/sys/devices/system/cpu/cpu{cpu}/topology")
+        try:
+            cores.add((int((base / "physical_package_id").read_text()), int((base / "core_id").read_text())))
+        except (OSError, ValueError):
+            cores.add((0, cpu))
+    return len(cores)
+
+
+def default_threads() -> int:
+    """One worker per physical core this process may run on (24 here), capped at CPUs - 2. The routed MoE is
+    memory-bound: 20-24 workers already reach ~170 GB/s on this machine, and the SMT siblings stay free for the
+    ttnn host/dispatch threads and torch."""
+
+    cpus = os.sched_getaffinity(0)
+    return max(1, min(_physical_cores(cpus), len(cpus) - 2))
+
+
+def _spread_cpus(n: int) -> list[int]:
+    """``n`` CPUs from this process's affinity set, one per physical core first (spread over the L3 domains), then
+    SMT siblings."""
+
+    allowed = sorted(os.sched_getaffinity(0))
+    by_core: dict[tuple[int, int], list[int]] = {}
+    for cpu in allowed:
+        base = Path(f"/sys/devices/system/cpu/cpu{cpu}/topology")
+        try:
+            key = (int((base / "physical_package_id").read_text()), int((base / "core_id").read_text()))
+        except (OSError, ValueError):
+            key = (0, cpu)
+        by_core.setdefault(key, []).append(cpu)
+    cores = [sorted(cpus) for _, cpus in sorted(by_core.items())]
+    order = [c[0] for c in cores] + [cpu for c in cores for cpu in c[1:]]
+    return order[:n]
+
+
+class Qwen38CpuMoE:
+    """Routed experts of selected MoE layers on the CPU, reading the BF4 group shards in place.
+
+    Args:
+        cache_root: root of the BF4 cache (see ``cache_format.resolve_layer`` for the layouts understood).
+        layers: flat MoE layer numbers to map (0..47 backbone, 48 the MTP layer; T4's convention).
+        threads: worker threads including the caller (default ``default_threads()``).
+        pin: pin workers 1..n-1 to CPUs (one per core first; the caller, worker 0, is never pinned). Off by
+            default: pinned workers cannot dodge other busy threads, and on a shared machine that costs far more
+            (p90 token 20-35 ms at 40-46 pinned workers) than it gains.
+        spin_us: how long idle workers spin before sleeping on a futex. A call that finds them asleep pays the wake-up
+            (tens of µs); ``wake()`` restarts the spin ahead of an expected call.
+        populate: prefault the group shards' page tables at construction (MADV_POPULATE_READ, 8 threads; reads the
+            files into the page cache if needed: ~69 GB for all 49 layers), so decode never takes page faults.
+        resolver: ``layer -> cache_format.LayerShards``, overriding the directory layout lookup.
+        share_mappings: map each file once (default). False maps it once per layer that uses it (benchmarks that
+            stand in a few real layers for many distinct ones).
+    """
+
+    def __init__(
+        self,
+        cache_root: str | Path | None,
+        layers: Iterable[int],
+        threads: int | None = None,
+        *,
+        pin: bool = False,
+        spin_us: float = 1000.0,
+        populate: bool = True,
+        resolver: Callable[[int], cache_format.LayerShards] | None = None,
+        share_mappings: bool = True,
+    ):
+        self._lib = _lib()
+        self.layers = tuple(int(layer) for layer in layers)
+        if len(set(self.layers)) != len(self.layers):
+            raise ValueError(f"duplicate layers: {self.layers}")
+        self._create(threads, pin, spin_us)
+        self._slot = {layer: i for i, layer in enumerate(self.layers)}
+        self._maps: dict[object, tuple[int, int]] = {}
+        self._share_mappings = share_mappings
+        resolve = resolver or (lambda layer: cache_format.resolve_layer(cache_root, layer))
+        try:
+            regions = []
+            for layer in self.layers:
+                regions += self._register(layer, resolve(layer))
+            if populate:
+                self._populate(regions)
+        except BaseException:
+            self.close()
+            raise
+
+    # -- setup -----------------------------------------------------------------------------------------------------
+
+    def _create(self, threads: int | None, pin: bool, spin_us: float) -> None:
+        nthreads = default_threads() if threads is None else int(threads)
+        if nthreads < 1:
+            raise ValueError("threads must be >= 1")
+        # worker i (1..n-1) is pinned to cpus[i-1]; the caller (worker 0) keeps the first CPU of the spread order
+        cpus = _spread_cpus(nthreads)[1:] if pin else []
+        cpu_array = (ctypes.c_int * max(1, len(cpus)))(*cpus)
+        self._handle = self._lib.q38_create(nthreads, cpu_array, len(cpus), float(spin_us), len(self.layers))
+        if not self._handle:
+            raise RuntimeError(f"q38_create failed: {self._lib.q38_last_error().decode()}")
+
+    def _map(self, path: Path, layer: int) -> tuple[int, int]:
+        path = Path(path).resolve()
+        key = path if self._share_mappings else (path, layer)
+        if key not in self._maps:
+            size = ctypes.c_uint64(0)
+            base = self._lib.q38_map_file(self._handle, str(path).encode(), ctypes.byref(size), 0)
+            if not base:
+                raise RuntimeError(f"mapping {path} failed: {self._lib.q38_last_error().decode()}")
+            self._maps[key] = (base, size.value)
+        return self._maps[key]
+
+    def _pointer(self, ref: cache_format.GroupShardRef, expected: int, layer: int) -> int:
+        if ref.size != expected:
+            raise cache_format.CacheFormatError(f"{ref.path}: group shard of {ref.size} bytes, expected {expected}")
+        base, size = self._map(ref.path, layer)
+        if ref.offset < 0 or ref.offset + ref.size > size:
+            raise cache_format.CacheFormatError(f"{ref.path}: group shard {ref.offset}+{ref.size} outside the file")
+        return base + ref.offset
+
+    def _register(self, layer: int, shards: cache_format.LayerShards) -> list[tuple[int, int]]:
+        """Map and register a layer's group shards; returns their (address, size) regions."""
+
+        if len(shards.w0_w1) != 4 or len(shards.w2) != 4:
+            raise cache_format.CacheFormatError(f"layer {layer}: need 4 W0/W1 and 4 W2 group shards")
+        sizes = (self._lib.q38_group_bytes(0), self._lib.q38_group_bytes(1))
+        w01 = [self._pointer(ref, sizes[0], layer) for ref in shards.w0_w1]
+        w2 = [self._pointer(ref, sizes[1], layer) for ref in shards.w2]
+        if self._lib.q38_set_layer(
+            self._handle, self._slot[layer], (ctypes.c_void_p * 4)(*w01), (ctypes.c_void_p * 4)(*w2)
+        ):
+            raise RuntimeError(f"q38_set_layer failed: {self._lib.q38_last_error().decode()}")
+        return [(p, sizes[0]) for p in w01] + [(p, sizes[1]) for p in w2]
+
+    def _populate(self, regions: list[tuple[int, int]]) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            errors = list(pool.map(lambda r: self._lib.q38_populate(r[0], r[1]), regions))
+        if any(errors):
+            raise OSError(-next(e for e in errors if e), "MADV_POPULATE_READ of the BF4 group shards failed")
+
+    @classmethod
+    def from_pointers(
+        cls,
+        layer_pointers: Sequence[tuple[Sequence[int], Sequence[int]]],
+        threads: int | None = None,
+        **kwargs,
+    ) -> "Qwen38CpuMoE":
+        """Engine over caller-owned memory (tests/benchmarks): ``layer_pointers[i] = (w01_ptrs[4], w2_ptrs[4])`` for
+        layer i. The caller keeps the memory alive."""
+
+        self = cls.__new__(cls)
+        self._lib = _lib()
+        self.layers = tuple(range(len(layer_pointers)))
+        self._create(threads, kwargs.pop("pin", False), kwargs.pop("spin_us", 1000.0))
+        if kwargs:
+            self.close()
+            raise TypeError(f"unexpected arguments {sorted(kwargs)}")
+        self._slot = {layer: layer for layer in self.layers}
+        self._maps = {}
+        for layer, (w01p, w2p) in enumerate(layer_pointers):
+            w01 = (ctypes.c_void_p * 4)(*w01p)
+            w2 = (ctypes.c_void_p * 4)(*w2p)
+            if self._lib.q38_set_layer(self._handle, layer, w01, w2) != 0:
+                raise RuntimeError(self._lib.q38_last_error().decode())
+        return self
+
+    # -- runtime ---------------------------------------------------------------------------------------------------
+
+    @property
+    def threads(self) -> int:
+        return self._lib.q38_threads(self._handle)
+
+    def set_spin_us(self, spin_us: float) -> None:
+        self._lib.q38_set_spin_us(self._handle, float(spin_us))
+
+    def set_prefetch(self, tile_rows: int) -> None:
+        """Software prefetch distance in packed tile rows (2304 B each; default 2, 0 = hardware prefetch only).
+        Process-wide."""
+
+        self._lib.q38_set_prefetch(int(tile_rows))
+
+    def set_order(self, mode: int) -> None:
+        """Work unit order: 0 largest first, 1 expert-major. Process-wide."""
+
+        self._lib.q38_set_order(int(mode))
+
+    def wake(self) -> None:
+        """Wake sleeping workers so they spin (``spin_us``) in time for the next ``routed`` call."""
+
+        self._lib.q38_wake(self._handle)
+
+    def routed(
+        self,
+        layer: int,
+        hidden: torch.Tensor,
+        indices: torch.Tensor,
+        scores: torch.Tensor,
+        out: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Score-weighted sum of the top-k routed experts' outputs, ``[R, 2560]`` fp32 (no shared expert)."""
+
+        slot = self._slot.get(layer)
+        if slot is None:
+            raise KeyError(f"layer {layer} is not mapped (mapped: {self.layers})")
+        hidden_code = _HIDDEN_DTYPES.get(hidden.dtype)
+        index_code = _INDEX_DTYPES.get(indices.dtype)
+        score_code = _SCORE_DTYPES.get(scores.dtype)
+        if hidden_code is None or index_code is None or score_code is None:
+            raise TypeError(
+                f"unsupported dtypes hidden={hidden.dtype} indices={indices.dtype} scores={scores.dtype} "
+                "(hidden fp32/bf16, indices int16/int32/int64, scores fp32/bf16)"
+            )
+        rows = hidden.shape[0] if hidden.dim() == 2 else -1
+        if (
+            hidden.dim() != 2
+            or hidden.shape[1] != HIDDEN
+            or tuple(indices.shape) != (rows, TOP_K)
+            or tuple(scores.shape) != (rows, TOP_K)
+        ):
+            raise ValueError(
+                f"expected hidden [R, {HIDDEN}], indices/scores [R, {TOP_K}], got {tuple(hidden.shape)}, "
+                f"{tuple(indices.shape)}, {tuple(scores.shape)}"
+            )
+        if rows > MAX_ROWS:
+            raise ValueError(f"R={rows} exceeds {MAX_ROWS}")
+        if hidden.device.type != "cpu" or indices.device.type != "cpu" or scores.device.type != "cpu":
+            raise ValueError("Qwen38CpuMoE inputs must be CPU tensors")
+        if not hidden.is_contiguous():
+            hidden = hidden.contiguous()
+        if not indices.is_contiguous():
+            indices = indices.contiguous()
+        if not scores.is_contiguous():
+            scores = scores.contiguous()
+        if out is None:
+            out = torch.empty((rows, HIDDEN), dtype=torch.float32)
+        elif out.dtype != torch.float32 or tuple(out.shape) != (rows, HIDDEN) or not out.is_contiguous():
+            raise ValueError(f"out must be a contiguous fp32 [{rows}, {HIDDEN}] tensor")
+        rc = self._lib.q38_routed(
+            self._handle,
+            slot,
+            hidden.data_ptr(),
+            hidden_code,
+            rows,
+            indices.data_ptr(),
+            index_code,
+            scores.data_ptr(),
+            score_code,
+            out.data_ptr(),
+        )
+        if rc != 0:
+            raise ValueError(f"Qwen38CpuMoE.routed failed ({rc}): {self._lib.q38_last_error().decode()}")
+        return out
+
+    def close(self) -> None:
+        handle = getattr(self, "_handle", None)
+        if handle:
+            self._handle = None
+            self._lib.q38_destroy(handle)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass

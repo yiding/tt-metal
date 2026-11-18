@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
-"""Lazy exact-checkpoint text-model integration oracle and TP4 I/O placement.
+"""Lazy exact-checkpoint text-model integration oracle and TP I/O placement (the placement's TP width).
 
 CPU only: checks the complete 48-layer state and tensor-name contract without loading the checkpoint twice.
 """
@@ -23,7 +23,6 @@ from models.demos.blackhole.qwen38_flash_next.tt.layer import (
     Qwen38DecoderLayerState,
 )
 
-TP_SIZE = 4
 EMBEDDING_NAME = "model.language_model.embed_tokens.weight"
 LM_HEAD_NAME = "lm_head.weight"
 
@@ -123,8 +122,8 @@ class Qwen38FinalMixerWeights:
         return self.placement.config
 
     def device_shard(self, device_index: int) -> Qwen38FinalMixerDeviceShard:
-        if not 0 <= device_index < TP_SIZE:
-            raise IndexError(f"device index is outside TP4: {device_index}")
+        if not 0 <= device_index < self.placement.tp_size:
+            raise IndexError(f"device index is outside TP{self.placement.tp_size}: {device_index}")
         branches = self.config.residual_branches
         hidden = self.config.hidden_size
         start, end = self.placement.hidden_ranges[device_index]
@@ -168,11 +167,14 @@ class Qwen38FinalMixer:
         )
 
     def forward_tp4(self, residual_shards: tuple[torch.Tensor, ...]) -> tuple[torch.Tensor, ...]:
-        if len(residual_shards) != TP_SIZE:
-            raise ValueError(f"final mixer TP4 requires four shards, got {len(residual_shards)}")
+        """The sharded forward over the placement's TP width (the name predates TP1/TP2; ``forward_tp`` is the same)."""
+
+        tp_size = self.weights.placement.tp_size
+        if len(residual_shards) != tp_size:
+            raise ValueError(f"final mixer TP{tp_size} requires {tp_size} shards, got {len(residual_shards)}")
         branches = self.config.residual_branches
         hidden = self.config.hidden_size
-        local_width = hidden // TP_SIZE
+        local_width = hidden // tp_size
         prefix = residual_shards[0].shape[:-1]
         if any(shard.shape != (*prefix, branches * local_width) for shard in residual_shards):
             raise ValueError("final mixer residual shards have incompatible shapes")
@@ -195,6 +197,9 @@ class Qwen38FinalMixer:
             gate = torch.sigmoid(F.linear(low_rank, shard.up.flatten(0, 1))).unflatten(-1, (branches, local_width))
             outputs.append((gate * local).mean(dim=-2))
         return tuple(outputs)
+
+
+Qwen38FinalMixer.forward_tp = Qwen38FinalMixer.forward_tp4
 
 
 class Qwen38ModelIO:
@@ -244,7 +249,9 @@ class Qwen38ModelIO:
             raise ValueError(f"LM input must be [batch, sequence, {self.config.hidden_size}]")
         if hidden_states.dtype != torch.bfloat16:
             raise ValueError(f"LM input must be BF16, got {hidden_states.dtype}")
-        shards = [F.linear(hidden_states, self.lm_head_weight_shard(device)) for device in range(TP_SIZE)]
+        shards = [
+            F.linear(hidden_states, self.lm_head_weight_shard(device)) for device in range(self.placement.tp_size)
+        ]
         return torch.cat(shards, dim=-1)
 
     def greedy_token(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -263,8 +270,8 @@ class Qwen38ModelIO:
         return indices.gather(-1, owner).squeeze(-1)
 
     def _vocab_range(self, device_index: int) -> tuple[int, int]:
-        if not 0 <= device_index < TP_SIZE:
-            raise IndexError(f"device index is outside TP4: {device_index}")
+        if not 0 <= device_index < self.placement.tp_size:
+            raise IndexError(f"device index is outside TP{self.placement.tp_size}: {device_index}")
         return self.vocab_ranges[device_index]
 
 

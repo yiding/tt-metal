@@ -32,6 +32,8 @@ from models.demos.blackhole.qwen38_flash_next.tests.helpers.torch_ttnn import (
 from models.demos.blackhole.qwen38_flash_next.ttnn import decode_matmul as decode_matmul_module
 from models.demos.blackhole.qwen38_flash_next.ttnn import gr as gr_module
 from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import CHUNK_ROWS, LONG_CHUNK_ROWS
+
+LOCAL = 2560 // TP  # the hidden slice per device (640 at TP4)
 from models.demos.blackhole.qwen38_flash_next.ttnn.gr import (
     BLOCK_ROWS_LOCAL_SHAPE,
     RESIDUAL_ROWS_LOCAL_SHAPE,
@@ -49,21 +51,21 @@ def gr_fake(monkeypatch):
 
 
 def test_gr_rows_shapes_follow_the_row_count_and_keep_the_chunk_constants(expect_error) -> None:
-    assert RESIDUAL_ROWS_LOCAL_SHAPE == (1, 4, 32, 640) and BLOCK_ROWS_LOCAL_SHAPE == (1, 1, 32, 640)
+    assert RESIDUAL_ROWS_LOCAL_SHAPE == (1, 4, 32, LOCAL) and BLOCK_ROWS_LOCAL_SHAPE == (1, 1, 32, LOCAL)
     chunk = gr_module.gr_rows_shapes(32)
     assert chunk["residual"] == RESIDUAL_ROWS_LOCAL_SHAPE and chunk["flat"] == gr_module.FLAT_ROWS_LOCAL_SHAPE
     assert chunk["block"] == BLOCK_ROWS_LOCAL_SHAPE and chunk["injection"] == gr_module.INJECTION_ROWS_SHAPE
     assert chunk["partial"] == gr_module.PARTIAL_REDUCTION_ROWS_SHAPE and chunk["flat_padded"] == chunk["flat"]
-    eight = gr_module.gr_rows_shapes((1, 4, 8, 640))
-    assert eight["rows"] == 8 and eight["residual"] == (1, 4, 8, 640) and eight["token_major"] == (1, 8, 4, 640)
+    eight = gr_module.gr_rows_shapes((1, 4, 8, LOCAL))
+    assert eight["rows"] == 8 and eight["residual"] == (1, 4, 8, LOCAL) and eight["token_major"] == (1, 8, 4, LOCAL)
     assert eight["flat"] == (1, 1, 8, gr_module.FLAT_LOCAL_WIDTH)
     assert eight["flat_padded"] == (1, 1, 32, gr_module.FLAT_LOCAL_WIDTH)
     assert eight["partial"] == (1, 1, 8, gr_module.PARTIAL_WIDTH)
     assert eight["partial_padded"] == (1, 1, 32, gr_module.PARTIAL_WIDTH)
     with expect_error(ValueError, match=r"GR block rows must be in \[1,32\], got 0"):  # allow-pytest.raises: contract
-        gr_module.gr_rows_shapes((1, 1, 0, 640), label="GR block rows")
-    with expect_error(ValueError, match=r"must be rank 4 .*, got \[1, 4, 640\]"):  # allow-pytest.raises: contract
-        gr_module.gr_rows_shapes((1, 4, 640))
+        gr_module.gr_rows_shapes((1, 1, 0, LOCAL), label="GR block rows")
+    with expect_error(ValueError, match=rf"must be rank 4 .*, got \[1, 4, {LOCAL}\]"):  # allow-pytest.raises: contract
+        gr_module.gr_rows_shapes((1, 4, LOCAL))
 
 
 @pytest.mark.parametrize(
@@ -76,7 +78,7 @@ def test_read_rows_and_write_rows_equal_the_one_row_calls_row_for_row(
     torch.manual_seed(7)
     width, partial = gr_module.FLAT_LOCAL_WIDTH, gr_module.PARTIAL_WIDTH
     weights = gr_module.Qwen38TTNNGatedResidualWeights(
-        norm_scale=FakeTensor([(torch.randn(1, 4, 1, 640) * 0.1 + 0.25) for _ in range(TP)], FP32, TILE, 3),
+        norm_scale=FakeTensor([(torch.randn(1, 4, 1, LOCAL) * 0.1 + 0.25) for _ in range(TP)], FP32, TILE, 3),
         down_inject=FakeTensor(
             [bf16_randn(1, 1, width, partial, scale=width**-0.5) for _ in range(TP)], BF16, TILE, 2
         ),
@@ -104,12 +106,12 @@ def test_read_rows_and_write_rows_equal_the_one_row_calls_row_for_row(
     module.up_program_config = "up"
     module.norm_scale_flat = gr_fake.experimental.view(weights.norm_scale, (1, 1, 1, width))
     torch.manual_seed(11 + rows)
-    residual = FakeTensor([bf16_randn(1, 4, rows, 640) for _ in range(TP)], BF16, TILE, 3)
-    block_rows = FakeTensor([bf16_randn(1, 1, rows, 640) for _ in range(TP)], BF16, TILE, 3)
+    residual = FakeTensor([bf16_randn(1, 4, rows, LOCAL) for _ in range(TP)], BF16, TILE, 3)
+    block_rows = FakeTensor([bf16_randn(1, 1, rows, LOCAL) for _ in range(TP)], BF16, TILE, 3)
     block_input, state = module.read_rows(residual, flat_views=flat_views)
     written = module.write_rows(block_rows, state)
-    assert block_input.shape == (1, 1, rows, 640) and state.injection.shape == (1, 1, rows, 4)
-    assert written.shape == (1, 4, rows, 640) and state.residual is residual
+    assert block_input.shape == (1, 1, rows, LOCAL) and state.injection.shape == (1, 1, rows, 4)
+    assert written.shape == (1, 4, rows, LOCAL) and state.residual is residual
 
     unit = CHUNK_ROWS if rows == LONG_CHUNK_ROWS else 1
     read, write = (module.read_rows, module.write_rows) if unit > 1 else (module.read, module.write)
@@ -150,11 +152,11 @@ def test_read_rows_and_write_rows_equal_the_one_row_calls_row_for_row(
             )
     if rows == 8:
         # Four block rows against the eight-row state: the row count comes from the residual rows.
-        with expect_error(ValueError, match=r"GR block rows must be TILE BF16 \(1, 1, 8, 640\)"):
-            module.write_rows(FakeTensor([bf16_randn(1, 1, 4, 640) for _ in range(TP)], BF16, TILE, 3), state)
+        with expect_error(ValueError, match=rf"GR block rows must be TILE BF16 \(1, 1, 8, {LOCAL}\)"):
+            module.write_rows(FakeTensor([bf16_randn(1, 1, 4, LOCAL) for _ in range(TP)], BF16, TILE, 3), state)
     if rows == LONG_CHUNK_ROWS:
         with expect_error(ValueError):  # allow-pytest.raises: 64 rows are not a chunk form
-            module.read_rows(FakeTensor([bf16_randn(1, 4, 64, 640) for _ in range(TP)], BF16, TILE, 3))
+            module.read_rows(FakeTensor([bf16_randn(1, 4, 64, LOCAL) for _ in range(TP)], BF16, TILE, 3))
 
 
 def test_gr_bodies_keep_their_op_walks_and_touch_no_host() -> None:
@@ -162,7 +164,9 @@ def test_gr_bodies_keep_their_op_walks_and_touch_no_host() -> None:
     assert read_calls.count("ttnn.permute") == 2 and read_calls.count("ttnn.experimental.view") == 2
     assert read_calls.count("ttnn.reshape") == 5  # stats, flat rows, token-major rows, the two row restores
     assert read_calls.count("ttnn.linear") == 2 and read_calls.count("ttnn.experimental.fast_reduce_nc") == 2
-    assert read_calls.count("ttnn.experimental.all_gather_async") == 1 and "ttnn.all_reduce" not in read_calls
+    # the TP-axis collectives go through the module's TPCollectives (the identity at TP1)
+    assert read_calls.count("_tp.all_gather_async") == 1 and read_calls.count("_tp.all_gather") == 2
+    assert "ttnn.all_reduce" not in read_calls and "ttnn.all_gather" not in read_calls
     assert inspect.signature(Qwen38TTNNGatedResidual.read_rows).parameters["flat_views"].default is False
     write_calls = function_calls(Qwen38TTNNGatedResidual.write_rows)
     assert write_calls.count("ttnn.permute") == 1 and "ttnn.reshape" not in write_calls

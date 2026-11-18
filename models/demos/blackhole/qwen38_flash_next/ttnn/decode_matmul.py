@@ -58,6 +58,98 @@ TP_WIDE_IN1_CB_BUDGET_BYTES = 512 * 1024
 _BF16_TILE_BYTES = 2048
 
 
+@dataclass(frozen=True)
+class TPDecodeProgram:
+    """The measured DRAM-sharded program of one TP1 / TP2 decode linear (``TP_DECODE_PROGRAMS``).
+
+    ``readers`` cores per DRAM bank run the single-reader program (each takes an equal share of its bank's columns; at
+    any reader count and K block every output tile accumulates its K tiles in the same order through fp32 Dest, so the
+    output is bitwise the one-reader program's), or with ``pipeline`` tt-metal's multi-core pipeline on ``readers``
+    cores per bank. ``in0_block_w`` is the K block in tiles. The output shard layout (``per_core_N``) is the
+    one-reader program's in every case: fused consumers read the L1 output shards in place."""
+
+    readers: int
+    in0_block_w: int
+    pipeline: bool = False
+
+    def __post_init__(self) -> None:
+        if self.readers not in (1, 2, 3) or self.in0_block_w < 1:
+            raise ValueError(f"decode program needs 1-3 readers per bank and a K block >= 1, got {self}")
+        if self.pipeline and self.readers < 2:
+            raise ValueError("the multi-core pipeline needs at least two cores per bank")
+
+    @property
+    def layout_readers(self) -> int:
+        """The reader count the weight's bank shard is padded for: the pipeline splits any shard width itself."""
+
+        return 1 if self.pipeline else self.readers
+
+
+# TP1 / TP2 decode linears by (K, N, activation storage cores): the program of each, measured on a p150
+# (tools/qwen38_decode_matmul_bench.py) and qualified bitwise against the one-reader program for every dense dtype
+# (tools/qualify_dense_two_readers.py --tp-programs). Used only at TP != 4 and only on meshes that admit several
+# readers per bank (qualify_decode_dram_workers); elsewhere the rules above serve. A reader count whose bank shard is
+# wider than the one-reader shard changes the weight's DRAM layout: only the GDN in-projection, whose cache name
+# carries the layout (weight_layout_tag), may do that (TP_DECODE_LAYOUT_CHANGES).
+TP_DECODE_PROGRAMS: dict[tuple[int, int, int], TPDecodeProgram] = {}
+# (K, N) whose TP_DECODE_PROGRAMS layout is wider than the one-reader layout (their call sites name the cache file by
+# weight_layout_tag and validate the loaded members).
+TP_DECODE_LAYOUT_CHANGES: frozenset[tuple[int, int]] = frozenset()
+# ``QWEN38_DECODE_TP_PROGRAMS=off`` runs the TP1 / TP2 linears on the rules above instead of the table (A/B runs; the
+# table's wider layouts are other cache files, so both coexist).
+TP_DECODE_PROGRAMS_ENV = "QWEN38_DECODE_TP_PROGRAMS"
+
+
+def tp_decode_programs_enabled(environ: Mapping[str, str] | None = None) -> bool:
+    raw = (os.environ if environ is None else environ).get(TP_DECODE_PROGRAMS_ENV, "on").strip().lower()
+    if raw not in ("on", "off"):
+        raise ValueError(f"{TP_DECODE_PROGRAMS_ENV} must be on or off, got {raw!r}")
+    return raw == "on"
+
+
+TP_DECODE_PROGRAMS_ENABLED = tp_decode_programs_enabled()
+
+
+def _one_reader_bank_tiles(n: int, banks: int) -> int:
+    return math.ceil(n / (ttnn.TILE_SIZE * banks))
+
+
+def tp_multi_reader_mesh(mesh_device) -> bool:
+    """Whether ``mesh_device`` runs several cores per DRAM bank: eight banks and one bank -> worker geometry on every
+    device (``qualify_decode_dram_workers``, the TP4 builder's two-reader check)."""
+
+    return qualify_decode_dram_workers(mesh_device, DEFAULT_WORKERS_PER_DRAM_BANK)[0] != 1
+
+
+def tp_decode_program(mesh_device, k: int, n: int, num_cores: int) -> TPDecodeProgram | None:
+    """The ``TP_DECODE_PROGRAMS`` program a ``K x N`` decode linear on ``num_cores`` storage cores runs at this TP
+    width on ``mesh_device``, or ``None`` (TP4, a shape not in the table, or a mesh that runs one reader per bank)."""
+
+    if TP_SIZE == 4 or not TP_DECODE_PROGRAMS_ENABLED:
+        return None
+    program = TP_DECODE_PROGRAMS.get((k, n, num_cores))
+    if program is None or (program.readers > 1 and not tp_multi_reader_mesh(mesh_device)):
+        return None
+    return program
+
+
+def _tp_layout_readers(mesh_device, k: int, n: int) -> int | None:
+    """The bank-layout reader count of ``K x N`` at this TP width from ``TP_DECODE_PROGRAMS`` (every storage-core
+    variant of one (K, N) shares one layout), or ``None``."""
+
+    if TP_SIZE == 4 or not TP_DECODE_PROGRAMS_ENABLED:
+        return None
+    programs = [program for (pk, pn, _), program in TP_DECODE_PROGRAMS.items() if (pk, pn) == (k, n)]
+    if not programs:
+        return None
+    layouts = {program.layout_readers for program in programs}
+    if len(layouts) != 1:
+        raise ValueError(f"TP decode programs of K={k}, N={n} disagree on the weight layout: {sorted(layouts)}")
+    if any(program.readers > 1 for program in programs) and not tp_multi_reader_mesh(mesh_device):
+        return None
+    return layouts.pop()
+
+
 def qualified_workers_per_dram_bank(k: int, n: int, requested: int) -> int:
     """The readers per bank a ``K x N`` decode linear runs with: ``requested``, except that at TP1/TP2 a shape outside
     ``TWO_WORKER_PROJECTIONS`` (only the TP4 shapes and the LM-head chunks were qualified for two readers) runs one.
@@ -252,10 +344,14 @@ def qualify_decode_dram_workers(mesh_device, requested: int) -> tuple[int, str |
 
 
 def bank_tiles(mesh_device, k: int, n: int, num_workers_per_dram_bank: int = 1) -> int:
-    """Weight tiles per DRAM bank: ``n`` over the banks, padded to whole tiles per reader."""
+    """Weight tiles per DRAM bank: ``n`` over the banks, padded to whole tiles per reader. At TP1 / TP2 a shape in
+    ``TP_DECODE_PROGRAMS`` takes its program's layout whatever the request."""
 
     num_workers_per_dram_bank = qualified_workers_per_dram_bank(k, n, num_workers_per_dram_bank)
     banks = _dram_bank_count(mesh_device)
+    tp_readers = _tp_layout_readers(mesh_device, k, n)
+    if tp_readers is not None:
+        return math.ceil(n / (ttnn.TILE_SIZE * banks * tp_readers)) * tp_readers
     if num_workers_per_dram_bank != 1 and (banks != 8 or (k, n) not in TWO_WORKER_PROJECTIONS):
         raise ValueError(f"two readers per DRAM bank are not qualified for banks={banks}, K={k}, N={n}")
     return math.ceil(n / (ttnn.TILE_SIZE * banks * num_workers_per_dram_bank)) * num_workers_per_dram_bank
@@ -277,7 +373,8 @@ def weight_layout_tag(mesh_device, k: int, n: int, *, num_workers_per_dram_bank:
     (``ttnn.as_tensor`` loads a cached tensorbin in the layout it was written in)."""
 
     tiles = bank_tiles(mesh_device, k, n, num_workers_per_dram_bank)
-    return "" if tiles == bank_tiles(mesh_device, k, n) else f"_bank{tiles * ttnn.TILE_SIZE}"
+    one_reader = _one_reader_bank_tiles(n, _dram_bank_count(mesh_device))
+    return "" if tiles == one_reader else f"_bank{tiles * ttnn.TILE_SIZE}"
 
 
 def validate_dram_sharded_weight(tensor, mesh_device, k: int, n: int, *, num_workers_per_dram_bank: int) -> None:
@@ -302,6 +399,9 @@ def dram_sharded_matmul_configs(mesh_device, k: int, n: int, *, num_cores: int, 
     per core. ``per_core_N`` is the activation grid's share of ``n`` with one reader, the bank's tiles with two.
     """
 
+    tp_program = tp_decode_program(mesh_device, k, n, num_cores)
+    if tp_program is not None:
+        return _tp_decode_configs(mesh_device, k, n, num_cores, tp_program)
     num_workers_per_dram_bank = qualified_workers_per_dram_bank(k, n, num_workers_per_dram_bank)
     tiles = bank_tiles(mesh_device, k, n, num_workers_per_dram_bank)
     if num_workers_per_dram_bank != 1 and num_cores != TWO_WORKER_PROJECTIONS[(k, n)]:
@@ -309,14 +409,7 @@ def dram_sharded_matmul_configs(mesh_device, k: int, n: int, *, num_cores: int, 
             f"two readers per bank for K={k}, N={n} were qualified with {TWO_WORKER_PROJECTIONS[(k, n)]} activation "
             f"storage cores, got {num_cores}"
         )
-    if num_cores <= 8:
-        storage_grid = ttnn.CoreGrid(x=num_cores, y=1)
-    elif num_cores % 8 == 0 and num_cores <= 64:
-        storage_grid = ttnn.CoreGrid(x=8, y=num_cores // 8)
-    else:
-        raise ValueError(f"decode matmul storage grid must be rectangular over 8 columns, got {num_cores} cores")
-    if k % (ttnn.TILE_SIZE * num_cores):
-        raise ValueError(f"K={k} does not split into whole tiles over {num_cores} storage cores")
+    activation_memory_config = _activation_memory_config(k, num_cores)
     k_tiles_per_core = k // (ttnn.TILE_SIZE * num_cores)
     widths = [width for width in range(8, 0, -1) if k_tiles_per_core % width == 0]
     in0_block_w = widths[0]
@@ -325,13 +418,6 @@ def dram_sharded_matmul_configs(mesh_device, k: int, n: int, *, num_cores: int, 
         sender_tiles = math.ceil(math.ceil(n / ttnn.TILE_SIZE) / (banks * num_workers_per_dram_bank))
         fitting = [w for w in widths if sender_tiles * w * 3 * _BF16_TILE_BYTES <= TP_WIDE_IN1_CB_BUDGET_BYTES]
         in0_block_w = fitting[0] if fitting else widths[-1]
-    activation_memory_config = ttnn.create_sharded_memory_config(
-        (ttnn.TILE_SIZE, k // num_cores),
-        storage_grid,
-        ttnn.ShardStrategy.WIDTH,
-        ttnn.ShardOrientation.ROW_MAJOR,
-        use_height_and_width_as_shard_shape=True,
-    )
     if (k, n, num_cores) in PIPELINE_PROJECTIONS:
         workers = {"num_workers_per_dram_bank": PIPELINE_WORKERS_PER_DRAM_BANK, "use_multicore_pipeline": True}
     else:
@@ -341,6 +427,58 @@ def dram_sharded_matmul_configs(mesh_device, k: int, n: int, *, num_cores: int, 
         in0_block_w=in0_block_w,
         per_core_M=1,
         per_core_N=math.ceil(n / (ttnn.TILE_SIZE * num_cores)) if num_workers_per_dram_bank == 1 else tiles,
+        fused_activation=None,
+        **workers,
+    )
+    return activation_memory_config, program_config
+
+
+def _activation_memory_config(k: int, num_cores: int):
+    """The decode activation's L1 width shard: one 32-row tile row, ``k`` over ``num_cores`` storage cores."""
+
+    if num_cores <= 8:
+        storage_grid = ttnn.CoreGrid(x=num_cores, y=1)
+    elif num_cores % 8 == 0 and num_cores <= 64:
+        storage_grid = ttnn.CoreGrid(x=8, y=num_cores // 8)
+    else:
+        raise ValueError(f"decode matmul storage grid must be rectangular over 8 columns, got {num_cores} cores")
+    if k % (ttnn.TILE_SIZE * num_cores):
+        raise ValueError(f"K={k} does not split into whole tiles over {num_cores} storage cores")
+    return ttnn.create_sharded_memory_config(
+        (ttnn.TILE_SIZE, k // num_cores),
+        storage_grid,
+        ttnn.ShardStrategy.WIDTH,
+        ttnn.ShardOrientation.ROW_MAJOR,
+        use_height_and_width_as_shard_shape=True,
+    )
+
+
+def _tp_decode_configs(mesh_device, k: int, n: int, num_cores: int, program: TPDecodeProgram):
+    """Activation memory config plus program config of a ``TP_DECODE_PROGRAMS`` linear: the one-reader output
+    layout, the table's readers / K block / program."""
+
+    activation_memory_config = _activation_memory_config(k, num_cores)
+    k_tiles = k // ttnn.TILE_SIZE
+    shard_tiles = k_tiles // num_cores
+    if not program.pipeline and (
+        k_tiles % program.in0_block_w
+        or (shard_tiles % program.in0_block_w and program.in0_block_w % shard_tiles)
+        or (program.in0_block_w > shard_tiles and program.in0_block_w // shard_tiles > num_cores)
+    ):
+        raise ValueError(f"K block {program.in0_block_w} does not tile K={k} over {num_cores} storage cores")
+    tiles = bank_tiles(mesh_device, k, n)
+    if not program.pipeline and tiles % program.readers:
+        raise ValueError(f"{program.readers} readers do not split the {tiles}-tile bank shard of K={k}, N={n}")
+    if program.readers == 1:
+        workers = {}
+    elif program.pipeline:
+        workers = {"num_workers_per_dram_bank": program.readers, "use_multicore_pipeline": True}
+    else:
+        workers = {"num_workers_per_dram_bank": program.readers}
+    program_config = ttnn.MatmulMultiCoreReuseMultiCastDRAMShardedProgramConfig(
+        in0_block_w=program.in0_block_w,
+        per_core_M=1,
+        per_core_N=math.ceil(n / (ttnn.TILE_SIZE * num_cores)),
         fused_activation=None,
         **workers,
     )

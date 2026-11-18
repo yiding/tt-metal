@@ -49,6 +49,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.decode_matmul import (
     dram_sharded_row_tiles,
     dram_sharded_weight_memory_config,
     prefill_linear,
+    tp_decode_program,
     validate_decode_dram_workers,
     validate_dram_sharded_weight,
     weight_layout_tag,
@@ -469,12 +470,13 @@ def decode_in0_block_w(k: int, n: int, *, num_cores: int, dtype, workers: int, b
 
 def _decode_linear_configs(mesh_device, k: int, n: int, *, num_cores: int, dtype, workers: int):
     """``dram_sharded_matmul_configs`` for one GDN decode linear; off TP4 its program runs the narrowed K block of
-    ``decode_in0_block_w`` (the activation shard and the output layout are unchanged)."""
+    ``decode_in0_block_w`` (the activation shard and the output layout are unchanged), unless decode_matmul has a
+    measured TP1 / TP2 program for the shape (``TP_DECODE_PROGRAMS``: readers per bank and K block of its own)."""
 
     activation_memory_config, program_config = dram_sharded_matmul_configs(
         mesh_device, k, n, num_cores=num_cores, num_workers_per_dram_bank=workers
     )
-    if TP_SIZE == 4:
+    if TP_SIZE == 4 or tp_decode_program(mesh_device, k, n, num_cores) is not None:
         return activation_memory_config, program_config
     banks = int(mesh_device.dram_grid_size().x)
     width = decode_in0_block_w(k, n, num_cores=num_cores, dtype=dtype, workers=workers, banks=banks)

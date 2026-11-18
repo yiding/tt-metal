@@ -315,10 +315,10 @@ def test_final_mixer_chain_matches_the_oracle_at_this_width(chain_fake) -> None:
     assert _pcc(cat_shards(rows_output).reshape(1, 8, HIDDEN), reference(rows)) > 0.9999
 
 
-def test_tp2_reduce_scatters_take_l1_small_semaphores_and_all_reduce_composes_them() -> None:
-    """At TP2 every reduce-scatter allocates its semaphores in L1_SMALL (the TP2 chain race: semaphores allocated in
-    L1 at enqueue over temporaries earlier ops still read), and an all-reduce whose last dim splits into whole tiles
-    per device is that reduce-scatter + an all-gather; TP4 keeps the plain ttnn calls."""
+def test_reduce_scatters_take_l1_small_semaphores_and_all_reduce_composes_them() -> None:
+    """At TP2 and TP4 every reduce-scatter allocates its semaphores in L1_SMALL (the chain race: semaphores allocated
+    in L1 at enqueue over temporaries earlier ops still read), and an all-reduce whose last dim splits into whole tiles
+    per device is that reduce-scatter + an all-gather; any other all-reduce stays ``ttnn.all_reduce``."""
 
     calls = []
 
@@ -338,13 +338,24 @@ def test_tp2_reduce_scatters_take_l1_small_semaphores_and_all_reduce_composes_th
     collectives = TPCollectives({"ttnn": fake})
     if TP_SIZE == 1:
         return  # no collective runs at TP1 (the identity tests above)
-    partial = SimpleNamespace(shape=(1, 1, 1, 320))
+    partial = SimpleNamespace(shape=(1, 1, 1, 320))  # the final mixer's partial: 160 columns at TP2, 80 at TP4
     collectives.reduce_scatter(partial, dim=3, memory_config="dram")
     collectives.all_reduce(partial, memory_config="dram", topology="linear")
     names = [name for name, _ in calls]
+    assert calls[0][1]["use_l1_small_for_semaphores"] is True
     if TP_SIZE == 2:
-        assert calls[0][1]["use_l1_small_for_semaphores"] is True
         assert names[1:] == ["reduce_scatter", "all_gather", "deallocate"]
         assert calls[1][1]["use_l1_small_for_semaphores"] is True and calls[2][1]["dim"] == 3
     else:
-        assert "use_l1_small_for_semaphores" not in calls[0][1] and names[1:] == ["all_reduce"]
+        assert names[1:] == ["all_reduce"]  # 320 / 4 is no whole tile: ttnn.all_reduce's gather + local sum
+        assert "use_l1_small_for_semaphores" not in calls[1][1]
+    # the embedding's owner-select partial splits into whole tiles at both widths (640 / 1280 columns per device)
+    del calls[:]
+    collectives.all_reduce(SimpleNamespace(shape=(1, 1, 1, 2560)), memory_config="dram", topology="linear")
+    assert [name for name, _ in calls] == ["reduce_scatter", "all_gather", "deallocate"]
+    assert calls[0][1]["use_l1_small_for_semaphores"] is True and calls[0][1]["dim"] == 3
+    assert calls[1][1]["dim"] == 3 and calls[1][1]["topology"] == "linear"
+    # a caller's explicit choice stands
+    del calls[:]
+    collectives.reduce_scatter(partial, dim=3, memory_config="dram", use_l1_small_for_semaphores=False)
+    assert calls[0][1]["use_l1_small_for_semaphores"] is False

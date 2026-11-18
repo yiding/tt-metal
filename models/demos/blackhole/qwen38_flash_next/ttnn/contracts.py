@@ -122,14 +122,17 @@ class TPCollectives:
     def all_reduce(self, tensor, *, memory_config=None, consume: bool = False, **kwargs):
         """``ttnn.all_reduce`` over the TP axis; at TP1 the local tensor (a copy unless ``consume``).
 
-        At TP2 it is composed as :meth:`reduce_scatter` (L1_SMALL semaphores, see there) + ``all_gather`` on the last
-        dim when that splits into whole tiles per device: ``ttnn.all_reduce`` cannot take the semaphore flag, and its
-        reduce-scatter path allocates them in L1. Other shapes keep ``ttnn.all_reduce``. TP4 is unchanged."""
+        At TP2 and TP4 it is composed as :meth:`reduce_scatter` (L1_SMALL semaphores, see there) + ``all_gather`` on
+        the last dim when that splits into whole tiles per device: ``ttnn.all_reduce`` cannot take the semaphore flag,
+        and for such a (TILE, interleaved) tensor it runs exactly this reduce-scatter + all-gather internally with the
+        reduce-scatter's semaphores in L1 (the composition is bitwise ``ttnn.all_reduce`` on the 4-chip simulator, and
+        that internal reduce-scatter reproduced the race there). Other shapes (the final mixer's 320-wide partial at
+        TP4) keep ``ttnn.all_reduce``, which then runs its all_broadcast + local-sum composite: no reduce-scatter."""
 
         if not TP_COLLECTIVES:
             return self.identity(tensor, memory_config, consume)
         width = int(tuple(tensor.shape)[-1])
-        if TP_SIZE != 4 and width % (TP_SIZE * 32) == 0:
+        if width % (TP_SIZE * 32) == 0:
             dim = len(tuple(tensor.shape)) - 1
             scattered = self.reduce_scatter(tensor, dim=dim, memory_config=memory_config, **kwargs)
             result = self.ttnn.all_gather(
@@ -143,15 +146,14 @@ class TPCollectives:
     def reduce_scatter(self, tensor, *, dim: int, memory_config=None, consume: bool = False, **kwargs):
         """``ttnn.reduce_scatter`` over the TP axis; at TP1 the local tensor (a copy unless ``consume``).
 
-        At TP2 its internal global semaphores go to L1_SMALL (``use_l1_small_for_semaphores=True`` unless the caller
-        names it): allocated in L1 at enqueue they can land on freed temporaries earlier ops of the chain still use,
-        and the neighbour's start-barrier increment arrives early (T2 measured GDN decode PCC 0.53 at TP2 without it,
-        0.99996 with). TP4 keeps the default."""
+        Its internal global semaphores go to L1_SMALL (``use_l1_small_for_semaphores=True`` unless the caller names
+        it), at TP2 and TP4: allocated in L1 at enqueue they can land on freed temporaries earlier ops of the chain
+        still use, and the neighbour's start-barrier increment arrives early (on the simulators: GDN decode PCC 0.53
+        at TP2, the TP4 GDN 32-row chunk 0.66 and QSA decode 0.71 without it; 0.9999 with)."""
 
         if not TP_COLLECTIVES:
             return self.identity(tensor, memory_config, consume)
-        if TP_SIZE != 4:
-            kwargs.setdefault("use_l1_small_for_semaphores", True)
+        kwargs.setdefault("use_l1_small_for_semaphores", True)
         result = self.ttnn.reduce_scatter(tensor, dim=dim, cluster_axis=TP_AXIS, memory_config=memory_config, **kwargs)
         return self._done(result, tensor, consume)
 

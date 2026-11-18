@@ -229,12 +229,13 @@ def _require_shape(tensor, expected: tuple[int, ...], *, label: str) -> None:
         raise RuntimeError(f"{label} local shape must be {expected}, got {actual}")
 
 
-# The reduce-scatter's internal global semaphores at TP2 live in L1_SMALL. The op allocates them when it is enqueued
-# and the neighbour's start-barrier increment lands in them as soon as that neighbour reaches the op; in L1 they can
-# take the pages of temporaries this device's still-running programs read (the composed GDN chain frees dozens of L1
-# temporaries per step), and the early increment corrupted the step (PCC 0.53 at position 0 on the 1x2 simulator).
-# L1_SMALL holds no tensors. TP4 keeps the op's defaults (its validated programs); TP1 runs no collective.
-REDUCE_SCATTER_OPTIONS = {"use_l1_small_for_semaphores": True} if TP_SIZE == 2 else {}
+# The reduce-scatter's internal global semaphores live in L1_SMALL at TP2 and TP4. The op allocates them when it is
+# enqueued and the neighbour's start-barrier increment lands in them as soon as that neighbour reaches the op; in L1
+# they can take the pages of temporaries this device's still-running programs read (the composed GDN chain frees
+# dozens of L1 temporaries per step), and the early increment corrupted the step (PCC 0.53 at decode position 0 on
+# the 1x2 simulator; on the 1x4 one 0.66 on the 32-row prefill chunk, and 0.59 at decode position 0 with the fused
+# kernels off). L1_SMALL holds no tensors. TP1 runs no collective.
+REDUCE_SCATTER_OPTIONS = {"use_l1_small_for_semaphores": True} if TP_SIZE > 1 else {}
 
 
 def _local_gather(hidden_sharded, *, memory_config):

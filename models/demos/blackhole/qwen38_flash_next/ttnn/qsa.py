@@ -78,11 +78,11 @@ STAGING_AXIS = 0  # the admitted mesh is 1 x TP_SIZE, so this axis has extent on
 # One device has no peer: at TP1 the hidden gather, the block-score all-reduce and the output reduce-scatter are skipped
 # (each is the identity on a single device).
 TP_COLLECTIVES = TP_SIZE > 1
-# At TP2 the output reduce-scatter allocates its internal global semaphores in L1_SMALL: in L1 they can land on a freed
-# temporary an earlier op of the chain still uses, so the neighbour's start-barrier increment arrives early (T2 found it
-# on the GDN chain at TP2: PCC 0.53 -> 0.99996; it also reproduces the QSA chain's divergence on the 2-chip simulator).
-# TP4 keeps its validated programs.
-REDUCE_SCATTER_KWARGS = {"use_l1_small_for_semaphores": True} if TP_SIZE == 2 else {}
+# The output reduce-scatter (TP2, TP4) allocates its internal global semaphores in L1_SMALL: in L1 they can land on a
+# freed temporary an earlier op of the chain still uses, so the neighbour's start-barrier increment arrives early (T2
+# found it on the GDN chain at TP2: PCC 0.53 -> 0.99996; it is the QSA chain's divergence on the 2-chip simulator,
+# 0.78 -> 0.9999, and on the 4-chip one, 0.71 -> 0.9999).
+REDUCE_SCATTER_KWARGS = {"use_l1_small_for_semaphores": True} if TP_COLLECTIVES else {}
 
 HIDDEN_SIZE = 2560
 LOCAL_HIDDEN_SIZE = HIDDEN_SIZE // TP_SIZE
@@ -364,7 +364,9 @@ def _gather_hidden(hidden_sharded, memory_config):
 
 def _sum_over_tp(partial, topology):
     """The TP sum of per-device partial rows already marked local partial; consumes ``partial``. TP4: ``all_reduce``
-    (DRAM). TP2: :func:`_sum_pair_by_gather`. TP1: the one partial is the sum."""
+    (DRAM); on these ROW_MAJOR rows it runs its all_broadcast + moreh_sum composite, no reduce-scatter (the
+    all_broadcast's semaphores are in L1 too, but that path did not reproduce the race on the 4-chip simulator).
+    TP2: :func:`_sum_pair_by_gather`. TP1: the one partial is the sum."""
 
     if not TP_COLLECTIVES:
         return partial

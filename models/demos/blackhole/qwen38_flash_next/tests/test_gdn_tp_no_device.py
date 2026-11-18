@@ -139,8 +139,8 @@ def test_slab_linear_blocks_and_scratch_placement() -> None:
         assert gdn_module.rows_scratch_memory_config(rows) == ttnn.L1_MEMORY_CONFIG
     slab = gdn_module.rows_scratch_memory_config(256)
     assert slab == (ttnn.L1_MEMORY_CONFIG if TP == 4 else ttnn.DRAM_MEMORY_CONFIG)
-    # TP2's reduce-scatter keeps its semaphores out of the L1 the composed chain's temporaries recycle
-    assert gdn_module.REDUCE_SCATTER_OPTIONS == ({"use_l1_small_for_semaphores": True} if TP == 2 else {})
+    # the reduce-scatter (TP2, TP4) keeps its semaphores out of the L1 the chain's temporaries recycle
+    assert gdn_module.REDUCE_SCATTER_OPTIONS == ({"use_l1_small_for_semaphores": True} if TP > 1 else {})
 
 
 # --------------------------------------------------------------------------- the fused programs refuse off TP4

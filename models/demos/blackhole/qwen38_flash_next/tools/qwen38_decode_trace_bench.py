@@ -79,7 +79,7 @@ class OpNameRecorder:
             try:
                 return original(operation, *args, **kwargs)
             finally:
-                recorder.entries.append((operation.python_fully_qualified_name, before, get_id()))
+                recorder.entries.append((operation.python_fully_qualified_name, before, get_id(), _call_site()))
 
         self._original = original
         cls.__call__ = call
@@ -90,12 +90,28 @@ class OpNameRecorder:
 
         decorators.FastOperation.__call__ = self._original
 
-    def names_by_runtime_id(self) -> dict[int, str]:
-        names: dict[int, str] = {}
-        for name, before, after in self.entries:
+    def names_by_runtime_id(self) -> dict[int, tuple[str, str]]:
+        """runtime id -> (ttnn op, model call site); nested ops are recorded first, so the innermost name wins."""
+
+        names: dict[int, tuple[str, str]] = {}
+        for name, before, after, site in self.entries:
             for runtime_id in range(before, after):  # fetch-and-increment: the op used before .. after - 1
-                names.setdefault(runtime_id, name)
+                names.setdefault(runtime_id, (name, site))
         return names
+
+
+def _call_site() -> str:
+    """The innermost model frame (``ttnn/<module>.py:<function>``, fused kernels as ``fused/<name>``) of the call."""
+
+    frame = sys._getframe(2)
+    while frame is not None:
+        path = frame.f_code.co_filename
+        marker = "qwen38_flash_next/ttnn/"
+        if marker in path:
+            module = path.split(marker, 1)[1].removesuffix(".py").removesuffix("/__init__")
+            return f"{module}:{frame.f_code.co_name}"
+        frame = frame.f_back
+    return "?"
 
 
 def run_device(args: argparse.Namespace) -> None:
@@ -390,26 +406,34 @@ def device_profile(chain, names: OpNameRecorder | None, session, prompt, out: Pa
         if entry["analysis"] != preferred:
             continue
         key = (entry["residue"], entry["segment"], entry["runtime_id"])
-        slot = by_program.setdefault(key, {"duration": 0, "name": runtime_names.get(entry["runtime_id"], "?")})
+        name, site = runtime_names.get(entry["runtime_id"], ("?", "?"))
+        slot = by_program.setdefault(key, {"duration": 0, "name": name, "site": site})
         slot["duration"] = max(slot["duration"], entry["duration"])
-    totals: dict[str, list[int]] = defaultdict(lambda: [0, 0])
-    for (_residue, _segment, _runtime), slot in by_program.items():
-        totals[slot["name"]][0] += slot["duration"]
-        totals[slot["name"]][1] += 1
     residues = max(1, len(chain.segment_captures))
-    top = sorted(((name, total / residues, count / residues) for name, (total, count) in totals.items()),
-                 key=lambda item: -item[0])
-    grand = sum(item[1] for item in top)
+
+    def ranked(key_of) -> list[dict[str, Any]]:
+        totals: dict[str, list[int]] = defaultdict(lambda: [0, 0])
+        for slot in by_program.values():
+            totals[key_of(slot)][0] += slot["duration"]
+            totals[key_of(slot)][1] += 1
+        rows = sorted(totals.items(), key=lambda item: -item[1][0])
+        grand = sum(total for total, _count in totals.values())
+        return [
+            {"key": key, "per_step": total / residues, "share": total / grand if grand else 0.0,
+             "calls_per_step": count / residues}
+            for key, (total, count) in rows
+        ]
+
+    by_op = ranked(lambda slot: slot["name"])
     return {
         "analysis": preferred,
         "analyses": analyses,
-        "units": "device cycles or ns as the profiler reports (Blackhole: ns)",
-        "per_step_total": grand,
-        "programs_per_step": sum(item[2] for item in top),
-        "top": [
-            {"op": name, "per_step": duration, "share": duration / grand if grand else 0.0, "calls_per_step": calls}
-            for name, duration, calls in top
-        ],
+        "units": "as the profiler reports (Blackhole device timestamps: ns)",
+        "per_step_total": sum(row["per_step"] for row in by_op),
+        "programs_per_step": sum(row["calls_per_step"] for row in by_op),
+        "top": by_op,
+        "by_site": ranked(lambda slot: slot["site"]),
+        "by_site_op": ranked(lambda slot: f"{slot['site']} {slot['name']}"),
         "named_fraction": (
             sum(1 for slot in by_program.values() if slot["name"] != "?") / len(by_program) if by_program else 0.0
         ),

@@ -3050,7 +3050,11 @@ class Qwen38TracedChain:
                 raise Qwen38ChatChainError("program cache is empty after the warm pass")
             set_misses_allowed(False)
             chain.misses_forbidden = True
-            recorder = segments_module.Qwen38SegmentRecorder(mesh, cq_id=0, clock_ns=clock_ns)
+            # the overlap reads the readbacks on the second queue (the streamed prefill's upload queue: idle in decode)
+            read_cq = streamed_prefill_cq if streamed_prefill_cq and hybrid_module.decode_overlap_from_env() else None
+            recorder = segments_module.Qwen38SegmentRecorder(
+                mesh, cq_id=0, overlap=read_cq is not None, clock_ns=clock_ns
+            )
             marker("before-chat-segmented-captures")
             dram_before_captures = dram_allocated_per_bank()
             with resident_owner.segmented(recorder):
@@ -3103,7 +3107,7 @@ class Qwen38TracedChain:
             for trace_id in chain.segment_trace_ids():
                 TraceAllocationTracker.verify_before_replay(mesh, trace_id)
             chain.segment_replayer = segments_module.Qwen38SegmentReplayer(
-                mesh, cq_id=0, wake=resident_owner.wake, clock_ns=clock_ns
+                mesh, cq_id=0, read_cq_id=read_cq, wake=resident_owner.wake, clock_ns=clock_ns
             )
             chain.reset_and_seed(SEED_TOKEN_ID)
             if chain.expert_residency is not None:
@@ -3112,6 +3116,7 @@ class Qwen38TracedChain:
                 chain.expert_residency["largest_contiguous_bytes_per_bank_after_captures"] = contiguous
                 chain.expert_residency["decode_segments"] = {
                     **layout.summary(),
+                    "overlap_read_cq": read_cq,
                     "residues": len(chain.segment_captures),
                     "capture_ms": chain.segment_capture_ms,
                     "trace_dram_bytes_per_bank": chain.decode_trace_dram_bytes_per_bank,

@@ -47,6 +47,9 @@ CPU_THREADS_ENV = "QWEN38_CPU_MOE_THREADS"
 DECODE_ENV = "QWEN38_HYBRID_DECODE"
 DECODE_MODES = ("traced", "eager")
 TRACE_RESERVE_ENV = "QWEN38_HYBRID_TRACE_RESERVE_MIB"
+# The traced decode's overlap of each offloaded layer's shared expert with the host's read and routed sum (needs a
+# second command queue for the reads): "1" (default) or "0".
+DECODE_OVERLAP_ENV = "QWEN38_HYBRID_DECODE_OVERLAP"
 # DRAM per device kept free beyond the persistent allocations for the eager bodies' transients (decode, the 32- and
 # 128-row chunks); see the lab note for the measured headroom.
 DEFAULT_WORKSPACE_BYTES_PER_DEVICE = 2 << 30
@@ -186,6 +189,15 @@ def decode_traced_from_env() -> bool:
     if value not in DECODE_MODES:
         raise ValueError(f"{DECODE_ENV} must be one of {DECODE_MODES}, got {value!r}")
     return value == "traced"
+
+
+def decode_overlap_from_env() -> bool:
+    """``QWEN38_HYBRID_DECODE_OVERLAP``: ``1`` (default) or ``0``."""
+
+    value = (os.environ.get(DECODE_OVERLAP_ENV) or "1").strip()
+    if value not in ("0", "1"):
+        raise ValueError(f"{DECODE_OVERLAP_ENV} must be 0 or 1, got {value!r}")
+    return value == "1"
 
 
 def trace_reserve_bytes_per_device(tp_size: int = TP_SIZE, *, traced: bool | None = None) -> int:
@@ -398,7 +410,11 @@ class Qwen38HybridExperts:
         with self.resident_set.layer(layer_index, namespace=namespace) as packed:
             if self._recorder is not None and isinstance(packed[0], Qwen38HostRoutedExperts):
                 # a segmented capture: the layer's host-routed MoE ends the segment at its readback
-                packed = (replace(packed[0], cut=self._recorder.host_routed_cut), packed[1])
+                recorder = self._recorder
+                packed = (
+                    replace(packed[0], cut=recorder.host_routed_cut, resume=recorder.host_routed_resume),
+                    packed[1],
+                )
             yield packed
 
     @contextmanager
@@ -472,6 +488,7 @@ __all__ = [
     "Qwen38ExpertResidencyPlan",
     "Qwen38HybridExperts",
     "Qwen38HybridRoutedCPU",
+    "decode_overlap_from_env",
     "decode_traced_from_env",
     "dram_free_bytes_per_device",
     "expert_layer_bytes_per_device",

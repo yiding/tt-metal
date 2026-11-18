@@ -33,6 +33,10 @@ Replay::
     ...caller's host work...
     cursor = replayer.run(trace, cursor)   # == trace.segments at the end
 
+Overlapped (``Qwen38SegmentRecorder(overlap=True)``, the replayer reading on a second queue): each host-routed layer
+cuts twice, at its readback and right before the routed add; the shared expert, its gate and the reduce-scatter run
+between, on the device, while the host reads (on the second queue, behind an event) and computes the routed sum.
+
 Each host-routed cut costs: the blocking read of the readback (device 0's replica, ``rows x 5,184 B``, which waits for
 the segment to finish), the CPU's routed sum, the TILE host image of its bf16 cast and one ``copy_host_to_device_tensor``.
 The cut does exactly the host work of the eager host-routed forward (``moe.unpack_host_routed_readback``,
@@ -56,8 +60,9 @@ import torch
 import ttnn
 
 HOST_ROUTED = "host-routed"
+RESUME = "resume"
 PAUSE = "pause"
-CUT_KINDS = (HOST_ROUTED, PAUSE)
+CUT_KINDS = (HOST_ROUTED, RESUME, PAUSE)
 
 
 class Qwen38SegmentError(RuntimeError):
@@ -69,7 +74,9 @@ class Qwen38SegmentCut:
     """One cut between two segments.
 
     ``host-routed``: ``readback`` (device, written by the segment before the cut) -> ``routed(layer, hidden, indices,
-    scores)`` on the host -> ``routed_input`` (device, read by the segment after it). ``pause``: the caller's work."""
+    scores)`` on the host -> ``routed_input`` (device, read by the segment after it). ``resume`` (overlapped captures
+    only): the same layer's second cut, right before the routed add; the segment between the two (the shared expert,
+    its gate, the reduce-scatter) runs while the host reads and computes. ``pause``: the caller's work."""
 
     kind: str
     label: str
@@ -104,6 +111,10 @@ class Qwen38SegmentedTrace:
     @property
     def host_routed_cuts(self) -> int:
         return sum(1 for cut in self.cuts if cut.kind == HOST_ROUTED)
+
+    @property
+    def overlapped(self) -> bool:
+        return any(cut.kind == RESUME for cut in self.cuts)
 
     def pause_cursors(self) -> tuple[int, ...]:
         """The cursor :meth:`Qwen38SegmentReplayer.run` returns at each pause (the index of the segment after it)."""
@@ -141,6 +152,7 @@ class Qwen38SegmentedTrace:
             "label": self.label,
             "segments": self.segments,
             "host_routed_cuts": self.host_routed_cuts,
+            "overlapped": self.overlapped,
             "pauses": len(self.pause_cursors()),
             "layers": list(self.layers()),
             "capture_ms": self.capture_ns / 1e6,
@@ -151,9 +163,20 @@ class Qwen38SegmentRecorder:
     """Captures a body as segments on ``cq_id``. One capture at a time; the host-routed MoE layers call
     :meth:`host_routed_cut` (through ``Qwen38HostRoutedExperts.cut``), the caller :meth:`pause`."""
 
-    def __init__(self, mesh_device, *, cq_id: int = 0, clock_ns: Callable[[], int] = time.perf_counter_ns) -> None:
+    def __init__(
+        self,
+        mesh_device,
+        *,
+        cq_id: int = 0,
+        overlap: bool = False,
+        clock_ns: Callable[[], int] = time.perf_counter_ns,
+    ) -> None:
+        """``overlap``: cut each host-routed layer twice (readback | shared expert, gate, reduce-scatter | routed add),
+        so a replayer reading on a second queue overlaps the host's read and routed sum with the shared expert."""
+
         self.mesh_device = mesh_device
         self.cq_id = cq_id
+        self.overlap = bool(overlap)
         self.clock_ns = clock_ns
         self._trace: Qwen38SegmentedTrace | None = None
         self._trace_id: int | None = None
@@ -243,6 +266,13 @@ class Qwen38SegmentRecorder:
             )
         )
 
+    def host_routed_resume(self, moe, experts) -> None:
+        """``Qwen38HostRoutedExperts.resume``: called right before the routed add; an overlapped capture ends the shared
+        expert's segment here (the host's write of the routed sum goes between it and the add)."""
+
+        if self.overlap:
+            self._split(Qwen38SegmentCut(RESUME, f"moe layer {experts.layer} add", layer=experts.layer, rows=int(moe.rows)))
+
 
 @dataclass
 class Qwen38SegmentCounters:
@@ -293,18 +323,25 @@ class Qwen38SegmentReplayer:
     """Replays segmented traces non-blocking on ``cq_id`` and services their host-routed cuts in between.
 
     ``wake`` (``Qwen38HybridExperts.wake``: the CPU workers' spin restart) is called as each segment that ends at a
-    host-routed cut is enqueued, so the workers spin while the device runs up to the readback."""
+    host-routed cut is enqueued, so the workers spin while the device runs up to the readback.
+
+    A host-routed cut followed by its ``resume`` cut (an overlapped capture): the segment between them (the shared
+    expert, gate, reduce-scatter) is enqueued right away; the readback is read on ``read_cq_id`` behind an event of the
+    segment before the cut (a second queue: the read does not wait for the shared expert), the routed sum written on
+    ``cq_id`` behind the shared expert's segment. With ``read_cq_id == cq_id`` the read waits for both segments."""
 
     def __init__(
         self,
         mesh_device,
         *,
         cq_id: int = 0,
+        read_cq_id: int | None = None,
         wake: Callable[[], None] | None = None,
         clock_ns: Callable[[], int] = time.perf_counter_ns,
     ) -> None:
         self.mesh_device = mesh_device
         self.cq_id = cq_id
+        self.read_cq_id = cq_id if read_cq_id is None else read_cq_id
         self.wake = wake
         self.clock_ns = clock_ns
         self.counters = Qwen38SegmentCounters()
@@ -321,27 +358,42 @@ class Qwen38SegmentReplayer:
         segments = len(trace.trace_ids)
         if not 0 <= start < segments:
             raise Qwen38SegmentError(f"segmented trace {trace.label!r}: cursor {start} outside [0, {segments})")
-        counters, clock = self.counters, self.clock_ns
+        counters = self.counters
         counters.runs += 1
         index = start
         while True:
-            started = clock()
-            ttnn._ttnn_execute_trace(self.mesh_device, trace.trace_ids[index], cq_id=self.cq_id, blocking=False)
-            counters.enqueue_ns += clock() - started
-            counters.segments += 1
+            self._enqueue(trace.trace_ids[index])
             if index == segments - 1:
                 return segments
             cut = trace.cuts[index]
             index += 1
             if cut.kind == PAUSE:
                 return index
+            if cut.kind != HOST_ROUTED:
+                raise Qwen38SegmentError(f"segmented trace {trace.label!r}: {cut.label!r} ({cut.kind}) without its read")
             if self.wake is not None:
                 self.wake()
-            self.service_host_routed(cut)
+            resume = trace.cuts[index] if index < len(trace.cuts) else None
+            if resume is None or resume.kind != RESUME:
+                self.service_host_routed(cut)
+                continue
+            # overlapped: the shared expert's segment goes in now; the read waits only for the segment before the cut
+            event = None if self.read_cq_id == self.cq_id else ttnn.record_event(self.mesh_device, cq_id=self.cq_id)
+            self._enqueue(trace.trace_ids[index])
+            index += 1
+            if event is not None:
+                ttnn.wait_for_event(self.read_cq_id, event)
+            self.service_host_routed(cut, read_cq_id=self.read_cq_id)
 
-    def service_host_routed(self, cut: Qwen38SegmentCut) -> None:
+    def _enqueue(self, trace_id) -> None:
+        started = self.clock_ns()
+        ttnn._ttnn_execute_trace(self.mesh_device, trace_id, cq_id=self.cq_id, blocking=False)
+        self.counters.enqueue_ns += self.clock_ns() - started
+        self.counters.segments += 1
+
+    def service_host_routed(self, cut: Qwen38SegmentCut, *, read_cq_id: int | None = None) -> None:
         """Read the cut's readback (blocking: completes the segment before it), compute the routed sum on the host and
-        write it into the cut's ``routed_input`` (queued behind the segment)."""
+        write it into the cut's ``routed_input`` (queued on ``cq_id`` behind the segments enqueued so far)."""
 
         from models.demos.blackhole.qwen38_flash_next.ttnn.moe import (
             host_routed_image,
@@ -351,7 +403,7 @@ class Qwen38SegmentReplayer:
 
         counters, clock = self.counters, self.clock_ns
         started = clock()
-        host = ttnn.to_torch(cut.readback_local, cq_id=self.cq_id)
+        host = ttnn.to_torch(cut.readback_local, cq_id=self.cq_id if read_cq_id is None else read_cq_id)
         read = clock()
         hidden, indices, scores = unpack_host_routed_readback(host, cut.rows)
         out = self._routed_out.get(cut.rows)
@@ -374,6 +426,7 @@ __all__ = [
     "CUT_KINDS",
     "HOST_ROUTED",
     "PAUSE",
+    "RESUME",
     "Qwen38SegmentCounters",
     "Qwen38SegmentCut",
     "Qwen38SegmentError",

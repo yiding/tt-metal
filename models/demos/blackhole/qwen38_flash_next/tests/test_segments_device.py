@@ -73,12 +73,18 @@ def _bits(tensor) -> list[torch.Tensor]:
 
 
 @device_test
-def test_host_routed_moe_segmented_replay_equals_eager(tmp_path):
+@pytest.mark.parametrize("overlap", [False, True], ids=["one-cut", "overlapped"])
+def test_host_routed_moe_segmented_replay_equals_eager(tmp_path, overlap):
+    """``overlapped``: the layer cut twice (readback | shared expert, gate, reduce-scatter | routed add), the readback
+    read on the second command queue behind an event while the shared expert's segment runs."""
+
     if TP_SIZE > 1:
         ttnn.set_fabric_config(
             FABRIC_CONFIG["config"], FABRIC_CONFIG["reliability_mode"], None, FABRIC_CONFIG["fabric_tensix_config"]
         )
-    mesh = ttnn.open_mesh_device(ttnn.MeshShape(*MESH_SHAPE), l1_small_size=24576, trace_region_size=0)
+    mesh = ttnn.open_mesh_device(
+        ttnn.MeshShape(*MESH_SHAPE), l1_small_size=24576, trace_region_size=0, num_command_queues=2
+    )
     try:
         mesh.enable_program_cache()
         contract = Qwen38MeshContract(tuple(int(device) for device in mesh.get_device_ids()))
@@ -124,20 +130,23 @@ def test_host_routed_moe_segmented_replay_equals_eager(tmp_path):
             return bits
 
         reference = {seed: eager(seed) for seed in (11, 12)}  # warm: programs, host_routed_input
-        recorder = Qwen38SegmentRecorder(mesh)
+        recorder = Qwen38SegmentRecorder(mesh, overlap=overlap)
         with recorder.capture("moe") as trace:
-            output = moe.forward(hidden, Qwen38HostRoutedExperts(LAYER, routed, cut=recorder.host_routed_cut))
-        assert trace.segments == 2 and trace.layers() == (LAYER,)
-        replayer = Qwen38SegmentReplayer(mesh)
+            experts = Qwen38HostRoutedExperts(
+                LAYER, routed, cut=recorder.host_routed_cut, resume=recorder.host_routed_resume
+            )
+            output = moe.forward(hidden, experts)
+        assert trace.segments == (3 if overlap else 2) and trace.layers() == (LAYER,)
+        replayer = Qwen38SegmentReplayer(mesh, read_cq_id=1 if overlap else None)
         try:
             for seed in (11, 12, 11):
                 ttnn.copy_host_to_device_tensor(host_hidden(seed), hidden)
-                assert replayer.run(trace) == 2
+                assert replayer.run(trace) == trace.segments
                 ttnn.synchronize_device(mesh)
                 got = _bits(output.hidden_sharded)
                 for device, (actual, expected) in enumerate(zip(got, reference[seed], strict=True)):
                     assert torch.equal(actual, expected), f"seed {seed} device {device}: replay differs from eager"
-                logger.info(f"TP{TP_SIZE} layer {LAYER} seed {seed}: segmented replay == eager (bitwise)")
+                logger.info(f"TP{TP_SIZE} layer {LAYER} overlap {overlap} seed {seed}: segmented replay == eager (bitwise)")
             assert replayer.counters.cuts == 3
         finally:
             trace.release(mesh)

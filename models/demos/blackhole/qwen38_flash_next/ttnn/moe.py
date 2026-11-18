@@ -323,6 +323,9 @@ class Qwen38HostRoutedExperts:
     # readback)`` is called in place of the host read; the segment ends at the readback and the host writes the routed
     # sum into ``moe.host_routed_input`` between the replays (``segments.Qwen38SegmentReplayer``).
     cut: Callable[..., Any] | None = None
+    # With ``cut``: called as ``resume(moe, experts)`` right before the routed add (after the shared expert's gate and
+    # reduce-scatter), so the shared expert can run between the host's read and its write.
+    resume: Callable[..., Any] | None = None
 
 
 # The host-routed readback row: the gathered hidden's bf16 bits, the 10 scores' bf16 bits, the 10 indices, zero padding.
@@ -2123,6 +2126,23 @@ class Qwen38TTNNMoE:
             self._synchronize_stage("route")
             raise_deferred_phase_error()
 
+            routed_host = None
+            if host_routed is not None and host_routed.cut is not None:
+                # a segmented capture: the readback first and the segment ends there (the readback kept at its
+                # captured address for the host's read between the replays); the shared expert, its gate and the
+                # reduce-scatter follow, so a replay runs them while the host computes the routed sum, which it
+                # writes into host_routed_input before the segment that adds it (``resume`` cuts right before the add)
+                observe("before-routed-dispatch")
+                temporaries["host_readback"] = self._host_routed_readback(temporaries["full_hidden"], routing)
+                observe("after-routed-dispatch")
+                observe("before-moe-compute-launch")
+                host_routed.cut(self, host_routed, temporaries["host_readback"])
+                temporaries["host_readback"] = None
+                routed_host = HOST_ROUTED_WRITTEN
+                observe("after-moe-compute-launch")
+                observe("before-selective-reduce")
+                observe("after-selective-reduce")
+
             composite = self.moe_dense_fused and host_routed is None
             if not composite:
                 observe("before-shared-partial")
@@ -2136,25 +2156,18 @@ class Qwen38TTNNMoE:
                 observe("after-shared-partial")
             raise_deferred_phase_error()
 
-            routed_host = None
             if host_routed is not None:
-                # one device->host read of the gathered hidden and the routing, the host's routed sum
-                observe("before-routed-dispatch")
-                temporaries["host_readback"] = self._host_routed_readback(temporaries["full_hidden"], routing)
-                observe("after-routed-dispatch")
-                observe("before-moe-compute-launch")
-                if host_routed.cut is not None:
-                    # a segmented capture: the segment ends at the readback, kept at its captured address for the
-                    # host's read between the replays; the host writes the routed sum into host_routed_input
-                    host_routed.cut(self, host_routed, temporaries["host_readback"])
-                    temporaries["host_readback"] = None
-                    routed_host = HOST_ROUTED_WRITTEN
-                else:
+                if routed_host is None:
+                    # one device->host read of the gathered hidden and the routing, the host's routed sum
+                    observe("before-routed-dispatch")
+                    temporaries["host_readback"] = self._host_routed_readback(temporaries["full_hidden"], routing)
+                    observe("after-routed-dispatch")
+                    observe("before-moe-compute-launch")
                     routed_host = self._host_routed_sum(temporaries["host_readback"], host_routed)
                     release("host_readback")
-                observe("after-moe-compute-launch")
-                observe("before-selective-reduce")
-                observe("after-selective-reduce")
+                    observe("after-moe-compute-launch")
+                    observe("before-selective-reduce")
+                    observe("after-selective-reduce")
             elif self.moe_post_fused:
                 # the fused post program returns the local sum (routed + shared) itself
                 temporaries["local_sum"] = self._routed_local_sum(
@@ -2253,6 +2266,8 @@ class Qwen38TTNNMoE:
                     f"expected {self.row_contract.output_sharded}"
                 )
             if routed_host is not None:
+                if routed_host is HOST_ROUTED_WRITTEN and host_routed.resume is not None:
+                    host_routed.resume(self, host_routed)  # the segment that adds the host-written sum starts here
                 # each device adds its own hidden slice of the host's routed sum: added once over the mesh
                 summed = self._add_host_routed(temporaries["output"], routed_host, temporaries["full_hidden"])
                 release("output")

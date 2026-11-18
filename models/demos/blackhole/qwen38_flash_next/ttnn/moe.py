@@ -1,11 +1,17 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
-"""Fixed-row true-global Qwen4Exp MoE on a 1x4 Blackhole mesh.
+"""Fixed-row true-global Qwen4Exp MoE on a 1xTP Blackhole mesh (TP 1, 2 or 4: ``contracts.TP_SIZE``).
 
-The fused all-to-all dispatch cannot represent one interactive token on EP4, so each coordinate runs its 128 resident
-BF4_B experts on the replicated rows (``cluster_axis=0``), applies the normalized top-10 scores, adds the dynamically
-gated shared-expert partial and reduce-scatters the sum over the expert-parallel axis.
+The fused all-to-all dispatch cannot represent one interactive token on EP4, so each coordinate runs its own BF4_B
+experts on the replicated rows (``cluster_axis=0``), applies the normalized top-10 scores, adds the dynamically gated
+shared-expert partial and reduce-scatters the sum over the expert-parallel axis (TP1: no collective at all).
+
+The routed experts come in four groups of 128 (the BF4 cache's unit, ``bf4.Qwen38BF4GroupCache``): a device holds
+``4 / TP`` of them (TP4 group d on device d; TP2 groups {2d, 2d+1}; TP1 all four) and runs one ``moe_compute`` call per
+group slot, each with a mapping that marks only that slot's group as local, all accumulating into one combine buffer.
+A layer's routed experts are passed per call: device group slots (resident or caller-streamed tensors), or a
+``Qwen38HostRoutedExperts`` whose routed sum the host computes from the device's routing (CPU-offloaded layers).
 """
 
 from __future__ import annotations
@@ -14,7 +20,7 @@ import warnings
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import torch
 from loguru import logger
@@ -31,6 +37,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import (
     LONG_CHUNK_ROWS,
     MAX_LANES,
     MESH_SHAPE,
+    TP_SIZE,
     Qwen38MeshContract,
     Qwen38SlabRefused,
     TensorPlacement,
@@ -54,7 +61,21 @@ from models.ttt_compat.tt.ccl import tt_all_reduce
 HIDDEN_SIZE = 2560
 INTERMEDIATE_SIZE = 640
 ROUTED_EXPERTS = 512
-EXPERTS_PER_DEVICE = 128
+# The topology-free expert groups: one BF4 cache shard and one moe_compute call each (moe_compute's L1 holds at most
+# 128 experts per call).
+EXPERT_GROUPS = 4
+EXPERTS_PER_CALL = ROUTED_EXPERTS // EXPERT_GROUPS
+# Per device at this process's TP: the union of the experts it owns, the moe_compute calls (group slots) per layer,
+# and its hidden / shared-intermediate widths.
+EXPERTS_PER_DEVICE = ROUTED_EXPERTS // TP_SIZE
+GROUP_CALLS = EXPERT_GROUPS // TP_SIZE
+LOCAL_HIDDEN_SIZE = HIDDEN_SIZE // TP_SIZE
+LOCAL_INTERMEDIATE_SIZE = INTERMEDIATE_SIZE // TP_SIZE
+# A group call's mapping value for the experts it does not hold: never a device's linearized coordinate.
+NOT_LOCAL_EXPERT = 0xFFFF
+# The TP widths the fused MoE kernels (router_tail, moe_post, shared_expert, moe_dense) are proven at; elsewhere the
+# composed chains serve whatever the registry says (moe_post.owner_rows and the 160-column shared kernels are TP4's).
+FUSED_MOE_TP_SIZES = (4,)
 TOP_K = 10
 LOCAL_COMBINE_AXIS = 0
 # The one-call slab's weighted reduce runs in blocks of this many rows: the fused reduce keeps one score table per
@@ -192,7 +213,7 @@ class Qwen38TTNNMoERowContract:
 
     @property
     def hidden_sharded(self) -> tuple[int, int, int, int]:
-        return (1, 1, self.rows, HIDDEN_SIZE // 4)
+        return (1, 1, self.rows, LOCAL_HIDDEN_SIZE)
 
     @property
     def full_hidden(self) -> tuple[int, int, int, int]:
@@ -259,13 +280,45 @@ def allocate_local_combine_output(mesh_device, mesh_contract: Qwen38MeshContract
     return tensor
 
 
-def _expert_owner_mapping() -> torch.Tensor:
-    """Return replicated routing metadata for four disjoint 128-expert shards."""
+def _expert_owner_mapping(tp_size: int = TP_SIZE) -> torch.Tensor:
+    """Replicated ``[TP, 512]`` routing metadata: every row maps expert ``e`` to its owning device ``e // (512 / TP)``
+    (the union of the device's group slots: what the weighted reduce keeps)."""
 
-    owners = torch.arange(ROUTED_EXPERTS, dtype=torch.int32) // EXPERTS_PER_DEVICE
-    if tuple(torch.bincount(owners, minlength=4).tolist()) != (128, 128, 128, 128):
-        raise AssertionError("routed expert ownership must be exactly 128 experts per device")
-    return owners.unsqueeze(0).repeat(4, 1).contiguous()
+    per_device = ROUTED_EXPERTS // tp_size
+    owners = torch.arange(ROUTED_EXPERTS, dtype=torch.int32) // per_device
+    if tuple(torch.bincount(owners, minlength=tp_size).tolist()) != (per_device,) * tp_size:
+        raise AssertionError(f"routed expert ownership must be exactly {per_device} experts per device")
+    return owners.unsqueeze(0).repeat(tp_size, 1).contiguous()
+
+
+def _expert_group_mappings(tp_size: int = TP_SIZE) -> tuple[torch.Tensor, ...]:
+    """One ``[TP, 512]`` moe_compute mapping per group slot ``j``: row ``d`` maps the experts of group
+    ``d * 4/TP + j`` to ``d`` and every other expert to ``NOT_LOCAL_EXPERT``, so each call computes exactly the 128
+    experts its weight slot holds (moe_compute compares a device's own row with its linearized coordinate)."""
+
+    calls = EXPERT_GROUPS // tp_size
+    groups = torch.arange(ROUTED_EXPERTS, dtype=torch.int32) // EXPERTS_PER_CALL
+    mappings = []
+    for slot in range(calls):
+        rows = []
+        for device in range(tp_size):
+            rows.append(torch.where(groups == device * calls + slot, device, NOT_LOCAL_EXPERT).to(torch.int32))
+        mapping = torch.stack(rows)
+        if any(int((row == device).sum()) != EXPERTS_PER_CALL for device, row in enumerate(mapping)):
+            raise AssertionError("a group slot must hold exactly 128 experts on every device")
+        mappings.append(mapping.contiguous())
+    return tuple(mappings)
+
+
+@dataclass(frozen=True)
+class Qwen38HostRoutedExperts:
+    """A CPU-offloaded layer's routed experts: ``routed(layer, hidden [R, 2560], indices [R, 10], scores [R, 10])``
+    returns ``[R, 2560]`` fp32 = ``sum_k scores[:, k] * expert_{indices[:, k]}(hidden)`` (``Qwen38CpuMoE.routed``'s
+    signature; ``bf4.Qwen38BF4TorchRoutedExperts`` is a torch fallback). ``layer`` is the flat MoE layer number
+    (backbone 0..47, MTP 48)."""
+
+    layer: int
+    routed: Callable[..., Any]
 
 
 def _layer_cache_dir(
@@ -289,7 +342,7 @@ def _layer_cache_dir(
         / f"index-{INDEX_SHA256}"
         / f"config-{checkpoint.config.config_sha256}"
         / f"tt-metal-{tt_metal_sha}"
-        / f"mesh-1x4-physical-{physical}"
+        / f"mesh-1x{TP_SIZE}-physical-{physical}"
         / namespace
         / f"layer-{layer_index:02d}"
     )
@@ -363,7 +416,7 @@ class Qwen38TTNNMoEWeights:
         # TTNN linear consumes [K,N]; checkpoint Linear weights are [N,K]. Weights are DRAM width-sharded for the decode
         # matmul program (tensorbin names distinct from the interleaved layout's). The router is replicated so every
         # device computes all 512 logits locally (no logits all-gather).
-        local_intermediate = INTERMEDIATE_SIZE // MESH_SHAPE[1]
+        local_intermediate = LOCAL_INTERMEDIATE_SIZE
         router = upload(
             source.router_weight.transpose(0, 1).reshape(1, 1, HIDDEN_SIZE, ROUTED_EXPERTS),
             "router_replicated_dram_sharded",
@@ -405,7 +458,7 @@ class Qwen38TTNNMoEWeights:
         mesh_contract.validate_tensor(shared_down, placement=TensorPlacement.INTERMEDIATE_SHARDED, shard_dim=2)
         mesh_contract.validate_tensor(shared_scalar_gate, placement=TensorPlacement.REPLICATED)
         shared_gate_up_scalar = None
-        if fused.resolve("shared_expert") is fused.kernel("shared_expert").fused:
+        if TP_SIZE in FUSED_MOE_TP_SIZES and fused.resolve("shared_expert") is fused.kernel("shared_expert").fused:
             # the fused shared expert's one linear (ttnn/fused/shared_expert): device d's [gate | up | scalar | 0]
             shared_gate_up_scalar = upload(
                 fused.shared_expert.concat_shared_weights(
@@ -457,6 +510,11 @@ class Qwen38TTNNMoE:
     moe_dense_fused = False
     routing_in_l1 = False
     expert_owner = None
+    # The per-group-slot moe_compute mappings (``GROUP_CALLS`` of them); None: the one owner mapping serves the one
+    # call (TP4, and the bare instances of the no-device tests).
+    group_mappings = None
+    # The live ring's memory configs of one group slot; None skips the routed slots' memory-config check.
+    expert_memory_configs = None
     # The prefill slab's dense linears (ttnn/prefill_dense) for the shared expert; the router and every decode linear
     # never read it.
     prefill_dense: Qwen38TTNNPrefillDense | None = None
@@ -524,14 +582,18 @@ class Qwen38TTNNMoE:
                 f"form (the slab's admission probe is built in the one-call form); {self.rows} rows is not a multiple"
             )
         # The one-tile router tail (rows <= 32): the fused program (ttnn/fused/router_tail) by default, the composed
-        # chain under QWEN38_FUSED_OFF=router_tail; the long chunk and the slab keep their inline chain.
+        # chain under QWEN38_FUSED_OFF=router_tail; the long chunk and the slab keep their inline chain. The fused MoE
+        # kernels serve only at the TP widths they are proven at (FUSED_MOE_TP_SIZES); elsewhere the composed chains.
+        fused_admitted = TP_SIZE in FUSED_MOE_TP_SIZES
         self._route_tail = fused.resolve("router_tail") if self.row_contract.row_tiles == 1 else None
+        if self._route_tail is not None and not fused_admitted:
+            self._route_tail = fused.kernel("router_tail").composed
         if self._route_tail is fused.kernel("router_tail").fused:
             fused.router_tail.router_tail_prepare(mesh_device)  # the constant index tiles, before any trace capture
         # One-tile rows only: the MoE post program (ttnn/fused/moe_post: fill, tilize, weighted reduce and partial add
         # as one program) and the fused shared expert (ttnn/fused/shared_expert: one concatenated linear, one eltwise
         # program, the down linear); with the fused tail the routing rows land in moe_compute's drain-core shards.
-        one_tile = self.row_contract.row_tiles == 1
+        one_tile = self.row_contract.row_tiles == 1 and fused_admitted
         self.moe_post_fused = one_tile and fused.resolve("moe_post") is fused.kernel("moe_post").fused
         self.shared_expert_fused = one_tile and fused.resolve("shared_expert") is fused.kernel("shared_expert").fused
         self.routing_in_l1 = self.moe_post_fused and self._route_tail is fused.kernel("router_tail").fused
@@ -599,7 +661,7 @@ class Qwen38TTNNMoE:
         # DRAM-sharded decode matmul configs. Every K=2560 linear reads the gathered hidden in the five-core
         # width-sharded layout the all-gather writes; the router's 16 logit tiles land four per core on four cores, and
         # the shared chain stays on that grid (the down input's 160-column K is one tile per core).
-        local_intermediate = INTERMEDIATE_SIZE // MESH_SHAPE[1]
+        local_intermediate = LOCAL_INTERMEDIATE_SIZE
         self.hidden_act_memory_config, self.router_program_config = dram_sharded_matmul_configs(
             mesh_device, HIDDEN_SIZE, ROUTED_EXPERTS, num_cores=5
         )
@@ -628,6 +690,29 @@ class Qwen38TTNNMoE:
                 dtype=ttnn.uint16,
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
                 mesh_mapper=replicate_tensor_2d_mesh_mapper(mesh_device),
+            )
+            if GROUP_CALLS != 1:
+                # one mapping per group slot; the owner mapping above stays the weighted reduce's (the union)
+                self.group_mappings = ()
+                for group_mapping in _expert_group_mappings():
+                    self.group_mappings += (
+                        ttnn.from_torch(
+                            group_mapping,
+                            device=mesh_device,
+                            layout=ttnn.ROW_MAJOR_LAYOUT,
+                            dtype=ttnn.uint16,
+                            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                            mesh_mapper=replicate_tensor_2d_mesh_mapper(mesh_device),
+                        ),
+                    )
+                    mesh_contract.validate_tensor(self.group_mappings[-1], placement=TensorPlacement.REPLICATED)
+            self.expert_memory_configs = ttnn.experimental.get_weight_mem_configs(
+                mesh_device,
+                num_layers=1,
+                experts_per_device=EXPERTS_PER_CALL,
+                hidden_size=HIDDEN_SIZE,
+                intermediate_size=INTERMEDIATE_SIZE,
+                has_bias=False,
             )
             if local_combine_output is None:
                 local_combine_output = allocate_local_combine_output(mesh_device, mesh_contract, self.routed_tokens)
@@ -696,6 +781,13 @@ class Qwen38TTNNMoE:
                 failures.append(("block_instance", error))
             else:
                 self.block_instance = None
+        while self.group_mappings:
+            try:
+                ttnn.deallocate(self.group_mappings[-1])
+            except BaseException as error:
+                failures.append(("group_mappings", error))
+                break
+            self.group_mappings = self.group_mappings[:-1] or None
         for name in ("expert_mapping", "local_combine_output", "expert_owner"):
             tensor = getattr(self, name, None)
             if tensor is None:
@@ -708,7 +800,10 @@ class Qwen38TTNNMoE:
             else:
                 setattr(self, name, None)
         self._owned_buffers_released = (
-            self.expert_mapping is None and self.local_combine_output is None and self.expert_owner is None
+            self.expert_mapping is None
+            and self.local_combine_output is None
+            and self.expert_owner is None
+            and not self.group_mappings
         )
         if failures:
             names = ", ".join(name for name, _error in failures)
@@ -759,12 +854,20 @@ class Qwen38TTNNMoE:
         # reads the same shard, so the tensor stays allocated through the layer
         # (32 KB per core).  The long chunk's four row tiles are gathered
         # interleaved and moved into that layout one tile at a time per linear.
-        full_hidden = ttnn.all_gather(
-            hidden_sharded,
-            dim=3,
-            cluster_axis=EP_AXIS,
-            memory_config=self.hidden_gather_memory_config,
-        )
+        if TP_SIZE == 1:
+            # one device holds the whole hidden: no collective, a private copy in the gathered layout (forward frees
+            # it) labelled replicated
+            full_hidden = ttnn.to_memory_config(hidden_sharded, self.hidden_gather_memory_config)
+            if same_buffer(full_hidden, hidden_sharded):
+                full_hidden = ttnn.clone(hidden_sharded, memory_config=self.hidden_gather_memory_config)
+            fused.program.stamp_topology(full_hidden, hidden_sharded)
+        else:
+            full_hidden = ttnn.all_gather(
+                hidden_sharded,
+                dim=3,
+                cluster_axis=EP_AXIS,
+                memory_config=self.hidden_gather_memory_config,
+            )
         self.mesh_contract.validate_tensor(full_hidden, placement=TensorPlacement.REPLICATED)
         if _shape(full_hidden) != self.row_contract.full_hidden:
             raise RuntimeError(
@@ -884,15 +987,77 @@ class Qwen38TTNNMoE:
         phase_observer("after-router-topk")
         return Qwen38TTNNRouting(scores_rm, indices_rm, tiles)
 
-    def _moe_compute(self, sparse_input, indices_l1, scores_l1, packed_w0_w1, packed_w2):
-        """This instance's moe_compute call on the local output path: returns the combine buffer it wrote (slot 5 of
-        the six outputs) and frees the other slots."""
+    def _expert_slots(self, packed_w0_w1, packed_w2) -> tuple[tuple[Any, Any], ...]:
+        """The layer's routed weights as ``GROUP_CALLS`` (w0_w1, w2) group slots, validated: a tensor pair (one slot)
+        or two equal-length tuples; each slot EXPERT_SHARDED on dim 2 with 128 local experts, BF4, the live ring's
+        group memory config (a caller-streamed slot must have the resident spec: moe_compute's cached program keeps
+        the bank table of its first call), and no buffer in two input slots."""
 
+        if isinstance(packed_w0_w1, (tuple, list)) or isinstance(packed_w2, (tuple, list)):
+            if (
+                not isinstance(packed_w0_w1, (tuple, list))
+                or not isinstance(packed_w2, (tuple, list))
+                or len(packed_w0_w1) != len(packed_w2)
+            ):
+                raise ValueError(
+                    "routed experts must be one (w0_w1, w2) pair or two equal-length tuples of group slots"
+                )
+            slots = tuple(zip(packed_w0_w1, packed_w2))
+        else:
+            slots = ((packed_w0_w1, packed_w2),)
+        if len(slots) != GROUP_CALLS:
+            raise ValueError(
+                f"TP{TP_SIZE} runs {GROUP_CALLS} moe_compute group call(s) per layer; got {len(slots)} weight slot(s)"
+            )
+        tensors = []
+        for slot, (w0_w1, w2) in enumerate(slots):
+            for name, tensor in (("packed_w0_w1", w0_w1), ("packed_w2", w2)):
+                self.mesh_contract.validate_tensor(tensor, placement=TensorPlacement.EXPERT_SHARDED, shard_dim=2)
+                shape = _shape(tensor)
+                # A TTNN mesh tensor exposes its coordinate-local logical shape; topology supplies the global
+                # composition.  Requiring 128 here plus PlacementShard(dim=2) proves one group per device per slot
+                # and rejects a replicated 512-expert cache.
+                if len(shape) < 3 or shape[2] != EXPERTS_PER_CALL:
+                    raise RuntimeError(
+                        f"{name} slot {slot} must expose exactly {EXPERTS_PER_CALL} local experts with dimension 2 "
+                        f"sharded across the mesh, got {shape}"
+                    )
+                if tensor.dtype != ttnn.bfloat4_b:
+                    raise RuntimeError("routed expert tensors must be BFLOAT4_B")
+                expected = None
+                if self.expert_memory_configs is not None:
+                    expected = getattr(self.expert_memory_configs, "w0_w1" if name == "packed_w0_w1" else "w2")
+                if expected is not None and tensor.memory_config() != expected:
+                    raise RuntimeError(f"{name} slot {slot} memory config differs from the live ring's group spec")
+                tensors.append(tensor)
+        for index, tensor in enumerate(tensors):
+            if any(same_buffer(tensor, other) for other in tensors[:index]):
+                raise RuntimeError("one routed weight buffer is passed in two moe_compute input slots")
+        return slots
+
+    def _moe_compute(self, sparse_input, indices_l1, scores_l1, packed_w0_w1, packed_w2):
+        """This instance's moe_compute calls on the local output path, one per group slot (each with its slot's
+        mapping, all into the one combine buffer): returns the combine buffer (slot 5 of the six outputs) and frees
+        the other slots."""
+
+        if isinstance(packed_w0_w1, (tuple, list)):
+            slots = tuple(zip(packed_w0_w1, packed_w2))
+        else:
+            slots = ((packed_w0_w1, packed_w2),)
+        mappings = self.group_mappings if self.group_mappings else (self.expert_mapping,)
+        if len(slots) != len(mappings):
+            raise RuntimeError(f"{len(slots)} routed weight slot(s) for {len(mappings)} group mapping(s)")
+        combine = None
+        for mapping, (slot_w0_w1, slot_w2) in zip(mappings, slots):
+            combine = self._moe_compute_call(sparse_input, indices_l1, scores_l1, mapping, slot_w0_w1, slot_w2)
+        return combine
+
+    def _moe_compute_call(self, sparse_input, indices_l1, scores_l1, expert_mapping, packed_w0_w1, packed_w2):
         outputs = ttnn.experimental.moe_compute(
             sparse_input,
             indices_l1,
             scores_l1,
-            self.expert_mapping,
+            expert_mapping,
             packed_w0_w1,
             packed_w2,
             layer_id=0,
@@ -915,6 +1080,10 @@ class Qwen38TTNNMoE:
             raise RuntimeError("local moe_compute did not return the persistent six-slot output")
         # Slots 3/4 alias one L1 backing buffer; freeing slot 4 releases it.
         _deallocate(outputs[0], outputs[1], outputs[2], outputs[4])
+        if TP_SIZE != 4:
+            # off the 1x4 line the op labels its output with the weights' expert sharding; the combine buffer is a
+            # per-device partial with replicated metadata, as allocated
+            fused.program.stamp_topology(outputs[5], self.local_combine_output)
         return outputs[5]
 
     def admit_slab_call(self, packed_w0_w1, packed_w2) -> bool:
@@ -998,20 +1167,7 @@ class Qwen38TTNNMoE:
                 f"routing must retain external shape {self.row_contract.routing}, got "
                 f"scores={_shape(routing.scores)} indices={_shape(routing.indices)}"
             )
-        self.mesh_contract.validate_tensor(packed_w0_w1, placement=TensorPlacement.EXPERT_SHARDED, shard_dim=2)
-        self.mesh_contract.validate_tensor(packed_w2, placement=TensorPlacement.EXPERT_SHARDED, shard_dim=2)
-        for name, tensor in (("packed_w0_w1", packed_w0_w1), ("packed_w2", packed_w2)):
-            shape = _shape(tensor)
-            # A TTNN mesh tensor exposes its coordinate-local logical shape;
-            # topology supplies the four-way global composition.  Requiring
-            # 128 here plus PlacementShard(dim=2) proves 512/4 ownership and
-            # rejects a replicated 512-expert cache.
-            if len(shape) < 3 or shape[2] != EXPERTS_PER_DEVICE:
-                raise RuntimeError(
-                    f"{name} must expose exactly 128 local experts with dimension 2 sharded across EP4, got {shape}"
-                )
-        if packed_w0_w1.dtype != ttnn.bfloat4_b or packed_w2.dtype != ttnn.bfloat4_b:
-            raise RuntimeError("routed expert tensors must be BFLOAT4_B")
+        self._expert_slots(packed_w0_w1, packed_w2)
 
         if self.block_slab:
             return self._routed_partial_blocks(full_hidden, routing, packed_w0_w1, packed_w2, phase_observer)
@@ -1227,16 +1383,7 @@ class Qwen38TTNNMoE:
                 f"routing must retain shape {routing_shape}, got scores={_shape(routing.scores)} "
                 f"indices={_shape(routing.indices)}"
             )
-        self.mesh_contract.validate_tensor(packed_w0_w1, placement=TensorPlacement.EXPERT_SHARDED, shard_dim=2)
-        self.mesh_contract.validate_tensor(packed_w2, placement=TensorPlacement.EXPERT_SHARDED, shard_dim=2)
-        for name, tensor in (("packed_w0_w1", packed_w0_w1), ("packed_w2", packed_w2)):
-            shape = _shape(tensor)
-            if len(shape) < 3 or shape[2] != EXPERTS_PER_DEVICE:
-                raise RuntimeError(
-                    f"{name} must expose exactly 128 local experts with dimension 2 sharded across EP4, got {shape}"
-                )
-        if packed_w0_w1.dtype != ttnn.bfloat4_b or packed_w2.dtype != ttnn.bfloat4_b:
-            raise RuntimeError("routed expert tensors must be BFLOAT4_B")
+        self._expert_slots(packed_w0_w1, packed_w2)
         phase_observer("before-routed-dispatch")
         # The untilize reads the width-sharded hidden at any row count; several rows then take the ROW_MAJOR view
         # moe_compute counts (dims 0 x 1), with no un-sharding of the tiles first.
@@ -1585,7 +1732,7 @@ class Qwen38TTNNMoE:
         [gate | up] linear on the resident prefill weight, cut into two whole-tile slices."""
 
         dram = ttnn.DRAM_MEMORY_CONFIG
-        local_intermediate = INTERMEDIATE_SIZE // MESH_SHAPE[1]
+        local_intermediate = LOCAL_INTERMEDIATE_SIZE
         dense = self.prefill_dense
         if dense.resident("shared_gate_up") is None:
             raise RuntimeError(
@@ -1728,19 +1875,94 @@ class Qwen38TTNNMoE:
         )
         return gated_partial
 
+    def _host_routed_readback(self, full_hidden, routing: Qwen38TTNNRouting):
+        """One device tensor holding what the host needs, read in one transfer: ``[1, 1, rows, 2560 + 32]`` UINT16
+        ROW_MAJOR = the gathered hidden's bf16 bits, the 10 scores' bf16 bits, the 10 indices, zero padding. The bits
+        travel as UINT16 because a bf16 view of the indices would be flushed as denormals (indices < 128); the
+        bit-cast of the hidden flushes only its bf16 denormals, which the device's own matmuls flush too."""
+
+        rows = self.rows
+        dram = ttnn.DRAM_MEMORY_CONFIG
+        hidden_rm = ttnn.to_layout(full_hidden, ttnn.ROW_MAJOR_LAYOUT, memory_config=dram)
+        hidden_bits = ttnn.bitcast(hidden_rm, ttnn.uint16)
+        scores = ttnn.to_memory_config(ttnn.reshape(routing.scores, (1, 1, rows, TOP_K)), dram)
+        score_bits = ttnn.bitcast(scores, ttnn.uint16)
+        indices = ttnn.to_memory_config(ttnn.reshape(routing.indices, (1, 1, rows, TOP_K)), dram)
+        pad = ttnn.zeros(
+            (1, 1, rows, ttnn.TILE_SIZE - 2 * TOP_K),
+            dtype=ttnn.uint16,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=self.mesh_device,
+            memory_config=dram,
+        )
+        packed = ttnn.concat([hidden_bits, score_bits, indices, pad], dim=3, memory_config=dram)
+        for tensor in (hidden_rm, hidden_bits, scores, score_bits, indices, pad):
+            if not any(same_buffer(tensor, keep) for keep in (packed, full_hidden, routing.scores, routing.indices)):
+                ttnn.deallocate(tensor)
+        expected = (1, 1, rows, HIDDEN_SIZE + ttnn.TILE_SIZE)
+        if _shape(packed) != expected:
+            raise RuntimeError(f"host-routed readback is {_shape(packed)}, expected {expected}")
+        return packed
+
+    def _host_routed_sum(self, readback, experts: Qwen38HostRoutedExperts) -> torch.Tensor:
+        """Read the packed hidden/routing (device 0's replica: every device holds the same rows) and run the host's
+        routed experts; returns ``[rows, 2560]`` fp32."""
+
+        host = ttnn.to_torch(ttnn.get_device_tensors(readback)[0]).reshape(self.rows, HIDDEN_SIZE + ttnn.TILE_SIZE)
+        bits = host.view(torch.int16) if host.dtype == torch.uint16 else host.to(torch.int16)
+        hidden = bits[:, :HIDDEN_SIZE].contiguous().view(torch.bfloat16)
+        scores = bits[:, HIDDEN_SIZE : HIDDEN_SIZE + TOP_K].contiguous().view(torch.bfloat16)
+        indices = bits[:, HIDDEN_SIZE + TOP_K : HIDDEN_SIZE + 2 * TOP_K].to(torch.int64) & 0xFFFF
+        routed = torch.as_tensor(experts.routed(experts.layer, hidden, indices, scores))
+        if tuple(routed.shape) != (self.rows, HIDDEN_SIZE):
+            raise RuntimeError(f"host routed experts returned {tuple(routed.shape)}, expected {(self.rows, HIDDEN_SIZE)}")
+        return routed
+
+    def _add_host_routed(self, output, routed: torch.Tensor, full_hidden):
+        """``output`` (this device's hidden shard of the reduced sum) plus the same shard of the host's routed sum."""
+
+        routed_device = ttnn.from_torch(
+            routed.to(torch.bfloat16).reshape(1, 1, self.rows, HIDDEN_SIZE),
+            device=self.mesh_device,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ShardTensor2dMesh(self.mesh_device, mesh_shape=MESH_SHAPE, dims=(None, 3)),
+        )
+        try:
+            summed = ttnn.add(output, routed_device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        finally:
+            ttnn.deallocate(routed_device)
+        self.mesh_contract.mark_collective_shard(
+            summed,
+            replicated_reference=full_hidden,
+            shard_dim=3,
+            expected_local_shape=self.row_contract.output_sharded,
+        )
+        return summed
+
     def forward(
         self,
         hidden_sharded,
         packed_w0_w1,
-        packed_w2,
+        packed_w2=None,
         *,
         return_routing: bool = False,
         phase_observer=None,
     ) -> Qwen38TTNNMoEResult:
-        """Execute the exact MoE at this instance's row count (1-row decode, 5-row verifier, 32-row prefill chunk)."""
+        """Execute the exact MoE at this instance's row count (1-row decode, 5-row verifier, 32-row prefill chunk).
+
+        The routed experts are either device weights -- one (w0_w1, w2) pair at TP4, or ``GROUP_CALLS`` group slots as
+        two tuples (resident, or caller-owned streaming slots with the resident spec) -- or a
+        ``Qwen38HostRoutedExperts`` (``packed_w2`` None): the device computes the routing and the shared expert, the
+        host reads the gathered hidden and the routing back in one read, computes the routed sum, and the device adds
+        its hidden shard of it after the reduce-scatter (once, whatever the TP)."""
 
         if phase_observer is not None and not callable(phase_observer):
             raise TypeError("MoE phase observer must be callable")
+        host_routed = packed_w0_w1 if isinstance(packed_w0_w1, Qwen38HostRoutedExperts) else None
+        if host_routed is not None and (packed_w2 is not None or self.slab):
+            raise ValueError("host-routed experts take no packed_w2 and serve the decode and chunk forms, not a slab")
         self._require_owned_buffers()
         deferred_phase_errors: list[BaseException] = []
 
@@ -1772,6 +1994,7 @@ class Qwen38TTNNMoE:
             "routed_partial": None,
             "local_sum": None,
             "output": None,
+            "host_readback": None,
         }
 
         def release(name: str) -> None:
@@ -1816,7 +2039,7 @@ class Qwen38TTNNMoE:
                     temporaries["hidden_tiles"] = dram_sharded_row_tiles(
                         temporaries["full_hidden"], self.hidden_act_memory_config
                     )
-            if self.moe_dense_fused:
+            if self.moe_dense_fused and host_routed is None:
                 # the MoE dense composite: the router linear and drain, the shared [gate | up | scalar] linear, then
                 # one program for the top-k, the shared eltwise + down linear and the routed dispatch untilize
                 routing, shared, sparse_rows = self._dense_composite(temporaries["full_hidden"], observe)
@@ -1831,7 +2054,8 @@ class Qwen38TTNNMoE:
             self._synchronize_stage("route")
             raise_deferred_phase_error()
 
-            if not self.moe_dense_fused:
+            composite = self.moe_dense_fused and host_routed is None
+            if not composite:
                 observe("before-shared-partial")
                 raise_deferred_phase_error()
                 temporaries["shared_partial"] = self._shared_partial(
@@ -1839,11 +2063,23 @@ class Qwen38TTNNMoE:
                 )
             release("hidden_tiles")
             self._synchronize_stage("shared-partial")
-            if not self.moe_dense_fused:
+            if not composite:
                 observe("after-shared-partial")
             raise_deferred_phase_error()
 
-            if self.moe_post_fused:
+            routed_host = None
+            if host_routed is not None:
+                # one device->host read of the gathered hidden and the routing, the host's routed sum
+                observe("before-routed-dispatch")
+                temporaries["host_readback"] = self._host_routed_readback(temporaries["full_hidden"], routing)
+                observe("after-routed-dispatch")
+                observe("before-moe-compute-launch")
+                routed_host = self._host_routed_sum(temporaries["host_readback"], host_routed)
+                release("host_readback")
+                observe("after-moe-compute-launch")
+                observe("before-selective-reduce")
+                observe("after-selective-reduce")
+            elif self.moe_post_fused:
                 # the fused post program returns the local sum (routed + shared) itself
                 temporaries["local_sum"] = self._routed_local_sum(
                     temporaries["full_hidden"],
@@ -1870,7 +2106,21 @@ class Qwen38TTNNMoE:
 
             observe("before-partial-combine")
             raise_deferred_phase_error()
-            if self.moe_post_fused:
+            if host_routed is not None:
+                # the local sum is the gated shared partial alone; the routed sum is added after the collective
+                shared = temporaries["shared_partial"]
+                if isinstance(shared, Qwen38TTNNSharedPartial):
+                    temporaries["gated_shared_partial"] = fused.shared_expert.gate_partial(
+                        shared.partial, shared.sigmoid, self.rows
+                    )
+                    release("shared_partial")
+                    temporaries["local_sum"], temporaries["gated_shared_partial"] = (
+                        temporaries["gated_shared_partial"],
+                        None,
+                    )
+                else:
+                    temporaries["local_sum"], temporaries["shared_partial"] = shared, None
+            elif self.moe_post_fused:
                 release("shared_partial")
             else:
                 shared = temporaries["shared_partial"]
@@ -1901,16 +2151,20 @@ class Qwen38TTNNMoE:
             # (1,4)), so the call names the line's.
             observe("before-output-reduce-scatter")
             raise_deferred_phase_error()
-            temporaries["output"] = tt_all_reduce(
-                temporaries["local_sum"],
-                self.mesh_device,
-                self.tt_ccl,
-                cluster_axis=0,
-                dim=3,
-                num_reduce_scatter_links=self.tt_ccl.get_num_links(EP_AXIS),
-                memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                topology=self.collective_topology,
-            )
+            if TP_SIZE == 1:
+                # one device: the local sum is the output (no collective; tt_all_reduce would return it as is)
+                temporaries["output"], temporaries["local_sum"] = temporaries["local_sum"], None
+            else:
+                temporaries["output"] = tt_all_reduce(
+                    temporaries["local_sum"],
+                    self.mesh_device,
+                    self.tt_ccl,
+                    cluster_axis=0,
+                    dim=3,
+                    num_reduce_scatter_links=self.tt_ccl.get_num_links(EP_AXIS),
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                    topology=self.collective_topology,
+                )
             self.mesh_contract.mark_collective_shard(
                 temporaries["output"],
                 replicated_reference=temporaries["full_hidden"],
@@ -1922,6 +2176,11 @@ class Qwen38TTNNMoE:
                     f"MoE reduce-scatter produced {_shape(temporaries['output'])}, "
                     f"expected {self.row_contract.output_sharded}"
                 )
+            if routed_host is not None:
+                # each device adds its own hidden slice of the host's routed sum: added once over the mesh
+                summed = self._add_host_routed(temporaries["output"], routed_host, temporaries["full_hidden"])
+                release("output")
+                temporaries["output"] = summed
             self._synchronize_stage("final-all-reduce")
             observe("after-output-reduce-scatter")
             raise_deferred_phase_error()
@@ -1974,6 +2233,7 @@ class Qwen38TTNNMoE:
                 ) from forward_error
             cleanup_failures: list[tuple[str, BaseException]] = []
             for name in (
+                "host_readback",
                 "output",
                 "local_sum",
                 "routed_partial",

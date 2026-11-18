@@ -41,11 +41,13 @@ import stat
 import tempfile
 import time
 from contextlib import contextmanager
+from functools import lru_cache
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
+import numpy as np
 import torch
 import ttnn.experimental.moe_compute_utils as moe_compute_utils
 from ttnn.experimental.moe_compute_utils import (
@@ -71,6 +73,7 @@ from models.demos.blackhole.qwen38_flash_next.checkpoint import (
 )
 from models.demos.blackhole.qwen38_flash_next.config import CONFIG_SHA256, Qwen38Placement
 from models.demos.blackhole.qwen38_flash_next.tt.moe import Qwen38MoEWeights
+from models.demos.blackhole.qwen38_flash_next.ttnn import bf4_pack
 from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import (
     MESH_SHAPE,
     Qwen38MeshContract,
@@ -1829,7 +1832,11 @@ class Qwen38BF4ResidentSet(Qwen38BF4Streamer):
         self,
         key: tuple[str, int],
         error: BF4CleanupError,
-    ) -> tuple[tuple[_BF4ResidentHandle | None, ...], tuple[_BF4ResidentHandle, ...], BaseException | None,]:
+    ) -> tuple[
+        tuple[_BF4ResidentHandle | None, ...],
+        tuple[_BF4ResidentHandle, ...],
+        BaseException | None,
+    ]:
         """Adopt every cache-load tensor whose release outcome is uncertain."""
 
         outcomes = error.tensor_cleanup_outcomes
@@ -1886,9 +1893,11 @@ class Qwen38BF4ResidentSet(Qwen38BF4Streamer):
         # non-released object anyway and poison the owner; never raise while
         # leaving device handles only in the exception's transient locals.
         returned = tuple(
-            outcome.tensor
-            if outcome.tensor is not None and (validation_error is not None or not outcome.released)
-            else None
+            (
+                outcome.tensor
+                if outcome.tensor is not None and (validation_error is not None or not outcome.released)
+                else None
+            )
             for outcome in outcomes
         )
         handles, created = self._register_returned(key, returned)
@@ -2138,3 +2147,690 @@ class Qwen38BF4ResidentSet(Qwen38BF4Streamer):
         """Compatibility alias for explicit static-owner cleanup."""
 
         self.close()
+
+
+# ============================================================================ topology-free expert-group cache
+#
+# One host copy of the routed experts serves every mesh: per layer, four 128-expert group shards, each the EP4
+# per-device packed tensor of a ``ring_size``-bank Blackhole (``bf4_pack`` has the byte layout). TP4 places group g on
+# device g, TP2 groups {2d, 2d+1} on device d, TP1 all four on the one device: one ``moe_compute`` call per group, so a
+# device holds ``4 / TP`` group slots per layer, each a mesh tensor with the EP4 per-device spec. The identity binds
+# the checkpoint, the converter sources and the bank count; mesh shape, device ids and bank order are not part of it.
+
+GROUP_CACHE_FORMAT = "qwen38-bf4-groups"
+GROUP_CACHE_FORMAT_VERSION = 1
+GROUP_CACHE_DIRECTORY = "bf4-groups"
+GROUP_RECORD_NAME = "record.json"
+# The flat MoE layer index of the host-routed callable and the CPU kernel: backbone layers 0..47, then the MTP layer.
+MOE_LAYER_KEYS = tuple(("backbone", index) for index in range(BACKBONE_LAYERS)) + tuple(
+    ("mtp", index) for index in range(MTP_LAYERS)
+)
+
+
+def moe_layer_number(namespace: str, layer_index: int) -> int:
+    """The flat MoE layer number (backbone ``i`` -> ``i``, MTP ``0`` -> 48) of a cache key."""
+
+    validate_bf4_layer_request(namespace, layer_index)
+    return MOE_LAYER_KEYS.index((namespace, layer_index))
+
+
+def moe_layer_key(number: int) -> tuple[str, int]:
+    if type(number) is not int or not 0 <= number < len(MOE_LAYER_KEYS):
+        raise ValueError(f"MoE layer number must be in [0, {len(MOE_LAYER_KEYS)}), got {number!r}")
+    return MOE_LAYER_KEYS[number]
+
+
+@dataclass(frozen=True)
+class BF4GroupCacheIdentity:
+    """What the group cache's bytes depend on: checkpoint, converter sources, DRAM bank count (ring size)."""
+
+    checkpoint_revision: str
+    checkpoint_config_sha256: str
+    checkpoint_file_manifest_sha256: str
+    checkpoint_hash_manifest_sha256: str
+    converter_sources: tuple[tuple[str, str], ...]
+    ring_size: int
+    groups: int = 4
+    experts_per_group: int = 128
+    hidden_size: int = 2560
+    intermediate_size: int = 640
+    dtype: str = DTYPE
+    layout: str = LAYOUT
+    format: str = GROUP_CACHE_FORMAT
+    format_version: int = GROUP_CACHE_FORMAT_VERSION
+    layout_version: int = LAYOUT_VERSION
+
+    def __post_init__(self) -> None:
+        pinned = {
+            "checkpoint_revision": PINNED_CHECKPOINT_REVISION,
+            "checkpoint_config_sha256": CONFIG_SHA256,
+            "checkpoint_file_manifest_sha256": CHECKPOINT_FILE_MANIFEST_SHA256,
+            "checkpoint_hash_manifest_sha256": CHECKPOINT_TENSOR_MANIFEST_SHA256,
+        }
+        for name, expected in pinned.items():
+            if getattr(self, name) != expected:
+                raise ValueError(
+                    f"BF4 group cache {name} must be the pinned value {expected}, got {getattr(self, name)}"
+                )
+        if (
+            type(self.converter_sources) is not tuple
+            or not self.converter_sources
+            or any(
+                type(source) is not tuple
+                or len(source) != 2
+                or type(source[0]) is not str
+                or type(source[1]) is not str
+                or len(source[1]) != 64
+                for source in self.converter_sources
+            )
+            or [source[0] for source in self.converter_sources] != sorted({s[0] for s in self.converter_sources})
+        ):
+            raise ValueError("BF4 group cache requires the converter sources as sorted (path, sha256) pairs")
+        if type(self.ring_size) is not int or self.ring_size not in BLACKHOLE_RING_SIZES:
+            raise ValueError(f"Blackhole ring size must be one of {BLACKHOLE_RING_SIZES}, got {self.ring_size!r}")
+        if (self.groups, self.experts_per_group, self.hidden_size, self.intermediate_size) != (4, 128, 2560, 640):
+            raise ValueError("BF4 group cache identity does not match the pinned routed shape")
+        if (self.dtype, self.layout, self.format, self.format_version, self.layout_version) != (
+            DTYPE,
+            LAYOUT,
+            GROUP_CACHE_FORMAT,
+            GROUP_CACHE_FORMAT_VERSION,
+            LAYOUT_VERSION,
+        ):
+            raise ValueError("BF4 group cache encoding identity differs from this converter")
+
+    @classmethod
+    def for_ring(cls, ring_size: int) -> "BF4GroupCacheIdentity":
+        """The identity of this runtime's converter at the pinned checkpoint for a ``ring_size``-bank die."""
+
+        return cls(
+            checkpoint_revision=PINNED_CHECKPOINT_REVISION,
+            checkpoint_config_sha256=CONFIG_SHA256,
+            checkpoint_file_manifest_sha256=CHECKPOINT_FILE_MANIFEST_SHA256,
+            checkpoint_hash_manifest_sha256=CHECKPOINT_TENSOR_MANIFEST_SHA256,
+            converter_sources=bf4_pack.group_converter_source_identity(),
+            ring_size=ring_size,
+        )
+
+    @property
+    def key(self) -> str:
+        encoded = json.dumps(asdict(self), sort_keys=True, separators=(",", ":")).encode()
+        return hashlib.sha256(encoded).hexdigest()
+
+
+def live_ring_size(mesh_device) -> int:
+    """The DRAM bank count every device of ``mesh_device`` has (the moe_compute ring size the cache is keyed by)."""
+
+    sizes = set()
+    for column in range(int(mesh_device.shape[1])):
+        assignment = mesh_device.get_optimal_dram_bank_to_logical_worker_assignment(
+            ttnn.NOC.RISCV_0_default, ttnn.MeshCoordinate(0, column)
+        )
+        sizes.add(len(assignment))
+    if len(sizes) != 1 or next(iter(sizes)) not in BLACKHOLE_RING_SIZES:
+        raise RuntimeError(f"unsupported or mixed Blackhole DRAM ring sizes across the mesh: {sorted(sizes)}")
+    return sizes.pop()
+
+
+@dataclass(frozen=True)
+class BF4GroupRecord:
+    """One converted layer: per tensor the file, its data offset, per-group shard bytes and shape, size, sha256."""
+
+    namespace: str
+    layer_index: int
+    ring_size: int
+    files: dict[str, dict[str, Any]]
+
+
+class Qwen38BF4GroupCache:
+    """The topology-free routed-expert cache: ``<root>/bf4-groups/<identity key>/``.
+
+    ``identity.json`` at the top; per layer ``<namespace>/layer-NN/{w0_w1,w2}.tensorbin`` and ``record.json`` (written
+    last: its presence marks the layer complete, so parallel converters never share a manifest). Files are immutable
+    once recorded."""
+
+    def __init__(self, root: str | Path, identity: BF4GroupCacheIdentity) -> None:
+        self.identity = identity
+        self.root = Path(root).resolve() / GROUP_CACHE_DIRECTORY / identity.key
+        self._host_layers: dict[tuple[str, int], dict[str, tuple[Any, ...]]] = {}
+        self._records: dict[tuple[str, int], BF4GroupRecord] = {}
+        self._mmaps: dict[tuple[str, int, str], Any] = {}
+
+    # ------------------------------------------------------------------ paths and records
+
+    def layer_dir(self, namespace: str, layer_index: int) -> Path:
+        validate_bf4_layer_request(namespace, layer_index)
+        return self.root / namespace / f"layer-{layer_index:02d}"
+
+    def tensor_path(self, namespace: str, layer_index: int, name: str) -> Path:
+        return self.layer_dir(namespace, layer_index) / f"{name}.tensorbin"
+
+    def _write_identity(self) -> None:
+        path = self.root / "identity.json"
+        document = {"identity": _json_normalized(asdict(self.identity)), "identity_key": self.identity.key}
+        if path.exists():
+            if json.loads(path.read_text(encoding="utf-8")) != document:
+                raise RuntimeError(f"BF4 group cache identity file {path} differs from this identity")
+            return
+        _atomic_json(path, document)
+
+    def record(self, namespace: str, layer_index: int) -> BF4GroupRecord | None:
+        """The layer's record, or None when the layer is not converted (yet)."""
+
+        key = (namespace, layer_index)
+        if key in self._records:
+            return self._records[key]
+        path = self.layer_dir(namespace, layer_index) / GROUP_RECORD_NAME
+        if not path.exists():
+            return None
+        document = json.loads(path.read_text(encoding="utf-8"))
+        if document.get("identity_key") != self.identity.key:
+            raise RuntimeError(f"BF4 group record {path} belongs to another cache identity")
+        record = BF4GroupRecord(
+            namespace=document["namespace"],
+            layer_index=document["layer_index"],
+            ring_size=document["ring_size"],
+            files=document["files"],
+        )
+        if (record.namespace, record.layer_index, record.ring_size) != (
+            namespace,
+            layer_index,
+            self.identity.ring_size,
+        ):
+            raise RuntimeError(f"BF4 group record {path} is for another layer or ring")
+        self._records[key] = record
+        return record
+
+    def converted_layers(self) -> tuple[tuple[str, int], ...]:
+        return tuple(key for key in MOE_LAYER_KEYS if (self.layer_dir(*key) / GROUP_RECORD_NAME).exists())
+
+    # ------------------------------------------------------------------ conversion (host only)
+
+    def convert_layer(self, checkpoint: Qwen38Checkpoint, namespace: str, layer_index: int) -> BF4GroupRecord:
+        """Convert one layer from the checkpoint (no device; ttnn's host BF4 conversion needs a MetalContext, so run
+        under ``TT_METAL_SIMULATOR``). Idempotent: an already recorded layer is returned as is."""
+
+        existing = self.record(namespace, layer_index)
+        if existing is not None:
+            return existing
+        if self.identity != BF4GroupCacheIdentity.for_ring(self.identity.ring_size):
+            raise RuntimeError("this runtime's converter sources differ from the cache identity; refusing to convert")
+        self._write_identity()
+        directory = self.layer_dir(namespace, layer_index)
+        directory.mkdir(parents=True, exist_ok=True)
+        if namespace == "backbone":
+            weights = Qwen38MoEWeights(checkpoint, None, layer_index=layer_index, tp_size=4)
+        else:
+            weights = Qwen38MoEWeights(checkpoint, None, mtp_layer_index=layer_index, tp_size=4)
+        shards: dict[str, list[Any]] = {name: [] for name in bf4_pack.TENSOR_NAMES}
+        for group in range(bf4_pack.GROUPS):
+            gate_up, down = weights.routed_group_checkpoint(group)
+            packed = bf4_pack.pack_group(gate_up, down, ring_size=self.identity.ring_size)
+            del gate_up, down
+            for name in bf4_pack.TENSOR_NAMES:
+                shards[name].append(packed[name])
+        shapes = bf4_pack.group_shard_shapes(ring_size=self.identity.ring_size)
+        shard_bytes = bf4_pack.group_shard_bytes(ring_size=self.identity.ring_size)
+        files = {}
+        for name in bf4_pack.TENSOR_NAMES:
+            path = self.tensor_path(namespace, layer_index, name)
+            data_offset = bf4_pack.write_group_tensorbin(
+                path, shards[name], name=name, ring_size=self.identity.ring_size
+            )
+            files[name] = {
+                "file": path.name,
+                "bytes": path.stat().st_size,
+                "data_offset": data_offset,
+                "shard_bytes": shard_bytes[name],
+                "shard_shape": list(shapes[name]),
+                "sha256": _sha256(path),
+            }
+        del shards
+        document = {
+            "identity_key": self.identity.key,
+            "namespace": namespace,
+            "layer_index": layer_index,
+            "moe_layer": moe_layer_number(namespace, layer_index),
+            "ring_size": self.identity.ring_size,
+            "groups": bf4_pack.GROUPS,
+            "experts_per_group": bf4_pack.EXPERTS_PER_GROUP,
+            "files": files,
+            "created_utc": _utc_now(),
+            "created_host": socket.gethostname(),
+        }
+        _atomic_json(directory / GROUP_RECORD_NAME, document)
+        self._records.pop((namespace, layer_index), None)
+        return self.record(namespace, layer_index)
+
+    # ------------------------------------------------------------------ verification
+
+    def verify_layer(self, namespace: str, layer_index: int, *, full_hash: bool = False) -> BF4GroupRecord:
+        """Check a recorded layer's files: size, header alignment and data offset (and the sha256 with
+        ``full_hash``)."""
+
+        record = self.record(namespace, layer_index)
+        if record is None:
+            raise RuntimeError(f"BF4 group cache {self.root} holds no {namespace} layer {layer_index}")
+        for name in bf4_pack.TENSOR_NAMES:
+            entry = record.files[name]
+            path = self.tensor_path(namespace, layer_index, name)
+            data_offset = bf4_pack.validate_group_tensorbin(path, name=name, ring_size=self.identity.ring_size)
+            if data_offset != entry["data_offset"] or path.stat().st_size != entry["bytes"]:
+                raise RuntimeError(f"BF4 group file {path} differs from its record")
+            if full_hash and _sha256(path) != entry["sha256"]:
+                raise RuntimeError(f"BF4 group file {path} failed its sha256")
+        return record
+
+    def expert_bytes(self, namespace: str, layer_index: int, expert: int) -> dict[str, bytes]:
+        """Expert ``expert``'s packed tiles per tensor: its ``ring_size`` runs concatenated in ring order (the bytes a
+        fresh E=1 packing produces)."""
+
+        record = self.verify_layer(namespace, layer_index)
+        result = {}
+        for name in bf4_pack.TENSOR_NAMES:
+            buffer = self._mmap(namespace, layer_index, name)
+            runs = expert_byte_runs(
+                expert, ring_size=self.identity.ring_size, data_offset=record.files[name]["data_offset"], name=name
+            )
+            result[name] = b"".join(buffer[offset : offset + size] for offset, size in runs)
+        return result
+
+    def _mmap(self, namespace: str, layer_index: int, name: str):
+        import mmap
+
+        key = (namespace, layer_index, name)
+        if key not in self._mmaps:
+            with open(self.tensor_path(namespace, layer_index, name), "rb") as stream:
+                self._mmaps[key] = mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ)
+        return self._mmaps[key]
+
+    def admit_converted_bytes(
+        self, checkpoint: Qwen38Checkpoint, *, namespace: str = "backbone", layer_index: int = 0, expert: int = 511
+    ) -> dict[str, Any]:
+        """Re-pack one expert (E=1, the EP4 cache's admission packing) with this runtime's converter and compare its
+        bytes with the cache; needs a MetalContext (an open mesh or the simulator)."""
+
+        started = time.monotonic()
+        cached = self.expert_bytes(namespace, layer_index, expert)
+        with tempfile.TemporaryDirectory(prefix=".admit.") as scratch:
+            fresh = _fresh_expert_bf4_bytes(
+                checkpoint,
+                None,
+                namespace=namespace,
+                layer_index=layer_index,
+                expert=expert,
+                ring_size=self.identity.ring_size,
+                scratch=Path(scratch),
+            )
+        for name, payload in fresh.items():
+            if payload != cached[name]:
+                first = next(index for index in range(len(payload)) if payload[index] != cached[name][index])
+                raise RuntimeError(
+                    f"BF4 group cache {self.root} differs from a fresh conversion: {namespace} layer {layer_index} "
+                    f"expert {expert} {name} byte {first}"
+                )
+        return {
+            "namespace": namespace,
+            "layer_index": layer_index,
+            "expert": expert,
+            "compared_bytes": sum(len(payload) for payload in fresh.values()),
+            "seconds": round(time.monotonic() - started, 3),
+        }
+
+    # ------------------------------------------------------------------ host tensors (mmap-backed, no copy)
+
+    def host_groups(self, namespace: str, layer_index: int) -> dict[str, tuple[Any, ...]]:
+        """The layer's four group shards per tensor as ttnn host tensors over the mmapped file (kept alive here, so
+        repeated uploads reuse the same pinned pages)."""
+
+        key = (namespace, layer_index)
+        if key not in self._host_layers:
+            self.verify_layer(namespace, layer_index)
+            shapes = bf4_pack.group_shard_shapes(ring_size=self.identity.ring_size)
+            groups = {}
+            for name in bf4_pack.TENSOR_NAMES:
+                host = ttnn.load_tensor(self.tensor_path(namespace, layer_index, name))
+                parts = tuple(ttnn.get_device_tensors(host))
+                if len(parts) != bf4_pack.GROUPS or any(tuple(part.shape) != shapes[name] for part in parts):
+                    raise RuntimeError(f"BF4 group file {namespace}/{layer_index}/{name} does not hold 4 group shards")
+                if any(part.dtype != ttnn.bfloat4_b or part.layout != ttnn.TILE_LAYOUT for part in parts):
+                    raise RuntimeError(f"BF4 group file {namespace}/{layer_index}/{name} is not BFLOAT4_B TILE")
+                groups[name] = parts
+            self._host_layers[key] = groups
+        return self._host_layers[key]
+
+    def release_host(self, namespace: str | None = None, layer_index: int | None = None) -> None:
+        if namespace is None:
+            self._host_layers.clear()
+        else:
+            self._host_layers.pop((namespace, layer_index), None)
+
+
+# ---------------------------------------------------------------- readers of the group cache bytes (not pinned)
+
+_TILE = 32
+
+
+def expert_run_bytes(*, ring_size: int) -> dict[str, int]:
+    """Bytes of one expert's contiguous run in one ring position (230,400 / 115,200 on 8 banks)."""
+
+    return {
+        name: shape[3] * (shape[4] // _TILE) * (shape[5] // _TILE) * bf4_pack.BF4_TILE_BYTES
+        for name, shape in bf4_pack.group_shard_shapes(ring_size=ring_size).items()
+    }
+
+
+def expert_byte_runs(expert: int, *, ring_size: int, data_offset: int, name: str) -> tuple[tuple[int, int], ...]:
+    """``(file offset, size)`` of each of expert ``expert``'s ``ring_size`` runs in tensor ``name``'s file."""
+
+    if not 0 <= expert < bf4_pack.ROUTED_EXPERTS:
+        raise ValueError(f"expert must be in [0, {bf4_pack.ROUTED_EXPERTS}), got {expert}")
+    group, local = divmod(expert, bf4_pack.EXPERTS_PER_GROUP)
+    run = expert_run_bytes(ring_size=ring_size)[name]
+    shard = bf4_pack.group_shard_bytes(ring_size=ring_size)[name]
+    return tuple(
+        (data_offset + group * shard + (ring * bf4_pack.EXPERTS_PER_GROUP + local) * run, run)
+        for ring in range(ring_size)
+    )
+
+
+# ------------------------------------------------------------------ tile map and decoder (readers of the bytes)
+
+
+@lru_cache(maxsize=None)
+def expert_tile_luts(ring_size: int) -> dict[str, np.ndarray]:
+    """Per tensor, ``[n_tiles, 3]`` int64 ``(matrix, k tile, n tile)`` of one expert's tiles in file order (the
+    concatenation of its ``ring_size`` runs). Matrix 0 = gate^T and 1 = up^T (``[2560, 640]``, tile (kt, nt)), 2 =
+    down^T (``[640, 2560]``, tile (it, ot)), -1 = a zero pad tile (none on 8 banks). Generated by running the layout
+    packer on tile-coded integer matrices, so it is the packer's own permutation."""
+
+    hidden, inter = bf4_pack.HIDDEN_SIZE, bf4_pack.INTERMEDIATE_SIZE
+    w01_map, w2_map = bf4_pack.ring_shard_maps(hidden, inter, ring_size)
+
+    def coded(rows: int, cols: int, matrix: int) -> torch.Tensor:
+        kt = torch.arange(rows // _TILE).repeat_interleave(_TILE).view(rows, 1)
+        nt = torch.arange(cols // _TILE).repeat_interleave(_TILE).view(1, cols)
+        return (matrix * 1_000_000 + kt * 1000 + nt + 1).to(torch.int64).view(1, 1, rows, cols)
+
+    packed = {
+        "w0_w1": prepare_w0_w1_tensor_for_moe_compute(
+            coded(hidden, inter, 0), coded(hidden, inter, 1), 1, 1, hidden, inter, w01_map
+        ),
+        "w2": prepare_w2_tensor_for_moe_compute(coded(inter, hidden, 2), 1, 1, inter, hidden, w2_map, w01_map),
+    }
+    luts = {}
+    for name, tensor in packed.items():
+        first = tensor.reshape(-1, tensor.shape[-1])[::_TILE, ::_TILE].reshape(-1)
+        rest = (first - 1) % 1_000_000
+        lut = torch.stack(
+            [torch.where(first == 0, -1, (first - 1) // 1_000_000), rest // 1000, rest % 1000], dim=1
+        ).numpy()
+        luts[name] = lut
+    return luts
+
+
+@lru_cache(maxsize=None)
+def expert_tile_permutations(ring_size: int) -> dict[str, np.ndarray]:
+    """Per tensor, the file-order tile index of each canonical tile: W0/W1 canonical order is gate^T tiles (kt, nt)
+    row-major then up^T tiles; W2 is down^T tiles (it, ot) row-major. ``decoded[perm]`` reorders a decoded run."""
+
+    luts = expert_tile_luts(ring_size)
+    kt_tiles, it_tiles = bf4_pack.HIDDEN_SIZE // _TILE, bf4_pack.INTERMEDIATE_SIZE // _TILE
+    perms = {}
+    lut = luts["w0_w1"]
+    canonical = np.full(2 * kt_tiles * it_tiles, -1, dtype=np.int64)
+    for index, (matrix, kt, nt) in enumerate(lut):
+        if matrix >= 0:
+            canonical[matrix * kt_tiles * it_tiles + kt * it_tiles + nt] = index
+    perms["w0_w1"] = canonical
+    lut = luts["w2"]
+    canonical = np.full(it_tiles * kt_tiles, -1, dtype=np.int64)
+    for index, (matrix, it, ot) in enumerate(lut):
+        if matrix >= 0:
+            canonical[it * kt_tiles + ot] = index
+    perms["w2"] = canonical
+    if any((perm < 0).any() for perm in perms.values()):
+        raise RuntimeError("the BF4 tile map does not cover every expert tile")
+    return perms
+
+
+def decode_bfp4_tiles(buffer) -> np.ndarray:
+    """``n * 576`` Bfp4_b bytes -> ``[n, 32, 32]`` float32, row-major within the tile. Byte ``fr`` (0..63) is face row
+    ``fr``'s shared exponent (face ``fr // 16``: rows 0-15/cols 0-15, rows 0-15/cols 16-31, rows 16-31/cols 0-15,
+    rows 16-31/cols 16-31); bytes ``64 + 8 fr ..`` hold its 16 nibbles, element ``j`` in byte ``j // 2`` (low nibble
+    for even ``j``); nibble = sign bit 3 and magnitude ``m`` in bits 0-2; value = ``(-1)^s * m * 2^(E - 129)``."""
+
+    raw = np.frombuffer(buffer, np.uint8).reshape(-1, bf4_pack.BF4_TILE_BYTES)
+    exponent = raw[:, :64].astype(np.int32)
+    mantissa = raw[:, 64:].reshape(-1, 64, 8)
+    codes = np.stack([mantissa & 15, mantissa >> 4], -1).reshape(-1, 64, 16).astype(np.int32)
+    values = np.where(codes & 8, -1.0, 1.0) * (codes & 7) * np.exp2(exponent[:, :, None] - 129.0)
+    return values.reshape(-1, 2, 2, 16, 16).transpose(0, 1, 3, 2, 4).reshape(-1, 32, 32).astype(np.float32)
+
+
+def decode_expert(w01_runs: bytes, w2_runs: bytes, *, ring_size: int) -> dict[str, torch.Tensor]:
+    """One expert's BF4 values from its file runs (``expert_byte_runs`` concatenated in ring order): ``gate_t`` and
+    ``up_t`` ``[2560, 640]`` and ``down_t`` ``[640, 2560]`` float32 (the [K, N] matmul orientation)."""
+
+    perms = expert_tile_permutations(ring_size)
+    kt_tiles, it_tiles = bf4_pack.HIDDEN_SIZE // _TILE, bf4_pack.INTERMEDIATE_SIZE // _TILE
+    w01 = decode_bfp4_tiles(w01_runs)[perms["w0_w1"]].reshape(2, kt_tiles, it_tiles, _TILE, _TILE)
+    w01 = w01.transpose(0, 1, 3, 2, 4).reshape(2, bf4_pack.HIDDEN_SIZE, bf4_pack.INTERMEDIATE_SIZE)
+    w2 = decode_bfp4_tiles(w2_runs)[perms["w2"]].reshape(it_tiles, kt_tiles, _TILE, _TILE)
+    w2 = w2.transpose(0, 2, 1, 3).reshape(bf4_pack.INTERMEDIATE_SIZE, bf4_pack.HIDDEN_SIZE)
+    return {
+        "gate_t": torch.from_numpy(np.ascontiguousarray(w01[0])),
+        "up_t": torch.from_numpy(np.ascontiguousarray(w01[1])),
+        "down_t": torch.from_numpy(np.ascontiguousarray(w2)),
+    }
+
+
+# ---------------------------------------------------------------- device group slots
+
+
+def group_slots_per_device(tp_size: int) -> int:
+    """``moe_compute`` calls per layer: the groups a device holds (4 / TP)."""
+
+    if tp_size not in (1, 2, 4):
+        raise ValueError(f"TP size must be 1, 2 or 4, got {tp_size}")
+    return 4 // tp_size
+
+
+def device_groups(tp_size: int, device: int) -> tuple[int, ...]:
+    """The groups device ``device`` holds at ``tp_size``: ``[device * 4/TP, (device + 1) * 4/TP)``."""
+
+    slots = group_slots_per_device(tp_size)
+    return tuple(range(device * slots, (device + 1) * slots))
+
+
+def slot_groups(tp_size: int, slot: int) -> tuple[int, ...]:
+    """The group each device holds in call slot ``slot`` (device ``d`` -> group ``d * 4/TP + slot``)."""
+
+    slots = group_slots_per_device(tp_size)
+    if not 0 <= slot < slots:
+        raise ValueError(f"slot must be in [0, {slots}), got {slot}")
+    return tuple(device * slots + slot for device in range(tp_size))
+
+
+def group_weight_memory_configs(mesh_device):
+    """The live ring's memory configs of one 128-expert group slot (the EP4 per-device spec)."""
+
+    return ttnn.experimental.get_weight_mem_configs(
+        mesh_device, num_layers=1, experts_per_device=128, hidden_size=2560, intermediate_size=640, has_bias=False
+    )
+
+
+def _stamp_expert_sharded(tensor, mesh_device) -> None:
+    """The ``(1, TP)`` Replicate/Shard(2) topology every expert slot carries (the EP4 cache's ``dims=(None, 2)``)."""
+
+    columns = int(mesh_device.shape[1])
+    tensor.update_tensor_topology(
+        ttnn.TensorTopology(
+            ttnn.MeshShape(1, columns),
+            [ttnn.PlacementReplicate(), ttnn.PlacementShard(2)],
+            [ttnn.MeshCoordinate(0, column) for column in range(columns)],
+        )
+    )
+
+
+def allocate_group_slots(mesh_device, mesh_contract: Qwen38MeshContract) -> tuple[tuple[Any, ...], tuple[Any, ...]]:
+    """One layer's ``4 / TP`` group slots: ``(w0_w1 slots, w2 slots)``, each slot a mesh tensor whose per-device shard
+    is the EP4 per-device packed tensor (uninitialized). Every slot has the identical spec and memory config, so
+    ``moe_compute`` serves any of them from one cached program."""
+
+    tp_size = int(mesh_device.shape[1])
+    ring = live_ring_size(mesh_device)
+    shapes = bf4_pack.group_shard_shapes(ring_size=ring)
+    configs = group_weight_memory_configs(mesh_device)
+    slots: dict[str, list[Any]] = {"w0_w1": [], "w2": []}
+    try:
+        for _slot in range(group_slots_per_device(tp_size)):
+            for name, config in (("w0_w1", configs.w0_w1), ("w2", configs.w2)):
+                tensor = ttnn.allocate_tensor_on_device(
+                    ttnn.Shape(list(shapes[name])), ttnn.bfloat4_b, ttnn.TILE_LAYOUT, mesh_device, config
+                )
+                _stamp_expert_sharded(tensor, mesh_device)
+                mesh_contract.validate_tensor(tensor, placement=TensorPlacement.EXPERT_SHARDED, shard_dim=2)
+                slots[name].append(tensor)
+    except BaseException:
+        for tensor in slots["w0_w1"] + slots["w2"]:
+            ttnn.deallocate(tensor)
+        raise
+    return tuple(slots["w0_w1"]), tuple(slots["w2"])
+
+
+def upload_layer_into_slots(
+    cache: Qwen38BF4GroupCache,
+    namespace: str,
+    layer_index: int,
+    slots: tuple[tuple[Any, ...], tuple[Any, ...]],
+    *,
+    cq_id: int | None = None,
+) -> None:
+    """Write one layer's groups into a device's group slots: slot ``j`` gets group ``d * 4/TP + j`` on device ``d``.
+    Each write is a host->device copy of mmapped file pages (> 32 MB: pinned and blocking on the host)."""
+
+    w01_slots, w2_slots = slots
+    mesh_device = w01_slots[0].device()
+    tp_size = int(mesh_device.shape[1])
+    host = cache.host_groups(namespace, layer_index)
+    for slot in range(group_slots_per_device(tp_size)):
+        groups = slot_groups(tp_size, slot)
+        for name, device_tensor in (("w0_w1", w01_slots[slot]), ("w2", w2_slots[slot])):
+            source = ttnn.from_host_shards([host[name][group] for group in groups], ttnn.MeshShape(1, tp_size))
+            if cq_id is None:
+                ttnn.copy_host_to_device_tensor(source, device_tensor)
+            else:
+                ttnn.copy_host_to_device_tensor(source, device_tensor, cq_id=cq_id)
+            _stamp_expert_sharded(device_tensor, mesh_device)
+
+
+def load_layer_groups(
+    cache: Qwen38BF4GroupCache, mesh_device, mesh_contract: Qwen38MeshContract, namespace: str, layer_index: int
+) -> tuple[tuple[Any, ...], tuple[Any, ...]]:
+    """Allocate a layer's group slots and upload the layer into them (resident form)."""
+
+    slots = allocate_group_slots(mesh_device, mesh_contract)
+    try:
+        upload_layer_into_slots(cache, namespace, layer_index, slots)
+    except BaseException:
+        for tensor in slots[0] + slots[1]:
+            ttnn.deallocate(tensor)
+        raise
+    return slots
+
+
+class Qwen38BF4GroupResidentSet:
+    """Device-resident group slots for a chosen set of MoE layers (the per-layer residency map), with the same
+    ``layer(index, namespace=)`` context as the EP4 streamers. A resident layer yields ``(w0_w1 slots, w2 slots)``
+    for ``Qwen38TTNNMoE.forward(hidden, *packed)``; an offloaded layer yields ``(Qwen38HostRoutedExperts, None)``
+    when a host-routed callable is given (``routed(layer_number, hidden, indices, scores)``), else refuses."""
+
+    def __init__(self, cache: Qwen38BF4GroupCache, mesh_device, mesh_contract: Qwen38MeshContract, *, routed=None):
+        self.cache = cache
+        self.mesh_device = mesh_device
+        self.mesh_contract = mesh_contract
+        self.routed = routed
+        self._slots: dict[tuple[str, int], tuple[tuple[Any, ...], tuple[Any, ...]]] = {}
+        self._active: tuple[str, int] | None = None
+
+    @property
+    def resident_layers(self) -> tuple[tuple[str, int], ...]:
+        return tuple(key for key in MOE_LAYER_KEYS if key in self._slots)
+
+    def preload(self, keys) -> None:
+        for namespace, layer_index in keys:
+            key = (namespace, layer_index)
+            if key not in self._slots:
+                self._slots[key] = load_layer_groups(
+                    self.cache, self.mesh_device, self.mesh_contract, namespace, layer_index
+                )
+
+    @contextmanager
+    def layer(self, layer_index: int, *, namespace: str = "backbone"):
+        validate_bf4_layer_request(namespace, layer_index)
+        if self._active is not None:
+            raise RuntimeError(f"BF4 group set already has active layer {self._active}")
+        key = (namespace, layer_index)
+        if key in self._slots:
+            packed = self._slots[key]
+        elif self.routed is not None:
+            from models.demos.blackhole.qwen38_flash_next.ttnn.moe import Qwen38HostRoutedExperts
+
+            packed = (Qwen38HostRoutedExperts(moe_layer_number(namespace, layer_index), self.routed), None)
+        else:
+            raise RuntimeError(f"BF4 layer {key} is not resident and no host-routed callable is configured")
+        self._active = key
+        try:
+            yield packed
+        finally:
+            self._active = None
+
+    def close(self) -> None:
+        if self._active is not None:
+            raise RuntimeError(f"cannot close the BF4 group set while layer {self._active} is active")
+        while self._slots:
+            _key, (w01, w2) = self._slots.popitem()
+            for tensor in w01 + w2:
+                ttnn.deallocate(tensor)
+
+
+# ---------------------------------------------------------------- host fallback for the routed experts
+
+
+class Qwen38BF4TorchRoutedExperts:
+    """A plain torch implementation of the host-routed callable (``Qwen38CpuMoE.routed``'s signature): decodes the
+    needed experts from the cache bytes (exact BF4 values) and computes ``sum_k scores[:, k] * expert(hidden)`` in
+    fp32. A correctness fallback and reference for the fast CPU kernel, not a decode-speed path."""
+
+    def __init__(self, cache: Qwen38BF4GroupCache, *, max_cached_experts: int = 256) -> None:
+        self.cache = cache
+        self.max_cached_experts = max_cached_experts
+        self._experts: dict[tuple[int, int], dict[str, torch.Tensor]] = {}
+
+    def expert(self, layer: int, expert: int) -> dict[str, torch.Tensor]:
+        key = (layer, expert)
+        cached = self._experts.pop(key, None)
+        if cached is None:
+            namespace, layer_index = moe_layer_key(layer)
+            raw = self.cache.expert_bytes(namespace, layer_index, expert)
+            cached = decode_expert(raw["w0_w1"], raw["w2"], ring_size=self.cache.identity.ring_size)
+        self._experts[key] = cached  # most recent last
+        while len(self._experts) > self.max_cached_experts:
+            self._experts.pop(next(iter(self._experts)))
+        return cached
+
+    def routed(self, layer: int, hidden, indices, scores, out=None) -> torch.Tensor:
+        """``hidden [R, 2560]``, ``indices [R, 10]`` (expert ids), ``scores [R, 10]`` -> ``[R, 2560]`` fp32."""
+
+        hidden = torch.as_tensor(hidden).to(torch.float32).reshape(-1, 2560)
+        indices = torch.as_tensor(indices).to(torch.int64).reshape(hidden.shape[0], -1)
+        scores = torch.as_tensor(scores).to(torch.float32).reshape(hidden.shape[0], -1)
+        result = torch.zeros(hidden.shape, dtype=torch.float32) if out is None else out.zero_()
+        for expert in torch.unique(indices).tolist():
+            rows, slots = torch.where(indices == expert)
+            weights = self.expert(layer, int(expert))
+            x = hidden[rows]
+            activated = torch.nn.functional.silu(x @ weights["gate_t"]) * (x @ weights["up_t"])
+            result.index_add_(0, rows, (activated @ weights["down_t"]) * scores[rows, slots, None])
+        return result

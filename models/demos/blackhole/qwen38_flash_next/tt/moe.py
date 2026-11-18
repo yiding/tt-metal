@@ -1,10 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
-"""Exact Qwen4Exp MoE semantics and non-replicated four-device placement.
+"""Exact Qwen4Exp MoE semantics and non-replicated TP1/TP2/TP4 placement.
 
-The CPU implementation is the numerical oracle for the device paths. Each device holds 128 of the 512 routed
-experts, localizes the global top-10 and reduce-scatters the four partial outputs.
+The CPU implementation is the numerical oracle for the device paths. The 512 routed experts form four groups of 128
+(the BF4 cache's unit); at TP ``t`` each device holds ``4 / t`` groups (512 / t experts), localizes the global top-10
+and the partial outputs are reduce-scattered.
 
 All-to-all dispatch defines global batch as ``tokens_per_device * dispatch_devices``, so it cannot represent a
 global B=1 over four devices; ``admit_moe_compute_global_batch`` fails closed on that.
@@ -21,9 +22,19 @@ import torch.nn.functional as F
 from models.demos.blackhole.qwen38_flash_next.checkpoint import Qwen38Checkpoint
 from models.demos.blackhole.qwen38_flash_next.config import Qwen38Placement
 
-TP_SIZE = 4
 BF4_TILE_BYTES = 576
 TILE_ELEMENTS = 32 * 32
+# The BF4 cache and moe_compute unit: four groups of 128 experts (one moe_compute call each).
+EXPERT_GROUPS = 4
+
+
+def process_tp_size() -> int:
+    """The process TP width (``contracts.TP_SIZE``, from ``QWEN38_TP``), read at call time: importing the ttnn package
+    at module import would be circular (``ttnn/__init__`` imports this module through ``bf4``)."""
+
+    from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import TP_SIZE
+
+    return TP_SIZE
 
 
 @dataclass(frozen=True)
@@ -72,6 +83,13 @@ class Qwen38EP4MoEResult:
     routing: Qwen38MoERouting
 
 
+def _ranges(total: int, parts: int) -> tuple[tuple[int, int], ...]:
+    if total % parts:
+        raise ValueError(f"dimension {total} does not divide over {parts} parts")
+    width = total // parts
+    return tuple((index * width, (index + 1) * width) for index in range(parts))
+
+
 def admit_moe_compute_global_batch(*, global_batch: int, dispatch_devices: int) -> int:
     """Return tokens/device only when all-to-all dispatch represents the batch.
 
@@ -106,20 +124,27 @@ def weighted_routed_reduce(expert_outputs: torch.Tensor, scores: torch.Tensor | 
 
 
 class Qwen38MoEWeights:
-    """Lazy exact-checkpoint MoE access with an explicit EP4/TP4 split."""
+    """Lazy exact-checkpoint MoE access with an explicit EP/TP split at the process TP width (``tp_size``, default
+    ``contracts.TP_SIZE``) and the topology-free four 128-expert groups.  ``placement`` is optional: only its config is
+    checked; the routed and shared splits derive from ``tp_size``."""
 
     def __init__(
         self,
         checkpoint: Qwen38Checkpoint,
-        placement: Qwen38Placement,
+        placement: Qwen38Placement | None = None,
         *,
         layer_index: int | None = None,
         mtp_layer_index: int | None = None,
+        tp_size: int | None = None,
     ):
         if (layer_index is None) == (mtp_layer_index is None):
             raise ValueError("select exactly one regular layer or MTP layer")
-        if placement.config != checkpoint.config:
+        if placement is not None and placement.config != checkpoint.config:
             raise ValueError("checkpoint and placement configurations differ")
+        tp_size = process_tp_size() if tp_size is None else tp_size
+        if tp_size not in (1, 2, 4):
+            raise ValueError(f"tp_size must be 1, 2 or 4, got {tp_size}")
+        self.tp_size = tp_size
         if layer_index is not None:
             if not 0 <= layer_index < checkpoint.config.num_hidden_layers:
                 raise ValueError(f"layer_index is outside the 48-layer backbone: {layer_index}")
@@ -138,7 +163,19 @@ class Qwen38MoEWeights:
 
     @property
     def expert_ranges(self) -> tuple[tuple[int, int], ...]:
-        return self.placement.expert_ranges
+        """Per device: the contiguous ``512 / tp_size`` experts it owns (groups ``[d * 4/t, (d + 1) * 4/t)``)."""
+
+        return _ranges(self.config.num_experts, self.tp_size)
+
+    @property
+    def group_ranges(self) -> tuple[tuple[int, int], ...]:
+        """The four topology-free 128-expert groups."""
+
+        return _ranges(self.config.num_experts, EXPERT_GROUPS)
+
+    @property
+    def hidden_ranges(self) -> tuple[tuple[int, int], ...]:
+        return _ranges(self.config.hidden_size, self.tp_size)
 
     @property
     def _gate_up_name(self) -> str:
@@ -191,7 +228,7 @@ class Qwen38MoEWeights:
     def bf4_routed_payload_bytes_per_device(self) -> int:
         gate_up = self.checkpoint.metadata(self._gate_up_name)
         down = self.checkpoint.metadata(self._down_name)
-        elements = (gate_up.elements + down.elements) // TP_SIZE
+        elements = (gate_up.elements + down.elements) // self.tp_size
         if elements % TILE_ELEMENTS:
             raise ValueError("routed expert shard is not a whole number of TT tiles")
         return elements // TILE_ELEMENTS * BF4_TILE_BYTES
@@ -210,7 +247,7 @@ class Qwen38MoEWeights:
 
     def shared_shard(self, device_index: int) -> Qwen38SharedExpertShard:
         start, end = self._device_intermediate_range(device_index)
-        hidden_start, hidden_end = self.placement.hidden_ranges[device_index]
+        hidden_start, hidden_end = self.hidden_ranges[device_index]
         return Qwen38SharedExpertShard(
             gate_proj=self.checkpoint.tensor_slice(
                 f"{self.prefix}.shared_expert.gate_proj.weight", (slice(start, end), slice(None))
@@ -255,24 +292,67 @@ class Qwen38MoEWeights:
             down=down.transpose(1, 2).unsqueeze(0).contiguous(),
         )
 
+    def routed_group_checkpoint(self, group: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """One 128-expert group in checkpoint orientation: ``gate_up_proj[128 g : 128 g + 128]`` ``[128, 1280, 2560]``
+        and ``down_proj[...]`` ``[128, 2560, 640]`` (BF16), the BF4 group converter's input."""
+
+        if not 0 <= group < EXPERT_GROUPS:
+            raise IndexError(f"expert group is outside [0, {EXPERT_GROUPS}): {group}")
+        start, end = self.group_ranges[group]
+        gate_up = self.checkpoint.tensor_slice(self._gate_up_name, (slice(start, end), slice(None), slice(None)))
+        down = self.checkpoint.tensor_slice(self._down_name, (slice(start, end), slice(None), slice(None)))
+        return gate_up, down
+
     def _device_expert_range(self, device_index: int) -> tuple[int, int]:
-        if not 0 <= device_index < TP_SIZE:
-            raise IndexError(f"device index is outside TP4: {device_index}")
+        if not 0 <= device_index < self.tp_size:
+            raise IndexError(f"device index is outside TP{self.tp_size}: {device_index}")
         return self.expert_ranges[device_index]
 
     def _device_intermediate_range(self, device_index: int) -> tuple[int, int]:
-        if not 0 <= device_index < TP_SIZE:
-            raise IndexError(f"device index is outside TP4: {device_index}")
-        width = self.config.shared_expert_intermediate_size // TP_SIZE
+        if not 0 <= device_index < self.tp_size:
+            raise IndexError(f"device index is outside TP{self.tp_size}: {device_index}")
+        width = self.config.shared_expert_intermediate_size // self.tp_size
         return device_index * width, (device_index + 1) * width
 
 
 class Qwen38MoE:
-    """CPU oracle for exact target MoE and its four-device decomposition."""
+    """CPU oracle for exact target MoE and its TP-device decomposition.
 
-    def __init__(self, weights: Qwen38MoEWeights):
+    ``bf4_experts``: the routed experts' weights are rounded to their exact Bfp4_b values first (``bfp4_round``), the
+    values the device's BF4 cache and the CPU BF4 kernel compute with, so the oracle isolates accumulation order and
+    activation precision."""
+
+    def __init__(self, weights: Qwen38MoEWeights, *, bf4_experts: bool = False):
         self.weights = weights
         self.config = weights.config
+        self.bf4_experts = bf4_experts
+        self._bf4_cache: dict[int, Qwen38ExpertWeights] = {}
+
+    def expert(self, expert_index: int) -> Qwen38ExpertWeights:
+        """Expert ``expert_index``'s weights as this oracle computes with them (BF16, or their BF4 values)."""
+
+        expert = self.weights.expert(expert_index)
+        if not self.bf4_experts:
+            return expert
+        cached = self._bf4_cache.get(expert_index)
+        if cached is None:
+            from models.demos.blackhole.qwen38_flash_next.tools.qwen38_reference_corpus import bfp4_round
+
+            # Blocks of 16 consecutive output rows share an exponent; 640 % 16 == 0, so gate and up never share one.
+            cached = Qwen38ExpertWeights(bfp4_round(expert.gate_up), bfp4_round(expert.down), expert.intermediate_size)
+            self._bf4_cache[expert_index] = cached
+        return cached
+
+    def routed(self, hidden: torch.Tensor, indices: torch.Tensor, scores: torch.Tensor) -> torch.Tensor:
+        """The routed experts alone for given routing (``Qwen38CpuMoE.routed``'s math): ``[R, H]`` in fp32."""
+
+        flat = hidden.reshape(-1, self.config.hidden_size).to(torch.float32)
+        routing = Qwen38MoERouting(
+            None,
+            scores.reshape(flat.shape[0], -1).to(torch.float32),
+            indices.reshape(flat.shape[0], -1).to(torch.int64),
+        )
+        return self._routed(flat, routing)
 
     def route(self, hidden_states: torch.Tensor) -> Qwen38MoERouting:
         if hidden_states.shape[-1] != self.config.hidden_size:
@@ -294,7 +374,7 @@ class Qwen38MoE:
         return output.reshape(original_shape), routing
 
     def expert_parallel_forward(self, hidden_states: torch.Tensor) -> Qwen38EP4MoEResult:
-        """Simulate the EP4/TP4 B=1 device path without weight replication.
+        """Simulate the EP/TP (``weights.tp_size``) B=1 device path without weight replication.
 
         All-gather the hidden input, compute router/expert and shared-intermediate shards locally, then
         reduce-scatter the summed full-H partials, keeping the device ownership boundaries.
@@ -305,8 +385,9 @@ class Qwen38MoE:
         routing = self.route(flat)
         scalar_gate_parts = []
         shared_shards = []
-        for device_index in range(TP_SIZE):
-            hidden_start, hidden_end = self.weights.placement.hidden_ranges[device_index]
+        tp_size = self.weights.tp_size
+        for device_index in range(tp_size):
+            hidden_start, hidden_end = self.weights.hidden_ranges[device_index]
             shared = self.weights.shared_shard(device_index)
             scalar_gate_parts.append(F.linear(flat[:, hidden_start:hidden_end], shared.scalar_gate))
             intermediate = F.silu(F.linear(flat, shared.gate_proj)) * F.linear(flat, shared.up_proj)
@@ -315,7 +396,7 @@ class Qwen38MoE:
 
         local_selected: list[tuple[int, ...]] = []
         partial_outputs = []
-        for device_index in range(TP_SIZE):
+        for device_index in range(tp_size):
             selected = tuple(
                 int(expert)
                 for expert in routing.indices.flatten().tolist()
@@ -326,7 +407,7 @@ class Qwen38MoE:
             partial_outputs.append(routed_partial + scalar_gate * shared_shards[device_index])
 
         full_output = sum(partial_outputs).reshape(original_shape)
-        hidden_shards = tuple(full_output[..., start:end] for start, end in self.weights.placement.hidden_ranges)
+        hidden_shards = tuple(full_output[..., start:end] for start, end in self.weights.hidden_ranges)
         return Qwen38EP4MoEResult(hidden_shards, tuple(local_selected), routing)
 
     def _shared(self, flat: torch.Tensor) -> torch.Tensor:
@@ -354,10 +435,10 @@ class Qwen38MoE:
                 continue
             top_k_position, token_index = torch.where(expert_mask[expert_index])
             current = flat[token_index]
-            expert = self.weights.expert(expert_index)
-            gate, up = F.linear(current, expert.gate_up).chunk(2, dim=-1)
+            expert = self.expert(expert_index)
+            gate, up = F.linear(current, expert.gate_up.to(current.dtype)).chunk(2, dim=-1)
             current = F.silu(gate) * up
-            current = F.linear(current, expert.down)
+            current = F.linear(current, expert.down.to(current.dtype))
             current = current * routing.scores[token_index, top_k_position, None]
             output.index_add_(0, token_index, current.to(output.dtype))
         return output

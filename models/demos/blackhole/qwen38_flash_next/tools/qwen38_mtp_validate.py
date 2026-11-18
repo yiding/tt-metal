@@ -11,8 +11,9 @@ the residency map, optionally the streamed prefill with its slab forms) and runs
              (``--oracle DIR``, ``qwen38_hybrid_validate oracle``) stream and its top-2 margin at any divergence, the
              tokens per pass, ms / token of both loops and the eager bodies' host time;
 ``records``  the same comparison (MTP vs 1-row, and vs the record) for every acceptance record named by ``--records``;
-``sampled``  a seeded sampled request through the MTP pass loop (needs ``--sampled``: the split verify), twice: the two
-             streams must be equal; its tokens per pass;
+``sampled``  a seeded sampled request through the MTP pass loop (needs ``--sampled``: the split verify; with
+             ``--device-accept`` the device-decided form, ``fused/mtp_accept``), twice: the two streams must be equal;
+             its tokens per pass;
 ``long``     a ``--long-rows``-token prompt (the ``document`` record repeated) prefilled (streamed past 512 rows: the
              MTP layer's rows as the 49th layer, slabs included), then ``--long-steps`` greedy MTP tokens and the same
              on the 1-row loop: the tokens per pass shows that the MTP layer consumed the prompt.
@@ -78,6 +79,10 @@ def run(args: argparse.Namespace) -> None:
 
     if TP_SIZE == 4:
         raise SystemExit("the MTP hybrid validation runs the TP1 / TP2 chain: set QWEN38_TP=1 or 2")
+    if args.device_accept and not args.sampled:
+        raise SystemExit("--device-accept needs --sampled (the device decides the split verify's pass)")
+    if args.device_accept:
+        os.environ["QWEN38_MTP_DEVICE_ACCEPT"] = "1"  # the chain builds its device acceptance under the switch
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     report: dict[str, Any] = {
@@ -133,6 +138,7 @@ def run(args: argparse.Namespace) -> None:
             slab_rows=(hybrid_slab_rows() or None) if streamed else None,
             mtp=args.mtp,
             mtp_sampled=args.sampled,
+            mtp_device_accept=args.device_accept,
             streamed_prefill_cq=1 if streamed else None,
         )
         report["startup"] = {
@@ -314,6 +320,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--phases", nargs="*", default=["greedy"])
     parser.add_argument("--records", nargs="*", default=["chat", "code", "math", "story"])
     parser.add_argument("--sampled", action="store_true", help="open with sampling and the split verify")
+    parser.add_argument(
+        "--device-accept", action="store_true", help="also the device-decided sampled form (fused/mtp_accept); needs --sampled"
+    )
     parser.add_argument("--sampled-steps", type=int, default=48)
     parser.add_argument("--streamed", action="store_true", help="the server's chain: streamed prefill + slab forms")
     parser.add_argument("--long-rows", type=int, default=4096)

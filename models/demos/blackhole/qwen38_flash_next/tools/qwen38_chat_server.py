@@ -76,6 +76,7 @@ from models.demos.blackhole.qwen38_flash_next.tools.qwen38_chat_session import (
     mtp_capacity_admission,
     mtp_verify_forms,
     open_partition_b_mesh,
+    hybrid_slab_rows,
     resolve_route,
     streamed_prefill_wanted,
     template_decoder,
@@ -2355,8 +2356,8 @@ def main() -> int:
         raise SystemExit(f"--mtp (MTP drafting) runs only on the TP4 (1x4) mesh; this server runs TP{TP_SIZE}")
     if TP_SIZE != 4 and args.prefill_slab is not None:
         raise SystemExit(
-            f"--prefill-slab runs only on the TP4 (1x4) mesh (its fused prefill weights are TP4 layouts); this server "
-            f"runs TP{TP_SIZE}: the 128- and 32-row chunks serve its prefill"
+            f"--prefill-slab is the TP4 chain's slab; this server runs TP{TP_SIZE}, whose streamed prefill takes its "
+            "slab forms from QWEN38_HYBRID_SLAB_ROWS (default 2048,512; none for the 128- and 32-row passes only)"
         )
     if TP_SIZE != 4 and args.lanes:
         raise SystemExit(f"--lanes (concurrent lanes) runs only on the TP4 (1x4) mesh; this server runs TP{TP_SIZE}")
@@ -2391,7 +2392,11 @@ def main() -> int:
     prepared = runtime_admission.prepare_cpu(args, marker=marker, hardware_profile=hardware_profile, identity=runtime)
     template = Qwen38OfficialChatTemplate(prepared.checkpoint.root)
     records = load_acceptance_records(args.acceptance_prompts) if args.acceptance_prompts is not None else []
-    records = slab_records_admitted(records, slab_rows=args.prefill_slab)
+    # TP1 / TP2 with the streamed prefill: its slab forms (QWEN38_HYBRID_SLAB_ROWS, default 2048 + 512)
+    hybrid_slabs = hybrid_slab_rows() if TP_SIZE != 4 and streamed_prefill_wanted() else ()
+    records = slab_records_admitted(
+        records, slab_rows=args.prefill_slab if TP_SIZE == 4 else (max(hybrid_slabs) if hybrid_slabs else None)
+    )
     resident_context = Qwen38ResidentContext(args.allocated_context)
     # The MTP admission decides on the live allocator at the chain's open; the table estimate below is the no-device
     # fallback, logged for the record and never a refusal before the mesh opens.
@@ -2680,7 +2685,7 @@ def main() -> int:
             # the hybrid TP1 / TP2 chain always takes the 128-row chunks (its eager prefill is dispatch-bound: 2.2x the
             # 32-row chunks' tokens per second at TP2)
             long_chunks=bool(args.long_chunks) or args.prefill_slab is not None or TP_SIZE != 4,
-            slab_rows=args.prefill_slab,
+            slab_rows=args.prefill_slab if TP_SIZE == 4 else (hybrid_slabs or None),
             mtp=args.mtp,
             mtp_gdn_anchor=args.mtp_gdn_anchor,
             device_sampler=bool(args.device_sampler),
@@ -2756,6 +2761,8 @@ def main() -> int:
             "dense_weight_dtype": chain.construction.builder.dense_weight_plan.describe(),
             "eager": bool(getattr(chain, "eager", False)),
             "streamed_prefill": getattr(chain, "prefill_runner", None) is not None,
+            "hybrid_slab_rows": list(hybrid_slabs),
+            "streamed_prefill_warm": getattr(chain, "streamed_warm", None),
             "hybrid": getattr(chain, "expert_residency", None),
             "mtp": (
                 None
@@ -2906,6 +2913,9 @@ def main() -> int:
                 "dram_workers_placement": report["chain"].get("dram_workers_placement"),
                 "dense_weight_dtype": report["chain"]["dense_weight_dtype"],
                 "eager": report["chain"]["eager"],
+                "streamed_prefill": report["chain"]["streamed_prefill"],
+                "hybrid_slab_rows": report["chain"]["hybrid_slab_rows"],
+                "streamed_prefill_warm": report["chain"]["streamed_prefill_warm"],
                 "hybrid": _hybrid_health(chain),
                 "route": list(hardware_profile.route),
                 "route_derivation": route_derivation["route_derivation"],

@@ -73,6 +73,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import (
     MESH_SHAPE,
     TP_SIZE,
     Qwen38MeshContract,
+    SLAB_ROWS_RULE,
     is_slab_rows,
 )
 from models.demos.blackhole.qwen38_flash_next.ttnn.embedding import ZERO_EMBEDDING_TOKEN
@@ -87,6 +88,26 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.model import GENERIC_HEAD_LAY
 # layers' routed experts on the CPU serves it).
 STREAMED_PREFILL_VARIABLE = "QWEN38_STREAMED_PREFILL"
 STREAMED_PREFILL_MODULE = "models.demos.blackhole.qwen38_flash_next.ttnn.streamed_prefill"
+
+
+# The hybrid chain's slab forms with the streamed prefill: a 2048-row slab, the 512-row one for the remainder
+# (QWEN38_HYBRID_SLAB_ROWS: comma-separated slab sizes, or "none" for the 128 / 32-row passes only).
+HYBRID_SLAB_ROWS_VARIABLE = "QWEN38_HYBRID_SLAB_ROWS"
+HYBRID_DEFAULT_SLAB_ROWS = (2048, 512)
+
+
+def hybrid_slab_rows() -> tuple[int, ...]:
+    """The TP1 / TP2 server's slab forms (largest first), empty for none."""
+
+    value = os.environ.get(HYBRID_SLAB_ROWS_VARIABLE)
+    if value is None or not value.strip():
+        return HYBRID_DEFAULT_SLAB_ROWS
+    if value.strip().lower() == "none":
+        return ()
+    forms = tuple(sorted({int(part) for part in value.split(",") if part.strip()}, reverse=True))
+    if not all(is_slab_rows(rows) for rows in forms):
+        raise ValueError(f"{HYBRID_SLAB_ROWS_VARIABLE}={value!r}: slab sizes take {SLAB_ROWS_RULE}")
+    return forms
 
 
 def streamed_prefill_wanted() -> bool:
@@ -2002,6 +2023,9 @@ class Qwen38TracedChain:
     long_chunk_trace_id: int | None = None
     long_chunk_capture_ms: float = 0.0
     slab_state: Any = None
+    # The eager chain's slab forms beyond one (largest first; the streamed prefill runs its remainder on the smaller);
+    # ``slab_state`` is the largest.
+    slab_states: tuple | None = None
     slab_trace_id: int | None = None
     slab_capture_ms: float = 0.0
     # The GDN state re-anchor the chunk trace was captured with (every chunk replay commits through it).
@@ -2018,6 +2042,7 @@ class Qwen38TracedChain:
     # An alternative prefill for the eager chain: ``prefill_runner(chain, token_ids, **chunk_prefill kwargs)`` returning
     # a Qwen38PrefillResult (the streamed layer-major prefill plugs in here); None runs the eager chunk driver.
     prefill_runner: Callable[..., Qwen38PrefillResult] | None = None
+    streamed_warm: dict | None = None  # the streamed prefill's warm pass at open (rows, seconds, forms)
     _eager_head: Any = field(default=None, repr=False)
     closed: bool = field(default=False, repr=False)
 
@@ -2351,16 +2376,21 @@ class Qwen38TracedChain:
         mtp: int | None = None,
         mtp_gdn_anchor: str = "off",
         device_sampler: bool = False,
-        slab_rows: int | None = None,
+        slab_rows: int | Sequence[int] | None = None,
         mtp_sampled: bool = False,
         mtp_device_accept: bool = False,
         mtp_ple_early: bool = False,
         eager: bool | None = None,
+        streamed_prefill_cq: int | None = None,
     ) -> Qwen38TracedChain:
         """Build the target, allocate the states, run the warm pass under the miss guard and capture the traces.
 
         ``eager`` (default: at TP1 / TP2) runs the bodies eagerly instead: the warm passes, then no capture; the
-        hybrid experts are placed on the measured free DRAM once every state is allocated.
+        hybrid experts are placed on the measured free DRAM once every state is allocated (the slab states too).
+        ``streamed_prefill_cq`` (eager): attach the layer-major streamed prefill (``ttnn/streamed_prefill.py``) after the
+        placement, its expert uploads on that command queue, and warm it on a prompt covering every prefill form (its
+        slab programs compile and every offloaded layer's host pages are pinned before the first request). The eager
+        chain's ``slab_rows`` (one size or several, e.g. ``(2048, 512)``) need it: the host-routed experts serve no slab.
 
         Every state is allocated before any capture: the traces bake their addresses in. Chunk, sampling and MTP
         programs compile in the warm pass and are checked there against host references; ``warm_hook`` runs after
@@ -2382,8 +2412,12 @@ class Qwen38TracedChain:
             raise ValueError(f"mtp drafts must be one of {MTP_DRAFTS} or None, got {mtp!r}")
         if mtp_gdn_anchor not in MTP_GDN_ANCHORS:
             raise ValueError(f"mtp_gdn_anchor must be one of {MTP_GDN_ANCHORS}, got {mtp_gdn_anchor!r}")
-        if slab_rows is not None and (not is_slab_rows(slab_rows) or not long_chunks):
-            raise ValueError(f"a prefill slab needs a slab row count and the long chunks, got {slab_rows!r}")
+        slab_forms: tuple[int, ...] = ()
+        if slab_rows is not None:
+            slab_forms = tuple(sorted({slab_rows} if isinstance(slab_rows, int) else set(slab_rows), reverse=True))
+            if not slab_forms or not all(is_slab_rows(rows) for rows in slab_forms) or not long_chunks:
+                raise ValueError(f"a prefill slab needs slab row counts and the long chunks, got {slab_rows!r}")
+            slab_rows = slab_forms[0]  # the largest: the traced chain's only slab form
         # A slab under MTP runs the MTP rows through the 128-row twin's slab form; the slab requires the long chunks.
         if type(mtp_sampled) is not bool:
             raise ValueError(f"mtp_sampled must be a bool, got {mtp_sampled!r}")
@@ -2399,8 +2433,12 @@ class Qwen38TracedChain:
             raise ValueError("mtp_ple_early needs mtp: the early rows are the MTP pass loop's")
         if eager is None:
             eager = TP_SIZE != 4
-        if eager and (mtp is not None or slab_rows is not None):
-            raise ValueError("the eager (hybrid) chain serves the 1-row decode and the 32 / 128-row chunks only")
+        if eager and mtp is not None:
+            raise ValueError("the eager (hybrid) chain serves no MTP drafting")
+        if eager and slab_rows is not None and streamed_prefill_cq is None:
+            raise ValueError("the eager chain's slab forms run in the streamed prefill (streamed_prefill_cq)")
+        if not eager and (streamed_prefill_cq is not None or len(slab_forms) > 1):
+            raise ValueError("the streamed prefill and several slab forms serve the eager (hybrid) chain only")
         started_ns = clock_ns()
         runtime_surface = resident_decode.b5b_runtime_surface()
         if runtime_surface["nonblocking_read"] != "ttnn.from_device(local, blocking=False)":
@@ -2501,9 +2539,15 @@ class Qwen38TracedChain:
                 long_chunk_state = model.allocate_chunk_state(state, rows=LONG_CHUNK_ROWS, base=chunk_state)
                 model.reset_chunk_state_inplace(state, long_chunk_state)
         slab_state = None
-        if slab_rows is not None:
-            slab_state = model.allocate_chunk_state(state, rows=slab_rows, base=chunk_state)
-            model.reset_chunk_state_inplace(state, slab_state)
+        slab_states: list[Any] = []
+        # largest first; before the hybrid placement, so the residency budget sees them (the one-call admission probe
+        # of each slab state then runs on stand-in slots)
+        with resident_owner.probe_before_placement() if hybrid and slab_forms else nullcontext():
+            for rows in slab_forms:
+                slab_states.append(model.allocate_chunk_state(state, rows=rows, base=chunk_state))
+                model.reset_chunk_state_inplace(state, slab_states[-1])
+        if slab_states:
+            slab_state = slab_states[0]
         # The MTP states are allocated before any capture: every trace bakes their addresses in. With ``mtp_sampled``
         # the sampling extension is built first: the split verify's candidates epilogue uses its constants.
         chain_mtp = None
@@ -2603,6 +2647,8 @@ class Qwen38TracedChain:
         )
         if eager:
             chain.long_chunk_state = long_chunk_state  # the eager driver runs it without a trace
+            chain.slab_state = slab_state  # the streamed prefill's slab forms (no trace)
+            chain.slab_states = tuple(slab_states) if len(slab_states) > 1 else None
             if chain.sampling is not None:
                 chain.sampling.trace_logits = [None] * RESIDUE_CLASSES  # the eager TAIL's logits per residue
         if hybrid:
@@ -2610,7 +2656,11 @@ class Qwen38TracedChain:
             # transient workspace and the streamed prefill's two layer slots.
             synchronize()
             marker("before-chat-expert-placement")
-            resident_owner.place_from_budget()
+            resident_owner.place_from_budget(
+                workspace_bytes_per_device=hybrid_module.workspace_bytes_from_env(
+                    default=hybrid_module.SLAB_WORKSPACE_BYTES_PER_DEVICE if slab_forms else None
+                )
+            )
             synchronize()
             chain.expert_residency = resident_owner.summary()
             print(
@@ -2797,7 +2847,7 @@ class Qwen38TracedChain:
             synchronize()
             marker("after-chat-mtp-warm-pass")
 
-        if slab_rows is not None:
+        if slab_rows is not None and not eager:
             # One eager slab from the reset state: its programs compile here, before the miss guard.
             marker("before-chat-slab-warm-pass")
             slab_extension = None if chain_mtp is None else chain_mtp.long_chunk_extension
@@ -2902,6 +2952,41 @@ class Qwen38TracedChain:
         # guard closes.
         chain.reset_and_seed(SEED_TOKEN_ID)
         if eager:
+            if streamed_prefill_cq is not None:
+                streamed_prefill = importlib.import_module(STREAMED_PREFILL_MODULE)
+                marker("before-chat-streamed-prefill-attach")
+                streamed_prefill.attach_streamed_prefill(chain, upload_cq=streamed_prefill_cq)
+                marker("after-chat-streamed-prefill-attach")
+                # One streamed prefill over every form (each slab size, a 128- and a 32-row pass, a padded tail) from
+                # position 0: the slab programs compile and every offloaded layer's pages are pinned here, not in the
+                # first request (a prompt below the runner's minimum rows takes the eager CPU path, warmed above).
+                rows = (sum(slab_forms) if slab_forms else 4 * LONG_CHUNK_ROWS) + LONG_CHUNK_ROWS + CHUNK_ROWS + 7
+                warm_tokens_streamed = [WARM_LONG_CHUNK_TOKEN_IDS[index % LONG_CHUNK_ROWS] for index in range(rows)]
+
+                def no_alignment_step(token_id, context):
+                    raise Qwen38ChatChainError("the streamed warm prefill starts at position 0: no alignment step")
+
+                marker("before-chat-streamed-prefill-warm-pass")
+                warm_started_ns = clock_ns()
+                warm_result = chain.chunk_prefill(
+                    warm_tokens_streamed,
+                    start_position=0,
+                    ple_context=None,
+                    forced_step=no_alignment_step,
+                    following_token=warm_tokens_streamed[0],
+                )
+                synchronize()
+                if warm_result.position != rows:
+                    raise Qwen38ChatChainError(f"streamed warm prefill ended at {warm_result.position}, expected {rows}")
+                chain.streamed_warm = {
+                    "rows": rows,
+                    "seconds": (clock_ns() - warm_started_ns) / 1e9,
+                    "slabs": warm_result.timing.slabs,
+                    "long_chunks": warm_result.timing.long_chunks,
+                    "chunks": warm_result.timing.chunks,
+                }
+                marker("after-chat-streamed-prefill-warm-pass")
+                chain.reset_and_seed(SEED_TOKEN_ID)
             # No capture: the eager bodies compile nothing new per position (program cache misses stay allowed).
             chain.program_cache_entries = resident_decode.program_cache_count(mesh)
             if chain.expert_residency is not None:
@@ -3287,9 +3372,11 @@ class Qwen38TracedChain:
         if self.prepared.active:
             self.prepared.release()
         ttnn.deallocate(self.token_row_io)
-        if self.slab_state is not None:  # before the 32-row state whose histories it shares
-            self.built_target.model.release_chunk_state(self.slab_state)
-            self.slab_state = None
+        for slab in self.slab_states or (() if self.slab_state is None else (self.slab_state,)):
+            # before the 32-row state whose histories they share
+            self.built_target.model.release_chunk_state(slab)
+        self.slab_state = None
+        self.slab_states = None
         if self.long_chunk_state is not None:  # before the 32-row state whose histories it shares
             self.built_target.model.release_chunk_state(self.long_chunk_state)
             self.long_chunk_state = None
@@ -3328,7 +3415,7 @@ def construct_chain(
     mtp: int | None = None,
     mtp_gdn_anchor: str = "off",
     device_sampler: bool = False,
-    slab_rows: int | None = None,
+    slab_rows: int | Sequence[int] | None = None,
     mtp_sampled: bool = False,
     mtp_device_accept: bool = False,
     mtp_ple_early: bool = False,
@@ -3361,10 +3448,6 @@ def construct_chain(
         mtp_device_accept=mtp_device_accept,
         mtp_ple_early=mtp_ple_early,
         warm_hook=warm_hook,
+        streamed_prefill_cq=streamed_prefill_cq,
     )
-    if streamed_prefill_cq is not None and chain.eager:
-        streamed_prefill = importlib.import_module(STREAMED_PREFILL_MODULE)
-        marker("before-chat-streamed-prefill-attach")
-        streamed_prefill.attach_streamed_prefill(chain, upload_cq=streamed_prefill_cq)
-        marker("after-chat-streamed-prefill-attach")
     return chain

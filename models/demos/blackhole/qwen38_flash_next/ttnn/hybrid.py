@@ -29,6 +29,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.bf4 import (
     BF4GroupCacheIdentity,
     Qwen38BF4GroupCache,
     Qwen38BF4GroupResidentSet,
+    allocate_group_slots,
     live_ring_size,
 )
 from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import TP_SIZE, Qwen38MeshContract
@@ -43,6 +44,10 @@ CPU_THREADS_ENV = "QWEN38_CPU_MOE_THREADS"
 # DRAM per device kept free beyond the persistent allocations for the eager bodies' transients (decode, the 32- and
 # 128-row chunks); see the lab note for the measured headroom.
 DEFAULT_WORKSPACE_BYTES_PER_DEVICE = 2 << 30
+# With the streamed prefill's slab forms (2048 / 512 rows): a slab pass's transients (the slab path's per-device
+# activations are 2x / 4x TP4's at TP2 / TP1) and the layer-major prefill's held residual rows (20 KB / prompt row at
+# TP1, 10 KB at TP2) -- the reserve the streamed slab runs were validated with (T6).
+SLAB_WORKSPACE_BYTES_PER_DEVICE = 4 << 30
 # The streamed prefill's double buffer: two slots of one layer's groups per device (allocated by the streamer).
 STREAMING_SLOTS = 2
 CPU_MAX_ROWS = 32  # Qwen38CpuMoE.routed rows per call
@@ -161,10 +166,12 @@ def plan_residency(
     )
 
 
-def workspace_bytes_from_env() -> int:
+def workspace_bytes_from_env(default: int | None = None) -> int:
+    """``QWEN38_HYBRID_WORKSPACE_GIB`` when set, else ``default`` (else the 2 GiB decode / chunk default)."""
+
     value = os.environ.get(WORKSPACE_ENV)
     if value is None or not value.strip():
-        return DEFAULT_WORKSPACE_BYTES_PER_DEVICE
+        return DEFAULT_WORKSPACE_BYTES_PER_DEVICE if default is None else int(default)
     gib = float(value)
     if gib < 0:
         raise ValueError(f"{WORKSPACE_ENV} must be non-negative, got {value!r}")
@@ -241,6 +248,7 @@ class Qwen38HybridExperts:
         self.resident_set = Qwen38BF4GroupResidentSet(cache, mesh_device, mesh_contract, routed=self._routed)
         self.place_seconds: float | None = None
         self.closed = False
+        self._probe_slots = None
 
     def _routed(self, layer: int, hidden, indices, scores, out=None):
         if self.routed is None:
@@ -314,8 +322,26 @@ class Qwen38HybridExperts:
     # -- the streamer contract ----------------------------------------------------------------
 
     @contextmanager
+    def probe_before_placement(self):
+        """Serve :meth:`layer` before the placement with one set of uninitialized group slots (the slab states'
+        one-call admission probes ``moe_compute`` under a NO_DISPATCH capture with real tensors of the slot spec; the
+        slab states are allocated before the placement so the residency budget sees them). Released on exit."""
+
+        slots = allocate_group_slots(self.mesh_device, self.mesh_contract)
+        self._probe_slots = slots
+        try:
+            yield
+        finally:
+            self._probe_slots = None
+            for tensor in slots[0] + slots[1]:
+                ttnn.deallocate(tensor)
+
+    @contextmanager
     def layer(self, layer_index: int, *, namespace: str = "backbone"):
         if self.plan is None:
+            if self._probe_slots is not None:
+                yield self._probe_slots
+                return
             raise RuntimeError("the hybrid experts are not placed yet (Qwen38HybridExperts.place)")
         if namespace != "backbone":
             raise RuntimeError(f"the hybrid model serves the backbone MoE layers only, got {namespace!r}")
@@ -365,6 +391,7 @@ def streamer_mesh_contract(streamer) -> Qwen38MeshContract:
 
 __all__ = [
     "DEFAULT_WORKSPACE_BYTES_PER_DEVICE",
+    "SLAB_WORKSPACE_BYTES_PER_DEVICE",
     "EXPERT_GROUP_BYTES",
     "RESIDENT_LAYERS_ENV",
     "STREAMING_SLOTS",

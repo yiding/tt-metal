@@ -155,6 +155,7 @@ def main():
     parser.add_argument("--calls", type=int, default=200)
     parser.add_argument("--spin-us", type=float, default=1000.0)
     parser.add_argument("--no-pin", action="store_true")
+    parser.add_argument("--prefetch", type=int, default=0, help="software prefetch distance in tile rows")
     parser.add_argument("--interference", action="store_true")
     parser.add_argument("--torch-threads", type=int, nargs="+", default=[24, 8])
     parser.add_argument("--json", default=None)
@@ -173,10 +174,12 @@ def main():
             resolver=resolver,
             share_mappings=False,
         ) as cpu:
+            cpu.set_prefetch(args.prefetch)
             r = bench_engine(cpu, args.virtual_layers, args)
             if args.interference:
                 r["interference"] = bench_interference(cpu, args.virtual_layers, args)
         r["pin"] = not args.no_pin
+        r["prefetch"] = args.prefetch
         results.append(r)
         tok = r["token"]
         print(

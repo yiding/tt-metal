@@ -56,10 +56,13 @@ def _lib() -> ctypes.CDLL:
         lib.q38_wake.argtypes = [vp]
         lib.q38_map_file.argtypes = [vp, ctypes.c_char_p, ctypes.POINTER(u64), i]
         lib.q38_map_file.restype = vp
+        lib.q38_populate.argtypes = [vp, u64]
+        lib.q38_populate.restype = i
         lib.q38_set_layer.argtypes = [vp, i, ctypes.POINTER(vp), ctypes.POINTER(vp)]
         lib.q38_set_layer.restype = i
         lib.q38_routed.argtypes = [vp, i, vp, i, i, vp, i, vp, i, vp]
         lib.q38_routed.restype = i
+        lib.q38_set_prefetch.argtypes = [i]
         lib.q38_group_bytes.argtypes = [i]
         lib.q38_group_bytes.restype = u64
         lib.q38_tile_map.argtypes = [i, vp]
@@ -115,7 +118,8 @@ class Qwen38CpuMoE:
         pin: pin workers 1..n-1 to CPUs (one per core first). The caller (worker 0) is never pinned.
         spin_us: how long idle workers spin before sleeping on a futex. A call that finds them asleep pays the wake-up
             (tens of µs); ``wake()`` restarts the spin ahead of an expected call.
-        populate: prefault the mappings (MADV_POPULATE_READ: reads the files into the page cache if needed).
+        populate: prefault the group shards' page tables at construction (MADV_POPULATE_READ, 8 threads; reads the
+            files into the page cache if needed: ~69 GB for all 49 layers), so decode never takes page faults.
         resolver: ``layer -> cache_format.LayerShards``, overriding the directory layout lookup.
         share_mappings: map each file once (default). False maps it once per layer that uses it (benchmarks that
             stand in a few real layers for many distinct ones).
@@ -143,8 +147,11 @@ class Qwen38CpuMoE:
         self._share_mappings = share_mappings
         resolve = resolver or (lambda layer: cache_format.resolve_layer(cache_root, layer))
         try:
+            regions = []
             for layer in self.layers:
-                self._register(layer, resolve(layer), populate)
+                regions += self._register(layer, resolve(layer))
+            if populate:
+                self._populate(regions)
         except BaseException:
             self.close()
             raise
@@ -162,36 +169,46 @@ class Qwen38CpuMoE:
         if not self._handle:
             raise RuntimeError(f"q38_create failed: {self._lib.q38_last_error().decode()}")
 
-    def _map(self, path: Path, populate: bool, layer: int) -> tuple[int, int]:
+    def _map(self, path: Path, layer: int) -> tuple[int, int]:
         path = Path(path).resolve()
         key = path if self._share_mappings else (path, layer)
         if key not in self._maps:
             size = ctypes.c_uint64(0)
-            base = self._lib.q38_map_file(self._handle, str(path).encode(), ctypes.byref(size), int(populate))
+            base = self._lib.q38_map_file(self._handle, str(path).encode(), ctypes.byref(size), 0)
             if not base:
                 raise RuntimeError(f"mapping {path} failed: {self._lib.q38_last_error().decode()}")
             self._maps[key] = (base, size.value)
         return self._maps[key]
 
-    def _pointer(self, ref: cache_format.GroupShardRef, expected: int, populate: bool, layer: int) -> int:
+    def _pointer(self, ref: cache_format.GroupShardRef, expected: int, layer: int) -> int:
         if ref.size != expected:
             raise cache_format.CacheFormatError(f"{ref.path}: group shard of {ref.size} bytes, expected {expected}")
-        base, size = self._map(ref.path, populate, layer)
+        base, size = self._map(ref.path, layer)
         if ref.offset < 0 or ref.offset + ref.size > size:
             raise cache_format.CacheFormatError(f"{ref.path}: group shard {ref.offset}+{ref.size} outside the file")
         return base + ref.offset
 
-    def _register(self, layer: int, shards: cache_format.LayerShards, populate: bool) -> None:
+    def _register(self, layer: int, shards: cache_format.LayerShards) -> list[tuple[int, int]]:
+        """Map and register a layer's group shards; returns their (address, size) regions."""
+
         if len(shards.w0_w1) != 4 or len(shards.w2) != 4:
             raise cache_format.CacheFormatError(f"layer {layer}: need 4 W0/W1 and 4 W2 group shards")
-        w01 = (ctypes.c_void_p * 4)(
-            *[self._pointer(ref, self._lib.q38_group_bytes(0), populate, layer) for ref in shards.w0_w1]
-        )
-        w2 = (ctypes.c_void_p * 4)(
-            *[self._pointer(ref, self._lib.q38_group_bytes(1), populate, layer) for ref in shards.w2]
-        )
-        if self._lib.q38_set_layer(self._handle, self._slot[layer], w01, w2) != 0:
+        sizes = (self._lib.q38_group_bytes(0), self._lib.q38_group_bytes(1))
+        w01 = [self._pointer(ref, sizes[0], layer) for ref in shards.w0_w1]
+        w2 = [self._pointer(ref, sizes[1], layer) for ref in shards.w2]
+        if self._lib.q38_set_layer(
+            self._handle, self._slot[layer], (ctypes.c_void_p * 4)(*w01), (ctypes.c_void_p * 4)(*w2)
+        ):
             raise RuntimeError(f"q38_set_layer failed: {self._lib.q38_last_error().decode()}")
+        return [(p, sizes[0]) for p in w01] + [(p, sizes[1]) for p in w2]
+
+    def _populate(self, regions: list[tuple[int, int]]) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            errors = list(pool.map(lambda r: self._lib.q38_populate(r[0], r[1]), regions))
+        if any(errors):
+            raise OSError(-next(e for e in errors if e), "MADV_POPULATE_READ of the BF4 group shards failed")
 
     @classmethod
     def from_pointers(
@@ -227,6 +244,12 @@ class Qwen38CpuMoE:
 
     def set_spin_us(self, spin_us: float) -> None:
         self._lib.q38_set_spin_us(self._handle, float(spin_us))
+
+    def set_prefetch(self, tile_rows: int) -> None:
+        """Software prefetch distance in packed tile rows (2304 B each); 0 (default) relies on hardware prefetch.
+        Process-wide."""
+
+        self._lib.q38_set_prefetch(int(tile_rows))
 
     def wake(self) -> None:
         """Wake sleeping workers so they spin (``spin_us``) in time for the next ``routed`` call."""

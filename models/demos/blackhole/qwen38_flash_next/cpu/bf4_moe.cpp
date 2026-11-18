@@ -296,6 +296,14 @@ inline void tile_row(const uint8_t* rowp, const XT* const* x, int ka, int kb, __
     }
 }
 
+// Software prefetch distance in tile rows (0 = rely on the hardware prefetchers). Tunable via q38_set_prefetch.
+std::atomic<int> g_prefetch_rows{0};
+
+inline void prefetch_tile_row(const Section& s, const uint8_t* base, int t) {
+    const uint8_t* p = base + s.block_off[t / BLOCK_TILE_ROWS] + (t % BLOCK_TILE_ROWS) * TILE_ROW_BYTES;
+    for (int i = 0; i < TILE_ROW_BYTES; i += 64) _mm_prefetch(reinterpret_cast<const char*>(p + i), _MM_HINT_T0);
+}
+
 // Run one section for NR rows. base = the expert's base pointer in its shard; x[r] = activation row r (K elements of
 // XT); out[r] = output row r (floats; written at the section's output columns).
 template <int NR, typename XT>
@@ -305,6 +313,8 @@ void run_section(const Section& s, const uint8_t* base, const XT* const* x, floa
     // Two-level summation: each block (10 tile rows = 320 k values) accumulates from zero in registers and is then
     // added to the section total, which keeps the fp32 error of the K = 2560 sums near a blocked GEMV's.
     __m512 total[4][2][NR];
+    const int pf = g_prefetch_rows.load(std::memory_order_relaxed);
+    for (int t = 0; t < pf && t < s.ntile_rows; ++t) prefetch_tile_row(s, base, t);
     for (int b = 0; b < s.nblocks; ++b) {
         __m512 acc[4][2][NR];
         for (int j = 0; j < 4; ++j)
@@ -313,6 +323,7 @@ void run_section(const Section& s, const uint8_t* base, const XT* const* x, floa
         const uint8_t* bp = base + s.block_off[b];
         const TileRow* rows = s.rows + b * BLOCK_TILE_ROWS;
         for (int r = 0; r < BLOCK_TILE_ROWS; ++r) {
+            if (pf > 0 && b * BLOCK_TILE_ROWS + r + pf < s.ntile_rows) prefetch_tile_row(s, base, b * BLOCK_TILE_ROWS + r + pf);
             tile_row<NR, XT>(bp + r * TILE_ROW_BYTES, x, rows[r].ka, rows[r].kb, acc, ctrl, lut);
         }
         for (int j = 0; j < 4; ++j)
@@ -895,6 +906,16 @@ const uint8_t* q38_map_file(void* h, const char* path, uint64_t* size_out, int p
     return static_cast<const uint8_t*>(p);
 }
 
+// Prefault [addr, addr + size) of a mapping (MADV_POPULATE_READ; reads from disk into the page cache if needed).
+// Returns 0 or -errno. Safe to call from several threads at once (the GIL is released by ctypes).
+int q38_populate(const void* addr, uint64_t size) {
+    const uintptr_t page = uintptr_t(sysconf(_SC_PAGESIZE));
+    const uintptr_t start = uintptr_t(addr) & ~(page - 1);
+    const uintptr_t end = uintptr_t(addr) + size;
+    if (madvise(reinterpret_cast<void*>(start), end - start, MADV_POPULATE_READ) != 0) return -errno;
+    return 0;
+}
+
 // Register a layer slot: per group g, the base address of its W0/W1 and W2 group shards (exact sizes are the
 // caller's responsibility: 235,929,600 and 117,964,800 bytes).
 int q38_set_layer(void* h, int slot, const uint8_t* const* w01, const uint8_t* const* w2) {
@@ -924,6 +945,8 @@ int q38_routed(void* h, int slot, const void* hidden, int hidden_dtype, int rows
     if (rc != 0) g_last_error = eng->error;
     return rc;
 }
+
+void q38_set_prefetch(int tile_rows) { g_prefetch_rows.store(std::max(0, tile_rows)); }
 
 uint64_t q38_group_bytes(int which) { return which == 0 ? W01_GROUP_BYTES : W2_GROUP_BYTES; }
 

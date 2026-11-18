@@ -265,6 +265,9 @@ class Oracle:
 
 
 def run_oracle(args: argparse.Namespace) -> None:
+    if args.prompts:
+        run_oracle_set(args)
+        return
     tokens, prompt_len = forced_tokens(args.prompt, args.continuation)
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -311,7 +314,59 @@ def run_oracle(args: argparse.Namespace) -> None:
     _log("oracle_done", seconds=round(time.monotonic() - started, 1))
 
 
+def run_oracle_set(args: argparse.Namespace) -> None:
+    """An evaluation set: per prompt ``<out>/<prompt>/logits.pt`` (position -> fp32 row) from the last prompt position
+    on (``--from-prompt-end``, the device's first decode step after a chunked prefill) or from 0."""
+
+    oracle = Oracle(args.precision, threads=args.threads, cpu_threads=args.cpu_threads)
+    for prompt in args.prompts:
+        started = time.monotonic()
+        tokens, prompt_len = forced_tokens(prompt, args.continuation)
+        first = prompt_len - 1 if args.from_prompt_end else 0
+        out = Path(args.out) / prompt
+        out.mkdir(parents=True, exist_ok=True)
+        rows: dict[int, torch.Tensor] = {}
+        state = None
+        for start in range(0, len(tokens), args.chunk):
+            hidden, state = oracle.forward(tokens[start : start + args.chunk], state)
+            end = start + hidden.shape[1]
+            if end > first:
+                keep = hidden[:, max(first, start) - start :]
+                for offset, row in enumerate(oracle.logits(keep)):
+                    rows[max(first, start) + offset] = row.float()
+        torch.save(rows, out / "logits.pt")
+        meta = {
+            "kind": "oracle",
+            "precision": args.precision,
+            "prompt": prompt,
+            "prompt_tokens": prompt_len,
+            "tokens": tokens,
+            "first_position": first,
+            "seconds": round(time.monotonic() - started, 1),
+        }
+        (out / "meta.json").write_text(json.dumps(meta, indent=1))
+        _log("oracle_prompt", prompt=prompt, positions=len(rows), seconds=meta["seconds"])
+
+
 # ---------------------------------------------------------------- logits sets
+
+
+def is_logit_set(path: str | Path) -> bool:
+    p = Path(path)
+    return p.is_dir() and not (p / "logits.pt").exists() and any((d / "logits.pt").exists() for d in p.iterdir())
+
+
+def load_logit_set(path: str) -> dict[tuple[str, int], torch.Tensor]:
+    """(prompt, position) -> fp32 logits row: a set directory (``<prompt>/logits.pt``) or one logits source."""
+
+    p = Path(path)
+    if is_logit_set(p):
+        out = {}
+        for d in sorted(p.iterdir()):
+            if (d / "logits.pt").exists():
+                out.update({(d.name, k): v for k, v in load_logits(str(d)).items()})
+        return out
+    return {("", k): v for k, v in load_logits(path).items()}
 
 
 def load_logits(path: str) -> dict[int, torch.Tensor]:
@@ -378,6 +433,8 @@ def summarize(rows: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def run_logits(args: argparse.Namespace) -> dict[str, Any]:
+    if is_logit_set(args.a) or is_logit_set(args.b) or args.base:
+        return run_logit_sets(args)
     a, b = load_logits(args.a), load_logits(args.b)
     rows = compare_logits(a, b)
     report: dict[str, Any] = {"a": args.a, "b": args.b, "all": summarize(rows)}
@@ -386,6 +443,59 @@ def run_logits(args: argparse.Namespace) -> dict[str, Any]:
         report["generated"] = summarize([r for r in rows if r["position"] >= args.split])
     if args.rows:
         report["rows"] = rows
+    print(json.dumps(report, indent=1))
+    if args.out:
+        Path(args.out).write_text(json.dumps(report, indent=1))
+    return report
+
+
+def run_logit_sets(args: argparse.Namespace) -> dict[str, Any]:
+    """Sets (or single sources) compared on their common (prompt, position) keys: per prompt KL / top-1 and the first
+    position's KL (the prompt end for ``--from-prompt-end`` sets), totals, and with ``--base`` the paired statistics of
+    b against base (the fraction of positions with lower KL, the geometric-mean KL ratio): the mean KL of a few hundred
+    positions is dominated by a handful of near-flat distributions, so judge a change by the paired numbers."""
+
+    a, b = load_logit_set(args.a), load_logit_set(args.b)
+    base = load_logit_set(args.base) if args.base else None
+    keys = sorted(set(a) & set(b) & (set(base) if base is not None else set(b)))
+
+    def stats(run):
+        kls = torch.tensor([kl(a[k], run[k][: a[k].shape[0]]) for k in keys], dtype=torch.float64)
+        top1 = torch.tensor([int(a[k].argmax()) == int(run[k].argmax()) for k in keys])
+        return kls, top1
+
+    kls, top1 = stats(b)
+    report: dict[str, Any] = {"a": args.a, "b": args.b, "positions": len(keys), "prompts": {}}
+    for prompt in sorted({k[0] for k in keys}):
+        index = [i for i, k in enumerate(keys) if k[0] == prompt]
+        first = min(keys[i][1] for i in index)
+        first_index = next(i for i in index if keys[i][1] == first)
+        report["prompts"][prompt or "-"] = {
+            "positions": len(index),
+            "kl_mean": float(kls[index].mean()),
+            "kl_first": float(kls[first_index]),
+            "top1": float(top1[index].float().mean()),
+            "top1_first": bool(top1[first_index]),
+        }
+    ordered = torch.sort(kls).values
+    report["all"] = {
+        "kl_mean": float(kls.mean()),
+        "kl_median": float(ordered[len(ordered) // 2]),
+        "kl_p90": float(ordered[int(0.9 * len(ordered))]),
+        "kl_max": float(ordered[-1]),
+        "kl_geomean": float(torch.exp(torch.log(kls.clamp_min(1e-12)).mean())),
+        "top1": float(top1.float().mean()),
+        "top5_share_of_kl": float(ordered[-5:].sum() / kls.sum()),
+    }
+    if base is not None:
+        base_kls, base_top1 = stats(base)
+        report["vs_base"] = {
+            "base": args.base,
+            "base_kl_mean": float(base_kls.mean()),
+            "base_top1": float(base_top1.float().mean()),
+            "fraction_lower_kl": float((kls < base_kls).double().mean()),
+            "geomean_kl_ratio": float(torch.exp(torch.log(kls.clamp_min(1e-12) / base_kls.clamp_min(1e-12)).mean())),
+        }
     print(json.dumps(report, indent=1))
     if args.out:
         Path(args.out).write_text(json.dumps(report, indent=1))
@@ -674,6 +784,26 @@ def load_capture(path: str | Path) -> tuple[dict[str, Any], dict[str, torch.Tens
 # ---------------------------------------------------------------- device (hardware)
 
 
+FIX_SETS = {
+    # the numerics fixes' runtime gates (module constants read at every call), for A/B passes on one chain
+    "main": {"ple": False, "router": False},
+    "ple": {"ple": True, "router": False},
+    "ple+router": {"ple": True, "router": True},
+}
+
+
+def apply_fix_set(name: str) -> None:
+    """Set this process's numerics-fix gates (``ple.PER_BRANCH_NORM_GAMMA``, ``moe.ROUTER_LOGITS_FP32``): ``main`` =
+    the behavior before the fixes. A measurement knob of this tool, not a serving option."""
+
+    from models.demos.blackhole.qwen38_flash_next.ttnn import moe, ple
+
+    gates = FIX_SETS[name]
+    ple.PER_BRANCH_NORM_GAMMA = gates["ple"]
+    moe.ROUTER_LOGITS_FP32 = gates["router"]
+    _log("fix_set", name=name, **gates)
+
+
 def run_device(args: argparse.Namespace) -> None:
     """The chat chain as ``qwen38_hybrid_validate.py device`` opens it (eager decode, CPU-offloaded layers), then the
     forced tokens teacher-forced one decode step each with the component capture on: ``capture.pt`` + ``logits.pt``
@@ -738,10 +868,48 @@ def run_device(args: argparse.Namespace) -> None:
         _log("chain_open", seconds=round(time.monotonic() - started, 1), residency=chain.expert_residency)
         session = Qwen38ChatSession(chain, template, prefill_mode="chunked")
         config = Qwen38Checkpoint(CHECKPOINT).config
-        capture = ComponentCapture(config) if not args.no_capture else None
+        capture = ComponentCapture(config) if not (args.no_capture or args.prompts) else None
         if capture is not None:
             capture.install_device(chain.built_target.model)
             capture.install_session(session)
+        if args.prompts:  # an evaluation set: logits only, one directory per prompt (per fix set)
+            for fixes in args.fix_sets or [None]:
+                set_out = out if fixes is None else out / fixes
+                if fixes is not None:
+                    apply_fix_set(fixes)
+                for prompt in args.prompts:
+                    set_tokens, set_prompt_len = forced_tokens(prompt, args.continuation)
+                    set_first = set_prompt_len - 1 if args.from_prompt_end else 0
+                    prompt_started = time.monotonic()
+                    rows = session.teacher_force(
+                        set_tokens,
+                        positions=list(range(set_first, len(set_tokens))),
+                        prefill_mode="chunked" if args.from_prompt_end else "teacher_forced",
+                        full_logits=True,
+                    )
+                    (set_out / prompt).mkdir(parents=True, exist_ok=True)
+                    torch.save(
+                        {int(p): row.float() for p, row in rows.full_logits.items()}, set_out / prompt / "logits.pt"
+                    )
+                    _log(
+                        "prompt_done",
+                        fixes=fixes,
+                        prompt=prompt,
+                        positions=len(rows.full_logits),
+                        seconds=round(time.monotonic() - prompt_started, 1),
+                    )
+            meta = {
+                "kind": "device-set",
+                "tp": TP_SIZE,
+                "prompts": args.prompts,
+                "continuation": args.continuation,
+                "from_prompt_end": args.from_prompt_end,
+                "streamed": streamed,
+                "residency": chain.expert_residency,
+                "env": {k: v for k, v in os.environ.items() if k.startswith("QWEN38_")},
+            }
+            (out / "meta.json").write_text(json.dumps(meta, indent=1, default=str))
+            return
         first = prompt_len - 1 if args.from_prompt_end else 0
         tf_started = time.monotonic()
         try:
@@ -1153,6 +1321,8 @@ def main(argv: list[str] | None = None) -> int:
     oracle.add_argument("--precision", choices=("bf16", "fp32"), default="fp32")
     oracle.add_argument("--chunk", type=int, default=4096, help="tokens per oracle forward (default: one forward)")
     oracle.add_argument("--capture", action="store_true", help="also save the per-layer component tensors")
+    oracle.add_argument("--prompts", nargs="*", default=None, help="an evaluation set: <out>/<prompt>/logits.pt")
+    oracle.add_argument("--from-prompt-end", action="store_true", help="(sets) logits from the last prompt position")
     oracle.add_argument("--out", required=True)
     oracle.add_argument("--threads", type=int, default=16, help="torch threads")
     oracle.add_argument("--cpu-threads", type=int, default=16, help="CPU BF4 kernel workers")
@@ -1161,6 +1331,7 @@ def main(argv: list[str] | None = None) -> int:
     logits.add_argument("--b", required=True)
     logits.add_argument("--split", type=int, default=None, help="first generated position (prompt length)")
     logits.add_argument("--rows", action="store_true")
+    logits.add_argument("--base", default=None, help="paired statistics of b against this run")
     logits.add_argument("--out", default=None)
     device = sub.add_parser("device")
     device.add_argument("--prompt", default="json")
@@ -1169,6 +1340,10 @@ def main(argv: list[str] | None = None) -> int:
     device.add_argument("--from-prompt-end", action="store_true")
     device.add_argument("--streamed", action="store_true", help="the server's chain: streamed prefill + slab forms")
     device.add_argument("--no-capture", action="store_true", help="logits only")
+    device.add_argument("--prompts", nargs="*", default=None, help="an evaluation set (logits only, one chain)")
+    device.add_argument(
+        "--fix-sets", nargs="*", choices=tuple(FIX_SETS), default=None, help="(sets) A/B passes: <out>/<fix set>/..."
+    )
     device.add_argument("--allocated-context", type=int, default=32768)
     replay = sub.add_parser("replay")
     replay.add_argument("--device", required=True, help="a device capture directory")

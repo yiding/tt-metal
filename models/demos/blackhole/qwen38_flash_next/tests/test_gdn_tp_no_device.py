@@ -264,6 +264,64 @@ def test_the_step_kernels_read_the_geometry_as_named_args() -> None:
     assert "geometry = gdn_geometry.for_value_heads(recurrent.shape[1])" in source
 
 
+def test_the_rows_programs_take_this_widths_geometry() -> None:
+    """The wrap's pre / post programs and the fold at this width: column groups, gate units (one a/b unit per gate tile:
+    two at TP1), the constant tiles (heads 32 j .. 32 j + 31 in gate tile j), the named args, the history heads, the
+    fold's split; at TP4 the values the programs were written with."""
+
+    from pathlib import Path
+
+    from models.demos.blackhole.qwen38_flash_next.ttnn.fused import gdn_post_rows as post
+    from models.demos.blackhole.qwen38_flash_next.ttnn.fused import gdn_pre_rows as pre
+    from models.demos.blackhole.qwen38_flash_next.ttnn.fused import gdn_rows_reference as ref
+
+    geometry = gdn_step.GEOMETRY
+    assert ref.GEOMETRY == pre.GEOMETRY == geometry
+    assert (ref.HEADS, ref.QK_HEADS, ref.PROJECTION_WIDTH) == (GDN_HEADS, 16 // TP, gdn_module.PROJECTION_WIDTH_PER_DEVICE)
+    assert (ref.A_COLUMN, ref.B_COLUMN) == (gdn_module.A_COLUMN, gdn_module.B_COLUMN)
+    gate_tiles = {4: 1, 2: 1, 1: 2}[TP]
+    assert pre.GATE_TILES == gate_tiles and pre.CONST_TILES == 2 * gate_tiles and pre.CONST_NEG_EXP_A == gate_tiles
+    assert pre.GROUPS == 2 * (16 // TP) + GDN_HEADS and pre.GATE_UNITS == gate_tiles + GDN_HEADS
+    assert pre.group_b_units(2)[: gate_tiles + 1] == [(0, kind) for kind in range(gate_tiles + 1)]
+    assert pre.NAMED_ARGS == {**geometry.named_args(), "value_tiles": GDN_HEADS * 4, "gate_tiles": gate_tiles}
+    if TP == 4:
+        assert (pre.GROUPS, pre.GATE_UNITS, pre.PROJECTION_TILES, post.HISTORY_HEADS) == (20, 13, 130, 10)
+    # the constant tiles: dt_bias tile j = heads 32 j .., then the neg_exp_A tiles, zero past the heads
+    dt = torch.arange(GDN_HEADS, dtype=torch.float32) + 1
+    tiles = pre.constant_row_tiles(dt, -dt)
+    assert tuple(tiles.shape) == (2 * gate_tiles, 32, 32)
+    for j in range(gate_tiles):
+        heads = dt[32 * j : 32 * (j + 1)]
+        assert torch.equal(tiles[j, :, : len(heads)], heads.expand(32, -1))
+        assert torch.equal(tiles[gate_tiles + j, :, : len(heads)], -heads.expand(32, -1))
+        assert torch.count_nonzero(tiles[j, :, len(heads) :]) == 0
+    # post: the history heads are the q|k|v tiles over 8 per unit, all within the value heads
+    assert post.HISTORY_HEADS == geometry.qkv_tiles // 8 <= GDN_HEADS
+    assert post.NORM_NAMED_ARGS == {
+        "value_tiles": GDN_HEADS * 4,
+        "projection_tiles": geometry.projection_tiles,
+        "history_heads": post.HISTORY_HEADS,
+    }
+    # the fold: SPLIT blocks per head where an 11 x 10 grid holds them (TP4, TP2), whole heads at TP1
+    grid = SimpleNamespace(compute_with_storage_grid_size=lambda: SimpleNamespace(x=11, y=10))
+    assert gdn_rows_scan.default_split(grid) == {4: 4, 2: 4, 1: 1}[TP]
+    # no geometry literal is left in the rows kernels
+    for package, name in (
+        (pre, "reader_qkv.cpp"),
+        (pre, "writer_qkv.cpp"),
+        (pre, "compute_qkv.cpp"),
+        (pre, "reader_gates.cpp"),
+        (pre, "writer_gates.cpp"),
+        (pre, "compute_gates.cpp"),
+        (post, "reader_norm.cpp"),
+        (post, "writer_norm.cpp"),
+    ):
+        text = (Path(package.__file__).parent / "kernels" / name).read_text()
+        for literal in ("qk_heads = 4", "value_heads = 12", "value_tiles = 48", "projection_tiles = 130", "a_tile = 128"):
+            assert literal not in text, (name, literal)
+        assert "history_heads = 10;" not in text, name
+
+
 def test_this_widths_layer_resolves_the_fused_forms(rows_fake, gdn_weights) -> None:
     """The constructor's step and the rows forms follow the registry at every width: the fused step (through its
     admission), the wrap's prim-layout constants on the 32-row form."""

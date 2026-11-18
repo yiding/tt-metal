@@ -137,19 +137,13 @@ PROJECTION_FIRST_TILE = {
 # fused/registry.py TP_ADMITTED. The merged projection weight (the fused tails' one-linear form) is built at TP4 only:
 # at TP2/TP1 the tails read the separate linears' shards.
 FUSED_TP_ADMITTED = TP_SIZE == 4
-# The chunk row counts the qsa_rows chunk programs (the score merge, the selection rows) serve: TP4 keeps its validated
-# 32-row tile; TP2/TP1 also the 128-row chunk (the TP2 merge splits rows over cores).
-ROWS_FUSED_CHUNK_ROWS = (CHUNK_ROWS,) if TP_SIZE == 4 else (CHUNK_ROWS, LONG_CHUNK_ROWS)
-
-
-def fused_selection_rows(rows_family, block_ids, sentinel_pad, block_offsets_rows, chunk):
-    """qsa_rows program 3 on a chunk's rows: the 32-row tile's own entry, the decode selection program on more rows."""
-
-    if _shape(block_ids)[2] == CHUNK_ROWS:
-        return rows_family.selection_rows(block_ids, sentinel_pad, block_offsets_rows, chunk.row_keep_bits, chunk.row_fill)
-    return rows_family.qsa_block.selection_row(
-        block_ids, sentinel_pad, block_offsets_rows, chunk.row_keep_bits, chunk.row_fill
-    )
+# The chunk row counts the qsa_rows chunk programs serve (measured, trace replay at TP2/TP1: see the U3 lab note).
+# Program 1 (score merge): TP4 its validated 32-row tile; TP2 also the 128-row chunk, whose rows the merge splits over
+# cores (32 rows -20 us, 128 rows -53 us against the chain); TP1 has no merge.  Program 3 (selection): TP4's 32-row tile
+# only -- at TP2/TP1 the per-row selection program is no faster than the chain on 32 rows and slower on 128 (+23 us
+# TP2, +65 us TP1), so the chain serves.
+ROWS_SCORE_FUSED_ROWS = (CHUNK_ROWS,) if TP_SIZE == 4 else (CHUNK_ROWS, LONG_CHUNK_ROWS)
+ROWS_SELECTION_FUSED_ROWS = (CHUNK_ROWS,) if TP_SIZE == 4 else ()
 
 MAX_CONTEXT = 262144
 MAX_COMPRESSED_BLOCKS = MAX_CONTEXT // COMPRESS_RATIO
@@ -5778,7 +5772,7 @@ class Qwen38TTNNQSA:
         if (
             self._rows_fused is not None
             and TP_COLLECTIVES
-            and rows in ROWS_FUSED_CHUNK_ROWS
+            and rows in ROWS_SCORE_FUSED_ROWS
             and chunk.indexer_neg_mask is not None
         ):
             # qsa_rows program 1: the TP sum composite + mask add as one all-gather + the fused merge over the chunk's
@@ -5905,11 +5899,10 @@ class Qwen38TTNNQSA:
             raise RuntimeError(
                 f"topk_large_indices must return UINT32 ROW_MAJOR block IDs, got {tensor_metadata(block_ids)}"
             )
-        if self._rows_fused is not None and rows in ROWS_FUSED_CHUNK_ROWS:
-            # program 3 of the verify rows family: the integer chain below as the decode selection program on the
-            # chunk's rows (the 32-row tile; the 128-row chunk at TP2/TP1)
-            sparse_indices = fused_selection_rows(
-                self._rows_fused, block_ids, self.sentinel_pad, constants.block_offsets_rows, chunk
+        if self._rows_fused is not None and rows in ROWS_SELECTION_FUSED_ROWS:
+            # program 3 of the verify rows family: the integer chain below as the decode selection program on the tile
+            sparse_indices = self._rows_fused.selection_rows(
+                block_ids, self.sentinel_pad, constants.block_offsets_rows, chunk.row_keep_bits, chunk.row_fill
             )
             _deallocate(block_ids)
             _require_shape(sparse_indices, (1, 1, rows, SPARSE_INDEX_CAPACITY), "fused QSA verify sparse indices")

@@ -78,8 +78,9 @@ TP_ADMITTED["gdn_rows_scan"] = frozenset({1, 2, 4})
 # composed chain at that TP, simulator and hardware) and tests/test_qsa_fused_tp.py (the module's fused decode, 32/128-row
 # chunks and slabs bitwise against the composed module on the real checkpoint, hardware). Not admitted: the widened
 # fp32 partial and the score merge at TP1 (no collective to feed, nothing to merge), qsa_rows_post_attention (the MTP
-# verify body's, TP4 only). qsa_rows at TP1/TP2 serves its chunk programs (the 32-row score merge at TP2 only, the
-# selection rows at both); its verify program (main_tail_rows) refuses at TP != 4.
+# verify body's, TP4 only). qsa_rows at TP1/TP2 is proven for its chunk programs (the score merge on 32/128 rows at TP2,
+# the selection rows at both); the module serves the TP2 score merge and keeps the chain's selection where the program
+# measured no faster (ttnn/qsa.py ROWS_*_FUSED_ROWS); its verify program (main_tail_rows) refuses at TP != 4.
 TP_ADMITTED.update(
     {
         "qsa_index_tail": frozenset({1, 2, 4}),

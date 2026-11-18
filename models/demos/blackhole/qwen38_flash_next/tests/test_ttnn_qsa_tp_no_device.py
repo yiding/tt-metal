@@ -519,3 +519,18 @@ def test_tp_slab_linears_over_row_blocks_are_the_one_call(fake) -> None:
     blocked = qsa._linear_row_blocks(hidden, qsa.weights.qg, 256, exact=False)
     for tensor in (got, blocked):
         assert all(torch.equal(a, b) for a, b in zip(tensor.torch_shards(), want.torch_shards()))
+
+
+@pytest.mark.parametrize("chunks, rows", [(8, 1), (8, 32), (8, 128), (2, 5), (256, 32)])
+def test_score_merge_row_items_cover_every_chunk_row_once(chunks: int, rows: int) -> None:
+    """TP2's merge work (``score_merge_row_items``): every (chunk, row) of the gathered pages on exactly one core, no
+    more cores than the grid, each core's rows contiguous."""
+
+    grid = SimpleNamespace(x=11, y=10)
+    items = fused.qsa_block.score_merge_row_items(chunks, rows, grid)
+    assert 1 <= len(items) <= grid.x * grid.y
+    covered = [(c, r) for first, count, row_first, row_count in items for c in range(first, first + count)
+               for r in range(row_first, row_first + row_count)]
+    assert sorted(covered) == [(c, r) for c in range(chunks) for r in range(rows)]
+    if chunks * rows <= grid.x * grid.y:
+        assert len(items) == chunks * rows  # one (chunk, row) per core when they fit

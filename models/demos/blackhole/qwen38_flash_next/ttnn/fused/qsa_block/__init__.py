@@ -8,10 +8,13 @@ for call, which keeps the programs bitwise. The tail programs take the first til
 tensor they are handed (``index_q_first``, ``qg_first``, ...): 0 for a separate projection shard, the window's tile
 for the merged projection shard passed in every slot.
 
-The programs are TP4's: six local query heads (``LOCAL_HEADS``), one local K/V head (``KV_WIDTH``), one local index head
-(the 128-column index window) and four devices' score pages (``DEVICES``). :func:`tp_admitted` is the admission: at
-TP2/TP1 the QSA module runs the composed chains, and the TP-shaped programs refuse a direct call
-(``require_tp_admitted``) instead of silently serving the first six heads, the first index head or four pages.
+The programs follow the process's TP (``contracts.TP_SIZE``) through the per-device geometry below: ``LOCAL_HEADS`` query
+heads (6, 12, 24 at TP4, TP2, TP1), ``LOCAL_KV_HEADS`` K/V heads (1, 1, 2; the packed row ``KV_WIDTH`` 512, 512, 1024),
+``LOCAL_INDEX_HEADS`` index heads (1, 2, 4) and ``DEVICES`` score pages per row (4, 2, 1). TP4 keeps its programs: every
+kernel source compiles to TP4's own code with no define (the TP2/TP1 geometry is passed as defines only where it
+differs), and its core placement, CBs and runtime arguments are unchanged. Which programs serve at a width is the
+registry's ``TP_ADMITTED``; a program with no form at the process's TP (``score_merge`` at TP1: nothing to merge) refuses
+a direct call (``require_geometry``).
 """
 
 from __future__ import annotations
@@ -26,18 +29,33 @@ from ..gr_read import CONST_COL_SCALAR, CONST_SCALER, NOC_PROBE, _reader, _strea
 from ..registry import BITWISE, FusedKernel, register
 
 
-def tp_admitted() -> bool:
-    """Whether the process's TP is the one the qsa_block / qsa_rows programs are built for (TP4)."""
+# ------------------------------------------------------------------------------------------- per-device geometry
+QUERY_HEADS, KV_HEADS, INDEX_HEADS = 24, 2, 4  # the checkpoint's heads (ttnn/qsa.py)
+LOCAL_HEADS = QUERY_HEADS // TP_SIZE  # 6, 12, 24
+LOCAL_KV_HEADS = max(1, KV_HEADS // TP_SIZE)  # 1 (TP4: a pair-grouped copy), 1, 2
+GROUP_HEADS = LOCAL_HEADS // LOCAL_KV_HEADS  # query heads per local K/V head: 6, 12, 12
+LOCAL_INDEX_HEADS = INDEX_HEADS // TP_SIZE  # 1, 2, 4
+DEVICES = TP_SIZE  # the score pages the merge sums per row
+HEADS_PER_ROW = 6  # main_tail / post_attention: one core row (pair) per six query heads, TP4's layout
 
-    return TP_SIZE == 4
+
+def tp_admitted(name: str) -> bool:
+    """Whether the registry admits fused kernel ``name`` at the process's TP (``registry.TP_ADMITTED``)."""
+
+    from ..registry import tp_admitted as admitted_widths
+
+    return TP_SIZE in admitted_widths(name)
 
 
-def require_tp_admitted(name: str) -> None:
-    if not tp_admitted():
-        raise ValueError(
-            f"{name} is built for TP4 (six local query heads, one K/V head, one index head, four devices); "
-            f"this process runs QWEN38_TP={TP_SIZE}: use the composed chain"
-        )
+def require_geometry(name: str, supported: bool, why: str) -> None:
+    if not supported:
+        raise ValueError(f"{name} has no form at QWEN38_TP={TP_SIZE} ({why}): use the composed chain")
+
+
+def _geometry_defines(**values: int) -> list[tuple[str, str]]:
+    """The kernel defines of the TP2/TP1 geometry: none at TP4, whose values are the headers' defaults."""
+
+    return [] if TP_SIZE == 4 else [(name, str(value)) for name, value in values.items()]
 
 
 NAME = "qsa_block"
@@ -192,7 +210,9 @@ def rope64(x, cos, sin, *, dest: str = "dest16"):
 # ----------------------------------------------------------------------------------------------- program A: index tail
 # The index projection's tail and the compressed-index write. One core pair per lane: the norm core (fp32 dest) hands
 # the RoPE tiles to its rope core (16-bit dest) over the NoC. Row r of the query/raw-key tiles is lane r: tile row r of
-# ``ring``, batch r of ``compressed_cache``, position P_r. CB indices: index_tail_cbs.h.
+# ``ring``, batch r of ``compressed_cache``, position P_r. Pair u also takes local index head u's query (``do_query`` =
+# u + 1), so there are max(lanes, LOCAL_INDEX_HEADS) pairs; a pair past the lanes takes a query head only. CB indices:
+# index_tail_cbs.h.
 
 INDEX_HEAD_DIM = 128
 INDEX_TILES = INDEX_HEAD_DIM // fp.TILE
@@ -354,16 +374,17 @@ def index_tail(
     index_q_first: int = 0,
     index_k_first: int = 0,
 ):
-    """The fused index tail on ``rows`` lanes; returns the rotated index query [1, 1, rows, 128] bf16 TILE.
+    """The fused index tail on ``rows`` lanes; returns the rotated index queries [1, LOCAL_INDEX_HEADS, rows, 128] bf16
+    TILE (head h from the 128 columns at ``index_q_first`` + 4 h tiles of ``index_q_ws``).
 
     Updates ``ring`` [1, rows, 32, 128] and ``compressed_cache`` [rows, 1, H, 128] in place. ``position`` carries
-    ``kv_block_start`` and ``kv_row_hit`` (see ``_position_inputs``). TP4 only: it scores one 128-column index head."""
+    ``kv_block_start`` and ``kv_row_hit`` (see ``_position_inputs``)."""
 
-    require_tp_admitted("qsa_index_tail")
     rows = fp.rows_of(index_q_ws)
     if fp.rows_of(raw_key_ws) != rows:
         raise ValueError("index_tail takes the index query and raw key as row tiles of the same rows")
-    _window(index_q_ws, index_q_first, INDEX_HEAD_DIM, "index query")
+    heads = LOCAL_INDEX_HEADS
+    _window(index_q_ws, index_q_first, heads * INDEX_HEAD_DIM, "index query")
     _window(raw_key_ws, index_k_first, INDEX_HEAD_DIM, "raw key")
     block_start, row_hit = _position_inputs(position, rows)
     for label, weight in (("index_q_norm", index_q_norm), ("index_k_norm", index_k_norm)):
@@ -384,14 +405,15 @@ def index_tail(
         raise ValueError(f"compressed cache must be TILE bf16 [{rows}, 1, 32k, 128], got {cache_shape}")
     lane_tile_rows = cache_shape[2] // fp.TILE
     mesh = index_q_ws.device()
-    out = fp.allocate((1, 1, rows, INDEX_HEAD_DIM), BF16, ttnn.TILE_LAYOUT, mesh)
-    # lane u's norm core on row 2 * (u // 8), its rope core on the row below; the first pair also takes the query tile
-    pair_rows = -(-rows // LANE_COLUMNS)
-    _require_grid(mesh, min(rows, LANE_COLUMNS), 2 * pair_rows, "index_tail lanes")
-    norm_cores, rope_cores = _lane_cores(rows, 0, 2), _lane_cores(rows, 1, 2)
+    out = fp.allocate((1, heads, rows, INDEX_HEAD_DIM), BF16, ttnn.TILE_LAYOUT, mesh)
+    # pair u's norm core on row 2 * (u // 8), its rope core on the row below; pair u < heads also takes query head u
+    pairs = max(rows, heads)
+    pair_rows = -(-pairs // LANE_COLUMNS)
+    _require_grid(mesh, min(pairs, LANE_COLUMNS), 2 * pair_rows, "index_tail lanes")
+    norm_cores, rope_cores = _lane_cores(pairs, 0, 2), _lane_cores(pairs, 1, 2)
     coords = noc_coords(mesh, [*norm_cores, *rope_cores])
     norm_set, rope_set = _core_rows(norm_cores), _core_rows(rope_cores)
-    both = _rect(0, 0, min(rows, LANE_COLUMNS) - 1, 2 * pair_rows - 1)
+    both = _rect(0, 0, min(pairs, LANE_COLUMNS) - 1, 2 * pair_rows - 1)
     cbs = [fp.cb_descriptor(index, dtype, fp.TILE_BYTES[dtype], pages, both) for index, dtype, pages in _INDEX_TAIL_CBS]
     cbs.append(
         ttnn.CBDescriptor(  # the canonical ring: the compute's reduce input and the writer's drain, one allocation
@@ -408,7 +430,12 @@ def index_tail(
     eps_bits = _bits(eps)
     acc = fp.accessor_args
     xy = lambda c: coords[(c.x, c.y)]
-    lanes = range(rows)  # pair u: lane_first = u, lane_count = 1, do_query = (u == 0)
+    lanes = range(pairs)  # pair u: lane_first = u, lane_count = (u < rows), do_query = u + 1 for query head u, else 0
+    count = [int(u < rows) for u in lanes]
+    do_query = [u + 1 if u < heads else 0 for u in lanes]
+    # pair u reads its query head's tiles from index_q_first + 4 u (pairs without a head keep index_q_first: unread)
+    query_first = [index_q_first + INDEX_TILES * u if u < heads else index_q_first for u in lanes]
+    defines = [("INDEX_TAIL_QUERY_HEADS", str(heads))] if heads > 1 else []
     kernels = [
         fp.reader_kernel(
             INDEX_TAIL["reader_norm"],
@@ -435,18 +462,22 @@ def index_tail(
                         ring.buffer_address(),
                         row_hit.buffer_address(),
                         rows,
-                        index_q_first,
+                        query_first[u],
                         index_k_first,
                         u,
-                        1,
-                        int(u == 0),
+                        count[u],
+                        do_query[u],
                     ],
                 )
                 for u in lanes
             ],
         ),
         fp.compute_kernel(
-            INDEX_TAIL["compute_norm"], norm_set, [], [(norm_cores[u], [1, int(u == 0)]) for u in lanes], fp32_dest=True
+            INDEX_TAIL["compute_norm"],
+            norm_set,
+            [],
+            [(norm_cores[u], [count[u], do_query[u]]) for u in lanes],
+            fp32_dest=True,
         ),
         fp.writer_kernel(
             INDEX_TAIL["writer_norm"],
@@ -465,12 +496,13 @@ def index_tail(
                         lane_tile_rows,
                         *xy(rope_cores[u]),
                         u,
-                        1,
-                        int(u == 0),
+                        count[u],
+                        do_query[u],
                     ],
                 )
                 for u in lanes
             ],
+            defines,
         ),
         fp.reader_kernel(
             INDEX_TAIL["reader_rope"],
@@ -487,8 +519,8 @@ def index_tail(
                         rows,
                         *xy(norm_cores[u]),
                         u,
-                        1,
-                        int(u == 0),
+                        count[u],
+                        do_query[u],
                     ],
                 )
                 for u in lanes
@@ -498,7 +530,7 @@ def index_tail(
             INDEX_TAIL["compute_rope"],
             rope_set,
             [],
-            [(rope_cores[u], [1, int(u == 0)]) for u in lanes],
+            [(rope_cores[u], [count[u], do_query[u]]) for u in lanes],
             fp32_dest=False,
         ),
         fp.writer_kernel(
@@ -516,12 +548,13 @@ def index_tail(
                         rows,
                         lane_tile_rows,
                         u,
-                        1,
-                        int(u == 0),
+                        count[u],
+                        do_query[u],
                     ],
                 )
                 for u in lanes
             ],
+            defines,
         ),
     ]
     semaphores = [fp.semaphore_descriptor(i, both) for i in range(3)]
@@ -558,7 +591,8 @@ def index_tail_composed(
     *,
     eps: float = EPS,
 ):
-    """The unfused op chain for one lane (ttnn/qsa.py ``_index_projection`` and ``_write_compressed_index_generic``).
+    """The unfused op chain for one lane (ttnn/qsa.py ``_index_projection`` and ``_write_compressed_index_generic``):
+    the ``LOCAL_INDEX_HEADS`` index queries split onto dim 1 (whole-tile slices and their concat), normed and rotated.
 
     ``position`` carries the one-hots ``ring_hit`` / ``ring_keep`` [1, 1, 32, 1] bf16 TILE and ``block_index_i32``."""
 
@@ -575,12 +609,21 @@ def index_tail_composed(
         packer_l1_acc=False,
     )
     dram = ttnn.DRAM_MEMORY_CONFIG
+    heads = LOCAL_INDEX_HEADS
     index_q = ttnn.to_memory_config(index_q_ws, dram)
     raw_key = ttnn.to_memory_config(raw_key_ws, dram)
+    split = []
+    if heads > 1:
+        split = [
+            ttnn.slice(index_q, (0, 0, 0, h * INDEX_HEAD_DIM), (1, 1, 1, (h + 1) * INDEX_HEAD_DIM), memory_config=dram)
+            for h in range(heads)
+        ]
+        ttnn.deallocate(index_q)
+        index_q = ttnn.concat(split, dim=1, memory_config=dram)
     normalized = ttnn.rms_norm(
         index_q, epsilon=eps, weight=index_q_norm, memory_config=dram, compute_kernel_config=config
     )
-    rotated = apply_partial_rope_prefill(normalized, cos, sin, 1, ROPE_DIM)
+    rotated = apply_partial_rope_prefill(normalized, cos, sin, heads, ROPE_DIM)
     rotated = ttnn.to_memory_config(rotated, dram)
     kept = ttnn.multiply(ring, position.ring_keep, memory_config=dram)
     placed = ttnn.multiply(raw_key, position.ring_hit, memory_config=dram)
@@ -601,7 +644,7 @@ def index_tail_composed(
     )
     rotated_sharded = ttnn.to_memory_config(rotated_k, row_config)
     ttnn.experimental.paged_update_cache(compressed_cache, rotated_sharded, update_idxs_tensor=position.block_index_i32)
-    for t in (index_q, raw_key, normalized, kept, placed, pooled, normalized_k, rotated_k, rotated_sharded):
+    for t in (*split, index_q, raw_key, normalized, kept, placed, pooled, normalized_k, rotated_k, rotated_sharded):
         ttnn.deallocate(t)
     return rotated
 
@@ -620,18 +663,37 @@ register(
 
 
 # ----------------------------------------------------------------------------------------------- program C: main tail
-# The main projection's tail, the packed-KV write and the sparse query: a norm and a rope core per query head and for
-# k, one staging core per lane, and the 32-head ROW_MAJOR sparse query [zeros | q_h] with zero rows for absent heads.
-# Row r of the q/k/v tiles is lane r: tile row r of ``staging``, KV rows from r * lane_rows in ``kv_cache``, position
-# P_r. CB indices: main_tail_cbs.h.
+# The main projection's tail, the packed-KV write and the sparse query: a norm and a rope core per query head and per
+# local K/V head (``main_tail_layout``), one staging core per lane, and the 32-head ROW_MAJOR sparse query
+# [zeros | q_h at its group's K columns | zeros] with zero rows for absent heads. Row r of the q/k/v tiles is lane r:
+# tile row r of ``staging``, KV rows from r * lane_rows in ``kv_cache``, position P_r. CB indices: main_tail_cbs.h.
 
 HEAD_DIM = 256
 HEAD_TILES = HEAD_DIM // fp.TILE
-LOCAL_HEADS = 6
 SPARSE_HEADS = 32
-QG_WIDTH = 2 * LOCAL_HEADS * HEAD_DIM
-KV_WIDTH = 2 * HEAD_DIM
+QG_WIDTH = 2 * LOCAL_HEADS * HEAD_DIM  # the local [q_h | gate_h] heads: 3072, 6144, 12288
+V_WIDTH = LOCAL_KV_HEADS * HEAD_DIM  # the local K (or V) width, sparse_sdpa's v_dim: 256, 256, 512
+KV_WIDTH = 2 * V_WIDTH  # the packed cache row [V_0 .. | K_0 ..]: 512, 512, 1024
 KV_TILES = KV_WIDTH // fp.TILE
+MAIN_TAIL_DEFINES = _geometry_defines(QSA_LOCAL_HEADS=LOCAL_HEADS, QSA_KV_HEADS=LOCAL_KV_HEADS)
+
+
+class MainTailLayout:
+    """main_tail's cores: query head h's norm core at (h % 6, 2 (h // 6)) and its rope core on the row below; local K/V
+    head j's pair in column 6 of row pair j; the staging cores from core row ``staging_row`` on. TP4: the heads on rows
+    0 / 1 at columns 0..5, the key at column 6, staging from row 2 (eight columns, the layout it was written with)."""
+
+    def __init__(self) -> None:
+        self.head_row_pairs = -(-LOCAL_HEADS // HEADS_PER_ROW)
+        self.q_norm = [ttnn.CoreCoord(h % HEADS_PER_ROW, 2 * (h // HEADS_PER_ROW)) for h in range(LOCAL_HEADS)]
+        self.q_rope = [ttnn.CoreCoord(c.x, c.y + 1) for c in self.q_norm]
+        self.k_norm = [ttnn.CoreCoord(HEADS_PER_ROW, 2 * j) for j in range(LOCAL_KV_HEADS)]
+        self.k_rope = [ttnn.CoreCoord(c.x, c.y + 1) for c in self.k_norm]
+        self.staging_row = 2 * max(self.head_row_pairs, LOCAL_KV_HEADS)
+        self.columns = HEADS_PER_ROW + 2  # staging lanes take eight columns (LANE_COLUMNS)
+
+
+MAIN_TAIL_LAYOUT = MainTailLayout()
 _MAIN_TAIL_CBS = (
     (0, BF16, HEAD_TILES),
     (1, BF16, 1),
@@ -698,19 +760,17 @@ def main_tail(
     v_first: int = 0,
     kv_stage: KVStage | None = None,
 ):
-    """The fused main tail on ``rows`` lanes; returns the sparse query [1, 32, rows, 512] bf16 ROW_MAJOR.
+    """The fused main tail on ``rows`` lanes; returns the sparse query [1, 32, rows, KV_WIDTH] bf16 ROW_MAJOR.
 
-    Updates ``staging`` [1, rows, 32, 512] TILE and ``kv_cache`` [1, 1, C, 512] ROW_MAJOR (lane r's block at
-    r * lane_rows + (P_r & ~31)) in place. The gate halves stay in ``qg_ws`` for the post-attention program. TP4
-    only."""
+    Updates ``staging`` [1, rows, 32, KV_WIDTH] TILE and ``kv_cache`` [1, 1, C, KV_WIDTH] ROW_MAJOR (lane r's block at
+    r * lane_rows + (P_r & ~31)) in place. The gate halves stay in ``qg_ws`` for the post-attention program."""
 
-    require_tp_admitted("qsa_main_tail")
     rows = fp.rows_of(qg_ws)
     if fp.rows_of(k_ws) != rows or fp.rows_of(v_ws) != rows:
         raise ValueError("main_tail takes qg, k and v as row tiles of the same rows")
     _window(qg_ws, qg_first, QG_WIDTH, "qg")
-    _window(k_ws, k_first, HEAD_DIM, "k")
-    _window(v_ws, v_first, HEAD_DIM, "v")
+    _window(k_ws, k_first, V_WIDTH, "k")
+    _window(v_ws, v_first, V_WIDTH, "v")
     block_start, row_hit = _position_inputs(position, rows) if kv_stage is None else (None, None)
     for label, weight in (("q_norm", q_norm), ("k_norm", k_norm)):
         _expect(weight, (1, 1, 1, HEAD_DIM), BF16, ttnn.TILE_LAYOUT, label)
@@ -726,24 +786,27 @@ def main_tail(
         or kv_cache.dtype != BF16
         or kv_cache.layout != ttnn.ROW_MAJOR_LAYOUT
     ):
-        raise ValueError(f"KV cache must be ROW_MAJOR bf16 [1, 1, C, 512], got {kv_cache.layout} {cache_shape}")
+        raise ValueError(f"KV cache must be ROW_MAJOR bf16 [1, 1, C, {KV_WIDTH}], got {kv_cache.layout} {cache_shape}")
     if kv_stage is None and rows > 1 and (lane_rows % fp.TILE or cache_shape[2] < rows * lane_rows):
         raise ValueError(
             f"{rows} lanes need lane_rows a multiple of 32 with {rows} * lane_rows <= {cache_shape[2]}, got {lane_rows}"
         )
     mesh = qg_ws.device()
     query = fp.allocate((1, SPARSE_HEADS, rows, KV_WIDTH), BF16, ttnn.ROW_MAJOR_LAYOUT, mesh)
-    q_norm_cores = [ttnn.CoreCoord(h, 0) for h in range(LOCAL_HEADS)]
-    q_rope_cores = [ttnn.CoreCoord(h, 1) for h in range(LOCAL_HEADS)]
-    k_norm_core, k_rope_core = ttnn.CoreCoord(LOCAL_HEADS, 0), ttnn.CoreCoord(LOCAL_HEADS, 1)
+    layout = MAIN_TAIL_LAYOUT
+    q_norm_cores, q_rope_cores = layout.q_norm, layout.q_rope
+    k_norm_cores, k_rope_cores = layout.k_norm, layout.k_rope
     # one staging core per lane on the core rows below the head and key cores
-    staging_cores = _lane_cores(rows, 2) if kv_stage is None else kv_stage.cores
-    staging_rows = -(-rows // LANE_COLUMNS) if kv_stage is None else max(c.y for c in staging_cores) - 1
-    _require_grid(mesh, LOCAL_HEADS + 2, 2 + staging_rows, "main_tail lanes")
-    every = [*q_norm_cores, *q_rope_cores, k_norm_core, k_rope_core, *staging_cores]
+    staging_cores = _lane_cores(rows, layout.staging_row) if kv_stage is None else kv_stage.cores
+    staging_rows = (
+        -(-rows // LANE_COLUMNS) if kv_stage is None else max(c.y for c in staging_cores) - layout.staging_row + 1
+    )
+    _require_grid(mesh, layout.columns, layout.staging_row + staging_rows, "main_tail lanes")
+    every = [*q_norm_cores, *q_rope_cores, *k_norm_cores, *k_rope_cores, *staging_cores]
     coords = noc_coords(mesh, every)
     xy = lambda c: coords[(c.x, c.y)]
-    all_set = _rect(0, 0, LOCAL_HEADS + 1, 1 + staging_rows)  # bounding rectangle; idle corners run no kernel
+    # bounding rectangle; idle corners run no kernel
+    all_set = _rect(0, 0, layout.columns - 1, layout.staging_row + staging_rows - 1)
     staging_xy = [len(staging_cores)] + [v for c in staging_cores for v in xy(c)]
     cbs = [
         fp.cb_descriptor(index, dtype, fp.TILE_BYTES[dtype], pages, all_set) for index, dtype, pages in _MAIN_TAIL_CBS
@@ -764,9 +827,10 @@ def main_tail(
     cbs += [fp.cb_descriptor(cb, ttnn.uint32, POSC_BYTES, 1, all_set) for cb in (CB_MT_POSCR, CB_MT_POSCW)]
     eps_bits = _bits(eps)
     acc = fp.accessor_args
-    norm_set, rope_set = _rect(0, 0, LOCAL_HEADS, 0), _rect(0, 1, LOCAL_HEADS, 1)
-    q_norm_set, q_rope_set = _rect(0, 0, LOCAL_HEADS - 1, 0), _rect(0, 1, LOCAL_HEADS - 1, 1)
-    k_norm_set, k_rope_set = _rect(LOCAL_HEADS, 0, LOCAL_HEADS, 0), _rect(LOCAL_HEADS, 1, LOCAL_HEADS, 1)
+    defines = MAIN_TAIL_DEFINES
+    norm_set, rope_set = _core_rows([*q_norm_cores, *k_norm_cores]), _core_rows([*q_rope_cores, *k_rope_cores])
+    q_norm_set, q_rope_set = _core_rows(q_norm_cores), _core_rows(q_rope_cores)
+    k_norm_set, k_rope_set = _core_rows(k_norm_cores), _core_rows(k_rope_cores)
     staging_set = _core_rows(staging_cores)
     kernels = [
         fp.reader_kernel(
@@ -777,48 +841,71 @@ def main_tail(
                 (c, [qg_ws.buffer_address(), q_norm.buffer_address(), qg_first + 2 * HEAD_TILES * h])
                 for h, c in enumerate(q_norm_cores)
             ],
+            defines,
         ),
         fp.reader_kernel(
             MAIN_TAIL["reader_norm"],
             k_norm_set,
             [eps_bits, *acc(k_ws), *acc(k_norm)],
-            [(k_norm_core, [k_ws.buffer_address(), k_norm.buffer_address(), k_first])],
+            [
+                (c, [k_ws.buffer_address(), k_norm.buffer_address(), k_first + HEAD_TILES * j])
+                for j, c in enumerate(k_norm_cores)
+            ],
+            defines,
         ),
         fp.compute_kernel(
-            MAIN_TAIL["compute_norm"], norm_set, [], [(c, []) for c in [*q_norm_cores, k_norm_core]], fp32_dest=True
+            MAIN_TAIL["compute_norm"],
+            norm_set,
+            [],
+            [(c, []) for c in [*q_norm_cores, *k_norm_cores]],
+            defines,
+            fp32_dest=True,
         ),
         fp.writer_kernel(
             MAIN_TAIL["writer_norm"],
             q_norm_set,
             [0, *acc(query)],
             [(c, [query.buffer_address(), rows, h, *xy(q_rope_cores[h]), 0]) for h, c in enumerate(q_norm_cores)],
+            defines,
         ),
         fp.writer_kernel(
             MAIN_TAIL["writer_norm"],
             k_norm_set,
             [1, *acc(query)],
-            [(k_norm_core, [query.buffer_address(), rows, 0, *xy(k_rope_core), *staging_xy])],
+            [
+                (c, [query.buffer_address(), rows, j, *xy(k_rope_cores[j]), *staging_xy])
+                for j, c in enumerate(k_norm_cores)
+            ],
+            defines,
         ),
         fp.reader_kernel(
             MAIN_TAIL["reader_rope"],
             rope_set,
             [*acc(cos), *acc(sin)],
-            [(c, [cos.buffer_address(), sin.buffer_address()]) for c in [*q_rope_cores, k_rope_core]],
+            [(c, [cos.buffer_address(), sin.buffer_address()]) for c in [*q_rope_cores, *k_rope_cores]],
+            defines,
         ),
         fp.compute_kernel(
-            MAIN_TAIL["compute_rope"], rope_set, [], [(c, []) for c in [*q_rope_cores, k_rope_core]], fp32_dest=False
+            MAIN_TAIL["compute_rope"],
+            rope_set,
+            [],
+            [(c, []) for c in [*q_rope_cores, *k_rope_cores]],
+            defines,
+            fp32_dest=False,
         ),
         fp.writer_kernel(
             MAIN_TAIL["writer_rope"],
             q_rope_set,
             [0, *acc(query)],
             [(c, [query.buffer_address(), rows, h, 0]) for h, c in enumerate(q_rope_cores)],
+            defines,
         ),
         fp.writer_kernel(
             MAIN_TAIL["writer_rope"],
             k_rope_set,
             [1, *acc(query)],
-            [(k_rope_core, [query.buffer_address(), rows, 0, *staging_xy])],
+            [(c, [query.buffer_address(), rows, j, *staging_xy]) for j, c in enumerate(k_rope_cores)],
+            defines,
         ),
     ]
 
@@ -844,9 +931,15 @@ def main_tail(
                     )
                     for u, core in enumerate(staging_cores)
                 ],
+                defines,
             ),
             fp.compute_kernel(
-                MAIN_TAIL["compute_staging"], staging_set, [], [(core, [1]) for core in staging_cores], fp32_dest=True
+                MAIN_TAIL["compute_staging"],
+                staging_set,
+                [],
+                [(core, [1]) for core in staging_cores],
+                defines,
+                fp32_dest=True,
             ),
             fp.writer_kernel(
                 MAIN_TAIL["writer_staging"],
@@ -868,6 +961,7 @@ def main_tail(
                     )
                     for u, core in enumerate(staging_cores)
                 ],
+                defines,
             ),
         ]
 
@@ -887,12 +981,14 @@ _ZERO_HALVES: dict[int, object] = {}
 
 
 def _zero_value_half(mesh):
+    """One local K/V group's zero head-dim block [1, GROUP_HEADS, 1, 256] (the module's ``zero_value_half``)."""
+
     key = id(mesh)
     if key not in _ZERO_HALVES:
         import torch
 
         _ZERO_HALVES[key] = ttnn.from_torch(
-            torch.zeros(1, LOCAL_HEADS, 1, HEAD_DIM, dtype=torch.bfloat16),
+            torch.zeros(1, GROUP_HEADS, 1, HEAD_DIM, dtype=torch.bfloat16),
             dtype=BF16,
             layout=ttnn.TILE_LAYOUT,
             device=mesh,
@@ -901,15 +997,62 @@ def _zero_value_half(mesh):
     return _ZERO_HALVES[key]
 
 
+def _split_heads_composed(flat, heads: int, width: int, rows: int):
+    """ttnn/qsa.py ``_split_heads``: [1, 1, rows, heads * width] -> [1, heads, rows, width] (whole-tile slices and their
+    concat on dim 1); one head: ``flat`` itself. Returns (result, temporaries)."""
+
+    if heads == 1:
+        return flat, []
+    dram = ttnn.DRAM_MEMORY_CONFIG
+    parts = [ttnn.slice(flat, (0, 0, 0, h * width), (1, 1, rows, (h + 1) * width), memory_config=dram) for h in range(heads)]
+    return ttnn.concat(parts, dim=1, memory_config=dram), parts
+
+
+def _merge_heads_composed(stacked, heads: int, width: int, rows: int):
+    """ttnn/qsa.py ``_merge_heads``, the inverse of ``_split_heads_composed``. Returns (result, temporaries)."""
+
+    if heads == 1:
+        return stacked, []
+    dram = ttnn.DRAM_MEMORY_CONFIG
+    parts = [ttnn.slice(stacked, (0, h, 0, 0), (1, h + 1, rows, width), memory_config=dram) for h in range(heads)]
+    return ttnn.concat(parts, dim=3, memory_config=dram), parts
+
+
+def _sparse_query_composed(q_rotated, zero_half, rows: int):
+    """ttnn/qsa.py ``_sparse_query``: head h of group g -> [zeros | Q at the K_g columns | zeros], untilized, the heads
+    past the local ones zero. Returns (sparse query [1, 32, rows, KV_WIDTH] ROW_MAJOR, temporaries)."""
+
+    dram = ttnn.DRAM_MEMORY_CONFIG
+    temporaries = []
+    if LOCAL_KV_HEADS == 1:
+        tiled = ttnn.concat([zero_half, q_rotated], dim=3, memory_config=dram)
+    else:
+        groups = []
+        for group in range(LOCAL_KV_HEADS):
+            group_query = ttnn.slice(
+                q_rotated,
+                (0, group * GROUP_HEADS, 0, 0),
+                (1, (group + 1) * GROUP_HEADS, rows, HEAD_DIM),
+                memory_config=dram,
+            )
+            pieces = [zero_half] * (LOCAL_KV_HEADS + group) + [group_query] + [zero_half] * (LOCAL_KV_HEADS - 1 - group)
+            groups.append(ttnn.concat(pieces, dim=3, memory_config=dram))
+            temporaries.append(group_query)
+        tiled = ttnn.concat(groups, dim=1, memory_config=dram)
+        temporaries += groups
+    row_major = ttnn.to_layout(tiled, ttnn.ROW_MAJOR_LAYOUT, memory_config=dram)
+    sparse = ttnn.pad(row_major, [(0, 0), (0, SPARSE_HEADS - LOCAL_HEADS), (0, 0), (0, 0)], 0.0, memory_config=dram)
+    return sparse, [*temporaries, tiled, row_major]
+
+
 def main_tail_composed(
     qg_ws, k_ws, v_ws, position, q_norm, k_norm, cos, sin, staging, kv_cache, *, lane_rows: int = 0, eps: float = EPS
 ):
-    """The unfused op chain for one lane; returns (sparse query [1, 32, 1, 512] ROW_MAJOR, gate [1, 6, 1, 256] TILE).
+    """The unfused op chain for one lane (ttnn/qsa.py ``_main_projection``'s tail, ``_write_packed_kv_generic`` and
+    ``_sparse_query``); returns (sparse query [1, 32, 1, KV_WIDTH] ROW_MAJOR, gate [1, LOCAL_HEADS, 1, 256] TILE).
 
     ``position`` carries ``kv_row_hit`` / ``kv_row_keep`` [1, 1, 32, 1] bf16 TILE, ``kv_block_start`` and
     ``slot_zero`` uint32 ROW_MAJOR [1, 1, 1, 1]."""
-
-    import torch
 
     from models.demos.blackhole.qwen36.tt.attention.rope_tp import apply_partial_rope_prefill
 
@@ -931,9 +1074,11 @@ def main_tail_composed(
     q = ttnn.slice(qg_heads, (0, 0, 0, 0), (1, LOCAL_HEADS, 1, HEAD_DIM), memory_config=dram)
     gate = ttnn.slice(qg_heads, (0, 0, 0, HEAD_DIM), (1, LOCAL_HEADS, 1, 2 * HEAD_DIM), memory_config=dram)
     q_normed = ttnn.rms_norm(q, epsilon=eps, weight=q_norm, memory_config=dram, compute_kernel_config=config)
-    k_normed = ttnn.rms_norm(k, epsilon=eps, weight=k_norm, memory_config=dram, compute_kernel_config=config)
+    k_heads, k_split = _split_heads_composed(k, LOCAL_KV_HEADS, HEAD_DIM, 1)
+    k_normed = ttnn.rms_norm(k_heads, epsilon=eps, weight=k_norm, memory_config=dram, compute_kernel_config=config)
+    k_rotated_heads = apply_partial_rope_prefill(k_normed, cos, sin, LOCAL_KV_HEADS, ROPE_DIM)
+    k_rotated, k_merge = _merge_heads_composed(k_rotated_heads, LOCAL_KV_HEADS, HEAD_DIM, 1)
     q_rotated = apply_partial_rope_prefill(q_normed, cos, sin, LOCAL_HEADS, ROPE_DIM)
-    k_rotated = apply_partial_rope_prefill(k_normed, cos, sin, 1, ROPE_DIM)
     packed_tiled = ttnn.concat([v, k_rotated], dim=3, memory_config=dram)
     kept = ttnn.multiply(staging, position.kv_row_keep, memory_config=dram)
     placed = ttnn.multiply(packed_tiled, position.kv_row_hit, memory_config=dram)
@@ -942,32 +1087,19 @@ def main_tail_composed(
     ttnn.experimental.deepseek_prefill.update_padded_kv_cache(
         kv_cache, stage_row_major, position.slot_zero, position.kv_block_start, 0, 1, 0
     )
-    zero_half = _zero_value_half(
-        mesh
-    )  # the module's persistent zero V half (a host upload inside a trace capture is refused)
-    sparse_query_tiled = ttnn.concat([zero_half, q_rotated], dim=3, memory_config=dram)
-    sparse_query_row_major = ttnn.to_layout(sparse_query_tiled, ttnn.ROW_MAJOR_LAYOUT, memory_config=dram)
-    sparse_query = ttnn.pad(
-        sparse_query_row_major, [(0, 0), (0, SPARSE_HEADS - LOCAL_HEADS), (0, 0), (0, 0)], 0.0, memory_config=dram
-    )
-    for t in (
-        qg,
-        k,
-        v,
-        qg_heads,
-        q,
-        q_normed,
-        k_normed,
-        q_rotated,
-        k_rotated,
-        packed_tiled,
-        kept,
-        placed,
-        stage_row_major,
-        sparse_query_tiled,
-        sparse_query_row_major,
-    ):
-        ttnn.deallocate(t)
+    # the module's persistent zero V half (a host upload inside a trace capture is refused)
+    sparse_query, sparse_temporaries = _sparse_query_composed(q_rotated, _zero_value_half(mesh), 1)
+    temporaries = [qg, k, v, qg_heads, q, q_normed, *k_split, k_normed, *k_merge, q_rotated, packed_tiled, kept, placed]
+    temporaries += [stage_row_major, *sparse_temporaries]
+    if LOCAL_KV_HEADS > 1:
+        temporaries += [k_heads, k_rotated_heads, k_rotated]
+    else:
+        temporaries.append(k_rotated)
+    seen = set()
+    for t in temporaries:
+        if id(t) not in seen and t.is_allocated():
+            seen.add(id(t))
+            ttnn.deallocate(t)
     return sparse_query, gate
 
 
@@ -985,10 +1117,12 @@ register(
 
 
 # ---------------------------------------------------------------- programs D, E, B2: post-attention, widen, selection
-# D: one core per head, the gate read straight from the qg L1 shard. E: 16 cores of 5 tiles. B2: 8 cores of 256
-# columns, integer work on the data-movement RISC.
+# D: one core per head (head h at (h % 6, h // 6)), the gate read straight from the qg L1 shard. E: 16 cores of 5
+# tiles. B2: 8 cores of 256 columns, integer work on the data-movement RISC.
 
-OUT_WIDTH = LOCAL_HEADS * HEAD_DIM  # 1536
+OUT_WIDTH = LOCAL_HEADS * HEAD_DIM  # 1536, 3072, 6144
+# head h of local group g reads the V_g columns of sparse_sdpa's output (TP1: two groups of twelve)
+POST_ATTENTION_DEFINES = [("QSA_GROUP_HEADS", str(GROUP_HEADS))] if LOCAL_KV_HEADS > 1 else []
 PARTIAL_WIDTH = 2560
 PARTIAL_TILES = PARTIAL_WIDTH // fp.TILE  # 80
 WIDEN_CORES = 16
@@ -998,26 +1132,28 @@ SELECTION_ROW_GROUPS = 8  # the lanes' rows spread over up to 8 core rows (row r
 
 
 def post_attention(attention, qg_ws, *, memory_config=None, qg_first: int = 0):
-    """sigmoid(gate) x attention for the 6 local heads -> the head-major [1, 1, rows, 1536] bf16 TILE row.
+    """sigmoid(gate) x attention for the LOCAL_HEADS local heads -> the head-major [1, 1, rows, OUT_WIDTH] bf16 TILE row.
 
-    ``attention`` is sparse_sdpa's ROW_MAJOR [1, 32, rows, 256]; the gates are the second 256 columns of each head's
-    512 in ``qg_ws``. TP4 only."""
+    ``attention`` is sparse_sdpa's ROW_MAJOR [1, 32, rows, V_WIDTH] (head h of group g: the V_g columns); the gates are
+    the second 256 columns of each head's 512 in ``qg_ws``."""
 
-    require_tp_admitted("qsa_post_attention")
     rows = fp.rows_of(qg_ws)
     _window(qg_ws, qg_first, QG_WIDTH, "qg")
     if (
-        tuple(attention.shape) != (1, SPARSE_HEADS, rows, HEAD_DIM)
+        tuple(attention.shape) != (1, SPARSE_HEADS, rows, V_WIDTH)
         or attention.dtype != BF16
         or attention.layout != ttnn.ROW_MAJOR_LAYOUT
     ):
         raise ValueError(
-            f"attention must be ROW_MAJOR bf16 [1, 32, {rows}, 256], got {attention.layout} {attention.dtype} {tuple(attention.shape)}"
+            f"attention must be ROW_MAJOR bf16 [1, 32, {rows}, {V_WIDTH}], got {attention.layout} {attention.dtype} "
+            f"{tuple(attention.shape)}"
         )
     mesh = qg_ws.device()
     out = fp.allocate((1, 1, rows, OUT_WIDTH), BF16, ttnn.TILE_LAYOUT, mesh, memory_config or ttnn.DRAM_MEMORY_CONFIG)
-    cores = _rect(0, 0, LOCAL_HEADS - 1, 0)
-    head_cores = [ttnn.CoreCoord(h, 0) for h in range(LOCAL_HEADS)]
+    head_rows = -(-LOCAL_HEADS // HEADS_PER_ROW)
+    _require_grid(mesh, HEADS_PER_ROW, head_rows, "post_attention heads")
+    cores = _rect(0, 0, HEADS_PER_ROW - 1, head_rows - 1)
+    head_cores = [ttnn.CoreCoord(h % HEADS_PER_ROW, h // HEADS_PER_ROW) for h in range(LOCAL_HEADS)]
     cbs = [fp.cb_descriptor(cb, BF16, TILE_BF16, HEAD_TILES, cores) for cb in (0, 1, 2, 16)] + [
         fp.cb_descriptor(3, BF16, TILE_BF16, 1, cores)
     ]
@@ -1029,6 +1165,7 @@ def post_attention(attention, qg_ws, *, memory_config=None, qg_first: int = 0):
             (c, [attention.buffer_address(), qg_ws.buffer_address(), rows, h, qg_first])
             for h, c in enumerate(head_cores)
         ],
+        POST_ATTENTION_DEFINES,
     )
     compute = fp.compute_kernel(POST_ATTENTION_COMPUTE, cores, [], [(c, []) for c in head_cores], fp32_dest=True)
     writer = _writer(
@@ -1038,7 +1175,8 @@ def post_attention(attention, qg_ws, *, memory_config=None, qg_first: int = 0):
 
 
 def post_attention_composed(attention, qg_ws, *, memory_config=None):
-    """The unfused op chain for one row (ttnn/qsa.py ``_sparse_value_attention`` after sparse_sdpa)."""
+    """The unfused op chain for one row (ttnn/qsa.py ``_sparse_value_attention`` after sparse_sdpa: the gate's head
+    slice, ``_local_attention_heads``, tilize, sigmoid, multiply, head-major flatten)."""
 
     if fp.rows_of(qg_ws) != 1:
         raise ValueError("the composed post-attention is the one-row chain")
@@ -1046,13 +1184,26 @@ def post_attention_composed(attention, qg_ws, *, memory_config=None):
     qg = ttnn.to_memory_config(qg_ws, dram)
     qg_heads = ttnn.reshape(qg, (1, LOCAL_HEADS, 1, 2 * HEAD_DIM))
     gate = ttnn.slice(qg_heads, (0, 0, 0, HEAD_DIM), (1, LOCAL_HEADS, 1, 2 * HEAD_DIM), memory_config=dram)
-    local = ttnn.slice(attention, (0, 0, 0, 0), (1, LOCAL_HEADS, 1, HEAD_DIM), memory_config=dram)
+    groups = []
+    if LOCAL_KV_HEADS == 1:
+        local = ttnn.slice(attention, (0, 0, 0, 0), (1, LOCAL_HEADS, 1, HEAD_DIM), memory_config=dram)
+    else:
+        groups = [
+            ttnn.slice(
+                attention,
+                (0, g * GROUP_HEADS, 0, g * HEAD_DIM),
+                (1, (g + 1) * GROUP_HEADS, 1, (g + 1) * HEAD_DIM),
+                memory_config=dram,
+            )
+            for g in range(LOCAL_KV_HEADS)
+        ]
+        local = ttnn.concat(groups, dim=1, memory_config=dram)
     local_tiled = ttnn.to_layout(local, ttnn.TILE_LAYOUT, memory_config=dram)
     activated_gate = ttnn.sigmoid(gate, memory_config=dram)
     gated = ttnn.mul(local_tiled, activated_gate, memory_config=dram)
     flat = ttnn.reshape(gated, (1, 1, 1, OUT_WIDTH))
     out = ttnn.to_memory_config(flat, memory_config or dram)
-    for t in (qg, qg_heads, gate, local, local_tiled, activated_gate, gated):
+    for t in (qg, qg_heads, gate, *groups, local, local_tiled, activated_gate, gated):
         ttnn.deallocate(t)
     if flat.buffer_address() != out.buffer_address():
         ttnn.deallocate(flat)
@@ -1245,21 +1396,29 @@ def lane_score_rows_of(local_scores, lanes_of_rows, lanes: int, cache_rows: int,
 
 
 # ------------------------------------------------------------------------------------------- program B1: score merge
-# After the all-gather of the local score rows: moreh_sum's 16-bit-dest add_tiles accumulation in device order, then
-# binary_ng's SFPU add of the mask (NearestEven). Elementwise, so the ROW_MAJOR chunks are processed as tiles.
+# After the all-gather of the local score rows: the TP sum the composed chain runs, then binary_ng's SFPU add of the
+# mask (NearestEven). TP4: the all_reduce composite's moreh_sum (16-bit-dest add_tiles accumulation in device order);
+# TP2: _sum_pair_by_gather's binary add of the two halves (SCORE_MERGE_PAIR_ADD). TP1 has nothing to merge (no form).
+# Elementwise, so the ROW_MAJOR chunks are processed as tiles.
 
 SCORE_CHUNK = 1024
-DEVICES = 4
+# TP2 also splits each chunk's rows over cores (SCORE_MERGE_ROW_SPLIT: a 32-row tile's 8 chunks take 8 cores with 32
+# serial rows each otherwise) and double-buffers the CBs; TP4: the kernels' defaults, one core per chunk, all rows.
+SCORE_MERGE_DEFINES = (
+    [("SCORE_MERGE_DEVICES", str(DEVICES)), ("SCORE_MERGE_PAIR_ADD", "1"), ("SCORE_MERGE_ROW_SPLIT", "1")]
+    if DEVICES == 2
+    else []
+)
+SCORE_MERGE_ROW_SPLIT = DEVICES == 2
 
 
 def score_merge(gathered, mask):
     """Gathered score pages + mask -> the masked block scores ``[1, 1, rows, W]`` bf16 ROW_MAJOR for the top-k.
 
-    ``gathered`` is ``[1, 1, 4 * rows * chunks, 1024]`` bf16 ROW_MAJOR with device d's row r, chunk c at page
-    ``(d * rows + r) * chunks + c``; ``mask`` is ``[1, 1, >= rows, W]``, rows 0 .. rows-1 read. TP4 only (four
-    devices' pages)."""
+    ``gathered`` is ``[1, 1, DEVICES * rows * chunks, 1024]`` bf16 ROW_MAJOR with device d's row r, chunk c at page
+    ``(d * rows + r) * chunks + c``; ``mask`` is ``[1, 1, >= rows, W]``, rows 0 .. rows-1 read. TP4 and TP2."""
 
-    require_tp_admitted("qsa_score_merge")
+    require_geometry("qsa_score_merge", DEVICES in (2, 4), "one device has no score pages to merge")
     shape, mshape = tuple(gathered.shape), tuple(mask.shape)
     if (
         len(mshape) != 4
@@ -1283,32 +1442,54 @@ def score_merge(gathered, mask):
             f"gathered score pages must be ROW_MAJOR bf16 [1, 1, {DEVICES} * rows * {chunks}, {SCORE_CHUNK}], got {gathered.layout} {shape}"
         )
     rows = shape[2] // (DEVICES * chunks)
-    if not 1 <= rows <= ttnn.TILE_SIZE or mshape[2] < rows:
+    max_rows = ttnn.TILE_SIZE if not SCORE_MERGE_ROW_SPLIT else 4 * ttnn.TILE_SIZE  # TP2: up to a 128-row chunk
+    if not 1 <= rows <= max_rows or mshape[2] < rows:
         raise ValueError(
-            f"score merge takes 1..{ttnn.TILE_SIZE} rows with a mask of at least as many rows, got {rows} rows, mask {mshape}"
+            f"score merge takes 1..{max_rows} rows with a mask of at least as many rows, got {rows} rows, mask {mshape}"
         )
     mesh = gathered.device()
     out = fp.allocate((1, 1, rows, width), BF16, ttnn.ROW_MAJOR_LAYOUT, mesh)
-    work = score_merge_work(width, mesh.compute_with_storage_grid_size())
+    grid = mesh.compute_with_storage_grid_size()
+    if SCORE_MERGE_ROW_SPLIT:
+        # (core, first chunk, chunks, first row, rows) per core, in fp.split_work's linear core order
+        items = score_merge_row_items(chunks, rows, grid)
+        work = [fp.CoreWork(ttnn.CoreCoord(i // grid.y, i % grid.y), c, n) for i, (c, n, _, _) in enumerate(items)]
+        row_span = [(r, k) for _, _, r, k in items]
+        depth = 2
+    else:
+        work = score_merge_work(width, grid)
+        row_span = [(0, rows)] * len(work)
+        depth = 1
     cores = fp.core_rectangle(work, mesh)
     cbs = [
-        fp.cb_descriptor(cb, BF16, TILE_BF16, pages, cores)
+        fp.cb_descriptor(cb, BF16, TILE_BF16, pages * depth, cores)
         for cb, pages in ((0, DEVICES), (1, 1), (2, 1), (3, 1), (16, 1))
     ]
+    split_args = (lambda i: list(row_span[i])) if SCORE_MERGE_ROW_SPLIT else (lambda i: [])
     reader = fp.reader_kernel(
         SCORE_MERGE["reader"],
         cores,
         [*fp.accessor_args(gathered), *fp.accessor_args(mask)],
-        [(w.core, [gathered.buffer_address(), mask.buffer_address(), rows, w.start, w.count, chunks]) for w in work],
+        [
+            (w.core, [gathered.buffer_address(), mask.buffer_address(), rows, w.start, w.count, chunks, *split_args(i)])
+            for i, w in enumerate(work)
+        ],
+        SCORE_MERGE_DEFINES,
     )
     compute = fp.compute_kernel(
-        SCORE_MERGE["compute"], cores, [], [(w.core, [rows, w.count]) for w in work], fp32_dest=False
+        SCORE_MERGE["compute"],
+        cores,
+        [],
+        [(w.core, [row_span[i][1], w.count]) for i, w in enumerate(work)],
+        SCORE_MERGE_DEFINES,
+        fp32_dest=False,
     )
     writer = fp.writer_kernel(
         SCORE_MERGE["writer"],
         cores,
         fp.accessor_args(out),
-        [(w.core, [out.buffer_address(), rows, w.start, w.count]) for w in work],
+        [(w.core, [out.buffer_address(), rows, w.start, w.count, *split_args(i)]) for i, w in enumerate(work)],
+        SCORE_MERGE_DEFINES,
     )
     return fp.run_program([gathered, mask, out], fp.program_descriptor([reader, compute, writer], cbs=cbs))
 
@@ -1324,6 +1505,25 @@ def score_merge_work(width: int, grid) -> list[fp.CoreWork]:
     return fp.split_work(chunks, _Grid(grid))
 
 
+def score_merge_row_items(chunks: int, rows: int, grid) -> list[tuple[int, int, int, int]]:
+    """The TP2 merge's work, (first chunk, chunks, first row, rows) per core: with fewer chunks than cores, each chunk's
+    rows split evenly over ``cores // chunks`` cores; otherwise ``fp.split_work``'s chunk split with every row."""
+
+    cores = grid.x * grid.y
+    if chunks >= cores:
+        return [(w.start, w.count, 0, rows) for w in fp.split_work(chunks, _Grid(grid))]
+    groups = max(1, min(rows, cores // chunks))
+    base, extra = divmod(rows, groups)
+    items = []
+    for chunk in range(chunks):
+        first = 0
+        for group in range(groups):
+            count = base + (1 if group < extra else 0)
+            items.append((chunk, 1, first, count))
+            first += count
+    return items
+
+
 class _Grid:
     """A ``compute_with_storage_grid_size()`` result as the mesh argument ``fp.split_work`` reads it from."""
 
@@ -1335,12 +1535,25 @@ class _Grid:
 
 
 def score_merge_composed(gathered, mask):
-    """The all_reduce composite's local reduce and the masked add for one row; ``gathered`` in the merge's page form."""
+    """The composed TP sum and the masked add for one row; ``gathered`` in the merge's page form. TP4: the all_reduce
+    composite's local reduce (moreh_sum over the devices); TP2: ttnn/qsa.py ``_sum_pair_by_gather``'s halves and add."""
 
     width = int(mask.shape[3])
     if tuple(gathered.shape) != (1, 1, DEVICES * (width // SCORE_CHUNK), SCORE_CHUNK):
         raise ValueError("the composed score merge is the one-row chain on the gathered pages")
     dram = ttnn.DRAM_MEMORY_CONFIG
+    if DEVICES == 2:
+        pages = width // SCORE_CHUNK
+        halves = [
+            ttnn.slice(gathered, (0, 0, d * pages, 0), (1, 1, (d + 1) * pages, SCORE_CHUNK), memory_config=dram)
+            for d in range(DEVICES)
+        ]
+        total_paged = ttnn.add(halves[0], halves[1], memory_config=dram, fast_and_approximate_mode=False)
+        row = ttnn.reshape(total_paged, (1, 1, 1, width))
+        out = ttnn.add(row, mask, memory_config=dram, fast_and_approximate_mode=False)
+        for t in (*halves, total_paged):
+            ttnn.deallocate(t)
+        return out
     stacked = ttnn.reshape(gathered, (DEVICES, 1, 1, width))  # the pages are device-major, so this is the row order
     tiled = ttnn.to_layout(stacked, ttnn.TILE_LAYOUT, memory_config=dram)
     summed = ttnn.moreh_sum(tiled, dim=0, keepdim=True, memory_config=dram)

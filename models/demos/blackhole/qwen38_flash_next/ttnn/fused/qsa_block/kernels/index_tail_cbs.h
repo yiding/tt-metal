@@ -21,6 +21,15 @@ constexpr uint32_t cb_raw = 31, cb_pos_r = 32, cb_pos_w = 33, cb_poscr = 34,
                    cb_poscw = 35;  // cb_posc*: the read_positions scratch
 constexpr uint32_t query_semaphore_id = 0, key_semaphore_id = 1, ready_semaphore_id = 2;
 constexpr uint32_t head_tiles = 4, rope_tiles = 2;
+// The first page of the pair's query head in the [1, H, rows, 128] output: pair u takes local index head u (do_query =
+// u + 1). One head (TP4, no INDEX_TAIL_QUERY_HEADS define): page 0.
+inline uint32_t query_out_page(uint32_t do_query) {
+#ifdef INDEX_TAIL_QUERY_HEADS
+    return (do_query - 1) * head_tiles;
+#else
+    return 0;
+#endif
+}
 using tile_rows::chunk_offset;
 using tile_rows::copy_tile_row;
 using tile_rows::half_row_bytes;

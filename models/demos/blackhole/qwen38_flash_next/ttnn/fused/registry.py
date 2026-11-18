@@ -73,6 +73,25 @@ TP_ADMITTED["gdn_step"] = frozenset({1, 2, 4})
 TP_ADMITTED["gdn_rows_wrap"] = frozenset({1, 2, 4})
 TP_ADMITTED["gdn_rows_scan"] = frozenset({1, 2, 4})
 
+# ---- U3 (QSA): the qsa_block / qsa_rows programs at the TP2 / TP1 geometry (fused/qsa_block: 12 / 24 local heads,
+# 1 / 2 local K/V heads, 2 / 4 index heads). Proof: tests/test_qsa_block_device.py (each program bitwise against its
+# composed chain at that TP, simulator and hardware) and tests/test_qsa_fused_tp.py (the module's fused decode, 32/128-row
+# chunks and slabs bitwise against the composed module on the real checkpoint, hardware). Not admitted: the widened
+# fp32 partial and the score merge at TP1 (no collective to feed, nothing to merge), qsa_rows_post_attention (the MTP
+# verify body's, TP4 only). qsa_rows at TP1/TP2 serves its chunk programs (the 32-row score merge at TP2 only, the
+# selection rows at both); its verify program (main_tail_rows) refuses at TP != 4.
+TP_ADMITTED.update(
+    {
+        "qsa_index_tail": frozenset({1, 2, 4}),
+        "qsa_main_tail": frozenset({1, 2, 4}),
+        "qsa_post_attention": frozenset({1, 2, 4}),
+        "qsa_widen_partial": frozenset({2, 4}),
+        "qsa_selection_row": frozenset({1, 2, 4}),
+        "qsa_score_merge": frozenset({2, 4}),
+        "qsa_rows": frozenset({1, 2, 4}),
+    }
+)
+
 
 def tp_admitted(name: str) -> frozenset[int]:
     """The TP widths ``name`` serves at (TP4 only unless ``TP_ADMITTED`` names more)."""

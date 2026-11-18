@@ -6,8 +6,8 @@
 // as the SFPU one-hot select does).
 // Compile-time args: 0 eps bits, then TensorAccessorArgs: index_q, raw_key, kv_block_start, gamma_q, gamma_k, ring,
 // kv_row_hit. Runtime args: 0 index_q, 1 raw_key, 2 kv_block_start, 3 gamma_q, 4 gamma_k, 5 ring, 6 kv_row_hit
-// addresses, 7 rows, 8 first tile of the index query in index_q, 9 first tile of the raw key in raw_key, 10 lane_first,
-// 11 lane_count, 12 do_query.
+// addresses, 7 rows, 8 first tile of the pair's index query head in index_q, 9 first tile of the raw key in raw_key,
+// 10 lane_first, 11 lane_count, 12 do_query (the pair's query head + 1, or 0).
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"

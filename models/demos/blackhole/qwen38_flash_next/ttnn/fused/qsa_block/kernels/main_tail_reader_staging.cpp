@@ -1,9 +1,10 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
 // SPDX-License-Identifier: Apache-2.0
 //
-// main_tail, staging core reader: the ones tile, the positions, the value tiles into pack tiles 0..7 (the key's
-// rotated tiles 8, 9 and normalized tiles 10..15 arrive from the key cores); per lane the KV staging tiles with row
-// (P % 32) replaced by the lane's packed row [v | k] (-0 -> +0, as the SFPU one-hot select does).
+// main_tail, staging core reader: the ones tile, the positions, the value tiles into pack tiles 0..8n-1 (n local K/V
+// heads; key k's rotated tiles key_pack_tile(k), + 1 and normalized tiles + 2 .. + 7 arrive from its key cores: 8..15
+// at n = 1); per lane the KV staging tiles with row (P % 32) replaced by the lane's packed row [v | k] (-0 -> +0, as
+// the SFPU one-hot select does).
 // Compile-time args: TensorAccessorArgs staging, v, kv_block_start, kv_row_hit.  Runtime args: 0 staging, 1 v, 2
 // kv_block_start, 3 kv_row_hit, 4 rows, 5 first tile of the value in v, 6 lane_first, 7 lane_count.
 
@@ -50,7 +51,7 @@ void kernel_main() {
     const uint32_t pack_l1 = CircularBuffer(cb_pack).get_write_ptr();
     tile_rows::read_positions(positions, block_start, row_hit, rows, CircularBuffer(cb_poscr).get_write_ptr());
     {
-        for (uint32_t c = 0; c < head_tiles; ++c) {
+        for (uint32_t c = 0; c < kv_heads * head_tiles; ++c) {
             noc.async_read(
                 value,
                 CoreLocalMem<uint32_t>(pack_l1),
@@ -62,8 +63,8 @@ void kernel_main() {
         invalidate_l1_cache();
     }
     {
-        key_rotated_handoff.wait_min(1);
-        key_normalized_handoff.wait_min(1);
+        key_rotated_handoff.wait_min(kv_heads);  // one increment per key core pair
+        key_normalized_handoff.wait_min(kv_heads);
         invalidate_l1_cache();
     }
 

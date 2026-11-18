@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
 // SPDX-License-Identifier: Apache-2.0
 //
-// index_tail, rope core writer: the rotated query tiles 0, 1 into the index query (first pair only); per lane row 0 of
-// the rotated key tiles into the lane's compressed cache row (P // 4), columns 0..63.
+// index_tail, rope core writer: the rotated query tiles 0, 1 into the pair's index query head (query pairs only); per
+// lane row 0 of the rotated key tiles into the lane's compressed cache row (P // 4), columns 0..63.
 // Compile-time args: TensorAccessorArgs index_query, cache, kv_block_start, kv_row_hit.
 // Runtime args: 0 index_query, 1 cache, 2 kv_block_start, 3 kv_row_hit addresses, 4 rows, 5 lane tile rows,
 // 6 lane_first, 7 lane_count, 8 do_query.
@@ -51,7 +51,7 @@ void kernel_main() {
                 out,
                 out.get_aligned_page_size(),
                 {.offset_bytes = t * tile_bytes},
-                {.page_id = t});
+                {.page_id = query_out_page(do_query) + t});
         }
         noc.async_write_barrier();
         CircularBuffer(cb_out_q).pop_front(rope_tiles);

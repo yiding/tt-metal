@@ -125,6 +125,11 @@ def main_tail_rows(
     ``qg_ws`` / ``k_ws`` / ``v_ws`` are 32-row TILE row tiles (rows past R stale), ``position`` / ``rows`` device
     scalars P / R, the RoPE tables [1, 1, 32, 64] hold row j at P + j; ``kv_cache`` is updated in place."""
 
+    qsa_block.require_geometry(
+        "main_tail_rows",
+        qsa_block.TP_SIZE == 4,
+        "the verify rows' KV stage is TP4's: one 512-wide K/V row on core (0, 2), below TP4's head rows",
+    )
     for tensor, width, label in (
         (qg_ws, 2 * LOCAL_HEADS * HEAD_DIM, "qg"),
         (k_ws, HEAD_DIM, "k"),

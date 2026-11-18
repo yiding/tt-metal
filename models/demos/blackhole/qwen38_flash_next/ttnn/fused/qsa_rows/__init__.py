@@ -20,18 +20,22 @@ PAGE = qsa_block.SCORE_CHUNK  # the all-gather page: 1024 bf16 block scores
 DEVICES = qsa_block.DEVICES
 
 
+# the rows one merge takes: the 32-row tile; TP2's row-split merge also a 128-row chunk
+MAX_SCORE_ROWS = 4 * ttnn.TILE_SIZE if qsa_block.SCORE_MERGE_ROW_SPLIT else ttnn.TILE_SIZE
+
+
 def _score_rows_shape(score_rows, mask):
     shape, mshape = tuple(score_rows.shape), tuple(mask.shape)
     if (
         len(shape) != 4
         or shape[:2] != (1, 1)
-        or not 1 <= shape[2] <= ttnn.TILE_SIZE
+        or not 1 <= shape[2] <= MAX_SCORE_ROWS
         or shape[3] % PAGE
         or score_rows.dtype != ttnn.bfloat16
         or score_rows.layout != ttnn.ROW_MAJOR_LAYOUT
     ):
         raise ValueError(
-            f"score rows must be ROW_MAJOR bf16 [1, 1, 1..32, k * {PAGE}], got {score_rows.layout} {shape}"
+            f"score rows must be ROW_MAJOR bf16 [1, 1, 1..{MAX_SCORE_ROWS}, k * {PAGE}], got {score_rows.layout} {shape}"
         )
     if mshape != shape or mask.dtype != ttnn.bfloat16 or mask.layout != ttnn.ROW_MAJOR_LAYOUT:
         raise ValueError(
@@ -43,10 +47,11 @@ def _score_rows_shape(score_rows, mask):
 def score_blocks_rows(score_rows, mask, *, cluster_axis: int):
     """Program 1: the local block scores ``[1, 1, rows, blocks]`` bf16 ROW_MAJOR summed over the devices, then masked.
 
-    The rows are all-gathered as 1024-column pages and merged by ``qsa_block.score_merge``; ``mask`` has the same
-    shape and masks the rows past R as the chain does."""
+    The rows are all-gathered as 1024-column pages and merged by ``qsa_block.score_merge`` (TP4: the all_reduce
+    composite's moreh_sum order; TP2: the gathered halves' add of ``_sum_pair_by_gather``); ``mask`` has the same shape
+    and masks the rows past R as the chain does. TP1 has no form (one device: nothing to gather or merge)."""
 
-    qsa_block.require_tp_admitted(NAME)
+    qsa_block.require_geometry(NAME, DEVICES in (2, 4), "one device has no score pages to merge")
     rows, blocks = _score_rows_shape(score_rows, mask)
     pages = blocks // PAGE
     # row r's chunk c at page r * pages + c; the gather stacks the devices' page runs, device-major
@@ -63,12 +68,18 @@ def score_blocks_rows(score_rows, mask, *, cluster_axis: int):
 
 
 def score_blocks_rows_composed(score_rows, mask, *, cluster_axis: int, topology=None):
-    """The unfused op chain: ``ttnn.all_reduce`` over the devices, then the mask add."""
+    """The unfused op chain: the TP sum over the devices (ttnn/qsa.py ``_sum_over_tp``: TP4 ``ttnn.all_reduce``, TP2
+    the all-gather and add of ``_sum_pair_by_gather``), then the mask add."""
 
     _score_rows_shape(score_rows, mask)
     dram = ttnn.DRAM_MEMORY_CONFIG
-    kwargs = {} if topology is None else {"topology": topology}
-    scores = ttnn.all_reduce(score_rows, cluster_axis=cluster_axis, memory_config=dram, **kwargs)
+    if DEVICES == 2:
+        from ...qsa import _sum_pair_by_gather
+
+        scores = _sum_pair_by_gather(score_rows)  # consumes its operand: the caller's rows stay through a copy
+    else:
+        kwargs = {} if topology is None else {"topology": topology}
+        scores = ttnn.all_reduce(score_rows, cluster_axis=cluster_axis, memory_config=dram, **kwargs)
     masked = ttnn.add(scores, mask, memory_config=dram, fast_and_approximate_mode=False)
     ttnn.deallocate(scores)
     return masked
@@ -136,14 +147,15 @@ from .post_attention_rows import (  # noqa: E402
 
 
 def post_attention_rows_admits(attention, qg_ws, qg_first: int = 0) -> bool:
-    """Program 5's input contract: TP4 (the program serves six local heads), the qg projection as one row tile
-    ``[1, 1, 1..32, 3072]`` (its own shard, ``qg_first`` 0) or the merged projection shard holding the 3072-column window
-    from tile ``qg_first``, and sparse_sdpa's ROW_MAJOR ``[1, 32, rows, 256]``; any other form keeps the op chain.
+    """Program 5's input contract: admitted at the process's TP (``TP_ADMITTED``) with one local K/V head, the qg
+    projection as one row tile ``[1, 1, 1..32, QG_WIDTH]`` (its own shard, ``qg_first`` 0) or the merged projection
+    shard holding the ``QG_WIDTH``-column window from tile ``qg_first``, and sparse_sdpa's ROW_MAJOR
+    ``[1, 32, rows, 256]``; any other form keeps the op chain.
 
-    The TP gate is what refuses a TP2 tile: its 6144-column qg shard holds a 3072-column window too, and the program
-    would gate six of its twelve heads."""
+    ``QG_WIDTH`` is the process's local heads' (3072 at TP4): a bare shard must be exactly that window, so a shard of
+    another width never has only some of its heads gated."""
 
-    if not qsa_block.tp_admitted():
+    if not qsa_block.tp_admitted(PA_NAME) or qsa_block.LOCAL_KV_HEADS != 1:
         return False
     if not (fp.is_row_tile(qg_ws) and fp.is_tile_width(qg_ws) and qg_ws.layout == ttnn.TILE_LAYOUT):
         return False  # the linear's tile shard, one row tile wide enough for the qg window
@@ -155,17 +167,17 @@ def post_attention_rows_admits(attention, qg_ws, qg_first: int = 0) -> bool:
         and attention.dtype == ttnn.bfloat16
         and attention.layout == ttnn.ROW_MAJOR_LAYOUT
         and qg_first + window_tiles <= width_tiles
-        and (qg_first > 0 or width_tiles == window_tiles)  # a bare qg shard is exactly the six heads' 3072 columns
+        and (qg_first > 0 or width_tiles == window_tiles)  # a bare qg shard is exactly the local heads' columns
     )
 
 
 def post_attention_rows(attention, qg_ws, *, memory_config=None, qg_first: int = 0):
-    """sigmoid(gate) x attention for the six local heads -> the head-major ``[1, 1, rows, 1536]`` bf16 TILE row.
+    """sigmoid(gate) x attention for the local heads -> the head-major ``[1, 1, rows, OUT_WIDTH]`` bf16 TILE row.
 
     ``attention`` is sparse_sdpa's ROW_MAJOR ``[1, 32, rows, 256]``; the gates are the second 256 columns of each head's
-    512 in ``qg_ws`` from tile ``qg_first``. One core per (head, tile column)."""
+    512 in ``qg_ws`` from tile ``qg_first``. One core per (head, tile column): one local K/V head only."""
 
-    qsa_block.require_tp_admitted(PA_NAME)
+    qsa_block.require_geometry(PA_NAME, qsa_block.LOCAL_KV_HEADS == 1, "the rows read one K/V head's 256 columns")
     rows = _pa_inputs(attention, qg_ws, qg_first)
     mesh = qg_ws.device()
     out = fp.allocate(

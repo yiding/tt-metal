@@ -133,9 +133,23 @@ PROJECTION_FIRST_TILE = {
     name: sum(width for _, width in PROJECTION_COLUMNS[:index]) // ttnn.TILE_SIZE
     for index, (name, _) in enumerate(PROJECTION_COLUMNS)
 }  # TP4: index_q 0, index_k 4, qg 8, k 104, v 112
-# The ttnn/fused/qsa_* programs are built for TP4's six local heads, one local K/V head and one index head; at TP2 and
-# TP1 the module runs the composed chains whatever QWEN38_FUSED says (fused.qsa_block.tp_admitted).
+# The ttnn/fused/qsa_* programs follow the process's TP (fused/qsa_block's geometry); which of them serve at a width is
+# fused/registry.py TP_ADMITTED. The merged projection weight (the fused tails' one-linear form) is built at TP4 only:
+# at TP2/TP1 the tails read the separate linears' shards.
 FUSED_TP_ADMITTED = TP_SIZE == 4
+# The chunk row counts the qsa_rows chunk programs (the score merge, the selection rows) serve: TP4 keeps its validated
+# 32-row tile; TP2/TP1 also the 128-row chunk (the TP2 merge splits rows over cores).
+ROWS_FUSED_CHUNK_ROWS = (CHUNK_ROWS,) if TP_SIZE == 4 else (CHUNK_ROWS, LONG_CHUNK_ROWS)
+
+
+def fused_selection_rows(rows_family, block_ids, sentinel_pad, block_offsets_rows, chunk):
+    """qsa_rows program 3 on a chunk's rows: the 32-row tile's own entry, the decode selection program on more rows."""
+
+    if _shape(block_ids)[2] == CHUNK_ROWS:
+        return rows_family.selection_rows(block_ids, sentinel_pad, block_offsets_rows, chunk.row_keep_bits, chunk.row_fill)
+    return rows_family.qsa_block.selection_row(
+        block_ids, sentinel_pad, block_offsets_rows, chunk.row_keep_bits, chunk.row_fill
+    )
 
 MAX_CONTEXT = 262144
 MAX_COMPRESSED_BLOCKS = MAX_CONTEXT // COMPRESS_RATIO
@@ -3376,26 +3390,29 @@ class Qwen38TTNNQSA:
         # chain methods below stay the composed reference it is gated against.
         from models.demos.blackhole.qwen38_flash_next.ttnn import fused as fused_kernels
 
-        # The programs are admitted at TP4 only (their head, K/V and device counts are TP4's): at TP2/TP1 every
-        # handle stays None and the composed chains serve, whatever QWEN38_FUSED / QWEN38_FUSED_OFF say.
-        fused_admitted = fused_kernels.qsa_block.tp_admitted()
-        if fused_admitted and fused_kernels.enabled("qsa_index_tail"):
+        # Each program serves where the registry admits it at the process's TP (fused/registry.py TP_ADMITTED, inside
+        # fused.enabled); elsewhere its handle stays None and the composed chain serves, whatever QWEN38_FUSED says.
+        if fused_kernels.enabled("qsa_index_tail"):
             self._index_tail_fused = fused_kernels.kernel("qsa_index_tail").fused
-        if fused_admitted and fused_kernels.enabled("qsa_main_tail"):
+        if fused_kernels.enabled("qsa_main_tail"):
+            # the main tail returns the qg shard to the fused post-attention, which it implies
+            if not fused_kernels.qsa_block.tp_admitted("qsa_post_attention"):
+                raise ValueError(f"qsa_main_tail implies qsa_post_attention, which is not admitted at TP{TP_SIZE}")
             self._main_tail_fused = fused_kernels.kernel("qsa_main_tail").fused
             self._post_attention_fused = fused_kernels.kernel("qsa_post_attention").fused
-        elif fused_admitted and fused_kernels.enabled("qsa_post_attention"):
+        elif fused_kernels.enabled("qsa_post_attention"):
             raise ValueError(
                 "qsa_post_attention reads the gates from the fused main tail's qg shard: enable qsa_main_tail too"
             )
-        if fused_admitted and fused_kernels.enabled("qsa_widen_partial"):
+        # the widened fp32 partial feeds the output reduce-scatter: nothing to widen with no collective (TP1)
+        if TP_COLLECTIVES and fused_kernels.enabled("qsa_widen_partial"):
             self._widen_partial_fused = fused_kernels.kernel("qsa_widen_partial").fused
-        if fused_admitted and fused_kernels.enabled("qsa_selection_row"):
+        if fused_kernels.enabled("qsa_selection_row"):
             self._selection_row_fused = fused_kernels.kernel("qsa_selection_row").fused
-        if fused_admitted and fused_kernels.enabled("qsa_score_merge"):
+        if fused_kernels.enabled("qsa_score_merge"):
             self._score_merge_fused = fused_kernels.kernel("qsa_score_merge").fused
             self._lane_score_rows_of = fused_kernels.qsa_block.lane_score_rows_of
-        if fused_admitted and fused_kernels.enabled("qsa_rows"):
+        if fused_kernels.enabled("qsa_rows"):
             # the verify-form rows family (forward_verify_generic's glue on the 32-row tile), program by program
             self._rows_fused = fused_kernels.qsa_rows
             self._post_attention_rows_admits = fused_kernels.qsa_rows.post_attention_rows_admits
@@ -4898,7 +4915,7 @@ class Qwen38TTNNQSA:
                 full_hidden,
                 self.weights.index_q,
                 memory_config=ttnn.L1_WIDTH_SHARDED_MEMORY_CONFIG,
-                program_config=self.index_program_config,
+                program_config=self.index_q_program_config,  # TP4: index_program_config's values (one head)
                 compute_kernel_config=self.projection_compute_config,
             )
             raw_key_ws = ttnn.linear(
@@ -4929,7 +4946,7 @@ class Qwen38TTNNQSA:
         )
         if projections is None:
             _deallocate(index_q_ws, raw_key_ws)
-        _require_shape(rotated, (1, 1, rows, INDEX_HEAD_DIM), "fused local index query")
+        _require_shape(rotated, (1, INDEX_QUERY_HEADS_PER_DEVICE, rows, INDEX_HEAD_DIM), "fused local index query")
         _retag_tensor(rotated, reference=full_hidden, shard_dim=1)
         self.mesh_contract.validate_tensor(rotated, placement=TensorPlacement.HEAD_SHARDED, shard_dim=1)
         return rotated
@@ -5057,7 +5074,7 @@ class Qwen38TTNNQSA:
         )
         if projections is None:
             _deallocate(k_ws, v_ws)
-        _require_shape(sparse_query, (1, 32, rows, 2 * HEAD_DIM), "fused padded sparse QSA query")
+        _require_shape(sparse_query, (1, SPARSE_QUERY_HEADS, rows, KV_ROW_WIDTH), "fused padded sparse QSA query")
         _retag_tensor(sparse_query, reference=state.packed_kv_cache, shard_dim=1)
         return sparse_query, qg_ws
 
@@ -5073,7 +5090,7 @@ class Qwen38TTNNQSA:
             sparse_query,
             state.packed_kv_cache,
             sparse_indices,
-            HEAD_DIM,
+            LOCAL_KV_WIDTH,  # every local group's V columns (HEAD_DIM at one K/V head)
             kv_format=ttnn.transformer.SparseKVFormat.BF16,
             scale=HEAD_DIM**-0.5,
             k_chunk_size=ttnn.TILE_SIZE,
@@ -5758,9 +5775,15 @@ class Qwen38TTNNQSA:
             replicated_reference=state.compressed_index_cache,
             expected_shape=(1, 1, rows, self.allocated_compressed_blocks),
         )
-        if self._rows_fused is not None and rows == CHUNK_ROWS and chunk.indexer_neg_mask is not None:
-            # qsa_rows program 1: the all-reduce composite + mask add as one all-gather + the fused merge over the
-            # tile's 32 rows at once (the rows past R take the chunk's mask as the chain gives it to them)
+        if (
+            self._rows_fused is not None
+            and TP_COLLECTIVES
+            and rows in ROWS_FUSED_CHUNK_ROWS
+            and chunk.indexer_neg_mask is not None
+        ):
+            # qsa_rows program 1: the TP sum composite + mask add as one all-gather + the fused merge over the chunk's
+            # rows at once (the rows past R take the chunk's mask as the chain gives it to them); one device (TP1)
+            # has nothing to merge: the chain's mask add serves
             masked = self._rows_fused.score_blocks_rows(score_rows, chunk.indexer_neg_mask, cluster_axis=TP_AXIS)
             _deallocate(score_rows)
             _retag_tensor(masked, reference=state.compressed_index_cache, shard_dim=None)
@@ -5882,10 +5905,11 @@ class Qwen38TTNNQSA:
             raise RuntimeError(
                 f"topk_large_indices must return UINT32 ROW_MAJOR block IDs, got {tensor_metadata(block_ids)}"
             )
-        if self._rows_fused is not None and rows == CHUNK_ROWS:
-            # program 3 of the verify rows family: the integer chain below as the decode selection program on the tile
-            sparse_indices = self._rows_fused.selection_rows(
-                block_ids, self.sentinel_pad, constants.block_offsets_rows, chunk.row_keep_bits, chunk.row_fill
+        if self._rows_fused is not None and rows in ROWS_FUSED_CHUNK_ROWS:
+            # program 3 of the verify rows family: the integer chain below as the decode selection program on the
+            # chunk's rows (the 32-row tile; the 128-row chunk at TP2/TP1)
+            sparse_indices = fused_selection_rows(
+                self._rows_fused, block_ids, self.sentinel_pad, constants.block_offsets_rows, chunk
             )
             _deallocate(block_ids)
             _require_shape(sparse_indices, (1, 1, rows, SPARSE_INDEX_CAPACITY), "fused QSA verify sparse indices")

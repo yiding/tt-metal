@@ -1,10 +1,12 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
 // SPDX-License-Identifier: Apache-2.0
 //
-// main_tail, rope core writer: a query head (role 0) writes, per lane, the rotated tiles' row into bytes 512..639 of
-// the head's sparse-query row; the key (role 1) hands its rotated tiles to every staging core (pack tiles 8, 9).
+// main_tail, rope core writer: a query head (role 0) writes, per lane, the rotated tiles' row into bytes Q .. Q + 127 of
+// the head's sparse-query row (Q = 512 at one K/V head); a key (role 1) hands its rotated tiles to every staging core
+// (pack tiles key_pack_tile(k), + 1: 8, 9 at one K/V head).
 // Compile-time args: 0 role, then TensorAccessorArgs query.
-// Runtime args: 0 query address, 1 rows, 2 head, 3 staging core count, then the staging cores' (x, y) pairs.
+// Runtime args: 0 query address, 1 rows, 2 head (the local query head, or the key's local K/V head), 3 staging core
+// count, then the staging cores' (x, y) pairs.
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
@@ -29,6 +31,7 @@ void kernel_main() {
 
     CircularBuffer(cb_out).wait_front(rope_tiles);
     if constexpr (role == 0) {
+        const uint32_t q_offset = query_offset_bytes(head);
         for (uint32_t lane = 0; lane < rows; ++lane) {
             const uint32_t page = head * rows + lane;
             for (uint32_t t = 0; t < rope_tiles; ++t) {
@@ -39,7 +42,7 @@ void kernel_main() {
                         half_row_bytes,
                         {.offset_bytes = t * tile_bytes + chunk_offset(lane, half)},
                         {.page_id = page,
-                         .offset_bytes = head_row_bytes + t * 2 * half_row_bytes + half * half_row_bytes});
+                         .offset_bytes = q_offset + t * 2 * half_row_bytes + half * half_row_bytes});
                 }
             }
         }
@@ -54,7 +57,7 @@ void kernel_main() {
                 {},
                 {.noc_x = staging_x,
                  .noc_y = staging_y,
-                 .addr = CircularBuffer(cb_pack).get_write_ptr() + head_tiles * tile_bytes});
+                 .addr = CircularBuffer(cb_pack).get_write_ptr() + key_pack_tile(head) * tile_bytes});
         }
         noc.async_write_barrier();
         for (uint32_t s = 0; s < staging_cores; ++s) {

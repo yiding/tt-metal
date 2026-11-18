@@ -3,8 +3,10 @@
 //
 // post_attention, one core per local head: the head's gate tiles (the second 256 columns of its 512 in the qg
 // projection) and the head's attention rows placed into an otherwise zero tile row (slice + tilize with zero padding).
+// With several local K/V heads (define QSA_GROUP_HEADS: query heads per group) head h reads the 256 columns of its
+// group's V at (h / QSA_GROUP_HEADS) * 256 of the attention row; one K/V head (TP4, TP2): columns 0..255.
 // CBs: 0 gate (bf16, 8), 1 attention (bf16, 8), 3 row scratch (bf16, 1).
-// Compile-time args: TensorAccessorArgs attention (ROW_MAJOR [1, 32, rows, 256]), qg.
+// Compile-time args: TensorAccessorArgs attention (ROW_MAJOR [1, 32, rows, 256 * K/V heads]), qg.
 // Runtime args: 0 attention, 1 qg addresses, 2 rows, 3 head, 4 first tile of the qg projection in qg.
 
 #include "api/dataflow/dataflow_api.h"
@@ -46,12 +48,17 @@ void kernel_main() {
     CircularBuffer(cb_row).reserve_back(1);
     // cb_row is scratch: reserved once and never pushed
     const uint32_t row_l1 = CircularBuffer(cb_row).get_write_ptr();
+#ifdef QSA_GROUP_HEADS
+    const uint32_t value_offset = (head / QSA_GROUP_HEADS) * head_tiles * 2 * half_row_bytes;
+#else
+    constexpr uint32_t value_offset = 0;
+#endif
     for (uint32_t lane = 0; lane < rows; ++lane) {
         noc.async_read(
             attention,
             CoreLocalMem<uint32_t>(row_l1),
             head_tiles * 2 * half_row_bytes,
-            {.page_id = head * rows + lane, .offset_bytes = 0},
+            {.page_id = head * rows + lane, .offset_bytes = value_offset},
             {});
         noc.async_read_barrier();
         invalidate_l1_cache();

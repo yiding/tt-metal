@@ -297,9 +297,11 @@ def test_tp_layout_of_the_qsa_constants_and_weights(fake) -> None:
     assert state.packed_kv_cache.shape == (1, 1, ALLOCATED_CONTEXT, KV_ROW_WIDTH)
     assert state.kv_staging.shape == (1, 1, 32, KV_ROW_WIDTH)
     qsa.release_generic_state(state)
-    # The fused programs serve TP4 only: at TP2/TP1 every handle is None whatever QWEN38_FUSED says, and the lane and
-    # MTP-verify bodies refuse their states.
-    assert fused.qsa_block.tp_admitted() == (TP_SIZE == 4)
+    # The fused programs follow the TP geometry (registry TP_ADMITTED: the tails at every TP, the score merge where
+    # there is something to merge); the merged projection weight is TP4's; the lane and MTP-verify bodies refuse their
+    # states at TP2/TP1.
+    assert fused.qsa_block.tp_admitted("qsa_main_tail")
+    assert fused.qsa_block.tp_admitted("qsa_score_merge") == (TP_SIZE > 1)
     assert (qsa_module.FUSED_TP_ADMITTED, qsa_module.TP_COLLECTIVES) == (TP_SIZE == 4, TP_SIZE > 1)
     # the output reduce-scatter keeps its semaphores out of the L1 the chain's temporaries recycle (TP2 and TP4)
     assert qsa_module.REDUCE_SCATTER_KWARGS == ({"use_l1_small_for_semaphores": True} if TP_SIZE > 1 else {})
@@ -318,42 +320,83 @@ def _call_with_nones(program):
     return program(*positional, **keywords)
 
 
-def test_tp_fused_programs_refuse_at_tp_other_than_four(fake, monkeypatch) -> None:
-    """With every QSA program switched on, a TP2/TP1 module binds none of them (the chains serve); a direct call of a
-    TP-shaped program refuses; the rows post-attention admission refuses a TP2-shaped qg shard it would otherwise
-    take (its window check alone admits the 6144-column shard)."""
+def test_tp_fused_programs_admission(fake, monkeypatch) -> None:
+    """With the fused defaults on, the module binds every QSA program the registry admits at this TP (TP_ADMITTED) and
+    no other: TP4 all of them; TP2 all but the verify rows' post-attention (program 5); TP1 also without the widened
+    partial and the score merge (no collective to feed, nothing to merge). The programs with no form at this TP refuse
+    a direct call, and the rows post-attention admission refuses a shard it would gate only partly."""
 
     monkeypatch.delenv("QWEN38_FUSED_OFF", raising=False)
-    monkeypatch.setenv("QWEN38_FUSED", ",".join(QSA_FUSED))
+    monkeypatch.delenv("QWEN38_FUSED", raising=False)
     qsa = _Layer(8).qsa
-    handles = (
-        qsa._index_tail_fused,
-        qsa._main_tail_fused,
-        qsa._post_attention_fused,
-        qsa._widen_partial_fused,
-        qsa._selection_row_fused,
-        qsa._score_merge_fused,
-        qsa._rows_fused,
-        qsa._post_attention_rows,
-    )
+    handles = {
+        "qsa_index_tail": qsa._index_tail_fused,
+        "qsa_main_tail": qsa._main_tail_fused,
+        "qsa_post_attention": qsa._post_attention_fused,
+        "qsa_widen_partial": qsa._widen_partial_fused,
+        "qsa_selection_row": qsa._selection_row_fused,
+        "qsa_score_merge": qsa._score_merge_fused,
+        "qsa_rows": qsa._rows_fused,
+        "qsa_rows_post_attention": qsa._post_attention_rows,
+    }
+    expected = {
+        4: set(handles),
+        2: set(handles) - {"qsa_rows_post_attention"},
+        1: set(handles) - {"qsa_rows_post_attention", "qsa_widen_partial", "qsa_score_merge"},
+    }[TP_SIZE]
+    assert {name for name, handle in handles.items() if handle is not None} == expected
+    assert qsa.merged_projections == (TP_SIZE == 4 and qsa.weights.projections is not None)
+    assert ("forward_decode_generic" in vars(qsa)) is True  # the fused partial, bound at every TP now
     if TP_SIZE == 4:
-        assert fused.qsa_block.tp_admitted() and all(handle is not None for handle in handles)
         return
-    assert all(handle is None for handle in handles) and not qsa.merged_projections
-    assert "forward_decode_generic" not in vars(qsa)  # the class body (the chain), not the fused partial
-    for program in (
-        fused.qsa_block.index_tail,
-        fused.qsa_block.main_tail,
-        fused.qsa_block.post_attention,
-        fused.qsa_block.score_merge,
-        fused.qsa_rows.score_blocks_rows,
-        fused.qsa_rows.post_attention_rows,
-    ):
-        with pytest.raises(ValueError, match="built for TP4"):
+    # an explicit request for a program not admitted here raises (the registry's refusal), whatever the defaults
+    monkeypatch.setenv("QWEN38_FUSED", "qsa_rows_post_attention")
+    with pytest.raises(ValueError, match="not admitted"):
+        _Layer(8)
+    monkeypatch.delenv("QWEN38_FUSED")
+    refusing = [fused.qsa_rows.main_tail_rows]  # the verify rows' KV stage is TP4's
+    if TP_SIZE == 1:
+        refusing += [fused.qsa_block.score_merge, fused.qsa_rows.score_blocks_rows, fused.qsa_rows.post_attention_rows]
+    for program in refusing:
+        with pytest.raises(ValueError, match="has no form at QWEN38_TP"):
             _call_with_nones(program)
-    qg = SimpleNamespace(shape=(1, 1, 1, 6144), padded_shape=(1, 1, 32, 6144), layout="TILE_LAYOUT")
+    # program 5 is not admitted at TP2/TP1: a bare qg shard of this TP's width is refused, so no head goes ungated
+    width = fused.qsa_block.QG_WIDTH
+    qg = SimpleNamespace(shape=(1, 1, 1, width), padded_shape=(1, 1, 32, width), layout="TILE_LAYOUT")
     attention = SimpleNamespace(shape=(1, 32, 1, 256), dtype="bf16", layout="ROW_MAJOR_LAYOUT")
     assert not fused.qsa_rows.post_attention_rows_admits(attention, qg)
+
+
+def test_fused_qsa_geometry_matches_the_module() -> None:
+    """fused/qsa_block's per-device geometry is ttnn/qsa.py's at this TP, and TP4's is the layout its programs were
+    written with (six heads on core rows 0 / 1, the key at column 6, staging from row 2, no defines)."""
+
+    qb = fused.qsa_block
+    assert (qb.LOCAL_HEADS, qb.LOCAL_KV_HEADS, qb.GROUP_HEADS, qb.LOCAL_INDEX_HEADS, qb.DEVICES) == (
+        QUERY_HEADS_PER_DEVICE,
+        LOCAL_KV_HEADS,
+        qsa_module.LOCAL_GROUP_QUERY_HEADS,
+        INDEX_QUERY_HEADS_PER_DEVICE,
+        TP_SIZE,
+    )
+    assert (qb.KV_WIDTH, qb.V_WIDTH, qb.QG_WIDTH, qb.OUT_WIDTH) == (
+        KV_ROW_WIDTH,
+        LOCAL_KV_WIDTH,
+        2 * LOCAL_QUERY_WIDTH,
+        LOCAL_QUERY_WIDTH,
+    )
+    layout = qb.MAIN_TAIL_LAYOUT
+    cores = [(c.x, c.y) for c in (*layout.q_norm, *layout.q_rope, *layout.k_norm, *layout.k_rope)]
+    assert len(set(cores)) == len(cores), "main_tail places two roles on one core"
+    assert all(x < layout.columns and y < layout.staging_row for x, y in cores)
+    if TP_SIZE == 4:
+        assert [(c.x, c.y) for c in layout.q_norm] == [(h, 0) for h in range(6)]
+        assert [(c.x, c.y) for c in layout.q_rope] == [(h, 1) for h in range(6)]
+        assert [(c.x, c.y) for c in layout.k_norm + layout.k_rope] == [(6, 0), (6, 1)]
+        assert (layout.staging_row, layout.columns) == (2, 8)
+        assert qb.MAIN_TAIL_DEFINES == qb.POST_ATTENTION_DEFINES == qb.SCORE_MERGE_DEFINES == []
+    else:
+        assert ("QSA_LOCAL_HEADS", str(QUERY_HEADS_PER_DEVICE)) in qb.MAIN_TAIL_DEFINES
 
 
 @pytest.mark.parametrize("body", ["eager", "generic"])

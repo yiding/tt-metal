@@ -12,6 +12,7 @@ import re
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
 import torch
 
 import ttnn
@@ -26,6 +27,10 @@ NAME = module.NAME
 KERNELS = Path(module.__file__).parent / "kernels"
 TILE, HEADS, HEAD_DIM = module.TILE, module.HEADS, module.HEAD_DIM
 GDN_SOURCE = Path(gdn_module.__file__).read_text(encoding="utf-8")
+# The fold's admission holds on its TP4 head geometry only; off TP4 every form refuses (test_gdn_tp_no_device.py).
+tp4_programs = pytest.mark.skipif(
+    not gdn_step.geometry_admitted(), reason="pins the TP4 programs' admission; QWEN38_TP != 4 refuses them"
+)
 
 
 def _constants(source: str) -> dict[str, int]:
@@ -200,6 +205,7 @@ def _state(shape=(1, HEADS, HEAD_DIM, HEAD_DIM), dtype=ttnn.float32):
     return SimpleNamespace(recurrent=_Fake(shape, dtype))
 
 
+@tp4_programs
 def test_qualifies_is_the_verify_form_with_up_to_max_rows():
     assert (
         module.qualifies(_RowsState()) and module.qualifies(_RowsState(rows=1)) and module.qualifies(_RowsState(rows=8))
@@ -211,6 +217,7 @@ def test_qualifies_is_the_verify_form_with_up_to_max_rows():
     assert not module.qualifies(SimpleNamespace())
 
 
+@tp4_programs
 def test_attach_needs_the_form_and_honours_the_off_switch(monkeypatch):
     allocated = []
     monkeypatch.setattr(
@@ -230,6 +237,7 @@ def test_attach_needs_the_form_and_honours_the_off_switch(monkeypatch):
     assert module.buffers_of(_RowsState()) is None
 
 
+@tp4_programs
 def test_admits_is_the_fused_bodys_input_contract():
     state = _RowsState()
     assert module.admits(None, None, state, _state()) is False  # no buffers attached
@@ -280,15 +288,18 @@ def test_the_layer_resolves_the_fold_once_and_dispatches_through_it():
 def test_the_commit_under_the_fold_is_the_pick_and_the_history_advance():
     methods = _methods()
     commit = methods["commit_rows"]
-    fold = commit[commit.index("scan = fused.gdn_rows_scan.buffers_of(rows_state)") :]
+    # the pick is selected by the forward body's admission on the same rows state and state, never by the buffers alone
+    fold = commit[commit.index("scan = fused.gdn_rows_scan.admitted_buffers(rows_state, state)") :]
     fold = fold[: fold.index("if step_committed_rows:")]
     assert "fused.gdn_rows_scan.commit(self, rows_state, scan, state, selectors)" in fold
     assert "self._advance_history_rows(rows_state, selectors)" in fold and "state.validate()" in fold
     assert "raise ValueError" in fold and "step_on_full_rejection" in fold  # the 1-row anchors are refused
     assert "_chunk_rows" not in fold  # no masked re-run
     full = methods["commit_rows_full"]
+    assert "scan = fused.gdn_rows_scan.admitted_buffers(rows_state, state)" in full
     assert "if final_state is None and scan is not None:" in full
     assert "fused.gdn_rows_scan.commit_all_rows(scan, state)" in full
+    assert "buffers_of(" not in commit and "buffers_of(" not in full
     # the fused body returns no final state: the rows result says so
     assert ", None\n" in inspect.getsource(module.rows_body_scan)
     assert "under the verify-rows fold" in GDN_SOURCE
@@ -461,6 +472,7 @@ def _lane_state(lanes=4, dtype=ttnn.float32):
     return SimpleNamespace(recurrent=_Fake((lanes, HEADS, HEAD_DIM, HEAD_DIM), dtype))
 
 
+@tp4_programs
 def test_qualifies_lanes_is_the_lane_major_verify_form_within_the_admission():
     assert module.qualifies_lanes(_LaneRowsState()) and module.qualifies_lanes(_LaneRowsState(lanes=8, rows=4))
     assert module.qualifies_lanes(_LaneRowsState(lanes=2, rows=8))
@@ -474,6 +486,7 @@ def test_qualifies_lanes_is_the_lane_major_verify_form_within_the_admission():
     assert not module.qualifies_lanes(SimpleNamespace())
 
 
+@tp4_programs
 def test_attach_lanes_needs_the_form_and_honours_the_shared_off_switch(monkeypatch):
     allocated = []
     monkeypatch.setattr(
@@ -498,6 +511,7 @@ def test_attach_lanes_needs_the_form_and_honours_the_shared_off_switch(monkeypat
     assert module.lane_buffers_of(single) is None and module.buffers_of(state) is state.scan_buffers
 
 
+@tp4_programs
 def test_admits_lanes_is_the_lane_bodys_input_contract(expect_error):
     state = _LaneRowsState()
     assert module.admits_lanes(state, _lane_state()) is False  # no buffers attached
@@ -520,6 +534,7 @@ def test_commit_lanes_needs_the_selectors_committed_counts(expect_error):
     assert "self.committed_counts," in inspect.getsource(gdn_module.Qwen38TTNNRowsSelectorsLanes.deallocate)
 
 
+@tp4_programs
 def test_the_lane_layer_attaches_the_fold_and_dispatches_the_body_and_the_commit():
     methods = _methods()
     assert "fused.gdn_rows_scan.attach_lanes(self, rows_state)" in methods["allocate_lane_rows_state"]
@@ -542,7 +557,7 @@ def test_the_lane_layer_attaches_the_fold_and_dispatches_the_body_and_the_commit
     lane_state.scan_buffers = module.LaneBuffers(prefix=None, constants=None, gated_memory_config=None, lanes=4, rows=5)
     assert module.admits(None, None, lane_state, _lane_state()) is True
     commit = methods["commit_rows_lanes"]
-    fold = commit[commit.index("scan = fused.gdn_rows_scan.lane_buffers_of(rows_state)") :]
+    fold = commit[commit.index("scan = fused.gdn_rows_scan.admitted_lane_buffers(rows_state, state)") :]
     assert "fused.gdn_rows_scan.commit_lanes(self, rows_state, scan, state, selectors)" in fold
     assert fold.index("commit_lanes(") < fold.index("_chunk_rows_lanes(")  # the pick, else the masked re-run
     assert "self._lane_conv_window(rows_state)" in fold and "state.validate()" in fold  # the history advance stays

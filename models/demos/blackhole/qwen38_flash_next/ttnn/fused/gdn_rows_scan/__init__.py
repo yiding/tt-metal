@@ -452,10 +452,19 @@ class Buffers:
         _release(self.prefix)
 
 
+def geometry_admitted() -> bool:
+    """Whether the process's mesh gives each device the program's TP4 head split (``gdn_step.geometry_admitted``);
+    TP1 / TP2 rows states never qualify (the fold's kernels are 12-value-head programs)."""
+
+    return gdn_step.geometry_admitted()
+
+
 def qualifies(rows_state) -> bool:
     """Whether a rows state is the fold's form: the 32-row verify tile with its own body, up to MAX_ROWS real rows,
-    device tensors. Shapes only."""
+    device tensors, on the program's TP4 head geometry. Shapes only."""
 
+    if not geometry_admitted():
+        return False
     constants = getattr(rows_state, "constants", None)
     if constants is None or not getattr(rows_state, "owns_body", True):
         return False
@@ -489,6 +498,16 @@ def buffers_of(rows_state) -> Buffers | None:
     return getattr(rows_state, "scan_buffers", None)
 
 
+def admitted_buffers(rows_state, state) -> Buffers | None:
+    """The fold's buffers when the fold serves this (single-stream) rows state and GDN state: the forward body's
+    admission (``admits``) on the same pair, else None. ``commit_rows`` / ``commit_rows_full`` select the pick here,
+    so the commit takes the branch the forward pass took: buffers alone (attached, never written) never select it."""
+
+    if is_lane_rows_state(rows_state) or not admits(None, None, rows_state, state):
+        return None
+    return buffers_of(rows_state)
+
+
 class LaneBuffers:
     """The lanes form's per-layer tensors, allocated with the lane rows state and freed with it.
 
@@ -506,8 +525,10 @@ class LaneBuffers:
 
 def qualifies_lanes(rows_state) -> bool:
     """Whether a lane rows state is the lanes fold's form: the 32-row lane-major verify tile within the admission,
-    device tensors. Shapes only."""
+    device tensors, on the program's TP4 head geometry. Shapes only."""
 
+    if not geometry_admitted():
+        return False
     constants = getattr(rows_state, "constants", None)
     lane_constants = getattr(rows_state, "lane_constants", None)
     if constants is None or lane_constants is None:
@@ -547,6 +568,15 @@ def lane_buffers_of(rows_state) -> LaneBuffers | None:
 
     buffers = getattr(rows_state, "scan_buffers", None)
     return buffers if isinstance(buffers, LaneBuffers) else None
+
+
+def admitted_lane_buffers(rows_state, state) -> LaneBuffers | None:
+    """The lanes form's buffers when it serves this lane rows state and lane state (``admits_lanes``), else None;
+    ``commit_rows_lanes`` selects the pick here."""
+
+    if not admits_lanes(rows_state, state):
+        return None
+    return lane_buffers_of(rows_state)
 
 
 # ---------------------------------------------------------------------------------------------- the bodies

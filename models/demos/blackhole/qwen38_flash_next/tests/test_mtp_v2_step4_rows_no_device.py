@@ -135,7 +135,7 @@ def test_forward_rows_full_tile_output_and_padded_input_tile_are_the_row_slice_b
     assert torch.count_nonzero(output[:, :, ROWS:]) == 0
     assert torch.equal(cat_shards(tile.final_state, 1), cat_shards(sliced.final_state, 1))
     padded_input = F.pad(hidden, (0, 0, 0, 32 - ROWS))
-    assert hidden_sharded(padded_input).shape == (1, 1, 32, 640)
+    assert hidden_sharded(padded_input).shape == (1, 1, 32, gdn_module.HIDDEN_SIZE_PER_DEVICE)
     pads.clear()
     padded, rows_padded = _rows_run(module, state_padded, padded_input, constants)
     assert pads == [HISTORY_PAD]  # no input pad
@@ -164,7 +164,7 @@ def test_forward_rows_at_one_row_is_bitwise_the_one_row_path_around_the_recurren
     step_output = run_gdn_steps(module, state_step, hidden)[0]
     result, rows_state = _rows_run(module, state_rows, hidden, constants)
 
-    assert result.hidden_rows.shape == (1, 1, 1, 640)
+    assert result.hidden_rows.shape == (1, 1, 1, gdn_module.HIDDEN_SIZE_PER_DEVICE)
     assert torch.equal(cat_shards(result.hidden_rows, 3), step_output)
     assert torch.equal(cat_shards(result.final_state, 1), cat_shards(state_step.recurrent, 1))
     # The committed state was not written by the pass; the ring and its phase were not touched.
@@ -191,12 +191,14 @@ def test_forward_rows_matches_the_sequential_steps_and_the_cpu_oracle(
     state_step = seed_gdn_state(module, state_seed)
     state_rows = clone_gdn_state(module, state_step)
     initial = cat_shards(state_rows.recurrent, 1)
-    # The CPU oracle: device d holds q/k heads 4d..4d+3 and v heads 12d..12d+11 as its local [q|k|v] columns.
-    stacked = torch.stack([cat_shards(slot, 3).reshape(TP, 2560) for slot in state_rows.conv_window()[:3]], dim=-1)
+    # The CPU oracle: device d holds q/k heads 4d..4d+3 and v heads 12d..12d+11 (at TP4; 16/TP and 48/TP heads per
+    # device in general) as its local [q|k|v] columns.
+    qkv_local, qk_local = gdn_module.QKV_WIDTH_PER_DEVICE, gdn_module.QK_WIDTH_PER_DEVICE
+    stacked = torch.stack([cat_shards(slot, 3).reshape(TP, qkv_local) for slot in state_rows.conv_window()[:3]], dim=-1)
     q, k, v = (
-        stacked[:, :512].reshape(2048, 3),
-        stacked[:, 512:1024].reshape(2048, 3),
-        stacked[:, 1024:].reshape(6144, 3),
+        stacked[:, :qk_local].reshape(2048, 3),
+        stacked[:, qk_local : 2 * qk_local].reshape(2048, 3),
+        stacked[:, 2 * qk_local :].reshape(6144, 3),
     )
     with row_serial_torch():
         oracle_output, oracle_state = Qwen38GDN(oracle).forward(
@@ -428,8 +430,9 @@ def test_rows_selection_matmuls_reproduce_torch_indexing_bitwise() -> None:
     assert torch.count_nonzero(stack[ROWS:]) == 0
 
     torch.manual_seed(29)
-    history_tile = bf16_randn(1, 1, 32, 2560)  # rows 3..31 are never read: random here on purpose
-    qkv = bf16_randn(1, 1, 32, 2560)
+    qkv_local = gdn_module.QKV_WIDTH_PER_DEVICE
+    history_tile = bf16_randn(1, 1, 32, qkv_local)  # rows 3..31 are never read: random here on purpose
+    qkv = bf16_randn(1, 1, 32, qkv_local)
     window = torch.cat([history_tile, qkv], dim=2)  # the device window: two whole tiles
     logical = torch.cat([history_tile[:, :, :3], qkv], dim=2)  # [3 history | 32 new] = 35 rows
 
@@ -447,10 +450,12 @@ def test_rows_selection_matmuls_reproduce_torch_indexing_bitwise() -> None:
         selected = select_rows(select, window[0, 0])
         assert bits_equal(selected[:3], logical[0, 0, accepted + 1 : accepted + 4]), accepted
         assert torch.count_nonzero(selected[3:].float()) == 0
-    q = bf16_randn(1, 1, 32, 512)
+    q = bf16_randn(1, 1, 32, gdn_module.QK_WIDTH_PER_DEVICE)
     expanded = (q[0, 0].float() @ expand.float()).to(torch.bfloat16)  # one nonzero term per output element
+    qk_heads = gdn_module.QK_HEADS_PER_DEVICE
     assert bits_equal(
-        expanded.reshape(1, 32, GDN_HEADS, GDN_HEAD_DIM), q.reshape(1, 32, 4, GDN_HEAD_DIM).repeat_interleave(3, dim=2)
+        expanded.reshape(1, 32, GDN_HEADS, GDN_HEAD_DIM),
+        q.reshape(1, 32, qk_heads, GDN_HEAD_DIM).repeat_interleave(3, dim=2),
     )
 
 

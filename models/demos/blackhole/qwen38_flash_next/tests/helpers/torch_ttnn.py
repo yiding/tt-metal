@@ -40,7 +40,7 @@ from models.experimental.gated_attention_gated_deltanet.torch_functional.delta_r
 TP = TP_SIZE  # the fake mesh is 1 x QWEN38_TP
 U32_MASK = 0xFFFFFFFF
 TILE, ROW_MAJOR = "TILE_LAYOUT", "ROW_MAJOR_LAYOUT"
-GDN_HEADS = 12  # value heads per device (the key heads are GQA-expanded to these)
+GDN_HEADS = 48 // TP  # value heads per device (the key heads are GQA-expanded to these): 12 / 24 / 48 at TP 4 / 2 / 1
 GDN_HEAD_DIM = 128
 
 
@@ -647,7 +647,7 @@ def _all_reduce(acc):
 
 
 def _reduce_scatter(acc):
-    def op(t, *, dim, cluster_axis, memory_config=None, topology=None):
+    def op(t, *, dim, cluster_axis, memory_config=None, topology=None, use_l1_small_for_semaphores=False):
         total = _device_sum(t, acc)
         return FakeTensor([piece.clone() for piece in torch.chunk(total, TP, dim=dim)], t.dtype, t.layout, dim)
 
@@ -1059,9 +1059,9 @@ class FakeChunk:
                 "constants": (eye, tril, ones, masks),
             }
         )
-        # T is one full chunk (32) or the long prefill chunk's four chunks (128): pad == 0 either way.
+        # T is one full chunk (32), the long prefill chunk's four chunks (128) or a slab's (256 .. 2048): pad == 0.
         rows = q.shape[1]
-        assert output_final_state and chunk_size == 32 and rows in (32, 128), (chunk_size, q.shape)
+        assert output_final_state and chunk_size == 32 and rows % 32 == 0 and 32 <= rows <= 2048, (chunk_size, q.shape)
         assert q.dtype is BF16 and k.dtype is BF16 and v.dtype is BF16 and g.dtype is FP32 and beta.dtype is FP32
         assert initial_state.dtype is FP32
         if flat_v:
@@ -1137,9 +1137,12 @@ def device_gdn_weights(oracle: Qwen38GDNWeights) -> gdn_module.Qwen38TTNNGDNWeig
 
     shards = [oracle.device_shard(index) for index in range(TP)]
     qkvzab = torch.chunk(gdn_module.pack_projection_columns(shards), TP, dim=3)
-    out = [shard.out.transpose(0, 1).contiguous().reshape(1, 1, 1536, 2560) for shard in shards]
+    value_width, qkv_width = gdn_module.VALUE_WIDTH_PER_DEVICE, gdn_module.QKV_WIDTH_PER_DEVICE
+    out = [shard.out.transpose(0, 1).contiguous().reshape(1, 1, value_width, 2560) for shard in shards]
     taps = tuple(
-        FakeTensor([shard.conv[:, 0, tap].to(torch.bfloat16).reshape(1, 1, 1, 2560) for shard in shards], BF16, TILE, 3)
+        FakeTensor(
+            [shard.conv[:, 0, tap].to(torch.bfloat16).reshape(1, 1, 1, qkv_width) for shard in shards], BF16, TILE, 3
+        )
         for tap in range(4)
     )
     return gdn_module.Qwen38TTNNGDNWeights(
@@ -1147,9 +1150,9 @@ def device_gdn_weights(oracle: Qwen38GDNWeights) -> gdn_module.Qwen38TTNNGDNWeig
         qkvzab=FakeTensor([piece.clone() for piece in qkvzab], BF16, TILE, 3),
         out=FakeTensor(out, BF16, TILE, 2),
         conv_taps=taps,
-        dt_bias=FakeTensor([shard.dt_bias.float().reshape(1, 1, 1, 12) for shard in shards], FP32, TILE, 3),
+        dt_bias=FakeTensor([shard.dt_bias.float().reshape(1, 1, 1, GDN_HEADS) for shard in shards], FP32, TILE, 3),
         neg_exp_A=FakeTensor(
-            [(-torch.exp(shard.A_log.float())).reshape(1, 1, 1, 12) for shard in shards], FP32, TILE, 3
+            [(-torch.exp(shard.A_log.float())).reshape(1, 1, 1, GDN_HEADS) for shard in shards], FP32, TILE, 3
         ),
         norm=FakeTensor([oracle.norm.reshape(1, 1, 1, 128).clone() for _ in range(TP)], BF16, TILE),
         projection_dtype=BF16,
@@ -1183,10 +1186,10 @@ def seed_gdn_state(module: gdn_module.Qwen38TTNNGDN, seed: int):
     state = module.allocate_state()
     torch.manual_seed(seed)
     for local in state.recurrent.locals:
-        local.copy_(torch.randn(1, 12, 128, 128) * 0.3)
+        local.copy_(torch.randn(1, GDN_HEADS, 128, 128) * 0.3)
     for slot in state.conv:
         for local in slot.locals:
-            local.copy_(torch.randn(1, 1, 1, 2560).to(torch.bfloat16))
+            local.copy_(torch.randn(1, 1, 1, gdn_module.QKV_WIDTH_PER_DEVICE).to(torch.bfloat16))
     return state
 
 
@@ -1220,7 +1223,7 @@ def gdn_rows_selectors(accepted: int, constants):
 
 
 def gdn_ring_history(state) -> torch.Tensor:
-    """The 1-row ring's three history slots in window order, ``[1, 1, 3, 4 * 2560]`` (the devices side by side)."""
+    """The 1-row ring's three history slots in window order, ``[1, 1, 3, 10240]`` (the devices side by side)."""
 
     return torch.cat([cat_shards(slot, 3) for slot in state.conv_window()[:3]], dim=2)
 

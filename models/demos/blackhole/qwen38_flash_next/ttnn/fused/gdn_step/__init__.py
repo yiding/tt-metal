@@ -22,6 +22,7 @@ import ttnn
 
 from .. import program as fp
 from ..registry import COMPONENT, FusedKernel, register
+from ...contracts import TP_SIZE
 
 NAME = "gdn_step"
 READER = fp.kernel_source(NAME, "reader.cpp")
@@ -39,6 +40,9 @@ B_COLUMN = A_COLUMN + fp.TILE
 PROJECTION_WIDTH = B_COLUMN + fp.TILE
 STATE_TILES = 16
 EPS = 1.0e-6
+# The model's GDN heads; the program (and the rows programs built on its layout: gdn_pre_rows / gdn_post_rows /
+# gdn_rows_wrap / gdn_rows_scan) is written for their TP4 split, HEADS value and QK_HEADS key heads per device.
+MODEL_QK_HEADS, MODEL_VALUE_HEADS = 16, 48
 
 BF16, FP32 = ttnn.bfloat16, ttnn.float32
 # (index, dtype, pages); indices must match the three kernels
@@ -201,11 +205,29 @@ def gdn_step(gdn, projected, window, state):
     return out
 
 
-def admits(gdn, projected, window, state) -> bool:
-    """The fused step's input contract for one call, as ``run`` asserts it: ``projected`` one row tile of the
-    projection width, four ring slots, and the fp32 recurrent state with one lane per row. Host fakes whose padded
-    shape is their logical shape fail it and take the composed chain (``registry.resolve_admitted``)."""
+def geometry_admitted(tp_size: int | None = None) -> bool:
+    """Whether a 1 x ``tp_size`` mesh (the process's ``contracts.TP_SIZE`` when None) gives each device the head
+    split the fused GDN programs are written for (4 key / 12 value heads: TP4 only). TP1 / TP2 run the composed
+    chains: the programs' head counts, tile offsets and per-core items are TP4 literals, not proven elsewhere."""
 
+    tp_size = TP_SIZE if tp_size is None else tp_size
+    return (
+        tp_size > 0
+        and MODEL_QK_HEADS % tp_size == 0
+        and MODEL_VALUE_HEADS % tp_size == 0
+        and MODEL_QK_HEADS // tp_size == QK_HEADS
+        and MODEL_VALUE_HEADS // tp_size == HEADS
+    )
+
+
+def admits(gdn, projected, window, state) -> bool:
+    """The fused step's input contract for one call, as ``run`` asserts it: the TP4 head geometry
+    (``geometry_admitted``), ``projected`` one row tile of the projection width, four ring slots, and the fp32
+    recurrent state with one lane per row. Host fakes whose padded shape is their logical shape fail it and take the
+    composed chain (``registry.resolve_admitted``)."""
+
+    if not geometry_admitted():
+        return False
     if not (fp.is_row_tile(projected) and fp.is_tile_width(projected, PROJECTION_WIDTH)):
         return False
     try:

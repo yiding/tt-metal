@@ -11,11 +11,13 @@ intermediates.
 from __future__ import annotations
 
 import os
+from types import SimpleNamespace
 
 import ttnn
 
 from . import gdn_post_rows as post
 from . import gdn_pre_rows as pre
+from . import gdn_step
 from . import program as fp
 from .gdn_public_adapter import chunk_public
 from .registry import BITWISE, FusedKernel, enabled, register
@@ -86,9 +88,19 @@ class Buffers:
         _release(*self.tensors)
 
 
-def qualifies(rows_state) -> bool:
-    """Whether a rows state is the 32-row verify tile in head-major layouts (not a shared slab body); shapes only."""
+def geometry_admitted() -> bool:
+    """Whether the process's mesh gives each device the programs' TP4 head split (``gdn_step.geometry_admitted``):
+    the pre / post programs are 12-value-head programs, so TP1 / TP2 rows states never qualify."""
 
+    return gdn_step.geometry_admitted() and HEADS == gdn_step.HEADS and pre.QK_HEADS == gdn_step.QK_HEADS
+
+
+def qualifies(rows_state) -> bool:
+    """Whether a rows state is the 32-row verify tile in head-major layouts (not a shared slab body) on the programs'
+    TP4 head geometry; shapes only."""
+
+    if not geometry_admitted():
+        return False
     constants = getattr(rows_state, "constants", None)
     if constants is None or not getattr(rows_state, "owns_body", True):
         return False
@@ -135,6 +147,16 @@ def buffers_of(rows_state) -> Buffers | None:
     """The wrap's buffers of a rows state, or None when it runs the chain."""
 
     return getattr(rows_state, "wrap_buffers", None)
+
+
+def admitted_buffers(rows_state, recurrent) -> Buffers | None:
+    """The wrap's buffers when the wrap serves this rows state from the ``recurrent`` state tensor (the forward body's
+    admission, ``admits``, on the same rows state and state), else None: the chain's buffers hold the pass. The
+    recurrence and the commit select their form here, so they take the branch the forward pass took."""
+
+    if not admits(None, None, rows_state, SimpleNamespace(recurrent=recurrent)):
+        return None
+    return buffers_of(rows_state)
 
 
 # ---------------------------------------------------------------------------------------------- the recurrence
@@ -232,9 +254,11 @@ def rows_body_wrap(gdn, full_hidden, rows_state, state, *, full_tile: bool = Fal
 
 
 def admits(gdn, full_hidden, rows_state, state, *, full_tile: bool = False) -> bool:
-    """Whether the rows state carries the wrap's buffers and the state is the single-lane fp32 recurrent tensor.
+    """Whether the rows state carries the wrap's buffers on its TP4 geometry and the state is the single-lane fp32
+    recurrent tensor.
 
-    Shapes only; host fakes and every other row count take the composed chain."""
+    Shapes only; host fakes, every other row count and TP1 / TP2 take the composed chain. ``gdn.py``'s commit and
+    recurrence select the wrap by this same predicate (``admitted_buffers``), never by the buffers alone."""
 
     if buffers_of(rows_state) is None or not qualifies(rows_state):
         return False

@@ -417,3 +417,106 @@ def test_builder_dense_tp_base(tp_harness, tmp_path):
         builder.build_backbone_layer(0)
     with pytest.raises(Qwen38TPUnsupported, match="MTP drafting runs only on the TP4"):
         builder.build_mtp_components()
+
+
+@run_for_blackhole()
+@pytest.mark.timeout(1800)
+@pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
+@pytest.mark.parametrize("device_params", [DEVICE_PARAMS], indirect=True)
+def test_decode_chain_tp_base(tp_harness, tmp_path):
+    """Every TP base component in one enqueued chain per step, as a decode step runs them (no host sync inside a
+    step): device-token embedding (all_reduce + mesh_partition) -> the branch-major residual -> layer 0's attention GR
+    read / write (stats all_gather, partial all_gather_async) with the block as the identity -> its MLP GR read /
+    write -> the final mixer (stats all_gather, all_reduce) -> the LM head (all_gather) -> the device greedy resolve
+    (all_gathers), whose token feeds the next step. Compared per step against the tt/ oracles of the same chain: a
+    collective whose semaphores land on a temporary an earlier op still uses (the TP2 reduce-scatter race) corrupts
+    the chain, not an isolated call."""
+
+    harness = tp_harness
+    mesh = harness.mesh_device
+    extension = Path(ttnn._ttnn.__file__)
+    identity = Qwen38IOCacheIdentity(
+        checkpoint_revision=PINNED_CHECKPOINT_REVISION,
+        checkpoint_config_sha256=CONFIG_SHA256,
+        checkpoint_file_manifest_sha256=CHECKPOINT_FILE_MANIFEST_SHA256,
+        checkpoint_hash_manifest_sha256=PINNED_TENSOR_MANIFEST_SHA256,
+        tt_metal_revision=harness.tt_metal_sha,
+        ttnn_runtime_sha256=sha256_of(extension),
+        mesh_shape=MESH_SHAPE,
+        physical_ids=harness.contract.physical_ids,
+    )
+    root = tmp_path if harness.caches is None else harness.caches / harness.cache_label / "model-io"
+    weights = Qwen38TTNNModelIOWeights.from_checkpoint(
+        harness.checkpoint,
+        harness.placement,
+        mesh,
+        harness.contract,
+        Qwen38IOCache(root, identity, harness.contract),
+        lm_head_dtype=default_dense_weight_plan().dtype("lm_head"),
+    )
+    workers, _ = qualify_decode_dram_workers(mesh, DEFAULT_WORKERS_PER_DRAM_BANK)
+    model_io = Qwen38TTNNModelIO(
+        mesh,
+        harness.contract,
+        weights,
+        tt_ccl=_Qwen38LazyTTCCL(mesh),
+        collective_topology=harness.topology,
+        decode_dram_workers_per_bank=workers,
+    )
+    (attn_gr, attn_reference), (mlp_gr, mlp_reference) = (_gr_pair(harness, block) for block in ("attn", "mlp"))
+    mixer_weights = Qwen38TTNNFinalMixerWeights.from_checkpoint(
+        harness.checkpoint,
+        harness.placement,
+        mesh,
+        harness.contract,
+        harness.component_cache_root,
+        namespace="backbone",
+        tt_metal_sha=harness.tt_metal_sha,
+        weight_dtype=default_dense_weight_plan().dtype("final_mixer"),
+    )
+    mixer = Qwen38TTNNFinalMixer(mesh, harness.contract, mixer_weights, collective_topology=harness.topology)
+    mixer_reference = Qwen38FinalMixer(Qwen38FinalMixerSource.from_checkpoint(harness.checkpoint, harness.placement))
+    lm_head_weight = harness.checkpoint.tensor(LM_HEAD_NAME).float()
+
+    token = 151644
+    for step in range(4):
+        # device: one enqueued chain
+        token_row = model_io.embedding.upload_token_row(token)
+        hidden = model_io.embedding.embed_device_token(token_row)
+        residual = ttnn.repeat_interleave(hidden, repeats=RESIDUAL_BRANCHES, dim=1)
+        block, state = attn_gr.read(residual)
+        residual = attn_gr.write(block, state)
+        block, state = mlp_gr.read(residual)
+        residual = mlp_gr.write(block, state)
+        final = mixer(residual)
+        logits = model_io.lm_head(final)
+        candidates = model_io.lm_head.greedy_candidates(logits)
+        device_row = model_io.lm_head.resolve_greedy_on_device(candidates)
+        device_logits = torch.cat(
+            [ttnn.to_torch(local).float() for local in ttnn.get_device_tensors(logits.tensor)], dim=3
+        ).flatten()
+        got_residual = harness.download_sharded(residual).reshape(1, 1, RESIDUAL_WIDTH)
+        device_token = int(harness.download_replicated(device_row).flatten()[0].item())
+
+        # oracle: the same chain on the CPU
+        embedded = harness.checkpoint.tensor_rows(EMBEDDING_NAME, torch.tensor([[token]], dtype=torch.long))
+        host_residual = embedded.repeat(1, 1, RESIDUAL_BRANCHES)
+        host_block, host_state = attn_reference.read(host_residual)
+        host_residual = attn_reference.write(host_block, host_state)
+        host_block, host_state = mlp_reference.read(host_residual)
+        host_residual = mlp_reference.write(host_block, host_state)
+        host_logits = F.linear(mixer_reference(host_residual).float(), lm_head_weight).flatten()
+        residual_score, logit_score = pcc(got_residual, host_residual), pcc(device_logits, host_logits)
+        reference_top = int(torch.argmax(host_logits))
+        gap = float(host_logits[reference_top] - host_logits[device_token])
+        logger.info(
+            f"TP{TP_SIZE} chain step {step} token {token}: residual PCC {residual_score:.6f}, logits PCC "
+            f"{logit_score:.6f}, device greedy {device_token} (reference {reference_top}, gap {gap:.4f})"
+        )
+        for tensor in (token_row, residual, final, logits.tensor, candidates.local_indices, candidates.local_values):
+            ttnn.deallocate(tensor)
+        ttnn.deallocate(device_row)
+        assert device_token == int(torch.argmax(device_logits)), "device greedy differs from its own logits"
+        assert residual_score >= GR_PCC and logit_score >= LM_HEAD_PCC and gap < 0.25
+        token = device_token
+    mixer_weights.deallocate()

@@ -364,7 +364,7 @@ def _no_fabric(name: str) -> None:
         raise RuntimeError(f"{name} on the 1x1 mesh: TP1 runs no collective (contracts.tp_all_gather & co)")
 
 
-def _all_gather(tensor, *, dim, cluster_axis, memory_config=None):
+def _all_gather(tensor, *, dim, cluster_axis, memory_config=None, **_options):
     _no_fabric("all_gather")
     full = torch.cat(tensor.torch_shards(), dim=dim)
     return FakeTensor([full.clone() for _ in range(TP)], tensor.dtype, tensor.layout)
@@ -647,7 +647,7 @@ def _device_sum(t, acc) -> torch.Tensor:
 
 
 def _all_reduce(acc):
-    def op(t, *, cluster_axis, memory_config=None, topology=None):
+    def op(t, *, cluster_axis, memory_config=None, topology=None, **_options):
         _no_fabric("all_reduce")
         total = _device_sum(t, acc)
         return FakeTensor([total.clone() for _ in range(TP)], t.dtype, t.layout)
@@ -656,7 +656,7 @@ def _all_reduce(acc):
 
 
 def _reduce_scatter(acc):
-    def op(t, *, dim, cluster_axis, memory_config=None, topology=None):
+    def op(t, *, dim, cluster_axis, memory_config=None, topology=None, **_options):
         _no_fabric("reduce_scatter")
         total = _device_sum(t, acc)
         return FakeTensor([piece.clone() for piece in torch.chunk(total, TP, dim=dim)], t.dtype, t.layout, dim)

@@ -81,6 +81,19 @@ DECODE_TRACE_RESERVE_BYTES_PER_DEVICE = {1: 224 << 20, 2: 192 << 20, 4: 0}
 # The 32- and 128-row chunk bodies' segmented traces (QWEN38_HYBRID_CHUNK_TRACES), on top: measured with the fused
 # GDN TP2 148 MB = 141 MiB, TP1 171 MB = 163 MiB (before it: 160 / 182 MB).
 CHUNK_TRACE_RESERVE_BYTES_PER_DEVICE = {1: 192 << 20, 2: 160 << 20, 4: 0}
+# U6 (MTP): with ``--mtp k`` the segmented traces grow by the MTP pass loop's bodies, per verify form captured (``fused``:
+# verify + commit + draft; ``split``: head + tail + draft; ``sampled``: the device-decided verify + draft), and by the
+# MTP layer's rows the decode and chunk traces then carry (``rows``). Measured on the server chain's open (k = 4, the MTP
+# layer resident; q38fn/main 6a20b362 + U6): TP2 (19 offloaded) fused 42.3 MB = 40.3 MiB, split 50.3 MB = 48.0 MiB,
+# sampled 42.0 MB = 40.1 MiB; TP1 (39 offloaded) 46.9 / 63.2 / 46.5 MB = 44.7 / 60.2 / 44.4 MiB. The decode + chunk traces
+# with MTP minus without: TP2 9.7 MB, TP1 9.1 MB (an upper bound: it also holds the cuts of the layers the MTP layer and
+# its states moved to the CPU). Rounded up like the decode and chunk terms.
+MTP_TRACE_RESERVE_BYTES_PER_DEVICE = {
+    1: {"rows": 16 << 20, "fused": 56 << 20, "split": 68 << 20, "sampled": 56 << 20},
+    2: {"rows": 16 << 20, "fused": 48 << 20, "split": 56 << 20, "sampled": 48 << 20},
+    4: {"rows": 0, "fused": 0, "split": 0, "sampled": 0},
+}
+MTP_TRACE_FORMS = ("fused", "split", "sampled")
 
 
 def expert_layer_bytes_per_device(tp_size: int = TP_SIZE) -> int:
@@ -253,13 +266,32 @@ def chunk_traces_from_env() -> bool:
     return value == "1"
 
 
+def mtp_trace_reserve_bytes_per_device(tp_size: int = TP_SIZE, *, forms: tuple[str, ...] = ()) -> int:
+    """U6 (MTP): the traced MTP chain's extra trace DRAM per device for the verify ``forms`` captured (``fused`` always
+    first; ``split`` with sampling; ``sampled`` with the device acceptance): the MTP layer's rows in the decode and chunk
+    traces plus each form's bodies. 0 without forms."""
+
+    forms = tuple(forms)
+    if not forms:
+        return 0
+    if forms[0] != "fused" or len(set(forms)) != len(forms) or any(form not in MTP_TRACE_FORMS for form in forms):
+        raise ValueError(f"MTP verify forms must start with 'fused' and come from {MTP_TRACE_FORMS}, got {forms!r}")
+    table = MTP_TRACE_RESERVE_BYTES_PER_DEVICE[tp_size]
+    return table["rows"] + sum(table[form] for form in forms)
+
+
 def trace_reserve_bytes_per_device(
-    tp_size: int = TP_SIZE, *, traced: bool | None = None, chunks: bool | None = None
+    tp_size: int = TP_SIZE,
+    *,
+    traced: bool | None = None,
+    chunks: bool | None = None,
+    mtp_forms: tuple[str, ...] = (),
 ) -> int:
     """DRAM per device the segmented traces take after the placement (trace buffers, the readbacks, the retained HEAD
     handoffs): ``QWEN38_HYBRID_TRACE_RESERVE_MIB`` when set, else the measured composed-chain size at this TP (fused
     kernels only shrink it) of the decode traces and, with ``chunks`` (default: ``QWEN38_HYBRID_CHUNK_TRACES``), the
-    32- / 128-row chunk traces; 0 for the eager decode."""
+    32- / 128-row chunk traces, plus with ``mtp_forms`` (U6: ``--mtp k``) the MTP pass loop's bodies
+    (:func:`mtp_trace_reserve_bytes_per_device`); 0 for the eager decode."""
 
     if traced is None:
         traced = decode_traced_from_env()
@@ -274,7 +306,8 @@ def trace_reserve_bytes_per_device(
     if chunks is None:
         chunks = chunk_traces_from_env()
     chunk_bytes = CHUNK_TRACE_RESERVE_BYTES_PER_DEVICE[tp_size] if chunks else 0
-    return DECODE_TRACE_RESERVE_BYTES_PER_DEVICE[tp_size] + chunk_bytes
+    mtp_bytes = mtp_trace_reserve_bytes_per_device(tp_size, forms=mtp_forms)
+    return DECODE_TRACE_RESERVE_BYTES_PER_DEVICE[tp_size] + chunk_bytes + mtp_bytes
 
 
 def workspace_bytes_from_env(default: int | None = None) -> int:
@@ -558,8 +591,11 @@ __all__ = [
     "MTP_MOE_LAYER",
     "RESIDENT_MTP_ENV",
     "mtp_resident_from_env",
+    "mtp_trace_reserve_bytes_per_device",
     "DECODE_ENV",
     "CHUNK_TRACE_RESERVE_BYTES_PER_DEVICE",
+    "MTP_TRACE_FORMS",
+    "MTP_TRACE_RESERVE_BYTES_PER_DEVICE",
     "DECODE_TRACE_RESERVE_BYTES_PER_DEVICE",
     "DEFAULT_WORKSPACE_BYTES_PER_DEVICE",
     "TRACE_RESERVE_ENV",

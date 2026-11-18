@@ -144,6 +144,9 @@ FUSED_TP_ADMITTED = TP_SIZE == 4
 # TP2, +65 us TP1), so the chain serves.
 ROWS_SCORE_FUSED_ROWS = (CHUNK_ROWS,) if TP_SIZE == 4 else (CHUNK_ROWS, LONG_CHUNK_ROWS)
 ROWS_SELECTION_FUSED_ROWS = (CHUNK_ROWS,) if TP_SIZE == 4 else ()
+# U6 (MTP): the verify rows' main tail program (qsa_rows main_tail_rows) has TP4's KV stage only; at TP2 / TP1 the
+# MTP verify body keeps the composed projections and packed KV write.
+ROWS_MAIN_TAIL_FUSED = TP_SIZE == 4
 
 MAX_CONTEXT = 262144
 MAX_COMPRESSED_BLOCKS = MAX_CONTEXT // COMPRESS_RATIO
@@ -6727,7 +6730,7 @@ class Qwen38TTNNQSA:
         _deallocate(index_query)
         sparse_indices = self._materialize_rows_chunk(masked_scores, verify.chunk, constants)
 
-        if self._rows_fused is not None and verify.position is not None:
+        if self._rows_fused is not None and verify.position is not None and ROWS_MAIN_TAIL_FUSED:
             sparse_query, gate, qg_ws = self._main_tail_rows_step(full_hidden, cos, sin, state, verify, constants)
             local_attention = self._sparse_value_attention_rows(
                 None, gate, sparse_indices, state, constants, sparse_query=sparse_query, qg_ws=qg_ws

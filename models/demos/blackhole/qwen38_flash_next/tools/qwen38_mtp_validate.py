@@ -3,7 +3,8 @@
 
 """MTP drafting on the hybrid (TP1 / TP2) chain, end to end on hardware (U6).
 
-Opens the chat chain as the server does with ``--mtp K`` (eager decode, CPU-offloaded experts, the MTP layer's MoE in
+Opens the chat chain as the server does with ``--mtp K`` (the segmented decode traces and the MTP pass loop's
+segmented bodies, or with ``QWEN38_HYBRID_DECODE=eager`` the eager bodies; CPU-offloaded experts, the MTP layer's MoE in
 the residency map, optionally the streamed prefill with its slab forms) and runs, on one chain:
 
 ``greedy``   the acceptance record's prompt, ``--steps`` greedy tokens through the MTP pass loop, and the same request
@@ -18,7 +19,8 @@ the residency map, optionally the streamed prefill with its slab forms) and runs
              MTP layer's rows as the 49th layer, slabs included), then ``--long-steps`` greedy MTP tokens and the same
              on the 1-row loop: the tokens per pass shows that the MTP layer consumed the prompt.
 
-Writes ``mtp.json`` under ``--out``. Run under ``/data/tools/tt-hw`` with ``QWEN38_TP=1|2`` (``run-device.sh``'s
+``--mtp 0`` opens the same chain without MTP (its residency, the 1-row loop only): the non-MTP baseline of the same
+requests. Writes ``mtp.json`` under ``--out``. Run under ``/data/tools/tt-hw`` with ``QWEN38_TP=1|2`` (``run-device.sh``'s
 environment).
 """
 
@@ -136,9 +138,9 @@ def run(args: argparse.Namespace) -> None:
             sampling=args.sampled,
             long_chunks=True,
             slab_rows=(hybrid_slab_rows() or None) if streamed else None,
-            mtp=args.mtp,
-            mtp_sampled=args.sampled,
-            mtp_device_accept=args.device_accept,
+            mtp=args.mtp or None,
+            mtp_sampled=args.sampled and bool(args.mtp),
+            mtp_device_accept=args.device_accept and bool(args.mtp),
             streamed_prefill_cq=1 if streamed else None,
         )
         report["startup"] = {
@@ -147,11 +149,23 @@ def run(args: argparse.Namespace) -> None:
             "streamed_warm": chain.streamed_warm,
         }
         report["residency"] = chain.expert_residency
-        report["mtp_admission"] = chain.mtp.admission
+        report["mtp_admission"] = None if chain.mtp is None else chain.mtp.admission
+        report["decode"] = "segmented-traces" if chain.segmented else "eager"
+        report["mtp_traces"] = {
+            "dram_bytes_per_bank": None if chain.mtp is None else dict(chain.mtp.trace_dram_bytes_per_bank),
+            "capture_ms": None if chain.mtp is None else dict(chain.mtp.capture_ms),
+            "decode_trace_dram_bytes_per_bank": chain.decode_trace_dram_bytes_per_bank,
+            "chunk_trace_dram_bytes_per_bank": chain.chunk_trace_dram_bytes_per_bank,
+        }
+        _log("mtp_traces", decode=report["decode"], **report["mtp_traces"])
         # which GDN rows form the verify takes: the fold (gdn_rows_scan's prefix states attached), the wrap or the chain
         from models.demos.blackhole.qwen38_flash_next.ttnn.fused import gdn_rows_scan
 
-        gdn_rows = [layer.attention for layer in chain.mtp.verify.layers if hasattr(layer.attention, "scan_buffers")]
+        gdn_rows = (
+            []
+            if chain.mtp is None
+            else [layer.attention for layer in chain.mtp.verify.layers if hasattr(layer.attention, "scan_buffers")]
+        )
         report["verify_gdn_rows"] = {
             "layers": len(gdn_rows),
             "fold": sum(gdn_rows_scan.buffers_of(rows) is not None for rows in gdn_rows),
@@ -162,13 +176,49 @@ def run(args: argparse.Namespace) -> None:
         save()
         session = Qwen38ChatSession(chain, template, prefill_mode="chunked")
         experts = chain.construction.builder.expert_streamer
-        bodies = chain.mtp.eager_bodies
+        bodies = None if chain.mtp is None else chain.mtp.eager_bodies
+        replayer = chain.segment_replayer
+        # the pass loop's host segments (verify / draft / commit launches, readbacks), summed over a request's passes
+        pass_segments: dict[str, int] = {}
+        if chain.mtp is not None:
+            record_pass = chain.mtp.record
+
+            def record(pass_record):
+                for name, value in pass_record.segments_ns.items():
+                    pass_segments[name] = pass_segments.get(name, 0) + value
+                return record_pass(pass_record)
+
+            chain.mtp.record = record
+        # the CPU MoE per call by row count (1: decode steps and drafts; k + 1 = 5: the verify; 32 / 128: prefill), with
+        # the distinct experts it reads per call (up to rows x 10)
+        routed_by_rows: dict[int, list[int]] = {}
+        if experts.routed is not None:
+            routed_inner = experts.routed
+
+            class RoutedByRows:
+                counters = routed_inner.counters
+
+                def __call__(self, layer, hidden, indices, scores, out=None):
+                    started_ns = time.perf_counter_ns()
+                    result = routed_inner(layer, hidden, indices, scores, out=out)
+                    elapsed = time.perf_counter_ns() - started_ns
+                    entry = routed_by_rows.setdefault(int(hidden.shape[0]), [0, 0, 0])
+                    entry[0] += 1
+                    entry[1] += elapsed
+                    entry[2] += int(indices.reshape(-1).unique().numel())
+                    return result
+
+            experts.routed = RoutedByRows()
 
         def complete(prompt: list[int], steps: int, *, speculative: bool, sampling=None) -> dict[str, Any]:
             session.reset()
             if experts.routed is not None:
                 experts.routed.counters.reset()
             before = None if bodies is None else dict(bodies.timings_ns)
+            pass_segments.clear()
+            routed_by_rows.clear()
+            if replayer is not None:
+                replayer.counters.reset()  # after the prefill below too: reset again once the first token is out
             completion = session.complete(
                 prompt, steps, stop_ids=(), prefill_mode="chunked", speculative=speculative, sampling=sampling
             )
@@ -186,6 +236,26 @@ def run(args: argparse.Namespace) -> None:
             }
             if experts.routed is not None:
                 entry["cpu_moe"] = experts.routed.counters.snapshot()
+            if replayer is not None:
+                # prefill included (chunk traces); the per-token figures divide by the decoded tokens
+                entry["segments"] = replayer.counters.snapshot()
+                entry["segments_per_token"] = {
+                    name: round(value, 4) for name, value in replayer.counters.per(max(tokens, 1)).items()
+                }
+            if routed_by_rows:
+                entry["cpu_moe_by_rows"] = {
+                    rows: {
+                        "calls": calls,
+                        "ms_per_call": round(ns / 1e6 / calls, 4),
+                        "distinct_experts_per_call": round(distinct / calls, 2),
+                    }
+                    for rows, (calls, ns, distinct) in sorted(routed_by_rows.items())
+                }
+            if speculative and pass_segments:
+                passes = (completion.mtp or {}).get("passes") or 1
+                entry["pass_segments_ms_per_pass"] = {
+                    name: round(value / 1e6 / passes, 3) for name, value in sorted(pass_segments.items())
+                }
             if bodies is not None and speculative:
                 entry["eager_bodies_ms"] = {
                     name: round((bodies.timings_ns[name] - before[name]) / 1e6, 1) for name in bodies.timings_ns
@@ -230,6 +300,16 @@ def run(args: argparse.Namespace) -> None:
             prompt = [int(token) for token in record["prompt_token_ids"]]
             oracle_path = oracle_root / f"oracle-{name}" / "oracle.json"
             oracle = json.loads(oracle_path.read_text()) if oracle_path.exists() else None
+            if chain.mtp is None:  # the baseline: the 1-row loop only
+                plain = complete(prompt, steps, speculative=False)
+                reference = [int(t) for t in record["generated_token_ids"]][:steps]
+                result = {
+                    "mtp": None,
+                    "one_row": plain,
+                    "one_row_vs_record_first_divergence": first_divergence(plain["token_ids"], reference),
+                }
+                _log("compare", record=name, **{key: value for key, value in result.items() if key != "one_row"})
+                return result
             drafted = complete(prompt, steps, speculative=True)
             plain = complete(prompt, steps, speculative=False)
             reference = [int(t) for t in record["generated_token_ids"]][:steps]
@@ -324,14 +404,16 @@ def run(args: argparse.Namespace) -> None:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--out", required=True)
-    parser.add_argument("--mtp", type=int, default=4, choices=(3, 4, 5))
+    parser.add_argument("--mtp", type=int, default=4, choices=(0, 3, 4, 5), help="0: the non-MTP baseline")
     parser.add_argument("--prompt", default="json")
     parser.add_argument("--steps", type=int, default=96)
     parser.add_argument("--phases", nargs="*", default=["greedy"])
     parser.add_argument("--records", nargs="*", default=["chat", "code", "math", "story"])
     parser.add_argument("--sampled", action="store_true", help="open with sampling and the split verify")
     parser.add_argument(
-        "--device-accept", action="store_true", help="also the device-decided sampled form (fused/mtp_accept); needs --sampled"
+        "--device-accept",
+        action="store_true",
+        help="also the device-decided sampled form (fused/mtp_accept); needs --sampled",
     )
     parser.add_argument("--sampled-steps", type=int, default=48)
     parser.add_argument("--streamed", action="store_true", help="the server's chain: streamed prefill + slab forms")

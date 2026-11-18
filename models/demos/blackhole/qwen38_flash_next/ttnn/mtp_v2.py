@@ -1383,12 +1383,26 @@ def forward_verify(
         model._mark_poisoned("forward_verify", processed_layers, error)
 
 
-def _capture_trace(mesh_device, cq_id: int, body: Callable[[], Any]) -> tuple[int, Any]:
+def _capture_trace(
+    mesh_device, cq_id: int, body: Callable[[], Any], *, recorder: Any = None, label: str = "mtp body"
+) -> tuple[Any, Any]:
     """One trace capture around ``body`` on ``cq_id``; returns the trace id and the body's result.
 
     When the body raises, the capture is ended and the trace released before the error propagates: a mesh closed with
-    a capture still open never returns."""
+    a capture still open never returns.
 
+    ``recorder`` (``segments.Qwen38SegmentRecorder``, the hybrid TP1 / TP2 chain): the body is captured as one segmented
+    trace instead, cut at every offloaded layer's host-routed MoE (the caller routes the expert owner's host-routed
+    layers to the recorder: ``Qwen38HybridExperts.segmented``); the trace id is then the ``Qwen38SegmentedTrace`` (the
+    recorder releases every segment of a failed capture)."""
+
+    if recorder is not None:
+        if recorder.cq_id != cq_id:
+            raise ValueError(f"the segment recorder captures on cq {recorder.cq_id}, not {cq_id}")
+        result = None
+        with recorder.capture(label) as segmented:
+            result = body()
+        return segmented, result
     trace_id = ttnn.begin_trace_capture(mesh_device, cq_id=cq_id)
     try:
         result = body()
@@ -1413,7 +1427,8 @@ def capture_verify(
     catch_up: bool,
     guard: Callable[[str], AbstractContextManager[Any]],
     cq_id: int = 0,
-) -> tuple[int, Qwen38TTNNVerifyOutput]:
+    recorder: Any = None,
+) -> tuple[Any, Qwen38TTNNVerifyOutput]:
     """Capture one verify body (``catch_up`` False for the first pass after a seed, True after); returns the trace id
     and the output whose readback address every replay rewrites. Capture records without executing."""
 
@@ -1423,7 +1438,9 @@ def capture_verify(
             with guard(f"verify capture catch_up={catch_up}"):
                 return forward_verify(model, verify, state, catch_up=catch_up)
 
-        trace_id, output = _capture_trace(model.mesh_device, cq_id, _body)
+        trace_id, output = _capture_trace(
+            model.mesh_device, cq_id, _body, recorder=recorder, label=f"mtp verify catch_up={catch_up}"
+        )
     return trace_id, output
 
 
@@ -1663,14 +1680,17 @@ def capture_verify_head(
     catch_up: bool,
     guard: Callable[[str], AbstractContextManager[Any]],
     cq_id: int = 0,
-) -> tuple[int, Qwen38TTNNVerifyHeadOutput]:
+    recorder: Any = None,
+) -> tuple[Any, Qwen38TTNNVerifyHeadOutput]:
     with corruptible_allocation_scope(model.mesh_device):
 
         def _body():
             with guard(f"verify head capture catch_up={catch_up}"):
                 return forward_verify_head(model, verify, state, catch_up=catch_up)
 
-        trace_id, output = _capture_trace(model.mesh_device, cq_id, _body)
+        trace_id, output = _capture_trace(
+            model.mesh_device, cq_id, _body, recorder=recorder, label=f"mtp verify head catch_up={catch_up}"
+        )
     return trace_id, output
 
 
@@ -1683,7 +1703,8 @@ def capture_verify_tail(
     catch_up: bool,
     guard: Callable[[str], AbstractContextManager[Any]],
     cq_id: int = 0,
-) -> tuple[int, Qwen38TTNNVerifyOutput]:
+    recorder: Any = None,
+) -> tuple[Any, Qwen38TTNNVerifyOutput]:
     """Capture the tail after the head whose roots it reads; the draft body is captured after this tail's output."""
 
     with corruptible_allocation_scope(model.mesh_device):
@@ -1692,7 +1713,9 @@ def capture_verify_tail(
             with guard(f"verify tail capture catch_up={catch_up}"):
                 return forward_verify_tail(model, verify, state, head, catch_up=catch_up)
 
-        trace_id, output = _capture_trace(model.mesh_device, cq_id, _body)
+        trace_id, output = _capture_trace(
+            model.mesh_device, cq_id, _body, recorder=recorder, label=f"mtp verify tail catch_up={catch_up}"
+        )
     return trace_id, output
 
 
@@ -1895,7 +1918,8 @@ def capture_verify_sampled(
     catch_up: bool,
     guard: Callable[[str], AbstractContextManager[Any]],
     cq_id: int = 0,
-) -> tuple[int, Qwen38TTNNVerifyOutput]:
+    recorder: Any = None,
+) -> tuple[Any, Qwen38TTNNVerifyOutput]:
     """Capture the device-decided sampled pass as one trace; the draft body is captured after its output (the row it
     lands), the policy and the uniforms the program reads are host-written before every replay."""
 
@@ -1905,7 +1929,9 @@ def capture_verify_sampled(
             with guard(f"verify sampled capture catch_up={catch_up}"):
                 return forward_verify_sampled(model, verify, state, constants, catch_up=catch_up)
 
-        trace_id, output = _capture_trace(model.mesh_device, cq_id, _body)
+        trace_id, output = _capture_trace(
+            model.mesh_device, cq_id, _body, recorder=recorder, label=f"mtp verify sampled catch_up={catch_up}"
+        )
     return trace_id, output
 
 
@@ -1968,14 +1994,15 @@ def capture_commit(
     *,
     guard: Callable[[str], AbstractContextManager[Any]],
     cq_id: int = 0,
-) -> int:
+    recorder: Any = None,
+) -> Any:
     with corruptible_allocation_scope(model.mesh_device):
 
         def _body():
             with guard("commit capture"):
                 forward_commit(model, verify, state)
 
-        trace_id, _ = _capture_trace(model.mesh_device, cq_id, _body)
+        trace_id, _ = _capture_trace(model.mesh_device, cq_id, _body, recorder=recorder, label="mtp commit")
     return trace_id
 
 
@@ -2166,14 +2193,17 @@ def capture_draft_history(
     *,
     guard: Callable[[str], AbstractContextManager[Any]],
     cq_id: int = 0,
-) -> int:
+    recorder: Any = None,
+) -> Any:
     with corruptible_allocation_scope(model.mesh_device):
 
         def _body():
             with guard(f"draft history capture k={verify.drafts}"):
                 forward_draft_history(model, verify, draft)
 
-        trace_id, _ = _capture_trace(model.mesh_device, cq_id, _body)
+        trace_id, _ = _capture_trace(
+            model.mesh_device, cq_id, _body, recorder=recorder, label=f"mtp draft history k={verify.drafts}"
+        )
     return trace_id
 
 
@@ -2323,8 +2353,9 @@ def capture_draft(
     *,
     guard: Callable[[str], AbstractContextManager[Any]],
     cq_id: int = 0,
+    recorder: Any = None,
     derive_history: bool = True,
-) -> int:
+) -> Any:
     """Capture the draft body (after the verify body whose readback address it reads); returns the trace id."""
 
     with corruptible_allocation_scope(model.mesh_device):
@@ -2333,7 +2364,9 @@ def capture_draft(
             with guard(f"draft capture k={verify.drafts}"):
                 forward_draft(model, verify, draft, state, verify_output, derive_history=derive_history)
 
-        trace_id, _ = _capture_trace(model.mesh_device, cq_id, _body)
+        trace_id, _ = _capture_trace(
+            model.mesh_device, cq_id, _body, recorder=recorder, label=f"mtp draft k={verify.drafts}"
+        )
     return trace_id
 
 
@@ -2841,9 +2874,7 @@ class Qwen38TTNNMTPEagerBodies:
         self.accept_constants = accept_constants
         self.clock_ns = clock_ns
         self.verify_output = Qwen38TTNNVerifyOutput(readback=None, active=False)
-        self.head_output = (
-            None if verify.split is None else Qwen38TTNNVerifyHeadOutput(None, None, None, active=False)
-        )
+        self.head_output = None if verify.split is None else Qwen38TTNNVerifyHeadOutput(None, None, None, active=False)
         self.traces = Qwen38TTNNMTPTraces(verify_first=EAGER_VERIFY_FIRST, draft=EAGER_DRAFT, commit=EAGER_COMMIT)
         self.split_traces = (
             None

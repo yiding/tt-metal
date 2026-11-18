@@ -162,7 +162,9 @@ def test_the_mixer_normalizes_the_whole_10240_wide_hidden_row_at_every_tp(verify
 
     def rms(x, scale):
         x = x.float()
-        return (x * torch.rsqrt(x.square().mean(dim=-1, keepdim=True) + 1e-6) * scale.reshape(x.shape[-1])).to(BF16.torch)
+        return (x * torch.rsqrt(x.square().mean(dim=-1, keepdim=True) + 1e-6) * scale.reshape(x.shape[-1])).to(
+            BF16.torch
+        )
 
     e = rms(embedding.reshape(1, 2560), scale_e).float() @ fc_e.reshape(2560, 2560).float()
     # the device's flattened layout: device d's four branch slices side by side; the RMS spans all of them
@@ -194,3 +196,252 @@ def test_the_residency_budget_sees_the_verify_folds_prefix_states() -> None:
     assert states < placement
     # the eager admission records the fold's term and the states the placement saw
     assert '"fold_prefix_states_bytes_per_bank": (' in opened and 'mtp_admission["states_bytes_per_bank"]' in opened
+
+
+# --------------------------------------------------------------------------- the traced MTP chain (U1's segments)
+
+
+def test_mtp_captures_record_segmented_traces_through_a_recorder(monkeypatch) -> None:
+    """With a ``segments.Qwen38SegmentRecorder`` every MTP capture helper records its body as one segmented trace (the
+    recorder's capture, no plain trace capture) and returns it in place of the trace id."""
+
+    import inspect
+
+    from models.demos.blackhole.qwen38_flash_next.ttnn import mtp_v2
+
+    for name in (
+        "capture_verify",
+        "capture_verify_head",
+        "capture_verify_tail",
+        "capture_verify_sampled",
+        "capture_commit",
+        "capture_draft_history",
+        "capture_draft",
+    ):
+        assert inspect.signature(getattr(mtp_v2, name)).parameters["recorder"].default is None, name
+
+    def no_plain_capture(*_args, **_kwargs):
+        raise AssertionError("a recorder's body is not captured as a plain trace")
+
+    monkeypatch.setattr(mtp_v2.ttnn, "begin_trace_capture", no_plain_capture)
+    labels = []
+
+    class Recorder:
+        cq_id = 0
+
+        @contextmanager
+        def capture(self, label):
+            labels.append(label)
+            yield "segmented"
+
+    trace, result = mtp_v2._capture_trace("mesh", 0, lambda: "output", recorder=Recorder(), label="mtp verify")
+    assert (trace, result, labels) == ("segmented", "output", ["mtp verify"])
+    with pytest.raises(ValueError, match="cq 0, not 1"):  # allow-pytest.raises: contract
+        mtp_v2._capture_trace("mesh", 1, lambda: None, recorder=Recorder())
+
+
+def _segmented_handle(*trace_ids):
+    from unittest import mock
+
+    from models.demos.blackhole.qwen38_flash_next.ttnn import segments
+
+    handle = mock.Mock(spec=segments.Qwen38SegmentedReplay)
+    handle.trace_ids = tuple(trace_ids)
+    handle.trace = mock.Mock()
+    return handle
+
+
+def test_the_traced_hybrid_chain_replays_and_lists_its_segmented_mtp_bodies(monkeypatch) -> None:
+    """The MTP forms hold segmented replay handles: the chain's replay runs one and waits on an event (callable under
+    the loop guard), its enqueue runs one non-blocking, the trace ids list every segment once (the shared commit too)
+    and close releases each handle once."""
+
+    from models.demos.blackhole.qwen38_flash_next.tools import qwen38_chat_session as session_module
+    from models.demos.blackhole.qwen38_flash_next.ttnn import mtp_v2
+
+    verify, commit, draft = _segmented_handle(1, 2, 3), _segmented_handle(4), _segmented_handle(5)
+    head, tail, split_draft = _segmented_handle(6, 7), _segmented_handle(8, 9), _segmented_handle(10)
+    mtp = object.__new__(session_module.Qwen38ChainMTP)
+    mtp.eager_bodies = None
+    mtp.traces = mtp_v2.Qwen38TTNNMTPTraces(verify_first=verify, draft=draft, commit=commit)
+    mtp.split_traces = mtp_v2.Qwen38TTNNMTPTraces(
+        verify_first=None, draft=split_draft, commit=commit, verify_head=head, verify_tail=tail
+    )
+    mtp.sampled_traces = None
+    assert mtp.captured_trace_ids() == list(range(1, 11))  # verify, commit, draft, head, tail, split draft
+    assert mtp.segmented_handles() == [verify, commit, draft, head, tail, split_draft]
+
+    events = []
+    monkeypatch.setattr(
+        session_module.ttnn, "record_event", lambda mesh, cq_id: events.append(("record", cq_id)) or "e"
+    )
+    monkeypatch.setattr(session_module.ttnn, "event_synchronize", lambda event: events.append(("wait", event)))
+
+    def no_trace_id(*_args, **_kwargs):
+        raise AssertionError("a segmented body is not a trace id")
+
+    monkeypatch.setattr(session_module.ttnn, "_ttnn_execute_trace", no_trace_id)
+    chain = SimpleNamespace(mesh="mesh")
+    session_module.Qwen38TracedChain._replay(chain, commit)
+    commit.replay.assert_called_once_with(blocking=False)
+    assert events == [("record", 0), ("wait", "e")]
+    session_module.Qwen38TracedChain._enqueue(chain, verify)
+    verify.replay.assert_called_once_with(blocking=False)
+    assert len(events) == 2
+
+
+def test_the_segmented_decode_steps_write_the_mtp_rows_input() -> None:
+    """A segmented HEAD of an MTP chain writes the MTP row's next token when the session has not (a device-token step)
+    and its TAIL consumes it, as the TP4 HEAD / TAIL traces do."""
+
+    from unittest import mock
+
+    from models.demos.blackhole.qwen38_flash_next.tools.qwen38_chat_session import Qwen38TracedChain
+
+    trace = SimpleNamespace(segments=5, label="t")
+    chain = object.__new__(Qwen38TracedChain)
+    chain.segment_captures = [SimpleNamespace(trace=trace, head_cursor=2)] * 4
+    chain.segment_replayer = mock.Mock()
+    chain.segment_replayer.run.side_effect = [2, 5, 2, 5]
+    chain._segment_cursor = None
+    chain.eager = True
+    chain.mtp = SimpleNamespace(step_written=False, step_inputs=mock.Mock())
+    chain.execute_head(1)
+    chain.mtp.step_inputs.write_next_token.assert_called_once_with(None)
+    assert chain.mtp.step_written
+    chain.execute_tail(1)
+    assert not chain.mtp.step_written
+    chain.write_mtp_next_token(17)  # a forced step: the session wrote the next token
+    chain.execute_head(2)
+    assert chain.mtp.step_inputs.write_next_token.call_args_list == [mock.call(None), mock.call(17)]
+    chain.execute_tail(2)
+    assert not chain.mtp.step_written
+
+
+def test_the_traced_hybrid_open_captures_the_mtp_rows_and_bodies_after_its_own() -> None:
+    """Source order of ``Qwen38TracedChain.open``'s segmented captures with MTP: the decode TAIL keeps the MTP inputs
+    (the epilogue's MTP row), each chunk trace runs its MTP extension's rows, the MTP bodies are captured after the
+    chunk traces and before the program-cache and allocation checks; the eager bodies serve the eager decode only."""
+
+    import inspect
+
+    from models.demos.blackhole.qwen38_flash_next.tools import qwen38_chat_session as session_module
+
+    source = inspect.getsource(session_module.Qwen38TracedChain.open)
+    segmented = source[source.index("def capture_segmented_decode") : source.index("def acknowledge_mtp_buffers")]
+    assert "acknowledge_mtp_buffers(chain_mtp)" in segmented
+    assert "retain_mtp_inputs=chain_mtp is not None" in segmented
+    assert "mtp=extension" in segmented and "chain_mtp.long_chunk_extension" in segmented
+    chunks = segmented.index("capture_prefill_chunk_segmented(")
+    bodies = segmented.index("capture_segmented_mtp(chain_mtp, recorder)")
+    checks = segmented.index("program_cache_count(mesh)")
+    assert chunks < bodies < checks < segmented.index("verify_before_replay")
+    assert "if chain_mtp is not None and not segmented_decode:" in source
+    assert "mtp_forms=() if mtp is None else mtp_verify_forms(mtp_sampled, mtp_device_accept)" in source
+
+
+def test_the_mtp_verify_rows_keep_the_composed_qsa_main_tail_off_tp4() -> None:
+    """U3's qsa_rows family serves its chunk programs at TP2 / TP1, but its verify main tail (main_tail_rows) has TP4's
+    KV stage only: the MTP verify body takes the composed projections and packed KV write there."""
+
+    import inspect
+
+    from models.demos.blackhole.qwen38_flash_next.ttnn import qsa
+
+    assert qsa.ROWS_MAIN_TAIL_FUSED == (TP_SIZE == 4)
+    owner = next(
+        value for value in vars(qsa).values() if inspect.isclass(value) and hasattr(value, "forward_verify_generic")
+    )
+    source = inspect.getsource(owner.forward_verify_generic)
+    assert "verify.position is not None and ROWS_MAIN_TAIL_FUSED:" in source
+
+
+def test_the_mtp_trace_reserve_adds_one_term_per_verify_form(monkeypatch) -> None:
+    for name in (hybrid.DECODE_ENV, hybrid.TRACE_RESERVE_ENV, hybrid.CHUNK_TRACES_ENV):
+        monkeypatch.delenv(name, raising=False)
+    for tp in (1, 2):
+        table = hybrid.MTP_TRACE_RESERVE_BYTES_PER_DEVICE[tp]
+        plain = hybrid.trace_reserve_bytes_per_device(tp)
+        assert hybrid.mtp_trace_reserve_bytes_per_device(tp) == 0
+        for forms in (("fused",), ("fused", "split"), ("fused", "split", "sampled")):
+            mtp = table["rows"] + sum(table[form] for form in forms)
+            assert hybrid.mtp_trace_reserve_bytes_per_device(tp, forms=forms) == mtp > 0
+            assert hybrid.trace_reserve_bytes_per_device(tp, mtp_forms=forms) == plain + mtp
+        # the eager decode captures nothing; the override is the whole reserve
+        assert hybrid.trace_reserve_bytes_per_device(tp, traced=False, mtp_forms=("fused",)) == 0
+    monkeypatch.setenv(hybrid.TRACE_RESERVE_ENV, "100")
+    assert hybrid.trace_reserve_bytes_per_device(2, mtp_forms=("fused", "split")) == 100 << 20
+    for forms in (("split",), ("fused", "fused"), ("fused", "lanes")):
+        with pytest.raises(ValueError, match="MTP verify forms"):  # allow-pytest.raises: contract
+            hybrid.mtp_trace_reserve_bytes_per_device(2, forms=forms)
+    assert hybrid.mtp_trace_reserve_bytes_per_device(4, forms=("fused", "split", "sampled")) == 0
+
+
+# The server chain's open on q38fn/main 6a20b362 + U6 (k = 4, streamed prefill with the 2048 / 512 slabs, sampling, all
+# three verify forms; validation/mtp/<run>/mtp.json): the MTP traces' DRAM per bank by form, the decode + chunk traces'
+# DRAM per bank with and without MTP (the difference bounds the MTP rows' term: it also holds the cuts of the layers MTP
+# moved to the CPU), the free DRAM per device at the placement without and with MTP (its components and states
+# allocated first), and the residency the measured chain placed without MTP.
+MEASURED_MTP_TRACES = {
+    # tp2-tr2 / tp2-base (load 5-14)
+    2: {
+        "forms_per_bank": {"fused": 5_288_320, "split": 6_292_544, "sampled": 5_255_552},
+        "decode_and_chunks_per_bank": (19_024_896 + 18_939_648, 18_551_040 + 18_198_528),
+        "free_at_placement": (28_285_644_288, 28_781_440_512),
+        "resident_without_mtp": 32,
+    },
+    # tp1-tr1 / tp1-base (load 9-21)
+    1: {
+        "forms_per_bank": {"fused": 5_858_944, "split": 7_896_128, "sampled": 5_817_984},
+        "decode_and_chunks_per_bank": (24_067_072 + 21_988_096, 23_598_592 + 21_313_792),
+        "free_at_placement": (22_963_705_344, 23_929_998_848),
+        "resident_without_mtp": 11,
+    },
+}
+
+
+@pytest.mark.parametrize("tp", sorted(MEASURED_MTP_TRACES))
+def test_the_mtp_trace_reserve_covers_the_measured_traces_and_sets_the_residency(tp: int, monkeypatch) -> None:
+    """Every MTP reserve term covers what the chain open measured, and with them the budget places MTP on vs off:
+    TP2 30 backbone + the MTP layer vs 32, TP1 9 + the MTP layer vs 11 (the MTP layer takes one slot; its states, weights
+    and traces one more)."""
+
+    for name in (hybrid.DECODE_ENV, hybrid.TRACE_RESERVE_ENV, hybrid.CHUNK_TRACES_ENV):
+        monkeypatch.delenv(name, raising=False)
+    measured = MEASURED_MTP_TRACES[tp]
+    table = hybrid.MTP_TRACE_RESERVE_BYTES_PER_DEVICE[tp]
+    banks = 8
+    for form, per_bank in measured["forms_per_bank"].items():
+        assert table[form] >= per_bank * banks, form
+    with_mtp, without = measured["decode_and_chunks_per_bank"]
+    assert table["rows"] >= (with_mtp - without) * banks
+    # the decode and chunk reserves still cover those traces with the MTP rows in them
+    assert (
+        hybrid.DECODE_TRACE_RESERVE_BYTES_PER_DEVICE[tp] + hybrid.CHUNK_TRACE_RESERVE_BYTES_PER_DEVICE[tp]
+        >= with_mtp * banks
+    )
+    free_on, free_off = measured["free_at_placement"]
+    workspace = hybrid.SLAB_WORKSPACE_BYTES_PER_DEVICE
+    off = hybrid.plan_residency(
+        free_bytes_per_device=free_off,
+        workspace_bytes_per_device=workspace,
+        trace_bytes_per_device=hybrid.trace_reserve_bytes_per_device(tp),
+        tp_size=tp,
+    )
+    assert off.resident == tuple(range(measured["resident_without_mtp"]))
+    plans = {
+        forms: hybrid.plan_residency(
+            free_bytes_per_device=free_on,
+            workspace_bytes_per_device=workspace,
+            trace_bytes_per_device=hybrid.trace_reserve_bytes_per_device(tp, mtp_forms=forms),
+            tp_size=tp,
+            mtp=True,
+            mtp_resident=True,
+        )
+        for forms in (("fused",), ("fused", "split"), ("fused", "split", "sampled"))
+    }
+    on = plans[("fused", "split", "sampled")]
+    backbone = len(on.resident) - 1
+    assert on.resident == (*range(backbone), 48) and on.mtp_layer == "resident"
+    assert backbone == measured["resident_without_mtp"] - 2
+    assert all(plan.resident == on.resident for plan in plans.values())  # the greedy server places the same

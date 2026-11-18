@@ -1922,15 +1922,30 @@ class Qwen38ChainMTP:
 
     def captured_trace_ids(self) -> list[int]:
         """Every captured trace once (the commit is shared by the forms), the fused form's first; none on the eager
-        (hybrid) chain, whose forms hold the eager bodies' pseudo ids."""
+        (hybrid) chain, whose forms hold the eager bodies' pseudo ids. A segmented form (the traced hybrid chain)
+        lists its segments' traces."""
 
         if self.eager_bodies is not None:
             return []
         ids: list[int] = []
         for traces in (self.traces, self.split_traces, self.sampled_traces):
-            if traces is not None:
-                ids.extend(trace_id for trace_id in traces.ids() if trace_id not in ids)
+            for handle in () if traces is None else traces.ids():
+                for trace_id in getattr(handle, "trace_ids", (handle,)):  # a segmented form: its segments' traces
+                    if trace_id not in ids:
+                        ids.append(trace_id)
         return ids
+
+    def segmented_handles(self) -> list[Any]:
+        """U6: the traced hybrid chain's MTP bodies (``segments.Qwen38SegmentedReplay``), each once; [] otherwise."""
+
+        handles: list[Any] = []
+        for traces in (self.traces, self.split_traces, self.sampled_traces):
+            if traces is None:
+                continue
+            for handle in traces.ids():
+                if isinstance(handle, segments_module.Qwen38SegmentedReplay) and all(h is not handle for h in handles):
+                    handles.append(handle)
+        return handles
 
     def record(self, pass_record: mtp_v2.Qwen38TTNNMTPPassRecord) -> mtp_v2.Qwen38TTNNMTPPassRecord:
         self.passes += 1
@@ -2094,6 +2109,8 @@ class Qwen38TracedChain:
             # the HEAD's segments up to the pause, servicing any offloaded layer among them; non-blocking past the last
             if self._segment_cursor is not None:
                 raise Qwen38ChatChainError("segmented HEAD run twice without its TAIL")
+            if self.mtp is not None and not self.mtp.step_written:
+                self.write_mtp_next_token(None)  # U6: a device-token step: the MTP row takes the resolved argmax
             capture = self.segment_captures[residue]
             cursor = self.segment_replayer.run(capture.trace, 0)
             if cursor != capture.head_cursor:
@@ -2122,6 +2139,8 @@ class Qwen38TracedChain:
             end = self.segment_replayer.run(trace, cursor)
             if end != trace.segments:
                 raise Qwen38ChatChainError(f"segmented TAIL stopped at segment {end} of {trace.segments}")
+            if self.mtp is not None:
+                self.mtp.step_written = False
             return
         if self.eager:
             self._eager_tail(residue)
@@ -2327,9 +2346,18 @@ class Qwen38TracedChain:
         return mtp_v2.verify_pass_fits(position, self.built_target.model.allocated_context)
 
     def _replay(self, trace_id: int) -> None:
+        if isinstance(trace_id, segments_module.Qwen38SegmentedReplay):
+            # U6: a segmented MTP body (the traced hybrid chain): the replayer services its cuts; the wait is an event
+            # (a synchronize is not callable under the loop guard)
+            trace_id.replay(blocking=False)
+            ttnn.event_synchronize(ttnn.record_event(self.mesh, cq_id=0))
+            return
         ttnn._ttnn_execute_trace(self.mesh, trace_id, cq_id=0, blocking=True)
 
     def _enqueue(self, trace_id: int) -> None:
+        if isinstance(trace_id, segments_module.Qwen38SegmentedReplay):
+            trace_id.replay(blocking=False)  # blocks at each cut's readback, non-blocking past the last segment
+            return
         ttnn._ttnn_execute_trace(self.mesh, trace_id, cq_id=0, blocking=False)
 
     def mtp_enter(
@@ -2577,18 +2605,24 @@ class Qwen38TracedChain:
             # against its estimate below.
             forms = mtp_verify_forms(mtp_sampled, mtp_device_accept)
             if eager:
-                # U6: no traces; the MTP states are allocated before the hybrid placement, whose residency budget takes
-                # what they leave (the MTP layer's MoE first): the placement is the admission. The verify-rows fold's
-                # prefix states (gdn_rows_scan, admitted at every TP: k + 1 fp32 states per GDN layer, 566 MB per
-                # device at TP1 for k = 4) are attached by the verify state's allocation, so they are in the states
-                # term the placement sees.
+                # U6: the MTP states are allocated before the hybrid placement, whose residency budget takes what they
+                # leave (the MTP layer's MoE first): the placement is the admission. The verify-rows fold's prefix
+                # states (gdn_rows_scan, admitted at every TP: k + 1 fp32 states per GDN layer, 566 MB per device at
+                # TP1 for k = 4) are attached by the verify state's allocation, so they are in the states term the
+                # placement sees. The traced decode's MTP bodies (segmented traces) are captured after the placement:
+                # their reserve is part of the placement's trace reserve (hybrid.mtp_trace_reserve_bytes_per_device).
+                mtp_trace_reserve = (
+                    hybrid_module.mtp_trace_reserve_bytes_per_device(forms=forms) if segmented_decode else 0
+                )
                 mtp_admission = {
-                    "eager": True,
+                    "eager": not segmented_decode,
+                    "traced": "segmented" if segmented_decode else None,
                     "fits": True,
                     "decided_by": "the hybrid residency budget, placed after the MTP states",
                     "verify_forms": len(forms),
                     "mtp_moe_rows": mtp_v2.moe_rows_for(mtp + 1),
-                    "mtp_growth_estimate_bytes_per_bank": {"traces": 0},
+                    "mtp_growth_estimate_bytes_per_bank": {"traces": mtp_trace_reserve // RESIDENT_DRAM_BANKS},
+                    "mtp_trace_reserve_bytes_per_device": mtp_trace_reserve,
                     "fold_prefix_states_bytes_per_bank": (
                         fold_prefix_states_bytes_per_bank(mtp) if fused_module.enabled(gdn_rows_scan_module.NAME) else 0
                     ),
@@ -2762,7 +2796,10 @@ class Qwen38TracedChain:
                 ),
                 # the segmented decode traces are captured after the placement: their DRAM is kept here
                 trace_bytes_per_device=hybrid_module.trace_reserve_bytes_per_device(
-                    traced=segmented_decode, chunks=chunked_prefill and hybrid_module.chunk_traces_from_env()
+                    traced=segmented_decode,
+                    chunks=chunked_prefill and hybrid_module.chunk_traces_from_env(),
+                    # U6: the MTP pass loop's segmented bodies per verify form, and the MTP rows in the others
+                    mtp_forms=() if mtp is None else mtp_verify_forms(mtp_sampled, mtp_device_accept),
                 ),
             )
             synchronize()
@@ -3106,6 +3143,8 @@ class Qwen38TracedChain:
                 acknowledge_corruptible(tensor)
             if chain.sampling is not None:
                 chain.sampling.mark_corruptible()
+            if chain_mtp is not None:
+                acknowledge_mtp_buffers(chain_mtp)
             if chain.program_cache_entries <= 0:
                 raise Qwen38ChatChainError("program cache is empty after the warm pass")
             set_misses_allowed(False)
@@ -3131,6 +3170,7 @@ class Qwen38TracedChain:
                         epilogue=capture_epilogue,
                         phase_observer=lambda label, residue=phase: require_ring_phases(label, residue),
                         regime=resident_decode.SINGLE_TRACE_INDEXER_REGIME,
+                        retain_mtp_inputs=chain_mtp is not None,  # U6: the epilogue's MTP row reads them
                     )
                     chain.segment_captures.append(capture)
                     if capture.guard_attempts:
@@ -3163,9 +3203,19 @@ class Qwen38TracedChain:
                             if tensor is not None:  # the 128-row chunk has no accept scalar
                                 acknowledge_corruptible(tensor)
                 with resident_owner.segmented(recorder):
-                    for attribute, chunk, anchor in (
-                        ("chunk_trace_id", chunk_state, chunk_gdn_step_anchor),
-                        ("long_chunk_trace_id", long_chunk_state, False),
+                    for attribute, chunk, anchor, extension in (
+                        (
+                            "chunk_trace_id",
+                            chunk_state,
+                            chunk_gdn_step_anchor,
+                            None if chain_mtp is None else chain_mtp.chunk_extension,
+                        ),
+                        (
+                            "long_chunk_trace_id",
+                            long_chunk_state,
+                            False,
+                            None if chain_mtp is None else chain_mtp.long_chunk_extension,
+                        ),
                     ):
                         if chunk is None:
                             continue
@@ -3177,6 +3227,7 @@ class Qwen38TracedChain:
                                 phase=f"chat {label}"
                             ),
                             gdn_step_anchor=anchor,
+                            mtp=extension,  # U6: the MTP layer's rows of the chunk (None without MTP)
                         )
                         replay = segments_module.Qwen38SegmentedReplay(chunk_trace, chain.segment_replayer)
                         setattr(chain, attribute, replay)
@@ -3189,6 +3240,10 @@ class Qwen38TracedChain:
                     chain.long_chunk_capture_ms = chain.long_chunk_trace_id.trace.capture_ns / 1e6
                 chain.chunk_trace_dram_bytes_per_bank = dram_allocated_per_bank() - dram_before_chunks
                 marker(f"after-chat-segmented-chunk-captures-dram-per-bank-{chain.chunk_trace_dram_bytes_per_bank}")
+            if chain_mtp is not None:
+                marker("before-chat-segmented-mtp-captures")
+                capture_segmented_mtp(chain_mtp, recorder)
+                marker(f"after-chat-segmented-mtp-captures-dram-per-bank-{chain_mtp.trace_dram_bytes_per_bank}")
             layout = chain.segment_captures[0].trace
             marker(
                 f"after-chat-segmented-captures-segments-{layout.segments}-cuts-{layout.host_routed_cuts}-"
@@ -3224,6 +3279,178 @@ class Qwen38TracedChain:
                     },
                     "chunk_trace_dram_bytes_per_bank": chain.chunk_trace_dram_bytes_per_bank,
                 }
+                if chain_mtp is not None:
+                    chain.expert_residency["decode_segments"]["mtp"] = {
+                        "trace_dram_bytes_per_bank": dict(chain_mtp.trace_dram_bytes_per_bank),
+                        "capture_ms": dict(chain_mtp.capture_ms),
+                        "verify_segments": chain_mtp.traces.verify_first.trace.summary(),
+                        "draft_segments": chain_mtp.traces.draft.trace.summary(),
+                    }
+
+        def acknowledge_mtp_buffers(target: Qwen38ChainMTP) -> None:
+            """The MTP chain's host- or trace-written buffers, for the trace allocation tracker (TP4's list)."""
+
+            verify = target.verify
+            for tensor in (
+                target.step_inputs.host_lane,
+                target.step_inputs.select_index,
+                verify.token_row,
+                verify.draft_lanes,
+                verify.ple_rows.embedding_rows,
+                verify.accepted,
+                target.draft.pass_row,
+            ):
+                acknowledge_corruptible(tensor)
+            if verify.split is not None:
+                for tensor in (*verify.split.host_written(), *verify.split.device_written()):
+                    acknowledge_corruptible(tensor)
+            for extension in (target.chunk_extension, target.long_chunk_extension):
+                if extension is not None:
+                    extension.reset_chunk()
+                    acknowledge_corruptible(extension.token_row)
+
+        def capture_segmented_mtp(target: Qwen38ChainMTP, recorder) -> None:
+            """U6: the MTP pass loop's bodies as segmented traces (ttnn/segments.py), cut at every offloaded layer's
+            host-routed MoE at the verify's R = k + 1 rows (the MTP layer's too when it is offloaded): the fused verify,
+            the commit (shared by the forms) and the draft, then the split head / tail and its draft (``mtp_sampled``)
+            and the device-decided verify and its draft (``mtp_device_accept``). Each verify form is captured before
+            its draft (the draft reads its readback row). The forms hold ``segments.Qwen38SegmentedReplay`` handles in
+            place of trace ids; the chain's replayer services their cuts."""
+
+            replayer = chain.segment_replayer
+
+            def guard(label: str):
+                return resident_decode.forbid_trace_body_host_io_and_sync(phase=f"chat k={target.drafts} {label}")
+
+            def captured(name: str, capture: Callable[[], tuple[Any, Any]]) -> tuple[Any, Any]:
+                started_ns = clock_ns()
+                with resident_owner.segmented(recorder):
+                    trace, output = capture()
+                target.capture_ms[name] = (clock_ns() - started_ns) / 1e6
+                for cut in trace.cuts:
+                    if cut.readback is not None:
+                        acknowledge_corruptible(cut.readback)
+                return segments_module.Qwen38SegmentedReplay(trace, replayer), output
+
+            def dram() -> int:
+                synchronize()
+                return dram_allocated_per_bank()
+
+            verify, draft_state = target.verify, target.draft
+            baseline = dram()
+            verify_first, verify_output = captured(
+                "verify_first",
+                lambda: mtp_v2.capture_verify(
+                    model, verify, state, catch_up=False, guard=guard, cq_id=0, recorder=recorder
+                ),
+            )
+            commit, _ = captured(
+                "commit",
+                lambda: (mtp_v2.capture_commit(model, verify, state, guard=guard, cq_id=0, recorder=recorder), None),
+            )
+            draft, _ = captured(
+                "draft",
+                lambda: (
+                    mtp_v2.capture_draft(
+                        model, verify, draft_state, state, verify_output, guard=guard, cq_id=0, recorder=recorder
+                    ),
+                    None,
+                ),
+            )
+            target.traces = mtp_v2.Qwen38TTNNMTPTraces(verify_first=verify_first, draft=draft, commit=commit)
+            target.verify_output = verify_output
+            acknowledge_corruptible(verify_output.readback)
+            after_fused = dram()
+            sizes = {"mtp_fused_traces": after_fused - baseline}
+            if target.sampled:
+                verify_head, head_output = captured(
+                    "verify_head",
+                    lambda: mtp_v2.capture_verify_head(
+                        model, verify, state, catch_up=False, guard=guard, cq_id=0, recorder=recorder
+                    ),
+                )
+                verify_tail, split_verify_output = captured(
+                    "verify_tail",
+                    lambda: mtp_v2.capture_verify_tail(
+                        model, verify, state, head_output, catch_up=False, guard=guard, cq_id=0, recorder=recorder
+                    ),
+                )
+                split_draft, _ = captured(
+                    "split_draft",
+                    lambda: (
+                        mtp_v2.capture_draft(
+                            model,
+                            verify,
+                            draft_state,
+                            state,
+                            split_verify_output,
+                            guard=guard,
+                            cq_id=0,
+                            recorder=recorder,
+                        ),
+                        None,
+                    ),
+                )
+                target.split_traces = mtp_v2.Qwen38TTNNMTPTraces(
+                    verify_first=None,
+                    draft=split_draft,
+                    commit=commit,
+                    verify_head=verify_head,
+                    verify_tail=verify_tail,
+                )
+                target.split_verify_output, target.head_output = split_verify_output, head_output
+                for tensor in (
+                    split_verify_output.readback,
+                    head_output.readback,
+                    head_output.roots,
+                    head_output.logits.tensor,
+                ):
+                    acknowledge_corruptible(tensor)
+            after_split = dram()
+            if target.sampled:
+                sizes["mtp_split_traces"] = after_split - after_fused
+            if target.device_accept:
+                verify_sampled, sampled_verify_output = captured(
+                    "verify_sampled",
+                    lambda: mtp_v2.capture_verify_sampled(
+                        model, verify, state, accept_constants, catch_up=False, guard=guard, cq_id=0, recorder=recorder
+                    ),
+                )
+                sampled_draft, _ = captured(
+                    "sampled_draft",
+                    lambda: (
+                        mtp_v2.capture_draft(
+                            model,
+                            verify,
+                            draft_state,
+                            state,
+                            sampled_verify_output,
+                            guard=guard,
+                            cq_id=0,
+                            recorder=recorder,
+                        ),
+                        None,
+                    ),
+                )
+                target.sampled_traces = mtp_v2.Qwen38TTNNMTPTraces(
+                    verify_first=None, draft=sampled_draft, commit=commit, verify_sampled=verify_sampled
+                )
+                target.sampled_verify_output = sampled_verify_output
+                acknowledge_corruptible(sampled_verify_output.readback)
+                sizes["mtp_sampled_traces"] = dram() - after_split
+            sizes["mtp_traces"] = dram() - baseline
+            target.trace_dram_bytes_per_bank = sizes
+            target.dram_bytes_per_bank["traces"] = sizes["mtp_traces"]
+            target.admission["measured_after_captures"] = dram_free_view()
+            captured_forms = (
+                ["fused"]
+                + (["split"] if target.split_traces is not None else [])
+                + (["sampled"] if target.sampled_traces is not None else [])
+            )
+            if captured_forms != target.admission["verify_forms_captured"]:
+                raise Qwen38ChatChainError(
+                    f"captured verify forms {captured_forms} vs the admission's {target.admission['verify_forms_captured']}"
+                )
 
         # Pre-capture reset, the tracker's acknowledgements of every host- or trace-written buffer, then the miss
         # guard closes.
@@ -3254,7 +3481,9 @@ class Qwen38TracedChain:
                 )
                 synchronize()
                 if warm_result.position != rows:
-                    raise Qwen38ChatChainError(f"streamed warm prefill ended at {warm_result.position}, expected {rows}")
+                    raise Qwen38ChatChainError(
+                        f"streamed warm prefill ended at {warm_result.position}, expected {rows}"
+                    )
                 chain.streamed_warm = {
                     "rows": rows,
                     "seconds": (clock_ns() - warm_started_ns) / 1e9,
@@ -3264,8 +3493,9 @@ class Qwen38TracedChain:
                 }
                 marker("after-chat-streamed-prefill-warm-pass")
                 chain.reset_and_seed(SEED_TOKEN_ID)
-            if chain_mtp is not None:
-                # U6: the pass loop's forms run eagerly; the stand-ins take the captured outputs' places.
+            if chain_mtp is not None and not segmented_decode:
+                # U6: the eager decode runs the pass loop's forms eagerly; the stand-ins take the captured outputs'
+                # places (the traced decode captures them as segmented traces after its own: capture_segmented_mtp).
                 bodies = mtp_v2.Qwen38TTNNMTPEagerBodies(
                     model, chain_mtp.verify, chain_mtp.draft, state, accept_constants=accept_constants
                 )
@@ -3623,6 +3853,12 @@ class Qwen38TracedChain:
             if isinstance(handle, segments_module.Qwen38SegmentedReplay):
                 handle.trace.release(mesh)
                 setattr(self, name, None)
+        if self.mtp is not None:
+            handles = self.mtp.segmented_handles()
+            for handle in handles:
+                handle.trace.release(mesh)  # U6: the segmented MTP bodies' traces, then their cuts' readbacks
+            if handles:
+                self.mtp.traces = self.mtp.split_traces = self.mtp.sampled_traces = None
         for trace_id in self.trace_ids():
             ttnn.release_trace(mesh, trace_id)
         self.head_trace_ids.clear()

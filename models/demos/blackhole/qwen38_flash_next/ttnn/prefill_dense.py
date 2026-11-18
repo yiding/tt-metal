@@ -70,6 +70,10 @@ def slab_working_set_bytes(rows: int) -> int:
 # (attn, mlp), 48 MoE.
 HIDDEN = 2560
 QSA_HEAD_DIM = 256
+# QSA K/V heads per device (qsa.LOCAL_KV_HEADS: two heads over the mesh, at least one per device).  The [k | v] sibling
+# is one head's pair, so it serves only where a device holds one head (TP4, TP2); QSA runs TP1's two heads through the
+# two decode-layout linears and the sibling is not built there.
+QSA_LOCAL_KV_HEADS = max(1, 2 // TP_SIZE)
 MOE_LOCAL_INTERMEDIATE = 640 // TP_SIZE  # the shared expert's intermediate slice per device (160 at TP4)
 KV_COLUMNS = (("k", 0, QSA_HEAD_DIM), ("v", QSA_HEAD_DIM, QSA_HEAD_DIM))
 SHARED_COLUMNS = (
@@ -116,14 +120,17 @@ class ResidentSpec:
 
 
 def resident_plan(module: str, weight_dtype: str = "bf16") -> tuple[ResidentSpec, ...]:
-    """The resident prefill weights of ``module``: the fused [k | v] (QSA) and [gate | up] (MoE) siblings in
-    ``weight_dtype``, so the fused linear reads the same tiles; none for the gated residual and the GDN."""
+    """The resident prefill weights of ``module``: the fused [k | v] (QSA, one K/V head per device: not at TP1) and
+    [gate | up] (MoE) siblings in ``weight_dtype``, so the fused linear reads the same tiles; none for the gated
+    residual and the GDN."""
 
     if module not in MODULES:
         raise ValueError(f"prefill dense module must be one of {MODULES}, got {module!r}")
     if weight_dtype not in SPEC_DTYPES:
         raise ValueError(f"the module's dense weight dtype must be one of {SPEC_DTYPES}, got {weight_dtype!r}")
     if module == "qsa":
+        if QSA_LOCAL_KV_HEADS != 1:
+            return ()  # TP1: both heads on one device; the slab runs the K and V linears (qsa._main_projection_rows)
         return (ResidentSpec("kv", HIDDEN, 2 * QSA_HEAD_DIM, 3, weight_dtype, KV_COLUMNS),)
     if module == "moe":
         return (ResidentSpec("shared_gate_up", HIDDEN, 2 * MOE_LOCAL_INTERMEDIATE, 3, weight_dtype, SHARED_COLUMNS),)

@@ -193,6 +193,8 @@ def run_device(args: argparse.Namespace) -> None:
     from models.demos.blackhole.qwen38_flash_next.tools.qwen38_chat_session import (
         Qwen38ChatSession,
         construct_chain,
+        hybrid_slab_rows,
+        streamed_prefill_wanted,
         open_partition_b_mesh,
         resolve_route,
     )
@@ -233,14 +235,23 @@ def run_device(args: argparse.Namespace) -> None:
         marker=marker,
     )
     template = Qwen38OfficialChatTemplate(CHECKPOINT)
-    mesh, topology = open_partition_b_mesh(marker, profile)
+    streamed = args.streamed and streamed_prefill_wanted()
+    mesh, topology = open_partition_b_mesh(marker, profile, command_queues=2 if streamed else 1)
     report["topology"] = {k: topology[k] for k in ("canonical_logical_route", "canonical_device_node_route", "fabric_config")}
     chain = None
     streaming_slots: list = []
     try:
         open_started = time.monotonic()
         chain = construct_chain(
-            prepared, mesh, marker=marker, chunked_prefill=True, sampling=True, long_chunks=args.long_chunks
+            prepared,
+            mesh,
+            marker=marker,
+            chunked_prefill=True,
+            sampling=True,
+            long_chunks=args.long_chunks or streamed,
+            # the server's TP1 / TP2 form: the streamed prefill with its slab forms (QWEN38_HYBRID_SLAB_ROWS)
+            slab_rows=(hybrid_slab_rows() or None) if streamed else None,
+            streamed_prefill_cq=1 if streamed else None,
         )
         report["startup"] = {
             "construct_and_open_seconds": round(time.monotonic() - open_started, 1),
@@ -268,8 +279,14 @@ def run_device(args: argparse.Namespace) -> None:
             tf_started = time.monotonic()
             # the prompt, then the record's greedy continuation (the oracle's own for the json record)
             forced = prompt + [int(t) for t in record["generated_token_ids"][: args.teacher_continuation]]
+            # --teacher-from-prompt-end: the prompt prefilled (chunked: streamed past 512 rows), then the last prompt
+            # token and the continuation teacher-forced with full logits
+            first = len(prompt) - 1 if args.teacher_from_prompt_end else 0
             rows = session.teacher_force(
-                forced, positions=list(range(len(forced))), prefill_mode="teacher_forced", full_logits=True
+                forced,
+                positions=list(range(first, len(forced))),
+                prefill_mode="chunked" if args.teacher_from_prompt_end else "teacher_forced",
+                full_logits=True,
             )
             torch.save({position: logits.to(torch.float16) for position, logits in rows.full_logits.items()},
                        out / "device-logits.pt")
@@ -617,6 +634,8 @@ def main(argv: list[str] | None = None) -> int:
     device.add_argument("--profile-steps", type=int, default=0, help="cProfile this many decode tokens after the split")
     device.add_argument("--allocated-context", type=int, default=32768)
     device.add_argument("--long-chunks", action="store_true")
+    device.add_argument("--streamed", action="store_true", help="the server's chain: streamed prefill + slab forms")
+    device.add_argument("--teacher-from-prompt-end", action="store_true")
     device.add_argument("--allocate-streaming-slots", action="store_true", help="hold the two streaming slot sets")
     device.add_argument("--prefill-lengths", type=int, nargs="*", default=[1024, 4096])
     device.add_argument("--acceptance-prompts", nargs="*", default=None)

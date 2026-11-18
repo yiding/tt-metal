@@ -1,0 +1,739 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+
+"""Layer-major streamed prefill: the hybrid (TP1 / TP2) prompt prefill whose offloaded MoE layers stream to the device.
+
+The chunked driver (``tools/qwen38_prefill_driver.py``) runs a prompt **pass-major**: every pass (slab, 128-row chunk,
+32-row chunk, padded tail) goes through all 48 layers before the next pass starts, so a layer whose routed experts do
+not live in device DRAM would be uploaded once per pass.  This module runs the same passes **layer-major**: layer 0 over
+every pass, then layer 1 over every pass, ...  Each offloaded layer's expert groups are uploaded **once per prompt**
+into one of two slot sets (``bf4.Qwen38BF4PrefillStreamer``) on command queue 1, while command queue 0 computes the
+layer before it.
+
+Why the result is the pass-major result: layer L of pass c reads only layer L's own state after pass c - 1 (GDN
+recurrent state and FIR history, QSA KV / index caches written by the earlier passes, the PLE history on layer 1) and
+the pass's own inputs, so running layer L over passes 0..n-1 in order, then layer L + 1, computes the same thing.
+What pass-major keeps once per form and layer-major needs once per pass is held here:
+
+- the residual rows of every pass between layers (``[1,4,rows,2560/TP]`` BF16: 20 KB per prompt row at TP1, 10 KB at
+  TP2; 32k rows = 0.67 / 0.34 GB per device);
+- per pass: its device position scalar (the QSA inputs are derived from it per (QSA layer, pass): ~16 KB of per-row
+  tables per pass would be 0.5 GB at 32k), its four RoPE row tensors (uploaded once), and for the 32-row form the GDN /
+  PLE commit selectors (one set for full chunks, one for the padded tail);
+- the PLE rows (layer 1 only) are copied into the form's persistent rows right before each pass's layer-1 call.
+
+The per-form chunk states (GDN rows bodies, QSA kept rows, the MoE instances and their combine buffer) are the
+chain's own, used by one (layer, pass) at a time.  The hand-off is the driver's ``finish_prefill`` from the 32-row
+state, so the decode state after it is exactly the pass-major one.
+
+Eager only (uploads and events cannot be captured).  A prompt whose residual rows would not fit the free DRAM runs in
+several layer-major groups of passes (each uploads the offloaded layers once).
+
+Entry point for the session (TP != 4): :class:`Qwen38StreamedPrefill` -- the chunked driver's constructor and ``run``
+signature, plus the streamer.
+"""
+
+from __future__ import annotations
+
+import time
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
+from typing import Any
+
+import torch
+
+import ttnn
+from models.demos.blackhole.qwen38_flash_next import mrope
+from models.demos.blackhole.qwen38_flash_next.tools.qwen38_prefill_driver import (
+    CHUNK_PAD_TOKEN_ID,
+    Qwen38ChunkPrefill,
+    Qwen38PrefillResult,
+    Qwen38PrefillTiming,
+    alignment_steps,
+    chunk_accepts,
+    long_chunk_count,
+    slab_count,
+)
+from models.demos.blackhole.qwen38_flash_next.ttnn import gdn as gdn_module
+from models.demos.blackhole.qwen38_flash_next.ttnn import qsa as qsa_module
+from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import (
+    CHUNK_ROWS,
+    LONG_CHUNK_ROWS,
+    TP_SIZE,
+    is_slab_rows,
+    replicate_tensor_2d_mesh_mapper,
+)
+from models.demos.blackhole.qwen38_flash_next.ttnn.layer import Qwen38TTNNLayerType
+from models.demos.blackhole.qwen38_flash_next.ttnn.model import Qwen38TTNNRoPEInputs
+
+BACKBONE_LAYERS = 48
+PLE_LAYER = 1
+RESIDUAL_BRANCHES = 4
+HIDDEN_SIZE = 2560
+# BF16 residual rows of one prompt row held between layers, per device.
+RESIDUAL_BYTES_PER_ROW = RESIDUAL_BRANCHES * (HIDDEN_SIZE // TP_SIZE) * 2
+# DRAM kept free beyond the held residual rows when a group's size is derived from the free DRAM: a pass's transients
+# inside one layer (the 2048-row slab's measured working set is ~1 GB, prefill_dense.SLAB_WORKING_SET_BYTES) and margin.
+GROUP_DRAM_RESERVE_BYTES = 1536 << 20
+
+
+@dataclass(frozen=True)
+class Qwen38StreamedPass:
+    """One pass of the plan: its form (``slab`` / ``long`` / ``short``), chunk state, token rows (padded for the
+    tail), accept count (32-row form; None otherwise), first row within the prefill and absolute start position."""
+
+    kind: str
+    chunk_state: Any
+    tokens: tuple[int, ...]
+    real_rows: int
+    accepted: int | None
+    start: int
+    position: int
+
+    @property
+    def rows(self) -> int:
+        return int(self.chunk_state.rows)
+
+
+@dataclass(frozen=True)
+class Qwen38StreamedLayerTiming:
+    """Host-side times of one layer in a group: the enqueue of its passes (the upload excluded), the host time
+    blocked in its upload (0 for a resident layer) and, in profile mode, the device time of its passes (synchronized
+    before and after) and of the upload alone."""
+
+    layer_index: int
+    resident: bool
+    enqueue_ms: float
+    upload_ms: float
+    device_ms: float | None = None
+
+
+@dataclass(frozen=True)
+class Qwen38StreamedPrefillStats:
+    passes: int
+    pass_rows: tuple[int, ...]
+    groups: int
+    resident_layers: int
+    uploads: int
+    upload_bytes_per_device: int
+    upload_host_ms: float  # host time blocked in the uploads (each includes its wait for the slot's previous layer)
+    prepare_ms: float  # host input preparation (n-gram lookups, row packing) of every pass
+    inputs_ms: float  # the per-pass device inputs: token rows + embedding, RoPE rows, positions, selectors
+    loop_ms: float  # the layer loop's host wall (enqueue + upload blocking), all groups
+    drain_ms: float  # the device finishing after the last enqueue
+    handoff_ms: float
+    layers: tuple[Qwen38StreamedLayerTiming, ...] = ()
+    profile: bool = False
+
+    def summary(self) -> dict:
+        upload_s = self.upload_host_ms / 1e3
+        total_bytes = self.uploads * self.upload_bytes_per_device
+        return {
+            "passes": self.passes,
+            "pass_rows": list(self.pass_rows),
+            "groups": self.groups,
+            "resident_layers": self.resident_layers,
+            "uploads": self.uploads,
+            "upload_gb_per_device": round(total_bytes / 1e9, 3),
+            "upload_host_ms": round(self.upload_host_ms, 1),
+            "upload_gbps_host_blocked": round(total_bytes / 1e9 / upload_s, 2) if upload_s else None,
+            "prepare_ms": round(self.prepare_ms, 1),
+            "inputs_ms": round(self.inputs_ms, 1),
+            "loop_ms": round(self.loop_ms, 1),
+            "drain_ms": round(self.drain_ms, 1),
+            "handoff_ms": round(self.handoff_ms, 1),
+            "profile": self.profile,
+        }
+
+
+def _slab_forms(slab_state) -> tuple[Any, ...]:
+    """The slab states, largest first: None, one state, or a sequence of states of distinct slab row counts."""
+
+    if slab_state is None:
+        return ()
+    states = tuple(slab_state) if isinstance(slab_state, (tuple, list)) else (slab_state,)
+    rows = [int(state.rows) for state in states]
+    if len(set(rows)) != len(rows) or any(not is_slab_rows(count) for count in rows):
+        raise ValueError(f"slab states must hold distinct slab row counts, got {rows}")
+    return tuple(sorted(states, key=lambda state: -int(state.rows)))
+
+
+def plan_passes(
+    tokens: Sequence[int],
+    position: int,
+    *,
+    chunk_state: Any,
+    long_chunk_state: Any | None,
+    slab_state: Any | None,
+    pad_token_id: int = CHUNK_PAD_TOKEN_ID,
+) -> list[Qwen38StreamedPass]:
+    """The chunked driver's plan of a 32-aligned prefill of ``tokens`` from ``position``: slabs, then 128-row chunks,
+    then full 32-row chunks and one padded tail (accept ``r - 1``).  ``slab_state`` may be a sequence of slab states
+    of different row counts (layer-major only): the largest slabs first, then each smaller one on the remainder."""
+
+    tokens = list(tokens)
+    plan: list[tuple[str, Any, int, int]] = []
+    left = len(tokens)
+    for state in _slab_forms(slab_state):
+        rows = int(state.rows)
+        count = slab_count(left, slab_rows=rows)
+        plan.append(("slab", state, rows, count))
+        left -= count * rows
+    longs = long_chunk_count(left, long_chunks=long_chunk_state is not None)
+    plan.append(("long", long_chunk_state, LONG_CHUNK_ROWS, longs))
+    accepts = chunk_accepts(left - longs * LONG_CHUNK_ROWS)
+    passes: list[Qwen38StreamedPass] = []
+    offset = 0
+    for kind, state, rows, count in plan:
+        for _ in range(count):
+            passes.append(
+                Qwen38StreamedPass(kind, state, tuple(tokens[offset : offset + rows]), rows, None, offset, position)
+            )
+            offset += rows
+            position += rows
+    for accepted in accepts:
+        real = tokens[offset : offset + CHUNK_ROWS]
+        padded = tuple(real) + (pad_token_id,) * (CHUNK_ROWS - len(real))
+        passes.append(Qwen38StreamedPass("short", chunk_state, padded, len(real), accepted, offset, position))
+        offset += len(real)
+        position += CHUNK_ROWS
+    return passes
+
+
+def group_passes(passes: Sequence[Qwen38StreamedPass], max_rows: int | None) -> list[list[Qwen38StreamedPass]]:
+    """Consecutive groups of passes holding at most ``max_rows`` rows each (one group when None); a pass larger than
+    the cap is a group of its own."""
+
+    if max_rows is None:
+        return [list(passes)] if passes else []
+    groups: list[list[Qwen38StreamedPass]] = []
+    current: list[Qwen38StreamedPass] = []
+    held = 0
+    for item in passes:
+        if current and held + item.rows > max_rows:
+            groups.append(current)
+            current, held = [], 0
+        current.append(item)
+        held += item.rows
+    if current:
+        groups.append(current)
+    return groups
+
+
+def _scalar_uint32(mesh, value: int):
+    return ttnn.from_torch(
+        torch.full((1, 1, 1, 1), int(value), dtype=torch.int64).to(torch.uint32),
+        dtype=ttnn.uint32,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=mesh,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        mesh_mapper=replicate_tensor_2d_mesh_mapper(mesh),
+    )
+
+
+def _scalar_fp32(mesh, value: float):
+    return ttnn.from_torch(
+        torch.full((1, 1, 1, 1), float(value)),
+        dtype=ttnn.float32,
+        layout=ttnn.TILE_LAYOUT,
+        device=mesh,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        mesh_mapper=replicate_tensor_2d_mesh_mapper(mesh),
+    )
+
+
+class Qwen38StreamedPrefill:
+    """One prompt's layer-major prefill with the offloaded MoE layers streamed (see the module docstring).
+
+    Same constructor arguments as the chunked driver (``Qwen38ChunkPrefill``) for the eager forms -- the generic
+    ``state``, the 32-row ``chunk_state`` (required: the tail and the hand-off), optional ``long_chunk_state`` and
+    ``slab_state`` (allocated beside it with ``base=chunk_state``; here also a sequence of slab states of different
+    row counts, the largest run first), ``forced_step`` for the alignment steps -- plus
+    ``streamer`` (``bf4.Qwen38BF4PrefillStreamer``).  No traces, MTP, lanes or vision (TP4 features).
+
+    ``group_rows`` caps the prompt rows held between layers (None: the whole prompt when the free DRAM holds its
+    residual rows, else groups sized from it); ``profile`` synchronizes around every layer and upload to time them
+    separately (slower: no overlap).
+    """
+
+    def __init__(
+        self,
+        model: Any,
+        mesh: Any,
+        state: Any,
+        chunk_state: Any,
+        *,
+        streamer: Any,
+        forced_step: Callable[[int, tuple[int, int] | None], tuple[int, int] | None],
+        long_chunk_state: Any | None = None,
+        slab_state: Any | None = None,
+        pad_token_id: int = CHUNK_PAD_TOKEN_ID,
+        group_rows: int | None = None,
+        profile: bool = False,
+    ) -> None:
+        if chunk_state is None or int(chunk_state.rows) != CHUNK_ROWS:
+            raise ValueError(f"the streamed prefill needs the {CHUNK_ROWS}-row chunk state (the tail and the hand-off)")
+        if long_chunk_state is not None and int(long_chunk_state.rows) != LONG_CHUNK_ROWS:
+            raise ValueError(f"the long chunk state must hold {LONG_CHUNK_ROWS} rows, got {long_chunk_state.rows}")
+        _slab_forms(slab_state)  # one slab state or several of distinct row counts
+        if slab_state is not None and long_chunk_state is None:
+            raise ValueError("a slab needs the 128-row chunk state (its remainder)")
+        if group_rows is not None and (type(group_rows) is not int or group_rows <= 0):
+            raise ValueError(f"group_rows must be a positive int or None, got {group_rows!r}")
+        if streamer is None or not callable(getattr(streamer, "layer", None)):
+            raise ValueError("the streamed prefill needs a prefill streamer (bf4.Qwen38BF4PrefillStreamer)")
+        self.model = model
+        self.mesh = mesh
+        self.state = state
+        self.chunk_state = chunk_state
+        self.long_chunk_state = long_chunk_state
+        self.slab_state = slab_state
+        self.streamer = streamer
+        self.forced_step = forced_step
+        self.pad_token_id = pad_token_id
+        self.group_rows = group_rows
+        self.profile = bool(profile)
+        self.last_stats: Qwen38StreamedPrefillStats | None = None
+
+    # ------------------------------------------------------------------ sizing
+
+    def max_group_rows(self) -> int | None:
+        """The prompt rows whose residual rows the free DRAM holds beside a pass's transients (None: no cap asked)."""
+
+        if self.group_rows is not None:
+            return self.group_rows
+        view = ttnn.get_memory_view(self.mesh, ttnn.BufferType.DRAM)
+        free = int(view.num_banks) * int(view.total_bytes_free_per_bank)
+        rows = (free - GROUP_DRAM_RESERVE_BYTES) // RESIDUAL_BYTES_PER_ROW
+        forms = (self.chunk_state, self.long_chunk_state, *_slab_forms(self.slab_state))
+        largest = max(int(form.rows) for form in forms if form is not None)
+        return max(largest, int(rows))
+
+    # ------------------------------------------------------------------ run
+
+    def run(
+        self,
+        token_ids: Sequence[int],
+        *,
+        start_position: int,
+        ple_context: tuple[int, int] | None,
+        time_each_chunk: bool = False,
+        following_token: int | None = None,
+        should_stop: Callable[[], str | None] | None = None,
+        between_chunks: Callable[[int, int], None] | None = None,
+        positions: mrope.Qwen38MRoPEPositions | None = None,
+        features: torch.Tensor | None = None,
+    ) -> Qwen38PrefillResult:
+        """Prefill ``token_ids`` at ``start_position ..`` (the caller's first decode step consumes the token after
+        them); returns the position after the prefill and the n-gram context, as the chunked driver does.
+
+        ``should_stop`` is polled before the device work and after the hand-off: a layer-major prefill has no pass
+        boundary to stop at, so a stop asked during the layer loop takes effect after the whole prompt is committed
+        (``stopped`` set, the position the full prompt's).  ``following_token`` (MTP) is not used: no drafting here.
+        ``between_chunks`` (lanes) and ``features`` (images) are TP4 features and refused."""
+
+        del time_each_chunk, following_token  # pass-major options: no per-chunk replays here, no MTP rows
+        if between_chunks is not None:
+            raise ValueError("the streamed prefill runs no lanes admission (between_chunks is a TP4 lanes hook)")
+        if features is not None:
+            raise ValueError("the streamed prefill takes text prompts only (vision is a TP4 feature)")
+        tokens = [int(token) for token in token_ids]
+        if isinstance(start_position, bool) or type(start_position) is not int or start_position < 0:
+            raise ValueError(f"start position must be a non-negative int, got {start_position!r}")
+        if start_position + len(tokens) > self.model.allocated_context:
+            raise ValueError(
+                f"prefill of {len(tokens)} tokens from position {start_position} exceeds the allocated context "
+                f"{self.model.allocated_context}"
+            )
+        if positions is not None and positions.length < start_position + len(tokens):
+            raise ValueError(f"{positions.length} rotary positions for a prefill ending at {start_position + len(tokens)}")
+        started_ns = time.perf_counter_ns()
+        aligned = alignment_steps(start_position, len(tokens))
+        for token in tokens[:aligned]:
+            ple_context = self.forced_step(token, ple_context)
+        position = start_position + aligned
+        remaining = tokens[aligned:]
+        passes = plan_passes(
+            remaining,
+            position,
+            chunk_state=self.chunk_state,
+            long_chunk_state=self.long_chunk_state,
+            slab_state=self.slab_state,
+            pad_token_id=self.pad_token_id,
+        )
+        stopped = None
+        handoff_ms = 0.0
+        if passes:
+            if position % CHUNK_ROWS:
+                raise AssertionError(f"passes must start at P % {CHUNK_ROWS} == 0, got P = {position}")
+            end = passes[-1].position + passes[-1].rows
+            if end > self.model.allocated_context:
+                raise ValueError(
+                    f"the padded tail chunk ends at {end}, past the allocated context {self.model.allocated_context}"
+                )
+            stopped = None if should_stop is None else should_stop()
+            if stopped is None:
+                ple_context, handoff_ms = self._prefill(passes, ple_context, positions)
+                position += len(remaining)
+                stopped = None if should_stop is None else should_stop()
+        stats = self.last_stats
+        kinds = [item.kind for item in passes] if stopped is None or position > start_position + aligned else []
+        timing = Qwen38PrefillTiming(
+            alignment_steps=aligned,
+            chunks=kinds.count("short"),
+            tail_rows=(position - start_position - aligned) % CHUNK_ROWS,
+            chunk_replay_ms=(),
+            chunk_host_ms=(),
+            verify_ms=None,
+            handoff_ms=handoff_ms,
+            wall_ms=(time.perf_counter_ns() - started_ns) / 1e6,
+            traced=False,
+            long_chunks=kinds.count("long"),
+            slabs=kinds.count("slab"),
+            slab_rows=max((int(form.rows) for form in _slab_forms(self.slab_state)), default=0),
+        )
+        return Qwen38PrefillResult(position, ple_context, timing, stopped, streamed=stats if passes else None)
+
+    # ------------------------------------------------------------------ the layer-major body
+
+    def _prepare(self, passes, ple_context, positions):
+        """The host half of every pass (n-gram lookups and row packing), in plan order; returns the prepared inputs and
+        the context after the prompt's real rows."""
+
+        prepared = []
+        for item in passes:
+            chunk_positions = Qwen38ChunkPrefill._chunk_positions(positions, item.position, item.tokens)
+            inputs = self.model.prepare_chunk_inputs(
+                item.chunk_state, list(item.tokens), ple_context=ple_context, positions=chunk_positions
+            )
+            ple_context = inputs.contexts[item.real_rows]
+            prepared.append(inputs)
+        return prepared, ple_context
+
+    def _prefill(self, passes, ple_context, positions):
+        model, mesh, state, streamer = self.model, self.mesh, self.state, self.streamer
+        prepare_started = time.perf_counter_ns()
+        prepared, ple_context = self._prepare(passes, ple_context, positions)
+        prepare_ms = (time.perf_counter_ns() - prepare_started) / 1e6
+
+        ttnn.synchronize_device(mesh)
+        # The forms this prompt uses, the 32-row one first (it seeds the GDN / PLE histories the others share).
+        forms = [self.chunk_state]
+        if any(item.kind in ("long", "slab") for item in passes) and self.long_chunk_state is not None:
+            forms.append(self.long_chunk_state)
+        for item in passes:
+            if item.kind == "slab" and all(item.chunk_state is not form for form in forms):
+                forms.append(item.chunk_state)
+        for form in forms:
+            model.reset_chunk_state_inplace(state, form)
+
+        groups = group_passes(passes, self.max_group_rows())
+        layer_timings: list[Qwen38StreamedLayerTiming] = []
+        uploads = []
+        inputs_ms = loop_ms = 0.0
+        originals = [layer.expert_streamer for layer in model.layers]
+        processed = 0
+        try:
+            for layer in model.layers:
+                layer.expert_streamer = streamer
+            index = 0
+            for group in groups:
+                timings, group_uploads, group_inputs_ms, group_loop_ms = self._run_group(
+                    group, prepared[index : index + len(group)]
+                )
+                index += len(group)
+                layer_timings += timings
+                uploads += group_uploads
+                inputs_ms += group_inputs_ms
+                loop_ms += group_loop_ms
+                processed += 1
+        except BaseException as error:
+            model._mark_poisoned("streamed prefill", processed, error)
+        finally:
+            for layer, original in zip(model.layers, originals):
+                layer.expert_streamer = original
+
+        drain_started = time.perf_counter_ns()
+        ttnn.synchronize_device(mesh)
+        drain_ms = (time.perf_counter_ns() - drain_started) / 1e6
+        handoff_started = time.perf_counter_ns()
+        prefilled = passes[-1].start + passes[-1].real_rows + passes[0].position
+        rope_shift = 0 if positions is None else min(positions.shift_at(prefilled), prefilled & ~3)
+        model.finish_prefill(state, self.chunk_state, prefilled, rope_shift=rope_shift)
+        ttnn.synchronize_device(mesh)
+        handoff_ms = (time.perf_counter_ns() - handoff_started) / 1e6
+        resident = sum(1 for timing in layer_timings[:BACKBONE_LAYERS] if timing.resident)
+        self.last_stats = Qwen38StreamedPrefillStats(
+            passes=len(passes),
+            pass_rows=tuple(item.rows for item in passes),
+            groups=len(groups),
+            resident_layers=resident,
+            uploads=len(uploads),
+            upload_bytes_per_device=uploads[0].bytes_per_device if uploads else 0,
+            upload_host_ms=sum(upload.host_ms for upload in uploads),
+            prepare_ms=prepare_ms,
+            inputs_ms=inputs_ms,
+            loop_ms=loop_ms,
+            drain_ms=drain_ms,
+            handoff_ms=handoff_ms,
+            layers=tuple(layer_timings),
+            profile=self.profile,
+        )
+        return ple_context, handoff_ms
+
+    def _group_inputs(self, group, prepared):
+        """A group's per-pass device inputs: the embedded residual rows, the RoPE rows, the position scalar and the
+        32-row form's selectors (the chunk state's accept scalar stays at a full chunk: a tail's selectors are built
+        from a scalar of its own)."""
+
+        model, mesh = self.model, self.mesh
+        owned: list[Any] = []
+        residuals, ropes, scalars, selectors = [], [], [], []
+        full_selectors = None
+        try:
+            for item, inputs in zip(group, prepared):
+                form = item.chunk_state
+                ttnn.copy_host_to_device_tensor(inputs.token_rows, form.token_row)
+                model.write_chunk_feature_rows(form.feature_rows, None)
+                residuals.append(
+                    model._embed_residual_rows_from_device_token(form.token_row, feature_rows=form.feature_rows.tensor)
+                )
+                rope_tensors = [ttnn.to_device(host, mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG) for host in inputs.rope_rows]
+                owned.extend(rope_tensors)
+                ropes.append(Qwen38TTNNRoPEInputs(None, *rope_tensors))  # released through ``owned``
+                scalar = _scalar_uint32(mesh, item.position)
+                owned.append(scalar)
+                scalars.append(scalar)
+                if item.kind != "short":
+                    selectors.append(None)
+                elif item.accepted == CHUNK_ROWS - 1:
+                    if full_selectors is None:
+                        full_selectors = gdn_module.build_rows_selectors(form.accepted, form.rows_constants)
+                    selectors.append(full_selectors)
+                else:
+                    accepted = _scalar_fp32(mesh, item.accepted)
+                    owned.append(accepted)
+                    selectors.append(gdn_module.build_rows_selectors(accepted, form.rows_constants))
+        except BaseException:
+            for residual in residuals:
+                ttnn.deallocate(residual)
+            for tensor in owned:
+                ttnn.deallocate(tensor)
+            raise
+        return residuals, ropes, scalars, selectors, owned
+
+    def _run_group(self, group, prepared):
+        model, mesh, state, streamer = self.model, self.mesh, self.state, self.streamer
+        inputs_started = time.perf_counter_ns()
+        residuals, ropes, scalars, selectors, owned = self._group_inputs(group, prepared)
+        inputs_ms = (time.perf_counter_ns() - inputs_started) / 1e6
+        keys = [(layer.namespace.value, layer.layer_index) for layer in model.layers]
+        streamer.begin(keys)
+        resident = streamer.resident_keys()
+        timings: list[Qwen38StreamedLayerTiming] = []
+        loop_started = time.perf_counter_ns()
+        try:
+            for layer_index, layer in enumerate(model.layers):
+                key = keys[layer_index]
+                is_resident = key in resident
+                uploads_before = len(streamer.uploads)
+                upload_ms = 0.0
+                device_ms = None
+                if self.profile:
+                    ttnn.synchronize_device(mesh)
+                    if not is_resident:
+                        streamer.stage(layer.layer_index, namespace=key[0])
+                        ttnn.synchronize_device(mesh)
+                layer_started = time.perf_counter_ns()
+                qsa = layer.layer_type is Qwen38TTNNLayerType.QSA
+                for index, item in enumerate(group):
+                    form = item.chunk_state
+                    ple_rows = None
+                    if layer_index == PLE_LAYER:
+                        ttnn.copy_host_to_device_tensor(prepared[index].embedding_rows, form.ple_rows.embedding_rows)
+                        ple_rows = form.ple_rows
+                    qsa_chunk = (
+                        qsa_module.derive_qsa_chunk_inputs(
+                            scalars[index], model.qsa_position_constants, form.qsa_chunk_constants
+                        )
+                        if qsa
+                        else None
+                    )
+                    residuals[index] = layer.forward_chunk_generic(
+                        residuals[index],
+                        state.layers[layer_index],
+                        form.layers[layer_index],
+                        prepared_ple_rows=ple_rows,
+                        rope_rows=ropes[index],
+                        qsa_chunk=qsa_chunk,
+                        qsa_chunk_constants=form.qsa_chunk_constants,
+                        selectors=selectors[index],
+                    )
+                    if qsa_chunk is not None:
+                        qsa_chunk.deallocate()
+                streamer.layer_done(layer.layer_index, namespace=key[0])
+                if not self.profile:
+                    # The next offloaded layer uploads now if its slot set is free: cq0 runs this layer meanwhile.
+                    streamer.prefetch(layer.layer_index, namespace=key[0])
+                elapsed = (time.perf_counter_ns() - layer_started) / 1e6
+                for upload in streamer.uploads[uploads_before:]:
+                    upload_ms += upload.host_ms
+                if self.profile:
+                    ttnn.synchronize_device(mesh)
+                    device_ms = (time.perf_counter_ns() - layer_started) / 1e6
+                timings.append(
+                    Qwen38StreamedLayerTiming(layer.layer_index, is_resident, elapsed - upload_ms, upload_ms, device_ms)
+                )
+        finally:
+            loop_ms = (time.perf_counter_ns() - loop_started) / 1e6
+            for residual in residuals:
+                ttnn.deallocate(residual)
+            done = set()
+            for item_selectors in selectors:
+                if item_selectors is not None and id(item_selectors) not in done:
+                    done.add(id(item_selectors))
+                    item_selectors.deallocate()
+            for tensor in owned:
+                ttnn.deallocate(tensor)
+        return timings, list(streamer.end()), inputs_ms, loop_ms
+
+
+# Below these prompt rows (after the alignment steps) the streamed prefill hands the prompt to the eager pass-major
+# chunk driver with the offloaded layers' routed experts on the CPU: streaming every offloaded layer costs a fixed
+# ~0.3 s at TP2 (15 layers x 21.6 ms) and ~1.5 s at TP1 (36 x 42 ms) of host-blocking writes per prompt, more than
+# the CPU's routed experts cost on a short prompt.  Measured (eager, slab forms 2048 + 512): 300 rows CPU 2.4 / 2.8 s
+# vs streamed 3.0 / 4.4 s (TP2 / TP1); 600 rows CPU 3.9 / 5.8 s vs streamed 1.8 / 3.5 s.
+STREAM_MIN_ROWS = {1: 512, 2: 512, 4: 0}
+
+
+def streamed_prefill_runner(
+    streamer, *, group_rows: int | None = None, profile: bool = False, min_rows: int | None = None
+):
+    """The eager hybrid chain's ``prefill_runner`` (``Qwen38TracedChain.chunk_prefill`` calls it at TP1 / TP2):
+    ``runner(chain, token_ids, start_position=, ple_context=, forced_step=, following_token=, should_stop=,
+    between_chunks=, event_rows=, positions=, features=) -> Qwen38PrefillResult``.
+
+    It runs :class:`Qwen38StreamedPrefill` on the chain's model, generic state and chunk states (``chain.chunk_state``,
+    ``chain.long_chunk_state`` and ``chain.slab_states`` / ``chain.slab_state`` when present) with ``streamer`` (a
+    ``bf4.Qwen38BF4PrefillStreamer`` built once at chain open, ``resident=`` the chain's expert owner).  A prompt of
+    fewer than ``min_rows`` rows past the alignment steps (default ``STREAM_MIN_ROWS[TP]``) runs the eager pass-major
+    chunk driver instead (the chain's own experts: the offloaded layers' routed experts on the CPU).  The last
+    streamed run's statistics are on ``runner.last_stats`` and on the result (``result.streamed``)."""
+
+    threshold = STREAM_MIN_ROWS.get(TP_SIZE, 0) if min_rows is None else int(min_rows)
+
+    def runner(
+        chain,
+        token_ids,
+        *,
+        start_position: int,
+        ple_context,
+        forced_step,
+        following_token: int | None = None,
+        should_stop=None,
+        between_chunks=None,
+        event_rows: int | None = None,
+        positions=None,
+        features=None,
+    ) -> Qwen38PrefillResult:
+        del event_rows  # the lanes' event cadence: no lanes at TP1 / TP2
+        rows = len(token_ids) - alignment_steps(start_position, len(token_ids))
+        if rows < threshold:
+            runner.last_stats = None
+            return Qwen38ChunkPrefill(
+                chain.built_target.model,
+                chain.mesh,
+                chain.state,
+                chain.chunk_state,
+                None,
+                forced_step=forced_step,
+                verify_allocations=False,
+                long_chunk_state=getattr(chain, "long_chunk_state", None),
+            ).run(
+                token_ids,
+                start_position=start_position,
+                ple_context=ple_context,
+                should_stop=should_stop,
+                positions=positions,
+                features=features,
+                **({} if between_chunks is None else {"between_chunks": between_chunks}),
+            )
+        prefill = Qwen38StreamedPrefill(
+            chain.built_target.model,
+            chain.mesh,
+            chain.state,
+            chain.chunk_state,
+            streamer=streamer,
+            forced_step=forced_step,
+            long_chunk_state=getattr(chain, "long_chunk_state", None),
+            # ``chain.slab_states`` (several slab forms, largest first) when the chain holds more than one
+            slab_state=getattr(chain, "slab_states", None) or getattr(chain, "slab_state", None),
+            group_rows=group_rows,
+            profile=profile,
+        )
+        result = prefill.run(
+            token_ids,
+            start_position=start_position,
+            ple_context=ple_context,
+            following_token=following_token,
+            should_stop=should_stop,
+            between_chunks=between_chunks,
+            positions=positions,
+            features=features,
+        )
+        runner.last_stats = prefill.last_stats
+        return result
+
+    runner.last_stats = None
+    runner.streamer = streamer
+    runner.min_rows = threshold
+    return runner
+
+
+def attach_streamed_prefill(
+    chain, *, group_rows: int | None = None, upload_cq: int = 1, min_rows: int | None = None
+):
+    """Give an eager hybrid chain (TP1 / TP2, ``Qwen38TracedChain`` with ``prefill_runner``) the streamed prefill: the
+    prefill streamer over the chain's expert owner (``chain.construction.builder.expert_streamer``, placed: its
+    ``resident_layers`` stay resident) and ``chain.prefill_runner``.  Call it once after the residency is placed (the
+    two slot sets are allocated here, in the DRAM the residency budget left for them); the mesh must have two command
+    queues (``open_partition_b_mesh(..., command_queues=2)``) unless ``upload_cq=0`` (uploads then serialize with the
+    compute).  Returns the streamer; :func:`detach_streamed_prefill` releases it before the chain closes."""
+
+    from models.demos.blackhole.qwen38_flash_next.ttnn.bf4 import Qwen38BF4PrefillStreamer
+
+    builder = chain.construction.builder
+    owner = builder.expert_streamer
+    streamer = Qwen38BF4PrefillStreamer(
+        owner.cache, builder.mesh_device, builder.mesh_contract, resident=owner, upload_cq=upload_cq
+    )
+    chain.prefill_runner = streamed_prefill_runner(streamer, group_rows=group_rows, min_rows=min_rows)
+    return streamer
+
+
+def detach_streamed_prefill(chain) -> None:
+    """Release the streamed prefill's slot sets (after a synchronize) and drop the chain's runner."""
+
+    runner = getattr(chain, "prefill_runner", None)
+    streamer = getattr(runner, "streamer", None)
+    if streamer is None:
+        return
+    ttnn.synchronize_device(chain.mesh)
+    streamer.close()
+    chain.prefill_runner = None
+
+
+__all__ = [
+    "GROUP_DRAM_RESERVE_BYTES",
+    "STREAM_MIN_ROWS",
+    "RESIDUAL_BYTES_PER_ROW",
+    "Qwen38StreamedLayerTiming",
+    "Qwen38StreamedPass",
+    "Qwen38StreamedPrefill",
+    "Qwen38StreamedPrefillStats",
+    "attach_streamed_prefill",
+    "detach_streamed_prefill",
+    "group_passes",
+    "plan_passes",
+    "streamed_prefill_runner",
+]

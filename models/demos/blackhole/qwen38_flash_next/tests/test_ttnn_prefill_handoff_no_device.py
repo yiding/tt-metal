@@ -213,13 +213,14 @@ def _rows_valued(rows: int, width: int, values) -> FakeTensor:
 @pytest.mark.parametrize("tail,count", PREFILL_CASES)
 def test_qsa_handoff_fills_the_staging_and_the_ring_from_the_kept_rows(fake_qsa, tail: int, count: int) -> None:
     module = fake_qsa
-    head_dim, index_dim = qsa_module.HEAD_DIM, qsa_module.INDEX_HEAD_DIM
+    # The packed row is [V|K] per local K/V head: 512 at TP4/TP2, 1024 ([V0|V1|K0|K1]) at TP1.
+    kv_width, index_dim = qsa_module.KV_ROW_WIDTH, qsa_module.INDEX_HEAD_DIM
     generic = qsa_module.Qwen38TTNNQSAGenericState(
         layer_index=3,
         epoch=1,
-        packed_kv_cache=_zeros((1, 1, QSA_CONTEXT, 2 * head_dim), ROW_MAJOR, 1),
+        packed_kv_cache=_zeros((1, 1, QSA_CONTEXT, kv_width), ROW_MAJOR, 1),
         compressed_index_cache=_zeros((1, 1, module.allocated_compressed_blocks + 32, index_dim)),
-        kv_staging=_rows_valued(CHUNK_ROWS, 2 * head_dim, [-1.0] * CHUNK_ROWS),  # stale rows of an earlier block
+        kv_staging=_rows_valued(CHUNK_ROWS, kv_width, [-1.0] * CHUNK_ROWS),  # stale rows of an earlier block
         raw_key_ring=_rows_valued(CHUNK_ROWS, index_dim, [-1.0] * CHUNK_ROWS),
     )
     # The last chunk covered positions block_start .. block_start + 31: kept row i encodes position block_start + i.
@@ -228,7 +229,7 @@ def test_qsa_handoff_fills_the_staging_and_the_ring_from_the_kept_rows(fake_qsa,
         layer_index=3,
         epoch=2,
         rows=CHUNK_ROWS,
-        kept_kv=_rows_valued(CHUNK_ROWS, 2 * head_dim, [block_start + i for i in range(CHUNK_ROWS)]),
+        kept_kv=_rows_valued(CHUNK_ROWS, kv_width, [block_start + i for i in range(CHUNK_ROWS)]),
         kept_raw=_rows_valued(CHUNK_ROWS, index_dim, [block_start + i + 0.5 for i in range(CHUNK_ROWS)]),
     )
     select_host = qsa_module.chunk_handoff_ring_select_rows(count)

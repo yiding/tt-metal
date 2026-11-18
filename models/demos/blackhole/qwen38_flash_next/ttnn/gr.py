@@ -42,7 +42,6 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.decode_matmul import (
     dram_sharded_matmul_configs,
     dram_sharded_row_tiles,
     dram_sharded_weight_memory_config,
-    prefill_linear,
 )
 from models.demos.blackhole.qwen38_flash_next.ttnn.prefill_dense import Qwen38TTNNPrefillDense
 
@@ -873,10 +872,12 @@ class Qwen38TTNNGatedResidual:
         partial_rows_padded = (1, 1, tile_rows, PARTIAL_WIDTH)
         if slab:
             # The slab: one 2D-multicast matmul over every row on an interleaved copy of the weight (fp32 out).
-            partial = prefill_linear(
+            partial = self.prefill_dense.linear(  # in row blocks where one call would not fit L1 (TP1)
                 normalized_ws,
                 self.weights.down_inject,
-                self.prefill_dense.program_config(rows, FLAT_LOCAL_WIDTH, PARTIAL_WIDTH),
+                rows,
+                FLAT_LOCAL_WIDTH,
+                PARTIAL_WIDTH,
                 compute_kernel_config=self.compute_config,
                 dtype=ttnn.float32,
             )
@@ -980,10 +981,12 @@ class Qwen38TTNNGatedResidual:
             _deallocate(up_ws)
         if slab:
             low_rank = ttnn.silu(reduced_bf16, memory_config=dram)
-            up_flat = prefill_linear(
+            up_flat = self.prefill_dense.linear(  # TP1: [2048, 384] x [384, 10240] runs in row blocks (L1)
                 low_rank,
                 self.weights.up,
-                self.prefill_dense.program_config(rows, PARTIAL_WIDTH, FLAT_LOCAL_WIDTH),
+                rows,
+                PARTIAL_WIDTH,
+                FLAT_LOCAL_WIDTH,
                 compute_kernel_config=self.compute_config,
             )
             _deallocate(low_rank, reduced_bf16)

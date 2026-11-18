@@ -705,3 +705,40 @@ def test_segmented_chunk_handle_replays_every_segment_and_the_driver_calls_it(fa
     monkeypatch.setattr(driver.ttnn, "_ttnn_execute_trace", mock.Mock(side_effect=AssertionError("not a trace id")))
     prefill._run_chunk(blocking=True, kind="short")
     chunk_handle.replay.assert_called_once_with(blocking=True)
+
+
+def test_decode_profile_maps_per_device_program_ids_to_the_recorded_ops() -> None:
+    """The device profiler reports ``(device op id << 10) | device id`` (tt-metal ``EncodePerDeviceProgramID``); the
+    bench's profile ranks the max over chips of each program's kernel duration per step under the op name recorded at
+    capture for that device op id."""
+
+    from models.demos.blackhole.qwen38_flash_next.tools import qwen38_decode_trace_bench as bench
+
+    def entry(residue, op, chip, duration, analysis=bench.PROFILER_ANALYSIS):
+        runtime_id = (op << bench.PROFILER_DEVICE_ID_BITS) | chip
+        return {"residue": residue, "segment": 1, "chip": chip, "runtime_id": runtime_id, "analysis": analysis,
+                "duration": duration, "trace_id": 0, "cores": 1}  # fmt: skip
+
+    programs = [
+        entry(0, 100, 0, 300),
+        entry(0, 100, 1, 500),  # the slower chip counts
+        entry(0, 101, 0, 200),
+        entry(0, 101, 0, 9_999, analysis="DEVICE FW DURATION [ns]"),  # another analysis: ignored
+        entry(1, 200, 0, 700),
+        entry(1, 201, 1, 100),
+    ]
+    names = {
+        100: ("ttnn.matmul", "ttnn/moe.py:shared"),
+        101: ("ttnn.add", "ttnn/moe.py:add"),
+        200: ("ttnn.matmul", "x"),
+    }
+    result = bench.analyze_profile(programs, names, residues=2)
+    assert bench.base_program_id((1 << 31) | (7 << 10) | 1) == 7
+    assert result["analysis"] == bench.PROFILER_ANALYSIS
+    assert result["per_step_total"] == (500 + 200 + 700 + 100) / 2
+    assert [(row["key"], row["per_step"], row["calls_per_step"]) for row in result["top"]] == [
+        ("ttnn.matmul", 600.0, 1.0),
+        ("ttnn.add", 100.0, 0.5),
+        ("?", 50.0, 0.5),
+    ]
+    assert result["named_fraction"] == 0.75

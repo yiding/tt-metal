@@ -315,7 +315,14 @@ def run_device(args: argparse.Namespace) -> None:
 
         if "profile" in args.phases:
             report["profile"] = device_profile(chain, names, session, prompt, out)
-            _log("profile", top=report["profile"]["top"][:10])
+            profile = report["profile"]
+            _log(
+                "profile",
+                per_step_ms=profile["per_step_total"] / 1e6,
+                programs_per_step=profile["programs_per_step"],
+                named_fraction=profile["named_fraction"],
+                top=profile["top"][:10],
+            )
             save()
 
         if "devtime" in args.phases:
@@ -382,6 +389,17 @@ def device_time(chain, session, prompt, *, replays: int) -> dict[str, Any]:
     return result
 
 
+# The profiler reports per-device program ids: (base program id << 10) | device id, the top bit set for host-fallback
+# ops (tt-metal EncodePerDeviceProgramID); the base id is the device operation id the recorder sees.
+PROFILER_DEVICE_ID_BITS = 10
+PROFILER_OP_ID_MASK = (1 << 31) - 1
+PROFILER_ANALYSIS = "DEVICE KERNEL DURATION [ns]"
+
+
+def base_program_id(runtime_id: int) -> int:
+    return (runtime_id & PROFILER_OP_ID_MASK) >> PROFILER_DEVICE_ID_BITS
+
+
 def device_profile(chain, names: OpNameRecorder | None, session, prompt, out: Path) -> dict[str, Any]:
     """One decode step per residue (cuts serviced, so the step is real) with the device profiler read after each
     segment; per-program max-over-chips device duration mapped to the op recorded at capture."""
@@ -431,18 +449,29 @@ def device_profile(chain, names: OpNameRecorder | None, session, prompt, out: Pa
             cursor += 1
     session.reset()
     (out / "profile-programs.json").write_text(json.dumps(programs))
-    # per program: max over chips of the "DEVICE KERNEL DURATION" analysis (fallback: any)
+    seen = {base_program_id(entry["runtime_id"]) for entry in programs}
+    (out / "profile-names.json").write_text(
+        json.dumps({str(op): runtime_names[op] for op in sorted(seen) if op in runtime_names})
+    )
+    return analyze_profile(programs, runtime_names, residues=len(chain.segment_captures))
+
+
+def analyze_profile(programs: list[dict[str, Any]], runtime_names: dict[int, tuple[str, str]], *, residues: int):
+    """Per program (one device operation of one replayed segment): the max over chips of the kernel duration, mapped
+    to the ttnn op and model call site recorded at capture; ranked per decode step."""
+
     by_program: dict[tuple, dict[str, Any]] = {}
     analyses = sorted({entry["analysis"] for entry in programs})
-    preferred = next((name for name in analyses if "KERNEL" in name.upper()), analyses[0] if analyses else None)
+    preferred = PROFILER_ANALYSIS if PROFILER_ANALYSIS in analyses else (analyses[0] if analyses else None)
     for entry in programs:
         if entry["analysis"] != preferred:
             continue
-        key = (entry["residue"], entry["segment"], entry["runtime_id"])
-        name, site = runtime_names.get(entry["runtime_id"], ("?", "?"))
-        slot = by_program.setdefault(key, {"duration": 0, "name": name, "site": site})
+        op = base_program_id(entry["runtime_id"])
+        key = (entry["residue"], entry["segment"], op)
+        name, site = runtime_names.get(op, ("?", "?"))
+        slot = by_program.setdefault(key, {"duration": 0, "name": name, "site": site, "segment": entry["segment"]})
         slot["duration"] = max(slot["duration"], entry["duration"])
-    residues = max(1, len(chain.segment_captures))
+    residues = max(1, residues)
 
     def ranked(key_of) -> list[dict[str, Any]]:
         totals: dict[str, list[int]] = defaultdict(lambda: [0, 0])
@@ -471,10 +500,34 @@ def device_profile(chain, names: OpNameRecorder | None, session, prompt, out: Pa
         "top": by_op,
         "by_site": ranked(lambda slot: slot["site"]),
         "by_site_op": ranked(lambda slot: f"{slot['site']} {slot['name']}"),
+        "by_segment": ranked(lambda slot: f"segment {slot['segment']:03d}"),
         "named_fraction": (
             sum(1 for slot in by_program.values() if slot["name"] != "?") / len(by_program) if by_program else 0.0
         ),
     }
+
+
+def run_analyze(args: argparse.Namespace) -> None:
+    directory = Path(args.dir)
+    programs = json.loads((directory / "profile-programs.json").read_text())
+    names_path = directory / "profile-names.json"
+    names = (
+        {int(op): tuple(value) for op, value in json.loads(names_path.read_text()).items()}
+        if names_path.exists()
+        else {}
+    )
+    result = analyze_profile(programs, names, residues=args.residues)
+    (directory / "profile-analysis.json").write_text(json.dumps(result, indent=1))
+    print(
+        f"{result['analysis']}: {result['per_step_total'] / 1e6:.2f} ms / step, "
+        f"{result['programs_per_step']:.0f} programs / step, named {result['named_fraction']:.3f}"
+    )
+    for title in ("top", "by_site", "by_site_op"):
+        print(f"\n{title}")
+        for row in result[title][: args.top]:
+            print(
+                f"  {row['per_step'] / 1e3:9.1f} us  {100 * row['share']:5.1f} %  {row['calls_per_step']:7.1f}  {row['key']}"
+            )
 
 
 def run_compare(args: argparse.Namespace) -> None:
@@ -518,6 +571,10 @@ def main(argv: list[str] | None = None) -> int:
     device.add_argument("--replays", type=int, default=8)
     device.add_argument("--allocated-context", type=int, default=32768)
     device.add_argument("--no-streamed", action="store_true", help="no streamed prefill / slab forms")
+    analyze = sub.add_parser("analyze", help="re-rank a device --phases profile run's saved programs and names")
+    analyze.add_argument("--dir", required=True)
+    analyze.add_argument("--residues", type=int, default=4)
+    analyze.add_argument("--top", type=int, default=25)
     compare = sub.add_parser("compare")
     compare.add_argument("--a", required=True)
     compare.add_argument("--b", required=True)
@@ -525,6 +582,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.command == "device":
         run_device(args)
+    elif args.command == "analyze":
+        run_analyze(args)
     else:
         run_compare(args)
     return 0

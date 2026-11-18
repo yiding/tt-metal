@@ -43,13 +43,23 @@ def _traced_ms(mesh_device, body, replays: int = 20) -> float:
 @pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
 @pytest.mark.parametrize("device_params", [{**DEVICE_PARAMS, "trace_region_size": 2_000_000}], indirect=True)
 @pytest.mark.parametrize("rows", [1, 5, 32])
-def test_router_tail_current_llk_and_reuse(mesh_device, rows):
+@pytest.mark.parametrize("logit_values", ["bf16", "fp32"])
+def test_router_tail_current_llk_and_reuse(mesh_device, rows, logit_values):
+    """``logit_values``: the chain's bf16 router linear drained to fp32, or a router linear with an fp32 output (U5's
+    proposal): full fp32 mantissas, with near-ties below bf16 / TF32 resolution."""
+
     cached = None
     for seed in (310, 311):
         generator = torch.Generator().manual_seed(seed)
-        values = torch.randn((1, 1, rows, 512), generator=generator).to(torch.bfloat16).float()
+        values = torch.randn((1, 1, rows, 512), generator=generator)
+        if logit_values == "bf16":
+            values = values.to(torch.bfloat16).float()
         # Repeated maxima exercise the default unstabilized tie order, independent for each row.
         values[..., :16] = 3.0
+        if logit_values == "fp32":
+            # just below the tied maxima, 2^-11 apart: distinct in fp32, four to a TF32 ulp, one bf16 value
+            values[..., 16:32] = 3.0 - 2.0**-11 * torch.arange(1, 17, dtype=torch.float32)
+            values[..., :4] = 3.0 + 2.0**-13 * torch.arange(1, 5, dtype=torch.float32)  # above it, below a TF32 ulp
         logits = ttnn.from_torch(
             values,
             dtype=ttnn.float32,

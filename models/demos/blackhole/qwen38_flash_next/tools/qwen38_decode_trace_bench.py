@@ -1,0 +1,534 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+
+"""Hybrid (TP1 / TP2) traced decode: correctness gates, timing breakdown, device time and a per-op device profile.
+
+Opens the server's chain (streamed prefill + slab forms, sampling candidate row) at ``QWEN38_TP`` 1 or 2 and runs the
+phases asked for (``--phases``):
+
+* ``greedy``: the ``json`` acceptance record's prompt (chunked prefill), 96 greedy tokens vs the record's tokens;
+* ``logits``: teacher-forced full logits of the record's prompt + continuation (``--teacher-steps``), saved to
+  ``logits.pt`` for a bitwise comparison between a traced and an eager run (``compare``);
+* ``breakdown``: a decode stretch after the prompt: wall ms / token, the replayer's host phases per token (enqueue,
+  blocking readback reads, CPU routed sums, host images, writes) and the CPU MoE counters;
+* ``devtime``: every residue's segments replayed back to back without servicing the cuts (stale routed sums: run last,
+  the state is reset after) -> the device time of one decode step, and each segment alone (blocking);
+* ``sampled``: a seeded sampled request (twice: identical);
+* ``profile``: one decode step per residue under the tt-metal device profiler (needs ``TT_METAL_DEVICE_PROFILER=1
+  TT_METAL_PROFILER_MID_RUN_DUMP=1 TT_METAL_PROFILER_CPP_POST_PROCESS=1`` at process start): per-program device
+  durations of the replayed segments, mapped to the ttnn op names recorded while the traces were captured.
+
+Run under the hardware lock (``/data/q38fn-ws/validation/run-device.sh``-style environment), e.g.::
+
+    QWEN38_TP=2 python -m models.demos.blackhole.qwen38_flash_next.tools.qwen38_decode_trace_bench device \\
+        --out DIR --phases greedy breakdown devtime
+    python -m ...qwen38_decode_trace_bench compare --a DIR_TRACED --b DIR_EAGER
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import time
+from collections import defaultdict
+from pathlib import Path
+from typing import Any
+
+import torch
+
+CHECKPOINT = Path(os.environ.get("QWEN38_CHECKPOINT", "/data/models/Qwen3.8-Flash-Next"))
+CACHE_ROOT = Path(os.environ.get("QWEN38_CACHE_ROOT", "/data/models/qwen38-cache"))
+ACCEPTANCE = Path(__file__).resolve().parent / "acceptance" / "greedy-prompts.jsonl"
+
+
+def _log(event: str, **values: Any) -> None:
+    print(json.dumps({"t": round(time.time(), 3), "event": event, **values}, default=str), flush=True)
+
+
+def acceptance_record(name: str) -> dict[str, Any]:
+    for line in ACCEPTANCE.read_text().splitlines():
+        record = json.loads(line)
+        if record["prompt"] == name:
+            return record
+    raise KeyError(name)
+
+
+class OpNameRecorder:
+    """While active: every ttnn operation call's name with the device operation ids it consumed (the programs'
+    runtime ids in the device profiler), in call order."""
+
+    def __init__(self) -> None:
+        import ttnn
+
+        self.ttnn = ttnn
+        self.entries: list[tuple[str, int, int]] = []
+        self._original = None
+
+    def __enter__(self):
+        from ttnn import decorators
+
+        cls = decorators.FastOperation
+        original = cls.__call__
+        recorder = self
+        get_id = self.ttnn._ttnn.get_device_operation_id
+
+        def call(operation, *args, **kwargs):
+            before = get_id()
+            try:
+                return original(operation, *args, **kwargs)
+            finally:
+                recorder.entries.append((operation.python_fully_qualified_name, before, get_id(), _call_site()))
+
+        self._original = original
+        cls.__call__ = call
+        return self
+
+    def __exit__(self, *exc) -> None:
+        from ttnn import decorators
+
+        decorators.FastOperation.__call__ = self._original
+
+    def names_by_runtime_id(self) -> dict[int, tuple[str, str]]:
+        """runtime id -> (ttnn op, model call site); nested ops are recorded first, so the innermost name wins."""
+
+        names: dict[int, tuple[str, str]] = {}
+        for name, before, after, site in self.entries:
+            for runtime_id in range(before, after):  # fetch-and-increment: the op used before .. after - 1
+                names.setdefault(runtime_id, (name, site))
+        return names
+
+
+def _call_site() -> str:
+    """The innermost model frame (``ttnn/<module>.py:<function>``, fused kernels as ``fused/<name>``) of the call."""
+
+    frame = sys._getframe(2)
+    while frame is not None:
+        path = frame.f_code.co_filename
+        marker = "qwen38_flash_next/ttnn/"
+        if marker in path:
+            module = path.split(marker, 1)[1].removesuffix(".py").removesuffix("/__init__")
+            return f"{module}:{frame.f_code.co_name}"
+        frame = frame.f_back
+    return "?"
+
+
+def run_device(args: argparse.Namespace) -> None:
+    import ttnn
+    from models.demos.blackhole.qwen38_flash_next.chat import Qwen38OfficialChatTemplate
+    from models.demos.blackhole.qwen38_flash_next.tools import hardware_profiles, runtime_admission
+    from models.demos.blackhole.qwen38_flash_next.tools.live_decode_construction import prepare_live_decode
+    from models.demos.blackhole.qwen38_flash_next.tools.qwen38_chat_session import (
+        Qwen38ChatSession,
+        construct_chain,
+        hybrid_slab_rows,
+        open_partition_b_mesh,
+        resolve_route,
+        streamed_prefill_wanted,
+    )
+    from models.demos.blackhole.qwen38_flash_next.tools.qwen38_sampling import Qwen38SamplingRequest
+    from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import TP_SIZE
+    from models.demos.blackhole.qwen38_flash_next.ttnn.sampling import Qwen38SamplingParameters
+
+    if TP_SIZE == 4:
+        raise SystemExit("the hybrid traced decode runs at QWEN38_TP=1 or 2")
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    report: dict[str, Any] = {
+        "tp": TP_SIZE,
+        "env": {
+            k: v for k, v in os.environ.items() if k.startswith(("QWEN38_", "TT_METAL_PROFILER", "TT_METAL_DEVICE"))
+        },
+        "load_before": os.getloadavg(),
+    }
+
+    def save() -> None:
+        (out / "bench.json").write_text(json.dumps(report, indent=1, default=str))
+
+    started = time.monotonic()
+    profile_name = f"p150-x2-tp{TP_SIZE}"
+    profile, _ = resolve_route(hardware_profiles.resolve_hardware_profile(profile_name))
+    identity = runtime_admission.checkout_identity()
+    caches = CACHE_ROOT / "caches" / f"c{args.allocated_context}-{profile_name}"
+    for path in (caches / "components", caches / "model-io", CACHE_ROOT / "caches" / "bf4-experts"):
+        path.mkdir(parents=True, exist_ok=True)
+    prepared = prepare_live_decode(
+        checkpoint_root=CHECKPOINT,
+        component_cache_root=caches / "components",
+        routed_bf4_scratch_root=CACHE_ROOT / "caches" / "bf4-experts",
+        model_io_cache_root=caches / "model-io",
+        tt_metal_sha=identity["tt_metal_sha"],
+        runtime_extension=Path(identity["extension"]),
+        runtime_sha256=identity["extension_sha256"],
+        allocated_context=args.allocated_context,
+        physical_ids=profile.route,
+        marker=lambda phase: _log("phase", phase=phase),
+    )
+    template = Qwen38OfficialChatTemplate(CHECKPOINT)
+    streamed = not args.no_streamed and streamed_prefill_wanted()
+    mesh, _topology = open_partition_b_mesh(lambda phase: None, profile, command_queues=2 if streamed else 1)
+    chain = None
+    names = OpNameRecorder() if "profile" in args.phases else None
+    try:
+        open_started = time.monotonic()
+        if names is not None:
+            names.__enter__()
+        try:
+            chain = construct_chain(
+                prepared,
+                mesh,
+                marker=lambda phase: _log("phase", phase=phase),
+                chunked_prefill=True,
+                sampling=True,
+                long_chunks=True,
+                slab_rows=(hybrid_slab_rows() or None) if streamed else None,
+                streamed_prefill_cq=1 if streamed else None,
+            )
+        finally:
+            if names is not None:
+                names.__exit__()
+        report["startup"] = {
+            "chain_open_seconds": round(chain.open_seconds, 2),
+            "construct_and_open_seconds": round(time.monotonic() - open_started, 1),
+            "since_process_start_seconds": round(time.monotonic() - started, 1),
+            "segmented": chain.segmented,
+            "segment_capture_ms": chain.segment_capture_ms,
+            "decode_trace_dram_bytes_per_bank": chain.decode_trace_dram_bytes_per_bank,
+            "program_cache_entries": chain.program_cache_entries,
+        }
+        report["residency"] = chain.expert_residency
+        _log("chain_open", **report["startup"])
+        save()
+        session = Qwen38ChatSession(chain, template, prefill_mode="chunked")
+        experts = chain.construction.builder.expert_streamer
+        replayer = chain.segment_replayer
+        record = acceptance_record("json")
+        prompt = [int(token) for token in record["prompt_token_ids"]]
+        expected = [int(token) for token in record["generated_token_ids"]]
+
+        if "greedy" in args.phases:
+            session.reset()
+            completion = session.complete(prompt, 96, stop_ids=(), prefill_mode="chunked")
+            agree = 0
+            for got, want in zip(completion.token_ids, expected):
+                if got != want:
+                    break
+                agree += 1
+            report["greedy"] = {
+                "tokens": completion.token_ids,
+                "agree_with_record": agree,
+                "ms_per_token": None if not completion.tokens_per_second else 1000 / completion.tokens_per_second,
+                "prefill_seconds": completion.prefill_seconds,
+            }
+            _log("greedy", agree=agree, ms_per_token=report["greedy"]["ms_per_token"])
+            save()
+
+        if "logits" in args.phases:
+            forced = prompt + expected[: args.teacher_steps]
+            rows = session.teacher_force(
+                forced, positions=list(range(len(forced))), prefill_mode="teacher_forced", full_logits=True
+            )
+            torch.save({p: logits for p, logits in rows.full_logits.items()}, out / "logits.pt")
+            report["logits"] = {
+                "positions": len(rows.full_logits),
+                "argmax": {position: token for position, (token, _row) in rows.rows.items()},
+                "seconds": rows.seconds,
+            }
+            _log("logits", positions=len(rows.full_logits))
+            save()
+
+        if "prefill" in args.phases:
+            # short prompts (below the streamed threshold): the pass-major chunk driver (32 / 128-row chunks), then
+            # the last prompt token forced with its full logits (saved for the traced / eager comparison)
+            document = [int(token) for token in acceptance_record("document")["prompt_token_ids"]]
+            entries = []
+            saved = {}
+            for length in args.prefill_lengths:
+                tokens = (document * (length // len(document) + 1))[:length]
+                if experts.routed is not None:
+                    experts.routed.counters.reset()
+                rows = session.teacher_force(tokens, positions=[length - 1], prefill_mode="chunked", full_logits=True)
+                saved[length] = rows.full_logits[length - 1]
+                entry = {
+                    "prompt_tokens": length,
+                    "seconds": rows.seconds,
+                    "tokens_per_second": length / rows.seconds if rows.seconds else None,
+                    "chunks": rows.chunks,
+                    "forced": rows.forced_tokens,
+                    "argmax": rows.rows[length - 1][0],
+                    "load": os.getloadavg(),
+                }
+                if experts.routed is not None:
+                    entry["cpu_moe_ms"] = experts.routed.counters.ns / 1e6
+                entries.append(entry)
+                _log("prefill", **entry)
+            torch.save(saved, out / "prefill-logits.pt")
+            report["prefill"] = entries
+            save()
+
+        if "breakdown" in args.phases:
+            session.reset()
+            first = session.complete(prompt, 1, stop_ids=(), prefill_mode="chunked")
+            if experts.routed is not None:
+                experts.routed.counters.reset()
+            if replayer is not None:
+                replayer.counters.reset()
+            load = os.getloadavg()
+            decode_started = time.perf_counter_ns()
+            completion = session.complete(prompt + first.token_ids, args.steps, stop_ids=())
+            wall = (time.perf_counter_ns() - decode_started) / 1e6
+            tokens = len(completion.token_ids)
+            entry: dict[str, Any] = {
+                "tokens": tokens,
+                "load": load,
+                "wall_ms_per_token": wall / tokens,
+                "decode_ms_per_token": 1000 / completion.tokens_per_second if completion.tokens_per_second else None,
+            }
+            if experts.routed is not None:
+                entry["cpu_moe_ms_per_token"] = experts.routed.counters.ns / 1e6 / tokens
+                entry["cpu_moe_calls_per_token"] = experts.routed.counters.calls / tokens
+            if replayer is not None:
+                entry["replayer_per_token"] = replayer.counters.per(tokens)
+            report["breakdown"] = entry
+            _log("breakdown", **{k: v for k, v in entry.items()})
+            save()
+
+        if "sampled" in args.phases:
+            texts = []
+            for _ in range(2):
+                session.reset()
+                request = Qwen38SamplingRequest(
+                    Qwen38SamplingParameters(temperature=0.7, top_p=0.95, top_k=20, presence_penalty=0.0, seed=1234)
+                )
+                completion = session.complete(prompt, 48, sampling=request)
+                texts.append(completion.token_ids)
+            report["sampled"] = {
+                "token_ids": texts[0],
+                "identical": texts[0] == texts[1],
+                "text": template.tokenizer.decode(texts[0]),
+                "fallbacks": request.clocks.fallbacks,
+                "ms_per_token": None if not completion.tokens_per_second else 1000 / completion.tokens_per_second,
+            }
+            _log("sampled", identical=texts[0] == texts[1], text=report["sampled"]["text"][:120])
+            save()
+
+        if "profile" in args.phases:
+            report["profile"] = device_profile(chain, names, session, prompt, out)
+            _log("profile", top=report["profile"]["top"][:10])
+            save()
+
+        if "devtime" in args.phases:
+            report["devtime"] = device_time(chain, session, prompt, replays=args.replays)
+            _log("devtime", **{k: v for k, v in report["devtime"].items() if k != "segments"})
+            save()
+    finally:
+        if chain is not None:
+            try:
+                chain.close()
+            except BaseException as error:  # noqa: BLE001
+                _log("chain_close_failed", error=repr(error))
+        ttnn.close_mesh_device(mesh)
+        ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
+        report["total_seconds"] = round(time.monotonic() - started, 1)
+        report["load_after"] = os.getloadavg()
+        save()
+
+
+def device_time(chain, session, prompt, *, replays: int) -> dict[str, Any]:
+    """Each residue's segments back to back (no cut serviced: the host_routed_input keep their last sums), then each
+    segment alone with a blocking replay. Leaves the state garbage: the session is reset after."""
+
+    import ttnn
+
+    mesh = chain.mesh
+    session.reset()
+    session.complete(prompt, 2, stop_ids=(), prefill_mode="chunked")  # a real position, written caches
+    ttnn.synchronize_device(mesh)
+    result: dict[str, Any] = {"replays": replays}
+    steps = []
+    for capture in chain.segment_captures:
+        trace_ids = capture.trace.trace_ids
+        for trace_id in trace_ids:  # one untimed pass
+            ttnn._ttnn_execute_trace(mesh, trace_id, cq_id=0, blocking=False)
+        ttnn.synchronize_device(mesh)
+        started = time.perf_counter_ns()
+        for _ in range(replays):
+            for trace_id in trace_ids:
+                ttnn._ttnn_execute_trace(mesh, trace_id, cq_id=0, blocking=False)
+        ttnn.synchronize_device(mesh)
+        steps.append((time.perf_counter_ns() - started) / 1e6 / replays)
+    result["step_ms_per_residue"] = steps
+    result["step_ms"] = sum(steps) / len(steps)
+    capture = chain.segment_captures[0]
+    per_segment = []
+    for index, trace_id in enumerate(capture.trace.trace_ids):
+        samples = []
+        for _ in range(max(3, replays // 4)):
+            started = time.perf_counter_ns()
+            ttnn._ttnn_execute_trace(mesh, trace_id, cq_id=0, blocking=True)
+            samples.append((time.perf_counter_ns() - started) / 1e6)
+        cut = capture.trace.cuts[index] if index < len(capture.trace.cuts) else None
+        per_segment.append(
+            {
+                "segment": index,
+                "ends_at": None if cut is None else cut.label,
+                "blocking_ms_median": sorted(samples)[len(samples) // 2],
+            }
+        )
+    result["segments"] = per_segment
+    # an empty-ish blocking replay's floor: the last segment of a step is mostly the epilogue
+    session.reset()
+    return result
+
+
+def device_profile(chain, names: OpNameRecorder | None, session, prompt, out: Path) -> dict[str, Any]:
+    """One decode step per residue (cuts serviced, so the step is real) with the device profiler read after each
+    segment; per-program max-over-chips device duration mapped to the op recorded at capture."""
+
+    import ttnn
+
+    if os.environ.get("TT_METAL_DEVICE_PROFILER") != "1":
+        raise SystemExit(
+            "profile needs TT_METAL_DEVICE_PROFILER=1 TT_METAL_PROFILER_MID_RUN_DUMP=1 "
+            "TT_METAL_PROFILER_CPP_POST_PROCESS=1 at process start"
+        )
+    mesh = chain.mesh
+    session.reset()
+    session.complete(prompt, 2, stop_ids=(), prefill_mode="chunked")
+    ttnn.synchronize_device(mesh)
+    ttnn.ReadDeviceProfiler(mesh)  # drop what the prefill left
+    runtime_names = names.names_by_runtime_id() if names is not None else {}
+    programs: list[dict[str, Any]] = []
+    replayer = chain.segment_replayer
+    for residue in range(len(chain.segment_captures)):
+        capture = chain.segment_captures[residue]
+        trace = capture.trace
+        cursor = 0
+        while cursor < trace.segments:
+            # one segment, its cut serviced (a pause is the PLE row: the row stays, the step is still well formed)
+            ttnn._ttnn_execute_trace(mesh, trace.trace_ids[cursor], cq_id=0, blocking=False)
+            ttnn.synchronize_device(mesh)
+            ttnn.ReadDeviceProfiler(mesh)
+            for chip, entries in (ttnn.get_latest_programs_perf_data() or {}).items():
+                for program in entries:
+                    uid = program.program_execution_uid
+                    for analysis, value in program.program_analyses_results.items():
+                        programs.append(
+                            {
+                                "residue": residue,
+                                "segment": cursor,
+                                "chip": int(chip),
+                                "runtime_id": int(uid.runtime_id),
+                                "trace_id": int(uid.trace_id),
+                                "analysis": analysis,
+                                "duration": int(value.duration),
+                                "cores": int(program.core_count),
+                            }
+                        )
+            if cursor < len(trace.cuts) and trace.cuts[cursor].kind == "host-routed":
+                replayer.service_host_routed(trace.cuts[cursor])
+            cursor += 1
+    session.reset()
+    (out / "profile-programs.json").write_text(json.dumps(programs))
+    # per program: max over chips of the "DEVICE KERNEL DURATION" analysis (fallback: any)
+    by_program: dict[tuple, dict[str, Any]] = {}
+    analyses = sorted({entry["analysis"] for entry in programs})
+    preferred = next((name for name in analyses if "KERNEL" in name.upper()), analyses[0] if analyses else None)
+    for entry in programs:
+        if entry["analysis"] != preferred:
+            continue
+        key = (entry["residue"], entry["segment"], entry["runtime_id"])
+        name, site = runtime_names.get(entry["runtime_id"], ("?", "?"))
+        slot = by_program.setdefault(key, {"duration": 0, "name": name, "site": site})
+        slot["duration"] = max(slot["duration"], entry["duration"])
+    residues = max(1, len(chain.segment_captures))
+
+    def ranked(key_of) -> list[dict[str, Any]]:
+        totals: dict[str, list[int]] = defaultdict(lambda: [0, 0])
+        for slot in by_program.values():
+            totals[key_of(slot)][0] += slot["duration"]
+            totals[key_of(slot)][1] += 1
+        rows = sorted(totals.items(), key=lambda item: -item[1][0])
+        grand = sum(total for total, _count in totals.values())
+        return [
+            {
+                "key": key,
+                "per_step": total / residues,
+                "share": total / grand if grand else 0.0,
+                "calls_per_step": count / residues,
+            }
+            for key, (total, count) in rows
+        ]
+
+    by_op = ranked(lambda slot: slot["name"])
+    return {
+        "analysis": preferred,
+        "analyses": analyses,
+        "units": "as the profiler reports (Blackhole device timestamps: ns)",
+        "per_step_total": sum(row["per_step"] for row in by_op),
+        "programs_per_step": sum(row["calls_per_step"] for row in by_op),
+        "top": by_op,
+        "by_site": ranked(lambda slot: slot["site"]),
+        "by_site_op": ranked(lambda slot: f"{slot['site']} {slot['name']}"),
+        "named_fraction": (
+            sum(1 for slot in by_program.values() if slot["name"] != "?") / len(by_program) if by_program else 0.0
+        ),
+    }
+
+
+def run_compare(args: argparse.Namespace) -> None:
+    a = torch.load(Path(args.a) / args.file)
+    b = torch.load(Path(args.b) / args.file)
+    positions = sorted(set(a) & set(b))
+    bitwise = 0
+    worst = (0.0, None)
+    for position in positions:
+        left, right = a[position], b[position]
+        if torch.equal(
+            left.view(torch.int32) if left.dtype == torch.float32 else left,
+            right.view(torch.int32) if right.dtype == torch.float32 else right,
+        ):
+            bitwise += 1
+        else:
+            difference = float((left.float() - right.float()).abs().max())
+            if difference > worst[0]:
+                worst = (difference, position)
+    print(
+        json.dumps(
+            {"positions": len(positions), "bitwise_equal": bitwise, "max_abs_difference": worst[0], "at": worst[1]}
+        )
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="command", required=True)
+    device = sub.add_parser("device")
+    device.add_argument("--out", required=True)
+    device.add_argument(
+        "--phases",
+        nargs="*",
+        default=["greedy", "breakdown", "devtime"],
+        choices=["greedy", "logits", "prefill", "breakdown", "devtime", "sampled", "profile"],
+    )
+    device.add_argument("--prefill-lengths", type=int, nargs="*", default=[128, 300, 509])
+    device.add_argument("--steps", type=int, default=64)
+    device.add_argument("--teacher-steps", type=int, default=32)
+    device.add_argument("--replays", type=int, default=8)
+    device.add_argument("--allocated-context", type=int, default=32768)
+    device.add_argument("--no-streamed", action="store_true", help="no streamed prefill / slab forms")
+    compare = sub.add_parser("compare")
+    compare.add_argument("--a", required=True)
+    compare.add_argument("--b", required=True)
+    compare.add_argument("--file", default="logits.pt", help="logits.pt (teacher-forced) or prefill-logits.pt")
+    args = parser.parse_args(argv)
+    if args.command == "device":
+        run_device(args)
+    else:
+        run_compare(args)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

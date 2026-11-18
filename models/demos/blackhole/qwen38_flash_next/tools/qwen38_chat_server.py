@@ -1631,7 +1631,16 @@ def _hybrid_health(chain: Any) -> dict[str, Any] | None:
     if not residency:
         return None
     keys = ("tp", "resident", "offloaded", "resident_count", "offloaded_count", "source", "cpu_threads")
-    return {key: residency.get(key) for key in keys}
+    return {**{key: residency.get(key) for key in keys}, "decode": _decode_mode(chain)}
+
+
+def _decode_mode(chain: Any) -> str:
+    """How the chain decodes: ``traces`` (TP4 HEAD / TAIL), ``segmented-traces`` (TP1 / TP2, cut at the offloaded
+    layers) or ``eager`` (TP1 / TP2, QWEN38_HYBRID_DECODE=eager)."""
+
+    if getattr(chain, "segmented", False):
+        return "segmented-traces"
+    return "eager" if getattr(chain, "eager", False) else "traces"
 
 
 # -- acceptance replay ---------------------------------------------------------------------------
@@ -2760,6 +2769,9 @@ def main() -> int:
             "dram_workers_placement": chain.construction.builder.decode_dram_workers_placement,
             "dense_weight_dtype": chain.construction.builder.dense_weight_plan.describe(),
             "eager": bool(getattr(chain, "eager", False)),
+            # TP1 / TP2: "segmented-traces" (decode replays the segments cut at the offloaded layers) or "eager"
+            "decode": _decode_mode(chain),
+            "decode_segments": (getattr(chain, "expert_residency", None) or {}).get("decode_segments"),
             "streamed_prefill": getattr(chain, "prefill_runner", None) is not None,
             "hybrid_slab_rows": list(hybrid_slabs),
             "streamed_prefill_warm": getattr(chain, "streamed_warm", None),
@@ -2913,6 +2925,7 @@ def main() -> int:
                 "dram_workers_placement": report["chain"].get("dram_workers_placement"),
                 "dense_weight_dtype": report["chain"]["dense_weight_dtype"],
                 "eager": report["chain"]["eager"],
+                "decode": report["chain"]["decode"],
                 "streamed_prefill": report["chain"]["streamed_prefill"],
                 "hybrid_slab_rows": report["chain"]["hybrid_slab_rows"],
                 "streamed_prefill_warm": report["chain"]["streamed_prefill_warm"],

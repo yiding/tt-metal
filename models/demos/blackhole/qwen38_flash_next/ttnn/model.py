@@ -56,6 +56,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.final_mixer import Qwen38TTNN
 from models.demos.blackhole.qwen38_flash_next.ttnn.gr import block_rows_shape, residual_rows_shape
 from models.demos.blackhole.qwen38_flash_next.ttnn.hybrid import streamer_mesh_contract
 from models.demos.blackhole.qwen38_flash_next.ttnn.lanes import Qwen38LaneLayout
+from models.demos.blackhole.qwen38_flash_next.ttnn.segments import Qwen38SegmentedTrace
 from models.demos.blackhole.qwen38_flash_next.ttnn.layer import (
     BACKBONE_LAYERS,
     BLOCK_LOCAL_SHAPE,
@@ -878,6 +879,39 @@ class Qwen38TTNNGenericDecodeCapture:
             _run_cleanup_actions("generic decode capture", actions)
         finally:
             self.active = self.output.active or (self.head is not None and self.head.active)
+
+
+@dataclass
+class Qwen38TTNNSegmentedDecodeCapture:
+    """One residue class of the generic body captured as a segmented trace (``ttnn/segments.py``): HEAD, a pause (the
+    caller's PLE row write), TAIL with its epilogue; every host-routed MoE layer cuts it (the hybrid TP1 / TP2 model).
+
+    ``head_cursor`` is the TAIL's first segment (``trace.pause_cursors()[0]``). ``head`` is the retained HEAD handoff
+    and ``output`` the captured logits (owned until :meth:`release_tensors`); ``trace`` (its traces and readbacks) is
+    released by its owner (``trace.release``); the caller owns ``epilogue``'s tensors."""
+
+    residue: int
+    regime: int
+    trace: Qwen38SegmentedTrace
+    head_cursor: int
+    head: Qwen38TTNNGenericHead
+    output: Qwen38TTNNGenericDecodeOutput
+    epilogue: Any
+    guard_attempts: tuple[str, ...]
+    active: bool = True
+
+    def release_tensors(self) -> None:
+        if not self.active:
+            raise RuntimeError("segmented decode capture tensors were already released")
+        actions = []
+        if self.output.active:
+            actions.append(("captured logits", self.output.release_tensors))
+        if self.head.active:
+            actions.append(("retained head handoff", self.head.release_tensors))
+        try:
+            _run_cleanup_actions("segmented decode capture", actions)
+        finally:
+            self.active = self.output.active or self.head.active
 
 
 @dataclass
@@ -2169,6 +2203,67 @@ class Qwen38TTNNTextModel:
             guard_attempts=tuple(guard_attempts),
         )
 
+    def capture_decode_segmented(
+        self,
+        prepared: Qwen38TTNNPreparedDecodeInputs,
+        state: Qwen38TTNNTextModelGenericState,
+        *,
+        residue: int,
+        recorder,
+        guard: Callable[[str], AbstractContextManager[Any]],
+        epilogue: Callable[[Qwen38TTNNGenericDecodeOutput], Any],
+        phase_observer: Callable[[str], None] | None = None,
+        regime: int = 0,
+        retain_mtp_inputs: bool = False,
+    ) -> Qwen38TTNNSegmentedDecodeCapture:
+        """Capture one residue class of the generic body as one segmented trace (``segments.Qwen38SegmentRecorder``):
+        HEAD, ``recorder.pause("head")``, TAIL and ``epilogue(output)``, the HEAD handoff retained as in the split
+        capture. Each host-routed MoE layer cuts the capture at its readback: the caller routes the expert streamer's
+        host-routed layers to ``recorder`` (``Qwen38HybridExperts.segmented``). Recorded inside
+        ``corruptible_allocation_scope`` and the caller's no-host-I/O ``guard(label)``; capture records without
+        executing (the host ring-phase bookkeeping advances, the device state does not). A body failure poisons this
+        owner; every segment captured so far is released before it propagates."""
+
+        if phase_observer is not None and not callable(phase_observer):
+            raise TypeError("capture phase observer must be callable")
+        if not isinstance(residue, int) or not isinstance(regime, int) or residue < 0 or regime < 0:
+            raise ValueError(f"trace residue/regime must be non-negative ints, got {residue!r}/{regime!r}")
+
+        def observe(label: str) -> None:
+            if phase_observer is not None:
+                phase_observer(label)
+
+        head: Qwen38TTNNGenericHead | None = None
+        output: Qwen38TTNNGenericDecodeOutput | None = None
+        epilogue_result: Any = None
+        label = f"segmented decode residue {residue} regime {regime}"
+        with corruptible_allocation_scope(self.mesh_device):
+            with recorder.capture(label) as trace:
+                with guard(f"generic {label} capture") as blocked:
+                    observe("before-head-capture")
+                    head = self.forward_decode_generic_head(prepared, state)
+                    observe("after-head-capture")
+                    recorder.pause("head")
+                    observe("before-tail-capture")
+                    output = self.forward_decode_generic_tail(
+                        head, prepared, state, release_head=False, retain_mtp_inputs=retain_mtp_inputs
+                    )
+                    epilogue_result = epilogue(output)
+                    observe("after-tail-capture")
+        cursors = trace.pause_cursors()
+        if output is None or head is None or not head.active or len(cursors) != 1:
+            raise RuntimeError(f"{label}: completed without its output, its retained head or its one pause ({cursors})")
+        return Qwen38TTNNSegmentedDecodeCapture(
+            residue=residue,
+            regime=regime,
+            trace=trace,
+            head_cursor=cursors[0],
+            head=head,
+            output=output,
+            epilogue=epilogue_result,
+            guard_attempts=tuple(blocked or ()),
+        )
+
     # ------------------------------------------------------------------ prefill chunk (32 or 128 rows)
     # forward_prefill_chunk_generic is the position-generic body over P .. P + rows - 1 of one chunk (P % 32 == 0),
     # traced once per row count: no final mixer, no LM head, no host ints; P += rows is the last op. The 32-row form
@@ -2741,6 +2836,25 @@ class Qwen38TTNNTextModel:
             ttnn.end_trace_capture(self.mesh_device, trace_id, cq_id=cq_id)
         return trace_id
 
+    def capture_prefill_chunk_segmented(
+        self,
+        chunk_state: Qwen38TTNNTextModelChunkState,
+        state: Qwen38TTNNTextModelGenericState,
+        *,
+        recorder,
+        guard: Callable[[str], AbstractContextManager[Any]],
+        gdn_step_anchor: bool = False,
+        mtp=None,
+    ) -> Qwen38SegmentedTrace:
+        """:meth:`capture_prefill_chunk` as a segmented trace (the hybrid TP1 / TP2 model): every host-routed MoE layer
+        of the chunk body cuts it (the caller routes the expert streamer's host-routed layers to ``recorder``)."""
+
+        with corruptible_allocation_scope(self.mesh_device):
+            with recorder.capture(f"prefill chunk {chunk_state.rows} rows") as trace:
+                with guard(f"segmented prefill chunk {chunk_state.rows} capture"):
+                    self.forward_prefill_chunk_generic(chunk_state, state, gdn_step_anchor=gdn_step_anchor, mtp=mtp)
+        return trace
+
     def finish_prefill(
         self,
         state: Qwen38TTNNTextModelGenericState,
@@ -3284,6 +3398,7 @@ __all__ = [
     "Qwen38TTNNRoPE",
     "Qwen38TTNNRoPEInputs",
     "Qwen38TTNNRoPETable",
+    "Qwen38TTNNSegmentedDecodeCapture",
     "Qwen38TTNNTextModel",
     "Qwen38TTNNTextModelGenericSnapshot",
     "Qwen38TTNNTextModelGenericState",

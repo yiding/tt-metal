@@ -640,15 +640,17 @@ def streamed_prefill_runner(
         rows = len(token_ids) - alignment_steps(start_position, len(token_ids))
         if rows < threshold:
             runner.last_stats = None
+            # the chain's segmented chunk traces when it captured them (TP1 / TP2 traced decode), else eager bodies
             return Qwen38ChunkPrefill(
                 chain.built_target.model,
                 chain.mesh,
                 chain.state,
                 chain.chunk_state,
-                None,
+                getattr(chain, "chunk_trace_id", None),
                 forced_step=forced_step,
                 verify_allocations=False,
                 long_chunk_state=getattr(chain, "long_chunk_state", None),
+                long_chunk_trace_id=getattr(chain, "long_chunk_trace_id", None),
             ).run(
                 token_ids,
                 start_position=start_position,

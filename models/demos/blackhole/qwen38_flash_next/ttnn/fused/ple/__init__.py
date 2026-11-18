@@ -51,14 +51,14 @@ _CONSTANTS: dict[int, tuple] = {}
 
 
 def per_branch_gamma() -> bool:
-    """Whether the group norms scale branch r by row r of the ``[1,1,4,W]`` gamma, as the chain does where
-    ``ttnn.ple.PER_BRANCH_NORM_GAMMA`` is set (TP1 / TP2: rms_norm_post_all_gather's FUSE_GAMMA broadcasts gamma row 0
-    over the branches, lab note "q38fn numerics"), rather than the broadcast (TP4's validated chain, pending a
-    decision). Before that flag exists in ``ttnn/ple.py`` the default is the same: off TP4."""
+    """Whether the group norms scale branch r by row r of the ``[1,1,4,W]`` gamma: the chain's
+    ``ttnn.ple.PER_BRANCH_NORM_GAMMA`` (TP1 / TP2; rms_norm_post_all_gather's FUSE_GAMMA broadcasts gamma row 0 over
+    the branches, lab note "q38fn numerics"), read at program-build time so the fused body and the chain always agree.
+    TP4 keeps the broadcast (its validated chain, pending a decision)."""
 
-    from models.demos.blackhole.qwen38_flash_next.ttnn import ple as ple_module
+    from models.demos.blackhole.qwen38_flash_next.ttnn import ple as ple_module  # ttnn.ple imports this package
 
-    return bool(getattr(ple_module, "PER_BRANCH_NORM_GAMMA", TP_SIZE != 4))
+    return bool(ple_module.PER_BRANCH_NORM_GAMMA)
 
 
 def _norm_compute(core_set):

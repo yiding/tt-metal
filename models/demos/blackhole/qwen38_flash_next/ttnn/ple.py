@@ -55,8 +55,10 @@ RESIDUAL_LOCAL_SHAPE = (1, 1, RESIDUAL_BRANCHES, LOCAL_HIDDEN_SIZE)
 # rms_norm_post_all_gather broadcasts row 0 of a TILE gamma over every row of its tile (the kernel's
 # ``BroadcastDim::Row``), so a ``[1,1,4,W]`` per-branch PLE norm weight passed as ``weight=`` scales all four branches
 # with branch 0's gamma (the GR and the final mixer work around the same broadcast). Where this is True the chain
-# normalizes to the unscaled RMS unit (fp32) and applies the per-branch gamma elementwise. TP4 (the fused ``ple``
-# kernel, bitwise with this chain) keeps the broadcast pending a decision (lab note "q38fn numerics").
+# normalizes to the unscaled RMS unit (fp32) and applies the per-branch gamma elementwise. The fused ``ple`` body
+# follows this flag (``fused/ple.per_branch_gamma``: the same fp32 unit x gamma on the SFPU, bitwise this chain), so
+# TP1 / TP2 is per-branch with the fused kernel on or off. TP4 (fused and chain) keeps the broadcast pending a decision
+# (lab note "q38fn numerics").
 PER_BRANCH_NORM_GAMMA = TP_SIZE != 4
 
 

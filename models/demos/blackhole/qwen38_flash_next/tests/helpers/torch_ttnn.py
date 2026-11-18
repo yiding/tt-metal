@@ -34,9 +34,10 @@ from models.demos.blackhole.qwen38_flash_next.ttnn import mtp as mtp_module
 from models.demos.blackhole.qwen38_flash_next.ttnn import mtp_v2
 from models.demos.blackhole.qwen38_flash_next.ttnn import ple as ple_module
 from models.demos.blackhole.qwen38_flash_next.ttnn import qsa as qsa_module
+from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import TP_SIZE
 from models.experimental.gated_attention_gated_deltanet.torch_functional.delta_rule_ops import chunk_gated_delta_rule
 
-TP = 4
+TP = TP_SIZE  # the fake mesh is 1 x QWEN38_TP
 U32_MASK = 0xFFFFFFFF
 TILE, ROW_MAJOR = "TILE_LAYOUT", "ROW_MAJOR_LAYOUT"
 GDN_HEADS = 12  # value heads per device (the key heads are GQA-expanded to these)

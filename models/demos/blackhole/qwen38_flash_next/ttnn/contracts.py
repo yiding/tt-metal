@@ -11,6 +11,7 @@ uploads, cache loads, layout changes, and collectives.
 from __future__ import annotations
 
 import operator
+import os
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Iterable
@@ -19,7 +20,26 @@ import torch
 
 import ttnn
 
-TP_SIZE = 4
+# Tensor-parallel width of the process: 4 is the validated 1x4 mesh; 1 (one card) and 2 (a 1x2 mesh) are the
+# hybrid CPU-offload configurations. Chosen once per process by QWEN38_TP; every module derives its per-device
+# widths from this one value.
+TP_SIZES = (1, 2, 4)
+
+
+def tp_size_from_env(environ=os.environ) -> int:
+    """``QWEN38_TP`` (1, 2 or 4; default 4)."""
+
+    raw = environ.get("QWEN38_TP", "4")
+    try:
+        value = int(raw)
+    except ValueError:
+        raise ValueError(f"QWEN38_TP must be one of {TP_SIZES}, got {raw!r}") from None
+    if value not in TP_SIZES:
+        raise ValueError(f"QWEN38_TP must be one of {TP_SIZES}, got {value}")
+    return value
+
+
+TP_SIZE = tp_size_from_env()
 MESH_SHAPE = (1, TP_SIZE)
 # The fused kernels use all compute cores; fabric must not reserve Tensix cores.
 # Serving workers apply these model defaults before opening the mesh.

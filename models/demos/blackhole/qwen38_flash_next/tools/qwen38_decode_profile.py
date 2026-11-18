@@ -290,15 +290,18 @@ def run_device(args: argparse.Namespace) -> None:
 
                 def body():
                     head = model.forward_decode_generic_head(chain_prepared, state)
-                    index_row = state.position.index_row()
-                    rope_index_row = state.position.rope_index_row(index_row)
-                    rope_block_start_row = state.position.rope_block_start_index_row(index_row)
-                    rope = model.rope_table.rows(rope_index_row, rope_block_start_row)
-                    for tensor in (index_row, rope_index_row, rope_block_start_row):
-                        ttnn.deallocate(tensor)
-                    qsa_position = qsa_module.derive_qsa_position_inputs(
-                        state.position.scalar, model.qsa_position_constants
-                    )
+                    if model._position_derive is not None:  # the fused position_derive, as the model's TAIL runs it
+                        rope, qsa_position = model._position_derive(model, state)
+                    else:
+                        index_row = state.position.index_row()
+                        rope_index_row = state.position.rope_index_row(index_row)
+                        rope_block_start_row = state.position.rope_block_start_index_row(index_row)
+                        rope = model.rope_table.rows(rope_index_row, rope_block_start_row)
+                        for tensor in (index_row, rope_index_row, rope_block_start_row):
+                            ttnn.deallocate(tensor)
+                        qsa_position = qsa_module.derive_qsa_position_inputs(
+                            state.position.scalar, model.qsa_position_constants
+                        )
                     residual = head.residual
                     for index in range(GENERIC_HEAD_LAYERS, upto):
                         residual = model.layers[index].forward_decode_generic(
@@ -325,8 +328,10 @@ def run_device(args: argparse.Namespace) -> None:
                 labeler.records.clear()
                 labeler.active = True
                 trace_id = ttnn.begin_trace_capture(mesh, cq_id=0)
-                outputs = body()
-                ttnn.end_trace_capture(mesh, trace_id, cq_id=0)
+                try:
+                    outputs = body()
+                finally:  # a failed capture still ends, so the chain and the mesh close cleanly
+                    ttnn.end_trace_capture(mesh, trace_id, cq_id=0)
                 labeler.active = False
                 for _ in range(2):
                     ttnn.execute_trace(mesh, trace_id, cq_id=0, blocking=True)

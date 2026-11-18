@@ -109,8 +109,6 @@ def _shards(tensor):
 @pytest.mark.parametrize("rows", [1, 32])
 def test_moe_fused_against_chain(env, monkeypatch, rows, variant, case):  # noqa: F811
     kernels = CASES[case]
-    if case == "dense" and TP_SIZE != 4:
-        pytest.skip("moe_dense's down linear is sized for TP4's five local shared tiles (K_TILES); not generalized")
     ((layer, seed),) = _seeds("resident" if variant == "resident" else "host", rows)
     oracle = oracle_case(layer, rows, seed)
     _weights_with_fused_shared(env, layer, monkeypatch)

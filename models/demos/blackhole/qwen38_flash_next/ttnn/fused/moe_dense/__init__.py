@@ -19,6 +19,11 @@ cores:
 
 Each output lands where the four separate programs put it. BITWISE: G1, G2 and G4 are the existing kernels, and G3
 reproduces ``ttnn.linear``'s arithmetic order. Rows 1..32 (one tile).
+
+TP geometry (``QWEN38_TP``): the down linear's K is the shared expert's ``640 / TP`` local columns (5 tiles at TP4, 10 /
+20 at TP2 / TP1); each storage core computes and multicasts ``se.TILES_PER_CORE`` intermediate tiles (1 / 2 / 4). The
+down linear's spill follows the chain it reproduces: TP4 keeps its validated one-tile spill; off TP4 the current
+chain's exact fp32 reloads accumulate the whole K in the dest (no spill).
 """
 
 from __future__ import annotations
@@ -41,7 +46,7 @@ NAME = "moe_dense"
 HIDDEN = se.HIDDEN
 TOP_K = rt.TOP_K
 BF16 = ttnn.bfloat16
-K_TILES = se.LOCAL_INTERMEDIATE // fp.TILE  # 5: the down linear's K
+K_TILES = se.LOCAL_INTERMEDIATE // fp.TILE  # 5 at TP4: the down linear's K
 N_TILES = HIDDEN // fp.TILE  # 80 output column tiles
 DOWN_WORKERS = 16
 N_PER_WORKER = N_TILES // DOWN_WORKERS  # 5
@@ -52,7 +57,7 @@ DOWN_SHAPES = ((4, 4), (8, 2), (2, 8), (16, 1))  # the worker rectangle shapes t
 UNTILIZE_SHAPE = (4, 2)
 # Must match the DRAM-sharded down linear: its K block is one tile (in0_block_w = 1 for K = 160 over five storage
 # cores), so it spills and reloads its fp32 partial after every K tile.
-DOWN_SPILL = 1
+DOWN_SPILL = 1 if se.DEVICES == 4 else 0  # off TP4: no spill (the chain reloads its fp32 partials exactly)
 DOWN_BLK = 1
 DOWN = fp.kernel_source(NAME, "down_compute.cpp")
 # Circular buffers of G3 (indices free of G2's 0-4 / 16-17 on the storage cores, which also declare CB_IN0 as the
@@ -94,13 +99,14 @@ def _noc_rectangle(noc, rect) -> tuple[int, int, int, int] | None:
 
 
 def _require_tp4() -> None:
-    """The composite's down linear is sized for TP4's 160 local shared columns (``K_TILES = 5``); TP1/TP2 serve the
-    composed chain (the MoE's admission, ``ttnn/moe.py`` ``FUSED_MOE_TP_SIZES``), so a call there is refused."""
+    """The composite serves only at the widths the MoE admits it at (``ttnn/moe.py`` ``FUSED_MOE_TP_SIZES``, the widths
+    it was proven against the chain at); elsewhere the four programs serve, so a call there is refused."""
 
     from ...contracts import TP_SIZE
+    from ...moe import moe_fused_admitted
 
-    if TP_SIZE != 4:
-        raise RuntimeError(f"fused {NAME} is proven at TP4 only; TP{TP_SIZE} serves the composed chain")
+    if not moe_fused_admitted(NAME):
+        raise RuntimeError(f"fused {NAME} is not admitted at TP{TP_SIZE}; the four programs serve there")
 
 
 def plan_for(mesh) -> DensePlan:
@@ -181,15 +187,18 @@ def moe_dense_program(
     worker_set = ttnn.CoreRangeSet([plan.workers])
     all_set = ttnn.CoreRangeSet([ttnn.CoreRange(storage[0], storage[-1]), plan.workers])
     se_named = [(name, index) for name, index, _dtype, _pages in se.CBS] + [("gate_tiles", se.GATE_TILES)]
+    tiles = se.TILES_PER_CORE  # the intermediate tiles each storage core computes and multicasts (1 at TP4)
     eltwise_cbs = [
-        fp.cb_descriptor(index, dtype, fp.TILE_BYTES[dtype], pages, storage_set) for _n, index, dtype, pages in se.CBS
+        fp.cb_descriptor(index, dtype, fp.TILE_BYTES[dtype], tiles if name == "cb_inter" else pages, storage_set)
+        for name, index, dtype, pages in se.CBS
     ]
     in0_cb = fp.cb_descriptor(CB_IN0, BF16, fp.TILE_BYTES[BF16], K_TILES, all_set)
     eltwise_reader = fp.reader_kernel(
         se.KERNELS["reader"],
         storage_set,
         fp.accessor_args(gate_up_scalar_ws),
-        [(core, [gate_up_scalar_ws.buffer_address(), c, int(c == 0)]) for c, core in enumerate(storage)],
+        [(core, [gate_up_scalar_ws.buffer_address(), c * tiles, int(c == 0)]) for c, core in enumerate(storage)],
+        defines=se.DEFINES,
         named=se_named,
     )
     eltwise_compute = fp.compute_kernel(
@@ -197,16 +206,20 @@ def moe_dense_program(
         storage_set,
         [],
         [(core, [int(c == 0)]) for c, core in enumerate(storage)],
+        defines=se.DEFINES,
         named=se_named,
         fidelity=ttnn.MathFidelity.HiFi4,
         fp32_dest=False,
     )
     eltwise_writer = gr_read._mcast_writer(
         storage_set,
-        [(core, (c, plan.workers_noc, (0, 1), (1 if c == 0 else 0, 0, 1, 1))) for c, core in enumerate(storage)],
+        [
+            (core, (c * tiles, plan.workers_noc, (0, 1), (1 if c == 0 else 0, 0, 1, 1)))
+            for c, core in enumerate(storage)
+        ],
         src_cb=se.CB_INDEX["cb_inter"],
         dst_cb=CB_IN0,
-        tiles=1,
+        tiles=tiles,
         tiles_tensor=None,
         extra=(sigmoid, se.CB_INDEX["cb_sig_bcast"]),
         sem=SEM_DOWN,

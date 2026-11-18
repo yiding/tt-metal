@@ -28,7 +28,7 @@ MESH_SHAPE = (1, TP_SIZE)
 # The tensor-parallel mesh axis every collective runs on (the column of the (1, TP_SIZE) mesh).
 TP_AXIS = 1
 # Whether this process runs collectives at all. The 1x1 mesh (TP1) opens without fabric, and every fabric CCL refuses
-# there (``fabric_context_ != nullptr``), so each collective is replaced by its TP1 identity (see ``tp_all_gather``).
+# there (``fabric_context_ != nullptr``), so each collective is replaced by its TP1 identity (see ``TPCollectives``).
 TP_COLLECTIVES = TP_SIZE > 1
 # The fused kernels use all compute cores; fabric must not reserve Tensix cores.
 # Serving workers apply these model defaults before opening the mesh. The 1x2 and 1x4 lines run FABRIC_1D; the 1x1

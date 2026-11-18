@@ -1328,7 +1328,7 @@ def seed_ple_state(module):
     torch.manual_seed(23)
     for slot in state.conv:
         for local in slot.locals:
-            local.copy_(torch.randn(1, 1, 4, 640).to(torch.bfloat16))
+            local.copy_(torch.randn(1, 1, 4, 2560 // TP).to(torch.bfloat16))
     return state
 
 

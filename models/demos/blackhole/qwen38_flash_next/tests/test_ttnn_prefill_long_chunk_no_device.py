@@ -179,7 +179,7 @@ def test_ple_long_chunk_matches_four_chunks_and_commits_the_last_nine_rows(expec
     long_state = module.allocate_rows_state(LONG_CHUNK_ROWS, history=short_state.history)
     assert long_state.history is short_state.history and not long_state.owns_history and long_state.rows == 128
     prepared = module.prepare_rows_input(tokens, long_state)
-    assert prepared.embedding_rows.shape == (1, 1, 128, 640) and len(prepared.contexts) == 129
+    assert prepared.embedding_rows.shape == (1, 1, 128, 2560 // TP) and len(prepared.contexts) == 129
     result = module.forward_prepared_rows(residual_rows(residual), prepared, long_state)
     module.commit_rows_full(long_state)
     long_state.token_context = prepared.contexts[-1]

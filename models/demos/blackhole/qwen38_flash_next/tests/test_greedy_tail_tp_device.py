@@ -6,8 +6,9 @@ candidate row) on the process's mesh (``MESH_SHAPE``) against the LM head's comp
 (random hidden rows through the real checkpoint head) and on planted logits with ties inside and across vocabulary
 shards. The fused functions are called directly, whatever the registry admits (the proof an admission rests on).
 
-Bitwise: the local values and ids, the resolved token row; the candidate row's values, and its ids up to the boundary
-tie set (equal values at the 32nd place may name different ids; each id must hold its value).
+Bitwise: the local values and ids, the resolved token row; the candidate row's values. Its ids agree up to ties: each id
+holds its value, no id repeats, a tie group inside the list names the chain's ids in any order (ttnn.topk does not order
+equal values), and the boundary group (equal values at the 32nd place) may name different ids.
 ``QWEN38_GREEDY_TIMING=1`` logs the traced device time of both epilogues.
 
 Run (hardware, under /data/tools/tt-hw):
@@ -83,7 +84,7 @@ def _model_io(harness, tmp_path):
         mesh,
         harness.contract,
         weights,
-        tt_ccl=_Qwen38LazyTTCCL(mesh) if TP_SIZE > 1 else None,
+        tt_ccl=_Qwen38LazyTTCCL(mesh),  # the model-scoped manager at every TP (the TP1 collectives are identities)
         collective_topology=harness.topology,
         decode_dram_workers_per_bank=workers,
     )
@@ -191,13 +192,24 @@ def test_greedy_tail_against_chain(tp_harness, tmp_path):
             want_pack = _replica(want_row).float().reshape(TP_SIZE, 2, SAMPLING_CANDIDATES_PER_DEVICE)
             assert torch.equal(got_pack[:, 0], want_pack[:, 0]), f"{label}: candidate values"
             device_logits = torch.cat([shard.float() for shard in _local(logits.tensor)], dim=3).flatten()
+            reordered = 0
             for shard in range(TP_SIZE):
                 ids = got_pack[shard, 1].to(torch.int64)
+                want_ids = want_pack[shard, 1].to(torch.int64)
                 assert torch.equal(device_logits[ids], got_pack[shard, 0]), f"{label}: shard {shard} ids' values"
-                differ = (ids != want_pack[shard, 1].to(torch.int64)).nonzero().flatten()
+                assert len(set(ids.tolist())) == ids.numel(), f"{label}: shard {shard} repeats an id"
                 boundary = got_pack[shard, 0, -1]
-                assert all(got_pack[shard, 0, i] == boundary for i in differ.tolist()), f"{label}: ids off the tie set"
-            logger.info(f"TP{TP_SIZE} greedy tail {label}: token {token} bitwise the chain, candidate row agrees")
+                for value in got_pack[shard, 0].unique().tolist():
+                    at = got_pack[shard, 0] == value
+                    if value != boundary:  # a tie group inside the list: the same ids, in any order
+                        assert sorted(ids[at].tolist()) == sorted(want_ids[at].tolist()), (
+                            f"{label}: shard {shard} ids at value {value}: {ids[at].tolist()} vs {want_ids[at].tolist()}"
+                        )
+                reordered += int((ids != want_ids).sum())
+            logger.info(
+                f"TP{TP_SIZE} greedy tail {label}: token {token} bitwise the chain, candidate values bitwise, ids the "
+                f"chain's tie groups ({reordered} places ordered differently inside a tie or at the boundary)"
+            )
         finally:
             _release(
                 logits.tensor,

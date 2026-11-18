@@ -16,11 +16,23 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import TP_SIZE
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import registry
 
 # The U4 block of registry.TP_ADMITTED: kernel -> widths (TP4 always).
+ALL_WIDTHS = {1, 2, 4}
 U4_ADMITTED = {
-    "router_tail": {1, 2, 4},
-    "gr_read": {2, 4},
-    "gr_write": {1, 2, 4},
-}
+    name: ALL_WIDTHS
+    for name in (
+        "router_tail",
+        "gr_read",
+        "gr_write",
+        "shared_expert",
+        "moe_post",
+        "moe_dense",
+        "greedy_tail",
+        "candidate_row",
+        "sampler_tail",
+        "ple",
+        "position_derive",
+    )
+}  # gr_recip_last: TP4 only (gr_fold's line transports are the 4-device ring's)
 U4_KERNELS = (
     "gr_read",
     "gr_write",
@@ -155,9 +167,9 @@ def test_gr_write_geometry() -> None:
 def test_moe_fused_gates() -> None:
     assert moe_module.FUSED_MOE_TP_SIZES == {
         "router_tail": (1, 2, 4),
-        "moe_post": (4,),
-        "shared_expert": (4,),
-        "moe_dense": (4,),
+        "moe_post": (1, 2, 4),
+        "shared_expert": (1, 2, 4),
+        "moe_dense": (1, 2, 4),
     }
     for name, widths in moe_module.FUSED_MOE_TP_SIZES.items():
         assert moe_module.moe_fused_admitted(name) == (TP_SIZE in widths)

@@ -94,13 +94,31 @@ TP_ADMITTED.update(
 )
 
 # ---- U4 (dense): GR, PLE, MoE dense, sampling tails; proofs in the lab note "2026-11-18 - q38fn fused dense" ----
-# router_tail: TP-free (the replicated router logits); bitwise the chain on the 1- and 2-chip sim and on hardware.
+# Each entry below: a device proof at that width against the composed chain (bitwise unless noted) on the 1- / 2-chip
+# sim and on hardware (tests/test_*_tp_device.py), and TP4's compile-time values unchanged (4-chip sim golden).
+# router_tail: TP-free (the replicated router logits); rows 1 / 5 / 32.
 TP_ADMITTED["router_tail"] = frozenset({1, 2, 4})
 # gr_read: TP-parametrized (local hidden 2560/TP, 5 x HIDDEN_TILES/5 gate cores, 1/2560 RMS scaler); off TP4 it follows
-# the current chain's exact fp32 partial reloads and device sum; bitwise the chain at TP2. TP1: L1 (see the note).
-TP_ADMITTED["gr_read"] = frozenset({2, 4})
-# gr_write: local hidden 2560/TP; bitwise the chain at TP1 and TP2.
+# the current chain's exact fp32 partial reloads and device sum. TP1: two normalize producers, no collectives.
+TP_ADMITTED["gr_read"] = frozenset({1, 2, 4})
+# gr_write: local hidden 2560/TP; rows 1 / 5 / 32.
 TP_ADMITTED["gr_write"] = frozenset({1, 2, 4})
+# shared_expert / moe_post / moe_dense: the MoE layer (moe.py's call shapes, also gated by FUSED_MOE_TP_SIZES), resident
+# and host-routed, rows 1 / 32: 2 / 4 shared-expert tiles per storage core; moe_post's owner rows are the group-call
+# union; moe_dense's down linear over K = the local intermediate.
+TP_ADMITTED["shared_expert"] = frozenset({1, 2, 4})
+TP_ADMITTED["moe_post"] = frozenset({1, 2, 4})
+TP_ADMITTED["moe_dense"] = frozenset({1, 2, 4})
+# greedy_tail / candidate_row: LM-head and planted tied logits; token row and values bitwise, candidate ids the chain's
+# up to ties (ttnn.topk does not order equal values); scan cores 40 x 4/TP, staging sized from the core's tiles.
+TP_ADMITTED["greedy_tail"] = frozenset({1, 2, 4})
+TP_ADMITTED["candidate_row"] = frozenset({1, 2, 4})
+# sampler_tail: LANES = 32 x TP, bitwise the host reference and the composite.
+TP_ADMITTED["sampler_tail"] = frozenset({1, 2, 4})
+# ple: local hidden 2560/TP (PLE_BRANCH_TILES conv geometry), body and injected forms over 4 positions, conv state rows.
+TP_ADMITTED["ple"] = frozenset({1, 2, 4})
+# position_derive: TP-free (replicated position rows).
+TP_ADMITTED["position_derive"] = frozenset({1, 2, 4})
 # ---- end U4 (dense) ----
 
 

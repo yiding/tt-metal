@@ -75,12 +75,13 @@ LOCAL_INTERMEDIATE_SIZE = INTERMEDIATE_SIZE // TP_SIZE
 NOT_LOCAL_EXPERT = 0xFFFF
 # The TP widths each fused MoE kernel is proven at in this module's call shapes; elsewhere its composed chain serves
 # whatever the registry says (on top of registry.TP_ADMITTED). The router tail works on the replicated router logits
-# (TP-free); moe_post's expert ownership and the 160-column shared kernels are TP4's.
+# (TP-free); the shared-expert kernels take 1 / 2 / 4 tiles per storage core at TP4 / TP2 / TP1; moe_post's owner rows
+# are the group calls' union (TP-free). Proofs: tests/test_moe_fused_tp_device.py (bitwise the composed layer).
 FUSED_MOE_TP_SIZES: dict[str, tuple[int, ...]] = {
     "router_tail": (1, 2, 4),
-    "moe_post": (4,),
-    "shared_expert": (4,),
-    "moe_dense": (4,),
+    "moe_post": (1, 2, 4),
+    "shared_expert": (1, 2, 4),
+    "moe_dense": (1, 2, 4),
 }
 
 

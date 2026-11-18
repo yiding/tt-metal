@@ -570,7 +570,7 @@ register(
         tolerance=BITWISE,
         fused=greedy_candidates_fused,
         composed=greedy_candidates_chain,
-        gate=None,  # the single-chip device test is the component gate (random logits with ties vs the chain's ops)
+        gate=None,  # the device test is the component gate (tests/test_greedy_tail_tp_device: LM-head and tied logits)
     )
 )
 register(
@@ -581,6 +581,8 @@ register(
         tolerance=BITWISE,
         fused=sampling_candidates_fused,
         composed=sampling_candidates_chain,
-        gate=None,  # values bitwise, ids equal up to the boundary tie set (the candidate row's agreement rule)
+        # values bitwise; ids the chain's up to ties (ttnn.topk leaves equal values unordered: a tie group inside the
+        # row names the same ids in any order, the boundary group may name others) — tests/test_greedy_tail_tp_device
+        gate=None,
     )
 )

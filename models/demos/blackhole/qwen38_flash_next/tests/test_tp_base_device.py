@@ -215,7 +215,7 @@ def test_ple_tp_base(tp_harness):
         tt_metal_sha=harness.tt_metal_sha,
     )
     module = Qwen38TTNNPLE(harness.mesh_device, harness.contract, host, weights, collective_topology=harness.topology)
-    assert (module._fused_forward_prepared is not None) == (TP_SIZE == 4), "fused ple must serve at TP4 only"
+    assert (module._fused_forward_prepared is not None) == fused_registry.enabled("ple"), "fused ple serves where admitted"
     reference = Qwen38PLE(host, Qwen38PLEWeights.from_checkpoint(harness.checkpoint))
     generator = torch.Generator().manual_seed(7300 + TP_SIZE)
     state = module.allocate_state()

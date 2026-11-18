@@ -42,7 +42,9 @@ POSITION = 6000  # row 0's position; every row has more complete blocks than its
 MESH_PARAMS = (
     DEVICE_PARAMS
     if TP_SIZE > 1
-    else {k: v for k, v in DEVICE_PARAMS.items() if k not in ("fabric_config", "reliability_mode", "fabric_tensix_config")}
+    else {
+        k: v for k, v in DEVICE_PARAMS.items() if k not in ("fabric_config", "reliability_mode", "fabric_tensix_config")
+    }
 )
 TRACED = {**MESH_PARAMS, "trace_region_size": 2_000_000}
 tp4_only = pytest.mark.skipif(TP_SIZE != 4, reason="the score merge reads four devices' pages: TP4 only")

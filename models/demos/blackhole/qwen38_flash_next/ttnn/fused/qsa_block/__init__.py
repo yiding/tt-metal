@@ -39,6 +39,7 @@ def require_tp_admitted(name: str) -> None:
             f"this process runs QWEN38_TP={TP_SIZE}: use the composed chain"
         )
 
+
 NAME = "qsa_block"
 RMS_NORM = fp.kernel_source(NAME, "rms_norm_compute.cpp")
 ROPE = fp.kernel_source(NAME, "rope_compute.cpp")

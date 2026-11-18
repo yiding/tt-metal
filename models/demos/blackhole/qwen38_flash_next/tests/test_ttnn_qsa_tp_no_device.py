@@ -128,9 +128,7 @@ def fake(monkeypatch):
     fake.linear = _linear_fp64
     # the slab's 2D-multicast config with its fields readable (the row-block split reads per_core_M / per_core_N)
     fake.MatmulMultiCoreReuseMultiCastProgramConfig = lambda **fields: SimpleNamespace(**fields)
-    patch_ttnn(
-        monkeypatch, fake, qsa_module, contracts_module, rope_module, decode_matmul_module, prefill_dense_module
-    )
+    patch_ttnn(monkeypatch, fake, qsa_module, contracts_module, rope_module, decode_matmul_module, prefill_dense_module)
     monkeypatch.setitem(decode_matmul_module.DENSE_DTYPE_TAGS, BF16, "bf16")
     monkeypatch.setitem(decode_matmul_module.DENSE_MATH_FIDELITY_NAMES, BF16, "HiFi4")
     # the slab's hoist decision on the numbers alone (no allocator to ask)
@@ -277,9 +275,10 @@ def test_tp_layout_of_the_qsa_constants_and_weights(fake) -> None:
     query_heads, kv_heads, index_heads, row_width = LAYOUTS[TP_SIZE]
     assert (QUERY_HEADS_PER_DEVICE, INDEX_QUERY_HEADS_PER_DEVICE, KV_ROW_WIDTH) == (query_heads, index_heads, row_width)
     assert LOCAL_KV_HEADS == len(kv_heads[0]) and LOCAL_KV_WIDTH == HEAD_DIM * LOCAL_KV_HEADS
-    assert tuple(
-        tuple(qsa_module.kv_head_of(device, slot) for slot in range(LOCAL_KV_HEADS)) for device in range(TP_SIZE)
-    ) == kv_heads
+    assert (
+        tuple(tuple(qsa_module.kv_head_of(device, slot) for slot in range(LOCAL_KV_HEADS)) for device in range(TP_SIZE))
+        == kv_heads
+    )
     generator = torch.Generator().manual_seed(7)
     oracle = _oracle_weights(generator)
     blocks = qsa_module.qsa_device_weight_blocks(oracle.qg, oracle.k, oracle.v, oracle.out, oracle.index_qk)

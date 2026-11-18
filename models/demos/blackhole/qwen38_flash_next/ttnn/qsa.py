@@ -341,6 +341,33 @@ def _require_shape(tensor, expected: tuple[int, ...], label: str) -> None:
         raise RuntimeError(f"{label} shape must be {list(expected)}, got {tensor_metadata(tensor)}")
 
 
+def _gather_hidden(hidden_sharded, memory_config):
+    """The TP all-gather of the hidden-sharded rows into ``memory_config``; at TP1 the rows are already the whole hidden
+    state and are copied there (a new tensor: the caller releases it, the input stays the caller's)."""
+
+    if TP_COLLECTIVES:
+        return ttnn.all_gather(hidden_sharded, dim=3, cluster_axis=TP_AXIS, memory_config=memory_config)
+    if memory_config == ttnn.DRAM_MEMORY_CONFIG:
+        full_hidden = ttnn.clone(hidden_sharded, memory_config=memory_config)
+    else:
+        full_hidden = ttnn.to_memory_config(hidden_sharded, memory_config)
+    if same_buffer(full_hidden, hidden_sharded):
+        raise RuntimeError("QSA TP1 hidden copy returned its input")
+    _retag_tensor(full_hidden, reference=hidden_sharded, shard_dim=None)
+    return full_hidden
+
+
+def _sum_over_tp(partial, topology):
+    """The TP sum (all_reduce, DRAM) of per-device partial rows already marked local partial; consumes ``partial``.
+    At TP1 the one partial is the sum."""
+
+    if not TP_COLLECTIVES:
+        return partial
+    total = ttnn.all_reduce(partial, cluster_axis=TP_AXIS, memory_config=ttnn.DRAM_MEMORY_CONFIG, topology=topology)
+    _deallocate(partial)
+    return total
+
+
 def _upload_uint32(mesh_device, mesh_contract: Qwen38MeshContract, values: torch.Tensor, *, layout) -> Any:
     tensor = ttnn.from_torch(
         values.to(torch.int64).to(torch.uint32),
@@ -3283,9 +3310,7 @@ class Qwen38TTNNQSA:
             mesh_mapper=replicate_tensor_2d_mesh_mapper(mesh_device),
         )
         mesh_contract.validate_tensor(self.index_gate, placement=TensorPlacement.REPLICATED)
-        _require_shape(
-            self.index_gate, (1, 1, ttnn.TILE_SIZE, INDEX_QUERY_HEADS_PER_DEVICE), "QSA index score gate"
-        )
+        _require_shape(self.index_gate, (1, 1, ttnn.TILE_SIZE, INDEX_QUERY_HEADS_PER_DEVICE), "QSA index score gate")
         if self.index_gate.dtype != ttnn.bfloat16 or self.index_gate.layout != ttnn.TILE_LAYOUT:
             raise RuntimeError("QSA index score gate must be BF16 TILE")
         # One zero head-dim block of the sparse_sdpa query rows of one local K/V group (the V half at one local head).
@@ -3944,36 +3969,6 @@ class Qwen38TTNNQSA:
             raise RuntimeError("source sparse QSA indices must be UINT32 ROW_MAJOR")
         self.mesh_contract.validate_tensor(selection.sparse_indices, placement=TensorPlacement.REPLICATED)
 
-    def _gather_hidden(self, hidden_sharded, memory_config):
-        """The TP all-gather of the hidden-sharded rows into ``memory_config``; at TP1 the rows are already the whole
-        hidden state and are copied there (a new tensor: the caller releases it, the input stays the caller's)."""
-
-        if TP_COLLECTIVES:
-            return ttnn.all_gather(hidden_sharded, dim=3, cluster_axis=TP_AXIS, memory_config=memory_config)
-        if memory_config == ttnn.DRAM_MEMORY_CONFIG:
-            full_hidden = ttnn.clone(hidden_sharded, memory_config=memory_config)
-        else:
-            full_hidden = ttnn.to_memory_config(hidden_sharded, memory_config)
-        if same_buffer(full_hidden, hidden_sharded):
-            raise RuntimeError("QSA TP1 hidden copy returned its input")
-        _retag_tensor(full_hidden, reference=hidden_sharded, shard_dim=None)
-        return full_hidden
-
-    def _sum_partials(self, partial):
-        """The TP sum (all_reduce, DRAM) of per-device partial rows already marked local partial; consumes
-        ``partial``. At TP1 the one partial is the sum."""
-
-        if not TP_COLLECTIVES:
-            return partial
-        total = ttnn.all_reduce(
-            partial,
-            cluster_axis=TP_AXIS,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            topology=self.collective_topology,
-        )
-        _deallocate(partial)
-        return total
-
     def _scatter_output(self, local_partial, full_hidden, rows: int):
         """The out-projection's BF16 DRAM partial ``[1, 1, rows, 2560]`` -> the hidden-sharded BF16 output
         ``[1, 1, rows, 2560 / TP]``; consumes ``local_partial``.
@@ -4175,7 +4170,7 @@ class Qwen38TTNNQSA:
         # The gather writes the eight-core activation shard the index and main
         # projections read; the tensor stays allocated through the layer (20 KB
         # per core), as the GDN and MoE gathers do.
-        full_hidden = self._gather_hidden(hidden_sharded, self.hidden_act_memory_config)
+        full_hidden = _gather_hidden(hidden_sharded, self.hidden_act_memory_config)
         _require_shape(full_hidden, (1, 1, 1, HIDDEN_SIZE), "QSA hidden all-gather")
         self.mesh_contract.validate_tensor(full_hidden, placement=TensorPlacement.REPLICATED)
         return full_hidden
@@ -4485,7 +4480,7 @@ class Qwen38TTNNQSA:
             replicated_reference=state.compressed_index_cache,
             expected_shape=(1, 1, 1, self.allocated_compressed_blocks),
         )
-        scores = self._sum_partials(score_row)
+        scores = _sum_over_tp(score_row, self.collective_topology)
         self.mesh_contract.validate_tensor(scores, placement=TensorPlacement.REPLICATED)
         # All BLOCK_TOPK slots are expanded at fixed width; slots past the
         # selected count (top-k sentinels below the valid length) are masked
@@ -5118,7 +5113,7 @@ class Qwen38TTNNQSA:
             replicated_reference=state.compressed_index_cache,
             expected_shape=(1, 1, 1, self.allocated_compressed_blocks),
         )
-        scores = self._sum_partials(score_row)
+        scores = _sum_over_tp(score_row, self.collective_topology)
         self.mesh_contract.validate_tensor(scores, placement=TensorPlacement.REPLICATED)
         masked = ttnn.add(
             scores,
@@ -5443,7 +5438,7 @@ class Qwen38TTNNQSA:
         # interleaved and moved into that shard one tile at a time by every DRAM-sharded linear.
         _require_shape(hidden_rows, (1, 1, rows, LOCAL_HIDDEN_SIZE), "QSA hidden rows")
         self.mesh_contract.validate_tensor(hidden_rows, placement=TensorPlacement.HIDDEN_SHARDED, shard_dim=3)
-        full_hidden = self._gather_hidden(
+        full_hidden = _gather_hidden(
             hidden_rows, self.hidden_act_memory_config if rows == CHUNK_ROWS else ttnn.DRAM_MEMORY_CONFIG
         )
         _require_shape(full_hidden, (1, 1, rows, HIDDEN_SIZE), "QSA hidden rows all-gather")
@@ -5573,9 +5568,7 @@ class Qwen38TTNNQSA:
         )
         self.mesh_contract.validate_tensor(index_q, placement=TensorPlacement.HEAD_SHARDED, shard_dim=3)
         self.mesh_contract.validate_tensor(raw_key, placement=TensorPlacement.REPLICATED)
-        _require_shape(
-            index_q, (1, 1, rows, INDEX_QUERY_HEADS_PER_DEVICE * INDEX_HEAD_DIM), "local index query rows"
-        )
+        _require_shape(index_q, (1, 1, rows, INDEX_QUERY_HEADS_PER_DEVICE * INDEX_HEAD_DIM), "local index query rows")
         _require_shape(raw_key, (1, 1, rows, INDEX_HEAD_DIM), "raw index key rows")
         index_q = self._split_heads(index_q, INDEX_QUERY_HEADS_PER_DEVICE, INDEX_HEAD_DIM, rows)
         _retag_tensor(index_q, reference=full_hidden, shard_dim=1)
@@ -5732,7 +5725,7 @@ class Qwen38TTNNQSA:
             self.mesh_contract.validate_tensor(masked, placement=TensorPlacement.REPLICATED)
             _require_shape(masked, (1, 1, rows, self.allocated_compressed_blocks), "masked QSA chunk block scores")
             return masked
-        scores = self._sum_partials(score_rows)
+        scores = _sum_over_tp(score_rows, self.collective_topology)
         self.mesh_contract.validate_tensor(scores, placement=TensorPlacement.REPLICATED)
         masked = ttnn.add(
             scores,
@@ -5795,7 +5788,7 @@ class Qwen38TTNNQSA:
             # The mask: block b of row j is hidden when b >= complete(j) (slab_block_mask), the layer's own (derived
             # after the all-reduce) or the hoisted one (bitwise: the same function on the same operands, once per slab).
             hoisted = bool(chunk.block_masks)
-            scores = self._sum_partials(score_rows)
+            scores = _sum_over_tp(score_rows, self.collective_topology)
             mask = (
                 chunk.block_masks[start // SLAB_SCORE_BLOCK_ROWS]
                 if hoisted

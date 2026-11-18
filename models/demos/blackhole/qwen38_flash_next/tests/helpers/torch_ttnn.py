@@ -930,9 +930,7 @@ def _paged_fill_cache(cache, source, page_table, *, batch_idx):
 
 def _mean(t, dim, keepdim=True, *, memory_config=None, compute_kernel_config=None):
     assert keepdim
-    return FakeTensor(
-        [x.double().mean(dim=dim, keepdim=True).to(x.dtype) for x in t.torch_shards()], t.dtype, t.layout
-    )
+    return FakeTensor([x.double().mean(dim=dim, keepdim=True).to(x.dtype) for x in t.torch_shards()], t.dtype, t.layout)
 
 
 def _update_cache(cache, row, index: int):

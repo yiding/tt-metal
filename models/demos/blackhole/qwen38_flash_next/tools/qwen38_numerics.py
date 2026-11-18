@@ -101,6 +101,27 @@ def kl(p_logits: torch.Tensor, q_logits: torch.Tensor) -> float:
 # ---------------------------------------------------------------- precision-generic oracle
 
 
+def bfp8_round(weight: torch.Tensor) -> torch.Tensor:
+    """The Bfp8_b value of every element of a linear weight ``[out, in]`` (the device's TILE layout of ``W^T``: a face
+    row is 16 consecutive output features at one input index): blocks of 16 output rows share the block's largest
+    exponent, each element keeps a sign and 7 mantissa bits (round to nearest even, clamped), as ``bfp4_round`` does
+    with 3. Returns the input dtype (bf16 holds every Bfp8_b value exactly)."""
+
+    out_features = weight.shape[0]
+    if out_features % 16:
+        pad = 16 - out_features % 16
+        padded = torch.cat([weight, weight.new_zeros(pad, *weight.shape[1:])])
+        return bfp8_round(padded)[:out_features]
+    x = weight.detach().float().reshape(out_features // 16, 16, -1)
+    magnitude = x.abs()
+    _, exponent = torch.frexp(magnitude)
+    exponent = torch.where(magnitude > 0, exponent - 1, torch.full_like(exponent, -200))
+    shared = exponent.amax(dim=1, keepdim=True)
+    scale = torch.exp2((shared - 6).float())
+    q = torch.round(magnitude / scale).clamp_(max=127.0)
+    return (torch.sign(x) * q * scale).reshape(weight.shape).to(weight.dtype)
+
+
 class _TorchFP32(types.ModuleType):
     """``torch`` as an fp32 oracle function sees it: ``torch.bfloat16`` names float32, so the ``tt/`` oracle's BF16
     activation guards and casts admit / keep fp32 activations. Everything else is torch."""
@@ -252,6 +273,47 @@ class Oracle:
             embed = io.embed
             io.embed = lambda ids: embed(ids).float()  # exact: the table's bf16 values
 
+    def round_weights(self, modules: list[str]) -> dict[str, int]:
+        """Replace the dense matmul weights the device holds as BFP8 (``QWEN38_DENSE_WEIGHT_DTYPE`` bf8: GDN
+        qkvz/a/b/out, QSA qg/k/v/out/index_qk, the shared expert, the LM head, the final mixer's down / up) by their
+        emulated BFP8 values (``bfp8_round``), per module; returns the tensors rounded per module."""
+
+        from models.demos.blackhole.qwen38_flash_next.tt.gdn import Qwen38GDN
+
+        counts: dict[str, int] = {}
+
+        def replace(owner, name: str, module: str) -> None:
+            value = getattr(owner, name)
+            rounded = bfp8_round(value)
+            if name in getattr(owner, "__dict__", {}) and not hasattr(type(owner), "__dataclass_fields__"):
+                owner.__dict__[name] = rounded
+            else:
+                object.__setattr__(owner, name, rounded)
+            counts[module] = counts.get(module, 0) + 1
+
+        for index in range(self.config.num_hidden_layers):
+            layer = self.oracle.layer(index)
+            if isinstance(layer.attention, Qwen38GDN):
+                if "gdn" in modules:
+                    for name in ("qkv", "a", "b", "z", "out"):
+                        replace(layer.attention.weights, name, "gdn")
+            elif "qsa" in modules:
+                for name in ("qg", "k", "v", "out", "index_qk"):
+                    replace(layer.attention.weights, name, "qsa")
+            if "shared" in modules:
+                weights = layer.mlp.weights
+                for name in ("shared_gate_proj", "shared_up_proj", "shared_down_proj", "shared_scalar_gate"):
+                    getattr(weights, name)  # load the cached property into __dict__
+                    weights.__dict__[name] = bfp8_round(weights.__dict__[name])
+                    counts["shared"] = counts.get("shared", 0) + 1
+        if "lm_head" in modules:
+            self.head_weight = bfp8_round(self.head_weight).float()
+            counts["lm_head"] = 1
+        if "final_mixer" in modules:
+            for name in ("down", "up"):
+                replace(self.oracle.final_mixer.weights, name, "final_mixer")
+        return counts
+
     def forward(self, ids: list[int], state=None, *, layer_observer=None):
         with torch.no_grad():
             output = self.oracle.forward(
@@ -273,6 +335,8 @@ def run_oracle(args: argparse.Namespace) -> None:
     out.mkdir(parents=True, exist_ok=True)
     started = time.monotonic()
     oracle = Oracle(args.precision, threads=args.threads, cpu_threads=args.cpu_threads)
+    if args.round_weights:
+        _log("rounded_weights", **oracle.round_weights(args.round_weights))
     capture = ComponentCapture(oracle.config, positions=None) if args.capture else None
     if capture is not None:
         capture.install_oracle(oracle.oracle)
@@ -319,6 +383,8 @@ def run_oracle_set(args: argparse.Namespace) -> None:
     on (``--from-prompt-end``, the device's first decode step after a chunked prefill) or from 0."""
 
     oracle = Oracle(args.precision, threads=args.threads, cpu_threads=args.cpu_threads)
+    if args.round_weights:
+        _log("rounded_weights", **oracle.round_weights(args.round_weights))
     for prompt in args.prompts:
         started = time.monotonic()
         tokens, prompt_len = forced_tokens(prompt, args.continuation)
@@ -786,21 +852,19 @@ def load_capture(path: str | Path) -> tuple[dict[str, Any], dict[str, torch.Tens
 
 FIX_SETS = {
     # the numerics fixes' runtime gates (module constants read at every call), for A/B passes on one chain
-    "main": {"ple": False, "router": False},
-    "ple": {"ple": True, "router": False},
-    "ple+router": {"ple": True, "router": True},
+    "main": {"ple": False},
+    "ple": {"ple": True},
 }
 
 
 def apply_fix_set(name: str) -> None:
-    """Set this process's numerics-fix gates (``ple.PER_BRANCH_NORM_GAMMA``, ``moe.ROUTER_LOGITS_FP32``): ``main`` =
-    the behavior before the fixes. A measurement knob of this tool, not a serving option."""
+    """Set this process's numerics-fix gates (``ple.PER_BRANCH_NORM_GAMMA``): ``main`` = the behavior before the
+    fixes. A measurement knob of this tool, not a serving option."""
 
-    from models.demos.blackhole.qwen38_flash_next.ttnn import moe, ple
+    from models.demos.blackhole.qwen38_flash_next.ttnn import ple
 
     gates = FIX_SETS[name]
     ple.PER_BRANCH_NORM_GAMMA = gates["ple"]
-    moe.ROUTER_LOGITS_FP32 = gates["router"]
     _log("fix_set", name=name, **gates)
 
 
@@ -1323,6 +1387,13 @@ def main(argv: list[str] | None = None) -> int:
     oracle.add_argument("--capture", action="store_true", help="also save the per-layer component tensors")
     oracle.add_argument("--prompts", nargs="*", default=None, help="an evaluation set: <out>/<prompt>/logits.pt")
     oracle.add_argument("--from-prompt-end", action="store_true", help="(sets) logits from the last prompt position")
+    oracle.add_argument(
+        "--round-weights",
+        nargs="*",
+        choices=("gdn", "qsa", "shared", "lm_head", "final_mixer"),
+        default=None,
+        help="emulate the device's BFP8 dense weights of these modules",
+    )
     oracle.add_argument("--out", required=True)
     oracle.add_argument("--threads", type=int, default=16, help="torch threads")
     oracle.add_argument("--cpu-threads", type=int, default=16, help="CPU BF4 kernel workers")

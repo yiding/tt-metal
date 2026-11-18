@@ -52,6 +52,12 @@ CONV_DILATION = NGRAM_SIZE
 CONV_STATE_LENGTH = (CONV_KERNEL_SIZE - 1) * CONV_DILATION
 RMS_NORM_EPS = 1.0e-6
 RESIDUAL_LOCAL_SHAPE = (1, 1, RESIDUAL_BRANCHES, LOCAL_HIDDEN_SIZE)
+# rms_norm_post_all_gather broadcasts row 0 of a TILE gamma over every row of its tile (the kernel's
+# ``BroadcastDim::Row``), so a ``[1,1,4,W]`` per-branch PLE norm weight passed as ``weight=`` scales all four branches
+# with branch 0's gamma (the GR and the final mixer work around the same broadcast). Where this is True the chain
+# normalizes to the unscaled RMS unit (fp32) and applies the per-branch gamma elementwise. TP4 (the fused ``ple``
+# kernel, bitwise with this chain) keeps the broadcast pending a decision (lab note "q38fn numerics").
+PER_BRANCH_NORM_GAMMA = TP_SIZE != 4
 
 
 def _shape(tensor) -> tuple[int, ...]:
@@ -992,17 +998,35 @@ class Qwen38TTNNPLE:
         self.mesh_contract.validate_tensor(stats, placement=TensorPlacement.HIDDEN_SHARDED, shard_dim=3)
         gathered = _tp.all_gather(stats, dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG, consume=True)
         self.mesh_contract.validate_tensor(gathered, placement=TensorPlacement.REPLICATED)
-        normalized = ttnn.rms_norm_post_all_gather(
+        normalized = self._post_all_gather_norm(tensor, gathered, weight)
+        _deallocate(gathered)
+        self._validate_residual(normalized, label="PLE group-norm output")
+        return normalized
+
+    def _post_all_gather_norm(self, tensor, gathered, weight):
+        """The RMS normalization of every branch row by the gathered statistics, times that branch's gamma row of
+        ``weight`` (``[1,1,4,W]``; broadcast over the token rows of a ``[1,rows,4,W]`` input)."""
+
+        if not PER_BRANCH_NORM_GAMMA:
+            return ttnn.rms_norm_post_all_gather(
+                tensor,
+                gathered,
+                epsilon=RMS_NORM_EPS,
+                weight=weight,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                compute_kernel_config=self.compute_config,
+                dtype=ttnn.bfloat16,
+            )
+        unit = ttnn.rms_norm_post_all_gather(
             tensor,
             gathered,
             epsilon=RMS_NORM_EPS,
-            weight=weight,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
             compute_kernel_config=self.compute_config,
-            dtype=ttnn.bfloat16,
+            dtype=ttnn.float32,
         )
-        _deallocate(gathered)
-        self._validate_residual(normalized, label="PLE group-norm output")
+        normalized = ttnn.multiply(unit, weight, dtype=ttnn.bfloat16, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        _deallocate(unit)
         return normalized
 
     def _validate_prepared_row(self, tensor, *, label: str) -> None:
@@ -1229,8 +1253,8 @@ class Qwen38TTNNPLE:
     # ``forward_prepared_rows`` runs the 1-row device PLE on token-major ``[1,rows,4,640]``. The dilated conv reads the
     # window ``[9 history rows | rows new rows]`` with four slices (taps at offsets 0, 3, 6, 9); ``commit_rows``
     # selects the next history ``window[c : c + 9]``, ``c = accepted + 1``, by an exact one-hot multiply/add. The
-    # [1,1,4,640] per-branch norm weight is reused for every token (assumes rms_norm_post_all_gather applies it per
-    # tile row).
+    # [1,1,4,640] per-branch norm weight is reused for every token (``_post_all_gather_norm``: per branch row with
+    # PER_BRANCH_NORM_GAMMA, else branch 0's row over every branch, the post-all-gather kernel's row broadcast).
 
     def allocate_rows_state(self, rows: int, *, history=None) -> Qwen38TTNNPLERowsState:
         return Qwen38TTNNPLERowsState.allocate(self.mesh_device, self.mesh_contract, rows=rows, history=history)
@@ -1317,15 +1341,7 @@ class Qwen38TTNNPLE:
         self.mesh_contract.validate_tensor(stats, placement=TensorPlacement.HIDDEN_SHARDED, shard_dim=3)
         gathered = _tp.all_gather(stats, dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG, consume=True)
         self.mesh_contract.validate_tensor(gathered, placement=TensorPlacement.REPLICATED)
-        normalized = ttnn.rms_norm_post_all_gather(
-            tensor,
-            gathered,
-            epsilon=RMS_NORM_EPS,
-            weight=weight,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            compute_kernel_config=self.compute_config,
-            dtype=ttnn.bfloat16,
-        )
+        normalized = self._post_all_gather_norm(tensor, gathered, weight)
         _deallocate(gathered)
         self._validate_rows_residual(normalized, rows, label="PLE rows group-norm output")
         return normalized

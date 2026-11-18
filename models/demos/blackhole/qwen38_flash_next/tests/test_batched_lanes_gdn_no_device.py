@@ -153,27 +153,28 @@ def test_misaligned_admission_differs_from_a_fresh_session(fake, gdn) -> None:
 
 def test_gdn_lane_state_layout_and_lane_reset_keep_the_other_lanes_bitwise(fake, gdn, expect_error) -> None:
     lanes = 4
+    heads, qkv = gdn_module.VALUE_HEADS_PER_DEVICE, gdn_module.QKV_WIDTH_PER_DEVICE
     torch.manual_seed(3)
     state = gdn.allocate_lane_state(lanes)
-    assert state.recurrent.shape == (lanes, 12, 128, 128) and state.recurrent.dtype is FP32
-    assert all(slot.shape == (1, 1, lanes, 2560) and slot.dtype is BF16 for slot in state.conv)
+    assert state.recurrent.shape == (lanes, heads, 128, 128) and state.recurrent.dtype is FP32
+    assert all(slot.shape == (1, 1, lanes, qkv) and slot.dtype is BF16 for slot in state.conv)
     one = gdn.allocate_state()
-    assert one.batch_size == 1 and one.recurrent.shape == (1, 12, 128, 128) and one.conv[0].shape == (1, 1, 1, 2560)
+    assert one.batch_size == 1 and one.recurrent.shape == (1, heads, 128, 128) and one.conv[0].shape == (1, 1, 1, qkv)
     for bad in (0, 33):
         with expect_error(ValueError, match=r"GDN state batch size must be in \[1,32\]"):  # allow-pytest.raises
             gdn_module.Qwen38TTNNGDNState.allocate("mesh", gdn.mesh_contract, layer_index=0, batch_size=bad)
     state.batch_size = lanes + 1
     with expect_error(
         RuntimeError,
-        match=r"GDN recurrent state \(batch 5\) local shape must be \(5, 12, 128, 128\), got \(4, 12, 128, 128\)",
+        match=rf"GDN recurrent state \(batch 5\) local shape must be \(5, {heads}, 128, 128\), got \(4, {heads}, 128, 128\)",
     ):
         state.validate()
     state.batch_size = lanes
     for local in state.recurrent.locals:
-        local.copy_(torch.randn(lanes, 12, 128, 128) * 0.3)
+        local.copy_(torch.randn(lanes, heads, 128, 128) * 0.3)
     for slot in state.conv:
         for local in slot.locals:
-            local.copy_(torch.randn(1, 1, lanes, 2560).to(torch.bfloat16))
+            local.copy_(torch.randn(1, 1, lanes, qkv).to(torch.bfloat16))
     before = {lane: _lane_image(state, lane) for lane in range(lanes)}
     state.reset_lane_inplace(2)
     for lane in range(lanes):
@@ -188,7 +189,7 @@ def test_gdn_lane_state_layout_and_lane_reset_keep_the_other_lanes_bitwise(fake,
             state.reset_lane_inplace(bad)
     # The snapshot follows the batch: capture, mutate, restore round trip.
     snapshot = state.allocate_snapshot()
-    assert snapshot.batch_size == lanes and snapshot.recurrent.shape == (lanes, 12, 128, 128)
+    assert snapshot.batch_size == lanes and snapshot.recurrent.shape == (lanes, heads, 128, 128)
     state.capture_into(snapshot)
     state.reset_inplace()
     assert state.conv_phase == 0 and len(state.conv_window()) == 4
@@ -198,7 +199,9 @@ def test_gdn_lane_state_layout_and_lane_reset_keep_the_other_lanes_bitwise(fake,
         for name, value in _lane_image(state, lane).items():
             assert bits_equal(value, before[lane][name]) if lane != 2 else int(torch.count_nonzero(value)) == 0, name
     snapshot.batch_size = 1
-    with expect_error(RuntimeError, match=r"GDN snapshot recurrent state local shape must be \(1, 12, 128, 128\)"):
+    with expect_error(
+        RuntimeError, match=rf"GDN snapshot recurrent state local shape must be \(1, {heads}, 128, 128\)"
+    ):
         snapshot.validate(state.mesh_contract)
 
 

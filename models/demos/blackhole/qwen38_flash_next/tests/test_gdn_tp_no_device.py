@@ -120,6 +120,29 @@ def test_decode_linear_k_block_fits_the_l1_budget() -> None:
     assert gdn_module.gdn_decode_dram_workers(1) == 1
 
 
+def test_slab_linear_blocks_and_scratch_placement() -> None:
+    """Off TP4 the slab in-projection runs in whole-tile column blocks of at most TP4's width, and the slab's
+    temporaries live in DRAM; TP4 and the 32 / 128-row forms are unchanged."""
+
+    import ttnn
+
+    blocks = gdn_module.slab_linear_column_blocks(gdn_module.PROJECTION_WIDTH_PER_DEVICE)
+    expected = {
+        4: ((0, 4160),),
+        2: ((0, 4128), (4128, 8256)),
+        1: ((0, 4128), (4128, 8256), (8256, 12384), (12384, 16512)),
+    }[TP]
+    assert blocks == expected
+    assert all(end - start <= gdn_module.SLAB_LINEAR_MAX_COLUMNS and start % 32 == 0 for start, end in blocks)
+    assert gdn_module.slab_linear_column_blocks(HIDDEN) == ((0, HIDDEN),)  # the out-projection: one block
+    for rows in (32, 128):
+        assert gdn_module.rows_scratch_memory_config(rows) == ttnn.L1_MEMORY_CONFIG
+    slab = gdn_module.rows_scratch_memory_config(256)
+    assert slab == (ttnn.L1_MEMORY_CONFIG if TP == 4 else ttnn.DRAM_MEMORY_CONFIG)
+    # TP2's reduce-scatter keeps its semaphores out of the L1 the composed chain's temporaries recycle
+    assert gdn_module.REDUCE_SCATTER_OPTIONS == ({"use_l1_small_for_semaphores": True} if TP == 2 else {})
+
+
 # --------------------------------------------------------------------------- the fused programs refuse off TP4
 
 

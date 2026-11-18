@@ -7,7 +7,7 @@ Inputs and outputs are hidden-width shards on the 1 x TP mesh (``contracts.TP_SI
 1x2 mesh; 1, one device); Q/K heads (16) and value heads (48) split 16/TP and 48/TP per device (4/12 at TP4, 8/24 at
 TP2, 16/48 at TP1), and the convolution and FP32 recurrent state are genuinely head sharded in preallocated buffers.
 The Qwen3.8 output gate is ``sigmoid(z)`` (Qwen3.6 uses ``silu(z)``); the row-parallel output is reduce-scattered back
-to H/TP. At TP1 the two collectives are local moves (``_gather_hidden`` / ``_scatter_partial``) and no fabric runs.
+to H/TP. At TP1 the two collectives are local moves (``_local_gather`` / ``_local_scatter``) and no fabric runs.
 The fused ``gdn_*`` programs are TP4 programs: their admission refuses every other geometry, so TP1 / TP2 run the
 composed chains.
 """
@@ -141,9 +141,9 @@ def rows_window_select_tiles(rows: int) -> dict[str, torch.Tensor]:
     for head in range(QK_HEADS_PER_DEVICE):
         for repeat in range(QK_REPEAT_FACTOR):
             value_head = head * QK_REPEAT_FACTOR + repeat
-            expand[head * HEAD_DIM : (head + 1) * HEAD_DIM, value_head * HEAD_DIM : (value_head + 1) * HEAD_DIM] = (
-                torch.eye(HEAD_DIM)
-            )
+            expand[
+                head * HEAD_DIM : (head + 1) * HEAD_DIM, value_head * HEAD_DIM : (value_head + 1) * HEAD_DIM
+            ] = torch.eye(HEAD_DIM)
     return {
         "conv_taps": taps,
         "history_select_stack": stack,
@@ -229,6 +229,14 @@ def _require_shape(tensor, expected: tuple[int, ...], *, label: str) -> None:
         raise RuntimeError(f"{label} local shape must be {expected}, got {actual}")
 
 
+# The reduce-scatter's internal global semaphores at TP2 live in L1_SMALL. The op allocates them when it is enqueued
+# and the neighbour's start-barrier increment lands in them as soon as that neighbour reaches the op; in L1 they can
+# take the pages of temporaries this device's still-running programs read (the composed GDN chain frees dozens of L1
+# temporaries per step), and the early increment corrupted the step (PCC 0.53 at position 0 on the 1x2 simulator).
+# L1_SMALL holds no tensors. TP4 keeps the op's defaults (its validated programs); TP1 runs no collective.
+REDUCE_SCATTER_OPTIONS = {"use_l1_small_for_semaphores": True} if TP_SIZE == 2 else {}
+
+
 def _local_gather(hidden_sharded, *, memory_config):
     """TP1's all-gather of the hidden-sharded rows: the one device already holds the whole hidden, so it is moved into
     the gather's output layout (a new buffer the caller owns, as the collective's output is) and tagged replicated.
@@ -257,6 +265,73 @@ def _local_scatter(partial):
     if partial.memory_config() == ttnn.DRAM_MEMORY_CONFIG:
         return ttnn.clone(partial, memory_config=ttnn.DRAM_MEMORY_CONFIG)
     return ttnn.to_memory_config(partial, ttnn.DRAM_MEMORY_CONFIG)
+
+
+def rows_scratch_memory_config(tile_rows: int):
+    """Where the rows path keeps its per-pass temporaries: L1 interleaved, except in a prefill slab off TP4. A slab's
+    temporaries are its rows times the per-device widths (at TP4 about 10 MB per q|k|v-wide tensor at 2048 rows); TP2 /
+    TP1 double / quadruple those widths past what L1 holds beside the programs' circular buffers, so there they live in
+    DRAM. TP4 and the 32 / 128-row forms keep L1."""
+
+    if TP_SIZE != 4 and is_slab_rows(tile_rows):
+        return ttnn.DRAM_MEMORY_CONFIG
+    return ttnn.L1_MEMORY_CONFIG
+
+
+# The widest N one prefill-slab linear runs as one 2D-multicast program: TP4's per-device in-projection. The TP2 / TP1
+# in-projections (8256 / 16512 columns) would need ~1.4 / 2+ MB of circular buffers per core in one program; they run
+# as whole-tile column blocks of at most this width over the same activation (each block TP4's program size), the
+# block outputs concatenated.
+SLAB_LINEAR_MAX_COLUMNS = 4160
+
+
+def slab_linear_column_blocks(n: int) -> tuple[tuple[int, int], ...]:
+    """The ``[start, end)`` column blocks of a slab linear of width ``n``: one block up to ``SLAB_LINEAR_MAX_COLUMNS``,
+    else equal whole-tile blocks (the last one narrower)."""
+
+    if n <= SLAB_LINEAR_MAX_COLUMNS:
+        return ((0, n),)
+    tile = ttnn.TILE_SIZE
+    blocks = math.ceil(n / SLAB_LINEAR_MAX_COLUMNS)
+    width = math.ceil(math.ceil(n / tile) / blocks) * tile
+    return tuple((start, min(n, start + width)) for start in range(0, n, width))
+
+
+def _slab_linear(prefill_dense, activation, weight, rows: int, k: int, n: int, *, compute_kernel_config):
+    """One prefill-slab linear (``prefill_linear``: an interleaved copy of the decode weight, the 2D-multicast program);
+    a width past ``SLAB_LINEAR_MAX_COLUMNS`` (TP1 / TP2 in-projections) runs per column block and is concatenated."""
+
+    blocks = slab_linear_column_blocks(n)
+    if len(blocks) == 1:
+        return prefill_linear(
+            activation,
+            weight,
+            prefill_dense.program_config(rows, k, n),
+            compute_kernel_config=compute_kernel_config,
+        )
+    dram = ttnn.DRAM_MEMORY_CONFIG
+    weight_interleaved = ttnn.to_memory_config(weight, dram)
+    outputs = []
+    try:
+        for start, end in blocks:
+            block = ttnn.slice(weight_interleaved, (0, 0, 0, start), (1, 1, k, end), memory_config=dram)
+            try:
+                outputs.append(
+                    ttnn.linear(
+                        activation,
+                        block,
+                        memory_config=dram,
+                        program_config=prefill_dense.program_config(rows, k, end - start),
+                        compute_kernel_config=compute_kernel_config,
+                    )
+                )
+            finally:
+                _deallocate(block)
+    finally:
+        _deallocate(weight_interleaved)
+    output = ttnn.concat(outputs, dim=3, memory_config=dram)
+    _deallocate(*outputs)
+    return output
 
 
 def softplus_gate(a_fp32, dt_bias, *, memory_config):
@@ -2116,6 +2191,7 @@ class Qwen38TTNNGDN:
                 cluster_axis=TP_AXIS,
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
                 topology=self.collective_topology,
+                **REDUCE_SCATTER_OPTIONS,
             )
         _deallocate(partial_ws)
         self.mesh_contract.mark_collective_shard(
@@ -2421,6 +2497,7 @@ class Qwen38TTNNGDN:
                 cluster_axis=TP_AXIS,
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
                 topology=self.collective_topology,
+                **REDUCE_SCATTER_OPTIONS,
             )
         _deallocate(partial_ws)
         self.mesh_contract.mark_collective_shard(
@@ -2481,9 +2558,10 @@ class Qwen38TTNNGDN:
             history=history,
             body=body,
         )
-        # Whether this state runs the verify-rows wrap is decided here, before the warm pass: its buffers are the
-        # admission, so the warm rounds, the capture and the commit that reads them cannot disagree.
-        # The fold first (its prefix states are the admission); the wrap only where the fold did not attach.
+        # Whether this state runs the verify-rows wrap is decided here, before the warm pass: attach allocates only for
+        # a qualifying state (its TP4 head geometry included), and the forward body, the recurrence and the commit all
+        # select the fused form by the same admission (fused.*.admits / admitted_buffers), so the warm rounds, the
+        # capture and the commit cannot disagree. The fold first; the wrap only where the fold did not attach.
         if fused.gdn_rows_scan.attach(self, rows_state) is None:
             fused.gdn_rows_wrap.attach(self, rows_state)
         return rows_state
@@ -2586,11 +2664,15 @@ class Qwen38TTNNGDN:
             projected = ttnn.to_memory_config(projected_ws, ttnn.L1_MEMORY_CONFIG)
             _deallocate(projected_ws)
         elif is_slab_rows(tile_rows):
-            # one 2D-multicast matmul over every row on an interleaved copy of the weight
-            projected = prefill_linear(
+            # one 2D-multicast matmul over every row on an interleaved copy of the weight (off TP4 one per column
+            # block of the wider projection)
+            projected = _slab_linear(
+                self.prefill_dense,
                 full_hidden,
                 self.weights.qkvzab,
-                self.prefill_dense.program_config(tile_rows, HIDDEN_SIZE, PROJECTION_WIDTH_PER_DEVICE),
+                tile_rows,
+                HIDDEN_SIZE,
+                PROJECTION_WIDTH_PER_DEVICE,
                 compute_kernel_config=self.projection_compute_config,
             )
         else:
@@ -2636,7 +2718,12 @@ class Qwen38TTNNGDN:
         }
         pieces = {}
         for name, (start, end) in columns.items():
-            piece = ttnn.slice(projected, (0, 0, 0, start), (1, 1, tile_rows, end), memory_config=ttnn.L1_MEMORY_CONFIG)
+            piece = ttnn.slice(
+                projected,
+                (0, 0, 0, start),
+                (1, 1, tile_rows, end),
+                memory_config=rows_scratch_memory_config(tile_rows),
+            )
             self.mesh_contract.validate_tensor(piece, placement=TensorPlacement.HEAD_SHARDED, shard_dim=3)
             _require_shape(piece, (1, 1, tile_rows, end - start), label=f"GDN rows projected {name}")
             pieces[name] = piece
@@ -2697,7 +2784,7 @@ class Qwen38TTNNGDN:
             )
             shifted_rm = ttnn.concat([kept, new], dim=2, memory_config=dram)
             _deallocate(kept, new)
-            shifted = ttnn.to_layout(shifted_rm, ttnn.TILE_LAYOUT, memory_config=ttnn.L1_MEMORY_CONFIG)
+            shifted = ttnn.to_layout(shifted_rm, ttnn.TILE_LAYOUT, memory_config=rows_scratch_memory_config(tile_rows))
             _deallocate(shifted_rm)
             _retag_head_shard_after_reshape(shifted, reference=rows_state.qkv, shard_dim=3)
             _require_shape(shifted, (1, 1, tile_rows, QKV_WIDTH_PER_DEVICE), label=f"GDN slab FIR tap {tap}")
@@ -2707,25 +2794,26 @@ class Qwen38TTNNGDN:
 
     def _causal_conv_rows(self, rows_state: Qwen38TTNNGDNRowsState):
         # Tap t reads logical window rows t .. t + T - 1; tap 3 is the new rows themselves (the persistent qkv).
+        scratch = rows_scratch_memory_config(rows_state.constants.tile_rows)
         if is_slab_rows(rows_state.constants.tile_rows):
             pieces = self._shifted_rows_slab(rows_state)
         else:
             window = self._conv_window_rows(rows_state)
             pieces = [
-                self._select_rows(select, window, memory_config=ttnn.L1_MEMORY_CONFIG, label=f"GDN rows FIR tap {tap}")
+                self._select_rows(select, window, memory_config=scratch, label=f"GDN rows FIR tap {tap}")
                 for tap, select in enumerate(rows_state.constants.conv_taps)
             ]
             _deallocate(window)
         pieces.append(rows_state.qkv)
-        # Same tap arithmetic as _causal_conv_decode; the [1,1,1,2560] taps broadcast over the rows.
-        conv = ttnn.multiply(pieces[0], self.weights.conv_taps[0], memory_config=ttnn.L1_MEMORY_CONFIG)
+        # Same tap arithmetic as _causal_conv_decode; the [1,1,1,QKV_WIDTH_PER_DEVICE] taps broadcast over the rows.
+        conv = ttnn.multiply(pieces[0], self.weights.conv_taps[0], memory_config=scratch)
         for index in range(1, CONV_KERNEL_SIZE):
             previous = conv
             conv = ttnn.mac(pieces[index], self.weights.conv_taps[index], previous)
             if _tensor_key(conv) != _tensor_key(previous):
                 _deallocate(previous)
         _deallocate(*pieces[:CONV_HISTORY_ROWS])
-        conv = ttnn.silu(conv, memory_config=ttnn.L1_MEMORY_CONFIG)
+        conv = ttnn.silu(conv, memory_config=scratch)
         _retag_head_shard_after_reshape(conv, reference=rows_state.qkv, shard_dim=3)
         _require_shape(
             conv, (1, 1, rows_state.constants.tile_rows, QKV_WIDTH_PER_DEVICE), label="GDN rows causal convolution"
@@ -2741,7 +2829,7 @@ class Qwen38TTNNGDN:
         padding rows, so its producing ops land in the buffers themselves.
         """
 
-        l1 = ttnn.L1_MEMORY_CONFIG
+        l1 = rows_scratch_memory_config(rows_state.constants.tile_rows)
         constants = rows_state.constants
         tile_rows = constants.tile_rows
         full_rows = constants.rows == tile_rows and tile_rows != CHUNK_SIZE  # the long chunk and the slab
@@ -2894,7 +2982,7 @@ class Qwen38TTNNGDN:
         rows = rows_state.constants.rows
         tile_rows = rows_state.constants.tile_rows
 
-        l1 = ttnn.L1_MEMORY_CONFIG
+        l1 = rows_scratch_memory_config(tile_rows)
         # Head-major [HV, T, V] TILE -> [1, HV, T, V] is a view (last two dims unchanged): one (head, token)
         # row per tile row, so the per-head RMSNorm is the same [.., 128] row op as the 1-row path's, on the
         # same values.  The view shares the kernel output's buffer; only the original is deallocated.
@@ -2965,6 +3053,7 @@ class Qwen38TTNNGDN:
                     cluster_axis=TP_AXIS,
                     memory_config=ttnn.DRAM_MEMORY_CONFIG,
                     topology=self.collective_topology,
+                    **REDUCE_SCATTER_OPTIONS,
                 )
             _deallocate(partial)
             self.mesh_contract.mark_collective_shard(
@@ -3057,6 +3146,7 @@ class Qwen38TTNNGDN:
                 cluster_axis=TP_AXIS,
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
                 topology=self.collective_topology,
+                **REDUCE_SCATTER_OPTIONS,
             )
         _deallocate(partial_ws)
         self.mesh_contract.mark_collective_shard(

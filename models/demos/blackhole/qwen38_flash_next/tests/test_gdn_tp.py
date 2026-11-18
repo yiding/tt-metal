@@ -5,6 +5,7 @@
 
 - ``test_gdn_tp``: decode positions 0..3 (one FIR ring of the kernel-4 causal conv), the recurrent and conv state
   carried on both sides, PCC per position.
+- ``test_gdn_tp_slab``: decode 5 positions, a 256-row prefill slab (full commit), the hand-off, 2 decode positions.
 - ``test_gdn_tp_prefill``: decode 3 positions, a 32-row prefill chunk (commit of every row through the selectors), a
   128-row chunk (full commit, the 32-row form's history shared), the hand-off back to the ring, 2 more decode positions;
   PCC per segment against ``Qwen38GDN`` over the same 165 positions, and the carried recurrent state.
@@ -32,6 +33,7 @@ from models.demos.blackhole.qwen38_flash_next.tools.runtime_admission import git
 from models.demos.blackhole.qwen38_flash_next.tt.gdn import Qwen38GDN, Qwen38GDNWeights
 from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import (
     MESH_SHAPE,
+    MIN_SLAB_ROWS,
     TP_SIZE,
     Qwen38MeshContract,
     TensorPlacement,
@@ -249,5 +251,74 @@ def test_gdn_tp_prefill(gdn_harness, layer_index, projection, pcc_thresholds, re
         rows32.deallocate()
         constants128.deallocate()
         constants32.deallocate()
+        state.deallocate()
+        weights.deallocate()
+
+
+@run_for_blackhole()
+@pytest.mark.timeout(3600)
+@pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
+@pytest.mark.parametrize("device_params", [GDN_DEVICE_PARAMS], indirect=True)
+@pytest.mark.parametrize("projection", ["bf8"])
+@pytest.mark.parametrize("slab_rows", [MIN_SLAB_ROWS])
+def test_gdn_tp_slab(gdn_harness, slab_rows, projection, pcc_thresholds, record_property):
+    """Decode 5 positions, one prefill slab (the row-shift FIR, the 2D-multicast linears: off TP4 the in-projection in
+    column blocks and the temporaries in DRAM, the full commit), the hand-off, 2 decode positions; against the
+    oracle."""
+
+    harness = gdn_harness
+    weights, module, reference = harness.build(0, PROJECTION_DTYPES[projection])
+    generator = torch.Generator().manual_seed(3000)
+    sizes = (5, slab_rows, 2)
+    hidden = torch.randn((1, sum(sizes), HIDDEN_SIZE), generator=generator).to(torch.bfloat16)
+    segments = torch.split(hidden, sizes, dim=1)
+    expected, reference_state = [], None
+    for segment in segments:
+        output, reference_state = reference.forward(segment, reference_state)
+        expected.append(output)
+
+    state = module.allocate_state()
+    constants = module.allocate_rows_constants(slab_rows)
+    rows_state = module.allocate_rows_state(constants)
+    rows_input = None
+    try:
+        got = []
+
+        def decode(segment):
+            outputs = []
+            for row in range(segment.shape[1]):
+                token = harness.upload_sharded(segment[:, row : row + 1].reshape(1, 1, 1, HIDDEN_SIZE))
+                result = module.forward_decode(token, state)
+                outputs.append(harness.download_sharded(result.hidden_sharded))
+                ttnn.deallocate(token)
+                ttnn.deallocate(result.hidden_sharded)
+            return torch.cat(outputs, dim=2)
+
+        got.append(decode(segments[0]))
+        module.sync_rows_history_from_state(state, rows_state)
+        rows_input = harness.upload_sharded(segments[1].reshape(1, 1, slab_rows, HIDDEN_SIZE))
+        result = module.forward_rows(rows_input, state, rows_state)
+        got.append(harness.download_sharded(result.hidden_rows))
+        module.commit_rows_full(state, rows_state, result.final_state)
+        state.conv_phase = (sizes[0] + slab_rows) % CONV_KERNEL_SIZE
+        module.sync_state_from_rows_history(rows_state, state)
+        got.append(decode(segments[2]))
+
+        for index, (actual, reference_rows) in enumerate(zip(got, expected)):
+            score = pcc(actual.reshape(-1, HIDDEN_SIZE), reference_rows.reshape(-1, HIDDEN_SIZE))
+            logger.info(
+                f"TP{TP_SIZE} {projection} slab sequence segment {index} ({sizes[index]} rows): PCC {score:.6f}"
+            )
+            record_property(f"segment{index}_rows{sizes[index]}", f"{score:.6f}")
+            assert score >= pcc_thresholds["test_gdn_tp"], f"segment {index}: PCC {score:.6f}"
+        state_score = pcc(harness.download_sharded(state.recurrent, dim=1), reference_state.recurrent)
+        logger.info(f"TP{TP_SIZE} {projection} slab sequence recurrent state: PCC {state_score:.6f}")
+        record_property("state", f"{state_score:.6f}")
+        assert state_score >= pcc_thresholds["test_gdn_tp"]
+    finally:
+        if rows_input is not None:
+            ttnn.deallocate(rows_input)
+        rows_state.deallocate()
+        constants.deallocate()
         state.deallocate()
         weights.deallocate()

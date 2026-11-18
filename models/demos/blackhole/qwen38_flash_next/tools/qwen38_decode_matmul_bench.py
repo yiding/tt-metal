@@ -85,6 +85,8 @@ def decode_shapes(tp: int) -> list[Shape]:
         Shape("qsa_out", 1536 * scale, HIDDEN, bf8, 16, bf16, 12),
         # not built at TP2 / TP1 today: TP4's merged [index_q | index_k | qg | k | v] projection at this width
         Shape("qsa_merged", HIDDEN, (128 + 3072 + 256) * scale + 128, bf8, 8, bf16, 0),
+        # the four small ones merged, q-gate apart: [index_q | index_k | k | v]
+        Shape("qsa_small_merged", HIDDEN, (128 + 256) * scale + 128, bf8, 8, bf16, 0),
         Shape("gr_down", 4 * HIDDEN // tp, 384, bf16, 5, fp32, 96),
         Shape("gr_up", 384, 4 * HIDDEN // tp, bf16, 2, bf16, 96),
         Shape("router", HIDDEN, 512, bf16, 5, bf16, 48),

@@ -11,7 +11,7 @@ module's, and both against the dense reference (``test_qsa_tp``'s oracle rows).
 
 ``test_qsa_fused_device_time`` (``QWEN38_QSA_TIMING=1``): one layer's body captured in a trace and replayed, composed
 versus fused: the generic decode step (R = 1), a 32-row and a 128-row chunk and a 2048-row slab; device time per call
-with host dispatch removed.
+with host dispatch removed. The decode step also runs untraced: wall time per call with host dispatch included.
 
 Run:  QWEN38_FUSED_DEVICE_TEST=1 QWEN38_TP=<1|2|4> pytest models/demos/blackhole/qwen38_flash_next/tests/test_qsa_fused_tp.py
 Env:  as test_qsa_tp.py (QWEN38_CHECKPOINT, QWEN38_CACHE_ROOT, QWEN38_QSA_ORACLE_CACHE).
@@ -178,9 +178,7 @@ class _Plan:
                     ttnn.deallocate(tensor)
                 chunk.deallocate()
             ring_select = harness.upload_replicated(chunk_handoff_ring_select_rows(prefilled))
-            module.handoff_chunk_state(
-                state, chunk_states[32], ring_select=ring_select, open_block=prefilled % 32 != 0
-            )
+            module.handoff_chunk_state(state, chunk_states[32], ring_select=ring_select, open_block=prefilled % 32 != 0)
             ttnn.deallocate(ring_select)
             for position in range(prefilled, prefilled + self.steps):
                 device_position = self.scalar(position)
@@ -292,6 +290,21 @@ def _replay_time(mesh, run, replays: int) -> float:
             ttnn.deallocate(tensor)
 
 
+def _eager_time(mesh, run, calls: int) -> float:
+    """``run()`` ``calls`` times eagerly (after a warm-up call), synchronized once at the end: wall seconds per call,
+    host dispatch included (what an untraced decode step costs when the host, not the device, is the bound)."""
+
+    for tensor in run():
+        ttnn.deallocate(tensor)
+    ttnn.synchronize_device(mesh)
+    start = time.perf_counter()
+    for _ in range(calls):
+        for tensor in run():
+            ttnn.deallocate(tensor)
+    ttnn.synchronize_device(mesh)
+    return (time.perf_counter() - start) / calls
+
+
 def _time_module(harness, module: Qwen38TTNNQSA, forms, position: int) -> dict[str, float]:
     mesh, contract = harness.mesh_device, harness.contract
     blocks = module.allocated_compressed_blocks
@@ -330,6 +343,7 @@ def _time_module(harness, module: Qwen38TTNNQSA, forms, position: int) -> dict[s
                     )
 
                 times["decode R=1"] = _replay_time(mesh, run, 50)
+                times["decode R=1 eager (host dispatch included)"] = _eager_time(mesh, run, 20)
                 inputs.deallocate()
                 continue
             rows = form
@@ -396,7 +410,8 @@ def test_qsa_fused_device_time(mesh_device, tmp_path, device_checkpoint_dir, mon
     load = os.getloadavg()
     for form in results["composed"]:
         c, f = results["composed"][form] * 1e3, results["fused"][form] * 1e3
+        kind = "wall" if "eager" in form else "device"
         logger.info(
-            f"QSA device time TP{TP_SIZE} {form} at P~{position}: composed {c:.3f} ms, fused {f:.3f} ms "
+            f"QSA {kind} time TP{TP_SIZE} {form} at P~{position}: composed {c:.3f} ms, fused {f:.3f} ms "
             f"({c / f:.2f}x; load {load[0]:.1f})"
         )

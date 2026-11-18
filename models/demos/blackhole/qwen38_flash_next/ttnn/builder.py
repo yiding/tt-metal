@@ -130,6 +130,12 @@ QSA_LAYERS = BACKBONE_LAYERS // 4
 # QSA KV heads each device stores (Qwen38Placement.qsa_kv_head_ranges): one at TP4 (each head on a device pair) and
 # TP2, both at TP1.
 QSA_KV_HEADS_PER_DEVICE = {4: 1, 2: 1, 1: 2}[TP_SIZE]
+# One expert group's BF4 bytes per device (128 experts, the 8-bank packing; bf4.py layout v2): 353.9 MB. A layer is four
+# groups: 1.416 GB, held by TP / 4 ... all of them on one device at TP1.
+EXPERT_GROUP_BYTES = 353_894_400
+# The DRAM kept free beyond the dense components and the context state at TP1 / TP2 when sizing the routed-expert
+# residency (transients and traces; TP4's measured post-build workspace is ~2 GB; not yet measured at TP1 / TP2).
+HYBRID_WORKSPACE_RESERVE_BYTES_PER_DEVICE = 2 << 30
 # A routed-expert backend: ``backend(builder) -> (bf4_cache, expert_streamer)``, called once at the end of
 # construction. ``expert_streamer`` serves ``layer(index, namespace=...)`` (decoder_layer's contract); ``bf4_cache`` may
 # be None when the backend keeps no BF4 cache of the builder's kind. TP4 builds the BF4 cache itself when none is given.
@@ -949,6 +955,33 @@ class Qwen38TTNNBuilder:
                 "(the per-layer residency backend); the dense components build without one"
             )
 
+    def expert_dram_budget(
+        self, *, workspace_bytes_per_device: int = HYBRID_WORKSPACE_RESERVE_BYTES_PER_DEVICE
+    ) -> dict[str, int]:
+        """The live DRAM a routed-expert residency map may fill, per device, read after the dense components are
+        built: the allocator's free bytes less the allocated context's state (allocated with the model state, after
+        the build) and a workspace reserve (transient decode / prefill tensors and traces; an estimate, not measured
+        at TP1 / TP2). The integration picks the resident expert layers against ``expert_budget_bytes_per_device``;
+        one layer's experts take ``EXPERT_GROUP_BYTES * 4 / TP`` per device (the BF4 groups the device owns)."""
+
+        view = ttnn.get_memory_view(self.mesh_device, ttnn.BufferType.DRAM)
+        banks = int(view.num_banks)
+        free = banks * int(view.total_bytes_free_per_bank)
+        try:
+            context = Qwen38ResidentContext(self.qsa_cache_capacity)
+        except ValueError:
+            context = Qwen38ResidentContext()
+        state = context.context_state_bytes_per_device
+        return {
+            "banks": banks,
+            "free_bytes_per_device": free,
+            "largest_contiguous_bytes_per_bank": int(view.largest_contiguous_bytes_free_per_bank),
+            "context_state_bytes_per_device": state,
+            "workspace_reserve_bytes_per_device": int(workspace_bytes_per_device),
+            "expert_budget_bytes_per_device": max(0, free - state - int(workspace_bytes_per_device)),
+            "expert_layer_bytes_per_device": EXPERT_GROUP_BYTES * (4 // TP_SIZE),
+        }
+
     def _resident_graph_is_published(self) -> bool:
         return self._target_components_published or self._built_target or self._built_mtp
 
@@ -1155,6 +1188,9 @@ class Qwen38TTNNBuilder:
         built: the build then holds the slab's resident prefill weights behind the DRAM admission.  Without this call
         no slab linear runs, nothing is allocated and nothing is admitted."""
 
+        # The slab's resident fused siblings (prefill_dense: the QSA [k | v] pair and the shared-expert [gate | up]) are
+        # TP4 layouts; the hybrid prefill is the chunked forms (and the streamed prefill later).
+        require_tp4("the prefill slab")
         if not is_slab_rows(rows):
             raise ValueError(f"a prefill slab takes {SLAB_ROWS_RULE}, got {rows!r}")
         if self._target_components is not None or self._built_target:

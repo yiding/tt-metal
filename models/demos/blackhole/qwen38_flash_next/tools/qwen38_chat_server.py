@@ -2340,6 +2340,11 @@ def main() -> int:
         )
     if TP_SIZE != 4 and args.mtp is not None:
         raise SystemExit(f"--mtp (MTP drafting) runs only on the TP4 (1x4) mesh; this server runs TP{TP_SIZE}")
+    if TP_SIZE != 4 and args.prefill_slab is not None:
+        raise SystemExit(
+            f"--prefill-slab runs only on the TP4 (1x4) mesh (its fused prefill weights are TP4 layouts); this server "
+            f"runs TP{TP_SIZE}: the 128- and 32-row chunks serve its prefill"
+        )
     if TP_SIZE != 4 and args.lanes is not None:
         raise SystemExit(f"--lanes (concurrent lanes) runs only on the TP4 (1x4) mesh; this server runs TP{TP_SIZE}")
 

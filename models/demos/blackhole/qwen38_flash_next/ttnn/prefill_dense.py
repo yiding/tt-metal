@@ -19,7 +19,7 @@ from typing import Any, Mapping
 
 import ttnn
 from models.demos.blackhole.qwen38_flash_next.ttnn import decode_matmul
-from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import MESH_SHAPE, SLAB_ROWS_RULE, is_slab_rows
+from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import MESH_SHAPE, SLAB_ROWS_RULE, TP_SIZE, is_slab_rows
 from models.demos.blackhole.qwen38_flash_next.ttnn.decode_matmul import prefill_matmul_program_config
 
 # Bytes of one 32 x 32 tile: bf16; bfloat8_b (1024 mantissa bytes + 64 shared exponents); bfloat4_b (512 + 64).
@@ -70,7 +70,7 @@ def slab_working_set_bytes(rows: int) -> int:
 # (attn, mlp), 48 MoE.
 HIDDEN = 2560
 QSA_HEAD_DIM = 256
-MOE_LOCAL_INTERMEDIATE = 160
+MOE_LOCAL_INTERMEDIATE = 640 // TP_SIZE  # the shared expert's intermediate slice per device (160 at TP4)
 KV_COLUMNS = (("k", 0, QSA_HEAD_DIM), ("v", QSA_HEAD_DIM, QSA_HEAD_DIM))
 SHARED_COLUMNS = (
     ("shared_gate", 0, MOE_LOCAL_INTERMEDIATE),

@@ -33,13 +33,14 @@ from models.demos.blackhole.qwen38_flash_next.tests.helpers.tp_harness import (
     RESIDUAL_BRANCHES,
     pcc,
 )
+from models.demos.blackhole.qwen38_flash_next.tools.live_decode_construction import prepare_live_decode
 from models.demos.blackhole.qwen38_flash_next.tools.runtime_admission import sha256_of
 from models.demos.blackhole.qwen38_flash_next.tt.gr import Qwen38GatedResidual, Qwen38GatedResidualWeights
 from models.demos.blackhole.qwen38_flash_next.tt.model import EMBEDDING_NAME, LM_HEAD_NAME, Qwen38FinalMixer
 from models.demos.blackhole.qwen38_flash_next.tt.model import Qwen38FinalMixerWeights as Qwen38FinalMixerSource
 from models.demos.blackhole.qwen38_flash_next.tt.ple import Qwen38HostPLEEmbedding, Qwen38PLE, Qwen38PLEWeights
-from models.demos.blackhole.qwen38_flash_next.ttnn.builder import _Qwen38LazyTTCCL
-from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import MESH_SHAPE, TP_SIZE
+from models.demos.blackhole.qwen38_flash_next.ttnn.builder import Qwen38TTNNBuilder, _Qwen38LazyTTCCL
+from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import MESH_SHAPE, TP_SIZE, Qwen38TPUnsupported
 from models.demos.blackhole.qwen38_flash_next.ttnn.decode_matmul import (
     DEFAULT_WORKERS_PER_DRAM_BANK,
     default_dense_weight_plan,
@@ -335,3 +336,56 @@ def test_model_io_tp_base(tp_harness, tmp_path):
         ):
             ttnn.deallocate(tensor)
         assert logit_score >= LM_HEAD_PCC
+
+
+@run_for_blackhole()
+@pytest.mark.timeout(1800)
+@pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
+@pytest.mark.parametrize("device_params", [DEVICE_PARAMS], indirect=True)
+def test_builder_dense_tp_base(tp_harness, tmp_path):
+    """The provenance-bound builder on the 1 x TP mesh: the live identity (TP physical ids, the DRAM ring of every
+    device), the dense components it builds without a routed-expert backend at TP1 / TP2, and the refusals of what
+    needs one (and of MTP at TP != 4)."""
+
+    harness = tp_harness
+    extension = Path(ttnn._ttnn.__file__).resolve()
+    caches = tmp_path if harness.caches is None else harness.caches
+    prepared = prepare_live_decode(
+        checkpoint_root=harness.checkpoint.root,
+        component_cache_root=caches / harness.cache_label / "components",
+        routed_bf4_scratch_root=caches / "bf4-experts",
+        model_io_cache_root=caches / harness.cache_label / "model-io",
+        tt_metal_sha=harness.tt_metal_sha,
+        runtime_extension=extension,
+        runtime_sha256=sha256_of(extension),
+        physical_ids=harness.contract.physical_ids,
+    )
+    if TP_SIZE == 4:
+        pytest.skip("the TP4 builder needs the BF4 cache; covered by the TP4 layer tests")
+    builder = Qwen38TTNNBuilder(
+        checkpoint=prepared.checkpoint,
+        placement=prepared.placement,
+        mesh_device=harness.mesh_device,
+        mesh_contract=prepared.mesh_contract,
+        provenance=prepared.provenance,
+        cache_roots=prepared.cache_roots,
+        collective_topology=harness.topology,
+        expert_residency="streamed",
+        qsa_cache_capacity=prepared.qsa_cache_capacity,
+    )
+    assert builder.identity.mesh_shape == MESH_SHAPE and len(builder.identity.physical_ids) == TP_SIZE
+    assert builder.identity.ring_size in (7, 8) and builder.expert_streamer is None and builder.bf4_cache is None
+    logger.info(
+        f"TP{TP_SIZE} builder: ring {builder.identity.dram_bank_ring_order}, readers/bank "
+        f"{builder.decode_dram_workers_per_bank} ({builder.decode_dram_workers_fallback}), key {builder.identity.key[:12]}"
+    )
+    model_io = builder._build_model_io()
+    final_mixer = builder._build_final_mixer(namespace="backbone")
+    gr = builder._build_gr(namespace="backbone", layer_index=0, block="attn")
+    ple = builder._build_ple()
+    assert len(model_io.lm_head.weights.lm_head_chunks) == 8 * (4 // TP_SIZE)
+    assert final_mixer.weights.namespace == "backbone" and gr.weights.block == "attn" and ple.weights.layer_index == 1
+    with pytest.raises(RuntimeError, match="needs the routed experts"):
+        builder.build_backbone_layer(0)
+    with pytest.raises(Qwen38TPUnsupported, match="MTP drafting runs only on the TP4"):
+        builder.build_mtp_components()

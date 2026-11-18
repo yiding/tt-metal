@@ -638,6 +638,35 @@ def test_residency_budget_keeps_the_decode_trace_reserve(monkeypatch) -> None:
         hybrid.decode_traced_from_env()
 
 
+@pytest.mark.parametrize(
+    "tp, free, resident, measured_decode, measured_chunks",
+    [
+        # free DRAM per device at the placement and the trace DRAM measured on the chain open (b4, 2026-11-18)
+        (2, 28_813_385_216, 32, 27_531_520 * 8, 20_017_152 * 8),
+        (1, 23_990_355_456, 11, 32_905_728 * 8, 22_804_736 * 8),
+    ],
+)
+def test_trace_reserves_cover_the_measured_traces_and_keep_the_residency(
+    tp, free, resident, measured_decode, measured_chunks, monkeypatch
+) -> None:
+    """The decode and chunk trace reserves cover what the server chain's captures measured, and the budget with both
+    still places the validated split (TP2 32 / 16, TP1 11 / 37)."""
+
+    from models.demos.blackhole.qwen38_flash_next.ttnn import hybrid
+
+    for name in (hybrid.DECODE_ENV, hybrid.TRACE_RESERVE_ENV, hybrid.CHUNK_TRACES_ENV):
+        monkeypatch.delenv(name, raising=False)
+    assert hybrid.DECODE_TRACE_RESERVE_BYTES_PER_DEVICE[tp] >= measured_decode
+    assert hybrid.CHUNK_TRACE_RESERVE_BYTES_PER_DEVICE[tp] >= measured_chunks
+    plan = hybrid.plan_residency(
+        free_bytes_per_device=free,
+        workspace_bytes_per_device=hybrid.SLAB_WORKSPACE_BYTES_PER_DEVICE,
+        trace_bytes_per_device=hybrid.trace_reserve_bytes_per_device(tp),
+        tp_size=tp,
+    )
+    assert len(plan.resident) == resident and plan.resident == tuple(range(resident))
+
+
 def test_segmented_chunk_handle_replays_every_segment_and_the_driver_calls_it(fake_ttnn, monkeypatch) -> None:
     """A segmented chunk body is a replay handle (``Qwen38SegmentedReplay``): the chunk driver's ``_run_chunk`` calls
     its ``replay`` instead of ``execute_trace``; a trace with pauses is refused."""

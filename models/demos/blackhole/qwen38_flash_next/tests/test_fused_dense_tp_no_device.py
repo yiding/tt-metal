@@ -142,6 +142,23 @@ def test_ple_geometry() -> None:
     assert ple.CONV_DEFINES == (() if TP_SIZE == 4 else (("PLE_BRANCH_TILES", str(ple.LOCAL_TILES)),))
 
 
+def test_ple_norm_gamma_per_branch_off_tp4(monkeypatch) -> None:
+    """Off TP4 the group norms scale branch r by gamma row r (the chain's per-branch form, U5's fix); TP4's norm program
+    keeps the validated FUSE_GAMMA broadcast (no define, no UnpackToDest CBs)."""
+
+    ple = fused.ple
+    assert ple.per_branch_gamma() == (TP_SIZE != 4)
+    captured = []
+    monkeypatch.setattr(ple.fp, "compute_kernel", lambda *args, **kwargs: captured.append((args, kwargs)))
+    ple._norm_compute("cores")
+    (args, kwargs), = captured
+    assert args == (ple.NORM_COMPUTE, "cores", [ple.LOCAL_TILES, ple.STATS_TILES, 4, 16])
+    if TP_SIZE == 4:
+        assert kwargs == {"defines": (), "fp32_dest": True, "unpack_to_dest_fp32": ()}
+    else:
+        assert kwargs == {"defines": (("PLE_PER_BRANCH_GAMMA", "1"),), "fp32_dest": True, "unpack_to_dest_fp32": (4, 7)}
+
+
 def test_greedy_tail_scan_staging() -> None:
     gt = fused.greedy_tail
     assert gt.SCAN_CORES == {4: 40, 2: 80, 1: 160}[TP_SIZE]

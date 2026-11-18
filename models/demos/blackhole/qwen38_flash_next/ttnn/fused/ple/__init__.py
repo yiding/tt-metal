@@ -9,7 +9,8 @@ of ``_gate`` after the key/query norm all_gathers as one program on one core (se
 TP geometry (``QWEN38_TP``): the local hidden is ``2560 / TP`` (640 at TP4), the gathered stats ``TP`` tiles per
 row-block, the conv's one column tile per core over ``LOCAL_TILES`` cores (the injected form's branch block stride is
 ``PLE_BRANCH_TILES``, a define TP4 does not set), and the decode body's gathers go through ``contracts.TPCollectives``
-(TP1: no collective)."""
+(TP1: no collective). Off TP4 the group norms apply the per-branch gamma (``per_branch_gamma``; TP4 keeps its
+validated row-0 broadcast pending a decision)."""
 
 from __future__ import annotations
 
@@ -47,6 +48,32 @@ GATE_COMPUTE = fp.kernel_source(NAME, "gate_compute.cpp")
 GATE_READER = fp.kernel_source(NAME, "gate_reader.cpp")
 GATE_WRITER = fp.kernel_source(NAME, "gate_writer.cpp")
 _CONSTANTS: dict[int, tuple] = {}
+
+
+def per_branch_gamma() -> bool:
+    """Whether the group norms scale branch r by row r of the ``[1,1,4,W]`` gamma, as the chain does where
+    ``ttnn.ple.PER_BRANCH_NORM_GAMMA`` is set (TP1 / TP2: rms_norm_post_all_gather's FUSE_GAMMA broadcasts gamma row 0
+    over the branches, lab note "q38fn numerics"), rather than the broadcast (TP4's validated chain, pending a
+    decision). Before that flag exists in ``ttnn/ple.py`` the default is the same: off TP4."""
+
+    from models.demos.blackhole.qwen38_flash_next.ttnn import ple as ple_module
+
+    return bool(getattr(ple_module, "PER_BRANCH_NORM_GAMMA", TP_SIZE != 4))
+
+
+def _norm_compute(core_set):
+    """The group-norm compute kernel; with :func:`per_branch_gamma` the SFPU elementwise gamma (CBs 4 and 7 unpacked
+    to the 32-bit dest) instead of the FUSE_GAMMA row broadcast."""
+
+    per_branch = per_branch_gamma()
+    return fp.compute_kernel(
+        NORM_COMPUTE,
+        core_set,
+        [LOCAL_TILES, STATS_TILES, 4, 16],
+        defines=(("PLE_PER_BRANCH_GAMMA", "1"),) if per_branch else (),
+        fp32_dest=True,
+        unpack_to_dest_fp32=(4, 7) if per_branch else (),
+    )
 
 
 def constants(mesh):
@@ -106,7 +133,8 @@ def stats(x):
 def normalize(x, gathered_stats, weight):
     """``rms_norm_post_all_gather(x, gathered, eps, weight=)`` of one row-block, then the chain's FUSE_GAMMA multiply.
 
-    ``weight`` fp32 TILE ``[1,1,4,640]``; its row 0 scales every row."""
+    ``weight`` fp32 TILE ``[1,1,4,640]``; its row 0 scales every row (TP4), or with :func:`per_branch_gamma` row r
+    scales row r (the chain's unit in fp32 times the weight, binary_ng's fp32 multiply)."""
 
     from .. import gr_read as gr
 
@@ -145,23 +173,31 @@ def normalize(x, gathered_stats, weight):
             )
         ],
     )
-    compute = fp.compute_kernel(NORM_COMPUTE, one, [LOCAL_TILES, STATS_TILES, 4, 16], fp32_dest=True)
+    compute = _norm_compute(one)
     writer = gr._writer(one, [(out, 16)], [(core, [(LOCAL_TILES, 0, 1, 4)])])
     return fp.run_program([x, gathered_stats, weight, out], fp.program_descriptor([reader, compute, writer], cbs=cbs))
 
 
 def group_norm_composed(x, gathered_stats, weight, compute_config, *, memory_config=ttnn.DRAM_MEMORY_CONFIG):
-    """The chain's post-gather op of ``_distributed_group_norm``."""
+    """The chain's post-gather op(s) of ``_distributed_group_norm`` (with :func:`per_branch_gamma`: the fp32 unit,
+    then the per-branch gamma multiply)."""
 
-    return ttnn.rms_norm_post_all_gather(
-        x,
-        gathered_stats,
-        epsilon=EPS,
-        weight=weight,
-        memory_config=memory_config,
-        compute_kernel_config=compute_config,
-        dtype=BF16,
+    if not per_branch_gamma():
+        return ttnn.rms_norm_post_all_gather(
+            x,
+            gathered_stats,
+            epsilon=EPS,
+            weight=weight,
+            memory_config=memory_config,
+            compute_kernel_config=compute_config,
+            dtype=BF16,
+        )
+    unit = ttnn.rms_norm_post_all_gather(
+        x, gathered_stats, epsilon=EPS, memory_config=memory_config, compute_kernel_config=compute_config, dtype=FP32
     )
+    normalized = ttnn.multiply(unit, weight, dtype=BF16, memory_config=memory_config)
+    ttnn.deallocate(unit)
+    return normalized
 
 
 def stats_composed(x, compute_config, *, memory_config=ttnn.DRAM_MEMORY_CONFIG):
@@ -570,7 +606,7 @@ def normalize_lanes(x, gathered_stats, weight, lanes: int):
             for u, c in enumerate(cores)
         ],
     )
-    compute = fp.compute_kernel(NORM_COMPUTE, core_set, [LOCAL_TILES, STATS_TILES, 4, 16], fp32_dest=True)
+    compute = _norm_compute(core_set)
     writer = gr._writer(
         core_set, [(out, 16)], [(c, [(LOCAL_TILES, u * LOCAL_TILES, 1, 4)]) for u, c in enumerate(cores)]
     )

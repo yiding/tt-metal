@@ -2136,7 +2136,9 @@ class Qwen38TracedChain:
         if head is None:
             raise Qwen38ChatChainError("eager TAIL without its HEAD")
         model = self.built_target.model
-        output = model.forward_decode_generic_tail(head, self.prepared, self.state, retain_mtp_inputs=self.mtp is not None)
+        output = model.forward_decode_generic_tail(
+            head, self.prepared, self.state, retain_mtp_inputs=self.mtp is not None
+        )
         if output.logits is None:
             raise Qwen38ChatChainError("eager TAIL returned no logits")
         if self.mtp is not None:

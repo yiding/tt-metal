@@ -77,7 +77,8 @@ def _drafts(rows_host: torch.Tensor, lanes: int, drafts: int, rng: torch.Generat
     for j in range(drafts):
         packs = rows_host[j].reshape(lanes // ma.SHARD_LANES, 2, ma.SHARD_LANES)
         values, ids = packs[:, 0].reshape(-1), packs[:, 1].reshape(-1)
-        lane = int(values.argmax()) if torch.rand((), generator=rng) < 0.7 else int(torch.randint(0, lanes, (), generator=rng))
+        best = torch.rand((), generator=rng) < 0.7
+        lane = int(values.argmax()) if best else int(torch.randint(0, lanes, (), generator=rng))
         picked.append(int(ids[lane]))
     return picked
 

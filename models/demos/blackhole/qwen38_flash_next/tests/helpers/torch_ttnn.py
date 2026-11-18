@@ -638,7 +638,9 @@ def _rms_norm_post_all_gather(
     outputs = []
     for x, stats, w in zip(tensor.torch_shards(), gathered.torch_shards(), weights):
         total = stats[..., ::32].sum(dim=-1, keepdim=True)  # the four devices' column-0 stats
-        mean = total / (TP * x.shape[-1])
+        # the device op's divisor: the input's width times the gathered statistics tiles (its "devices"), as
+        # layernorm_post_all_gather's reduce_factor = W * num_devices (TP tiles, or the MTP mixer's column chunks)
+        mean = total / ((stats.shape[-1] // 32) * x.shape[-1])
         unit = x.float() * torch.rsqrt(mean + epsilon)
         outputs.append((unit if w is None else unit * _gamma_row(weight, w, x.shape[-1]).float()).to(dtype.torch))
     return FakeTensor(outputs, dtype, tensor.layout)

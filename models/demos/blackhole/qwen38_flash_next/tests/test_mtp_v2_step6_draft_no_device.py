@@ -874,3 +874,69 @@ def test_pass_loop_step_order_and_the_verify_body_are_pinned() -> None:
         "Qwen38TTNNDraftState",
     }
     assert exported <= set(mtp_v2.__all__)
+
+
+# --------------------------------------------------------------------------- the eager pass loop (hybrid TP1 / TP2, U6)
+
+
+@pytest.mark.parametrize("k", (3, 4, 5))
+def test_eager_bodies_drive_the_pass_loop_to_the_greedy_mtp_stream(fake, monkeypatch, k) -> None:
+    """The hybrid chain's pass loop: the chain's replays name eager bodies (mtp_v2.Qwen38TTNNMTPEagerBodies); each
+    verify body lands a fresh readback row in the stand-in, the draft reads it and frees it, the commit runs before
+    every verify after the first. Same stream and acceptance as the traced commit form."""
+
+    pattern = (k, 0, 1, k, 2)
+    run = _chain(fake, monkeypatch, pattern, k=k, split=True)
+    device = run.device
+    produced: list = []
+
+    def forward_verify(model, verify, state, *, catch_up):
+        assert catch_up is False  # the commit form: the commit body ran first
+        readback = fp32_lanes([0.0] * mtp_v2.READBACK_WIDTH, width=mtp_v2.READBACK_WIDTH)
+        device.output = mtp_v2.Qwen38TTNNVerifyOutput(readback)
+        device.replay(1)
+        produced.append(readback)
+        return device.output
+
+    def forward_draft(model, verify, draft, state, verify_output):
+        assert verify_output.active and verify_output.readback is produced[-1]
+        device.output = verify_output
+        device.replay(2)
+
+    monkeypatch.setattr(mtp_v2, "forward_verify", forward_verify)
+    monkeypatch.setattr(mtp_v2, "forward_draft", forward_draft)
+    monkeypatch.setattr(mtp_v2, "forward_commit", lambda model, verify, state: device.replay(3))
+    run.chain.verify.split = None  # greedy: no split buffers
+    bodies = mtp_v2.Qwen38TTNNMTPEagerBodies(run.chain.model, run.chain.verify, run.chain.draft, "state")
+    assert bodies.head_output is None and bodies.split_traces is None and bodies.sampled_traces is None
+    chain = mtp_v2.Qwen38TTNNMTPChain(
+        run.chain.model,
+        run.chain.verify,
+        run.chain.draft,
+        bodies.traces,
+        bodies.verify_output,
+        replay=bodies.replay,
+        position=len(PROMPT) - 1,
+    )
+    emitted = list(chain.bootstrap(run.bootstrap).committed)
+    for _ in range(len(pattern) - 1):
+        emitted.extend(chain.step().committed)
+    assert emitted == _greedy_mtp_stream(run.target, run.drafter, PROMPT, k=k, passes=len(pattern))
+    assert [record.accepted for record in chain.records] == list(pattern)
+    assert device.replays == ["verify", "draft"] + ["commit", "verify", "draft"] * (len(pattern) - 1)
+    # every verify's readback row was freed by the draft that read it; nothing is left live
+    assert all(not tensor.alive for tensor in produced) and not bodies.verify_output.active
+    assert bodies.runs == {
+        "verify_first": len(pattern),
+        "verify_catch_up": 0,
+        "commit": len(pattern) - 1,
+        "draft": len(pattern),
+        "verify_head": 0,
+        "verify_tail": 0,
+        "verify_sampled": 0,
+    }
+    bodies.commit()  # the leave's commit
+    assert device.replays[-1] == "commit"
+    bodies.release()
+    with pytest.raises(ValueError, match="pseudo trace id"):
+        bodies.replay(1)  # a real trace id is not an eager body

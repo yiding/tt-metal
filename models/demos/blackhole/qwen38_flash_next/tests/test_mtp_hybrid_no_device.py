@@ -123,3 +123,53 @@ def test_the_mixer_geometry_follows_the_tp_width() -> None:
     assert mtp_module.PROJECTION_LOCAL_SHAPE == (1, 1, 2560, local)
     assert mtp_module.MTP_INPUT_STATIC_CONTRACTS[4][2] == 640  # TP4's pinned geometry is unchanged
     mtp_module.validate_mtp_input_static_contract()
+
+
+def test_the_mixer_normalizes_the_whole_10240_wide_hidden_row_at_every_tp(verify_fake) -> None:
+    """The hidden RMS spans the four branches' 10240 columns: at TP2 / TP1 the flattened local row (5120 / 10240) is
+    normalized in 2560-wide chunks whose statistics are gathered as devices' (the device op divides by width x
+    statistics tiles): the result is the torch mixer's, whatever the TP."""
+
+    import torch
+
+    from models.demos.blackhole.qwen38_flash_next.tests.helpers.torch_ttnn import (
+        BF16,
+        FP32,
+        FakeContract,
+        bf16_randn,
+        cat_shards,
+        sharded,
+    )
+
+    mixer = object.__new__(mtp_module.Qwen38TTNNMTPInput)
+    mixer.mesh_device, mixer.mesh_contract, mixer.collective_topology = "mesh", FakeContract(), "linear"
+    mixer.compute_config = mixer.projection_compute_config = "compute_config"
+    torch.manual_seed(7)
+    scale_e, scale_h = 1.0 + 0.1 * torch.randn(1, 1, 1, 2560), 1.0 + 0.1 * torch.randn(1, 1, 4, 2560)
+    fc_e, fc_h = bf16_randn(1, 1, 2560, 2560, scale=2560**-0.5), bf16_randn(1, 1, 2560, 2560, scale=2560**-0.5)
+    mixer.weights = SimpleNamespace(
+        released=False,
+        epsilon=1e-6,
+        embedding_norm_scale=sharded(scale_e, dtype=FP32),
+        hidden_norm_scale=sharded(scale_h, dtype=FP32),
+        fc_embedding=sharded(fc_e),
+        fc_hidden=sharded(fc_h),
+    )
+    embedding, residual = bf16_randn(1, 1, 1, 2560), bf16_randn(1, 4, 1, 2560) * 3
+    residual[:, 0] *= 8  # branch 0 louder: a per-chunk (or per-device) RMS would scale the chunks differently
+    residual[..., :640] *= 4  # and device 0's columns of every branch
+    out = cat_shards(mixer(sharded(embedding), sharded(residual)), 3).float()
+
+    def rms(x, scale):
+        x = x.float()
+        return (x * torch.rsqrt(x.square().mean(dim=-1, keepdim=True) + 1e-6) * scale.reshape(x.shape[-1])).to(BF16.torch)
+
+    e = rms(embedding.reshape(1, 2560), scale_e).float() @ fc_e.reshape(2560, 2560).float()
+    # the device's flattened layout: device d's four branch slices side by side; the RMS spans all of them
+    h = rms(residual.reshape(1, 4 * 2560), scale_h).reshape(4, 2560).float() @ fc_h.reshape(2560, 2560).float()
+    expected = (h + e).reshape(1, 4, 1, 2560)
+    pcc = torch.corrcoef(torch.stack([out.reshape(-1), expected.reshape(-1)]))[0, 1]
+    assert pcc > 0.9999, float(pcc)
+    if TP_SIZE != 4:
+        # one RMS per (whole) row, not one per chunk: the per-chunk RMS would differ
+        assert torch.allclose(out, expected, atol=0.05, rtol=0.02)

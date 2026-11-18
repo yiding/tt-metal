@@ -51,6 +51,11 @@ RESIDUAL_WIDTH = RESIDUAL_BRANCHES * HIDDEN_SIZE
 RMS_NORM_EPS = 1.0e-6
 RMS_STATS_WIDTH_PER_DEVICE = 32
 RMS_STATS_GLOBAL_WIDTH = RMS_STATS_WIDTH_PER_DEVICE * TP_SIZE
+# The widest row one rms_norm_post_all_gather program holds in L1 (TP4's flattened 4 x 640 hidden row). At TP2 / TP1
+# the flattened hidden row is 5120 / 10240 wide (the 1-row program would need 2.1 MB of circular buffers): it is
+# normalized in 2560-wide column chunks, each chunk's statistics gathered as a device's would be (4 / TP chunks per
+# device, 4 x 32 gathered statistics lanes at every TP), so every chunk divides by the RMS of the whole 10240 row.
+RMS_CHUNK_WIDTH = 2560
 MTP_INPUT_CACHE_FORMAT_VERSION = 1
 
 EMBEDDING_LOCAL_SHAPE = (1, 1, 1, LOCAL_HIDDEN_SIZE)
@@ -512,6 +517,18 @@ class Qwen38TTNNMTPInput:
                     f"{operation_shape}, got activation={_shape(operation_tensor)} weight={_shape(operation_weight)}"
                 )
 
+        if operation_shape[-1] > RMS_CHUNK_WIDTH:
+            normalized = self._normalize_chunked(operation_tensor, operation_weight, label=label)
+            if flatten_residual_branches:
+                normalized = ttnn.reshape(normalized, local_shape)
+            self.mesh_contract.validate_tensor(normalized, placement=TensorPlacement.HIDDEN_SHARDED, shard_dim=3)
+            if _shape(normalized) != local_shape or normalized.dtype != ttnn.bfloat16:
+                raise RuntimeError(
+                    f"MTP {label} chunked normalization must produce BF16 {local_shape}, "
+                    f"got {normalized.dtype} {_shape(normalized)}"
+                )
+            return normalized
+
         stats = None
         gathered = None
         normalized = None
@@ -569,6 +586,61 @@ class Qwen38TTNNMTPInput:
         except BaseException as error:
             _cleanup_after_failure([normalized], label=f"MTP {label} normalization result", primary=error)
         return normalized
+
+    def _normalize_chunked(self, tensor, weight, *, label: str):
+        """The RMS norm of rows wider than :data:`RMS_CHUNK_WIDTH` (TP2 / TP1's flattened hidden): per 2560-wide column
+        chunk its pre-all-gather statistics, the chunks' statistics side by side gathered over the TP axis (as 4 / TP
+        devices each), then each chunk normalized against all of them and the chunks concatenated."""
+
+        shape = _shape(tensor)
+        width = shape[-1]
+        if width % RMS_CHUNK_WIDTH:
+            raise RuntimeError(f"MTP {label} RMS row of {width} columns is not a multiple of {RMS_CHUNK_WIDTH}")
+        dram = ttnn.DRAM_MEMORY_CONFIG
+        owned: list[Any] = []
+        try:
+            pieces, scales, stats = [], [], []
+            for chunk in range(width // RMS_CHUNK_WIDTH):
+                start, end = chunk * RMS_CHUNK_WIDTH, (chunk + 1) * RMS_CHUNK_WIDTH
+                piece = ttnn.slice(tensor, (0, 0, 0, start), (*shape[:-1], end), memory_config=dram)
+                piece.update_tensor_topology(tensor.tensor_topology())
+                scale_shape = _shape(weight)
+                scale = ttnn.slice(weight, (0, 0, 0, start), (*scale_shape[:-1], end), memory_config=dram)
+                scale.update_tensor_topology(weight.tensor_topology())
+                pieces.append(piece)
+                scales.append(scale)
+                owned += [piece, scale]
+                part = ttnn.rms_norm_pre_all_gather(
+                    piece, dtype=ttnn.float32, memory_config=dram, compute_kernel_config=self.compute_config
+                )
+                owned.append(part)
+                stats.append(part)
+            local = ttnn.concat(stats, dim=3, memory_config=dram)
+            owned.append(local)
+            gathered = _tp.all_gather(local, dim=3, memory_config=dram)
+            owned.append(gathered)
+            expected = (*shape[:-1], 4 * RMS_STATS_WIDTH_PER_DEVICE)
+            if _shape(gathered) != expected:
+                raise RuntimeError(f"MTP {label} gathered chunk statistics are {_shape(gathered)}, expected {expected}")
+            normalized = []
+            for piece, scale in zip(pieces, scales):
+                out = ttnn.rms_norm_post_all_gather(
+                    piece,
+                    gathered,
+                    epsilon=self.weights.epsilon,
+                    weight=scale,
+                    memory_config=dram,
+                    compute_kernel_config=self.compute_config,
+                    dtype=ttnn.bfloat16,
+                )
+                owned.append(out)
+                normalized.append(out)
+            result = ttnn.concat(normalized, dim=3, memory_config=dram)
+            result.update_tensor_topology(tensor.tensor_topology())
+        except BaseException as error:
+            _cleanup_after_failure(owned, label=f"failed MTP {label} chunked normalization", primary=error)
+        _release_slots(owned, label=f"MTP {label} chunked normalization temporaries")
+        return result
 
     def _all_gather(self, tensor, *, label: str, global_shape: tuple[int, ...]):
         gathered = None

@@ -30,8 +30,8 @@ NAME = "mtp_accept"
 KERNEL = fp.kernel_source(NAME, "accept.cpp")
 CB_STAGE = 0
 SHARD_LANES = 32
-# device_sampler.LANES: 32 candidates per shard, one shard per device (TP4 128, TP2 64, TP1 32). The program and the host
-# mirror take the lane count from the candidate rows' width (2 x lanes), so one process can check every width.
+# device_sampler.LANES: 32 candidates per shard, one shard per device (TP4 128, TP2 64, TP1 32). The program and the
+# host mirror take the lane count from the candidate rows' width (2 x lanes), so one process can check every width.
 LANES = TP_SIZE * SHARD_LANES
 ADMITTED_LANES = (SHARD_LANES, 2 * SHARD_LANES, 4 * SHARD_LANES)
 MAX_TOP_K = 32  # device_sampler.MAX_TOP_K

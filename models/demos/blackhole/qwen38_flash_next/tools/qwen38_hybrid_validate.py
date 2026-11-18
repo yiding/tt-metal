@@ -323,6 +323,24 @@ def run_device(args: argparse.Namespace) -> None:
             report["decode_split"] = split
             _log("decode_split", **{k: v for k, v in split.items() if k != "host_blocked"})
             save()
+            if args.profile_steps:
+                # Where the eager step's host time goes: cProfile over a few more tokens.
+                import cProfile
+                import io
+                import pstats
+
+                profiler = cProfile.Profile()
+                profiler.enable()
+                completion = session.complete(
+                    prompt + first.token_ids + completion.token_ids, args.profile_steps, stop_ids=()
+                )
+                profiler.disable()
+                stream = io.StringIO()
+                stats = pstats.Stats(profiler, stream=stream)
+                stats.sort_stats("tottime").print_stats(40)
+                stats.sort_stats("cumulative").print_stats(60)
+                (out / "decode-profile.txt").write_text(stream.getvalue())
+                stats.dump_stats(str(out / "decode-profile.pstats"))
 
         if "sampled" in args.phases:
             session.reset()
@@ -369,6 +387,10 @@ def run_device(args: argparse.Namespace) -> None:
             report["acceptance"] = replay_acceptance(session, records, require_gate=False)
             _log("acceptance_done", gate=report["acceptance"].get("gate"))
             save()
+        if "devtime" in args.phases:
+            report["device_time"] = device_time_probe(chain, experts)
+            _log("device_time", **report["device_time"])
+            save()
     finally:
         if chain is not None:
             try:
@@ -379,6 +401,77 @@ def run_device(args: argparse.Namespace) -> None:
         ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
         report["total_seconds"] = round(time.monotonic() - started, 1)
         save()
+
+
+def device_time_probe(chain, experts, replays: int = 10) -> dict[str, Any]:
+    """Device time of the decode body without host dispatch: trace the HEAD (embedding + layer 0) and HEAD + the
+    position derivation + layers 1..N-1 over the leading run of resident layers (no host I/O inside), replay each
+    and time the replays. Run last: the replays move the device state and the host's GDN ring bookkeeping (the next
+    request's reset restores both)."""
+
+    import ttnn
+    from models.demos.blackhole.qwen38_flash_next.ttnn import qsa as qsa_module
+    from models.demos.blackhole.qwen38_flash_next.ttnn.model import PLE_CHECKPOINT_LAYER
+
+    model, state, prepared, mesh = chain.built_target.model, chain.state, chain.prepared, chain.mesh
+    resident = list(experts.plan.resident)
+    upto = 0
+    while upto < len(model.layers) and upto in resident:
+        upto += 1
+
+    def body(layers: int):
+        head = model.forward_decode_generic_head(prepared, state)
+        if layers == 1:
+            return [head.residual]
+        index_row = state.position.index_row()
+        rope_index_row = state.position.rope_index_row(index_row)
+        rope_block_start_row = state.position.rope_block_start_index_row(index_row)
+        rope = model.rope_table.rows(rope_index_row, rope_block_start_row)
+        for tensor in (index_row, rope_index_row, rope_block_start_row):
+            ttnn.deallocate(tensor)
+        qsa_position = qsa_module.derive_qsa_position_inputs(state.position.scalar, model.qsa_position_constants)
+        residual = head.residual
+        for index in range(1, layers):
+            residual = model.layers[index].forward_decode_generic(
+                residual,
+                state.layers[index],
+                prepared_ple=prepared.ple if index == PLE_CHECKPOINT_LAYER else None,
+                rope=rope,
+                qsa_position=qsa_position,
+            )
+        return [residual, rope, qsa_position]
+
+    def timed(layers: int) -> float:
+        ttnn.synchronize_device(mesh)
+        trace_id = ttnn.begin_trace_capture(mesh, cq_id=0)
+        outputs = body(layers)
+        ttnn.end_trace_capture(mesh, trace_id, cq_id=0)
+        for _ in range(2):
+            ttnn.execute_trace(mesh, trace_id, cq_id=0, blocking=True)
+        started = time.perf_counter_ns()
+        for _ in range(replays):
+            ttnn.execute_trace(mesh, trace_id, cq_id=0, blocking=False)
+        ttnn.synchronize_device(mesh)
+        elapsed = (time.perf_counter_ns() - started) / 1e6 / replays
+        ttnn.release_trace(mesh, trace_id)
+        for output in outputs:
+            if hasattr(output, "deallocate") and not isinstance(output, ttnn.Tensor):
+                output.deallocate()
+            else:
+                ttnn.deallocate(output)
+        return elapsed
+
+    head_ms = timed(1)
+    run_ms = timed(upto) if upto > 1 else head_ms
+    qsa_in_run = sum(1 for index in range(upto) if index % 4 == 3)
+    return {
+        "head_ms": head_ms,
+        "resident_run_layers": upto,
+        "resident_run_ms": run_ms,
+        "per_layer_ms": (run_ms - head_ms) / max(1, upto - 1),
+        "qsa_layers_in_run": qsa_in_run,
+        "note": "trace replays of the eager bodies (composed chains, fused kernels off); embedding in head_ms",
+    }
 
 
 # ---------------------------------------------------------------- compare
@@ -455,6 +548,44 @@ def run_compare(args: argparse.Namespace) -> dict[str, Any]:
     return report
 
 
+def run_acceptance_margins(args: argparse.Namespace) -> dict[str, Any]:
+    """Per acceptance record: the device stream's first divergence from the record and from the oracle's own greedy
+    stream (``<oracle root>/oracle-<prompt>``), and the oracle's top-2 margin where the device leaves it."""
+
+    device = json.loads((Path(args.device) / "device.json").read_text())
+    rows = []
+    for result in device["acceptance"]["prompts"]:
+        name = result["prompt"]
+        row: dict[str, Any] = {
+            "prompt": name,
+            "compared": result["compared_tokens"],
+            "vs_record": result["divergence_index"],
+        }
+        oracle_path = Path(args.oracle_root) / f"oracle-{name}" / "oracle.json"
+        if oracle_path.exists():
+            oracle = json.loads(oracle_path.read_text())
+            ids, reference = result["device_token_ids"], oracle["generated_token_ids"]
+            compared = min(len(ids), len(reference))
+            divergence = next((i for i in range(compared) if ids[i] != reference[i]), None)
+            row["vs_oracle"] = divergence
+            row["oracle_vs_record"] = next(
+                (i for i in range(min(len(reference), len(oracle["record_generated_token_ids"])))
+                 if reference[i] != oracle["record_generated_token_ids"][i]),
+                None,
+            )
+            if divergence is not None:
+                step = oracle["steps"][divergence]
+                row["oracle_margin_at_divergence"] = round(step["margin"], 4)
+                row["device_token_oracle_rank"] = (
+                    step["top5_ids"].index(ids[divergence]) if ids[divergence] in step["top5_ids"] else None
+                )
+        rows.append(row)
+    print(json.dumps(rows, indent=1))
+    if args.out:
+        Path(args.out).write_text(json.dumps(rows, indent=1))
+    return {"rows": rows}
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -470,6 +601,7 @@ def main(argv: list[str] | None = None) -> int:
     device.add_argument("--steps", type=int, default=96)
     device.add_argument("--split-steps", type=int, default=64)
     device.add_argument("--teacher-continuation", type=int, default=0, help="generated tokens to teacher-force too")
+    device.add_argument("--profile-steps", type=int, default=0, help="cProfile this many decode tokens after the split")
     device.add_argument("--allocated-context", type=int, default=32768)
     device.add_argument("--long-chunks", action="store_true")
     device.add_argument("--prefill-lengths", type=int, nargs="*", default=[1024, 4096])
@@ -478,12 +610,16 @@ def main(argv: list[str] | None = None) -> int:
         "--phases",
         nargs="*",
         default=["teacher", "greedy", "split", "sampled", "prefill", "acceptance"],
-        choices=["teacher", "greedy", "split", "sampled", "prefill", "acceptance"],
+        choices=["teacher", "greedy", "split", "sampled", "prefill", "acceptance", "devtime"],
     )
     compare = sub.add_parser("compare")
     compare.add_argument("--oracle", required=True)
     compare.add_argument("--device", required=True)
     compare.add_argument("--out", default=None)
+    margins = sub.add_parser("acceptance-margins")
+    margins.add_argument("--device", required=True)
+    margins.add_argument("--oracle-root", required=True)
+    margins.add_argument("--out", default=None)
     args = parser.parse_args(argv)
     if args.command == "oracle":
         run_oracle(args)
@@ -491,6 +627,8 @@ def main(argv: list[str] | None = None) -> int:
         run_device(args)
     elif args.command == "compare":
         run_compare(args)
+    elif args.command == "acceptance-margins":
+        run_acceptance_margins(args)
     return 0
 
 

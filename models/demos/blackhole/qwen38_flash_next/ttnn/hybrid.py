@@ -266,6 +266,9 @@ class Qwen38HybridExperts:
         for layer in plan.resident + plan.offloaded:
             self.cache.verify_layer("backbone", layer)
         self.resident_set.preload(("backbone", layer) for layer in plan.resident)
+        for layer in plan.resident:
+            # never uploaded again: drop the mmapped host tensors (and their pins); the offloaded layers keep none here
+            self.cache.release_host("backbone", layer)
         if plan.offloaded:
             from models.demos.blackhole.qwen38_flash_next.cpu import Qwen38CpuMoE
 

@@ -7,11 +7,12 @@ For every per-device decode linear of the given widths (``--tp 1 2``; the shapes
 serves both) the tool uploads one random weight in each bank layout it needs and multiplies the same 32-row activation
 by it under each program variant:
 
-- ``current``: the program the model runs today (``decode_matmul`` at TP != 4, with GDN's own K-block narrowing);
+- ``current``: the program the model ran before ``decode_matmul.TP_DECODE_PROGRAMS`` (``decode_matmul`` at TP != 4
+  with the table off, GDN's own K-block narrowing for the GDN projections);
 - ``r<R>w<W>``: the single-reader DRAM-sharded program with R readers per bank (1..3) and K block W, the output shard
   layout (``per_core_N``) left as the one-reader program writes it;
 - ``p<C>k<KB>``: the multi-core pipeline (``use_multicore_pipeline``) with C cores per bank and K block KB;
-- ``model``: the program ``decode_matmul`` (with the GDN narrowing) chooses in this checkout, when it differs.
+- ``model`` (``--model``): the program this checkout runs (the table on, whatever ``QWEN38_DECODE_TP_PROGRAMS`` says).
 
 Each variant's output is compared bitwise with ``current`` and against a host fp32 product of the packed weight, and
 its device time is measured by trace replay (``--reps`` linears per trace, ``--replays`` replays: the time includes the
@@ -25,11 +26,13 @@ Run on hardware (one chip, no mesh descriptor):
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import math
 import os
 import re
 import time
+import dataclasses
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -134,11 +137,24 @@ def one_reader_per_core_n(shape: Shape) -> int:
     return math.ceil(shape.n / (TILE * shape.cores))
 
 
-def current_program(device, shape: Shape):
-    """(bank tiles, program config) the model runs today for this linear."""
+@contextlib.contextmanager
+def tp_programs(enabled: bool):
+    """``decode_matmul``'s TP1 / TP2 program table on or off for the configs built inside."""
 
-    _, program = dm.dram_sharded_matmul_configs(device, shape.k, shape.n, num_cores=shape.cores)
-    tiles = dm.bank_tiles(device, shape.k, shape.n)
+    saved = dm.TP_DECODE_PROGRAMS_ENABLED
+    dm.TP_DECODE_PROGRAMS_ENABLED = enabled
+    try:
+        yield
+    finally:
+        dm.TP_DECODE_PROGRAMS_ENABLED = saved
+
+
+def current_program(device, shape: Shape):
+    """(bank tiles, program config) the model ran for this linear before the TP1 / TP2 program table."""
+
+    with tp_programs(False):
+        _, program = dm.dram_sharded_matmul_configs(device, shape.k, shape.n, num_cores=shape.cores)
+        tiles = dm.bank_tiles(device, shape.k, shape.n)
     if shape.gdn:
         from models.demos.blackhole.qwen38_flash_next.ttnn import gdn
 
@@ -151,9 +167,9 @@ def current_program(device, shape: Shape):
     return tiles, program
 
 
-def single_variants(shape: Shape, budget: int, min_w: int = 1) -> list[tuple[str, int, object, dict]]:
-    """Single-reader programs: readers 1..3, every K block from ``min_w`` whose in1 buffer fits ``budget``; output
-    layout unchanged."""
+def single_variants(shape: Shape, budget: int, min_w: int = 1, max_w: int = 16) -> list[tuple[str, int, object, dict]]:
+    """Single-reader programs: readers 1..3, every K block in ``[min_w, max_w]`` whose in1 buffer fits ``budget``;
+    output layout unchanged."""
 
     out = []
     shard_tiles = shape.k_tiles // shape.cores
@@ -165,7 +181,7 @@ def single_variants(shape: Shape, budget: int, min_w: int = 1) -> list[tuple[str
         tiles = bank_tiles(shape, readers)
         sender = tiles // readers
         for w in widths:
-            if w > 16 or w < min_w:
+            if w > max_w or w < min_w:
                 continue
             in1_cb = sender * w * 3 * aligned_tile_bytes(shape.dtype)
             if in1_cb > budget:
@@ -233,7 +249,7 @@ def time_trace(device, run, reps: int, replays: int) -> float:
     return elapsed / (reps * replays) * 1e6
 
 
-def bench_shape(device, shape: Shape, args, log) -> list[dict]:
+def bench_shape(device, shape: Shape, args, log, tp: int) -> list[dict]:
     torch.manual_seed(hash(shape.name) % (1 << 31))
     host_weight = (torch.randn(1, 1, shape.k, shape.n) * 0.02).to(torch.bfloat16)
     activation = (torch.randn(1, 1, TILE, shape.k) * 0.5).to(torch.bfloat16)
@@ -270,11 +286,14 @@ def bench_shape(device, shape: Shape, args, log) -> list[dict]:
     variants = [("current", current_tiles, current, {})]
     if not args.current_only:
         if shape.cores != 40:
-            variants += single_variants(shape, args.l1_budget, min_w=int(current.in0_block_w) if args.wider else 1)
+            min_w = int(current.in0_block_w) if args.wider else 1
+            variants += single_variants(shape, args.l1_budget, min_w=min_w, max_w=args.max_w)
         variants += pipeline_variants(shape, args.l1_budget)
     if args.model:
-        _, model_program = dm.dram_sharded_matmul_configs(device, shape.k, shape.n, num_cores=shape.cores)
-        variants.append(("model", dm.bank_tiles(device, shape.k, shape.n, 1), model_program, {}))
+        with tp_programs(True):
+            if dm.tp_decode_program(device, shape.k, shape.n, shape.cores) is not None:
+                _, model_program = dm.dram_sharded_matmul_configs(device, shape.k, shape.n, num_cores=shape.cores)
+                variants.append(("model", dm.bank_tiles(device, shape.k, shape.n), model_program, {}))
 
     if args.only:
         pattern = re.compile(args.only)
@@ -283,6 +302,7 @@ def bench_shape(device, shape: Shape, args, log) -> list[dict]:
     records = []
     for name, tiles, program, extra in variants:
         record = {
+            "tp": tp,
             "shape": shape.name,
             "k": shape.k,
             "n": shape.n,
@@ -347,9 +367,16 @@ def main() -> int:
     parser.add_argument("--l1-budget", type=int, default=900 * 1024, help="per-core L1 bytes a variant's buffers may use")
     parser.add_argument("--current-only", action="store_true")
     parser.add_argument("--wider", action="store_true", help="single-reader K blocks no narrower than current's")
-    parser.add_argument("--model", action="store_true", help="also run this checkout's decode_matmul choice")
+    parser.add_argument("--max-w", type=int, default=16, help="widest single-reader K block (tiles)")
+    parser.add_argument("--model", action="store_true", help="also run the TP1 / TP2 program table's choice")
     parser.add_argument("--no-timing", action="store_true")
     parser.add_argument("--only", default=None, help="regex (full match) of the variant names to run besides current")
+    parser.add_argument(
+        "--weight-dtype",
+        choices=["model", "bf16"],
+        default="model",
+        help="bf16: the BF8 linears with BF16 weights instead (what wider dense weights would cost)",
+    )
     args = parser.parse_args()
 
     device = ttnn.open_device(device_id=args.device_id, trace_region_size=64 << 20)
@@ -365,9 +392,9 @@ def main() -> int:
             for shape in decode_shapes(tp):
                 if args.shapes and shape.name not in args.shapes:
                     continue
-                for row in bench_shape(device, shape, args, log):
-                    row["tp"] = tp
-                    record["results"].append(row)
+                if args.weight_dtype == "bf16" and shape.dtype == ttnn.bfloat8_b:
+                    shape = dataclasses.replace(shape, dtype=ttnn.bfloat16)
+                record["results"] += bench_shape(device, shape, args, log, tp)
                 args.out.write_text(json.dumps(record, indent=1) + "\n")
     finally:
         ttnn.close_device(device)

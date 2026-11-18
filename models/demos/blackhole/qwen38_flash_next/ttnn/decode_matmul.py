@@ -91,23 +91,72 @@ class TPDecodeProgram:
 # readers per bank (qualify_decode_dram_workers); elsewhere the rules above serve. A reader count whose bank shard is
 # wider than the one-reader shard changes the weight's DRAM layout: only the GDN in-projection, whose cache name
 # carries the layout (weight_layout_tag), may do that (TP_DECODE_LAYOUT_CHANGES).
-TP_DECODE_PROGRAMS: dict[tuple[int, int, int], TPDecodeProgram] = {}
+# Times: device kernel time on one p150 (trace replay; one reader -> table program), 2026-11-18; see the lab note
+# "2026-11-18 - q38fn decode matmul". Every K block below keeps the in1 buffer (sender tiles x K block x 3) within
+# 640 KiB at BF16 tiles, so QWEN38_DENSE_WEIGHT_DTYPE=bf16 runs them too.
+TP_DECODE_PROGRAMS: dict[tuple[int, int, int], TPDecodeProgram] = {
+    # TP2
+    (2560, 8256, 8): TPDecodeProgram(3, 5),  # GDN in (qkvzab): 137.5 -> 77.9 us
+    (3072, 2560, 16): TPDecodeProgram(2, 6),  # GDN out, QSA out: 50.2 -> 31.1 us
+    (2560, 6144, 8): TPDecodeProgram(2, 5),  # QSA q-gate: 163.9 -> 52.1 us
+    (5120, 384, 5): TPDecodeProgram(2, 16),  # GR down_inject (fp32 out): 25.3 -> 15.9 us
+    (384, 5120, 2): TPDecodeProgram(2, 3),  # GR up: 24.5 -> 19.0 us
+    # TP1
+    (2560, 16512, 8): TPDecodeProgram(3, 2),  # GDN in (66-tile banks: TP_DECODE_LAYOUT_CHANGES): 457.5 -> 169.9 us
+    (6144, 2560, 16): TPDecodeProgram(2, 6),  # GDN out, QSA out: 98.1 -> 57.4 us
+    (2560, 12288, 8): TPDecodeProgram(3, 5),  # QSA q-gate: 543.9 -> 111.9 us
+    (10240, 384, 5): TPDecodeProgram(2, 16),  # GR down_inject (fp32 out): 48.2 -> 28.6 us
+    (384, 10240, 2): TPDecodeProgram(2, 2),  # GR up: 55.6 -> 35.1 us
+}
 # (K, N) whose TP_DECODE_PROGRAMS layout is wider than the one-reader layout (their call sites name the cache file by
-# weight_layout_tag and validate the loaded members).
-TP_DECODE_LAYOUT_CHANGES: frozenset[tuple[int, int]] = frozenset()
-# ``QWEN38_DECODE_TP_PROGRAMS=off`` runs the TP1 / TP2 linears on the rules above instead of the table (A/B runs; the
-# table's wider layouts are other cache files, so both coexist).
+# weight_layout_tag and validate the loaded members): the TP1 GDN in-projection, 516 column tiles in 8 x 66 (three
+# readers of 22) instead of 8 x 65.
+TP_DECODE_LAYOUT_CHANGES: frozenset[tuple[int, int]] = frozenset({(2560, 16512)})
+# Opt-in (QWEN38_DECODE_TP_PROGRAMS=pipeline), NOT bitwise: tt-metal's multi-core pipeline for the four large BF16-out
+# projections, over TP_DECODE_PROGRAMS. Its cores start their K blocks at a rotated position (the factory's ROT = 1),
+# which re-associates each output's fp32 K sum: ~1 fp32 ULP, so a BF16 output flips by one ULP only when the sum sits
+# within that of a rounding boundary (0-1 elements of 264K-528K per call measured on random data). One-reader layout
+# (the TP1 GDN in-projection keeps its 65-tile banks).
+TP_DECODE_PIPELINE_PROGRAMS: dict[tuple[int, int, int], TPDecodeProgram] = {
+    # TP2
+    (2560, 8256, 8): TPDecodeProgram(3, 4, pipeline=True),  # GDN in: 137.5 -> 50.9 us
+    (3072, 2560, 16): TPDecodeProgram(2, 4, pipeline=True),  # GDN out, QSA out: 50.2 -> 23.6 us
+    (2560, 6144, 8): TPDecodeProgram(3, 4, pipeline=True),  # QSA q-gate: 163.9 -> 37.7 us
+    # TP1
+    (2560, 16512, 8): TPDecodeProgram(3, 4, pipeline=True),  # GDN in: 457.5 -> 97.4 us
+    (6144, 2560, 16): TPDecodeProgram(2, 4, pipeline=True),  # GDN out, QSA out: 98.1 -> 43.7 us
+    (2560, 12288, 8): TPDecodeProgram(3, 4, pipeline=True),  # QSA q-gate: 543.9 -> 72.7 us
+}
+# ``QWEN38_DECODE_TP_PROGRAMS``: ``on`` (default) TP_DECODE_PROGRAMS; ``off`` the rules above instead of the table
+# (A/B runs; the table's wider layouts are other cache files, so both coexist); ``pipeline`` TP_DECODE_PROGRAMS with
+# TP_DECODE_PIPELINE_PROGRAMS over it (numerics A/B against the CPU oracle).
 TP_DECODE_PROGRAMS_ENV = "QWEN38_DECODE_TP_PROGRAMS"
+TP_DECODE_PROGRAM_MODES = ("on", "off", "pipeline")
+
+
+def tp_decode_programs_mode(environ: Mapping[str, str] | None = None) -> str:
+    raw = (os.environ if environ is None else environ).get(TP_DECODE_PROGRAMS_ENV, "on").strip().lower()
+    if raw not in TP_DECODE_PROGRAM_MODES:
+        raise ValueError(f"{TP_DECODE_PROGRAMS_ENV} must be one of {TP_DECODE_PROGRAM_MODES}, got {raw!r}")
+    return raw
 
 
 def tp_decode_programs_enabled(environ: Mapping[str, str] | None = None) -> bool:
-    raw = (os.environ if environ is None else environ).get(TP_DECODE_PROGRAMS_ENV, "on").strip().lower()
-    if raw not in ("on", "off"):
-        raise ValueError(f"{TP_DECODE_PROGRAMS_ENV} must be on or off, got {raw!r}")
-    return raw == "on"
+    return tp_decode_programs_mode(environ) != "off"
 
 
-TP_DECODE_PROGRAMS_ENABLED = tp_decode_programs_enabled()
+TP_DECODE_PROGRAMS_MODE = tp_decode_programs_mode()
+TP_DECODE_PROGRAMS_ENABLED = TP_DECODE_PROGRAMS_MODE != "off"
+
+
+def active_tp_decode_programs() -> dict[tuple[int, int, int], TPDecodeProgram]:
+    """The TP1 / TP2 program table this process runs (empty at TP4 and with ``QWEN38_DECODE_TP_PROGRAMS=off``)."""
+
+    if TP_SIZE == 4 or not TP_DECODE_PROGRAMS_ENABLED:
+        return {}
+    if TP_DECODE_PROGRAMS_MODE == "pipeline":
+        return {**TP_DECODE_PROGRAMS, **TP_DECODE_PIPELINE_PROGRAMS}
+    return TP_DECODE_PROGRAMS
 
 
 def _one_reader_bank_tiles(n: int, banks: int) -> int:
@@ -116,8 +165,11 @@ def _one_reader_bank_tiles(n: int, banks: int) -> int:
 
 def tp_multi_reader_mesh(mesh_device) -> bool:
     """Whether ``mesh_device`` runs several cores per DRAM bank: eight banks and one bank -> worker geometry on every
-    device (``qualify_decode_dram_workers``, the TP4 builder's two-reader check)."""
+    device (``qualify_decode_dram_workers``, the TP4 builder's two-reader check). A mesh object without the per-device
+    worker query (the no-device suites' fakes, which model the bank count only) counts as one geometry."""
 
+    if not hasattr(mesh_device, "get_optimal_dram_bank_to_logical_worker_assignment"):
+        return _dram_bank_count(mesh_device) == 8
     return qualify_decode_dram_workers(mesh_device, DEFAULT_WORKERS_PER_DRAM_BANK)[0] != 1
 
 
@@ -125,9 +177,7 @@ def tp_decode_program(mesh_device, k: int, n: int, num_cores: int) -> TPDecodePr
     """The ``TP_DECODE_PROGRAMS`` program a ``K x N`` decode linear on ``num_cores`` storage cores runs at this TP
     width on ``mesh_device``, or ``None`` (TP4, a shape not in the table, or a mesh that runs one reader per bank)."""
 
-    if TP_SIZE == 4 or not TP_DECODE_PROGRAMS_ENABLED:
-        return None
-    program = TP_DECODE_PROGRAMS.get((k, n, num_cores))
+    program = active_tp_decode_programs().get((k, n, num_cores))
     if program is None or (program.readers > 1 and not tp_multi_reader_mesh(mesh_device)):
         return None
     return program
@@ -137,9 +187,7 @@ def _tp_layout_readers(mesh_device, k: int, n: int) -> int | None:
     """The bank-layout reader count of ``K x N`` at this TP width from ``TP_DECODE_PROGRAMS`` (every storage-core
     variant of one (K, N) shares one layout), or ``None``."""
 
-    if TP_SIZE == 4 or not TP_DECODE_PROGRAMS_ENABLED:
-        return None
-    programs = [program for (pk, pn, _), program in TP_DECODE_PROGRAMS.items() if (pk, pn) == (k, n)]
+    programs = [program for (pk, pn, _), program in active_tp_decode_programs().items() if (pk, pn) == (k, n)]
     if not programs:
         return None
     layouts = {program.layout_readers for program in programs}

@@ -12,7 +12,8 @@
 #   --profile qb2           p300-based box (QuietBox 2, or a 4x p300 host with --instance 0|1) -- UNTESTED, see README
 #   --profile p150-x2-tp2   two p150 joined by one 400G cable: TP2 on the 1x2 line (FABRIC_1D, the shipped two-channel
 #                           descriptor); text prefill and single-stream decode only (no --mtp, --lanes or images)
-#   --profile p150-x2-tp1   one p150 (KMD node 0, or --devices N): TP1 on the 1x1 mesh, no fabric; same scope as tp2
+#   --profile p150-x2-tp1   one p150 (UMD's first card: KMD node 1 on the q38fn box): TP1 on the 1x1 mesh, no fabric;
+#                           same scope as tp2
 #                           (both export QWEN38_TP; QWEN38_TTNN_CHECKOUT names the checkout whose build provides ttnn
 #                           when it is not this one, e.g. a jj workspace of the model sharing one tt-metal build)
 #   --devices A,B,C,D       run p150-line on these four KMD device nodes (four chips of a larger host); a container
@@ -115,8 +116,7 @@ done
 [[ -d "$checkpoint" ]] || die "--checkpoint $checkpoint is not a directory"
 [[ "$allocated_context" =~ ^(32768|65536|131072|262144)$ ]] || die "--allocated-context must be 32768, 65536, 131072 or 262144"
 [[ "$instance" =~ ^[01]$ ]] || die "--instance must be 0 or 1"
-[[ -z "$devices" || "$devices" =~ ^[0-9]+(,[0-9]+){3}$ || ( "$profile" == p150-x2-tp1 && "$devices" =~ ^[0-9]+$ ) ]] \
-    || die "--devices must be four device nodes, e.g. 4,5,6,7 (one node for p150-x2-tp1)"
+[[ -z "$devices" || "$devices" =~ ^[0-9]+,[0-9]+,[0-9]+,[0-9]+$ ]] || die "--devices must be four device nodes, e.g. 4,5,6,7"
 [[ -z "$bf4_stage_limit" || "$bf4_stage_limit" =~ ^[1-9][0-9]*$ ]] || die "--bf4-stage-limit must be a positive integer"
 [[ "$stall_seconds" =~ ^[0-9]+$ ]] || die "--stall-seconds must be a whole number of seconds (0 disables the watchdog)"
 [[ -z "$lanes" || "$lanes" =~ ^[1-9][0-9]*$ ]] || die "--lanes must be a positive integer"
@@ -161,10 +161,10 @@ case "$profile" in
         hardware_profile=p150-x2-tp2 visible_devices=0,1 tp=2
         descriptor="$HERE/p150_x2_400g_1x2_line_mesh_graph_descriptor.textproto" ;;
     p150-x2-tp1)
-        [[ "$instance" == 0 ]] || die "--instance does not apply to --profile p150-x2-tp1"
-        # one card shown to the process (UMD index over the nodes present), no descriptor: the 1x2 one cannot embed
-        # into one chip, and an inherited one is unset below
-        hardware_profile=p150-x2-tp1 visible_devices=${devices:-0} tp=1 descriptor= ;;
+        [[ "$instance" == 0 && -z "$devices" ]] || die "--instance and --devices do not apply to --profile p150-x2-tp1"
+        # one card shown to the process (UMD's index 0), no descriptor: the 1x2 one cannot embed into one chip, and an
+        # inherited one is unset below
+        hardware_profile=p150-x2-tp1 visible_devices=0 tp=1 descriptor= ;;
     *) die "--profile must be tt-quietbox, p150-line, qb2, p150-x2-tp2 or p150-x2-tp1" ;;
 esac
 tp=${tp:-4}

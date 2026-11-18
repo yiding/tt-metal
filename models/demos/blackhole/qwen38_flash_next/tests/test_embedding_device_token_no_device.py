@@ -14,6 +14,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn import embedding as embedding
 from models.demos.blackhole.qwen38_flash_next.ttnn import model as model_module
 from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import CHUNK_ROWS
 from models.demos.blackhole.qwen38_flash_next.ttnn.embedding import (
+    LOCAL_HIDDEN_SIZE,
     LOCAL_VOCAB_SIZE,
     TILE_SIZE,
     TP_SIZE,
@@ -50,7 +51,9 @@ def _device_localized_indices(token: int) -> list[int]:
 
 @pytest.mark.parametrize(
     "token",
-    [0, 1, 17, LOCAL_VOCAB_SIZE - 1, LOCAL_VOCAB_SIZE, 62097, 124177, 186257, VOCAB_SIZE - 1],
+    sorted(
+        {0, 1, 17, LOCAL_VOCAB_SIZE - 1, min(LOCAL_VOCAB_SIZE, VOCAB_SIZE - 1), 62097, 124177, 186257, VOCAB_SIZE - 1}
+    ),
 )
 def test_device_localization_matches_the_host_localizer(token: int) -> None:
     host = _localize_token_ids_on_host(torch.tensor([[token]], dtype=torch.int64))
@@ -75,7 +78,7 @@ def test_sum_select_reproduces_the_owner_embedding_row_bitwise() -> None:
         torch.cat([torch.zeros(1, hidden, dtype=torch.bfloat16), shard, torch.zeros(1, hidden, dtype=torch.bfloat16)])
         for shard in real_shards
     ]
-    for token in (0, 5, LOCAL_VOCAB_SIZE - 1, LOCAL_VOCAB_SIZE, 2 * LOCAL_VOCAB_SIZE + 9, VOCAB_SIZE - 1):
+    for token in (0, 5, LOCAL_VOCAB_SIZE - 1, (TP_SIZE - 1) * LOCAL_VOCAB_SIZE + 9, VOCAB_SIZE - 1):
         indices = _device_localized_indices(token)
         partials = torch.stack([sentinel_shards[shard][indices[shard]] for shard in range(TP_SIZE)])
         # BF16 add of one real row and three exact zeros is bitwise the owner row.
@@ -352,8 +355,10 @@ def _embed_on_fake_ttnn(monkeypatch, method: str, partial_shape, **token_row_con
     ``partial_shape`` partial; returns the calls (the owner select's last) and the local-partial marks."""
 
     calls, deallocated, marked = [], [], []
-    hidden_shape = partial_shape[:3] + (640,)
-    hidden = _FakeTensor("hidden", hidden_shape, padded_shape=(1, 1, 32, 640), dtype="bfloat16", layout="tile")
+    hidden_shape = partial_shape[:3] + (LOCAL_HIDDEN_SIZE,)
+    hidden = _FakeTensor(
+        "hidden", hidden_shape, padded_shape=(1, 1, 32, LOCAL_HIDDEN_SIZE), dtype="bfloat16", layout="tile"
+    )
 
     def owner_select(local_partial, **kwargs):
         calls.append(("owner-select", (local_partial,), kwargs))
@@ -406,7 +411,7 @@ def test_embed_device_token_names_the_actual_metadata_when_the_partial_differs(m
 def test_host_token_rows_localize_per_lane_like_the_host_localizer() -> None:
     torch.manual_seed(3)
     ids = torch.randint(0, VOCAB_SIZE, (CHUNK_ROWS,)).tolist()
-    ids[:4] = [0, LOCAL_VOCAB_SIZE - 1, LOCAL_VOCAB_SIZE, VOCAB_SIZE - 1]
+    ids[:4] = [0, LOCAL_VOCAB_SIZE - 1, min(LOCAL_VOCAB_SIZE, VOCAB_SIZE - 2), VOCAB_SIZE - 1]  # TP1: one shard
     row = Qwen38TTNNTokenEmbedding.host_token_rows(ids)
     assert row.shape == embedding_module.TOKEN_ROW_SHAPE and row.dtype == torch.float32
     assert row.reshape(-1).to(torch.int64).tolist() == ids  # every id < 2**24 is exact in fp32
@@ -475,7 +480,8 @@ def test_model_embeds_residual_rows_from_the_device_token_rows() -> None:
     assert "residual_rows_shape(rows)" in embed and "block_rows_shape(rows)" in embed
     from models.demos.blackhole.qwen38_flash_next.ttnn.layer import BLOCK_ROWS_LOCAL_SHAPE, RESIDUAL_ROWS_LOCAL_SHAPE
 
-    assert RESIDUAL_ROWS_LOCAL_SHAPE == (1, 4, 32, 640) and BLOCK_ROWS_LOCAL_SHAPE == (1, 1, 32, 640)
+    assert RESIDUAL_ROWS_LOCAL_SHAPE == (1, 4, 32, LOCAL_HIDDEN_SIZE)
+    assert BLOCK_ROWS_LOCAL_SHAPE == (1, 1, 32, LOCAL_HIDDEN_SIZE)
     # The 1-row builder keeps the single-row embed.
     one_row = inspect.getsource(model_module.Qwen38TTNNTextModel._embed_residual_from_device_token)
     assert "embed_device_token(token_row)" in one_row and "rows" not in one_row.replace("_owners", "")

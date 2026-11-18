@@ -173,6 +173,8 @@ def _quietbox_2_instance(instance: int) -> ResidentHardwareProfile:
 # the hybrid TP2 1x2 line on FABRIC_1D through the shipped two-channel 1x2 descriptor (auto-discovery wants the full
 # 800G link), and TP1 on one card with the fabric off. The TP1 profile shows the process only its own card
 # (``TT_VISIBLE_DEVICES``, no descriptor: the 1x2 descriptor cannot embed into one chip); the other card stays free.
+# UMD orders the cards by PCI address, not by KMD node: there ``TT_VISIBLE_DEVICES=0`` is KMD node 1 (BDF c1:00.0),
+# ttnn chip 0 of the two-card mesh, which the TP1 profile therefore pins (measured 2026-11-18).
 P150_X2_TP2 = ResidentHardwareProfile(
     host="p150-x2",
     partition="tp2",
@@ -189,7 +191,7 @@ P150_X2_TP1 = ResidentHardwareProfile(
     host="p150-x2",
     partition="tp1",
     visible_devices="0",
-    device_nodes=(0,),
+    device_nodes=(1,),
     numa_node=None,
     ethernet_graph="single",
     route=None,

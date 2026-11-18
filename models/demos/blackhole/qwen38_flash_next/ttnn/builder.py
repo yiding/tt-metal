@@ -465,9 +465,7 @@ class Qwen38LiveBuildIdentity:
                 for device_id in self.physical_ids
             )
         ):
-            raise ValueError(
-                f"live builder identity requires {TP_SIZE} distinct physical IDs, got {self.physical_ids}"
-            )
+            raise ValueError(f"live builder identity requires {TP_SIZE} distinct physical IDs, got {self.physical_ids}")
         if self.ring_size not in (7, 8):
             raise ValueError(f"live Blackhole DRAM ring must contain seven or eight workers, got {self.ring_size}")
         if any(isinstance(bank, bool) or not isinstance(bank, int) for bank in self.dram_bank_ring_order) or sorted(

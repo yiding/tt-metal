@@ -109,7 +109,12 @@ def test_candidate_sampler_and_distribution_equal_the_full_vocabulary_ones(expec
         assert candidate.logprob >= reference.logprob
         assert [token for token, _ in candidate.top_logprobs] == [token for token, _ in reference.top_logprobs]
         assert all(abs(a - b - offset) < 1e-5 for (_, a), (_, b) in zip(candidate.top_logprobs, reference.top_logprobs))
-    assert exact >= 10  # the guard fires on rare near-ties only
+    if TP_SIZE == 1 and parameters.top_k == K:
+        # One shard's k candidates in all: a top-k at the row width always reaches the shard's k-th value, so the
+        # guard sends every such step to the full vocabulary (the TP1 cost of the 32-wide row).
+        assert exact == 0
+    else:
+        assert exact >= 10  # the guard fires on rare near-ties only
 
 
 def test_request_generator_stream_over_many_steps_matches_the_full_sampler() -> None:
@@ -331,10 +336,10 @@ def test_same_seed_same_stream_different_seed_differs_and_temperature_zero_is_gr
 
 
 def test_row_layout_and_parser_round_trip_with_exact_ids_and_values() -> None:
-    assert SAMPLING_CANDIDATE_ROW_SHAPE == (1, 1, 1, 2 * TP_SIZE * K) == (1, 1, 1, 256)
+    assert SAMPLING_CANDIDATE_ROW_SHAPE == (1, 1, 1, 2 * TP_SIZE * K) == (1, 1, 1, 64 * TP_SIZE)  # 256 at TP4
     assert K % TILE_SIZE == 0  # the per-shard [values | ids] pack is a tile-aligned concat
     assert greedy_tail.CANDIDATES == K, f"the fused candidate row packs {greedy_tail.CANDIDATES} per shard, not {K}"
-    assert 4 * SAMPLING_CANDIDATE_ROW_SHAPE[-1] == 1024  # the FP32 ROW_MAJOR readback in bytes
+    assert 4 * SAMPLING_CANDIDATE_ROW_SHAPE[-1] == 256 * TP_SIZE  # the FP32 ROW_MAJOR readback in bytes (1 KiB at TP4)
     bf16 = sampling_logits(6)
     emulated = Qwen38CandidateRow.emulate(bf16)
     host_row = emulated.to_host_row()
@@ -375,16 +380,23 @@ def test_agreement_accepts_id_sets_that_differ_only_at_the_kth_value() -> None:
     assert report["values_bitwise"][0] and not report["ids_equal"][0] and report["ids_equal_up_to_boundary_ties"][0]
     assert report["ids_exchanged"][0] == 1 and report["boundary_ties"][0] == K
     assert report["ids_equal"][1:] == [True] * (TP_SIZE - 1)
-    # An exchange away from the k-th value is a real disagreement.
+    if TP_SIZE == 1:
+        return  # one shard, the tie row above: the disagreements below need a second shard
+    # An exchange away from the k-th value is a real disagreement (on the last shard).
+    last = TP_SIZE - 1
     wrong = Qwen38CandidateRow(truth.values.clone(), truth.ids.clone())
-    wrong.ids[1, 0] = truth.ids[1, 0] + 1 if truth.ids[1, 0] + 1 not in truth.ids[1].tolist() else truth.ids[1, 0] - 1
+    wrong.ids[last, 0] = (
+        truth.ids[last, 0] + 1 if truth.ids[last, 0] + 1 not in truth.ids[last].tolist() else truth.ids[last, 0] - 1
+    )
     report = wrong.agreement(truth)
-    assert report["values_bitwise"][1] and not report["ids_equal"][1] and not report["ids_equal_up_to_boundary_ties"][1]
+    assert report["values_bitwise"][last] and not report["ids_equal"][last]
+    assert not report["ids_equal_up_to_boundary_ties"][last]
     # Different values are never accepted, whatever the ids.
     off = Qwen38CandidateRow(truth.values.clone(), truth.ids.clone())
-    off.values[2, 3] += 0.5
+    off.values[last, 3] += 0.5
     assert (
-        not off.agreement(truth)["values_bitwise"][2] and not off.agreement(truth)["ids_equal_up_to_boundary_ties"][2]
+        not off.agreement(truth)["values_bitwise"][last]
+        and not off.agreement(truth)["ids_equal_up_to_boundary_ties"][last]
     )
 
 
@@ -396,7 +408,8 @@ def test_from_host_row_rejects_inconsistent_rows(expect_error) -> None:
     flat = good.reshape(-1)
     for lane, value, message in (
         (K, float(flat[K]) + 0.5, "not integers"),  # shard 0's first id, a non-integer
-        (2 * K + K, 5.0, "leave their shards"),  # shard 1's first id inside shard 0
+        # shard 1's first id inside shard 0 (TP1: shard 0's first id past the vocabulary)
+        (2 * K + K, 5.0, "leave their shards") if TP_SIZE > 1 else (K, float(VOCAB_SIZE), "leave their shards"),
         (K + 1, float(flat[K]), "repeat"),  # shard 0 names one id twice
         (1, float(flat[0]) + 1.0, "not descending"),  # shard 0's values out of order
         (3, float("inf"), "NaN or infinity"),
@@ -439,5 +452,5 @@ def test_sampling_candidates_rejects_foreign_vocabulary_ownership(expect_error) 
         vocab_ranges=tuple((s, s + LOCAL_VOCAB_SIZE) for s in range(0, VOCAB_SIZE, LOCAL_VOCAB_SIZE))
     )
     foreign = Qwen38ShardedLogits(tensor=None, vocab_ranges=((0, 1),), global_shape=(1, 1, 1, VOCAB_SIZE))
-    with expect_error(ValueError, "differs from the exact TP4 contract"):
+    with expect_error(ValueError, f"differs from the exact TP{TP_SIZE} contract"):
         shell.sampling_candidates(foreign, None)

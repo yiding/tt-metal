@@ -161,7 +161,10 @@ def _links(pairs):
 
 def test_one_and_two_chip_routes_of_the_p150_x2_box() -> None:
     # As read on this box: logical chip 0 is KMD node 1, two 200G channels between the pair.
-    descriptor = {"chips_with_mmio": [{0: 1}, {1: 0}], "ethernet_connections": _links([((0, 4), (1, 4)), ((0, 6), (1, 6))])}
+    descriptor = {
+        "chips_with_mmio": [{0: 1}, {1: 0}],
+        "ethernet_connections": _links([((0, 4), (1, 4)), ((0, 6), (1, 6))]),
+    }
     chips = parse_chips_with_mmio(descriptor, expected_device_nodes={0, 1}, count=2)
     route = derive_canonical_line_route(descriptor, chips)
     assert route == (0, 1) and route_device_nodes(route, chips) == (1, 0)
@@ -175,9 +178,9 @@ def test_one_and_two_chip_routes_of_the_p150_x2_box() -> None:
     assert two_profile.tp_size == 2 and two_profile.system_mesh_local_shape == (1, 2)
     assert hardware_profiles.mesh_graph_descriptor_path(two_profile).is_file()
     assert one_profile.tp_size == 1 and one_profile.mesh_graph_descriptor is None
+    # UMD's first card (TT_VISIBLE_DEVICES=0) is KMD node 1 on that box
     assert one_profile.ethernet_graph == "single" and one_profile.visible_devices == "0"
-    moved = one_profile.with_device_nodes((1,), present=(0, 1))
-    assert moved.device_nodes == (1,) and moved.visible_devices == "1"
+    assert one_profile.device_nodes == (1,)
 
 
 # --------------------------------------------------------------------------- the composed chains on the fake
@@ -296,7 +299,9 @@ def test_final_mixer_chain_matches_the_oracle_at_this_width(chain_fake) -> None:
     module.collective_topology, module.compute_config, module.weight_compute_config = "linear", "c", "c"
     module.down_act_memory_config = module.up_act_memory_config = chain_fake.DRAM_MEMORY_CONFIG
     module.down_program_config, module.up_program_config = "down", "up"
-    module.norm_scale_flat = chain_fake.experimental.view(weights.norm_scale, (1, 1, 1, final_mixer_module.FLAT_LOCAL_WIDTH))
+    module.norm_scale_flat = chain_fake.experimental.view(
+        weights.norm_scale, (1, 1, 1, final_mixer_module.FLAT_LOCAL_WIDTH)
+    )
     reference = Qwen38FinalMixer(source)
 
     residual = _bf16(1, 1, width)

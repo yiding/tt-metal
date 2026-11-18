@@ -40,7 +40,13 @@ from models.demos.blackhole.qwen38_flash_next.tt.model import EMBEDDING_NAME, LM
 from models.demos.blackhole.qwen38_flash_next.tt.model import Qwen38FinalMixerWeights as Qwen38FinalMixerSource
 from models.demos.blackhole.qwen38_flash_next.tt.ple import Qwen38HostPLEEmbedding, Qwen38PLE, Qwen38PLEWeights
 from models.demos.blackhole.qwen38_flash_next.ttnn.builder import Qwen38TTNNBuilder, _Qwen38LazyTTCCL
-from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import MESH_SHAPE, TP_SIZE, Qwen38TPUnsupported
+from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import (
+    LONG_CHUNK_ROWS,
+    MESH_SHAPE,
+    TP_SIZE,
+    Qwen38TPUnsupported,
+    replicate_tensor_2d_mesh_mapper,
+)
 from models.demos.blackhole.qwen38_flash_next.ttnn.decode_matmul import (
     DEFAULT_WORKERS_PER_DRAM_BANK,
     default_dense_weight_plan,
@@ -136,19 +142,22 @@ def test_gr_tp_base(tp_harness, block):
         ttnn.deallocate(tensor)
     assert min(input_score, injection_score, output_score) >= GR_PCC
 
-    # The rows path (a prefill chunk's 32 rows), row for row against the oracle.
-    residual_rows = torch.randn((1, ROWS, RESIDUAL_WIDTH), generator=generator).to(torch.bfloat16)
-    device_rows = harness.upload_sharded(
-        residual_rows.reshape(ROWS, RESIDUAL_BRANCHES, HIDDEN_SIZE).permute(1, 0, 2).reshape(1, 4, ROWS, HIDDEN_SIZE)
-    )
-    block_rows, rows_state = module.read_rows(device_rows)
-    got_rows = harness.download_sharded(block_rows).reshape(1, ROWS, HIDDEN_SIZE)
-    expected_rows, _ = reference.read(residual_rows)
-    rows_score = pcc(got_rows, expected_rows)
-    logger.info(f"TP{TP_SIZE} GR {block}: rows read PCC {rows_score:.6f}")
-    for tensor in (device_rows, block_rows, rows_state.injection):
-        ttnn.deallocate(tensor)
-    assert rows_score >= GR_PCC
+    # The rows paths (a prefill chunk's 32 and 128 rows), row for row against the oracle.
+    for rows in (ROWS, LONG_CHUNK_ROWS):
+        residual_rows = torch.randn((1, rows, RESIDUAL_WIDTH), generator=generator).to(torch.bfloat16)
+        device_rows = harness.upload_sharded(
+            residual_rows.reshape(rows, RESIDUAL_BRANCHES, HIDDEN_SIZE)
+            .permute(1, 0, 2)
+            .reshape(1, 4, rows, HIDDEN_SIZE)
+        )
+        block_rows, rows_state = module.read_rows(device_rows)
+        got_rows = harness.download_sharded(block_rows).reshape(1, rows, HIDDEN_SIZE)
+        expected_rows, _ = reference.read(residual_rows)
+        rows_score = pcc(got_rows, expected_rows)
+        logger.info(f"TP{TP_SIZE} GR {block}: {rows}-row read PCC {rows_score:.6f}")
+        for tensor in (device_rows, block_rows, rows_state.injection):
+            ttnn.deallocate(tensor)
+        assert rows_score >= GR_PCC
 
 
 @run_for_blackhole()
@@ -285,7 +294,26 @@ def test_model_io_tp_base(tp_harness, tmp_path):
     assert torch.equal(got.to(torch.bfloat16), expected_rows), "multi-token host embedding"
     ttnn.deallocate(hidden)
     ttnn.deallocate(validated.tensor)
-    logger.info(f"TP{TP_SIZE} embedding: {len(EMBEDDING_TOKENS)} tokens bitwise on all three paths")
+    # The prefill chunk's token rows (32 and 128 lanes; the trace-capturable device path), bitwise per row.
+    for rows in (ROWS, LONG_CHUNK_ROWS):
+        tokens = [EMBEDDING_TOKENS[index % len(EMBEDDING_TOKENS)] for index in range(rows)]
+        token_rows = model_io.embedding.upload_token_rows(rows)
+        ttnn.copy_host_to_device_tensor(
+            ttnn.from_torch(
+                model_io.embedding.host_token_rows(tokens),
+                dtype=ttnn.float32,
+                layout=ttnn.TILE_LAYOUT,
+                mesh_mapper=replicate_tensor_2d_mesh_mapper(mesh),
+            ),
+            token_rows,
+        )
+        hidden = model_io.embedding.embed_device_token_rows(token_rows)
+        got = harness.download_sharded(hidden).reshape(rows, HIDDEN_SIZE)
+        expected = table.tensor_rows(EMBEDDING_NAME, torch.tensor([tokens], dtype=torch.long))[0]
+        assert torch.equal(got.to(torch.bfloat16), expected), f"{rows}-row device token embedding"
+        ttnn.deallocate(hidden)
+        ttnn.deallocate(token_rows)
+    logger.info(f"TP{TP_SIZE} embedding: {len(EMBEDDING_TOKENS)} tokens bitwise on all paths (1, 32, 128 rows)")
 
     # LM head: logits PCC against the BF16 checkpoint head; greedy and sampling candidates against the device logits.
     generator = torch.Generator().manual_seed(7400 + TP_SIZE)

@@ -132,9 +132,7 @@ class TPCollectives:
 
         if not TP_COLLECTIVES:
             return self.identity(tensor, memory_config, consume)
-        result = self.ttnn.reduce_scatter(
-            tensor, dim=dim, cluster_axis=TP_AXIS, memory_config=memory_config, **kwargs
-        )
+        result = self.ttnn.reduce_scatter(tensor, dim=dim, cluster_axis=TP_AXIS, memory_config=memory_config, **kwargs)
         return self._done(result, tensor, consume)
 
     def mesh_partition(self, tensor, *, dim: int, memory_config=None, consume: bool = False):

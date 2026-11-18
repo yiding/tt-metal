@@ -220,3 +220,51 @@ def test_the_launcher_changes_directory_before_the_interpreter_runs() -> None:
     assert launcher.index('[[ -d "$checkpoint" ]]') < change < launcher.index("import ttnn._ttnn")
     assert change < launcher.index('exec "$python" "$SERVER"')
     assert "Start it from any directory, the model directory included" in launcher
+
+
+@pytest.mark.parametrize(
+    ("profile", "tp", "visible", "descriptor"),
+    (
+        ("p150-x2-tp2", "2", "0,1", "p150_x2_400g_1x2_line_mesh_graph_descriptor.textproto"),
+        ("p150-x2-tp1", "1", "0", ""),
+    ),
+)
+def test_the_p150_x2_profiles_export_their_width_and_descriptor(tmp_path, profile, tp, visible, descriptor) -> None:
+    """The hybrid profiles: QWEN38_TP is the profile's chip count, TP2 exports the shipped 1x2 descriptor and TP1
+    unsets an inherited one (the two-card descriptor cannot embed into one chip). A ttnn built in another checkout is
+    admitted through QWEN38_TTNN_CHECKOUT (a model workspace sharing one tt-metal build)."""
+
+    tree = tmp_path / "tree"
+    launcher = tree / LAUNCHER.relative_to(REPO_ROOT)
+    launcher.parent.mkdir(parents=True)
+    launcher.write_text(LAUNCHER.read_text(encoding="utf-8"))
+    build = tmp_path / "build"
+    (build / "ttnn" / "ttnn").mkdir(parents=True)
+    (build / "ttnn" / "ttnn" / "__init__.py").touch()
+    stub = tmp_path / "python"
+    stub.write_text(
+        STUB_PYTHON.replace(str(REPO_ROOT), str(build))
+        + 'printf "tp=%s\\nvisible=%s\\ndescriptor=%s\\n" "$QWEN38_TP" "$TT_VISIBLE_DEVICES" "${TT_MESH_GRAPH_DESC_PATH-}"\n'
+    )
+    stub.chmod(0o755)
+    (tmp_path / "checkpoint").mkdir()
+    env = {
+        **os.environ,
+        "TT_METAL_HOME": str(build),
+        "QWEN38_TTNN_CHECKOUT": str(build),
+        "QWEN38_TT_METAL_SHA": "0123456789abcdef0123456789abcdef01234567",
+        "TT_MESH_GRAPH_DESC_PATH": "/inherited/two-card.textproto",
+    }
+    command = ["bash", str(launcher), "--profile", profile, "--checkpoint", str(tmp_path / "checkpoint")]
+    command += ["--cache-root", str(tmp_path / "cache"), "--python", str(stub), "--validate-only"]
+    run = subprocess.run(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=120)
+    assert run.returncode == 0, run.stderr
+    lines = run.stdout.splitlines()
+    assert f"tp={tp}" in lines and f"visible={visible}" in lines, lines
+    expected = "" if not descriptor else str(launcher.parent / descriptor)
+    assert f"descriptor={expected}" in lines, lines
+    assert f"TP{tp}" in run.stderr
+    refused = subprocess.run(
+        command + ["--devices", "0,1,2,3"], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+    )
+    assert refused.returncode == 2 and "do not apply" in refused.stderr, refused.stderr

@@ -19,7 +19,7 @@ from .. import program as fp
 from ..registry import BITWISE, FusedKernel, register
 
 NAME = "gr_read"
-TP_SIZE = 4
+TP_SIZE = 4  # the TP4 layout this kernel is written for; refused at TP1 / TP2 (registry.TP_ADMITTED)
 TP_AXIS = 1
 BRANCHES = 4
 LOCAL_HIDDEN = 640

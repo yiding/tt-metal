@@ -817,10 +817,12 @@ def _ttnn(**ops) -> SimpleNamespace:
         all_gather=_all_gather,
         all_reduce=_all_reduce(torch.float32),
         # one device: ttnn's mesh_partition returns its input (the same buffer), as on the 1x1 mesh
-        mesh_partition=lambda t, *, dim, cluster_axis, memory_config=None: t
-        if TP == 1
-        else FakeTensor(
-            [torch.chunk(x, TP, dim=dim)[i].clone() for i, x in enumerate(t.torch_shards())], t.dtype, t.layout, dim
+        mesh_partition=lambda t, *, dim, cluster_axis, memory_config=None: (
+            t
+            if TP == 1
+            else FakeTensor(
+                [torch.chunk(x, TP, dim=dim)[i].clone() for i, x in enumerate(t.torch_shards())], t.dtype, t.layout, dim
+            )
         ),
         experimental=SimpleNamespace(
             view=view_tile_pages,

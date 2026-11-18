@@ -174,9 +174,7 @@ def enabled_names(environ: Mapping[str, str] = os.environ, *, tp: int | None = N
             f"{ENV} requests fused kernels {refused}, which are not admitted at TP{tp} (TP_ADMITTED); "
             "their composed chains serve there"
         )
-    return frozenset(
-        name for name in (default_names() | requested) - off if tp in tp_admitted(name)
-    )
+    return frozenset(name for name in (default_names() | requested) - off if tp in tp_admitted(name))
 
 
 def enabled(name: str, environ: Mapping[str, str] = os.environ) -> bool:

@@ -54,6 +54,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn import fused as fused_module
 from models.demos.blackhole.qwen38_flash_next.ttnn import gdn as gdn_module
 from models.demos.blackhole.qwen38_flash_next.ttnn import hybrid as hybrid_module
 from models.demos.blackhole.qwen38_flash_next.ttnn import mtp_v2
+from models.demos.blackhole.qwen38_flash_next.ttnn import segments as segments_module
 from models.demos.blackhole.qwen38_flash_next.ttnn.bf4 import (
     BF4_TILE_BYTES,
     BLACKHOLE_RING_SIZES,
@@ -2043,8 +2044,22 @@ class Qwen38TracedChain:
     # a Qwen38PrefillResult (the streamed layer-major prefill plugs in here); None runs the eager chunk driver.
     prefill_runner: Callable[..., Qwen38PrefillResult] | None = None
     streamed_warm: dict | None = None  # the streamed prefill's warm pass at open (rows, seconds, forms)
+    # The hybrid chain's segmented decode traces (ttnn/segments.py): one segmented capture per GDN ring residue (HEAD |
+    # pause | TAIL, cut at every offloaded layer's host-routed MoE), replayed by ``segment_replayer`` which services the
+    # cuts (readback read, CPU routed sum, write). Empty: the eager hybrid decode (QWEN38_HYBRID_DECODE=eager).
+    segment_captures: list = field(default_factory=list)
+    segment_replayer: Any = None
+    segment_capture_ms: float = 0.0
+    decode_trace_dram_bytes_per_bank: int | None = None
+    _segment_cursor: int | None = field(default=None, repr=False)
     _eager_head: Any = field(default=None, repr=False)
     closed: bool = field(default=False, repr=False)
+
+    @property
+    def segmented(self) -> bool:
+        """Decode replays the segmented traces (the hybrid chain's traced decode)."""
+
+        return bool(self.segment_captures)
 
     @property
     def mesh(self) -> Any:
@@ -2068,6 +2083,16 @@ class Qwen38TracedChain:
         self.mtp.step_written = True
 
     def execute_head(self, residue: int) -> None:
+        if self.segmented:
+            # the HEAD's segments up to the pause, servicing any offloaded layer among them; non-blocking past the last
+            if self._segment_cursor is not None:
+                raise Qwen38ChatChainError("segmented HEAD run twice without its TAIL")
+            capture = self.segment_captures[residue]
+            cursor = self.segment_replayer.run(capture.trace, 0)
+            if cursor != capture.head_cursor:
+                raise Qwen38ChatChainError(f"segmented HEAD stopped at segment {cursor}, expected {capture.head_cursor}")
+            self._segment_cursor = cursor
+            return
         if self.eager:
             if self._eager_head is not None:
                 raise Qwen38ChatChainError("eager HEAD run twice without its TAIL")
@@ -2078,6 +2103,15 @@ class Qwen38TracedChain:
         ttnn._ttnn_execute_trace(self.mesh, self.head_trace_ids[residue], cq_id=0, blocking=False)
 
     def execute_tail(self, residue: int) -> None:
+        if self.segmented:
+            cursor, self._segment_cursor = self._segment_cursor, None
+            if cursor is None:
+                raise Qwen38ChatChainError("segmented TAIL without its HEAD")
+            trace = self.segment_captures[residue].trace
+            end = self.segment_replayer.run(trace, cursor)
+            if end != trace.segments:
+                raise Qwen38ChatChainError(f"segmented TAIL stopped at segment {end} of {trace.segments}")
+            return
         if self.eager:
             self._eager_tail(residue)
             return
@@ -2144,10 +2178,11 @@ class Qwen38TracedChain:
         return self.state.position.read()
 
     def loop_guard(self):
-        """Replay-loop guard: only the loop's own host I/O stays callable, a synchronize fails. The eager chain's
-        bodies read and write the host mid-body (offloaded layers): no guard."""
+        """Replay-loop guard: only the loop's own host I/O stays callable, a synchronize fails (the segmented replays'
+        cuts read, image and write within it). The eager chain's bodies read and write the host mid-body (offloaded
+        layers): no guard."""
 
-        if self.eager:
+        if self.eager and not self.segmented:
             return nullcontext([])
         return resident_decode.forbid_trace_body_host_io_and_sync(
             phase="chat request device loop", allowed=resident_decode.REPLAY_LOOP_HOST_IO_CALLS
@@ -2382,6 +2417,7 @@ class Qwen38TracedChain:
         mtp_ple_early: bool = False,
         eager: bool | None = None,
         streamed_prefill_cq: int | None = None,
+        segmented_decode: bool | None = None,
     ) -> Qwen38TracedChain:
         """Build the target, allocate the states, run the warm pass under the miss guard and capture the traces.
 
@@ -2433,6 +2469,10 @@ class Qwen38TracedChain:
             raise ValueError("mtp_ple_early needs mtp: the early rows are the MTP pass loop's")
         if eager is None:
             eager = TP_SIZE != 4
+        if segmented_decode is None:
+            segmented_decode = eager and hybrid_module.decode_traced_from_env()
+        if segmented_decode and not eager:
+            raise ValueError("segmented decode traces serve the eager (hybrid) chain; TP4 captures its HEAD / TAIL")
         if eager and mtp is not None:
             raise ValueError("the eager (hybrid) chain serves no MTP drafting")
         if eager and slab_rows is not None and streamed_prefill_cq is None:
@@ -2445,10 +2485,12 @@ class Qwen38TracedChain:
             raise Qwen38ChatChainError(
                 f"the binary offers {runtime_surface['nonblocking_read']!r}, expected ttnn.from_device(blocking=False)"
             )
-        if not TRACE_ALLOC_TRACKING and not eager:
+        if not TRACE_ALLOC_TRACKING and (not eager or segmented_decode):
             raise Qwen38ChatChainError("TT_METAL_TRACE_ALLOC_TRACKING=1 is required for the trace chain")
         builder = construction.builder
         hybrid = isinstance(builder.expert_streamer, hybrid_module.Qwen38HybridExperts)
+        if segmented_decode and not hybrid:
+            raise ValueError("segmented decode traces need the hybrid expert owner (its host-routed layers cut them)")
         if hybrid:
             builder.defer_expert_placement = True  # placed below on the measured free DRAM, after the states
         mesh = builder.mesh_device
@@ -2649,7 +2691,7 @@ class Qwen38TracedChain:
             chain.long_chunk_state = long_chunk_state  # the eager driver runs it without a trace
             chain.slab_state = slab_state  # the streamed prefill's slab forms (no trace)
             chain.slab_states = tuple(slab_states) if len(slab_states) > 1 else None
-            if chain.sampling is not None:
+            if chain.sampling is not None and not segmented_decode:
                 chain.sampling.trace_logits = [None] * RESIDUE_CLASSES  # the eager TAIL's logits per residue
         if hybrid:
             # Every persistent state is allocated: the residency map takes what the allocator has left, less the
@@ -2659,7 +2701,9 @@ class Qwen38TracedChain:
             resident_owner.place_from_budget(
                 workspace_bytes_per_device=hybrid_module.workspace_bytes_from_env(
                     default=hybrid_module.SLAB_WORKSPACE_BYTES_PER_DEVICE if slab_forms else None
-                )
+                ),
+                # the segmented decode traces are captured after the placement: their DRAM is kept here
+                trace_bytes_per_device=hybrid_module.trace_reserve_bytes_per_device(traced=segmented_decode),
             )
             synchronize()
             chain.expert_residency = resident_owner.summary()
@@ -2948,88 +2992,6 @@ class Qwen38TracedChain:
                     )
         marker("after-chat-snapshot-warm-pass")
 
-        # Pre-capture reset, the tracker's acknowledgements of every host- or trace-written buffer, then the miss
-        # guard closes.
-        chain.reset_and_seed(SEED_TOKEN_ID)
-        if eager:
-            if streamed_prefill_cq is not None:
-                streamed_prefill = importlib.import_module(STREAMED_PREFILL_MODULE)
-                marker("before-chat-streamed-prefill-attach")
-                streamed_prefill.attach_streamed_prefill(chain, upload_cq=streamed_prefill_cq)
-                marker("after-chat-streamed-prefill-attach")
-                # One streamed prefill over every form (each slab size, a 128- and a 32-row pass, a padded tail) from
-                # position 0: the slab programs compile and every offloaded layer's pages are pinned here, not in the
-                # first request (a prompt below the runner's minimum rows takes the eager CPU path, warmed above).
-                rows = (sum(slab_forms) if slab_forms else 4 * LONG_CHUNK_ROWS) + LONG_CHUNK_ROWS + CHUNK_ROWS + 7
-                warm_tokens_streamed = [WARM_LONG_CHUNK_TOKEN_IDS[index % LONG_CHUNK_ROWS] for index in range(rows)]
-
-                def no_alignment_step(token_id, context):
-                    raise Qwen38ChatChainError("the streamed warm prefill starts at position 0: no alignment step")
-
-                marker("before-chat-streamed-prefill-warm-pass")
-                warm_started_ns = clock_ns()
-                warm_result = chain.chunk_prefill(
-                    warm_tokens_streamed,
-                    start_position=0,
-                    ple_context=None,
-                    forced_step=no_alignment_step,
-                    following_token=warm_tokens_streamed[0],
-                )
-                synchronize()
-                if warm_result.position != rows:
-                    raise Qwen38ChatChainError(f"streamed warm prefill ended at {warm_result.position}, expected {rows}")
-                chain.streamed_warm = {
-                    "rows": rows,
-                    "seconds": (clock_ns() - warm_started_ns) / 1e9,
-                    "slabs": warm_result.timing.slabs,
-                    "long_chunks": warm_result.timing.long_chunks,
-                    "chunks": warm_result.timing.chunks,
-                }
-                marker("after-chat-streamed-prefill-warm-pass")
-                chain.reset_and_seed(SEED_TOKEN_ID)
-            # No capture: the eager bodies compile nothing new per position (program cache misses stay allowed).
-            chain.program_cache_entries = resident_decode.program_cache_count(mesh)
-            if chain.expert_residency is not None:
-                free, _banks, contiguous = hybrid_module.dram_free_bytes_per_device(mesh)
-                chain.expert_residency["free_bytes_per_device_after_warm"] = free
-                chain.expert_residency["largest_contiguous_bytes_per_bank_after_warm"] = contiguous
-            chain.open_seconds = (clock_ns() - started_ns) / 1e9
-            return chain
-        for tensor in (prepared.ple.embedding_sharded, token_row_io, state.position.scalar):
-            acknowledge_corruptible(tensor)
-        if chunked_prefill:
-            model.reset_chunk_state_inplace(state, chunk_state)
-            for tensor in (chunk_state.token_row, chunk_state.ple_rows.embedding_rows, chunk_state.accepted):
-                acknowledge_corruptible(tensor)
-        if chain.sampling is not None:
-            chain.sampling.mark_corruptible()
-        if chain_mtp is not None:
-            verify = chain_mtp.verify
-            for tensor in (
-                chain_mtp.step_inputs.host_lane,
-                chain_mtp.step_inputs.select_index,
-                verify.token_row,
-                verify.draft_lanes,
-                verify.ple_rows.embedding_rows,
-                verify.accepted,
-                chain_mtp.draft.pass_row,
-            ):
-                acknowledge_corruptible(tensor)
-            if verify.split is not None:
-                for tensor in (*verify.split.host_written(), *verify.split.device_written()):
-                    acknowledge_corruptible(tensor)
-            if chain_mtp.chunk_extension is not None:
-                chain_mtp.chunk_extension.reset_chunk()
-                acknowledge_corruptible(chain_mtp.chunk_extension.token_row)
-            if chain_mtp.long_chunk_extension is not None:
-                chain_mtp.long_chunk_extension.reset_chunk()
-                acknowledge_corruptible(chain_mtp.long_chunk_extension.token_row)
-        chain.program_cache_entries = resident_decode.program_cache_count(mesh)
-        if chain.program_cache_entries <= 0:
-            raise Qwen38ChatChainError("program cache is empty after the warm pass")
-        set_misses_allowed(False)
-        chain.misses_forbidden = True
-
         def conv_phases() -> dict[int, int]:
             return {
                 layer.layer_index: layer_state.attention.conv_phase
@@ -3074,6 +3036,171 @@ class Qwen38TracedChain:
             candidates = lm_head.greedy_candidates(trace_output.logits)
             trace_token_row = lm_head.resolve_greedy_on_device(candidates, into=token_row_io)
             return candidates, trace_token_row
+
+        def capture_segmented_decode() -> None:
+            """The hybrid chain's decode traces: per GDN ring residue one segmented capture of HEAD | pause | TAIL +
+            epilogue, cut at every offloaded layer's host-routed MoE (ttnn/segments.py). Program cache misses are
+            forbidden from here on (a program compiled after a capture could land where a replay writes)."""
+
+            for tensor in (prepared.ple.embedding_sharded, token_row_io, state.position.scalar):
+                acknowledge_corruptible(tensor)
+            if chain.sampling is not None:
+                chain.sampling.mark_corruptible()
+            if chain.program_cache_entries <= 0:
+                raise Qwen38ChatChainError("program cache is empty after the warm pass")
+            set_misses_allowed(False)
+            chain.misses_forbidden = True
+            recorder = segments_module.Qwen38SegmentRecorder(mesh, cq_id=0, clock_ns=clock_ns)
+            marker("before-chat-segmented-captures")
+            dram_before_captures = dram_allocated_per_bank()
+            with resident_owner.segmented(recorder):
+                for phase in range(RESIDUE_CLASSES):
+                    capture = model.capture_decode_segmented(
+                        prepared,
+                        state,
+                        residue=phase,
+                        recorder=recorder,
+                        guard=lambda label: resident_decode.forbid_trace_body_host_io_and_sync(phase=f"chat {label}"),
+                        epilogue=capture_epilogue,
+                        phase_observer=lambda label, residue=phase: require_ring_phases(label, residue),
+                        regime=resident_decode.SINGLE_TRACE_INDEXER_REGIME,
+                    )
+                    chain.segment_captures.append(capture)
+                    if capture.guard_attempts:
+                        raise Qwen38ChatChainError(
+                            f"segmented capture residue {phase} attempted host I/O in-body: {capture.guard_attempts}"
+                        )
+                    candidates, trace_token_row = capture.epilogue
+                    chain.trace_candidates.append(candidates)
+                    chain.trace_token_rows.append(trace_token_row)
+                    acknowledge_corruptible(candidates.local_indices)
+                    acknowledge_corruptible(candidates.local_values)
+                    for cut in capture.trace.cuts:
+                        if cut.readback is not None:
+                            acknowledge_corruptible(cut.readback)
+                    if chain.sampling is not None:
+                        chain.sampling.mark_trace_rows_corruptible()
+                    synchronize()
+            chain.segment_capture_ms = sum(capture.trace.capture_ns for capture in chain.segment_captures) / 1e6
+            chain.capture_ms = chain.segment_capture_ms
+            chain.decode_trace_dram_bytes_per_bank = dram_allocated_per_bank() - dram_before_captures
+            layout = chain.segment_captures[0].trace
+            marker(
+                f"after-chat-segmented-captures-segments-{layout.segments}-cuts-{layout.host_routed_cuts}-"
+                f"dram-per-bank-{chain.decode_trace_dram_bytes_per_bank}"
+            )
+            phases, position = conv_phases(), state.position.read()
+            if set(phases.values()) != {0} or position != 0:
+                raise Qwen38ChatChainError(
+                    f"after the segmented captures ring phases {phases} and position {position}, expected 0"
+                )
+            after_capture = resident_decode.program_cache_count(mesh)
+            if after_capture != chain.program_cache_entries:
+                raise Qwen38ChatChainError(
+                    f"program cache {after_capture} entries after the segmented captures vs "
+                    f"{chain.program_cache_entries} before"
+                )
+            for trace_id in chain.segment_trace_ids():
+                TraceAllocationTracker.verify_before_replay(mesh, trace_id)
+            chain.segment_replayer = segments_module.Qwen38SegmentReplayer(
+                mesh, cq_id=0, wake=resident_owner.wake, clock_ns=clock_ns
+            )
+            chain.reset_and_seed(SEED_TOKEN_ID)
+            if chain.expert_residency is not None:
+                free, _banks, contiguous = hybrid_module.dram_free_bytes_per_device(mesh)
+                chain.expert_residency["free_bytes_per_device_after_captures"] = free
+                chain.expert_residency["largest_contiguous_bytes_per_bank_after_captures"] = contiguous
+                chain.expert_residency["decode_segments"] = {
+                    **layout.summary(),
+                    "residues": len(chain.segment_captures),
+                    "capture_ms": chain.segment_capture_ms,
+                    "trace_dram_bytes_per_bank": chain.decode_trace_dram_bytes_per_bank,
+                }
+
+        # Pre-capture reset, the tracker's acknowledgements of every host- or trace-written buffer, then the miss
+        # guard closes.
+        chain.reset_and_seed(SEED_TOKEN_ID)
+        if eager:
+            if streamed_prefill_cq is not None:
+                streamed_prefill = importlib.import_module(STREAMED_PREFILL_MODULE)
+                marker("before-chat-streamed-prefill-attach")
+                streamed_prefill.attach_streamed_prefill(chain, upload_cq=streamed_prefill_cq)
+                marker("after-chat-streamed-prefill-attach")
+                # One streamed prefill over every form (each slab size, a 128- and a 32-row pass, a padded tail) from
+                # position 0: the slab programs compile and every offloaded layer's pages are pinned here, not in the
+                # first request (a prompt below the runner's minimum rows takes the eager CPU path, warmed above).
+                rows = (sum(slab_forms) if slab_forms else 4 * LONG_CHUNK_ROWS) + LONG_CHUNK_ROWS + CHUNK_ROWS + 7
+                warm_tokens_streamed = [WARM_LONG_CHUNK_TOKEN_IDS[index % LONG_CHUNK_ROWS] for index in range(rows)]
+
+                def no_alignment_step(token_id, context):
+                    raise Qwen38ChatChainError("the streamed warm prefill starts at position 0: no alignment step")
+
+                marker("before-chat-streamed-prefill-warm-pass")
+                warm_started_ns = clock_ns()
+                warm_result = chain.chunk_prefill(
+                    warm_tokens_streamed,
+                    start_position=0,
+                    ple_context=None,
+                    forced_step=no_alignment_step,
+                    following_token=warm_tokens_streamed[0],
+                )
+                synchronize()
+                if warm_result.position != rows:
+                    raise Qwen38ChatChainError(f"streamed warm prefill ended at {warm_result.position}, expected {rows}")
+                chain.streamed_warm = {
+                    "rows": rows,
+                    "seconds": (clock_ns() - warm_started_ns) / 1e9,
+                    "slabs": warm_result.timing.slabs,
+                    "long_chunks": warm_result.timing.long_chunks,
+                    "chunks": warm_result.timing.chunks,
+                }
+                marker("after-chat-streamed-prefill-warm-pass")
+                chain.reset_and_seed(SEED_TOKEN_ID)
+            chain.program_cache_entries = resident_decode.program_cache_count(mesh)
+            if chain.expert_residency is not None:
+                free, _banks, contiguous = hybrid_module.dram_free_bytes_per_device(mesh)
+                chain.expert_residency["free_bytes_per_device_after_warm"] = free
+                chain.expert_residency["largest_contiguous_bytes_per_bank_after_warm"] = contiguous
+            if segmented_decode:
+                # The segmented decode traces: every state, the streamed prefill's slot sets and every program are in.
+                capture_segmented_decode()
+            # else no capture: the eager bodies compile nothing new per position (program cache misses stay allowed).
+            chain.open_seconds = (clock_ns() - started_ns) / 1e9
+            return chain
+        for tensor in (prepared.ple.embedding_sharded, token_row_io, state.position.scalar):
+            acknowledge_corruptible(tensor)
+        if chunked_prefill:
+            model.reset_chunk_state_inplace(state, chunk_state)
+            for tensor in (chunk_state.token_row, chunk_state.ple_rows.embedding_rows, chunk_state.accepted):
+                acknowledge_corruptible(tensor)
+        if chain.sampling is not None:
+            chain.sampling.mark_corruptible()
+        if chain_mtp is not None:
+            verify = chain_mtp.verify
+            for tensor in (
+                chain_mtp.step_inputs.host_lane,
+                chain_mtp.step_inputs.select_index,
+                verify.token_row,
+                verify.draft_lanes,
+                verify.ple_rows.embedding_rows,
+                verify.accepted,
+                chain_mtp.draft.pass_row,
+            ):
+                acknowledge_corruptible(tensor)
+            if verify.split is not None:
+                for tensor in (*verify.split.host_written(), *verify.split.device_written()):
+                    acknowledge_corruptible(tensor)
+            if chain_mtp.chunk_extension is not None:
+                chain_mtp.chunk_extension.reset_chunk()
+                acknowledge_corruptible(chain_mtp.chunk_extension.token_row)
+            if chain_mtp.long_chunk_extension is not None:
+                chain_mtp.long_chunk_extension.reset_chunk()
+                acknowledge_corruptible(chain_mtp.long_chunk_extension.token_row)
+        chain.program_cache_entries = resident_decode.program_cache_count(mesh)
+        if chain.program_cache_entries <= 0:
+            raise Qwen38ChatChainError("program cache is empty after the warm pass")
+        set_misses_allowed(False)
+        chain.misses_forbidden = True
 
         marker("before-chat-captures")
         capture_ns = 0
@@ -3315,7 +3442,18 @@ class Qwen38TracedChain:
                 if trace_id is not None
             ]
             + ([] if self.mtp is None else self.mtp.captured_trace_ids())
+            + self.segment_trace_ids()
         )
+
+    def segment_trace_ids(self) -> list[int]:
+        """The segmented decode traces' ids (residue-major, segment order), unreleased ones only."""
+
+        return [
+            trace_id
+            for capture in self.segment_captures
+            if not capture.trace.released
+            for trace_id in capture.trace.trace_ids
+        ]
 
     def close(self) -> None:
         """Release everything in dependency order; skipped by the caller when a request failed mid-loop."""
@@ -3332,7 +3470,8 @@ class Qwen38TracedChain:
             if self._eager_head is not None:
                 self._eager_head.release_tensors()
                 self._eager_head = None
-            if self.sampling is not None:
+            if self.sampling is not None and not self.segmented:
+                # the eager TAIL's logits per residue (a segmented chain's are the captures', released below)
                 for logits in self.sampling.trace_logits:
                     if logits is not None:
                         ttnn.deallocate(logits.tensor)
@@ -3340,6 +3479,8 @@ class Qwen38TracedChain:
         if self.misses_forbidden:
             mesh.set_program_cache_misses_allowed(True)
             self.misses_forbidden = False
+        for capture in self.segment_captures:
+            capture.trace.release(mesh)  # the segments' traces, then the readbacks they write
         for trace_id in self.trace_ids():
             ttnn.release_trace(mesh, trace_id)
         self.head_trace_ids.clear()
@@ -3365,10 +3506,12 @@ class Qwen38TracedChain:
         self.trace_token_rows.clear()
         if self.sampling is not None:
             self.sampling.release()
-        for capture in self.captures:
+        for capture in self.captures + self.segment_captures:
             if capture.active:
                 capture.release_tensors()
         self.captures.clear()
+        self.segment_captures.clear()
+        self._segment_cursor = None
         if self.prepared.active:
             self.prepared.release()
         ttnn.deallocate(self.token_row_io)

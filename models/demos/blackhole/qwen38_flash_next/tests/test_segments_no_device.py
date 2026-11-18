@@ -1,0 +1,525 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+
+"""No-device gates of the segmented traces (ttnn/segments.py) and their cut in the host-routed MoE.
+
+* the recorder: segment / cut layout, pauses, the failure path releases every captured segment;
+* the replayer: per host-routed cut the segment is enqueued, the CPU woken, the readback read, the routed sum computed,
+  its host image written behind the segment, then the next segment; a pause returns to the caller;
+* ``Qwen38TTNNMoE.forward`` with a cut: no host read, the readback kept (the cut owns it), the routed add reads the
+  host-written ``host_routed_input``; the eager form's host work is the replay's (same unpack, same image);
+* ``Qwen38HybridExperts.segmented``: offloaded layers get the recorder's cut, resident layers nothing;
+* ``Qwen38TTNNTextModel.capture_decode_segmented``: HEAD | pause | TAIL + epilogue in one capture;
+* the chain's segmented HEAD / TAIL primitives; the residency budget's trace reserve.
+"""
+
+from __future__ import annotations
+
+import itertools
+from contextlib import contextmanager
+from types import SimpleNamespace
+from unittest import mock
+
+import pytest
+import torch
+
+import models.demos.blackhole.qwen38_flash_next.ttnn.moe as moe_module
+from models.demos.blackhole.qwen38_flash_next.ttnn import hybrid
+from models.demos.blackhole.qwen38_flash_next.ttnn import segments
+from models.demos.blackhole.qwen38_flash_next.ttnn.moe import (
+    HIDDEN_SIZE,
+    HOST_ROUTED_READBACK_WIDTH,
+    HOST_ROUTED_WRITTEN,
+    ROUTED_EXPERTS,
+    TOP_K,
+    Qwen38HostRoutedExperts,
+    Qwen38TTNNMoE,
+    Qwen38TTNNMoERowContract,
+    Qwen38TTNNMoESyncPolicy,
+    Qwen38TTNNRouting,
+    unpack_host_routed_readback,
+)
+
+# -- a fake ttnn for the recorder / replayer --------------------------------------------------------------------------
+
+
+class FakeTraceTTNN:
+    """Trace capture, replay, reads and writes logged to ``events``; ``to_torch`` returns ``readbacks[id(local)]``."""
+
+    def __init__(self) -> None:
+        self.events: list[tuple] = []
+        self._ids = itertools.count(100)
+        self.open: int | None = None
+        self.readbacks: dict[int, torch.Tensor] = {}
+        self.fail_begin_at: int | None = None
+
+    def begin_trace_capture(self, mesh, cq_id=0):
+        if self.open is not None:
+            raise AssertionError("nested trace capture")
+        trace_id = next(self._ids)
+        if self.fail_begin_at is not None and trace_id >= self.fail_begin_at:
+            raise RuntimeError("injected begin failure")
+        self.open = trace_id
+        self.events.append(("begin", trace_id))
+        return trace_id
+
+    def end_trace_capture(self, mesh, trace_id, cq_id=0):
+        assert self.open == trace_id, (self.open, trace_id)
+        self.open = None
+        self.events.append(("end", trace_id))
+
+    def release_trace(self, mesh, trace_id):
+        self.events.append(("release", trace_id))
+
+    def deallocate(self, tensor):
+        self.events.append(("deallocate", getattr(tensor, "name", tensor)))
+
+    def get_device_tensors(self, tensor):
+        return [SimpleNamespace(name=f"{tensor.name}[0]", parent=tensor)]
+
+    def _ttnn_execute_trace(self, mesh, trace_id, cq_id=0, blocking=True):
+        assert blocking is False
+        self.events.append(("execute", trace_id))
+
+    def to_torch(self, local, cq_id=None):
+        self.events.append(("read", local.name))
+        return self.readbacks[id(local.parent)]
+
+    def from_torch(self, tensor, **kwargs):
+        self.events.append(("image", tuple(tensor.shape), tensor.dtype))
+        return SimpleNamespace(name="image", torch=tensor.clone())
+
+    def copy_host_to_device_tensor(self, host, device, cq_id=None):
+        self.events.append(("write", device.name))
+        device.written = host.torch
+
+
+def packed_readback(hidden: torch.Tensor, scores: torch.Tensor, indices: torch.Tensor) -> torch.Tensor:
+    """The device's readback row as ``ttnn.to_torch`` returns it (uint16 bits)."""
+
+    rows = hidden.shape[0]
+    packed = torch.zeros((1, 1, rows, HOST_ROUTED_READBACK_WIDTH), dtype=torch.int16)
+    packed[0, 0, :, :HIDDEN_SIZE] = hidden.to(torch.bfloat16).view(torch.int16)
+    packed[0, 0, :, HIDDEN_SIZE : HIDDEN_SIZE + TOP_K] = scores.to(torch.bfloat16).view(torch.int16)
+    packed[0, 0, :, HIDDEN_SIZE + TOP_K : HIDDEN_SIZE + 2 * TOP_K] = indices.to(torch.int16)
+    return packed.view(torch.uint16)
+
+
+@pytest.fixture
+def fake_ttnn(monkeypatch):
+    fake = FakeTraceTTNN()
+    for name in (
+        "begin_trace_capture",
+        "end_trace_capture",
+        "release_trace",
+        "deallocate",
+        "get_device_tensors",
+        "_ttnn_execute_trace",
+        "to_torch",
+        "from_torch",
+        "copy_host_to_device_tensor",
+    ):
+        monkeypatch.setattr(segments.ttnn, name, getattr(fake, name))
+    return fake
+
+
+def fake_moe(layer: int, rows: int = 1):
+    return SimpleNamespace(
+        rows=rows,
+        host_routed_input=SimpleNamespace(name=f"routed_input[{layer}]"),
+        _host_routed_mapper=f"mapper[{layer}]",
+    )
+
+
+def test_recorder_cuts_and_pauses_lay_out_segments(fake_ttnn) -> None:
+    recorder = segments.Qwen38SegmentRecorder(mesh_device=object())
+    routed = mock.Mock()
+    with recorder.capture("decode") as trace:
+        recorder.host_routed_cut(fake_moe(0), Qwen38HostRoutedExperts(0, routed), SimpleNamespace(name="rb0"))
+        recorder.pause("head")
+        recorder.host_routed_cut(fake_moe(5), Qwen38HostRoutedExperts(5, routed), SimpleNamespace(name="rb5"))
+        recorder.host_routed_cut(fake_moe(6), Qwen38HostRoutedExperts(6, routed), SimpleNamespace(name="rb6"))
+    assert trace.trace_ids == [100, 101, 102, 103, 104]
+    assert [cut.kind for cut in trace.cuts] == [segments.HOST_ROUTED, segments.PAUSE, segments.HOST_ROUTED, segments.HOST_ROUTED]
+    assert trace.pause_cursors() == (2,) and trace.layers() == (0, 5, 6) and trace.host_routed_cuts == 3
+    cut = trace.cuts[2]
+    assert (cut.layer, cut.rows, cut.readback.name, cut.routed_input.name, cut.mapper) == (
+        5, 1, "rb5", "routed_input[5]", "mapper[5]"
+    )
+    assert cut.readback_local.name == "rb5[0]" and cut.routed is routed
+    # strictly alternating begin / end, one open capture at a time
+    kinds = [event[0] for event in fake_ttnn.events]
+    assert kinds == ["begin", "end"] * 5
+    assert not recorder.capturing
+    trace.release(object())
+    released = [event for event in fake_ttnn.events if event[0] in ("release", "deallocate")]
+    assert released == [("release", trace_id) for trace_id in range(100, 105)] + [
+        ("deallocate", "rb0"), ("deallocate", "rb5"), ("deallocate", "rb6")
+    ]
+    trace.release(object())  # idempotent
+    assert len([event for event in fake_ttnn.events if event[0] == "release"]) == 5
+
+
+def test_recorder_failure_releases_every_captured_segment(fake_ttnn) -> None:
+    recorder = segments.Qwen38SegmentRecorder(mesh_device=object())
+    with pytest.raises(RuntimeError, match="body failed"):  # allow-pytest.raises: injected failure
+        with recorder.capture("decode"):
+            recorder.host_routed_cut(fake_moe(3), Qwen38HostRoutedExperts(3, mock.Mock()), SimpleNamespace(name="rb3"))
+            raise RuntimeError("body failed")
+    events = fake_ttnn.events
+    assert ("end", 101) in events and ("release", 101) in events  # the open segment ended and released
+    assert ("release", 100) in events and ("deallocate", "rb3") in events
+    assert fake_ttnn.open is None and not recorder.capturing
+
+
+def test_recorder_refuses_cuts_outside_a_capture_and_nested_captures(fake_ttnn) -> None:
+    recorder = segments.Qwen38SegmentRecorder(mesh_device=object())
+    with pytest.raises(segments.Qwen38SegmentError, match="outside"):  # allow-pytest.raises: contract
+        recorder.pause("head")
+    with pytest.raises(segments.Qwen38SegmentError, match="inside"):  # allow-pytest.raises: contract
+        with recorder.capture("outer"):
+            with recorder.capture("inner"):
+                pass
+    moe = fake_moe(1)
+    moe.host_routed_input = None
+    with pytest.raises(segments.Qwen38SegmentError, match="not allocated"):  # allow-pytest.raises: contract
+        with recorder.capture("decode"):
+            recorder.host_routed_cut(moe, Qwen38HostRoutedExperts(1, mock.Mock()), SimpleNamespace(name="rb"))
+
+
+def test_replayer_services_host_routed_cuts_between_segments_and_returns_at_pauses(fake_ttnn) -> None:
+    calls = []
+
+    def routed(layer, hidden, indices, scores, out=None):
+        calls.append((layer, hidden.dtype, tuple(hidden.shape), indices.dtype, scores.dtype))
+        fake_ttnn.events.append(("routed", layer))
+        out.copy_(hidden.float() * layer)
+        return out
+
+    recorder = segments.Qwen38SegmentRecorder(mesh_device=object())
+    readbacks = {}
+    with recorder.capture("decode") as trace:
+        recorder.pause("head")
+        for layer in (4, 9):
+            readbacks[layer] = SimpleNamespace(name=f"rb{layer}")
+            recorder.host_routed_cut(fake_moe(layer), Qwen38HostRoutedExperts(layer, routed), readbacks[layer])
+    generator = torch.Generator().manual_seed(0)
+    hidden = {layer: torch.randn((1, HIDDEN_SIZE), generator=generator).to(torch.bfloat16) for layer in (4, 9)}
+    for layer in (4, 9):
+        fake_ttnn.readbacks[id(readbacks[layer])] = packed_readback(
+            hidden[layer], torch.full((1, TOP_K), 0.1), torch.arange(TOP_K).reshape(1, TOP_K) + 500
+        )
+    fake_ttnn.events.clear()
+    woken = []
+    replayer = segments.Qwen38SegmentReplayer(object(), wake=lambda: woken.append(len(fake_ttnn.events)))
+    assert replayer.run(trace) == trace.pause_cursors()[0] == 1
+    assert fake_ttnn.events == [("execute", 100)]
+    fake_ttnn.events.clear()
+    assert replayer.run(trace, 1) == trace.segments == 4
+    image = ("image", (1, 1, 1, HIDDEN_SIZE), torch.bfloat16)
+    assert fake_ttnn.events == [
+        ("execute", 101), ("read", "rb4[0]"), ("routed", 4), image, ("write", "routed_input[4]"),
+        ("execute", 102), ("read", "rb9[0]"), ("routed", 9), image, ("write", "routed_input[9]"),
+        ("execute", 103),
+    ]
+    assert woken == [1, 6]  # right after each segment that ends at a host-routed cut is enqueued
+    assert calls == [(layer, torch.bfloat16, (1, HIDDEN_SIZE), torch.int64, torch.bfloat16) for layer in (4, 9)]
+    written = trace.cuts[1].routed_input.written
+    assert torch.equal(written.reshape(1, HIDDEN_SIZE), (hidden[4].float() * 4).to(torch.bfloat16))
+    counters = replayer.counters
+    assert (counters.runs, counters.segments, counters.cuts) == (2, 4, 2)
+    with pytest.raises(segments.Qwen38SegmentError, match="cursor"):  # allow-pytest.raises: contract
+        replayer.run(trace, 4)
+    trace.release(object())
+    with pytest.raises(segments.Qwen38SegmentError, match="released"):  # allow-pytest.raises: contract
+        replayer.run(trace)
+
+
+def test_unpack_matches_the_device_packing_and_the_eager_host_sum() -> None:
+    generator = torch.Generator().manual_seed(1)
+    rows = 3
+    hidden = torch.randn((rows, HIDDEN_SIZE), generator=generator).to(torch.bfloat16)
+    scores = torch.rand((rows, TOP_K), generator=generator).to(torch.bfloat16)
+    indices = torch.randint(0, ROUTED_EXPERTS, (rows, TOP_K), generator=generator)
+    for host in (packed_readback(hidden, scores, indices), packed_readback(hidden, scores, indices).to(torch.int32)):
+        got_hidden, got_indices, got_scores = unpack_host_routed_readback(host, rows)
+        assert torch.equal(got_hidden.view(torch.int16), hidden.view(torch.int16))
+        assert torch.equal(got_scores.view(torch.int16), scores.view(torch.int16))
+        assert torch.equal(got_indices, indices) and got_indices.dtype == torch.int64
+
+
+# -- the MoE forward's cut ---------------------------------------------------------------------------------------------
+
+
+class _FakeTensor:
+    _ids = itertools.count(1)
+
+    def __init__(self, name: str, shape=(1,)):
+        self.name = name
+        self.shape = tuple(shape)
+        self.tensor_id = next(self._ids)
+
+
+@pytest.fixture
+def cut_moe(monkeypatch):
+    """A bare one-row host-routed MoE (TP2 collective form) whose stages log to ``events``."""
+
+    monkeypatch.setattr(moe_module, "TP_SIZE", 2)
+    monkeypatch.setattr(moe_module, "LOCAL_HIDDEN_SIZE", HIDDEN_SIZE // 2)
+    module = object.__new__(Qwen38TTNNMoE)
+    module.row_contract = Qwen38TTNNMoERowContract(1)
+    module.rows = 1
+    module.synchronization_policy = Qwen38TTNNMoESyncPolicy.RESIDENT_ASYNC
+    module.mesh_device = object()
+    module.mesh_contract = mock.Mock()
+    module.tt_ccl = SimpleNamespace(get_num_links=lambda axis: 1)
+    module.expert_mapping = _FakeTensor("expert_mapping")
+    module.local_combine_output = _FakeTensor("local_combine_output")
+    module._owned_buffers_released = False
+    module._poisoned_error = None
+    module._poisoned_device_owners = []
+    module.collective_topology = object()
+    contract = module.row_contract
+    tensors = {
+        name: _FakeTensor(name, shape)
+        for name, shape in (
+            ("hidden_sharded", contract.hidden_sharded),
+            ("full_hidden", contract.full_hidden),
+            ("scores", contract.routing),
+            ("indices", contract.routing),
+            ("shared_partial", contract.full_hidden),
+            ("output", contract.output_sharded),
+            ("readback", (1, 1, 1, HOST_ROUTED_READBACK_WIDTH)),
+            ("summed", contract.output_sharded),
+        )
+    }
+    events: list[tuple] = []
+    routing = Qwen38TTNNRouting(tensors["scores"], tensors["indices"])
+    module._all_gather_hidden = lambda hidden: tensors["full_hidden"]
+    module._route = lambda full, **_: routing
+    module._shared_partial = lambda hidden, full, tiles=None: tensors["shared_partial"]
+    module._routed_partial = mock.Mock(side_effect=AssertionError("the device routed experts must not run"))
+    module._host_routed_readback = lambda full, route: events.append(("readback", full.name)) or tensors["readback"]
+    monkeypatch.setattr(moe_module, "tt_all_reduce", lambda tensor, *a, **k: events.append(("all-reduce", tensor.name)) or tensors["output"])
+    monkeypatch.setattr(moe_module.ttnn, "deallocate", lambda tensor: events.append(("deallocate", tensor.name)))
+    return SimpleNamespace(module=module, tensors=tensors, events=events)
+
+
+def test_forward_with_a_cut_ends_the_segment_at_the_readback_and_adds_the_host_written_input(cut_moe) -> None:
+    module, tensors, events = cut_moe.module, cut_moe.tensors, cut_moe.events
+    module._host_routed_sum = mock.Mock(side_effect=AssertionError("a segmented capture must not read the host"))
+    module._add_host_routed = lambda out, routed, full: events.append(("add-routed", out.name, routed)) or tensors["summed"]
+    cut = mock.Mock(side_effect=lambda moe, experts, readback: events.append(("cut", experts.layer, readback.name)))
+    experts = Qwen38HostRoutedExperts(7, lambda *args: None, cut=cut)
+    result = module.forward(tensors["hidden_sharded"], experts, None)
+    assert result.hidden_sharded is tensors["summed"]
+    order = [event for event in events if event[0] in ("readback", "cut", "all-reduce", "add-routed")]
+    assert order == [
+        ("readback", "full_hidden"),
+        ("cut", 7, "readback"),
+        ("all-reduce", "shared_partial"),
+        ("add-routed", "output", HOST_ROUTED_WRITTEN),
+    ]
+    assert cut.call_args.args[0] is module and cut.call_args.args[1] is experts
+    released = [event[1] for event in events if event[0] == "deallocate"]
+    assert "readback" not in released  # the cut owns it: every replay rewrites it at its address
+
+
+def test_add_host_routed_writes_the_host_image_eagerly_and_only_adds_in_a_segment(monkeypatch) -> None:
+    module = object.__new__(Qwen38TTNNMoE)
+    module.rows = 1
+    module.row_contract = Qwen38TTNNMoERowContract(1)
+    module.mesh_contract = mock.Mock()
+    module.host_routed_input = _FakeTensor("routed_input")
+    module._host_routed_mapper = "mapper"
+    module.prepare_host_routed = lambda: None
+    writes, images = [], []
+    monkeypatch.setattr(moe_module, "host_routed_image", lambda routed, rows, mapper: images.append(mapper) or "image")
+    monkeypatch.setattr(moe_module.ttnn, "copy_host_to_device_tensor", lambda host, device: writes.append((host, device.name)))
+    monkeypatch.setattr(moe_module.ttnn, "add", lambda left, right, **_: ("sum", left, right.name))
+    out = _FakeTensor("output")
+    assert module._add_host_routed(out, torch.zeros(1, HIDDEN_SIZE), None) == ("sum", out, "routed_input")
+    assert writes == [("image", "routed_input")] and images == ["mapper"]
+    assert module._add_host_routed(out, HOST_ROUTED_WRITTEN, None) == ("sum", out, "routed_input")
+    assert len(writes) == 1  # the replayer wrote it
+
+
+def test_eager_host_sum_and_the_replayer_share_the_unpack_and_the_image() -> None:
+    """The eager host-routed forward (``_host_routed_sum`` + ``_add_host_routed``) and the replayer's cut call the same
+    module functions: a replay does the eager body's host work bit for bit."""
+
+    import inspect
+
+    eager = inspect.getsource(Qwen38TTNNMoE._host_routed_sum) + inspect.getsource(Qwen38TTNNMoE._add_host_routed)
+    replay = inspect.getsource(segments.Qwen38SegmentReplayer.service_host_routed)
+    for name in ("unpack_host_routed_readback", "routed_host_sum", "host_routed_image"):
+        assert f"{name}(" in eager and f"{name}(" in replay, name
+
+
+# -- the hybrid experts' recording -------------------------------------------------------------------------------------
+
+
+def test_hybrid_experts_route_offloaded_layers_to_the_recorder(monkeypatch) -> None:
+    owner = object.__new__(hybrid.Qwen38HybridExperts)
+    owner.plan = SimpleNamespace(offloaded=(5,), resident=(0,))
+    owner.cpu = mock.Mock()
+    owner._recorder = None
+    owner._probe_slots = None
+    routed = mock.Mock()
+
+    @contextmanager
+    def layer(index, namespace="backbone"):
+        yield (Qwen38HostRoutedExperts(index, routed), None) if index in (5,) else ("w01", "w2")
+
+    owner.resident_set = SimpleNamespace(layer=layer)
+    recorder = SimpleNamespace(host_routed_cut=mock.Mock())
+    with owner.layer(5) as packed:
+        assert packed[0].cut is None
+    assert owner.cpu.wake.call_count == 1
+    with owner.segmented(recorder):
+        with owner.layer(5) as packed:
+            assert packed[0].cut is recorder.host_routed_cut and packed[0].routed is routed and packed[1] is None
+        with owner.layer(0) as packed:
+            assert packed == ("w01", "w2")
+        with pytest.raises(RuntimeError, match="already recording"):  # allow-pytest.raises: contract
+            with owner.segmented(recorder):
+                pass
+    assert owner.cpu.wake.call_count == 1  # no wake while capturing (nothing runs)
+    with owner.layer(5) as packed:
+        assert packed[0].cut is None
+    owner.wake()
+    assert owner.cpu.wake.call_count == 3
+
+
+# -- the model's segmented capture and the chain's primitives ---------------------------------------------------------
+
+
+def test_capture_decode_segmented_pauses_between_head_and_tail(fake_ttnn, monkeypatch) -> None:
+    from models.demos.blackhole.qwen38_flash_next.ttnn import model as model_module
+
+    monkeypatch.setattr(model_module, "corruptible_allocation_scope", lambda mesh: contextmanager(lambda: (yield))())
+    recorder = segments.Qwen38SegmentRecorder(mesh_device=object())
+    log = []
+    head = model_module.Qwen38TTNNGenericHead(residual="head residual", _owner=None)
+    output = SimpleNamespace(name="output")
+    owner = object.__new__(model_module.Qwen38TTNNTextModel)
+    owner.mesh_device = object()
+
+    def forward_head(prepared, state):
+        log.append(("head", recorder._trace_id))
+        recorder.host_routed_cut(fake_moe(0), Qwen38HostRoutedExperts(0, mock.Mock()), SimpleNamespace(name="rb0"))
+        return head
+
+    def forward_tail(head_arg, prepared, state, *, release_head, retain_mtp_inputs):
+        assert head_arg is head and release_head is False and retain_mtp_inputs is False
+        log.append(("tail", recorder._trace_id))
+        recorder.host_routed_cut(fake_moe(7), Qwen38HostRoutedExperts(7, mock.Mock()), SimpleNamespace(name="rb7"))
+        return output
+
+    owner.forward_decode_generic_head = forward_head
+    owner.forward_decode_generic_tail = forward_tail
+
+    @contextmanager
+    def guard(label):
+        log.append(("guard", label))
+        yield []
+
+    capture = owner.capture_decode_segmented(
+        "prepared",
+        "state",
+        residue=2,
+        recorder=recorder,
+        guard=guard,
+        epilogue=lambda out: log.append(("epilogue", recorder._trace_id)) or ("candidates", "row"),
+        phase_observer=lambda label: log.append((label,)),
+    )
+    assert [cut.kind for cut in capture.trace.cuts] == [segments.HOST_ROUTED, segments.PAUSE, segments.HOST_ROUTED]
+    assert capture.head_cursor == 2 and capture.trace.segments == 4
+    assert capture.head is head and capture.output is output and capture.epilogue == ("candidates", "row")
+    assert capture.residue == 2 and capture.guard_attempts == ()
+    assert log == [
+        ("guard", "generic segmented decode residue 2 regime 0 capture"),
+        ("before-head-capture",),
+        ("head", 100),
+        ("after-head-capture",),
+        ("before-tail-capture",),
+        ("tail", 102),
+        ("epilogue", 103),  # the epilogue in the TAIL's last segment
+        ("after-tail-capture",),
+    ]
+
+
+def _segmented_chain(trace, head_cursor):
+    from models.demos.blackhole.qwen38_flash_next.tools.qwen38_chat_session import Qwen38TracedChain
+
+    chain = object.__new__(Qwen38TracedChain)
+    chain.segment_captures = [SimpleNamespace(trace=trace, head_cursor=head_cursor)] * 4
+    chain.segment_replayer = mock.Mock()
+    chain._segment_cursor = None
+    chain.eager = True
+    chain.mtp = None
+    return chain
+
+
+def test_chain_runs_the_head_to_its_pause_then_the_tail_to_the_end() -> None:
+    from models.demos.blackhole.qwen38_flash_next.tools.qwen38_chat_session import Qwen38ChatChainError
+
+    trace = SimpleNamespace(segments=5, label="t")
+    chain = _segmented_chain(trace, head_cursor=2)
+    assert chain.segmented
+    chain.segment_replayer.run.side_effect = [2, 5]
+    chain.execute_head(3)
+    assert chain._segment_cursor == 2
+    with pytest.raises(Qwen38ChatChainError, match="twice"):  # allow-pytest.raises: contract
+        chain.execute_head(3)
+    chain.execute_tail(3)
+    assert chain.segment_replayer.run.call_args_list == [mock.call(trace, 0), mock.call(trace, 2)]
+    assert chain._segment_cursor is None
+    with pytest.raises(Qwen38ChatChainError, match="without its HEAD"):  # allow-pytest.raises: contract
+        chain.execute_tail(3)
+    chain.segment_replayer.run.side_effect = [1]
+    with pytest.raises(Qwen38ChatChainError, match="expected 2"):  # allow-pytest.raises: contract
+        chain.execute_head(0)
+
+
+def test_chain_guards_the_segmented_replay_loop() -> None:
+    from models.demos.blackhole.qwen38_flash_next.tools import resident_decode
+
+    chain = _segmented_chain(SimpleNamespace(segments=3), head_cursor=1)
+    import ttnn
+
+    with chain.loop_guard():
+        with pytest.raises(resident_decode.ResidentDecodeError):  # allow-pytest.raises: guard
+            ttnn.synchronize_device(None)
+        for name in resident_decode.REPLAY_LOOP_HOST_IO_CALLS:  # the cuts' read, image and write stay callable
+            assert getattr(getattr(ttnn, name), "__name__", "") != "reject", name
+    chain.segment_captures = []
+    assert chain.loop_guard().__class__.__name__ == "nullcontext"  # the eager decode reads the host mid-body
+
+
+def test_residency_budget_keeps_the_decode_trace_reserve(monkeypatch) -> None:
+    layer = hybrid.expert_layer_bytes_per_device(2)
+    workspace = 2 << 30
+    free = workspace + 2 * layer + 10 * layer + layer // 2
+    plan = hybrid.plan_residency(free_bytes_per_device=free, workspace_bytes_per_device=workspace, tp_size=2)
+    assert len(plan.resident) == 10 and plan.trace_bytes_per_device == 0
+    plan = hybrid.plan_residency(
+        free_bytes_per_device=free, workspace_bytes_per_device=workspace, trace_bytes_per_device=layer, tp_size=2
+    )
+    assert len(plan.resident) == 9 and plan.trace_bytes_per_device == layer
+    with pytest.raises(RuntimeError, match="decode traces"):  # allow-pytest.raises: contract
+        hybrid.plan_residency(
+            free_bytes_per_device=free, workspace_bytes_per_device=workspace, trace_bytes_per_device=3 * layer,
+            override=tuple(range(10)), override_source="10", tp_size=2,
+        )
+    monkeypatch.delenv(hybrid.DECODE_ENV, raising=False)
+    monkeypatch.delenv(hybrid.TRACE_RESERVE_ENV, raising=False)
+    assert hybrid.decode_traced_from_env()
+    assert hybrid.trace_reserve_bytes_per_device(2) == hybrid.DECODE_TRACE_RESERVE_BYTES_PER_DEVICE[2] > 0
+    monkeypatch.setenv(hybrid.TRACE_RESERVE_ENV, "64")
+    assert hybrid.trace_reserve_bytes_per_device(1) == 64 << 20
+    monkeypatch.setenv(hybrid.DECODE_ENV, "eager")
+    assert not hybrid.decode_traced_from_env() and hybrid.trace_reserve_bytes_per_device(1) == 0
+    monkeypatch.setenv(hybrid.DECODE_ENV, "bogus")
+    with pytest.raises(ValueError):  # allow-pytest.raises: contract
+        hybrid.decode_traced_from_env()

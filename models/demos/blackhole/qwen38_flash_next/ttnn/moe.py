@@ -319,6 +319,49 @@ class Qwen38HostRoutedExperts:
 
     layer: int
     routed: Callable[..., Any]
+    # A segmented trace capture's cut (``segments.Qwen38SegmentRecorder.host_routed_cut``): ``cut(moe, experts,
+    # readback)`` is called in place of the host read; the segment ends at the readback and the host writes the routed
+    # sum into ``moe.host_routed_input`` between the replays (``segments.Qwen38SegmentReplayer``).
+    cut: Callable[..., Any] | None = None
+
+
+# The host-routed readback row: the gathered hidden's bf16 bits, the 10 scores' bf16 bits, the 10 indices, zero padding.
+HOST_ROUTED_READBACK_WIDTH = HIDDEN_SIZE + ttnn.TILE_SIZE
+# ``_add_host_routed``'s routed argument when the host already wrote ``host_routed_input`` (a segmented replay).
+HOST_ROUTED_WRITTEN = object()
+
+
+def unpack_host_routed_readback(host: torch.Tensor, rows: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """``(hidden [rows, 2560] bf16, indices [rows, 10] int64, scores [rows, 10] bf16)`` of a host-routed readback read
+    to the host (``ttnn.to_torch`` of one replica: uint16, or int32 holding the uint16 values)."""
+
+    host = host.reshape(rows, HOST_ROUTED_READBACK_WIDTH)
+    bits = host.view(torch.int16) if host.dtype == torch.uint16 else host.to(torch.int16)
+    hidden = bits[:, :HIDDEN_SIZE].contiguous().view(torch.bfloat16)
+    scores = bits[:, HIDDEN_SIZE : HIDDEN_SIZE + TOP_K].contiguous().view(torch.bfloat16)
+    indices = bits[:, HIDDEN_SIZE + TOP_K : HIDDEN_SIZE + 2 * TOP_K].to(torch.int64) & 0xFFFF
+    return hidden, indices, scores
+
+
+def routed_host_sum(routed: Callable[..., Any], layer: int, hidden, indices, scores, *, rows: int, out=None):
+    """The host's routed sum ``routed(layer, hidden, indices, scores[, out=])``, checked ``[rows, 2560]``."""
+
+    result = routed(layer, hidden, indices, scores) if out is None else routed(layer, hidden, indices, scores, out=out)
+    result = torch.as_tensor(result)
+    if tuple(result.shape) != (rows, HIDDEN_SIZE):
+        raise RuntimeError(f"host routed experts returned {tuple(result.shape)}, expected {(rows, HIDDEN_SIZE)}")
+    return result
+
+
+def host_routed_image(routed: torch.Tensor, rows: int, mapper):
+    """The routed sum's host image for ``host_routed_input``: bf16 TILE, each device's hidden shard (``mapper``)."""
+
+    return ttnn.from_torch(
+        routed.to(torch.bfloat16).reshape(1, 1, rows, HIDDEN_SIZE),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        mesh_mapper=mapper,
+    )
 
 
 def _layer_cache_dir(
@@ -1936,7 +1979,7 @@ class Qwen38TTNNMoE:
         for tensor in (hidden_rm, hidden_bits, scores, score_bits, indices):
             if not any(same_buffer(tensor, keep) for keep in (packed, full_hidden, routing.scores, routing.indices)):
                 ttnn.deallocate(tensor)
-        expected = (1, 1, rows, HIDDEN_SIZE + ttnn.TILE_SIZE)
+        expected = (1, 1, rows, HOST_ROUTED_READBACK_WIDTH)
         if _shape(packed) != expected:
             raise RuntimeError(f"host-routed readback is {_shape(packed)}, expected {expected}")
         return packed
@@ -1945,29 +1988,19 @@ class Qwen38TTNNMoE:
         """Read the packed hidden/routing (device 0's replica: every device holds the same rows) and run the host's
         routed experts; returns ``[rows, 2560]`` fp32."""
 
-        host = ttnn.to_torch(ttnn.get_device_tensors(readback)[0]).reshape(self.rows, HIDDEN_SIZE + ttnn.TILE_SIZE)
-        bits = host.view(torch.int16) if host.dtype == torch.uint16 else host.to(torch.int16)
-        hidden = bits[:, :HIDDEN_SIZE].contiguous().view(torch.bfloat16)
-        scores = bits[:, HIDDEN_SIZE : HIDDEN_SIZE + TOP_K].contiguous().view(torch.bfloat16)
-        indices = bits[:, HIDDEN_SIZE + TOP_K : HIDDEN_SIZE + 2 * TOP_K].to(torch.int64) & 0xFFFF
-        routed = torch.as_tensor(experts.routed(experts.layer, hidden, indices, scores))
-        if tuple(routed.shape) != (self.rows, HIDDEN_SIZE):
-            raise RuntimeError(
-                f"host routed experts returned {tuple(routed.shape)}, expected {(self.rows, HIDDEN_SIZE)}"
-            )
-        return routed
+        host = ttnn.to_torch(ttnn.get_device_tensors(readback)[0])
+        hidden, indices, scores = unpack_host_routed_readback(host, self.rows)
+        return routed_host_sum(experts.routed, experts.layer, hidden, indices, scores, rows=self.rows)
 
     def _add_host_routed(self, output, routed: torch.Tensor, full_hidden):
-        """``output`` (this device's hidden shard of the reduced sum) plus the same shard of the host's routed sum."""
+        """``output`` (this device's hidden shard of the reduced sum) plus the same shard of the host's routed sum.
+        ``routed`` is ``HOST_ROUTED_WRITTEN`` in a segmented capture: the host writes ``host_routed_input`` between the
+        replays (``segments.Qwen38SegmentReplayer``), the segment only adds it."""
 
         self.prepare_host_routed()
-        host = ttnn.from_torch(
-            routed.to(torch.bfloat16).reshape(1, 1, self.rows, HIDDEN_SIZE),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            mesh_mapper=self._host_routed_mapper,
-        )
-        ttnn.copy_host_to_device_tensor(host, self.host_routed_input)
+        if routed is not HOST_ROUTED_WRITTEN:
+            host = host_routed_image(routed, self.rows, self._host_routed_mapper)
+            ttnn.copy_host_to_device_tensor(host, self.host_routed_input)
         summed = ttnn.add(output, self.host_routed_input, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         self.mesh_contract.mark_collective_shard(
             summed,
@@ -2110,8 +2143,15 @@ class Qwen38TTNNMoE:
                 temporaries["host_readback"] = self._host_routed_readback(temporaries["full_hidden"], routing)
                 observe("after-routed-dispatch")
                 observe("before-moe-compute-launch")
-                routed_host = self._host_routed_sum(temporaries["host_readback"], host_routed)
-                release("host_readback")
+                if host_routed.cut is not None:
+                    # a segmented capture: the segment ends at the readback, kept at its captured address for the
+                    # host's read between the replays; the host writes the routed sum into host_routed_input
+                    host_routed.cut(self, host_routed, temporaries["host_readback"])
+                    temporaries["host_readback"] = None
+                    routed_host = HOST_ROUTED_WRITTEN
+                else:
+                    routed_host = self._host_routed_sum(temporaries["host_readback"], host_routed)
+                    release("host_readback")
                 observe("after-moe-compute-launch")
                 observe("before-selective-reduce")
                 observe("after-selective-reduce")

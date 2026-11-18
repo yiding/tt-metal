@@ -19,7 +19,7 @@ from __future__ import annotations
 import os
 import time
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from typing import Any, Sequence
 
 import torch
@@ -33,6 +33,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.bf4 import (
     live_ring_size,
 )
 from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import TP_SIZE, Qwen38MeshContract
+from models.demos.blackhole.qwen38_flash_next.ttnn.moe import Qwen38HostRoutedExperts
 
 BACKBONE_MOE_LAYERS = 48
 EXPERT_GROUPS = 4
@@ -41,6 +42,11 @@ EXPERT_GROUP_BYTES = 353_894_400
 RESIDENT_LAYERS_ENV = "QWEN38_RESIDENT_EXPERT_LAYERS"
 WORKSPACE_ENV = "QWEN38_HYBRID_WORKSPACE_GIB"
 CPU_THREADS_ENV = "QWEN38_CPU_MOE_THREADS"
+# The hybrid chain's decode: "traced" (default: segmented traces cut at the offloaded layers, ttnn/segments.py) or
+# "eager" (the M1 eager bodies).
+DECODE_ENV = "QWEN38_HYBRID_DECODE"
+DECODE_MODES = ("traced", "eager")
+TRACE_RESERVE_ENV = "QWEN38_HYBRID_TRACE_RESERVE_MIB"
 # DRAM per device kept free beyond the persistent allocations for the eager bodies' transients (decode, the 32- and
 # 128-row chunks); see the lab note for the measured headroom.
 DEFAULT_WORKSPACE_BYTES_PER_DEVICE = 2 << 30
@@ -51,6 +57,9 @@ SLAB_WORKSPACE_BYTES_PER_DEVICE = 4 << 30
 # The streamed prefill's double buffer: two slots of one layer's groups per device (allocated by the streamer).
 STREAMING_SLOTS = 2
 CPU_MAX_ROWS = 32  # Qwen38CpuMoE.routed rows per call
+# The segmented decode traces' DRAM per device (4 GDN residues x the whole step, composed chains: every fused kernel
+# refused at TP1 / TP2), measured on the chain open, rounded up; see the decode-trace lab note.
+DECODE_TRACE_RESERVE_BYTES_PER_DEVICE = {1: 512 << 20, 2: 512 << 20, 4: 0}
 
 
 def expert_layer_bytes_per_device(tp_size: int = TP_SIZE) -> int:
@@ -103,6 +112,7 @@ class Qwen38ExpertResidencyPlan:
     expert_budget_bytes_per_device: int
     expert_layer_bytes_per_device: int
     budget_layers: int  # what the budget alone admits
+    trace_bytes_per_device: int = 0  # kept for the segmented decode traces (captured after the placement)
 
     def summary(self) -> dict[str, Any]:
         data = asdict(self)
@@ -124,19 +134,21 @@ def plan_residency(
     free_bytes_per_device: int,
     unallocated_state_bytes_per_device: int = 0,
     workspace_bytes_per_device: int | None = None,
+    trace_bytes_per_device: int = 0,
     override: tuple[int, ...] | None = None,
     override_source: str | None = None,
     tp_size: int = TP_SIZE,
     layers: int = BACKBONE_MOE_LAYERS,
 ) -> Qwen38ExpertResidencyPlan:
-    """The lowest-numbered layers that fit ``free - state still to allocate - workspace - 2 streaming slots``, or the
-    override (refused when it does not fit the free DRAM less the workspace)."""
+    """The lowest-numbered layers that fit ``free - state still to allocate - decode traces - workspace - 2 streaming
+    slots``, or the override (refused when it does not fit the free DRAM less the workspace and the traces)."""
 
     if workspace_bytes_per_device is None:
         workspace_bytes_per_device = workspace_bytes_from_env()
     layer_bytes = expert_layer_bytes_per_device(tp_size)
     slots = STREAMING_SLOTS * layer_bytes
-    budget = max(0, free_bytes_per_device - unallocated_state_bytes_per_device - workspace_bytes_per_device - slots)
+    kept = unallocated_state_bytes_per_device + trace_bytes_per_device + workspace_bytes_per_device
+    budget = max(0, free_bytes_per_device - kept - slots)
     budget_layers = min(layers, budget // layer_bytes)
     if override is None:
         resident = tuple(range(budget_layers))
@@ -144,13 +156,13 @@ def plan_residency(
     else:
         resident = tuple(override)
         source = f"override:{override_source}"
-        hard_limit = free_bytes_per_device - unallocated_state_bytes_per_device - workspace_bytes_per_device
+        hard_limit = free_bytes_per_device - kept
         if len(resident) * layer_bytes > hard_limit:
             raise RuntimeError(
                 f"{RESIDENT_LAYERS_ENV}={override_source!r}: {len(resident)} resident layers need "
                 f"{len(resident) * layer_bytes} B per device, {hard_limit} B are free beyond the workspace "
                 f"({free_bytes_per_device} free, {unallocated_state_bytes_per_device} state to allocate, "
-                f"{workspace_bytes_per_device} workspace)"
+                f"{trace_bytes_per_device} decode traces, {workspace_bytes_per_device} workspace)"
             )
     return Qwen38ExpertResidencyPlan(
         resident=resident,
@@ -160,10 +172,38 @@ def plan_residency(
         workspace_bytes_per_device=workspace_bytes_per_device,
         streaming_slot_bytes_per_device=slots,
         unallocated_state_bytes_per_device=unallocated_state_bytes_per_device,
+        trace_bytes_per_device=trace_bytes_per_device,
         expert_budget_bytes_per_device=budget,
         expert_layer_bytes_per_device=layer_bytes,
         budget_layers=budget_layers,
     )
+
+
+def decode_traced_from_env() -> bool:
+    """``QWEN38_HYBRID_DECODE``: ``traced`` (default) or ``eager``."""
+
+    value = (os.environ.get(DECODE_ENV) or "traced").strip().lower()
+    if value not in DECODE_MODES:
+        raise ValueError(f"{DECODE_ENV} must be one of {DECODE_MODES}, got {value!r}")
+    return value == "traced"
+
+
+def trace_reserve_bytes_per_device(tp_size: int = TP_SIZE, *, traced: bool | None = None) -> int:
+    """DRAM per device the segmented decode traces take after the placement (trace buffers, the readbacks, the
+    retained HEAD handoffs): ``QWEN38_HYBRID_TRACE_RESERVE_MIB`` when set, else the measured composed-chain size at
+    this TP (fused kernels only shrink it); 0 for the eager decode."""
+
+    if traced is None:
+        traced = decode_traced_from_env()
+    if not traced:
+        return 0
+    value = os.environ.get(TRACE_RESERVE_ENV)
+    if value is not None and value.strip():
+        mib = float(value)
+        if mib < 0:
+            raise ValueError(f"{TRACE_RESERVE_ENV} must be non-negative, got {value!r}")
+        return int(mib * (1 << 20))
+    return DECODE_TRACE_RESERVE_BYTES_PER_DEVICE[tp_size]
 
 
 def workspace_bytes_from_env(default: int | None = None) -> int:
@@ -249,6 +289,9 @@ class Qwen38HybridExperts:
         self.place_seconds: float | None = None
         self.closed = False
         self._probe_slots = None
+        # The segmented trace capture in progress (``segmented``): offloaded layers then cut the capture at their
+        # host-routed readback instead of reading the host.
+        self._recorder = None
 
     def _routed(self, layer: int, hidden, indices, scores, out=None):
         if self.routed is None:
@@ -289,7 +332,11 @@ class Qwen38HybridExperts:
         return plan
 
     def place_from_budget(
-        self, *, unallocated_state_bytes_per_device: int = 0, workspace_bytes_per_device: int | None = None
+        self,
+        *,
+        unallocated_state_bytes_per_device: int = 0,
+        workspace_bytes_per_device: int | None = None,
+        trace_bytes_per_device: int = 0,
     ) -> Qwen38ExpertResidencyPlan:
         """Plan on the live allocator (or the ``QWEN38_RESIDENT_EXPERT_LAYERS`` override) and place."""
 
@@ -299,6 +346,7 @@ class Qwen38HybridExperts:
             free_bytes_per_device=free,
             unallocated_state_bytes_per_device=unallocated_state_bytes_per_device,
             workspace_bytes_per_device=workspace_bytes_per_device,
+            trace_bytes_per_device=trace_bytes_per_device,
             override=parse_resident_override(override_text),
             override_source=override_text,
         )
@@ -345,10 +393,32 @@ class Qwen38HybridExperts:
             raise RuntimeError("the hybrid experts are not placed yet (Qwen38HybridExperts.place)")
         if namespace != "backbone":
             raise RuntimeError(f"the hybrid model serves the backbone MoE layers only, got {namespace!r}")
-        if self.cpu is not None and layer_index in self.plan.offloaded:
+        if self.cpu is not None and layer_index in self.plan.offloaded and self._recorder is None:
             self.cpu.wake()  # the workers spin again while the device runs up to this layer's readback
         with self.resident_set.layer(layer_index, namespace=namespace) as packed:
+            if self._recorder is not None and isinstance(packed[0], Qwen38HostRoutedExperts):
+                # a segmented capture: the layer's host-routed MoE ends the segment at its readback
+                packed = (replace(packed[0], cut=self._recorder.host_routed_cut), packed[1])
             yield packed
+
+    @contextmanager
+    def segmented(self, recorder):
+        """While a segmented trace is captured (``segments.Qwen38SegmentRecorder``): the offloaded layers' host-routed
+        MoE cuts the capture at its readback (``Qwen38HostRoutedExperts.cut``) instead of reading the host."""
+
+        if self._recorder is not None:
+            raise RuntimeError("a segmented capture is already recording through the hybrid experts")
+        self._recorder = recorder
+        try:
+            yield recorder
+        finally:
+            self._recorder = None
+
+    def wake(self) -> None:
+        """Restart the CPU workers' spin ahead of a routed call (a segmented replay enqueued up to a readback)."""
+
+        if self.cpu is not None:
+            self.cpu.wake()
 
     def close(self) -> None:
         if self.closed:
@@ -390,7 +460,10 @@ def streamer_mesh_contract(streamer) -> Qwen38MeshContract:
 
 
 __all__ = [
+    "DECODE_ENV",
+    "DECODE_TRACE_RESERVE_BYTES_PER_DEVICE",
     "DEFAULT_WORKSPACE_BYTES_PER_DEVICE",
+    "TRACE_RESERVE_ENV",
     "SLAB_WORKSPACE_BYTES_PER_DEVICE",
     "EXPERT_GROUP_BYTES",
     "RESIDENT_LAYERS_ENV",
@@ -399,6 +472,7 @@ __all__ = [
     "Qwen38ExpertResidencyPlan",
     "Qwen38HybridExperts",
     "Qwen38HybridRoutedCPU",
+    "decode_traced_from_env",
     "dram_free_bytes_per_device",
     "expert_layer_bytes_per_device",
     "hybrid_expert_backend",
@@ -406,4 +480,5 @@ __all__ = [
     "parse_resident_override",
     "plan_residency",
     "streamer_mesh_contract",
+    "trace_reserve_bytes_per_device",
 ]

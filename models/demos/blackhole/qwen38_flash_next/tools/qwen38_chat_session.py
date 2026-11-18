@@ -1921,8 +1921,11 @@ class Qwen38ChainMTP:
         return self.verify.alignment
 
     def captured_trace_ids(self) -> list[int]:
-        """Every captured trace once (the commit is shared by the forms), the fused form's first."""
+        """Every captured trace once (the commit is shared by the forms), the fused form's first; none on the eager
+        (hybrid) chain, whose forms hold the eager bodies' pseudo ids."""
 
+        if self.eager_bodies is not None:
+            return []
         ids: list[int] = []
         for traces in (self.traces, self.split_traces, self.sampled_traces):
             if traces is not None:
@@ -3592,7 +3595,15 @@ class Qwen38TracedChain:
                 # U6: the eager pass loop's stand-ins hold no captured tensor: release what a body left live
                 self.mtp.eager_bodies.release()
                 self.mtp.eager_bodies = None
-                for name in ("verify_output", "split_verify_output", "sampled_verify_output", "head_output"):
+                for name in (
+                    "traces",
+                    "split_traces",
+                    "sampled_traces",
+                    "verify_output",
+                    "split_verify_output",
+                    "sampled_verify_output",
+                    "head_output",
+                ):
                     setattr(self.mtp, name, None)
         if self.misses_forbidden:
             mesh.set_program_cache_misses_allowed(True)

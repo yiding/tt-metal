@@ -504,3 +504,143 @@ def test_slab_linears_split_rows_only_where_one_call_overflows_l1() -> None:
     up = dense.block_rows(2048, 384, flat, weight_dtype=ttnn.bfloat16)
     down = dense.block_rows(2048, flat, 384, weight_dtype=ttnn.bfloat16, out_dtype=ttnn.float32)
     assert (up, down) == ({1: 512, 2: 2048, 4: 2048}[TP_SIZE], 2048)
+
+
+# --------------------------------------------------------------------------- MTP rows (U6): the 49th layer
+
+
+class _MTPNamespace(str, Enum):
+    MTP = "mtp"
+
+
+class FakeMTPExtension:
+    """A chunk extension of the MTP-drafting chain: records the tokens it was given and the roots its rows ran on,
+    entering the MTP layer's MoE through the layer's streamer as the MTP layer's chunk body does."""
+
+    def __init__(self, rows: int, layer, log: list, *, slab_rows: int = 0) -> None:
+        self.rows, self.slab_rows, self.layer, self.log = rows, slab_rows, layer, log
+        self.alignment = SimpleNamespace(layer=layer)
+        self.pending = None
+
+    def reset_chunk(self):
+        self.log.append(("mtp-reset", self.rows))
+
+    def write_tokens(self, model, tokens):
+        assert len(tokens) == self.rows
+        self.pending = tuple(tokens)
+
+    def write_slab_tokens(self, model, tokens):
+        assert len(tokens) % LONG_CHUNK_ROWS == 0 and len(tokens) <= self.slab_rows
+        self.pending = tuple(tokens)
+
+    def _enter(self):
+        with self.layer.expert_streamer.layer(0, namespace="mtp") as packed:
+            return packed
+
+    def forward_chunk_rows(self, model, residual, *, rope_rows, qsa_chunk, qsa_chunk_constants, selectors):
+        assert qsa_chunk is not None and (selectors is None) == (self.rows != CHUNK_ROWS)
+        packed = self._enter()
+        self.log.append(("mtp-rows", self.rows, self.pending, residual, packed))
+
+    def forward_slab_rows(self, model, residual, *, rope_rows, position_scalar):
+        packed = self._enter()
+        self.log.append(("mtp-slab", len(self.pending), self.pending, residual, packed))
+
+    def finish_chunk(self, model, *, prefilled):
+        assert self.rows == CHUNK_ROWS
+        self.log.append(("mtp-finish", prefilled))
+
+
+@pytest.mark.parametrize("mtp_resident", (True, False))
+@pytest.mark.parametrize("count", (95, 300, 1000))
+def test_mtp_rows_run_after_layer_47_per_pass_with_the_tokens_one_ahead(monkeypatch, setup, count, mtp_resident):
+    """The MTP layer is the 49th layer: per pass, after layer 47 has run every pass, its rows on that pass's layer-47
+    output with the pass's tokens one position ahead (the last real row takes the following token, the padded tail
+    pads); a slab through the 128-row twin's slab form; its MoE resident or streamed as the 49th upload; the MTP layer's
+    hand-off after the model's."""
+
+    fake, world, model = setup
+    resident_layers = tuple(range(0, LAYERS, 3))
+    streamer, resident = make_streamer(monkeypatch, fake, resident_layers)
+    if mtp_resident:
+        resident.resident_layers = (*resident.resident_layers, ("mtp", 0))
+    short, long, slab = chunk_states()
+    log: list = []
+    mtp_layer = SimpleNamespace(namespace=_MTPNamespace.MTP, layer_index=0, expert_streamer="the hybrid owner")
+    mtp = FakeMTPExtension(CHUNK_ROWS, mtp_layer, log)
+    long_mtp = FakeMTPExtension(LONG_CHUNK_ROWS, mtp_layer, log, slab_rows=256)
+    finals = []
+    original_free = fake.deallocate
+
+    def free(tensor):
+        if isinstance(tensor, tuple) and len(tensor) == 3 and tensor[0] == LAYERS - 1:
+            finals.append(tensor)
+        original_free(tensor)
+
+    monkeypatch.setattr(fake, "deallocate", free)
+    tokens = list(range(1000, 1000 + count))
+    following = 77
+    prefill = streamed_module.Qwen38StreamedPrefill(
+        model, "mesh", SimpleNamespace(layers=[None] * LAYERS), short, streamer=streamer,
+        forced_step=lambda token, context: context, long_chunk_state=long, slab_state=slab, mtp=mtp, long_mtp=long_mtp,
+    )
+    with pytest.raises(ValueError, match="following"):
+        prefill.run(tokens, start_position=0, ple_context=None)
+    result = prefill.run(tokens, start_position=0, ple_context=None, following_token=following)
+    assert result.position == count and mtp_layer.expert_streamer == "the hybrid owner"  # restored
+    passes = streamed_module.plan_passes(tokens, 0, chunk_state=short, long_chunk_state=long, slab_state=slab)
+    rows_calls = [entry for entry in log if entry[0] in ("mtp-rows", "mtp-slab")]
+    assert len(rows_calls) == len(passes)
+    ahead = tokens[1:] + [following]
+    for item, call, final in zip(passes, rows_calls, finals):
+        expected = ahead[item.start : item.start + item.rows]
+        expected = tuple(expected + [streamed_module.CHUNK_PAD_TOKEN_ID] * (item.rows - len(expected)))
+        assert call[2] == expected, item
+        assert call[3] == final  # the pass's layer-47 output
+        if item.kind == "slab":
+            assert call[0] == "mtp-slab" and call[1] == item.rows
+        else:
+            assert call[0] == "mtp-rows" and call[1] == item.rows
+        packed = call[4]
+        assert (packed == (("resident", 0), ("resident-w2", 0))) == mtp_resident
+    # the MTP layer's MoE: resident, or streamed once per group as the last (49th) upload
+    uploads = [entry[1] for entry in fake.log if entry[0] == "upload"]
+    offloaded = [index for index in range(LAYERS) if index not in resident_layers]
+    assert uploads == offloaded + ([] if mtp_resident else [0])
+    assert result.streamed.uploads == len(offloaded) + (0 if mtp_resident else 1)
+    # resets before any pass, the hand-off after the model's
+    assert log[0] == ("mtp-reset", CHUNK_ROWS) and log[-1] == ("mtp-finish", count)
+    assert world.calls.index(("finish", CHUNK_ROWS, count)) >= 0
+
+
+def test_the_runner_passes_the_mtp_extensions_to_both_forms(monkeypatch, setup) -> None:
+    fake, world, model = setup
+    streamer, _ = make_streamer(monkeypatch, fake, ())
+    short, long, _slab = chunk_states()
+    calls = []
+
+    class Driver:
+        _chunk_positions = staticmethod(driver_module.Qwen38ChunkPrefill._chunk_positions)
+
+        def __init__(self, *args, **kwargs):
+            calls.append(("driver", kwargs.get("mtp"), kwargs.get("long_mtp")))
+
+        def run(self, token_ids, **kwargs):
+            calls.append(("driver-run", kwargs.get("following_token")))
+            return "pass-major"
+
+    monkeypatch.setattr(streamed_module, "Qwen38ChunkPrefill", Driver)
+    mtp_layer = SimpleNamespace(namespace=_MTPNamespace.MTP, layer_index=0, expert_streamer=None)
+    log: list = []
+    mtp, long_mtp = FakeMTPExtension(CHUNK_ROWS, mtp_layer, log), FakeMTPExtension(LONG_CHUNK_ROWS, mtp_layer, log)
+    chain = SimpleNamespace(
+        built_target=SimpleNamespace(model=model), mesh="mesh", state=SimpleNamespace(layers=[None] * LAYERS),
+        chunk_state=short, long_chunk_state=long, slab_state=None,
+        mtp=SimpleNamespace(chunk_extension=mtp, long_chunk_extension=long_mtp),
+    )
+    runner = streamed_module.streamed_prefill_runner(streamer, min_rows=256)
+    runner(chain, list(range(100)), start_position=0, ple_context=None, forced_step=None, following_token=5)
+    assert calls == [("driver", mtp, long_mtp), ("driver-run", 5)]
+    result = runner(chain, list(range(256)), start_position=0, ple_context=None, forced_step=lambda t, c: c,
+                    following_token=5)
+    assert result.position == 256 and [entry[0] for entry in log].count("mtp-rows") == 2

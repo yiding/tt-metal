@@ -63,6 +63,7 @@ def _lib() -> ctypes.CDLL:
         lib.q38_routed.argtypes = [vp, i, vp, i, i, vp, i, vp, i, vp]
         lib.q38_routed.restype = i
         lib.q38_set_prefetch.argtypes = [i]
+        lib.q38_set_order.argtypes = [i]
         lib.q38_group_bytes.argtypes = [i]
         lib.q38_group_bytes.restype = u64
         lib.q38_tile_map.argtypes = [i, vp]
@@ -84,10 +85,24 @@ def kernel_tile_map(which: str) -> torch.Tensor:
     return out
 
 
-def default_threads() -> int:
-    """All CPUs this process may run on, minus 2 (keeps a core for the ttnn host/dispatch threads)."""
+def _physical_cores(cpus) -> int:
+    cores = set()
+    for cpu in cpus:
+        base = Path(f"/sys/devices/system/cpu/cpu{cpu}/topology")
+        try:
+            cores.add((int((base / "physical_package_id").read_text()), int((base / "core_id").read_text())))
+        except (OSError, ValueError):
+            cores.add((0, cpu))
+    return len(cores)
 
-    return max(1, len(os.sched_getaffinity(0)) - 2)
+
+def default_threads() -> int:
+    """One worker per physical core this process may run on (24 here), capped at CPUs - 2. The routed MoE is
+    memory-bound: 20-24 workers already reach ~170 GB/s on this machine, and the SMT siblings stay free for the
+    ttnn host/dispatch threads and torch."""
+
+    cpus = os.sched_getaffinity(0)
+    return max(1, min(_physical_cores(cpus), len(cpus) - 2))
 
 
 def _spread_cpus(n: int) -> list[int]:
@@ -115,7 +130,9 @@ class Qwen38CpuMoE:
         cache_root: root of the BF4 cache (see ``cache_format.resolve_layer`` for the layouts understood).
         layers: flat MoE layer numbers to map (0..47 backbone, 48 the MTP layer; T4's convention).
         threads: worker threads including the caller (default ``default_threads()``).
-        pin: pin workers 1..n-1 to CPUs (one per core first). The caller (worker 0) is never pinned.
+        pin: pin workers 1..n-1 to CPUs (one per core first; the caller, worker 0, is never pinned). Off by
+            default: pinned workers cannot dodge other busy threads, and on a shared machine that costs far more
+            (p90 token 20-35 ms at 40-46 pinned workers) than it gains.
         spin_us: how long idle workers spin before sleeping on a futex. A call that finds them asleep pays the wake-up
             (tens of µs); ``wake()`` restarts the spin ahead of an expected call.
         populate: prefault the group shards' page tables at construction (MADV_POPULATE_READ, 8 threads; reads the
@@ -131,7 +148,7 @@ class Qwen38CpuMoE:
         layers: Iterable[int],
         threads: int | None = None,
         *,
-        pin: bool = True,
+        pin: bool = False,
         spin_us: float = 1000.0,
         populate: bool = True,
         resolver: Callable[[int], cache_format.LayerShards] | None = None,
@@ -223,7 +240,7 @@ class Qwen38CpuMoE:
         self = cls.__new__(cls)
         self._lib = _lib()
         self.layers = tuple(range(len(layer_pointers)))
-        self._create(threads, kwargs.pop("pin", True), kwargs.pop("spin_us", 1000.0))
+        self._create(threads, kwargs.pop("pin", False), kwargs.pop("spin_us", 1000.0))
         if kwargs:
             self.close()
             raise TypeError(f"unexpected arguments {sorted(kwargs)}")
@@ -246,10 +263,15 @@ class Qwen38CpuMoE:
         self._lib.q38_set_spin_us(self._handle, float(spin_us))
 
     def set_prefetch(self, tile_rows: int) -> None:
-        """Software prefetch distance in packed tile rows (2304 B each); 0 (default) relies on hardware prefetch.
+        """Software prefetch distance in packed tile rows (2304 B each; default 2, 0 = hardware prefetch only).
         Process-wide."""
 
         self._lib.q38_set_prefetch(int(tile_rows))
+
+    def set_order(self, mode: int) -> None:
+        """Work unit order: 0 largest first, 1 expert-major. Process-wide."""
+
+        self._lib.q38_set_order(int(mode))
 
     def wake(self) -> None:
         """Wake sleeping workers so they spin (``spin_us``) in time for the next ``routed`` call."""

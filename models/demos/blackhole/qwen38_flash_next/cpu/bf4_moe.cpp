@@ -20,7 +20,7 @@
 //   phase 2: down units (expert, ring core, output column group), each waits until its expert's h is ready; the last
 //            unit of a column group writes the score-weighted sum over the top-k slots of every row into out (fixed
 //            k order, so the result is bitwise independent of thread count and scheduling).
-// The call completes when every phase-2 unit is done. No worker has to check in: a worker that is asleep or
+// The call completes when every output column group is reduced. No worker has to check in: a worker that is asleep or
 // preempted when the call starts simply finds less (or no) work, so the call never waits for a thread that holds no
 // unit. No allocation in the hot path; all scratch is sized for R <= 32 rows at construction.
 
@@ -297,7 +297,10 @@ inline void tile_row(const uint8_t* rowp, const XT* const* x, int ka, int kb, __
 }
 
 // Software prefetch distance in tile rows (0 = rely on the hardware prefetchers). Tunable via q38_set_prefetch.
-std::atomic<int> g_prefetch_rows{0};
+// 2 measured best (1..3 within ~1-2%; 0 is 4-25% slower at 16-44 threads, 8 is worse than 2).
+std::atomic<int> g_prefetch_rows{2};
+// Unit order: 0 = largest first, 1 = expert-major. Tunable via q38_set_order.
+std::atomic<int> g_order_mode{0};
 
 inline void prefetch_tile_row(const Section& s, const uint8_t* base, int t) {
     const uint8_t* p = base + s.block_off[t / BLOCK_TILE_ROWS] + (t % BLOCK_TILE_ROWS) * TILE_ROW_BYTES;
@@ -508,12 +511,18 @@ struct Pool {
 struct alignas(64) WorkList {
     std::atomic<uint64_t> word{0};
     void publish(uint32_t limit) { word.store(uint64_t(limit) << 32, std::memory_order_release); }
-    // returns the claimed index or -1
-    int claim() {
+    // Claims up to `want` consecutive units ("guided": fewer while little is left); returns the first index and sets
+    // count, or returns -1. `ways` = threads competing.
+    int claim(int ways, int& count) {
         const uint64_t peek = word.load(std::memory_order_relaxed);
-        if (uint32_t(peek) >= uint32_t(peek >> 32)) return -1;  // exhausted: don't push the index further
-        const uint64_t w = word.fetch_add(1, std::memory_order_acquire);
-        return uint32_t(w) < uint32_t(w >> 32) ? int(uint32_t(w)) : -1;
+        const uint32_t idx = uint32_t(peek), limit = uint32_t(peek >> 32);
+        if (idx >= limit) return -1;  // exhausted: don't push the index further
+        const uint32_t want = std::clamp<uint32_t>((limit - idx) / uint32_t(4 * ways), 1u, 8u);
+        const uint64_t w = word.fetch_add(want, std::memory_order_acquire);
+        const uint32_t got = uint32_t(w), lim = uint32_t(w >> 32);
+        if (got >= lim) return -1;
+        count = int(std::min(want, lim - got));
+        return int(got);
     }
 };
 
@@ -575,7 +584,7 @@ struct Engine {
     uint32_t units2[MAX_PAIRS * W2_SECTIONS];
     int n1 = 0, n2 = 0;
     WorkList list1, list2;
-    alignas(64) std::atomic<int> remaining{0};  // phase-2 units not yet finished
+    alignas(64) std::atomic<int> remaining{0};  // output column groups not yet reduced into out
     PaddedCounter cnt1[MAX_PAIRS];
     PaddedCounter cnt2[W2_SECTIONS];
     int order[MAX_PAIRS];
@@ -649,8 +658,10 @@ struct Engine {
             o[i] = ybuf + size_t(p0 + i) * HIDDEN;
         }
         run_section_rows<float>(tables().w2[sec], base, x, o, nr);
-        if (cnt2[sec].v.fetch_sub(1, std::memory_order_acq_rel) == 1) reduce_group(sec);
-        remaining.fetch_sub(1, std::memory_order_acq_rel);
+        if (cnt2[sec].v.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            reduce_group(sec);
+            remaining.fetch_sub(1, std::memory_order_acq_rel);
+        }
     }
 
     void reduce_group(int sec) {
@@ -670,13 +681,17 @@ struct Engine {
     }
 
     void run_job() {
-        for (int i; (i = list1.claim()) >= 0;) {
-            if (hidden_dtype == DT_BF16)
-                phase1_unit<uint16_t>(units1[i]);
-            else
-                phase1_unit<float>(units1[i]);
-        }
-        for (int i; (i = list2.claim()) >= 0;) phase2_unit(units2[i]);
+        const int ways = pool->nthreads;
+        int count = 0;
+        for (int i; (i = list1.claim(ways, count)) >= 0;)
+            for (int j = i; j < i + count; ++j) {
+                if (hidden_dtype == DT_BF16)
+                    phase1_unit<uint16_t>(units1[j]);
+                else
+                    phase1_unit<float>(units1[j]);
+            }
+        for (int i; (i = list2.claim(ways, count)) >= 0;)
+            for (int j = i; j < i + count; ++j) phase2_unit(units2[j]);
     }
 
     void wait_complete() {
@@ -757,12 +772,22 @@ struct Engine {
         }
         for (int u = 0; u < U; ++u) order[bucket[MAX_PAIRS - expert_nr[u]]++] = u;
 
-        // phase 1 units: big sections (8 pair, 320 tiles) and small (4 half, 160 tiles), merged by cost desc
         auto cost = [](int tiles, int nr) { return tiles * (3 + nr); };
         n1 = 0;
-        {
+        n2 = 0;
+        if (g_order_mode.load(std::memory_order_relaxed) == 1) {
+            // expert-major: each expert's sections back to back (big first), experts by pair count desc. Experts
+            // finish phase 1 one after another, so their down units can start while phase 1 drains.
+            for (int i = 0; i < U; ++i) {
+                const uint32_t u = uint32_t(order[i]) << 8;
+                for (int sec = 0; sec < W01_SECTIONS; ++sec) units1[n1++] = u | uint32_t(sec);
+                for (int q = 0; q < 16; ++q) units2[n2++] = u | uint32_t((q / 2) * 3 + (q % 2));
+                for (int c = 0; c < RING; ++c) units2[n2++] = u | uint32_t(c * 3 + 2);
+            }
+        } else {
+            // largest first: pair sections (320 tiles) and half sections (160 tiles) merged by cost
             int ia = 0, ib = 0;  // ia over (order x 8 pair sections), ib over (order x 4 half sections)
-            const int na = U * 8, nb = U * 4;
+            int na = U * 8, nb = U * 4;
             while (ia < na || ib < nb) {
                 const int ua = ia < na ? order[ia / 8] : -1;
                 const int ub = ib < nb ? order[ib / 4] : -1;
@@ -775,12 +800,8 @@ struct Engine {
                     ++ib;
                 }
             }
-        }
-        // phase 2 units: (core, column group 0/1) 80 tiles, (core, group 2) 40 tiles
-        n2 = 0;
-        {
-            int ia = 0, ib = 0;
-            const int na = U * 16, nb = U * 8;
+            // down: (core, column group 0/1) 80 tiles, (core, group 2) 40 tiles
+            ia = 0, ib = 0, na = U * 16, nb = U * 8;
             while (ia < na || ib < nb) {
                 const int ua = ia < na ? order[ia / 16] : -1;
                 const int ub = ib < nb ? order[ib / 8] : -1;
@@ -798,7 +819,7 @@ struct Engine {
         }
         for (int u = 0; u < U; ++u) cnt1[u].v.store(W01_SECTIONS + 1, std::memory_order_relaxed);
         for (int s = 0; s < W2_SECTIONS; ++s) cnt2[s].v.store(U, std::memory_order_relaxed);
-        remaining.store(n2, std::memory_order_relaxed);
+        remaining.store(W2_SECTIONS, std::memory_order_relaxed);
         // publish: phase 2 first (its units wait on their expert), then phase 1 (release orders the whole plan)
         list2.publish(uint32_t(n2));
         list1.publish(uint32_t(n1));
@@ -947,6 +968,7 @@ int q38_routed(void* h, int slot, const void* hidden, int hidden_dtype, int rows
 }
 
 void q38_set_prefetch(int tile_rows) { g_prefetch_rows.store(std::max(0, tile_rows)); }
+void q38_set_order(int mode) { g_order_mode.store(mode == 1 ? 1 : 0); }
 
 uint64_t q38_group_bytes(int which) { return which == 0 ? W01_GROUP_BYTES : W2_GROUP_BYTES; }
 

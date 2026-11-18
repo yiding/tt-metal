@@ -36,8 +36,6 @@ def _sha256(path: Path) -> str:
 
 
 def pack_layer(checkpoint, placement, layer: int, out_root: Path) -> dict:
-    import torch
-
     import ttnn
     from models.demos.blackhole.qwen38_flash_next.cpu.cache_format import group_shards_in_file
     from models.demos.blackhole.qwen38_flash_next.tt.moe import Qwen38MoEWeights

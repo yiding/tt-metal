@@ -3,8 +3,7 @@
 
 """Benchmark ``Qwen38CpuMoE`` on real BF4 group shards.
 
-    python -m models.demos.blackhole.qwen38_flash_next.cpu.bench --cache-root /data/models/qwen38-cache/t5-fixtures \\
-        --layers 0 47 --threads 16 24 32 40 44 46 48
+    python -m models.demos.blackhole.qwen38_flash_next.cpu.bench            # the note's full benchmark (~2 min)
 
 ``--layers`` real layers stand in for ``--virtual-layers`` (48) distinct ones: virtual layer v reads real layer
 ``layers[v % n]`` through its own mapping (own page-table entries, as distinct files would), and each call routes to
@@ -21,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import statistics
 import time
 
@@ -41,6 +41,23 @@ def _routing(generator, rows, shared=0):
         out.append(torch.cat([first[:shared], rest]))
     scores = torch.rand(rows, 10, generator=generator) + 0.05
     return torch.stack(out).to(torch.int32), (scores / scores.sum(1, keepdim=True)).float()
+
+
+def _loadavg() -> str:
+    return " ".join(open("/proc/loadavg").read().split()[:3])
+
+
+def _busy(seconds: float = 1.0) -> float:
+    """Fraction of all CPUs busy (any process) over ``seconds``, from /proc/stat."""
+
+    def snap():
+        v = list(map(int, open("/proc/stat").readline().split()[1:]))
+        return sum(v), v[3] + v[4]
+
+    t0, i0 = snap()
+    time.sleep(seconds)
+    t1, i1 = snap()
+    return 1 - (i1 - i0) / max(1, t1 - t0)
 
 
 def _stats(samples_s):
@@ -147,20 +164,26 @@ def bench_interference(cpu: Qwen38CpuMoE, virtual: int, args) -> dict:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--cache-root", required=True)
-    parser.add_argument("--layers", type=int, nargs="+", required=True)
+    parser.add_argument("--cache-root", default="/data/models/qwen38-cache/t5-fixtures")
+    parser.add_argument("--layers", type=int, nargs="+", default=[0, 47])
     parser.add_argument("--virtual-layers", type=int, default=48)
-    parser.add_argument("--threads", type=int, nargs="+", default=[48])
-    parser.add_argument("--tokens", type=int, default=20)
+    parser.add_argument("--threads", type=int, nargs="+", default=[8, 16, 20, 24, 32, 40, 44, 46])
+    parser.add_argument("--tokens", type=int, default=30)
     parser.add_argument("--calls", type=int, default=200)
     parser.add_argument("--spin-us", type=float, default=1000.0)
-    parser.add_argument("--no-pin", action="store_true")
-    parser.add_argument("--prefetch", type=int, default=0, help="software prefetch distance in tile rows")
-    parser.add_argument("--interference", action="store_true")
+    parser.add_argument("--pin", action="store_true", help="pin workers (default: unpinned)")
+    parser.add_argument("--prefetch", type=int, default=None, help="software prefetch distance in tile rows")
+    parser.add_argument("--order", type=int, default=None, help="unit order: 0 largest first, 1 expert-major")
+    parser.add_argument("--no-interference", action="store_true", help="skip the torch/sleep interference runs")
     parser.add_argument("--torch-threads", type=int, nargs="+", default=[24, 8])
     parser.add_argument("--json", default=None)
     args = parser.parse_args()
 
+    print(
+        f"loadavg before: {_loadavg()} busy {_busy():.0%} | OMP_WAIT_POLICY={os.environ.get('OMP_WAIT_POLICY')} "
+        f"torch threads {torch.get_num_threads()}",
+        flush=True,
+    )
     real = {layer: cache_format.resolve_layer(args.cache_root, layer) for layer in args.layers}
     resolver = lambda v: real[args.layers[v % len(args.layers)]]  # noqa: E731
     results = []
@@ -169,17 +192,21 @@ def main():
             None,
             layers=range(args.virtual_layers),
             threads=threads,
-            pin=not args.no_pin,
+            pin=args.pin,
             spin_us=args.spin_us,
             resolver=resolver,
             share_mappings=False,
         ) as cpu:
-            cpu.set_prefetch(args.prefetch)
+            if args.prefetch is not None:
+                cpu.set_prefetch(args.prefetch)
+            if args.order is not None:
+                cpu.set_order(args.order)
             r = bench_engine(cpu, args.virtual_layers, args)
-            if args.interference:
+            if not args.no_interference:
                 r["interference"] = bench_interference(cpu, args.virtual_layers, args)
-        r["pin"] = not args.no_pin
+        r["pin"] = args.pin
         r["prefetch"] = args.prefetch
+        r["order"] = args.order
         results.append(r)
         tok = r["token"]
         print(
@@ -190,8 +217,9 @@ def main():
             f"wrapper {r['wrapper_R0']['median_us']:.1f} us | hot R1 {r['hot_R1']['median_us']:.1f} us",
             flush=True,
         )
-        if args.interference:
+        if not args.no_interference:
             print("   interference:", {k: round(v["median_us"], 1) for k, v in r["interference"].items()}, flush=True)
+    print(f"loadavg after: {_loadavg()} busy {_busy():.0%}", flush=True)
     if args.json:
         with open(args.json, "w") as f:
             json.dump(results, f, indent=1)

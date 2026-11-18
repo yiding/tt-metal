@@ -2836,6 +2836,25 @@ class Qwen38TTNNTextModel:
             ttnn.end_trace_capture(self.mesh_device, trace_id, cq_id=cq_id)
         return trace_id
 
+    def capture_prefill_chunk_segmented(
+        self,
+        chunk_state: Qwen38TTNNTextModelChunkState,
+        state: Qwen38TTNNTextModelGenericState,
+        *,
+        recorder,
+        guard: Callable[[str], AbstractContextManager[Any]],
+        gdn_step_anchor: bool = False,
+        mtp=None,
+    ) -> Qwen38SegmentedTrace:
+        """:meth:`capture_prefill_chunk` as a segmented trace (the hybrid TP1 / TP2 model): every host-routed MoE layer
+        of the chunk body cuts it (the caller routes the expert streamer's host-routed layers to ``recorder``)."""
+
+        with corruptible_allocation_scope(self.mesh_device):
+            with recorder.capture(f"prefill chunk {chunk_state.rows} rows") as trace:
+                with guard(f"segmented prefill chunk {chunk_state.rows} capture"):
+                    self.forward_prefill_chunk_generic(chunk_state, state, gdn_step_anchor=gdn_step_anchor, mtp=mtp)
+        return trace
+
     def finish_prefill(
         self,
         state: Qwen38TTNNTextModelGenericState,

@@ -186,6 +186,11 @@ class Qwen38ChunkPrefill:
             "short": (self.chunk_state, self.chunk_trace_id),
         }[kind]
         if trace_id is not None:
+            replay = getattr(trace_id, "replay", None)
+            if replay is not None:
+                # a segmented trace (TP1 / TP2, ttnn/segments.py): its replayer services the offloaded layers' cuts
+                replay(blocking=blocking)
+                return
             ttnn._ttnn_execute_trace(self.mesh, trace_id, cq_id=0, blocking=blocking)
             return
         short = kind == "short"

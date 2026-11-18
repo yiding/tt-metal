@@ -580,8 +580,13 @@ def test_residency_budget_keeps_the_decode_trace_reserve(monkeypatch) -> None:
         )
     monkeypatch.delenv(hybrid.DECODE_ENV, raising=False)
     monkeypatch.delenv(hybrid.TRACE_RESERVE_ENV, raising=False)
-    assert hybrid.decode_traced_from_env()
-    assert hybrid.trace_reserve_bytes_per_device(2) == hybrid.DECODE_TRACE_RESERVE_BYTES_PER_DEVICE[2] > 0
+    monkeypatch.delenv(hybrid.CHUNK_TRACES_ENV, raising=False)
+    assert hybrid.decode_traced_from_env() and hybrid.chunk_traces_from_env() and hybrid.decode_overlap_from_env()
+    decode, chunks = hybrid.DECODE_TRACE_RESERVE_BYTES_PER_DEVICE[2], hybrid.CHUNK_TRACE_RESERVE_BYTES_PER_DEVICE[2]
+    assert hybrid.trace_reserve_bytes_per_device(2) == decode + chunks and decode > 0 and chunks > 0
+    assert hybrid.trace_reserve_bytes_per_device(2, chunks=False) == decode
+    monkeypatch.setenv(hybrid.CHUNK_TRACES_ENV, "0")
+    assert hybrid.trace_reserve_bytes_per_device(2) == decode
     monkeypatch.setenv(hybrid.TRACE_RESERVE_ENV, "64")
     assert hybrid.trace_reserve_bytes_per_device(1) == 64 << 20
     monkeypatch.setenv(hybrid.DECODE_ENV, "eager")
@@ -589,3 +594,38 @@ def test_residency_budget_keeps_the_decode_trace_reserve(monkeypatch) -> None:
     monkeypatch.setenv(hybrid.DECODE_ENV, "bogus")
     with pytest.raises(ValueError):  # allow-pytest.raises: contract
         hybrid.decode_traced_from_env()
+
+
+def test_segmented_chunk_handle_replays_every_segment_and_the_driver_calls_it(fake_ttnn, monkeypatch) -> None:
+    """A segmented chunk body is a replay handle (``Qwen38SegmentedReplay``): the chunk driver's ``_run_chunk`` calls
+    its ``replay`` instead of ``execute_trace``; a trace with pauses is refused."""
+
+    from models.demos.blackhole.qwen38_flash_next.tools import qwen38_prefill_driver as driver
+
+    recorder = segments.Qwen38SegmentRecorder(mesh_device=object())
+    with recorder.capture("chunk 32") as trace:
+        recorder.host_routed_cut(fake_moe(9, rows=32), Qwen38HostRoutedExperts(9, mock.Mock()), SimpleNamespace(name="rb"))
+    replayer = mock.Mock()
+    replayer.run.return_value = trace.segments
+    synchronized = []
+    monkeypatch.setattr(segments.ttnn, "synchronize_device", lambda mesh: synchronized.append(mesh))
+    handle = segments.Qwen38SegmentedReplay(trace, replayer)
+    assert handle.trace_ids == (100, 101)
+    handle.replay(blocking=False)
+    handle.replay(blocking=True)
+    assert replayer.run.call_args_list == [mock.call(trace), mock.call(trace)] and synchronized == [replayer.mesh_device]
+    replayer.run.return_value = 1
+    with pytest.raises(segments.Qwen38SegmentError, match="stopped"):  # allow-pytest.raises: contract
+        handle.replay()
+    with recorder.capture("paused") as paused:
+        recorder.pause("p")
+    with pytest.raises(segments.Qwen38SegmentError, match="pauses"):  # allow-pytest.raises: contract
+        segments.Qwen38SegmentedReplay(paused, replayer)
+
+    prefill = object.__new__(driver.Qwen38ChunkPrefill)
+    chunk_handle = mock.Mock(spec=["replay", "trace_ids"])
+    prefill.chunk_state, prefill.chunk_trace_id = object(), chunk_handle
+    prefill.long_chunk_state = prefill.long_chunk_trace_id = prefill.slab_state = prefill.slab_trace_id = None
+    monkeypatch.setattr(driver.ttnn, "_ttnn_execute_trace", mock.Mock(side_effect=AssertionError("not a trace id")))
+    prefill._run_chunk(blocking=True, kind="short")
+    chunk_handle.replay.assert_called_once_with(blocking=True)

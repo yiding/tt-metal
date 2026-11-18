@@ -422,6 +422,31 @@ class Qwen38SegmentReplayer:
         counters.write_ns += written - imaged
 
 
+class Qwen38SegmentedReplay:
+    """A segmented trace without pauses as a trace handle for a driver that replays a whole body (the chunk driver's
+    ``_run_chunk``): ``replay(blocking=)`` runs every segment and services its cuts; ``trace_ids`` lists its traces."""
+
+    def __init__(self, trace: Qwen38SegmentedTrace, replayer: Qwen38SegmentReplayer) -> None:
+        if trace.pause_cursors():
+            raise Qwen38SegmentError(f"segmented trace {trace.label!r} has pauses: replay it with the replayer")
+        self.trace = trace
+        self.replayer = replayer
+
+    @property
+    def trace_ids(self) -> tuple[int, ...]:
+        return tuple(self.trace.trace_ids)
+
+    def replay(self, *, blocking: bool = False) -> None:
+        end = self.replayer.run(self.trace)
+        if end != self.trace.segments:
+            raise Qwen38SegmentError(f"segmented trace {self.trace.label!r} stopped at segment {end}")
+        if blocking:
+            ttnn.synchronize_device(self.replayer.mesh_device)
+
+    def __repr__(self) -> str:
+        return f"Qwen38SegmentedReplay({self.trace.label!r}, segments={self.trace.segments})"
+
+
 __all__ = [
     "CUT_KINDS",
     "HOST_ROUTED",
@@ -432,5 +457,6 @@ __all__ = [
     "Qwen38SegmentError",
     "Qwen38SegmentRecorder",
     "Qwen38SegmentReplayer",
+    "Qwen38SegmentedReplay",
     "Qwen38SegmentedTrace",
 ]

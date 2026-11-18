@@ -50,6 +50,9 @@ TRACE_RESERVE_ENV = "QWEN38_HYBRID_TRACE_RESERVE_MIB"
 # The traced decode's overlap of each offloaded layer's shared expert with the host's read and routed sum (needs a
 # second command queue for the reads): "1" (default) or "0".
 DECODE_OVERLAP_ENV = "QWEN38_HYBRID_DECODE_OVERLAP"
+# The traced decode chain's 32- and 128-row prefill chunks as segmented traces too (the short prompts' pass-major
+# prefill, below the streamed prefill's threshold): "1" (default) or "0" (eager chunk bodies).
+CHUNK_TRACES_ENV = "QWEN38_HYBRID_CHUNK_TRACES"
 # DRAM per device kept free beyond the persistent allocations for the eager bodies' transients (decode, the 32- and
 # 128-row chunks); see the lab note for the measured headroom.
 DEFAULT_WORKSPACE_BYTES_PER_DEVICE = 2 << 30
@@ -63,6 +66,8 @@ CPU_MAX_ROWS = 32  # Qwen38CpuMoE.routed rows per call
 # The segmented decode traces' DRAM per device (4 GDN residues x the whole step, composed chains: every fused kernel
 # refused at TP1 / TP2), measured on the chain open (TP2, 17 offloaded layers: 219 MB; TP1, 37: 258 MB), rounded up.
 DECODE_TRACE_RESERVE_BYTES_PER_DEVICE = {1: 320 << 20, 2: 256 << 20, 4: 0}
+# The 32- and 128-row chunk bodies' segmented traces (QWEN38_HYBRID_CHUNK_TRACES), on top.
+CHUNK_TRACE_RESERVE_BYTES_PER_DEVICE = {1: 160 << 20, 2: 160 << 20, 4: 0}
 
 
 def expert_layer_bytes_per_device(tp_size: int = TP_SIZE) -> int:
@@ -200,10 +205,22 @@ def decode_overlap_from_env() -> bool:
     return value == "1"
 
 
-def trace_reserve_bytes_per_device(tp_size: int = TP_SIZE, *, traced: bool | None = None) -> int:
-    """DRAM per device the segmented decode traces take after the placement (trace buffers, the readbacks, the
-    retained HEAD handoffs): ``QWEN38_HYBRID_TRACE_RESERVE_MIB`` when set, else the measured composed-chain size at
-    this TP (fused kernels only shrink it); 0 for the eager decode."""
+def chunk_traces_from_env() -> bool:
+    """``QWEN38_HYBRID_CHUNK_TRACES``: ``1`` (default) or ``0``."""
+
+    value = (os.environ.get(CHUNK_TRACES_ENV) or "1").strip()
+    if value not in ("0", "1"):
+        raise ValueError(f"{CHUNK_TRACES_ENV} must be 0 or 1, got {value!r}")
+    return value == "1"
+
+
+def trace_reserve_bytes_per_device(
+    tp_size: int = TP_SIZE, *, traced: bool | None = None, chunks: bool | None = None
+) -> int:
+    """DRAM per device the segmented traces take after the placement (trace buffers, the readbacks, the retained HEAD
+    handoffs): ``QWEN38_HYBRID_TRACE_RESERVE_MIB`` when set, else the measured composed-chain size at this TP (fused
+    kernels only shrink it) of the decode traces and, with ``chunks`` (default: ``QWEN38_HYBRID_CHUNK_TRACES``), the
+    32- / 128-row chunk traces; 0 for the eager decode."""
 
     if traced is None:
         traced = decode_traced_from_env()
@@ -215,7 +232,9 @@ def trace_reserve_bytes_per_device(tp_size: int = TP_SIZE, *, traced: bool | Non
         if mib < 0:
             raise ValueError(f"{TRACE_RESERVE_ENV} must be non-negative, got {value!r}")
         return int(mib * (1 << 20))
-    return DECODE_TRACE_RESERVE_BYTES_PER_DEVICE[tp_size]
+    if chunks is None:
+        chunks = chunk_traces_from_env()
+    return DECODE_TRACE_RESERVE_BYTES_PER_DEVICE[tp_size] + (CHUNK_TRACE_RESERVE_BYTES_PER_DEVICE[tp_size] if chunks else 0)
 
 
 def workspace_bytes_from_env(default: int | None = None) -> int:
@@ -477,6 +496,7 @@ def streamer_mesh_contract(streamer) -> Qwen38MeshContract:
 
 __all__ = [
     "DECODE_ENV",
+    "CHUNK_TRACE_RESERVE_BYTES_PER_DEVICE",
     "DECODE_TRACE_RESERVE_BYTES_PER_DEVICE",
     "DEFAULT_WORKSPACE_BYTES_PER_DEVICE",
     "TRACE_RESERVE_ENV",
@@ -488,6 +508,7 @@ __all__ = [
     "Qwen38ExpertResidencyPlan",
     "Qwen38HybridExperts",
     "Qwen38HybridRoutedCPU",
+    "chunk_traces_from_env",
     "decode_overlap_from_env",
     "decode_traced_from_env",
     "dram_free_bytes_per_device",

@@ -2051,6 +2051,7 @@ class Qwen38TracedChain:
     segment_replayer: Any = None
     segment_capture_ms: float = 0.0
     decode_trace_dram_bytes_per_bank: int | None = None
+    chunk_trace_dram_bytes_per_bank: int | None = None
     _segment_cursor: int | None = field(default=None, repr=False)
     _eager_head: Any = field(default=None, repr=False)
     closed: bool = field(default=False, repr=False)
@@ -2703,7 +2704,9 @@ class Qwen38TracedChain:
                     default=hybrid_module.SLAB_WORKSPACE_BYTES_PER_DEVICE if slab_forms else None
                 ),
                 # the segmented decode traces are captured after the placement: their DRAM is kept here
-                trace_bytes_per_device=hybrid_module.trace_reserve_bytes_per_device(traced=segmented_decode),
+                trace_bytes_per_device=hybrid_module.trace_reserve_bytes_per_device(
+                    traced=segmented_decode, chunks=chunked_prefill and hybrid_module.chunk_traces_from_env()
+                ),
             )
             synchronize()
             chain.expert_residency = resident_owner.summary()
@@ -3055,6 +3058,9 @@ class Qwen38TracedChain:
             recorder = segments_module.Qwen38SegmentRecorder(
                 mesh, cq_id=0, overlap=read_cq is not None, clock_ns=clock_ns
             )
+            chain.segment_replayer = segments_module.Qwen38SegmentReplayer(
+                mesh, cq_id=0, read_cq_id=read_cq, wake=resident_owner.wake, clock_ns=clock_ns
+            )
             marker("before-chat-segmented-captures")
             dram_before_captures = dram_allocated_per_bank()
             with resident_owner.segmented(recorder):
@@ -3088,6 +3094,42 @@ class Qwen38TracedChain:
             chain.segment_capture_ms = sum(capture.trace.capture_ns for capture in chain.segment_captures) / 1e6
             chain.capture_ms = chain.segment_capture_ms
             chain.decode_trace_dram_bytes_per_bank = dram_allocated_per_bank() - dram_before_captures
+            if chunked_prefill and hybrid_module.chunk_traces_from_env():
+                # The 32- and 128-row chunk bodies (the short prompts' pass-major prefill) as segmented traces too,
+                # after the decode captures on the same generic state, as the traced chain's chunk traces.
+                marker("before-chat-segmented-chunk-captures")
+                dram_before_chunks = dram_allocated_per_bank()
+                model.reset_chunk_state_inplace(state, chunk_state)
+                for chunk in (chunk_state, long_chunk_state):
+                    if chunk is not None:
+                        for tensor in (chunk.token_row, chunk.ple_rows.embedding_rows, chunk.accepted):
+                            acknowledge_corruptible(tensor)
+                with resident_owner.segmented(recorder):
+                    for attribute, chunk, anchor in (
+                        ("chunk_trace_id", chunk_state, chunk_gdn_step_anchor),
+                        ("long_chunk_trace_id", long_chunk_state, False),
+                    ):
+                        if chunk is None:
+                            continue
+                        chunk_trace = model.capture_prefill_chunk_segmented(
+                            chunk,
+                            state,
+                            recorder=recorder,
+                            guard=lambda label: resident_decode.forbid_trace_body_host_io_and_sync(
+                                phase=f"chat {label}"
+                            ),
+                            gdn_step_anchor=anchor,
+                        )
+                        setattr(chain, attribute, segments_module.Qwen38SegmentedReplay(chunk_trace, chain.segment_replayer))
+                        for cut in chunk_trace.cuts:
+                            if cut.readback is not None:
+                                acknowledge_corruptible(cut.readback)
+                        synchronize()
+                chain.chunk_capture_ms = chain.chunk_trace_id.trace.capture_ns / 1e6
+                if chain.long_chunk_trace_id is not None:
+                    chain.long_chunk_capture_ms = chain.long_chunk_trace_id.trace.capture_ns / 1e6
+                chain.chunk_trace_dram_bytes_per_bank = dram_allocated_per_bank() - dram_before_chunks
+                marker(f"after-chat-segmented-chunk-captures-dram-per-bank-{chain.chunk_trace_dram_bytes_per_bank}")
             layout = chain.segment_captures[0].trace
             marker(
                 f"after-chat-segmented-captures-segments-{layout.segments}-cuts-{layout.host_routed_cuts}-"
@@ -3104,11 +3146,8 @@ class Qwen38TracedChain:
                     f"program cache {after_capture} entries after the segmented captures vs "
                     f"{chain.program_cache_entries} before"
                 )
-            for trace_id in chain.segment_trace_ids():
+            for trace_id in chain.trace_ids():
                 TraceAllocationTracker.verify_before_replay(mesh, trace_id)
-            chain.segment_replayer = segments_module.Qwen38SegmentReplayer(
-                mesh, cq_id=0, read_cq_id=read_cq, wake=resident_owner.wake, clock_ns=clock_ns
-            )
             chain.reset_and_seed(SEED_TOKEN_ID)
             if chain.expert_residency is not None:
                 free, _banks, contiguous = hybrid_module.dram_free_bytes_per_device(mesh)
@@ -3120,6 +3159,11 @@ class Qwen38TracedChain:
                     "residues": len(chain.segment_captures),
                     "capture_ms": chain.segment_capture_ms,
                     "trace_dram_bytes_per_bank": chain.decode_trace_dram_bytes_per_bank,
+                    "chunk_traces": {
+                        name: None if handle is None else handle.trace.summary()
+                        for name, handle in (("32", chain.chunk_trace_id), ("128", chain.long_chunk_trace_id))
+                    },
+                    "chunk_trace_dram_bytes_per_bank": chain.chunk_trace_dram_bytes_per_bank,
                 }
 
         # Pre-capture reset, the tracker's acknowledgements of every host- or trace-written buffer, then the miss
@@ -3442,9 +3486,11 @@ class Qwen38TracedChain:
             self.head_trace_ids
             + self.tail_trace_ids
             + [
-                trace_id
+                traced
                 for trace_id in (self.chunk_trace_id, self.long_chunk_trace_id, self.slab_trace_id)
                 if trace_id is not None
+                # a segmented chunk (TP1 / TP2) is a replay handle over its segments' traces
+                for traced in getattr(trace_id, "trace_ids", (trace_id,))
             ]
             + ([] if self.mtp is None else self.mtp.captured_trace_ids())
             + self.segment_trace_ids()
@@ -3486,6 +3532,11 @@ class Qwen38TracedChain:
             self.misses_forbidden = False
         for capture in self.segment_captures:
             capture.trace.release(mesh)  # the segments' traces, then the readbacks they write
+        for name in ("chunk_trace_id", "long_chunk_trace_id"):
+            handle = getattr(self, name)
+            if isinstance(handle, segments_module.Qwen38SegmentedReplay):
+                handle.trace.release(mesh)
+                setattr(self, name, None)
         for trace_id in self.trace_ids():
             ttnn.release_trace(mesh, trace_id)
         self.head_trace_ids.clear()

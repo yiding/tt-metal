@@ -22,8 +22,6 @@ void kernel_main() {
     constexpr uint32_t tile_bytes = 2048;
 #ifdef SHARED_TILES_PER_CORE
     constexpr uint32_t tiles_per_core = SHARED_TILES_PER_CORE;
-#else
-    constexpr uint32_t tiles_per_core = 1;
 #endif
     constexpr auto intermediate_args = TensorAccessorArgs<0, 0>();
     constexpr auto sigmoid_args = TensorAccessorArgs<
@@ -35,6 +33,7 @@ void kernel_main() {
     const Noc noc;
     DataflowBuffer intermediate_tile(cb_inter);
     DataflowBuffer sigmoid_tile(cb_sig_bcast);
+#ifdef SHARED_TILES_PER_CORE
     for (uint32_t t = tile; t < tile + tiles_per_core; ++t) {
         intermediate_tile.wait_front(1);
         noc.async_write(intermediate_tile, intermediate, tile_bytes, {}, {.page_id = t});
@@ -51,4 +50,20 @@ void kernel_main() {
             sigmoid_tile.pop_front(1);
         }
     }
+#else
+    // TP4 (one tile per core): the validated order, both writes behind one barrier
+    {
+        intermediate_tile.wait_front(1);
+        noc.async_write(intermediate_tile, intermediate, tile_bytes, {}, {.page_id = tile});
+        if (has_scalar) {
+            sigmoid_tile.wait_front(1);
+            noc.async_write(sigmoid_tile, sigmoid, tile_bytes, {}, {.page_id = 0});
+        }
+        noc.async_write_barrier();
+        intermediate_tile.pop_front(1);
+        if (has_scalar) {
+            sigmoid_tile.pop_front(1);
+        }
+    }
+#endif
 }

@@ -25,8 +25,6 @@ void kernel_main() {
     constexpr uint32_t tile_bytes = 2048;
 #ifdef SHARED_TILES_PER_CORE
     constexpr uint32_t tiles_per_core = SHARED_TILES_PER_CORE;  // TP2 / TP1: this core's tiles from `tile` on
-#else
-    constexpr uint32_t tiles_per_core = 1;
 #endif
 
     constexpr auto gate_up_scalar_args = TensorAccessorArgs<0, 0>();
@@ -37,6 +35,7 @@ void kernel_main() {
     DataflowBuffer up(cb_up);
     DataflowBuffer scalar(cb_scalar);
 
+#ifdef SHARED_TILES_PER_CORE
     for (uint32_t t = tile; t < tile + tiles_per_core; ++t) {
         gate.reserve_back(1);
         up.reserve_back(1);
@@ -62,4 +61,29 @@ void kernel_main() {
             scalar.push_back(1);
         }
     }
+#else
+    // TP4 (one tile per core): the validated order, the three reads behind one barrier
+    {
+        gate.reserve_back(1);
+        up.reserve_back(1);
+        noc.async_read(gate_up_scalar, CoreLocalMem<uint32_t>(gate.get_write_ptr()), tile_bytes, {.page_id = tile}, {});
+        noc.async_read(
+            gate_up_scalar, CoreLocalMem<uint32_t>(up.get_write_ptr()), tile_bytes, {.page_id = gate_tiles + tile}, {});
+        if (has_scalar) {
+            scalar.reserve_back(1);
+            noc.async_read(
+                gate_up_scalar,
+                CoreLocalMem<uint32_t>(scalar.get_write_ptr()),
+                tile_bytes,
+                {.page_id = 2 * gate_tiles},
+                {});
+        }
+        noc.async_read_barrier();
+        gate.push_back(1);
+        up.push_back(1);
+        if (has_scalar) {
+            scalar.push_back(1);
+        }
+    }
+#endif
 }

@@ -9,7 +9,10 @@ file format under ``QWEN38_CPU_MOE_FIXTURES`` (default ``/data/models/qwen38-cac
 ``python -m models.demos.blackhole.qwen38_flash_next.cpu.fixtures``); they skip otherwise.
 """
 
+import mmap
 import os
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -165,6 +168,87 @@ def test_deterministic_across_threads_and_inputs(synthetic):
     with Qwen38CpuMoE.from_pointers([synthetic.pointers()], threads=4) as cpu:
         single = cpu.routed(0, hidden[3:4], indices[3:4], scores[3:4])
     assert torch.equal(single[0], outs[0][3])
+
+
+@pytest.fixture(scope="module")
+def zero_layer():
+    """Full-size group shards of lazily mapped zero pages (cheap): for lifecycle tests where values don't matter."""
+
+    import numpy as np
+
+    maps = [mmap.mmap(-1, W01_BYTES) for _ in range(4)] + [mmap.mmap(-1, W2_BYTES) for _ in range(4)]
+    ptrs = [np.frombuffer(m, dtype=np.uint8).ctypes.data for m in maps]
+    yield (ptrs[:4], ptrs[4:])
+    del ptrs
+    for m in maps:
+        m.close()
+
+
+def test_close_races_late_workers_stress(zero_layer):
+    """create / call / close loops with sleeping workers (spin 0: every call wakes them, some only after the call is
+    done) under a background torch load. Before the fix a late worker read the engine's thread pool after
+    ``close()`` had started freeing it and segfaulted within ~100 iterations on a busy machine."""
+
+    stop = threading.Event()
+
+    def load():  # torch releases the GIL inside mm: keeps the CPUs busy so worker wake-ups land late
+        a = torch.randn(512, 512)
+        while not stop.is_set():
+            torch.mm(a, a)
+
+    loader = threading.Thread(target=load, daemon=True)
+    loader.start()
+    hidden, out = torch.randn(1, 2560), torch.empty(1, 2560)
+    generator = torch.Generator().manual_seed(9)
+    counts = (2, 5, 16, max(2, (os.cpu_count() or 8) - 1))
+    deadline = time.monotonic() + 4.0
+    iterations = 0
+    try:
+        while time.monotonic() < deadline or iterations < 40:
+            cpu = Qwen38CpuMoE.from_pointers([zero_layer], threads=counts[iterations % 4], spin_us=(0.0, 3.0)[iterations % 2])
+            for _ in range(1 + iterations % 3):
+                indices, scores = _routing(generator, 1)
+                cpu.routed(0, hidden, indices, scores, out=out)
+            if iterations % 3 == 0:
+                cpu.wake()
+            cpu.close()
+            cpu.close()  # idempotent
+            iterations += 1
+    finally:
+        stop.set()
+        loader.join()
+    assert iterations >= 40
+
+
+def test_close_while_another_thread_calls(zero_layer):
+    """close() from one thread waits for a routed() running in another; later calls raise instead of crashing."""
+
+    cpu = Qwen38CpuMoE.from_pointers([zero_layer], threads=8, spin_us=0)
+    hidden = torch.randn(4, 2560)
+    errors, done = [], threading.Event()
+
+    def caller():
+        generator = torch.Generator().manual_seed(1)
+        while True:
+            indices, scores = _routing(generator, 4)
+            try:
+                cpu.routed(0, hidden, indices, scores)
+            except RuntimeError as error:
+                errors.append(error)
+                break
+        done.set()
+
+    thread = threading.Thread(target=caller)
+    thread.start()
+    time.sleep(0.2)
+    cpu.close()
+    thread.join(timeout=10)
+    assert done.is_set() and errors and "closed" in str(errors[0])
+    assert cpu.closed
+    with pytest.raises(RuntimeError, match="closed"):
+        cpu.wake()
+    with pytest.raises(RuntimeError, match="closed"):
+        _ = cpu.threads
 
 
 def test_api_contracts(synthetic):

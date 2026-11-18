@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+import threading
 from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
 
@@ -176,6 +177,10 @@ class Qwen38CpuMoE:
     # -- setup -----------------------------------------------------------------------------------------------------
 
     def _create(self, threads: int | None, pin: bool, spin_us: float) -> None:
+        # Serializes routed/close/knobs: one call at a time per engine (the C++ plan is single-call), and close()
+        # never frees the engine under a running call.
+        self._lock = threading.Lock()
+        self._handle = None
         nthreads = default_threads() if threads is None else int(threads)
         if nthreads < 1:
             raise ValueError("threads must be >= 1")
@@ -255,12 +260,26 @@ class Qwen38CpuMoE:
 
     # -- runtime ---------------------------------------------------------------------------------------------------
 
+    def _live_handle(self) -> int:
+        """The engine handle; raises once closed (callers hold ``self._lock``)."""
+
+        handle = self._handle
+        if not handle:
+            raise RuntimeError("Qwen38CpuMoE is closed")
+        return handle
+
+    @property
+    def closed(self) -> bool:
+        return not getattr(self, "_handle", None)
+
     @property
     def threads(self) -> int:
-        return self._lib.q38_threads(self._handle)
+        with self._lock:
+            return self._lib.q38_threads(self._live_handle())
 
     def set_spin_us(self, spin_us: float) -> None:
-        self._lib.q38_set_spin_us(self._handle, float(spin_us))
+        with self._lock:
+            self._lib.q38_set_spin_us(self._live_handle(), float(spin_us))
 
     def set_prefetch(self, tile_rows: int) -> None:
         """Software prefetch distance in packed tile rows (2304 B each; default 2, 0 = hardware prefetch only).
@@ -276,7 +295,10 @@ class Qwen38CpuMoE:
     def wake(self) -> None:
         """Wake sleeping workers so they spin (``spin_us``) in time for the next ``routed`` call."""
 
-        self._lib.q38_wake(self._handle)
+        # Under the lock like everything that touches the engine: from another thread during a routed() call it
+        # just waits for that call (which wakes the workers anyway); it can never touch a closed engine.
+        with self._lock:
+            self._lib.q38_wake(self._live_handle())
 
     def routed(
         self,
@@ -324,27 +346,34 @@ class Qwen38CpuMoE:
             out = torch.empty((rows, HIDDEN), dtype=torch.float32)
         elif out.dtype != torch.float32 or tuple(out.shape) != (rows, HIDDEN) or not out.is_contiguous():
             raise ValueError(f"out must be a contiguous fp32 [{rows}, {HIDDEN}] tensor")
-        rc = self._lib.q38_routed(
-            self._handle,
-            slot,
-            hidden.data_ptr(),
-            hidden_code,
-            rows,
-            indices.data_ptr(),
-            index_code,
-            scores.data_ptr(),
-            score_code,
-            out.data_ptr(),
-        )
+        with self._lock:
+            rc = self._lib.q38_routed(
+                self._live_handle(),
+                slot,
+                hidden.data_ptr(),
+                hidden_code,
+                rows,
+                indices.data_ptr(),
+                index_code,
+                scores.data_ptr(),
+                score_code,
+                out.data_ptr(),
+            )
         if rc != 0:
             raise ValueError(f"Qwen38CpuMoE.routed failed ({rc}): {self._lib.q38_last_error().decode()}")
         return out
 
     def close(self) -> None:
-        handle = getattr(self, "_handle", None)
-        if handle:
-            self._handle = None
-            self._lib.q38_destroy(handle)
+        """Stop and join the workers, then free the engine and unmap the cache. Idempotent; waits for a running
+        ``routed`` call (from another thread) to finish. Any use afterwards raises ``RuntimeError``."""
+
+        lock = getattr(self, "_lock", None)
+        if lock is None:  # construction failed before the engine existed
+            return
+        with lock:
+            handle, self._handle = self._handle, None
+            if handle:
+                self._lib.q38_destroy(handle)
 
     def __enter__(self):
         return self

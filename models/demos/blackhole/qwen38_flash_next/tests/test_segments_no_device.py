@@ -641,9 +641,10 @@ def test_residency_budget_keeps_the_decode_trace_reserve(monkeypatch) -> None:
 @pytest.mark.parametrize(
     "tp, free, resident, measured_decode, measured_chunks",
     [
-        # free DRAM per device at the placement and the trace DRAM measured on the chain open (b4, 2026-11-18)
-        (2, 28_813_385_216, 32, 27_531_520 * 8, 20_017_152 * 8),
-        (1, 23_990_355_456, 11, 32_905_728 * 8, 22_804_736 * 8),
+        # free DRAM per device at the placement and the trace DRAM measured on the chain open (run b5, q38fn/main
+        # 26a7784e with the fused GDN family)
+        (2, 28_781_403_648, 32, 20_752_896 * 8, 18_519_296 * 8),
+        (1, 23_929_964_032, 11, 25_926_144 * 8, 21_313_792 * 8),
     ],
 )
 def test_trace_reserves_cover_the_measured_traces_and_keep_the_residency(

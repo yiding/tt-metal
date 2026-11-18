@@ -64,11 +64,12 @@ SLAB_WORKSPACE_BYTES_PER_DEVICE = 4 << 30
 STREAMING_SLOTS = 2
 CPU_MAX_ROWS = 32  # Qwen38CpuMoE.routed rows per call
 # The segmented decode traces' DRAM per device (4 GDN residues x the whole step with the overlap's two cuts per
-# offloaded layer; traces + readbacks), measured on the chain open: TP2 (16 offloaded layers) 220 MB = 210 MiB,
-# TP1 (37) 263 MB = 251 MiB; rounded up. TP2's total reserve keeps 32 resident layers (the budget has ~16 MB slack).
-DECODE_TRACE_RESERVE_BYTES_PER_DEVICE = {1: 288 << 20, 2: 256 << 20, 4: 0}
-# The 32- and 128-row chunk bodies' segmented traces (QWEN38_HYBRID_CHUNK_TRACES), on top: measured TP2 160 MB =
-# 153 MiB, TP1 182 MB = 174 MiB.
+# offloaded layer; traces + readbacks), measured on the chain open with the fused GDN family (q38fn/main 26a7784e):
+# TP2 (17 offloaded layers) 166 MB = 158 MiB, TP1 (37) 207 MB = 198 MiB (before it: 220 / 263 MB). Rounded up; every
+# MiB here is taken from the expert budget, which at TP2 keeps 32 resident layers by only ~50 MB.
+DECODE_TRACE_RESERVE_BYTES_PER_DEVICE = {1: 224 << 20, 2: 192 << 20, 4: 0}
+# The 32- and 128-row chunk bodies' segmented traces (QWEN38_HYBRID_CHUNK_TRACES), on top: measured with the fused
+# GDN TP2 148 MB = 141 MiB, TP1 171 MB = 163 MiB (before it: 160 / 182 MB).
 CHUNK_TRACE_RESERVE_BYTES_PER_DEVICE = {1: 192 << 20, 2: 160 << 20, 4: 0}
 
 

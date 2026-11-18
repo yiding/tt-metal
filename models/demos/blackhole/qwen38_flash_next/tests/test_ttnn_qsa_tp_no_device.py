@@ -298,17 +298,20 @@ def test_tp_layout_of_the_qsa_constants_and_weights(fake) -> None:
     assert state.kv_staging.shape == (1, 1, 32, KV_ROW_WIDTH)
     qsa.release_generic_state(state)
     # The fused programs follow the TP geometry (registry TP_ADMITTED: the tails at every TP, the score merge where
-    # there is something to merge); the merged projection weight is TP4's; the lane and MTP-verify bodies refuse their
-    # states at TP2/TP1.
+    # there is something to merge); the merged projection weight is TP4's; the lane body refuses its state at TP2/TP1.
+    # U6 (MTP): the composed verify body serves every TP, so its state allocates at TP2/TP1 too.
     assert fused.qsa_block.tp_admitted("qsa_main_tail")
     assert fused.qsa_block.tp_admitted("qsa_score_merge") == (TP_SIZE > 1)
     assert (qsa_module.FUSED_TP_ADMITTED, qsa_module.TP_COLLECTIVES) == (TP_SIZE == 4, TP_SIZE > 1)
     # the output reduce-scatter keeps its semaphores out of the L1 the chain's temporaries recycle (TP2 and TP4)
     assert qsa_module.REDUCE_SCATTER_KWARGS == ({"use_l1_small_for_semaphores": True} if TP_SIZE > 1 else {})
+    verify = qsa.allocate_verify_state()
+    for tensor in (verify.raw_history, verify.raw_rows):
+        assert tuple(tensor.shape) == (1, 1, qsa_module.CACHE_WRITE_ROWS, INDEX_HEAD_DIM)
+    qsa.release_verify_state(verify)
     if TP_SIZE != 4:
-        for allocate in (qsa.allocate_verify_state, lambda: qsa.allocate_lane_state(2)):
-            with pytest.raises(NotImplementedError, match="TP4 only"):
-                allocate()
+        with pytest.raises(NotImplementedError, match="TP4 only"):
+            qsa.allocate_lane_state(2)
 
 
 def _call_with_nones(program):

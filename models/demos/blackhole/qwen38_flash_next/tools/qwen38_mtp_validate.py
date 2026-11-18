@@ -183,6 +183,32 @@ def run(args: argparse.Namespace) -> None:
             )
             return entry
 
+        def device_margin(prompt: list[int], one_row: list[int], mtp: list[int], index: int | None):
+            """Where the MTP stream leaves the 1-row stream: the 1-row path's full logits there (teacher forced along
+            the 1-row stream, the chain's own 1-row TAIL): its top-2 ids and margin, and whether the MTP token is the
+            runner-up (a near-tie flipped by the verify rows' numerics)."""
+
+            if index is None or index >= min(len(one_row), len(mtp)) or session.sampling is None:
+                return None
+            position = len(prompt) + index - 1
+            rows = session.teacher_force(
+                prompt + one_row[:index], positions=[position], prefill_mode="chunked", full_logits=True
+            )
+            logits = rows.full_logits[position].reshape(-1).float()
+            values, ids = logits.topk(3)
+            result = {
+                "index": index,
+                "top3": [int(i) for i in ids],
+                "top3_logits": [round(float(v), 4) for v in values],
+                "margin": round(float(values[0] - values[1]), 4),
+                "one_row_token": one_row[index],
+                "mtp_token": mtp[index],
+                "mtp_is_runner_up": mtp[index] == int(ids[1]),
+                "mtp_token_gap": round(float(values[0] - logits[mtp[index]]), 4),
+            }
+            _log("device_margin", **result)
+            return result
+
         def compare(name: str, steps: int) -> dict[str, Any]:
             record = records[name]
             prompt = [int(token) for token in record["prompt_token_ids"]]
@@ -191,10 +217,14 @@ def run(args: argparse.Namespace) -> None:
             drafted = complete(prompt, steps, speculative=True)
             plain = complete(prompt, steps, speculative=False)
             reference = [int(t) for t in record["generated_token_ids"]][:steps]
+            divergence = first_divergence(drafted["token_ids"], plain["token_ids"])
             result = {
                 "mtp": drafted,
                 "one_row": plain,
-                "mtp_vs_one_row_first_divergence": first_divergence(drafted["token_ids"], plain["token_ids"]),
+                "mtp_vs_one_row_first_divergence": divergence,
+                "device_margin_at_mtp_vs_one_row": device_margin(
+                    prompt, plain["token_ids"], drafted["token_ids"], divergence
+                ),
                 "mtp_vs_record_first_divergence": first_divergence(drafted["token_ids"], reference),
                 "one_row_vs_record_first_divergence": first_divergence(plain["token_ids"], reference),
             }
@@ -242,11 +272,15 @@ def run(args: argparse.Namespace) -> None:
             prompt = (document * (args.long_rows // len(document) + 1))[: args.long_rows]
             drafted = complete(prompt, args.long_steps, speculative=True)
             plain = complete(prompt, args.long_steps, speculative=False)
+            divergence = first_divergence(drafted["token_ids"], plain["token_ids"])
             report["long"] = {
                 "prompt_tokens": len(prompt),
                 "mtp": drafted,
                 "one_row": plain,
-                "mtp_vs_one_row_first_divergence": first_divergence(drafted["token_ids"], plain["token_ids"]),
+                "mtp_vs_one_row_first_divergence": divergence,
+                "device_margin_at_mtp_vs_one_row": device_margin(
+                    prompt, plain["token_ids"], drafted["token_ids"], divergence
+                ),
             }
             _log(
                 "long",

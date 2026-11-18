@@ -1,14 +1,15 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
-"""Exact TP4 Qwen3.8-Flash-Next MTP input mixer::
+"""Exact Qwen3.8-Flash-Next MTP input mixer::
 
     e = fc_embedding(zero_centered_rms_norm(embedding))
     h = fc_hidden(zero_centered_rms_norm(residual.reshape(4, H)))
     output = h + e[:, None, :, :]
 
-Inputs and output are hidden-sharded over the ``1x4`` mesh; the projections are column-parallel, so the normalized
-activation is all-gathered before each linear.
+Inputs and output are hidden-sharded over the ``1 x TP`` mesh (``contracts.TP_SIZE``: 4, 2 or 1); the projections are
+column-parallel, so the normalized activation is all-gathered before each linear. Every collective goes through
+``contracts.TPCollectives`` (TP1: identities, no CCL); TP4 runs the same ``ttnn.all_gather`` calls as before.
 """
 
 from __future__ import annotations
@@ -28,18 +29,21 @@ from models.demos.blackhole.qwen38_flash_next.checkpoint import (
     Qwen38Checkpoint,
 )
 from models.demos.blackhole.qwen38_flash_next.config import CONFIG_SHA256, Qwen38Placement
-from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import require_tp4
 from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import (
     CHUNK_ROW_COUNTS,
     MESH_SHAPE,
+    TP_SIZE,
     Qwen38MeshContract,
     TensorPlacement,
+    TPCollectives,
+    mesh_cache_label,
     same_buffer,
 )
 from models.demos.blackhole.qwen38_flash_next.ttnn.decode_matmul import dense_dtype_tag, dense_math_fidelity_name
 
-TP_AXIS = 1
-TP_SIZE = 4
+# The TP-axis collectives through this module's ttnn (TP1: identities; see contracts.TPCollectives).
+_tp = TPCollectives(globals())
+
 HIDDEN_SIZE = 2560
 LOCAL_HIDDEN_SIZE = HIDDEN_SIZE // TP_SIZE
 RESIDUAL_BRANCHES = 4
@@ -147,7 +151,6 @@ def _cache_directory(
         raise ValueError("MTP input cache root cannot be a filesystem root")
     _require_lower_hex(tt_metal_sha, 40, label="tt_metal_sha")
     _require_lower_hex(ttnn_runtime_sha256, 64, label="ttnn_runtime_sha256")
-    physical = "-".join(str(value) for value in mesh_contract.physical_ids)
     path = (
         root
         / "mtp-input"
@@ -159,7 +162,7 @@ def _cache_directory(
         / f"config-{checkpoint.config.config_sha256}"
         / f"tt-metal-{tt_metal_sha}"
         / f"ttnn-runtime-{ttnn_runtime_sha256}"
-        / f"mesh-1x4-physical-{physical}"
+        / mesh_cache_label(mesh_contract.physical_ids)
     )
     path.mkdir(parents=True, exist_ok=True)
     return path
@@ -197,7 +200,7 @@ def _validate_checkpoint_contract(
         (device_index * LOCAL_HIDDEN_SIZE, (device_index + 1) * LOCAL_HIDDEN_SIZE) for device_index in range(TP_SIZE)
     )
     if tuple(placement.hidden_ranges) != expected_hidden_ranges:
-        raise ValueError(f"MTP input hidden placement must be contiguous TP4, got {placement.hidden_ranges}")
+        raise ValueError(f"MTP input hidden placement must be contiguous TP{TP_SIZE}, got {placement.hidden_ranges}")
     for tensor_name, (expected_dtype, expected_shape) in MTP_INPUT_TENSOR_SPECS.items():
         metadata = checkpoint.metadata(tensor_name)
         if metadata.dtype != expected_dtype or metadata.shape != expected_shape:
@@ -256,8 +259,26 @@ def _prepare_host_weights(tensors: Mapping[str, torch.Tensor]) -> dict[str, torc
     return prepared
 
 
+# The per-device geometry at each admitted TP width (hidden-sharded 2560 / TP).
+MTP_INPUT_STATIC_CONTRACTS = {
+    tp: (
+        tp,
+        2560,
+        2560 // tp,
+        4,
+        10240,
+        1.0e-6,
+        (1, 1, 1, 2560 // tp),
+        (1, 4, 1, 2560 // tp),
+        (1, 1, 4, 2560 // tp),
+        (1, 1, 2560, 2560 // tp),
+    )
+    for tp in (1, 2, 4)
+}
+
+
 def validate_mtp_input_static_contract() -> None:
-    """No-device proof of the released MTP input geometry and tensor names."""
+    """No-device proof of the released MTP input geometry and tensor names (TP4's pinned target unchanged)."""
 
     expected_specs = {
         "mtp.pre_fc_norm_embedding.weight": ("BF16", (2560,)),
@@ -278,7 +299,9 @@ def validate_mtp_input_static_contract() -> None:
         RESIDUAL_LOCAL_SHAPE,
         HIDDEN_NORM_SCALE_LOCAL_SHAPE,
         PROJECTION_LOCAL_SHAPE,
-    ) != (
+    ) != MTP_INPUT_STATIC_CONTRACTS[TP_SIZE]:
+        raise RuntimeError(f"MTP input TP{TP_SIZE} geometry drifted from the pinned target")
+    if MTP_INPUT_STATIC_CONTRACTS[4] != (
         4,
         2560,
         640,
@@ -319,7 +342,6 @@ class Qwen38TTNNMTPInputWeights:
         ttnn_runtime_sha256: str,
         projection_dtype=None,
     ) -> "Qwen38TTNNMTPInputWeights":
-        require_tp4("MTP drafting")
         mesh_contract.validate_mesh(mesh_device)
         if projection_dtype is None:
             projection_dtype = ttnn.bfloat16  # the production path
@@ -404,7 +426,7 @@ class Qwen38TTNNMTPInputWeights:
 
 
 class Qwen38TTNNMTPInput:
-    """One exact global-B1 TP4 MTP embedding/residual input fusion.
+    """One exact global-B1 MTP embedding/residual input fusion on the ``1 x TP`` mesh.
 
     Stateless; owns the resident weights until :meth:`deallocate`.
     """
@@ -507,12 +529,7 @@ class Qwen38TTNNMTPInput:
                 raise RuntimeError(
                     f"MTP {label} local RMS statistics have shape {_shape(stats)}, expected {stats_shape}"
                 )
-            gathered = ttnn.all_gather(
-                stats,
-                dim=3,
-                cluster_axis=TP_AXIS,
-                memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            )
+            gathered = _tp.all_gather(stats, dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG)
             gathered_shape = (*operation_shape[:-1], RMS_STATS_GLOBAL_WIDTH)
             self.mesh_contract.validate_tensor(gathered, placement=TensorPlacement.REPLICATED)
             if _shape(gathered) != gathered_shape:
@@ -556,12 +573,7 @@ class Qwen38TTNNMTPInput:
     def _all_gather(self, tensor, *, label: str, global_shape: tuple[int, ...]):
         gathered = None
         try:
-            gathered = ttnn.all_gather(
-                tensor,
-                dim=3,
-                cluster_axis=TP_AXIS,
-                memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            )
+            gathered = _tp.all_gather(tensor, dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG)
             self.mesh_contract.validate_tensor(gathered, placement=TensorPlacement.REPLICATED)
             if _shape(gathered) != global_shape:
                 raise RuntimeError(f"MTP {label} all-gather produced {_shape(gathered)}, expected {global_shape}")

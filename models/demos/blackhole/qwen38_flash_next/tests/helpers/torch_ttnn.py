@@ -1462,7 +1462,8 @@ class KVStream:
 
     def __init__(self, seed: int) -> None:
         torch.manual_seed(seed)
-        self.packed = [bf16_randn(VERIFY_CONTEXT, 512) for _ in range(TP)]  # [v | k] per position, one per device
+        # [v | k] per position, one per device (TP1: [v0 | v1 | k0 | k1], qsa.KV_ROW_WIDTH)
+        self.packed = [bf16_randn(VERIFY_CONTEXT, qsa_module.KV_ROW_WIDTH) for _ in range(TP)]
         self.raw = bf16_randn(VERIFY_CONTEXT, 128)  # replicated raw index keys
         self.cos, self.sin = bf16_randn(VERIFY_CONTEXT, 64, scale=0.7), bf16_randn(VERIFY_CONTEXT, 64, scale=0.7)
 
@@ -1527,10 +1528,11 @@ def run_qsa_verify_pass(
     )
     keys, values = [], []
     for device in range(TP):
-        packed = torch.zeros(32, 512, dtype=torch.bfloat16)
+        width, half = qsa_module.KV_ROW_WIDTH, qsa_module.LOCAL_KV_WIDTH
+        packed = torch.zeros(32, width, dtype=torch.bfloat16)
         packed[:rows] = stream.packed[device][position : position + rows]
-        values.append(packed[:, :256].reshape(1, 1, 32, 256).clone())
-        keys.append(packed[:, 256:].reshape(1, 1, 32, 256).clone())
+        values.append(packed[:, :half].reshape(1, 1, 32, half).clone())
+        keys.append(packed[:, half:].reshape(1, 1, 32, half).clone())
     module._write_packed_kv_verify(state, FakeTensor(keys, BF16, TILE, 1), FakeTensor(values, BF16, TILE, 1), verify)
     verify.deallocate()
 
@@ -1551,7 +1553,7 @@ def accept_pattern_rows(pattern: tuple[int, ...], ids: tuple[int, ...]):
 # --------------------------------------------------------------------------- the MTP draft stand-ins
 
 DRAFT_VOCAB = 64  # the stub model's vocabulary (ids stay small; the id plumbing is exact copies, not arithmetic)
-DRAFT_WIDTH = 640
+DRAFT_WIDTH = 2560 // TP  # the hidden shard per device
 
 
 class DraftWorld:

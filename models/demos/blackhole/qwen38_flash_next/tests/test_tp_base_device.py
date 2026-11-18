@@ -45,7 +45,6 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import (
     LONG_CHUNK_ROWS,
     MESH_SHAPE,
     TP_SIZE,
-    Qwen38TPUnsupported,
     replicate_tensor_2d_mesh_mapper,
 )
 from models.demos.blackhole.qwen38_flash_next.ttnn.decode_matmul import (
@@ -417,7 +416,8 @@ def test_builder_dense_tp_base(tp_harness, tmp_path):
     assert final_mixer.weights.namespace == "backbone" and gr.weights.block == "attn" and ple.weights.layer_index == 1
     with pytest.raises(RuntimeError, match="needs the routed experts"):
         builder.build_backbone_layer(0)
-    with pytest.raises(Qwen38TPUnsupported, match="MTP drafting runs only on the TP4"):
+    # MTP drafting serves at every TP (U6): like the backbone layers it needs the routed experts' owner
+    with pytest.raises(RuntimeError, match="needs the routed experts"):
         builder.build_mtp_components()
 
 

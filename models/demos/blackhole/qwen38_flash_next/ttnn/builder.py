@@ -1501,9 +1501,11 @@ class Qwen38TTNNBuilder:
             self._building_target = False
 
     def build_mtp_components(self) -> Qwen38TTNNMTPComponents:
-        """Build MTP components and close the shared resident owner on failure."""
+        """Build MTP components and close the shared resident owner on failure.
 
-        require_tp4("MTP drafting")
+        At TP1 / TP2 (U6) the hybrid expert owner serves the MTP layer's MoE (flat MoE layer 48) too: it joins the
+        residency map, so the hybrid placement must not have happened yet (the chat chain defers it)."""
+
         self._assert_resident_builder_usable()
         # Pure one-shot/precondition failures must not retire or mutate a live
         # previously published graph.
@@ -1527,6 +1529,8 @@ class Qwen38TTNNBuilder:
         self._building_mtp = True
         try:
             self.require_bf4_layers(namespace="mtp", layer_indices=(0,))
+            if isinstance(self.expert_streamer, Qwen38HybridExperts):
+                self.expert_streamer.require_mtp_layer()
             input_weights = Qwen38TTNNMTPInputWeights.from_checkpoint(
                 self.checkpoint,
                 self.placement,

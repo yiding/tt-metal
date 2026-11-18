@@ -12,6 +12,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import TP_SIZE
+
 from models.demos.blackhole.qwen38_flash_next.tests.helpers.torch_ttnn import (
     BF16,
     FP32,
@@ -27,6 +29,8 @@ from models.demos.blackhole.qwen38_flash_next.ttnn import embedding as embedding
 from models.demos.blackhole.qwen38_flash_next.ttnn import mtp as mtp_module
 from models.demos.blackhole.qwen38_flash_next.ttnn import mtp_v2
 from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import CHUNK_ROW_COUNTS, CHUNK_ROWS, LONG_CHUNK_ROWS
+
+LOCAL = 2560 // TP_SIZE  # the hidden shard per device
 
 
 def _rows(tensor: FakeTensor, start: int, stop: int) -> torch.Tensor:
@@ -60,11 +64,11 @@ def test_mtp_input_mixer_rows_are_bitwise_the_32_row_form_per_tile_and_the_one_r
     torch.manual_seed(95)
     embedding, residual = bf16_randn(1, 1, LONG_CHUNK_ROWS, 2560), bf16_randn(1, 4, LONG_CHUNK_ROWS, 2560)
     rows = mixer.rows(sharded(embedding), sharded(residual))
-    assert rows.shape == (1, 4, LONG_CHUNK_ROWS, 640) and rows.dtype is BF16
+    assert rows.shape == (1, 4, LONG_CHUNK_ROWS, LOCAL) and rows.dtype is BF16
     for tile in range(LONG_CHUNK_ROWS // CHUNK_ROWS):
         start, stop = tile * CHUNK_ROWS, (tile + 1) * CHUNK_ROWS
         short = mixer.rows(sharded(embedding[:, :, start:stop]), sharded(residual[:, :, start:stop]))
-        assert short.shape == (1, 4, CHUNK_ROWS, 640)
+        assert short.shape == (1, 4, CHUNK_ROWS, LOCAL)
         assert torch.equal(_rows(rows, start, stop).view(torch.int16), cat_shards(short, 3).view(torch.int16)), tile
     for row in (*range(CHUNK_ROWS), 32, 63, 64, 95, 96, 127):  # every row of the first tile
         one = mixer(sharded(embedding[:, :, row : row + 1]), sharded(residual[:, :, row : row + 1]))
@@ -105,7 +109,7 @@ class _FakeEmbedding:
         return embedding_module.Qwen38TTNNTokenEmbedding.host_token_rows(token_ids)
 
     def embed_device_token_rows(self, token_row):
-        return SimpleNamespace(shape=(1, 1, token_row.rows, 640), name="embedding")
+        return SimpleNamespace(shape=(1, 1, token_row.rows, LOCAL), name="embedding")
 
 
 def _extension_fixtures(monkeypatch):
@@ -119,7 +123,7 @@ def _extension_fixtures(monkeypatch):
     copies: list = []
 
     def allocate_feature_rows(rows: int):
-        return SimpleNamespace(tensor=SimpleNamespace(shape=(1, 1, rows, 640), name="features"), rows=rows, clean=True)
+        return SimpleNamespace(tensor=SimpleNamespace(shape=(1, 1, rows, LOCAL), name="features"), rows=rows, clean=True)
 
     def write_feature_rows(feature_rows, host_rows) -> None:
         # the model's rule: an image's rows land, a text chunk after an image restores the clean rows, else nothing
@@ -240,11 +244,11 @@ def test_extension_128_row_twin_writes_128_tokens_runs_128_row_roots_and_refuses
         ext128.write_tokens(model, tokens[:CHUNK_ROWS])
     with expect_error(ValueError):  # allow-pytest.raises: pure contract test
         ext32.write_tokens(model, tokens)
-    roots = SimpleNamespace(shape=(1, 4, LONG_CHUNK_ROWS, 640))
+    roots = SimpleNamespace(shape=(1, 4, LONG_CHUNK_ROWS, LOCAL))
     ext128.forward_chunk_rows(
         model, roots, rope_rows="rope", qsa_chunk="qsa", qsa_chunk_constants="constants128", selectors=None
     )
-    assert alignment.input_mixer.calls == [((1, 1, LONG_CHUNK_ROWS, 640), (1, 4, LONG_CHUNK_ROWS, 640))]
+    assert alignment.input_mixer.calls == [((1, 1, LONG_CHUNK_ROWS, LOCAL), (1, 4, LONG_CHUNK_ROWS, LOCAL))]
     forward = layer.calls[-1]
     assert forward[0] == "forward" and forward[1].name == "mixed" and forward[2] == LONG_CHUNK_ROWS
     assert forward[3] == {
@@ -257,7 +261,7 @@ def test_extension_128_row_twin_writes_128_tokens_runs_128_row_roots_and_refuses
     with expect_error(RuntimeError):  # allow-pytest.raises: pure contract test
         ext128.forward_chunk_rows(
             model,
-            SimpleNamespace(shape=(1, 4, CHUNK_ROWS, 640)),
+            SimpleNamespace(shape=(1, 4, CHUNK_ROWS, LOCAL)),
             rope_rows="rope",
             qsa_chunk="qsa",
             qsa_chunk_constants="constants128",

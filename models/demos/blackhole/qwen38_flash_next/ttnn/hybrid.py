@@ -10,6 +10,11 @@ host-routed form). The map is chosen once, after the dense build, from the free 
 two layer-sized streaming slots the streamed prefill (layer-major, double-buffered) owns. ``QWEN38_RESIDENT_EXPERT_LAYERS``
 overrides it: a count (the lowest-numbered layers), ``all``, ``none``, or an explicit list such as ``0-11,20``.
 
+With MTP drafting (U6) the MTP layer's MoE (flat MoE layer 48, ``bf4.moe_layer_number("mtp", 0)``) joins the map: it
+runs ``k`` times per pass (the alignment rows and the ``k - 1`` draft rows) besides every decode step and prefill
+chunk, so it takes the first resident slot of the budget (``QWEN38_RESIDENT_MTP_EXPERTS=0`` offloads it to the CPU);
+the backbone layers fill the rest. The backbone override above names backbone layers only.
+
 ``Qwen38HybridExperts`` is the builder's ``expert_backend`` at TP1 / TP2 and the layers' shared ``expert_streamer``
 (``layer(index, namespace=)``, the EP4 streamers' contract). TP4 keeps its EP4 BF4 cache (the validated release path).
 """
@@ -31,11 +36,16 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.bf4 import (
     Qwen38BF4GroupResidentSet,
     allocate_group_slots,
     live_ring_size,
+    moe_layer_key,
+    moe_layer_number,
 )
 from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import TP_SIZE, Qwen38MeshContract
 from models.demos.blackhole.qwen38_flash_next.ttnn.moe import Qwen38HostRoutedExperts
 
 BACKBONE_MOE_LAYERS = 48
+# U6 (MTP): the MTP layer's flat MoE number (backbone 0..47, MTP 48) and its residency switch.
+MTP_MOE_LAYER = BACKBONE_MOE_LAYERS
+RESIDENT_MTP_ENV = "QWEN38_RESIDENT_MTP_EXPERTS"
 EXPERT_GROUPS = 4
 # One 128-expert group's BF4 bytes per device on an 8-bank die (w0_w1 235,929,600 + w2 117,964,800; bf4 layout v2).
 EXPERT_GROUP_BYTES = 353_894_400
@@ -124,6 +134,7 @@ class Qwen38ExpertResidencyPlan:
     expert_layer_bytes_per_device: int
     budget_layers: int  # what the budget alone admits
     trace_bytes_per_device: int = 0  # kept for the segmented decode traces (captured after the placement)
+    mtp_layer: str = "none"  # U6: the MTP layer's MoE "resident" / "offloaded" / "none" (no MTP drafting)
 
     def summary(self) -> dict[str, Any]:
         data = asdict(self)
@@ -150,9 +161,14 @@ def plan_residency(
     override_source: str | None = None,
     tp_size: int = TP_SIZE,
     layers: int = BACKBONE_MOE_LAYERS,
+    mtp: bool = False,
+    mtp_resident: bool | None = None,
 ) -> Qwen38ExpertResidencyPlan:
     """The lowest-numbered layers that fit ``free - state still to allocate - decode traces - workspace - 2 streaming
-    slots``, or the override (refused when it does not fit the free DRAM less the workspace and the traces)."""
+    slots``, or the override (refused when it does not fit the free DRAM less the workspace and the traces).
+
+    ``mtp`` (U6): the MTP layer (flat 48) joins the map and takes the budget's first slot unless ``mtp_resident`` is
+    False (default: ``QWEN38_RESIDENT_MTP_EXPERTS``, else resident); it is offloaded when not even one layer fits."""
 
     if workspace_bytes_per_device is None:
         workspace_bytes_per_device = workspace_bytes_from_env()
@@ -160,24 +176,31 @@ def plan_residency(
     slots = STREAMING_SLOTS * layer_bytes
     kept = unallocated_state_bytes_per_device + trace_bytes_per_device + workspace_bytes_per_device
     budget = max(0, free_bytes_per_device - kept - slots)
-    budget_layers = min(layers, budget // layer_bytes)
+    budget_layers = min(layers + int(mtp), budget // layer_bytes)
+    if mtp_resident is None:
+        mtp_resident = mtp_resident_from_env()
+    mtp_resident = bool(mtp and mtp_resident and budget_layers >= 1)
     if override is None:
-        resident = tuple(range(budget_layers))
+        resident = tuple(range(min(layers, budget_layers - int(mtp_resident))))
         source = "budget"
     else:
         resident = tuple(override)
         source = f"override:{override_source}"
+    mtp_part = (MTP_MOE_LAYER,) if mtp_resident else ()
+    if override is not None:
         hard_limit = free_bytes_per_device - kept
-        if len(resident) * layer_bytes > hard_limit:
+        if (len(resident) + len(mtp_part)) * layer_bytes > hard_limit:
             raise RuntimeError(
                 f"{RESIDENT_LAYERS_ENV}={override_source!r}: {len(resident)} resident layers need "
                 f"{len(resident) * layer_bytes} B per device, {hard_limit} B are free beyond the workspace "
                 f"({free_bytes_per_device} free, {unallocated_state_bytes_per_device} state to allocate, "
                 f"{trace_bytes_per_device} decode traces, {workspace_bytes_per_device} workspace)"
+                + (" with the MTP layer resident (QWEN38_RESIDENT_MTP_EXPERTS=0 offloads it)" if mtp_part else "")
             )
+    offloaded = tuple(layer for layer in range(layers) if layer not in resident)
     return Qwen38ExpertResidencyPlan(
-        resident=resident,
-        offloaded=tuple(layer for layer in range(layers) if layer not in resident),
+        resident=resident + mtp_part,
+        offloaded=offloaded + ((MTP_MOE_LAYER,) if mtp and not mtp_resident else ()),
         source=source,
         free_bytes_per_device=free_bytes_per_device,
         workspace_bytes_per_device=workspace_bytes_per_device,
@@ -187,7 +210,20 @@ def plan_residency(
         expert_budget_bytes_per_device=budget,
         expert_layer_bytes_per_device=layer_bytes,
         budget_layers=budget_layers,
+        mtp_layer="none" if not mtp else "resident" if mtp_resident else "offloaded",
     )
+
+
+def mtp_resident_from_env() -> bool:
+    """``QWEN38_RESIDENT_MTP_EXPERTS``: ``0`` offloads the MTP layer's MoE to the CPU; unset or ``1`` keeps it resident
+    when the budget holds a layer."""
+
+    value = os.environ.get(RESIDENT_MTP_ENV)
+    if value is None or not value.strip():
+        return True
+    if value.strip() not in {"0", "1"}:
+        raise ValueError(f"{RESIDENT_MTP_ENV} must be 0 or 1, got {value!r}")
+    return value.strip() == "1"
 
 
 def decode_traced_from_env() -> bool:
@@ -327,6 +363,8 @@ class Qwen38HybridExperts:
         # The segmented trace capture in progress (``segmented``): offloaded layers then cut the capture at their
         # host-routed readback instead of reading the host.
         self._recorder = None
+        # U6: the MTP layer's MoE (flat 48) joins the residency map (require_mtp_layer, before the placement)
+        self.serve_mtp = False
 
     def _routed(self, layer: int, hidden, indices, scores, out=None):
         if self.routed is None:
@@ -343,18 +381,32 @@ class Qwen38HybridExperts:
     def resident_layers(self) -> tuple[tuple[str, int], ...]:
         return self.resident_set.resident_layers
 
+    def require_mtp_layer(self) -> None:
+        """U6: serve the MTP layer's MoE (``layer(0, namespace="mtp")``, flat 48) too: it joins the residency map at the
+        placement (first resident slot, or the CPU). Call before :meth:`place` (the chat chain defers the placement)."""
+
+        if self.plan is not None and self.plan.mtp_layer == "none":
+            raise RuntimeError(
+                "the hybrid experts were placed without the MTP layer: build the MTP components before the placement "
+                "(builder.defer_expert_placement)"
+            )
+        self.cache.verify_layer("mtp", 0)
+        self.serve_mtp = True
+
     def place(self, plan: Qwen38ExpertResidencyPlan, *, cpu_threads: int | None = None) -> Qwen38ExpertResidencyPlan:
         """Upload the resident layers' groups and map the offloaded layers into the CPU kernel (once)."""
 
         if self.plan is not None:
             raise RuntimeError("the hybrid experts are already placed")
+        if (plan.mtp_layer != "none") != self.serve_mtp:
+            raise RuntimeError(f"residency plan MTP layer {plan.mtp_layer!r} vs serve_mtp={self.serve_mtp}")
         started = time.monotonic()
         for layer in plan.resident + plan.offloaded:
-            self.cache.verify_layer("backbone", layer)
-        self.resident_set.preload(("backbone", layer) for layer in plan.resident)
+            self.cache.verify_layer(*moe_layer_key(layer))
+        self.resident_set.preload(moe_layer_key(layer) for layer in plan.resident)
         for layer in plan.resident:
             # never uploaded again: drop the mmapped host tensors (and their pins); the offloaded layers keep none here
-            self.cache.release_host("backbone", layer)
+            self.cache.release_host(*moe_layer_key(layer))
         if plan.offloaded:
             from models.demos.blackhole.qwen38_flash_next.cpu import Qwen38CpuMoE
 
@@ -384,6 +436,7 @@ class Qwen38HybridExperts:
             trace_bytes_per_device=trace_bytes_per_device,
             override=parse_resident_override(override_text),
             override_source=override_text,
+            mtp=self.serve_mtp,
         )
         return self.place(plan)
 
@@ -426,9 +479,12 @@ class Qwen38HybridExperts:
                 yield self._probe_slots
                 return
             raise RuntimeError("the hybrid experts are not placed yet (Qwen38HybridExperts.place)")
-        if namespace != "backbone":
-            raise RuntimeError(f"the hybrid model serves the backbone MoE layers only, got {namespace!r}")
-        if self.cpu is not None and layer_index in self.plan.offloaded and self._recorder is None:
+        if namespace != "backbone" and not (namespace == "mtp" and self.serve_mtp):
+            raise RuntimeError(
+                f"the hybrid model serves the backbone MoE layers (and the MTP layer when drafting), got {namespace!r}"
+            )
+        offloaded = moe_layer_number(namespace, layer_index) in self.plan.offloaded
+        if self.cpu is not None and offloaded and self._recorder is None:
             self.cpu.wake()  # the workers spin again while the device runs up to this layer's readback
         with self.resident_set.layer(layer_index, namespace=namespace) as packed:
             if self._recorder is not None and isinstance(packed[0], Qwen38HostRoutedExperts):
@@ -499,6 +555,9 @@ def streamer_mesh_contract(streamer) -> Qwen38MeshContract:
 
 
 __all__ = [
+    "MTP_MOE_LAYER",
+    "RESIDENT_MTP_ENV",
+    "mtp_resident_from_env",
     "DECODE_ENV",
     "CHUNK_TRACE_RESERVE_BYTES_PER_DEVICE",
     "DECODE_TRACE_RESERVE_BYTES_PER_DEVICE",

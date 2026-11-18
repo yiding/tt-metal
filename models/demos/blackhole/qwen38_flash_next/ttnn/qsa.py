@@ -6256,7 +6256,8 @@ class Qwen38TTNNQSA:
     # (P & ~31 + 64 <= allocated_context); the host stops verify passes before that.
 
     def allocate_verify_state(self) -> Qwen38TTNNQSAVerifyState:
-        require_tp4_body("MTP verify state")
+        # U6 (MTP): the composed verify body serves every TP (the packed KV row is KV_ROW_WIDTH wide; the fused
+        # qsa_rows programs stay TP4-admitted only).
         epoch = self._next_epoch
         self._next_epoch += 1
         self._live_generic_epochs.add(epoch)
@@ -6401,7 +6402,7 @@ class Qwen38TTNNQSA:
         )
         resident = ttnn.unsqueeze_to_4D(looked_up) if len(looked_up.shape) == 3 else looked_up
         _retag_tensor(resident, reference=state.packed_kv_cache, shard_dim=1)
-        _require_shape(resident, (1, 1, CACHE_WRITE_ROWS, 2 * HEAD_DIM), "QSA hand-off resident KV block rows")
+        _require_shape(resident, (1, 1, CACHE_WRITE_ROWS, KV_ROW_WIDTH), "QSA hand-off resident KV block rows")
         if resident.dtype != ttnn.bfloat16 or resident.layout != ttnn.TILE_LAYOUT:
             raise RuntimeError(f"QSA hand-off KV block rows must be BF16 TILE, got {tensor_metadata(resident)}")
         staged = ttnn.copy(resident, state.kv_staging)
@@ -6614,7 +6615,7 @@ class Qwen38TTNNQSA:
     ) -> None:
         packed_tiled = ttnn.concat([value, key], dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         _deallocate(value, key)
-        _require_shape(packed_tiled, (1, 1, CHUNK_ROWS, 2 * HEAD_DIM), "packed QSA verify KV rows")
+        _require_shape(packed_tiled, (1, 1, CHUNK_ROWS, KV_ROW_WIDTH), "packed QSA verify KV rows")
         # The current block's resident rows, read out of the cache at P & ~31 .. + 31 (the embedding lookup of
         # the RoPE tables), keep rows below P % 32; new row j lands at row P % 32 + j (exact 0/1 select
         # matmul); the whole tile is untilized once and rewritten at P & ~31.
@@ -6627,7 +6628,7 @@ class Qwen38TTNNQSA:
         )
         resident = ttnn.unsqueeze_to_4D(looked_up) if len(looked_up.shape) == 3 else looked_up
         _retag_tensor(resident, reference=state.packed_kv_cache, shard_dim=1)
-        _require_shape(resident, (1, 1, CACHE_WRITE_ROWS, 2 * HEAD_DIM), "resident QSA KV block rows")
+        _require_shape(resident, (1, 1, CACHE_WRITE_ROWS, KV_ROW_WIDTH), "resident QSA KV block rows")
         if resident.dtype != ttnn.bfloat16 or resident.layout != ttnn.TILE_LAYOUT:
             raise RuntimeError(f"resident QSA KV block rows must be BF16 TILE, got {tensor_metadata(resident)}")
         kept = ttnn.multiply(resident, verify.stage_keep, memory_config=ttnn.DRAM_MEMORY_CONFIG)
@@ -6662,7 +6663,7 @@ class Qwen38TTNNQSA:
     def _write_kv_block_verify(
         self, state: Qwen38TTNNQSAGenericState, staging_tiled, kv_block_start, *, label: str
     ) -> None:
-        _require_shape(staging_tiled, (1, 1, CACHE_WRITE_ROWS, 2 * HEAD_DIM), f"QSA verify {label} block staging")
+        _require_shape(staging_tiled, (1, 1, CACHE_WRITE_ROWS, KV_ROW_WIDTH), f"QSA verify {label} block staging")
         staging_row_major = ttnn.to_layout(staging_tiled, ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         _deallocate(staging_tiled)
         _retag_tensor(staging_row_major, reference=state.packed_kv_cache, shard_dim=1)

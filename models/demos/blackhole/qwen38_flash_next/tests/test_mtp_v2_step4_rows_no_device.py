@@ -552,7 +552,7 @@ def test_ple_rows_equal_sequential_prepared_steps_and_commit_selects_the_history
 
     prepared_rows = module.prepare_rows_input(tokens, rows_state)
     assert prepared_rows.contexts == tuple(contexts) and prepared_rows.embedding_rows.layout == ROW_MAJOR
-    assert prepared_rows.embedding_rows.shape == (1, 1, rows, 640)
+    assert prepared_rows.embedding_rows.shape == (1, 1, rows, 2560 // TP)
     result = module.forward_prepared_rows(residual_rows(residual), prepared_rows, rows_state)
     delta_rows = cat_shards(result.residual_delta, 3)
     assert delta_rows.shape == (1, rows, 4, 2560)

@@ -427,7 +427,7 @@ def _chain(fake, monkeypatch, pattern, *, k: int, split: bool, eos=(), enqueue=F
     ple_state = SimpleNamespace(rows=k + 1, token_context=None, validate=lambda: None)
     ple_rows = SimpleNamespace(
         embedding_rows=FakeTensor(
-            [torch.zeros(1, 1, k + 1, 640, dtype=torch.bfloat16) for _ in range(TP)], BF16, ROW_MAJOR, 3
+            [torch.zeros(1, 1, k + 1, 2560 // TP, dtype=torch.bfloat16) for _ in range(TP)], BF16, ROW_MAJOR, 3
         ),
         tokens=(),
         contexts=(),

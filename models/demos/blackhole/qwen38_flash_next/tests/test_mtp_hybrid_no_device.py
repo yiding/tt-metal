@@ -1,0 +1,125 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+
+"""U6: MTP drafting at TP1 / TP2 without a device: the MTP layer's MoE (flat MoE layer 48) in the hybrid residency map,
+the MTP input mixer's per-TP geometry and the hybrid owner's MTP namespace."""
+
+from contextlib import contextmanager
+from types import SimpleNamespace
+
+import pytest
+
+from models.demos.blackhole.qwen38_flash_next.ttnn import hybrid
+from models.demos.blackhole.qwen38_flash_next.ttnn import mtp as mtp_module
+from models.demos.blackhole.qwen38_flash_next.ttnn.bf4 import moe_layer_number
+from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import TP4_ONLY_FEATURES, TP_SIZE
+
+
+def test_the_mtp_layer_is_flat_moe_layer_48_and_mtp_drafting_is_not_tp4_only() -> None:
+    assert hybrid.MTP_MOE_LAYER == moe_layer_number("mtp", 0) == 48
+    assert "MTP drafting" not in TP4_ONLY_FEATURES and "concurrent lanes" in TP4_ONLY_FEATURES
+
+
+@pytest.mark.parametrize("tp", (1, 2))
+def test_the_mtp_layer_takes_the_first_resident_slot(tp: int) -> None:
+    layer = hybrid.expert_layer_bytes_per_device(tp)
+    workspace = 2 << 30
+    free = workspace + 2 * layer + 10 * layer + layer // 2
+    plain = hybrid.plan_residency(free_bytes_per_device=free, workspace_bytes_per_device=workspace, tp_size=tp)
+    assert plain.resident == tuple(range(10)) and plain.mtp_layer == "none" and 48 not in plain.offloaded
+    plan = hybrid.plan_residency(
+        free_bytes_per_device=free, workspace_bytes_per_device=workspace, tp_size=tp, mtp=True, mtp_resident=True
+    )
+    # one backbone layer fewer: the MTP layer runs k times per pass (alignment + k - 1 draft rows) besides every step
+    assert plan.resident == (*range(9), 48) and plan.offloaded == tuple(range(9, 48))
+    assert plan.mtp_layer == "resident" and plan.budget_layers == 10
+    offloaded = hybrid.plan_residency(
+        free_bytes_per_device=free, workspace_bytes_per_device=workspace, tp_size=tp, mtp=True, mtp_resident=False
+    )
+    assert offloaded.resident == tuple(range(10)) and offloaded.offloaded == (*range(10, 48), 48)
+    assert offloaded.mtp_layer == "offloaded"
+    # no room for a single layer: the MTP layer goes to the CPU as well
+    nothing = hybrid.plan_residency(
+        free_bytes_per_device=workspace, workspace_bytes_per_device=workspace, tp_size=tp, mtp=True, mtp_resident=True
+    )
+    assert nothing.resident == () and nothing.offloaded == (*range(48), 48) and nothing.mtp_layer == "offloaded"
+
+
+def test_a_backbone_override_keeps_the_mtp_layer_and_counts_it_against_the_hard_limit() -> None:
+    layer = hybrid.expert_layer_bytes_per_device(2)
+    workspace = 2 << 30
+    free = workspace + 12 * layer
+    plan = hybrid.plan_residency(
+        free_bytes_per_device=free,
+        workspace_bytes_per_device=workspace,
+        override=tuple(range(11)),
+        override_source="11",
+        tp_size=2,
+        mtp=True,
+        mtp_resident=True,
+    )
+    assert plan.resident == (*range(11), 48) and plan.source == "override:11"
+    with pytest.raises(RuntimeError, match="MTP layer resident"):
+        hybrid.plan_residency(
+            free_bytes_per_device=free,
+            workspace_bytes_per_device=workspace,
+            override=tuple(range(12)),
+            override_source="12",
+            tp_size=2,
+            mtp=True,
+            mtp_resident=True,
+        )
+
+
+def test_the_mtp_residency_switch(monkeypatch) -> None:
+    monkeypatch.delenv(hybrid.RESIDENT_MTP_ENV, raising=False)
+    assert hybrid.mtp_resident_from_env() is True
+    monkeypatch.setenv(hybrid.RESIDENT_MTP_ENV, "0")
+    assert hybrid.mtp_resident_from_env() is False
+    monkeypatch.setenv(hybrid.RESIDENT_MTP_ENV, "yes")
+    with pytest.raises(ValueError):
+        hybrid.mtp_resident_from_env()
+
+
+class _ResidentSet:
+    def __init__(self) -> None:
+        self.entered: list[tuple[str, int]] = []
+
+    @contextmanager
+    def layer(self, layer_index, *, namespace="backbone"):
+        self.entered.append((namespace, layer_index))
+        yield ("w01", "w2")
+
+
+def _owner(plan, *, serve_mtp: bool):
+    owner = object.__new__(hybrid.Qwen38HybridExperts)
+    owner.plan, owner.serve_mtp, owner._probe_slots = plan, serve_mtp, None
+    owner.cpu = SimpleNamespace(woken=0)
+    owner.cpu.wake = lambda: setattr(owner.cpu, "woken", owner.cpu.woken + 1)
+    owner.resident_set = _ResidentSet()
+    return owner
+
+
+def test_the_hybrid_owner_serves_the_mtp_namespace_only_when_asked() -> None:
+    plan = SimpleNamespace(resident=(0, 1), offloaded=(*range(2, 48), 48), mtp_layer="offloaded")
+    owner = _owner(plan, serve_mtp=True)
+    with owner.layer(0, namespace="mtp") as packed:
+        assert packed == ("w01", "w2")
+    assert owner.resident_set.entered == [("mtp", 0)] and owner.cpu.woken == 1  # offloaded: the CPU workers wake
+    with owner.layer(1) as _:
+        pass
+    assert owner.cpu.woken == 1  # a resident backbone layer
+    plain = _owner(SimpleNamespace(resident=(0,), offloaded=tuple(range(1, 48)), mtp_layer="none"), serve_mtp=False)
+    with pytest.raises(RuntimeError, match="MTP layer when drafting"):
+        with plain.layer(0, namespace="mtp"):
+            pass
+
+
+def test_the_mixer_geometry_follows_the_tp_width() -> None:
+    local = 2560 // TP_SIZE
+    assert mtp_module.LOCAL_HIDDEN_SIZE == local and mtp_module.RMS_STATS_GLOBAL_WIDTH == 32 * TP_SIZE
+    assert mtp_module.EMBEDDING_LOCAL_SHAPE == (1, 1, 1, local)
+    assert mtp_module.RESIDUAL_LOCAL_SHAPE == (1, 4, 1, local)
+    assert mtp_module.PROJECTION_LOCAL_SHAPE == (1, 1, 2560, local)
+    assert mtp_module.MTP_INPUT_STATIC_CONTRACTS[4][2] == 640  # TP4's pinned geometry is unchanged
+    mtp_module.validate_mtp_input_static_contract()

@@ -9,9 +9,10 @@ from pathlib import Path
 
 import pytest
 
-# Test modules of the features that serve only on the TP4 (1x4) mesh (``contracts.require_tp4``: MTP drafting, the
-# concurrent lanes, the prefill slab, and the MTP pass's candidate distributions / speculative sampling): skipped when
-# the process runs QWEN38_TP=1 or 2, where those features refuse.
+# Test modules of the features that serve only on the TP4 (1x4) mesh (``contracts.require_tp4``: the concurrent lanes,
+# the prefill slab) or whose fixtures are TP4-shaped (the MTP pass's candidate distributions / speculative sampling /
+# device acceptance, built on the 4-shard 256-lane candidate row): skipped when the process runs QWEN38_TP=1 or 2.
+# MTP drafting itself serves at every TP (U6): its verify / draft / rows / long-chunk modules run at every width.
 TP4_ONLY_TEST_MODULES = frozenset(
     {
         "test_batched_lanes_gdn_no_device",
@@ -20,11 +21,7 @@ TP4_ONLY_TEST_MODULES = frozenset(
         "test_gdn_lanes_device",
         "test_lane_lifecycle_no_device",
         "test_mtp_lanes_no_device",
-        "test_mtp_long_chunks_no_device",
         "test_mtp_sampled_session_no_device",
-        "test_mtp_v2_step4_rows_no_device",
-        "test_mtp_v2_step5_verify_no_device",
-        "test_mtp_v2_step6_draft_no_device",
         "test_qwen38_lanes_server_no_device",
         "test_qwen38_mtp_device_accept_no_device",
         "test_speculative_sampling_no_device",
@@ -41,7 +38,7 @@ def pytest_collection_modifyitems(config, items):
     if tp == 4:
         return
     skip = pytest.mark.skip(
-        reason=f"a TP4-only feature (MTP, lanes, the prefill slab); this process runs QWEN38_TP={tp}"
+        reason=f"a TP4-only feature or fixture (lanes, the prefill slab, TP4-shaped MTP sampling); QWEN38_TP={tp}"
     )
     for item in items:
         if Path(str(item.fspath)).stem in TP4_ONLY_TEST_MODULES:

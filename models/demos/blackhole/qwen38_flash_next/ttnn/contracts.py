@@ -45,12 +45,13 @@ class Qwen38TPUnsupported(RuntimeError):
     """A feature that serves only on the TP4 (1x4) mesh was requested at TP1 / TP2."""
 
 
-# Features out of the hybrid (TP1 / TP2) scope: they refuse there with Qwen38TPUnsupported.
-TP4_ONLY_FEATURES = ("MTP drafting", "concurrent lanes", "vision")
+# Features out of the hybrid (TP1 / TP2) scope: they refuse there with Qwen38TPUnsupported. MTP drafting serves at
+# every TP since milestone 2 (U6); its lanes form stays TP4 only ("concurrent lanes").
+TP4_ONLY_FEATURES = ("concurrent lanes", "vision")
 
 
 def require_tp4(feature: str) -> None:
-    """Refuse a TP4-only path (MTP drafting, concurrent lanes, vision) at TP1 / TP2 with a clear error."""
+    """Refuse a TP4-only path (concurrent lanes, vision) at TP1 / TP2 with a clear error."""
 
     if TP_SIZE != 4:
         raise Qwen38TPUnsupported(

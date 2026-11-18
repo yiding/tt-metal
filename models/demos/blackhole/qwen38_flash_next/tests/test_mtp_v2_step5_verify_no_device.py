@@ -204,7 +204,7 @@ def test_kv_and_compressed_writes_commit_the_accepted_prefix_for_every_accept(
         torch.manual_seed(500 + accepted)
         stream.raw[next_position:] = bf16_randn(VERIFY_CONTEXT - next_position, 128)
         for device in range(TP):
-            stream.packed[device][next_position:] = bf16_randn(VERIFY_CONTEXT - next_position, 512)
+            stream.packed[device][next_position:] = bf16_randn(VERIFY_CONTEXT - next_position, qsa_module.KV_ROW_WIDTH)
         module.commit_verify(verify_state, gdn_rows_selectors(accepted, gdn_constants))
         history = verify_state.raw_history.torch_shards()[0][0, 0]
         for back in range(1, 4):
@@ -302,8 +302,9 @@ def test_accept_rows_is_exact_for_every_pattern_and_large_ids(verify_fake, draft
 def test_select_residual_row_is_exact_for_every_accept(verify_fake) -> None:
     constants = mtp_v2.Qwen38TTNNAcceptConstants.build("mesh", FakeContract(), drafts=4)
     torch.manual_seed(71)
-    residual = FakeTensor([bf16_randn(1, 4, 32, 640, scale=3.0) for _ in range(TP)], BF16, TILE, 3)
-    output = FakeTensor([torch.zeros(1, 4, 1, 640, dtype=torch.bfloat16) for _ in range(TP)], BF16, TILE, 3)
+    local = 2560 // TP
+    residual = FakeTensor([bf16_randn(1, 4, 32, local, scale=3.0) for _ in range(TP)], BF16, TILE, 3)
+    output = FakeTensor([torch.zeros(1, 4, 1, local, dtype=torch.bfloat16) for _ in range(TP)], BF16, TILE, 3)
     for accepted in range(5):
         accepted_tile = replicated(torch.full((1, 1, 1, 1), float(accepted)), FP32)
         mtp_v2.select_residual_row(residual, accepted_tile, constants, output=output)
@@ -378,10 +379,11 @@ def test_resolve_greedy_rows_on_device_matches_the_per_row_owner_rule_with_ties(
         values = (torch.randn(TP, rows) * 8).to(torch.bfloat16)
         values[:, 0] = values[0, 0]  # all owners tie on row 0
         if rows > 2:
-            values[2, 1] = values[1, 1]  # a two-way tie on row 1
+            tied = (1, 2) if TP >= 3 else (0, TP - 1)  # TP1: no second owner to tie with
+            values[tied[1], 1] = values[tied[0], 1]  # a two-way tie on row 1
         indices = torch.randint(0, local, (TP, rows))
         if rows > 2:
-            indices[1, 2] = local - 1  # the last id of a shard (95859 < 62080 * 2 lives on shard 1)
+            indices[min(1, TP - 1), 2] = local - 1  # the last id of a shard (95859 < 62080 * 2 lives on shard 1)
         candidates = embedding_module.Qwen38GreedyCandidates(
             local_indices=FakeTensor([indices[d].reshape(1, 1, rows).clone() for d in range(TP)], U32, ROW_MAJOR),
             local_values=FakeTensor([values[d].reshape(1, 1, rows, 1).clone() for d in range(TP)], BF16, TILE),
@@ -427,14 +429,15 @@ def test_final_mixer_rows_are_bitwise_the_one_row_mixer_per_row(verify_fake, fla
         replicated_anchor=replicated(torch.zeros(1, 1, 1, 1), BF16),
         namespace="backbone",
     )
-    mixer.norm_scale_flat = verify_fake.experimental.view(mixer.weights.norm_scale, (1, 1, 1, 2560))
+    mixer.norm_scale_flat = verify_fake.experimental.view(mixer.weights.norm_scale, final_mixer_module.FLAT_LOCAL_SHAPE)
     torch.manual_seed(92)
     residual = bf16_randn(1, 4, 32, 2560)
     rows = mixer.rows(sharded(residual), flat_views=flat_views)
-    assert rows.shape == (1, 1, 32, 640) and rows.dtype is BF16
+    local = final_mixer_module.LOCAL_HIDDEN_SIZE
+    assert rows.shape == (1, 1, 32, local) and rows.dtype is BF16
     for row in range(32):
         one = mixer(sharded(residual[:, :, row : row + 1]))
-        assert one.shape == (1, 1, 1, 640)
+        assert one.shape == (1, 1, 1, local)
         assert torch.equal(
             cat_shards(rows, 3)[:, :, row : row + 1].view(torch.int16), cat_shards(one, 3).view(torch.int16)
         ), row

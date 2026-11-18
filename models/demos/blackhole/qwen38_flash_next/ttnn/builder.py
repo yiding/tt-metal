@@ -1377,7 +1377,7 @@ class Qwen38TTNNBuilder:
             self.io_cache,
             lm_head_dtype=self.dense_weight_plan.dtype("lm_head"),
         )
-        return Qwen38TTNNModelIO(
+        model_io = Qwen38TTNNModelIO(
             self.mesh_device,
             self.mesh_contract,
             weights,
@@ -1390,6 +1390,12 @@ class Qwen38TTNNBuilder:
                 else Qwen38TTNNEmbeddingSyncPolicy.CORRECTNESS_FENCED
             ),
         )
+        if TP_SIZE != 4:
+            # The lookups read only the sentinel-padded copy the embedding made at construction (the pad is queued
+            # ahead of any later write): the unpadded table goes, 0.64 GB per card at TP2, 1.27 GB at TP1 (about one
+            # more resident expert layer). TP4 keeps its validated layout.
+            ttnn.deallocate(weights.embedding)
+        return model_io
 
     def _build_final_mixer(self, *, namespace: Namespace) -> Qwen38TTNNFinalMixer:
         weights = Qwen38TTNNFinalMixerWeights.from_checkpoint(

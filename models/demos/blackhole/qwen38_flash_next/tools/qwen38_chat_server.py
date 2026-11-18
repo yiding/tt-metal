@@ -892,6 +892,8 @@ class Qwen38ChatHandler(http.server.BaseHTTPRequestHandler):
                     # logprobs are relative to the read candidates (above the vocabulary's by -log of the row's mass).
                     "logprobs_normalizer": None if session.sampling is None else "candidate_row",
                     "mtp": None if session.mtp is None else session.mtp.summary(),
+                    # TP1 / TP2: the eager chain's routed-expert residency (resident / CPU-offloaded MoE layers)
+                    "hybrid": _hybrid_health(session.chain),
                     "sampling_defaults": {
                         "thinking": sampling_step.parameters_as_dict(
                             sampling_step.Qwen38SamplingParameters.official_thinking(seed=0)
@@ -1618,6 +1620,16 @@ class Qwen38ChatHandler(http.server.BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-cache")
         self.send_header("Connection", "close")
         self.end_headers()
+
+
+def _hybrid_health(chain: Any) -> dict[str, Any] | None:
+    """The hybrid chain's residency in brief (None on the traced TP4 chain)."""
+
+    residency = getattr(chain, "expert_residency", None)
+    if not residency:
+        return None
+    keys = ("tp", "resident", "offloaded", "resident_count", "offloaded_count", "source", "cpu_threads")
+    return {key: residency.get(key) for key in keys}
 
 
 # -- acceptance replay ---------------------------------------------------------------------------
@@ -2736,6 +2748,8 @@ def main() -> int:
             "dram_workers_fallback": chain.construction.builder.decode_dram_workers_fallback,
             "dram_workers_placement": chain.construction.builder.decode_dram_workers_placement,
             "dense_weight_dtype": chain.construction.builder.dense_weight_plan.describe(),
+            "eager": bool(getattr(chain, "eager", False)),
+            "hybrid": getattr(chain, "expert_residency", None),
             "mtp": (
                 None
                 if chain.mtp is None
@@ -2884,6 +2898,8 @@ def main() -> int:
                 "dram_workers_fallback": report["chain"]["dram_workers_fallback"],
                 "dram_workers_placement": report["chain"].get("dram_workers_placement"),
                 "dense_weight_dtype": report["chain"]["dense_weight_dtype"],
+                "eager": report["chain"]["eager"],
+                "hybrid": _hybrid_health(chain),
                 "route": list(hardware_profile.route),
                 "route_derivation": route_derivation["route_derivation"],
                 "mode": summary["mode"],

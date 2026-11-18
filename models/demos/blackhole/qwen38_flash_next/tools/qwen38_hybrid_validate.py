@@ -99,6 +99,7 @@ def run_oracle(args: argparse.Namespace) -> None:
     steps = []
     logits = prompt_logits[-1]
     generated: list[int] = []
+    step_logits = []  # logits after each generated token (positions len(prompt) .. ), fp16
     for step in range(args.steps):
         top = torch.topk(logits, 5)
         token = int(top.indices[0])
@@ -116,6 +117,7 @@ def run_oracle(args: argparse.Namespace) -> None:
         with torch.no_grad():
             hidden, state = runner.forward(torch.tensor([[token]], dtype=torch.long), state)
             logits = runner.logits(hidden)[-1]
+        step_logits.append(logits.to(torch.float16))
         _log("oracle_step", step=step, token=token, margin=round(steps[-1]["margin"], 4),
              seconds=round(time.monotonic() - step_started, 2))
         (out / "oracle.json").write_text(
@@ -132,6 +134,7 @@ def run_oracle(args: argparse.Namespace) -> None:
                 indent=1,
             )
         )
+    torch.save(torch.stack(step_logits), out / "oracle-step-logits.pt")
     _log("oracle_done", seconds=round(time.monotonic() - started, 1))
 
 
@@ -253,13 +256,15 @@ def run_device(args: argparse.Namespace) -> None:
 
         if "teacher" in args.phases:
             tf_started = time.monotonic()
+            # the prompt, then the record's greedy continuation (the oracle's own for the json record)
+            forced = prompt + [int(t) for t in record["generated_token_ids"][: args.teacher_continuation]]
             rows = session.teacher_force(
-                prompt, positions=list(range(len(prompt))), prefill_mode="teacher_forced", full_logits=True
+                forced, positions=list(range(len(forced))), prefill_mode="teacher_forced", full_logits=True
             )
-            torch.save({position: logits.to(torch.float16) for position, logits in rows.full.items()},
+            torch.save({position: logits.to(torch.float16) for position, logits in rows.full_logits.items()},
                        out / "device-logits.pt")
             report["teacher_forced"] = {
-                "positions": len(rows.full),
+                "positions": len(rows.full_logits),
                 "seconds": round(time.monotonic() - tf_started, 1),
                 "argmax": {position: token for position, (token, _row) in rows.rows.items()},
             }
@@ -393,6 +398,8 @@ def run_compare(args: argparse.Namespace) -> dict[str, Any]:
     logits_path = device_dir / "device-logits.pt"
     if logits_path.exists():
         oracle_logits = torch.load(oracle_dir / "oracle-prompt-logits.pt")
+        if (oracle_dir / "oracle-step-logits.pt").exists():
+            oracle_logits = torch.cat([oracle_logits, torch.load(oracle_dir / "oracle-step-logits.pt").float()])
         device_logits = torch.load(logits_path)
         rows = []
         for position, row in sorted(device_logits.items()):
@@ -462,6 +469,7 @@ def main(argv: list[str] | None = None) -> int:
     device.add_argument("--prompt", default="json")
     device.add_argument("--steps", type=int, default=96)
     device.add_argument("--split-steps", type=int, default=64)
+    device.add_argument("--teacher-continuation", type=int, default=0, help="generated tokens to teacher-force too")
     device.add_argument("--allocated-context", type=int, default=32768)
     device.add_argument("--long-chunks", action="store_true")
     device.add_argument("--prefill-lengths", type=int, nargs="*", default=[1024, 4096])

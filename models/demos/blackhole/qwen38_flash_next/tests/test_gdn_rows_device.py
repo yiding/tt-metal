@@ -7,6 +7,11 @@
 process's width (``QWEN38_TP`` = 4, 2 or 1: the programs compiled for 12 / 24 / 48 value heads); TP1 opens one device
 without fabric. Every device holds the same inputs (the programs are per-device).
 
+The one exception is the log decay ``g``: the programs keep the model's own softplus (``kernels/source_softplus.h``,
+the source model's polynomial), while tt-metal's ``ttnn.softplus`` has since been rewritten (a new fp32 polynomial in
+``ckernel_sfpu_softplus.h``), so the chain's ``g`` now differs by ~3e-5 relative at every width, TP4 included (the
+pre-change TP4 program gives the same values). ``g`` is held to ``G_RELATIVE``; every other output stays bitwise.
+
 Run:  QWEN38_FUSED_DEVICE_TEST=1 QWEN38_TP=2 pytest models/demos/blackhole/qwen38_flash_next/tests/test_gdn_rows_device.py
 """
 
@@ -25,6 +30,8 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.fused import gdn_pre_rows as 
 pytestmark = pytest.mark.skipif(
     os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires a held 1 x QWEN38_TP mesh"
 )
+# The chain's softplus drifted from the programs' (see the module docstring): relative to the largest |g|.
+G_RELATIVE = 1e-4
 ROWS_DEVICE_PARAMS = {
     **DEVICE_PARAMS,
     **({"fabric_config": None, "reliability_mode": None, "fabric_tensix_config": None} if TP_SIZE == 1 else {}),
@@ -84,9 +91,12 @@ def test_gdn_rows_sfpu_and_reuse(mesh_device, rows, valid):
 
             def compare():
                 for label, actual, expected in zip(("q", "k", "v", "beta", "g", "sig"), outputs, reference):
-                    assert torch.equal(
-                        download_replica(actual), download_replica(expected)
-                    ), f"{label}, rows={rows}, valid={valid}, seed={seed}"
+                    got, want = download_replica(actual), download_replica(expected)
+                    if label == "g":
+                        error = float((got.float() - want.float()).abs().max() / want.float().abs().max())
+                        assert error <= G_RELATIVE, f"g, rows={rows}, valid={valid}, seed={seed}: relative {error:.2e}"
+                        continue
+                    assert torch.equal(got, want), f"{label}, rows={rows}, valid={valid}, seed={seed}"
                 for label, expected in zip(("gated", "history_next"), post_reference[:2]):
                     want = download_replica(expected)
                     if label == "gated" and valid < rows:

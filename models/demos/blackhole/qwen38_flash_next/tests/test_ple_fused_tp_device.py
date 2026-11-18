@@ -154,3 +154,61 @@ def test_ple_fused_against_chain(tp_harness):
     finally:
         weights.deallocate()
 
+
+LANE_TOKENS = ((151644, 872, 198), (9707, 11, 17))  # lane u's token at each step
+
+
+@pytest.mark.timeout(1800)
+@pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
+@pytest.mark.parametrize("device_params", [DEVICE_PARAMS], indirect=True)
+def test_ple_lanes_fused_against_chain(tp_harness):
+    """The lane form (``forward_prepared_lanes``: one token per lane, B row-blocks) on the fused programs: bitwise its
+    composed chain over three steps with the per-lane conv slots and contexts carried, and each lane's delta within 2 %
+    of the oracle (per-branch gamma). Its gathers go through ``TPCollectives`` (TP1: no collective)."""
+
+    harness = tp_harness
+    lanes = len(LANE_TOKENS)
+    host = Qwen38HostPLEEmbedding(harness.checkpoint)
+    weights = Qwen38TTNNPLEWeights.from_checkpoint(
+        harness.checkpoint,
+        harness.mesh_device,
+        harness.contract,
+        harness.component_cache_root,
+        tt_metal_sha=harness.tt_metal_sha,
+    )
+    module = Qwen38TTNNPLE(harness.mesh_device, harness.contract, host, weights, collective_topology=harness.topology)
+    module._fused_forward_prepared_lanes = None  # forward_prepared_lanes: the composed chain
+    reference = Qwen38PLE(host, Qwen38PLEWeights.from_checkpoint(harness.checkpoint))
+    states = {name: module.allocate_lanes_state(lanes) for name in ("chain", "fused")}
+    reference_states = [None] * lanes
+    generator = torch.Generator().manual_seed(7600 + TP_SIZE)
+    try:
+        for step in range(len(LANE_TOKENS[0])):
+            hidden = torch.randn((lanes, RESIDUAL_WIDTH), generator=generator).to(torch.bfloat16)
+            tokens = [LANE_TOKENS[lane][step] for lane in range(lanes)]
+            deltas = {}
+            for name in ("chain", "fused"):
+                residual = harness.upload_sharded(hidden.reshape(1, lanes, RESIDUAL_BRANCHES, HIDDEN_SIZE))
+                prepared = module.prepare_lanes_input(tokens, states[name])
+                run = fused_ple.ple_lanes_composed if name == "chain" else fused_ple.ple_lanes_fused
+                deltas[name] = run(module, residual, prepared, states[name])
+                prepared.release()
+                ttnn.deallocate(residual)
+            assert_shards_equal(deltas["fused"], deltas["chain"], f"PLE lanes delta, step {step}")
+            got = harness.download_sharded(deltas["fused"]).reshape(lanes, RESIDUAL_WIDTH)
+            errors = []
+            for lane in range(lanes):
+                token_id = torch.tensor([[tokens[lane]]], dtype=torch.long)
+                expected, reference_states[lane] = reference.forward(
+                    hidden[lane].reshape(1, 1, RESIDUAL_WIDTH), token_id, reference_states[lane]
+                )
+                errors.append(_relative(got[lane], expected.reshape(-1)))
+            logger.info(
+                f"TP{TP_SIZE} fused PLE lanes step {step}: bitwise the chain, delta rel. error vs the oracle "
+                f"{', '.join(f'{e:.4f}' for e in errors)}"
+            )
+            assert max(errors) < 0.02, f"PLE lanes vs the oracle: {errors}"
+            for tensor in deltas.values():
+                ttnn.deallocate(tensor)
+    finally:
+        weights.deallocate()

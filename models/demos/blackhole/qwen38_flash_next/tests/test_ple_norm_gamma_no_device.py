@@ -6,95 +6,118 @@
 ``ttnn.rms_norm_post_all_gather`` broadcasts row 0 of a TILE gamma over every row of its tile (the kernel's
 ``BroadcastDim::Row``), so the ``[1,1,4,W]`` per-branch PLE norm weights passed as ``weight=`` scale all four branches
 with branch 0's gamma; on hardware that made the TP2 PLE delta 52 % off the oracle (lab note ``q38fn numerics``).
-The shared torch fake applies the weight's rows per row, which hides the broadcast: here the fake op broadcasts row 0
-as the device does, and the PLE chain (1-row decode and the rows form of the prefill chunks / slab blocks) must match
-the per-branch math (the shared fake's). TP4 keeps the broadcast (its fused ``ple`` kernel is bitwise with the chain)
-pending a decision: the gate is checked there instead.
+The shared torch fake (``helpers/torch_ttnn.py`` ``_gamma_row``) now has the device's semantics, so the PLE chain on
+the fake (1-row decode and the rows form of the prefill chunks / slab blocks) is checked against the oracle
+(``tt/ple.py``) on the residual *delta*, tight enough to see a wrong branch gamma; with the pre-fix chain
+(``PER_BRANCH_NORM_GAMMA`` off) the same check fails. TP4 keeps the broadcast (its fused ``ple`` kernel is bitwise
+with the chain) pending a decision: there the oracle check is a strict xfail.
 """
 
 from __future__ import annotations
+
+from types import SimpleNamespace
 
 import pytest
 import torch
 
 from models.demos.blackhole.qwen38_flash_next.tests.helpers.torch_ttnn import (
-    FakeTensor,
     cat_shards,
     make_ple_module,
+    ple_source_weights,
     residual_rows,
-    seed_ple_state,
 )
+from models.demos.blackhole.qwen38_flash_next.tt.ple import Qwen38PLE, Qwen38PLEState
 from models.demos.blackhole.qwen38_flash_next.ttnn import ple as ple_module
 from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import CHUNK_ROWS, TP_SIZE
 
 TOKENS = (151644, 872, 198, 17, 9707, 11)
+# The fake chain (bf16 at the op boundaries) vs the oracle on the delta: <= 0.6 % per position (decode and rows); branch
+# 0's gamma on every branch is 9-19 % with these synthetic gammas (1 + 0.1 N(0,1)) and 52 % with the checkpoint's.
+DELTA_BOUND = 1.5e-2
+TP4_BROADCAST = pytest.mark.xfail(
+    TP_SIZE == 4, strict=True, reason="TP4 keeps the row-0 gamma broadcast (fused ple kernel) pending a decision"
+)
 
 
-def _row_zero_gamma(post_all_gather):
-    """The device's post-all-gather op: a TILE gamma's row 0 scales every row."""
+def _oracle(module, source) -> Qwen38PLE:
+    """``tt/ple.py``'s equations on the same weights and the same n-gram rows as the device module."""
 
-    def op(tensor, gathered, *, epsilon, weight=None, **kwargs):
-        if weight is not None:
-            rows = [w[..., :1, :].expand_as(w).clone() for w in weight.torch_shards()]
-            weight = FakeTensor(rows, weight.dtype, weight.layout, 3)
-        return post_all_gather(tensor, gathered, epsilon=epsilon, weight=weight, **kwargs)
-
-    return op
+    oracle = object.__new__(Qwen38PLE)
+    oracle.weights = source
+    oracle.embedding = SimpleNamespace(lookup=module.host_embedding.lookup, config=SimpleNamespace(ngram_size=3))
+    return oracle
 
 
-def _decode_deltas(module) -> list[torch.Tensor]:
-    torch.manual_seed(31)
-    residual = torch.randn(len(TOKENS), 4, 2560).to(torch.bfloat16)
-    state = seed_ple_state(module)
+def _oracle_deltas(oracle: Qwen38PLE, residual: torch.Tensor, tokens) -> list[torch.Tensor]:
+    """One position at a time from the zero state, the state carried (``[1, 4, 2560]`` fp32 per token)."""
+
+    state: Qwen38PLEState | None = None
+    deltas = []
+    for row, token in enumerate(tokens):
+        hidden = residual[row].reshape(1, 1, 4 * 2560)
+        output, state = oracle.forward(hidden, torch.tensor([[int(token)]], dtype=torch.long), state)
+        deltas.append(output.float().reshape(1, 4, 2560))
+    return deltas
+
+
+def _decode_deltas(module, residual: torch.Tensor) -> list[torch.Tensor]:
+    state = module.allocate_state()
     deltas = []
     for row, token in enumerate(TOKENS):
         prepared = module.prepare_decode_input(torch.tensor([[token]], dtype=torch.long), state)
         result = module.forward_prepared(residual_rows(residual[row : row + 1]), prepared, state)
-        deltas.append(cat_shards(result.residual_delta, 3).float())
+        deltas.append(cat_shards(result.residual_delta, 3).float().reshape(1, 4, 2560))
     return deltas
 
 
-def _rows_delta(module) -> torch.Tensor:
-    torch.manual_seed(32)
-    residual = torch.randn(CHUNK_ROWS, 4, 2560).to(torch.bfloat16)
-    tokens = tuple(int(v) for v in torch.randint(0, 200_000, (CHUNK_ROWS,)))
-    rows_state = module.allocate_rows_state(CHUNK_ROWS)
-    rows_state.load_from_state(seed_ple_state(module))
+def _rows_delta(module, residual: torch.Tensor, tokens) -> torch.Tensor:
+    rows_state = module.allocate_rows_state(len(tokens))
     prepared = module.prepare_rows_input(tokens, rows_state)
-    return cat_shards(module.forward_prepared_rows(residual_rows(residual), prepared, rows_state).residual_delta, 3)
+    delta = module.forward_prepared_rows(residual_rows(residual), prepared, rows_state).residual_delta
+    return cat_shards(delta, 3).float().reshape(len(tokens), 4, 2560)
 
 
 def _relative(actual: torch.Tensor, expected: torch.Tensor) -> float:
     return float((actual.float() - expected.float()).norm() / expected.float().norm())
 
 
+def _decode_errors() -> list[float]:
+    source = ple_source_weights()
+    module = make_ple_module(source)
+    torch.manual_seed(31)
+    residual = torch.randn(len(TOKENS), 4, 2560).to(torch.bfloat16)
+    expected = _oracle_deltas(_oracle(module, source), residual, TOKENS)
+    return [_relative(a, e) for a, e in zip(_decode_deltas(module, residual), expected)]
+
+
 def test_ple_per_branch_gamma_gate_no_device():
     assert ple_module.PER_BRANCH_NORM_GAMMA == (TP_SIZE != 4)
 
 
-@pytest.mark.skipif(TP_SIZE == 4, reason="TP4 keeps the row broadcast (fused ple kernel) pending a decision")
-def test_ple_norms_apply_each_branch_gamma_on_device_semantics_no_device(rows_fake, monkeypatch):
-    module = make_ple_module()
-    expected_decode = _decode_deltas(module)  # the shared fake: per-row gamma (the intended math)
-    expected_rows = _rows_delta(module)
-    device_op = _row_zero_gamma(rows_fake.ttnn.rms_norm_post_all_gather)
-    monkeypatch.setattr(rows_fake.ttnn, "rms_norm_post_all_gather", device_op)
-    actual_decode = _decode_deltas(module)
-    actual_rows = _rows_delta(module)
-    for position, (actual, expected) in enumerate(zip(actual_decode, expected_decode)):
-        assert _relative(actual, expected) < 2e-2, f"decode position {position}: {_relative(actual, expected):.3f}"
-    assert _relative(actual_rows, expected_rows) < 2e-2, f"rows: {_relative(actual_rows, expected_rows):.3f}"
+@TP4_BROADCAST
+def test_ple_decode_delta_matches_the_oracle_per_branch_no_device(rows_fake):
+    errors = _decode_errors()
+    assert max(errors) < DELTA_BOUND, f"decode delta vs the oracle per position: {[f'{e:.4f}' for e in errors]}"
 
 
-@pytest.mark.skipif(TP_SIZE == 4, reason="TP4 keeps the row broadcast (fused ple kernel) pending a decision")
+@TP4_BROADCAST
+def test_ple_rows_delta_matches_the_oracle_per_branch_no_device(rows_fake):
+    source = ple_source_weights()
+    module = make_ple_module(source)
+    torch.manual_seed(32)
+    residual = torch.randn(CHUNK_ROWS, 4, 2560).to(torch.bfloat16)
+    tokens = tuple(int(v) for v in torch.randint(0, 200_000, (CHUNK_ROWS,)))
+    expected = torch.cat(_oracle_deltas(_oracle(module, source), residual, tokens))
+    actual = _rows_delta(module, residual, tokens)
+    errors = [_relative(a, e) for a, e in zip(actual, expected)]
+    assert max(errors) < DELTA_BOUND, f"rows delta vs the oracle, worst row {max(errors):.4f}"
+
+
+@pytest.mark.skipif(TP_SIZE == 4, reason="TP4's chain is the broadcast form already (the xfails above)")
 def test_ple_row_zero_gamma_would_be_visible_no_device(rows_fake, monkeypatch):
-    """The check above has teeth: with the per-branch gate off, the device semantics move the delta far."""
+    """The oracle check has teeth: the pre-fix chain (the ``[1,1,4,W]`` gamma passed as ``weight=``) fails it on the
+    shared fake, which the fake's former per-row weight hid."""
 
-    module = make_ple_module()
-    expected = _decode_deltas(module)
-    monkeypatch.setattr(
-        rows_fake.ttnn, "rms_norm_post_all_gather", _row_zero_gamma(rows_fake.ttnn.rms_norm_post_all_gather)
-    )
     monkeypatch.setattr(ple_module, "PER_BRANCH_NORM_GAMMA", False)
-    broadcast = _decode_deltas(module)
-    assert max(_relative(a, e) for a, e in zip(broadcast, expected)) > 0.1
+    errors = _decode_errors()
+    assert min(errors) > 4 * DELTA_BOUND, f"broadcast gamma vs the oracle: {[f'{e:.3f}' for e in errors]}"

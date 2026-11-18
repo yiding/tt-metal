@@ -584,8 +584,27 @@ def _matmul_per_tile(
     return _into(results, out_dtype, a.layout, optional_output_tensor)
 
 
+def _gamma_row(weight: FakeTensor, shard: torch.Tensor, width: int) -> torch.Tensor:
+    """The one ``[width]`` gamma row a device norm op (``rms_norm``, ``rms_norm_post_all_gather``) scales every input
+    row by. A TILE gamma must be one tile row high (the ops' ``padded_shape()[-2] == 32`` check) and its row 0 is
+    broadcast over every row of every input tile (``ckl::BroadcastDim::Row``): a ``[1,1,4,W]`` per-branch weight
+    scales all four branches with branch 0's row, the PLE's TP1 / TP2 bug (lab note "q38fn numerics"). A ROW_MAJOR
+    gamma is its ``W`` values as sticks. A gamma whose rows the device would not see is refused, not applied per row."""
+
+    if weight.layout == TILE:
+        if shard.shape[-1] != width:
+            raise ValueError(f"TILE gamma width {shard.shape[-1]} != the input's {width}")
+        if shard.dim() < 2 or shard.shape[-2] > 32 or shard[..., 0, 0].numel() != 1:
+            raise ValueError(f"a TILE gamma is one tile row ([1,1,<=32,W]), got {tuple(shard.shape)}")
+        return shard.reshape(-1, width)[0]
+    if shard.numel() != width:
+        raise ValueError(f"a ROW_MAJOR gamma holds the input's {width} values, got {tuple(shard.shape)}")
+    return shard.reshape(width)
+
+
 def _rms_norm(acc):
-    """Every last-dim row normalized in ``acc``, rounded once to the tensor's dtype."""
+    """Every last-dim row normalized in ``acc``, rounded once to the tensor's dtype; ``weight`` on the device's
+    semantics (:func:`_gamma_row`)."""
 
     def op(tensor, *, epsilon, weight=None, memory_config=None, compute_kernel_config=None):
         weights = weight.torch_shards() if weight is not None else [None] * TP
@@ -593,7 +612,7 @@ def _rms_norm(acc):
         for x, w in zip(tensor.torch_shards(), weights):
             rows = x.reshape(-1, x.shape[-1]).to(acc)
             y = torch.stack([row * torch.rsqrt(row.square().mean() + epsilon) for row in rows]).reshape(x.shape)
-            results.append((y if w is None else y * w.reshape(-1).to(acc)).to(x.dtype))
+            results.append((y if w is None else y * _gamma_row(weight, w, x.shape[-1]).to(acc)).to(x.dtype))
         return FakeTensor(results, tensor.dtype, tensor.layout)
 
     return op
@@ -610,13 +629,18 @@ def _rms_norm_pre_all_gather(tensor, *, dtype, memory_config=None, compute_kerne
 def _rms_norm_post_all_gather(
     tensor, gathered, *, epsilon, weight=None, memory_config=None, compute_kernel_config=None, dtype
 ):
-    if weight is None:  # the GR's and the final mixer's unscaled unit: gamma is applied afterwards on the flat row
-        weight = FakeTensor([torch.ones(1, 1, 1, tensor.shape[-1]) for _ in range(TP)], FP32, TILE)
+    """Every row normalized by its gathered statistics; ``weight`` on the device's semantics (:func:`_gamma_row`:
+    one gamma row for every input row, so a multi-row per-branch weight is NOT applied per branch). Without a weight
+    the unscaled unit (the GR's, the final mixer's and the off-TP4 PLE's: their per-branch gamma is a separate
+    multiply)."""
+
+    weights = weight.torch_shards() if weight is not None else [None] * TP
     outputs = []
-    for x, stats, w in zip(tensor.torch_shards(), gathered.torch_shards(), weight.torch_shards()):
+    for x, stats, w in zip(tensor.torch_shards(), gathered.torch_shards(), weights):
         total = stats[..., ::32].sum(dim=-1, keepdim=True)  # the four devices' column-0 stats
         mean = total / (TP * x.shape[-1])
-        outputs.append((x.float() * torch.rsqrt(mean + epsilon) * w.float()).to(dtype.torch))
+        unit = x.float() * torch.rsqrt(mean + epsilon)
+        outputs.append((unit if w is None else unit * _gamma_row(weight, w, x.shape[-1]).float()).to(dtype.torch))
     return FakeTensor(outputs, dtype, tensor.layout)
 
 
@@ -1327,9 +1351,11 @@ class FakeResidentLookup:
         return row.reshape(1, 1, 2560), torch.tensor([list(next_context)], dtype=torch.long)
 
 
-def make_ple_module():
+def ple_source_weights() -> Qwen38PLEWeights:
+    """The synthetic PLE layer of :func:`make_ple_module` in the oracle's form (``tt/ple.py``)."""
+
     torch.manual_seed(22)
-    source = Qwen38PLEWeights(
+    return Qwen38PLEWeights(
         layer_idx=1,
         hidden_size=2560,
         residual_branches=4,
@@ -1344,6 +1370,10 @@ def make_ple_module():
         norm_conv=bf16_randn(4 * 2560, scale=0.1),
         conv=bf16_randn(4 * 2560, 1, 4, scale=0.5),
     )
+
+
+def make_ple_module(source: Qwen38PLEWeights | None = None):
+    source = ple_source_weights() if source is None else source
     conv = source.conv.reshape(4, 2560, 4)
     module = object.__new__(ple_module.Qwen38TTNNPLE)
     module.mesh_device = "mesh"

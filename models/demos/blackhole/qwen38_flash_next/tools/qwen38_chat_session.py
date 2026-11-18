@@ -2091,7 +2091,9 @@ class Qwen38TracedChain:
             capture = self.segment_captures[residue]
             cursor = self.segment_replayer.run(capture.trace, 0)
             if cursor != capture.head_cursor:
-                raise Qwen38ChatChainError(f"segmented HEAD stopped at segment {cursor}, expected {capture.head_cursor}")
+                raise Qwen38ChatChainError(
+                    f"segmented HEAD stopped at segment {cursor}, expected {capture.head_cursor}"
+                )
             self._segment_cursor = cursor
             return
         if self.eager:
@@ -3103,7 +3105,8 @@ class Qwen38TracedChain:
                 for chunk in (chunk_state, long_chunk_state):
                     if chunk is not None:
                         for tensor in (chunk.token_row, chunk.ple_rows.embedding_rows, chunk.accepted):
-                            acknowledge_corruptible(tensor)
+                            if tensor is not None:  # the 128-row chunk has no accept scalar
+                                acknowledge_corruptible(tensor)
                 with resident_owner.segmented(recorder):
                     for attribute, chunk, anchor in (
                         ("chunk_trace_id", chunk_state, chunk_gdn_step_anchor),
@@ -3120,7 +3123,8 @@ class Qwen38TracedChain:
                             ),
                             gdn_step_anchor=anchor,
                         )
-                        setattr(chain, attribute, segments_module.Qwen38SegmentedReplay(chunk_trace, chain.segment_replayer))
+                        replay = segments_module.Qwen38SegmentedReplay(chunk_trace, chain.segment_replayer)
+                        setattr(chain, attribute, replay)
                         for cut in chunk_trace.cuts:
                             if cut.readback is not None:
                                 acknowledge_corruptible(cut.readback)

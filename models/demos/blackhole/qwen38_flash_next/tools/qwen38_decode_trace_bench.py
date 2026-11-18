@@ -137,7 +137,9 @@ def run_device(args: argparse.Namespace) -> None:
     out.mkdir(parents=True, exist_ok=True)
     report: dict[str, Any] = {
         "tp": TP_SIZE,
-        "env": {k: v for k, v in os.environ.items() if k.startswith(("QWEN38_", "TT_METAL_PROFILER", "TT_METAL_DEVICE"))},
+        "env": {
+            k: v for k, v in os.environ.items() if k.startswith(("QWEN38_", "TT_METAL_PROFILER", "TT_METAL_DEVICE"))
+        },
         "load_before": os.getloadavg(),
     }
 
@@ -231,9 +233,38 @@ def run_device(args: argparse.Namespace) -> None:
             report["logits"] = {
                 "positions": len(rows.full_logits),
                 "argmax": {position: token for position, (token, _row) in rows.rows.items()},
-                "seconds": rows.seconds if hasattr(rows, "seconds") else None,
+                "seconds": rows.seconds,
             }
             _log("logits", positions=len(rows.full_logits))
+            save()
+
+        if "prefill" in args.phases:
+            # short prompts (below the streamed threshold): the pass-major chunk driver (32 / 128-row chunks), then
+            # the last prompt token forced with its full logits (saved for the traced / eager comparison)
+            document = [int(token) for token in acceptance_record("document")["prompt_token_ids"]]
+            entries = []
+            saved = {}
+            for length in args.prefill_lengths:
+                tokens = (document * (length // len(document) + 1))[:length]
+                if experts.routed is not None:
+                    experts.routed.counters.reset()
+                rows = session.teacher_force(tokens, positions=[length - 1], prefill_mode="chunked", full_logits=True)
+                saved[length] = rows.full_logits[length - 1]
+                entry = {
+                    "prompt_tokens": length,
+                    "seconds": rows.seconds,
+                    "tokens_per_second": length / rows.seconds if rows.seconds else None,
+                    "chunks": rows.chunks,
+                    "forced": rows.forced_tokens,
+                    "argmax": rows.rows[length - 1][0],
+                    "load": os.getloadavg(),
+                }
+                if experts.routed is not None:
+                    entry["cpu_moe_ms"] = experts.routed.counters.ns / 1e6
+                entries.append(entry)
+                _log("prefill", **entry)
+            torch.save(saved, out / "prefill-logits.pt")
+            report["prefill"] = entries
             save()
 
         if "breakdown" in args.phases:
@@ -358,8 +389,10 @@ def device_profile(chain, names: OpNameRecorder | None, session, prompt, out: Pa
     import ttnn
 
     if os.environ.get("TT_METAL_DEVICE_PROFILER") != "1":
-        raise SystemExit("profile needs TT_METAL_DEVICE_PROFILER=1 TT_METAL_PROFILER_MID_RUN_DUMP=1 "
-                         "TT_METAL_PROFILER_CPP_POST_PROCESS=1 at process start")
+        raise SystemExit(
+            "profile needs TT_METAL_DEVICE_PROFILER=1 TT_METAL_PROFILER_MID_RUN_DUMP=1 "
+            "TT_METAL_PROFILER_CPP_POST_PROCESS=1 at process start"
+        )
     mesh = chain.mesh
     session.reset()
     session.complete(prompt, 2, stop_ids=(), prefill_mode="chunked")
@@ -419,8 +452,12 @@ def device_profile(chain, names: OpNameRecorder | None, session, prompt, out: Pa
         rows = sorted(totals.items(), key=lambda item: -item[1][0])
         grand = sum(total for total, _count in totals.values())
         return [
-            {"key": key, "per_step": total / residues, "share": total / grand if grand else 0.0,
-             "calls_per_step": count / residues}
+            {
+                "key": key,
+                "per_step": total / residues,
+                "share": total / grand if grand else 0.0,
+                "calls_per_step": count / residues,
+            }
             for key, (total, count) in rows
         ]
 
@@ -441,21 +478,27 @@ def device_profile(chain, names: OpNameRecorder | None, session, prompt, out: Pa
 
 
 def run_compare(args: argparse.Namespace) -> None:
-    a = torch.load(Path(args.a) / "logits.pt")
-    b = torch.load(Path(args.b) / "logits.pt")
+    a = torch.load(Path(args.a) / args.file)
+    b = torch.load(Path(args.b) / args.file)
     positions = sorted(set(a) & set(b))
     bitwise = 0
     worst = (0.0, None)
     for position in positions:
         left, right = a[position], b[position]
-        if torch.equal(left.view(torch.int32) if left.dtype == torch.float32 else left, right.view(torch.int32) if right.dtype == torch.float32 else right):
+        if torch.equal(
+            left.view(torch.int32) if left.dtype == torch.float32 else left,
+            right.view(torch.int32) if right.dtype == torch.float32 else right,
+        ):
             bitwise += 1
         else:
             difference = float((left.float() - right.float()).abs().max())
             if difference > worst[0]:
                 worst = (difference, position)
-    print(json.dumps({"positions": len(positions), "bitwise_equal": bitwise, "max_abs_difference": worst[0],
-                      "at": worst[1]}))
+    print(
+        json.dumps(
+            {"positions": len(positions), "bitwise_equal": bitwise, "max_abs_difference": worst[0], "at": worst[1]}
+        )
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -463,8 +506,13 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
     device = sub.add_parser("device")
     device.add_argument("--out", required=True)
-    device.add_argument("--phases", nargs="*", default=["greedy", "breakdown", "devtime"],
-                        choices=["greedy", "logits", "breakdown", "devtime", "sampled", "profile"])
+    device.add_argument(
+        "--phases",
+        nargs="*",
+        default=["greedy", "breakdown", "devtime"],
+        choices=["greedy", "logits", "prefill", "breakdown", "devtime", "sampled", "profile"],
+    )
+    device.add_argument("--prefill-lengths", type=int, nargs="*", default=[128, 300, 509])
     device.add_argument("--steps", type=int, default=64)
     device.add_argument("--teacher-steps", type=int, default=32)
     device.add_argument("--replays", type=int, default=8)
@@ -473,6 +521,7 @@ def main(argv: list[str] | None = None) -> int:
     compare = sub.add_parser("compare")
     compare.add_argument("--a", required=True)
     compare.add_argument("--b", required=True)
+    compare.add_argument("--file", default="logits.pt", help="logits.pt (teacher-forced) or prefill-logits.pt")
     args = parser.parse_args(argv)
     if args.command == "device":
         run_device(args)

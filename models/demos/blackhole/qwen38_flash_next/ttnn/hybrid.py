@@ -234,7 +234,8 @@ def trace_reserve_bytes_per_device(
         return int(mib * (1 << 20))
     if chunks is None:
         chunks = chunk_traces_from_env()
-    return DECODE_TRACE_RESERVE_BYTES_PER_DEVICE[tp_size] + (CHUNK_TRACE_RESERVE_BYTES_PER_DEVICE[tp_size] if chunks else 0)
+    chunk_bytes = CHUNK_TRACE_RESERVE_BYTES_PER_DEVICE[tp_size] if chunks else 0
+    return DECODE_TRACE_RESERVE_BYTES_PER_DEVICE[tp_size] + chunk_bytes
 
 
 def workspace_bytes_from_env(default: int | None = None) -> int:

@@ -149,11 +149,20 @@ def test_recorder_cuts_and_pauses_lay_out_segments(fake_ttnn) -> None:
         recorder.host_routed_cut(fake_moe(5), Qwen38HostRoutedExperts(5, routed), SimpleNamespace(name="rb5"))
         recorder.host_routed_cut(fake_moe(6), Qwen38HostRoutedExperts(6, routed), SimpleNamespace(name="rb6"))
     assert trace.trace_ids == [100, 101, 102, 103, 104]
-    assert [cut.kind for cut in trace.cuts] == [segments.HOST_ROUTED, segments.PAUSE, segments.HOST_ROUTED, segments.HOST_ROUTED]
+    assert [cut.kind for cut in trace.cuts] == [
+        segments.HOST_ROUTED,
+        segments.PAUSE,
+        segments.HOST_ROUTED,
+        segments.HOST_ROUTED,
+    ]
     assert trace.pause_cursors() == (2,) and trace.layers() == (0, 5, 6) and trace.host_routed_cuts == 3
     cut = trace.cuts[2]
     assert (cut.layer, cut.rows, cut.readback.name, cut.routed_input.name, cut.mapper) == (
-        5, 1, "rb5", "routed_input[5]", "mapper[5]"
+        5,
+        1,
+        "rb5",
+        "routed_input[5]",
+        "mapper[5]",
     )
     assert cut.readback_local.name == "rb5[0]" and cut.routed is routed
     # strictly alternating begin / end, one open capture at a time
@@ -163,7 +172,9 @@ def test_recorder_cuts_and_pauses_lay_out_segments(fake_ttnn) -> None:
     trace.release(object())
     released = [event for event in fake_ttnn.events if event[0] in ("release", "deallocate")]
     assert released == [("release", trace_id) for trace_id in range(100, 105)] + [
-        ("deallocate", "rb0"), ("deallocate", "rb5"), ("deallocate", "rb6")
+        ("deallocate", "rb0"),
+        ("deallocate", "rb5"),
+        ("deallocate", "rb6"),
     ]
     trace.release(object())  # idempotent
     assert len([event for event in fake_ttnn.events if event[0] == "release"]) == 5
@@ -227,8 +238,16 @@ def test_replayer_services_host_routed_cuts_between_segments_and_returns_at_paus
     assert replayer.run(trace, 1) == trace.segments == 4
     image = ("image", (1, 1, 1, HIDDEN_SIZE), torch.bfloat16)
     assert fake_ttnn.events == [
-        ("execute", 101), ("read", "rb4[0]"), ("routed", 4), image, ("write", "routed_input[4]"),
-        ("execute", 102), ("read", "rb9[0]"), ("routed", 9), image, ("write", "routed_input[9]"),
+        ("execute", 101),
+        ("read", "rb4[0]"),
+        ("routed", 4),
+        image,
+        ("write", "routed_input[4]"),
+        ("execute", 102),
+        ("read", "rb9[0]"),
+        ("routed", 9),
+        image,
+        ("write", "routed_input[9]"),
         ("execute", 103),
     ]
     assert woken == [1, 6]  # right after each segment that ends at a host-routed cut is enqueued
@@ -276,7 +295,12 @@ def test_overlapped_replay_reads_behind_an_event_while_the_shared_expert_runs(fa
     else:  # one queue: no event, the read waits for the shared expert's segment too
         between = [("execute", 102), ("read", "rb4[0]")]
     assert fake_ttnn.events == [
-        ("execute", 100), ("execute", 101), *between, ("routed", 4), image, ("write", "routed_input[4]"),
+        ("execute", 100),
+        ("execute", 101),
+        *between,
+        ("routed", 4),
+        image,
+        ("write", "routed_input[4]"),
         ("execute", 103),
     ]
     # without overlap the recorder ignores resume: one cut per layer
@@ -349,10 +373,16 @@ def cut_moe(monkeypatch):
     routing = Qwen38TTNNRouting(tensors["scores"], tensors["indices"])
     module._all_gather_hidden = lambda hidden: tensors["full_hidden"]
     module._route = lambda full, **_: routing
-    module._shared_partial = lambda hidden, full, tiles=None: events.append(("shared", full.name)) or tensors["shared_partial"]
+    module._shared_partial = (
+        lambda hidden, full, tiles=None: events.append(("shared", full.name)) or tensors["shared_partial"]
+    )
     module._routed_partial = mock.Mock(side_effect=AssertionError("the device routed experts must not run"))
     module._host_routed_readback = lambda full, route: events.append(("readback", full.name)) or tensors["readback"]
-    monkeypatch.setattr(moe_module, "tt_all_reduce", lambda tensor, *a, **k: events.append(("all-reduce", tensor.name)) or tensors["output"])
+    monkeypatch.setattr(
+        moe_module,
+        "tt_all_reduce",
+        lambda tensor, *a, **k: events.append(("all-reduce", tensor.name)) or tensors["output"],
+    )
     monkeypatch.setattr(moe_module.ttnn, "deallocate", lambda tensor: events.append(("deallocate", tensor.name)))
     return SimpleNamespace(module=module, tensors=tensors, events=events)
 
@@ -360,13 +390,17 @@ def cut_moe(monkeypatch):
 def test_forward_with_a_cut_ends_the_segment_at_the_readback_and_adds_the_host_written_input(cut_moe) -> None:
     module, tensors, events = cut_moe.module, cut_moe.tensors, cut_moe.events
     module._host_routed_sum = mock.Mock(side_effect=AssertionError("a segmented capture must not read the host"))
-    module._add_host_routed = lambda out, routed, full: events.append(("add-routed", out.name, routed)) or tensors["summed"]
+    module._add_host_routed = (
+        lambda out, routed, full: events.append(("add-routed", out.name, routed)) or tensors["summed"]
+    )
     cut = mock.Mock(side_effect=lambda moe, experts, readback: events.append(("cut", experts.layer, readback.name)))
     resume = mock.Mock(side_effect=lambda moe, experts: events.append(("resume", experts.layer)))
     experts = Qwen38HostRoutedExperts(7, lambda *args: None, cut=cut, resume=resume)
     result = module.forward(tensors["hidden_sharded"], experts, None)
     assert result.hidden_sharded is tensors["summed"]
-    order = [event for event in events if event[0] in ("readback", "cut", "shared", "all-reduce", "resume", "add-routed")]
+    order = [
+        event for event in events if event[0] in ("readback", "cut", "shared", "all-reduce", "resume", "add-routed")
+    ]
     assert order == [
         ("readback", "full_hidden"),
         ("cut", 7, "readback"),  # the readback first: the shared expert runs after the cut, under the host's work
@@ -383,7 +417,9 @@ def test_forward_with_a_cut_ends_the_segment_at_the_readback_and_adds_the_host_w
 def test_eager_host_routed_forward_keeps_its_order(cut_moe) -> None:
     module, tensors, events = cut_moe.module, cut_moe.tensors, cut_moe.events
     module._host_routed_sum = lambda readback, experts: events.append(("host-sum", readback.name)) or "routed"
-    module._add_host_routed = lambda out, routed, full: events.append(("add-routed", out.name, routed)) or tensors["summed"]
+    module._add_host_routed = (
+        lambda out, routed, full: events.append(("add-routed", out.name, routed)) or tensors["summed"]
+    )
     module.forward(tensors["hidden_sharded"], Qwen38HostRoutedExperts(7, lambda *args: None), None)
     order = [event[0] for event in events if event[0] in ("readback", "shared", "host-sum", "all-reduce", "add-routed")]
     assert order == ["shared", "readback", "host-sum", "all-reduce", "add-routed"]
@@ -400,7 +436,9 @@ def test_add_host_routed_writes_the_host_image_eagerly_and_only_adds_in_a_segmen
     module.prepare_host_routed = lambda: None
     writes, images = [], []
     monkeypatch.setattr(moe_module, "host_routed_image", lambda routed, rows, mapper: images.append(mapper) or "image")
-    monkeypatch.setattr(moe_module.ttnn, "copy_host_to_device_tensor", lambda host, device: writes.append((host, device.name)))
+    monkeypatch.setattr(
+        moe_module.ttnn, "copy_host_to_device_tensor", lambda host, device: writes.append((host, device.name))
+    )
     monkeypatch.setattr(moe_module.ttnn, "add", lambda left, right, **_: ("sum", left, right.name))
     out = _FakeTensor("output")
     assert module._add_host_routed(out, torch.zeros(1, HIDDEN_SIZE), None) == ("sum", out, "routed_input")
@@ -575,8 +613,12 @@ def test_residency_budget_keeps_the_decode_trace_reserve(monkeypatch) -> None:
     assert len(plan.resident) == 9 and plan.trace_bytes_per_device == layer
     with pytest.raises(RuntimeError, match="decode traces"):  # allow-pytest.raises: contract
         hybrid.plan_residency(
-            free_bytes_per_device=free, workspace_bytes_per_device=workspace, trace_bytes_per_device=3 * layer,
-            override=tuple(range(10)), override_source="10", tp_size=2,
+            free_bytes_per_device=free,
+            workspace_bytes_per_device=workspace,
+            trace_bytes_per_device=3 * layer,
+            override=tuple(range(10)),
+            override_source="10",
+            tp_size=2,
         )
     monkeypatch.delenv(hybrid.DECODE_ENV, raising=False)
     monkeypatch.delenv(hybrid.TRACE_RESERVE_ENV, raising=False)
@@ -604,7 +646,9 @@ def test_segmented_chunk_handle_replays_every_segment_and_the_driver_calls_it(fa
 
     recorder = segments.Qwen38SegmentRecorder(mesh_device=object())
     with recorder.capture("chunk 32") as trace:
-        recorder.host_routed_cut(fake_moe(9, rows=32), Qwen38HostRoutedExperts(9, mock.Mock()), SimpleNamespace(name="rb"))
+        recorder.host_routed_cut(
+            fake_moe(9, rows=32), Qwen38HostRoutedExperts(9, mock.Mock()), SimpleNamespace(name="rb")
+        )
     replayer = mock.Mock()
     replayer.run.return_value = trace.segments
     synchronized = []
@@ -613,7 +657,9 @@ def test_segmented_chunk_handle_replays_every_segment_and_the_driver_calls_it(fa
     assert handle.trace_ids == (100, 101)
     handle.replay(blocking=False)
     handle.replay(blocking=True)
-    assert replayer.run.call_args_list == [mock.call(trace), mock.call(trace)] and synchronized == [replayer.mesh_device]
+    assert replayer.run.call_args_list == [mock.call(trace), mock.call(trace)] and synchronized == [
+        replayer.mesh_device
+    ]
     replayer.run.return_value = 1
     with pytest.raises(segments.Qwen38SegmentError, match="stopped"):  # allow-pytest.raises: contract
         handle.replay()

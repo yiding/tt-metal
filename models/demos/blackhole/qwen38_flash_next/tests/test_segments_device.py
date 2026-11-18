@@ -98,7 +98,12 @@ def test_host_routed_moe_segmented_replay_equals_eager(tmp_path, overlap):
         )
         # the serving policy: no host drain between stages (a drain inside a capture is fatal)
         moe = Qwen38TTNNMoE(
-            mesh, contract, weights, tt_ccl=tt_ccl, rows=1, synchronization_policy=Qwen38TTNNMoESyncPolicy.RESIDENT_ASYNC
+            mesh,
+            contract,
+            weights,
+            tt_ccl=tt_ccl,
+            rows=1,
+            synchronization_policy=Qwen38TTNNMoESyncPolicy.RESIDENT_ASYNC,
         )
         mapper = ttnn.ShardTensor2dMesh(mesh, mesh_shape=MESH_SHAPE, dims=(None, 3))
 
@@ -146,7 +151,9 @@ def test_host_routed_moe_segmented_replay_equals_eager(tmp_path, overlap):
                 got = _bits(output.hidden_sharded)
                 for device, (actual, expected) in enumerate(zip(got, reference[seed], strict=True)):
                     assert torch.equal(actual, expected), f"seed {seed} device {device}: replay differs from eager"
-                logger.info(f"TP{TP_SIZE} layer {LAYER} overlap {overlap} seed {seed}: segmented replay == eager (bitwise)")
+                logger.info(
+                    f"TP{TP_SIZE} layer {LAYER} overlap {overlap} seed {seed}: segmented replay == eager (bitwise)"
+                )
             assert replayer.counters.cuts == 3
         finally:
             trace.release(mesh)

@@ -271,7 +271,9 @@ class Qwen38SegmentRecorder:
         expert's segment here (the host's write of the routed sum goes between it and the add)."""
 
         if self.overlap:
-            self._split(Qwen38SegmentCut(RESUME, f"moe layer {experts.layer} add", layer=experts.layer, rows=int(moe.rows)))
+            self._split(
+                Qwen38SegmentCut(RESUME, f"moe layer {experts.layer} add", layer=experts.layer, rows=int(moe.rows))
+            )
 
 
 @dataclass
@@ -354,7 +356,9 @@ class Qwen38SegmentReplayer:
         if trace.released:
             raise Qwen38SegmentError(f"segmented trace {trace.label!r} was released")
         if trace.cq_id != self.cq_id:
-            raise Qwen38SegmentError(f"segmented trace {trace.label!r} was captured on cq {trace.cq_id}, not {self.cq_id}")
+            raise Qwen38SegmentError(
+                f"segmented trace {trace.label!r} was captured on cq {trace.cq_id}, not {self.cq_id}"
+            )
         segments = len(trace.trace_ids)
         if not 0 <= start < segments:
             raise Qwen38SegmentError(f"segmented trace {trace.label!r}: cursor {start} outside [0, {segments})")
@@ -370,7 +374,9 @@ class Qwen38SegmentReplayer:
             if cut.kind == PAUSE:
                 return index
             if cut.kind != HOST_ROUTED:
-                raise Qwen38SegmentError(f"segmented trace {trace.label!r}: {cut.label!r} ({cut.kind}) without its read")
+                raise Qwen38SegmentError(
+                    f"segmented trace {trace.label!r}: {cut.label!r} ({cut.kind}) without its read"
+                )
             if self.wake is not None:
                 self.wake()
             resume = trace.cuts[index] if index < len(trace.cuts) else None

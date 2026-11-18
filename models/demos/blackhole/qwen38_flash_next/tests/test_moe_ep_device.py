@@ -35,6 +35,7 @@ from loguru import logger
 import ttnn
 from models.demos.blackhole.qwen38_flash_next.checkpoint import Qwen38Checkpoint
 from models.demos.blackhole.qwen38_flash_next.tt.moe import Qwen38MoE, Qwen38MoEWeights
+from models.demos.blackhole.qwen38_flash_next.ttnn import bf4_pack
 from models.demos.blackhole.qwen38_flash_next.ttnn.bf4 import (
     BF4GroupCacheIdentity,
     Qwen38BF4GroupCache,
@@ -306,3 +307,65 @@ def test_moe_ep_host_routed(env, rows):
     finally:
         ttnn.deallocate(device_hidden)
         moe.release_owned_buffers()
+
+
+@pytest.mark.skipif(os.environ.get("QWEN38_MOE_TIMING") != "1", reason="set QWEN38_MOE_TIMING=1 for the timings")
+@device_test
+def test_moe_ep_timing(env):
+    """Opt-in timings (logged, not asserted): one layer's upload into group slots (the prefill streamer's write),
+    and one MoE layer's eager forward per variant at decode rows, with a host-routed callable that returns zeros so
+    only the device work, the readback and the write-back are timed."""
+
+    iterations = int(os.environ.get("QWEN38_MOE_TIMING_ITERATIONS", "20"))
+    slots = allocate_group_slots(env.mesh, env.contract)
+    lines = []
+    try:
+        per_card = sum(bf4_pack.group_shard_bytes(ring_size=env.cache.identity.ring_size).values()) * (4 // TP_SIZE)
+        for layer in (LAYER_INDEX, LAYER_INDEX + 1, LAYER_INDEX + 2, LAYER_INDEX + 1):
+            env.cache.host_groups("backbone", layer)  # the mmap and host tensors exist before the clock starts
+            ttnn.synchronize_device(env.mesh)
+            started = time.monotonic()
+            upload_layer_into_slots(env.cache, "backbone", layer, slots)
+            ttnn.synchronize_device(env.mesh)
+            seconds = time.monotonic() - started
+            lines.append(f"upload layer {layer}: {per_card / 1e6:.0f} MB/card in {seconds * 1e3:.1f} ms")
+            lines[-1] += f" = {per_card / seconds / 1e9:.1f} GB/s per card"
+
+        def zeros(layer, hidden, indices, scores, out=None):
+            return torch.zeros(hidden.shape[0], HIDDEN_SIZE)
+
+        for rows in tuple(int(v) for v in os.environ.get("QWEN38_MOE_TIMING_ROWS", "1,32").split(",")):
+            case = {"hidden": _hidden(rows, 7000 + rows)}
+            moe = env.moe(LAYER_INDEX + 1, rows)
+            device_hidden = env.upload(case["hidden"])
+            try:
+                for variant, packed in (
+                    ("resident", slots),
+                    ("host", (Qwen38HostRoutedExperts(LAYER_INDEX + 1, zeros), None)),
+                ):
+                    for _warm in range(2):
+                        ttnn.deallocate(moe.forward(device_hidden, *packed).hidden_sharded)
+                    ttnn.synchronize_device(env.mesh)
+                    started = time.monotonic()
+                    for _ in range(iterations):
+                        ttnn.deallocate(moe.forward(device_hidden, *packed).hidden_sharded)
+                        ttnn.synchronize_device(env.mesh)
+                    synced = (time.monotonic() - started) / iterations
+                    started = time.monotonic()
+                    for _ in range(iterations):
+                        ttnn.deallocate(moe.forward(device_hidden, *packed).hidden_sharded)
+                    ttnn.synchronize_device(env.mesh)
+                    pipelined = (time.monotonic() - started) / iterations
+                    lines.append(
+                        f"forward rows {rows} {variant}: {synced * 1e3:.2f} ms synchronized, "
+                        f"{pipelined * 1e3:.2f} ms enqueued back to back"
+                    )
+            finally:
+                ttnn.deallocate(device_hidden)
+                moe.release_owned_buffers()
+    finally:
+        for tensor in slots[0] + slots[1]:
+            ttnn.deallocate(tensor)
+    RESULTS.extend(f"TP{TP_SIZE} timing: {line}" for line in lines)
+    for line in lines:
+        logger.info(f"TP{TP_SIZE} timing: {line}")

@@ -58,8 +58,8 @@ SLAB_WORKSPACE_BYTES_PER_DEVICE = 4 << 30
 STREAMING_SLOTS = 2
 CPU_MAX_ROWS = 32  # Qwen38CpuMoE.routed rows per call
 # The segmented decode traces' DRAM per device (4 GDN residues x the whole step, composed chains: every fused kernel
-# refused at TP1 / TP2), measured on the chain open, rounded up; see the decode-trace lab note.
-DECODE_TRACE_RESERVE_BYTES_PER_DEVICE = {1: 512 << 20, 2: 512 << 20, 4: 0}
+# refused at TP1 / TP2), measured on the chain open (TP2, 17 offloaded layers: 219 MB; TP1, 37: 258 MB), rounded up.
+DECODE_TRACE_RESERVE_BYTES_PER_DEVICE = {1: 320 << 20, 2: 256 << 20, 4: 0}
 
 
 def expert_layer_bytes_per_device(tp_size: int = TP_SIZE) -> int:

@@ -11,8 +11,10 @@ only, so one chip can run the four device slices in turn with host gathers betwe
 TP geometry (``QWEN38_TP``): the local hidden is ``2560 / TP`` (640 at TP4, 1280 at TP2), one gate core per local
 hidden tile (a 5 x ``HIDDEN_TILES / 5`` rectangle: 5 x 4 at TP4, 5 x 8 at TP2), the RMS mean is over the global
 hidden (``1 / 2560`` at every width), and the K-block spills follow the chain's decode-matmul configs
-(``in0_block_w``: down 8 / up 6 at TP4, down 8 / up 3 at TP2). TP4's values are the ones this kernel was validated
-with. TP1 is refused (registry): the normalize/down program's CBs (the 320-tile flat row on every core) overflow L1.
+(``in0_block_w`` at TP4; off TP4 the current chain's exact reloads: see ``chain_spills``). TP4's values are the ones this
+kernel was validated with. TP1 (local hidden 2560) halves the per-core work where L1 would overflow: two norm cores per
+branch (``NORM_SPLIT``), a streamed weight column on the down workers, and two hidden tiles per gate core on a 5 x 8
+rectangle (``GATE_TILES_PER_CORE``; the kernels' ``GR_GATE_TILES`` / ``GR_STREAM_REPEAT`` defines, unset at TP4/TP2).
 """
 
 from __future__ import annotations
@@ -43,9 +45,15 @@ INJECT_TILE = RANK // TILE  # 10: the inject columns 320-323 sit in this partial
 STATS_TILES = TP_SIZE  # gathered stats tiles per branch row-block
 LOW_RANK_CORES = 4
 LOW_RANK_TILES_PER_CORE = PARTIAL_TILES // LOW_RANK_CORES  # 3
-# The low-rank-gate consumers: one core per local hidden tile on a GATE_COLUMNS-wide rectangle (5 x 4 at TP4).
+# The low-rank-gate consumers: one core per local hidden tile on a GATE_COLUMNS-wide rectangle (5 x 4 at TP4, 5 x 8 at
+# TP2); TP1's 80 tiles take two per core on 5 x 8 (a multicast rectangle's rows stay within the grid with the producer
+# row above it).
 GATE_COLUMNS = 5
-GATE_ROWS = HIDDEN_TILES // GATE_COLUMNS
+GATE_ROWS = min(HIDDEN_TILES // GATE_COLUMNS, 8)
+GATE_TILES_PER_CORE = HIDDEN_TILES // (GATE_COLUMNS * GATE_ROWS)  # 1 at TP4 / TP2, 2 at TP1
+# Norm cores per branch in normalize_down: 1 at TP4 / TP2; TP1's 80-tile branch is split over two (L1).
+NORM_SPLIT = 2 if TP_SIZE == 1 else 1
+NORM_TILES = HIDDEN_TILES // NORM_SPLIT
 EPS = 1e-6
 BF16, FP32 = ttnn.bfloat16, ttnn.float32
 TILE_BF16, TILE_FP32 = fp.TILE_BYTES[BF16], fp.TILE_BYTES[FP32]
@@ -71,6 +79,15 @@ DOWN_SPILL, UP_SPILL = 8, 6
 # The low-rank stage's device sum: off TP4 fast_reduce_nc's current exact fp32 path (kernels/lowrank_compute.cpp,
 # GR_EXACT_FP32_SUM); TP4 keeps the validated program (no define, no UnpackToDest).
 LOWRANK_SUM = {} if TP_SIZE == 4 else {"defines": [("GR_EXACT_FP32_SUM", "1")], "unpack_to_dest_fp32": (0,)}
+# Weight tiles per reader batch (one NoC barrier per batch): TP4's validated 8 (down) and 12 (up); off TP4 the twice /
+# four times longer weight columns are read in wider batches (more reads in flight per core), the same bytes.
+DOWN_WEIGHT_BATCH = 8 if TP_SIZE == 4 else 32
+UP_WEIGHT_BATCH = PARTIAL_TILES if TP_SIZE == 4 else BRANCHES * PARTIAL_TILES
+# The down workers' weight-column CB: the whole column (TP4 / TP2), two batches at TP1 (a 320-tile column next to the
+# 320-tile normalized row overflows L1).
+DOWN_WEIGHT_CB_TILES = FLAT_TILES if TP_SIZE != 1 else 2 * DOWN_WEIGHT_BATCH
+GATE_DEFINES = () if GATE_TILES_PER_CORE == 1 else (("GR_GATE_TILES", str(GATE_TILES_PER_CORE)),)
+GATE_READER_DEFINES = () if GATE_TILES_PER_CORE == 1 else (("GR_STREAM_REPEAT", "1"),)
 CONST_SCALER, CONST_COL_SCALAR, CONST_ZERO = 1, 2, 3
 
 
@@ -273,7 +290,7 @@ def _mcast_writer(cores, runtime, *, src_cb, dst_cb, tiles, tiles_tensor=None, e
     return fp.writer_kernel(MCAST_WRITER, cores, compile_args, args)
 
 
-def _mcast_reader(cores, streams, runtime, *, recv_cb, recv_tiles, senders, zero_cb=NONE_CB, sem=0):
+def _mcast_reader(cores, streams, runtime, *, recv_cb, recv_tiles, senders, zero_cb=NONE_CB, sem=0, defines=()):
     """streams: [(tensor, cb)] (<= 2, each CB holds its whole stream); runtime: per core -> stream arg lists."""
 
     compile_args = [
@@ -293,6 +310,7 @@ def _mcast_reader(cores, streams, runtime, *, recv_cb, recv_tiles, senders, zero
         cores,
         compile_args,
         [(core, [a for args in stream_args for a in args]) for core, stream_args in runtime],
+        defines=defines,
     )
 
 
@@ -309,20 +327,22 @@ def normalize_down(residual, gathered_stats, norm_scale, down_inject, *, down_sp
     normalized = fp.allocate((1, 1, rows, FLAT_WIDTH), BF16, ttnn.TILE_LAYOUT, mesh)
     partial = fp.allocate((1, 1, rows, PARTIAL_WIDTH), FP32, ttnn.TILE_LAYOUT, mesh)
     n_tiles = _tiles_wide(down_inject)
-    workers, producers, rect = _rectangle(mesh, 6, 2, rows_above=BRANCHES)
+    workers, producers, rect = _rectangle(mesh, 6, 2, rows_above=BRANCHES * NORM_SPLIT)
+    # norm core p normalizes branch p // NORM_SPLIT, its tiles [h * NORM_TILES, (h + 1) * NORM_TILES), h = p % NORM_SPLIT
+    first_tile = [(p // NORM_SPLIT) * HIDDEN_TILES + (p % NORM_SPLIT) * NORM_TILES for p in range(len(producers))]
     w_set, p_set, all_set = _core_set(workers), _core_set(producers), _core_set(workers + producers)
     cbs = [
-        fp.cb_descriptor(0, BF16, TILE_BF16, HIDDEN_TILES, p_set),
+        fp.cb_descriptor(0, BF16, TILE_BF16, NORM_TILES, p_set),
         fp.cb_descriptor(1, BF16, TILE_BF16, STATS_TILES, p_set),
         fp.cb_descriptor(2, BF16, TILE_BF16, 1, p_set),
         fp.cb_descriptor(3, BF16, TILE_BF16, 1, p_set),
-        fp.cb_descriptor(4, FP32, TILE_FP32, HIDDEN_TILES, p_set),
+        fp.cb_descriptor(4, FP32, TILE_FP32, NORM_TILES, p_set),
         fp.cb_descriptor(5, FP32, TILE_FP32, 1, p_set),
         fp.cb_descriptor(6, FP32, TILE_FP32, 1, p_set),
-        fp.cb_descriptor(7, BF16, TILE_BF16, HIDDEN_TILES, p_set),
-        fp.cb_descriptor(16, BF16, TILE_BF16, HIDDEN_TILES, p_set),
+        fp.cb_descriptor(7, BF16, TILE_BF16, NORM_TILES, p_set),
+        fp.cb_descriptor(16, BF16, TILE_BF16, NORM_TILES, p_set),
         fp.cb_descriptor(8, BF16, TILE_BF16, FLAT_TILES, all_set),
-        fp.cb_descriptor(9, BF16, TILE_BF16, FLAT_TILES, w_set),
+        fp.cb_descriptor(9, BF16, TILE_BF16, DOWN_WEIGHT_CB_TILES, w_set),
         fp.cb_descriptor(10, FP32, TILE_FP32, 1, w_set),
         fp.cb_descriptor(17, FP32, TILE_FP32, 1, w_set),
     ]
@@ -335,34 +355,37 @@ def normalize_down(residual, gathered_stats, norm_scale, down_inject, *, down_sp
                 core,
                 (
                     [
-                        _stream(gathered_stats, 1, STATS_TILES, b * STATS_TILES, 1, 0, STATS_TILES),
-                        _stream(residual, 1, HIDDEN_TILES, b * HIDDEN_TILES, 1, 0, 4),
-                        _stream(norm_scale, 1, HIDDEN_TILES, b * HIDDEN_TILES, 1, 0, 4),
+                        _stream(gathered_stats, 1, STATS_TILES, (p // NORM_SPLIT) * STATS_TILES, 1, 0, STATS_TILES),
+                        _stream(residual, 1, NORM_TILES, first_tile[p], 1, 0, 4),
+                        _stream(norm_scale, 1, NORM_TILES, first_tile[p], 1, 0, 4),
                     ],
                     [AVG_SCALER_BITS, _bits(EPS)],
                 ),
             )
-            for b, core in enumerate(producers)
+            for p, core in enumerate(producers)
         ],
     )
-    norm = fp.compute_kernel(
-        NORM, p_set, [HIDDEN_TILES, STATS_TILES, 4, 16], fp32_dest=True, unpack_to_dest_fp32=(4, 7)
-    )
+    norm = fp.compute_kernel(NORM, p_set, [NORM_TILES, STATS_TILES, 4, 16], fp32_dest=True, unpack_to_dest_fp32=(4, 7))
     sender = _mcast_writer(
         p_set,
-        [(core, (b * HIDDEN_TILES, rect, (b * HIDDEN_TILES, 1), (0, 0, 1, 1))) for b, core in enumerate(producers)],
+        [(core, (first_tile[p], rect, (first_tile[p], 1), (0, 0, 1, 1))) for p, core in enumerate(producers)],
         src_cb=16,
         dst_cb=8,
-        tiles=HIDDEN_TILES,
+        tiles=NORM_TILES,
         tiles_tensor=normalized,
     )
     receiver = _mcast_reader(
         w_set,
         [(down_inject, 9)],
-        [(core, [_stream(down_inject, 1, FLAT_TILES, w, n_tiles, 0, 8)]) for w, core in enumerate(workers)],
+        [
+            (core, [_stream(down_inject, 1, FLAT_TILES, w, n_tiles, 0, DOWN_WEIGHT_BATCH)])
+            for w, core in enumerate(workers)
+        ],
         recv_cb=8,
         recv_tiles=FLAT_TILES,
-        senders=BRANCHES,
+        senders=len(producers),
+        # a streamed column (TP1): the received row is pushed once the CB's first two batches are in
+        defines=() if DOWN_WEIGHT_CB_TILES == FLAT_TILES else (("GR_RECEIVE_AFTER", str(DOWN_WEIGHT_CB_TILES)),),
     )
     if FLAT_TILES % down_spill or down_spill % 8:
         raise ValueError(
@@ -416,8 +439,8 @@ def low_rank_gate(gathered_partials, normalized, up, *, up_spill: int = UP_SPILL
         fp.cb_descriptor(16, BF16, TILE_BF16, t, p_set),
         fp.cb_descriptor(17, BF16, TILE_BF16, 1, inject_set),
         fp.cb_descriptor(8, BF16, TILE_BF16, PARTIAL_TILES, all_set),
-        fp.cb_descriptor(9, BF16, TILE_BF16, BRANCHES * PARTIAL_TILES, w_set),
-        fp.cb_descriptor(10, BF16, TILE_BF16, BRANCHES, w_set),
+        fp.cb_descriptor(9, BF16, TILE_BF16, BRANCHES * PARTIAL_TILES * GATE_TILES_PER_CORE, w_set),
+        fp.cb_descriptor(10, BF16, TILE_BF16, BRANCHES * GATE_TILES_PER_CORE, w_set),
         fp.cb_descriptor(11, BF16, TILE_BF16, 1, w_set),
         fp.cb_descriptor(12, BF16, TILE_BF16, BRANCHES, w_set),
         fp.cb_descriptor(13, BF16, TILE_BF16, BRANCHES, w_set),
@@ -456,6 +479,8 @@ def low_rank_gate(gathered_partials, normalized, up, *, up_spill: int = UP_SPILL
             extra=(injection, 17),
         ),
     ]
+    g = GATE_TILES_PER_CORE  # core j's hidden tiles j * g .. j * g + g - 1 (one at TP4 / TP2)
+    repeat = [g, 1] if g > 1 else []  # GR_STREAM_REPEAT's (reps, rep_stride)
     receiver = _mcast_reader(
         w_set,
         [(normalized, 10), (up, 9)],
@@ -463,8 +488,8 @@ def low_rank_gate(gathered_partials, normalized, up, *, up_spill: int = UP_SPILL
             (
                 core,
                 [
-                    _stream(normalized, 1, BRANCHES, j, HIDDEN_TILES, 0, BRANCHES),
-                    _stream(up, BRANCHES, PARTIAL_TILES, j, n_tiles, HIDDEN_TILES, PARTIAL_TILES),
+                    _stream(normalized, 1, BRANCHES, j * g, HIDDEN_TILES, 0, BRANCHES) + repeat,
+                    _stream(up, BRANCHES, PARTIAL_TILES, j * g, n_tiles, HIDDEN_TILES, UP_WEIGHT_BATCH) + repeat,
                 ],
             )
             for j, core in enumerate(workers)
@@ -473,6 +498,7 @@ def low_rank_gate(gathered_partials, normalized, up, *, up_spill: int = UP_SPILL
         recv_tiles=PARTIAL_TILES,
         senders=LOW_RANK_CORES,
         zero_cb=11,
+        defines=GATE_READER_DEFINES,
     )
     gate_k = fp.compute_kernel(
         GATE,
@@ -480,8 +506,9 @@ def low_rank_gate(gathered_partials, normalized, up, *, up_spill: int = UP_SPILL
         [PARTIAL_TILES, BRANCHES, 8, 9, 10, 11, 12, 13, 14, 18, up_spill, 15],
         fp32_dest=True,
         unpack_to_dest_fp32=(10, 12, 13),
+        defines=GATE_DEFINES,
     )
-    writer = _writer(w_set, [(block, 18)], [(core, [(1, j, 1, 1)]) for j, core in enumerate(workers)])
+    writer = _writer(w_set, [(block, 18)], [(core, [(g, j * g, 1, 1)]) for j, core in enumerate(workers)])
     meta = fp.program_meta(
         NAME,
         "low_rank_gate",
@@ -532,33 +559,39 @@ def gr_read_fused(module, residual, *, read_front=None):
         normalized, gathered_partials = read_front(residual, gamma_rows, module.weights.down_inject)
     else:
         stats_local = stats(residual)
-        gathered_stats = ttnn.all_gather(
-            stats_local, dim=3, cluster_axis=TP_AXIS, memory_config=ttnn.DRAM_MEMORY_CONFIG
-        )
-        ttnn.deallocate(stats_local)
+        if TP_SIZE == 1:
+            gathered_stats = stats_local  # one device: its statistics are the global ones (no collective)
+        else:
+            gathered_stats = ttnn.all_gather(
+                stats_local, dim=3, cluster_axis=TP_AXIS, memory_config=ttnn.DRAM_MEMORY_CONFIG
+            )
+            ttnn.deallocate(stats_local)
         module.mesh_contract.validate_tensor(gathered_stats, placement=TensorPlacement.REPLICATED)
         normalized, partial = normalize_down(
             residual, gathered_stats, gamma_rows, module.weights.down_inject, down_spill=down_spill
         )
         ttnn.deallocate(gathered_stats)
         module._mark_partial(partial, (1, 1, rows, PARTIAL_WIDTH))
-        if module.collective_topology != ttnn.Topology.Linear or module.tt_ccl is None:
-            raise RuntimeError("GR partial gather requires the TP4 Linear topology and the TT-CCL manager")
-        gathered_partials = ttnn.experimental.all_gather_async(
-            partial,
-            persistent_output_buffer=None,
-            dim=0,
-            multi_device_global_semaphore=module.tt_ccl.get_and_cycle_ag_semaphore_handles(TP_AXIS),
-            num_links=module.tt_ccl.get_num_links(TP_AXIS),
-            cluster_axis=TP_AXIS,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            topology=ttnn.Topology.Linear,
-            barrier_semaphore=module.tt_ccl.get_and_cycle_barrier_semaphore_handle(TP_AXIS),
-            chunks_per_sync=1,
-            num_workers_per_link=1,
-            num_buffers_per_channel=2,
-        )
-        ttnn.deallocate(partial)
+        if TP_SIZE == 1:
+            gathered_partials = partial  # one device: its partial is the sum ([1, 1, rows, 384] = [TP, ...])
+        elif module.collective_topology != ttnn.Topology.Linear or module.tt_ccl is None:
+            raise RuntimeError("GR partial gather requires the Linear topology and the TT-CCL manager")
+        else:
+            gathered_partials = ttnn.experimental.all_gather_async(
+                partial,
+                persistent_output_buffer=None,
+                dim=0,
+                multi_device_global_semaphore=module.tt_ccl.get_and_cycle_ag_semaphore_handles(TP_AXIS),
+                num_links=module.tt_ccl.get_num_links(TP_AXIS),
+                cluster_axis=TP_AXIS,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                topology=ttnn.Topology.Linear,
+                barrier_semaphore=module.tt_ccl.get_and_cycle_barrier_semaphore_handle(TP_AXIS),
+                chunks_per_sync=1,
+                num_workers_per_link=1,
+                num_buffers_per_channel=2,
+            )
+            ttnn.deallocate(partial)
     block, injection = low_rank_gate(gathered_partials, normalized, module.weights.up, up_spill=up_spill)
     ttnn.deallocate(gathered_partials)
     ttnn.deallocate(normalized)

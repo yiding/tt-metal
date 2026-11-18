@@ -22,6 +22,7 @@ import torch
 
 import ttnn
 from ttnn.tools.trace_allocation_tracker import acknowledge_corruptible
+from models.demos.blackhole.qwen38_flash_next.config import tp_size_from_env
 from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import (
     Qwen38MeshContract,
     TensorPlacement,
@@ -37,11 +38,12 @@ NAME = "sampler_tail"
 KERNEL = fp.kernel_source(NAME, "sample.cpp")
 CB_STAGE = 0
 MAX_ROWS = 5  # the decode step's row, or the MTP verify rows (k + 1)
-LANES = 128  # candidates per row: four shards of 32 (device_sampler.LANES)
+TP_SIZE = tp_size_from_env()  # the process's TP width (registry.TP_ADMITTED says where the kernel serves)
+LANES = 32 * TP_SIZE  # candidates per row: TP shards of 32 (device_sampler.LANES); 128 at TP4
 MAX_TOP_K = 32  # device_sampler.MAX_TOP_K
 TABLE_SIZE = 65536  # device_sampler.TABLE_SIZE
 VOCAB_SIZE = 248320  # embedding.VOCAB_SIZE
-ROW_LANES = 2 * LANES  # 256: values and ids of the four shards (SAMPLING_CANDIDATE_ROW_SHAPE[-1])
+ROW_LANES = 2 * LANES  # 256 at TP4: values and ids of the shards (SAMPLING_CANDIDATE_ROW_SHAPE[-1])
 TOKEN_ROW_SHAPE = (1, 1, 1, 32)  # embedding.TOKEN_ROW_SHAPE
 HIST_WORDS = -(-VOCAB_SIZE // 32)  # 7,760 uint32 words of bits per row
 SCALAR_LANES = 16  # the policy row and the draws row: one 64-byte page each

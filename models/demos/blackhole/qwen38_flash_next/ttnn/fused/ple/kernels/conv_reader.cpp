@@ -21,7 +21,11 @@
 constexpr uint32_t tiles_per_core = get_compile_time_arg_val(0);
 constexpr uint32_t shift = get_compile_time_arg_val(1);
 constexpr uint32_t inject = get_compile_time_arg_val(2);
+#ifdef PLE_BRANCH_TILES
+constexpr uint32_t branch_tiles = PLE_BRANCH_TILES;  // tiles per residual branch block: 2560 / TP / 32 off TP4
+#else
 constexpr uint32_t branch_tiles = 20;  // tiles per residual branch block
+#endif
 constexpr uint32_t bf16_tile_bytes = 2048;
 constexpr uint32_t cb_stage = 17;
 

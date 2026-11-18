@@ -4,7 +4,7 @@
 
 // Shared expert eltwise program, reader: this core's gate and up tiles of the concatenated [gate | up | scalar]
 // linear's L1 width shard (tile pages c and gate_tiles + c), and on the scalar core the scalar tile
-// (page 2 * gate_tiles).
+// (page 2 * gate_tiles).  SHARED_TILES_PER_CORE (off TP4): the core's tiles tile .. tile + count - 1.
 
 #include <cstdint>
 
@@ -23,6 +23,11 @@ void kernel_main() {
     constexpr uint32_t cb_scalar = get_named_compile_time_arg_val("cb_scalar");
     constexpr uint32_t gate_tiles = get_named_compile_time_arg_val("gate_tiles");
     constexpr uint32_t tile_bytes = 2048;
+#ifdef SHARED_TILES_PER_CORE
+    constexpr uint32_t tiles_per_core = SHARED_TILES_PER_CORE;  // TP2 / TP1: this core's tiles from `tile` on
+#else
+    constexpr uint32_t tiles_per_core = 1;
+#endif
 
     constexpr auto gate_up_scalar_args = TensorAccessorArgs<0, 0>();
     const auto gate_up_scalar = TensorAccessor(gate_up_scalar_args, gate_up_scalar_addr);
@@ -32,12 +37,17 @@ void kernel_main() {
     DataflowBuffer up(cb_up);
     DataflowBuffer scalar(cb_scalar);
 
-    {
+    for (uint32_t t = tile; t < tile + tiles_per_core; ++t) {
         gate.reserve_back(1);
         up.reserve_back(1);
-        noc.async_read(gate_up_scalar, CoreLocalMem<uint32_t>(gate.get_write_ptr()), tile_bytes, {.page_id = tile}, {});
+        noc.async_read(gate_up_scalar, CoreLocalMem<uint32_t>(gate.get_write_ptr()), tile_bytes, {.page_id = t}, {});
         noc.async_read(
-            gate_up_scalar, CoreLocalMem<uint32_t>(up.get_write_ptr()), tile_bytes, {.page_id = gate_tiles + tile}, {});
+            gate_up_scalar, CoreLocalMem<uint32_t>(up.get_write_ptr()), tile_bytes, {.page_id = gate_tiles + t}, {});
+        noc.async_read_barrier();
+        gate.push_back(1);
+        up.push_back(1);
+    }
+    {
         if (has_scalar) {
             scalar.reserve_back(1);
             noc.async_read(
@@ -48,8 +58,6 @@ void kernel_main() {
                 {});
         }
         noc.async_read_barrier();
-        gate.push_back(1);
-        up.push_back(1);
         if (has_scalar) {
             scalar.push_back(1);
         }

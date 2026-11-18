@@ -8,6 +8,10 @@ Replaces ``Qwen38TTNNMoE._shared_partial`` with one DRAM-sharded linear over the
 separate linear's column bit for bit), one eltwise program on the five storage cores, and the down linear. The
 ``x sigmoid`` multiply runs in ``moe_post``, so the fused form returns the ungated down-linear shard and the broadcast
 sigmoid tile.  BITWISE.  Rows 1..32.
+
+TP geometry (``QWEN38_TP``): ``640 / TP`` local shared columns (160 at TP4) over the five storage cores of the down
+linear's input shard, ``TILES_PER_CORE`` = 1 / 2 / 4 at TP4 / TP2 / TP1 (off TP4 the kernels loop over a core's tiles:
+``SHARED_TILES_PER_CORE``, a define TP4 does not set, so its programs are unchanged).
 """
 
 from __future__ import annotations
@@ -16,6 +20,8 @@ import torch
 
 import ttnn
 
+from models.demos.blackhole.qwen38_flash_next.config import tp_size_from_env
+
 from .. import program as fp
 from ..registry import BITWISE, FusedKernel, GateSpec, register
 from ...decode_matmul import dram_sharded_matmul_configs, dram_sharded_weight_memory_config
@@ -23,12 +29,14 @@ from ...decode_matmul import dram_sharded_matmul_configs, dram_sharded_weight_me
 NAME = "shared_expert"
 HIDDEN = 2560
 INTERMEDIATE = 640
-DEVICES = 4
-LOCAL_INTERMEDIATE = INTERMEDIATE // DEVICES  # 160: five tiles, one per storage core
+DEVICES = tp_size_from_env()  # the process's TP width: the shared columns' shards (registry.TP_ADMITTED admits it)
+LOCAL_INTERMEDIATE = INTERMEDIATE // DEVICES  # 160 at TP4: five tiles, one per storage core
 GATE_TILES = LOCAL_INTERMEDIATE // fp.TILE
-SCALAR_COLUMN = 2 * LOCAL_INTERMEDIATE  # column 320 of the concatenated output
-CAT_WIDTH = SCALAR_COLUMN + fp.TILE  # 352: gate | up | scalar padded to a tile
+SCALAR_COLUMN = 2 * LOCAL_INTERMEDIATE  # column 320 of the concatenated output at TP4
+CAT_WIDTH = SCALAR_COLUMN + fp.TILE  # 352 at TP4: gate | up | scalar padded to a tile
 STORAGE_CORES = 5
+TILES_PER_CORE = GATE_TILES // STORAGE_CORES  # 1 at TP4
+DEFINES = () if TILES_PER_CORE == 1 else (("SHARED_TILES_PER_CORE", str(TILES_PER_CORE)),)
 KERNELS = {name: fp.kernel_source(NAME, f"{name}_shared_eltwise.cpp") for name in ("reader", "compute", "writer")}
 BF16 = ttnn.bfloat16
 CBS = (
@@ -67,13 +75,14 @@ def concat_shared_weights(
 
 
 def _require_tp4() -> None:
-    """The fused programs are sized for TP4's 160 local shared columns (one tile per storage core); TP1/TP2 serve the
-    composed chain (the MoE's admission, ``ttnn/moe.py`` ``FUSED_MOE_TP_SIZES``), so a call there is refused."""
+    """The fused programs serve only at the widths the MoE admits them at (``ttnn/moe.py`` ``FUSED_MOE_TP_SIZES``, the
+    widths they were proven against the chain at); elsewhere the composed chain, so a call there is refused."""
 
     from ...contracts import TP_SIZE
+    from ...moe import moe_fused_admitted
 
-    if TP_SIZE != 4:
-        raise RuntimeError(f"fused {NAME} is proven at TP4 only; TP{TP_SIZE} serves the composed chain")
+    if not moe_fused_admitted(NAME):
+        raise RuntimeError(f"fused {NAME} is not admitted at TP{TP_SIZE}; the composed chain serves there")
 
 
 def shared_eltwise_program(gate_up_scalar_ws, intermediate, sigmoid) -> "ttnn.ProgramDescriptor":
@@ -81,11 +90,16 @@ def shared_eltwise_program(gate_up_scalar_ws, intermediate, sigmoid) -> "ttnn.Pr
     cores = ttnn.CoreRangeSet([ttnn.CoreRange(cores_list[0], cores_list[-1])])
     named = [(name, index) for name, index, _dtype, _pages in CBS] + [("gate_tiles", GATE_TILES)]
     cbs = [fp.cb_descriptor(index, dtype, fp.TILE_BYTES[dtype], pages, cores) for _name, index, dtype, pages in CBS]
+    # core c's first intermediate tile (its shard of the down linear's input: TILES_PER_CORE tiles)
     reader = fp.reader_kernel(
         KERNELS["reader"],
         cores,
         fp.accessor_args(gate_up_scalar_ws),
-        [(core, [gate_up_scalar_ws.buffer_address(), c, int(c == 0)]) for c, core in enumerate(cores_list)],
+        [
+            (core, [gate_up_scalar_ws.buffer_address(), c * TILES_PER_CORE, int(c == 0)])
+            for c, core in enumerate(cores_list)
+        ],
+        defines=DEFINES,
         named=named,
     )
     writer = fp.writer_kernel(
@@ -93,9 +107,10 @@ def shared_eltwise_program(gate_up_scalar_ws, intermediate, sigmoid) -> "ttnn.Pr
         cores,
         [*fp.accessor_args(intermediate), *fp.accessor_args(sigmoid)],
         [
-            (core, [intermediate.buffer_address(), sigmoid.buffer_address(), c, int(c == 0)])
+            (core, [intermediate.buffer_address(), sigmoid.buffer_address(), c * TILES_PER_CORE, int(c == 0)])
             for c, core in enumerate(cores_list)
         ],
+        defines=DEFINES,
         named=named,
     )
     compute = fp.compute_kernel(
@@ -103,6 +118,7 @@ def shared_eltwise_program(gate_up_scalar_ws, intermediate, sigmoid) -> "ttnn.Pr
         cores,
         [],
         [(core, [int(c == 0)]) for c, core in enumerate(cores_list)],
+        defines=DEFINES,
         named=named,
         fidelity=ttnn.MathFidelity.HiFi4,
         fp32_dest=False,

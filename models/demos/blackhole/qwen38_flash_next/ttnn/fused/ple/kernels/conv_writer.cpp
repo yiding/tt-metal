@@ -18,7 +18,12 @@
 
 constexpr uint32_t tiles_per_core = get_compile_time_arg_val(0);
 constexpr uint32_t inject = get_compile_time_arg_val(1);
-constexpr uint32_t bf16_tile_bytes = 2048, bf16_face_bytes = 512, bf16_face_row_bytes = 32, branch_tiles = 20;
+constexpr uint32_t bf16_tile_bytes = 2048, bf16_face_bytes = 512, bf16_face_row_bytes = 32;
+#ifdef PLE_BRANCH_TILES
+constexpr uint32_t branch_tiles = PLE_BRANCH_TILES;  // tiles per residual branch block: 2560 / TP / 32 off TP4
+#else
+constexpr uint32_t branch_tiles = 20;
+#endif
 constexpr uint32_t cb_out = 16, cb_delta_rows = 18, cb_injected = 20;
 
 void kernel_main() {

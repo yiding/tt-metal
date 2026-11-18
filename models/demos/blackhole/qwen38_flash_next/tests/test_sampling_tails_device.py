@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """The one-program sampler versus the composite and the host reference, with its presence history, its guard row and
-trace reuse."""
+trace reuse, on the process's mesh (``MESH_SHAPE``: 1x4 at TP4 with 128 candidate lanes, 1x2 at TP2 with 64, 1x1 at
+TP1 with 32)."""
 
 import dataclasses
 import os
@@ -21,12 +22,12 @@ from models.demos.blackhole.qwen38_flash_next.tests.helpers.tp_harness import (
 )
 from models.demos.blackhole.qwen38_flash_next.ttnn import device_sampler as ds
 from models.demos.blackhole.qwen38_flash_next.ttnn import fused
-from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import Qwen38MeshContract
+from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import MESH_SHAPE, Qwen38MeshContract
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import sampler_tail as st
 
-pytestmark = pytest.mark.skipif(os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-die mesh")
+pytestmark = pytest.mark.skipif(os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires a held mesh")
 
-SHARDS = 4
+SHARDS = st.LANES // 32  # the TP width's vocabulary shards
 SHARD_LANES = st.LANES // SHARDS
 SHARD_VOCAB = st.VOCAB_SIZE // SHARDS
 POLICY = ds.Qwen38DeviceSamplerPolicy(temperature=0.8, top_k=20, top_p=0.9, min_p=0.02, presence_penalty=0.5)
@@ -103,7 +104,7 @@ def _assert_history(constants, rows, emitted, label):
     )
 
 
-@pytest.mark.parametrize("mesh_device", [(1, 4)], indirect=True)
+@pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
 @pytest.mark.parametrize("device_params", [{**DEVICE_PARAMS, "trace_region_size": 2_000_000}], indirect=True)
 @pytest.mark.parametrize("rows", [1, st.MAX_ROWS])
 def test_sampler_tail_reference_composite_and_reuse(mesh_device, rows):

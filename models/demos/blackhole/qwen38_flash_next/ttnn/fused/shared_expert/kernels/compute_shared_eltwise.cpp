@@ -39,8 +39,17 @@ void kernel_main() {
     DataflowBuffer sigmoid(cb_sig);
     DataflowBuffer sigmoid_bcast(cb_sig_bcast);
 
-    // ---- eltwise_sfpu.cpp, SFPU_OP_CHAIN_0 = silu ----
+#ifdef SHARED_TILES_PER_CORE
+    constexpr uint32_t tiles_per_core = SHARED_TILES_PER_CORE;  // TP2 / TP1: the two ops per tile, in tile order
+#else
+    constexpr uint32_t tiles_per_core = 1;
+#endif
     compute_kernel_hw_startup(cb_gate, cb_silu);
+    for (uint32_t t = 0; t < tiles_per_core; ++t) {
+    // ---- eltwise_sfpu.cpp, SFPU_OP_CHAIN_0 = silu ----
+    if (t > 0) {
+        reconfig_data_format_srca(cb_up, cb_gate);
+    }
     copy_init(cb_gate);
     gate.wait_front(1);
     silu.reserve_back(1);
@@ -76,6 +85,7 @@ void kernel_main() {
     silu.pop_front(1);
     up.pop_front(1);
     intermediate.push_back(1);
+    }
 
     if (has_scalar) {
         // ---- eltwise_sfpu.cpp, SFPU_OP_CHAIN_0 = sigmoid (vector mode RC, accurate) ----

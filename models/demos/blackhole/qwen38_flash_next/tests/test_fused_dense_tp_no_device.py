@@ -52,7 +52,7 @@ def test_gr_read_geometry() -> None:
     expected = {
         4: (640, 2560, 20, 80, 4, 4, {}),
         2: (1280, 5120, 40, 160, 2, 8, {"defines": [("GR_EXACT_FP32_SUM", "1")], "unpack_to_dest_fp32": (0,)}),
-        1: (2560, 10240, 80, 320, 1, 16, {"defines": [("GR_EXACT_FP32_SUM", "1")], "unpack_to_dest_fp32": (0,)}),
+        1: (2560, 10240, 80, 320, 1, 8, {"defines": [("GR_EXACT_FP32_SUM", "1")], "unpack_to_dest_fp32": (0,)}),
     }[TP_SIZE]
     got = (
         g.LOCAL_HIDDEN,
@@ -86,6 +86,63 @@ def test_gr_read_spills_follow_the_validated_tp4_values_and_none_elsewhere() -> 
     else:
         # the current chain reloads its fp32 partials exactly: the whole K is one block
         assert g.chain_spills(_Module(8, 3)) == (g.FLAT_TILES, g.PARTIAL_TILES)
+
+
+def test_gr_read_tp1_split_and_tp4_untouched() -> None:
+    g = fused.gr_read
+    expected = {
+        4: (1, 20, 1, 80, 8, 12, (), (), {}),
+        2: (1, 40, 1, 160, 32, 48, (), (), None),
+        1: (2, 40, 2, 64, 32, 48, (("GR_GATE_TILES", "2"),), (("GR_STREAM_REPEAT", "1"),), None),
+    }[TP_SIZE]
+    got = (
+        g.NORM_SPLIT,
+        g.NORM_TILES,
+        g.GATE_TILES_PER_CORE,
+        g.DOWN_WEIGHT_CB_TILES,
+        g.DOWN_WEIGHT_BATCH,
+        g.UP_WEIGHT_BATCH,
+        g.GATE_DEFINES,
+        g.GATE_READER_DEFINES,
+    )
+    assert got == expected[:8]
+    if TP_SIZE == 4:
+        assert g.LOWRANK_SUM == {}  # TP4's validated programs: no define, no UnpackToDest
+
+
+def test_shared_expert_geometry() -> None:
+    se = fused.shared_expert
+    assert (se.DEVICES, se.LOCAL_INTERMEDIATE, se.GATE_TILES, se.CAT_WIDTH, se.TILES_PER_CORE) == {
+        4: (4, 160, 5, 352, 1),
+        2: (2, 320, 10, 672, 2),
+        1: (1, 640, 20, 1312, 4),
+    }[TP_SIZE]
+    assert se.DEFINES == (() if TP_SIZE == 4 else (("SHARED_TILES_PER_CORE", str(se.TILES_PER_CORE)),))
+
+
+def test_ple_geometry() -> None:
+    ple = fused.ple
+    assert (ple.LOCAL_HIDDEN, ple.LOCAL_TILES, ple.STATS_TILES) == {
+        4: (640, 20, 4),
+        2: (1280, 40, 2),
+        1: (2560, 80, 1),
+    }[TP_SIZE]
+    assert ple.CONV_DEFINES == (() if TP_SIZE == 4 else (("PLE_BRANCH_TILES", str(ple.LOCAL_TILES)),))
+
+
+def test_greedy_tail_scan_staging() -> None:
+    gt = fused.greedy_tail
+    assert gt.SCAN_CORES == {4: 40, 2: 80, 1: 160}[TP_SIZE]
+    # TP4: 1940 tiles over 40 cores (49 at most per core): the validated 4 pages, with and without the candidate list
+    assert gt.scan_stage_pages(49) == gt.scan_stage_pages(49, gt.CANDIDATES) == 4
+    # TP2: 3880 tiles over 80 cores (49 per core); TP1: 7760 tiles over the 110-core grid (71 per core)
+    assert gt.scan_stage_pages(71, gt.CANDIDATES) == 5
+    assert gt.scan_stage_pages(97, gt.CANDIDATES) == 7  # 40 cores at TP2 would need 7 pages, not 4
+
+
+def test_sampler_tail_lanes() -> None:
+    st = fused.sampler_tail
+    assert (st.LANES, st.ROW_LANES) == (32 * TP_SIZE, 64 * TP_SIZE)
 
 
 def test_gr_write_geometry() -> None:

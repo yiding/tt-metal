@@ -10,7 +10,7 @@
 // greedy tile.  History: rows x history_words uint32 words in this core's L1 shard, bit id of row r at word
 // r * history_words + (id >> 5).  Bit r of the guard page's lane 0 (fp32) is set when a token row r did not read could
 // change its draw (the kept or top-k minimum below the shard floor, the largest shard minimum); 0 under greedy.
-// Named compile-time args: cb_stage, rows, lanes (128), table_size, hist_words (history_words).  Compile-time args:
+// Named compile-time args: cb_stage, rows, lanes (32 x TP: 128 at TP4), table_size, hist_words (history_words).  Compile-time args:
 // TensorAccessorArgs of row, greedy, policy, uniforms, table, token, guard.  Runtime args: 0 row, 1 greedy, 2 policy,
 // 3 uniforms, 4 table, 5 history (this core's L1 address), 6 token, 7 guard addresses.
 
@@ -166,7 +166,7 @@ void kernel_main() {
             }
         }
         // the first top_k lanes of the order value descending, global id ascending
-        uint32_t taken[lanes / 32] = {0, 0, 0, 0};
+        uint32_t taken[lanes / 32] = {};  // one bit per lane, zeroed (lanes = 32 x TP: 128 / 64 / 32)
         for (uint32_t k = 0; k < top_k; ++k) {
             uint32_t best = lanes, best_key = 0, best_id = 0;
             for (uint32_t j = 0; j < lanes; ++j) {

@@ -7,6 +7,10 @@
 // Compile-time args: 0 receive cb, 1 receive tiles, 2 senders, 3 semaphore id, 4 num_streams (0..2), 5-6 stream cbs,
 //   7 zero-tile cb (0xFF none), 8.. two TensorAccessorArgs sets (unused slots repeat a used tensor's).
 // Runtime args: per stream 7 (addr, outer, inner, first, inner_stride, outer_stride, batch).
+// Off TP4 only (defines the TP4 programs never set): GR_STREAM_REPEAT adds two runtime args per stream (reps,
+// rep_stride: the outer x inner walk repeated reps times from first + rep * rep_stride); GR_RECEIVE_AFTER = n: a stream 0
+// longer than its CB pushes the received block once n of its tiles are in (the consumer needs that block before it
+// frees the stream's CB pages), then streams the rest.
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
@@ -22,7 +26,21 @@ constexpr uint32_t semaphore_id = get_compile_time_arg_val(3);
 constexpr uint32_t num_streams = get_compile_time_arg_val(4);
 constexpr uint32_t zero_cb = get_compile_time_arg_val(7);
 constexpr uint32_t accessor_args_base = 8;
+#ifdef GR_STREAM_REPEAT
+constexpr uint32_t stream_runtime_args = 9;
+#else
 constexpr uint32_t stream_runtime_args = 7;
+#endif
+#ifdef GR_RECEIVE_AFTER
+constexpr uint32_t receive_after = GR_RECEIVE_AFTER;
+#endif
+
+FORCE_INLINE void receive_block() {
+    DataflowBuffer received(receive_cb);
+    Semaphore<> landed(semaphore_id);
+    landed.wait(senders);
+    received.push_back(receive_tiles);
+}
 
 template <typename Args>
 FORCE_INLINE void read_stream(const Args& args, uint32_t cb_id, uint32_t first_arg) {
@@ -38,21 +56,39 @@ FORCE_INLINE void read_stream(const Args& args, uint32_t cb_id, uint32_t first_a
     const Noc noc;
     DataflowBuffer stream_cb(cb_id);
     uint32_t pending = 0;
-    for (uint32_t o = 0; o < outer; ++o) {
-        for (uint32_t i = 0; i < inner; ++i) {
-            if (pending == 0) {
-                stream_cb.reserve_back(batch);
-            }
-            noc.async_read(
-                accessor,
-                stream_cb,
-                tile_bytes,
-                {.page_id = first + o * outer_stride + i * inner_stride},
-                {.offset_bytes = pending * tile_bytes});
-            if (++pending == batch) {
-                noc.async_read_barrier();
-                stream_cb.push_back(batch);
-                pending = 0;
+#ifdef GR_STREAM_REPEAT
+    const uint32_t reps = get_arg_val<uint32_t>(first_arg + 7);
+    const uint32_t rep_stride = get_arg_val<uint32_t>(first_arg + 8);
+    for (uint32_t r = 0; r < reps; ++r) {
+#else
+    {
+        constexpr uint32_t r = 0, rep_stride = 0;
+#endif
+#ifdef GR_RECEIVE_AFTER
+        uint32_t pushed = 0;
+#endif
+        for (uint32_t o = 0; o < outer; ++o) {
+            for (uint32_t i = 0; i < inner; ++i) {
+                if (pending == 0) {
+                    stream_cb.reserve_back(batch);
+                }
+                noc.async_read(
+                    accessor,
+                    stream_cb,
+                    tile_bytes,
+                    {.page_id = first + r * rep_stride + o * outer_stride + i * inner_stride},
+                    {.offset_bytes = pending * tile_bytes});
+                if (++pending == batch) {
+                    noc.async_read_barrier();
+                    stream_cb.push_back(batch);
+                    pending = 0;
+#ifdef GR_RECEIVE_AFTER
+                    pushed += batch;
+                    if (first_arg == 0 && pushed == receive_after) {
+                        receive_block();
+                    }
+#endif
+                }
             }
         }
     }
@@ -76,8 +112,10 @@ void kernel_main() {
             read_stream(args1, get_compile_time_arg_val(6), stream_runtime_args);
         }
     }
+#ifndef GR_RECEIVE_AFTER
     {
         landed.wait(senders);
         received.push_back(receive_tiles);
     }
+#endif
 }

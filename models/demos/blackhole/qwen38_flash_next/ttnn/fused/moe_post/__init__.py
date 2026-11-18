@@ -58,13 +58,15 @@ def owner_rows(devices: int = 4) -> torch.Tensor:
 
 
 def _require_tp4() -> None:
-    """The fused program is proven on the 1x4 line only (EP4 owner rows); TP1/TP2 serve the composed chain (the MoE's
-    admission, ``ttnn/moe.py`` ``FUSED_MOE_TP_SIZES``), so a call there is refused rather than trusted unproven."""
+    """The fused program serves only at the widths the MoE admits it at (``ttnn/moe.py`` ``FUSED_MOE_TP_SIZES``: the
+    widths its owner rows were proven against the chain at, the EP4 shards at TP4, the group-call unions at TP2 / TP1);
+    elsewhere the composed chain, so a call there is refused rather than trusted unproven."""
 
     from ...contracts import TP_SIZE
+    from ...moe import moe_fused_admitted
 
-    if TP_SIZE != 4:
-        raise RuntimeError(f"fused {NAME} is proven at TP4 only; TP{TP_SIZE} serves the composed chain")
+    if not moe_fused_admitted(NAME):
+        raise RuntimeError(f"fused {NAME} is not admitted at TP{TP_SIZE}; the composed chain serves there")
 
 
 def routing_rows_of(scores, indices) -> int:

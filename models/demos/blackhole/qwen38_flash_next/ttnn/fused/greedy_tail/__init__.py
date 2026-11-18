@@ -9,22 +9,30 @@ After one ``all_gather`` of the packed rows, ``resolve`` on one core takes the f
 owner_tie_break[d]`` in owner order and writes ``id + lm_head_vocab_starts[owner]`` (fp32) into the token row. The RISC
 integer / fp32 work rounds to nearest as the SFPU's fp32 ops do (BITWISE). Lanes (rows 1..32, row u = lane u) run the
 same three programs over 64-byte packed rows; the MTP rows path keeps the chain.
+
+TP geometry (``QWEN38_TP``): the local vocabulary is ``TP``-times wider than TP4's off TP4 (3880 / 7760 tiles at TP2 /
+TP1); the one-row scan runs on ``SCAN_CORES`` = 40 x 4/TP cores (capped by the grid) so a core keeps about TP4's 49
+tiles, and its staging is sized from the largest core's tile count (``scan_stage_pages``; TP4: 4 pages). The two
+gathers go through ``contracts.TPCollectives`` (TP1: no collective).
 """
 
 from __future__ import annotations
 
 import ttnn
 
+from models.demos.blackhole.qwen38_flash_next.config import tp_size_from_env
+
 from .. import program as fp
 from ..registry import BITWISE, FusedKernel, register
 
 NAME = "greedy_tail"
+TP_SIZE = tp_size_from_env()  # the process's TP width (registry.TP_ADMITTED says where the kernel serves)
 CANDIDATE_ROW = "candidate_row"  # the sampling server's per-shard top-k row, folded into the scan and the merge
 CANDIDATES = 32  # = embedding.SAMPLING_CANDIDATES_PER_DEVICE, the sampler's candidates per device
 TILE = fp.TILE
 KERNELS = {name: fp.kernel_source(NAME, f"{name}.cpp") for name in ("scan", "merge", "resolve")}
 CB_STAGE = 0
-SCAN_CORES = 40  # the one-row scan's cores
+SCAN_CORES = 40 * 4 // TP_SIZE  # the one-row scan's cores (40 at TP4; capped by the compute grid)
 LANE_SPLIT_ENV = "QWEN38_FUSED_GREEDY_TAIL_LANE_SPLIT"  # 0 runs the lanes' per-core all-rows scan
 LANE_SPLIT_CORES = 128  # (row, tile-group) items over at most this many cores
 
@@ -35,7 +43,7 @@ def lane_split(environ=None) -> bool:
     return (os.environ if environ is None else environ).get(LANE_SPLIT_ENV, "1").strip() != "0"
 
 
-SCAN_STAGE_PAGES = 4  # 49 tiles x 128 bytes of face rows + the 16-byte pair
+SCAN_STAGE_PAGES = 4  # 49 tiles x 128 bytes of face rows + the 16-byte pair (+ the candidate list): TP4's staging
 MERGE_STAGE_PAGES = 2  # zero tile + pairs + out
 LIST_BYTES = 8 * CANDIDATES  # a core's candidate list: fp32 [values | ids]
 RESOLVE_STAGE_PAGES = 3  # fp32 zero tile (4 KB) + three 64-byte reads
@@ -64,6 +72,14 @@ MERGE_ARGS = (
 )
 RESOLVE_ARGS = ("gathered_addr", "tie_break_addr", "vocab_starts_addr", "zero_tile_addr", "token_row_addr", "into_addr")
 _ZERO_TILES: dict[int, tuple] = {}
+
+
+def _tp_all_gather(tensor, *, dim: int, memory_config):
+    """``ttnn.all_gather`` over the TP axis (TP2 / TP4: the same call as before); TP1: a copy (no collective)."""
+
+    from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import TPCollectives
+
+    return TPCollectives().all_gather(tensor, dim=dim, memory_config=memory_config)
 
 
 def _embedding():
@@ -103,6 +119,14 @@ def _rows_of(logits) -> int:
     if shape[3] % TILE:
         raise ValueError(f"greedy_tail logits width must be whole tiles, got {shape[3]}")
     return shape[2]
+
+
+def scan_stage_pages(tiles_per_core: int, candidates: int = 0) -> int:
+    """The one-row scan's staging in 2 KB pages: ``tiles_per_core`` x 128 bytes of face-row grains, the 16-byte pair at
+    the next 16-byte boundary and (``candidates``) the core's list after it (scan.cpp's layout); at least TP4's 4."""
+
+    need = ((128 * tiles_per_core + 15) & ~15) + 16 + 8 * candidates
+    return max(SCAN_STAGE_PAGES, -(-need // 2048))
 
 
 def merge_stage_pages(rows: int, cores: int, packed_lanes: int, candidates: int = 0) -> int:
@@ -170,8 +194,6 @@ def greedy_candidates(
     pairs = fp.allocate((1, 1, rows, pairs_lanes), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT, mesh, memory_config)
     lists = row = None
     if candidates:
-        if 128 * max(w.count for w in work) + 16 + 8 * candidates > 2048 * SCAN_STAGE_PAGES:
-            raise ValueError("the scan's staging cannot hold its tiles' face rows, the pair and the candidate list")
         lists = fp.allocate((1, 1, len(work), 2 * candidates), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT, mesh, memory_config)
         row = fp.allocate((1, 1, 1, 2 * candidates), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT, mesh, memory_config)
     scan_tensors = [logits, pairs] + ([lists] if candidates else [])
@@ -199,7 +221,7 @@ def greedy_candidates(
         },
     )
     if rows == 1:
-        scan_pages = SCAN_STAGE_PAGES
+        scan_pages = scan_stage_pages(max(w.count for w in work), candidates)
     elif split:
         scan_pages = -(
             -(128 * max(w.count for w in work) + 16) // 2048
@@ -429,9 +451,7 @@ def resolve_greedy_lanes_on_device_fused(lm_head, candidates):
         raise ValueError(f"lane greedy candidates need packed rows [1,1,{rows},{PACKED_LANES_ROWS}]")
     lm_head.mesh_contract.validate_tensor(candidates.packed, placement=TensorPlacement.LOCAL_PARTIAL)
     constants = lm_head.weights.token_row
-    gathered = ttnn.all_gather(
-        candidates.packed, dim=3, cluster_axis=embedding.TP_AXIS, memory_config=ttnn.DRAM_MEMORY_CONFIG
-    )
+    gathered = _tp_all_gather(candidates.packed, dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG)
     lm_head.mesh_contract.validate_tensor(gathered, placement=TensorPlacement.REPLICATED)
     token_row = resolve(gathered, constants.owner_tie_break, constants.lm_head_vocab_starts)
     ttnn.deallocate(gathered)
@@ -490,9 +510,7 @@ def sampling_candidates_fused(lm_head, logits, constants, *, into=None, candidat
         raise ValueError(f"the scan's candidate row is the one-row step's, got {rows} rows")
     constants.validate(lm_head.mesh_contract)
     target = constants.readback_row if into is None else into
-    row = ttnn.all_gather(
-        candidates.shard_row, dim=3, cluster_axis=embedding.TP_AXIS, memory_config=ttnn.DRAM_MEMORY_CONFIG
-    )
+    row = _tp_all_gather(candidates.shard_row, dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG)
     ttnn.deallocate(candidates.shard_row)
     shape = tuple(int(v) for v in row.shape)
     if (
@@ -531,9 +549,7 @@ def resolve_greedy_on_device_fused(lm_head, candidates, *, into=None):
         raise RuntimeError("on-device greedy resolve requires Linear topology")
     lm_head.mesh_contract.validate_tensor(candidates.packed, placement=TensorPlacement.LOCAL_PARTIAL)
     constants = lm_head.weights.token_row
-    gathered = ttnn.all_gather(
-        candidates.packed, dim=3, cluster_axis=embedding.TP_AXIS, memory_config=ttnn.DRAM_MEMORY_CONFIG
-    )
+    gathered = _tp_all_gather(candidates.packed, dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG)
     lm_head.mesh_contract.validate_tensor(gathered, placement=TensorPlacement.REPLICATED)
     token_row = resolve(gathered, constants.owner_tie_break, constants.lm_head_vocab_starts, into=into)
     ttnn.deallocate(gathered)

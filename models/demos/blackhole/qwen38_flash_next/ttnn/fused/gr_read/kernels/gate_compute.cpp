@@ -8,6 +8,8 @@
 // (bf16, branches), 3 zero (bf16, 1), 4 up (bf16, branches), 5 gate (bf16, branches), 6 gated (bf16, branches), 16
 // block (bf16, 1).  Compile-time args: 0 k_tiles, 1 branches (even), 2-9 the cbs (low rank, weight, normalized, zero,
 // up, gate, gated, block), 10 spill, 11 the intermediate cb.
+// GR_GATE_TILES = n (TP1 only; TP4 / TP2 leave it unset: one tile): the core's n hidden tiles in turn, each with its own
+// branch weight columns and normalized tiles (the CBs hold all n); the low-rank row and the zero tile serve them all.
 
 #include <cstdint>
 
@@ -46,10 +48,22 @@ void kernel_main() {
     DataflowBuffer gated(c_gated);
     DataflowBuffer out(c_out);
 
+#ifdef GR_GATE_TILES
+    constexpr uint32_t gate_tiles = GR_GATE_TILES;
+#else
+    constexpr uint32_t gate_tiles = 1;
+#endif
+    lr.wait_front(k_tiles);
+    zero.wait_front(1);
+    for (uint32_t g = 0; g < gate_tiles; ++g) {
     // K blocks of `spill` tiles over the `branches` output tiles; between blocks the partials spill to the fp32
     // intermediate CB and reload through SrcA (the DRAM-sharded up matmul's path).
     {
-        lr.wait_front(k_tiles);
+        if (g > 0) {
+            reconfig_data_format(c_lr, c_w);
+            pack_reconfig_data_format(c_interm);
+            matmul_block_init(c_lr, c_w, 0, 1, 1, 1);
+        }
         weight.wait_front(branches * k_tiles);
         tile_regs_acquire();
         for (uint32_t kb = 0; kb < k_tiles; kb += spill) {
@@ -89,7 +103,6 @@ void kernel_main() {
         tile_regs_release();
         up.push_back(branches);
         weight.pop_front(branches * k_tiles);
-        lr.pop_front(k_tiles);
     }
 
     {
@@ -145,7 +158,6 @@ void kernel_main() {
 
     {
         gated.wait_front(branches);
-        zero.wait_front(1);
         add_init(c_gated, c_zero, true);
         reconfig_data_format(c_gated, c_zero);
         pack_reconfig_data_format(c_out);
@@ -160,6 +172,8 @@ void kernel_main() {
         tile_regs_release();
         out.push_back(1);
         gated.pop_front(branches);
-        zero.pop_front(1);
     }
+    }
+    lr.pop_front(k_tiles);
+    zero.pop_front(1);
 }

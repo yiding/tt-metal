@@ -57,7 +57,7 @@ def _module(harness, block: str):
         harness.mesh_device,
         harness.contract,
         weights,
-        tt_ccl=_Qwen38LazyTTCCL(harness.mesh_device) if TP_SIZE > 1 else None,
+        tt_ccl=_Qwen38LazyTTCCL(harness.mesh_device),
         collective_topology=harness.topology,
     )
     reference = Qwen38GatedResidual(

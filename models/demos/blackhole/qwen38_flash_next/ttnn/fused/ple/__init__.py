@@ -4,7 +4,12 @@
 """``ple``: the parallel-lookup-embedding layer's device body (``Qwen38TTNNPLE.forward_prepared``) as fused programs.
 
 Each stage issues the chain's LLK calls in the chain's order around the chain's collectives; ``gate`` runs everything
-of ``_gate`` after the key/query norm all_gathers as one program on one core (see kernels/gate_compute.cpp)."""
+of ``_gate`` after the key/query norm all_gathers as one program on one core (see kernels/gate_compute.cpp).
+
+TP geometry (``QWEN38_TP``): the local hidden is ``2560 / TP`` (640 at TP4), the gathered stats ``TP`` tiles per
+row-block, the conv's one column tile per core over ``LOCAL_TILES`` cores (the injected form's branch block stride is
+``PLE_BRANCH_TILES``, a define TP4 does not set), and the decode body's gathers go through ``contracts.TPCollectives``
+(TP1: no collective)."""
 
 from __future__ import annotations
 
@@ -12,16 +17,20 @@ import torch
 
 import ttnn
 
+from models.demos.blackhole.qwen38_flash_next.config import tp_size_from_env
+
 from .. import program as fp
 from ..registry import BITWISE, FusedKernel, register
 
 NAME = "ple"
-TP_SIZE, TP_AXIS = 4, 1
+TP_SIZE, TP_AXIS = tp_size_from_env(), 1  # the process's TP width (registry.TP_ADMITTED says where it serves)
 HIDDEN = 2560
-LOCAL_HIDDEN = HIDDEN // TP_SIZE  # 640
+LOCAL_HIDDEN = HIDDEN // TP_SIZE  # 640 at TP4
 BRANCHES = 4
 GLOBAL_TILES = HIDDEN // fp.TILE  # 80
-LOCAL_TILES = LOCAL_HIDDEN // fp.TILE  # 20
+LOCAL_TILES = LOCAL_HIDDEN // fp.TILE  # 20 at TP4
+# the conv kernels' residual branch-block stride (tiles): 20 at TP4 is the kernels' own default
+CONV_DEFINES = () if LOCAL_TILES == 20 else (("PLE_BRANCH_TILES", str(LOCAL_TILES)),)
 GATE_SCALE = HIDDEN**-0.5
 BF16, FP32 = ttnn.bfloat16, ttnn.float32
 TILE_BF16, TILE_FP32 = fp.TILE_BYTES[BF16], fp.TILE_BYTES[FP32]
@@ -304,6 +313,7 @@ def conv(
         cores,
         [per_core, int(shift), int(inject)] + sum((fp.accessor_args(t) for t in reader_tensors), []),
         [(w.core, [t.buffer_address() for t in reader_tensors] + [w.start, w.start]) for w in work],
+        defines=CONV_DEFINES,
     )
     compute = fp.compute_kernel(
         CONV_COMPUTE, cores, [per_core, int(mac_form), int(debug_stage), int(inject)], fp32_dest=False
@@ -313,6 +323,7 @@ def conv(
         cores,
         [per_core, int(inject)] + fp.accessor_args(out) + fp.accessor_args(injected),
         [(w.core, [out.buffer_address(), w.start, injected.buffer_address()]) for w in work],
+        defines=CONV_DEFINES,
     )
     io = list(inputs) + others + ([inject_residual, out, injected] if inject else [out])  # each buffer once
     fp.run_program(io, fp.program_descriptor([reader, compute, writer], cbs=cbs))
@@ -348,6 +359,14 @@ def conv_composed(state_rows, normalized, taps, gated, *, shift: bool = True, me
     return ttnn.add(gated, convolution, memory_config=memory_config)
 
 
+def _tp_all_gather(tensor, *, dim: int, memory_config):
+    """``ttnn.all_gather`` over the TP axis (TP2 / TP4: the same call as before); TP1: a copy (no collective)."""
+
+    from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import TPCollectives
+
+    return TPCollectives().all_gather(tensor, dim=dim, memory_config=memory_config)
+
+
 def _group_norm(module, x, weight):
     """``_distributed_group_norm`` on the fused programs around the chain's stats all_gather."""
 
@@ -356,7 +375,7 @@ def _group_norm(module, x, weight):
     s = stats(x)
     s.update_tensor_topology(x.tensor_topology())
     module.mesh_contract.validate_tensor(s, placement=TensorPlacement.HIDDEN_SHARDED, shard_dim=3)
-    gathered = ttnn.all_gather(s, dim=3, cluster_axis=TP_AXIS, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    gathered = _tp_all_gather(s, dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG)
     ttnn.deallocate(s)
     module.mesh_contract.validate_tensor(gathered, placement=TensorPlacement.REPLICATED)
     out = normalize(x, gathered, weight)
@@ -381,8 +400,8 @@ def _body(module, residual_rows, prepared, state, *, inject_residual=None):
     key_norm = _group_norm(module, key, module.weights.norm_key)
     query_norm = _group_norm(module, residual_rows, module.weights.norm_query)
     ttnn.deallocate(key)
-    key_global = ttnn.all_gather(key_norm, dim=3, cluster_axis=TP_AXIS, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-    query_global = ttnn.all_gather(query_norm, dim=3, cluster_axis=TP_AXIS, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    key_global = _tp_all_gather(key_norm, dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    query_global = _tp_all_gather(query_norm, dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG)
     ttnn.deallocate(key_norm)
     ttnn.deallocate(query_norm)
     for tensor in (key_global, query_global):

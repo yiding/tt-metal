@@ -9,6 +9,10 @@ value head) item; the state stays fp32 and is updated in place. The 1-row body r
 batched-lanes body (``_forward_decode_lanes_fused`` in ttnn/gdn.py) at rows = B, lane u = state slot u and ring row u.
 Rounding follows tt/gdn.py (the oracle), not the chain, so the tolerance class is COMPONENT; ``reference_step`` is the
 kernel's arithmetic in torch.
+
+The program is compiled for one device's head geometry (``gdn_geometry``: 12 value / 4 key heads at TP4, 24 / 8 at TP2,
+48 / 16 at TP1), taken from the state's head count; the per-item arithmetic does not depend on it. The module's
+constants are the process's width (``contracts.TP_SIZE``).
 """
 
 from __future__ import annotations
@@ -20,6 +24,7 @@ import torch.nn.functional as F
 
 import ttnn
 
+from .. import gdn_geometry
 from .. import program as fp
 from ..registry import COMPONENT, FusedKernel, register
 from ...contracts import TP_SIZE
@@ -29,20 +34,24 @@ READER = fp.kernel_source(NAME, "reader.cpp")
 WRITER = fp.kernel_source(NAME, "writer.cpp")
 COMPUTE = fp.kernel_source(NAME, "compute.cpp")
 
-HEADS = 12
-QK_HEADS = 4
-HEAD_DIM = 128
-QK_WIDTH = QK_HEADS * HEAD_DIM
-VALUE_WIDTH = HEADS * HEAD_DIM
-QKV_WIDTH = 2 * QK_WIDTH + VALUE_WIDTH
-A_COLUMN = QKV_WIDTH + VALUE_WIDTH
-B_COLUMN = A_COLUMN + fp.TILE
-PROJECTION_WIDTH = B_COLUMN + fp.TILE
+# The process's per-device geometry (TP4: 12 value / 4 key heads, projection 4160 = q|k|v 2560 | z 1536 | a 32 | b 32).
+GEOMETRY = gdn_geometry.for_tp(TP_SIZE)
+HEADS = GEOMETRY.value_heads
+QK_HEADS = GEOMETRY.qk_heads
+HEAD_DIM = gdn_geometry.HEAD_DIM
+QK_WIDTH = GEOMETRY.qk_width
+VALUE_WIDTH = GEOMETRY.value_width
+QKV_WIDTH = GEOMETRY.qkv_width
+A_COLUMN = GEOMETRY.a_column
+B_COLUMN = GEOMETRY.b_column
+PROJECTION_WIDTH = GEOMETRY.projection_width
 STATE_TILES = 16
 EPS = 1.0e-6
-# The model's GDN heads; the program (and the rows programs built on its layout: gdn_pre_rows / gdn_post_rows /
-# gdn_rows_wrap / gdn_rows_scan) is written for their TP4 split, HEADS value and QK_HEADS key heads per device.
-MODEL_QK_HEADS, MODEL_VALUE_HEADS = 16, 48
+# The model's GDN heads, split 16/TP key and 48/TP value heads per device.
+MODEL_QK_HEADS, MODEL_VALUE_HEADS = gdn_geometry.MODEL_QK_HEADS, gdn_geometry.MODEL_VALUE_HEADS
+# The widths the step program is written for (its tile offsets and head counts are named compile-time args); the
+# registry's TP_ADMITTED says where it is proven and serves.
+KERNEL_TP = (1, 2, 4)
 
 BF16, FP32 = ttnn.bfloat16, ttnn.float32
 # (index, dtype, pages); indices must match the three kernels
@@ -80,20 +89,23 @@ FP32_COPY_CBS = (5, 7, 18, 19, 21, 22)
 
 
 def constant_tiles(mesh, dt_bias, neg_exp_A):
-    """Per device ``[1, 24, 32, 32]`` fp32: tiles 0..11 = dt_bias[h], 12..23 = neg_exp_A[h], each filling a tile.
+    """Per device ``[1, 2H, 32, 32]`` fp32 for its H value heads (``[1, 24, 32, 32]`` at TP4): tiles 0..H-1 =
+    dt_bias[h], H..2H-1 = neg_exp_A[h], each filling a tile.
 
     Full tiles keep the fp32 constants exact on the SFPU path (a broadcast through the source registers would
     truncate them to 19 bits)."""
 
+    heads = int(dt_bias.shape[-1])
+
     def per_device(tensor):
-        return [ttnn.to_torch(local).float().reshape(-1)[:HEADS] for local in ttnn.get_device_tensors(tensor)]
+        return [ttnn.to_torch(local).float().reshape(-1)[:heads] for local in ttnn.get_device_tensors(tensor)]
 
     host = torch.stack(
         [
             torch.cat(
                 [
-                    dt.view(HEADS, 1, 1).expand(HEADS, fp.TILE, fp.TILE),
-                    na.view(HEADS, 1, 1).expand(HEADS, fp.TILE, fp.TILE),
+                    dt.view(heads, 1, 1).expand(heads, fp.TILE, fp.TILE),
+                    na.view(heads, 1, 1).expand(heads, fp.TILE, fp.TILE),
                 ]
             )
             for dt, na in zip(per_device(dt_bias), per_device(neg_exp_A))
@@ -110,23 +122,37 @@ def constant_tiles(mesh, dt_bias, neg_exp_A):
 
 
 def run(projected, older, newest, taps, constants, norm, recurrent, out):
-    """The program on explicit tensors (local shapes, one tile row): ``projected`` [1,1,rows,4160] bf16;
-    ``older`` the three older ring slots and ``newest`` the slot this token lands in, [1,1,rows,2560] bf16;
-    ``taps`` 4 x [1,1,1,2560] bf16; ``constants`` from ``constant_tiles``; ``norm`` [1,1,1,128] bf16;
-    ``recurrent`` [rows,12,128,128] fp32 (updated in place); ``out`` [1,1,rows,1536] bf16 (any memory layout the
-    TensorAccessor addresses)."""
+    """The program on explicit tensors (local shapes, one tile row), for the H value heads of ``recurrent`` (the
+    geometry, ``gdn_geometry.for_value_heads(H)``; TP4 shapes in brackets): ``projected`` [1,1,rows,P] bf16 (P =
+    4160); ``older`` the three older ring slots and ``newest`` the slot this token lands in, [1,1,rows,QKV] bf16
+    (2560); ``taps`` 4 x [1,1,1,QKV] bf16; ``constants`` from ``constant_tiles``; ``norm`` [1,1,1,128] bf16;
+    ``recurrent`` [rows,H,128,128] fp32 (H = 12; updated in place); ``out`` [1,1,rows,128 H] bf16 (1536; any memory
+    layout the TensorAccessor addresses)."""
 
     rows = fp.rows_of(projected)
-    if fp.tile_width_of(projected) != PROJECTION_WIDTH:
-        raise ValueError(f"gdn_step projection width must be {PROJECTION_WIDTH}, got {projected.shape[-1]}")
-    if tuple(recurrent.shape) != (rows, HEADS, HEAD_DIM, HEAD_DIM) or recurrent.dtype != FP32:
+    if len(tuple(recurrent.shape)) != 4 or recurrent.dtype != FP32:
+        raise ValueError(f"gdn_step state must be [rows, H, {HEAD_DIM}, {HEAD_DIM}] fp32, got {recurrent.shape}")
+    geometry = gdn_geometry.for_value_heads(recurrent.shape[1])
+    heads = geometry.value_heads
+    if fp.tile_width_of(projected) != geometry.projection_width:
         raise ValueError(
-            f"gdn_step state must be [{rows}, {HEADS}, {HEAD_DIM}, {HEAD_DIM}] fp32, got {recurrent.shape} {recurrent.dtype}"
+            f"gdn_step projection width must be {geometry.projection_width} for {heads} value heads, "
+            f"got {projected.shape[-1]}"
+        )
+    if tuple(recurrent.shape) != (rows, heads, HEAD_DIM, HEAD_DIM):
+        raise ValueError(
+            f"gdn_step state must be [{rows}, {heads}, {HEAD_DIM}, {HEAD_DIM}] fp32, got {recurrent.shape} {recurrent.dtype}"
         )
     if len(older) != 3 or len(taps) != 4:
         raise ValueError("gdn_step takes three older ring slots and four taps")
+    for slot in (*older, newest):
+        if int(slot.shape[-1]) != geometry.qkv_width:
+            raise ValueError(f"gdn_step ring slots must be {geometry.qkv_width} wide, got {slot.shape[-1]}")
+    if int(constants.shape[1]) != 2 * heads:
+        raise ValueError(f"gdn_step constants must hold {2 * heads} tiles, got {constants.shape}")
     mesh = projected.device()
-    items = [(lane, head) for lane in range(rows) for head in range(HEADS)]
+    named = geometry.named_args()
+    items = [(lane, head) for lane in range(rows) for head in range(heads)]
     work = fp.split_work(len(items), mesh)
     cores = fp.core_set(work)
 
@@ -161,9 +187,16 @@ def run(projected, older, newest, taps, constants, norm, recurrent, out):
         )
     )
 
-    reader = fp.reader_kernel(READER, cores, reader_cta, [(w.core, [*reader_addrs, w.count, *pairs(w)]) for w in work])
+    reader = fp.reader_kernel(
+        READER, cores, reader_cta, [(w.core, [*reader_addrs, w.count, *pairs(w)]) for w in work], named=named
+    )
     writer = fp.writer_kernel(
-        WRITER, cores, writer_cta, [(w.core, [*writer_addrs, w.count, *pairs(w)]) for w in work], defines=defines
+        WRITER,
+        cores,
+        writer_cta,
+        [(w.core, [*writer_addrs, w.count, *pairs(w)]) for w in work],
+        defines=defines,
+        named={"value_heads": heads},
     )
     compute = fp.compute_kernel(
         COMPUTE,
@@ -205,23 +238,26 @@ def gdn_step(gdn, projected, window, state):
     return out
 
 
-def geometry_admitted(tp_size: int | None = None) -> bool:
-    """Whether a 1 x ``tp_size`` mesh (the process's ``contracts.TP_SIZE`` when None) gives each device the head
-    split the fused GDN programs are written for (4 key / 12 value heads: TP4 only). TP1 / TP2 run the composed
-    chains: the programs' head counts, tile offsets and per-core items are TP4 literals, not proven elsewhere."""
+def geometry_admitted(tp_size: int | None = None, kernel_tp=KERNEL_TP) -> bool:
+    """Whether a 1 x ``tp_size`` mesh (the process's ``contracts.TP_SIZE`` when None) is a width the program is
+    written for (``kernel_tp``: the step's ``KERNEL_TP``) and its head split is this module's ``GEOMETRY`` (the
+    constants every caller sizes its tensors with). Where the program serves is the registry's ``TP_ADMITTED``."""
 
     tp_size = TP_SIZE if tp_size is None else tp_size
-    return (
-        tp_size > 0
-        and MODEL_QK_HEADS % tp_size == 0
-        and MODEL_VALUE_HEADS % tp_size == 0
-        and MODEL_QK_HEADS // tp_size == QK_HEADS
-        and MODEL_VALUE_HEADS // tp_size == HEADS
-    )
+    if tp_size not in gdn_geometry.SUPPORTED_TP or tp_size not in kernel_tp:
+        return False
+    return gdn_geometry.for_tp(tp_size) == GEOMETRY
+
+
+def lanes_admitted() -> bool:
+    """Whether the batched-lanes body may bind the fused step: lanes are TP4-only (``require_tp4`` refuses them at
+    TP1 / TP2), so the step's rows > 1 lane form binds only on the TP4 geometry."""
+
+    return geometry_admitted() and GEOMETRY.tp == 4
 
 
 def admits(gdn, projected, window, state) -> bool:
-    """The fused step's input contract for one call, as ``run`` asserts it: the TP4 head geometry
+    """The fused step's input contract for one call, as ``run`` asserts it: a head geometry the program is written for
     (``geometry_admitted``), ``projected`` one row tile of the projection width, four ring slots, and the fp32
     recurrent state with one lane per row. Host fakes whose padded shape is their logical shape fail it and take the
     composed chain (``registry.resolve_admitted``)."""
@@ -253,27 +289,26 @@ def gdn_step_composed(gdn, projected, window, state):
 
 
 def reference_step(projected, older, taps, dt_bias, neg_exp_A, norm, state):
-    """tt/gdn.py's arithmetic per lane on host tensors: ``projected`` [rows, 4160] bf16, ``older`` 3 x [rows, 2560]
-    bf16 (oldest first), ``taps`` 4 x [2560] bf16, ``dt_bias`` / ``neg_exp_A`` [12] fp32, ``norm`` [128] bf16,
-    ``state`` [rows, 12, 128, 128] fp32.  Returns (new_state fp32, gated [rows, 1536] bf16, conv [rows, 2560] bf16,
-    o [rows, 12, 128] bf16, beta [rows, 12] bf16, decay [rows, 12] fp32)."""
+    """tt/gdn.py's arithmetic per lane on host tensors, for the H value heads of ``dt_bias`` (TP4 shapes):
+    ``projected`` [rows, 4160] bf16, ``older`` 3 x [rows, 2560] bf16 (oldest first), ``taps`` 4 x [2560] bf16,
+    ``dt_bias`` / ``neg_exp_A`` [H = 12] fp32, ``norm`` [128] bf16, ``state`` [rows, 12, 128, 128] fp32.  Returns
+    (new_state fp32, gated [rows, 1536] bf16, conv [rows, 2560] bf16, o [rows, 12, 128] bf16, beta [rows, 12] bf16,
+    decay [rows, 12] fp32)."""
 
     from models.demos.blackhole.qwen38_flash_next.reference import gated_delta_recurrent
 
+    g = gdn_geometry.for_value_heads(dt_bias.reshape(-1).shape[0])
+    heads, repeat = g.value_heads, g.value_heads // g.qk_heads
     rows = projected.shape[0]
-    window = [*older, projected[:, :QKV_WIDTH]]
+    window = [*older, projected[:, : g.qkv_width]]
     conv = sum(w.float() * t.float() for w, t in zip(window, taps)).to(torch.bfloat16)
     conv = F.silu(conv)
-    q = conv[:, :QK_WIDTH].reshape(rows, 1, QK_HEADS, HEAD_DIM).repeat_interleave(HEADS // QK_HEADS, dim=2)
-    k = (
-        conv[:, QK_WIDTH : 2 * QK_WIDTH]
-        .reshape(rows, 1, QK_HEADS, HEAD_DIM)
-        .repeat_interleave(HEADS // QK_HEADS, dim=2)
-    )
-    v = conv[:, 2 * QK_WIDTH :].reshape(rows, 1, HEADS, HEAD_DIM)
-    z = projected[:, QKV_WIDTH:A_COLUMN].reshape(rows, 1, HEADS, HEAD_DIM)
-    a = projected[:, A_COLUMN : A_COLUMN + HEADS].reshape(rows, 1, HEADS)
-    b = projected[:, B_COLUMN : B_COLUMN + HEADS].reshape(rows, 1, HEADS)
+    q = conv[:, : g.qk_width].reshape(rows, 1, g.qk_heads, HEAD_DIM).repeat_interleave(repeat, dim=2)
+    k = conv[:, g.qk_width : 2 * g.qk_width].reshape(rows, 1, g.qk_heads, HEAD_DIM).repeat_interleave(repeat, dim=2)
+    v = conv[:, 2 * g.qk_width :].reshape(rows, 1, heads, HEAD_DIM)
+    z = projected[:, g.qkv_width : g.a_column].reshape(rows, 1, heads, HEAD_DIM)
+    a = projected[:, g.a_column : g.a_column + heads].reshape(rows, 1, heads)
+    b = projected[:, g.b_column : g.b_column + heads].reshape(rows, 1, heads)
     beta = b.sigmoid()
     log_decay = neg_exp_A.float() * F.softplus(a.float() + dt_bias.float())
     output, new_state = gated_delta_recurrent(q, k, v, log_decay, beta, state, l2_normalize_qk=True)
@@ -282,9 +317,9 @@ def reference_step(projected, older, taps, dt_bias, neg_exp_A, norm, state):
     gated = (normalized * torch.sigmoid(z.float())).to(output.dtype)
     return (
         new_state,
-        gated.reshape(rows, VALUE_WIDTH),
+        gated.reshape(rows, g.value_width),
         conv,
-        output.reshape(rows, HEADS, HEAD_DIM),
+        output.reshape(rows, heads, HEAD_DIM),
         beta[:, 0],
         log_decay[:, 0].exp(),
     )

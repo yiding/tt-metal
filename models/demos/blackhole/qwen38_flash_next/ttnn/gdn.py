@@ -8,8 +8,9 @@ Inputs and outputs are hidden-width shards on the 1 x TP mesh (``contracts.TP_SI
 TP2, 16/48 at TP1), and the convolution and FP32 recurrent state are genuinely head sharded in preallocated buffers.
 The Qwen3.8 output gate is ``sigmoid(z)`` (Qwen3.6 uses ``silu(z)``); the row-parallel output is reduce-scattered back
 to H/TP. At TP1 the two collectives are local moves (``_local_gather`` / ``_local_scatter``) and no fabric runs.
-The fused ``gdn_*`` programs are TP4 programs: their admission refuses every other geometry, so TP1 / TP2 run the
-composed chains.
+The fused decode step (``gdn_step``) is compiled for each width's head geometry and serves where the registry admits
+it (``fused.registry.TP_ADMITTED``); the rows programs (``gdn_rows_wrap`` / ``gdn_rows_scan``) are TP4 programs whose
+admission refuses every other geometry, so TP1 / TP2 rows run the composed chains.
 """
 
 from __future__ import annotations
@@ -1844,8 +1845,9 @@ class Qwen38TTNNGDN:
             fp32_dest_acc_en=True,
             packer_l1_acc=False,
         )
-        # projection -> gated output: the fused kernel (gdn_step, a default), or the composed chain when it is off or
-        # the mesh's head geometry is not the program's (TP1 / TP2: the fused GDN programs are TP4 programs)
+        # projection -> gated output: the fused kernel (gdn_step, a default, compiled for this width's head geometry), or
+        # the composed chain when it is off, not admitted at this width (registry TP_ADMITTED) or the geometry is not one
+        # the program is written for
         self._step = (
             fused.resolve("gdn_step") if fused.gdn_step.geometry_admitted() else fused.gdn_step.gdn_step_composed
         )
@@ -1856,8 +1858,8 @@ class Qwen38TTNNGDN:
         # its prefix states, the wrap or the chain (through _rows_body_wrap) elsewhere
         self._rows_scan_call = fused.resolve_admitted("gdn_rows_scan")
         # The lane body runs the same program on its B rows (one item per (lane, value head), one state slot per
-        # lane); with the kernel off (or off its TP4 head geometry) it stays the lane chain, the class attribute.
-        if fused.enabled("gdn_step") and fused.gdn_step.geometry_admitted():
+        # lane); with the kernel off (or off TP4: lanes are TP4-only) it stays the lane chain, the class attribute.
+        if fused.enabled("gdn_step") and fused.gdn_step.lanes_admitted():
             self.forward_decode_lanes = functools.partial(type(self)._forward_decode_lanes_fused, self)
 
     def allocate_state(self) -> Qwen38TTNNGDNState:
@@ -2530,6 +2532,8 @@ class Qwen38TTNNGDN:
         (one core per (lane, value head) item); bound at construction when ``QWEN38_FUSED`` names gdn_step. The ring
         order is the chain's: the window is read before the step and the phase advances once after."""
 
+        if not fused.gdn_step.lanes_admitted():
+            raise RuntimeError(f"the fused GDN lanes body runs only on the TP4 geometry (lanes); this process is TP{TP_SIZE}")
         lanes = self._validate_lane_state(state)
         full_hidden = self._all_gather_hidden_lanes(hidden_lanes, lanes)
         window = state.conv_window()

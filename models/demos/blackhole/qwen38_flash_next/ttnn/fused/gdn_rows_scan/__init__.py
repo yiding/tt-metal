@@ -452,11 +452,15 @@ class Buffers:
         _release(self.prefix)
 
 
-def geometry_admitted() -> bool:
-    """Whether the process's mesh gives each device the program's TP4 head split (``gdn_step.geometry_admitted``);
-    TP1 / TP2 rows states never qualify (the fold's kernels are 12-value-head programs)."""
+# The widths the fold's kernels are written for (their head counts are literals: 12 value heads).
+KERNEL_TP = (4,)
 
-    return gdn_step.geometry_admitted()
+
+def geometry_admitted() -> bool:
+    """Whether the process's mesh is a width the fold's kernels are written for (``KERNEL_TP``) on ``gdn_step``'s
+    geometry; TP1 / TP2 rows states never qualify (the fold's kernels are 12-value-head programs)."""
+
+    return gdn_step.geometry_admitted(kernel_tp=KERNEL_TP)
 
 
 def qualifies(rows_state) -> bool:

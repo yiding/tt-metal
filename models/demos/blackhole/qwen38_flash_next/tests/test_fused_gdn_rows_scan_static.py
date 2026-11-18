@@ -29,7 +29,7 @@ TILE, HEADS, HEAD_DIM = module.TILE, module.HEADS, module.HEAD_DIM
 GDN_SOURCE = Path(gdn_module.__file__).read_text(encoding="utf-8")
 # The fold's admission holds on its TP4 head geometry only; off TP4 every form refuses (test_gdn_tp_no_device.py).
 tp4_programs = pytest.mark.skipif(
-    not gdn_step.geometry_admitted(), reason="pins the TP4 programs' admission; QWEN38_TP != 4 refuses them"
+    not module.geometry_admitted(), reason="pins the TP4 programs' admission; QWEN38_TP != 4 refuses them"
 )
 
 
@@ -442,11 +442,14 @@ def test_lanes_admission_and_prefix_bytes():
     assert not module.lanes_admitted(8, 5) and not module.lanes_admitted(9, 3)  # the tile; the lane count
     assert not module.lanes_admitted(2, 9) and not module.lanes_admitted(0, 5)  # MAX_ROWS per lane
     assert module.lanes_prefix_shape(4, 5) == (20, HEADS, HEAD_DIM, HEAD_DIM)
-    # one slot = 12 x 16 tile pages of 4 KiB; 36 GDN layers at rows 20 = 70,778,880 B per bank over 8 banks
-    assert module.prefix_states_bytes(1) == 786_432 and module.prefix_states_bytes(20, 36) // 8 == 70_778_880
+    # one slot = 12 x 16 tile pages of 4 KiB at TP4 (the process width's value heads per device: x2 at TP2, x4 at
+    # TP1); 36 GDN layers at rows 20 = 70,778,880 B per bank over 8 banks at TP4
+    scale = HEADS // 12
+    assert module.prefix_states_bytes(1) == 786_432 * scale
+    assert module.prefix_states_bytes(20, 36) // 8 == 70_778_880 * scale
     assert (
-        module.prefix_states_bytes(30, 36) // 8 == 106_168_320
-        and module.prefix_states_bytes(32, 36) // 8 == 113_246_208
+        module.prefix_states_bytes(30, 36) // 8 == 106_168_320 * scale
+        and module.prefix_states_bytes(32, 36) // 8 == 113_246_208 * scale
     )
 
 

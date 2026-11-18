@@ -1,13 +1,20 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
-"""The fused GDN decode step on the line's head shards versus tt/gdn.py's arithmetic, with in-place state and replay."""
+"""The fused GDN decode step on the line's head shards versus tt/gdn.py's arithmetic, with in-place state and replay.
+
+Runs at the process's width (``QWEN38_TP`` = 4, 2 or 1: 12 / 24 / 48 value heads per device, the program compiled for
+that geometry) on the 1 x TP mesh; TP1 opens one device without fabric.
+
+Run:  QWEN38_FUSED_DEVICE_TEST=1 QWEN38_TP=2 pytest models/demos/blackhole/qwen38_flash_next/tests/test_gdn_step_device.py
+"""
 
 import os
 from types import SimpleNamespace
 
 import pytest
 import torch
+from loguru import logger
 
 import ttnn
 from models.demos.blackhole.qwen38_flash_next.tests.helpers.tp_harness import (
@@ -20,14 +27,22 @@ from models.demos.blackhole.qwen38_flash_next.tests.helpers.tp_harness import (
     upload,
 )
 from models.demos.blackhole.qwen38_flash_next.ttnn import fused
-from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import MESH_SHAPE
+from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import MESH_SHAPE, TP_SIZE
 from models.demos.blackhole.qwen38_flash_next.ttnn.decode_matmul import dram_sharded_matmul_configs
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import gdn_step as gs
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import program as fp
 
-pytestmark = pytest.mark.skipif(os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-die mesh")
+pytestmark = pytest.mark.skipif(
+    os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires a held 1 x QWEN38_TP mesh"
+)
 
 DIES = MESH_SHAPE[1]
+# A 1x1 mesh runs no collective: no fabric (as test_gdn_tp.py opens it).
+STEP_DEVICE_PARAMS = {
+    **DEVICE_PARAMS,
+    **({"fabric_config": None, "reliability_mode": None, "fabric_tensix_config": None} if TP_SIZE == 1 else {}),
+    "trace_region_size": 2_000_000,
+}
 HIDDEN = 2560
 # COMPONENT: the program keeps tt/gdn.py's rounding points except the q scale (applied to the read-out in fp32), so it
 # is held to the oracle's arithmetic, at about twice a measured 64-step component bound.
@@ -39,14 +54,16 @@ def _relative(actual, expected):
     return float(torch.linalg.vector_norm(actual - expected) / torch.linalg.vector_norm(expected))
 
 
-@pytest.mark.parametrize("mesh_device", [(1, 4)], indirect=True)
-@pytest.mark.parametrize("device_params", [{**DEVICE_PARAMS, "trace_region_size": 2_000_000}], indirect=True)
+@pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
+@pytest.mark.parametrize("device_params", [STEP_DEVICE_PARAMS], indirect=True)
 @pytest.mark.parametrize("rows", [1, 4])
 def test_gdn_step_against_oracle_arithmetic(mesh_device, rows, record_property):
     entry = fused.kernel(gs.NAME)
     assert entry.tolerance == fused.COMPONENT, f"{entry.name}: tolerance {entry.tolerance}"
     out_config, _ = dram_sharded_matmul_configs(mesh_device, gs.VALUE_WIDTH, HIDDEN, num_cores=16)
-    state_mapper = ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=MESH_SHAPE, dims=(None, 1))
+    state_mapper = (
+        None if DIES == 1 else ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=MESH_SHAPE, dims=(None, 1))
+    )
     cached = None
     for seed in (811, 812):
         rng = torch.Generator().manual_seed(seed)
@@ -113,10 +130,9 @@ def test_gdn_step_against_oracle_arithmetic(mesh_device, rows, record_property):
                 state_error = _relative(state, new_state)
                 gated_error = _relative(output.reshape(rows, -1), gated)
                 gated_pcc = pcc(output.reshape(rows, -1), gated)
-                record_property(
-                    f"seed{seed}_die{die}",
-                    f"state_rel={state_error:.6f}; gated_rel={gated_error:.6f}; PCC={gated_pcc:.6f}",
-                )
+                summary = f"state_rel={state_error:.6f}; gated_rel={gated_error:.6f}; PCC={gated_pcc:.6f}"
+                record_property(f"seed{seed}_die{die}", summary)
+                logger.info(f"gdn_step TP{TP_SIZE} rows {rows} seed {seed} die {die}: {summary}")
                 assert (
                     state_error <= STATE_RELATIVE
                 ), f"state, die {die}, seed {seed}: relative error {state_error:.6f} > {STATE_RELATIVE}"

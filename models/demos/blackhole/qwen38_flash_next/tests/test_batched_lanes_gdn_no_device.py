@@ -468,21 +468,23 @@ def test_gdn_fused_lanes_body_is_the_one_row_fused_walk_on_b_rows_and_binds_unde
     assert "ttnn.slice" not in unsplit and unsplit.count("ttnn.linear") == 1
     assert function_calls(cls._out_project_lanes).count("ttnn.reduce_scatter") == 1
     assert "lanes" in fused.kernel("gdn_step").replaces and "_forward_decode_lanes_fused" in gdn_step_module.__doc__
-    # The binding: the one ``if fused.enabled("gdn_step") and <TP4 head geometry>`` of the constructor assigns the
-    # partial over the class attribute; QWEN38_FUSED_OFF=gdn_step (or TP1 / TP2, whose head split the program is not
-    # written for) unbinds it and the class body runs the lane chain.
+    # The binding: the one ``if fused.enabled("gdn_step") and <lanes admitted: TP4>`` of the constructor assigns the
+    # partial over the class attribute; QWEN38_FUSED_OFF=gdn_step (or TP1 / TP2, where lanes are refused although the
+    # 1-row step serves) unbinds it and the class body runs the lane chain.
     init = ast.parse(textwrap.dedent(inspect.getsource(cls.__init__)))
     binds = [
         node
         for node in ast.walk(init)
         if isinstance(node, ast.If)
-        and ast.unparse(node.test) == "fused.enabled('gdn_step') and fused.gdn_step.geometry_admitted()"
+        and ast.unparse(node.test) == "fused.enabled('gdn_step') and fused.gdn_step.lanes_admitted()"
     ]
     assert len(binds) == 1 and len(binds[0].body) == 1 and not binds[0].orelse
     assert ast.unparse(binds[0].body[0]) == (
         "self.forward_decode_lanes = functools.partial(type(self)._forward_decode_lanes_fused, self)"
     )
     assert fused.enabled("gdn_step", {}) and not fused.enabled("gdn_step", {"QWEN38_FUSED_OFF": "gdn_step"})
+    # the fused lanes body refuses to run off the lanes geometry even when called directly
+    assert "if not fused.gdn_step.lanes_admitted():" in inspect.getsource(cls._forward_decode_lanes_fused)
     assert "gdn_step" in fused.DEFAULT_ON and fused.kernel("gdn_step").default_on
     assert "_recurrent_decode_lanes" in _self_walk(cls.forward_decode_lanes)
     assert "fused" not in _self_walk(cls.forward_decode_lanes) and "gdn_step" not in composed

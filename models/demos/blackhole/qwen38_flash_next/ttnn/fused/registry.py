@@ -64,6 +64,11 @@ DEFAULT_ON: frozenset[str] = frozenset(
 TP4_ONLY = frozenset({4})
 TP_ADMITTED: dict[str, frozenset[int]] = {}
 
+# U2 (GDN): the fused decode step, compiled for each width's head geometry (gdn_geometry: 12 / 24 / 48 value heads per
+# device), proven against the tt/ oracle at TP1 / TP2 on the simulators and the p150s; TP4 bitwise unchanged
+# (notes: 2026-11-18 - q38fn fused gdn). The rows programs (gdn_rows_wrap, gdn_rows_scan) stay TP4-only.
+TP_ADMITTED["gdn_step"] = frozenset({1, 2, 4})
+
 
 def tp_admitted(name: str) -> frozenset[int]:
     """The TP widths ``name`` serves at (TP4 only unless ``TP_ADMITTED`` names more)."""

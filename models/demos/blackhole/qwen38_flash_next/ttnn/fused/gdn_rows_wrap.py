@@ -88,11 +88,18 @@ class Buffers:
         _release(*self.tensors)
 
 
-def geometry_admitted() -> bool:
-    """Whether the process's mesh gives each device the programs' TP4 head split (``gdn_step.geometry_admitted``):
-    the pre / post programs are 12-value-head programs, so TP1 / TP2 rows states never qualify."""
+# The widths the pre / post programs are written for (their head counts are literals: 12 value heads).
+KERNEL_TP = (4,)
 
-    return gdn_step.geometry_admitted() and HEADS == gdn_step.HEADS and pre.QK_HEADS == gdn_step.QK_HEADS
+
+def geometry_admitted() -> bool:
+    """Whether the process's mesh is a width the pre / post programs are written for (``KERNEL_TP``) on
+    ``gdn_step``'s geometry: the pre / post programs are 12-value-head programs, so TP1 / TP2 rows states never
+    qualify."""
+
+    return (
+        gdn_step.geometry_admitted(kernel_tp=KERNEL_TP) and HEADS == gdn_step.HEADS and pre.QK_HEADS == gdn_step.QK_HEADS
+    )
 
 
 def qualifies(rows_state) -> bool:

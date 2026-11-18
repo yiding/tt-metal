@@ -6,7 +6,8 @@
 Run once per width:  ``QWEN38_TP=2 pytest models/demos/blackhole/qwen38_flash_next/tests/test_gdn_tp_no_device.py``
 
 - the per-device geometry and the ``[q|k|v|z|a|b]`` packing (``a`` / ``b`` on their own whole tiles: two each at TP1);
-- the fused ``gdn_*`` programs are TP4 programs: admission refuses every other width, and nothing is attached;
+- the fused decode step is compiled for each width's head geometry and admitted at every width; the rows programs
+  (``gdn_rows_wrap`` / ``gdn_rows_scan``) are TP4 programs: admission refuses every other width, and nothing is attached;
 - the rows commit selects the fused pick / wrap layouts by the forward body's admission, never by attached buffers;
 - the composed decode, 32-row, 128-row and slab paths with their commits and history hand-offs, against the CPU oracle
   (``tt/gdn.py``) over one sequence, the state carried throughout.
@@ -143,7 +144,7 @@ def test_slab_linear_blocks_and_scratch_placement() -> None:
     assert gdn_module.REDUCE_SCATTER_OPTIONS == ({"use_l1_small_for_semaphores": True} if TP > 1 else {})
 
 
-# --------------------------------------------------------------------------- the fused programs refuse off TP4
+# --------------------------------------------------------------------------- the fused programs by width
 
 
 class _Device:
@@ -168,10 +169,15 @@ def _verify_rows_state(rows: int = 5):
 
 
 @pytest.mark.parametrize("tp", [1, 2, 4])
-def test_fused_gdn_programs_are_admitted_only_at_tp4(monkeypatch, tp: int) -> None:
+def test_fused_gdn_rows_programs_are_admitted_only_at_tp4(monkeypatch, tp: int) -> None:
+    """The rows programs (the wrap's pre / post programs, the fold) are 12-value-head programs: refused off TP4, at
+    the process width and under a monkeypatched one; the decode step is written for every width but serves only the
+    geometry its module constants describe (the process width)."""
+
     monkeypatch.setattr(gdn_step, "TP_SIZE", tp)
-    tp4 = tp == 4
-    assert gdn_step.geometry_admitted() is tp4 and gdn_step.geometry_admitted(tp) is tp4
+    tp4 = tp == 4 == TP
+    assert gdn_step.geometry_admitted() is (tp == TP) and gdn_step.geometry_admitted(tp) is (tp == TP)
+    assert gdn_step.lanes_admitted() is tp4
     assert gdn_rows_wrap.geometry_admitted() is tp4 and gdn_rows_scan.geometry_admitted() is tp4
     rows_state = _verify_rows_state()
     assert gdn_rows_wrap.qualifies(rows_state) is tp4 and gdn_rows_scan.qualifies(rows_state) is tp4
@@ -192,25 +198,75 @@ def test_fused_gdn_programs_are_admitted_only_at_tp4(monkeypatch, tp: int) -> No
     assert gdn_rows_wrap.admits(None, None, rows_state, state) is tp4
     assert (gdn_rows_scan.admitted_buffers(rows_state, state) is not None) is tp4
     assert (gdn_rows_wrap.admitted_buffers(rows_state, recurrent) is not None) is tp4
-    # and the step: a TP4-shaped call is still refused off TP4
+    # the step: a call shaped for the process geometry is admitted at the process width only
     projected = _Device((1, 1, 32, gdn_step.PROJECTION_WIDTH), "bf16")
     monkeypatch.setattr(gdn_step.fp, "is_row_tile", lambda tensor: True)
-    monkeypatch.setattr(gdn_step.fp, "is_tile_width", lambda tensor, width: True)
+    monkeypatch.setattr(gdn_step.fp, "is_tile_width", lambda tensor, width: tensor.shape[-1] == width)
     step_state = SimpleNamespace(recurrent=_Device((32, gdn_step.HEADS, 128, 128), gdn_step.FP32))
-    assert gdn_step.admits(None, projected, (0, 1, 2, 3), step_state) is tp4
+    assert gdn_step.admits(None, projected, (0, 1, 2, 3), step_state) is (tp == TP)
 
 
-def test_this_widths_layer_resolves_the_chains_off_tp4(rows_fake, gdn_weights) -> None:
-    """The constructor's step and lanes binding follow the process width: the fused step only at TP4."""
+def test_the_step_geometry_is_this_widths_and_tp4_keeps_its_literals() -> None:
+    """``gdn_step``'s geometry (and so the named compile-time args of its kernels) is gdn.py's per-device layout at
+    this width; at TP4 the tile offsets are the literals the programs were written with."""
+
+    from models.demos.blackhole.qwen38_flash_next.ttnn.fused import gdn_geometry
+
+    geometry = gdn_step.GEOMETRY
+    assert geometry == gdn_geometry.for_tp(TP) == gdn_geometry.for_value_heads(GDN_HEADS)
+    assert (gdn_step.HEADS, gdn_step.QK_HEADS) == (gdn_module.VALUE_HEADS_PER_DEVICE, gdn_module.QK_HEADS_PER_DEVICE)
+    assert gdn_step.QKV_WIDTH == gdn_module.QKV_WIDTH_PER_DEVICE and gdn_step.VALUE_WIDTH == gdn_module.VALUE_WIDTH_PER_DEVICE
+    assert (gdn_step.A_COLUMN, gdn_step.B_COLUMN) == (gdn_module.A_COLUMN, gdn_module.B_COLUMN)
+    assert gdn_step.PROJECTION_WIDTH == gdn_module.PROJECTION_WIDTH_PER_DEVICE
+    assert geometry.gate_columns == gdn_module.GATE_COLUMNS_PER_DEVICE
+    expected = {
+        4: dict(value_heads=12, qk_heads=4, k_tile0=16, v_tile0=32, z_tile0=80, a_tile=128, b_tile=129),
+        2: dict(value_heads=24, qk_heads=8, k_tile0=32, v_tile0=64, z_tile0=160, a_tile=256, b_tile=257),
+        1: dict(value_heads=48, qk_heads=16, k_tile0=64, v_tile0=128, z_tile0=320, a_tile=512, b_tile=514),
+    }
+    for width, args in expected.items():
+        named = gdn_geometry.for_tp(width).named_args()
+        assert {key: named[key] for key in args} == args, width
+        assert named["projection_tiles"] * 32 == gdn_geometry.for_tp(width).projection_width
+    # the step is served wherever the registry admits it; the rows programs only at TP4
+    assert fused.registry.tp_admitted("gdn_step") == frozenset({1, 2, 4})
+    assert fused.registry.tp_admitted("gdn_rows_wrap") == fused.registry.tp_admitted("gdn_rows_scan") == {4}
+    assert fused.enabled("gdn_step", {}) and gdn_step.geometry_admitted()
+    assert not fused.enabled("gdn_step", {"QWEN38_FUSED_OFF": "gdn_step"})
+
+
+def test_the_step_kernels_read_the_geometry_as_named_args() -> None:
+    """No head count or tile offset literal is left in the step's dataflow kernels: they come from the host's
+    geometry (``named_args``), and the a / b element of head h is column h % 32 of tile h / 32 (two tiles at TP1)."""
+
+    import inspect
+    from pathlib import Path
+
+    kernels = Path(gdn_step.__file__).parent / "kernels"
+    reader, writer = (kernels / "reader.cpp").read_text(), (kernels / "writer.cpp").read_text()
+    for name in ("value_heads", "qk_heads", "k_tile0", "v_tile0", "z_tile0", "a_tile", "b_tile"):
+        assert f'get_named_compile_time_arg_val("{name}")' in reader, name
+    assert 'get_named_compile_time_arg_val("value_heads")' in writer
+    for literal in ("value_heads = 12", "k_tile0 = 16", "a_tile = 128", "b_tile = 129", "head / 3"):
+        assert literal not in reader and literal not in writer, literal
+    assert "{a_tile + gate_tile, b_tile + gate_tile}" in reader and "face_element(lane, gate_column)" in reader
+    source = inspect.getsource(gdn_step.run)
+    assert "named=named" in source and 'named={"value_heads": heads}' in source
+    assert "geometry = gdn_geometry.for_value_heads(recurrent.shape[1])" in source
+
+
+def test_this_widths_layer_resolves_the_fused_step_and_the_rows_chains(rows_fake, gdn_weights) -> None:
+    """The constructor's step follows the registry at every width; the rows programs' constants and buffers only at
+    TP4 (the wrap's prim-layout constants are TP4-only)."""
 
     module = make_gdn_module(gdn_weights[1])
     # make_gdn_module skips __init__: _gdn_step resolves through the registry's admission
     step = module._gdn_step()
+    assert isinstance(step, fused.AdmittedStep) and step.fused is gdn_step.gdn_step
     if TP != 4:
-        assert not gdn_step.geometry_admitted() and not gdn_rows_wrap.geometry_admitted()
+        assert gdn_step.geometry_admitted() and not gdn_rows_wrap.geometry_admitted()
         constants = module.allocate_rows_constants(32)
-        assert constants.arange_c is None  # the wrap's prim-layout constants are TP4-only
-    assert step is not None
+        assert constants.arange_c is None
 
 
 # --------------------------------------------------------------------------- commit selection by admission

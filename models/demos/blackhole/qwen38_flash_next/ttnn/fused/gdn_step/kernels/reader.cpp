@@ -4,11 +4,13 @@
 // Per (lane, head) item: the projection's q/k/v/z/a/b tiles, the three older conv ring slots' q/k/v tiles, the four
 // taps' q/k/v tiles (tile-major: cb_s holds tile t's three slots at 3t.., cb_t its four taps at 4t.., pushed per
 // tile), the head's dt_bias / neg_exp_A tiles, the lane's state tiles, and the lane's row mask; writes
-// the projection's q/k/v tiles into the newest ring slot.  Tile ids: q 4(h/3)+c, k 16+4(h/3)+c, v 32+4h+c,
-// z 80+4h+c, a 128, b 129 (one tile row of the [1,1,rows,4160] projection); state ((lane*12+h)*16 + t).
+// the projection's q/k/v tiles into the newest ring slot.  Tile ids (one tile row of the [1,1,rows,P] projection):
+// q 4(h/3)+c, k k_tile0+4(h/3)+c, v v_tile0+4h+c, z z_tile0+4h+c, a a_tile+h/32, b b_tile+h/32 (column h%32);
+// state ((lane*value_heads+h)*16 + t).  TP4 (P = 4160): k_tile0 16, v_tile0 32, z_tile0 80, a_tile 128, b_tile 129.
 // Compile-time args: 0 rows; then TensorAccessorArgs of projected, slot0, slot1, slot2, tap0..tap3, dtna, norm,
-// state, newest.  Runtime args: 0 projected, 1-3 slots, 4-7 taps, 8 dtna, 9 norm, 10 state, 11 newest addresses,
-// 12 items, then (lane, head) pairs.
+// state, newest.  Named compile-time args: the device's head geometry (gdn_geometry.GDNGeometry.named_args).
+// Runtime args: 0 projected, 1-3 slots, 4-7 taps, 8 dtna, 9 norm, 10 state, 11 newest addresses, 12 items, then
+// (lane, head) pairs.
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
@@ -19,8 +21,14 @@
 namespace {
 constexpr uint32_t cb_p = 0, cb_s = 1, cb_t = 2, cb_z = 3, cb_ab = 4, cb_dtna = 5, cb_w = 6, cb_state = 7;
 constexpr uint32_t cb_mask = 8, cb_scaler = 9;
-constexpr uint32_t value_heads = 12, head_tiles = 4, qkv_tiles = 12, head_state_tiles = 16;
-constexpr uint32_t k_tile0 = 16, v_tile0 = 32, z_tile0 = 80, a_tile = 128, b_tile = 129;
+constexpr uint32_t head_tiles = 4, qkv_tiles = 12, head_state_tiles = 16, tile_columns = 32;
+constexpr uint32_t value_heads = get_named_compile_time_arg_val("value_heads");
+constexpr uint32_t qk_repeat = value_heads / get_named_compile_time_arg_val("qk_heads");  // 3 at every width
+constexpr uint32_t k_tile0 = get_named_compile_time_arg_val("k_tile0");
+constexpr uint32_t v_tile0 = get_named_compile_time_arg_val("v_tile0");
+constexpr uint32_t z_tile0 = get_named_compile_time_arg_val("z_tile0");
+constexpr uint32_t a_tile = get_named_compile_time_arg_val("a_tile");
+constexpr uint32_t b_tile = get_named_compile_time_arg_val("b_tile");
 constexpr uint32_t bf16_tile_bytes = 2048, fp32_tile_bytes = 4096, face_elements = 256;
 
 constexpr uint32_t face_element(uint32_t row, uint32_t col) {
@@ -189,7 +197,7 @@ void kernel_main() {
     for (uint32_t item = 0; item < items; ++item) {
         const uint32_t lane = get_arg_val<uint32_t>(arg++);
         const uint32_t head = get_arg_val<uint32_t>(arg++);
-        const uint32_t qk_head = head / 3;
+        const uint32_t qk_head = head / qk_repeat;
 
         uint32_t qkv_pages[qkv_tiles];
         for (uint32_t c = 0; c < head_tiles; ++c) {
@@ -231,7 +239,9 @@ void kernel_main() {
             z_pages[c] = z_tile0 + head * head_tiles + c;
         }
         read_pages(cb_z, projected, z_pages, head_tiles, bf16_tile_bytes);
-        const uint32_t ab_pages[2] = {a_tile, b_tile};
+        // a and b take whole tiles each (two at TP1's 48 heads): head h is column h % 32 of tile h / 32
+        const uint32_t gate_tile = head / tile_columns, gate_column = head % tile_columns;
+        const uint32_t ab_pages[2] = {a_tile + gate_tile, b_tile + gate_tile};
         read_pages(cb_ab, projected, ab_pages, 2, bf16_tile_bytes);
         const uint32_t dtna_pages[2] = {head, value_heads + head};
         read_pages(cb_dtna, dtna, dtna_pages, 2, fp32_tile_bytes);
@@ -242,11 +252,11 @@ void kernel_main() {
         read_pages(cb_state, state, state_pages, head_state_tiles, fp32_tile_bytes);
         noc.async_read_barrier();
         {
-            // element (lane, head) of the a and b tiles -> element (0, 0): the compute broadcasts [0, 0]
+            // element (lane, head % 32) of the a and b tiles -> element (0, 0): the compute broadcasts [0, 0]
             const uint32_t ab_l1 = CircularBuffer(cb_ab).get_write_ptr();
             CoreLocalMem<volatile uint16_t> a_elements(ab_l1);
             CoreLocalMem<volatile uint16_t> b_elements(ab_l1 + bf16_tile_bytes);
-            const uint32_t lane_element = face_element(lane, head);
+            const uint32_t lane_element = face_element(lane, gate_column);
             a_elements[0] = a_elements[lane_element];
             b_elements[0] = b_elements[lane_element];
         }

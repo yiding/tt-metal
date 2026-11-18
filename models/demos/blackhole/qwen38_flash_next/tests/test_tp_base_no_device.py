@@ -107,10 +107,14 @@ def test_tp_collectives_are_the_identity_at_tp1_and_the_collective_elsewhere() -
 def test_fused_kernels_serve_only_where_admitted() -> None:
     assert fused.enabled_names({}, tp=4) == fused.default_names()
     for tp in (1, 2):
-        assert fused.enabled_names({}, tp=tp) == frozenset()
-        with pytest.raises(ValueError, match=f"not admitted at TP{tp}"):
-            fused.enabled_names({"QWEN38_FUSED": "gr_read"}, tp=tp)
-    assert fused.enabled("gr_read") == (TP_SIZE == 4)
+        # exactly the defaults TP_ADMITTED names at this width (each task's labelled block); a refused one raises
+        admitted = frozenset(name for name in fused.default_names() if tp in fused.registry.tp_admitted(name))
+        assert fused.enabled_names({}, tp=tp) == admitted
+        refused = sorted(name for name in fused.kernels() if tp not in fused.registry.tp_admitted(name))
+        for name in refused[:1]:
+            with pytest.raises(ValueError, match=f"not admitted at TP{tp}"):
+                fused.enabled_names({"QWEN38_FUSED": name}, tp=tp)
+    assert fused.enabled("gr_read") == (TP_SIZE in fused.registry.tp_admitted("gr_read"))
 
 
 def _fake_mesh(banks: int = 8):

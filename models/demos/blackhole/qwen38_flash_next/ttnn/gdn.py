@@ -8,9 +8,10 @@ Inputs and outputs are hidden-width shards on the 1 x TP mesh (``contracts.TP_SI
 TP2, 16/48 at TP1), and the convolution and FP32 recurrent state are genuinely head sharded in preallocated buffers.
 The Qwen3.8 output gate is ``sigmoid(z)`` (Qwen3.6 uses ``silu(z)``); the row-parallel output is reduce-scattered back
 to H/TP. At TP1 the two collectives are local moves (``_local_gather`` / ``_local_scatter``) and no fabric runs.
-The fused decode step (``gdn_step``) is compiled for each width's head geometry and serves where the registry admits
-it (``fused.registry.TP_ADMITTED``); the rows programs (``gdn_rows_wrap`` / ``gdn_rows_scan``) are TP4 programs whose
-admission refuses every other geometry, so TP1 / TP2 rows run the composed chains.
+The fused programs (the decode step ``gdn_step``, the 32-row wrap ``gdn_rows_wrap``, the verify-rows fold
+``gdn_rows_scan``) are compiled for each width's head geometry (``fused.gdn_geometry``) and serve where the registry
+admits them (``fused.registry.TP_ADMITTED``); the 128-row chunk and the slabs run the composed chains at every width,
+and the fused lanes forms only at TP4 (lanes are refused at TP1 / TP2).
 """
 
 from __future__ import annotations
@@ -2564,9 +2565,10 @@ class Qwen38TTNNGDN:
             body=body,
         )
         # Whether this state runs the verify-rows wrap is decided here, before the warm pass: attach allocates only for
-        # a qualifying state (its TP4 head geometry included), and the forward body, the recurrence and the commit all
-        # select the fused form by the same admission (fused.*.admits / admitted_buffers), so the warm rounds, the
-        # capture and the commit cannot disagree. The fold first; the wrap only where the fold did not attach.
+        # a qualifying state (on a head geometry its programs are compiled for), and the forward body, the recurrence
+        # and the commit all select the fused form by the same admission (fused.*.admits / admitted_buffers), so the
+        # warm rounds, the capture and the commit cannot disagree. The fold first; the wrap only where the fold did not
+        # attach.
         if fused.gdn_rows_scan.attach(self, rows_state) is None:
             fused.gdn_rows_wrap.attach(self, rows_state)
         return rows_state

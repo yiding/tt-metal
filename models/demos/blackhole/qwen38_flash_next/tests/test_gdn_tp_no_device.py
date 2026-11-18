@@ -236,11 +236,12 @@ def test_the_step_geometry_is_this_widths_and_tp4_keeps_its_literals() -> None:
         assert {key: named[key] for key in args} == args, width
         assert named["projection_tiles"] * 32 == gdn_geometry.for_tp(width).projection_width
     # every GDN program serves at every width (TP_ADMITTED's U2 block)
+    served = fused.enabled_names({}, tp=TP)
     for name in ("gdn_step", "gdn_rows_wrap", "gdn_rows_scan"):
         assert fused.registry.tp_admitted(name) == frozenset({1, 2, 4}), name
-        assert fused.enabled(name, {}), name
-    assert fused.enabled("gdn_step", {}) and gdn_step.geometry_admitted()
-    assert not fused.enabled("gdn_step", {"QWEN38_FUSED_OFF": "gdn_step"})
+        assert name in served, name
+    assert gdn_step.geometry_admitted()
+    assert "gdn_step" not in fused.enabled_names({"QWEN38_FUSED_OFF": "gdn_step"}, tp=TP)
 
 
 def test_the_step_kernels_read_the_geometry_as_named_args() -> None:

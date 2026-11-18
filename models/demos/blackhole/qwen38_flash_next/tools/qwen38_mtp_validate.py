@@ -148,6 +148,16 @@ def run(args: argparse.Namespace) -> None:
         }
         report["residency"] = chain.expert_residency
         report["mtp_admission"] = chain.mtp.admission
+        # which GDN rows form the verify takes: the fold (gdn_rows_scan's prefix states attached), the wrap or the chain
+        from models.demos.blackhole.qwen38_flash_next.ttnn.fused import gdn_rows_scan
+
+        gdn_rows = [layer.attention for layer in chain.mtp.verify.layers if hasattr(layer.attention, "scan_buffers")]
+        report["verify_gdn_rows"] = {
+            "layers": len(gdn_rows),
+            "fold": sum(gdn_rows_scan.buffers_of(rows) is not None for rows in gdn_rows),
+            "wrap": sum(getattr(rows, "wrap_buffers", None) is not None for rows in gdn_rows),
+        }
+        _log("verify_gdn_rows", **report["verify_gdn_rows"])
         _log("chain_open", **report["startup"], resident=len(chain.expert_residency["resident"]))
         save()
         session = Qwen38ChatSession(chain, template, prefill_mode="chunked")

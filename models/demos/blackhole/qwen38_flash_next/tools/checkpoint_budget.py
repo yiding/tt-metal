@@ -33,13 +33,28 @@ TARGET_INDEX_QUERY_HEADS = 4
 TARGET_INDEX_KV_HEADS = 1
 TARGET_INDEX_HEAD_DIM = 128
 
-# Exact output of moe_compute_utils' ring-aware packer for one device and one
-# Qwen4Exp layer (128 resident experts).  Raw BF4 tile accounting is not a
-# valid device admission bound for this kernel layout.
+# Exact output of moe_compute_utils' ring-aware packer (layout v2, ``ttnn/bf4_pack.group_shard_bytes``) for one
+# 128-expert group of one Qwen4Exp layer: one device's share at TP4/EP4.  Raw BF4 tile accounting is not a valid
+# device admission bound for this kernel layout.
 PACKED_ROUTED_BYTES_PER_LAYER = {
-    7: {"routed_gate_up": 346_816_512, "routed_down": 130_056_192},
-    8: {"routed_gate_up": 396_361_728, "routed_down": 148_635_648},
+    7: {"routed_gate_up": 260_112_384, "routed_down": 130_056_192},
+    8: {"routed_gate_up": 235_929_600, "routed_down": 117_964_800},
 }
+EXPERT_GROUPS = 4
+MOE_LAYERS = 49  # 48 backbone + the MTP layer
+
+
+def routed_bf4_bytes_per_device(*, ring_size: int, tp_size: int, moe_layers: int = MOE_LAYERS) -> int:
+    """Packed routed BF4 bytes per device for ``moe_layers`` resident MoE layers at TP ``tp_size``: each device holds
+    ``4 / TP`` of a layer's four 128-expert groups (8 banks: 353.9 MB per group pair, 0.708 GB per layer at TP2,
+    1.416 GB at TP1)."""
+
+    if tp_size not in (1, 2, 4):
+        raise ValueError(f"tp_size must be 1, 2 or 4, got {tp_size}")
+    if ring_size not in PACKED_ROUTED_BYTES_PER_LAYER:
+        raise ValueError(f"Blackhole ring_size must be 7 or 8, got {ring_size}")
+    group = sum(PACKED_ROUTED_BYTES_PER_LAYER[ring_size].values())
+    return group * (EXPERT_GROUPS // tp_size) * moe_layers
 
 
 @dataclass(frozen=True)

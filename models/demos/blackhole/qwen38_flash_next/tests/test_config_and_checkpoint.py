@@ -202,8 +202,8 @@ def test_plan_a_models_tp4_grouped_kv_and_replicated_vectors():
 
     result = plan_a_per_device_weight_bytes(records, mesh_size=4, ring_size=8)
 
-    assert result["routed_expert_bf4_ep"] == 148_635_648
-    assert result["routed_expert_bf4_stream_slot"] == 148_635_648
+    assert result["routed_expert_bf4_ep"] == 117_964_800
+    assert result["routed_expert_bf4_stream_slot"] == 117_964_800
     assert result["qsa_kv_grouped_bf16"] == 1_310_720
     # Four query index heads are sharded; the single index key head is replicated.
     assert result["qsa_indexer_split_bf16"] == 1_310_720
@@ -246,8 +246,9 @@ def test_ring_aware_packed_expert_budget():
     ]
     ring7 = plan_a_per_device_weight_bytes(records, ring_size=7)
     ring8 = plan_a_per_device_weight_bytes(records, ring_size=8)
-    assert ring7["routed_expert_bf4_ep"] == 476_872_704
-    assert ring8["routed_expert_bf4_ep"] == 544_997_376
+    # layout v2 (bf4_pack.group_shard_bytes): one 128-expert group per device
+    assert ring7["routed_expert_bf4_ep"] == 390_168_576
+    assert ring8["routed_expert_bf4_ep"] == 353_894_400
     assert ring7["device_weight_total_streamed"] == ring7["device_weight_total"]
 
 

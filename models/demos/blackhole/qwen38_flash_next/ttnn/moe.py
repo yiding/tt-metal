@@ -515,6 +515,11 @@ class Qwen38TTNNMoE:
     group_mappings = None
     # The live ring's memory configs of one group slot; None skips the routed slots' memory-config check.
     expert_memory_configs = None
+    # The host-routed form's persistent buffers (``prepare_host_routed``): the readback's zero padding, the routed
+    # sum's device slot (this device's hidden shard, the host writes it each call) and the write's mesh mapper.
+    host_routed_pad = None
+    host_routed_input = None
+    _host_routed_mapper = None
     # The prefill slab's dense linears (ttnn/prefill_dense) for the shared expert; the router and every decode linear
     # never read it.
     prefill_dense: Qwen38TTNNPrefillDense | None = None
@@ -781,6 +786,16 @@ class Qwen38TTNNMoE:
                 failures.append(("block_instance", error))
             else:
                 self.block_instance = None
+        for name in ("host_routed_pad", "host_routed_input"):
+            tensor = getattr(self, name, None)
+            if tensor is None:
+                continue
+            try:
+                ttnn.deallocate(tensor)
+            except BaseException as error:
+                failures.append((name, error))
+            else:
+                setattr(self, name, None)
         while self.group_mappings:
             try:
                 ttnn.deallocate(self.group_mappings[-1])
@@ -1875,6 +1890,34 @@ class Qwen38TTNNMoE:
         )
         return gated_partial
 
+    def prepare_host_routed(self) -> None:
+        """Allocate the host-routed form's persistent buffers (idempotent; forward calls it on first use). Call it
+        before a trace capture that contains the device side of a host-routed layer: the routed sum's device slot then
+        has a fixed address the host rewrites between replays."""
+
+        if self.host_routed_input is not None:
+            return
+        self._host_routed_mapper = ttnn.ShardTensor2dMesh(self.mesh_device, mesh_shape=MESH_SHAPE, dims=(None, 3))
+        self.host_routed_pad = ttnn.from_torch(
+            torch.zeros((1, 1, self.rows, ttnn.TILE_SIZE - 2 * TOP_K), dtype=torch.int32),
+            device=self.mesh_device,
+            dtype=ttnn.uint16,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=replicate_tensor_2d_mesh_mapper(self.mesh_device),
+        )
+        self.host_routed_input = ttnn.from_torch(
+            torch.zeros((1, 1, self.rows, HIDDEN_SIZE), dtype=torch.bfloat16),
+            device=self.mesh_device,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=self._host_routed_mapper,
+        )
+        self.mesh_contract.validate_tensor(
+            self.host_routed_input, placement=TensorPlacement.HIDDEN_SHARDED, shard_dim=3
+        )
+
     def _host_routed_readback(self, full_hidden, routing: Qwen38TTNNRouting):
         """One device tensor holding what the host needs, read in one transfer: ``[1, 1, rows, 2560 + 32]`` UINT16
         ROW_MAJOR = the gathered hidden's bf16 bits, the 10 scores' bf16 bits, the 10 indices, zero padding. The bits
@@ -1888,15 +1931,9 @@ class Qwen38TTNNMoE:
         scores = ttnn.to_memory_config(ttnn.reshape(routing.scores, (1, 1, rows, TOP_K)), dram)
         score_bits = ttnn.bitcast(scores, ttnn.uint16)
         indices = ttnn.to_memory_config(ttnn.reshape(routing.indices, (1, 1, rows, TOP_K)), dram)
-        pad = ttnn.zeros(
-            (1, 1, rows, ttnn.TILE_SIZE - 2 * TOP_K),
-            dtype=ttnn.uint16,
-            layout=ttnn.ROW_MAJOR_LAYOUT,
-            device=self.mesh_device,
-            memory_config=dram,
-        )
-        packed = ttnn.concat([hidden_bits, score_bits, indices, pad], dim=3, memory_config=dram)
-        for tensor in (hidden_rm, hidden_bits, scores, score_bits, indices, pad):
+        self.prepare_host_routed()
+        packed = ttnn.concat([hidden_bits, score_bits, indices, self.host_routed_pad], dim=3, memory_config=dram)
+        for tensor in (hidden_rm, hidden_bits, scores, score_bits, indices):
             if not any(same_buffer(tensor, keep) for keep in (packed, full_hidden, routing.scores, routing.indices)):
                 ttnn.deallocate(tensor)
         expected = (1, 1, rows, HIDDEN_SIZE + ttnn.TILE_SIZE)
@@ -1915,24 +1952,23 @@ class Qwen38TTNNMoE:
         indices = bits[:, HIDDEN_SIZE + TOP_K : HIDDEN_SIZE + 2 * TOP_K].to(torch.int64) & 0xFFFF
         routed = torch.as_tensor(experts.routed(experts.layer, hidden, indices, scores))
         if tuple(routed.shape) != (self.rows, HIDDEN_SIZE):
-            raise RuntimeError(f"host routed experts returned {tuple(routed.shape)}, expected {(self.rows, HIDDEN_SIZE)}")
+            raise RuntimeError(
+                f"host routed experts returned {tuple(routed.shape)}, expected {(self.rows, HIDDEN_SIZE)}"
+            )
         return routed
 
     def _add_host_routed(self, output, routed: torch.Tensor, full_hidden):
         """``output`` (this device's hidden shard of the reduced sum) plus the same shard of the host's routed sum."""
 
-        routed_device = ttnn.from_torch(
+        self.prepare_host_routed()
+        host = ttnn.from_torch(
             routed.to(torch.bfloat16).reshape(1, 1, self.rows, HIDDEN_SIZE),
-            device=self.mesh_device,
             dtype=ttnn.bfloat16,
             layout=ttnn.TILE_LAYOUT,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            mesh_mapper=ttnn.ShardTensor2dMesh(self.mesh_device, mesh_shape=MESH_SHAPE, dims=(None, 3)),
+            mesh_mapper=self._host_routed_mapper,
         )
-        try:
-            summed = ttnn.add(output, routed_device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-        finally:
-            ttnn.deallocate(routed_device)
+        ttnn.copy_host_to_device_tensor(host, self.host_routed_input)
+        summed = ttnn.add(output, self.host_routed_input, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         self.mesh_contract.mark_collective_shard(
             summed,
             replicated_reference=full_hidden,

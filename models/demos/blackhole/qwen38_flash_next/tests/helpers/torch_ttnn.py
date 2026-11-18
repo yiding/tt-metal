@@ -647,7 +647,7 @@ def _all_reduce(acc):
 
 
 def _reduce_scatter(acc):
-    def op(t, *, dim, cluster_axis, memory_config=None, topology=None):
+    def op(t, *, dim, cluster_axis, memory_config=None, topology=None, use_l1_small_for_semaphores=False):
         total = _device_sum(t, acc)
         return FakeTensor([piece.clone() for piece in torch.chunk(total, TP, dim=dim)], t.dtype, t.layout, dim)
 

@@ -78,6 +78,11 @@ STAGING_AXIS = 0  # the admitted mesh is 1 x TP_SIZE, so this axis has extent on
 # One device has no peer: at TP1 the hidden gather, the block-score all-reduce and the output reduce-scatter are skipped
 # (each is the identity on a single device).
 TP_COLLECTIVES = TP_SIZE > 1
+# At TP2 the output reduce-scatter allocates its internal global semaphores in L1_SMALL: in L1 they can land on a freed
+# temporary an earlier op of the chain still uses, so the neighbour's start-barrier increment arrives early (T2 found it
+# on the GDN chain at TP2: PCC 0.53 -> 0.99996; it also reproduces the QSA chain's divergence on the 2-chip simulator).
+# TP4 keeps its validated programs.
+REDUCE_SCATTER_KWARGS = {"use_l1_small_for_semaphores": True} if TP_SIZE == 2 else {}
 
 HIDDEN_SIZE = 2560
 LOCAL_HIDDEN_SIZE = HIDDEN_SIZE // TP_SIZE
@@ -358,13 +363,47 @@ def _gather_hidden(hidden_sharded, memory_config):
 
 
 def _sum_over_tp(partial, topology):
-    """The TP sum (all_reduce, DRAM) of per-device partial rows already marked local partial; consumes ``partial``.
-    At TP1 the one partial is the sum."""
+    """The TP sum of per-device partial rows already marked local partial; consumes ``partial``. TP4: ``all_reduce``
+    (DRAM). TP2: :func:`_sum_pair_by_gather`. TP1: the one partial is the sum."""
 
     if not TP_COLLECTIVES:
         return partial
+    if TP_SIZE == 2:
+        return _sum_pair_by_gather(partial)
     total = ttnn.all_reduce(partial, cluster_axis=TP_AXIS, memory_config=ttnn.DRAM_MEMORY_CONFIG, topology=topology)
     _deallocate(partial)
+    return total
+
+
+def _sum_pair_by_gather(partial):
+    """The two devices' partial rows ``[1, 1, R, W]`` (BF16 ROW_MAJOR) summed as an all-gather and one local add,
+    identically on both devices (device 0's rows + device 1's, one BF16 rounding).
+
+    ``ttnn.all_reduce`` allocates its internal global semaphores at enqueue with no L1_SMALL option, the hazard of the
+    reduce-scatter's (REDUCE_SCATTER_KWARGS); the all-gather has none. The rows travel as SCORE_GATHER_PAGE-column pages
+    (the fused score merge's form: an all-gather page must stay under 64 KB)."""
+
+    rows, width = _shape(partial)[2], _shape(partial)[3]
+    page = SCORE_GATHER_PAGE if width % SCORE_GATHER_PAGE == 0 else width
+    pages = rows * (width // page)
+    if 2 * page >= 1 << 16:
+        raise ValueError(f"QSA score rows of {width} columns have no all-gather page under 64 KB")
+    dram = ttnn.DRAM_MEMORY_CONFIG
+    paged = ttnn.reshape(partial, (1, 1, pages, page))
+    gathered = ttnn.all_gather(paged, dim=2, cluster_axis=TP_AXIS, memory_config=dram)
+    if not same_buffer(paged, partial):
+        _deallocate(paged)
+    _deallocate(partial)
+    halves = [
+        ttnn.slice(gathered, (0, 0, device * pages, 0), (1, 1, (device + 1) * pages, page), memory_config=dram)
+        for device in range(TP_SIZE)
+    ]
+    _deallocate(gathered)
+    total_paged = ttnn.add(halves[0], halves[1], memory_config=dram, fast_and_approximate_mode=False)
+    _deallocate(*halves)
+    total = ttnn.reshape(total_paged, (1, 1, rows, width))
+    if not same_buffer(total, total_paged):
+        _deallocate(total_paged)
     return total
 
 
@@ -4001,6 +4040,7 @@ class Qwen38TTNNQSA:
             cluster_axis=TP_AXIS,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
             topology=self.collective_topology,
+            **REDUCE_SCATTER_KWARGS,
         )
         _deallocate(local_partial_fp32)
         self.mesh_contract.mark_collective_shard(

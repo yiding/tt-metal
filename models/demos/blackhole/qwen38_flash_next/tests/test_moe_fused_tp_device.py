@@ -41,7 +41,10 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.fused import registry
 from models.demos.blackhole.qwen38_flash_next.ttnn.moe import Qwen38HostRoutedExperts
 
 MOE_KERNELS = ("router_tail", "shared_expert", "moe_post", "moe_dense")
+# Cumulative, so each case's traced time against the previous one is that kernel's own gain (router alone: the
+# baseline the shared expert's admission is measured against).
 CASES = {
+    "router": ("router_tail",),
     "shared": ("router_tail", "shared_expert"),
     "post": ("router_tail", "shared_expert", "moe_post"),
     "dense": ("router_tail", "shared_expert", "moe_post", "moe_dense"),

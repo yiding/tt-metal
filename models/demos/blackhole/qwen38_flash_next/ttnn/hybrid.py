@@ -72,7 +72,9 @@ DEFAULT_WORKSPACE_BYTES_PER_DEVICE = 2 << 30
 SLAB_WORKSPACE_BYTES_PER_DEVICE = 4 << 30
 # The streamed prefill's double buffer: two slots of one layer's groups per device (allocated by the streamer).
 STREAMING_SLOTS = 2
-CPU_MAX_ROWS = 32  # Qwen38CpuMoE.routed rows per call
+# Qwen38CpuMoE.routed rows per call (cpu.moe.MAX_ROWS): the 128-row prefill chunk is one kernel call, so each distinct
+# expert's bytes are read once per chunk instead of once per 32-row block (U12).
+CPU_MAX_ROWS = 128
 # The segmented decode traces' DRAM per device (4 GDN residues x the whole step with the overlap's two cuts per
 # offloaded layer; traces + readbacks), measured on the chain open with the fused GDN family (q38fn/main 26a7784e):
 # TP2 (17 offloaded layers) 166 MB = 158 MiB, TP1 (37) 207 MB = 198 MiB (before it: 220 / 263 MB). Rounded up; every
@@ -356,7 +358,7 @@ class Qwen38HybridCPUCounters:
 
 class Qwen38HybridRoutedCPU:
     """The host-routed callable (``routed(layer, hidden, indices, scores) -> [R, 2560] fp32``): ``Qwen38CpuMoE`` in
-    blocks of at most 32 rows (the 128-row chunk calls it with 128), timed."""
+    blocks of at most ``CPU_MAX_ROWS`` = 128 rows (the 128-row chunk is one call), timed."""
 
     def __init__(self, cpu) -> None:
         self.cpu = cpu

@@ -22,7 +22,7 @@
 //            k order, so the result is bitwise independent of thread count and scheduling).
 // The call completes when every output column group is reduced. No worker has to check in: a worker that is asleep or
 // preempted when the call starts simply finds less (or no) work, so the call never waits for a thread that holds no
-// unit. No allocation in the hot path; all scratch is sized for R <= 32 rows at construction.
+// unit. No allocation in the hot path; all scratch is sized for R <= MAX_ROWS (128) rows at construction.
 
 #include <immintrin.h>
 #include <linux/futex.h>
@@ -49,6 +49,7 @@
 #include <new>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 namespace {
@@ -59,7 +60,7 @@ constexpr int TOPK = 10;
 constexpr int NUM_EXPERTS = 512;
 constexpr int GROUP_EXPERTS = 128;
 constexpr int NUM_GROUPS = NUM_EXPERTS / GROUP_EXPERTS;
-constexpr int MAX_ROWS = 32;
+constexpr int MAX_ROWS = 128;
 constexpr int MAX_PAIRS = MAX_ROWS * TOPK;  // (expert, row) pairs per call
 constexpr int RING = 8;
 constexpr int TILE_BYTES = 576;
@@ -73,7 +74,7 @@ constexpr uint64_t W01_EXPERT_RUN = uint64_t(W01_BLOCKS_PER_BANK) * BLOCK_BYTES;
 constexpr uint64_t W2_EXPERT_RUN = uint64_t(W2_BLOCKS_PER_BANK) * BLOCK_BYTES;    // 115200
 constexpr uint64_t W01_GROUP_BYTES = uint64_t(RING) * GROUP_EXPERTS * W01_EXPERT_RUN;  // 235,929,600
 constexpr uint64_t W2_GROUP_BYTES = uint64_t(RING) * GROUP_EXPERTS * W2_EXPERT_RUN;    // 117,964,800
-constexpr int MAX_ROW_CHUNK = 3;  // rows per register-blocked pass (8 * 3 = 24 accumulators)
+constexpr int MAX_ROW_BLOCK = 12;  // most rows per register-blocked pass (1 tile x 2 halves x 12 = 24 accumulators)
 
 // Ring-8 W0/W1 column split: ring core c owns gate/up columns nt in [S[c], S[c] + N[c]).
 constexpr int W01_N[RING] = {3, 2, 3, 2, 3, 2, 3, 2};
@@ -260,21 +261,24 @@ inline __m512 load16(const uint16_t* p) {
     return _mm512_castsi512_ps(_mm512_slli_epi32(v, 16));
 }
 
-// One packed tile row (4 tiles) into acc[tile][half][row].
-template <int NR, typename XT>
-inline void tile_row(const uint8_t* rowp, const XT* const* x, int ka, int kb, __m512 (&acc)[4][2][NR],
-                     __m512i ctrl, __m512 lut) {
-    alignas(64) float a[NR][4][64];
+// Tiles [j0, j0 + JT) of one packed tile row into acc[tile - j0][half][row], NR rows.
+// Every accumulator acc[j][h][r] receives its FMAs in the same order (face row pairs fp, then i) whatever JT and NR
+// are, so the result of a row is bitwise independent of how rows and tiles are blocked.
+template <int JT, int NR, typename XT>
+inline void tile_part(const uint8_t* rowp, const XT* const* x, int ka, int kb, int j0, __m512 (&acc)[JT][2][NR],
+                      __m512i ctrl, __m512 lut) {
+    alignas(64) float a[NR][JT][64];
 #pragma GCC unroll 4
-    for (int j = 0; j < 4; ++j) {
+    for (int jj = 0; jj < JT; ++jj) {
+        const int j = j0 + jj;
         const uint8_t* t = rowp + j * TILE_BYTES;
         const int k0 = (j < 2 ? ka : kb) * 32;
 #pragma GCC unroll 4
         for (int f = 0; f < 4; ++f) {
             const __m512 sc = face_scales(t + 16 * f);
-#pragma GCC unroll 3
+#pragma GCC unroll 16
             for (int r = 0; r < NR; ++r)
-                _mm512_store_ps(&a[r][j][16 * f], _mm512_mul_ps(sc, load16(x[r] + k0 + (f >> 1) * 16)));
+                _mm512_store_ps(&a[r][jj][16 * f], _mm512_mul_ps(sc, load16(x[r] + k0 + (f >> 1) * 16)));
         }
     }
 #pragma GCC unroll 2
@@ -282,15 +286,70 @@ inline void tile_row(const uint8_t* rowp, const XT* const* x, int ka, int kb, __
 #pragma GCC unroll 4
         for (int i = 0; i < 16; ++i) {
 #pragma GCC unroll 4
-            for (int j = 0; j < 4; ++j) {
+            for (int jj = 0; jj < JT; ++jj) {
 #pragma GCC unroll 2
                 for (int h = 0; h < 2; ++h) {
                     const int fr = 16 * (2 * fp + h) + i;
-                    const __m512 w = decode_face_row(rowp + j * TILE_BYTES + 64 + 8 * fr, ctrl, lut);
-#pragma GCC unroll 3
+                    const __m512 w = decode_face_row(rowp + (j0 + jj) * TILE_BYTES + 64 + 8 * fr, ctrl, lut);
+#pragma GCC unroll 16
                     for (int r = 0; r < NR; ++r)
-                        acc[j][h][r] = _mm512_fmadd_ps(w, _mm512_set1_ps(a[r][j][fr]), acc[j][h][r]);
+                        acc[jj][h][r] = _mm512_fmadd_ps(w, _mm512_set1_ps(a[r][jj][fr]), acc[jj][h][r]);
                 }
+            }
+        }
+    }
+}
+
+// Weight-scaled variant of tile_part for JT = 1 or 2 tiles that share their k tile (tiles 0,1 always share `ka`,
+// tiles 2,3 share `kb`; pattern 4 has ka == kb). The face-row scale 2^(E-129) is folded into the decoded weight
+// vector (one vmulps per 16 weights) instead of into the activations, so one register broadcast of x[r][k] feeds
+// 2 * JT FMAs: per 16 weights NR FMAs whose operands are all registers (an FMA with an embedded {1to16} memory
+// broadcast, as in tile_part, issues at most ~1.5 per cycle on Zen 5 instead of 2). The products are the same exact
+// reals (x * (m * 2^e) == (x * 2^e) * m) and every accumulator gets its FMAs in the same order as in tile_part, so the
+// results are bitwise identical.
+template <int JT, int NR, typename XT>
+inline void tile_part_ws(const uint8_t* rowp, const XT* const* x, int ka, int kb, int j0, __m512 (&acc)[JT][2][NR],
+                         __m512i ctrl, __m512 lut) {
+    const int k0 = (j0 < 2 ? ka : kb) * 32;
+    alignas(64) float sc[JT][64];
+#pragma GCC unroll 2
+    for (int jj = 0; jj < JT; ++jj)
+#pragma GCC unroll 4
+        for (int f = 0; f < 4; ++f) _mm512_store_ps(&sc[jj][16 * f], face_scales(rowp + (j0 + jj) * TILE_BYTES + 16 * f));
+    // activations of the 32 k values of this k tile as floats
+    alignas(64) float xs[std::is_same_v<XT, float> ? 1 : NR][32];
+    const float* xr[NR];
+    if constexpr (std::is_same_v<XT, float>) {
+        for (int r = 0; r < NR; ++r) xr[r] = x[r] + k0;
+    } else {
+#pragma GCC unroll 16
+        for (int r = 0; r < NR; ++r) {
+            _mm512_store_ps(&xs[r][0], load16(x[r] + k0));
+            _mm512_store_ps(&xs[r][16], load16(x[r] + k0 + 16));
+            xr[r] = xs[r];
+        }
+    }
+#pragma GCC unroll 2
+    for (int fp = 0; fp < 2; ++fp) {
+#pragma GCC unroll 2
+        for (int i = 0; i < 16; ++i) {
+            __m512 w[JT][2];
+#pragma GCC unroll 2
+            for (int jj = 0; jj < JT; ++jj)
+#pragma GCC unroll 2
+                for (int h = 0; h < 2; ++h) {
+                    const int fr = 16 * (2 * fp + h) + i;
+                    w[jj][h] = _mm512_mul_ps(decode_face_row(rowp + (j0 + jj) * TILE_BYTES + 64 + 8 * fr, ctrl, lut),
+                                             _mm512_set1_ps(sc[jj][fr]));
+                }
+            const int k = 16 * fp + i;
+#pragma GCC unroll 16
+            for (int r = 0; r < NR; ++r) {
+                const __m512 xb = _mm512_set1_ps(xr[r][k]);
+#pragma GCC unroll 2
+                for (int jj = 0; jj < JT; ++jj)
+#pragma GCC unroll 2
+                    for (int h = 0; h < 2; ++h) acc[jj][h][r] = _mm512_fmadd_ps(w[jj][h], xb, acc[jj][h][r]);
             }
         }
     }
@@ -301,38 +360,52 @@ inline void tile_row(const uint8_t* rowp, const XT* const* x, int ka, int kb, __
 std::atomic<int> g_prefetch_rows{2};
 // Unit order: 0 = largest first, 1 = expert-major. Tunable via q38_set_order.
 std::atomic<int> g_order_mode{0};
+// Most rows per register-blocked pass of a section (see run_section_rows). Tunable via q38_set_row_block; 3 is the
+// original decode-only blocking (all 4 tiles of a tile row at once).
+std::atomic<int> g_row_block{MAX_ROW_BLOCK};
 
 inline void prefetch_tile_row(const Section& s, const uint8_t* base, int t) {
     const uint8_t* p = base + s.block_off[t / BLOCK_TILE_ROWS] + (t % BLOCK_TILE_ROWS) * TILE_ROW_BYTES;
     for (int i = 0; i < TILE_ROW_BYTES; i += 64) _mm_prefetch(reinterpret_cast<const char*>(p + i), _MM_HINT_T0);
 }
 
-// Run one section for NR rows. base = the expert's base pointer in its shard; x[r] = activation row r (K elements of
-// XT); out[r] = output row r (floats; written at the section's output columns).
-template <int NR, typename XT>
+// Run one section for NR rows, JT tiles of each packed tile row per pass over a block (4 / JT passes; the passes
+// after the first read the block from L1/L2). base = the expert's base pointer in its shard; x[r] = activation row r
+// (K elements of XT); out[r] = output row r (floats; written at the section's output columns).
+// JT = 4 keeps 8 * NR accumulators (NR <= 3): one decode of a face row feeds NR FMAs. Fewer tiles per pass leave
+// room for more rows (JT = 1: 2 * NR accumulators, NR <= 12), so the decode (3 instructions per 16 weights) is shared
+// by more FMAs when an expert has many rows (prefill chunks).
+template <int JT, int NR, typename XT, bool WS = false>
 void run_section(const Section& s, const uint8_t* base, const XT* const* x, float* const* out) {
     const __m512i ctrl = nibble_ctrl();
     const __m512 lut = _mm512_load_ps(kCodeLut);
     // Two-level summation: each block (10 tile rows = 320 k values) accumulates from zero in registers and is then
     // added to the section total, which keeps the fp32 error of the K = 2560 sums near a blocked GEMV's.
-    __m512 total[4][2][NR];
+    alignas(64) __m512 total[4][2][NR];
     const int pf = g_prefetch_rows.load(std::memory_order_relaxed);
     for (int t = 0; t < pf && t < s.ntile_rows; ++t) prefetch_tile_row(s, base, t);
     for (int b = 0; b < s.nblocks; ++b) {
-        __m512 acc[4][2][NR];
-        for (int j = 0; j < 4; ++j)
-            for (int h = 0; h < 2; ++h)
-                for (int r = 0; r < NR; ++r) acc[j][h][r] = _mm512_setzero_ps();
         const uint8_t* bp = base + s.block_off[b];
         const TileRow* rows = s.rows + b * BLOCK_TILE_ROWS;
-        for (int r = 0; r < BLOCK_TILE_ROWS; ++r) {
-            if (pf > 0 && b * BLOCK_TILE_ROWS + r + pf < s.ntile_rows) prefetch_tile_row(s, base, b * BLOCK_TILE_ROWS + r + pf);
-            tile_row<NR, XT>(bp + r * TILE_ROW_BYTES, x, rows[r].ka, rows[r].kb, acc, ctrl, lut);
+        for (int j0 = 0; j0 < 4; j0 += JT) {
+            __m512 acc[JT][2][NR];
+            for (int j = 0; j < JT; ++j)
+                for (int h = 0; h < 2; ++h)
+                    for (int r = 0; r < NR; ++r) acc[j][h][r] = _mm512_setzero_ps();
+            for (int r = 0; r < BLOCK_TILE_ROWS; ++r) {
+                // the first pass streams the block in (whole tile rows); later passes hit the cache
+                if (j0 == 0 && pf > 0 && b * BLOCK_TILE_ROWS + r + pf < s.ntile_rows)
+                    prefetch_tile_row(s, base, b * BLOCK_TILE_ROWS + r + pf);
+                if constexpr (WS)
+                    tile_part_ws<JT, NR, XT>(bp + r * TILE_ROW_BYTES, x, rows[r].ka, rows[r].kb, j0, acc, ctrl, lut);
+                else
+                    tile_part<JT, NR, XT>(bp + r * TILE_ROW_BYTES, x, rows[r].ka, rows[r].kb, j0, acc, ctrl, lut);
+            }
+            for (int j = 0; j < JT; ++j)
+                for (int h = 0; h < 2; ++h)
+                    for (int r = 0; r < NR; ++r)
+                        total[j0 + j][h][r] = b == 0 ? acc[j][h][r] : _mm512_add_ps(total[j0 + j][h][r], acc[j][h][r]);
         }
-        for (int j = 0; j < 4; ++j)
-            for (int h = 0; h < 2; ++h)
-                for (int r = 0; r < NR; ++r)
-                    total[j][h][r] = b == 0 ? acc[j][h][r] : _mm512_add_ps(total[j][h][r], acc[j][h][r]);
     }
     if (s.pattern == 4) {
         for (int r = 0; r < NR; ++r)
@@ -348,18 +421,33 @@ void run_section(const Section& s, const uint8_t* base, const XT* const* x, floa
 }
 
 template <typename XT>
+void run_rows(const Section& s, const uint8_t* base, const XT* const* x, float* const* out, int n) {
+    switch (n) {
+        case 1: run_section<4, 1, XT>(s, base, x, out); break;
+        case 2: run_section<4, 2, XT>(s, base, x, out); break;
+        case 3: run_section<4, 3, XT>(s, base, x, out); break;
+        case 4: run_section<2, 4, XT>(s, base, x, out); break;
+        case 5: run_section<2, 5, XT>(s, base, x, out); break;
+        case 6: run_section<2, 6, XT>(s, base, x, out); break;
+        case 7: run_section<1, 7, XT>(s, base, x, out); break;
+        case 8: run_section<1, 8, XT>(s, base, x, out); break;
+        case 9: run_section<1, 9, XT>(s, base, x, out); break;
+        case 10: run_section<1, 10, XT>(s, base, x, out); break;
+        case 11: run_section<1, 11, XT>(s, base, x, out); break;
+        default: run_section<1, 12, XT>(s, base, x, out); break;
+    }
+}
+
+template <typename XT>
 void run_section_rows(const Section& s, const uint8_t* base, const XT* const* x, float* const* out, int nr) {
+    const int block = std::clamp(g_row_block.load(std::memory_order_relaxed), 1, MAX_ROW_BLOCK);
     int done = 0;
     while (done < nr) {
         const int left = nr - done;
-        // split into chunks of at most 3 rows, as even as possible (4 -> 2+2, 5 -> 3+2, 7 -> 3+2+2)
-        const int chunks = (left + MAX_ROW_CHUNK - 1) / MAX_ROW_CHUNK;
+        // split into passes of at most `block` rows, as even as possible (block 3: 4 -> 2+2, 5 -> 3+2, 7 -> 3+2+2)
+        const int chunks = (left + block - 1) / block;
         const int n = (left + chunks - 1) / chunks;
-        switch (n) {
-            case 1: run_section<1, XT>(s, base, x + done, out + done); break;
-            case 2: run_section<2, XT>(s, base, x + done, out + done); break;
-            default: run_section<3, XT>(s, base, x + done, out + done); break;
-        }
+        run_rows<XT>(s, base, x + done, out + done, n);
         done += n;
     }
 }
@@ -595,6 +683,7 @@ struct Engine {
     int tmp_cnt[MAX_PAIRS];
     uint32_t units1[MAX_PAIRS * W01_SECTIONS];
     uint32_t units2[MAX_PAIRS * W2_SECTIONS];
+    uint32_t units_tmp[MAX_PAIRS * W2_SECTIONS];
     int n1 = 0, n2 = 0;
     WorkList list1, list2;
     alignas(64) std::atomic<int> remaining{0};  // output column groups not yet reduced into out
@@ -715,6 +804,36 @@ struct Engine {
         while (remaining.load(std::memory_order_acquire) != 0) spin_pause(spins);
     }
 
+    // Unit tiles (bytes / 576) and compute (in FMA-row units per face row: decode share + rows).
+    int unit_tiles(uint32_t unit, bool w01) const {
+        const Section& sc = w01 ? tables().w01[unit & 0xff] : tables().w2[unit & 0xff];
+        return sc.ntile_rows * ROW_TILES;
+    }
+
+    // Reorder a largest-first unit list so that compute-heavy units (many rows) and memory-heavy units (1-2 rows) run
+    // side by side: greedily take from the front (most rows) while the cumulative compute share is behind the
+    // cumulative byte share, else from the back. The list still starts with the largest units, and ends with
+    // medium-sized ones.
+    void balance(uint32_t* units, int n, bool w01) {
+        double ctot = 0, btot = 0;
+        for (int i = 0; i < n; ++i) {
+            const double t = unit_tiles(units[i], w01);
+            btot += t;
+            ctot += t * (2.0 + expert_nr[units[i] >> 8]);
+        }
+        int f = 0, b = n - 1, k = 0;
+        double c = 0, by = 0;
+        while (f <= b) {
+            const bool front = c * btot <= by * ctot;
+            const uint32_t u = front ? units[f++] : units[b--];
+            const double t = unit_tiles(u, w01);
+            by += t;
+            c += t * (2.0 + expert_nr[u >> 8]);
+            units_tmp[k++] = u;
+        }
+        std::memcpy(units, units_tmp, sizeof(uint32_t) * size_t(n));
+    }
+
     // Build the plan; returns 0 or a negative error code.
     int plan(const void* indices, int idx_dtype, const void* scores, int score_dtype) {
         // gather (row, k) -> expert
@@ -833,6 +952,10 @@ struct Engine {
                 }
             }
         }
+        if (g_order_mode.load(std::memory_order_relaxed) == 2) {
+            balance(units1, n1, true);
+            balance(units2, n2, false);
+        }
         for (int u = 0; u < U; ++u) cnt1[u].v.store(W01_SECTIONS + 1, std::memory_order_relaxed);
         for (int s = 0; s < W2_SECTIONS; ++s) cnt2[s].v.store(U, std::memory_order_relaxed);
         remaining.store(W2_SECTIONS, std::memory_order_relaxed);
@@ -849,7 +972,7 @@ struct Engine {
             return -1;
         }
         if (rows < 0 || rows > MAX_ROWS) {
-            error = "rows must be in [0, 32], got " + std::to_string(rows);
+            error = "rows must be in [0, " + std::to_string(MAX_ROWS) + "], got " + std::to_string(rows);
             return -2;
         }
         if (hdtype != DT_F32 && hdtype != DT_BF16) {
@@ -984,7 +1107,9 @@ int q38_routed(void* h, int slot, const void* hidden, int hidden_dtype, int rows
 }
 
 void q38_set_prefetch(int tile_rows) { g_prefetch_rows.store(std::max(0, tile_rows)); }
-void q38_set_order(int mode) { g_order_mode.store(mode == 1 ? 1 : 0); }
+void q38_set_order(int mode) { g_order_mode.store(mode == 1 || mode == 2 ? mode : 0); }
+void q38_set_row_block(int rows) { g_row_block.store(std::clamp(rows, 1, MAX_ROW_BLOCK)); }
+int q38_max_rows() { return MAX_ROWS; }
 
 uint64_t q38_group_bytes(int which) { return which == 0 ? W01_GROUP_BYTES : W2_GROUP_BYTES; }
 

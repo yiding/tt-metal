@@ -111,7 +111,7 @@ def synthetic():
     return _SyntheticLayer(seed=5)
 
 
-@pytest.mark.parametrize("rows", [1, 5, 32])
+@pytest.mark.parametrize("rows", [1, 5, 32, 128])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_synthetic_matches_oracle(synthetic, luts, rows, dtype):
     generator = torch.Generator().manual_seed(rows)
@@ -168,6 +168,72 @@ def test_deterministic_across_threads_and_inputs(synthetic):
     with Qwen38CpuMoE.from_pointers([synthetic.pointers()], threads=4) as cpu:
         single = cpu.routed(0, hidden[3:4], indices[3:4], scores[3:4])
     assert torch.equal(single[0], outs[0][3])
+
+
+def _skewed_routing(generator, rows, sigma=2.0):
+    """Prefill-like routing: per-call lognormal expert popularity, so a few experts get many of the rows (128 rows:
+    ~230 distinct experts, the most popular one in most rows) and many get one or two."""
+
+    weights = torch.exp(torch.randn(512, generator=generator) * sigma)
+    indices = torch.stack([torch.multinomial(weights, 10, replacement=False, generator=generator) for _ in range(rows)])
+    scores = torch.rand(rows, 10, generator=generator) + 0.05
+    return indices, scores / scores.sum(1, keepdim=True)
+
+
+def test_rows_are_bitwise_independent_of_blocking_order_and_splitting(synthetic):
+    """Multi-row calls (prefill chunks): every row's result is bitwise the same whatever the rows per register-blocked
+    pass (1..12), the unit order, the thread count, and whether R > 128 is split into several kernel calls; and equal
+    to that row computed alone (the decode path)."""
+
+    generator = torch.Generator().manual_seed(31)
+    rows = 300  # 128 + 128 + 44 rows: three kernel calls
+    indices, scores = _skewed_routing(generator, rows)
+    indices[7, 3] = indices[7, 8]  # a duplicated slot as well
+    synthetic.fill(indices)
+    hidden = torch.randn(rows, 2560, generator=generator).to(torch.bfloat16)
+    outs = []
+    with Qwen38CpuMoE.from_pointers([synthetic.pointers()], threads=12) as cpu:
+        try:
+            for row_block, order in ((12, 0), (3, 0), (5, 1), (8, 2), (1, 2), (12, 2)):
+                cpu.set_row_block(row_block)
+                cpu.set_order(order)
+                outs.append(cpu.routed(0, hidden, indices, scores))
+            cpu.set_row_block(12)
+            cpu.set_order(0)
+            pieces = torch.cat([cpu.routed(0, hidden[s : s + 37], indices[s : s + 37], scores[s : s + 37]) for s in range(0, rows, 37)])
+            singles = {r: cpu.routed(0, hidden[r : r + 1], indices[r : r + 1], scores[r : r + 1]) for r in (0, 7, 128, 299)}
+        finally:
+            cpu.set_row_block(12)
+            cpu.set_order(0)
+    with Qwen38CpuMoE.from_pointers([synthetic.pointers()], threads=3) as cpu:
+        outs.append(cpu.routed(0, hidden[:128], indices[:128], scores[:128]))
+    for other in outs[1:-1]:
+        assert torch.equal(outs[0], other)
+    assert torch.equal(outs[0][:128], outs[-1])
+    assert torch.equal(outs[0], pieces)
+    for r, single in singles.items():
+        assert torch.equal(outs[0][r], single[0]), r
+
+
+@pytest.mark.parametrize("rows", [128, 200])
+def test_synthetic_prefill_rows_match_oracle(synthetic, luts, rows):
+    """Skewed prefill-like routing (experts with 1 to ~100 rows in one call), fp32 hidden, vs the fp32 oracle."""
+
+    generator = torch.Generator().manual_seed(40 + rows)
+    indices, scores = _skewed_routing(generator, rows)
+    synthetic.fill(indices)
+    hidden = torch.randn(rows, 2560, generator=generator)
+    decoded = {}
+
+    def expert(e):
+        if e not in decoded:
+            g, l = divmod(e, 128)
+            decoded[e] = expert_from_group_shards(synthetic.w01[g], synthetic.w2[g], l, luts)
+        return decoded[e]
+
+    with Qwen38CpuMoE.from_pointers([synthetic.pointers()], threads=8) as cpu:
+        out = cpu.routed(0, hidden, indices, scores)
+    _check(out, hidden, indices, scores, expert, f"prefill R={rows}")
 
 
 @pytest.fixture(scope="module")
@@ -263,8 +329,6 @@ def test_api_contracts(synthetic):
             cpu.routed(1, hidden, indices, scores)
         with pytest.raises(ValueError, match="outside"):
             cpu.routed(0, hidden, torch.full((2, 10), 512), scores)
-        with pytest.raises(ValueError, match="exceeds"):
-            cpu.routed(0, torch.zeros(33, 2560), torch.zeros(33, 10, dtype=torch.long), torch.zeros(33, 10))
         with pytest.raises(ValueError):
             cpu.routed(0, hidden[:, :2559], indices, scores)
         with pytest.raises(TypeError):
@@ -348,7 +412,7 @@ def test_real_fixture_bytes_decode_to_bfp4_round(release_checkpoint, luts, layer
 
 
 @pytest.mark.parametrize("layer", REAL_LAYERS)
-@pytest.mark.parametrize("rows", [1, 5, 32])
+@pytest.mark.parametrize("rows", [1, 5, 32, 128])
 def test_real_layer_matches_bf4_oracle(release_checkpoint, real_engine, layer, rows):
     """Real BF4 weights, two input kinds: router-chosen experts for RMS-normalized-like hidden rows (real-like), and
     uniform random experts for gaussian rows (random)."""

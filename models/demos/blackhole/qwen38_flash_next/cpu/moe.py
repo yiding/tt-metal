@@ -6,7 +6,8 @@
     cpu = Qwen38CpuMoE(cache_root, layers=[...], threads=None)
     routed = cpu.routed(layer, hidden, indices, scores, out=None)
     #   hidden  [R, 2560] bf16/fp32 (post-norm MoE input), indices [R, 10] int (0..511), scores [R, 10] fp32/bf16
-    #   returns [R, 2560] fp32 = sum_k scores[:, k] * expert_{indices[:, k]}(hidden)   (routed only), R <= 32
+    #   returns [R, 2560] fp32 = sum_k scores[:, k] * expert_{indices[:, k]}(hidden)   (routed only), any R
+    #   (one kernel call per MAX_ROWS = 128 rows: every distinct expert's bytes are read once per kernel call)
 
 The packed group shards are mmapped read-only (page cache, shared with the prefill streamer); nothing is converted.
 The kernel (``bf4_moe.cpp``) runs on its own persistent thread pool; the calling thread is worker 0 and the GIL is
@@ -29,7 +30,7 @@ from models.demos.blackhole.qwen38_flash_next.cpu.build import library_path
 HIDDEN = 2560
 TOP_K = 10
 NUM_EXPERTS = 512
-MAX_ROWS = 32
+MAX_ROWS = 128  # rows per kernel call (bf4_moe.cpp MAX_ROWS); routed() splits larger R into such calls
 
 _DT_F32, _DT_BF16, _DT_I16, _DT_I32, _DT_I64, _DT_U16 = range(6)
 _HIDDEN_DTYPES = {torch.float32: _DT_F32, torch.bfloat16: _DT_BF16}
@@ -65,10 +66,14 @@ def _lib() -> ctypes.CDLL:
         lib.q38_routed.restype = i
         lib.q38_set_prefetch.argtypes = [i]
         lib.q38_set_order.argtypes = [i]
+        lib.q38_set_row_block.argtypes = [i]
+        lib.q38_max_rows.restype = i
         lib.q38_group_bytes.argtypes = [i]
         lib.q38_group_bytes.restype = u64
         lib.q38_tile_map.argtypes = [i, vp]
         lib.q38_tile_map.restype = i
+        if lib.q38_max_rows() != MAX_ROWS:
+            raise RuntimeError(f"bf4_moe MAX_ROWS {lib.q38_max_rows()} != {MAX_ROWS}")
         if not lib.q38_cpu_supported():
             raise RuntimeError("Qwen38CpuMoE needs AVX-512 F/BW/VBMI")
         _LIB = lib
@@ -292,6 +297,12 @@ class Qwen38CpuMoE:
 
         self._lib.q38_set_order(int(mode))
 
+    def set_row_block(self, rows: int) -> None:
+        """Most rows per register-blocked pass over an expert's tiles (1..12, default 12; 3 = the original blocking).
+        Process-wide. Results are bitwise independent of it."""
+
+        self._lib.q38_set_row_block(int(rows))
+
     def wake(self) -> None:
         """Wake sleeping workers so they spin (``spin_us``) in time for the next ``routed`` call."""
 
@@ -332,8 +343,6 @@ class Qwen38CpuMoE:
                 f"expected hidden [R, {HIDDEN}], indices/scores [R, {TOP_K}], got {tuple(hidden.shape)}, "
                 f"{tuple(indices.shape)}, {tuple(scores.shape)}"
             )
-        if rows > MAX_ROWS:
-            raise ValueError(f"R={rows} exceeds {MAX_ROWS}")
         if hidden.device.type != "cpu" or indices.device.type != "cpu" or scores.device.type != "cpu":
             raise ValueError("Qwen38CpuMoE inputs must be CPU tensors")
         if not hidden.is_contiguous():
@@ -346,21 +355,26 @@ class Qwen38CpuMoE:
             out = torch.empty((rows, HIDDEN), dtype=torch.float32)
         elif out.dtype != torch.float32 or tuple(out.shape) != (rows, HIDDEN) or not out.is_contiguous():
             raise ValueError(f"out must be a contiguous fp32 [{rows}, {HIDDEN}] tensor")
+        # A row's result does not depend on the other rows of its call (bitwise), so splitting R > MAX_ROWS into
+        # several kernel calls only costs re-reading the experts the blocks share.
         with self._lock:
-            rc = self._lib.q38_routed(
-                self._live_handle(),
-                slot,
-                hidden.data_ptr(),
-                hidden_code,
-                rows,
-                indices.data_ptr(),
-                index_code,
-                scores.data_ptr(),
-                score_code,
-                out.data_ptr(),
-            )
-        if rc != 0:
-            raise ValueError(f"Qwen38CpuMoE.routed failed ({rc}): {self._lib.q38_last_error().decode()}")
+            handle = self._live_handle()
+            for start in range(0, rows, MAX_ROWS):
+                n = min(MAX_ROWS, rows - start)
+                rc = self._lib.q38_routed(
+                    handle,
+                    slot,
+                    hidden.data_ptr() + start * HIDDEN * hidden.element_size(),
+                    hidden_code,
+                    n,
+                    indices.data_ptr() + start * TOP_K * indices.element_size(),
+                    index_code,
+                    scores.data_ptr() + start * TOP_K * scores.element_size(),
+                    score_code,
+                    out.data_ptr() + start * HIDDEN * 4,
+                )
+                if rc != 0:
+                    raise ValueError(f"Qwen38CpuMoE.routed failed ({rc}): {self._lib.q38_last_error().decode()}")
         return out
 
     def close(self) -> None:

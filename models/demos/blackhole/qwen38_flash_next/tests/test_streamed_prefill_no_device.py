@@ -117,10 +117,13 @@ class FakeLayer:
 
     def forward_chunk_generic(
         self, residual, generic_state, chunk_state, *, prepared_ple_rows, rope_rows, qsa_chunk, qsa_chunk_constants,
-        selectors, gdn_step_anchor=False,
+        selectors, gdn_step_anchor=False, padding=None,
     ):
         world = self.world
         assert (selectors is None) == (chunk_state.rows != CHUNK_ROWS)
+        assert padding is None or (chunk_state.rows != CHUNK_ROWS and padding.real < chunk_state.rows)
+        if padding is not None:  # the padded pass's real rows are part of what the layer's state took
+            residual = (residual, ("real", padding.real))
         assert (prepared_ple_rows is not None) == (self.layer_index == 1)
         assert (qsa_chunk is not None) == (self.layer_index in QSA_LAYERS) or world.pass_major
         taken = len(world.states[self.layer_index])
@@ -217,6 +220,16 @@ def setup(monkeypatch):
         "build_rows_selectors",
         lambda accepted, constants: SimpleNamespace(id=next(selectors), accepted=accepted, deallocate=lambda: None),
     )
+    paddings: list = []
+
+    def build_rows_padding(mesh, real, tile_rows):
+        padding = SimpleNamespace(real=real, tile_rows=tile_rows, freed=False)
+        padding.deallocate = lambda: setattr(padding, "freed", True)
+        paddings.append(padding)
+        return padding
+
+    monkeypatch.setattr(streamed_module.gdn_module, "build_rows_padding", build_rows_padding)
+    fake.paddings = paddings
     world = World(fake)
     model = FakeModel(world)
     return fake, world, model
@@ -342,14 +355,21 @@ def run_pass_major(world, model, passes):
                 residual, None, item.chunk_state, prepared_ple_rows="ple" if layer.layer_index == 1 else None,
                 rope_rows=None, qsa_chunk="q", qsa_chunk_constants=None,
                 selectors="s" if item.chunk_state.rows == CHUNK_ROWS else None,
+                padding=SimpleNamespace(real=item.real_rows) if item.padded else None,
             )
         finals.append(residual)
     world.pass_major = False
     return finals
 
 
+# A cost table under which the fake forms (32, 128, 256 rows) pad remainders: 1000 rows = 3 x 256 + a padded 256
+# (224 real) + an 8-row tail; 95 = a padded 128 (64 real) + 31; 300 = 256 + 32 + 12 (a padded 128 would tie).
+FAKE_COSTS = {CHUNK_ROWS: 1.0, LONG_CHUNK_ROWS: 1.0, 256: 1.5}
+
+
+@pytest.mark.parametrize("costs", (None, FAKE_COSTS))
 @pytest.mark.parametrize("count,group_rows", ((300, None), (1000, None), (1000, 300), (95, None)))
-def test_layer_major_matches_pass_major_and_uploads_once(monkeypatch, setup, count: int, group_rows) -> None:
+def test_layer_major_matches_pass_major_and_uploads_once(monkeypatch, setup, count: int, group_rows, costs) -> None:
     fake, world, model = setup
     resident_layers = tuple(range(0, LAYERS, 3))
     streamer, _resident = make_streamer(monkeypatch, fake, resident_layers)
@@ -357,7 +377,11 @@ def test_layer_major_matches_pass_major_and_uploads_once(monkeypatch, setup, cou
     tokens = list(range(1000, 1000 + count))
 
     # the pass-major reference over identical fake layers, from fresh states
-    passes = streamed_module.plan_passes(tokens, 0, chunk_state=short, long_chunk_state=long, slab_state=slab)
+    passes = streamed_module.plan_passes(
+        tokens, 0, chunk_state=short, long_chunk_state=long, slab_state=slab, pass_costs=costs,
+        context_end=model.allocated_context,
+    )
+    assert any(item.padded for item in passes) == (costs is not None and count != 300)
     reference_world = World(fake)
     reference = run_pass_major(reference_world, FakeModel(reference_world), passes)
 
@@ -383,9 +407,13 @@ def test_layer_major_matches_pass_major_and_uploads_once(monkeypatch, setup, cou
     prefill = streamed_module.Qwen38StreamedPrefill(
         model, "mesh", SimpleNamespace(layers=[None] * LAYERS), short, streamer=streamer,
         forced_step=lambda token, context: context, long_chunk_state=long, slab_state=slab, group_rows=group_rows,
+        pass_costs=costs,
     )
     result = prefill.run(tokens, start_position=0, ple_context=None)
     assert result.position == count
+    # one padding per padded pass, every one released
+    assert [p.real for p in fake.paddings] == [item.real_rows for item in passes if item.padded]
+    assert all(p.freed for p in fake.paddings)
     assert [layer.expert_streamer for layer in model.layers] == original_streamers  # restored
     # Every layer's state took the same passes in the same order, and every pass leaves the last layer with the
     # pass-major residual.
@@ -549,8 +577,9 @@ class FakeMTPExtension:
         packed = self._enter()
         self.log.append(("mtp-rows", self.rows, self.pending, residual, packed))
 
-    def forward_slab_rows(self, model, residual, *, rope_rows, position_scalar):
+    def forward_slab_rows(self, model, residual, *, rope_rows, position_scalar, real_rows=None):
         packed = self._enter()
+        assert real_rows is None or len(self.pending) == -(-real_rows // LONG_CHUNK_ROWS) * LONG_CHUNK_ROWS
         self.log.append(("mtp-slab", len(self.pending), self.pending, residual, packed))
 
     def finish_chunk(self, model, *, prefilled):
@@ -558,9 +587,12 @@ class FakeMTPExtension:
         self.log.append(("mtp-finish", prefilled))
 
 
+@pytest.mark.parametrize("costs", (None, FAKE_COSTS))
 @pytest.mark.parametrize("mtp_resident", (True, False))
 @pytest.mark.parametrize("count", (95, 300, 1000))
-def test_mtp_rows_run_after_layer_47_per_pass_with_the_tokens_one_ahead(monkeypatch, setup, count, mtp_resident):
+def test_mtp_rows_run_after_layer_47_per_pass_with_the_tokens_one_ahead(
+    monkeypatch, setup, count, mtp_resident, costs
+):
     """The MTP layer is the 49th layer: per pass, after layer 47 has run every pass, its rows on that pass's layer-47
     output with the pass's tokens one position ahead (the last real row takes the following token, the padded tail
     pads); a slab through the 128-row twin's slab form; its MoE resident or streamed as the 49th upload; the MTP layer's
@@ -590,22 +622,29 @@ def test_mtp_rows_run_after_layer_47_per_pass_with_the_tokens_one_ahead(monkeypa
     prefill = streamed_module.Qwen38StreamedPrefill(
         model, "mesh", SimpleNamespace(layers=[None] * LAYERS), short, streamer=streamer,
         forced_step=lambda token, context: context, long_chunk_state=long, slab_state=slab, mtp=mtp, long_mtp=long_mtp,
+        pass_costs=costs,
     )
     with pytest.raises(ValueError, match="following"):
         prefill.run(tokens, start_position=0, ple_context=None)
     result = prefill.run(tokens, start_position=0, ple_context=None, following_token=following)
     assert result.position == count and mtp_layer.expert_streamer == "the hybrid owner"  # restored
-    passes = streamed_module.plan_passes(tokens, 0, chunk_state=short, long_chunk_state=long, slab_state=slab)
+    passes = streamed_module.plan_passes(
+        tokens, 0, chunk_state=short, long_chunk_state=long, slab_state=slab, pass_costs=costs,
+        context_end=model.allocated_context,
+    )
     rows_calls = [entry for entry in log if entry[0] in ("mtp-rows", "mtp-slab")]
     assert len(rows_calls) == len(passes)
     ahead = tokens[1:] + [following]
     for item, call, final in zip(passes, rows_calls, finals):
-        expected = ahead[item.start : item.start + item.rows]
+        # the real rows' tokens one ahead (a padded pass's last real row takes the next pass's first token), then pads
+        expected = ahead[item.start : item.start + item.real_rows]
         expected = tuple(expected + [streamed_module.CHUNK_PAD_TOKEN_ID] * (item.rows - len(expected)))
+        if item.kind == "slab":  # only the 128-row slices holding real rows
+            expected = expected[: -(-item.real_rows // LONG_CHUNK_ROWS) * LONG_CHUNK_ROWS]
         assert call[2] == expected, item
         assert call[3] == final  # the pass's layer-47 output
         if item.kind == "slab":
-            assert call[0] == "mtp-slab" and call[1] == item.rows
+            assert call[0] == "mtp-slab" and call[1] == len(expected)
         else:
             assert call[0] == "mtp-rows" and call[1] == item.rows
         packed = call[4]

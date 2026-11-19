@@ -37,7 +37,12 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import (
     replicate_tensor_2d_mesh_mapper,
     require_lane_count,
 )
-from models.demos.blackhole.qwen38_flash_next.ttnn.gdn import Qwen38TTNNRowsSelectors, Qwen38TTNNRowsSelectorsLanes
+from models.demos.blackhole.qwen38_flash_next.ttnn.gdn import (
+    PADDED_PLE_BLOCK_ENDS,
+    Qwen38TTNNRowsPadding,
+    Qwen38TTNNRowsSelectors,
+    Qwen38TTNNRowsSelectorsLanes,
+)
 
 # The TP-axis collectives through this module's ttnn (TP1: identities; see contracts.TPCollectives).
 _tp = TPCollectives(globals())
@@ -1722,6 +1727,37 @@ class Qwen38TTNNPLE:
         self._validate_rows_residual(history, CONV_STATE_LENGTH, label="PLE rows full-commit history")
         _copy_inplace(history, rows_state.history, label="PLE rows history")
         _deallocate(history)
+
+    def commit_rows_padded(self, rows_state: Qwen38TTNNPLERowsState, padding: Qwen38TTNNRowsPadding) -> None:
+        """The last real 128-row block of a padded pass, ``padding.ple_block_end`` (32, 64 or 96) rows real:
+        ``history <- normalized[end - 9 : end]``, as the sum of the three candidate windows under the pass's one-hot
+        scalars (exact: x * 1.0, x * 0.0 and + 0.0; the same programs whatever the end).  A full block takes
+        :meth:`commit_rows_full`."""
+
+        rows_state.validate()
+        if rows_state.rows != LONG_CHUNK_ROWS:
+            raise ValueError(f"a padded PLE commit runs on a {LONG_CHUNK_ROWS}-row block, the state has {rows_state.rows}")
+        if padding.ple_block_end == LONG_CHUNK_ROWS:
+            raise ValueError("the padded pass's last real PLE block is full: commit it with commit_rows_full")
+        terms = []
+        for end, onehot in zip(PADDED_PLE_BLOCK_ENDS, padding.ple_onehots):
+            candidate = ttnn.slice(
+                rows_state.normalized,
+                (0, end - CONV_STATE_LENGTH, 0, 0),
+                (1, end, RESIDUAL_BRANCHES, LOCAL_HIDDEN_SIZE),
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+            terms.append(ttnn.multiply(candidate, onehot, memory_config=ttnn.DRAM_MEMORY_CONFIG))
+            _deallocate(candidate)
+        acc = terms[0]
+        for term in terms[1:-1]:
+            previous = acc
+            acc = ttnn.add(previous, term, memory_config=ttnn.DRAM_MEMORY_CONFIG, fast_and_approximate_mode=False)
+            _deallocate(previous, term)
+        landed = ttnn.add(acc, terms[-1], output_tensor=rows_state.history, fast_and_approximate_mode=False)
+        if landed is not None and _tensor_key(landed) != _tensor_key(rows_state.history):
+            raise RuntimeError("PLE padded history select did not land in its persistent buffer")
+        _deallocate(acc, terms[-1])
 
     @staticmethod
     def commit_rows_host(

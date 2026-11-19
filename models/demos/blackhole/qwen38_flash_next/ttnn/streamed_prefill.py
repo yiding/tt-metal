@@ -102,6 +102,13 @@ class Qwen38StreamedPass:
     def rows(self) -> int:
         return int(self.chunk_state.rows)
 
+    @property
+    def padded(self) -> bool:
+        """A padded long pass (128-row chunk or slab): its rows past ``real_rows`` are pad rows (its next pass starts
+        at its last real row + 1).  The 32-row tail pads through its accept count instead."""
+
+        return self.kind != "short" and self.real_rows < self.rows
+
 
 @dataclass(frozen=True)
 class Qwen38StreamedLayerTiming:
@@ -166,6 +173,117 @@ def _slab_forms(slab_state) -> tuple[Any, ...]:
     return tuple(sorted(states, key=lambda state: -int(state.rows)))
 
 
+# Seconds per (eager, layer-major) streamed pass of each form, the whole 48 (+ MTP) layers, at TP2 / TP1: the planner's
+# cost table (``plan_passes(pass_costs=)``).  A pass costs its host enqueue (~9.5 ms per layer at 32 / 128 rows,
+# whatever the rows) or its device time (a 2048-row slab), so a pass of a few rows costs nearly what a 512-row slab
+# does.  Measured on hardware (U8, see the lab note "2026-11-19 - q38fn prefill pad"); a form missing from the table
+# takes the cost interpolated by rows.
+PASS_COSTS: dict[int, dict[int, float]] = {
+    2: {CHUNK_ROWS: 0.45, LONG_CHUNK_ROWS: 0.47, 512: 0.62, 2048: 1.90},
+    1: {CHUNK_ROWS: 0.50, LONG_CHUNK_ROWS: 0.53, 512: 0.85, 2048: 3.40},
+}
+# Costs closer than this are a tie: the plan without a padded pass (then the one with fewer pad rows) wins.
+PASS_COST_TIE_SECONDS = 0.02
+
+
+def pass_cost(costs: dict[int, float], rows: int) -> float:
+    """The cost of a ``rows``-row pass from a table: the entry, else linear in rows between the two nearest entries
+    (beyond the largest: its cost per row)."""
+
+    if rows in costs:
+        return float(costs[rows])
+    known = sorted(costs)
+    if not known:
+        raise ValueError("an empty pass cost table")
+    below = [count for count in known if count < rows]
+    above = [count for count in known if count > rows]
+    if not below:
+        return float(costs[known[0]])
+    if not above:
+        return float(costs[known[-1]]) * rows / known[-1]
+    low, high = below[-1], above[0]
+    return float(costs[low]) + (float(costs[high]) - float(costs[low])) * (rows - low) / (high - low)
+
+
+@dataclass(frozen=True)
+class Qwen38PassLayout:
+    """The forms of a prefill's rows after the lead-in: full long passes (largest first), then either full 32-row
+    chunks or one padded long pass (``padded = (form rows, real rows)``), then the 32-row tail of ``tail`` rows."""
+
+    longs: tuple[int, ...]
+    shorts: int
+    padded: tuple[int, int] | None
+    tail: int
+    cost: float
+
+
+def cheapest_layout(
+    count: int, long_rows: Sequence[int], costs: dict[int, float], *, room: int | None = None
+) -> Qwen38PassLayout:
+    """The cheapest layout of ``count`` rows from ``P % 128 == 0`` under ``costs`` (seconds per pass of each form).
+
+    The rule: the rows below the 32-row tail (``count - count % 32``) are covered either exactly by full long passes
+    and full 32-row chunks, or by full long passes and **one padded long pass** whose real rows are the rest (a
+    multiple of 32, so the tail and the hand-off stay the 32-row form's).  The full long passes are the cheapest cover
+    of their rows (a knapsack over the long forms in 128-row units); among equal costs (within
+    :data:`PASS_COST_TIE_SECONDS`) the unpadded layout, then fewer pad rows, wins.  ``room`` bounds the rows a padded
+    pass may reach past the plan's start (the cache capacity)."""
+
+    long_rows = sorted({int(rows) for rows in long_rows}, reverse=True)
+    if any(rows % LONG_CHUNK_ROWS for rows in long_rows):
+        raise ValueError(f"long forms are multiples of {LONG_CHUNK_ROWS} rows, got {long_rows}")
+    tail = count % CHUNK_ROWS
+    body = count - tail
+    tail_cost = pass_cost(costs, CHUNK_ROWS) if tail else 0.0
+    units = body // LONG_CHUNK_ROWS
+    best = [0.0] + [float("inf")] * units
+    pick: list[int | None] = [None] * (units + 1)
+    for unit in range(1, units + 1):
+        for rows in long_rows:  # largest first: a tie keeps the larger form
+            size = rows // LONG_CHUNK_ROWS
+            if size <= unit and best[unit - size] + pass_cost(costs, rows) < best[unit] - 1e-12:
+                best[unit] = best[unit - size] + pass_cost(costs, rows)
+                pick[unit] = rows
+
+    def cover(unit: int) -> tuple[int, ...]:
+        forms = []
+        while unit:
+            forms.append(pick[unit])
+            unit -= pick[unit] // LONG_CHUNK_ROWS
+        return tuple(sorted(forms, reverse=True))
+
+    short_cost = pass_cost(costs, CHUNK_ROWS)
+    candidates = []  # (cost, pad rows, layout)
+    for unit in range(units, -1, -1):
+        if best[unit] == float("inf"):
+            continue
+        rest = body - unit * LONG_CHUNK_ROWS
+        cost = best[unit] + short_cost * (rest // CHUNK_ROWS) + tail_cost
+        candidates.append((cost, 0, Qwen38PassLayout(cover(unit), rest // CHUNK_ROWS, None, tail, cost)))
+        if not rest:
+            continue
+        for rows in long_rows:
+            if rows <= rest or (room is not None and unit * LONG_CHUNK_ROWS + rows > room):
+                continue
+            cost = best[unit] + pass_cost(costs, rows) + tail_cost
+            candidates.append((cost, rows - rest, Qwen38PassLayout(cover(unit), 0, (rows, rest), tail, cost)))
+    lowest = min(cost for cost, _, _ in candidates)
+    near = [item for item in candidates if item[0] <= lowest + PASS_COST_TIE_SECONDS]
+    return min(near, key=lambda item: (item[1], item[0]))[2]
+
+
+def _greedy_layout(count: int, long_rows: Sequence[int]) -> Qwen38PassLayout:
+    """The chunked driver's layout: each long form largest first as often as it fits, then full 32-row chunks."""
+
+    longs = []
+    left = count
+    for rows in sorted(long_rows, reverse=True):
+        number = left // rows
+        longs += [rows] * number
+        left -= number * rows
+    return Qwen38PassLayout(tuple(longs), left // CHUNK_ROWS, None, left % CHUNK_ROWS, 0.0)
+
+
 def plan_passes(
     tokens: Sequence[int],
     position: int,
@@ -174,41 +292,123 @@ def plan_passes(
     long_chunk_state: Any | None,
     slab_state: Any | None,
     pad_token_id: int = CHUNK_PAD_TOKEN_ID,
+    pass_costs: dict[int, float] | None = None,
+    context_end: int | None = None,
 ) -> list[Qwen38StreamedPass]:
     """The chunked driver's plan of a 32-aligned prefill of ``tokens`` from ``position``: full 32-row chunks up to
     ``P % 128 == 0`` when slabs or 128-row chunks follow (``lead_in_rows``), slabs, then 128-row chunks, then full
     32-row chunks and one padded tail (accept ``r - 1``).  ``slab_state`` may be a sequence of slab states of different
-    row counts (layer-major only): the largest slabs first, then each smaller one on the remainder."""
+    row counts (layer-major only): the largest slabs first, then each smaller one on the remainder.
+
+    With ``pass_costs`` (seconds per pass of each form, :data:`PASS_COSTS`) the rows after the lead-in take
+    :func:`cheapest_layout`: the remainder after the full long passes may run as one **padded** long pass (a 128-row
+    chunk or a slab whose rows past ``real_rows`` are pad tokens; the next pass starts at its last real row + 1)
+    instead of a cascade of smaller passes.  A padded pass never reaches past ``context_end`` (the cache capacity)."""
 
     tokens = list(tokens)
     long_forms = long_chunk_state is not None or slab_state is not None
     lead = lead_in_rows(position, len(tokens)) if tokens and long_forms else 0
-    plan: list[tuple[str, Any, int, int]] = [("short", chunk_state, CHUNK_ROWS, lead // CHUNK_ROWS)]
+    states = {int(state.rows): state for state in _slab_forms(slab_state)}
+    if long_chunk_state is not None:
+        states[LONG_CHUNK_ROWS] = long_chunk_state
     left = len(tokens) - lead
-    for state in _slab_forms(slab_state):
-        rows = int(state.rows)
-        count = slab_count(left, slab_rows=rows)
-        plan.append(("slab", state, rows, count))
-        left -= count * rows
-    longs = long_chunk_count(left, long_chunks=long_chunk_state is not None)
-    plan.append(("long", long_chunk_state, LONG_CHUNK_ROWS, longs))
-    accepts = chunk_accepts(left - longs * LONG_CHUNK_ROWS)
+    if pass_costs is not None and states:
+        room = None if context_end is None else context_end - position - lead
+        layout = cheapest_layout(left, tuple(states), pass_costs, room=room)
+    else:
+        layout = _greedy_layout(left, tuple(states))
     passes: list[Qwen38StreamedPass] = []
     offset = 0
-    for kind, state, rows, count in plan:
-        for _ in range(count):
-            accepted = CHUNK_ROWS - 1 if kind == "short" else None  # the lead-in: full 32-row chunks
-            passes.append(
-                Qwen38StreamedPass(kind, state, tuple(tokens[offset : offset + rows]), rows, accepted, offset, position)
+
+    def add(kind: str, state: Any, rows: int, real: int, accepted: int | None) -> None:
+        nonlocal offset, position
+        real_tokens = tuple(tokens[offset : offset + real])
+        padded = real_tokens + (pad_token_id,) * (rows - real)
+        passes.append(Qwen38StreamedPass(kind, state, padded, real, accepted, offset, position))
+        offset += real
+        position += real
+
+    for _ in range(lead // CHUNK_ROWS):
+        add("short", chunk_state, CHUNK_ROWS, CHUNK_ROWS, CHUNK_ROWS - 1)  # the lead-in: full 32-row chunks
+    for rows in layout.longs:
+        add("long" if rows == LONG_CHUNK_ROWS else "slab", states[rows], rows, rows, None)
+    if layout.padded is not None:
+        rows, real = layout.padded
+        add("long" if rows == LONG_CHUNK_ROWS else "slab", states[rows], rows, real, None)
+    for _ in range(layout.shorts):
+        add("short", chunk_state, CHUNK_ROWS, CHUNK_ROWS, CHUNK_ROWS - 1)
+    if layout.tail:
+        add("short", chunk_state, CHUNK_ROWS, layout.tail, layout.tail - 1)
+    require_tile_aligned_long_forms((item.kind, item.position) for item in passes)
+    return passes
+
+
+def cover_warm_rows(slab_rows: Sequence[int], long_chunks: bool = True, *, full_longs: int = 1) -> int:
+    """The rows of :func:`plan_cover_passes`' warm prompt for these forms (``full_longs`` full 128-row chunks)."""
+
+    slabs = sorted({int(rows) for rows in slab_rows}, reverse=True)
+    rows = sum(slabs) + sum(count - LONG_CHUNK_ROWS for count in slabs)
+    if long_chunks:
+        rows += full_longs * LONG_CHUNK_ROWS + (LONG_CHUNK_ROWS - CHUNK_ROWS)
+    return rows + CHUNK_ROWS + COVER_TAIL_ROWS
+
+
+COVER_TAIL_ROWS = 7
+
+
+def plan_cover_passes(
+    tokens: Sequence[int],
+    position: int,
+    *,
+    chunk_state: Any,
+    long_chunk_state: Any | None,
+    slab_state: Any | None,
+    pad_token_id: int = CHUNK_PAD_TOKEN_ID,
+) -> list[Qwen38StreamedPass]:
+    """A warm plan over every form the cost-table planner can run, full and padded, from ``P % 128 == 0``: each slab
+    form full (largest first), a full 128-row chunk, each slab form padded (``rows - 128`` real rows), a padded 128-row
+    chunk (96 real rows: the PLE's partial-block commit), a full 32-row chunk and a 7-row tail.  ``tokens`` holds
+    exactly :func:`cover_warm_rows` tokens (with any ``full_longs >= 1``: more full 128-row chunks).  Every program of the padded forms compiles here (the chain forbids
+    program cache misses after its open)."""
+
+    tokens = list(tokens)
+    if position % LONG_CHUNK_ROWS:
+        raise ValueError(f"the cover plan starts at P % {LONG_CHUNK_ROWS} == 0, got {position}")
+    slabs = _slab_forms(slab_state)
+    slab_rows = [int(state.rows) for state in slabs]
+    has_long = long_chunk_state is not None
+    base = cover_warm_rows(slab_rows, has_long, full_longs=0)
+    extra = len(tokens) - base
+    # any number (>= 1) of full 128-row chunks: the prompt can reach the runner's minimum streamed rows
+    full_longs = extra // LONG_CHUNK_ROWS if has_long else 0
+    if len(tokens) != cover_warm_rows(slab_rows, has_long, full_longs=full_longs) or (has_long and full_longs < 1):
+        raise ValueError(
+            f"the cover plan takes {cover_warm_rows(slab_rows, has_long)} (+ 128 k) tokens, got {len(tokens)}"
+        )
+    passes: list[Qwen38StreamedPass] = []
+    offset = 0
+
+    def add(kind: str, state: Any, rows: int, real: int, accepted: int | None) -> None:
+        nonlocal offset, position
+        real_tokens = tuple(tokens[offset : offset + real])
+        passes.append(
+            Qwen38StreamedPass(
+                kind, state, real_tokens + (pad_token_id,) * (rows - real), real, accepted, offset, position
             )
-            offset += rows
-            position += rows
-    for accepted in accepts:
-        real = tokens[offset : offset + CHUNK_ROWS]
-        padded = tuple(real) + (pad_token_id,) * (CHUNK_ROWS - len(real))
-        passes.append(Qwen38StreamedPass("short", chunk_state, padded, len(real), accepted, offset, position))
-        offset += len(real)
-        position += CHUNK_ROWS
+        )
+        offset += real
+        position += real
+
+    for state in slabs:
+        add("slab", state, int(state.rows), int(state.rows), None)
+    for _ in range(full_longs):
+        add("long", long_chunk_state, LONG_CHUNK_ROWS, LONG_CHUNK_ROWS, None)
+    for state in slabs:
+        add("slab", state, int(state.rows), int(state.rows) - LONG_CHUNK_ROWS, None)
+    if long_chunk_state is not None:
+        add("long", long_chunk_state, LONG_CHUNK_ROWS, LONG_CHUNK_ROWS - CHUNK_ROWS, None)
+    add("short", chunk_state, CHUNK_ROWS, CHUNK_ROWS, CHUNK_ROWS - 1)
+    add("short", chunk_state, CHUNK_ROWS, COVER_TAIL_ROWS, COVER_TAIL_ROWS - 1)
     require_tile_aligned_long_forms((item.kind, item.position) for item in passes)
     return passes
 
@@ -287,6 +487,8 @@ class Qwen38StreamedPrefill:
         profile: bool = False,
         mtp: Any | None = None,
         long_mtp: Any | None = None,
+        pass_costs: dict[int, float] | None = None,
+        cover_forms: bool = False,
     ) -> None:
         if chunk_state is None or int(chunk_state.rows) != CHUNK_ROWS:
             raise ValueError(f"the streamed prefill needs the {CHUNK_ROWS}-row chunk state (the tail and the hand-off)")
@@ -326,6 +528,10 @@ class Qwen38StreamedPrefill:
         self.pad_token_id = pad_token_id
         self.group_rows = group_rows
         self.profile = bool(profile)
+        # The planner's cost table (None: the chunked driver's plan, no padded long pass); ``cover_forms`` runs the
+        # warm plan over every full and padded form instead (``plan_cover_passes``: the chain's warm pass at open).
+        self.pass_costs = pass_costs
+        self.cover_forms = bool(cover_forms)
         self.last_stats: Qwen38StreamedPrefillStats | None = None
 
     # ------------------------------------------------------------------ sizing
@@ -389,23 +595,36 @@ class Qwen38StreamedPrefill:
             ple_context = self.forced_step(token, ple_context)
         position = start_position + aligned
         remaining = tokens[aligned:]
-        passes = plan_passes(
-            remaining,
-            position,
-            chunk_state=self.chunk_state,
-            long_chunk_state=self.long_chunk_state,
-            slab_state=self.slab_state,
-            pad_token_id=self.pad_token_id,
-        )
+        if self.cover_forms:
+            passes = plan_cover_passes(
+                remaining,
+                position,
+                chunk_state=self.chunk_state,
+                long_chunk_state=self.long_chunk_state,
+                slab_state=self.slab_state,
+                pad_token_id=self.pad_token_id,
+            )
+        else:
+            passes = plan_passes(
+                remaining,
+                position,
+                chunk_state=self.chunk_state,
+                long_chunk_state=self.long_chunk_state,
+                slab_state=self.slab_state,
+                pad_token_id=self.pad_token_id,
+                pass_costs=self.pass_costs,
+                context_end=self.model.allocated_context,
+            )
         stopped = None
         handoff_ms = 0.0
         if passes:
             if position % CHUNK_ROWS:
                 raise AssertionError(f"passes must start at P % {CHUNK_ROWS} == 0, got P = {position}")
-            end = passes[-1].position + passes[-1].rows
+            # the padded tail chunk, or a padded long pass, writes rows (KV, compressed blocks) past the prompt
+            end = max(item.position + item.rows for item in passes)
             if end > self.model.allocated_context:
                 raise ValueError(
-                    f"the padded tail chunk ends at {end}, past the allocated context {self.model.allocated_context}"
+                    f"the padded passes end at {end}, past the allocated context {self.model.allocated_context}"
                 )
             stopped = None if should_stop is None else should_stop()
             if stopped is None:
@@ -533,7 +752,7 @@ class Qwen38StreamedPrefill:
 
         model, mesh = self.model, self.mesh
         owned: list[Any] = []
-        residuals, ropes, scalars, selectors = [], [], [], []
+        residuals, ropes, scalars, selectors, paddings = [], [], [], [], []
         full_selectors = None
         try:
             for item, inputs in zip(group, prepared):
@@ -549,6 +768,8 @@ class Qwen38StreamedPrefill:
                 scalar = _scalar_uint32(mesh, item.position)
                 owned.append(scalar)
                 scalars.append(scalar)
+                # a padded long pass's masks and history selects (host images: no device program)
+                paddings.append(gdn_module.build_rows_padding(mesh, item.real_rows, item.rows) if item.padded else None)
                 if item.kind != "short":
                     selectors.append(None)
                 elif item.accepted == CHUNK_ROWS - 1:
@@ -564,13 +785,16 @@ class Qwen38StreamedPrefill:
                 ttnn.deallocate(residual)
             for tensor in owned:
                 ttnn.deallocate(tensor)
+            for padding in paddings:
+                if padding is not None:
+                    padding.deallocate()
             raise
-        return residuals, ropes, scalars, selectors, owned
+        return residuals, ropes, scalars, selectors, paddings, owned
 
     def _run_group(self, group, prepared):
         model, mesh, state, streamer = self.model, self.mesh, self.state, self.streamer
         inputs_started = time.perf_counter_ns()
-        residuals, ropes, scalars, selectors, owned = self._group_inputs(group, prepared)
+        residuals, ropes, scalars, selectors, paddings, owned = self._group_inputs(group, prepared)
         inputs_ms = (time.perf_counter_ns() - inputs_started) / 1e6
         keys = [(layer.namespace.value, layer.layer_index) for layer in model.layers]
         mtp_layer = None if self.mtp is None else self.mtp.alignment.layer
@@ -616,6 +840,7 @@ class Qwen38StreamedPrefill:
                         qsa_chunk=qsa_chunk,
                         qsa_chunk_constants=form.qsa_chunk_constants,
                         selectors=selectors[index],
+                        padding=paddings[index],
                     )
                     if qsa_chunk is not None:
                         qsa_chunk.deallocate()
@@ -657,6 +882,9 @@ class Qwen38StreamedPrefill:
                     item_selectors.deallocate()
             for tensor in owned:
                 ttnn.deallocate(tensor)
+            for padding in paddings:
+                if padding is not None:
+                    padding.deallocate()
         return timings, list(streamer.end()), inputs_ms, loop_ms
 
     def _mtp_rows(self, item, residual, rope, scalar, selectors) -> None:
@@ -664,11 +892,20 @@ class Qwen38StreamedPrefill:
         ahead, the extension of the pass's form (a slab: the 128-row twin's slab form, 128-row slices)."""
 
         model = self.model
-        ahead = self._mtp_ahead[item.start : item.start + item.rows]
-        ahead = ahead + [self.pad_token_id] * (item.rows - len(ahead))  # the padded tail pads its MTP tokens too
+        ahead = self._mtp_ahead[item.start : item.start + item.real_rows]
+        # the padded tail and a padded long pass pad their MTP tokens too
+        ahead = ahead + [self.pad_token_id] * (item.rows - len(ahead))
         if item.kind == "slab":
-            self.long_mtp.write_slab_tokens(model, ahead)
-            self.long_mtp.forward_slab_rows(model, residual, rope_rows=rope, position_scalar=scalar)
+            # a padded slab runs the 128-row slices that hold real rows only (the MTP layer is a QSA layer)
+            slices = -(-item.real_rows // LONG_CHUNK_ROWS)
+            self.long_mtp.write_slab_tokens(model, ahead[: slices * LONG_CHUNK_ROWS])
+            self.long_mtp.forward_slab_rows(
+                model,
+                residual,
+                rope_rows=rope,
+                position_scalar=scalar,
+                **({"real_rows": item.real_rows} if item.padded else {}),
+            )
             return
         extension = self.mtp if item.kind == "short" else self.long_mtp
         extension.write_tokens(model, ahead)
@@ -689,7 +926,12 @@ STREAM_MIN_ROWS = {1: 512, 2: 512, 4: 0}
 
 
 def streamed_prefill_runner(
-    streamer, *, group_rows: int | None = None, profile: bool = False, min_rows: int | None = None
+    streamer,
+    *,
+    group_rows: int | None = None,
+    profile: bool = False,
+    min_rows: int | None = None,
+    pass_costs: dict[int, float] | None | str = "default",
 ):
     """The eager hybrid chain's ``prefill_runner`` (``Qwen38TracedChain.chunk_prefill`` calls it at TP1 / TP2):
     ``runner(chain, token_ids, start_position=, ple_context=, forced_step=, following_token=, should_stop=,
@@ -700,9 +942,14 @@ def streamed_prefill_runner(
     ``bf4.Qwen38BF4PrefillStreamer`` built once at chain open, ``resident=`` the chain's expert owner).  A prompt of
     fewer than ``min_rows`` rows past the alignment steps (default ``STREAM_MIN_ROWS[TP]``) runs the eager pass-major
     chunk driver instead (the chain's own experts: the offloaded layers' routed experts on the CPU).  The last
-    streamed run's statistics are on ``runner.last_stats`` and on the result (``result.streamed``)."""
+    streamed run's statistics are on ``runner.last_stats`` and on the result (``result.streamed``).
+
+    ``pass_costs`` is the planner's cost table (default ``PASS_COSTS[TP]``: a remainder may run as one padded long
+    pass; None: the chunked driver's plan).  ``runner.cover_forms = True`` makes the next streamed prompts run the
+    warm plan over every full and padded form (:func:`plan_cover_passes`; the chain's warm pass at open)."""
 
     threshold = STREAM_MIN_ROWS.get(TP_SIZE, 0) if min_rows is None else int(min_rows)
+    costs = PASS_COSTS.get(TP_SIZE) if pass_costs == "default" else pass_costs
 
     def runner(
         chain,
@@ -761,6 +1008,8 @@ def streamed_prefill_runner(
             profile=profile,
             mtp=None if getattr(chain, "mtp", None) is None else chain.mtp.chunk_extension,
             long_mtp=None if getattr(chain, "mtp", None) is None else chain.mtp.long_chunk_extension,
+            pass_costs=runner.pass_costs,  # read per call: the chain's open may turn padding off
+            cover_forms=runner.cover_forms,
         )
         result = prefill.run(
             token_ids,
@@ -778,6 +1027,8 @@ def streamed_prefill_runner(
     runner.last_stats = None
     runner.streamer = streamer
     runner.min_rows = threshold
+    runner.pass_costs = costs
+    runner.cover_forms = False
     return runner
 
 
@@ -815,7 +1066,11 @@ def detach_streamed_prefill(chain) -> None:
 
 
 __all__ = [
+    "COVER_TAIL_ROWS",
     "GROUP_DRAM_RESERVE_BYTES",
+    "PASS_COSTS",
+    "PASS_COST_TIE_SECONDS",
+    "Qwen38PassLayout",
     "STREAM_MIN_ROWS",
     "RESIDUAL_BYTES_PER_ROW",
     "Qwen38StreamedLayerTiming",
@@ -823,8 +1078,12 @@ __all__ = [
     "Qwen38StreamedPrefill",
     "Qwen38StreamedPrefillStats",
     "attach_streamed_prefill",
+    "cheapest_layout",
+    "cover_warm_rows",
     "detach_streamed_prefill",
     "group_passes",
+    "pass_cost",
+    "plan_cover_passes",
     "plan_passes",
     "streamed_prefill_runner",
 ]

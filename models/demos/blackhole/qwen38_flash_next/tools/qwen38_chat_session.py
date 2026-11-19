@@ -3512,6 +3512,19 @@ class Qwen38TracedChain:
                 # position 0: the slab programs compile and every offloaded layer's pages are pinned here, not in the
                 # first request (a prompt below the runner's minimum rows takes the eager CPU path, warmed above).
                 rows = (sum(slab_forms) if slab_forms else 4 * LONG_CHUNK_ROWS) + LONG_CHUNK_ROWS + CHUNK_ROWS + 7
+                # U8: with the planner's padded long passes (a cost table), the warm prompt runs the cover plan
+                # instead: every form full and padded (plan_cover_passes), so the padded forms' programs compile
+                # here too; enough full 128-row chunks keep it at the runner's minimum streamed rows.
+                runner = chain.prefill_runner
+                cover = runner.pass_costs is not None and getattr(chain, "long_chunk_state", None) is not None
+                if cover:
+                    full_longs = 1
+                    while streamed_prefill.cover_warm_rows(slab_forms, full_longs=full_longs) < runner.min_rows:
+                        full_longs += 1
+                    rows = streamed_prefill.cover_warm_rows(slab_forms, full_longs=full_longs)
+                    if rows > model.allocated_context:
+                        runner.pass_costs, cover = None, False  # no room to warm them: no padded passes
+                        rows = (sum(slab_forms) if slab_forms else 4 * LONG_CHUNK_ROWS) + LONG_CHUNK_ROWS + CHUNK_ROWS + 7
                 warm_tokens_streamed = [WARM_LONG_CHUNK_TOKEN_IDS[index % LONG_CHUNK_ROWS] for index in range(rows)]
 
                 def no_alignment_step(token_id, context):
@@ -3519,13 +3532,17 @@ class Qwen38TracedChain:
 
                 marker("before-chat-streamed-prefill-warm-pass")
                 warm_started_ns = clock_ns()
-                warm_result = chain.chunk_prefill(
-                    warm_tokens_streamed,
-                    start_position=0,
-                    ple_context=None,
-                    forced_step=no_alignment_step,
-                    following_token=warm_tokens_streamed[0],
-                )
+                runner.cover_forms = cover
+                try:
+                    warm_result = chain.chunk_prefill(
+                        warm_tokens_streamed,
+                        start_position=0,
+                        ple_context=None,
+                        forced_step=no_alignment_step,
+                        following_token=warm_tokens_streamed[0],
+                    )
+                finally:
+                    runner.cover_forms = False
                 synchronize()
                 if warm_result.position != rows:
                     raise Qwen38ChatChainError(
@@ -3537,6 +3554,7 @@ class Qwen38TracedChain:
                     "slabs": warm_result.timing.slabs,
                     "long_chunks": warm_result.timing.long_chunks,
                     "chunks": warm_result.timing.chunks,
+                    "padded_forms": cover,
                 }
                 marker("after-chat-streamed-prefill-warm-pass")
                 chain.reset_and_seed(SEED_TOKEN_ID)

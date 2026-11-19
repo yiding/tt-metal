@@ -3244,13 +3244,17 @@ class Qwen38TTNNMTPChunkExtension:
             slice_features, cursor = vision_splice.split_features(slice_ids, features, cursor)
             self._write_rows(model, slice_ids, slice_features, tile, feature_rows)
 
-    def forward_slab_rows(self, model: Qwen38TTNNTextModel, residual_rows, *, rope_rows, position_scalar):
+    def forward_slab_rows(
+        self, model: Qwen38TTNNTextModel, residual_rows, *, rope_rows, position_scalar, real_rows: int | None = None
+    ):
         """The MTP layer's rows of a slab, inside the slab body after layer 47: ``slab_rows / 128`` slices, each
         exactly the 128-row form of :meth:`forward_chunk_rows` on its cut of the layer-47 residual and ``rope_rows``,
         so the MTP layer's KV rows land where the 128-row chunks would write them.
 
         A smaller slab (the hybrid chain's several slab forms, ``residual_rows`` a multiple of 128 rows up to
-        ``slab_rows``) runs its leading slices (:meth:`write_slab_tokens` filled their tiles)."""
+        ``slab_rows``) runs its leading slices (:meth:`write_slab_tokens` filled their tiles).  A padded slab (the
+        streamed prefill, ``real_rows`` below the slab's rows) runs only the slices holding real rows: the MTP layer is
+        a QSA layer, whose pad rows would only write cache rows past the prompt."""
 
         if self.rows != LONG_CHUNK_ROWS or not self.slab_rows:
             raise ValueError("the slab form runs on the 128-row MTP chunk extension allocated with slab_rows")
@@ -3266,6 +3270,12 @@ class Qwen38TTNNMTPChunkExtension:
                 f"of {LONG_CHUNK_ROWS} rows below), got {tensor_metadata(residual_rows)}"
             )
         slices = slab_rows // LONG_CHUNK_ROWS
+        if real_rows is not None:
+            if isinstance(real_rows, bool) or type(real_rows) is not int or not 0 < real_rows <= slab_rows:
+                raise ValueError(f"real rows of a {slab_rows}-row MTP slab must be in (0, {slab_rows}], got {real_rows!r}")
+            run_slices = -(-real_rows // LONG_CHUNK_ROWS)
+        else:
+            run_slices = slices
         blocks_per_slice = LONG_CHUNK_ROWS // qsa_module.COMPRESS_RATIO
         rows_shape = (1, 1, slab_rows, qsa_module.ROPE_DIM)
         block_shape = (1, 1, slices * blocks_per_slice, qsa_module.ROPE_DIM)
@@ -3278,7 +3288,7 @@ class Qwen38TTNNMTPChunkExtension:
             if _shape(tensor) != shape:
                 raise RuntimeError(f"MTP slab RoPE {name} rows must be {shape}, got {tensor_metadata(tensor)}")
         dram = ttnn.DRAM_MEMORY_CONFIG
-        for index in range(slices):
+        for index in range(run_slices):
             first_row = index * LONG_CHUNK_ROWS
             residual_slice = ttnn.slice(
                 residual_rows,

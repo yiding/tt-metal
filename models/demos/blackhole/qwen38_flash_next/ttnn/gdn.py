@@ -1238,6 +1238,114 @@ def build_rows_selectors(accepted, constants: Qwen38TTNNGDNRowsConstants) -> Qwe
     return selectors
 
 
+# The PLE history ends at one of these rows of a padded pass's last real 128-row block (``real % 128``; a full block
+# takes the plain full commit): the PLE's padded commit sums the three candidate windows under one-hot scalars.
+PADDED_PLE_BLOCK_ENDS = (CHUNK_SIZE, 2 * CHUNK_SIZE, 3 * CHUNK_SIZE)
+PADDED_BLOCK_ROWS = 4 * CHUNK_SIZE  # the PLE's block (the 128-row form, a slab's PLE runs in these blocks)
+
+
+@dataclass(frozen=True)
+class Qwen38TTNNRowsPadding:
+    """Per-pass inputs of a padded long pass (a 128-row chunk or a slab of ``tile_rows`` rows whose first ``real``
+    rows are the prompt's, ``real % 32 == 0``, ``32 <= real < tile_rows``), shared by every layer of the pass.
+
+    The pad rows must leave no trace in the persistent state, so the long form's full commit is replaced by:
+
+    - GDN: ``row_mask_*`` zero the pad rows' q / k / v, beta and log decay (the 32-row form's own masks, per pass), so
+      the recurrence's update for a pad row is the identity and its final state is the state after the last real
+      row; ``history_select`` ``[1, 1, 32, T]`` picks qkv rows ``real - 3 .. real - 1`` into history rows 0..2 (rows
+      3..31 exact zeros), one exact 0/1 matmul;
+    - PLE (layer 1): blocks past ``real`` are not injected (their rows are pad), and when ``real % 128 != 0`` the last
+      real block's history is the window ending at row ``real % 128`` (``ple_onehots`` over
+      :data:`PADDED_PLE_BLOCK_ENDS`).
+
+    Built from host images (``ttnn.to_device``: no device program) by :func:`build_rows_padding`; the masks' values
+    are exact 0/1."""
+
+    real: int
+    tile_rows: int
+    row_mask_bf16: Any  # [1, T, 1, 1] BF16
+    row_mask_bf16_col: Any  # [1, 1, T, 1] BF16
+    row_mask_fp32: Any  # [1, 1, T, 1] FP32
+    history_select: Any  # [1, 1, CHUNK_SIZE, T] BF16
+    ple_onehots: tuple[Any, ...]  # len(PADDED_PLE_BLOCK_ENDS) x [1, 1, 1, 1] BF16
+
+    @property
+    def ple_block_end(self) -> int:
+        """Rows of the last real PLE block that are real (128: the block is full)."""
+
+        return self.real % PADDED_BLOCK_ROWS or PADDED_BLOCK_ROWS
+
+    def validate(self, tile_rows: int) -> None:
+        if self.tile_rows != tile_rows:
+            raise ValueError(f"rows padding was built for {self.tile_rows} rows, the pass runs {tile_rows}")
+        if self.real % CHUNK_SIZE or not CHUNK_SIZE <= self.real < self.tile_rows:
+            raise ValueError(f"a padded pass keeps a multiple of {CHUNK_SIZE} real rows below {self.tile_rows}, got {self.real}")
+        _require_shape(self.row_mask_bf16, (1, tile_rows, 1, 1), label="padding row mask")
+        _require_shape(self.row_mask_bf16_col, (1, 1, tile_rows, 1), label="padding row mask column")
+        _require_shape(self.row_mask_fp32, (1, 1, tile_rows, 1), label="padding row mask fp32")
+        _require_shape(self.history_select, (1, 1, CHUNK_SIZE, tile_rows), label="padding history select")
+        if len(self.ple_onehots) != len(PADDED_PLE_BLOCK_ENDS):
+            raise ValueError(f"padding carries {len(self.ple_onehots)} PLE one-hots, expected {len(PADDED_PLE_BLOCK_ENDS)}")
+
+    def deallocate(self) -> None:
+        _deallocate(
+            self.row_mask_bf16, self.row_mask_bf16_col, self.row_mask_fp32, self.history_select, *self.ple_onehots
+        )
+
+
+def rows_padding_host_images(real: int, tile_rows: int) -> dict[str, torch.Tensor]:
+    """Host images of :class:`Qwen38TTNNRowsPadding` (float32; cast at upload)."""
+
+    if isinstance(real, bool) or type(real) is not int or real % CHUNK_SIZE or not CHUNK_SIZE <= real < tile_rows:
+        raise ValueError(f"a padded pass keeps a multiple of {CHUNK_SIZE} real rows below {tile_rows}, got {real!r}")
+    keep = (torch.arange(tile_rows) < real).float()
+    select = torch.zeros(1, 1, CHUNK_SIZE, tile_rows)
+    for row in range(CONV_HISTORY_ROWS):
+        select[0, 0, row, real - CONV_HISTORY_ROWS + row] = 1.0
+    end = real % PADDED_BLOCK_ROWS
+    return {
+        "row_mask_bf16": keep.reshape(1, tile_rows, 1, 1),
+        "row_mask_bf16_col": keep.reshape(1, 1, tile_rows, 1),
+        "row_mask_fp32": keep.reshape(1, 1, tile_rows, 1),
+        "history_select": select,
+        "ple_onehots": [torch.full((1, 1, 1, 1), float(end == candidate)) for candidate in PADDED_PLE_BLOCK_ENDS],
+    }
+
+
+def build_rows_padding(mesh_device, real: int, tile_rows: int) -> Qwen38TTNNRowsPadding:
+    """Upload one padded pass's :class:`Qwen38TTNNRowsPadding` (host-tilized images, replicated)."""
+
+    images = rows_padding_host_images(real, tile_rows)
+    mapper = replicate_tensor_2d_mesh_mapper(mesh_device)
+    uploaded: list[Any] = []
+
+    def upload(host: torch.Tensor, dtype):
+        tensor = ttnn.to_device(
+            ttnn.from_torch(host.contiguous(), dtype=dtype, layout=ttnn.TILE_LAYOUT, mesh_mapper=mapper),
+            mesh_device,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        uploaded.append(tensor)
+        return tensor
+
+    try:
+        padding = Qwen38TTNNRowsPadding(
+            real=real,
+            tile_rows=tile_rows,
+            row_mask_bf16=upload(images["row_mask_bf16"], ttnn.bfloat16),
+            row_mask_bf16_col=upload(images["row_mask_bf16_col"], ttnn.bfloat16),
+            row_mask_fp32=upload(images["row_mask_fp32"], ttnn.float32),
+            history_select=upload(images["history_select"], ttnn.bfloat16),
+            ple_onehots=tuple(upload(host, ttnn.bfloat16) for host in images["ple_onehots"]),
+        )
+        padding.validate(tile_rows)
+        return padding
+    except BaseException:
+        _deallocate(*uploaded)
+        raise
+
+
 @dataclass
 class Qwen38TTNNGDNRowsState:
     """Per-layer persistent buffers of the ``rows``-row path (fixed addresses across passes).
@@ -2829,19 +2937,24 @@ class Qwen38TTNNGDN:
         )
         return conv
 
-    def _make_chunk_inputs(self, conv, a, b, rows_state: Qwen38TTNNGDNRowsState) -> None:
+    def _make_chunk_inputs(
+        self, conv, a, b, rows_state: Qwen38TTNNGDNRowsState, padding: Qwen38TTNNRowsPadding | None = None
+    ) -> None:
         """Write the chunk kernel's inputs into the persistent rows buffers.
 
         q and k are GQA-expanded first (``qk_expand``, exact) and then l2-normalized per row in BF16 exactly as
         ``_recurrent_decode`` does, so the kernel reads what the 1-row path's repeat_interleave would give it. The row
         masks zero rows >= R (x * 1.0 and x * 0.0 are exact) and land in the persistent buffers; the long chunk has no
-        padding rows, so its producing ops land in the buffers themselves.
+        padding rows, so its producing ops land in the buffers themselves.  A padded long pass (``padding``) takes the
+        masked form with the pass's own masks (rows >= ``padding.real`` zeroed: an identity update).
         """
 
         l1 = rows_scratch_memory_config(rows_state.constants.tile_rows)
         constants = rows_state.constants
         tile_rows = constants.tile_rows
-        full_rows = constants.rows == tile_rows and tile_rows != CHUNK_SIZE  # the long chunk and the slab
+        # the long chunk and the slab, unless the pass is padded
+        full_rows = constants.rows == tile_rows and tile_rows != CHUNK_SIZE and padding is None
+        masks = constants if padding is None else padding
         q_slice = ttnn.slice(conv, (0, 0, 0, 0), (1, 1, tile_rows, QK_WIDTH_PER_DEVICE), memory_config=l1)
         k_slice = ttnn.slice(
             conv, (0, 0, 0, QK_WIDTH_PER_DEVICE), (1, 1, tile_rows, 2 * QK_WIDTH_PER_DEVICE), memory_config=l1
@@ -2869,13 +2982,13 @@ class Qwen38TTNNGDN:
                 _require_landed(landed, target, label=f"GDN rows {name}")
             else:
                 unit = ttnn.multiply(normed, HEAD_DIM**-0.5, memory_config=l1)
-                landed = ttnn.multiply(unit, constants.row_mask_bf16, output_tensor=target)
+                landed = ttnn.multiply(unit, masks.row_mask_bf16, output_tensor=target)
                 _require_landed(landed, target, label=f"GDN rows {name}")
                 _deallocate(unit)
             _deallocate(normed)
         # v stays token-major flat [1, 1, T, 1536]: the composite's flat-v form (no head split, no fill, no
         # transpose; the prep reader addresses head h's tiles at columns 128h.. of the same tile row).
-        landed = ttnn.multiply(v_slice, constants.row_mask_bf16_col, output_tensor=rows_state.v)
+        landed = ttnn.multiply(v_slice, masks.row_mask_bf16_col, output_tensor=rows_state.v)
         _require_landed(landed, rows_state.v, label="GDN rows value")
         _deallocate(v_slice)
 
@@ -2885,7 +2998,7 @@ class Qwen38TTNNGDN:
             landed = ttnn.sigmoid(b_fp32, output_tensor=rows_state.beta)
         else:
             beta_fp32 = ttnn.sigmoid(b_fp32, memory_config=l1)
-            landed = ttnn.multiply(beta_fp32, constants.row_mask_fp32, output_tensor=rows_state.beta)
+            landed = ttnn.multiply(beta_fp32, masks.row_mask_fp32, output_tensor=rows_state.beta)
             _deallocate(beta_fp32)
         _require_landed(landed, rows_state.beta, label="GDN rows beta")
         _deallocate(b_fp32)
@@ -2898,7 +3011,7 @@ class Qwen38TTNNGDN:
             landed = ttnn.multiply(self.weights.neg_exp_A, softplus, output_tensor=rows_state.g)
         else:
             log_decay = ttnn.multiply(self.weights.neg_exp_A, softplus, memory_config=l1)
-            landed = ttnn.multiply(log_decay, constants.row_mask_fp32, output_tensor=rows_state.g)
+            landed = ttnn.multiply(log_decay, masks.row_mask_fp32, output_tensor=rows_state.g)
             _deallocate(log_decay)
         _require_landed(landed, rows_state.g, label="GDN rows log decay")
         _deallocate(softplus)
@@ -3167,17 +3280,38 @@ class Qwen38TTNNGDN:
         return output
 
     def forward_rows(
-        self, hidden_rows, state: Qwen38TTNNGDNState, rows_state: Qwen38TTNNGDNRowsState, *, full_tile: bool = False
+        self,
+        hidden_rows,
+        state: Qwen38TTNNGDNState,
+        rows_state: Qwen38TTNNGDNRowsState,
+        *,
+        full_tile: bool = False,
+        padding: Qwen38TTNNRowsPadding | None = None,
     ) -> Qwen38TTNNGDNRowsResult:
         """Run ``rows`` consecutive positions from the committed state without committing anything.
 
         ``hidden_rows`` is local ``[1,1,rows,640]``; ``state.recurrent`` is read only and the ring is not touched. The
         result's ``final_state`` is the state after all rows in a new buffer. With ``full_tile`` the result's
         ``hidden_rows`` is the whole 32-row output tile in a new buffer the caller frees (rows past ``rows`` zero).
+
+        ``padding`` (a long form only: the 128-row chunk or a slab) makes rows ``padding.real ..`` pad rows: their
+        update is the identity, so ``final_state`` is the state after the last real row (commit it with
+        :meth:`commit_rows_padded`).  The long forms run the composed body (the fused rows forms are 32-row only).
         """
 
         self._validate_state(state)
         rows = self._validate_rows_state(rows_state)
+        if padding is not None:
+            if rows_state.constants.tile_rows == CHUNK_SIZE:
+                raise ValueError("the 32-row form pads through its accept count (selectors), not a rows padding")
+            padding.validate(rows_state.constants.tile_rows)
+            full_hidden = self._all_gather_rows(hidden_rows, rows)
+            z, a, b = self._project_rows(full_hidden, rows_state)
+            conv = self._causal_conv_rows(rows_state)
+            self._make_chunk_inputs(conv, a, b, rows_state, padding=padding)
+            recurrent_output, final_state = self._chunk_rows(rows_state, initial_state=state.recurrent)
+            output = self._gate_and_project_rows(recurrent_output, z, full_hidden, rows_state, full_tile=full_tile)
+            return Qwen38TTNNGDNRowsResult(output, final_state, state, rows_state)
         full_hidden = self._all_gather_rows(hidden_rows, rows)
         # The body between the gather and the result: the chain (``rows_body_composed``) or, on a rows state the
         # verify-rows wrap owns, its two programs around the public recurrence.
@@ -3437,6 +3571,35 @@ class Qwen38TTNNGDN:
                 output_tensor=rows_state.history,
             )
             _deallocate(window)
+        state.validate()
+
+    def commit_rows_padded(
+        self,
+        state: Qwen38TTNNGDNState,
+        rows_state: Qwen38TTNNGDNRowsState,
+        final_state,
+        padding: Qwen38TTNNRowsPadding,
+    ) -> None:
+        """Commit the real rows of the last padded ``forward_rows`` pass: its ``final_state`` (consumed; the state after
+        row ``padding.real - 1``, the pad rows' updates being the identity) lands in ``state.recurrent`` and the FIR
+        history becomes qkv rows ``real - 3 .. real - 1`` (one exact 0/1 matmul against ``padding.history_select``,
+        written into the persistent history tile; rows 3..31 exact zeros)."""
+
+        self._validate_state(state)
+        self._validate_rows_state(rows_state)
+        padding.validate(rows_state.constants.tile_rows)
+        if final_state is None:
+            raise RuntimeError("commit_rows_padded needs the padded pass's final state")
+        _require_shape(final_state, (1, VALUE_HEADS_PER_DEVICE, HEAD_DIM, HEAD_DIM), label="GDN rows final state")
+        _copy_inplace(final_state, state.recurrent, label="GDN rows committed state")
+        _deallocate(final_state)
+        self._select_rows(
+            padding.history_select,
+            rows_state.qkv,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            label="GDN padded history select",
+            output_tensor=rows_state.history,
+        )
         state.validate()
 
     # ------------------------------------------------------------------ lane rows path (MTP lanes verify)
@@ -3877,8 +4040,12 @@ __all__ = [
     "Qwen38TTNNGDNWeights",
     "Qwen38TTNNGDNState",
     "Qwen38TTNNGDNSnapshot",
+    "PADDED_PLE_BLOCK_ENDS",
+    "Qwen38TTNNRowsPadding",
     "Qwen38TTNNRowsSelectors",
+    "build_rows_padding",
     "build_rows_selectors",
+    "rows_padding_host_images",
     "chunk_constant_tiles",
     "rows_window_select_tiles",
     "validate_gdn_static_contract",

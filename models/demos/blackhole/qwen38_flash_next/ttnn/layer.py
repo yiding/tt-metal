@@ -47,6 +47,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.gdn import (
     Qwen38TTNNGDNRowsState,
     Qwen38TTNNGDNSnapshot,
     Qwen38TTNNGDNState,
+    Qwen38TTNNRowsPadding,
     Qwen38TTNNRowsSelectors,
 )
 from models.demos.blackhole.qwen38_flash_next.ttnn.gr import (
@@ -1316,10 +1317,15 @@ class Qwen38TTNNDecoderLayer:
         if state.ple is not None and state.rows == CHUNK_ROWS:
             state.ple.load_from_state(generic_state.ple)
 
-    def _inject_ple_slab(self, residual_rows, prepared: Qwen38TTNNPLERowsPreparedInput, rows_state):
+    def _inject_ple_slab(
+        self, residual_rows, prepared: Qwen38TTNNPLERowsPreparedInput, rows_state, padding: Qwen38TTNNRowsPadding | None = None
+    ):
         """The slab's PLE: the 128-row chunk pass (inject + full commit, bitwise the long chunk) per 128-row block of
         the residual rows and the prepared rows, the injected blocks concatenated.  The PLE's gate keeps token-major
-        ``[rows, 4, 2560]`` fp32 intermediates whose branch dim pads to a tile: at 2048 rows they would be 670 MB."""
+        ``[rows, 4, 2560]`` fp32 intermediates whose branch dim pads to a tile: at 2048 rows they would be 670 MB.
+
+        A padded slab (``padding``) injects only the blocks holding real rows (a block of pad rows passes through
+        unchanged: its rows are never read) and commits its last real block at the last real row."""
 
         dram = ttnn.DRAM_MEMORY_CONFIG
         rows = _shape(residual_rows)[2]
@@ -1331,6 +1337,9 @@ class Qwen38TTNNDecoderLayer:
                 (1, RESIDUAL_BRANCHES, start + LONG_CHUNK_ROWS, LOCAL_HIDDEN_SIZE),
                 memory_config=dram,
             )
+            if padding is not None and start >= padding.real:
+                blocks.append(residual_block)
+                continue
             rows_block = ttnn.slice(
                 prepared.embedding_rows,
                 (0, 0, start, 0),
@@ -1340,7 +1349,10 @@ class Qwen38TTNNDecoderLayer:
             rows_block.update_tensor_topology(prepared.embedding_rows.tensor_topology())
             block_prepared = Qwen38TTNNPLERowsPreparedInput(rows_block, (), ())
             blocks.append(self.ple.inject_rows(residual_block, block_prepared, rows_state))
-            self.ple.commit_rows_full(rows_state)
+            if padding is not None and start + LONG_CHUNK_ROWS > padding.real:
+                self.ple.commit_rows_padded(rows_state, padding)
+            else:
+                self.ple.commit_rows_full(rows_state)
             block_prepared.release()
         _deallocate_unique(residual_rows)
         residual = ttnn.concat(blocks, dim=2, memory_config=dram)
@@ -1359,12 +1371,15 @@ class Qwen38TTNNDecoderLayer:
         qsa_chunk_constants: qsa_module.Qwen38TTNNQSAChunkConstants | None,
         selectors: Qwen38TTNNRowsSelectors | None,
         gdn_step_anchor: bool = False,
+        padding: Qwen38TTNNRowsPadding | None = None,
     ):
         """Advance the rows of one chunk through this layer; the input rows are consumed.
 
         ``selectors`` (31 for a full chunk, r - 1 for the padded tail) drive the 32-row form's GDN and PLE history
         commits, so one trace serves both; the 128-row form passes ``None`` and commits every row.
         ``gdn_step_anchor`` (32-row form only) commits the GDN state through the 1-row FP32 step arithmetic.
+        ``padding`` (the 128-row form or a slab, eager: the streamed prefill) commits only the pass's first
+        ``padding.real`` rows into the GDN and PLE histories and states; the pad rows' outputs are not meaningful.
         Returns the ``[1,4,rows,640]`` residual rows.
         """
 
@@ -1373,6 +1388,10 @@ class Qwen38TTNNDecoderLayer:
             raise ValueError(f"the {rows}-row chunk form {'takes no' if rows != CHUNK_ROWS else 'needs the'} selectors")
         if gdn_step_anchor and rows != CHUNK_ROWS:
             raise ValueError("the GDN step anchor is a 32-row chunk option")
+        if padding is not None:
+            if rows == CHUNK_ROWS:
+                raise ValueError("the 32-row form pads through its accept count (selectors), not a rows padding")
+            padding.validate(rows)
         self._validate_residual_rows(residual_rows, label="chunk residual rows", rows=rows)
         self._validate_generic_state(generic_state)
         self._validate_chunk_state(chunk_state)
@@ -1381,10 +1400,12 @@ class Qwen38TTNNDecoderLayer:
                 raise ValueError("the PLE layer's chunk needs its prepared persistent PLE rows")
             generic_state.ple.token_context = None
             if is_slab_rows(rows):
-                residual = self._inject_ple_slab(residual_rows, prepared_ple_rows, chunk_state.ple)
+                residual = self._inject_ple_slab(residual_rows, prepared_ple_rows, chunk_state.ple, padding)
             else:
                 residual = self.ple.inject_rows(residual_rows, prepared_ple_rows, chunk_state.ple)
-                if selectors is None:
+                if padding is not None:
+                    self.ple.commit_rows_padded(chunk_state.ple, padding)
+                elif selectors is None:
                     self.ple.commit_rows_full(chunk_state.ple)
                 else:
                     self.ple.commit_rows(chunk_state.ple, selectors)
@@ -1397,8 +1418,14 @@ class Qwen38TTNNDecoderLayer:
         attention_input, attention_gr_state = self.attention_gr.read_rows(residual)
         self._validate_block_rows(attention_input, label="chunk attention GR read", rows=rows)
         if isinstance(self.attention, Qwen38TTNNGDN):
-            result = self.attention.forward_rows(attention_input, generic_state.attention, chunk_state.attention)
-            if selectors is None:
+            result = self.attention.forward_rows(
+                attention_input, generic_state.attention, chunk_state.attention, padding=padding
+            )
+            if padding is not None:
+                self.attention.commit_rows_padded(
+                    generic_state.attention, chunk_state.attention, result.final_state, padding
+                )
+            elif selectors is None:
                 self.attention.commit_rows_full(generic_state.attention, chunk_state.attention, result.final_state)
             else:
                 self.attention.commit_rows(

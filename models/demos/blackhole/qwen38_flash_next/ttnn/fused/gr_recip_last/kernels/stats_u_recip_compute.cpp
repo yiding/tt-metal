@@ -6,7 +6,9 @@
 //      scaler, one bf16 rounding) -- the residual is NOT popped: phase 2 reads the same tiles.
 //   2. u = x * gamma/4 on the FPU (bf16 residual, fp32 gamma rows, 32-bit dest, packed bf16 twice: c_u for the
 //      multicast to the down workers, c_ukeep for phase 4).  Gamma comes before the rsqrt so the workers' matmul
-//      needs no statistics; this moves the chain's rounding points (COMPONENT class).
+//      needs no statistics; this moves the chain's rounding points (COMPONENT class).  GR_GAMMA_ROW (TP2's split
+//      front): the gamma tile's row 0 broadcast over the rows (mul_tiles_bcast_rows): its rows are equal, so the
+//      products are the same bits, and the norm core reads only row 0 of the gamma tile's top faces.
 //   3. recip: norm_compute.cpp's reduce of the gathered stats against the AVG scaler, + eps, rsqrt, verbatim (the
 //      same bits as the chain's rsqrt), packed fp32 twice: c_recip_out for the multicast to the workers, c_recip here.
 //   4. normalized' = u * recip (norm_compute's mul_tiles_bcast_cols on u instead of x), packed bf16 for the gate.
@@ -106,14 +108,22 @@ void kernel_main() {
 
             reconfig_data_format(c_res, c_gamma);
             pack_reconfig_data_format(c_u);
+#ifdef GR_GAMMA_ROW
+            mul_bcast_rows_init(c_res, c_gamma);
+#else
             mul_init(c_res, c_gamma);
+#endif
             for (uint32_t wt = 0; wt < width_tiles; wt += block_tiles) {
                 gamma.wait_front(wt + block_tiles);
                 u_row.reserve_back(block_tiles);
                 ukeep.reserve_back(block_tiles);
                 tile_regs_acquire();
                 for (uint32_t i = 0; i < block_tiles; ++i) {
+#ifdef GR_GAMMA_ROW
+                    mul_tiles_bcast_rows(c_res, c_gamma, wt + i, wt + i, i);
+#else
                     mul_tiles(c_res, c_gamma, wt + i, wt + i, i);
+#endif
                 }
                 tile_regs_commit();
                 tile_regs_wait();

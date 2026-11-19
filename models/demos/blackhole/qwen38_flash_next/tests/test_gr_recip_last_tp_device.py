@@ -14,7 +14,9 @@ two gathers are bitwise by construction and checked so:
 - the gathered partials: every device holds the same pages (its own written locally, the peers' through the line);
 - the recip: ``gr_read``'s path normalizes with the same ``rsqrt`` tile, so ``normalized' = u * recip`` is checked
   against the chain's normalized row within one bf16 rounding;
-- trace replay: bitwise the eager call, three times (the semaphores reset inside the program).
+- trace replay: bitwise the eager call, three times (the semaphores reset inside the program);
+- TP2's split front (``SPLIT``: the down projection over 4 x 12 branch workers): its three outputs bitwise the
+  12-worker program's.
 
 ``QWEN38_GR_TIMING=1`` also prints the traced device time of the read with ``gr_read``'s collectives and with this
 front.  TP1 has no line (no collectives to fold): skipped.
@@ -94,6 +96,18 @@ def test_gr_recip_last_front_on_the_line(tp_harness, block):
             )
             owned += [stats_local, want_stats]
             assert_shards_equal(gathered_stats, want_stats, f"GR {block} gathered stats, seed {seed}")
+            # 1b. TP2's split front (the down projection over 4 x 12 branch workers): bitwise the 12-worker program
+            if fused.gr_recip_last.SPLIT:
+                fused.gr_recip_last.SPLIT = False
+                try:
+                    want_front = fused.gr_recip_last.stats_recip_down_gather(device_residual, gamma_rows, down_inject)
+                finally:
+                    fused.gr_recip_last.SPLIT = True
+                owned += list(want_front)
+                for name, got, want in zip(
+                    ("gathered stats", "normalized'", "gathered partials"), (gathered_stats, normalized, gathered), want_front
+                ):
+                    assert_shards_equal(got, want, f"GR {block} split front {name} vs the 12-worker program, seed {seed}")
             # 2. the gathered partials: one set of pages on every device
             pages = download_shards(gathered)
             assert pages[0].shape == (TP_SIZE, 1, 1, fused.gr_read.PARTIAL_WIDTH), pages[0].shape

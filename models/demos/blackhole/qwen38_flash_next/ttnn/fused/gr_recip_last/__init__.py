@@ -13,6 +13,13 @@ TP geometry: ``gr_fold``'s line (TP4's four devices, TP2's two) and ``gr_read``'
 branch at TP4 / TP2); off TP4 the transports' scratch CBs and the two CBs shared by the norm cores and the workers are
 placed first, so the norm cores' and the workers' own CBs stack side by side (the model's L1 buffers fit above them).
 TP1 has no line (``gr_read`` serves).
+
+TP2 runs the split front (``SPLIT``, ``_split_program``): each branch's down projection on its own 6 x 2 rectangle
+of workers (48 in all, one output column tile each, ``branch_reader.cpp`` / ``down_branch_compute.cpp``), the branch-0
+worker of each column folding the four scaled products in branch order, so the outputs stay bitwise the 12-worker
+program's; the norm core's BRISC reads the residual and only gamma's row 0 (``norm_writer.cpp``, the u phase
+broadcasts it, ``GR_GAMMA_ROW``) on NOC_0 while the weight streams use NOC_1. About 51 -> 26 us a call on device.
+TP4 keeps the 12-worker program (``_program``).
 """
 
 from __future__ import annotations
@@ -49,6 +56,16 @@ CB_PROD = 13  # the four scaled partials (fp32)
 CB_ZERO = 14  # the fold's zero tile (fp32)
 WEIGHT_BATCH = 8  # weight tiles per push, as gr_read.normalize_down
 U_BLOCK = 4  # tiles per fp32 dest block on the norm cores
+# TP2's split front (_split_program): the down projection over 4 x 12 branch workers instead of 12
+BRANCH_READER = fp.kernel_source(NAME, "branch_reader.cpp")
+DOWN_BRANCH = fp.kernel_source(NAME, "down_branch_compute.cpp")
+NORM_WRITER = fp.kernel_source(NAME, "norm_writer.cpp")
+KERNELS.update({"branch_reader": BRANCH_READER, "down_branch_compute": DOWN_BRANCH, "norm_writer": NORM_WRITER})
+SPLIT = TP_SIZE == 2  # TP4 keeps its validated 12-worker program (_program)
+SPLIT_WIDTH, SPLIT_HEIGHT = 6, 2  # one branch's workers: 6 x 2 = PARTIAL_TILES
+CB_REMOTE = 15  # the fold worker's landing CB for the other branches' scaled partials (fp32, branches - 1)
+PROD_READY = 7  # program-local semaphore on the fold workers: the other branches' products landed
+RESIDUAL_BATCH = 8  # residual tiles per read barrier on the norm cores
 
 
 def _mcast_reader2(cores, streams, runtime, *, recv, recv2, zero_cb=gr_read.NONE_CB):
@@ -83,6 +100,24 @@ def stats_recip_down_gather(residual, norm_scale, down_inject, *, links: int | N
     gathered_stats = fp.allocate((1, gr_read.BRANCHES, rows, fp.TILE * TP_SIZE), gr_read.BF16, ttnn.TILE_LAYOUT, mesh)
     normalized = fp.allocate((1, 1, rows, gr_read.FLAT_WIDTH), gr_read.BF16, ttnn.TILE_LAYOUT, mesh)
     gathered = fp.allocate((TP_SIZE, 1, rows, gr_read.PARTIAL_WIDTH), gr_read.FP32, ttnn.TILE_LAYOUT, mesh)
+    if SPLIT:
+        program = _split_program(residual, norm_scale, down_inject, gathered_stats, normalized, gathered, links)
+    else:
+        program = _program(residual, norm_scale, down_inject, gathered_stats, normalized, gathered, links)
+    meta = fp.program_meta(
+        NAME,
+        "stats_recip_down_gather",
+        outputs=((gathered_stats, None), (normalized, 3), (gathered, None)),
+    )
+    fp.run_program([residual, norm_scale, down_inject, gathered_stats, normalized, gathered], program, meta=meta)
+    return gathered_stats, normalized, gathered
+
+
+def _program(residual, norm_scale, down_inject, gathered_stats, normalized, gathered, links):
+    """TP4's validated layout: twelve down workers, one per output column tile, each over all four branches."""
+
+    mesh = residual.device()
+    transports = gr_fold.TRANSPORT["partials"][:links]
     n_tiles = gr_read._tiles_wide(down_inject)
     workers, producers, rect = gr_read._rectangle(mesh, 6, 2, rows_above=gr_read.BRANCHES)
     if any(c in transports for c in workers + producers):
@@ -263,17 +298,260 @@ def stats_recip_down_gather(residual, norm_scale, down_inject, *, links: int | N
             page_strides=(1, PT),
         ),
     ]
-    meta = fp.program_meta(
-        NAME,
-        "stats_recip_down_gather",
-        outputs=((gathered_stats, None), (normalized, 3), (gathered, None)),
+    return gr_fold.transport_mesh_program(mesh, phases, semaphores=semaphores, cbs=cbs, kernels=kernels, links=links)
+
+
+def _branch_rectangles(mesh):
+    """TP2's split layout: branch b's twelve workers on the logical rectangle [0, 6) x [2b, 2b + 2) (column tile t =
+    x-major index t), the norm cores on row 2 * BRANCHES (x < BRANCHES), clear of the transports (x 6, 7 on row 0).
+    Returns (workers per branch, norm cores, NoC rectangle per branch)."""
+
+    width, height, branches = SPLIT_WIDTH, SPLIT_HEIGHT, gr_read.BRANCHES
+    grid = mesh.compute_with_storage_grid_size()
+    if grid.x < width or grid.y < branches * height + 1:
+        raise RuntimeError(f"compute grid {grid.x}x{grid.y} cannot hold the split front's {branches} rectangles")
+    noc = gr_read.noc_map(mesh)
+    workers, rects = [], []
+    for b in range(branches):
+        cores = [ttnn.CoreCoord(x, b * height + y) for x in range(width) for y in range(height)]
+        xs = sorted({noc[(c.x, c.y)][0] for c in cores})
+        ys = sorted({noc[(c.x, c.y)][1] for c in cores})
+        if xs != list(range(xs[0], xs[0] + width)) or ys != list(range(ys[0], ys[0] + height)):
+            raise RuntimeError(f"branch {b}'s workers are not a contiguous NoC rectangle: x {xs} y {ys}")
+        workers.append(cores)
+        rects.append((xs[0], ys[0], xs[-1], ys[-1]))
+    producers = [ttnn.CoreCoord(b, branches * height) for b in range(branches)]
+    return workers, producers, rects
+
+
+def _range_set(x0, y0, x1, y1) -> ttnn.CoreRangeSet:
+    return ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(x0, y0), ttnn.CoreCoord(x1, y1))])
+
+
+def _split_program(residual, norm_scale, down_inject, gathered_stats, normalized, gathered, links):
+    """TP2's layout: the down projection split by branch over 4 x 12 workers (one per branch and output column tile:
+    a quarter of the K rows, the weight column and the matmul each), the branch-0 worker of a column folding the four
+    scaled partials in branch order; the norm cores read the residual and gamma on their BRISC's NoC (the workers'
+    weight streams load the other), and only row 0 of the gamma tiles.
+
+    The arithmetic is the 12-worker program's tile for tile, so the outputs are bitwise equal: each branch's dest
+    tile accumulates the same K tiles in the same order, the scale and the fold are the same LLK calls on the same
+    fp32 tiles, and u = x * gamma/4 broadcasts gamma's row 0 over rows that are equal (mul_tiles_bcast_rows). Only
+    the placement and the transfers change."""
+
+    mesh = residual.device()
+    transports = gr_fold.TRANSPORT["partials"][:links]
+    n_tiles = gr_read._tiles_wide(down_inject)
+    branch_workers, producers, rects = _branch_rectangles(mesh)
+    B, HT, ST, PT = gr_read.BRANCHES, gr_read.HIDDEN_TILES, gr_read.STATS_TILES, gr_read.PARTIAL_TILES
+    if len(branch_workers[0]) != PT:
+        raise RuntimeError(f"a branch rectangle holds {len(branch_workers[0])} workers, not one per partial tile ({PT})")
+    folds = branch_workers[0]
+    if any(c in transports for ws in branch_workers for c in ws + producers):
+        raise RuntimeError(f"the transport cores {transports} overlap the front's cores")
+    noc = gr_read.noc_map(mesh)
+    height = B * SPLIT_HEIGHT
+    w_set = _range_set(0, 0, SPLIT_WIDTH - 1, height - 1)  # every worker
+    f_set = _range_set(0, 0, SPLIT_WIDTH - 1, SPLIT_HEIGHT - 1)  # the fold workers (branch 0)
+    s_set = _range_set(0, SPLIT_HEIGHT, SPLIT_WIDTH - 1, height - 1)  # the senders (branches 1..3)
+    p_set = gr_read._core_set(producers)
+    pw_set = w_set.merge(p_set)
+    ps_set = gr_read._core_set(producers + list(transports))
+    ft_set = f_set.merge(gr_read._core_set(list(transports)))
+    T_BF16, T_FP32 = gr_read.TILE_BF16, gr_read.TILE_FP32
+    BF16, FP32 = gr_read.BF16, gr_read.FP32
+    # Addresses in list order (one per CB over its cores, above every CB already placed on any of them): first the
+    # CBs spanning two groups (transport scratch, the u row and recip landing), then the norm cores' and the workers'
+    # own, which stack side by side.
+    cb_specs = [
+        (CB_SSCRATCH, BF16, T_BF16, B, ps_set),
+        (gr_fold.PARTIALS_SCRATCH_CB, FP32, T_FP32, PT, ft_set),
+        (CB_IN0, BF16, T_BF16, HT, pw_set),  # the branch's u row lands here
+        (CB_RECIP_W, FP32, T_FP32, 1, pw_set),  # the branch's recip tile lands here
+        (0, BF16, T_BF16, HT, p_set),
+        (1, BF16, T_BF16, ST, p_set),
+        (2, BF16, T_BF16, 1, p_set),
+        (3, BF16, T_BF16, 1, p_set),
+        (4, FP32, T_FP32, HT, p_set),
+        (5, FP32, T_FP32, 1, p_set),
+        (6, FP32, T_FP32, 1, p_set),
+        (7, BF16, T_BF16, HT, p_set),
+        (CB_U, BF16, T_BF16, HT, p_set),
+        (CB_NOUT, BF16, T_BF16, HT, p_set),
+        (CB_RECIP_OUT, FP32, T_FP32, 1, p_set),
+        (CB_SSCALER, FP32, T_FP32, 1, p_set),
+        (CB_X2, FP32, T_FP32, HT, p_set),
+        (CB_SOUT, BF16, T_BF16, 1, p_set),
+        (CB_REMOTE, FP32, T_FP32, B - 1, w_set),  # the other branches' products land here (fold workers)
+        (CB_W, BF16, T_BF16, HT, w_set),
+        (CB_INTERM, FP32, T_FP32, 1, w_set),
+        (CB_PROD, FP32, T_FP32, 1, w_set),
+        (CB_ZERO, FP32, T_FP32, 1, f_set),
+        (CB_OUT, FP32, T_FP32, 1, f_set),
+    ]
+    cbs = [fp.cb_descriptor(*spec) for spec in cb_specs]
+    # the norm core's reader: the constants, then the gathered stats once the stats transport and the core's own
+    # writer signalled (the gate: links + 1); the residual and gamma come through the core's writer (norm_writer.cpp)
+    reader = gr_read._reader(
+        p_set,
+        [(gathered_stats, 1)],
+        [(gr_read.CONST_SCALER, CB_SSCALER), (gr_read.CONST_SCALER, 2), (gr_read.CONST_COL_SCALAR, 3)],
+        [
+            (
+                core,
+                (
+                    [gr_read._stream(gathered_stats, 1, ST, b * ST, 1, 0, ST)],
+                    [gr_read._bits(1.0), gr_read.AVG_SCALER_BITS, gr_read._bits(gr_read.EPS)],
+                ),
+            )
+            for b, core in enumerate(producers)
+        ],
+        gate=(0, gr_fold.FRONT_STATS_READY, links + 1),
     )
-    fp.run_program(
-        [residual, norm_scale, down_inject, gathered_stats, normalized, gathered],
-        gr_fold.transport_mesh_program(mesh, phases, semaphores=semaphores, cbs=cbs, kernels=kernels, links=links),
-        meta=meta,
+    compute = fp.compute_kernel(
+        STATS_U_RECIP,
+        p_set,
+        [HT, ST, U_BLOCK, CB_U, CB_SSCALER, CB_X2, CB_SOUT, CB_RECIP_OUT, CB_NOUT],
+        defines=[("GR_GAMMA_ROW", "1")],
+        fp32_dest=True,
     )
-    return gathered_stats, normalized, gathered
+
+    def branch_reader(cores, fold):
+        return fp.reader_kernel(
+            BRANCH_READER,
+            cores,
+            [CB_IN0, HT, 0, CB_RECIP_W, RECIP_READY]
+            + ([CB_REMOTE, B - 1, PROD_READY, CB_ZERO] if fold else [gr_read.NONE_CB, 0, 0, gr_read.NONE_CB])
+            + [CB_W]
+            + fp.accessor_args(down_inject),
+            [
+                # worker (b, t): the branch's K rows b * HT .. of output column tile t
+                (core, [down_inject.buffer_address(), HT, b * HT * n_tiles + t, n_tiles, WEIGHT_BATCH])
+                for b, ws in enumerate(branch_workers)
+                if (b == 0) == fold
+                for t, core in enumerate(ws)
+            ],
+        )
+
+    def branch_compute(cores, fold):
+        return fp.compute_kernel(
+            DOWN_BRANCH,
+            cores,
+            [HT, WEIGHT_BATCH, CB_IN0, CB_W, CB_INTERM, CB_RECIP_W, CB_PROD, CB_REMOTE, CB_ZERO, CB_OUT, int(fold), B - 1],
+            fp32_dest=True,
+        )
+
+    # the senders' writer: the scaled partial into the column's fold worker's remote CB at slot b - 1
+    # (gr_read/kernels/mcast_writer.cpp onto one core, without the tiles tensor and the extra stream)
+    sender_runtime = []
+    for b, ws in enumerate(branch_workers[1:], start=1):
+        for t, core in enumerate(ws):
+            x, y = noc[(folds[t].x, folds[t].y)]
+            sender_runtime.append((core, [b - 1, x, y, x, y] + [0] * 8))
+    senders = fp.writer_kernel(
+        gr_read.MCAST_WRITER,
+        s_set,
+        [CB_PROD, CB_REMOTE, 1, 0, gr_read.NONE_CB, PROD_READY] + fp.accessor_args(gathered) * 2,
+        sender_runtime,
+    )
+    p_go, p_scratch, p_done = gr_fold.PARTIALS_SEMAPHORES
+    s_scratch = gr_fold.FRONT_STATS_SCRATCH_SEM
+    accessors = (
+        fp.accessor_args(gathered_stats)
+        + fp.accessor_args(gathered_stats)
+        + fp.accessor_args(normalized)
+        + fp.accessor_args(normalized)
+        + fp.accessor_args(normalized)
+        + fp.accessor_args(normalized)
+        + fp.accessor_args(residual)
+        + fp.accessor_args(norm_scale)
+    )
+
+    def kernels(rank):
+        # the norm cores' writer (norm_writer.cpp): the residual and gamma reads, then the 12-worker program's three
+        # phases: A = the stats tile into the transport, B = the branch's u row into its workers' CB, C = the recip
+        # tile into its workers' recip CB and the normalized' row to the normalized tensor (pages b * HT ..)
+        runtime = []
+        for b, core in enumerate(producers):
+            x, y = noc[(transports[b % links].x, transports[b % links].y)]
+            phase_a = [b // links, x, y, x, y, gathered_stats.buffer_address(), b * TP_SIZE + rank, 1, 0, 0, 0, 1, 1]
+            phase_b = [0, *rects[b], 0, 0, 0, 0, 0, 0, 1, 1]
+            phase_c = [0, *rects[b], 0, 0, 0, normalized.buffer_address(), HT, b * HT, 1, 4]
+            reads = [residual.buffer_address(), HT, b * HT, RESIDUAL_BATCH, norm_scale.buffer_address(), HT, b * HT]
+            runtime.append((core, phase_a + phase_b + phase_c + list(noc[(core.x, core.y)]) + reads))
+        norm_writer = fp.writer_kernel(
+            NORM_WRITER,
+            p_set,
+            [CB_SOUT, CB_SSCRATCH, 1, 1, gr_read.NONE_CB, s_scratch]
+            + [CB_U, CB_IN0, HT, 0, gr_read.NONE_CB, 0]
+            + [CB_RECIP_OUT, CB_RECIP_W, 1, 0, CB_NOUT, RECIP_READY]
+            + [gr_fold.FRONT_STATS_READY, 0, 4]
+            + accessors,
+            runtime,
+        )
+        # the fold workers' writer: the partial tile into transport core (t % links)'s partials scratch slot t // links
+        # and the device's own page 12 * rank + t
+        runtime = []
+        for t, core in enumerate(folds):
+            x, y = noc[(transports[t % links].x, transports[t % links].y)]
+            runtime.append((core, (t // links, (x, y, x, y), (PT * rank + t, 1), (0, 0, 1, 1))))
+        writer = gr_read._mcast_writer(
+            f_set,
+            runtime,
+            src_cb=CB_OUT,
+            dst_cb=gr_fold.PARTIALS_SCRATCH_CB,
+            tiles=1,
+            tiles_tensor=gathered,
+            sem=p_scratch,
+        )
+        return [
+            reader,
+            compute,
+            norm_writer,
+            branch_reader(f_set, True),
+            branch_reader(s_set, False),
+            branch_compute(f_set, True),
+            branch_compute(s_set, False),
+            writer,
+            senders,
+        ]
+
+    semaphores = (
+        [fp.semaphore_descriptor(0, pw_set)]
+        + [fp.semaphore_descriptor(sem, ft_set) for sem in gr_fold.PARTIALS_SEMAPHORES]
+        + [
+            fp.semaphore_descriptor(s_scratch, ps_set),
+            fp.semaphore_descriptor(gr_fold.FRONT_STATS_READY, p_set),
+            fp.semaphore_descriptor(RECIP_READY, pw_set),
+            fp.semaphore_descriptor(PROD_READY, w_set),
+        ]
+    )
+    phases = [
+        gr_fold.Transport(
+            gathered_stats,
+            gathered_stats,
+            CB_SSCRATCH,
+            B,
+            gr_fold.SOURCE_PRODUCERS,
+            "stats",
+            transports,
+            semaphore_ids=(p_go, s_scratch, p_done),
+            consumers=tuple(noc[(c.x, c.y)] for c in producers),
+            consumer_sem=gr_fold.FRONT_STATS_READY,
+        ),
+        gr_fold.Transport(
+            gathered,
+            gathered,
+            gr_fold.PARTIALS_SCRATCH_CB,
+            PT,
+            gr_fold.SOURCE_PRODUCERS,
+            "partials",
+            transports,
+            semaphore_ids=gr_fold.PARTIALS_SEMAPHORES,
+            page_strides=(1, PT),
+        ),
+    ]
+    return gr_fold.transport_mesh_program(mesh, phases, semaphores=semaphores, cbs=cbs, kernels=kernels, links=links)
 
 
 def read_front(residual, gamma_rows, down_inject):

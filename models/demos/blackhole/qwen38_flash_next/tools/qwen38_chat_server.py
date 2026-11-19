@@ -2361,7 +2361,7 @@ def main() -> int:
             f"hardware profile {hardware_profile.lane} has {hardware_profile.tp_size} chips but QWEN38_TP={TP_SIZE}; "
             f"set QWEN38_TP={hardware_profile.tp_size} or pick a {TP_SIZE}-chip profile"
         )
-    # U6: --mtp drafts at every TP (the hybrid TP1 / TP2 chain runs the pass loop eagerly); --lanes stays TP4 only
+    # U6: --mtp drafts at every TP (the hybrid TP1 / TP2 chain: segmented traces, or eager); --lanes stays TP4 only
     if TP_SIZE != 4 and args.prefill_slab is not None:
         raise SystemExit(
             f"--prefill-slab is the TP4 chain's slab; this server runs TP{TP_SIZE}, whose streamed prefill takes its "

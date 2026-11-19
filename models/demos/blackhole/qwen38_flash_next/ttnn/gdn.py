@@ -3305,19 +3305,35 @@ class Qwen38TTNNGDN:
             if rows_state.constants.tile_rows == CHUNK_SIZE:
                 raise ValueError("the 32-row form pads through its accept count (selectors), not a rows padding")
             padding.validate(rows_state.constants.tile_rows)
-            full_hidden = self._all_gather_rows(hidden_rows, rows)
-            z, a, b = self._project_rows(full_hidden, rows_state)
-            conv = self._causal_conv_rows(rows_state)
-            self._make_chunk_inputs(conv, a, b, rows_state, padding=padding)
-            recurrent_output, final_state = self._chunk_rows(rows_state, initial_state=state.recurrent)
-            output = self._gate_and_project_rows(recurrent_output, z, full_hidden, rows_state, full_tile=full_tile)
-            return Qwen38TTNNGDNRowsResult(output, final_state, state, rows_state)
         full_hidden = self._all_gather_rows(hidden_rows, rows)
+        if padding is not None:
+            output, final_state = self._rows_body_padded(full_hidden, rows_state, state, padding, full_tile=full_tile)
+            return Qwen38TTNNGDNRowsResult(output, final_state, state, rows_state)
         # The body between the gather and the result: the chain (``rows_body_composed``) or, on a rows state the
         # verify-rows wrap owns, its two programs around the public recurrence.
         body = self._rows_body()
         output, final_state = body(self, full_hidden, rows_state, state, full_tile=full_tile)
         return Qwen38TTNNGDNRowsResult(output, final_state, state, rows_state)
+
+    def _rows_body_padded(
+        self,
+        full_hidden,
+        rows_state: Qwen38TTNNGDNRowsState,
+        state: Qwen38TTNNGDNState,
+        padding: Qwen38TTNNRowsPadding,
+        *,
+        full_tile: bool = False,
+    ):
+        """The composed rows body (``gdn_rows_wrap.rows_body_composed``) with the padded pass's row masks in the chunk
+        inputs: rows ``padding.real ..`` get beta = g = 0 and zero q / k / v (an identity update).  Returns
+        ``(output, final_state)``."""
+
+        z, a, b = self._project_rows(full_hidden, rows_state)
+        conv = self._causal_conv_rows(rows_state)
+        self._make_chunk_inputs(conv, a, b, rows_state, padding=padding)
+        recurrent_output, final_state = self._chunk_rows(rows_state, initial_state=state.recurrent)
+        output = self._gate_and_project_rows(recurrent_output, z, full_hidden, rows_state, full_tile=full_tile)
+        return output, final_state
 
     def _advance_history_rows(self, rows_state: Qwen38TTNNGDNRowsState, selectors: Qwen38TTNNRowsSelectors) -> None:
         """``history <- window[c : c + 3]`` with ``c = accepted + 1``: one exact 0/1 selection matmul against

@@ -173,14 +173,15 @@ def _slab_forms(slab_state) -> tuple[Any, ...]:
     return tuple(sorted(states, key=lambda state: -int(state.rows)))
 
 
-# Seconds per (eager, layer-major) streamed pass of each form, the whole 48 (+ MTP) layers, at TP2 / TP1: the planner's
-# cost table (``plan_passes(pass_costs=)``).  A pass costs its host enqueue (~9.5 ms per layer at 32 / 128 rows,
-# whatever the rows) or its device time (a 2048-row slab), so a pass of a few rows costs nearly what a 512-row slab
-# does.  Measured on hardware (U8, see the lab note "2026-11-19 - q38fn prefill pad"); a form missing from the table
-# takes the cost interpolated by rows.
+# Seconds per (eager, layer-major) streamed pass of each form, the whole 48 layers, at TP2 / TP1: the planner's cost
+# table (``plan_passes(pass_costs=)``).  The marginal layer-loop time of one more pass of the form after a 2048-row
+# slab (forced plans [2048] + N x form, N = 1 vs 4, min of 2-3 runs; the 2048 entry at contexts 4k-10k), measured on
+# hardware 2026-11-19 at load 1.5-2.4 (U8, the lab note "2026-11-19 - q38fn prefill pad").  Small passes are host
+# enqueue bound, so a pass of a few rows costs a large fraction of a 512-row slab; a form missing from the table takes
+# the cost interpolated by rows.
 PASS_COSTS: dict[int, dict[int, float]] = {
-    2: {CHUNK_ROWS: 0.45, LONG_CHUNK_ROWS: 0.47, 512: 0.62, 2048: 1.90},
-    1: {CHUNK_ROWS: 0.50, LONG_CHUNK_ROWS: 0.53, 512: 0.85, 2048: 3.40},
+    2: {CHUNK_ROWS: 0.23, LONG_CHUNK_ROWS: 0.35, 512: 0.51, 2048: 1.91},
+    1: {CHUNK_ROWS: 0.19, LONG_CHUNK_ROWS: 0.36, 512: 0.91, 2048: 3.43},
 }
 # Costs closer than this are a tie: the plan without a padded pass (then the one with fewer pad rows) wins.
 PASS_COST_TIE_SECONDS = 0.02

@@ -486,12 +486,21 @@ def test_gdn_rows_and_one_row_bodies_are_the_pinned_walks() -> None:
     def walk(node, prefix: str = "self.") -> list[str]:
         return [call.removeprefix(prefix) for call in ordered_calls(node) if call.startswith(prefix + "_")]
 
-    # forward_rows gathers and hands the body to the resolved rows form; the composed body is walked below.
+    # forward_rows gathers and hands the body to the resolved rows form (a padded long pass of the streamed prefill:
+    # the composed body with the pass's row masks); the composed body is walked below.
     assert walk(methods["forward_rows"]) == [
         "_validate_state",
         "_validate_rows_state",
         "_all_gather_rows",
+        "_rows_body_padded",
         "_rows_body",
+    ]
+    assert walk(methods["_rows_body_padded"]) == [
+        "_project_rows",
+        "_causal_conv_rows",
+        "_make_chunk_inputs",
+        "_chunk_rows",
+        "_gate_and_project_rows",
     ]
     assert walk(ast.parse(inspect.getsource(gdn_rows_wrap.rows_body_composed)), "gdn.") == [
         "_project_rows",

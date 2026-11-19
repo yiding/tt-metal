@@ -50,6 +50,7 @@ allocated between the replays of one body.
 
 from __future__ import annotations
 
+import os
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -453,11 +454,186 @@ class Qwen38SegmentedReplay:
         return f"Qwen38SegmentedReplay({self.trace.label!r}, segments={self.trace.segments})"
 
 
+# ------------------------------------------------------------------------------------------- untracked eager regions
+#
+# With TT_METAL_TRACE_ALLOC_TRACKING=1 (the traced chain requires it), every device buffer allocated while traces are
+# registered is inserted into *each* registered trace's unsafe-id set, and every deallocation erased from each
+# (``AllocatorImpl::record_allocation_if_unsafe`` / ``record_deallocation``): O(registered traces) per buffer.  The
+# segmented hybrid chain registers hundreds of traces (TP1: 4 residues x 76 decode segments + the chunk traces), so an
+# eager body that allocates thousands of intermediates (the streamed prefill's layer loop) pays that per buffer.  The
+# tracker's ids are only read by ``verify_before_replay``; the chain verifies once after its captures and replays
+# raw afterwards.  An eager body that frees everything it allocates before any replay can skip the accounting
+# (``corruptible_allocation_scope``) -- :class:`Qwen38UntrackedEagerScope` does, and checks that contract.
+
+STREAMED_PREFILL_TRACKED_ENV = "QWEN38_STREAMED_PREFILL_TRACKED"
+SNAPSHOT_BUFFER_TYPES = ("DRAM", "L1", "L1_SMALL")
+
+
+def streamed_prefill_tracked_from_env() -> bool:
+    """``QWEN38_STREAMED_PREFILL_TRACKED=1``: the traced chain's streamed prefill keeps the tracker's per-buffer
+    accounting (the A/B and debug switch).  Default: it runs in a :class:`Qwen38UntrackedEagerScope`."""
+
+    value = os.environ.get(STREAMED_PREFILL_TRACKED_ENV, "").strip().lower()
+    if value in ("", "0", "false", "no", "off"):
+        return False
+    if value in ("1", "true", "yes", "on"):
+        return True
+    raise ValueError(f"{STREAMED_PREFILL_TRACKED_ENV} must be 0 or 1, got {value!r}")
+
+
+def allocation_snapshot(mesh_device, *, blocks: bool = True) -> dict[str, tuple[int, frozenset | None]]:
+    """Per buffer type (DRAM, L1, L1 small): the allocator's allocated bytes per bank and, with ``blocks``, its
+    allocated blocks ``(address, size)`` (the memory view's block table)."""
+
+    snapshot: dict[str, tuple[int, frozenset | None]] = {}
+    for name in SNAPSHOT_BUFFER_TYPES:
+        view = ttnn.get_memory_view(mesh_device, getattr(ttnn.BufferType, name))
+        allocated = None
+        if blocks:
+            allocated = frozenset(
+                (int(block["address"]), int(block["size"]))
+                for block in view.block_table
+                if block.get("allocated") == "yes"
+            )
+        snapshot[name] = (int(view.total_bytes_allocated_per_bank), allocated)
+    return snapshot
+
+
+def allocation_differences(before: dict, after: dict, *, limit: int = 4) -> list[str]:
+    """What changed between two :func:`allocation_snapshot` results (empty: the same allocations)."""
+
+    differences = []
+    for name, (bytes_before, blocks_before) in before.items():
+        bytes_after, blocks_after = after[name]
+        if bytes_after != bytes_before:
+            differences.append(f"{name}: {bytes_after - bytes_before:+d} B allocated per bank")
+        if blocks_before is not None and blocks_after is not None and blocks_after != blocks_before:
+            added = sorted(blocks_after - blocks_before)
+            removed = sorted(blocks_before - blocks_after)
+            differences.append(
+                f"{name}: {len(added)} block(s) allocated (address, size) {added[:limit]}, "
+                f"{len(removed)} freed {removed[:limit]}"
+            )
+    return differences
+
+
+def _live_unsafe_ids() -> int | None:
+    try:
+        from ttnn._ttnn.operations.trace import get_all_unsafe_tracked_ids
+    except ImportError:  # a ttnn without the tracker
+        return None
+    return len(get_all_unsafe_tracked_ids())
+
+
+class Qwen38UntrackedEagerScope:
+    """An eager region whose allocations the trace allocation tracker does not account
+    (``ttnn.tools.trace_allocation_tracker.corruptible_allocation_scope``), with the checks that keep it safe.
+
+    Contract: nothing allocated inside the scope is alive at a trace replay -- the body replays no trace and frees
+    everything it allocates by its end (the caller runs any replay, e.g. the alignment steps' forced decode steps,
+    before entering the scope).  Checked:
+
+    * while active, ``ttnn._ttnn_execute_trace`` (every replay: the raw ones, ``ttnn.execute_trace``'s and
+      :class:`Qwen38SegmentReplayer`'s) raises :class:`Qwen38SegmentError` instead of replaying;
+    * at exit (the body did not raise): the allocated bytes per bank and the allocated blocks ``(address, size)`` of
+      DRAM, L1 and L1 small equal the entry snapshot's, else :class:`Qwen38SegmentError`.
+
+    ``enabled=False`` is a pass-through (no snapshot, no scope).  ``stats``: the live unsafe ids at entry (a non-zero
+    count keeps every deallocation's O(traces) erase, scope or not), the checks and their host time."""
+
+    def __init__(
+        self,
+        mesh_device,
+        *,
+        label: str = "eager",
+        enabled: bool = True,
+        clock_ns: Callable[[], int] = time.perf_counter_ns,
+    ) -> None:
+        self.mesh_device = mesh_device
+        self.label = label
+        self.enabled = bool(enabled)
+        self.clock_ns = clock_ns
+        self.entry: dict | None = None
+        self.active = False
+        self._replay: Callable[..., Any] | None = None
+        self.stats: dict[str, Any] = {
+            "label": label,
+            "enabled": self.enabled,
+            "live_unsafe_ids_at_entry": None,
+            "checks": 0,
+            "check_ms": 0.0,
+        }
+
+    # the tracker's thread-local scope stack (a no-op without TT_METAL_TRACE_ALLOC_TRACKING=1)
+    def _push(self) -> None:
+        from ttnn.tools.trace_allocation_tracker import TRACE_ALLOC_TRACKING
+
+        if TRACE_ALLOC_TRACKING:
+            from ttnn._ttnn.operations.trace import push_corruptible_allocation_scope
+
+            push_corruptible_allocation_scope(self.mesh_device)
+
+    def _pop(self) -> None:
+        from ttnn.tools.trace_allocation_tracker import TRACE_ALLOC_TRACKING
+
+        if TRACE_ALLOC_TRACKING:
+            from ttnn._ttnn.operations.trace import pop_corruptible_allocation_scope
+
+            pop_corruptible_allocation_scope(self.mesh_device)
+
+    def _refuse_replay(self, mesh_device, trace_id, *args, **kwargs) -> None:
+        raise Qwen38SegmentError(
+            f"trace replay {trace_id!r} inside the untracked eager scope {self.label!r}: run replays before or after it"
+        )
+
+    def check(self, where: str) -> None:
+        """Raise unless the allocations (bytes and blocks) equal the entry snapshot's."""
+
+        started = self.clock_ns()
+        differences = allocation_differences(self.entry, allocation_snapshot(self.mesh_device, blocks=True))
+        self.stats["checks"] += 1
+        self.stats["check_ms"] += (self.clock_ns() - started) / 1e6
+        if differences:
+            raise Qwen38SegmentError(
+                f"untracked eager scope {self.label!r}: allocations made inside it are alive {where} "
+                f"({'; '.join(differences)})"
+            )
+
+    def __enter__(self) -> "Qwen38UntrackedEagerScope":
+        if not self.enabled:
+            return self
+        if self.active or self.entry is not None:
+            raise Qwen38SegmentError(f"untracked eager scope {self.label!r} entered twice")
+        started = self.clock_ns()
+        self.stats["live_unsafe_ids_at_entry"] = _live_unsafe_ids()
+        self.entry = allocation_snapshot(self.mesh_device, blocks=True)
+        self.stats["check_ms"] += (self.clock_ns() - started) / 1e6
+        self._push()
+        self._replay, ttnn._ttnn_execute_trace = ttnn._ttnn_execute_trace, self._refuse_replay
+        self.active = True
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        if not self.enabled:
+            return False
+        self.active = False
+        ttnn._ttnn_execute_trace, self._replay = self._replay, None
+        self._pop()
+        if exc_type is None:
+            self.check("after the scope")
+        return False
+
+    def summary(self) -> dict[str, Any]:
+        return {**self.stats, "check_ms": round(self.stats["check_ms"], 2)}
+
+
 __all__ = [
     "CUT_KINDS",
     "HOST_ROUTED",
     "PAUSE",
     "RESUME",
+    "SNAPSHOT_BUFFER_TYPES",
+    "STREAMED_PREFILL_TRACKED_ENV",
     "Qwen38SegmentCounters",
     "Qwen38SegmentCut",
     "Qwen38SegmentError",
@@ -465,4 +641,8 @@ __all__ = [
     "Qwen38SegmentReplayer",
     "Qwen38SegmentedReplay",
     "Qwen38SegmentedTrace",
+    "Qwen38UntrackedEagerScope",
+    "allocation_differences",
+    "allocation_snapshot",
+    "streamed_prefill_tracked_from_env",
 ]

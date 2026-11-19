@@ -14,6 +14,8 @@ phases asked for (``--phases``):
 * ``devtime``: every residue's segments replayed back to back without servicing the cuts (stale routed sums: run last,
   the state is reset after) -> the device time of one decode step, and each segment alone (blocking);
 * ``sampled``: a seeded sampled request (twice: identical);
+* ``streamed``: long prompts (``--streamed-lengths``, the layer-major streamed prefill), tracked vs untracked
+  (:func:`run_streamed`), logits (``--mtp``: token ids) saved to ``streamed-logits.pt``;
 * ``profile``: one decode step per residue under the tt-metal device profiler (needs ``TT_METAL_DEVICE_PROFILER=1
   TT_METAL_PROFILER_MID_RUN_DUMP=1 TT_METAL_PROFILER_CPP_POST_PROCESS=1`` at process start): per-program device
   durations of the replayed segments, mapped to the ttnn op names recorded while the traces were captured.
@@ -180,7 +182,8 @@ def run_device(args: argparse.Namespace) -> None:
                 mesh,
                 marker=lambda phase: _log("phase", phase=phase),
                 chunked_prefill=True,
-                sampling=True,
+                sampling=not args.mtp,  # the MTP chain: greedy drafting (U6's long-prompt configuration)
+                mtp=args.mtp or None,
                 long_chunks=True,
                 slab_rows=(hybrid_slab_rows() or None) if streamed else None,
                 streamed_prefill_cq=1 if streamed else None,
@@ -265,6 +268,10 @@ def run_device(args: argparse.Namespace) -> None:
                 _log("prefill", **entry)
             torch.save(saved, out / "prefill-logits.pt")
             report["prefill"] = entries
+            save()
+
+        if "streamed" in args.phases:
+            report["streamed"] = run_streamed(args, session, chain, out)
             save()
 
         if "breakdown" in args.phases:
@@ -456,6 +463,159 @@ def device_profile(chain, names: OpNameRecorder | None, session, prompt, out: Pa
     return analyze_profile(programs, runtime_names, residues=len(chain.segment_captures))
 
 
+def _bits(tensor: torch.Tensor) -> torch.Tensor:
+    return tensor.view(torch.int32) if tensor.dtype == torch.float32 else tensor
+
+
+def _streamed_measure(args: argparse.Namespace, session, chain, tokens: list[int]) -> tuple[dict, Any]:
+    """One long prompt: teacher-forced at its last token (the full logits row: the comparison value), or on a chain
+    without the candidate row (the MTP chain) ``complete`` of ``--streamed-steps`` tokens (their ids)."""
+
+    length = len(tokens)
+    if chain.sampling is not None:
+        rows = session.teacher_force(tokens, positions=[length - 1], prefill_mode="chunked", full_logits=True)
+        timing = {"seconds": rows.seconds, "argmax": rows.rows[length - 1][0]}
+        return timing, rows.full_logits[length - 1]
+    session.reset()
+    completion = session.complete(tokens, args.streamed_steps, stop_ids=(), prefill_mode="chunked")
+    timing = {
+        "seconds": completion.ttft_seconds,  # the prefill and the first pass
+        "prefill_seconds": completion.prefill_seconds,
+        "token_ids": completion.token_ids,
+        "mtp": completion.mtp,
+    }
+    return timing, torch.tensor(completion.token_ids, dtype=torch.int64)
+
+
+def _streamed_entry(chain, timing: dict, length: int, mode: str, rep: int, load, layer_types: dict[int, str]) -> dict:
+    stats = chain.prefill_runner.last_stats
+    entry: dict[str, Any] = {
+        "prompt_tokens": length,
+        "mode": mode,
+        "rep": rep,
+        **timing,
+        "load": load,
+        "scope": chain.last_prefill_scope,
+    }
+    if stats is not None:
+        enqueue: dict[str, float] = defaultdict(float)
+        counts: dict[str, int] = defaultdict(int)
+        for timing in stats.layers:
+            kind = layer_types.get(timing.layer_index, "MTP")
+            enqueue[kind] += timing.enqueue_ms
+            counts[kind] += 1
+        entry["streamed"] = stats.summary()
+        entry["enqueue_ms_by_type"] = {kind: round(value, 1) for kind, value in enqueue.items()}
+        entry["enqueue_ms_per_layer"] = {kind: round(enqueue[kind] / counts[kind], 1) for kind in enqueue}
+    return entry
+
+
+def run_streamed(args: argparse.Namespace, session, chain, out: Path) -> dict[str, Any]:
+    """Long prompts (``--streamed-lengths``, the layer-major streamed prefill) teacher-forced at their last token:
+    wall seconds (prefill + the forced last token: the time to first token), the streamed statistics and the host
+    enqueue per layer type (an MTP chain, ``--mtp``: ``complete`` of ``--streamed-steps`` tokens, its time to first
+    token; the token ids compared).  On a chain with traces, alternating ``tracked`` (``chain.streamed_prefill_tracked``: the
+    trace allocation tracker's per-buffer accounting) and ``untracked`` (the untracked eager scope), ``--streamed-reps``
+    each, all bitwise compared; the eager chain runs one mode (``eager``: no traces).  With ``QWEN38_BENCH_PYSPY`` (a
+    py-spy binary) one extra run per mode is sampled (``--native``) to ``pyspy-<mode>.txt`` (not timed)."""
+
+    import subprocess
+
+    document = [int(token) for token in acceptance_record("document")["prompt_token_ids"]]
+    model = chain.built_target.model
+    layer_types = {layer.layer_index: layer.layer_type.name for layer in model.layers}
+    modes = ("tracked", "untracked") if chain.trace_ids() else ("eager",)
+    default = chain.streamed_prefill_tracked
+    entries, saved, bitwise = [], {}, True
+    pyspy = os.environ.get("QWEN38_BENCH_PYSPY")
+    try:
+        for length in args.streamed_lengths:
+            tokens = (document * (length // len(document) + 1))[:length]
+            first = None
+            for rep in range(args.streamed_reps):
+                for mode in modes:
+                    chain.streamed_prefill_tracked = mode == "tracked"
+                    load = os.getloadavg()
+                    timing, value = _streamed_measure(args, session, chain, tokens)
+                    if first is None:
+                        first = saved[length] = value
+                    elif not torch.equal(_bits(value), _bits(first)):
+                        bitwise = False
+                    entry = _streamed_entry(chain, timing, length, mode, rep, load, layer_types)
+                    entries.append(entry)
+                    _log("streamed", **entry)
+            if pyspy:
+                for mode in modes:
+                    chain.streamed_prefill_tracked = mode == "tracked"
+                    seconds = max(entry["seconds"] for entry in entries if entry["mode"] == mode)
+                    target = out / f"pyspy-{mode}-{length}.txt"
+                    command = f"{pyspy} record --native --pid {os.getpid()} --rate 50 --format raw".split()
+                    command += ["--duration", str(max(2, int(seconds * 0.8))), "--output", str(target)]
+                    sampler = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    time.sleep(1.0)
+                    timing, _value = _streamed_measure(args, session, chain, tokens)
+                    sampler.wait(timeout=120)
+                    entry = _streamed_entry(chain, timing, length, mode, -1, os.getloadavg(), layer_types)
+                    entry["pyspy"] = str(target)
+                    entries.append(entry)
+                    _log("streamed_pyspy", **entry)
+        if args.streamed_continuation:
+            continuation = _streamed_continuation(args, session, chain, document, modes, layer_types, entries)
+            torch.save(continuation, out / "continuation-tokens.pt")
+    finally:
+        chain.streamed_prefill_tracked = default
+    torch.save(saved, out / "streamed-logits.pt")
+    summary: dict[str, Any] = {"entries": entries, "bitwise_across_modes_and_reps": bitwise}
+    for length in args.streamed_lengths:
+        for mode in modes:
+            times = [
+                e["seconds"] for e in entries if (e["prompt_tokens"], e["mode"]) == (length, mode) and e["rep"] >= 0
+            ]
+            if times:
+                summary[f"{mode}_{length}_seconds"] = {"min": min(times), "mean": sum(times) / len(times)}
+    return summary
+
+
+def _streamed_continuation(args, session, chain, document, modes, layer_types, entries) -> dict[int, torch.Tensor]:
+    """A second turn: ``--streamed-continuation`` prompt tokens and one generated token, then the long prompt from
+    that unaligned position (the device-held prefix reused): the streamed path's alignment steps are forced decode
+    steps (trace replays), run before the untracked scope.  Per run (``--streamed-continuation-modes``, default each
+    mode once): the time to first token and the tokens, saved per run index for the traced / eager comparison.  The
+    runs are not compared with each other: the session's extend path depends on the requests before it (2026-11-19,
+    run s6: traced run i equals eager run i in every mode, while runs i and j can differ on both chains)."""
+
+    length = args.streamed_lengths[0]
+    head = document[: args.streamed_continuation]
+    tokens = (document * (length // len(document) + 1))[:length]
+    seen: dict[str, list[int]] = {}
+    order = [mode.strip() for mode in args.streamed_continuation_modes.split(",") if mode.strip()]
+    order = order or ["tracked", "untracked"]
+    if any(mode not in ("tracked", "untracked", "eager") for mode in order):
+        raise ValueError(f"--streamed-continuation-modes: tracked / untracked / eager, got {order}")
+    order = [mode if mode in modes else modes[0] for mode in order]  # the eager chain: as many runs, all eager
+    for index, mode in enumerate(order):
+        chain.streamed_prefill_tracked = mode == "tracked"
+        session.reset()
+        first = session.complete(head, 1, stop_ids=(), prefill_mode="chunked")
+        load = os.getloadavg()
+        second = session.complete(
+            head + first.token_ids + tokens, args.streamed_steps, stop_ids=(), prefill_mode="chunked"
+        )
+        timing = {
+            "seconds": second.ttft_seconds,
+            "prefill_seconds": second.prefill_seconds,
+            "prefix_reused": second.prefix_reused,
+            "prefill_tokens": second.prefill_tokens,
+            "token_ids": second.token_ids,
+        }
+        entry = _streamed_entry(chain, timing, length, f"{mode}-continuation", index, load, layer_types)
+        entries.append(entry)
+        _log("streamed_continuation", **entry)
+        seen[f"{index}:{mode}"] = second.token_ids
+    _log("streamed_continuation_runs", distinct=len({tuple(ids) for ids in seen.values()}), tokens=seen)
+    return {index: torch.tensor(ids, dtype=torch.int64) for index, ids in enumerate(seen.values())}
+
+
 def analyze_profile(programs: list[dict[str, Any]], runtime_names: dict[int, tuple[str, str]], *, residues: int):
     """Per program (one device operation of one replayed segment): the max over chips of the kernel duration, mapped
     to the ttnn op and model call site recorded at capture; ranked per decode step."""
@@ -563,7 +723,7 @@ def main(argv: list[str] | None = None) -> int:
         "--phases",
         nargs="*",
         default=["greedy", "breakdown", "devtime"],
-        choices=["greedy", "logits", "prefill", "breakdown", "devtime", "sampled", "profile"],
+        choices=["greedy", "logits", "prefill", "breakdown", "devtime", "sampled", "profile", "streamed"],
     )
     device.add_argument("--prefill-lengths", type=int, nargs="*", default=[128, 300, 509])
     device.add_argument("--steps", type=int, default=64)
@@ -571,6 +731,19 @@ def main(argv: list[str] | None = None) -> int:
     device.add_argument("--replays", type=int, default=8)
     device.add_argument("--allocated-context", type=int, default=32768)
     device.add_argument("--no-streamed", action="store_true", help="no streamed prefill / slab forms")
+    device.add_argument("--streamed-lengths", type=int, nargs="*", default=[4096])
+    device.add_argument("--streamed-reps", type=int, default=2)
+    device.add_argument("--streamed-steps", type=int, default=8, help="tokens generated per long prompt (MTP chain)")
+    device.add_argument(
+        "--streamed-continuation", type=int, default=37, help="a second turn's long prompt after N tokens (0: none)"
+    )
+    device.add_argument(
+        "--streamed-continuation-modes",
+        default="",
+        help="the continuation's runs in order, e.g. untracked,tracked,tracked (default: tracked,untracked; every run is "
+        "eager on the eager chain)",
+    )
+    device.add_argument("--mtp", type=int, default=0, help="open the MTP chain (k drafts; greedy, no candidate row)")
     analyze = sub.add_parser("analyze", help="re-rank a device --phases profile run's saved programs and names")
     analyze.add_argument("--dir", required=True)
     analyze.add_argument("--residues", type=int, default=4)

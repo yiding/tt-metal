@@ -742,3 +742,177 @@ def test_decode_profile_maps_per_device_program_ids_to_the_recorded_ops() -> Non
         ("?", 50.0, 0.5),
     ]
     assert result["named_fraction"] == 0.75
+
+
+# -- the untracked eager scope (the streamed prefill on the traced chain) ---------------------------------------------
+
+
+class FakeAllocator:
+    """``ttnn.get_memory_view`` over a set of allocated ``(address, size)`` blocks per buffer type; the tracker's
+    scope stack as a list."""
+
+    def __init__(self) -> None:
+        self.blocks = {name: {(0, 4096)} for name in segments.SNAPSHOT_BUFFER_TYPES}
+        self.scopes: list = []
+        self.views = 0
+
+    def get_memory_view(self, mesh, buffer_type):
+        self.views += 1
+        blocks = self.blocks[buffer_type]
+        table = [{"address": str(a), "size": str(s), "allocated": "yes"} for a, s in sorted(blocks)]
+        table.append({"address": "999999", "size": "64", "allocated": "no"})  # a free block: ignored
+        return SimpleNamespace(total_bytes_allocated_per_bank=sum(s for _, s in blocks), block_table=table)
+
+
+@pytest.fixture
+def fake_allocator(monkeypatch):
+    import ttnn.tools.trace_allocation_tracker as tracker
+
+    import ttnn
+
+    fake = FakeAllocator()
+    monkeypatch.setattr(segments.ttnn, "get_memory_view", fake.get_memory_view)
+    monkeypatch.setattr(
+        segments.ttnn, "BufferType", SimpleNamespace(**{name: name for name in segments.SNAPSHOT_BUFFER_TYPES})
+    )
+    monkeypatch.setattr(tracker, "TRACE_ALLOC_TRACKING", True)
+    monkeypatch.setattr(
+        ttnn._ttnn.operations.trace, "push_corruptible_allocation_scope", lambda mesh: fake.scopes.append(mesh)
+    )
+    monkeypatch.setattr(ttnn._ttnn.operations.trace, "pop_corruptible_allocation_scope", lambda mesh: fake.scopes.pop())
+    monkeypatch.setattr(ttnn._ttnn.operations.trace, "get_all_unsafe_tracked_ids", lambda: {7})
+    return fake
+
+
+def test_untracked_scope_pushes_the_tracker_scope_and_checks_nothing_survives(fake_allocator) -> None:
+    scope = segments.Qwen38UntrackedEagerScope("mesh", label="streamed prefill")
+    with scope:
+        assert fake_allocator.scopes == ["mesh"] and scope.active
+        fake_allocator.blocks["DRAM"].add((8192, 1024))  # an intermediate ...
+        fake_allocator.blocks["DRAM"].discard((8192, 1024))  # ... freed before the end
+    assert fake_allocator.scopes == [] and not scope.active
+    assert scope.summary()["live_unsafe_ids_at_entry"] == 1 and scope.summary()["checks"] == 1
+
+    leaky = segments.Qwen38UntrackedEagerScope("mesh", label="leaky")
+    with pytest.raises(segments.Qwen38SegmentError, match="alive after the scope"):  # allow-pytest.raises: contract
+        with leaky:
+            fake_allocator.blocks["L1"].add((65536, 2048))
+    assert fake_allocator.scopes == []
+    fake_allocator.blocks["L1"].discard((65536, 2048))
+
+    # same bytes, another block: the block table catches what the byte count cannot
+    swapped = segments.Qwen38UntrackedEagerScope("mesh", label="swapped")
+    with pytest.raises(segments.Qwen38SegmentError, match=r"1 block\(s\) allocated"):  # allow-pytest.raises: contract
+        with swapped:
+            fake_allocator.blocks["DRAM"] = {(12288, 4096)}
+
+    # the body's own error propagates (no check over it), the scope still popped
+    failing = segments.Qwen38UntrackedEagerScope("mesh", label="failing")
+    with pytest.raises(KeyError):  # allow-pytest.raises: the body's error
+        with failing:
+            fake_allocator.blocks["DRAM"].add((1, 1))
+            raise KeyError("body")
+    assert fake_allocator.scopes == []
+
+
+def test_untracked_scope_refuses_every_replay(fake_allocator, fake_ttnn) -> None:
+    """Inside the scope ``ttnn._ttnn_execute_trace`` refuses (the replayer's, the raw and ``ttnn.execute_trace``'s
+    replays all go through it); outside it replays."""
+
+    replayer = segments.Qwen38SegmentReplayer("mesh")
+    scope = segments.Qwen38UntrackedEagerScope("mesh", label="streamed prefill")
+    replayer._enqueue(5)
+    with scope:
+        with pytest.raises(segments.Qwen38SegmentError, match="trace replay 6 inside"):  # allow-pytest.raises: guard
+            replayer._enqueue(6)
+        with pytest.raises(segments.Qwen38SegmentError, match="trace replay 7 inside"):  # allow-pytest.raises: guard
+            segments.ttnn._ttnn_execute_trace("mesh", 7, cq_id=0, blocking=False)
+    replayer._enqueue(8)
+    assert [event[1] for event in fake_ttnn.events if event[0] == "execute"] == [5, 8]
+
+
+def test_disabled_untracked_scope_is_a_pass_through(fake_allocator, fake_ttnn) -> None:
+    scope = segments.Qwen38UntrackedEagerScope("mesh", enabled=False)
+    with scope:
+        assert fake_allocator.scopes == [] and not scope.active
+        fake_allocator.blocks["DRAM"].add((1, 1))
+        segments.ttnn._ttnn_execute_trace("mesh", 3, cq_id=0, blocking=False)
+    assert fake_allocator.views == 0 and ("execute", 3) in fake_ttnn.events
+
+
+def test_streamed_prefill_tracked_env(monkeypatch) -> None:
+    monkeypatch.delenv(segments.STREAMED_PREFILL_TRACKED_ENV, raising=False)
+    assert segments.streamed_prefill_tracked_from_env() is False
+    monkeypatch.setenv(segments.STREAMED_PREFILL_TRACKED_ENV, "1")
+    assert segments.streamed_prefill_tracked_from_env() is True
+    monkeypatch.setenv(segments.STREAMED_PREFILL_TRACKED_ENV, "maybe")
+    with pytest.raises(ValueError):  # allow-pytest.raises: env contract
+        segments.streamed_prefill_tracked_from_env()
+
+
+def test_chain_runs_only_the_streamed_path_untracked(fake_allocator, monkeypatch) -> None:
+    """The chain's ``prefill_runner`` call: untracked when the prompt takes the streamed path (``min_rows`` rows past
+    the alignment steps) on a chain with traces, the alignment steps' forced steps run before the scope (tracked) and
+    the runner from the aligned position; tracked and unchanged otherwise."""
+
+    from models.demos.blackhole.qwen38_flash_next.tools import qwen38_chat_session as session_module
+    from models.demos.blackhole.qwen38_flash_next.tools.qwen38_prefill_driver import (
+        Qwen38PrefillResult,
+        Qwen38PrefillTiming,
+    )
+
+    monkeypatch.setattr(session_module, "TRACE_ALLOC_TRACKING", True)
+    chain = _segmented_chain(SimpleNamespace(segments=3, trace_ids=[1, 2, 3], released=False), head_cursor=1)
+    chain.construction = SimpleNamespace(builder=SimpleNamespace(mesh_device="mesh"))
+    chain.head_trace_ids, chain.tail_trace_ids = [], []
+    chain.chunk_trace_id = chain.long_chunk_trace_id = chain.slab_trace_id = None
+    chain.streamed_prefill_tracked = False
+    calls = []
+
+    def runner(chain_, token_ids, *, forced_step, start_position, ple_context, **kwargs):
+        calls.append((list(token_ids), start_position, ple_context, list(fake_allocator.scopes)))
+        aligned = session_module.alignment_steps(start_position, len(token_ids))
+        for token in token_ids[:aligned]:
+            ple_context = forced_step(token, ple_context)
+        timing = Qwen38PrefillTiming(aligned, 0, 0, (), (), None, 0.0, 1.0)
+        return Qwen38PrefillResult(start_position + len(token_ids), ple_context, timing)
+
+    runner.min_rows = 512
+    chain.prefill_runner = runner
+    steps = []
+
+    def forced_step(token, context):
+        steps.append((token, context, list(fake_allocator.scopes)))
+        return context + 1
+
+    tokens = list(range(600))
+    result = chain.chunk_prefill(tokens, start_position=3, ple_context=0, forced_step=forced_step)
+    assert steps == [(token, token, []) for token in range(29)]  # 3 -> 32: before the scope, tracked
+    assert calls[-1] == (tokens[29:], 32, 29, ["mesh"])
+    assert result.position == 603 and result.ple_context == 29 and result.timing.alignment_steps == 29
+    assert chain.last_prefill_scope["enabled"] and chain.last_prefill_scope["checks"] == 1
+    steps.clear()
+    chain.chunk_prefill(tokens[:300], start_position=3, ple_context=0, forced_step=forced_step)  # the short path
+    assert calls[-1][1:] == (3, 0, []) and len(steps) == 29 and chain.last_prefill_scope is None
+    chain.streamed_prefill_tracked = True  # QWEN38_STREAMED_PREFILL_TRACKED=1
+    chain.chunk_prefill(tokens, start_position=0, ple_context=0, forced_step=forced_step)
+    assert calls[-1][1:] == (0, 0, []) and chain.last_prefill_scope is None
+    chain.streamed_prefill_tracked = False
+    chain.segment_captures = []  # the eager chain: no traces registered
+    chain.chunk_prefill(tokens, start_position=0, ple_context=0, forced_step=forced_step)
+    assert calls[-1][1:] == (0, 0, [])
+
+
+def test_streamed_prefill_body_replays_no_trace() -> None:
+    """The untracked scope's contract on the streamed prefill: its module issues no trace replay (the chain runs the
+    alignment steps' forced steps before the scope; at run time the scope refuses any replay)."""
+
+    import io
+    import tokenize
+    from pathlib import Path
+
+    source = Path(segments.__file__).with_name("streamed_prefill.py").read_text()
+    names = {
+        token.string for token in tokenize.generate_tokens(io.StringIO(source).readline) if token.type == tokenize.NAME
+    }
+    assert not names & {"execute_trace", "_ttnn_execute_trace", "replay", "replay_commit", "Qwen38SegmentReplayer"}

@@ -133,8 +133,17 @@ class Harness:
             )
             if args.slab_rows:
                 construction.builder.enable_prefill_slab(max(args.slab_rows))  # the siblings serve every slab size
+            # The eager hybrid chain (no segmented decode traces, whatever QWEN38_HYBRID_DECODE says): the slab states
+            # and the streamer below are allocated, and their programs compiled, after open, which a traced chain
+            # refuses (program cache misses are forbidden after its captures). The traced chain's streamed prefill is
+            # the decode-trace bench's ``streamed`` phase.
             self.chain = Qwen38TracedChain.open(
-                construction, marker=marker, chunked_prefill=True, sampling=True, long_chunks=True
+                construction,
+                marker=marker,
+                chunked_prefill=True,
+                sampling=True,
+                long_chunks=True,
+                segmented_decode=False,
             )
             chain = self.chain
             model = chain.built_target.model

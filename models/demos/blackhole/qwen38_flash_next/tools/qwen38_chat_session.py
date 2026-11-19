@@ -2065,6 +2065,10 @@ class Qwen38TracedChain:
     # a Qwen38PrefillResult (the streamed layer-major prefill plugs in here); None runs the eager chunk driver.
     prefill_runner: Callable[..., Qwen38PrefillResult] | None = None
     streamed_warm: dict | None = None  # the streamed prefill's warm pass at open (rows, seconds, forms)
+    # The streamed prefill on a chain with traces runs in an untracked eager scope (``untracked_prefill_scope``);
+    # True keeps the trace allocation tracker's per-buffer accounting (QWEN38_STREAMED_PREFILL_TRACKED=1).
+    streamed_prefill_tracked: bool = field(default_factory=segments_module.streamed_prefill_tracked_from_env)
+    last_prefill_scope: dict | None = None  # the last untracked prefill's scope summary (checks, live unsafe ids)
     # The hybrid chain's segmented decode traces (ttnn/segments.py): one segmented capture per GDN ring residue (HEAD |
     # pause | TAIL, cut at every offloaded layer's host-routed MoE), replayed by ``segment_replayer`` which services the
     # cuts (readback read, CPU routed sum, write). Empty: the eager hybrid decode (QWEN38_HYBRID_DECODE=eager).
@@ -2292,12 +2296,7 @@ class Qwen38TracedChain:
         trace ids), or its ``prefill_runner``."""
 
         if self.eager and self.prefill_runner is not None:
-            return self.prefill_runner(
-                self,
-                token_ids,
-                start_position=start_position,
-                ple_context=ple_context,
-                forced_step=forced_step,
+            hooks = dict(
                 following_token=following_token,
                 should_stop=should_stop,
                 between_chunks=between_chunks,
@@ -2305,6 +2304,41 @@ class Qwen38TracedChain:
                 positions=positions,
                 features=features,
             )
+            scope = self.untracked_prefill_scope(token_ids, start_position)
+            self.last_prefill_scope = None
+            if not scope.enabled:
+                return self.prefill_runner(
+                    self,
+                    token_ids,
+                    start_position=start_position,
+                    ple_context=ple_context,
+                    forced_step=forced_step,
+                    **hooks,
+                )
+            # The streamed path on a chain with traces runs untracked (ttnn/segments.py): the alignment steps' forced
+            # decode steps (trace replays) first, tracked; then the streamed body, which replays no trace, in the scope.
+            started_ns = time.perf_counter_ns()
+            aligned = alignment_steps(start_position, len(token_ids))
+            for token in token_ids[:aligned]:
+                ple_context = forced_step(token, ple_context)
+
+            def no_alignment_step(token_id, context):
+                raise Qwen38ChatChainError("the streamed body starts aligned: no forced step in the untracked scope")
+
+            with scope:
+                result = self.prefill_runner(
+                    self,
+                    token_ids[aligned:],
+                    start_position=start_position + aligned,
+                    ple_context=ple_context,
+                    forced_step=no_alignment_step,
+                    **hooks,
+                )
+            self.last_prefill_scope = scope.summary()
+            timing = replace(
+                result.timing, alignment_steps=aligned, wall_ms=(time.perf_counter_ns() - started_ns) / 1e6
+            )
+            return replace(result, timing=timing)
         if self.chunk_trace_id is None and not (self.eager and self.chunk_state is not None):
             raise Qwen38ChatChainError("the chain was opened without the chunk trace")
         return Qwen38ChunkPrefill(
@@ -2333,6 +2367,19 @@ class Qwen38TracedChain:
             features=features,
             **({} if between_chunks is None else {"between_chunks": between_chunks}),
         )
+
+    def untracked_prefill_scope(
+        self, token_ids: Sequence[int], start_position: int
+    ) -> segments_module.Qwen38UntrackedEagerScope:
+        """The ``prefill_runner``'s untracked eager scope: enabled when the prompt takes the streamed path (at least
+        the runner's ``min_rows`` rows past the alignment steps: an eager layer-major body, no trace replays), the
+        chain has registered traces (the tracker's per-buffer cost is O(traces)) and
+        ``streamed_prefill_tracked`` is off."""
+
+        rows = len(token_ids) - alignment_steps(start_position, len(token_ids))
+        streamed = rows >= getattr(self.prefill_runner, "min_rows", float("inf"))
+        enabled = TRACE_ALLOC_TRACKING and streamed and not self.streamed_prefill_tracked and bool(self.trace_ids())
+        return segments_module.Qwen38UntrackedEagerScope(self.mesh, label="streamed prefill", enabled=enabled)
 
     # -- the MTP pass loop primitives (mtp chains) ---------------------------------------------
 

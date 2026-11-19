@@ -16,6 +16,7 @@ A layer's routed experts are passed per call: device group slots (resident or ca
 
 from __future__ import annotations
 
+import os
 import warnings
 from dataclasses import dataclass
 from enum import Enum
@@ -114,6 +115,23 @@ SUPPORTED_ROWS = (
     *range(1, MAX_LANES + 1),
     LONG_PREFILL_CHUNK_ROWS,
 )  # 1 = decode, 5 = MTP verify, 32 = chunk or B lanes, 128
+# moe_compute accumulates in fp32 DEST (``fp32_dest_acc_en=True``; math fidelity stays the op's default LoFi): the
+# user's decision (a) (notes: 2026-11-18 - q38fn numerics, "fp32 DEST in moe_compute"). The bf16 DEST call held the
+# gate/up (K = 2560) and down (K = 640) partial sums in bf16: 6 % per-expert error, 0.9 % with fp32 DEST, the same
+# plan, circular buffers and time. ``QWEN38_MOE_FP32_DEST=0`` restores the bf16 DEST call; read once per process.
+MOE_FP32_DEST_ENV = "QWEN38_MOE_FP32_DEST"
+
+
+def moe_fp32_dest_from_env(environ=None) -> bool:
+    """``QWEN38_MOE_FP32_DEST``: ``1`` (default) or ``0``."""
+
+    value = ((os.environ if environ is None else environ).get(MOE_FP32_DEST_ENV) or "1").strip()
+    if value not in ("0", "1"):
+        raise ValueError(f"{MOE_FP32_DEST_ENV} must be 0 or 1, got {value!r}")
+    return value == "1"
+
+
+MOE_FP32_DEST = moe_fp32_dest_from_env()
 # moe_compute processes the tokens of one expert in 32-token chunks and admits at most
 # TOKEN_SIZE x num_data_parallel_cores x output_height_shard_dim tokens per call; num_data_parallel_cores is
 # the largest d <= 4 dividing both the hidden tile count (80) and the live DRAM bank count (the matmul ring).
@@ -1173,6 +1191,7 @@ class Qwen38TTNNMoE:
             activation_type=MoEActivationFunction.SILU,
             compute_only=False,
             num_shared_experts_per_device=0,
+            fp32_dest_acc_en=MOE_FP32_DEST,
         )
         # Slot 5 matched by buffer: while a graph capture runs, ttnn gives an op's outputs new tensor ids.
         if len(outputs) != 6 or not same_buffer(outputs[5], self.local_combine_output):

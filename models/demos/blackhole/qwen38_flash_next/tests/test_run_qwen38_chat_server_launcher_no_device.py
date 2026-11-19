@@ -117,6 +117,34 @@ def test_long_chunks_and_a_slab_combine_with_mtp(tmp_path, stub_python) -> None:
     assert "accepted for compatibility: the 128-row chunks are the server's default (combines with --mtp)" in launcher
 
 
+def test_mtp_is_on_by_default_at_tp1_and_tp2_and_off_on_four_devices(tmp_path, stub_python) -> None:
+    """The two-card profiles (p150-x2-tp2 / p150-x2-tp1) serve with MTP depth 4 unless told otherwise; ``--mtp 0`` and
+    ``--no-mtp`` turn it off, ``--mtp K`` picks the depth. The four-device profiles keep MTP opt-in."""
+
+    base = ("--checkpoint", str(tmp_path / "checkpoint"), "--cache-root", str(tmp_path / "cache"))
+    base += ("--python", str(stub_python), "--validate-only")
+
+    def server_args(*args: str) -> list[str]:
+        run = run_launcher(tmp_path, *base, *args)
+        assert run.returncode == 0, run.stderr
+        return [line[len("arg=") :] for line in run.stdout.splitlines()[1:]]
+
+    for profile in ("p150-x2-tp2", "p150-x2-tp1"):
+        args = server_args("--profile", profile)
+        assert args[args.index("--mtp") + 1] == "4", args
+        assert "--mtp" not in server_args("--profile", profile, "--mtp", "0")
+        assert "--mtp" not in server_args("--profile", profile, "--no-mtp")
+        args = server_args("--profile", profile, "--mtp", "3")
+        assert args[args.index("--mtp") + 1] == "3", args
+    assert "--mtp" not in server_args("--profile", "p150-line")
+    args = server_args("--profile", "p150-line", "--mtp", "4")
+    assert args[args.index("--mtp") + 1] == "4", args
+    refused = run_launcher(tmp_path, *base, "--profile", "p150-x2-tp2", "--mtp", "2")
+    assert refused.returncode == 2 and "--mtp takes 3, 4 or 5" in refused.stderr, refused.stderr
+    help_text = run_launcher(tmp_path, "--help").stderr
+    assert "--no-mtp" in help_text and "default 4 on p150-x2-tp2 / p150-x2-tp1" in help_text, help_text
+
+
 def test_lanes_and_their_stall_budget_reach_the_server(tmp_path, stub_python) -> None:
     common = ("--profile", "p150-line", "--checkpoint", str(tmp_path / "checkpoint"), "--cache-root", str(tmp_path))
     common += ("--python", str(stub_python), "--mtp", "4", "--no-sampling", "--validate-only")

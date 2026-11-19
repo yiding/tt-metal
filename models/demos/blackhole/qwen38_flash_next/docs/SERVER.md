@@ -95,6 +95,9 @@ start-up gate ([NUMERICS.md](NUMERICS.md)).
 
 ## MTP: `--mtp K`
 
+The launcher (`tools/run_qwen38_chat_server.sh`) turns MTP on at depth 4 by default for the two-card profiles
+(`p150-x2-tp2`, `p150-x2-tp1`); `--mtp 0` or `--no-mtp` serves without it. The four-device profiles keep it opt-in.
+
 The chain also holds the MTP layer and its verify, draft and commit traces. Greedy requests draft through the fused
 verify; on an `--mtp --sampling` server sampled requests draft too, through the split verify, decided per pass by
 exact speculative sampling on the host. `QWEN38_MTP_DEVICE_ACCEPT=1` (default off; needs the split verify) adds a

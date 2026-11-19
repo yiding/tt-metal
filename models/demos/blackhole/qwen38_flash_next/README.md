@@ -73,7 +73,7 @@ Main flags (`run_qwen38_chat_server.sh --help` lists all of them):
 | `--allocated-context N` | 32768 (default), 65536, 131072 or 262144 |
 | `--acceptance`, `--require-json-96` | replay the CPU greedy records at start; refuse to serve unless `json` matches 96/96 |
 | `--prepare-only [--bf4-stage-limit N]` | build the BF4 expert cache, at most N layers per run |
-| `--mtp K` | MTP drafting with K = 3, 4 or 5 drafts; `--mtp 4` is the serving form (off by default) |
+| `--mtp K` | MTP drafting with K = 3, 4 or 5 drafts; `--mtp 4` is the serving form (off by default on the four-device profiles; the two-card `p150-x2-tp2` / `p150-x2-tp1` profiles default to `--mtp 4`; `--mtp 0` or `--no-mtp` turns it off) |
 | `--prefill-slab ROWS` | prefill in slabs ahead of the 128-row chunks; where `moe_compute` refuses the slab in one call (as on main), each layer routes it in 128-token calls |
 | `--no-sampling` | greedy requests only (the default server samples when a request asks for it) |
 | `--stall-seconds N` | exit 1 after N seconds without device progress (default 300; 0 disables) |

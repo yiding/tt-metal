@@ -23,7 +23,10 @@
 #   --cache-root DIR        the converted weights, the BF4 expert cache, the model I/O cache, the JIT cache and the run
 #                           directories (about 23 GB for 32k plus 69 GB of BF4 experts on the first start)
 #   --allocated-context N   32768 (default) | 65536 | 131072 | 262144
-#   --mtp K                 multi-token-prediction drafting depth, 3, 4 or 5 (off by default; greedy chunked-mode requests draft, and with --sampling sampled ones too)
+#   --mtp K                 multi-token-prediction drafting depth, 3, 4 or 5 (greedy chunked-mode requests draft, and
+#                           with --sampling sampled ones too); default 4 on p150-x2-tp2 / p150-x2-tp1, off on the
+#                           four-device profiles; --mtp 0 turns it off
+#   --no-mtp                the same as --mtp 0
 #   --long-chunks           accepted for compatibility: the 128-row chunks are the server's default (combines with --mtp)
 #   --prefill-slab ROWS     prefill in slabs of ROWS rows (a multiple of 128 in 256..2048; the MoE serves the multiples of 512)
 #                           ahead of the 128-row chunks (off by default; implies --long-chunks; combines with --mtp)
@@ -71,9 +74,9 @@ readonly SERVER="$HERE/qwen38_chat_server.py"
 readonly DEVICE_ROOT=/dev/tenstorrent
 
 die() { printf 'run_qwen38_chat_server: %s\n' "$*" >&2; exit 2; }
-usage() { sed -n '2,59p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+usage() { sed -n '2,62p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 
-profile= instance=0 devices= checkpoint= cache_root= allocated_context=32768 mtp= port=8000 host=0.0.0.0 long_chunks=
+profile= instance=0 devices= checkpoint= cache_root= allocated_context=32768 mtp=default port=8000 host=0.0.0.0 long_chunks=
 prefill_slab=
 acceptance= acceptance_prompts= require_json_96= acceptance_only= prepare_only= bf4_stage_limit=
 serve_seconds= python= validate_only= prefill_mode=chunked sampling=1 stall_seconds=300 lanes= lanes_stall_budget=
@@ -87,6 +90,7 @@ while [[ $# -gt 0 ]]; do
         --cache-root) cache_root=${2-}; shift 2 ;;
         --allocated-context) allocated_context=${2-}; shift 2 ;;
         --mtp) mtp=${2-}; shift 2 ;;
+        --no-mtp) mtp=0; shift ;;
         --long-chunks) long_chunks=1; shift ;;
         --prefill-slab) prefill_slab=${2-}; shift 2 ;;
         --no-sampling) sampling=; shift ;;
@@ -227,8 +231,12 @@ args=(
     --host "$host" --port "$port"
 )
 [[ -z "$devices" ]] || args+=(--device-nodes "$devices")
-if [[ -n "$mtp" ]]; then
-    [[ "$mtp" == 3 || "$mtp" == 4 || "$mtp" == 5 ]] || die "--mtp takes 3, 4 or 5, got $mtp"
+if [[ "$mtp" == default ]]; then
+    # TP1 / TP2 serve with MTP drafting at depth 4 (the validated hybrid form); the four-device profiles keep it opt-in
+    if [[ "$tp" != 4 ]]; then mtp=4; else mtp=0; fi
+fi
+if [[ "$mtp" != 0 ]]; then
+    [[ "$mtp" == 3 || "$mtp" == 4 || "$mtp" == 5 ]] || die "--mtp takes 3, 4 or 5 (0 or --no-mtp: off), got $mtp"
     args+=(--mtp "$mtp")
 fi
 [[ -z "$long_chunks" ]] || args+=(--long-chunks)
@@ -261,7 +269,7 @@ fi
 
 printf 'run_qwen38_chat_server: checkout %s (%s) head %s%s\n' "$REPO_ROOT" "$(git -C "$REPO_ROOT" rev-parse --abbrev-ref HEAD 2>/dev/null)" "$head" "$([[ "$dirty" == 0 ]] || printf ' (%s modified files)' "$dirty")" >&2
 printf 'run_qwen38_chat_server: python %s, ttnn extension %s\n' "$python" "$extension" >&2
-printf 'run_qwen38_chat_server: profile %s devices %s TP%s context %s run %s\n' "$hardware_profile" "$visible_devices" "$tp" "$allocated_context" "$run_dir" >&2
+printf 'run_qwen38_chat_server: profile %s devices %s TP%s context %s MTP %s run %s\n' "$hardware_profile" "$visible_devices" "$tp" "$allocated_context" "$([[ "$mtp" == 0 ]] && printf off || printf 'depth %s' "$mtp")" "$run_dir" >&2
 [[ -z "${QWEN38_DENSE_WEIGHT_DTYPE:-}" ]] || printf 'run_qwen38_chat_server: QWEN38_DENSE_WEIGHT_DTYPE=%s (resident dense matmul weights; default bf8)\n' "$QWEN38_DENSE_WEIGHT_DTYPE" >&2
 if [[ -n "$serve_seconds" ]]; then
     exec timeout --signal=TERM "$serve_seconds" "$python" "$SERVER" "${args[@]}"

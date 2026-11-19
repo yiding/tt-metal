@@ -57,7 +57,9 @@ from models.demos.blackhole.qwen38_flash_next.tools.qwen38_prefill_driver import
     Qwen38PrefillTiming,
     alignment_steps,
     chunk_accepts,
+    lead_in_rows,
     long_chunk_count,
+    require_tile_aligned_long_forms,
     slab_count,
 )
 from models.demos.blackhole.qwen38_flash_next.ttnn import gdn as gdn_module
@@ -173,13 +175,16 @@ def plan_passes(
     slab_state: Any | None,
     pad_token_id: int = CHUNK_PAD_TOKEN_ID,
 ) -> list[Qwen38StreamedPass]:
-    """The chunked driver's plan of a 32-aligned prefill of ``tokens`` from ``position``: slabs, then 128-row chunks,
-    then full 32-row chunks and one padded tail (accept ``r - 1``).  ``slab_state`` may be a sequence of slab states
-    of different row counts (layer-major only): the largest slabs first, then each smaller one on the remainder."""
+    """The chunked driver's plan of a 32-aligned prefill of ``tokens`` from ``position``: full 32-row chunks up to
+    ``P % 128 == 0`` when slabs or 128-row chunks follow (``lead_in_rows``), slabs, then 128-row chunks, then full
+    32-row chunks and one padded tail (accept ``r - 1``).  ``slab_state`` may be a sequence of slab states of different
+    row counts (layer-major only): the largest slabs first, then each smaller one on the remainder."""
 
     tokens = list(tokens)
-    plan: list[tuple[str, Any, int, int]] = []
-    left = len(tokens)
+    long_forms = long_chunk_state is not None or slab_state is not None
+    lead = lead_in_rows(position, len(tokens)) if tokens and long_forms else 0
+    plan: list[tuple[str, Any, int, int]] = [("short", chunk_state, CHUNK_ROWS, lead // CHUNK_ROWS)]
+    left = len(tokens) - lead
     for state in _slab_forms(slab_state):
         rows = int(state.rows)
         count = slab_count(left, slab_rows=rows)
@@ -192,8 +197,9 @@ def plan_passes(
     offset = 0
     for kind, state, rows, count in plan:
         for _ in range(count):
+            accepted = CHUNK_ROWS - 1 if kind == "short" else None  # the lead-in: full 32-row chunks
             passes.append(
-                Qwen38StreamedPass(kind, state, tuple(tokens[offset : offset + rows]), rows, None, offset, position)
+                Qwen38StreamedPass(kind, state, tuple(tokens[offset : offset + rows]), rows, accepted, offset, position)
             )
             offset += rows
             position += rows
@@ -203,6 +209,7 @@ def plan_passes(
         passes.append(Qwen38StreamedPass("short", chunk_state, padded, len(real), accepted, offset, position))
         offset += len(real)
         position += CHUNK_ROWS
+    require_tile_aligned_long_forms((item.kind, item.position) for item in passes)
     return passes
 
 

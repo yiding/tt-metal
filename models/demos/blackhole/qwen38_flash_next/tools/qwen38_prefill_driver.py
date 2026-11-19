@@ -5,10 +5,11 @@
 32), the padded tail, the hand-off.
 
 :meth:`Qwen38ChunkPrefill.run` prefills ``token_ids`` from ``start_position``: forced steps up to ``P % 32 == 0``,
-the chunk carry seeded from the decode buffers, slabs and 128-row chunks where the chain captured them, full 32-row
-chunks (accept scalar 31), one padded tail chunk (accept scalar ``r - 1``), then ``finish_prefill`` from the 32-row
-state.  Each chunk's host inputs are prepared while the previous chunk replays.  An event every ``event_interval``
-chunks (or ``event_rows`` rows) bounds the run-ahead, and ``between_chunks`` runs after each such event.  The eager
+the chunk carry seeded from the decode buffers, full 32-row chunks up to ``P % 128 == 0`` when slabs or 128-row chunks
+follow (:func:`lead_in_rows`), slabs and 128-row chunks where the chain captured them, full 32-row chunks (accept
+scalar 31), one padded tail chunk (accept scalar ``r - 1``), then ``finish_prefill`` from the 32-row state.  Each
+chunk's host inputs are prepared while the previous chunk replays.  An event every ``event_interval`` chunks (or
+``event_rows`` rows) bounds the run-ahead, and ``between_chunks`` runs after each such event.  The eager
 seed and hand-off run only after a device synchronize: their transients must not land in a running trace's addresses.
 Per-chunk replay times are blocking replays, recorded only with ``time_each_chunk``.
 
@@ -40,6 +41,31 @@ def alignment_steps(start_position: int, count: int) -> int:
     """Tokens teacher-forced through the decode traces before the first chunk: up to the next multiple of 32."""
 
     return min(count, (CHUNK_ROWS - start_position % CHUNK_ROWS) % CHUNK_ROWS)
+
+
+def lead_in_rows(position: int, count: int) -> int:
+    """The rows of a ``count``-token prefill from ``position`` (P % 32 == 0) that run as full 32-row chunks ahead of its
+    slabs and 128-row chunks: up to the next multiple of 128, or every full 32-row chunk when the prompt ends first.
+
+    A 128-row chunk and a slab write their compressed QSA index rows as whole cache tiles from tile P / 128
+    (``qsa.derive_qsa_chunk_inputs``: ``paged_fill_cache``), so they must start at P % 128 == 0. From P % 128 == 64 a
+    128-row chunk would write its 32 blocks over blocks P / 4 - 16 .. P / 4 + 15 and leave its own blocks to whatever
+    the cache held (the previous request's: a prefix-reusing second turn depended on the turns before it). The 32-row
+    form writes its blocks one by one, at any P % 32 == 0."""
+
+    if isinstance(position, bool) or type(position) is not int or position < 0 or position % CHUNK_ROWS:
+        raise ValueError(f"a chunk plan starts at a non-negative multiple of {CHUNK_ROWS}, got {position!r}")
+    if isinstance(count, bool) or type(count) is not int or count < 0:
+        raise ValueError(f"prefill row count must be a non-negative int, got {count!r}")
+    return min(-position % LONG_CHUNK_ROWS, count - count % CHUNK_ROWS)
+
+
+def require_tile_aligned_long_forms(kinds_and_positions) -> None:
+    """Every slab and 128-row chunk of a plan starts at P % 128 == 0 (see :func:`lead_in_rows`)."""
+
+    for kind, position in kinds_and_positions:
+        if kind != "short" and position % LONG_CHUNK_ROWS:
+            raise AssertionError(f"a {kind} chunk must start at P % {LONG_CHUNK_ROWS} == 0, got P = {position}")
 
 
 def long_chunk_count(count: int, *, long_chunks: bool) -> int:
@@ -312,17 +338,29 @@ class Qwen38ChunkPrefill:
             ple_context = self.forced_step(token, ple_context)
         position = start_position + aligned
         remaining = tokens[aligned:]
-        slabs = slab_count(len(remaining), slab_rows=self.slab_rows or None)
-        after_slabs = len(remaining) - slabs * self.slab_rows
+        # Full 32-row chunks up to P % 128 == 0 ahead of the slabs and 128-row chunks (a slab needs the long state).
+        lead = lead_in_rows(position, len(remaining)) if self.long_chunk_state is not None and remaining else 0
+        slabs = slab_count(len(remaining) - lead, slab_rows=self.slab_rows or None)
+        after_slabs = len(remaining) - lead - slabs * self.slab_rows
         long_chunks = long_chunk_count(after_slabs, long_chunks=self.long_chunk_state is not None)
-        accepts = chunk_accepts(after_slabs - long_chunks * LONG_CHUNK_ROWS)
-        # The chunk sequence: (chunk state, kind, rows, accept scalar or None): the slabs, then the long chunks,
-        # then the 32-row chunks and the padded tail.
+        accepts = [CHUNK_ROWS - 1] * (lead // CHUNK_ROWS) + chunk_accepts(after_slabs - long_chunks * LONG_CHUNK_ROWS)
+        # The chunk sequence: (chunk state, kind, rows, accept scalar or None): the lead-in 32-row chunks, the slabs,
+        # the long chunks, then the 32-row chunks and the padded tail.
         plan: list[tuple[Any, str, list[int], int | None]] = [
-            (self.slab_state, "slab", remaining[self.slab_rows * index : self.slab_rows * (index + 1)], None)
+            (self.chunk_state, "short", remaining[CHUNK_ROWS * index : CHUNK_ROWS * (index + 1)], CHUNK_ROWS - 1)
+            for index in range(lead // CHUNK_ROWS)
+        ]
+        offset = lead
+        plan += [
+            (
+                self.slab_state,
+                "slab",
+                remaining[offset + self.slab_rows * index : offset + self.slab_rows * (index + 1)],
+                None,
+            )
             for index in range(slabs)
         ]
-        offset = slabs * self.slab_rows
+        offset += slabs * self.slab_rows
         plan += [
             (
                 self.long_chunk_state,
@@ -340,8 +378,14 @@ class Qwen38ChunkPrefill:
                 remaining[offset + CHUNK_ROWS * index : offset + CHUNK_ROWS * (index + 1)],
                 accepted,
             )
-            for index, accepted in enumerate(accepts)
+            for index, accepted in enumerate(accepts[lead // CHUNK_ROWS :])
         ]
+        cursor = position
+        kinds_and_positions = []
+        for _state, kind, plan_rows, _accepted in plan:
+            kinds_and_positions.append((kind, cursor))
+            cursor += len(plan_rows)
+        require_tile_aligned_long_forms(kinds_and_positions)
         verify_ms = None
         handoff_ms = 0.0
         replay_ms: list[float] = []
@@ -537,6 +581,8 @@ __all__ = [
     "Qwen38PrefillTiming",
     "alignment_steps",
     "chunk_accepts",
+    "lead_in_rows",
     "long_chunk_count",
+    "require_tile_aligned_long_forms",
     "slab_count",
 ]

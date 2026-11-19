@@ -227,23 +227,30 @@ def setup(monkeypatch):
 
 @pytest.mark.parametrize("count", (0, 31, 32, 127, 128, 160, 255, 256, 300, 600, 1000))
 @pytest.mark.parametrize("forms", ("short", "long", "slab"))
-def test_plan_is_the_chunk_drivers(count: int, forms: str) -> None:
+@pytest.mark.parametrize("position", (0, 64))
+def test_plan_is_the_chunk_drivers(count: int, forms: str, position: int) -> None:
     short, long, slab = chunk_states()
     long_state = long if forms in ("long", "slab") else None
     slab_state = slab if forms == "slab" else None
     passes = streamed_module.plan_passes(
-        list(range(count)), 64, chunk_state=short, long_chunk_state=long_state, slab_state=slab_state
+        list(range(count)), position, chunk_state=short, long_chunk_state=long_state, slab_state=slab_state
     )
-    slabs = driver_module.slab_count(count, slab_rows=256 if slab_state else None)
-    after = count - 256 * slabs
+    # full 32-row chunks up to P % 128 == 0 ahead of the slabs and 128-row chunks (their compressed QSA rows are
+    # written as whole cache tiles from P / 128)
+    lead = driver_module.lead_in_rows(position, count) if count and long_state is not None else 0
+    slabs = driver_module.slab_count(count - lead, slab_rows=256 if slab_state else None)
+    after = count - lead - 256 * slabs
     longs = driver_module.long_chunk_count(after, long_chunks=long_state is not None)
-    accepts = driver_module.chunk_accepts(after - LONG_CHUNK_ROWS * longs)
-    assert [p.kind for p in passes] == ["slab"] * slabs + ["long"] * longs + ["short"] * len(accepts)
+    accepts = [31] * (lead // 32) + driver_module.chunk_accepts(after - LONG_CHUNK_ROWS * longs)
+    lead_chunks = lead // 32
+    expected = ["short"] * lead_chunks + ["slab"] * slabs + ["long"] * longs + ["short"] * (len(accepts) - lead_chunks)
+    assert [p.kind for p in passes] == expected
     assert [p.accepted for p in passes if p.kind == "short"] == accepts
     assert sum(p.real_rows for p in passes) == count
     assert all(len(p.tokens) == p.rows for p in passes)
     # every pass starts where the previous one's rows end (the padded tail's rows are past the prompt)
-    assert [p.position for p in passes] == [64 + p.start for p in passes]
+    assert [p.position for p in passes] == [position + p.start for p in passes]
+    assert all(p.position % LONG_CHUNK_ROWS == 0 for p in passes if p.kind != "short")
     tokens = [t for p in passes for t in p.tokens[: p.real_rows]]
     assert tokens == list(range(count))
 

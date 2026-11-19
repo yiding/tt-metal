@@ -224,8 +224,11 @@ def test_driver_runs_the_long_chunks_ahead_of_the_32_row_chunks_and_the_tail(dri
     result = driver.prefill.run(tokens, start_position=start, ple_context=None)
     aligned = driver_module.alignment_steps(start, count)
     remaining = count - aligned
-    long_chunks = remaining // 128
-    accepts = driver_module.chunk_accepts(remaining - 128 * long_chunks)
+    # full 32-row chunks up to P % 128 == 0 first: a 128-row chunk writes its compressed QSA rows as cache tile P / 128
+    lead = driver_module.lead_in_rows(start + aligned, remaining) if remaining else 0
+    long_chunks = (remaining - lead) // 128
+    tail = driver_module.chunk_accepts(remaining - lead - 128 * long_chunks)
+    accepts = [31] * (lead // 32) + tail
     assert result.position == start + count
     timing = result.timing
     assert (timing.long_chunks, timing.chunks, timing.tail_rows) == (long_chunks, len(accepts), remaining % 32)
@@ -241,8 +244,10 @@ def test_driver_runs_the_long_chunks_ahead_of_the_32_row_chunks_and_the_tail(dri
     body = log[head + len(expected_verify) : -3]
     rows_written = [(entry[1], entry[2]) for entry in body if entry[0] == "prepare"]
     replays = [entry[1] for entry in body if entry[0] == "replay"]
-    assert replays == [LONG_TRACE_ID] * long_chunks + [TRACE_ID] * len(accepts)
-    assert [rows for rows, _ in rows_written] == [128] * long_chunks + [32] * len(accepts)
+    assert replays == [TRACE_ID] * (lead // 32) + [LONG_TRACE_ID] * long_chunks + [TRACE_ID] * len(tail)
+    assert [rows for rows, _ in rows_written] == [32] * (lead // 32) + [128] * long_chunks + [32] * len(tail)
+    starts = [start + aligned + sum(rows for rows, _ in rows_written[:index]) for index in range(len(rows_written))]
+    assert all(at % 128 == 0 for at, (rows, _) in zip(starts, rows_written) if rows == 128)
     assert all(entry[3] is None for entry in body if entry[0] == "eager")  # no MTP rows in this driver
     written = [token for _, rows in rows_written for token in rows]
     real = tokens[aligned:]

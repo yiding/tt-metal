@@ -715,10 +715,14 @@ def test_driver_runs_slabs_then_long_then_short_chunks(prefill_fakes, start: int
     result = prefill.run(tokens, start_position=start, ple_context=None)
     aligned = driver_module.alignment_steps(start, count)
     remaining = count - aligned
-    slabs = remaining // SLAB
-    long = (remaining - slabs * SLAB) // 128
-    short = math.ceil((remaining - slabs * SLAB - long * 128) / 32)
-    plan = [SLAB] * slabs + [128] * long + [32] * short
+    # full 32-row chunks up to P % 128 == 0 first: slabs and 128-row chunks write compressed QSA rows as whole tiles
+    lead = driver_module.lead_in_rows(start + aligned, remaining) if remaining else 0
+    slabs = (remaining - lead) // SLAB
+    long = (remaining - lead - slabs * SLAB) // 128
+    short = lead // 32 + math.ceil((remaining - lead - slabs * SLAB - long * 128) / 32)
+    plan = [32] * (lead // 32) + [SLAB] * slabs + [128] * long + [32] * (short - lead // 32)
+    starts = [start + aligned + sum(plan[:index]) for index in range(len(plan))]
+    assert all(at % 128 == 0 for at, rows in zip(starts, plan) if rows != 32)
     writes = [call for call in calls if call[0] == "prepare"]
     assert [call[1] for call in writes] == plan
     assert [token for call in writes for token in call[2]][:remaining] == tokens[aligned:]
@@ -735,6 +739,50 @@ def test_driver_runs_slabs_then_long_then_short_chunks(prefill_fakes, start: int
     if remaining:
         assert resets[0] == ("reset", "state", 32) and (slabs == 0 or ("reset", "state", SLAB) in resets)
         assert calls[-2:] == [("finish", 32, start + count), ("synchronize",)]
+
+
+def test_lead_in_rows_reach_the_next_compressed_index_tile() -> None:
+    lead = driver_module.lead_in_rows
+    assert [lead(0, 1000), lead(128, 1000), lead(32, 1000), lead(64, 300), lead(96, 300)] == [0, 0, 96, 64, 32]
+    # a prompt ending before the tile: its full 32-row chunks (the padded tail stays the tail)
+    assert [lead(64, 63), lead(64, 50), lead(64, 31), lead(64, 0)] == [32, 32, 0, 0]
+    for position, count in ((5, 100), (-32, 100), (64, -1), (True, 1)):
+        with pytest.raises(ValueError):
+            lead(position, count)
+
+
+@pytest.mark.parametrize("start", [0, 5, 32, 37, 64, 96, 100, 128, 200])
+@pytest.mark.parametrize("count", [1, 40, 127, 160, 300, SLAB + 200, 2 * SLAB + 300])
+def test_slabs_and_long_chunks_start_on_a_compressed_index_tile(prefill_fakes, start: int, count: int) -> None:
+    """A prefix-reusing turn prefills from any position; every slab and 128-row chunk still starts at P % 128 == 0.
+    Their compressed QSA index rows are written as whole cache tiles from P / 128: from P % 128 == 64 a 128-row chunk
+    overwrote blocks P / 4 - 16 .. and left its own blocks to the previous request's values (2026-11-19: a second turn
+    after ``reset()`` depended on the turns before it)."""
+
+    tokens = list(range(1000, 1000 + count))
+    prefill = driver_module.Qwen38ChunkPrefill(
+        prefill_fakes.model,
+        "mesh",
+        "state",
+        STATES[32],
+        None,
+        forced_step=prefill_fakes.forced_step,
+        long_chunk_state=STATES[128],
+        slab_state=STATES[SLAB],
+    )
+    result = prefill.run(tokens, start_position=start, ple_context=None)
+    assert result.position == start + count
+    aligned = driver_module.alignment_steps(start, count)
+    writes = [call for call in prefill_fakes.log if call[0] == "prepare"]
+    position = start + aligned
+    for call in writes:
+        if call[1] != 32:
+            assert position % 128 == 0, (start, count, [w[1] for w in writes])
+        position += call[1]
+    assert [token for call in writes for token in call[2]][: count - aligned] == tokens[aligned:]
+    # the 32-row chunks ahead of the first long form are full (accept 31): only the tail writes an accept scalar
+    accepted = [call for call in prefill_fakes.log if call[0] == "accepted"]
+    assert accepted == ([("accepted", 32, (count - aligned) % 32 - 1)] if (count - aligned) % 32 else [])
 
 
 def test_driver_prepares_the_next_slab_while_the_current_one_replays(prefill_fakes) -> None:

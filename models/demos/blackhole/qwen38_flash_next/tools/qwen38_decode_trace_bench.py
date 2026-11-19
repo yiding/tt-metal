@@ -16,6 +16,9 @@ phases asked for (``--phases``):
 * ``sampled``: a seeded sampled request (twice: identical);
 * ``streamed``: long prompts (``--streamed-lengths``, the layer-major streamed prefill), tracked vs untracked
   (:func:`run_streamed`), logits (``--mtp``: token ids) saved to ``streamed-logits.pt``;
+* ``repeat``: second-turn repeatability (:func:`run_repeat`): identical two-turn conversations after ``reset()``, the
+  second turn extending the device-held prefix from an unaligned position (``--repeat-lengths``: the chunk driver
+  below the streamed threshold, the streamed prefill above), must give identical tokens and bitwise logits (raises);
 * ``profile``: one decode step per residue under the tt-metal device profiler (needs ``TT_METAL_DEVICE_PROFILER=1
   TT_METAL_PROFILER_MID_RUN_DUMP=1 TT_METAL_PROFILER_CPP_POST_PROCESS=1`` at process start): per-program device
   durations of the replayed segments, mapped to the ttnn op names recorded while the traces were captured.
@@ -273,6 +276,12 @@ def run_device(args: argparse.Namespace) -> None:
         if "streamed" in args.phases:
             report["streamed"] = run_streamed(args, session, chain, out)
             save()
+
+        if "repeat" in args.phases:
+            report["repeat"] = run_repeat(args, session, chain, out)
+            save()
+            if not report["repeat"]["identical"]:
+                raise AssertionError(f"second turns after reset() differ: {report['repeat']['differences']}")
 
         if "breakdown" in args.phases:
             session.reset()
@@ -576,13 +585,92 @@ def run_streamed(args: argparse.Namespace, session, chain, out: Path) -> dict[st
     return summary
 
 
+def run_repeat(args: argparse.Namespace, session, chain, out: Path) -> dict[str, Any]:
+    """Identical requests after ``session.reset()`` give identical results.  Per ``--repeat-lengths`` L,
+    ``--repeat-runs`` conversations: reset, a first request of the document's first ``--repeat-head`` tokens (one
+    token generated), then a second request extending it (the device-held prefix reused, so the prefill starts at an
+    unaligned position) by L document tokens, ``--repeat-steps`` tokens generated.  Every run's tokens and, on a
+    chain with the sampling tail, the full logits of the second prompt's last token must equal the first run's,
+    bitwise.  On a traced chain the runs alternate tracked / untracked streamed prefill (the eager chain: eager).  The
+    first run's logits per length are saved to ``repeat-logits.pt`` (the traced / eager comparison: ``compare``).
+
+    2026-11-19: the second turn depended on the requests before it -- the 128-row chunks and slabs of a prefill from
+    P % 128 != 0 wrote their compressed QSA index rows over earlier blocks and left their own blocks to the previous
+    request's values (the planners now lead with 32-row chunks up to P % 128 == 0: ``lead_in_rows``)."""
+
+    from models.demos.blackhole.qwen38_flash_next.tools.qwen38_chat_session import RESIDUE_CLASSES
+
+    document = [int(token) for token in acceptance_record("document")["prompt_token_ids"]]
+    head = document[: args.repeat_head]
+    modes = ("tracked", "untracked") if chain.trace_ids() else ("eager",)
+    default = chain.streamed_prefill_tracked
+    entries: list[dict[str, Any]] = []
+    differences: list[dict[str, Any]] = []
+    saved: dict[int, torch.Tensor] = {}
+    try:
+        for length in args.repeat_lengths:
+            tokens = (document * (length // len(document) + 1))[:length]
+            reference = None
+            for run in range(args.repeat_runs):
+                mode = modes[run % len(modes)]
+                chain.streamed_prefill_tracked = mode == "tracked"
+                session.reset()
+                first = session.complete(head, 1, stop_ids=(), prefill_mode="chunked")
+                prompt = head + first.token_ids + tokens
+                load = os.getloadavg()
+                second = session.complete(prompt, 1, stop_ids=(), prefill_mode="chunked")
+                logits = None
+                if session.sampling is not None:
+                    logits = session.sampling.read_full_logits((len(prompt) - 1) % RESIDUE_CLASSES)
+                generated = list(second.token_ids)
+                if args.repeat_steps > 1 and len(generated) == 1:
+                    more = session.complete(prompt + generated, args.repeat_steps - 1, stop_ids=())
+                    generated += list(more.token_ids)
+                entry = {
+                    "length": length,
+                    "run": run,
+                    "mode": mode,
+                    "load": load,
+                    "first": first.token_ids,
+                    "prefix_reused": second.prefix_reused,
+                    "prefill_tokens": second.prefill_tokens,
+                    "prefill_seconds": round(second.prefill_seconds, 3),
+                    "ttft_seconds": round(second.ttft_seconds, 3),
+                    "forced": second.prefill_forced_tokens,
+                    "chunks": second.prefill_chunks,
+                    "long_chunks": second.prefill_long_chunks,
+                    "slabs": second.prefill_slabs,
+                    "tokens": generated,
+                }
+                if reference is None:
+                    reference = (first.token_ids, generated, logits)
+                    if logits is not None:
+                        saved[length] = logits
+                else:
+                    same_tokens = (first.token_ids, generated) == reference[:2]
+                    same_logits = logits is None or torch.equal(_bits(logits), _bits(reference[2]))
+                    entry["identical"] = same_tokens and same_logits
+                    if not entry["identical"]:
+                        difference = {"length": length, "run": run, "mode": mode, "tokens_equal": same_tokens}
+                        if logits is not None:
+                            difference["max_abs_logit_difference"] = float((logits - reference[2]).abs().max())
+                        differences.append(difference)
+                entries.append(entry)
+                _log("repeat", **entry)
+    finally:
+        chain.streamed_prefill_tracked = default
+    torch.save(saved, out / "repeat-logits.pt")
+    summary = {"identical": not differences, "differences": differences, "entries": entries}
+    _log("repeat_summary", identical=not differences, differences=differences)
+    return summary
+
+
 def _streamed_continuation(args, session, chain, document, modes, layer_types, entries) -> dict[int, torch.Tensor]:
     """A second turn: ``--streamed-continuation`` prompt tokens and one generated token, then the long prompt from
     that unaligned position (the device-held prefix reused): the streamed path's alignment steps are forced decode
     steps (trace replays), run before the untracked scope.  Per run (``--streamed-continuation-modes``, default each
-    mode once): the time to first token and the tokens, saved per run index for the traced / eager comparison.  The
-    runs are not compared with each other: the session's extend path depends on the requests before it (2026-11-19,
-    run s6: traced run i equals eager run i in every mode, while runs i and j can differ on both chains)."""
+    mode once): the time to first token and the tokens, saved per run index for the traced / eager comparison and
+    compared across runs (``streamed_continuation_runs``: one distinct sequence; the ``repeat`` phase is the gate)."""
 
     length = args.streamed_lengths[0]
     head = document[: args.streamed_continuation]
@@ -723,8 +811,14 @@ def main(argv: list[str] | None = None) -> int:
         "--phases",
         nargs="*",
         default=["greedy", "breakdown", "devtime"],
-        choices=["greedy", "logits", "prefill", "breakdown", "devtime", "sampled", "profile", "streamed"],
+        choices=["greedy", "logits", "prefill", "breakdown", "devtime", "sampled", "profile", "streamed", "repeat"],
     )
+    device.add_argument("--repeat-head", type=int, default=37, help="the first request's prompt tokens (repeat)")
+    device.add_argument(
+        "--repeat-lengths", type=int, nargs="*", default=[300, 4096], help="the second request's added tokens (repeat)"
+    )
+    device.add_argument("--repeat-runs", type=int, default=3)
+    device.add_argument("--repeat-steps", type=int, default=8, help="tokens generated by the second request (repeat)")
     device.add_argument("--prefill-lengths", type=int, nargs="*", default=[128, 300, 509])
     device.add_argument("--steps", type=int, default=64)
     device.add_argument("--teacher-steps", type=int, default=32)

@@ -476,14 +476,46 @@ def _bits(tensor: torch.Tensor) -> torch.Tensor:
     return tensor.view(torch.int32) if tensor.dtype == torch.float32 else tensor
 
 
+def _pad_modes(args: argparse.Namespace) -> tuple[str, ...]:
+    """The streamed prefill planner's modes to run (``--prefill-pad``): ``on`` (the runner's cost table: padded long
+    passes) and / or ``off`` (the chunked driver's plan)."""
+
+    return ("on", "off") if args.prefill_pad == "both" else (args.prefill_pad,)
+
+
+def _set_pad_mode(chain, mode: str, costs) -> None:
+    chain.prefill_runner.pass_costs = costs if mode == "on" else None
+
+
+def _logit_difference(a: torch.Tensor, b: torch.Tensor) -> dict[str, Any]:
+    """Max / mean abs difference, KL(a || b) and the argmax of two full logits rows (a: the reference)."""
+
+    a, b = a.float().reshape(-1), b.float().reshape(-1)
+    log_a, log_b = torch.log_softmax(a, dim=-1), torch.log_softmax(b, dim=-1)
+    return {
+        "max_abs": float((a - b).abs().max()),
+        "mean_abs": float((a - b).abs().mean()),
+        "kl": float((log_a.exp() * (log_a - log_b)).sum()),
+        "argmax_equal": int(a.argmax()) == int(b.argmax()),
+        "top20_overlap": len(set(a.topk(20).indices.tolist()) & set(b.topk(20).indices.tolist())),
+        "bitwise": torch.equal(_bits(a.contiguous()), _bits(b.contiguous())),
+    }
+
+
 def _streamed_measure(args: argparse.Namespace, session, chain, tokens: list[int]) -> tuple[dict, Any]:
     """One long prompt: teacher-forced at its last token (the full logits row: the comparison value), or on a chain
-    without the candidate row (the MTP chain) ``complete`` of ``--streamed-steps`` tokens (their ids)."""
+    without the candidate row (the MTP chain) ``complete`` of ``--streamed-steps`` tokens (their ids).  With
+    ``--streamed-greedy N`` the sampling chain also generates N greedy tokens after the prompt (untimed)."""
 
     length = len(tokens)
     if chain.sampling is not None:
         rows = session.teacher_force(tokens, positions=[length - 1], prefill_mode="chunked", full_logits=True)
         timing = {"seconds": rows.seconds, "argmax": rows.rows[length - 1][0]}
+        stats = chain.prefill_runner.last_stats
+        if args.streamed_greedy:
+            completion = session.complete(tokens, args.streamed_greedy, stop_ids=(), prefill_mode="chunked")
+            timing["greedy_token_ids"] = list(completion.token_ids)
+            chain.prefill_runner.last_stats = stats  # the teacher-forced prefill's statistics
         return timing, rows.full_logits[length - 1]
     session.reset()
     completion = session.complete(tokens, args.streamed_steps, stop_ids=(), prefill_mode="chunked")
@@ -535,24 +567,33 @@ def run_streamed(args: argparse.Namespace, session, chain, out: Path) -> dict[st
     layer_types = {layer.layer_index: layer.layer_type.name for layer in model.layers}
     modes = ("tracked", "untracked") if chain.trace_ids() else ("eager",)
     default = chain.streamed_prefill_tracked
+    costs = chain.prefill_runner.pass_costs
     entries, saved, bitwise = [], {}, True
+    pad_saved: dict[tuple[int, str], Any] = {}
+    pad_greedy: dict[tuple[int, str], list[int]] = {}
     pyspy = os.environ.get("QWEN38_BENCH_PYSPY")
     try:
         for length in args.streamed_lengths:
             tokens = (document * (length // len(document) + 1))[:length]
-            first = None
             for rep in range(args.streamed_reps):
                 for mode in modes:
-                    chain.streamed_prefill_tracked = mode == "tracked"
-                    load = os.getloadavg()
-                    timing, value = _streamed_measure(args, session, chain, tokens)
-                    if first is None:
-                        first = saved[length] = value
-                    elif not torch.equal(_bits(value), _bits(first)):
-                        bitwise = False
-                    entry = _streamed_entry(chain, timing, length, mode, rep, load, layer_types)
-                    entries.append(entry)
-                    _log("streamed", **entry)
+                    for pad in _pad_modes(args):
+                        _set_pad_mode(chain, pad, costs)
+                        chain.streamed_prefill_tracked = mode == "tracked"
+                        load = os.getloadavg()
+                        timing, value = _streamed_measure(args, session, chain, tokens)
+                        if (length, pad) not in pad_saved:
+                            pad_saved[length, pad] = value
+                            pad_greedy[length, pad] = timing.get("greedy_token_ids") or timing.get("token_ids")
+                            if pad == _pad_modes(args)[0]:
+                                saved[length] = value
+                        elif not torch.equal(_bits(value), _bits(pad_saved[length, pad])):
+                            bitwise = False
+                        entry = _streamed_entry(chain, timing, length, mode, rep, load, layer_types)
+                        entry["pad"] = pad
+                        entries.append(entry)
+                        _log("streamed", **entry)
+            _set_pad_mode(chain, "on", costs)
             if pyspy:
                 for mode in modes:
                     chain.streamed_prefill_tracked = mode == "tracked"
@@ -573,15 +614,36 @@ def run_streamed(args: argparse.Namespace, session, chain, out: Path) -> dict[st
             torch.save(continuation, out / "continuation-tokens.pt")
     finally:
         chain.streamed_prefill_tracked = default
+        chain.prefill_runner.pass_costs = costs
     torch.save(saved, out / "streamed-logits.pt")
     summary: dict[str, Any] = {"entries": entries, "bitwise_across_modes_and_reps": bitwise}
     for length in args.streamed_lengths:
         for mode in modes:
-            times = [
-                e["seconds"] for e in entries if (e["prompt_tokens"], e["mode"]) == (length, mode) and e["rep"] >= 0
-            ]
-            if times:
-                summary[f"{mode}_{length}_seconds"] = {"min": min(times), "mean": sum(times) / len(times)}
+            for pad in _pad_modes(args):
+                times = [
+                    e["seconds"]
+                    for e in entries
+                    if (e["prompt_tokens"], e["mode"], e.get("pad")) == (length, mode, pad) and e["rep"] >= 0
+                ]
+                if times:
+                    key = f"{mode}_{length}_seconds" + ("" if args.prefill_pad != "both" else f"_pad_{pad}")
+                    summary[key] = {"min": min(times), "mean": sum(times) / len(times)}
+    if args.prefill_pad == "both":
+        # the padded plan against the chunked driver's plan, per length (the MTP chain: its token ids only)
+        torch.save({f"{length}-{pad}": value for (length, pad), value in pad_saved.items()}, out / "pad-ab.pt")
+        comparison = {}
+        for length in args.streamed_lengths:
+            off, on = pad_saved[length, "off"], pad_saved[length, "on"]
+            item: dict[str, Any] = {
+                "tokens_off": pad_greedy[length, "off"],
+                "tokens_on": pad_greedy[length, "on"],
+            }
+            item["tokens_equal"] = item["tokens_off"] == item["tokens_on"]
+            if off.dtype.is_floating_point:
+                item.update(_logit_difference(off, on))
+            comparison[length] = item
+            _log("pad_ab", length=length, **item)
+        summary["pad_ab"] = comparison
     return summary
 
 
@@ -681,26 +743,47 @@ def _streamed_continuation(args, session, chain, document, modes, layer_types, e
     if any(mode not in ("tracked", "untracked", "eager") for mode in order):
         raise ValueError(f"--streamed-continuation-modes: tracked / untracked / eager, got {order}")
     order = [mode if mode in modes else modes[0] for mode in order]  # the eager chain: as many runs, all eager
-    for index, mode in enumerate(order):
+    costs = chain.prefill_runner.pass_costs
+    runs = [(mode, pad) for mode in order for pad in _pad_modes(args)]
+    logits_by_pad: dict[str, Any] = {}
+    for index, (mode, pad) in enumerate(runs):
+        _set_pad_mode(chain, pad, costs)
         chain.streamed_prefill_tracked = mode == "tracked"
         session.reset()
         first = session.complete(head, 1, stop_ids=(), prefill_mode="chunked")
         load = os.getloadavg()
-        second = session.complete(
-            head + first.token_ids + tokens, args.streamed_steps, stop_ids=(), prefill_mode="chunked"
-        )
+        prompt = head + first.token_ids + tokens
+        steps = 1 if session.sampling is not None else args.streamed_steps
+        second = session.complete(prompt, steps, stop_ids=(), prefill_mode="chunked")
+        stats = chain.prefill_runner.last_stats
+        generated = list(second.token_ids)
+        if session.sampling is not None:
+            from models.demos.blackhole.qwen38_flash_next.tools.qwen38_chat_session import RESIDUE_CLASSES
+
+            # the prompt's last row's full logits (the padded vs unpadded comparison), then the rest of the tokens
+            logits_by_pad.setdefault(pad, session.sampling.read_full_logits((len(prompt) - 1) % RESIDUE_CLASSES))
+            if args.streamed_steps > 1 and len(generated) == 1:
+                generated += list(
+                    session.complete(prompt + generated, args.streamed_steps - 1, stop_ids=()).token_ids
+                )
         timing = {
             "seconds": second.ttft_seconds,
             "prefill_seconds": second.prefill_seconds,
             "prefix_reused": second.prefix_reused,
             "prefill_tokens": second.prefill_tokens,
-            "token_ids": second.token_ids,
+            "token_ids": generated,
         }
+        chain.prefill_runner.last_stats = stats  # the second turn's prefill
         entry = _streamed_entry(chain, timing, length, f"{mode}-continuation", index, load, layer_types)
+        entry["pad"] = pad
+        entry["stats_plan"] = None if stats is None else list(stats.pass_rows)
         entries.append(entry)
         _log("streamed_continuation", **entry)
-        seen[f"{index}:{mode}"] = second.token_ids
+        seen[f"{index}:{mode}:{pad}"] = generated
+    chain.prefill_runner.pass_costs = costs
     _log("streamed_continuation_runs", distinct=len({tuple(ids) for ids in seen.values()}), tokens=seen)
+    if len(logits_by_pad) == 2:
+        _log("pad_ab_continuation", **_logit_difference(logits_by_pad["off"], logits_by_pad["on"]))
     return {index: torch.tensor(ids, dtype=torch.int64) for index, ids in enumerate(seen.values())}
 
 
@@ -838,6 +921,16 @@ def main(argv: list[str] | None = None) -> int:
         "eager on the eager chain)",
     )
     device.add_argument("--mtp", type=int, default=0, help="open the MTP chain (k drafts; greedy, no candidate row)")
+    device.add_argument(
+        "--prefill-pad",
+        choices=("on", "off", "both"),
+        default="on",
+        help="the streamed prefill planner: on (padded long passes, the runner's cost table), off (the chunked "
+        "driver's plan) or both (each prompt under both, compared: pad_ab)",
+    )
+    device.add_argument(
+        "--streamed-greedy", type=int, default=0, help="greedy tokens after each long prompt (sampling chain; untimed)"
+    )
     analyze = sub.add_parser("analyze", help="re-rank a device --phases profile run's saved programs and names")
     analyze.add_argument("--dir", required=True)
     analyze.add_argument("--residues", type=int, default=4)

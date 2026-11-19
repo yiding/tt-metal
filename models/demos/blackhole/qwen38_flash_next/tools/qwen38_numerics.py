@@ -54,10 +54,38 @@ def acceptance_record(name: str) -> dict[str, Any]:
     raise SystemExit(f"no acceptance record {name!r} in {ACCEPTANCE}")
 
 
+LONG_PROMPT_TAIL = "json"
+LONG_PROMPT_FILLER = ("document", "refactor", "story", "code", "summary", "chat", "prose", "math", "list", "fact")
+
+
+def long_prompt_ids(length: int) -> list[int]:
+    """``long<N>``: an N-token prompt for long-context measurements (U8): complete turns of the acceptance records
+    (prompt ids + generated ids, ``LONG_PROMPT_FILLER`` cycled) cut to ``N - len(tail)`` tokens, then the
+    ``LONG_PROMPT_TAIL`` record's prompt; its generated ids are the continuation."""
+
+    tail = [int(t) for t in acceptance_record(LONG_PROMPT_TAIL)["prompt_token_ids"]]
+    turns = []
+    for name in LONG_PROMPT_FILLER:
+        record = acceptance_record(name)
+        turns.append([int(t) for t in record["prompt_token_ids"]] + [int(t) for t in record["generated_token_ids"]])
+    if length <= len(tail):
+        raise SystemExit(f"long{length}: shorter than the {LONG_PROMPT_TAIL} tail ({len(tail)} tokens)")
+    filler: list[int] = []
+    while len(filler) < length - len(tail):
+        for turn in turns:
+            filler.extend(turn)
+    return filler[: length - len(tail)] + tail
+
+
 def forced_tokens(prompt: str, continuation: int) -> tuple[list[int], int]:
     """The teacher-forced sequence: the record's prompt ids then ``continuation`` tokens of its generated ids (the
-    oracle's own greedy stream for ``json``); returns (tokens, prompt length)."""
+    oracle's own greedy stream for ``json``); returns (tokens, prompt length). ``long<N>``: :func:`long_prompt_ids`
+    with the tail record's generated ids."""
 
+    if prompt.startswith("long") and prompt[4:].isdigit():
+        ids = long_prompt_ids(int(prompt[4:]))
+        record = acceptance_record(LONG_PROMPT_TAIL)
+        return ids + [int(t) for t in record["generated_token_ids"][:continuation]], len(ids)
     record = acceptance_record(prompt)
     ids = [int(t) for t in record["prompt_token_ids"]]
     return ids + [int(t) for t in record["generated_token_ids"][:continuation]], len(ids)
@@ -958,17 +986,33 @@ FIX_SETS = {
     # the numerics fixes' runtime gates (module constants read at every call), for A/B passes on one chain
     "main": {"ple": False},
     "ple": {"ple": True},
+    # the streamed prefill's padded remainder pass (U8) off / on: the chain's prefill runner's pass costs
+    "pad-off": {"ple": True, "pad": False},
+    "pad-on": {"ple": True, "pad": True},
 }
 
 
-def apply_fix_set(name: str) -> None:
+_DEFAULT_PASS_COSTS: dict[int, Any] = {}
+
+
+def apply_fix_set(name: str, chain=None) -> None:
     """Set this process's numerics-fix gates (``ple.PER_BRANCH_NORM_GAMMA``): ``main`` = the behavior before the
-    fixes. A measurement knob of this tool, not a serving option."""
+    fixes; ``pad-off`` / ``pad-on`` turn the streamed prefill's padded remainder pass off / on (the chain's prefill
+    runner's ``pass_costs``). A measurement knob of this tool, not a serving option."""
 
     from models.demos.blackhole.qwen38_flash_next.ttnn import ple
 
     gates = FIX_SETS[name]
     ple.PER_BRANCH_NORM_GAMMA = gates["ple"]
+    pad = gates.get("pad")
+    runner = getattr(chain, "prefill_runner", None)
+    if pad is not None:
+        if runner is None or not hasattr(runner, "pass_costs"):
+            raise SystemExit(f"fix set {name} needs the streamed prefill (--streamed)")
+        default = _DEFAULT_PASS_COSTS.setdefault(id(runner), runner.pass_costs)
+        if pad and default is None:
+            raise SystemExit("the chain's streamed prefill has no pass costs (padding disabled at open)")
+        runner.pass_costs = default if pad else None
     _log("fix_set", name=name, **gates)
 
 
@@ -1096,7 +1140,7 @@ def run_device(args: argparse.Namespace) -> None:
             for fixes in args.fix_sets or [None]:
                 set_out = out if fixes is None else out / fixes
                 if fixes is not None:
-                    apply_fix_set(fixes)
+                    apply_fix_set(fixes, chain)
                 for prompt in args.prompts or []:
                     set_tokens, set_prompt_len = forced_tokens(prompt, args.continuation)
                     set_first = set_prompt_len - 1 if args.from_prompt_end else 0
@@ -1114,10 +1158,12 @@ def run_device(args: argparse.Namespace) -> None:
                         {int(p): row.float() for p, row in rows.full_logits.items()}, set_out / prompt / "logits.pt"
                     )
                     save_routing(set_out / prompt / "routing.pt", {"prompt": prompt, "tokens": set_tokens})
+                    stats = getattr(chain.prefill_runner, "last_stats", None)
                     _log(
                         "prompt_done",
                         fixes=fixes,
                         prompt=prompt,
+                        plan=None if stats is None else stats.summary().get("pass_rows"),
                         positions=len(rows.full_logits),
                         seconds=round(time.monotonic() - prompt_started, 1),
                     )

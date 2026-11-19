@@ -13,7 +13,11 @@
 - token: one decode token = ``routed`` on all virtual layers with R=1 (the plan's 48 x top-10 target);
 - per-call R = 1 / 5 / 32 (R = 5 rows share 5 of their 10 experts, MTP-verify-like);
 - overhead: the Python wrapper alone (R = 0) and a cache-hot R = 1 call (same experts every time);
-- interference: a torch op on torch's own intra-op threads right before every call, and sleeping workers.
+- interference: a torch op on torch's own intra-op threads right before every call, and sleeping workers;
+- rows sweep (``--rows-sweep``, default 1 5 32 128): per-call time at prefill-like row counts, routed either by a
+  captured routing (``--routing-capture``: the expert-balance tool's ``captures/*.pt``, ``idx [48, S, 10]``; windows of
+  consecutive rows of a random layer) or by a skewed synthetic one (per-call lognormal expert popularity, sigma 2:
+  ~36 / 120 / 230 distinct experts at 5 / 32 / 128 rows, close to real routing's ~30 / 110 / 245).
 """
 
 from __future__ import annotations
@@ -124,6 +128,46 @@ def bench_engine(cpu: Qwen38CpuMoE, virtual: int, args) -> dict:
     return result
 
 
+def _skewed_routing(generator, rows, sigma=2.0):
+    weights = torch.exp(torch.randn(512, generator=generator) * sigma)
+    idx = torch.stack([torch.multinomial(weights, 10, replacement=False, generator=generator) for _ in range(rows)])
+    scores = torch.rand(rows, 10, generator=generator) + 0.05
+    return idx.to(torch.int32), (scores / scores.sum(1, keepdim=True)).float()
+
+
+def bench_rows(cpu: Qwen38CpuMoE, virtual: int, args) -> dict:
+    """Per-call time at the ``--rows-sweep`` row counts (bf16 hidden), GB/s over the distinct experts' bytes."""
+
+    g = torch.Generator().manual_seed(3)
+    capture = torch.load(args.routing_capture)["idx"] if args.routing_capture else None
+    result = {}
+    for rows in args.rows_sweep:
+        hidden = torch.randn(rows, 2560).to(torch.bfloat16)
+        out = torch.empty(rows, 2560)
+        calls = max(20, min(args.calls, 4000 // rows))
+        times, experts = [], []
+        for i in range(calls + 3):
+            if capture is not None:
+                layer = int(torch.randint(0, capture.shape[0], (1,), generator=g))
+                start = int(torch.randint(0, capture.shape[1] // rows, (1,), generator=g)) * rows
+                idx = capture[layer, start : start + rows].to(torch.int32)
+                sc = torch.rand(rows, 10, generator=g) + 0.05
+                sc = (sc / sc.sum(1, keepdim=True)).float()
+            else:
+                idx, sc = _skewed_routing(g, rows)
+            t0 = time.perf_counter()
+            cpu.routed(i % virtual, hidden, idx, sc, out=out)
+            if i >= 3:
+                times.append(time.perf_counter() - t0)
+                experts.append(int(idx.unique().numel()))
+        st = _stats(times)
+        st["distinct_experts"] = statistics.mean(experts)
+        st["GBps"] = st["distinct_experts"] * EXPERT_BYTES / (st["median_us"] * 1e-6) / 1e9
+        st["TFLOPs"] = rows * 10 * 3 * 2560 * 640 * 2 / (st["median_us"] * 1e-6) / 1e12
+        result[f"R{rows}"] = st
+    return result
+
+
 def bench_interference(cpu: Qwen38CpuMoE, virtual: int, args) -> dict:
     """Per-call R=1 time when a torch op ran on torch's intra-op threads just before, and with sleeping workers."""
 
@@ -176,6 +220,9 @@ def main():
     parser.add_argument("--order", type=int, default=None, help="unit order: 0 largest first, 1 expert-major")
     parser.add_argument("--no-interference", action="store_true", help="skip the torch/sleep interference runs")
     parser.add_argument("--torch-threads", type=int, nargs="+", default=[24, 8])
+    parser.add_argument("--rows-sweep", type=int, nargs="*", default=[1, 5, 32, 128])
+    parser.add_argument("--routing-capture", default=None, help="captured routing (.pt with idx [48, S, 10])")
+    parser.add_argument("--only-rows", action="store_true", help="only the rows sweep")
     parser.add_argument("--json", default=None)
     args = parser.parse_args()
 
@@ -201,13 +248,27 @@ def main():
                 cpu.set_prefetch(args.prefetch)
             if args.order is not None:
                 cpu.set_order(args.order)
-            r = bench_engine(cpu, args.virtual_layers, args)
-            if not args.no_interference:
+            r = {"threads": cpu.threads} if args.only_rows else bench_engine(cpu, args.virtual_layers, args)
+            if args.rows_sweep:
+                r["rows"] = bench_rows(cpu, args.virtual_layers, args)
+            if not args.no_interference and not args.only_rows:
                 r["interference"] = bench_interference(cpu, args.virtual_layers, args)
         r["pin"] = args.pin
         r["prefetch"] = args.prefetch
         r["order"] = args.order
         results.append(r)
+        if args.rows_sweep:
+            print(
+                f"threads={threads:2d} rows sweep: "
+                + " | ".join(
+                    f"R{k[1:]} {v['median_us'] / 1e3:.3f} ms ({v['distinct_experts']:.0f} exp, {v['GBps']:.0f} GB/s, "
+                    f"{v['TFLOPs']:.2f} TFLOP/s)"
+                    for k, v in r["rows"].items()
+                ),
+                flush=True,
+            )
+        if args.only_rows:
+            continue
         tok = r["token"]
         print(
             f"threads={threads:2d} token {tok['median_us'] / 1e3:6.2f} ms (p10 {tok['p10_us'] / 1e3:.2f}, "

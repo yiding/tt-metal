@@ -119,6 +119,12 @@ TP_ADMITTED["sampler_tail"] = frozenset({1, 2, 4})
 TP_ADMITTED["ple"] = frozenset({1, 2, 4})
 # position_derive: TP-free (replicated position rows).
 TP_ADMITTED["position_derive"] = frozenset({1, 2, 4})
+# gr_recip_last: the COMPONENT-class GR read front (as at TP4) on gr_fold's line transports over TP2's two-device line
+# (each device's one neighbour; the transport scratch CBs placed first for the 40-tile branches): the gathered stats
+# bitwise the chain's stats + all_gather, the gathered partials one set of pages on every device, the block input
+# against the oracle as gr_read's, trace replay bitwise (tests/test_gr_recip_last_tp_device.py, 2-chip sim and
+# hardware); TP4's line program unchanged (4-chip sim golden). TP1 has no line (no collectives): gr_read serves.
+TP_ADMITTED["gr_recip_last"] = frozenset({2, 4})
 # ---- end U4 (dense) ----
 
 # --- U6 (MTP) ---------------------------------------------------------------------------------------------------------

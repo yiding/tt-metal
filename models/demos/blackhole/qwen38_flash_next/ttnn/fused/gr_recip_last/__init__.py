@@ -8,6 +8,11 @@ per residual stream) runs while the stats exchange is in flight; they then multi
 (bitwise the chain's) and the workers form P = sum_b P_b * recip_b. The matmul has no spill and the gate's operand
 bf16(u_b * recip_b) one bf16 rounding where the chain has two (``docs/NUMERICS.md``), hence COMPONENT class. Needs
 ``gr_read``; ``QWEN38_FUSED_OFF=gr_recip_last`` restores ``gr_read_fused``.
+
+TP geometry: ``gr_fold``'s line (TP4's four devices, TP2's two) and ``gr_read``'s local widths (20 / 40 hidden tiles a
+branch at TP4 / TP2); off TP4 the transports' scratch CBs and the two CBs shared by the norm cores and the workers are
+placed first, so the norm cores' and the workers' own CBs stack side by side (the model's L1 buffers fit above them).
+TP1 has no line (``gr_read`` serves).
 """
 
 from __future__ import annotations
@@ -96,31 +101,42 @@ def stats_recip_down_gather(residual, norm_scale, down_inject, *, links: int | N
         gr_read.PARTIAL_TILES,
     )
     B = gr_read.BRANCHES
-    cbs = [
-        fp.cb_descriptor(0, gr_read.BF16, T_BF16, HT, p_set),
-        fp.cb_descriptor(1, gr_read.BF16, T_BF16, ST, p_set),
-        fp.cb_descriptor(2, gr_read.BF16, T_BF16, 1, p_set),
-        fp.cb_descriptor(3, gr_read.BF16, T_BF16, 1, p_set),
-        fp.cb_descriptor(4, gr_read.FP32, T_FP32, HT, p_set),
-        fp.cb_descriptor(5, gr_read.FP32, T_FP32, 1, p_set),
-        fp.cb_descriptor(6, gr_read.FP32, T_FP32, 1, p_set),
-        fp.cb_descriptor(7, gr_read.BF16, T_BF16, HT, p_set),
-        fp.cb_descriptor(CB_U, gr_read.BF16, T_BF16, HT, p_set),
-        fp.cb_descriptor(CB_NOUT, gr_read.BF16, T_BF16, HT, p_set),
-        fp.cb_descriptor(CB_RECIP_OUT, gr_read.FP32, T_FP32, 1, p_set),
-        fp.cb_descriptor(CB_SSCALER, gr_read.FP32, T_FP32, 1, p_set),
-        fp.cb_descriptor(CB_X2, gr_read.FP32, T_FP32, HT, p_set),
-        fp.cb_descriptor(CB_SOUT, gr_read.BF16, T_BF16, 1, p_set),
-        fp.cb_descriptor(CB_SSCRATCH, gr_read.BF16, T_BF16, B, ps_set),
-        fp.cb_descriptor(CB_IN0, gr_read.BF16, T_BF16, FT, pw_set),  # the u row lands here (one address on every core)
-        fp.cb_descriptor(CB_RECIP_W, gr_read.FP32, T_FP32, B, pw_set),  # the recip tiles land here
-        fp.cb_descriptor(CB_W, gr_read.BF16, T_BF16, FT, w_set),
-        fp.cb_descriptor(CB_INTERM, gr_read.FP32, T_FP32, B, w_set),
-        fp.cb_descriptor(CB_PROD, gr_read.FP32, T_FP32, B, w_set),
-        fp.cb_descriptor(CB_ZERO, gr_read.FP32, T_FP32, 1, w_set),
-        fp.cb_descriptor(CB_OUT, gr_read.FP32, T_FP32, 1, w_set),
-        fp.cb_descriptor(gr_fold.PARTIALS_SCRATCH_CB, gr_read.FP32, T_FP32, PT, wt_set),
+    cb_specs = [
+        (0, gr_read.BF16, T_BF16, HT, p_set),
+        (1, gr_read.BF16, T_BF16, ST, p_set),
+        (2, gr_read.BF16, T_BF16, 1, p_set),
+        (3, gr_read.BF16, T_BF16, 1, p_set),
+        (4, gr_read.FP32, T_FP32, HT, p_set),
+        (5, gr_read.FP32, T_FP32, 1, p_set),
+        (6, gr_read.FP32, T_FP32, 1, p_set),
+        (7, gr_read.BF16, T_BF16, HT, p_set),
+        (CB_U, gr_read.BF16, T_BF16, HT, p_set),
+        (CB_NOUT, gr_read.BF16, T_BF16, HT, p_set),
+        (CB_RECIP_OUT, gr_read.FP32, T_FP32, 1, p_set),
+        (CB_SSCALER, gr_read.FP32, T_FP32, 1, p_set),
+        (CB_X2, gr_read.FP32, T_FP32, HT, p_set),
+        (CB_SOUT, gr_read.BF16, T_BF16, 1, p_set),
+        (CB_SSCRATCH, gr_read.BF16, T_BF16, B, ps_set),
+        (CB_IN0, gr_read.BF16, T_BF16, FT, pw_set),  # the u row lands here (one address on every core)
+        (CB_RECIP_W, gr_read.FP32, T_FP32, B, pw_set),  # the recip tiles land here
+        (CB_W, gr_read.BF16, T_BF16, FT, w_set),
+        (CB_INTERM, gr_read.FP32, T_FP32, B, w_set),
+        (CB_PROD, gr_read.FP32, T_FP32, B, w_set),
+        (CB_ZERO, gr_read.FP32, T_FP32, 1, w_set),
+        (CB_OUT, gr_read.FP32, T_FP32, 1, w_set),
+        (gr_fold.PARTIALS_SCRATCH_CB, gr_read.FP32, T_FP32, PT, wt_set),
     ]
+    if TP_SIZE != 4:
+        # The CBs take their addresses in list order (one address per CB over its cores, above every CB already placed
+        # on any of them). In the TP4 order the norm cores' CBs (TP2: 40 local tiles a branch, ~746 KB) come first, so
+        # the u row's CB_IN0 and the recip's CB_RECIP_W (one address on the norm cores and the workers) and then the
+        # workers' own CBs (CB_W: 160 tiles) stack above them: ~1.45 MB, which in the model clashes with its L1
+        # buffers (and the transports' scratch, last, ended above the L1-small region). First the transports' two
+        # scratch CBs, then the two shared CBs, then the rest in order: the norm cores' and the workers' own CBs
+        # each stack on the shared ones (~1.14 MB). Addresses only; TP4 keeps its validated order (its CBs fit).
+        shared_first = (CB_SSCRATCH, gr_fold.PARTIALS_SCRATCH_CB, CB_IN0, CB_RECIP_W)
+        cb_specs = sorted(cb_specs, key=lambda spec: shared_first.index(spec[0]) if spec[0] in shared_first else 4)
+    cbs = [fp.cb_descriptor(*spec) for spec in cb_specs]
     # the norm core's reader: the residual once (the stats and u phases share it), gamma, then the gathered stats once
     # the stats transport and the core's own writer signalled (the gate: links + 1)
     reader = gr_read._reader(
@@ -283,7 +299,7 @@ register(
         tolerance=COMPONENT,
         fused=gr_read_recip_last,
         composed=gr_read.gr_read_fused,
-        gate=None,  # needs the TP4 line; checked by the mesh replica against the oracle
+        gate=None,  # needs the TP line; tests/test_gr_recip_last_tp_device.py (and the mesh replica against the oracle)
         component_proof="the mesh replica's block input against the CPU oracle on captured residual rows",
     )
 )

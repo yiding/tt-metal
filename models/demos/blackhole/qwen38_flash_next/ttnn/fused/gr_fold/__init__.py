@@ -3,10 +3,14 @@
 
 """``gr_fold``: the line transports the fused GR read's front (``gr_recip_last``) runs its two gathers on.
 
-One transport core per fabric link sends this device's tiles to the other devices of the TP4 line over the 1D fabric,
-into the DRAM pages the chain's all-gather writes (page ``4b + d`` for the stats, ``12d + t`` for the partials), so a
+One transport core per fabric link sends this device's tiles to the other devices of the TP line over the 1D fabric,
+into the DRAM pages the chain's all-gather writes (page ``TP b + d`` for the stats, ``12d + t`` for the partials), so a
 gather phase is bitwise by construction. ``kernels/transport_phase.h`` states the semaphore protocol; ``line`` and
 ``line_semaphores`` are per mesh and must be created before any trace capture.
+
+TP geometry (``QWEN38_TP``): the line is the ``(1, TP)`` mesh, TP4's four devices (the validated layout) or TP2's two
+(one neighbour each: the kernels' ranges are ``rank`` backward and ``TP - 1 - rank`` forward, so a two-device line runs
+the same program with one direction idle per device). TP1 has no line (no collectives to fold).
 """
 
 from __future__ import annotations
@@ -17,10 +21,12 @@ from typing import Any
 
 import ttnn
 
+from models.demos.blackhole.qwen38_flash_next.config import tp_size_from_env
+
 from .. import program as fp
 
 NAME = "gr_fold"
-TP_SIZE = 4  # the TP4 layout this kernel is written for; refused at TP1 / TP2 (registry.TP_ADMITTED)
+TP_SIZE = tp_size_from_env()  # the line's devices: 4 (validated) or 2; TP1 has no line (registry.TP_ADMITTED)
 TP_AXIS = 1
 SEM_GO, SEM_SCRATCH, SEM_DONE = (
     0,
@@ -78,16 +84,22 @@ def line_semaphores(mesh) -> LineSemaphores:
     return _SEMAPHORES[key]
 
 
+def neighbour_histogram(devices: int) -> Counter:
+    """Ranks by immediate-neighbour count on a line of ``devices``: {1: 2, 2: 2} for four, {1: 2} for two."""
+
+    return Counter({count: n for count, n in ((1, 2), (2, devices - 2)) if n})
+
+
 class Line:
     """The TP line as the fabric sees it: rank r -> (mesh coordinate, fabric node id), checked once per mesh.
 
-    The mesh must be the model's ``(1, 4)`` line along axis 1 with one hop per neighbour pair in a consistent
-    direction; ``links`` is the link count every neighbour pair offers."""
+    The mesh must be the model's ``(1, TP)`` line along axis 1 (TP 4 or 2) with one hop per neighbour pair in a
+    consistent direction; ``links`` is the link count every neighbour pair offers."""
 
     def __init__(self, mesh) -> None:
         shape = tuple(int(v) for v in mesh.shape)
-        if shape != (1, TP_SIZE):
-            raise ValueError(f"the line transport needs the (1, {TP_SIZE}) mesh, got {shape}")
+        if TP_SIZE < 2 or shape != (1, TP_SIZE):
+            raise ValueError(f"the line transport needs the (1, {TP_SIZE}) mesh of two or more devices, got {shape}")
         self.coordinates = [ttnn.MeshCoordinate(0, rank) for rank in range(TP_SIZE)]
         self.nodes = [mesh.get_fabric_node_id(coordinate) for coordinate in self.coordinates]
         forward = [ttnn.get_eth_forwarding_direction(self.nodes[r], self.nodes[r + 1]) for r in range(TP_SIZE - 1)]
@@ -107,11 +119,10 @@ class Line:
                     degree[rank] += 1
         # every rank can forward to every other on a line; the immediate-neighbour count is what the transport uses
         neighbours = {rank: (rank > 0) + (rank + 1 < TP_SIZE) for rank in range(TP_SIZE)}
-        if Counter(neighbours.values()) != Counter({1: 2, 2: 2}) or any(
-            degree[r] != TP_SIZE - 1 for r in range(TP_SIZE)
-        ):
+        expected = neighbour_histogram(TP_SIZE)
+        if Counter(neighbours.values()) != expected or any(degree[r] != TP_SIZE - 1 for r in range(TP_SIZE)):
             raise RuntimeError(
-                f"line degree histogram is not {{1: 2, 2: 2}}: neighbours {neighbours} reachable {dict(degree)}"
+                f"line degree histogram is not {dict(expected)}: neighbours {neighbours} reachable {dict(degree)}"
             )
         link_counts = {
             len(ttnn.get_forwarding_link_indices(mesh, self.nodes[a], self.nodes[b]))

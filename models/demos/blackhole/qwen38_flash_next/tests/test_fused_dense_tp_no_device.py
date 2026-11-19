@@ -35,7 +35,8 @@ U4_ADMITTED = {
         "ple",
         "position_derive",
     )
-}  # gr_recip_last: TP4 only (gr_fold's line transports are the 4-device ring's)
+}
+U4_ADMITTED["gr_recip_last"] = {2, 4}  # gr_fold's line transports: TP4's four devices, TP2's two; TP1 has no line
 U4_KERNELS = (
     "gr_read",
     "gr_write",
@@ -289,3 +290,16 @@ def test_shared_expert_weights_merged_off_tp4_even_with_the_fused_form_off(monke
     uploads, weights = _uploaded_shared_weights(monkeypatch, tmp_path)
     assert ("shared_gate_up_scalar_dram_sharded.bf8b" in uploads) == (TP_SIZE != 4)
     assert ("shared_gate_dram_sharded.bf8b" in uploads) == (TP_SIZE == 4)
+
+
+def test_gr_fold_line_geometry() -> None:
+    """The line transport's devices are the process's TP width (4 validated, 2 admitted); TP1 has none."""
+
+    g = fused.gr_fold
+    assert g.TP_SIZE == TP_SIZE == fused.gr_recip_last.TP_SIZE
+    assert dict(g.neighbour_histogram(4)) == {1: 2, 2: 2}  # TP4's validated check, unchanged
+    assert dict(g.neighbour_histogram(2)) == {1: 2}
+    assert g.TRANSPORT == {"partials": (fused.program.ttnn.CoreCoord(6, 0), fused.program.ttnn.CoreCoord(7, 0))}
+    if TP_SIZE == 1:
+        with pytest.raises(ValueError, match="two or more devices"):
+            g.Line(SimpleNamespace(shape=(1, 1)))

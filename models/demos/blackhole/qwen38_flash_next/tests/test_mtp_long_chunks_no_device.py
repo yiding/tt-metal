@@ -85,9 +85,12 @@ class _FakeLayer:
     def __init__(self) -> None:
         self.calls: list[tuple] = []
 
-    def allocate_chunk_state(self, constants, *, base=None, local_combine_output=None):
-        self.calls.append(("allocate", constants.rows, base, local_combine_output))
+    def allocate_chunk_state(self, constants, *, base=None, local_combine_output=None, **kwargs):
+        self.calls.append(("allocate", constants.rows, base, local_combine_output, *kwargs.values()))
         return SimpleNamespace(rows=constants.rows, base=base)
+
+    def reset_chunk_state_inplace(self, state, generic_state) -> None:
+        self.calls.append(("reset", state.rows, generic_state))
 
     def release_chunk_state(self, state) -> None:
         self.calls.append(("release", state.rows))
@@ -273,6 +276,96 @@ def test_extension_128_row_twin_writes_128_tokens_runs_128_row_roots_and_refuses
         )
     with expect_error(ValueError, match="hand-off"):  # allow-pytest.raises: pure contract test
         ext128.finish_chunk(model, prefilled=LONG_CHUNK_ROWS)
+
+
+def test_whole_slab_form_runs_the_mtp_layer_once_per_slab_on_the_slab_states_buffers(
+    expect_error, monkeypatch
+) -> None:
+    """U10: the 128-row twin's whole-slab form holds the MTP layer's chunk state at each slab form's rows (allocated
+    on the slab state's constants and combine buffer, on the 32-row twin's histories), writes a slab's MTP tokens into
+    the slab state's own token row and runs the layer once over the slab's rows; reset and release cover it."""
+
+    layer, alignment, model, verify, copies = _extension_fixtures(monkeypatch)
+    mtp_v2.ttnn.uint32, mtp_v2.ttnn.ROW_MAJOR_LAYOUT = "uint32", "row-major"  # the slab form's position offsets
+    short, long = _chunk_states()
+    ext32 = mtp_v2.Qwen38TTNNMTPChunkExtension.allocate(model, verify, short)
+    plain128 = mtp_v2.Qwen38TTNNMTPChunkExtension.allocate(model, verify, long, base=ext32)
+    long_with_constants = SimpleNamespace(**vars(long), qsa_chunk_constants="constants128")
+    ext128 = mtp_v2.Qwen38TTNNMTPChunkExtension.allocate(
+        model, verify, long_with_constants, base=ext32, slab_rows=2048
+    )
+
+    def slab_state(rows: int):
+        return SimpleNamespace(
+            rows=rows,
+            rows_constants=SimpleNamespace(rows=rows),
+            local_combine_output=f"combine{rows}",
+            routed_tokens_per_call=rows,
+            token_row=SimpleNamespace(shape=(1, 1, rows // CHUNK_ROWS, CHUNK_ROWS), rows=rows),
+            feature_rows=SimpleNamespace(tensor=SimpleNamespace(shape=(1, 1, rows, LOCAL)), clean=True),
+            qsa_chunk_constants=f"constants{rows}",
+        )
+
+    slab2048, slab512 = slab_state(2048), slab_state(512)
+    for target, base in ((plain128, ext32), (ext32, ext32), (ext128, ext128)):
+        with expect_error(ValueError):  # allow-pytest.raises: pure contract test
+            target.allocate_slab_layer_states([slab2048], base=base)
+    with expect_error(ValueError):  # allow-pytest.raises: pure contract test: distinct slab row counts
+        ext128.allocate_slab_layer_states([slab512, slab512], base=ext32)
+    assert layer.calls[-1] == ("release", 512) and not ext128.slab_layer_states  # the partial allocation released
+    layer.calls.clear()
+    ext128.allocate_slab_layer_states([slab2048, slab512], base=ext32)
+    assert layer.calls == [
+        ("allocate", 2048, ext32.layer_chunk_state, "combine2048", 2048),
+        ("allocate", 512, ext32.layer_chunk_state, "combine512", 512),
+    ]
+    assert ext128.has_slab_layer_state(2048) and ext128.has_slab_layer_state(512)
+    assert not ext128.has_slab_layer_state(1024) and not plain128.has_slab_layer_state(2048)
+    with expect_error(ValueError):  # allow-pytest.raises: pure contract test: once
+        ext128.allocate_slab_layer_states([slab2048], base=ext32)
+    layer.calls.clear()
+    ext128.reset_chunk()
+    assert layer.calls == [("reset", 128, "generic"), ("reset", 2048, "generic"), ("reset", 512, "generic")]
+
+    tokens = [3000 + index for index in range(512)]
+    ext128.write_whole_slab_tokens(model, slab512, tokens)
+    host, target = copies[-1]
+    assert target is slab512.token_row and host.reshape(-1).tolist() == tokens
+    with expect_error(ValueError):  # allow-pytest.raises: pure contract test: one token per slab row
+        ext128.write_whole_slab_tokens(model, slab512, tokens[:384])
+    with expect_error(ValueError):  # allow-pytest.raises: pure contract test: no state of those rows
+        plain128.write_whole_slab_tokens(model, slab512, tokens)
+
+    derived = []
+    qsa_inputs = SimpleNamespace(deallocate=lambda: derived.append("released"))
+    monkeypatch.setattr(
+        mtp_v2.qsa_module,
+        "derive_qsa_chunk_inputs",
+        lambda scalar, position_constants, constants: derived.append((scalar, constants)) or qsa_inputs,
+    )
+    model.qsa_position_constants = "positions"
+    alignment.input_mixer.calls.clear()
+    layer.calls.clear()
+    roots = SimpleNamespace(shape=(1, 4, 512, LOCAL))
+    ext128.forward_slab(model, roots, slab_state=slab512, rope_rows="rope512", position_scalar="P", padding="pad")
+    assert alignment.input_mixer.calls == [((1, 1, 512, LOCAL), (1, 4, 512, LOCAL))]
+    assert derived == [("P", "constants512"), "released"]
+    (forward,) = layer.calls
+    assert forward[0] == "forward" and forward[1].name == "mixed" and forward[2] == 512
+    assert forward[3] == {
+        "prepared_ple_rows": None,
+        "rope_rows": "rope512",
+        "qsa_chunk": qsa_inputs,
+        "qsa_chunk_constants": "constants512",
+        "selectors": None,
+        "padding": "pad",
+    }
+    with expect_error(RuntimeError):  # allow-pytest.raises: pure contract test: the slab's rows
+        ext128.forward_slab(model, SimpleNamespace(shape=(1, 4, 2048, LOCAL)), slab_state=slab512, rope_rows="r",
+                            position_scalar="P")
+    layer.calls.clear()
+    ext128.release()
+    assert ("release", 2048) in layer.calls and ("release", 512) in layer.calls and ("release", 128) in layer.calls
 
 
 # --------------------------------------------------------------------------- the driver's mixed tail with MTP

@@ -259,6 +259,19 @@ def decode_overlap_from_env() -> bool:
     return value == "1"
 
 
+# The streamed prefill's MTP rows of a slab in one pass of the MTP layer (the 128-row twin's whole-slab form,
+# mtp_v2.Qwen38TTNNMTPChunkExtension.allocate_slab_layer_states, allocated by the chat chain beside the slab states):
+# "1" (default) or "0" (the slab form's 128-row slices, U6's form).
+MTP_WHOLE_SLAB_ENV = "QWEN38_MTP_WHOLE_SLAB"
+
+
+def mtp_whole_slab_from_env() -> bool:
+    value = os.environ.get(MTP_WHOLE_SLAB_ENV, "1").strip()
+    if value not in ("0", "1"):
+        raise ValueError(f"{MTP_WHOLE_SLAB_ENV} must be 0 or 1, got {value!r}")
+    return value == "1"
+
+
 def chunk_traces_from_env() -> bool:
     """``QWEN38_HYBRID_CHUNK_TRACES``: ``1`` (default) or ``0``."""
 

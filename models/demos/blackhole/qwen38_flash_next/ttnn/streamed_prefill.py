@@ -32,7 +32,9 @@ several layer-major groups of passes (each uploads the offloaded layers once).
 With MTP drafting (U6: the chain's ``mtp`` / ``long_mtp`` chunk extensions) the MTP layer runs as a 49th layer after
 layer 47: per pass, its rows on that pass's layer-47 residual rows with the tokens one position ahead (the driver's
 rule: the prompt shifted by one, then ``following_token``; the padded tail pads them), the 32-row extension for the
-32-row passes, the 128-row twin for the 128-row passes and the twin's slab form (128-row slices) for a slab.  Its MoE
+32-row passes, the 128-row twin for the 128-row passes and, for a slab, the twin's whole-slab form (one pass of the
+MTP layer over the slab on the slab state's buffers, U10; bitwise the slices up to the prompt end) when the chain
+allocated it (``QWEN38_MTP_WHOLE_SLAB``, default on), else its slab form (128-row slices).  Its MoE
 (flat MoE layer 48) is resident or streamed like any other layer; the hand-off includes the MTP layer's.
 
 Entry point for the session (TP != 4): :class:`Qwen38StreamedPrefill` -- the chunked driver's constructor and ``run``
@@ -863,7 +865,9 @@ class Qwen38StreamedPrefill:
                 uploads_before = len(streamer.uploads)
                 layer_started = time.perf_counter_ns()
                 for index, item in enumerate(group):
-                    self._mtp_rows(item, residuals[index], ropes[index], scalars[index], selectors[index])
+                    self._mtp_rows(
+                        item, residuals[index], ropes[index], scalars[index], selectors[index], paddings[index]
+                    )
                 streamer.layer_done(mtp_layer.layer_index, namespace=key[0])
                 elapsed = (time.perf_counter_ns() - layer_started) / 1e6
                 upload_ms = sum(upload.host_ms for upload in streamer.uploads[uploads_before:])
@@ -888,14 +892,22 @@ class Qwen38StreamedPrefill:
                     padding.deallocate()
         return timings, list(streamer.end()), inputs_ms, loop_ms
 
-    def _mtp_rows(self, item, residual, rope, scalar, selectors) -> None:
+    def _mtp_rows(self, item, residual, rope, scalar, selectors, padding=None) -> None:
         """The MTP layer's rows of one pass on its layer-47 residual rows (not consumed): the tokens one position
-        ahead, the extension of the pass's form (a slab: the 128-row twin's slab form, 128-row slices)."""
+        ahead, the extension of the pass's form (a slab: the 128-row twin's whole-slab form when it holds a state of
+        the slab's rows, one pass of the layer on the slab state's buffers; else its slab form, 128-row slices)."""
 
         model = self.model
         ahead = self._mtp_ahead[item.start : item.start + item.real_rows]
         # the padded tail and a padded long pass pad their MTP tokens too
         ahead = ahead + [self.pad_token_id] * (item.rows - len(ahead))
+        whole = getattr(self.long_mtp, "has_slab_layer_state", None)
+        if item.kind == "slab" and callable(whole) and whole(item.rows):
+            self.long_mtp.write_whole_slab_tokens(model, item.chunk_state, ahead)
+            self.long_mtp.forward_slab(
+                model, residual, slab_state=item.chunk_state, rope_rows=rope, position_scalar=scalar, padding=padding
+            )
+            return
         if item.kind == "slab":
             # a padded slab runs the 128-row slices that hold real rows only (the MTP layer is a QSA layer)
             slices = -(-item.real_rows // LONG_CHUNK_ROWS)

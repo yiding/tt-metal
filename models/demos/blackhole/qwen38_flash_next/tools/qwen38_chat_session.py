@@ -2771,6 +2771,13 @@ class Qwen38TracedChain:
                 chain_mtp.long_chunk_extension = mtp_v2.Qwen38TTNNMTPChunkExtension.allocate(
                     model, verify, long_chunk_state, base=chain_mtp.chunk_extension, slab_rows=slab_rows
                 )
+                if eager and slab_states and hybrid_module.mtp_whole_slab_from_env():
+                    # The streamed prefill's whole-slab MTP form: the MTP layer's chunk state at each slab form's
+                    # rows (a few MB: QSA kept rows, a slab MoE instance on the slab state's combine buffer); its
+                    # transients fit the slab working set the backbone layers before it already use.
+                    chain_mtp.long_chunk_extension.allocate_slab_layer_states(
+                        slab_states, base=chain_mtp.chunk_extension
+                    )
             synchronize()
             mtp_dram_bytes_per_bank["states"] = dram_allocated_per_bank() - allocated_before_mtp_states
             if eager:

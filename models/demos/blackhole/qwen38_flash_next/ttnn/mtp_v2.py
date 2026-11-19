@@ -3095,6 +3095,10 @@ class Qwen38TTNNMTPChunkExtension:
     slab_feature_rows: tuple = ()  # one feature-rows buffer per 128-row slice (the slab form's ``feature_rows``)
     slab_position_offsets: tuple = ()
     qsa_chunk_constants: Any = None
+    # The whole-slab form (TP1 / TP2, the streamed prefill): the MTP layer's chunk state at each slab form's rows,
+    # keyed by rows (:meth:`allocate_slab_layer_states`), so a slab's MTP rows run as one pass of the layer
+    # (:meth:`forward_slab`) on the slab state's token row, constants and combine buffer instead of 128-row slices.
+    slab_layer_states: dict = field(default_factory=dict)
 
     @classmethod
     def allocate(
@@ -3179,10 +3183,53 @@ class Qwen38TTNNMTPChunkExtension:
             qsa_chunk_constants=chunk_state.qsa_chunk_constants if slab_rows is not None else None,
         )
 
+    def allocate_slab_layer_states(
+        self, slab_states: Sequence[Any], *, base: "Qwen38TTNNMTPChunkExtension"
+    ) -> None:
+        """The whole-slab form: the MTP layer's chunk state at every slab state's rows (QSA kept rows and a slab MoE
+        instance over the layer's weights, sharing the slab state's combine buffer), allocated against the slab
+        state's own constants. Only the 128-row twin takes it; ``base`` is its 32-row extension (the layer's
+        histories), as for the twin itself."""
+
+        if self.rows != LONG_CHUNK_ROWS or not self.slab_rows:
+            raise ValueError("the whole-slab form belongs to the 128-row MTP chunk extension allocated with slab_rows")
+        if base is None or base.rows != CHUNK_ROWS or base.alignment is not self.alignment:
+            raise ValueError("the whole-slab form's base must be this verify state's 32-row MTP chunk extension")
+        if self.slab_layer_states:
+            raise ValueError(f"the whole-slab form is already allocated for {sorted(self.slab_layer_states)} rows")
+        layer = self.alignment.layer
+        allocated: dict[int, Any] = {}
+        try:
+            for slab_state in slab_states:
+                rows = int(slab_state.rows)
+                if not is_slab_rows(rows) or rows in allocated or rows > self.slab_rows:
+                    raise ValueError(
+                        f"whole-slab MTP states take distinct slab row counts up to {self.slab_rows}, got {rows!r}"
+                    )
+                allocated[rows] = layer.allocate_chunk_state(
+                    slab_state.rows_constants,
+                    base=base.layer_chunk_state,
+                    local_combine_output=slab_state.local_combine_output,
+                    routed_tokens_per_call=slab_state.routed_tokens_per_call,
+                )
+        except BaseException:
+            for state in allocated.values():
+                layer.release_chunk_state(state)
+            raise
+        self.slab_layer_states.update(allocated)
+
+    def has_slab_layer_state(self, rows: int) -> bool:
+        return int(rows) in self.slab_layer_states
+
     def release(self) -> None:
+        layer = self.alignment.layer
         _run_cleanup(
             "MTP chunk extension",
             [
+                *(
+                    (f"MTP layer {rows}-row slab state", lambda state=state: layer.release_chunk_state(state))
+                    for rows, state in sorted(self.slab_layer_states.items())
+                ),
                 ("MTP chunk token row", lambda: _deallocate(self.token_row)),
                 ("MTP chunk feature rows", lambda: _deallocate(self.feature_rows.tensor)),
                 ("MTP slab token rows", lambda: _deallocate(*self.slab_token_rows)),
@@ -3194,6 +3241,8 @@ class Qwen38TTNNMTPChunkExtension:
 
     def reset_chunk(self) -> None:
         self.alignment.layer.reset_chunk_state_inplace(self.layer_chunk_state, self.alignment.generic_state)
+        for state in self.slab_layer_states.values():
+            self.alignment.layer.reset_chunk_state_inplace(state, self.alignment.generic_state)
 
     def _write_rows(self, model: Qwen38TTNNTextModel, token_ids: list[int], features, token_row, feature_rows) -> None:
         """One tile's worth of MTP tokens with their feature rows: the token row with the zero sentinel at the image
@@ -3330,6 +3379,60 @@ class Qwen38TTNNMTPChunkExtension:
             _deallocate(residual_slice)
             if index:
                 _deallocate(scalar)
+
+    def write_whole_slab_tokens(self, model: Qwen38TTNNTextModel, slab_state, token_ids: Sequence[int]) -> None:
+        """Host write of a slab's MTP tokens (the tokens at P + 1 .. P + rows, pads past the real rows) into the slab
+        state's own token row, with its feature rows cleared (text: the hybrid chain has no image prefill).
+
+        The streamed prefill embedded the slab's backbone rows from that token row at the start of the group, before
+        layer 0; the MTP layer runs after layer 47, and the next group rewrites the row before it reads it."""
+
+        rows = int(slab_state.rows)
+        if not self.has_slab_layer_state(rows):
+            raise ValueError(f"no whole-slab MTP state for {rows} rows (allocate_slab_layer_states)")
+        token_ids = [int(token) for token in token_ids]
+        if len(token_ids) != rows:
+            raise ValueError(f"a {rows}-row MTP slab takes {rows} tokens, got {len(token_ids)}")
+        self._write_rows(model, token_ids, None, slab_state.token_row, slab_state.feature_rows)
+
+    def forward_slab(
+        self, model: Qwen38TTNNTextModel, residual_rows, *, slab_state, rope_rows, position_scalar, padding=None
+    ):
+        """The MTP layer's rows of a whole slab in one pass of the layer (the whole-slab form): the slab state's token
+        row (:meth:`write_whole_slab_tokens`) embedded, mixed with the slab's layer-47 residual rows (not consumed),
+        through the layer's slab body with its slab chunk state, the slab's RoPE rows and QSA inputs derived from its
+        position scalar. ``padding`` (a padded slab) is the backbone's; the QSA layer ignores it (its pad rows only
+        write cache rows past the prompt, as the backbone's QSA layers do)."""
+
+        rows = int(slab_state.rows)
+        if not self.has_slab_layer_state(rows):
+            raise ValueError(f"no whole-slab MTP state for {rows} rows (allocate_slab_layer_states)")
+        residual_shape = (1, RESIDUAL_BRANCHES, rows, LOCAL_HIDDEN_SIZE)
+        if _shape(residual_rows) != residual_shape:
+            raise RuntimeError(f"MTP slab roots must be {residual_shape}, got {tensor_metadata(residual_rows)}")
+        dram = ttnn.DRAM_MEMORY_CONFIG
+        embedding_rows = model.model_io.embedding.embed_device_token_rows(slab_state.token_row)
+        spliced = ttnn.add(embedding_rows, slab_state.feature_rows.tensor, memory_config=dram)
+        _deallocate(embedding_rows)
+        mixed = self.alignment.input_mixer.rows(spliced, residual_rows)
+        _deallocate(spliced)
+        constants = slab_state.qsa_chunk_constants
+        qsa_chunk = qsa_module.derive_qsa_chunk_inputs(position_scalar, model.qsa_position_constants, constants)
+        try:
+            out = self.alignment.layer.forward_chunk_generic(
+                mixed,
+                self.alignment.generic_state,
+                self.slab_layer_states[rows],
+                prepared_ple_rows=None,
+                rope_rows=rope_rows,
+                qsa_chunk=qsa_chunk,
+                qsa_chunk_constants=constants,
+                selectors=None,
+                padding=padding,
+            )
+            _deallocate(out)
+        finally:
+            qsa_chunk.deallocate()
 
     def forward_chunk_rows(
         self,

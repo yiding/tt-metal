@@ -552,10 +552,22 @@ class FakeMTPExtension:
     """A chunk extension of the MTP-drafting chain: records the tokens it was given and the roots its rows ran on,
     entering the MTP layer's MoE through the layer's streamer as the MTP layer's chunk body does."""
 
-    def __init__(self, rows: int, layer, log: list, *, slab_rows: int = 0) -> None:
+    def __init__(self, rows: int, layer, log: list, *, slab_rows: int = 0, whole_rows: tuple[int, ...] = ()) -> None:
         self.rows, self.slab_rows, self.layer, self.log = rows, slab_rows, layer, log
         self.alignment = SimpleNamespace(layer=layer)
         self.pending = None
+        self.whole_rows = whole_rows  # the whole-slab form's slab row counts (U10)
+
+    def has_slab_layer_state(self, rows):
+        return rows in self.whole_rows
+
+    def write_whole_slab_tokens(self, model, slab_state, tokens):
+        assert len(tokens) == slab_state.rows and slab_state.rows in self.whole_rows
+        self.pending = tuple(tokens)
+
+    def forward_slab(self, model, residual, *, slab_state, rope_rows, position_scalar, padding=None):
+        packed = self._enter()
+        self.log.append(("mtp-whole", slab_state.rows, self.pending, residual, packed, padding))
 
     def reset_chunk(self):
         self.log.append(("mtp-reset", self.rows))
@@ -587,16 +599,18 @@ class FakeMTPExtension:
         self.log.append(("mtp-finish", prefilled))
 
 
+@pytest.mark.parametrize("whole", (False, True))
 @pytest.mark.parametrize("costs", (None, FAKE_COSTS))
 @pytest.mark.parametrize("mtp_resident", (True, False))
 @pytest.mark.parametrize("count", (95, 300, 1000))
 def test_mtp_rows_run_after_layer_47_per_pass_with_the_tokens_one_ahead(
-    monkeypatch, setup, count, mtp_resident, costs
+    monkeypatch, setup, count, mtp_resident, costs, whole
 ):
     """The MTP layer is the 49th layer: per pass, after layer 47 has run every pass, its rows on that pass's layer-47
     output with the pass's tokens one position ahead (the last real row takes the following token, the padded tail
-    pads); a slab through the 128-row twin's slab form; its MoE resident or streamed as the 49th upload; the MTP layer's
-    hand-off after the model's."""
+    pads); a slab through the 128-row twin's slab form (128-row slices of the real rows), or with the whole-slab form
+    (``whole``, U10) in one pass on the slab state with every row's token (pads included) and the pass's padding;
+    its MoE resident or streamed as the 49th upload; the MTP layer's hand-off after the model's."""
 
     fake, world, model = setup
     resident_layers = tuple(range(0, LAYERS, 3))
@@ -607,7 +621,7 @@ def test_mtp_rows_run_after_layer_47_per_pass_with_the_tokens_one_ahead(
     log: list = []
     mtp_layer = SimpleNamespace(namespace=_MTPNamespace.MTP, layer_index=0, expert_streamer="the hybrid owner")
     mtp = FakeMTPExtension(CHUNK_ROWS, mtp_layer, log)
-    long_mtp = FakeMTPExtension(LONG_CHUNK_ROWS, mtp_layer, log, slab_rows=256)
+    long_mtp = FakeMTPExtension(LONG_CHUNK_ROWS, mtp_layer, log, slab_rows=256, whole_rows=(256,) if whole else ())
     finals = []
     original_free = fake.deallocate
 
@@ -632,18 +646,20 @@ def test_mtp_rows_run_after_layer_47_per_pass_with_the_tokens_one_ahead(
         tokens, 0, chunk_state=short, long_chunk_state=long, slab_state=slab, pass_costs=costs,
         context_end=model.allocated_context,
     )
-    rows_calls = [entry for entry in log if entry[0] in ("mtp-rows", "mtp-slab")]
+    rows_calls = [entry for entry in log if entry[0] in ("mtp-rows", "mtp-slab", "mtp-whole")]
     assert len(rows_calls) == len(passes)
     ahead = tokens[1:] + [following]
     for item, call, final in zip(passes, rows_calls, finals):
         # the real rows' tokens one ahead (a padded pass's last real row takes the next pass's first token), then pads
         expected = ahead[item.start : item.start + item.real_rows]
         expected = tuple(expected + [streamed_module.CHUNK_PAD_TOKEN_ID] * (item.rows - len(expected)))
-        if item.kind == "slab":  # only the 128-row slices holding real rows
+        if item.kind == "slab" and not whole:  # only the 128-row slices holding real rows
             expected = expected[: -(-item.real_rows // LONG_CHUNK_ROWS) * LONG_CHUNK_ROWS]
         assert call[2] == expected, item
         assert call[3] == final  # the pass's layer-47 output
-        if item.kind == "slab":
+        if item.kind == "slab" and whole:  # one pass on the slab state, the pass's padding with it
+            assert call[0] == "mtp-whole" and call[1] == item.rows and (call[5] is not None) == item.padded
+        elif item.kind == "slab":
             assert call[0] == "mtp-slab" and call[1] == len(expected)
         else:
             assert call[0] == "mtp-rows" and call[1] == item.rows

@@ -36,6 +36,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import (
     Qwen38MeshContract,
     TensorPlacement,
     TPCollectives,
+    is_slab_rows,
     mesh_cache_label,
     same_buffer,
 )
@@ -737,7 +738,7 @@ class Qwen38TTNNMTPInput:
         return output
 
     def rows(self, input_embedding_rows, hidden_residual_rows):
-        """Chunked :meth:`__call__` over 32 or 128 token rows (:data:`CHUNK_ROW_COUNTS`).
+        """Chunked :meth:`__call__` over 32 or 128 token rows (:data:`CHUNK_ROW_COUNTS`) or a slab's rows.
 
         ``input_embedding_rows`` ``[1,1,rows,640]`` and branch-major ``hidden_residual_rows`` ``[1,4,rows,640]`` give
         ``[1,4,rows,640]``. Row j depends only on row j, so every row matches the 32-row form bitwise.
@@ -746,9 +747,10 @@ class Qwen38TTNNMTPInput:
         if self.weights.released:
             raise RuntimeError("cannot run MTP input fusion after its weights were deallocated")
         rows = _shape(input_embedding_rows)[2]
-        if rows not in CHUNK_ROW_COUNTS:
+        if rows not in CHUNK_ROW_COUNTS and not is_slab_rows(rows):
             raise ValueError(
-                f"MTP input rows take {CHUNK_ROW_COUNTS} token rows, got embedding rows {_shape(input_embedding_rows)}"
+                f"MTP input rows take {CHUNK_ROW_COUNTS} token rows or a slab's, got embedding rows "
+                f"{_shape(input_embedding_rows)}"
             )
         embedding_shape = (1, 1, rows, LOCAL_HIDDEN_SIZE)
         residual_shape = (1, RESIDUAL_BRANCHES, rows, LOCAL_HIDDEN_SIZE)

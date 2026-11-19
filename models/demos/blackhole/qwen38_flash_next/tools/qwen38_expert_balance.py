@@ -34,6 +34,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import statistics
 import sys
 import time
 from collections import defaultdict
@@ -466,8 +467,11 @@ def run_profile(args: argparse.Namespace) -> None:
             t = torch.tensor([x, y], dtype=torch.float64)
             summary["corr_mcdiff_rsdiff"] = round(float(torch.corrcoef(t)[0, 1]), 4)
             summary["slope_rsdiff_per_mcdiff"] = least_squares([(v, 1.0) for v in x], y)[0]
-        summary["span_minus_kernels_us_mean"] = [
-            round(sum((c["span"][k] - sum(c["mc"][k]) - 0) / 1e3 for c in complete if c["span"][k]) / max(1, len(complete)), 2)
+        # per chip: first moe_compute start -> reduce-scatter start, minus moe_compute (the tilize / reduce kernels
+        # after it plus dispatch gaps; profiler reads in
+        # eager phases make the tail long, hence the median)
+        summary["span_minus_moe_compute_us_median"] = [
+            round(statistics.median([(c["span"][k] - sum(c["mc"][k])) / 1e3 for c in complete if c["span"][k]] or [0]), 2)
             for k in range(CARDS)
         ]
         report[phase] = summary
@@ -503,7 +507,7 @@ def cost_model(phase: str, calls: list[dict[str, Any]], args: argparse.Namespace
                         for slot in range(2):
                             compute = call["mc"][card][block * 4 + slot * 2]
                             place = call["mc"][card][block * 4 + slot * 2 + 1]
-                            samples.append((*features[slot], compute, place, card))
+                            samples.append((*features[slot], compute, place, card, layer, (layer, slab_index)))
     else:
         # decode: occurrence s of a resident layer = decode step s at position first + s; the offset is chosen by fit
         best = None
@@ -518,7 +522,8 @@ def cost_model(phase: str, calls: list[dict[str, Any]], args: argparse.Namespace
                 for card in range(CARDS):
                     features = call_routing_features(rows, card)
                     for slot in range(2):
-                        trial.append((*features[slot], call["mc"][card][slot * 2], call["mc"][card][slot * 2 + 1], card))
+                        trial.append((*features[slot], call["mc"][card][slot * 2], call["mc"][card][slot * 2 + 1], card,
+                                      layer, (layer, call["occurrence"])))
             if not trial:
                 continue
             _, r2 = least_squares([(1.0, s[0]) for s in trial], [s[3] for s in trial])
@@ -536,6 +541,33 @@ def cost_model(phase: str, calls: list[dict[str, Any]], args: argparse.Namespace
     out["compute_us_vs_1_active_assigned"] = least_squares([(1.0, s[0], s[1]) for s in samples], compute)
     out["compute_us_vs_1_active_tiles"] = least_squares([(1.0, s[0], s[2]) for s in samples], compute)
     out["place_us_vs_1_active_assigned"] = least_squares([(1.0, s[0], s[1]) for s in samples], [s[4] / 1e3 for s in samples])
+    # a fit without the calls slowed by something other than their routing (> 60 µs above the first fit: the streamed
+    # layers' concurrent weight uploads, layer 0), and per layer class / chip that excess (ms)
+    x = torch.tensor([(1.0, s[0], s[1]) for s in samples], dtype=torch.float64)
+    y = torch.tensor(compute, dtype=torch.float64)
+    first = torch.linalg.lstsq(x, y.unsqueeze(1)).solution.squeeze(1)
+    keep = (y - x @ first) < 60
+    trimmed = torch.linalg.lstsq(x[keep], y[keep].unsqueeze(1)).solution.squeeze(1)
+    residual = y[keep] - x[keep] @ trimmed
+    out["compute_us_trimmed"] = [[round(float(v), 3) for v in trimmed], round(1 - float((residual**2).sum() / ((y[keep] - y[keep].mean()) ** 2).sum()), 4), int(keep.sum())]
+    place_mean = sum(s[4] for s in samples) / len(samples) / 1e3
+    excess: dict[str, float] = defaultdict(float)
+    per_call: dict[tuple, list[list[float]]] = defaultdict(lambda: [[0.0] * CARDS, [0.0] * CARDS])
+    for s, value in zip(samples, y.tolist()):
+        predicted = float(trimmed[0] + trimmed[1] * s[0] + trimmed[2] * s[1])
+        klass = "layer0" if s[6] == 0 else ("resident" if s[6] < 32 else "streamed/offloaded")
+        excess[f"{klass} chip{s[5]}"] += (value - predicted) / 1e3
+        per_call[s[7]][0][s[5]] += value + s[4] / 1e3
+        per_call[s[7]][1][s[5]] += predicted + place_mean
+    out["excess_over_trimmed_ms"] = {k: round(v, 2) for k, v in sorted(excess.items())}
+    measured = [v[0][0] - v[0][1] for v in per_call.values()]
+    predicted = [v[1][0] - v[1][1] for v in per_call.values()]
+    out["per_call_chip_diff"] = {
+        "sum_abs_measured_ms": round(sum(abs(v) for v in measured) / 1e3, 2),
+        "sum_abs_routing_predicted_ms": round(sum(abs(v) for v in predicted) / 1e3, 2),
+        "corr": round(float(torch.corrcoef(torch.tensor([measured, predicted]))[0, 1]), 4) if len(measured) > 2 else None,
+        "sign_agree": f"{sum((a > 0) == (b > 0) for a, b in zip(measured, predicted))}/{len(measured)}",
+    }
     by_active: dict[int, list[float]] = defaultdict(list)
     for s in samples:
         by_active[s[0]].append(s[3] / 1e3)

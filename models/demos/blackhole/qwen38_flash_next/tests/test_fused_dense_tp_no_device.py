@@ -207,3 +207,85 @@ def test_moe_fused_gates() -> None:
     }
     for name, widths in moe_module.FUSED_MOE_TP_SIZES.items():
         assert moe_module.moe_fused_admitted(name) == (TP_SIZE in widths)
+
+
+def _uploaded_shared_weights(monkeypatch, tmp_path):
+    """``Qwen38TTNNMoEWeights.from_checkpoint`` on a fake checkpoint source with the device calls stubbed: the
+    tensorbin names it uploads (with their host shapes) and the weights object."""
+
+    import torch
+
+    import ttnn
+
+    hidden, inter = moe_module.HIDDEN_SIZE, moe_module.INTERMEDIATE_SIZE
+    source = SimpleNamespace(
+        router_weight=torch.zeros(moe_module.ROUTED_EXPERTS, hidden),
+        shared_gate_proj=torch.zeros(inter, hidden),
+        shared_up_proj=torch.zeros(inter, hidden),
+        shared_down_proj=torch.zeros(hidden, inter),
+        shared_scalar_gate=torch.zeros(1, hidden),
+    )
+    uploads = {}
+
+    def as_tensor(value, *, cache_file_name, **_kwargs):
+        uploads[cache_file_name.name] = tuple(value.shape)
+        return cache_file_name.name
+
+    monkeypatch.setattr(moe_module, "Qwen38MoEWeights", lambda *args, **kwargs: source)
+    monkeypatch.setattr(moe_module, "_layer_cache_dir", lambda *args: tmp_path)
+    monkeypatch.setattr(moe_module, "dram_sharded_weight_memory_config", lambda *args: "dram-sharded")
+    monkeypatch.setattr(moe_module, "replicate_tensor_2d_mesh_mapper", lambda mesh: "replicate")
+    monkeypatch.setattr(ttnn, "ShardTensor2dMesh", lambda *args, **kwargs: "shard")
+    monkeypatch.setattr(ttnn, "as_tensor", as_tensor)
+    contract = SimpleNamespace(validate_mesh=lambda mesh: None, validate_tensor=lambda tensor, **kwargs: None)
+    weights = moe_module.Qwen38TTNNMoEWeights.from_checkpoint(
+        "checkpoint",
+        "placement",
+        "mesh",
+        contract,
+        tmp_path,
+        layer_index=0,
+        tt_metal_sha="sha",
+        shared_dtype=ttnn.bfloat8_b,
+    )
+    return uploads, weights
+
+
+def test_shared_expert_weights_are_the_merged_one_off_tp4(monkeypatch, tmp_path) -> None:
+    """Off TP4 the [gate | up | scalar | 0] weight is the shared expert's only gate / up / scalar copy (every form reads
+    it); TP4 keeps the separate weights (and the merged one beside them with the fused shared expert on)."""
+
+    from models.demos.blackhole.qwen38_flash_next.ttnn import prefill_dense
+
+    uploads, weights = _uploaded_shared_weights(monkeypatch, tmp_path)
+    cat = fused.shared_expert.CAT_WIDTH
+    merged = {"shared_gate_up_scalar_dram_sharded.bf8b": (1, 1, 2560, TP_SIZE * cat)}
+    common = {"router_replicated_dram_sharded": (1, 1, 2560, 512), "shared_down_dram_sharded.bf8b": (1, 1, 640, 2560)}
+    separate = {
+        "shared_gate_dram_sharded.bf8b": (1, 1, 2560, 640),
+        "shared_up_dram_sharded.bf8b": (1, 1, 2560, 640),
+        "shared_scalar_gate_replicated_dram_sharded.bf8b": (1, 1, 2560, 1),
+    }
+    assert moe_module.SHARED_MERGED_ONLY == (TP_SIZE != 4)
+    if TP_SIZE == 4:
+        assert uploads == {**common, **separate, **merged}
+        (sibling,) = prefill_dense.resident_plan("moe", "bf8")
+        assert (sibling.name, sibling.n, sibling.columns) == ("shared_gate_up", 320, prefill_dense.SHARED_COLUMNS)
+    else:
+        assert uploads == {**common, **merged}
+        assert (weights.shared_gate, weights.shared_up, weights.shared_scalar_gate) == (None, None, None)
+        assert weights.shared_gate_up_scalar == "shared_gate_up_scalar_dram_sharded.bf8b"
+        # no resident [gate | up] slab sibling either: the slab reads the merged weight's per-slab copy
+        assert prefill_dense.resident_plan("moe", "bf8") == ()
+        assert prefill_dense.plan_bytes_per_device({"qsa": "bf8", "moe": "bf8"}) == sum(
+            12 * spec.bytes for spec in prefill_dense.resident_plan("qsa", "bf8")
+        )
+
+
+def test_shared_expert_weights_merged_off_tp4_even_with_the_fused_form_off(monkeypatch, tmp_path) -> None:
+    """``QWEN38_FUSED_OFF=shared_expert``: the composed chain serves; off TP4 it reads the merged weight too."""
+
+    monkeypatch.setenv(registry.OFF_ENV, "shared_expert")
+    uploads, weights = _uploaded_shared_weights(monkeypatch, tmp_path)
+    assert ("shared_gate_up_scalar_dram_sharded.bf8b" in uploads) == (TP_SIZE != 4)
+    assert ("shared_gate_dram_sharded.bf8b" in uploads) == (TP_SIZE == 4)

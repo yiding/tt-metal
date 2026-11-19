@@ -1195,8 +1195,9 @@ class Qwen38TTNNBuilder:
         no slab linear runs, nothing is allocated and nothing is admitted."""
 
         # The slab's resident fused siblings (prefill_dense) follow TP: the shared-expert [gate | up] is 640/TP columns
-        # per device, the QSA [k | v] one K/V head per device (none at TP1, which runs the two linears); the hybrid
-        # TP1 / TP2 prefill runs the slab layer-major (ttnn/streamed_prefill.py).
+        # per device (TP4 only: off TP4 the slab reads the decode [gate | up | scalar] weight, moe.SHARED_MERGED_ONLY),
+        # the QSA [k | v] one K/V head per device (none at TP1, which runs the two linears); the hybrid TP1 / TP2
+        # prefill runs the slab layer-major (ttnn/streamed_prefill.py).
         if not is_slab_rows(rows):
             raise ValueError(f"a prefill slab takes {SLAB_ROWS_RULE}, got {rows!r}")
         if self._target_components is not None or self._built_target:

@@ -5,7 +5,8 @@
 
 Inside a slab every dense linear runs as one 2D-multicast matmul over the rows, on a per-slab interleaved copy of its
 decode weight in the weight's format, on a grid with more columns for narrow N. The QSA K/V and the MoE shared
-gate/up run fused on resident copies, built only when the builder is told the slab's rows before the build. The
+gate/up run fused on resident copies, built only when the builder is told the slab's rows before the build (the MoE's
+at TP4 only: off TP4 its decode weight is the concatenated [gate | up | scalar | 0], read through the per-slab copy). The
 **exact set** (MoE router, QSA ``index_q`` / ``index_k``) keeps ``decode_matmul.prefill_matmul_program_config``
 because its outputs select experts and blocks; call sites ask for it with ``exact=True``.
 """
@@ -121,8 +122,8 @@ class ResidentSpec:
 
 def resident_plan(module: str, weight_dtype: str = "bf16") -> tuple[ResidentSpec, ...]:
     """The resident prefill weights of ``module``: the fused [k | v] (QSA, one K/V head per device: not at TP1) and
-    [gate | up] (MoE) siblings in ``weight_dtype``, so the fused linear reads the same tiles; none for the gated
-    residual and the GDN."""
+    [gate | up] (MoE, TP4 only) siblings in ``weight_dtype``, so the fused linear reads the same tiles; none for the
+    gated residual and the GDN."""
 
     if module not in MODULES:
         raise ValueError(f"prefill dense module must be one of {MODULES}, got {module!r}")
@@ -133,6 +134,9 @@ def resident_plan(module: str, weight_dtype: str = "bf16") -> tuple[ResidentSpec
             return ()  # TP1: both heads on one device; the slab runs the K and V linears (qsa._main_projection_rows)
         return (ResidentSpec("kv", HIDDEN, 2 * QSA_HEAD_DIM, 3, weight_dtype, KV_COLUMNS),)
     if module == "moe":
+        if TP_SIZE != 4:
+            # off TP4 the slab reads the decode [gate | up | scalar | 0] weight (moe.SHARED_MERGED_ONLY): no sibling
+            return ()
         return (ResidentSpec("shared_gate_up", HIDDEN, 2 * MOE_LOCAL_INTERMEDIATE, 3, weight_dtype, SHARED_COLUMNS),)
     return ()
 

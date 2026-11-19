@@ -85,6 +85,15 @@ FUSED_MOE_TP_SIZES: dict[str, tuple[int, ...]] = {
 }
 
 
+# Off TP4 the shared expert's concatenated ``[gate | up | scalar | 0]`` weight (ttnn/fused/shared_expert's layout) is its
+# only gate / up / scalar copy: every form reads it (the fused programs, the composed chain's one linear cut into
+# whole-tile slices, the slab's per-slab interleaved copy), and the separate gate / up / scalar weights are not uploaded
+# (TP2: ~88 MB per device at bf8 over 48 layers, the 32nd resident expert layer). Each merged column is the separate
+# linear's column bit for bit (the same K sequence and K-block points). TP4 keeps the separate weights, and the merged
+# one beside them when the fused shared expert is on.
+SHARED_MERGED_ONLY = TP_SIZE != 4
+
+
 def moe_fused_admitted(name: str) -> bool:
     """Whether the fused MoE kernel ``name`` may serve at this process's TP width (``FUSED_MOE_TP_SIZES``)."""
 
@@ -416,11 +425,12 @@ class Qwen38TTNNMoEWeights:
     """Small resident tensors; streamed routed BF4 tensors are separate."""
 
     router: Any
-    shared_gate: Any
+    shared_gate: Any  # None off TP4 (SHARED_MERGED_ONLY): shared_gate_up_scalar holds gate / up / scalar
     shared_up: Any
     shared_down: Any
     shared_scalar_gate: Any
-    shared_gate_up_scalar: Any = None  # [gate | up | scalar | 0] per device, only when the fused shared expert is on
+    # [gate | up | scalar | 0] per device: off TP4 always, at TP4 only when the fused shared expert is on
+    shared_gate_up_scalar: Any = None
     shared_dtype: Any = (
         ttnn.bfloat16
     )  # the shared expert weights' dtype (QWEN38_DENSE_WEIGHT_DTYPE); the router stays BF16
@@ -484,20 +494,22 @@ class Qwen38TTNNMoEWeights:
             replicate_mapper,
             dram_sharded_weight_memory_config(mesh_device, HIDDEN_SIZE, ROUTED_EXPERTS),
         )
-        shared_gate = upload(
-            source.shared_gate_proj.transpose(0, 1).reshape(1, 1, HIDDEN_SIZE, INTERMEDIATE_SIZE),
-            "shared_gate_dram_sharded",
-            output_mapper,
-            dram_sharded_weight_memory_config(mesh_device, HIDDEN_SIZE, local_intermediate),
-            dtype=shared_dtype,
-        )
-        shared_up = upload(
-            source.shared_up_proj.transpose(0, 1).reshape(1, 1, HIDDEN_SIZE, INTERMEDIATE_SIZE),
-            "shared_up_dram_sharded",
-            output_mapper,
-            dram_sharded_weight_memory_config(mesh_device, HIDDEN_SIZE, local_intermediate),
-            dtype=shared_dtype,
-        )
+        shared_gate = shared_up = shared_scalar_gate = None
+        if not SHARED_MERGED_ONLY:
+            shared_gate = upload(
+                source.shared_gate_proj.transpose(0, 1).reshape(1, 1, HIDDEN_SIZE, INTERMEDIATE_SIZE),
+                "shared_gate_dram_sharded",
+                output_mapper,
+                dram_sharded_weight_memory_config(mesh_device, HIDDEN_SIZE, local_intermediate),
+                dtype=shared_dtype,
+            )
+            shared_up = upload(
+                source.shared_up_proj.transpose(0, 1).reshape(1, 1, HIDDEN_SIZE, INTERMEDIATE_SIZE),
+                "shared_up_dram_sharded",
+                output_mapper,
+                dram_sharded_weight_memory_config(mesh_device, HIDDEN_SIZE, local_intermediate),
+                dtype=shared_dtype,
+            )
         shared_down = upload(
             source.shared_down_proj.transpose(0, 1).reshape(1, 1, INTERMEDIATE_SIZE, HIDDEN_SIZE),
             "shared_down_dram_sharded",
@@ -505,25 +517,27 @@ class Qwen38TTNNMoEWeights:
             dram_sharded_weight_memory_config(mesh_device, local_intermediate, HIDDEN_SIZE),
             dtype=shared_dtype,
         )
-        shared_scalar_gate = upload(
-            source.shared_scalar_gate.transpose(0, 1).reshape(1, 1, HIDDEN_SIZE, 1),
-            "shared_scalar_gate_replicated_dram_sharded",
-            replicate_mapper,
-            dram_sharded_weight_memory_config(mesh_device, HIDDEN_SIZE, 1),
-            dtype=shared_dtype,
-        )
+        if not SHARED_MERGED_ONLY:
+            shared_scalar_gate = upload(
+                source.shared_scalar_gate.transpose(0, 1).reshape(1, 1, HIDDEN_SIZE, 1),
+                "shared_scalar_gate_replicated_dram_sharded",
+                replicate_mapper,
+                dram_sharded_weight_memory_config(mesh_device, HIDDEN_SIZE, 1),
+                dtype=shared_dtype,
+            )
 
         mesh_contract.validate_tensor(router, placement=TensorPlacement.REPLICATED)
-        mesh_contract.validate_tensor(shared_gate, placement=TensorPlacement.INTERMEDIATE_SHARDED, shard_dim=3)
-        mesh_contract.validate_tensor(shared_up, placement=TensorPlacement.INTERMEDIATE_SHARDED, shard_dim=3)
         mesh_contract.validate_tensor(shared_down, placement=TensorPlacement.INTERMEDIATE_SHARDED, shard_dim=2)
-        mesh_contract.validate_tensor(shared_scalar_gate, placement=TensorPlacement.REPLICATED)
+        if not SHARED_MERGED_ONLY:
+            mesh_contract.validate_tensor(shared_gate, placement=TensorPlacement.INTERMEDIATE_SHARDED, shard_dim=3)
+            mesh_contract.validate_tensor(shared_up, placement=TensorPlacement.INTERMEDIATE_SHARDED, shard_dim=3)
+            mesh_contract.validate_tensor(shared_scalar_gate, placement=TensorPlacement.REPLICATED)
         shared_gate_up_scalar = None
-        if (
+        if SHARED_MERGED_ONLY or (
             moe_fused_admitted("shared_expert")
             and fused.resolve("shared_expert") is fused.kernel("shared_expert").fused
         ):
-            # the fused shared expert's one linear (ttnn/fused/shared_expert): device d's [gate | up | scalar | 0]
+            # ttnn/fused/shared_expert's concatenated weight: device d's [gate | up | scalar | 0]
             shared_gate_up_scalar = upload(
                 fused.shared_expert.concat_shared_weights(
                     source.shared_gate_proj.transpose(0, 1),
@@ -1814,20 +1828,39 @@ class Qwen38TTNNMoE:
     def _shared_partial_slab(self, full_hidden):
         """The shared-expert chain over every slab row: the linears as 2D-multicast matmuls on interleaved weight
         copies, the activations interleaved (the same element arithmetic as the per-tile form); gate and up run as one
-        [gate | up] linear on the resident prefill weight, cut into two whole-tile slices."""
+        [gate | up] linear on the resident prefill weight, cut into two whole-tile slices (off TP4: one
+        [gate | up | scalar | 0] linear on the decode weight's per-slab copy, cut into gate, up and the scalar)."""
 
         dram = ttnn.DRAM_MEMORY_CONFIG
         local_intermediate = LOCAL_INTERMEDIATE_SIZE
         dense = self.prefill_dense
-        if dense.resident("shared_gate_up") is None:
+        scalar = None
+        if SHARED_MERGED_ONLY:
+            # Off TP4: the decode [gate | up | scalar | 0] weight's per-slab interleaved copy, one linear cut into the
+            # gate and up slices and the scalar column (no resident prefill sibling, no separate scalar weight).
+            gate_up = prefill_linear(
+                full_hidden,
+                self.weights.shared_gate_up_scalar,
+                self._slab_program_config(HIDDEN_SIZE, fused.shared_expert.CAT_WIDTH),
+                compute_kernel_config=self.shared_compute_config,
+            )
+            scalar = ttnn.slice(
+                gate_up,
+                (0, 0, 0, 2 * local_intermediate),
+                (1, 1, self.rows, 2 * local_intermediate + 1),
+                memory_config=dram,
+            )
+            fused.program.stamp_topology(scalar, full_hidden)
+        elif dense.resident("shared_gate_up") is None:
             raise RuntimeError(
                 "the slab's shared expert needs the resident [gate | up] prefill weight, which the builder attaches "
                 "to a target built with enable_prefill_slab"
             )
+        else:
+            gate_up = dense.fused_linear(
+                full_hidden, "shared_gate_up", self.rows, compute_kernel_config=self.shared_compute_config
+            )
         # Literal slice bounds: the captured body admits no host-integer shape op.
-        gate_up = dense.fused_linear(
-            full_hidden, "shared_gate_up", self.rows, compute_kernel_config=self.shared_compute_config
-        )
         gate = ttnn.slice(gate_up, (0, 0, 0, 0), (1, 1, self.rows, local_intermediate), memory_config=dram)
         up = ttnn.slice(
             gate_up, (0, 0, 0, local_intermediate), (1, 1, self.rows, 2 * local_intermediate), memory_config=dram
@@ -1849,12 +1882,13 @@ class Qwen38TTNNMoE:
         self.mesh_contract.mark_local_partial(
             partial, replicated_reference=full_hidden, expected_shape=self.row_contract.full_hidden
         )
-        scalar = prefill_linear(
-            full_hidden,
-            self.weights.shared_scalar_gate,
-            self._slab_program_config(HIDDEN_SIZE, 1),
-            compute_kernel_config=self.shared_compute_config,
-        )
+        if scalar is None:
+            scalar = prefill_linear(
+                full_hidden,
+                self.weights.shared_scalar_gate,
+                self._slab_program_config(HIDDEN_SIZE, 1),
+                compute_kernel_config=self.shared_compute_config,
+            )
         self.mesh_contract.validate_tensor(scalar, placement=TensorPlacement.REPLICATED)
         scalar_gate = ttnn.sigmoid(scalar, memory_config=dram)
         gated_partial = ttnn.mul(partial, scalar_gate, memory_config=dram)
@@ -1863,6 +1897,59 @@ class Qwen38TTNNMoE:
             gated_partial, replicated_reference=full_hidden, expected_shape=self.row_contract.full_hidden
         )
         return gated_partial
+
+    def _shared_tile_merged(self, hidden_tile, full_hidden, tile_shape):
+        """The composed shared chain of one row tile off TP4 (``SHARED_MERGED_ONLY``): the concatenated
+        ``[gate | up | scalar | 0]`` linear (the fused form's, the same program config) cut into its whole-tile gate and
+        up slices and the scalar column, then the chain's own silu, multiply, down linear, sigmoid and gating multiply
+        on them: the gated ``[1, 1, rows, 2560]`` partial in DRAM, bit for bit the separate linears' chain."""
+
+        dram = ttnn.DRAM_MEMORY_CONFIG
+        local_intermediate = LOCAL_INTERMEDIATE_SIZE
+        rows = tile_shape[2]  # the instance's literal tile rows (the row contract's), not the tensor's shape
+        gate_up_scalar_ws = ttnn.linear(
+            hidden_tile,
+            self.weights.shared_gate_up_scalar,
+            memory_config=ttnn.L1_WIDTH_SHARDED_MEMORY_CONFIG,
+            program_config=self.shared_gate_up_scalar_program_config,
+            compute_kernel_config=self.shared_compute_config,
+        )
+        # Literal slice bounds per instance (rows, the TP's widths): no host-integer shape op in a captured body.
+        gate = ttnn.slice(gate_up_scalar_ws, (0, 0, 0, 0), (1, 1, rows, local_intermediate), memory_config=dram)
+        up = ttnn.slice(
+            gate_up_scalar_ws, (0, 0, 0, local_intermediate), (1, 1, rows, 2 * local_intermediate), memory_config=dram
+        )
+        scalar = ttnn.slice(
+            gate_up_scalar_ws,
+            (0, 0, 0, 2 * local_intermediate),
+            (1, 1, rows, 2 * local_intermediate + 1),
+            memory_config=dram,
+        )
+        _deallocate(gate_up_scalar_ws)
+        fused.program.stamp_topology(gate, full_hidden, 3)
+        fused.program.stamp_topology(up, full_hidden, 3)
+        fused.program.stamp_topology(scalar, full_hidden)
+        self.mesh_contract.validate_tensor(gate, placement=TensorPlacement.INTERMEDIATE_SHARDED, shard_dim=3)
+        self.mesh_contract.validate_tensor(up, placement=TensorPlacement.INTERMEDIATE_SHARDED, shard_dim=3)
+        self.mesh_contract.validate_tensor(scalar, placement=TensorPlacement.REPLICATED)
+        gate_activated = ttnn.silu(gate, memory_config=dram)
+        intermediate_dram = ttnn.mul(gate_activated, up, memory_config=dram)
+        _deallocate(gate, gate_activated, up)
+        intermediate = ttnn.to_memory_config(intermediate_dram, self.shared_intermediate_memory_config)
+        _deallocate(intermediate_dram)
+        partial = ttnn.linear(
+            intermediate,
+            self.weights.shared_down,
+            memory_config=ttnn.L1_WIDTH_SHARDED_MEMORY_CONFIG,
+            program_config=self.shared_down_program_config,
+            compute_kernel_config=self.shared_compute_config,
+        )
+        _deallocate(intermediate)
+        self.mesh_contract.mark_local_partial(partial, replicated_reference=full_hidden, expected_shape=tile_shape)
+        scalar_gate = ttnn.sigmoid(scalar, memory_config=dram)
+        gated = ttnn.mul(partial, scalar_gate, memory_config=dram)
+        _deallocate(partial, scalar, scalar_gate)
+        return gated
 
     def _shared_partial(self, hidden_sharded, full_hidden, hidden_tiles=None):
         if _shape(hidden_sharded) != self.row_contract.hidden_sharded:
@@ -1901,6 +1988,9 @@ class Qwen38TTNNMoE:
             tile_shape = (1, 1, CHUNK_ROWS, HIDDEN_SIZE)
         gated_partials = []
         for hidden_tile in hidden_tiles:
+            if SHARED_MERGED_ONLY:
+                gated_partials.append(self._shared_tile_merged(hidden_tile, full_hidden, tile_shape))
+                continue
             gate = ttnn.linear(
                 hidden_tile,
                 self.weights.shared_gate,

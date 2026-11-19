@@ -383,18 +383,18 @@ def test_the_mtp_trace_reserve_adds_one_term_per_verify_form(monkeypatch) -> Non
 # moved to the CPU), the free DRAM per device at the placement without and with MTP (its components and states
 # allocated first), and the residency the measured chain placed without MTP.
 MEASURED_MTP_TRACES = {
-    # tp2-tr2 / tp2-base (load 5-14)
+    # tp2-g2 / tp2-base2 (q38fn/main c61f4987: U7's TP decode-matmul table; load 2-20)
     2: {
-        "forms_per_bank": {"fused": 5_288_320, "split": 6_292_544, "sampled": 5_255_552},
-        "decode_and_chunks_per_bank": (19_024_896 + 18_939_648, 18_551_040 + 18_198_528),
+        "forms_per_bank": {"fused": 5_598_528, "split": 6_610_944, "sampled": 5_565_760},
+        "decode_and_chunks_per_bank": (19_774_208 + 20_126_208, 19_337_472 + 19_460_096),
         "free_at_placement": (28_285_644_288, 28_781_440_512),
         "resident_without_mtp": 32,
     },
-    # tp1-tr1 / tp1-base (load 9-21)
+    # tp1-g2 / tp1-base2 (same tree; load 10-13)
     1: {
-        "forms_per_bank": {"fused": 5_858_944, "split": 7_896_128, "sampled": 5_817_984},
-        "decode_and_chunks_per_bank": (24_067_072 + 21_988_096, 23_598_592 + 21_313_792),
-        "free_at_placement": (22_963_705_344, 23_929_998_848),
+        "forms_per_bank": {"fused": 5_932_672, "split": 7_969_856, "sampled": 5_891_712},
+        "decode_and_chunks_per_bank": (24_558_592 + 23_249_664, 24_090_112 + 22_534_400),
+        "free_at_placement": (22_938_637_824, 23_904_931_328),
         "resident_without_mtp": 11,
     },
 }

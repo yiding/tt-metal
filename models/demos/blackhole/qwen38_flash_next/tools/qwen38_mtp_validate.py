@@ -143,6 +143,12 @@ def run(args: argparse.Namespace) -> None:
             mtp_device_accept=args.device_accept and bool(args.mtp),
             streamed_prefill_cq=1 if streamed else None,
         )
+        if args.prefill_profile and getattr(chain, "prefill_runner", None) is not None:
+            # the same streamer, synchronized around every layer: each layer's device time (slower overall)
+            from models.demos.blackhole.qwen38_flash_next.ttnn.streamed_prefill import streamed_prefill_runner
+
+            runner = chain.prefill_runner
+            chain.prefill_runner = streamed_prefill_runner(runner.streamer, profile=True, min_rows=runner.min_rows)
         report["startup"] = {
             "construct_and_open_seconds": round(time.monotonic() - open_started, 1),
             "chain_open_seconds": round(chain.open_seconds, 1),
@@ -234,6 +240,13 @@ def run(args: argparse.Namespace) -> None:
                 "mtp": completion.mtp,
                 "load": os.getloadavg(),
             }
+            streamed_stats = getattr(getattr(chain, "prefill_runner", None), "last_stats", None)
+            if streamed_stats is not None:  # the streamed prefill of this prompt (None below its threshold)
+                entry["streamed_prefill"] = streamed_stats.summary()
+                entry["streamed_prefill_layers"] = [  # per layer (48: the MTP layer): enqueue / upload / device ms
+                    [t.layer_index, t.resident, round(t.enqueue_ms, 2), round(t.upload_ms, 2), t.device_ms]
+                    for t in streamed_stats.layers
+                ]
             if experts.routed is not None:
                 entry["cpu_moe"] = experts.routed.counters.snapshot()
             if replayer is not None:
@@ -366,23 +379,27 @@ def run(args: argparse.Namespace) -> None:
         if "long" in args.phases:
             document = [int(t) for t in records["document"]["prompt_token_ids"]]
             prompt = (document * (args.long_rows // len(document) + 1))[: args.long_rows]
-            drafted = complete(prompt, args.long_steps, speculative=True)
+            drafted = None if chain.mtp is None else complete(prompt, args.long_steps, speculative=True)
             plain = complete(prompt, args.long_steps, speculative=False)
-            divergence = first_divergence(drafted["token_ids"], plain["token_ids"])
+            divergence = None if drafted is None else first_divergence(drafted["token_ids"], plain["token_ids"])
             report["long"] = {
                 "prompt_tokens": len(prompt),
                 "mtp": drafted,
                 "one_row": plain,
                 "mtp_vs_one_row_first_divergence": divergence,
-                "device_margin_at_mtp_vs_one_row": device_margin(
-                    prompt, plain["token_ids"], drafted["token_ids"], divergence
+                "device_margin_at_mtp_vs_one_row": (
+                    None
+                    if drafted is None
+                    else device_margin(prompt, plain["token_ids"], drafted["token_ids"], divergence)
                 ),
             }
             _log(
                 "long",
                 prompt_tokens=len(prompt),
-                prefill_seconds=drafted["prefill_seconds"],
-                tokens_per_pass=None if drafted["mtp"] is None else drafted["mtp"].get("tokens_per_pass"),
+                prefill_seconds=(plain if drafted is None else drafted)["prefill_seconds"],
+                tokens_per_pass=(
+                    None if drafted is None or drafted["mtp"] is None else drafted["mtp"].get("tokens_per_pass")
+                ),
                 divergence=report["long"]["mtp_vs_one_row_first_divergence"],
             )
             save()
@@ -418,6 +435,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--sampled-steps", type=int, default=48)
     parser.add_argument("--streamed", action="store_true", help="the server's chain: streamed prefill + slab forms")
     parser.add_argument("--long-rows", type=int, default=4096)
+    parser.add_argument(
+        "--prefill-profile", action="store_true", help="the streamed prefill synchronized per layer (device ms)"
+    )
     parser.add_argument("--long-steps", type=int, default=48)
     parser.add_argument("--allocated-context", type=int, default=32768)
     parser.add_argument("--oracle-root", default="/data/q38fn-ws/validation")

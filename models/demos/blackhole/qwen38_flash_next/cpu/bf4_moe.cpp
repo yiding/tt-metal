@@ -49,7 +49,6 @@
 #include <new>
 #include <string>
 #include <thread>
-#include <type_traits>
 #include <vector>
 
 namespace {
@@ -300,66 +299,19 @@ inline void tile_part(const uint8_t* rowp, const XT* const* x, int ka, int kb, i
     }
 }
 
-// Weight-scaled variant of tile_part for JT = 1 or 2 tiles that share their k tile (tiles 0,1 always share `ka`,
-// tiles 2,3 share `kb`; pattern 4 has ka == kb). The face-row scale 2^(E-129) is folded into the decoded weight
-// vector (one vmulps per 16 weights) instead of into the activations, so one register broadcast of x[r][k] feeds
-// 2 * JT FMAs: per 16 weights NR FMAs whose operands are all registers (an FMA with an embedded {1to16} memory
-// broadcast, as in tile_part, issues at most ~1.5 per cycle on Zen 5 instead of 2). The products are the same exact
-// reals (x * (m * 2^e) == (x * 2^e) * m) and every accumulator gets its FMAs in the same order as in tile_part, so the
-// results are bitwise identical.
-template <int JT, int NR, typename XT>
-inline void tile_part_ws(const uint8_t* rowp, const XT* const* x, int ka, int kb, int j0, __m512 (&acc)[JT][2][NR],
-                         __m512i ctrl, __m512 lut) {
-    const int k0 = (j0 < 2 ? ka : kb) * 32;
-    alignas(64) float sc[JT][64];
-#pragma GCC unroll 2
-    for (int jj = 0; jj < JT; ++jj)
-#pragma GCC unroll 4
-        for (int f = 0; f < 4; ++f) _mm512_store_ps(&sc[jj][16 * f], face_scales(rowp + (j0 + jj) * TILE_BYTES + 16 * f));
-    // activations of the 32 k values of this k tile as floats
-    alignas(64) float xs[std::is_same_v<XT, float> ? 1 : NR][32];
-    const float* xr[NR];
-    if constexpr (std::is_same_v<XT, float>) {
-        for (int r = 0; r < NR; ++r) xr[r] = x[r] + k0;
-    } else {
-#pragma GCC unroll 16
-        for (int r = 0; r < NR; ++r) {
-            _mm512_store_ps(&xs[r][0], load16(x[r] + k0));
-            _mm512_store_ps(&xs[r][16], load16(x[r] + k0 + 16));
-            xr[r] = xs[r];
-        }
-    }
-#pragma GCC unroll 2
-    for (int fp = 0; fp < 2; ++fp) {
-#pragma GCC unroll 2
-        for (int i = 0; i < 16; ++i) {
-            __m512 w[JT][2];
-#pragma GCC unroll 2
-            for (int jj = 0; jj < JT; ++jj)
-#pragma GCC unroll 2
-                for (int h = 0; h < 2; ++h) {
-                    const int fr = 16 * (2 * fp + h) + i;
-                    w[jj][h] = _mm512_mul_ps(decode_face_row(rowp + (j0 + jj) * TILE_BYTES + 64 + 8 * fr, ctrl, lut),
-                                             _mm512_set1_ps(sc[jj][fr]));
-                }
-            const int k = 16 * fp + i;
-#pragma GCC unroll 16
-            for (int r = 0; r < NR; ++r) {
-                const __m512 xb = _mm512_set1_ps(xr[r][k]);
-#pragma GCC unroll 2
-                for (int jj = 0; jj < JT; ++jj)
-#pragma GCC unroll 2
-                    for (int h = 0; h < 2; ++h) acc[jj][h][r] = _mm512_fmadd_ps(w[jj][h], xb, acc[jj][h][r]);
-            }
-        }
-    }
-}
-
 // Software prefetch distance in tile rows (0 = rely on the hardware prefetchers). Tunable via q38_set_prefetch.
 // 2 measured best (1..3 within ~1-2%; 0 is 4-25% slower at 16-44 threads, 8 is worse than 2).
 std::atomic<int> g_prefetch_rows{2};
-// Unit order: 0 = largest first, 1 = expert-major. Tunable via q38_set_order.
-std::atomic<int> g_order_mode{0};
+// Unit order: 0 = largest first, 1 = expert-major, 2 = balanced (largest first, interleaving compute-heavy and
+// memory-heavy units), -1 = auto: balanced for calls with at least MULTI_ROW_PAIRS (expert, row) pairs, else largest
+// first. Tunable via q38_set_order.
+std::atomic<int> g_order_mode{-1};
+// Calls with at least this many (expert, row) pairs (prefill chunks; not decode R = 1 or MTP verify R = 5) use the
+// multi-row schedule by default: balanced unit order and merged down units.
+constexpr int MULTI_ROW_PAIRS = 64;
+// Merge the down units of a ring core (its 3 column groups) into one unit when a call has at least this many (expert,
+// row) pairs (0 = never). Tunable via q38_set_w2_merge.
+std::atomic<int> g_w2_merge_pairs{MULTI_ROW_PAIRS};
 // Most rows per register-blocked pass of a section (see run_section_rows). Tunable via q38_set_row_block; 3 is the
 // original decode-only blocking (all 4 tiles of a tile row at once).
 std::atomic<int> g_row_block{MAX_ROW_BLOCK};
@@ -375,7 +327,7 @@ inline void prefetch_tile_row(const Section& s, const uint8_t* base, int t) {
 // JT = 4 keeps 8 * NR accumulators (NR <= 3): one decode of a face row feeds NR FMAs. Fewer tiles per pass leave
 // room for more rows (JT = 1: 2 * NR accumulators, NR <= 12), so the decode (3 instructions per 16 weights) is shared
 // by more FMAs when an expert has many rows (prefill chunks).
-template <int JT, int NR, typename XT, bool WS = false>
+template <int JT, int NR, typename XT>
 void run_section(const Section& s, const uint8_t* base, const XT* const* x, float* const* out) {
     const __m512i ctrl = nibble_ctrl();
     const __m512 lut = _mm512_load_ps(kCodeLut);
@@ -396,10 +348,7 @@ void run_section(const Section& s, const uint8_t* base, const XT* const* x, floa
                 // the first pass streams the block in (whole tile rows); later passes hit the cache
                 if (j0 == 0 && pf > 0 && b * BLOCK_TILE_ROWS + r + pf < s.ntile_rows)
                     prefetch_tile_row(s, base, b * BLOCK_TILE_ROWS + r + pf);
-                if constexpr (WS)
-                    tile_part_ws<JT, NR, XT>(bp + r * TILE_ROW_BYTES, x, rows[r].ka, rows[r].kb, j0, acc, ctrl, lut);
-                else
-                    tile_part<JT, NR, XT>(bp + r * TILE_ROW_BYTES, x, rows[r].ka, rows[r].kb, j0, acc, ctrl, lut);
+                tile_part<JT, NR, XT>(bp + r * TILE_ROW_BYTES, x, rows[r].ka, rows[r].kb, j0, acc, ctrl, lut);
             }
             for (int j = 0; j < JT; ++j)
                 for (int h = 0; h < 2; ++h)
@@ -748,6 +697,8 @@ struct Engine {
         }
     }
 
+    // A phase-2 unit is one down section (sec < W2_SECTIONS) or, merged, all three column groups of one ring core
+    // (sec = W2_SECTIONS + core: the core's whole 115,200-byte run, read front to back).
     void phase2_unit(uint32_t unit) {
         const int u = int(unit >> 8);
         const int sec = int(unit & 0xff);
@@ -763,10 +714,14 @@ struct Engine {
             x[i] = hbuf + size_t(p0 + i) * INTER;
             o[i] = ybuf + size_t(p0 + i) * HIDDEN;
         }
-        run_section_rows<float>(tables().w2[sec], base, x, o, nr);
-        if (cnt2[sec].v.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-            reduce_group(sec);
-            remaining.fetch_sub(1, std::memory_order_acq_rel);
+        const int s0 = sec < W2_SECTIONS ? sec : (sec - W2_SECTIONS) * 3;
+        const int s1 = sec < W2_SECTIONS ? sec + 1 : s0 + 3;
+        for (int sc = s0; sc < s1; ++sc) {
+            run_section_rows<float>(tables().w2[sc], base, x, o, nr);
+            if (cnt2[sc].v.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                reduce_group(sc);
+                remaining.fetch_sub(1, std::memory_order_acq_rel);
+            }
         }
     }
 
@@ -806,6 +761,7 @@ struct Engine {
 
     // Unit tiles (bytes / 576) and compute (in FMA-row units per face row: decode share + rows).
     int unit_tiles(uint32_t unit, bool w01) const {
+        if (!w01 && int(unit & 0xff) >= W2_SECTIONS) return int(W2_EXPERT_RUN / TILE_BYTES);  // merged: 200 tiles
         const Section& sc = w01 ? tables().w01[unit & 0xff] : tables().w2[unit & 0xff];
         return sc.ntile_rows * ROW_TILES;
     }
@@ -910,7 +866,9 @@ struct Engine {
         auto cost = [](int tiles, int nr) { return tiles * (3 + nr); };
         n1 = 0;
         n2 = 0;
-        if (g_order_mode.load(std::memory_order_relaxed) == 1) {
+        int mode = g_order_mode.load(std::memory_order_relaxed);
+        if (mode < 0) mode = P >= MULTI_ROW_PAIRS ? 2 : 0;
+        if (mode == 1) {
             // expert-major: each expert's sections back to back (big first), experts by pair count desc. Experts
             // finish phase 1 one after another, so their down units can start while phase 1 drains.
             for (int i = 0; i < U; ++i) {
@@ -952,7 +910,14 @@ struct Engine {
                 }
             }
         }
-        if (g_order_mode.load(std::memory_order_relaxed) == 2) {
+        const int merge = g_w2_merge_pairs.load(std::memory_order_relaxed);
+        if (merge > 0 && P >= merge) {
+            // merged down units: (expert, ring core), experts by pair count desc
+            n2 = 0;
+            for (int i = 0; i < U; ++i)
+                for (int c = 0; c < RING; ++c) units2[n2++] = (uint32_t(order[i]) << 8) | uint32_t(W2_SECTIONS + c);
+        }
+        if (mode == 2) {
             balance(units1, n1, true);
             balance(units2, n2, false);
         }
@@ -1107,7 +1072,8 @@ int q38_routed(void* h, int slot, const void* hidden, int hidden_dtype, int rows
 }
 
 void q38_set_prefetch(int tile_rows) { g_prefetch_rows.store(std::max(0, tile_rows)); }
-void q38_set_order(int mode) { g_order_mode.store(mode == 1 || mode == 2 ? mode : 0); }
+void q38_set_order(int mode) { g_order_mode.store(mode >= -1 && mode <= 2 ? mode : 0); }
+void q38_set_w2_merge(int min_pairs) { g_w2_merge_pairs.store(std::max(0, min_pairs)); }
 void q38_set_row_block(int rows) { g_row_block.store(std::clamp(rows, 1, MAX_ROW_BLOCK)); }
 int q38_max_rows() { return MAX_ROWS; }
 

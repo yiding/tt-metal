@@ -67,6 +67,7 @@ def _lib() -> ctypes.CDLL:
         lib.q38_set_prefetch.argtypes = [i]
         lib.q38_set_order.argtypes = [i]
         lib.q38_set_row_block.argtypes = [i]
+        lib.q38_set_w2_merge.argtypes = [i]
         lib.q38_max_rows.restype = i
         lib.q38_group_bytes.argtypes = [i]
         lib.q38_group_bytes.restype = u64
@@ -292,8 +293,15 @@ class Qwen38CpuMoE:
 
         self._lib.q38_set_prefetch(int(tile_rows))
 
+    def set_w2_merge(self, min_pairs: int) -> None:
+        """Down-projection work units: one per (expert, ring core) instead of per (expert, ring core, column group)
+        for calls with at least ``min_pairs`` (expert, row) pairs (default 64; 0 = never). Process-wide."""
+
+        self._lib.q38_set_w2_merge(int(min_pairs))
+
     def set_order(self, mode: int) -> None:
-        """Work unit order: 0 largest first, 1 expert-major. Process-wide."""
+        """Work unit order: -1 auto (default: 2 for calls with >= 64 (expert, row) pairs, else 0), 0 largest first,
+        1 expert-major, 2 balanced (largest first, compute-heavy and memory-heavy units interleaved). Process-wide."""
 
         self._lib.q38_set_order(int(mode))
 

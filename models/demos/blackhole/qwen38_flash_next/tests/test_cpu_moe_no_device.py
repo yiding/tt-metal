@@ -182,7 +182,7 @@ def _skewed_routing(generator, rows, sigma=2.0):
 
 def test_rows_are_bitwise_independent_of_blocking_order_and_splitting(synthetic):
     """Multi-row calls (prefill chunks): every row's result is bitwise the same whatever the rows per register-blocked
-    pass (1..12), the unit order, the thread count, and whether R > 128 is split into several kernel calls; and equal
+    pass (1..12), the unit order, merged or split down units, the thread count, and whether R > 128 is split into several kernel calls; and equal
     to that row computed alone (the decode path)."""
 
     generator = torch.Generator().manual_seed(31)
@@ -194,17 +194,20 @@ def test_rows_are_bitwise_independent_of_blocking_order_and_splitting(synthetic)
     outs = []
     with Qwen38CpuMoE.from_pointers([synthetic.pointers()], threads=12) as cpu:
         try:
-            for row_block, order in ((12, 0), (3, 0), (5, 1), (8, 2), (1, 2), (12, 2)):
+            for row_block, order, merge in ((12, -1, 64), (3, 0, 0), (5, 1, 1), (8, 2, 0), (1, 2, 1), (12, 2, 64)):
                 cpu.set_row_block(row_block)
                 cpu.set_order(order)
+                cpu.set_w2_merge(merge)
                 outs.append(cpu.routed(0, hidden, indices, scores))
             cpu.set_row_block(12)
-            cpu.set_order(0)
+            cpu.set_order(-1)
+            cpu.set_w2_merge(64)
             pieces = torch.cat([cpu.routed(0, hidden[s : s + 37], indices[s : s + 37], scores[s : s + 37]) for s in range(0, rows, 37)])
             singles = {r: cpu.routed(0, hidden[r : r + 1], indices[r : r + 1], scores[r : r + 1]) for r in (0, 7, 128, 299)}
         finally:
             cpu.set_row_block(12)
-            cpu.set_order(0)
+            cpu.set_order(-1)
+            cpu.set_w2_merge(64)
     with Qwen38CpuMoE.from_pointers([synthetic.pointers()], threads=3) as cpu:
         outs.append(cpu.routed(0, hidden[:128], indices[:128], scores[:128]))
     for other in outs[1:-1]:

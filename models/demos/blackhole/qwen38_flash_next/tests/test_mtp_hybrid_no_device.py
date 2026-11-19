@@ -383,7 +383,9 @@ def test_the_mtp_trace_reserve_adds_one_term_per_verify_form(monkeypatch) -> Non
 # layers MTP moved to the CPU), and every placement measured: the free DRAM per device the placement saw (the MTP
 # components and states allocated first), the verify forms captured (None: no MTP), the MTP layer resident or on the
 # CPU, and the residency the chain placed.  c61f4987 (U7's decode-matmul table) has the larger traces; 234f3a4f (U4's
-# fused kernels) the larger weights (TP2 places 31 layers without MTP, 32 before).  The reserve covers both.
+# fused kernels) the larger weights (TP2 places 31 layers without MTP, 32 before).  U4's follow-up on 1c478cfc (off TP4
+# the shared expert keeps only its merged weight) frees ~250 MB (TP2) / ~400 MB (TP1) per device: TP2 places 32 again
+# without MTP; with MTP the placements stay.  The reserve covers all three.
 ALL_FORMS = ("fused", "split", "sampled")
 SERVER_FORMS = ("fused", "split")  # the server's sampling chain without the device acceptance
 MEASURED_MTP_TRACES = {
@@ -406,6 +408,14 @@ MEASURED_MTP_TRACES = {
                 (28_184_174_080, ("fused",), False, tuple(range(31))),
             ],
         },
+        {  # U4 follow-up on 1c478cfc: mtp-tp2-mine / mtp0-tp2-mine (U4 scratch, load 5-12)
+            "forms_per_bank": {"fused": 3_280_192, "split": 4_292_608},
+            "decode_and_chunks_per_bank": (10_435_584 + 18_536_960, 10_129_920 + 17_889_280),
+            "placements": [
+                (28_930_977_280, None, None, tuple(range(32))),
+                (28_438_254_592, SERVER_FORMS, True, (*range(30), 48)),
+            ],
+        },
     ],
     1: [
         {  # c61f4987: tp1-g2 / tp1-base2 (load 10-13)
@@ -424,6 +434,14 @@ MEASURED_MTP_TRACES = {
                 (22_732_633_600, ALL_FORMS, True, (*range(9), 48)),
                 (22_734_732_288, SERVER_FORMS, True, (*range(9), 48)),
                 (22_734_804_480, ("fused",), False, tuple(range(10))),
+            ],
+        },
+        {  # U4 follow-up on 1c478cfc: mtp-tp1-mine / mtp0-tp1-mine (U4 scratch, load 5-9)
+            "forms_per_bank": {"fused": 3_776_128, "split": 5_813_312},
+            "decode_and_chunks_per_bank": (16_063_744 + 21_969_664, 15_709_952 + 21_285_120),
+            "placements": [
+                (24_104_603_136, None, None, tuple(range(11))),
+                (23_140_686_848, SERVER_FORMS, True, (*range(9), 48)),
             ],
         },
     ],

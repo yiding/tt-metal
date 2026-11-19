@@ -83,11 +83,13 @@ DECODE_TRACE_RESERVE_BYTES_PER_DEVICE = {1: 224 << 20, 2: 192 << 20, 4: 0}
 CHUNK_TRACE_RESERVE_BYTES_PER_DEVICE = {1: 192 << 20, 2: 160 << 20, 4: 0}
 # U6 (MTP): with ``--mtp k`` the segmented traces grow by the MTP pass loop's bodies, per verify form captured (``fused``:
 # verify + commit + draft; ``split``: head + tail + draft; ``sampled``: the device-decided verify + draft), and by the
-# MTP layer's rows the decode and chunk traces then carry (``rows``). Measured on the server chain's open (k = 4, the MTP
-# layer resident; q38fn/main 6a20b362 + U6): TP2 (19 offloaded) fused 42.3 MB = 40.3 MiB, split 50.3 MB = 48.0 MiB,
-# sampled 42.0 MB = 40.1 MiB; TP1 (39 offloaded) 46.9 / 63.2 / 46.5 MB = 44.7 / 60.2 / 44.4 MiB. The decode + chunk traces
-# with MTP minus without: TP2 9.7 MB, TP1 9.1 MB (an upper bound: it also holds the cuts of the layers the MTP layer and
-# its states moved to the CPU). Rounded up like the decode and chunk terms.
+# MTP layer's rows the decode and chunk traces then carry (``rows``). Measured on the chain's open (k = 4, the MTP layer
+# resident, all three forms; tests/test_mtp_hybrid_no_device.py MEASURED_MTP_TRACES): q38fn/main c61f4987 (U7's
+# decode-matmul table) TP2 (19 offloaded) fused 44.8 MB = 42.7 MiB, split 52.9 MB = 50.4 MiB, sampled 44.5 MB = 42.5 MiB;
+# TP1 (39 offloaded) 47.5 / 63.8 / 47.1 MB = 45.3 / 60.8 / 44.9 MiB; 234f3a4f (U4's fused kernels) smaller: TP2 26.4 /
+# 34.5 / 26.2 MB, TP1 30.2 / 46.5 / 29.9 MB. The decode + chunk traces with MTP minus without: TP2 8.8 / 7.7 MB, TP1
+# 9.5 / 8.4 MB (an upper bound: it also holds the cuts of the layers the MTP layer and its states moved to the CPU).
+# Rounded up from the larger (the fused kernels can be switched off) like the decode and chunk terms.
 MTP_TRACE_RESERVE_BYTES_PER_DEVICE = {
     1: {"rows": 16 << 20, "fused": 56 << 20, "split": 68 << 20, "sampled": 56 << 20},
     2: {"rows": 16 << 20, "fused": 48 << 20, "split": 56 << 20, "sampled": 48 << 20},

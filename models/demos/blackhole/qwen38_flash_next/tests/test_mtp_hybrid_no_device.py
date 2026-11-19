@@ -377,71 +377,89 @@ def test_the_mtp_trace_reserve_adds_one_term_per_verify_form(monkeypatch) -> Non
     assert hybrid.mtp_trace_reserve_bytes_per_device(4, forms=("fused", "split", "sampled")) == 0
 
 
-# The server chain's open on q38fn/main 6a20b362 + U6 (k = 4, streamed prefill with the 2048 / 512 slabs, sampling, all
-# three verify forms; validation/mtp/<run>/mtp.json): the MTP traces' DRAM per bank by form, the decode + chunk traces'
-# DRAM per bank with and without MTP (the difference bounds the MTP rows' term: it also holds the cuts of the layers MTP
-# moved to the CPU), the free DRAM per device at the placement without and with MTP (its components and states
-# allocated first), and the residency the measured chain placed without MTP.
+# The traced chain's open with ``--mtp 4`` (k = 4, streamed prefill with the 2048 / 512 slabs, sampling) on two trees
+# (validation/mtp/<run>/mtp.json and the servers' logs): the MTP traces' DRAM per bank by verify form, the decode + chunk
+# traces' DRAM per bank with and without MTP (the difference bounds the MTP rows' term: it also holds the cuts of the
+# layers MTP moved to the CPU), and every placement measured: the free DRAM per device the placement saw (the MTP
+# components and states allocated first), the verify forms captured (None: no MTP), the MTP layer resident or on the
+# CPU, and the residency the chain placed.  c61f4987 (U7's decode-matmul table) has the larger traces; 234f3a4f (U4's
+# fused kernels) the larger weights (TP2 places 31 layers without MTP, 32 before).  The reserve covers both.
+ALL_FORMS = ("fused", "split", "sampled")
+SERVER_FORMS = ("fused", "split")  # the server's sampling chain without the device acceptance
 MEASURED_MTP_TRACES = {
-    # tp2-g2 / tp2-base2 (q38fn/main c61f4987: U7's TP decode-matmul table; load 2-20)
-    2: {
-        "forms_per_bank": {"fused": 5_598_528, "split": 6_610_944, "sampled": 5_565_760},
-        "decode_and_chunks_per_bank": (19_774_208 + 20_126_208, 19_337_472 + 19_460_096),
-        "free_at_placement": (28_285_644_288, 28_781_440_512),
-        "resident_without_mtp": 32,
-    },
-    # tp1-g2 / tp1-base2 (same tree; load 10-13)
-    1: {
-        "forms_per_bank": {"fused": 5_932_672, "split": 7_969_856, "sampled": 5_891_712},
-        "decode_and_chunks_per_bank": (24_558_592 + 23_249_664, 24_090_112 + 22_534_400),
-        "free_at_placement": (22_938_637_824, 23_904_931_328),
-        "resident_without_mtp": 11,
-    },
+    2: [
+        {  # c61f4987: tp2-g2 / tp2-base2 (load 2-20)
+            "forms_per_bank": {"fused": 5_598_528, "split": 6_610_944, "sampled": 5_565_760},
+            "decode_and_chunks_per_bank": (19_774_208 + 20_126_208, 19_337_472 + 19_460_096),
+            "placements": [
+                (28_781_440_512, None, None, tuple(range(32))),
+                (28_285_644_288, ALL_FORMS, True, (*range(30), 48)),
+            ],
+        },
+        {  # 234f3a4f: tp2-g3 / tp2-base3 / tp2-cpu3 / server-tp2-r3 (load 5-10)
+            "forms_per_bank": {"fused": 3_301_760, "split": 4_314_176, "sampled": 3_277_184},
+            "decode_and_chunks_per_bank": (10_489_088 + 19_083_008, 10_183_424 + 18_427_136),
+            "placements": [
+                (28_680_302_080, None, None, tuple(range(31))),
+                (28_181_999_104, ALL_FORMS, True, (*range(29), 48)),
+                (28_184_097_792, SERVER_FORMS, True, (*range(30), 48)),
+                (28_184_174_080, ("fused",), False, tuple(range(31))),
+            ],
+        },
+    ],
+    1: [
+        {  # c61f4987: tp1-g2 / tp1-base2 (load 10-13)
+            "forms_per_bank": {"fused": 5_932_672, "split": 7_969_856, "sampled": 5_891_712},
+            "decode_and_chunks_per_bank": (24_558_592 + 23_249_664, 24_090_112 + 22_534_400),
+            "placements": [
+                (23_904_931_328, None, None, tuple(range(11))),
+                (22_938_637_824, ALL_FORMS, True, (*range(9), 48)),
+            ],
+        },
+        {  # 234f3a4f: tp1-g3 / tp1-base3 / tp1-cpu3 / server-tp1-r3 (load 5-10)
+            "forms_per_bank": {"fused": 3_776_128, "split": 5_813_312, "sampled": 3_735_168},
+            "decode_and_chunks_per_bank": (16_063_744 + 22_346_496, 15_709_952 + 21_645_568),
+            "placements": [
+                (23_703_522_816, None, None, tuple(range(11))),
+                (22_732_633_600, ALL_FORMS, True, (*range(9), 48)),
+                (22_734_732_288, SERVER_FORMS, True, (*range(9), 48)),
+                (22_734_804_480, ("fused",), False, tuple(range(10))),
+            ],
+        },
+    ],
 }
 
 
 @pytest.mark.parametrize("tp", sorted(MEASURED_MTP_TRACES))
 def test_the_mtp_trace_reserve_covers_the_measured_traces_and_sets_the_residency(tp: int, monkeypatch) -> None:
-    """Every MTP reserve term covers what the chain open measured, and with them the budget places MTP on vs off:
-    TP2 30 backbone + the MTP layer vs 32, TP1 9 + the MTP layer vs 11 (the MTP layer takes one slot; its states, weights
-    and traces one more)."""
+    """Every MTP reserve term covers what the chain opens measured, and with them the budget places what the chains
+    placed, MTP on vs off: on 234f3a4f TP2 29 backbone + the MTP layer with all three verify forms (30 + 48 with the
+    server's two) vs 31, the MTP layer on the CPU 31; TP1 9 + 48 vs 11, on the CPU 10."""
 
     for name in (hybrid.DECODE_ENV, hybrid.TRACE_RESERVE_ENV, hybrid.CHUNK_TRACES_ENV):
         monkeypatch.delenv(name, raising=False)
-    measured = MEASURED_MTP_TRACES[tp]
     table = hybrid.MTP_TRACE_RESERVE_BYTES_PER_DEVICE[tp]
     banks = 8
-    for form, per_bank in measured["forms_per_bank"].items():
-        assert table[form] >= per_bank * banks, form
-    with_mtp, without = measured["decode_and_chunks_per_bank"]
-    assert table["rows"] >= (with_mtp - without) * banks
-    # the decode and chunk reserves still cover those traces with the MTP rows in them
-    assert (
-        hybrid.DECODE_TRACE_RESERVE_BYTES_PER_DEVICE[tp] + hybrid.CHUNK_TRACE_RESERVE_BYTES_PER_DEVICE[tp]
-        >= with_mtp * banks
-    )
-    free_on, free_off = measured["free_at_placement"]
     workspace = hybrid.SLAB_WORKSPACE_BYTES_PER_DEVICE
-    off = hybrid.plan_residency(
-        free_bytes_per_device=free_off,
-        workspace_bytes_per_device=workspace,
-        trace_bytes_per_device=hybrid.trace_reserve_bytes_per_device(tp),
-        tp_size=tp,
-    )
-    assert off.resident == tuple(range(measured["resident_without_mtp"]))
-    plans = {
-        forms: hybrid.plan_residency(
-            free_bytes_per_device=free_on,
-            workspace_bytes_per_device=workspace,
-            trace_bytes_per_device=hybrid.trace_reserve_bytes_per_device(tp, mtp_forms=forms),
-            tp_size=tp,
-            mtp=True,
-            mtp_resident=True,
+    for measured in MEASURED_MTP_TRACES[tp]:
+        for form, per_bank in measured["forms_per_bank"].items():
+            assert table[form] >= per_bank * banks, form
+        with_mtp, without = measured["decode_and_chunks_per_bank"]
+        assert table["rows"] >= (with_mtp - without) * banks
+        # the decode and chunk reserves still cover those traces with the MTP rows in them
+        assert (
+            hybrid.DECODE_TRACE_RESERVE_BYTES_PER_DEVICE[tp] + hybrid.CHUNK_TRACE_RESERVE_BYTES_PER_DEVICE[tp]
+            >= with_mtp * banks
         )
-        for forms in (("fused",), ("fused", "split"), ("fused", "split", "sampled"))
-    }
-    on = plans[("fused", "split", "sampled")]
-    backbone = len(on.resident) - 1
-    assert on.resident == (*range(backbone), 48) and on.mtp_layer == "resident"
-    assert backbone == measured["resident_without_mtp"] - 2
-    assert all(plan.resident == on.resident for plan in plans.values())  # the greedy server places the same
+        for free, forms, mtp_resident, resident in measured["placements"]:
+            plan = hybrid.plan_residency(
+                free_bytes_per_device=free,
+                workspace_bytes_per_device=workspace,
+                trace_bytes_per_device=hybrid.trace_reserve_bytes_per_device(tp, mtp_forms=forms or ()),
+                tp_size=tp,
+                mtp=forms is not None,
+                mtp_resident=mtp_resident,
+            )
+            assert plan.resident == resident, (free, forms, mtp_resident)
+            if forms is not None:
+                assert plan.mtp_layer == ("resident" if mtp_resident else "offloaded")

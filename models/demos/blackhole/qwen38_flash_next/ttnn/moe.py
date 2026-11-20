@@ -9,7 +9,9 @@ shared-expert partial and reduce-scatters the sum over the expert-parallel axis 
 
 The routed experts come in four groups of 128 (the BF4 cache's unit, ``bf4.Qwen38BF4GroupCache``): a device holds
 ``4 / TP`` of them (TP4 group d on device d; TP2 groups {2d, 2d+1}; TP1 all four) and runs one ``moe_compute`` call per
-group slot, each with a mapping that marks only that slot's group as local, all accumulating into one combine buffer.
+weight slot, each with a mapping that marks only that slot's experts as local, all accumulating into one combine buffer.
+A slot holds one group (128 experts) or, off TP4, two consecutive groups (256 experts: one call per layer at TP2, two at
+TP1; ``bf4.experts_per_call``); the width is read from the slots passed.
 A layer's routed experts are passed per call: device group slots (resident or caller-streamed tensors), or a
 ``Qwen38HostRoutedExperts`` whose routed sum the host computes from the device's routing (CPU-offloaded layers).
 """
@@ -72,6 +74,9 @@ EXPERTS_PER_DEVICE = ROUTED_EXPERTS // TP_SIZE
 GROUP_CALLS = EXPERT_GROUPS // TP_SIZE
 LOCAL_HIDDEN_SIZE = HIDDEN_SIZE // TP_SIZE
 LOCAL_INTERMEDIATE_SIZE = INTERMEDIATE_SIZE // TP_SIZE
+# The weight slot widths (experts per moe_compute call) an instance serves at this TP: a cache group, and off TP4 two
+# consecutive groups (U14).
+CALL_WIDTHS = tuple(width for width in (EXPERTS_PER_CALL, 2 * EXPERTS_PER_CALL) if width <= EXPERTS_PER_DEVICE)
 # A group call's mapping value for the experts it does not hold: never a device's linearized coordinate.
 NOT_LOCAL_EXPERT = 0xFFFF
 # The TP widths each fused MoE kernel is proven at in this module's call shapes; elsewhere its composed chain serves
@@ -333,23 +338,36 @@ def _expert_owner_mapping(tp_size: int = TP_SIZE) -> torch.Tensor:
     return owners.unsqueeze(0).repeat(tp_size, 1).contiguous()
 
 
-def _expert_group_mappings(tp_size: int = TP_SIZE) -> tuple[torch.Tensor, ...]:
-    """One ``[TP, 512]`` moe_compute mapping per group slot ``j``: row ``d`` maps the experts of group
-    ``d * 4/TP + j`` to ``d`` and every other expert to ``NOT_LOCAL_EXPERT``, so each call computes exactly the 128
-    experts its weight slot holds (moe_compute compares a device's own row with its linearized coordinate)."""
+def _expert_slot_mappings(tp_size: int = TP_SIZE, experts: int = EXPERTS_PER_CALL) -> tuple[torch.Tensor, ...]:
+    """One ``[TP, 512]`` moe_compute mapping per weight slot ``j`` of ``experts`` experts: row ``d`` maps the experts
+    ``[d * 512/TP + j * experts, +experts)`` (the groups ``bf4.slot_device_groups`` puts in that slot on device ``d``)
+    to ``d`` and every other expert to ``NOT_LOCAL_EXPERT``, so each call computes exactly the experts its weight slot
+    holds (moe_compute compares a device's own row with its linearized coordinate)."""
 
-    calls = EXPERT_GROUPS // tp_size
-    groups = torch.arange(ROUTED_EXPERTS, dtype=torch.int32) // EXPERTS_PER_CALL
+    per_device = ROUTED_EXPERTS // tp_size
+    if experts not in (EXPERTS_PER_CALL, 2 * EXPERTS_PER_CALL) or experts > per_device:
+        raise ValueError(f"TP{tp_size} has no {experts}-expert moe_compute call")
+    calls = per_device // experts
+    expert_ids = torch.arange(ROUTED_EXPERTS, dtype=torch.int32)
     mappings = []
     for slot in range(calls):
         rows = []
         for device in range(tp_size):
-            rows.append(torch.where(groups == device * calls + slot, device, NOT_LOCAL_EXPERT).to(torch.int32))
+            first = device * per_device + slot * experts
+            local = (expert_ids >= first) & (expert_ids < first + experts)
+            rows.append(torch.where(local, device, NOT_LOCAL_EXPERT).to(torch.int32))
         mapping = torch.stack(rows)
-        if any(int((row == device).sum()) != EXPERTS_PER_CALL for device, row in enumerate(mapping)):
-            raise AssertionError("a group slot must hold exactly 128 experts on every device")
+        if any(int((row == device).sum()) != experts for device, row in enumerate(mapping)):
+            raise AssertionError(f"a weight slot must hold exactly {experts} experts on every device")
         mappings.append(mapping.contiguous())
     return tuple(mappings)
+
+
+def _expert_group_mappings(tp_size: int = TP_SIZE) -> tuple[torch.Tensor, ...]:
+    """One ``[TP, 512]`` moe_compute mapping per 128-expert group slot ``j``: row ``d`` maps the experts of group
+    ``d * 4/TP + j`` to ``d`` and every other expert to ``NOT_LOCAL_EXPERT``."""
+
+    return _expert_slot_mappings(tp_size, EXPERTS_PER_CALL)
 
 
 @dataclass(frozen=True)
@@ -606,11 +624,14 @@ class Qwen38TTNNMoE:
     moe_dense_fused = False
     routing_in_l1 = False
     expert_owner = None
-    # The per-group-slot moe_compute mappings (``GROUP_CALLS`` of them); None: the one owner mapping serves the one
-    # call (TP4, and the bare instances of the no-device tests).
+    # The per-weight-slot moe_compute mappings of every call width (``CALL_WIDTHS``), flat; None: the one owner mapping
+    # serves the one call (TP4, and the bare instances of the no-device tests). ``call_mappings`` indexes them by width.
     group_mappings = None
+    call_mappings: dict[int, tuple[Any, ...]] | None = None
     # The live ring's memory configs of one group slot; None skips the routed slots' memory-config check.
+    # ``call_memory_configs``: the same per call width.
     expert_memory_configs = None
+    call_memory_configs: dict[int, Any] | None = None
     # The host-routed form's persistent buffers (``prepare_host_routed``): the readback's zero padding, the routed
     # sum's device slot (this device's hidden shard, the host writes it each call) and the write's mesh mapper.
     host_routed_pad = None
@@ -799,28 +820,37 @@ class Qwen38TTNNMoE:
                 mesh_mapper=replicate_tensor_2d_mesh_mapper(mesh_device),
             )
             if GROUP_CALLS != 1:
-                # one mapping per group slot; the owner mapping above stays the weighted reduce's (the union)
+                # one mapping per weight slot of every call width; the owner mapping above stays the weighted
+                # reduce's (the union)
                 self.group_mappings = ()
-                for group_mapping in _expert_group_mappings():
-                    self.group_mappings += (
-                        ttnn.from_torch(
-                            group_mapping,
-                            device=mesh_device,
-                            layout=ttnn.ROW_MAJOR_LAYOUT,
-                            dtype=ttnn.uint16,
-                            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                            mesh_mapper=replicate_tensor_2d_mesh_mapper(mesh_device),
-                        ),
-                    )
-                    mesh_contract.validate_tensor(self.group_mappings[-1], placement=TensorPlacement.REPLICATED)
-            self.expert_memory_configs = ttnn.experimental.get_weight_mem_configs(
-                mesh_device,
-                num_layers=1,
-                experts_per_device=EXPERTS_PER_CALL,
-                hidden_size=HIDDEN_SIZE,
-                intermediate_size=INTERMEDIATE_SIZE,
-                has_bias=False,
-            )
+                self.call_mappings = {}
+                for width in CALL_WIDTHS:
+                    first = len(self.group_mappings)
+                    for slot_mapping in _expert_slot_mappings(TP_SIZE, width):
+                        self.group_mappings += (
+                            ttnn.from_torch(
+                                slot_mapping,
+                                device=mesh_device,
+                                layout=ttnn.ROW_MAJOR_LAYOUT,
+                                dtype=ttnn.uint16,
+                                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                                mesh_mapper=replicate_tensor_2d_mesh_mapper(mesh_device),
+                            ),
+                        )
+                        mesh_contract.validate_tensor(self.group_mappings[-1], placement=TensorPlacement.REPLICATED)
+                    self.call_mappings[width] = self.group_mappings[first:]
+            self.call_memory_configs = {
+                width: ttnn.experimental.get_weight_mem_configs(
+                    mesh_device,
+                    num_layers=1,
+                    experts_per_device=width,
+                    hidden_size=HIDDEN_SIZE,
+                    intermediate_size=INTERMEDIATE_SIZE,
+                    has_bias=False,
+                )
+                for width in CALL_WIDTHS
+            }
+            self.expert_memory_configs = self.call_memory_configs[EXPERTS_PER_CALL]
             if local_combine_output is None:
                 local_combine_output = allocate_local_combine_output(mesh_device, mesh_contract, self.routed_tokens)
             self.local_combine_output = local_combine_output
@@ -905,6 +935,8 @@ class Qwen38TTNNMoE:
                 failures.append(("group_mappings", error))
                 break
             self.group_mappings = self.group_mappings[:-1] or None
+        if not self.group_mappings:
+            self.call_mappings = None
         for name in ("expert_mapping", "local_combine_output", "expert_owner"):
             tensor = getattr(self, name, None)
             if tensor is None:
@@ -1105,10 +1137,11 @@ class Qwen38TTNNMoE:
         return Qwen38TTNNRouting(scores_rm, indices_rm, tiles)
 
     def _expert_slots(self, packed_w0_w1, packed_w2) -> tuple[tuple[Any, Any], ...]:
-        """The layer's routed weights as ``GROUP_CALLS`` (w0_w1, w2) group slots, validated: a tensor pair (one slot)
-        or two equal-length tuples; each slot EXPERT_SHARDED on dim 2 with 128 local experts, BF4, the live ring's
-        group memory config (a caller-streamed slot must have the resident spec: moe_compute's cached program keeps
-        the bank table of its first call), and no buffer in two input slots."""
+        """The layer's routed weights as ``512 / TP / width`` (w0_w1, w2) weight slots of one call width (128, or 256
+        off TP4; read from the slots), validated: a tensor pair (one slot) or two equal-length tuples; each slot
+        EXPERT_SHARDED on dim 2 with ``width`` local experts, BF4, the live ring's memory config of that width (a
+        caller-streamed slot must have the resident spec: moe_compute's cached program keeps the bank table of its first
+        call), and no buffer in two input slots."""
 
         if isinstance(packed_w0_w1, (tuple, list)) or isinstance(packed_w2, (tuple, list)):
             if (
@@ -1122,9 +1155,18 @@ class Qwen38TTNNMoE:
             slots = tuple(zip(packed_w0_w1, packed_w2))
         else:
             slots = ((packed_w0_w1, packed_w2),)
-        if len(slots) != GROUP_CALLS:
+        first_shape = _shape(slots[0][0])
+        width = first_shape[2] if len(first_shape) >= 3 else None
+        if width not in CALL_WIDTHS:
+            raise RuntimeError(
+                f"packed_w0_w1 slot 0 must expose {' or '.join(map(str, CALL_WIDTHS))} local experts with dimension 2 "
+                f"sharded across the mesh, got {first_shape}"
+            )
+        calls = EXPERTS_PER_DEVICE // width
+        if len(slots) != calls:
             raise ValueError(
-                f"TP{TP_SIZE} runs {GROUP_CALLS} moe_compute group call(s) per layer; got {len(slots)} weight slot(s)"
+                f"TP{TP_SIZE} runs {calls} moe_compute call(s) of {width} experts per layer; got {len(slots)} weight "
+                "slot(s)"
             )
         tensors = []
         for slot, (w0_w1, w2) in enumerate(slots):
@@ -1132,28 +1174,44 @@ class Qwen38TTNNMoE:
                 self.mesh_contract.validate_tensor(tensor, placement=TensorPlacement.EXPERT_SHARDED, shard_dim=2)
                 shape = _shape(tensor)
                 # A TTNN mesh tensor exposes its coordinate-local logical shape; topology supplies the global
-                # composition.  Requiring 128 here plus PlacementShard(dim=2) proves one group per device per slot
-                # and rejects a replicated 512-expert cache.
-                if len(shape) < 3 or shape[2] != EXPERTS_PER_CALL:
+                # composition.  Requiring the width here plus PlacementShard(dim=2) proves one slot's experts per
+                # device and rejects a replicated 512-expert cache.
+                if len(shape) < 3 or shape[2] != width:
                     raise RuntimeError(
-                        f"{name} slot {slot} must expose exactly {EXPERTS_PER_CALL} local experts with dimension 2 "
+                        f"{name} slot {slot} must expose exactly {width} local experts with dimension 2 "
                         f"sharded across the mesh, got {shape}"
                     )
                 if tensor.dtype != ttnn.bfloat4_b:
                     raise RuntimeError("routed expert tensors must be BFLOAT4_B")
                 expected = None
-                if self.expert_memory_configs is not None:
-                    expected = getattr(self.expert_memory_configs, "w0_w1" if name == "packed_w0_w1" else "w2")
+                configs = (
+                    self.call_memory_configs.get(width)
+                    if self.call_memory_configs is not None
+                    else self.expert_memory_configs if width == EXPERTS_PER_CALL else None
+                )
+                if configs is not None:
+                    expected = getattr(configs, "w0_w1" if name == "packed_w0_w1" else "w2")
                 if expected is not None and tensor.memory_config() != expected:
-                    raise RuntimeError(f"{name} slot {slot} memory config differs from the live ring's group spec")
+                    raise RuntimeError(f"{name} slot {slot} memory config differs from the live ring's {width}-expert spec")
                 tensors.append(tensor)
         for index, tensor in enumerate(tensors):
             if any(same_buffer(tensor, other) for other in tensors[:index]):
                 raise RuntimeError("one routed weight buffer is passed in two moe_compute input slots")
         return slots
 
+    def _call_mappings(self, slots) -> tuple[Any, ...]:
+        """The moe_compute mappings of these weight slots' call width (the owner mapping for TP4's one call)."""
+
+        if not self.group_mappings:
+            return (self.expert_mapping,)
+        shape = _shape(slots[0][0])
+        width = shape[2] if len(shape) >= 3 else None
+        if self.call_mappings is None or width not in self.call_mappings:
+            raise RuntimeError(f"no moe_compute mappings for {width}-expert weight slots at TP{TP_SIZE}")
+        return self.call_mappings[width]
+
     def _moe_compute(self, sparse_input, indices_l1, scores_l1, packed_w0_w1, packed_w2):
-        """This instance's moe_compute calls on the local output path, one per group slot (each with its slot's
+        """This instance's moe_compute calls on the local output path, one per weight slot (each with its slot's
         mapping, all into the one combine buffer): returns the combine buffer (slot 5 of the six outputs) and frees
         the other slots."""
 
@@ -1161,7 +1219,7 @@ class Qwen38TTNNMoE:
             slots = tuple(zip(packed_w0_w1, packed_w2))
         else:
             slots = ((packed_w0_w1, packed_w2),)
-        mappings = self.group_mappings if self.group_mappings else (self.expert_mapping,)
+        mappings = self._call_mappings(slots)
         if len(slots) != len(mappings):
             raise RuntimeError(f"{len(slots)} routed weight slot(s) for {len(mappings)} group mapping(s)")
         combine = None
@@ -2157,7 +2215,7 @@ class Qwen38TTNNMoE:
     ) -> Qwen38TTNNMoEResult:
         """Execute the exact MoE at this instance's row count (1-row decode, 5-row verifier, 32-row prefill chunk).
 
-        The routed experts are either device weights -- one (w0_w1, w2) pair at TP4, or ``GROUP_CALLS`` group slots as
+        The routed experts are either device weights -- one (w0_w1, w2) pair at TP4, or the weight slots of one call width as
         two tuples (resident, or caller-owned streaming slots with the resident spec) -- or a
         ``Qwen38HostRoutedExperts`` (``packed_w2`` None): the device computes the routing and the shared expert, the
         host reads the gathered hidden and the routing back in one read, computes the routed sum, and the device adds

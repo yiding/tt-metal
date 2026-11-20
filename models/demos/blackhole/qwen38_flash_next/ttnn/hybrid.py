@@ -34,7 +34,8 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.bf4 import (
     BF4GroupCacheIdentity,
     Qwen38BF4GroupCache,
     Qwen38BF4GroupResidentSet,
-    allocate_group_slots,
+    allocate_expert_slots,
+    stream_experts_per_call,
     live_ring_size,
     moe_layer_key,
     moe_layer_number,
@@ -47,6 +48,7 @@ BACKBONE_MOE_LAYERS = 48
 MTP_MOE_LAYER = BACKBONE_MOE_LAYERS
 RESIDENT_MTP_ENV = "QWEN38_RESIDENT_MTP_EXPERTS"
 EXPERT_GROUPS = 4
+EXPERT_GROUP_EXPERTS = 128
 # One 128-expert group's BF4 bytes per device on an 8-bank die (w0_w1 235,929,600 + w2 117,964,800; bf4 layout v2).
 EXPERT_GROUP_BYTES = 353_894_400
 RESIDENT_LAYERS_ENV = "QWEN38_RESIDENT_EXPERT_LAYERS"
@@ -457,6 +459,9 @@ class Qwen38HybridExperts:
         for layer in plan.resident:
             # never uploaded again: drop the mmapped host tensors (and their pins); the offloaded layers keep none here
             self.cache.release_host(*moe_layer_key(layer))
+        if stream_experts_per_call(TP_SIZE) == EXPERT_GROUP_EXPERTS:
+            # the wide resident slots' host staging (~1.4 GB) is not needed again: streamed slots upload straight
+            self.cache.release_wide_staging()
         if plan.offloaded:
             from models.demos.blackhole.qwen38_flash_next.cpu import Qwen38CpuMoE
 
@@ -513,7 +518,7 @@ class Qwen38HybridExperts:
         one-call admission probes ``moe_compute`` under a NO_DISPATCH capture with real tensors of the slot spec; the
         slab states are allocated before the placement so the residency budget sees them). Released on exit."""
 
-        slots = allocate_group_slots(self.mesh_device, self.mesh_contract)
+        slots = allocate_expert_slots(self.mesh_device, self.mesh_contract, experts=self.resident_set.experts)
         self._probe_slots = slots
         try:
             yield

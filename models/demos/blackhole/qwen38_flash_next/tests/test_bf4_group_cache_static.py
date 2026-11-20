@@ -162,6 +162,104 @@ def test_group_placement_and_slot_mappings_per_tp(tp_size):
         assert torch.equal(owners[0] % tp_size == device, owners[device] == device)
 
 
+@pytest.mark.parametrize("tp_size, experts", [(1, 128), (1, 256), (2, 128), (2, 256), (4, 128)])
+def test_wide_slots_hold_consecutive_groups_and_their_mappings_mark_exactly_them(tp_size, experts):
+    """U14: a weight slot of ``experts`` holds ``experts / 128`` consecutive groups of its device; the slot mappings
+    mark exactly those experts (in the slot's local order), the calls are disjoint and cover the device's experts."""
+
+    calls = bf4.expert_slots_per_device(tp_size, experts)
+    assert calls == 512 // tp_size // experts
+    mappings = moe_module._expert_slot_mappings(tp_size, experts)
+    assert len(mappings) == calls
+    experts_ids = torch.arange(512)
+    owners = moe_module._expert_owner_mapping(tp_size)
+    for device in range(tp_size):
+        covered = torch.zeros(512, dtype=torch.int64)
+        for slot in range(calls):
+            groups = bf4.slot_device_groups(tp_size, slot, experts)[device]
+            assert len(groups) == experts // 128
+            assert list(groups) == list(range(groups[0], groups[0] + len(groups)))  # consecutive: one file range
+            assert set(groups) <= set(bf4.device_groups(tp_size, device))
+            mask = mappings[slot][device] == device
+            assert torch.equal(mask, torch.isin(experts_ids // 128, torch.tensor(groups)))
+            # the slot's local expert l is global expert first + l: the groups in order, 128 each
+            local = torch.nonzero(mask).flatten()
+            assert torch.equal(local, torch.arange(groups[0] * 128, groups[0] * 128 + experts))
+            values = set(mappings[slot][device][~mask].tolist())
+            assert values <= {moe_module.NOT_LOCAL_EXPERT}
+            covered += mask.long()
+        assert torch.equal(covered == 1, owners[device] == device) and int(covered.max()) == 1
+    if experts == 128:
+        assert all(torch.equal(a, b) for a, b in zip(mappings, moe_module._expert_group_mappings(tp_size)))
+        assert [bf4.slot_device_groups(tp_size, j)[d][0] for j in range(calls) for d in range(tp_size)] == [
+            bf4.slot_groups(tp_size, j)[d] for j in range(calls) for d in range(tp_size)
+        ]
+
+
+def test_wide_slot_widths_per_tp_and_the_switch(monkeypatch):
+    monkeypatch.delenv(bf4.EXPERTS_PER_CALL_ENV, raising=False)
+    monkeypatch.delenv(bf4.STREAM_EXPERTS_PER_CALL_ENV, raising=False)
+    assert [bf4.experts_per_call(tp) for tp in (1, 2, 4)] == [256, 256, 128]
+    assert [bf4.stream_experts_per_call(tp) for tp in (1, 2, 4)] == [256, 256, 128]
+    monkeypatch.setenv(bf4.EXPERTS_PER_CALL_ENV, "128")
+    assert [bf4.experts_per_call(tp) for tp in (1, 2, 4)] == [128, 128, 128]
+    assert bf4.stream_experts_per_call(2) == 128
+    monkeypatch.setenv(bf4.STREAM_EXPERTS_PER_CALL_ENV, "256")
+    assert bf4.stream_experts_per_call(2) == 256 and bf4.experts_per_call(2) == 128
+    for tp, value in ((4, "256"), (2, "512"), (1, "64")):
+        monkeypatch.setenv(bf4.EXPERTS_PER_CALL_ENV, value)
+        with pytest.raises(ValueError):  # allow-pytest.raises: TP4 holds 128 per card; only 128 / 256 exist
+            bf4.experts_per_call(tp)
+    with pytest.raises(ValueError):  # allow-pytest.raises: no 256-expert call at TP4
+        moe_module._expert_slot_mappings(4, 256)
+    assert moe_module.CALL_WIDTHS == tuple(w for w in (128, 256) if w <= 512 // moe_module.TP_SIZE)
+
+
+@pytest.mark.parametrize("ring_size", [7, 8])
+def test_wide_slot_shapes_and_bytes_are_whole_groups(ring_size):
+    groups = bf4_pack.group_shard_shapes(ring_size=ring_size)
+    wide = bf4.expert_slot_shapes(ring_size=ring_size, experts=256)
+    for name in bf4_pack.TENSOR_NAMES:
+        assert wide[name][:2] == groups[name][:2] and wide[name][2] == 256 and wide[name][3:] == groups[name][3:]
+        assert bf4_pack.shard_bytes(wide[name]) == 2 * bf4_pack.group_shard_bytes(ring_size=ring_size)[name]
+    assert bf4.expert_slot_shapes(ring_size=ring_size) == groups
+
+
+@pytest.mark.parametrize("ring_size, count", [(8, 2), (7, 2), (8, 1)])
+def test_interleave_puts_each_banks_group_shards_back_to_back(ring_size, count):
+    """The staging byte order of a ``count * 128`` slot: bank b's HEIGHT shard (the b-th 1/ring of the per-device
+    tensor) is the slot's groups' bank-b shards in group order, so local expert ``g * 128 + l`` (g-th group of the slot)
+    has its bank-b run at ``(b * count * 128 + g * 128 + l) * run`` -- the file's ``expert_byte_runs`` run of that
+    expert, relocated."""
+
+    run = 3  # bytes per (expert, bank) run, scaled down from 230,400 / 115,200
+    shard = ring_size * 128 * run
+    generator = torch.Generator().manual_seed(14)
+    file_bytes = torch.randint(0, 256, (4 * shard,), dtype=torch.uint8, generator=generator)
+    first_group = 4 - count
+    source = file_bytes[first_group * shard : (first_group + count) * shard]
+    destination = torch.zeros(count * shard, dtype=torch.uint8)
+    bf4.interleave_groups_into(destination, source, ring_size=ring_size, count=count)
+    for local in (0, 1, 127, count * 128 - 1):
+        group, in_group = divmod(local, 128)
+        file_runs = [
+            (first_group + group) * shard + (bank * 128 + in_group) * run for bank in range(ring_size)
+        ]
+        for bank, file_offset in enumerate(file_runs):
+            slot_offset = (bank * count * 128 + local) * run
+            assert torch.equal(destination[slot_offset : slot_offset + run], file_bytes[file_offset : file_offset + run])
+            assert slot_offset // (count * 128 * run) == bank  # inside bank b's HEIGHT shard
+    with pytest.raises(ValueError):  # allow-pytest.raises: sizes must match
+        bf4.interleave_groups_into(destination[:-1], source, ring_size=ring_size, count=count)
+
+
+def test_file_runs_match_the_documented_layout_used_by_the_interleave():
+    runs = bf4.expert_byte_runs(300, ring_size=8, data_offset=640, name="w0_w1")
+    run = bf4.expert_run_bytes(ring_size=8)["w0_w1"]
+    shard = bf4_pack.group_shard_bytes(ring_size=8)["w0_w1"]
+    assert runs[3] == (640 + 2 * shard + (3 * 128 + 44) * run, run)
+
+
 def test_moe_layer_numbers_cover_backbone_then_mtp():
     assert bf4.moe_layer_number("backbone", 0) == 0 and bf4.moe_layer_number("backbone", 47) == 47
     assert bf4.moe_layer_number("mtp", 0) == 48 and bf4.moe_layer_key(48) == ("mtp", 0)

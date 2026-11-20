@@ -88,7 +88,7 @@ class FakeResident:
 def make_streamer(monkeypatch, fake, resident_layers):
     sets = iter(range(10))
 
-    def allocate(mesh, contract):
+    def allocate(mesh, contract, *, experts=128):
         index = next(sets)
         return ((f"w01-set{index}",), (f"w2-set{index}",))
 
@@ -96,7 +96,7 @@ def make_streamer(monkeypatch, fake, resident_layers):
         fake.log.append(("upload", layer_index, slots[0][0], cq_id))
 
     monkeypatch.setattr(bf4_module, "ttnn", fake)
-    monkeypatch.setattr(bf4_module, "allocate_group_slots", allocate)
+    monkeypatch.setattr(bf4_module, "allocate_expert_slots", allocate)
     monkeypatch.setattr(bf4_module, "upload_layer_into_slots", upload)
     monkeypatch.setattr(bf4_module, "live_ring_size", lambda mesh: 8)
     mesh = SimpleNamespace(shape=(1, 2))

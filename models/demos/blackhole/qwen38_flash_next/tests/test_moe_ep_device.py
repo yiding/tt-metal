@@ -7,7 +7,9 @@ the CPU oracle ``tt/moe.py`` with BF4-rounded expert weights, for each routed-ex
 * ``resident``: the layer's ``4 / TP`` group slots loaded from the topology-free BF4 group cache;
 * ``streamed``: two caller-owned slot sets, two layers uploaded into them and alternated through one cached program
   (then a re-upload of the second layer into the first slot set);
-* ``host``: the host-routed form (``Qwen38HostRoutedExperts``) with the torch fallback decoding the cache bytes.
+* ``host``: the host-routed form (``Qwen38HostRoutedExperts``) with the torch fallback decoding the cache bytes;
+* ``wide`` (TP1 / TP2, U14): 256-expert weight slots (two groups per call, uploaded through the host staging) against
+  the 128-expert group slots, bitwise, resident and re-uploaded (two layers through one slot set).
 
 Rows: decode (1), the 32-row chunk and the 128-row chunk (``QWEN38_MOE_TEST_ROWS``, default ``1,32,128``).
 
@@ -40,6 +42,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.bf4 import (
     BF4GroupCacheIdentity,
     Qwen38BF4GroupCache,
     Qwen38BF4TorchRoutedExperts,
+    allocate_expert_slots,
     allocate_group_slots,
     live_ring_size,
     load_layer_groups,
@@ -282,6 +285,53 @@ def test_moe_ep_streamed(env, rows):
         for slots in slot_sets:
             for tensor in slots[0] + slots[1]:
                 ttnn.deallocate(tensor)
+
+
+@device_test
+@pytest.mark.skipif(TP_SIZE == 4, reason="TP4 holds one 128-expert group per card")
+@pytest.mark.parametrize("rows", ROWS)
+def test_moe_ep_wide_slots_match_group_slots(env, rows):
+    """U14: one layer's MoE with 256-expert weight slots (``512 / TP / 256`` moe_compute calls) is bitwise the same
+    layer with 128-expert group slots (``4 / TP`` calls), for two layers uploaded in turn into one wide slot set (the
+    streamed prefill's re-upload), and within the BF4 oracle's PCC floor."""
+
+    layers = (LAYER_INDEX, LAYER_INDEX + 1)
+    wide = allocate_expert_slots(env.mesh, env.contract, experts=256)
+    combine = allocate_local_combine_output(env.mesh, env.contract, rows if rows <= 32 else 128)
+    instances = {layer: env.moe(layer, rows, combine) for layer in layers}
+    try:
+        for step, layer in enumerate(layers + (LAYER_INDEX,)):
+            case = oracle_case(layer, rows, 5000 + 10 * rows + 1 if step == 1 else 4000 + rows)
+            groups = load_layer_groups(env.cache, env.mesh, env.contract, "backbone", layer)
+            started = time.monotonic()
+            upload_layer_into_slots(env.cache, "backbone", layer, wide, cq_id=0)
+            ttnn.synchronize_device(env.mesh)
+            upload_seconds = time.monotonic() - started
+            outputs = {}
+            for name, slots in (("groups", groups), ("wide", wide)):
+                device_hidden = env.upload(case["hidden"])
+                result = instances[layer].forward(device_hidden, *slots, return_routing=True)
+                ttnn.synchronize_device(env.mesh)
+                ttnn.deallocate(device_hidden)
+                outputs[name] = env.download(result.hidden_sharded)
+                if name == "wide":
+                    _check(env, layer, rows, "wide", case, result, upload_seconds)
+                else:
+                    for tensor in (result.hidden_sharded, result.routing.scores, result.routing.indices):
+                        ttnn.deallocate(tensor)
+            for tensor in groups[0] + groups[1]:
+                ttnn.deallocate(tensor)
+            differing = int((outputs["wide"] != outputs["groups"]).sum())
+            line = f"TP{TP_SIZE} layer {layer} rows {rows:>3} wide vs groups: {differing} differing elements"
+            RESULTS.append(line)
+            logger.info(line)
+            assert torch.equal(outputs["wide"], outputs["groups"]), line
+    finally:
+        for moe in instances.values():
+            moe.release_owned_buffers()
+        ttnn.deallocate(combine)
+        for tensor in wide[0] + wide[1]:
+            ttnn.deallocate(tensor)
 
 
 @device_test

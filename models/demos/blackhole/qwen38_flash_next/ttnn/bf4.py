@@ -2295,6 +2295,22 @@ class Qwen38BF4GroupCache:
         self._host_layers: dict[tuple[str, int], dict[str, tuple[Any, ...]]] = {}
         self._records: dict[tuple[str, int], BF4GroupRecord] = {}
         self._mmaps: dict[tuple[str, int, str], Any] = {}
+        self._wide_staging: dict[tuple[int, int], Qwen38BF4WideStaging] = {}
+
+    def wide_staging(self, mesh_device, experts: int) -> Qwen38BF4WideStaging:
+        """The host staging of ``experts``-expert slots on ``mesh_device`` (created once, kept pinned)."""
+
+        key = (id(mesh_device), experts)
+        if key not in self._wide_staging:
+            self._wide_staging[key] = Qwen38BF4WideStaging(
+                mesh_device, ring_size=self.identity.ring_size, experts=experts
+            )
+        return self._wide_staging[key]
+
+    def release_wide_staging(self) -> None:
+        """Free the wide slots' host staging (the next wide upload allocates it again)."""
+
+        self._wide_staging.clear()
 
     # ------------------------------------------------------------------ paths and records
 
@@ -2655,9 +2671,188 @@ def slot_groups(tp_size: int, slot: int) -> tuple[int, ...]:
 def group_weight_memory_configs(mesh_device):
     """The live ring's memory configs of one 128-expert group slot (the EP4 per-device spec)."""
 
-    return ttnn.experimental.get_weight_mem_configs(
-        mesh_device, num_layers=1, experts_per_device=128, hidden_size=2560, intermediate_size=640, has_bias=False
+    return expert_weight_memory_configs(mesh_device, bf4_pack.EXPERTS_PER_GROUP)
+
+
+# ---------------------------------------------------------------- experts per moe_compute call (U14)
+
+# ``QWEN38_MOE_EXPERTS_PER_CALL``: the experts one ``moe_compute`` call (one weight slot) holds, 128 (a cache group) or
+# 256 (two consecutive groups: one call per layer at TP2, two at TP1). Default 256 at TP1 / TP2; TP4 holds one group per
+# card, so 128 only.
+EXPERTS_PER_CALL_ENV = "QWEN38_MOE_EXPERTS_PER_CALL"
+EXPERTS_PER_CALL_CHOICES = (128, 256)
+
+
+def default_experts_per_call(tp_size: int) -> int:
+    return bf4_pack.EXPERTS_PER_GROUP if tp_size == 4 else 2 * bf4_pack.EXPERTS_PER_GROUP
+
+
+def experts_per_call(tp_size: int) -> int:
+    """The experts per ``moe_compute`` call at ``tp_size``: ``QWEN38_MOE_EXPERTS_PER_CALL`` or the default."""
+
+    value = os.environ.get(EXPERTS_PER_CALL_ENV)
+    experts = default_experts_per_call(tp_size) if value is None or not value.strip() else int(value)
+    validate_experts_per_call(tp_size, experts)
+    return experts
+
+
+# ``QWEN38_MOE_STREAM_EXPERTS_PER_CALL``: the same for the streamed prefill's slot sets (default: the resident width).
+STREAM_EXPERTS_PER_CALL_ENV = "QWEN38_MOE_STREAM_EXPERTS_PER_CALL"
+
+
+def stream_experts_per_call(tp_size: int) -> int:
+    """The experts per ``moe_compute`` call of the streamed prefill's slots: ``QWEN38_MOE_STREAM_EXPERTS_PER_CALL`` or
+    :func:`experts_per_call`."""
+
+    value = os.environ.get(STREAM_EXPERTS_PER_CALL_ENV)
+    if value is None or not value.strip():
+        return experts_per_call(tp_size)
+    experts = int(value)
+    validate_experts_per_call(tp_size, experts)
+    return experts
+
+
+def validate_experts_per_call(tp_size: int, experts: int) -> None:
+    group_slots_per_device(tp_size)  # validates the TP
+    if experts not in EXPERTS_PER_CALL_CHOICES:
+        raise ValueError(f"{EXPERTS_PER_CALL_ENV} must be one of {EXPERTS_PER_CALL_CHOICES}, got {experts}")
+    if experts > bf4_pack.ROUTED_EXPERTS // tp_size:
+        raise ValueError(
+            f"TP{tp_size} holds {bf4_pack.ROUTED_EXPERTS // tp_size} experts per device: no {experts}-expert call"
+        )
+
+
+def expert_slots_per_device(tp_size: int, experts: int = bf4_pack.EXPERTS_PER_GROUP) -> int:
+    """``moe_compute`` calls per layer with ``experts`` per call: ``512 / TP / experts``."""
+
+    validate_experts_per_call(tp_size, experts)
+    return bf4_pack.ROUTED_EXPERTS // tp_size // experts
+
+
+def slot_device_groups(tp_size: int, slot: int, experts: int = bf4_pack.EXPERTS_PER_GROUP) -> tuple[tuple[int, ...], ...]:
+    """Per device, the consecutive cache groups weight slot ``slot`` holds: device ``d`` slot ``j`` holds groups
+    ``d * 4/TP + j * experts/128 ..`` (``experts / 128`` of them), i.e. experts ``[d * 512/TP + j * experts, +experts)``
+    in local order."""
+
+    slots = expert_slots_per_device(tp_size, experts)
+    if not 0 <= slot < slots:
+        raise ValueError(f"slot must be in [0, {slots}), got {slot}")
+    per_slot = experts // bf4_pack.EXPERTS_PER_GROUP
+    per_device = group_slots_per_device(tp_size)
+    return tuple(
+        tuple(range(device * per_device + slot * per_slot, device * per_device + (slot + 1) * per_slot))
+        for device in range(tp_size)
     )
+
+
+def expert_slot_shapes(*, ring_size: int, experts: int = bf4_pack.EXPERTS_PER_GROUP) -> dict[str, tuple[int, ...]]:
+    """Per tensor, a weight slot's per-device shape ``(ring, 1, experts, blocks, rows, 128)``. A bank's shard of an
+    ``experts`` slot is the slot's groups' shards of that bank, back to back (the local expert order)."""
+
+    return {
+        name: (shape[0], shape[1], experts, *shape[3:])
+        for name, shape in bf4_pack.group_shard_shapes(ring_size=ring_size).items()
+    }
+
+
+def expert_weight_memory_configs(mesh_device, experts: int):
+    """The live ring's memory configs of one ``experts``-expert weight slot."""
+
+    return ttnn.experimental.get_weight_mem_configs(
+        mesh_device, num_layers=1, experts_per_device=experts, hidden_size=2560, intermediate_size=640, has_bias=False
+    )
+
+
+def slot_experts(slots: tuple[tuple[Any, ...], tuple[Any, ...]]) -> int:
+    """The experts per call of a slot set (its first W0/W1 slot's local expert dimension)."""
+
+    return int(tuple(slots[0][0].shape)[2])
+
+
+def interleave_groups_into(destination: torch.Tensor, groups: torch.Tensor, *, ring_size: int, count: int) -> None:
+    """Write ``count`` consecutive group shards (``groups``: their bytes in file order, group-major ``(group, bank,
+    expert, tiles)``) into ``destination`` bank-major ``(bank, group, expert, tiles)``: the byte order of a
+    ``count * 128``-expert slot's per-device tensor, whose HEIGHT_SHARDED bank ``b`` holds the groups' bank-``b`` shards
+    back to back. Multi-threaded (torch's strided copy)."""
+
+    total = groups.numel()
+    if destination.numel() != total or total % (ring_size * count):
+        raise ValueError(f"interleave of {total} bytes into {destination.numel()} ({count} groups, {ring_size} banks)")
+    run = total // (ring_size * count)
+    destination.view(ring_size, count, run).copy_(groups.view(count, ring_size, run).transpose(0, 1))
+
+
+class Qwen38BF4WideStaging:
+    """Host staging of one wide (> 128-expert) weight slot: per tensor an owned host BF4 tensor of the slot's
+    per-device shape on every device of the mesh, kept alive (and so pinned once) across uploads.
+
+    A wide slot's bank ``b`` must hold its groups' bank-``b`` shards back to back, which the group-major cache file does
+    not hold contiguously; :meth:`fill` interleaves them from the mmapped file (torch's multi-threaded strided copy, ~50
+    GB/s) and the upload then writes the staging (> 32 MB: pinned, blocking on the host), so the staging is free again
+    when the write returns."""
+
+    def __init__(self, mesh_device, *, ring_size: int, experts: int) -> None:
+        self.mesh_device = mesh_device
+        self.ring_size = ring_size
+        self.experts = experts
+        self.tp_size = int(mesh_device.shape[1])
+        self.host: dict[str, Any] = {}
+        self.views: dict[str, tuple[torch.Tensor, ...]] = {}
+        for name, shape in expert_slot_shapes(ring_size=ring_size, experts=experts).items():
+            host = ttnn.allocate_tensor_on_host(ttnn.Shape(list(shape)), ttnn.bfloat4_b, ttnn.TILE_LAYOUT, mesh_device)
+            buffer = host.host_buffer()
+            views = []
+            for device in range(self.tp_size):
+                array = np.from_dlpack(buffer.get_shard(ttnn.MeshCoordinate(0, device)))
+                views.append(_writable_bytes(array))
+                if views[-1].numel() != bf4_pack.shard_bytes(shape):
+                    raise RuntimeError(f"wide staging {name} holds {views[-1].numel()} B, not {shape}")
+            self.host[name] = host
+            self.views[name] = tuple(views)
+        self.fill_ms = 0.0
+        self.write_ms = 0.0
+
+    def fill(self, cache: Qwen38BF4GroupCache, namespace: str, layer_index: int, name: str, device_groups) -> Any:
+        """Interleave each device's groups of ``name`` into its staging shard; returns the host tensor to write."""
+
+        started = time.perf_counter_ns()
+        record = cache.verify_layer(namespace, layer_index)
+        source = _readonly_bytes(cache._mmap(namespace, layer_index, name))
+        offset = int(record.files[name]["data_offset"])
+        shard = bf4_pack.group_shard_bytes(ring_size=self.ring_size)[name]
+        for device, groups in enumerate(device_groups):
+            if list(groups) != list(range(groups[0], groups[0] + len(groups))) or len(groups) * 128 != self.experts:
+                raise ValueError(f"a {self.experts}-expert slot holds consecutive groups, got {groups}")
+            first = offset + groups[0] * shard
+            interleave_groups_into(
+                self.views[name][device],
+                source[first : first + len(groups) * shard],
+                ring_size=self.ring_size,
+                count=len(groups),
+            )
+        self.fill_ms += (time.perf_counter_ns() - started) / 1e6
+        return self.host[name]
+
+
+def _writable_bytes(array: np.ndarray) -> torch.Tensor:
+    """A torch uint8 view of a host buffer numpy reports read-only (a dlpack export of a ttnn ``HostBuffer``, which
+    owns writable memory)."""
+
+    import warnings
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        return torch.from_numpy(array).view(torch.uint8).reshape(-1)
+
+
+def _readonly_bytes(buffer) -> torch.Tensor:
+    """A torch uint8 view of a read-only mmap (never written through)."""
+
+    import warnings
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        return torch.frombuffer(buffer, dtype=torch.uint8)
 
 
 def _stamp_expert_sharded(tensor, mesh_device) -> None:
@@ -2673,18 +2868,20 @@ def _stamp_expert_sharded(tensor, mesh_device) -> None:
     )
 
 
-def allocate_group_slots(mesh_device, mesh_contract: Qwen38MeshContract) -> tuple[tuple[Any, ...], tuple[Any, ...]]:
-    """One layer's ``4 / TP`` group slots: ``(w0_w1 slots, w2 slots)``, each slot a mesh tensor whose per-device shard
-    is the EP4 per-device packed tensor (uninitialized). Every slot has the identical spec and memory config, so
-    ``moe_compute`` serves any of them from one cached program."""
+def allocate_expert_slots(
+    mesh_device, mesh_contract: Qwen38MeshContract, *, experts: int = bf4_pack.EXPERTS_PER_GROUP
+) -> tuple[tuple[Any, ...], tuple[Any, ...]]:
+    """One layer's ``512 / TP / experts`` weight slots: ``(w0_w1 slots, w2 slots)``, each slot a mesh tensor whose
+    per-device shard holds ``experts`` local experts (uninitialized). Every slot of one width has the identical spec and
+    memory config, so ``moe_compute`` serves any of them from one cached program per width."""
 
     tp_size = int(mesh_device.shape[1])
     ring = live_ring_size(mesh_device)
-    shapes = bf4_pack.group_shard_shapes(ring_size=ring)
-    configs = group_weight_memory_configs(mesh_device)
+    shapes = expert_slot_shapes(ring_size=ring, experts=experts)
+    configs = expert_weight_memory_configs(mesh_device, experts)
     slots: dict[str, list[Any]] = {"w0_w1": [], "w2": []}
     try:
-        for _slot in range(group_slots_per_device(tp_size)):
+        for _slot in range(expert_slots_per_device(tp_size, experts)):
             for name, config in (("w0_w1", configs.w0_w1), ("w2", configs.w2)):
                 tensor = ttnn.allocate_tensor_on_device(
                     ttnn.Shape(list(shapes[name])), ttnn.bfloat4_b, ttnn.TILE_LAYOUT, mesh_device, config
@@ -2699,6 +2896,13 @@ def allocate_group_slots(mesh_device, mesh_contract: Qwen38MeshContract) -> tupl
     return tuple(slots["w0_w1"]), tuple(slots["w2"])
 
 
+def allocate_group_slots(mesh_device, mesh_contract: Qwen38MeshContract) -> tuple[tuple[Any, ...], tuple[Any, ...]]:
+    """One layer's ``4 / TP`` 128-expert group slots: ``(w0_w1 slots, w2 slots)``, each slot a mesh tensor whose
+    per-device shard is the EP4 per-device packed tensor (uninitialized)."""
+
+    return allocate_expert_slots(mesh_device, mesh_contract, experts=bf4_pack.EXPERTS_PER_GROUP)
+
+
 def upload_layer_into_slots(
     cache: Qwen38BF4GroupCache,
     namespace: str,
@@ -2707,30 +2911,50 @@ def upload_layer_into_slots(
     *,
     cq_id: int | None = None,
 ) -> None:
-    """Write one layer's groups into a device's group slots: slot ``j`` gets group ``d * 4/TP + j`` on device ``d``.
-    Each write is a host->device copy of mmapped file pages (> 32 MB: pinned and blocking on the host)."""
+    """Write one layer's groups into a device's weight slots (any width, read from the slots' shape): slot ``j`` gets
+    :func:`slot_device_groups` on each device. A 128-expert slot is written straight from the mmapped file pages; a
+    wider one through the cache's host staging (:class:`Qwen38BF4WideStaging`). Each write is > 32 MB: pinned and
+    blocking on the host."""
 
     w01_slots, w2_slots = slots
     mesh_device = w01_slots[0].device()
     tp_size = int(mesh_device.shape[1])
-    host = cache.host_groups(namespace, layer_index)
-    for slot in range(group_slots_per_device(tp_size)):
-        groups = slot_groups(tp_size, slot)
+    experts = slot_experts(slots)
+    if experts == bf4_pack.EXPERTS_PER_GROUP:
+        host = cache.host_groups(namespace, layer_index)
+    else:
+        staging = cache.wide_staging(mesh_device, experts)
+    for slot in range(expert_slots_per_device(tp_size, experts)):
+        device_groups = slot_device_groups(tp_size, slot, experts)
         for name, device_tensor in (("w0_w1", w01_slots[slot]), ("w2", w2_slots[slot])):
-            source = ttnn.from_host_shards([host[name][group] for group in groups], ttnn.MeshShape(1, tp_size))
+            if experts == bf4_pack.EXPERTS_PER_GROUP:
+                source = ttnn.from_host_shards(
+                    [host[name][groups[0]] for groups in device_groups], ttnn.MeshShape(1, tp_size)
+                )
+            else:
+                source = staging.fill(cache, namespace, layer_index, name, device_groups)
+            started = time.perf_counter_ns()
             if cq_id is None:
                 ttnn.copy_host_to_device_tensor(source, device_tensor)
             else:
                 ttnn.copy_host_to_device_tensor(source, device_tensor, cq_id=cq_id)
+            if experts != bf4_pack.EXPERTS_PER_GROUP:
+                staging.write_ms += (time.perf_counter_ns() - started) / 1e6
             _stamp_expert_sharded(device_tensor, mesh_device)
 
 
 def load_layer_groups(
-    cache: Qwen38BF4GroupCache, mesh_device, mesh_contract: Qwen38MeshContract, namespace: str, layer_index: int
+    cache: Qwen38BF4GroupCache,
+    mesh_device,
+    mesh_contract: Qwen38MeshContract,
+    namespace: str,
+    layer_index: int,
+    *,
+    experts: int = bf4_pack.EXPERTS_PER_GROUP,
 ) -> tuple[tuple[Any, ...], tuple[Any, ...]]:
-    """Allocate a layer's group slots and upload the layer into them (resident form)."""
+    """Allocate a layer's weight slots (``experts`` per call) and upload the layer into them (resident form)."""
 
-    slots = allocate_group_slots(mesh_device, mesh_contract)
+    slots = allocate_expert_slots(mesh_device, mesh_contract, experts=experts)
     try:
         upload_layer_into_slots(cache, namespace, layer_index, slots)
     except BaseException:
@@ -2746,11 +2970,21 @@ class Qwen38BF4GroupResidentSet:
     for ``Qwen38TTNNMoE.forward(hidden, *packed)``; an offloaded layer yields ``(Qwen38HostRoutedExperts, None)``
     when a host-routed callable is given (``routed(layer_number, hidden, indices, scores)``), else refuses."""
 
-    def __init__(self, cache: Qwen38BF4GroupCache, mesh_device, mesh_contract: Qwen38MeshContract, *, routed=None):
+    def __init__(
+        self,
+        cache: Qwen38BF4GroupCache,
+        mesh_device,
+        mesh_contract: Qwen38MeshContract,
+        *,
+        routed=None,
+        experts: int | None = None,
+    ):
         self.cache = cache
         self.mesh_device = mesh_device
         self.mesh_contract = mesh_contract
         self.routed = routed
+        # experts per moe_compute call of the resident slots (``QWEN38_MOE_EXPERTS_PER_CALL`` by default)
+        self.experts = experts_per_call(int(mesh_device.shape[1])) if experts is None else experts
         self._slots: dict[tuple[str, int], tuple[tuple[Any, ...], tuple[Any, ...]]] = {}
         self._active: tuple[str, int] | None = None
 
@@ -2763,7 +2997,7 @@ class Qwen38BF4GroupResidentSet:
             key = (namespace, layer_index)
             if key not in self._slots:
                 self._slots[key] = load_layer_groups(
-                    self.cache, self.mesh_device, self.mesh_contract, namespace, layer_index
+                    self.cache, self.mesh_device, self.mesh_contract, namespace, layer_index, experts=self.experts
                 )
 
     @contextmanager
@@ -2843,7 +3077,7 @@ class Qwen38BF4PrefillStreamer:
     Each offloaded layer is uploaded at most once per :meth:`begin`.  Outside a group (no :meth:`begin`, or after
     :meth:`end`) ``layer(i)`` of an offloaded layer uploads it synchronously on cq0 into the set it does not hold last
     (unless a set still holds it): a plain correctness streamer for the pass-major reference and the slab admission
-    probe.  The slot sets are allocated here (two times ``allocate_group_slots``: 1.416 GB per device at TP2, 2.831 GB
+    probe.  The slot sets are allocated here (two times ``allocate_expert_slots``: 1.416 GB per device at TP2, 2.831 GB
     at TP1) and released by :meth:`close`.  Keep the ``cache`` alive across prompts: its mmapped host tensors stay
     pinned (``TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES`` must cover the offloaded layers' bytes, or the LRU re-pins
     every layer at the first-upload rate).
@@ -2857,6 +3091,7 @@ class Qwen38BF4PrefillStreamer:
         *,
         resident=None,
         upload_cq: int = 1,
+        experts: int | None = None,
     ) -> None:
         if upload_cq not in (0, 1):
             raise ValueError(f"upload_cq must be 0 or 1, got {upload_cq!r}")
@@ -2865,10 +3100,12 @@ class Qwen38BF4PrefillStreamer:
         self.mesh_contract = mesh_contract
         self.resident = resident
         self.upload_cq = upload_cq
+        # experts per moe_compute call of the streamed slots (``stream_experts_per_call`` by default)
+        self.experts = stream_experts_per_call(int(mesh_device.shape[1])) if experts is None else experts
         self._sets: list[tuple[tuple[Any, ...], tuple[Any, ...]]] = []
         try:
             for _ in range(PREFILL_STREAM_SLOT_SETS):
-                self._sets.append(allocate_group_slots(mesh_device, mesh_contract))
+                self._sets.append(allocate_expert_slots(mesh_device, mesh_contract, experts=self.experts))
         except BaseException:
             self._release_sets()
             raise

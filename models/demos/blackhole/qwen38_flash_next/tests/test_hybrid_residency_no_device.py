@@ -60,7 +60,7 @@ class _FakeCPU:
         self.rows: list[int] = []
 
     def routed(self, layer, hidden, indices, scores, out=None):
-        assert hidden.shape[0] <= 32
+        assert hidden.shape[0] <= hybrid.CPU_MAX_ROWS
         self.rows.append(int(hidden.shape[0]))
         result = hidden.float() * float(layer)
         if out is not None:
@@ -69,15 +69,20 @@ class _FakeCPU:
         return result
 
 
-def test_cpu_callable_splits_rows_into_blocks_of_32() -> None:
+def test_cpu_callable_splits_rows_into_blocks_of_128() -> None:
+    """The 128-row prefill chunk is one CPU kernel call (U12); longer inputs split into 128-row blocks."""
+
+    assert hybrid.CPU_MAX_ROWS == 128
     cpu = _FakeCPU()
     routed = hybrid.Qwen38HybridRoutedCPU(cpu)
-    hidden = torch.randn(128, 2560, dtype=torch.bfloat16)
-    indices = torch.zeros(128, 10, dtype=torch.int64)
-    scores = torch.ones(128, 10, dtype=torch.bfloat16)
+    hidden = torch.randn(300, 2560, dtype=torch.bfloat16)
+    indices = torch.zeros(300, 10, dtype=torch.int64)
+    scores = torch.ones(300, 10, dtype=torch.bfloat16)
     out = routed(3, hidden, indices, scores)
-    assert cpu.rows == [32, 32, 32, 32]
+    assert cpu.rows == [128, 128, 44]
     assert torch.equal(out, hidden.float() * 3)
+    routed(3, hidden[:128], indices[:128], scores[:128])
+    assert cpu.rows[-1] == 128
     routed(5, hidden[:7], indices[:7], scores[:7])
     assert cpu.rows[-1] == 7
-    assert routed.counters.calls == 2 and routed.counters.rows == 135 and set(routed.counters.per_layer_ns) == {3, 5}
+    assert routed.counters.calls == 3 and routed.counters.rows == 435 and set(routed.counters.per_layer_ns) == {3, 5}

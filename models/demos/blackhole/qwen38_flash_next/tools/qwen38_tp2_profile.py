@@ -698,6 +698,7 @@ def run_device(args: argparse.Namespace) -> None:
                         "chunks_32": completion.prefill_chunks,
                         "chunks_128": completion.prefill_long_chunks,
                         "slabs": completion.prefill_slabs,
+                        "pipelined": getattr(completion, "prefill_pipelined", False),
                         "forced": completion.prefill_forced_tokens,
                         "streamed": getattr(chain.prefill_runner, "last_stats", None) is not None,
                         "cpu": cpu,

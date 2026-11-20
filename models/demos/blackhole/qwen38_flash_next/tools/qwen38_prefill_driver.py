@@ -111,6 +111,8 @@ class Qwen38PrefillTiming:
     slab_prepare_ms: tuple[float, ...] = ()
     slab_upload_ms: tuple[float, ...] = ()
     slab_wait_ms: tuple[float, ...] = ()
+    # U20: the chunks ran through the chunk pipeline (each chunk's head under the previous chunk's tail cuts)
+    pipelined: bool = False
 
 
 @dataclass(frozen=True)
@@ -125,6 +127,9 @@ class Qwen38PrefillResult:
 
 class Qwen38ChunkPrefill:
     """One prompt's chunked prefill on a chain whose chunk traces are captured (see the module docstring)."""
+
+    # U20: process-wide counts of the runs that took the chunk pipeline / ran chunk by chunk (tools report them)
+    runs = {"pipelined": 0, "serial": 0}
 
     def __init__(
         self,
@@ -200,6 +205,23 @@ class Qwen38ChunkPrefill:
         # also takes its MTP tokens through its form's extension, and the hand-off includes the MTP layer.
         self.mtp = mtp
         self.long_mtp = long_mtp
+        # U20: run the chunks through the chunk pipeline when every chunk handle of the plan is a pipelined one
+        # (``QWEN38_CHUNK_PIPELINE=0`` at chain open captures plain handles; this flag turns it off per driver).
+        self.pipeline = True
+
+    def _handle(self, kind: str) -> Any:
+        return {"slab": self.slab_trace_id, "long": self.long_chunk_trace_id, "short": self.chunk_trace_id}[kind]
+
+    def _can_pipeline(self, plan: list, *, time_each_chunk: bool, between_chunks) -> bool:
+        """The pipelined driver runs a plan of two or more chunks whose every handle is pipelined (no slab: the slab
+        trace is not split), without per-chunk timing and without ``between_chunks`` (it needs the device idle
+        between chunks)."""
+
+        from models.demos.blackhole.qwen38_flash_next.ttnn.chunk_pipeline import pipelined
+
+        if not self.pipeline or time_each_chunk or between_chunks is not None or len(plan) < 2:
+            return False
+        return all(kind != "slab" and pipelined(self._handle(kind)) for _state, kind, _rows, _accepted in plan)
 
     def _run_chunk(self, *, blocking: bool, kind: str = "short") -> None:
         """One chunk at the device position: the captured trace's replay, or the eager chunk body with the
@@ -402,6 +424,7 @@ class Qwen38ChunkPrefill:
         chunks = len(accepts)
         long_done = long_chunks
         slabs_done = slabs
+        pipelined = False
         if plan:
             if position % CHUNK_ROWS:
                 raise AssertionError(f"chunks must start at P % {CHUNK_ROWS} == 0, got P = {position}")
@@ -462,6 +485,17 @@ class Qwen38ChunkPrefill:
             for _state, _kind, plan_rows, _accepted in plan[:-1]:
                 starts.append(starts[-1] + len(plan_rows))
             pending = self._prepare(plan, starts, 0, ple_context, position, positions, features, feature_cursor)
+            pipelined = self._can_pipeline(plan, time_each_chunk=time_each_chunk, between_chunks=between_chunks)
+            Qwen38ChunkPrefill.runs["pipelined" if pipelined else "serial"] += 1
+            if pipelined:
+                done, ple_context, stopped = self._run_pipelined(
+                    plan, starts, pending, position, positions, features, following, features_ahead, should_stop
+                )
+                plan_done = plan[:done]
+                consumed = sum(len(done_rows) for _, _, done_rows, _ in plan_done)
+                chunks = sum(1 for _, done_kind, _, _ in plan_done if done_kind == "short")
+                long_done = sum(1 for _, done_kind, _, _ in plan_done if done_kind == "long")
+                plan = []  # the loop below has nothing left to run
             for index, (chunk_state, kind, rows, accepted) in enumerate(plan):
                 real_rows = len(rows)
                 start = row_offset
@@ -569,8 +603,91 @@ class Qwen38ChunkPrefill:
             slab_prepare_ms=tuple(slab_prepare_ms),
             slab_upload_ms=tuple(slab_upload_ms),
             slab_wait_ms=tuple(slab_wait_ms),
+            pipelined=pipelined,
         )
         return Qwen38PrefillResult(position, ple_context, timing, stopped)
+
+    def _write_extension_tokens(self, kind: str, start: int, following, features_ahead) -> None:
+        """The MTP extension's token rows of a chunk (the chunk's rows one position ahead; the padded tail pads them)."""
+
+        extension = self._extension(kind)
+        if extension is None:
+            return
+        width = CHUNK_ROWS if kind == "short" else LONG_CHUNK_ROWS
+        ahead = following[start : start + width]
+        extension.write_tokens(
+            self.model, ahead + [self.pad_token_id] * (width - len(ahead)), features=features_ahead(start, width)
+        )
+
+    def _run_pipelined(
+        self, plan: list, starts, pending, position: int, positions, features, following, features_ahead, should_stop
+    ) -> tuple[int, Any, str | None]:
+        """The chunk pipeline (``ttnn/chunk_pipeline.py``): chunk 0's head, then for each chunk its tail with the next
+        chunk's head pieces queued one per host-routed cut. Returns ``(chunks done, n-gram context, stop reason)``.
+
+        Host writes, in queue order: a chunk's accept scalar and inputs go in at the previous chunk's first tail cut
+        (behind the split segment that cloned what that tail still reads), its MTP token rows right before its own tail.
+        ``should_stop`` is polled at the event cadence's chunks before the next chunk's head is queued: a stop ends the
+        prefill after the chunk whose tail runs (no later chunk's head ever runs)."""
+
+        ple_context = None
+        rows_since_event = 0
+        stopped = None
+        uploaded = 0  # chunks whose inputs are queued
+
+        def upload(index: int) -> None:
+            nonlocal pending, ple_context, uploaded
+            _state, _kind, rows, accepted = plan[index]
+            chunk_state = plan[index][0]
+            if accepted is not None and accepted != CHUNK_ROWS - 1:
+                self.model.write_chunk_accepted(self.chunk_state, accepted)
+            prepared, _prepare_ns, _cursor = pending
+            ple_context = prepared.contexts[len(rows)]
+            self.model.upload_chunk_inputs(chunk_state, prepared)
+            uploaded = index + 1
+
+        upload(0)
+        first = self._handle(plan[0][1])
+        for piece in range(first.head_segments):
+            first.enqueue_head_piece(piece)
+        feature_cursor = pending[2]
+        pending = self._prepare(plan, starts, 1, ple_context, position, positions, features, feature_cursor)
+        for index, (_chunk_state, kind, rows, _accepted) in enumerate(plan):
+            self._write_extension_tokens(kind, starts[index], following, features_ahead)
+            nxt = index + 1 if index + 1 < len(plan) else None
+            rows_since_event += len(rows)
+            due = (index + 1) % self.event_interval == 0 if self.event_rows is None else rows_since_event >= self.event_rows
+            if due:
+                rows_since_event = 0
+                if should_stop is not None:
+                    stopped = should_stop()
+                    if stopped is not None:
+                        nxt = None
+            head = None if nxt is None else self._handle(plan[nxt][1])
+            queued = 0
+
+            def between() -> None:
+                nonlocal queued
+                if head is None:
+                    return
+                if uploaded <= nxt:
+                    upload(nxt)
+                if queued < head.head_segments:
+                    head.enqueue_head_piece(queued)
+                    queued += 1
+
+            self._handle(kind).run_tail(between)
+            if head is not None:
+                if uploaded <= nxt:
+                    upload(nxt)
+                while queued < head.head_segments:
+                    head.enqueue_head_piece(queued)
+                    queued += 1
+                feature_cursor = pending[2]
+                pending = self._prepare(plan, starts, nxt + 1, ple_context, position, positions, features, feature_cursor)
+            if nxt is None:
+                return index + 1, ple_context, stopped
+        raise AssertionError("unreachable: the last chunk returns")
 
 
 __all__ = [

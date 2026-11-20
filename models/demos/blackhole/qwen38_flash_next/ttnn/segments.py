@@ -173,12 +173,22 @@ class Qwen38SegmentRecorder:
         clock_ns: Callable[[], int] = time.perf_counter_ns,
     ) -> None:
         """``overlap``: cut each host-routed layer twice (readback | shared expert, gate, reduce-scatter | routed add),
-        so a replayer reading on a second queue overlaps the host's read and routed sum with the shared expert."""
+        so a replayer reading on a second queue overlaps the host's read and routed sum with the shared expert.
+
+        ``cut_observer`` (settable; the chunk pipeline's region check) is called with every cut as it is made, before
+        the segment ends."""
 
         self.mesh_device = mesh_device
         self.cq_id = cq_id
         self.overlap = bool(overlap)
         self.clock_ns = clock_ns
+        self.cut_observer: Callable[[Qwen38SegmentCut], None] | None = None
+        # One-shot: called at the next cut between the end of the segment's capture and the begin of the next one (no
+        # trace capture open: allocations there do not count in the trace buffers' DRAM high-water check).
+        self.between_captures: Callable[[], None] | None = None
+        # U20: the host-routed layers release their gathered hidden and routing before the resume cut (the chunk
+        # pipeline's captures; moe.Qwen38HostRoutedExperts.release_before_resume)
+        self.release_before_resume = False
         self._trace: Qwen38SegmentedTrace | None = None
         self._trace_id: int | None = None
 
@@ -232,10 +242,15 @@ class Qwen38SegmentRecorder:
     def _split(self, cut: Qwen38SegmentCut) -> None:
         if self._trace is None or self._trace_id is None:
             raise Qwen38SegmentError(f"segment cut {cut.label!r} outside a segmented capture")
+        if self.cut_observer is not None:
+            self.cut_observer(cut)
         trace_id, self._trace_id = self._trace_id, None
         ttnn.end_trace_capture(self.mesh_device, trace_id, cq_id=self.cq_id)
         self._trace.trace_ids.append(trace_id)
         self._trace.cuts.append(cut)
+        hook, self.between_captures = self.between_captures, None
+        if hook is not None:
+            hook()
         self._trace_id = ttnn.begin_trace_capture(self.mesh_device, cq_id=self.cq_id)
 
     def pause(self, label: str) -> None:
@@ -350,9 +365,16 @@ class Qwen38SegmentReplayer:
         self.counters = Qwen38SegmentCounters()
         self._routed_out: dict[int, torch.Tensor] = {}
 
-    def run(self, trace: Qwen38SegmentedTrace, start: int = 0) -> int:
+    def run(
+        self, trace: Qwen38SegmentedTrace, start: int = 0, *, between: Callable[[], None] | None = None
+    ) -> int:
         """Replay from segment ``start`` to the next pause or the end; returns the next segment's index
-        (``trace.segments`` at the end). Non-blocking past the last segment enqueued."""
+        (``trace.segments`` at the end). Non-blocking past the last segment enqueued.
+
+        ``between`` (the chunk pipeline) is called at every host-routed cut once the cut's segments are queued (an
+        overlapped cut's shared-expert segment too) and before the readback is read: what it queues on ``cq_id`` runs
+        on the device while the host reads and sums (the read waits only for the segment before the cut when it runs
+        on a second queue), and ahead of the routed write."""
 
         if trace.released:
             raise Qwen38SegmentError(f"segmented trace {trace.label!r} was released")
@@ -382,12 +404,21 @@ class Qwen38SegmentReplayer:
                 self.wake()
             resume = trace.cuts[index] if index < len(trace.cuts) else None
             if resume is None or resume.kind != RESUME:
-                self.service_host_routed(cut)
+                if between is None:
+                    self.service_host_routed(cut)
+                    continue
+                event = None if self.read_cq_id == self.cq_id else ttnn.record_event(self.mesh_device, cq_id=self.cq_id)
+                between()
+                if event is not None:
+                    ttnn.wait_for_event(self.read_cq_id, event)
+                self.service_host_routed(cut, read_cq_id=self.read_cq_id)
                 continue
             # overlapped: the shared expert's segment goes in now; the read waits only for the segment before the cut
             event = None if self.read_cq_id == self.cq_id else ttnn.record_event(self.mesh_device, cq_id=self.cq_id)
             self._enqueue(trace.trace_ids[index])
             index += 1
+            if between is not None:
+                between()
             if event is not None:
                 ttnn.wait_for_event(self.read_cq_id, event)
             self.service_host_routed(cut, read_cq_id=self.read_cq_id)

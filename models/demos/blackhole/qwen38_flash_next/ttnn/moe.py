@@ -386,12 +386,23 @@ class Qwen38HostRoutedExperts:
     # With ``cut``: called as ``resume(moe, experts)`` right before the routed add (after the shared expert's gate and
     # reduce-scatter), so the shared expert can run between the host's read and its write.
     resume: Callable[..., Any] | None = None
+    # U20 (the chunk pipeline's captures): release the gathered hidden and the routing before ``resume`` -- the device
+    # reads neither after the reduce-scatter, and another chunk's segments run at that cut (no L1 tensor may live
+    # across it). The add's shard mark then takes the persistent replicated ``host_routed_pad`` as its reference.
+    release_before_resume: bool = False
 
 
 # The host-routed readback row: the gathered hidden's bf16 bits, the 10 scores' bf16 bits, the 10 indices, zero padding.
 HOST_ROUTED_READBACK_WIDTH = HIDDEN_SIZE + ttnn.TILE_SIZE
 # ``_add_host_routed``'s routed argument when the host already wrote ``host_routed_input`` (a segmented replay).
 HOST_ROUTED_WRITTEN = object()
+
+
+def _topology_key(tensor) -> tuple[Any, Any]:
+    """A tensor's mesh topology as comparable host values (distribution shape, mesh coordinates)."""
+
+    topology = tensor.tensor_topology()
+    return (str(topology.distribution_shape()), tuple(str(coord) for coord in topology.mesh_coords()))
 
 
 def unpack_host_routed_readback(host: torch.Tensor, rows: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -2457,10 +2468,19 @@ class Qwen38TTNNMoE:
                     f"expected {self.row_contract.output_sharded}"
                 )
             if routed_host is not None:
+                reference = temporaries["full_hidden"]
                 if routed_host is HOST_ROUTED_WRITTEN and host_routed.resume is not None:
+                    if host_routed.release_before_resume:
+                        reference = self.host_routed_pad
+                        if _topology_key(reference) != _topology_key(temporaries["full_hidden"]):
+                            raise RuntimeError(
+                                "the host-routed pad's topology differs from the gathered hidden's: it cannot stand in "
+                                "as the add's replicated reference"
+                            )
+                        release_many("full_hidden", "routing_tiles", "routing_scores", "routing_indices")
                     host_routed.resume(self, host_routed)  # the segment that adds the host-written sum starts here
                 # each device adds its own hidden slice of the host's routed sum: added once over the mesh
-                summed = self._add_host_routed(temporaries["output"], routed_host, temporaries["full_hidden"])
+                summed = self._add_host_routed(temporaries["output"], routed_host, reference)
                 release("output")
                 temporaries["output"] = summed
             self._synchronize_stage("final-all-reduce")

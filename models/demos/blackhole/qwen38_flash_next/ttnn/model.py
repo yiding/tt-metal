@@ -2755,11 +2755,22 @@ class Qwen38TTNNTextModel:
         *,
         gdn_step_anchor: bool = False,
         mtp=None,
+        pipeline=None,
+        boundary: Callable[[str, int], None] | None = None,
+        pipeline_keep: list | None = None,
     ) -> None:
         """One chunk: selectors (32-row form), RoPE rows and QSA chunk inputs from the device position, the rows-lane
         embedding, 48 layers in place, ``P += rows``. No final mixer or LM head: the first decode replay after the
         prefill consumes the last prompt token. ``gdn_step_anchor`` (32-row form) commits GDN through the 1-row step
-        re-anchor; ``mtp`` runs the MTP layer's rows on the layer-47 residual rows. Any failure poisons this owner."""
+        re-anchor; ``mtp`` runs the MTP layer's rows on the layer-47 residual rows. Any failure poisons this owner.
+
+        ``pipeline`` (``chunk_pipeline.Qwen38ChunkPipelineSplit``, the chunk pipeline's form; the same values):
+        ``P += rows`` right after the QSA chunk inputs are derived, and at the split layer the tensors the head hands
+        the tail (residual rows, QSA chunk inputs, selectors, RoPE rows) are cloned (:meth:`_pipeline_tail_inputs`).
+        ``boundary(kind, layer)`` (a capture's pauses and region switch) is called before each head pause layer
+        (``"head"``) and before the split layer (``"split"``, before the clones). ``pipeline_keep`` (a capture's list)
+        takes the head's originals of the cloned tensors instead of releasing them at the split: freed in the tail, their
+        blocks (outside the tail region) would take the tail's later transients; the capture frees them after its end."""
 
         slab_mtp = mtp is not None and is_slab_rows(chunk_state.rows)
         if slab_mtp and not (mtp.rows == LONG_CHUNK_ROWS and mtp.slab_rows == chunk_state.rows):
@@ -2793,10 +2804,24 @@ class Qwen38TTNNTextModel:
             qsa_chunk = qsa_module.derive_qsa_chunk_inputs(
                 state.position.scalar, self.qsa_position_constants, chunk_state.qsa_chunk_constants
             )
+            if pipeline is not None:
+                # the next chunk's head (queued under this chunk's tail) derives its inputs from P + rows
+                state.position.advance_by(rows)
             residual = self._embed_residual_rows_from_device_token(
                 chunk_state.token_row, feature_rows=chunk_state.feature_rows.tensor
             )
+            tail_rope = None
             for layer_index in range(BACKBONE_LAYERS):
+                if pipeline is not None:
+                    if layer_index in pipeline.pause_layers and boundary is not None:
+                        boundary("head", layer_index)
+                    if layer_index == pipeline.split_layer:
+                        if boundary is not None:
+                            boundary("split", layer_index)
+                        residual, tail_rope, qsa_chunk, selectors = self._pipeline_tail_inputs(
+                            residual, rope, qsa_chunk, selectors, keep=pipeline_keep
+                        )
+                        rope = tail_rope
                 layer = self.layers[layer_index]
                 residual = layer.forward_chunk_generic(
                     residual,
@@ -2827,9 +2852,61 @@ class Qwen38TTNNTextModel:
             qsa_chunk.deallocate()  # the RoPE rows are the chunk state's persistent buffers: not released here
             if selectors is not None:
                 selectors.deallocate()
-            state.position.advance_by(rows)
+                if tail_rope is not None and selectors.accepted is not None:
+                    _deallocate_unique(selectors.accepted)  # the pipeline's clone of the accept scalar
+            if tail_rope is not None:
+                tail_rope.deallocate()  # the pipeline's clones
+            if pipeline is None:
+                state.position.advance_by(rows)
         except BaseException as error:
             self._mark_poisoned("forward_prefill_chunk_generic", processed_layers, error)
+
+    @staticmethod
+    def _pipeline_tail_inputs(residual, rope: Qwen38TTNNRoPEInputs, qsa_chunk, selectors, *, keep: list | None = None):
+        """The chunk pipeline's split: clones of what the head hands the tail, allocated in the tail's DRAM region
+        (``chunk_pipeline.Qwen38DramRegions``): the residual rows, the QSA chunk inputs, the rows selectors (with the
+        accept scalar) and the persistent RoPE rows (the next chunk's upload overwrites those under this tail). The
+        head's own tensors are released (not the RoPE rows: the chunk state's), or appended to ``keep`` as releasers
+        (a capture frees them after its end). Clones are exact copies."""
+
+        def clone(tensor):
+            return None if tensor is None else ttnn.clone(tensor, memory_config=tensor.memory_config())
+
+        releasers = []
+        tail_residual = clone(residual)
+        releasers.append(lambda: _deallocate_unique(residual))
+        tail_rope = Qwen38TTNNRoPEInputs(
+            rope.position, clone(rope.cos), clone(rope.sin), clone(rope.block_start_cos), clone(rope.block_start_sin)
+        )
+        tail_qsa = qsa_module.Qwen38TTNNQSAChunkInputs(
+            rows=qsa_chunk.rows,
+            kv_block_start=clone(qsa_chunk.kv_block_start),
+            block_index_i32=tuple(clone(tensor) for tensor in qsa_chunk.block_index_i32),
+            indexer_neg_mask=clone(qsa_chunk.indexer_neg_mask),
+            row_keep_bits=clone(qsa_chunk.row_keep_bits),
+            row_fill=clone(qsa_chunk.row_fill),
+            compressed_tile_i32=clone(qsa_chunk.compressed_tile_i32),
+            complete_blocks_col=clone(qsa_chunk.complete_blocks_col),
+            block_masks=tuple(clone(tensor) for tensor in qsa_chunk.block_masks),
+        )
+        releasers.append(qsa_chunk.deallocate)
+        tail_selectors = None
+        if selectors is not None:
+            tail_selectors = gdn_module.Qwen38TTNNRowsSelectors(
+                selectors.rows,
+                clone(selectors.committed_mask),
+                tuple(clone(tensor) for tensor in selectors.onehot_bf16),
+                clone(selectors.history_select),
+                clone(selectors.committed_mask_c),
+                accepted=clone(selectors.accepted),
+            )
+            releasers.append(selectors.deallocate)  # not its accept scalar: the chunk state's
+        if keep is not None:
+            keep.extend(releasers)
+        else:
+            for release in releasers:
+                release()
+        return tail_residual, tail_rope, tail_qsa, tail_selectors
 
     def capture_prefill_chunk(
         self,
@@ -2862,14 +2939,64 @@ class Qwen38TTNNTextModel:
         guard: Callable[[str], AbstractContextManager[Any]],
         gdn_step_anchor: bool = False,
         mtp=None,
+        pipeline=None,
+        regions=None,
     ) -> Qwen38SegmentedTrace:
         """:meth:`capture_prefill_chunk` as a segmented trace (the hybrid TP1 / TP2 model): every host-routed MoE layer
-        of the chunk body cuts it (the caller routes the expert streamer's host-routed layers to ``recorder``)."""
+        of the chunk body cuts it (the caller routes the expert streamer's host-routed layers to ``recorder``).
 
+        ``pipeline`` (``chunk_pipeline.Qwen38ChunkPipelineSplit``) captures the chunk pipeline's form: a pause before
+        each head piece's end and at the split, the head's transients outside and the tail's inside ``regions``' tail
+        region (``chunk_pipeline.Qwen38DramRegions``, checked at every cut)."""
+
+        from models.demos.blackhole.qwen38_flash_next.ttnn import chunk_pipeline
+
+        if pipeline is None:
+            with corruptible_allocation_scope(self.mesh_device):
+                with recorder.capture(f"prefill chunk {chunk_state.rows} rows") as trace:
+                    with guard(f"segmented prefill chunk {chunk_state.rows} capture"):
+                        self.forward_prefill_chunk_generic(
+                            chunk_state, state, gdn_step_anchor=gdn_step_anchor, mtp=mtp
+                        )
+            return trace
+        if regions is None:
+            raise ValueError("a pipelined chunk capture needs the DRAM regions")
+
+        def boundary(kind: str, layer_index: int) -> None:
+            if kind == "head":
+                recorder.pause(f"{chunk_pipeline.HEAD_PAUSE_PREFIX} {layer_index}")
+            else:
+                recorder.between_captures = regions.enter_tail  # between the split's segment captures
+                recorder.pause(chunk_pipeline.SPLIT_PAUSE)
+
+        keep: list = []  # the head's originals of the split's clones: freed after the capture
         with corruptible_allocation_scope(self.mesh_device):
-            with recorder.capture(f"prefill chunk {chunk_state.rows} rows") as trace:
-                with guard(f"segmented prefill chunk {chunk_state.rows} capture"):
-                    self.forward_prefill_chunk_generic(chunk_state, state, gdn_step_anchor=gdn_step_anchor, mtp=mtp)
+            regions.interleaved_kinds = frozenset(
+                {chunk_pipeline.PAUSE, chunk_pipeline.RESUME if recorder.overlap else chunk_pipeline.HOST_ROUTED}
+            )
+            regions.enter_head()
+            recorder.cut_observer = regions.observe_cut
+            recorder.release_before_resume = True
+            try:
+                with recorder.capture(f"prefill chunk {chunk_state.rows} rows pipelined") as trace:
+                    with guard(f"segmented prefill chunk {chunk_state.rows} capture"):
+                        self.forward_prefill_chunk_generic(
+                            chunk_state,
+                            state,
+                            gdn_step_anchor=gdn_step_anchor,
+                            mtp=mtp,
+                            pipeline=pipeline,
+                            boundary=boundary,
+                            pipeline_keep=keep,
+                        )
+            finally:
+                recorder.cut_observer = None
+                recorder.release_before_resume = False
+                try:
+                    regions.finish()
+                finally:
+                    for release in keep:
+                        release()
         return trace
 
     def finish_prefill(

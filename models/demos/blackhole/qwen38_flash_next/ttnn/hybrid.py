@@ -542,7 +542,12 @@ class Qwen38HybridExperts:
                 # a segmented capture: the layer's host-routed MoE ends the segment at its readback
                 recorder = self._recorder
                 packed = (
-                    replace(packed[0], cut=recorder.host_routed_cut, resume=recorder.host_routed_resume),
+                    replace(
+                        packed[0],
+                        cut=recorder.host_routed_cut,
+                        resume=recorder.host_routed_resume,
+                        release_before_resume=bool(getattr(recorder, "release_before_resume", False)),
+                    ),
                     packed[1],
                 )
             yield packed

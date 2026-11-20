@@ -16,7 +16,7 @@ import json
 import os
 import time
 from contextlib import nullcontext
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Sequence
@@ -50,6 +50,7 @@ from models.demos.blackhole.qwen38_flash_next.tools.qwen38_prefill_driver import
     Qwen38PrefillResult,
     alignment_steps,
 )
+from models.demos.blackhole.qwen38_flash_next.ttnn import chunk_pipeline as chunk_pipeline_module
 from models.demos.blackhole.qwen38_flash_next.ttnn import fused as fused_module
 from models.demos.blackhole.qwen38_flash_next.ttnn import gdn as gdn_module
 from models.demos.blackhole.qwen38_flash_next.ttnn import hybrid as hybrid_module
@@ -705,6 +706,8 @@ class Qwen38ChatCompletion:
     prefill_slab_prepare_ms: float = 0.0
     prefill_slab_upload_ms: float = 0.0
     prefill_slab_wait_ms: float = 0.0
+    # U20: the chunks ran through the chunk pipeline (ttnn/chunk_pipeline.py)
+    prefill_pipelined: bool = False
     # This request's MTP pass-loop counters (the chain's cumulative ones are /health.mtp); None for the 1-row loops.
     mtp: dict[str, Any] | None = None
     # The prompt-end snapshot was restored: prefix_reused is the snapshot's length, the rest of the prompt the tail.
@@ -732,6 +735,7 @@ class Qwen38ChatCompletion:
             "prefill_slab_prepare_ms": round(self.prefill_slab_prepare_ms, 3),
             "prefill_slab_upload_ms": round(self.prefill_slab_upload_ms, 3),
             "prefill_slab_wait_ms": round(self.prefill_slab_wait_ms, 3),
+            "prefill_pipelined": self.prefill_pipelined,
             "prefill_ms_per_prompt_token": (
                 None if not self.prefill_tokens else round(1000.0 * self.prefill_seconds / self.prefill_tokens, 3)
             ),
@@ -1654,6 +1658,7 @@ class Qwen38ChatSession:
             prefill_slab_prepare_ms=0.0 if chunked is None else sum(chunked.timing.slab_prepare_ms),
             prefill_slab_upload_ms=0.0 if chunked is None else sum(chunked.timing.slab_upload_ms),
             prefill_slab_wait_ms=0.0 if chunked is None else sum(chunked.timing.slab_wait_ms),
+            prefill_pipelined=chunked is not None and chunked.timing.pipelined,
             mtp=None if not drafting else self.mtp.summary(since=mtp_before),
         )
         return completion
@@ -2085,6 +2090,8 @@ class Qwen38TracedChain:
     # the eager chunk bodies. ``expert_residency`` is the residency map's summary.
     eager: bool = False
     expert_residency: dict | None = None
+    # U20: the chunk traces' pipeline split (ttnn/chunk_pipeline.Qwen38ChunkPipelineSplit as a dict), None when off
+    chunk_pipeline: dict | None = None
     # An alternative prefill for the eager chain: ``prefill_runner(chain, token_ids, **chunk_prefill kwargs)`` returning
     # a Qwen38PrefillResult (the streamed layer-major prefill plugs in here); None runs the eager chunk driver.
     prefill_runner: Callable[..., Qwen38PrefillResult] | None = None
@@ -2681,6 +2688,7 @@ class Qwen38TracedChain:
         marker("after-chat-target-build")
         synchronize()
         resident_owner = builder.expert_streamer
+        chunk_split = None  # U20: the chunk pipeline split, set after the placement when the chunk traces pipeline
         if len(built_target.components.layers) != 48 or built_target.components.expert_streamer is not resident_owner:
             raise Qwen38ChatChainError(f"target graph has {len(built_target.components.layers)} layers, expected 48")
         if not hybrid and resident_owner.cache_load_success_count != resident_decode.EXPECTED_CACHE_LOADS:
@@ -2903,6 +2911,11 @@ class Qwen38TracedChain:
             )
             synchronize()
             chain.expert_residency = resident_owner.summary()
+            if segmented_decode and chunked_prefill and hybrid_module.chunk_traces_from_env():
+                # U20: the chunk traces' pipelined form (ttnn/chunk_pipeline.py), from the residency's offloaded layers
+                if chunk_pipeline_module.chunk_pipeline_from_env():
+                    chunk_split = chunk_pipeline_module.plan_chunk_pipeline_split(resident_owner.plan.offloaded)
+                chain.chunk_pipeline = None if chunk_split is None else asdict(chunk_split)
             print(
                 json.dumps({"utc": utc_now(), "event": "hybrid_expert_residency", **chain.expert_residency}),
                 flush=True,
@@ -3124,7 +3137,7 @@ class Qwen38TracedChain:
                 long_chunk_extension.reset_chunk()
                 long_chunk_extension.write_tokens(model, [*WARM_LONG_CHUNK_TOKEN_IDS[1:], WARM_LONG_CHUNK_TOKEN_IDS[0]])
             synchronize()
-            model.forward_prefill_chunk_generic(long_chunk_state, state, mtp=long_chunk_extension)
+            model.forward_prefill_chunk_generic(long_chunk_state, state, mtp=long_chunk_extension, pipeline=chunk_split)
             synchronize()
             actual = state.position.read()
             if actual != LONG_CHUNK_ROWS:
@@ -3144,7 +3157,7 @@ class Qwen38TracedChain:
                 chunk_extension.write_tokens(model, [*WARM_CHUNK_TOKEN_IDS[1:], WARM_CHUNK_TOKEN_IDS[0]])
             synchronize()
             model.forward_prefill_chunk_generic(
-                chunk_state, state, gdn_step_anchor=chunk_gdn_step_anchor, mtp=chunk_extension
+                chunk_state, state, gdn_step_anchor=chunk_gdn_step_anchor, mtp=chunk_extension, pipeline=chunk_split
             )
             synchronize()
             actual = state.position.read()
@@ -3295,6 +3308,8 @@ class Qwen38TracedChain:
                 # after the decode captures on the same generic state, as the traced chain's chunk traces.
                 marker("before-chat-segmented-chunk-captures")
                 dram_before_chunks = dram_allocated_per_bank()
+                # U20: one tail region for every chunk trace (the heads' transients outside it)
+                chunk_regions = None if chunk_split is None else chunk_pipeline_module.Qwen38DramRegions(mesh)
                 model.reset_chunk_state_inplace(state, chunk_state)
                 for chunk in (chunk_state, long_chunk_state):
                     if chunk is not None:
@@ -3327,13 +3342,23 @@ class Qwen38TracedChain:
                             ),
                             gdn_step_anchor=anchor,
                             mtp=extension,  # U6: the MTP layer's rows of the chunk (None without MTP)
+                            pipeline=chunk_split,
+                            regions=chunk_regions,
                         )
-                        replay = segments_module.Qwen38SegmentedReplay(chunk_trace, chain.segment_replayer)
+                        if chunk_split is None:
+                            replay = segments_module.Qwen38SegmentedReplay(chunk_trace, chain.segment_replayer)
+                        else:
+                            replay = chunk_pipeline_module.Qwen38PipelinedChunkReplay(
+                                chunk_trace, chain.segment_replayer, chunk_split
+                            )
                         setattr(chain, attribute, replay)
                         for cut in chunk_trace.cuts:
                             if cut.readback is not None:
                                 acknowledge_corruptible(cut.readback)
                         synchronize()
+                if chunk_regions is not None:
+                    chunk_regions.close()
+                    marker(f"chunk-pipeline-regions-{json.dumps(chunk_regions.stats, separators=(',', ':'))}")
                 chain.chunk_capture_ms = chain.chunk_trace_id.trace.capture_ns / 1e6
                 if chain.long_chunk_trace_id is not None:
                     chain.long_chunk_capture_ms = chain.long_chunk_trace_id.trace.capture_ns / 1e6

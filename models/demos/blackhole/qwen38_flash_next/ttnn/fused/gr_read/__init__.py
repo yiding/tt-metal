@@ -67,6 +67,10 @@ GATE = fp.kernel_source(NAME, "gate_compute.cpp")
 MCAST_WRITER = fp.kernel_source(NAME, "mcast_writer.cpp")
 MCAST_READER = fp.kernel_source(NAME, "mcast_reader.cpp")
 NOC_PROBE = fp.kernel_source(NAME, "noc_probe.cpp")
+GATE_PIPE_READER = fp.kernel_source(NAME, "gate_pipe_reader.cpp")
+GATE_PIPE_WRITER = fp.kernel_source(NAME, "gate_pipe_writer.cpp")
+GATE_PIPE_COMPUTE = fp.kernel_source(NAME, "gate_pipe_compute.cpp")
+LOWRANK_HUB_WRITER = fp.kernel_source(NAME, "lowrank_hub_writer.cpp")
 _NOC_MAPS: dict[int, dict[tuple[int, int], tuple[int, int]]] = {}
 NONE_CB = 0xFF
 # The chain's DRAM-sharded linears spill the fp32 partial to a CB between K blocks (8 tiles for down+inject, 6 for up
@@ -89,6 +93,32 @@ DOWN_WEIGHT_CB_TILES = FLAT_TILES if TP_SIZE != 1 else 2 * DOWN_WEIGHT_BATCH
 GATE_DEFINES = () if GATE_TILES_PER_CORE == 1 else (("GR_GATE_TILES", str(GATE_TILES_PER_CORE)),)
 GATE_READER_DEFINES = () if GATE_TILES_PER_CORE == 1 else (("GR_STREAM_REPEAT", "1"),)
 CONST_SCALER, CONST_COL_SCALAR, CONST_ZERO = 1, 2, 3
+# low_rank_gate's gate cores pipelined per branch (TP2: one hidden tile a core, the whole K in one block): the weight
+# streams one branch column at a time (``gate_pipe_reader.cpp``), the low-rank row is received on the writer RISC
+# (``gate_pipe_writer.cpp``) and the compute runs each branch's matmul, sigmoid and product as its column lands
+# (``gate_pipe_compute.cpp``); bitwise gate_compute.cpp. TP4 / TP1 keep the validated kernels (False: the tests'
+# reference program).
+GATE_PIPE = TP_SIZE == 2
+# The pipelined gate core j takes the branches in the order (i + j % GATE_ROTATIONS) % 4, so the cores' concurrent
+# reads spread over the up weight's DRAM banks (branch b's columns: banks 2b, 2b + 1 at TP2).
+GATE_ROTATIONS = 4
+# The pipelined gate cores' weight columns split over both NoCs: the reader RISC reads K tiles [0, GATE_K_SPLIT) of
+# each column, the writer RISC the rest (PARTIAL_TILES: the reader reads everything).
+GATE_K_SPLIT = PARTIAL_TILES // 2
+GATE_HALF_SEM = 3
+# The pipelined program's one-tile producers gather their tiles on the hub producer (semaphore HUB_SEM), which
+# multicasts the row and sets ROW_FLAG on the gate cores.
+ROW_FLAG, HUB_SEM = 1, 2
+LOW_RANK_HUB = 0
+# Where the front (gr_recip_last) leaves low_rank_gate's inputs: bit 0 the gathered partials, bit 1 the normalized row
+# in L1 (interleaved) with the pipelined gate (TP2), so the producers' and gate cores' reads of them do not queue behind
+# the up weight stream in the DRAM banks.
+GATE_L1_INPUTS = 3
+
+
+def gate_input_memory(which: str):
+    bit = {"partials": 1, "normalized": 2}[which]
+    return ttnn.L1_MEMORY_CONFIG if GATE_PIPE and GATE_L1_INPUTS & bit else ttnn.DRAM_MEMORY_CONFIG
 
 
 def _bits(value: float) -> int:
@@ -411,7 +441,11 @@ def normalize_down(residual, gathered_stats, norm_scale, down_inject, *, down_sp
 def low_rank_gate(gathered_partials, normalized, up, *, up_spill: int = UP_SPILL):
     """Stages 3a+3b as one program: the four row cores multicast the low-rank row into the gate cores' CB (one per
     local hidden tile: twenty at TP4) while those cores prefetch their weight columns and normalized tiles; the
-    injection tile comes from row core 3. ``up_spill``: the chain's up linear's in0_block_w."""
+    injection tile comes from row core 3. ``up_spill``: the chain's up linear's in0_block_w.
+
+    ``GATE_PIPE`` (TP2): twelve one-tile row cores gather their tiles on a hub that multicasts the row once, and the
+    gate cores stream their weight one branch column at a time over both NoCs, computing each branch as it lands (the
+    same per-tile LLK sequences: bitwise the program above)."""
 
     shape = tuple(gathered_partials.shape)
     if len(shape) != 4 or shape[:2] != (TP_SIZE, 1) or shape[3] != PARTIAL_WIDTH or gathered_partials.dtype != FP32:
@@ -422,12 +456,19 @@ def low_rank_gate(gathered_partials, normalized, up, *, up_spill: int = UP_SPILL
     mesh = gathered_partials.device()
     block = fp.allocate((1, 1, rows, LOCAL_HIDDEN), BF16, ttnn.TILE_LAYOUT, mesh)
     injection = fp.allocate((1, 1, rows, BRANCHES), BF16, ttnn.TILE_LAYOUT, mesh)
-    t = LOW_RANK_TILES_PER_CORE
-    inject_core, inject_local = divmod(INJECT_TILE, t)
     n_tiles = _tiles_wide(up)
-    # 5 x 4, not 10 x 2: a multicast needs one NoC rectangle and the harvested p150's contiguous virtual column span
-    # is 7 wide; the runtime args depend only on the consumers' order (x-major).
-    workers, producers, rect = _rectangle(mesh, GATE_COLUMNS, GATE_ROWS, rows_above=LOW_RANK_CORES)
+    if GATE_PIPE:
+        if GATE_TILES_PER_CORE != 1 or up_spill != PARTIAL_TILES:
+            raise ValueError("the pipelined gate cores take one hidden tile each and the whole K in one block")
+        workers, producers, rects = _gate_pipe_cores(mesh)
+        t = 1
+    else:
+        # 5 x 4, not 10 x 2: a multicast needs one NoC rectangle and the harvested p150's contiguous virtual column
+        # span is 7 wide; the runtime args depend only on the consumers' order (x-major).
+        workers, producers, rect = _rectangle(mesh, GATE_COLUMNS, GATE_ROWS, rows_above=LOW_RANK_CORES)
+        rects = [rect]
+        t = LOW_RANK_TILES_PER_CORE
+    inject_core, inject_local = divmod(INJECT_TILE, t)
     plain = [c for i, c in enumerate(producers) if i != inject_core]
     inject = [producers[inject_core]]
     w_set, p_set, all_set = _core_set(workers), _core_set(producers), _core_set(workers + producers)
@@ -461,24 +502,93 @@ def low_rank_gate(gathered_partials, normalized, up, *, up_spill: int = UP_SPILL
         fp.compute_kernel(LOWRANK, plain_set, [t, TP_SIZE, t, 16, 17], fp32_dest=True, **LOWRANK_SUM),
         fp.compute_kernel(LOWRANK, inject_set, [t, TP_SIZE, inject_local, 16, 17], fp32_dest=True, **LOWRANK_SUM),
     ]
-    senders = [
-        _mcast_writer(
-            plain_set,
-            [(core, (c * t, rect, (0, 1), (0, 0, 1, 1))) for c, core in enumerate(producers) if c != inject_core],
-            src_cb=16,
-            dst_cb=8,
-            tiles=t,
-            extra=(injection, NONE_CB),
+    if GATE_PIPE:
+        senders = _hub_writers(mesh, producers, inject_core, rects, injection)
+        gate_kernels = _gate_pipe_kernels(w_set, workers, normalized, up, block, n_tiles)
+        semaphores = [fp.semaphore_descriptor(i, all_set) for i in (ROW_FLAG, HUB_SEM, GATE_HALF_SEM)]
+    else:
+        senders = [
+            _mcast_writer(
+                plain_set,
+                [(core, (c * t, rect, (0, 1), (0, 0, 1, 1))) for c, core in enumerate(producers) if c != inject_core],
+                src_cb=16,
+                dst_cb=8,
+                tiles=t,
+                extra=(injection, NONE_CB),
+            ),
+            _mcast_writer(
+                inject_set,
+                [(producers[inject_core], (inject_core * t, rect, (0, 1), (1, 0, 1, 1)))],
+                src_cb=16,
+                dst_cb=8,
+                tiles=t,
+                extra=(injection, 17),
+            ),
+        ]
+        gate_kernels = _gate_kernels(w_set, workers, normalized, up, block, n_tiles, up_spill)
+        semaphores = [fp.semaphore_descriptor(0, all_set)]
+    meta = fp.program_meta(
+        NAME,
+        "low_rank_gate",
+        outputs=((block, 3), (injection, None)),
+    )
+    fp.run_program(
+        [gathered_partials, normalized, up, block, injection],
+        fp.program_descriptor(
+            [reader, *computes, *senders, *gate_kernels],
+            cbs=cbs,
+            semaphores=semaphores,
         ),
-        _mcast_writer(
-            inject_set,
-            [(producers[inject_core], (inject_core * t, rect, (0, 1), (1, 0, 1, 1)))],
-            src_cb=16,
-            dst_cb=8,
-            tiles=t,
-            extra=(injection, 17),
-        ),
-    ]
+        meta=meta,
+    )
+    return block, injection
+
+
+def _gate_pipe_cores(mesh):
+    """The pipelined program's cores: the gate cores on logical [0, GATE_COLUMNS) x [0, GATE_ROWS) (one NoC
+    rectangle, x-major order) and the PARTIAL_TILES one-tile low-rank producers on logical x 5..6 (beside it);
+    returns (gate cores, producers, [rectangle])."""
+
+    grid = mesh.compute_with_storage_grid_size()
+    if grid.x < GATE_COLUMNS + 2 or grid.y < max(GATE_ROWS, PARTIAL_TILES // 2):
+        raise RuntimeError(f"compute grid {grid.x}x{grid.y} cannot hold the pipelined low_rank_gate's cores")
+    workers, _, rect = _rectangle(mesh, GATE_COLUMNS, GATE_ROWS, rows_above=0)
+    producers = [ttnn.CoreCoord(GATE_COLUMNS + p // 6, p % 6) for p in range(PARTIAL_TILES)]
+    return workers, producers, [rect]
+
+
+def _hub_writers(mesh, producers, inject_core, rects, injection):
+    """The one-tile producers' writers (``lowrank_hub_writer.cpp``): producer p writes its tile to offset p of the hub
+    core's (producer LOW_RANK_HUB) low-rank CB; the hub multicasts the row once and sets ROW_FLAG on the gate cores."""
+
+    noc = noc_map(mesh)
+    hub = producers[LOW_RANK_HUB]
+    hub_xy = noc[(hub.x, hub.y)]
+    groups = {}
+    for p, core in enumerate(producers):
+        role = (p == LOW_RANK_HUB, p == inject_core)
+        groups.setdefault(role, []).append((p, core))
+    kernels = []
+    for (is_hub, is_inject), members in groups.items():
+        kernels.append(
+            fp.writer_kernel(
+                LOWRANK_HUB_WRITER,
+                _core_set([c for _, c in members]),
+                [16, 8, PARTIAL_TILES, 17 if is_inject else NONE_CB, int(is_hub), HUB_SEM, ROW_FLAG]
+                + [len(rects) if is_hub else 0]
+                + fp.accessor_args(injection),
+                [
+                    (core, [p, injection.buffer_address(), *hub_xy, *[v for rect in rects for v in rect]])
+                    for p, core in members
+                ],
+            )
+        )
+    return kernels
+
+
+def _gate_kernels(w_set, workers, normalized, up, block, n_tiles, up_spill):
+    """low_rank_gate's gate cores as validated: the whole weight prefetched in one batch, then the four branches."""
+
     g = GATE_TILES_PER_CORE  # core j's hidden tiles j * g .. j * g + g - 1 (one at TP4 / TP2)
     repeat = [g, 1] if g > 1 else []  # GR_STREAM_REPEAT's (reps, rep_stride)
     receiver = _mcast_reader(
@@ -509,21 +619,41 @@ def low_rank_gate(gathered_partials, normalized, up, *, up_spill: int = UP_SPILL
         defines=GATE_DEFINES,
     )
     writer = _writer(w_set, [(block, 18)], [(core, [(g, j * g, 1, 1)]) for j, core in enumerate(workers)])
-    meta = fp.program_meta(
-        NAME,
-        "low_rank_gate",
-        outputs=((block, 3), (injection, None)),
+    return [receiver, gate_k, writer]
+
+
+def _gate_pipe_kernels(w_set, workers, normalized, up, block, n_tiles):
+    """The pipelined gate cores (``GATE_PIPE``): per-branch weight pushes in a per-core rotated branch order, each
+    column's K split over the two RISCs' NoCs (``GATE_K_SPLIT``), the low-rank row received on the writer RISC."""
+
+    def stream_args(j):
+        return [up.buffer_address(), j, n_tiles, HIDDEN_TILES, j % GATE_ROTATIONS]
+
+    reader = fp.reader_kernel(
+        GATE_PIPE_READER,
+        w_set,
+        [10, 9, PARTIAL_TILES, BRANCHES, 11, GATE_K_SPLIT, GATE_HALF_SEM]
+        + fp.accessor_args(normalized)
+        + fp.accessor_args(up),
+        [(core, [normalized.buffer_address(), j, HIDDEN_TILES, *stream_args(j)]) for j, core in enumerate(workers)],
     )
-    fp.run_program(
-        [gathered_partials, normalized, up, block, injection],
-        fp.program_descriptor(
-            [reader, *computes, *senders, receiver, gate_k, writer],
-            cbs=cbs,
-            semaphores=[fp.semaphore_descriptor(0, all_set)],
-        ),
-        meta=meta,
+    writer = fp.writer_kernel(
+        GATE_PIPE_WRITER,
+        w_set,
+        [8, PARTIAL_TILES, ROW_FLAG, 18, 9, PARTIAL_TILES, BRANCHES, GATE_K_SPLIT, GATE_HALF_SEM]
+        + fp.accessor_args(block)
+        + fp.accessor_args(up),
+        [(core, [block.buffer_address(), j, *stream_args(j)]) for j, core in enumerate(workers)],
     )
-    return block, injection
+    compute = fp.compute_kernel(
+        GATE_PIPE_COMPUTE,
+        w_set,
+        [PARTIAL_TILES, BRANCHES, 8, 9, 10, 11, 12, 13, 14, 18, 15],
+        [(core, [j % GATE_ROTATIONS]) for j, core in enumerate(workers)],
+        fp32_dest=True,
+        unpack_to_dest_fp32=(10, 12, 13),
+    )
+    return [reader, compute, writer]
 
 
 def chain_spills(module) -> tuple[int, int]:

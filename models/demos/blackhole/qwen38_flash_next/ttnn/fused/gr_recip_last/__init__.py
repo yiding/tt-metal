@@ -98,8 +98,17 @@ def stats_recip_down_gather(residual, norm_scale, down_inject, *, links: int | N
     links = min(len(transports), gr_fold.line(mesh).links) if links is None else links
     transports = transports[:links]
     gathered_stats = fp.allocate((1, gr_read.BRANCHES, rows, fp.TILE * TP_SIZE), gr_read.BF16, ttnn.TILE_LAYOUT, mesh)
-    normalized = fp.allocate((1, 1, rows, gr_read.FLAT_WIDTH), gr_read.BF16, ttnn.TILE_LAYOUT, mesh)
-    gathered = fp.allocate((TP_SIZE, 1, rows, gr_read.PARTIAL_WIDTH), gr_read.FP32, ttnn.TILE_LAYOUT, mesh)
+    # low_rank_gate's inputs where its pipelined form reads them best (gr_read.gate_input_memory: L1 at TP2)
+    normalized = fp.allocate(
+        (1, 1, rows, gr_read.FLAT_WIDTH), gr_read.BF16, ttnn.TILE_LAYOUT, mesh, gr_read.gate_input_memory("normalized")
+    )
+    gathered = fp.allocate(
+        (TP_SIZE, 1, rows, gr_read.PARTIAL_WIDTH),
+        gr_read.FP32,
+        ttnn.TILE_LAYOUT,
+        mesh,
+        gr_read.gate_input_memory("partials"),
+    )
     if SPLIT:
         program = _split_program(residual, norm_scale, down_inject, gathered_stats, normalized, gathered, links)
     else:

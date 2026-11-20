@@ -111,17 +111,20 @@ struct Tables {
     int w2_group_ncols[W2_SECTIONS];
 };
 
-uint64_t w01_block_offset(int stream_block) {
+// bank_experts: the experts of one bank's chunk in the file shard holding the group, i.e. the stride between an
+// expert's ring-position runs in experts (128 in the group cache; 256 in the U16 pair cache, whose bank-b chunk is
+// [group 2p bank b | group 2p+1 bank b]). The group base pointer then points at the group's bank-0 run of expert 0.
+uint64_t w01_block_offset(int stream_block, int bank_experts) {
     const int bank = stream_block / W01_BLOCKS_PER_BANK;
     const int blk = stream_block % W01_BLOCKS_PER_BANK;
-    return uint64_t(bank) * GROUP_EXPERTS * W01_EXPERT_RUN + uint64_t(blk) * BLOCK_BYTES;
+    return uint64_t(bank) * bank_experts * W01_EXPERT_RUN + uint64_t(blk) * BLOCK_BYTES;
 }
 
-uint64_t w2_block_offset(int core, int blk) {
-    return uint64_t(core) * GROUP_EXPERTS * W2_EXPERT_RUN + uint64_t(blk) * BLOCK_BYTES;
+uint64_t w2_block_offset(int core, int blk, int bank_experts) {
+    return uint64_t(core) * bank_experts * W2_EXPERT_RUN + uint64_t(blk) * BLOCK_BYTES;
 }
 
-void build_tables(Tables& t) {
+void build_tables(Tables& t, int bank_experts) {
     // W0/W1. Core c's stream blocks start at the prefix sum of its block count (8 pair + 4 half when N=3).
     int start = 0;
     int half_index = 0;
@@ -132,7 +135,7 @@ void build_tables(Tables& t) {
         p.nblocks = 8;
         p.ntile_rows = 80;
         for (int j = 0; j < 8; ++j) {
-            p.block_off[j] = w01_block_offset(start + j);
+            p.block_off[j] = w01_block_offset(start + j, bank_experts);
             for (int r = 0; r < BLOCK_TILE_ROWS; ++r) {
                 const uint16_t kt = uint16_t(10 * j + r);
                 p.rows[j * 10 + r] = {kt, kt};
@@ -152,7 +155,7 @@ void build_tables(Tables& t) {
             h.nblocks = 4;
             h.ntile_rows = 40;
             for (int j = 0; j < 4; ++j) {
-                h.block_off[j] = w01_block_offset(start + 8 + j);
+                h.block_off[j] = w01_block_offset(start + 8 + j, bank_experts);
                 for (int r = 0; r < BLOCK_TILE_ROWS; ++r) {
                     const int m = 10 * j + r;
                     h.rows[j * 10 + r] = {uint16_t(2 * m), uint16_t(2 * m + 1)};
@@ -184,7 +187,7 @@ void build_tables(Tables& t) {
                 sct.nblocks = 2;
                 sct.ntile_rows = 20;
                 for (int b = 0; b < 2; ++b) {
-                    sct.block_off[b] = w2_block_offset(c, 2 * cg + b);
+                    sct.block_off[b] = w2_block_offset(c, 2 * cg + b, bank_experts);
                     for (int r = 0; r < BLOCK_TILE_ROWS; ++r) {
                         const uint16_t kt = uint16_t(korder[10 * b + r]);
                         sct.rows[b * 10 + r] = {kt, kt};
@@ -202,7 +205,7 @@ void build_tables(Tables& t) {
                 sct.pattern = 2;
                 sct.nblocks = 1;
                 sct.ntile_rows = 10;
-                sct.block_off[0] = w2_block_offset(c, 4);
+                sct.block_off[0] = w2_block_offset(c, 4, bank_experts);
                 for (int r = 0; r < BLOCK_TILE_ROWS; ++r)
                     sct.rows[r] = {uint16_t(korder[2 * r]), uint16_t(korder[2 * r + 1])};
                 for (int q = 0; q < 2; ++q) {
@@ -217,13 +220,20 @@ void build_tables(Tables& t) {
     }
 }
 
-const Tables& tables() {
-    static const Tables* t = [] {
+// The section tables of a file layout: bank_experts 128 (group shards) or 256 (pair shards). Only the block offsets
+// differ; the tile walk, and so every result bit, is the same.
+const Tables& tables(int bank_experts = GROUP_EXPERTS) {
+    static const Tables* t128 = [] {
         auto* p = new Tables();
-        build_tables(*p);
+        build_tables(*p, GROUP_EXPERTS);
         return p;
     }();
-    return *t;
+    static const Tables* t256 = [] {
+        auto* p = new Tables();
+        build_tables(*p, 2 * GROUP_EXPERTS);
+        return p;
+    }();
+    return bank_experts == 2 * GROUP_EXPERTS ? *t256 : *t128;
 }
 
 // ------------------------------------------------------------------------------------------------------------------
@@ -587,6 +597,7 @@ struct alignas(64) PaddedCounter {
 
 struct LayerSlot {
     bool set = false;
+    const Tables* tab = nullptr;  // the section tables of the layer's file layout (tables(bank_experts))
     const uint8_t* w01[NUM_GROUPS] = {};
     const uint8_t* w2[NUM_GROUPS] = {};
 };
@@ -657,7 +668,8 @@ struct Engine {
         hbuf = alloc(size_t(MAX_PAIRS) * INTER);
         ybuf = alloc(size_t(MAX_PAIRS) * HIDDEN);
         job.eng = this;
-        (void)tables();
+        (void)tables(GROUP_EXPERTS);
+        (void)tables(2 * GROUP_EXPERTS);
         (void)tsc_per_us();
         pool = std::make_unique<Pool>(nthreads, cpus, spin_us);
     }
@@ -689,7 +701,7 @@ struct Engine {
             x[i] = static_cast<const XT*>(hidden) + size_t(pair_row[p0 + i]) * HIDDEN;
             o[i] = gu + size_t(p0 + i) * 2 * INTER;
         }
-        run_section_rows<XT>(tables().w01[sec], base, x, o, nr);
+        run_section_rows<XT>(layer->tab->w01[sec], base, x, o, nr);
         // cnt1 starts at W01_SECTIONS + 1: the last section brings it to 1, computes h, then releases it with 0
         if (cnt1[u].v.fetch_sub(1, std::memory_order_acq_rel) == 2) {
             for (int i = 0; i < nr; ++i) swiglu_row(gu + size_t(p0 + i) * 2 * INTER, hbuf + size_t(p0 + i) * INTER);
@@ -717,7 +729,7 @@ struct Engine {
         const int s0 = sec < W2_SECTIONS ? sec : (sec - W2_SECTIONS) * 3;
         const int s1 = sec < W2_SECTIONS ? sec + 1 : s0 + 3;
         for (int sc = s0; sc < s1; ++sc) {
-            run_section_rows<float>(tables().w2[sc], base, x, o, nr);
+            run_section_rows<float>(layer->tab->w2[sc], base, x, o, nr);
             if (cnt2[sc].v.fetch_sub(1, std::memory_order_acq_rel) == 1) {
                 reduce_group(sc);
                 remaining.fetch_sub(1, std::memory_order_acq_rel);
@@ -1041,12 +1053,17 @@ int q38_populate(const void* addr, uint64_t size) {
     return 0;
 }
 
-// Register a layer slot: per group g, the base address of its W0/W1 and W2 group shards (exact sizes are the
-// caller's responsibility: 235,929,600 and 117,964,800 bytes).
-int q38_set_layer(void* h, int slot, const uint8_t* const* w01, const uint8_t* const* w2) {
+// Register a layer slot: per group g, the address of its bank-0 run of local expert 0 in W0/W1 and W2; the group's
+// bank-b runs are bank_experts expert runs apart (128: a group shard of 235,929,600 / 117,964,800 contiguous bytes;
+// 256: the U16 pair layout, group 2p+1's base 128 runs after its pair's). Extents are the caller's responsibility.
+int q38_set_layer_banked(void* h, int slot, const uint8_t* const* w01, const uint8_t* const* w2, int bank_experts) {
     auto* eng = static_cast<Engine*>(h);
     if (slot < 0 || size_t(slot) >= eng->layers.size()) {
         g_last_error = "layer slot out of range";
+        return -1;
+    }
+    if (bank_experts != GROUP_EXPERTS && bank_experts != 2 * GROUP_EXPERTS) {
+        g_last_error = "bank_experts must be 128 or 256";
         return -1;
     }
     LayerSlot& s = eng->layers[size_t(slot)];
@@ -1058,8 +1075,14 @@ int q38_set_layer(void* h, int slot, const uint8_t* const* w01, const uint8_t* c
         s.w01[g] = w01[g];
         s.w2[g] = w2[g];
     }
+    s.tab = &tables(bank_experts);
     s.set = true;
     return 0;
+}
+
+// Register a layer slot of the group layout (bank_experts 128).
+int q38_set_layer(void* h, int slot, const uint8_t* const* w01, const uint8_t* const* w2) {
+    return q38_set_layer_banked(h, slot, w01, w2, GROUP_EXPERTS);
 }
 
 int q38_routed(void* h, int slot, const void* hidden, int hidden_dtype, int rows, const void* indices,

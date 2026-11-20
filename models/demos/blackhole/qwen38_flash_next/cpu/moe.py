@@ -62,6 +62,8 @@ def _lib() -> ctypes.CDLL:
         lib.q38_populate.restype = i
         lib.q38_set_layer.argtypes = [vp, i, ctypes.POINTER(vp), ctypes.POINTER(vp)]
         lib.q38_set_layer.restype = i
+        lib.q38_set_layer_banked.argtypes = [vp, i, ctypes.POINTER(vp), ctypes.POINTER(vp), i]
+        lib.q38_set_layer_banked.restype = i
         lib.q38_routed.argtypes = [vp, i, vp, i, i, vp, i, vp, i, vp]
         lib.q38_routed.restype = i
         lib.q38_set_prefetch.argtypes = [i]
@@ -131,7 +133,7 @@ def _spread_cpus(n: int) -> list[int]:
 
 
 class Qwen38CpuMoE:
-    """Routed experts of selected MoE layers on the CPU, reading the BF4 group shards in place.
+    """Routed experts of selected MoE layers on the CPU, reading the BF4 group (or U16 pair) shards in place.
 
     Args:
         cache_root: root of the BF4 cache (see ``cache_format.resolve_layer`` for the layouts understood).
@@ -145,6 +147,8 @@ class Qwen38CpuMoE:
         populate: prefault the group shards' page tables at construction (MADV_POPULATE_READ, 8 threads; reads the
             files into the page cache if needed: ~69 GB for all 49 layers), so decode never takes page faults.
         resolver: ``layer -> cache_format.LayerShards``, overriding the directory layout lookup.
+        layout: ``"groups"`` or ``"pairs"`` (U16): refuse a cache of the other layout (default: whatever the files and
+            the cache's ``identity.json`` say; both layouts compute the same bits).
         share_mappings: map each file once (default). False maps it once per layer that uses it (benchmarks that
             stand in a few real layers for many distinct ones).
     """
@@ -160,6 +164,7 @@ class Qwen38CpuMoE:
         populate: bool = True,
         resolver: Callable[[int], cache_format.LayerShards] | None = None,
         share_mappings: bool = True,
+        layout: str | None = None,
     ):
         self._lib = _lib()
         self.layers = tuple(int(layer) for layer in layers)
@@ -169,7 +174,7 @@ class Qwen38CpuMoE:
         self._slot = {layer: i for i, layer in enumerate(self.layers)}
         self._maps: dict[object, tuple[int, int]] = {}
         self._share_mappings = share_mappings
-        resolve = resolver or (lambda layer: cache_format.resolve_layer(cache_root, layer))
+        resolve = resolver or (lambda layer: cache_format.resolve_layer(cache_root, layer, layout=layout))
         try:
             regions = []
             for layer in self.layers:
@@ -217,18 +222,29 @@ class Qwen38CpuMoE:
         return base + ref.offset
 
     def _register(self, layer: int, shards: cache_format.LayerShards) -> list[tuple[int, int]]:
-        """Map and register a layer's group shards; returns their (address, size) regions."""
+        """Map and register a layer's groups (group or pair shards: ``shards.bank_experts``); returns the (address,
+        size) regions they occupy."""
 
         if len(shards.w0_w1) != 4 or len(shards.w2) != 4:
             raise cache_format.CacheFormatError(f"layer {layer}: need 4 W0/W1 and 4 W2 group shards")
         sizes = (self._lib.q38_group_bytes(0), self._lib.q38_group_bytes(1))
-        w01 = [self._pointer(ref, sizes[0], layer) for ref in shards.w0_w1]
-        w2 = [self._pointer(ref, sizes[1], layer) for ref in shards.w2]
-        if self._lib.q38_set_layer(
-            self._handle, self._slot[layer], (ctypes.c_void_p * 4)(*w01), (ctypes.c_void_p * 4)(*w2)
+        regions = []
+        for name, size, refs in (("w0_w1", sizes[0], shards.w0_w1), ("w2", sizes[1], shards.w2)):
+            if any(ref.size != size for ref in refs):
+                raise cache_format.CacheFormatError(f"layer {layer}: {name} group of other than {size} bytes")
+            for path, offset, length in shards.regions(name):
+                regions.append((self._pointer(cache_format.GroupShardRef(path, offset, length), length, layer), length))
+        w01 = [self._map(ref.path, layer)[0] + ref.offset for ref in shards.w0_w1]
+        w2 = [self._map(ref.path, layer)[0] + ref.offset for ref in shards.w2]
+        if self._lib.q38_set_layer_banked(
+            self._handle,
+            self._slot[layer],
+            (ctypes.c_void_p * 4)(*w01),
+            (ctypes.c_void_p * 4)(*w2),
+            int(shards.bank_experts),
         ):
             raise RuntimeError(f"q38_set_layer failed: {self._lib.q38_last_error().decode()}")
-        return [(p, sizes[0]) for p in w01] + [(p, sizes[1]) for p in w2]
+        return regions
 
     def _populate(self, regions: list[tuple[int, int]]) -> None:
         from concurrent.futures import ThreadPoolExecutor
@@ -246,11 +262,13 @@ class Qwen38CpuMoE:
         **kwargs,
     ) -> "Qwen38CpuMoE":
         """Engine over caller-owned memory (tests/benchmarks): ``layer_pointers[i] = (w01_ptrs[4], w2_ptrs[4])`` for
-        layer i. The caller keeps the memory alive."""
+        layer i (each group's bank-0 chunk; ``bank_experts=256`` for groups inside pair shards). The caller keeps the
+        memory alive."""
 
         self = cls.__new__(cls)
         self._lib = _lib()
         self.layers = tuple(range(len(layer_pointers)))
+        bank_experts = int(kwargs.pop("bank_experts", 128))
         self._create(threads, kwargs.pop("pin", False), kwargs.pop("spin_us", 1000.0))
         if kwargs:
             self.close()
@@ -260,8 +278,10 @@ class Qwen38CpuMoE:
         for layer, (w01p, w2p) in enumerate(layer_pointers):
             w01 = (ctypes.c_void_p * 4)(*w01p)
             w2 = (ctypes.c_void_p * 4)(*w2p)
-            if self._lib.q38_set_layer(self._handle, layer, w01, w2) != 0:
-                raise RuntimeError(self._lib.q38_last_error().decode())
+            if self._lib.q38_set_layer_banked(self._handle, layer, w01, w2, bank_experts) != 0:
+                error = self._lib.q38_last_error().decode()
+                self.close()
+                raise RuntimeError(error)
         return self
 
     # -- runtime ---------------------------------------------------------------------------------------------------

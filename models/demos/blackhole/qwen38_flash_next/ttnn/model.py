@@ -1892,23 +1892,40 @@ class Qwen38TTNNTextModel:
             raise ValueError("generic text-model snapshot was not allocated by this model owner")
 
     def capture_generic_snapshot(
-        self, state: Qwen38TTNNTextModelGenericState, snapshot: Qwen38TTNNTextModelGenericSnapshot, *, position: int
+        self,
+        state: Qwen38TTNNTextModelGenericState,
+        snapshot: Qwen38TTNNTextModelGenericSnapshot,
+        *,
+        position: int,
+        copies: Callable[[], Any] | None = None,
     ) -> None:
         """Copy every recurrent buffer into the snapshot: device ops only, nothing allocated, no host sync (enqueued
-        behind the step whose state they record).  ``position`` is the host's count of consumed positions."""
+        behind the step whose state they record).  ``position`` is the host's count of consumed positions.
 
-        self._validate_generic_state(state)
-        self._validate_generic_snapshot(snapshot)
+        ``copies`` (U18): enqueues the captured copies (:meth:`snapshot_copies` in a trace) in place of the eager ones;
+        the state and snapshot were validated when they were captured."""
+
         if isinstance(position, bool) or type(position) is not int or not 0 <= position <= self.allocated_context:
             raise ValueError(f"snapshot position must be an int in [0,{self.allocated_context}], got {position!r}")
+        if copies is None:
+            self._validate_generic_state(state)
+            self._validate_generic_snapshot(snapshot)
         try:
-            for label, source, target in snapshot.pairs:
-                _copy_inplace(source, target, label=f"{label} snapshot capture")
+            if copies is None:
+                self.snapshot_copies(snapshot)
+            else:
+                copies()
         except BaseException as error:
             self._mark_poisoned("capture_generic_snapshot", 0, error)
         snapshot.position = position
         snapshot.rope_shift = state.position.rope_shift
         snapshot.captured = True
+
+    def snapshot_copies(self, snapshot: Qwen38TTNNTextModelGenericSnapshot) -> None:
+        """The snapshot capture's device ops: every recurrent buffer into its snapshot buffer (trace safe)."""
+
+        for label, source, target in snapshot.pairs:
+            _copy_inplace(source, target, label=f"{label} snapshot capture")
 
     def restore_generic_snapshot(
         self, snapshot: Qwen38TTNNTextModelGenericSnapshot, state: Qwen38TTNNTextModelGenericState

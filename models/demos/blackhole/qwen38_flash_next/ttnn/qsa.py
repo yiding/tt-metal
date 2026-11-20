@@ -1840,6 +1840,80 @@ def verify_handoff_ring_select_rows(position: int) -> torch.Tensor:
     return select
 
 
+def verify_handoff_read_indices_rows(position: int) -> torch.Tensor:
+    """Host image (int32 ``[1,1,32]``) of the verify hand-off's cache read: the 32 positions of the KV block at
+    ``P & ~31``."""
+
+    if isinstance(position, bool) or type(position) is not int or position < 0:
+        raise ValueError(f"position must be a non-negative int, got {position!r}")
+    block_start = position - position % CACHE_WRITE_ROWS
+    return (torch.arange(CACHE_WRITE_ROWS, dtype=torch.int32) + block_start).reshape(1, 1, CACHE_WRITE_ROWS)
+
+
+@dataclass
+class Qwen38TTNNQSAHandoffInputs:
+    """U18: the verify hand-off's two position-dependent inputs as persistent device tensors, shared by every QSA
+    layer (they depend on ``P`` alone): the cache read indices and the raw-key ring select. The host writes them
+    (:meth:`write`) before a hand-off that reads them, so the hand-off can be captured once per ring residue."""
+
+    read_indices: Any
+    ring_select: Any
+    position: int | None = None
+
+    @classmethod
+    def allocate(cls, mesh_device) -> "Qwen38TTNNQSAHandoffInputs":
+        replicate = replicate_tensor_2d_mesh_mapper(mesh_device)
+        read_indices = ttnn.from_torch(
+            verify_handoff_read_indices_rows(0),
+            dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=mesh_device,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=replicate,
+        )
+        ring_select = ttnn.from_torch(
+            verify_handoff_ring_select_rows(0),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=mesh_device,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=replicate,
+        )
+        return cls(read_indices, ring_select, 0)
+
+    def write(self, mesh_device, position: int) -> None:
+        """Host writes of ``P``'s read indices and ring select (outside any trace)."""
+
+        replicate = replicate_tensor_2d_mesh_mapper(mesh_device)
+        ttnn.copy_host_to_device_tensor(
+            ttnn.from_torch(
+                verify_handoff_read_indices_rows(position),
+                dtype=ttnn.uint32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                mesh_mapper=replicate,
+            ),
+            self.read_indices,
+        )
+        ttnn.copy_host_to_device_tensor(
+            ttnn.from_torch(
+                verify_handoff_ring_select_rows(position),
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                mesh_mapper=replicate,
+            ),
+            self.ring_select,
+        )
+        self.position = position
+
+    def tensors(self) -> tuple[Any, Any]:
+        return self.read_indices, self.ring_select
+
+    def deallocate(self) -> None:
+        for tensor in (self.read_indices, self.ring_select):
+            if tensor is not None and tensor.is_allocated():
+                ttnn.deallocate(tensor)
+
+
 # --------------------------------------------------------------------------- MTP v2 verify (R = k + 1 rows at any P)
 # The verify body runs the R rows P .. P + R - 1 of one pass on the chunk path's 32-row operands at an
 # arbitrary P (rows R .. 31 of every tile are padding: zero hidden rows, geometry of row R - 1).  Two
@@ -6373,29 +6447,39 @@ class Qwen38TTNNQSA:
         _deallocate(combined)
 
     def handoff_verify_state(
-        self, state: Qwen38TTNNQSAGenericState, verify_state: Qwen38TTNNQSAVerifyState, *, position: int
+        self,
+        state: Qwen38TTNNQSAGenericState,
+        verify_state: Qwen38TTNNQSAVerifyState,
+        *,
+        position: int,
+        inputs: Qwen38TTNNQSAHandoffInputs | None = None,
     ) -> None:
         """Eager mode switch (verify -> 1-row generic) at host-known ``P``, after the last pass's commit: the
         staging tile takes the cache block at ``P & ~31`` (rows below ``P % 32`` are the committed rows; the rest
         are rewritten or never gathered), the raw-key ring the open block's raw keys out of the raw history
         (:func:`verify_handoff_ring_select_rows`).  The caches need nothing: the verify path wrote them by position.
         The cache read is the verify body's embedding lookup; every op here is shape-fixed, so one warm covers
-        every P."""
+        every P.
+
+        ``inputs`` (U18): ``P``'s read indices and ring select already on device (the caller wrote them; no upload
+        here, nothing released): the same ops on the same values, so the form can be captured per ring residue."""
 
         self._validate_generic_state(state)
         self._validate_verify_state(verify_state)
         if isinstance(position, bool) or type(position) is not int or position < 0:
             raise ValueError(f"QSA verify hand-off needs a non-negative int position, got {position!r}")
         replicate = replicate_tensor_2d_mesh_mapper(self.mesh_device)
-        block_start = position - position % CACHE_WRITE_ROWS
-        read_indices = ttnn.from_torch(
-            (torch.arange(CACHE_WRITE_ROWS, dtype=torch.int32) + block_start).reshape(1, 1, CACHE_WRITE_ROWS),
-            dtype=ttnn.uint32,
-            layout=ttnn.ROW_MAJOR_LAYOUT,
-            device=self.mesh_device,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            mesh_mapper=replicate,
-        )
+        if inputs is not None:
+            read_indices = inputs.read_indices
+        else:
+            read_indices = ttnn.from_torch(
+                verify_handoff_read_indices_rows(position),
+                dtype=ttnn.uint32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                device=self.mesh_device,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                mesh_mapper=replicate,
+            )
         looked_up = ttnn.embedding(
             read_indices,
             state.packed_kv_cache,
@@ -6411,15 +6495,19 @@ class Qwen38TTNNQSA:
         staged = ttnn.copy(resident, state.kv_staging)
         if staged is not None and _tensor_key(staged) != _tensor_key(state.kv_staging):
             raise RuntimeError("QSA KV staging verify hand-off was not in place")
-        _deallocate(resident, read_indices)
-        ring_select = ttnn.from_torch(
-            verify_handoff_ring_select_rows(position),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=self.mesh_device,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            mesh_mapper=replicate,
-        )
+        _deallocate(resident)
+        if inputs is not None:
+            ring_select = inputs.ring_select
+        else:
+            _deallocate(read_indices)
+            ring_select = ttnn.from_torch(
+                verify_handoff_ring_select_rows(position),
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                device=self.mesh_device,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                mesh_mapper=replicate,
+            )
         ring = ttnn.matmul(
             ring_select,
             verify_state.raw_history,
@@ -6429,7 +6517,8 @@ class Qwen38TTNNQSA:
         )
         if ring is not None and _tensor_key(ring) != _tensor_key(state.raw_key_ring):
             raise RuntimeError("QSA raw-key ring verify hand-off was not in place")
-        _deallocate(ring_select)
+        if inputs is None:
+            _deallocate(ring_select)
 
     def _raw_window_verify(self, verify_state: Qwen38TTNNQSAVerifyState, raw_rows):
         """``[raw history tile | raw rows tile]``: two whole tiles on dim 2 (the GDN FIR window layout)."""

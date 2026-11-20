@@ -54,6 +54,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn import fused as fused_module
 from models.demos.blackhole.qwen38_flash_next.ttnn import gdn as gdn_module
 from models.demos.blackhole.qwen38_flash_next.ttnn import hybrid as hybrid_module
 from models.demos.blackhole.qwen38_flash_next.ttnn import mtp_v2
+from models.demos.blackhole.qwen38_flash_next.ttnn import qsa as qsa_module
 from models.demos.blackhole.qwen38_flash_next.ttnn import segments as segments_module
 from models.demos.blackhole.qwen38_flash_next.ttnn.bf4 import (
     BF4_TILE_BYTES,
@@ -151,6 +152,25 @@ MTP_DRAFTS = (3, 4, 5)
 MTP_GDN_ANCHORS = ("off", "layer0")
 MTP_GDN_ANCHOR_LAYERS = {"off": (), "layer0": (0,)}
 MTP_BOOTSTRAP_DRAFT_TOKEN = 0
+# U18: the traced hybrid chain captures the MTP mode switches (seed / store per ring residue) and the prompt-end
+# snapshot's copies; "0" keeps them eager.
+MTP_SWITCH_TRACES_ENV = "QWEN38_MTP_SWITCH_TRACES"
+SNAPSHOT_TRACE_ENV = "QWEN38_SNAPSHOT_TRACE"
+
+
+def _flag_from_env(name: str) -> bool:
+    value = os.environ.get(name, "1").strip().lower()
+    if value not in ("0", "1", "on", "off", "true", "false"):
+        raise ValueError(f"{name} must be 0 or 1, got {value!r}")
+    return value in ("1", "on", "true")
+
+
+def mtp_switch_traces_from_env() -> bool:
+    return _flag_from_env(MTP_SWITCH_TRACES_ENV)
+
+
+def snapshot_trace_from_env() -> bool:
+    return _flag_from_env(SNAPSHOT_TRACE_ENV)
 MTP_EXPECTED_CACHE_LOADS = resident_decode.EXPECTED_CACHE_LOADS + 1
 # Verify forms a chain captures per (mtp_sampled, mtp_device_accept). The server's pre-mesh refusal and the open's
 # gate both read this table.
@@ -1915,6 +1935,8 @@ class Qwen38ChainMTP:
     # U6: the hybrid (eager) chain's pass loop runs the bodies eagerly (mtp_v2.Qwen38TTNNMTPEagerBodies): the forms'
     # traces are its pseudo ids and the outputs above its stand-ins.
     eager_bodies: Any = None
+    # U18: the mode switches' device ops captured per ring residue (the traced hybrid chain; None: the eager switches)
+    switch_traces: mtp_v2.Qwen38TTNNModeSwitchTraces | None = None
 
     @property
     def alignment(self) -> mtp_v2.Qwen38TTNNVerifyAlignment:
@@ -1928,7 +1950,7 @@ class Qwen38ChainMTP:
         if self.eager_bodies is not None:
             return []
         ids: list[int] = []
-        for traces in (self.traces, self.split_traces, self.sampled_traces):
+        for traces in (self.traces, self.split_traces, self.sampled_traces, self.switch_traces):
             for handle in () if traces is None else traces.ids():
                 for trace_id in getattr(handle, "trace_ids", (handle,)):  # a segmented form: its segments' traces
                     if trace_id not in ids:
@@ -1939,7 +1961,7 @@ class Qwen38ChainMTP:
         """U6: the traced hybrid chain's MTP bodies (``segments.Qwen38SegmentedReplay``), each once; [] otherwise."""
 
         handles: list[Any] = []
-        for traces in (self.traces, self.split_traces, self.sampled_traces):
+        for traces in (self.traces, self.split_traces, self.sampled_traces, self.switch_traces):
             if traces is None:
                 continue
             for handle in traces.ids():
@@ -2056,6 +2078,8 @@ class Qwen38TracedChain:
     mtp: Qwen38ChainMTP | None = None
     # The prompt-end snapshot buffers, allocated before the warm pass.
     snapshot: Any = None
+    # U18: the snapshot capture's copies as one trace (the segmented chain; None: the eager copies)
+    snapshot_copies_trace: Any = None
     # The hybrid (TP1 / TP2) chain runs the same HEAD / TAIL bodies eagerly instead of replaying traces: offloaded MoE
     # layers read the routing back mid-body and add the CPU's routed sum (ttnn/hybrid.py); the chunked prefill runs
     # the eager chunk bodies. ``expert_residency`` is the residency map's summary.
@@ -2076,6 +2100,7 @@ class Qwen38TracedChain:
     segment_replayer: Any = None
     segment_capture_ms: float = 0.0
     decode_trace_dram_bytes_per_bank: int | None = None
+    snapshot_trace_dram_bytes_per_bank: int | None = None
     chunk_trace_dram_bytes_per_bank: int | None = None
     _segment_cursor: int | None = field(default=None, repr=False)
     _eager_head: Any = field(default=None, repr=False)
@@ -2262,7 +2287,13 @@ class Qwen38TracedChain:
         """The generic state's recurrent buffers into the resident snapshot: device copies queued behind the TAIL
         whose state they record (nothing allocated, no synchronize: callable under the loop guard)."""
 
-        self.built_target.model.capture_generic_snapshot(self.state, self.snapshot, position=position)
+        handle = self.snapshot_copies_trace
+        self.built_target.model.capture_generic_snapshot(
+            self.state,
+            self.snapshot,
+            position=position,
+            copies=None if handle is None else (lambda: self._enqueue(handle)),
+        )
 
     def restore_prompt_snapshot(self) -> None:
         """The snapshot back into the generic state, then the device position checked against it."""
@@ -2437,7 +2468,10 @@ class Qwen38TracedChain:
                 "the device acceptance needs its captured form (the chain was opened without mtp_device_accept)"
             )
         position = self.state.position.read()
-        mtp_v2.enter_verify_mode(model, self.state, mtp.verify, position=position, ple_context=ple_context)
+        switches = mtp.switch_traces
+        # U18: the captured seed of P's ring residue (enqueued; the bootstrap pass follows on the same queue)
+        seed = {} if switches is None else {"seed": lambda residue: self._enqueue(switches.seed[residue])}
+        mtp_v2.enter_verify_mode(model, self.state, mtp.verify, position=position, ple_context=ple_context, **seed)
         if before_verify_sampled is not None:
             # The device-decided form: no head output, no host decision; the hook writes each pass's uniforms.
             traces, verify_output = mtp.sampled_traces, mtp.sampled_verify_output
@@ -2495,6 +2529,16 @@ class Qwen38TracedChain:
         mtp.step_written = False
         if mtp.eager_bodies is not None:
             mtp.eager_bodies.release()  # a pass loop left mid-pass keeps no stand-in tensor
+        switches = mtp.switch_traces
+        # U18: the captured store of P's ring residue after P's hand-off inputs (the leave synchronizes after it)
+        store = (
+            {}
+            if switches is None
+            else {
+                "store": lambda residue: self._enqueue(switches.store[residue]),
+                "handoff_inputs": switches.handoff_inputs,
+            }
+        )
         return mtp_v2.leave_verify_mode(
             self.built_target.model,
             self.state,
@@ -2502,6 +2546,7 @@ class Qwen38TracedChain:
             position=position,
             committed_rows=committed_rows,
             commit=(lambda: self._replay(mtp.traces.commit)) if mtp.eager_bodies is None else mtp.eager_bodies.commit,
+            **store,
         )
 
     # -- open / close ------------------------------------------------------------------------
@@ -3298,6 +3343,20 @@ class Qwen38TracedChain:
                 marker("before-chat-segmented-mtp-captures")
                 capture_segmented_mtp(chain_mtp, recorder)
                 marker(f"after-chat-segmented-mtp-captures-dram-per-bank-{chain_mtp.trace_dram_bytes_per_bank}")
+            if snapshot_trace_from_env():
+                # U18: the prompt-end snapshot's copies (compiled by the snapshot warm round trip) as one trace
+                synchronize()
+                before_snapshot = dram_allocated_per_bank()
+                with recorder.capture("snapshot copies") as snapshot_trace:  # copies into persistent buffers only
+                    with resident_decode.forbid_trace_body_host_io_and_sync(phase="chat snapshot copies"):
+                        model.snapshot_copies(snapshot)
+                if snapshot_trace.cuts:
+                    raise Qwen38ChatChainError(f"snapshot copies capture cut {len(snapshot_trace.cuts)} times")
+                chain.snapshot_copies_trace = segments_module.Qwen38SegmentedReplay(
+                    snapshot_trace, chain.segment_replayer
+                )
+                synchronize()
+                chain.snapshot_trace_dram_bytes_per_bank = dram_allocated_per_bank() - before_snapshot
             layout = chain.segment_captures[0].trace
             marker(
                 f"after-chat-segmented-captures-segments-{layout.segments}-cuts-{layout.host_routed_cuts}-"
@@ -3332,6 +3391,7 @@ class Qwen38TracedChain:
                         for name, handle in (("32", chain.chunk_trace_id), ("128", chain.long_chunk_trace_id))
                     },
                     "chunk_trace_dram_bytes_per_bank": chain.chunk_trace_dram_bytes_per_bank,
+                    "snapshot_trace_dram_bytes_per_bank": chain.snapshot_trace_dram_bytes_per_bank,
                 }
                 if chain_mtp is not None:
                     chain.expert_residency["decode_segments"]["mtp"] = {
@@ -3492,6 +3552,27 @@ class Qwen38TracedChain:
                 target.sampled_verify_output = sampled_verify_output
                 acknowledge_corruptible(sampled_verify_output.readback)
                 sizes["mtp_sampled_traces"] = dram() - after_split
+            if mtp_switch_traces_from_env():
+                # U18: the mode switches, per ring residue (their programs were compiled by the warm's switches at
+                # every residue); the hand-off inputs are host-written before every store replay.
+                before_switches = dram()
+                switch_inputs = qsa_module.Qwen38TTNNQSAHandoffInputs.allocate(mesh)
+                for tensor in switch_inputs.tensors():
+                    acknowledge_corruptible(tensor)
+                started_ns = clock_ns()
+                switches = mtp_v2.capture_mode_switches(
+                    model, state, verify, guard=guard, cq_id=0, recorder=recorder, handoff_inputs=switch_inputs
+                )
+                target.capture_ms["mode_switches"] = (clock_ns() - started_ns) / 1e6
+                for trace in switches.ids():
+                    if trace.cuts:
+                        raise Qwen38ChatChainError(f"mode switch capture {trace.label} cut {len(trace.cuts)} times")
+                target.switch_traces = mtp_v2.Qwen38TTNNModeSwitchTraces(
+                    seed=tuple(segments_module.Qwen38SegmentedReplay(trace, replayer) for trace in switches.seed),
+                    store=tuple(segments_module.Qwen38SegmentedReplay(trace, replayer) for trace in switches.store),
+                    handoff_inputs=switch_inputs,
+                )
+                sizes["mtp_switch_traces"] = dram() - before_switches
             sizes["mtp_traces"] = dram() - baseline
             target.trace_dram_bytes_per_bank = sizes
             target.dram_bytes_per_bank["traces"] = sizes["mtp_traces"]
@@ -3861,7 +3942,12 @@ class Qwen38TracedChain:
             + self.tail_trace_ids
             + [
                 traced
-                for trace_id in (self.chunk_trace_id, self.long_chunk_trace_id, self.slab_trace_id)
+                for trace_id in (
+                    self.chunk_trace_id,
+                    self.long_chunk_trace_id,
+                    self.slab_trace_id,
+                    self.snapshot_copies_trace,
+                )
                 if trace_id is not None
                 # a segmented chunk (TP1 / TP2) is a replay handle over its segments' traces
                 for traced in getattr(trace_id, "trace_ids", (trace_id,))
@@ -3920,7 +4006,7 @@ class Qwen38TracedChain:
             self.misses_forbidden = False
         for capture in self.segment_captures:
             capture.trace.release(mesh)  # the segments' traces, then the readbacks they write
-        for name in ("chunk_trace_id", "long_chunk_trace_id"):
+        for name in ("chunk_trace_id", "long_chunk_trace_id", "snapshot_copies_trace"):
             handle = getattr(self, name)
             if isinstance(handle, segments_module.Qwen38SegmentedReplay):
                 handle.trace.release(mesh)
@@ -3931,6 +4017,13 @@ class Qwen38TracedChain:
                 handle.trace.release(mesh)  # U6: the segmented MTP bodies' traces, then their cuts' readbacks
             if handles:
                 self.mtp.traces = self.mtp.split_traces = self.mtp.sampled_traces = None
+            switches = self.mtp.switch_traces
+            if switches is not None:
+                self.mtp.switch_traces = None
+                if not handles:  # plain trace ids (released with the chain's other ids below)
+                    for trace_id in switches.ids():
+                        ttnn.release_trace(mesh, trace_id)
+                switches.handoff_inputs.deallocate()
         for trace_id in self.trace_ids():
             ttnn.release_trace(mesh, trace_id)
         self.head_trace_ids.clear()

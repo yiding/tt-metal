@@ -3510,10 +3510,15 @@ def enter_verify_mode(
     *,
     position: int,
     ple_context: tuple[int, int] | None,
+    seed: Callable[[int], Any] | None = None,
 ) -> None:
     """The served chain's eager switch 1-row -> verify at host-known ``P`` (after traced replays): the GDN ring
     phase and the PLE n-gram context onto the host bookkeeping the seed reads, then :func:`seed_verify_state_inplace`.
-    The next pass runs with ``catch_up=False``."""
+    The next pass runs with ``catch_up=False``.
+
+    ``seed`` (U18, :class:`Qwen38TTNNModeSwitchTraces`): enqueues the captured seed of ring residue ``P % 4`` in
+    place of the eager per-layer ops (the same programs on the same buffers); the host bookkeeping and the accept
+    scalar are written here as the eager seed writes them. The caller vouches for ``P`` (no device read)."""
 
     _validate_verify_state(model, verify)
     for layer, layer_state in zip(model.layers, state.layers):
@@ -3521,7 +3526,17 @@ def enter_verify_mode(
             layer_state.attention.conv_phase = position % gdn_module.CONV_KERNEL_SIZE
     ple_state = state.layers[PLE_CHECKPOINT_LAYER].ple
     ple_state.token_context = None if ple_context is None else torch.tensor([list(ple_context)], dtype=torch.long)
-    seed_verify_state_inplace(model, state, verify, position=position)
+    if seed is None:
+        seed_verify_state_inplace(model, state, verify, position=position)
+    else:
+        if isinstance(position, bool) or type(position) is not int or position < 0:
+            raise ValueError(f"verify seed needs a non-negative int position, got {position!r}")
+        for _layer, generic_state, layer_verify in _switch_layers(model, state, verify):
+            if layer_verify.ple is not None:  # load_from_state's host half
+                context = generic_state.ple.token_context
+                layer_verify.ple.token_context = None if context is None else tuple(int(v) for v in context[0])
+        seed(position % SWITCH_RESIDUES)
+        write_verify_accepted(model, verify, verify.rows - 1)
     expected = None if ple_context is None else tuple(int(value) for value in ple_context)
     actual = verify.layers[PLE_CHECKPOINT_LAYER].ple.token_context
     if actual != expected:
@@ -3536,12 +3551,18 @@ def leave_verify_mode(
     position: int,
     committed_rows: int,
     commit: Callable[[], Any],
+    store: Callable[[int], Any] | None = None,
+    handoff_inputs: qsa_module.Qwen38TTNNQSAHandoffInputs | None = None,
 ) -> tuple[int, int] | None:
     """The served chain's eager switch verify -> 1-row after the last pass.
 
     Commits ``committed_rows`` of that pass's rows (fewer than accepted roll the state back to them), sets
     ``P <- position`` and rebuilds every layer's 1-row buffers from the verify buffers. Returns the committed stream's
     n-gram context; synchronizes the device.
+
+    ``store`` (U18, :class:`Qwen38TTNNModeSwitchTraces`): enqueues the captured store of ring residue ``P % 4`` in
+    place of the eager per-layer ops, after the host writes ``P``'s QSA hand-off inputs into ``handoff_inputs``;
+    the host bookkeeping (GDN ring phases, PLE contexts) is set here as the eager store sets it.
     """
 
     _validate_verify_state(model, verify)
@@ -3557,11 +3578,19 @@ def leave_verify_mode(
     state.position.reset(position)
     ple_state = verify.layers[PLE_CHECKPOINT_LAYER].ple
     ple_state.token_context = contexts[committed_rows]
-    for layer, layer_state, layer_verify in zip(model.layers, state.layers, verify.layers):
-        _store_layer(layer, layer_state, layer_verify, position=position)
-    if verify.alignment is not None:
-        alignment = verify.alignment
-        _store_layer(alignment.layer, alignment.generic_state, alignment.verify_state, position=position)
+    if store is None:
+        for layer, layer_state, layer_verify in _switch_layers(model, state, verify):
+            _store_layer(layer, layer_state, layer_verify, position=position)
+    else:
+        if handoff_inputs is None:
+            raise ValueError("a captured store reads the QSA hand-off inputs: pass handoff_inputs")
+        handoff_inputs.write(model.mesh_device, position)
+        store(position % SWITCH_RESIDUES)
+        for layer, layer_state, layer_verify in _switch_layers(model, state, verify):
+            if isinstance(layer.attention, Qwen38TTNNGDN):
+                layer_state.attention.conv_phase = position % gdn_module.CONV_KERNEL_SIZE
+            if layer_verify.ple is not None:
+                layer_state.ple.token_context = None  # the eager store's net host effect (store_to_state, then None)
     ttnn.synchronize_device(model.mesh_device)
     actual = state.position.read()
     if actual != position:
@@ -3569,16 +3598,137 @@ def leave_verify_mode(
     return ple_state.token_context
 
 
-def _store_layer(layer, generic_state, layer_verify: Qwen38TTNNVerifyLayerState, *, position: int) -> None:
+def _switch_layers(model: Qwen38TTNNTextModel, state, verify: Qwen38TTNNVerifyState):
+    """(layer, generic layer state, verify layer state) of every layer a mode switch touches: the backbone's 48,
+    then the alignment (MTP) layer when the verify state carries one."""
+
+    layers = list(zip(model.layers, state.layers, verify.layers))
+    if verify.alignment is not None:
+        alignment = verify.alignment
+        layers.append((alignment.layer, alignment.generic_state, alignment.verify_state))
+    return layers
+
+
+def _store_layer(
+    layer,
+    generic_state,
+    layer_verify: Qwen38TTNNVerifyLayerState,
+    *,
+    position: int,
+    handoff_inputs: qsa_module.Qwen38TTNNQSAHandoffInputs | None = None,
+) -> None:
     if isinstance(layer.attention, Qwen38TTNNGDN):
         # The next token lands in slot P % 4; the history rows are the three before it, oldest first.
         generic_state.attention.conv_phase = position % gdn_module.CONV_KERNEL_SIZE
         layer.attention.sync_state_from_rows_history(layer_verify.attention, generic_state.attention)
     else:
-        layer.attention.handoff_verify_state(generic_state.attention, layer_verify.attention, position=position)
+        layer.attention.handoff_verify_state(
+            generic_state.attention, layer_verify.attention, position=position, inputs=handoff_inputs
+        )
     if layer_verify.ple is not None:
         layer_verify.ple.store_to_state(generic_state.ple)
         generic_state.ple.token_context = None  # the generic body's caller owns the n-gram context
+
+
+# --------------------------------------------------------------------------- U18: the mode switches captured
+
+# Every position-dependent choice of the eager switches is P mod 4: the GDN ring phase (CONV_KERNEL_SIZE) and the QSA
+# raw-key ring slot (COMPRESS_RATIO); the hand-off's P-dependent inputs are host-written device tensors.
+SWITCH_RESIDUES = gdn_module.CONV_KERNEL_SIZE
+if qsa_module.COMPRESS_RATIO != SWITCH_RESIDUES:
+    raise RuntimeError("the captured mode switches assume the GDN ring and the QSA raw-key ring share their period")
+
+
+@dataclass
+class Qwen38TTNNModeSwitchTraces:
+    """U18: the eager mode switches' device ops captured once per ring residue ``P % 4``: ``seed[r]`` is
+    :func:`seed_verify_state_inplace`'s per-layer copies (1-row -> verify), ``store[r]`` the per-layer stores of
+    :func:`leave_verify_mode` (verify -> 1-row) reading ``handoff_inputs``. Each replays the very programs of the eager
+    switch on the same buffers (bitwise the eager switch); the host bookkeeping stays with the callers.
+
+    The handles are trace ids, or ``segments.Qwen38SegmentedReplay`` handles on the traced hybrid chain (one segment
+    each: no MoE)."""
+
+    seed: tuple[Any, ...]
+    store: tuple[Any, ...]
+    handoff_inputs: qsa_module.Qwen38TTNNQSAHandoffInputs
+
+    def __post_init__(self) -> None:
+        if len(self.seed) != SWITCH_RESIDUES or len(self.store) != SWITCH_RESIDUES:
+            raise ValueError(f"mode switch traces need {SWITCH_RESIDUES} seeds and stores")
+
+    def ids(self) -> tuple[Any, ...]:
+        return (*self.seed, *self.store)
+
+
+def capture_mode_switches(
+    model: Qwen38TTNNTextModel,
+    state: Qwen38TTNNTextModelGenericState,
+    verify: Qwen38TTNNVerifyState,
+    *,
+    guard: Callable[[str], AbstractContextManager[Any]],
+    cq_id: int = 0,
+    recorder: Any = None,
+    handoff_inputs: qsa_module.Qwen38TTNNQSAHandoffInputs | None = None,
+) -> Qwen38TTNNModeSwitchTraces:
+    """Capture the seed and the store at every ring residue (records without executing; every program was compiled by
+    the warm's switches at every residue). ``handoff_inputs`` (allocated here when None) must exist before the
+    captures; the host rewrites them before every store replay. The GDN ring phases and the PLE host contexts the
+    bodies set are restored afterwards."""
+
+    _validate_verify_state(model, verify)
+    if handoff_inputs is None:
+        handoff_inputs = qsa_module.Qwen38TTNNQSAHandoffInputs.allocate(model.mesh_device)
+    layers = _switch_layers(model, state, verify)
+    gdn_states = [generic.attention for layer, generic, _ in layers if isinstance(layer.attention, Qwen38TTNNGDN)]
+    phases = [gdn_state.conv_phase for gdn_state in gdn_states]
+    contexts = [
+        (generic.ple, generic.ple.token_context, layer_verify.ple, layer_verify.ple.token_context)
+        for _, generic, layer_verify in layers
+        if layer_verify.ple is not None
+    ]
+
+    def seed_body(residue: int) -> None:
+        with guard(f"mode switch seed capture r={residue}"):
+            for layer, generic, layer_verify in layers:
+                _seed_layer(layer, generic, layer_verify, position=residue)
+
+    def store_body(residue: int) -> None:
+        with guard(f"mode switch store capture r={residue}"):
+            for layer, generic, layer_verify in layers:
+                _store_layer(layer, generic, layer_verify, position=residue, handoff_inputs=handoff_inputs)
+
+    seeds: list[Any] = []
+    stores: list[Any] = []
+    try:
+        with corruptible_allocation_scope(model.mesh_device):
+            for residue in range(SWITCH_RESIDUES):
+                # The bodies read P only mod 4 (ring phases and slots); position ``residue`` stands for its class.
+                for gdn_state in gdn_states:
+                    gdn_state.conv_phase = residue
+                handle, _ = _capture_trace(
+                    model.mesh_device,
+                    cq_id,
+                    lambda residue=residue: seed_body(residue),
+                    recorder=recorder,
+                    label=f"mtp seed r{residue}",
+                )
+                seeds.append(handle)
+                handle, _ = _capture_trace(
+                    model.mesh_device,
+                    cq_id,
+                    lambda residue=residue: store_body(residue),
+                    recorder=recorder,
+                    label=f"mtp store r{residue}",
+                )
+                stores.append(handle)
+    finally:
+        for gdn_state, phase in zip(gdn_states, phases):
+            gdn_state.conv_phase = phase
+        for generic_ple, generic_context, verify_ple, verify_context in contexts:
+            generic_ple.token_context = generic_context
+            verify_ple.token_context = verify_context
+    return Qwen38TTNNModeSwitchTraces(seed=tuple(seeds), store=tuple(stores), handoff_inputs=handoff_inputs)
 
 
 __all__ = [
@@ -3589,6 +3739,7 @@ __all__ = [
     "capture_commit",
     "capture_draft",
     "capture_draft_history",
+    "capture_mode_switches",
     "capture_verify",
     "capture_verify_head",
     "capture_verify_sampled",
@@ -3619,6 +3770,7 @@ __all__ = [
     "Qwen38TTNNEarlyRowsReader",
     "parse_accept_statistics",
     "Qwen38TTNNAcceptStatistics",
+    "Qwen38TTNNModeSwitchTraces",
     "Qwen38TTNNMTPChain",
     "Qwen38TTNNMTPChunkExtension",
     "Qwen38TTNNMTPEagerBodies",
@@ -3648,6 +3800,7 @@ __all__ = [
     "seed_verify_state_inplace",
     "select_residual_row",
     "SUPPORTED_DRAFTS",
+    "SWITCH_RESIDUES",
     "verify_pass_fits",
     "write_verify_accepted",
     "write_verify_decision",

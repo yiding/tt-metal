@@ -350,6 +350,35 @@ class RoutedByRows:
         }
 
 
+class PhaseTimer:
+    """Wall time of named host calls (wrapped in place): the MTP request's fixed pieces (prompt tail step, snapshot,
+    the mode switches, the bootstrap pass, the settle). Nested wraps each count their own time."""
+
+    def __init__(self) -> None:
+        self.ns: dict[str, int] = defaultdict(int)
+        self.calls: dict[str, int] = defaultdict(int)
+
+    def wrap(self, owner: Any, attribute: str, label: str) -> None:
+        original = getattr(owner, attribute)
+
+        def timed(*args, **kwargs):
+            started = time.perf_counter_ns()
+            try:
+                return original(*args, **kwargs)
+            finally:
+                self.ns[label] += time.perf_counter_ns() - started
+                self.calls[label] += 1
+
+        setattr(owner, attribute, timed)
+
+    def reset(self) -> None:
+        self.ns.clear()
+        self.calls.clear()
+
+    def summary(self) -> dict[str, Any]:
+        return {label: {"ms": round(ns / 1e6, 3), "calls": self.calls[label]} for label, ns in sorted(self.ns.items())}
+
+
 class CpuSampler:
     """/proc/stat CPU busy share and this process's threads' CPU time between ``start`` and ``stop``."""
 
@@ -487,6 +516,21 @@ def run_device(args: argparse.Namespace) -> None:
                 return record_pass(pass_record)
 
             chain.mtp.record = record
+        phase_timer = PhaseTimer()
+        if chain.mtp is not None:
+            from models.demos.blackhole.qwen38_flash_next.ttnn import mtp_v2
+
+            for owner, attribute, label in (
+                (session, "_prefill", "prompt_tail_prefill"),
+                (session, "_forced_step", "forced_step"),
+                (chain, "capture_prompt_snapshot", "snapshot_capture"),
+                (chain, "mtp_enter", "mtp_enter"),
+                (mtp_v2, "enter_verify_mode", "enter_verify_mode"),
+                (mtp_v2.Qwen38TTNNMTPChain, "bootstrap", "bootstrap"),
+                (session, "_mtp_settle", "settle"),
+                (mtp_v2, "leave_verify_mode", "leave_verify_mode"),
+            ):
+                phase_timer.wrap(owner, attribute, label)
         if profiled:
             collector = DeviceProfileCollector(mesh, out, args.read_every)
             collector.hook_replayer(replayer)
@@ -502,6 +546,7 @@ def run_device(args: argparse.Namespace) -> None:
             cut_recorder.reset()
             pass_segments.clear()
             pass_marks.clear()
+            phase_timer.reset()
 
         def host_summary(units: int) -> dict[str, Any]:
             return {
@@ -550,6 +595,8 @@ def run_device(args: argparse.Namespace) -> None:
                     "cpu": cpu,
                     **host_summary(tokens),
                 }
+                if phase_timer.ns:
+                    entry["request_phases"] = phase_timer.summary()
                 if pass_segments:
                     passes = (completion.mtp or {}).get("passes") or 1
                     entry["pass_segments_ms_per_pass"] = {

@@ -476,12 +476,14 @@ def run_device(args: argparse.Namespace) -> None:
         expert_bytes = hybrid_module.EXPERT_GROUP_BYTES * hybrid_module.EXPERT_GROUPS // 512 * TP_SIZE
         report["expert_bytes_host"] = expert_bytes
         pass_segments: dict[str, int] = {}
+        pass_marks: list[tuple[int, int]] = []  # (perf_counter_ns at each pass record, the pass's timed segments)
         if chain.mtp is not None:
             record_pass = chain.mtp.record
 
             def record(pass_record):
                 for name, value in pass_record.segments_ns.items():
                     pass_segments[name] = pass_segments.get(name, 0) + value
+                pass_marks.append((time.perf_counter_ns(), sum(pass_record.segments_ns.values())))
                 return record_pass(pass_record)
 
             chain.mtp.record = record
@@ -499,6 +501,7 @@ def run_device(args: argparse.Namespace) -> None:
             replayer.counters.reset()
             cut_recorder.reset()
             pass_segments.clear()
+            pass_marks.clear()
 
         def host_summary(units: int) -> dict[str, Any]:
             return {
@@ -532,7 +535,8 @@ def run_device(args: argparse.Namespace) -> None:
                 completion = session.complete(
                     prompt + first.token_ids, args.steps if not profiled else args.profile_steps, stop_ids=()
                 )
-                wall_ms = (time.perf_counter_ns() - wall_started) / 1e6
+                wall_ended = time.perf_counter_ns()
+                wall_ms = (wall_ended - wall_started) / 1e6
                 cpu = sampler.stop()
                 tokens = len(completion.token_ids)
                 entry: dict[str, Any] = {
@@ -551,10 +555,61 @@ def run_device(args: argparse.Namespace) -> None:
                     entry["pass_segments_ms_per_pass"] = {
                         name: round(value / 1e6 / passes, 3) for name, value in sorted(pass_segments.items())
                     }
+                if len(pass_marks) >= 2:
+                    # the wall split by pass records: the request's start (prompt tail, mode switch, the bootstrap
+                    # pass), each later pass's interval and its part outside the pass's timed segments, the settle
+                    intervals = [b[0] - a[0] for a, b in zip(pass_marks, pass_marks[1:])]
+                    untimed = [interval - mark[1] for interval, mark in zip(intervals, pass_marks[1:])]
+
+                    def median_ms(values):
+                        return round(sorted(values)[len(values) // 2] / 1e6, 3)
+
+                    entry["pass_timeline_ms"] = {
+                        "start_to_first_record": round((pass_marks[0][0] - wall_started) / 1e6, 3),
+                        "first_pass_segments": round(pass_marks[0][1] / 1e6, 3),
+                        "later_passes": len(intervals),
+                        "interval_mean": round(sum(intervals) / len(intervals) / 1e6, 3),
+                        "interval_median": median_ms(intervals),
+                        "untimed_mean": round(sum(untimed) / len(untimed) / 1e6, 3),
+                        "untimed_median": median_ms(untimed),
+                        "last_record_to_end": round((wall_ended - pass_marks[-1][0]) / 1e6, 3),
+                    }
                 runs.append(entry)
                 _log("decode", **{k: entry[k] for k in ("prompt", "rep", "tokens", "wall_ms_per_token", "mtp", "cpu")})
             report["decode"] = runs
             save()
+            if args.cprofile_decode and not profiled:
+                # one more decode of the first prompt under cProfile: where the host time of the loop goes (cProfile
+                # inflates Python-heavy parts; use it to rank, not to time)
+                import cProfile
+                import io
+                import pstats
+
+                prompt = [int(token) for token in acceptance_record(args.prompts[0])["prompt_token_ids"]]
+                session.reset()
+                first = session.complete(prompt, 1, stop_ids=(), prefill_mode="chunked")
+                profiler = cProfile.Profile()
+                wall_started = time.perf_counter_ns()
+                profiler.enable()
+                completion = session.complete(prompt + first.token_ids, args.steps, stop_ids=())
+                profiler.disable()
+                wall_ms = (time.perf_counter_ns() - wall_started) / 1e6
+                listing = {}
+                for key in ("tottime", "cumulative"):
+                    buffer = io.StringIO()
+                    pstats.Stats(profiler, stream=buffer).sort_stats(key).print_stats(args.cprofile_top)
+                    listing[key] = buffer.getvalue()
+                report["decode_cprofile"] = {
+                    "prompt": args.prompts[0],
+                    "tokens": len(completion.token_ids),
+                    "mtp": completion.mtp,
+                    "wall_ms": round(wall_ms, 2),
+                    **listing,
+                }
+                (out / "decode_cprofile.txt").write_text(listing["tottime"] + "\n\n" + listing["cumulative"])
+                profiler.dump_stats(str(out / "decode_cprofile.pstats"))
+                _log("decode_cprofile", wall_ms=round(wall_ms, 2), tokens=len(completion.token_ids))
+                save()
             if not profiled and "devtime" in args.phases:
                 prompt = [int(token) for token in acceptance_record(args.prompts[0])["prompt_token_ids"]]
                 report["devtime"] = device_time(chain, session, prompt, replays=args.replays)
@@ -563,8 +618,20 @@ def run_device(args: argparse.Namespace) -> None:
 
         if "chunk" in args.phases:
             entries = []
+            server_runner = chain.prefill_runner
+            forced_runner = None
+            if args.chunk_force and getattr(server_runner, "streamer", None) is not None:
+                # the pass-major chunk driver at every length (the server streams from ``min_rows`` rows): a second
+                # runner over the same streamer with an unreachable threshold, swapped in for the chunk phase only
+                from models.demos.blackhole.qwen38_flash_next.ttnn.streamed_prefill import streamed_prefill_runner
+
+                forced_runner = streamed_prefill_runner(server_runner.streamer, min_rows=1 << 30)
+                forced_runner.pass_costs = server_runner.pass_costs
             for length in args.chunk_lengths:
                 tokens = (document * (length // len(document) + 1))[:length]
+                chain.prefill_runner = (
+                    forced_runner if forced_runner is not None and length >= server_runner.min_rows else server_runner
+                )
                 for rep in range(1 if profiled else args.chunk_reps):
                     session.reset()
                     reset_counters()
@@ -591,6 +658,7 @@ def run_device(args: argparse.Namespace) -> None:
                     }
                     entries.append(entry)
                     _log("chunk", **{k: entry[k] for k in ("prompt_tokens", "rep", "ttft_seconds", "chunks_32", "chunks_128", "cpu")})
+            chain.prefill_runner = server_runner
             report["chunk"] = entries
             save()
 
@@ -788,10 +856,18 @@ def op_category(op: str, site: str, fused: str | None) -> str:
     return "eltwise/other"
 
 
+HEAD_MODULES = ("embedding", "final_mixer")
+HEAD_FUSED = ("greedy_tail", "sampler_tail", "position_derive")
+
+
 def layer_class(layer: str | None, site: str, fused: str | None, residency: dict, phase: str) -> tuple[str, str]:
     """(layer key, class): the MoE part of a decoder layer (moe sites, fused MoE kernels) split resident / CPU-routed
     (decode, chunk prefill) or streamed (the streamed prefill)."""
 
+    if site.split(":")[0] in HEAD_MODULES or fused in HEAD_FUSED:
+        # the model's own ops (embedding, LM head, final mixer, sampling): a body that walks the layers keeps its loop
+        # variable ``layer`` bound after the loop, so the frame walk can name the last layer for the head after it
+        return "model", "model (embed / PLE / LM head / sampling)"
     if layer is None:
         module = site.split(":")[0]
         if module in ("qsa", "gdn"):  # per-layer inputs derived outside a layer's frames (e.g. QSA chunk inputs)
@@ -973,6 +1049,14 @@ def main(argv: list[str] | None = None) -> int:
     device.add_argument("--replays", type=int, default=8)
     device.add_argument("--chunk-lengths", type=int, nargs="*", default=[300, 500])
     device.add_argument("--chunk-reps", type=int, default=3)
+    device.add_argument("--cprofile-decode", action="store_true", help="one more decode (first prompt) under cProfile")
+    device.add_argument("--cprofile-top", type=int, default=60)
+    device.add_argument(
+        "--chunk-force",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="chunk lengths at or above the streamed threshold run the chunk driver too (not the server's choice)",
+    )
     device.add_argument("--streamed-lengths", type=int, nargs="*", default=[1000, 4096, 8192])
     device.add_argument("--streamed-reps", type=int, default=2)
     device.add_argument("--streamed-isolated", action=argparse.BooleanOptionalAction, default=True)

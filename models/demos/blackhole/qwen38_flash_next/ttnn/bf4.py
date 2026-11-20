@@ -2696,17 +2696,20 @@ def experts_per_call(tp_size: int) -> int:
     return experts
 
 
-# ``QWEN38_MOE_STREAM_EXPERTS_PER_CALL``: the same for the streamed prefill's slot sets (default: the resident width).
+# ``QWEN38_MOE_STREAM_EXPERTS_PER_CALL``: the same for the streamed prefill's slot sets. Default 128 at every TP: a
+# 128-expert slot uploads straight from the mmapped file (~21.6 ms per TP2 layer), a 256-expert slot needs the host
+# interleave first (~78 ms per TP2 layer host-blocked with OMP 4), which costs more prefill time than its saved calls.
 STREAM_EXPERTS_PER_CALL_ENV = "QWEN38_MOE_STREAM_EXPERTS_PER_CALL"
 
 
 def stream_experts_per_call(tp_size: int) -> int:
     """The experts per ``moe_compute`` call of the streamed prefill's slots: ``QWEN38_MOE_STREAM_EXPERTS_PER_CALL`` or
-    :func:`experts_per_call`."""
+    128."""
 
     value = os.environ.get(STREAM_EXPERTS_PER_CALL_ENV)
     if value is None or not value.strip():
-        return experts_per_call(tp_size)
+        group_slots_per_device(tp_size)  # validates the TP
+        return bf4_pack.EXPERTS_PER_GROUP
     experts = int(value)
     validate_experts_per_call(tp_size, experts)
     return experts

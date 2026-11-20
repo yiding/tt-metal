@@ -200,7 +200,7 @@ def test_wide_slot_widths_per_tp_and_the_switch(monkeypatch):
     monkeypatch.delenv(bf4.EXPERTS_PER_CALL_ENV, raising=False)
     monkeypatch.delenv(bf4.STREAM_EXPERTS_PER_CALL_ENV, raising=False)
     assert [bf4.experts_per_call(tp) for tp in (1, 2, 4)] == [256, 256, 128]
-    assert [bf4.stream_experts_per_call(tp) for tp in (1, 2, 4)] == [256, 256, 128]
+    assert [bf4.stream_experts_per_call(tp) for tp in (1, 2, 4)] == [128, 128, 128]
     monkeypatch.setenv(bf4.EXPERTS_PER_CALL_ENV, "128")
     assert [bf4.experts_per_call(tp) for tp in (1, 2, 4)] == [128, 128, 128]
     assert bf4.stream_experts_per_call(2) == 128

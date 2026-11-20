@@ -19,6 +19,7 @@ rectangle (``GATE_TILES_PER_CORE``; the kernels' ``GR_GATE_TILES`` / ``GR_STREAM
 
 from __future__ import annotations
 
+import os
 import struct
 
 import ttnn
@@ -112,8 +113,10 @@ ROW_FLAG, HUB_SEM = 1, 2
 LOW_RANK_HUB = 0
 # Where the front (gr_recip_last) leaves low_rank_gate's inputs: bit 0 the gathered partials, bit 1 the normalized row
 # in L1 (interleaved) with the pipelined gate (TP2), so the producers' and gate cores' reads of them do not queue behind
-# the up weight stream in the DRAM banks.
-GATE_L1_INPUTS = 3
+# the up weight stream in the DRAM banks. About 416 KB of L1 (interleaved over the grid) for the length of one front +
+# low_rank_gate pair; ~3.5 us per call (~0.3 ms/token at TP2) vs DRAM. QWEN38_GR_L1_INPUTS=0 puts both in DRAM
+# (bitwise the same outputs). Listed in the L1 usage register, /data/notes/2026-11-20 - q38fn l1 usage.md.
+GATE_L1_INPUTS = int(os.environ.get("QWEN38_GR_L1_INPUTS") or "3")
 
 
 def gate_input_memory(which: str):

@@ -239,6 +239,52 @@ def test_synthetic_prefill_rows_match_oracle(synthetic, luts, rows):
     _check(out, hidden, indices, scores, expert, f"prefill R={rows}")
 
 
+def _pair_buffers(layer):
+    """U16: the synthetic groups regrouped into pair shards (pair p bank b = [group 2p bank b | group 2p+1 bank b]),
+    and each group's pointer for the kernel's 256-expert bank stride (group 2p+1 starts 128 runs into its pair)."""
+
+    from models.demos.blackhole.qwen38_flash_next.ttnn.bf4_pair_pack import interleave_groups_into
+
+    buffers, pointers = [], ([], [])
+    for side, (groups, run) in enumerate(((layer.w01, W01_RUN), (layer.w2, W2_RUN))):
+        for pair in range(2):
+            buffer = torch.empty(2 * groups[0].numel(), dtype=torch.uint8)
+            interleave_groups_into(buffer, torch.cat(groups[2 * pair : 2 * pair + 2]), ring_size=8, count=2)
+            buffers.append(buffer)
+            pointers[side].extend([buffer.data_ptr(), buffer.data_ptr() + 128 * run])
+    return buffers, pointers
+
+
+@pytest.mark.parametrize("rows", [1, 5, 32, 128, 300])
+def test_pair_layout_is_bitwise_the_group_layout(synthetic, rows):
+    """The same experts read from pair shards (bank stride 256 expert runs) give bitwise the group shards' result, for
+    decode and prefill-like rows and every unit order / W2 merge mode."""
+
+    generator = torch.Generator().manual_seed(160 + rows)
+    indices, scores = _skewed_routing(generator, rows) if rows > 32 else _routing(generator, rows, shared=3)
+    synthetic.fill(indices)
+    hidden = torch.randn(rows, 2560, generator=generator).to(torch.bfloat16)
+    buffers, pointers = _pair_buffers(synthetic)
+    outs = {}
+    for label, layer_pointers, bank_experts in (("groups", synthetic.pointers(), 128), ("pairs", pointers, 256)):
+        with Qwen38CpuMoE.from_pointers([layer_pointers], threads=6, bank_experts=bank_experts) as cpu:
+            try:
+                results = []
+                for order, merge in ((-1, 64), (1, 0), (2, 1)):
+                    cpu.set_order(order)
+                    cpu.set_w2_merge(merge)
+                    results.append(cpu.routed(0, hidden, indices, scores))
+            finally:
+                cpu.set_order(-1)
+                cpu.set_w2_merge(64)
+        outs[label] = results
+    for group_out, pair_out in zip(outs["groups"], outs["pairs"]):
+        assert torch.equal(group_out, pair_out)
+    with pytest.raises(RuntimeError):  # allow-pytest.raises: only the two layouts' strides exist
+        Qwen38CpuMoE.from_pointers([synthetic.pointers()], threads=1, bank_experts=192)
+    del buffers
+
+
 @pytest.fixture(scope="module")
 def zero_layer():
     """Full-size group shards of lazily mapped zero pages (cheap): for lifecycle tests where values don't matter."""
@@ -438,3 +484,40 @@ def test_real_layer_matches_bf4_oracle(release_checkpoint, real_engine, layer, r
     cases.append(("random", torch.randn(rows, 2560, generator=generator), indices, scores))
     for label, x, idx, sc in cases:
         _check(real_engine.routed(layer, x, idx, sc), x, idx, sc, oracle, label)
+
+
+# -- U16: the model's real caches, group vs pair layout -------------------------------------------------------------
+
+
+def _real_cache_roots():
+    from models.demos.blackhole.qwen38_flash_next.ttnn import bf4
+
+    root = Path(os.environ.get("QWEN38_CACHE_ROOT", "/data/models/qwen38-cache")) / "caches"
+    roots = {}
+    for layout in ("groups", "pairs"):
+        cache = bf4.Qwen38BF4GroupCache(root, bf4.routed_cache_identity(layout, 8))
+        if cache.record("backbone", 0) is None or cache.record("mtp", 0) is None:
+            pytest.skip(f"no BF4 {layout} cache at {cache.root}")
+        roots[layout] = cache.root
+    return roots
+
+
+def test_real_pair_cache_is_bitwise_the_group_cache():
+    """The CPU MoE over the pair cache (what TP1 / TP2 map by default) equals it over the group cache bitwise: decode,
+    verify-like and prefill rows, a backbone layer and the MTP layer."""
+
+    roots = _real_cache_roots()
+    generator = torch.Generator().manual_seed(1616)
+    cases = []
+    for rows in (1, 5, 32, 128):
+        indices, scores = _skewed_routing(generator, rows) if rows > 32 else _routing(generator, rows, shared=2)
+        cases.append((torch.randn(rows, 2560, generator=generator).to(torch.bfloat16), indices, scores))
+    outs = {}
+    for layout, root in roots.items():
+        with Qwen38CpuMoE(root, layers=(0, 48), threads=8, populate=False, layout=layout) as cpu:
+            outs[layout] = [cpu.routed(layer, *case) for layer in (0, 48) for case in cases]
+    for group_out, pair_out in zip(outs["groups"], outs["pairs"]):
+        assert torch.isfinite(group_out).all()
+        assert torch.equal(group_out, pair_out)
+    with pytest.raises(cache_format.CacheFormatError):  # allow-pytest.raises: layout refusal
+        Qwen38CpuMoE(roots["pairs"], layers=(0,), threads=1, populate=False, layout="groups")

@@ -4,12 +4,13 @@
 """One MoE layer at the process TP (``QWEN38_TP``: 1 on a 1x1 mesh, 2 on the 1x2 400G mesh, 4 on a 1x4 line) against
 the CPU oracle ``tt/moe.py`` with BF4-rounded expert weights, for each routed-expert variant:
 
-* ``resident``: the layer's ``4 / TP`` group slots loaded from the topology-free BF4 group cache;
-* ``streamed``: two caller-owned slot sets, two layers uploaded into them and alternated through one cached program
-  (then a re-upload of the second layer into the first slot set);
+* ``resident``: the layer's weight slots loaded from the topology's BF4 cache (``bf4.routed_expert_cache``: the
+  128-expert group cache at TP4, the 256-expert pair cache at TP1 / TP2 unless ``QWEN38_MOE_EXPERTS_PER_CALL=128``);
+* ``streamed``: two caller-owned slot sets of that width, two layers uploaded into them and alternated through one
+  cached program (then a re-upload of the second layer into the first slot set);
 * ``host``: the host-routed form (``Qwen38HostRoutedExperts``) with the torch fallback decoding the cache bytes;
-* ``wide`` (TP1 / TP2, U14): 256-expert weight slots (two groups per call, uploaded through the host staging) against
-  the 128-expert group slots, bitwise, resident and re-uploaded (two layers through one slot set).
+* ``wide`` (TP1 / TP2; U14, U16): 256-expert weight slots uploaded straight from the pair cache against the 128-expert
+  group slots from the group cache, bitwise, resident and re-uploaded (two layers through one slot set).
 
 Rows: decode (1), the 32-row chunk and the 128-row chunk (``QWEN38_MOE_TEST_ROWS``, default ``1,32,128``).
 
@@ -43,10 +44,10 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.bf4 import (
     Qwen38BF4GroupCache,
     Qwen38BF4TorchRoutedExperts,
     allocate_expert_slots,
-    allocate_group_slots,
     live_ring_size,
     load_layer_groups,
     moe_layer_number,
+    routed_expert_cache,
     upload_layer_into_slots,
 )
 from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import (
@@ -137,7 +138,11 @@ class _Env:
         self.mesh = mesh
         self.checkpoint = _checkpoint()
         self.contract = Qwen38MeshContract(tuple(int(device) for device in mesh.get_device_ids()))
-        self.cache = Qwen38BF4GroupCache(CACHE_ROOT / "caches", BF4GroupCacheIdentity.for_ring(live_ring_size(mesh)))
+        ring = live_ring_size(mesh)
+        # the topology's cache (pairs at TP1 / TP2 by default) and the 128-expert group cache (the reference layout)
+        self.cache = routed_expert_cache(CACHE_ROOT / "caches", TP_SIZE, ring)
+        self.group_cache = Qwen38BF4GroupCache(CACHE_ROOT / "caches", BF4GroupCacheIdentity.for_ring(ring))
+        logger.info(f"TP{TP_SIZE}: BF4 {self.cache.layout} cache {self.cache.root}")
         self.small_cache = tmp
         self.tt_ccl = None
         if TP_SIZE > 1:
@@ -262,7 +267,8 @@ def test_moe_ep_streamed(env, rows):
 
     cases = [(layer, oracle_case(layer, rows, seed)) for layer, seed in _seeds("streamed", rows)]
     layers = (LAYER_INDEX, LAYER_INDEX + 1)
-    slot_sets = (allocate_group_slots(env.mesh, env.contract), allocate_group_slots(env.mesh, env.contract))
+    width = env.cache.shard_experts
+    slot_sets = tuple(allocate_expert_slots(env.mesh, env.contract, experts=width) for _ in range(2))
     combine = allocate_local_combine_output(env.mesh, env.contract, rows if rows <= 32 else 128)
     instances = {layer: env.moe(layer, rows, combine) for layer in layers}
     try:
@@ -291,10 +297,13 @@ def test_moe_ep_streamed(env, rows):
 @pytest.mark.skipif(TP_SIZE == 4, reason="TP4 holds one 128-expert group per card")
 @pytest.mark.parametrize("rows", ROWS)
 def test_moe_ep_wide_slots_match_group_slots(env, rows):
-    """U14: one layer's MoE with 256-expert weight slots (``512 / TP / 256`` moe_compute calls) is bitwise the same
-    layer with 128-expert group slots (``4 / TP`` calls), for two layers uploaded in turn into one wide slot set (the
-    streamed prefill's re-upload), and within the BF4 oracle's PCC floor."""
+    """U14 / U16: one layer's MoE with 256-expert weight slots (``512 / TP / 256`` moe_compute calls) uploaded straight
+    from the pair cache is bitwise the same layer with 128-expert group slots (``4 / TP`` calls) from the group cache,
+    for two layers uploaded in turn into one wide slot set (the streamed prefill's re-upload), and within the BF4
+    oracle's PCC floor."""
 
+    if env.cache.layout != "pairs":
+        pytest.skip(f"the topology cache is the {env.cache.layout} layout (QWEN38_MOE_EXPERTS_PER_CALL)")
     layers = (LAYER_INDEX, LAYER_INDEX + 1)
     wide = allocate_expert_slots(env.mesh, env.contract, experts=256)
     combine = allocate_local_combine_output(env.mesh, env.contract, rows if rows <= 32 else 128)
@@ -302,7 +311,7 @@ def test_moe_ep_wide_slots_match_group_slots(env, rows):
     try:
         for step, layer in enumerate(layers + (LAYER_INDEX,)):
             case = oracle_case(layer, rows, 5000 + 10 * rows + 1 if step == 1 else 4000 + rows)
-            groups = load_layer_groups(env.cache, env.mesh, env.contract, "backbone", layer)
+            groups = load_layer_groups(env.group_cache, env.mesh, env.contract, "backbone", layer)
             started = time.monotonic()
             upload_layer_into_slots(env.cache, "backbone", layer, wide, cq_id=0)
             ttnn.synchronize_device(env.mesh)
@@ -367,18 +376,20 @@ def test_moe_ep_timing(env):
     only the device work, the readback and the write-back are timed."""
 
     iterations = int(os.environ.get("QWEN38_MOE_TIMING_ITERATIONS", "20"))
-    slots = allocate_group_slots(env.mesh, env.contract)
+    slots = allocate_expert_slots(env.mesh, env.contract, experts=env.cache.shard_experts)
     lines = []
     try:
         per_card = sum(bf4_pack.group_shard_bytes(ring_size=env.cache.identity.ring_size).values()) * (4 // TP_SIZE)
         for layer in (LAYER_INDEX, LAYER_INDEX + 1, LAYER_INDEX + 2, LAYER_INDEX + 1):
-            env.cache.host_groups("backbone", layer)  # the mmap and host tensors exist before the clock starts
+            env.cache.host_shards("backbone", layer)  # the mmap and host tensors exist before the clock starts
             ttnn.synchronize_device(env.mesh)
             started = time.monotonic()
             upload_layer_into_slots(env.cache, "backbone", layer, slots)
             ttnn.synchronize_device(env.mesh)
             seconds = time.monotonic() - started
-            lines.append(f"upload layer {layer}: {per_card / 1e6:.0f} MB/card in {seconds * 1e3:.1f} ms")
+            lines.append(
+                f"upload layer {layer} ({env.cache.layout}): {per_card / 1e6:.0f} MB/card in {seconds * 1e3:.1f} ms"
+            )
             lines[-1] += f" = {per_card / seconds / 1e9:.1f} GB/s per card"
 
         def zeros(layer, hidden, indices, scores, out=None):

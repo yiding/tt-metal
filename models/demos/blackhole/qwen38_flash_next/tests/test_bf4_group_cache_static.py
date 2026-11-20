@@ -17,7 +17,7 @@ import numpy as np
 import pytest
 import torch
 
-from models.demos.blackhole.qwen38_flash_next.ttnn import bf4, bf4_pack
+from models.demos.blackhole.qwen38_flash_next.ttnn import bf4, bf4_pack, bf4_pair_pack
 from models.demos.blackhole.qwen38_flash_next.ttnn import moe as moe_module
 
 RING = 8
@@ -198,14 +198,11 @@ def test_wide_slots_hold_consecutive_groups_and_their_mappings_mark_exactly_them
 
 def test_wide_slot_widths_per_tp_and_the_switch(monkeypatch):
     monkeypatch.delenv(bf4.EXPERTS_PER_CALL_ENV, raising=False)
-    monkeypatch.delenv(bf4.STREAM_EXPERTS_PER_CALL_ENV, raising=False)
     assert [bf4.experts_per_call(tp) for tp in (1, 2, 4)] == [256, 256, 128]
-    assert [bf4.stream_experts_per_call(tp) for tp in (1, 2, 4)] == [128, 128, 128]
+    assert not hasattr(bf4, "STREAM_EXPERTS_PER_CALL_ENV")  # U16: streamed slots take the cache's (= resident) width
+    assert not hasattr(bf4, "Qwen38BF4WideStaging")  # U16: no host staging copy on any path
     monkeypatch.setenv(bf4.EXPERTS_PER_CALL_ENV, "128")
     assert [bf4.experts_per_call(tp) for tp in (1, 2, 4)] == [128, 128, 128]
-    assert bf4.stream_experts_per_call(2) == 128
-    monkeypatch.setenv(bf4.STREAM_EXPERTS_PER_CALL_ENV, "256")
-    assert bf4.stream_experts_per_call(2) == 256 and bf4.experts_per_call(2) == 128
     for tp, value in ((4, "256"), (2, "512"), (1, "64")):
         monkeypatch.setenv(bf4.EXPERTS_PER_CALL_ENV, value)
         with pytest.raises(ValueError):  # allow-pytest.raises: TP4 holds 128 per card; only 128 / 256 exist
@@ -227,10 +224,10 @@ def test_wide_slot_shapes_and_bytes_are_whole_groups(ring_size):
 
 @pytest.mark.parametrize("ring_size, count", [(8, 2), (7, 2), (8, 1)])
 def test_interleave_puts_each_banks_group_shards_back_to_back(ring_size, count):
-    """The staging byte order of a ``count * 128`` slot: bank b's HEIGHT shard (the b-th 1/ring of the per-device
-    tensor) is the slot's groups' bank-b shards in group order, so local expert ``g * 128 + l`` (g-th group of the slot)
-    has its bank-b run at ``(b * count * 128 + g * 128 + l) * run`` -- the file's ``expert_byte_runs`` run of that
-    expert, relocated."""
+    """The pair file's byte order (``bf4_pair_pack``) of a ``count * 128`` slot: bank b's HEIGHT shard (the b-th
+    1/ring of the per-device tensor) is the slot's groups' bank-b shards in group order, so local expert ``g * 128 + l``
+    (g-th group of the slot) has its bank-b run at ``(b * count * 128 + g * 128 + l) * run`` -- the group file's
+    ``expert_byte_runs`` run of that expert, relocated."""
 
     run = 3  # bytes per (expert, bank) run, scaled down from 230,400 / 115,200
     shard = ring_size * 128 * run
@@ -239,7 +236,7 @@ def test_interleave_puts_each_banks_group_shards_back_to_back(ring_size, count):
     first_group = 4 - count
     source = file_bytes[first_group * shard : (first_group + count) * shard]
     destination = torch.zeros(count * shard, dtype=torch.uint8)
-    bf4.interleave_groups_into(destination, source, ring_size=ring_size, count=count)
+    bf4_pair_pack.interleave_groups_into(destination, source, ring_size=ring_size, count=count)
     for local in (0, 1, 127, count * 128 - 1):
         group, in_group = divmod(local, 128)
         file_runs = [
@@ -250,7 +247,7 @@ def test_interleave_puts_each_banks_group_shards_back_to_back(ring_size, count):
             assert torch.equal(destination[slot_offset : slot_offset + run], file_bytes[file_offset : file_offset + run])
             assert slot_offset // (count * 128 * run) == bank  # inside bank b's HEIGHT shard
     with pytest.raises(ValueError):  # allow-pytest.raises: sizes must match
-        bf4.interleave_groups_into(destination[:-1], source, ring_size=ring_size, count=count)
+        bf4_pair_pack.interleave_groups_into(destination[:-1], source, ring_size=ring_size, count=count)
 
 
 def test_file_runs_match_the_documented_layout_used_by_the_interleave():

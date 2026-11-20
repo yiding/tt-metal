@@ -104,10 +104,9 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     from models.demos.blackhole.qwen38_flash_next.cpu import Qwen38CpuMoE
     from models.demos.blackhole.qwen38_flash_next.tt.moe import Qwen38MoEWeights
     from models.demos.blackhole.qwen38_flash_next.ttnn.bf4 import (
-        BF4GroupCacheIdentity,
-        Qwen38BF4GroupCache,
         live_ring_size,
         load_layer_groups,
+        routed_expert_cache,
     )
     from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import (
         FABRIC_CONFIG,
@@ -136,7 +135,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
 
             tt_ccl = TT_CCL(mesh)
         contract = Qwen38MeshContract(tuple(int(device) for device in mesh.get_device_ids()))
-        cache = Qwen38BF4GroupCache(CACHE_ROOT / "caches", BF4GroupCacheIdentity.for_ring(live_ring_size(mesh)))
+        cache = routed_expert_cache(CACHE_ROOT / "caches", TP_SIZE, live_ring_size(mesh))
         cpu = Qwen38CpuMoE(cache.root, layers=args.layers, threads=args.cpu_threads)
         small = Path(args.small_cache)
         small.mkdir(parents=True, exist_ok=True)

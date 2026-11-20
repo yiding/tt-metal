@@ -31,14 +31,13 @@ import torch
 
 import ttnn
 from models.demos.blackhole.qwen38_flash_next.ttnn.bf4 import (
-    BF4GroupCacheIdentity,
     Qwen38BF4GroupCache,
     Qwen38BF4GroupResidentSet,
     allocate_expert_slots,
-    stream_experts_per_call,
     live_ring_size,
     moe_layer_key,
     moe_layer_number,
+    routed_expert_cache,
 )
 from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import TP_SIZE, Qwen38MeshContract
 from models.demos.blackhole.qwen38_flash_next.ttnn.moe import Qwen38HostRoutedExperts
@@ -459,9 +458,6 @@ class Qwen38HybridExperts:
         for layer in plan.resident:
             # never uploaded again: drop the mmapped host tensors (and their pins); the offloaded layers keep none here
             self.cache.release_host(*moe_layer_key(layer))
-        if stream_experts_per_call(TP_SIZE) == EXPERT_GROUP_EXPERTS:
-            # the wide resident slots' host staging (~1.4 GB) is not needed again: streamed slots upload straight
-            self.cache.release_wide_staging()
         if plan.offloaded:
             from models.demos.blackhole.qwen38_flash_next.cpu import Qwen38CpuMoE
 
@@ -581,11 +577,11 @@ class Qwen38HybridExperts:
 
 
 def hybrid_group_cache(builder) -> Qwen38BF4GroupCache:
-    """The BF4 group cache next to the builder's routed-BF4 root (``<cache root>/caches/bf4-groups/<key>``)."""
+    """The BF4 expert cache next to the builder's routed-BF4 root in this topology's layout (U16): the pair cache
+    ``<cache root>/caches/bf4-pairs/<key>`` for 256-expert calls (the TP1 / TP2 default), the group cache
+    ``.../bf4-groups/<key>`` with ``QWEN38_MOE_EXPERTS_PER_CALL=128``."""
 
-    return Qwen38BF4GroupCache(
-        builder.cache_roots.routed_bf4.parent, BF4GroupCacheIdentity.for_ring(live_ring_size(builder.mesh_device))
-    )
+    return routed_expert_cache(builder.cache_roots.routed_bf4.parent, TP_SIZE, live_ring_size(builder.mesh_device))
 
 
 def hybrid_expert_backend(builder) -> tuple[None, Qwen38HybridExperts]:
@@ -596,8 +592,9 @@ def hybrid_expert_backend(builder) -> tuple[None, Qwen38HybridExperts]:
     missing = [layer for layer in range(BACKBONE_MOE_LAYERS) if cache.record("backbone", layer) is None]
     if missing:
         raise RuntimeError(
-            f"the BF4 group cache {cache.root} lacks backbone layers {missing}: build it host-side with "
-            "`python -m models.demos.blackhole.qwen38_flash_next.tools.bf4_group_cache convert --all`"
+            f"the BF4 {cache.layout} cache {cache.root} lacks backbone layers {missing}: build it host-side with "
+            f"`python -m models.demos.blackhole.qwen38_flash_next.tools.bf4_group_cache convert --all "
+            f"--layout {cache.layout}`"
         )
     return None, Qwen38HybridExperts(cache, builder.mesh_device, builder.mesh_contract)
 

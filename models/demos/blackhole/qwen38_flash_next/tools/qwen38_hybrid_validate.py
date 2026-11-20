@@ -265,10 +265,15 @@ def run_device(args: argparse.Namespace) -> None:
         experts = chain.construction.builder.expert_streamer
         if args.allocate_streaming_slots:
             # what the streamed prefill will hold: two slot sets of one layer's groups per device, in the reserve
-            from models.demos.blackhole.qwen38_flash_next.ttnn.bf4 import allocate_group_slots
+            from models.demos.blackhole.qwen38_flash_next.ttnn.bf4 import allocate_expert_slots
             from models.demos.blackhole.qwen38_flash_next.ttnn.hybrid import dram_free_bytes_per_device
 
-            streaming_slots = [allocate_group_slots(mesh, chain.construction.builder.mesh_contract) for _ in range(2)]
+            streaming_slots = [
+                allocate_expert_slots(
+                    mesh, chain.construction.builder.mesh_contract, experts=experts.cache.shard_experts
+                )
+                for _ in range(2)
+            ]
             free, _banks, contiguous = dram_free_bytes_per_device(mesh)
             report["streaming_slots_allocated"] = {"free_bytes_per_device": free, "largest_contiguous_per_bank": contiguous}
             _log("streaming_slots_allocated", **report["streaming_slots_allocated"])

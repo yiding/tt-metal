@@ -32,9 +32,12 @@ so ``allocate_kv_cache`` allocates nothing.
   row stays on vLLM's host sampler: those steps return fp32 ``[1, 1, VOCAB]`` logits (the eager full gather of the
   TAIL's logits, the LM head's padding rows at ``-inf``). The route is logged once per request.
 * Blocking decode (``supports_async_decode`` False); one request at a time (``--max-num-seqs 1``); text only.
-* MTP is off under vLLM for now (the chat server defaults it on at TP1 / TP2). Task V7 adds the depth-4 MTP class on
-  the spec-decode ``custom_class`` contract: :class:`Qwen38VLLMSequence` is the step driver it extends with verify /
-  propose, and :meth:`Qwen38ForCausalLM.chain_config` is where it turns ``mtp`` on.
+* MTP (the chat server's default at TP1 / TP2) is on when the launch asks for vLLM's own speculative method:
+  ``--speculative-config '{"method": "mtp", "num_speculative_tokens": 4}'``. This one registered class declares the
+  speculative capabilities (``checkpoint_mtp``: the drafter is the checkpoint's own MTP layer, run by the chain) and
+  ``initialize_vllm_model`` builds ``qwen38_vllm_mtp.Qwen38MTPForCausalLM`` on the server's MTP chain for such a
+  launch (tasks V7 / V9); without a speculative config it builds this class on the MTP-off chain. :class:`Qwen38VLLMSequence` is the step driver the MTP class extends with
+  verify / propose.
 
 vLLM imports this module in its registry inspection, frontend, engine and worker processes: nothing here opens a
 device or reads ``sys.argv`` at import. Configuration comes from the environment (:class:`Qwen38VLLMSettings`).
@@ -92,7 +95,6 @@ VERIFY_ROUTE_VARIABLE = "QWEN38_VLLM_VERIFY_ROUTE"  # 1 (default): the mesh's ph
 PREFIX_REUSE_VARIABLE = "QWEN38_VLLM_PREFIX_REUSE"  # 1 (default): meet a continuation from the device state
 DEVICE_SAMPLER_VARIABLE = "QWEN38_VLLM_DEVICE_SAMPLER"  # 1 (default): the chain's device sampler (the server's form)
 WARMUP_SMOKE_VARIABLE = "QWEN38_VLLM_WARMUP_SMOKE"  # 1 (default): one short prefill + decode at warmup
-MTP_VARIABLE = "QWEN38_VLLM_MTP"  # unset / 0 only: MTP under vLLM is task V7
 # U21: the streamed prefill's cutoff (rows; 0: always stream), the chat server's knob; default 1024 / 512 (pipeline off)
 STREAM_MIN_ROWS_VARIABLE = "QWEN38_STREAM_MIN_ROWS"
 # The plugin option that opens the mesh with two command queues (plugin bookmark q38fn/cq2, 6779c741):
@@ -163,12 +165,6 @@ class Qwen38VLLMSettings:
         cls, hf_config: Any, max_seq_len: int, environ: Mapping[str, str] | None = None
     ) -> "Qwen38VLLMSettings":
         environ = os.environ if environ is None else environ
-        mtp = environ.get(MTP_VARIABLE, "").strip()
-        if mtp not in ("", "0"):
-            raise Qwen38VLLMError(
-                f"{MTP_VARIABLE}={mtp!r}: MTP drafting under vLLM is not served yet (task V7, the spec-decode "
-                "custom_class contract); unset it"
-            )
         checkpoint = environ.get(CHECKPOINT_VARIABLE) or getattr(hf_config, "_name_or_path", None) or ""
         if not checkpoint or not Path(checkpoint).is_dir():
             raise Qwen38VLLMError(
@@ -259,6 +255,37 @@ def launch_command_queues() -> int | None:
     if type(queues) is not int or queues not in (1, 2):  # the plugin's own check (worker.py)
         raise Qwen38VLLMError(f"additional_config tt.{PLUGIN_COMMAND_QUEUES_KEY} must be 1 or 2, got {queues!r}")
     return queues
+
+
+def launch_speculative_config() -> Any:
+    """vLLM's ``speculative_config`` of this launch (None: no speculation, or no current config / vLLM not
+    importable). The plugin's worker loads the model under its vLLM config (``set_current_vllm_config``, as
+    upstream's GPU worker does), so ``initialize_vllm_model`` sees it."""
+
+    try:
+        from vllm.config import get_current_vllm_config_or_none
+    except ImportError:
+        return None
+    config = get_current_vllm_config_or_none()
+    return None if config is None else getattr(config, "speculative_config", None)
+
+
+def serving_class(speculative_config: Any) -> type:
+    """The class ``initialize_vllm_model`` builds for the launch: :class:`Qwen38ForCausalLM` (MTP off) without a
+    speculative config, the MTP class for vLLM's ``mtp`` method (its depth checked at config time by ``spec_plan``)."""
+
+    if speculative_config is None:
+        return Qwen38ForCausalLM
+    from models.demos.blackhole.qwen38_flash_next.tools import qwen38_vllm_mtp
+
+    method = str(getattr(speculative_config, "method", None))
+    depth = getattr(speculative_config, "num_speculative_tokens", None)
+    if method != qwen38_vllm_mtp.SPEC_METHOD or depth != qwen38_vllm_mtp.MTP_DEPTH:
+        raise Qwen38VLLMError(
+            f"speculative method {method!r} with {depth} tokens: Qwen3.8 speculates with its own MTP layer only, "
+            f"--speculative-config '{qwen38_vllm_mtp.SPECULATIVE_CONFIG}'"
+        )
+    return qwen38_vllm_mtp.Qwen38MTPForCausalLM
 
 
 def mesh_command_queues(mesh: Any) -> int:
@@ -761,6 +788,12 @@ class Qwen38ForCausalLM:
         # every penalty samples on the host: the flag covers all three, and the device sampler serves only the
         # presence penalty (frequency and repetition need the counts and the prompt)
         "supports_device_penalties": False,
+        # Speculation: vLLM's own "mtp" method, served by the chain's MTP layer (the checkpoint's), whose hidden-state
+        # handoff never leaves the device. initialize_vllm_model builds the MTP class for such a launch; spec_plan
+        # admits depth 4 only. Without a speculative config none of these is read.
+        "supports_spec_decode": True,
+        "spec_requirements": ["device_propose", "hidden_feed", "checkpoint_mtp"],
+        "spec_hidden_handoff": ["on_device"],
     }
     decode_input_update_contract = 1
 
@@ -815,9 +848,22 @@ class Qwen38ForCausalLM:
         max_num_seqs: int | None = None,
         **kwargs: Any,
     ) -> int:
-        """The plugin's (unused) KV block pool: one full context per sequence, so the scheduler never preempts."""
+        """The plugin's (unused) KV block pool: one full context per sequence, so the scheduler never preempts; with
+        speculation also the scheduler's lookahead (``k + 1`` per sequence: the plugin's model-owned reservation)."""
 
-        return int(max_model_len or 0) * max(int(max_num_seqs or 1), 1)
+        seqs = max(int(max_num_seqs or 1), 1)
+        speculative = launch_speculative_config()
+        lookahead = 0 if speculative is None else (int(speculative.num_speculative_tokens) + 1) * seqs
+        return int(max_model_len or 0) * seqs + lookahead
+
+    @classmethod
+    def spec_plan(cls, vllm_config: Any, max_num_seqs: int, requested_k: int) -> Any:
+        """The plugin's config-time admission (``vllm_tt_plugin.spec_admission``): the MTP class's plan (vLLM's ``mtp``
+        method, depth 4, one sequence) or its refusal."""
+
+        from models.demos.blackhole.qwen38_flash_next.tools import qwen38_vllm_mtp
+
+        return qwen38_vllm_mtp.mtp_spec_plan(vllm_config, max_num_seqs, requested_k)
 
     @classmethod
     def mtp_depth(cls) -> int | None:
@@ -836,7 +882,8 @@ class Qwen38ForCausalLM:
         optimizations: str | None = None,
         **kwargs: Any,
     ) -> "Qwen38ForCausalLM":
-        """The chain on the mesh vLLM opened, built through ``qwen38_chain_build`` as the chat server builds it."""
+        """The chain on the mesh vLLM opened, built through ``qwen38_chain_build`` as the chat server builds it: the MTP
+        chain and class when the launch speculates with vLLM's ``mtp`` method (:func:`serving_class`), else this one."""
 
         from ttnn.tools.trace_allocation_tracker import TRACE_ALLOC_TRACKING
 
@@ -860,6 +907,8 @@ class Qwen38ForCausalLM:
         if optimizations not in OPTIMIZATIONS:
             raise Qwen38VLLMError(f"optimizations must be one of {OPTIMIZATIONS}, got {optimizations!r}")
         settings = Qwen38VLLMSettings.from_env(hf_config, max_seq_len)
+        model_class = serving_class(launch_speculative_config())
+        logger.info("qwen38: %s (MTP %s)", model_class.__name__, model_class.mtp_depth() or "off")
         started = time.perf_counter()
 
         def marker(phase: str) -> None:
@@ -871,7 +920,7 @@ class Qwen38ForCausalLM:
             raise Qwen38VLLMError(f"{HARDWARE_PROFILE_VARIABLE}: {error}") from error
         queues = mesh_command_queues(mesh_device)
         require_two_command_queues(queues)  # before any file or device work: the launch fix in the message
-        config = settings.chain_config(command_queues=queues, mtp=cls.mtp_depth())
+        config = settings.chain_config(command_queues=queues, mtp=model_class.mtp_depth())
         plan = chain_plan(config)
         for note in plan.notes:
             logger.warning("qwen38: %s", note)
@@ -899,7 +948,7 @@ class Qwen38ForCausalLM:
             plan.command_queues,
         )
         sequence = Qwen38VLLMSequence(session, prefix_reuse=settings.prefix_reuse)
-        return cls(sequence, settings=settings, plan=plan, mrope=uses_mrope(hf_config), mesh_record=mesh_record)
+        return model_class(sequence, settings=settings, plan=plan, mrope=uses_mrope(hf_config), mesh_record=mesh_record)
 
     def allocate_kv_cache(self, kv_cache_shape: Any, dtype: Any, num_layers: int) -> list:
         """vLLM's paged KV is not used: the chain allocated its resident QSA caches and GDN states at open."""
@@ -992,7 +1041,10 @@ class Qwen38ForCausalLM:
         if "reset_batch" in kwargs:
             raise TypeError("decode_input_update_contract 1: reset_batch is not accepted")
         if kwargs.get("spec_mode") is not None or kwargs.get("num_valid_drafts") is not None:
-            raise Qwen38VLLMError("speculative verify is not served by this class (MTP is task V7)")
+            raise Qwen38VLLMError(
+                "a speculative verify on the MTP-off class: the model was built without a speculative config (the "
+                "plugin's worker loads the model under its vLLM config)"
+            )
         if kwargs.get("defer_device_sampling"):
             raise Qwen38VLLMError("deferred (grammar) device sampling is not declared")
         if not reload_inputs:

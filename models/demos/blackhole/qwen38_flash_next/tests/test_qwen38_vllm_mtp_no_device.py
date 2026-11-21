@@ -513,27 +513,54 @@ def test_no_device_mtp_padding_row_and_one_row_mode_decline() -> None:
 # -- declarations, admission, lifecycle ------------------------------------------------------------------------------
 
 
-def test_no_device_mtp_capabilities_and_spec_plan() -> None:
-    cls = mtp_adapter.Qwen38MTPForCausalLM
+@pytest.mark.parametrize("cls", [vllm_adapter.Qwen38ForCausalLM, mtp_adapter.Qwen38MTPForCausalLM])
+def test_no_device_mtp_capabilities_and_spec_plan(cls, monkeypatch) -> None:
+    """The registered class (the plugin reads its declarations at config time) and the MTP class it builds declare
+    the same: vLLM's ``mtp`` method served by the chain's MTP layer, depth 4 exactly, one sequence."""
+
     capabilities = cls.model_capabilities
+    assert capabilities == vllm_adapter.Qwen38ForCausalLM.model_capabilities
     assert capabilities["supports_spec_decode"] is True
-    assert capabilities["spec_requirements"] == ["device_propose"]
-    assert capabilities["supports_async_decode"] is False and capabilities["max_device_top_k"] == 0
+    assert capabilities["spec_requirements"] == ["device_propose", "hidden_feed", "checkpoint_mtp"]
+    assert capabilities["spec_hidden_handoff"] == ["on_device"]
+    assert capabilities["supports_async_decode"] is False
     assert "spec_ids_are_sampled" not in capabilities and "output_tokens_per_step" not in capabilities
-    config = SimpleNamespace(speculative_config=SimpleNamespace(method="custom_class"))
+    config = SimpleNamespace(speculative_config=SimpleNamespace(method="mtp"))
     plan = cls.spec_plan(config, 1, 4)
     assert isinstance(plan, plugin_spec.SpecPlan)
     assert plan.effective_k == 4 and plan.accept_modes == ("argmax_ids",) and plan.supports_narrow_decode
     assert plan.drafter_state == "internal"
-    assert cls.spec_plan(config, 1, 6).effective_k == 4  # the platform publishes effective_k
-    reject = cls.spec_plan(config, 1, 3)
-    assert isinstance(reject, plugin_spec.SpecReject) and tuple(reject.supported_k) == (4,)
+    for depth in (3, 5, 6):  # the traces are captured for depth 4: any other is refused, naming 4
+        reject = cls.spec_plan(config, 1, depth)
+        assert isinstance(reject, plugin_spec.SpecReject) and tuple(reject.supported_k) == (4,)
     assert isinstance(cls.spec_plan(config, 2, 4), plugin_spec.SpecReject)
-    ngram = SimpleNamespace(speculative_config=SimpleNamespace(method="ngram"))
-    assert isinstance(cls.spec_plan(ngram, 1, 4), plugin_spec.SpecReject)
-    assert cls.mtp_depth() == 4 and vllm_adapter.Qwen38ForCausalLM.mtp_depth() is None
-    base = vllm_adapter.Qwen38ForCausalLM.get_max_tokens_all_users(max_model_len=32704, max_num_seqs=1)
+    for method in ("ngram", "custom_class"):
+        other = SimpleNamespace(speculative_config=SimpleNamespace(method=method))
+        reject = cls.spec_plan(other, 1, 4)
+        assert isinstance(reject, plugin_spec.SpecReject) and '"method": "mtp"' in reject.reason
+    assert mtp_adapter.Qwen38MTPForCausalLM.mtp_depth() == 4 and vllm_adapter.Qwen38ForCausalLM.mtp_depth() is None
+    # the KV pool budget: one context, plus the scheduler's lookahead (k + 1) when the launch speculates
+    monkeypatch.setattr(vllm_adapter, "launch_speculative_config", lambda: None)
+    base = cls.get_max_tokens_all_users(max_model_len=32704, max_num_seqs=1)
+    assert base == 32704
+    monkeypatch.setattr(
+        vllm_adapter, "launch_speculative_config", lambda: SimpleNamespace(method="mtp", num_speculative_tokens=K)
+    )
     assert cls.get_max_tokens_all_users(max_model_len=32704, max_num_seqs=1) == base + K + 1
+
+
+def test_no_device_the_serving_class_follows_the_speculative_config() -> None:
+    assert vllm_adapter.serving_class(None) is vllm_adapter.Qwen38ForCausalLM
+    mtp = SimpleNamespace(method="mtp", num_speculative_tokens=4)
+    assert vllm_adapter.serving_class(mtp) is mtp_adapter.Qwen38MTPForCausalLM
+    for bad in (
+        SimpleNamespace(method="mtp", num_speculative_tokens=2),
+        SimpleNamespace(method="custom_class", num_speculative_tokens=4),
+        SimpleNamespace(method="ngram", num_speculative_tokens=4),
+    ):
+        with pytest.raises(vllm_adapter.Qwen38VLLMError, match=mtp_adapter.SPECULATIVE_CONFIG):
+            vllm_adapter.serving_class(bad)
+    assert mtp_adapter.SPECULATIVE_CONFIG == '{"method": "mtp", "num_speculative_tokens": 4}'
 
 
 def test_no_device_mtp_chain_config_is_the_servers_mtp_chain(tmp_path) -> None:
@@ -559,20 +586,39 @@ def test_no_device_mtp_class_meets_vllm_text_generation_checks() -> None:
         assert callable(getattr(mtp_adapter.Qwen38MTPForCausalLM, name))
 
 
-@pytest.mark.skipif(not PLUGIN, reason="the plugin's admission needs vllm_tt_plugin (the vLLM venv)")
+def _plugin_serves_checkpoint_mtp() -> bool:
+    try:
+        from vllm_tt_plugin.spec_decode import SPEC_REQUIREMENTS
+    except ImportError:
+        return False
+    return "checkpoint_mtp" in SPEC_REQUIREMENTS
+
+
+@pytest.mark.skipif(
+    not _plugin_serves_checkpoint_mtp(),
+    reason="the plugin's mtp admission needs vllm_tt_plugin with checkpoint_mtp (the vLLM venv, plugin q38fn/vllm-mtp2)",
+)
 def test_no_device_mtp_plugin_admission_resolves_the_plan() -> None:
+    """The plugin's own admission of vLLM's ``mtp`` method against the registered class (as vLLM builds it: the
+    speculative ``model`` is the target checkpoint)."""
+
     from vllm_tt_plugin.spec_admission import resolve_speculative_plan
 
-    cls = mtp_adapter.Qwen38MTPForCausalLM
+    cls = vllm_adapter.Qwen38ForCausalLM
     config = SimpleNamespace(
-        speculative_config=SimpleNamespace(
-            method="custom_class", model="vllm_tt_plugin.model_owned_drafter", num_speculative_tokens=4
-        )
+        model_config=SimpleNamespace(model="/ckpt", model_weights=""),
+        speculative_config=SimpleNamespace(method="mtp", model="/ckpt", num_speculative_tokens=4),
     )
     plan = resolve_speculative_plan(config, cls, cls.model_capabilities, 1)
     assert plan.effective_k == 4 and plan.supports_narrow_decode
-    config.speculative_config.num_speculative_tokens = 3
-    with pytest.raises(ValueError, match="supported draft lengths"):
+    for depth in (3, 5):
+        config.speculative_config.num_speculative_tokens = depth
+        with pytest.raises(ValueError, match="supported draft lengths"):
+            resolve_speculative_plan(config, cls, cls.model_capabilities, 1)
+    config.speculative_config.num_speculative_tokens = 4
+    config.speculative_config.method = "custom_class"
+    config.speculative_config.model = "vllm_tt_plugin.model_owned_drafter"
+    with pytest.raises(ValueError, match="mtp"):
         resolve_speculative_plan(config, cls, cls.model_capabilities, 1)
 
 
@@ -606,14 +652,17 @@ def test_no_device_mtp_eos_ids_are_the_sessions() -> None:
     assert VOCAB_SIZE > max(EOS_TOKEN_IDS)
 
 
-# -- the run wrapper's --mtp ------------------------------------------------------------------------------------------
+# -- the run wrapper passes vLLM's own arguments through ------------------------------------------------------------
 
 
 @pytest.mark.skipif(
     not __import__("pathlib").Path("/data/venvs/vllm-q38fn/activate-q38fn.sh").is_file(), reason="needs the vLLM venv"
 )
 @pytest.mark.parametrize("tp", [1, 2])
-def test_no_device_the_run_wrapper_mtp_4_selects_the_class_and_the_spec_config(tp) -> None:
+def test_no_device_the_run_wrapper_has_no_mtp_flag_of_its_own(tp) -> None:
+    """MTP is vLLM's --speculative-config, passed through: the wrapper sets no class override, no hf override and no
+    speculative or scheduling argument, and refuses a --mtp flag as an unknown mode."""
+
     import json
     import os
     import subprocess
@@ -623,32 +672,17 @@ def test_no_device_the_run_wrapper_mtp_4_selects_the_class_and_the_spec_config(t
     environ = {
         key: value for key, value in os.environ.items() if not key.startswith(("TT_", "QWEN38_TP", "VIRTUAL_ENV"))
     }
-
-    def run(*mtp):
-        out = subprocess.run(
-            ["bash", str(wrapper), "--tp", str(tp), *mtp, "env"], env=environ, capture_output=True, text=True, check=True
-        ).stdout
-        lines = dict(line.split("=", 1) for line in out.splitlines() if "=" in line and not line.startswith("serve:"))
-        serve = next(line for line in out.splitlines() if line.startswith("serve:"))
-        return lines, json.loads(lines["QWEN38_VLLM_LLM_KWARGS"]), serve
-
-    lines, kwargs, serve = run("--mtp", "4")
-    assert lines["QWEN38_TP"] == str(tp)
-    assert lines["TT_MODEL_CLASS_OVERRIDES"] == (
-        "Qwen4ExpForConditionalGeneration=models.demos.blackhole.qwen38_flash_next.tools.qwen38_vllm_mtp:"
-        "Qwen38MTPForCausalLM"
-    )
-    assert kwargs["speculative_config"] == {
-        "method": mtp_adapter.SPEC_METHOD,
-        "model": "vllm_tt_plugin.model_owned_drafter",
-        "num_speculative_tokens": mtp_adapter.MTP_DEPTH,
-    }
-    assert kwargs["hf_overrides"] == {"architectures": ["TTQwen4ExpForConditionalGeneration"]}
-    assert kwargs["async_scheduling"] is False and kwargs["additional_config"]["tt"]["num_command_queues"] == 2
-    for flag in ("--speculative-config", "--hf-overrides", "--no-async-scheduling"):
-        assert flag in serve
-    lines, kwargs, serve = run()  # default: MTP off, V5's launch unchanged
-    assert "TT_MODEL_CLASS_OVERRIDES" not in lines and "speculative_config" not in kwargs
-    assert "--speculative-config" not in serve
-    bad = subprocess.run(["bash", str(wrapper), "--mtp", "2", "env"], env=environ, capture_output=True)
+    out = subprocess.run(
+        ["bash", str(wrapper), "--tp", str(tp), "env"], env=environ, capture_output=True, text=True, check=True
+    ).stdout
+    lines = dict(line.split("=", 1) for line in out.splitlines() if "=" in line and not line.startswith("serve:"))
+    serve = next(line for line in out.splitlines() if line.startswith("serve:"))
+    kwargs = json.loads(lines["QWEN38_VLLM_LLM_KWARGS"])
+    assert "TT_MODEL_CLASS_OVERRIDES" not in lines
+    assert not {"speculative_config", "hf_overrides", "async_scheduling"} & set(kwargs)
+    for flag in ("--speculative-config", "--hf-overrides", "async-scheduling"):
+        assert flag not in serve
+    text = wrapper.read_text()
+    assert "TT_MODEL_CLASS_OVERRIDES" not in text and "hf-overrides" not in text
+    bad = subprocess.run(["bash", str(wrapper), "--tp", str(tp), "--mtp", "4", "env"], env=environ, capture_output=True)
     assert bad.returncode == 2

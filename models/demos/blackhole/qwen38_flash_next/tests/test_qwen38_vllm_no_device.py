@@ -335,7 +335,9 @@ def test_no_device_capabilities_are_declared_on_class_and_instance() -> None:
     assert capabilities["supports_chunked_prefill"] is False
     assert capabilities["supports_prefix_caching"] is False
     assert capabilities["supports_async_decode"] is False
-    assert "supports_spec_decode" not in capabilities  # MTP is task V7
+    # vLLM's mtp method, served by the chain's MTP layer (V9): read only when the launch has a speculative config
+    assert capabilities["supports_spec_decode"] is True
+    assert "checkpoint_mtp" in capabilities["spec_requirements"]
     assert capabilities["fabric_config"]["config"] is not None
     adapter, _ = make_adapter()
     assert adapter.model_capabilities == capabilities
@@ -867,7 +869,6 @@ def test_no_device_settings_from_the_environment(tmp_path) -> None:
 @pytest.mark.parametrize(
     "environ, message",
     [
-        ({vllm_adapter.MTP_VARIABLE: "4"}, "V7"),
         ({vllm_adapter.PREFIX_REUSE_VARIABLE: "yes"}, "0 or 1"),
         ({vllm_adapter.CHECKPOINT_VARIABLE: "/nonexistent/checkpoint"}, "local directory"),
     ],
@@ -990,7 +991,6 @@ def test_no_device_initialize_builds_through_the_chain_plan(monkeypatch, tmp_pat
 
     monkeypatch.setattr(trace_allocation_tracker, "TRACE_ALLOC_TRACKING", True)
     monkeypatch.setenv(vllm_adapter.CACHE_ROOT_VARIABLE, str(tmp_path / "cache"))
-    monkeypatch.delenv(vllm_adapter.MTP_VARIABLE, raising=False)
     monkeypatch.delenv(vllm_adapter.CHECKPOINT_VARIABLE, raising=False)
     from models.demos.blackhole.qwen38_flash_next.tools import hardware_profiles
 
@@ -1036,6 +1036,18 @@ def test_no_device_initialize_builds_through_the_chain_plan(monkeypatch, tmp_pat
     assert seen["plan"].command_queues == 2 or TP_SIZE == 4
     assert seen["checked"] and adapter.mrope and adapter.sequence.chain is chain
     assert (tmp_path / "cache" / "caches" / "bf4-experts").is_dir()
+    assert type(adapter) is vllm_adapter.Qwen38ForCausalLM and seen["plan"].config.mtp is None
+    # vLLM's mtp method (the worker loads under its config): the MTP class on the server's MTP chain
+    from models.demos.blackhole.qwen38_flash_next.tools import qwen38_vllm_mtp
+
+    speculative = SimpleNamespace(method="mtp", num_speculative_tokens=4)
+    monkeypatch.setattr(vllm_adapter, "launch_speculative_config", lambda: speculative)
+    adapter = vllm_adapter.Qwen38ForCausalLM.initialize_vllm_model(hf_config, "mesh", 1, max_seq_len=8192)
+    assert type(adapter) is qwen38_vllm_mtp.Qwen38MTPForCausalLM and seen["plan"].config.mtp == 4
+    speculative.num_speculative_tokens = 2  # spec_plan refuses it at config time; the factory refuses it too
+    with pytest.raises(vllm_adapter.Qwen38VLLMError, match="num_speculative_tokens"):
+        vllm_adapter.Qwen38ForCausalLM.initialize_vllm_model(hf_config, "mesh", 1, max_seq_len=8192)
+    monkeypatch.setattr(vllm_adapter, "launch_speculative_config", lambda: None)
     with pytest.raises(vllm_adapter.Qwen38VLLMError, match="max-num-seqs 1"):
         vllm_adapter.Qwen38ForCausalLM.initialize_vllm_model(hf_config, "mesh", 2, max_seq_len=8192)
     with pytest.raises(vllm_adapter.Qwen38VLLMError, match="optimizations"):

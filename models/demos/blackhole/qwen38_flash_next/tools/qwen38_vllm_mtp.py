@@ -1,24 +1,21 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
-"""MTP speculative decoding under vLLM (M3 task V7): :class:`Qwen38MTPForCausalLM`, depth 4, greedy.
+"""MTP speculative decoding under vLLM (M3 tasks V7, V9): :class:`Qwen38MTPForCausalLM`, depth 4, greedy.
 
 The class is :class:`~models.demos.blackhole.qwen38_flash_next.tools.qwen38_vllm.Qwen38ForCausalLM` on the chat
 server's MTP chain (``mtp=4``, sampling captured, host sampler: the server's TP1 / TP2 default), served through
-vllm-tt-plugin's spec-decode contract (``docs/SPEC_DECODE_CONTRACT.md``) with the model-owned drafter
-(``custom_class``) and the ``argmax_ids`` accept mode. It is selected with the plugin's existing class override and
-vLLM's speculative config::
+vllm-tt-plugin's spec-decode contract (``docs/SPEC_DECODE_CONTRACT.md``) with the model-owned drafter and the
+``argmax_ids`` accept mode. It is selected by vLLM's own speculative method for the checkpoint's MTP layer::
 
-    TT_MODEL_CLASS_OVERRIDES=Qwen4ExpForConditionalGeneration=models.demos.blackhole.qwen38_flash_next.tools.\
-qwen38_vllm_mtp:Qwen38MTPForCausalLM
-    --speculative-config '{"method": "custom_class", "model": "vllm_tt_plugin.model_owned_drafter",
-                           "num_speculative_tokens": 4}' --no-async-scheduling \
-    --hf-overrides '{"architectures": ["TTQwen4ExpForConditionalGeneration"]}'
+    --speculative-config '{"method": "mtp", "num_speculative_tokens": 4}'
 
-``--hf-overrides`` is needed because vLLM core's ``Qwen4ExpForConditionalGenerationConfig.verify_and_update_config``
-refuses every speculative method but its native ``mtp`` and n-gram ones; it runs while the engine config is built,
-before the plugin renames the architecture, and the TT architecture name skips it. (Without the speculative config
-the class refuses its first verify-mode decode with an error naming the missing config.)
+The registered class (``Qwen38ForCausalLM``) declares ``checkpoint_mtp`` (the plugin then routes vLLM's ``mtp`` method
+to the model's own ``propose_draft_tokens`` and never loads vLLM's ``Qwen4ExpMTP`` draft model), and its
+``initialize_vllm_model`` builds this class when the launch's speculative config asks for ``mtp``. vLLM core's
+``Qwen4ExpForConditionalGenerationConfig`` admits ``mtp``, so the checkpoint's architecture is used unchanged. The
+plugin turns asynchronous scheduling off (``supports_async_decode`` False). Depths other than 4 are refused at
+config time (the chain's traces are captured for depth 4).
 
 **Mapping.** The chain's pass loop is the contract's verify / propose cycle with no work moved:
 
@@ -68,7 +65,8 @@ from models.demos.blackhole.qwen38_flash_next.tools.qwen38_vllm import (
 logger = logging.getLogger("vllm.qwen38_flash_next.mtp")
 
 MTP_DEPTH = 4  # the server's default --mtp at TP1 / TP2; the chain's traces are captured for one depth
-SPEC_METHOD = "custom_class"
+SPEC_METHOD = "mtp"  # vLLM's method for the checkpoint's own MTP layers (vllm_tt_plugin: checkpoint_mtp)
+SPECULATIVE_CONFIG = f'{{"method": "{SPEC_METHOD}", "num_speculative_tokens": {MTP_DEPTH}}}'  # the launch argument
 ACCEPT_MODE = "argmax_ids"
 PLACEHOLDER_TOKEN_ID = -1  # the plugin's PLACEHOLDER_TOKEN_ID (vllm_tt_plugin.spec_decode)
 
@@ -97,6 +95,37 @@ def spec_types() -> Any:
     from vllm_tt_plugin import spec_decode
 
     return spec_decode
+
+
+def mtp_spec_plan(vllm_config: Any, max_num_seqs: int, requested_k: int) -> Any:
+    """The plan for vLLM's ``mtp`` method at depth exactly 4 on one sequence (the chain's verify / draft traces are
+    captured for one depth), else the refusal the plugin quotes."""
+
+    types = spec_types()
+    method = str(getattr(getattr(vllm_config, "speculative_config", None), "method", None))
+    if method != SPEC_METHOD:
+        return types.SpecReject(
+            f"the drafter is the checkpoint's MTP layer on the chain: --speculative-config '{SPECULATIVE_CONFIG}', "
+            f"not method {method!r}"
+        )
+    if max_num_seqs != 1:
+        return types.SpecReject(f"one resident sequence: --max-num-seqs 1, got {max_num_seqs}")
+    if requested_k != MTP_DEPTH:
+        return types.SpecReject(
+            f"the chain drafts {MTP_DEPTH} tokens per pass (its traces are captured for that depth)",
+            supported_k=(MTP_DEPTH,),
+        )
+    return types.SpecPlan(
+        effective_k=MTP_DEPTH,
+        lanes_per_request=1,
+        # The MTP layer, its states and traces are inside the chain's own residency plan (built at open, for the one
+        # resident sequence); vLLM's KV pool is not used, so a speculating request adds nothing to it.
+        extra_bytes_per_seq=0,
+        extra_bytes_per_token=0,
+        accept_modes=(ACCEPT_MODE,),
+        drafter_state="internal",
+        supports_narrow_decode=True,  # sampled requests decode plainly; the first step is a drafter-answered one
+    )
 
 
 @dataclass(frozen=True)
@@ -231,8 +260,7 @@ class Qwen38MTPDriver:
         if run is None or offered is None:
             raise Qwen38ChatChainError(
                 "a decode in verify mode without a published proposal: Qwen38MTPForCausalLM needs vLLM's speculative "
-                f"config (method {SPEC_METHOD!r}, num_speculative_tokens {self.drafts}); without it serve "
-                "Qwen38ForCausalLM"
+                f"config --speculative-config '{SPECULATIVE_CONFIG}'"
             )
         drafts = tuple(int(value) for value in drafts)
         if token != run.next_tokens[0] or drafts != offered[: len(drafts)]:
@@ -372,12 +400,10 @@ class Qwen38MTPForCausalLM(Qwen38ForCausalLM):
     """:class:`Qwen38ForCausalLM` on the MTP chain, speculating through the plugin's model-owned drafter (module
     docstring)."""
 
-    model_capabilities = {
-        **Qwen38ForCausalLM.model_capabilities,
-        "max_device_top_k": 0,  # sampled rows: the host sampler (the MTP chain has no device sampler)
-        "supports_spec_decode": True,
-        "spec_requirements": ["device_propose"],  # the drafter keeps its hidden state on the device
-    }
+    # The registered class's declarations (the speculative ones included): the plugin reads them off that class at
+    # config time. The MTP chain has no device sampler, so the instance declares max_device_top_k 0 (sampled rows
+    # stay on vLLM's host sampler: Qwen38ForCausalLM.__init__).
+    model_capabilities = dict(Qwen38ForCausalLM.model_capabilities)
 
     def __init__(self, sequence: Qwen38VLLMSequence, *, vllm_config: Any = None, prefix: str = "", **kwargs: Any) -> None:
         super().__init__(sequence, vllm_config=vllm_config, prefix=prefix, **kwargs)
@@ -388,39 +414,8 @@ class Qwen38MTPForCausalLM(Qwen38ForCausalLM):
         return MTP_DEPTH
 
     @classmethod
-    def get_max_tokens_all_users(cls, **kwargs: Any) -> int:
-        """The base budget plus the scheduler's speculative lookahead (``k + 1`` per sequence)."""
-
-        seqs = max(int(kwargs.get("max_num_seqs") or 1), 1)
-        return super().get_max_tokens_all_users(**kwargs) + (cls.mtp_depth() + 1) * seqs
-
-    @classmethod
     def spec_plan(cls, vllm_config: Any, max_num_seqs: int, requested_k: int) -> Any:
-        """Depth 4 for one sequence: the chain's verify / draft traces are captured for one depth."""
-
-        types = spec_types()
-        depth = cls.mtp_depth()
-        method = getattr(getattr(vllm_config, "speculative_config", None), "method", SPEC_METHOD)
-        if str(method) != SPEC_METHOD:
-            return types.SpecReject(f"the drafter is the chain's MTP layer: method {SPEC_METHOD!r}, not {method!r}")
-        if max_num_seqs != 1:
-            return types.SpecReject(f"one resident sequence: --max-num-seqs 1, got {max_num_seqs}")
-        if requested_k < depth:
-            return types.SpecReject(
-                f"the chain drafts {depth} tokens per pass (its traces are captured for that depth)",
-                supported_k=(depth,),
-            )
-        return types.SpecPlan(
-            effective_k=depth,
-            lanes_per_request=1,
-            # The MTP layer, its states and traces are inside the chain's own residency plan (built at open, for
-            # the one resident sequence); vLLM's KV pool is not used, so a speculating request adds nothing to it.
-            extra_bytes_per_seq=0,
-            extra_bytes_per_token=0,
-            accept_modes=(ACCEPT_MODE,),
-            drafter_state="internal",
-            supports_narrow_decode=True,  # sampled requests decode plainly; the first step is a drafter-answered one
-        )
+        return mtp_spec_plan(vllm_config, max_num_seqs, requested_k)
 
     # -- forward calls ---------------------------------------------------------------------------------------------
 
@@ -458,8 +453,7 @@ class Qwen38MTPForCausalLM(Qwen38ForCausalLM):
             # offered one was dropped (a non-speculable row, batch > 1).
             raise Qwen38ChatChainError(
                 "an ordinary decode while a pass is pending: Qwen38MTPForCausalLM needs vLLM's speculative config "
-                f"(method {SPEC_METHOD!r}, model 'vllm_tt_plugin.model_owned_drafter', num_speculative_tokens "
-                f"{driver.drafts}); without it serve Qwen38ForCausalLM"
+                f"--speculative-config '{SPECULATIVE_CONFIG}'"
             )
         if greedy and driver.pass_fits(position):
             self._check_decode_kwargs(kwargs)

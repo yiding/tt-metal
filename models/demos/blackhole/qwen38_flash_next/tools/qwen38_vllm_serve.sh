@@ -4,9 +4,9 @@
 #
 # Run Qwen3.8-Flash-Next under vLLM (vllm-tt-plugin) on one or two p150 cards (M3 task V5).
 #
-#   qwen38_vllm_serve.sh [--tp 1|2] serve [vllm serve arguments ...]
-#   qwen38_vllm_serve.sh [--tp 1|2] offline SCRIPT [script arguments ...]
-#   qwen38_vllm_serve.sh [--tp 1|2] env
+#   qwen38_vllm_serve.sh [--tp 1|2] [--mtp 0|4] serve [vllm serve arguments ...]
+#   qwen38_vllm_serve.sh [--tp 1|2] [--mtp 0|4] offline SCRIPT [script arguments ...]
+#   qwen38_vllm_serve.sh [--tp 1|2] [--mtp 0|4] env
 #
 # serve    `vllm serve $QWEN38_CHECKPOINT` with the arguments this port needs (below), then yours (for example
 #          --port 8241 --served-model-name q38fn).
@@ -35,6 +35,13 @@
 # --max-num-seqs 1, --no-enable-prefix-caching, --reasoning-parser qwen3 (serve only) and
 # --additional-config '{"tt": {"num_command_queues": 2, "l1_small_size": 24576, "trace_region_size": 0,
 # "sample_on_device_mode": "all"}}'. Two command queues are required: the adapter refuses any other count.
+#
+# --mtp 4 (M3 task V7; default 0): MTP speculative decoding at depth 4 (qwen38_vllm_mtp.Qwen38MTPForCausalLM, greedy
+# rows; sampled rows take vLLM's host sampler on the 1-row path, the MTP chain has no device sampler). It sets
+# TT_MODEL_CLASS_OVERRIDES to the MTP class and adds --speculative-config '{"method": "custom_class", "model":
+# "vllm_tt_plugin.model_owned_drafter", "num_speculative_tokens": 4}', --no-async-scheduling and --hf-overrides
+# '{"architectures": ["TTQwen4ExpForConditionalGeneration"]}' (vLLM core's Qwen4Exp config refuses a custom_class
+# proposer under the checkpoint's own architecture name); offline: the same three in QWEN38_VLLM_LLM_KWARGS.
 
 set -euo pipefail
 
@@ -43,9 +50,14 @@ MODEL_DIR="$(dirname "$TOOLS_DIR")"
 REPO_ROOT="$(cd "$MODEL_DIR/../../../.." && pwd)"
 
 tp=2
-if [[ "${1:-}" == "--tp" ]]; then
-    tp="${2:-}"
+mtp=0
+while [[ "${1:-}" == "--tp" || "${1:-}" == "--mtp" ]]; do
+    if [[ "$1" == "--tp" ]]; then tp="${2:-}"; else mtp="${2:-}"; fi
     shift 2 || true
+done
+if [[ "$mtp" != 0 && "$mtp" != 4 ]]; then
+    echo "qwen38_vllm_serve.sh: --mtp must be 0 or 4 (the chain's traces are captured for depth 4), got '$mtp'" >&2
+    exit 2
 fi
 if [[ "$tp" != 1 && "$tp" != 2 ]]; then
     echo "qwen38_vllm_serve.sh: --tp must be 1 or 2, got '$tp'" >&2
@@ -62,7 +74,7 @@ case "$mode" in
         fi
         ;;
     *)
-        echo "usage: qwen38_vllm_serve.sh [--tp 1|2] {serve [vllm serve args] | offline SCRIPT [args] | env}" >&2
+        echo "usage: qwen38_vllm_serve.sh [--tp 1|2] [--mtp 0|4] {serve [vllm serve args] | offline SCRIPT [args] | env}" >&2
         exit 2
         ;;
 esac
@@ -99,9 +111,18 @@ export EXTRA_MODELS_DIR="$MODEL_DIR/vllm_bundle"
 
 MAX_MODEL_LEN=32704
 TT_CONFIG='{"tt": {"num_command_queues": 2, "l1_small_size": 24576, "trace_region_size": 0, "sample_on_device_mode": "all"}}'
-export QWEN38_VLLM_LLM_KWARGS="{\"max_model_len\": $MAX_MODEL_LEN, \"max_num_seqs\": 1, \"enable_prefix_caching\": false, \"additional_config\": $TT_CONFIG}"
+SPEC_CONFIG='{"method": "custom_class", "model": "vllm_tt_plugin.model_owned_drafter", "num_speculative_tokens": 4}'
+HF_OVERRIDES='{"architectures": ["TTQwen4ExpForConditionalGeneration"]}'
+spec_kwargs=""
+spec_args=()
+if [[ "$mtp" == 4 ]]; then
+    export TT_MODEL_CLASS_OVERRIDES="Qwen4ExpForConditionalGeneration=models.demos.blackhole.qwen38_flash_next.tools.qwen38_vllm_mtp:Qwen38MTPForCausalLM"
+    spec_kwargs=", \"speculative_config\": $SPEC_CONFIG, \"hf_overrides\": $HF_OVERRIDES, \"async_scheduling\": false"
+    spec_args=(--speculative-config "$SPEC_CONFIG" --hf-overrides "$HF_OVERRIDES" --no-async-scheduling)
+fi
+export QWEN38_VLLM_LLM_KWARGS="{\"max_model_len\": $MAX_MODEL_LEN, \"max_num_seqs\": 1, \"enable_prefix_caching\": false, \"additional_config\": $TT_CONFIG$spec_kwargs}"
 serve=(vllm serve "$QWEN38_CHECKPOINT" --max-model-len "$MAX_MODEL_LEN" --max-num-seqs 1 --no-enable-prefix-caching
-    --reasoning-parser qwen3 --additional-config "$TT_CONFIG")
+    --reasoning-parser qwen3 --additional-config "$TT_CONFIG" ${spec_args[@]+"${spec_args[@]}"})
 
 cd "$REPO_ROOT"
 case "$mode" in

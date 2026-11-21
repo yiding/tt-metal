@@ -60,9 +60,9 @@ from models.demos.blackhole.qwen38_flash_next.tools.qwen38_chat_session import Q
 from models.demos.blackhole.qwen38_flash_next.tools.qwen38_vllm import (
     Qwen38ForCausalLM,
     Qwen38VLLMError,
+    Qwen38VLLMSamplingRow,
     Qwen38VLLMSequence,
     _first,
-    device_greedy_row,
 )
 
 logger = logging.getLogger("vllm.qwen38_flash_next.mtp")
@@ -71,6 +71,23 @@ MTP_DEPTH = 4  # the server's default --mtp at TP1 / TP2; the chain's traces are
 SPEC_METHOD = "custom_class"
 ACCEPT_MODE = "argmax_ids"
 PLACEHOLDER_TOKEN_ID = -1  # the plugin's PLACEHOLDER_TOKEN_ID (vllm_tt_plugin.spec_decode)
+
+
+def device_greedy_row(sampling_params: Any) -> bool:
+    """Whether the plugin's device-sampling row is greedy (the only device-routed row on the MTP chain: it has no
+    device sampler, so ``max_device_top_k`` is 0 and sampled rows stay on vLLM's host sampler). A device-routed
+    sampled or penalized row means the plugin's routing changed: refused by name."""
+
+    row = Qwen38VLLMSamplingRow.from_params(sampling_params)
+    why = row.refusal()
+    if why is not None:
+        raise Qwen38VLLMError(why)
+    if not row.greedy:
+        raise Qwen38VLLMError(
+            f"device sampling of temperature {row.temperature} on the MTP chain (no device sampler; "
+            "max_device_top_k 0 keeps sampled rows on vLLM's host sampler)"
+        )
+    return True
 
 
 def spec_types() -> Any:

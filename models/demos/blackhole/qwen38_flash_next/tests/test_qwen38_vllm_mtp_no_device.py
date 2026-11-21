@@ -604,3 +604,51 @@ def test_no_device_mtp_shutdown_leaves_the_pass_loop_before_the_close(caplog) ->
 def test_no_device_mtp_eos_ids_are_the_sessions() -> None:
     assert mtp_adapter.Qwen38MTPDriver.__dataclass_fields__["stop_ids"].default == EOS_TOKEN_IDS
     assert VOCAB_SIZE > max(EOS_TOKEN_IDS)
+
+
+# -- the run wrapper's --mtp ------------------------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(
+    not __import__("pathlib").Path("/data/venvs/vllm-q38fn/activate-q38fn.sh").is_file(), reason="needs the vLLM venv"
+)
+@pytest.mark.parametrize("tp", [1, 2])
+def test_no_device_the_run_wrapper_mtp_4_selects_the_class_and_the_spec_config(tp) -> None:
+    import json
+    import os
+    import subprocess
+    from pathlib import Path
+
+    wrapper = Path(mtp_adapter.__file__).with_name("qwen38_vllm_serve.sh")
+    environ = {
+        key: value for key, value in os.environ.items() if not key.startswith(("TT_", "QWEN38_TP", "VIRTUAL_ENV"))
+    }
+
+    def run(*mtp):
+        out = subprocess.run(
+            ["bash", str(wrapper), "--tp", str(tp), *mtp, "env"], env=environ, capture_output=True, text=True, check=True
+        ).stdout
+        lines = dict(line.split("=", 1) for line in out.splitlines() if "=" in line and not line.startswith("serve:"))
+        serve = next(line for line in out.splitlines() if line.startswith("serve:"))
+        return lines, json.loads(lines["QWEN38_VLLM_LLM_KWARGS"]), serve
+
+    lines, kwargs, serve = run("--mtp", "4")
+    assert lines["QWEN38_TP"] == str(tp)
+    assert lines["TT_MODEL_CLASS_OVERRIDES"] == (
+        "Qwen4ExpForConditionalGeneration=models.demos.blackhole.qwen38_flash_next.tools.qwen38_vllm_mtp:"
+        "Qwen38MTPForCausalLM"
+    )
+    assert kwargs["speculative_config"] == {
+        "method": mtp_adapter.SPEC_METHOD,
+        "model": "vllm_tt_plugin.model_owned_drafter",
+        "num_speculative_tokens": mtp_adapter.MTP_DEPTH,
+    }
+    assert kwargs["hf_overrides"] == {"architectures": ["TTQwen4ExpForConditionalGeneration"]}
+    assert kwargs["async_scheduling"] is False and kwargs["additional_config"]["tt"]["num_command_queues"] == 2
+    for flag in ("--speculative-config", "--hf-overrides", "--no-async-scheduling"):
+        assert flag in serve
+    lines, kwargs, serve = run()  # default: MTP off, V5's launch unchanged
+    assert "TT_MODEL_CLASS_OVERRIDES" not in lines and "speculative_config" not in kwargs
+    assert "--speculative-config" not in serve
+    bad = subprocess.run(["bash", str(wrapper), "--mtp", "2", "env"], env=environ, capture_output=True)
+    assert bad.returncode == 2

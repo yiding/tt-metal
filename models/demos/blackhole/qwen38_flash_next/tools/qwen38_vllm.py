@@ -80,9 +80,11 @@ PREFIX_REUSE_VARIABLE = "QWEN38_VLLM_PREFIX_REUSE"  # 1 (default): meet a contin
 DEVICE_SAMPLER_VARIABLE = "QWEN38_VLLM_DEVICE_SAMPLER"  # 1 (default): the chain's device sampler (the server's form)
 WARMUP_SMOKE_VARIABLE = "QWEN38_VLLM_WARMUP_SMOKE"  # 1 (default): one short prefill + decode at warmup
 MTP_VARIABLE = "QWEN38_VLLM_MTP"  # unset / 0 only: MTP under vLLM is task V7
-# PLACEHOLDER (task V8, plugin bookmark q38fn/cq2): the plugin option that opens the mesh with two command queues.
-# Its name is not settled; the adapter does not read it: it probes the opened mesh (``probe_command_queues``).
-PLUGIN_COMMAND_QUEUES_OPTION = "tt.num_command_queues"
+# The plugin option that opens the mesh with two command queues (plugin bookmark q38fn/cq2, 6779c741):
+# --additional-config '{"tt": {"num_command_queues": 2}}'; absent = ttnn's default, one queue. The plugin does not
+# pass the count to the model: launch_command_queues reads it from vLLM's current config when one is set, else the
+# adapter probes the opened mesh (probe_command_queues).
+PLUGIN_COMMAND_QUEUES_KEY = "num_command_queues"
 
 # The warmup smoke's prompt: 40 tokens (a 32-row chunk, the alignment / tail and the hand-off), then one decode.
 WARMUP_PROMPT_TOKEN_IDS = tuple(1000 + (index * 7919) % 50000 for index in range(40))
@@ -193,6 +195,38 @@ class Qwen38VLLMSettings:
             verify_locks=False,
             verify_route=self.verify_route,
         )
+
+
+def launch_command_queues() -> int | None:
+    """The queue count the plugin opened the mesh with, from vLLM's current config (``additional_config["tt"]
+    ["num_command_queues"]``, absent = 1), or None when no config is current (vLLM's worker sets one around worker
+    construction and init_device, not around load_model, so on the TT load path this is usually None) or vLLM is not
+    importable."""
+
+    try:
+        from vllm.config import get_current_vllm_config_or_none
+    except ImportError:
+        return None
+    config = get_current_vllm_config_or_none()
+    if config is None:
+        return None
+    tt_config = (getattr(config, "additional_config", None) or {}).get("tt") or {}
+    queues = tt_config.get(PLUGIN_COMMAND_QUEUES_KEY, 1)
+    if type(queues) is not int or queues not in (1, 2):  # the plugin's own check (worker.py)
+        raise Qwen38VLLMError(f"additional_config tt.{PLUGIN_COMMAND_QUEUES_KEY} must be 1 or 2, got {queues!r}")
+    return queues
+
+
+def mesh_command_queues(mesh: Any) -> int:
+    """QWEN38_VLLM_COMMAND_QUEUES is applied by the caller; then the launch config's count, else the probe."""
+
+    queues = launch_command_queues()
+    if queues is not None:
+        logger.info("qwen38: %d command queue(s) from additional_config tt.%s", queues, PLUGIN_COMMAND_QUEUES_KEY)
+        return queues
+    queues = probe_command_queues(mesh)
+    logger.info("qwen38: %d command queue(s) probed on the mesh", queues)
+    return queues
 
 
 def probe_command_queues(mesh: Any) -> int:
@@ -490,7 +524,11 @@ class Qwen38ForCausalLM:
         plan: Qwen38ChainPlan | None = None,
         mrope: bool = True,
         mesh_record: Mapping[str, Any] | None = None,
+        vllm_config: Any = None,
+        prefix: str = "",
     ) -> None:
+        # vllm_config / prefix: vLLM's registry admits a text-generation class only when __init__ takes vllm_config
+        # (interfaces_base._check_vllm_model_init); the TT path constructs through initialize_vllm_model instead.
         self.sequence = sequence
         self.settings = settings
         self.plan = plan
@@ -578,7 +616,7 @@ class Qwen38ForCausalLM:
             profile = hardware_profiles.resolve_hardware_profile(settings.hardware_profile)
         except hardware_profiles.HardwareProfileError as error:
             raise Qwen38VLLMError(f"{HARDWARE_PROFILE_VARIABLE}: {error}") from error
-        queues = settings.command_queues or probe_command_queues(mesh_device)
+        queues = settings.command_queues or mesh_command_queues(mesh_device)
         config = settings.chain_config(command_queues=queues, mtp=cls.mtp_depth())
         plan = chain_plan(config)
         for note in plan.notes:

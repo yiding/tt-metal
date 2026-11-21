@@ -654,6 +654,63 @@ def test_no_device_probe_command_queues(monkeypatch) -> None:
     assert synchronized == [("event", 1)]
 
 
+def _fake_vllm_config(monkeypatch, config) -> None:
+    import sys
+    import types
+
+    vllm = types.ModuleType("vllm")
+    vllm_config = types.ModuleType("vllm.config")
+    vllm_config.get_current_vllm_config_or_none = lambda: config
+    vllm.config = vllm_config
+    monkeypatch.setitem(sys.modules, "vllm", vllm)
+    monkeypatch.setitem(sys.modules, "vllm.config", vllm_config)
+
+
+@pytest.mark.parametrize(
+    "additional, expected",
+    [
+        (None, 1),
+        ({}, 1),
+        ({"tt": {}}, 1),
+        ({"tt": {"num_command_queues": 1}}, 1),
+        ({"tt": {"num_command_queues": 2}}, 2),
+    ],
+)
+def test_no_device_launch_command_queues_from_vllm_config(monkeypatch, additional, expected) -> None:
+    _fake_vllm_config(monkeypatch, SimpleNamespace(additional_config=additional))
+    assert vllm_adapter.launch_command_queues() == expected
+    monkeypatch.setattr(vllm_adapter, "probe_command_queues", lambda mesh: pytest.fail("probed with a config"))
+    assert vllm_adapter.mesh_command_queues(object()) == expected
+
+
+@pytest.mark.parametrize("bad", [0, 3, True, "2", 2.0])
+def test_no_device_launch_command_queues_refuses_bad_values(monkeypatch, bad) -> None:
+    _fake_vllm_config(monkeypatch, SimpleNamespace(additional_config={"tt": {"num_command_queues": bad}}))
+    with pytest.raises(vllm_adapter.Qwen38VLLMError, match="num_command_queues"):
+        vllm_adapter.launch_command_queues()
+
+
+def test_no_device_no_current_config_probes_the_mesh(monkeypatch) -> None:
+    _fake_vllm_config(monkeypatch, None)
+    assert vllm_adapter.launch_command_queues() is None
+    monkeypatch.setattr(vllm_adapter, "probe_command_queues", lambda mesh: 2)
+    assert vllm_adapter.mesh_command_queues(object()) == 2
+
+
+def test_no_device_class_meets_vllm_text_generation_checks() -> None:
+    """vLLM's registry admits the class only with __init__(vllm_config=...) and callable embed_input_ids / forward
+    (input_ids, positions) / compute_logits (interfaces_base); mirrored here without vLLM."""
+
+    import inspect
+
+    cls = vllm_adapter.Qwen38ForCausalLM
+    assert "vllm_config" in inspect.signature(cls.__init__).parameters
+    assert "prefix" in inspect.signature(cls.__init__).parameters
+    forward = inspect.signature(cls.forward).parameters
+    assert "input_ids" in forward and "positions" in forward
+    assert callable(cls.embed_input_ids) and callable(cls.compute_logits)
+
+
 def test_no_device_initialize_builds_through_the_chain_plan(monkeypatch, tmp_path) -> None:
     """The factory's wiring with the device steps stubbed: settings from the environment, the probed queue count, the
     lock proof off, the mesh adopted, the plan given to build_chain, the session checked."""
@@ -674,6 +731,7 @@ def test_no_device_initialize_builds_through_the_chain_plan(monkeypatch, tmp_pat
     monkeypatch.setenv(vllm_adapter.HARDWARE_PROFILE_VARIABLE, profile_name)
     seen: dict = {}
     chain = FakeChain()
+    monkeypatch.setattr(vllm_adapter, "launch_command_queues", lambda: None)
     monkeypatch.setattr(vllm_adapter, "probe_command_queues", lambda mesh: 1)
     monkeypatch.setattr(runtime_admission, "checkout_identity", lambda: {"identity": True})
 

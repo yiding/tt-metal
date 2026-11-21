@@ -17,11 +17,12 @@ Subcommands:
             EOS). With ``--reference DIR`` every prompt is teacher-forced over the reference's generation, so its
             positions are the reference's positions. Per position it stores (``<out>/<label>.pt``):
               - ``lse``: logsumexp of the full fp32 logits row (fp64);
-              - ``top_ids`` / ``top_vals``: its own top-K (K = ``--topk``, 256);
+              - ``top_ids`` / ``top_vals``: its own top-K (K = ``--topk``, 2048);
               - ``ref_vals``: its logits at the reference's top-K ids (teacher-forced runs);
               - ``token``: the device token row (the greedy argmax the chain itself produces);
-              - ``full``: the whole row for the first ``--full-rows`` positions of every segment (validation of the
-                compact KL; bf16 when the row is bf16-exact, which the device logits are).
+              - ``full``: the whole row for the first ``--full-rows`` positions of every segment, and (reference)
+                every row whose mass beyond its top-K exceeds ``--full-tail`` (1e-3); a compared run keeps the rows
+                its reference kept. bf16 when the row is bf16-exact (the device logits are), else fp32.
             ``--eval-set`` also runs the 13-prompt numerics evaluation set (the last prompt position + 16, full logits
             in ``qwen38_numerics``'s set layout, ``<out>/eval-set/<prompt>/logits.pt``), so each setting's KL vs the
             CPU fp32 oracle comes from the same chain and build.
@@ -38,9 +39,10 @@ exactly where a free-running greedy stream of the run would first differ.
 Compact KL: with S the reference's top-K ids, p = softmax(ref), q = softmax(run),
 ``KL_S = sum_{i in S} p_i log(p_i / q_i) + p_T log(p_T / q_T)`` with the tails p_T = 1 - sum_S p, q_T = 1 - sum_S q.
 It is the KL of the two distributions coarsened to S + one "other" bucket, a lower bound of the full KL (grouping
-never increases KL); the gap is p_T * KL(p_tail || q_tail) <= p_T * (the tail's own divergence), so it is exact to
-the order of the reference's tail mass beyond the top 256 (reported per segment: ``tail_max``) times the run's
-relative change there. ``compare`` checks it against the full rows (``full_check``).
+never increases KL); the gap is p_T * KL(p_tail || q_tail), i.e. of the order of the reference's tail mass beyond
+the top-K times the run's relative change there. Rows whose tail exceeds ``--full-tail`` are kept in full and use
+the exact KL, so the compact form is only used where p_T <= 1e-3 (``tail_beyond_topk_max_compact_rows``).
+``compare`` also reports the compact KL against the exact one on every full row (``full_check``).
 
 usage (see the lab note):
   python -m ...tools.m4.long_accuracy_gate prompts --set 262k --out prompts-262k.json
@@ -64,7 +66,8 @@ import torch
 T0 = time.monotonic()
 CHECKPOINT = Path("/data/models/Qwen3.8-Flash-Next")
 CACHE_ROOT = Path("/data/models/qwen38-cache")
-TOPK = 256
+TOPK = 2048
+FULL_TAIL = 1e-3  # keep the full row when the reference's mass beyond its top-K exceeds this
 EVAL_SET = (
     "chat", "code", "document", "fact", "json", "list", "math", "multilingual", "prose", "refactor", "sky", "story",
     "summary",
@@ -211,13 +214,22 @@ class RowSink:
         self.full: dict[int, torch.Tensor] = {}
         self.bf16_exact = True
 
-    def add(self, position: int, segment: str, token: int, row: torch.Tensor, keep_full: bool) -> None:
+    def add(self, position: int, segment: str, token: int, row: torch.Tensor, keep_full: bool,
+            full_tail: float | None = None) -> None:
+        """``keep_full``: store the whole row; ``full_tail``: also when the mass beyond the top-K exceeds it (a
+        reference run; a compared run keeps the rows its reference kept)."""
+
         row = row.float().reshape(-1)
         self.positions.append(position)
         self.segments.append(segment)
         self.tokens.append(int(token))
-        self.lse.append(float(torch.logsumexp(row.double(), dim=0)))
+        lse = float(torch.logsumexp(row.double(), dim=0))
+        self.lse.append(lse)
         top = torch.topk(row, self.topk)
+        if full_tail is not None and not keep_full:
+            keep_full = 1 - math.exp(float(torch.logsumexp(top.values.double(), dim=0)) - lse) > full_tail
+        if self.reference is not None and position in self.reference["full"]:
+            keep_full = True
         self.top_ids.append(top.indices.to(torch.int32))
         self.top_vals.append(top.values)
         if self.reference is not None:
@@ -267,6 +279,8 @@ def run_prompt(session, spec, args, reference, tokenizer) -> dict[str, Any]:
         first_of_segment.setdefault(segment, position)
         return position - first_of_segment[segment] < args.full_rows
 
+    tail = args.full_tail if reference is None else None
+
     started = time.monotonic()
     if reference is None:
         # windows + the prompt end teacher-forced, then greedy generation from the device's own token row
@@ -276,7 +290,7 @@ def run_prompt(session, spec, args, reference, tokenizer) -> dict[str, Any]:
         prefill_s = time.monotonic() - started
         for p in sorted(rows.full_logits):
             segment = segment_of.get(p, "gen")
-            sink.add(p, segment, rows.rows[p][0], rows.full_logits[p], keep(p, segment))
+            sink.add(p, segment, rows.rows[p][0], rows.full_logits[p], keep(p, segment), tail)
         token = int(rows.rows[last][0])
         generated = [token]
         decode_started = time.monotonic()
@@ -286,7 +300,7 @@ def run_prompt(session, spec, args, reference, tokenizer) -> dict[str, Any]:
                 position = len(session.committed) - 1
                 token = int(session.chain.read_token_row())
                 full = session.sampling.read_full_logits(position % RESIDUE_CLASSES)
-                sink.add(position, "gen", token, full, keep(position, "gen"))
+                sink.add(position, "gen", token, full, keep(position, "gen"), tail)
                 generated.append(token)
         session.row_unconsumed = True
         session.row_token = None
@@ -305,7 +319,7 @@ def run_prompt(session, spec, args, reference, tokenizer) -> dict[str, Any]:
         decode_s = 0.0
         for p in sorted(rows.full_logits):
             segment = segment_of.get(p, "gen")
-            sink.add(p, segment, rows.rows[p][0], rows.full_logits[p], keep(p, segment))
+            sink.add(p, segment, rows.rows[p][0], rows.full_logits[p], keep(p, segment), tail)
     meta = {"label": spec["label"], "kind": spec["kind"], "prompt_tokens": len(prompt), "windows": spec["windows"],
             "window": args.window, "generated": len(generated), "reference": args.reference,
             "seconds": round(time.monotonic() - started, 2), "prefill_s": round(prefill_s, 2),
@@ -452,7 +466,15 @@ def stats(kls: torch.Tensor, top1: torch.Tensor, top5: torch.Tensor, bitwise: to
 def compare_one(ref: dict[str, Any], run: dict[str, Any]) -> dict[str, Any]:
     if not torch.equal(ref["positions"], run["positions"]):
         raise SystemExit(f"{ref['meta']['label']}: positions differ between the reference and the run")
-    kls, p_tail = compact_kl(ref, run)
+    compact, p_tail = compact_kl(ref, run)
+    kls = compact.clone()
+    exact = torch.zeros(len(kls), dtype=torch.bool)
+    checks = []
+    for i, position in enumerate(ref["positions"].tolist()):
+        if position in ref["full"] and position in run["full"]:
+            kls[i] = full_kl(ref["full"][position], run["full"][position])
+            exact[i] = True
+            checks.append((float(kls[i]), float(compact[i]), float(p_tail[i])))
     top1 = ref["top_ids"][:, 0] == run["top_ids"][:, 0]
     top5 = torch.tensor([set(a[:5].tolist()) != set(b[:5].tolist()) for a, b in zip(ref["top_ids"], run["top_ids"])])
     bitwise = (ref["lse"] == run["lse"]) & (ref["top_vals"] == run["top_vals"]).all(1) & (
@@ -470,11 +492,9 @@ def compare_one(ref: dict[str, Any], run: dict[str, Any]) -> dict[str, Any]:
     diverge = next((k for k, i in enumerate(gen) if int(run["tokens"][i]) != int(ref["tokens"][i])), None)
     report["greedy"] = {"generated": len(gen), "first_diff": diverge,
                         "diverged_at_position": None if diverge is None else int(positions[gen[diverge]])}  # fmt: skip
-    # the compact KL against the full rows both sides kept
-    checks = []
-    for i, position in enumerate(positions.tolist()):
-        if position in ref["full"] and position in run["full"]:
-            checks.append((full_kl(ref["full"][position], run["full"][position]), float(kls[i]), float(p_tail[i])))
+    # the compact KL against the full rows both sides kept (where the full KL is used)
+    report["all"]["exact_rows"] = float(exact.double().mean())
+    report["all"]["tail_beyond_topk_max_compact_rows"] = float(p_tail[~exact].max()) if (~exact).any() else 0.0
     if checks:
         report["full_check"] = {
             "rows": len(checks),
@@ -603,6 +623,7 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--window", type=int, default=64)
     r.add_argument("--topk", type=int, default=TOPK)
     r.add_argument("--full-rows", type=int, default=4, help="full rows kept per segment (compact-KL check)")
+    r.add_argument("--full-tail", type=float, default=FULL_TAIL, help="(reference) keep rows with a larger tail")
     r.add_argument("--eval-set", action="store_true", help="also the 13-prompt set (KL vs the CPU oracle)")
     r.add_argument("--only", nargs="*", default=None, help="run only these prompt labels")
     c = sub.add_parser("compare")

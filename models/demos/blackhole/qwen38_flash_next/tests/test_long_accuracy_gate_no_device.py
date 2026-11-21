@@ -86,3 +86,23 @@ def test_prompt_plan_windows_and_prompt_end():
     assert last == 9999
     assert [p for p, _ in wanted][:2] == [2048, 2049] and len(wanted) == 128
     assert {s for _, s in wanted} == {"win2048", "win8192"}
+
+
+def test_flat_rows_are_kept_in_full_and_use_the_exact_kl():
+    g = torch.Generator().manual_seed(1)
+    a = (torch.randn(4, 2048, generator=g) * 0.3).bfloat16().float()  # flat: most mass beyond the top 32
+    b = (a + 0.2 * torch.randn(4, 2048, generator=g)).bfloat16().float()
+    positions, segments = [10, 11, 12, 13], ["gen"] * 4
+    tokens = [int(r.argmax()) for r in a]
+    sink = gate.RowSink(32, None)
+    for row, p, t in zip(a, positions, tokens):
+        sink.add(p, "gen", t, row, False, full_tail=1e-3)
+    assert set(sink.full) == set(positions)
+    ref = _record(a, positions, segments, tokens, 32, full=set(positions))
+    run = _record(b, positions, segments, tokens, 32, reference=ref)  # keeps the reference's full rows
+    assert set(run["full"]) == set(positions)
+    report = gate.compare_one(ref, run)
+    exact = sum(gate.full_kl(x, y) for x, y in zip(a, b)) / 4
+    assert abs(report["all"]["kl_mean"] - exact) < 1e-12
+    assert report["all"]["exact_rows"] == 1.0
+    assert report["full_check"]["compact_kl_mean"] < report["full_check"]["full_kl_mean"]

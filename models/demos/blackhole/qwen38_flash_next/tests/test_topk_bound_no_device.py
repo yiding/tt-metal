@@ -240,3 +240,22 @@ def test_the_off_switch_searches_the_whole_row(monkeypatch) -> None:
     assert qsa_module._topk_bound(None) == {}
     monkeypatch.setattr(qsa_module, "TOPK_BOUND", False)
     assert qsa_module._topk_bound(bound) == {}
+
+
+def test_the_fake_op_refuses_a_bound_that_cuts_an_unmasked_column() -> None:
+    """The torch fake of ``topk_large_indices`` checks the device bound instead of applying it (``torch.topk`` is not
+    stable on ties, the device's slot order does not depend on the search length): a bound that only drops masked
+    columns gives the whole-row selection; one that drops an unmasked column, or lies outside ``[k, width]``, fails."""
+
+    from models.demos.blackhole.qwen38_flash_next.tests.helpers.torch_ttnn import FP32, _topk_large_indices
+
+    blocks, complete = 2048, 700
+    row = torch.full((1, 1, 1, blocks), qsa_module.INDEXER_MASK_VALUE)
+    row[..., :complete] = torch.arange(complete, dtype=torch.float32) % 7  # valid scores with ties
+    scores = replicated(row, FP32)
+    whole = _topk_large_indices(scores, k=BLOCK_TOPK).torch_shards()[0]
+    bounded = _topk_large_indices(scores, k=BLOCK_TOPK, valid_length_tensor=u32_scalar(complete)).torch_shards()[0]
+    assert torch.equal(whole, bounded)
+    for bad in (complete - 1, BLOCK_TOPK - 1, blocks + 1):
+        with pytest.raises(AssertionError):
+            _topk_large_indices(scores, k=BLOCK_TOPK, valid_length_tensor=u32_scalar(bad))

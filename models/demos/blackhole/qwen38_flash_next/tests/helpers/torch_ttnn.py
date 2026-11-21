@@ -945,14 +945,20 @@ def make_gr_ttnn() -> SimpleNamespace:
 
 
 def _topk_large_indices(scores, *, k, valid_length=None, valid_length_tensor=None):
-    """Top-k column ids per row (sorted); ``valid_length`` (or the shard's one-element ``valid_length_tensor``, as the
-    device reads it) ranks only the first columns (the slots past it are columns past the valid length, which every
-    consumer masks). A device bound outside ``[k, width]`` is a test failure (the op would ignore it)."""
+    """Top-k column ids per row (sorted). ``valid_length`` ranks only the first columns (the slots past it are columns
+    past the valid length, which every consumer masks).
+
+    ``valid_length_tensor`` (the shard's one-element device search bound) is checked, not applied: the QSA callers
+    size it so that every column at or past it is a masked block (INDEXER_MASK_VALUE, below every valid score), and the
+    op's kept slots and their order then do not depend on the search length, ties included (checked on device by
+    ``test_topk_bound_device.py``). ``torch.topk`` is not stable on ties, so truncating here would make the fake's tie
+    order depend on the bound where the device's does not. A bound outside ``[k, width]`` (the op would ignore it) or
+    one that cuts off an unmasked column is a test failure."""
 
     assert valid_length is None or valid_length_tensor is None, "valid_length and valid_length_tensor are exclusive"
     shards = scores.torch_shards()
     bounds = (
-        [valid_length] * len(shards)
+        [None] * len(shards)
         if valid_length_tensor is None
         else [int(b.reshape(-1)[0]) for b in valid_length_tensor.torch_shards()]
     )
@@ -960,12 +966,20 @@ def _topk_large_indices(scores, *, k, valid_length=None, valid_length_tensor=Non
     for x, bound in zip(shards, bounds):
         x = x.float()
         if bound is not None:
-            if valid_length_tensor is not None:
-                assert k <= bound <= x.shape[-1], f"top-k search bound {bound} outside [{k}, {x.shape[-1]}]"
+            assert k <= bound <= x.shape[-1], f"top-k search bound {bound} outside [{k}, {x.shape[-1]}]"
+            cut = x[..., bound:]
+            assert cut.numel() == 0 or bool((cut < _TOPK_MASKED_BELOW).all()), (
+                f"top-k search bound {bound} cuts off an unmasked column (the device selection would change)"
+            )
+        if valid_length is not None:
             x = x.clone()
-            x[..., bound:] = -torch.inf
+            x[..., valid_length:] = -torch.inf
         results.append(torch.topk(x, k, dim=-1, largest=True, sorted=True).indices)
     return FakeTensor(results, U32, ROW_MAJOR)
+
+
+# a masked QSA block score (INDEXER_MASK_VALUE, -3.39e38) is below this; every valid score (a ReLU sum) is >= 0
+_TOPK_MASKED_BELOW = -1e38
 
 
 def _paged_fill_cache(cache, source, page_table, *, batch_idx):

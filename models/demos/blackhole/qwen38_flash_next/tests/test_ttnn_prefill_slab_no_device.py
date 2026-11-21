@@ -567,7 +567,7 @@ def test_qsa_slab_emulation_is_the_one_row_rule_per_row(position: int) -> None:
 
 def _qsa_fake_ttnn(monkeypatch, blocks: int):
     """A fake ttnn for the QSA slab selection: slice/concat alias like the real ones and ops refuse a freed input."""
-    freed, parts = [], []
+    freed, parts, bounds = [], [], []
     u32, rm = "uint32", "row_major"
 
     def live(*tensors):
@@ -594,7 +594,10 @@ def _qsa_fake_ttnn(monkeypatch, blocks: int):
         shape[dim] = sum(part.shape[dim] for part in tensors)
         return _AliasingTensor(shape, "concat", tensors[0].dtype, tensors[0].layout)
 
-    def topk_large_indices(masked, k):
+    def topk_large_indices(masked, k, valid_length_tensor=None):
+        if valid_length_tensor is not None:
+            live(valid_length_tensor)
+            bounds.append(valid_length_tensor)
         parts.append(made((1, 1, masked.shape[2], k), f"block_ids{len(parts)}", masked))
         return parts[-1]
 
@@ -626,7 +629,7 @@ def _qsa_fake_ttnn(monkeypatch, blocks: int):
         ),
     )
     monkeypatch.setattr(qsa_module, "ttnn", fake_ttnn)
-    return SimpleNamespace(freed=freed, parts=parts, live=live)
+    return SimpleNamespace(freed=freed, parts=parts, bounds=bounds, live=live)
 
 
 @pytest.mark.parametrize("rows", [512, 1024, 2048])
@@ -655,18 +658,27 @@ def test_qsa_slab_selection_never_frees_its_block_ids_before_use(monkeypatch, ro
         "pad": _AliasingTensor((1, 1, rows, capacity - budget), "pad"),
     }
     masks = tuple(_AliasingTensor((1, 1, block_rows, blocks), f"mask{i}") for i in range(rows // block_rows))
+    # the per-score-block top-k search bounds (W3): passed in order, owned by the chunk inputs (never freed here)
+    topk_bounds = tuple(_AliasingTensor((1, 1, 1, 1), f"topk_bound{i}") for i in range(rows // block_rows))
     result = qsa_module.Qwen38TTNNQSA._sparse_indices_slab(
         owner,
         inputs["index_query"],
         SimpleNamespace(compressed_index_cache=inputs["cache"]),
-        SimpleNamespace(block_masks=masks, row_keep_bits=inputs["keep"], row_fill=inputs["fill"]),
+        SimpleNamespace(
+            block_masks=masks,
+            row_keep_bits=inputs["keep"],
+            row_fill=inputs["fill"],
+            topk_valid_lengths=topk_bounds,
+        ),
         SimpleNamespace(rows=rows, block_offsets_rows=inputs["offsets"], sentinel_pad_rows=inputs["pad"]),
     )
     fake.live(result)
     assert result.shape == (1, 1, rows, capacity), result.shape
     assert len(fake.parts) == rows // block_rows, [part.name for part in fake.parts]
-    for tensor in (*inputs.values(), *masks):
+    for tensor in (*inputs.values(), *masks, *topk_bounds):
         assert all(tensor is not gone for gone in fake.freed), tensor.name
+    expected_bounds = list(topk_bounds) if qsa_module.TOPK_BOUND else []
+    assert [b.name for b in fake.bounds] == [b.name for b in expected_bounds], [b.name for b in fake.bounds]
     for part in fake.parts:
         times = sum(part is gone for gone in fake.freed)
         assert times == 1, (part.name, times)

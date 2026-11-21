@@ -2097,6 +2097,8 @@ class Qwen38TracedChain:
     expert_residency: dict | None = None
     # U20: the chunk traces' pipeline split (ttnn/chunk_pipeline.Qwen38ChunkPipelineSplit as a dict), None when off
     chunk_pipeline: dict | None = None
+    # U22: the chunk traces' DRAM regions' stats (placement, region, the largest block's map after the captures)
+    chunk_pipeline_regions: dict | None = None
     # An alternative prefill for the eager chain: ``prefill_runner(chain, token_ids, **chunk_prefill kwargs)`` returning
     # a Qwen38PrefillResult (the streamed layer-major prefill plugs in here); None runs the eager chunk driver.
     prefill_runner: Callable[..., Qwen38PrefillResult] | None = None
@@ -3367,6 +3369,7 @@ class Qwen38TracedChain:
                         synchronize()
                 if chunk_regions is not None:
                     chunk_regions.close()
+                    chain.chunk_pipeline_regions = chunk_regions.stats
                     marker(f"chunk-pipeline-regions-{json.dumps(chunk_regions.stats, separators=(',', ':'))}")
                 chain.chunk_capture_ms = chain.chunk_trace_id.trace.capture_ns / 1e6
                 if chain.long_chunk_trace_id is not None:
@@ -3426,6 +3429,7 @@ class Qwen38TracedChain:
                     },
                     "chunk_trace_dram_bytes_per_bank": chain.chunk_trace_dram_bytes_per_bank,
                     "snapshot_trace_dram_bytes_per_bank": chain.snapshot_trace_dram_bytes_per_bank,
+                    "chunk_pipeline_regions": chain.chunk_pipeline_regions,
                 }
                 if chain_mtp is not None:
                     chain.expert_residency["decode_segments"]["mtp"] = {

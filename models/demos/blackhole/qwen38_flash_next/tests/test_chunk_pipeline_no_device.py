@@ -4,8 +4,10 @@
 """No-device gates of the chunk pipeline (U20, ttnn/chunk_pipeline.py):
 
 * the split plan (the first offloaded layer, head pieces of near-equal layer counts, one per tail cut) and the switch;
-* the DRAM regions on a fake first-fit allocator: the tail region below the trace buffers' gap, the heads kept out of
-  it, the tail kept in it, the reservation restored, the L1 / DRAM checks at the cuts;
+* the DRAM regions on a fake first-fit allocator: the tail region at the bottom of the largest free block (U22; U20's
+  placement below the trace buffers' gap as the alternative), the heads kept out of it, the tail kept in it, the tail
+  segments' trace buffers in the headroom, the reservation restored, the largest free block whole after the captures,
+  the headroom check against the heads, the L1 / DRAM checks at the cuts;
 * the recorder's one-shot between-captures hook and cut observer, the replayer's ``between`` callback order;
 * the pipelined handle's layout checks and its whole replay;
 * the host-routed MoE's early release of the gathered hidden and the routing in a pipelined capture;
@@ -92,6 +94,20 @@ def test_switch_refuses_other_values_and_reads_the_tail_size(monkeypatch, expect
     monkeypatch.setenv(chunk_pipeline.TAIL_REGION_ENV, "0")
     with expect_error(ValueError):
         chunk_pipeline.tail_region_bytes_per_device_from_env()
+    monkeypatch.delenv(chunk_pipeline.GAP_ENV, raising=False)
+    assert chunk_pipeline.gap_bytes_per_device_from_env() == chunk_pipeline.DEFAULT_GAP_BYTES_PER_DEVICE
+    monkeypatch.setenv(chunk_pipeline.GAP_ENV, "256")
+    assert chunk_pipeline.gap_bytes_per_device_from_env() == 256 << 20
+    monkeypatch.setenv(chunk_pipeline.GAP_ENV, "-1")
+    with expect_error(ValueError):
+        chunk_pipeline.gap_bytes_per_device_from_env()
+    monkeypatch.delenv(chunk_pipeline.PLACEMENT_ENV, raising=False)
+    assert chunk_pipeline.placement_from_env() == "bottom"
+    monkeypatch.setenv(chunk_pipeline.PLACEMENT_ENV, "Top")
+    assert chunk_pipeline.placement_from_env() == "top"
+    monkeypatch.setenv(chunk_pipeline.PLACEMENT_ENV, "middle")
+    with expect_error(ValueError):
+        chunk_pipeline.placement_from_env()
 
 
 def test_filler_pages_divide_the_block() -> None:
@@ -107,8 +123,8 @@ BASE = 5_848_704  # a buffer's address minus its block's address in the allocato
 
 
 class FakeDram:
-    """One bank's first fit from the bottom over ``[0, size)`` with some fixed allocations; buffers report
-    ``BASE + address``; a separate L1 block set."""
+    """One bank's first fit from the bottom over ``[0, size)`` with some fixed allocations (:meth:`trace_buffer`: first
+    fit from the top, the dynamic trace buffers); buffers report ``BASE + address``; a separate L1 block set."""
 
     def __init__(self, size: int, fixed=()) -> None:
         self.size = size
@@ -133,14 +149,20 @@ class FakeDram:
             free.append((cursor, self.size - cursor))
         return free
 
-    def allocate(self, mesh, size: int, banks: int = 8):
+    def allocate(self, mesh, size: int, banks: int = 8, top_down: bool = False):
         candidates = [block for block in self.free() if block[1] >= size]
         if not candidates:
             raise MemoryError(f"no {size} B block")
-        address = candidates[0][0] if self.first_fit else candidates[-1][0] + candidates[-1][1] - size
+        if top_down or not self.first_fit:
+            address = candidates[-1][0] + candidates[-1][1] - size
+        else:
+            address = candidates[0][0]
         handle = next(self.handles)
         self.blocks[handle] = (address, size)
         return handle
+
+    def trace_buffer(self, size: int):
+        return self.allocate("mesh", size, top_down=True)
 
     def deallocate(self, handle) -> None:
         del self.blocks[handle]
@@ -148,11 +170,15 @@ class FakeDram:
     def address(self, handle) -> int:
         return BASE + self.blocks[handle][0]
 
-    def regions(self, tail=64 * MiB, gap=128 * MiB):
+    def largest(self) -> tuple[int, int]:
+        return max(self.free(), key=lambda block: block[1])
+
+    def regions(self, tail=64 * MiB, gap=128 * MiB, placement="bottom"):
         return chunk_pipeline.Qwen38DramRegions(
             "mesh",
             tail * 8,
             gap_bytes_per_device=gap * 8,
+            placement=placement,
             allocate=self.allocate,
             deallocate=self.deallocate,
             address=self.address,
@@ -163,18 +189,28 @@ class FakeDram:
         )
 
 
-def test_regions_put_the_tail_below_the_gap_of_the_largest_block() -> None:
+def test_regions_put_the_tail_at_the_bottom_of_the_largest_block() -> None:
     dram = FakeDram(1024 * MiB, fixed=[(0, 10 * MiB), (12 * MiB, 30 * MiB), (900 * MiB, 124 * MiB)])
     regions = dram.regions()
-    # the largest free block is [42, 900) MiB: the region ends 128 MiB below its top
+    # the largest free block is [42, 900) MiB: the region is its first 64 MiB (the used block below it)
+    assert regions.tail == (42 * MiB, 106 * MiB) and regions.block == (42 * MiB, 900 * MiB)
+    assert dram.free() == [(10 * MiB, 2 * MiB), (106 * MiB, 794 * MiB)]
+    assert regions.stats["largest_free"] == [42 * MiB, 858 * MiB] and regions.stats["placement"] == "bottom"
+
+
+def test_regions_top_placement_puts_the_tail_below_the_gap() -> None:
+    dram = FakeDram(1024 * MiB, fixed=[(0, 10 * MiB), (12 * MiB, 30 * MiB), (900 * MiB, 124 * MiB)])
+    regions = dram.regions(placement="top")
+    # U20: the region ends 128 MiB below the block's top
     assert regions.tail == (900 * MiB - 128 * MiB - 64 * MiB, 900 * MiB - 128 * MiB)
     assert dram.free() == [(10 * MiB, 2 * MiB), (42 * MiB, regions.tail[0] - 42 * MiB), (regions.tail[1], 128 * MiB)]
-    assert regions.stats["largest_free"] == [42 * MiB, 858 * MiB]
 
 
 def test_regions_refuse_a_small_largest_block_and_a_non_first_fit_allocator(expect_error) -> None:
     with expect_error(segments.Qwen38SegmentError, match="need more"):
         FakeDram(200 * MiB).regions()
+    with expect_error(ValueError, match="placement"):
+        FakeDram(1024 * MiB).regions(placement="middle")
     dram = FakeDram(1024 * MiB, fixed=[(0, 10 * MiB)])
     dram.first_fit = False
     with expect_error(segments.Qwen38SegmentError, match="not first fit"):
@@ -183,21 +219,29 @@ def test_regions_refuse_a_small_largest_block_and_a_non_first_fit_allocator(expe
 
 
 def test_regions_keep_heads_out_of_the_tail_and_the_tail_in_it() -> None:
-    dram = FakeDram(1024 * MiB, fixed=[(0, 10 * MiB)])
+    dram = FakeDram(1024 * MiB, fixed=[(0, 10 * MiB), (1000 * MiB, 24 * MiB)])
     regions = dram.regions()
     low, high = regions.tail
+    assert (low, high) == (10 * MiB, 74 * MiB)
     regions.enter_head()
-    head = dram.allocate("mesh", 5 * MiB)  # a head transient: below the region
-    assert dram.blocks[head][0] + 5 * MiB <= low
+    head = dram.allocate("mesh", 5 * MiB)  # a head transient: above the region
+    assert dram.blocks[head][0] == high
+    head_trace = dram.trace_buffer(1 * MiB)  # the head segment's trace buffer: at the top
     regions.observe_cut(SimpleNamespace(kind=segments.PAUSE, label="head 2"))
+    assert regions.head_ceiling == high + 5 * MiB  # the trace buffer is not a head tensor
     kept = dram.allocate("mesh", 1 * MiB)  # alive into the tail (the split's original, freed after the capture)
     regions.enter_tail()
-    assert all(low <= start and start + size <= high for start, size in dram.free())
+    headroom = regions.headroom_start()
+    assert headroom == 999 * MiB - 128 * MiB and regions.headroom_floor == headroom
+    # free: the region, and the headroom under the trace buffers
+    assert dram.free() == [(low, 64 * MiB), (headroom, 128 * MiB)]
     tail = dram.allocate("mesh", 3 * MiB)
     assert dram.blocks[tail] == (low, 3 * MiB)
+    tail_trace = dram.trace_buffer(1 * MiB)  # the tail segment's trace buffer: in the headroom, not in the region
+    assert dram.blocks[tail_trace][0] == 998 * MiB
     regions.observe_cut(SimpleNamespace(kind=segments.RESUME, label="moe layer 32 add"))
     dram.deallocate(tail)
-    readback = dram.allocate("mesh", 1 * MiB)  # persistent: stays in the region
+    readback = dram.allocate("mesh", 1 * MiB)  # persistent: stays at the region's bottom
     regions.finish()
     dram.deallocate(kept)
     dram.deallocate(head)
@@ -205,11 +249,112 @@ def test_regions_keep_heads_out_of_the_tail_and_the_tail_in_it() -> None:
     assert [block for block in dram.free() if low <= block[0] < high] == []
     regions.enter_head()  # a second capture
     regions.enter_tail()
-    assert dram.free() == [(low + 1 * MiB, 63 * MiB)]
+    assert dram.free() == [(low + 1 * MiB, 63 * MiB), (998 * MiB - 128 * MiB, 128 * MiB)]
     regions.finish()
     regions.close()
-    assert dram.allocated() == {(0, 10 * MiB), (low, 1 * MiB)}  # the fixed block and the readback
+    assert dram.allocated() == {(0, 10 * MiB), (1000 * MiB, 24 * MiB), (low, 1 * MiB), (999 * MiB, MiB), (998 * MiB, MiB)}
     assert regions.stats["cuts_checked"] == 2 and dram.blocks[readback] == (low, 1 * MiB)
+    # one free block again, next to the readback
+    assert dram.free() == [(low + 1 * MiB, 998 * MiB - low - 1 * MiB)]
+    assert regions.stats["after_close"]["free_blocks"] == 1
+    assert regions.stats["after_close"]["region_kept"] == [low, low + 1 * MiB]
+    del head_trace, tail_trace
+
+
+def capture_chunks(dram: FakeDram, regions, *, chunks=2, layers=4) -> None:
+    """Two chunk traces' captures on the fake allocator: per head piece a transient alive across the pause and a trace
+    buffer; per tail cut a transient, a readback that outlives the capture and a trace buffer."""
+
+    for _chunk in range(chunks):
+        regions.enter_head()
+        alive = []
+        for piece in range(layers):
+            alive.append(dram.allocate("mesh", 2 * MiB))
+            scratch = dram.allocate("mesh", 3 * MiB)
+            dram.deallocate(scratch)
+            dram.trace_buffer(MiB // 4)
+            regions.observe_cut(SimpleNamespace(kind=segments.PAUSE, label=f"head {piece}"))
+        regions.enter_tail()
+        for layer in range(layers):
+            scratch = dram.allocate("mesh", 4 * MiB)
+            dram.allocate("mesh", MiB // 8)  # the readback
+            dram.deallocate(scratch)
+            dram.trace_buffer(MiB // 4)
+            regions.observe_cut(SimpleNamespace(kind=segments.HOST_ROUTED, label=f"moe layer {layer}"))
+        regions.finish()
+        for handle in alive:
+            dram.deallocate(handle)
+    regions.close()
+
+
+@pytest.mark.parametrize("placement", ["bottom", "top"])
+def test_regions_leave_the_largest_block_whole_with_the_bottom_placement(placement) -> None:
+    """U22: what the tails keep sits next to the used memory below the block, the trace buffers at its top, so the
+    largest free block after the captures is the block less what the captures keep. U20's top placement splits it."""
+
+    fixed = [(0, 10 * MiB), (1000 * MiB, 24 * MiB)]
+    reference = FakeDram(1024 * MiB, fixed=fixed)
+    capture_chunks(reference, _NoRegions(reference))
+    dram = FakeDram(1024 * MiB, fixed=fixed)
+    regions = dram.regions(placement=placement)
+    capture_chunks(dram, regions)
+    kept = sum(size for _start, size in dram.allocated()) - sum(size for _start, size in fixed)
+    assert kept == sum(size for _start, size in reference.allocated()) - sum(size for _start, size in fixed)
+    lowest_trace_buffer = min(start for start, _size in dram.allocated() if start >= 900 * MiB)
+    if placement == "bottom":
+        # the readbacks packed at the block's bottom (a scratch-sized hole under them, as without the pipeline), the
+        # rest one block up to the trace buffers
+        low, high = regions.tail
+        kept_low, kept_high = regions.stats["after_close"]["region_kept"]
+        assert low <= kept_low and kept_high <= low + 6 * MiB
+        assert dram.largest() == (kept_high, lowest_trace_buffer - kept_high)
+        assert dram.largest()[1] >= reference.largest()[1]
+        assert regions.head_ceiling <= regions.headroom_floor
+    else:
+        assert dram.largest()[1] < reference.largest()[1] - 100 * MiB  # split by the readbacks mid-block
+
+
+class _NoRegions:
+    """The pipeline off: no regions, the same allocations."""
+
+    def __init__(self, dram) -> None:
+        pass
+
+    def enter_head(self) -> None:
+        pass
+
+    enter_tail = finish = close = enter_head
+
+    def observe_cut(self, cut) -> None:
+        pass
+
+
+def test_regions_refuse_a_headroom_below_a_head_tensor(expect_error) -> None:
+    dram = FakeDram(1024 * MiB, fixed=[(0, 10 * MiB)])
+    regions = dram.regions(gap=128 * MiB)
+    regions.enter_head()
+    big = dram.allocate("mesh", 850 * MiB)  # a head tensor alive at its cut, freed before the split
+    regions.observe_cut(SimpleNamespace(kind=segments.PAUSE, label="head 1"))
+    dram.deallocate(big)
+    regions.enter_tail()  # its headroom [896, 1024) MiB covers the head tensor's top
+    regions.finish()
+    with expect_error(segments.Qwen38SegmentError, match="headroom"):
+        regions.close()
+
+
+def test_regions_accept_trace_buffers_in_the_headroom_only(expect_error) -> None:
+    dram = FakeDram(1024 * MiB)
+    regions = dram.regions()
+    regions.enter_head()
+    regions.enter_tail()
+    dram.trace_buffer(MiB)
+    regions.observe_cut(SimpleNamespace(kind=segments.HOST_ROUTED, label="moe layer 32"))
+    stray = next(dram.handles)
+    dram.blocks[stray] = (regions.tail[1], MiB)  # in the heads' part (impossible with the fillers: forced here)
+    with expect_error(segments.Qwen38SegmentError, match="outside the tail region"):
+        regions.observe_cut(SimpleNamespace(kind=segments.HOST_ROUTED, label="moe layer 33"))
+    dram.deallocate(stray)
+    regions.finish()
 
 
 def test_regions_flag_l1_alive_at_interleaved_cuts_only(expect_error) -> None:
@@ -233,7 +378,7 @@ def test_regions_flag_dram_on_the_wrong_side(expect_error) -> None:
     regions.enter_head()
     regions.enter_tail()
     stray = next(dram.handles)
-    dram.blocks[stray] = (0, MiB)  # (impossible with the fillers: forced here)
+    dram.blocks[stray] = (regions.tail[1], MiB)  # (impossible with the fillers: forced here)
     with expect_error(segments.Qwen38SegmentError, match="outside the tail region"):
         regions.observe_cut(SimpleNamespace(kind=segments.HOST_ROUTED, label="moe layer 33"))
     dram.deallocate(stray)

@@ -58,14 +58,21 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.segments import (
 )
 
 CHUNK_PIPELINE_ENV = "QWEN38_CHUNK_PIPELINE"
-# The tail region's size per device (MiB): every chunk trace's tail transients, the tail segments' trace buffers and
-# the readbacks are captured inside it.
+# The tail region's size per device (MiB): every chunk trace's tail transients and the readbacks (the tail tensors that
+# outlive their capture) are captured inside it.
 TAIL_REGION_ENV = "QWEN38_CHUNK_PIPELINE_TAIL_MIB"
 DEFAULT_TAIL_REGION_BYTES_PER_DEVICE = 512 << 20
-# Free DRAM kept above the tail region for the trace buffers captured after it is placed (top down): the heads'
-# segments and every later capture (MTP, snapshot); measured chunk + MTP traces at TP1 / TP2 are about 0.25 GB / device.
+# The top of the largest free block kept free while a tail is captured (MiB per device), for the tail segments' trace
+# buffers (top down; measured chunk + MTP traces at TP1 / TP2 are about 0.25 GB / device in all, the tail segments of
+# one chunk trace less). It must stay above the heads' transients (checked at ``close``).
+GAP_ENV = "QWEN38_CHUNK_PIPELINE_GAP_MIB"
 DEFAULT_GAP_BYTES_PER_DEVICE = 1 << 30
-# Room the heads' transients need at least below the tail region (per bank).
+# Where the tail region goes in the largest free block: ``bottom`` (U22, default: the tail's persistent tensors abut
+# the used memory below the block, so nothing splits it once the region is released) or ``top`` (U20: below the gap
+# under the block's top; the readbacks are left mid-block).
+PLACEMENT_ENV = "QWEN38_CHUNK_PIPELINE_PLACEMENT"
+PLACEMENTS = ("bottom", "top")
+# Room the heads' transients need at least next to the tail region (per bank).
 MIN_HEAD_BYTES_PER_BANK = 64 << 20
 BACKBONE_LAYERS = 48
 SPLIT_PAUSE = "pipeline split"
@@ -85,14 +92,29 @@ def chunk_pipeline_from_env() -> bool:
     raise ValueError(f"{CHUNK_PIPELINE_ENV} must be 0 or 1, got {value!r}")
 
 
-def tail_region_bytes_per_device_from_env() -> int:
-    value = os.environ.get(TAIL_REGION_ENV, "").strip()
+def _mib_from_env(name: str, default: int) -> int:
+    value = os.environ.get(name, "").strip()
     if not value:
-        return DEFAULT_TAIL_REGION_BYTES_PER_DEVICE
+        return default
     mib = float(value)
     if mib <= 0:
-        raise ValueError(f"{TAIL_REGION_ENV} must be positive, got {value!r}")
+        raise ValueError(f"{name} must be positive, got {value!r}")
     return int(mib * (1 << 20))
+
+
+def tail_region_bytes_per_device_from_env() -> int:
+    return _mib_from_env(TAIL_REGION_ENV, DEFAULT_TAIL_REGION_BYTES_PER_DEVICE)
+
+
+def gap_bytes_per_device_from_env() -> int:
+    return _mib_from_env(GAP_ENV, DEFAULT_GAP_BYTES_PER_DEVICE)
+
+
+def placement_from_env() -> str:
+    value = os.environ.get(PLACEMENT_ENV, "").strip().lower() or PLACEMENTS[0]
+    if value not in PLACEMENTS:
+        raise ValueError(f"{PLACEMENT_ENV} must be one of {PLACEMENTS}, got {value!r}")
+    return value
 
 
 @dataclass(frozen=True)
@@ -203,22 +225,31 @@ class Qwen38DramRegions:
     """The chunk traces' two DRAM regions while they are captured (see the module docstring).
 
     Layout (per bank, the allocator view's addresses; the allocator places buffers first fit from the bottom and, with
-    ``trace_region_size=0``, trace buffers first fit from the top, each above every live trace's DRAM activity)::
+    ``trace_region_size=0``, trace buffers first fit from the top, each above every live trace's DRAM activity), in the
+    largest free block ``[base, top)``, placement ``bottom`` (default)::
 
-        low addresses: ... heads' transients ... | tail region | gap (trace buffers) | ... high addresses
+        used | tail region | heads' transients ... free ... | headroom (trace buffers) | top
 
-    The **tail region** ``tail = [low, high)`` sits at the top of the largest free block less a ``gap`` kept free for
-    the trace buffers captured from here on (heads' segments; the traces captured after the chunk traces). It stays
-    *reserved* (held by fillers) except while a tail is captured, so the heads' transients go below it.
-    :meth:`enter_tail` (between the split's segment captures) fills every free block -- all outside the region then
-    -- and drops the reservation: only the region's free parts are left for the tail's transients (bottom up) and its
-    segments' trace buffers (top down). :meth:`finish` (after the capture) re-reserves the region's free parts while
-    everything else is still filled, then drops the outside fillers. :meth:`close` (after the last chunk capture)
-    drops the reservation. Nothing here allocates or frees inside a trace capture (the trace buffers' high-water
-    check counts every DRAM allocation and deletion made during one).
+    The **tail region** ``tail = [low, high)`` starts at the bottom of the largest free block (``low = base``: the
+    memory below is in use). It stays *reserved* (held by fillers) except while a tail is captured, so the heads'
+    transients go above it. :meth:`enter_tail` (between the split's segment captures) fills every free block except the
+    region and the top ``gap`` of the block (the *headroom*, above the heads' transients) and drops the reservation:
+    the tail's transients go bottom up into the region and its segments' trace buffers top down into the headroom.
+    :meth:`finish` (after the capture) re-reserves the region's free parts while everything else is still filled, then
+    drops the outside fillers. :meth:`close` (after the last chunk capture) drops the reservation: what the tails
+    keep (readbacks, outputs) sits at the bottom of the block, next to the used memory, and the rest of the region
+    joins the free block again (U22). Nothing here allocates or frees inside a trace capture (the trace buffers'
+    high-water check counts every DRAM allocation and deletion made during one).
+
+    Placement ``top`` (U20) puts the region ``gap`` below the block's top instead and fills everything outside it at
+    the split (the tail segments' trace buffers go to the region's top); what the tails keep is left mid-block.
+
+    The headroom is safe for the tails only above every head tensor that lives across a head cut (another chunk's
+    tail runs there): :meth:`observe_cut` records the heads' highest such block and :meth:`close` checks it against
+    the lowest headroom.
 
     :meth:`fill_free` is placement-independent (every free block gets a filler of exactly its size, largest first, and
-    nothing may be left free); the region's placement checks every filler's address.
+    nothing may be left free); the region's placement and the split's partial fill check every filler's address.
 
     :meth:`observe_cut` (the recorder's cut observer) checks that no L1 / L1-small tensor allocated in the capture is
     alive at a cut where another chunk's segments are queued, and that every DRAM block the capture allocated and
@@ -230,6 +261,7 @@ class Qwen38DramRegions:
         tail_bytes_per_device: int | None = None,
         *,
         gap_bytes_per_device: int | None = None,
+        placement: str | None = None,
         allocate: Callable[[Any, int, int], Any] = allocate_filler,
         deallocate: Callable[[Any], None] = ttnn.deallocate,
         address: Callable[[Any], int] = lambda tensor: int(tensor.buffer_address()),
@@ -249,11 +281,21 @@ class Qwen38DramRegions:
         if tail_bytes_per_device is None:
             tail_bytes_per_device = tail_region_bytes_per_device_from_env()
         if gap_bytes_per_device is None:
-            gap_bytes_per_device = DEFAULT_GAP_BYTES_PER_DEVICE
+            gap_bytes_per_device = gap_bytes_per_device_from_env()
+        self.placement = placement_from_env() if placement is None else placement
+        if self.placement not in PLACEMENTS:
+            raise ValueError(f"the tail region's placement must be one of {PLACEMENTS}, got {self.placement!r}")
         unit = FILLER_PAGE_BYTES
         per_bank = -(-int(tail_bytes_per_device) // (self.num_banks * unit)) * unit
         gap = -(-int(gap_bytes_per_device) // (self.num_banks * unit)) * unit
-        self.stats = {"tail_bytes_per_bank": per_bank, "gap_bytes_per_bank": gap, "fillers": 0, "cuts_checked": 0}
+        self.gap = gap
+        self.stats = {
+            "placement": self.placement,
+            "tail_bytes_per_bank": per_bank,
+            "gap_bytes_per_bank": gap,
+            "fillers": 0,
+            "cuts_checked": 0,
+        }
         self._offset = self._measure_offset()
         free = self._free_blocks(mesh_device)
         if not free:
@@ -264,9 +306,11 @@ class Qwen38DramRegions:
                 f"the largest free DRAM block holds {size} B per bank: the tail region ({per_bank}), the trace buffers' "
                 f"gap ({gap}) and the heads ({MIN_HEAD_BYTES_PER_BANK}) need more"
             )
-        low = (base + size - gap - per_bank) // unit * unit
-        if low < base:
+        self.block = (base, base + size)
+        if self.placement == "bottom":
             low = base
+        else:
+            low = max(base, (base + size - gap - per_bank) // unit * unit)
         # Place the reservation at ``low``: fill every free block below it exactly (first fit from the bottom puts each
         # filler at its block, ascending), then the reservation lands at ``low``; the temporary fillers go.
         temporary: list[Any] = []
@@ -291,6 +335,10 @@ class Qwen38DramRegions:
         self.interleaved_kinds: frozenset[str] = frozenset({PAUSE, RESUME})
         self._entry_dram: frozenset | None = None
         self._entry_l1: dict | None = None
+        # the highest end of a head block alive at a head cut, the lowest headroom a tail was captured with
+        self.head_ceiling = 0
+        self.headroom_floor: int | None = None
+        self._headroom: int | None = None
         self.stats.update({"tail_low": low, "tail_high": low + per_bank, "largest_free": [base, size]})
 
     def _measure_offset(self) -> int:
@@ -357,17 +405,59 @@ class Qwen38DramRegions:
         self._entry_dram = self._allocated_blocks(self.mesh_device)
         self.side = "head"
 
+    def _top_free_block(self) -> tuple[int, int] | None:
+        """The largest free block above the tail region in the original largest block (the heads' transients below
+        it, the trace buffers captured so far above it)."""
+
+        high = self.tail[1]
+        top = self.block[1]
+        above = [block for block in self._free_blocks(self.mesh_device) if high <= block[0] < top]
+        return max(above, key=lambda block: (block[1], block[0])) if above else None
+
+    def headroom_start(self) -> int:
+        """Placement ``bottom``: where the split's headroom starts (the top ``gap`` of :meth:`_top_free_block`)."""
+
+        block = self._top_free_block()
+        if block is None:
+            raise Qwen38SegmentError(f"no free DRAM above the tail region {self.tail} for the tail's trace buffers")
+        start, size = block
+        return max(start, start + size - self.gap)
+
     def enter_tail(self) -> None:
-        """At the split: fill everything outside the tail region, then free the region's reservation."""
+        """At the split: fill everything outside the tail region (placement ``bottom``: but the headroom), then free
+        the region's reservation."""
 
         if self.side != "head":
             raise Qwen38SegmentError(f"the chunk pipeline's tail region entered from {self.side!r}")
-        self._outside = self.fill_free()
+        if self.placement == "bottom":
+            headroom = self.headroom_start()
+            fillers: list[Any] = []
+            try:
+                # ascending, each exactly its block's part below the headroom: first fit puts each at its block
+                for start, size in sorted(self._free_blocks(self.mesh_device)):
+                    end = min(start + size, headroom)
+                    if start < end:
+                        fillers.append(self._placed(end - start, start))
+            except BaseException:
+                self._release(fillers)
+                raise
+            self._outside = fillers
+            self.headroom_floor = headroom if self.headroom_floor is None else min(self.headroom_floor, headroom)
+        else:
+            headroom = None
+            self._outside = self.fill_free()
         reserved, self._reserved = self._reserved, []
         self._release(reserved)
-        stray = [block for block in self._free_blocks(self.mesh_device) if not self.inside(block[0], sum(block))]
+        stray = [
+            block
+            for block in self._free_blocks(self.mesh_device)
+            if not (self.inside(block[0], sum(block)) or (headroom is not None and block[0] >= headroom))
+        ]
         if stray:
-            raise Qwen38SegmentError(f"free DRAM {stray[:4]} outside the tail region {self.tail} at the split")
+            raise Qwen38SegmentError(
+                f"free DRAM {stray[:4]} outside the tail region {self.tail} (headroom from {headroom}) at the split"
+            )
+        self._headroom = headroom
         self._entry_dram = self._entry_dram | self._allocated_blocks(self.mesh_device)
         self.side = "tail"
 
@@ -389,23 +479,60 @@ class Qwen38DramRegions:
             outside, self._outside = self._outside, []
             self._release(outside)
             self.side = None
+            self._headroom = None
             self._entry_dram = self._entry_l1 = None
 
     def close(self) -> None:
-        """After the last chunk capture: the tail region is free memory again."""
+        """After the last chunk capture: the tail region is free memory again. Placement ``bottom``: check that every
+        headroom was above the heads' tensors that live across their cuts, and record the block's map."""
 
         reserved, self._reserved = self._reserved, []
         self._release(reserved)
+        if self.headroom_floor is not None:
+            self.stats.update({"head_ceiling": self.head_ceiling, "headroom_floor": self.headroom_floor})
+            if self.head_ceiling > self.headroom_floor:
+                raise Qwen38SegmentError(
+                    f"chunk pipeline: a head tensor alive at a head cut ends at {self.head_ceiling}, above the tails' "
+                    f"headroom from {self.headroom_floor}: a tail's transients may overwrite it (lower "
+                    f"{GAP_ENV} or {TAIL_REGION_ENV})"
+                )
+        self.stats["after_close"] = self.block_map()
+
+    def block_map(self, count: int = 4) -> dict:
+        """The largest free block's original range now: its ``count`` largest free blocks and the allocated span
+        inside the tail region (what the tails keep)."""
+
+        base, top = self.block
+        low, high = self.tail
+        free = [block for block in self._free_blocks(self.mesh_device) if base <= block[0] < top]
+        kept = [block for block in self._allocated_blocks(self.mesh_device) if low <= block[0] < high]
+        return {
+            "free": sorted(free, key=lambda block: -block[1])[:count],
+            "free_blocks": len(free),
+            "region_kept": [min(block[0] for block in kept), max(sum(block) for block in kept)] if kept else None,
+            "region_kept_bytes": sum(block[1] for block in kept),
+        }
 
     def observe_cut(self, cut) -> None:
         """The recorder's cut observer: no L1 tensor of the capture alive at a cut; the capture's live DRAM blocks on
-        the current side (the readbacks and the tail segments' trace buffers are allocated in the tail region)."""
+        the current side (the readbacks in the tail region; the tail segments' trace buffers there too, or in the
+        headroom with placement ``bottom``). Placement ``bottom``: a head cut raises :attr:`head_ceiling`."""
 
         if self.side is None:
             return
         label = getattr(cut, "label", cut)
-        check = self.outside if self.side == "head" else self.inside
         new = self._allocated_blocks(self.mesh_device) - self._entry_dram
+        if self.side == "head":
+            check = self.outside
+            if self.placement == "bottom":
+                # the heads' tensors are below the top free block, the trace buffers above it
+                top = self._top_free_block()
+                below = [sum(block) for block in new if top is None or block[0] < top[0]]
+                self.head_ceiling = max([self.head_ceiling, *below])
+        elif self._headroom is None:
+            check = self.inside
+        else:  # the tail segments' trace buffers are in the headroom (and nothing of a head is)
+            check = lambda start, end: self.inside(start, end) or start >= self._headroom  # noqa: E731
         stray = sorted(block for block in new if not check(block[0], block[0] + block[1]))
         if stray:
             raise Qwen38SegmentError(
@@ -497,8 +624,12 @@ def pipelined(handle: Any) -> bool:
 
 __all__ = [
     "CHUNK_PIPELINE_ENV",
+    "DEFAULT_GAP_BYTES_PER_DEVICE",
     "DEFAULT_TAIL_REGION_BYTES_PER_DEVICE",
+    "GAP_ENV",
     "HEAD_PAUSE_PREFIX",
+    "PLACEMENT_ENV",
+    "PLACEMENTS",
     "SPLIT_PAUSE",
     "TAIL_REGION_ENV",
     "Qwen38ChunkPipelineSplit",
@@ -508,7 +639,9 @@ __all__ = [
     "chunk_pipeline_from_env",
     "dram_free_blocks",
     "filler_page_bytes",
+    "gap_bytes_per_device_from_env",
     "pipelined",
+    "placement_from_env",
     "plan_chunk_pipeline_split",
     "tail_region_bytes_per_device_from_env",
 ]

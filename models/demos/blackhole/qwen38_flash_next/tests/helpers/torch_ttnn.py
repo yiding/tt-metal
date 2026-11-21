@@ -974,7 +974,7 @@ def _topk_large_indices(scores, *, k, valid_length=None, valid_length_tensor=Non
     op's kept slots and their order then do not depend on the search length, ties included (checked on device by
     ``test_topk_bound_device.py``). ``torch.topk`` is not stable on ties, so truncating here would make the fake's tie
     order depend on the bound where the device's does not. A bound outside ``[k, width]`` (the op would ignore it) or
-    one that cuts off an unmasked column is a test failure."""
+    one that cuts off an unmasked column is a test failure, as is an unwritten indexer column (NaN) below it."""
 
     assert valid_length is None or valid_length_tensor is None, "valid_length and valid_length_tensor are exclusive"
     shards = scores.torch_shards()
@@ -988,10 +988,17 @@ def _topk_large_indices(scores, *, k, valid_length=None, valid_length_tensor=Non
         x = x.float()
         if bound is not None:
             assert k <= bound <= x.shape[-1], f"top-k search bound {bound} outside [{k}, {x.shape[-1]}]"
-            cut = x[..., bound:]
-            assert cut.numel() == 0 or bool((cut < _TOPK_MASKED_BELOW).all()), (
+            searched, cut = x[..., :bound], x[..., bound:]
+            # NaN = a column the bounded indexer left unwritten (``_indexer_score_dsa`` with ``kv_len_tensor``): the
+            # device never reads it below the bound, and past the bound it stands for a masked block, whose score is
+            # INDEXER_MASK_VALUE (the bf16 lowest, as a masked add of any valid score rounds to).
+            assert not bool(torch.isnan(searched).any()), (
+                f"top-k search bound {bound} covers a column the indexer did not write"
+            )
+            assert cut.numel() == 0 or bool(((cut < _TOPK_MASKED_BELOW) | torch.isnan(cut)).all()), (
                 f"top-k search bound {bound} cuts off an unmasked column (the device selection would change)"
             )
+            x = torch.cat([searched, torch.nan_to_num(cut, nan=torch.finfo(torch.bfloat16).min)], dim=-1)
         if valid_length is not None:
             x = x.clone()
             x[..., valid_length:] = -torch.inf

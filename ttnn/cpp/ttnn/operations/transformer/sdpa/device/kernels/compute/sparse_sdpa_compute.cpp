@@ -126,6 +126,11 @@ void kernel_main() {
     constexpr uint32_t cb_k_scale_bcast = get_compile_time_arg_val(sparse_sdpa::compute_ct_arg::CB_K_SCALE_BCAST);
     constexpr uint32_t cb_k_latent_tile = get_compile_time_arg_val(sparse_sdpa::compute_ct_arg::CB_K_LATENT_TILE);
     constexpr uint32_t cb_k_rope_tile = get_compile_time_arg_val(sparse_sdpa::compute_ct_arg::CB_K_ROPE_TILE);
+    constexpr uint32_t key_splits = get_compile_time_arg_val(sparse_sdpa::compute_ct_arg::KEY_SPLITS);
+    constexpr uint32_t cb_part_out = get_compile_time_arg_val(sparse_sdpa::compute_ct_arg::CB_PART_OUT);
+    constexpr uint32_t cb_recv_max = get_compile_time_arg_val(sparse_sdpa::compute_ct_arg::CB_RECV_MAX);
+    constexpr uint32_t cb_recv_sum = get_compile_time_arg_val(sparse_sdpa::compute_ct_arg::CB_RECV_SUM);
+    constexpr uint32_t cb_recv_out = get_compile_time_arg_val(sparse_sdpa::compute_ct_arg::CB_RECV_OUT);
 
     constexpr uint32_t qsb =
         get_compile_time_arg_val(sparse_sdpa::compute_ct_arg::QUERY_SUBBLOCK);  // query tile-rows per DST group
@@ -143,7 +148,8 @@ void kernel_main() {
     CircularBuffer k_rm_cb(cb_k_rm), scale_bcast_cb(cb_k_scale_bcast);
     CircularBuffer latent_tile_cb(cb_k_latent_tile), rope_tile_cb(cb_k_rope_tile);
 
-    const uint32_t tok_count = get_arg_val<uint32_t>(1);
+    const uint32_t tok_count = get_arg_val<uint32_t>(sparse_sdpa::core_arg::TOK_COUNT);
+    const uint32_t split_index = key_splits > 1 ? get_arg_val<uint32_t>(sparse_sdpa::core_arg::SPLIT_INDEX) : 0;
 
     // Q tilize is the first operation, so startup must configure raw-Q -> tiled-Q.
     compute_kernel_hw_startup(cb_q_rm, cb_q_in);
@@ -162,7 +168,13 @@ void kernel_main() {
             cb_ctrl, /*tile=*/0, /*element_offset=*/sparse_sdpa::control_message::ACTIVE_CHUNKS);
         const uint32_t num_valid_keys =
             ckernel::read_tile_value(cb_ctrl, /*tile=*/0, /*element_offset=*/sparse_sdpa::control_message::VALID_KEYS);
+        const uint32_t nonempty_splits = ckernel::read_tile_value(
+            cb_ctrl, /*tile=*/0, /*element_offset=*/sparse_sdpa::control_message::NONEMPTY_SPLITS);
         ctrl_cb.pop_front(1);
+        if (key_splits > 1 && num_active_chunks == 0) {
+            q_in_cb.pop_front(Sqt * DHt);  // an empty split: nothing to contribute for this token
+            continue;
+        }
 
         // Flash running state, ping-pong. Reset every token; all buffers start empty.
         CircularBuffer max_prev(cb_max_a), max_cur(cb_max_b);
@@ -491,7 +503,7 @@ void kernel_main() {
             sum_cur.push_back(Sqt);
             out_cur.push_back(Sqt * vDHt);
 
-            if (is_last) {
+            if (is_last && key_splits == 1) {
                 // Finalize: row-sum (matmul vs col-identity) -> recip -> out *= 1/sum -> cb_out_im.
                 // normalize_row_streaming is DST-safe for any sbh, so it does all Sqt rows in one call.
                 normalize_row_streaming<
@@ -523,6 +535,102 @@ void kernel_main() {
         }
 
         q_in_cb.pop_front(Sqt * DHt);  // Q reused across all chunks; drop it so >1 token/core stays clean
+
+        if constexpr (key_splits > 1) {
+            // The local partial is the running state (max_prev, sum_prev, out_prev after the last swap). Merge the
+            // partials of the splits below us in the tree (level order, see sparse_sdpa_common.hpp key_split), then
+            // send the result up (split != 0) or normalize it (split 0). The chunk loop's last swap left the state
+            // in the *_prev buffers (pushed); *_cur are empty.
+            CircularBuffer recv_max(cb_recv_max), recv_sum(cb_recv_sum), recv_out(cb_recv_out);
+            for (uint32_t level = 0;
+                 ((split_index >> level) & 1u) == 0 && split_index + (1u << level) < nonempty_splits;
+                 ++level) {
+                // new max = max(prev, recv); cur = prev * exp((prev_max - max)*scale) + recv * exp((recv_max -
+                // max)*scale), for the unnormalized output and the partial row-sum alike.
+                reconfig_data_format(cb_max_a, cb_max_b);
+                pack_reconfig_data_format(cb_max_a);
+                configure_single_tile_pack(max_cur.get_cb_id());
+                max_block_sfpi(max_prev.get_cb_id(), cb_recv_max, max_cur.get_cb_id(), Sqt);
+                sum_cur.reserve_back(Sqt);
+                out_cur.reserve_back(Sqt * vDHt);
+                recv_sum.wait_front(Sqt);
+                recv_out.wait_front(Sqt * vDHt);
+                for (uint32_t qg = 0; qg < q_groups; ++qg) {
+                    for (uint32_t side = 0; side < 2; ++side) {
+                        const uint32_t in_max = side == 0 ? max_prev.get_cb_id() : cb_recv_max;
+                        const uint32_t in_sum = side == 0 ? sum_prev.get_cb_id() : cb_recv_sum;
+                        const uint32_t in_out = side == 0 ? out_prev.get_cb_id() : cb_recv_out;
+                        exp_packthread_tile_init<EXP_APPROX_MODE>();
+                        corr_cb.reserve_back(qsb);
+                        sub_exp_first_col_blocks<false, scale_fp32>(in_max, max_cur.get_cb_id(), cb_corr, qg, qsb);
+                        corr_cb.push_back(qsb);
+                        PACK((llk_pack_init<ckernel::PackMode::Default, false, false, false>(
+                            out_cur.get_cb_id(), dst_size)));
+                        pack_reconfig_l1_acc(side);  // side 0 writes cur, side 1 accumulates onto it
+                        salad_correct_fused<qsb, vDHt, dst_size>(
+                            in_out,
+                            in_sum,
+                            cb_corr,
+                            out_cur.get_cb_id(),
+                            sum_cur.get_cb_id(),
+                            /*ob_q_subblock=*/0,
+                            /*sum_q_subblock=*/qg,
+                            /*write_q_subblock=*/qg);
+                        pack_reconfig_l1_acc(0);
+                        corr_cb.pop_front(qsb);
+                        CircularBuffer(in_out).pop_front(qsb * vDHt);
+                    }
+                }
+                max_prev.pop_front(Sqt);
+                sum_prev.pop_front(Sqt);
+                recv_max.pop_front(Sqt);
+                recv_sum.pop_front(Sqt);
+                sum_cur.push_back(Sqt);
+                out_cur.push_back(Sqt * vDHt);
+                swap_cb(max_prev, max_cur);
+                swap_cb(sum_prev, sum_cur);
+                swap_cb(out_prev, out_cur);
+            }
+            if (split_index != 0) {
+                // Hand the merged partial [max | sum | out] to the writer, which sends it to the parent split.
+                CircularBuffer part(cb_part_out);
+                constexpr uint32_t part_tiles = 2 * Sqt + Sqt * vDHt;
+                part.reserve_back(part_tiles);
+                reconfig_data_format_srca(max_prev.get_cb_id());
+                pack_reconfig_data_format(cb_part_out);
+                copy_init(max_prev.get_cb_id());
+                configure_single_tile_pack(cb_part_out);
+                uint32_t dst_tile = 0;
+                const uint32_t sources[3] = {max_prev.get_cb_id(), sum_prev.get_cb_id(), out_prev.get_cb_id()};
+                const uint32_t counts[3] = {Sqt, Sqt, Sqt * vDHt};
+                for (uint32_t which = 0; which < 3; ++which) {
+                    CircularBuffer(sources[which]).wait_front(counts[which]);
+                    for (uint32_t i = 0; i < counts[which]; ++i) {
+                        tile_regs_acquire();
+                        copy_tile(sources[which], i, 0);
+                        tile_regs_commit();
+                        tile_regs_wait();
+                        pack_tile<true>(0, cb_part_out, dst_tile++);
+                        tile_regs_release();
+                    }
+                    CircularBuffer(sources[which]).pop_front(counts[which]);
+                }
+                part.push_back(part_tiles);
+                continue;  // no output on this core
+            }
+            normalize_row_streaming<
+                /*profiling_enabled=*/false,
+                vDHt,
+                dst_size,
+                cb_col_identity,
+                cb_recip_scratch,
+                cb_out_im,
+                scale_fp32,
+                use_attention_sink,
+                cb_attention_sink,
+                sink_per_row>(sum_prev.get_cb_id(), out_prev.get_cb_id(), Sqt, max_prev.get_cb_id());
+            max_prev.pop_front(Sqt);
+        }
 
         // cb_out_im was written by normalize_row_streaming; untilize -> row-major out for the writer.
         compute_kernel_lib::untilize<vDHt, cb_out_im, cb_out_rm>(/*num_blocks=*/Sqt);

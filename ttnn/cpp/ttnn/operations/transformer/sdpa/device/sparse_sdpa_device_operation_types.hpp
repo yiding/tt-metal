@@ -30,6 +30,9 @@ struct SparseSDPAParams {
     bool has_scaled_kv() const { return kv_format == transformer::SparseKVFormat::SCALED_FP8; }
     // Worker cores: sub_core_grids, or all cores of the first subdevice.
     tt::tt_metal::CoreRangeSet worker_core_grid;
+    // Key splits per query token (flash-decode): 1 = one core per token (default). Resolved at launch from the
+    // caller's num_key_splits, capped so S * key_splits fits the worker grid; compile-time (in the program hash).
+    uint32_t key_splits = 1;
 };
 
 struct SparseSDPAInputs {

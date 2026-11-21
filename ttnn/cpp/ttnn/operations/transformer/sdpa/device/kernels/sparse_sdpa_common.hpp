@@ -48,7 +48,11 @@ constexpr uint32_t SPLIT = 1;
 constexpr uint32_t IS_LAST = 2;
 constexpr uint32_t DST_L1 = 3;
 constexpr uint32_t SCALE_DST_L1 = 4;
-constexpr uint32_t WORD_COUNT = 5;
+// Key-split mode only: the token's non-empty split count and this core's local chunk count (0: an empty split, whose
+// single request gathers nothing and only tells the writer to skip the token).
+constexpr uint32_t NONEMPTY_SPLITS = 5;
+constexpr uint32_t LOCAL_CHUNKS = 6;
+constexpr uint32_t WORD_COUNT = 7;
 constexpr uint32_t PAGE_BYTES = align_cb_page(WORD_COUNT * sizeof(uint32_t));
 }  // namespace gather_request
 
@@ -56,11 +60,38 @@ constexpr uint32_t PAGE_BYTES = align_cb_page(WORD_COUNT * sizeof(uint32_t));
 namespace control_message {
 constexpr uint32_t ACTIVE_CHUNKS = 0;
 constexpr uint32_t VALID_KEYS = 1;
-constexpr uint32_t WORD_COUNT = 2;
+constexpr uint32_t NONEMPTY_SPLITS = 2;  // key-split mode only (1 otherwise)
+constexpr uint32_t WORD_COUNT = 3;
 constexpr uint32_t PAGE_BYTES = align_cb_page(WORD_COUNT * sizeof(uint32_t));
 }  // namespace control_message
 
 constexpr uint32_t ACK_PAGE_BYTES = CB_PAGE_ALIGNMENT;
+
+// Key split (flash-decode): one query token's active key chunks are dealt over `splits` cores at run time (from the
+// token's valid-key count), each core runs the usual online softmax over its contiguous chunk range, and the partial
+// (running max, partial row-sum, unnormalized output) states are merged up a binomial tree: at level l a split j with
+// bit l set sends its state to split j - 2^l and stops; a split with bit l clear receives from j + 2^l when that split
+// is non-empty. Split 0 normalizes and writes the token's output. Splits are dealt so the non-empty ones are always
+// the first min(chunks, splits), and the global last chunk (the only one with sentinels) is the last non-empty
+// split's last chunk.
+namespace key_split {
+constexpr uint32_t MAX_SPLITS = 64;
+constexpr uint32_t levels(uint32_t splits) {
+    uint32_t l = 0;
+    while ((1u << l) < splits) {
+        ++l;
+    }
+    return l;
+}
+constexpr uint32_t local_chunks(uint32_t chunks, uint32_t splits, uint32_t split) {
+    return chunks / splits + (split < chunks % splits ? 1u : 0u);
+}
+constexpr uint32_t first_chunk(uint32_t chunks, uint32_t splits, uint32_t split) {
+    const uint32_t extra = chunks % splits;
+    return split * (chunks / splits) + (split < extra ? split : extra);
+}
+constexpr uint32_t nonempty_splits(uint32_t chunks, uint32_t splits) { return chunks < splits ? chunks : splits; }
+}  // namespace key_split
 
 // Compile-time argument positions. The factory checks the vector size against each END value before appending
 // TensorAccessorArgs, while the kernels use the same names to decode the stream.
@@ -90,6 +121,7 @@ enum : uint32_t {
     PACKED_ROW_BYTES,
     CB_KREQ,
     CB_KACK,
+    KEY_SPLITS,
     END,
 };
 }  // namespace reader_ct_arg
@@ -119,6 +151,12 @@ enum : uint32_t {
     USE_ATTENTION_SINK,
     CB_ATTENTION_SINK,
     CB_SINK_SCRATCH,
+    KEY_SPLITS,
+    CB_PART_OUT,
+    CB_RECV_MAX,
+    CB_RECV_SUM,
+    CB_RECV_OUT,
+    SPLIT_SEMAPHORE,
     END,
 };
 }  // namespace writer_ct_arg
@@ -160,8 +198,18 @@ enum : uint32_t {
     PACKED_ROW_BYTES,
     USE_ATTENTION_SINK,
     CB_ATTENTION_SINK,
+    KEY_SPLITS,
+    CB_PART_OUT,
+    CB_RECV_MAX,
+    CB_RECV_SUM,
+    CB_RECV_OUT,
     END,
 };
 }  // namespace compute_ct_arg
+
+// Per-core runtime args: {tok_start, tok_count}, plus in key-split mode {split index, parent NOC x, parent NOC y}.
+namespace core_arg {
+enum : uint32_t { TOK_START = 0, TOK_COUNT, SPLIT_INDEX, PARENT_NOC_X, PARENT_NOC_Y };
+}
 
 }  // namespace sparse_sdpa

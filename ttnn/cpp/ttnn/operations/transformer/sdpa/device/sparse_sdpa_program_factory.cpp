@@ -49,6 +49,10 @@ enum SparseCB : uint32_t {
     cb_k_rope_tile,     // scaled FP8 only: one K chunk's BF16 RoPE tiles
     cb_attention_sink,  // persistent first-column vector: one sink scalar per head
     cb_sink_scratch,    // writer scratch for gathering sink scalars
+    cb_part_out,        // key split: this split's merged partial [max | sum | out] (compute -> writer -> parent)
+    cb_recv_max,        // key split: received partials, one slot per tree level (written by the child's writer)
+    cb_recv_sum,
+    cb_recv_out,
     cb_count
 };
 
@@ -114,6 +118,17 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
     const uint32_t num_cores = cores.size();
     const uint32_t base = S / num_cores;
     const uint32_t extra = S % num_cores;
+    // Key split (resolved at launch: >= 2 only when S * key_splits fits the grid): token t's split j runs on core
+    // t * key_splits + j. See sparse_sdpa_common.hpp key_split for the chunk deal and the merge tree.
+    const uint32_t key_splits = attrs.key_splits;
+    const bool split_keys = key_splits > 1;
+    TT_FATAL(
+        !split_keys || (key_splits <= ::sparse_sdpa::key_split::MAX_SPLITS && S * key_splits <= num_cores),
+        "sparse_sdpa: {} key splits x {} tokens do not fit {} cores",
+        key_splits,
+        S,
+        num_cores);
+    const uint32_t split_levels = ::sparse_sdpa::key_split::levels(key_splits);
 
     // ---- CBs (fixed ids = SparseCB enum; descriptor insertion order is irrelevant) ----
     const auto cb = [&](uint32_t id, uint32_t page_size, uint32_t num_pages, tt::DataFormat df) {
@@ -178,6 +193,17 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
         cb(cb_attention_sink, tile_bytes, Sqt, bf);
         cb(cb_sink_scratch, H * sizeof(uint16_t), 1, bf);
     }
+    uint32_t split_semaphore = 0;
+    if (split_keys) {
+        // Partials travel in the running-state format (bf16 tiles, like cb_max/sum/out).
+        cb(cb_part_out, tile_bytes, 2 * Sqt + Sqt * vDHt, bf);
+        cb(cb_recv_max, tile_bytes, split_levels * Sqt, bf);
+        cb(cb_recv_sum, tile_bytes, split_levels * Sqt, bf);
+        cb(cb_recv_out, tile_bytes, split_levels * Sqt * vDHt, bf);
+        split_semaphore = static_cast<uint32_t>(desc.semaphores.size());
+        desc.semaphores.push_back(tt::tt_metal::SemaphoreDescriptor{
+            .id = split_semaphore, .core_ranges = core_grid, .initial_value = 0});
+    }
 
     // ---- compile-time args ----
     // CB ids are passed to each kernel as compile-time args (the SparseCB enum is the single source).
@@ -211,7 +237,7 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
     reader_ct.insert(reader_ct.end(), block_cyclic_ct.begin(), block_cyclic_ct.end());
     reader_ct.insert(
         reader_ct.end(),
-        {static_cast<uint32_t>(scaled_kv), v_dim, cb_k_scale_bcast, packed_page_bytes, cb_kreq, cb_kack});
+        {static_cast<uint32_t>(scaled_kv), v_dim, cb_k_scale_bcast, packed_page_bytes, cb_kreq, cb_kack, key_splits});
     TT_FATAL(
         reader_ct.size() == ::sparse_sdpa::reader_ct_arg::END,
         "sparse_sdpa reader compile-time argument layout is out of sync");
@@ -231,6 +257,8 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
         writer_ct.end(),
         {static_cast<uint32_t>(scaled_kv), k_dim, kv_elem_bytes, cb_idx, cb_kreq, cb_kack, packed_page_bytes});
     writer_ct.insert(writer_ct.end(), {static_cast<uint32_t>(use_attention_sink), cb_attention_sink, cb_sink_scratch});
+    writer_ct.insert(
+        writer_ct.end(), {key_splits, cb_part_out, cb_recv_max, cb_recv_sum, cb_recv_out, split_semaphore});
     TT_FATAL(
         writer_ct.size() == ::sparse_sdpa::writer_ct_arg::END,
         "sparse_sdpa writer compile-time argument layout is out of sync");
@@ -309,6 +337,7 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
     compute_ct.push_back(qsb);
     compute_ct.push_back(packed_page_bytes);
     compute_ct.insert(compute_ct.end(), {static_cast<uint32_t>(use_attention_sink), cb_attention_sink});
+    compute_ct.insert(compute_ct.end(), {key_splits, cb_part_out, cb_recv_max, cb_recv_sum, cb_recv_out});
     TT_FATAL(
         compute_ct.size() == ::sparse_sdpa::compute_ct_arg::END,
         "sparse_sdpa compute compile-time argument layout is out of sync");
@@ -352,13 +381,30 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
     reader_desc.common_runtime_args.insert(reader_desc.common_runtime_args.end(), reader_crt.begin(), reader_crt.end());
     writer_desc.common_runtime_args.insert(writer_desc.common_runtime_args.end(), writer_crt.begin(), writer_crt.end());
 
-    for (uint32_t i = 0; i < num_cores; ++i) {
-        const auto& core = cores[i];
-        uint32_t tok_start = i * base + std::min(i, extra);
-        uint32_t tok_count = base + (i < extra ? 1u : 0u);
-        reader_desc.emplace_runtime_args(core, {tok_start, tok_count});
-        writer_desc.emplace_runtime_args(core, {tok_start, tok_count});
-        compute_desc.emplace_runtime_args(core, {tok_start, tok_count});
+    if (split_keys) {
+        for (uint32_t i = 0; i < num_cores; ++i) {
+            const auto& core = cores[i];
+            const bool active = i < S * key_splits;
+            const uint32_t tok = active ? i / key_splits : 0;
+            const uint32_t split = active ? i % key_splits : 0;
+            // The parent clears the split's lowest set bit (split 0 has none and sends nothing).
+            const uint32_t parent = tok * key_splits + (split & (split - 1u));
+            const CoreCoord parent_noc = device->worker_core_from_logical_core(cores[active ? parent : i]);
+            const uint32_t tok_count = active ? 1u : 0u;
+            const auto px = static_cast<uint32_t>(parent_noc.x), py = static_cast<uint32_t>(parent_noc.y);
+            reader_desc.emplace_runtime_args(core, {tok, tok_count, split, px, py});
+            writer_desc.emplace_runtime_args(core, {tok, tok_count, split, px, py});
+            compute_desc.emplace_runtime_args(core, {tok, tok_count, split, px, py});
+        }
+    } else {
+        for (uint32_t i = 0; i < num_cores; ++i) {
+            const auto& core = cores[i];
+            uint32_t tok_start = i * base + std::min(i, extra);
+            uint32_t tok_count = base + (i < extra ? 1u : 0u);
+            reader_desc.emplace_runtime_args(core, {tok_start, tok_count});
+            writer_desc.emplace_runtime_args(core, {tok_start, tok_count});
+            compute_desc.emplace_runtime_args(core, {tok_start, tok_count});
+        }
     }
 
     desc.kernels.push_back(std::move(reader_desc));

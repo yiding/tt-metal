@@ -431,6 +431,11 @@ void bind_sdpa(nb::module_& mod) {
                 sp_coord*tp + tp_coord), so stripes = sp*tp and per-stripe chunk = block_cyclic_chunk_local/tp.
             sub_core_grids (ttnn.CoreRangeSet, optional): restrict work to these cores (default: all cores of the
                 first subdevice). Part of the program-cache key.
+            num_key_splits (int, optional): opt-in flash-decode split for few query tokens: each token's selected
+                keys are dealt over this many cores at run time (from its valid-key count, trace-safe) and the
+                partial softmax states are merged up a tree, then normalized once. Equal to the default up to
+                accumulation order. Capped so S * splits fits the core grid (and by TOPK / k_chunk_size); None or a
+                cap below 2 runs the default one-core-per-token program. Part of the program-cache key.
         Returns:
             ttnn.Tensor: [1, H, S, v_dim] ROW-MAJOR, DRAM interleaved; dtype matches q (bf16->bf16, fp8->fp8).
         )doc",
@@ -449,7 +454,8 @@ void bind_sdpa(nb::module_& mod) {
         nb::arg("block_cyclic_chunk_local") = nb::none(),
         nb::arg("block_cyclic_cache_tp_sharded") = false,
         nb::arg("attention_sink") = nb::none(),
-        nb::arg("sub_core_grids") = nb::none());
+        nb::arg("sub_core_grids") = nb::none(),
+        nb::arg("num_key_splits") = nb::none());
 
     ttnn::bind_function<"sparse_sdpa_msa", "ttnn.transformer.">(
         mod,

@@ -9,6 +9,7 @@
 #include "ttnn/device.hpp"
 #include <tt-metalium/constants.hpp>
 #include <tt-metalium/hal.hpp>
+#include <algorithm>
 #include <bit>
 
 namespace ttnn::prim {
@@ -278,7 +279,8 @@ ttsl::hash::hash_t SparseSDPAOperation::compute_program_hash(const SparseSDPAPar
         t.indices.logical_shape(),
         t.indices.dtype(),
         t.attention_sink,
-        attrs.worker_core_grid);
+        attrs.worker_core_grid,
+        attrs.key_splits);
 }
 
 Tensor sparse_sdpa(
@@ -293,12 +295,26 @@ Tensor sparse_sdpa(
     std::optional<uint32_t> cache_batch_idx,
     std::optional<BlockCyclicLayout> block_cyclic,
     const std::optional<Tensor>& attention_sink,
-    const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids) {
+    const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids,
+    std::optional<uint32_t> num_key_splits) {
     using OperationType = ttnn::prim::SparseSDPAOperation;
     // Validated (non-empty, inside the first subdevice) in validate_non_hashed, on every dispatch.
     auto* device = q.device();
     const auto worker_core_grid = sub_core_grids.value_or(
         device->worker_cores(tt::tt_metal::HalProgrammableCoreType::TENSIX, device->get_sub_device_ids().at(0)));
+    // Key split: the requested count, capped by the worker grid (S * splits cores), the chunk count and the kernel
+    // limit; fewer than 2 runs the one-core-per-token program.
+    uint32_t key_splits = 1;
+    if (num_key_splits.has_value() && num_key_splits.value() > 1) {
+        const uint32_t S = q.logical_shape()[2];
+        const uint32_t num_cores = worker_core_grid.num_cores();
+        const uint32_t chunks = k_chunk_size > 0 ? indices.logical_shape()[-1] / k_chunk_size : 0;
+        const uint32_t grid_cap = S > 0 ? num_cores / S : 0u;
+        key_splits = std::min({num_key_splits.value(), ::sparse_sdpa::key_split::MAX_SPLITS, grid_cap, chunks});
+        if (key_splits < 2) {
+            key_splits = 1;
+        }
+    }
     return ttnn::device_operation::launch<OperationType>(
         OperationType::operation_attributes_t{
             .scale = scale,
@@ -309,6 +325,7 @@ Tensor sparse_sdpa(
             .cache_batch_idx = cache_batch_idx,
             .block_cyclic = block_cyclic,
             .worker_core_grid = worker_core_grid,
+            .key_splits = key_splits,
         },
         OperationType::tensor_args_t{
             .q = q,

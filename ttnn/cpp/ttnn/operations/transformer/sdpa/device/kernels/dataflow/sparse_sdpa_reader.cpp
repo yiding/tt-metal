@@ -61,6 +61,8 @@ void kernel_main() {
     constexpr uint32_t packed_row_bytes = get_compile_time_arg_val(sparse_sdpa::reader_ct_arg::PACKED_ROW_BYTES);
     constexpr uint32_t cb_kreq = get_compile_time_arg_val(sparse_sdpa::reader_ct_arg::CB_KREQ);
     constexpr uint32_t cb_kack = get_compile_time_arg_val(sparse_sdpa::reader_ct_arg::CB_KACK);
+    // Key splits per token (1 = off: one core runs all of a token's chunks).
+    constexpr uint32_t key_splits = get_compile_time_arg_val(sparse_sdpa::reader_ct_arg::KEY_SPLITS);
 
     // kv carries a RUNTIME tensor shape (its T dim is common runtime args, not compile-time), so its accessor
     // spans both the compile-time AND common-runtime arg streams. Thread both offsets through all three.
@@ -73,8 +75,9 @@ void kernel_main() {
     const uint32_t q_addr = get_common_arg_val<uint32_t>(sparse_sdpa::reader_common_arg::Q_ADDRESS);
     const uint32_t kv_addr = get_common_arg_val<uint32_t>(sparse_sdpa::reader_common_arg::KV_ADDRESS);
     const uint32_t idx_addr = get_common_arg_val<uint32_t>(sparse_sdpa::reader_common_arg::INDICES_ADDRESS);
-    const uint32_t tok_start = get_arg_val<uint32_t>(0);
-    const uint32_t tok_count = get_arg_val<uint32_t>(1);
+    const uint32_t tok_start = get_arg_val<uint32_t>(sparse_sdpa::core_arg::TOK_START);
+    const uint32_t tok_count = get_arg_val<uint32_t>(sparse_sdpa::core_arg::TOK_COUNT);
+    const uint32_t split_index = key_splits > 1 ? get_arg_val<uint32_t>(sparse_sdpa::core_arg::SPLIT_INDEX) : 0;
     // Indexed KV cache: page offset (cache_batch_idx * T) selecting the cache's batch slot; 0 if not indexed.
     const uint32_t kv_batch_page_offset =
         get_common_arg_val<uint32_t>(sparse_sdpa::reader_common_arg::KV_BATCH_PAGE_OFFSET);
@@ -124,7 +127,19 @@ void kernel_main() {
             }
             nv = lo == 0 ? 1 : lo;  // contract guarantees >=1 valid; guard anyway
         }
-        const uint32_t n_active = (nv + k_chunk - 1) / k_chunk;
+        const uint32_t n_total = (nv + k_chunk - 1) / k_chunk;
+        // Key split: this core runs chunks [first_chunk, first_chunk + n_active) of the token. Only the global last
+        // chunk holds sentinels; it is the last non-empty split's last chunk, so a split's local valid-key count is
+        // either all its chunks or (last non-empty split) the rest of nv.
+        uint32_t n_active = n_total;
+        uint32_t first_chunk = 0;
+        uint32_t nonempty = 1;
+        if constexpr (key_splits > 1) {
+            n_active = sparse_sdpa::key_split::local_chunks(n_total, key_splits, split_index);
+            first_chunk = sparse_sdpa::key_split::first_chunk(n_total, key_splits, split_index);
+            nonempty = sparse_sdpa::key_split::nonempty_splits(n_total, key_splits);
+            nv = (split_index + 1 == nonempty) ? nv - first_chunk * k_chunk : n_active * k_chunk;
+        }
 
         // hand the active chunk count + valid-key count to compute (it can't issue DRAM reads to derive
         // them). nv lets compute place the boundary mask (which key tiles of the last chunk to -inf).
@@ -133,12 +148,35 @@ void kernel_main() {
             volatile tt_l1_ptr uint32_t* cp = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ctrl_cb.get_write_ptr());
             cp[sparse_sdpa::control_message::ACTIVE_CHUNKS] = n_active;
             cp[sparse_sdpa::control_message::VALID_KEYS] = nv;
+            cp[sparse_sdpa::control_message::NONEMPTY_SPLITS] = nonempty;
         }
         ctrl_cb.push_back(1);
 
+        if constexpr (key_splits > 1) {
+            if (n_active == 0) {
+                // An empty split: one request that gathers nothing tells the writer to skip the token.
+                kreq_cb.reserve_back(1);
+                {
+                    volatile tt_l1_ptr uint32_t* request =
+                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(kreq_cb.get_write_ptr());
+                    request[sparse_sdpa::gather_request::BASE] = 0;
+                    request[sparse_sdpa::gather_request::SPLIT] = 0;
+                    request[sparse_sdpa::gather_request::IS_LAST] = 1;
+                    request[sparse_sdpa::gather_request::DST_L1] = 0;
+                    request[sparse_sdpa::gather_request::SCALE_DST_L1] = 0;
+                    request[sparse_sdpa::gather_request::NONEMPTY_SPLITS] = nonempty;
+                    request[sparse_sdpa::gather_request::LOCAL_CHUNKS] = 0;
+                }
+                kreq_cb.push_back(1);
+                kack_cb.wait_front(1);
+                kack_cb.pop_front(1);
+            }
+        }
+
         for (uint32_t chunk = 0; chunk < n_active; ++chunk) {
-            const uint32_t base = chunk * k_chunk;
-            const uint32_t valid = (nv - base) < k_chunk ? (nv - base) : k_chunk;  // (0, k_chunk]
+            const uint32_t local_base = chunk * k_chunk;
+            const uint32_t base = (first_chunk + chunk) * k_chunk;  // index-row offset of this chunk
+            const uint32_t valid = (nv - local_base) < k_chunk ? (nv - local_base) : k_chunk;  // (0, k_chunk]
 
             if constexpr (scaled_kv) {
                 // Stream one 32-row compressed slab at a time. cb_k_rm owns the double-buffered packed FIFO;
@@ -165,6 +203,8 @@ void kernel_main() {
                         request[sparse_sdpa::gather_request::IS_LAST] = is_last_slab;
                         request[sparse_sdpa::gather_request::DST_L1] = k_write_ptr;
                         request[sparse_sdpa::gather_request::SCALE_DST_L1] = scale_write_ptr;
+                        request[sparse_sdpa::gather_request::NONEMPTY_SPLITS] = nonempty;
+                        request[sparse_sdpa::gather_request::LOCAL_CHUNKS] = n_active;
                     }
                     kreq_cb.push_back(1);
 
@@ -213,6 +253,8 @@ void kernel_main() {
                     request[sparse_sdpa::gather_request::SPLIT] = half;
                     request[sparse_sdpa::gather_request::IS_LAST] = chunk == n_active - 1;
                     request[sparse_sdpa::gather_request::DST_L1] = k_write_ptr;
+                    request[sparse_sdpa::gather_request::NONEMPTY_SPLITS] = nonempty;
+                    request[sparse_sdpa::gather_request::LOCAL_CHUNKS] = n_active;
                 }
                 kreq_cb.push_back(1);
                 // Reader gathers its half [half, valid) on its NoC (depth-4 trid ring, shared helper).

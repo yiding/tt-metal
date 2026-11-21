@@ -47,6 +47,12 @@ void kernel_main() {
     constexpr bool use_attention_sink = get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::USE_ATTENTION_SINK) != 0;
     constexpr uint32_t cb_attention_sink = get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::CB_ATTENTION_SINK);
     constexpr uint32_t cb_sink_scratch = get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::CB_SINK_SCRATCH);
+    constexpr uint32_t key_splits = get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::KEY_SPLITS);
+    constexpr uint32_t cb_part_out = get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::CB_PART_OUT);
+    constexpr uint32_t cb_recv_max = get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::CB_RECV_MAX);
+    constexpr uint32_t cb_recv_sum = get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::CB_RECV_SUM);
+    constexpr uint32_t cb_recv_out = get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::CB_RECV_OUT);
+    constexpr uint32_t split_semaphore = get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::SPLIT_SEMAPHORE);
     constexpr auto out_args =
         TensorAccessorArgs<sparse_sdpa::writer_ct_arg::END, sparse_sdpa::writer_common_arg::END>();
     // kv carries a RUNTIME tensor shape (T dim in common runtime args), so its accessor spans both arg streams.
@@ -54,8 +60,8 @@ void kernel_main() {
         TensorAccessorArgs<out_args.next_compile_time_args_offset(), out_args.next_common_runtime_args_offset()>();
 
     const uint32_t out_addr = get_common_arg_val<uint32_t>(sparse_sdpa::writer_common_arg::OUTPUT_ADDRESS);
-    const uint32_t tok_start = get_arg_val<uint32_t>(0);
-    const uint32_t tok_count = get_arg_val<uint32_t>(1);
+    const uint32_t tok_start = get_arg_val<uint32_t>(sparse_sdpa::core_arg::TOK_START);
+    const uint32_t tok_count = get_arg_val<uint32_t>(sparse_sdpa::core_arg::TOK_COUNT);
     const uint32_t kv_addr =
         get_common_arg_val<uint32_t>(sparse_sdpa::writer_common_arg::KV_ADDRESS);  // dual-NoC K-half gather
     // Indexed KV cache: page offset (cache_batch_idx * T) selecting the cache's batch slot; 0 if not indexed.
@@ -63,7 +69,8 @@ void kernel_main() {
         get_common_arg_val<uint32_t>(sparse_sdpa::writer_common_arg::KV_BATCH_PAGE_OFFSET);
 
     constexpr uint32_t row_bytes = vDHt * tt::constants::TILE_WIDTH * out_elem_bytes;  // V_DIM bytes per head-row
-    constexpr uint32_t block_tiles = (H / tt::constants::TILE_HEIGHT) * vDHt;          // Sqt*vDHt: the [H,V_DIM] block
+    constexpr uint32_t Sqt = H / tt::constants::TILE_HEIGHT;
+    constexpr uint32_t block_tiles = Sqt * vDHt;  // Sqt*vDHt: the [H,V_DIM] block
 
     Noc noc;
     experimental::CB out_cb(cb_out_rm);
@@ -138,7 +145,24 @@ void kernel_main() {
         }
     }
 
+    // Key-split partial exchange. The receive CBs are fresh at kernel start, so their write pointers are the CB
+    // bases, which are the same L1 addresses on every core of the grid: a sender writes level l's partial at
+    // base + l * slot bytes of its parent's receive CBs (the parent's l-th received partial lands in its l-th slot,
+    // since a split receives on a prefix of the levels).
+    uint32_t split_index = 0, parent_noc_x = 0, parent_noc_y = 0;
+    uint32_t recv_max_base = 0, recv_sum_base = 0, recv_out_base = 0;
+    if constexpr (key_splits > 1) {
+        split_index = get_arg_val<uint32_t>(sparse_sdpa::core_arg::SPLIT_INDEX);
+        parent_noc_x = get_arg_val<uint32_t>(sparse_sdpa::core_arg::PARENT_NOC_X);
+        parent_noc_y = get_arg_val<uint32_t>(sparse_sdpa::core_arg::PARENT_NOC_Y);
+        recv_max_base = experimental::CB(cb_recv_max).get_write_ptr();
+        recv_sum_base = experimental::CB(cb_recv_sum).get_write_ptr();
+        recv_out_base = experimental::CB(cb_recv_out).get_write_ptr();
+    }
+    constexpr uint32_t state_tile_bytes = tt::constants::TILE_HW * sizeof(uint16_t);  // bf16 running-state tiles
+
     for (uint32_t tok = tok_start; tok < tok_start + tok_count; ++tok) {
+        uint32_t nonempty = 1, local_chunks = 1;
         // K-gather phase: process this token's active chunks (reader signals per chunk; is_last ends the token).
         // Gather rows [0,split) on the writer's NoC into the reader-reserved destination, then ack.
         bool last = false;
@@ -151,6 +175,10 @@ void kernel_main() {
                 base = request[sparse_sdpa::gather_request::BASE];
                 split = request[sparse_sdpa::gather_request::SPLIT];
                 last = request[sparse_sdpa::gather_request::IS_LAST] != 0;
+                if constexpr (key_splits > 1) {
+                    nonempty = request[sparse_sdpa::gather_request::NONEMPTY_SPLITS];
+                    local_chunks = request[sparse_sdpa::gather_request::LOCAL_CHUNKS];
+                }
                 dst_l1 = request[sparse_sdpa::gather_request::DST_L1];
                 if constexpr (scaled_kv) {
                     scale_dst_l1 = request[sparse_sdpa::gather_request::SCALE_DST_L1];
@@ -180,6 +208,56 @@ void kernel_main() {
             }
             kack_cb.reserve_back(1);
             kack_cb.push_back(1);
+        }
+        if constexpr (key_splits > 1) {
+            if (local_chunks == 0) {
+                continue;  // an empty split: no partial, no output
+            }
+            // Receive: at each level l below this split's lowest set bit, a partner j + 2^l exists iff it is
+            // non-empty. Its partial is in our slot l once semaphore bit l is set; hand it to compute.
+            const uint32_t sem_addr = get_semaphore(split_semaphore);
+            volatile tt_l1_ptr uint32_t* sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_addr);
+            uint32_t level = 0;
+            for (; ((split_index >> level) & 1u) == 0 && split_index + (1u << level) < nonempty; ++level) {
+                while ((*sem & (1u << level)) == 0) {
+                    invalidate_l1_cache();
+                }
+                experimental::CB recv_max(cb_recv_max), recv_sum(cb_recv_sum), recv_out(cb_recv_out);
+                recv_max.reserve_back(Sqt);
+                recv_max.push_back(Sqt);
+                recv_sum.reserve_back(Sqt);
+                recv_sum.push_back(Sqt);
+                recv_out.reserve_back(block_tiles);
+                recv_out.push_back(block_tiles);
+            }
+            if (split_index != 0) {
+                // Send the merged partial [max (Sqt) | sum (Sqt) | out (Sqt*vDHt)] to the parent's slot `level` = the
+                // lowest set bit of the split index (the receive loop may have stopped below it on a missing
+                // partner), then raise the parent's semaphore bit `level`.
+                level = static_cast<uint32_t>(__builtin_ctz(split_index));
+                experimental::CB part(cb_part_out);
+                constexpr uint32_t part_tiles = 2 * Sqt + block_tiles;
+                part.wait_front(part_tiles);
+                const uint32_t src = part.get_read_ptr();
+                noc_async_write(
+                    src, get_noc_addr(parent_noc_x, parent_noc_y, recv_max_base + level * Sqt * state_tile_bytes),
+                    Sqt * state_tile_bytes);
+                noc_async_write(
+                    src + Sqt * state_tile_bytes,
+                    get_noc_addr(parent_noc_x, parent_noc_y, recv_sum_base + level * Sqt * state_tile_bytes),
+                    Sqt * state_tile_bytes);
+                noc_async_write(
+                    src + 2 * Sqt * state_tile_bytes,
+                    get_noc_addr(parent_noc_x, parent_noc_y, recv_out_base + level * block_tiles * state_tile_bytes),
+                    block_tiles * state_tile_bytes);
+                noc_async_write_barrier();
+                noc_semaphore_inc(get_noc_addr(parent_noc_x, parent_noc_y, sem_addr), 1u << level);
+                noc_async_atomic_barrier();
+                part.pop_front(part_tiles);
+                *sem = 0;
+                continue;  // only split 0 writes the token's output
+            }
+            *sem = 0;
         }
         out_cb.wait_front(block_tiles);  // one untilized [H, V_DIM] block
         for (uint32_t h = 0; h < H; ++h) {

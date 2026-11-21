@@ -58,6 +58,13 @@ enum class SparseKVFormat : uint8_t {
 // as [v_dim FP8 latent bytes | v_dim/128 FP32 scales | K_DIM-v_dim BF16 RoPE values]. For the DSA 512+64 geometry this
 // is 656 logical bytes. Sparse gather writes each selected packed row once into a shared L1 allocation; compute reads
 // aliased FP8-latent and BF16-RoPE views and applies the scales while tilizing.
+//
+// num_key_splits: opt-in flash-decode split for few query tokens (decode). Each token's selected keys are dealt over
+// this many cores at run time (from the token's valid-key count, so a traced call stays valid as it changes); each
+// core runs the online softmax over its key chunks and the partial (max, row-sum, unnormalized output) states are
+// merged up a binomial tree in the running-state format (bf16 tiles), then normalized once. The result equals the
+// unsplit op up to accumulation order. Capped so S * splits fits the worker grid (and by the chunk count); None or
+// < 2 (or a cap below 2) runs the default one-core-per-token program.
 ttnn::Tensor sparse_sdpa(
     const ttnn::Tensor& q,
     const ttnn::Tensor& kv,
@@ -72,6 +79,7 @@ ttnn::Tensor sparse_sdpa(
     std::optional<uint32_t> block_cyclic_chunk_local = std::nullopt,
     bool block_cyclic_cache_tp_sharded = false,
     const std::optional<ttnn::Tensor>& attention_sink = std::nullopt,
-    const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids = std::nullopt);
+    const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids = std::nullopt,
+    std::optional<uint32_t> num_key_splits = std::nullopt);
 
 }  // namespace ttnn::transformer

@@ -16,6 +16,74 @@ raw-key ring, the PLE history and the device position.
 `--long-chunks` is accepted for compatibility: the 128-row chunks are the default. `--prefill-slab` implies it and
 combines with `--mtp`.
 
+## Two-card chain: chunk driver or streamed prefill
+
+On the two-card (TP1 / TP2) chain only some layers' routed experts live in device DRAM. A prompt takes one of two
+paths, decided by its row count past the alignment steps:
+
+- fewer than the **streamed cutoff**: the chunk driver (the forms above, pass-major). The offloaded layers' routed
+  experts run on the host CPU; with the chunk pipeline (`QWEN38_CHUNK_PIPELINE`, default on) the device runs the next
+  chunk's resident layers while the CPU works. Its cost grows with the prompt and with the host CPU's expert speed.
+- the cutoff or more: the layer-major streamed prefill (`ttnn/streamed_prefill.py`). Every offloaded layer's experts
+  are uploaded to the device once per prompt and all passes run on the device. Its cost is a fixed upload time per
+  prompt plus device time, so it hardly depends on the host CPU.
+
+| chain | default cutoff (rows) |
+|---|---|
+| TP1 / TP2, chunk pipeline on (default) | 1024 |
+| TP1 / TP2, `QWEN38_CHUNK_PIPELINE=0` | 512 |
+| TP4 | 0 (no streamed prefill; the experts are all resident) |
+
+Override it without code edits, first match wins:
+
+1. `--stream-min-rows N` on the chat server (or `run_qwen38_chat_server.sh`), which sets
+   `Qwen38ChainConfig.stream_min_rows` (`tools/qwen38_chain_build.py`; also `stream_min_rows=` on `construct_chain`
+   / `Qwen38TracedChain.open` / `streamed_prefill.attach_streamed_prefill`);
+2. `QWEN38_STREAM_MIN_ROWS=N` in the environment (the vLLM adapter has no CLI: export it before starting vLLM; its
+   settings carry it into the chain config);
+3. the default in the table.
+
+N is an integer of 0 or more; 0 streams every prompt. Anything else is refused at start. The start-up log names the
+effective cutoff and where it came from (`streamed prefill cutoff 1024 rows (default (chunk pipeline on))`; the
+server also logs a `stream_cutoff` event and reports `stream_min_rows` / `stream_min_rows_source` under `chain` in
+its start report). Each request's record says which path it took: `prefill_streamed` (true: streamed) and
+`prefill_pipelined` (true: the pipelined chunk driver). `streamed_prefill.resolve_stream_min_rows()` is the one
+function that decides the value; `chain_plan` refuses a bad config or environment value before any device work and
+reports it in the `chain_plan` log line.
+
+### Choosing the streamed cutoff for a host
+
+The default 1024 was measured on the reference host (TP2, pipeline on, TTFT in seconds, chunk driver vs streamed:
+700 rows 1.07 vs 1.83, 1000 rows 1.51 vs 1.78, 1500 rows 2.10 vs 2.24, 2048 rows 2.82 vs 2.17; TP1: see the lab note
+of 2026-11-21). The chunk driver's critical path is the CPU's routed experts, so on a host whose CPU is slower (fewer
+cores, less memory bandwidth, another job on it) the crossover moves to shorter prompts and the cutoff should go
+down. To find it, run the bench's cutoff sweep on a quiet host, under the hardware lock, at the TP you serve:
+
+```bash
+export QWEN38_TP=2 QWEN38_CHECKPOINT=<checkpoint>   # plus the TT_* environment the server uses
+python -m models.demos.blackhole.qwen38_flash_next.tools.qwen38_decode_trace_bench device --out <DIR> \
+    --phases cutoff --cutoff-lengths 512 700 1000 1500 2048 --cutoff-reps 2 --streamed-greedy 4
+```
+
+Add `--mtp 4` to measure the MTP serving chain (its TTFT includes the first draft pass; the shape of the result is
+the same). Per length the sweep runs the prompt once through the chain's own cutoff (`default`, which path it took),
+then the chunk driver forced and the streamed prefill forced, `--cutoff-reps` times each. It logs one `cutoff` line
+per run (`path`, `took`, `seconds`, `tokens`, the load average) and ends with:
+
+```
+recommended QWEN38_STREAM_MIN_ROWS=1536  (chunk driver wins at 1500, streaming at 2048: crossover ~1597 rows; ...)
+```
+
+How to read it: per length, compare the minimum `seconds` of `chunk` and `streamed` (`bench.json`, `cutoff.lengths`).
+The crossover is where `chunk` stops winning; the recommendation interpolates between the last length where the
+chunk driver wins and the first from which streaming always wins, rounded down to 128 rows. Check that
+`tokens_equal` is true (both paths gave the same tokens). If the note says the chunk driver wins everywhere, add
+longer lengths; if streaming wins everywhere, add shorter ones. If the winner flips more than once, the host was
+busy: re-run when the load average is low (each `cutoff` line records it). Then set `QWEN38_STREAM_MIN_ROWS` (or
+`--stream-min-rows`) to the recommendation or a bit lower: a cutoff that is too low costs less (the streamed path's
+time is flat) than one that is too high on a loaded host. With the chunk pipeline off, the crossover sits between
+700 and 1000 rows on the reference host; the default there stays 512.
+
 ## The slab
 
 Inside a slab every layer runs all ROWS rows in one pass: the dense linears as one matmul over the rows, the GDN

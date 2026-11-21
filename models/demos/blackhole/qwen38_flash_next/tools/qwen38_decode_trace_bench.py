@@ -739,10 +739,13 @@ def run_cutoff(args: argparse.Namespace, session, chain, out: Path) -> dict[str,
             lengths[length] = item
     finally:
         chain.prefill_runner = server_runner
-    rows, note = recommend_stream_min_rows(
-        {length: item["chunk_seconds"] for length, item in lengths.items()},
-        {length: item["streamed_seconds"] for length, item in lengths.items()},
-    )
+    if args.cutoff_reps > 0:
+        rows, note = recommend_stream_min_rows(
+            {length: item["chunk_seconds"] for length, item in lengths.items()},
+            {length: item["streamed_seconds"] for length, item in lengths.items()},
+        )
+    else:  # --cutoff-reps 0: the default path per length only
+        rows, note = None, "no timed runs (--cutoff-reps 0)"
     summary = {
         "effective_cutoff": {"rows": cutoff.rows, "source": cutoff.source},
         "lengths": lengths,
@@ -757,7 +760,8 @@ def run_cutoff(args: argparse.Namespace, session, chain, out: Path) -> dict[str,
         note=note,
         effective=cutoff.rows,
         source=cutoff.source,
-        table={length: (item["chunk_seconds"], item["streamed_seconds"]) for length, item in lengths.items()},
+        table={length: (item.get("chunk_seconds"), item.get("streamed_seconds")) for length, item in lengths.items()},
+        default_paths={length: item["default_path"] for length, item in lengths.items()},
     )
     print(f"recommended QWEN38_STREAM_MIN_ROWS={rows}  ({note}; effective now {cutoff.rows}, {cutoff.source})")
     return summary

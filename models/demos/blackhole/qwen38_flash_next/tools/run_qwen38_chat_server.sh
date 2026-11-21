@@ -30,6 +30,8 @@
 #   --long-chunks           accepted for compatibility: the 128-row chunks are the server's default (combines with --mtp)
 #   --prefill-slab ROWS     prefill in slabs of ROWS rows (a multiple of 128 in 256..2048; the MoE serves the multiples of 512)
 #                           ahead of the 128-row chunks (off by default; implies --long-chunks; combines with --mtp)
+#   --stream-min-rows N     TP1 / TP2: prompts of N or more rows run the streamed prefill, shorter ones the chunk driver
+#                           (0: always stream; default QWEN38_STREAM_MIN_ROWS, else 1024; docs/PREFILL.md)
 #   --no-sampling           serve greedy requests only (the default server takes --sampling: a request naming no
 #                           sampling field is still the bitwise greedy stream, temperature > 0 samples)
 #   --stall-seconds N       a request with no completed device step for N seconds ends the server with exit 1 so a
@@ -77,10 +79,10 @@ readonly SERVER="$HERE/qwen38_chat_server.py"
 readonly DEVICE_ROOT=/dev/tenstorrent
 
 die() { printf 'run_qwen38_chat_server: %s\n' "$*" >&2; exit 2; }
-usage() { sed -n '2,62p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+usage() { sed -n '2,67p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 
 profile= instance=0 devices= checkpoint= cache_root= allocated_context=32768 mtp=default port=8000 host=0.0.0.0 long_chunks=
-prefill_slab=
+prefill_slab= stream_min_rows=
 acceptance= acceptance_prompts= require_json_96= acceptance_only= prepare_only= bf4_stage_limit=
 serve_seconds= python= validate_only= prefill_mode=chunked sampling=1 stall_seconds=300 lanes= lanes_stall_budget=
 agreement_reference= agreement_parts= agreement_items= agreement_full_logits=
@@ -96,6 +98,7 @@ while [[ $# -gt 0 ]]; do
         --no-mtp) mtp=0; shift ;;
         --long-chunks) long_chunks=1; shift ;;
         --prefill-slab) prefill_slab=${2-}; shift 2 ;;
+        --stream-min-rows) stream_min_rows=${2-}; shift 2 ;;
         --no-sampling) sampling=; shift ;;
         --stall-seconds) stall_seconds=${2-}; shift 2 ;;
         --lanes) lanes=${2-}; shift 2 ;;
@@ -247,6 +250,10 @@ if [[ -n "$prefill_slab" ]]; then
     [[ "$prefill_slab" =~ ^[0-9]+$ && $((prefill_slab % 128)) == 0 && "$prefill_slab" -ge 256 && "$prefill_slab" -le 2048 ]] \
         || die "--prefill-slab takes a multiple of 128 in 256..2048 (the MoE serves the multiples of 512; 2048 rows is the largest slab measured to serve), got $prefill_slab"
     args+=(--prefill-slab "$prefill_slab")
+fi
+if [[ -n "$stream_min_rows" ]]; then
+    [[ "$stream_min_rows" =~ ^[0-9]+$ ]] || die "--stream-min-rows takes an integer >= 0 (0: always stream), got $stream_min_rows"
+    args+=(--stream-min-rows "$stream_min_rows")
 fi
 [[ -z "$sampling" ]] || args+=(--sampling)
 [[ "$stall_seconds" == 0 ]] || args+=(--stall-seconds "$stall_seconds")

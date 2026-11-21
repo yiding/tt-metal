@@ -157,6 +157,26 @@ def test_lanes_and_their_stall_budget_reach_the_server(tmp_path, stub_python) ->
     assert refused.returncode == 2 and "--lanes must be a positive integer" in refused.stderr, refused.stderr
 
 
+def test_the_stream_cutoff_reaches_the_server_and_is_validated(tmp_path, stub_python, monkeypatch) -> None:
+    """U21: ``--stream-min-rows N`` reaches the server (an integer >= 0); ``QWEN38_STREAM_MIN_ROWS`` passes through
+    the environment and is printed."""
+
+    common = ("--profile", "p150-x2-tp2", "--checkpoint", str(tmp_path / "checkpoint"), "--cache-root", str(tmp_path))
+    common += ("--python", str(stub_python), "--validate-only")
+    run = run_launcher(tmp_path, *common)
+    assert run.returncode == 0, run.stderr
+    assert "arg=--stream-min-rows" not in run.stdout and "QWEN38_STREAM_MIN_ROWS" not in run.stderr
+    run = run_launcher(tmp_path, *common, "--stream-min-rows", "512")
+    assert run.returncode == 0, run.stderr
+    args = [line[len("arg=") :] for line in run.stdout.splitlines()[1:]]
+    assert args[args.index("--stream-min-rows") + 1] == "512"
+    refused = run_launcher(tmp_path, *common, "--stream-min-rows", "-1")
+    assert refused.returncode == 2 and "--stream-min-rows takes an integer >= 0" in refused.stderr, refused.stderr
+    monkeypatch.setenv("QWEN38_STREAM_MIN_ROWS", "768")
+    run = run_launcher(tmp_path, *common)
+    assert run.returncode == 0 and "QWEN38_STREAM_MIN_ROWS=768" in run.stderr, run.stderr
+
+
 def test_a_tree_without_git_history_starts_only_with_its_declared_head(tmp_path) -> None:
     """A tree without git history (such as a CI image) takes its head from QWEN38_TT_METAL_SHA, as the server's
     runtime admission does; without a 40-hex value the launcher refuses before it probes the interpreter."""

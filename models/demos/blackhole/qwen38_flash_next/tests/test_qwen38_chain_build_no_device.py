@@ -248,9 +248,7 @@ def test_no_device_adopt_mesh_checks_the_route_when_asked(monkeypatch) -> None:
 def fake_chain_and_session(the_plan, **changes):
     config_ = the_plan.config
     chain = SimpleNamespace(allocated_context=config_.allocated_context)
-    sampling = (
-        None if not config_.sampling else SimpleNamespace(sampler=object() if config_.device_sampler else None)
-    )
+    sampling = None if not config_.sampling else SimpleNamespace(sampler=object() if config_.device_sampler else None)
     mtp = None if config_.mtp is None else SimpleNamespace(sampled=the_plan.mtp_sampled, device_accept=False)
     session = SimpleNamespace(
         prefill_mode=config_.prefill_mode,

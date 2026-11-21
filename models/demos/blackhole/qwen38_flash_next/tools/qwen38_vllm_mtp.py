@@ -49,7 +49,10 @@ the correction ``x*`` is drawn with the rejected draft excluded, so the plugin's
 stops where the host decision did and commits the same ``a + 1`` tokens, and the request's draws are the server's, in
 the server's order. Rows the plugin keeps on vLLM's host sampler (a penalty, logprobs, ``top_k`` 0 / unset or above
 32, min_p and the other host-only controls) are not speculable: they decode on the 1-row path with MTP off for that
-request, as the server's ``drafting_admission`` refuses them.
+request, as the server's ``drafting_admission`` refuses them. The plugin admits a logprobs request on this launch
+because the plan keeps ``supports_narrow_decode`` (plugin ``q38fn/logprobs``, task V11; before it, HTTP 400). Its
+logprobs equal an MTP-off launch's only under the same expert placement: the MTP layer's experts take a resident slot,
+so at TP2 layers 30-31 run on the CPU here (``QWEN38_RESIDENT_EXPERT_LAYERS=30`` on the MTP-off launch: bitwise equal).
 """
 
 from __future__ import annotations

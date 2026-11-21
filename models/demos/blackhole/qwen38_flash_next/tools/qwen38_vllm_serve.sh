@@ -10,6 +10,11 @@
 #
 # serve    `vllm serve $QWEN38_CHECKPOINT` with the arguments this port needs (below), then yours (for example
 #          --port 8241 --served-model-name q38fn).
+#
+# The TP2 launch (two p150 cards), with MTP 4 speculative decoding:
+#     /data/tools/tt-hw -n vllm models/demos/blackhole/qwen38_flash_next/tools/qwen38_vllm_serve.sh --tp 2 serve \
+#         --speculative-config '{"method": "mtp", "num_speculative_tokens": 4}' --served-model-name q38fn --port 8241
+# TP1 (one card) is the same with --tp 1; the speculative config is optional there.
 # offline  `python SCRIPT ...` in the same environment. The script builds `vllm.LLM(...)` itself; the keyword
 #          arguments this port needs are exported as JSON in QWEN38_VLLM_LLM_KWARGS:
 #              llm = LLM(os.environ["QWEN38_CHECKPOINT"], **json.loads(os.environ["QWEN38_VLLM_LLM_KWARGS"]))
@@ -38,8 +43,13 @@
 #
 # MTP speculative decoding (M3 tasks V7, V9) is vLLM's own argument, passed through like any other:
 #     serve --speculative-config '{"method": "mtp", "num_speculative_tokens": 4}'
-# (offline: speculative_config={"method": "mtp", "num_speculative_tokens": 4} in the script's LLM(...)). Depth 4 only;
-# off without it.
+# (offline: speculative_config={"method": "mtp", "num_speculative_tokens": 4} in the script's LLM(...)). Depth 4 only.
+# This script never adds it: MTP is off unless you pass it. It is the documented TP2 launch (above); at TP1 it is
+# optional. With MTP on, greedy and sampled requests (temperature > 0, top_k 1-32, no penalty, no logprobs) speculate;
+# a request with logprobs, a penalty or top_k unset / above 32 runs unspeculated on vLLM's host sampler (one-row steps,
+# MTP off for that request). Its logits differ from an MTP-off launch's by about a BF16 ulp, because the MTP layer's
+# experts move backbone layers 30-31 to the CPU at TP2 (same placement, QWEN38_RESIDENT_EXPERT_LAYERS=30 on the MTP-off
+# launch: bitwise equal). Prompt logprobs are refused on every launch.
 
 set -euo pipefail
 

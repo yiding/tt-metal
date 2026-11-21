@@ -7,7 +7,7 @@ checkpoint and is read by the host. The port is by Samuel Jett ([sjettTT](https:
 
 Validated configuration: one request at a time with a 32,768-token allocation (32,704 usable tokens), served with
 `--mtp 4` MTP drafting. The standalone server also has image input and concurrent lanes; their coverage is separate.
-vLLM serving comes in a follow-up PR.
+On two p150 cards the port also serves under vLLM through vllm-tt-plugin ([vLLM](#vllm-one-or-two-p150-cards)).
 
 ## Hardware
 
@@ -88,6 +88,33 @@ To chat with a running server from a terminal (`/reset` clears the history, `/qu
 ```bash
 python -m models.demos.blackhole.qwen38_flash_next.tools.qwen38_chat_cli --url http://127.0.0.1:8000/v1
 ```
+
+## vLLM (one or two p150 cards)
+
+`tools/qwen38_vllm_serve.sh` runs `vllm serve` (vLLM 0.31.0 with vllm-tt-plugin, in a venv layered on this build)
+with the arguments the port needs: `--max-model-len 32704 --max-num-seqs 1 --no-enable-prefix-caching`, two command
+queues and the TT settings in `--additional-config`, the mesh descriptor and `VLLM_WORKER_MULTIPROC_METHOD=spawn`.
+`--help` in the script lists everything it sets. The TP2 launch (two cards) uses MTP 4 through vLLM's own
+speculative argument:
+
+```bash
+bash "$MODEL/tools/qwen38_vllm_serve.sh" --tp 2 serve \
+  --speculative-config '{"method": "mtp", "num_speculative_tokens": 4}' --served-model-name q38fn --port 8241
+```
+
+MTP stays off unless `--speculative-config` is given; depth 4 is the only one served. On one card (`--tp 1`) it is
+optional. With MTP on:
+
+- greedy requests, and sampled ones with `temperature > 0`, `top_k` 1-32 and no penalty, speculate;
+- a request asking for `logprobs` runs unspeculated (one-row steps on vLLM's host sampler, MTP off for that request
+  only); a plugin without that admission rule refuses it with HTTP 400. Requests with a penalty or with `top_k` unset
+  or above 32 take the same path. Its logprobs are not bitwise those of a launch without MTP: the MTP layer's experts
+  take a DRAM slot, so at TP2 backbone layers 30-31 run their experts on the CPU (`hybrid_expert_residency` in the
+  log), and the logits move by about a BF16 ulp (logprob differences up to ~0.2 seen; tokens can differ at a near
+  tie). With the same placement (`QWEN38_RESIDENT_EXPERT_LAYERS=30` on the MTP-off launch) they are bitwise equal.
+  Prompt logprobs are refused on every launch.
+
+The OpenAI endpoints are vLLM's (`/v1/completions`, `/v1/chat/completions`); `--reasoning-parser qwen3` is set.
 
 ## Testing
 

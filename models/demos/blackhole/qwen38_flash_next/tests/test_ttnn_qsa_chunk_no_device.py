@@ -63,7 +63,9 @@ CHUNK_UINT32_TEMPLATES = (
 @pytest.mark.parametrize("position", CHUNK_POSITIONS)
 def test_chunk_emulation_rows_are_the_per_position_emulation(position: int) -> None:
     chunk = emulate_qsa_chunk_inputs(position, allocated_compressed_blocks=RESIDENT_BLOCKS)
-    assert tuple(chunk) == CHUNK_INPUT_FIELDS
+    assert tuple(chunk) == CHUNK_INPUT_FIELDS + ("topk_valid_length",)
+    # The top-k search bound covers the last row's complete blocks (and at least the BLOCK_TOPK slots it keeps).
+    assert chunk["topk_valid_length"].tolist() == [[[[max((position + CHUNK_ROWS) // 4, BLOCK_TOPK)]]]]
     assert chunk["kv_block_start"].tolist() == [[[[position]]]]  # P % 32 == 0: the slab starts at P itself
     assert [int(index) for index in chunk["block_index_i32"]] == [position // 4 + block for block in range(8)]
     assert all(index.dtype == torch.int32 and tuple(index.shape) == (1,) for index in chunk["block_index_i32"])
@@ -202,6 +204,8 @@ def test_chunk_constants_and_inputs_declare_the_device_fields() -> None:
         "compressed_tile_i32",
         "complete_blocks_col",
         "block_masks",
+        "topk_valid_length",
+        "topk_valid_lengths",
     )
     assert CHUNK_BLOCKS == 8 and CHUNK_ROWS == 32 and CHUNK_ROWS % COMPRESS_RATIO == 0
 
@@ -290,6 +294,7 @@ def make_int_ttnn() -> SimpleNamespace:
         subtract=_int_op(torch.sub),
         multiply=_int_op(torch.mul),
         minimum=_int_op(lambda a, b: torch.clamp(a, max=b)),
+        maximum=_int_op(lambda a, b: torch.clamp(a, min=b)),
         lt=_int_op(torch.lt),
         ge=_int_op(torch.ge),
         rsub=_int_op(lambda a, b: b - a),
@@ -357,6 +362,10 @@ def test_chunk_inputs_after_advancing_the_device_position_are_the_emulation(
     # The last row's block count: the chunk completes blocks up to (position + rows) / 4, inside the allocation.
     unmasked = (expected["indexer_neg_mask"][0, 0] == 0).sum(dim=-1).tolist()
     assert unmasked[-1] == (position + rows) // 4 <= blocks
+    # The top-k search bound: the last row's complete blocks, at least BLOCK_TOPK, inside the row.
+    assert inputs.topk_valid_length.dtype is U32 and inputs.topk_valid_length.shape == (1, 1, 1, 1)
+    assert inputs.topk_valid_length._read().tolist() == expected["topk_valid_length"].tolist()
+    assert expected["topk_valid_length"].tolist() == [[[[min(max(unmasked[-1], BLOCK_TOPK), blocks)]]]]
     with expect_error(ValueError):  # allow-pytest.raises: pure contract test
         qsa_module.derive_qsa_chunk_inputs(
             device_position.scalar,

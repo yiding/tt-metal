@@ -6,12 +6,13 @@
 // boundary stores, and one NoC write per output page.  No compute kernel.  Row ranges copied over the NoC are cut at
 // the 64-byte DRAM read granularity; the remainder lanes are stored by the RISC.
 // Named compile-time args: blocks, slots, block_topk, kv_row_mask, ring_mask, kv_block_start_mask, lane_block_mask,
-// all_ones, one_bf16, rope_dim, cb_stage.  Compile-time args: TensorAccessorArgs for the 22 tensors below, chained
+// all_ones, one_bf16, rope_dim, cb_stage.  Compile-time args: TensorAccessorArgs for the 23 tensors below, chained
 // from 0.  Runtime args: 0 P, 1 bf16 templates [zeros | mask], 2 uint32 templates [zeros | ones], 3 tile templates
 // [zero tile, ones-column tile], 4 cos table, 5 sin table, 6 kv_block_start, 7 kv_row_hit, 8 kv_row_keep, 9 ring_hit,
 // 10 ring_keep, 11 block_index_i32, 12 indexer_neg_mask, 13 row_keep_bits, 14 row_fill, 15 index_row,
 // 16 block_start_row, 17 cos, 18 sin, 19 block-start cos, 20 block-start sin, 21 the rotary shift S (uint32
-// [1,1,1,1]; the RoPE table rows read are P - S and (P & ~3) - S, S <= P by the host's check) (buffer addresses).
+// [1,1,1,1]; the RoPE table rows read are P - S and (P & ~3) - S, S <= P by the host's check), 22 topk_valid_length
+// (uint32 [1,1,1,1]: min(max((P + 1) >> 2, block_topk), blocks), the block top-k's search bound) (buffer addresses).
 
 #include <cstdint>
 
@@ -99,6 +100,7 @@ void kernel_main() {
     constexpr auto block_start_cos_args = TensorAccessorArgs<sin_args.next_compile_time_args_offset()>();
     constexpr auto block_start_sin_args = TensorAccessorArgs<block_start_cos_args.next_compile_time_args_offset()>();
     constexpr auto shift_args = TensorAccessorArgs<block_start_sin_args.next_compile_time_args_offset()>();
+    constexpr auto topk_bound_args = TensorAccessorArgs<shift_args.next_compile_time_args_offset()>();
 
     const auto position_in = TensorAccessor(position_args, get_arg_val<uint32_t>(0));
     const auto bf16_templates = TensorAccessor(bf16_templates_args, get_arg_val<uint32_t>(1));
@@ -122,6 +124,7 @@ void kernel_main() {
     const auto block_start_cos_out = TensorAccessor(block_start_cos_args, get_arg_val<uint32_t>(19));
     const auto block_start_sin_out = TensorAccessor(block_start_sin_args, get_arg_val<uint32_t>(20));
     const auto shift_in = TensorAccessor(shift_args, get_arg_val<uint32_t>(21));
+    const auto topk_bound_out = TensorAccessor(topk_bound_args, get_arg_val<uint32_t>(22));
 
     const Noc noc;
     DataflowBuffer stage(cb_stage);
@@ -149,6 +152,8 @@ void kernel_main() {
     const uint32_t low = selected << 2;
     const uint32_t high = low + (context & ring_mask);
     const uint32_t tail_shift = (complete_blocks - selected) << 2;
+    const uint32_t topk_raised = complete_blocks > block_topk ? complete_blocks : block_topk;
+    const uint32_t topk_bound = topk_raised < blocks ? topk_raised : blocks;
     const uint32_t block_start = position & lane_block_mask;
     // the RoPE table rows: the token's rotary position P - S and its index block's first token's (P & ~3) - S
     const uint32_t shift = words[stage_shift / 4];
@@ -159,12 +164,14 @@ void kernel_main() {
         // scalars and index rows
         words[stage_scalars / 4 + 4] = position & kv_block_start_mask;
         words[stage_scalars / 4 + 8] = position >> 2;
+        words[stage_scalars / 4 + 12] = topk_bound;
         for (uint32_t lane = 0; lane < 32; ++lane) {
             words[stage_index / 4 + lane] = position;
             words[stage_index / 4 + 32 + lane] = block_start;
         }
         write_bytes(stage, kv_block_start_out, 4, stage_scalars + 16, 0, 0);
         write_bytes(stage, block_index_out, 4, stage_scalars + 32, 0, 0);
+        write_bytes(stage, topk_bound_out, 4, stage_scalars + 48, 0, 0);
         write_bytes(stage, index_row_out, 128, stage_index, 0, 0);
         write_bytes(stage, block_start_row_out, 128, stage_index + 128, 0, 0);
 

@@ -841,6 +841,7 @@ def _ttnn(**ops) -> SimpleNamespace:
         ),
         max=_mapped(lambda x, dim=-1, keepdim=False: x.max(dim=dim, keepdim=keepdim).values),
         minimum=_elementwise(lambda x, y: torch.clamp(x, max=y)),
+        maximum=_elementwise(lambda x, y: torch.clamp(x, min=y)),
         rsub=_mapped(lambda x, value: (value - x.double()).to(x.dtype)),
         all_gather=_all_gather,
         all_reduce=_all_reduce(torch.float32),
@@ -943,16 +944,26 @@ def make_gr_ttnn() -> SimpleNamespace:
     return fake
 
 
-def _topk_large_indices(scores, *, k, valid_length=None):
-    """Top-k column ids per row (sorted); ``valid_length`` ranks only the first columns (the slots past it are
-    columns past the valid length, which every consumer masks)."""
+def _topk_large_indices(scores, *, k, valid_length=None, valid_length_tensor=None):
+    """Top-k column ids per row (sorted); ``valid_length`` (or the shard's one-element ``valid_length_tensor``, as the
+    device reads it) ranks only the first columns (the slots past it are columns past the valid length, which every
+    consumer masks). A device bound outside ``[k, width]`` is a test failure (the op would ignore it)."""
 
+    assert valid_length is None or valid_length_tensor is None, "valid_length and valid_length_tensor are exclusive"
+    shards = scores.torch_shards()
+    bounds = (
+        [valid_length] * len(shards)
+        if valid_length_tensor is None
+        else [int(b.reshape(-1)[0]) for b in valid_length_tensor.torch_shards()]
+    )
     results = []
-    for x in scores.torch_shards():
+    for x, bound in zip(shards, bounds):
         x = x.float()
-        if valid_length is not None:
+        if bound is not None:
+            if valid_length_tensor is not None:
+                assert k <= bound <= x.shape[-1], f"top-k search bound {bound} outside [{k}, {x.shape[-1]}]"
             x = x.clone()
-            x[..., valid_length:] = -torch.inf
+            x[..., bound:] = -torch.inf
         results.append(torch.topk(x, k, dim=-1, largest=True, sorted=True).indices)
     return FakeTensor(results, U32, ROW_MAJOR)
 

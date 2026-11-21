@@ -2888,6 +2888,8 @@ class Qwen38TTNNTextModel:
             compressed_tile_i32=clone(qsa_chunk.compressed_tile_i32),
             complete_blocks_col=clone(qsa_chunk.complete_blocks_col),
             block_masks=tuple(clone(tensor) for tensor in qsa_chunk.block_masks),
+            topk_valid_length=clone(qsa_chunk.topk_valid_length),
+            topk_valid_lengths=tuple(clone(tensor) for tensor in qsa_chunk.topk_valid_lengths),
         )
         releasers.append(qsa_chunk.deallocate)
         tail_selectors = None

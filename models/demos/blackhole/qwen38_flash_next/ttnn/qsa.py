@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import functools
 import math
+import os
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -115,6 +116,14 @@ INDEX_HEAD_DIM = 128
 COMPRESS_RATIO = 4
 TOKEN_BUDGET = 2048
 BLOCK_TOPK = TOKEN_BUDGET // COMPRESS_RATIO
+# Position-bounded block top-k (M4 W3; [[2026-11-21 - q38fn topk bound]]): every top-k over the allocated block row
+# searches only its first ``min(max(complete_blocks, BLOCK_TOPK), blocks)`` columns, ``complete_blocks`` the largest
+# ``(P + 1) >> 2`` among the call's rows, through topk_large_indices' device-side ``valid_length_tensor`` (derived in
+# the trace from the position, so one capture serves every position). The blocks past a row's position carry
+# INDEXER_MASK_VALUE and rank below every valid (ReLU, >= 0) score, and the selection keeps only the first
+# ``min(complete_blocks, BLOCK_TOPK)`` slots of each row, so the kept slots and their order are unchanged (bitwise,
+# ties included: tests/test_topk_bound_device.py). ``QWEN38_TOPK_BOUND=0`` searches the whole row (the A/B off switch).
+TOPK_BOUND = os.environ.get("QWEN38_TOPK_BOUND", "1") != "0"
 
 # The served fused decode path (TP4 only: FUSED_TP_ADMITTED) runs one token's five K = 2560 projections as one
 # DRAM-sharded linear against a merged weight: device d's columns are [index_q_d | index_k | qg_d | k_pair_d |
@@ -1028,6 +1037,9 @@ class Qwen38TTNNQSAPositionInputs:
     indexer_neg_mask: Any
     row_keep_bits: Any
     row_fill: Any
+    # UINT32 ROW_MAJOR [1,1,1,1] min(max(complete_blocks, BLOCK_TOPK), blocks): the block top-k's device-side search
+    # bound (TOPK_BOUND, topk_large_indices valid_length_tensor); None searches the whole allocated row.
+    topk_valid_length: Any = None
 
     def deallocate(self) -> None:
         _deallocate(
@@ -1040,6 +1052,7 @@ class Qwen38TTNNQSAPositionInputs:
             self.indexer_neg_mask,
             self.row_keep_bits,
             self.row_fill,
+            self.topk_valid_length,
         )
 
 
@@ -1089,6 +1102,7 @@ def derive_qsa_position_inputs(
     invalid = ttnn.rsub(valid, 1.0, memory_config=dram)
     indexer_neg_mask = ttnn.multiply(invalid, INDEXER_MASK_VALUE, memory_config=dram)
     _deallocate(valid_bits, valid, invalid)
+    topk_valid_length = _topk_bound_from_blocks(complete_blocks, constants.allocated_compressed_blocks)
 
     # lo = 4 * min(BLOCK_TOPK, complete_blocks) expanded tokens, then the
     # causal tail [lo, hi) of absolute ids, then sentinels; the tail ids and
@@ -1137,7 +1151,78 @@ def derive_qsa_position_inputs(
         indexer_neg_mask=indexer_neg_mask,
         row_keep_bits=row_keep_bits,
         row_fill=row_fill,
+        topk_valid_length=topk_valid_length,
     )
+
+
+def topk_bound_value(last_position: int, blocks: int) -> int:
+    """Host image of the block top-k's search bound (:data:`TOPK_BOUND`) for rows up to position ``last_position``:
+    ``min(max((last_position + 1) >> 2, BLOCK_TOPK), blocks)``, the columns that hold every block a row can keep."""
+
+    return min(max((int(last_position) + 1) >> 2, BLOCK_TOPK), int(blocks))
+
+
+def _topk_bound_from_blocks(complete_blocks, blocks: int):
+    """``min(max(complete_blocks, BLOCK_TOPK), blocks)`` on a UINT32 ``[1,1,1,1]`` (exact integer ops). The clamp keeps
+    the bound inside the row for rows past the allocation (pad rows at its end), which the op would reject."""
+
+    dram = ttnn.DRAM_MEMORY_CONFIG
+    raised = ttnn.maximum(complete_blocks, BLOCK_TOPK, memory_config=dram)
+    bound = ttnn.minimum(raised, blocks, memory_config=dram)
+    _deallocate(raised)
+    return bound
+
+
+def topk_search_bound(position_scalar, *, blocks: int, rows: int = 1):
+    """The block top-k's search bound for the rows at ``P .. P + rows - 1`` (``P`` the UINT32 ROW_MAJOR ``[1,1,1,1]``
+    position scalar) as a UINT32 ROW_MAJOR ``[1,1,1,1]`` device scalar: :func:`topk_bound_value` of the last row,
+    derived in the trace (four tiny ops), so a captured trace stays valid as ``P`` grows."""
+
+    dram = ttnn.DRAM_MEMORY_CONFIG
+    context_length = ttnn.add(position_scalar, rows, memory_config=dram)
+    complete_blocks = ttnn.bitwise_right_shift(context_length, 2, memory_config=dram)
+    bound = _topk_bound_from_blocks(complete_blocks, blocks)
+    _deallocate(context_length, complete_blocks)
+    return bound
+
+
+def _row_max_u32(row):
+    """The largest entry of a UINT32 ROW_MAJOR ``[1,1,1,W]`` row (W a power of two) as a ``[1,1,1,1]`` scalar: a
+    halving tree of slices and elementwise maxima (exact, no reduction op on uint32)."""
+
+    dram = ttnn.DRAM_MEMORY_CONFIG
+    width = int(row.shape[-1])
+    if width & (width - 1):
+        raise ValueError(f"row max needs a power-of-two width, got {width}")
+    current = row
+    while width > 1:
+        half = width // 2
+        low = ttnn.slice(current, (0, 0, 0, 0), (1, 1, 1, half), memory_config=dram)
+        high = ttnn.slice(current, (0, 0, 0, half), (1, 1, 1, width), memory_config=dram)
+        reduced = ttnn.maximum(low, high, memory_config=dram)
+        _deallocate(low, high, None if current is row else current)
+        current, width = reduced, half
+    if current is row:
+        current = ttnn.clone(row, memory_config=dram)
+    return current
+
+
+def topk_search_bound_row(position_row, *, blocks: int, rows: int = 1):
+    """:func:`topk_search_bound` of the largest position of a UINT32 ROW_MAJOR ``[1,1,1,32]`` row (the lanes' P_u, or
+    the lane verify's row positions): one bound for every row of the call, exact for each row (its own masked columns
+    rank below its valid ones)."""
+
+    largest = _row_max_u32(position_row)
+    bound = topk_search_bound(largest, blocks=blocks, rows=rows)
+    _deallocate(largest)
+    return bound
+
+
+def _topk_bound(bound) -> dict[str, Any]:
+    """The block top-k's keywords for a device search bound (``valid_length_tensor``); empty (the whole row is
+    searched) when TOPK_BOUND is off or there is no bound."""
+
+    return {"valid_length_tensor": bound} if TOPK_BOUND and bound is not None else {}
 
 
 def emulate_qsa_position_inputs(position: int, *, allocated_compressed_blocks: int) -> dict[str, torch.Tensor]:
@@ -1177,6 +1262,7 @@ def emulate_qsa_position_inputs(position: int, *, allocated_compressed_blocks: i
         "row_keep_bits": (slots < lo).to(torch.int64) * ALL_ONES_U32,
         "row_fill": (slots + (geometry.tail_start - lo)) * ((slots >= lo) & (slots < hi)).to(torch.int64)
         | (slots >= hi).to(torch.int64) * ALL_ONES_U32,
+        "topk_valid_length": torch.full((1, 1, 1, 1), topk_bound_value(position, blocks), dtype=torch.int64),
     }
 
 
@@ -1527,6 +1613,11 @@ class Qwen38TTNNQSAChunkInputs:
     # The slab when its hoist is admitted: the causal block mask of every SLAB_SCORE_BLOCK_ROWS-row score block, BF16
     # ROW_MAJOR ``[1,1,512,blocks]``, derived once from ``complete_blocks_col`` and read by every QSA layer.
     block_masks: tuple[Any, ...] = ()
+    # The block top-k's device search bound (TOPK_BOUND), UINT32 ROW_MAJOR ``[1,1,1,1]``: topk_bound_value of the last
+    # template row (``topk_valid_length``), or for the slab one per SLAB_SCORE_BLOCK_ROWS-row score block
+    # (``topk_valid_lengths``, the last row of each block). None / () search the whole allocated row.
+    topk_valid_length: Any = None
+    topk_valid_lengths: tuple[Any, ...] = ()
 
     def deallocate(self) -> None:
         _deallocate(
@@ -1538,6 +1629,8 @@ class Qwen38TTNNQSAChunkInputs:
             self.compressed_tile_i32,
             self.complete_blocks_col,
             *self.block_masks,
+            self.topk_valid_length,
+            *self.topk_valid_lengths,
         )
 
 
@@ -1662,6 +1755,18 @@ def derive_qsa_chunk_inputs(
                 _deallocate(shifted)
         _deallocate(block_index)
 
+    # The top-k search bound of the chunk's rows (of each slab score block's rows): the last row's complete blocks. A
+    # verify pass's templates are clamped to its R rows (rows past R repeat row R - 1), so its last row is P + R - 1.
+    topk_valid_length = None
+    topk_valid_lengths: tuple[Any, ...] = ()
+    if slab:
+        topk_valid_lengths = tuple(
+            topk_search_bound(position_scalar, blocks=blocks, rows=start + SLAB_SCORE_BLOCK_ROWS)
+            for start in range(0, template_rows, SLAB_SCORE_BLOCK_ROWS)
+        )
+    else:
+        topk_valid_length = topk_search_bound(position_scalar, blocks=blocks, rows=rows)
+
     # Per row j: context = P + j + 1, complete = context // 4; blocks at or past complete are masked (the slab
     # masks per score block from complete_blocks_col instead).
     indexer_neg_mask = None
@@ -1724,9 +1829,15 @@ def derive_qsa_chunk_inputs(
         compressed_tile_i32=compressed_tile_i32,
         complete_blocks_col=complete_blocks_col,
         block_masks=block_masks,
+        topk_valid_length=topk_valid_length,
+        topk_valid_lengths=topk_valid_lengths,
     )
     for name, tensor, shape, dtype, layout in (
         ("kv_block_start", kv_block_start, (1, 1, 1, 1), u32, ttnn.ROW_MAJOR_LAYOUT),
+        *(
+            (f"topk_valid_lengths[{i}]", t, (1, 1, 1, 1), u32, ttnn.ROW_MAJOR_LAYOUT)
+            for i, t in enumerate(topk_valid_lengths or (topk_valid_length,))
+        ),
         *(
             (
                 (
@@ -1797,6 +1908,16 @@ def emulate_qsa_chunk_inputs(
         "row_keep_bits": torch.cat([row["row_keep_bits"] for row in per_row], dim=2),
         "row_fill": torch.cat([row["row_fill"] for row in per_row], dim=2),
     }
+    blocks = per_row[0]["indexer_neg_mask"].shape[-1]
+    if slab:
+        inputs["topk_valid_lengths"] = tuple(
+            torch.full((1, 1, 1, 1), topk_bound_value(position + start + SLAB_SCORE_BLOCK_ROWS - 1, blocks), dtype=torch.int64)
+            for start in range(0, rows, SLAB_SCORE_BLOCK_ROWS)
+        )
+    else:
+        inputs["topk_valid_length"] = torch.full(
+            (1, 1, 1, 1), topk_bound_value(position + rows - 1, blocks), dtype=torch.int64
+        )
     if slab:
         block_tiles = -(-chunk_blocks(rows) // CHUNK_ROWS)
         inputs["compressed_tile_i32"] = (
@@ -2130,6 +2251,9 @@ class Qwen38TTNNQSALaneInputs:
     row_fill: Any
     kv_block_start: Any
     kv_row_hit: Any
+    # The block top-k's device search bound (TOPK_BOUND), UINT32 ROW_MAJOR [1,1,1,1]: topk_bound_value of the
+    # largest lane position (pad lanes repeat lane 0's), one bound for all 32 rows; None searches the whole row.
+    topk_valid_length: Any = None
 
     def deallocate(self) -> None:
         _deallocate(
@@ -2145,6 +2269,7 @@ class Qwen38TTNNQSALaneInputs:
             self.row_fill,
             self.kv_block_start,
             self.kv_row_hit,
+            self.topk_valid_length,
         )
 
 
@@ -2161,9 +2286,17 @@ class Qwen38TTNNQSAFusedLaneInputs:
     indexer_neg_mask: Any
     row_keep_bits: Any
     row_fill: Any
+    topk_valid_length: Any = None  # as Qwen38TTNNQSALaneInputs.topk_valid_length
 
     def deallocate(self) -> None:
-        _deallocate(self.kv_block_start, self.kv_row_hit, self.indexer_neg_mask, self.row_keep_bits, self.row_fill)
+        _deallocate(
+            self.kv_block_start,
+            self.kv_row_hit,
+            self.indexer_neg_mask,
+            self.row_keep_bits,
+            self.row_fill,
+            self.topk_valid_length,
+        )
 
 
 FUSED_LANE_INPUT_FIELDS = tuple(Qwen38TTNNQSAFusedLaneInputs.__dataclass_fields__)
@@ -2249,6 +2382,7 @@ def derive_qsa_lane_inputs(
     invalid = ttnn.rsub(valid, 1.0, memory_config=dram)
     indexer_neg_mask = ttnn.multiply(invalid, INDEXER_MASK_VALUE, memory_config=dram)
     _deallocate(context_blocks, context_blocks_plus, complete_blocks_rows, valid_bits, valid, invalid)
+    topk_valid_length = topk_search_bound_row(position_row, blocks=blocks)
 
     # The sparse row per lane u, as the 1-row chain on [1,1,32,2080] operands (the chunk derivation's ops); the
     # tail ids start from row u's offset arange, so they address lane u's region of the flat cache.
@@ -2302,6 +2436,7 @@ def derive_qsa_lane_inputs(
         row_fill=row_fill,
         kv_block_start=kv_block_start,
         kv_row_hit=kv_row_hit,
+        topk_valid_length=topk_valid_length,
     )
     for name, tensor, shape, dtype, layout in (
         ("kv_row_start_row", kv_row_start_row, POSITION_INDEX_ROW_SHAPE, u32, ttnn.ROW_MAJOR_LAYOUT),
@@ -2319,6 +2454,7 @@ def derive_qsa_lane_inputs(
         ("row_fill", row_fill, (1, 1, MAX_LANES, SPARSE_INDEX_CAPACITY), u32, ttnn.ROW_MAJOR_LAYOUT),
         ("kv_block_start", kv_block_start, POSITION_INDEX_ROW_SHAPE, u32, ttnn.ROW_MAJOR_LAYOUT),
         ("kv_row_hit", kv_row_hit, (1, count, MAX_LANES, 1), ttnn.bfloat16, ttnn.TILE_LAYOUT),
+        ("topk_valid_length", topk_valid_length, (1, 1, 1, 1), u32, ttnn.ROW_MAJOR_LAYOUT),
     ):
         _require_shape(tensor, shape, f"QSA lane input {name}")
         if tensor.dtype != dtype or tensor.layout != layout:
@@ -2366,6 +2502,7 @@ def emulate_qsa_lane_inputs(positions, *, allocated_compressed_blocks: int, lane
         "row_fill": torch.cat(fills, dim=2),
         "kv_block_start": torch.cat([row["kv_block_start"] for row in rows], dim=3),
         "kv_row_hit": hit["kv_row_hit"],
+        "topk_valid_length": torch.full((1, 1, 1, 1), topk_bound_value(max(values), blocks), dtype=torch.int64),
     }
 
 
@@ -2627,6 +2764,9 @@ def emulate_qsa_verify_inputs(position: int, *, rows: int, allocated_compressed_
             "indexer_neg_mask": torch.cat([row["indexer_neg_mask"] for row in per_row], dim=2),
             "row_keep_bits": torch.cat([row["row_keep_bits"] for row in per_row], dim=2),
             "row_fill": torch.cat([row["row_fill"] for row in per_row], dim=2),
+            "topk_valid_length": torch.full(
+                (1, 1, 1, 1), topk_bound_value(position + rows - 1, allocated_compressed_blocks), dtype=torch.int64
+            ),
         },
         "kv_block_start_next": torch.full((1, 1, 1, 1), block_start + CACHE_WRITE_ROWS, dtype=torch.int64),
         "kv_read_indices": (lane + block_start).reshape(1, 1, CACHE_WRITE_ROWS),
@@ -2901,9 +3041,13 @@ class Qwen38TTNNQSALaneVerifyInputs:
     stage_b_select: Any  # None in the single-row form
     pool_select: Any
     single_row: bool = False
+    # The block top-k's device search bound (TOPK_BOUND): topk_bound_value of the largest row position, one bound for
+    # every row of the pass; None searches the whole row.
+    topk_valid_length: Any = None
 
     def deallocate(self) -> None:
         _deallocate(
+            self.topk_valid_length,
             self.indexer_neg_mask,
             self.row_keep_bits,
             self.row_fill,
@@ -3067,6 +3211,7 @@ def derive_qsa_lane_verify_inputs(
         invalid = ttnn.rsub(valid, 1.0, memory_config=dram)
         indexer_neg_mask = keep(ttnn.multiply(invalid, INDEXER_MASK_VALUE, memory_config=dram))
         _deallocate(context_blocks, context_blocks_plus, complete_blocks_rows, valid_bits, valid, invalid)
+        topk_valid_length = keep(topk_search_bound_row(row_positions, blocks=blocks))
         context_length = ttnn.add(positions, 1, memory_config=dram)
         complete_blocks = ttnn.bitwise_right_shift(context_length, 2, memory_config=dram)
         selected_blocks = ttnn.minimum(complete_blocks, BLOCK_TOPK, memory_config=dram)
@@ -3122,8 +3267,10 @@ def derive_qsa_lane_verify_inputs(
         stage_b_select=stage_b_select,
         pool_select=pool_select,
         single_row=single_row,
+        topk_valid_length=topk_valid_length,
     )
     for name, tensor, shape, dtype, layout in (
+        ("topk_valid_length", topk_valid_length, (1, 1, 1, 1), u32, ttnn.ROW_MAJOR_LAYOUT),
         ("indexer_neg_mask", indexer_neg_mask, (1, 1, MAX_LANES, blocks), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT),
         ("row_keep_bits", row_keep_bits, (1, 1, MAX_LANES, SPARSE_INDEX_CAPACITY), u32, ttnn.ROW_MAJOR_LAYOUT),
         ("row_fill", row_fill, (1, 1, MAX_LANES, SPARSE_INDEX_CAPACITY), u32, ttnn.ROW_MAJOR_LAYOUT),
@@ -3234,6 +3381,9 @@ def emulate_qsa_lane_verify_inputs(
         "stage_a_select": stage_a.to(torch.bfloat16),
         "stage_b_select": None if single_row else stage_b.to(torch.bfloat16),
         "pool_select": pool_select.to(torch.bfloat16),
+        "topk_valid_length": torch.full(
+            (1, 1, 1, 1), topk_bound_value(max(row_positions), allocated_compressed_blocks), dtype=torch.int64
+        ),
     }
 
 
@@ -5075,7 +5225,7 @@ class Qwen38TTNNQSA:
         of :meth:`_materialize_row_generic`.  ``rows`` valid rows; ``block_offsets`` the offsets row(s) the expanded
         ids take (the module's one row by default; the lanes pass their per-lane rows, row u = offsets + u * C)."""
 
-        block_ids = ttnn.experimental.topk_large_indices(masked_scores, k=BLOCK_TOPK)
+        block_ids = ttnn.experimental.topk_large_indices(masked_scores, k=BLOCK_TOPK, **_topk_bound(position.topk_valid_length))
         _deallocate(masked_scores)
         _require_shape(block_ids, (1, 1, rows, BLOCK_TOPK), "top-k QSA block IDs")
         sparse_indices = self._selection_row_fused(
@@ -5261,7 +5411,7 @@ class Qwen38TTNNQSA:
         # Fixed k; the valid blocks form the sorted prefix because every masked
         # score is below any ReLU score.  Slots >= lo are then overwritten by
         # the position-derived row of tail ids and sentinels.
-        block_ids = ttnn.experimental.topk_large_indices(masked_scores, k=BLOCK_TOPK)
+        block_ids = ttnn.experimental.topk_large_indices(masked_scores, k=BLOCK_TOPK, **_topk_bound(position.topk_valid_length))
         _deallocate(masked_scores)
         _require_shape(block_ids, (1, 1, 1, BLOCK_TOPK), "top-k QSA block IDs")
         if block_ids.dtype != ttnn.uint32 or block_ids.layout != ttnn.ROW_MAJOR_LAYOUT:
@@ -5933,7 +6083,9 @@ class Qwen38TTNNQSA:
             masked = ttnn.add(scores, mask, memory_config=dram, fast_and_approximate_mode=False)
             _deallocate(scores, *(() if hoisted else (mask,)))
             _require_shape(masked, (1, 1, SLAB_SCORE_BLOCK_ROWS, blocks), "masked QSA slab block scores")
-            block_ids_parts.append(ttnn.experimental.topk_large_indices(masked, k=BLOCK_TOPK))
+            # the score block's own search bound (its last row's complete blocks)
+            bound = chunk.topk_valid_lengths[start // SLAB_SCORE_BLOCK_ROWS] if chunk.topk_valid_lengths else None
+            block_ids_parts.append(ttnn.experimental.topk_large_indices(masked, k=BLOCK_TOPK, **_topk_bound(bound)))
             _deallocate(masked)
         if len(block_ids_parts) == 1:
             block_ids = block_ids_parts[0]  # ttnn.concat of one tensor returns it (an alias): the part is the result
@@ -5969,7 +6121,7 @@ class Qwen38TTNNQSA:
         self, masked_scores, chunk: Qwen38TTNNQSAChunkInputs, constants: Qwen38TTNNQSAChunkConstants
     ):
         rows = chunk.rows
-        block_ids = ttnn.experimental.topk_large_indices(masked_scores, k=BLOCK_TOPK)
+        block_ids = ttnn.experimental.topk_large_indices(masked_scores, k=BLOCK_TOPK, **_topk_bound(chunk.topk_valid_length))
         _deallocate(masked_scores)
         _require_shape(block_ids, (1, 1, rows, BLOCK_TOPK), "top-k QSA chunk block IDs")
         if block_ids.dtype != ttnn.uint32 or block_ids.layout != ttnn.ROW_MAJOR_LAYOUT:
@@ -7230,7 +7382,7 @@ class Qwen38TTNNQSA:
         # The chunk's row materialization with lane u's KV offset folded into its block-offset row: the expanded
         # ids and the tail ids (lanes.row_fill) address lane u's region of the flat cache; the sentinels are
         # untouched (the offset rows are added before the keep mask and the OR).
-        block_ids = ttnn.experimental.topk_large_indices(masked_scores, k=BLOCK_TOPK)
+        block_ids = ttnn.experimental.topk_large_indices(masked_scores, k=BLOCK_TOPK, **_topk_bound(lanes.topk_valid_length))
         _deallocate(masked_scores)
         _require_shape(block_ids, (1, 1, MAX_LANES, BLOCK_TOPK), "top-k QSA lane block IDs")
         if block_ids.dtype != ttnn.uint32 or block_ids.layout != ttnn.ROW_MAJOR_LAYOUT:

@@ -50,9 +50,10 @@ RUNTIME_ARGS = (
     "block_start_cos",
     "block_start_sin",
     "rope_shift",  # the last input: appended so the output addresses keep their argument numbers
+    "topk_valid_length",  # appended after it for the same reason: the block top-k's search bound
 )
-QSA_OUTPUTS = RUNTIME_ARGS[6:15]
-OUTPUT_ARGS = RUNTIME_ARGS[6:21]
+QSA_OUTPUTS = RUNTIME_ARGS[6:15] + ("topk_valid_length",)
+OUTPUT_ARGS = RUNTIME_ARGS[6:21] + ("topk_valid_length",)
 LANES_RUNTIME_ARGS = (
     "position_row",
     "lane_offsets",
@@ -73,9 +74,11 @@ LANES_RUNTIME_ARGS = (
     "block_start_cos",
     "block_start_sin",
     "rope_shift_row",  # the last input (lane u's shift S_u): appended as above
+    # then the two per-core scalars (lane, lane count), then the block top-k's search bound (written by lane 0's core)
+    "topk_valid_length",
 )
-LANES_QSA_OUTPUTS = LANES_RUNTIME_ARGS[7:12]  # the fused QSA lane body's position inputs
-LANES_OUTPUT_ARGS = LANES_RUNTIME_ARGS[7:18]
+LANES_QSA_OUTPUTS = LANES_RUNTIME_ARGS[7:12] + ("topk_valid_length",)  # the fused QSA lane body's position inputs
+LANES_OUTPUT_ARGS = LANES_RUNTIME_ARGS[7:18] + ("topk_valid_length",)
 LANES_STAGE_PAGES = 26  # >= derive_lanes.cpp's STAGE_BYTES (bf16 row 16 KB + uint32 row 8.3 KB + a tile + rows)
 _TEMPLATES: dict[tuple[int, int], tuple] = {}
 
@@ -150,6 +153,7 @@ def outputs(mesh, blocks: int, memory_config=ttnn.DRAM_MEMORY_CONFIG) -> dict:
         "sin": ((1, 1, 1, ROPE_DIM), ttnn.bfloat16, tile),
         "block_start_cos": ((1, 1, 1, ROPE_DIM), ttnn.bfloat16, tile),
         "block_start_sin": ((1, 1, 1, ROPE_DIM), ttnn.bfloat16, tile),
+        "topk_valid_length": ((1, 1, 1, 1), ttnn.uint32, rm),
     }
     return {
         name: fp.allocate(shape, dtype, layout, mesh, memory_config) for name, (shape, dtype, layout) in spec.items()
@@ -159,7 +163,7 @@ def outputs(mesh, blocks: int, memory_config=ttnn.DRAM_MEMORY_CONFIG) -> dict:
 def position_derive(
     position, cos_table, sin_table, *, blocks: int, rope_shift, memory_config=ttnn.DRAM_MEMORY_CONFIG
 ) -> dict:
-    """All fifteen position-derived tensors of one decode step, by name (``OUTPUT_ARGS``); ``rope_shift`` is the
+    """All sixteen position-derived tensors of one decode step, by name (``OUTPUT_ARGS``); ``rope_shift`` is the
     uint32 ``[1,1,1,1]`` rotary shift the four RoPE table reads subtract from ``P`` and ``P & ~3``."""
 
     qsa, contracts = _qsa(), _contracts()
@@ -173,8 +177,8 @@ def position_derive(
     outs = outputs(mesh, blocks, memory_config)
     tensors = (
         [position, bf16_tpl, u32_tpl, tile_tpl, cos_table, sin_table]
-        + [outs[name] for name in OUTPUT_ARGS]
-        + [rope_shift]
+        + [outs[name] for name in RUNTIME_ARGS[6:21]]
+        + [rope_shift, outs["topk_valid_length"]]
     )
     core = ttnn.CoreCoord(0, 0)
     grid = ttnn.CoreRangeSet([ttnn.CoreRange(core, core)])
@@ -220,6 +224,7 @@ def lanes_outputs(mesh, blocks: int, lanes: int, memory_config=ttnn.DRAM_MEMORY_
         "sin": ((1, 1, TILE, ROPE_DIM), ttnn.bfloat16, tile),
         "block_start_cos": ((1, 1, TILE, ROPE_DIM), ttnn.bfloat16, tile),
         "block_start_sin": ((1, 1, TILE, ROPE_DIM), ttnn.bfloat16, tile),
+        "topk_valid_length": ((1, 1, 1, 1), ttnn.uint32, rm),
     }
     return {
         name: fp.allocate(shape, dtype, layout, mesh, memory_config) for name, (shape, dtype, layout) in spec.items()
@@ -240,8 +245,9 @@ def position_derive_lanes(
     """The lane body's position-derived tensors from the uint32 position row ``[1,1,1,32]``, one core per lane row.
 
     Row u of every row tensor is the 1-row derive at P_u, with lane u's KV region start ``lane_offsets[u]`` in the
-    fill's tail ids; the RoPE tiles hold row u at P_u - S_u and the block-start RoPE tiles at (P_u & ~3) - S_u.
-    Returned by name (``LANES_OUTPUT_ARGS``)."""
+    fill's tail ids; the RoPE tiles hold row u at P_u - S_u and the block-start RoPE tiles at (P_u & ~3) - S_u;
+    ``topk_valid_length`` is the block top-k's search bound for the largest P_u of the row (all 32 lanes; the pad
+    lanes repeat lane 0's). Returned by name (``LANES_OUTPUT_ARGS``)."""
 
     qsa, contracts = _qsa(), _contracts()
     lanes = contracts.require_lane_count(lanes, label="position derive lanes")
@@ -259,8 +265,8 @@ def position_derive_lanes(
     outs = lanes_outputs(mesh, blocks, lanes, memory_config)
     tensors = (
         [position_row, lane_offsets, bf16_tpl, u32_tpl, tile_tpl, cos_table, sin_table]
-        + [outs[name] for name in LANES_OUTPUT_ARGS]
-        + [rope_shift_row]
+        + [outs[name] for name in LANES_RUNTIME_ARGS[7:18]]
+        + [rope_shift_row, outs["topk_valid_length"]]
     )
     cores = [ttnn.CoreCoord(u % LANE_COLUMNS, u // LANE_COLUMNS) for u in range(TILE)]
     grid_set = ttnn.CoreRangeSet(
@@ -284,7 +290,11 @@ def position_derive_lanes(
         LANES_KERNEL,
         grid_set,
         compile_args,
-        [(core, [t.buffer_address() for t in tensors] + [u, lanes]) for u, core in enumerate(cores)],
+        # tensor addresses 0..18, the lane and lane count (19, 20), then the search bound's address (21)
+        [
+            (core, [t.buffer_address() for t in tensors[:-1]] + [u, lanes, tensors[-1].buffer_address()])
+            for u, core in enumerate(cores)
+        ],
         named=named,
     )
     cbs = [fp.cb_descriptor(CB_STAGE, ttnn.bfloat16, STAGE_PAGE_BYTES, LANES_STAGE_PAGES, grid_set)]
@@ -429,6 +439,7 @@ def derive_fused(model, state):
         "indexer_neg_mask",
         "row_keep_bits",
         "row_fill",
+        "topk_valid_length",
     ):
         model.mesh_contract.validate_tensor(outs[name], placement=TensorPlacement.REPLICATED)
     ttnn.deallocate(outs["index_row"])

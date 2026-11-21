@@ -8,13 +8,15 @@
 // and the kv_block_start row (P & ~31) of all 32 lanes.  The same NoC-assembled templates as derive.cpp (rows cut at
 // the 64-byte DRAM read grain, boundary lanes stored by the RISC); no compute kernel.
 // Named compile-time args: blocks, slots, block_topk, kv_row_mask, ring_mask, kv_block_start_mask, lane_block_mask,
-// all_ones, one_bf16, rope_dim, cb_stage.  Compile-time args: TensorAccessorArgs for the 19 tensors below, chained
+// all_ones, one_bf16, rope_dim, cb_stage.  Compile-time args: TensorAccessorArgs for the 20 tensors below, chained
 // from 0.  Runtime args: 0 position row, 1 lane offsets row (u * C for the active lanes), 2 bf16 templates [zeros |
 // mask], 3 uint32 templates [zeros | ones], 4 tile templates [zero tile, ones-column tile], 5 cos table, 6 sin table,
 // 7 kv_block_start row, 8 kv_row_hit tiles, 9 indexer_neg_mask rows, 10 row_keep_bits rows, 11 row_fill rows,
 // 12 index_row, 13 block_start_row, 14 cos tiles, 15 sin tiles, 16 block-start cos tiles, 17 block-start sin tiles,
 // 18 the rotary shift row (lane u's S_u; the RoPE table rows read are P_u - S_u and (P_u & ~3) - S_u, S_u <= P_u by
-// the host's check) (buffer addresses), 19 lane, 20 lane count (lanes with a kv_row_hit tile).
+// the host's check) (buffer addresses), 19 lane, 20 lane count (lanes with a kv_row_hit tile), 21 topk_valid_length
+// (uint32 [1,1,1,1], written by lane 0's core: min(max((max_u P_u + 1) >> 2, block_topk), blocks) over all 32 lanes,
+// the block top-k's search bound) (buffer address; its TensorAccessorArgs follow the shift row's).
 
 #include <cstdint>
 
@@ -52,7 +54,8 @@ constexpr uint32_t stage_tile = stage_u32 + ((u32_row_bytes + 63) & ~63u);
 constexpr uint32_t stage_rope = stage_tile + bf16_tile_bytes;
 constexpr uint32_t stage_rows =
     stage_rope + 4 * rope_row_bytes;  // the position, offsets and shift rows, three output rows
-constexpr uint32_t stage_bytes = stage_rows + 6 * 128;
+constexpr uint32_t stage_topk = stage_rows + 6 * 128;  // the search bound (one 64-byte slot)
+constexpr uint32_t stage_bytes = stage_topk + 64;
 
 template <typename Accessor>
 FORCE_INLINE void read_bytes(
@@ -105,6 +108,7 @@ void kernel_main() {
     constexpr auto block_start_cos_args = TensorAccessorArgs<sin_args.next_compile_time_args_offset()>();
     constexpr auto block_start_sin_args = TensorAccessorArgs<block_start_cos_args.next_compile_time_args_offset()>();
     constexpr auto shift_args = TensorAccessorArgs<block_start_sin_args.next_compile_time_args_offset()>();
+    constexpr auto topk_bound_args = TensorAccessorArgs<shift_args.next_compile_time_args_offset()>();
 
     const auto position_in = TensorAccessor(position_args, get_arg_val<uint32_t>(0));
     const auto offsets_in = TensorAccessor(offsets_args, get_arg_val<uint32_t>(1));
@@ -127,6 +131,7 @@ void kernel_main() {
     const auto shift_in = TensorAccessor(shift_args, get_arg_val<uint32_t>(18));
     const uint32_t lane = get_arg_val<uint32_t>(19);
     const uint32_t lane_count = get_arg_val<uint32_t>(20);
+    const auto topk_bound_out = TensorAccessor(topk_bound_args, get_arg_val<uint32_t>(21));
 
     const Noc noc;
     DataflowBuffer stage(cb_stage);
@@ -174,6 +179,16 @@ void kernel_main() {
             write_bytes(stage, index_row_out, 128, stage_index_row, 0, 0);
             write_bytes(stage, block_start_row_out, 128, stage_block_start_row, 0, 0);
             write_bytes(stage, kv_block_start_out, 128, stage_kv_block_start_row, 0, 0);
+            // the block top-k's search bound of the whole row: the largest position's complete blocks
+            uint32_t largest = 0;
+            for (uint32_t u = 0; u < lanes; ++u) {
+                const uint32_t position_u = words[stage_position_row / 4 + u];
+                largest = position_u > largest ? position_u : largest;
+            }
+            const uint32_t largest_blocks = (largest + 1) >> 2;
+            const uint32_t topk_raised = largest_blocks > block_topk ? largest_blocks : block_topk;
+            words[stage_topk / 4] = topk_raised < blocks ? topk_raised : blocks;
+            write_bytes(stage, topk_bound_out, 4, stage_topk, 0, 0);
         }
 
         // indexer_neg_mask row: MASK everywhere, +0.0 for blocks below complete_blocks (matches 0 * MASK = +0.0)

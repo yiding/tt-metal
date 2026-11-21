@@ -131,6 +131,32 @@ TOPK_BOUND = os.environ.get("QWEN38_TOPK_BOUND", "1") != "0"
 # the bounded top-k, which stops at the bound; the scores below it are bitwise the full call's. Needs TOPK_BOUND (an
 # unbounded top-k would read the stale columns). ``QWEN38_INDEXER_BOUND=0`` scores the whole row (the A/B off switch).
 INDEXER_BOUND = os.environ.get("QWEN38_INDEXER_BOUND", "1") != "0"
+# Key-split sparse_sdpa (M4 W7; [[2026-11-21 - q38fn sdpa split]]): every sparse_sdpa call passes num_key_splits, so a
+# query row's selected keys (up to TOKEN_BUDGET + tail, 65 chunks of 32) are dealt over that many cores at run time and
+# the partial softmax states merged up a tree (flash decode) instead of one core walking all chunks: 254 -> 44 us per
+# decode row at 2,048 keys. The op caps the count so rows x splits fits the grid (the 32-row tile gets 3; 128-row
+# slabs none), so the MTP verify runs sparse_sdpa on its R live rows only (see _sparse_sdpa). Not bitwise: the
+# softmax partials are combined in a different order (bf16 running state, like the unsplit op's chunk-to-chunk
+# state). Counts (measured, tools/m4/sdpa_split_check.py, 2,048 keys): 16 for one row (254 -> 44 us), 8 for more
+# (R = 5: 254 -> 59 us; 16 is 64, the gather becomes DRAM bound); prefill tiles (>= 32 rows) are not split.
+# ``QWEN38_SDPA_SPLIT=0`` is the off switch (one core per row, all rows); an integer >= 2 sets one count for every
+# split call.
+_SDPA_SPLIT_ENV = os.environ.get("QWEN38_SDPA_SPLIT", "1")
+SDPA_SPLIT = _SDPA_SPLIT_ENV != "0"
+SDPA_SPLIT_OVERRIDE = int(_SDPA_SPLIT_ENV) if _SDPA_SPLIT_ENV not in ("0", "1") else None
+
+
+def sdpa_key_splits(rows: int) -> int | None:
+    """sparse_sdpa's ``num_key_splits`` for ``rows`` query rows (None: the one-core-per-row program)."""
+
+    if not SDPA_SPLIT or rows >= CHUNK_ROWS:
+        # A prefill tile (32 or more rows) stays one core per row: the op could give it 3 splits (260 -> 185 us),
+        # little against the prefill, and it would change the prefilled cache every later token reads.
+        return None
+    if SDPA_SPLIT_OVERRIDE is not None:
+        return SDPA_SPLIT_OVERRIDE
+    return 16 if rows == 1 else 8
+
 
 # The served fused decode path (TP4 only: FUSED_TP_ADMITTED) runs one token's five K = 2560 projections as one
 # DRAM-sharded linear against a merged weight: device d's columns are [index_q_d | index_k | qg_d | k_pair_d |
@@ -2636,6 +2662,7 @@ class Qwen38TTNNQSAVerifyInputs:
     single_row: bool = False
     position: Any = None
     rows_u32: Any = None
+    rows: int = CHUNK_ROWS  # R, the pass's live rows (host constant of the verify constants); rows past R are padding
 
     def deallocate(self) -> None:
         self.chunk.deallocate()
@@ -2731,6 +2758,7 @@ def derive_qsa_verify_inputs(
         single_row=single_row,
         position=position_scalar,
         rows_u32=verify.rows_u32,
+        rows=verify.rows,
     )
     for name, tensor, shape, dtype, layout in (
         ("kv_block_start_next", kv_block_start_next, (1, 1, 1, 1), u32, ttnn.ROW_MAJOR_LAYOUT),
@@ -4413,10 +4441,31 @@ class Qwen38TTNNQSA:
             raise RuntimeError(f"padded sparse QSA query rows must be ROW_MAJOR, got {tensor_metadata(sparse_query)}")
         return sparse_query
 
-    def _sparse_sdpa(self, sparse_query, packed_kv_cache, sparse_indices):
+    def _sparse_sdpa(self, sparse_query, packed_kv_cache, sparse_indices, *, live_rows: int | None = None):
         """sparse_sdpa of the padded query over the packed cache rows the indices name; its ``[1, 32, rows,
-        LOCAL_KV_WIDTH]`` ROW_MAJOR output holds every local group's V columns. Consumes ``sparse_query``."""
+        LOCAL_KV_WIDTH]`` ROW_MAJOR output holds every local group's V columns. Consumes ``sparse_query``.
 
+        ``live_rows`` (the MTP verify's R): with the key split on, only the first R query rows go through sparse_sdpa
+        (R rows x 8 cores instead of 32 rows x 3) and the output rows past R are zero. Those rows are
+        padding: their KV / compressed writes are masked off and no real row reads them."""
+
+        rows = sparse_query.shape[2]
+        if SDPA_SPLIT and live_rows is not None and live_rows < rows:
+            dram = ttnn.DRAM_MEMORY_CONFIG
+            query_live = ttnn.slice(
+                sparse_query, (0, 0, 0, 0), (1, SPARSE_QUERY_HEADS, live_rows, KV_ROW_WIDTH), memory_config=dram
+            )
+            indices_live = ttnn.slice(
+                sparse_indices, (0, 0, 0, 0), (1, 1, live_rows, SPARSE_INDEX_CAPACITY), memory_config=dram
+            )
+            _deallocate(sparse_query)
+            live_output = self._sparse_sdpa(query_live, packed_kv_cache, indices_live)
+            _deallocate(indices_live)
+            sparse_output = ttnn.pad(
+                live_output, [(0, 0), (0, 0), (0, rows - live_rows), (0, 0)], 0.0, memory_config=dram
+            )
+            _deallocate(live_output)
+            return sparse_output
         sparse_output = ttnn.transformer.sparse_sdpa(
             sparse_query,
             packed_kv_cache,
@@ -4426,6 +4475,7 @@ class Qwen38TTNNQSA:
             scale=HEAD_DIM**-0.5,
             k_chunk_size=ttnn.TILE_SIZE,
             compute_kernel_config=self.compute_config,
+            num_key_splits=sdpa_key_splits(rows),
         )
         _deallocate(sparse_query)
         return sparse_output
@@ -5331,6 +5381,7 @@ class Qwen38TTNNQSA:
             scale=HEAD_DIM**-0.5,
             k_chunk_size=ttnn.TILE_SIZE,
             compute_kernel_config=self.compute_config,
+            num_key_splits=sdpa_key_splits(rows),
         )
         _deallocate(sparse_query)
         attention_ws = self._post_attention_fused(
@@ -6295,6 +6346,7 @@ class Qwen38TTNNQSA:
         *,
         sparse_query=None,
         qg_ws=None,
+        live_rows: int | None = None,
     ):
         # q = [zeros | Q at its group's K columns] per local head over the rows, untilized, the zero heads appended
         # (_sparse_query) -- unless the fused main tail of the verify rows built it (``sparse_query``; ``query`` is None
@@ -6305,7 +6357,7 @@ class Qwen38TTNNQSA:
         _require_shape(sparse_query, (1, SPARSE_QUERY_HEADS, rows, KV_ROW_WIDTH), "padded sparse QSA query rows")
         if sparse_query.layout != ttnn.ROW_MAJOR_LAYOUT:
             raise RuntimeError(f"padded sparse QSA query rows must be ROW_MAJOR, got {tensor_metadata(sparse_query)}")
-        sparse_output = self._sparse_sdpa(sparse_query, state.packed_kv_cache, sparse_indices)
+        sparse_output = self._sparse_sdpa(sparse_query, state.packed_kv_cache, sparse_indices, live_rows=live_rows)
         if qg_ws is not None:
             # the verify tile under program 5 (qsa_rows_post_attention): the qg shard came instead of the chain's
             # gate.  The program serves the row-tile form it admits; any other form takes the chain's gate from it.
@@ -6991,12 +7043,21 @@ class Qwen38TTNNQSA:
         if self._rows_fused is not None and verify.position is not None and ROWS_MAIN_TAIL_FUSED:
             sparse_query, gate, qg_ws = self._main_tail_rows_step(full_hidden, cos, sin, state, verify, constants)
             local_attention = self._sparse_value_attention_rows(
-                None, gate, sparse_indices, state, constants, sparse_query=sparse_query, qg_ws=qg_ws
+                None,
+                gate,
+                sparse_indices,
+                state,
+                constants,
+                sparse_query=sparse_query,
+                qg_ws=qg_ws,
+                live_rows=verify.rows,
             )
         else:
             query, gate, key, value = self._main_projection_rows(full_hidden, None, cos, sin, constants)
             self._write_packed_kv_verify(state, key, value, verify)
-            local_attention = self._sparse_value_attention_rows(query, gate, sparse_indices, state, constants)
+            local_attention = self._sparse_value_attention_rows(
+                query, gate, sparse_indices, state, constants, live_rows=verify.rows
+            )
         _deallocate(sparse_indices)
         output = self._project_output_rows(local_attention, full_hidden, constants)
         _deallocate(full_hidden)

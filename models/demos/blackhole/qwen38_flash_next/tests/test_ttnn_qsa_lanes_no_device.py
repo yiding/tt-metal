@@ -198,6 +198,19 @@ ROW_FIELDS = (
 )
 
 
+def _indexer_written(scores: torch.Tensor, position: int) -> torch.Tensor:
+    """The masked-score columns the 1-row chain defines at ``position``.  With the indexer bound (M4 W5) the 1-row
+    indexer writes only the first ``ceil32(topk bound)`` columns and its top-k reads below the bound; the columns past
+    it are unwritten in the reference (NaN in the fake), while the lane forms write up to their own (wider) bound.
+    The selection over them is still compared in full through ``sparse_indices``."""
+
+    if not (qsa_module.INDEXER_BOUND and qsa_module.TOPK_BOUND):
+        return scores
+    blocks = scores.shape[-1]
+    bound = qsa_module.topk_bound_value(position, blocks)
+    return scores[..., : min(max(-(-bound // 32) * 32, 32), blocks)]
+
+
 def _lane_view(name: str, shard: torch.Tensor, lane: int, position: int) -> torch.Tensor:
     """Lane u's 1-row image out of a lane-body field: row u of a rows tensor (the sparse ids with lane u's KV offset
     taken back off every non-sentinel slot), tile u of the slot tensors, user u of the compressed cache, lane u's
@@ -312,6 +325,8 @@ def test_lane_body_rows_and_regions_are_bitwise_the_one_row_steps(fake, lanes: i
             for name in (*ROW_FIELDS, "kv_cache", "compressed_cache", "staging", "ring"):
                 for coordinate, (got, want) in enumerate(zip(fields[name], expected[name])):
                     view = _lane_view(name, got, lane, position + step)
+                    if name == "masked_scores":
+                        view, want = _indexer_written(view, position + step), _indexer_written(want, position + step)
                     assert bits_equal(view, want), (
                         f"B={lanes} {indexer_form} step {step} lane {lane} (P={position + step}) {name} coordinate "
                         f"{coordinate}: lane {tuple(view.shape)} {view.flatten()[:6].tolist()} vs 1-row "

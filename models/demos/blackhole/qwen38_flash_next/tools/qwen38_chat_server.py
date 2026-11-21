@@ -60,6 +60,15 @@ from models.demos.blackhole.qwen38_flash_next.tools.live_decode_construction imp
     missing_bf4_layers,
 )
 from models.demos.blackhole.qwen38_flash_next.tools.qwen38_chat_protocol import Qwen38ChatRequestRejected
+from models.demos.blackhole.qwen38_flash_next.tools.qwen38_chain_build import (
+    Qwen38ChainConfig,
+    Qwen38ChainConfigError,
+    build_chain,
+    chain_plan,
+    check_chain,
+    open_chain_mesh,
+    prepare_chain_cpu,
+)
 from models.demos.blackhole.qwen38_flash_next.tools.qwen38_chat_session import (
     CHUNK_PREFILL_MIN_ROWS,
     DEFAULT_PREFILL_MODE,
@@ -71,14 +80,9 @@ from models.demos.blackhole.qwen38_flash_next.tools.qwen38_chat_session import (
     RESIDENT_POST_BUILD_BYTES_PER_BANK_UPPER_BOUND,
     Qwen38ChatChainError,
     Qwen38ChatSession,
-    construct_chain,
     lanes_capacity_admission,
     mtp_capacity_admission,
-    mtp_verify_forms,
-    open_partition_b_mesh,
-    hybrid_slab_rows,
     resolve_route,
-    streamed_prefill_wanted,
     template_decoder,
 )
 from models.demos.blackhole.qwen38_flash_next.tools.qwen38_lane_scheduler import (
@@ -88,7 +92,6 @@ from models.demos.blackhole.qwen38_flash_next.tools.qwen38_lane_scheduler import
     Qwen38LaneTicket,
     lane_geometry,
 )
-from models.demos.blackhole.qwen38_flash_next.tools.qwen38_mtp_device_accept import SWITCH as DEVICE_ACCEPT_SWITCH
 from models.demos.blackhole.qwen38_flash_next.tools.qwen38_mtp_device_accept import device_accept_switch
 from models.demos.blackhole.qwen38_flash_next.ttnn import fused
 from models.demos.blackhole.qwen38_flash_next.ttnn import fused as fused_module
@@ -2388,7 +2391,35 @@ def main() -> int:
         raise SystemExit(f"profiler instrumentation is set: {profiler}")
     runtime = runtime_admission.admit_runtime(args)
     _log("runtime", **runtime)
-    lock_proof = hardware_profiles.verify_inherited_locks(hardware_profile)
+    # V2: the chain's form from an explicit configuration (tools/qwen38_chain_build.py); the server keeps the lock
+    # proof and the route check on.
+    try:
+        chain_config = Qwen38ChainConfig(
+            checkpoint=args.checkpoint,
+            component_cache_root=args.component_cache_root,
+            routed_bf4_scratch_root=args.routed_bf4_scratch_root,
+            model_io_cache_root=args.model_io_cache_root,
+            tp=TP_SIZE,
+            allocated_context=args.allocated_context,
+            prefill_mode=args.prefill_mode,
+            long_chunks=bool(args.long_chunks),
+            prefill_slab=args.prefill_slab,
+            sampling=bool(args.sampling),
+            device_sampler=bool(args.device_sampler),
+            mtp=args.mtp,
+            mtp_gdn_anchor=args.mtp_gdn_anchor,
+            mtp_device_accept=device_accept_switch(),
+            lanes=lanes_switch is not None,
+            bf4_stage_limit=args.bf4_stage_limit,
+            prepare_only=bool(args.prepare_only),
+            verify_locks=True,
+            verify_route=True,
+        )
+        plan = chain_plan(chain_config)
+    except Qwen38ChainConfigError as error:
+        raise SystemExit(str(error)) from error
+    _log("chain_plan", **plan.summary())
+    lock_proof = hardware_profiles.verify_inherited_locks(hardware_profile) if chain_config.verify_locks else None
     # The route: pinned by the profile, or (the p150 line) derived from the cluster descriptor now and recorded.
     hardware_profile, route_derivation = resolve_route(hardware_profile)
     _log(
@@ -2397,11 +2428,11 @@ def main() -> int:
         route=list(hardware_profile.route),
         nodes=list(hardware_profile.route_nodes),
     )
-    prepared = runtime_admission.prepare_cpu(args, marker=marker, hardware_profile=hardware_profile, identity=runtime)
+    prepared = prepare_chain_cpu(chain_config, physical_ids=hardware_profile.route, identity=runtime, marker=marker)
     template = Qwen38OfficialChatTemplate(prepared.checkpoint.root)
     records = load_acceptance_records(args.acceptance_prompts) if args.acceptance_prompts is not None else []
     # TP1 / TP2 with the streamed prefill: its slab forms (QWEN38_HYBRID_SLAB_ROWS, default 2048 + 512)
-    hybrid_slabs = hybrid_slab_rows() if TP_SIZE != 4 and streamed_prefill_wanted() else ()
+    hybrid_slabs = plan.hybrid_slabs
     records = slab_records_admitted(
         records, slab_rows=args.prefill_slab if TP_SIZE == 4 else (max(hybrid_slabs) if hybrid_slabs else None)
     )
@@ -2409,16 +2440,11 @@ def main() -> int:
     # The MTP admission decides on the live allocator at the chain's open; the table estimate below is the no-device
     # fallback, logged for the record and never a refusal before the mesh opens.
     # The device acceptance (default off) also captures the device-decided sampled form beside the split verify.
-    mtp_device_accept = device_accept_switch()
-    if mtp_device_accept and not mtp_sampled:
-        raise SystemExit(f"{DEVICE_ACCEPT_SWITCH}=1 needs the split verify (--mtp and --sampling)")
-    # With --mtp the mesh opens a second command queue: the fused and device-decided pass loops read the verify lanes
-    # there while the draft runs, so the next pass's PLE rows 0-1 are looked up under the draft.
-    mtp_ple_early = args.mtp is not None
-    if lanes_switch is not None:
-        mtp_ple_early = False  # the lanes run the one-queue form: the second queue's early read has no lanes form
-    # The open captures these forms; its gate evaluates the same configuration.
-    forms = mtp_verify_forms(mtp_sampled, mtp_device_accept)
+    # The device acceptance (its refusal without the split verify is the plan's), the MTP early read on the second
+    # queue (off for the lanes' one-queue form) and the verify forms the open captures: the chain plan's.
+    mtp_device_accept = chain_config.mtp_device_accept
+    mtp_ple_early = plan.mtp_ple_early
+    forms = plan.verify_forms
     mtp_admission_table = (
         None
         if args.mtp is None
@@ -2582,10 +2608,7 @@ def main() -> int:
     cleanup_errors: list[str] = []
     try:
         # TP1 / TP2 with the streamed prefill: its expert uploads run on the second command queue
-        streamed_prefill = streamed_prefill_wanted() and not args.prepare_only
-        mesh, report["topology"] = open_partition_b_mesh(
-            marker, hardware_profile, command_queues=2 if mtp_ple_early or streamed_prefill else 1
-        )
+        mesh, report["topology"] = open_chain_mesh(plan, hardware_profile, marker=marker)
         fabric_enabled = True
         if args.prepare_only:
             # The caches only: the builder converts the missing BF4 layers (bounded by --bf4-stage-limit) and the
@@ -2683,30 +2706,7 @@ def main() -> int:
         if TP_SIZE == 4:  # the hybrid TP1 / TP2 serve text only (vision_refusal names why)
             warm_hook = compose_warm_hooks(warm_hook, vision_warm_hook)
 
-        chain = construct_chain(
-            prepared,
-            mesh,
-            marker=marker,
-            chunked_prefill=args.prefill_mode == "chunked",
-            sampling=bool(args.sampling),
-            bf4_stage_limit=args.bf4_stage_limit,
-            # the hybrid TP1 / TP2 chain always takes the 128-row chunks (its eager prefill is dispatch-bound: 2.2x the
-            # 32-row chunks' tokens per second at TP2)
-            long_chunks=bool(args.long_chunks) or args.prefill_slab is not None or TP_SIZE != 4,
-            slab_rows=args.prefill_slab if TP_SIZE == 4 else (hybrid_slabs or None),
-            mtp=args.mtp,
-            mtp_gdn_anchor=args.mtp_gdn_anchor,
-            device_sampler=bool(args.device_sampler),
-            mtp_sampled=mtp_sampled,
-            mtp_device_accept=mtp_device_accept,
-            mtp_ple_early=mtp_ple_early,
-            warm_hook=warm_hook,
-            streamed_prefill_cq=1 if streamed_prefill else None,
-        )
-        if chain.allocated_context != resident_context.allocated_context:
-            raise Qwen38ChatChainError(
-                f"chain allocated context {chain.allocated_context} vs requested {resident_context.allocated_context}"
-            )
+        chain = build_chain(plan, prepared, mesh, marker=marker, warm_hook=warm_hook)
         session = Qwen38ChatSession(chain, template, prefill_mode=args.prefill_mode)
         if server is not None:
             server.vision = vision_state["residency"]
@@ -2716,20 +2716,8 @@ def main() -> int:
         if os.environ.get(DEVICE_ACCEPT_DUMP_VARIABLE):
             session.device_accept_dump = Path(os.environ[DEVICE_ACCEPT_DUMP_VARIABLE])
             session.device_accept_dump.mkdir(parents=True, exist_ok=True)
-        if session.prefill_mode != args.prefill_mode:
-            raise Qwen38ChatChainError(f"session prefill mode {session.prefill_mode} vs requested {args.prefill_mode}")
-        if (session.sampling is not None) != bool(args.sampling):
-            raise Qwen38ChatChainError(f"session sampling {session.sampling is not None} vs requested {args.sampling}")
-        if (getattr(session.sampling, "sampler", None) is not None) != bool(args.device_sampler):
-            raise Qwen38ChatChainError(f"session device sampler vs requested {args.device_sampler}")
-        if (session.mtp is not None) != (args.mtp is not None):
-            raise Qwen38ChatChainError(f"session mtp {session.mtp is not None} vs requested {args.mtp}")
-        if session.mtp is not None and session.mtp.sampled != mtp_sampled:
-            raise Qwen38ChatChainError(f"session mtp sampled {session.mtp.sampled} vs requested {mtp_sampled}")
-        if session.mtp is not None and session.mtp.device_accept != mtp_device_accept:
-            raise Qwen38ChatChainError(
-                f"session mtp device_accept {session.mtp.device_accept} vs requested {mtp_device_accept}"
-            )
+        # the allocated context, prefill mode, sampling, device sampler, MTP form and context limit against the plan
+        check_chain(plan, chain, session)
         if chain.mtp is not None:
             report["mtp"]["admission"] = chain.mtp.admission
         if session.mtp is not None and (
@@ -2740,10 +2728,6 @@ def main() -> int:
                 f"the chain's live admission counts {session.mtp.admission['verify_forms']} verify form(s) "
                 f"{session.mtp.admission['verify_forms_captured']}, the table fallback evaluated "
                 f"{mtp_admission_table['verify_forms']} {mtp_admission_table['verify_forms_captured']}"
-            )
-        if session.context_limit != resident_context.context_limit:
-            raise Qwen38ChatChainError(
-                f"session context limit {session.context_limit} vs the build's {resident_context.context_limit}"
             )
         report["chain"] = {
             "allocated_context": chain.allocated_context,

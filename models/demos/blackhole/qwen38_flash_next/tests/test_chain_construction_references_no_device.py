@@ -15,6 +15,7 @@ import types
 
 import pytest
 
+from models.demos.blackhole.qwen38_flash_next.tools import qwen38_chain_build as chain_build
 from models.demos.blackhole.qwen38_flash_next.tools import qwen38_chat_server as server
 from models.demos.blackhole.qwen38_flash_next.tools import qwen38_chat_session as session
 from models.demos.blackhole.qwen38_flash_next.tools import qwen38_sampling as step
@@ -28,6 +29,12 @@ CONSTRUCTION = (
     session.Qwen38ChatSession._generate_mtp,
     step.Qwen38SamplingChainExtension.__init__,
     server.main,
+    chain_build.chain_plan,
+    chain_build.prepare_chain_cpu,
+    chain_build.open_chain_mesh,
+    chain_build.adopt_mesh,
+    chain_build.build_chain,
+    chain_build.check_chain,
 )
 
 

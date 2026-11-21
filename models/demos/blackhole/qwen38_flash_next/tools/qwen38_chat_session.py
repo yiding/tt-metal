@@ -1816,14 +1816,15 @@ def resolve_route(hardware_profile: ResidentHardwareProfile) -> tuple[ResidentHa
 
 
 def open_partition_b_mesh(
-    marker: Marker, hardware_profile: ResidentHardwareProfile, *, command_queues: int = 1
+    marker: Marker, hardware_profile: ResidentHardwareProfile, *, command_queues: int = 1, verify_locks: bool = True
 ) -> tuple[Any, dict]:
     """Open the profile's devices as the logical ``MESH_SHAPE`` (1 x TP) mesh in the profile's route order: FABRIC_1D
     on the 1x4 and 1x2 lines, no fabric on the 1x1 mesh (TP1 runs no collective).
 
     ``command_queues=2`` opens a second queue for the MTP pass's early rows read (TP4; nothing but buffer reads run
     on it there) or the streamed prefill's expert uploads (TP1 / TP2). A check before the fabric enable raises with the fabric untouched; a failure after it disables the fabric
-    before re-raising, so the caller owns the fabric only once this returns.
+    before re-raising, so the caller owns the fabric only once this returns. ``verify_locks=False`` skips the
+    inherited ``tt-hw`` lock proof (a process that holds the cards by other means; the server keeps it on).
     """
 
     if isinstance(command_queues, bool) or type(command_queues) is not int or command_queues not in (1, 2):
@@ -1847,7 +1848,7 @@ def open_partition_b_mesh(
     hardware_profile, derivation = resolve_route(hardware_profile)
     chips_with_mmio = derivation["chips_with_mmio"]
     route, route_nodes = hardware_profile.route, hardware_profile.route_nodes
-    lock_proof = hardware_profiles.verify_inherited_locks(hardware_profile)
+    lock_proof = hardware_profiles.verify_inherited_locks(hardware_profile) if verify_locks else None
     marker("before-fabric-enable")
     ttnn.set_fabric_config(**FABRIC_CONFIG)
     mesh = None

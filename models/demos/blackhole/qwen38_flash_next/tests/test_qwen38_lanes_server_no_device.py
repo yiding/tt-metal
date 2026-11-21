@@ -13,6 +13,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from models.demos.blackhole.qwen38_flash_next.tools import qwen38_chain_build as chain_build
 from models.demos.blackhole.qwen38_flash_next.tools import qwen38_chat_server as server
 from models.demos.blackhole.qwen38_flash_next.tools import qwen38_chat_session as session_module
 from models.demos.blackhole.qwen38_flash_next.tools import qwen38_lane_scheduler as scheduler_module
@@ -49,7 +50,10 @@ def test_lanes_switch_is_off_by_default_admits_the_one_tile_geometry_and_leaves_
     assert server.lanes_switches(_args(lanes=6, mtp=4))["lanes"] == 6
     # the lanes run the single stream's fused set: the switch sets no environment
     assert "os.environ[fused_module.OFF_ENV]" not in SERVER_SOURCE and "LANES_FUSED_OFF" not in SERVER_SOURCE
-    assert "mtp_ple_early = False  # the lanes run the one-queue form" in SERVER_SOURCE
+    # the lanes run the one-queue form: the server marks its chain config, the chain plan turns mtp_ple_early off
+    # (M3 V2 moved the rule from the server's main into qwen38_chain_build.chain_plan)
+    assert "lanes=lanes_switch is not None," in SERVER_MAIN and "mtp_ple_early = plan.mtp_ple_early" in SERVER_MAIN
+    assert "mtp_ple_early = config.mtp is not None and not config.lanes" in inspect.getsource(chain_build.chain_plan)
 
 
 @pytest.mark.parametrize(
@@ -353,7 +357,7 @@ def test_lanes_request_path_calls_no_device_method_of_the_session() -> None:
     main = SERVER_MAIN
     for line in (
         "lanes_session.prepare(opened_chain)",
-        "warm_hook=warm_hook,",
+        "warm_hook=warm_hook",  # given to build_chain (qwen38_chain_build), which passes it to construct_chain
         "lanes_session.capture(chain, session)",
         "lanes_session.tower = server.vision_prompt_for",  # the resident tower's request path, for the driver thread
         "if sum(growth.values()) > estimate:",  # the hard gate: measured growth against the estimate

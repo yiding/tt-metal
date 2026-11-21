@@ -8,7 +8,9 @@ The decode step's call (TP2 shapes: 2 local index heads, D 128, the 32-row query
 
 * ``kv_len=n`` (the existing host scalar; the work split stays compiled for the full cache, kv_len only clips);
 * a cache of ``n + 32`` rows holding the same first ``n`` rows (``chunk_start_idx = n``): the program a split over the
-  written blocks would run.
+  written blocks would run;
+* ``kv_len_tensor`` (M4 W5, F'): the full cache and ``chunk_start_idx = blocks`` with the length ``n`` as a device
+  scalar, the band split taken at run time (``--no-kv-tensor`` skips it on a build without the argument).
 
 Checks row 0's first ``n`` scores bitwise against the full call and times each as a captured trace.
 """
@@ -28,6 +30,7 @@ def main() -> int:
     parser.add_argument("--n", type=int, nargs="*", default=[512, 2048, 8192, 32768])
     parser.add_argument("--heads", type=int, default=2)
     parser.add_argument("--replays", type=int, default=200)
+    parser.add_argument("--no-kv-tensor", action="store_true")
     parser.add_argument("--out")
     args = parser.parse_args()
 
@@ -52,10 +55,17 @@ def main() -> int:
         packer_l1_acc=False,
     )
 
-    def score(cache, chunk_start, kv_len=None):
+    def score(cache, chunk_start, kv_len=None, kv_len_tensor=None):
+        extra = {} if kv_len_tensor is None else {"kv_len_tensor": kv_len_tensor}
         return ttnn.experimental.indexer_score_dsa(
             q, cache, gate, chunk_start_idx=chunk_start, compute_kernel_config=config, kv_len=kv_len,
-            seq_shard_axes=[0],
+            seq_shard_axes=[0], **extra,
+        )
+
+    def scalar(value):
+        return ttnn.from_torch(
+            torch.tensor([value], dtype=torch.int64).to(torch.uint32), dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh, memory_config=dram,
         )
 
     def row0(t, n):
@@ -91,6 +101,13 @@ def main() -> int:
             entry["kv_len_us"] = timed(lambda: score(full_cache, n - 32, kv_len=n))
         except Exception as error:  # noqa: BLE001
             entry["kv_len_error"] = str(error).splitlines()[0][:300]
+        if not args.no_kv_tensor:
+            length = scalar(n)
+            bounded = score(full_cache, B, kv_len_tensor=length)
+            entry["kv_tensor_bitwise"] = bool(torch.equal(row0(bounded, n), reference[:n]))
+            ttnn.deallocate(bounded)
+            entry["kv_tensor_us"] = timed(lambda: score(full_cache, B, kv_len_tensor=length))
+            ttnn.deallocate(length)
         small_host = torch.zeros(1, 1, n + 32, D, dtype=torch.bfloat16)
         small_host[:, :, :n] = cache_host[:, :, :n]
         small_cache = up(small_host)

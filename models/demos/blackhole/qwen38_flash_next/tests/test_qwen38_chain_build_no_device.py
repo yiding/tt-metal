@@ -32,17 +32,14 @@ def config(**overrides) -> build.Qwen38ChainConfig:
     return build.Qwen38ChainConfig(**fields)
 
 
-def plan(streamed: bool = True, slabs=(2048, 512), pipeline: bool = False, **overrides) -> build.Qwen38ChainPlan:
-    return build.chain_plan(
-        config(**overrides),
-        streamed_wanted=lambda: streamed,
-        slab_rows_from_env=lambda: slabs,
-        chunk_pipeline_on=lambda: pipeline,
-    )
+def plan(streamed: bool = True, slabs=(2048, 512), **overrides) -> build.Qwen38ChainPlan:
+    return build.chain_plan(config(**overrides), streamed_wanted=lambda: streamed, slab_rows_from_env=lambda: slabs)
 
 
 def server_derivation(*, mtp, sampling, lanes, prepare_only, streamed_wanted, slabs, device_accept=False):
-    """The server's inline derivation before V2 (qwen38_chat_server.main at 1292f91a), verbatim in logic."""
+    """The server's inline derivation before V2 (qwen38_chat_server.main at 1292f91a), verbatim in logic, except the
+    queue count: since V5 (user decision 2026-11-21) the TP1 / TP2 chain always opens two queues, where the old rule
+    opened one without MTP and without the streamed prefill."""
 
     mtp_sampled = mtp is not None and bool(sampling)
     hybrid_slabs = slabs if TP_SIZE != 4 and streamed_wanted else ()
@@ -51,7 +48,7 @@ def server_derivation(*, mtp, sampling, lanes, prepare_only, streamed_wanted, sl
         mtp_ple_early = False
     streamed_prefill = streamed_wanted and not prepare_only
     return {
-        "command_queues": 2 if mtp_ple_early or streamed_prefill else 1,
+        "command_queues": 2 if TP_SIZE != 4 or mtp_ple_early or streamed_prefill else 1,
         "streamed_prefill_cq": 1 if streamed_prefill else None,
         "mtp_ple_early": mtp_ple_early,
         "mtp_sampled": mtp_sampled,
@@ -115,27 +112,35 @@ def test_no_device_construct_kwargs_are_construct_chains_parameters() -> None:
     assert {"marker", "warm_hook"} <= parameters
 
 
-@pytest.mark.skipif(not HYBRID, reason="the hybrid chain's streamed prefill")
-def test_no_device_one_queue_turns_off_the_streamed_prefill_and_the_mtp_early_read() -> None:
-    # V4: the streamed prefill's queue-0 upload form failed on hardware (slot reuse in the grouped prefetch), so one
-    # queue runs the eager pass-major prefill: no streamed prefill, no slab forms
+@pytest.mark.skipif(not HYBRID, reason="the hybrid TP1 / TP2 chain's queues")
+@pytest.mark.parametrize("queues", [1, 3, 0])
+def test_no_device_the_hybrid_chain_refuses_anything_but_two_queues(queues) -> None:
+    # user decision 2026-11-21: two command queues, no one-queue option (V4 found both one-queue forms broken)
+    with pytest.raises(build.Qwen38ChainConfigError, match="command_queues") as caught:
+        plan(command_queues=queues)
+    if queues == 1:
+        assert "--additional-config" in str(caught.value) and '"num_command_queues": 2' in str(caught.value)
+
+
+@pytest.mark.skipif(not HYBRID, reason="the hybrid TP1 / TP2 chain's queues")
+@pytest.mark.parametrize("queues", [None, 2])
+@pytest.mark.parametrize("mtp", [None, 4])
+@pytest.mark.parametrize("streamed", [True, False])
+def test_no_device_the_hybrid_chain_always_runs_on_two_queues(queues, mtp, streamed) -> None:
+    got = plan(command_queues=queues, mtp=mtp, streamed=streamed)
+    assert got.command_queues == 2 and got.notes == ()
+    assert got.streamed_prefill == streamed and got.streamed_prefill_cq == (1 if streamed else None)
+    assert got.mtp_ple_early == (mtp is not None)
+    assert got.construct_kwargs()["streamed_prefill_cq"] == got.streamed_prefill_cq
+
+
+@pytest.mark.skipif(HYBRID, reason="the TP4 chain's derivation")
+def test_no_device_tp4_keeps_its_queue_derivation() -> None:
+    assert plan(command_queues=None).command_queues == 1
+    assert plan(command_queues=None, mtp=4).command_queues == 2
     one = plan(command_queues=1, mtp=4)
-    assert (one.command_queues, one.streamed_prefill_cq, one.mtp_ple_early) == (1, None, False)
-    assert (one.streamed_prefill, one.hybrid_slabs, one.slab_rows) == (False, (), None)
-    assert one.construct_kwargs()["streamed_prefill_cq"] is None
-    assert any("streamed prefill is off" in note for note in one.notes)  # the slower form is named
-    # ... and the eager prefill failed with the chunk pipeline on (V4): one queue needs QWEN38_CHUNK_PIPELINE=0
-    with pytest.raises(build.Qwen38ChainConfigError, match="QWEN38_CHUNK_PIPELINE=0"):
-        plan(command_queues=1, pipeline=True)
-    assert plan(command_queues=2, pipeline=True).streamed_prefill  # two queues: the streamed prefill, as served
-    assert plan(command_queues=1, streamed=False, pipeline=True).command_queues == 1  # nothing turned off: no refusal
-    two = plan(command_queues=2, mtp=4)
-    assert (two.command_queues, two.streamed_prefill_cq, two.mtp_ple_early) == (2, 1, True)
-    plain = plan(command_queues=1, streamed=False)
-    assert (plain.command_queues, plain.streamed_prefill_cq) == (1, None)
-    # the server's default opens as many queues as the chain uses
-    assert plan(command_queues=None).command_queues == 2
-    assert plan(command_queues=None, streamed=False).command_queues == 1
+    assert (one.command_queues, one.mtp_ple_early) == (1, False) and one.notes
+    assert plan(command_queues=None, lanes=True, mtp=4).command_queues == 1  # the lanes run the one-queue form
 
 
 @pytest.mark.skipif(not HYBRID, reason="the hybrid chain's slab forms")
@@ -204,9 +209,10 @@ def test_no_device_open_chain_mesh_carries_the_queue_count_and_lock_switch(monke
         return "mesh", {}
 
     monkeypatch.setattr(chat_session, "open_partition_b_mesh", fake_open)
-    the_plan = plan(command_queues=1, verify_locks=False)
+    the_plan = plan(command_queues=None, mtp=None, streamed=False, verify_locks=False)
     assert build.open_chain_mesh(the_plan, "profile", marker=print) == ("mesh", {})
-    assert seen == {"profile": "profile", "command_queues": 1, "verify_locks": False}
+    assert seen == {"profile": "profile", "command_queues": the_plan.command_queues, "verify_locks": False}
+    assert the_plan.command_queues == (2 if HYBRID else 1)
 
 
 def test_no_device_open_partition_b_mesh_keeps_the_lock_proof_by_default() -> None:

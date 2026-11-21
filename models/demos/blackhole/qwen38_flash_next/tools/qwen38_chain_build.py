@@ -12,9 +12,10 @@ through this module; neither argparse nor the ``tt-hw`` lock proof lives here.
   EngineCore, whose process holds no inherited lock fd).
 * :func:`chain_plan` derives, without a device, what the server derived inline before V2: the MTP verify forms,
   whether the MTP pass reads its early rows on the second queue, the streamed prefill and its upload queue, the slab
-  forms and the queue count the mesh opens with. ``command_queues=None`` (the server) opens as many as the chain uses;
-  an explicit count (vLLM, where the plugin opened the mesh) adapts the chain to it: one queue moves the streamed
-  prefill's uploads onto queue 0 and turns off the MTP early read.
+  forms and the queue count the mesh opens with. The TP1 / TP2 chain runs on two command queues, always (user
+  decision 2026-11-21): the streamed prefill uploads and the MTP early read use queue 1, and a one-queue form is not
+  served; ``command_queues`` None (the server) or 2 (vLLM, where the plugin opened the mesh) are accepted, anything
+  else is refused with the launch fix. TP4 keeps its derivation (two queues with the MTP early read, else one).
 * :func:`prepare_chain_cpu`, :func:`open_chain_mesh`, :func:`adopt_mesh`, :func:`build_chain` and
   :func:`check_chain` are the device-side steps. The chunk pipeline (``QWEN38_CHUNK_PIPELINE``) and the other
   environment switches the chain reads at open are untouched: they stay environment switches read by
@@ -45,6 +46,15 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.builder import (
 from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import MESH_SHAPE, SLAB_ROWS_RULE, TP_SIZE, is_slab_rows
 
 COMMAND_QUEUE_COUNTS = (1, 2)
+# TP1 / TP2: the only queue count served (user decision 2026-11-21, "require 2 command queues without an option to use
+# one command queue"). V4 found the one-queue forms broken on hardware: the streamed prefill's queue-0 upload re-filled
+# slots before their layer's last pass (bf4 grouped prefetch), and the eager prefill failed in the chunk pipeline.
+HYBRID_COMMAND_QUEUES = 2
+TWO_QUEUES_LAUNCH = (
+    "open the mesh with two command queues: under vLLM pass --additional-config "
+    '\'{"tt": {"num_command_queues": 2, ...}}\' (with l1_small_size, trace_region_size and sample_on_device_mode as '
+    "the launch wrapper tools/qwen38_vllm_serve.sh sets them)"
+)
 
 
 class Qwen38ChainConfigError(ValueError):
@@ -172,7 +182,6 @@ def chain_plan(
     *,
     streamed_wanted: Callable[[], bool] = streamed_prefill_wanted,
     slab_rows_from_env: Callable[[], tuple[int, ...]] = hybrid_slab_rows,
-    chunk_pipeline_on: Callable[[], bool] | None = None,
 ) -> Qwen38ChainPlan:
     """Validate ``config`` and derive the chain's form (the server's derivation before V2, unchanged)."""
 
@@ -203,6 +212,11 @@ def chain_plan(
         raise Qwen38ChainConfigError(f"lanes run only on the TP4 (1x4) mesh, not TP{config.tp}")
     if config.command_queues is not None and config.command_queues not in COMMAND_QUEUE_COUNTS:
         raise Qwen38ChainConfigError(f"command_queues must be 1, 2 or None, got {config.command_queues!r}")
+    if config.tp != 4 and config.command_queues not in (None, HYBRID_COMMAND_QUEUES):
+        raise Qwen38ChainConfigError(
+            f"the TP{config.tp} chain runs on {HYBRID_COMMAND_QUEUES} command queues, the mesh has "
+            f"{config.command_queues}: {TWO_QUEUES_LAUNCH}"
+        )
     if config.bf4_stage_limit is not None and config.bf4_stage_limit <= 0:
         raise Qwen38ChainConfigError(f"bf4_stage_limit must be positive, got {config.bf4_stage_limit}")
     # U21: the streamed cutoff, refused here (before any device) when the config or QWEN38_STREAM_MIN_ROWS is not an
@@ -239,42 +253,20 @@ def chain_plan(
     # one-queue form: the second queue's early read has no lanes form.
     mtp_ple_early = config.mtp is not None and not config.lanes
     notes: list[str] = []
-    if config.command_queues is None:
-        command_queues = 2 if mtp_ple_early or streamed else 1
+    if config.tp != 4:
+        # TP1 / TP2: two queues, always (refused above otherwise); the streamed prefill uploads on queue 1
+        command_queues = HYBRID_COMMAND_QUEUES
         streamed_prefill_cq = 1 if streamed else None
     else:
-        command_queues = config.command_queues
-        if command_queues == 1:
-            if mtp_ple_early:
-                notes.append("one command queue: the MTP pass reads its early rows on queue 0 (mtp_ple_early off)")
-            mtp_ple_early = False
-            # The streamed prefill is off on one queue: its queue-0 upload form (upload_cq=0) failed on hardware in
-            # the chain open's warm pass (V4, TP2: "prefill streamer: layer ('backbone', 32)'s slots were reused by
-            # ('backbone', 46)": with one queue the grouped prefetch does not wait for the holder's last pass). Every
-            # prompt then takes the eager pass-major driver (the host-routed experts; no slabs), the form prompts
-            # below STREAM_MIN_ROWS always take.
-            streamed_prefill_cq = None
-            if streamed:
-                if chunk_pipeline_on is None:
-                    from models.demos.blackhole.qwen38_flash_next.ttnn.chunk_pipeline import chunk_pipeline_from_env
-
-                    chunk_pipeline_on = chunk_pipeline_from_env
-                if chunk_pipeline_on():
-                    # V4, TP2: with the streamed prefill off the chain open's warm pass failed in the chunk pipeline
-                    # ("3 L1 block(s) ... alive at the cut 'moe layer 35'"); with QWEN38_CHUNK_PIPELINE=0 it served
-                    raise Qwen38ChainConfigError(
-                        "one command queue turns the streamed prefill off, and the eager prefill fails with the chunk "
-                        "pipeline on: open the mesh with two command queues (vLLM: additional_config tt."
-                        "num_command_queues 2) or set QWEN38_CHUNK_PIPELINE=0"
-                    )
-                notes.append(
-                    "one command queue: the streamed prefill is off (its queue-0 upload form is not served); prompts "
-                    "take the eager pass-major prefill, no slabs"
-                )
-                streamed = False
-                hybrid_slabs = ()
+        # TP4: no streamed prefill; the second queue only for the MTP early read
+        streamed_prefill_cq = None
+        if config.command_queues is None:
+            command_queues = 2 if mtp_ple_early else 1
         else:
-            streamed_prefill_cq = 1 if streamed else None
+            command_queues = config.command_queues
+            if command_queues == 1 and mtp_ple_early:
+                notes.append("one command queue: the MTP pass reads its early rows on queue 0 (mtp_ple_early off)")
+                mtp_ple_early = False
     return Qwen38ChainPlan(
         config=config,
         mtp_sampled=mtp_sampled,

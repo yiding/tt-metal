@@ -20,6 +20,7 @@ import torch
 from models.demos.blackhole.qwen38_flash_next.chat import IM_START_ID, TOKENIZER_SIZE, VOCAB_SIZE
 from models.demos.blackhole.qwen38_flash_next.mrope import IMAGE_TOKEN_ID
 from models.demos.blackhole.qwen38_flash_next.tools import qwen38_chain_build as chain_build
+from models.demos.blackhole.qwen38_flash_next.tools import qwen38_sampling as sampling_step
 from models.demos.blackhole.qwen38_flash_next.tools import qwen38_vllm as vllm_adapter
 from models.demos.blackhole.qwen38_flash_next.tools.qwen38_chat_session import Qwen38ChatChainError, Qwen38ChatSession
 from models.demos.blackhole.qwen38_flash_next.tools.qwen38_prefill_driver import (
@@ -29,6 +30,8 @@ from models.demos.blackhole.qwen38_flash_next.tools.qwen38_prefill_driver import
 )
 from models.demos.blackhole.qwen38_flash_next.ttnn.builder import Qwen38ResidentContext
 from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import TP_SIZE
+from models.demos.blackhole.qwen38_flash_next.ttnn.device_sampler import candidate_row_lanes, device_sampler_reference
+from models.demos.blackhole.qwen38_flash_next.ttnn.sampling import Qwen38CandidateRow, Qwen38SamplingParameters
 
 MODEL_DIR = Path(vllm_adapter.__file__).resolve().parents[1]
 CONTEXT = 32768
@@ -40,16 +43,57 @@ def next_token(history: list[int]) -> int:
     return 1000 + (sum(history) * 31 + len(history) * 7) % 20000
 
 
+class FakeSampler:
+    """The device sampler's host-written state: the policy and the step's draw (``fused/sampler_tail``'s inputs)."""
+
+    def __init__(self) -> None:
+        self.policy = None
+        self.uniform = 0.0
+        self.uniforms: list[float] = []
+        self.corrupt_next = False  # the next draw lands wrong on the device (the first-draw check must catch it)
+
+    def write_policy(self, policy) -> dict:
+        self.policy = policy
+        return {}
+
+    def write_uniform(self, uniform: float) -> None:
+        self.uniforms.append(uniform)
+        self.uniform = (uniform + 0.5) % 1.0 if self.corrupt_next else uniform
+        self.corrupt_next = False
+
+    def reset_history(self) -> None:
+        pass
+
+    def rewrite_history(self, emitted) -> None:
+        pass
+
+
 class FakeSampling:
+    """The chain's sampling extension: the real request start (``Qwen38SamplingChainExtension.begin_request``) over a
+    fake sampler; the candidate row is ``torch.topk`` of the last TAIL's logits per shard (``emulate``)."""
+
+    presence_on_device = False
+    device_accept = None
+
     def __init__(self, chain, *, device_sampler: bool = True) -> None:
         self.chain = chain
-        self.sampler = object() if device_sampler else None
+        self.sampler = FakeSampler() if device_sampler else None
         self.begun = 0
         self.logits: dict[int, torch.Tensor] = {}
 
     def begin_request(self, request) -> None:
-        assert request is None
         self.begun += 1
+        sampling_step.Qwen38SamplingChainExtension.begin_request(self, request)
+
+    def device_policy_of(self, request):
+        return sampling_step.Qwen38SamplingChainExtension.device_policy_of(self, request)
+
+    def rewrite_history(self, emitted) -> None:
+        pass
+
+    def read_candidate_row(self) -> Qwen38CandidateRow:
+        self.chain.log.append("row")
+        return Qwen38CandidateRow.emulate(self.chain.last_logits.to(torch.bfloat16))
 
     def read_full_logits(self, residue: int) -> torch.Tensor:
         self.chain.log.append(f"gather:{residue}")
@@ -65,7 +109,9 @@ class FakeChain:
     mtp = None
     closed = False
 
-    def __init__(self, *, device_sampler: bool = True) -> None:
+    def __init__(self, *, device_sampler: bool = True, spread: bool = False) -> None:
+        self.spread = spread  # spread logits (a real distribution to sample) instead of the one-hot fake model
+        self.last_logits: torch.Tensor | None = None
         self.inputs: list[int] = []
         self.row = IM_START_ID
         self.head_token: int | None = None
@@ -111,11 +157,29 @@ class FakeChain:
         self.log.append(f"tail:{residue}")
         self.inputs.append(self.head_token)
         self.head_token = None
+        if self.spread:
+            self._spread_tail(residue)
+            return
         self.row = next_token(self.inputs)
         logits = torch.full((VOCAB_SIZE,), -5.0)
         logits[self.row] = 10.0
         logits[TOKENIZER_SIZE + 3] = 50.0  # a padding row the adapter must mask
         self.sampling.logits[residue] = logits
+
+    def _spread_tail(self, residue: int) -> None:
+        """TAIL with a spread bf16 distribution: the token row gets the greedy id, or the device sampler's draw (the
+        host reference on the emulated candidate row, which the device matches bit for bit) under a sampled policy."""
+
+        generator = torch.Generator().manual_seed((sum(self.inputs) * 31 + len(self.inputs) * 7) % (1 << 31))
+        logits = (torch.randn(VOCAB_SIZE, generator=generator) * 2.0).to(torch.bfloat16)
+        logits[TOKENIZER_SIZE:] = -30.0
+        self.last_logits = logits.to(torch.float32)
+        self.sampling.logits[residue] = self.last_logits.clone()
+        self.row = int(self.last_logits.argmax())
+        sampler = self.sampling.sampler
+        if sampler is not None and sampler.policy is not None and not sampler.policy.greedy:
+            values, ids = candidate_row_lanes(Qwen38CandidateRow.emulate(logits).to_host_row())
+            self.row = device_sampler_reference(values, ids, sampler.policy, sampler.uniform).token_id
 
     def record_event(self):
         return object()
@@ -126,6 +190,14 @@ class FakeChain:
     def read_token_row(self) -> int:
         self.log.append("read")
         return self.row
+
+    def read_token_row_nonblocking(self) -> int:
+        self.log.append("read")
+        return self.row
+
+    @staticmethod
+    def pending_value(pending: int) -> int:
+        return pending
 
     def position(self) -> int:
         return len(self.inputs)
@@ -169,8 +241,10 @@ class FakeChain:
         self.closed = True
 
 
-def make_adapter(*, prefix_reuse: bool = True, device_sampler: bool = True, mrope: bool = True, settings=None):
-    chain = FakeChain(device_sampler=device_sampler)
+def make_adapter(
+    *, prefix_reuse: bool = True, device_sampler: bool = True, mrope: bool = True, settings=None, spread: bool = False
+):
+    chain = FakeChain(device_sampler=device_sampler, spread=spread)
     session = Qwen38ChatSession(chain, None, prefill_mode="chunked")
     sequence = vllm_adapter.Qwen38VLLMSequence(session, prefix_reuse=prefix_reuse)
     return vllm_adapter.Qwen38ForCausalLM(sequence, settings=settings, mrope=mrope), chain
@@ -256,7 +330,7 @@ def reference(ids, steps):
 def test_no_device_capabilities_are_declared_on_class_and_instance() -> None:
     capabilities = vllm_adapter.Qwen38ForCausalLM.model_capabilities
     assert capabilities["supports_sample_on_device"] is True
-    assert capabilities["max_device_top_k"] == 0  # every sampled row goes to the host sampler
+    assert capabilities["max_device_top_k"] == 32  # top_k in [1, 32]: the device sampler (V5)
     assert capabilities["supports_device_penalties"] is False
     assert capabilities["supports_chunked_prefill"] is False
     assert capabilities["supports_prefix_caching"] is False
@@ -265,6 +339,8 @@ def test_no_device_capabilities_are_declared_on_class_and_instance() -> None:
     assert capabilities["fabric_config"]["config"] is not None
     adapter, _ = make_adapter()
     assert adapter.model_capabilities == capabilities
+    plain, _ = make_adapter(device_sampler=False)  # no device sampler: sampled rows stay on vLLM's host sampler
+    assert plain.model_capabilities["max_device_top_k"] == 0
     assert vllm_adapter.Qwen38ForCausalLM.decode_input_update_contract == 1
 
 
@@ -550,26 +626,172 @@ def test_no_device_prefill_accepts_a_nonzero_start_with_the_whole_history() -> N
 # -- sampling parameters ---------------------------------------------------------------------------------------------
 
 
-def test_no_device_the_device_sampling_row_must_be_greedy() -> None:
-    assert vllm_adapter.device_greedy_row(greedy_params())
-    assert vllm_adapter.device_greedy_row(greedy_params(temperature=torch.tensor([0.0])))
-    assert vllm_adapter.device_greedy_row(SimpleNamespace(temperature=0.0, top_k=1, top_p=0.0))
-    for overrides, message in (
-        (dict(temperature=[0.7]), "temperature"),
+def fp32(value: float) -> float:
+    """What the plugin hands the adapter: its fp32 sampling tensor's ``tolist()``."""
+
+    return float(torch.tensor(value, dtype=torch.float32))
+
+
+def sampled_params(temperature=0.7, top_k=20, top_p=0.95, seed=7, **overrides):
+    """A device-routed sampled row as the plugin passes it (fp32 floats, the seed or None)."""
+
+    return greedy_params(temperature=[fp32(temperature)], top_k=[top_k], top_p=[fp32(top_p)], seed=[seed], **overrides)
+
+
+def vllm_sampled(adapter, ids, steps, params, *, prefill_params="same"):
+    """vLLM's loop for one device-sampled request: prefill, then decode the token vLLM received."""
+
+    out, _ = prefill(adapter, ids, sampling_params=params if prefill_params == "same" else prefill_params)
+    tokens = [int(out.reshape(-1)[0]) if out.dim() == 2 else int(out[0, -1].argmax())]
+    position = len(ids)
+    while len(tokens) < steps:
+        out = decode(adapter, tokens[-1], position, sampling_params=params)
+        tokens.append(int(out.reshape(-1)[0]))
+        position += 1
+    return tokens
+
+
+def server_sampled(ids, steps, parameters, *, device_sampler: bool = True):
+    """The chat server's sampled request on the same fake device: ``Qwen38ChatSession.complete`` (its device loop,
+    or its host loop when the device sampler refuses the policy)."""
+
+    chain = FakeChain(spread=True, device_sampler=device_sampler)
+    session = Qwen38ChatSession(chain, None, prefill_mode="chunked")
+    request = sampling_step.Qwen38SamplingRequest(parameters=parameters)
+    completion = session.complete(list(ids), steps, stop_ids=(), sampling=request)
+    return list(completion.token_ids), request
+
+
+def server_parameters(temperature=0.7, top_k=20, top_p=0.95, seed=7):
+    return Qwen38SamplingParameters(temperature=temperature, top_p=top_p, top_k=top_k, presence_penalty=0.0, seed=seed)
+
+
+def test_no_device_the_plugins_fp32_parameters_come_back_as_the_clients_decimals() -> None:
+    assert fp32(0.7) != 0.7 and vllm_adapter.fp32_decimal(fp32(0.7)) == 0.7
+    for value in (0.95, 0.6, 1.0, 0.123, 1.5, 0.0):
+        assert vllm_adapter.fp32_decimal(fp32(value)) == value
+    row = vllm_adapter.Qwen38VLLMSamplingRow.from_params(sampled_params(temperature=0.7, top_p=0.8, seed=None))
+    assert (row.temperature, row.top_k, row.top_p, row.seed, row.greedy) == (0.7, 20, 0.8, None, False)
+    assert vllm_adapter.Qwen38VLLMSamplingRow.from_params(greedy_params(temperature=torch.tensor([0.0]))).greedy
+
+
+def test_no_device_the_sampling_request_is_the_servers() -> None:
+    request = vllm_adapter.sampling_request(vllm_adapter.Qwen38VLLMSamplingRow.from_params(sampled_params()))
+    assert request.parameters == server_parameters()
+    assert vllm_adapter.sampling_request(vllm_adapter.Qwen38VLLMSamplingRow.from_params(greedy_params())) is None
+    # top_k 1: the plugin forces top_p 0 (its sampler's argmax workaround); the server's policy takes top_p 1
+    one = vllm_adapter.sampling_request(
+        vllm_adapter.Qwen38VLLMSamplingRow.from_params(sampled_params(top_k=1, top_p=0.0))
+    )
+    assert (one.parameters.top_k, one.parameters.top_p) == (1, 1.0)
+    # vLLM's seed None: a fresh seed, as the server draws its own; out-of-range seeds fold into [0, 2**63)
+    assert vllm_adapter.request_seed(None, draw=lambda bound: bound - 1) == 2**63 - 1
+    assert vllm_adapter.request_seed(2**63 + 5) == 5 and vllm_adapter.request_seed(7) == 7
+    unseeded = vllm_adapter.sampling_request(vllm_adapter.Qwen38VLLMSamplingRow.from_params(sampled_params(seed=None)))
+    assert 0 <= unseeded.parameters.seed < 2**63
+
+
+@pytest.mark.parametrize(
+    "overrides, message",
+    [
         (dict(repetition_penalty=[1.1]), "penalt"),
         (dict(presence_penalty=[0.5]), "penalt"),
+        (dict(frequency_penalty=[0.5]), "penalt"),
         (dict(enable_log_probs=[True]), "logprobs"),
-        (dict(temperature=[0.0, 0.0]), "one row"),
-    ):
-        with pytest.raises(vllm_adapter.Qwen38VLLMError, match=message):
-            vllm_adapter.device_greedy_row(greedy_params(**overrides))
-
-
-def test_no_device_a_sampled_row_on_the_device_path_is_refused_before_the_device() -> None:
+        (dict(top_k=[0]), "top_k 0"),
+        (dict(top_k=[33]), "top_k 33"),
+        (dict(temperature=[0.7, 0.7]), "one row"),
+    ],
+)
+def test_no_device_what_the_capabilities_keep_on_the_host_is_refused_before_the_device(overrides, message) -> None:
     adapter, chain = make_adapter()
-    with pytest.raises(vllm_adapter.Qwen38VLLMError, match="temperature"):
-        prefill(adapter, prompt(5), sampling_params=greedy_params(temperature=[1.0]))
-    assert chain.log == []
+    params = sampled_params()
+    vars(params).update(overrides)
+    with pytest.raises(vllm_adapter.Qwen38VLLMError, match=message):
+        prefill(adapter, prompt(5), sampling_params=params)
+    assert chain.log == [] and chain.sampling.begun == 0
+
+
+@pytest.mark.parametrize("length", [5, 40, 300])
+@pytest.mark.parametrize(
+    "parameters",
+    [
+        dict(temperature=0.7, top_k=20, top_p=0.95, seed=7),
+        dict(temperature=1.0, top_k=32, top_p=1.0, seed=123),
+        dict(temperature=0.6, top_k=5, top_p=0.8, seed=2**40),
+    ],
+    ids=["t0.7-k20-p0.95", "t1-k32", "t0.6-k5-p0.8"],
+)
+def test_no_device_a_device_sampled_request_is_the_servers_token_for_token(length, parameters, caplog) -> None:
+    ids = prompt(length)
+    expected, server_request = server_sampled(ids, 12, server_parameters(**parameters))
+    adapter, chain = make_adapter(spread=True)
+    with caplog.at_level("INFO", logger="vllm.qwen38_flash_next"):
+        tokens = vllm_sampled(adapter, ids, 12, sampled_params(**parameters))
+    assert tokens == expected
+    # the same draws in the same order: the first before the prompt's last TAIL, then one behind each HEAD
+    assert chain.sampling.sampler.uniforms == server_request.uniforms[: len(chain.sampling.sampler.uniforms)]
+    assert len(chain.sampling.sampler.uniforms) == 12
+    request = adapter.sequence.sampling_request
+    assert request.parameters == server_parameters(**parameters) and adapter.sequence.device_draws
+    # the device draws, not the argmax: the greedy request on the same device differs
+    greedy, _ = make_adapter(spread=True)
+    assert vllm_sampled(greedy, ids, 12, greedy_params()) != tokens
+    assert [r.message for r in caplog.records].count(
+        f"qwen38 sampling (request): the device sampler, {sampling_step.parameters_as_dict(request.parameters)}"
+    ) == 1
+    # the device token is read like a greedy one; the candidate row only once, for the first draw's check
+    assert chain.log.count("row") == 1
+
+
+def test_no_device_a_refused_policy_takes_the_servers_host_loop(caplog) -> None:
+    # temperature above the device table's range: the plugin routes the row to the device (top_k 20), the device
+    # sampler refuses it, and the server's host loop samples it from the candidate row with the request's generator
+    ids = prompt(40)
+    expected, _ = server_sampled(ids, 10, server_parameters(temperature=5.0))
+    adapter, chain = make_adapter(spread=True)
+    with caplog.at_level("INFO", logger="vllm.qwen38_flash_next"):
+        tokens = vllm_sampled(adapter, ids, 10, sampled_params(temperature=5.0))
+    assert tokens == expected
+    assert not adapter.sequence.device_draws and chain.sampling.sampler.policy.greedy
+    warnings = [r.message for r in caplog.records if "host loop" in r.message]
+    assert len(warnings) == 1 and "temperature 5.0 above" in warnings[0]
+    # every sampled token is written into the token row before HEAD consumes it
+    assert chain.inputs[len(ids) :] == tokens[:-1]
+
+
+def test_no_device_requests_alternate_between_greedy_and_sampled() -> None:
+    adapter, chain = make_adapter(spread=True)
+    ids = prompt(30)
+    sampled = vllm_sampled(adapter, ids, 6, sampled_params())
+    adapter.release_request(0)
+    assert adapter.sequence.sampling_request is None
+    greedy = vllm_sampled(adapter, ids, 6, greedy_params())
+    assert chain.sampling.sampler.policy.greedy  # the greedy request rewrote the policy
+    reference_adapter, _ = make_adapter(spread=True)
+    assert greedy == vllm_sampled(reference_adapter, ids, 6, greedy_params())
+    adapter.release_request(0)
+    assert vllm_sampled(adapter, ids, 6, sampled_params()) == sampled  # same seed, same tokens
+    assert chain.sampling.begun == 3
+
+
+def test_no_device_a_request_moved_to_the_device_mid_request_begins_its_draws(caplog) -> None:
+    adapter, chain = make_adapter(spread=True)
+    ids = prompt(20)
+    with caplog.at_level("INFO", logger="vllm.qwen38_flash_next"):
+        tokens = vllm_sampled(adapter, ids, 5, sampled_params(), prefill_params=None)  # prefill on vLLM's host
+    assert adapter.sequence.device_draws and not chain.sampling.sampler.policy.greedy
+    assert len(chain.sampling.sampler.uniforms) == 1 + 4  # begun at the first decode, then one per decode
+    assert any("from this step on" in r.message for r in caplog.records)
+    assert len(tokens) == 5
+
+
+def test_no_device_a_wrong_first_draw_fails_the_sequence() -> None:
+    adapter, chain = make_adapter(spread=True)
+    chain.sampling.sampler.corrupt_next = True  # the request's first draw lands wrong on the device
+    with pytest.raises(Qwen38ChatChainError, match="first token"):
+        prefill(adapter, prompt(40), sampling_params=sampled_params(temperature=1.0, top_k=32, top_p=1.0))
+    assert adapter.sequence.failed
 
 
 def test_no_device_every_request_writes_the_device_samplers_greedy_policy_first() -> None:
@@ -630,24 +852,22 @@ def test_no_device_settings_from_the_environment(tmp_path) -> None:
         True,
         True,
     )
-    assert settings.command_queues is None
+    assert not hasattr(settings, "command_queues")  # V5: two queues, no override
     environ = {
         vllm_adapter.CACHE_ROOT_VARIABLE: "/caches",
-        vllm_adapter.COMMAND_QUEUES_VARIABLE: "1",
         vllm_adapter.VERIFY_ROUTE_VARIABLE: "0",
         vllm_adapter.PREFIX_REUSE_VARIABLE: "0",
         vllm_adapter.HARDWARE_PROFILE_VARIABLE: "p150-x2-tp1",
     }
     other = vllm_adapter.Qwen38VLLMSettings.from_env(config, 40000, environ=environ)
     assert other.allocated_context == 65536 and other.cache_label == "c65536-p150-x2-tp1"
-    assert (other.command_queues, other.verify_route, other.prefix_reuse) == (1, False, False)
+    assert (other.verify_route, other.prefix_reuse) == (False, False)
 
 
 @pytest.mark.parametrize(
     "environ, message",
     [
         ({vllm_adapter.MTP_VARIABLE: "4"}, "V7"),
-        ({vllm_adapter.COMMAND_QUEUES_VARIABLE: "3"}, "auto, 1 or 2"),
         ({vllm_adapter.PREFIX_REUSE_VARIABLE: "yes"}, "0 or 1"),
         ({vllm_adapter.CHECKPOINT_VARIABLE: "/nonexistent/checkpoint"}, "local directory"),
     ],
@@ -665,21 +885,27 @@ def test_no_device_allocated_context_follows_max_model_len() -> None:
         vllm_adapter.allocated_context_for(10**7)
 
 
-@pytest.mark.parametrize("queues", [1, 2])
-def test_no_device_the_chain_under_vllm_is_the_servers_without_mtp_or_lock_proof(tmp_path, queues) -> None:
+def test_no_device_the_chain_under_vllm_is_the_servers_without_mtp_or_lock_proof(tmp_path) -> None:
     settings = vllm_adapter.Qwen38VLLMSettings.from_env(SimpleNamespace(_name_or_path=str(tmp_path)), 1000, environ={})
-    config = settings.chain_config(command_queues=queues)
+    config = settings.chain_config()
     assert (config.sampling, config.device_sampler, config.mtp, config.prefill_mode) == (True, True, None, "chunked")
     assert config.verify_locks is False and config.verify_route is True
-    assert config.command_queues == queues
+    assert config.command_queues == 2
     assert config.component_cache_root == settings.cache_root / "caches" / settings.cache_label / "components"
-    plan = chain_build.chain_plan(
-        config, streamed_wanted=lambda: True, slab_rows_from_env=lambda: (2048, 512), chunk_pipeline_on=lambda: False
-    )
+    plan = chain_build.chain_plan(config, streamed_wanted=lambda: True, slab_rows_from_env=lambda: (2048, 512))
     if TP_SIZE != 4:
-        assert plan.command_queues == queues and plan.streamed_prefill_cq == (1 if queues == 2 else None)
-        assert plan.streamed_prefill == (queues == 2)  # one queue: the eager pass-major prefill (V4)
-    assert settings.chain_config(command_queues=2, mtp=4).device_sampler is False  # the MTP chain samples on the host
+        assert (plan.command_queues, plan.streamed_prefill_cq, plan.streamed_prefill) == (2, 1, True)
+        with pytest.raises(chain_build.Qwen38ChainConfigError, match="num_command_queues"):
+            chain_build.chain_plan(settings.chain_config(command_queues=1))
+    assert settings.chain_config(mtp=4).device_sampler is False  # the MTP chain samples on the host
+
+
+@pytest.mark.parametrize("queues", [1, 3])
+def test_no_device_the_adapter_refuses_anything_but_two_queues(queues) -> None:
+    vllm_adapter.require_two_command_queues(2)
+    with pytest.raises(vllm_adapter.Qwen38VLLMError, match="needs 2 command queues") as caught:
+        vllm_adapter.require_two_command_queues(queues)
+    assert """--additional-config '{"tt": {"num_command_queues": 2, ...}}'""" in str(caught.value)
 
 
 def test_no_device_probe_command_queues(monkeypatch) -> None:
@@ -764,7 +990,6 @@ def test_no_device_initialize_builds_through_the_chain_plan(monkeypatch, tmp_pat
 
     monkeypatch.setattr(trace_allocation_tracker, "TRACE_ALLOC_TRACKING", True)
     monkeypatch.setenv(vllm_adapter.CACHE_ROOT_VARIABLE, str(tmp_path / "cache"))
-    monkeypatch.delenv(vllm_adapter.COMMAND_QUEUES_VARIABLE, raising=False)
     monkeypatch.delenv(vllm_adapter.MTP_VARIABLE, raising=False)
     monkeypatch.delenv(vllm_adapter.CHECKPOINT_VARIABLE, raising=False)
     from models.demos.blackhole.qwen38_flash_next.tools import hardware_profiles
@@ -775,10 +1000,9 @@ def test_no_device_initialize_builds_through_the_chain_plan(monkeypatch, tmp_pat
     seen: dict = {}
     chain = FakeChain()
     monkeypatch.setattr(vllm_adapter, "launch_command_queues", lambda: None)
-    monkeypatch.setattr(vllm_adapter, "probe_command_queues", lambda mesh: 1)
+    probed = {"queues": 1}
+    monkeypatch.setattr(vllm_adapter, "probe_command_queues", lambda mesh: probed["queues"])
     monkeypatch.setattr(runtime_admission, "checkout_identity", lambda: {"identity": True})
-    # one queue serves only with the chunk pipeline off (V4: the eager prefill's warm pass failed with it on)
-    monkeypatch.setenv("QWEN38_CHUNK_PIPELINE", "0")
 
     def adopt(config, mesh, *, hardware_profile=None):
         seen["adopt"] = (config, mesh, hardware_profile.lane)
@@ -799,17 +1023,19 @@ def test_no_device_initialize_builds_through_the_chain_plan(monkeypatch, tmp_pat
     hf_config = SimpleNamespace(
         _name_or_path=str(tmp_path), text_config=SimpleNamespace(rope_parameters={"mrope_section": [11, 11, 10]})
     )
+    # a one-queue mesh fails fast: before the mesh is adopted or a file is touched, naming the launch fix
+    with pytest.raises(vllm_adapter.Qwen38VLLMError, match="num_command_queues"):
+        vllm_adapter.Qwen38ForCausalLM.initialize_vllm_model(hf_config, "mesh", 1, max_seq_len=8192)
+    assert seen == {} and not (tmp_path / "cache").exists()
+    probed["queues"] = 2
     adapter = vllm_adapter.Qwen38ForCausalLM.initialize_vllm_model(hf_config, "mesh", 1, max_seq_len=8192)
     config, mesh, lane = seen["adopt"]
-    assert mesh == "mesh" and config.verify_locks is False and config.command_queues == 1
+    assert mesh == "mesh" and config.verify_locks is False and config.command_queues == 2
     assert seen["prepare"] == (list(range(TP_SIZE)), {"identity": True})
     assert seen["plan"].config is config and seen["plan"].mtp_ple_early is False
+    assert seen["plan"].command_queues == 2 or TP_SIZE == 4
     assert seen["checked"] and adapter.mrope and adapter.sequence.chain is chain
     assert (tmp_path / "cache" / "caches" / "bf4-experts").is_dir()
-    if TP_SIZE != 4 and chain_build.streamed_prefill_wanted():
-        monkeypatch.setenv("QWEN38_CHUNK_PIPELINE", "1")
-        with pytest.raises(chain_build.Qwen38ChainConfigError, match="two command queues"):
-            vllm_adapter.Qwen38ForCausalLM.initialize_vllm_model(hf_config, "mesh", 1, max_seq_len=8192)
     with pytest.raises(vllm_adapter.Qwen38VLLMError, match="max-num-seqs 1"):
         vllm_adapter.Qwen38ForCausalLM.initialize_vllm_model(hf_config, "mesh", 2, max_seq_len=8192)
     with pytest.raises(vllm_adapter.Qwen38VLLMError, match="optimizations"):

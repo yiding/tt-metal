@@ -5,10 +5,11 @@
 
 vllm-tt-plugin (``main``, vLLM 0.31.0) constructs :class:`Qwen38ForCausalLM` through ``initialize_vllm_model`` on the
 mesh its worker opened. The chain is built through ``qwen38_chain_build`` exactly as the chat server builds it (the
-segmented decode traces with CPU-routed MoE, the streamed / chunk prefill selection by the streamed cutoff (``QWEN38_STREAM_MIN_ROWS``, default 1024 rows with the
-chunk pipeline: ``streamed_prefill.resolve_stream_min_rows``), the slab
-forms, the chunk pipeline switch), adapted to the mesh's command-queue count. vLLM's paged KV is not used: the QSA
-caches and GDN states are the chain's resident ones, so ``allocate_kv_cache`` allocates nothing.
+segmented decode traces with CPU-routed MoE, the streamed / chunk prefill selection by the streamed cutoff
+(``QWEN38_STREAM_MIN_ROWS``, default 1024 rows with the chunk pipeline: ``streamed_prefill.resolve_stream_min_rows``),
+the slab forms, the chunk pipeline switch) on the two command queues the plugin opened (``tt.num_command_queues`` 2;
+any other count is refused). vLLM's paged KV is not used: the QSA caches and GDN states are the chain's resident ones,
+so ``allocate_kv_cache`` allocates nothing.
 
 * ``prefill_forward`` takes the request's whole token history (``tokens[0, :prompt_lens[0]]``) and meets it from the
   device state with the chat session's reuse rule (``Qwen38ChatSession.reusable_prefix``): an extension of the
@@ -20,12 +21,16 @@ caches and GDN states are the chain's resident ones, so ``allocate_kv_cache`` al
 * ``decode_forward`` replays HEAD / PLE row / TAIL for the token vLLM committed. When that token is the one the
   device's TAIL already wrote into its token row (every greedy step), the row is not rewritten: the step is the chat
   server's greedy loop step.
-* Sampling: greedy rows are sampled on the device (``sample_on_device_mode`` ``"all"`` or ``"decode_only"``; the
-  adapter returns the token row's id as int32 ``[1, 1]``). ``max_device_top_k = 0`` routes every row with a nonzero
-  temperature to the plugin's host sampler, as do penalties (``supports_device_penalties`` False), logprobs and the
-  host-only controls; those steps return fp32 ``[1, 1, VOCAB]`` logits (the eager full gather of the TAIL's logits,
-  the LM head's padding rows at ``-inf``) and vLLM samples them with its own sampler. The device sampler's stochastic
-  path is task V5.
+* Sampling (task V5): the plugin routes a row to the device when its temperature is 0 or its ``top_k`` is in
+  ``[1, max_device_top_k = 32]``, with no penalty (``supports_device_penalties`` False), no logprobs, no min_p and no
+  other host-only control. Such a row is sampled exactly as the chat server samples it: greedy rows by the device
+  argmax, sampled rows by the chain's device sampler (``fused/sampler_tail``) with the server's policy (temperature,
+  top_k, top_p) and its splitmix64 draw stream seeded by the request's seed (a random seed when vLLM's is None), the
+  draws written in the server's order (the first before the prompt's last TAIL, then one behind each HEAD). The
+  adapter returns the token row's id as int32 ``[1, 1]``. A device-routed row the device sampler refuses (temperature
+  above 4) takes the server's host loop (the candidate-row sampler with the request's torch generator). Every other
+  row stays on vLLM's host sampler: those steps return fp32 ``[1, 1, VOCAB]`` logits (the eager full gather of the
+  TAIL's logits, the LM head's padding rows at ``-inf``). The route is logged once per request.
 * Blocking decode (``supports_async_decode`` False); one request at a time (``--max-num-seqs 1``); text only.
 * MTP is off under vLLM for now (the chat server defaults it on at TP1 / TP2). Task V7 adds the depth-4 MTP class on
   the spec-decode ``custom_class`` contract: :class:`Qwen38VLLMSequence` is the step driver it extends with verify /
@@ -45,15 +50,19 @@ from functools import partial
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+import numpy
 import torch
 
 from models.demos.blackhole.qwen38_flash_next import vision_splice
 from models.demos.blackhole.qwen38_flash_next.chat import TOKENIZER_SIZE, VOCAB_SIZE
 from models.demos.blackhole.qwen38_flash_next.tools.qwen38_chain_build import (
+    HYBRID_COMMAND_QUEUES,
+    TWO_QUEUES_LAUNCH,
     Qwen38ChainConfig,
     Qwen38ChainPlan,
     cache_layout,
 )
+from models.demos.blackhole.qwen38_flash_next.tools import qwen38_sampling as sampling_step
 from models.demos.blackhole.qwen38_flash_next.tools.qwen38_chat_session import (
     CHUNK_PREFILL_MIN_ROWS,
     RESIDUE_CLASSES,
@@ -62,6 +71,8 @@ from models.demos.blackhole.qwen38_flash_next.tools.qwen38_chat_session import (
 )
 from models.demos.blackhole.qwen38_flash_next.ttnn.builder import RESIDENT_QSA_CACHE_CAPACITIES, Qwen38ResidentContext
 from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import FABRIC_CONFIG, TP_SIZE
+from models.demos.blackhole.qwen38_flash_next.ttnn.device_sampler import MAX_TOP_K, Qwen38DeviceSamplerPolicy
+from models.demos.blackhole.qwen38_flash_next.ttnn.sampling import MAX_SEED, Qwen38SamplingParameters
 
 # Under vLLM's logger tree: vLLM configures only the "vllm" logger (INFO, its own handler, no propagation to the
 # root), so a module-named logger's INFO records (queue count, plan, prefill records) would be dropped.
@@ -78,7 +89,6 @@ DEFAULT_CACHE_ROOT = "/data/models/qwen38-cache"
 CACHE_LABEL_VARIABLE = "QWEN38_CACHE_LABEL"  # default c<allocated context>-<hardware profile>, the server's caches
 HARDWARE_PROFILE_VARIABLE = "QWEN38_HARDWARE_PROFILE"  # default p150-x2-tp<TP>
 VERIFY_ROUTE_VARIABLE = "QWEN38_VLLM_VERIFY_ROUTE"  # 1 (default): the mesh's physical order must be the profile route
-COMMAND_QUEUES_VARIABLE = "QWEN38_VLLM_COMMAND_QUEUES"  # auto (default: probe the mesh), 1 or 2
 PREFIX_REUSE_VARIABLE = "QWEN38_VLLM_PREFIX_REUSE"  # 1 (default): meet a continuation from the device state
 DEVICE_SAMPLER_VARIABLE = "QWEN38_VLLM_DEVICE_SAMPLER"  # 1 (default): the chain's device sampler (the server's form)
 WARMUP_SMOKE_VARIABLE = "QWEN38_VLLM_WARMUP_SMOKE"  # 1 (default): one short prefill + decode at warmup
@@ -86,9 +96,10 @@ MTP_VARIABLE = "QWEN38_VLLM_MTP"  # unset / 0 only: MTP under vLLM is task V7
 # U21: the streamed prefill's cutoff (rows; 0: always stream), the chat server's knob; default 1024 / 512 (pipeline off)
 STREAM_MIN_ROWS_VARIABLE = "QWEN38_STREAM_MIN_ROWS"
 # The plugin option that opens the mesh with two command queues (plugin bookmark q38fn/cq2, 6779c741):
-# --additional-config '{"tt": {"num_command_queues": 2}}'; absent = ttnn's default, one queue. The plugin does not
-# pass the count to the model: launch_command_queues reads it from vLLM's current config when one is set, else the
-# adapter probes the opened mesh (probe_command_queues).
+# --additional-config '{"tt": {"num_command_queues": 2}}'; absent = ttnn's default, one queue. Two are required (user
+# decision 2026-11-21): the adapter refuses any other count (require_two_command_queues). The plugin does not pass the
+# count to the model: launch_command_queues reads it from vLLM's current config when one is set, else the adapter
+# probes the opened mesh (probe_command_queues).
 PLUGIN_COMMAND_QUEUES_KEY = "num_command_queues"
 
 # The warmup smoke's prompt: 40 tokens (a 32-row chunk, the alignment / tail and the hand-off), then one decode.
@@ -142,7 +153,6 @@ class Qwen38VLLMSettings:
     hardware_profile: str
     allocated_context: int
     verify_route: bool
-    command_queues: int | None  # None: probe the opened mesh
     prefix_reuse: bool
     device_sampler: bool
     warmup_smoke: bool
@@ -167,9 +177,6 @@ class Qwen38VLLMSettings:
             )
         allocated_context = allocated_context_for(max_seq_len)
         profile = environ.get(HARDWARE_PROFILE_VARIABLE) or f"p150-x2-tp{TP_SIZE}"
-        queues = environ.get(COMMAND_QUEUES_VARIABLE, "auto").strip() or "auto"
-        if queues not in ("auto", "1", "2"):
-            raise Qwen38VLLMError(f"{COMMAND_QUEUES_VARIABLE} must be auto, 1 or 2, got {queues!r}")
         stream_min_rows = environ.get(STREAM_MIN_ROWS_VARIABLE, "").strip()
         if stream_min_rows:
             from models.demos.blackhole.qwen38_flash_next.ttnn.streamed_prefill import parse_stream_min_rows
@@ -185,16 +192,15 @@ class Qwen38VLLMSettings:
             hardware_profile=profile,
             allocated_context=allocated_context,
             verify_route=_flag(environ, VERIFY_ROUTE_VARIABLE, True),
-            command_queues=None if queues == "auto" else int(queues),
             prefix_reuse=_flag(environ, PREFIX_REUSE_VARIABLE, True),
             device_sampler=_flag(environ, DEVICE_SAMPLER_VARIABLE, True),
             warmup_smoke=_flag(environ, WARMUP_SMOKE_VARIABLE, True),
             stream_min_rows=stream_min_rows if stream_min_rows != "" else None,
         )
 
-    def chain_config(self, *, command_queues: int, mtp: int | None = None) -> Qwen38ChainConfig:
+    def chain_config(self, *, command_queues: int = HYBRID_COMMAND_QUEUES, mtp: int | None = None) -> Qwen38ChainConfig:
         """The chain under vLLM: the server's TP1 / TP2 form (chunked prefill, candidate row, device sampler) on the
-        mesh's queue count, MTP off; the lock proof off (EngineCore holds no inherited lock fd), the route check as
+        mesh's two queues, MTP off; the lock proof off (EngineCore holds no inherited lock fd), the route check as
         configured."""
 
         return Qwen38ChainConfig(
@@ -256,7 +262,7 @@ def launch_command_queues() -> int | None:
 
 
 def mesh_command_queues(mesh: Any) -> int:
-    """QWEN38_VLLM_COMMAND_QUEUES is applied by the caller; then the launch config's count, else the probe."""
+    """The launch config's count, else the probe."""
 
     queues = launch_command_queues()
     if queues is not None:
@@ -265,6 +271,16 @@ def mesh_command_queues(mesh: Any) -> int:
     queues = probe_command_queues(mesh)
     logger.info("qwen38: %d command queue(s) probed on the mesh", queues)
     return queues
+
+
+def require_two_command_queues(queues: int) -> None:
+    """Refuse a mesh opened with any queue count but two (the one-queue forms are not served)."""
+
+    if queues != HYBRID_COMMAND_QUEUES:
+        raise Qwen38VLLMError(
+            f"Qwen3.8 under vLLM needs {HYBRID_COMMAND_QUEUES} command queues, the plugin opened the mesh with "
+            f"{queues}: {TWO_QUEUES_LAUNCH}"
+        )
 
 
 def probe_command_queues(mesh: Any) -> int:
@@ -295,36 +311,106 @@ def _row(value: Any, name: str) -> Any:
     return value
 
 
-def device_greedy_row(sampling_params: Any) -> bool:
-    """Whether the plugin's device-sampling row (``TTSamplingParams``) is a greedy row this adapter samples on the
-    device: temperature 0, no penalty, no logprobs. Anything else is refused by name: the declared
-    ``max_device_top_k = 0`` and ``supports_device_penalties = False`` keep such rows on the plugin's host sampler,
-    so reaching here means the plugin's routing changed."""
+def fp32_decimal(value: Any) -> float:
+    """The shortest decimal that rounds to ``value`` in fp32. The plugin keeps the sampling parameters in fp32 tensors,
+    so a request's temperature 0.7 reaches the adapter as 0.699999988...; the chat server builds its policy (the
+    temperature's weight table, in float64) from the decimal the client sent. Every decimal with at most 7
+    significant digits comes back unchanged."""
 
-    temperature = float(_row(getattr(sampling_params, "temperature", 0.0), "temperature"))
-    penalties = {
-        "presence_penalty": (float(_row(getattr(sampling_params, "presence_penalty", 0.0), "presence_penalty")), 0.0),
-        "frequency_penalty": (
-            float(_row(getattr(sampling_params, "frequency_penalty", 0.0), "frequency_penalty")),
-            0.0,
-        ),
-        "repetition_penalty": (
-            float(_row(getattr(sampling_params, "repetition_penalty", 1.0), "repetition_penalty")),
-            1.0,
-        ),
-    }
-    logprobs = _row(getattr(sampling_params, "enable_log_probs", None), "enable_log_probs")
-    if temperature != 0.0:
-        raise Qwen38VLLMError(
-            f"device sampling of temperature {temperature}: this adapter samples only greedy rows on the device "
-            "(max_device_top_k 0 routes sampled rows to the host sampler; the device sampler is task V5)"
+    return float(str(numpy.float32(float(value))))
+
+
+@dataclass(frozen=True)
+class Qwen38VLLMSamplingRow:
+    """One row of the plugin's device-sampling parameters (``TTSamplingParams``, lists of one)."""
+
+    temperature: float
+    top_k: int
+    top_p: float
+    presence_penalty: float = 0.0
+    frequency_penalty: float = 0.0
+    repetition_penalty: float = 1.0
+    seed: int | None = None
+    logprobs: bool = False
+
+    @classmethod
+    def from_params(cls, sampling_params: Any) -> "Qwen38VLLMSamplingRow":
+        def field_(name: str, default: Any) -> Any:
+            return _row(getattr(sampling_params, name, default), name)
+
+        seed = field_("seed", None)
+        return cls(
+            temperature=fp32_decimal(field_("temperature", 0.0)),
+            top_k=int(field_("top_k", 0)),
+            top_p=fp32_decimal(field_("top_p", 1.0)),
+            presence_penalty=fp32_decimal(field_("presence_penalty", 0.0)),
+            frequency_penalty=fp32_decimal(field_("frequency_penalty", 0.0)),
+            repetition_penalty=fp32_decimal(field_("repetition_penalty", 1.0)),
+            seed=None if seed is None else int(seed),
+            logprobs=bool(field_("enable_log_probs", None)),
         )
-    active = [name for name, (value, neutral) in penalties.items() if value != neutral]
-    if active:
-        raise Qwen38VLLMError(f"device sampling with {active}: penalties are host-sampled (supports_device_penalties)")
-    if logprobs:
-        raise Qwen38VLLMError("device sampling with logprobs: logprobs are host-sampled on this mesh")
-    return True
+
+    @property
+    def greedy(self) -> bool:
+        return self.temperature == 0.0
+
+    def refusal(self) -> str | None:
+        """What this adapter does not sample on the device path (the declared capabilities keep it on vLLM's host
+        sampler, so reaching here means the plugin's routing changed): named, or None."""
+
+        active = [
+            name
+            for name, value, neutral in (
+                ("presence_penalty", self.presence_penalty, 0.0),
+                ("frequency_penalty", self.frequency_penalty, 0.0),
+                ("repetition_penalty", self.repetition_penalty, 1.0),
+            )
+            if value != neutral
+        ]
+        if active:
+            return f"device sampling with {active}: penalties are host-sampled (supports_device_penalties False)"
+        if self.logprobs:
+            return "device sampling with logprobs: logprobs are host-sampled on this mesh"
+        if not self.greedy and not 1 <= self.top_k <= MAX_TOP_K:
+            return f"device sampling with top_k {self.top_k}: max_device_top_k is {MAX_TOP_K}"
+        return None
+
+
+def request_seed(seed: int | None, draw: Any = None) -> int:
+    """The request's sampler seed: vLLM's, folded into the server's range ``[0, 2**63)``; a fresh random one when vLLM
+    has none (the server draws its own too)."""
+
+    if seed is None:
+        import secrets
+
+        return int((draw or secrets.randbelow)(MAX_SEED + 1))
+    return int(seed) % (MAX_SEED + 1)
+
+
+def sampling_request(row: Qwen38VLLMSamplingRow, *, draw: Any = None) -> "sampling_step.Qwen38SamplingRequest | None":
+    """The chat server's request object for a device-routed row (None for a greedy row): the same
+    ``Qwen38SamplingParameters`` the server builds from ``temperature`` / ``top_k`` / ``top_p`` / ``seed`` (no min_p,
+    no penalty: the plugin keeps those on the host). Refuses what the declared capabilities route to the host."""
+
+    why = row.refusal()
+    if why is not None:
+        raise Qwen38VLLMError(why)
+    if row.greedy:
+        return None
+    # top_k 1 is the argmax whatever top_p: the plugin then forces top_p to 0 (its own sampler's workaround), which
+    # the server's policy does not take
+    top_p = 1.0 if row.top_k == 1 and row.top_p == 0.0 else row.top_p
+    try:
+        parameters = Qwen38SamplingParameters(
+            temperature=row.temperature,
+            top_p=top_p,
+            top_k=row.top_k,
+            presence_penalty=0.0,
+            seed=request_seed(row.seed, draw),
+        )
+    except (TypeError, ValueError) as error:
+        raise Qwen38VLLMError(f"sampling parameters: {error}") from error
+    return sampling_step.Qwen38SamplingRequest(parameters=parameters)
 
 
 # -- the step driver -------------------------------------------------------------------------------------------------
@@ -349,6 +435,12 @@ class Qwen38VLLMSequence:
 
     ``row_token`` is the id the device's token row is known to hold unconsumed (the greedy id read back after a
     TAIL), or None. ``failed`` marks a device call that raised: decodes are refused until a prefill resets.
+
+    ``sampling_request`` is the request's sampler state (the chat server's ``Qwen38SamplingRequest``: policy, draw
+    stream, generator) when its rows are device-routed and sampled, else None; ``device_draws`` is set when the device
+    sampler serves it (one draw written behind each HEAD), clear when the server's host loop does (temperature above
+    the device table's range). A decode step that verifies several rows (MTP, task V7) reuses the request: its
+    ``parameters``, ``generator`` and ``stream`` are what the server's pass loop consumes.
     """
 
     session: Qwen38ChatSession
@@ -357,6 +449,9 @@ class Qwen38VLLMSequence:
     failed: bool = False
     active: bool = False  # a request owns the sequence (prefill done, release_request not yet called)
     last_prefill: Qwen38PrefillRecord | None = None
+    sampling_request: Any = None
+    device_draws: bool = False
+    check_first_draw: bool = False  # the request's first device draw is checked against the host reference
     clock: Any = field(default=time.perf_counter)
 
     @property
@@ -369,9 +464,10 @@ class Qwen38VLLMSequence:
 
     # -- prefill ----------------------------------------------------------------------------------------
 
-    def prefill(self, token_ids: Sequence[int]) -> int:
+    def prefill(self, token_ids: Sequence[int], request: Any = None) -> int:
         """Bring the device to ``token_ids`` (all consumed; the row then holds the next token) and return the residue
-        of the last step's TAIL."""
+        of the last step's TAIL. ``request`` (a ``Qwen38SamplingRequest``, None for greedy or vLLM-host rows) is begun
+        before the first step, as the chat server begins it: the last prompt TAIL samples its first token."""
 
         token_ids = [int(value) for value in token_ids]
         if not token_ids:
@@ -399,10 +495,8 @@ class Qwen38VLLMSequence:
             elif reuse == "reset":
                 session.reset()  # reset_and_seed: position 0, verified on the device
             self.failed = False
-            sampling = getattr(self.chain, "sampling", None)
-            if getattr(sampling, "sampler", None) is not None:
-                # the device sampler's greedy policy, written before the request's first TAIL (the session's order)
-                sampling.begin_request(None)
+            # the device sampler's policy (greedy for None) and first draw, before the request's first TAIL
+            self._begin(request, prompt_tokens=len(token_ids))
             suffix = token_ids[common:]
             if reuse == "reset" or common == 0:
                 schedule = "chunked"
@@ -434,6 +528,7 @@ class Qwen38VLLMSequence:
             self.failed = True
             raise
         self.active = True
+        self.check_first_draw = self.device_draws
         self.last_prefill = Qwen38PrefillRecord(
             prompt_tokens=len(token_ids),
             reuse=reuse,
@@ -443,6 +538,31 @@ class Qwen38VLLMSequence:
             seconds=self.clock() - started,
         )
         return (len(session.committed) - 1) % RESIDUE_CLASSES
+
+    def _begin(self, request: Any, *, prompt_tokens: int) -> None:
+        sampling = getattr(self.chain, "sampling", None)
+        self.sampling_request = request
+        self.device_draws = False
+        self.check_first_draw = False
+        if request is not None:
+            request.prompt_tokens = prompt_tokens  # the request's output (the presence history) starts here
+        if getattr(sampling, "sampler", None) is not None:
+            sampling.begin_request(request)
+            self.device_draws = request is not None and bool(request.uniforms)
+
+    def begin_request(self, request: Any) -> None:
+        """A sampled request whose rows reach the device only after its prefill (the plugin's route changed
+        mid-request): its policy and first draw now, before the next step. Its first device token is not checked
+        (the draw that chose the row in the device's token row is not the request's)."""
+
+        if self.failed:
+            raise Qwen38ChatChainError("a device call failed earlier; the next prefill resets the sequence")
+        try:
+            with self.chain.loop_guard():
+                self._begin(request, prompt_tokens=len(self.session.committed))
+        except BaseException:
+            self.failed = True
+            raise
 
     # -- decode -----------------------------------------------------------------------------------------
 
@@ -467,6 +587,9 @@ class Qwen38VLLMSequence:
                     self.chain.write_token_row(token_id)
                 self.row_token = None
                 self.chain.execute_head(residue)
+                if self.device_draws:
+                    # the step's draw behind HEAD(t), before TAIL(t) reads it (the server's device loop order)
+                    self.chain.sampling.sampler.write_uniform(self.sampling_request.next_uniform())
                 session.ple_context = self.chain.refresh_ple_row(token_id, session.ple_context)
                 self.chain.execute_tail(residue)
                 session.committed.append(token_id)
@@ -492,6 +615,48 @@ class Qwen38VLLMSequence:
         self.row_token = token_id
         return token_id
 
+    def sample(self, residue: int) -> int:
+        """The token of a device-routed sampled row after TAIL(residue). Device sampler: the token row's draw (the
+        request's first one checked against the host reference on the read candidate row, as the server checks it).
+        Host loop: the server's candidate-row sampler with the request's generator (the full-vocabulary fallback over
+        TAIL(residue)'s logits when the row cannot prove the draw); the next step writes the token into the row."""
+
+        request = self.sampling_request
+        if request is None:
+            raise Qwen38ChatChainError("a sampled row without a sampling request")
+        if self.device_draws:
+            token_id = self.read_token()
+            if self.check_first_draw:
+                self.check_first_draw = False
+                try:
+                    with self.chain.loop_guard():
+                        expected = sampling_step.device_sampler_reference_of(self.session, request, -1)
+                except BaseException:
+                    self.failed = True
+                    raise
+                if token_id != expected.token_id:
+                    self.failed = True
+                    raise Qwen38ChatChainError(
+                        f"device sampler first token {token_id} vs host reference {expected.token_id} on the read "
+                        f"row (u={request.uniforms[-1]}, policy={self.chain.sampling.device_policy_of(request)})"
+                    )
+            return token_id
+        try:
+            with self.chain.loop_guard():
+                row = self.chain.sampling.read_candidate_row()  # blocking: completes TAIL(residue)
+                sample = sampling_step.choose_token(
+                    self.session, row, request, tail_residue=residue, prompt_tokens=request.prompt_tokens
+                )
+        except BaseException:
+            self.failed = True
+            raise
+        request.samples.append(sample)
+        if not 0 <= sample.token_id < TOKENIZER_SIZE:
+            self.failed = True
+            raise Qwen38ChatChainError(f"the sampled token {sample.token_id} is an LM-head padding row")
+        self.row_token = None  # the row holds the device's greedy id; the next step writes the sampled token
+        return sample.token_id
+
     def read_logits(self, residue: int) -> torch.Tensor:
         """TAIL(residue)'s full-vocabulary logits (the eager gather, blocking) as fp32 ``[1, 1, VOCAB_SIZE]`` with the
         LM head's padding rows at ``-inf``."""
@@ -512,6 +677,9 @@ class Qwen38VLLMSequence:
         """The request ended: the device state stays (the next prompt may continue it); nothing runs."""
 
         self.active = False
+        self.sampling_request = None
+        self.device_draws = False
+        self.check_first_draw = False
 
     def reset(self) -> None:
         """Position 0 on the device (``reset_and_seed``), the host mirror and the snapshot record cleared."""
@@ -587,9 +755,12 @@ class Qwen38ForCausalLM:
         "supports_chunked_prefill": False,  # the whole prompt in one call: the streamed prefill sees every row
         "supports_prefix_caching": False,  # continuations are met from the resident state instead
         "supports_async_decode": False,  # blocking decode: the segmented traces service CPU MoE cuts mid-step
-        "supports_sample_on_device": True,  # greedy rows: the token row's id
-        "max_device_top_k": 0,  # every row with a nonzero temperature samples on the host
-        "supports_device_penalties": False,  # penalized rows sample on the host
+        "supports_sample_on_device": True,  # greedy and sampled rows: the token row's id
+        # sampled rows with top_k in [1, 32] on the device sampler (top_k 0 / unset or above 32: vLLM's host sampler)
+        "max_device_top_k": MAX_TOP_K,
+        # every penalty samples on the host: the flag covers all three, and the device sampler serves only the
+        # presence penalty (frequency and repetition need the counts and the prompt)
+        "supports_device_penalties": False,
     }
     decode_input_update_contract = 1
 
@@ -612,6 +783,9 @@ class Qwen38ForCausalLM:
         self.mrope = mrope
         self.mesh_record = dict(mesh_record or {})
         self.model_capabilities = dict(type(self).model_capabilities)
+        if getattr(getattr(sequence.chain, "sampling", None), "sampler", None) is None:
+            # no device sampler on this chain (QWEN38_VLLM_DEVICE_SAMPLER=0): sampled rows stay on the host
+            self.model_capabilities["max_device_top_k"] = 0
         self.warmed = False
         self.trace_mode_logged = False
         self.closed = False
@@ -695,7 +869,8 @@ class Qwen38ForCausalLM:
             profile = hardware_profiles.resolve_hardware_profile(settings.hardware_profile)
         except hardware_profiles.HardwareProfileError as error:
             raise Qwen38VLLMError(f"{HARDWARE_PROFILE_VARIABLE}: {error}") from error
-        queues = settings.command_queues or mesh_command_queues(mesh_device)
+        queues = mesh_command_queues(mesh_device)
+        require_two_command_queues(queues)  # before any file or device work: the launch fix in the message
         config = settings.chain_config(command_queues=queues, mtp=cls.mtp_depth())
         plan = chain_plan(config)
         for note in plan.notes:
@@ -765,12 +940,16 @@ class Qwen38ForCausalLM:
         start = 0 if start_pos is None else _first(start_pos, "start_pos")
         if not 0 <= start < end <= tokens.shape[1]:
             raise Qwen38VLLMError(f"prefill span [{start}, {end}) outside tokens {tuple(tokens.shape)}")
-        greedy = sampling_params is not None and device_greedy_row(sampling_params)
+        request = None
+        if sampling_params is not None:
+            request = sampling_request(Qwen38VLLMSamplingRow.from_params(sampling_params))
         self._note_trace_mode(enable_trace)
         self.timing = Qwen38StepTiming()
         started = self.timing.start()
         # The history from position 0 (vLLM sends it whole): the resident state meets it however much it holds.
-        residue = self.sequence.prefill(tokens[0, :end].tolist())
+        residue = self.sequence.prefill(tokens[0, :end].tolist(), request)
+        route = self._route(sampling_params)
+        self._log_route(route)
         record = self.sequence.last_prefill
         logger.info(
             "qwen38 prefill: %d tokens, %s %d reused, %d chunked rows, %d forced steps, %.3f s",
@@ -781,7 +960,7 @@ class Qwen38ForCausalLM:
             record.forced_steps,
             record.seconds,
         )
-        output = self._output(residue, greedy)
+        output = self._output(residue, route)
         self.timing.prefill_done(started)
         if self.mrope:
             return output, torch.zeros(1, dtype=torch.long)
@@ -830,17 +1009,68 @@ class Qwen38ForCausalLM:
         position = _first(start_pos, "start_pos")
         if position < 0:
             raise Qwen38VLLMError("the one decode row is inactive (start_pos -1)")
-        greedy = sampling_params is not None and device_greedy_row(sampling_params)
+        if sampling_params is not None and self.sequence.sampling_request is None:
+            request = sampling_request(Qwen38VLLMSamplingRow.from_params(sampling_params))
+            if request is not None:
+                # host-routed at prefill, device-routed now (a host-only control such as min_tokens went inactive)
+                self.sequence.begin_request(request)
+                self._log_route(self._route(sampling_params), switched=True)
         self._note_trace_mode(enable_trace)
         started = self.timing.start()
         residue = self.sequence.step(int(tokens[0, 0]), position)
-        output = self._output(residue, greedy)
+        output = self._output(residue, self._route(sampling_params))
         self.timing.step_done(started)
         return output
 
-    def _output(self, residue: int, greedy: bool) -> torch.Tensor:
-        if greedy:
+    def _route(self, sampling_params: Any) -> str:
+        """How this step's row is sampled: ``vllm-host`` (logits to vLLM's sampler), ``greedy`` (device argmax),
+        ``device`` (the device sampler) or ``host-loop`` (the server's host loop on a device-routed row)."""
+
+        if sampling_params is None:
+            return "vllm-host"
+        if self.sequence.sampling_request is None:
+            return "greedy"
+        return "device" if self.sequence.device_draws else "host-loop"
+
+    def _log_route(self, route: str, *, switched: bool = False) -> None:
+        """Once per request (and when the plugin moves it to the device mid-request): where its rows are sampled."""
+
+        request = self.sequence.sampling_request
+        when = "from this step on" if switched else "request"
+        if route == "vllm-host":
+            logger.info(
+                "qwen38 sampling (%s): vLLM's host sampler on the gathered logits (the plugin kept the row on the host: "
+                "a nonzero temperature with top_k unset or above %d, a penalty, min_p, logprobs, logit_bias, "
+                "allowed or bad words, min_tokens, structured output or seeded_sampling_policy host)",
+                when,
+                self.model_capabilities.get("max_device_top_k") or 0,
+            )
+        elif route == "greedy":
+            logger.info("qwen38 sampling (%s): greedy, the device argmax", when)
+        else:
+            parameters = sampling_step.parameters_as_dict(request.parameters)
+            if route == "device":
+                logger.info("qwen38 sampling (%s): the device sampler, %s", when, parameters)
+            else:
+                logger.warning(
+                    "qwen38 sampling (%s): the server's host loop (the device sampler refuses: %s), %s",
+                    when,
+                    self._host_loop_reason(request),
+                    parameters,
+                )
+
+    def _host_loop_reason(self, request: Any) -> str:
+        sampling = getattr(self.sequence.chain, "sampling", None)
+        if getattr(sampling, "sampler", None) is None:
+            return "no device sampler on this chain"
+        presence = bool(getattr(sampling, "presence_on_device", False))
+        return Qwen38DeviceSamplerPolicy.refusal(request.parameters, presence_on_device=presence) or "unknown"
+
+    def _output(self, residue: int, route: str) -> torch.Tensor:
+        if route == "greedy":
             return torch.tensor([[self.sequence.read_token()]], dtype=torch.int32)
+        if route in ("device", "host-loop"):
+            return torch.tensor([[self.sequence.sample(residue)]], dtype=torch.int32)
         return self.sequence.read_logits(residue)
 
     def _note_trace_mode(self, enable_trace: bool) -> None:

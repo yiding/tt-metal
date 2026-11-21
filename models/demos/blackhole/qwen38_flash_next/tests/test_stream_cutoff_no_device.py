@@ -215,7 +215,6 @@ def _plan(**overrides):
         _chain_config(**overrides),
         streamed_wanted=lambda: True,
         slab_rows_from_env=lambda: (2048, 512),
-        chunk_pipeline_on=lambda: True,
     )
 
 

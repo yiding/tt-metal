@@ -708,20 +708,41 @@ def _fast_reduce_nc(pad_rows=False):
 
 
 def _indexer_score_dsa(
-    q, k, gate, *, chunk_start_idx, compute_kernel_config, seq_shard_axes, cache_batch_idx=None, kv_len=None
+    q,
+    k,
+    gate,
+    *,
+    chunk_start_idx,
+    compute_kernel_config,
+    seq_shard_axes,
+    cache_batch_idx=None,
+    kv_len=None,
+    kv_len_tensor=None,
 ):
     """Per head ReLU(q . k) times the head's gate column (``weights[b, 0, s, h]``), summed over the local heads, causal
-    past ``chunk_start_idx + s``."""
+    past ``chunk_start_idx + s``. With ``kv_len_tensor`` (the shard's one-element K row count, as the device reads it)
+    the columns at or past ``ceil32(value)`` (clamped to ``[32, T]``) are NaN: the device leaves them unwritten, so a
+    consumer that reads them fails here."""
 
+    assert kv_len is None or kv_len_tensor is None, "kv_len and kv_len_tensor are exclusive"
+    bounds = (
+        [None] * len(q.torch_shards())
+        if kv_len_tensor is None
+        else [int(b.reshape(-1)[0]) for b in kv_len_tensor.torch_shards()]
+    )
     results = []
-    for qs, ks, gs in zip(q.torch_shards(), k.torch_shards(), gate.torch_shards()):
+    for qs, ks, gs, bound in zip(q.torch_shards(), k.torch_shards(), gate.torch_shards(), bounds):
         keys = ks[0 if cache_batch_idx is None else cache_batch_idx, 0].double()  # [T, D]
         scores = torch.zeros(qs.shape[2], keys.shape[0], dtype=torch.float64)
         assert gs.shape[-1] == qs.shape[1], (tuple(gs.shape), tuple(qs.shape))
         for head in range(qs.shape[1]):
             scores += torch.relu(qs[0, head].double() @ keys.T) * gs[0, 0, :, head : head + 1].double()
         visible = torch.arange(keys.shape[0])[None, :] <= chunk_start_idx + torch.arange(qs.shape[2])[:, None]
-        results.append(torch.where(visible, scores, torch.zeros_like(scores)).to(qs.dtype).reshape(1, 1, *scores.shape))
+        scores = torch.where(visible, scores, torch.zeros_like(scores))
+        if bound is not None:
+            written = min(max(-(-bound // 32) * 32, 32), keys.shape[0])
+            scores[:, written:] = torch.nan
+        results.append(scores.to(qs.dtype).reshape(1, 1, *scores.shape))
     return FakeTensor(results, q.dtype, ROW_MAJOR)
 
 

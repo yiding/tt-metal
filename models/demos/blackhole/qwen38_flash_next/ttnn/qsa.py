@@ -124,6 +124,13 @@ BLOCK_TOPK = TOKEN_BUDGET // COMPRESS_RATIO
 # ``min(complete_blocks, BLOCK_TOPK)`` slots of each row, so the kept slots and their order are unchanged (bitwise,
 # ties included: tests/test_topk_bound_device.py). ``QWEN38_TOPK_BOUND=0`` searches the whole row (the A/B off switch).
 TOPK_BOUND = os.environ.get("QWEN38_TOPK_BOUND", "1") != "0"
+# Position-bounded indexer (M4 W5; [[2026-11-21 - q38fn indexer len]]): every indexer_score_dsa call whose block top-k is
+# bounded (TOPK_BOUND) passes the same device scalar as ``kv_len_tensor``, so the indexer scores (and writes) only the
+# first ceil32(bound) columns, with those bands dealt over the whole core grid, instead of the whole allocated row. The
+# columns past the bound are left unwritten (stale): sound because the only reader of the score row past the merge is
+# the bounded top-k, which stops at the bound; the scores below it are bitwise the full call's. Needs TOPK_BOUND (an
+# unbounded top-k would read the stale columns). ``QWEN38_INDEXER_BOUND=0`` scores the whole row (the A/B off switch).
+INDEXER_BOUND = os.environ.get("QWEN38_INDEXER_BOUND", "1") != "0"
 
 # The served fused decode path (TP4 only: FUSED_TP_ADMITTED) runs one token's five K = 2560 projections as one
 # DRAM-sharded linear against a merged weight: device d's columns are [index_q_d | index_k | qg_d | k_pair_d |
@@ -1216,6 +1223,13 @@ def topk_search_bound_row(position_row, *, blocks: int, rows: int = 1):
     bound = topk_search_bound(largest, blocks=blocks, rows=rows)
     _deallocate(largest)
     return bound
+
+
+def _indexer_bound(bound) -> dict[str, Any]:
+    """indexer_score_dsa's keywords for the block top-k's device search bound (``kv_len_tensor``, a K row count): empty
+    (the whole allocated row is scored) when INDEXER_BOUND or TOPK_BOUND is off, or there is no bound."""
+
+    return {"kv_len_tensor": bound} if INDEXER_BOUND and TOPK_BOUND and bound is not None else {}
 
 
 def _topk_bound(bound) -> dict[str, Any]:
@@ -5186,6 +5200,7 @@ class Qwen38TTNNQSA:
             chunk_start_idx=self.indexer_chunk_start,
             compute_kernel_config=self.indexer_compute_config,
             seq_shard_axes=[STAGING_AXIS],
+            **_indexer_bound(position.topk_valid_length),
         )
         score_row = ttnn.slice(
             local_scores,
@@ -5379,6 +5394,7 @@ class Qwen38TTNNQSA:
             chunk_start_idx=self.indexer_chunk_start,
             compute_kernel_config=self.indexer_compute_config,
             seq_shard_axes=[STAGING_AXIS],
+            **_indexer_bound(position.topk_valid_length),
         )
         # query_tile shares index_query's buffer; the caller releases index_query.
         score_row = ttnn.slice(
@@ -5974,6 +5990,7 @@ class Qwen38TTNNQSA:
                 chunk_start_idx=self.indexer_chunk_start,
                 compute_kernel_config=self.indexer_compute_config,
                 seq_shard_axes=[STAGING_AXIS],
+                **_indexer_bound(chunk.topk_valid_length),
             )
             if rows != CHUNK_ROWS:
                 _deallocate(query_tile)
@@ -7328,6 +7345,7 @@ class Qwen38TTNNQSA:
                     cache_batch_idx=lane,
                     compute_kernel_config=self.indexer_compute_config,
                     seq_shard_axes=[STAGING_AXIS],
+                    **_indexer_bound(lanes.topk_valid_length),
                 )
                 lane_rows.append(
                     ttnn.slice(
@@ -7946,6 +7964,7 @@ class Qwen38TTNNQSA:
                     cache_batch_idx=lane,
                     compute_kernel_config=self.indexer_compute_config,
                     seq_shard_axes=[STAGING_AXIS],
+                    **_indexer_bound(lanes.topk_valid_length),
                 )
                 lane_rows.append(
                     ttnn.slice(

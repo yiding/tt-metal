@@ -325,9 +325,10 @@ def run_prompt(session, spec, args, reference, tokenizer) -> dict[str, Any]:
             "seconds": round(time.monotonic() - started, 2), "prefill_s": round(prefill_s, 2),
             "decode_s": round(decode_s, 2), "load": os.getloadavg()}  # fmt: skip
     sink.save(Path(args.out) / f"{spec['label']}.pt", meta)
-    if spec.get("needle_code"):
-        meta["needle_found"] = spec["needle_code"] in tokenizer.decode(generated)
-    meta["text_head"] = tokenizer.decode(generated[:48])
+    if reference is None:  # a compared run's "generated" is the reference's text
+        if spec.get("needle_code"):
+            meta["needle_found"] = spec["needle_code"] in tokenizer.decode(generated)
+        meta["text_head"] = tokenizer.decode(generated[:48])
     return meta
 
 

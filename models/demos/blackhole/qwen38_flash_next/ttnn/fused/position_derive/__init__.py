@@ -25,7 +25,11 @@ LANES_KERNEL = fp.kernel_source(NAME, "derive_lanes.cpp")
 LANE_COLUMNS = 8  # lane u's core: column u % 8, core row u // 8
 CB_STAGE = 0
 STAGE_PAGE_BYTES = 2048
-STAGE_PAGES = 24  # >= the kernel's STAGE_BYTES (bf16 row 16 KB + uint32 row 8.3 KB + 2 tiles + rows + scalars)
+# The bf16 mask row (blocks * 2 bytes, 128 KB at a 262144-token allocation) streams through at most two buffers of this
+# many bytes (one buffer when the row fits in it: the 32k build's 16 KB row and below), so the staging CB stays under
+# 48 KB at every allocation. The CB is sized from the kernels' layout (``stage_bytes`` / ``lanes_stage_bytes``, mirrors
+# of derive.cpp / derive_lanes.cpp), and the kernels static_assert it against the CB size they are given.
+MASK_CHUNK_BYTES = 16384
 ONE_BF16 = 0x3F80
 RUNTIME_ARGS = (
     "position",
@@ -79,8 +83,60 @@ LANES_RUNTIME_ARGS = (
 )
 LANES_QSA_OUTPUTS = LANES_RUNTIME_ARGS[7:12] + ("topk_valid_length",)  # the fused QSA lane body's position inputs
 LANES_OUTPUT_ARGS = LANES_RUNTIME_ARGS[7:18] + ("topk_valid_length",)
-LANES_STAGE_PAGES = 26  # >= derive_lanes.cpp's STAGE_BYTES (bf16 row 16 KB + uint32 row 8.3 KB + a tile + rows)
 _TEMPLATES: dict[tuple[int, int], tuple] = {}
+
+
+def mask_staging_bytes(blocks: int) -> int:
+    """The mask row's staging: one chunk-sized buffer, or two when the row takes more than one chunk."""
+
+    row = 2 * blocks
+    if blocks <= 0 or row % 64:
+        raise ValueError(f"position_derive needs a positive whole-64-byte mask row, got {blocks} blocks")
+    chunk = min(row, MASK_CHUNK_BYTES)
+    return (2 if row > chunk else 1) * chunk
+
+
+def _u32_row_staging() -> int:
+    return (_qsa().SPARSE_INDEX_CAPACITY * 4 + 63) & ~63
+
+
+def stage_bytes(blocks: int) -> int:
+    """derive.cpp's staging layout size: mask buffers, the uint32 row, two tiles, four RoPE rows, two index rows,
+    the scalars' and the shift's 64-byte slots."""
+
+    return mask_staging_bytes(blocks) + _u32_row_staging() + 2 * 2048 + 4 * ROPE_DIM * 2 + 2 * 128 + 64 + 64
+
+
+def lanes_stage_bytes(blocks: int) -> int:
+    """derive_lanes.cpp's staging layout size: mask buffers, the uint32 row, a tile, four RoPE rows, six 32-lane
+    rows and the search bound's 64-byte slot."""
+
+    return mask_staging_bytes(blocks) + _u32_row_staging() + 2048 + 4 * ROPE_DIM * 2 + 6 * 128 + 64
+
+
+def stage_pages(needed: int) -> int:
+    return -(-needed // STAGE_PAGE_BYTES)
+
+
+def check_stage(label: str, needed: int, pages: int) -> int:
+    """Refuse a staging CB of ``pages`` pages that cannot hold the ``needed`` bytes the kernel writes; its size."""
+
+    capacity = pages * STAGE_PAGE_BYTES
+    if needed > capacity:
+        raise ValueError(
+            f"position_derive {label}: staging CB of {pages} x {STAGE_PAGE_BYTES} B = {capacity} B cannot hold the "
+            f"{needed} B the kernel stages"
+        )
+    return capacity
+
+
+def _stage(label: str, needed: int, grid) -> tuple[list, dict]:
+    """The staging CB sized from the kernel's layout, and the named args that let the kernel check it."""
+
+    pages = stage_pages(needed)
+    capacity = check_stage(label, needed, pages)
+    cbs = [fp.cb_descriptor(CB_STAGE, ttnn.bfloat16, STAGE_PAGE_BYTES, pages, grid)]
+    return cbs, {"mask_chunk_limit": MASK_CHUNK_BYTES, "stage_capacity": capacity}
 
 
 def _qsa():
@@ -195,9 +251,10 @@ def position_derive(
         "rope_dim": ROPE_DIM,
         "cb_stage": CB_STAGE,
     }
+    cbs, stage_named = _stage("derive", stage_bytes(blocks), grid)
+    named.update(stage_named)
     compile_args = [a for t in tensors for a in fp.accessor_args(t)]
     reader = fp.reader_kernel(KERNEL, grid, compile_args, [(core, [t.buffer_address() for t in tensors])], named=named)
-    cbs = [fp.cb_descriptor(CB_STAGE, ttnn.bfloat16, STAGE_PAGE_BYTES, STAGE_PAGES, grid)]
     meta = fp.program_meta(
         NAME,
         "derive",
@@ -285,6 +342,8 @@ def position_derive_lanes(
         "rope_dim": ROPE_DIM,
         "cb_stage": CB_STAGE,
     }
+    cbs, stage_named = _stage("derive_lanes", lanes_stage_bytes(blocks), grid_set)
+    named.update(stage_named)
     compile_args = [a for t in tensors for a in fp.accessor_args(t)]
     reader = fp.reader_kernel(
         LANES_KERNEL,
@@ -297,7 +356,6 @@ def position_derive_lanes(
         ],
         named=named,
     )
-    cbs = [fp.cb_descriptor(CB_STAGE, ttnn.bfloat16, STAGE_PAGE_BYTES, LANES_STAGE_PAGES, grid_set)]
     meta = fp.program_meta(
         NAME,
         "derive_lanes",

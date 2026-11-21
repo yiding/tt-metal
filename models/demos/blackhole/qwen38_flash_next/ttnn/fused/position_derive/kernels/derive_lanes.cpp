@@ -17,6 +17,10 @@
 // the host's check) (buffer addresses), 19 lane, 20 lane count (lanes with a kv_row_hit tile), 21 topk_valid_length
 // (uint32 [1,1,1,1], written by lane 0's core: min(max((max_u P_u + 1) >> 2, block_topk), blocks) over all 32 lanes,
 // the block top-k's search bound) (buffer address; its TensorAccessorArgs follow the shift row's).
+// Two more named compile-time args, mask_chunk_limit and stage_capacity: the bf16 mask row (blocks * 2 bytes: 128 KB at
+// a 262144-token allocation) is streamed through at most two mask_chunk_limit-byte buffers, as in derive.cpp; the host
+// sizes CB cb_stage from the same layout (position_derive.lanes_stage_bytes) and passes its size as stage_capacity,
+// which bounds stage_bytes below.
 
 #include <cstdint>
 
@@ -38,6 +42,8 @@ constexpr uint32_t all_ones = get_named_compile_time_arg_val("all_ones");
 constexpr uint16_t one_bf16 = get_named_compile_time_arg_val("one_bf16");
 constexpr uint32_t rope_dim = get_named_compile_time_arg_val("rope_dim");
 constexpr uint32_t cb_stage = get_named_compile_time_arg_val("cb_stage");
+constexpr uint32_t mask_chunk_limit = get_named_compile_time_arg_val("mask_chunk_limit");
+constexpr uint32_t stage_capacity = get_named_compile_time_arg_val("stage_capacity");
 
 constexpr uint32_t dram_read_grain = 64;
 constexpr uint32_t bf16_tile_bytes = 2048;
@@ -47,15 +53,28 @@ constexpr uint32_t lanes = 32;
 constexpr uint32_t bf16_row_bytes = blocks * 2;
 constexpr uint32_t u32_row_bytes = slots * 4;
 constexpr uint32_t rope_row_bytes = rope_dim * 2;
+// the mask row in chunks of at most mask_chunk_limit bytes, through one buffer (one chunk) or two alternating ones
+constexpr uint32_t mask_chunk_bytes = bf16_row_bytes < mask_chunk_limit ? bf16_row_bytes : mask_chunk_limit;
+constexpr uint32_t mask_chunks = (bf16_row_bytes + mask_chunk_bytes - 1) / mask_chunk_bytes;
+constexpr uint32_t mask_buffers = mask_chunks > 1 ? 2 : 1;
+static_assert(bf16_row_bytes % dram_read_grain == 0 && mask_chunk_bytes % dram_read_grain == 0, "64-byte mask chunks");
 // staging layout (bytes from the reserved block)
 constexpr uint32_t stage_bf16 = 0;
-constexpr uint32_t stage_u32 = stage_bf16 + bf16_row_bytes;
+constexpr uint32_t stage_u32 = stage_bf16 + mask_buffers * mask_chunk_bytes;
 constexpr uint32_t stage_tile = stage_u32 + ((u32_row_bytes + 63) & ~63u);
 constexpr uint32_t stage_rope = stage_tile + bf16_tile_bytes;
 constexpr uint32_t stage_rows =
-    stage_rope + 4 * rope_row_bytes;  // the position, offsets and shift rows, three output rows
+    stage_rope + 4 * rope_row_bytes;                   // the position, offsets and shift rows, three output rows
 constexpr uint32_t stage_topk = stage_rows + 6 * 128;  // the search bound (one 64-byte slot)
 constexpr uint32_t stage_bytes = stage_topk + 64;
+static_assert(stage_bytes <= stage_capacity, "CB cb_stage cannot hold the staging layout");
+
+// the bytes of mask chunk `chunk` and its staging buffer
+FORCE_INLINE uint32_t mask_chunk_size(uint32_t chunk) {
+    const uint32_t start = chunk * mask_chunk_bytes;
+    return bf16_row_bytes - start < mask_chunk_bytes ? bf16_row_bytes - start : mask_chunk_bytes;
+}
+FORCE_INLINE uint32_t mask_buffer(uint32_t chunk) { return stage_bf16 + (chunk & 1) * mask_chunk_bytes; }
 
 template <typename Accessor>
 FORCE_INLINE void read_bytes(
@@ -148,8 +167,11 @@ void kernel_main() {
         read_bytes(position_in, stage, 128, 0, 0, stage_position_row);
         read_bytes(offsets_in, stage, 128, 0, 0, stage_offsets_row);
         read_bytes(shift_in, stage, 128, 0, 0, stage_shift_row);
-        read_bytes(bf16_templates, stage, bf16_row_bytes, 0, bf16_row_bytes, stage_bf16);  // the MASK half
-        read_bytes(tile_templates, stage, bf16_tile_bytes, 0, 0, stage_tile);              // zero tile
+        for (uint32_t chunk = 0; chunk < mask_buffers; ++chunk) {  // the MASK half of the first mask chunk(s)
+            const uint32_t start = chunk * mask_chunk_bytes;
+            read_bytes(bf16_templates, stage, mask_chunk_size(chunk), 0, bf16_row_bytes + start, mask_buffer(chunk));
+        }
+        read_bytes(tile_templates, stage, bf16_tile_bytes, 0, 0, stage_tile);  // zero tile
         noc.async_read_barrier();
     }
 
@@ -191,17 +213,27 @@ void kernel_main() {
             write_bytes(stage, topk_bound_out, 4, stage_topk, 0, 0);
         }
 
-        // indexer_neg_mask row: MASK everywhere, +0.0 for blocks below complete_blocks (matches 0 * MASK = +0.0)
-        {
-            const uint32_t zero_bytes = complete_blocks * 2;
-            const uint32_t bulk = zero_bytes & ~(dram_read_grain - 1);
-            read_bytes(bf16_templates, stage, bulk, 0, 0, stage_bf16);
-            noc.async_read_barrier();
-            for (uint32_t k = bulk / 2; k < complete_blocks; ++k) {
-                halves[stage_bf16 / 2 + k] = 0;
+        // indexer_neg_mask row: MASK everywhere, +0.0 for blocks below complete_blocks (matches 0 * MASK = +0.0),
+        // chunk by chunk as in derive.cpp
+        const uint32_t zero_bytes = complete_blocks * 2;
+        for (uint32_t chunk = 0; chunk < mask_chunks; ++chunk) {
+            const uint32_t start = chunk * mask_chunk_bytes, bytes = mask_chunk_size(chunk),
+                           buffer = mask_buffer(chunk);
+            if (chunk >= mask_buffers) {  // this buffer's previous chunk is out before it is staged again
+                noc.async_write_barrier();
+                read_bytes(bf16_templates, stage, bytes, 0, bf16_row_bytes + start, buffer);
+                noc.async_read_barrier();
             }
+            const uint32_t zero_end =
+                zero_bytes <= start ? 0 : (zero_bytes - start < bytes ? zero_bytes - start : bytes);
+            const uint32_t bulk = zero_end & ~(dram_read_grain - 1);
+            read_bytes(bf16_templates, stage, bulk, 0, start, buffer);
+            noc.async_read_barrier();
+            for (uint32_t k = bulk / 2; k < zero_end / 2; ++k) {
+                halves[buffer / 2 + k] = 0;
+            }
+            write_bytes(stage, indexer_neg_mask_out, bytes, buffer, lane, start);
         }
-        write_bytes(stage, indexer_neg_mask_out, bf16_row_bytes, stage_bf16, lane, 0);
         // kv_row_hit tile of this lane (lanes with a tile): the zero tile with lane (kv_row, 0) = 1.0
         if (lane < lane_count) {
             const uint32_t kv_lane = (kv_row >> 4) * 512 + (kv_row & 15) * 16;

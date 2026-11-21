@@ -1048,3 +1048,50 @@ def test_no_device_initialize_needs_trace_allocation_tracking(monkeypatch) -> No
     monkeypatch.setattr(trace_allocation_tracker, "TRACE_ALLOC_TRACKING", False)
     with pytest.raises(vllm_adapter.Qwen38VLLMError, match="TT_METAL_TRACE_ALLOC_TRACKING"):
         vllm_adapter.Qwen38ForCausalLM.initialize_vllm_model(SimpleNamespace(), "mesh", 1, max_seq_len=8192)
+
+
+# -- the run wrapper -------------------------------------------------------------------------------------------------
+
+WRAPPER = MODEL_DIR / "tools" / "qwen38_vllm_serve.sh"
+
+
+def test_no_device_the_run_wrapper_passes_two_queues_and_the_launch_arguments() -> None:
+    text = WRAPPER.read_text()
+    for needle in (
+        '"num_command_queues": 2',
+        '"l1_small_size": 24576',
+        '"trace_region_size": 0',
+        '"sample_on_device_mode": "all"',
+        "--max-model-len",
+        "MAX_MODEL_LEN=32704",
+        "--max-num-seqs 1",
+        "--reasoning-parser qwen3",
+        "VLLM_WORKER_MULTIPROC_METHOD=spawn",
+        "QWEN38_TTNN_CHECKOUT",
+    ):
+        assert needle in text, needle
+
+
+@pytest.mark.skipif(not Path("/data/venvs/vllm-q38fn/activate-q38fn.sh").is_file(), reason="needs the vLLM venv")
+@pytest.mark.parametrize("tp", [1, 2])
+def test_no_device_the_run_wrapper_environment_per_tp(tp) -> None:
+    import os
+    import subprocess
+
+    environ = {
+        key: value for key, value in os.environ.items() if not key.startswith(("TT_", "QWEN38_TP", "VIRTUAL_ENV"))
+    }
+    environ["TT_MESH_GRAPH_DESC_PATH"] = "/inherited/from/tt-hw"
+    out = subprocess.run(
+        ["bash", str(WRAPPER), "--tp", str(tp), "env"], env=environ, capture_output=True, text=True, check=True
+    ).stdout
+    lines = dict(line.split("=", 1) for line in out.splitlines() if "=" in line and not line.startswith("serve:"))
+    assert lines["QWEN38_TP"] == str(tp) and lines["VLLM_WORKER_MULTIPROC_METHOD"] == "spawn"
+    assert lines["TT_VISIBLE_DEVICES"] == ("0,1" if tp == 2 else "0")
+    if tp == 2:
+        assert lines["TT_MESH_GRAPH_DESC_PATH"].endswith("p150_x2_400g_1x2_line_mesh_graph_descriptor.textproto")
+    else:
+        assert "TT_MESH_GRAPH_DESC_PATH" not in lines  # the 1x1 mesh takes no two-card descriptor
+    kwargs = json.loads(lines["QWEN38_VLLM_LLM_KWARGS"])
+    assert kwargs["additional_config"]["tt"]["num_command_queues"] == 2 and kwargs["max_model_len"] == 32704
+    assert subprocess.run(["bash", str(WRAPPER), "--tp", "4", "env"], env=environ, capture_output=True).returncode == 2

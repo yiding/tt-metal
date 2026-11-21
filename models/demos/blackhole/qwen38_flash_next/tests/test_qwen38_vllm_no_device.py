@@ -432,6 +432,46 @@ def test_no_device_release_request_keeps_the_device_state_and_ends_the_request()
         adapter.release_request(1)
 
 
+@pytest.mark.parametrize(
+    "environ, parent, refused",
+    [
+        ({}, object(), True),  # vLLM's default: a forked EngineCore
+        ({"VLLM_WORKER_MULTIPROC_METHOD": "fork"}, object(), True),
+        ({"VLLM_WORKER_MULTIPROC_METHOD": "spawn"}, object(), False),
+        ({}, None, False),  # no parent process: the engine runs in-process
+    ],
+)
+def test_no_device_a_forked_engine_core_is_refused(environ, parent, refused) -> None:
+    call = lambda: vllm_adapter.require_spawned_engine(environ, parent=parent)  # noqa: E731
+    if refused:
+        with pytest.raises(vllm_adapter.Qwen38VLLMError, match="VLLM_WORKER_MULTIPROC_METHOD=spawn"):
+            call()
+    else:
+        call()
+
+
+def test_no_device_step_timing_splits_inside_and_between_decode_calls(caplog) -> None:
+    clock = iter(float(value) for value in range(1000))
+    adapter, _ = make_adapter()
+    timing = vllm_adapter.Qwen38StepTiming(clock=lambda: next(clock))
+    timing.prefill_done(timing.start())  # prefill: start 0, done 1
+    for _ in range(3):  # each step: 1 s between calls, 1 s inside
+        timing.step_done(timing.start())
+    assert timing.summary() == {
+        "decode_steps": 3,
+        "prefill_s": 1.0,
+        "inside_ms_per_step": 1000.0,
+        "between_ms_per_step": 1000.0,
+    }
+    # the adapter starts a fresh record per prefill and logs it at release_request (under vLLM's logger tree)
+    generate(adapter, prompt(20), 4)
+    assert adapter.timing.steps == 3 and adapter.timing.prefill_s >= 0.0
+    with caplog.at_level("INFO", logger="vllm.qwen38_flash_next"):
+        adapter.release_request(0)
+    assert "qwen38 request timing" in caplog.text and "'decode_steps': 3" in caplog.text
+    assert adapter.timing.steps == 0 and adapter.timing.last_return is None
+
+
 def test_no_device_a_position_mismatch_fails_the_sequence_until_the_next_prefill() -> None:
     adapter, chain = make_adapter()
     ids = prompt(12)

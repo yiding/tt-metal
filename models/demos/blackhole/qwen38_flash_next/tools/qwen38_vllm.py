@@ -62,7 +62,9 @@ from models.demos.blackhole.qwen38_flash_next.tools.qwen38_chat_session import (
 from models.demos.blackhole.qwen38_flash_next.ttnn.builder import RESIDENT_QSA_CACHE_CAPACITIES, Qwen38ResidentContext
 from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import FABRIC_CONFIG, TP_SIZE
 
-logger = logging.getLogger(__name__)
+# Under vLLM's logger tree: vLLM configures only the "vllm" logger (INFO, its own handler, no propagation to the
+# root), so a module-named logger's INFO records (queue count, plan, prefill records) would be dropped.
+logger = logging.getLogger("vllm.qwen38_flash_next")
 
 ARCHITECTURE = "Qwen4ExpForConditionalGeneration"  # the checkpoint's; the plugin registers it as TT<arch>
 OPTIMIZATIONS = (None, "performance", "accuracy")  # the plugin's tt.optimizations values; no effect on this chain
@@ -194,6 +196,28 @@ class Qwen38VLLMSettings:
             command_queues=command_queues,
             verify_locks=False,
             verify_route=self.verify_route,
+        )
+
+
+MULTIPROC_METHOD_VARIABLE = "VLLM_WORKER_MULTIPROC_METHOD"  # vLLM's; "spawn" required when EngineCore is a child
+
+
+def require_spawned_engine(environ: Mapping[str, str] | None = None, *, parent: Any = None) -> None:
+    """Refuse a forked EngineCore. vLLM forks its EngineCore by default (``VLLM_WORKER_MULTIPROC_METHOD`` unset or
+    ``fork``); in a forked child the chain's CPU preparation hung at the BF4 group-cache admission (V4, TP2: 36
+    threads in futex waits, no progress for 10 min; the same launch with ``spawn`` built in 23 s), consistent with a
+    thread pool inherited across the fork. An in-process engine (``VLLM_ENABLE_V1_MULTIPROCESSING=0``) has no parent
+    process and passes."""
+
+    import multiprocessing
+
+    environ = os.environ if environ is None else environ
+    parent = multiprocessing.parent_process() if parent is None else parent
+    method = environ.get(MULTIPROC_METHOD_VARIABLE, "").strip() or "fork"
+    if parent is not None and method != "spawn":
+        raise Qwen38VLLMError(
+            f"vLLM started this EngineCore with {MULTIPROC_METHOD_VARIABLE}={method}: the chain build hangs in a forked "
+            f"process; export {MULTIPROC_METHOD_VARIABLE}=spawn before starting vLLM"
         )
 
 
@@ -488,6 +512,45 @@ class Qwen38VLLMSequence:
         self.failed = False
 
 
+@dataclass
+class Qwen38StepTiming:
+    """Per-request split of the decode wall time (logged at ``release_request``): the time inside
+    ``decode_forward`` (the chain's step and the readback) and the time between two consecutive decode calls (vLLM's
+    scheduler, the plugin's runner and sampler, the engine's output path). ``inside_s`` / ``between_s`` sum the decode
+    steps after the first; the prefill call is reported apart."""
+
+    clock: Any = field(default=time.perf_counter)
+    prefill_s: float = 0.0
+    steps: int = 0
+    inside_s: float = 0.0
+    between_s: float = 0.0
+    last_return: float | None = None
+
+    def start(self) -> float:
+        now = self.clock()
+        if self.last_return is not None:
+            self.between_s += now - self.last_return
+        return now
+
+    def prefill_done(self, started: float) -> None:
+        self.last_return = self.clock()
+        self.prefill_s = self.last_return - started
+
+    def step_done(self, started: float) -> None:
+        self.last_return = self.clock()
+        self.steps += 1
+        self.inside_s += self.last_return - started
+
+    def summary(self) -> dict[str, Any]:
+        steps = max(self.steps, 1)
+        return {
+            "decode_steps": self.steps,
+            "prefill_s": round(self.prefill_s, 4),
+            "inside_ms_per_step": round(1e3 * self.inside_s / steps, 3),
+            "between_ms_per_step": round(1e3 * self.between_s / steps, 3),
+        }
+
+
 # -- the adapter -----------------------------------------------------------------------------------------------------
 
 
@@ -538,6 +601,7 @@ class Qwen38ForCausalLM:
         self.warmed = False
         self.trace_mode_logged = False
         self.closed = False
+        self.timing = Qwen38StepTiming()
 
     # -- vLLM's text-generation protocol: inspected by the registry, never called on the TT path ----------------------
 
@@ -599,6 +663,7 @@ class Qwen38ForCausalLM:
 
         if not TRACE_ALLOC_TRACKING:
             raise Qwen38VLLMError("the chain needs TT_METAL_TRACE_ALLOC_TRACKING=1 exported before ttnn is imported")
+        require_spawned_engine()
         if max_batch_size != 1 or tt_data_parallel != 1:
             raise Qwen38VLLMError(
                 f"Qwen3.8 serves one resident sequence: --max-num-seqs 1 and no data parallelism, got batch "
@@ -688,6 +753,8 @@ class Qwen38ForCausalLM:
             raise Qwen38VLLMError(f"prefill span [{start}, {end}) outside tokens {tuple(tokens.shape)}")
         greedy = sampling_params is not None and device_greedy_row(sampling_params)
         self._note_trace_mode(enable_trace)
+        self.timing = Qwen38StepTiming()
+        started = self.timing.start()
         # The history from position 0 (vLLM sends it whole): the resident state meets it however much it holds.
         residue = self.sequence.prefill(tokens[0, :end].tolist())
         record = self.sequence.last_prefill
@@ -701,6 +768,7 @@ class Qwen38ForCausalLM:
             record.seconds,
         )
         output = self._output(residue, greedy)
+        self.timing.prefill_done(started)
         if self.mrope:
             return output, torch.zeros(1, dtype=torch.long)
         return output
@@ -750,8 +818,11 @@ class Qwen38ForCausalLM:
             raise Qwen38VLLMError("the one decode row is inactive (start_pos -1)")
         greedy = sampling_params is not None and device_greedy_row(sampling_params)
         self._note_trace_mode(enable_trace)
+        started = self.timing.start()
         residue = self.sequence.step(int(tokens[0, 0]), position)
-        return self._output(residue, greedy)
+        output = self._output(residue, greedy)
+        self.timing.step_done(started)
+        return output
 
     def _output(self, residue: int, greedy: bool) -> torch.Tensor:
         if greedy:
@@ -811,6 +882,9 @@ class Qwen38ForCausalLM:
         if int(slot) != 0:
             raise Qwen38VLLMError(f"one resident sequence: slot must be 0, got {slot}")
         self.sequence.release()
+        if self.timing.last_return is not None:
+            logger.info("qwen38 request timing: %s", self.timing.summary())
+        self.timing = Qwen38StepTiming()
 
     def release_persistent_capture(self) -> None:
         """Worker shutdown while the mesh is open: the chain's release order, skipped after a failed device call."""

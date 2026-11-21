@@ -58,7 +58,14 @@ def _log(event: str, **values: Any) -> None:
     print(json.dumps({"t": round(time.time(), 3), "event": event, **values}, default=str), flush=True)
 
 
+LONG_PROMPTS: Path | None = None  # --long-prompts: a tools/m4/make_long_prompts.py file; its labels are prompt names
+
+
 def acceptance_record(name: str) -> dict[str, Any]:
+    if LONG_PROMPTS is not None:
+        for record in json.loads(LONG_PROMPTS.read_text()):
+            if record["label"] == name:
+                return record
     for line in ACCEPTANCE.read_text().splitlines():
         record = json.loads(line)
         if record["prompt"] == name:
@@ -240,10 +247,10 @@ class DeviceProfileCollector:
         original_run = replayer.run
         original_enqueue = replayer._enqueue
 
-        def run(trace, start=0):
+        def run(trace, start=0, **kwargs):
             for index, trace_id in enumerate(trace.trace_ids):
                 collector.trace_labels[int(trace_id)] = (trace.label, index)
-            return original_run(trace, start)
+            return original_run(trace, start, **kwargs)
 
         def enqueue(trace_id):
             if collector.dirty:
@@ -568,8 +575,17 @@ def run_device(args: argparse.Namespace) -> None:
                 prompt = [int(token) for token in acceptance_record(name)["prompt_token_ids"]]
                 if collector is not None:
                     collector.set_phase(f"decode-prefill-{name}")
+                    if args.unprofiled_prefill:
+                        collector.active = False
                 session.reset()
                 first = session.complete(prompt, 1, stop_ids=(), prefill_mode="chunked")
+                if collector is not None and args.unprofiled_prefill:
+                    # drop the prefill's records (a long prompt overflows the profiler buffers anyway)
+                    ttnn.synchronize_device(mesh)
+                    ttnn.ReadDeviceProfiler(mesh)
+                    collector.dirty = False
+                    collector.last_id = None
+                    collector.active = True
                 reset_counters()
                 if collector is not None:
                     collector.set_phase(f"decode-{name}")
@@ -593,6 +609,8 @@ def run_device(args: argparse.Namespace) -> None:
                     "decode_ms_per_token": 1000 / completion.tokens_per_second if completion.tokens_per_second else None,
                     "mtp": completion.mtp,
                     "cpu": cpu,
+                    "first_token": list(first.token_ids),
+                    "token_ids": list(completion.token_ids),
                     **host_summary(tokens),
                 }
                 if phase_timer.ns:
@@ -658,10 +676,13 @@ def run_device(args: argparse.Namespace) -> None:
                 _log("decode_cprofile", wall_ms=round(wall_ms, 2), tokens=len(completion.token_ids))
                 save()
             if not profiled and "devtime" in args.phases:
-                prompt = [int(token) for token in acceptance_record(args.prompts[0])["prompt_token_ids"]]
-                report["devtime"] = device_time(chain, session, prompt, replays=args.replays)
-                _log("devtime", **{k: v for k, v in report["devtime"].items() if k not in ("segments", "mtp")})
-                save()
+                for index, name in enumerate(args.prompts if args.devtime_all_prompts else args.prompts[:1]):
+                    prompt = [int(token) for token in acceptance_record(name)["prompt_token_ids"]]
+                    key = "devtime" if index == 0 else f"devtime-{name}"
+                    report[key] = device_time(chain, session, prompt, replays=args.replays)
+                    report[key]["prompt"] = name
+                    _log("devtime", **{k: v for k, v in report[key].items() if k not in ("segments", "mtp")})
+                    save()
 
         if "chunk" in args.phases:
             entries = []
@@ -1115,8 +1136,15 @@ def main(argv: list[str] | None = None) -> int:
     analyze_parser = sub.add_parser("analyze")
     analyze_parser.add_argument("--dir", required=True)
     analyze_parser.add_argument("--top", type=int, default=30)
+    device.add_argument("--devtime-all-prompts", action="store_true", help="devtime after each --prompts prompt")
+    device.add_argument("--long-prompts", type=Path, help="prompt records by label (tools/m4/make_long_prompts.py)")
+    device.add_argument(
+        "--unprofiled-prefill", action="store_true", help="profiled runs: drop the decode prompts' prefill records"
+    )
     args = parser.parse_args(argv)
     if args.command == "device":
+        global LONG_PROMPTS
+        LONG_PROMPTS = args.long_prompts
         run_device(args)
     else:
         run_analyze(args)

@@ -92,3 +92,117 @@ def test_position_derive_against_chain(mesh_device):
                     assert torch.equal(g, w), f"traced P={position}: {name}"
     finally:
         ttnn.release_trace(mesh_device, trace)
+
+
+# M4 W6 ([[2026-11-21 - q38fn derive l1]]): the 262k build's mask row (65,536 blocks, 128 KB) streams through two
+# 16 KB staging buffers. Positions put complete_blocks on and around the chunk (8,192-block) and 64-byte grain
+# (32-block) boundaries, and at both ends of the row.
+CONTEXT_262K = 262144
+BLOCKS_262K = CONTEXT_262K // 4
+POSITIONS_262K = (0, 3, 517, 32763, 32767, 32771, 32895, 32899, 65535, 131071, 200003, 262139, 262143)
+
+
+def _tables(mesh, context, seed):
+    generator = torch.Generator().manual_seed(seed)
+    return [
+        ttnn.from_torch(
+            torch.randn((1, 1, context, pd.ROPE_DIM), generator=generator).to(torch.bfloat16),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=mesh,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+        )
+        for _ in range(2)
+    ]
+
+
+def _row(mesh, values):
+    return ttnn.from_torch(
+        torch.tensor(values, dtype=torch.int64).reshape(1, 1, 1, -1).to(torch.uint32),
+        dtype=ttnn.uint32,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=mesh,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+    )
+
+
+def _bits(tensor: torch.Tensor) -> torch.Tensor:
+    return tensor.view(torch.int16) if tensor.dtype == torch.bfloat16 else tensor & 0xFFFFFFFF
+
+
+@pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
+@pytest.mark.parametrize("device_params", [DEVICE_PARAMS], indirect=True)
+def test_position_derive_262k_against_chain_and_reference(mesh_device):
+    from models.demos.blackhole.qwen38_flash_next.ttnn import qsa
+
+    tables = _tables(mesh_device, CONTEXT_262K, 7901)
+    for position in POSITIONS_262K:
+        shift = min(position & 7, position & ~3)  # both RoPE rows stay in the table: S <= P & ~3
+        p, s = _scalar(mesh_device, position), _scalar(mesh_device, shift)
+        want = pd.position_derive_composed(p, *tables, blocks=BLOCKS_262K, rope_shift=s)
+        got = pd.position_derive(p, *tables, blocks=BLOCKS_262K, rope_shift=s)
+        for name in pd.OUTPUT_ARGS:
+            for device, (g, w) in enumerate(zip(_local(got[name]), _local(want[name]))):
+                assert g.shape == w.shape and torch.equal(g, w), f"P={position}: {name} on device {device}"
+        reference = qsa.emulate_qsa_position_inputs(position, allocated_compressed_blocks=BLOCKS_262K)
+        for name in ("indexer_neg_mask", "row_keep_bits", "row_fill"):
+            for device, g in enumerate(_local(got[name])):
+                assert torch.equal(_bits(g), _bits(reference[name])), f"P={position}: {name} on device {device} (ref)"
+        for outs in (got, want):
+            for tensor in {id(t): t for t in outs.values()}.values():
+                ttnn.deallocate(tensor)
+        ttnn.deallocate(p)
+        ttnn.deallocate(s)
+
+
+@pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
+@pytest.mark.parametrize("device_params", [DEVICE_PARAMS], indirect=True)
+def test_position_derive_lanes_262k_rows_are_the_reference(mesh_device):
+    from models.demos.blackhole.qwen38_flash_next.ttnn import qsa
+
+    tables = _tables(mesh_device, CONTEXT_262K, 7902)
+    lanes = 4
+    offsets_values = [u * CONTEXT_262K if u < lanes else 0 for u in range(32)]
+    offsets, shifts = _row(mesh_device, offsets_values), _row(mesh_device, [0] * 32)
+    for start in range(0, len(POSITIONS_262K), lanes):
+        values = list(POSITIONS_262K[start : start + lanes])
+        values += [values[0]] * (lanes - len(values))
+        row_values = values + [values[0]] * (32 - lanes)  # pad lanes repeat lane 0's position
+        row = _row(mesh_device, row_values)
+        outs = pd.position_derive_lanes(
+            row, offsets, *tables, blocks=BLOCKS_262K, lanes=lanes, rope_shift_row=shifts
+        )
+        local = {name: _local(outs[name]) for name in ("indexer_neg_mask", "row_keep_bits", "row_fill")}
+        for u, position in enumerate(row_values):
+            reference = qsa.emulate_qsa_position_inputs(position, allocated_compressed_blocks=BLOCKS_262K)
+            geometry = qsa.qsa_selection_geometry(position + 1)
+            lo, hi = geometry.complete_token_count, geometry.complete_token_count + geometry.tail_count
+            slots = torch.arange(qsa.SPARSE_INDEX_CAPACITY)
+            fill = reference["row_fill"].reshape(-1) + offsets_values[u] * ((slots >= lo) & (slots < hi)).to(torch.int64)
+            want = {
+                "indexer_neg_mask": reference["indexer_neg_mask"].reshape(-1),
+                "row_keep_bits": reference["row_keep_bits"].reshape(-1),
+                "row_fill": fill,
+            }
+            for name, shards in local.items():
+                for device, g in enumerate(shards):
+                    assert torch.equal(_bits(g[0, 0, u]), _bits(want[name])), f"lane {u} P={position}: {name} dev {device}"
+        for tensor in {id(t): t for t in outs.values()}.values():
+            ttnn.deallocate(tensor)
+        ttnn.deallocate(row)
+
+
+@pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
+@pytest.mark.parametrize("device_params", [DEVICE_PARAMS], indirect=True)
+def test_position_derive_kernel_refuses_a_short_staging_cb(mesh_device, monkeypatch):
+    """The kernel's static_assert is the backstop for a host mirror that undercounts: a CB two pages short fails at
+    program build (kernel compile), before anything runs."""
+
+    tables = _tables(mesh_device, CONTEXT, 7903)
+    p, s = _scalar(mesh_device, 9), _scalar(mesh_device, 0)
+    real = pd.stage_bytes
+    monkeypatch.setattr(pd, "stage_bytes", lambda blocks: real(blocks) - 2 * pd.STAGE_PAGE_BYTES)
+    with pytest.raises(Exception):
+        pd.position_derive(p, *tables, blocks=BLOCKS, rope_shift=s)

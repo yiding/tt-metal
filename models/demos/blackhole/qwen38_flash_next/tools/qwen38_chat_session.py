@@ -708,6 +708,8 @@ class Qwen38ChatCompletion:
     prefill_slab_wait_ms: float = 0.0
     # U20: the chunks ran through the chunk pipeline (ttnn/chunk_pipeline.py)
     prefill_pipelined: bool = False
+    # U21: the prompt ran the layer-major streamed prefill (its rows reached the runner's cutoff), not the chunk driver
+    prefill_streamed: bool = False
     # This request's MTP pass-loop counters (the chain's cumulative ones are /health.mtp); None for the 1-row loops.
     mtp: dict[str, Any] | None = None
     # The prompt-end snapshot was restored: prefix_reused is the snapshot's length, the rest of the prompt the tail.
@@ -736,6 +738,7 @@ class Qwen38ChatCompletion:
             "prefill_slab_upload_ms": round(self.prefill_slab_upload_ms, 3),
             "prefill_slab_wait_ms": round(self.prefill_slab_wait_ms, 3),
             "prefill_pipelined": self.prefill_pipelined,
+            "prefill_streamed": self.prefill_streamed,
             "prefill_ms_per_prompt_token": (
                 None if not self.prefill_tokens else round(1000.0 * self.prefill_seconds / self.prefill_tokens, 3)
             ),
@@ -1659,6 +1662,7 @@ class Qwen38ChatSession:
             prefill_slab_upload_ms=0.0 if chunked is None else sum(chunked.timing.slab_upload_ms),
             prefill_slab_wait_ms=0.0 if chunked is None else sum(chunked.timing.slab_wait_ms),
             prefill_pipelined=chunked is not None and chunked.timing.pipelined,
+            prefill_streamed=chunked is not None and getattr(chunked, "streamed", None) is not None,
             mtp=None if not drafting else self.mtp.summary(since=mtp_before),
         )
         return completion
@@ -2581,6 +2585,7 @@ class Qwen38TracedChain:
         eager: bool | None = None,
         streamed_prefill_cq: int | None = None,
         segmented_decode: bool | None = None,
+        stream_min_rows: int | None = None,
     ) -> Qwen38TracedChain:
         """Build the target, allocate the states, run the warm pass under the miss guard and capture the traces.
 
@@ -2590,6 +2595,9 @@ class Qwen38TracedChain:
         placement, its expert uploads on that command queue, and warm it on a prompt covering every prefill form (its
         slab programs compile and every offloaded layer's host pages are pinned before the first request). The eager
         chain's ``slab_rows`` (one size or several, e.g. ``(2048, 512)``) need it: the host-routed experts serve no slab.
+        ``stream_min_rows``: the streamed prefill's cutoff (prompts of fewer rows take the chunk driver; None:
+        ``streamed_prefill.resolve_stream_min_rows`` -- ``QWEN38_STREAM_MIN_ROWS``, else the default for the chunk
+        pipeline); the chosen value and its source are marked (``chat-stream-cutoff-<rows>``).
 
         Every state is allocated before any capture: the traces bake their addresses in. Chunk, sampling and MTP
         programs compile in the warm pass and are checked there against host references; ``warm_hook`` runs after
@@ -3620,8 +3628,11 @@ class Qwen38TracedChain:
             if streamed_prefill_cq is not None:
                 streamed_prefill = importlib.import_module(STREAMED_PREFILL_MODULE)
                 marker("before-chat-streamed-prefill-attach")
-                streamed_prefill.attach_streamed_prefill(chain, upload_cq=streamed_prefill_cq)
+                streamed_prefill.attach_streamed_prefill(
+                    chain, upload_cq=streamed_prefill_cq, min_rows=stream_min_rows
+                )
                 marker("after-chat-streamed-prefill-attach")
+                marker(f"chat-stream-cutoff-{chain.prefill_runner.cutoff.rows}")
                 # One streamed prefill over every form (each slab size, a 128- and a 32-row pass, a padded tail) from
                 # position 0: the slab programs compile and every offloaded layer's pages are pinned here, not in the
                 # first request (a prompt below the runner's minimum rows takes the eager CPU path, warmed above).
@@ -4133,11 +4144,13 @@ def construct_chain(
     mtp_ple_early: bool = False,
     warm_hook: Callable[[Qwen38TracedChain], None] | None = None,
     streamed_prefill_cq: int | None = None,
+    stream_min_rows: int | None = None,
 ) -> Qwen38TracedChain:
     """Live construction on the open mesh (missing BF4 layers converted first), then the chain open.
 
     ``streamed_prefill_cq`` (TP1 / TP2, :func:`streamed_prefill_wanted`): attach the streamed prefill once the chain is
-    open, its uploads on that command queue (1 needs the mesh opened with two)."""
+    open, its uploads on that command queue (1 needs the mesh opened with two); ``stream_min_rows`` its cutoff (None:
+    ``QWEN38_STREAM_MIN_ROWS``, else the default; ``Qwen38TracedChain.open``)."""
 
     construction = construct_live_decode(
         prepared,
@@ -4161,5 +4174,6 @@ def construct_chain(
         mtp_ple_early=mtp_ple_early,
         warm_hook=warm_hook,
         streamed_prefill_cq=streamed_prefill_cq,
+        stream_min_rows=stream_min_rows,
     )
     return chain

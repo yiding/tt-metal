@@ -2182,6 +2182,16 @@ def _parser() -> argparse.ArgumentParser:
         "call); implies --long-chunks; tolerance-class against the chunk bodies (docs/PREFILL.md)",
     )
     parser.add_argument(
+        "--stream-min-rows",
+        type=stream_min_rows_argument,
+        default=None,
+        metavar="ROWS",
+        help="TP1 / TP2: prompts of ROWS or more rows run the layer-major streamed prefill, shorter ones the chunk "
+        "driver (0: always stream); default QWEN38_STREAM_MIN_ROWS, else 1024 with the chunk pipeline on and 512 "
+        "with it off. A host whose CPU runs the routed experts slower than the reference host wants a lower value "
+        "(docs/PREFILL.md: choosing the streamed cutoff)",
+    )
+    parser.add_argument(
         "--allocated-context",
         type=int,
         choices=RESIDENT_QSA_CACHE_CAPACITIES,
@@ -2286,6 +2296,17 @@ def _parser() -> argparse.ArgumentParser:
         f"lanes for its length); default {DEFAULT_STALL_BUDGET_SECONDS} (docs/SERVER.md)",
     )
     return parser
+
+
+def stream_min_rows_argument(text: str) -> int:
+    """``--stream-min-rows``: an integer of 0 or more (``streamed_prefill.parse_stream_min_rows``)."""
+
+    from models.demos.blackhole.qwen38_flash_next.ttnn.streamed_prefill import parse_stream_min_rows
+
+    try:
+        return parse_stream_min_rows(text, name="--stream-min-rows")
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(str(error)) from error
 
 
 def stall_budget_argument(text: str) -> float | None:
@@ -2412,6 +2433,7 @@ def main() -> int:
             lanes=lanes_switch is not None,
             bf4_stage_limit=args.bf4_stage_limit,
             prepare_only=bool(args.prepare_only),
+            stream_min_rows=args.stream_min_rows,
             verify_locks=True,
             verify_route=True,
         )
@@ -2707,6 +2729,11 @@ def main() -> int:
             warm_hook = compose_warm_hooks(warm_hook, vision_warm_hook)
 
         chain = build_chain(plan, prepared, mesh, marker=marker, warm_hook=warm_hook)
+        stream_cutoff = getattr(getattr(chain, "prefill_runner", None), "cutoff", None)
+        if stream_cutoff is not None:
+            _log("stream_cutoff", rows=stream_cutoff.rows, source=stream_cutoff.source)
+        elif args.stream_min_rows is not None:
+            _log("stream_cutoff_ignored", rows=args.stream_min_rows, reason="no streamed prefill on this chain")
         session = Qwen38ChatSession(chain, template, prefill_mode=args.prefill_mode)
         if server is not None:
             server.vision = vision_state["residency"]
@@ -2756,6 +2783,8 @@ def main() -> int:
             "decode": _decode_mode(chain),
             "decode_segments": (getattr(chain, "expert_residency", None) or {}).get("decode_segments"),
             "streamed_prefill": getattr(chain, "prefill_runner", None) is not None,
+            "stream_min_rows": None if stream_cutoff is None else stream_cutoff.rows,
+            "stream_min_rows_source": None if stream_cutoff is None else stream_cutoff.source,
             "hybrid_slab_rows": list(hybrid_slabs),
             "streamed_prefill_warm": getattr(chain, "streamed_warm", None),
             "hybrid": getattr(chain, "expert_residency", None),

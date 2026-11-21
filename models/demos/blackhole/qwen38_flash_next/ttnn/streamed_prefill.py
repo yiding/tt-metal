@@ -43,12 +43,14 @@ signature, plus the streamer.
 
 from __future__ import annotations
 
+import os
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
 import torch
+from loguru import logger
 
 import ttnn
 from models.demos.blackhole.qwen38_flash_next import mrope
@@ -935,7 +937,114 @@ class Qwen38StreamedPrefill:
 # ~0.3 s at TP2 (15 layers x 21.6 ms) and ~1.5 s at TP1 (36 x 42 ms) of host-blocking writes per prompt, more than
 # the CPU's routed experts cost on a short prompt.  Measured (eager, slab forms 2048 + 512): 300 rows CPU 2.4 / 2.8 s
 # vs streamed 3.0 / 4.4 s (TP2 / TP1); 600 rows CPU 3.9 / 5.8 s vs streamed 1.8 / 3.5 s.
+# ``STREAM_MIN_ROWS`` is the cutoff with the chunk pipeline off (QWEN38_CHUNK_PIPELINE=0): the chunk driver loses to
+# streaming from ~1000 rows there (U20: chunk 2.21 s vs streamed 1.91 s at 1000, TP2).
 STREAM_MIN_ROWS = {1: 512, 2: 512, 4: 0}
+# U21: the cutoff with the chunk pipeline on (the default).  U20 at TP2: chunk vs streamed TTFT 1.07 / 1.83 s at 700,
+# 1.51 / 1.78 s at 1000, 2.10 / 2.24 s at 1500, 2.82 / 2.17 s at 2048 (the crossover ~1600); 1024 is the user's choice
+# (2026-11-21) with margin for load.  The crossover follows the host CPU's routed-expert speed (the chunk driver's
+# critical path): a slower host wants a lower cutoff -- QWEN38_STREAM_MIN_ROWS overrides it without code edits
+# (docs/PREFILL.md#Choosing the streamed cutoff, the bench's ``cutoff`` phase).
+STREAM_MIN_ROWS_PIPELINED = {1: 1024, 2: 1024, 4: 0}
+STREAM_MIN_ROWS_ENV = "QWEN38_STREAM_MIN_ROWS"
+
+
+@dataclass(frozen=True)
+class Qwen38StreamCutoff:
+    """The effective streamed-prefill cutoff: a prompt of ``rows`` or more rows past the alignment steps streams
+    (0: every prompt streams), and where the value came from (``argument``, ``env QWEN38_STREAM_MIN_ROWS``,
+    ``default (chunk pipeline on)`` or ``default (chunk pipeline off)``)."""
+
+    rows: int
+    source: str
+
+    def describe(self) -> str:
+        return f"streamed prefill cutoff {self.rows} rows ({self.source})"
+
+
+def parse_stream_min_rows(value: Any, *, name: str = STREAM_MIN_ROWS_ENV) -> int:
+    """A cutoff value: an integer of 0 or more (0 streams every prompt); a string is stripped and parsed in base 10.
+    Anything else (negative, fractional, empty, a bool) raises ``ValueError`` naming ``name``."""
+
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be an integer >= 0, got {value!r}")
+    if isinstance(value, int):
+        rows = value
+    elif isinstance(value, str):
+        text = value.strip().replace("_", "")
+        if not text or not (text.isdigit() or (text[0] in "+-" and text[1:].isdigit())):
+            raise ValueError(f"{name} must be an integer >= 0 (0: always stream), got {value!r}")
+        rows = int(text)
+    else:
+        raise ValueError(f"{name} must be an integer >= 0, got {value!r}")
+    if rows < 0:
+        raise ValueError(f"{name} must be an integer >= 0 (0: always stream), got {value!r}")
+    return rows
+
+
+def stream_min_rows_from_env() -> int | None:
+    """``QWEN38_STREAM_MIN_ROWS`` parsed (None when unset or empty)."""
+
+    value = os.environ.get(STREAM_MIN_ROWS_ENV)
+    if value is None or not value.strip():
+        return None
+    return parse_stream_min_rows(value)
+
+
+def resolve_stream_min_rows(
+    min_rows: Any = None, *, tp: int | None = None, pipelined: bool | None = None
+) -> Qwen38StreamCutoff:
+    """The one place the streamed cutoff is decided (the runner, the chat server, the chain build): ``min_rows`` when
+    given (a caller's explicit value: CLI flag, chain config, a bench's forced runner), else ``QWEN38_STREAM_MIN_ROWS``,
+    else the default for ``tp`` (default this process's TP) -- ``STREAM_MIN_ROWS_PIPELINED`` when the chunk driver
+    pipelines (``pipelined``; None: ``QWEN38_CHUNK_PIPELINE``), else ``STREAM_MIN_ROWS``."""
+
+    if min_rows is not None:
+        return Qwen38StreamCutoff(parse_stream_min_rows(min_rows, name="min_rows"), "argument")
+    from_env = stream_min_rows_from_env()
+    if from_env is not None:
+        return Qwen38StreamCutoff(from_env, f"env {STREAM_MIN_ROWS_ENV}")
+    if pipelined is None:
+        from models.demos.blackhole.qwen38_flash_next.ttnn.chunk_pipeline import chunk_pipeline_from_env
+
+        pipelined = chunk_pipeline_from_env()
+    tp = TP_SIZE if tp is None else tp
+    table = STREAM_MIN_ROWS_PIPELINED if pipelined else STREAM_MIN_ROWS
+    return Qwen38StreamCutoff(table.get(tp, 0), f"default (chunk pipeline {'on' if pipelined else 'off'})")
+
+
+def recommend_stream_min_rows(chunk_seconds: dict[int, float], streamed_seconds: dict[int, float], *, step: int = 128):
+    """The cutoff a host's measurements suggest (the bench's ``cutoff`` phase): per prompt length the chunk driver's
+    and the streamed path's TTFT (seconds, e.g. the min over reps).  The crossover is interpolated linearly between the
+    last length where the chunk driver wins and the next one where streaming wins, then rounded down to ``step`` rows
+    (the cutoff streams at that length: rounding down favours streaming, whose cost is flat in the host CPU).  Returns
+    ``(rows, note)``: when streaming wins at every measured length, rows is the shortest length rounded down (measure
+    shorter prompts to place it); when the chunk driver wins at every length, rows is the longest length rounded up
+    (measure longer prompts); a ragged result (the winner flips more than once: noise or load) uses the first length
+    from which streaming always wins."""
+
+    lengths = sorted(set(chunk_seconds) & set(streamed_seconds))
+    if not lengths:
+        raise ValueError("no prompt length was measured on both paths")
+    margin = {length: chunk_seconds[length] - streamed_seconds[length] for length in lengths}  # > 0: streaming wins
+    first_stream = next(
+        (index for index in range(len(lengths)) if all(margin[length] > 0 for length in lengths[index:])), None
+    )
+    if first_stream is None:
+        rows = -(-lengths[-1] // step) * step
+        return rows, f"the chunk driver wins at every measured length (up to {lengths[-1]}): measure longer prompts"
+    if first_stream == 0:
+        rows = lengths[0] // step * step
+        return rows, f"streaming wins at every measured length (from {lengths[0]}): measure shorter prompts"
+    low, high = lengths[first_stream - 1], lengths[first_stream]
+    lose, win = margin[low], margin[high]  # lose <= 0 < win
+    crossover = low + (high - low) * (-lose) / (win - lose)
+    rows = int(crossover) // step * step
+    flips = sum(1 for a, b in zip(lengths, lengths[1:]) if (margin[a] > 0) != (margin[b] > 0))
+    note = f"chunk driver wins at {low}, streaming at {high}: crossover ~{crossover:.0f} rows"
+    if flips > 1:
+        note += " (the winner flips more than once: noisy, re-measure on a quiet host)"
+    return rows, note
 
 
 def streamed_prefill_runner(
@@ -945,6 +1054,7 @@ def streamed_prefill_runner(
     profile: bool = False,
     min_rows: int | None = None,
     pass_costs: dict[int, float] | None | str = "default",
+    pipelined: bool | None = None,
 ):
     """The eager hybrid chain's ``prefill_runner`` (``Qwen38TracedChain.chunk_prefill`` calls it at TP1 / TP2):
     ``runner(chain, token_ids, start_position=, ple_context=, forced_step=, following_token=, should_stop=,
@@ -953,15 +1063,19 @@ def streamed_prefill_runner(
     It runs :class:`Qwen38StreamedPrefill` on the chain's model, generic state and chunk states (``chain.chunk_state``,
     ``chain.long_chunk_state`` and ``chain.slab_states`` / ``chain.slab_state`` when present) with ``streamer`` (a
     ``bf4.Qwen38BF4PrefillStreamer`` built once at chain open, ``resident=`` the chain's expert owner).  A prompt of
-    fewer than ``min_rows`` rows past the alignment steps (default ``STREAM_MIN_ROWS[TP]``) runs the eager pass-major
-    chunk driver instead (the chain's own experts: the offloaded layers' routed experts on the CPU).  The last
+    fewer than ``min_rows`` rows past the alignment steps runs the eager pass-major chunk driver instead (the chain's
+    own experts: the offloaded layers' routed experts on the CPU); ``min_rows`` None takes
+    :func:`resolve_stream_min_rows` (``QWEN38_STREAM_MIN_ROWS``, else ``STREAM_MIN_ROWS_PIPELINED[TP]`` when the chunk
+    driver pipelines -- ``pipelined``, None: ``QWEN38_CHUNK_PIPELINE`` -- else ``STREAM_MIN_ROWS[TP]``); the decision
+    is on ``runner.cutoff`` (rows and source).  The last
     streamed run's statistics are on ``runner.last_stats`` and on the result (``result.streamed``).
 
     ``pass_costs`` is the planner's cost table (default ``PASS_COSTS[TP]``: a remainder may run as one padded long
     pass; None: the chunked driver's plan).  ``runner.cover_forms = True`` makes the next streamed prompts run the
     warm plan over every full and padded form (:func:`plan_cover_passes`; the chain's warm pass at open)."""
 
-    threshold = STREAM_MIN_ROWS.get(TP_SIZE, 0) if min_rows is None else int(min_rows)
+    cutoff = resolve_stream_min_rows(min_rows, pipelined=pipelined)
+    threshold = cutoff.rows
     costs = PASS_COSTS.get(TP_SIZE) if pass_costs == "default" else pass_costs
 
     def runner(
@@ -1040,6 +1154,7 @@ def streamed_prefill_runner(
     runner.last_stats = None
     runner.streamer = streamer
     runner.min_rows = threshold
+    runner.cutoff = cutoff
     runner.pass_costs = costs
     runner.cover_forms = False
     return runner
@@ -1053,7 +1168,10 @@ def attach_streamed_prefill(
     ``resident_layers`` stay resident) and ``chain.prefill_runner``.  Call it once after the residency is placed (the
     two slot sets are allocated here, in the DRAM the residency budget left for them); the mesh must have two command
     queues (``open_partition_b_mesh(..., command_queues=2)``) unless ``upload_cq=0`` (uploads then serialize with the
-    compute).  Returns the streamer; :func:`detach_streamed_prefill` releases it before the chain closes."""
+    compute).  ``min_rows``: the streamed cutoff (None: :func:`resolve_stream_min_rows` -- QWEN38_STREAM_MIN_ROWS, else
+    the default for the chain's chunk pipeline); the effective value and its source are logged and kept on
+    ``chain.prefill_runner.cutoff``.  Returns the streamer; :func:`detach_streamed_prefill` releases it before the
+    chain closes."""
 
     from models.demos.blackhole.qwen38_flash_next.ttnn.bf4 import Qwen38BF4PrefillStreamer
 
@@ -1062,7 +1180,14 @@ def attach_streamed_prefill(
     streamer = Qwen38BF4PrefillStreamer(
         owner.cache, builder.mesh_device, builder.mesh_contract, resident=owner, upload_cq=upload_cq
     )
-    chain.prefill_runner = streamed_prefill_runner(streamer, group_rows=group_rows, min_rows=min_rows)
+    # the chain's chunk traces pipeline when the chain open planned a split (chain.chunk_pipeline, U20)
+    pipelined = None
+    if hasattr(chain, "chunk_pipeline"):
+        pipelined = chain.chunk_pipeline is not None
+    chain.prefill_runner = streamed_prefill_runner(
+        streamer, group_rows=group_rows, min_rows=min_rows, pipelined=pipelined
+    )
+    logger.info(f"qwen38: {chain.prefill_runner.cutoff.describe()}")
     return streamer
 
 
@@ -1085,6 +1210,13 @@ __all__ = [
     "PASS_COST_TIE_SECONDS",
     "Qwen38PassLayout",
     "STREAM_MIN_ROWS",
+    "STREAM_MIN_ROWS_ENV",
+    "STREAM_MIN_ROWS_PIPELINED",
+    "Qwen38StreamCutoff",
+    "parse_stream_min_rows",
+    "recommend_stream_min_rows",
+    "resolve_stream_min_rows",
+    "stream_min_rows_from_env",
     "RESIDUAL_BYTES_PER_ROW",
     "Qwen38StreamedLayerTiming",
     "Qwen38StreamedPass",

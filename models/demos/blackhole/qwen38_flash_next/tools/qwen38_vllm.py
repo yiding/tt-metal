@@ -5,7 +5,8 @@
 
 vllm-tt-plugin (``main``, vLLM 0.31.0) constructs :class:`Qwen38ForCausalLM` through ``initialize_vllm_model`` on the
 mesh its worker opened. The chain is built through ``qwen38_chain_build`` exactly as the chat server builds it (the
-segmented decode traces with CPU-routed MoE, the streamed / chunk prefill selection by ``STREAM_MIN_ROWS``, the slab
+segmented decode traces with CPU-routed MoE, the streamed / chunk prefill selection by the streamed cutoff (``QWEN38_STREAM_MIN_ROWS``, default 1024 rows with the
+chunk pipeline: ``streamed_prefill.resolve_stream_min_rows``), the slab
 forms, the chunk pipeline switch), adapted to the mesh's command-queue count. vLLM's paged KV is not used: the QSA
 caches and GDN states are the chain's resident ones, so ``allocate_kv_cache`` allocates nothing.
 
@@ -14,7 +15,7 @@ caches and GDN states are the chain's resident ones, so ``allocate_kv_cache`` al
   committed sequence prefills only the new tokens, an extension of the prompt-end snapshot restores it, anything
   else resets. Multi-turn chats therefore skip the shared prefix without vLLM's prefix caching. The new tokens but
   the last run through the chain's chunk prefill when they are at least ``CHUNK_PREFILL_MIN_ROWS`` (the streamed
-  layer-major prefill from ``STREAM_MIN_ROWS`` rows on, else the eager chunk driver); the last token is the first
+  layer-major prefill from the streamed cutoff's rows on, else the eager chunk driver); the last token is the first
   decode replay.
 * ``decode_forward`` replays HEAD / PLE row / TAIL for the token vLLM committed. When that token is the one the
   device's TAIL already wrote into its token row (every greedy step), the row is not rewritten: the step is the chat
@@ -82,6 +83,8 @@ PREFIX_REUSE_VARIABLE = "QWEN38_VLLM_PREFIX_REUSE"  # 1 (default): meet a contin
 DEVICE_SAMPLER_VARIABLE = "QWEN38_VLLM_DEVICE_SAMPLER"  # 1 (default): the chain's device sampler (the server's form)
 WARMUP_SMOKE_VARIABLE = "QWEN38_VLLM_WARMUP_SMOKE"  # 1 (default): one short prefill + decode at warmup
 MTP_VARIABLE = "QWEN38_VLLM_MTP"  # unset / 0 only: MTP under vLLM is task V7
+# U21: the streamed prefill's cutoff (rows; 0: always stream), the chat server's knob; default 1024 / 512 (pipeline off)
+STREAM_MIN_ROWS_VARIABLE = "QWEN38_STREAM_MIN_ROWS"
 # The plugin option that opens the mesh with two command queues (plugin bookmark q38fn/cq2, 6779c741):
 # --additional-config '{"tt": {"num_command_queues": 2}}'; absent = ttnn's default, one queue. The plugin does not
 # pass the count to the model: launch_command_queues reads it from vLLM's current config when one is set, else the
@@ -143,6 +146,7 @@ class Qwen38VLLMSettings:
     prefix_reuse: bool
     device_sampler: bool
     warmup_smoke: bool
+    stream_min_rows: int | None = None  # None: the chain's default (QWEN38_STREAM_MIN_ROWS unset)
 
     @classmethod
     def from_env(
@@ -166,6 +170,14 @@ class Qwen38VLLMSettings:
         queues = environ.get(COMMAND_QUEUES_VARIABLE, "auto").strip() or "auto"
         if queues not in ("auto", "1", "2"):
             raise Qwen38VLLMError(f"{COMMAND_QUEUES_VARIABLE} must be auto, 1 or 2, got {queues!r}")
+        stream_min_rows = environ.get(STREAM_MIN_ROWS_VARIABLE, "").strip()
+        if stream_min_rows:
+            from models.demos.blackhole.qwen38_flash_next.ttnn.streamed_prefill import parse_stream_min_rows
+
+            try:
+                stream_min_rows = parse_stream_min_rows(stream_min_rows, name=STREAM_MIN_ROWS_VARIABLE)
+            except ValueError as error:
+                raise Qwen38VLLMError(str(error)) from error
         return cls(
             checkpoint=Path(checkpoint),
             cache_root=Path(environ.get(CACHE_ROOT_VARIABLE) or DEFAULT_CACHE_ROOT),
@@ -177,6 +189,7 @@ class Qwen38VLLMSettings:
             prefix_reuse=_flag(environ, PREFIX_REUSE_VARIABLE, True),
             device_sampler=_flag(environ, DEVICE_SAMPLER_VARIABLE, True),
             warmup_smoke=_flag(environ, WARMUP_SMOKE_VARIABLE, True),
+            stream_min_rows=stream_min_rows if stream_min_rows != "" else None,
         )
 
     def chain_config(self, *, command_queues: int, mtp: int | None = None) -> Qwen38ChainConfig:
@@ -194,6 +207,7 @@ class Qwen38VLLMSettings:
             device_sampler=self.device_sampler and mtp is None,
             mtp=mtp,
             command_queues=command_queues,
+            stream_min_rows=self.stream_min_rows,
             verify_locks=False,
             verify_route=self.verify_route,
         )

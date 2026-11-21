@@ -58,7 +58,10 @@ class Qwen38ChainConfig:
     ``long_chunks`` and ``prefill_slab`` are the TP4 chain's chunk forms (the hybrid TP1 / TP2 chain always runs the
     128-row chunks and takes its slab forms from ``hybrid_slab_rows``). ``streamed_prefill`` / ``hybrid_slab_rows``
     ``None`` read the environment (``QWEN38_STREAMED_PREFILL``, ``QWEN38_HYBRID_SLAB_ROWS``) as the server always has.
-    ``lanes`` marks the TP4 lane server (its MTP pass loop runs the one-queue form).
+    ``lanes`` marks the TP4 lane server (its MTP pass loop runs the one-queue form). ``stream_min_rows`` is the TP1 /
+    TP2 streamed prefill's cutoff (prompts of fewer rows take the chunk driver; 0: always stream); ``None`` reads
+    ``QWEN38_STREAM_MIN_ROWS`` (validated by :func:`chain_plan`), else the default for the chunk pipeline (1024 on,
+    512 off: ``ttnn/streamed_prefill.resolve_stream_min_rows``, docs/PREFILL.md).
     """
 
     checkpoint: Path
@@ -81,6 +84,7 @@ class Qwen38ChainConfig:
     command_queues: int | None = None
     bf4_stage_limit: int | None = None
     prepare_only: bool = False
+    stream_min_rows: int | None = None
     verify_locks: bool = True
     verify_route: bool = True
 
@@ -98,6 +102,8 @@ class Qwen38ChainPlan:
     streamed_prefill_cq: int | None
     verify_forms: tuple[str, ...]
     notes: tuple[str, ...] = field(default=())
+    # U21: the streamed cutoff the config names or QWEN38_STREAM_MIN_ROWS sets (None: the chain's default at attach)
+    stream_min_rows: int | None = None
 
     @property
     def chunked_prefill(self) -> bool:
@@ -132,6 +138,7 @@ class Qwen38ChainPlan:
             "mtp_device_accept": bool(config.mtp_device_accept),
             "mtp_ple_early": self.mtp_ple_early,
             "streamed_prefill_cq": self.streamed_prefill_cq,
+            "stream_min_rows": self.config.stream_min_rows,
         }
 
     def summary(self) -> dict[str, Any]:
@@ -143,6 +150,12 @@ class Qwen38ChainPlan:
             "streamed_prefill": self.streamed_prefill,
             "streamed_prefill_cq": self.streamed_prefill_cq,
             "hybrid_slab_rows": list(self.hybrid_slabs),
+            "stream_min_rows": self.stream_min_rows,
+            "stream_min_rows_source": (
+                None
+                if self.stream_min_rows is None
+                else ("config" if self.config.stream_min_rows is not None else "env QWEN38_STREAM_MIN_ROWS")
+            ),
             "sampling": bool(self.config.sampling),
             "device_sampler": bool(self.config.device_sampler),
             "mtp": self.config.mtp,
@@ -192,6 +205,20 @@ def chain_plan(
         raise Qwen38ChainConfigError(f"command_queues must be 1, 2 or None, got {config.command_queues!r}")
     if config.bf4_stage_limit is not None and config.bf4_stage_limit <= 0:
         raise Qwen38ChainConfigError(f"bf4_stage_limit must be positive, got {config.bf4_stage_limit}")
+    # U21: the streamed cutoff, refused here (before any device) when the config or QWEN38_STREAM_MIN_ROWS is not an
+    # integer >= 0; None keeps the chain's default, decided at attach from the chain's chunk pipeline
+    from models.demos.blackhole.qwen38_flash_next.ttnn.streamed_prefill import (
+        parse_stream_min_rows,
+        stream_min_rows_from_env,
+    )
+
+    try:
+        if config.stream_min_rows is not None:
+            stream_min_rows = parse_stream_min_rows(config.stream_min_rows, name="stream_min_rows")
+        else:
+            stream_min_rows = stream_min_rows_from_env()
+    except ValueError as error:
+        raise Qwen38ChainConfigError(str(error)) from error
 
     # --mtp --sampling captures the split verify beside the fused one: sampled requests draft through it by exact
     # speculative sampling, greedy requests keep the fused verify.
@@ -258,6 +285,7 @@ def chain_plan(
         streamed_prefill_cq=streamed_prefill_cq,
         verify_forms=mtp_verify_forms(mtp_sampled, bool(config.mtp_device_accept)),
         notes=tuple(notes),
+        stream_min_rows=stream_min_rows,
     )
 
 

@@ -56,6 +56,9 @@
 #                           server; see tools/qwen38_reference_corpus.py)
 #   QWEN38_DENSE_WEIGHT_DTYPE=bf8|bf16|bf4 (environment; default bf8): the resident dense matmul
 #                           weights' dtype (ttnn/decode_matmul.py); the launcher passes it through and prints it
+#   QWEN38_STREAM_MIN_ROWS=N (environment; TP1 / TP2): prompts of N or more rows run the streamed prefill, shorter
+#                           ones the chunk driver (0: always stream; default 1024 with the chunk pipeline, 512
+#                           without); lower it on a host with a slower CPU (docs/PREFILL.md); printed when set
 #
 # The checkout this script lives in must be built (build_metal.sh, create_venv.sh); the server admits only a ttnn
 # imported from it and records the checkout's commit, tree and extension digest as the runtime identity; a tree without
@@ -270,6 +273,7 @@ fi
 printf 'run_qwen38_chat_server: checkout %s (%s) head %s%s\n' "$REPO_ROOT" "$(git -C "$REPO_ROOT" rev-parse --abbrev-ref HEAD 2>/dev/null)" "$head" "$([[ "$dirty" == 0 ]] || printf ' (%s modified files)' "$dirty")" >&2
 printf 'run_qwen38_chat_server: python %s, ttnn extension %s\n' "$python" "$extension" >&2
 printf 'run_qwen38_chat_server: profile %s devices %s TP%s context %s MTP %s run %s\n' "$hardware_profile" "$visible_devices" "$tp" "$allocated_context" "$([[ "$mtp" == 0 ]] && printf off || printf 'depth %s' "$mtp")" "$run_dir" >&2
+[[ -z "${QWEN38_STREAM_MIN_ROWS:-}" ]] || printf 'run_qwen38_chat_server: QWEN38_STREAM_MIN_ROWS=%s (streamed prefill cutoff, rows)\n' "$QWEN38_STREAM_MIN_ROWS" >&2
 [[ -z "${QWEN38_DENSE_WEIGHT_DTYPE:-}" ]] || printf 'run_qwen38_chat_server: QWEN38_DENSE_WEIGHT_DTYPE=%s (resident dense matmul weights; default bf8)\n' "$QWEN38_DENSE_WEIGHT_DTYPE" >&2
 if [[ -n "$serve_seconds" ]]; then
     exec timeout --signal=TERM "$serve_seconds" "$python" "$SERVER" "${args[@]}"

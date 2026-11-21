@@ -19,6 +19,9 @@ phases asked for (``--phases``):
 * ``repeat``: second-turn repeatability (:func:`run_repeat`): identical two-turn conversations after ``reset()``, the
   second turn extending the device-held prefix from an unaligned position (``--repeat-lengths``: the chunk driver
   below the streamed threshold, the streamed prefill above), must give identical tokens and bitwise logits (raises);
+* ``cutoff``: the streamed cutoff's calibration sweep (:func:`run_cutoff`): per ``--cutoff-lengths`` prompt, the
+  path the chain's runner takes by default, then the chunk driver (forced) and the streamed prefill (forced),
+  ``--cutoff-reps`` each, timed (TTFT) and their tokens compared; prints the recommended ``QWEN38_STREAM_MIN_ROWS``;
 * ``profile``: one decode step per residue under the tt-metal device profiler (needs ``TT_METAL_DEVICE_PROFILER=1
   TT_METAL_PROFILER_MID_RUN_DUMP=1 TT_METAL_PROFILER_CPP_POST_PROCESS=1`` at process start): per-program device
   durations of the replayed segments, mapped to the ttnn op names recorded while the traces were captured.
@@ -291,6 +294,10 @@ def run_device(args: argparse.Namespace) -> None:
 
         if "streamed" in args.phases:
             report["streamed"] = run_streamed(args, session, chain, out)
+            save()
+
+        if "cutoff" in args.phases:
+            report["cutoff"] = run_cutoff(args, session, chain, out)
             save()
 
         if "repeat" in args.phases:
@@ -666,6 +673,96 @@ def run_streamed(args: argparse.Namespace, session, chain, out: Path) -> dict[st
     return summary
 
 
+def run_cutoff(args: argparse.Namespace, session, chain, out: Path) -> dict[str, Any]:
+    """The streamed cutoff's calibration sweep (U21, docs/PREFILL.md).  Per ``--cutoff-lengths`` L (the document
+    prompt's first L tokens from position 0: L rows, no alignment steps): one run through the chain's own runner
+    (``default``: which path the effective cutoff picks, and its tokens), then ``--cutoff-reps`` x (the chunk driver
+    forced, the streamed prefill forced), each timed like the ``streamed`` phase (the sampling chain: teacher-forced
+    at the last token, prefill + forced token; the MTP chain: ``complete`` of ``--streamed-steps`` tokens, its TTFT).
+    The tokens (argmax / generated ids) of every run are compared with the default run's.  The minimum per path and
+    length gives ``streamed_prefill.recommend_stream_min_rows``: the suggested ``QWEN38_STREAM_MIN_ROWS`` for this host
+    (logged as ``cutoff_recommendation``).  Run on a quiet host: the chunk driver's CPU experts feel the load."""
+
+    from models.demos.blackhole.qwen38_flash_next.ttnn.streamed_prefill import (
+        recommend_stream_min_rows,
+        streamed_prefill_runner,
+    )
+
+    server_runner = getattr(chain, "prefill_runner", None)
+    if getattr(server_runner, "streamer", None) is None:
+        raise SystemExit("the cutoff phase needs the streamed prefill (TP1 / TP2 without --no-streamed)")
+    forced = {}
+    for path, rows in (("chunk", 1 << 30), ("streamed", 0)):
+        forced[path] = streamed_prefill_runner(server_runner.streamer, min_rows=rows)
+        forced[path].pass_costs = server_runner.pass_costs
+    document = [int(token) for token in acceptance_record("document")["prompt_token_ids"]]
+    cutoff = server_runner.cutoff
+    entries: list[dict[str, Any]] = []
+    lengths: dict[int, dict[str, Any]] = {}
+
+    def tokens_of(timing: dict) -> list[int]:
+        return list(timing.get("token_ids") or timing.get("greedy_token_ids") or [timing.get("argmax")])
+
+    try:
+        for length in args.cutoff_lengths:
+            tokens = (document * (length // len(document) + 1))[:length]
+            runs = [("default", server_runner, 0)]
+            runs += [(path, forced[path], rep) for rep in range(args.cutoff_reps) for path in ("chunk", "streamed")]
+            reference, best = None, {}
+            item: dict[str, Any] = {"tokens_equal": True}
+            for path, runner, rep in runs:
+                chain.prefill_runner = runner
+                load = os.getloadavg()
+                timing, _value = _streamed_measure(args, session, chain, tokens)
+                took = "chunk" if runner.last_stats is None else "streamed"
+                got = tokens_of(timing)
+                if reference is None:
+                    reference = got
+                    item["default_path"] = took
+                    item["default_tokens"] = got
+                elif got != reference:
+                    item["tokens_equal"] = False
+                    item.setdefault("differing", []).append({"path": path, "rep": rep, "tokens": got})
+                entry = {
+                    "prompt_tokens": length,
+                    "path": path,
+                    "took": took,
+                    "rep": rep,
+                    "seconds": timing["seconds"],
+                    "load": load,
+                }
+                entries.append(entry)
+                _log("cutoff", **entry, tokens=got)
+                if path != "default":
+                    best[path] = min(best.get(path, float("inf")), timing["seconds"])
+            item.update({f"{path}_seconds": seconds for path, seconds in best.items()})
+            lengths[length] = item
+    finally:
+        chain.prefill_runner = server_runner
+    rows, note = recommend_stream_min_rows(
+        {length: item["chunk_seconds"] for length, item in lengths.items()},
+        {length: item["streamed_seconds"] for length, item in lengths.items()},
+    )
+    summary = {
+        "effective_cutoff": {"rows": cutoff.rows, "source": cutoff.source},
+        "lengths": lengths,
+        "entries": entries,
+        "tokens_equal": all(item["tokens_equal"] for item in lengths.values()),
+        "recommended_stream_min_rows": rows,
+        "note": note,
+    }
+    _log(
+        "cutoff_recommendation",
+        recommended=rows,
+        note=note,
+        effective=cutoff.rows,
+        source=cutoff.source,
+        table={length: (item["chunk_seconds"], item["streamed_seconds"]) for length, item in lengths.items()},
+    )
+    print(f"recommended QWEN38_STREAM_MIN_ROWS={rows}  ({note}; effective now {cutoff.rows}, {cutoff.source})")
+    return summary
+
+
 def run_repeat(args: argparse.Namespace, session, chain, out: Path) -> dict[str, Any]:
     """Identical requests after ``session.reset()`` give identical results.  Per ``--repeat-lengths`` L,
     ``--repeat-runs`` conversations: reset, a first request of the document's first ``--repeat-head`` tokens (one
@@ -913,7 +1010,18 @@ def main(argv: list[str] | None = None) -> int:
         "--phases",
         nargs="*",
         default=["greedy", "breakdown", "devtime"],
-        choices=["greedy", "logits", "prefill", "breakdown", "devtime", "sampled", "profile", "streamed", "repeat"],
+        choices=[
+            "greedy",
+            "logits",
+            "prefill",
+            "breakdown",
+            "devtime",
+            "sampled",
+            "profile",
+            "streamed",
+            "cutoff",
+            "repeat",
+        ],
     )
     device.add_argument("--repeat-head", type=int, default=37, help="the first request's prompt tokens (repeat)")
     device.add_argument(
@@ -927,6 +1035,14 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="prefill lengths at or above the streamed threshold run the chunk driver too (U20's forced 1000)",
     )
+    device.add_argument(
+        "--cutoff-lengths",
+        type=int,
+        nargs="*",
+        default=[512, 700, 1000, 1500, 2048],
+        help="cutoff phase: the prompt lengths swept (chunk driver vs streamed)",
+    )
+    device.add_argument("--cutoff-reps", type=int, default=2, help="cutoff phase: timed runs per path and length")
     device.add_argument("--steps", type=int, default=64)
     device.add_argument("--teacher-steps", type=int, default=32)
     device.add_argument("--replays", type=int, default=8)

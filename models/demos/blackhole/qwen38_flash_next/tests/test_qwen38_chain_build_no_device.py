@@ -105,6 +105,7 @@ def test_no_device_plan_matches_the_server_derivation(case) -> None:
         "mtp_device_accept",
         "mtp_ple_early",
         "streamed_prefill_cq",
+        "stream_min_rows",  # U21: the streamed cutoff (None: QWEN38_STREAM_MIN_ROWS, else the default)
     }
 
 

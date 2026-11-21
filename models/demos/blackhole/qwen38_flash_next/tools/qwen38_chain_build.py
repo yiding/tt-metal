@@ -159,6 +159,7 @@ def chain_plan(
     *,
     streamed_wanted: Callable[[], bool] = streamed_prefill_wanted,
     slab_rows_from_env: Callable[[], tuple[int, ...]] = hybrid_slab_rows,
+    chunk_pipeline_on: Callable[[], bool] | None = None,
 ) -> Qwen38ChainPlan:
     """Validate ``config`` and derive the chain's form (the server's derivation before V2, unchanged)."""
 
@@ -220,10 +221,31 @@ def chain_plan(
             if mtp_ple_early:
                 notes.append("one command queue: the MTP pass reads its early rows on queue 0 (mtp_ple_early off)")
             mtp_ple_early = False
-            # the streamed prefill's expert uploads serialize with the compute on queue 0; no decode overlap
-            streamed_prefill_cq = 0 if streamed else None
+            # The streamed prefill is off on one queue: its queue-0 upload form (upload_cq=0) failed on hardware in
+            # the chain open's warm pass (V4, TP2: "prefill streamer: layer ('backbone', 32)'s slots were reused by
+            # ('backbone', 46)": with one queue the grouped prefetch does not wait for the holder's last pass). Every
+            # prompt then takes the eager pass-major driver (the host-routed experts; no slabs), the form prompts
+            # below STREAM_MIN_ROWS always take.
+            streamed_prefill_cq = None
             if streamed:
-                notes.append("one command queue: streamed prefill uploads on queue 0 (no upload / decode overlap)")
+                if chunk_pipeline_on is None:
+                    from models.demos.blackhole.qwen38_flash_next.ttnn.chunk_pipeline import chunk_pipeline_from_env
+
+                    chunk_pipeline_on = chunk_pipeline_from_env
+                if chunk_pipeline_on():
+                    # V4, TP2: with the streamed prefill off the chain open's warm pass failed in the chunk pipeline
+                    # ("3 L1 block(s) ... alive at the cut 'moe layer 35'"); with QWEN38_CHUNK_PIPELINE=0 it served
+                    raise Qwen38ChainConfigError(
+                        "one command queue turns the streamed prefill off, and the eager prefill fails with the chunk "
+                        "pipeline on: open the mesh with two command queues (vLLM: additional_config tt."
+                        "num_command_queues 2) or set QWEN38_CHUNK_PIPELINE=0"
+                    )
+                notes.append(
+                    "one command queue: the streamed prefill is off (its queue-0 upload form is not served); prompts "
+                    "take the eager pass-major prefill, no slabs"
+                )
+                streamed = False
+                hybrid_slabs = ()
         else:
             streamed_prefill_cq = 1 if streamed else None
     return Qwen38ChainPlan(

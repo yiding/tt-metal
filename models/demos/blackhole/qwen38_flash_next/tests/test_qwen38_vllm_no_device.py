@@ -673,9 +673,12 @@ def test_no_device_the_chain_under_vllm_is_the_servers_without_mtp_or_lock_proof
     assert config.verify_locks is False and config.verify_route is True
     assert config.command_queues == queues
     assert config.component_cache_root == settings.cache_root / "caches" / settings.cache_label / "components"
-    plan = chain_build.chain_plan(config, streamed_wanted=lambda: True, slab_rows_from_env=lambda: (2048, 512))
+    plan = chain_build.chain_plan(
+        config, streamed_wanted=lambda: True, slab_rows_from_env=lambda: (2048, 512), chunk_pipeline_on=lambda: False
+    )
     if TP_SIZE != 4:
-        assert plan.command_queues == queues and plan.streamed_prefill_cq == (1 if queues == 2 else 0)
+        assert plan.command_queues == queues and plan.streamed_prefill_cq == (1 if queues == 2 else None)
+        assert plan.streamed_prefill == (queues == 2)  # one queue: the eager pass-major prefill (V4)
     assert settings.chain_config(command_queues=2, mtp=4).device_sampler is False  # the MTP chain samples on the host
 
 
@@ -774,6 +777,8 @@ def test_no_device_initialize_builds_through_the_chain_plan(monkeypatch, tmp_pat
     monkeypatch.setattr(vllm_adapter, "launch_command_queues", lambda: None)
     monkeypatch.setattr(vllm_adapter, "probe_command_queues", lambda mesh: 1)
     monkeypatch.setattr(runtime_admission, "checkout_identity", lambda: {"identity": True})
+    # one queue serves only with the chunk pipeline off (V4: the eager prefill's warm pass failed with it on)
+    monkeypatch.setenv("QWEN38_CHUNK_PIPELINE", "0")
 
     def adopt(config, mesh, *, hardware_profile=None):
         seen["adopt"] = (config, mesh, hardware_profile.lane)
@@ -801,6 +806,10 @@ def test_no_device_initialize_builds_through_the_chain_plan(monkeypatch, tmp_pat
     assert seen["plan"].config is config and seen["plan"].mtp_ple_early is False
     assert seen["checked"] and adapter.mrope and adapter.sequence.chain is chain
     assert (tmp_path / "cache" / "caches" / "bf4-experts").is_dir()
+    if TP_SIZE != 4 and chain_build.streamed_prefill_wanted():
+        monkeypatch.setenv("QWEN38_CHUNK_PIPELINE", "1")
+        with pytest.raises(chain_build.Qwen38ChainConfigError, match="two command queues"):
+            vllm_adapter.Qwen38ForCausalLM.initialize_vllm_model(hf_config, "mesh", 1, max_seq_len=8192)
     with pytest.raises(vllm_adapter.Qwen38VLLMError, match="max-num-seqs 1"):
         vllm_adapter.Qwen38ForCausalLM.initialize_vllm_model(hf_config, "mesh", 2, max_seq_len=8192)
     with pytest.raises(vllm_adapter.Qwen38VLLMError, match="optimizations"):

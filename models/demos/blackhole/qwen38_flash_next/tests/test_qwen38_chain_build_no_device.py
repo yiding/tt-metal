@@ -32,8 +32,13 @@ def config(**overrides) -> build.Qwen38ChainConfig:
     return build.Qwen38ChainConfig(**fields)
 
 
-def plan(streamed: bool = True, slabs=(2048, 512), **overrides) -> build.Qwen38ChainPlan:
-    return build.chain_plan(config(**overrides), streamed_wanted=lambda: streamed, slab_rows_from_env=lambda: slabs)
+def plan(streamed: bool = True, slabs=(2048, 512), pipeline: bool = False, **overrides) -> build.Qwen38ChainPlan:
+    return build.chain_plan(
+        config(**overrides),
+        streamed_wanted=lambda: streamed,
+        slab_rows_from_env=lambda: slabs,
+        chunk_pipeline_on=lambda: pipeline,
+    )
 
 
 def server_derivation(*, mtp, sampling, lanes, prepare_only, streamed_wanted, slabs, device_accept=False):
@@ -110,10 +115,19 @@ def test_no_device_construct_kwargs_are_construct_chains_parameters() -> None:
 
 
 @pytest.mark.skipif(not HYBRID, reason="the hybrid chain's streamed prefill")
-def test_no_device_one_queue_moves_the_uploads_to_queue_zero_and_turns_off_the_mtp_early_read() -> None:
+def test_no_device_one_queue_turns_off_the_streamed_prefill_and_the_mtp_early_read() -> None:
+    # V4: the streamed prefill's queue-0 upload form failed on hardware (slot reuse in the grouped prefetch), so one
+    # queue runs the eager pass-major prefill: no streamed prefill, no slab forms
     one = plan(command_queues=1, mtp=4)
-    assert (one.command_queues, one.streamed_prefill_cq, one.mtp_ple_early) == (1, 0, False)
-    assert one.notes  # the slower form is named
+    assert (one.command_queues, one.streamed_prefill_cq, one.mtp_ple_early) == (1, None, False)
+    assert (one.streamed_prefill, one.hybrid_slabs, one.slab_rows) == (False, (), None)
+    assert one.construct_kwargs()["streamed_prefill_cq"] is None
+    assert any("streamed prefill is off" in note for note in one.notes)  # the slower form is named
+    # ... and the eager prefill failed with the chunk pipeline on (V4): one queue needs QWEN38_CHUNK_PIPELINE=0
+    with pytest.raises(build.Qwen38ChainConfigError, match="QWEN38_CHUNK_PIPELINE=0"):
+        plan(command_queues=1, pipeline=True)
+    assert plan(command_queues=2, pipeline=True).streamed_prefill  # two queues: the streamed prefill, as served
+    assert plan(command_queues=1, streamed=False, pipeline=True).command_queues == 1  # nothing turned off: no refusal
     two = plan(command_queues=2, mtp=4)
     assert (two.command_queues, two.streamed_prefill_cq, two.mtp_ple_early) == (2, 1, True)
     plain = plan(command_queues=1, streamed=False)

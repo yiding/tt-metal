@@ -461,8 +461,8 @@ def test_replayer_queues_between_after_the_cut_segments_and_before_the_read(fake
         cut = [("execute", 102)]
         if read_cq:
             cut += [("record", 0), ("execute", 103), ("between",), ("wait", 1, ("event", 0)), ("read", "rb32[0]", 1)]
-        else:
-            cut += [("execute", 103), ("between",), ("read", "rb32[0]")]
+        else:  # one queue (U22): the read first, so it does not wait for what ``between`` queues
+            cut += [("execute", 103), ("read", "rb32[0]"), ("between",)]
         tail = [("execute", 104)]
     else:
         cut = [("execute", 102)]
@@ -472,6 +472,21 @@ def test_replayer_queues_between_after_the_cut_segments_and_before_the_read(fake
             cut += [("between",), ("read", "rb32[0]")]
         tail = [("execute", 103)]
     assert fake_ttnn.events == [*cut, ("routed", 32), image, ("write", "routed_input[32]"), *tail]
+
+
+def test_pipelined_chunk_captures_take_the_overlapped_form_without_a_read_queue(fake_ttnn) -> None:
+    """V4 / U22: with one queue (or the decode overlap off) the decode recorder is not overlapped; the pipelined chunk
+    captures get an overlapped recorder on the same queue (their head pieces go at the resume cuts, where the gathered
+    hidden and the routing are released), the unpipelined ones keep the decode recorder."""
+
+    split = chunk_pipeline.Qwen38ChunkPipelineSplit(32, (16,), 16)
+    plain = segments.Qwen38SegmentRecorder("mesh", cq_id=0, overlap=False, clock_ns=lambda: 7)
+    overlapped = segments.Qwen38SegmentRecorder("mesh", cq_id=0, overlap=True)
+    assert chunk_pipeline.chunk_recorder(overlapped, split) is overlapped
+    assert chunk_pipeline.chunk_recorder(plain, None) is plain
+    chunk = chunk_pipeline.chunk_recorder(plain, split)
+    assert chunk is not plain and chunk.overlap and chunk.cq_id == 0 and chunk.mesh_device == "mesh"
+    assert chunk.clock_ns() == 7 and chunk.cut_observer is None and not chunk.release_before_resume
 
 
 def test_pipelined_handle_checks_its_layout_and_replays_whole(fake_ttnn, monkeypatch, expect_error) -> None:

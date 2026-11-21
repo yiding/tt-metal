@@ -346,7 +346,8 @@ class Qwen38SegmentReplayer:
     A host-routed cut followed by its ``resume`` cut (an overlapped capture): the segment between them (the shared
     expert, gate, reduce-scatter) is enqueued right away; the readback is read on ``read_cq_id`` behind an event of the
     segment before the cut (a second queue: the read does not wait for the shared expert), the routed sum written on
-    ``cq_id`` behind the shared expert's segment. With ``read_cq_id == cq_id`` the read waits for both segments."""
+    ``cq_id`` behind the shared expert's segment. With ``read_cq_id == cq_id`` the read waits for both segments (and a
+    ``between`` callback is called after the read, so the read does not wait for what it queues)."""
 
     def __init__(
         self,
@@ -417,10 +418,14 @@ class Qwen38SegmentReplayer:
             event = None if self.read_cq_id == self.cq_id else ttnn.record_event(self.mesh_device, cq_id=self.cq_id)
             self._enqueue(trace.trace_ids[index])
             index += 1
+            if event is None:
+                # one queue (U22): a read queued behind ``between``'s work would wait for it, so read first (behind the
+                # shared expert) and queue ``between`` before the host's routed sum: the device runs it meanwhile
+                self.service_host_routed(cut, read_cq_id=self.read_cq_id, after_read=between)
+                continue
             if between is not None:
                 between()
-            if event is not None:
-                ttnn.wait_for_event(self.read_cq_id, event)
+            ttnn.wait_for_event(self.read_cq_id, event)
             self.service_host_routed(cut, read_cq_id=self.read_cq_id)
 
     def _enqueue(self, trace_id) -> None:
@@ -429,9 +434,16 @@ class Qwen38SegmentReplayer:
         self.counters.enqueue_ns += self.clock_ns() - started
         self.counters.segments += 1
 
-    def service_host_routed(self, cut: Qwen38SegmentCut, *, read_cq_id: int | None = None) -> None:
+    def service_host_routed(
+        self,
+        cut: Qwen38SegmentCut,
+        *,
+        read_cq_id: int | None = None,
+        after_read: Callable[[], None] | None = None,
+    ) -> None:
         """Read the cut's readback (blocking: completes the segment before it), compute the routed sum on the host and
-        write it into the cut's ``routed_input`` (queued on ``cq_id`` behind the segments enqueued so far)."""
+        write it into the cut's ``routed_input`` (queued on ``cq_id`` behind the segments enqueued so far).
+        ``after_read`` is called right after the read (before the routed sum)."""
 
         from models.demos.blackhole.qwen38_flash_next.ttnn.moe import (
             host_routed_image,
@@ -443,6 +455,10 @@ class Qwen38SegmentReplayer:
         started = clock()
         host = ttnn.to_torch(cut.readback_local, cq_id=self.cq_id if read_cq_id is None else read_cq_id)
         read = clock()
+        if after_read is not None:
+            after_read()
+            started += clock() - read  # the read's time without the callback's
+            read = clock()
         hidden, indices, scores = unpack_host_routed_readback(host, cut.rows)
         out = self._routed_out.get(cut.rows)
         if out is None:

@@ -53,6 +53,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.segments import (
     PAUSE,
     RESUME,
     Qwen38SegmentError,
+    Qwen38SegmentRecorder,
     Qwen38SegmentReplayer,
     Qwen38SegmentedTrace,
 )
@@ -551,6 +552,21 @@ class Qwen38DramRegions:
                 )
 
 
+def chunk_recorder(recorder: Qwen38SegmentRecorder, split: Qwen38ChunkPipelineSplit | None) -> Qwen38SegmentRecorder:
+    """The recorder for the chunk traces' captures: ``recorder`` (the decode captures'), or for a pipelined capture
+    with a non-overlapped ``recorder`` (one command queue, or the decode overlap off) an overlapped one on its queue.
+
+    The pipeline queues the next chunk's head piece at a host-routed cut; in the non-overlapped form the shared expert
+    still reads the gathered hidden and the routing (L1) after that cut, so the head piece would overwrite them (V4:
+    "3 L1 block(s) ... alive at the cut 'moe layer 35'" with the streamed prefill off). The overlapped form releases
+    them before its resume cut, where the head piece goes; the replayer reads on the same queue then (the read before
+    the head piece is queued)."""
+
+    if split is None or recorder.overlap:
+        return recorder
+    return Qwen38SegmentRecorder(recorder.mesh_device, cq_id=recorder.cq_id, overlap=True, clock_ns=recorder.clock_ns)
+
+
 # ------------------------------------------------------------------------------------------------- replay
 
 
@@ -636,6 +652,7 @@ __all__ = [
     "Qwen38DramRegions",
     "Qwen38PipelinedChunkReplay",
     "allocate_filler",
+    "chunk_recorder",
     "chunk_pipeline_from_env",
     "dram_free_blocks",
     "filler_page_bytes",

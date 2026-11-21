@@ -3327,7 +3327,9 @@ class Qwen38TracedChain:
                         for tensor in (chunk.token_row, chunk.ple_rows.embedding_rows, chunk.accepted):
                             if tensor is not None:  # the 128-row chunk has no accept scalar
                                 acknowledge_corruptible(tensor)
-                with resident_owner.segmented(recorder):
+                # U22: a pipelined chunk capture takes the overlapped form also without a read queue
+                chunk_trace_recorder = chunk_pipeline_module.chunk_recorder(recorder, chunk_split)
+                with resident_owner.segmented(chunk_trace_recorder):
                     for attribute, chunk, anchor, extension in (
                         (
                             "chunk_trace_id",
@@ -3347,7 +3349,7 @@ class Qwen38TracedChain:
                         chunk_trace = model.capture_prefill_chunk_segmented(
                             chunk,
                             state,
-                            recorder=recorder,
+                            recorder=chunk_trace_recorder,
                             guard=lambda label: resident_decode.forbid_trace_body_host_io_and_sync(
                                 phase=f"chat {label}"
                             ),

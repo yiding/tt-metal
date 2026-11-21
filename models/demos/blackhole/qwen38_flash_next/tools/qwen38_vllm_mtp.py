@@ -12,7 +12,13 @@ vLLM's speculative config::
     TT_MODEL_CLASS_OVERRIDES=Qwen4ExpForConditionalGeneration=models.demos.blackhole.qwen38_flash_next.tools.\
 qwen38_vllm_mtp:Qwen38MTPForCausalLM
     --speculative-config '{"method": "custom_class", "model": "vllm_tt_plugin.model_owned_drafter",
-                           "num_speculative_tokens": 4}' --no-async-scheduling
+                           "num_speculative_tokens": 4}' --no-async-scheduling \
+    --hf-overrides '{"architectures": ["TTQwen4ExpForConditionalGeneration"]}'
+
+``--hf-overrides`` is needed because vLLM core's ``Qwen4ExpForConditionalGenerationConfig.verify_and_update_config``
+refuses every speculative method but its native ``mtp`` and n-gram ones; it runs while the engine config is built,
+before the plugin renames the architecture, and the TT architecture name skips it. (Without the speculative config
+the class refuses its first verify-mode decode with an error naming the missing config.)
 
 **Mapping.** The chain's pass loop is the contract's verify / propose cycle with no work moved:
 

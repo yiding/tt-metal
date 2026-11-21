@@ -31,7 +31,11 @@ constexpr uint32_t shard_physical_sp = get_compile_time_arg_val(num_common_ct_ar
 // moves from +5 to +6. It must track that block's width or the metadata flag reads an accessor word.
 constexpr auto writer_out_args_probe = TensorAccessorArgs<num_common_ct_args + 6>();
 constexpr uint32_t metadata_args_base = writer_out_args_probe.next_compile_time_args_offset();
-constexpr bool chunk_start_from_metadata = get_compile_time_arg_val(metadata_args_base) != 0;
+// Mode word (as in compute): 0 = host runtime args; 1 = all four bounds from the reader's mailbox (fused ring);
+// 2 = only kv_len from the mailbox (classic kv_len_tensor), with the band split recomputed over it.
+constexpr uint32_t metadata_bounds_mode = get_compile_time_arg_val(metadata_args_base);
+constexpr bool chunk_start_from_metadata = metadata_bounds_mode == 1;
+constexpr bool kv_len_from_metadata = metadata_bounds_mode == 2;
 constexpr uint32_t cb_meta_writer = get_compile_time_arg_val(metadata_args_base + 1);
 
 constexpr uint32_t frag_bytes = tt::constants::TILE_WIDTH * sizeof(uint16_t);  // one bf16 tile row
@@ -224,13 +228,8 @@ void kernel_main() {
     const uint32_t core_id = get_arg_val<uint32_t>(0);
     constexpr uint32_t group_stride = schedule_group_rows;
     constexpr uint32_t num_groups = schedule_groups;
-    const auto schedule = indexer_schedule::for_core<fused_ring_enabled>(
-        core_id,
-        group_stride,
-        {schedule_ring_size, schedule_units, 0, 0, schedule_blocks, schedule_cols, schedule_rotate});
-    const uint32_t row_group0 = schedule.row_group;
-    const uint32_t band0 = schedule.band_start;
-    const uint32_t num_bands = schedule.band_count;
+    const indexer_ring_schedule::Geometry schedule_geometry{
+        schedule_ring_size, schedule_units, 0, 0, schedule_blocks, schedule_cols, schedule_rotate};
     // The common valid length caps columns written per cell (full when unset).
     uint32_t kv_len_tiles = get_common_arg_val<uint32_t>(indexer_common::writer::KvLength);
     // Per-device chunk-start (tiles); runtime so distinct values reuse one program. Only the block-pool
@@ -261,6 +260,22 @@ void kernel_main() {
         straddle_jump_tiles_rt = bounds->straddle_jump_tiles;
         wmeta.pop_front(1);
     }
+    if constexpr (kv_len_from_metadata) {
+        CircularBuffer wmeta(cb_meta_writer);
+        wmeta.wait_front(1);
+        invalidate_l1_cache();
+        kv_len_tiles = CoreLocalMem<volatile IndexerScoreMetadataBounds>(wmeta.get_read_ptr())->kv_len_tiles;
+        wmeta.pop_front(1);
+    }
+    // Same split as reader/compute: over the run-time kv_len bands, else the compile-time one.
+    const auto schedule =
+        kv_len_from_metadata
+            ? indexer_schedule::for_core_units(
+                  core_id, group_stride, schedule_geometry, iscore::units_in_group(k_tiles_per_unit, kv_len_tiles))
+            : indexer_schedule::for_core<fused_ring_enabled>(core_id, group_stride, schedule_geometry);
+    const uint32_t row_group0 = schedule.row_group;
+    const uint32_t band0 = schedule.band_start;
+    const uint32_t num_bands = schedule.band_count;
     const uint32_t chunk_start_keys = chunk_start_tiles * tt::constants::TILE_WIDTH;
     const uint32_t straddle_q_keys = straddle_q_tiles * tt::constants::TILE_WIDTH;
     const uint32_t straddle_jump_keys = straddle_jump_tiles_rt * tt::constants::TILE_WIDTH;

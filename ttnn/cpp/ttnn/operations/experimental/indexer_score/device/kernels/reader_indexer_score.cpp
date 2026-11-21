@@ -641,14 +641,14 @@ void kernel_main() {
     const uint32_t core_id = get_arg_val<uint32_t>(0);
     constexpr uint32_t group_stride = schedule_group_rows;
     constexpr uint32_t num_groups = schedule_groups;
-    const auto schedule = indexer_schedule::for_core<fused_ring_enabled>(
-        core_id,
-        group_stride,
-        {schedule_ring_size, schedule_units, 0, 0, schedule_blocks, schedule_cols, schedule_rotate});
+    const indexer_ring_schedule::Geometry schedule_geometry{
+        schedule_ring_size, schedule_units, 0, 0, schedule_blocks, schedule_cols, schedule_rotate};
+    const auto schedule = indexer_schedule::for_core<fused_ring_enabled>(core_id, group_stride, schedule_geometry);
     const uint32_t row_group0 = schedule.row_group;
-    const uint32_t band0 = schedule.band_start;
-    const uint32_t num_bands = schedule.band_count;
-    constexpr uint32_t max_bands = schedule_max_bands;
+    // The band list is re-dealt below when the classic path reads kv_len from a tensor (row/col/block are not).
+    uint32_t band0 = schedule.band_start;
+    uint32_t num_bands = schedule.band_count;
+    uint32_t max_bands = schedule_max_bands;
     constexpr uint32_t fused_common_base = indexer_common::reader::Count + fused_physical_sp;
     constexpr uint32_t x_base =
         fused_ring_enabled ? fused_common_base + indexer_rt::reader::FusedRingWidth : indexer_common::reader::Count;
@@ -702,6 +702,37 @@ void kernel_main() {
     const auto w_acc = TensorAccessor(w_args, w_addr, bf16_tile_bytes);
 
     Noc noc;
+    // Classic factory with kv_len_tensor: the valid K row count is read from a 1-element DRAM tensor at kernel
+    // start (trace-safe: one capture serves every length), and the k-bands holding valid keys are dealt over
+    // the whole core rectangle (indexer_schedule::for_core_units), so the work shrinks with the length instead
+    // of only being clipped. Compute and writer get kv_len_tiles through their mailboxes and deal the same
+    // split. The causal geometry stays the host runtime args.
+    constexpr bool kv_len_from_tensor = !fused_ring_enabled && metadata_mode;
+    if constexpr (kv_len_from_tensor) {
+        CircularBuffer cb_derived(cb_meta_derived);
+        cb_derived.reserve_back(1);
+        const uint32_t derived_l1 = cb_derived.get_write_ptr();
+        // Lands at the mailbox page base and is consumed before the mailbox words overwrite it.
+        const uint32_t kv_len_rows = trace_metadata::read_metadata_scalar_u32(
+            noc, meta_args, get_common_arg_val<uint32_t>(meta_rt_base), derived_l1);
+        kv_len_tiles = iscore::runtime_kv_len_tiles(kv_len_rows, k_len_tiles);
+        CoreLocalMem<IndexerScoreMetadataBounds> mailbox(derived_l1);
+        mailbox->kv_len_tiles = kv_len_tiles;
+        clobber_all_memory();
+        cb_derived.push_back(1);
+        CircularBuffer cb_wmeta(cb_meta_writer);
+        cb_wmeta.reserve_back(1);
+        CoreLocalMem<IndexerScoreMetadataBounds> wmailbox(cb_wmeta.get_write_ptr());
+        wmailbox->kv_len_tiles = kv_len_tiles;
+        clobber_all_memory();
+        cb_wmeta.push_back(1);
+
+        const uint32_t units = iscore::units_in_group(k_tiles_per_unit, kv_len_tiles);
+        const auto runtime_schedule = indexer_schedule::for_core_units(core_id, group_stride, schedule_geometry, units);
+        band0 = runtime_schedule.band_start;
+        num_bands = runtime_schedule.band_count;
+        max_bands = iscore::widest_cell_bands(units, schedule_blocks, schedule_cols);
+    }
     // The fused path is DSA-only. Keep the invariant compile-time checked without preprocessor-specialized
     // binaries; the regular path may still use head streaming or the single-head fuse.
     static_assert(!fused_ring_enabled || !stream_heads, "fused ring requires all heads resident");
@@ -722,7 +753,9 @@ void kernel_main() {
         span.set_valid_k_len_tiles(kv_len_tiles);
         ShardMajorWorkUnitSpan<block_cyclic, bc_chunk_local, bc_sp, fused_physical_sp> shard_span;
         shard_span.set_valid_k_len_tiles(kv_len_tiles);
-        const uint32_t band_iters = stream_heads ? max_bands : num_bands;
+        // A run-time split can leave this core with no band; it still runs band 0 to join its row's q/w
+        // rendezvous and push the group's q/w for compute to release.
+        const uint32_t band_iters = stream_heads ? max_bands : (kv_len_from_tensor && num_bands == 0) ? 1u : num_bands;
         for (uint32_t phase = 0; phase < num_groups; ++phase) {
             auto ring_schedule = indexer_ring_schedule::for_lane<
                 fused_physical_sp,
@@ -783,15 +816,16 @@ void kernel_main() {
                 } else {
                     const uint32_t band = band_i;
                     const bool real_band = band < num_bands;
+                    // Resident q/w are multicasted once at each core's first band. This must
+                    // happen even if that core's band falls past kv_len (or, with a run-time split,
+                    // the core owns no band), since another column may still be waiting at the
+                    // shared row rendezvous.
+                    if (band == 0 && !stream_heads && !fuse_single && (real_band || kv_len_from_tensor)) {
+                        read_q_rows(noc, q_acc, q_row_start, q_dir);
+                        read_w_group(noc, w_acc, q_row_start, q_dir);
+                    }
                     if (real_band) {
                         span.set(group, band0 + band);
-                        // Resident q/w are multicasted once at each core's first band. This must
-                        // happen even if that core's band falls past kv_len, since another column
-                        // may still be waiting at the shared row rendezvous.
-                        if (band == 0 && !stream_heads && !fuse_single) {
-                            read_q_rows(noc, q_acc, q_row_start, q_dir);
-                            read_w_group(noc, w_acc, q_row_start, q_dir);
-                        }
                         // Head streaming emits the q blocks below even for an empty K band; the
                         // compute kernel drains them before moving to the next band.
                         if (span.k_tiles() != 0) {

@@ -102,6 +102,15 @@ void bind_indexer_score(nb::module_& mod) {
                 across ALL sp*tp devices (linear chip = sp_coord*tp + tp_coord), so only the invP key
                 remap moves to (sp*tp, block_cyclic_chunk_local/tp) -- the causal geometry is unchanged.
                 Needs block_cyclic_chunk_local divisible by tp with a tile-aligned quotient.
+            kv_len_tensor: optional ttnn.Tensor. The trace-safe form of kv_len: a 1-element UINT32
+                ROW_MAJOR DRAM interleaved tensor on q's device holding the number of valid K rows. Read
+                on-device at every dispatch, so one captured trace serves every length; the value is
+                rounded up to whole tiles and clamped to [32, T]. Unlike kv_len, the k-bands below the
+                length are dealt over the whole core grid, so the cost follows the length rather than the
+                allocation. Output columns at/after ceil32(value) are NOT written (stale); consumers must
+                stay below the bound. The caller keeps chunk_start_idx inside the valid prefix (not
+                checkable on the host). Mutually exclusive with kv_len; not supported with the fused ring.
+                Only its presence is part of the program hash.
 
         Returns: score [B, 1, Sq, T] bf16 row-major; future/pad columns -inf.
         )doc",
@@ -119,7 +128,8 @@ void bind_indexer_score(nb::module_& mod) {
         nb::arg("seq_shard_axes") = std::nullopt,
         nb::arg("block_cyclic_sp_axis") = std::nullopt,
         nb::arg("block_cyclic_chunk_local") = std::nullopt,
-        nb::arg("block_cyclic_cache_tp_sharded") = false);
+        nb::arg("block_cyclic_cache_tp_sharded") = false,
+        nb::arg("kv_len_tensor") = nb::none());
 
     ttnn::bind_function<"indexer_score_msa", "ttnn.experimental.">(
         mod,

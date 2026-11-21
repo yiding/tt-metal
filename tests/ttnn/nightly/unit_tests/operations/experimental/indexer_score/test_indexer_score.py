@@ -608,6 +608,142 @@ def test_indexer_score_rejects_bad_kv_len(device, expect_error):
             )
 
 
+# ---- run-time kv_len (kv_len_tensor): device scalar, run-time band split, trace-safe ---------------------------
+# (id, heads, dim, sq, t, chunk_start, q_chunk, k_chunk, head_group, kv_lens). kv_lens may be unaligned (the op
+# rounds up to a whole tile) and include the full T.
+KV_TENSOR_CASES = [
+    ("resident", 64, 128, 64, 512, 0, 32, 32, 0, [32, 100, 256, 512]),
+    ("stream", 64, 128, 64, 512, 0, 32, 32, 8, [32, 100, 256, 512]),
+    ("chunked_k", 64, 128, 64, 512, 0, 32, 128, 0, [32, 100, 256, 512]),
+    ("qc2", 64, 128, 64, 512, 0, 64, 32, 16, [32, 100, 256, 512]),
+    # 12 q-tile groups: two group phases per core and a k-multicast column; at short lengths most cores own no band.
+    ("phases", 8, 128, 384, 512, 0, 32, 32, 0, [32, 64, 480, 512]),
+    # A decode-shaped call: one query tile whose row 0 sees the whole cache (chunk_start = T - 32), the bands
+    # replicated over the grid's row-blocks. The length is the written prefix of a much larger allocation.
+    ("decode", 2, 128, 32, 8224, 8192, 32, 32, 0, [1, 33, 512, 2048, 8224]),
+]
+KV_TENSOR_IDS = [c[0] for c in KV_TENSOR_CASES]
+
+
+def _uint32_scalar(device, value):
+    """The 1-element UINT32 ROW_MAJOR DRAM tensor kv_len_tensor takes."""
+    return ttnn.from_torch(
+        torch.tensor([value], dtype=torch.int64).to(torch.uint32),
+        dtype=ttnn.uint32,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+
+
+def _tile_ceil(n):
+    return -(-n // ttnn.TILE_SIZE) * ttnn.TILE_SIZE
+
+
+@pytest.mark.parametrize(
+    "case_id, heads, dim, sq, t, chunk_start, q_chunk, k_chunk, head_group, kv_lens", KV_TENSOR_CASES, ids=KV_TENSOR_IDS
+)
+def test_indexer_score_kv_len_tensor(
+    device, case_id, heads, dim, sq, t, chunk_start, q_chunk, k_chunk, head_group, kv_lens
+):
+    """kv_len_tensor scores only the first ceil32(value) columns, dealing those bands over the whole grid. Those
+    columns are BITWISE the full-length call's (the per-column math does not depend on the work split), match the
+    reference, and equal the host kv_len call's; changing the value does not recompile."""
+    cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=q_chunk, k_chunk_size=k_chunk, head_group_size=head_group)
+    q, k, w = make_inputs(heads, dim, sq, t, seed=31)
+    q_dev, k_dev, w_dev = to_device(q, device), to_device(k, device), to_device(w, device)
+
+    def run(**kwargs):
+        return ttnn.to_torch(
+            ttnn.experimental.indexer_score_dsa(
+                q_dev, k_dev, w_dev, chunk_start_idx=chunk_start, program_config=cfg, **kwargs
+            )
+        )
+
+    full = run()
+    kv_dev = _uint32_scalar(device, kv_lens[0])
+    entries = None
+    outs = {}
+    for kv_len in kv_lens:
+        host_value = ttnn.from_torch(torch.tensor([kv_len], dtype=torch.int64).to(torch.uint32), dtype=ttnn.uint32)
+        ttnn.copy_host_to_device_tensor(host_value, kv_dev)
+        outs[kv_len] = run(kv_len_tensor=kv_dev)
+        if entries is None:
+            entries = device.num_program_cache_entries()
+    assert device.num_program_cache_entries() == entries, "changing kv_len_tensor's value recompiled"
+    for kv_len, out in outs.items():
+        n = _tile_ceil(kv_len)
+        assert torch.equal(out[..., :n], full[..., :n]), f"kv_len {kv_len}: written columns differ from the full call"
+        ref = indexer_score_dsa_ref(q, k[:, :, :n, :], w, chunk_start)
+        assert_indexer_match(out[..., :n], ref, sq, n)
+        if chunk_start < n:  # the host kv_len requires the chunk to begin inside the prefix
+            host = run(kv_len=n)
+            assert torch.equal(out[..., :n], host[..., :n]), f"kv_len {kv_len}: differs from host kv_len"
+
+
+@pytest.mark.parametrize("device_params", [{"trace_region_size": 4 << 20}], indirect=True)
+def test_indexer_score_kv_len_tensor_trace(device):
+    """One captured trace serves every length: the value is read on-device at replay, so updating the tensor in
+    place between replays changes the scored extent (decode shape, row 0 sees the whole cache)."""
+    heads, dim, sq, t, chunk_start = 2, 128, 32, 4128, 4096
+    q, k, w = make_inputs(heads, dim, sq, t, seed=37)
+    q_dev, k_dev, w_dev = to_device(q, device), to_device(k, device), to_device(w, device)
+    full = ttnn.to_torch(ttnn.experimental.indexer_score_dsa(q_dev, k_dev, w_dev, chunk_start_idx=chunk_start))
+    kv_dev = _uint32_scalar(device, t)
+
+    def score():
+        return ttnn.experimental.indexer_score_dsa(
+            q_dev, k_dev, w_dev, chunk_start_idx=chunk_start, kv_len_tensor=kv_dev
+        )
+
+    ttnn.deallocate(score())  # compile outside the capture
+    trace_id = ttnn.begin_trace_capture(device, cq_id=0)
+    out_dev = score()
+    ttnn.end_trace_capture(device, trace_id, cq_id=0)
+    try:
+        for kv_len in [4128, 64, 1000, 32, 4096, 2048]:
+            host = ttnn.from_torch(torch.tensor([kv_len], dtype=torch.int64).to(torch.uint32), dtype=ttnn.uint32)
+            ttnn.copy_host_to_device_tensor(host, kv_dev)
+            ttnn.execute_trace(device, trace_id, cq_id=0, blocking=True)
+            n = _tile_ceil(kv_len)
+            out = ttnn.to_torch(out_dev)
+            assert torch.equal(out[..., :n], full[..., :n]), f"replay at kv_len {kv_len} differs"
+    finally:
+        ttnn.release_trace(device, trace_id)
+
+
+def test_indexer_score_kv_len_tensor_rejects(device, expect_error):
+    """kv_len_tensor: exclusive with kv_len, a 1-element UINT32 row-major DRAM tensor, no block-max-pool."""
+    c = KV_LEN
+    q, w, k = _kv_len_inputs()
+    q_dev, w_dev, k_dev = to_device(q, device), to_device(w, device), to_device(k, device)
+    kv_dev = _uint32_scalar(device, 128)
+    with expect_error(RuntimeError, "mutually exclusive"):
+        ttnn.experimental.indexer_score_dsa(
+            q_dev, k_dev, w_dev, chunk_start_idx=c["chunk_start"], kv_len=128, kv_len_tensor=kv_dev
+        )
+    bad_dtype = ttnn.from_torch(
+        torch.tensor([128], dtype=torch.int32),
+        dtype=ttnn.int32,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    with expect_error(RuntimeError, "UINT32"):
+        ttnn.experimental.indexer_score_dsa(
+            q_dev, k_dev, w_dev, chunk_start_idx=c["chunk_start"], kv_len_tensor=bad_dtype
+        )
+    two = ttnn.from_torch(
+        torch.tensor([128, 1], dtype=torch.int64).to(torch.uint32),
+        dtype=ttnn.uint32,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    with expect_error(RuntimeError, "exactly 1 element"):
+        ttnn.experimental.indexer_score_dsa(q_dev, k_dev, w_dev, chunk_start_idx=c["chunk_start"], kv_len_tensor=two)
+
+
 @pytest.mark.parametrize("case_id, heads", GLX_CASES, ids=GLX_IDS)
 def test_indexer_score_determinism(device, case_id, heads):
     """Determinism on the deployments (sp_rank 7, bf16 q + bfp8 k). The op feeds a downstream top-k, so any

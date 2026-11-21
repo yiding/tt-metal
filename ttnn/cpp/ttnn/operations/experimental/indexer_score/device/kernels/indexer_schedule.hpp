@@ -38,4 +38,14 @@ inline constexpr CoreSchedule for_core(
     }
     return {row, col, block, row % group_rows, start, count};
 }
+
+// Run-time contiguous split (classic factory with kv_len_tensor): the for_core<false> arithmetic over the
+// first `units` k-bands, the ones that hold valid keys this dispatch, instead of the compile-time band
+// count. Every core of the rectangle reads the same scalar, so reader, compute and writer agree on each
+// core's (band_start, band_count). Cores past the valid bands get band_count 0.
+inline CoreSchedule for_core_units(
+    uint32_t core_id, uint32_t group_rows, indexer_ring_schedule::Geometry geometry, uint32_t units) {
+    geometry.units_per_shard = units;
+    return for_core<false>(core_id, group_rows, geometry);
+}
 }  // namespace indexer_schedule

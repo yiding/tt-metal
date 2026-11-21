@@ -167,6 +167,13 @@ struct tensor_args_t {
     // mirroring TtIndexer's own host formula. Mutually exclusive with the scalar cache_batch_idx.
     std::optional<Tensor> cache_batch_idx_tensor{std::nullopt};
     bool has_cache_slot_metadata() const { return cache_batch_idx_tensor.has_value(); }
+    // TRACE-SAFE valid KV length (classic factory only): a 1-element UINT32 row-major DRAM tensor holding the
+    // number of valid K rows, read on-device at every dispatch. The run-time form of attrs.kv_len (mutually
+    // exclusive with it): the reader clamps it to [1 tile, T] and the k-bands below it are dealt over the
+    // whole core rectangle, so the cost follows the length while one captured program serves every value.
+    // Output columns at/after ceil32(value) are not written. Only presence is hashed.
+    std::optional<Tensor> kv_len_tensor{std::nullopt};
+    bool has_kv_len_metadata() const { return kv_len_tensor.has_value(); }
 };
 
 using tensor_return_value_t = Tensor;

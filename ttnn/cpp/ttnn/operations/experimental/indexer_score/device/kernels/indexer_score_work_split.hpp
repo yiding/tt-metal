@@ -116,4 +116,20 @@ constexpr uint32_t banded_core_count(uint32_t groups, uint32_t bands, uint32_t g
            cols_for_bands(bands, grid_x);
 }
 
+/** Widest cell's band count over `bands` k-bands split contiguously over num_blocks row-blocks x cols columns:
+ *  the head-streaming q-mcast pad target (every core of a row runs this many band iterations so the row
+ *  rendezvous stays uniform). Shared by the factory (compile-time split) and the kernels (run-time split). */
+constexpr uint32_t widest_cell_bands(uint32_t bands, uint32_t num_blocks, uint32_t cols) {
+    const uint32_t bands_in_widest_block = (bands + num_blocks - 1) / num_blocks;
+    return (bands_in_widest_block + cols - 1) / cols;
+}
+
+/** k-tiles valid this dispatch from a run-time K row count (kv_len_tensor): ceil to whole tiles, clamped
+ *  to [1, k_len_tiles]. A 0 count still scores one tile so the schedule is never empty. */
+constexpr uint32_t runtime_kv_len_tiles(uint32_t kv_len_rows, uint32_t k_len_tiles) {
+    const uint32_t tiles = (kv_len_rows + 31u) / 32u;
+    const uint32_t at_least_one = tiles == 0 ? 1u : tiles;
+    return at_least_one < k_len_tiles ? at_least_one : k_len_tiles;
+}
+
 }  // namespace ttnn::operations::experimental::indexer_score

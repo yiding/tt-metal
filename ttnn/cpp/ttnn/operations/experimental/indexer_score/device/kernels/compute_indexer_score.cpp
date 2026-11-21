@@ -53,7 +53,12 @@ constexpr uint32_t shard_physical_sp = get_compile_time_arg_val(num_common_ct_ar
 // Metadata-derived causal values arrive through a reader-produced mailbox because compute cannot issue
 // NoC reads. Appended after main's shard block, so both factories push these last. #55617 inserted
 // shard_key_stripes ahead of the physical SP size, so these moved from +10/+11 to +11/+12.
-constexpr bool chunk_start_from_metadata = get_compile_time_arg_val(num_common_ct_args + 11) != 0;
+// Mode word: 0 = host runtime args; 1 = all four bounds from the mailbox (fused ring chunk-start metadata);
+// 2 = only kv_len from the mailbox (classic factory kv_len_tensor) -- the causal geometry stays the host
+// runtime args and the band split is recomputed over the run-time kv_len (indexer_schedule::for_core_units).
+constexpr uint32_t metadata_bounds_mode = get_compile_time_arg_val(num_common_ct_args + 11);
+constexpr bool chunk_start_from_metadata = metadata_bounds_mode == 1;
+constexpr bool kv_len_from_metadata = metadata_bounds_mode == 2;
 constexpr uint32_t cb_meta_derived = get_compile_time_arg_val(num_common_ct_args + 12);
 
 // k-cols sharing ONE dest acquire in the blocked-custom mul (dest-bounded). One unpack context per head
@@ -486,14 +491,8 @@ void kernel_main() {
     const uint32_t core_id = get_arg_val<uint32_t>(0);
     constexpr uint32_t group_stride = schedule_group_rows;
     constexpr uint32_t num_groups = schedule_groups;
-    const auto schedule = indexer_schedule::for_core<fused_ring_enabled>(
-        core_id,
-        group_stride,
-        {schedule_ring_size, schedule_units, 0, 0, schedule_blocks, schedule_cols, schedule_rotate});
-    const uint32_t row_group0 = schedule.row_group;
-    const uint32_t band0 = schedule.band_start;
-    const uint32_t num_bands = schedule.band_count;
-    constexpr uint32_t max_bands = schedule_max_bands;
+    const indexer_ring_schedule::Geometry schedule_geometry{
+        schedule_ring_size, schedule_units, 0, 0, schedule_blocks, schedule_cols, schedule_rotate};
     // Valid KV length in tiles: caps each cell's valid cols (mask suffix grows over the tail). Full when
     // unset (dense path unchanged). Hash-excluded.
     uint32_t kv_len_tiles = get_common_arg_val<uint32_t>(indexer_common::compute::KvLength);
@@ -516,7 +515,29 @@ void kernel_main() {
         straddle_jump_tiles = ckernel::read_tile_value(cb_meta_derived, 0, indexer_score_straddle_jump_tiles_word);
         cb_derived.pop_front(1);
     }
-    if (num_groups == 0 || num_bands == 0) {
+    if constexpr (kv_len_from_metadata) {
+        // Only kv_len is run-time here; the causal geometry stays the host runtime args read above.
+        CircularBuffer cb_derived(cb_meta_derived);
+        cb_derived.wait_front(1);
+        kv_len_tiles = ckernel::read_tile_value(cb_meta_derived, 0, indexer_score_kv_len_tiles_word);
+        cb_derived.pop_front(1);
+    }
+    // Run-time split: the bands holding valid keys this dispatch, dealt over the whole rectangle. The
+    // compile-time split otherwise (byte-identical to the host's).
+    const uint32_t split_units =
+        kv_len_from_metadata ? iscore::units_in_group(k_tiles_per_unit, kv_len_tiles) : schedule_units;
+    const auto schedule =
+        kv_len_from_metadata ? indexer_schedule::for_core_units(core_id, group_stride, schedule_geometry, split_units)
+                             : indexer_schedule::for_core<fused_ring_enabled>(core_id, group_stride, schedule_geometry);
+    const uint32_t row_group0 = schedule.row_group;
+    const uint32_t band0 = schedule.band_start;
+    const uint32_t num_bands = schedule.band_count;
+    const uint32_t max_bands = kv_len_from_metadata
+                                   ? iscore::widest_cell_bands(split_units, schedule_blocks, schedule_cols)
+                                   : schedule_max_bands;
+    // A core with no valid band still pops its group's q/w credits below (the reader pushes them for the row's
+    // q-mcast rendezvous), so only the compile-time split may return early here.
+    if (num_groups == 0 || (num_bands == 0 && !kv_len_from_metadata)) {
         return;
     }
 
@@ -724,6 +745,14 @@ void kernel_main() {
         }
         // Group's units are done: release its resident q/w block. The reader always pushes the group; when every
         // unit is kv-empty, no compute path dereferences q/w, so pop_front returns that credit without a wait.
+        if constexpr (kv_len_from_metadata) {
+            // Run-time split: a core may own no band at all, yet the reader still pushes q/w for the row's
+            // rendezvous. Wait for them (already resident when a band ran) so the pop never runs ahead of the push.
+            CircularBuffer(cb_w).wait_front(w_group_tiles);
+            if constexpr (!stream_heads) {
+                q.wait_front(q_group_tiles);
+            }
+        }
         CircularBuffer(cb_w).pop_front(w_group_tiles);  // gates waited in the mul/scale phase
         if constexpr (!stream_heads) {
             q.pop_front(q_group_tiles);

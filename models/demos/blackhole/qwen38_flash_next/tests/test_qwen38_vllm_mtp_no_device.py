@@ -3,9 +3,11 @@
 
 """V7: MTP speculative decoding under vLLM on a scripted MTP chain (no device; vLLM and the plugin optional).
 
-The fake chain models the pass loop's contract: a pass feeds ``[t, d_1 .. d_k]``, decides the greedy acceptance,
-defers its commit to the next pass or the leave (which may commit fewer rows), and assembles the next pass's tokens
-with a drafter that is right for a position-dependent number of drafts. ``PluginLoop`` drives the adapter the way
+The fake chain models the pass loop's contract: a pass feeds ``[t, d_1 .. d_k]``, decides the greedy acceptance (or
+hands the server's sampled decision its candidate rows: ``spread``), defers its commit to the next pass or the leave
+(which may commit fewer rows), and assembles the next pass's tokens with a drafter that is right for a
+position-dependent number of drafts. On the spread chain the chat server's own ``Qwen38ChatSession.complete`` is the
+sampled reference. ``PluginLoop`` drives the adapter the way
 vllm-tt-plugin's runner does on one sequence (ordinary decode after a prefill, verify when drafts are published or an
 accepted count is unresolved, the greedy accept walk, a proposal after every decode step, the request's stop decided
 after the step). With the plugin importable (the vLLM venv) its own value types, accept walk and admission are used.
@@ -19,7 +21,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from models.demos.blackhole.qwen38_flash_next.chat import EOS_TOKEN_IDS, IM_END_ID, VOCAB_SIZE
+from models.demos.blackhole.qwen38_flash_next.chat import EOS_TOKEN_IDS, IM_END_ID, TOKENIZER_SIZE, VOCAB_SIZE
 from models.demos.blackhole.qwen38_flash_next.tests.test_qwen38_vllm_no_device import (
     CONTEXT,
     FakeChain,
@@ -28,10 +30,15 @@ from models.demos.blackhole.qwen38_flash_next.tests.test_qwen38_vllm_no_device i
     next_token,
     prefill,
     prompt,
+    sampled_params,
+    server_parameters,
 )
+from models.demos.blackhole.qwen38_flash_next.tools import qwen38_sampling as sampling_step
 from models.demos.blackhole.qwen38_flash_next.tools import qwen38_vllm as vllm_adapter
 from models.demos.blackhole.qwen38_flash_next.tools import qwen38_vllm_mtp as mtp_adapter
 from models.demos.blackhole.qwen38_flash_next.tools.qwen38_chat_session import Qwen38ChatChainError, Qwen38ChatSession
+from models.demos.blackhole.qwen38_flash_next.ttnn.mtp_v2 import Qwen38TTNNVerifyHeadReadback
+from models.demos.blackhole.qwen38_flash_next.ttnn.sampling import Qwen38CandidateRow
 
 K = mtp_adapter.MTP_DEPTH
 
@@ -111,18 +118,44 @@ def draft_hits(position: int) -> int:
     return (position * 7 + 3) % (K + 1)
 
 
+def spread_logits(history: list[int]) -> torch.Tensor:
+    """The spread chain's model: bf16 logits (as fp32) spread over the vocabulary, the one-hot fake model's token
+    lifted well above the rest (so its drafts are often, not always, accepted), the LM head's padding rows low."""
+
+    generator = torch.Generator().manual_seed((sum(history) * 31 + len(history) * 7) % (1 << 31))
+    logits = torch.randn(VOCAB_SIZE, generator=generator) * 2.0
+    logits[next_token(history)] += 7.0
+    logits = logits.to(torch.bfloat16)
+    logits[TOKENIZER_SIZE:] = -30.0
+    return logits.to(torch.float32)
+
+
 class FakeMTP:
     def __init__(self) -> None:
         self.drafts = K
         self.chain = None
+        self.sampled = True  # the split verify is captured (the vLLM chain: mtp and sampling)
+        self.device_accept = False
+
+    def counters(self) -> dict[str, int]:  # the server's per-request MTP report (Qwen38ChatSession.complete)
+        return {}
+
+    def summary(self, *, since=None) -> dict[str, int]:
+        return {}
 
 
 class FakeMTPChain(FakeChain):
-    """``inputs`` are the committed rows; a pass's rows wait in ``pending`` for the next pass or the leave."""
+    """``inputs`` are the committed rows; a pass's rows wait in ``pending`` for the next pass or the leave.
 
-    def __init__(self, *, room: int = CONTEXT) -> None:
-        super().__init__(device_sampler=False)
+    ``spread``: every TAIL and every verify row carry :func:`spread_logits` of their history, a pass with a ``decide``
+    hook (a sampled request) hands it the rows' candidate rows and takes its alignment as the pass's columns."""
+
+    def __init__(self, *, room: int = CONTEXT, spread: bool = False) -> None:
+        super().__init__(device_sampler=False, spread=spread)
         self.mtp = FakeMTP()
+        self.decide = None
+        self.full_rows: torch.Tensor | None = None
+        self.decisions: list[tuple[int, int]] = []  # (accepted, x*) of every host-decided pass
         self.room = room
         self.pending: list[int] | None = None  # the uncommitted rows of the last pass
         self.passes: list[tuple[int, tuple[int, ...], int]] = []  # (position, fed, accepted)
@@ -135,12 +168,36 @@ class FakeMTPChain(FakeChain):
     def mtp_pass_fits(self, position: int) -> bool:
         return (position & ~31) + 64 <= self.room
 
+    def _spread_tail(self, residue: int) -> None:
+        self.last_logits = spread_logits(self.inputs)
+        self.sampling.logits[residue] = self.last_logits.clone()
+        self.row = int(self.last_logits.argmax())
+
+    def mtp_read_full_logits_rows(self) -> torch.Tensor:
+        return self.full_rows.clone()
+
     def _pass(self, fed: list[int]):
         history = list(self.inputs)
-        argmaxes = [next_token(history + fed[: index + 1]) for index in range(K + 1)]
+        if self.spread:
+            rows = [spread_logits(history + fed[: index + 1]) for index in range(K + 1)]
+            argmaxes = [int(row.argmax()) for row in rows]
+        else:
+            argmaxes = [next_token(history + fed[: index + 1]) for index in range(K + 1)]
         accepted = 0
         while accepted < K and fed[accepted + 1] == argmaxes[accepted]:
             accepted += 1
+        if self.decide is not None:
+            # the split verify: the head's candidate rows to the host decision, its alignment the pass's columns
+            assert self.spread, "a host-decided pass needs the spread chain's distributions"
+            self.full_rows = torch.stack(rows)
+            candidate_rows = torch.cat(
+                [Qwen38CandidateRow.emulate(row.to(torch.bfloat16)).to_host_row().reshape(1, -1) for row in rows]
+            )
+            head = Qwen38TTNNVerifyHeadReadback(accepted, argmaxes[accepted], tuple(argmaxes), candidate_rows)
+            decision = self.decide(list(fed), head)
+            accepted, argmaxes = decision.accepted, list(decision.alignment_tokens)
+            assert argmaxes[accepted] == decision.next_token and len(argmaxes) == K + 1
+            self.decisions.append((accepted, decision.next_token))
         self.passes.append((len(history), tuple(fed), accepted))
         self.pending = fed[: accepted + 1]
         # the drafter: right for draft_hits(next position) drafts after t', then off by one
@@ -156,9 +213,10 @@ class FakeMTPChain(FakeChain):
         self.log.append(f"pass:{len(history)}:{accepted}")
         return SimpleNamespace(accepted=accepted, argmaxes=tuple(argmaxes) + (0,) * 27, tokens=tuple(fed))
 
-    def mtp_enter(self, first_token, ple_context):
+    def mtp_enter(self, first_token, ple_context, *, decide=None):
         assert self.mtp.chain is None, "the pass loop is already active"
         assert self.guard_depth == 0, "the mode switch synchronizes: not under the loop guard"
+        self.decide = decide
         drafts = self.bootstrap_drafts or [0] * K
         return self._pass([first_token, *drafts])
 
@@ -172,8 +230,8 @@ class FakeMTPChain(FakeChain):
         self.inputs.extend(self.pending[:committed_rows])
         assert position == len(self.inputs)
         self.leaves.append(committed_rows)
-        self.pending, self.mtp.chain = None, None
-        self.row = next_token(self.inputs)
+        self.pending, self.mtp.chain, self.decide = None, None, None
+        self.row = int(spread_logits(self.inputs).argmax()) if self.spread else next_token(self.inputs)
         return (self.inputs[-1], self.inputs[-2] if len(self.inputs) > 1 else 0)
 
     def execute_head(self, residue: int) -> None:
@@ -181,11 +239,22 @@ class FakeMTPChain(FakeChain):
         super().execute_head(residue)
 
 
-def make_mtp_adapter(*, room: int = CONTEXT):
-    chain = FakeMTPChain(room=room)
+def make_mtp_adapter(*, room: int = CONTEXT, spread: bool = False, settings=None):
+    chain = FakeMTPChain(room=room, spread=spread)
     session = Qwen38ChatSession(chain, None, prefill_mode="chunked")
     sequence = vllm_adapter.Qwen38VLLMSequence(session)
-    return mtp_adapter.Qwen38MTPForCausalLM(sequence), chain
+    return mtp_adapter.Qwen38MTPForCausalLM(sequence, settings=settings), chain
+
+
+def server_sampled_mtp(ids, max_tokens, parameters, *, room: int = CONTEXT, stop_ids=()):
+    """The chat server's sampled MTP request (``_generate_mtp`` with ``accept_pass``) on a fresh spread chain."""
+
+    chain = FakeMTPChain(room=room, spread=True)
+    session = Qwen38ChatSession(chain, None, prefill_mode="chunked")
+    request = sampling_step.Qwen38SamplingRequest(parameters=parameters)
+    completion = session.complete(list(ids), max_tokens, stop_ids=tuple(stop_ids), sampling=request)
+    assert request.mtp_drafting == "drafted"
+    return list(completion.token_ids), request, chain
 
 
 def reference(history: list[int], steps: int) -> list[int]:
@@ -204,13 +273,17 @@ class PluginLoop:
         self.short_drafts = dict(short_drafts or {})  # step index -> num_valid_drafts cap (the runner's length cap)
         self.steps: list[str] = []
 
-    def request(self, ids, max_tokens, *, stop_ids=(), abort_after=None, greedy=True):
-        """``greedy=False``: a sampled request, which the plugin host-samples (no device sampling parameters)."""
+    def request(self, ids, max_tokens, *, stop_ids=(), abort_after=None, greedy=True, params=None):
+        """``greedy=False``: a sampled request the plugin host-samples (no device sampling parameters). ``params``: a
+        device-routed row's sampling parameters (a sampled one is speculable: ``spec_ids_are_sampled``)."""
 
         adapter = self.adapter
-        params = greedy_params() if greedy else None
+        if params is None and greedy:
+            params = greedy_params()
+        device = params is not None
+        self.sampling_record = None
         out = prefill(adapter, ids, sampling_params=params)[0]
-        output = [int(out.reshape(-1)[0]) if greedy else int(out[0, -1].argmax())]
+        output = [int(out.reshape(-1)[0]) if device else int(out[0, -1].argmax())]
         drafts: list[int] = []
         counts = 1
         step = 0
@@ -244,7 +317,7 @@ class PluginLoop:
                 self.steps.append(f"verify:{len(drafts)}:{counts}")
             else:
                 result = decode(adapter, output[-1], position, sampling_params=params)
-                new = [int(result.reshape(-1)[0]) if greedy else int(result[0, -1].argmax())]
+                new = [int(result.reshape(-1)[0]) if device else int(result[0, -1].argmax())]
                 counts = 1
                 self.steps.append("decode")
             output.extend(new)
@@ -259,7 +332,7 @@ class PluginLoop:
             )
             assert proposal.draft_token_ids.dtype == torch.int32 and tuple(proposal.draft_token_ids.shape) == (1, K)
             offered = int(proposal.num_valid[0])
-            drafts = [int(value) for value in proposal.draft_token_ids[0, :offered]] if greedy else []
+            drafts = [int(value) for value in proposal.draft_token_ids[0, :offered]] if device else []
             step += 1
         # vLLM's stop check after the step: cut at a stop token, then at max_tokens
         for index, token in enumerate(output):
@@ -267,6 +340,7 @@ class PluginLoop:
                 output = output[: index + 1]
                 break
         output = output[:max_tokens]
+        self.sampling_record = adapter.sequence.sampling_request
         adapter.release_request(0)
         return output
 
@@ -448,6 +522,164 @@ def test_no_device_mtp_sampled_request_decodes_plainly_then_greedy_drafts_again(
     assert chain.passes
 
 
+# -- sampled MTP (V9): the server's sampled pass loop ---------------------------------------------------------------
+
+SAMPLED = [
+    dict(temperature=0.7, top_k=20, top_p=0.95, seed=7),
+    dict(temperature=1.0, top_k=32, top_p=1.0, seed=123),
+    dict(temperature=0.6, top_k=5, top_p=0.8, seed=2**40),
+]
+SAMPLED_IDS = ["t0.7-k20-p0.95", "t1-k32", "t0.6-k5-p0.8"]
+
+
+@pytest.mark.parametrize("parameters", SAMPLED, ids=SAMPLED_IDS)
+@pytest.mark.parametrize("length,max_tokens", [(40, 2), (70, 48), (300, 96)])
+def test_no_device_mtp_sampled_stream_is_the_servers_token_for_token(parameters, length, max_tokens, caplog) -> None:
+    ids = prompt(length, seed=length + 1)
+    expected, server_request, server_chain = server_sampled_mtp(ids, max_tokens, server_parameters(**parameters))
+    adapter, chain = make_mtp_adapter(spread=True)
+    loop = PluginLoop(adapter)
+    with caplog.at_level("INFO", logger="vllm.qwen38_flash_next"):
+        tokens = loop.request(ids, max_tokens, params=sampled_params(**parameters))
+    assert tokens == expected
+    request = loop.sampling_record
+    assert request.parameters == server_parameters(**parameters) and request.mtp_drafting == "drafted"
+    # the same device passes, fed the same blocks, decided alike (the server may run one pass past max_tokens)
+    assert chain.passes == server_chain.passes[: len(chain.passes)]
+    assert chain.decisions == server_chain.decisions[: len(chain.decisions)]
+    if max_tokens > 2:
+        assert any(step.startswith("verify:4") for step in loop.steps)
+        assert any(accepted > 0 for accepted, _ in chain.decisions)  # drafts accepted by the sampled decision
+        assert any(accepted < K for accepted, _ in chain.decisions)  # and rejected: x* drawn without the draft
+        assert len(chain.passes) < max_tokens - 1
+        assert adapter.mtp.stats.rollbacks == 0
+        assert request.mtp.as_dict() == server_request.mtp.as_dict() or len(chain.passes) < len(server_chain.passes)
+    messages = [record.getMessage() for record in caplog.records]
+    assert sum("the server's sampled MTP pass loop" in message for message in messages) == 1
+    assert not any("host loop (the device sampler refuses" in message for message in messages)
+
+
+def test_no_device_mtp_sampled_verify_answers_with_the_decision() -> None:
+    """A sampled verify's ids are the host decision ``[d_1 .. d_a, x*]`` then the placeholder: the plugin's walk stops
+    at ``x*`` and commits exactly the decision."""
+
+    adapter, chain = make_mtp_adapter(spread=True)
+    params = sampled_params()
+    ids = prompt(90, seed=31)
+    first = int(prefill(adapter, ids, sampling_params=params)[0].reshape(-1)[0])
+    second = int(decode(adapter, first, len(ids), sampling_params=params).reshape(-1)[0])
+    assert adapter.mtp.sampled and chain.decisions
+    block = torch.full((1, K + 1), -1, dtype=torch.int32)
+    block[0, 0] = second  # the step's committed token
+    proposal = adapter.propose_draft_tokens(
+        K, block, torch.tensor([[len(ids) + 1 + i for i in range(K + 1)]]), torch.tensor([1]), hidden=None
+    )
+    drafts = [int(value) for value in proposal.draft_token_ids[0]]
+    assert int(proposal.num_valid[0]) == K
+    verify = adapter.decode_forward(
+        tokens=torch.tensor([[second, *drafts]], dtype=torch.int32),
+        start_pos=torch.tensor([[len(ids) + 1 + i for i in range(K + 1)]], dtype=torch.int32),
+        num_valid_drafts=torch.tensor([K], dtype=torch.int32),
+        accepted_counts=torch.tensor([1], dtype=torch.int32),
+        spec_mode="argmax_ids",
+        sampling_params=params,
+        reload_inputs=True,
+    )
+    accepted, x_star = chain.decisions[-1]
+    ids_out = [int(value) for value in verify.argmax_ids[0]]
+    assert ids_out == drafts[:accepted] + [x_star] + [-1] * (K - accepted)
+    if accepted < K:
+        assert x_star != drafts[accepted]
+    committed, count = plugin_spec.accept_greedy_drafts(
+        verify.argmax_ids, torch.tensor([drafts], dtype=torch.int32), torch.tensor([K], dtype=torch.int32)
+    )
+    assert int(count[0]) == accepted + 1 and [int(v) for v in committed[0, : accepted + 1]] == ids_out[: accepted + 1]
+
+
+def test_no_device_mtp_sampled_no_room_falls_back_to_the_servers_sampled_steps() -> None:
+    parameters = SAMPLED[0]
+    ids = prompt(150, seed=32)
+    expected, _, _ = server_sampled_mtp(ids, 60, server_parameters(**parameters), room=192)
+    adapter, chain = make_mtp_adapter(room=192, spread=True)
+    assert PluginLoop(adapter).request(ids, 60, params=sampled_params(**parameters)) == expected
+    assert adapter.mtp.stats.one_row_steps > 0 and chain.passes
+
+
+def test_no_device_mtp_sampled_lifecycle_stop_abort_continuation() -> None:
+    """A stop token, an abort mid-request and a continuation, each with sampled MTP: every request's tokens are what a
+    fresh device gives the same request (the settled device state is invisible), the first the server's."""
+
+    parameters = SAMPLED[0]
+    adapter, chain = make_mtp_adapter(spread=True)
+    loop = PluginLoop(adapter)
+    first = prompt(200, seed=33)
+    full, _, _ = server_sampled_mtp(first, 60, server_parameters(**parameters))
+    stop = full[25]
+    expected, _, _ = server_sampled_mtp(first, 60, server_parameters(**parameters), stop_ids=(stop,))
+    adapter.mtp.stop_ids = (stop,)  # the session's stop ids (EOS) in production; the fake's stop here
+    out = loop.request(first, 60, stop_ids=(stop,), params=sampled_params(**parameters))
+    assert out == full[: full.index(stop) + 1] == expected
+    # the continuation extends the device state through the stop token; a sampled request on it
+    second = first + out + prompt(12, seed=34)
+    out2 = loop.request(second, 40, params=sampled_params(seed=11))
+    fresh, _ = make_mtp_adapter(spread=True)
+    assert out2 == PluginLoop(fresh).request(second, 40, params=sampled_params(seed=11))
+    assert adapter.sequence.last_prefill.reuse == "extends"
+    # abort after a few steps, then a greedy continuation of what was delivered
+    third = second + out2 + prompt(9, seed=35)
+    partial = loop.request(third, 80, abort_after=3, params=sampled_params(seed=12))
+    assert adapter.mtp.run is not None  # the last pass is pending
+    fourth = third + partial + prompt(5, seed=36)
+    out4 = loop.request(fourth, 30)
+    fresh, _ = make_mtp_adapter(spread=True)
+    assert out4 == PluginLoop(fresh).request(fourth, 30)
+    assert adapter.sequence.last_prefill.reuse == "extends"
+
+
+def test_no_device_mtp_sampled_then_greedy_then_sampled_alternate() -> None:
+    adapter, chain = make_mtp_adapter(spread=True)
+    loop = PluginLoop(adapter)
+    ids = prompt(80, seed=37)
+    sampled = loop.request(ids, 30, params=sampled_params())
+    greedy = loop.request(ids, 30)
+    fresh, _ = make_mtp_adapter(spread=True)
+    assert greedy == PluginLoop(fresh).request(ids, 30)
+    assert loop.request(ids, 30, params=sampled_params()) == sampled  # same seed, same tokens
+    assert sampled != greedy
+
+
+def test_no_device_mtp_instance_routes_sampled_rows_to_the_device() -> None:
+    """``max_device_top_k`` 32 on the instance (the host loop serves them, the chain has no device sampler);
+    ``QWEN38_VLLM_DEVICE_SAMPLER=0`` keeps sampled rows on vLLM's host sampler (MTP off for them)."""
+
+    adapter, _ = make_mtp_adapter()
+    assert adapter.model_capabilities["max_device_top_k"] == 32
+    assert type(adapter).model_capabilities["max_device_top_k"] == 32  # the registered class's declaration
+    settings = SimpleNamespace(device_sampler=False, warmup_smoke=True)
+    off, _ = make_mtp_adapter(settings=settings)
+    assert off.model_capabilities["max_device_top_k"] == 0
+    assert mtp_adapter.device_row_kind(None) == "host"
+    assert mtp_adapter.device_row_kind(greedy_params()) == "greedy"
+    assert mtp_adapter.device_row_kind(sampled_params()) == "sampled"
+    for overrides, message in ((dict(presence_penalty=[0.5]), "penalt"), (dict(top_k=[0]), "top_k 0")):
+        params = sampled_params()
+        vars(params).update(overrides)
+        with pytest.raises(vllm_adapter.Qwen38VLLMError, match=message):
+            mtp_adapter.device_row_kind(params)
+
+
+def test_no_device_mtp_a_verify_of_a_host_sampled_row_is_refused() -> None:
+    adapter, chain = make_mtp_adapter()
+    with pytest.raises(vllm_adapter.Qwen38VLLMError, match="host-sampled"):
+        adapter.decode_forward(
+            tokens=torch.zeros((1, K + 1), dtype=torch.int32),
+            start_pos=torch.arange(K + 1, dtype=torch.int32).reshape(1, -1),
+            num_valid_drafts=torch.tensor([0], dtype=torch.int32),
+            spec_mode="argmax_ids",
+            sampling_params=None,
+        )
+
+
 def test_no_device_mtp_without_a_speculative_config_is_refused_at_the_second_decode() -> None:
     adapter, chain = make_mtp_adapter()
     ids = prompt(50, seed=17)
@@ -524,7 +756,9 @@ def test_no_device_mtp_capabilities_and_spec_plan(cls, monkeypatch) -> None:
     assert capabilities["spec_requirements"] == ["device_propose", "hidden_feed", "checkpoint_mtp"]
     assert capabilities["spec_hidden_handoff"] == ["on_device"]
     assert capabilities["supports_async_decode"] is False
-    assert "spec_ids_are_sampled" not in capabilities and "output_tokens_per_step" not in capabilities
+    # a device-sampled verify answers with the pass's sampled decision (V9): the plugin's id walk then certifies it
+    assert capabilities["spec_ids_are_sampled"] is True and capabilities["supports_sample_on_device"] is True
+    assert "output_tokens_per_step" not in capabilities
     config = SimpleNamespace(speculative_config=SimpleNamespace(method="mtp"))
     plan = cls.spec_plan(config, 1, 4)
     assert isinstance(plan, plugin_spec.SpecPlan)
@@ -596,7 +830,7 @@ def _plugin_serves_checkpoint_mtp() -> bool:
 
 @pytest.mark.skipif(
     not _plugin_serves_checkpoint_mtp(),
-    reason="the plugin's mtp admission needs vllm_tt_plugin with checkpoint_mtp (the vLLM venv, plugin q38fn/vllm-mtp2)",
+    reason="the mtp admission needs vllm_tt_plugin with checkpoint_mtp (the vLLM venv, plugin q38fn/vllm-mtp2)",
 )
 def test_no_device_mtp_plugin_admission_resolves_the_plan() -> None:
     """The plugin's own admission of vLLM's ``mtp`` method against the registered class (as vLLM builds it: the

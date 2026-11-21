@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
-"""MTP speculative decoding under vLLM (M3 tasks V7, V9): :class:`Qwen38MTPForCausalLM`, depth 4, greedy.
+"""MTP speculative decoding under vLLM (M3 tasks V7, V9): :class:`Qwen38MTPForCausalLM`, depth 4, greedy and sampled.
 
 The class is :class:`~models.demos.blackhole.qwen38_flash_next.tools.qwen38_vllm.Qwen38ForCausalLM` on the chat
 server's MTP chain (``mtp=4``, sampling captured, host sampler: the server's TP1 / TP2 default), served through
@@ -21,13 +21,14 @@ config time (the chain's traces are captured for depth 4).
 
 * A device pass (``mtp_step``) commits the previous pass's accepted rows, verifies ``[t, d_1 .. d_4]``, decides the
   acceptance on the device and drafts the next pass's ``[t', d_1' .. d_4']`` (read back with the verify row, no extra
-  read). ``decode_forward`` runs one pass per verify call and answers with the pass's 5 argmax columns; the plugin's
-  greedy accept walk compares the same columns with the same drafts, so it accepts exactly what the device accepted.
+  read). ``decode_forward`` runs one pass per verify call and answers with the pass's decision ``[d_1 .. d_a, t']``
+  padded to 5 columns; the plugin's accept walk compares them with the same drafts and stops at ``t'`` (which never
+  equals the draft it replaced), so it accepts exactly what the pass accepted.
 * ``propose_draft_tokens`` runs nothing on the device: it returns the drafts the last pass already assembled, after
   checking that the plugin committed as many tokens as the device did.
 * The first decode step after a prefill is the plugin's ordinary ``[1, 1]`` decode (``supports_narrow_decode``):
-  greedy, it is answered by the chain's bootstrap pass (``mtp_enter``, the server's first pass), whose first
-  column is the step's token (a drafter-answered ordinary decode; contract section 4d).
+  greedy or sampled, it is answered by the chain's bootstrap pass (``mtp_enter``, the server's first pass), whose
+  first column is the step's token (a drafter-answered ordinary decode; contract section 4d).
 * A count mismatch (the plugin committed fewer tokens than the device accepted: a short ``num_valid_drafts`` near
   ``max_model_len``, or the bootstrap's placeholder drafts matching) is resolved by leaving verify mode with that
   many rows (``mtp_leave`` rolls the rest back) and declining to draft (``num_valid`` 0); the next step bootstraps
@@ -38,9 +39,17 @@ config time (the chain's traces are captured for depth 4).
   ``_mtp_settle`` would (through a stop token; else the last delivered token is left unconsumed), the rest rolled
   back, and the prompt then meets the device state by the usual prefix rule.
 
-Sampled or penalized requests (and logprobs) are not speculable on an ``argmax_ids``-only plan: the plugin sends them
-as ordinary decodes, which this class serves on the 1-row path with the plugin's host sampler (MTP off for that
-request). The MTP chain has no device sampler (the server refuses ``--device-sampler`` with ``--mtp``).
+**Sampled requests** (task V9) take the chat server's sampled pass loop (``_generate_mtp`` with
+``sampling_step.accept_pass``). The instance declares ``max_device_top_k`` 32, so the plugin routes a row with a
+nonzero temperature, ``top_k`` in ``[1, 32]``, no penalty and no logprobs to the device; the MTP chain has no device
+sampler, so such a row is sampled on the server's host loop (``Qwen38VLLMSequence.sample``: the candidate row with the
+request's torch generator), and each pass runs the split verify with the host deciding the point-mass acceptance on
+the same generator. The pass answers with the decision's alignment ``[d_1 .. d_a, x*]`` (then padding) as its ids:
+the correction ``x*`` is drawn with the rejected draft excluded, so the plugin's id walk (``spec_ids_are_sampled``)
+stops where the host decision did and commits the same ``a + 1`` tokens, and the request's draws are the server's, in
+the server's order. Rows the plugin keeps on vLLM's host sampler (a penalty, logprobs, ``top_k`` 0 / unset or above
+32, min_p and the other host-only controls) are not speculable: they decode on the 1-row path with MTP off for that
+request, as the server's ``drafting_admission`` refuses them.
 """
 
 from __future__ import annotations
@@ -48,11 +57,13 @@ from __future__ import annotations
 import logging
 import time
 from dataclasses import dataclass, field
-from typing import Any, Sequence
+from functools import partial
+from typing import Any, Callable, Sequence
 
 import torch
 
 from models.demos.blackhole.qwen38_flash_next.chat import EOS_TOKEN_IDS, TOKENIZER_SIZE
+from models.demos.blackhole.qwen38_flash_next.tools import qwen38_sampling as sampling_step
 from models.demos.blackhole.qwen38_flash_next.tools.qwen38_chat_session import Qwen38ChatChainError
 from models.demos.blackhole.qwen38_flash_next.tools.qwen38_vllm import (
     Qwen38ForCausalLM,
@@ -61,6 +72,7 @@ from models.demos.blackhole.qwen38_flash_next.tools.qwen38_vllm import (
     Qwen38VLLMSequence,
     _first,
 )
+from models.demos.blackhole.qwen38_flash_next.ttnn.device_sampler import MAX_TOP_K
 
 logger = logging.getLogger("vllm.qwen38_flash_next.mtp")
 
@@ -71,21 +83,18 @@ ACCEPT_MODE = "argmax_ids"
 PLACEHOLDER_TOKEN_ID = -1  # the plugin's PLACEHOLDER_TOKEN_ID (vllm_tt_plugin.spec_decode)
 
 
-def device_greedy_row(sampling_params: Any) -> bool:
-    """Whether the plugin's device-sampling row is greedy (the only device-routed row on the MTP chain: it has no
-    device sampler, so ``max_device_top_k`` is 0 and sampled rows stay on vLLM's host sampler). A device-routed
-    sampled or penalized row means the plugin's routing changed: refused by name."""
+def device_row_kind(sampling_params: Any) -> str:
+    """How a pass serves this step's row: ``"host"`` (vLLM's host sampler: no pass, the 1-row path), ``"greedy"`` (the
+    fused verify) or ``"sampled"`` (the split verify, decided on the host). A device-routed row the adapter does not
+    sample (a penalty, logprobs, ``top_k`` outside ``[1, 32]``) means the plugin's routing changed: refused by name."""
 
+    if sampling_params is None:
+        return "host"
     row = Qwen38VLLMSamplingRow.from_params(sampling_params)
     why = row.refusal()
     if why is not None:
         raise Qwen38VLLMError(why)
-    if not row.greedy:
-        raise Qwen38VLLMError(
-            f"device sampling of temperature {row.temperature} on the MTP chain (no device sampler; "
-            "max_device_top_k 0 keeps sampled rows on vLLM's host sampler)"
-        )
-    return True
+    return "greedy" if row.greedy else "sampled"
 
 
 def spec_types() -> Any:
@@ -182,6 +191,7 @@ class Qwen38MTPDriver:
     stop_ids: tuple[int, ...] = EOS_TOKEN_IDS
     run: Qwen38MTPRun | None = None
     offered: tuple[int, ...] | None = None
+    sampled: bool = False  # the pass loop decides on the host (a sampled request); set by enter
     proposals_seen: int = 0
     stats: Qwen38MTPStats = field(default_factory=Qwen38MTPStats)
     clock: Any = field(default=time.perf_counter)
@@ -227,9 +237,11 @@ class Qwen38MTPDriver:
 
     # -- device passes ---------------------------------------------------------------------------------------------
 
-    def enter(self, token: int, position: int) -> Qwen38MTPRun:
+    def enter(self, token: int, position: int, decide: Callable[..., Any] | None = None) -> Qwen38MTPRun:
         """1-row mode -> verify mode: the bootstrap pass with row 0 ``token`` (the server's first pass after the
-        prompt); its first column is the next token whatever its placeholder drafts were."""
+        prompt); its first column is the next token whatever its placeholder drafts were. ``decide`` (a sampled
+        request: ``sampling_step.accept_pass`` bound to it) runs the split verify, the host deciding every pass of the
+        loop; None runs the fused greedy verify."""
 
         self._require_live()
         if self.run is not None:
@@ -242,11 +254,15 @@ class Qwen38MTPDriver:
                 self.chain.write_token_row(token)  # the row the server's pass loop starts from (the pending token)
             self.sequence.row_token = None
             # The mode switch synchronizes: outside the loop guard, as the server's _generate_mtp
-            record = self.chain.mtp_enter(token, session.ple_context)
+            if decide is None:
+                record = self.chain.mtp_enter(token, session.ple_context)
+            else:
+                record = self.chain.mtp_enter(token, session.ple_context, decide=decide)
             self.run = self._run_from(record, token, position)
         except BaseException:
             self.sequence.failed = True
             raise
+        self.sampled = decide is not None
         self.offered = None
         self.stats.passes += 1
         self.stats.bootstraps += 1
@@ -270,9 +286,11 @@ class Qwen38MTPDriver:
         if position != self.position:
             raise Qwen38ChatChainError(f"runner position {position} vs device position {self.position}")
         try:
+            # The previous pass's rows are committed first, as the server's loop does: a sampled pass's decision
+            # reads session.committed as the history before its row 0.
+            self.session.committed.extend(run.rows)
             with self.chain.loop_guard():
                 record = self.chain.mtp_step()  # commits the previous pass's rows, then verify + draft
-            self.session.committed.extend(run.rows)
             self.run = self._run_from(record, token, position)
         except BaseException:
             self.sequence.failed = True
@@ -401,13 +419,19 @@ class Qwen38MTPForCausalLM(Qwen38ForCausalLM):
     docstring)."""
 
     # The registered class's declarations (the speculative ones included): the plugin reads them off that class at
-    # config time. The MTP chain has no device sampler, so the instance declares max_device_top_k 0 (sampled rows
-    # stay on vLLM's host sampler: Qwen38ForCausalLM.__init__).
+    # config time.
     model_capabilities = dict(Qwen38ForCausalLM.model_capabilities)
 
-    def __init__(self, sequence: Qwen38VLLMSequence, *, vllm_config: Any = None, prefix: str = "", **kwargs: Any) -> None:
+    def __init__(
+        self, sequence: Qwen38VLLMSequence, *, vllm_config: Any = None, prefix: str = "", **kwargs: Any
+    ) -> None:
         super().__init__(sequence, vllm_config=vllm_config, prefix=prefix, **kwargs)
         self.mtp = Qwen38MTPDriver(sequence, drafts=self.mtp_depth())
+        # The MTP chain has no device sampler (the base then declares 0), yet its sampled rows are the server's: the
+        # host loop on the candidate row, the passes decided on the host (module docstring). top_k in [1, 32] routes
+        # them here; QWEN38_VLLM_DEVICE_SAMPLER=0 keeps every sampled row on vLLM's host sampler instead.
+        if self.settings is None or self.settings.device_sampler:
+            self.model_capabilities["max_device_top_k"] = MAX_TOP_K
 
     @classmethod
     def mtp_depth(cls) -> int:
@@ -435,12 +459,26 @@ class Qwen38MTPForCausalLM(Qwen38ForCausalLM):
         if (spec_mode is None) != (num_valid_drafts is None):
             raise Qwen38VLLMError("spec_mode and num_valid_drafts arrive together (the contract's verify call)")
         sampling_params = kwargs.get("sampling_params")
-        greedy = sampling_params is not None and device_greedy_row(sampling_params)
+        kind = device_row_kind(sampling_params)
+        if kind == "sampled":
+            self._begin_moved_request(sampling_params)
         if spec_mode is None:
-            return self._ordinary_decode(tokens, start_pos, greedy, accepted_counts, kwargs)
-        return self._verify(tokens, start_pos, num_valid_drafts, accepted_counts, spec_mode, greedy, kwargs)
+            return self._ordinary_decode(tokens, start_pos, kind, accepted_counts, kwargs)
+        return self._verify(tokens, start_pos, num_valid_drafts, accepted_counts, spec_mode, kind, kwargs)
 
-    def _ordinary_decode(self, tokens, start_pos, greedy, accepted_counts, kwargs) -> torch.Tensor:
+    def _decide(self, kind: str) -> Callable[..., Any] | None:
+        """The pass loop's decision for this request: None (greedy: the fused verify decides on the device) or the
+        server's ``accept_pass`` bound to the request's sampler state (its generator, its prompt length)."""
+
+        if kind != "sampled":
+            return None
+        request = self.sequence.sampling_request
+        if request is None:
+            raise Qwen38ChatChainError("a sampled row without a sampling request")
+        request.mtp_drafting = "drafted"
+        return partial(sampling_step.accept_pass, self.sequence.session, request, request.prompt_tokens)
+
+    def _ordinary_decode(self, tokens, start_pos, kind, accepted_counts, kwargs) -> torch.Tensor:
         driver = self.mtp
         if accepted_counts is not None and _first(accepted_counts, "accepted_counts") != 1:
             # Only after a multi-token commit shared with a non-speculable row (batch > 1): never on one sequence.
@@ -455,23 +493,25 @@ class Qwen38MTPForCausalLM(Qwen38ForCausalLM):
                 "an ordinary decode while a pass is pending: Qwen38MTPForCausalLM needs vLLM's speculative config "
                 f"--speculative-config '{SPECULATIVE_CONFIG}'"
             )
-        if greedy and driver.pass_fits(position):
+        if kind != "host" and driver.pass_fits(position):
             self._check_decode_kwargs(kwargs)
             started = self.timing.start()
-            run = driver.enter(token, position)
+            run = driver.enter(token, position, self._decide(kind))
             self.timing.step_done(started)
-            return torch.tensor([[run.argmaxes[0]]], dtype=torch.int32)
+            return torch.tensor([[run.emitted[0]]], dtype=torch.int32)
         driver.stats.one_row_steps += 1
         return super().decode_forward(tokens=tokens, start_pos=start_pos, **kwargs)
 
-    def _verify(self, tokens, start_pos, num_valid_drafts, accepted_counts, spec_mode, greedy, kwargs) -> Any:
+    def _verify(self, tokens, start_pos, num_valid_drafts, accepted_counts, spec_mode, kind, kwargs) -> Any:
         types = spec_types()
         driver = self.mtp
         width = driver.drafts + 1
         if spec_mode != ACCEPT_MODE:
             raise Qwen38VLLMError(f"spec_mode {spec_mode!r}: this plan serves {ACCEPT_MODE!r} only")
-        if not greedy:
-            raise Qwen38VLLMError("an argmax_ids verify of a non-greedy row (the plugin keeps those plain)")
+        if kind == "host":
+            raise Qwen38VLLMError(
+                "an argmax_ids verify of a host-sampled row (the plugin certifies device-sampled rows only)"
+            )
         self._check_decode_kwargs(kwargs)
         block = _rows(tokens, "verify tokens", width)
         positions = _rows(start_pos, "verify start_pos", width)
@@ -484,23 +524,38 @@ class Qwen38MTPForCausalLM(Qwen38ForCausalLM):
         token, position, drafts = block[0], positions[0], block[1 : valid + 1]
         started = self.timing.start()
         if driver.run is not None:
+            if (kind == "sampled") != driver.sampled:
+                raise Qwen38VLLMError(
+                    f"a {kind} verify of a pass loop entered {'sampled' if driver.sampled else 'greedy'}"
+                )
             run = driver.step(token, drafts, position)
         elif valid:
             raise Qwen38VLLMError(f"a verify of {valid} drafts in the 1-row mode (none was offered)")
         elif driver.pass_fits(position):
-            run = driver.enter(token, position)  # the step after a rollback (accepted_counts {counts})
+            run = driver.enter(token, position, self._decide(kind))  # the step after a rollback (counts {counts})
         else:
             # No room for a pass: one 1-row step answers column 0 (the only column a draftless walk reads).
             driver.stats.one_row_steps += 1
-            self.sequence.step(token, position)
-            first = self.sequence.read_token()
+            residue = self.sequence.step(token, position)
+            first = self.sequence.read_token() if kind == "greedy" else self.sequence.sample(residue)
             self.timing.step_done(started)
             argmax = torch.full((1, width), PLACEHOLDER_TOKEN_ID, dtype=torch.int32)
             argmax[0, 0] = first
             return types.VerifyOutput(spec_mode=ACCEPT_MODE, argmax_ids=argmax)
         self.timing.step_done(started)
-        argmax = torch.tensor([list(run.argmaxes)], dtype=torch.int32)
+        # The pass's decision [d_1 .. d_a, t'], then PLACEHOLDER_TOKEN_ID: the walk stops at t', which never equals
+        # the draft it replaced (greedy: the argmax that rejected it; sampled: x*, drawn with that draft excluded).
+        argmax = torch.full((1, width), PLACEHOLDER_TOKEN_ID, dtype=torch.int32)
+        argmax[0, : len(run.emitted)] = torch.tensor(run.emitted, dtype=torch.int32)
         return types.VerifyOutput(spec_mode=ACCEPT_MODE, argmax_ids=argmax)
+
+    def _log_route(self, route: str, *, switched: bool = False) -> None:
+        if route != "host-loop":
+            super()._log_route(route, switched=switched)
+            return
+        when = "from this step on" if switched else "request"
+        parameters = sampling_step.parameters_as_dict(self.sequence.sampling_request.parameters)
+        logger.info("qwen38 sampling (%s): the server's sampled MTP pass loop (host-decided), %s", when, parameters)
 
     @staticmethod
     def _check_decode_kwargs(kwargs: dict) -> None:
@@ -572,7 +627,11 @@ class Qwen38MTPForCausalLM(Qwen38ForCausalLM):
         """The request ended: its last pass stays pending until the next prefill settles it (module docstring)."""
 
         if self.timing.last_return is not None:
-            logger.info("qwen38 MTP request: %s", self.mtp.stats.summary())
+            request = self.sequence.sampling_request
+            if request is not None and request.mtp_drafting == "drafted":
+                logger.info("qwen38 MTP request: %s, sampled %s", self.mtp.stats.summary(), request.mtp.as_dict())
+            else:
+                logger.info("qwen38 MTP request: %s", self.mtp.stats.summary())
         super().release_request(slot)
 
     def release_persistent_capture(self) -> None:

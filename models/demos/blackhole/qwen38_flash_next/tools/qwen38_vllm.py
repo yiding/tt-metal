@@ -36,8 +36,8 @@ so ``allocate_kv_cache`` allocates nothing.
   ``--speculative-config '{"method": "mtp", "num_speculative_tokens": 4}'``. This one registered class declares the
   speculative capabilities (``checkpoint_mtp``: the drafter is the checkpoint's own MTP layer, run by the chain) and
   ``initialize_vllm_model`` builds ``qwen38_vllm_mtp.Qwen38MTPForCausalLM`` on the server's MTP chain for such a
-  launch (tasks V7 / V9); without a speculative config it builds this class on the MTP-off chain. :class:`Qwen38VLLMSequence` is the step driver the MTP class extends with
-  verify / propose.
+  launch (tasks V7 / V9), greedy and sampled rows alike; without a speculative config it builds this class on the
+  MTP-off chain. :class:`Qwen38VLLMSequence` is the step driver the MTP class extends with verify / propose.
 
 vLLM imports this module in its registry inspection, frontend, engine and worker processes: nothing here opens a
 device or reads ``sys.argv`` at import. Configuration comes from the environment (:class:`Qwen38VLLMSettings`).
@@ -58,6 +58,7 @@ import torch
 
 from models.demos.blackhole.qwen38_flash_next import vision_splice
 from models.demos.blackhole.qwen38_flash_next.chat import TOKENIZER_SIZE, VOCAB_SIZE
+from models.demos.blackhole.qwen38_flash_next.tools import qwen38_sampling as sampling_step
 from models.demos.blackhole.qwen38_flash_next.tools.qwen38_chain_build import (
     HYBRID_COMMAND_QUEUES,
     TWO_QUEUES_LAUNCH,
@@ -65,7 +66,6 @@ from models.demos.blackhole.qwen38_flash_next.tools.qwen38_chain_build import (
     Qwen38ChainPlan,
     cache_layout,
 )
-from models.demos.blackhole.qwen38_flash_next.tools import qwen38_sampling as sampling_step
 from models.demos.blackhole.qwen38_flash_next.tools.qwen38_chat_session import (
     CHUNK_PREFILL_MIN_ROWS,
     RESIDUE_CLASSES,
@@ -794,6 +794,10 @@ class Qwen38ForCausalLM:
         "supports_spec_decode": True,
         "spec_requirements": ["device_propose", "hidden_feed", "checkpoint_mtp"],
         "spec_hidden_handoff": ["on_device"],
+        # The MTP class answers a device-sampled verify of a sampled row with the server's sampled pass decision
+        # (the accepted drafts, then the correction drawn without the rejected draft): the plugin's id walk then
+        # commits exactly that decision. Read only on a speculating launch.
+        "spec_ids_are_sampled": True,
     }
     decode_input_update_contract = 1
 
@@ -1061,18 +1065,23 @@ class Qwen38ForCausalLM:
         position = _first(start_pos, "start_pos")
         if position < 0:
             raise Qwen38VLLMError("the one decode row is inactive (start_pos -1)")
-        if sampling_params is not None and self.sequence.sampling_request is None:
-            request = sampling_request(Qwen38VLLMSamplingRow.from_params(sampling_params))
-            if request is not None:
-                # host-routed at prefill, device-routed now (a host-only control such as min_tokens went inactive)
-                self.sequence.begin_request(request)
-                self._log_route(self._route(sampling_params), switched=True)
+        self._begin_moved_request(sampling_params)
         self._note_trace_mode(enable_trace)
         started = self.timing.start()
         residue = self.sequence.step(int(tokens[0, 0]), position)
         output = self._output(residue, self._route(sampling_params))
         self.timing.step_done(started)
         return output
+
+    def _begin_moved_request(self, sampling_params: Any) -> None:
+        """A sampled row host-routed at its prefill and device-routed now (a host-only control such as min_tokens went
+        inactive): its sampling request begins before this step."""
+
+        if sampling_params is not None and self.sequence.sampling_request is None:
+            request = sampling_request(Qwen38VLLMSamplingRow.from_params(sampling_params))
+            if request is not None:
+                self.sequence.begin_request(request)
+                self._log_route(self._route(sampling_params), switched=True)
 
     def _route(self, sampling_params: Any) -> str:
         """How this step's row is sampled: ``vllm-host`` (logits to vLLM's sampler), ``greedy`` (device argmax),

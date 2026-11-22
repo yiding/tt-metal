@@ -16,6 +16,9 @@ import pytest
 TP4_ONLY_TEST_MODULES = frozenset(
     {
         "test_candidate_distributions_no_device",
+        # the MTP lanes' verify rows (5 rows per lane, the lane rows state): the MTP lanes stay TP4 only (W14a lifts
+        # the plain lanes); at TP2 this device test did not finish within 30 min
+        "test_gdn_lanes_device",
         "test_mtp_lanes_no_device",
         "test_mtp_sampled_session_no_device",
         "test_qwen38_lanes_server_no_device",

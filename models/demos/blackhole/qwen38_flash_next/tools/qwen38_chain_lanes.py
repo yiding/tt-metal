@@ -44,10 +44,10 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.embedding import (
 )
 from models.demos.blackhole.qwen38_flash_next.ttnn.lanes import Qwen38LaneHostPool, Qwen38TTNNLanePager
 
-# The lanes' decode traces per device (4 residues): the 1-row decode traces' measured reserve (hybrid.py, 192 MiB at
-# TP2, 224 at TP1) plus a quarter for the lane form's extra ops (per-lane bounds and top-k calls); measured after the
-# captures (``trace_dram_bytes_per_bank``).
-LANE_TRACE_RESERVE_MIB = {1: 280, 2: 240, 4: 0}
+# The lanes' decode traces per device (4 residues), kept free by the expert placement. Measured at TP2 B=2
+# (``trace_dram_bytes_per_bank`` x 8 banks): 82 MB at 32k (37 segments), 90 MB at 262k (65 segments); TP1's traces
+# (more host-routed cuts) are not measured yet, so TP1 keeps the 1-row decode reserve (hybrid.py, 224 MiB).
+LANE_TRACE_RESERVE_MIB = {1: 224, 2: 128, 4: 0}
 WARM_TOKEN_IDS = resident_decode.SEQUENTIAL_TRACE_WARM_EMBEDDING_TOKEN_IDS
 
 

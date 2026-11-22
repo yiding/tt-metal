@@ -55,6 +55,7 @@ INDEX_TILE_BYTES = 2048
 INDEX_ROW_TILES = INDEX_WIDTH // fp.TILE
 MASKED_ID = 0xFFFFFFFF
 CORES = 8  # cores 0..7 of core row 0
+TRANSLATE_GRID = 8  # paged_rows_composed: up to 8 x 8 cores, one row each per round
 ZERO_SOURCE = 0xFFFFFFFF
 MAX_PAIRS = 48  # block pairs per copy program (runtime arguments padded to this many)
 SLACK = 128  # L1 alignment slack of the CB regions
@@ -476,14 +477,23 @@ def paged_rows_composed(values, page_table, page_size: int, *, table_row: int = 
     shift = page_shift(page_size)
     row_bytes = width * 4
     out = fp.allocate(shape, ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, values.device())
-    cores = _cores()
+    # one row per core up to TRANSLATE_GRID x TRANSLATE_GRID cores (the slabs' rows, M4 W16c: 8 cores took ~150 us on
+    # the 32-row verify tile), whole core rows of the grid
+    count = min(rows, TRANSLATE_GRID * TRANSLATE_GRID)
+    grid_y = -(-count // TRANSLATE_GRID)
+    grid_x = min(count, TRANSLATE_GRID)
+    count = grid_x * grid_y
+    cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid_x - 1, grid_y - 1))])
     compile_args = [a for t in (values, page_table, out) for a in fp.accessor_args(t)]
     base = [values.buffer_address(), page_table.buffer_address(), out.buffer_address(), rows, table_row, shift]
     kernel = fp.reader_kernel(
         TRANSLATE,
         cores,
         compile_args,
-        [(ttnn.CoreCoord(j, 0), [*base, page_size, j, CORES, row_bytes, width]) for j in range(CORES)],
+        [
+            (ttnn.CoreCoord(j % grid_x, j // grid_x), [*base, page_size, j, count, row_bytes, width])
+            for j in range(count)
+        ],
     )
     cb_bytes = row_bytes + blocks * 4 + 2 * SLACK
     cbs = [fp.cb_descriptor(0, ttnn.uint32, cb_bytes, 1, cores)]

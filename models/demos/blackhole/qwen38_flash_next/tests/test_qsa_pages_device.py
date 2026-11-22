@@ -216,7 +216,8 @@ def test_state_block_round_trip(mesh_device):
 
 @pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
 @pytest.mark.parametrize("device_params", [MESH_PARAMS], indirect=True)
-@pytest.mark.parametrize("rows", [1, 32, 40])
+# 12: a partial second core row of the grid; 130: more rows than the 8 x 8 grid (two rounds)
+@pytest.mark.parametrize("rows", [1, 12, 32, 40, 130])
 def test_paged_rows_composed(mesh_device, rows):
     page_size = 128
     ids = [3, 5, 1, 4, 2]

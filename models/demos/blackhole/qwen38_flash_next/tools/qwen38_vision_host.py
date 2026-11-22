@@ -1,11 +1,17 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
-"""The vision tower on a host torch device (CPU or CUDA) and its benchmark (VS1 survey prototype).
+"""The vision tower on a host torch device (CPU or CUDA): the serving encoder (VS2) and its benchmark (VS1).
 
 The tower is Transformers' ``Qwen4ExpVisionModel`` (SDPA attention, per-image segments) with the checkpoint's 333
 ``model.visual.*`` tensors. Its input is the port's preprocessing (``vision_reference.preprocess_image``: the
 processor's resize, normalization and patch order) and its output the ``[N, 2560]`` BF16 feature rows the chain's
 splice takes (``vision_splice.Qwen38VisionPrompt.features``), so it can stand in for the TP4 device tower.
+
+Serving (:class:`Qwen38VisionEncoder`, used by the vLLM adapter at TP1 / TP2): the device is chosen by a setting
+``auto | cuda | cpu | off`` (``auto``: CUDA when ``torch.cuda.is_available()``, else the CPU), the tower runs in BF16,
+is loaded on the first image (lazy: a text-only server never reads the 333 tensors or touches CUDA), runs one image
+per call on the CPU with ``threads`` intra-op threads (24) and restores the caller's thread count after, and keeps an
+LRU of features by the image's identifier (vLLM's ``mm_identifier``) bounded in bytes.
 
 Benchmark::
 
@@ -19,8 +25,12 @@ import argparse
 import json
 import os
 import statistics
+import threading
 import time
+from collections import OrderedDict
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any, Callable, Mapping, Sequence
 
 import torch
 
@@ -51,20 +61,57 @@ def vision_state_dict(root: str | Path = CHECKPOINT) -> dict[str, torch.Tensor]:
     return tensors
 
 
-class Qwen38HostVisionTower:
-    """Transformers' vision tower on ``device`` in ``dtype``: patches + grid -> ``[N/4, 2560]`` BF16 on the CPU."""
+def hf_vision_config(config: ref.VisionTowerConfig) -> Any:
+    """Transformers' ``Qwen4ExpVisionConfig`` for a reference configuration (tests build tiny towers with it)."""
 
-    def __init__(self, device: str = "cpu", dtype: torch.dtype = torch.bfloat16, root: str | Path = CHECKPOINT):
-        from transformers import AutoConfig
+    from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpVisionConfig
+
+    return Qwen4ExpVisionConfig(
+        depth=config.depth,
+        hidden_size=config.hidden_size,
+        hidden_act="gelu_pytorch_tanh",
+        intermediate_size=config.intermediate_size,
+        num_heads=config.num_heads,
+        in_channels=config.in_channels,
+        patch_size=config.patch_size,
+        spatial_merge_size=config.spatial_merge_size,
+        temporal_patch_size=config.temporal_patch_size,
+        out_hidden_size=config.out_hidden_size,
+        num_position_embeddings=config.num_position_embeddings,
+    )
+
+
+class Qwen38HostVisionTower:
+    """Transformers' vision tower on ``device`` in ``dtype``: patches + grid -> ``[N/4, 2560]`` BF16 on the CPU.
+
+    ``vision_config`` / ``state_dict`` (both or neither) replace the checkpoint's: a Transformers
+    ``Qwen4ExpVisionConfig`` and its tensors keyed without ``model.visual.`` (no-device tests)."""
+
+    def __init__(
+        self,
+        device: str = "cpu",
+        dtype: torch.dtype = torch.bfloat16,
+        root: str | Path = CHECKPOINT,
+        *,
+        vision_config: Any = None,
+        state_dict: Mapping[str, torch.Tensor] | None = None,
+    ):
         from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpVisionModel
 
-        config = AutoConfig.from_pretrained(str(root)).vision_config
-        config._attn_implementation = "sdpa"
-        self.config = ref.VisionTowerConfig.from_checkpoint(root)
+        if (vision_config is None) != (state_dict is None):
+            raise ValueError("vision_config and state_dict come together")
+        self.config = None  # the reference configuration (checkpoint towers)
+        if vision_config is None:
+            from transformers import AutoConfig
+
+            vision_config = AutoConfig.from_pretrained(str(root)).vision_config
+            self.config = ref.VisionTowerConfig.from_checkpoint(root)
+            state_dict = vision_state_dict(root)
+        vision_config._attn_implementation = "sdpa"
         self.device = torch.device(device)
         self.dtype = dtype
-        model = Qwen4ExpVisionModel(config)  # on the CPU: its rotary buffer is computed in __init__
-        model.load_state_dict(vision_state_dict(root), strict=True)
+        model = Qwen4ExpVisionModel(vision_config)  # on the CPU: its rotary buffer is computed in __init__
+        model.load_state_dict(dict(state_dict), strict=True)
         self.model = model.to(device=self.device, dtype=dtype).eval()
 
     @torch.inference_mode()
@@ -74,6 +121,180 @@ class Qwen38HostVisionTower:
         hidden = patches.to(device=self.device, dtype=self.dtype, non_blocking=True)
         out = self.model(hidden, grid_thw.to(self.device)).pooler_output
         return out.to(torch.bfloat16).cpu()
+
+
+# -- serving ----------------------------------------------------------------------------------------------------------
+
+VISION_DEVICES = ("auto", "cuda", "cpu", "off")
+SERVING_DTYPE = torch.bfloat16
+DEFAULT_CPU_THREADS = 24  # the VS1 sweep's best (48 SMT threads never helped); restored to the caller's after a call
+DEFAULT_CACHE_BYTES = 256 << 20  # ~16 images of 1792^2 (16 MB of BF16 features each)
+
+
+class Qwen38VisionEncoderError(ValueError):
+    """A vision setting or input the serving encoder refuses."""
+
+
+def parse_vision_device(value: str | None, *, name: str = "vision device") -> str:
+    """``auto`` (also for unset / empty), ``cuda``, ``cuda:<n>``, ``cpu`` or ``off``."""
+
+    raw = (value or "").strip().lower() or "auto"
+    if raw in VISION_DEVICES or (raw.startswith("cuda:") and raw[5:].isdigit()):
+        return raw
+    raise Qwen38VisionEncoderError(f"{name} must be one of {'|'.join(VISION_DEVICES)} (or cuda:<n>), got {value!r}")
+
+
+def resolve_vision_device(setting: str, *, cuda_available: Callable[[], bool] | None = None) -> str | None:
+    """The torch device a setting serves on: None for ``off``; ``auto`` is ``cuda`` when CUDA is available, else
+    ``cpu``; an explicit ``cuda`` without CUDA is refused (no silent CPU fallback: 20-50x slower)."""
+
+    setting = parse_vision_device(setting)
+    if setting == "off":
+        return None
+    available = torch.cuda.is_available if cuda_available is None else cuda_available
+    if setting == "auto":
+        return "cuda" if available() else "cpu"
+    if setting.startswith("cuda") and not available():
+        raise Qwen38VisionEncoderError(
+            f"vision device {setting}: torch reports no CUDA device (torch {torch.__version__})"
+        )
+    return setting
+
+
+@dataclass
+class Qwen38VisionEncoderStats:
+    """Counters of a serving encoder (logged by its owner)."""
+
+    images: int = 0  # images asked for
+    hits: int = 0  # served from the LRU
+    tower_calls: int = 0
+    tower_s: float = 0.0
+    load_s: float = 0.0
+
+
+class Qwen38VisionEncoder:
+    """The serving tower: device setting, lazy BF16 load, per-call CPU threads, an LRU of features by identifier.
+
+    ``features(identifier, patches, grid_thw)`` returns one image's ``[tokens, 2560]`` BF16 host features (``patches``
+    FP32 ``[N, 1536]`` as the processor emits them, ``grid_thw`` ``[1, 3]`` or ``[3]``). ``identifier`` None skips
+    the cache. ``tower_factory(device, dtype)`` builds the tower (default :class:`Qwen38HostVisionTower` on the
+    checkpoint ``root``); tests pass a tiny one."""
+
+    def __init__(
+        self,
+        setting: str = "auto",
+        *,
+        root: str | Path = CHECKPOINT,
+        threads: int = DEFAULT_CPU_THREADS,
+        cache_bytes: int = DEFAULT_CACHE_BYTES,
+        tower_factory: Callable[[str, torch.dtype], Any] | None = None,
+        cuda_available: Callable[[], bool] | None = None,
+        clock: Callable[[], float] = time.perf_counter,
+    ):
+        self.setting = parse_vision_device(setting)
+        if isinstance(threads, bool) or type(threads) is not int or threads <= 0:
+            raise Qwen38VisionEncoderError(f"vision threads must be a positive int, got {threads!r}")
+        if isinstance(cache_bytes, bool) or type(cache_bytes) is not int or cache_bytes < 0:
+            raise Qwen38VisionEncoderError(f"vision cache bytes must be a non-negative int, got {cache_bytes!r}")
+        self.root = root
+        self.threads = threads
+        self.cache_bytes = cache_bytes
+        self.tower_factory = tower_factory
+        self.cuda_available = cuda_available
+        self.clock = clock
+        self.device: str | None = None  # resolved at the first image
+        self.tower: Any = None
+        self.cache: OrderedDict[str, torch.Tensor] = OrderedDict()
+        self.cached_bytes = 0
+        self.stats = Qwen38VisionEncoderStats()
+        self._lock = threading.Lock()
+
+    @property
+    def enabled(self) -> bool:
+        return self.setting != "off"
+
+    @property
+    def loaded(self) -> bool:
+        return self.tower is not None
+
+    def load(self) -> Any:
+        """Build the tower on its device once (the first image's call does it)."""
+
+        if self.tower is not None:
+            return self.tower
+        device = resolve_vision_device(self.setting, cuda_available=self.cuda_available)
+        if device is None:
+            raise Qwen38VisionEncoderError("image input is off (vision device setting off)")
+        started = self.clock()
+        if self.tower_factory is not None:
+            tower = self.tower_factory(device, SERVING_DTYPE)
+        else:
+            tower = Qwen38HostVisionTower(device, SERVING_DTYPE, self.root)
+        self.stats.load_s = self.clock() - started
+        self.device, self.tower = device, tower
+        return tower
+
+    def cached(self, identifier: str | None) -> torch.Tensor | None:
+        if identifier is None:
+            return None
+        with self._lock:
+            features = self.cache.get(identifier)
+            if features is not None:
+                self.cache.move_to_end(identifier)
+            return features
+
+    def _remember(self, identifier: str | None, features: torch.Tensor) -> None:
+        size = features.numel() * features.element_size()
+        if identifier is None or size > self.cache_bytes:
+            return
+        with self._lock:
+            previous = self.cache.pop(identifier, None)
+            if previous is not None:
+                self.cached_bytes -= previous.numel() * previous.element_size()
+            self.cache[identifier] = features
+            self.cached_bytes += size
+            while self.cached_bytes > self.cache_bytes:
+                _, evicted = self.cache.popitem(last=False)
+                self.cached_bytes -= evicted.numel() * evicted.element_size()
+
+    def features(self, identifier: str | None, patches: torch.Tensor, grid_thw: torch.Tensor) -> torch.Tensor:
+        """One image's ``[tokens, 2560]`` BF16 host features (the LRU's, else the tower's)."""
+
+        self.stats.images += 1
+        hit = self.cached(identifier)
+        if hit is not None:
+            self.stats.hits += 1
+            return hit
+        grid = torch.as_tensor(grid_thw, dtype=torch.long).reshape(-1, 3)
+        if grid.shape[0] != 1:
+            raise Qwen38VisionEncoderError(f"one image per call: grid_thw {tuple(grid.shape)}")
+        patches = torch.as_tensor(patches)
+        expected = int(grid.prod().item())
+        if patches.ndim != 2 or int(patches.shape[0]) != expected:
+            raise Qwen38VisionEncoderError(
+                f"pixel patches {tuple(patches.shape)} for grid {grid.reshape(-1).tolist()} ({expected} patches)"
+            )
+        tower = self.load()
+        previous_threads = torch.get_num_threads()
+        on_cpu = self.device == "cpu"
+        started = self.clock()
+        try:
+            if on_cpu and previous_threads != self.threads:
+                torch.set_num_threads(self.threads)
+            features = tower.features(patches.to(torch.float32), grid)
+        finally:
+            if on_cpu and torch.get_num_threads() != previous_threads:
+                torch.set_num_threads(previous_threads)
+        self.stats.tower_calls += 1
+        self.stats.tower_s += self.clock() - started
+        features = features.to(torch.bfloat16).contiguous()
+        self._remember(identifier, features)
+        return features
+
+    def encode(self, images: Sequence[tuple[str | None, torch.Tensor, torch.Tensor]]) -> list[torch.Tensor]:
+        """``features`` per ``(identifier, patches, grid_thw)``, in order."""
+
+        return [self.features(identifier, patches, grid) for identifier, patches, grid in images]
 
 
 def synthetic_image(side_h: int, side_w: int, seed: int = 0) -> torch.Tensor:

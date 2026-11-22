@@ -289,11 +289,11 @@ def paged_pool_tokens(max_model_len: int, seqs: int) -> int:
 
 
 def launch_paged(max_num_seqs: int | None) -> bool:
-    """The chain's QSA caches as vLLM-addressed pools: QWEN38_QSA_PAGED (default on) at one sequence. A batched launch
-    (W15's plain lanes) keeps the flat caches until the lanes move onto the pools (M4 W14b): a paged chain has no flat
-    lane layout to export."""
+    """The chain's QSA caches as vLLM-addressed pools: QWEN38_QSA_PAGED (default on).  A batched launch (W15's plain
+    lanes) decodes its lanes on the same pools since M4 W14b (row u of the lanes' table = lane u's vLLM block ids) at
+    TP1 / TP2; TP4's lanes stay flat (the wide indexer has no paged form)."""
 
-    return qsa_paged.paged_from_env() and max(int(max_num_seqs or 1), 1) == 1
+    return qsa_paged.paged_from_env() and (max(int(max_num_seqs or 1), 1) == 1 or TP_SIZE != 4)
 
 
 def launch_vllm_config() -> Any:
@@ -342,12 +342,17 @@ def chain_paged_pools(chain: Any) -> Any:
     return getattr(model, "paged_chain", None)
 
 
-def request_block_ids(page_table: Any, paging: qsa_paged.Qwen38QSAPaging) -> list[int] | None:
-    """Row 0 of vLLM's block table as the request's ids (trailing null entries dropped; None without a table)."""
+def request_block_ids(page_table: Any, paging: qsa_paged.Qwen38QSAPaging, row: int = 0) -> list[int] | None:
+    """Row ``row`` of vLLM's block table as that request's ids (trailing null entries dropped; None without a
+    table)."""
 
     if page_table is None:
         return None
-    row = torch.as_tensor(page_table).reshape(-1, torch.as_tensor(page_table).shape[-1])[0].tolist()
+    table = torch.as_tensor(page_table)
+    table = table.reshape(-1, table.shape[-1])
+    if not 0 <= row < table.shape[0]:
+        raise Qwen38VLLMError(f"vLLM's block table has {table.shape[0]} rows, row {row} asked")
+    row = table[row].tolist()
     while row and int(row[-1]) == qsa_paged.NULL_BLOCK:
         row.pop()
     if len(row) > paging.max_blocks:
@@ -1099,9 +1104,9 @@ class Qwen38ForCausalLM:
         for path in cache_layout(settings.cache_root, settings.cache_label).values():
             path.mkdir(parents=True, exist_ok=True)
         prepared = prepare_chain_cpu(config, physical_ids=mesh_record["physical_ids"], identity=identity, marker=marker)
-        if max_batch_size > 1 and qsa_paged.paged_from_env():
-            # the lanes (W15) export flat per-lane caches: the batched chain stays flat until M4 W14b
-            logger.info("qwen38: %d sequences: the flat QSA caches (the paged pools serve one sequence)", max_batch_size)
+        if not launch_paged(max_batch_size) and qsa_paged.paged_from_env():
+            # TP4's lanes (W15) keep flat per-lane caches (the paged lanes are TP1 / TP2, M4 W14b)
+            logger.info("qwen38: %d sequences at TP4: the flat QSA caches", max_batch_size)
             os.environ[qsa_paged.PAGED_ENV] = "0"
         paging = configure_paged_pool(mesh_device)  # before the chain opens: its pools are sized from vLLM's
         # B > 1: the chain opens with the B plain lanes (allocated before the expert placement, captured after the

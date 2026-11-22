@@ -632,7 +632,8 @@ def test_vllm_chain_lanes_compile_the_logits_gather_in_the_warm(monkeypatch):
     monkeypatch.setattr(qwen38_chain_lanes.Qwen38ChainLanes, "warm", warm)
     monkeypatch.setattr(qwen38_chain_lanes.Qwen38ChainLanes, "_epilogue", lambda self, output: ("row", output.logits))
     lanes = batch.vllm_chain_lanes(2)
-    assert isinstance(lanes, qwen38_chain_lanes.Qwen38ChainLanes) and lanes.lanes == 2 and lanes.host_slots == 1
+    # no parked images (M4 W14b): the flat lanes' import keeps its one host slot, the paged lanes have no pager
+    assert isinstance(lanes, qwen38_chain_lanes.Qwen38ChainLanes) and lanes.lanes == 2 and lanes.host_slots == 0
     chain = SimpleNamespace(sampling=SimpleNamespace(read_full_logits_rows=calls.append))
     lanes.warm(chain)
     assert calls == ["logits0"]

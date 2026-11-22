@@ -98,6 +98,9 @@ def main() -> None:
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
 
+    # the MTP lanes keep per-lane flat caches (a batched launch's chain is flat: qwen38_vllm.launch_paged); the B=1
+    # references run on the same chain
+    os.environ["QWEN38_QSA_PAGED"] = "0"
     import ttnn
 
     from models.demos.blackhole.qwen38_flash_next.tools import hardware_profiles, runtime_admission

@@ -314,6 +314,11 @@ class Qwen38ChainMTPLanes:
         self.chain = chain
         self.mesh = mesh = chain.mesh
         self.model = model = chain.built_target.model
+        if getattr(model, "paged_chain", None) is not None:
+            # each lane's generic state would bind the chain's paged pools (one sequence's table): the MTP lanes keep
+            # per-lane flat caches until the lanes move onto the pools (M4 W14b); a batched launch sets
+            # QWEN38_QSA_PAGED=0 (qwen38_vllm.initialize_vllm_model)
+            raise Qwen38ChainMTPLanesError("the MTP lanes need the flat QSA caches: open the chain with QWEN38_QSA_PAGED=0")
         self.forms = ("fused", "split") if mtp.sampled else ("fused",)
         before = _dram_allocated_per_bank(mesh)
         chain_pairs = self._layout_tensors(chain.state, mtp)

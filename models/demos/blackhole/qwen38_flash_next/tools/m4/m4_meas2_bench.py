@@ -76,6 +76,8 @@ def main() -> None:
     parser.add_argument("--moe-layer", type=int, default=0)
     parser.add_argument("--tokens", type=int, default=72)
     parser.add_argument("--prompt", default="json")
+    parser.add_argument("--sweep-only", action="store_true",
+                        help="--transfers: only the baselines and the one-shot size sweep (64 MB x 1..64, both directions)")
     args = parser.parse_args()
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -384,10 +386,6 @@ def transfers(chain, session, mesh, scratch: dict[str, Any], args, *, save_cb, r
             save_cb()
             raise
 
-    for rep in range(3):
-        run_safely(f"base{rep}")
-
-    # 1. one-shot uploads on queue 1 at token 8
     def oneshot(name: str, count: int, cq: int = 1, direction: str = "h2d"):
         def action():
             for _ in range(count):
@@ -395,6 +393,19 @@ def transfers(chain, session, mesh, scratch: dict[str, Any], args, *, save_cb, r
             return False
         return action
 
+    for rep in range(3):
+        run_safely(f"base{rep}")
+
+    if args.sweep_only:
+        # one-shot transfers of 64 MB x n per device on queue 1 at token 8: the decode stall vs the transfer's size
+        for count in (1, 2, 4, 8, 16, 32, 64):
+            for direction in ("d2h", "h2d"):
+                run_safely(f"{direction}_oneshot_{64 * count}MB_cq1", action=oneshot("64MB", count, direction=direction))
+        run_safely("base_end")
+        session.reset()
+        return result
+
+    # 1. one-shot uploads on queue 1 at token 8
     for rep in range(2):
         run_safely(f"h2d_oneshot_2MB_cq1_r{rep}", action=oneshot("2MB", 1))
         run_safely(f"h2d_oneshot_64MB_cq1_r{rep}", action=oneshot("64MB", 1))

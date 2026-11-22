@@ -22,6 +22,7 @@ first (the caller decodes the 0-3 extra single-stream tokens before the import).
 
 from __future__ import annotations
 
+import gc
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Sequence
@@ -207,6 +208,10 @@ class Qwen38ChainLanes:
         ttnn.deallocate(self.candidate_constants.readback_row)
         self.model.release_lane_state(self.state)
         self.state = None
+        # the host slots' pinned pages (the pinned memory cache) go while the mesh's queues still exist
+        self.pool = None
+        gc.collect()
+        ttnn.synchronize_device(mesh)
 
     # ------------------------------------------------------------------ the runtime
 
@@ -227,13 +232,9 @@ class Qwen38ChainLanes:
 
         chain = self.chain
         position = int(chain.position())
-        phases = {
-            layer_state.attention.conv_phase
-            for layer_state in chain.state.layers
-            if isinstance(layer_state.attention, gdn_module.Qwen38TTNNGDNState)
-        }
-        if phases != {position % GDN_RESIDUE_CLASSES}:
-            raise Qwen38ChainLanesError(f"chain ring phases {phases} at position {position}")
+        # The chain's ring slots are those of phase P mod 4 (its trace for residue r was captured at phase r and runs
+        # at P = r mod 4; the host ints of a replayed chain are stale), the lane trace's phase at P: they copy as is (the batch's
+        # shared residue is checked by the position row's reset at begin()).
         pending = int(chain.read_token_row())
         host_slot = self.pool.slots[slot]
         started = self.clock_ns()

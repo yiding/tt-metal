@@ -27,6 +27,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sys
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -234,6 +235,14 @@ def main() -> None:
             report["pairs"].append(entry)
             save()
         report["memory_at_end"] = memory_view(mesh)
+    except BaseException:
+        import traceback
+
+        report["error"] = traceback.format_exc()
+        traceback.print_exc()
+        sys.stdout.flush()
+        sys.stderr.flush()
+        raise
     finally:
         report["load_at_end"] = os.getloadavg()
         save()

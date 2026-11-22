@@ -842,13 +842,17 @@ def test_pass_loop_step_order_and_the_verify_body_are_pinned() -> None:
     assert step_source.index("self.enqueue(self.traces.commit)") < step_source.index("self.replay(self.traces.commit)")
     assert "commit_enqueue" in step_source and "commit_replay" in step_source
     # The verify and the next pass's draft go out back to back; the one readback follows, then the PLE commit.
+    # (W20 stage 2: the host tail after the readback is ``complete_pass``, which the batch pass also calls with its
+    # lane's slice of the batch pass row; the PLE commit stays after the one readback.)
     finish_source = source_segment(MTP_V2_SOURCE, methods["_finish_pass"])
+    complete_source = source_segment(MTP_V2_SOURCE, methods["complete_pass"])
     assert (
         finish_source.index("launch(verify_trace)")
         < finish_source.index("launch(self.traces.draft)")
         < finish_source.index("read_pass_row(self.verify, self.draft)")
-        < finish_source.index("commit_verify_host(")
+        < finish_source.index("self.complete_pass(")
     )
+    assert "commit_verify_host(" in complete_source
     assert "read_verify_output" not in finish_source and "read_verify_output" not in step_source
     # write_verify_inputs delegates the PLE rows; the token row and draft lanes are assembled on device.
     functions = source_functions(MTP_V2_SOURCE)

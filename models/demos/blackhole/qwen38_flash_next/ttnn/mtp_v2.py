@@ -2719,13 +2719,29 @@ class Qwen38TTNNMTPChain:
                     self.model, self.verify, accepted=lanes[0], next_token=lanes[1], first_draft=lanes[2]
                 ),
             )
-        readback, self.next_tokens = self._timed(segments, "readback", lambda: read_pass_row(self.verify, self.draft))
+        readback, next_tokens = self._timed(segments, "readback", lambda: read_pass_row(self.verify, self.draft))
         if lanes is not None and lanes != (
             readback.accepted,
             readback.next_token,
             ZERO_EMBEDDING_TOKEN if readback.first_draft is None else readback.first_draft,
         ):
             raise RuntimeError(f"the early verify lanes {lanes} are not the pass row's verify lanes")
+        return self.complete_pass(tokens, segments, readback, next_tokens, decision, early_rows=early_rows)
+
+    def complete_pass(
+        self,
+        tokens: Sequence[int],
+        segments: dict[str, int],
+        readback: Qwen38TTNNVerifyReadback,
+        next_tokens: Sequence[int],
+        decision: Qwen38TTNNVerifyDecision | None,
+        *,
+        early_rows: Qwen38TTNNPLEEarlyRows | None = None,
+    ) -> Qwen38TTNNMTPPassRecord:
+        """The host side of a pass after its pass row was read: the checks, the PLE context commit, the record and
+        the loop's position (also a batch pass's per-lane completion, ``mtp_batch``)."""
+
+        self.next_tokens = tuple(int(value) for value in next_tokens)
         if readback.first_draft is None:
             raise RuntimeError("the verify readback carries no first draft; the chain needs the alignment rows")
         if decision is not None and (readback.accepted, readback.next_token) != (

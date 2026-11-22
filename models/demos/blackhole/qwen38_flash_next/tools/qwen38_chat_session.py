@@ -2789,6 +2789,12 @@ class Qwen38TracedChain:
         paging = qsa_paged.chain_paging_from_env(model.allocated_context)
         if paging is not None and model.paged_chain is None:
             model.enable_paged_chain(paging).write_chain_ids()
+        chain_pools = model.paged_chain
+        marker(
+            "qsa-flat-caches"
+            if chain_pools is None
+            else f"qsa-paged-pools-bs{chain_pools.paging.page_size}-blocks{chain_pools.paging.num_pages}"
+        )
         state = model.allocate_generic_state()
         chunk_state = None
         long_chunk_state = None

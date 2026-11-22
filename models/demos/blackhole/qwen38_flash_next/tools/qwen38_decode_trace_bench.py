@@ -13,7 +13,8 @@ phases asked for (``--phases``):
   blocking readback reads, CPU routed sums, host images, writes) and the CPU MoE counters;
 * ``devtime``: every residue's segments replayed back to back without servicing the cuts (stale routed sums: run last,
   the state is reset after) -> the device time of one decode step, and each segment alone (blocking);
-* ``sampled``: a seeded sampled request (twice: identical);
+* ``sampled``: a seeded sampled request (twice: identical); with ``--mtp`` the chain then also captures the candidate
+  row and the split verify (the server's sampled MTP chain), so the other phases run on that chain;
 * ``streamed``: long prompts (``--streamed-lengths``, the layer-major streamed prefill), tracked vs untracked
   (:func:`run_streamed`), logits (``--mtp``: token ids) saved to ``streamed-logits.pt``;
 * ``repeat``: second-turn repeatability (:func:`run_repeat`): identical two-turn conversations after ``reset()``, the
@@ -177,6 +178,7 @@ def run_device(args: argparse.Namespace) -> None:
     streamed = not args.no_streamed and streamed_prefill_wanted()
     mesh, _topology = open_partition_b_mesh(lambda phase: None, profile, command_queues=2 if streamed else 1)
     chain = None
+    mtp_sampled = bool(args.mtp) and "sampled" in args.phases
     names = OpNameRecorder() if "profile" in args.phases else None
     try:
         open_started = time.monotonic()
@@ -188,8 +190,11 @@ def run_device(args: argparse.Namespace) -> None:
                 mesh,
                 marker=lambda phase: _log("phase", phase=phase),
                 chunked_prefill=True,
-                sampling=not args.mtp,  # the MTP chain: greedy drafting (U6's long-prompt configuration)
+                # the MTP chain: greedy drafting (U6's long-prompt configuration), unless the sampled phase is asked
+                # for: then the candidate row and the split verify (the server's sampled MTP chain)
+                sampling=not args.mtp or mtp_sampled,
                 mtp=args.mtp or None,
+                mtp_sampled=mtp_sampled,
                 long_chunks=True,
                 slab_rows=(hybrid_slab_rows() or None) if streamed else None,
                 streamed_prefill_cq=1 if streamed else None,
@@ -351,6 +356,7 @@ def run_device(args: argparse.Namespace) -> None:
                 "text": template.tokenizer.decode(texts[0]),
                 "fallbacks": request.clocks.fallbacks,
                 "ms_per_token": None if not completion.tokens_per_second else 1000 / completion.tokens_per_second,
+                "mtp": getattr(completion, "mtp", None),
             }
             _log("sampled", identical=texts[0] == texts[1], text=report["sampled"]["text"][:120])
             save()
@@ -1064,7 +1070,13 @@ def main(argv: list[str] | None = None) -> int:
         help="the continuation's runs in order, e.g. untracked,tracked,tracked (default: tracked,untracked; every run is "
         "eager on the eager chain)",
     )
-    device.add_argument("--mtp", type=int, default=0, help="open the MTP chain (k drafts; greedy, no candidate row)")
+    device.add_argument(
+        "--mtp",
+        type=int,
+        default=0,
+        help="open the MTP chain (k drafts; greedy, no candidate row; with the sampled phase also the candidate row "
+        "and the split verify)",
+    )
     device.add_argument(
         "--prefill-pad",
         choices=("on", "off", "both"),

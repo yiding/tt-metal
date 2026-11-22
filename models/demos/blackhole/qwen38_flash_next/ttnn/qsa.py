@@ -246,6 +246,11 @@ FUSED_TP_ADMITTED = TP_SIZE == 4
 # TP2, +65 us TP1), so the chain serves.
 ROWS_SCORE_FUSED_ROWS = (CHUNK_ROWS,) if TP_SIZE == 4 else (CHUNK_ROWS, LONG_CHUNK_ROWS)
 ROWS_SELECTION_FUSED_ROWS = (CHUNK_ROWS,) if TP_SIZE == 4 else ()
+# M4 W16c: on a paged state the chain needs one more step, the pool-row translation of all 2080 ids of every row
+# (qsa_pages.paged_rows_composed, ~150 us per QSA layer on the 32-row verify tile at TP2), while the selection program's
+# PAGED form maps the ids as it writes them: a paged chunk takes the program at every width (the verify tile and the
+# 128-row chunk).
+PAGED_ROWS_SELECTION_FUSED_ROWS = (CHUNK_ROWS, LONG_CHUNK_ROWS)
 # U6 (MTP): the verify rows' main tail program (qsa_rows main_tail_rows) has TP4's KV stage only; at TP2 / TP1 the
 # MTP verify body keeps the composed projections and packed KV write.
 ROWS_MAIN_TAIL_FUSED = TP_SIZE == 4
@@ -6546,9 +6551,14 @@ class Qwen38TTNNQSA:
             raise RuntimeError(
                 f"topk_large_indices must return UINT32 ROW_MAJOR block IDs, got {tensor_metadata(block_ids)}"
             )
-        if self._rows_fused is not None and rows in ROWS_SELECTION_FUSED_ROWS:
+        paged_program = (
+            _qsa_state_paged(state) and self._selection_row_fused is not None and rows in PAGED_ROWS_SELECTION_FUSED_ROWS
+        )
+        if paged_program or (self._rows_fused is not None and rows in ROWS_SELECTION_FUSED_ROWS):
             # program 3 of the verify rows family: the integer chain below as the decode selection program on the tile
-            sparse_indices = self._rows_fused.selection_rows(
+            # (on a paged state its PAGED form at every admitted width: the chain would add a translation pass)
+            select = self._rows_fused.selection_rows if self._rows_fused is not None and rows == CHUNK_ROWS else None
+            sparse_indices = (select or self._selection_row_fused)(
                 block_ids,
                 self.sentinel_pad,
                 constants.block_offsets_rows,

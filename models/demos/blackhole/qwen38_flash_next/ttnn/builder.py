@@ -1001,7 +1001,7 @@ class Qwen38TTNNBuilder:
         """Give this process the vision tower: its weights read from the host now, the residency decided and made in
         the chain's warm hook (``vision_residency.vision_warm_hook``). Called at most once per builder."""
 
-        require_tp4("vision")
+        require_tp4("vision tower")
         self._assert_resident_builder_usable()
         if self.vision_residency is not None:
             raise RuntimeError("the vision tower is already enabled on this builder")

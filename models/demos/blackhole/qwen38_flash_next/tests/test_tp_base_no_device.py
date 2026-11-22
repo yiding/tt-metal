@@ -86,6 +86,34 @@ def test_tp4_only_features_refuse_elsewhere() -> None:
             require_tp4("MTP lanes")
 
 
+def test_vision_splice_serves_at_every_tp_and_the_device_tower_stays_tp4(monkeypatch) -> None:
+    """VS3: the text side of an image prompt (the chunk's feature rows) is TP-generic; the device tower is TP4 only."""
+
+    from models.demos.blackhole.qwen38_flash_next.ttnn import builder as builder_module
+    from models.demos.blackhole.qwen38_flash_next.ttnn import model as model_module
+
+    assert contracts.TP4_ONLY_FEATURES == ("MTP lanes", "vision tower")
+    assert "vision splice" in contracts.TP_GENERIC_FEATURES
+    seen = {}
+
+    def from_torch(tensor, **kwargs):
+        seen.update(kwargs, tensor=tensor)
+        return "host-rows"
+
+    monkeypatch.setattr(model_module.ttnn, "from_torch", from_torch)
+    monkeypatch.setattr(
+        model_module.ttnn, "ShardTensor2dMesh", lambda mesh, mesh_shape, dims: ("shard", mesh_shape, dims)
+    )
+    image = torch.zeros((1, 1, 32, 2560), dtype=torch.bfloat16)
+    model = SimpleNamespace(mesh_device="mesh")
+    assert model_module.Qwen38TTNNTextModel.host_chunk_feature_rows(model, image) == "host-rows"
+    assert seen["tensor"] is image and seen["mesh_mapper"] == ("shard", contracts.MESH_SHAPE, (None, 3))
+    builder = SimpleNamespace(_assert_resident_builder_usable=lambda: None, vision_residency=None)
+    if TP_SIZE != 4:
+        with pytest.raises(Qwen38TPUnsupported, match=rf"vision tower runs only on the TP4 .* TP{TP_SIZE}"):
+            builder_module.Qwen38TTNNBuilder.enable_vision(builder, dram_view=None)
+
+
 def test_tp_collectives_are_the_identity_at_tp1_and_the_collective_elsewhere() -> None:
     fake = make_gr_ttnn()
     collectives = TPCollectives({"ttnn": fake})

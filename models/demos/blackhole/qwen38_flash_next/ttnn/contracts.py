@@ -47,12 +47,17 @@ class Qwen38TPUnsupported(RuntimeError):
 
 # Features out of the hybrid (TP1 / TP2) scope: they refuse there with Qwen38TPUnsupported. MTP drafting serves at
 # every TP since milestone 2 (U6); the plain batched lanes (MTP off) at every TP since M4 W14a; the MTP lane chain
-# (``ttnn/mtp_lanes.py``, the served ``--lanes``) stays TP4 only ("MTP lanes").
-TP4_ONLY_FEATURES = ("MTP lanes", "vision")
+# (``ttnn/mtp_lanes.py``, the served ``--lanes``) stays TP4 only ("MTP lanes"). Vision is two things: the device
+# tower (``builder.enable_vision``, ~0.95 GB per die resident plus activations, which TP1 / TP2 DRAM cannot hold) is
+# TP4 only ("vision tower"); the text side of an image prompt (the feature-row splice, the MRoPE rows, the rotary
+# shift) is TP-generic and serves at every TP with features from a host tower (VS3,
+# ``tools/qwen38_vision_host.py``).
+TP4_ONLY_FEATURES = ("MTP lanes", "vision tower")
+TP_GENERIC_FEATURES = ("vision splice",)
 
 
 def require_tp4(feature: str) -> None:
-    """Refuse a TP4-only path (the MTP lanes, vision) at TP1 / TP2 with a clear error."""
+    """Refuse a TP4-only path (the MTP lanes, the device vision tower) at TP1 / TP2 with a clear error."""
 
     if TP_SIZE != 4:
         raise Qwen38TPUnsupported(

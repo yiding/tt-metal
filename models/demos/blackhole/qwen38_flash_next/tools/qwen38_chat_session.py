@@ -2351,7 +2351,7 @@ class Qwen38TracedChain:
                 positions=positions,
                 features=features,
             )
-            scope = self.untracked_prefill_scope(token_ids, start_position)
+            scope = self.untracked_prefill_scope(token_ids, start_position, features=features)
             self.last_prefill_scope = None
             if not scope.enabled:
                 return self.prefill_runner(
@@ -2416,15 +2416,16 @@ class Qwen38TracedChain:
         )
 
     def untracked_prefill_scope(
-        self, token_ids: Sequence[int], start_position: int
+        self, token_ids: Sequence[int], start_position: int, *, features=None
     ) -> segments_module.Qwen38UntrackedEagerScope:
         """The ``prefill_runner``'s untracked eager scope: enabled when the prompt takes the streamed path (at least
-        the runner's ``min_rows`` rows past the alignment steps: an eager layer-major body, no trace replays), the
-        chain has registered traces (the tracker's per-buffer cost is O(traces)) and
-        ``streamed_prefill_tracked`` is off."""
+        the runner's ``min_rows`` rows past the alignment steps and no feature rows: an eager layer-major body, no
+        trace replays), the chain has registered traces (the tracker's per-buffer cost is O(traces)) and
+        ``streamed_prefill_tracked`` is off. Feature rows (image pads) take the runner's chunk driver (VS4)."""
 
         rows = len(token_ids) - alignment_steps(start_position, len(token_ids))
-        streamed = rows >= getattr(self.prefill_runner, "min_rows", float("inf"))
+        has_features = features is not None and bool(int(features.shape[0]))
+        streamed = not has_features and rows >= getattr(self.prefill_runner, "min_rows", float("inf"))
         enabled = TRACE_ALLOC_TRACKING and streamed and not self.streamed_prefill_tracked and bool(self.trace_ids())
         return segments_module.Qwen38UntrackedEagerScope(self.mesh, label="streamed prefill", enabled=enabled)
 

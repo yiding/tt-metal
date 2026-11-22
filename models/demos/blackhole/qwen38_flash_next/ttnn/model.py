@@ -2387,9 +2387,10 @@ class Qwen38TTNNTextModel:
 
     def host_chunk_feature_rows(self, feature_image):
         """The host tensor of a chunk's feature rows (``vision_splice.feature_rows_image``: ``[1,1,rows,2560]`` BF16),
-        hidden-sharded for the copy into a chunk's persistent feature rows (the backbone's or the MTP extension's)."""
+        hidden-sharded for the copy into a chunk's persistent feature rows (the backbone's or the MTP extension's).
+        TP-generic (the splice serves at every TP; only the device tower is TP4 only): at TP1 the mapper's one shard is
+        the whole hidden."""
 
-        require_tp4("vision")
         return ttnn.from_torch(
             feature_image,
             dtype=ttnn.bfloat16,

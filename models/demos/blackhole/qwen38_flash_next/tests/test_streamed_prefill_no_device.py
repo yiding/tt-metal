@@ -15,6 +15,7 @@ from enum import Enum
 from types import SimpleNamespace
 
 import pytest
+import torch
 
 from models.demos.blackhole.qwen38_flash_next.tools import qwen38_prefill_driver as driver_module
 from models.demos.blackhole.qwen38_flash_next.ttnn import bf4 as bf4_module
@@ -522,6 +523,40 @@ def test_runner_hands_short_prompts_to_the_pass_major_driver(monkeypatch, setup)
     assert calls == [("driver", True), ("driver-run", 255)]
     result = runner(chain, list(range(256)), start_position=0, ple_context=None, forced_step=lambda t, c: c)
     assert result.position == 256 and result.streamed is not None and runner.last_stats is result.streamed
+
+
+def test_runner_hands_image_prompts_to_the_pass_major_driver(monkeypatch, setup) -> None:
+    """VS4: feature rows (image pads) take the chunk driver whatever the length (the streamed body refuses them); an
+    extension without pads (empty features) streams with its rotary positions."""
+
+    fake, world, model = setup
+    streamer, _ = make_streamer(monkeypatch, fake, ())
+    short, long, _slab = chunk_states()
+    calls = []
+
+    class Driver:
+        _chunk_positions = staticmethod(driver_module.Qwen38ChunkPrefill._chunk_positions)
+
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def run(self, token_ids, **kwargs):
+            calls.append((len(token_ids), kwargs.get("features"), kwargs.get("positions")))
+            return "pass-major"
+
+    monkeypatch.setattr(streamed_module, "Qwen38ChunkPrefill", Driver)
+    chain = SimpleNamespace(
+        built_target=SimpleNamespace(model=model), mesh="mesh", state=SimpleNamespace(layers=[None] * LAYERS),
+        chunk_state=short, long_chunk_state=long, slab_state=None,
+    )
+    runner = streamed_module.streamed_prefill_runner(streamer, min_rows=256)
+    features = torch.zeros((4, 2560), dtype=torch.bfloat16)
+    out = runner(chain, list(range(300)), start_position=0, ple_context=None, forced_step=None, features=features)
+    assert out == "pass-major" and calls[0][0] == 300 and calls[0][1] is features and runner.last_stats is None
+    empty = torch.zeros((0, 2560), dtype=torch.bfloat16)
+    result = runner(chain, list(range(256)), start_position=0, ple_context=None, forced_step=lambda t, c: c,
+                    features=empty)
+    assert len(calls) == 1 and result.position == 256 and result.streamed is not None
 
 
 def test_slab_linears_split_rows_only_where_one_call_overflows_l1() -> None:

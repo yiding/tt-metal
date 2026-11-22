@@ -1064,7 +1064,8 @@ def streamed_prefill_runner(
     ``chain.long_chunk_state`` and ``chain.slab_states`` / ``chain.slab_state`` when present) with ``streamer`` (a
     ``bf4.Qwen38BF4PrefillStreamer`` built once at chain open, ``resident=`` the chain's expert owner).  A prompt of
     fewer than ``min_rows`` rows past the alignment steps runs the eager pass-major chunk driver instead (the chain's
-    own experts: the offloaded layers' routed experts on the CPU); ``min_rows`` None takes
+    own experts: the offloaded layers' routed experts on the CPU), as does every prompt with feature rows (image pads:
+    the streamed body refuses ``features``; VS4); ``min_rows`` None takes
     :func:`resolve_stream_min_rows` (``QWEN38_STREAM_MIN_ROWS``, else ``STREAM_MIN_ROWS_PIPELINED[TP]`` when the chunk
     driver pipelines -- ``pipelined``, None: ``QWEN38_CHUNK_PIPELINE`` -- else ``STREAM_MIN_ROWS[TP]``); the decision
     is on ``runner.cutoff`` (rows and source).  The last
@@ -1094,7 +1095,10 @@ def streamed_prefill_runner(
     ) -> Qwen38PrefillResult:
         del event_rows  # the lanes' event cadence: no lanes at TP1 / TP2
         rows = len(token_ids) - alignment_steps(start_position, len(token_ids))
-        if rows < threshold:
+        if features is not None and not int(features.shape[0]):
+            features = None  # an image prompt's extension without pads: its rotary positions alone stream
+        # VS4: feature rows (image pads) run the chunk driver, which splices them; the streamed body takes text only.
+        if rows < threshold or features is not None:
             runner.last_stats = None
             # the chain's segmented chunk traces when it captured them (TP1 / TP2 traced decode), else eager bodies
             chain_mtp = getattr(chain, "mtp", None)

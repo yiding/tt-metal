@@ -371,12 +371,45 @@ def test_no_device_kv_budget_and_allocation(monkeypatch) -> None:
     # the flat caches: one context per sequence
     monkeypatch.setenv(vllm_adapter.qsa_paged.PAGED_ENV, "0")
     assert cls.get_max_tokens_all_users(max_model_len=32000, max_num_seqs=1, num_devices=2) == 32000
-    # M4 W16b (D2): the paged pool vLLM's block ids address: 384k tokens at TP2, else one context per sequence
+    # M4 W16c: the paged pool vLLM's block ids address is sized from the launch, one context per sequence, capped by
+    # D2's 384k shared pool at TP2 (never below one context)
     monkeypatch.setenv(vllm_adapter.qsa_paged.PAGED_ENV, "1")
-    paged = 384_000 if TP_SIZE == 2 else 32000
-    assert cls.get_max_tokens_all_users(max_model_len=32000, max_num_seqs=1, num_devices=2) == paged
+    assert cls.get_max_tokens_all_users(max_model_len=32000, max_num_seqs=1, num_devices=2) == 32000
+    assert cls.get_max_tokens_all_users(max_model_len=32000, max_num_seqs=2, num_devices=2) == 64000
+    two_262k = 384_000 if TP_SIZE == 2 else 2 * 262016
+    assert cls.get_max_tokens_all_users(max_model_len=262016, max_num_seqs=2, num_devices=2) == two_262k
+    assert cls.get_max_tokens_all_users(max_model_len=262016, max_num_seqs=1, num_devices=2) == 262016
     monkeypatch.setenv(vllm_adapter.POOL_TOKENS_ENV, "100000")
     assert cls.get_max_tokens_all_users(max_model_len=32000, max_num_seqs=1, num_devices=2) == 100000
+    assert cls.get_max_tokens_all_users(max_model_len=262016, max_num_seqs=1, num_devices=2) == 262016
+
+
+def test_no_device_paged_pool_geometry_from_the_launch(monkeypatch) -> None:
+    """configure_paged_pool: page = vLLM's block size, pool = the plugin's block count, the table sized from the
+    chain's allocated context (the resident build holding max_model_len, not max_model_len itself)."""
+
+    import sys
+
+    qp = vllm_adapter.qsa_paged
+    for name in (qp.PAGED_ENV, qp.PAGE_SIZE_ENV, qp.POOL_PAGES_ENV):
+        monkeypatch.delenv(name, raising=False)
+    config = SimpleNamespace(
+        cache_config=SimpleNamespace(block_size=2048), model_config=SimpleNamespace(max_model_len=32704)
+    )
+    monkeypatch.setattr(vllm_adapter, "launch_vllm_config", lambda: config)
+    worker = SimpleNamespace(get_num_available_blocks_tt=lambda cfg, devices: 18)
+    monkeypatch.setitem(sys.modules, "vllm_tt_plugin", SimpleNamespace(worker=worker))
+    monkeypatch.setitem(sys.modules, "vllm_tt_plugin.worker", worker)
+    mesh = SimpleNamespace(get_num_devices=lambda: TP_SIZE)
+    paging = vllm_adapter.configure_paged_pool(mesh)
+    assert (paging.page_size, paging.num_pages, paging.allocated_context) == (2048, 18, 32768)
+    assert paging.max_blocks == qp.paged_table_width(32768, 2048)
+    assert (vllm_adapter.os.environ[qp.PAGE_SIZE_ENV], vllm_adapter.os.environ[qp.POOL_PAGES_ENV]) == ("2048", "18")
+    config.cache_config.block_size = 16  # vLLM's default: below the pool's minimum page
+    with pytest.raises(vllm_adapter.Qwen38VLLMError, match="--block-size 2048"):
+        vllm_adapter.configure_paged_pool(mesh)
+    monkeypatch.setenv(qp.PAGED_ENV, "0")
+    assert vllm_adapter.configure_paged_pool(mesh) is None
     adapter, _ = make_adapter()
     assert adapter.allocate_kv_cache((10, 1, 64, 256), torch.bfloat16, 12) == []
 

@@ -265,18 +265,27 @@ def launch_command_queues() -> int | None:
     return queues
 
 
-# M4 W16b (D2): the paged QSA pool vLLM's block ids address, in tokens, at TP2; elsewhere one full context per
-# sequence.  QWEN38_QSA_POOL_TOKENS overrides it.
+# M4 W16b (D2): the paged QSA pool vLLM's block ids address, in tokens. M4 W16c: sized from the launch, one full
+# context per sequence (max_model_len x max_num_seqs), capped at TP2 by D2's shared pool (384k: two 262k conversations
+# share it), never below one context. A pool the launch cannot fill costs resident expert layers: the documented 32k
+# MTP 4 launch keeps 24 of its 31 resident layers with a 384k pool. QWEN38_QSA_POOL_TOKENS overrides the size (still at
+# least one context).
 PAGED_POOL_TOKENS_TP2 = 384_000
 POOL_TOKENS_ENV = "QWEN38_QSA_POOL_TOKENS"
 
 
 def paged_pool_tokens(max_model_len: int, seqs: int) -> int:
-    """The pool's tokens under paging: at least one full context per sequence."""
+    """The pool's tokens under paging: the launch's contexts (D2's cap at TP2), at least one full context."""
 
+    context = int(max_model_len or 0)
     value = os.environ.get(POOL_TOKENS_ENV, "")
-    tokens = int(value) if value else (PAGED_POOL_TOKENS_TP2 if TP_SIZE == 2 else 0)
-    return max(tokens, int(max_model_len or 0) * seqs)
+    if value:
+        tokens = int(value)
+    else:
+        tokens = context * max(int(seqs), 1)
+        if TP_SIZE == 2:
+            tokens = min(tokens, PAGED_POOL_TOKENS_TP2)
+    return max(tokens, context)
 
 
 def launch_vllm_config() -> Any:
@@ -312,7 +321,9 @@ def configure_paged_pool(mesh_device: Any) -> qsa_paged.Qwen38QSAPaging | None:
     os.environ[qsa_paged.PAGE_SIZE_ENV] = str(page_size)
     os.environ[qsa_paged.POOL_PAGES_ENV] = str(num_pages)
     logger.info("qwen38 paged QSA pool: %d blocks of %d tokens", num_pages, page_size)
-    return qsa_paged.paging_for(int(config.model_config.max_model_len), page_size=page_size, num_pages=num_pages)
+    # the chain's allocated context (the resident build that holds max_model_len, a multiple of 128), not max_model_len
+    allocated_context = allocated_context_for(int(config.model_config.max_model_len))
+    return qsa_paged.paging_for(allocated_context, page_size=page_size, num_pages=num_pages)
 
 
 def chain_paged_pools(chain: Any) -> Any:
@@ -989,14 +1000,15 @@ class Qwen38ForCausalLM:
         max_num_seqs: int | None = None,
         **kwargs: Any,
     ) -> int:
-        """The plugin's (unused) KV block pool: one full context per sequence, so the scheduler never preempts; with
-        speculation also the scheduler's lookahead (``k + 1`` per sequence: the plugin's model-owned reservation)."""
+        """The plugin's KV block pool: one full context per sequence, so the scheduler never preempts (flat caches: the
+        pool is unused; paged: the chain's QSA pools, :func:`paged_pool_tokens`); with speculation also the scheduler's
+        lookahead (``k + 1`` per sequence: the plugin's model-owned reservation)."""
 
         seqs = max(int(max_num_seqs or 1), 1)
         speculative = launch_speculative_config()
         lookahead = 0 if speculative is None else (int(speculative.num_speculative_tokens) + 1) * seqs
         if qsa_paged.paged_from_env():
-            # M4 W16b: the pool vLLM's block ids address is the chain's paged QSA pool (D2)
+            # M4 W16b: the pool vLLM's block ids address is the chain's paged QSA pool (sized from the launch, D2 cap)
             return paged_pool_tokens(int(max_model_len or 0), seqs) + lookahead
         return int(max_model_len or 0) * seqs + lookahead
 

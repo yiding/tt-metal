@@ -1012,8 +1012,9 @@ def test_no_device_initialize_builds_through_the_chain_plan(monkeypatch, tmp_pat
         seen["prepare"] = (physical_ids, identity)
         return "prepared"
 
-    def build(plan, prepared, mesh, *, marker, warm_hook=None):
+    def build(plan, prepared, mesh, *, marker, warm_hook=None, **lanes):
         seen["plan"] = plan
+        seen["lanes"] = lanes.get("lanes")
         return chain
 
     monkeypatch.setattr(chain_build, "adopt_mesh", adopt)
@@ -1047,9 +1048,23 @@ def test_no_device_initialize_builds_through_the_chain_plan(monkeypatch, tmp_pat
     speculative.num_speculative_tokens = 2  # spec_plan refuses it at config time; the factory refuses it too
     with pytest.raises(vllm_adapter.Qwen38VLLMError, match="num_speculative_tokens"):
         vllm_adapter.Qwen38ForCausalLM.initialize_vllm_model(hf_config, "mesh", 1, max_seq_len=8192)
-    monkeypatch.setattr(vllm_adapter, "launch_speculative_config", lambda: None)
-    with pytest.raises(vllm_adapter.Qwen38VLLMError, match="max-num-seqs 1"):
+    # --max-num-seqs above 1 (M4 W15): refused with speculation, else the batched class on the chain with B lanes
+    speculative.num_speculative_tokens = 4
+    with pytest.raises(vllm_adapter.Qwen38VLLMError, match="speculative decoding"):
         vllm_adapter.Qwen38ForCausalLM.initialize_vllm_model(hf_config, "mesh", 2, max_seq_len=8192)
+    monkeypatch.setattr(vllm_adapter, "launch_speculative_config", lambda: None)
+    from models.demos.blackhole.qwen38_flash_next.tools import qwen38_vllm_batch
+
+    ext = SimpleNamespace(lanes=2, lane_layout=SimpleNamespace(allocated_context=8192))
+    monkeypatch.setattr(qwen38_vllm_batch.Qwen38BatchForCausalLM, "lanes_extension", classmethod(lambda cls, b: ext))
+    adapter = vllm_adapter.Qwen38ForCausalLM.initialize_vllm_model(hf_config, "mesh", 2, max_seq_len=8192)
+    assert type(adapter) is qwen38_vllm_batch.Qwen38BatchForCausalLM and seen["lanes"] is ext
+    assert adapter.lanes.lanes == 2 and adapter.tt_supported_decode_batch_sizes == [2]
+    assert seen["plan"].config.mtp is None
+    adapter = vllm_adapter.Qwen38ForCausalLM.initialize_vllm_model(hf_config, "mesh", 1, max_seq_len=8192)
+    assert type(adapter) is vllm_adapter.Qwen38ForCausalLM and seen["lanes"] is None  # B=1: no lanes
+    with pytest.raises(vllm_adapter.Qwen38VLLMError, match=r"max-num-seqs must be in \[1, 4\]"):
+        vllm_adapter.Qwen38ForCausalLM.initialize_vllm_model(hf_config, "mesh", 5, max_seq_len=8192)
     with pytest.raises(vllm_adapter.Qwen38VLLMError, match="optimizations"):
         vllm_adapter.Qwen38ForCausalLM.initialize_vllm_model(hf_config, "mesh", 1, max_seq_len=8192, optimizations="x")
 

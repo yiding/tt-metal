@@ -122,7 +122,10 @@ def mtp_spec_plan(vllm_config: Any, max_num_seqs: int, requested_k: int) -> Any:
             f"not method {method!r}"
         )
     if max_num_seqs != 1:
-        return types.SpecReject(f"one resident sequence: --max-num-seqs 1, got {max_num_seqs}")
+        return types.SpecReject(
+            f"MTP serves one sequence: --max-num-seqs 1 with --speculative-config, got --max-num-seqs {max_num_seqs} "
+            "(batched decode runs with MTP off: drop --speculative-config; batched MTP lanes are not built yet)"
+        )
     if requested_k != MTP_DEPTH:
         return types.SpecReject(
             f"the chain drafts {MTP_DEPTH} tokens per pass (its traces are captured for that depth)",

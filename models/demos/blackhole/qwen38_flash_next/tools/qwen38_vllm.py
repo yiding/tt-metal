@@ -31,7 +31,9 @@ so ``allocate_kv_cache`` allocates nothing.
   above 4) takes the server's host loop (the candidate-row sampler with the request's torch generator). Every other
   row stays on vLLM's host sampler: those steps return fp32 ``[1, 1, VOCAB]`` logits (the eager full gather of the
   TAIL's logits, the LM head's padding rows at ``-inf``). The route is logged once per request.
-* Blocking decode (``supports_async_decode`` False); one request at a time (``--max-num-seqs 1``).
+* Blocking decode (``supports_async_decode`` False); one request at a time (``--max-num-seqs 1``). A launch with
+  ``--max-num-seqs`` 2..4 and MTP off builds ``qwen38_vllm_batch.Qwen38BatchForCausalLM`` instead (M4 W15: prefill on
+  this single stream, decode in the chain's plain batched lanes).
 * Images (VS5, ``qwen38_vllm_vision``): the class is registered with vLLM's Qwen3-VL processor; ``prefill_forward``
   runs the host vision tower (CUDA when present, else the CPU: ``QWEN38_VLLM_VISION_DEVICE``) on the request's
   ``pixel_values`` and prefills the features through the chunk driver's splice with the prompt's MRoPE positions,
@@ -275,11 +277,17 @@ def launch_speculative_config() -> Any:
     return None if config is None else getattr(config, "speculative_config", None)
 
 
-def serving_class(speculative_config: Any) -> type:
-    """The class ``initialize_vllm_model`` builds for the launch: :class:`Qwen38ForCausalLM` (MTP off) without a
-    speculative config, the MTP class for vLLM's ``mtp`` method (its depth checked at config time by ``spec_plan``)."""
+def serving_class(speculative_config: Any, max_batch_size: int = 1) -> type:
+    """The class ``initialize_vllm_model`` builds for the launch: :class:`Qwen38ForCausalLM` (MTP off, one sequence)
+    without a speculative config, ``qwen38_vllm_batch.Qwen38BatchForCausalLM`` for ``--max-num-seqs`` above 1 (MTP
+    off, the plain lanes: M4 W15), the MTP class for vLLM's ``mtp`` method (its depth checked at config time by
+    ``spec_plan``; one sequence only)."""
 
     if speculative_config is None:
+        if max_batch_size > 1:
+            from models.demos.blackhole.qwen38_flash_next.tools import qwen38_vllm_batch
+
+            return qwen38_vllm_batch.Qwen38BatchForCausalLM
         return Qwen38ForCausalLM
     from models.demos.blackhole.qwen38_flash_next.tools import qwen38_vllm_mtp
 
@@ -930,12 +938,12 @@ class Qwen38ForCausalLM:
 
         if not TRACE_ALLOC_TRACKING:
             raise Qwen38VLLMError("the chain needs TT_METAL_TRACE_ALLOC_TRACKING=1 exported before ttnn is imported")
+        from models.demos.blackhole.qwen38_flash_next.tools.qwen38_vllm_batch import require_batch
+
         require_spawned_engine()
-        if max_batch_size != 1 or tt_data_parallel != 1:
-            raise Qwen38VLLMError(
-                f"Qwen3.8 serves one resident sequence: --max-num-seqs 1 and no data parallelism, got batch "
-                f"{max_batch_size}, DP {tt_data_parallel}"
-            )
+        speculative_config = launch_speculative_config()
+        # one sequence, or 2..4 plain lanes with MTP off (M4 W15); batched MTP is refused with the launch fix
+        require_batch(max_batch_size, tt_data_parallel, speculative_config is not None)
         if optimizations not in OPTIMIZATIONS:
             raise Qwen38VLLMError(f"optimizations must be one of {OPTIMIZATIONS}, got {optimizations!r}")
         settings = Qwen38VLLMSettings.from_env(hf_config, max_seq_len)
@@ -943,7 +951,7 @@ class Qwen38ForCausalLM:
             vision_settings = vllm_vision.Qwen38VLLMVisionSettings.from_env()
         except vllm_vision.Qwen38VLLMVisionError as error:
             raise Qwen38VLLMError(str(error)) from error
-        model_class = serving_class(launch_speculative_config())
+        model_class = serving_class(speculative_config, max_batch_size)
         logger.info("qwen38: %s (MTP %s)", model_class.__name__, model_class.mtp_depth() or "off")
         started = time.perf_counter()
 
@@ -967,7 +975,10 @@ class Qwen38ForCausalLM:
         for path in cache_layout(settings.cache_root, settings.cache_label).values():
             path.mkdir(parents=True, exist_ok=True)
         prepared = prepare_chain_cpu(config, physical_ids=mesh_record["physical_ids"], identity=identity, marker=marker)
-        chain = build_chain(plan, prepared, mesh_device, marker=marker)
+        # B > 1: the chain opens with the B plain lanes (allocated before the expert placement, captured after the
+        # decode traces); B = 1 builds exactly the one-sequence chain
+        lanes = model_class.lanes_extension(max_batch_size) if max_batch_size > 1 else None
+        chain = build_chain(plan, prepared, mesh_device, marker=marker, **({} if lanes is None else {"lanes": lanes}))
         try:
             session = Qwen38ChatSession(chain, None, prefill_mode="chunked")
             check_chain(plan, chain, session)
@@ -993,6 +1004,7 @@ class Qwen38ForCausalLM:
             mrope=uses_mrope(hf_config),
             mesh_record=mesh_record,
             vision_encoder=vision_encoder,
+            **({} if lanes is None else {"lanes": lanes}),
         )
 
     def allocate_kv_cache(self, kv_cache_shape: Any, dtype: Any, num_layers: int) -> list:
@@ -1309,3 +1321,15 @@ def host_top_k_top_p_without_triton() -> bool:
 
 
 host_top_k_top_p_without_triton()
+
+
+def _install_batch_request_guard() -> None:
+    """M4 W15: refuse what the batched lanes do not serve in vLLM's frontend (``qwen38_vllm_batch``)."""
+
+    from models.demos.blackhole.qwen38_flash_next.tools import qwen38_vllm_batch
+
+    if qwen38_vllm_batch.install_request_guard():
+        logger.info("qwen38: the batched-launch request guard is installed on the platform's validate_request")
+
+
+_install_batch_request_guard()

@@ -1,0 +1,871 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+
+"""M4 W15: batched decode under vLLM (``--max-num-seqs B``, B in 2..4, MTP off) on the plain lanes (W14a).
+
+``Qwen38ForCausalLM.initialize_vllm_model`` builds :class:`Qwen38BatchForCausalLM` for a launch with
+``--max-num-seqs`` above 1 and no speculative config, on the chain opened with ``Qwen38ChainLanes(B)``
+(``tools/qwen38_chain_lanes.py``: B flat per-lane caches, the lane pager and the import pager, one segmented lane
+trace per GDN ring residue). ``--max-num-seqs 1`` builds the one-sequence class exactly as before (no lanes).
+
+The plugin never mixes prefill and decode in one step, and it hands the adapter its slot bookkeeping:
+
+* **prefill**: each row (vLLM may prefill several requests in one step) runs on the chain's single stream exactly as
+  the one-sequence adapter runs it (``Qwen38VLLMSequence.prefill``: the reuse rule, the chunk / streamed prefill,
+  the device sampler's policy and first draw), its first token comes from the chain, and the chain's state is then
+  imported into a free lane (the import pager evicts the generic state into a host slot, the lane pager re-admits
+  it). ``empty_slots[r]`` names the vLLM state slot of row r; the slot -> lane map records the lane.
+* **decode**: ``slot_remap`` (row i reads slot ``remap[i]``) is applied to the slot -> lane map, once, on the decode
+  that carries it; ``note_state_slots_moved`` (the same permutation, told after the plugin committed it) is checked
+  against it and changes nothing. Row i then decodes in lane ``slot_lane[i]``. One lane replay serves every row;
+  inactive rows (``start_pos`` -1) and idle lanes ride along (their outputs are not read).
+* **sampling**: the plugin samples a step on the device only when every row can be (``check_perform_device_sampling``
+  is batch-wide). Device steps: a greedy row is the lane's device argmax (the token row), a sampled row is the
+  single-stream device sampler's arithmetic (``device_sampler_reference``) on the lane's candidate row with the
+  request's own uniform stream (one draw per step, continuing the draw the prefill's TAIL took). Host steps: the B rows'
+  full-vocabulary logits (an eager gather, padding rows at ``-inf``) go to vLLM's sampler.
+* **release**: ``release_request(slot)`` frees the slot's lane (nothing runs).
+
+**The GDN ring residue.** The plain lane traces bind one conv ring phase for every lane (W14a's residue rule: all
+lanes share ``P mod 4``). A request admitted next to running lanes generally has another residue, and vLLM cannot wait
+for it (every scheduled row decodes every step). The import therefore converts the phase instead: the host image's
+conv ring slots are rotated so that the lane's next token lands in the ring slot the current trace writes
+(:func:`conv_ring_order`). The FIR taps read slots relative to the phase, so the lane computes exactly what it would at
+its own phase. Nothing else in the lane body depends on the residue: positions, the QSA index blocks and the KV slab
+writes are per lane and position-driven. The position row is then written with mixed residues
+(:meth:`Qwen38LaneDevice.write_positions`; the residue check of ``reset`` does not apply).
+
+Refused for B > 1 (at the frontend through :func:`install_request_guard`, and again at prefill): presence and
+frequency penalties, images, and a device-routed sampled row the device sampler cannot serve (temperature above its
+table). ``--max-num-seqs`` above 1 together with speculative decoding is refused at launch (MTP lanes are W20).
+"""
+
+from __future__ import annotations
+
+import logging
+import time
+from dataclasses import dataclass, field
+from typing import Any, Sequence
+
+import torch
+
+from models.demos.blackhole.qwen38_flash_next import vision_splice
+from models.demos.blackhole.qwen38_flash_next.chat import TOKENIZER_SIZE, VOCAB_SIZE
+from models.demos.blackhole.qwen38_flash_next.tools.qwen38_chat_session import Qwen38ChatChainError
+from models.demos.blackhole.qwen38_flash_next.tools.qwen38_vllm import (
+    ARCHITECTURE,
+    Qwen38ForCausalLM,
+    Qwen38VLLMError,
+    Qwen38VLLMSamplingRow,
+    Qwen38StepTiming,
+    sampling_request,
+)
+from models.demos.blackhole.qwen38_flash_next.ttnn.device_sampler import (
+    Qwen38DeviceSamplerPolicy,
+    candidate_row_lanes,
+    device_sampler_reference,
+)
+
+logger = logging.getLogger("vllm.qwen38_flash_next")
+
+MAX_BATCH = 4  # D7: B=2 first, the code flexible to B=4 (the plain lanes and gdn_rows_scan's lanes form cap at 4)
+RING = 4  # the GDN conv ring (gdn.CONV_KERNEL_SIZE): one lane trace per residue
+# An idle lane's position keeps advancing with every replay; it is parked back at 0 before it can run off its slab.
+IDLE_POSITION_MARGIN = 64
+BATCH_PENALTIES = ("presence_penalty", "frequency_penalty")
+
+
+# -- launch and admission rules ----------------------------------------------------------------------------------------
+
+
+def require_batch(max_batch_size: int, tt_data_parallel: int, speculative: bool) -> None:
+    """The launch shapes this port serves: one sequence (any launch), or B in 2..MAX_BATCH lanes with MTP off."""
+
+    if tt_data_parallel != 1:
+        raise Qwen38VLLMError(f"Qwen3.8 runs without data parallelism (tt_data_parallel 1), got {tt_data_parallel}")
+    if isinstance(max_batch_size, bool) or type(max_batch_size) is not int or not 1 <= max_batch_size <= MAX_BATCH:
+        raise Qwen38VLLMError(f"--max-num-seqs must be in [1, {MAX_BATCH}] (the plain lanes), got {max_batch_size!r}")
+    if max_batch_size > 1 and speculative:
+        raise Qwen38VLLMError(
+            f"--max-num-seqs {max_batch_size} with speculative decoding: MTP serves one sequence (batched MTP lanes "
+            "are not built yet). Drop --speculative-config for batched decode, or serve MTP with --max-num-seqs 1"
+        )
+
+
+def batch_request_refusal(params: Any, *, has_images: bool = False) -> str | None:
+    """Why a request cannot join a batched (``--max-num-seqs`` > 1) launch, or None."""
+
+    active = [name for name in BATCH_PENALTIES if float(getattr(params, name, 0.0) or 0.0) != 0.0]
+    if active:
+        return (
+            f"{', '.join(f'{name}={float(getattr(params, name))!r}' for name in active)} is not served with "
+            "--max-num-seqs > 1 on Qwen3.8 (batched decode lanes): send it without the presence / frequency penalty, "
+            "or use a --max-num-seqs 1 server"
+        )
+    if has_images:
+        return (
+            "image input is not served with --max-num-seqs > 1 on Qwen3.8 (the batched decode lanes carry no rotary "
+            "shift yet): use a --max-num-seqs 1 server for image prompts"
+        )
+    return None
+
+
+def install_request_guard() -> bool:
+    """Refuse :func:`batch_request_refusal`'s requests in the frontend (a 400 to that client), before they reach the
+    engine, where a refusal would stop the engine. The plugin has no model-level request check, so this wraps its
+    platform's ``validate_request`` (the plugin is not changed; the clean fix is a model hook there). Only a launch of
+    this architecture with ``max_num_seqs`` > 1 is affected. True when the guard is (already) installed."""
+
+    try:
+        import vllm_tt_plugin.platform as platform_module
+    except Exception:  # no vLLM / plugin (the no-device suites), or an import order this process does not allow
+        return False
+    platform = getattr(platform_module, "TTPlatform", None)
+    if platform is None:
+        return False
+    original = platform.__dict__.get("validate_request")
+    if original is None:
+        return False
+    if getattr(original, "_qwen38_batch_guard", False):
+        return True
+    inner = original.__func__ if isinstance(original, classmethod) else original
+
+    def validate_request(cls, processed_inputs, params):
+        inner(cls, processed_inputs, params)
+        config = None
+        context = getattr(platform_module, "_tt_request_vllm_config", None)
+        if context is not None:
+            config = context.get()
+        if config is None:
+            resolve = getattr(cls, "_resolve_tt_admission_handle", None)
+            config = resolve() if callable(resolve) else None
+        if not launch_is_batched(config):
+            return
+        if not hasattr(params, "presence_penalty"):  # pooling params: not served by this model anyway
+            return
+        why = batch_request_refusal(params, has_images=bool(processed_inputs.get("mm_placeholders")))
+        if why is not None:
+            from vllm.exceptions import VLLMValidationError
+
+            raise VLLMValidationError(why)
+
+    wrapped = classmethod(validate_request)
+    validate_request._qwen38_batch_guard = True  # type: ignore[attr-defined]
+    wrapped._qwen38_batch_guard = True  # type: ignore[attr-defined]
+    platform.validate_request = wrapped
+    return True
+
+
+def launch_is_batched(config: Any) -> bool:
+    """A vLLM config of this architecture with ``max_num_seqs`` > 1."""
+
+    if config is None:
+        return False
+    seqs = int(getattr(getattr(config, "scheduler_config", None), "max_num_seqs", 1) or 1)
+    if seqs <= 1:
+        return False
+    architectures = getattr(getattr(config, "model_config", None), "architectures", None) or ()
+    hf_config = getattr(getattr(config, "model_config", None), "hf_config", None)
+    architectures = list(architectures) + list(getattr(hf_config, "architectures", None) or ())
+    return not architectures or any(ARCHITECTURE in str(name) for name in architectures)
+
+
+# -- the GDN ring phase conversion ---------------------------------------------------------------------------------------
+
+
+def conv_ring_order(layers: int, from_phase: int, to_phase: int) -> list[int]:
+    """The conv pack's row order (``Qwen38LaneLayout.conv``: layer-major, ring slot minor) that moves a state whose
+    next token writes slot ``from_phase`` to one whose next token writes ``to_phase``: new row ``l*4 + (to + k) % 4``
+    takes old row ``l*4 + (from + k) % 4``. FIR tap ``i`` reads slot ``(phase + 1 + i) % 4`` (gdn.py), so every tap
+    reads the same history after the move."""
+
+    for name, value in (("from_phase", from_phase), ("to_phase", to_phase)):
+        if isinstance(value, bool) or type(value) is not int or not 0 <= value < RING:
+            raise ValueError(f"{name} must be an int in [0, {RING}), got {value!r}")
+    if isinstance(layers, bool) or type(layers) is not int or layers < 1:
+        raise ValueError(f"layers must be a positive int, got {layers!r}")
+    order = [0] * (layers * RING)
+    for layer in range(layers):
+        for k in range(RING):
+            order[layer * RING + (to_phase + k) % RING] = layer * RING + (from_phase + k) % RING
+    return order
+
+
+def rotate_conv_ring(slot: Any, family: Any, mesh: Any, from_phase: int, to_phase: int) -> None:
+    """The host slot's conv pack (``family``: ``[1, layers*4, 1, W]`` ROW_MAJOR bf16, sharded on dim 3) re-ordered by
+    :func:`conv_ring_order`; the slot's tensor is replaced (a bitwise bf16 round trip through torch)."""
+
+    import ttnn
+
+    if from_phase == to_phase:
+        return
+    (host,) = slot.tensors["conv"]
+    shards = [ttnn.to_torch(tensor) for tensor in ttnn.get_device_tensors(host)]
+    rows = int(shards[0].shape[1])
+    if rows % RING:
+        raise RuntimeError(f"conv pack of {rows} rows is not whole rings")
+    order = torch.tensor(conv_ring_order(rows // RING, from_phase, to_phase), dtype=torch.long)
+    rotated = [shard.index_select(1, order) for shard in shards]
+    if family.shard_dim is None:
+        full = rotated[0]
+    else:
+        full = torch.cat(rotated, dim=family.shard_dim)
+    slot.tensors["conv"] = (
+        ttnn.from_torch(full, dtype=family.dtype, layout=family.layout, mesh_mapper=family.mapper(mesh)),
+    )
+
+
+# -- the lanes' device side ----------------------------------------------------------------------------------------------
+
+
+class Qwen38LaneDevice:
+    """The device operations of the vLLM lanes, on the chain open's ``Qwen38ChainLanes`` extension (its state, pagers,
+    host pool, candidate rows and the four captured lane traces). The no-device tests replace this class."""
+
+    def __init__(self, ext: Any) -> None:
+        self.ext = ext
+
+    @property
+    def lanes(self) -> int:
+        return int(self.ext.lanes)
+
+    @property
+    def allocated_context(self) -> int:
+        return int(self.ext.lane_layout.allocated_context)
+
+    def import_from_chain(self, lane: int, chain_phase: int, ring: int) -> dict[str, float]:
+        """The chain's generic state into lane ``lane`` with its conv ring moved from ``chain_phase`` to ``ring``."""
+
+        import ttnn
+
+        ext = self.ext
+        slot = ext.pool.slots[0]
+        started = time.perf_counter()
+        evicted = ext.import_pager.evict(0, slot)
+        rotated_ms = 0.0
+        if chain_phase != ring:
+            begun = time.perf_counter()
+            family = next(family for family in ext.pool.families if family.name == "conv")
+            rotate_conv_ring(slot, family, ext.mesh, chain_phase, ring)
+            rotated_ms = (time.perf_counter() - begun) * 1e3
+        admitted = ext.lane_pager.readmit(slot, lane)
+        ttnn.synchronize_device(ext.mesh)
+        return {
+            "evict_ms": round(evicted.total_ms, 3),
+            "rotate_ms": round(rotated_ms, 3),
+            "readmit_ms": round(admitted.total_ms, 3),
+            "wall_ms": round((time.perf_counter() - started) * 1e3, 3),
+        }
+
+    def write_positions(self, positions: Sequence[int]) -> None:
+        """The whole position row from the host (lanes may hold different residues: the phase was converted at
+        import; ``Qwen38TTNNDevicePositionRow.reset`` would refuse them). Idle tail lanes 0, no rotary shift."""
+
+        row = self.ext.state.position
+        width = len(row.positions)
+        values = [int(value) for value in positions]
+        row.positions = values + [0] * (width - len(values))
+        row.shifts = [0] * width
+        row._write_mirror()
+
+    def write_inputs(self, tokens: Sequence[int], contexts: Sequence[Any]) -> list[Any]:
+        """The token row and the PLE rows (lane u's token under its n-gram context); returns the next contexts."""
+
+        model, state = self.ext.model, self.ext.state
+        model.write_lane_tokens(state, list(tokens))
+        return list(model.write_lane_ple_rows(state, list(tokens), list(contexts)))
+
+    def replay(self, ring: int) -> None:
+        trace = self.ext.captures[ring].trace
+        end = self.ext.replayer.run(trace)
+        if end != trace.segments:
+            raise Qwen38ChatChainError(f"lane replay stopped at segment {end} of {trace.segments}")
+
+    def read_tokens(self) -> list[int]:
+        import ttnn
+
+        row = ttnn.to_torch(ttnn.get_device_tensors(self.ext.state.token_row)[0]).reshape(-1)
+        return [int(value) for value in row[: self.lanes].tolist()]
+
+    def read_candidate_rows(self) -> torch.Tensor:
+        import ttnn
+
+        return ttnn.to_torch(ttnn.get_device_tensors(self.ext.candidate_rows)[0]).reshape(self.lanes, -1)
+
+    def read_logits(self, ring: int) -> torch.Tensor:
+        """The replayed trace's B rows of logits, gathered eagerly: fp32 ``[B, VOCAB]``."""
+
+        logits = self.ext.captures[ring].output.logits
+        rows = self.ext.chain.sampling.read_full_logits_rows(logits)
+        return rows[: self.lanes].reshape(self.lanes, -1)
+
+
+# -- the host side -------------------------------------------------------------------------------------------------------
+
+
+@dataclass
+class Qwen38LaneOwner:
+    """The request decoding in a lane: its vLLM slot, the position of the token it consumes next, its PLE n-gram
+    context, its device-sampling request (uniform stream and policy, or None) and the tokens it consumed."""
+
+    slot: int
+    position: int
+    ple_context: Any
+    request: Any = None
+    policy: Any = None
+    emitted: set = field(default_factory=set)
+    prompt_tokens: int = 0
+    admission: dict = field(default_factory=dict)
+    timing: Qwen38StepTiming = field(default_factory=Qwen38StepTiming)
+    steps: int = 0
+
+
+@dataclass
+class Qwen38LaneStep:
+    """What one replay produced: the lanes it served and the ring it bound (the logits are read only on demand)."""
+
+    ring: int
+    tokens: list[int] | None = None
+    candidates: torch.Tensor | None = None
+
+
+class Qwen38VLLMLanes:
+    """The vLLM slot -> lane bookkeeping and the step loop over :class:`Qwen38LaneDevice`.
+
+    ``ring`` is the GDN ring residue the next replay binds (it advances by one per replay); ``positions`` is the host
+    mirror of the device position row (every lane, idle ones too: the trace advances them all)."""
+
+    def __init__(self, device: Any, *, clock: Any = time.perf_counter) -> None:
+        self.device = device
+        self.lanes = int(device.lanes)
+        self.clock = clock
+        self.owners: list[Qwen38LaneOwner | None] = [None] * self.lanes
+        self.slot_lane: list[int | None] = [None] * self.lanes
+        self.ring = 0
+        self.positions = [0] * self.lanes
+        self.positions_dirty = True
+        self.last_moves: dict[int, int] | None = None
+        self.failed = False
+        self.replays = 0
+
+    # -- slots
+
+    def lane_of(self, slot: int) -> int | None:
+        if not 0 <= slot < self.lanes:
+            raise Qwen38VLLMError(f"vLLM slot {slot} outside the {self.lanes} lanes")
+        return self.slot_lane[slot]
+
+    def active_lanes(self) -> list[int]:
+        return [lane for lane, owner in enumerate(self.owners) if owner is not None]
+
+    def free_lane(self) -> int:
+        for lane, owner in enumerate(self.owners):
+            if owner is None:
+                return lane
+        raise Qwen38VLLMError(f"no free lane: owners {[o.slot if o else None for o in self.owners]}")
+
+    def apply_remap(self, remap: Sequence[int] | None) -> dict[int, int]:
+        """``remap[i] = j``: slot i takes slot j's state (an absolute permutation of every slot, applied once).
+        Returns the moves ``{old: new}`` the plugin will name in ``note_state_slots_moved``."""
+
+        if remap is None:
+            self.last_moves = {}
+            return {}
+        remap = [int(value) for value in remap]
+        if sorted(remap) != list(range(self.lanes)):
+            raise Qwen38VLLMError(f"slot_remap must be a permutation of the {self.lanes} slots, got {remap}")
+        moves = {old: new for new, old in enumerate(remap) if old != new}
+        self.slot_lane = [self.slot_lane[old] for old in remap]
+        for slot, lane in enumerate(self.slot_lane):
+            if lane is not None:
+                self.owners[lane].slot = slot
+        self.last_moves = moves
+        return moves
+
+    def check_moves(self, moves: dict[int, int]) -> None:
+        """``note_state_slots_moved``: the plugin's committed permutation must be the one the last decode applied
+        (applied there, so nothing moves here: applying it twice would be wrong)."""
+
+        moves = {int(old): int(new) for old, new in dict(moves).items()}
+        if self.last_moves is None or moves != self.last_moves:
+            raise Qwen38VLLMError(
+                f"note_state_slots_moved {moves} is not the permutation the last decode applied ({self.last_moves})"
+            )
+        self.last_moves = None
+
+    # -- admission and release
+
+    def admit(self, slot: int, sequence: Any, *, request: Any = None, policy: Any = None) -> Qwen38LaneOwner:
+        """The chain's state after ``sequence``'s prefill into a free lane for vLLM slot ``slot``."""
+
+        if self.lane_of(slot) is not None:
+            raise Qwen38VLLMError(f"slot {slot} already decodes in lane {self.slot_lane[slot]}")
+        lane = self.free_lane()
+        session = sequence.session
+        position = len(session.committed)
+        chain_phase = position % RING
+        if not self.active_lanes():
+            self.ring = chain_phase  # no running lane: the ring follows the newcomer, no conversion
+        started = self.clock()
+        try:
+            moved = self.device.import_from_chain(lane, chain_phase, self.ring)
+        except BaseException:
+            self.failed = True
+            raise
+        owner = Qwen38LaneOwner(
+            slot=slot,
+            position=position,
+            ple_context=session.ple_context,
+            request=request,
+            policy=policy,
+            emitted=set(),
+            prompt_tokens=position,
+            admission=dict(moved, lane=lane, position=position, chain_phase=chain_phase, ring=self.ring),
+        )
+        owner.admission["admit_s"] = round(self.clock() - started, 4)
+        self.owners[lane] = owner
+        self.slot_lane[slot] = lane
+        self.positions[lane] = position
+        self.positions_dirty = True
+        return owner
+
+    def release(self, slot: int) -> Qwen38LaneOwner | None:
+        lane = self.lane_of(slot)
+        if lane is None:
+            return None
+        owner = self.owners[lane]
+        self.owners[lane] = None
+        self.slot_lane[slot] = None
+        self.positions[lane] = 0  # parked: its slab rows are never read again
+        self.positions_dirty = True
+        return owner
+
+    # -- the step
+
+    def step(self, consumed: dict[int, int], *, sampled_lanes: Sequence[int] = (), greedy_lanes: Sequence[int] = ()):
+        """One replay: lane u consumes ``consumed[u]`` (every active lane must be named) at its position. Reads the
+        token row when ``greedy_lanes`` asks and the candidate rows when ``sampled_lanes`` does."""
+
+        if self.failed:
+            raise Qwen38ChatChainError("a lane step failed earlier: the batched lanes are not usable")
+        active = self.active_lanes()
+        if sorted(consumed) != active:
+            raise Qwen38VLLMError(f"the step names lanes {sorted(consumed)}, the active lanes are {active}")
+        limit = self.device.allocated_context
+        for lane in range(self.lanes):
+            if self.owners[lane] is None and self.positions[lane] >= limit - IDLE_POSITION_MARGIN:
+                self.positions[lane] = 0
+                self.positions_dirty = True
+        tokens, contexts = [], []
+        for lane in range(self.lanes):
+            owner = self.owners[lane]
+            if owner is None:
+                tokens.append(0)
+                contexts.append(None)
+            else:
+                token = int(consumed[lane])
+                if not 0 <= token < TOKENIZER_SIZE:
+                    raise Qwen38VLLMError(f"decode token must be in [0, {TOKENIZER_SIZE}), got {token}")
+                if owner.position >= limit:
+                    raise Qwen38VLLMError(f"lane {lane} at position {owner.position} is past its {limit}-row cache")
+                tokens.append(token)
+                contexts.append(owner.ple_context)
+        ring = self.ring
+        try:
+            if self.positions_dirty:
+                self.device.write_positions(self.positions)
+                self.positions_dirty = False
+            next_contexts = self.device.write_inputs(tokens, contexts)
+            self.device.replay(ring)
+            result = Qwen38LaneStep(ring=ring)
+            if sampled_lanes:
+                result.candidates = self.device.read_candidate_rows()
+            if greedy_lanes or not sampled_lanes:
+                result.tokens = self.device.read_tokens()  # blocking: completes the replay
+        except BaseException:
+            self.failed = True
+            raise
+        self.replays += 1
+        self.ring = (ring + 1) % RING
+        self.positions = [value + 1 for value in self.positions]
+        for lane, owner in enumerate(self.owners):
+            if owner is not None:
+                owner.ple_context = next_contexts[lane]
+                owner.emitted.add(int(consumed[lane]))
+                owner.position += 1
+                owner.steps += 1
+        return result
+
+    def sample(self, lane: int, step: Qwen38LaneStep) -> int:
+        """Lane ``lane``'s device-sampled token: the device sampler's arithmetic on its candidate row with the
+        request's next draw (``Qwen38ChainLanes.step``'s rule)."""
+
+        owner = self.owners[lane]
+        values, ids = candidate_row_lanes(step.candidates[lane].to(torch.float32))
+        seen = torch.tensor([int(i) in owner.emitted for i in ids.tolist()], dtype=torch.bool)
+        uniform = owner.request.next_uniform()
+        token = device_sampler_reference(values, ids, owner.policy, uniform, seen=seen).token_id
+        if not 0 <= token < TOKENIZER_SIZE:
+            self.failed = True
+            raise Qwen38ChatChainError(f"lane {lane} sampled the LM-head padding row {token}")
+        return int(token)
+
+    def logits(self, step: Qwen38LaneStep) -> torch.Tensor:
+        try:
+            rows = self.device.read_logits(step.ring).to(torch.float32)
+        except BaseException:
+            self.failed = True
+            raise
+        if tuple(rows.shape) != (self.lanes, VOCAB_SIZE):
+            raise Qwen38ChatChainError(f"lane logits {tuple(rows.shape)}, expected ({self.lanes}, {VOCAB_SIZE})")
+        rows = rows.clone()
+        rows[:, TOKENIZER_SIZE:] = float("-inf")
+        return rows
+
+
+# -- per-row plugin arguments ----------------------------------------------------------------------------------------------
+
+
+def row_values(values: Any, name: str, rows: int | None = None) -> list[int]:
+    if values is None:
+        raise Qwen38VLLMError(f"{name} is missing")
+    if isinstance(values, torch.Tensor):
+        values = values.reshape(-1).tolist()
+    values = [int(value) for value in values]
+    if rows is not None and len(values) < rows:
+        raise Qwen38VLLMError(f"{name} holds {len(values)} rows, expected {rows}")
+    return values
+
+
+def sampling_row(sampling_params: Any, row: int) -> Qwen38VLLMSamplingRow:
+    """Row ``row`` of the plugin's per-row ``TTSamplingParams`` as the one-sequence adapter's row."""
+
+    names = (
+        "temperature",
+        "top_k",
+        "top_p",
+        "presence_penalty",
+        "frequency_penalty",
+        "repetition_penalty",
+        "seed",
+        "enable_log_probs",
+    )
+    picked = {}
+    for name in names:
+        value = getattr(sampling_params, name, None)
+        if value is None:
+            continue
+        if isinstance(value, torch.Tensor):
+            value = value.reshape(-1).tolist()
+        if isinstance(value, (list, tuple)):
+            if row >= len(value):
+                raise Qwen38VLLMError(f"sampling_params.{name} holds {len(value)} rows, row {row} asked")
+            value = value[row]
+        picked[name] = [value]
+
+    class _Row:
+        pass
+
+    one = _Row()
+    for name, value in picked.items():
+        setattr(one, name, value)
+    return Qwen38VLLMSamplingRow.from_params(one)
+
+
+# -- the batched adapter ---------------------------------------------------------------------------------------------------
+
+
+class Qwen38BatchForCausalLM(Qwen38ForCausalLM):
+    """The vLLM adapter at ``--max-num-seqs`` B > 1 (MTP off): prefill on the chain's single stream, decode in the
+    B plain lanes (module docstring)."""
+
+    def __init__(self, sequence: Any, *, lanes: Any = None, lane_device: Any = None, **kwargs: Any) -> None:
+        super().__init__(sequence, **kwargs)
+        device = lane_device if lane_device is not None else Qwen38LaneDevice(lanes)
+        self.lanes = Qwen38VLLMLanes(device)
+        # The plugin pads decode to the nearest declared size >= the live rows: the lane traces serve B rows only.
+        self.tt_supported_decode_batch_sizes = [self.lanes.lanes]
+
+    @classmethod
+    def lanes_extension(cls, max_batch_size: int) -> Any:
+        """The chain open's lanes (``Qwen38TracedChain.open(lanes=...)``): B lanes, one host slot (the import's)."""
+
+        from models.demos.blackhole.qwen38_flash_next.tools.qwen38_chain_lanes import Qwen38ChainLanes
+
+        return Qwen38ChainLanes(max_batch_size, host_slots=1)
+
+    # -- admission
+
+    def _row_request(self, sampling_params: Any, row: int) -> tuple[Any, str]:
+        """Row ``row``'s sampling request on a device-sampled step (None for greedy) and its route; refuses what a
+        batched lane cannot sample."""
+
+        if sampling_params is None:
+            return None, "vllm-host"
+        params = sampling_row(sampling_params, row)
+        request = sampling_request(params)
+        if request is None:
+            return None, "greedy"
+        sampling = getattr(self.sequence.chain, "sampling", None)
+        why = Qwen38DeviceSamplerPolicy.refusal(
+            request.parameters, presence_on_device=bool(getattr(sampling, "presence_on_device", False))
+        )
+        if why is not None or getattr(sampling, "sampler", None) is None:
+            raise Qwen38VLLMError(
+                f"a device-routed sampled row the batched lanes cannot sample ({why or 'no device sampler'}): "
+                "use a --max-num-seqs 1 server"
+            )
+        return request, "device"
+
+    def prefill_forward(
+        self,
+        *,
+        tokens: torch.Tensor,
+        prompt_lens: Any,
+        start_pos: Any = None,
+        page_table: Any = None,
+        kv_cache: Any = None,
+        enable_trace: bool = False,
+        empty_slots: Any = None,
+        sampling_params: Any = None,
+        **kwargs: Any,
+    ) -> Any:
+        """Each row's history ``tokens[r, :prompt_lens[r]]`` through the chain's single stream, its first token (or
+        logits) from the chain, then its state imported into a free lane for slot ``empty_slots[r]``."""
+
+        if tokens.dim() != 2 or not 1 <= tokens.shape[0] <= self.lanes.lanes:
+            raise Qwen38VLLMError(f"prefill tokens must be [rows <= {self.lanes.lanes}, T], got {tuple(tokens.shape)}")
+        if kwargs.get("stage_inputs") is not None:
+            raise Qwen38VLLMError("stage inputs are not declared")
+        rows = int(tokens.shape[0])
+        ends = row_values(prompt_lens, "prompt_lens", rows)[:rows]
+        starts = [0] * rows if start_pos is None else row_values(start_pos, "start_pos", rows)[:rows]
+        slots = list(range(rows)) if empty_slots is None else row_values(empty_slots, "empty_slots", rows)[:rows]
+        if len(set(slots)) != rows or any(not 0 <= slot < self.lanes.lanes for slot in slots):
+            raise Qwen38VLLMError(f"empty_slots {slots} must name {rows} distinct slots of {self.lanes.lanes}")
+        for start, end in zip(starts, ends):
+            if not 0 <= start < end <= tokens.shape[1]:
+                raise Qwen38VLLMError(f"prefill span [{start}, {end}) outside tokens {tuple(tokens.shape)}")
+        if any(key in kwargs for key in ("pixel_values", "image_grid_thw")):
+            raise Qwen38VLLMError(batch_request_refusal(None, has_images=True))
+        histories = [tokens[row, : ends[row]].tolist() for row in range(rows)]
+        plans = []
+        for row, history in enumerate(histories):  # every refusal before any device work
+            if vision_splice.image_lanes(history):
+                raise Qwen38VLLMError(batch_request_refusal(None, has_images=True))
+            if sampling_params is not None:
+                why = batch_request_refusal(sampling_row(sampling_params, row))
+                if why is not None:
+                    raise Qwen38VLLMError(why)
+            plans.append(self._row_request(sampling_params, row))
+        self._note_trace_mode(enable_trace)
+        outputs = []
+        for row, (history, slot, (request, route)) in enumerate(zip(histories, slots, plans)):
+            if self.lanes.lane_of(slot) is not None:
+                # a continuation chunk (or a re-prefill) of a request that decodes in a lane: its lane is superseded
+                self.lanes.release(slot)
+            started = time.perf_counter()
+            residue = self.sequence.prefill(history, request, None)
+            if route == "greedy":
+                output = torch.tensor([[self.sequence.read_token()]], dtype=torch.int32)
+            elif route == "device":
+                output = torch.tensor([[self.sequence.sample(residue)]], dtype=torch.int32)
+            else:
+                output = self.sequence.read_logits(residue)
+            prefill_s = time.perf_counter() - started
+            policy = None
+            if request is not None:
+                policy = self.sequence.chain.sampling.device_policy_of(request)
+            record = self.sequence.last_prefill
+            self.sequence.release()  # the chain holds no request: the lane decodes it from here
+            owner = self.lanes.admit(slot, self.sequence, request=request, policy=policy)
+            owner.timing.prefill_s = prefill_s
+            owner.timing.last_return = time.perf_counter()
+            owner.admission.update(prefill_s=round(prefill_s, 4), reuse=record.reuse, reused=record.prefix_reused)
+            logger.info(
+                "qwen38 lane admission: slot %d, %d tokens (%s %d reused), route %s, prefill %.3f s, %s",
+                slot,
+                record.prompt_tokens,
+                record.reuse,
+                record.prefix_reused,
+                route,
+                prefill_s,
+                owner.admission,
+            )
+            outputs.append(output)
+        if sampling_params is None:
+            out = torch.cat([output.reshape(1, 1, VOCAB_SIZE) for output in outputs], dim=0)
+        else:
+            out = torch.cat([output.reshape(1, 1) for output in outputs], dim=0)
+        if self.mrope:
+            return out, torch.zeros(rows, dtype=torch.long)
+        return out
+
+    # -- decode
+
+    def decode_forward(
+        self,
+        *,
+        tokens: torch.Tensor,
+        start_pos: Any,
+        page_table: Any = None,
+        kv_cache: Any = None,
+        enable_trace: bool = False,
+        read_from_device: bool = False,
+        rope_deltas_all_users: Any = None,
+        slot_remap: Any = None,
+        reload_inputs: bool = True,
+        reload_page_table: bool = False,
+        reload_sampling_params: bool = False,
+        reset_sampling_state: bool = False,
+        sampling_params: Any = None,
+        prompt_tokens: Any = None,
+        output_tokens: Any = None,
+        **kwargs: Any,
+    ) -> torch.Tensor:
+        """One lane replay for every live row: row i (slot i after the remap) consumes ``tokens[i, 0]`` at
+        ``start_pos[i]`` in lane ``slot_lane[i]``; rows with ``start_pos`` -1 are padding. Returns int32 ``[R, 1]``
+        tokens (device sampling) or fp32 ``[R, 1, VOCAB]`` logits (host sampling), R the submitted rows."""
+
+        if "reset_batch" in kwargs:
+            raise TypeError("decode_input_update_contract 1: reset_batch is not accepted")
+        if kwargs.get("spec_mode") is not None or kwargs.get("num_valid_drafts") is not None:
+            raise Qwen38VLLMError("a speculative verify on the batched MTP-off class")
+        if kwargs.get("defer_device_sampling"):
+            raise Qwen38VLLMError("deferred (grammar) device sampling is not declared")
+        if not reload_inputs:
+            raise Qwen38VLLMError("host tokens are authoritative on this adapter: reload_inputs must be True")
+        if tokens.dim() != 2 or tokens.shape[1] != 1 or not 1 <= tokens.shape[0] <= self.lanes.lanes:
+            raise Qwen38VLLMError(f"decode tokens must be [rows <= {self.lanes.lanes}, 1], got {tuple(tokens.shape)}")
+        rows = int(tokens.shape[0])
+        positions = row_values(start_pos, "start_pos", rows)[:rows]
+        if rope_deltas_all_users is not None:
+            deltas = row_values(rope_deltas_all_users, "rope_deltas_all_users")
+            if any(deltas[row] for row in range(min(rows, len(deltas))) if positions[row] >= 0):
+                raise Qwen38VLLMError(f"nonzero rope deltas {deltas} on the batched lanes (text only)")
+        # the remap first (exactly once, on the decode that carries it): row i is slot i afterwards
+        self.lanes.apply_remap(None if slot_remap is None else row_values(slot_remap, "slot_remap"))
+        live = [row for row in range(rows) if positions[row] >= 0]
+        if not live:
+            raise Qwen38VLLMError("a decode with no live row")
+        consumed: dict[int, int] = {}
+        row_lane: dict[int, int] = {}
+        for row in live:
+            lane = self.lanes.lane_of(row)
+            if lane is None:
+                raise Qwen38VLLMError(f"decode row {row} (slot {row}) has no lane: no prefill admitted it")
+            owner = self.lanes.owners[lane]
+            if positions[row] != owner.position:
+                self.lanes.failed = True
+                raise Qwen38ChatChainError(
+                    f"row {row}: runner position {positions[row]} vs lane {lane} position {owner.position}"
+                )
+            consumed[lane] = int(tokens[row, 0])
+            row_lane[row] = lane
+        idle_owned = [lane for lane in self.lanes.active_lanes() if lane not in consumed]
+        if idle_owned:
+            # a running request this step does not schedule (the plugin decodes every running request each step)
+            raise Qwen38VLLMError(f"lanes {idle_owned} hold running requests this decode does not name")
+        routes: dict[int, str] = {}
+        if sampling_params is not None:
+            for row in live:
+                owner = self.lanes.owners[row_lane[row]]
+                params = sampling_row(sampling_params, row)
+                why = batch_request_refusal(params)
+                if why is not None:
+                    raise Qwen38VLLMError(why)
+                if params.greedy:
+                    routes[row] = "greedy"
+                    continue
+                if owner.request is None:  # host-routed at its prefill, device-routed now: its draws begin here
+                    request, _ = self._row_request(sampling_params, row)
+                    owner.request = request
+                    owner.policy = self.sequence.chain.sampling.device_policy_of(request)
+                routes[row] = "device"
+        sampled = [row_lane[row] for row in live if routes.get(row) == "device"]
+        greedy = [row_lane[row] for row in live if routes.get(row) == "greedy"]
+        self._note_trace_mode(enable_trace)
+        now = time.perf_counter()
+        for row in live:
+            self.lanes.owners[row_lane[row]].timing.start()
+        step = self.lanes.step(consumed, sampled_lanes=sampled, greedy_lanes=greedy)
+        if sampling_params is None:
+            logits = self.lanes.logits(step)
+            out = torch.zeros((rows, 1, VOCAB_SIZE), dtype=torch.float32)
+            for row in live:
+                out[row, 0] = logits[row_lane[row]]
+        else:
+            out = torch.zeros((rows, 1), dtype=torch.int32)
+            for row in live:
+                lane = row_lane[row]
+                out[row, 0] = step.tokens[lane] if routes[row] == "greedy" else self.lanes.sample(lane, step)
+                if not 0 <= int(out[row, 0]) < TOKENIZER_SIZE:
+                    self.lanes.failed = True
+                    raise Qwen38ChatChainError(f"lane {lane}'s device token {int(out[row, 0])} is a padding row")
+        for row in live:
+            self.lanes.owners[row_lane[row]].timing.step_done(now)
+        return out
+
+    def note_state_slots_moved(self, moves: dict) -> None:
+        """The plugin's committed gather (``{old: new}``), told after the decode that carried it as ``slot_remap``:
+        already applied there; checked here, nothing moves."""
+
+        self.lanes.check_moves(moves)
+
+    # -- warmup and lifecycle
+
+    def warmup_model_decode(
+        self,
+        *,
+        enable_trace: bool = False,
+        kv_cache: Any = None,
+        max_batch_size: int = 1,
+        num_blocks: int = 0,
+        can_sample_on_device: bool = False,
+        **kwargs: Any,
+    ) -> None:
+        """The one-sequence smoke, then the lanes': two imports (the second with a converted ring phase), two lane
+        steps, the token row, candidate rows and the logits gather; every lane released and the chain reset."""
+
+        self._require_open()
+        if max_batch_size != self.lanes.lanes:
+            raise Qwen38VLLMError(f"max_batch_size {max_batch_size} vs the chain's {self.lanes.lanes} lanes")
+        if self.warmed:
+            return
+        super().warmup_model_decode(max_batch_size=1)
+        if self.settings is not None and not self.settings.warmup_smoke:
+            return
+        started = time.perf_counter()
+        lanes, sequence = self.lanes, self.sequence
+        prompt = [1000 + (index * 7919) % 50000 for index in range(41)]
+        try:
+            sequence.prefill(prompt)
+            first = sequence.read_token()
+            sequence.release()
+            lanes.admit(0, sequence)
+            step = lanes.step({0: first}, greedy_lanes=[0])
+            if lanes.lanes > 1:
+                lanes.admit(1, sequence)  # the same state one ring residue behind: a converted phase
+                step = lanes.step({0: step.tokens[0], 1: first}, greedy_lanes=[0, 1], sampled_lanes=[1])
+            lanes.logits(step)
+        finally:
+            for slot in range(lanes.lanes):
+                lanes.release(slot)
+            sequence.reset()
+        logger.info("qwen38 lanes warmup: %.2f s", time.perf_counter() - started)
+
+    def release_request(self, slot: int) -> None:
+        """The request's slot is free: its lane is released (nothing runs)."""
+
+        owner = self.lanes.release(int(slot))
+        if owner is not None:
+            summary = owner.timing.summary()
+            summary.update(lane_admission=owner.admission, steps=owner.steps)
+            logger.info("qwen38 request timing (slot %d): %s", int(slot), summary)
+
+    def release_persistent_capture(self) -> None:
+        if self.closed:
+            return
+        if self.lanes.failed:
+            self.sequence.failed = True  # the base class leaves the traces and states to the mesh close
+        super().release_persistent_capture()

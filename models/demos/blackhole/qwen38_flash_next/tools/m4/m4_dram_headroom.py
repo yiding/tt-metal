@@ -58,7 +58,7 @@ def main() -> None:
     kv_today = family(".attention.packed_kv_cache")
     trace_extra = int(args.trace_extra_mb * 1e6)
     budget_today = free - workspace - slots - reserve
-    print(f"free before placement {free/1e9:.3f} GB/device (262k build, no scratch); workspace {workspace/1e9:.3f}, "
+    print(f"free before placement {free/1e9:.3f} GB/device ({bench['context']} build, no scratch); workspace {workspace/1e9:.3f}, "
           f"slots {slots/1e9:.3f}, trace reserve {reserve/1e9:.3f} (traces really use {traces_used/1e9:.3f}); "
           f"layer {layer/1e9:.4f}")
     print(f"today: budget {budget_today/1e9:.3f} GB = {budget_today/layer:.2f} layers -> {int(budget_today // layer)}")
@@ -67,7 +67,7 @@ def main() -> None:
         print(f"  {key}: {value/1e6:.1f} MB")
     print(f"  total {lane_fixed/1e6:.1f} MB; flat index per lane {index_flat/1e6:.1f} MB; KV today {kv_today/1e9:.3f} GB")
     rows = [("two flat caches", context, 2 * context)]
-    for pool in (262144, 393216, 524288):
+    for pool in (262144, 393216, 524288) if context == 262144 else ():
         rows.append((f"paged KV pool {pool} tokens (index flat per lane)", pool, pool))
     print("| layout | extra GB/device | budget GB | layers (exact) | resident | with trace reserve = real use + B=2 extra |")
     print("|---|---|---|---|---|---|")

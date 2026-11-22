@@ -1,0 +1,392 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+
+"""Paged QSA KV and index pools at batch 1 (M4 W16b; design [[2026-11-22 - q38fn m4 design]] §2, D9 = P).
+
+Every QSA layer (and the MTP layer) owns, per device:
+
+* a KV pool ``[1, 1, NB * bs, KV_ROW_WIDTH]`` BF16 ROW_MAJOR (block ``b`` = rows ``[b bs, (b + 1) bs)``),
+* an index pool ``[NB, 1, bs / 4, 128]`` BF16 TILE (block ``b`` = its ``bs / 4`` compressed rows),
+
+addressed by vLLM block ids through one page table per chain: int32 ROW_MAJOR ``[1, 1, 32, max_blocks]`` at a fixed
+address (a trace input, rewritten in place between replays), row ``u`` = lane ``u`` (the B=1 chain fills every row
+with its request's ids).  Block 0 is vLLM's null block: table entries past the request's blocks are 0, padding writes
+land there, and the indexer reads a 0 entry as zero keys.  Logical token row ``t`` of the request is pool row
+``table[t >> log2(bs)] * bs + (t & (bs - 1))``; logical compressed row ``c`` is index-pool row
+``table[c >> log2(bs / 4)] * bs / 4 + (c & (bs / 4 - 1))``.
+
+The logical cache the chain sees is the flat cache's: ``allocated_context`` token rows and ``allocated_compressed_blocks
++ 32`` compressed rows (the indexer's never-written window tile), so ``max_blocks * bs >= allocated_context + 128``
+puts the window on entries that are always 0.
+
+``QWEN38_QSA_PAGED`` selects the layout (``1`` paged, ``0`` the flat per-chain caches; default below);
+``QWEN38_QSA_PAGE_SIZE`` the block size (default :data:`DEFAULT_PAGE_SIZE`).  The flat path stays until the lanes
+(W14b) and the adapter's batch (W15) run on the pools.
+"""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from typing import Any, Sequence
+
+import torch
+
+PAGED_ENV = "QWEN38_QSA_PAGED"
+PAGE_SIZE_ENV = "QWEN38_QSA_PAGE_SIZE"
+# the pool's block count incl. the null block (the vLLM adapter sets it to vLLM's num_blocks; unset: C / bs + 1)
+POOL_PAGES_ENV = "QWEN38_QSA_POOL_PAGES"
+# The default block size: W17's MambaSpec groups need one GDN layer's packed boundary state (1.70 MB at TP2, 3.41 MB at
+# TP1) inside one attention block (2048 x 1088 B = 2.2 MB at TP2), so 2048 is the smallest size W17 can share; a large
+# block keeps the table short (144 entries at 262k) and makes straddles rare.  Prefix hits round down to 2k tokens.
+DEFAULT_PAGE_SIZE = 2048
+PAGED_DEFAULT = True
+MIN_PAGE_SIZE, MAX_PAGE_SIZE = 128, 4096
+PAGE_TABLE_ROWS = 32
+PAGE_TABLE_ALIGN = 16  # 16 int32 entries = one 64-byte DRAM word: every table row starts aligned
+INDEX_WINDOW_ROWS = 128  # the indexer's window tile (32 compressed rows) past the last resident block
+COMPRESS_RATIO = 4
+MASKED_ID = 0xFFFFFFFF
+NULL_BLOCK = 0
+
+
+def page_shift(page_size: int) -> int:
+    if isinstance(page_size, bool) or type(page_size) is not int:
+        raise TypeError(f"page_size must be an int, got {page_size!r}")
+    if not MIN_PAGE_SIZE <= page_size <= MAX_PAGE_SIZE or page_size & (page_size - 1):
+        raise ValueError(f"page_size must be a power of two in [{MIN_PAGE_SIZE}, {MAX_PAGE_SIZE}], got {page_size}")
+    return page_size.bit_length() - 1
+
+
+def paged_table_width(allocated_context: int, page_size: int) -> int:
+    """W = roundup16(ceil((C + 128) / bs)): W bs >= C + 128, so the indexer window falls on always-zero entries."""
+
+    page_shift(page_size)
+    blocks = -(-(allocated_context + INDEX_WINDOW_ROWS) // page_size)
+    return -(-blocks // PAGE_TABLE_ALIGN) * PAGE_TABLE_ALIGN
+
+
+@dataclass(frozen=True)
+class Qwen38QSAPaging:
+    """The pool geometry shared by every paged QSA layer of one chain.
+
+    ``num_pages`` counts the pool's blocks including the null block 0; ``max_blocks`` is the table width;
+    ``allocated_context`` the logical per-request cache (the flat cache's rows)."""
+
+    page_size: int
+    num_pages: int
+    max_blocks: int
+    allocated_context: int
+
+    def __post_init__(self) -> None:
+        for name in ("page_size", "num_pages", "max_blocks", "allocated_context"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or type(value) is not int:
+                raise TypeError(f"QSA paging {name} must be an int, got {value!r}")
+        page_shift(self.page_size)
+        if self.allocated_context <= 0 or self.allocated_context % 128:
+            raise ValueError(f"allocated context {self.allocated_context} must be a multiple of 128")
+        if self.max_blocks % PAGE_TABLE_ALIGN or self.max_blocks * self.page_size < (
+            self.allocated_context + INDEX_WINDOW_ROWS
+        ):
+            raise ValueError(
+                f"table width {self.max_blocks} (a multiple of {PAGE_TABLE_ALIGN}) x page size {self.page_size} must "
+                f"cover the allocated context {self.allocated_context} plus the {INDEX_WINDOW_ROWS}-row index window"
+            )
+        if self.num_pages < 2:
+            raise ValueError(f"a pool needs the null block and at least one more, got {self.num_pages} blocks")
+
+    @property
+    def shift(self) -> int:
+        return self.page_size.bit_length() - 1
+
+    @property
+    def pool_rows(self) -> int:
+        return self.num_pages * self.page_size
+
+    @property
+    def index_block_rows(self) -> int:
+        return self.page_size // COMPRESS_RATIO
+
+    @property
+    def request_blocks(self) -> int:
+        """Blocks one request can hold: the allocated context's."""
+
+        return -(-self.allocated_context // self.page_size)
+
+    def kv_pool_bytes(self, row_bytes: int) -> int:
+        return self.pool_rows * row_bytes
+
+    def index_pool_bytes(self) -> int:
+        return self.num_pages * self.index_block_rows * 128 * 2
+
+
+def paging_for(allocated_context: int, *, page_size: int = DEFAULT_PAGE_SIZE, num_pages: int | None = None):
+    """The paging of a pool of ``num_pages`` blocks (default: one request's allocated context plus the null block)."""
+
+    request_blocks = -(-allocated_context // page_size)
+    return Qwen38QSAPaging(
+        page_size=page_size,
+        num_pages=request_blocks + 1 if num_pages is None else num_pages,
+        max_blocks=paged_table_width(allocated_context, page_size),
+        allocated_context=allocated_context,
+    )
+
+
+def paged_from_env() -> bool:
+    value = os.environ.get(PAGED_ENV)
+    if value is None or value == "":
+        return PAGED_DEFAULT
+    if value not in ("0", "1"):
+        raise ValueError(f"{PAGED_ENV} must be 0 or 1, got {value!r}")
+    return value == "1"
+
+
+def page_size_from_env() -> int:
+    value = os.environ.get(PAGE_SIZE_ENV)
+    page_size = DEFAULT_PAGE_SIZE if value in (None, "") else int(value)
+    page_shift(page_size)
+    return page_size
+
+
+def chain_paging_from_env(allocated_context: int, *, num_pages: int | None = None) -> Qwen38QSAPaging | None:
+    """The chain's paging under the environment (None: the flat caches)."""
+
+    if not paged_from_env():
+        return None
+    if num_pages is None and os.environ.get(POOL_PAGES_ENV, "") != "":
+        num_pages = int(os.environ[POOL_PAGES_ENV])
+    return paging_for(allocated_context, page_size=page_size_from_env(), num_pages=num_pages)
+
+
+def rebind_pairs(old_ids: Sequence[int], new_ids: Sequence[int], blocks: int) -> list[tuple[int, int]] | None:
+    """The block copies that keep logical pages ``[0, blocks)`` when a request's ids change from ``old_ids`` to
+    ``new_ids`` (the vLLM adapter's prefix reuse across requests): ``(old[j], new[j])`` where they differ.  None when
+    the copies cannot run in one pass (a block both read and written, or a page the old ids lack)."""
+
+    if blocks > len(old_ids) or blocks > len(new_ids):
+        return None
+    pairs = [(int(old_ids[j]), int(new_ids[j])) for j in range(blocks) if int(old_ids[j]) != int(new_ids[j])]
+    sources = {src for src, _ in pairs}
+    if any(dst in sources for _, dst in pairs) or any(NULL_BLOCK in pair for pair in pairs):
+        return None
+    return pairs
+
+
+def chain_block_ids(paging: Qwen38QSAPaging, blocks: int | None = None) -> list[int]:
+    """The block ids a chain-owned pool (no vLLM: tools, benches, the chat server) gives its one request: logical page
+    j -> block ``num_pages - 1 - j``, a reversed order so the translation is never the identity."""
+
+    blocks = paging.request_blocks if blocks is None else blocks
+    if blocks > paging.num_pages - 1:
+        raise ValueError(f"{blocks} blocks requested from a pool of {paging.num_pages - 1} usable blocks")
+    return [paging.num_pages - 1 - j for j in range(blocks)]
+
+
+def page_table_host(paging: Qwen38QSAPaging, block_ids: Sequence[int], rows: int = PAGE_TABLE_ROWS) -> torch.Tensor:
+    """The int32 ``[1, 1, 32, max_blocks]`` image of one request's ids in every row (the rest 0 = null)."""
+
+    ids = [int(b) for b in block_ids]
+    if len(ids) > paging.max_blocks:
+        raise ValueError(f"the page table holds {paging.max_blocks} blocks, got {len(ids)}")
+    if any(not 0 <= b < paging.num_pages for b in ids):
+        raise ValueError(f"block ids must be in [0, {paging.num_pages}), got {ids}")
+    host = torch.zeros(1, 1, rows, paging.max_blocks, dtype=torch.int32)
+    if ids:
+        host[0, 0, :, : len(ids)] = torch.tensor(ids, dtype=torch.int32)
+    return host
+
+
+def physical_row(page_row: Sequence[int], logical: int, page_size: int) -> int:
+    shift = page_shift(page_size)
+    return int(page_row[logical >> shift]) * page_size + (logical & (page_size - 1))
+
+
+def physical_rows_host(logical: torch.Tensor, page_row: Sequence[int], page_size: int) -> torch.Tensor:
+    """Pool rows of the logical token rows ``logical`` (int64 tensor) through one table row."""
+
+    shift = page_shift(page_size)
+    table = torch.tensor(list(page_row) + [0], dtype=torch.int64)
+    pages = (logical >> shift).clamp(max=len(table) - 1)
+    return table[pages] * page_size + (logical & (page_size - 1))
+
+
+def translate_ids_host(values: torch.Tensor, page_row: Sequence[int], page_size: int) -> torch.Tensor:
+    """The selection rows' translation on the host: every id other than 0xFFFFFFFF through ``page_row``."""
+
+    as_u = values.to(torch.int64) & 0xFFFFFFFF
+    masked = as_u == MASKED_ID
+    safe = torch.where(masked, torch.zeros_like(as_u), as_u)
+    out = physical_rows_host(safe, page_row, page_size)
+    return torch.where(masked, as_u, out)
+
+
+@dataclass(frozen=True)
+class Qwen38QSAPagedPools:
+    """One layer's pools: ``kv`` ``[1, 1, NB bs, KV_ROW_WIDTH]`` BF16 ROW_MAJOR (pair-grouped placement) and ``index``
+    ``[NB, 1, bs / 4, 128]`` BF16 TILE (replicated), zero-initialised.  Owned by whoever allocated them (the chain
+    session or the vLLM adapter), never released with a QSA state."""
+
+    kv: Any
+    index: Any
+
+    def deallocate(self) -> None:
+        import ttnn
+
+        for tensor in (self.kv, self.index):
+            if tensor is not None and tensor.is_allocated():
+                ttnn.deallocate(tensor)
+
+
+@dataclass
+class Qwen38QSAPageTable:
+    """The chain's one page table: the device tensor (fixed address: a trace input) and its host mirror.
+
+    :meth:`write` rewrites it in place between replays (outside any trace), and only when the ids change."""
+
+    paging: Qwen38QSAPaging
+    tensor: Any
+    block_ids: tuple[int, ...] = ()
+    writes: int = field(default=0, compare=False)
+
+    @classmethod
+    def allocate(cls, mesh_device, paging: Qwen38QSAPaging) -> "Qwen38QSAPageTable":
+        import ttnn
+
+        from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import replicate_tensor_2d_mesh_mapper
+
+        tensor = ttnn.from_torch(
+            page_table_host(paging, ()),
+            dtype=ttnn.int32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=mesh_device,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=replicate_tensor_2d_mesh_mapper(mesh_device),
+        )
+        return cls(paging, tensor)
+
+    def write(self, block_ids: Sequence[int], *, force: bool = False) -> bool:
+        """Host upload, in place, of the request's ids into every row; returns whether anything was written."""
+
+        import ttnn
+
+        from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import replicate_tensor_2d_mesh_mapper
+
+        ids = tuple(int(b) for b in block_ids)
+        if ids == self.block_ids and not force:
+            return False
+        host = page_table_host(self.paging, ids)
+        mesh = self.tensor.device()
+        ttnn.copy_host_to_device_tensor(
+            ttnn.from_torch(
+                host, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=replicate_tensor_2d_mesh_mapper(mesh)
+            ),
+            self.tensor,
+        )
+        self.block_ids = ids
+        self.writes += 1
+        return True
+
+    @property
+    def page_row(self) -> list[int]:
+        """The host mirror of the request's row: its ids, then the null block to the table width."""
+
+        return list(self.block_ids) + [NULL_BLOCK] * (self.paging.max_blocks - len(self.block_ids))
+
+    def physical_row(self, logical: int) -> int:
+        return physical_row(self.page_row, logical, self.paging.page_size)
+
+    def covers(self, rows: int) -> bool:
+        """Whether the written ids hold logical rows ``[0, rows)``."""
+
+        return len(self.block_ids) * self.paging.page_size >= rows
+
+    def deallocate(self) -> None:
+        import ttnn
+
+        if self.tensor is not None and self.tensor.is_allocated():
+            ttnn.deallocate(self.tensor)
+
+
+@dataclass(frozen=True)
+class Qwen38QSAPagedBinding:
+    """What a paged generic QSA state holds instead of its own caches: the chain's paging and page table, and the
+    layer's pools (the state's ``packed_kv_cache`` / ``compressed_index_cache`` are these pools)."""
+
+    paging: Qwen38QSAPaging
+    page_table: Qwen38QSAPageTable
+    pools: Qwen38QSAPagedPools
+
+
+@dataclass
+class Qwen38QSAPagedChain:
+    """One chain's paged QSA caches: the paging, the page table and every QSA layer's pools (the backbone's and the MTP
+    layer's), allocated on first :meth:`binding` per QSA module.  Owned by the chain session or the vLLM adapter;
+    the layers' generic states only borrow it, so a state release never frees a pool."""
+
+    paging: Qwen38QSAPaging
+    page_table: Qwen38QSAPageTable
+    pools: dict[int, tuple[Any, Qwen38QSAPagedPools]] = field(default_factory=dict)
+
+    @classmethod
+    def allocate(cls, mesh_device, paging: Qwen38QSAPaging) -> "Qwen38QSAPagedChain":
+        return cls(paging, Qwen38QSAPageTable.allocate(mesh_device, paging))
+
+    def binding(self, qsa_module) -> Qwen38QSAPagedBinding:
+        """The binding of one QSA module (``allocate_paged_pools`` on first use; keyed by the module object)."""
+
+        key = id(qsa_module)
+        if key not in self.pools:
+            self.pools[key] = (qsa_module, qsa_module.allocate_paged_pools(self.paging))
+        module, pools = self.pools[key]
+        if module is not qsa_module:
+            raise RuntimeError("a paged chain's pool key was reused by another module")
+        return Qwen38QSAPagedBinding(self.paging, self.page_table, pools)
+
+    def write(self, block_ids: Sequence[int], *, force: bool = False) -> bool:
+        return self.page_table.write(block_ids, force=force)
+
+    def copy_blocks(self, pairs: Sequence[tuple[int, int]]) -> None:
+        """Every layer's pools: block ``dst`` <- block ``src`` for each pair (KV and index; eager, outside traces)."""
+
+        if not pairs:
+            return
+        from models.demos.blackhole.qwen38_flash_next.ttnn.fused import qsa_pages
+
+        for _, pools in self.pools.values():
+            qsa_pages.copy_blocks(pools.kv, pools.index, list(pairs), page_size=self.paging.page_size)
+
+    def write_chain_ids(self) -> bool:
+        """The chain-owned table (no vLLM): every block of the allocated context, :func:`chain_block_ids`."""
+
+        return self.write(chain_block_ids(self.paging))
+
+    def dram_bytes_per_device(self) -> dict[str, int]:
+        """Per device: the pools' bytes (the KV pool's tensor shape is the per-device shard's: pair-grouped)."""
+
+        kv = index = 0
+        for _, pools in self.pools.values():
+            kv += self.paging.kv_pool_bytes(int(pools.kv.shape[3]) * 2)
+            index += self.paging.index_pool_bytes()
+        return {"layers": len(self.pools), "kv": kv, "index": index, "total": kv + index}
+
+    def deallocate(self) -> None:
+        for _, pools in self.pools.values():
+            pools.deallocate()
+        self.pools.clear()
+        self.page_table.deallocate()
+
+
+
+def derive_kwargs(chain: Qwen38QSAPagedChain | None) -> dict:
+    """The ``page_table`` / ``page_size`` keywords of the shared per-step derivations (empty for the flat caches)."""
+
+    if chain is None:
+        return {}
+    return {"page_table": chain.page_table.tensor, "page_size": chain.paging.page_size}
+
+
+def handoff_table(chain: Qwen38QSAPagedChain | None):
+    """The hand-off inputs' host mirror (``Qwen38TTNNQSAHandoffInputs.allocate(mesh, page_table=...)``)."""
+
+    return None if chain is None else chain.page_table

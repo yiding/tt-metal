@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "topk_large_indices_device_operation.hpp"
+#include "topk_large_indices_program_factory.hpp"
 
 #include <tt-metalium/math.hpp>
 
@@ -39,6 +40,12 @@ void validate_runtime_args(const operation_attributes_t& attrs, const tensor_arg
 
     // Shape is intentionally omitted from the program hash and patched through runtime args, so keep
     // these checks on both cache miss and cache hit.
+    // Only the effective split count is hashed, so an out-of-range request can hit a cached program.
+    TT_FATAL(
+        attrs.num_row_splits <= program::max_tree_splits,
+        "topk_large_indices num_row_splits must be in [0, {}], got {}",
+        program::max_tree_splits,
+        attrs.num_row_splits);
     TT_FATAL(input.storage_type() == StorageType::DEVICE, "topk_large_indices input must be on device");
     TT_FATAL(input.is_allocated(), "topk_large_indices input must have an allocated buffer");
 
@@ -175,7 +182,12 @@ ttsl::hash::hash_t TopkLargeIndicesDeviceOperation::compute_program_hash(
     const uint32_t num_rows = flattened_rows_excluding_last_dim(input.logical_shape());
     const uint32_t input_last_dim = input.logical_shape()[-1];
     const uint32_t num_cores = attrs.resolved_worker_core_grid.num_cores();
+    // The effective split count, not the request: the request only matters through it, and with the split off
+    // (0) every other class below is the existing program's.
+    const uint32_t tree_splits =
+        program::tree_splits(attrs.num_row_splits, attrs.k, num_rows, input_last_dim, num_cores);
     return tt::tt_metal::operation::hash_operation<TopkLargeIndicesDeviceOperation>(
+        tree_splits,
         // Metadata presence changes the reader/compute binaries (extra CBs + accessor args + the on-device
         // derivation) and the offset is baked in as a compile arg, so both must be hashed. The per-chunk
         // VALUE never enters the key -- that is what lets one captured program serve every chunk.
@@ -233,7 +245,8 @@ TopkLargeIndicesDeviceOperation::invoke(
     const std::optional<tt::tt_metal::SubDeviceId>& subdevice_id,
     const std::optional<CoreRangeSet>& sub_core_grid,
     const std::optional<Tensor>& valid_end_tensor,
-    std::optional<tt::tt_metal::NOC> dram_read_noc) {
+    std::optional<tt::tt_metal::NOC> dram_read_noc,
+    std::optional<uint32_t> num_row_splits) {
     TT_FATAL(input_tensor.storage_type() == StorageType::DEVICE, "topk_large_indices input must be on device");
     auto* device = input_tensor.device();
     TT_FATAL(device != nullptr, "topk_large_indices input must have a device");
@@ -271,7 +284,8 @@ TopkLargeIndicesDeviceOperation::invoke(
             .resolved_worker_core_grid = resolved_worker_core_grid,
             .valid_length = valid_length,
             .valid_length_offset = valid_length_offset,
-            .dram_read_noc = resolved_dram_read_noc},
+            .dram_read_noc = resolved_dram_read_noc,
+            .num_row_splits = num_row_splits.value_or(0)},
         tensor_args_t{
             .input_tensor = input_tensor,
             .valid_length_tensor = valid_length_tensor,
@@ -291,7 +305,8 @@ Tensor topk_large_indices(
     const std::optional<tt::tt_metal::SubDeviceId>& subdevice_id,
     const std::optional<CoreRangeSet>& sub_core_grid,
     const std::optional<Tensor>& valid_end_tensor,
-    std::optional<tt::tt_metal::NOC> dram_read_noc) {
+    std::optional<tt::tt_metal::NOC> dram_read_noc,
+    std::optional<uint32_t> num_row_splits) {
     auto [operation_attributes, tensor_args] =
         operations::experimental::topk_large_indices::TopkLargeIndicesDeviceOperation::invoke(
             input_tensor,
@@ -302,7 +317,8 @@ Tensor topk_large_indices(
             subdevice_id,
             sub_core_grid,
             valid_end_tensor,
-            dram_read_noc);
+            dram_read_noc,
+            num_row_splits);
     return ttnn::device_operation::launch<
         operations::experimental::topk_large_indices::TopkLargeIndicesDeviceOperation>(
         operation_attributes, tensor_args);

@@ -34,6 +34,29 @@ struct CoreRowAssignment {
 std::vector<CoreRowAssignment> derive_core_row_assignments(
     const CoreRangeSet& core_grid, uint32_t num_rows, uint32_t num_chunks, bool row_split);
 
+// Multi-core rows (num_row_splits): at most this many cores per row, i.e. six merge levels.
+inline constexpr uint32_t max_tree_splits = 64;
+
+// The effective number of cores per row for a requested num_row_splits: the request, capped by max_tree_splits, by
+// the cores the grid has per row and by the row's physical chunk count. 0 when the split is off -- not requested,
+// or fewer than two cores per row would result -- in which case the existing programs run unchanged.
+uint32_t tree_splits(
+    uint32_t requested, uint32_t k, uint32_t num_rows, uint32_t input_last_dim, uint32_t num_cores);
+
+// One core's place in the multi-core row layout: unit = row * num_splits + split on the grid's cores in order;
+// cores past num_rows * num_splits idle. Children are listed in merge (level) order.
+struct CoreTreeAssignment {
+    CoreCoord core;
+    uint32_t row{};
+    bool active{};
+    uint32_t split{};
+    CoreCoord parent;
+    std::vector<CoreCoord> children;
+};
+
+std::vector<CoreTreeAssignment> derive_core_tree_assignments(
+    const CoreRangeSet& core_grid, uint32_t num_rows, uint32_t num_splits);
+
 struct TopkLargeIndicesSharedVariables {
     tt::tt_metal::KernelHandle reader_kernel_id{};
     tt::tt_metal::KernelHandle compute_kernel_id{};
@@ -46,6 +69,8 @@ struct TopkLargeIndicesSharedVariables {
     bool row_split = false;
     uint32_t num_rows = 0;
     uint32_t num_chunks = 0;
+    // Effective cores per row (0 = the existing one-core-per-row programs).
+    uint32_t tree_splits = 0;
 };
 
 struct TopkLargeIndicesProgramFactory {

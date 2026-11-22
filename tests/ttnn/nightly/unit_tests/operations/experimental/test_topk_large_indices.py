@@ -1709,3 +1709,170 @@ def test_topk_large_indices_long_rows_ties(device, valid_end, grid):
         )
         if label == "metadata":
             assert not differ, f"end={valid_end} grid={grid}: scalar vs metadata: {len(differ)} rows differ"
+
+
+# ----------------------------------------------------------------------------------------------- multi-core rows
+# num_row_splits deals each row's K chunks over several cores and merges their survivors in a binomial tree. The kept
+# values are the same multiset as torch's (so the tests compare gathered values); which of several exactly tied k-th
+# values are kept, and the order of ties, are the tree's own and need not match the one-core-per-row bodies.
+
+ROW_SPLIT_TREE_CASES = [
+    # (k, rows, n, splits)
+    (512, 1, 65536, 32),  # the Classic body's width class (128 chunks of 512)
+    (512, 1, 65536, 64),
+    (512, 5, 65536, 64),  # capped at cores / rows
+    (512, 32, 65536, 8),
+    (512, 1, 33 * 512, 3),  # uneven deal, one chunk past a fused segment
+    (512, 1, 100 * 512 + 17, 16),  # partial last chunk
+    (512, 3, 64 * 512, 2),
+    (512, 1, 4096, 64),  # fewer chunks than requested splits: capped at the chunk count
+    (16, 1, 65536, 8),  # small k snaps to the 512 window
+    (1024, 1, 65536, 8),
+    (2048, 2, 131072, 16),
+]
+
+
+def _topk_tree_ids(id_value):
+    k, rows, n, splits = id_value
+    return f"k{k}_r{rows}_n{n}_s{splits}"
+
+
+@pytest.mark.parametrize("case", ROW_SPLIT_TREE_CASES, ids=_topk_tree_ids)
+@pytest.mark.parametrize("data", ["random", "ties"])
+def test_topk_large_indices_row_splits_match_torch(device, case, data):
+    k, rows, n, splits = case
+    if data == "random":
+        torch_input = _make_random_winner_rows(rows, n, k, seed=3)
+        torch_input += torch.randn(rows, n).to(torch.bfloat16) * 0.01
+    else:
+        torch_input = _make_tie_saturated_rows(num_rows=rows, n=n, distinct=8, seed=7)
+    tt_input = _to_device(torch_input, device)
+    out = ttnn.experimental.topk_large_indices(tt_input, k=k, num_row_splits=splits)
+    _assert_topk_values_match_torch(torch_input, out, k)
+
+
+def test_topk_large_indices_row_splits_unique_winners_are_exact(device):
+    """With every top-k value distinct the answer is unique: indices and order equal torch's."""
+    for n in (65536, 100 * 512 + 17):
+        torch_input = _make_random_winner_rows(2, n, 512, seed=4)
+        out = ttnn.experimental.topk_large_indices(_to_device(torch_input, device), k=512, num_row_splits=32)
+        _assert_topk_matches_torch(torch_input, out, 512)
+
+
+@pytest.mark.parametrize("splits", [None, 0, 1])
+def test_topk_large_indices_row_splits_off_is_the_existing_program(device, splits):
+    torch_input = _make_tie_saturated_rows(num_rows=2, n=65536, distinct=8, seed=9)
+    tt_input = _to_device(torch_input, device)
+    base = ttnn.to_torch(ttnn.experimental.topk_large_indices(tt_input, k=512), dtype=torch.uint32)
+    off = ttnn.to_torch(ttnn.experimental.topk_large_indices(tt_input, k=512, num_row_splits=splits), dtype=torch.uint32)
+    assert torch.equal(base, off)
+
+
+def test_topk_large_indices_row_splits_fall_back_without_two_cores_per_row(device):
+    """More rows than half the cores leaves no room for a tree: the existing program runs, bit for bit."""
+    grid = device.compute_with_storage_grid_size()
+    rows = grid.x * grid.y // 2 + 1
+    torch_input = _make_tie_saturated_rows(num_rows=rows, n=8 * 512, distinct=8, seed=2)
+    tt_input = _to_device(torch_input, device)
+    base = ttnn.to_torch(ttnn.experimental.topk_large_indices(tt_input, k=512), dtype=torch.uint32)
+    split = ttnn.to_torch(ttnn.experimental.topk_large_indices(tt_input, k=512, num_row_splits=8), dtype=torch.uint32)
+    assert torch.equal(base, split)
+
+
+def test_topk_large_indices_row_splits_rejects_too_many(device, expect_error):
+    tt_input = _to_device(_make_bf16_exact_input(1, 4096), device)
+    with expect_error(RuntimeError, "num_row_splits"):
+        ttnn.experimental.topk_large_indices(tt_input, k=512, num_row_splits=65)
+
+
+@pytest.mark.parametrize("valid_length", [512, 600, 1024, 4096, 30000, 65536])
+def test_topk_large_indices_row_splits_valid_length_forms_agree(device, valid_length):
+    """The deal follows the run-time length, so a scalar length and a metadata length reduce the same chunks on the
+    same cores: bitwise equal, ties included, and the values are torch's over the prefix."""
+    n, k = 65536, 512
+    torch_input = _make_tie_saturated_rows(num_rows=2, n=n, distinct=8, seed=6)
+    tt_input = _to_device(torch_input, device)
+    scalar = ttnn.experimental.topk_large_indices(tt_input, k=k, valid_length=valid_length, num_row_splits=32)
+    meta = ttnn.experimental.topk_large_indices(
+        tt_input, k=k, valid_length_tensor=_make_valid_length_metadata(device, valid_length), num_row_splits=32
+    )
+    scalar_ids = ttnn.to_torch(scalar, dtype=torch.uint32)
+    assert torch.equal(scalar_ids, ttnn.to_torch(meta, dtype=torch.uint32))
+    _assert_topk_values_match_torch(torch_input[:, :valid_length].contiguous(), scalar, k)
+
+
+@pytest.mark.parametrize("splits", [4, 32])
+def test_topk_large_indices_row_splits_tie_saturated_is_deterministic(device, splits):
+    torch_input = _make_tie_saturated_rows(num_rows=3, n=65536, distinct=2, seed=12)
+    tt_input = _to_device(torch_input, device)
+    first = ttnn.to_torch(ttnn.experimental.topk_large_indices(tt_input, k=512, num_row_splits=splits), dtype=torch.uint32)
+    second = ttnn.to_torch(ttnn.experimental.topk_large_indices(tt_input, k=512, num_row_splits=splits), dtype=torch.uint32)
+    assert torch.equal(first, second), "tie-break order differed between two runs on identical input"
+
+
+def test_topk_large_indices_row_splits_negative_infinity_indices_are_sentinel(device):
+    """Rows with fewer finite values than k: the -inf survivors (and the -inf filler of idle splits) come back as the
+    sentinel, and the finite ones are all kept."""
+    n, k = 65536, 512
+    torch_input = torch.full((2, n), float("-inf"), dtype=torch.bfloat16)
+    finite = torch.tensor([7, 513, 20000, 40000, 65535])
+    torch_input[:, finite] = torch.arange(1, 6, dtype=torch.bfloat16)
+    out = ttnn.to_torch(
+        ttnn.experimental.topk_large_indices(_to_device(torch_input, device), k=k, num_row_splits=32),
+        dtype=torch.uint32,
+    ).to(torch.int64)
+    expected_head = finite.flip(0)
+    for row in out:
+        assert torch.equal(row[:5], expected_head)
+        assert bool((row[5:] == 0xFFFFFFFF).all())
+
+
+def test_topk_large_indices_row_splits_trace_replay_follows_metadata(device):
+    """One captured program serves every length: replays with a changing metadata length match their eager
+    references, and the program cache holds one entry across the lengths."""
+    device.enable_program_cache()
+    n, k = 65536, 512
+    lengths = [512, 65536, 4096, 600, 30000, 512]
+    torch_input = _make_tie_saturated_rows(num_rows=1, n=n, distinct=8, seed=8)
+    tt_input = _to_device(torch_input, device)
+    metadata = _make_valid_length_metadata(device, lengths[0])
+    refs = {}
+    entries = None
+    for valid_length in dict.fromkeys(lengths):
+        ttnn.copy_host_to_device_tensor(_make_valid_length_metadata(device, valid_length, on_device=False), metadata)
+        refs[valid_length] = ttnn.to_torch(
+            ttnn.experimental.topk_large_indices(tt_input, k=k, valid_length_tensor=metadata, num_row_splits=32),
+            dtype=torch.uint32,
+        )
+        if entries is None:
+            entries = device.num_program_cache_entries()
+        assert device.num_program_cache_entries() == entries
+    ttnn.synchronize_device(device)
+    trace_id = ttnn.begin_trace_capture(device, cq_id=0)
+    traced = ttnn.experimental.topk_large_indices(tt_input, k=k, valid_length_tensor=metadata, num_row_splits=32)
+    ttnn.end_trace_capture(device, trace_id, cq_id=0)
+    try:
+        for valid_length in lengths:
+            ttnn.copy_host_to_device_tensor(_make_valid_length_metadata(device, valid_length, on_device=False), metadata)
+            ttnn.execute_trace(device, trace_id, cq_id=0, blocking=True)
+            assert torch.equal(ttnn.to_torch(traced, dtype=torch.uint32), refs[valid_length]), valid_length
+    finally:
+        ttnn.release_trace(device, trace_id)
+
+
+def test_topk_large_indices_row_splits_cache_hit_with_other_row_count(device):
+    """Rows are runtime: a cache hit with another row count (same effective split) re-lays the tree."""
+    device.enable_program_cache()
+    for rows in (3, 2, 3):
+        torch_input = _make_random_winner_rows(rows, 65536, 512, seed=rows)
+        out = ttnn.experimental.topk_large_indices(_to_device(torch_input, device), k=512, num_row_splits=16)
+        _assert_topk_matches_torch(torch_input, out, 512)
+
+
+def test_topk_large_indices_row_splits_restricted_grid(device):
+    grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(1, 1), ttnn.CoreCoord(4, 3))])  # 12 cores
+    torch_input = _make_random_winner_rows(2, 65536, 512, seed=5)
+    out = ttnn.experimental.topk_large_indices(
+        _to_device(torch_input, device), k=512, num_row_splits=8, sub_core_grids=grid
+    )
+    _assert_topk_matches_torch(torch_input, out, 512)

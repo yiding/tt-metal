@@ -45,7 +45,9 @@ struct TopkLargeIndicesDeviceOperation {
         const std::optional<Tensor>& valid_end_tensor = std::nullopt,
         // NoC the reader streams the input from DRAM on (the writer takes the other). nullopt = the arch's
         // preferred DRAM-read NoC.
-        std::optional<tt::tt_metal::NOC> dram_read_noc = std::nullopt);
+        std::optional<tt::tt_metal::NOC> dram_read_noc = std::nullopt,
+        // Opt-in: split each row over up to this many cores (see operation_attributes_t::num_row_splits).
+        std::optional<uint32_t> num_row_splits = std::nullopt);
 };
 
 }  // namespace ttnn::operations::experimental::topk_large_indices
@@ -67,6 +69,10 @@ Tensor topk_large_indices(
     const std::optional<Tensor>& valid_end_tensor = std::nullopt,
     // NoC the reader streams the input from DRAM on (the writer takes the other). nullopt = the arch's
     // preferred DRAM-read NoC. Pick the NoC a concurrently running program uses less.
-    std::optional<tt::tt_metal::NOC> dram_read_noc = std::nullopt);
+    std::optional<tt::tt_metal::NOC> dram_read_noc = std::nullopt,
+    // Opt-in multi-core rows: each row's chunks are dealt over up to this many cores and the survivors merged
+    // in a binomial tree. nullopt / 0 / 1 = off. Ties may be ordered differently from the one-core-per-row
+    // bodies (the kept values are the same multiset).
+    std::optional<uint32_t> num_row_splits = std::nullopt);
 
 }  // namespace ttnn::experimental

@@ -66,6 +66,45 @@ constexpr TopkSegmentBounds whole_row_bounds(TopkMetadataBounds row) {
     return {.first_chunk = 0, .num_chunks = row.num_chunks, .tail_elements = row.tail_elements, .empty = false};
 }
 
+// Multi-core rows (num_row_splits): a row's run-time chunk count decides how many of its compiled splits work --
+// min(num_chunks, compiled splits), so a short search length costs no more than its chunks need. Every core of the
+// row (reader, compute, writer) derives it from the same value, so they agree on the tree.
+constexpr uint32_t tree_active_splits(TopkMetadataBounds row, uint32_t compiled_splits) {
+    return row.num_chunks < compiled_splits ? row.num_chunks : compiled_splits;
+}
+
+// Split `split` of `num_splits` active splits takes a contiguous run of the row's real chunks, the first
+// `num_chunks % num_splits` splits one chunk more. Cut from the row's run-time chunk count, so with a metadata
+// length the deal follows the device value.
+constexpr TopkSegmentBounds tree_split_bounds(
+    TopkMetadataBounds row, uint32_t chunk_elements, uint32_t split, uint32_t num_splits) {
+    const uint32_t per_split = row.num_chunks / num_splits;
+    const uint32_t extra = row.num_chunks % num_splits;
+    const uint32_t first = split * per_split + (split < extra ? split : extra);
+    const uint32_t count = per_split + (split < extra ? 1u : 0u);
+    return calculate_topk_segment_bounds(row, chunk_elements, first, first + count);
+}
+
+// The merge tree over a row's splits is binomial: at level l a split whose lowest set bit is l sends its survivor
+// to split - 2^l and stops; a split with bits 0..l clear receives split + 2^l when that split exists. A split
+// therefore receives from its children in level order (split + 1, + 2, + 4, ...) and then sends once (split 0
+// writes the row instead). Every core of the row derives the same tree from (split, num_splits) alone.
+constexpr uint32_t tree_num_children(uint32_t split, uint32_t num_splits) {
+    uint32_t children = 0;
+    for (uint32_t level = 0; level < 32; ++level) {
+        const uint32_t step = 1u << level;
+        if ((split & step) != 0 || split + step >= num_splits) {
+            break;
+        }
+        ++children;
+    }
+    return children;
+}
+
+constexpr uint32_t tree_child(uint32_t split, uint32_t level) { return split + (1u << level); }
+
+constexpr uint32_t tree_parent(uint32_t split) { return split - (split & (~split + 1u)); }
+
 // The mailbox holds the whole-row bounds, then the split row's half bounds.
 inline constexpr uint32_t topk_metadata_split_word_offset = sizeof(TopkMetadataBounds) / sizeof(uint32_t);
 

@@ -17,9 +17,14 @@ void kernel_main() {
     const uint32_t start_row = get_arg_val<uint32_t>(topk_core_args::reader_start_row);
     const uint32_t num_rows = get_arg_val<uint32_t>(topk_core_args::reader_num_rows);
     constexpr bool row_split = get_named_compile_time_arg_val("row_split") != 0;
-    const uint32_t split_row = row_split ? get_arg_val<uint32_t>(topk_core_args::reader_split_row) : 0;
-    const bool has_split = row_split && get_arg_val<uint32_t>(topk_core_args::reader_has_split) != 0;
+    // Multi-core rows: this core streams its split's chunks of one row, as the pair split streams a half.
+    constexpr uint32_t tree_splits = get_named_compile_time_arg_val("tree_splits");
+    constexpr bool tree = tree_splits != 0;
+    constexpr bool chunk_range = row_split || tree;
+    const uint32_t split_row = chunk_range ? get_arg_val<uint32_t>(topk_core_args::reader_split_row) : 0;
+    const bool has_split = chunk_range && get_arg_val<uint32_t>(topk_core_args::reader_has_split) != 0;
     const bool second_half = row_split && get_arg_val<uint32_t>(topk_core_args::reader_second_half) != 0;
+    const uint32_t tree_split = tree ? get_arg_val<uint32_t>(topk_core_args::reader_tree_split) : 0;
     uint32_t search_len = get_common_arg_val<uint32_t>(topk_common_args::search_length);
     const uint32_t input_page_bytes = get_common_arg_val<uint32_t>(topk_common_args::input_row_bytes);
 
@@ -83,7 +88,10 @@ void kernel_main() {
         CoreLocalMem<TopkMetadataBounds> mailbox(scratch);
         mailbox->num_chunks = whole.num_chunks;
         mailbox->tail_elements = whole.tail_elements;
-        if constexpr (row_split) {
+        if constexpr (tree) {
+            // The compute derives this split's range from the whole-row bounds with the same helper.
+            split = tree_split_bounds(bounds, llk_k, tree_split, tree_active_splits(bounds, tree_splits));
+        } else if constexpr (row_split) {
             // The compute also needs this core's half of the split row.
             split = half_bounds(bounds, llk_k, second_half);
             CoreLocalMem<TopkMetadataBounds> split_mailbox(scratch + sizeof(TopkMetadataBounds));
@@ -95,14 +103,30 @@ void kernel_main() {
     } else {
         bounds = calculate_topk_bounds(search_len, llk_k);
         whole = whole_row_bounds(bounds);
-        if constexpr (row_split) {
+        if constexpr (tree) {
+            split = tree_split_bounds(bounds, llk_k, tree_split, tree_active_splits(bounds, tree_splits));
+        } else if constexpr (row_split) {
             split = half_bounds(bounds, llk_k, second_half);
         }
     }
 
+    uint32_t rows_to_read = num_rows;
+    if constexpr (tree) {
+        // The writer needs the row's chunk count to know which children it waits for; the compute has it already.
+        CircularBuffer tree_meta(get_named_compile_time_arg_val("tree_meta_cb"));
+        tree_meta.reserve_back(1);
+        CoreLocalMem<uint32_t>(tree_meta.get_write_ptr())[0] = bounds.num_chunks;
+        clobber_all_memory();
+        tree_meta.push_back(1);
+        // A split past the active ones reads nothing.
+        if (tree_split >= tree_active_splits(bounds, tree_splits)) {
+            rows_to_read = 0;
+        }
+    }
+
     // One loop for both: without a split row, has_split is false and every row takes the whole-row bounds.
-    const uint32_t num_whole_rows = has_split ? num_rows - 1 : num_rows;
-    for (uint32_t local_row = 0; local_row < num_rows; ++local_row) {
+    const uint32_t num_whole_rows = has_split ? rows_to_read - 1 : rows_to_read;
+    for (uint32_t local_row = 0; local_row < rows_to_read; ++local_row) {
         const bool is_split = has_split && local_row == num_whole_rows;
         const uint32_t row = is_split ? split_row : start_row + local_row;
         const TopkSegmentBounds& segment = is_split ? split : whole;

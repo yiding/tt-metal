@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "topk_large_indices_program_factory.hpp"
+#include "kernels/topk_large_indices_metadata.hpp"
 #include "kernels/topk_large_indices_runtime_args.hpp"
 
 #include <tt-metalium/base_types.hpp>
@@ -12,6 +13,7 @@
 #include <tt-metalium/work_split.hpp>
 #include <tt-metalium/math.hpp>
 
+#include <algorithm>
 #include <optional>
 #include <tuple>
 
@@ -92,6 +94,57 @@ void set_runtime_args(
     if (shared.num_rows == runtime_args.num_rows && shared.num_chunks == num_chunks) {
         return;
     }
+    const auto* device = input.device();
+    if (shared.tree_splits != 0) {
+        // Multi-core rows: the chunk deal is the kernels' (from the run-time length), so only the row count
+        // moves the layout. Every core gets the same argument count whatever its role, so a cache hit with a
+        // different row count rewrites the same slots.
+        const auto assignments = derive_core_tree_assignments(shared.core_grid, runtime_args.num_rows, shared.tree_splits);
+        TT_FATAL(
+            assignments.size() == shared.cores.size(),
+            "topk_large_indices runtime tree core count {} differs from compiled core count {}",
+            assignments.size(),
+            shared.cores.size());
+        for (uint32_t i = 0; i < assignments.size(); ++i) {
+            const auto& assignment = assignments[i];
+            TT_FATAL(
+                assignment.core == shared.cores[i],
+                "topk_large_indices runtime tree core {} differs from compiled core {} at position {}",
+                assignment.core,
+                shared.cores[i],
+                i);
+            const uint32_t active = assignment.active ? 1u : 0u;
+            tt::tt_metal::SetRuntimeArgs(
+                program,
+                shared.reader_kernel_id,
+                assignment.core,
+                {assignment.row, active, assignment.row, active, 0u, assignment.split});
+            tt::tt_metal::SetRuntimeArgs(program, shared.compute_kernel_id, assignment.core, {active, assignment.split});
+            std::vector<uint32_t> writer_args(topk_core_args::writer_tree_children + 2 * topk_max_tree_levels, 0u);
+            writer_args[topk_core_args::writer_start_row] = assignment.row;
+            writer_args[topk_core_args::writer_num_rows] = active;
+            writer_args[topk_core_args::writer_tree_split] = assignment.split;
+            if (assignment.active && assignment.split != 0) {
+                const auto parent = device->worker_core_from_logical_core(assignment.parent);
+                writer_args[topk_core_args::writer_tree_parent_noc_x] = static_cast<uint32_t>(parent.x);
+                writer_args[topk_core_args::writer_tree_parent_noc_y] = static_cast<uint32_t>(parent.y);
+            }
+            TT_FATAL(
+                assignment.children.size() <= topk_max_tree_levels,
+                "topk_large_indices tree core has {} children, at most {}",
+                assignment.children.size(),
+                topk_max_tree_levels);
+            for (uint32_t c = 0; c < assignment.children.size(); ++c) {
+                const auto child = device->worker_core_from_logical_core(assignment.children[c]);
+                writer_args[topk_core_args::writer_tree_children + 2 * c] = static_cast<uint32_t>(child.x);
+                writer_args[topk_core_args::writer_tree_children + 2 * c + 1] = static_cast<uint32_t>(child.y);
+            }
+            tt::tt_metal::SetRuntimeArgs(program, shared.writer_kernel_id, assignment.core, writer_args);
+        }
+        shared.num_rows = runtime_args.num_rows;
+        shared.num_chunks = num_chunks;
+        return;
+    }
     const auto assignments =
         derive_core_row_assignments(shared.core_grid, runtime_args.num_rows, num_chunks, shared.row_split);
     TT_FATAL(
@@ -99,7 +152,6 @@ void set_runtime_args(
         "topk_large_indices runtime assignment core count {} differs from compiled core count {}",
         assignments.size(),
         shared.cores.size());
-    const auto* device = input.device();
     for (uint32_t i = 0; i < assignments.size(); ++i) {
         const auto& assignment = assignments[i];
         TT_FATAL(
@@ -261,6 +313,51 @@ std::vector<CoreRowAssignment> derive_core_row_assignments(
     return assignments;
 }
 
+static_assert(max_tree_splits == (1u << topk_max_tree_levels), "a split has at most log2(max_tree_splits) children");
+
+uint32_t tree_splits(uint32_t requested, uint32_t k, uint32_t num_rows, uint32_t input_last_dim, uint32_t num_cores) {
+    if (requested < 2 || num_rows == 0) {
+        return 0;
+    }
+    const uint32_t physical_chunks = tt::div_up(input_last_dim, to_uint32(snap_to_llk_target_k(k)));
+    uint32_t splits = std::min({requested, max_tree_splits, num_cores / num_rows, physical_chunks});
+    return splits >= 2 ? splits : 0;
+}
+
+std::vector<CoreTreeAssignment> derive_core_tree_assignments(
+    const CoreRangeSet& core_grid, uint32_t num_rows, uint32_t num_splits) {
+    TT_FATAL(num_splits >= 2, "topk_large_indices tree layout needs at least two splits per row, got {}", num_splits);
+    const auto all_cores = corerange_to_cores(core_grid, std::nullopt, true);
+    const uint64_t units = uint64_t{num_rows} * num_splits;
+    TT_FATAL(
+        units <= all_cores.size(),
+        "topk_large_indices tree layout needs {} cores ({} rows x {} splits), the grid has {}",
+        units,
+        num_rows,
+        num_splits,
+        all_cores.size());
+    std::vector<CoreTreeAssignment> assignments;
+    assignments.reserve(all_cores.size());
+    for (uint64_t unit = 0; unit < all_cores.size(); ++unit) {
+        CoreTreeAssignment assignment{.core = all_cores[unit]};
+        if (unit < units) {
+            const uint32_t row = static_cast<uint32_t>(unit / num_splits);
+            const uint32_t split = static_cast<uint32_t>(unit % num_splits);
+            const uint64_t row_base = uint64_t{row} * num_splits;
+            assignment.row = row;
+            assignment.active = true;
+            assignment.split = split;
+            assignment.parent = all_cores[row_base + tree_parent(split)];
+            const uint32_t children = tree_num_children(split, num_splits);
+            for (uint32_t level = 0; level < children; ++level) {
+                assignment.children.push_back(all_cores[row_base + tree_child(split, level)]);
+            }
+        }
+        assignments.push_back(std::move(assignment));
+    }
+    return assignments;
+}
+
 TopkLargeIndicesProgramFactory::cached_program_t TopkLargeIndicesProgramFactory::create(
     const operation_attributes_t& operation_attributes,
     const tensor_args_t& tensor_args,
@@ -290,6 +387,8 @@ TopkLargeIndicesProgramFactory::cached_program_t TopkLargeIndicesProgramFactory:
     constexpr uint32_t cb_landing = tt::CBIndex::c_4;
     constexpr uint32_t cb_send = tt::CBIndex::c_5;
     constexpr uint32_t cb_acc = tt::CBIndex::c_6;
+    // Multi-core rows: reader-to-writer mailbox carrying the row's run-time chunk count (the merge tree's extent).
+    constexpr uint32_t cb_tree_meta = tt::CBIndex::c_7;
 
     const uint32_t input_chunk_bytes = llk_k * input.element_size();
     const uint32_t input_tile_bytes = tt::constants::TILE_HW * input.element_size();
@@ -332,9 +431,17 @@ TopkLargeIndicesProgramFactory::cached_program_t TopkLargeIndicesProgramFactory:
         tt::tt_metal::CreateCircularBuffer(program, all_cores, meta_cb_config);
     }
 
+    // Multi-core rows (opt-in): every row on tree_n cores, merged in a binomial tree. Replaces the pair split.
+    const uint32_t tree_n = tree_splits(
+        operation_attributes.num_row_splits,
+        k,
+        flattened_rows_excluding_last_dim(input.logical_shape()),
+        input.logical_shape()[-1],
+        static_cast<uint32_t>(cores.size()));
+    const bool tree = tree_n != 0;
     // A row of one chunk cannot be halved, so its program carries no transfer code (multi_chunk_rows and
     // row_split_possible are both in the program hash).
-    const uint32_t row_split = row_split_enabled(
+    const uint32_t row_split = !tree && row_split_enabled(
                                    k,
                                    flattened_rows_excluding_last_dim(input.logical_shape()),
                                    input.logical_shape()[-1],
@@ -343,7 +450,7 @@ TopkLargeIndicesProgramFactory::cached_program_t TopkLargeIndicesProgramFactory:
                                    : 0u;
     uint32_t credit_semaphore_id = 0;
     uint32_t data_semaphore_id = 0;
-    if (row_split) {
+    if (row_split || tree) {
         const auto create_survivor_cb = [&](uint8_t cb) {
             const auto survivor_cb_config =
                 // Raw 32 bit words: the index tiles are integers and must not pass through the float packer.
@@ -355,6 +462,11 @@ TopkLargeIndicesProgramFactory::cached_program_t TopkLargeIndicesProgramFactory:
         create_survivor_cb(cb_send);
         credit_semaphore_id = tt::tt_metal::CreateSemaphore(program, all_cores, 0);
         data_semaphore_id = tt::tt_metal::CreateSemaphore(program, all_cores, 0);
+    }
+    if (tree) {
+        const auto tree_meta_cb_config = tt::tt_metal::CircularBufferConfig(64, {{cb_tree_meta, tt::DataFormat::UInt32}})
+                                             .set_page_size(cb_tree_meta, 64);
+        tt::tt_metal::CreateCircularBuffer(program, all_cores, tree_meta_cb_config);
     }
 
     std::vector<uint32_t> reader_compile_args = {cb_in, input_chunk_bytes, input_tile_bytes, tiles_per_sequence};
@@ -383,11 +495,11 @@ TopkLargeIndicesProgramFactory::cached_program_t TopkLargeIndicesProgramFactory:
             .processor = tt::tt_metal::DataMovementProcessor::RISCV_1,
             .noc = reader_noc,
             .compile_args = reader_compile_args,
-            .named_compile_args = {{"row_split", row_split}}});
+            .named_compile_args = {{"row_split", row_split}, {"tree_splits", tree_n}, {"tree_meta_cb", cb_tree_meta}}});
 
     const auto body_mode = compute_body_mode(k, input.logical_shape()[-1]);
     const bool rows_are_multi_chunk = multi_chunk_rows(k, input.logical_shape()[-1]);
-    const bool whole_rows_split = split_whole_rows(
+    const bool whole_rows_split = !tree && split_whole_rows(
         k,
         flattened_rows_excluding_last_dim(input.logical_shape()),
         input.logical_shape()[-1],
@@ -427,7 +539,8 @@ TopkLargeIndicesProgramFactory::cached_program_t TopkLargeIndicesProgramFactory:
             .named_compile_args = {
                 {"row_split", row_split},
                 {"split_whole_rows", whole_rows_split ? 1u : 0u},
-                {"long_rows", long_rows(k, input.logical_shape()[-1]) ? 1u : 0u}}});
+                {"long_rows", !tree && long_rows(k, input.logical_shape()[-1]) ? 1u : 0u},
+                {"tree_splits", tree_n}}});
 
     std::vector<uint32_t> writer_compile_args = {
         cb_indices,
@@ -452,7 +565,7 @@ TopkLargeIndicesProgramFactory::cached_program_t TopkLargeIndicesProgramFactory:
             .processor = tt::tt_metal::DataMovementProcessor::RISCV_0,
             .noc = writer_noc,
             .compile_args = writer_compile_args,
-            .named_compile_args = {{"row_split", row_split}}});
+            .named_compile_args = {{"row_split", row_split}, {"tree_splits", tree_n}, {"tree_meta_cb", cb_tree_meta}}});
 
     TopkLargeIndicesSharedVariables shared{
         .reader_kernel_id = reader_kernel,
@@ -463,7 +576,8 @@ TopkLargeIndicesProgramFactory::cached_program_t TopkLargeIndicesProgramFactory:
         .input_shape = input.logical_shape(),
         .valid_length = operation_attributes.valid_length,
         .llk_k = llk_k,
-        .row_split = row_split != 0};
+        .row_split = row_split != 0,
+        .tree_splits = tree_n};
     const uint32_t meta_addr =
         tensor_args.has_valid_length_metadata() ? tensor_args.valid_length_tensor->mesh_buffer().address() : 0u;
     const uint32_t valid_end_addr =

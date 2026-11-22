@@ -76,6 +76,13 @@ void bind_topk_large_indices(nb::module_& mod) {
                 ring_indexer_score_dsa's valid_end_tensor -- a looser score with a tighter top-k drops real
                 keys, the reverse ranks a stale tail.
             dram_read_noc: optional ``ttnn.NOC`` for the reader's DRAM reads (default: arch preferred).
+            num_row_splits: optional, opt-in multi-core rows (default off). Each row's K chunks are dealt over
+                up to this many cores (at most 64, and at most the cores per row the grid allows and the row's
+                chunk count); every core reduces its chunks and the survivors merge in a binomial tree. The deal
+                follows the run-time search length (valid_length / valid_length_tensor), so one program serves
+                every length. Off (None, 0, 1, or fewer than two cores per row) runs the existing program.
+                The returned values are the same multiset; tied values may come back in a different order and,
+                at the k-th place, as a different subset of the tied indices than the one-core-per-row bodies.
         )doc",
         &ttnn::experimental::topk_large_indices,
         nb::arg("input_tensor"),
@@ -87,7 +94,8 @@ void bind_topk_large_indices(nb::module_& mod) {
         nb::arg("subdevice_id") = nb::none(),
         nb::arg("sub_core_grids") = nb::none(),
         nb::arg("valid_end_tensor") = nb::none(),
-        nb::arg("dram_read_noc") = nb::none());
+        nb::arg("dram_read_noc") = nb::none(),
+        nb::arg("num_row_splits") = nb::none());
 }
 
 }  // namespace ttnn::operations::experimental::topk_large_indices::detail

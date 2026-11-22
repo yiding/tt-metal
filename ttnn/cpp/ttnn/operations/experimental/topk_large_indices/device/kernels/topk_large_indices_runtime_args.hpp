@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <cstdint>
+
 namespace topk_common_args {
 // These values are shared by every core running the corresponding kernel.
 // valid_end_address: DRAM address of the 1-element real-token-end tensor (0 when uncapped). Like
@@ -22,6 +24,9 @@ enum Writer { output_address = 0 };
 // Per-core args. A core reduces num_rows rows: whole rows from start_row and, with has_split, last one half of
 // split_row's K chunks. The two halves of a split row sit on a core pair; the first half receives the second
 // half's survivor, merges it, and writes the row.
+// log2 of program::max_tree_splits: a split has at most this many children.
+inline constexpr uint32_t topk_max_tree_levels = 6;
+
 namespace topk_core_args {
 // second_half says which half of split_row this core owns. Where the halves meet is NOT sent: the kernels cut the
 // row at its own chunk count, which under a metadata length only the device knows. The second half sends its
@@ -47,5 +52,16 @@ enum Writer {
     writer_partner_noc_x = 4,
     writer_partner_noc_y = 5,
     writer_split_row = 6,
+};
+// Multi-core rows (tree_splits != 0) reuse the slots above as: reader {row, active, row, active, 0, split}, compute
+// {active, split}, writer {row, active, split, parent noc x, parent noc y, then (noc x, noc y) per child in merge
+// order, zero-padded to topk_max_tree_levels}.
+enum ReaderTree { reader_tree_split = 5 };
+enum ComputeTree { compute_tree_split = 1 };
+enum WriterTree {
+    writer_tree_split = 2,
+    writer_tree_parent_noc_x = 3,
+    writer_tree_parent_noc_y = 4,
+    writer_tree_children = 5,
 };
 }  // namespace topk_core_args

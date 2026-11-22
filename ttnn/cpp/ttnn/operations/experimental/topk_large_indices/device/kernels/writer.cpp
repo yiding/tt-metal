@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include "topk_large_indices_metadata.hpp"
 #include "topk_large_indices_runtime_args.hpp"
 #include "api/core_local_mem.h"
 #include "api/dataflow/circular_buffer.h"
@@ -146,6 +147,56 @@ void kernel_main() {
     // The landing CB is one survivor slot cycled whole, so its base is the same address on every core -- every CB
     // here is created over the whole grid, so the allocator gives each core the same layout.
     const uint32_t landing_base = row_split ? landing_cb.get_write_ptr() : 0;
+
+    // Multi-core rows: receive each child's survivor in merge order (one landing slot, credited one child at a
+    // time, so the data semaphore counts the arrivals), then ship this split's survivor to its parent, or write
+    // the row as split 0.
+    constexpr uint32_t tree_splits = get_named_compile_time_arg_val("tree_splits");
+    if constexpr (tree_splits != 0) {
+        // The reader posts the row's chunk count on every core, idle ones included, so every mailbox is drained.
+        CircularBuffer tree_meta(get_named_compile_time_arg_val("tree_meta_cb"));
+        tree_meta.wait_front(1);
+        invalidate_l1_cache();
+        const uint32_t row_chunks = CoreLocalMem<volatile uint32_t>(tree_meta.get_read_ptr())[0];
+        tree_meta.pop_front(1);
+        const uint32_t active = tree_active_splits({row_chunks, 0}, tree_splits);
+        const uint32_t split = get_arg_val<uint32_t>(topk_core_args::writer_tree_split);
+        if (num_rows == 0 || split >= active) {
+            return;
+        }
+        const uint32_t children = tree_num_children(split, active);
+        const uint32_t landing_addr = landing_cb.get_write_ptr();
+        for (uint32_t child = 0; child < children; ++child) {
+            const uint32_t child_x = get_arg_val<uint32_t>(topk_core_args::writer_tree_children + 2 * child);
+            const uint32_t child_y = get_arg_val<uint32_t>(topk_core_args::writer_tree_children + 2 * child + 1);
+            landing_cb.reserve_back(survivor_tiles);
+            credit_sem.up(noc, child_x, child_y, 1);
+            data_sem.wait_min(child + 1);
+            landing_cb.push_back(survivor_tiles);
+        }
+        if (split != 0) {
+            const uint32_t parent_x = get_arg_val<uint32_t>(topk_core_args::writer_tree_parent_noc_x);
+            const uint32_t parent_y = get_arg_val<uint32_t>(topk_core_args::writer_tree_parent_noc_y);
+            credit_sem.wait_min(1);
+            send_cb.wait_front(survivor_tiles);
+            noc.async_write(
+                send_cb,
+                UnicastEndpoint{},
+                survivor_bytes,
+                {.offset_bytes = 0},
+                {.noc_x = parent_x, .noc_y = parent_y, .addr = landing_addr});
+            noc.async_write_barrier();
+            send_cb.pop_front(survivor_tiles);
+            data_sem.up(noc, parent_x, parent_y, 1);
+            noc.async_atomic_barrier();
+        } else {
+            write_row_indices<source_slices_per_row, output_slices_per_row, indices_slice_bytes>(
+                indices_cb, indices_scratch_cb, noc, indices, start_row, indices_page_bytes);
+        }
+        noc.async_write_barrier();
+        noc.async_atomic_barrier();
+        return;
+    }
 
     const uint32_t num_whole_rows = has_split ? num_rows - 1 : num_rows;
     for (uint32_t local_row = 0; local_row < num_rows; ++local_row) {

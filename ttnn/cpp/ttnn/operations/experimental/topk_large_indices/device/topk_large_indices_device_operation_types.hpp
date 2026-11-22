@@ -44,6 +44,11 @@ struct operation_attributes_t {
     // NoC the reader streams the input rows from DRAM on; the writer takes the other one. Resolved in invoke
     // (caller's choice, else the arch's preferred DRAM-read NoC) and included in the program hash.
     tt::tt_metal::NOC dram_read_noc{tt::tt_metal::NOC::NOC_0};
+    // Opt-in multi-core rows: split each row's K chunks over up to this many cores and merge their survivors
+    // in a binomial tree. 0 or 1 = off (the existing programs, unchanged). The effective count is resolved per
+    // shape by program::tree_splits (0 when fewer than two cores per row are available) and enters the program
+    // hash; the chunk deal follows the run-time search length on device.
+    uint32_t num_row_splits{0};
 };
 
 struct tensor_args_t {

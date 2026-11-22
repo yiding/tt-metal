@@ -368,9 +368,10 @@ FORCE_INLINE void reduce_segmented_row(
     }
 }
 
-// The partner's unfused survivor lands as raw 32-bit words (values and indices) and merges into ours.
+// The partner's unfused survivor lands as raw 32-bit words (values and indices) and merges into ours. The result
+// ends descending unless `ascending` (a multi-core row's split that merges its last child and then sends).
 template <uint32_t K>
-FORCE_INLINE void merge_landed_survivor(CircularBuffer& landing, uint32_t input_cb) {
+FORCE_INLINE void merge_landed_survivor(CircularBuffer& landing, uint32_t input_cb, bool ascending = false) {
     constexpr uint32_t survivor_tiles = 2 * tiles_per_sequence<K>;
     // The receiver always merges into slot zero and always ends descending: it writes the row itself.
     constexpr uint32_t survivor_slot = 0;
@@ -389,7 +390,7 @@ FORCE_INLINE void merge_landed_survivor(CircularBuffer& landing, uint32_t input_
 
     topk_xl_init<K, false>();
     topk_xl_merge<K, false>(survivor_slot);
-    topk_xl_rebuild<K, false>(survivor_slot, false);
+    topk_xl_rebuild<K, false>(survivor_slot, ascending);
 }
 
 // The fused join: both halves arrive fused ([bf16 value | u16 stamp], row-global stamps), so the fused compare
@@ -633,6 +634,58 @@ void kernel_main() {
     CircularBuffer indices(indices_cb);
     CircularBuffer landing(landing_cb);
     CircularBuffer send(send_cb);
+
+    // Multi-core rows: this core reduces its split's chunks of one row with the segmented fused body (any first
+    // chunk, any length; only the first min(chunks, splits) splits work), merges its children's survivors in level order (value-only unfused merges), then either
+    // ships the survivor to its parent or, as split 0, writes the row.
+    constexpr uint32_t tree_splits = get_named_compile_time_arg_val("tree_splits");
+    if constexpr (tree_splits != 0) {
+        if (num_rows == 0) {
+            return;
+        }
+        const uint32_t split = get_arg_val<uint32_t>(topk_core_args::compute_tree_split);
+        const TopkMetadataBounds row{num_chunks, tail_elements};
+        const uint32_t active = tree_active_splits(row, tree_splits);
+        if (split >= active) {
+            return;
+        }
+        const auto mine = tree_split_bounds(row, K, split, active);
+        const uint32_t children = tree_num_children(split, active);
+        const bool sends = split != 0;
+
+        tile_regs_acquire();
+        // A merge operand one ends ascending: a leaf that sends, or the last merge of an inner split that sends.
+        reduce_segmented_row<K>(
+            input, mine.first_chunk, mine.num_chunks, mine.tail_elements, sends && children == 0, false);
+        for (uint32_t child = 0; child < children; ++child) {
+            merge_landed_survivor<K>(landing, input_cb, sends && child + 1 == children);
+        }
+        if (sends) {
+            tile_regs_commit();
+            tile_regs_wait();
+            send.reserve_back(survivor_tiles);
+            pack_untilize_uninit(send_cb);
+            pack_reconfig_data_format(send_cb);
+            for (uint32_t tile = 0; tile < survivor_tiles; ++tile) {
+                pack_tile(final_survivor + tile, send_cb);
+            }
+            send.push_back(survivor_tiles);
+        } else {
+            mark_neginf_indices<K>(final_survivor);
+            materialize_index_rank_order<K>(final_survivor, indices_cb);
+            tile_regs_commit();
+            tile_regs_wait();
+            indices.reserve_back(1);
+            pack_untilize_dest<tiles_per_sequence<K>, tiles_per_sequence<K>>(
+                indices_cb, 1, 0, final_survivor + tiles_per_sequence<K>);
+            indices.push_back(1);
+        }
+        tile_regs_release();
+        if (sends || children != 0) {
+            settle_next_program(input_cb);
+        }
+        return;
+    }
 
     // The physical width decides which split body a program needs, so only that one is built. A shorter
     // valid_length can still drop the row below a segment at runtime; the segmented body handles that as a

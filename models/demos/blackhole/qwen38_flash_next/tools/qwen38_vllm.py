@@ -1282,3 +1282,30 @@ class Qwen38ForCausalLM:
 
 # Images (VS5): vLLM's Qwen3-VL processor with this port's caps; a no-op without vLLM (the no-device suites).
 vllm_vision.register_multimodal(Qwen38ForCausalLM)
+
+
+def host_top_k_top_p_without_triton() -> bool:
+    """Keep vLLM's top-k / top-p on its PyTorch path for the plugin's host sampler; True when it had to be switched.
+
+    The plugin's host sampler (``vllm_tt_plugin/host_sampler.py``) filters the TT logits on the host with vLLM's
+    ``apply_top_k_top_p``, which takes the Triton kernel whenever ``topk_topp_sampler.HAS_TRITON`` holds. In the CUDA
+    venv (the serve script's default since VS5, for the host vision tower) Triton is installed and the RTX 4090 is
+    its one active driver, so ``HAS_TRITON`` is True and every sampled request with a top-k / top-p died in
+    ``num_compute_units`` ("not implemented for the current platform": the TT platform), taking the EngineCore with
+    it. The CPU venv has no Triton and always took ``apply_top_k_top_p_pytorch``. ``apply_top_k_top_p`` reads the
+    module global at call time, so clearing it here gives the CUDA venv the CPU venv's exact path (the logits are host
+    tensors either way). Nothing else on the TT platform reads that global. The plugin calling
+    ``apply_top_k_top_p_pytorch`` itself would be the clean fix (a plugin change: out of this task's scope)."""
+
+    try:
+        from vllm.v1.sample.ops import topk_topp_sampler
+    except ImportError:  # no vLLM (the no-device suites in python_env)
+        return False
+    if not getattr(topk_topp_sampler, "HAS_TRITON", False):
+        return False
+    topk_topp_sampler.HAS_TRITON = False
+    logger.info("qwen38: vLLM's top-k / top-p kept on PyTorch for the host sampler (Triton present: the CUDA venv)")
+    return True
+
+
+host_top_k_top_p_without_triton()

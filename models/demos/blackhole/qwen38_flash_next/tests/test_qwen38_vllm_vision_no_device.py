@@ -484,3 +484,25 @@ def test_no_device_the_run_wrapper_defaults_to_the_cuda_venv() -> None:
     wrapper = (vllm_adapter.Path(vllm_adapter.__file__)).with_name("qwen38_vllm_serve.sh").read_text()
     assert 'venv="${QWEN38_VLLM_VENV:-/data/venvs/vllm-q38fn-cuda}"' in wrapper
     assert "QWEN38_VLLM_VISION_DEVICE" in wrapper and "--limit-mm-per-prompt" in wrapper
+
+
+@needs_vllm
+def test_no_device_host_top_k_top_p_stays_on_pytorch_with_triton_installed(monkeypatch) -> None:
+    """The CUDA venv has Triton: vLLM's ``apply_top_k_top_p`` must still filter the plugin's host logits on its
+    PyTorch path (the Triton path asked the TT platform for ``num_compute_units`` and killed the EngineCore)."""
+
+    from vllm.v1.sample.ops import topk_topp_sampler
+
+    assert topk_topp_sampler.HAS_TRITON is False  # cleared when the adapter module was imported (if it was set)
+    monkeypatch.setattr(topk_topp_sampler, "HAS_TRITON", True)
+    assert vllm_adapter.host_top_k_top_p_without_triton() is True
+    assert topk_topp_sampler.HAS_TRITON is False
+    assert vllm_adapter.host_top_k_top_p_without_triton() is False  # idempotent
+
+    generator = torch.Generator().manual_seed(0)
+    logits = torch.randn((2, 4096), generator=generator)
+    k, p = torch.tensor([20, 5]), torch.tensor([0.95, 0.8])
+    expected = topk_topp_sampler.apply_top_k_top_p_pytorch(logits.clone(), k, p)
+    got = topk_topp_sampler.apply_top_k_top_p(logits.clone(), k, p)
+    assert torch.equal(got, expected)
+    assert int(torch.isfinite(got[0]).sum()) <= 20 and int(torch.isfinite(got[1]).sum()) <= 5

@@ -99,9 +99,15 @@ def test_kv_page_scatter(mesh_device, page_size, start, rows):
         # device start, captured once, the position rewritten between replays (trace safe)
         position = _scalar(mesh_device, start)
         owned.append(position)
-        trace = ttnn.begin_trace_capture(mesh_device, cq_id=0)
+        # eager first (compiles the DEVICE_POSITION program: a trace capture cannot load new binaries)
         qp.kv_page_scatter(src, pool, table, rows=rows, page_size=page_size, position=position)
-        ttnn.end_trace_capture(mesh_device, trace, cq_id=0)
+        expected = _scatter_reference(expected, src_host, ids, start, rows, page_size)
+        assert_tensors_equal(download_replica(pool), expected, "device start, eager")
+        trace = ttnn.begin_trace_capture(mesh_device, cq_id=0)
+        try:
+            qp.kv_page_scatter(src, pool, table, rows=rows, page_size=page_size, position=position)
+        finally:
+            ttnn.end_trace_capture(mesh_device, trace, cq_id=0)
         try:
             for replay_start in (start, start - 32 if start >= 32 else start + 32, 0):
                 ttnn.copy_host_to_device_tensor(

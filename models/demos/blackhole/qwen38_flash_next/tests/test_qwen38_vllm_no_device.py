@@ -375,10 +375,13 @@ def test_no_device_kv_budget_and_allocation(monkeypatch) -> None:
     # D2's 384k shared pool at TP2 (never below one context)
     monkeypatch.setenv(vllm_adapter.qsa_paged.PAGED_ENV, "1")
     assert cls.get_max_tokens_all_users(max_model_len=32000, max_num_seqs=1, num_devices=2) == 32000
-    assert cls.get_max_tokens_all_users(max_model_len=32000, max_num_seqs=2, num_devices=2) == 64000
-    two_262k = 384_000 if TP_SIZE == 2 else 2 * 262016
-    assert cls.get_max_tokens_all_users(max_model_len=262016, max_num_seqs=2, num_devices=2) == two_262k
     assert cls.get_max_tokens_all_users(max_model_len=262016, max_num_seqs=1, num_devices=2) == 262016
+    assert vllm_adapter.paged_pool_tokens(32000, 2) == 64000
+    two_262k = 384_000 if TP_SIZE == 2 else 2 * 262016
+    assert vllm_adapter.paged_pool_tokens(262016, 2) == two_262k
+    # a batched launch (W15 lanes) keeps the flat caches until M4 W14b: one context per sequence, the flat budget
+    assert not vllm_adapter.launch_paged(2) and vllm_adapter.launch_paged(1)
+    assert cls.get_max_tokens_all_users(max_model_len=262016, max_num_seqs=2, num_devices=2) == 2 * 262016
     monkeypatch.setenv(vllm_adapter.POOL_TOKENS_ENV, "100000")
     assert cls.get_max_tokens_all_users(max_model_len=32000, max_num_seqs=1, num_devices=2) == 100000
     assert cls.get_max_tokens_all_users(max_model_len=262016, max_num_seqs=1, num_devices=2) == 262016

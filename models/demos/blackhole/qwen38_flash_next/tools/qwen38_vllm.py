@@ -288,6 +288,14 @@ def paged_pool_tokens(max_model_len: int, seqs: int) -> int:
     return max(tokens, context)
 
 
+def launch_paged(max_num_seqs: int | None) -> bool:
+    """The chain's QSA caches as vLLM-addressed pools: QWEN38_QSA_PAGED (default on) at one sequence. A batched launch
+    (W15's plain lanes) keeps the flat caches until the lanes move onto the pools (M4 W14b): a paged chain has no flat
+    lane layout to export."""
+
+    return qsa_paged.paged_from_env() and max(int(max_num_seqs or 1), 1) == 1
+
+
 def launch_vllm_config() -> Any:
     """vLLM's config of this launch (None outside one)."""
 
@@ -1007,7 +1015,7 @@ class Qwen38ForCausalLM:
         seqs = max(int(max_num_seqs or 1), 1)
         speculative = launch_speculative_config()
         lookahead = 0 if speculative is None else (int(speculative.num_speculative_tokens) + 1) * seqs
-        if qsa_paged.paged_from_env():
+        if launch_paged(seqs):
             # M4 W16b: the pool vLLM's block ids address is the chain's paged QSA pool (sized from the launch, D2 cap)
             return paged_pool_tokens(int(max_model_len or 0), seqs) + lookahead
         return int(max_model_len or 0) * seqs + lookahead
@@ -1091,6 +1099,10 @@ class Qwen38ForCausalLM:
         for path in cache_layout(settings.cache_root, settings.cache_label).values():
             path.mkdir(parents=True, exist_ok=True)
         prepared = prepare_chain_cpu(config, physical_ids=mesh_record["physical_ids"], identity=identity, marker=marker)
+        if max_batch_size > 1 and qsa_paged.paged_from_env():
+            # the lanes (W15) export flat per-lane caches: the batched chain stays flat until M4 W14b
+            logger.info("qwen38: %d sequences: the flat QSA caches (the paged pools serve one sequence)", max_batch_size)
+            os.environ[qsa_paged.PAGED_ENV] = "0"
         paging = configure_paged_pool(mesh_device)  # before the chain opens: its pools are sized from vLLM's
         # B > 1: the chain opens with the B plain lanes (allocated before the expert placement, captured after the
         # decode traces); B = 1 builds exactly the one-sequence chain

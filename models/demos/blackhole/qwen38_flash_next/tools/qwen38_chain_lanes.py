@@ -18,6 +18,14 @@
 
 The residue rule: every lane shares ``P mod 4`` (one trace per GDN ring residue), so an import aligns its position
 first (the caller decodes the 0-3 extra single-stream tokens before the import).
+
+M4 W14b, the paged lanes: on a chain whose QSA caches are the paged pools (``model.paged_chain``, QWEN38_QSA_PAGED), the
+lanes have no KV of their own.  Their QSA caches are the chain's pools read through the lanes' page table (row u = lane
+u's block ids, lane-local rows, an idle lane on the null block), so an import is a table row plus the device copy of
+the fixed-size state (``model.import_generic_into_lane``: GDN recurrent and conv ring, PLE slots, QSA staging and
+raw-key ring; no host round trip), and the conversation's KV stays in the blocks the chain prefilled it into.  The
+caller owns the block ids (a block allocator, or vLLM's table).  The pagers exist only with host slots (a bench's
+parked images: the fixed-size families; the KV stays in its blocks).
 """
 
 from __future__ import annotations
@@ -67,6 +75,7 @@ class Qwen38LaneRecord:
     request: Any = None
     policy: Any = None
     emitted: set = field(default_factory=set)
+    block_ids: tuple = ()  # paged lanes: the conversation's block ids (lane-local pages)
 
 
 class Qwen38ChainLanes:
@@ -75,6 +84,9 @@ class Qwen38ChainLanes:
             raise ValueError(f"the chain's plain lanes take 1..4 lanes (D7), got {lanes!r}")
         self.lanes = lanes
         self.host_slots = host_slots
+        self.paged = False  # set at allocate: the chain's QSA caches are the paged pools
+        self.ring = 0  # the GDN ring residue the next replay binds (begin: the lanes' shared residue)
+        self.lane_pager = self.import_pager = self.pool = None
         self.clock_ns = clock_ns
         self.chain = None
         self.state = None
@@ -98,12 +110,14 @@ class Qwen38ChainLanes:
         self.model = model = chain.built_target.model
         contract = model.mesh_contract
         self.lm_head = model.model_io.lm_head
-        self.state = model.allocate_lane_state(self.lanes)
+        self.paged = model.paged_chain is not None
+        self.state = model.allocate_lane_state(self.lanes, paged=self.paged)
         self.lane_layout = model.lane_layout(self.state)
         self.generic_layout = model.generic_lane_layout(chain.state)
-        self.lane_pager = Qwen38TTNNLanePager(mesh, contract, self.lane_layout)
-        self.import_pager = Qwen38TTNNLanePager(mesh, contract, self.generic_layout, buffers=self.lane_pager)
-        self.pool = Qwen38LaneHostPool(mesh, self.generic_layout, self.host_slots)
+        if self.host_slots or not self.paged:  # flat lanes import through the pagers
+            self.lane_pager = Qwen38TTNNLanePager(mesh, contract, self.lane_layout)
+            self.import_pager = Qwen38TTNNLanePager(mesh, contract, self.generic_layout, buffers=self.lane_pager)
+            self.pool = Qwen38LaneHostPool(mesh, self.generic_layout, max(self.host_slots, 1))
         self.candidate_constants = Qwen38TTNNSamplingCandidateConstants.build(mesh, contract)
         width = SAMPLING_CANDIDATE_ROW_SHAPE[3]
         self.candidate_rows = ttnn.from_torch(
@@ -117,7 +131,7 @@ class Qwen38ChainLanes:
         ttnn.synchronize_device(mesh)
         self.timing["allocate_s"] = (self.clock_ns() - started) / 1e9
         self.dram["lane_image_bytes_per_device"] = self.lane_layout.image_bytes_per_device()
-        self.dram["host_slot_bytes_per_device"] = self.pool.bytes_per_slot_per_device()
+        self.dram["host_slot_bytes_per_device"] = 0 if self.pool is None else self.pool.bytes_per_slot_per_device()
 
     def _epilogue(self, output):
         """The lane epilogue: the per-row greedy resolve into the state's token row, then the B candidate rows (the
@@ -129,7 +143,9 @@ class Qwen38ChainLanes:
 
     def warm(self, chain) -> None:
         """Eager lane steps at the four ring residues (misses allowed) and the pagers' moves; the lane state is left
-        at position 4, residue 0, every ring phase 0 (the captures start there; an import overwrites the lanes)."""
+        at position 4, residue 0, every ring phase 0 (the captures start there; an import overwrites the lanes).
+        Paged: every lane row null (the steps read and write the null block), and the import's copy programs run
+        once (lane 0 from the chain's state, rotated) so the chain's no-miss rule holds after the captures."""
 
         started = self.clock_ns()
         model, state = self.model, self.state
@@ -147,9 +163,14 @@ class Qwen38ChainLanes:
         phases = self._lane_phases()
         if state.position.residue != 0 or phases != {0}:
             raise Qwen38ChainLanesError(f"after the lane warm: residue {state.position.residue}, phases {phases}")
-        slot = self.pool.slots[0]
-        self.import_pager.evict(0, slot)
-        self.lane_pager.warm_moves(slot)
+        if self.paged:
+            model.import_generic_into_lane(
+                self.chain.state, state, 0, from_phase=1, to_phase=0, layouts=(self.generic_layout, self.lane_layout)
+            )
+        if self.pool is not None:
+            slot = self.pool.slots[0]
+            self.import_pager.evict(0, slot)
+            self.lane_pager.warm_moves(slot)
         ttnn.synchronize_device(self.mesh)
         self.timing["warm_s"] = (self.clock_ns() - started) / 1e9
 
@@ -202,7 +223,8 @@ class Qwen38ChainLanes:
                 ttnn.deallocate(tensor)
         self.captures = []
         for pager in (self.import_pager, self.lane_pager):  # the borrower first
-            pager.release()
+            if pager is not None:
+                pager.release()
         ttnn.deallocate(self.candidate_rows)
         ttnn.deallocate(self.candidate_constants.shard_vocab_start)
         ttnn.deallocate(self.candidate_constants.readback_row)
@@ -223,12 +245,21 @@ class Qwen38ChainLanes:
         }
 
     def import_from_chain(
-        self, lane: int, session, *, slot: int = 0, request: Any = None, policy: Any = None, prompt_tokens: int = 0
+        self,
+        lane: int,
+        session,
+        *,
+        slot: int = 0,
+        request: Any = None,
+        policy: Any = None,
+        prompt_tokens: int = 0,
+        block_ids: Sequence[int] | None = None,
     ) -> dict[str, float]:
         """The chain's generic state after a prefill (and its 0-3 alignment tokens) into lane ``lane``: the eviction
         into host slot ``slot``, the re-admission into the lane. The lane consumes the chain's pending token (the token
         row) at the chain's position with the session's PLE context next. ``request`` / ``policy``: a sampled lane's
-        request (its uniform stream continues) and device policy."""
+        request (its uniform stream continues) and device policy.  Paged: ``block_ids`` (default the chain's table)
+        become the lane's table row and the state moves on the device (:meth:`import_paged`); ``slot`` is unused."""
 
         chain = self.chain
         position = int(chain.position())
@@ -236,58 +267,155 @@ class Qwen38ChainLanes:
         # at P = r mod 4; the host ints of a replayed chain are stale), the lane trace's phase at P: they copy as is (the batch's
         # shared residue is checked by the position row's reset at begin()).
         pending = int(chain.read_token_row())
+        emitted = set(session.committed[prompt_tokens:]) if request is not None else set()
+        if self.paged:
+            if block_ids is None:
+                block_ids = self.model.paged_chain.page_table.block_ids
+            timing = self.import_paged(lane, block_ids, from_phase=position % GDN_RESIDUE_CLASSES)
+            self.records[lane] = Qwen38LaneRecord(
+                position, pending, session.ple_context, [], request, policy, emitted, tuple(block_ids)
+            )
+            return timing
         host_slot = self.pool.slots[slot]
         started = self.clock_ns()
         evicted = self.import_pager.evict(0, host_slot)
         admitted = self.lane_pager.readmit(host_slot, lane)
         ttnn.synchronize_device(self.mesh)
-        emitted = set(session.committed[prompt_tokens:]) if request is not None else set()
         self.records[lane] = Qwen38LaneRecord(position, pending, session.ple_context, [], request, policy, emitted)
         return {"evict_ms": evicted.total_ms, "readmit_ms": admitted.total_ms, "wall_ms": (self.clock_ns() - started) / 1e6}
 
+    def import_paged(
+        self, lane: int, block_ids: Sequence[int], *, from_phase: int, to_phase: int | None = None, sync: bool = True
+    ) -> dict[str, float]:
+        """The paged admission of the chain's current state into ``lane``: the lane's table row = ``block_ids`` (the
+        pages the chain prefilled; no KV moves) and the device copy of the fixed-size state, its GDN ring moved from
+        ``from_phase`` (the chain's, ``P mod 4``) to ``to_phase`` (the lanes' ring; default unchanged)."""
+
+        if not self.paged:
+            raise Qwen38ChainLanesError("import_paged needs the paged lanes")
+        started = self.clock_ns()
+        self.state.page_table.write(lane, block_ids)
+        written = self.clock_ns()
+        self.model.import_generic_into_lane(
+            self.chain.state,
+            self.state,
+            lane,
+            from_phase=from_phase,
+            to_phase=from_phase if to_phase is None else to_phase,
+            layouts=(self.generic_layout, self.lane_layout),
+        )
+        if sync:
+            ttnn.synchronize_device(self.mesh)
+        done = self.clock_ns()
+        return {"table_ms": (written - started) / 1e6, "copy_ms": (done - written) / 1e6, "wall_ms": (done - started) / 1e6}
+
+    def release_lane(self, lane: int) -> None:
+        """Paged: lane ``lane``'s table row back to the null block (its blocks are the caller's to free)."""
+
+        if self.paged:
+            self.state.page_table.write(lane, ())
+        self.records[lane] = None
+
     def reimport(self, lane: int, slot: int, record: Qwen38LaneRecord) -> None:
-        """A parked image (host slot ``slot``) back into ``lane`` with its record."""
+        """A parked image (host slot ``slot``) back into ``lane`` with its record (paged: its table row too)."""
 
         self.lane_pager.readmit(self.pool.slots[slot], lane)
+        if self.paged:
+            self.state.page_table.write(lane, record.block_ids)
         self.records[lane] = record
 
     def park(self, lane_slot: int) -> None:
-        """The chain's generic state into host slot ``lane_slot`` (kept for a later :meth:`reimport`)."""
+        """The chain's generic state into host slot ``lane_slot`` (kept for a later :meth:`reimport`; paged: the
+        fixed-size families, the KV stays in the chain's blocks)."""
 
         self.import_pager.evict(0, self.pool.slots[lane_slot])
 
-    def begin(self) -> None:
-        """The batch start: every lane imported; the position row, the token row and the PLE rows written."""
+    def begin(self, *, idle_ok: bool = False) -> None:
+        """The batch start: every lane imported (``idle_ok``: paged lanes may stay idle on the null block, at
+        position 0); the position row, the token row and the PLE rows written.  The active lanes share one residue,
+        the replays' ring (:meth:`admit_running` joins a lane at another residue later)."""
 
-        if any(record is None for record in self.records):
+        if any(record is None for record in self.records) and not (idle_ok and self.paged):
             raise Qwen38ChainLanesError("every lane needs an import before the batch starts")
-        positions = [record.position for record in self.records]
-        self.state.position.reset(positions)
+        active = [record.position for record in self.records if record is not None]
+        if not active or len({position % GDN_RESIDUE_CLASSES for position in active}) != 1:
+            raise Qwen38ChainLanesError(f"the batch's lanes must share one residue: positions {active}")
+        self.ring = active[0] % GDN_RESIDUE_CLASSES
+        self._write_positions()
         self._write_inputs()
 
+    def _write_positions(self) -> None:
+        """The whole position row from the records (mixed residues allowed: an admitted lane's ring was converted;
+        idle lanes at 0), no rotary shift."""
+
+        row = self.state.position
+        width = len(row.positions)
+        values = [0 if record is None else record.position for record in self.records]
+        row.positions = values + [0] * (width - len(values))
+        row.shifts = [0] * width
+        row._write_mirror()
+
+    def admit_running(
+        self,
+        lane: int,
+        session,
+        block_ids: Sequence[int],
+        *,
+        request: Any = None,
+        policy: Any = None,
+        prompt_tokens: int = 0,
+    ) -> dict[str, float]:
+        """Paged: the chain's state after a prefill into idle lane ``lane`` between two steps of the running lanes
+        (the vLLM admission): its ring converted to the replays' (:attr:`ring`), its table row ``block_ids``, the
+        position row rewritten with mixed residues, its token and PLE rows written."""
+
+        if not self.paged or self.records[lane] is not None:
+            raise Qwen38ChainLanesError(f"admit_running takes an idle paged lane, lane {lane} is not")
+        position = int(self.chain.position())
+        pending = int(self.chain.read_token_row())
+        timing = self.import_paged(
+            lane, block_ids, from_phase=position % GDN_RESIDUE_CLASSES, to_phase=self.ring, sync=False
+        )
+        emitted = set(session.committed[prompt_tokens:]) if request is not None else set()
+        self.records[lane] = Qwen38LaneRecord(
+            position, pending, session.ple_context, [], request, policy, emitted, tuple(block_ids)
+        )
+        started = self.clock_ns()
+        self._write_positions()
+        self._write_inputs()
+        ttnn.synchronize_device(self.mesh)
+        timing["inputs_ms"] = (self.clock_ns() - started) / 1e6
+        timing["wall_ms"] += timing["inputs_ms"]
+        return timing
+
     def _write_inputs(self) -> None:
-        tokens = [record.pending for record in self.records]
+        tokens = [0 if record is None else record.pending for record in self.records]
+        contexts = [None if record is None else record.ple_context for record in self.records]
         self.model.write_lane_tokens(self.state, tokens)
-        contexts = self.model.write_lane_ple_rows(self.state, tokens, [record.ple_context for record in self.records])
+        contexts = self.model.write_lane_ple_rows(self.state, tokens, contexts)
         for record, context in zip(self.records, contexts):
-            record.ple_context = context
+            if record is not None:
+                record.ple_context = context
 
     def step(self) -> list[int]:
         """One batched step: replay the residue's trace, read the rows, decide each lane's token, write the next
         inputs. Returns the B tokens produced (lane u's token at its position + 1)."""
 
-        residue = self.state.position.residue
-        trace = self.captures[residue].trace
+        trace = self.captures[self.ring].trace
         end = self.replayer.run(trace)
         if end != trace.segments:
             raise Qwen38ChainLanesError(f"lane replay stopped at segment {end} of {trace.segments}")
         self.state.position.advance_replayed()
-        sampled = any(record.request is not None for record in self.records)
+        self.ring = (self.ring + 1) % GDN_RESIDUE_CLASSES
+        sampled = any(record is not None and record.request is not None for record in self.records)
         if sampled:
             rows = ttnn.to_torch(ttnn.get_device_tensors(self.candidate_rows)[0]).reshape(self.lanes, -1)
         tokens_row = ttnn.to_torch(ttnn.get_device_tensors(self.state.token_row)[0]).reshape(-1)
         produced = []
         for lane, record in enumerate(self.records):
+            if record is None:  # an idle paged lane (the null block)
+                produced.append(None)
+                continue
             if record.request is None:
                 token = int(tokens_row[lane].item())
             else:

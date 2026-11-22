@@ -45,7 +45,8 @@
 # --limit-mm-per-prompt '{"image": N}' override them.
 #
 # vLLM arguments: --max-model-len 32704 (the 32768 build's context limit; 32768 would select the 65536 build),
-# --max-num-seqs 1, --no-enable-prefix-caching, --reasoning-parser qwen3 (serve only) and
+# --max-num-seqs 1, --no-enable-prefix-caching, --block-size 2048 (the paged QSA pools' page; not with
+# QWEN38_QSA_PAGED=0), --reasoning-parser qwen3 (serve only) and
 # --additional-config '{"tt": {"num_command_queues": 2, "l1_small_size": 24576, "trace_region_size": 0,
 # "sample_on_device_mode": "all"}}'. Two command queues are required: the adapter refuses any other count.
 #
@@ -122,9 +123,19 @@ export EXTRA_MODELS_DIR="$MODEL_DIR/vllm_bundle"
 
 MAX_MODEL_LEN=32704
 TT_CONFIG='{"tt": {"num_command_queues": 2, "l1_small_size": 24576, "trace_region_size": 0, "sample_on_device_mode": "all"}}'
-export QWEN38_VLLM_LLM_KWARGS="{\"max_model_len\": $MAX_MODEL_LEN, \"max_num_seqs\": 1, \"enable_prefix_caching\": false, \"additional_config\": $TT_CONFIG}"
+# The paged QSA pools (QWEN38_QSA_PAGED, default on) take vLLM's block ids as pool blocks: vLLM's default block size
+# (16) is below the pool's minimum page (128), so the launch sets the pool's page size (QWEN38_QSA_PAGE_SIZE*, 2048).
+# The flat caches (QWEN38_QSA_PAGED=0) keep vLLM's default.
+block_kwargs=""
+block_args=()
+if [[ "${QWEN38_QSA_PAGED:-1}" != 0 ]]; then
+    block_size="${QWEN38_QSA_PAGE_SIZE:-2048}"
+    block_kwargs=", \"block_size\": $block_size"
+    block_args=(--block-size "$block_size")
+fi
+export QWEN38_VLLM_LLM_KWARGS="{\"max_model_len\": $MAX_MODEL_LEN, \"max_num_seqs\": 1, \"enable_prefix_caching\": false$block_kwargs, \"additional_config\": $TT_CONFIG}"
 serve=(vllm serve "$QWEN38_CHECKPOINT" --max-model-len "$MAX_MODEL_LEN" --max-num-seqs 1 --no-enable-prefix-caching
-    --reasoning-parser qwen3 --additional-config "$TT_CONFIG")
+    "${block_args[@]}" --reasoning-parser qwen3 --additional-config "$TT_CONFIG")
 
 cd "$REPO_ROOT"
 case "$mode" in

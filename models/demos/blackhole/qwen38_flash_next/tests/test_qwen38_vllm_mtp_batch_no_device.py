@@ -274,6 +274,11 @@ class BatchLoop:
 
 
 def test_no_device_mtp_lanes_launch_rules() -> None:
+    if not mtp_adapter.mtp_lanes_served():
+        config = SimpleNamespace(speculative_config=SimpleNamespace(method="mtp"))
+        reject = mtp_adapter.Qwen38MTPForCausalLM.spec_plan(config, 2, 4)
+        assert isinstance(reject, plugin_spec.SpecReject) and "TP (1, 2)" in reject.reason
+        return  # TP4: the MTP lanes are not served (unchanged); the adapter below is TP-independent host logic
     mtp = SimpleNamespace(method="mtp", num_speculative_tokens=4)
     for lanes in (2, 3, 4):
         assert vllm_adapter.serving_class(mtp, lanes) is mtp_batch.Qwen38MTPBatchForCausalLM

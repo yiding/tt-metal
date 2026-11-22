@@ -1104,9 +1104,13 @@ def test_no_device_initialize_builds_through_the_chain_plan(monkeypatch, tmp_pat
     monkeypatch.setattr(
         qwen38_vllm_mtp_batch.Qwen38MTPBatchForCausalLM, "lanes_extension", classmethod(lambda cls, b: ext)
     )
-    adapter = vllm_adapter.Qwen38ForCausalLM.initialize_vllm_model(hf_config, "mesh", 2, max_seq_len=8192)
-    assert type(adapter) is qwen38_vllm_mtp_batch.Qwen38MTPBatchForCausalLM and seen["lanes"] is ext
-    assert adapter.lanes.lanes == 2 and seen["plan"].config.mtp == 4
+    if qwen38_vllm_mtp.mtp_lanes_served():
+        adapter = vllm_adapter.Qwen38ForCausalLM.initialize_vllm_model(hf_config, "mesh", 2, max_seq_len=8192)
+        assert type(adapter) is qwen38_vllm_mtp_batch.Qwen38MTPBatchForCausalLM and seen["lanes"] is ext
+        assert adapter.lanes.lanes == 2 and seen["plan"].config.mtp == 4
+    else:  # TP4: unchanged, refused
+        with pytest.raises(vllm_adapter.Qwen38VLLMError, match="speculative decoding"):
+            vllm_adapter.Qwen38ForCausalLM.initialize_vllm_model(hf_config, "mesh", 2, max_seq_len=8192)
     monkeypatch.setattr(vllm_adapter, "launch_speculative_config", lambda: None)
     monkeypatch.setattr(qwen38_vllm_batch.Qwen38BatchForCausalLM, "lanes_extension", classmethod(lambda cls, b: ext))
     adapter = vllm_adapter.Qwen38ForCausalLM.initialize_vllm_model(hf_config, "mesh", 2, max_seq_len=8192)

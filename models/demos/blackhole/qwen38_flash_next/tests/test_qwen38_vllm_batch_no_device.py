@@ -218,9 +218,15 @@ def test_no_device_require_batch() -> None:
     batch.require_batch(1, 1, True)  # MTP at one sequence
     for lanes in (1, 2, 3, 4):
         batch.require_batch(lanes, 1, False)
+    from models.demos.blackhole.qwen38_flash_next.tools.qwen38_vllm_mtp import mtp_lanes_served
+
     for lanes in (2, 3, 4):  # M4 W20: the MTP lanes (qwen38_vllm_mtp_batch) serve speculative launches above B=1
-        batch.require_batch(lanes, 1, True)
-    with pytest.raises(vllm_adapter.Qwen38VLLMError, match=r"\[1, 4\] \(the MTP lanes\)"):
+        if mtp_lanes_served():
+            batch.require_batch(lanes, 1, True)
+        else:  # TP4: unchanged, refused
+            with pytest.raises(vllm_adapter.Qwen38VLLMError, match="speculative decoding"):
+                batch.require_batch(lanes, 1, True)
+    with pytest.raises(vllm_adapter.Qwen38VLLMError, match=r"\[1, 4\] \(the MTP lanes\)|speculative decoding"):
         batch.require_batch(5, 1, True)
     with pytest.raises(vllm_adapter.Qwen38VLLMError, match=r"\[1, 4\]"):
         batch.require_batch(5, 1, False)

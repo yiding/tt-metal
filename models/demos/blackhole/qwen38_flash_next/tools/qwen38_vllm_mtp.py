@@ -76,6 +76,7 @@ from models.demos.blackhole.qwen38_flash_next.tools.qwen38_vllm import (
     Qwen38VLLMSequence,
     _first,
 )
+from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import TP_SIZE
 from models.demos.blackhole.qwen38_flash_next.ttnn.device_sampler import MAX_TOP_K
 
 logger = logging.getLogger("vllm.qwen38_flash_next.mtp")
@@ -111,6 +112,15 @@ def spec_types() -> Any:
     return spec_decode
 
 
+# M4 W20: the MTP lanes (qwen38_vllm_mtp_batch) are built and validated at TP2 (TP1 the same code); TP4 keeps its
+# one-sequence MTP launch unchanged.
+MTP_LANES_TP = (1, 2)
+
+
+def mtp_lanes_served(tp_size: int | None = None) -> bool:
+    return (TP_SIZE if tp_size is None else tp_size) in MTP_LANES_TP
+
+
 def mtp_spec_plan(vllm_config: Any, max_num_seqs: int, requested_k: int) -> Any:
     """The plan for vLLM's ``mtp`` method at depth exactly 4 (the chain's verify / draft traces are captured for one
     depth) on one sequence or on 2..4 MTP lanes (M4 W20: ``qwen38_vllm_mtp_batch``), else the refusal the plugin
@@ -122,6 +132,11 @@ def mtp_spec_plan(vllm_config: Any, max_num_seqs: int, requested_k: int) -> Any:
         return types.SpecReject(
             f"the drafter is the checkpoint's MTP layer on the chain: --speculative-config '{SPECULATIVE_CONFIG}', "
             f"not method {method!r}"
+        )
+    if max_num_seqs > 1 and not mtp_lanes_served():
+        return types.SpecReject(
+            f"MTP at --max-num-seqs above 1 (the MTP lanes, M4 W20) is served at TP {MTP_LANES_TP}, not TP {TP_SIZE}: "
+            "use --max-num-seqs 1 with MTP"
         )
     if not 1 <= max_num_seqs <= MTP_MAX_LANES:
         return types.SpecReject(

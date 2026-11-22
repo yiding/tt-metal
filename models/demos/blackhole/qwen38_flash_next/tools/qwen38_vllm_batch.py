@@ -95,6 +95,14 @@ def require_batch(max_batch_size: int, tt_data_parallel: int, speculative: bool)
 
     if tt_data_parallel != 1:
         raise Qwen38VLLMError(f"Qwen3.8 runs without data parallelism (tt_data_parallel 1), got {tt_data_parallel}")
+    if speculative and type(max_batch_size) is int and max_batch_size > 1:
+        from models.demos.blackhole.qwen38_flash_next.tools.qwen38_vllm_mtp import MTP_LANES_TP, mtp_lanes_served
+
+        if not mtp_lanes_served():
+            raise Qwen38VLLMError(
+                f"speculative decoding at --max-num-seqs {max_batch_size} (the MTP lanes) is served at TP {MTP_LANES_TP} "
+                "only: use --max-num-seqs 1 with MTP"
+            )
     if isinstance(max_batch_size, bool) or type(max_batch_size) is not int or not 1 <= max_batch_size <= MAX_BATCH:
         lanes = "the MTP lanes" if speculative else "the plain lanes"
         raise Qwen38VLLMError(f"--max-num-seqs must be in [1, {MAX_BATCH}] ({lanes}), got {max_batch_size!r}")

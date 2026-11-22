@@ -767,8 +767,9 @@ def test_no_device_mtp_capabilities_and_spec_plan(cls, monkeypatch) -> None:
     for depth in (3, 5, 6):  # the traces are captured for depth 4: any other is refused, naming 4
         reject = cls.spec_plan(config, 1, depth)
         assert isinstance(reject, plugin_spec.SpecReject) and tuple(reject.supported_k) == (4,)
-    for lanes in (2, 3, 4):  # M4 W20: the MTP lanes
-        assert isinstance(cls.spec_plan(config, lanes, 4), plugin_spec.SpecPlan)
+    for lanes in (2, 3, 4):  # M4 W20: the MTP lanes (TP1 / TP2; TP4 unchanged: refused)
+        expected = plugin_spec.SpecPlan if mtp_adapter.mtp_lanes_served() else plugin_spec.SpecReject
+        assert isinstance(cls.spec_plan(config, lanes, 4), expected)
     assert isinstance(cls.spec_plan(config, 5, 4), plugin_spec.SpecReject)
     for method in ("ngram", "custom_class"):
         other = SimpleNamespace(speculative_config=SimpleNamespace(method=method))

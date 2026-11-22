@@ -190,7 +190,9 @@ def main() -> None:
                 if list(ref_s.token_ids[:n]) != list(first_s.token_ids):
                     raise RuntimeError(f"pair {spec}: lane {lane}'s sampled prefix differs from its reference's")
                 refs_s.append(list(ref_s.token_ids[n:]))
-                r1.append({"prefill_s": round(prefill_s, 2), "move": moved, "position": greedy_records[-1].position,
+                # timing A: the 1-row greedy decode while this prompt's snapshot is fresh
+                timing_a = session.complete(prompt, n + args.timing_steps, stop_ids=()).tokens_per_second
+                r1.append({"timing_a_tps": timing_a, "prefill_s": round(prefill_s, 2), "move": moved, "position": greedy_records[-1].position,
                            "greedy_tps": ref.tokens_per_second, "sampled_tps": ref_s.tokens_per_second})  # fmt: skip
                 log("imported", pair=spec, lane=lane, **r1[-1])
             entry["one_row"] = r1
@@ -213,19 +215,28 @@ def main() -> None:
             # ABBA timing: 1-row A and B, the lanes twice, the 1-row pair again (greedy)
             timing: dict[str, Any] = {"load": os.getloadavg()}
 
-            def one_row() -> list[float]:
+            def one_row() -> list[float | None]:
+                """The 1-row greedy rates again; a prompt past 64k other than the last imported one (whose prompt-end
+                snapshot the session still holds) is skipped: its re-prefill costs minutes."""
+
                 rates = []
-                for prompt, n in zip(pair, extra):
+                for lane, (prompt, n) in enumerate(zip(pair, extra)):
+                    if len(prompt) > 65536 and lane != len(pair) - 1:
+                        rates.append(None)
+                        continue
                     completion = session.complete(prompt, n + args.timing_steps, stop_ids=())
                     rates.append(completion.tokens_per_second)
                 return rates
 
-            timing["one_row_a"] = one_row()
+            timing["one_row_a"] = [entry_r1["timing_a_tps"] for entry_r1 in r1]
             timing["lanes_b1"] = lane_run(greedy_records, list(range(args.lanes)), args.timing_steps)[1]
             timing["lanes_b2"] = lane_run(greedy_records, list(range(args.lanes)), args.timing_steps)[1]
             timing["one_row_a2"] = one_row()
             timing["load_end"] = os.getloadavg()
-            per_conv = [sum(rates) / len(rates) for rates in zip(timing["one_row_a"], timing["one_row_a2"])]
+            per_conv = [
+                sum(r for r in rates if r is not None) / sum(r is not None for r in rates)
+                for rates in zip(timing["one_row_a"], timing["one_row_a2"])
+            ]
             time_sliced = len(per_conv) / sum(1 / rate for rate in per_conv)  # one token per conversation in turn
             lane_tps = args.lanes * args.timing_steps / ((timing["lanes_b1"] + timing["lanes_b2"]) / 2)
             timing.update(one_row_tps=per_conv, time_sliced_tps=round(time_sliced, 3), lanes_tps=round(lane_tps, 3),

@@ -218,6 +218,19 @@ def rotate_conv_ring(slot: Any, family: Any, mesh: Any, from_phase: int, to_phas
 # -- the lanes' device side ----------------------------------------------------------------------------------------------
 
 
+def image_input_present(value: Any) -> bool:
+    """Whether a prefill's multimodal kwarg carries an image: the plugin passes the keys on text prompts too, as None
+    or per-row lists of None."""
+
+    if value is None:
+        return False
+    if isinstance(value, (list, tuple)):
+        return any(image_input_present(item) for item in value)
+    if isinstance(value, torch.Tensor):
+        return value.numel() > 0
+    return True
+
+
 def vllm_chain_lanes(lanes: int) -> Any:
     """``Qwen38ChainLanes(lanes, host_slots=1)`` whose eager warm also runs the B-row full-logits gather once (the
     host-sampling steps' read): the chain forbids program-cache misses after its captures, so the gather's program
@@ -672,7 +685,7 @@ class Qwen38BatchForCausalLM(Qwen38ForCausalLM):
         for start, end in zip(starts, ends):
             if not 0 <= start < end <= tokens.shape[1]:
                 raise Qwen38VLLMError(f"prefill span [{start}, {end}) outside tokens {tuple(tokens.shape)}")
-        if any(key in kwargs for key in ("pixel_values", "image_grid_thw")):
+        if any(image_input_present(kwargs.get(key)) for key in ("pixel_values", "image_grid_thw")):
             raise Qwen38VLLMError(batch_request_refusal(None, has_images=True))
         histories = [tokens[row, : ends[row]].tolist() for row in range(rows)]
         plans = []

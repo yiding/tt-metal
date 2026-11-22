@@ -136,7 +136,7 @@ def rows_params(rows: list, lanes: int | None = None):
     return SimpleNamespace(**fields)
 
 
-def prefill_rows(adapter, histories, slots, params=None):
+def prefill_rows(adapter, histories, slots, params=None, **kwargs):
     width = max(len(h) for h in histories)
     tokens = torch.zeros((len(histories), width), dtype=torch.int64)
     for row, history in enumerate(histories):
@@ -147,6 +147,7 @@ def prefill_rows(adapter, histories, slots, params=None):
         prompt_lens=[len(h) for h in histories],
         empty_slots=list(slots),
         sampling_params=params,
+        **kwargs,
     )
     return out
 
@@ -639,3 +640,19 @@ def test_vllm_chain_lanes_compile_the_logits_gather_in_the_warm(monkeypatch):
     lanes.warm(SimpleNamespace(sampling=None))  # greedy-only chain: nothing to gather
     assert calls == ["logits0"]
     assert batch.Qwen38BatchForCausalLM.lanes_extension(3).lanes == 3
+
+
+def test_no_device_text_prompts_with_empty_multimodal_kwargs_are_served() -> None:
+    """The plugin passes ``pixel_values`` / ``image_grid_thw`` on text prompts too (None, or per-row Nones): only a
+    present image is refused (the first TP2 serve refused every text prompt)."""
+
+    assert not batch.image_input_present(None) and not batch.image_input_present([None, None])
+    assert not batch.image_input_present(torch.zeros(0)) and not batch.image_input_present(([], (None,)))
+    assert batch.image_input_present([None, torch.zeros(1)]) and batch.image_input_present(torch.zeros(1, 3))
+    adapter, chain, device = make_adapter()
+    out = prefill_rows(
+        adapter, [prompt(20), prompt(23)], [0, 1], rows_params([greedy_params(), greedy_params()]),
+        pixel_values=None, image_grid_thw=[None, None])  # fmt: skip
+    assert out is not None and len(chain.log) > 0
+    with pytest.raises(vllm_adapter.Qwen38VLLMError, match="image"):
+        prefill_rows(make_adapter()[0], [prompt(20)], [0], rows_params([greedy_params()]), pixel_values=[torch.zeros(1)])

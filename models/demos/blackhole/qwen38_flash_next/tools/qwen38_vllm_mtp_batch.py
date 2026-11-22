@@ -1,0 +1,757 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+"""M4 W20: MTP speculative decoding under vLLM at ``--max-num-seqs`` B in 2..4 (``Qwen38MTPBatchForCausalLM``).
+
+``Qwen38ForCausalLM.initialize_vllm_model`` builds this class for a launch with ``--max-num-seqs`` above 1 and vLLM's
+``mtp`` method (``--speculative-config '{"method": "mtp", "num_speculative_tokens": 4}'``), on the MTP chain opened
+with ``Qwen38ChainMTPLanes(B)`` (``tools/qwen38_chain_mtp_lanes.py``): B lanes, each one B=1 MTP sequence with its own
+generic, verify and draft states and its own captured B=1 pass-loop traces.
+
+* **prefill**: as the batched MTP-off class (W15): each row's history through the chain's single stream
+  (``Qwen38VLLMSequence.prefill``: the reuse rule, the streamed prefill, the first token: the device argmax, the
+  server's host loop for a sampled row, or the logits), then the chain's state (and its MTP layer's) copied into a
+  free lane for ``empty_slots[r]``.
+* **per row, per lane: the one-sequence MTP class's cycle** (``qwen38_vllm_mtp``: ``Qwen38MTPDriver`` over the lane):
+  the first step after a prefill is an ordinary decode the lane answers with its bootstrap pass; a verify row is one
+  pass of the lane on ``[token, drafts]``; ``propose_draft_tokens`` returns each lane's assembled drafts per row
+  (``num_valid`` 0 declines a row); a short commit rolls the lane back (``mtp_leave``). Greedy rows take the fused
+  verify, sampled rows the split verify decided on the host with the request's own generator (``accept_pass``).
+* **host-sampled steps** (``sampling_params`` None: the plugin keeps a step on vLLM's host sampler when a row needs
+  it, e.g. a logprobs request; such a step is an ordinary decode for every row and verifies nothing): each live lane
+  runs a *half pass*, the split head on ``[token, 0, 0, 0, 0]``, and returns row 0's full-vocabulary logits; the
+  token vLLM's sampler draws arrives with the row's next step and completes that pass (its tail, decision: the token,
+  no draft accepted). A logprobs request therefore stays unspeculated (one token per step) in its lane, as at B=1;
+  its logits are the verify form's row 0, not the 1-row decode's (the lanes keep no 1-row decode).
+* ``slot_remap`` is applied once to the slot -> lane map; ``note_state_slots_moved`` is checked against it;
+  ``release_request(slot)`` frees the lane.
+
+Refused at B > 1 as with MTP off (W15): penalties and images (the frontend guard and again at prefill), grammars and
+token filters with MTP (deferred device sampling is not declared).
+"""
+
+from __future__ import annotations
+
+import logging
+import time
+from dataclasses import dataclass, field
+from functools import partial
+from typing import Any, Sequence
+
+import torch
+
+from models.demos.blackhole.qwen38_flash_next import vision_splice
+from models.demos.blackhole.qwen38_flash_next.chat import TOKENIZER_SIZE, VOCAB_SIZE
+from models.demos.blackhole.qwen38_flash_next.tools import qwen38_sampling as sampling_step
+from models.demos.blackhole.qwen38_flash_next.tools.qwen38_chat_session import Qwen38ChatChainError
+from models.demos.blackhole.qwen38_flash_next.tools.qwen38_vllm import (
+    Qwen38ForCausalLM,
+    Qwen38StepTiming,
+    Qwen38VLLMError,
+    Qwen38VLLMSamplingRow,
+    sampling_request,
+)
+from models.demos.blackhole.qwen38_flash_next.tools.qwen38_vllm_batch import (
+    MAX_BATCH,
+    batch_request_refusal,
+    image_input_present,
+    row_values,
+    sampling_row,
+)
+from models.demos.blackhole.qwen38_flash_next.tools.qwen38_vllm_mtp import (
+    ACCEPT_MODE,
+    MTP_DEPTH,
+    PLACEHOLDER_TOKEN_ID,
+    Qwen38MTPDriver,
+    Qwen38MTPForCausalLM,
+    Qwen38MTPRun,
+    Qwen38MTPStats,
+    mtp_spec_plan,
+    spec_types,
+)
+from models.demos.blackhole.qwen38_flash_next.ttnn.device_sampler import MAX_TOP_K
+
+logger = logging.getLogger("vllm.qwen38_flash_next.mtp_batch")
+
+BOOTSTRAP_DRAFT_TOKEN = 0  # the chat session's MTP_BOOTSTRAP_DRAFT_TOKEN: a restart pass's placeholder drafts
+
+
+def mtp_lanes_extension(lanes: int) -> Any:
+    from models.demos.blackhole.qwen38_flash_next.tools.qwen38_chain_mtp_lanes import Qwen38ChainMTPLanes
+
+    return Qwen38ChainMTPLanes(lanes)
+
+
+# -- one lane's B=1 sequence view ----------------------------------------------------------------------------------------
+
+
+class Qwen38MTPLaneSession:
+    """What the pass loop's host side reads off a session: the committed ids (the request's history, the sampled
+    acceptance's token history) and the PLE n-gram context, and ``chain`` (the lane's chain view)."""
+
+    def __init__(self, chain: Any, committed: Sequence[int], ple_context: Any) -> None:
+        self.chain = chain
+        self.committed = [int(token) for token in committed]
+        self.ple_context = ple_context
+
+    def _forced_step(self, token_id: int) -> None:
+        raise Qwen38ChatChainError("an MTP lane has no 1-row step (a settle never consumes t' in a lane)")
+
+
+@dataclass
+class Qwen38MTPLaneSequence:
+    """``Qwen38VLLMSequence``'s fields the driver reads, for one lane."""
+
+    session: Qwen38MTPLaneSession
+    sampling_request: Any = None
+    row_token: int | None = None
+    failed: bool = False
+    active: bool = True
+
+    @property
+    def chain(self) -> Any:
+        return self.session.chain
+
+
+class Qwen38MTPLaneDriver(Qwen38MTPDriver):
+    """``Qwen38MTPDriver`` on one lane, plus what a batch needs beyond one sequence: the restart pass (a whole commit
+    stays in verify mode and the next pass is fed the plugin's token with placeholder drafts) and the host-sampled
+    half pass (``Qwen38MTPLaneChain.half_begin`` / ``half_complete``)."""
+
+    @property
+    def half(self) -> Any:
+        return self.chain.half
+
+    @property
+    def next_position(self) -> int:
+        """The position of the token this lane consumes next."""
+
+        half = self.chain.half
+        return self.position if half is None else half.position + 1
+
+    def _check_token(self, token: int, position: int) -> None:
+        if position != self.next_position:
+            raise Qwen38ChatChainError(f"runner position {position} vs the lane's {self.next_position}")
+
+    def resolve(self, token: int, position: int, count: int, *, sampled: bool | None = None) -> None:
+        """Before a pass on ``token`` at ``position``: the pending half pass completed with ``token`` (the host
+        sampler's draw), then the last device pass's commit resolved: a short ``count`` rolls back (leave), a whole
+        one stays in verify mode (the next pass's commit trace commits it). ``sampled`` (not None): a pass loop of
+        the other form is left too."""
+
+        self._require_live()
+        self._check_token(token, position)
+        if self.chain.half is not None:
+            self.half_complete(token)
+        run = self.run
+        if run is None:
+            if self.chain.mtp.chain is not None:
+                raise Qwen38ChatChainError("a lane pass loop without a pending pass")
+            return
+        if not 1 <= count <= len(run.rows):
+            raise Qwen38ChatChainError(f"accepted count {count} for a pass of {len(run.rows)} rows")
+        if run.emitted[count - 1] != token:
+            raise Qwen38ChatChainError(f"token {token} at {position} is not the pass's emitted {list(run.emitted)}")
+        if count < len(run.rows):
+            self.stats.rollbacks += 1
+            self.settle(count)
+        elif sampled is not None and sampled != self.sampled:
+            self.settle(count)  # the request changed form (host-routed at its prefill, sampled on the device now)
+
+    def ordinary(self, token: int, position: int, count: int, decide: Any) -> Qwen38MTPRun:
+        """A drafter-answered ordinary decode: the bootstrap pass (1-row mode) or the restart pass (verify mode)."""
+
+        self.resolve(token, position, count, sampled=decide is not None)
+        if self.run is None:
+            return self.enter(token, position, decide)
+        return self.restart(token, position)
+
+    def restart(self, token: int, position: int) -> Qwen38MTPRun:
+        """In verify mode after a whole commit: the next pass on ``[token, 0 .. 0]`` (the bootstrap's placeholder
+        drafts; the plugin's token is the pass's ``t'``)."""
+
+        run = self.run
+        if token != run.next_tokens[0] or position != self.position:
+            raise Qwen38ChatChainError(f"restart on {token} at {position}: the pass loop is at {run.next_tokens[0]}")
+        try:
+            self.session.committed.extend(run.rows)
+            with self.chain.loop_guard():
+                record = self.chain.mtp_restart([token] + [BOOTSTRAP_DRAFT_TOKEN] * self.drafts)
+            self.run = self._run_from(record, token, position)
+        except BaseException:
+            self.sequence.failed = True
+            raise
+        self.offered = None
+        self.stats.passes += 1
+        self.stats.bootstraps += 1
+        return self.run
+
+    def half_begin(self, token: int, position: int, count: int, *, decide: Any, sampled: bool) -> torch.Tensor:
+        """A host-sampled step: the half pass on ``token`` at ``position``; returns row 0's logits (fp32 [VOCAB])."""
+
+        self.resolve(token, position, count)
+        run = self.run
+        if run is not None:  # a whole commit: the half pass's commit trace commits it
+            self.session.committed.extend(run.rows)
+            self.run, self.offered = None, None
+        opened = self.chain.mtp.chain is None
+        try:
+            half = self.chain.half_begin(token, position, self.session.ple_context, decide=decide, sampled=sampled)
+        except BaseException:
+            self.sequence.failed = True
+            raise
+        if opened:  # the pass loop's form, for the device passes that may follow
+            self.sampled = bool(sampled or decide is not None)
+        self.stats.one_row_steps += 1
+        return half.logits
+
+    def half_complete(self, chosen: int) -> Qwen38MTPRun:
+        half = self.chain.half
+        try:
+            record = self.chain.half_complete(chosen)
+        except BaseException:
+            self.sequence.failed = True
+            raise
+        next_tokens = tuple(int(value) for value in self.chain.mtp.chain.next_tokens)
+        argmaxes = tuple(int(value) for value in record.argmaxes[: self.drafts + 1])
+        self.run = Qwen38MTPRun(half.position, (half.token,), (int(chosen),), argmaxes, next_tokens)
+        self.offered = None
+        self.stats.passes += 1
+        return self.run
+
+    def drop(self) -> None:
+        """The request's lane is released: nothing runs (the next import overwrites the lane)."""
+
+        self.run, self.offered = None, None
+
+
+@dataclass
+class Qwen38MTPLaneOwner:
+    """The request decoding in a lane: its vLLM slot, its driver (session, pass loop, stats), its sampling request
+    (None: greedy or host-sampled) and timing."""
+
+    slot: int
+    lane: int
+    driver: Qwen38MTPLaneDriver
+    request: Any = None
+    prompt_tokens: int = 0
+    admission: dict = field(default_factory=dict)
+    timing: Qwen38StepTiming = field(default_factory=Qwen38StepTiming)
+    steps: int = 0
+    host_steps: int = 0
+
+
+class Qwen38MTPLanes:
+    """The vLLM slot -> lane bookkeeping over the chain's MTP lanes extension (``Qwen38ChainMTPLanes``, or the
+    no-device tests' stand-in: ``lanes``, ``lane(i).chain``, ``import_from_chain(i, position)``, ``release(i)``)."""
+
+    def __init__(self, ext: Any, *, drafts: int = MTP_DEPTH, clock: Any = time.perf_counter) -> None:
+        self.ext = ext
+        self.lanes = int(ext.lanes)
+        self.drafts = drafts
+        self.clock = clock
+        self.owners: list[Qwen38MTPLaneOwner | None] = [None] * self.lanes
+        self.slot_lane: list[int | None] = [None] * self.lanes
+        self.last_moves: dict[int, int] | None = None
+        self.failed = False
+
+    def lane_of(self, slot: int) -> int | None:
+        if not 0 <= slot < self.lanes:
+            raise Qwen38VLLMError(f"vLLM slot {slot} outside the {self.lanes} lanes")
+        return self.slot_lane[slot]
+
+    def owner_of(self, slot: int) -> Qwen38MTPLaneOwner | None:
+        lane = self.lane_of(slot)
+        return None if lane is None else self.owners[lane]
+
+    def active_lanes(self) -> list[int]:
+        return [lane for lane, owner in enumerate(self.owners) if owner is not None]
+
+    def free_lane(self) -> int:
+        for lane, owner in enumerate(self.owners):
+            if owner is None:
+                return lane
+        raise Qwen38VLLMError(f"no free lane: owners {[o.slot if o else None for o in self.owners]}")
+
+    def apply_remap(self, remap: Sequence[int] | None) -> dict[int, int]:
+        """``remap[i] = j``: slot i takes slot j's state, applied once; returns the moves ``{old: new}``."""
+
+        if remap is None:
+            self.last_moves = {}
+            return {}
+        remap = [int(value) for value in remap]
+        if sorted(remap) != list(range(self.lanes)):
+            raise Qwen38VLLMError(f"slot_remap must be a permutation of the {self.lanes} slots, got {remap}")
+        moves = {old: new for new, old in enumerate(remap) if old != new}
+        self.slot_lane = [self.slot_lane[old] for old in remap]
+        for slot, lane in enumerate(self.slot_lane):
+            if lane is not None:
+                self.owners[lane].slot = slot
+        self.last_moves = moves
+        return moves
+
+    def check_moves(self, moves: dict[int, int]) -> None:
+        moves = {int(old): int(new) for old, new in dict(moves).items()}
+        if self.last_moves is None or moves != self.last_moves:
+            raise Qwen38VLLMError(
+                f"note_state_slots_moved {moves} is not the permutation the last decode applied ({self.last_moves})"
+            )
+        self.last_moves = None
+
+    def admit(self, slot: int, sequence: Any, *, request: Any = None) -> Qwen38MTPLaneOwner:
+        """The chain's state after ``sequence``'s prefill into a free lane for vLLM slot ``slot``."""
+
+        if self.lane_of(slot) is not None:
+            raise Qwen38VLLMError(f"slot {slot} already decodes in lane {self.slot_lane[slot]}")
+        lane = self.free_lane()
+        session = sequence.session
+        position = len(session.committed)
+        started = self.clock()
+        try:
+            moved = self.ext.import_from_chain(lane, position)
+        except BaseException:
+            self.failed = True
+            raise
+        view = self.ext.lane(lane).chain
+        lane_sequence = Qwen38MTPLaneSequence(
+            Qwen38MTPLaneSession(view, session.committed, session.ple_context), sampling_request=request
+        )
+        driver = Qwen38MTPLaneDriver(lane_sequence, drafts=self.drafts)
+        owner = Qwen38MTPLaneOwner(
+            slot=slot,
+            lane=lane,
+            driver=driver,
+            request=request,
+            prompt_tokens=position,
+            admission=dict(moved, lane=lane, position=position),
+        )
+        owner.admission["admit_s"] = round(self.clock() - started, 4)
+        self.owners[lane] = owner
+        self.slot_lane[slot] = lane
+        return owner
+
+    def release(self, slot: int) -> Qwen38MTPLaneOwner | None:
+        lane = self.lane_of(slot)
+        if lane is None:
+            return None
+        owner = self.owners[lane]
+        self.owners[lane] = None
+        self.slot_lane[slot] = None
+        owner.driver.drop()
+        self.ext.release(lane)
+        return owner
+
+
+def _row_block(values: Any, name: str, rows: int, width: int) -> list[list[int]]:
+    tensor = torch.as_tensor(values)
+    if tensor.dim() == 1 and width == 1:
+        tensor = tensor.reshape(-1, 1)
+    if tensor.dim() != 2 or tensor.shape[0] < rows or tensor.shape[1] != width:
+        raise Qwen38VLLMError(f"{name} must be [rows >= {rows}, {width}], got {tuple(tensor.shape)}")
+    return [[int(value) for value in tensor[row].tolist()] for row in range(rows)]
+
+
+class Qwen38MTPBatchForCausalLM(Qwen38ForCausalLM):
+    """The vLLM adapter at ``--max-num-seqs`` B > 1 with MTP: B MTP lanes (module docstring)."""
+
+    model_capabilities = dict(Qwen38ForCausalLM.model_capabilities)
+
+    def __init__(self, sequence: Any, *, lanes: Any = None, lane_device: Any = None, **kwargs: Any) -> None:
+        super().__init__(sequence, **kwargs)
+        self.lanes = Qwen38MTPLanes(lane_device if lane_device is not None else lanes, drafts=self.mtp_depth())
+        self.tt_supported_decode_batch_sizes = [self.lanes.lanes]
+        # Sampled rows (top_k in [1, 32]) are the server's host loop and the host-decided split verify, as at B=1.
+        if self.settings is None or self.settings.device_sampler:
+            self.model_capabilities["max_device_top_k"] = MAX_TOP_K
+        self.counters = {"host_steps": 0, "ordinary_steps": 0, "verify_steps": 0}
+
+    @classmethod
+    def mtp_depth(cls) -> int:
+        return MTP_DEPTH
+
+    @classmethod
+    def spec_plan(cls, vllm_config: Any, max_num_seqs: int, requested_k: int) -> Any:
+        return mtp_spec_plan(vllm_config, max_num_seqs, requested_k)
+
+    @classmethod
+    def lanes_extension(cls, max_batch_size: int) -> Any:
+        return mtp_lanes_extension(max_batch_size)
+
+    # -- prefill
+
+    def _row_request(self, sampling_params: Any, row: int) -> tuple[Any, str]:
+        if sampling_params is None:
+            return None, "vllm-host"
+        request = sampling_request(sampling_row(sampling_params, row))
+        return request, "greedy" if request is None else "host-loop"
+
+    def prefill_forward(
+        self,
+        *,
+        tokens: torch.Tensor,
+        prompt_lens: Any,
+        start_pos: Any = None,
+        page_table: Any = None,
+        kv_cache: Any = None,
+        enable_trace: bool = False,
+        empty_slots: Any = None,
+        sampling_params: Any = None,
+        **kwargs: Any,
+    ) -> Any:
+        """Each row's history through the chain's single stream, its first token (or logits) from the chain, then
+        the chain's state copied into a free lane for slot ``empty_slots[r]``."""
+
+        if tokens.dim() != 2 or not 1 <= tokens.shape[0] <= self.lanes.lanes:
+            raise Qwen38VLLMError(f"prefill tokens must be [rows <= {self.lanes.lanes}, T], got {tuple(tokens.shape)}")
+        if kwargs.get("stage_inputs") is not None:
+            raise Qwen38VLLMError("stage inputs are not declared")
+        rows = int(tokens.shape[0])
+        ends = row_values(prompt_lens, "prompt_lens", rows)[:rows]
+        starts = [0] * rows if start_pos is None else row_values(start_pos, "start_pos", rows)[:rows]
+        slots = list(range(rows)) if empty_slots is None else row_values(empty_slots, "empty_slots", rows)[:rows]
+        if len(set(slots)) != rows or any(not 0 <= slot < self.lanes.lanes for slot in slots):
+            raise Qwen38VLLMError(f"empty_slots {slots} must name {rows} distinct slots of {self.lanes.lanes}")
+        for start, end in zip(starts, ends):
+            if not 0 <= start < end <= tokens.shape[1]:
+                raise Qwen38VLLMError(f"prefill span [{start}, {end}) outside tokens {tuple(tokens.shape)}")
+        if any(image_input_present(kwargs.get(key)) for key in ("pixel_values", "image_grid_thw")):
+            raise Qwen38VLLMError(batch_request_refusal(None, has_images=True))
+        histories = [tokens[row, : ends[row]].tolist() for row in range(rows)]
+        plans = []
+        for row, history in enumerate(histories):
+            if vision_splice.image_lanes(history):
+                raise Qwen38VLLMError(batch_request_refusal(None, has_images=True))
+            if sampling_params is not None:
+                why = batch_request_refusal(sampling_row(sampling_params, row))
+                if why is not None:
+                    raise Qwen38VLLMError(why)
+            plans.append(self._row_request(sampling_params, row))
+        self._note_trace_mode(enable_trace)
+        outputs = []
+        for history, slot, (request, route) in zip(histories, slots, plans):
+            if self.lanes.lane_of(slot) is not None:
+                self.release_request(slot)  # a re-prefill of a request that decodes in a lane: its lane is superseded
+            started = time.perf_counter()
+            residue = self.sequence.prefill(history, request, None)
+            if route == "greedy":
+                output = torch.tensor([[self.sequence.read_token()]], dtype=torch.int32)
+            elif route == "host-loop":
+                output = torch.tensor([[self.sequence.sample(residue)]], dtype=torch.int32)
+            else:
+                output = self.sequence.read_logits(residue)
+            prefill_s = time.perf_counter() - started
+            record = self.sequence.last_prefill
+            self.sequence.release()  # the chain holds no request: the lane decodes it from here
+            owner = self.lanes.admit(slot, self.sequence, request=request)
+            owner.timing.prefill_s = prefill_s
+            owner.timing.last_return = time.perf_counter()
+            owner.admission.update(prefill_s=round(prefill_s, 4), reuse=record.reuse, reused=record.prefix_reused)
+            logger.info(
+                "qwen38 MTP lane admission: slot %d, %d tokens (%s %d reused), route %s, prefill %.3f s, %s",
+                slot,
+                record.prompt_tokens,
+                record.reuse,
+                record.prefix_reused,
+                route,
+                prefill_s,
+                owner.admission,
+            )
+            outputs.append(output)
+        if sampling_params is None:
+            out = torch.cat([output.reshape(1, 1, VOCAB_SIZE) for output in outputs], dim=0)
+        else:
+            out = torch.cat([output.reshape(1, 1) for output in outputs], dim=0)
+        if self.mrope:
+            return out, torch.zeros(rows, dtype=torch.long)
+        return out
+
+    # -- decode
+
+    def _decide(self, owner: Qwen38MTPLaneOwner, kind: str) -> Any:
+        if kind != "sampled":
+            return None
+        request = owner.request
+        if request is None:
+            raise Qwen38ChatChainError("a sampled row without a sampling request")
+        request.mtp_drafting = "drafted"
+        return partial(sampling_step.accept_pass, owner.driver.session, request, request.prompt_tokens)
+
+    def _row_kind(self, owner: Qwen38MTPLaneOwner, sampling_params: Any, row: int) -> str:
+        """``host`` (vLLM's host sampler: a half pass), ``greedy`` or ``sampled``; a sampled row host-routed at its
+        prefill begins its request here (its draws start now)."""
+
+        if sampling_params is None:
+            return "host"
+        params = sampling_row(sampling_params, row)
+        why = params.refusal() or batch_request_refusal(params)
+        if why is not None:
+            raise Qwen38VLLMError(why)
+        if params.greedy:
+            return "greedy"
+        if owner.request is None:
+            owner.request = sampling_request(params)
+            owner.request.prompt_tokens = len(owner.driver.session.committed)
+            owner.driver.sequence.sampling_request = owner.request
+            logger.info("qwen38 MTP lane %d: a sampled request from this step on (host-decided split verify)", owner.lane)
+        return "sampled"
+
+    def decode_forward(
+        self,
+        *,
+        tokens: torch.Tensor,
+        start_pos: Any,
+        page_table: Any = None,
+        kv_cache: Any = None,
+        enable_trace: bool = False,
+        read_from_device: bool = False,
+        rope_deltas_all_users: Any = None,
+        slot_remap: Any = None,
+        reload_inputs: bool = True,
+        reload_page_table: bool = False,
+        reload_sampling_params: bool = False,
+        reset_sampling_state: bool = False,
+        sampling_params: Any = None,
+        prompt_tokens: Any = None,
+        output_tokens: Any = None,
+        **kwargs: Any,
+    ) -> Any:
+        """An ordinary decode (``[R, 1]``) or a verify (``[R, 1 + K]``) of the R slot rows: each live row is its lane's
+        B=1 pass (or its half pass on a host-sampled step); rows with position -1 are inactive."""
+
+        spec_mode = kwargs.pop("spec_mode", None)
+        num_valid_drafts = kwargs.pop("num_valid_drafts", None)
+        accepted_counts = kwargs.pop("accepted_counts", None)
+        if "reset_batch" in kwargs:
+            raise TypeError("decode_input_update_contract 1: reset_batch is not accepted")
+        if (spec_mode is None) != (num_valid_drafts is None):
+            raise Qwen38VLLMError("spec_mode and num_valid_drafts arrive together (the contract's verify call)")
+        if kwargs.get("defer_device_sampling"):
+            raise Qwen38VLLMError("deferred (grammar) device sampling is not declared")
+        if not reload_inputs:
+            raise Qwen38VLLMError("host tokens are authoritative on this adapter: reload_inputs must be True")
+        if self.lanes.failed:
+            raise Qwen38ChatChainError("a lane call failed earlier: the MTP lanes are not usable")
+        drafts = self.mtp_depth()
+        width = 1 if spec_mode is None else drafts + 1
+        if tokens.dim() != 2 or tokens.shape[1] != width or not 1 <= tokens.shape[0] <= self.lanes.lanes:
+            raise Qwen38VLLMError(f"decode tokens must be [rows <= {self.lanes.lanes}, {width}], got {tuple(tokens.shape)}")
+        if spec_mode is not None and spec_mode != ACCEPT_MODE:
+            raise Qwen38VLLMError(f"spec_mode {spec_mode!r}: this plan serves {ACCEPT_MODE!r} only")
+        if spec_mode is not None and sampling_params is None:
+            raise Qwen38VLLMError("an argmax_ids verify of host-sampled rows (the plugin certifies device-sampled rows)")
+        rows = int(tokens.shape[0])
+        block = _row_block(tokens, "tokens", rows, width)
+        positions = [values[0] for values in _row_block(start_pos, "start_pos", rows, width)]
+        valid = [0] * rows if num_valid_drafts is None else row_values(num_valid_drafts, "num_valid_drafts", rows)
+        counts = [1] * rows if accepted_counts is None else row_values(accepted_counts, "accepted_counts", rows)
+        if rope_deltas_all_users is not None:
+            deltas = row_values(rope_deltas_all_users, "rope_deltas_all_users")
+            if any(deltas[row] for row in range(min(rows, len(deltas))) if positions[row] >= 0):
+                raise Qwen38VLLMError(f"nonzero rope deltas {deltas} on the MTP lanes (text only)")
+        self.lanes.apply_remap(None if slot_remap is None else row_values(slot_remap, "slot_remap"))
+        live = [row for row in range(rows) if positions[row] >= 0]
+        if not live:
+            raise Qwen38VLLMError("a decode with no live row")
+        owners: dict[int, Qwen38MTPLaneOwner] = {}
+        for row in live:
+            owner = self.lanes.owner_of(row)
+            if owner is None:
+                raise Qwen38VLLMError(f"decode row {row} (slot {row}) has no lane: no prefill admitted it")
+            if not 0 <= valid[row] <= drafts:
+                raise Qwen38VLLMError(f"row {row}: num_valid_drafts {valid[row]} outside [0, {drafts}]")
+            owners[row] = owner
+        kinds = {row: self._row_kind(owners[row], sampling_params, row) for row in live}
+        self._note_trace_mode(enable_trace)
+        try:
+            if sampling_params is None:
+                self.counters["host_steps"] += 1
+                out = torch.zeros((rows, 1, VOCAB_SIZE), dtype=torch.float32)
+                for row in live:
+                    out[row, 0] = self._host_row(owners[row], block[row][0], positions[row], counts[row])
+                return out
+            if spec_mode is None:
+                self.counters["ordinary_steps"] += 1
+                out = torch.zeros((rows, 1), dtype=torch.int32)
+                for row in live:
+                    owner = owners[row]
+                    started = owner.timing.start()
+                    run = owner.driver.ordinary(
+                        block[row][0], positions[row], counts[row], self._decide(owner, kinds[row])
+                    )
+                    owner.timing.step_done(started)
+                    owner.steps += 1
+                    out[row, 0] = run.emitted[0]
+                return out
+            self.counters["verify_steps"] += 1
+            argmax = torch.full((rows, width), PLACEHOLDER_TOKEN_ID, dtype=torch.int32)
+            for row in live:
+                emitted = self._verify_row(
+                    owners[row], block[row], positions[row], valid[row], counts[row], kinds[row]
+                )
+                argmax[row, : len(emitted)] = torch.tensor(emitted, dtype=torch.int32)
+            return spec_types().VerifyOutput(spec_mode=ACCEPT_MODE, argmax_ids=argmax)
+        except Qwen38VLLMError:
+            raise
+        except BaseException:
+            self.lanes.failed = True
+            raise
+
+    def _host_row(self, owner: Qwen38MTPLaneOwner, token: int, position: int, count: int) -> torch.Tensor:
+        started = owner.timing.start()
+        driver = owner.driver
+        sampled = owner.request is not None
+        logits = driver.half_begin(
+            int(token), position, count, decide=self._decide(owner, "sampled" if sampled else "greedy"), sampled=sampled
+        )
+        owner.timing.step_done(started)
+        owner.steps += 1
+        owner.host_steps += 1
+        logits = logits.reshape(-1).to(torch.float32).clone()
+        if logits.numel() != VOCAB_SIZE:
+            raise Qwen38ChatChainError(f"half pass logits of {logits.numel()} entries, expected {VOCAB_SIZE}")
+        logits[TOKENIZER_SIZE:] = float("-inf")
+        return logits
+
+    def _verify_row(
+        self, owner: Qwen38MTPLaneOwner, block: list[int], position: int, valid: int, count: int, kind: str
+    ) -> tuple[int, ...]:
+        driver = owner.driver
+        token, drafts = int(block[0]), [int(value) for value in block[1 : valid + 1]]
+        started = owner.timing.start()
+        if valid:
+            if driver.half is not None or driver.run is None or driver.offered is None:
+                raise Qwen38VLLMError(f"a verify of {valid} drafts lane {owner.lane} never offered")
+            if (kind == "sampled") != driver.sampled:
+                raise Qwen38VLLMError(
+                    f"a {kind} verify of a pass loop entered {'sampled' if driver.sampled else 'greedy'}"
+                )
+            run = driver.step(token, drafts, position)
+        else:
+            run = driver.ordinary(token, position, count, self._decide(owner, kind))
+        owner.timing.step_done(started)
+        owner.steps += 1
+        if any(not 0 <= value < TOKENIZER_SIZE for value in run.emitted):
+            raise Qwen38ChatChainError(f"lane {owner.lane} emitted {run.emitted}: an LM-head padding row")
+        return run.emitted
+
+    def propose_draft_tokens(
+        self,
+        num_drafts: int,
+        committed_tokens: torch.Tensor,
+        committed_positions: torch.Tensor,
+        accepted_counts: torch.Tensor,
+        hidden: Any = None,
+    ) -> Any:
+        """Per row: the drafts its lane's last pass assembled (nothing runs), or none (``num_valid`` 0)."""
+
+        types = spec_types()
+        drafts = self.mtp_depth()
+        if int(num_drafts) != drafts:
+            raise Qwen38VLLMError(f"num_drafts {num_drafts}: the lanes draft {drafts}")
+        tokens = torch.as_tensor(committed_tokens)
+        rows = int(tokens.shape[0])
+        blocks = _row_block(tokens, "committed_tokens", rows, drafts + 1)
+        positions = torch.as_tensor(committed_positions).reshape(rows, -1)[:, 0].tolist()
+        counts = row_values(accepted_counts, "accepted_counts", rows)
+        ids = torch.full((rows, drafts), PLACEHOLDER_TOKEN_ID, dtype=torch.int32)
+        offered_counts = torch.zeros(rows, dtype=torch.int32)
+        for row in range(rows):
+            if int(positions[row]) < 0 or row >= self.lanes.lanes:
+                continue
+            owner = self.lanes.owner_of(row)
+            if owner is None or owner.driver.half is not None:
+                continue
+            try:
+                offered_drafts, offered = owner.driver.propose(counts[row], blocks[row])
+            except BaseException:
+                self.lanes.failed = True
+                raise
+            if offered:
+                ids[row, :offered] = torch.tensor(offered_drafts[:offered], dtype=torch.int32)
+                offered_counts[row] = offered
+        return types.DraftOutput(draft_token_ids=ids, num_valid=offered_counts)
+
+    def note_state_slots_moved(self, moves: dict) -> None:
+        self.lanes.check_moves(moves)
+
+    # -- warmup and lifecycle
+
+    def warmup_model_decode(
+        self,
+        *,
+        enable_trace: bool = False,
+        kv_cache: Any = None,
+        max_batch_size: int = 1,
+        num_blocks: int = 0,
+        can_sample_on_device: bool = False,
+        **kwargs: Any,
+    ) -> None:
+        """The one-sequence smoke, then per lane (two at most) an import, a bootstrap pass, a proposal, a verify pass,
+        a host-sampled half pass and its completion, a short settle; every lane released and the chain reset."""
+
+        self._require_open()
+        if max_batch_size != self.lanes.lanes:
+            raise Qwen38VLLMError(f"max_batch_size {max_batch_size} vs the chain's {self.lanes.lanes} lanes")
+        if self.warmed:
+            return
+        super().warmup_model_decode(max_batch_size=1)
+        if self.settings is not None and not self.settings.warmup_smoke:
+            return
+        from models.demos.blackhole.qwen38_flash_next.tools.qwen38_vllm import WARMUP_PROMPT_TOKEN_IDS
+
+        started = time.perf_counter()
+        sequence, lanes = self.sequence, self.lanes
+        prompt = list(WARMUP_PROMPT_TOKEN_IDS)
+        try:
+            for slot in range(min(lanes.lanes, 2)):
+                sequence.prefill(prompt)
+                first = sequence.read_token()
+                sequence.release()
+                owner = lanes.admit(slot, sequence)
+                driver, position = owner.driver, len(prompt)
+                run = driver.ordinary(first, position, 1, None)
+                offered_drafts, offered = driver.propose(len(run.rows), run.emitted)
+                if offered:
+                    run = driver.step(run.next_tokens[0], offered_drafts, driver.position)
+                driver.propose(len(run.rows), run.emitted)
+                token, position = run.emitted[-1], driver.position
+                logits = driver.half_begin(token, position, len(run.rows) if driver.run else 1, decide=None, sampled=False)
+                chosen = int(torch.argmax(logits[:TOKENIZER_SIZE]).item())
+                run = driver.ordinary(chosen, position + 1, 1, None)
+                driver.settle(1)
+        finally:
+            for slot in range(lanes.lanes):
+                self.release_request(slot)
+            sequence.reset()
+        logger.info("qwen38 MTP lanes warmup: %.2f s", time.perf_counter() - started)
+
+    def release_request(self, slot: int) -> None:
+        owner = self.lanes.release(int(slot))
+        if owner is not None:
+            summary = owner.timing.summary()
+            summary.update(
+                lane=owner.lane, lane_admission=owner.admission, steps=owner.steps, host_steps=owner.host_steps
+            )
+            stats = owner.driver.stats.summary()
+            logger.info("qwen38 MTP lane request (slot %d): %s, MTP %s", int(slot), summary, stats)
+
+    def release_persistent_capture(self) -> None:
+        if self.closed:
+            return
+        if self.lanes.failed:
+            self.sequence.failed = True
+        super().release_persistent_capture()
+
+
+# The registered class's declarations (the speculative ones) are read off Qwen38ForCausalLM; the stats type is the
+# one-sequence class's.
+__all__ = [
+    "Qwen38MTPBatchForCausalLM",
+    "Qwen38MTPLaneDriver",
+    "Qwen38MTPLanes",
+    "Qwen38MTPLaneSession",
+    "Qwen38MTPLaneSequence",
+    "Qwen38MTPStats",
+    "Qwen38MTPForCausalLM",
+    "Qwen38VLLMSamplingRow",
+    "mtp_lanes_extension",
+]

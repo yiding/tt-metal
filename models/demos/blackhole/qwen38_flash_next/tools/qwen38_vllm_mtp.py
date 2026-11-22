@@ -84,6 +84,7 @@ MTP_DEPTH = 4  # the server's default --mtp at TP1 / TP2; the chain's traces are
 SPEC_METHOD = "mtp"  # vLLM's method for the checkpoint's own MTP layers (vllm_tt_plugin: checkpoint_mtp)
 SPECULATIVE_CONFIG = f'{{"method": "{SPEC_METHOD}", "num_speculative_tokens": {MTP_DEPTH}}}'  # the launch argument
 ACCEPT_MODE = "argmax_ids"
+MTP_MAX_LANES = 4  # M4 W20: --max-num-seqs 2..4 decodes in the MTP lanes (qwen38_vllm_mtp_batch)
 PLACEHOLDER_TOKEN_ID = -1  # the plugin's PLACEHOLDER_TOKEN_ID (vllm_tt_plugin.spec_decode)
 
 
@@ -111,8 +112,9 @@ def spec_types() -> Any:
 
 
 def mtp_spec_plan(vllm_config: Any, max_num_seqs: int, requested_k: int) -> Any:
-    """The plan for vLLM's ``mtp`` method at depth exactly 4 on one sequence (the chain's verify / draft traces are
-    captured for one depth), else the refusal the plugin quotes."""
+    """The plan for vLLM's ``mtp`` method at depth exactly 4 (the chain's verify / draft traces are captured for one
+    depth) on one sequence or on 2..4 MTP lanes (M4 W20: ``qwen38_vllm_mtp_batch``), else the refusal the plugin
+    quotes."""
 
     types = spec_types()
     method = str(getattr(getattr(vllm_config, "speculative_config", None), "method", None))
@@ -121,10 +123,10 @@ def mtp_spec_plan(vllm_config: Any, max_num_seqs: int, requested_k: int) -> Any:
             f"the drafter is the checkpoint's MTP layer on the chain: --speculative-config '{SPECULATIVE_CONFIG}', "
             f"not method {method!r}"
         )
-    if max_num_seqs != 1:
+    if not 1 <= max_num_seqs <= MTP_MAX_LANES:
         return types.SpecReject(
-            f"MTP serves one sequence: --max-num-seqs 1 with --speculative-config, got --max-num-seqs {max_num_seqs} "
-            "(batched decode runs with MTP off: drop --speculative-config; batched MTP lanes are not built yet)"
+            f"MTP serves --max-num-seqs 1 (one sequence) to {MTP_MAX_LANES} (the MTP lanes), got --max-num-seqs "
+            f"{max_num_seqs}"
         )
     if requested_k != MTP_DEPTH:
         return types.SpecReject(

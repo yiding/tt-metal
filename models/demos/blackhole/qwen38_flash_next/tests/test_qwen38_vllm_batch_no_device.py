@@ -218,8 +218,10 @@ def test_no_device_require_batch() -> None:
     batch.require_batch(1, 1, True)  # MTP at one sequence
     for lanes in (1, 2, 3, 4):
         batch.require_batch(lanes, 1, False)
-    with pytest.raises(vllm_adapter.Qwen38VLLMError, match="speculative decoding"):
-        batch.require_batch(2, 1, True)
+    for lanes in (2, 3, 4):  # M4 W20: the MTP lanes (qwen38_vllm_mtp_batch) serve speculative launches above B=1
+        batch.require_batch(lanes, 1, True)
+    with pytest.raises(vllm_adapter.Qwen38VLLMError, match=r"\[1, 4\] \(the MTP lanes\)"):
+        batch.require_batch(5, 1, True)
     with pytest.raises(vllm_adapter.Qwen38VLLMError, match=r"\[1, 4\]"):
         batch.require_batch(5, 1, False)
     with pytest.raises(vllm_adapter.Qwen38VLLMError, match="data parallelism"):

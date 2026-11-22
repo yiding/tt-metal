@@ -379,7 +379,8 @@ def serving_class(speculative_config: Any, max_batch_size: int = 1) -> type:
     """The class ``initialize_vllm_model`` builds for the launch: :class:`Qwen38ForCausalLM` (MTP off, one sequence)
     without a speculative config, ``qwen38_vllm_batch.Qwen38BatchForCausalLM`` for ``--max-num-seqs`` above 1 (MTP
     off, the plain lanes: M4 W15), the MTP class for vLLM's ``mtp`` method (its depth checked at config time by
-    ``spec_plan``; one sequence only)."""
+    ``spec_plan``) at one sequence, ``qwen38_vllm_mtp_batch.Qwen38MTPBatchForCausalLM`` (the MTP lanes: M4 W20)
+    above."""
 
     if speculative_config is None:
         if max_batch_size > 1:
@@ -396,6 +397,10 @@ def serving_class(speculative_config: Any, max_batch_size: int = 1) -> type:
             f"speculative method {method!r} with {depth} tokens: Qwen3.8 speculates with its own MTP layer only, "
             f"--speculative-config '{qwen38_vllm_mtp.SPECULATIVE_CONFIG}'"
         )
+    if max_batch_size > 1:
+        from models.demos.blackhole.qwen38_flash_next.tools import qwen38_vllm_mtp_batch
+
+        return qwen38_vllm_mtp_batch.Qwen38MTPBatchForCausalLM
     return qwen38_vllm_mtp.Qwen38MTPForCausalLM
 
 
@@ -1071,7 +1076,7 @@ class Qwen38ForCausalLM:
 
         require_spawned_engine()
         speculative_config = launch_speculative_config()
-        # one sequence, or 2..4 plain lanes with MTP off (M4 W15); batched MTP is refused with the launch fix
+        # one sequence, or 2..4 lanes: plain with MTP off (M4 W15), MTP lanes with vLLM's mtp method (M4 W20)
         require_batch(max_batch_size, tt_data_parallel, speculative_config is not None)
         if optimizations not in OPTIMIZATIONS:
             raise Qwen38VLLMError(f"optimizations must be one of {OPTIMIZATIONS}, got {optimizations!r}")

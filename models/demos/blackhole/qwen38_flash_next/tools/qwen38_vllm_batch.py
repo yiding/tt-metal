@@ -46,7 +46,8 @@ request is released: a prefill reuses the chain's prefix only while those blocks
 
 Refused for B > 1 (at the frontend through :func:`install_request_guard`, and again at prefill): presence and
 frequency penalties, images, and a device-routed sampled row the device sampler cannot serve (temperature above its
-table). ``--max-num-seqs`` above 1 together with speculative decoding is refused at launch (MTP lanes are W20).
+table). ``--max-num-seqs`` above 1 together with vLLM's ``mtp`` method builds the MTP lanes' class instead (W20,
+``qwen38_vllm_mtp_batch``).
 """
 
 from __future__ import annotations
@@ -89,17 +90,14 @@ BATCH_PENALTIES = ("presence_penalty", "frequency_penalty")
 
 
 def require_batch(max_batch_size: int, tt_data_parallel: int, speculative: bool) -> None:
-    """The launch shapes this port serves: one sequence (any launch), or B in 2..MAX_BATCH lanes with MTP off."""
+    """The launch shapes this port serves: one sequence (any launch), or B in 2..MAX_BATCH lanes: the plain lanes
+    with MTP off (W15), the MTP lanes with vLLM's ``mtp`` method (W20, ``qwen38_vllm_mtp_batch``)."""
 
     if tt_data_parallel != 1:
         raise Qwen38VLLMError(f"Qwen3.8 runs without data parallelism (tt_data_parallel 1), got {tt_data_parallel}")
     if isinstance(max_batch_size, bool) or type(max_batch_size) is not int or not 1 <= max_batch_size <= MAX_BATCH:
-        raise Qwen38VLLMError(f"--max-num-seqs must be in [1, {MAX_BATCH}] (the plain lanes), got {max_batch_size!r}")
-    if max_batch_size > 1 and speculative:
-        raise Qwen38VLLMError(
-            f"--max-num-seqs {max_batch_size} with speculative decoding: MTP serves one sequence (batched MTP lanes "
-            "are not built yet). Drop --speculative-config for batched decode, or serve MTP with --max-num-seqs 1"
-        )
+        lanes = "the MTP lanes" if speculative else "the plain lanes"
+        raise Qwen38VLLMError(f"--max-num-seqs must be in [1, {MAX_BATCH}] ({lanes}), got {max_batch_size!r}")
 
 
 def batch_request_refusal(params: Any, *, has_images: bool = False) -> str | None:

@@ -18,6 +18,15 @@ reference of X right after its import (the prompt-end snapshot restores X: no se
 together for ``--tokens`` tokens each. Sampled requests are seeded (T 0.7, top-p 0.8, top-k 20); the B=1 reference
 uses a fresh request of the same seed.
 
+Paged (QWEN38_QSA_PAGED, default on; lab note ``2026-11-22 - q38fn mtp lanes pool``): the lanes decode on the chain's
+paged pool through their own page tables. A chain-owned allocator gives each request its blocks (the lane's), the
+prefill runs on them (``Qwen38VLLMSequence.prefill(block_ids=...)``, vLLM's path) and the admission hands them to the
+lane. The B=1 reference runs on its own copy of the prompt's pages (``--ref-blocks separate``: the prefix rebind
+copies them, so nothing the reference writes reaches the lane's blocks) or on the lane's blocks themselves (``shared``:
+it writes only rows from the prompt's end on, which the lane rewrites before it reads them; the pool for two 250k
+requests then holds one context per lane). The pool is sized from the pairs (``--pool-pages`` overrides) through
+QWEN38_QSA_POOL_PAGES. QWEN38_QSA_PAGED=0 runs the flat lanes (stage 1).
+
 usage: run.sh 2 OUT m4.mtp_lanes_bench --context 32768 --prompts prompts-32k.json \\
           --pair "code-2k@head=16@tail=1000,docs-2k@head=16@tail=1003" [--tokens 96] [--lanes 2]
 A prompt spec is a label of the prompts file, optionally ``@head=H@tail=T`` (the first H and the last T tokens).
@@ -94,13 +103,12 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=1234)
     parser.add_argument("--lanes", type=int, default=2)
     parser.add_argument("--modes", default="greedy,sampled")
+    parser.add_argument("--ref-blocks", choices=("separate", "shared"), default="separate")
+    parser.add_argument("--pool-pages", type=int, default=0)
     args = parser.parse_args()
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
 
-    # the MTP lanes keep per-lane flat caches (a batched launch's chain is flat: qwen38_vllm.launch_paged); the B=1
-    # references run on the same chain
-    os.environ["QWEN38_QSA_PAGED"] = "0"
     import ttnn
 
     from models.demos.blackhole.qwen38_flash_next.tools import hardware_profiles, runtime_admission
@@ -124,6 +132,23 @@ def main() -> None:
             raise SystemExit(f"pair {spec!r} names {len(group)} prompts for {args.lanes} lanes")
         if max(len(p) for p in group) + args.tokens + 64 > args.context - 64:
             raise SystemExit(f"pair {spec!r} does not fit the {args.context} context")
+    from models.demos.blackhole.qwen38_flash_next.ttnn import qsa_paged
+
+    paged = qsa_paged.paged_from_env()
+    page_size = qsa_paged.page_size_from_env()
+    tail_rows = args.tokens + 64  # the decoded rows, the last pass's drafts and margin
+
+    def blocks(rows: int) -> int:
+        return -(-rows // page_size)
+
+    if paged:
+        copies = 2 if args.ref_blocks == "separate" else 1
+        # at least one context: the chain's open writes its own ids for the whole context (write_chain_ids)
+        need = max([copies * sum(blocks(len(p) + tail_rows) for p in group) for group in groups] + [blocks(args.context)])
+        pages = args.pool_pages or need + 1
+        if pages < need + 1:
+            raise SystemExit(f"--pool-pages {pages}: the pairs need {need} blocks plus the null block")
+        os.environ[qsa_paged.POOL_PAGES_ENV] = str(pages)
 
     profile_name = f"p150-x2-tp{TP_SIZE}"
     config = Qwen38ChainConfig(
@@ -143,7 +168,9 @@ def main() -> None:
     report: dict[str, Any] = {
         "tp": TP_SIZE, "context": args.context, "lanes": args.lanes, "tokens": args.tokens, "pairs_spec": args.pair,
         "env": {k: v for k, v in os.environ.items() if k.startswith(("QWEN38_", "TT_METAL_PINNED", "OMP_"))},
-        "load_at_start": os.getloadavg(), "phases": phases, "pairs": [], "plan": plan.summary(),
+        "load_at_start": os.getloadavg(), "phases": phases, "pairs": [], "plan": plan.summary(), "paged": paged,
+        "pool_pages": int(os.environ.get(qsa_paged.POOL_PAGES_ENV, "0")) if paged else None, "page_size": page_size,
+        "ref_blocks": args.ref_blocks if paged else None,
     }  # fmt: skip
 
     def save() -> None:
@@ -169,18 +196,25 @@ def main() -> None:
         report["lanes_open"] = {
             "dram": ext.dram, "timing": ext.timing, "trace_dram_bytes_per_bank": ext.trace_dram_bytes_per_bank,
             "forms": ext.forms, "chain_mtp_trace_dram_bytes_per_bank": dict(chain.mtp.trace_dram_bytes_per_bank),
-            "lane_capture_ms": [lane.capture_ms for lane in ext.items],
+            "lane_capture_ms": [lane.capture_ms for lane in ext.items], "paged": ext.paged,
         }  # fmt: skip
+        model = chain.built_target.model
+        if paged:
+            report["pool_bytes_per_device"] = model.paged_chain.dram_bytes_per_device()
         log("ready", startup_seconds=report["startup_seconds"], resident=report["resident_expert_layers"],
             lanes=report["lanes_open"])  # fmt: skip
         save()
         sequence = Qwen38VLLMSequence(session, prefix_reuse=True)
         lanes = Qwen38MTPLanes(ext)
         reference = Qwen38MTPDriver(sequence)
+        allocator = qsa_paged.Qwen38QSABlockAllocator(model.paged_chain.paging) if paged else None
 
-        def prefill(prompt: list[int], request: Any) -> tuple[int, float]:
+        def prefill(prompt: list[int], request: Any, block_ids: Any = None) -> tuple[int, float]:
             started = time.perf_counter()
-            residue = sequence.prefill(prompt, request, None)
+            if block_ids is None:
+                residue = sequence.prefill(prompt, request, None)
+            else:
+                residue = sequence.prefill(prompt, request, None, block_ids=block_ids)
             first = sequence.read_token() if request is None else sequence.sample(residue)
             return first, time.perf_counter() - started
 
@@ -189,15 +223,22 @@ def main() -> None:
             for mode in args.modes.split(","):
                 result: dict[str, Any] = {"load": os.getloadavg(), "lanes": []}
                 starts = []
+                claimed: list[list[int]] = []
                 for lane, prompt in enumerate(group):
                     seed = args.seed + 101 * index + lane
                     request = None if mode == "greedy" else sampling_step.Qwen38SamplingRequest(params(seed))
-                    first, prefill_s = prefill(prompt, request)
+                    lane_ids = ref_ids = None
+                    if paged:
+                        lane_ids = allocator.claim(len(prompt) + tail_rows)
+                        ref_ids = allocator.claim(len(prompt) + tail_rows) if args.ref_blocks == "separate" else lane_ids
+                        claimed.extend([lane_ids] + ([ref_ids] if ref_ids is not lane_ids else []))
+                    first, prefill_s = prefill(prompt, request, lane_ids)
                     sequence.release()
-                    owner = lanes.admit(lane, sequence, request=request)
-                    # the B=1 reference: the same request again on the chain's own MTP (prompt-end snapshot)
+                    owner = lanes.admit(lane, sequence, request=request, block_ids=lane_ids)
+                    # the B=1 reference: the same request again on the chain's own MTP (prompt-end snapshot; paged:
+                    # the prompt's pages rebound onto the reference's blocks)
                     ref_request = None if mode == "greedy" else sampling_step.Qwen38SamplingRequest(params(seed))
-                    ref_first, ref_prefill_s = prefill(prompt, ref_request)
+                    ref_first, ref_prefill_s = prefill(prompt, ref_request, ref_ids)
                     if ref_first != first:
                         raise RuntimeError(f"{spec} {mode} lane {lane}: first token {first} vs the reference's {ref_first}")
                     reference.stats = type(reference.stats)()
@@ -212,7 +253,7 @@ def main() -> None:
                     sequence.release()
                     starts.append((owner, first, request))
                     result["lanes"].append({
-                        "lane": lane, "prompt_tokens": len(prompt), "first": first, "prefill_s": round(prefill_s, 3),
+                        "lane": lane, "prompt_tokens": len(prompt), "reuse": sequence.last_prefill.reuse, "first": first, "prefill_s": round(prefill_s, 3),
                         "ref_prefill_s": round(ref_prefill_s, 3), "admission": owner.admission, "ref": ref_tokens,
                         "ref_passes": len(ref_passes), "ref_tokens_per_pass": round(args.tokens / len(ref_passes), 3),
                         "ref_tps": round(args.tokens / ref_s, 3), "ref_ms_per_pass": round(1e3 * ref_s / len(ref_passes), 3),
@@ -264,6 +305,9 @@ def main() -> None:
                         passes=len(passes), tokens_per_pass=round(args.tokens / len(passes), 3),
                         ms_per_pass=round(1e3 * sum(p[1] for p in passes) / len(passes), 3))  # fmt: skip
                     lanes.release(lane)
+                if paged:
+                    for ids in claimed:
+                        allocator.release(ids)
                 result.update(
                     seconds=round(seconds, 3), aggregate_tps=round(args.lanes * args.tokens / seconds, 3),
                     lane_steps=len(steps), ms_per_lane_step=round(1e3 * sum(steps) / len(steps), 3),

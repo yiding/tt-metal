@@ -34,6 +34,7 @@ the lanes' verify rows through one MoE / LM-head pass, is a later step (the desi
 
 from __future__ import annotations
 
+import contextlib
 import gc
 import time
 from dataclasses import dataclass, field
@@ -52,6 +53,7 @@ from models.demos.blackhole.qwen38_flash_next.tools.qwen38_chat_session import (
 )
 from models.demos.blackhole.qwen38_flash_next.ttnn import hybrid as hybrid_module
 from models.demos.blackhole.qwen38_flash_next.ttnn import mtp_v2
+from models.demos.blackhole.qwen38_flash_next.ttnn import qsa_paged
 from models.demos.blackhole.qwen38_flash_next.ttnn import segments as segments_module
 from models.demos.blackhole.qwen38_flash_next.ttnn.embedding import ZERO_EMBEDDING_TOKEN
 from models.demos.blackhole.qwen38_flash_next.ttnn.lanes import Qwen38LaneLayout
@@ -72,15 +74,62 @@ def lane_trace_reserve_bytes_per_device(forms: Sequence[str], tp_size: int | Non
     return sum(table[form] for form in forms)
 
 
+def lane_paged_view(paged_chain: Any, mesh_device: Any) -> Any:
+    """A lane's view of the chain's paged QSA caches (M4 W20 on the pool): the same pools (the very dict: a module bound
+    later binds once for everyone) read through the lane's own page table (``Qwen38QSAPageTable``, a fixed-address
+    trace input holding the lane's request's block ids in every row, as the B=1 chain's table does), so the lane's B=1
+    forms (fused / split verify, commit, draft) run unchanged on the pools."""
+
+    table = qsa_paged.Qwen38QSAPageTable.allocate(mesh_device, paged_chain.paging)
+    return qsa_paged.Qwen38QSAPagedChain(paged_chain.paging, table, paged_chain.pools)
+
+
+def check_lane_blocks(
+    lane: int, held: Sequence[int], block_ids: Sequence[int], position: int, rows: int, page_size: int
+) -> tuple[int, ...]:
+    """A paged lane's next table ``block_ids`` against the one it ``held``, before a pass writing logical rows
+    ``[position, position + rows)``: the blocks holding rows below ``position`` must not move and the ids must hold
+    the written rows. Returns the ids."""
+
+    ids, held = tuple(int(b) for b in block_ids), tuple(int(b) for b in held)
+    position, rows = int(position), int(rows)
+    common = min(len(held), len(ids), -(-position // page_size))
+    if ids[:common] != held[:common]:
+        raise Qwen38ChainMTPLanesError(f"lane {lane}'s blocks moved: {list(held[:common])} -> {list(ids[:common])}")
+    if len(ids) * page_size < position + rows:
+        raise Qwen38ChainMTPLanesError(
+            f"lane {lane}: {len(ids)} blocks of {page_size} do not hold rows [{position}, {position + rows})"
+        )
+    return ids
+
+
+@contextlib.contextmanager
+def paged_view_of(model: Any, view: Any):
+    """``model.paged_chain`` is ``view`` inside (the B=1 MTP allocations and bodies read the table they bind and derive
+    from it); restored after. ``view`` None (flat lanes): unchanged."""
+
+    if view is None:
+        yield
+        return
+    saved = model.paged_chain
+    model.paged_chain = view
+    try:
+        yield
+    finally:
+        model.paged_chain = saved
+
+
 def alignment_lane_layout(alignment_generic, allocated_context: int) -> Qwen38LaneLayout:
-    """The MTP alignment layer's QSA generic state as a 1-lane layout (``qwen38_lanes_session``'s form)."""
+    """The MTP alignment layer's QSA generic state as a 1-lane layout (``qwen38_lanes_session``'s form); a paged state
+    (its caches are the pools) names the fixed-size families only, as ``model.generic_lane_layout`` does."""
 
     attention = alignment_generic.attention
+    flat = getattr(attention, "paged", None) is None
     return Qwen38LaneLayout(
         lanes=1,
         allocated_context=allocated_context,
-        kv=(attention.packed_kv_cache,),
-        compressed=(attention.compressed_index_cache,),
+        kv=(attention.packed_kv_cache,) if flat else (),
+        compressed=(attention.compressed_index_cache,) if flat else (),
         staging=(attention.kv_staging,),
         ring=(attention.raw_key_ring,),
         recurrent=(),
@@ -99,6 +148,7 @@ class Qwen38MTPLane:
     mtp: Qwen38ChainMTP
     copies: list[tuple[Any, Any]] = field(default_factory=list)  # (chain tensor, lane tensor)
     chain: "Qwen38MTPLaneChain | None" = None
+    view: Any = None  # paged: the lane's view of the chain's pools (``lane_paged_view``), None for flat caches
     capture_ms: dict[str, float] = field(default_factory=dict)
 
 
@@ -112,13 +162,26 @@ class Qwen38MTPHalfPass:
     logits: torch.Tensor  # fp32 [VOCAB]: the head's row 0, gathered eagerly
 
 
+def _in_lane_view(method: Callable[..., Any]) -> Callable[..., Any]:
+    """``method`` run with the model's paged view set to the lane's (paged lanes; flat: as is)."""
+
+    def wrapped(self, *args: Any, **kwargs: Any) -> Any:
+        with paged_view_of(self.model, self.lane.view):
+            return method(self, *args, **kwargs)
+
+    wrapped.__name__ = getattr(method, "__name__", "wrapped")
+    wrapped.__doc__ = getattr(method, "__doc__", None)
+    return wrapped
+
+
 class Qwen38MTPLaneChain:
     """Lane ``lane``'s B=1 MTP chain: the attributes the ``Qwen38TracedChain`` pass-loop methods read (``mesh``,
-    ``built_target``, ``state``, ``mtp``, ``sampling``), those methods bound to them, and the half pass."""
+    ``built_target``, ``state``, ``mtp``, ``sampling``), those methods bound to them, and the half pass. On the paged
+    pool every pass-loop entry runs with the lane's view of the pools as the model's (``paged_view_of``)."""
 
-    mtp_enter = Qwen38TracedChain.mtp_enter
-    mtp_step = Qwen38TracedChain.mtp_step
-    mtp_leave = Qwen38TracedChain.mtp_leave
+    mtp_enter = _in_lane_view(Qwen38TracedChain.mtp_enter)
+    mtp_step = _in_lane_view(Qwen38TracedChain.mtp_step)
+    mtp_leave = _in_lane_view(Qwen38TracedChain.mtp_leave)
     mtp_pass_fits = Qwen38TracedChain.mtp_pass_fits
     mtp_read_full_logits_rows = Qwen38TracedChain.mtp_read_full_logits_rows
     _replay = Qwen38TracedChain._replay
@@ -144,6 +207,7 @@ class Qwen38MTPLaneChain:
     def model(self) -> Any:
         return self.built_target.model
 
+    @_in_lane_view
     def mtp_restart(self, tokens: Sequence[int]) -> Any:
         """A pass on host-written ``tokens`` in verify mode after a whole commit: the commit trace, the tokens and
         their PLE rows written (the bootstrap's writes), then the pass as ``Qwen38TTNNMTPChain.step`` runs it."""
@@ -161,6 +225,7 @@ class Qwen38MTPLaneChain:
 
     # -- the host-sampled half pass ------------------------------------------------------------------------------
 
+    @_in_lane_view
     def half_begin(
         self,
         token: int,
@@ -196,6 +261,7 @@ class Qwen38MTPLaneChain:
         self.half = Qwen38MTPHalfPass(position, int(token), rows[0].reshape(-1).to(torch.float32).clone())
         return self.half
 
+    @_in_lane_view
     def half_complete(self, chosen: int) -> Any:
         """The pending half pass's tail with the host's token ``chosen`` (accepted 0, next token ``chosen``), the
         split draft and the pass row; the pass loop then holds a completed pass (P + 1, its next tokens assembled
@@ -292,6 +358,7 @@ class Qwen38ChainMTPLanes:
         self.dram: dict[str, Any] = {}
         self.timing: dict[str, float] = {}
         self.trace_dram_bytes_per_bank: int | None = None
+        self.paged = False
 
     # ------------------------------------------------------------------ the chain open's hooks
 
@@ -314,26 +381,28 @@ class Qwen38ChainMTPLanes:
         self.chain = chain
         self.mesh = mesh = chain.mesh
         self.model = model = chain.built_target.model
-        if getattr(model, "paged_chain", None) is not None:
-            # each lane's generic state would bind the chain's paged pools (one sequence's table): the MTP lanes keep
-            # per-lane flat caches until the lanes move onto the pools (M4 W14b); a batched launch sets
-            # QWEN38_QSA_PAGED=0 (qwen38_vllm.initialize_vllm_model)
-            raise Qwen38ChainMTPLanesError("the MTP lanes need the flat QSA caches: open the chain with QWEN38_QSA_PAGED=0")
+        # Paged (QWEN38_QSA_PAGED): each lane's QSA caches are the chain's pools through the lane's own page table (its
+        # view, ``lane_paged_view``); the lane allocates only the fixed-size state (staging, rings, GDN, PLE) and its
+        # verify / draft states. Flat: each lane owns full-context caches (stage 1).
+        paged = getattr(model, "paged_chain", None)
+        self.paged = paged is not None
         self.forms = ("fused", "split") if mtp.sampled else ("fused",)
         before = _dram_allocated_per_bank(mesh)
         chain_pairs = self._layout_tensors(chain.state, mtp)
         candidates = chain.sampling.constants if mtp.sampled else None
         for index in range(self.lanes):
-            state = model.allocate_generic_state()
-            verify = mtp_v2.allocate_verify_state(
-                model,
-                state,
-                drafts=mtp.drafts,
-                mtp_components=mtp.components,
-                gdn_step_anchor_layers=sorted(mtp.verify.gdn_step_anchor_layers),
-                candidates_constants=candidates,
-            )
-            draft = mtp_v2.allocate_draft_state(model, verify)
+            view = lane_paged_view(paged, mesh) if paged is not None else None
+            with paged_view_of(model, view):
+                state = model.allocate_generic_state()
+                verify = mtp_v2.allocate_verify_state(
+                    model,
+                    state,
+                    drafts=mtp.drafts,
+                    mtp_components=mtp.components,
+                    gdn_step_anchor_layers=sorted(mtp.verify.gdn_step_anchor_layers),
+                    candidates_constants=candidates,
+                )
+                draft = mtp_v2.allocate_draft_state(model, verify)
             bundle = Qwen38ChainMTP(
                 drafts=mtp.drafts,
                 anchor=mtp.anchor,
@@ -345,7 +414,7 @@ class Qwen38ChainMTPLanes:
                 sampled=mtp.sampled,
                 ple_early=mtp.ple_early,
             )
-            lane = Qwen38MTPLane(index=index, state=state, mtp=bundle)
+            lane = Qwen38MTPLane(index=index, state=state, mtp=bundle, view=view)
             lane_tensors = self._layout_tensors(state, bundle)
             if len(lane_tensors) != len(chain_pairs):
                 raise Qwen38ChainMTPLanesError(f"lane {index} holds {len(lane_tensors)} tensors, the chain {len(chain_pairs)}")
@@ -355,6 +424,7 @@ class Qwen38ChainMTPLanes:
         ttnn.synchronize_device(mesh)
         self.dram["lanes_allocated_bytes_per_bank"] = _dram_allocated_per_bank(mesh) - before
         self.dram["lane_image_bytes_per_device"] = model.generic_lane_layout(chain.state).image_bytes_per_device()
+        self.dram["paged"] = self.paged
         self.timing["allocate_s"] = (self.clock_ns() - started) / 1e9
 
     def _layout_tensors(self, state, bundle: Qwen38ChainMTP) -> list[Any]:
@@ -379,6 +449,12 @@ class Qwen38ChainMTPLanes:
                 if layer.moe is not None:
                     layer.moe.prepare_host_routed()
             self._copy_into(lane, position=0)
+        if self.paged:
+            # the pools' block copy (vLLM's prefix rebind, the bench's forks) compiles here (W14b): a zero fill of the
+            # null block, which nothing reads as data
+            from models.demos.blackhole.qwen38_flash_next.ttnn.fused import qsa_pages
+
+            self.model.paged_chain.copy_blocks([(qsa_pages.ZERO_SOURCE, qsa_paged.NULL_BLOCK)])
         ttnn.synchronize_device(self.mesh)
         self.timing["warm_s"] = (self.clock_ns() - started) / 1e9
 
@@ -386,7 +462,8 @@ class Qwen38ChainMTPLanes:
         started = self.clock_ns()
         before = _dram_allocated_per_bank(self.mesh)
         for lane in self.items:
-            self._capture_lane(chain, lane, recorder, resident_owner)
+            with paged_view_of(self.model, lane.view):
+                self._capture_lane(chain, lane, recorder, resident_owner)
         ttnn.synchronize_device(self.mesh)
         self.trace_dram_bytes_per_bank = _dram_allocated_per_bank(self.mesh) - before
         self.timing["capture_s"] = (self.clock_ns() - started) / 1e9
@@ -476,9 +553,13 @@ class Qwen38ChainMTPLanes:
                 if output is not None and getattr(output, "active", True):
                     output.release_tensors()
                 setattr(target, name, None)
-            mtp_v2.release_draft_state(model, target.verify, target.draft)
-            mtp_v2.release_verify_state(model, target.verify)
-            model.release_generic_state(lane.state)
+            with paged_view_of(model, lane.view):
+                mtp_v2.release_draft_state(model, target.verify, target.draft)
+                mtp_v2.release_verify_state(model, target.verify)
+                model.release_generic_state(lane.state)
+            if lane.view is not None:
+                lane.view.page_table.deallocate()  # the lane's table only: the pools are the chain's
+                lane.view = None
         self.items = []
         gc.collect()
         ttnn.synchronize_device(mesh)
@@ -497,9 +578,14 @@ class Qwen38ChainMTPLanes:
                 raise Qwen38ChainMTPLanesError(f"lane {lane.index} import copy did not land in its buffer")
         lane.state.position.reset(int(position), 0)
 
-    def import_from_chain(self, index: int, position: int) -> dict[str, float]:
+    def import_from_chain(
+        self, index: int, position: int, block_ids: Sequence[int] | None = None
+    ) -> dict[str, float]:
         """The chain's generic state and its alignment layer's (after a prefill: 1-row mode at ``position``) into
-        lane ``index``, which must hold no live pass loop. Synchronizes."""
+        lane ``index``, which must hold no live pass loop. Synchronizes.
+
+        Paged: ``block_ids`` (default the chain's table: the blocks the prefill wrote) become the lane's table (no KV
+        moves); the copies are the fixed-size families only."""
 
         lane = self.lane(index)
         if lane.mtp.chain is not None or lane.chain.half is not None:
@@ -508,9 +594,39 @@ class Qwen38ChainMTPLanes:
         if chain_position != position:
             raise Qwen38ChainMTPLanesError(f"the chain is at {chain_position}, the import says {position}")
         started = self.clock_ns()
+        timing: dict[str, float] = {}
+        if lane.view is not None:
+            if block_ids is None:
+                block_ids = self.model.paged_chain.page_table.block_ids
+            ids = tuple(int(b) for b in block_ids)
+            if len(ids) * lane.view.paging.page_size < position + 1:
+                raise Qwen38ChainMTPLanesError(f"lane {index}: {len(ids)} blocks do not hold position {position}")
+            lane.view.write(ids)
+            timing["table_ms"] = round((self.clock_ns() - started) / 1e6, 3)
+        elif block_ids is not None:
+            raise Qwen38ChainMTPLanesError("block ids for a flat lane")
         self._copy_into(lane, position=position)
         ttnn.synchronize_device(self.mesh)
-        return {"copy_ms": round((self.clock_ns() - started) / 1e6, 3)}
+        timing["copy_ms"] = round((self.clock_ns() - started) / 1e6, 3)
+        return timing
+
+    def lane_blocks(self, index: int) -> tuple[int, ...]:
+        """Paged: lane ``index``'s block ids (its table's host mirror); () for flat lanes."""
+
+        lane = self.lane(index)
+        return () if lane.view is None else tuple(lane.view.page_table.block_ids)
+
+    def sync_blocks(self, index: int, block_ids: Sequence[int], position: int, rows: int) -> bool:
+        """Paged: lane ``index``'s table from the request's current block ids (vLLM's table grows as the request
+        decodes) before a pass that writes logical rows ``[position, position + rows)``; the blocks holding rows below
+        ``position`` must not move. Returns whether the table was uploaded."""
+
+        lane = self.lane(index)
+        if lane.view is None:
+            return False
+        table = lane.view.page_table
+        ids = check_lane_blocks(index, table.block_ids, block_ids, position, rows, table.paging.page_size)
+        return lane.view.write(ids)
 
     def release(self, index: int) -> None:
         """Lane ``index``'s pass loop dropped (nothing runs: the next import overwrites the state; its next seed
@@ -520,6 +636,8 @@ class Qwen38ChainMTPLanes:
         lane.mtp.chain = None
         lane.mtp.step_written = False
         lane.chain.half = None
+        if lane.view is not None:
+            lane.view.write(())  # its blocks go back to their owner: nothing of the lane reads them
 
 
 def _tensor_key(tensor) -> tuple[str, int]:

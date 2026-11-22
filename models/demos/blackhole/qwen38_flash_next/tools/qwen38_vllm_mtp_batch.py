@@ -24,6 +24,12 @@ generic, verify and draft states and its own captured B=1 pass-loop traces.
   its logits are the verify form's row 0, not the 1-row decode's (the lanes keep no 1-row decode).
 * ``slot_remap`` is applied once to the slot -> lane map; ``note_state_slots_moved`` is checked against it;
   ``release_request(slot)`` frees the lane.
+* **the paged pool** (QWEN38_QSA_PAGED, the default at TP1 / TP2): a lane's QSA caches are the chain's pools (vLLM's
+  KV pool) read through the lane's own page table, which holds the request's vLLM block ids. A prefill runs on the
+  chain with the row's block ids; the admission writes them into the lane's table and copies the fixed-size state
+  (no KV moves); every decode step syncs each live lane's table from vLLM's block table before its pass; a release
+  points the lane at the null block. The chain's prefix reuse follows the batched class's rule (W14b,
+  ``qwen38_vllm_batch``): the chain's last prefill's blocks are reused only while they still hold it.
 
 Refused at B > 1 as with MTP off (W15): penalties and images (the frontend guard and again at prefill), grammars and
 token filters with MTP (deferred device sampling is not declared).
@@ -48,6 +54,7 @@ from models.demos.blackhole.qwen38_flash_next.tools.qwen38_vllm import (
     Qwen38StepTiming,
     Qwen38VLLMError,
     Qwen38VLLMSamplingRow,
+    request_block_ids,
     sampling_request,
 )
 from models.demos.blackhole.qwen38_flash_next.tools.qwen38_vllm_batch import (
@@ -234,6 +241,7 @@ class Qwen38MTPLaneOwner:
     driver: Qwen38MTPLaneDriver
     request: Any = None
     prompt_tokens: int = 0
+    block_ids: tuple = ()  # paged: the request's vLLM block ids (its lane's table)
     admission: dict = field(default_factory=dict)
     timing: Qwen38StepTiming = field(default_factory=Qwen38StepTiming)
     steps: int = 0
@@ -253,6 +261,29 @@ class Qwen38MTPLanes:
         self.slot_lane: list[int | None] = [None] * self.lanes
         self.last_moves: dict[int, int] | None = None
         self.failed = False
+
+    @property
+    def paged(self) -> bool:
+        return bool(getattr(self.ext, "paged", False))
+
+    @property
+    def paging(self) -> Any:
+        """The pool's geometry (paged lanes), else None."""
+
+        return self.ext.model.paged_chain.paging if self.paged else None
+
+    def sync_blocks(self, slot: int, block_ids: Sequence[int], position: int, rows: int) -> bool:
+        """Paged: slot ``slot``'s lane table from the request's block ids before a pass writing ``rows`` rows at
+        ``position`` (``Qwen38ChainMTPLanes.sync_blocks``)."""
+
+        owner = self.owner_of(slot)
+        try:
+            written = self.ext.sync_blocks(owner.lane, block_ids, position, rows)
+        except BaseException:
+            self.failed = True
+            raise
+        owner.block_ids = tuple(int(b) for b in block_ids)
+        return written
 
     def lane_of(self, slot: int) -> int | None:
         if not 0 <= slot < self.lanes:
@@ -297,8 +328,11 @@ class Qwen38MTPLanes:
             )
         self.last_moves = None
 
-    def admit(self, slot: int, sequence: Any, *, request: Any = None) -> Qwen38MTPLaneOwner:
-        """The chain's state after ``sequence``'s prefill into a free lane for vLLM slot ``slot``."""
+    def admit(
+        self, slot: int, sequence: Any, *, request: Any = None, block_ids: Sequence[int] | None = None
+    ) -> Qwen38MTPLaneOwner:
+        """The chain's state after ``sequence``'s prefill into a free lane for vLLM slot ``slot`` (paged: the request's
+        ``block_ids``, default the chain's table, become the lane's table)."""
 
         if self.lane_of(slot) is not None:
             raise Qwen38VLLMError(f"slot {slot} already decodes in lane {self.slot_lane[slot]}")
@@ -306,8 +340,13 @@ class Qwen38MTPLanes:
         session = sequence.session
         position = len(session.committed)
         started = self.clock()
+        if self.paged and block_ids is None:
+            block_ids = sequence.chain.built_target.model.paged_chain.page_table.block_ids
         try:
-            moved = self.ext.import_from_chain(lane, position)
+            if self.paged:
+                moved = self.ext.import_from_chain(lane, position, block_ids)
+            else:
+                moved = self.ext.import_from_chain(lane, position)
         except BaseException:
             self.failed = True
             raise
@@ -322,6 +361,7 @@ class Qwen38MTPLanes:
             driver=driver,
             request=request,
             prompt_tokens=position,
+            block_ids=tuple(int(b) for b in block_ids) if self.paged else (),
             admission=dict(moved, lane=lane, position=position),
         )
         owner.admission["admit_s"] = round(self.clock() - started, 4)
@@ -363,6 +403,24 @@ class Qwen38MTPBatchForCausalLM(Qwen38ForCausalLM):
         if self.settings is None or self.settings.device_sampler:
             self.model_capabilities["max_device_top_k"] = MAX_TOP_K
         self.counters = {"host_steps": 0, "ordinary_steps": 0, "verify_steps": 0}
+        # Paged: the request the chain last prefilled (its lane owner) and its blocks; the chain's prefix may be
+        # reused while that request lives, or after it while no lane has been handed one of its blocks (W14b's rule).
+        self.chain_owner: Qwen38MTPLaneOwner | None = None
+        self.chain_blocks: tuple = ()
+        self.chain_blocks_clobbered = False
+
+    @property
+    def paged(self) -> bool:
+        return self.lanes.paged
+
+    def chain_prefix_reusable(self) -> bool:
+        """Whether the chain's prefix (in :attr:`chain_blocks`) may serve the next prefill (always on flat lanes)."""
+
+        if not self.paged or self.chain_owner is None:
+            return True
+        if any(owner is self.chain_owner for owner in self.lanes.owners):
+            return True
+        return not self.chain_blocks_clobbered
 
     @classmethod
     def mtp_depth(cls) -> int:
@@ -427,11 +485,25 @@ class Qwen38MTPBatchForCausalLM(Qwen38ForCausalLM):
             plans.append(self._row_request(sampling_params, row))
         self._note_trace_mode(enable_trace)
         outputs = []
-        for history, slot, (request, route) in zip(histories, slots, plans):
+        for row, (history, slot, (request, route)) in enumerate(zip(histories, slots, plans)):
             if self.lanes.lane_of(slot) is not None:
                 self.release_request(slot)  # a re-prefill of a request that decodes in a lane: its lane is superseded
             started = time.perf_counter()
-            residue = self.sequence.prefill(history, request, None)
+            block_ids = None
+            if self.paged:
+                block_ids = request_block_ids(page_table, self.lanes.paging, row)
+                if block_ids is None:
+                    raise Qwen38VLLMError("a paged batched prefill without vLLM's block table")
+            reuse = self.sequence.prefix_reuse
+            if not self.chain_prefix_reusable():
+                self.sequence.prefix_reuse = False  # the chain's blocks were handed to another request
+            try:
+                if block_ids is None:
+                    residue = self.sequence.prefill(history, request, None)
+                else:
+                    residue = self.sequence.prefill(history, request, None, block_ids=block_ids)
+            finally:
+                self.sequence.prefix_reuse = reuse
             if route == "greedy":
                 output = torch.tensor([[self.sequence.read_token()]], dtype=torch.int32)
             elif route == "host-loop":
@@ -441,7 +513,9 @@ class Qwen38MTPBatchForCausalLM(Qwen38ForCausalLM):
             prefill_s = time.perf_counter() - started
             record = self.sequence.last_prefill
             self.sequence.release()  # the chain holds no request: the lane decodes it from here
-            owner = self.lanes.admit(slot, self.sequence, request=request)
+            owner = self.lanes.admit(slot, self.sequence, request=request, block_ids=block_ids)
+            if self.paged:
+                self.chain_owner, self.chain_blocks, self.chain_blocks_clobbered = owner, tuple(block_ids), False
             owner.timing.prefill_s = prefill_s
             owner.timing.last_return = time.perf_counter()
             owner.admission.update(prefill_s=round(prefill_s, 4), reuse=record.reuse, reused=record.prefix_reused)
@@ -560,6 +634,19 @@ class Qwen38MTPBatchForCausalLM(Qwen38ForCausalLM):
                 raise Qwen38VLLMError(f"row {row}: num_valid_drafts {valid[row]} outside [0, {drafts}]")
             owners[row] = owner
         kinds = {row: self._row_kind(owners[row], sampling_params, row) for row in live}
+        if self.paged:
+            if page_table is None:
+                raise Qwen38VLLMError("a paged batched decode without vLLM's block table")
+            chain_alive = any(owner is self.chain_owner for owner in self.lanes.owners)
+            for row in live:
+                ids = request_block_ids(page_table, self.lanes.paging, row)
+                if ids is None:
+                    raise Qwen38VLLMError(f"decode row {row} has no block table row")
+                # the pass writes the consumed token's row and the verified drafts' rows (vLLM's slots)
+                written = 1 + (valid[row] if spec_mode is not None else 0)
+                self.lanes.sync_blocks(row, ids, positions[row], written)
+                if not chain_alive and self.chain_blocks and set(ids) & set(self.chain_blocks):
+                    self.chain_blocks_clobbered = True
         self._note_trace_mode(enable_trace)
         try:
             if sampling_params is None:
@@ -722,6 +809,7 @@ class Qwen38MTPBatchForCausalLM(Qwen38ForCausalLM):
             for slot in range(lanes.lanes):
                 self.release_request(slot)
             sequence.reset()
+            self.chain_owner, self.chain_blocks, self.chain_blocks_clobbered = None, (), False
         logger.info("qwen38 MTP lanes warmup: %.2f s", time.perf_counter() - started)
 
     def release_request(self, slot: int) -> None:

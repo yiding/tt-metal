@@ -613,3 +613,29 @@ def test_no_device_release_request_logs_the_request_timing(caplog) -> None:
         runner.finish("a")
     assert any("request timing (slot 0)" in record.getMessage() for record in caplog.records)
     adapter.release_request(1)  # a slot with no lane: nothing
+
+
+def test_vllm_chain_lanes_compile_the_logits_gather_in_the_warm(monkeypatch):
+    """The chain forbids program-cache misses after its captures: the host steps' B-row logits gather must compile in
+    the lanes' eager warm, once, and never in a later epilogue (the captures, the steps)."""
+
+    from models.demos.blackhole.qwen38_flash_next.tools import qwen38_chain_lanes
+
+    outputs = [SimpleNamespace(logits=f"logits{k}") for k in range(6)]
+    calls = []
+
+    def warm(self, chain):
+        for output in outputs[:4]:
+            self._epilogue(output)
+
+    monkeypatch.setattr(qwen38_chain_lanes.Qwen38ChainLanes, "warm", warm)
+    monkeypatch.setattr(qwen38_chain_lanes.Qwen38ChainLanes, "_epilogue", lambda self, output: ("row", output.logits))
+    lanes = batch.vllm_chain_lanes(2)
+    assert isinstance(lanes, qwen38_chain_lanes.Qwen38ChainLanes) and lanes.lanes == 2 and lanes.host_slots == 1
+    chain = SimpleNamespace(sampling=SimpleNamespace(read_full_logits_rows=calls.append))
+    lanes.warm(chain)
+    assert calls == ["logits0"]
+    assert lanes._epilogue(outputs[4]) == ("row", "logits4") and calls == ["logits0"]
+    lanes.warm(SimpleNamespace(sampling=None))  # greedy-only chain: nothing to gather
+    assert calls == ["logits0"]
+    assert batch.Qwen38BatchForCausalLM.lanes_extension(3).lanes == 3

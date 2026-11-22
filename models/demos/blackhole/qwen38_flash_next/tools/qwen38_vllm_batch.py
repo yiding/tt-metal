@@ -218,6 +218,34 @@ def rotate_conv_ring(slot: Any, family: Any, mesh: Any, from_phase: int, to_phas
 # -- the lanes' device side ----------------------------------------------------------------------------------------------
 
 
+def vllm_chain_lanes(lanes: int) -> Any:
+    """``Qwen38ChainLanes(lanes, host_slots=1)`` whose eager warm also runs the B-row full-logits gather once (the
+    host-sampling steps' read): the chain forbids program-cache misses after its captures, so the gather's program
+    must compile in the warm, before them."""
+
+    from models.demos.blackhole.qwen38_flash_next.tools.qwen38_chain_lanes import Qwen38ChainLanes
+
+    class Qwen38VLLMChainLanes(Qwen38ChainLanes):
+        _warm_gather = None
+
+        def warm(self, chain) -> None:
+            sampling = getattr(chain, "sampling", None)
+            self._warm_gather = None if sampling is None else sampling.read_full_logits_rows
+            try:
+                super().warm(chain)
+            finally:
+                self._warm_gather = None
+
+        def _epilogue(self, output):
+            result = super()._epilogue(output)
+            gather, self._warm_gather = self._warm_gather, None
+            if gather is not None:
+                gather(output.logits)
+            return result
+
+    return Qwen38VLLMChainLanes(lanes, host_slots=1)
+
+
 class Qwen38LaneDevice:
     """The device operations of the vLLM lanes, on the chain open's ``Qwen38ChainLanes`` extension (its state, pagers,
     host pool, candidate rows and the four captured lane traces). The no-device tests replace this class."""
@@ -590,9 +618,7 @@ class Qwen38BatchForCausalLM(Qwen38ForCausalLM):
     def lanes_extension(cls, max_batch_size: int) -> Any:
         """The chain open's lanes (``Qwen38TracedChain.open(lanes=...)``): B lanes, one host slot (the import's)."""
 
-        from models.demos.blackhole.qwen38_flash_next.tools.qwen38_chain_lanes import Qwen38ChainLanes
-
-        return Qwen38ChainLanes(max_batch_size, host_slots=1)
+        return vllm_chain_lanes(max_batch_size)
 
     # -- admission
 

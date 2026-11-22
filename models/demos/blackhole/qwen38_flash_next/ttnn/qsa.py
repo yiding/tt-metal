@@ -159,6 +159,38 @@ SDPA_SPLIT_ROLES = {
 }
 
 
+# Multi-core block top-k (M4 W11; [[2026-11-22 - q38fn topk multicore]]): the decode, MTP verify and MTP draft top-k
+# pass topk_large_indices' ``num_row_splits``, so a row's 512-wide chunks are dealt over up to that many cores at run
+# time (from the device search bound) and the survivors merged up a binomial tree, instead of one core walking every
+# chunk (the op's Classic body for rows past 32 chunks: 279 us per call on the 262k build's 65,536-block row). 1 row:
+# 32 splits (279 -> 18 us at the full row, unchanged at short bounds); the verify's R live rows: 64 requested (the op
+# caps it at cores / R: 22 for R = 5, 279 -> 20 us), on the live rows only (see _materialize_rows_chunk). Not bitwise:
+# the kept values are the same multiset, but which of several blocks with exactly the k-th score are kept, and the
+# order of tied blocks, can change (the Classic body's choice among ties is itself arbitrary: neither lowest nor
+# highest index). Prefill chunks, slabs and TP4's lanes keep the one-core-per-row bodies. ``QWEN38_TOPK_MULTICORE=0``
+# is the off switch; an integer >= 2 sets one requested count for every split call; per role
+# ``QWEN38_TOPK_MULTICORE_{DECODE,VERIFY,DRAFT}=0`` (the roles as for the sdpa split below).
+_TOPK_MULTICORE_ENV = os.environ.get("QWEN38_TOPK_MULTICORE", "1")
+TOPK_MULTICORE = _TOPK_MULTICORE_ENV != "0"
+TOPK_MULTICORE_OVERRIDE = int(_TOPK_MULTICORE_ENV) if _TOPK_MULTICORE_ENV not in ("0", "1") else None
+TOPK_MULTICORE_ROLES = {
+    role: os.environ.get(f"QWEN38_TOPK_MULTICORE_{role.upper()}", "1") != "0" for role in ("decode", "verify", "draft")
+}
+
+
+def topk_row_splits(rows: int, role: str) -> int | None:
+    """topk_large_indices' ``num_row_splits`` for a block top-k over ``rows`` rows of a call-site ``role``
+    (``TOPK_MULTICORE_ROLES``). None: the one-core-per-row program."""
+
+    if role not in TOPK_MULTICORE_ROLES:
+        raise ValueError(f"unknown block top-k split role {role!r}")
+    if not TOPK_MULTICORE or not TOPK_MULTICORE_ROLES[role] or rows >= CHUNK_ROWS:
+        return None
+    if TOPK_MULTICORE_OVERRIDE is not None:
+        return TOPK_MULTICORE_OVERRIDE
+    return 32 if rows == 1 else 64
+
+
 def sdpa_key_splits(rows: int, role: str | None = None) -> int | None:
     """sparse_sdpa's ``num_key_splits`` for ``rows`` query rows of a call-site ``role`` (``SDPA_SPLIT_ROLES``; None:
     only the master switch applies). None: the one-core-per-row program."""
@@ -4466,6 +4498,20 @@ class Qwen38TTNNQSA:
             return "draft"
         return "decode" if rows == 1 or lanes else "verify"
 
+    def _topk_row_splits(self, rows: int, *, verify: bool = False) -> int | None:
+        """The block top-k's ``num_row_splits`` for this layer: a 1-row decode / draft step, or (``verify``) the MTP
+        verify's live rows. Multi-row calls that are not a verify (prefill chunks, batched decode) stay unsplit."""
+
+        if self.weights.source_kind == "mtp":
+            role = "draft"
+        elif verify:
+            role = "verify"
+        else:
+            role = "decode"
+        if not verify and rows != 1:
+            return None
+        return topk_row_splits(rows, role)
+
     def _sparse_sdpa(
         self, sparse_query, packed_kv_cache, sparse_indices, *, live_rows: int | None = None, role: str | None = None
     ):
@@ -5319,7 +5365,12 @@ class Qwen38TTNNQSA:
         of :meth:`_materialize_row_generic`.  ``rows`` valid rows; ``block_offsets`` the offsets row(s) the expanded
         ids take (the module's one row by default; the lanes pass their per-lane rows, row u = offsets + u * C)."""
 
-        block_ids = ttnn.experimental.topk_large_indices(masked_scores, k=BLOCK_TOPK, **_topk_bound(position.topk_valid_length))
+        block_ids = ttnn.experimental.topk_large_indices(
+            masked_scores,
+            k=BLOCK_TOPK,
+            num_row_splits=self._topk_row_splits(rows),
+            **_topk_bound(position.topk_valid_length),
+        )
         _deallocate(masked_scores)
         _require_shape(block_ids, (1, 1, rows, BLOCK_TOPK), "top-k QSA block IDs")
         sparse_indices = self._selection_row_fused(
@@ -5507,7 +5558,12 @@ class Qwen38TTNNQSA:
         # Fixed k; the valid blocks form the sorted prefix because every masked
         # score is below any ReLU score.  Slots >= lo are then overwritten by
         # the position-derived row of tail ids and sentinels.
-        block_ids = ttnn.experimental.topk_large_indices(masked_scores, k=BLOCK_TOPK, **_topk_bound(position.topk_valid_length))
+        block_ids = ttnn.experimental.topk_large_indices(
+            masked_scores,
+            k=BLOCK_TOPK,
+            num_row_splits=self._topk_row_splits(1),
+            **_topk_bound(position.topk_valid_length),
+        )
         _deallocate(masked_scores)
         _require_shape(block_ids, (1, 1, 1, BLOCK_TOPK), "top-k QSA block IDs")
         if block_ids.dtype != ttnn.uint32 or block_ids.layout != ttnn.ROW_MAJOR_LAYOUT:
@@ -6215,11 +6271,33 @@ class Qwen38TTNNQSA:
         return sparse_indices
 
     def _materialize_rows_chunk(
-        self, masked_scores, chunk: Qwen38TTNNQSAChunkInputs, constants: Qwen38TTNNQSAChunkConstants
+        self,
+        masked_scores,
+        chunk: Qwen38TTNNQSAChunkInputs,
+        constants: Qwen38TTNNQSAChunkConstants,
+        *,
+        live_rows: int | None = None,
     ):
+        """``live_rows`` (the MTP verify's R): with the multi-core top-k on, only the first R score rows are ranked
+        (R rows x 22 cores instead of 32 rows x 3) and the block ids of the padding rows past R are zero (block 0,
+        always valid); no real row reads them (their outputs are padding, as in :meth:`_sparse_sdpa`)."""
+
         rows = chunk.rows
-        block_ids = ttnn.experimental.topk_large_indices(masked_scores, k=BLOCK_TOPK, **_topk_bound(chunk.topk_valid_length))
+        splits = self._topk_row_splits(live_rows, verify=True) if live_rows is not None and live_rows < rows else None
+        if splits is not None:
+            dram = ttnn.DRAM_MEMORY_CONFIG
+            blocks = self.allocated_compressed_blocks
+            live_scores = ttnn.slice(masked_scores, (0, 0, 0, 0), (1, 1, live_rows, blocks), memory_config=dram)
+            _deallocate(masked_scores)
+            masked_scores = live_scores
+        block_ids = ttnn.experimental.topk_large_indices(
+            masked_scores, k=BLOCK_TOPK, num_row_splits=splits, **_topk_bound(chunk.topk_valid_length)
+        )
         _deallocate(masked_scores)
+        if splits is not None:
+            live_ids = block_ids
+            block_ids = ttnn.pad(live_ids, [(0, 0), (0, 0), (0, rows - live_rows), (0, 0)], 0, memory_config=dram)
+            _deallocate(live_ids)
         _require_shape(block_ids, (1, 1, rows, BLOCK_TOPK), "top-k QSA chunk block IDs")
         if block_ids.dtype != ttnn.uint32 or block_ids.layout != ttnn.ROW_MAJOR_LAYOUT:
             raise RuntimeError(
@@ -7067,7 +7145,7 @@ class Qwen38TTNNQSA:
         )
         masked_scores = self._score_blocks_chunk(index_query, state, verify.chunk)
         _deallocate(index_query)
-        sparse_indices = self._materialize_rows_chunk(masked_scores, verify.chunk, constants)
+        sparse_indices = self._materialize_rows_chunk(masked_scores, verify.chunk, constants, live_rows=verify.rows)
 
         if self._rows_fused is not None and verify.position is not None and ROWS_MAIN_TAIL_FUSED:
             sparse_query, gate, qg_ws = self._main_tail_rows_step(full_hidden, cos, sin, state, verify, constants)

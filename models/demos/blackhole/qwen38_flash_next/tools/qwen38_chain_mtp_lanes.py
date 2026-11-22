@@ -34,6 +34,9 @@ the lanes' verify rows through one MoE / LM-head pass, is a later step (the desi
 
 from __future__ import annotations
 
+import json
+import logging
+import os
 import contextlib
 import gc
 import time
@@ -52,6 +55,7 @@ from models.demos.blackhole.qwen38_flash_next.tools.qwen38_chat_session import (
     Qwen38TracedChain,
 )
 from models.demos.blackhole.qwen38_flash_next.ttnn import hybrid as hybrid_module
+from models.demos.blackhole.qwen38_flash_next.ttnn import mtp_batch
 from models.demos.blackhole.qwen38_flash_next.ttnn import mtp_v2
 from models.demos.blackhole.qwen38_flash_next.ttnn import qsa_paged
 from models.demos.blackhole.qwen38_flash_next.ttnn import segments as segments_module
@@ -59,6 +63,26 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.embedding import ZERO_EMBEDDI
 from models.demos.blackhole.qwen38_flash_next.ttnn.lanes import Qwen38LaneLayout
 
 MAX_MTP_LANES = 4  # D7: B=2 first, up to 4
+# Stage 2 (``ttnn/mtp_batch``): the lanes' passes batched into one pass when every lane takes one (1: on; 0: stage 1's
+# lanes one after another). A lone lane's passes stay its B=1 traces either way.
+logger = logging.getLogger("qwen38.mtp_lanes")
+
+MTP_BATCH_ENV = "QWEN38_MTP_BATCH"
+# Stage 2's trace reserve per lane as fractions of the B=1 table's forms: the lane's own traces, its share of the batch's
+LANE_TRACE_RESERVE_SHARE = (13, 20)  # 0.65: TP2 67.6 MiB per lane (measured 59.6)
+BATCH_TRACE_RESERVE_SHARE = (1, 2)  # 0.5: TP2 52 MiB per lane (measured 45.2 at B=2)
+LANES_TRACE_RESERVE_ENV = "QWEN38_MTP_LANES_TRACE_RESERVE_MIB"  # override of the lanes' trace reserve (experiments)
+
+
+def mtp_batch_from_env(default: bool = True) -> bool:
+    import os
+
+    value = os.environ.get(MTP_BATCH_ENV)
+    if value is None or value == "":
+        return default
+    if value not in ("0", "1"):
+        raise ValueError(f"{MTP_BATCH_ENV} must be 0 or 1, got {value!r}")
+    return value == "1"
 
 
 class Qwen38ChainMTPLanesError(RuntimeError):
@@ -150,6 +174,7 @@ class Qwen38MTPLane:
     chain: "Qwen38MTPLaneChain | None" = None
     view: Any = None  # paged: the lane's view of the chain's pools (``lane_paged_view``), None for flat caches
     capture_ms: dict[str, float] = field(default_factory=dict)
+    owned: bool = False  # a request was imported and not released (a batch pass never rides an owned lane along)
 
 
 @dataclass
@@ -183,7 +208,6 @@ class Qwen38MTPLaneChain:
     mtp_step = _in_lane_view(Qwen38TracedChain.mtp_step)
     mtp_leave = _in_lane_view(Qwen38TracedChain.mtp_leave)
     mtp_pass_fits = Qwen38TracedChain.mtp_pass_fits
-    mtp_read_full_logits_rows = Qwen38TracedChain.mtp_read_full_logits_rows
     _replay = Qwen38TracedChain._replay
     _enqueue = Qwen38TracedChain._enqueue
 
@@ -196,6 +220,13 @@ class Qwen38MTPLaneChain:
         self.mtp = lane.mtp
         self.sampling = parent.sampling
         self.half: Qwen38MTPHalfPass | None = None
+        # A batch pass's decision reads this lane's verify rows of the batch head's logits (``Qwen38ChainMTPLanes``)
+        self.full_logits_rows: Callable[[], torch.Tensor] | None = None
+
+    def mtp_read_full_logits_rows(self) -> torch.Tensor:
+        if self.full_logits_rows is not None:
+            return self.full_logits_rows()
+        return Qwen38TracedChain.mtp_read_full_logits_rows(self)
 
     def loop_guard(self):
         return self.parent.loop_guard()
@@ -345,10 +376,18 @@ class Qwen38MTPLaneChain:
 class Qwen38ChainMTPLanes:
     """The chain open's ``lanes`` extension for B MTP lanes (module docstring)."""
 
-    def __init__(self, lanes: int, *, clock_ns: Callable[[], int] = time.perf_counter_ns) -> None:
+    def __init__(
+        self, lanes: int, *, batch: bool | None = None, clock_ns: Callable[[], int] = time.perf_counter_ns
+    ) -> None:
         if isinstance(lanes, bool) or type(lanes) is not int or not 1 <= lanes <= MAX_MTP_LANES:
             raise ValueError(f"the chain's MTP lanes take 1..{MAX_MTP_LANES} lanes (D7), got {lanes!r}")
         self.lanes = lanes
+        # stage 2: the batched pass over every lane (``ttnn/mtp_batch``), beside the lanes' own B=1 traces
+        self.batch_enabled = (mtp_batch_from_env() if batch is None else bool(batch)) and lanes >= 2
+        self.batch: mtp_batch.Qwen38TTNNMTPBatchState | None = None
+        self.batch_traces: mtp_batch.Qwen38TTNNMTPBatchTraces | None = None
+        self.batch_capture_ms: dict[str, float] = {}
+        self.batch_passes = 0
         self.clock_ns = clock_ns
         self.chain = None
         self.mesh = None
@@ -373,7 +412,22 @@ class Qwen38ChainMTPLanes:
         return mtp
 
     def trace_reserve_bytes_per_device(self) -> int:
-        return self.lanes * lane_trace_reserve_bytes_per_device(self.forms or ("fused", "split"))
+        override = os.environ.get(LANES_TRACE_RESERVE_ENV, "")
+        if override:  # an experiment's knob: the lanes' whole trace reserve in MiB
+            return int(override) << 20
+        per_lane = lane_trace_reserve_bytes_per_device(self.forms or ("fused", "split"))
+        if not self.batch_enabled:
+            return self.lanes * per_lane  # stage 1, unchanged
+        # Stage 2 (lab note 2026-11-22 - q38fn mtp batched verify): the B=1 table's reserve is ~1.75x what the lanes'
+        # traces take (TP2: 104 MiB per lane reserved, 59.6 MiB measured for the fused + split lane traces), and the
+        # batch traces measure ~45 MiB per lane (90.4 MiB at B=2). Sized from the measurements with a margin, so the
+        # batch does not cost an expert layer at the vLLM 2x262k pool (22 resident with it, 21 at 2 x 2 x 104 MiB).
+        lane_share = per_lane * LANE_TRACE_RESERVE_SHARE[0] // LANE_TRACE_RESERVE_SHARE[1]
+        batch_share = per_lane * BATCH_TRACE_RESERVE_SHARE[0] // BATCH_TRACE_RESERVE_SHARE[1]
+        return self.lanes * (lane_share + batch_share)
+
+    def _paged_view(self, view: Any):
+        return paged_view_of(self.model, view)
 
     def allocate(self, chain) -> None:
         started = self.clock_ns()
@@ -423,6 +477,17 @@ class Qwen38ChainMTPLanes:
             self.items.append(lane)
         ttnn.synchronize_device(mesh)
         self.dram["lanes_allocated_bytes_per_bank"] = _dram_allocated_per_bank(mesh) - before
+        if self.batch_enabled:
+            before_batch = _dram_allocated_per_bank(mesh)
+            self.batch = mtp_batch.allocate_batch_state(
+                model,
+                [(lane.state, lane.mtp.verify, lane.mtp.draft, lane.view) for lane in self.items],
+                sampled=mtp.sampled,
+                paged_view=self._paged_view,
+            )
+            ttnn.synchronize_device(mesh)
+            self.dram["batch_allocated_bytes_per_bank"] = _dram_allocated_per_bank(mesh) - before_batch
+        self.dram["batch"] = self.batch_enabled
         self.dram["lane_image_bytes_per_device"] = model.generic_lane_layout(chain.state).image_bytes_per_device()
         self.dram["paged"] = self.paged
         self.timing["allocate_s"] = (self.clock_ns() - started) / 1e9
@@ -449,6 +514,30 @@ class Qwen38ChainMTPLanes:
                 if layer.moe is not None:
                     layer.moe.prepare_host_routed()
             self._copy_into(lane, position=0)
+        if self.batch is not None:
+            for moe in self.batch.moe_instances():
+                moe.prepare_host_routed()
+            # the batch bodies eagerly (their new programs compile here: the captures may not miss), on the lanes
+            # just imported at P 0; the lanes' states are scratch after it (every admission imports)
+            begun = self.clock_ns()
+            self.batch_warm = mtp_batch.warm_batch(
+                self.model, self.batch, paged_view=self._paged_view, sampling=getattr(chain, "sampling", None)
+            )
+            self.timing["batch_warm_s"] = (self.clock_ns() - begun) / 1e9
+            for lane in self.items:  # the warm's scratch states out: a rider lane decodes from an imported state
+                self._copy_into(lane, position=0)
+            print(json.dumps({"event": "mtp_batch_warm", **self.batch_warm}, default=str), flush=True)
+            if not self.batch_warm["equal"]:
+                # A batch pass that is not bitwise the lanes' B=1 passes is a bug: fatal under
+                # QWEN38_MTP_BATCH_WARM_STRICT=1, otherwise the lanes serve stage 1's lane-by-lane passes (logged).
+                if os.environ.get("QWEN38_MTP_BATCH_WARM_STRICT", "0") == "1":
+                    raise Qwen38ChainMTPLanesError(f"the batch pass differs from the lanes' B=1 passes: {self.batch_warm}")
+                logger.warning("MTP batch warm differs from the lanes' B=1 passes; serving lane passes: %s", self.batch_warm)
+                mtp_batch.release_batch_state(self.batch)
+                self.batch = None
+                self.batch_enabled = False
+                self.dram["batch"] = False
+                self.dram["batch_warm_fallback"] = True
         if self.paged:
             # the pools' block copy (vLLM's prefix rebind, the bench's forks) compiles here (W14b): a zero fill of the
             # null block, which nothing reads as data
@@ -466,6 +555,11 @@ class Qwen38ChainMTPLanes:
                 self._capture_lane(chain, lane, recorder, resident_owner)
         ttnn.synchronize_device(self.mesh)
         self.trace_dram_bytes_per_bank = _dram_allocated_per_bank(self.mesh) - before
+        if self.batch is not None:
+            before_batch = _dram_allocated_per_bank(self.mesh)
+            self._capture_batch(chain, recorder, resident_owner)
+            ttnn.synchronize_device(self.mesh)
+            self.dram["batch_trace_bytes_per_bank"] = _dram_allocated_per_bank(self.mesh) - before_batch
         self.timing["capture_s"] = (self.clock_ns() - started) / 1e9
 
     def _capture_lane(self, chain, lane: Qwen38MTPLane, recorder, resident_owner) -> None:
@@ -528,12 +622,50 @@ class Qwen38ChainMTPLanes:
             for tensor in (split_output.readback, head_output.readback, head_output.roots, head_output.logits.tensor):
                 acknowledge_corruptible(tensor)
 
+    def _capture_batch(self, chain, recorder, resident_owner) -> None:
+        """The batch bodies (``mtp_batch.capture_batch``) as segmented traces, as the lanes' own."""
+
+        batch, replayer = self.batch, chain.segment_replayer
+        acknowledge_corruptible(batch.pass_row)
+        if batch.candidates is not None:
+            acknowledge_corruptible(batch.candidates)
+
+        def guard(label: str):
+            return resident_decode.forbid_trace_body_host_io_and_sync(phase=f"mtp batch {label}")
+
+        def wrap(name: str, capture: Callable[[], tuple[Any, Any]]) -> tuple[Any, Any]:
+            begun = self.clock_ns()
+            with resident_owner.segmented(recorder):
+                trace, output = capture()
+            self.batch_capture_ms[name] = (self.clock_ns() - begun) / 1e6
+            for cut in trace.cuts:
+                if cut.readback is not None:
+                    acknowledge_corruptible(cut.readback)
+            return segments_module.Qwen38SegmentedReplay(trace, replayer), output
+
+        traces = mtp_batch.capture_batch(
+            self.model, batch, paged_view=self._paged_view, guard=guard, recorder=recorder, wrap=wrap
+        )
+        for output in traces.outputs():
+            if isinstance(output, mtp_batch.Qwen38TTNNBatchHeadOutput):
+                for tensor in (output.readback, output.roots, output.logits.tensor):
+                    acknowledge_corruptible(tensor)
+            else:
+                for lane_output in output.lanes:
+                    acknowledge_corruptible(lane_output.readback)
+        self.batch_traces = traces
+
     def trace_ids(self) -> list[int]:
         ids: list[int] = []
         for lane in self.items:
             for trace_id in lane.mtp.captured_trace_ids():
                 if trace_id not in ids:
                     ids.append(trace_id)
+        if self.batch_traces is not None:
+            for handle in self.batch_traces.handles():
+                for trace_id in getattr(handle, "trace_ids", (handle,)):
+                    if trace_id not in ids:
+                        ids.append(trace_id)
         return ids
 
     def close(self) -> None:
@@ -542,6 +674,16 @@ class Qwen38ChainMTPLanes:
             return
         ttnn.synchronize_device(mesh)
         model = self.model
+        if self.batch_traces is not None:
+            for handle in self.batch_traces.handles():
+                handle.trace.release(mesh)
+            for output in self.batch_traces.outputs():
+                if output.active:
+                    output.release_tensors()
+            self.batch_traces = None
+        if self.batch is not None:
+            mtp_batch.release_batch_state(self.batch)
+            self.batch = None
         for lane in self.items:
             target = lane.mtp
             target.chain = None
@@ -606,6 +748,7 @@ class Qwen38ChainMTPLanes:
         elif block_ids is not None:
             raise Qwen38ChainMTPLanesError("block ids for a flat lane")
         self._copy_into(lane, position=position)
+        lane.owned = True
         ttnn.synchronize_device(self.mesh)
         timing["copy_ms"] = round((self.clock_ns() - started) / 1e6, 3)
         return timing
@@ -628,6 +771,101 @@ class Qwen38ChainMTPLanes:
         ids = check_lane_blocks(index, table.block_ids, block_ids, position, rows, table.paging.page_size)
         return lane.view.write(ids)
 
+    # ------------------------------------------------------------------ the batch pass (stage 2)
+
+    def batch_ready(self, live: Sequence[int]) -> bool:
+        """Whether one batch pass serves the lanes ``live``: two or more, each in verify mode after a completed pass
+        (no half pass, the fused or the split form), every other lane holding no pass loop (it rides along on the null
+        block: its state is nobody's)."""
+
+        if self.batch_traces is None:
+            return False
+        live = set(int(index) for index in live)
+        if len(live) < 2 or not live <= set(range(len(self.items))):
+            return False
+        for index, lane in enumerate(self.items):
+            loop = lane.mtp.chain
+            if index in live:
+                if loop is None or not loop.records or loop.finished or lane.chain.half is not None:
+                    return False
+                if loop.traces.device_sampled or (loop.traces.split and self.batch_traces.verify_head is None):
+                    return False
+            elif lane.owned or loop is not None or lane.chain.half is not None:
+                return False
+        return True
+
+    def run_batch(self, live: Sequence[int]) -> dict[int, Any]:
+        """One batch pass of the lanes ``live`` (``batch_ready``): the commit, each lane's PLE rows, the fused verify
+        (every live lane greedy) or the split head / decisions / tail, the draft, one read of the batch pass row;
+        each lane's pass loop then completes its pass from its row (``Qwen38TTNNMTPChain.complete_pass``). Returns the
+        lanes' pass records."""
+
+        live = sorted(set(int(index) for index in live))
+        if not self.batch_ready(live):
+            raise Qwen38ChainMTPLanesError(f"lanes {live} are not ready for a batch pass")
+        batch, traces, chain, model = self.batch, self.batch_traces, self.chain, self.model
+        loops = {index: self.items[index].mtp.chain for index in live}
+        split = any(loop.traces.split for loop in loops.values())
+        for index, lane in enumerate(self.items):
+            if index not in loops:
+                lane.state.position.reset(0, 0)  # a rider decodes from P 0 into the null block
+        tokens: dict[int, tuple[int, ...]] = {}
+        for index, loop in loops.items():
+            loop._require_room()
+            tokens[index] = tuple(int(token) for token in loop.next_tokens)
+            loop._early_rows = None  # the lane's next B=1 pass (if any) looks every row up
+        decisions: dict[int, Any] = {}
+        timing: dict[str, int] = {}
+        clock = self.clock_ns
+
+        def timed(name: str, action: Callable[[], Any]) -> Any:
+            begun = clock()
+            result = action()
+            timing[name] = timing.get(name, 0) + clock() - begun
+            return result
+
+        started = clock()
+        with chain.loop_guard():
+            launch = chain._enqueue
+            timed("commit_enqueue", lambda: launch(traces.commit))
+            for index in live:
+                timed("ple_rows", lambda i=index: mtp_v2.write_verify_ple_rows(model, self.items[i].mtp.verify, tokens[i]))
+            if not split:
+                timed("verify_enqueue", lambda: launch(traces.verify))
+                timed("draft_enqueue", lambda: launch(traces.draft))
+            else:
+                timed("verify_head_enqueue", lambda: launch(traces.verify_head))
+                heads = timed("head_readback", lambda: mtp_batch.read_batch_head(traces.head_output, batch))
+                for index, lane in enumerate(self.items):
+                    head = heads[index]
+                    if index in loops:
+                        rows = slice(index * batch.rows, (index + 1) * batch.rows)
+                        lane.chain.full_logits_rows = lambda rows=rows: chain.sampling.read_full_logits_rows(
+                            traces.head_output.logits
+                        )[rows]
+                        try:
+                            decision = timed("decision", lambda i=index, h=head: loops[i].decide(list(tokens[i]), h))
+                        finally:
+                            lane.chain.full_logits_rows = None
+                        decisions[index] = decision
+                    else:
+                        decision = mtp_v2.Qwen38TTNNVerifyDecision(
+                            head.accepted, head.next_token, tuple(head.argmaxes), {"rider": True}
+                        )
+                    timed("decision_write", lambda d=decision, l=lane: mtp_v2.write_verify_decision(model, l.mtp.verify, d))
+                timed("verify_tail_enqueue", lambda: launch(traces.verify_tail))
+                timed("draft_enqueue", lambda: launch(traces.split_draft))
+            rows = timed("readback", lambda: mtp_batch.read_batch_pass_rows(batch))
+        timing["batch_pass"] = clock() - started
+        records: dict[int, Any] = {}
+        for index, loop in loops.items():
+            readback, next_tokens = rows[index]
+            segments = {f"batch_{name}": value for name, value in timing.items()}
+            record = loop.complete_pass(list(tokens[index]), segments, readback, next_tokens, decisions.get(index))
+            records[index] = self.items[index].mtp.record(record)
+        self.batch_passes += 1
+        return records
+
     def release(self, index: int) -> None:
         """Lane ``index``'s pass loop dropped (nothing runs: the next import overwrites the state; its next seed
         rebuilds the verify buffers)."""
@@ -636,6 +874,7 @@ class Qwen38ChainMTPLanes:
         lane.mtp.chain = None
         lane.mtp.step_written = False
         lane.chain.half = None
+        lane.owned = False
         if lane.view is not None:
             lane.view.write(())  # its blocks go back to their owner: nothing of the lane reads them
 

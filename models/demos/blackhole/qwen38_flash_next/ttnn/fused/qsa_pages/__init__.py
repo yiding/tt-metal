@@ -124,8 +124,20 @@ def _check_position(position) -> None:
         )
 
 
+class _Topology:
+    """A tensor's topology as it was when the launch was declared (``restamp_outputs`` reads ``tensor_topology()``
+    after the launch, when generic_op has already stamped the output from a sharded input: copy_blocks' index pool,
+    replicated, took the pair-grouped KV pool's dim-1 shard; M4 W14b)."""
+
+    def __init__(self, tensor) -> None:
+        self._topology = tensor.tensor_topology()
+
+    def tensor_topology(self):
+        return self._topology
+
+
 def _meta(variant: str, *written):
-    return fp.program_meta(NAME, variant, outputs=[(t, t) for t in written])
+    return fp.program_meta(NAME, variant, outputs=[(t, _Topology(t)) for t in written])
 
 
 # ------------------------------------------------------------------------------------------------- kv_page_scatter

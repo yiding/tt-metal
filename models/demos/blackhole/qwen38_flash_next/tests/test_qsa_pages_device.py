@@ -235,3 +235,28 @@ def test_paged_rows_composed(mesh_device, rows):
         assert_tensors_equal(uint32_bits(download_replica(out)), uint32_bits(expected), "translated ids")
     finally:
         _free(owned)
+
+
+@pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
+@pytest.mark.parametrize("device_params", [MESH_PARAMS], indirect=True)
+def test_copy_blocks_keeps_the_pools_topologies(mesh_device):
+    """The chain's pools: the KV pool pair-grouped (sharded on dim 1), the index pool replicated. generic_op stamps
+    its output (the index pool) from the sharded KV pool; the launch must leave both as they were (M4 W14b: the
+    replicated index pool took the KV pool's dim-1 shard and failed the generic state's contract)."""
+
+    page_size = 128
+    kv_host = _bf16_rows(BLOCKS * page_size, KV_ROW_WIDTH, 11).repeat(1, TP_SIZE, 1, 1)
+    index_host = torch.randn(BLOCKS, 1, page_size // 4, 128).to(torch.bfloat16)
+    owned = []
+    try:
+        kv = upload(mesh_device, kv_host, BF16, layout=RM, shard_dim=1)
+        index = upload(mesh_device, index_host, BF16, layout=TILE)
+        owned += [kv, index]
+        before = [repr(t.tensor_topology()) for t in owned]
+        qp.copy_blocks(kv, index, [(1, 4), (qp.ZERO_SOURCE, 0)], page_size=page_size)
+        assert [repr(t.tensor_topology()) for t in owned] == before
+        index_expected = index_host.clone()
+        index_expected[4], index_expected[0] = index_host[1], 0
+        assert_tensors_equal(download_replica(index), index_expected, "index pool")
+    finally:
+        _free(owned)

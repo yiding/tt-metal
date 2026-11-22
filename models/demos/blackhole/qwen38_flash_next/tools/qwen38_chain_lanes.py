@@ -167,6 +167,12 @@ class Qwen38ChainLanes:
             model.import_generic_into_lane(
                 self.chain.state, state, 0, from_phase=1, to_phase=0, layouts=(self.generic_layout, self.lane_layout)
             )
+            # the pools' block copy (vLLM's prefix rebind, the bench's forks) compiles here too: a zero fill of the
+            # null block, which nothing reads as data
+            from models.demos.blackhole.qwen38_flash_next.ttnn.fused import qsa_pages
+            from models.demos.blackhole.qwen38_flash_next.ttnn.qsa_paged import NULL_BLOCK
+
+            model.paged_chain.copy_blocks([(qsa_pages.ZERO_SOURCE, NULL_BLOCK)])
         if self.pool is not None:
             slot = self.pool.slots[0]
             self.import_pager.evict(0, slot)

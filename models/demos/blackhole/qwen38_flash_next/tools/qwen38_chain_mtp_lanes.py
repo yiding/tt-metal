@@ -366,6 +366,13 @@ class Qwen38ChainMTPLanes:
 
         started = self.clock_ns()
         for lane in self.items:
+            # The host-routed MoE form's persistent buffers (allocated on first use: the chain's own verify state gets
+            # them in its eager MTP warm; a lane runs no eager pass). Every verify layer's (which layers are host-routed
+            # is the placement's choice; the buffers are a few KB): here, before any trace is captured, so no live
+            # buffer is allocated after a capture (verify_before_replay) or inside one.
+            for layer in lane.mtp.verify.layers:
+                if layer.moe is not None:
+                    layer.moe.prepare_host_routed()
             self._copy_into(lane, position=0)
         ttnn.synchronize_device(self.mesh)
         self.timing["warm_s"] = (self.clock_ns() - started) / 1e9
@@ -385,12 +392,6 @@ class Qwen38ChainMTPLanes:
         model, state, target = self.model, lane.state, lane.mtp
         verify, draft_state = target.verify, target.draft
         replayer = chain.segment_replayer
-        # The host-routed MoE layers' persistent buffers (allocated on first use, i.e. by the chain's eager MTP warm
-        # for its own verify state): the same layers of the lane's verify state, before the capture forbids the
-        # allocation.
-        for chain_layer, lane_layer in zip(chain.mtp.verify.layers, verify.layers):
-            if chain_layer.moe is not None and chain_layer.moe.host_routed_input is not None:
-                lane_layer.moe.prepare_host_routed()
         for tensor in (verify.token_row, verify.draft_lanes, verify.ple_rows.embedding_rows, verify.accepted):
             acknowledge_corruptible(tensor)
         acknowledge_corruptible(draft_state.pass_row)

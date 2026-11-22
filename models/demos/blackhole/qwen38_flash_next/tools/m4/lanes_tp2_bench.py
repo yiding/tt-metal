@@ -122,7 +122,9 @@ def main() -> None:
         return sum(2 * blocks(len(p) + tail_rows) - (len(p) - 1) // page_size for p in pair)
 
     if paged:
-        need = max([pair_pages(pair) for pair in pairs] + [2 * sum(blocks(len(p) + tail_rows) for p in stagger)])
+        # at least one context: the chain's open writes its own ids for the whole context (write_chain_ids)
+        need = max([pair_pages(pair) for pair in pairs] + [2 * sum(blocks(len(p) + tail_rows) for p in stagger)]
+                   + [blocks(args.context)])  # fmt: skip
         pages = args.pool_pages or need + 1
         if pages < need + 1:
             raise SystemExit(f"--pool-pages {pages}: the pairs need {need} blocks plus the null block")

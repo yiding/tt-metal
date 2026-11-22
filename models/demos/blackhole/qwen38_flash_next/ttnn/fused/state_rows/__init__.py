@@ -53,6 +53,17 @@ def _core_coords(count: int) -> list:
     return [ttnn.CoreCoord(j % GRID_X, j // GRID_X) for j in range(count)]
 
 
+def _launch(io, descriptor) -> None:
+    """One launch over ``io`` (the first source, the last destination: generic_op's declared tensors).  generic_op
+    stamps its output with the first input's topology; the jobs mix families (a pair-grouped staging source, a
+    hidden-sharded PLE destination), so every tensor keeps the topology it had."""
+
+    topologies = [(tensor, tensor.tensor_topology()) for tensor in io]
+    fp.run_program(io, descriptor, meta=None)
+    for tensor, topology in topologies:
+        tensor.update_tensor_topology(topology)
+
+
 def _dram_interleaved(tensor) -> bool:
     config = tensor.memory_config()
     return config.buffer_type == ttnn.BufferType.DRAM and config.memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED
@@ -152,8 +163,7 @@ def copy_pages(jobs: Sequence[PageJob], *, cores: int = GRID_X * GRID_Y) -> None
             [(coord, [j, cores, page_bytes, len(batch), *flat]) for j, coord in enumerate(_core_coords(cores))],
         )
         cbs = [fp.cb_descriptor(0, ttnn.uint32, MAX_TILE_BYTES + SLACK, 1, core_set)]
-        written = batch[-1].dst
-        fp.run_program([batch[0].src, written], fp.program_descriptor([kernel], cbs=cbs), meta=None)
+        _launch([batch[0].src, batch[-1].dst], fp.program_descriptor([kernel], cbs=cbs))
 
 
 def copy_rows(jobs: Sequence[RowJob], *, cores: int = GRID_X * GRID_Y) -> None:
@@ -191,4 +201,4 @@ def copy_rows(jobs: Sequence[RowJob], *, cores: int = GRID_X * GRID_Y) -> None:
             ],
         )
         cbs = [fp.cb_descriptor(0, ttnn.uint32, 2 * MAX_TILE_BYTES + 2 * SLACK, 1, core_set)]
-        fp.run_program([batch[0].src, batch[-1].dst], fp.program_descriptor([kernel], cbs=cbs), meta=None)
+        _launch([batch[0].src, batch[-1].dst], fp.program_descriptor([kernel], cbs=cbs))

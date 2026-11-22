@@ -127,3 +127,30 @@ def test_copy_rows_more_jobs_than_one_launch(mesh_device):
         assert_tensors_equal(download_replica(dst), dst_host, "70 row jobs")
     finally:
         _free(owned)
+
+
+@pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
+@pytest.mark.parametrize("device_params", [MESH_PARAMS], indirect=True)
+def test_copy_pages_keeps_every_tensors_topology(mesh_device):
+    """A launch whose first source and last destination have different placements (the admission's staging and
+    PLE jobs): generic_op would stamp the destination with the source's topology."""
+
+    owned = []
+    try:
+        width = 64 * TP_SIZE
+        # the staging family's placement (sharded on dim 1) first: generic_op stamps its output from a sharded input
+        rep_src = upload(mesh_device, _rand((1, TP_SIZE, 32, 64), 50), BF16, shard_dim=1)
+        rep_dst = upload(mesh_device, _rand((1, 2 * TP_SIZE, 32, 64), 51), BF16, shard_dim=1)
+        shard_src = upload(mesh_device, _rand((1, 1, 32, width), 52), BF16, shard_dim=3)
+        shard_dst = upload(mesh_device, _rand((1, 2, 32, width), 53), BF16, shard_dim=3)
+        owned += [rep_src, rep_dst, shard_src, shard_dst]
+        before = [repr(t.tensor_topology()) for t in owned]
+        sr.copy_pages(
+            [
+                sr.PageJob(rep_src, rep_dst, 0, *sr.batch_pages(rep_dst, 1, dim=1)),
+                sr.PageJob(shard_src, shard_dst, 0, *sr.batch_pages(shard_dst, 1, dim=1)),
+            ]
+        )
+        assert [repr(t.tensor_topology()) for t in owned] == before
+    finally:
+        _free(owned)

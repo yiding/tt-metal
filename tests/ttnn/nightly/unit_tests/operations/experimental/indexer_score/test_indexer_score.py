@@ -744,6 +744,278 @@ def test_indexer_score_kv_len_tensor_rejects(device, expect_error):
         ttnn.experimental.indexer_score_dsa(q_dev, k_dev, w_dev, chunk_start_idx=c["chunk_start"], kv_len_tensor=two)
 
 
+# ---- page-table k (page_table + paged_block_rows): the op on a block pool equals the op on the contiguous k -------
+# k is a pool [NB, 1, block_rows, D] and an INT32 table [R, W] presents the logical k [R, 1, S, D] (paged_user_rows
+# = S; the wide form [1, 1, R * S, D]). The per-column math does not depend on where a key tile was read from, so
+# every comparison below is bitwise. S = 8224 is the model's decode cache (8192 compressed rows + the query's own
+# window tile): it is not a multiple of any block size, so the last block of each user is partial.
+PAGED_DIM = 128
+PAGED_USER_ROWS = 8224
+PAGED_BLOCK_ROWS = [32, 128, 256, 512, 1024, 2048, 4096]
+# (heads, sq, program config (q_chunk, k_chunk, head_group) or None for the default, users, cache_batch_idx, wide).
+# chunk_start is always the end of the (lane's) cache minus sq: the decode window / the last prefill chunk.
+PAGED_FORMS = {
+    "decode": (4, 32, None, 1, None, False),
+    # Head streaming (8 of 16 heads per group) and KC = 4 chunked k: a band spans several table entries at
+    # block_rows 32 / 64 and the reader's table window is the widest.
+    "prefill": (16, 128, (32, 128, 8), 1, None, False),
+    "lane": (4, 32, None, 3, 1, False),  # per-lane scalar cache_batch_idx into a 3-user table
+    "wide": (4, 32, None, 2, None, True),  # users back to back: bands straddle the user boundary
+}
+
+
+def _paged_layout(users, block_rows, seed, user_rows=PAGED_USER_ROWS, pad_entries=3, real_blocks=None):
+    """A random logical k [users, 1, user_rows, D] scattered into a shuffled block pool.
+
+    Returns (logical, table [users, W + pad_entries] int32, pool [NB, 1, block_rows, D]). Entries past a user's
+    blocks are 0 (vLLM's null block) and the pool holds large garbage everywhere the table does not point, so a
+    wrong block, a wrong offset or a read of block 0 changes the scores. real_blocks[u] < W keeps only the first
+    real_blocks[u] entries of user u; the op reads the rest as zeros, so the logical k is zeroed there too.
+    """
+    g = torch.Generator().manual_seed(seed)
+    width = -(-user_rows // block_rows)
+    num_blocks = users * width + 5
+    logical = torch.randn(users, 1, user_rows, PAGED_DIM, generator=g, dtype=torch.bfloat16)
+    pool = (torch.randn(num_blocks, 1, block_rows, PAGED_DIM, generator=g) * 1000.0 + 500.0).to(torch.bfloat16)
+    ids = 1 + torch.randperm(num_blocks - 1, generator=g)[: users * width]
+    table = torch.zeros(users, width + pad_entries, dtype=torch.int32)
+    for u in range(users):
+        real = width if real_blocks is None else real_blocks[u]
+        for j in range(real):
+            block = int(ids[u * width + j])
+            table[u, j] = block
+            rows = logical[u, 0, j * block_rows : (j + 1) * block_rows]
+            pool[block, 0, : rows.shape[0]] = rows
+        logical[u, :, real * block_rows :] = 0
+    return logical, table, pool
+
+
+def _int32_table(device, table):
+    return ttnn.from_torch(
+        table.reshape(1, 1, *table.shape),
+        dtype=ttnn.int32,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+
+
+def _write_uint32(dev_tensor, value):
+    host = ttnn.from_torch(torch.tensor([value], dtype=torch.int64).to(torch.uint32), dtype=ttnn.uint32)
+    ttnn.copy_host_to_device_tensor(host, dev_tensor)
+
+
+class _PagedCase:
+    """One form of PAGED_FORMS on one block size: q / w, the contiguous logical k and the pool + table on device."""
+
+    def __init__(self, device, form, block_rows, seed, **layout_kwargs):
+        heads, self.sq, cfg, users, self.cache_batch_idx, self.wide = PAGED_FORMS[form]
+        self.block_rows = block_rows
+        logical, table, pool = _paged_layout(users, block_rows, seed, **layout_kwargs)
+        g = torch.Generator().manual_seed(seed + 1)
+        q = torch.randn(1, heads, self.sq, PAGED_DIM, generator=g, dtype=torch.bfloat16)
+        w = torch.randn(1, 1, self.sq, heads, generator=g, dtype=torch.bfloat16)
+        self.q, self.w, self.logical = q, w, logical
+        self.extent = users * PAGED_USER_ROWS if self.wide else PAGED_USER_ROWS
+        self.chunk_start = self.extent - self.sq
+        dense = logical.reshape(1, 1, self.extent, PAGED_DIM) if self.wide else logical
+        self.q_dev, self.w_dev = to_device(q, device), to_device(w, device)
+        self.dense_dev, self.pool_dev = to_device(dense, device), to_device(pool, device)
+        self.table_dev = _int32_table(device, table)
+        self.kwargs = {"chunk_start_idx": self.chunk_start}
+        if cfg is not None:
+            q_chunk, k_chunk, head_group = cfg
+            self.kwargs["program_config"] = ttnn.IndexerScoreProgramConfig(
+                q_chunk_size=q_chunk, k_chunk_size=k_chunk, head_group_size=head_group
+            )
+        if self.cache_batch_idx is not None:
+            self.kwargs["cache_batch_idx"] = self.cache_batch_idx
+
+    def paged_kwargs(self, table_dev=None):
+        return dict(
+            page_table=self.table_dev if table_dev is None else table_dev,
+            paged_block_rows=self.block_rows,
+            paged_user_rows=PAGED_USER_ROWS,
+            paged_wide=self.wide,
+        )
+
+    def dense_dev_call(self, **kwargs):
+        return ttnn.experimental.indexer_score_dsa(self.q_dev, self.dense_dev, self.w_dev, **self.kwargs, **kwargs)
+
+    def paged_dev_call(self, table_dev=None, **kwargs):
+        return ttnn.experimental.indexer_score_dsa(
+            self.q_dev, self.pool_dev, self.w_dev, **self.kwargs, **self.paged_kwargs(table_dev), **kwargs
+        )
+
+    def dense(self, **kwargs):
+        return ttnn.to_torch(self.dense_dev_call(**kwargs))
+
+    def paged(self, table_dev=None, **kwargs):
+        return ttnn.to_torch(self.paged_dev_call(table_dev, **kwargs))
+
+    def reference(self):
+        lane = self.cache_batch_idx or 0
+        k = self.logical.reshape(1, 1, self.extent, PAGED_DIM) if self.wide else self.logical[lane : lane + 1]
+        return indexer_score_dsa_ref(self.q, k, self.w, self.chunk_start)
+
+
+@pytest.mark.parametrize("form", list(PAGED_FORMS))
+@pytest.mark.parametrize("block_rows", PAGED_BLOCK_ROWS)
+def test_indexer_score_paged_matches_contiguous(device, block_rows, form):
+    """Paged == contiguous, bitwise on every column, for every block size and call form; the result also matches
+    the reference (so the contiguous side is not trivially wrong)."""
+    case = _PagedCase(device, form, block_rows, seed=block_rows + len(form))
+    dense, paged = case.dense(), case.paged()
+    assert paged.shape == dense.shape == (1, 1, case.sq, case.extent)
+    assert torch.equal(paged, dense)
+    assert_indexer_match(paged, case.reference(), case.sq, case.extent)
+
+
+@pytest.mark.parametrize("form", ["decode", "wide"])
+@pytest.mark.parametrize("block_rows", [32, 2048])
+def test_indexer_score_paged_null_entries_read_as_zeros(device, block_rows, form):
+    """Table entries of 0 (vLLM's null block) are not read: their key tiles are zero, whatever block 0 holds
+    (here large garbage). Users keep different numbers of real blocks (the wide form includes a user with none)."""
+    width = -(-PAGED_USER_ROWS // block_rows)
+    real = [2] if form == "decode" else [0, width - 1]
+    case = _PagedCase(device, form, block_rows, seed=41 + block_rows, real_blocks=real)
+    assert torch.equal(case.paged(), case.dense())
+
+
+PAGED_KV_LENS = [1, 100, 2048, 4100, PAGED_USER_ROWS]
+
+
+@pytest.mark.parametrize("form", ["decode", "prefill", "lane", "wide"])
+@pytest.mark.parametrize("block_rows", [128, 2048, 4096])
+def test_indexer_score_paged_kv_len_tensor(device, block_rows, form):
+    """page_table composes with kv_len_tensor: the run-time bound is over the LOGICAL k. At every length the written
+    columns (< ceil32(value)) are bitwise those of contiguous k + the same kv_len_tensor and of the full paged call,
+    and changing the value does not recompile."""
+    case = _PagedCase(device, form, block_rows, seed=53 + block_rows + len(form))
+    full = case.paged()
+    kv_dev = _uint32_scalar(device, PAGED_KV_LENS[0])
+    entries = None
+    # The wide form's lengths reach into the second user.
+    lens = [n + (PAGED_USER_ROWS if case.wide and n > 100 else 0) for n in PAGED_KV_LENS]
+    for kv_len in lens:
+        _write_uint32(kv_dev, kv_len)
+        paged = case.paged(kv_len_tensor=kv_dev)
+        dense = case.dense(kv_len_tensor=kv_dev)
+        if entries is None:
+            entries = device.num_program_cache_entries()
+        n = _tile_ceil(kv_len)
+        assert torch.equal(paged[..., :n], dense[..., :n]), f"kv_len {kv_len}: paged != contiguous"
+        assert torch.equal(paged[..., :n], full[..., :n]), f"kv_len {kv_len}: differs from the full paged call"
+    assert device.num_program_cache_entries() == entries, "changing kv_len_tensor's value recompiled"
+
+
+def test_indexer_score_paged_table_address_on_cache_hit(device):
+    """The table address is a runtime arg re-applied on a program-cache hit: a second table tensor (a different
+    allocation, same shape) that maps a second logical k in the same pool is read, not the first one, and does not
+    add a program."""
+    block_rows = 512
+    case = _PagedCase(device, "decode", block_rows, seed=61)
+    # A second logical k in other blocks of a pool twice the size: k1 keeps its ids, k2 lives at id + NB.
+    logical2, table2, pool2 = _paged_layout(1, block_rows, seed=62)
+    pool = torch.cat([ttnn.to_torch(case.pool_dev), pool2])
+    table2 = torch.where(table2 > 0, table2 + case.pool_dev.shape[0], table2)
+    case.pool_dev = to_device(pool, device)
+    first = case.paged()
+    entries = device.num_program_cache_entries()
+    second = case.paged(table_dev=_int32_table(device, table2))
+    assert device.num_program_cache_entries() == entries, "a new table tensor recompiled"
+    assert torch.equal(first, case.dense())
+    expected = ttnn.to_torch(
+        ttnn.experimental.indexer_score_dsa(
+            case.q_dev, to_device(logical2, device), case.w_dev, chunk_start_idx=case.chunk_start
+        )
+    )
+    assert torch.equal(second, expected)
+
+
+@pytest.mark.parametrize("device_params", [{"trace_region_size": 4 << 20}], indirect=True)
+@pytest.mark.parametrize("block_rows", [128, 2048])
+def test_indexer_score_paged_trace(device, block_rows):
+    """One captured trace (page_table + kv_len_tensor) replayed with the table REWRITTEN in place between replays:
+    the table is read on device at every replay, so each replay scores the k the current table maps, up to the
+    current length. Two logical caches share one pool (table A -> k1, table B -> k2)."""
+    case = _PagedCase(device, "decode", block_rows, seed=71 + block_rows)
+    logical2, table_b, pool2 = _paged_layout(1, block_rows, seed=72 + block_rows)
+    nb1 = case.pool_dev.shape[0]
+    pool = torch.cat([ttnn.to_torch(case.pool_dev), pool2])
+    table_b = torch.where(table_b > 0, table_b + nb1, table_b)
+    table_a = ttnn.to_torch(case.table_dev).reshape(table_b.shape)
+    case.pool_dev = to_device(pool, device)
+    full = {
+        "a": case.dense(),
+        "b": ttnn.to_torch(
+            ttnn.experimental.indexer_score_dsa(
+                case.q_dev, to_device(logical2, device), case.w_dev, chunk_start_idx=case.chunk_start
+            )
+        ),
+    }
+    host_tables = {
+        name: ttnn.from_torch(t.reshape(1, 1, *t.shape), dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT)
+        for name, t in (("a", table_a), ("b", table_b))
+    }
+    kv_dev = _uint32_scalar(device, PAGED_USER_ROWS)
+
+    def score():
+        return case.paged_dev_call(kv_len_tensor=kv_dev)
+
+    ttnn.deallocate(score())  # compile outside the capture
+    trace_id = ttnn.begin_trace_capture(device, cq_id=0)
+    out_dev = score()
+    ttnn.end_trace_capture(device, trace_id, cq_id=0)
+    try:
+        for name, kv_len in [("b", PAGED_USER_ROWS), ("a", 64), ("b", 1000), ("a", PAGED_USER_ROWS), ("b", 4100)]:
+            ttnn.copy_host_to_device_tensor(host_tables[name], case.table_dev)
+            _write_uint32(kv_dev, kv_len)
+            ttnn.execute_trace(device, trace_id, cq_id=0, blocking=True)
+            n = _tile_ceil(kv_len)
+            out = ttnn.to_torch(out_dev)
+            assert torch.equal(out[..., :n], full[name][..., :n]), f"replay (table {name}, kv_len {kv_len}) differs"
+    finally:
+        ttnn.release_trace(device, trace_id)
+
+
+def test_indexer_score_paged_rejects(device, expect_error):
+    """page_table needs paged_block_rows (and vice versa), a power-of-two block of >= 32 rows matching the pool, an
+    INT32 table, paged_user_rows <= W * block_rows, and no cache_batch_idx in the wide form."""
+    case = _PagedCase(device, "decode", 128, seed=81)
+    q, w, pool, table = case.q_dev, case.w_dev, case.pool_dev, case.table_dev
+    cs = case.chunk_start
+
+    def call(k=pool, **kwargs):
+        return ttnn.experimental.indexer_score_dsa(q, k, w, chunk_start_idx=cs, **kwargs)
+
+    with expect_error(RuntimeError, "must be given together"):
+        call(page_table=table)
+    with expect_error(RuntimeError, "must be given together"):
+        call(k=case.dense_dev, paged_block_rows=128)
+    with expect_error(RuntimeError, "need page_table"):
+        call(k=case.dense_dev, paged_user_rows=PAGED_USER_ROWS)
+    with expect_error(RuntimeError, "power of two"):
+        call(page_table=table, paged_block_rows=96, paged_user_rows=PAGED_USER_ROWS)
+    with expect_error(RuntimeError, "paged k must be the pool"):
+        call(page_table=table, paged_block_rows=256, paged_user_rows=PAGED_USER_ROWS)
+    with expect_error(RuntimeError, "paged_user_rows"):
+        call(page_table=table, paged_block_rows=128, paged_user_rows=table.shape[-1] * 128 + 32)
+    bad_table = ttnn.from_torch(
+        ttnn.to_torch(table).to(torch.int64).to(torch.uint32),
+        dtype=ttnn.uint32,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    with expect_error(RuntimeError, "INT32"):
+        call(page_table=bad_table, paged_block_rows=128, paged_user_rows=PAGED_USER_ROWS)
+    with expect_error(RuntimeError, "paged_wide"):
+        call(
+            page_table=table, paged_block_rows=128, paged_user_rows=PAGED_USER_ROWS, paged_wide=True, cache_batch_idx=0
+        )
+
+
 @pytest.mark.parametrize("case_id, heads", GLX_CASES, ids=GLX_IDS)
 def test_indexer_score_determinism(device, case_id, heads):
     """Determinism on the deployments (sp_rank 7, bf16 q + bfp8 k). The op feeds a downstream top-k, so any

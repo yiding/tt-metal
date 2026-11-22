@@ -112,7 +112,11 @@ ttnn::Tensor indexer_score_dsa(
     bool block_cyclic_cache_tp_sharded = false,
     // Trace-safe valid KV length: 1-element UINT32 row-major DRAM tensor (K rows), read on-device each
     // dispatch; the k-bands below it are dealt over the whole grid. Mutually exclusive with kv_len.
-    const std::optional<ttnn::Tensor>& kv_len_tensor = std::nullopt);
+    const std::optional<ttnn::Tensor>& kv_len_tensor = std::nullopt,
+    const std::optional<ttnn::Tensor>& page_table = std::nullopt,
+    std::optional<uint32_t> paged_block_rows = std::nullopt,
+    std::optional<uint32_t> paged_user_rows = std::nullopt,
+    bool paged_wide = false);
 
 // MiniMax-M3 MSA (ttnn.experimental.indexer_score_msa):
 //   score[b, g, s, t] = sum_{h in group g} (q[b,h,s,:] . k[b,t,:]) * scale

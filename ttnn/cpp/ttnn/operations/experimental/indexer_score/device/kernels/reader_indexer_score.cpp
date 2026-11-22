@@ -135,6 +135,65 @@ constexpr uint32_t vend_ct_base = slot_meta_args.next_compile_time_args_offset()
 constexpr uint32_t vend_rt_base = get_compile_time_arg_val(vend_ct_base);
 constexpr auto vend_args = TensorAccessorArgs<vend_ct_base + 1>();
 
+#ifdef INDEXER_PAGED
+// Page-table mode (host: indexer_score_dsa page_table). k is a block pool; the logical k tile G = batch_tile_offset +
+// seq_tile (a global tile in the wide form, where batch_tile_offset is 0) splits as user b = G / user_tiles, tile
+// t = G % user_tiles and lives at physical tile pt[b][t >> log2(tpb)] * tpb + (t & (tpb - 1)). CT tail after the vend
+// accessor: log2(tpb), page-table row entries (W, the table stride per user), logical tiles per user (S/32), scratch
+// CB, its capacity in entries, page-table accessor. Only the k-reading core loads the table.
+constexpr uint32_t paged_ct_base = vend_args.next_compile_time_args_offset();
+constexpr uint32_t paged_tpb_log2 = get_compile_time_arg_val(paged_ct_base);
+constexpr uint32_t pt_row_entries = get_compile_time_arg_val(paged_ct_base + 1);
+constexpr uint32_t user_tiles = get_compile_time_arg_val(paged_ct_base + 2);
+constexpr uint32_t cb_pt = get_compile_time_arg_val(paged_ct_base + 3);
+constexpr uint32_t pt_window_entries = get_compile_time_arg_val(paged_ct_base + 4);
+constexpr auto pt_args = TensorAccessorArgs<paged_ct_base + 5>();
+constexpr uint32_t null_tile = 0xFFFFFFFFu;  // physical_tile result for a null-block table entry
+constexpr uint32_t pt_align_entries = 16;    // 64 B DRAM read alignment / sizeof(int32)
+static_assert(!block_cyclic && !fused_ring_enabled, "page-table mode is classic and contiguous only");
+static_assert(pt_window_entries % pt_align_entries == 0, "the table window is whole 64 B groups");
+
+/** A cached window of one page-table row in an L1 scratch. A miss reads pt_window_entries entries (clipped to the
+ *  row) from the 64 B group holding the missed entry; the host sizes the window so one read covers every entry a
+ *  band's k tiles touch, so a band costs at most one table read and consecutive bands in the same blocks none.
+ *  A band that straddles a user boundary (wide form) simply misses once per user. The table is read again by every
+ *  dispatch (the window starts empty), so a table rewritten in place between trace replays is picked up. */
+struct PagedK {
+    decltype(TensorAccessor(pt_args, 0u, 0u)) pt;
+    uint32_t window_l1;           // 64 B aligned scratch
+    uint32_t batch_tile_offset;   // LOGICAL tile offset of the selected batch: k_batch_page_offset in paged mode
+    uint32_t user = 0xFFFFFFFFu;  // table row held in the window (none yet)
+    uint32_t first = 0, end = 0;  // entries [first, end) of that row are in the window
+
+    /** Physical k tile of logical seq tile `seq_tile`, or null_tile when its table entry is 0 (vLLM's null block:
+     *  no data, the contiguous form held zeros there). */
+    uint32_t physical_tile(Noc noc, uint32_t seq_tile) {
+        constexpr uint32_t tpb_mask = (1u << paged_tpb_log2) - 1;
+        const uint32_t g = batch_tile_offset + seq_tile;
+        const uint32_t b = g / user_tiles;
+        const uint32_t t = g - b * user_tiles;
+        const uint32_t col = t >> paged_tpb_log2;
+        if (b != user || col < first || col >= end) {
+            first = col & ~(pt_align_entries - 1);
+            end = pt_row_entries - first < pt_window_entries ? pt_row_entries : first + pt_window_entries;
+            user = b;
+            noc.async_read(
+                pt,
+                CoreLocalMem<uint32_t>(window_l1),
+                (end - first) * sizeof(uint32_t),
+                {.page_id = b, .offset_bytes = first * static_cast<uint32_t>(sizeof(uint32_t))},
+                {});
+            noc.async_read_barrier();
+            invalidate_l1_cache();
+        }
+        const uint32_t block = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(window_l1)[col - first];
+        return block == 0 ? null_tile : (block << paged_tpb_log2) + (t & tpb_mask);
+    }
+};
+#else
+struct PagedK {};
+#endif
+
 // Thin alias over the shared block-cyclic invP map (tt::block_cyclic, block_cyclic_remap.hpp): identity for
 // contiguous K, invP for the per-SP-shard block-cyclic layout. One name shared between the non-fused reader and
 // the fused dual-source reads (both read byte-identically).
@@ -417,6 +476,16 @@ inline void read_ktile_dims(Noc noc, const Acc& acc, uint32_t& ptr, uint32_t bas
     }
 }
 
+#ifdef INDEXER_PAGED
+/** Zero one k tile's head_dim_tiles pages at `ptr` (a null-block tile: no DRAM read), advancing ptr. The zeros come
+ *  from the NoC zero-write path (local L1 MEM_ZEROS source), done before returning. */
+inline void zero_ktile_dims(Noc noc, uint32_t& ptr) {
+    noc.async_write_zeros(CoreLocalMem<uint32_t>(ptr), head_dim_tiles * k_tile_bytes);
+    noc.write_zeros_l1_barrier();
+    ptr += head_dim_tiles * k_tile_bytes;
+}
+#endif
+
 /** k chunk [k_tiles_in_unit][head_dim_tiles], role-aware (k col mcast). ONE chunk / ONE mcast handshake. */
 template <typename KAcc>
 inline void read_k_chunk(
@@ -425,7 +494,8 @@ inline void read_k_chunk(
     uint32_t k_tile_start,
     uint32_t k_tiles_in_unit,
     const McastDir& k_dir,
-    uint32_t k_batch_page_offset) {
+    [[maybe_unused]] uint32_t k_batch_page_offset,  // paged: folded into paged.batch_tile_offset
+    [[maybe_unused]] PagedK& paged) {
     // Reserves/pushes the full k_chunk_tiles (keeps the 2-chunk ring half-aligned) but reads only the
     // k_tiles_in_unit valid cols (pad slots stale, compute masks them). k_batch_page_offset = indexed-cache
     // slot shift; 0 when not indexed.
@@ -435,7 +505,16 @@ inline void read_k_chunk(
             for (uint32_t k_col = 0; k_col < k_tiles_in_unit; ++k_col) {
                 // bc_ktile: identity for contiguous K; invP(logical seq tile) for the per-SP-shard block-cyclic layout.
                 const uint32_t seq_tile = bc_ktile(k_tile_start + k_col);
+#ifdef INDEXER_PAGED
+                const uint32_t phys = paged.physical_tile(noc, seq_tile);
+                if (phys == null_tile) {
+                    zero_ktile_dims(noc, ptr);
+                } else {
+                    read_ktile_dims(noc, k_acc, ptr, phys * head_dim_tiles);
+                }
+#else
                 read_ktile_dims(noc, k_acc, ptr, k_batch_page_offset + seq_tile * head_dim_tiles);
+#endif
             }
         });
 }
@@ -591,7 +670,12 @@ struct FusedRingGate {
  *  No mcast. mm_col_batch is shared with the compute kernel's DEST column batch (indexer_score_common.hpp). */
 template <typename KAcc>
 inline void read_k_chunk_streaming(
-    Noc noc, const KAcc& k_acc, uint32_t k_tile_start, uint32_t k_tiles_in_unit, uint32_t k_batch_page_offset) {
+    Noc noc,
+    const KAcc& k_acc,
+    uint32_t k_tile_start,
+    uint32_t k_tiles_in_unit,
+    [[maybe_unused]] uint32_t k_batch_page_offset,  // paged: folded into paged.batch_tile_offset
+    [[maybe_unused]] PagedK& paged) {
     // k_batch_page_offset = indexed-cache slot shift (0 when not indexed), applied on top of the (possibly
     // block-cyclic remapped) intra-slot page -- identical to read_k_chunk; the fused-streaming path must not
     // drop it, or an indexed slot would silently read slot 0.
@@ -609,13 +693,18 @@ inline void read_k_chunk_streaming(
                     bc_sp,
                     bc_shard_stride_gap,
                     bc_slab_stride_gap>(k_tile_start + c);
+#ifdef INDEXER_PAGED
+                const uint32_t phys = paged.physical_tile(noc, seq_tile);
+                if (phys == null_tile) {
+                    zero_ktile_dims(noc, ptr);
+                    continue;
+                }
+                const uint32_t page_base = phys * head_dim_tiles;
+#else
+                const uint32_t page_base = k_batch_page_offset + seq_tile * head_dim_tiles;
+#endif
                 for (uint32_t d = 0; d < head_dim_tiles; ++d) {
-                    noc.async_read(
-                        k_acc,
-                        CoreLocalMem<uint32_t>(ptr),
-                        k_tile_bytes,
-                        {.page_id = k_batch_page_offset + seq_tile * head_dim_tiles + d},
-                        {});
+                    noc.async_read(k_acc, CoreLocalMem<uint32_t>(ptr), k_tile_bytes, {.page_id = page_base + d}, {});
                     ptr += k_tile_bytes;
                 }
             }
@@ -733,6 +822,19 @@ void kernel_main() {
         num_bands = runtime_schedule.band_count;
         max_bands = iscore::widest_cell_bands(units, schedule_blocks, schedule_cols);
     }
+#ifdef INDEXER_PAGED
+    CircularBuffer cb_pt_scratch(cb_pt);
+    cb_pt_scratch.reserve_back(1);  // never pushed: the scratch belongs to this reader for the whole run
+    PagedK paged_k{
+        .pt = TensorAccessor(
+            pt_args,
+            get_common_arg_val<uint32_t>(indexer_common::reader::PageTable),
+            pt_row_entries * sizeof(uint32_t)),
+        .window_l1 = (cb_pt_scratch.get_write_ptr() + 63) & ~63u,
+        .batch_tile_offset = k_batch_page_offset};
+#else
+    PagedK paged_k;
+#endif
     // The fused path is DSA-only. Keep the invariant compile-time checked without preprocessor-specialized
     // binaries; the regular path may still use head streaming or the single-head fuse.
     static_assert(!fused_ring_enabled || !stream_heads, "fused ring requires all heads resident");
@@ -831,10 +933,16 @@ void kernel_main() {
                         if (span.k_tiles() != 0) {
                             if constexpr (fuse_single && fused_stream_k) {
                                 read_k_chunk_streaming(
-                                    noc, k_acc, span.k_tile_start(), span.k_tiles(), k_batch_page_offset);
+                                    noc, k_acc, span.k_tile_start(), span.k_tiles(), k_batch_page_offset, paged_k);
                             } else {
                                 read_k_chunk(
-                                    noc, k_acc, span.k_tile_start(), span.k_tiles(), k_dir, k_batch_page_offset);
+                                    noc,
+                                    k_acc,
+                                    span.k_tile_start(),
+                                    span.k_tiles(),
+                                    k_dir,
+                                    k_batch_page_offset,
+                                    paged_k);
                             }
                         }
                     }
@@ -977,4 +1085,7 @@ void kernel_main() {
     } else {
         run(nullptr);
     }
+    // The multicast senders end on async_writes_flushed (issued, acks still in flight). Wait for every ack before
+    // the next program's kernel on this RISC samples the NoC counters, or its write barrier can wait forever.
+    noc.async_full_barrier();
 }

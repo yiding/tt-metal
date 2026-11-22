@@ -1,0 +1,303 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+"""M4 W14a: the plain batched decode lanes (MTP off) on the hybrid TP2 / TP1 traced chain.
+
+``Qwen38ChainLanes`` is the chain open's ``lanes`` extension (``Qwen38TracedChain.open(lanes=...)``):
+
+* ``allocate`` (before the expert placement, so the residency counts it): the B-lane text-model state on flat
+  per-lane caches (full context per lane), the lane pager on its layout, an import pager on the chain's generic
+  (1-lane) layout borrowing the lane pager's pack buffers, the host pool and the B candidate rows of the epilogue;
+* ``warm`` (misses allowed): four eager lane steps (one per GDN ring residue) with the epilogue, the pagers' moves;
+* ``capture``: per residue one segmented trace of the lane body + epilogue (``model.capture_decode_lanes_segmented``),
+  cut at each host-routed MoE layer (one readback of all B rows per cut);
+* the runtime: :meth:`import_from_chain` (the chain's generic state after a prefill, evicted into a host slot and
+  re-admitted into a lane), :meth:`begin` (the batch's position row, token row and PLE rows) and :meth:`step` (one
+  replay; the host reads the B token / candidate rows, decides each lane's token -- greedy: the device's per-row
+  argmax; sampled: ``device_sampler_reference`` on the lane's candidate row with the lane's own uniform stream, the
+  single-stream device sampler's arithmetic -- and writes the next token and PLE rows).
+
+The residue rule: every lane shares ``P mod 4`` (one trace per GDN ring residue), so an import aligns its position
+first (the caller decodes the 0-3 extra single-stream tokens before the import).
+"""
+
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass, field
+from typing import Any, Callable, Sequence
+
+import torch
+from ttnn.tools.trace_allocation_tracker import acknowledge_corruptible
+
+import ttnn
+from models.demos.blackhole.qwen38_flash_next.tools import resident_decode
+from models.demos.blackhole.qwen38_flash_next.ttnn import gdn as gdn_module
+from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import (
+    GDN_RESIDUE_CLASSES,
+    replicate_tensor_2d_mesh_mapper,
+)
+from models.demos.blackhole.qwen38_flash_next.ttnn.device_sampler import candidate_row_lanes, device_sampler_reference
+from models.demos.blackhole.qwen38_flash_next.ttnn.embedding import (
+    SAMPLING_CANDIDATE_ROW_SHAPE,
+    Qwen38TTNNSamplingCandidateConstants,
+)
+from models.demos.blackhole.qwen38_flash_next.ttnn.lanes import Qwen38LaneHostPool, Qwen38TTNNLanePager
+
+# The lanes' decode traces per device (4 residues): the 1-row decode traces' measured reserve (hybrid.py, 192 MiB at
+# TP2, 224 at TP1) plus a quarter for the lane form's extra ops (per-lane bounds and top-k calls); measured after the
+# captures (``trace_dram_bytes_per_bank``).
+LANE_TRACE_RESERVE_MIB = {1: 280, 2: 240, 4: 0}
+WARM_TOKEN_IDS = resident_decode.SEQUENTIAL_TRACE_WARM_EMBEDDING_TOKEN_IDS
+
+
+class Qwen38ChainLanesError(RuntimeError):
+    pass
+
+
+@dataclass
+class Qwen38LaneRecord:
+    """A lane's host record: its position at the next step, the token it consumes next, its PLE n-gram context, the
+    tokens it produced, and (sampled) its request (the uniform stream and policy) and the prompt length."""
+
+    position: int
+    pending: int
+    ple_context: Any
+    produced: list[int] = field(default_factory=list)
+    request: Any = None
+    policy: Any = None
+    emitted: set = field(default_factory=set)
+
+
+class Qwen38ChainLanes:
+    def __init__(self, lanes: int, *, host_slots: int = 1, clock_ns: Callable[[], int] = time.perf_counter_ns):
+        if isinstance(lanes, bool) or type(lanes) is not int or not 1 <= lanes <= 4:
+            raise ValueError(f"the chain's plain lanes take 1..4 lanes (D7), got {lanes!r}")
+        self.lanes = lanes
+        self.host_slots = host_slots
+        self.clock_ns = clock_ns
+        self.chain = None
+        self.state = None
+        self.captures: list = []
+        self.records: list[Qwen38LaneRecord | None] = [None] * lanes
+        self.dram: dict[str, Any] = {}
+        self.timing: dict[str, float] = {}
+        self.trace_dram_bytes_per_bank = None
+
+    # ------------------------------------------------------------------ the chain open's hooks
+
+    def trace_reserve_bytes_per_device(self) -> int:
+        from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import TP_SIZE
+
+        return LANE_TRACE_RESERVE_MIB[TP_SIZE] << 20
+
+    def allocate(self, chain) -> None:
+        started = self.clock_ns()
+        self.chain = chain
+        self.mesh = mesh = chain.mesh
+        self.model = model = chain.built_target.model
+        contract = model.mesh_contract
+        self.lm_head = model.model_io.lm_head
+        self.state = model.allocate_lane_state(self.lanes)
+        self.lane_layout = model.lane_layout(self.state)
+        self.generic_layout = model.generic_lane_layout(chain.state)
+        self.lane_pager = Qwen38TTNNLanePager(mesh, contract, self.lane_layout)
+        self.import_pager = Qwen38TTNNLanePager(mesh, contract, self.generic_layout, buffers=self.lane_pager)
+        self.pool = Qwen38LaneHostPool(mesh, self.generic_layout, self.host_slots)
+        self.candidate_constants = Qwen38TTNNSamplingCandidateConstants.build(mesh, contract)
+        width = SAMPLING_CANDIDATE_ROW_SHAPE[3]
+        self.candidate_rows = ttnn.from_torch(
+            torch.zeros((1, 1, self.lanes, width), dtype=torch.float32),
+            dtype=ttnn.float32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=mesh,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=replicate_tensor_2d_mesh_mapper(mesh),
+        )
+        ttnn.synchronize_device(mesh)
+        self.timing["allocate_s"] = (self.clock_ns() - started) / 1e9
+        self.dram["lane_image_bytes_per_device"] = self.lane_layout.image_bytes_per_device()
+        self.dram["host_slot_bytes_per_device"] = self.pool.bytes_per_slot_per_device()
+
+    def _epilogue(self, output):
+        """The lane epilogue: the per-row greedy resolve into the state's token row, then the B candidate rows (the
+        single-stream sampler's row, row u = lane u)."""
+
+        candidates, token_row = self.model.resolve_lane_tokens(output, self.state)
+        row = self.lm_head.sampling_candidates(output.logits, self.candidate_constants, into=self.candidate_rows)
+        return candidates, token_row, row
+
+    def warm(self, chain) -> None:
+        """Eager lane steps at the four ring residues (misses allowed) and the pagers' moves; the lane state is left
+        at position 4, residue 0, every ring phase 0 (the captures start there; an import overwrites the lanes)."""
+
+        started = self.clock_ns()
+        model, state = self.model, self.state
+        state.position.reset([0] * self.lanes)
+        contexts = [None] * self.lanes
+        for step in range(GDN_RESIDUE_CLASSES):
+            tokens = [int(WARM_TOKEN_IDS[step % len(WARM_TOKEN_IDS)])] * self.lanes
+            model.write_lane_tokens(state, tokens)
+            contexts = list(model.write_lane_ple_rows(state, tokens, contexts))
+            output = model.forward_decode_lanes(state)
+            candidates, token_row, row = self._epilogue(output)
+            ttnn.synchronize_device(self.mesh)
+            for tensor in (output.logits.tensor, candidates.local_indices, candidates.local_values, token_row, row):
+                ttnn.deallocate(tensor)
+        phases = self._lane_phases()
+        if state.position.residue != 0 or phases != {0}:
+            raise Qwen38ChainLanesError(f"after the lane warm: residue {state.position.residue}, phases {phases}")
+        slot = self.pool.slots[0]
+        self.import_pager.evict(0, slot)
+        self.lane_pager.warm_moves(slot)
+        ttnn.synchronize_device(self.mesh)
+        self.timing["warm_s"] = (self.clock_ns() - started) / 1e9
+
+    def capture(self, chain, recorder, resident_owner) -> None:
+        def dram_allocated_per_bank() -> int:
+            return int(ttnn.get_memory_view(self.mesh, ttnn.BufferType.DRAM).total_bytes_allocated_per_bank)
+
+        started = self.clock_ns()
+        state = self.state
+        for tensor in (state.token_row, state.ple_rows.embedding_rows, state.position.row, self.candidate_rows):
+            acknowledge_corruptible(tensor)
+        if state.position.shift_row is not None:
+            acknowledge_corruptible(state.position.shift_row)
+        before = dram_allocated_per_bank()
+        with resident_owner.segmented(recorder):
+            for residue in range(GDN_RESIDUE_CLASSES):
+                capture = self.model.capture_decode_lanes_segmented(
+                    state,
+                    residue=residue,
+                    recorder=recorder,
+                    guard=lambda label: resident_decode.forbid_trace_body_host_io_and_sync(phase=f"chat {label}"),
+                    epilogue=self._epilogue,
+                )
+                self.captures.append(capture)
+                if capture.guard_attempts:
+                    raise Qwen38ChainLanesError(f"lane capture residue {residue} attempted host I/O: {capture}")
+                candidates, token_row, row = capture.epilogue
+                for tensor in (candidates.local_indices, candidates.local_values, token_row, row):
+                    acknowledge_corruptible(tensor)
+                for cut in capture.trace.cuts:
+                    if cut.readback is not None:
+                        acknowledge_corruptible(cut.readback)
+                ttnn.synchronize_device(self.mesh)
+        self.trace_dram_bytes_per_bank = dram_allocated_per_bank() - before
+        self.replayer = chain.segment_replayer
+        layout = self.captures[0].trace
+        self.layout = {"segments": layout.segments, "host_routed_cuts": layout.host_routed_cuts}
+        self.timing["capture_s"] = (self.clock_ns() - started) / 1e9
+
+    def trace_ids(self) -> list[int]:
+        return [trace_id for capture in self.captures if not capture.trace.released for trace_id in capture.trace.trace_ids]
+
+    def close(self) -> None:
+        mesh = self.mesh
+        ttnn.synchronize_device(mesh)
+        for capture in self.captures:
+            capture.trace.release(mesh)
+            candidates, token_row, row = capture.epilogue
+            for tensor in (capture.output.logits.tensor, candidates.local_indices, candidates.local_values, token_row, row):
+                ttnn.deallocate(tensor)
+        self.captures = []
+        for pager in (self.import_pager, self.lane_pager):  # the borrower first
+            pager.release()
+        ttnn.deallocate(self.candidate_rows)
+        ttnn.deallocate(self.candidate_constants.shard_vocab_start)
+        ttnn.deallocate(self.candidate_constants.readback_row)
+        self.model.release_lane_state(self.state)
+        self.state = None
+
+    # ------------------------------------------------------------------ the runtime
+
+    def _lane_phases(self) -> set[int]:
+        return {
+            layer_state.attention.conv_phase
+            for layer_state in self.state.layers
+            if isinstance(layer_state.attention, gdn_module.Qwen38TTNNGDNState)
+        }
+
+    def import_from_chain(
+        self, lane: int, session, *, slot: int = 0, request: Any = None, policy: Any = None, prompt_tokens: int = 0
+    ) -> dict[str, float]:
+        """The chain's generic state after a prefill (and its 0-3 alignment tokens) into lane ``lane``: the eviction
+        into host slot ``slot``, the re-admission into the lane. The lane consumes the chain's pending token (the token
+        row) at the chain's position with the session's PLE context next. ``request`` / ``policy``: a sampled lane's
+        request (its uniform stream continues) and device policy."""
+
+        chain = self.chain
+        position = int(chain.position())
+        phases = {
+            layer_state.attention.conv_phase
+            for layer_state in chain.state.layers
+            if isinstance(layer_state.attention, gdn_module.Qwen38TTNNGDNState)
+        }
+        if phases != {position % GDN_RESIDUE_CLASSES}:
+            raise Qwen38ChainLanesError(f"chain ring phases {phases} at position {position}")
+        pending = int(chain.read_token_row())
+        host_slot = self.pool.slots[slot]
+        started = self.clock_ns()
+        evicted = self.import_pager.evict(0, host_slot)
+        admitted = self.lane_pager.readmit(host_slot, lane)
+        ttnn.synchronize_device(self.mesh)
+        emitted = set(session.committed[prompt_tokens:]) if request is not None else set()
+        self.records[lane] = Qwen38LaneRecord(position, pending, session.ple_context, [], request, policy, emitted)
+        return {"evict_ms": evicted.total_ms, "readmit_ms": admitted.total_ms, "wall_ms": (self.clock_ns() - started) / 1e6}
+
+    def reimport(self, lane: int, slot: int, record: Qwen38LaneRecord) -> None:
+        """A parked image (host slot ``slot``) back into ``lane`` with its record."""
+
+        self.lane_pager.readmit(self.pool.slots[slot], lane)
+        self.records[lane] = record
+
+    def park(self, lane_slot: int) -> None:
+        """The chain's generic state into host slot ``lane_slot`` (kept for a later :meth:`reimport`)."""
+
+        self.import_pager.evict(0, self.pool.slots[lane_slot])
+
+    def begin(self) -> None:
+        """The batch start: every lane imported; the position row, the token row and the PLE rows written."""
+
+        if any(record is None for record in self.records):
+            raise Qwen38ChainLanesError("every lane needs an import before the batch starts")
+        positions = [record.position for record in self.records]
+        self.state.position.reset(positions)
+        self._write_inputs()
+
+    def _write_inputs(self) -> None:
+        tokens = [record.pending for record in self.records]
+        self.model.write_lane_tokens(self.state, tokens)
+        contexts = self.model.write_lane_ple_rows(self.state, tokens, [record.ple_context for record in self.records])
+        for record, context in zip(self.records, contexts):
+            record.ple_context = context
+
+    def step(self) -> list[int]:
+        """One batched step: replay the residue's trace, read the rows, decide each lane's token, write the next
+        inputs. Returns the B tokens produced (lane u's token at its position + 1)."""
+
+        residue = self.state.position.residue
+        trace = self.captures[residue].trace
+        end = self.replayer.run(trace)
+        if end != trace.segments:
+            raise Qwen38ChainLanesError(f"lane replay stopped at segment {end} of {trace.segments}")
+        self.state.position.advance_replayed()
+        sampled = any(record.request is not None for record in self.records)
+        if sampled:
+            rows = ttnn.to_torch(ttnn.get_device_tensors(self.candidate_rows)[0]).reshape(self.lanes, -1)
+        tokens_row = ttnn.to_torch(ttnn.get_device_tensors(self.state.token_row)[0]).reshape(-1)
+        produced = []
+        for lane, record in enumerate(self.records):
+            if record.request is None:
+                token = int(tokens_row[lane].item())
+            else:
+                values, ids = candidate_row_lanes(rows[lane].to(torch.float32))
+                seen = torch.tensor([int(i) in record.emitted for i in ids.tolist()], dtype=torch.bool)
+                uniform = record.request.next_uniform()
+                token = device_sampler_reference(values, ids, record.policy, uniform, seen=seen).token_id
+                record.emitted.add(token)
+            record.produced.append(token)
+            record.position += 1
+            record.pending = token
+            produced.append(token)
+        self._write_inputs()
+        return produced

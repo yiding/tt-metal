@@ -2095,6 +2095,8 @@ class Qwen38TracedChain:
     # the eager chunk bodies. ``expert_residency`` is the residency map's summary.
     eager: bool = False
     expert_residency: dict | None = None
+    # M4 W14a: the plain batched lanes' extension (tools/qwen38_chain_lanes.py), None without lanes
+    lanes: Any = None
     # U20: the chunk traces' pipeline split (ttnn/chunk_pipeline.Qwen38ChunkPipelineSplit as a dict), None when off
     chunk_pipeline: dict | None = None
     # U22: the chunk traces' DRAM regions' stats (placement, region, the largest block's map after the captures)
@@ -2588,8 +2590,15 @@ class Qwen38TracedChain:
         streamed_prefill_cq: int | None = None,
         segmented_decode: bool | None = None,
         stream_min_rows: int | None = None,
+        lanes: Any = None,
     ) -> Qwen38TracedChain:
         """Build the target, allocate the states, run the warm pass under the miss guard and capture the traces.
+
+        ``lanes`` (M4 W14a, the hybrid segmented chain only): the plain batched lanes' extension
+        (``tools/qwen38_chain_lanes.Qwen38ChainLanes``): ``allocate(chain)`` before the expert placement (its states and
+        pagers count against the residency), ``trace_reserve_bytes_per_device()`` added to the placement's trace
+        reserve, ``warm(chain)`` after the warm hook (misses allowed), ``capture(chain, recorder, resident_owner)``
+        after the decode captures, ``trace_ids()`` verified with the chain's, ``close()`` first at the chain close.
 
         ``eager`` (default: at TP1 / TP2) runs the bodies eagerly instead: the warm passes, then no capture; the
         hybrid experts are placed on the measured free DRAM once every state is allocated (the slab states too).
@@ -2644,6 +2653,8 @@ class Qwen38TracedChain:
             eager = TP_SIZE != 4
         if segmented_decode is None:
             segmented_decode = eager and hybrid_module.decode_traced_from_env()
+        if lanes is not None and not segmented_decode:
+            raise ValueError("the chain's plain lanes need the hybrid segmented decode (TP4 serves its own lanes)")
         if segmented_decode and not eager:
             raise ValueError("segmented decode traces serve the eager (hybrid) chain; TP4 captures its HEAD / TAIL")
         if eager and mtp is not None:
@@ -2903,6 +2914,12 @@ class Qwen38TracedChain:
             chain.slab_states = tuple(slab_states) if len(slab_states) > 1 else None
             if chain.sampling is not None and not segmented_decode:
                 chain.sampling.trace_logits = [None] * RESIDUE_CLASSES  # the eager TAIL's logits per residue
+        chain.lanes = lanes
+        if lanes is not None:
+            marker("before-chat-lanes-allocate")
+            lanes.allocate(chain)  # before the placement: the lane states and pagers count against the residency
+            synchronize()
+            marker("after-chat-lanes-allocate")
         if hybrid:
             # Every persistent state is allocated: the residency map takes what the allocator has left, less the
             # transient workspace and the streamed prefill's two layer slots.
@@ -2918,7 +2935,8 @@ class Qwen38TracedChain:
                     chunks=chunked_prefill and hybrid_module.chunk_traces_from_env(),
                     # U6: the MTP pass loop's segmented bodies per verify form, and the MTP rows in the others
                     mtp_forms=() if mtp is None else mtp_verify_forms(mtp_sampled, mtp_device_accept),
-                ),
+                )
+                + (0 if lanes is None else lanes.trace_reserve_bytes_per_device()),
             )
             synchronize()
             chain.expert_residency = resident_owner.summary()
@@ -3012,6 +3030,11 @@ class Qwen38TracedChain:
             warm_hook(chain)
             synchronize()
             marker("after-chat-warm-hook")
+        if lanes is not None:
+            marker("before-chat-lanes-warm")
+            lanes.warm(chain)
+            synchronize()
+            marker("after-chat-lanes-warm")
 
         if chain_mtp is not None:
             # The pass loop's programs and both mode switches at every position residue: the seed's ring slot slices
@@ -3314,6 +3337,11 @@ class Qwen38TracedChain:
             chain.segment_capture_ms = sum(capture.trace.capture_ns for capture in chain.segment_captures) / 1e6
             chain.capture_ms = chain.segment_capture_ms
             chain.decode_trace_dram_bytes_per_bank = dram_allocated_per_bank() - dram_before_captures
+            if lanes is not None:
+                marker("before-chat-segmented-lane-captures")
+                lanes.capture(chain, recorder, resident_owner)
+                synchronize()
+                marker("after-chat-segmented-lane-captures")
             if chunked_prefill and hybrid_module.chunk_traces_from_env():
                 # The 32- and 128-row chunk bodies (the short prompts' pass-major prefill) as segmented traces too,
                 # after the decode captures on the same generic state, as the traced chain's chunk traces.
@@ -3412,7 +3440,7 @@ class Qwen38TracedChain:
                     f"program cache {after_capture} entries after the segmented captures vs "
                     f"{chain.program_cache_entries} before"
                 )
-            for trace_id in chain.trace_ids():
+            for trace_id in chain.trace_ids() + ([] if lanes is None else list(lanes.trace_ids())):
                 TraceAllocationTracker.verify_before_replay(mesh, trace_id)
             chain.reset_and_seed(SEED_TOKEN_ID)
             if chain.expert_residency is not None:
@@ -4047,6 +4075,9 @@ class Qwen38TracedChain:
         if self.misses_forbidden:
             mesh.set_program_cache_misses_allowed(True)
             self.misses_forbidden = False
+        if self.lanes is not None:
+            self.lanes.close()  # its traces, pagers and lane states, before the chain's own
+            self.lanes = None
         for capture in self.segment_captures:
             capture.trace.release(mesh)  # the segments' traces, then the readbacks they write
         for name in ("chunk_trace_id", "long_chunk_trace_id", "snapshot_copies_trace"):
@@ -4151,6 +4182,7 @@ def construct_chain(
     warm_hook: Callable[[Qwen38TracedChain], None] | None = None,
     streamed_prefill_cq: int | None = None,
     stream_min_rows: int | None = None,
+    lanes: Any = None,
 ) -> Qwen38TracedChain:
     """Live construction on the open mesh (missing BF4 layers converted first), then the chain open.
 
@@ -4181,5 +4213,6 @@ def construct_chain(
         warm_hook=warm_hook,
         streamed_prefill_cq=streamed_prefill_cq,
         stream_min_rows=stream_min_rows,
+        lanes=lanes,
     )
     return chain

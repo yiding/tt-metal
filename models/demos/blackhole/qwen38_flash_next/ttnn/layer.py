@@ -1550,12 +1550,24 @@ class Qwen38TTNNDecoderLayer:
             raise ValueError(f"lane MoE must be a rows-{lanes} instance over this layer's weights")
         return lanes
 
-    def allocate_lane_state(self, lanes: int) -> Qwen38TTNNDecoderLayerLaneState:
+    def allocate_lane_state(self, lanes: int, *, paged_lanes=None) -> Qwen38TTNNDecoderLayerLaneState:
         """Allocate this layer's B-lane buffers before any capture: the lane attention state, the PLE lanes state,
-        the rows-B MoE and (a QSA layer below 32 lanes) the persistent attention rows."""
+        the rows-B MoE and (a QSA layer below 32 lanes) the persistent attention rows.
+
+        ``paged_lanes`` (M4 W14b): ``(paged_chain, lane_table)``, a QSA layer's lane caches are its pools in that
+        chain read through the lanes' table; a GDN layer ignores it."""
 
         lanes = require_lane_count(lanes, label="decoder-layer lanes")
-        attention = self.attention.allocate_lane_state(lanes)
+        if isinstance(self.attention, Qwen38TTNNQSA) and paged_lanes is not None:
+            from models.demos.blackhole.qwen38_flash_next.ttnn.qsa_paged import Qwen38QSAPagedBinding
+
+            paged_chain, lane_table = paged_lanes
+            chain_binding = paged_chain.binding(self.attention)
+            attention = self.attention.allocate_lane_state(
+                lanes, paged=Qwen38QSAPagedBinding(chain_binding.paging, lane_table, chain_binding.pools)
+            )
+        else:
+            attention = self.attention.allocate_lane_state(lanes)
         ple = None
         moe = None
         attention_rows = None

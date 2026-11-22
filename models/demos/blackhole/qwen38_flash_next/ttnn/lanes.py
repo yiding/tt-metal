@@ -226,10 +226,13 @@ class Qwen38LaneLayout:
 
         lanes = require_lane_count(self.lanes, label="lane layout lanes", error_type=RuntimeError)
         context = qsa_module.validate_qsa_cache_capacity(self.allocated_context)
-        if len({len(self.kv), len(self.compressed), len(self.staging), len(self.ring)}) != 1:
+        # the paged lanes (M4 W14b) hold no kv / compressed family: their caches are the shared pools
+        cache_counts = {len(self.kv), len(self.compressed), len(self.staging), len(self.ring)}
+        if len(cache_counts) != 1 and not (not self.kv and not self.compressed and len(self.staging) == len(self.ring)):
             raise RuntimeError(
-                f"QSA lane families must hold one tensor per QSA layer each, got kv {len(self.kv)} compressed "
-                f"{len(self.compressed)} staging {len(self.staging)} ring {len(self.ring)}"
+                f"QSA lane families must hold one tensor per QSA layer each (kv and compressed both empty on the "
+                f"pools), got kv {len(self.kv)} compressed {len(self.compressed)} staging {len(self.staging)} ring "
+                f"{len(self.ring)}"
             )
         if len(self.conv) != gdn_module.CONV_KERNEL_SIZE * len(self.recurrent):
             raise RuntimeError(

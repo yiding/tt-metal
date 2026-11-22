@@ -479,7 +479,8 @@ def test_lane_body_is_the_decode_walk_on_the_lane_layout_and_the_other_bodies_ar
         "self._index_projection_rows(full_hidden, None, cos, sin, constants)",
         "self._write_compressed_index_lanes(state, raw_key, block_start_cos, block_start_sin, lanes, lane_constants)",
         "self._score_blocks_lanes(index_query, state, lanes, lane_constants)",
-        "self._materialize_rows_lanes(masked_scores, lanes, constants, lane_constants)",
+        # M4 W14b: the state rides along (a paged lane state translates its rows through the lanes' table)
+        "self._materialize_rows_lanes(masked_scores, lanes, constants, lane_constants, state)",
         "self._main_projection_rows(full_hidden, None, cos, sin, constants)",
         "self._write_packed_kv_lanes(state, key, value, lanes)",
         "self._sparse_value_attention_rows(query, gate, sparse_indices, state, constants)",
@@ -505,7 +506,10 @@ def test_lane_body_is_the_decode_walk_on_the_lane_layout_and_the_other_bodies_ar
     assert "lanes.kv_row_start_lanes" in kv_source and "row_starts[lane]" in kv_source and "self.slot_zero" in kv_source
     # The scores: one wide indexer on the flat view or one per lane with cache_batch_idx, lane u's row sliced.
     score_source = inspect.getsource(Qwen38TTNNQSA._score_blocks_lanes)
-    assert "state.compressed_index_cache_flat" in score_source and "cache_batch_idx=lane" in score_source
+    assert "state.compressed_index_cache_flat" in score_source and '{"cache_batch_idx": lane}' in score_source
+    # M4 W14b: a paged lane state scores user u's row of the lanes' table on the pool (the wide form refuses it)
+    assert "_paged_lane_indexer_kwargs(state, blocks, lane)" in score_source
+    assert "the paged lanes score with the per-lane indexer" in score_source
     assert (
         'lane_constants.indexer_form == "wide"' in score_source
         and "_sum_over_tp(score_rows, self.collective_topology)" in score_source
@@ -553,6 +557,7 @@ def test_lane_body_is_the_decode_walk_on_the_lane_layout_and_the_other_bodies_ar
         "kv_staging",
         "raw_key_ring",
         "kv_scratch_rows",  # the MTP lane verify's redirect region past the last lane (0 for the plain lanes)
+        "paged",  # M4 W14b: the pools and the lanes' table (None: flat lane caches)
     )
 
 

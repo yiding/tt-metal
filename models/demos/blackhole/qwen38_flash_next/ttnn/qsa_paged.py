@@ -308,6 +308,154 @@ class Qwen38QSAPageTable:
             ttnn.deallocate(self.tensor)
 
 
+def lane_table_host(paging: Qwen38QSAPaging, lane_ids: Sequence[Sequence[int]], rows: int = PAGE_TABLE_ROWS) -> torch.Tensor:
+    """The int32 ``[1, 1, 32, max_blocks]`` image of the lanes' ids: row u = lane u's ids (a lane with no ids, and every
+    row past the lanes, all 0 = the null block)."""
+
+    if len(lane_ids) > rows:
+        raise ValueError(f"the page table has {rows} rows, got {len(lane_ids)} lanes")
+    host = torch.zeros(1, 1, rows, paging.max_blocks, dtype=torch.int32)
+    for lane, block_ids in enumerate(lane_ids):
+        ids = [int(b) for b in block_ids]
+        if len(ids) > paging.max_blocks:
+            raise ValueError(f"lane {lane}: the page table holds {paging.max_blocks} blocks, got {len(ids)}")
+        if any(not 0 <= b < paging.num_pages for b in ids):
+            raise ValueError(f"lane {lane}: block ids must be in [0, {paging.num_pages}), got {ids}")
+        if ids:
+            host[0, 0, lane, : len(ids)] = torch.tensor(ids, dtype=torch.int32)
+    return host
+
+
+@dataclass
+class Qwen38QSALaneTable:
+    """The batched lanes' page table (M4 W14b): the same ``[1, 1, 32, max_blocks]`` int32 geometry as the chain's
+    table, a separate fixed-address tensor (a lane trace input) with row u = lane u's request ids, lane-local logical
+    rows (no lane offset), and inactive lanes on the null block.  The lanes and the B=1 chain read the same pools
+    through their own tables, so a conversation the chain prefilled moves into a lane by a table write alone.
+
+    :meth:`write` uploads the whole table in place between replays (outside any trace), only when a row changed."""
+
+    paging: Qwen38QSAPaging
+    lanes: int
+    tensor: Any
+    rows: list[tuple[int, ...]] = field(default_factory=list)
+    writes: int = field(default=0, compare=False)
+    _dirty: bool = field(default=True, compare=False)
+
+    @classmethod
+    def allocate(cls, mesh_device, paging: Qwen38QSAPaging, lanes: int) -> "Qwen38QSALaneTable":
+        import ttnn
+
+        from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import replicate_tensor_2d_mesh_mapper
+
+        if isinstance(lanes, bool) or type(lanes) is not int or not 1 <= lanes <= PAGE_TABLE_ROWS:
+            raise ValueError(f"a lane table holds 1..{PAGE_TABLE_ROWS} lanes, got {lanes!r}")
+        tensor = ttnn.from_torch(
+            lane_table_host(paging, ()),
+            dtype=ttnn.int32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=mesh_device,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=replicate_tensor_2d_mesh_mapper(mesh_device),
+        )
+        return cls(paging, lanes, tensor, [()] * lanes)
+
+    def set_row(self, lane: int, block_ids: Sequence[int]) -> bool:
+        """Lane ``lane``'s ids in the host mirror (validated); returns whether they changed.  :meth:`flush` uploads."""
+
+        if isinstance(lane, bool) or type(lane) is not int or not 0 <= lane < self.lanes:
+            raise ValueError(f"lane must be an int in [0, {self.lanes}), got {lane!r}")
+        ids = tuple(int(b) for b in block_ids)
+        lane_table_host(self.paging, [ids])  # validates the ids
+        if ids == self.rows[lane]:
+            return False
+        self.rows[lane] = ids
+        self._dirty = True
+        return True
+
+    def flush(self, *, force: bool = False) -> bool:
+        """Upload the mirror (in place) when a row changed since the last upload; returns whether it wrote."""
+
+        import ttnn
+
+        from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import replicate_tensor_2d_mesh_mapper
+
+        if not (self._dirty or force):
+            return False
+        mesh = self.tensor.device()
+        ttnn.copy_host_to_device_tensor(
+            ttnn.from_torch(
+                lane_table_host(self.paging, self.rows),
+                dtype=ttnn.int32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                mesh_mapper=replicate_tensor_2d_mesh_mapper(mesh),
+            ),
+            self.tensor,
+        )
+        self._dirty = False
+        self.writes += 1
+        return True
+
+    def write(self, lane: int, block_ids: Sequence[int]) -> bool:
+        """:meth:`set_row` then :meth:`flush`."""
+
+        self.set_row(lane, block_ids)
+        return self.flush()
+
+    def page_row(self, lane: int) -> list[int]:
+        ids = list(self.rows[lane])
+        return ids + [NULL_BLOCK] * (self.paging.max_blocks - len(ids))
+
+    def deallocate(self) -> None:
+        import ttnn
+
+        if self.tensor is not None and self.tensor.is_allocated():
+            ttnn.deallocate(self.tensor)
+
+
+class Qwen38QSABlockAllocator:
+    """Chain-owned block ids for several conversations in one pool (tools and benches without vLLM): blocks ``[1,
+    num_pages)`` (0 is the null block), handed out lowest first; :meth:`fork` shares a conversation's full blocks below
+    a row and copies the blocks that a second continuation would rewrite (vLLM's prefix sharing, by hand)."""
+
+    def __init__(self, paging: Qwen38QSAPaging) -> None:
+        self.paging = paging
+        self.free = list(range(1, paging.num_pages))
+
+    def blocks_for(self, rows: int) -> int:
+        return -(-int(rows) // self.paging.page_size)
+
+    def claim(self, rows: int) -> list[int]:
+        """Fresh blocks holding logical rows ``[0, rows)``."""
+
+        count = self.blocks_for(rows)
+        if count > len(self.free):
+            raise RuntimeError(f"{count} blocks for {rows} rows, {len(self.free)} free of {self.paging.num_pages - 1}")
+        if count > self.paging.max_blocks:
+            raise ValueError(f"{rows} rows need {count} blocks, the table holds {self.paging.max_blocks}")
+        ids, self.free = self.free[:count], self.free[count:]
+        return ids
+
+    def release(self, block_ids: Sequence[int], *, shared: Sequence[int] = ()) -> None:
+        keep = {int(b) for b in shared}
+        self.free = sorted(set(self.free) | {int(b) for b in block_ids if int(b) not in keep and int(b) != NULL_BLOCK})
+
+    def fork_plan(self, block_ids: Sequence[int], keep_rows: int, rows: int) -> tuple[list[int], list[tuple[int, int]]]:
+        """A continuation of the conversation in ``block_ids`` that rewrites nothing below ``keep_rows``: the same
+        blocks for the pages entirely below ``keep_rows``, fresh blocks after, and the copies ``(old, new)`` of every
+        page from ``keep_rows`` on that the old ids hold.  Returns ``(new_ids, copies)`` for logical rows ``[0,
+        rows)``."""
+
+        shared = min(int(keep_rows) // self.paging.page_size, len(block_ids))
+        total = self.blocks_for(rows)
+        if total < shared:
+            raise ValueError(f"{rows} rows hold fewer pages than the {shared} shared")
+        fresh = self.claim((total - shared) * self.paging.page_size)
+        new_ids = [int(b) for b in block_ids[:shared]] + fresh
+        copies = [(int(block_ids[j]), new_ids[j]) for j in range(shared, min(total, len(block_ids)))]
+        return new_ids, copies
+
+
 @dataclass(frozen=True)
 class Qwen38QSAPagedBinding:
     """What a paged generic QSA state holds instead of its own caches: the chain's paging and page table, and the

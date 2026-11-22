@@ -463,17 +463,20 @@ def block_to_state(kv_pool, dst, block_id: int, *, page_size: int, byte_offset: 
 # ------------------------------------------------------------------------------------------------- composed translation
 
 
-def paged_rows_composed(values, page_table, page_size: int, *, table_row: int = 0):
+def paged_rows_composed(values, page_table, page_size: int, *, table_row: int = 0, per_row: bool = False):
     """The paged mapping on uint32 ROW_MAJOR ``values`` ``[1, 1, rows, W]`` (logical token ids, 0xFFFFFFFF masked):
     ``pt[table_row][v >> shift] * bs + (v & (bs - 1))``, the sentinels kept, into a new tensor of the same shape.
-    Every row reads table row ``table_row`` (the B=1 chain).  One data-movement program (``translate_rows``): the
-    composed form (a gather of the table row along dim 3) hung the device on hardware (see the W16b lab note)."""
+    Every row reads table row ``table_row`` (the B=1 chain), or with ``per_row`` (M4 W14b, the lanes: row r = lane
+    r, rows <= 32) table row r.  One data-movement program (``translate_rows``): the composed form (a gather of the
+    table row along dim 3) hung the device on hardware (see the W16b lab note)."""
 
     shape = tuple(values.shape)
     if len(shape) != 4 or shape[:2] != (1, 1) or values.dtype != ttnn.uint32 or values.layout != ttnn.ROW_MAJOR_LAYOUT:
         raise ValueError(f"values must be uint32 ROW_MAJOR [1, 1, rows, W], got {values.dtype} {values.layout} {shape}")
     rows, width = shape[2], shape[3]
     blocks = page_table_entries(page_table, table_row)
+    if per_row and rows > PAGE_TABLE_ROWS:
+        raise ValueError(f"per-row translation takes at most {PAGE_TABLE_ROWS} rows, got {rows}")
     shift = page_shift(page_size)
     row_bytes = width * 4
     out = fp.allocate(shape, ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, values.device())
@@ -494,6 +497,7 @@ def paged_rows_composed(values, page_table, page_size: int, *, table_row: int = 
             (ttnn.CoreCoord(j % grid_x, j // grid_x), [*base, page_size, j, count, row_bytes, width])
             for j in range(count)
         ],
+        defines=[("PER_ROW_TABLE", "1")] if per_row else [],
     )
     cb_bytes = row_bytes + blocks * 4 + 2 * SLACK
     cbs = [fp.cb_descriptor(0, ttnn.uint32, cb_bytes, 1, cores)]

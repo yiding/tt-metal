@@ -8,6 +8,8 @@
 // Runtime args: 0 values, 1 page table, 2 out addresses, 3 rows, 4 table row, 5 shift, 6 bs, 7 core index, 8 core
 // count, 9 row bytes (4 W), 10 W.
 // CB 0: one 64-byte aligned region = the row buffer, then the page-table row.
+// PER_ROW_TABLE (compile-time define, M4 W14b: the lanes' composed selection rows): row r reads table row r instead
+// (the table argument unused).
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
@@ -42,12 +44,17 @@ void kernel_main() {
     CircularBuffer(0).reserve_back(1);
     const uint32_t buffer = (CircularBuffer(0).get_write_ptr() + 63) & ~63u;
     const uint32_t pt_l1 = (buffer + row_bytes + 63) & ~63u;
+#ifndef PER_ROW_TABLE
     noc.async_read(pt, CoreLocalMem<uint32_t>(pt_l1), pt.get_aligned_page_size(), {.page_id = table_row}, {});
     noc.async_read_barrier();
     invalidate_l1_cache();
+#endif
     const CoreLocalMem<volatile uint32_t> table(pt_l1);
     const CoreLocalMem<volatile uint32_t> row(buffer);
     for (uint32_t r = core; r < rows; r += cores) {
+#ifdef PER_ROW_TABLE
+        noc.async_read(pt, CoreLocalMem<uint32_t>(pt_l1), pt.get_aligned_page_size(), {.page_id = r}, {});
+#endif
         noc.async_read(values, CoreLocalMem<uint32_t>(buffer), row_bytes, {.page_id = r, .offset_bytes = 0}, {});
         noc.async_read_barrier();
         invalidate_l1_cache();

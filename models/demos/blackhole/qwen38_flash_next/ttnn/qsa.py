@@ -2231,16 +2231,19 @@ INDEXER_FORMS = ("wide", "per_lane")
 LANE_CORE_GRID_WIDTH = 8
 
 
-def lane_kv_offsets(lanes: int, allocated_context: int) -> list[int]:
+def lane_kv_offsets(lanes: int, allocated_context: int, *, paged: bool = False) -> list[int]:
     """Row offset of every lane's KV region in the flat cache: ``u * C`` for the active lanes, 0 for idle rows (their
-    ids then point into lane 0's region, always in range)."""
+    ids then point into lane 0's region, always in range).  ``paged`` (M4 W14b): all 0, the lanes' ids are lane-local
+    logical rows that each lane's page-table row translates."""
 
     lanes = require_lane_count(lanes, label="QSA lane count")
     capacity = validate_qsa_cache_capacity(allocated_context)
+    if paged:
+        return [0] * MAX_LANES
     return [lane * capacity if lane < lanes else 0 for lane in range(MAX_LANES)]
 
 
-def qsa_lane_constant_rows(lanes: int, allocated_context: int) -> dict[str, torch.Tensor]:
+def qsa_lane_constant_rows(lanes: int, allocated_context: int, *, paged: bool = False) -> dict[str, torch.Tensor]:
     """Host images of the lane constants (UINT32 rows as int64; the bf16 select tiles as float).
 
     ``arange32_tile`` ``[1,1,32,32]`` element ``(r, u) = r``; ``lane_indicator`` ``[1,B,32,32]`` element
@@ -2249,7 +2252,7 @@ def qsa_lane_constant_rows(lanes: int, allocated_context: int) -> dict[str, torc
     row ``u``'s offset.
     """
 
-    offsets = torch.tensor(lane_kv_offsets(lanes, allocated_context), dtype=torch.int64)
+    offsets = torch.tensor(lane_kv_offsets(lanes, allocated_context, paged=paged), dtype=torch.int64)
     rows = torch.arange(MAX_LANES, dtype=torch.int64)
     indicator = torch.zeros(1, lanes, MAX_LANES, MAX_LANES)
     for lane in range(lanes):
@@ -2292,6 +2295,8 @@ class Qwen38TTNNQSALaneConstants:
     block_offsets_lanes: Any
     arange_slots_lanes: Any
     compressed_rows_memory_config: Any
+    # M4 W14b: the paged lanes' constants (every lane offset 0: lane-local ids through the lanes' page table)
+    paged: bool = False
 
     @classmethod
     def build(
@@ -2302,13 +2307,16 @@ class Qwen38TTNNQSALaneConstants:
         lanes: int,
         allocated_context: int,
         indexer_form: str = "wide",
+        paged: bool = False,
     ) -> "Qwen38TTNNQSALaneConstants":
         mesh_contract.validate_mesh(mesh_device)
         lanes = require_lane_count(lanes, label="QSA lane count")
         allocated_context = validate_qsa_cache_capacity(allocated_context)
         if indexer_form not in INDEXER_FORMS:
             raise ValueError(f"QSA lane indexer form must be one of {INDEXER_FORMS}, got {indexer_form!r}")
-        host = qsa_lane_constant_rows(lanes, allocated_context)
+        if paged and indexer_form != "per_lane":
+            raise ValueError("the paged lanes score with the per-lane indexer (one table row per call)")
+        host = qsa_lane_constant_rows(lanes, allocated_context, paged=paged)
         uploaded: list[Any] = []
 
         def upload_uint32(name: str, layout):
@@ -2344,6 +2352,7 @@ class Qwen38TTNNQSALaneConstants:
                     ttnn.ShardOrientation.ROW_MAJOR,
                     use_height_and_width_as_shard_shape=True,
                 ),
+                paged=paged,
             )
         except BaseException:
             _deallocate(*uploaded)
@@ -2985,9 +2994,9 @@ class Qwen38TTNNQSAGenericState:
 
 
 def _qsa_state_paged(state) -> bool:
-    """A paged generic state (M4 W16b); False for the flat generic state and every lane state."""
+    """A paged generic state (M4 W16b) or a paged lane state (M4 W14b); False for the flat states."""
 
-    return isinstance(state, Qwen38TTNNQSAGenericState) and state.paged is not None
+    return isinstance(state, (Qwen38TTNNQSAGenericState, Qwen38TTNNQSALaneState)) and state.paged is not None
 
 
 def _paged_kwargs(state) -> dict:
@@ -3018,6 +3027,15 @@ def _paged_indexer_kwargs(state, allocated_compressed_blocks: int) -> dict:
         "paged_wide": False,
         "cache_batch_idx": 0,
     }
+
+
+def _paged_lane_indexer_kwargs(state, allocated_compressed_blocks: int, lane: int) -> dict:
+    """The per-lane indexer call's paged keywords (M4 W14b): lane ``lane``'s row of the lanes' table (empty when flat)."""
+
+    kwargs = _paged_indexer_kwargs(state, allocated_compressed_blocks)
+    if kwargs:
+        kwargs["cache_batch_idx"] = lane
+    return kwargs
 
 
 def _paged_selection_ids(owner, sparse_indices, state):
@@ -3058,6 +3076,10 @@ class Qwen38TTNNQSALaneState:
     # Scratch rows past the last lane's region ([B*C, B*C + kv_scratch_rows)): the MTP lanes verify redirects an
     # inactive lane's two KV block writes there, so no write of a parked lane can land in another lane's region.
     kv_scratch_rows: int = 0
+    # PAGED (M4 W14b, qsa_paged): the two caches are the layer's shared pools (the B=1 chain's), addressed through the
+    # lanes' own page table (row u = lane u, lane-local logical rows: no lane offset; an inactive lane's row is the
+    # null block); ``compressed_index_cache_flat`` is None (the per-lane indexer only).  The release leaves the pools.
+    paged: Qwen38QSAPagedBinding | None = None
 
 
 # --------------------------------------------------------------------------- lane verify (B lanes x R rows, one tile)
@@ -5600,6 +5622,8 @@ class Qwen38TTNNQSA:
             position.row_keep_bits,
             position.row_fill,
             **_paged_kwargs(state),
+            # M4 W14b: a paged lane state's row r is lane r's table row
+            **({"table_step": 1} if lanes and _qsa_state_paged(state) else {}),
         )
         _deallocate(block_ids)
         _require_shape(sparse_indices, (1, 1, rows, SPARSE_INDEX_CAPACITY), "fused QSA sparse indices")
@@ -7453,13 +7477,44 @@ class Qwen38TTNNQSA:
     # forward_decode_lanes is forward_decode_generic for B lanes at their own positions: the chunk path's row-batched
     # stages on the 32-row tile (row u = lane u) with the per-token one-hots replaced by the lane selection tiles.
 
-    def allocate_lane_state(self, lanes: int, *, kv_scratch_rows: int = 0) -> Qwen38TTNNQSALaneState:
+    def allocate_lane_state(
+        self, lanes: int, *, kv_scratch_rows: int = 0, paged: Qwen38QSAPagedBinding | None = None
+    ) -> Qwen38TTNNQSALaneState:
         """Allocate the fixed-address caches, staging tiles and raw-key rings of ``lanes`` decode lanes.
 
         ``kv_scratch_rows`` (a multiple of 32) appends that many rows past the last lane's KV region: the MTP lanes
-        verify's redirect target for an inactive lane's block writes (the plain lane body never addresses them)."""
+        verify's redirect target for an inactive lane's block writes (the plain lane body never addresses them).
+
+        ``paged`` (M4 W14b): the caches are the binding's pools (shared with the B=1 chain) read through the binding's
+        table, the lanes' own (row u = lane u); only the staging tiles and rings are allocated.  TP1 / TP2 only (the
+        per-lane indexer of qsa.LANES_AS_DECODE); TP4 keeps its flat lanes."""
 
         lanes = require_lane_count(lanes, label="QSA lane count")
+        if paged is not None:
+            if TP_SIZE == 4 or not LANES_AS_DECODE:
+                raise ValueError("paged QSA lanes run at TP1 / TP2 with qsa.LANES_AS_DECODE (the per-lane indexer)")
+            if kv_scratch_rows:
+                raise ValueError("paged QSA lanes take no KV scratch rows (an inactive lane writes the null block)")
+            if paged.paging.allocated_context != self.allocated_context:
+                raise ValueError(
+                    f"paging for {paged.paging.allocated_context} tokens, the layer holds {self.allocated_context}"
+                )
+            epoch = self._next_epoch
+            self._next_epoch += 1
+            self._live_generic_epochs.add(epoch)
+            return Qwen38TTNNQSALaneState(
+                layer_index=self.layer_index,
+                epoch=epoch,
+                lanes=lanes,
+                packed_kv_cache=paged.pools.kv,
+                compressed_index_cache=paged.pools.index,
+                compressed_index_cache_flat=None,
+                kv_staging=self._allocate_pair_grouped(
+                    (1, lanes, CACHE_WRITE_ROWS, KV_ROW_WIDTH), layout=ttnn.TILE_LAYOUT
+                ),
+                raw_key_ring=self._allocate_replicated_tile_zeros((1, lanes, CACHE_WRITE_ROWS, INDEX_HEAD_DIM)),
+                paged=paged,
+            )
         if isinstance(kv_scratch_rows, bool) or type(kv_scratch_rows) is not int or kv_scratch_rows < 0:
             raise ValueError(f"QSA lane KV scratch rows must be a non-negative int, got {kv_scratch_rows!r}")
         if kv_scratch_rows % CACHE_WRITE_ROWS:
@@ -7489,7 +7544,10 @@ class Qwen38TTNNQSA:
 
     def release_lane_state(self, state: Qwen38TTNNQSALaneState) -> None:
         self._validate_lane_state(state)
-        _deallocate(state.packed_kv_cache, state.compressed_index_cache, state.kv_staging, state.raw_key_ring)
+        if state.paged is None:
+            _deallocate(state.packed_kv_cache, state.compressed_index_cache, state.kv_staging, state.raw_key_ring)
+        else:
+            _deallocate(state.kv_staging, state.raw_key_ring)  # the pools belong to the paged chain
         self._live_generic_epochs.remove(state.epoch)
 
     def reset_lane_state_inplace(self, state: Qwen38TTNNQSALaneState) -> None:
@@ -7540,6 +7598,9 @@ class Qwen38TTNNQSA:
             raise ValueError(f"QSA lane state epoch {state.epoch} was not allocated by this module")
         lanes = require_lane_count(state.lanes, label="QSA lane state lanes", error_type=RuntimeError)
         rows = self.allocated_compressed_blocks + ttnn.TILE_SIZE
+        if state.paged is not None:
+            self._validate_paged_lane_state(state, lanes)
+            return
         if state.kv_scratch_rows < 0 or state.kv_scratch_rows % CACHE_WRITE_ROWS:
             raise RuntimeError(f"QSA lane KV scratch rows must be whole blocks, got {state.kv_scratch_rows}")
         expected = (
@@ -7569,6 +7630,34 @@ class Qwen38TTNNQSA:
         for tensor in (state.packed_kv_cache, state.kv_staging):
             self.mesh_contract.validate_tensor(tensor, placement=TensorPlacement.KV_PAIR_GROUPED, shard_dim=1)
         for tensor in (state.compressed_index_cache, state.compressed_index_cache_flat, state.raw_key_ring):
+            self.mesh_contract.validate_tensor(tensor, placement=TensorPlacement.REPLICATED)
+
+    def _validate_paged_lane_state(self, state: Qwen38TTNNQSALaneState, lanes: int) -> None:
+        """A paged lane state: the binding's pools as the caches, no flat view, the lane staging tiles and rings."""
+
+        paging = state.paged.paging
+        if state.packed_kv_cache is not state.paged.pools.kv or state.compressed_index_cache is not state.paged.pools.index:
+            raise RuntimeError("a paged QSA lane state's caches must be its binding's pools")
+        if state.compressed_index_cache_flat is not None or state.kv_scratch_rows:
+            raise RuntimeError("a paged QSA lane state has no flat index view and no KV scratch rows")
+        expected = (
+            ("QSA KV pool", state.packed_kv_cache, (1, 1, paging.pool_rows, KV_ROW_WIDTH), ttnn.ROW_MAJOR_LAYOUT),
+            (
+                "QSA index pool",
+                state.compressed_index_cache,
+                (paging.num_pages, 1, paging.index_block_rows, INDEX_HEAD_DIM),
+                ttnn.TILE_LAYOUT,
+            ),
+            ("QSA lane KV staging", state.kv_staging, (1, lanes, CACHE_WRITE_ROWS, KV_ROW_WIDTH), ttnn.TILE_LAYOUT),
+            ("QSA lane raw-key ring", state.raw_key_ring, (1, lanes, CACHE_WRITE_ROWS, INDEX_HEAD_DIM), ttnn.TILE_LAYOUT),
+        )
+        for label, tensor, shape, layout in expected:
+            _require_shape(tensor, shape, label)
+            if tensor.dtype != ttnn.bfloat16 or tensor.layout != layout:
+                raise RuntimeError(f"{label} must be BF16 {layout}, got {tensor_metadata(tensor)}")
+        for tensor in (state.packed_kv_cache, state.kv_staging):
+            self.mesh_contract.validate_tensor(tensor, placement=TensorPlacement.KV_PAIR_GROUPED, shard_dim=1)
+        for tensor in (state.compressed_index_cache, state.raw_key_ring):
             self.mesh_contract.validate_tensor(tensor, placement=TensorPlacement.REPLICATED)
 
     def _validate_fused_lane_inputs(self, inputs, lanes: int) -> None:
@@ -7742,7 +7831,10 @@ class Qwen38TTNNQSA:
         users_sharded = ttnn.to_memory_config(users_tiled, lane_constants.compressed_rows_memory_config)
         _deallocate(users_tiled)
         result = ttnn.experimental.paged_update_cache(
-            state.compressed_index_cache, users_sharded, update_idxs_tensor=lanes.block_index_i32
+            state.compressed_index_cache,
+            users_sharded,
+            update_idxs_tensor=lanes.block_index_i32,
+            **_paged_table_kwargs(state),  # paged lanes: user u's stick is the lanes' table row u
         )
         if _tensor_key(result) != _tensor_key(state.compressed_index_cache):
             raise RuntimeError("compressed QSA lane index update was not in place")
@@ -7763,6 +7855,8 @@ class Qwen38TTNNQSA:
         # of the lane-local [32, blocks] score rows the chunk stages take (rows past B zero).
         lane_rows = []
         if lane_constants.indexer_form == "wide":
+            if state.paged is not None:
+                raise ValueError("the paged lanes score with the per-lane indexer")
             local_scores = ttnn.experimental.indexer_score_dsa(
                 index_query,
                 state.compressed_index_cache_flat,
@@ -7788,10 +7882,14 @@ class Qwen38TTNNQSA:
                     state.compressed_index_cache,
                     self.index_gate,
                     chunk_start_idx=self.indexer_chunk_start,
-                    cache_batch_idx=lane,
                     compute_kernel_config=self.indexer_compute_config,
                     seq_shard_axes=[STAGING_AXIS],
                     **_indexer_bound(_lane_bound(lanes, lane)),
+                    **(
+                        _paged_lane_indexer_kwargs(state, blocks, lane)
+                        if state.paged is not None
+                        else {"cache_batch_idx": lane}
+                    ),
                 )
                 lane_rows.append(
                     ttnn.slice(
@@ -7837,6 +7935,7 @@ class Qwen38TTNNQSA:
         lanes: Qwen38TTNNQSALaneInputs,
         constants: Qwen38TTNNQSAChunkConstants,
         lane_constants: Qwen38TTNNQSALaneConstants,
+        state: Qwen38TTNNQSALaneState | None = None,
     ):
         # The chunk's row materialization with lane u's KV offset folded into its block-offset row: the expanded
         # ids and the tail ids (lanes.row_fill) address lane u's region of the flat cache; the sentinels are
@@ -7864,6 +7963,16 @@ class Qwen38TTNNQSA:
         _require_shape(sparse_indices, (1, 1, MAX_LANES, SPARSE_INDEX_CAPACITY), "QSA lane sparse indices")
         if sparse_indices.dtype != ttnn.uint32 or sparse_indices.layout != ttnn.ROW_MAJOR_LAYOUT:
             raise RuntimeError(f"sparse QSA indices must be UINT32 ROW_MAJOR, got {tensor_metadata(sparse_indices)}")
+        if state is not None and state.paged is not None:
+            # M4 W14b: row u's lane-local ids through lane u's table row (rows past the lanes: the null block)
+            from models.demos.blackhole.qwen38_flash_next.ttnn.fused import qsa_pages
+
+            physical = qsa_pages.paged_rows_composed(
+                sparse_indices, state.paged.page_table.tensor, state.paged.paging.page_size, per_row=True
+            )
+            _deallocate(sparse_indices)
+            _retag_tensor(physical, reference=self.sentinel_pad, shard_dim=None)
+            sparse_indices = physical
         self.mesh_contract.validate_tensor(sparse_indices, placement=TensorPlacement.REPLICATED)
         return sparse_indices
 
@@ -7919,6 +8028,22 @@ class Qwen38TTNNQSA:
             )
             _retag_tensor(slab, reference=state.packed_kv_cache, shard_dim=1)
             self.mesh_contract.validate_tensor(slab, placement=TensorPlacement.KV_PAIR_GROUPED, shard_dim=1)
+            if state.paged is not None:
+                # M4 W14b: lane u's 32 rows through lane u's table row from its logical block start (device scalar)
+                from models.demos.blackhole.qwen38_flash_next.ttnn.fused import qsa_pages
+
+                qsa_pages.kv_page_scatter(
+                    slab,
+                    state.packed_kv_cache,
+                    state.paged.page_table.tensor,
+                    rows=CACHE_WRITE_ROWS,
+                    page_size=state.paged.paging.page_size,
+                    position=row_starts[lane],
+                    table_row=lane,
+                )
+                if slab is not slabs:
+                    _deallocate(slab)
+                continue
             result = ttnn.experimental.deepseek_prefill.update_padded_kv_cache(
                 state.packed_kv_cache,
                 slab,
@@ -7978,7 +8103,7 @@ class Qwen38TTNNQSA:
         self._write_compressed_index_lanes(state, raw_key, block_start_cos, block_start_sin, lanes, lane_constants)
         masked_scores = self._score_blocks_lanes(index_query, state, lanes, lane_constants)
         _deallocate(index_query)
-        sparse_indices = self._materialize_rows_lanes(masked_scores, lanes, constants, lane_constants)
+        sparse_indices = self._materialize_rows_lanes(masked_scores, lanes, constants, lane_constants, state)
 
         query, gate, key, value = self._main_projection_rows(full_hidden, None, cos, sin, constants)
         self._write_packed_kv_lanes(state, key, value, lanes)
@@ -8274,6 +8399,8 @@ class Qwen38TTNNQSA:
                 f"QSA lane verify: state {state.lanes}, verify state {lanes}, lane constants {lane_constants.lanes} "
                 f"and lane verify constants {lane_verify.lanes} lanes must agree"
             )
+        if state.paged is not None:
+            raise ValueError("QSA lane verify runs on flat lane caches (the paged lanes have no scratch rows)")
         if inputs.lanes != lanes or state.kv_scratch_rows < 2 * CACHE_WRITE_ROWS:
             raise ValueError(
                 f"QSA lane verify inputs are for {inputs.lanes} lanes and the flat cache has {state.kv_scratch_rows} "
@@ -8380,6 +8507,8 @@ class Qwen38TTNNQSA:
         _retag_tensor(query_tile, reference=index_query, shard_dim=1)
         lane_rows = []
         if lane_constants.indexer_form == "wide":
+            if state.paged is not None:
+                raise ValueError("the paged lanes score with the per-lane indexer")
             local_scores = ttnn.experimental.indexer_score_dsa(
                 query_tile,
                 state.compressed_index_cache_flat,
@@ -8397,10 +8526,14 @@ class Qwen38TTNNQSA:
                     state.compressed_index_cache,
                     self.index_gate,
                     chunk_start_idx=self.indexer_chunk_start,
-                    cache_batch_idx=lane,
                     compute_kernel_config=self.indexer_compute_config,
                     seq_shard_axes=[STAGING_AXIS],
                     **_indexer_bound(_lane_bound(lanes, lane)),
+                    **(
+                        _paged_lane_indexer_kwargs(state, blocks, lane)
+                        if state.paged is not None
+                        else {"cache_batch_idx": lane}
+                    ),
                 )
                 lane_rows.append(
                     ttnn.slice(
@@ -8474,7 +8607,12 @@ class Qwen38TTNNQSA:
         masked_scores = self._score_blocks_lanes_fused(index_query, state, lanes, lane_constants)
         _deallocate(index_query)
         sparse_indices = self._materialize_row_fused(
-            masked_scores, lanes, rows=count, block_offsets=lane_constants.block_offsets_lanes, lanes=True
+            masked_scores,
+            lanes,
+            rows=count,
+            block_offsets=lane_constants.block_offsets_lanes,
+            lanes=True,
+            state=state if state.paged is not None else None,
         )
         sparse_query, qg_ws = self._main_tail_step(
             full_hidden, cos_lanes, sin_lanes, state, lanes, rows=count, lane_rows=self.allocated_context

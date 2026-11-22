@@ -725,6 +725,9 @@ class Qwen38TTNNTextModelLaneState:
     qsa_chunk_constants: qsa_module.Qwen38TTNNQSAChunkConstants
     qsa_lane_constants: qsa_module.Qwen38TTNNQSALaneConstants
     _owner: object = field(repr=False, compare=False)
+    # M4 W14b: the lanes' page table (qsa_paged.Qwen38QSALaneTable) when the QSA lane caches are the paged chain's
+    # pools; None for flat lane caches
+    page_table: Any = None
 
 
 @dataclass
@@ -3115,15 +3118,28 @@ class Qwen38TTNNTextModel:
             raise ValueError("the lane PLE rows must be live and prepared without host n-gram contexts")
         return lanes
 
-    def allocate_lane_state(self, lanes: int, *, indexer_form: str | None = None) -> Qwen38TTNNTextModelLaneState:
+    def allocate_lane_state(
+        self, lanes: int, *, indexer_form: str | None = None, paged: bool = False
+    ) -> Qwen38TTNNTextModelLaneState:
         """Allocate the position row, every layer's lane state, the lane constants and the host-written inputs of
         B lanes (before any capture).  The first call also builds the model-lifetime generic constants.
-        ``indexer_form`` None: the per-lane indexer under qsa.LANES_AS_DECODE (each lane's 1-row call), else wide."""
+        ``indexer_form`` None: the per-lane indexer under qsa.LANES_AS_DECODE (each lane's 1-row call), else wide.
+
+        ``paged`` (M4 W14b): the QSA lane caches are the paged chain's pools (:attr:`paged_chain`, shared with the B=1
+        chain), read through the lanes' own page table (``state.page_table``: row u = lane u, every row null until a
+        lane is admitted); no flat lane cache."""
 
         self._require_healthy()
         if indexer_form is None:
             indexer_form = "per_lane" if qsa_module.LANES_AS_DECODE else "wide"
         lanes = require_lane_count(lanes, label="text-model lanes")
+        lane_table = None
+        if paged:
+            from models.demos.blackhole.qwen38_flash_next.ttnn.qsa_paged import Qwen38QSALaneTable
+
+            if self.paged_chain is None:
+                raise ValueError("paged lanes need the paged chain (enable_paged_chain before the lane state)")
+            lane_table = Qwen38QSALaneTable.allocate(self.mesh_device, self.paged_chain.paging, lanes)
         if self.rope_table is None:
             self.rope_table = Qwen38TTNNRoPETable.build(
                 self.mesh_device, self.mesh_contract, self.config, self.allocated_context
@@ -3150,9 +3166,11 @@ class Qwen38TTNNTextModel:
                 lanes=lanes,
                 allocated_context=self.allocated_context,
                 indexer_form=indexer_form,
+                paged=paged,
             )
+            paged_lanes = None if lane_table is None else (self.paged_chain, lane_table)
             for layer in self.layers:
-                allocated.append(layer.allocate_lane_state(lanes))
+                allocated.append(layer.allocate_lane_state(lanes, paged_lanes=paged_lanes))
             token_row = self.model_io.embedding.upload_token_row(0)
             if lanes < CHUNK_ROWS:
                 embedding_rows = ttnn.from_torch(
@@ -3178,6 +3196,7 @@ class Qwen38TTNNTextModel:
                 qsa_chunk_constants=chunk_constants,
                 qsa_lane_constants=lane_constants,
                 _owner=self._state_owner,
+                page_table=lane_table,
             )
             self._validate_lane_state(result)
             return result
@@ -3198,6 +3217,8 @@ class Qwen38TTNNTextModel:
                 if constants is not None:
                     actions.append((label, constants.deallocate))
             actions.append(("device position row", position.deallocate))
+            if lane_table is not None:
+                actions.append(("lane page table", lane_table.deallocate))
             cause = _cleanup_failure_cause("lane text-model state allocation", actions, error)
             if cause is not error:
                 self._mark_poisoned("allocate_lane_state cleanup", 0, cause)
@@ -3219,6 +3240,8 @@ class Qwen38TTNNTextModel:
         actions.append(("QSA lane constants", state.qsa_lane_constants.deallocate))
         actions.append(("QSA chunk constants", state.qsa_chunk_constants.deallocate))
         actions.append(("device position row", state.position.deallocate))
+        if state.page_table is not None:
+            actions.append(("lane page table", state.page_table.deallocate))
         try:
             _run_cleanup_actions("lane text-model state", actions)
         except BaseException as error:
@@ -3264,11 +3287,12 @@ class Qwen38TTNNTextModel:
         ple_state = state.layers[PLE_CHECKPOINT_LAYER].ple
         if ple_state is None:
             raise RuntimeError("checkpoint layer 1 PLE lanes state is unavailable")
+        flat = [s for s in qsa_states if s.paged is None]  # paged lanes: the pools stay put, fixed-size families only
         layout = Qwen38LaneLayout(
             lanes=lanes,
             allocated_context=self.allocated_context,
-            kv=tuple(s.packed_kv_cache for s in qsa_states),
-            compressed=tuple(s.compressed_index_cache for s in qsa_states),
+            kv=tuple(s.packed_kv_cache for s in flat),
+            compressed=tuple(s.compressed_index_cache for s in flat),
             staging=tuple(s.kv_staging for s in qsa_states),
             ring=tuple(s.raw_key_ring for s in qsa_states),
             recurrent=tuple(s.recurrent for s in gdn_states),
@@ -3288,17 +3312,18 @@ class Qwen38TTNNTextModel:
         qsa_states = [
             s.attention for s in state.layers if isinstance(s.attention, qsa_module.Qwen38TTNNQSAGenericState)
         ]
-        if any(s.paged is not None for s in qsa_states):
-            # the lane pager copies flat per-lane caches; the lanes move onto the pools in W14b
-            raise ValueError("a paged generic state has no flat lane layout (QWEN38_QSA_PAGED=0 for the lane export)")
+        paged = [s.paged is not None for s in qsa_states]
+        if any(paged) and not all(paged):
+            raise RuntimeError("a generic state's QSA layers are all paged or all flat")
+        flat = [s for s in qsa_states if s.paged is None]  # paged: the pools stay put, fixed-size families only
         ple_state = state.layers[PLE_CHECKPOINT_LAYER].ple
         if ple_state is None:
             raise RuntimeError("checkpoint layer 1 PLE state is unavailable")
         layout = Qwen38LaneLayout(
             lanes=1,
             allocated_context=self.allocated_context,
-            kv=tuple(s.packed_kv_cache for s in qsa_states),
-            compressed=tuple(s.compressed_index_cache for s in qsa_states),
+            kv=tuple(s.packed_kv_cache for s in flat),
+            compressed=tuple(s.compressed_index_cache for s in flat),
             staging=tuple(s.kv_staging for s in qsa_states),
             ring=tuple(s.raw_key_ring for s in qsa_states),
             recurrent=tuple(s.recurrent for s in gdn_states),
@@ -3307,6 +3332,72 @@ class Qwen38TTNNTextModel:
         )
         layout.validate(self.mesh_contract)
         return layout
+
+    def lane_import_jobs(
+        self,
+        generic_layout: Qwen38LaneLayout,
+        lane_layout: Qwen38LaneLayout,
+        lane: int,
+        *,
+        from_phase: int,
+        to_phase: int,
+    ) -> tuple[list, list, list]:
+        """The device copies that move a generic (1-lane) state's fixed-size families into lane ``lane`` (M4 W14b):
+        ``(fp32 page jobs, bf16 page jobs, conv row jobs)`` for ``fused.state_rows``.  The recurrent states, staging
+        tiles, rings and PLE slots are whole-page runs (the lane is a batch index); each GDN ring slot is one tile row
+        (row 0 of the generic slot into row ``lane``), its ring moved from ``from_phase`` to ``to_phase``: lane slot
+        ``(to + k) % 4`` takes generic slot ``(from + k) % 4`` (FIR tap i reads slot ``(phase + 1 + i) % 4``, so every
+        tap reads the same history).  The KV / index families are not copied: the paged lanes read the pools."""
+
+        from models.demos.blackhole.qwen38_flash_next.ttnn.fused.state_rows import PageJob, RowJob, batch_pages
+
+        ring = gdn_module.CONV_KERNEL_SIZE
+        if generic_layout.lanes != 1 or not 0 <= lane < lane_layout.lanes:
+            raise ValueError(f"lane import: a 1-lane generic layout into lane {lane} of {lane_layout.lanes}")
+        for name, value in (("from_phase", from_phase), ("to_phase", to_phase)):
+            if isinstance(value, bool) or type(value) is not int or not 0 <= value < ring:
+                raise ValueError(f"{name} must be an int in [0, {ring}), got {value!r}")
+        for name in ("staging", "ring", "recurrent", "conv", "ple"):
+            if len(getattr(generic_layout, name)) != len(getattr(lane_layout, name)):
+                raise ValueError(f"lane import: the generic and lane layouts disagree on the {name} family")
+        wide, narrow = [], []
+        for name, axis in (("recurrent", 0), ("staging", 1), ("ring", 1), ("ple", 1)):
+            for src, dst in zip(getattr(generic_layout, name), getattr(lane_layout, name)):
+                first, pages = batch_pages(dst, lane, dim=axis)
+                job = PageJob(src, dst, 0, first, pages)
+                (wide if src.dtype == ttnn.float32 else narrow).append(job)
+        rows = []
+        conv_src, conv_dst = generic_layout.conv, lane_layout.conv
+        for layer in range(len(conv_src) // ring):
+            for k in range(ring):
+                src = conv_src[layer * ring + (from_phase + k) % ring]
+                dst = conv_dst[layer * ring + (to_phase + k) % ring]
+                rows.append(RowJob(src, dst, 0, lane))
+        return wide, narrow, rows
+
+    def import_generic_into_lane(
+        self,
+        generic_state: Qwen38TTNNTextModelGenericState,
+        lane_state: Qwen38TTNNTextModelLaneState,
+        lane: int,
+        *,
+        from_phase: int,
+        to_phase: int,
+        layouts: tuple[Qwen38LaneLayout, Qwen38LaneLayout] | None = None,
+    ) -> None:
+        """A prefilled generic state's fixed-size state into lane ``lane`` on the device (no host round trip; enqueued,
+        not synchronized): the jobs of :meth:`lane_import_jobs`.  Its KV and index stay where they are: a paged lane
+        reads them through its table row (the caller writes it).  ``layouts``: the (generic, lane) layouts, cached by
+        the caller (the validation is host work)."""
+
+        from models.demos.blackhole.qwen38_flash_next.ttnn.fused import state_rows
+
+        if layouts is None:
+            layouts = (self.generic_lane_layout(generic_state), self.lane_layout(lane_state))
+        wide, narrow, rows = self.lane_import_jobs(*layouts, lane, from_phase=from_phase, to_phase=to_phase)
+        state_rows.copy_pages(wide)
+        state_rows.copy_pages(narrow)
+        state_rows.copy_rows(rows)
 
     def write_lane_tokens(self, state: Qwen38TTNNTextModelLaneState, tokens: Sequence[int]) -> None:
         """Host write of the token row (outside any trace): lane u = ``tokens[u]``, the idle lanes 0."""

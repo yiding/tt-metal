@@ -45,4 +45,16 @@ inline void read_positions(
         positions[u] = starts[u] + row;
     }
 }
+
+// PAGED programs (M4 W16b): entry `entry` of row `table_row` of the int32 ROW_MAJOR page table [1, 1, 32, max_blocks]
+// (max_blocks a multiple of 16, so every 64-byte window is DRAM aligned), read through the 64-byte window that holds it
+// into `window_l1` (>= 64 bytes of scratch).  Waits for the read.
+template <typename TableAccessor>
+inline uint32_t page_table_entry(const TableAccessor& pt, uint32_t table_row, uint32_t entry, uint32_t window_l1) {
+    const Noc noc;
+    noc.async_read(pt, CoreLocalMem<uint32_t>(window_l1), 64, {.page_id = table_row, .offset_bytes = (entry & ~15u) * 4}, {});
+    noc.async_read_barrier();
+    invalidate_l1_cache();
+    return CoreLocalMem<const volatile uint32_t>(window_l1)[entry & 15u];
+}
 }  // namespace tile_rows

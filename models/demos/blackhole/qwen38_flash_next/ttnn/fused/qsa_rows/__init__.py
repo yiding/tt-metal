@@ -85,18 +85,29 @@ def score_blocks_rows_composed(score_rows, mask, *, cluster_axis: int, topology=
     return masked
 
 
-def selection_rows(block_ids, sentinel_pad, block_offsets_rows, row_keep_bits, row_fill):
+def selection_rows(
+    block_ids, sentinel_pad, block_offsets_rows, row_keep_bits, row_fill, page_table=None, page_size=0, table_step=0
+):
     """Program 3: the verify tile's sparse-attention token-id rows [1, 1, 32, 2080] uint32 from the top-k block ids.
 
     The decode ``qsa_selection_row`` program on the 32 rows, with a one-row ``sentinel_pad`` and per-row
-    ``block_offsets_rows`` [1, 1, 32, 2048]."""
+    ``block_offsets_rows`` [1, 1, 32, 2048]; ``page_table`` / ``page_size`` / ``table_step`` its PAGED form (M4 W16b)."""
 
     shape = tuple(block_ids.shape)
     if shape != (1, 1, fp.TILE, qsa_block.BLOCK_IDS):
         raise ValueError(
             f"the verify selection takes the 32-row block ids [1, 1, 32, {qsa_block.BLOCK_IDS}], got {shape}"
         )
-    return qsa_block.selection_row(block_ids, sentinel_pad, block_offsets_rows, row_keep_bits, row_fill)
+    return qsa_block.selection_row(
+        block_ids,
+        sentinel_pad,
+        block_offsets_rows,
+        row_keep_bits,
+        row_fill,
+        page_table=page_table,
+        page_size=page_size,
+        table_step=table_step,
+    )
 
 
 def selection_rows_composed(block_ids, sentinel_pad_rows, block_offsets_rows, row_keep_bits, row_fill):

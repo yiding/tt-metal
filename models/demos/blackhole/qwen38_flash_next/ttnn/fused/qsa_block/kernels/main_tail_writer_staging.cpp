@@ -41,6 +41,13 @@ void kernel_main() {
     // cb_pos_w is scratch: reserved once and never pushed
     const CoreLocalMem<volatile uint32_t> positions(CircularBuffer(cb_pos_w).get_write_ptr());
     tile_rows::read_positions(positions, block_start, row_hit, rows, CircularBuffer(cb_poscw).get_write_ptr());
+#ifdef PAGED
+    constexpr auto pt_args = TensorAccessorArgs<row_hit_args.next_compile_time_args_offset()>();
+    const auto pt = TensorAccessor(pt_args, get_arg_val<uint32_t>(8));
+    const uint32_t shift = get_arg_val<uint32_t>(9);
+    const uint32_t bs = get_arg_val<uint32_t>(10);
+    const uint32_t window_l1 = CircularBuffer(cb_poscw).get_write_ptr();
+#endif
 
     for (uint32_t i = 0; i < lane_count; ++i) {
         const uint32_t lane = lane_first + i;
@@ -57,7 +64,12 @@ void kernel_main() {
         CircularBuffer(cb_stgw).pop_front(pack_tiles);
 
         CircularBuffer(cb_rm).wait_front(pack_tiles);
+#ifdef PAGED
+        const uint32_t block = tile_rows::page_table_entry(pt, lane, positions[lane] >> shift, window_l1);
+        const uint32_t block_first_row = block * bs + (positions[lane] & (bs - 1) & ~31u);
+#else
         const uint32_t block_first_row = lane * lane_rows + (positions[lane] & ~31u);
+#endif
         for (uint32_t k = 0; k < tile_rows::rows_per_tile; ++k) {
             noc.async_write(
                 CircularBuffer(cb_rm),

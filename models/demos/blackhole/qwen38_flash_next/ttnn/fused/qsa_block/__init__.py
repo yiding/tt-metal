@@ -347,6 +347,22 @@ def _window(tensor, first_tile: int, width: int, label: str) -> None:
         raise ValueError(f"{label} window of {width} columns from tile {first_tile} is outside [1, 1, rows, {total}]")
 
 
+PAGED_DEFINE = ("PAGED", "1")  # the paged programs' compile-time flag (M4 W16b); the unpaged programs lack it
+PAGED_TABLE_ROWS = 32  # the page table's rows (row u = lane u; the B=1 chain fills all 32)
+
+
+def _paged_kernel_args(page_table, page_size: int):
+    """A paged writer's extra compile args, runtime args (table address, shift, page size), defines and io (M4 W16b);
+    all empty without a table, so the unpaged programs are unchanged."""
+
+    if page_table is None:
+        return [], [], [], []
+    from ..qsa_pages import page_shift, page_table_entries
+
+    page_table_entries(page_table)  # validates the table
+    return fp.accessor_args(page_table), [page_table.buffer_address(), page_shift(page_size), page_size], [PAGED_DEFINE], [page_table]
+
+
 def _io(*tensors) -> list:
     """generic_op's io list: inputs first, the output last, each tensor once (the merged shard fills several slots)."""
 
@@ -373,12 +389,18 @@ def index_tail(
     eps: float = EPS,
     index_q_first: int = 0,
     index_k_first: int = 0,
+    page_table=None,
+    page_size: int = 0,
 ):
     """The fused index tail on ``rows`` lanes; returns the rotated index queries [1, LOCAL_INDEX_HEADS, rows, 128] bf16
     TILE (head h from the 128 columns at ``index_q_first`` + 4 h tiles of ``index_q_ws``).
 
     Updates ``ring`` [1, rows, 32, 128] and ``compressed_cache`` [rows, 1, H, 128] in place. ``position`` carries
-    ``kv_block_start`` and ``kv_row_hit`` (see ``_position_inputs``)."""
+    ``kv_block_start`` and ``kv_row_hit`` (see ``_position_inputs``).
+
+    PAGED (``page_table`` int32 ROW_MAJOR [1, 1, 32, max_blocks] and ``page_size``, M4 W16b): ``compressed_cache`` is
+    an index pool [blocks, 1, page_size / 4, 128] and lane r's compressed row c = P_r // 4 lands in block pt[r][P_r >>
+    shift], row c % (page_size / 4)."""
 
     rows = fp.rows_of(index_q_ws)
     if fp.rows_of(raw_key_ws) != rows:
@@ -393,9 +415,11 @@ def index_tail(
         _expect(table, (1, 1, rows, ROPE_DIM), BF16, ttnn.TILE_LAYOUT, label)
     _expect(ring, (1, rows, fp.TILE, INDEX_HEAD_DIM), BF16, ttnn.TILE_LAYOUT, "raw-key ring")
     cache_shape = tuple(compressed_cache.shape)
+    if page_table is not None and (rows > PAGED_TABLE_ROWS or cache_shape[2:3] != (page_size // 4,)):
+        raise ValueError(f"paged index_tail needs <= {PAGED_TABLE_ROWS} lanes and [blocks, 1, {page_size // 4}, 128]")
     if (
         len(cache_shape) != 4
-        or cache_shape[0] != rows
+        or (cache_shape[0] != rows and page_table is None)
         or cache_shape[1] != 1
         or cache_shape[2] % fp.TILE
         or cache_shape[3] != INDEX_HEAD_DIM
@@ -436,6 +460,7 @@ def index_tail(
     # pair u reads its query head's tiles from index_q_first + 4 u (pairs without a head keep index_q_first: unread)
     query_first = [index_q_first + INDEX_TILES * u if u < heads else index_q_first for u in lanes]
     defines = [("INDEX_TAIL_QUERY_HEADS", str(heads))] if heads > 1 else []
+    paged_compile, paged_args, paged_defines, paged_io = _paged_kernel_args(page_table, page_size)
     kernels = [
         fp.reader_kernel(
             INDEX_TAIL["reader_norm"],
@@ -482,7 +507,7 @@ def index_tail(
         fp.writer_kernel(
             INDEX_TAIL["writer_norm"],
             norm_set,
-            [*acc(out), *acc(ring), *acc(compressed_cache), *acc(block_start), *acc(row_hit)],
+            [*acc(out), *acc(ring), *acc(compressed_cache), *acc(block_start), *acc(row_hit), *paged_compile],
             [
                 (
                     norm_cores[u],
@@ -498,11 +523,12 @@ def index_tail(
                         u,
                         count[u],
                         do_query[u],
+                        *paged_args,
                     ],
                 )
                 for u in lanes
             ],
-            defines,
+            [*defines, *paged_defines],
         ),
         fp.reader_kernel(
             INDEX_TAIL["reader_rope"],
@@ -536,7 +562,7 @@ def index_tail(
         fp.writer_kernel(
             INDEX_TAIL["writer_rope"],
             rope_set,
-            [*acc(out), *acc(compressed_cache), *acc(block_start), *acc(row_hit)],
+            [*acc(out), *acc(compressed_cache), *acc(block_start), *acc(row_hit), *paged_compile],
             [
                 (
                     rope_cores[u],
@@ -550,11 +576,12 @@ def index_tail(
                         u,
                         count[u],
                         do_query[u],
+                        *paged_args,
                     ],
                 )
                 for u in lanes
             ],
-            defines,
+            [*defines, *paged_defines],
         ),
     ]
     semaphores = [fp.semaphore_descriptor(i, both) for i in range(3)]
@@ -571,6 +598,7 @@ def index_tail(
         block_sin,
         ring,
         compressed_cache,
+        *paged_io,
         out,
     )
     return fp.run_program(io, fp.program_descriptor(kernels, cbs=cbs, semaphores=semaphores))
@@ -759,11 +787,17 @@ def main_tail(
     k_first: int = 0,
     v_first: int = 0,
     kv_stage: KVStage | None = None,
+    page_table=None,
+    page_size: int = 0,
 ):
     """The fused main tail on ``rows`` lanes; returns the sparse query [1, 32, rows, KV_WIDTH] bf16 ROW_MAJOR.
 
     Updates ``staging`` [1, rows, 32, KV_WIDTH] TILE and ``kv_cache`` [1, 1, C, KV_WIDTH] ROW_MAJOR (lane r's block at
-    r * lane_rows + (P_r & ~31)) in place. The gate halves stay in ``qg_ws`` for the post-attention program."""
+    r * lane_rows + (P_r & ~31)) in place. The gate halves stay in ``qg_ws`` for the post-attention program.
+
+    PAGED (``page_table`` int32 ROW_MAJOR [1, 1, 32, max_blocks] and ``page_size``, M4 W16b): ``kv_cache`` is a KV pool
+    [1, 1, blocks * page_size, KV_WIDTH] and lane r's 32 rows land at pool row pt[r][P_r >> shift] * page_size + (P_r &
+    (page_size - 1) & ~31); ``lane_rows`` is unused."""
 
     rows = fp.rows_of(qg_ws)
     if fp.rows_of(k_ws) != rows or fp.rows_of(v_ws) != rows:
@@ -787,7 +821,9 @@ def main_tail(
         or kv_cache.layout != ttnn.ROW_MAJOR_LAYOUT
     ):
         raise ValueError(f"KV cache must be ROW_MAJOR bf16 [1, 1, C, {KV_WIDTH}], got {kv_cache.layout} {cache_shape}")
-    if kv_stage is None and rows > 1 and (lane_rows % fp.TILE or cache_shape[2] < rows * lane_rows):
+    if page_table is not None and (kv_stage is not None or rows > PAGED_TABLE_ROWS):
+        raise ValueError(f"paged main_tail needs the staging writer and <= {PAGED_TABLE_ROWS} lanes")
+    if page_table is None and kv_stage is None and rows > 1 and (lane_rows % fp.TILE or cache_shape[2] < rows * lane_rows):
         raise ValueError(
             f"{rows} lanes need lane_rows a multiple of 32 with {rows} * lane_rows <= {cache_shape[2]}, got {lane_rows}"
         )
@@ -944,7 +980,7 @@ def main_tail(
             fp.writer_kernel(
                 MAIN_TAIL["writer_staging"],
                 staging_set,
-                [*acc(staging), *acc(kv_cache), *acc(block_start), *acc(row_hit)],
+                [*acc(staging), *acc(kv_cache), *acc(block_start), *acc(row_hit), *paged_compile],
                 [
                     (
                         core,
@@ -957,17 +993,21 @@ def main_tail(
                             lane_rows,
                             u,
                             1,
+                            *paged_args,
                         ],
                     )
                     for u, core in enumerate(staging_cores)
                 ],
-                defines,
+                [*defines, *paged_defines],
             ),
         ]
 
+    paged_compile, paged_args, paged_defines, paged_io = _paged_kernel_args(page_table, page_size)
     if kv_stage is None:
         kernels += staging_kernels()
-        io = _io(qg_ws, k_ws, v_ws, block_start, row_hit, q_norm, k_norm, cos, sin, staging, kv_cache, query)
+        io = _io(
+            qg_ws, k_ws, v_ws, block_start, row_hit, q_norm, k_norm, cos, sin, staging, kv_cache, *paged_io, query
+        )
     else:
         kernels += kv_stage.kernels({"acc": acc, "staging_set": staging_set, "xy": xy, "rows": rows})
         io = _io(
@@ -1129,6 +1169,7 @@ WIDEN_CORES = 16
 SELECTION_WIDTH, EXPANDED_WIDTH, BLOCK_IDS = 2080, 2048, 512
 SELECTION_SLICES = 8
 SELECTION_ROW_GROUPS = 8  # the lanes' rows spread over up to 8 core rows (row r on core row r % 8)
+SELECTION_SCRATCH_BYTES = 256 + 1024 + 128 + 3 * 1152  # the kernel's scratch layout (selection_row.cpp)
 
 
 def post_attention(attention, qg_ws, *, memory_config=None, qg_first: int = 0):
@@ -1260,11 +1301,17 @@ def _rows_at_least(tensor, rows: int, width: int, label: str) -> None:
         raise ValueError(f"{label} must be uint32 ROW_MAJOR [1, 1, >= {rows}, {width}], got {shape}")
 
 
-def selection_row(block_ids, sentinel_pad, block_offsets, row_keep_bits, row_fill):
+def selection_row(
+    block_ids, sentinel_pad, block_offsets, row_keep_bits, row_fill, page_table=None, page_size=0, table_step=0
+):
     """The sparse-attention row of token ids [1, 1, rows, 2080] uint32 ROW_MAJOR from the top-k block ids.
 
     ``block_offsets`` is one row [1, 1, 1, 2048] shared by every row, or per-row offsets [1, 1, >= rows, 2048] (row u
-    includes lane u's KV region start); keep / fill rows are rows 0 .. rows-1 of [1, 1, >= rows, 2080] tensors."""
+    includes lane u's KV region start); keep / fill rows are rows 0 .. rows-1 of [1, 1, >= rows, 2080] tensors.
+
+    PAGED (``page_table`` int32 ROW_MAJOR [1, 1, 32, max_blocks] and ``page_size``, M4 W16b): every output id other than
+    0xFFFFFFFF is a logical token row ``v`` and becomes the pool row ``pt[r * table_step][v >> shift] * page_size + (v &
+    (page_size - 1))``; ``table_step`` 0 reads table row 0 for every row (the B=1 chain, any row count), 1 row r."""
 
     shape = tuple(block_ids.shape)
     if (
@@ -1292,18 +1339,31 @@ def selection_row(block_ids, sentinel_pad, block_offsets, row_keep_bits, row_fil
     tensors = (block_ids, block_offsets, sentinel_pad, row_keep_bits, row_fill, out)
     compile_args = [a for t in tensors for a in fp.accessor_args(t)]
     addresses = [t.buffer_address() for t in tensors]
+    paged_args, defines, cb_bytes, io = [], [], 8192, [*tensors[:-1]]
+    if page_table is not None:
+        from ..qsa_pages import page_shift, page_table_entries
+
+        max_blocks = page_table_entries(page_table)
+        if table_step not in (0, 1) or (table_step and rows > PAGED_TABLE_ROWS):
+            raise ValueError(f"table_step must be 0, or 1 with rows <= {PAGED_TABLE_ROWS}; got {table_step} at {rows} rows")
+        compile_args += fp.accessor_args(page_table)
+        paged_args = [page_table.buffer_address(), page_shift(page_size), page_size, table_step]
+        defines = [PAGED_DEFINE]
+        cb_bytes = max(cb_bytes, SELECTION_SCRATCH_BYTES + 64 + max_blocks * 4)
+        io.append(page_table)
     kernel = fp.reader_kernel(
         SELECTION_ROW,
         cores,
         compile_args,
         [
-            (ttnn.CoreCoord(i, g), [*addresses, rows, i, offset_rows, g, row_groups])
+            (ttnn.CoreCoord(i, g), [*addresses, rows, i, offset_rows, g, row_groups, *paged_args])
             for g in range(row_groups)
             for i in range(SELECTION_SLICES)
         ],
+        defines=defines,
     )
-    cbs = [fp.cb_descriptor(0, ttnn.uint32, 8192, 1, cores)]
-    return fp.run_program([*tensors[:-1], out], fp.program_descriptor([kernel], cbs=cbs))
+    cbs = [fp.cb_descriptor(0, ttnn.uint32, cb_bytes, 1, cores)]
+    return fp.run_program([*io, out], fp.program_descriptor([kernel], cbs=cbs))
 
 
 def selection_row_composed(block_ids, sentinel_pad, block_offsets, row_keep_bits, row_fill):

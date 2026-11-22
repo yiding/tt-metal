@@ -8,6 +8,10 @@
 // Compile-time args: TensorAccessorArgs index_query, ring, cache, kv_block_start, kv_row_hit.
 // Runtime args: 0 index_query, 1 ring, 2 cache, 3 kv_block_start, 4 kv_row_hit addresses, 5 rows, 6 lane tile rows, 7
 // peer x, 8 peer y, 9 lane_first, 10 lane_count, 11 do_query.
+// PAGED (compile-time define, M4 W16b; the unpaged program is unchanged): ``cache`` is the index pool [blocks, 1, bs / 4,
+// 128] TILE and compressed row c = P // 4 lands in tile row pt[lane][P >> shift] * (bs / 128) + ((c & (bs / 4 - 1)) >>
+// 5), pt = the int32 ROW_MAJOR page table (TensorAccessorArgs after kv_row_hit's); lane tile rows is unused.  Extra
+// runtime args: 12 page table address, 13 shift, 14 bs.
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
@@ -85,6 +89,13 @@ void kernel_main() {
     // cb_pos_w is scratch: reserved once and never pushed
     const CoreLocalMem<volatile uint32_t> positions(CircularBuffer(cb_pos_w).get_write_ptr());
     tile_rows::read_positions(positions, block_start, row_hit, rows, CircularBuffer(cb_poscw).get_write_ptr());
+#ifdef PAGED
+    constexpr auto pt_args = TensorAccessorArgs<row_hit_args.next_compile_time_args_offset()>();
+    const auto pt = TensorAccessor(pt_args, get_arg_val<uint32_t>(12));
+    const uint32_t shift = get_arg_val<uint32_t>(13);
+    const uint32_t bs = get_arg_val<uint32_t>(14);
+    const uint32_t window_l1 = CircularBuffer(cb_poscw).get_write_ptr();
+#endif
 
     if (do_query) {
         CircularBuffer(cb_nq).wait_front(head_tiles);
@@ -125,7 +136,12 @@ void kernel_main() {
             noc.async_write_barrier();
             key_handoff.up(noc, peer_x, peer_y, 1);
             const uint32_t row = positions[lane] >> 2;
+#ifdef PAGED
+            const uint32_t block = tile_rows::page_table_entry(pt, lane, positions[lane] >> shift, window_l1);
+            const uint32_t tile_row = block * (bs >> 7) + ((row & ((bs >> 2) - 1)) >> 5);
+#else
             const uint32_t tile_row = lane * lane_tile_rows + (row >> 5);
+#endif
             for (uint32_t c = rope_tiles; c < head_tiles; ++c) {
                 for (uint32_t half = 0; half < 2; ++half) {
                     noc.async_write(

@@ -197,6 +197,7 @@ def main() -> None:
             "dram": ext.dram, "timing": ext.timing, "trace_dram_bytes_per_bank": ext.trace_dram_bytes_per_bank,
             "forms": ext.forms, "chain_mtp_trace_dram_bytes_per_bank": dict(chain.mtp.trace_dram_bytes_per_bank),
             "lane_capture_ms": [lane.capture_ms for lane in ext.items], "paged": ext.paged,
+            "batch": ext.batch_enabled, "batch_capture_ms": ext.batch_capture_ms,
         }  # fmt: skip
         model = chain.built_target.model
         if paged:
@@ -272,24 +273,47 @@ def main() -> None:
                 counters = chain.segment_replayer.counters
                 counters.reset()
                 started = time.perf_counter()
+                batch_steps = 0
                 while any(len(s["tokens"]) < args.tokens for s in state):
                     begun = time.perf_counter()
+                    # every unfinished lane's next call: its proposal first (the adapter's order), then the pass
+                    plans = {}
                     for s in state:
                         if len(s["tokens"]) >= args.tokens:
                             continue
                         driver, run = s["owner"].driver, s["run"]
-                        t0 = time.perf_counter()
                         if run is None:
-                            run = driver.ordinary(s["first"], driver.position, 1, s["decide"])
+                            plans[s["owner"].lane] = (s, None, s["first"], 1)
                         else:
                             drafts, offered = driver.propose(len(run.rows), run.emitted)
                             if offered:
-                                run = driver.step(run.next_tokens[0], drafts, driver.position)
+                                plans[s["owner"].lane] = (s, drafts, run.next_tokens[0], len(run.rows))
                             else:
-                                run = driver.ordinary(run.emitted[-1], driver.position, len(run.rows), s["decide"])
-                        s["passes"].append((len(run.rows) - 1, time.perf_counter() - t0))
-                        s["run"] = run
-                        s["tokens"].extend(run.emitted)
+                                plans[s["owner"].lane] = (s, None, run.emitted[-1], len(run.rows))
+                    runs = None
+                    if all(drafts is not None for _, drafts, _, _ in plans.values()):
+                        runs = lanes.step_batch({
+                            lane: (token, drafts, s["owner"].driver.position)
+                            for lane, (s, drafts, token, _) in plans.items()
+                        })  # fmt: skip
+                    if runs is not None:
+                        batch_steps += 1
+                        took = time.perf_counter() - begun
+                        for lane, (s, _, _, _) in plans.items():
+                            s["passes"].append((len(runs[lane].rows) - 1, took))
+                            s["run"] = runs[lane]
+                            s["tokens"].extend(runs[lane].emitted)
+                    else:
+                        for lane, (s, drafts, token, count) in plans.items():
+                            driver = s["owner"].driver
+                            t0 = time.perf_counter()
+                            if drafts is not None:
+                                run = driver.step(token, drafts, driver.position)
+                            else:
+                                run = driver.ordinary(token, driver.position, count, s["decide"])
+                            s["passes"].append((len(run.rows) - 1, time.perf_counter() - t0))
+                            s["run"] = run
+                            s["tokens"].extend(run.emitted)
                     steps.append(time.perf_counter() - begun)
                 seconds = time.perf_counter() - started
                 # host phases of the lane passes (the CPU-routed MoE cuts), per pass over all lanes
@@ -310,7 +334,7 @@ def main() -> None:
                         allocator.release(ids)
                 result.update(
                     seconds=round(seconds, 3), aggregate_tps=round(args.lanes * args.tokens / seconds, 3),
-                    lane_steps=len(steps), ms_per_lane_step=round(1e3 * sum(steps) / len(steps), 3),
+                    batch_steps=batch_steps, lane_steps=len(steps), ms_per_lane_step=round(1e3 * sum(steps) / len(steps), 3),
                     load_end=os.getloadavg())  # fmt: skip
                 for lane_result in result["lanes"]:
                     lane_result.pop("ref")

@@ -112,11 +112,36 @@ class FakeMTPLaneChain(FakeMTPChain):
 class FakeMTPLanes:
     """``Qwen38ChainMTPLanes``'s runtime surface: ``lanes``, ``lane(i).chain``, ``import_from_chain``, ``release``."""
 
-    def __init__(self, chain: FakeMTPChain, lanes: int, *, spread: bool) -> None:
+    def __init__(self, chain: FakeMTPChain, lanes: int, *, spread: bool, batch: bool = False) -> None:
         self.chain = chain
         self.lanes = lanes
         self.items = [SimpleNamespace(chain=FakeMTPLaneChain(spread=spread)) for _ in range(lanes)]
         self.imports: list[tuple[int, int]] = []
+        # Stage 2's batch pass (``batch_traces`` / ``batch_ready`` / ``run_batch``): every live lane's plain step at
+        # once; the fake runs each lane's step under its guard (the device pass is bitwise each lane's B=1 pass).
+        self.batch_traces = object() if batch else None
+        self.batches: list[tuple[int, ...]] = []
+
+    def batch_ready(self, live: list[int]) -> bool:
+        assert len(live) >= 2
+        for index, item in enumerate(self.items):
+            lane = item.chain
+            if index in live:
+                if lane.mtp.chain is None or lane.half is not None or lane.pending is None:
+                    return False
+            elif lane.mtp.chain is not None or lane.half is not None:
+                return False  # an idle lane rides the batch only when it holds no pass loop
+        return True
+
+    def run_batch(self, live: list[int]) -> dict:
+        assert self.batch_traces is not None and self.batch_ready(live)
+        self.batches.append(tuple(live))
+        records = {}
+        for index in live:
+            lane = self.items[index].chain
+            with lane.loop_guard():
+                records[index] = lane.mtp_step()
+        return records
 
     def lane(self, index: int):
         return self.items[index]
@@ -135,11 +160,11 @@ class FakeMTPLanes:
         lane.mtp.chain, lane.half, lane.pending, lane.decide = None, None, None, None
 
 
-def make_adapter(lanes: int = 2, *, spread: bool = False):
+def make_adapter(lanes: int = 2, *, spread: bool = False, batch: bool = False):
     chain = FakeMTPChain(spread=spread)
     session = Qwen38ChatSession(chain, None, prefill_mode="chunked")
     sequence = vllm_adapter.Qwen38VLLMSequence(session)
-    ext = FakeMTPLanes(chain, lanes, spread=spread)
+    ext = FakeMTPLanes(chain, lanes, spread=spread, batch=batch)
     adapter = mtp_batch.Qwen38MTPBatchForCausalLM(sequence, lane_device=ext)
     return adapter, chain, ext
 
@@ -481,3 +506,72 @@ def test_no_device_mtp_lanes_warmup_runs_every_pass_kind_and_releases() -> None:
     loop = BatchLoop(adapter)
     loop.add("a", a, 20)
     assert loop.run()["a"] == reference(a, 20)
+
+
+# -- stage 2: the batch pass ---------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("lanes", [2, 3, 4])
+def test_no_device_mtp_lanes_batch_pass_greedy_matches_alone(lanes) -> None:
+    adapter, _, ext = make_adapter(lanes, batch=True)
+    loop = BatchLoop(adapter)
+    specs = {f"r{u}": (prompt(40 + 37 * u, seed=u + 3), 30 + 11 * u) for u in range(lanes)}
+    for name, (ids, max_tokens) in specs.items():
+        loop.add(name, ids, max_tokens)
+    done = loop.run()
+    for name, (ids, max_tokens) in specs.items():
+        assert done[name] == alone(ids, max_tokens) == reference(ids, max_tokens)
+    assert adapter.counters["batch_steps"] == len(ext.batches) > 0
+    assert any(len(live) == lanes for live in ext.batches)
+    assert adapter.lanes.active_lanes() == []
+
+
+def test_no_device_mtp_lanes_batch_pass_sampled_and_mixed_pairs_match_alone() -> None:
+    adapter, _, ext = make_adapter(2, spread=True, batch=True)
+    loop = BatchLoop(adapter)
+    a, b = prompt(70, seed=11), prompt(120, seed=12)
+    loop.add("a", a, 40, params=sampled_params(seed=7))
+    loop.add("b", b, 48, params=sampled_params(temperature=1.0, top_k=32, top_p=1.0, seed=123))
+    done = loop.run()
+    assert done["a"] == alone(a, 40, params=sampled_params(seed=7), spread=True)
+    assert done["b"] == alone(b, 48, params=sampled_params(temperature=1.0, top_k=32, top_p=1.0, seed=123), spread=True)
+    assert len(ext.batches) > 0
+    adapter, _, ext = make_adapter(2, spread=True, batch=True)
+    loop = BatchLoop(adapter)
+    loop.add("g", a, 30)
+    loop.add("s", b, 30, params=sampled_params(seed=99))
+    done = loop.run()
+    assert done["g"] == alone(a, 30, spread=True)
+    assert done["s"] == alone(b, 30, params=sampled_params(seed=99), spread=True)
+    assert len(ext.batches) > 0
+
+
+def test_no_device_mtp_lanes_batch_pass_falls_back_to_lane_steps() -> None:
+    """A lone request, a joining request's bootstrap, a short commit and a logprobs neighbour run lane passes; the
+    batch resumes once every live lane is back in a plain step."""
+
+    adapter, _, ext = make_adapter(2, batch=True)
+    loop = BatchLoop(adapter)
+    a, b, c, h = prompt(50, seed=1), prompt(300, seed=2), prompt(90, seed=4), prompt(45, seed=32)
+    loop.add("a", a, 9)
+    for _ in range(2):
+        loop.step()
+    assert ext.batches == []  # alone: the lane's own passes
+    loop.add("b", b, 60)
+    loop.cuts["b"] = 2
+    while "a" in loop.requests:
+        loop.step()
+    loop.step()
+    loop.add("c", c, 25)
+    done = loop.run()
+    assert done["a"] == reference(a, 9)
+    assert done["b"] == reference(b, 60)
+    assert done["c"] == reference(c, 25)
+    assert len(ext.batches) > 0
+    adapter, _, ext = make_adapter(2, batch=True)
+    loop = BatchLoop(adapter)
+    loop.add("a", a, 40)
+    loop.add("h", h, 6, params="host")
+    done = loop.run()
+    assert done["a"] == reference(a, 40) and done["h"] == reference(h, 6)
+    assert ext.items[1].chain.halves  # the logprobs lane ran half passes, never in a batch

@@ -225,6 +225,35 @@ class Qwen38MTPLaneDriver(Qwen38MTPDriver):
         self.stats.passes += 1
         return self.run
 
+    def batch_steppable(self, token: int, drafts: Sequence[int], position: int) -> bool:
+        """Whether :meth:`step` on these arguments would run a plain pass (what a batch pass takes over)."""
+
+        run, offered = self.run, self.offered
+        if self.sequence.failed or not self.sequence.active or self.chain.half is not None:
+            return False
+        if run is None or offered is None or position != self.position or token != run.next_tokens[0]:
+            return False
+        drafts = tuple(int(value) for value in drafts)
+        return bool(drafts) and drafts == offered[: len(drafts)]
+
+    def begin_batch_step(self, token: int, drafts: Sequence[int], position: int) -> None:
+        """:meth:`step` up to its device pass (the batch pass runs every lane's): the checks, the previous pass's rows
+        committed to the session."""
+
+        if not self.batch_steppable(token, drafts, position):
+            raise Qwen38ChatChainError(f"lane pass on {[token, *drafts]} at {position} is not a plain verify step")
+        self.session.committed.extend(self.run.rows)
+
+    def end_batch_step(self, record: Any, token: int, position: int) -> Qwen38MTPRun:
+        try:
+            self.run = self._run_from(record, token, position)
+        except BaseException:
+            self.sequence.failed = True
+            raise
+        self.offered = None
+        self.stats.passes += 1
+        return self.run
+
     def drop(self) -> None:
         """The request's lane is released: nothing runs (the next import overwrites the lane)."""
 
@@ -369,6 +398,38 @@ class Qwen38MTPLanes:
         self.slot_lane[slot] = lane
         return owner
 
+    @property
+    def batch_enabled(self) -> bool:
+        return getattr(self.ext, "batch_traces", None) is not None
+
+    def step_batch(self, steps: dict[int, tuple[int, Sequence[int], int]]) -> dict[int, Qwen38MTPRun] | None:
+        """Stage 2: ``steps`` = ``{lane: (token, drafts, position)}``, each a plain verify step of the lane's driver,
+        as one batch pass (``Qwen38ChainMTPLanes.run_batch``); None (nothing ran) when the batch does not serve them:
+        batching off, fewer than two lanes, a lane not in a plain step, or an owned lane outside ``steps``."""
+
+        if not self.batch_enabled or len(steps) < 2:
+            return None
+        for lane, owner in enumerate(self.owners):
+            if (owner is None) != (lane not in steps):
+                return None
+            if owner is not None and not owner.driver.batch_steppable(*steps[lane]):
+                return None
+        if not self.ext.batch_ready(list(steps)):
+            return None
+        drivers = {lane: self.owners[lane].driver for lane in steps}
+        for lane, (token, drafts, position) in steps.items():
+            drivers[lane].begin_batch_step(token, drafts, position)
+        try:
+            records = self.ext.run_batch(list(steps))
+        except BaseException:
+            self.failed = True
+            for driver in drivers.values():
+                driver.sequence.failed = True
+            raise
+        return {
+            lane: drivers[lane].end_batch_step(records[lane], steps[lane][0], steps[lane][2]) for lane in steps
+        }
+
     def release(self, slot: int) -> Qwen38MTPLaneOwner | None:
         lane = self.lane_of(slot)
         if lane is None:
@@ -402,7 +463,7 @@ class Qwen38MTPBatchForCausalLM(Qwen38ForCausalLM):
         # Sampled rows (top_k in [1, 32]) are the server's host loop and the host-decided split verify, as at B=1.
         if self.settings is None or self.settings.device_sampler:
             self.model_capabilities["max_device_top_k"] = MAX_TOP_K
-        self.counters = {"host_steps": 0, "ordinary_steps": 0, "verify_steps": 0}
+        self.counters = {"host_steps": 0, "ordinary_steps": 0, "verify_steps": 0, "batch_steps": 0}
         # Paged: the request the chain last prefilled (its lane owner) and its blocks; the chain's prefix may be
         # reused while that request lives, or after it while no lane has been handed one of its blocks (W14b's rule).
         self.chain_owner: Qwen38MTPLaneOwner | None = None
@@ -670,10 +731,14 @@ class Qwen38MTPBatchForCausalLM(Qwen38ForCausalLM):
                 return out
             self.counters["verify_steps"] += 1
             argmax = torch.full((rows, width), PLACEHOLDER_TOKEN_ID, dtype=torch.int32)
+            batched = self._verify_batch(owners, block, positions, valid, kinds, live)
             for row in live:
-                emitted = self._verify_row(
-                    owners[row], block[row], positions[row], valid[row], counts[row], kinds[row]
-                )
+                if batched is not None:
+                    emitted = batched[row]
+                else:
+                    emitted = self._verify_row(
+                        owners[row], block[row], positions[row], valid[row], counts[row], kinds[row]
+                    )
                 argmax[row, : len(emitted)] = torch.tensor(emitted, dtype=torch.int32)
             return spec_types().VerifyOutput(spec_mode=ACCEPT_MODE, argmax_ids=argmax)
         except Qwen38VLLMError:
@@ -697,6 +762,42 @@ class Qwen38MTPBatchForCausalLM(Qwen38ForCausalLM):
             raise Qwen38ChatChainError(f"half pass logits of {logits.numel()} entries, expected {VOCAB_SIZE}")
         logits[TOKENIZER_SIZE:] = float("-inf")
         return logits
+
+    def _verify_batch(
+        self,
+        owners: dict[int, Qwen38MTPLaneOwner],
+        block: list[list[int]],
+        positions: list[int],
+        valid: list[int],
+        kinds: dict[int, str],
+        live: list[int],
+    ) -> dict[int, tuple[int, ...]] | None:
+        """Stage 2: every live row a plain verify of its lane's offered drafts (in its pass loop's form) -> one batch
+        pass of the lanes (``Qwen38MTPLanes.step_batch``); None when the step is not one (the rows run one by one)."""
+
+        if not self.lanes.batch_enabled or len(live) < 2:
+            return None
+        steps: dict[int, tuple[int, list[int], int]] = {}
+        for row in live:
+            owner, count = owners[row], valid[row]
+            if not count or (kinds[row] == "sampled") != owner.driver.sampled:
+                return None
+            steps[owner.lane] = (int(block[row][0]), [int(value) for value in block[row][1 : count + 1]], positions[row])
+        started = {row: owners[row].timing.start() for row in live}
+        runs = self.lanes.step_batch(steps)
+        if runs is None:
+            return None
+        self.counters["batch_steps"] += 1
+        emitted: dict[int, tuple[int, ...]] = {}
+        for row in live:
+            owner = owners[row]
+            owner.timing.step_done(started[row])
+            owner.steps += 1
+            run = runs[owner.lane]
+            if any(not 0 <= value < TOKENIZER_SIZE for value in run.emitted):
+                raise Qwen38ChatChainError(f"lane {owner.lane} emitted {run.emitted}: an LM-head padding row")
+            emitted[row] = run.emitted
+        return emitted
 
     def _verify_row(
         self, owner: Qwen38MTPLaneOwner, block: list[int], position: int, valid: int, count: int, kind: str
@@ -817,7 +918,11 @@ class Qwen38MTPBatchForCausalLM(Qwen38ForCausalLM):
         if owner is not None:
             summary = owner.timing.summary()
             summary.update(
-                lane=owner.lane, lane_admission=owner.admission, steps=owner.steps, host_steps=owner.host_steps
+                lane=owner.lane,
+                lane_admission=owner.admission,
+                steps=owner.steps,
+                host_steps=owner.host_steps,
+                adapter_counters=dict(self.counters),
             )
             stats = owner.driver.stats.summary()
             logger.info("qwen38 MTP lane request (slot %d): %s, MTP %s", int(slot), summary, stats)

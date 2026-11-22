@@ -176,7 +176,7 @@ def test_fused_gdn_programs_serve_the_geometry_they_are_compiled_for(monkeypatch
 
     monkeypatch.setattr(gdn_step, "TP_SIZE", tp)
     served = tp == TP
-    lanes = served and tp == 4
+    lanes = served  # the plain lanes serve every width (M4 W14a)
     assert gdn_step.geometry_admitted() is served and gdn_step.geometry_admitted(tp) is served
     assert gdn_step.lanes_admitted() is lanes
     assert gdn_rows_wrap.geometry_admitted() is served and gdn_rows_scan.geometry_admitted() is served

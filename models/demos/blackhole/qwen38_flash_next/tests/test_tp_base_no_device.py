@@ -78,12 +78,12 @@ def test_the_process_width_drives_the_mesh_and_the_fake() -> None:
 
 
 def test_tp4_only_features_refuse_elsewhere() -> None:
-    # MTP drafting serves at every TP (U6); the concurrent lanes stay TP4 only.
+    # MTP drafting serves at every TP (U6), the plain concurrent lanes too (M4 W14a); the MTP lanes stay TP4 only.
     if TP_SIZE == 4:
-        require_tp4("concurrent lanes")
+        require_tp4("MTP lanes")
     else:
-        with pytest.raises(Qwen38TPUnsupported, match=rf"concurrent lanes runs only on the TP4 .* TP{TP_SIZE}"):
-            require_tp4("concurrent lanes")
+        with pytest.raises(Qwen38TPUnsupported, match=rf"MTP lanes runs only on the TP4 .* TP{TP_SIZE}"):
+            require_tp4("MTP lanes")
 
 
 def test_tp_collectives_are_the_identity_at_tp1_and_the_collective_elsewhere() -> None:

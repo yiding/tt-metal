@@ -15,18 +15,13 @@ import pytest
 # MTP drafting itself serves at every TP (U6): its verify / draft / rows / long-chunk modules run at every width.
 TP4_ONLY_TEST_MODULES = frozenset(
     {
-        "test_batched_lanes_gdn_no_device",
-        "test_batched_lanes_no_device",
         "test_candidate_distributions_no_device",
-        "test_gdn_lanes_device",
-        "test_lane_lifecycle_no_device",
         "test_mtp_lanes_no_device",
         "test_mtp_sampled_session_no_device",
         "test_qwen38_lanes_server_no_device",
         "test_qwen38_mtp_device_accept_no_device",
         "test_speculative_sampling_no_device",
         "test_ttnn_prefill_slab_no_device",
-        "test_ttnn_qsa_lanes_no_device",
     }
 )
 

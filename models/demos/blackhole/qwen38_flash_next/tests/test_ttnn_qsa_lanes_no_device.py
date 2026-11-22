@@ -49,6 +49,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import (
     Qwen38TTNNDevicePositionRow,
 )
 from models.demos.blackhole.qwen38_flash_next.ttnn.qsa import (
+    KV_ROW_WIDTH,
     CACHE_WRITE_ROWS,
     COMPRESS_RATIO,
     HEAD_DIM,
@@ -126,14 +127,14 @@ def _weights(generator) -> Qwen38TTNNQSAWeights:
         qg=_dram_sharded_weight(
             randn(1, 1, HIDDEN_SIZE, TP * 2 * LOCAL_QUERY_WIDTH, scale=0.02), 3, HIDDEN_SIZE, 2 * LOCAL_QUERY_WIDTH
         ),
-        k_pair_grouped=sharded(randn(1, 1, HIDDEN_SIZE, TP * HEAD_DIM, scale=0.02), 3),
-        v_pair_grouped=sharded(randn(1, 1, HIDDEN_SIZE, TP * HEAD_DIM, scale=0.02), 3),
+        k_pair_grouped=sharded(randn(1, 1, HIDDEN_SIZE, TP * qsa_module.LOCAL_KV_WIDTH, scale=0.02), 3),
+        v_pair_grouped=sharded(randn(1, 1, HIDDEN_SIZE, TP * qsa_module.LOCAL_KV_WIDTH, scale=0.02), 3),
         out=_dram_sharded_weight(
             randn(1, 1, TP * LOCAL_QUERY_WIDTH, HIDDEN_SIZE, scale=0.02), 2, LOCAL_QUERY_WIDTH, HIDDEN_SIZE
         ),
         q_norm=replicated(1.0 + randn(1, 1, 1, HEAD_DIM, scale=0.1), BF16),
         k_norm=replicated(1.0 + randn(1, 1, 1, HEAD_DIM, scale=0.1), BF16),
-        index_q=sharded(randn(1, 1, HIDDEN_SIZE, TP * INDEX_HEAD_DIM, scale=0.02), 3),
+        index_q=sharded(randn(1, 1, HIDDEN_SIZE, qsa_module.INDEX_QUERY_HEADS * INDEX_HEAD_DIM, scale=0.02), 3),
         index_k=replicated(randn(1, 1, HIDDEN_SIZE, INDEX_HEAD_DIM, scale=0.02), BF16),
         index_q_norm=replicated(1.0 + randn(1, 1, 1, INDEX_HEAD_DIM, scale=0.1), BF16),
         index_k_norm=replicated(1.0 + randn(1, 1, 1, INDEX_HEAD_DIM, scale=0.1), BF16),
@@ -157,7 +158,7 @@ class _Layer:
         )
         self.position_constants = Qwen38TTNNQSAPositionConstants.build(self.mesh, self.contract, BLOCKS)
         self.chunk_constants = Qwen38TTNNQSAChunkConstants.build(self.mesh, self.contract, BLOCKS)
-        self.kv_host = torch.randn(1, TP, ALLOCATED_CONTEXT, 2 * HEAD_DIM, generator=self.generator).to(torch.bfloat16)
+        self.kv_host = torch.randn(1, TP, ALLOCATED_CONTEXT, KV_ROW_WIDTH, generator=self.generator).to(torch.bfloat16)
         self.compressed_host = torch.cat(
             [
                 torch.randn(1, 1, BLOCKS, INDEX_HEAD_DIM, generator=self.generator).to(torch.bfloat16),
@@ -174,7 +175,7 @@ class _Layer:
         for host, target in (
             (self.kv_host.repeat(1, 1, lanes, 1), state.packed_kv_cache),
             (self.compressed_host.repeat(lanes, TP, 1, 1), state.compressed_index_cache),
-            (torch.zeros(1, TP * lanes, CACHE_WRITE_ROWS, 2 * HEAD_DIM), state.kv_staging),
+            (torch.zeros(1, TP * lanes, CACHE_WRITE_ROWS, KV_ROW_WIDTH), state.kv_staging),
             (torch.zeros(1, TP * lanes, CACHE_WRITE_ROWS, INDEX_HEAD_DIM), state.raw_key_ring),
         ):
             copy(sharded(host, 1), target)
@@ -230,11 +231,10 @@ def _lane_view(name: str, shard: torch.Tensor, lane: int, position: int) -> torc
     return shard[:, :, start : start + CACHE_WRITE_ROWS]
 
 
-# The lane body (batched decode) is TP4 only: at TP2/TP1 the module refuses a lane state (qsa.require_tp4_body).
-tp4_only = pytest.mark.skipif(TP != 4, reason="the QSA lane body is TP4 only (hybrid TP2/TP1 serves one stream)")
+# The plain lane body (batched decode, MTP off) serves at every TP (M4 W14a); the MTP lanes verify body stays TP4
+# only (test_mtp_lanes_no_device).
 
 
-@tp4_only
 @pytest.mark.parametrize(
     "lanes,indexer_form", [(1, "wide"), (2, "wide"), (4, "wide"), (8, "wide"), (2, "per_lane"), (8, "per_lane")]
 )
@@ -255,7 +255,7 @@ def test_lane_body_rows_and_regions_are_bitwise_the_one_row_steps(fake, lanes: i
         for host, target in (
             (layer.kv_host, generic.packed_kv_cache),
             (layer.compressed_host.expand(1, TP, -1, -1), generic.compressed_index_cache),
-            (torch.zeros(1, TP, CACHE_WRITE_ROWS, 2 * HEAD_DIM), generic.kv_staging),
+            (torch.zeros(1, TP, CACHE_WRITE_ROWS, KV_ROW_WIDTH), generic.kv_staging),
             (torch.zeros(1, TP, CACHE_WRITE_ROWS, INDEX_HEAD_DIM), generic.raw_key_ring),
         ):
             copy(sharded(host, 1), target)
@@ -346,11 +346,11 @@ def test_lane_body_rows_and_regions_are_bitwise_the_one_row_steps(fake, lanes: i
     lane_constants.deallocate()
 
 
-@tp4_only
 def test_the_fused_lane_body_takes_its_score_windows_from_qsa_score_merge(expect_error, fake, monkeypatch) -> None:
     """The fused lane body is bound only with qsa_score_merge's score windows, under every admitted switch subset."""
 
     names = model_module.QSA_LANE_FUSED_KERNELS
+    merge_admitted = TP in fused.registry.TP_ADMITTED["qsa_score_merge"]
     weights = _weights(torch.Generator().manual_seed(7))
     bodies = []
     for mask in range(1 << len(names)):
@@ -367,23 +367,25 @@ def test_the_fused_lane_body_takes_its_score_windows_from_qsa_score_merge(expect
         )
         windows = layer._lane_score_rows_of is fused.qsa_block.lane_score_rows_of
         body = getattr(layer.forward_decode_lanes, "func", None) is Qwen38TTNNQSA._forward_decode_lanes_fused
-        assert windows == ("qsa_score_merge" not in off), off
+        assert windows == (merge_admitted and "qsa_score_merge" not in off), off
         assert windows or not body, off
         bodies.append(body)
-    assert any(bodies) and not all(bodies), bodies
+    if merge_admitted:
+        assert any(bodies) and not all(bodies), bodies
+    else:  # TP1: qsa_score_merge (and qsa_widen_partial) are not admitted, so the composed lane body serves
+        assert not any(bodies), bodies
 
 
-@tp4_only
 def test_lane_state_contract_and_the_entry_point_run_the_layer(expect_error, fake) -> None:
     layer = _Layer()
     qsa = layer.qsa
     state = qsa.allocate_lane_state(8)
     assert state.lanes == 8 and state.layer_index == LAYER
-    assert state.packed_kv_cache.shape == (1, 1, 8 * ALLOCATED_CONTEXT, 2 * HEAD_DIM)
+    assert state.packed_kv_cache.shape == (1, 1, 8 * ALLOCATED_CONTEXT, KV_ROW_WIDTH)
     assert state.packed_kv_cache.layout == ROW_MAJOR and state.packed_kv_cache.dtype is BF16
     assert state.compressed_index_cache.shape == (8, 1, BLOCKS + 32, INDEX_HEAD_DIM)
     assert state.compressed_index_cache_flat.shape == (1, 1, 8 * (BLOCKS + 32), INDEX_HEAD_DIM)
-    assert state.kv_staging.shape == (1, 8, CACHE_WRITE_ROWS, 2 * HEAD_DIM) and state.kv_staging.layout == TILE
+    assert state.kv_staging.shape == (1, 8, CACHE_WRITE_ROWS, KV_ROW_WIDTH) and state.kv_staging.layout == TILE
     assert state.raw_key_ring.shape == (1, 8, CACHE_WRITE_ROWS, INDEX_HEAD_DIM)
     # The flat view reads the users back to back: user u's rows are rows [u*R, (u+1)*R) of the view.
     layer.write_lanes(state)
@@ -506,8 +508,9 @@ def test_lane_body_is_the_decode_walk_on_the_lane_layout_and_the_other_bodies_ar
     assert "state.compressed_index_cache_flat" in score_source and "cache_batch_idx=lane" in score_source
     assert (
         'lane_constants.indexer_form == "wide"' in score_source
-        and _ttnn_op_walk("_score_blocks_lanes").count("all_reduce") == 1
-    )
+        and "_sum_over_tp(score_rows, self.collective_topology)" in score_source
+        and "all_reduce" not in _ttnn_op_walk("_score_blocks_lanes")
+    )  # the generic body's TP sum (TP4: all_reduce, TP2: gather + add, TP1: identity) since W14a
     materialize = _ttnn_op_walk("_materialize_rows_lanes")
     assert materialize == [
         "topk_large_indices",
@@ -575,7 +578,7 @@ def _canonicalize_on_contract_mesh(tensor) -> None:
 @pytest.mark.parametrize(
     ("shape", "layout", "distribution"),
     (
-        ((1, 1, CACHE_WRITE_ROWS, 2 * HEAD_DIM), ROW_MAJOR, (TP,)),  # the host fill's flat form, retagged
+        ((1, 1, CACHE_WRITE_ROWS, KV_ROW_WIDTH), ROW_MAJOR, (TP,)),  # the host fill's flat form, retagged
         ((1, 1, BLOCKS, INDEX_HEAD_DIM), TILE, (1, TP)),  # the device fill's 2-D form, kept
     ),
 )
@@ -592,7 +595,18 @@ def test_zero_allocation_admits_the_host_and_the_device_fill_topologies(
     assert [type(item).__name__ for item in topology.placements()] == ["PlacementReplicate"] * 2
 
 
-@pytest.mark.parametrize("distribution", ((TP,), (1, TP)))
+@pytest.mark.parametrize(
+    "distribution",
+    (
+        (TP,),
+        pytest.param(
+            (1, TP),
+            # at TP1 the 2-D form's shard runs over a one-device axis: every device holds the whole tensor, so it is
+            # not a sharded topology (the 1-D case above still pins the refusal)
+            marks=pytest.mark.skipif(TP == 1, reason="a shard over a one-device mesh axis is a replicate"),
+        ),
+    ),
+)
 def test_zero_allocation_refuses_a_sharded_topology(expect_error, monkeypatch, distribution) -> None:
     patch_ttnn(monkeypatch, make_qsa_ttnn(), qsa_module)
     tensor = FakeTensor([torch.zeros(1, 1, 32, 128, dtype=torch.bfloat16) for _ in range(TP)], BF16)

@@ -17,7 +17,8 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import TP4_ONLY_FEA
 
 def test_the_mtp_layer_is_flat_moe_layer_48_and_mtp_drafting_is_not_tp4_only() -> None:
     assert hybrid.MTP_MOE_LAYER == moe_layer_number("mtp", 0) == 48
-    assert "MTP drafting" not in TP4_ONLY_FEATURES and "concurrent lanes" in TP4_ONLY_FEATURES
+    assert "MTP drafting" not in TP4_ONLY_FEATURES and "MTP lanes" in TP4_ONLY_FEATURES
+    assert "concurrent lanes" not in TP4_ONLY_FEATURES  # the plain lanes serve at every TP (M4 W14a)
 
 
 @pytest.mark.parametrize("tp", (1, 2))

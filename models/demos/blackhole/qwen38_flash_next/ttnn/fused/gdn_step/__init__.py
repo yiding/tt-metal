@@ -250,10 +250,11 @@ def geometry_admitted(tp_size: int | None = None, kernel_tp=KERNEL_TP) -> bool:
 
 
 def lanes_admitted() -> bool:
-    """Whether the batched-lanes body may bind the fused step: lanes are TP4-only (``require_tp4`` refuses them at
-    TP1 / TP2), so the step's rows > 1 lane form binds only on the TP4 geometry."""
+    """Whether the batched-lanes body may bind the fused step: its rows > 1 form is the 1-row step's per-item program
+    over (lane, value head) items (``split_work`` deals them over the grid, several per core when they outnumber it),
+    so it binds wherever the 1-row step's geometry does (M4 W14a: TP2 / TP1 lanes; TP4 unchanged)."""
 
-    return geometry_admitted() and GEOMETRY.tp == 4
+    return geometry_admitted()
 
 
 def admits(gdn, projected, window, state) -> bool:

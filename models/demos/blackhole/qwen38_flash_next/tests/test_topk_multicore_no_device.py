@@ -81,15 +81,17 @@ def _calls(function, name: str) -> list[ast.Call]:
 @pytest.mark.parametrize(
     "site, splits",
     [
-        ("_materialize_row_fused", "self._topk_row_splits(rows)"),
+        # the fused row: the shared call (the lanes take the 1-row splits per row under qsa.LANES_AS_DECODE), and the
+        # per-lane-row call of LANES_AS_DECODE's own bounds (M4 W14a)
+        ("_materialize_row_fused", ("self._topk_row_splits(1)", "self._topk_row_splits(rows, lanes=lanes)")),
         ("_materialize_row_generic", "self._topk_row_splits(1)"),
         ("_materialize_rows_chunk", "splits"),
     ],
 )
 def test_no_device_decode_verify_draft_sites_pass_the_split(site, splits) -> None:
-    (call,) = _calls(getattr(Qwen38TTNNQSA, site), "topk_large_indices")
-    (keyword,) = [k for k in call.keywords if k.arg == "num_row_splits"]
-    assert ast.unparse(keyword.value) == splits
+    calls = _calls(getattr(Qwen38TTNNQSA, site), "topk_large_indices")
+    found = sorted(ast.unparse(k.value) for call in calls for k in call.keywords if k.arg == "num_row_splits")
+    assert len(found) == len(calls) and found == sorted(splits if isinstance(splits, tuple) else (splits,))
 
 
 def test_no_device_only_the_verify_passes_live_rows_and_other_sites_are_unsplit() -> None:

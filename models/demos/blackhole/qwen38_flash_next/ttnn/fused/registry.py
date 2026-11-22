@@ -68,7 +68,9 @@ TP_ADMITTED: dict[str, frozenset[int]] = {}
 # device): the decode step, the 32-row wrap (gdn_pre_rows / gdn_post_rows around the public recurrence) and the
 # verify-rows fold, proven against the tt/ oracle (and the wrap against its chain: bitwise but for the log decay g,
 # whose softplus tt-metal has since rewritten) at TP1 / TP2 on the simulators and the p150s; TP4 bitwise unchanged
-# (notes: 2026-11-18 - q38fn fused gdn). The fold's lanes form stays TP4-only (gdn_step.lanes_admitted).
+# (notes: 2026-11-18 - q38fn fused gdn). The step's lanes form (the plain batched lanes, rows = B) serves at every width
+# since M4 W14a (proof: tests/test_gdn_lanes_device.py at TP2 / TP1); the fold's lanes form is capped per TP
+# (gdn_rows_scan.MAX_LANES_BY_TP) and serves only the TP4 MTP lanes.
 TP_ADMITTED["gdn_step"] = frozenset({1, 2, 4})
 TP_ADMITTED["gdn_rows_wrap"] = frozenset({1, 2, 4})
 TP_ADMITTED["gdn_rows_scan"] = frozenset({1, 2, 4})

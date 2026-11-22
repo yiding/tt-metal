@@ -41,7 +41,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import (
 QSA_LAYERS = LAYER_PATTERN.count("full_attention")
 GDN_LAYERS = LAYER_PATTERN.count("linear_attention")
 RING_SLOTS = GDN_LAYERS * gdn_module.CONV_KERNEL_SIZE
-KV_WIDTH = 2 * qsa_module.HEAD_DIM
+KV_WIDTH = qsa_module.KV_ROW_WIDTH
 RECURRENT_ROWS = gdn_module.VALUE_HEADS_PER_DEVICE * gdn_module.HEAD_DIM
 # ``ttnn.concat`` inputs per launch (the 144 ring slots concatenate as a two-level tree).
 CONCAT_FAN_IN = 32

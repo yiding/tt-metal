@@ -176,6 +176,17 @@ TOPK_MULTICORE_OVERRIDE = int(_TOPK_MULTICORE_ENV) if _TOPK_MULTICORE_ENV not in
 TOPK_MULTICORE_ROLES = {
     role: os.environ.get(f"QWEN38_TOPK_MULTICORE_{role.upper()}", "1") != "0" for role in ("decode", "verify", "draft")
 }
+# The plain batched lanes as B 1-row decode steps (M4 W14a, [[2026-11-22 - q38fn lanes tp2]]): each lane's row is
+# computed as its own 1-row step computes it, so a lane's tokens are bitwise those of a separate 1-row run:
+# * per-row search bounds: lane u's indexer call and its block top-k take lane u's own bound (topk_bound_value of P_u,
+#   ``Qwen38TTNNQSA*LaneInputs.topk_valid_lengths``) instead of the largest lane's (the multi-core top-k deals a row's
+#   chunks by its bound, so a larger bound can reorder tied blocks); the top-k runs once per lane row;
+# * the 1-row split counts: the block top-k's ``num_row_splits`` and sparse_sdpa's ``num_key_splits`` per lane row
+#   are the 1-row decode step's (32 / 16; the ops cap them at grid / rows);
+# * the per-lane indexer form by default (the wide form scores every lane's whole allocated row, unbounded).
+# Default on at TP1 / TP2; TP4's lanes keep their measured form (the largest lane's bound, the multi-row counts, the
+# wide indexer) unless ``QWEN38_LANES_AS_DECODE=1``; ``=0`` switches it off everywhere.
+LANES_AS_DECODE = os.environ.get("QWEN38_LANES_AS_DECODE", "1" if TP_SIZE != 4 else "0") != "0"
 
 
 def topk_row_splits(rows: int, role: str) -> int | None:
@@ -266,8 +277,8 @@ ALL_ONES_U32 = 0xFFFFFFFF
 
 
 def require_tp4_body(body: str) -> None:
-    """The MTP verify and the batched-lane bodies (and their fused programs) are built for TP4 only: at TP2/TP1 they
-    refuse cleanly (hybrid mode serves text prefill and single-stream decode)."""
+    """The MTP lanes verify body (and its fused programs) is built for TP4 only: at TP2/TP1 it refuses cleanly. The
+    plain batched-lane body (MTP off) serves at every TP (M4 W14a)."""
 
     if TP_SIZE != 4:
         raise NotImplementedError(f"the QSA {body} is TP4 only; this process runs QWEN38_TP={TP_SIZE}")
@@ -1297,6 +1308,24 @@ def topk_search_bound_row(position_row, *, blocks: int, rows: int = 1):
     bound = topk_search_bound(largest, blocks=blocks, rows=rows)
     _deallocate(largest)
     return bound
+
+
+def topk_search_bounds_lanes(position_row, *, lanes: int, blocks: int) -> tuple[Any, ...]:
+    """:func:`topk_search_bound` of each lane's own position: lane u's UINT32 ROW_MAJOR ``[1,1,1,1]`` bound from entry
+    u of the ``[1,1,1,32]`` position row (a slice, then the 1-row step's four ops), derived in the trace."""
+
+    bounds = []
+    for lane in range(lanes):
+        scalar = ttnn.slice(position_row, (0, 0, 0, lane), (1, 1, 1, lane + 1), memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        bounds.append(topk_search_bound(scalar, blocks=blocks))
+        _deallocate(scalar)
+    return tuple(bounds)
+
+
+def _lane_bound(lanes, lane: int):
+    """Lane ``lane``'s search bound: its own (LANES_AS_DECODE's ``topk_valid_lengths``) or the shared largest one."""
+
+    return lanes.topk_valid_lengths[lane] if lanes.topk_valid_lengths else lanes.topk_valid_length
 
 
 def _indexer_bound(bound) -> dict[str, Any]:
@@ -2342,9 +2371,12 @@ class Qwen38TTNNQSALaneInputs:
     # The block top-k's device search bound (TOPK_BOUND), UINT32 ROW_MAJOR [1,1,1,1]: topk_bound_value of the
     # largest lane position (pad lanes repeat lane 0's), one bound for all 32 rows; None searches the whole row.
     topk_valid_length: Any = None
+    # LANES_AS_DECODE: lane u's own bound (topk_bound_value of P_u), one UINT32 [1,1,1,1] per lane; () uses the above.
+    topk_valid_lengths: tuple[Any, ...] = ()
 
     def deallocate(self) -> None:
         _deallocate(
+            *self.topk_valid_lengths,
             self.kv_row_start_row,
             *self.kv_row_start_lanes,
             self.block_index_i32,
@@ -2375,9 +2407,11 @@ class Qwen38TTNNQSAFusedLaneInputs:
     row_keep_bits: Any
     row_fill: Any
     topk_valid_length: Any = None  # as Qwen38TTNNQSALaneInputs.topk_valid_length
+    topk_valid_lengths: tuple[Any, ...] = ()  # as Qwen38TTNNQSALaneInputs.topk_valid_lengths
 
     def deallocate(self) -> None:
         _deallocate(
+            *self.topk_valid_lengths,
             self.kv_block_start,
             self.kv_row_hit,
             self.indexer_neg_mask,
@@ -4498,9 +4532,14 @@ class Qwen38TTNNQSA:
             return "draft"
         return "decode" if rows == 1 or lanes else "verify"
 
-    def _topk_row_splits(self, rows: int, *, verify: bool = False) -> int | None:
+    def _topk_row_splits(self, rows: int, *, verify: bool = False, lanes: bool = False) -> int | None:
         """The block top-k's ``num_row_splits`` for this layer: a 1-row decode / draft step, or (``verify``) the MTP
-        verify's live rows. Multi-row calls that are not a verify (prefill chunks, batched decode) stay unsplit."""
+        verify's live rows. Multi-row calls that are not a verify (prefill chunks) stay unsplit. The batched lanes
+        (``lanes``: one row per conversation) take the 1-row step's splits per row, so each lane's row is dealt as its
+        1-row step deals it (W14a: lane rows bitwise the 1-row steps; the op caps the splits at grid / rows)."""
+
+        if lanes and not verify and LANES_AS_DECODE:
+            rows = 1
 
         if self.weights.source_kind == "mtp":
             role = "draft"
@@ -5360,17 +5399,42 @@ class Qwen38TTNNQSA:
         _require_shape(masked, (1, 1, 1, self.allocated_compressed_blocks), "masked QSA block scores")
         return masked
 
-    def _materialize_row_fused(self, masked_scores, position, *, rows: int = 1, block_offsets=None):
+    def _materialize_row_fused(self, masked_scores, position, *, rows: int = 1, block_offsets=None, lanes: bool = False):
         """The top-k, then the fused selection row (ttnn/fused/qsa_block.selection_row) in place of the integer chain
         of :meth:`_materialize_row_generic`.  ``rows`` valid rows; ``block_offsets`` the offsets row(s) the expanded
         ids take (the module's one row by default; the lanes pass their per-lane rows, row u = offsets + u * C)."""
 
-        block_ids = ttnn.experimental.topk_large_indices(
-            masked_scores,
-            k=BLOCK_TOPK,
-            num_row_splits=self._topk_row_splits(rows),
-            **_topk_bound(position.topk_valid_length),
-        )
+        if lanes and getattr(position, "topk_valid_lengths", ()):
+            # LANES_AS_DECODE: lane u's row is searched as its own 1-row step searches it (its bound, 1-row splits)
+            row_ids = []
+            for lane in range(rows):
+                row = ttnn.slice(
+                    masked_scores,
+                    (0, 0, lane, 0),
+                    (1, 1, lane + 1, self.allocated_compressed_blocks),
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                )
+                row_ids.append(
+                    ttnn.experimental.topk_large_indices(
+                        row,
+                        k=BLOCK_TOPK,
+                        num_row_splits=self._topk_row_splits(1),
+                        **_topk_bound(position.topk_valid_lengths[lane]),
+                    )
+                )
+                _deallocate(row)
+            block_ids = (
+                row_ids[0] if rows == 1 else ttnn.concat(row_ids, dim=2, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            )
+            if rows > 1:
+                _deallocate(*row_ids)
+        else:
+            block_ids = ttnn.experimental.topk_large_indices(
+                masked_scores,
+                k=BLOCK_TOPK,
+                num_row_splits=self._topk_row_splits(rows, lanes=lanes),
+                **_topk_bound(position.topk_valid_length),
+            )
         _deallocate(masked_scores)
         _require_shape(block_ids, (1, 1, rows, BLOCK_TOPK), "top-k QSA block IDs")
         sparse_indices = self._selection_row_fused(
@@ -5461,7 +5525,8 @@ class Qwen38TTNNQSA:
             scale=HEAD_DIM**-0.5,
             k_chunk_size=ttnn.TILE_SIZE,
             compute_kernel_config=self.compute_config,
-            num_key_splits=sdpa_key_splits(rows, self._sdpa_role(rows, lanes=lanes)),
+            # the lanes deal each row's keys as its 1-row step does (W14a: rows bitwise the 1-row steps)
+            num_key_splits=sdpa_key_splits(1 if lanes and LANES_AS_DECODE else rows, self._sdpa_role(rows, lanes=lanes)),
         )
         _deallocate(sparse_query)
         attention_ws = self._post_attention_fused(
@@ -7180,7 +7245,6 @@ class Qwen38TTNNQSA:
         ``kv_scratch_rows`` (a multiple of 32) appends that many rows past the last lane's KV region: the MTP lanes
         verify's redirect target for an inactive lane's block writes (the plain lane body never addresses them)."""
 
-        require_tp4_body("lane state")
         lanes = require_lane_count(lanes, label="QSA lane count")
         if isinstance(kv_scratch_rows, bool) or type(kv_scratch_rows) is not int or kv_scratch_rows < 0:
             raise ValueError(f"QSA lane KV scratch rows must be a non-negative int, got {kv_scratch_rows!r}")
@@ -7200,11 +7264,11 @@ class Qwen38TTNNQSA:
             epoch=epoch,
             lanes=lanes,
             packed_kv_cache=self._allocate_pair_grouped(
-                (1, 1, lanes * self.allocated_context + kv_scratch_rows, 2 * HEAD_DIM), layout=ttnn.ROW_MAJOR_LAYOUT
+                (1, 1, lanes * self.allocated_context + kv_scratch_rows, KV_ROW_WIDTH), layout=ttnn.ROW_MAJOR_LAYOUT
             ),
             compressed_index_cache=compressed,
             compressed_index_cache_flat=flat,
-            kv_staging=self._allocate_pair_grouped((1, lanes, CACHE_WRITE_ROWS, 2 * HEAD_DIM), layout=ttnn.TILE_LAYOUT),
+            kv_staging=self._allocate_pair_grouped((1, lanes, CACHE_WRITE_ROWS, KV_ROW_WIDTH), layout=ttnn.TILE_LAYOUT),
             raw_key_ring=self._allocate_replicated_tile_zeros((1, lanes, CACHE_WRITE_ROWS, INDEX_HEAD_DIM)),
             kv_scratch_rows=kv_scratch_rows,
         )
@@ -7268,7 +7332,7 @@ class Qwen38TTNNQSA:
             (
                 "packed QSA lane cache",
                 state.packed_kv_cache,
-                (1, 1, lanes * self.allocated_context + state.kv_scratch_rows, 2 * HEAD_DIM),
+                (1, 1, lanes * self.allocated_context + state.kv_scratch_rows, KV_ROW_WIDTH),
             ),
             ("compressed lane index cache", state.compressed_index_cache, (lanes, 1, rows, INDEX_HEAD_DIM)),
             (
@@ -7276,7 +7340,7 @@ class Qwen38TTNNQSA:
                 state.compressed_index_cache_flat,
                 (1, 1, lanes * rows, INDEX_HEAD_DIM),
             ),
-            ("QSA lane KV staging", state.kv_staging, (1, lanes, CACHE_WRITE_ROWS, 2 * HEAD_DIM)),
+            ("QSA lane KV staging", state.kv_staging, (1, lanes, CACHE_WRITE_ROWS, KV_ROW_WIDTH)),
             ("QSA lane raw-key ring", state.raw_key_ring, (1, lanes, CACHE_WRITE_ROWS, INDEX_HEAD_DIM)),
         )
         for label, tensor, shape in expected:
@@ -7513,7 +7577,7 @@ class Qwen38TTNNQSA:
                     cache_batch_idx=lane,
                     compute_kernel_config=self.indexer_compute_config,
                     seq_shard_axes=[STAGING_AXIS],
-                    **_indexer_bound(lanes.topk_valid_length),
+                    **_indexer_bound(_lane_bound(lanes, lane)),
                 )
                 lane_rows.append(
                     ttnn.slice(
@@ -7538,13 +7602,8 @@ class Qwen38TTNNQSA:
             replicated_reference=state.compressed_index_cache,
             expected_shape=(1, 1, MAX_LANES, blocks),
         )
-        scores = ttnn.all_reduce(
-            score_rows,
-            cluster_axis=TP_AXIS,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            topology=self.collective_topology,
-        )
-        _deallocate(score_rows)
+        # the TP sum of the generic body (_score_blocks_generic): TP2's gather + add, TP1's identity (W14a)
+        scores = _sum_over_tp(score_rows, self.collective_topology)
         self.mesh_contract.validate_tensor(scores, placement=TensorPlacement.REPLICATED)
         masked = ttnn.add(
             scores,
@@ -7604,7 +7663,7 @@ class Qwen38TTNNQSA:
         count = state.lanes
         packed_rows = ttnn.concat([value, key], dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         _deallocate(value, key)
-        _require_shape(packed_rows, (1, 1, MAX_LANES, 2 * HEAD_DIM), "packed QSA lane KV rows")
+        _require_shape(packed_rows, (1, 1, MAX_LANES, KV_ROW_WIDTH), "packed QSA lane KV rows")
         # Staging row P_u % 32 of lane u <- its packed row (the selection matmul and the keep column, in place on
         # the TILE staging), then one untilize of every lane's tile feeds the per-lane ROW_MAJOR slab writes at
         # row u*C + (P_u & ~31), read on device from the lane's metadata scalar.
@@ -7615,7 +7674,7 @@ class Qwen38TTNNQSA:
             compute_kernel_config=self.compute_config,
         )
         _deallocate(packed_rows)
-        _require_shape(placed, (1, count, CACHE_WRITE_ROWS, 2 * HEAD_DIM), "placed packed QSA lane KV")
+        _require_shape(placed, (1, count, CACHE_WRITE_ROWS, KV_ROW_WIDTH), "placed packed QSA lane KV")
         kept = ttnn.multiply(state.kv_staging, lanes.kv_keep_col, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         staged = ttnn.add(kept, placed, output_tensor=state.kv_staging, fast_and_approximate_mode=False)
         if _tensor_key(staged) != _tensor_key(state.kv_staging):
@@ -7632,7 +7691,7 @@ class Qwen38TTNNQSA:
         count = state.lanes
         slabs = ttnn.to_layout(staging_tiled, ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         _retag_tensor(slabs, reference=state.packed_kv_cache, shard_dim=1)
-        _require_shape(slabs, (1, count, CACHE_WRITE_ROWS, 2 * HEAD_DIM), label)
+        _require_shape(slabs, (1, count, CACHE_WRITE_ROWS, KV_ROW_WIDTH), label)
         for lane in range(count):
             slab = (
                 slabs
@@ -7640,7 +7699,7 @@ class Qwen38TTNNQSA:
                 else ttnn.slice(
                     slabs,
                     (0, lane, 0, 0),
-                    (1, lane + 1, CACHE_WRITE_ROWS, 2 * HEAD_DIM),
+                    (1, lane + 1, CACHE_WRITE_ROWS, KV_ROW_WIDTH),
                     memory_config=ttnn.DRAM_MEMORY_CONFIG,
                 )
             )
@@ -7932,7 +7991,7 @@ class Qwen38TTNNQSA:
         dram = ttnn.DRAM_MEMORY_CONFIG
         packed_tiled = ttnn.concat([value, key], dim=3, memory_config=dram)
         _deallocate(value, key)
-        _require_shape(packed_tiled, (1, 1, CHUNK_ROWS, 2 * HEAD_DIM), "packed QSA lane verify KV rows")
+        _require_shape(packed_tiled, (1, 1, CHUNK_ROWS, KV_ROW_WIDTH), "packed QSA lane verify KV rows")
         looked_up = ttnn.embedding(
             inputs.kv_read_indices,
             state.packed_kv_cache,
@@ -7942,8 +8001,8 @@ class Qwen38TTNNQSA:
         )
         resident = ttnn.unsqueeze_to_4D(looked_up) if len(looked_up.shape) == 3 else looked_up
         _retag_tensor(resident, reference=state.packed_kv_cache, shard_dim=1)
-        _require_shape(resident, (1, 1, count * CACHE_WRITE_ROWS, 2 * HEAD_DIM), "resident QSA lane KV block rows")
-        blocks = ttnn.experimental.view(resident, (1, count, CACHE_WRITE_ROWS, 2 * HEAD_DIM))
+        _require_shape(resident, (1, 1, count * CACHE_WRITE_ROWS, KV_ROW_WIDTH), "resident QSA lane KV block rows")
+        blocks = ttnn.experimental.view(resident, (1, count, CACHE_WRITE_ROWS, KV_ROW_WIDTH))
         _retag_tensor(blocks, reference=state.packed_kv_cache, shard_dim=1)
         kept = ttnn.multiply(blocks, inputs.stage_keep, memory_config=dram)
         _deallocate(resident)  # the 4D owner of the lookup's buffer (the lane view shares it)
@@ -8082,12 +8141,7 @@ class Qwen38TTNNQSA:
 
         _require_shape(hidden_lanes, (1, 1, rows, HIDDEN_SIZE // TP_SIZE), "QSA lane hidden rows")
         self.mesh_contract.validate_tensor(hidden_lanes, placement=TensorPlacement.HIDDEN_SHARDED, shard_dim=3)
-        full_hidden = ttnn.all_gather(
-            hidden_lanes,
-            dim=3,
-            cluster_axis=TP_AXIS,
-            memory_config=self.hidden_act_memory_config,
-        )
+        full_hidden = _gather_hidden(hidden_lanes, self.hidden_act_memory_config)  # TP1: a copy (W14a)
         _require_shape(full_hidden, (1, 1, rows, HIDDEN_SIZE), "QSA lane hidden all-gather")
         self.mesh_contract.validate_tensor(full_hidden, placement=TensorPlacement.REPLICATED)
         return full_hidden
@@ -8132,7 +8186,7 @@ class Qwen38TTNNQSA:
                     cache_batch_idx=lane,
                     compute_kernel_config=self.indexer_compute_config,
                     seq_shard_axes=[STAGING_AXIS],
-                    **_indexer_bound(lanes.topk_valid_length),
+                    **_indexer_bound(_lane_bound(lanes, lane)),
                 )
                 lane_rows.append(
                     ttnn.slice(
@@ -8206,7 +8260,7 @@ class Qwen38TTNNQSA:
         masked_scores = self._score_blocks_lanes_fused(index_query, state, lanes, lane_constants)
         _deallocate(index_query)
         sparse_indices = self._materialize_row_fused(
-            masked_scores, lanes, rows=count, block_offsets=lane_constants.block_offsets_lanes
+            masked_scores, lanes, rows=count, block_offsets=lane_constants.block_offsets_lanes, lanes=True
         )
         sparse_query, qg_ws = self._main_tail_step(
             full_hidden, cos_lanes, sin_lanes, state, lanes, rows=count, lane_rows=self.allocated_context

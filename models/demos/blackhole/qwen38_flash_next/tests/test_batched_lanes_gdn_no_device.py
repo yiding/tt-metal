@@ -53,6 +53,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn import qsa as qsa_module
 from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import GDN_RESIDUE_CLASSES
 from models.demos.blackhole.qwen38_flash_next.ttnn.final_mixer import (
     FLAT_LOCAL_WIDTH,
+    LOCAL_HIDDEN_SIZE,
     RESIDUAL_RANK,
     Qwen38TTNNFinalMixer,
     Qwen38TTNNFinalMixerWeights,
@@ -230,10 +231,10 @@ def test_ple_lanes_equal_the_one_row_path_per_lane_with_independent_contexts(fak
             contexts[step][lane] = tuple(int(v) for v in state.token_context[0])
 
     lanes_state = module.allocate_lanes_state(lanes)
-    assert lanes_state.token_contexts == (None,) * lanes and lanes_state.conv[0].shape == (1, lanes, 4, 640)
+    assert lanes_state.token_contexts == (None,) * lanes and lanes_state.conv[0].shape == (1, lanes, 4, LOCAL_HIDDEN_SIZE)
     for step in range(steps):
         prepared = module.prepare_lanes_input([streams[lane][step] for lane in range(lanes)], lanes_state)
-        assert prepared.embedding_rows.shape == (1, 1, lanes, 640) and prepared.embedding_rows.layout == ROW_MAJOR
+        assert prepared.embedding_rows.shape == (1, 1, lanes, LOCAL_HIDDEN_SIZE) and prepared.embedding_rows.layout == ROW_MAJOR
         delta_lanes = cat_shards(module.forward_prepared_lanes(residual_rows(residual[step]), prepared, lanes_state), 3)
         assert delta_lanes.shape == (1, lanes, 4, 2560)
         for lane in range(lanes):
@@ -288,10 +289,10 @@ def test_ple_inject_lanes_adds_the_permuted_delta_to_the_branch_major_rows(expec
         module.prepare_lanes_input(tokens, fresh),
         fresh,
     )
-    assert injected.shape == (1, 4, lanes, 640)
+    assert injected.shape == (1, 4, lanes, LOCAL_HIDDEN_SIZE)
     expected = (branch_major.float() + delta.permute(0, 2, 1, 3).float()).to(torch.bfloat16)
     assert torch.equal(cat_shards(injected, 3).view(torch.int16), expected.view(torch.int16))
-    with expect_error(ValueError, match=r"lanes residual must be BF16 TILE \(1, 4, 2, 640\)"):
+    with expect_error(ValueError, match=rf"lanes residual must be BF16 TILE \(1, 4, 2, {LOCAL_HIDDEN_SIZE}\)"):
         module.inject_lanes(residual_rows(residual), module.prepare_lanes_input(tokens, fresh), fresh)
 
 
@@ -306,7 +307,7 @@ def test_final_mixer_rows_equal_the_one_row_mixer_row_for_row(monkeypatch, rows:
     torch.manual_seed(9)
     width, rank = FLAT_LOCAL_WIDTH, RESIDUAL_RANK
     weights = Qwen38TTNNFinalMixerWeights(
-        norm_scale=FakeTensor([(torch.randn(1, 4, 1, 640) * 0.1 + 0.25) for _ in range(TP)], FP32, TILE, 3),
+        norm_scale=FakeTensor([(torch.randn(1, 4, 1, LOCAL_HIDDEN_SIZE) * 0.1 + 0.25) for _ in range(TP)], FP32, TILE, 3),
         down=FakeTensor([bf16_randn(1, 1, width, rank, scale=width**-0.5) for _ in range(TP)], BF16, TILE, 2),
         up=FakeTensor([bf16_randn(1, 1, rank, width, scale=rank**-0.5) for _ in range(TP)], BF16, TILE, 3),
         replicated_anchor=FakeTensor([torch.zeros(1, 1, 1, 1, dtype=torch.bfloat16) for _ in range(TP)], BF16, TILE),
@@ -325,18 +326,18 @@ def test_final_mixer_rows_equal_the_one_row_mixer_row_for_row(monkeypatch, rows:
     module.up_program_config = "up"
     module.norm_scale_flat = fake.experimental.view(weights.norm_scale, (1, 1, 1, width))
     torch.manual_seed(20 + rows)
-    residual = FakeTensor([bf16_randn(1, 4, rows, 640) for _ in range(TP)], BF16, TILE, 3)
+    residual = FakeTensor([bf16_randn(1, 4, rows, LOCAL_HIDDEN_SIZE) for _ in range(TP)], BF16, TILE, 3)
     output = module.rows(residual)
-    assert output.shape == (1, 1, rows, 640) and output.dtype is BF16
+    assert output.shape == (1, 1, rows, LOCAL_HIDDEN_SIZE) and output.dtype is BF16
     row_inputs = [
         FakeTensor([x.narrow(2, row, 1).clone() for x in residual.torch_shards()], BF16, TILE) for row in range(rows)
     ]
     per_row = [module(row_input) for row_input in row_inputs]
     assert_rows_bitwise(output, per_row, dim=2, label=f"final mixer {rows} rows")
     with expect_error(ValueError, match=r"final mixer residual rows must be in \[1,32\], got 33"):
-        module.rows(FakeTensor([bf16_randn(1, 4, 33, 640) for _ in range(TP)], BF16, TILE, 3))
+        module.rows(FakeTensor([bf16_randn(1, 4, 33, LOCAL_HIDDEN_SIZE) for _ in range(TP)], BF16, TILE, 3))
     with expect_error(ValueError, match=r"must be rank 4"):  # allow-pytest.raises: contract
-        module.rows(FakeTensor([bf16_randn(4, 1, 640) for _ in range(TP)], BF16, TILE, 2))
+        module.rows(FakeTensor([bf16_randn(4, 1, LOCAL_HIDDEN_SIZE) for _ in range(TP)], BF16, TILE, 2))
 
 
 # --------------------------------------------------------------------------- source pins

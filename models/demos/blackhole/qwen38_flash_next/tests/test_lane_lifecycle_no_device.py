@@ -13,6 +13,7 @@ import re
 from types import SimpleNamespace
 
 from models.demos.blackhole.qwen38_flash_next.ttnn import contracts as contracts_module
+from models.demos.blackhole.qwen38_flash_next.ttnn import gdn as gdn_module
 from models.demos.blackhole.qwen38_flash_next.ttnn import lanes as lanes_module
 from models.demos.blackhole.qwen38_flash_next.ttnn import model as model_module
 from models.demos.blackhole.qwen38_flash_next.ttnn.lanes import (
@@ -156,7 +157,22 @@ def _fake_layout(lanes: int, context: int, *, qsa: int = QSA_LAYERS, gdn: int = 
     )
 
 
+# The per-device widths of the TP-split families (W14a: the plain lanes serve at TP1 / TP2 too): GDN value heads
+# 48 / TP, the conv ring's QKV width 10240 / TP, the PLE rows' hidden width 2560 / TP (12 / 2560 / 640 at TP4).
+HEADS = gdn_module.VALUE_HEADS_PER_DEVICE
+QKV = gdn_module.QKV_WIDTH_PER_DEVICE
+LOCAL = 2560 // contracts_module.TP_SIZE
+KV = lanes_module.KV_WIDTH  # the packed KV row: 512 at TP4 / TP2, 1024 at TP1 (qsa.KV_ROW_WIDTH)
+# bytes per context row: the 12 QSA layers' packed KV rows + their compressed index rows (13,056 at TP4 / TP2)
+ROW_BYTES = 12 * KV * 2 + 12 * 128 * 2 // 4
+# the fixed per-lane bytes: recurrent fp32 + conv ring + PLE rows + staging + ring + the compressed tail tile
+FIXED_LANE_BYTES = 36 * HEADS * 128 * 128 * 4 + 144 * QKV * 2 + 9 * 4 * LOCAL * 2 + 12 * 32 * KV * 2 + 98_304 + 98_304
+
+
 def test_layout_constants_and_families_follow_the_storage_plan():
+    assert (HEADS * contracts_module.TP_SIZE, QKV * contracts_module.TP_SIZE) == (48, 10240)
+    if contracts_module.TP_SIZE == 4:
+        assert FIXED_LANE_BYTES == 29_684_736 and ROW_BYTES == 13_056
     assert (QSA_LAYERS, GDN_LAYERS, RING_SLOTS) == (12, 36, 144)
     assert FILL_FAMILIES == ("compressed", "recurrent", "staging", "ring", "ple")
     assert LANE_AXIS == {"kv": 2, "compressed": 0, "recurrent": 0, "staging": 1, "ring": 1, "ple": 1, "conv": 2}
@@ -164,23 +180,25 @@ def test_layout_constants_and_families_follow_the_storage_plan():
     assert len(layout.tensors()) == 237
     families = {f.name: f for f in layout.families()}
     assert list(families) == ["kv", "compressed", "staging", "ring", "recurrent", "conv", "ple"]
-    assert (families["kv"].local_shape, families["kv"].count, families["kv"].shard_dim) == ((1, 1, 32768, 512), 12, 1)
+    assert (families["kv"].local_shape, families["kv"].count, families["kv"].shard_dim) == ((1, 1, 32768, KV), 12, 1)
     assert families["compressed"].local_shape == (12, 1, 8192 + 32, 128) and families["compressed"].shard_dim is None
-    assert families["staging"].local_shape == (12, 1, 32, 512) and families["ring"].local_shape == (12, 1, 32, 128)
-    assert families["recurrent"].local_shape == (36, 12, 128, 128)
+    assert families["staging"].local_shape == (12, 1, 32, KV) and families["ring"].local_shape == (12, 1, 32, 128)
+    assert families["recurrent"].local_shape == (36, HEADS, 128, 128)
     assert families["recurrent"].global_shape == (36, 48, 128, 128)
-    assert families["conv"].local_shape == (1, 144, 1, 2560) and families["conv"].global_shape == (1, 144, 1, 10240)
-    assert families["ple"].local_shape == (9, 1, 4, 640) and families["ple"].global_shape == (9, 1, 4, 2560)
+    assert families["conv"].local_shape == (1, 144, 1, QKV) and families["conv"].global_shape == (1, 144, 1, 10240)
+    assert families["ple"].local_shape == (9, 1, 4, LOCAL) and families["ple"].global_shape == (9, 1, 4, 2560)
     assert families["conv"].layout is families["kv"].layout is lanes_module.ttnn.ROW_MAJOR_LAYOUT
     assert families["recurrent"].dtype is lanes_module.ttnn.float32
     # 13,056 bytes per context row + the fixed per-lane bytes (4k: the measured lane-state image).
     for context in (4096, 8192, 32768):
-        assert _fake_layout(8, context).image_bytes_per_device() == 13_056 * context + 29_684_736
-    assert _fake_layout(8, 4096).image_bytes_per_device() == 83_162_112
+        assert _fake_layout(8, context).image_bytes_per_device() == ROW_BYTES * context + FIXED_LANE_BYTES
+    assert _fake_layout(8, 4096).image_bytes_per_device() == ROW_BYTES * 4096 + FIXED_LANE_BYTES
+    if contracts_module.TP_SIZE == 4:
+        assert _fake_layout(8, 4096).image_bytes_per_device() == 83_162_112
     # A one-layer GDN subset: recurrent and ring slots only.
     subset = _fake_layout(8, 4096, qsa=0, gdn=1, ple=0)
     assert [f.name for f in subset.families()] == ["recurrent", "conv"]
-    assert subset.image_bytes_per_device() == 786_432 + 4 * 2560 * 2
+    assert subset.image_bytes_per_device() == HEADS * 128 * 128 * 4 + 4 * QKV * 2  # 786,432 + 20,480 at TP4
 
 
 def test_layout_validate_checks_the_family_counts_before_any_tensor(expect_error):
@@ -306,10 +324,10 @@ def test_model_lane_layout_glue_collects_every_family_and_leaves_the_position_ro
 
 def test_lane_shapes_match_the_component_states():
     shapes = lanes_module._lane_shapes(8, 4096)
-    assert shapes["kv"][0] == (1, 1, 8 * 4096, 512) and shapes["compressed"][0] == (8, 1, 1024 + 32, 128)
-    assert shapes["staging"][0] == (1, 8, 32, 512) and shapes["ring"][0] == (1, 8, 32, 128)
-    assert shapes["recurrent"][0] == (8, 12, 128, 128) and shapes["conv"][0] == (1, 1, 8, 2560)
-    assert shapes["ple"][0] == (1, 8, 4, 640)
+    assert shapes["kv"][0] == (1, 1, 8 * 4096, KV) and shapes["compressed"][0] == (8, 1, 1024 + 32, 128)
+    assert shapes["staging"][0] == (1, 8, 32, KV) and shapes["ring"][0] == (1, 8, 32, 128)
+    assert shapes["recurrent"][0] == (8, HEADS, 128, 128) and shapes["conv"][0] == (1, 1, 8, QKV)
+    assert shapes["ple"][0] == (1, 8, 4, LOCAL)
     placements = {name: spec[1].value for name, spec in shapes.items()}
     assert placements == {
         "kv": "kv_pair_grouped",
@@ -322,9 +340,9 @@ def test_lane_shapes_match_the_component_states():
     }
     # The QSA / GDN / PLE lane-state sources allocate exactly these shapes.
     qsa = inspect.getsource(lanes_module.qsa_module.Qwen38TTNNQSA.allocate_lane_state)
-    assert "(1, 1, lanes * self.allocated_context + kv_scratch_rows, 2 * HEAD_DIM)" in qsa
+    assert "(1, 1, lanes * self.allocated_context + kv_scratch_rows, KV_ROW_WIDTH)" in qsa
     assert "(lanes, 1, rows, INDEX_HEAD_DIM)" in qsa
-    assert "(1, lanes, CACHE_WRITE_ROWS, 2 * HEAD_DIM)" in qsa and "(1, lanes, CACHE_WRITE_ROWS, INDEX_HEAD_DIM)" in qsa
+    assert "(1, lanes, CACHE_WRITE_ROWS, KV_ROW_WIDTH)" in qsa and "(1, lanes, CACHE_WRITE_ROWS, INDEX_HEAD_DIM)" in qsa
     gdn = inspect.getsource(lanes_module.gdn_module.Qwen38TTNNGDNState.allocate)
     assert "(batch_size, VALUE_HEADS_PER_DEVICE, HEAD_DIM, HEAD_DIM)" in gdn
     assert "(1, 1, batch_size, QKV_WIDTH_PER_DEVICE)" in gdn

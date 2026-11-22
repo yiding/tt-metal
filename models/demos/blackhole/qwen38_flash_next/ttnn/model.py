@@ -17,7 +17,7 @@ import time
 import warnings
 from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace as _dataclass_replace
 from typing import Any, NoReturn
 
 import torch
@@ -879,6 +879,20 @@ class Qwen38TTNNGenericDecodeCapture:
             _run_cleanup_actions("generic decode capture", actions)
         finally:
             self.active = self.output.active or (self.head is not None and self.head.active)
+
+
+@dataclass
+class Qwen38TTNNSegmentedLanesCapture:
+    """One residue class of the plain lane body captured as one segmented trace without pauses (the hybrid TP1 / TP2
+    model's lanes, M4 W14a): the body and its epilogue, cut at every host-routed MoE layer (each cut reads all B rows
+    back in one readback). ``output`` (the B-row logits) is owned until the caller releases it; ``trace`` by its owner
+    (``trace.release``); the caller owns ``epilogue``'s tensors."""
+
+    residue: int
+    trace: Qwen38SegmentedTrace
+    output: Qwen38TTNNGenericDecodeOutput
+    epilogue: Any
+    guard_attempts: tuple[str, ...] = ()
 
 
 @dataclass
@@ -3078,12 +3092,14 @@ class Qwen38TTNNTextModel:
             raise ValueError("the lane PLE rows must be live and prepared without host n-gram contexts")
         return lanes
 
-    def allocate_lane_state(self, lanes: int, *, indexer_form: str = "wide") -> Qwen38TTNNTextModelLaneState:
+    def allocate_lane_state(self, lanes: int, *, indexer_form: str | None = None) -> Qwen38TTNNTextModelLaneState:
         """Allocate the position row, every layer's lane state, the lane constants and the host-written inputs of
-        B lanes (before any capture).  The first call also builds the model-lifetime generic constants."""
+        B lanes (before any capture).  The first call also builds the model-lifetime generic constants.
+        ``indexer_form`` None: the per-lane indexer under qsa.LANES_AS_DECODE (each lane's 1-row call), else wide."""
 
-        require_tp4("concurrent lanes")
         self._require_healthy()
+        if indexer_form is None:
+            indexer_form = "per_lane" if qsa_module.LANES_AS_DECODE else "wide"
         lanes = require_lane_count(lanes, label="text-model lanes")
         if self.rope_table is None:
             self.rope_table = Qwen38TTNNRoPETable.build(
@@ -3368,6 +3384,14 @@ class Qwen38TTNNTextModel:
                 qsa_lanes = qsa_module.derive_qsa_lane_inputs(
                     state.position.row, self.qsa_position_constants, state.qsa_chunk_constants, state.qsa_lane_constants
                 )
+            if qsa_module.LANES_AS_DECODE and qsa_module.TOPK_BOUND:
+                # each lane's own search bound (qsa.LANES_AS_DECODE), derived in the trace from its position entry
+                qsa_lanes = _dataclass_replace(
+                    qsa_lanes,
+                    topk_valid_lengths=qsa_module.topk_search_bounds_lanes(
+                        state.position.row, lanes=lanes, blocks=self.qsa_position_constants.allocated_compressed_blocks
+                    ),
+                )
             residual = self._embed_residual_lanes_from_device_token(state)
             for layer_index in range(BACKBONE_LAYERS):
                 residual = self.layers[layer_index].forward_decode_lanes(
@@ -3466,6 +3490,52 @@ class Qwen38TTNNTextModel:
             output=output,
             epilogue=epilogue_result,
             capture_ns={"body": capture_ns},
+            guard_attempts=tuple(blocked or ()),
+        )
+
+    def capture_decode_lanes_segmented(
+        self,
+        state: Qwen38TTNNTextModelLaneState,
+        *,
+        residue: int,
+        recorder,
+        guard: Callable[[str], AbstractContextManager[Any]],
+        epilogue: Callable[[Qwen38TTNNGenericDecodeOutput], Any],
+    ) -> Qwen38TTNNSegmentedLanesCapture:
+        """:meth:`capture_decode_lanes` as one segmented trace (``segments.Qwen38SegmentRecorder``, the hybrid TP1 /
+        TP2 model, M4 W14a): the whole body and ``epilogue(output)`` with no pause (the caller writes the token and PLE
+        rows between replays), cut at each host-routed MoE layer the caller routes to ``recorder``
+        (``Qwen38HybridExperts.segmented``). The residue rule and the capture discipline are
+        :meth:`capture_decode_lanes`'s; a body failure poisons this owner."""
+
+        self._validate_lane_state(state)
+        if not isinstance(residue, int) or not 0 <= residue < gdn_module.CONV_KERNEL_SIZE:
+            raise ValueError(f"lane trace residue must be an int in [0,{gdn_module.CONV_KERNEL_SIZE}), got {residue!r}")
+        phases = {
+            layer_state.attention.conv_phase
+            for layer_state in state.layers
+            if isinstance(layer_state.attention, gdn_module.Qwen38TTNNGDNState)
+        }
+        if state.position.residue != residue or phases != {residue}:
+            raise RuntimeError(
+                f"lane capture residue {residue}: the position row's residue is {state.position.residue} and the GDN "
+                f"ring phases are {sorted(phases)}; all must equal the residue"
+            )
+        output: Qwen38TTNNGenericDecodeOutput | None = None
+        epilogue_result: Any = None
+        label = f"segmented lanes {state.lanes} residue {residue}"
+        with corruptible_allocation_scope(self.mesh_device):
+            with recorder.capture(label) as trace:
+                with guard(f"{label} capture") as blocked:
+                    output = self.forward_decode_lanes(state)
+                    epilogue_result = epilogue(output)
+        if output is None or trace.pause_cursors():
+            raise RuntimeError(f"{label}: completed without its output or with pauses ({trace.pause_cursors()})")
+        return Qwen38TTNNSegmentedLanesCapture(
+            residue=residue,
+            trace=trace,
+            output=output,
+            epilogue=epilogue_result,
             guard_attempts=tuple(blocked or ()),
         )
 

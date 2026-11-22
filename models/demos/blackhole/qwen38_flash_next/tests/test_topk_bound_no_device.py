@@ -228,6 +228,13 @@ def test_every_allocation_sized_topk_passes_its_bound() -> None:
     assert set(sites) == set(BOUNDED_SITES) | {"_score_complete_blocks"}
     (host_call,) = sites.pop("_score_complete_blocks")
     assert [k.arg for k in host_call.keywords] == ["k", "valid_length"]
+    # the fused row's lanes form (qsa.LANES_AS_DECODE) searches each lane row with the lane's own bound
+    fused_calls = sites.pop("_materialize_row_fused")
+    spreads = sorted(ast.unparse(k.value) for call in fused_calls for k in call.keywords if k.arg is None)
+    assert len(fused_calls) == 2 and spreads == [
+        "_topk_bound(position.topk_valid_length)",
+        "_topk_bound(position.topk_valid_lengths[lane])",
+    ], spreads
     for name, calls in sites.items():
         (call,) = calls
         (spread,) = [k for k in call.keywords if k.arg is None]

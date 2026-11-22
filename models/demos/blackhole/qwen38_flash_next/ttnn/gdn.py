@@ -10,8 +10,8 @@ The Qwen3.8 output gate is ``sigmoid(z)`` (Qwen3.6 uses ``silu(z)``); the row-pa
 to H/TP. At TP1 the two collectives are local moves (``_local_gather`` / ``_local_scatter``) and no fabric runs.
 The fused programs (the decode step ``gdn_step``, the 32-row wrap ``gdn_rows_wrap``, the verify-rows fold
 ``gdn_rows_scan``) are compiled for each width's head geometry (``fused.gdn_geometry``) and serve where the registry
-admits them (``fused.registry.TP_ADMITTED``); the 128-row chunk and the slabs run the composed chains at every width,
-and the fused lanes forms only at TP4 (lanes are refused at TP1 / TP2).
+admits them (``fused.registry.TP_ADMITTED``); the 128-row chunk and the slabs run the composed chains at every width.
+The plain lanes' fused step serves wherever the 1-row step does (M4 W14a); the MTP lanes' fold stays TP4 only.
 """
 
 from __future__ import annotations
@@ -1969,7 +1969,7 @@ class Qwen38TTNNGDN:
         # its prefix states, the wrap or the chain (through _rows_body_wrap) elsewhere
         self._rows_scan_call = fused.resolve_admitted("gdn_rows_scan")
         # The lane body runs the same program on its B rows (one item per (lane, value head), one state slot per
-        # lane); with the kernel off (or off TP4: lanes are TP4-only) it stays the lane chain, the class attribute.
+        # lane); with the kernel off it stays the lane chain, the class attribute.
         if fused.enabled("gdn_step") and fused.gdn_step.lanes_admitted():
             self.forward_decode_lanes = functools.partial(type(self)._forward_decode_lanes_fused, self)
 
@@ -2644,7 +2644,7 @@ class Qwen38TTNNGDN:
         order is the chain's: the window is read before the step and the phase advances once after."""
 
         if not fused.gdn_step.lanes_admitted():
-            raise RuntimeError(f"the fused GDN lanes body runs only on the TP4 geometry (lanes); this process is TP{TP_SIZE}")
+            raise RuntimeError(f"the fused GDN lanes body needs the step's head geometry; this process is TP{TP_SIZE}")
         lanes = self._validate_lane_state(state)
         full_hidden = self._all_gather_hidden_lanes(hidden_lanes, lanes)
         window = state.conv_window()

@@ -37,6 +37,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import (
     replicate_tensor_2d_mesh_mapper,
     require_lane_count,
     require_rope_shift,
+    require_tp4,
     tensor_metadata,
 )
 from models.demos.blackhole.qwen38_flash_next.ttnn.embedding import TOKEN_ROW_SHAPE, ZERO_EMBEDDING_TOKEN
@@ -621,6 +622,7 @@ def allocate_lane_verify_state(
     verify MoE row count.  The MTP components (the builder's) give the alignment layer its lane state.  Lanes start
     at ``positions`` (default 0), active, with ``accepted_u = R - 1``."""
 
+    require_tp4("MTP lanes")
     model._require_healthy()
     lanes, rows = _validate_lane_geometry(lanes, drafts)
     total = lanes * rows

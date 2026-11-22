@@ -27,13 +27,16 @@ NAME = module.NAME
 KERNELS = Path(module.__file__).parent / "kernels"
 TILE, HEADS, HEAD_DIM = module.TILE, module.HEADS, module.HEAD_DIM
 GDN_SOURCE = Path(gdn_module.__file__).read_text(encoding="utf-8")
-# The single form is compiled for every width's head geometry (test_gdn_tp_no_device.py); the lanes form only for TP4's
-# (lanes are refused at TP1 / TP2).
+# The single form is compiled for every width's head geometry (test_gdn_tp_no_device.py).
 tp4_programs = pytest.mark.skipif(
     not module.geometry_admitted(), reason="the fold's programs are not compiled for this width"
 )
+# The lanes form serves every width since M4 W14a, capped by the heads per device (MAX_LANES_BY_TP: 8 / 4 / 2); the
+# tests below pin TP4's 8-lane fixtures, so they run where the cap is TP4's (the caps: test_lanes_admission_*).
+LANE_CAP = module.MAX_LANES_BY_TP.get(gdn_step.GEOMETRY.tp, module.MAX_LANES)
 tp4_lanes = pytest.mark.skipif(
-    not gdn_step.lanes_admitted(), reason="pins the lanes form's admission; QWEN38_TP != 4 refuses lanes"
+    not gdn_step.lanes_admitted() or LANE_CAP != module.MAX_LANES,
+    reason="pins TP4's 8-lane admission; TP2 / TP1 cap the lanes form at 4 / 2 lanes",
 )
 
 
@@ -455,10 +458,13 @@ def test_lanes_kernel_argument_layouts_and_the_finiteness_rule():
 
 
 def test_lanes_admission_and_prefix_bytes():
-    assert module.MAX_LANES == 8
-    assert module.lanes_admitted(4, 5) and module.lanes_admitted(6, 5) and module.lanes_admitted(8, 4)
+    assert module.MAX_LANES == 8 and module.MAX_LANES_BY_TP == {4: 8, 2: 4, 1: 2}
+    if LANE_CAP == module.MAX_LANES:
+        assert module.lanes_admitted(4, 5) and module.lanes_admitted(6, 5) and module.lanes_admitted(8, 4)
+        assert not module.lanes_admitted(8, 5) and not module.lanes_admitted(9, 3)  # the tile; the lane count
+    else:  # one (head, lane) item per core: the cap, not the tile, bounds the lanes at TP2 / TP1
+        assert module.lanes_admitted(LANE_CAP, 5) and not module.lanes_admitted(LANE_CAP + 1, 1)
     assert module.lanes_admitted(2, 8) and module.lanes_admitted(1, 1)
-    assert not module.lanes_admitted(8, 5) and not module.lanes_admitted(9, 3)  # the tile; the lane count
     assert not module.lanes_admitted(2, 9) and not module.lanes_admitted(0, 5)  # MAX_ROWS per lane
     assert module.lanes_prefix_shape(4, 5) == (20, HEADS, HEAD_DIM, HEAD_DIM)
     # one slot = 12 x 16 tile pages of 4 KiB at TP4 (the process width's value heads per device: x2 at TP2, x4 at

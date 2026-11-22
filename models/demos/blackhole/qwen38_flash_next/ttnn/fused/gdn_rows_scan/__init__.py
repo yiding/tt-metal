@@ -61,6 +61,9 @@ MAX_ROWS = 8
 # The lanes form: B lanes x R rows (R = k + 1 <= MAX_ROWS) lane-major in one tile (B * R <= 32), one (value head,
 # lane) item per core; prefix slot u * R + j is lane u after j + 1 rows.
 MAX_LANES = 8
+# The lanes form places one (value head, lane) item per core (``run_lanes`` raises otherwise), so the grid (~110 worker
+# cores) caps the lanes by the head count per device: TP4 12 heads -> 8 (MAX_LANES), TP2 24 -> 4, TP1 48 -> 2.
+MAX_LANES_BY_TP = {4: MAX_LANES, 2: 4, 1: 2}
 # The layer's verify segment with the fold on: the all-gather, the projection linear, its S2I, the qkv landing slice,
 # this program, the out-projection linear, the reduce-scatter; the commit: the pick, the history concat and its select
 # matmul.
@@ -302,9 +305,11 @@ def run_pick(accepted, prefix, recurrent):
 
 
 def lanes_admitted(lanes: int, rows: int) -> bool:
-    """Whether ``lanes`` x ``rows`` fits the lanes form: 1..MAX_LANES lanes of 1..MAX_ROWS rows in one tile."""
+    """Whether ``lanes`` x ``rows`` fits the lanes form: 1..MAX_LANES lanes (fewer at TP2 / TP1: ``MAX_LANES_BY_TP``,
+    one item per core) of 1..MAX_ROWS rows in one tile."""
 
-    return 1 <= lanes <= MAX_LANES and 1 <= rows <= MAX_ROWS and lanes * rows <= TILE
+    cap = MAX_LANES_BY_TP.get(gdn_step.GEOMETRY.tp, MAX_LANES)
+    return 1 <= lanes <= cap and 1 <= rows <= MAX_ROWS and lanes * rows <= TILE
 
 
 def lanes_prefix_shape(lanes: int, rows: int) -> tuple[int, int, int, int]:
@@ -573,7 +578,8 @@ class LaneBuffers:
 
 def qualifies_lanes(rows_state) -> bool:
     """Whether a lane rows state is the lanes fold's form: the 32-row lane-major verify tile within the admission,
-    device tensors, on the TP4 head geometry (lanes are TP4-only: ``gdn_step.lanes_admitted``). Shapes only."""
+    device tensors, on a head geometry the lanes step admits (``gdn_step.lanes_admitted``) within the per-TP lane cap
+    (``lanes_admitted``). Shapes only."""
 
     if not (geometry_admitted() and gdn_step.lanes_admitted()):
         return False

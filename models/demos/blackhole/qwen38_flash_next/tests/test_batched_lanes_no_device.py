@@ -337,14 +337,15 @@ def test_rope_rows_chunk_reads_each_lanes_position_and_block_start(lane_fake) ->
 def test_moe_row_contract_admits_every_lane_count_and_keeps_the_one_row_shapes(expect_error) -> None:
     assert moe_module.ROWS5_HARDWARE_PROVEN is True and moe_module.ROWS32_HARDWARE_PROVEN is True
     one = moe_module.Qwen38TTNNMoERowContract(1)
-    assert one.hidden_sharded == (1, 1, 1, 640) and one.moe_sparse_input == (1, 1, 1, 2560)
+    local = moe_module.LOCAL_HIDDEN_SIZE  # 2560 / TP
+    assert one.hidden_sharded == (1, 1, 1, local) and one.moe_sparse_input == (1, 1, 1, 2560)
     assert one.local_combine == (10, 1, 2560) and one.fast_reduce_scores == (1, 1, 1, 10)
     for rows in (2, 5, 8, 16, 32):
         contract = moe_module.Qwen38TTNNMoERowContract(rows)
-        assert contract.hidden_sharded == (1, 1, rows, 640) and contract.full_hidden == (1, 1, rows, 2560)
+        assert contract.hidden_sharded == (1, 1, rows, local) and contract.full_hidden == (1, 1, rows, 2560)
         assert contract.moe_sparse_input == (1, rows, 2560) and contract.moe_routing == (1, rows, 10)
         assert contract.local_combine == (10, rows, 2560) and contract.fast_reduce_input == (10, 1, rows, 2560)
-        assert contract.fast_reduce_scores == (rows, 1, 1, 10) and contract.output_sharded == (1, 1, rows, 640)
+        assert contract.fast_reduce_scores == (rows, 1, 1, 10) and contract.output_sharded == (1, 1, rows, local)
     for bad in (0, 33, 5.0, True):
         with expect_error(ValueError, match=r"MoE rows must be exactly one of"):  # allow-pytest.raises: contract
             moe_module.Qwen38TTNNMoERowContract(bad)
@@ -359,9 +360,10 @@ def test_lane_greedy_resolve_puts_row_u_in_lane_u(expect_error, lane_fake, rows:
     constants = Qwen38TTNNTokenRowConstants.build("mesh", contract)
     torch.manual_seed(rows)
     values = (torch.randn(TP, rows) * 8).to(torch.bfloat16)
-    values[1, 0] = values[0, 0]  # a cross-owner tie in row 0: the lowest owner wins
-    if rows > 2:
-        values[3, 2] = values[2, 2] = values.max() + 1
+    if TP > 1:
+        values[1, 0] = values[0, 0]  # a cross-owner tie in row 0: the lowest owner wins
+    if rows > 2 and TP > 1:  # a tie of the last two owners in row 2 (owners 2 / 3 at TP4)
+        values[TP - 1, 2] = values[TP - 2, 2] = values.max() + 1
     indices = torch.randint(0, LOCAL_VOCAB_SIZE, (TP, rows))
     candidates = Qwen38GreedyCandidates(
         local_indices=FakeTensor([indices[d].reshape(1, 1, rows).to(torch.int64) for d in range(TP)], U32, ROW_MAJOR),

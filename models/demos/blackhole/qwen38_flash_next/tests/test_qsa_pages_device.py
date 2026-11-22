@@ -18,6 +18,7 @@ from models.demos.blackhole.qwen38_flash_next.tests.helpers.tp_harness import (
     DEVICE_PARAMS,
     assert_tensors_equal,
     download_replica,
+    download_shards,
     uint32_bits,
     upload,
 )
@@ -202,7 +203,13 @@ def test_state_block_round_trip(mesh_device):
         got = download_replica(back)
         assert_tensors_equal(got[0], state_host[1], "batch row 1 through block 3 into batch row 0")
         assert_tensors_equal(got[1], torch.zeros_like(state_host[1]), "batch row 1 untouched")
-        assert_tensors_equal(download_replica(kv)[0, 0, : 3 * page_size], kv_host[0, 0, : 3 * page_size], "other blocks")
+        # block 3 now holds float32 bytes read as bf16 (NaN patterns among them): compare the pool's bits
+        for device, pool in enumerate(download_shards(kv)):
+            assert_tensors_equal(
+                pool[0, 0, : 3 * page_size].view(torch.int16),
+                kv_host[0, 0, : 3 * page_size].view(torch.int16),
+                f"other blocks, device {device}",
+            )
     finally:
         _free(owned)
 

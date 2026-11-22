@@ -571,7 +571,18 @@ def run_device(args: argparse.Namespace) -> None:
 
         if "decode" in args.phases:
             runs = []
-            for name, rep in [(name, rep) for name in args.prompts for rep in range(1 if profiled else args.decode_reps)]:
+            jobs = [(name, rep, None) for name in args.prompts for rep in range(1 if profiled else args.decode_reps)]
+            # --sampled-seeds: the same prompts again as seeded sampled requests (the card's non-thinking profile)
+            jobs += [(name, 0, seed) for seed in args.sampled_seeds for name in (args.sampled_prompts or args.prompts)]
+            for name, rep, seed in jobs:
+                sampling = None
+                if seed is not None:
+                    from models.demos.blackhole.qwen38_flash_next.tools.qwen38_sampling import (
+                        Qwen38SamplingParameters,
+                        Qwen38SamplingRequest,
+                    )
+
+                    sampling = Qwen38SamplingRequest(Qwen38SamplingParameters.official_non_thinking(seed=seed))
                 prompt = [int(token) for token in acceptance_record(name)["prompt_token_ids"]]
                 if collector is not None:
                     collector.set_phase(f"decode-prefill-{name}")
@@ -594,7 +605,10 @@ def run_device(args: argparse.Namespace) -> None:
                 sampler.start()
                 wall_started = time.perf_counter_ns()
                 completion = session.complete(
-                    prompt + first.token_ids, args.steps if not profiled else args.profile_steps, stop_ids=()
+                    prompt + first.token_ids,
+                    args.steps if not profiled else args.profile_steps,
+                    stop_ids=(),
+                    sampling=sampling,
                 )
                 wall_ended = time.perf_counter_ns()
                 wall_ms = (wall_ended - wall_started) / 1e6
@@ -603,6 +617,7 @@ def run_device(args: argparse.Namespace) -> None:
                 entry: dict[str, Any] = {
                     "prompt": name,
                     "rep": rep,
+                    "seed": seed,
                     "tokens": tokens,
                     "load": load,
                     "wall_ms_per_token": wall_ms / tokens,
@@ -613,6 +628,17 @@ def run_device(args: argparse.Namespace) -> None:
                     "token_ids": list(completion.token_ids),
                     **host_summary(tokens),
                 }
+                if sampling is not None:
+                    probabilities = sampling.mtp.acceptance_probabilities
+                    entry["sampled_drafting"] = {
+                        "verdict": sampling.mtp_drafting,
+                        "passes": sampling.mtp.passes,
+                        "accepted_drafts": sampling.mtp.accepted_drafts,
+                        "acceptance_probability_mean": (
+                            sum(probabilities) / len(probabilities) if probabilities else None
+                        ),
+                        "acceptance_probabilities": len(probabilities),
+                    }
                 if phase_timer.ns:
                     entry["request_phases"] = phase_timer.summary()
                 if pass_segments:
@@ -640,7 +666,7 @@ def run_device(args: argparse.Namespace) -> None:
                         "last_record_to_end": round((wall_ended - pass_marks[-1][0]) / 1e6, 3),
                     }
                 runs.append(entry)
-                _log("decode", **{k: entry[k] for k in ("prompt", "rep", "tokens", "wall_ms_per_token", "mtp", "cpu")})
+                _log("decode", **{k: entry[k] for k in ("prompt", "rep", "seed", "tokens", "wall_ms_per_token", "mtp", "cpu")})
             report["decode"] = runs
             save()
             if args.cprofile_decode and not profiled:
@@ -1114,6 +1140,8 @@ def main(argv: list[str] | None = None) -> int:
                         choices=["decode", "devtime", "chunk", "streamed"])
     device.add_argument("--prompts", nargs="*", default=["json", "chat"], help="acceptance records (decode)")
     device.add_argument("--steps", type=int, default=96)
+    device.add_argument("--sampled-seeds", type=int, nargs="*", default=[], help="decode: seeded sampled requests too")
+    device.add_argument("--sampled-prompts", nargs="*", default=[], help="the sampled requests' prompts (--prompts)")
     device.add_argument("--decode-reps", type=int, default=2)
     device.add_argument("--replays", type=int, default=8)
     device.add_argument("--chunk-lengths", type=int, nargs="*", default=[300, 500])

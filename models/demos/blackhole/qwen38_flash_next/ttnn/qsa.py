@@ -144,12 +144,28 @@ INDEXER_BOUND = os.environ.get("QWEN38_INDEXER_BOUND", "1") != "0"
 _SDPA_SPLIT_ENV = os.environ.get("QWEN38_SDPA_SPLIT", "1")
 SDPA_SPLIT = _SDPA_SPLIT_ENV != "0"
 SDPA_SPLIT_OVERRIDE = int(_SDPA_SPLIT_ENV) if _SDPA_SPLIT_ENV not in ("0", "1") else None
+# Per call-site role (M4 W9, [[2026-11-22 - q38fn sdpa split mtp]]), each under the master switch above:
+# ``decode`` the backbone's 1-row decode (and TP4's lanes), ``verify`` the backbone's MTP verify rows (R = 2..31),
+# ``draft`` every call of the MTP layer's own QSA (its 1-row draft steps and its R-row alignment on the verify pass).
+# ``QWEN38_SDPA_SPLIT_<ROLE>=0`` keeps that role on the one-core-per-row program (bitwise the unsplit op).
+# Default: every role split. MTP 4 acceptance over 81 prompt pairs (13 + 2 long prompts greedy, 26 seeded sampled,
+# 262k and 32k builds) moves with no systematic direction for any role mix (all vs off: 32 up / 37 down, sign test
+# p = 0.63, mean +3 % tokens per pass): the drafts flip on near ties after any perturbation (even the one split
+# 1-row step after the prefill). The draft split saves 0.7 ms per pass at 32k (65.3 vs 66.1 ms).
+SDPA_SPLIT_ROLE_DEFAULTS = {"decode": "1", "verify": "1", "draft": "1"}
+SDPA_SPLIT_ROLES = {
+    role: os.environ.get(f"QWEN38_SDPA_SPLIT_{role.upper()}", default) != "0"
+    for role, default in SDPA_SPLIT_ROLE_DEFAULTS.items()
+}
 
 
-def sdpa_key_splits(rows: int) -> int | None:
-    """sparse_sdpa's ``num_key_splits`` for ``rows`` query rows (None: the one-core-per-row program)."""
+def sdpa_key_splits(rows: int, role: str | None = None) -> int | None:
+    """sparse_sdpa's ``num_key_splits`` for ``rows`` query rows of a call-site ``role`` (``SDPA_SPLIT_ROLES``; None:
+    only the master switch applies). None: the one-core-per-row program."""
 
-    if not SDPA_SPLIT or rows >= CHUNK_ROWS:
+    if role is not None and role not in SDPA_SPLIT_ROLES:
+        raise ValueError(f"unknown sparse_sdpa split role {role!r}")
+    if not SDPA_SPLIT or rows >= CHUNK_ROWS or (role is not None and not SDPA_SPLIT_ROLES[role]):
         # A prefill tile (32 or more rows) stays one core per row: the op could give it 3 splits (260 -> 185 us),
         # little against the prefill, and it would change the prefilled cache every later token reads.
         return None
@@ -4441,7 +4457,18 @@ class Qwen38TTNNQSA:
             raise RuntimeError(f"padded sparse QSA query rows must be ROW_MAJOR, got {tensor_metadata(sparse_query)}")
         return sparse_query
 
-    def _sparse_sdpa(self, sparse_query, packed_kv_cache, sparse_indices, *, live_rows: int | None = None):
+    def _sdpa_role(self, rows: int, *, lanes: bool = False) -> str:
+        """The key-split policy role of this layer's sparse_sdpa call on ``rows`` rows (see ``SDPA_SPLIT_ROLES``):
+        the MTP layer's calls are ``draft``; a backbone row-tile call is ``verify`` unless it is one row or the
+        batched lanes' decode (``lanes``: one row per conversation)."""
+
+        if self.weights.source_kind == "mtp":
+            return "draft"
+        return "decode" if rows == 1 or lanes else "verify"
+
+    def _sparse_sdpa(
+        self, sparse_query, packed_kv_cache, sparse_indices, *, live_rows: int | None = None, role: str | None = None
+    ):
         """sparse_sdpa of the padded query over the packed cache rows the indices name; its ``[1, 32, rows,
         LOCAL_KV_WIDTH]`` ROW_MAJOR output holds every local group's V columns. Consumes ``sparse_query``.
 
@@ -4450,7 +4477,9 @@ class Qwen38TTNNQSA:
         padding: their KV / compressed writes are masked off and no real row reads them."""
 
         rows = sparse_query.shape[2]
-        if SDPA_SPLIT and live_rows is not None and live_rows < rows:
+        if role is None:
+            role = self._sdpa_role(rows if live_rows is None else live_rows)
+        if live_rows is not None and live_rows < rows and sdpa_key_splits(live_rows, role) is not None:
             dram = ttnn.DRAM_MEMORY_CONFIG
             query_live = ttnn.slice(
                 sparse_query, (0, 0, 0, 0), (1, SPARSE_QUERY_HEADS, live_rows, KV_ROW_WIDTH), memory_config=dram
@@ -4459,7 +4488,7 @@ class Qwen38TTNNQSA:
                 sparse_indices, (0, 0, 0, 0), (1, 1, live_rows, SPARSE_INDEX_CAPACITY), memory_config=dram
             )
             _deallocate(sparse_query)
-            live_output = self._sparse_sdpa(query_live, packed_kv_cache, indices_live)
+            live_output = self._sparse_sdpa(query_live, packed_kv_cache, indices_live, role=role)
             _deallocate(indices_live)
             sparse_output = ttnn.pad(
                 live_output, [(0, 0), (0, 0), (0, rows - live_rows), (0, 0)], 0.0, memory_config=dram
@@ -4475,7 +4504,7 @@ class Qwen38TTNNQSA:
             scale=HEAD_DIM**-0.5,
             k_chunk_size=ttnn.TILE_SIZE,
             compute_kernel_config=self.compute_config,
-            num_key_splits=sdpa_key_splits(rows),
+            num_key_splits=sdpa_key_splits(rows, role),
         )
         _deallocate(sparse_query)
         return sparse_output
@@ -5365,7 +5394,7 @@ class Qwen38TTNNQSA:
         return sparse_query, qg_ws
 
     def _sparse_value_attention_fused(
-        self, sparse_query, qg_ws, sparse_indices, state, *, qg_first: int = 0, rows: int = 1
+        self, sparse_query, qg_ws, sparse_indices, state, *, qg_first: int = 0, rows: int = 1, lanes: bool = False
     ):
         """sparse_sdpa on the fused query, then the fused post-attention (ttnn/fused/qsa_block.post_attention) straight
         into the out-projection's activation shard; the chain's tail of :meth:`_sparse_value_attention`.  ``qg_first``
@@ -5381,7 +5410,7 @@ class Qwen38TTNNQSA:
             scale=HEAD_DIM**-0.5,
             k_chunk_size=ttnn.TILE_SIZE,
             compute_kernel_config=self.compute_config,
-            num_key_splits=sdpa_key_splits(rows),
+            num_key_splits=sdpa_key_splits(rows, self._sdpa_role(rows, lanes=lanes)),
         )
         _deallocate(sparse_query)
         attention_ws = self._post_attention_fused(
@@ -8104,7 +8133,9 @@ class Qwen38TTNNQSA:
         sparse_query, qg_ws = self._main_tail_step(
             full_hidden, cos_lanes, sin_lanes, state, lanes, rows=count, lane_rows=self.allocated_context
         )
-        local_attention = self._sparse_value_attention_fused(sparse_query, qg_ws, sparse_indices, state, rows=count)
+        local_attention = self._sparse_value_attention_fused(
+            sparse_query, qg_ws, sparse_indices, state, rows=count, lanes=True
+        )
         _deallocate(sparse_indices)
         output = self._project_output_fused(local_attention, full_hidden, rows=count)
         _deallocate(full_hidden)

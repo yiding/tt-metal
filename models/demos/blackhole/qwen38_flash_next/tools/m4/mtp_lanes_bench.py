@@ -228,6 +228,8 @@ def main() -> None:
                         decide = partial(sampling_step.accept_pass, owner.driver.session, request, request.prompt_tokens)
                     state.append({"owner": owner, "decide": decide, "run": None, "tokens": [], "passes": [], "first": first})
                 steps: list[float] = []
+                counters = chain.segment_replayer.counters
+                counters.reset()
                 started = time.perf_counter()
                 while any(len(s["tokens"]) < args.tokens for s in state):
                     begun = time.perf_counter()
@@ -249,6 +251,10 @@ def main() -> None:
                         s["tokens"].extend(run.emitted)
                     steps.append(time.perf_counter() - begun)
                 seconds = time.perf_counter() - started
+                # host phases of the lane passes (the CPU-routed MoE cuts), per pass over all lanes
+                result["host_phases_per_pass"] = {
+                    k: round(v, 3) for k, v in counters.per(sum(len(s["passes"]) for s in state)).items()
+                }
                 for lane, s in enumerate(state):
                     got, want = s["tokens"][: args.tokens], result["lanes"][lane]["ref"]
                     first_diff = next((i for i, (a, b) in enumerate(zip(got, want)) if a != b), None)

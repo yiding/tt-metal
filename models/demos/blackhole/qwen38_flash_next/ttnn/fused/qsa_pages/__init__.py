@@ -24,9 +24,11 @@ Programs (eager or traced; block ids and positions on device where a trace needs
 * :func:`state_to_block` / :func:`block_to_state`: raw bytes of a state tensor to or from one KV pool block (the
   MambaSpec boundary copies of W17; eager).
 
-Composed references: :func:`kv_page_scatter_composed` (``update_padded_kv_cache`` per 32-row group at host-translated
-rows) and :func:`paged_rows_composed` (the selection-id translation as ttnn ops).  Not registered: no decode-chain
-program replaces a chain here.
+* :func:`paged_rows_composed`: logical token ids -> pool rows through one table row, sentinels kept (the composed
+  chains' selection rows and the verify read row; one data-movement program, ``translate_rows``).
+
+Composed reference: :func:`kv_page_scatter_composed` (``update_padded_kv_cache`` per 32-row group at host-translated
+rows).  Not registered: no decode-chain program replaces a chain here.
 """
 
 from __future__ import annotations
@@ -42,6 +44,7 @@ SCATTER = fp.kernel_source(NAME, "scatter_rows.cpp")
 FILL = fp.kernel_source(NAME, "fill_tiles.cpp")
 COPY = fp.kernel_source(NAME, "copy_blocks.cpp")
 STATE = fp.kernel_source(NAME, "state_copy.cpp")
+TRANSLATE = fp.kernel_source(NAME, "translate_rows.cpp")
 
 PAGE_TABLE_ROWS = 32
 PAGE_TABLE_ALIGN = 16  # table entries per 64-byte DRAM word: every row starts aligned
@@ -461,37 +464,31 @@ def block_to_state(kv_pool, dst, block_id: int, *, page_size: int, byte_offset: 
 
 def paged_rows_composed(values, page_table, page_size: int, *, table_row: int = 0):
     """The paged mapping on uint32 ROW_MAJOR ``values`` ``[1, 1, rows, W]`` (logical token ids, 0xFFFFFFFF masked):
-    ``pt[table_row][v >> shift] * bs + (v & (bs - 1))``, the sentinels kept, as composed ttnn ops (shift, gather along
-    dim 3 of the table row repeated over the rows, shift, add, sentinel restore).  Every row reads table row
-    ``table_row`` (the B=1 chain)."""
+    ``pt[table_row][v >> shift] * bs + (v & (bs - 1))``, the sentinels kept, into a new tensor of the same shape.
+    Every row reads table row ``table_row`` (the B=1 chain).  One data-movement program (``translate_rows``): the
+    composed form (a gather of the table row along dim 3) hung the device on hardware (see the W16b lab note)."""
 
-    rows, width = tuple(values.shape)[2], tuple(values.shape)[3]
+    shape = tuple(values.shape)
+    if len(shape) != 4 or shape[:2] != (1, 1) or values.dtype != ttnn.uint32 or values.layout != ttnn.ROW_MAJOR_LAYOUT:
+        raise ValueError(f"values must be uint32 ROW_MAJOR [1, 1, rows, W], got {values.dtype} {values.layout} {shape}")
+    rows, width = shape[2], shape[3]
     blocks = page_table_entries(page_table, table_row)
     shift = page_shift(page_size)
-    dram = ttnn.DRAM_MEMORY_CONFIG
-    row = ttnn.slice(page_table, (0, 0, table_row, 0), (1, 1, table_row + 1, blocks), memory_config=dram)
-    table = ttnn.repeat(row, ttnn.Shape((1, 1, rows, 1))) if rows > 1 else row
-    table_tiled = ttnn.to_layout(table, ttnn.TILE_LAYOUT, memory_config=dram)
-    masked = ttnn.eq(values, MASKED_ID, memory_config=dram)
-    pages = ttnn.bitwise_right_shift(values, shift, memory_config=dram)
-    safe_pages = ttnn.where(masked, 0, pages, memory_config=dram)
-    safe_tiled = ttnn.to_layout(safe_pages, ttnn.TILE_LAYOUT, memory_config=dram)
-    gathered = ttnn.gather(table_tiled, 3, safe_tiled)
-    gathered_rm = ttnn.to_layout(gathered, ttnn.ROW_MAJOR_LAYOUT, memory_config=dram)
-    physical_pages = ttnn.typecast(gathered_rm, ttnn.uint32, memory_config=dram)
-    starts = ttnn.bitwise_left_shift(physical_pages, shift, memory_config=dram)
-    within = ttnn.bitwise_and(values, page_size - 1, memory_config=dram)
-    rows_out = ttnn.add(starts, within, memory_config=dram)
-    # the sentinel back: masked * 0xFFFF * 0x10001 = 0xFFFFFFFF where masked, 0 elsewhere, OR-ed in
-    half_mask = ttnn.multiply(masked, 0xFFFF, memory_config=dram)
-    full_mask = ttnn.multiply(half_mask, 0x10001, memory_config=dram)
-    out = ttnn.bitwise_or(rows_out, full_mask, memory_config=dram)
-    owned = [row, table_tiled, masked, pages, safe_pages, safe_tiled, gathered, gathered_rm, physical_pages]
-    owned += [starts, within, rows_out, half_mask, full_mask]
-    if table is not row:
-        owned.append(table)
-    for tensor in owned:
-        ttnn.deallocate(tensor)
-    if tuple(out.shape) != (1, 1, rows, width):
-        raise RuntimeError(f"paged rows came back {tuple(out.shape)}, expected [1, 1, {rows}, {width}]")
-    return out
+    row_bytes = width * 4
+    out = fp.allocate(shape, ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, values.device())
+    cores = _cores()
+    compile_args = [a for t in (values, page_table, out) for a in fp.accessor_args(t)]
+    base = [values.buffer_address(), page_table.buffer_address(), out.buffer_address(), rows, table_row, shift]
+    kernel = fp.reader_kernel(
+        TRANSLATE,
+        cores,
+        compile_args,
+        [(ttnn.CoreCoord(j, 0), [*base, page_size, j, CORES, row_bytes, width]) for j in range(CORES)],
+    )
+    cb_bytes = row_bytes + blocks * 4 + 2 * SLACK
+    cbs = [fp.cb_descriptor(0, ttnn.uint32, cb_bytes, 1, cores)]
+    return fp.run_program(
+        [values, page_table, out],
+        fp.program_descriptor([kernel], cbs=cbs),
+        meta=fp.program_meta(NAME, "paged_rows", outputs=[(out, values)]),
+    )

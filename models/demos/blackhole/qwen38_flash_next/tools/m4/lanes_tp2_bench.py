@@ -282,11 +282,16 @@ def main() -> None:
             residue = len(pair[0]) % 4
             extra = [1 + ((residue - len(p)) % 4) for p in pair]  # n_X: P_X = len(X) + n_X - 1 = residue mod 4
             entry["n"] = extra
+            # lane u's sampled seed depends on the pair's index: compare two runs' sampled streams only when the
+            # pair sits at the same index (or --seed makes up the difference); tokens.json records the seeds
+            seeds = [args.seed + 101 * index + lane for lane in range(len(pair))]
+            entry["seeds"] = seeds
             greedy_ids = [allocator.claim(len(p) + tail_rows) for p in pair] if paged else [None] * len(pair)
             sampled_ids: list = [None] * len(pair)
             greedy_records, sampled_records, refs_g, refs_s, r1 = [], [], [], [], []
             results = {}
             dump = tokens_dump.setdefault(spec, {})
+            dump["seeds"] = seeds
             # per lane: the greedy image imported (the device copy when paged) and parked, its reference, then the
             # seeded sampled image (paged: on a fork of the greedy blocks) imported and parked, its reference
             for lane, (prompt, n) in enumerate(zip(pair, extra)):
@@ -308,7 +313,7 @@ def main() -> None:
                         greedy_ids[lane], len(prompt) - 1, len(prompt) + tail_rows)
                     model.paged_chain.copy_blocks(copies)
                     chain_blocks(sampled_ids[lane])
-                seed = args.seed + 101 * index + lane
+                seed = seeds[lane]
                 request = sampling_step.Qwen38SamplingRequest(params(seed))
                 first_s = session.complete(prompt, n, stop_ids=(), sampling=request)
                 moved_s = lanes.import_from_chain(

@@ -2975,6 +2975,62 @@ class Qwen38TTNNQSAGenericState:
     paged: Qwen38QSAPagedBinding | None = None
 
 
+# ---------------------------------------------------------------------- paged generic state helpers (M4 W16b, qsa_paged)
+# Module functions (not methods) so the composed bodies' unit tests can drive them with a plain owner object.
+
+
+def _qsa_state_paged(state) -> bool:
+    """A paged generic state (M4 W16b); False for the flat generic state and every lane state."""
+
+    return isinstance(state, Qwen38TTNNQSAGenericState) and state.paged is not None
+
+
+def _paged_kwargs(state) -> dict:
+    """``page_table`` / ``page_size`` of the fused PAGED programs (empty when flat)."""
+
+    if not _qsa_state_paged(state):
+        return {}
+    return {"page_table": state.paged.page_table.tensor, "page_size": state.paged.paging.page_size}
+
+
+def _paged_table_kwargs(state) -> dict:
+    """``paged_update_cache``'s ``page_table`` on the index pool (empty when flat): the op's batch-0 stick is the
+    table's row 0, the request."""
+
+    return {"page_table": state.paged.page_table.tensor} if _qsa_state_paged(state) else {}
+
+
+def _paged_indexer_kwargs(state, allocated_compressed_blocks: int) -> dict:
+    """``indexer_score_dsa``'s keywords on the index pool: the logical k is the flat cache's ``blocks + 32`` rows of the
+    request in table row 0 (the window tile on entries that are always 0, read as zero keys)."""
+
+    if not _qsa_state_paged(state):
+        return {}
+    return {
+        "page_table": state.paged.page_table.tensor,
+        "paged_block_rows": state.paged.paging.index_block_rows,
+        "paged_user_rows": allocated_compressed_blocks + ttnn.TILE_SIZE,
+        "paged_wide": False,
+        "cache_batch_idx": 0,
+    }
+
+
+def _paged_selection_ids(owner, sparse_indices, state):
+    """The composed chains' selection rows (logical token ids) as pool rows through table row 0, sentinels kept; the
+    flat state's rows are returned as they are (``owner`` = the QSA module: its sentinel pad tags the result)."""
+
+    if not _qsa_state_paged(state):
+        return sparse_indices
+    from models.demos.blackhole.qwen38_flash_next.ttnn.fused import qsa_pages
+
+    physical = qsa_pages.paged_rows_composed(sparse_indices, state.paged.page_table.tensor, state.paged.paging.page_size)
+    _require_shape(physical, tuple(_shape(sparse_indices)), "paged QSA sparse indices")
+    _deallocate(sparse_indices)
+    _retag_tensor(physical, reference=owner.sentinel_pad, shard_dim=None)
+    return physical
+
+
+
 @dataclass(frozen=True)
 class Qwen38TTNNQSALaneState:
     """Fixed-address QSA state of B decode lanes (the layout of the batched-lanes section).
@@ -5296,50 +5352,7 @@ class Qwen38TTNNQSA:
     def _generic_paged(self, state) -> bool:
         """A paged generic state (M4 W16b); False for the flat generic state and every lane state."""
 
-        return isinstance(state, Qwen38TTNNQSAGenericState) and state.paged is not None
-
-    def _paged_kwargs(self, state) -> dict:
-        """``page_table`` / ``page_size`` of the fused PAGED programs (empty when flat)."""
-
-        if not self._generic_paged(state):
-            return {}
-        return {"page_table": state.paged.page_table.tensor, "page_size": state.paged.paging.page_size}
-
-    def _paged_table_kwargs(self, state) -> dict:
-        """``paged_update_cache``'s ``page_table`` on the index pool (empty when flat): the op's batch-0 stick is the
-        table's row 0, the request."""
-
-        return {"page_table": state.paged.page_table.tensor} if self._generic_paged(state) else {}
-
-    def _paged_indexer_kwargs(self, state) -> dict:
-        """``indexer_score_dsa``'s keywords on the index pool: the logical k is the flat cache's ``blocks + 32`` rows of
-        the request in table row 0 (the window tile on entries that are always 0, read as zero keys)."""
-
-        if not self._generic_paged(state):
-            return {}
-        return {
-            "page_table": state.paged.page_table.tensor,
-            "paged_block_rows": state.paged.paging.index_block_rows,
-            "paged_user_rows": self.allocated_compressed_blocks + ttnn.TILE_SIZE,
-            "paged_wide": False,
-            "cache_batch_idx": 0,
-        }
-
-    def _paged_selection_ids(self, sparse_indices, state):
-        """The composed chains' selection rows (logical token ids) as pool rows through table row 0, sentinels kept;
-        the flat state's rows are returned as they are."""
-
-        if not self._generic_paged(state):
-            return sparse_indices
-        from models.demos.blackhole.qwen38_flash_next.ttnn.fused import qsa_pages
-
-        physical = qsa_pages.paged_rows_composed(
-            sparse_indices, state.paged.page_table.tensor, state.paged.paging.page_size
-        )
-        _require_shape(physical, tuple(_shape(sparse_indices)), "paged QSA sparse indices")
-        _deallocate(sparse_indices)
-        _retag_tensor(physical, reference=self.sentinel_pad, shard_dim=None)
-        return physical
+        return _qsa_state_paged(state)
 
     def _scatter_kv_rows_paged(self, state, rows_rm, block_start, *, rows: int = CACHE_WRITE_ROWS) -> None:
         """The paged form of the flat cache's ``update_padded_kv_cache``: ``rows`` ROW_MAJOR KV rows into the pool from
@@ -5404,7 +5417,7 @@ class Qwen38TTNNQSA:
             state.compressed_index_cache,
             rotated_sharded,
             update_idxs_tensor=position.block_index_i32,
-            **self._paged_table_kwargs(state),
+            **_paged_table_kwargs(state),
         )
         if _tensor_key(result) != _tensor_key(state.compressed_index_cache):
             raise RuntimeError("compressed QSA index update was not in place")
@@ -5476,7 +5489,7 @@ class Qwen38TTNNQSA:
             state.compressed_index_cache,
             index_q_first=index_q_first,
             index_k_first=index_k_first,
-            **self._paged_kwargs(state),
+            **_paged_kwargs(state),
         )
         if projections is None:
             _deallocate(index_q_ws, raw_key_ws)
@@ -5500,7 +5513,7 @@ class Qwen38TTNNQSA:
             compute_kernel_config=self.indexer_compute_config,
             seq_shard_axes=[STAGING_AXIS],
             **_indexer_bound(position.topk_valid_length),
-            **self._paged_indexer_kwargs(state),
+            **_paged_indexer_kwargs(state, self.allocated_compressed_blocks),
         )
         score_row = ttnn.slice(
             local_scores,
@@ -5581,7 +5594,7 @@ class Qwen38TTNNQSA:
             self.block_offsets if block_offsets is None else block_offsets,
             position.row_keep_bits,
             position.row_fill,
-            **self._paged_kwargs(state),
+            **_paged_kwargs(state),
         )
         _deallocate(block_ids)
         _require_shape(sparse_indices, (1, 1, rows, SPARSE_INDEX_CAPACITY), "fused QSA sparse indices")
@@ -5640,7 +5653,7 @@ class Qwen38TTNNQSA:
             qg_first=qg_first,
             k_first=k_first,
             v_first=v_first,
-            **self._paged_kwargs(state),
+            **_paged_kwargs(state),
         )
         if projections is None:
             _deallocate(k_ws, v_ws)
@@ -5731,7 +5744,7 @@ class Qwen38TTNNQSA:
             compute_kernel_config=self.indexer_compute_config,
             seq_shard_axes=[STAGING_AXIS],
             **_indexer_bound(position.topk_valid_length),
-            **self._paged_indexer_kwargs(state),
+            **_paged_indexer_kwargs(state, self.allocated_compressed_blocks),
         )
         # query_tile shares index_query's buffer; the caller releases index_query.
         score_row = ttnn.slice(
@@ -5792,7 +5805,7 @@ class Qwen38TTNNQSA:
         _require_shape(sparse_indices, (1, 1, 1, SPARSE_INDEX_CAPACITY), "generic QSA sparse indices")
         if sparse_indices.dtype != ttnn.uint32 or sparse_indices.layout != ttnn.ROW_MAJOR_LAYOUT:
             raise RuntimeError(f"sparse QSA indices must be UINT32 ROW_MAJOR, got {tensor_metadata(sparse_indices)}")
-        sparse_indices = self._paged_selection_ids(sparse_indices, state)
+        sparse_indices = _paged_selection_ids(self, sparse_indices, state)
         self.mesh_contract.validate_tensor(sparse_indices, placement=TensorPlacement.REPLICATED)
         return sparse_indices
 
@@ -6320,7 +6333,7 @@ class Qwen38TTNNQSA:
                 state.compressed_index_cache,
                 row_sharded,
                 update_idxs_tensor=chunk.block_index_i32[block],
-                **self._paged_table_kwargs(state),
+                **_paged_table_kwargs(state),
             )
             if _tensor_key(result) != _tensor_key(state.compressed_index_cache):
                 raise RuntimeError("compressed QSA chunk index update was not in place")
@@ -6353,7 +6366,7 @@ class Qwen38TTNNQSA:
                 compute_kernel_config=self.indexer_compute_config,
                 seq_shard_axes=[STAGING_AXIS],
                 **_indexer_bound(chunk.topk_valid_length),
-                **self._paged_indexer_kwargs(state),
+                **_paged_indexer_kwargs(state, self.allocated_compressed_blocks),
             )
             if rows != CHUNK_ROWS:
                 _deallocate(query_tile)
@@ -6438,7 +6451,7 @@ class Qwen38TTNNQSA:
                     chunk_start_idx=self.indexer_chunk_start,
                     compute_kernel_config=self.indexer_compute_config,
                     seq_shard_axes=[STAGING_AXIS],
-                    **self._paged_indexer_kwargs(state),
+                    **_paged_indexer_kwargs(state, self.allocated_compressed_blocks),
                 )
                 _deallocate(query_tile)
                 score_tiles.append(
@@ -6495,7 +6508,7 @@ class Qwen38TTNNQSA:
         _require_shape(sparse_indices, (1, 1, rows, SPARSE_INDEX_CAPACITY), "QSA slab sparse indices")
         if sparse_indices.dtype != ttnn.uint32 or sparse_indices.layout != ttnn.ROW_MAJOR_LAYOUT:
             raise RuntimeError(f"sparse QSA indices must be UINT32 ROW_MAJOR, got {tensor_metadata(sparse_indices)}")
-        sparse_indices = self._paged_selection_ids(sparse_indices, state)
+        sparse_indices = _paged_selection_ids(self, sparse_indices, state)
         self.mesh_contract.validate_tensor(sparse_indices, placement=TensorPlacement.REPLICATED)
         return sparse_indices
 
@@ -6541,7 +6554,7 @@ class Qwen38TTNNQSA:
                 constants.block_offsets_rows,
                 chunk.row_keep_bits,
                 chunk.row_fill,
-                **self._paged_kwargs(state),
+                **_paged_kwargs(state),
             )
             _deallocate(block_ids)
             _require_shape(sparse_indices, (1, 1, rows, SPARSE_INDEX_CAPACITY), "fused QSA verify sparse indices")
@@ -6564,7 +6577,7 @@ class Qwen38TTNNQSA:
         _require_shape(sparse_indices, (1, 1, rows, SPARSE_INDEX_CAPACITY), "QSA chunk sparse indices")
         if sparse_indices.dtype != ttnn.uint32 or sparse_indices.layout != ttnn.ROW_MAJOR_LAYOUT:
             raise RuntimeError(f"sparse QSA indices must be UINT32 ROW_MAJOR, got {tensor_metadata(sparse_indices)}")
-        sparse_indices = self._paged_selection_ids(sparse_indices, state)
+        sparse_indices = _paged_selection_ids(self, sparse_indices, state)
         self.mesh_contract.validate_tensor(sparse_indices, placement=TensorPlacement.REPLICATED)
         return sparse_indices
 
@@ -7188,7 +7201,7 @@ class Qwen38TTNNQSA:
                 state.compressed_index_cache,
                 row_sharded,
                 update_idxs_tensor=block_index,
-                **self._paged_table_kwargs(state),
+                **_paged_table_kwargs(state),
             )
             if _tensor_key(result) != _tensor_key(state.compressed_index_cache):
                 raise RuntimeError("compressed QSA verify index update was not in place")
@@ -7402,12 +7415,8 @@ class Qwen38TTNNQSA:
         )
 
         # main_tail_rows (TP4) writes the flat cache: a paged state takes the composed KV write (kv_page_scatter)
-        if (
-            self._rows_fused is not None
-            and verify.position is not None
-            and ROWS_MAIN_TAIL_FUSED
-            and not self._generic_paged(state)
-        ):
+        rows_main_tail = self._rows_fused is not None and not self._generic_paged(state)
+        if rows_main_tail and verify.position is not None and ROWS_MAIN_TAIL_FUSED:
             sparse_query, gate, qg_ws = self._main_tail_rows_step(full_hidden, cos, sin, state, verify, constants)
             local_attention = self._sparse_value_attention_rows(
                 None,

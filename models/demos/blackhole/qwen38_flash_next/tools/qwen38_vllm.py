@@ -298,7 +298,9 @@ def configure_paged_pool(mesh_device: Any) -> qsa_paged.Qwen38QSAPaging | None:
         return None
     config = launch_vllm_config()
     if config is None:
-        raise Qwen38VLLMError("the paged QSA pool needs the launch's vLLM config (QWEN38_QSA_PAGED=0 for the flat caches)")
+        # outside a vLLM launch (no block table will arrive): the chain-owned pool, one context, its own block ids
+        logger.warning("qwen38 paged QSA pool: no vLLM config in scope; the chain owns its pool")
+        return None
     page_size = int(config.cache_config.block_size)
     try:
         qsa_paged.page_shift(page_size)
@@ -311,6 +313,14 @@ def configure_paged_pool(mesh_device: Any) -> qsa_paged.Qwen38QSAPaging | None:
     os.environ[qsa_paged.POOL_PAGES_ENV] = str(num_pages)
     logger.info("qwen38 paged QSA pool: %d blocks of %d tokens", num_pages, page_size)
     return qsa_paged.paging_for(int(config.model_config.max_model_len), page_size=page_size, num_pages=num_pages)
+
+
+def chain_paged_pools(chain: Any) -> Any:
+    """The built chain's paged QSA caches (``qsa_paged.Qwen38QSAPagedChain``); None for the flat caches (and for a
+    chain without a model, the adapter's test doubles)."""
+
+    model = getattr(getattr(chain, "built_target", None), "model", None)
+    return getattr(model, "paged_chain", None)
 
 
 def request_block_ids(page_table: Any, paging: qsa_paged.Qwen38QSAPaging) -> list[int] | None:
@@ -676,7 +686,7 @@ class Qwen38VLLMSequence:
         the blocks that hold them (every pool, before the table write); a prefix whose copies cannot run in one pass
         (a block both read and written) is not reused."""
 
-        chain = self.chain.built_target.model.paged_chain
+        chain = chain_paged_pools(self.chain)
         if chain is None:
             return common, reuse
         pages = -(-common // chain.paging.page_size) if reuse != "reset" else 0
@@ -1106,7 +1116,7 @@ class Qwen38ForCausalLM:
     def paged_chain(self) -> Any:
         """The chain's paged QSA caches (``qsa_paged.Qwen38QSAPagedChain``), None for the flat caches."""
 
-        return getattr(self.sequence.chain.built_target.model, "paged_chain", None)
+        return chain_paged_pools(self.sequence.chain)
 
     def allocate_kv_cache_per_layer(self, per_layer_specs: Sequence[Any]) -> list:
         """vLLM's per-layer KV specs against the chain's paged QSA pools (M4 W16b): the pools were allocated at open

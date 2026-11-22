@@ -773,7 +773,9 @@ def test_no_device_mtp_capabilities_and_spec_plan(cls, monkeypatch) -> None:
         reject = cls.spec_plan(other, 1, 4)
         assert isinstance(reject, plugin_spec.SpecReject) and '"method": "mtp"' in reject.reason
     assert mtp_adapter.Qwen38MTPForCausalLM.mtp_depth() == 4 and vllm_adapter.Qwen38ForCausalLM.mtp_depth() is None
-    # the KV pool budget: one context, plus the scheduler's lookahead (k + 1) when the launch speculates
+    # the KV pool budget: one context, plus the scheduler's lookahead (k + 1) when the launch speculates (the flat
+    # caches; the paged pool's budget is in test_qwen38_vllm_no_device, the lookahead term is the same)
+    monkeypatch.setenv(vllm_adapter.qsa_paged.PAGED_ENV, "0")
     monkeypatch.setattr(vllm_adapter, "launch_speculative_config", lambda: None)
     base = cls.get_max_tokens_all_users(max_model_len=32704, max_num_seqs=1)
     assert base == 32704

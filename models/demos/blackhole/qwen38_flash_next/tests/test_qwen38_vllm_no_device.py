@@ -365,9 +365,18 @@ def test_no_device_the_protocol_shims_refuse() -> None:
             call()
 
 
-def test_no_device_kv_budget_and_allocation() -> None:
+def test_no_device_kv_budget_and_allocation(monkeypatch) -> None:
     cls = vllm_adapter.Qwen38ForCausalLM
+    monkeypatch.delenv(vllm_adapter.POOL_TOKENS_ENV, raising=False)
+    # the flat caches: one context per sequence
+    monkeypatch.setenv(vllm_adapter.qsa_paged.PAGED_ENV, "0")
     assert cls.get_max_tokens_all_users(max_model_len=32000, max_num_seqs=1, num_devices=2) == 32000
+    # M4 W16b (D2): the paged pool vLLM's block ids address: 384k tokens at TP2, else one context per sequence
+    monkeypatch.setenv(vllm_adapter.qsa_paged.PAGED_ENV, "1")
+    paged = 384_000 if TP_SIZE == 2 else 32000
+    assert cls.get_max_tokens_all_users(max_model_len=32000, max_num_seqs=1, num_devices=2) == paged
+    monkeypatch.setenv(vllm_adapter.POOL_TOKENS_ENV, "100000")
+    assert cls.get_max_tokens_all_users(max_model_len=32000, max_num_seqs=1, num_devices=2) == 100000
     adapter, _ = make_adapter()
     assert adapter.allocate_kv_cache((10, 1, 64, 256), torch.bfloat16, 12) == []
 

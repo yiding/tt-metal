@@ -45,7 +45,8 @@
 # --limit-mm-per-prompt '{"image": N}' override them.
 #
 # vLLM arguments: --max-model-len 32704 (the 32768 build's context limit; 32768 would select the 65536 build),
-# --max-num-seqs 1, --no-enable-prefix-caching, --block-size 2048 (the paged QSA pools' page; not with
+# --max-num-seqs 1, --no-enable-prefix-caching (QWEN38_VLLM_PREFIX_CACHING=1: --enable-prefix-caching
+# --max-num-batched-tokens 32704), --block-size 2048 (the paged QSA pools' page; not with
 # QWEN38_QSA_PAGED=0), --reasoning-parser qwen3 (serve only) and
 # --additional-config '{"tt": {"num_command_queues": 2, "l1_small_size": 24576, "trace_region_size": 0,
 # "sample_on_device_mode": "all"}}'. Two command queues are required: the adapter refuses any other count.
@@ -133,8 +134,21 @@ if [[ "${QWEN38_QSA_PAGED:-1}" != 0 ]]; then
     block_kwargs=", \"block_size\": $block_size"
     block_args=(--block-size "$block_size")
 fi
-export QWEN38_VLLM_LLM_KWARGS="{\"max_model_len\": $MAX_MODEL_LEN, \"max_num_seqs\": 1, \"enable_prefix_caching\": false$block_kwargs, \"additional_config\": $TT_CONFIG}"
-serve=(vllm serve "$QWEN38_CHECKPOINT" --max-model-len "$MAX_MODEL_LEN" --max-num-seqs 1 --no-enable-prefix-caching
+# Prefix caching (M4 W17b): QWEN38_VLLM_PREFIX_CACHING=1 declares the GDN state to vLLM (MambaSpec, mode align) and
+# turns vLLM's prefix caching on, with a step budget of one context (a prompt prefills in one call; chunks only when
+# several prompts share a step).  It needs the paged pools.
+prefix_kwargs="\"enable_prefix_caching\": false"
+prefix_args=(--no-enable-prefix-caching)
+if [[ "${QWEN38_VLLM_PREFIX_CACHING:-0}" == 1 ]]; then
+    if [[ "${QWEN38_QSA_PAGED:-1}" == 0 ]]; then
+        echo "qwen38_vllm_serve.sh: QWEN38_VLLM_PREFIX_CACHING=1 needs the paged pools (QWEN38_QSA_PAGED=1)" >&2
+        exit 2
+    fi
+    prefix_kwargs="\"enable_prefix_caching\": true, \"max_num_batched_tokens\": $MAX_MODEL_LEN"
+    prefix_args=(--enable-prefix-caching --max-num-batched-tokens "$MAX_MODEL_LEN")
+fi
+export QWEN38_VLLM_LLM_KWARGS="{\"max_model_len\": $MAX_MODEL_LEN, \"max_num_seqs\": 1, $prefix_kwargs$block_kwargs, \"additional_config\": $TT_CONFIG}"
+serve=(vllm serve "$QWEN38_CHECKPOINT" --max-model-len "$MAX_MODEL_LEN" --max-num-seqs 1 "${prefix_args[@]}"
     "${block_args[@]}" --reasoning-parser qwen3 --additional-config "$TT_CONFIG")
 
 cd "$REPO_ROOT"

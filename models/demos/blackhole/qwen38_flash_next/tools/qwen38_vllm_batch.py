@@ -68,9 +68,11 @@ from models.demos.blackhole.qwen38_flash_next.tools.qwen38_vllm import (
     Qwen38VLLMError,
     Qwen38VLLMSamplingRow,
     Qwen38StepTiming,
+    intermediate_output,
     request_block_ids,
     sampling_request,
 )
+from models.demos.blackhole.qwen38_flash_next.tools import qwen38_vllm_prefix as vllm_prefix
 from models.demos.blackhole.qwen38_flash_next.ttnn.device_sampler import (
     Qwen38DeviceSamplerPolicy,
     candidate_row_lanes,
@@ -808,13 +810,23 @@ class Qwen38BatchForCausalLM(Qwen38ForCausalLM):
             reuse = self.sequence.prefix_reuse
             if not self.chain_prefix_reusable():
                 self.sequence.prefix_reuse = False  # the chain's blocks were handed to another request
+            mamba = None  # prefix caching (M4 W17b): the row's state blocks
+            if kwargs.get("mamba_state") is not None:
+                mamba = vllm_prefix.mamba_row(kwargs["mamba_state"], row, start=starts[row], end=ends[row])
             try:
                 if block_ids is None:
                     residue = self.sequence.prefill(history, request, None)
-                else:
+                elif mamba is None:
                     residue = self.sequence.prefill(history, request, None, block_ids=block_ids)
+                else:
+                    residue = self.sequence.prefill(history, request, None, block_ids=block_ids, mamba=mamba)
             finally:
                 self.sequence.prefix_reuse = reuse
+            if mamba is not None and mamba.intermediate:
+                # a chunk that ends before its prompt does: no token, no lane (the next chunk prefills on)
+                self.sequence.release()
+                outputs.append(intermediate_output(route))
+                continue
             if route == "greedy":
                 output = torch.tensor([[self.sequence.read_token()]], dtype=torch.int32)
             elif route == "device":

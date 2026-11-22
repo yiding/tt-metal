@@ -54,7 +54,7 @@ from __future__ import annotations
 import logging
 import os
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -64,7 +64,9 @@ import torch
 
 from models.demos.blackhole.qwen38_flash_next import vision_splice
 from models.demos.blackhole.qwen38_flash_next.chat import TOKENIZER_SIZE, VOCAB_SIZE
+from models.demos.blackhole.qwen38_flash_next.config import LAYER_PATTERN
 from models.demos.blackhole.qwen38_flash_next.tools import qwen38_sampling as sampling_step
+from models.demos.blackhole.qwen38_flash_next.tools import qwen38_vllm_prefix as vllm_prefix
 from models.demos.blackhole.qwen38_flash_next.tools import qwen38_vllm_vision as vllm_vision
 from models.demos.blackhole.qwen38_flash_next.tools.qwen38_chain_build import (
     HYBRID_COMMAND_QUEUES,
@@ -342,6 +344,30 @@ def chain_paged_pools(chain: Any) -> Any:
     return getattr(model, "paged_chain", None)
 
 
+def intermediate_output(route: str) -> torch.Tensor:
+    """The output of an intermediate prefill chunk (vLLM discards it): its route's shape."""
+
+    if route == "vllm-host":
+        return torch.zeros((1, 1, VOCAB_SIZE), dtype=torch.float32)
+    return torch.zeros((1, 1), dtype=torch.int32)
+
+
+def prefix_caching_launch() -> bool:
+    """Prefix caching serves this launch: ``QWEN38_VLLM_PREFIX_CACHING=1`` and vLLM's prefix caching on."""
+
+    if not vllm_prefix.prefix_caching_from_env():
+        return False
+    config = launch_vllm_config()
+    return config is not None and bool(getattr(config.cache_config, "enable_prefix_caching", False))
+
+
+def _is_state_spec(entry: Any) -> bool:
+    """A ``MambaSpec`` entry of ``per_layer_specs``: its shapes are a tuple of shapes (an attention entry's is one)."""
+
+    shape = entry[0]
+    return len(shape) > 0 and isinstance(shape[0], (tuple, list))
+
+
 def request_block_ids(page_table: Any, paging: qsa_paged.Qwen38QSAPaging, row: int = 0) -> list[int] | None:
     """Row ``row`` of vLLM's block table as that request's ids (trailing null entries dropped; None without a
     table)."""
@@ -597,6 +623,10 @@ class Qwen38VLLMSequence:
     check_first_draw: bool = False  # the request's first device draw is checked against the host reference
     rope_delta: int = 0  # the resident request's MRoPE delta (0 for text): the device position carries -delta
     clock: Any = field(default=time.perf_counter)
+    # M4 W17b prefix caching: the state blocks' store (None: off), and whether the resident state ends an
+    # intermediate prefill chunk computed with its prompt's cold plan
+    prefix_store: Any = None
+    resident_cold: bool = False
 
     @property
     def chain(self) -> Any:
@@ -615,12 +645,17 @@ class Qwen38VLLMSequence:
         vision: Any = None,
         *,
         block_ids: Sequence[int] | None = None,
+        mamba: Any = None,
     ) -> int:
         """Bring the device to ``token_ids`` (all consumed; the row then holds the next token) and return the residue
         of the last step's TAIL. ``request`` (a ``Qwen38SamplingRequest``, None for greedy or vLLM-host rows) is begun
         before the first step, as the chat server begins it: the last prompt TAIL samples its first token. ``vision``
         (``qwen38_vllm_vision.Qwen38VLLMVisionInputs``) carries an image prompt's positions and features: its spans
-        join the reuse key, and the tower runs only for the images the prefill writes."""
+        join the reuse key, and the tower runs only for the images the prefill writes.
+
+        ``mamba`` (``qwen38_vllm_prefix.Qwen38MambaRow``, prefix caching on): the row's state blocks -- a hit's start
+        state, a checkpoint and an intermediate chunk's end (then ``token_ids`` ends at the chunk end and nothing is
+        sampled; the residue is None)."""
 
         token_ids = [int(value) for value in token_ids]
         if not token_ids:
@@ -643,8 +678,15 @@ class Qwen38VLLMSequence:
             common, reuse = session.reusable_prefix(token_ids, spans)
             if common and vision is not None and self._pads_in_single_steps(token_ids, common):
                 common, reuse = (0, "reset")
+        split = None
+        if mamba is not None:
+            split = self._plan_split(mamba, common, reuse, vision)
+            if split.mode != "own":
+                common, reuse = 0, "reset"
         if block_ids is not None:
             common, reuse = self._rebind_blocks(common, reuse, block_ids)
+            if split is not None and split.mode == "own" and reuse == "reset":
+                split = self._plan_split(mamba, 0, "reset", vision)  # the resident prefix's blocks could not move
         if vision is not None and len(token_ids) - 1 < CHUNK_PREFILL_MIN_ROWS:
             raise Qwen38VLLMError(f"an image prompt of {len(token_ids)} tokens is too short for the chunk prefill")
         # the features of the images this prefill writes (the host tower, before any device work)
@@ -656,7 +698,10 @@ class Qwen38VLLMSequence:
                 session._restore_prompt_snapshot()
             elif reuse == "reset":
                 session.reset()  # reset_and_seed: position 0, verified on the device
+                if split is not None and split.mode == "restore":
+                    split, common = self._restore_hit(mamba, split, token_ids)
             self.failed = False
+            self.resident_cold = False
             # the device sampler's policy (greedy for None) and first draw, before the request's first TAIL
             self._begin(request, prompt_tokens=len(token_ids))
             suffix = token_ids[common:]
@@ -670,7 +715,15 @@ class Qwen38VLLMSequence:
             before_last = capture
             chunked_rows = 0
             session.committed_vision = spans  # the snapshot's reuse key (the chat session's order)
-            if session.chunk_prefill_rows(len(suffix) - 1) >= CHUNK_PREFILL_MIN_ROWS:
+            if split is not None:
+                chunked_rows = self._prefill_pieces(token_ids, mamba, split, prefill_vision)
+                suffix = token_ids[len(session.committed) :]
+                if mamba.intermediate:
+                    self.resident_cold = split.window[0] == 0
+                elif chunked_rows:
+                    before_last = None
+                    capture()
+            elif session.chunk_prefill_rows(len(suffix) - 1) >= CHUNK_PREFILL_MIN_ROWS:
                 result = session._prefill_chunked(suffix[:-1], suffix[-1], None, prefill_vision)
                 chunked_rows = result.position - common - result.timing.alignment_steps
                 suffix = suffix[-1:]
@@ -682,6 +735,14 @@ class Qwen38VLLMSequence:
             if stopped is not None:
                 raise Qwen38ChatChainError(f"prefill stopped: {stopped}")
             position = self.chain.position()
+            if split is not None and mamba.intermediate:
+                self.last_prefill = Qwen38PrefillRecord(
+                    len(token_ids), reuse if split.mode == "own" else split.mode, common, chunked_rows, 0,
+                    self.clock() - started,
+                )
+                if position != len(session.committed) or session.committed != token_ids:
+                    raise Qwen38ChatChainError(f"intermediate chunk ended at {position} of {len(token_ids)}")
+                return None
             if position != len(session.committed) or session.committed != token_ids:
                 raise Qwen38ChatChainError(
                     f"device position {position} / committed {len(session.committed)} after a {len(token_ids)}-token "
@@ -695,13 +756,92 @@ class Qwen38VLLMSequence:
         self.check_first_draw = self.device_draws
         self.last_prefill = Qwen38PrefillRecord(
             prompt_tokens=len(token_ids),
-            reuse=reuse,
+            reuse=reuse if split is None or split.mode == "own" else split.mode,
             prefix_reused=common,
             chunked_rows=chunked_rows,
             forced_steps=forced,
             seconds=self.clock() - started,
         )
         return (len(session.committed) - 1) % RESIDUE_CLASSES
+
+    # -- prefix caching (M4 W17b) -----------------------------------------------------------------------
+
+    def _plan_split(self, mamba: Any, common: int, reuse: str, vision: Any) -> Any:
+        from models.demos.blackhole.qwen38_flash_next.tools import qwen38_vllm_prefix as prefix
+
+        if self.prefix_store is None:
+            raise Qwen38VLLMError("vLLM sent state blocks but prefix caching is off on this chain")
+        if mamba.intermediate and getattr(self.chain, "mtp", None) is not None:
+            raise Qwen38VLLMError("an MTP chain prefills a prompt in one chunk (launch check: the step budget)")
+        if vision is not None and mamba.start:
+            raise Qwen38VLLMError("an image prompt starts at position 0 (vLLM never serves it a prefix hit)")
+        resident_cold = self.resident_cold and not self.failed
+        return prefix.plan_prefill_split(
+            mamba,
+            common=common,
+            reuse=reuse,
+            resident_cold=resident_cold,
+            boundaries=lambda origin, count: self._split_points(origin, count, vision),
+        )
+
+    def _split_points(self, origin: int, count: int, vision: Any) -> frozenset[int]:
+        """Where a ``count``-token prefill from ``origin`` can stop without changing a token: its streamed passes'
+        boundaries; only its ends when it runs as forced steps, the chunk driver or with image rows."""
+
+        from models.demos.blackhole.qwen38_flash_next.tools.qwen38_chat_session import alignment_steps
+
+        ends = frozenset((origin, origin + count))
+        if count <= 0 or vision is not None or count - alignment_steps(origin, count) < CHUNK_PREFILL_MIN_ROWS:
+            return ends
+        runner = getattr(self.chain, "prefill_runner", None)
+        boundaries = getattr(runner, "pass_boundaries", None)
+        points = None if boundaries is None else boundaries(self.chain, origin, count)
+        return ends if points is None else points
+
+    def _restore_hit(self, mamba: Any, split: Any, token_ids: Sequence[int]) -> tuple[Any, int]:
+        """The hit's state from vLLM's start blocks onto the reset chain (the headers checked first); on a refusal the
+        prompt prefills from position 0 and its cuts are re-planned from there."""
+
+        from models.demos.blackhole.qwen38_flash_next.tools import qwen38_vllm_prefix as prefix
+
+        session, start = self.session, split.start
+        if not self.prefix_store.restore(mamba.groups, mamba.start_blocks, token_ids=token_ids[:start]):
+            row = replace(mamba, start=0, start_blocks=(0,) * len(mamba.start_blocks))
+            return self._plan_split(row, 0, "reset", None), 0
+        if start < 2:
+            raise Qwen38VLLMError(f"a prefix hit at {start} tokens")
+        session.committed = list(token_ids[:start])
+        session.ple_context = (int(token_ids[start - 2]), int(token_ids[start - 1]))  # the n-gram history (c0, c1)
+        return split, start
+
+    def _prefill_pieces(self, token_ids: Sequence[int], mamba: Any, split: Any, vision: Any) -> int:
+        """The chunked rows of a prefill with state blocks, piece by piece: each piece runs the passes of the split's
+        plan, and the state is saved (or its blocks marked empty) at each cut.  Returns the chunked rows."""
+
+        from models.demos.blackhole.qwen38_flash_next.tools.qwen38_chat_session import alignment_steps
+
+        session, store = self.session, self.prefix_store
+        origin, count = split.window
+        end = mamba.end if mamba.intermediate else len(token_ids) - 1
+        chunked = count - alignment_steps(origin, count) >= CHUNK_PREFILL_MIN_ROWS
+        if not chunked and mamba.intermediate:
+            raise Qwen38VLLMError(f"an intermediate chunk of {count} rows from {origin}")
+        rows = 0
+        for stop, blocks, valid in (*split.cuts, (end, None, True)):
+            position = len(session.committed)
+            if chunked and valid and stop > position:
+                # forced steps (a prompt too short to chunk) run with the last token, after this loop
+                piece = token_ids[position:stop]
+                following = token_ids[stop] if stop < len(token_ids) else None
+                result = session._prefill_chunked(piece, following, None, vision, window=split.window)
+                rows += result.position - position - result.timing.alignment_steps
+            if blocks is None:
+                continue
+            if valid and len(session.committed) == stop:
+                store.save(mamba.groups, blocks, token_ids=token_ids[:stop])
+            else:
+                store.poison(mamba.groups, blocks, position=stop)
+        return rows
 
     def _pads_in_single_steps(self, token_ids: Sequence[int], common: int) -> bool:
         from models.demos.blackhole.qwen38_flash_next.tools.qwen38_chat_session import alignment_steps
@@ -725,6 +865,8 @@ class Qwen38VLLMSequence:
             common, reuse = 0, "reset"
             pairs = []
         chain.copy_blocks(pairs)
+        if self.prefix_store is not None:
+            self.prefix_store.flush(written=[dst for _, dst in pairs])  # zeroing deferred past the copies' sources
         chain.write(block_ids)
         return common, reuse
 
@@ -942,8 +1084,11 @@ class Qwen38ForCausalLM:
 
     model_capabilities = {
         "fabric_config": dict(FABRIC_CONFIG),
-        "supports_chunked_prefill": False,  # the whole prompt in one call: the streamed prefill sees every row
-        "supports_prefix_caching": False,  # continuations are met from the resident state instead
+        # Off: the whole prompt in one call (the streamed prefill sees every row) and continuations met from the resident
+        # state.  QWEN38_VLLM_PREFIX_CACHING=1 (M4 W17b): the GDN state as MambaSpec blocks (get_kv_cache_spec), so
+        # vLLM's prefix cache serves hits; mode align needs chunked prefill (chunks end on block boundaries).
+        "supports_chunked_prefill": vllm_prefix.prefix_caching_from_env(),
+        "supports_prefix_caching": vllm_prefix.prefix_caching_from_env(),
         "supports_async_decode": False,  # blocking decode: the segmented traces service CPU MoE cuts mid-step
         "supports_sample_on_device": True,  # greedy and sampled rows: the token row's id
         # sampled rows with top_k in [1, 32] on the device sampler (top_k 0 / unset or above 32: vLLM's host sampler)
@@ -1029,6 +1174,17 @@ class Qwen38ForCausalLM:
             # M4 W16b: the pool vLLM's block ids address is the chain's paged QSA pool (sized from the launch, D2 cap)
             return paged_pool_tokens(int(max_model_len or 0), seqs) + lookahead
         return int(max_model_len or 0) * seqs + lookahead
+
+    @classmethod
+    def get_kv_cache_spec(cls, vllm_config: Any) -> dict[str, Any] | None:
+        """Prefix caching on (``QWEN38_VLLM_PREFIX_CACHING=1`` and vLLM's prefix caching): the QSA layers' paged pool
+        spec and the GDN layers' ``MambaSpec`` (``qwen38_vllm_prefix.kv_cache_spec``); else None, vLLM's single
+        attention spec as before."""
+
+        try:
+            return vllm_prefix.kv_cache_spec(vllm_config, layer_types=LAYER_PATTERN)
+        except vllm_prefix.Qwen38PrefixCacheError as error:
+            raise Qwen38VLLMError(str(error)) from error
 
     @classmethod
     def spec_plan(cls, vllm_config: Any, max_num_seqs: int, requested_k: int) -> Any:
@@ -1117,7 +1273,26 @@ class Qwen38ForCausalLM:
         # B > 1: the chain opens with the B plain lanes (allocated before the expert placement, captured after the
         # decode traces); B = 1 builds exactly the one-sequence chain
         lanes = model_class.lanes_extension(max_batch_size) if max_batch_size > 1 else None
-        chain = build_chain(plan, prepared, mesh_device, marker=marker, **({} if lanes is None else {"lanes": lanes}))
+        hooks: dict[str, Any] = {} if lanes is None else {"lanes": lanes}
+        prefix_stores: list[Any] = []
+        if prefix_caching_launch():
+            if paging is None:
+                raise Qwen38VLLMError("prefix caching needs the paged QSA pools (QWEN38_QSA_PAGED=1)")
+            try:
+                vllm_prefix.check_launch(
+                    launch_vllm_config(), mtp=model_class.mtp_depth() is not None, max_num_seqs=max_batch_size
+                )
+            except vllm_prefix.Qwen38PrefixCacheError as error:
+                raise Qwen38VLLMError(str(error)) from error
+
+            def prefix_warm_hook(opened_chain: Any) -> None:
+                # the store's scratch tensors and programs before the traces are captured
+                store = vllm_prefix.Qwen38PrefixStore.open(opened_chain)
+                store.warm()
+                prefix_stores.append(store)
+
+            hooks["warm_hook"] = prefix_warm_hook
+        chain = build_chain(plan, prepared, mesh_device, marker=marker, **hooks)
         try:
             session = Qwen38ChatSession(chain, None, prefill_mode="chunked")
             check_chain(plan, chain, session)
@@ -1133,7 +1308,9 @@ class Qwen38ForCausalLM:
             getattr(chain, "prefill_runner", None) is not None,
             plan.command_queues,
         )
-        sequence = Qwen38VLLMSequence(session, prefix_reuse=settings.prefix_reuse)
+        sequence = Qwen38VLLMSequence(
+            session, prefix_reuse=settings.prefix_reuse, prefix_store=prefix_stores[0] if prefix_stores else None
+        )
         vision_encoder = None if not vision_settings.enabled else vision_settings.encoder(settings.checkpoint)
         logger.info("qwen38 vision: %s", vision_settings)
         return model_class(
@@ -1160,6 +1337,11 @@ class Qwen38ForCausalLM:
         chain = self.paged_chain
         if chain is None:
             return self.allocate_kv_cache(per_layer_specs[0][0] if per_layer_specs else (), None, len(per_layer_specs))
+        store = self.sequence.prefix_store
+        if any(_is_state_spec(entry) for entry in per_layer_specs):
+            return self._allocate_state_slots(chain, store, per_layer_specs)
+        if store is not None:
+            raise Qwen38VLLMError("prefix caching is on but vLLM declared no GDN state blocks (no MambaSpec groups)")
         for shape, _dtype, _index in per_layer_specs:
             blocks, block_size = int(shape[0]), int(shape[2])
             if block_size != chain.paging.page_size or blocks > chain.paging.num_pages:
@@ -1175,6 +1357,45 @@ class Qwen38ForCausalLM:
             chain.dram_bytes_per_device(),
         )
         return [(pools[i % len(pools)].kv, pools[i % len(pools)].index) for i in range(len(per_layer_specs))]
+
+    def _allocate_state_slots(self, chain: Any, store: Any, per_layer_specs: Sequence[Any]) -> list:
+        """Prefix caching (M4 W17b): the attention entries' ``tensor_idx`` j is the j-th QSA layer's pools, and each
+        GDN layer's state lives in the pools of its ``tensor_idx`` (``qwen38_vllm_prefix``)."""
+
+        if store is None:
+            raise Qwen38VLLMError("vLLM declared GDN state blocks but the chain opened without prefix caching")
+        for shape, _dtype, index in per_layer_specs:
+            if _is_state_spec((shape, _dtype, index)):
+                continue
+            blocks, block_size = int(shape[0]), int(shape[2])
+            if block_size != chain.paging.page_size or blocks > chain.paging.num_pages:
+                raise Qwen38VLLMError(
+                    f"vLLM's KV spec {tuple(shape)} does not match the paged QSA pool ({chain.paging.num_pages} blocks "
+                    f"of {chain.paging.page_size})"
+                )
+        try:
+            store.bind_slots(per_layer_specs)
+        except vllm_prefix.Qwen38PrefixCacheError as error:
+            raise Qwen38VLLMError(str(error)) from error
+        logger.info(
+            "vLLM KV cache: %d layer specs (%d GDN state layers) on the chain's %d paged QSA pool slots (%s bytes per "
+            "device)",
+            len(per_layer_specs),
+            len(store.slot_of),
+            len(store.slot_pools),
+            chain.dram_bytes_per_device(),
+        )
+        return [(store.slot_pools[int(index)].kv, store.slot_pools[int(index)].index) for _, _, index in per_layer_specs]
+
+    def zero_kv_cache_blocks(self, *, kv_cache: Any = None, block_ids: Sequence[int] = ()) -> None:
+        """vLLM's newly allocated attention blocks zeroed in every slot's pools (they may hold GDN state bytes)."""
+
+        del kv_cache
+        store = self.sequence.prefix_store
+        if store is None:
+            raise Qwen38VLLMError("zero_kv_cache_blocks without prefix caching")
+        # the chain table's blocks may be the source of the next prefill's prefix copies: zeroed after them
+        store.zero(block_ids, hold=self.paged_chain.page_table.block_ids)
 
     def _sync_page_table(self, page_table: Any) -> None:
         """A decode step's block table into the chain's page table (a host copy outside any trace, only when the ids
@@ -1245,11 +1466,23 @@ class Qwen38ForCausalLM:
         # The history from position 0 (vLLM sends it whole): the resident state meets it however much it holds.
         chain = self.paged_chain
         block_ids = None if chain is None else request_block_ids(page_table, chain.paging)
+        mamba = None
+        if kwargs.get("mamba_state") is not None:
+            try:
+                mamba = vllm_prefix.mamba_row(kwargs["mamba_state"], 0, start=start, end=end)
+            except vllm_prefix.Qwen38PrefixCacheError as error:
+                raise Qwen38VLLMError(str(error)) from error
         try:
-            residue = self.sequence.prefill(history, request, vision, block_ids=block_ids)
+            residue = self.sequence.prefill(history, request, vision, block_ids=block_ids, mamba=mamba)
         except vllm_vision.Qwen38VLLMVisionError as error:
             raise Qwen38VLLMError(str(error)) from error
         route = self._route(sampling_params)
+        if mamba is not None and mamba.intermediate:
+            # a chunk that ends before the prompt does: vLLM samples nothing from it
+            logger.info("qwen38 prefill chunk: [%d, %d) of the prompt, %s", start, end, self.sequence.last_prefill)
+            output = intermediate_output(route)
+            self.timing.prefill_done(started)
+            return (output, torch.tensor([0], dtype=torch.long)) if self.mrope else output
         self._log_route(route)
         record = self.sequence.last_prefill
         logger.info(

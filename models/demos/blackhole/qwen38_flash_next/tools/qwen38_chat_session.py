@@ -980,12 +980,14 @@ class Qwen38ChatSession:
         *,
         between_chunks: Callable[[int, int], None] | None = None,
         event_rows: int | None = None,
+        window: tuple[int, int] | None = None,
     ) -> Qwen38PrefillResult:
         """The chunk driver over ``token_ids`` from the committed position; its alignment steps are forced steps.
 
         Runs outside the loop guard: the seed and the hand-off synchronize and allocate. A stop at an event sync
         leaves the prompt committed up to the hand-off. ``following_token`` is the MTP layer's token at the last
-        prefilled position; ``between_chunks`` and ``event_rows`` are the lanes admission's hooks."""
+        prefilled position; ``between_chunks`` and ``event_rows`` are the lanes admission's hooks. ``window`` is
+        :meth:`Qwen38TracedChain.chunk_prefill`'s (a piece of a split prefill)."""
 
         forced = 0
         start = len(self.committed)
@@ -1007,6 +1009,8 @@ class Qwen38ChatSession:
             hooks["between_chunks"] = between_chunks
         if event_rows is not None:
             hooks["event_rows"] = event_rows
+        if window is not None:
+            hooks["window"] = window
         result = self.chain.chunk_prefill(
             token_ids,
             start_position=start,
@@ -2338,10 +2342,13 @@ class Qwen38TracedChain:
         event_rows: int | None = None,
         positions=None,
         features=None,
+        window: tuple[int, int] | None = None,
     ) -> Qwen38PrefillResult:
         """Run the chunk driver on this chain (not under the loop guard): alignment steps through ``forced_step``,
         the seed, chunk replays, the padded tail and the hand-off. The eager chain runs the chunk bodies eagerly (no
-        trace ids), or its ``prefill_runner``."""
+        trace ids), or its ``prefill_runner``. ``window = (origin, count)`` runs these tokens as their piece of a
+        ``count``-row prefill from ``origin`` (the prefix cache's split prompts; the runner's path and pass plan are
+        the whole prefill's). The chunk driver's greedy plan splits at block boundaries by itself."""
 
         if self.eager and self.prefill_runner is not None:
             hooks = dict(
@@ -2352,7 +2359,9 @@ class Qwen38TracedChain:
                 positions=positions,
                 features=features,
             )
-            scope = self.untracked_prefill_scope(token_ids, start_position, features=features)
+            if window is not None:
+                hooks["window"] = window
+            scope = self.untracked_prefill_scope(token_ids, start_position, features=features, window=window)
             self.last_prefill_scope = None
             if not scope.enabled:
                 return self.prefill_runner(
@@ -2417,14 +2426,18 @@ class Qwen38TracedChain:
         )
 
     def untracked_prefill_scope(
-        self, token_ids: Sequence[int], start_position: int, *, features=None
+        self, token_ids: Sequence[int], start_position: int, *, features=None, window: tuple[int, int] | None = None
     ) -> segments_module.Qwen38UntrackedEagerScope:
         """The ``prefill_runner``'s untracked eager scope: enabled when the prompt takes the streamed path (at least
         the runner's ``min_rows`` rows past the alignment steps and no feature rows: an eager layer-major body, no
         trace replays), the chain has registered traces (the tracker's per-buffer cost is O(traces)) and
         ``streamed_prefill_tracked`` is off. Feature rows (image pads) take the runner's chunk driver (VS4)."""
 
-        rows = len(token_ids) - alignment_steps(start_position, len(token_ids))
+        planned_rows = getattr(self.prefill_runner, "planned_rows", None)
+        if planned_rows is not None:
+            rows = planned_rows(token_ids, start_position, window)
+        else:
+            rows = len(token_ids) - alignment_steps(start_position, len(token_ids))
         has_features = features is not None and bool(int(features.shape[0]))
         streamed = not has_features and rows >= getattr(self.prefill_runner, "min_rows", float("inf"))
         enabled = TRACE_ALLOC_TRACKING and streamed and not self.streamed_prefill_tracked and bool(self.trace_ids())

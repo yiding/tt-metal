@@ -46,7 +46,7 @@ from __future__ import annotations
 import os
 import time
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import torch
@@ -299,6 +299,7 @@ def plan_passes(
     pad_token_id: int = CHUNK_PAD_TOKEN_ID,
     pass_costs: dict[int, float] | None = None,
     context_end: int | None = None,
+    window: tuple[int, int] | None = None,
 ) -> list[Qwen38StreamedPass]:
     """The chunked driver's plan of a 32-aligned prefill of ``tokens`` from ``position``: full 32-row chunks up to
     ``P % 128 == 0`` when slabs or 128-row chunks follow (``lead_in_rows``), slabs, then 128-row chunks, then full
@@ -308,8 +309,26 @@ def plan_passes(
     With ``pass_costs`` (seconds per pass of each form, :data:`PASS_COSTS`) the rows after the lead-in take
     :func:`cheapest_layout`: the remainder after the full long passes may run as one **padded** long pass (a 128-row
     chunk or a slab whose rows past ``real_rows`` are pad tokens; the next pass starts at its last real row + 1)
-    instead of a cascade of smaller passes.  A padded pass never reaches past ``context_end`` (the cache capacity)."""
+    instead of a cascade of smaller passes.  A padded pass never reaches past ``context_end`` (the cache capacity).
 
+    ``window = (origin, count)`` plans ``tokens`` as the passes of a ``count``-row prefill from ``origin`` that cover
+    ``[position, position + len(tokens))``: the prefix cache splits a prompt at block boundaries (it saves the state at
+    a checkpoint, or restores one and continues) and each piece must run exactly the passes the unsplit prompt runs, so
+    the tokens match bitwise.  The window must start and end on pass boundaries of that plan (the full long passes come
+    first, so a block-aligned split inside them always does); otherwise this raises."""
+
+    if window is not None:
+        return _plan_window(
+            tokens,
+            position,
+            window,
+            chunk_state=chunk_state,
+            long_chunk_state=long_chunk_state,
+            slab_state=slab_state,
+            pad_token_id=pad_token_id,
+            pass_costs=pass_costs,
+            context_end=context_end,
+        )
     tokens = list(tokens)
     long_forms = long_chunk_state is not None or slab_state is not None
     lead = lead_in_rows(position, len(tokens)) if tokens and long_forms else 0
@@ -567,9 +586,12 @@ class Qwen38StreamedPrefill:
         between_chunks: Callable[[int, int], None] | None = None,
         positions: mrope.Qwen38MRoPEPositions | None = None,
         features: torch.Tensor | None = None,
+        window: tuple[int, int] | None = None,
     ) -> Qwen38PrefillResult:
         """Prefill ``token_ids`` at ``start_position ..`` (the caller's first decode step consumes the token after
         them); returns the position after the prefill and the n-gram context, as the chunked driver does.
+        ``window = (origin, count)``: run the passes a ``count``-row prefill from ``origin`` runs over these tokens
+        (:func:`plan_passes`; a prefix-cache split of that prefill).
 
         ``should_stop`` is polled before the device work and after the hand-off: a layer-major prefill has no pass
         boundary to stop at, so a stop asked during the layer loop takes effect after the whole prompt is committed
@@ -619,6 +641,7 @@ class Qwen38StreamedPrefill:
                 pad_token_id=self.pad_token_id,
                 pass_costs=self.pass_costs,
                 context_end=self.model.allocated_context,
+                window=window,
             )
         stopped = None
         handoff_ms = 0.0
@@ -1047,6 +1070,30 @@ def recommend_stream_min_rows(chunk_seconds: dict[int, float], streamed_seconds:
     return rows, note
 
 
+def _plan_window(tokens, position, window, **plan) -> list[Qwen38StreamedPass]:
+    origin, count = (int(value) for value in window)
+    aligned = alignment_steps(origin, count)  # the forced steps before the plan's first pass
+    origin, count = origin + aligned, count - aligned
+    tokens = [int(token) for token in tokens]
+    end = position + len(tokens)
+    if not origin <= position <= end <= origin + count:
+        raise ValueError(f"window [{position}, {end}) is outside the planned prefill [{origin}, {origin + count})")
+    whole = plan_passes([0] * count, origin, **plan)
+    inside = [item for item in whole if position <= item.position < end]
+    covered = sum(item.real_rows for item in inside)
+    if not inside or inside[0].position != position or covered != len(tokens):
+        raise ValueError(
+            f"window [{position}, {end}) does not fall on pass boundaries of the {count}-row plan from {origin}"
+        )
+    passes = []
+    for item in inside:
+        offset = item.position - position
+        real = tuple(tokens[offset : offset + item.real_rows])
+        padded = real + (plan["pad_token_id"],) * (len(item.tokens) - item.real_rows)
+        passes.append(replace(item, tokens=padded, start=offset))
+    return passes
+
+
 def streamed_prefill_runner(
     streamer,
     *,
@@ -1092,9 +1139,10 @@ def streamed_prefill_runner(
         event_rows: int | None = None,
         positions=None,
         features=None,
+        window: tuple[int, int] | None = None,
     ) -> Qwen38PrefillResult:
         del event_rows  # the lanes' event cadence: no lanes at TP1 / TP2
-        rows = len(token_ids) - alignment_steps(start_position, len(token_ids))
+        rows = runner.planned_rows(token_ids, start_position, window)
         if features is not None and not int(features.shape[0]):
             features = None  # an image prompt's extension without pads: its rotary positions alone stream
         # VS4: feature rows (image pads) run the chunk driver, which splices them; the streamed body takes text only.
@@ -1151,10 +1199,42 @@ def streamed_prefill_runner(
             between_chunks=between_chunks,
             positions=positions,
             features=features,
+            window=window,
         )
         runner.last_stats = prefill.last_stats
         return result
 
+    def planned_rows(token_ids, start_position: int, window: tuple[int, int] | None = None) -> int:
+        """The rows past the alignment steps that pick the path: the prompt's own, or with ``window = (origin,
+        count)`` (a piece of a split prefill) the whole prefill's, so every piece takes the path the unsplit prompt
+        takes (the chunk driver routes the offloaded experts on the CPU: its tokens are not the streamed path's)."""
+
+        if window is None:
+            return len(token_ids) - alignment_steps(start_position, len(token_ids))
+        origin, count = (int(value) for value in window)
+        return count - alignment_steps(origin, count)
+
+    def pass_boundaries(chain, origin: int, count: int) -> frozenset[int] | None:
+        """The positions a ``count``-token prefill from ``origin`` on ``chain`` can be split at without changing its
+        passes (``window=(origin, count)`` runs each piece): the alignment steps' and every streamed pass's starts and
+        the end.  None when that prefill takes the chunk driver."""
+
+        if planned_rows((), origin, (origin, count)) < threshold:
+            return None
+        aligned = alignment_steps(origin, count)
+        passes = plan_passes(
+            [0] * (count - aligned),
+            origin + aligned,
+            chunk_state=chain.chunk_state,
+            long_chunk_state=getattr(chain, "long_chunk_state", None),
+            slab_state=getattr(chain, "slab_states", None) or getattr(chain, "slab_state", None),
+            pass_costs=runner.pass_costs,
+            context_end=chain.built_target.model.allocated_context,
+        )
+        return frozenset([*range(origin, origin + aligned + 1), *(item.position for item in passes), origin + count])
+
+    runner.planned_rows = planned_rows
+    runner.pass_boundaries = pass_boundaries
     runner.last_stats = None
     runner.streamer = streamer
     runner.min_rows = threshold

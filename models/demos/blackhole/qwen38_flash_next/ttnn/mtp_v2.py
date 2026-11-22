@@ -26,6 +26,7 @@ import ttnn
 from models.demos.blackhole.qwen38_flash_next import vision_splice
 from models.demos.blackhole.qwen38_flash_next.ttnn import gdn as gdn_module
 from models.demos.blackhole.qwen38_flash_next.ttnn import qsa as qsa_module
+from models.demos.blackhole.qwen38_flash_next.ttnn import qsa_paged
 from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import (
     CHUNK_ROW_COUNTS,
     CHUNK_ROWS,
@@ -790,7 +791,7 @@ def allocate_verify_state(
         alignment = None
         if mtp is not None:
             mtp_layer, input_mixer, final_mixer = mtp
-            generic_state = mtp_layer.allocate_generic_state()
+            generic_state = mtp_layer.allocate_generic_state(model.paged_chain)
             actions.append(("MTP layer generic state", lambda: mtp_layer.release_generic_state(generic_state)))
             mtp_verify = _allocate_layer_verify_state(mtp_layer, rows, rows_constants, moe_rows=moe_rows)
             actions.append(("MTP layer verify state", lambda: _release_layer_verify_state(mtp_layer, mtp_verify)))
@@ -1308,7 +1309,10 @@ def forward_verify(
         rope = model.rope_table.rows_chunk(index_rows, block_start_rows)
         _deallocate(index_row, rope_index_row, index_rows, block_start_row, block_start_rows)
         qsa_verify = qsa_module.derive_qsa_verify_inputs(
-            state.position.scalar, model.qsa_position_constants, verify.qsa_verify_constants
+            state.position.scalar,
+            model.qsa_position_constants,
+            verify.qsa_verify_constants,
+            **qsa_paged.derive_kwargs(getattr(model, "paged_chain", None)),
         )
         residual = _embed_rows(model, verify.token_row)
         stage("prologue")
@@ -1507,7 +1511,10 @@ def _split_prologue(model: Qwen38TTNNTextModel, verify: Qwen38TTNNVerifyState, s
     rope = model.rope_table.rows_chunk(index_rows, block_start_rows)
     _deallocate(index_row, rope_index_row, index_rows, block_start_row, block_start_rows)
     qsa_verify = qsa_module.derive_qsa_verify_inputs(
-        state.position.scalar, model.qsa_position_constants, verify.qsa_verify_constants
+        state.position.scalar,
+        model.qsa_position_constants,
+        verify.qsa_verify_constants,
+        **qsa_paged.derive_kwargs(getattr(model, "paged_chain", None)),
     )
     return selectors, rope, qsa_verify
 
@@ -2270,7 +2277,11 @@ def forward_draft(
             rope = model.rope_table.rows_chunk(index_rows, block_start_rows)
             _deallocate(index_row, rope_index_row, block_start_row, index_rows, block_start_rows)
             qsa_inputs = qsa_module.derive_qsa_verify_inputs(
-                position, model.qsa_position_constants, draft.qsa_constants, single_row=True
+                position,
+                model.qsa_position_constants,
+                draft.qsa_constants,
+                single_row=True,
+                **qsa_paged.derive_kwargs(getattr(model, "paged_chain", None)),
             )
             stage(f"row-{row}:inputs")
             token_row = _token_row_from_lane(model, drafts[-1], draft.sentinel_rest)
@@ -3678,7 +3689,9 @@ def capture_mode_switches(
 
     _validate_verify_state(model, verify)
     if handoff_inputs is None:
-        handoff_inputs = qsa_module.Qwen38TTNNQSAHandoffInputs.allocate(model.mesh_device)
+        handoff_inputs = qsa_module.Qwen38TTNNQSAHandoffInputs.allocate(
+            model.mesh_device, qsa_paged.handoff_table(getattr(model, "paged_chain", None))
+        )
     layers = _switch_layers(model, state, verify)
     gdn_states = [generic.attention for layer, generic, _ in layers if isinstance(layer.attention, Qwen38TTNNGDN)]
     phases = [gdn_state.conv_phase for gdn_state in gdn_states]

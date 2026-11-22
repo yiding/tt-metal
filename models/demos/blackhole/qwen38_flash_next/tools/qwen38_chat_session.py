@@ -56,6 +56,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn import gdn as gdn_module
 from models.demos.blackhole.qwen38_flash_next.ttnn import hybrid as hybrid_module
 from models.demos.blackhole.qwen38_flash_next.ttnn import mtp_v2
 from models.demos.blackhole.qwen38_flash_next.ttnn import qsa as qsa_module
+from models.demos.blackhole.qwen38_flash_next.ttnn import qsa_paged
 from models.demos.blackhole.qwen38_flash_next.ttnn import segments as segments_module
 from models.demos.blackhole.qwen38_flash_next.ttnn.bf4 import (
     BF4_TILE_BYTES,
@@ -2783,6 +2784,11 @@ class Qwen38TracedChain:
                     f"expected {MTP_EXPECTED_CACHE_LOADS}"
                 )
             marker("after-chat-mtp-build")
+        # M4 W16b: the chain's QSA caches as paged pools (QWEN38_QSA_PAGED, default on) under a chain-owned table
+        # (every block of the allocated context, reversed ids); the pools are allocated as the states bind them
+        paging = qsa_paged.chain_paging_from_env(model.allocated_context)
+        if paging is not None and model.paged_chain is None:
+            model.enable_paged_chain(paging).write_chain_ids()
         state = model.allocate_generic_state()
         chunk_state = None
         long_chunk_state = None
@@ -3625,7 +3631,9 @@ class Qwen38TracedChain:
                 # U18: the mode switches, per ring residue (their programs were compiled by the warm's switches at
                 # every residue); the hand-off inputs are host-written before every store replay.
                 before_switches = dram()
-                switch_inputs = qsa_module.Qwen38TTNNQSAHandoffInputs.allocate(mesh)
+                switch_inputs = qsa_module.Qwen38TTNNQSAHandoffInputs.allocate(
+                    mesh, qsa_paged.handoff_table(model.paged_chain)
+                )
                 for tensor in switch_inputs.tensors():
                     acknowledge_corruptible(tensor)
                 started_ns = clock_ns()
@@ -4158,6 +4166,7 @@ class Qwen38TracedChain:
             self.built_target.model.release_generic_snapshot(self.snapshot)
             self.snapshot = None
         self.built_target.model.release_generic_state(self.state)
+        self.built_target.model.release_paged_chain()  # after every state that borrows its pools
         ttnn.synchronize_device(mesh)
         self.built_target.components.close_resident_experts()
         ttnn.synchronize_device(mesh)

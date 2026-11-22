@@ -65,6 +65,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.decode_matmul import (
     validate_dram_sharded_weight,
 )
 from models.demos.blackhole.qwen38_flash_next.ttnn.prefill_dense import Qwen38TTNNPrefillDense, slab_working_set_bytes
+from models.demos.blackhole.qwen38_flash_next.ttnn.qsa_paged import Qwen38QSAPagedBinding, Qwen38QSAPagedPools, Qwen38QSAPaging
 
 # Every per-device width below follows contracts.TP_SIZE (QWEN38_TP: 4, 2 or 1).
 # The slab scores and selects its blocks in row blocks of this many query rows: the score all-reduce's [4, rows,
@@ -2078,13 +2079,18 @@ def verify_handoff_ring_select_rows(position: int) -> torch.Tensor:
     return select
 
 
-def verify_handoff_read_indices_rows(position: int) -> torch.Tensor:
+def verify_handoff_read_indices_rows(position: int, page_table=None) -> torch.Tensor:
     """Host image (int32 ``[1,1,32]``) of the verify hand-off's cache read: the 32 positions of the KV block at
-    ``P & ~31``."""
+    ``P & ~31``; with ``page_table`` (a :class:`Qwen38QSAPageTable`, M4 W16b) their pool rows through its host mirror
+    (a 32-row block never crosses a page)."""
 
     if isinstance(position, bool) or type(position) is not int or position < 0:
         raise ValueError(f"position must be a non-negative int, got {position!r}")
     block_start = position - position % CACHE_WRITE_ROWS
+    if page_table is not None:
+        if not page_table.covers(block_start + CACHE_WRITE_ROWS):
+            raise ValueError(f"the page table's {len(page_table.block_ids)} blocks do not hold row {block_start + 31}")
+        block_start = page_table.physical_row(block_start)
     return (torch.arange(CACHE_WRITE_ROWS, dtype=torch.int32) + block_start).reshape(1, 1, CACHE_WRITE_ROWS)
 
 
@@ -2097,9 +2103,11 @@ class Qwen38TTNNQSAHandoffInputs:
     read_indices: Any
     ring_select: Any
     position: int | None = None
+    # PAGED (M4 W16b): the chain's Qwen38QSAPageTable; the read indices are written as pool rows through its mirror
+    page_table: Any = None
 
     @classmethod
-    def allocate(cls, mesh_device) -> "Qwen38TTNNQSAHandoffInputs":
+    def allocate(cls, mesh_device, page_table=None) -> "Qwen38TTNNQSAHandoffInputs":
         replicate = replicate_tensor_2d_mesh_mapper(mesh_device)
         read_indices = ttnn.from_torch(
             verify_handoff_read_indices_rows(0),
@@ -2117,7 +2125,7 @@ class Qwen38TTNNQSAHandoffInputs:
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
             mesh_mapper=replicate,
         )
-        return cls(read_indices, ring_select, 0)
+        return cls(read_indices, ring_select, 0, page_table)
 
     def write(self, mesh_device, position: int) -> None:
         """Host writes of ``P``'s read indices and ring select (outside any trace)."""
@@ -2125,7 +2133,7 @@ class Qwen38TTNNQSAHandoffInputs:
         replicate = replicate_tensor_2d_mesh_mapper(mesh_device)
         ttnn.copy_host_to_device_tensor(
             ttnn.from_torch(
-                verify_handoff_read_indices_rows(position),
+                verify_handoff_read_indices_rows(position, self.page_table),
                 dtype=ttnn.uint32,
                 layout=ttnn.ROW_MAJOR_LAYOUT,
                 mesh_mapper=replicate,
@@ -2745,6 +2753,7 @@ class Qwen38TTNNQSAVerifyInputs:
     position: Any = None
     rows_u32: Any = None
     rows: int = CHUNK_ROWS  # R, the pass's live rows (host constant of the verify constants); rows past R are padding
+    paged: bool = False  # M4 W16b: kv_read_indices are pool rows through the chain's page table
 
     def deallocate(self) -> None:
         self.chunk.deallocate()
@@ -2764,11 +2773,16 @@ def derive_qsa_verify_inputs(
     verify: Qwen38TTNNQSAVerifyConstants,
     *,
     single_row: bool = False,
+    page_table=None,
+    page_size: int = 0,
 ) -> Qwen38TTNNQSAVerifyInputs:
     """:func:`derive_qsa_chunk_inputs` on the clamped templates plus the two-block staging selects.
 
     Exact UINT32 ops on the replicated scalar ``P``; the only casts are the 0/1 selects to BF16 and the pool select
     (one row of a 0.25-valued stack picked by a one-hot matmul). No value is read back to the host.
+
+    PAGED (``page_table`` the chain's int32 table tensor, ``page_size``; M4 W16b): the KV read indices are pool rows
+    (one translation per step, shared by every layer's pool: all pools share the table).
     """
 
     chunk = derive_qsa_chunk_inputs(
@@ -2785,6 +2799,12 @@ def derive_qsa_verify_inputs(
         # The rank-3 index row is a view of the rank-4 add result (a new tensor id over the same buffer, as the
         # device-token embedding's index reshape): the rank-4 row stays alive as the owner and is the one released.
         read_row = ttnn.add(verify.chunk.arange32_lanes, chunk.kv_block_start, memory_config=dram)
+        if page_table is not None:
+            from models.demos.blackhole.qwen38_flash_next.ttnn.fused import qsa_pages
+
+            logical_row = read_row
+            read_row = qsa_pages.paged_rows_composed(logical_row, page_table, page_size)
+            _deallocate(logical_row)
         allocated.append(read_row)
         kv_read_indices = ttnn.reshape(read_row, (1, 1, CACHE_WRITE_ROWS))
 
@@ -2841,6 +2861,7 @@ def derive_qsa_verify_inputs(
         position=position_scalar,
         rows_u32=verify.rows_u32,
         rows=verify.rows,
+        paged=page_table is not None,
     )
     for name, tensor, shape, dtype, layout in (
         ("kv_block_start_next", kv_block_start_next, (1, 1, 1, 1), u32, ttnn.ROW_MAJOR_LAYOUT),
@@ -2949,6 +2970,9 @@ class Qwen38TTNNQSAGenericState:
     compressed_index_cache: Any
     kv_staging: Any
     raw_key_ring: Any
+    # PAGED (M4 W16b, qsa_paged): the two caches are the layer's shared pools (KV [1, 1, NB bs, KV_ROW_WIDTH], index
+    # [NB, 1, bs / 4, 128]) addressed through the chain's page table; the release leaves the pools and the table.
+    paged: Qwen38QSAPagedBinding | None = None
 
 
 @dataclass(frozen=True)
@@ -4027,29 +4051,61 @@ class Qwen38TTNNQSA:
         self.release_state(state)
         return self.allocate_state()
 
-    def allocate_generic_state(self) -> Qwen38TTNNQSAGenericState:
-        """Allocate the fixed-address caches, staging tile and raw-key ring of the generic body."""
+    def allocate_paged_pools(self, paging: Qwen38QSAPaging) -> Qwen38QSAPagedPools:
+        """This layer's KV and index pools for ``paging`` (zeros; M4 W16b).  The caller owns them (the chain session or
+        the vLLM adapter): a paged generic state only borrows them."""
 
+        self._validate_paging(paging)
+        kv = self._allocate_pair_grouped((1, 1, paging.pool_rows, KV_ROW_WIDTH), layout=ttnn.ROW_MAJOR_LAYOUT)
+        try:
+            index = self._allocate_replicated_tile_zeros(
+                (paging.num_pages, 1, paging.index_block_rows, INDEX_HEAD_DIM)
+            )
+        except BaseException:
+            _deallocate(kv)
+            raise
+        return Qwen38QSAPagedPools(kv=kv, index=index)
+
+    def _validate_paging(self, paging: Qwen38QSAPaging) -> None:
+        if paging.allocated_context != self.allocated_context:
+            raise ValueError(
+                f"QSA paging is for a {paging.allocated_context}-token context, the layer's is {self.allocated_context}"
+            )
+
+    def allocate_generic_state(self, paged: Qwen38QSAPagedBinding | None = None) -> Qwen38TTNNQSAGenericState:
+        """Allocate the fixed-address caches, staging tile and raw-key ring of the generic body.
+
+        With ``paged`` (M4 W16b) the caches are the binding's pools, through its page table (not owned)."""
+
+        if paged is None:
+            packed_kv = self._allocate_pair_grouped(
+                (1, 1, self.allocated_context, KV_ROW_WIDTH),
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+            )
+            compressed = self._allocate_replicated_tile_zeros(
+                (1, 1, self.allocated_compressed_blocks + ttnn.TILE_SIZE, INDEX_HEAD_DIM)
+            )
+        else:
+            self._validate_paging(paged.paging)
+            packed_kv, compressed = paged.pools.kv, paged.pools.index
         epoch = self._next_epoch
         self._next_epoch += 1
         self._live_generic_epochs.add(epoch)
         return Qwen38TTNNQSAGenericState(
             layer_index=self.layer_index,
             epoch=epoch,
-            packed_kv_cache=self._allocate_pair_grouped(
-                (1, 1, self.allocated_context, KV_ROW_WIDTH),
-                layout=ttnn.ROW_MAJOR_LAYOUT,
-            ),
-            compressed_index_cache=self._allocate_replicated_tile_zeros(
-                (1, 1, self.allocated_compressed_blocks + ttnn.TILE_SIZE, INDEX_HEAD_DIM)
-            ),
+            packed_kv_cache=packed_kv,
+            compressed_index_cache=compressed,
             kv_staging=self._allocate_pair_grouped((1, 1, CACHE_WRITE_ROWS, KV_ROW_WIDTH), layout=ttnn.TILE_LAYOUT),
             raw_key_ring=self._allocate_replicated_tile_zeros((1, 1, CACHE_WRITE_ROWS, INDEX_HEAD_DIM)),
+            paged=paged,
         )
 
     def release_generic_state(self, state: Qwen38TTNNQSAGenericState) -> None:
         self._validate_generic_state(state)
-        _deallocate(state.packed_kv_cache, state.compressed_index_cache, state.kv_staging, state.raw_key_ring)
+        if state.paged is None:
+            _deallocate(state.packed_kv_cache, state.compressed_index_cache)
+        _deallocate(state.kv_staging, state.raw_key_ring)
         self._live_generic_epochs.remove(state.epoch)
 
     def reset_generic_state_inplace(self, state: Qwen38TTNNQSAGenericState) -> None:
@@ -4071,13 +4127,21 @@ class Qwen38TTNNQSA:
             raise ValueError(f"QSA generic state belongs to layer {state.layer_index}, expected {self.layer_index}")
         if state.epoch not in self._live_generic_epochs:
             raise ValueError(f"QSA generic state epoch {state.epoch} was not allocated by this module")
+        if state.paged is None:
+            kv_shape = (1, 1, self.allocated_context, KV_ROW_WIDTH)
+            index_shape = (1, 1, self.allocated_compressed_blocks + ttnn.TILE_SIZE, INDEX_HEAD_DIM)
+        else:
+            paging = state.paged.paging
+            self._validate_paging(paging)
+            kv_shape = (1, 1, paging.pool_rows, KV_ROW_WIDTH)
+            index_shape = (paging.num_pages, 1, paging.index_block_rows, INDEX_HEAD_DIM)
+            table = state.paged.page_table.tensor
+            _require_shape(table, (1, 1, MAX_LANES, paging.max_blocks), "QSA page table")
+            if table.dtype != ttnn.int32 or table.layout != ttnn.ROW_MAJOR_LAYOUT:
+                raise RuntimeError(f"QSA page table must be int32 ROW_MAJOR, got {tensor_metadata(table)}")
         expected = (
-            ("packed QSA cache", state.packed_kv_cache, (1, 1, self.allocated_context, KV_ROW_WIDTH)),
-            (
-                "compressed index cache",
-                state.compressed_index_cache,
-                (1, 1, self.allocated_compressed_blocks + ttnn.TILE_SIZE, INDEX_HEAD_DIM),
-            ),
+            ("packed QSA cache", state.packed_kv_cache, kv_shape),
+            ("compressed index cache", state.compressed_index_cache, index_shape),
             ("QSA KV staging", state.kv_staging, (1, 1, CACHE_WRITE_ROWS, KV_ROW_WIDTH)),
             ("QSA raw-key ring", state.raw_key_ring, (1, 1, CACHE_WRITE_ROWS, INDEX_HEAD_DIM)),
         )
@@ -5224,6 +5288,75 @@ class Qwen38TTNNQSA:
             selection = next_state.last_selection
         return Qwen38TTNNQSAResult(output, next_state, selection)
 
+    # ------------------------------------------------------------------ paged generic state (M4 W16b, qsa_paged)
+    # A paged generic state's caches are the layer's pools; every logical row the flat body would touch goes through the
+    # chain's page table (row 0 = the request: the B=1 chain fills all 32 rows).  The fused programs take the table
+    # (their PAGED forms), the composed chains a translation step; the lanes' states are never paged here (W14b).
+
+    def _generic_paged(self, state) -> bool:
+        """A paged generic state (M4 W16b); False for the flat generic state and every lane state."""
+
+        return isinstance(state, Qwen38TTNNQSAGenericState) and state.paged is not None
+
+    def _paged_kwargs(self, state) -> dict:
+        """``page_table`` / ``page_size`` of the fused PAGED programs (empty when flat)."""
+
+        if not self._generic_paged(state):
+            return {}
+        return {"page_table": state.paged.page_table.tensor, "page_size": state.paged.paging.page_size}
+
+    def _paged_table_kwargs(self, state) -> dict:
+        """``paged_update_cache``'s ``page_table`` on the index pool (empty when flat): the op's batch-0 stick is the
+        table's row 0, the request."""
+
+        return {"page_table": state.paged.page_table.tensor} if self._generic_paged(state) else {}
+
+    def _paged_indexer_kwargs(self, state) -> dict:
+        """``indexer_score_dsa``'s keywords on the index pool: the logical k is the flat cache's ``blocks + 32`` rows of
+        the request in table row 0 (the window tile on entries that are always 0, read as zero keys)."""
+
+        if not self._generic_paged(state):
+            return {}
+        return {
+            "page_table": state.paged.page_table.tensor,
+            "paged_block_rows": state.paged.paging.index_block_rows,
+            "paged_user_rows": self.allocated_compressed_blocks + ttnn.TILE_SIZE,
+            "paged_wide": False,
+            "cache_batch_idx": 0,
+        }
+
+    def _paged_selection_ids(self, sparse_indices, state):
+        """The composed chains' selection rows (logical token ids) as pool rows through table row 0, sentinels kept;
+        the flat state's rows are returned as they are."""
+
+        if not self._generic_paged(state):
+            return sparse_indices
+        from models.demos.blackhole.qwen38_flash_next.ttnn.fused import qsa_pages
+
+        physical = qsa_pages.paged_rows_composed(
+            sparse_indices, state.paged.page_table.tensor, state.paged.paging.page_size
+        )
+        _require_shape(physical, tuple(_shape(sparse_indices)), "paged QSA sparse indices")
+        _deallocate(sparse_indices)
+        _retag_tensor(physical, reference=self.sentinel_pad, shard_dim=None)
+        return physical
+
+    def _scatter_kv_rows_paged(self, state, rows_rm, block_start, *, rows: int = CACHE_WRITE_ROWS) -> None:
+        """The paged form of the flat cache's ``update_padded_kv_cache``: ``rows`` ROW_MAJOR KV rows into the pool from
+        the logical row on device in ``block_start`` (uint32 [1, 1, 1, 1], a multiple of 32) by ``kv_page_scatter``
+        (32-row groups through table row 0; a write that crosses a page end is split there)."""
+
+        from models.demos.blackhole.qwen38_flash_next.ttnn.fused import qsa_pages
+
+        qsa_pages.kv_page_scatter(
+            rows_rm,
+            state.packed_kv_cache,
+            state.paged.page_table.tensor,
+            rows=rows,
+            page_size=state.paged.paging.page_size,
+            position=block_start,
+        )
+
     def _write_compressed_index_generic(
         self,
         state: Qwen38TTNNQSAGenericState,
@@ -5271,6 +5404,7 @@ class Qwen38TTNNQSA:
             state.compressed_index_cache,
             rotated_sharded,
             update_idxs_tensor=position.block_index_i32,
+            **self._paged_table_kwargs(state),
         )
         if _tensor_key(result) != _tensor_key(state.compressed_index_cache):
             raise RuntimeError("compressed QSA index update was not in place")
@@ -5342,6 +5476,7 @@ class Qwen38TTNNQSA:
             state.compressed_index_cache,
             index_q_first=index_q_first,
             index_k_first=index_k_first,
+            **self._paged_kwargs(state),
         )
         if projections is None:
             _deallocate(index_q_ws, raw_key_ws)
@@ -5365,6 +5500,7 @@ class Qwen38TTNNQSA:
             compute_kernel_config=self.indexer_compute_config,
             seq_shard_axes=[STAGING_AXIS],
             **_indexer_bound(position.topk_valid_length),
+            **self._paged_indexer_kwargs(state),
         )
         score_row = ttnn.slice(
             local_scores,
@@ -5399,7 +5535,9 @@ class Qwen38TTNNQSA:
         _require_shape(masked, (1, 1, 1, self.allocated_compressed_blocks), "masked QSA block scores")
         return masked
 
-    def _materialize_row_fused(self, masked_scores, position, *, rows: int = 1, block_offsets=None, lanes: bool = False):
+    def _materialize_row_fused(
+        self, masked_scores, position, *, rows: int = 1, block_offsets=None, lanes: bool = False, state=None
+    ):
         """The top-k, then the fused selection row (ttnn/fused/qsa_block.selection_row) in place of the integer chain
         of :meth:`_materialize_row_generic`.  ``rows`` valid rows; ``block_offsets`` the offsets row(s) the expanded
         ids take (the module's one row by default; the lanes pass their per-lane rows, row u = offsets + u * C)."""
@@ -5443,6 +5581,7 @@ class Qwen38TTNNQSA:
             self.block_offsets if block_offsets is None else block_offsets,
             position.row_keep_bits,
             position.row_fill,
+            **self._paged_kwargs(state),
         )
         _deallocate(block_ids)
         _require_shape(sparse_indices, (1, 1, rows, SPARSE_INDEX_CAPACITY), "fused QSA sparse indices")
@@ -5501,6 +5640,7 @@ class Qwen38TTNNQSA:
             qg_first=qg_first,
             k_first=k_first,
             v_first=v_first,
+            **self._paged_kwargs(state),
         )
         if projections is None:
             _deallocate(k_ws, v_ws)
@@ -5591,6 +5731,7 @@ class Qwen38TTNNQSA:
             compute_kernel_config=self.indexer_compute_config,
             seq_shard_axes=[STAGING_AXIS],
             **_indexer_bound(position.topk_valid_length),
+            **self._paged_indexer_kwargs(state),
         )
         # query_tile shares index_query's buffer; the caller releases index_query.
         score_row = ttnn.slice(
@@ -5619,7 +5760,7 @@ class Qwen38TTNNQSA:
             raise RuntimeError(f"masked QSA block scores must be BF16 ROW_MAJOR, got {tensor_metadata(masked)}")
         return masked
 
-    def _materialize_row_generic(self, masked_scores, position: Qwen38TTNNQSAPositionInputs):
+    def _materialize_row_generic(self, masked_scores, position: Qwen38TTNNQSAPositionInputs, state=None):
         # Fixed k; the valid blocks form the sorted prefix because every masked
         # score is below any ReLU score.  Slots >= lo are then overwritten by
         # the position-derived row of tail ids and sentinels.
@@ -5651,6 +5792,7 @@ class Qwen38TTNNQSA:
         _require_shape(sparse_indices, (1, 1, 1, SPARSE_INDEX_CAPACITY), "generic QSA sparse indices")
         if sparse_indices.dtype != ttnn.uint32 or sparse_indices.layout != ttnn.ROW_MAJOR_LAYOUT:
             raise RuntimeError(f"sparse QSA indices must be UINT32 ROW_MAJOR, got {tensor_metadata(sparse_indices)}")
+        sparse_indices = self._paged_selection_ids(sparse_indices, state)
         self.mesh_contract.validate_tensor(sparse_indices, placement=TensorPlacement.REPLICATED)
         return sparse_indices
 
@@ -5679,6 +5821,10 @@ class Qwen38TTNNQSA:
         _retag_tensor(stage_row_major, reference=state.packed_kv_cache, shard_dim=1)
         _require_shape(stage_row_major, (1, 1, CACHE_WRITE_ROWS, KV_ROW_WIDTH), "filled QSA KV staging")
         self.mesh_contract.validate_tensor(stage_row_major, placement=TensorPlacement.KV_PAIR_GROUPED, shard_dim=1)
+        if self._generic_paged(state):
+            self._scatter_kv_rows_paged(state, stage_row_major, position.kv_block_start)
+            _deallocate(stage_row_major)
+            return
         result = ttnn.experimental.deepseek_prefill.update_padded_kv_cache(
             state.packed_kv_cache,
             stage_row_major,
@@ -5741,7 +5887,7 @@ class Qwen38TTNNQSA:
         self._write_compressed_index_generic(state, raw_key, position, block_start_cos, block_start_sin)
         masked_scores = self._score_blocks_generic(index_query, state, position)
         _deallocate(index_query)
-        sparse_indices = self._materialize_row_generic(masked_scores, position)
+        sparse_indices = self._materialize_row_generic(masked_scores, position, state)
 
         query, gate, key, value = self._main_projection(full_hidden, cos, sin)
         self._write_packed_kv_generic(state, key, value, position)
@@ -5786,9 +5932,9 @@ class Qwen38TTNNQSA:
             masked_scores = self._score_blocks_generic(index_query, state, position)
         _deallocate(index_query)
         if self._selection_row_fused is not None:
-            sparse_indices = self._materialize_row_fused(masked_scores, position)
+            sparse_indices = self._materialize_row_fused(masked_scores, position, state=state)
         else:
-            sparse_indices = self._materialize_row_generic(masked_scores, position)
+            sparse_indices = self._materialize_row_generic(masked_scores, position, state)
 
         if self._main_tail_fused is not None:
             sparse_query, qg_ws = self._main_tail_step(full_hidden, cos, sin, state, position, projections=merged)
@@ -6124,6 +6270,20 @@ class Qwen38TTNNQSA:
         _retag_tensor(rotated, reference=state.compressed_index_cache, shard_dim=None)
         self.mesh_contract.validate_tensor(rotated, placement=TensorPlacement.REPLICATED)
         _require_shape(rotated, (1, 1, pooled_rows, INDEX_HEAD_DIM), "rotated chunk index keys")
+        if (constants.rows == LONG_CHUNK_ROWS or is_slab_rows(constants.rows)) and self._generic_paged(state):
+            # the paged form of the tile copy below: the tiles from compressed row P / 4 through the table (an index
+            # block holds page_size / 128 >= 1 whole tiles, so no tile straddles a block)
+            from models.demos.blackhole.qwen38_flash_next.ttnn.fused import qsa_pages
+
+            qsa_pages.index_page_fill(
+                rotated,
+                state.compressed_index_cache,
+                state.paged.page_table.tensor,
+                chunk.kv_block_start,
+                page_size=state.paged.paging.page_size,
+            )
+            _deallocate(rotated)
+            return
         if constants.rows == LONG_CHUNK_ROWS or is_slab_rows(constants.rows):
             # All rows are compressed blocks and P % 128 == 0 makes them the cache's tiles from P / 128: one
             # paged_fill_cache of the tiles into the cache viewed as tile-sized blocks (a raw tile copy of the same
@@ -6160,6 +6320,7 @@ class Qwen38TTNNQSA:
                 state.compressed_index_cache,
                 row_sharded,
                 update_idxs_tensor=chunk.block_index_i32[block],
+                **self._paged_table_kwargs(state),
             )
             if _tensor_key(result) != _tensor_key(state.compressed_index_cache):
                 raise RuntimeError("compressed QSA chunk index update was not in place")
@@ -6192,6 +6353,7 @@ class Qwen38TTNNQSA:
                 compute_kernel_config=self.indexer_compute_config,
                 seq_shard_axes=[STAGING_AXIS],
                 **_indexer_bound(chunk.topk_valid_length),
+                **self._paged_indexer_kwargs(state),
             )
             if rows != CHUNK_ROWS:
                 _deallocate(query_tile)
@@ -6276,6 +6438,7 @@ class Qwen38TTNNQSA:
                     chunk_start_idx=self.indexer_chunk_start,
                     compute_kernel_config=self.indexer_compute_config,
                     seq_shard_axes=[STAGING_AXIS],
+                    **self._paged_indexer_kwargs(state),
                 )
                 _deallocate(query_tile)
                 score_tiles.append(
@@ -6332,6 +6495,7 @@ class Qwen38TTNNQSA:
         _require_shape(sparse_indices, (1, 1, rows, SPARSE_INDEX_CAPACITY), "QSA slab sparse indices")
         if sparse_indices.dtype != ttnn.uint32 or sparse_indices.layout != ttnn.ROW_MAJOR_LAYOUT:
             raise RuntimeError(f"sparse QSA indices must be UINT32 ROW_MAJOR, got {tensor_metadata(sparse_indices)}")
+        sparse_indices = self._paged_selection_ids(sparse_indices, state)
         self.mesh_contract.validate_tensor(sparse_indices, placement=TensorPlacement.REPLICATED)
         return sparse_indices
 
@@ -6342,8 +6506,9 @@ class Qwen38TTNNQSA:
         constants: Qwen38TTNNQSAChunkConstants,
         *,
         live_rows: int | None = None,
+        state=None,
     ):
-        """``live_rows`` (the MTP verify's R): with the multi-core top-k on, only the first R score rows are ranked
+        """``state`` the generic state (its paging, M4 W16b: the rows come out as pool rows).  ``live_rows`` (the MTP verify's R): with the multi-core top-k on, only the first R score rows are ranked
         (R rows x 22 cores instead of 32 rows x 3) and the block ids of the padding rows past R are zero (block 0,
         always valid); no real row reads them (their outputs are padding, as in :meth:`_sparse_sdpa`)."""
 
@@ -6371,7 +6536,12 @@ class Qwen38TTNNQSA:
         if self._rows_fused is not None and rows in ROWS_SELECTION_FUSED_ROWS:
             # program 3 of the verify rows family: the integer chain below as the decode selection program on the tile
             sparse_indices = self._rows_fused.selection_rows(
-                block_ids, self.sentinel_pad, constants.block_offsets_rows, chunk.row_keep_bits, chunk.row_fill
+                block_ids,
+                self.sentinel_pad,
+                constants.block_offsets_rows,
+                chunk.row_keep_bits,
+                chunk.row_fill,
+                **self._paged_kwargs(state),
             )
             _deallocate(block_ids)
             _require_shape(sparse_indices, (1, 1, rows, SPARSE_INDEX_CAPACITY), "fused QSA verify sparse indices")
@@ -6394,6 +6564,7 @@ class Qwen38TTNNQSA:
         _require_shape(sparse_indices, (1, 1, rows, SPARSE_INDEX_CAPACITY), "QSA chunk sparse indices")
         if sparse_indices.dtype != ttnn.uint32 or sparse_indices.layout != ttnn.ROW_MAJOR_LAYOUT:
             raise RuntimeError(f"sparse QSA indices must be UINT32 ROW_MAJOR, got {tensor_metadata(sparse_indices)}")
+        sparse_indices = self._paged_selection_ids(sparse_indices, state)
         self.mesh_contract.validate_tensor(sparse_indices, placement=TensorPlacement.REPLICATED)
         return sparse_indices
 
@@ -6495,6 +6666,10 @@ class Qwen38TTNNQSA:
         _retag_tensor(slab_row_major, reference=state.packed_kv_cache, shard_dim=1)
         _require_shape(slab_row_major, (1, 1, rows, KV_ROW_WIDTH), "row-major QSA chunk KV slab")
         self.mesh_contract.validate_tensor(slab_row_major, placement=TensorPlacement.KV_PAIR_GROUPED, shard_dim=1)
+        if self._generic_paged(state):
+            self._scatter_kv_rows_paged(state, slab_row_major, chunk.kv_block_start, rows=rows)
+            _deallocate(slab_row_major)
+            return
         result = ttnn.experimental.deepseek_prefill.update_padded_kv_cache(
             state.packed_kv_cache,
             slab_row_major,
@@ -6664,7 +6839,7 @@ class Qwen38TTNNQSA:
         else:
             masked_scores = self._score_blocks_chunk(index_query, state, chunk)
             _deallocate(index_query)
-            sparse_indices = self._materialize_rows_chunk(masked_scores, chunk, constants)
+            sparse_indices = self._materialize_rows_chunk(masked_scores, chunk, constants, state=state)
 
         query, gate, key, value = self._main_projection_rows(full_hidden, hidden_tiles, cos, sin, constants)
         if hidden_tiles is not None:
@@ -6862,11 +7037,14 @@ class Qwen38TTNNQSA:
         if isinstance(position, bool) or type(position) is not int or position < 0:
             raise ValueError(f"QSA verify hand-off needs a non-negative int position, got {position!r}")
         replicate = replicate_tensor_2d_mesh_mapper(self.mesh_device)
+        page_table = state.paged.page_table if state.paged is not None else None
         if inputs is not None:
+            if inputs.page_table is not page_table:
+                raise ValueError("the hand-off inputs were written for another page table (or none) than the state's")
             read_indices = inputs.read_indices
         else:
             read_indices = ttnn.from_torch(
-                verify_handoff_read_indices_rows(position),
+                verify_handoff_read_indices_rows(position, page_table),
                 dtype=ttnn.uint32,
                 layout=ttnn.ROW_MAJOR_LAYOUT,
                 device=self.mesh_device,
@@ -7007,7 +7185,10 @@ class Qwen38TTNNQSA:
             row_sharded = ttnn.to_memory_config(row, self.compressed_row_memory_config)
             _deallocate(picked)
             result = ttnn.experimental.paged_update_cache(
-                state.compressed_index_cache, row_sharded, update_idxs_tensor=block_index
+                state.compressed_index_cache,
+                row_sharded,
+                update_idxs_tensor=block_index,
+                **self._paged_table_kwargs(state),
             )
             if _tensor_key(result) != _tensor_key(state.compressed_index_cache):
                 raise RuntimeError("compressed QSA verify index update was not in place")
@@ -7153,6 +7334,10 @@ class Qwen38TTNNQSA:
         _deallocate(staging_tiled)
         _retag_tensor(staging_row_major, reference=state.packed_kv_cache, shard_dim=1)
         self.mesh_contract.validate_tensor(staging_row_major, placement=TensorPlacement.KV_PAIR_GROUPED, shard_dim=1)
+        if self._generic_paged(state):
+            self._scatter_kv_rows_paged(state, staging_row_major, kv_block_start)
+            _deallocate(staging_row_major)
+            return
         result = ttnn.experimental.deepseek_prefill.update_padded_kv_cache(
             state.packed_kv_cache,
             staging_row_major,
@@ -7196,6 +7381,8 @@ class Qwen38TTNNQSA:
         self._validate_rope_rows(cos, sin, CHUNK_ROWS, "QSA verify RoPE")
         self._validate_rope_rows(block_start_cos, block_start_sin, CHUNK_ROWS, "QSA verify block-start RoPE")
         self._validate_verify_inputs(verify)
+        if self._generic_paged(state) and not verify.paged:
+            raise ValueError("a paged QSA state needs verify inputs derived with its page table")
         if constants.allocated_compressed_blocks != self.allocated_compressed_blocks:
             raise ValueError(
                 f"QSA chunk constants were built for {constants.allocated_compressed_blocks} blocks, "
@@ -7210,9 +7397,17 @@ class Qwen38TTNNQSA:
         )
         masked_scores = self._score_blocks_chunk(index_query, state, verify.chunk)
         _deallocate(index_query)
-        sparse_indices = self._materialize_rows_chunk(masked_scores, verify.chunk, constants, live_rows=verify.rows)
+        sparse_indices = self._materialize_rows_chunk(
+            masked_scores, verify.chunk, constants, live_rows=verify.rows, state=state
+        )
 
-        if self._rows_fused is not None and verify.position is not None and ROWS_MAIN_TAIL_FUSED:
+        # main_tail_rows (TP4) writes the flat cache: a paged state takes the composed KV write (kv_page_scatter)
+        if (
+            self._rows_fused is not None
+            and verify.position is not None
+            and ROWS_MAIN_TAIL_FUSED
+            and not self._generic_paged(state)
+        ):
             sparse_query, gate, qg_ws = self._main_tail_rows_step(full_hidden, cos, sin, state, verify, constants)
             local_attention = self._sparse_value_attention_rows(
                 None,

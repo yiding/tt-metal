@@ -617,13 +617,17 @@ class Qwen38TTNNDecoderLayer:
             actions.append(("PLE state", state.ple.deallocate))
         _run_cleanup_actions("decoder-layer state", actions)
 
-    def allocate_generic_state(self) -> Qwen38TTNNDecoderLayerGenericState:
-        """Allocate the fixed-address state of the position-generic body."""
+    def allocate_generic_state(self, paged_chain=None) -> Qwen38TTNNDecoderLayerGenericState:
+        """Allocate the fixed-address state of the position-generic body.
+
+        ``paged_chain`` (a ``qsa_paged.Qwen38QSAPagedChain``, M4 W16b): a QSA layer's caches are its pools in that
+        chain (allocated on first use); a GDN layer ignores it."""
 
         if isinstance(self.attention, Qwen38TTNNGDN):
             attention = self.attention.allocate_state()
         else:
-            attention = self.attention.allocate_generic_state()
+            paged = None if paged_chain is None else paged_chain.binding(self.attention)
+            attention = self.attention.allocate_generic_state(paged)
         ple = None
         try:
             ple = None if self.ple is None else self.ple.allocate_state()

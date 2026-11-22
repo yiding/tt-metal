@@ -1794,6 +1794,28 @@ class Qwen38TTNNTextModel:
                 raise ValueError(f"generic target state {layer_index} identity does not match its layer")
             layer.validate_generic_state(layer_state)
 
+    # M4 W16b: the chain's paged QSA caches (qsa_paged.Qwen38QSAPagedChain), or None for the flat per-state caches.
+    # Set by enable_paged_chain before allocate_generic_state; the generic states (and the MTP layer's) borrow it.
+    paged_chain = None
+
+    def enable_paged_chain(self, paging):
+        """Allocate the chain's page table (pools follow per QSA layer as the generic states bind them) and keep it as
+        :attr:`paged_chain`; the caller writes the table's ids (``write_chain_ids`` or the adapter's block table)."""
+
+        from models.demos.blackhole.qwen38_flash_next.ttnn import qsa_paged
+
+        if self.paged_chain is not None:
+            raise RuntimeError("the model already has a paged QSA chain")
+        self.paged_chain = qsa_paged.Qwen38QSAPagedChain.allocate(self.mesh_device, paging)
+        return self.paged_chain
+
+    def release_paged_chain(self) -> None:
+        """Free the pools and the table (after every state that borrows them is released)."""
+
+        if self.paged_chain is not None:
+            self.paged_chain.deallocate()
+            self.paged_chain = None
+
     def allocate_generic_state(self) -> Qwen38TTNNTextModelGenericState:
         """Allocate the device position and every layer's fixed-address generic state.
 
@@ -1815,7 +1837,7 @@ class Qwen38TTNNTextModel:
         allocated: list[Qwen38TTNNDecoderLayerGenericState] = []
         try:
             for layer in self.layers:
-                allocated.append(layer.allocate_generic_state())
+                allocated.append(layer.allocate_generic_state(self.paged_chain))
             result = Qwen38TTNNTextModelGenericState(position, tuple(allocated), self._state_owner)
             self._validate_generic_state(result)
             return result
@@ -3266,6 +3288,9 @@ class Qwen38TTNNTextModel:
         qsa_states = [
             s.attention for s in state.layers if isinstance(s.attention, qsa_module.Qwen38TTNNQSAGenericState)
         ]
+        if any(s.paged is not None for s in qsa_states):
+            # the lane pager copies flat per-lane caches; the lanes move onto the pools in W14b
+            raise ValueError("a paged generic state has no flat lane layout (QWEN38_QSA_PAGED=0 for the lane export)")
         ple_state = state.layers[PLE_CHECKPOINT_LAYER].ple
         if ple_state is None:
             raise RuntimeError("checkpoint layer 1 PLE state is unavailable")

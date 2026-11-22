@@ -121,7 +121,9 @@ def test_the_eager_handoff_keeps_its_uploads_and_a_captured_one_reads_the_inputs
     assert "read_indices = inputs.read_indices" in source and "ring_select = inputs.ring_select" in source
     assert "if inputs is None:\n            _deallocate(ring_select)" in source
     assert (
-        "verify_handoff_read_indices_rows(position)" in source and "verify_handoff_ring_select_rows(position)" in source
+        # M4 W16b: the read rows go through the paged state's table mirror (None: the flat rows)
+        "verify_handoff_read_indices_rows(position, page_table)" in source
+        and "verify_handoff_ring_select_rows(position)" in source
     )
 
 
@@ -365,7 +367,7 @@ def test_the_traced_hybrid_open_captures_the_switches_and_the_snapshot_before_it
     assert bodies < snapshot < checks < segmented.index("verify_before_replay")
     assert "if snapshot_trace_from_env():" in segmented
     mtp_bodies = source[source.index("def capture_segmented_mtp") :]
-    allocate = mtp_bodies.index("Qwen38TTNNQSAHandoffInputs.allocate(mesh)")
+    allocate = mtp_bodies.index("Qwen38TTNNQSAHandoffInputs.allocate(")  # (mesh, the paged chain's table)
     assert (
         allocate
         < mtp_bodies.index("acknowledge_corruptible(tensor)", allocate)

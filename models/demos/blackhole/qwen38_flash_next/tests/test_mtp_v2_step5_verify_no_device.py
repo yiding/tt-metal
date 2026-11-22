@@ -579,13 +579,15 @@ def test_qsa_verify_methods_are_the_chunk_ops_plus_two_block_writes_without_host
         "_validate_rope_rows",
         "_validate_rope_rows",
         "_validate_verify_inputs",
+        "_generic_paged",  # M4 W16b: a paged state needs paged verify inputs
         "_all_gather_hidden_rows",
         "_index_projection_rows",
         "_write_compressed_index_verify",
         "_score_blocks_chunk",
         "_materialize_rows_chunk",
         # the qsa_rows family: the fused main tail of the verify rows, then the attention on its query; the chain's
-        # projection + KV write + attention stay as the fallback branch
+        # projection + KV write + attention stay as the fallback branch (and serve a paged state: M4 W16b)
+        "_generic_paged",
         "_main_tail_rows_step",
         "_sparse_value_attention_rows",
         "_main_projection_rows",

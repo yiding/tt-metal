@@ -83,6 +83,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.builder import RESIDENT_QSA_C
 from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import FABRIC_CONFIG, TP_SIZE
 from models.demos.blackhole.qwen38_flash_next.ttnn.device_sampler import MAX_TOP_K, Qwen38DeviceSamplerPolicy
 from models.demos.blackhole.qwen38_flash_next.ttnn.sampling import MAX_SEED, Qwen38SamplingParameters
+from models.demos.blackhole.qwen38_flash_next.ttnn import qsa_paged
 
 # Under vLLM's logger tree: vLLM configures only the "vllm" logger (INFO, its own handler, no propagation to the
 # root), so a module-named logger's INFO records (queue count, plan, prefill records) would be dropped.
@@ -262,6 +263,69 @@ def launch_command_queues() -> int | None:
     if type(queues) is not int or queues not in (1, 2):  # the plugin's own check (worker.py)
         raise Qwen38VLLMError(f"additional_config tt.{PLUGIN_COMMAND_QUEUES_KEY} must be 1 or 2, got {queues!r}")
     return queues
+
+
+# M4 W16b (D2): the paged QSA pool vLLM's block ids address, in tokens, at TP2; elsewhere one full context per
+# sequence.  QWEN38_QSA_POOL_TOKENS overrides it.
+PAGED_POOL_TOKENS_TP2 = 384_000
+POOL_TOKENS_ENV = "QWEN38_QSA_POOL_TOKENS"
+
+
+def paged_pool_tokens(max_model_len: int, seqs: int) -> int:
+    """The pool's tokens under paging: at least one full context per sequence."""
+
+    value = os.environ.get(POOL_TOKENS_ENV, "")
+    tokens = int(value) if value else (PAGED_POOL_TOKENS_TP2 if TP_SIZE == 2 else 0)
+    return max(tokens, int(max_model_len or 0) * seqs)
+
+
+def launch_vllm_config() -> Any:
+    """vLLM's config of this launch (None outside one)."""
+
+    try:
+        from vllm.config import get_current_vllm_config_or_none
+    except ImportError:
+        return None
+    return get_current_vllm_config_or_none()
+
+
+def configure_paged_pool(mesh_device: Any) -> qsa_paged.Qwen38QSAPaging | None:
+    """Under paging, the chain's pool geometry from vLLM's: block size = ``--block-size`` (a power of two in [128,
+    4096]; 2048 recommended), block count = the plugin's pool (``get_num_available_blocks_tt``, the same query vLLM's
+    KV config is sized from), exported through the chain's environment before the chain opens."""
+
+    if not qsa_paged.paged_from_env():
+        return None
+    config = launch_vllm_config()
+    if config is None:
+        raise Qwen38VLLMError("the paged QSA pool needs the launch's vLLM config (QWEN38_QSA_PAGED=0 for the flat caches)")
+    page_size = int(config.cache_config.block_size)
+    try:
+        qsa_paged.page_shift(page_size)
+    except ValueError as error:
+        raise Qwen38VLLMError(f"--block-size {page_size}: {error} (launch with --block-size 2048)") from error
+    from vllm_tt_plugin.worker import get_num_available_blocks_tt
+
+    num_pages = int(get_num_available_blocks_tt(config, mesh_device.get_num_devices()))
+    os.environ[qsa_paged.PAGE_SIZE_ENV] = str(page_size)
+    os.environ[qsa_paged.POOL_PAGES_ENV] = str(num_pages)
+    logger.info("qwen38 paged QSA pool: %d blocks of %d tokens", num_pages, page_size)
+    return qsa_paged.paging_for(int(config.model_config.max_model_len), page_size=page_size, num_pages=num_pages)
+
+
+def request_block_ids(page_table: Any, paging: qsa_paged.Qwen38QSAPaging) -> list[int] | None:
+    """Row 0 of vLLM's block table as the request's ids (trailing null entries dropped; None without a table)."""
+
+    if page_table is None:
+        return None
+    row = torch.as_tensor(page_table).reshape(-1, torch.as_tensor(page_table).shape[-1])[0].tolist()
+    while row and int(row[-1]) == qsa_paged.NULL_BLOCK:
+        row.pop()
+    if len(row) > paging.max_blocks:
+        raise Qwen38VLLMError(f"vLLM's block table holds {len(row)} blocks, the page table {paging.max_blocks}")
+    if any(not 0 <= int(b) < paging.num_pages for b in row):
+        raise Qwen38VLLMError(f"vLLM block ids {row} outside the pool's {paging.num_pages} blocks")
+    return [int(b) for b in row]
 
 
 def launch_speculative_config() -> Any:
@@ -505,7 +569,14 @@ class Qwen38VLLMSequence:
 
     # -- prefill ----------------------------------------------------------------------------------------
 
-    def prefill(self, token_ids: Sequence[int], request: Any = None, vision: Any = None) -> int:
+    def prefill(
+        self,
+        token_ids: Sequence[int],
+        request: Any = None,
+        vision: Any = None,
+        *,
+        block_ids: Sequence[int] | None = None,
+    ) -> int:
         """Bring the device to ``token_ids`` (all consumed; the row then holds the next token) and return the residue
         of the last step's TAIL. ``request`` (a ``Qwen38SamplingRequest``, None for greedy or vLLM-host rows) is begun
         before the first step, as the chat server begins it: the last prompt TAIL samples its first token. ``vision``
@@ -533,6 +604,8 @@ class Qwen38VLLMSequence:
             common, reuse = session.reusable_prefix(token_ids, spans)
             if common and vision is not None and self._pads_in_single_steps(token_ids, common):
                 common, reuse = (0, "reset")
+        if block_ids is not None:
+            common, reuse = self._rebind_blocks(common, reuse, block_ids)
         if vision is not None and len(token_ids) - 1 < CHUNK_PREFILL_MIN_ROWS:
             raise Qwen38VLLMError(f"an image prompt of {len(token_ids)} tokens is too short for the chunk prefill")
         # the features of the images this prefill writes (the host tower, before any device work)
@@ -597,6 +670,24 @@ class Qwen38VLLMSequence:
         return vllm_vision.single_step_pads(
             token_ids, common, chunk_min_rows=CHUNK_PREFILL_MIN_ROWS, alignment_steps=alignment_steps
         )
+
+    def _rebind_blocks(self, common: int, reuse: str, block_ids: Sequence[int]) -> tuple[int, str]:
+        """M4 W16b: the request's vLLM block ids into the chain's page table, the reused prefix's pages copied from
+        the blocks that hold them (every pool, before the table write); a prefix whose copies cannot run in one pass
+        (a block both read and written) is not reused."""
+
+        chain = self.chain.built_target.model.paged_chain
+        if chain is None:
+            return common, reuse
+        pages = -(-common // chain.paging.page_size) if reuse != "reset" else 0
+        pairs = qsa_paged.rebind_pairs(chain.page_table.block_ids, block_ids, pages) if pages else []
+        if pairs is None:
+            logger.info("qwen38 paged pool: the reused prefix's blocks cannot be moved in one pass; prefilling anew")
+            common, reuse = 0, "reset"
+            pairs = []
+        chain.copy_blocks(pairs)
+        chain.write(block_ids)
+        return common, reuse
 
     def _begin(self, request: Any, *, prompt_tokens: int) -> None:
         sampling = getattr(self.chain, "sampling", None)
@@ -894,6 +985,9 @@ class Qwen38ForCausalLM:
         seqs = max(int(max_num_seqs or 1), 1)
         speculative = launch_speculative_config()
         lookahead = 0 if speculative is None else (int(speculative.num_speculative_tokens) + 1) * seqs
+        if qsa_paged.paged_from_env():
+            # M4 W16b: the pool vLLM's block ids address is the chain's paged QSA pool (D2)
+            return paged_pool_tokens(int(max_model_len or 0), seqs) + lookahead
         return int(max_model_len or 0) * seqs + lookahead
 
     @classmethod
@@ -975,6 +1069,7 @@ class Qwen38ForCausalLM:
         for path in cache_layout(settings.cache_root, settings.cache_label).values():
             path.mkdir(parents=True, exist_ok=True)
         prepared = prepare_chain_cpu(config, physical_ids=mesh_record["physical_ids"], identity=identity, marker=marker)
+        paging = configure_paged_pool(mesh_device)  # before the chain opens: its pools are sized from vLLM's
         # B > 1: the chain opens with the B plain lanes (allocated before the expert placement, captured after the
         # decode traces); B = 1 builds exactly the one-sequence chain
         lanes = model_class.lanes_extension(max_batch_size) if max_batch_size > 1 else None
@@ -1006,6 +1101,50 @@ class Qwen38ForCausalLM:
             vision_encoder=vision_encoder,
             **({} if lanes is None else {"lanes": lanes}),
         )
+
+    @property
+    def paged_chain(self) -> Any:
+        """The chain's paged QSA caches (``qsa_paged.Qwen38QSAPagedChain``), None for the flat caches."""
+
+        return getattr(self.sequence.chain.built_target.model, "paged_chain", None)
+
+    def allocate_kv_cache_per_layer(self, per_layer_specs: Sequence[Any]) -> list:
+        """vLLM's per-layer KV specs against the chain's paged QSA pools (M4 W16b): the pools were allocated at open
+        with vLLM's block count and size (``configure_paged_pool``); here they are checked and handed back, one entry
+        per spec (the chain's own layer order; the adapter never reads them back).  Flat caches: nothing."""
+
+        chain = self.paged_chain
+        if chain is None:
+            return self.allocate_kv_cache(per_layer_specs[0][0] if per_layer_specs else (), None, len(per_layer_specs))
+        for shape, _dtype, _index in per_layer_specs:
+            blocks, block_size = int(shape[0]), int(shape[2])
+            if block_size != chain.paging.page_size or blocks > chain.paging.num_pages:
+                raise Qwen38VLLMError(
+                    f"vLLM's KV spec {tuple(shape)} does not match the paged QSA pool ({chain.paging.num_pages} blocks "
+                    f"of {chain.paging.page_size})"
+                )
+        pools = [pools for _, pools in chain.pools.values()]
+        logger.info(
+            "vLLM KV cache: %d layer specs on the chain's paged QSA pools (%d pools, %s bytes per device)",
+            len(per_layer_specs),
+            len(pools),
+            chain.dram_bytes_per_device(),
+        )
+        return [(pools[i % len(pools)].kv, pools[i % len(pools)].index) for i in range(len(per_layer_specs))]
+
+    def _sync_page_table(self, page_table: Any) -> None:
+        """A decode step's block table into the chain's page table (a host copy outside any trace, only when the ids
+        changed); the request's earlier blocks must not move under it."""
+
+        chain = self.paged_chain
+        ids = None if chain is None else request_block_ids(page_table, chain.paging)
+        if ids is None:
+            return
+        held = chain.page_table.block_ids
+        common = min(len(held), len(ids), -(-self.sequence.position // chain.paging.page_size))
+        if tuple(ids[:common]) != tuple(held[:common]):
+            raise Qwen38VLLMError(f"vLLM moved the live request's blocks: {list(held[:common])} -> {ids[:common]}")
+        chain.write(ids)
 
     def allocate_kv_cache(self, kv_cache_shape: Any, dtype: Any, num_layers: int) -> list:
         """vLLM's paged KV is not used: the chain allocated its resident QSA caches and GDN states at open."""
@@ -1060,8 +1199,10 @@ class Qwen38ForCausalLM:
         self.timing = Qwen38StepTiming()
         started = self.timing.start()
         # The history from position 0 (vLLM sends it whole): the resident state meets it however much it holds.
+        chain = self.paged_chain
+        block_ids = None if chain is None else request_block_ids(page_table, chain.paging)
         try:
-            residue = self.sequence.prefill(history, request, vision)
+            residue = self.sequence.prefill(history, request, vision, block_ids=block_ids)
         except vllm_vision.Qwen38VLLMVisionError as error:
             raise Qwen38VLLMError(str(error)) from error
         route = self._route(sampling_params)
@@ -1152,6 +1293,7 @@ class Qwen38ForCausalLM:
             raise Qwen38VLLMError("the one decode row is inactive (start_pos -1)")
         self._begin_moved_request(sampling_params)
         self._note_trace_mode(enable_trace)
+        self._sync_page_table(page_table)
         started = self.timing.start()
         residue = self.sequence.step(int(tokens[0, 0]), position)
         output = self._output(residue, self._route(sampling_params))

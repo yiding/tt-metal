@@ -460,6 +460,7 @@ class Qwen38MTPForCausalLM(Qwen38ForCausalLM):
         return super().prefill_forward(tokens=tokens, prompt_lens=prompt_lens, **kwargs)
 
     def decode_forward(self, *, tokens: torch.Tensor, start_pos: Any, **kwargs: Any) -> Any:
+        self._sync_page_table(kwargs.get("page_table"))  # M4 W16b: before any pass writes the pools
         spec_mode = kwargs.pop("spec_mode", None)
         num_valid_drafts = kwargs.pop("num_valid_drafts", None)
         accepted_counts = kwargs.pop("accepted_counts", None)

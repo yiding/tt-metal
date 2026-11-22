@@ -91,8 +91,9 @@ python -m models.demos.blackhole.qwen38_flash_next.tools.qwen38_chat_cli --url h
 
 ## vLLM (one or two p150 cards)
 
-`tools/qwen38_vllm_serve.sh` runs `vllm serve` (vLLM 0.31.0 with vllm-tt-plugin, in a venv layered on this build)
-with the arguments the port needs: `--max-model-len 32704 --max-num-seqs 1 --no-enable-prefix-caching`, two command
+`tools/qwen38_vllm_serve.sh` runs `vllm serve` (vLLM 0.31.0 with vllm-tt-plugin, in a venv layered on this build:
+`/data/venvs/vllm-q38fn-cuda` with CUDA torch by default, `QWEN38_VLLM_VENV=/data/venvs/vllm-q38fn` for the CPU-torch
+venv) with the arguments the port needs: `--max-model-len 32704 --max-num-seqs 1 --no-enable-prefix-caching`, two command
 queues and the TT settings in `--additional-config`, the mesh descriptor and `VLLM_WORKER_MULTIPROC_METHOD=spawn`.
 `--help` in the script lists everything it sets. The TP2 launch (two cards) uses MTP 4 through vLLM's own
 speculative argument:
@@ -115,6 +116,12 @@ optional. With MTP on:
   Prompt logprobs are refused on every launch.
 
 The OpenAI endpoints are vLLM's (`/v1/completions`, `/v1/chat/completions`); `--reasoning-parser qwen3` is set.
+
+Images (`image_url` content in chat messages) are served at TP1 and TP2: the vision tower runs on the host, inside
+vLLM's engine process, on the GPU when torch sees one (the CUDA venv) and otherwise on the CPU
+(`QWEN38_VLLM_VISION_DEVICE=auto|cuda|cpu|off`); its features enter the chain through the chunk prefill. By default an
+image is resized to at most 1792² pixels and a prompt takes at most 4 images; `--mm-processor-kwargs
+'{"max_pixels": N}'` and `--limit-mm-per-prompt '{"image": N}'` change that. Video is not served.
 
 ## Testing
 

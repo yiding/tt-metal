@@ -26,7 +26,9 @@
 #     /data/tools/tt-hw -n vllm models/demos/blackhole/qwen38_flash_next/tools/qwen38_vllm_serve.sh --tp 2 serve
 #
 # What it sets (variables marked * keep a value already in the environment):
-#   the vLLM venv (QWEN38_VLLM_VENV*, default /data/venvs/vllm-q38fn: its activate-q38fn.sh), with this checkout first
+#   the vLLM venv (QWEN38_VLLM_VENV*, default /data/venvs/vllm-q38fn-cuda, the CUDA-torch venv: the vision tower runs
+#   on the GPU when there is one; QWEN38_VLLM_VENV=/data/venvs/vllm-q38fn is the CPU-torch venv: its
+#   activate-q38fn.sh), with this checkout first
 #   on PYTHONPATH and as the working directory (kernel sources resolve from it); EXTRA_MODELS_DIR = this model's
 #   vllm_bundle; VLLM_WORKER_MULTIPROC_METHOD=spawn (a forked EngineCore hangs in the chain build);
 #   QWEN38_TTNN_CHECKOUT* = TT_METAL_HOME* (default /data/tt-metal: the shared ttnn build); QWEN38_TP;
@@ -35,6 +37,12 @@
 #   TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES* (TP2 24 GiB, TP1 64 GiB), TT_METAL_CACHE* ($QWEN38_CACHE_ROOT/jit-cache),
 #   OMP_NUM_THREADS* (4), PYTHONNOUSERSITE=1. The adapter's own switches (QWEN38_STREAM_MIN_ROWS, QWEN38_CACHE_ROOT,
 #   QWEN38_VLLM_* ...) pass through from the environment unchanged.
+#
+# Images (VS5): the host vision tower runs in the EngineCore: QWEN38_VLLM_VISION_DEVICE auto (default: CUDA when torch
+# sees a GPU, else the CPU) | cuda | cpu | off; QWEN38_VLLM_VISION_THREADS (CPU tower threads during a call, 24);
+# QWEN38_VLLM_VISION_CACHE_MB (the feature LRU, 256). Default caps: 1792^2 pixels per image (larger ones are resized
+# to fit) and 4 images per prompt; vLLM's own --mm-processor-kwargs '{"max_pixels": N}' and
+# --limit-mm-per-prompt '{"image": N}' override them.
 #
 # vLLM arguments: --max-model-len 32704 (the 32768 build's context limit; 32768 would select the 65536 build),
 # --max-num-seqs 1, --no-enable-prefix-caching, --reasoning-parser qwen3 (serve only) and
@@ -82,7 +90,7 @@ case "$mode" in
         ;;
 esac
 
-venv="${QWEN38_VLLM_VENV:-/data/venvs/vllm-q38fn}"
+venv="${QWEN38_VLLM_VENV:-/data/venvs/vllm-q38fn-cuda}"
 if [[ ! -f "$venv/activate-q38fn.sh" ]]; then
     echo "qwen38_vllm_serve.sh: no $venv/activate-q38fn.sh (set QWEN38_VLLM_VENV)" >&2
     exit 2

@@ -67,6 +67,7 @@ import torch
 
 from models.demos.blackhole.qwen38_flash_next.chat import EOS_TOKEN_IDS, TOKENIZER_SIZE
 from models.demos.blackhole.qwen38_flash_next.tools import qwen38_sampling as sampling_step
+from models.demos.blackhole.qwen38_flash_next.tools import qwen38_vllm_vision as vllm_vision
 from models.demos.blackhole.qwen38_flash_next.tools.qwen38_chat_session import Qwen38ChatChainError
 from models.demos.blackhole.qwen38_flash_next.tools.qwen38_vllm import (
     Qwen38ForCausalLM,
@@ -560,8 +561,7 @@ class Qwen38MTPForCausalLM(Qwen38ForCausalLM):
         parameters = sampling_step.parameters_as_dict(self.sequence.sampling_request.parameters)
         logger.info("qwen38 sampling (%s): the server's sampled MTP pass loop (host-decided), %s", when, parameters)
 
-    @staticmethod
-    def _check_decode_kwargs(kwargs: dict) -> None:
+    def _check_decode_kwargs(self, kwargs: dict) -> None:
         """The base decode's refusals that apply to a pass (the 1-row path checks its own)."""
 
         if "reset_batch" in kwargs:
@@ -573,9 +573,10 @@ class Qwen38MTPForCausalLM(Qwen38ForCausalLM):
         slot_remap = kwargs.get("slot_remap")
         if slot_remap is not None and [int(slot) for slot in slot_remap] != [0]:
             raise Qwen38VLLMError(f"one resident sequence: slot_remap must be None or [0], got {list(slot_remap)}")
-        deltas = kwargs.get("rope_deltas_all_users")
-        if deltas is not None and any(int(delta) != 0 for delta in torch.as_tensor(deltas).reshape(-1)):
-            raise Qwen38VLLMError("nonzero rope deltas: image prompts are not served")
+        try:
+            vllm_vision.check_rope_deltas(kwargs.get("rope_deltas_all_users"), self.sequence.rope_delta)
+        except vllm_vision.Qwen38VLLMVisionError as error:
+            raise Qwen38VLLMError(str(error)) from error
 
     def propose_draft_tokens(
         self,

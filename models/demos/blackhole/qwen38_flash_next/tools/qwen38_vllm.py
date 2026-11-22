@@ -31,7 +31,11 @@ so ``allocate_kv_cache`` allocates nothing.
   above 4) takes the server's host loop (the candidate-row sampler with the request's torch generator). Every other
   row stays on vLLM's host sampler: those steps return fp32 ``[1, 1, VOCAB]`` logits (the eager full gather of the
   TAIL's logits, the LM head's padding rows at ``-inf``). The route is logged once per request.
-* Blocking decode (``supports_async_decode`` False); one request at a time (``--max-num-seqs 1``); text only.
+* Blocking decode (``supports_async_decode`` False); one request at a time (``--max-num-seqs 1``).
+* Images (VS5, ``qwen38_vllm_vision``): the class is registered with vLLM's Qwen3-VL processor; ``prefill_forward``
+  runs the host vision tower (CUDA when present, else the CPU: ``QWEN38_VLLM_VISION_DEVICE``) on the request's
+  ``pixel_values`` and prefills the features through the chunk driver's splice with the prompt's MRoPE positions,
+  returning its rope delta; the image spans (with vLLM's identifiers) are part of the prefix-reuse key.
 * MTP (the chat server's default at TP1 / TP2) is on when the launch asks for vLLM's own speculative method:
   ``--speculative-config '{"method": "mtp", "num_speculative_tokens": 4}'``. This one registered class declares the
   speculative capabilities (``checkpoint_mtp``: the drafter is the checkpoint's own MTP layer, run by the chain) and
@@ -59,6 +63,7 @@ import torch
 from models.demos.blackhole.qwen38_flash_next import vision_splice
 from models.demos.blackhole.qwen38_flash_next.chat import TOKENIZER_SIZE, VOCAB_SIZE
 from models.demos.blackhole.qwen38_flash_next.tools import qwen38_sampling as sampling_step
+from models.demos.blackhole.qwen38_flash_next.tools import qwen38_vllm_vision as vllm_vision
 from models.demos.blackhole.qwen38_flash_next.tools.qwen38_chain_build import (
     HYBRID_COMMAND_QUEUES,
     TWO_QUEUES_LAUNCH,
@@ -479,6 +484,7 @@ class Qwen38VLLMSequence:
     sampling_request: Any = None
     device_draws: bool = False
     check_first_draw: bool = False  # the request's first device draw is checked against the host reference
+    rope_delta: int = 0  # the resident request's MRoPE delta (0 for text): the device position carries -delta
     clock: Any = field(default=time.perf_counter)
 
     @property
@@ -491,10 +497,12 @@ class Qwen38VLLMSequence:
 
     # -- prefill ----------------------------------------------------------------------------------------
 
-    def prefill(self, token_ids: Sequence[int], request: Any = None) -> int:
+    def prefill(self, token_ids: Sequence[int], request: Any = None, vision: Any = None) -> int:
         """Bring the device to ``token_ids`` (all consumed; the row then holds the next token) and return the residue
         of the last step's TAIL. ``request`` (a ``Qwen38SamplingRequest``, None for greedy or vLLM-host rows) is begun
-        before the first step, as the chat server begins it: the last prompt TAIL samples its first token."""
+        before the first step, as the chat server begins it: the last prompt TAIL samples its first token. ``vision``
+        (``qwen38_vllm_vision.Qwen38VLLMVisionInputs``) carries an image prompt's positions and features: its spans
+        join the reuse key, and the tower runs only for the images the prefill writes."""
 
         token_ids = [int(value) for value in token_ids]
         if not token_ids:
@@ -503,8 +511,8 @@ class Qwen38VLLMSequence:
             raise Qwen38VLLMError(
                 f"prompt ids must be in [0, {TOKENIZER_SIZE}), got {min(token_ids)}..{max(token_ids)}"
             )
-        if vision_splice.image_lanes(token_ids):
-            raise Qwen38VLLMError("image prompts are not served under vLLM yet (text only)")
+        if vision is None and vision_splice.image_lanes(token_ids):
+            raise Qwen38VLLMError("the prompt holds image pads but the request carries no image")
         if len(token_ids) > self.session.context_limit:
             raise Qwen38VLLMError(
                 f"prompt of {len(token_ids)} tokens exceeds the context limit {self.session.context_limit}"
@@ -512,8 +520,15 @@ class Qwen38VLLMSequence:
         session = self.session
         started = self.clock()
         common, reuse = (0, "reset")
+        spans = () if vision is None else vision.spans
         if self.prefix_reuse and not self.failed:
-            common, reuse = session.reusable_prefix(token_ids)
+            common, reuse = session.reusable_prefix(token_ids, spans)
+            if common and vision is not None and self._pads_in_single_steps(token_ids, common):
+                common, reuse = (0, "reset")
+        if vision is not None and len(token_ids) - 1 < CHUNK_PREFILL_MIN_ROWS:
+            raise Qwen38VLLMError(f"an image prompt of {len(token_ids)} tokens is too short for the chunk prefill")
+        # the features of the images this prefill writes (the host tower, before any device work)
+        prefill_vision = None if vision is None else vision.prompt(common)
         snapshot_before = session.snapshot
         self.row_token = None
         try:
@@ -534,8 +549,9 @@ class Qwen38VLLMSequence:
             capture = partial(session._capture_prompt_snapshot, schedule)
             before_last = capture
             chunked_rows = 0
+            session.committed_vision = spans  # the snapshot's reuse key (the chat session's order)
             if session.chunk_prefill_rows(len(suffix) - 1) >= CHUNK_PREFILL_MIN_ROWS:
-                result = session._prefill_chunked(suffix[:-1], suffix[-1], None)
+                result = session._prefill_chunked(suffix[:-1], suffix[-1], None, prefill_vision)
                 chunked_rows = result.position - common - result.timing.alignment_steps
                 suffix = suffix[-1:]
                 before_last = None
@@ -555,6 +571,7 @@ class Qwen38VLLMSequence:
             self.failed = True
             raise
         self.active = True
+        self.rope_delta = 0 if vision is None else vision.delta
         self.check_first_draw = self.device_draws
         self.last_prefill = Qwen38PrefillRecord(
             prompt_tokens=len(token_ids),
@@ -565,6 +582,13 @@ class Qwen38VLLMSequence:
             seconds=self.clock() - started,
         )
         return (len(session.committed) - 1) % RESIDUE_CLASSES
+
+    def _pads_in_single_steps(self, token_ids: Sequence[int], common: int) -> bool:
+        from models.demos.blackhole.qwen38_flash_next.tools.qwen38_chat_session import alignment_steps
+
+        return vllm_vision.single_step_pads(
+            token_ids, common, chunk_min_rows=CHUNK_PREFILL_MIN_ROWS, alignment_steps=alignment_steps
+        )
 
     def _begin(self, request: Any, *, prompt_tokens: int) -> None:
         sampling = getattr(self.chain, "sampling", None)
@@ -713,6 +737,7 @@ class Qwen38VLLMSequence:
 
         self.row_token = None
         self.active = False
+        self.rope_delta = 0
         try:
             self.session.reset()
         except BaseException:
@@ -809,6 +834,7 @@ class Qwen38ForCausalLM:
         plan: Qwen38ChainPlan | None = None,
         mrope: bool = True,
         mesh_record: Mapping[str, Any] | None = None,
+        vision_encoder: Any = None,
         vllm_config: Any = None,
         prefix: str = "",
     ) -> None:
@@ -827,6 +853,8 @@ class Qwen38ForCausalLM:
         self.trace_mode_logged = False
         self.closed = False
         self.timing = Qwen38StepTiming()
+        # The host vision tower (lazy: nothing loads before the first image); None: image input is off.
+        self.vision_encoder = vision_encoder
 
     # -- vLLM's text-generation protocol: inspected by the registry, never called on the TT path ----------------------
 
@@ -911,6 +939,10 @@ class Qwen38ForCausalLM:
         if optimizations not in OPTIMIZATIONS:
             raise Qwen38VLLMError(f"optimizations must be one of {OPTIMIZATIONS}, got {optimizations!r}")
         settings = Qwen38VLLMSettings.from_env(hf_config, max_seq_len)
+        try:
+            vision_settings = vllm_vision.Qwen38VLLMVisionSettings.from_env()
+        except vllm_vision.Qwen38VLLMVisionError as error:
+            raise Qwen38VLLMError(str(error)) from error
         model_class = serving_class(launch_speculative_config())
         logger.info("qwen38: %s (MTP %s)", model_class.__name__, model_class.mtp_depth() or "off")
         started = time.perf_counter()
@@ -952,7 +984,16 @@ class Qwen38ForCausalLM:
             plan.command_queues,
         )
         sequence = Qwen38VLLMSequence(session, prefix_reuse=settings.prefix_reuse)
-        return model_class(sequence, settings=settings, plan=plan, mrope=uses_mrope(hf_config), mesh_record=mesh_record)
+        vision_encoder = None if not vision_settings.enabled else vision_settings.encoder(settings.checkpoint)
+        logger.info("qwen38 vision: %s", vision_settings)
+        return model_class(
+            sequence,
+            settings=settings,
+            plan=plan,
+            mrope=uses_mrope(hf_config),
+            mesh_record=mesh_record,
+            vision_encoder=vision_encoder,
+        )
 
     def allocate_kv_cache(self, kv_cache_shape: Any, dtype: Any, num_layers: int) -> list:
         """vLLM's paged KV is not used: the chain allocated its resident QSA caches and GDN states at open."""
@@ -981,7 +1022,9 @@ class Qwen38ForCausalLM:
         **kwargs: Any,
     ) -> Any:
         """The request's history ``tokens[0, :prompt_lens[0]]`` into the device; returns the greedy token (device
-        sampling) or the last position's logits, with zero rope deltas when the model uses mrope."""
+        sampling) or the last position's logits, with the prompt's rope delta (0 for text) when the model uses mrope.
+        An image request's multimodal kwargs (``pixel_values``, ``image_grid_thw``, ``mm_*``) go through the host
+        tower (``qwen38_vllm_vision``)."""
 
         if tokens.dim() != 2 or tokens.shape[0] != 1:
             raise Qwen38VLLMError(f"one resident sequence: tokens must be [1, T], got {tuple(tokens.shape)}")
@@ -996,11 +1039,19 @@ class Qwen38ForCausalLM:
         request = None
         if sampling_params is not None:
             request = sampling_request(Qwen38VLLMSamplingRow.from_params(sampling_params))
+        history = tokens[0, :end].tolist()
+        try:
+            vision = vllm_vision.vision_inputs(history, kwargs, self.vision_encoder)
+        except vllm_vision.Qwen38VLLMVisionError as error:
+            raise Qwen38VLLMError(str(error)) from error
         self._note_trace_mode(enable_trace)
         self.timing = Qwen38StepTiming()
         started = self.timing.start()
         # The history from position 0 (vLLM sends it whole): the resident state meets it however much it holds.
-        residue = self.sequence.prefill(tokens[0, :end].tolist(), request)
+        try:
+            residue = self.sequence.prefill(history, request, vision)
+        except vllm_vision.Qwen38VLLMVisionError as error:
+            raise Qwen38VLLMError(str(error)) from error
         route = self._route(sampling_params)
         self._log_route(route)
         record = self.sequence.last_prefill
@@ -1013,11 +1064,33 @@ class Qwen38ForCausalLM:
             record.forced_steps,
             record.seconds,
         )
+        if vision is not None:
+            self._log_vision(history, vision, record)
         output = self._output(residue, route)
         self.timing.prefill_done(started)
         if self.mrope:
-            return output, torch.zeros(1, dtype=torch.long)
+            return output, torch.tensor([self.sequence.rope_delta], dtype=torch.long)
         return output
+
+    def _log_vision(self, history: list[int], vision: Any, record: Qwen38PrefillRecord) -> None:
+        encoder = self.vision_encoder
+        stats = getattr(encoder, "stats", None)
+        logger.info(
+            "qwen38 vision: %d image(s) %s, %d tokens, %d through the tower (%.3f s on %s, %d cache hits total), "
+            "rope delta %d",
+            len(vision.images),
+            [image.grid.as_tuple() for image in vision.images],
+            sum(image.tokens for image in vision.images),
+            vision.computed,
+            vision.tower_s,
+            getattr(encoder, "device", None),
+            getattr(stats, "hits", 0),
+            vision.delta,
+        )
+        dump_dir = vllm_vision.Qwen38VLLMVisionSettings.from_env().dump_dir
+        if dump_dir is not None:
+            record_dict = {name: getattr(record, name) for name in record.__dataclass_fields__}
+            vllm_vision.dump_request(dump_dir, history, vision, record_dict)
 
     def decode_forward(
         self,
@@ -1058,10 +1131,10 @@ class Qwen38ForCausalLM:
             raise Qwen38VLLMError(f"one resident sequence: slot_remap must be None or [0], got {list(slot_remap)}")
         if tokens.dim() != 2 or tuple(tokens.shape) != (1, 1):
             raise Qwen38VLLMError(f"one resident sequence: decode tokens must be [1, 1], got {tuple(tokens.shape)}")
-        if rope_deltas_all_users is not None and any(
-            int(delta) != 0 for delta in torch.as_tensor(rope_deltas_all_users).reshape(-1)
-        ):
-            raise Qwen38VLLMError("nonzero rope deltas: image prompts are not served")
+        try:
+            vllm_vision.check_rope_deltas(rope_deltas_all_users, self.sequence.rope_delta)
+        except vllm_vision.Qwen38VLLMVisionError as error:
+            raise Qwen38VLLMError(str(error)) from error
         position = _first(start_pos, "start_pos")
         if position < 0:
             raise Qwen38VLLMError("the one decode row is inactive (start_pos -1)")
@@ -1205,3 +1278,7 @@ class Qwen38ForCausalLM:
     def _require_open(self) -> None:
         if self.closed or getattr(self.sequence.chain, "closed", False):
             raise Qwen38ChatChainError("the chain is closed")
+
+
+# Images (VS5): vLLM's Qwen3-VL processor with this port's caps; a no-op without vLLM (the no-device suites).
+vllm_vision.register_multimodal(Qwen38ForCausalLM)

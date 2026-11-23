@@ -18,6 +18,10 @@
 
 namespace ttnn::experimental::prim {
 
+// The most tokens one call of the ring program takes: TOKEN_SIZE x data-parallel x token-parallel cores, the rows of
+// the combine cores' shared L1 buffer. The expert rows path takes more (its rows go to DRAM).
+uint32_t moe_compute_ring_max_tokens(const MoEComputeParams& args);
+
 struct MoEComputeDeviceOperation {
     using operation_attributes_t = MoEComputeParams;
     using tensor_args_t = MoEComputeInputs;
@@ -30,6 +34,9 @@ struct MoEComputeDeviceOperation {
 
     static void validate_on_program_cache_hit(const operation_attributes_t&, const tensor_args_t&);
     static void validate_on_program_cache_miss(const operation_attributes_t&, const tensor_args_t&);
+    // Every check of a moe_compute call except the ring program's token limit (moe_compute_ring_max_tokens): the
+    // expert rows path's programs validate with this.
+    static void validate_call(const operation_attributes_t&, const tensor_args_t&);
     static spec_return_value_t compute_output_specs(const operation_attributes_t&, const tensor_args_t&);
     static topology_return_value_t compute_output_topologies(const operation_attributes_t&, const tensor_args_t&);
     static tensor_return_value_t create_output_tensors(const operation_attributes_t&, const tensor_args_t&);
@@ -66,7 +73,7 @@ std::vector<Tensor> moe_compute(
     bool fp32_dest_acc_en = false);
 
 using ttnn::experimental::prim::get_moe_combine_cores;
-using ttnn::experimental::prim::get_moe_worker_mcast_bounding_box;
 using ttnn::experimental::prim::get_moe_tilize_drain_core;
+using ttnn::experimental::prim::get_moe_worker_mcast_bounding_box;
 
 }  // namespace ttnn::prim

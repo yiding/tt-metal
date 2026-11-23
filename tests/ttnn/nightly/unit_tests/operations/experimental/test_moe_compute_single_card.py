@@ -2157,9 +2157,10 @@ class _Case:
         ref = self.combine_golden()
         return float((got.float() - ref).norm() / ref.norm())
 
-    def read(self, outs, free=True, check=False):
+    def read(self, outs, free=True, check=False, rows=True):
         """Host copies: counts, activation, e_t (u32), and the last two experts' rows [2, rows, hidden_size] (bf16).
-        check: the 6U validators on outputs 0-2."""
+        check: the 6U validators on outputs 0-2. rows=False: the double buffer is not read (a call over the ring
+        program's tokens does not write it)."""
         assert len(outs) == 5, f"compute_only must return 5 tensors, got {len(outs)}"
         dram = [
             ttnn.to_memory_config(tensor, ttnn.DRAM_MEMORY_CONFIG) for tensor in (outs[0], outs[1], outs[2], outs[4])
@@ -2172,8 +2173,9 @@ class _Case:
             ok_e_t = validate_e_t(self.mesh_device, self.tokens, self.local_experts, 1, dram[2], self.golden_e_t)
             assert ok_counts and ok_act and ok_e_t, f"metadata: counts {ok_counts} activation {ok_act} e_t {ok_e_t}"
         host = [ttnn.to_torch(tensor) for tensor in dram]
+        staged = rows
         rows = None
-        if self.counts is not None:
+        if self.counts is not None and staged:
             buffer_token_counts = torch.zeros(2, dtype=self.counts.dtype)
             for expert in range(max(0, self.local_experts - 2), self.local_experts):
                 buffer_token_counts[expert % 2] = self.counts[0, expert]
@@ -2737,3 +2739,241 @@ def test_moe_compute_expert_rows_row_tiles_refused_on_wormhole(mesh_device, mesh
 
     _, added = _programs_added(mesh_device, refused_call)
     assert added == 0, f"a refused call added {added} programs to the program cache"
+
+
+# ---- calls over the ring program's tokens ----
+# The ring program takes at most TOKEN_SIZE x data-parallel x token-parallel cores tokens per call (its combine cores'
+# shared L1 buffer); with a combine output the expert rows path takes more, writes outputs 1-2 to DRAM and leaves the
+# double buffer (outputs 3-4) unwritten. Each routed row is computed the same way in any call, so a call over the
+# ring's tokens equals calls of the ring's tokens bit for bit.
+_RING_TOKEN_SIZE = 32
+
+
+def _ring_max_tokens(case):
+    return _RING_TOKEN_SIZE * case.output_width_shard_dim * case.output_height_shard_dim
+
+
+def _combine_call(case, sparse, indices, scores, cluster_axis, **precision):
+    """One call with a combine on host tensors (tokens = sparse.shape[1]) with the case's weights and mapping; returns
+    the combine output [top_k, tokens, hidden_size] (bf16 bits as int16) and frees the other outputs."""
+    tokens = sparse.shape[1]
+    drain = ttnn.experimental.get_moe_tilize_drain_core(
+        case.mesh_device, case.output_height_shard_dim, case.output_width_shard_dim, case.hidden_size
+    )
+    drain_cores = ttnn.CoreRangeSet({ttnn.CoreRange(drain, drain)})
+    upload = lambda host, dtype, memory_config: ttnn.from_torch(
+        host, device=case.mesh_device, layout=ttnn.ROW_MAJOR_LAYOUT, dtype=dtype, memory_config=memory_config
+    )
+    tt_sparse = upload(sparse, ttnn.bfloat16, ttnn.DRAM_MEMORY_CONFIG)
+    tt_indices = upload(
+        indices, ttnn.uint16, create_sharded_memory_config(drain_cores, [tokens, case.top_k], ttnn.uint16)
+    )
+    tt_scores = upload(
+        scores, ttnn.bfloat16, create_sharded_memory_config(drain_cores, [tokens, case.top_k], ttnn.bfloat16)
+    )
+    out = upload(torch.zeros(case.top_k, tokens, case.hidden_size, dtype=torch.bfloat16), ttnn.bfloat16, None)
+    outs = ttnn.experimental.moe_compute(
+        tt_sparse,
+        tt_indices,
+        tt_scores,
+        case.tt_expert_mapping,
+        case.tt_w0_w1,
+        case.tt_w2,
+        layer_id=0,
+        output_height_shard_dim=case.output_height_shard_dim,
+        intermediate_size=case.intermediate_size,
+        has_bias=case.has_bias,
+        activation_type=case.act,
+        activation_limit=case.limit,
+        compute_only=False,
+        cluster_axis=cluster_axis,
+        optional_output_tensor=out,
+        **precision,
+    )
+    assert len(outs) == 6, f"a call with the combine must return 6 tensors, got {len(outs)}"
+    combine = ttnn.to_torch(outs[5]).reshape(case.top_k, tokens, case.hidden_size).view(torch.int16)
+    for tensor in (outs[0], outs[1], outs[2], outs[4], outs[5], tt_sparse, tt_indices, tt_scores):
+        ttnn.deallocate(tensor)
+    return combine
+
+
+def _case_inputs(case):
+    """The case's input rows, expert indices and scores as host tensors ([1, tokens, hidden], [1, tokens, top_k])."""
+    return (
+        ttnn.to_torch(case.tt_sparse_buffer).reshape(1, case.tokens, case.hidden_size),
+        ttnn.to_torch(case.tt_expert_indices).reshape(1, case.tokens, case.top_k),
+        ttnn.to_torch(case.tt_expert_scores).reshape(1, case.tokens, case.top_k),
+    )
+
+
+def _combine_in_ring_calls(case, cluster_axis, **precision):
+    """The combine output of the case's tokens from calls of at most the ring program's tokens each, concatenated."""
+    sparse, indices, scores = _case_inputs(case)
+    block = _ring_max_tokens(case)
+    pieces = [
+        _combine_call(
+            case,
+            sparse[:, start : start + block],
+            indices[:, start : start + block],
+            scores[:, start : start + block],
+            cluster_axis,
+            **precision,
+        )
+        for start in range(0, case.tokens, block)
+    ]
+    return torch.cat(pieces, dim=1)
+
+
+@pytest.mark.parametrize("device_params", _EXPERT_ROWS_DEVICE_PARAMS, indirect=True)
+@pytest.mark.parametrize("precision", ["hifi4_fp32", "lofi_fp32"])
+@pytest.mark.parametrize("cluster_axis", [None, 0], ids=["single_device", "single_cluster"])
+@pytest.mark.parametrize("mesh_shape, mesh_device", [((1, 1), (1, 1))], indirect=["mesh_device"])
+def test_moe_compute_expert_rows_over_ring_tokens(mesh_device, mesh_shape, cluster_axis, precision):
+    """680 tokens over a ring capacity of 128 (one height shard): the expert rows path runs the call (two programs);
+    outputs 0-2 match the goldens, outputs 1-2 live in DRAM; the combine output equals six calls of at most 128 tokens
+    bit for bit and (HiFi4) is within 1 % rel L2 of the FP32 golden."""
+    _skip_unless_supported_arch(mesh_device)
+    case = _Case(mesh_device, 16, 680, 8, 512, 2048, output_height_shard_dim=1)
+    assert case.tokens > _ring_max_tokens(case)
+    mode = _PRECISION_MODES[precision]
+    out = case.new_combine_output()
+    outs, added = _programs_added(
+        mesh_device, lambda: case.call(compute_only=False, out=out, cluster_axis=cluster_axis, **mode)
+    )
+    assert added == 2, f"the call compiled {added} programs, expected the expert rows path's 2"
+    for index in (1, 2):
+        buffer_type = outs[index].memory_config().buffer_type
+        assert buffer_type == ttnn.BufferType.DRAM, f"output {index} is in {buffer_type}, expected DRAM"
+    combine = ttnn.to_torch(outs[5]).reshape(case.top_k, case.tokens, case.hidden_size)
+    ttnn.deallocate(outs[5])
+    case.read(outs[:5], check=True, rows=False)
+    blocks = _combine_in_ring_calls(case, cluster_axis, **mode)
+    got = combine.view(torch.int16)
+    assert torch.equal(got, blocks), f"one call differs from calls of the ring's tokens: {_mismatch(got, blocks)}"
+    if precision == "hifi4_fp32":
+        rel = case.combine_rel_l2(combine)
+        assert rel <= 0.01, f"combine output rel L2 {rel}"
+
+
+@pytest.mark.parametrize("device_params", _EXPERT_ROWS_DEVICE_PARAMS, indirect=True)
+@pytest.mark.parametrize("mesh_shape, mesh_device", [((1, 1), (1, 1))], indirect=["mesh_device"])
+def test_moe_compute_expert_rows_over_ring_tokens_flash_next(mesh_device, mesh_shape):
+    """Qwen3.8-Flash-Next shape (H 2560, N 640, top-10, 128 local experts of 512) at a 2048-token prefill slab, LoFi with
+    FP32 DEST: one SingleCluster call equals 16 calls of 128 tokens bit for bit, and writes exactly the local slots."""
+    _skip_unless_supported_arch(mesh_device)
+    local_experts, global_experts, tokens, top_k = 128, 512, 2048, 10
+    case = _Case(mesh_device, local_experts, 128, top_k, 640, 2560, output_height_shard_dim=1, goldens=False)
+    mapping = torch.full((1, global_experts), 0xFFFF, dtype=torch.int32)
+    mapping[0, :local_experts] = 0  # this device holds the first 128 experts
+    ttnn.deallocate(case.tt_expert_mapping)
+    case.tt_expert_mapping = ttnn.from_torch(
+        mapping,
+        device=mesh_device,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        dtype=ttnn.uint16,
+        memory_config=ttnn.L1_MEMORY_CONFIG,
+    )
+    generator = torch.Generator().manual_seed(2048)
+    sparse = (torch.rand(1, tokens, 2560, generator=generator) - 0.5).bfloat16()
+    logits = torch.randn(tokens, global_experts, generator=generator) + 0.3 * torch.randn(
+        global_experts, generator=generator
+    )
+    probabilities, indices = torch.topk(torch.softmax(logits, -1), top_k, -1)
+    scores = (probabilities / probabilities.sum(-1, keepdim=True)).bfloat16().reshape(1, tokens, top_k)
+    indices = indices.to(torch.int32).reshape(1, tokens, top_k)
+    mode = _PRECISION_MODES["lofi_fp32"]
+    one = _combine_call(case, sparse, indices, scores, 0, **mode)
+    block = _ring_max_tokens(case)
+    assert tokens > block
+    blocks = torch.cat(
+        [
+            _combine_call(
+                case,
+                sparse[:, start : start + block],
+                indices[:, start : start + block],
+                scores[:, start : start + block],
+                0,
+                **mode,
+            )
+            for start in range(0, tokens, block)
+        ],
+        dim=1,
+    )
+    assert torch.equal(one, blocks), f"the 2048-token call differs from 16 calls of 128: {_mismatch(one, blocks)}"
+    owned = (indices[0] < local_experts).T  # [top_k, tokens]: the slots of this device's experts
+    written = one.ne(0).any(-1)
+    assert torch.equal(written, owned), (
+        f"written slots differ from the local slots: {int((written & ~owned).sum())} extra, "
+        f"{int((owned & ~written).sum())} missing"
+    )
+
+
+@pytest.mark.parametrize("device_params", _EXPERT_ROWS_DEVICE_PARAMS, indirect=True)
+@pytest.mark.parametrize("mesh_shape, mesh_device", [((1, 1), (1, 1))], indirect=["mesh_device"])
+def test_moe_compute_over_ring_tokens_refused(mesh_device, mesh_shape, expect_error):
+    """160 tokens over a ring capacity of 128: refused before any program compiles with compute_only (its rows are the
+    double buffer's), with the ring forced, and when the expert rows path cannot run the call (top_k 33)."""
+    _skip_unless_supported_arch(mesh_device)
+
+    def refused(case, error, **kwargs):
+        def call():
+            with expect_error(RuntimeError, error):
+                case.call(**kwargs)
+
+        _, added = _programs_added(mesh_device, call)
+        assert added == 0, f"a refused call added {added} programs to the program cache"
+
+    case = _Case(mesh_device, 8, 160, 8, 512, 2048, output_height_shard_dim=1, goldens=False)
+    refused(case, r"Too many tokens in input, got: 160 but expected max: 128 \(compute_only")
+    with _kernel("ring"):
+        refused(
+            case,
+            r"Too many tokens in input, got: 160 but expected max: 128 .*TT_METAL_MOE_COMPUTE_KERNEL=ring",
+            compute_only=False,
+            out=case.new_combine_output(),
+        )
+    with _kernel("expert_rows"):
+        refused(case, r"Too many tokens in input, got: 160 but expected max: 128 \(compute_only", compute_only=True)
+    case = _Case(mesh_device, 64, 160, 33, 512, 2048, output_height_shard_dim=1, goldens=False)
+    refused(
+        case,
+        r"Too many tokens in input, got: 160 but expected max: 128 .*top_k 33 outside 1\.\.32",
+        compute_only=False,
+        out=case.new_combine_output(),
+    )
+
+
+@pytest.mark.parametrize("device_params", _EXPERT_ROWS_DEVICE_PARAMS, indirect=True)
+@pytest.mark.parametrize("mesh_shape, mesh_device", [((1, 1), (1, 1))], indirect=["mesh_device"])
+def test_moe_compute_expert_rows_over_ring_tokens_traced(mesh_device, mesh_shape):
+    """A SingleCluster call of 384 tokens (ring capacity 128): eager, repeated eager and a trace replay are bitwise
+    equal; the trace replayed on new inputs equals an eager call on them."""
+    _skip_unless_supported_arch(mesh_device)
+    precision = _PRECISION_MODES["lofi_fp32"]
+    case = _Case(mesh_device, 32, 384, 8, 512, 2048, output_height_shard_dim=1)
+    assert case.tokens > _ring_max_tokens(case)
+
+    def run():
+        out = case.new_combine_output()
+        return case.call(compute_only=False, out=out, cluster_axis=0, **precision)
+
+    def combine(outs):
+        got = ttnn.to_torch(outs[5]).view(torch.int16)
+        case.read(outs[:5], rows=False)
+        ttnn.deallocate(outs[5])
+        return got
+
+    first = combine(run())
+    second = combine(run())
+    assert torch.equal(first, second), f"repeated eager call differs: {_mismatch(first, second)}"
+    out = case.new_combine_output()
+    outs, tid = _traced(mesh_device, lambda: case.call(compute_only=False, out=out, cluster_axis=0, **precision))
+    traced = ttnn.to_torch(outs[5]).view(torch.int16)
+    assert torch.equal(first, traced), f"traced call differs: {_mismatch(first, traced)}"
+    case.reload(seed=7)
+    ttnn.execute_trace(mesh_device, tid, cq_id=0, blocking=True)
+    traced_new = ttnn.to_torch(outs[5]).view(torch.int16)
+    ttnn.release_trace(mesh_device, tid)
+    eager_new = combine(run())
+    assert not torch.equal(first, eager_new), "new inputs gave the old combine output"
+    assert torch.equal(eager_new, traced_new), f"trace on new inputs differs: {_mismatch(eager_new, traced_new)}"

@@ -113,6 +113,8 @@ tt::tt_metal::ProgramDescriptor build_place_program_descriptor(
         {"scratch_activation", place.scratch_activation},
         {"scratch_count_row", place.scratch_count_row},
         {"scratch_table", place.scratch_table},
+        // the double buffer holds the last two experts' rows only within the ring program's tokens
+        {"stage_rows", static_cast<uint32_t>(tokens <= moe_compute_ring_max_tokens(args))},
     };
     std::vector<uint32_t> place_ct_pos;
     tt::tt_metal::TensorAccessorArgs(*row_buffer.buffer()).append_to(place_ct_pos);
@@ -297,12 +299,12 @@ MoEComputePlaceDeviceOperation::program_factory_t MoEComputePlaceDeviceOperation
 
 void MoEComputePlaceDeviceOperation::validate_on_program_cache_hit(
     const operation_attributes_t& args, const tensor_args_t& tensor_args) {
-    MoEComputeDeviceOperation::validate_on_program_cache_hit(args, tensor_args.moe_compute_inputs());
+    MoEComputeDeviceOperation::validate_call(args, tensor_args.moe_compute_inputs());
 }
 
 void MoEComputePlaceDeviceOperation::validate_on_program_cache_miss(
     const operation_attributes_t& args, const tensor_args_t& tensor_args) {
-    MoEComputeDeviceOperation::validate_on_program_cache_miss(args, tensor_args.moe_compute_inputs());
+    MoEComputeDeviceOperation::validate_call(args, tensor_args.moe_compute_inputs());
 }
 
 MoEComputePlaceDeviceOperation::spec_return_value_t MoEComputePlaceDeviceOperation::compute_output_specs(

@@ -189,11 +189,28 @@ std::optional<uint32_t> forced_row_tiles(uint32_t max_row_tiles) {
     return row_tiles;
 }
 
-// The ring program for this call, logged with the reason; a call forced onto the expert rows path fails with it.
-std::optional<MoEExpertRowsParams> ring_with_reason(ForcedKernel forced, const std::string& why) {
+// The ring program for this call, logged with the reason; a call forced onto the expert rows path fails with it, and so
+// does a call with more tokens than the ring program takes (moe_compute_ring_max_tokens), which only the expert rows
+// path runs.
+std::optional<MoEExpertRowsParams> ring_with_reason(
+    ForcedKernel forced, const std::string& why, const MoEComputeParams& args, const MoEComputeInputs& tensor_args) {
     TT_FATAL(
         forced != ForcedKernel::ExpertRows,
         "moe_compute: TT_METAL_MOE_COMPUTE_KERNEL=expert_rows, but the expert rows path cannot run: {}",
+        why);
+    const auto& input_shape = tensor_args.tilize_input_tensor.logical_shape();
+    const uint32_t tokens = input_shape[0] * input_shape[1];
+    const uint32_t ring_max_tokens = moe_compute_ring_max_tokens(args);
+    if (tokens > ring_max_tokens) {
+        // the call's other errors first, as the ring launch would report them
+        MoEComputeDeviceOperation::validate_call(args, tensor_args);
+    }
+    TT_FATAL(
+        tokens <= ring_max_tokens,
+        "Too many tokens in input, got: {} but expected max: {} (the ring program's TOKEN_SIZE x data-parallel x "
+        "token-parallel cores; the expert rows path, which takes more, cannot run this call: {})",
+        tokens,
+        ring_max_tokens,
         why);
     log_debug(tt::LogOp, "moe_compute: ring kernel ({})", why);
     return std::nullopt;
@@ -386,32 +403,46 @@ std::optional<MoEExpertRowsParams> choose_path(
     const MoEComputeParams& args, const MoEComputeInputs& tensor_args, ForcedKernel forced, uint32_t budget) {
     auto* mesh_device = tensor_args.tilize_input_tensor.device();
     if (forced == ForcedKernel::Ring) {
-        return ring_with_reason(forced, "TT_METAL_MOE_COMPUTE_KERNEL=ring");
+        return ring_with_reason(forced, "TT_METAL_MOE_COMPUTE_KERNEL=ring", args, tensor_args);
     }
     if (!expert_rows_arch(mesh_device->arch())) {
         return ring_with_reason(
-            forced, fmt::format("the expert rows path runs on Blackhole and Wormhole, not {}", mesh_device->arch()));
+            forced,
+            fmt::format("the expert rows path runs on Blackhole and Wormhole, not {}", mesh_device->arch()),
+            args,
+            tensor_args);
     }
     if (mesh_device->arch() != tt::ARCH::BLACKHOLE && forced != ForcedKernel::ExpertRows) {
         return ring_with_reason(
-            forced, "Wormhole takes the expert rows path only when TT_METAL_MOE_COMPUTE_KERNEL=expert_rows forces it");
+            forced,
+            "Wormhole takes the expert rows path only when TT_METAL_MOE_COMPUTE_KERNEL=expert_rows forces it",
+            args,
+            tensor_args);
     }
-    // moe_compute's rules before the choice reads the call's tensors and program 1 runs (the launch checks them again)
-    MoEComputeDeviceOperation::validate_on_program_cache_miss(args, tensor_args);
+    // moe_compute's rules before the choice reads the call's tensors and program 1 runs (the launch checks them again);
+    // the ring program's token limit is the ring's alone
+    MoEComputeDeviceOperation::validate_call(args, tensor_args);
     if (const auto refusal = input_layout_refusal(tensor_args)) {
-        return ring_with_reason(forced, *refusal);
+        return ring_with_reason(forced, *refusal, args, tensor_args);
+    }
+    const auto& input_shape = tensor_args.tilize_input_tensor.logical_shape();
+    if (args.path == MoEComputePath::FullCcl && input_shape[0] * input_shape[1] > moe_compute_ring_max_tokens(args)) {
+        // the fabric combine of more tokens than the ring program's is not validated yet
+        return ring_with_reason(forced, "FullCcl over the ring program's tokens is not supported", args, tensor_args);
     }
     if (args.num_shared_experts_per_device.value_or(0) > 0 && args.combine_params.has_value()) {
         return ring_with_reason(
             forced,
             fmt::format(
                 "{} shared experts per device with the combine (split over the mesh)",
-                *args.num_shared_experts_per_device));
+                *args.num_shared_experts_per_device),
+            args,
+            tensor_args);
     }
     const auto specs = MoEComputeDeviceOperation::compute_output_specs(args, tensor_args);
     const MoEExpertRowsShape shape = expert_rows_shape(*mesh_device, args, tensor_args);
     if (const auto refusal = shape_refusal(shape)) {
-        return ring_with_reason(forced, *refusal);
+        return ring_with_reason(forced, *refusal, args, tensor_args);
     }
     const uint32_t scores_page_bytes = aligned_page(tensor_args.tilize_expert_scores_tensor);
     if (scores_page_bytes != shape.index_page_bytes) {
@@ -420,13 +451,15 @@ std::optional<MoEExpertRowsParams> choose_path(
             fmt::format(
                 "the expert scores pages are {} B, the expert indices pages {} B",
                 scores_page_bytes,
-                shape.index_page_bytes));
+                shape.index_page_bytes),
+            args,
+            tensor_args);
     }
     const auto shard_banks = shard_banks_of(tensor_args.matmul_w0_w1_tensor);
     const tt::DataFormat partials = partials_format(args.fp32_dest_acc_en);
     auto first = plan_expert_rows(mesh_device, shape, shard_banks, budget, 1, partials);
     if (const auto* refusal = std::get_if<std::string>(&first)) {
-        return ring_with_reason(forced, *refusal);
+        return ring_with_reason(forced, *refusal, args, tensor_args);
     }
     const uint64_t outputs_per_core = l1_outputs_per_core(*mesh_device, specs);
     // place.cpp and rows_combine.cpp run on the same combine cores
@@ -446,7 +479,9 @@ std::optional<MoEExpertRowsParams> choose_path(
                 "placement program CBs ({} B) and moe_compute's L1 outputs ({} B per core) exceed the {} B CB budget",
                 placement_cb_bytes,
                 outputs_per_core,
-                budget));
+                budget),
+            args,
+            tensor_args);
     }
     // Every call the expert rows path can run takes it; the ring runs the rest.
     const double clock_hz = ai_clock_hz(mesh_device->arch());
@@ -461,7 +496,7 @@ std::optional<MoEExpertRowsParams> choose_path(
     auto chosen = choose_row_tiles(
         mesh_device, model, shard_banks, budget, partials, CostedPlan{std::move(one_row_tile), one_row_tile_cost});
     if (const auto* why = std::get_if<std::string>(&chosen)) {
-        return ring_with_reason(forced, *why);
+        return ring_with_reason(forced, *why, args, tensor_args);
     }
     const ExpertRowsPlan& plan = std::get<CostedPlan>(chosen).plan;
     log_debug(

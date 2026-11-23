@@ -8,7 +8,8 @@
 //             score bits per expert], then [-1, top_k + 1 .., 0 ..] rows
 //   output 2  page e: expert e's tokens ascending as [token, k, 0 ..] entries, then end_of_list
 //   output 3  the double buffer: the last two local experts' rows in half e % 2, split over the height shards as
-//             moe_compute splits them
+//             moe_compute splits them; not written over the ring program's tokens (stage_rows 0), where it would not
+//             hold them
 // Runs on the combine cores, core i = shard (i / width_shards, i % width_shards).
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
@@ -35,6 +36,7 @@ constexpr uint32_t grid_h = get_named_compile_time_arg_val("grid_h");
 constexpr uint32_t program_cores = get_named_compile_time_arg_val("program_cores");
 constexpr uint32_t row_bytes = get_named_compile_time_arg_val("row_bytes");
 constexpr uint32_t dram_alignment = get_named_compile_time_arg_val("dram_alignment");
+constexpr bool stage_rows = get_named_compile_time_arg_val("stage_rows") != 0;
 // the routing table block rows_reader.cpp wrote
 constexpr expert_rows::TableLayout table_block =
     expert_rows::table_layout(tokens, top_k, local_experts, dram_alignment);
@@ -291,9 +293,11 @@ void kernel_main() {
     const uint32_t activated = write_activated_rows(noc, activation, scratch, routed_rows, core_index);
     write_empty_activation_rows(noc, activation, scratch, activated, core_index);
 
-    const auto row_buffer = TensorAccessor(rows_args, rows_addr, row_bytes);
-    place_double_buffer_shard(
-        noc, row_buffer, expert_row_counts, expert_first_rows, double_buffer, height_shard, width_shard);
+    if constexpr (stage_rows) {
+        const auto row_buffer = TensorAccessor(rows_args, rows_addr, row_bytes);
+        place_double_buffer_shard(
+            noc, row_buffer, expert_row_counts, expert_first_rows, double_buffer, height_shard, width_shard);
+    }
     noc.async_read_barrier();
     noc.async_write_barrier();
 }

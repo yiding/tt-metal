@@ -46,6 +46,10 @@ void validate_activation_limit(detail::MoEActivationFunction activation_type, st
         activation_limit.value_or(0.0f));
 }
 
+uint32_t moe_compute_ring_max_tokens(const MoEComputeParams& args) {
+    return detail::TOKEN_SIZE * args.num_data_parallel_cores * args.num_token_parallel_cores;
+}
+
 void MoEComputeDeviceOperation::validate_on_program_cache_hit(
     const operation_attributes_t& args, const tensor_args_t& tensor_args) {
     validate_on_program_cache_miss(args, tensor_args);
@@ -53,6 +57,19 @@ void MoEComputeDeviceOperation::validate_on_program_cache_hit(
 
 void MoEComputeDeviceOperation::validate_on_program_cache_miss(
     const operation_attributes_t& args, const tensor_args_t& tensor_args) {
+    validate_call(args, tensor_args);
+
+    // The ring program stages every output token in the shared L1 buffer of the combine cores (TOKEN_SIZE rows per
+    // token-parallel x data-parallel core), so it takes at most that many tokens. The expert rows path writes its rows
+    // to DRAM and is not bound by it (select_moe_compute_expert_rows).
+    const auto& tilize_input_shape = tensor_args.tilize_input_tensor.logical_shape();
+    const auto total_tokens = tilize_input_shape[0] * tilize_input_shape[1];
+    const auto max_tokens = moe_compute_ring_max_tokens(args);
+    TT_FATAL(
+        max_tokens >= total_tokens, "Too many tokens in input, got: {} but expected max: {}", total_tokens, max_tokens);
+}
+
+void MoEComputeDeviceOperation::validate_call(const operation_attributes_t& args, const tensor_args_t& tensor_args) {
     validate_activation_limit(args.activation_type, args.activation_limit);
 
     // Tilize
@@ -132,16 +149,9 @@ void MoEComputeDeviceOperation::validate_on_program_cache_miss(
             tile_h);
     }
 
-    // validate that 32 (token dim) * output_shard_width * output_shard_height >= total tokens
     const auto& tilize_input_shape = tensor_args.tilize_input_tensor.logical_shape();
-    const auto total_tokens = tilize_input_shape[0] * tilize_input_shape[1];
     const auto combine_token_parallel_cores = args.num_token_parallel_cores;
     const auto combine_data_parallel_cores = args.num_data_parallel_cores;
-
-    // make sure the shared L1 buffer is sufficiently large enough to contain all output tokens
-    const auto max_tokens = detail::TOKEN_SIZE * combine_data_parallel_cores * combine_token_parallel_cores;
-    TT_FATAL(
-        max_tokens >= total_tokens, "Too many tokens in input, got: {} but expected max: {}", total_tokens, max_tokens);
 
     // Mode-specific validation of combine_params and optional_output_tensor.
     // - ComputeOnly: no combine_params, no optional_output_tensor (5 outputs).
@@ -159,6 +169,15 @@ void MoEComputeDeviceOperation::validate_on_program_cache_miss(
     // - FullCcl: combine_params must be set with local_combine=false (6 outputs, CCL path).
     auto* mesh_device = tensor_args.tilize_input_tensor.device();
     if (args.path == MoEComputePath::ComputeOnly) {
+        // ComputeOnly's rows are its matmul output, the double buffer, which holds at most the ring program's tokens
+        // (more tokens run only with a combine, on the expert rows path)
+        const uint32_t call_tokens = tilize_input_shape[0] * tilize_input_shape[1];
+        TT_FATAL(
+            call_tokens <= moe_compute_ring_max_tokens(args),
+            "Too many tokens in input, got: {} but expected max: {} (compute_only: its rows are the double buffer's, "
+            "TOKEN_SIZE x data-parallel x token-parallel cores; more tokens need the combine output)",
+            call_tokens,
+            moe_compute_ring_max_tokens(args));
         TT_FATAL(!args.combine_params.has_value(), "path=ComputeOnly requires combine_params to be std::nullopt");
         TT_FATAL(
             !tensor_args.optional_output_tensor.has_value(),
@@ -383,6 +402,12 @@ MoEComputeDeviceOperation::spec_return_value_t MoEComputeDeviceOperation::comput
     // Each row: [token_id, k_indices[experts_per_device], scores[experts_per_device]]
     // Row size in uint32_t elements: 2 * experts_per_device + 1
     // Total size: total_tokens * aligned_row_bytes, stored as a single DRAM page
+    // A call over the ring program's tokens (moe_compute_ring_max_tokens) runs only on the expert rows path: outputs 1
+    // and 2 grow with the tokens (output 1 is one page) and go to DRAM there; at most the ring's tokens they stay in
+    // L1.
+    const bool over_ring_tokens = total_tokens > moe_compute_ring_max_tokens(args);
+    const tt::tt_metal::BufferType token_scaled_buffer_type =
+        over_ring_tokens ? tt::tt_metal::BufferType::DRAM : tt::tt_metal::BufferType::L1;
     uint32_t activation_row_elements = (2 * experts_per_device) + 1;
     uint32_t activation_row_bytes = tt::align(activation_row_elements * sizeof(uint32_t), l1_alignment);
     uint32_t activation_total_bytes = total_tokens * activation_row_bytes;
@@ -392,7 +417,7 @@ MoEComputeDeviceOperation::spec_return_value_t MoEComputeDeviceOperation::comput
         tt::tt_metal::TensorLayout(
             tt::tt_metal::DataType::UINT32,
             tt::tt_metal::PageConfig(tt::tt_metal::Layout::ROW_MAJOR),
-            tt::tt_metal::MemoryConfig(tt::tt_metal::TensorMemoryLayout::INTERLEAVED, tt::tt_metal::BufferType::L1)));
+            tt::tt_metal::MemoryConfig(tt::tt_metal::TensorMemoryLayout::INTERLEAVED, token_scaled_buffer_type)));
 
     // Output 2: Token indices tensor
     // 1 page per expert per device
@@ -406,7 +431,7 @@ MoEComputeDeviceOperation::spec_return_value_t MoEComputeDeviceOperation::comput
         tt::tt_metal::TensorLayout(
             tt::tt_metal::DataType::UINT32,
             tt::tt_metal::PageConfig(tt::tt_metal::Layout::ROW_MAJOR),
-            tt::tt_metal::MemoryConfig(tt::tt_metal::TensorMemoryLayout::INTERLEAVED, tt::tt_metal::BufferType::L1)));
+            tt::tt_metal::MemoryConfig(tt::tt_metal::TensorMemoryLayout::INTERLEAVED, token_scaled_buffer_type)));
 
     //-------------------------------------------------------------------------
     // Shared tilize output (sharded)
@@ -415,6 +440,7 @@ MoEComputeDeviceOperation::spec_return_value_t MoEComputeDeviceOperation::comput
      * Tilize: Used as output CB of tilize operation
      * MM: Used as input CB (where tilized chunks arrive)
      * Combine: Stores output of MM, for input to combine
+     * A call over the ring program's tokens (expert rows path, with a combine) does not write it.
      */
     ttnn::MemoryConfig output_sharded_memory_config = ttnn::MemoryConfig{
         tt::tt_metal::TensorMemoryLayout::HEIGHT_SHARDED,

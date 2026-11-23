@@ -54,6 +54,7 @@ from models.demos.blackhole.qwen38_flash_next.tools.qwen38_vllm import (
     Qwen38StepTiming,
     Qwen38VLLMError,
     Qwen38VLLMSamplingRow,
+    intermediate_output,
     request_block_ids,
     sampling_request,
 )
@@ -61,6 +62,7 @@ from models.demos.blackhole.qwen38_flash_next.tools.qwen38_vllm_batch import (
     MAX_BATCH,
     batch_request_refusal,
     image_input_present,
+    interleaved_rows,
     row_values,
     sampling_row,
 )
@@ -545,6 +547,9 @@ class Qwen38MTPBatchForCausalLM(Qwen38ForCausalLM):
                     raise Qwen38VLLMError(why)
             plans.append(self._row_request(sampling_params, row))
         self._note_trace_mode(enable_trace)
+        wholes = interleaved_rows(tokens, kwargs, ends)
+        if wholes is not None:
+            self.sequence.note_prefill_rows(list(zip(wholes, starts)))
         outputs = []
         for row, (history, slot, (request, route)) in enumerate(zip(histories, slots, plans)):
             if self.lanes.lane_of(slot) is not None:
@@ -559,12 +564,23 @@ class Qwen38MTPBatchForCausalLM(Qwen38ForCausalLM):
             if not self.chain_prefix_reusable():
                 self.sequence.prefix_reuse = False  # the chain's blocks were handed to another request
             try:
-                if block_ids is None:
+                if wholes is not None:
+                    residue = self.sequence.prefill_chunk(
+                        wholes[row], starts[row], ends[row], request, block_ids=block_ids
+                    )
+                elif block_ids is None:
                     residue = self.sequence.prefill(history, request, None)
                 else:
                     residue = self.sequence.prefill(history, request, None, block_ids=block_ids)
             finally:
                 self.sequence.prefix_reuse = reuse
+            if wholes is not None and residue is None:
+                # M4 W18: a chunk that ends before its prompt does: no token, no lane (the next chunk prefills on)
+                self.sequence.release()
+                if self.sequence.partial is not None:
+                    self.chain_owner, self.chain_blocks, self.chain_blocks_clobbered = None, (), False
+                outputs.append(intermediate_output(route))
+                continue
             if route == "greedy":
                 output = torch.tensor([[self.sequence.read_token()]], dtype=torch.int32)
             elif route == "host-loop":

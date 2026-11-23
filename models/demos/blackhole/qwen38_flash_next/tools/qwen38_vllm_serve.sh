@@ -44,7 +44,8 @@
 # to fit) and 4 images per prompt; vLLM's own --mm-processor-kwargs '{"max_pixels": N}' and
 # --limit-mm-per-prompt '{"image": N}' override them.
 #
-# vLLM arguments: --max-model-len 32704 (the 32768 build's context limit; 32768 would select the 65536 build),
+# vLLM arguments: --max-model-len 32704 (QWEN38_VLLM_MAX_MODEL_LEN*: the 32768 build's context limit; 32768 would
+# select the 65536 build; 262080 the 262144 build),
 # --max-num-seqs 1, --no-enable-prefix-caching (QWEN38_VLLM_PREFIX_CACHING=1: --enable-prefix-caching
 # --max-num-batched-tokens 32704), --block-size 2048 (the paged QSA pools' page; not with
 # QWEN38_QSA_PAGED=0), --reasoning-parser qwen3 (serve only) and
@@ -123,6 +124,7 @@ export VLLM_WORKER_MULTIPROC_METHOD=spawn
 export EXTRA_MODELS_DIR="$MODEL_DIR/vllm_bundle"
 
 MAX_MODEL_LEN=32704
+MAX_MODEL_LEN="${QWEN38_VLLM_MAX_MODEL_LEN:-$MAX_MODEL_LEN}" # the 2x262k launch: 262080 (step budgets follow it)
 TT_CONFIG='{"tt": {"num_command_queues": 2, "l1_small_size": 24576, "trace_region_size": 0, "sample_on_device_mode": "all"}}'
 # The paged QSA pools (QWEN38_QSA_PAGED, default on) take vLLM's block ids as pool blocks: vLLM's default block size
 # (16) is below the pool's minimum page (128), so the launch sets the pool's page size (QWEN38_QSA_PAGE_SIZE*, 2048).
@@ -147,9 +149,27 @@ if [[ "${QWEN38_VLLM_PREFIX_CACHING:-0}" == 1 ]]; then
     prefix_kwargs="\"enable_prefix_caching\": true, \"max_num_batched_tokens\": $MAX_MODEL_LEN"
     prefix_args=(--enable-prefix-caching --max-num-batched-tokens "$MAX_MODEL_LEN")
 fi
-export QWEN38_VLLM_LLM_KWARGS="{\"max_model_len\": $MAX_MODEL_LEN, \"max_num_seqs\": 1, $prefix_kwargs$block_kwargs, \"additional_config\": $TT_CONFIG}"
+# Interleaved prefill (M4 W18): QWEN38_VLLM_INTERLEAVE=1 splits a long prompt into chunks of
+# QWEN38_VLLM_INTERLEAVE_TOKENS* (vLLM's --long-prefill-token-threshold, default 8192) while other requests run, and
+# runs QWEN38_VLLM_INTERLEAVE_DECODE_STEPS* (default 1) decode steps of the running requests after every chunk. A lone
+# prompt still prefills whole (vLLM caps a chunk only while other requests are running or waiting), so this matters at
+# --max-num-seqs above 1. Chunked prefill on, with a step budget of one context.
+interleave_kwargs=""
+interleave_args=()
+if [[ "${QWEN38_VLLM_INTERLEAVE:-0}" == 1 ]]; then
+    chunk_tokens="${QWEN38_VLLM_INTERLEAVE_TOKENS:-8192}"
+    decode_steps="${QWEN38_VLLM_INTERLEAVE_DECODE_STEPS:-1}"
+    TT_CONFIG="${TT_CONFIG%\}\}}, \"decode_interleave_prefill_steps\": 1, \"decode_interleave_decode_steps\": $decode_steps}}"
+    interleave_kwargs=", \"enable_chunked_prefill\": true, \"long_prefill_token_threshold\": $chunk_tokens"
+    interleave_args=(--enable-chunked-prefill --long-prefill-token-threshold "$chunk_tokens")
+    if [[ "${QWEN38_VLLM_PREFIX_CACHING:-0}" != 1 ]]; then
+        interleave_kwargs+=", \"max_num_batched_tokens\": $MAX_MODEL_LEN"
+        interleave_args+=(--max-num-batched-tokens "$MAX_MODEL_LEN")
+    fi
+fi
+export QWEN38_VLLM_LLM_KWARGS="{\"max_model_len\": $MAX_MODEL_LEN, \"max_num_seqs\": 1, $prefix_kwargs$block_kwargs$interleave_kwargs, \"additional_config\": $TT_CONFIG}"
 serve=(vllm serve "$QWEN38_CHECKPOINT" --max-model-len "$MAX_MODEL_LEN" --max-num-seqs 1 "${prefix_args[@]}"
-    "${block_args[@]}" --reasoning-parser qwen3 --additional-config "$TT_CONFIG")
+    "${block_args[@]}" "${interleave_args[@]}" --reasoning-parser qwen3 --additional-config "$TT_CONFIG")
 
 cd "$REPO_ROOT"
 case "$mode" in

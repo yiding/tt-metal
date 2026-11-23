@@ -69,6 +69,7 @@ from models.demos.blackhole.qwen38_flash_next.tools.qwen38_vllm import (
     Qwen38VLLMSamplingRow,
     Qwen38StepTiming,
     intermediate_output,
+    interleaved_sequence,
     request_block_ids,
     sampling_request,
 )
@@ -108,6 +109,16 @@ def require_batch(max_batch_size: int, tt_data_parallel: int, speculative: bool)
     if isinstance(max_batch_size, bool) or type(max_batch_size) is not int or not 1 <= max_batch_size <= MAX_BATCH:
         lanes = "the MTP lanes" if speculative else "the plain lanes"
         raise Qwen38VLLMError(f"--max-num-seqs must be in [1, {MAX_BATCH}] ({lanes}), got {max_batch_size!r}")
+
+
+def interleaved_rows(tokens: torch.Tensor, kwargs: dict[str, Any], ends: Sequence[int]) -> list[list[int]] | None:
+    """Each row's whole sequence when the step's prefill runs interleaved (M4 W18, ``qwen38_vllm.interleaved_sequence``:
+    the plugin passed ``sequence_lens`` and the step carries no state blocks), else None."""
+
+    sequence_lens = kwargs.get("sequence_lens")
+    if sequence_lens is None or kwargs.get("mamba_state") is not None:
+        return None
+    return [interleaved_sequence(tokens, sequence_lens, row, end) for row, end in enumerate(ends)]
 
 
 def batch_request_refusal(params: Any, *, has_images: bool = False) -> str | None:
@@ -796,6 +807,9 @@ class Qwen38BatchForCausalLM(Qwen38ForCausalLM):
                     raise Qwen38VLLMError(why)
             plans.append(self._row_request(sampling_params, row))
         self._note_trace_mode(enable_trace)
+        wholes = interleaved_rows(tokens, kwargs, ends)
+        if wholes is not None:
+            self.sequence.note_prefill_rows(list(zip(wholes, starts)))
         outputs = []
         for row, (history, slot, (request, route)) in enumerate(zip(histories, slots, plans)):
             if self.lanes.lane_of(slot) is not None:
@@ -814,7 +828,11 @@ class Qwen38BatchForCausalLM(Qwen38ForCausalLM):
             if kwargs.get("mamba_state") is not None:
                 mamba = vllm_prefix.mamba_row(kwargs["mamba_state"], row, start=starts[row], end=ends[row])
             try:
-                if block_ids is None:
+                if wholes is not None:
+                    residue = self.sequence.prefill_chunk(
+                        wholes[row], starts[row], ends[row], request, block_ids=block_ids
+                    )
+                elif block_ids is None:
                     residue = self.sequence.prefill(history, request, None)
                 elif mamba is None:
                     residue = self.sequence.prefill(history, request, None, block_ids=block_ids)
@@ -822,9 +840,12 @@ class Qwen38BatchForCausalLM(Qwen38ForCausalLM):
                     residue = self.sequence.prefill(history, request, None, block_ids=block_ids, mamba=mamba)
             finally:
                 self.sequence.prefix_reuse = reuse
-            if mamba is not None and mamba.intermediate:
+            if (mamba is not None and mamba.intermediate) or (wholes is not None and residue is None):
                 # a chunk that ends before its prompt does: no token, no lane (the next chunk prefills on)
                 self.sequence.release()
+                if wholes is not None and self.sequence.partial is not None:
+                    # the chain's state is the prompt under way: no lane's prefix (its blocks are the request's own)
+                    self.chain_owner, self.chain_blocks, self.chain_blocks_clobbered = None, (), False
                 outputs.append(intermediate_output(route))
                 continue
             if route == "greedy":

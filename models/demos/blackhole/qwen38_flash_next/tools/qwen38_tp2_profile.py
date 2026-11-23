@@ -48,6 +48,9 @@ ACCEPTANCE = Path(__file__).resolve().parent / "acceptance" / "greedy-prompts.js
 MARKER = "qwen38_flash_next/ttnn/"
 # Generic helper modules: a call site inside them is attributed to their caller.
 PASS_THROUGH_MODULES = ("fused/program", "fused/registry", "contracts")
+# Generic helper functions in model modules: attributed to their caller (the prefill slab linear serves the GDN / QSA
+# projections, the router, the shared expert and the gated-residual low-rank linears alike).
+PASS_THROUGH_FUNCTIONS = ("decode_matmul:prefill_linear",)
 PROFILER_ANALYSIS = "DEVICE KERNEL DURATION [ns]"
 PROFILER_DEVICE_ID_BITS = 10
 PROFILER_OP_ID_MASK = (1 << 31) - 1
@@ -91,7 +94,7 @@ def call_context(frame) -> tuple[str, str, str | None, str | None]:
             name = f"{module}:{frame.f_code.co_name}"
             if inner is None:
                 inner = name
-            if site is None and not module.startswith(PASS_THROUGH_MODULES):
+            if site is None and not module.startswith(PASS_THROUGH_MODULES) and name not in PASS_THROUGH_FUNCTIONS:
                 site = name
             if fused is None and module.startswith("fused/") and not module.startswith(PASS_THROUGH_MODULES):
                 fused = module.split("/")[1]
@@ -105,6 +108,24 @@ def call_context(frame) -> tuple[str, str, str | None, str | None]:
                     layer = f"{getattr(owner.namespace, 'value', owner.namespace)}:{owner.layer_index}:{layer_type}"
         frame = frame.f_back
     return site or inner or "?", inner or "?", fused, layer
+
+
+SHAPE_OPS = ("linear", "matmul", "sdpa", "moe_compute")  # ops whose operand shapes / dtypes the recorder keeps
+
+
+def operand_shapes(args, kwargs) -> list:
+    """[(padded shape, dtype)] of a call's tensor operands (positional, then keyword), for FLOP / byte estimates."""
+
+    out = []
+    for value in list(args) + list(kwargs.values()):
+        shape = getattr(value, "padded_shape", None)
+        if shape is None:
+            continue
+        try:
+            out.append([[int(v) for v in shape], str(getattr(value, "dtype", "?")).rsplit(".", 1)[-1]])
+        except Exception:  # noqa: BLE001
+            continue
+    return out
 
 
 class CallRecorder:
@@ -142,6 +163,8 @@ class CallRecorder:
                         if runtime_id not in recorder.names:  # nested ops record first: the innermost name wins
                             if context is None:
                                 context = (operation.python_fully_qualified_name, *call_context(sys._getframe(1)))
+                                if any(word in context[0] for word in SHAPE_OPS):
+                                    context = (*context, operand_shapes(args, kwargs))
                             recorder.names[runtime_id] = context
                 if recorder.depth == 0 and recorder.on_top_level is not None:
                     recorder.on_top_level(after)
@@ -902,9 +925,60 @@ def run_streamed(args, session, chain, document, collector, profiled) -> list[di
         _log("streamed", **{k: v for k, v in entry.items() if k not in ("layers", "uploads", "scope")})
         return entry
 
+    def at_offset(offset: int, rows: int) -> dict[str, Any]:
+        """A ``rows``-row extension prefilled at position ~``offset``: the first ``offset`` tokens are prefilled with
+        the profiler's reads off (their records dropped), then the extension runs as a prompt that extends the
+        committed ids (the streamed prefill from that position). Wall and runner stats are the extension's only."""
+
+        import ttnn
+
+        stream = (document * ((offset + rows) // len(document) + 2))
+        session.reset()
+        if collector is not None:
+            collector.set_phase(f"offset-warm-{offset}")
+            collector.active = False
+        warm_started = time.monotonic()
+        session.complete(stream[:offset], 1, stop_ids=(), prefill_mode="chunked")
+        ttnn.synchronize_device(chain.mesh)
+        warm_seconds = time.monotonic() - warm_started
+        if collector is not None:
+            ttnn.ReadDeviceProfiler(chain.mesh)  # drop the warm prefill's programs
+            collector.last_id = None
+            collector.dirty = False
+            collector.active = True
+            collector.set_phase(f"streamed-at{offset}-{rows}")
+        committed = list(session.committed)
+        tokens = committed + stream[len(committed) : len(committed) + rows]
+        # the next device operation id: the profiler keeps 21 bits of it, so the analysis unwraps the phase's
+        # program ids against this anchor after a long warm prefill
+        first_op_id = int(ttnn._ttnn.get_device_operation_id())
+        sampler = CpuSampler()
+        load = os.getloadavg()
+        sampler.start()
+        completion = session.complete(tokens, 1, stop_ids=(), prefill_mode="chunked")
+        cpu = sampler.stop()
+        stats = chain.prefill_runner.last_stats
+        entry: dict[str, Any] = {
+            "prompt_tokens": len(tokens), "offset": len(committed), "rows": len(tokens) - len(committed),
+            "mode": "offset", "load": load, "warm_seconds": round(warm_seconds, 2), "first_op_id": first_op_id,
+            "ttft_seconds": completion.ttft_seconds, "prefill_seconds": completion.prefill_seconds, "cpu": cpu,
+            "scope": chain.last_prefill_scope,
+        }
+        if stats is not None:
+            entry["summary"] = stats.summary()
+            entry["layers"] = [
+                [t.layer_index, layer_types.get(t.layer_index, "MTP"), t.resident, round(t.enqueue_ms, 3),
+                 round(t.upload_ms, 3), None if t.device_ms is None else round(t.device_ms, 3)]
+                for t in stats.layers
+            ]
+        _log("streamed_offset", **{k: v for k, v in entry.items() if k not in ("layers", "scope")})
+        return entry
+
     for length in args.streamed_lengths:
         for rep in range(1 if profiled else args.streamed_reps):
             entries.append(one(length, rep, "normal"))
+    for offset in args.streamed_offsets:
+        entries.append(at_offset(offset, args.offset_rows))
     if not profiled and args.streamed_isolated:
         # the runner's profile mode: a synchronize around every layer and every upload (isolated device times)
         original_init = streamed_module.Qwen38StreamedPrefill.__init__
@@ -1030,7 +1104,7 @@ def analyze(directory: Path, *, top: int = 30) -> dict[str, Any]:
                 unnamed += 1
                 op, site, inner, fused, layer = "?", "?", "?", None, None
             else:
-                op, site, inner, fused, layer = name
+                op, site, inner, fused, layer = name[:5]
             duration = slot["d"]
             category = op_category(op, site, fused)
             key, klass = layer_class(layer, site, fused, residency, phase)
@@ -1156,6 +1230,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     device.add_argument("--streamed-lengths", type=int, nargs="*", default=[1000, 4096, 8192])
     device.add_argument("--streamed-reps", type=int, default=2)
+    device.add_argument(
+        "--streamed-offsets", type=int, nargs="*", default=[],
+        help="streamed phase: an --offset-rows extension prefilled at each of these positions (the prefix unprofiled)",
+    )
+    device.add_argument("--offset-rows", type=int, default=4096)
     device.add_argument("--streamed-isolated", action=argparse.BooleanOptionalAction, default=True)
     device.add_argument("--allocated-context", type=int, default=32768)
     device.add_argument("--profile", action="store_true", help="device profiler run (see the module docstring)")

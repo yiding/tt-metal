@@ -384,6 +384,80 @@ def test_the_run_wrapper_interleave_arguments_no_device() -> None:
     assert "--enable-chunked-prefill" not in out and "decode_interleave" not in out
 
 
+def _wrapper_env(*args, **variables):
+    import os
+    import subprocess
+
+    wrapper = Path(vllm_adapter.__file__).parent / "qwen38_vllm_serve.sh"
+    environ = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith(("TT_", "VIRTUAL_ENV", "QWEN38_VLLM_INTERLEAVE", "QWEN38_VLLM_MAX_MODEL_LEN"))
+    }
+    environ.update(QWEN38_CHECKPOINT="/checkpoint", **variables)
+    out = subprocess.run(
+        ["bash", str(wrapper), "env", *args], env=environ, capture_output=True, text=True, check=True
+    ).stdout
+    lines = dict(line.split("=", 1) for line in out.splitlines() if "=" in line and not line.startswith("serve:"))
+    serve = next(line for line in out.splitlines() if line.startswith("serve:"))
+    return lines, serve
+
+
+@pytest.mark.skipif(not Path("/data/venvs/vllm-q38fn/activate-q38fn.sh").is_file(), reason="needs the vLLM venv")
+@pytest.mark.parametrize(
+    "args,variables,expected",
+    [
+        ((), {}, "0"),  # one sequence: whole prompts, no chunked prefill
+        (("--max-num-seqs", "1"), {}, "0"),
+        (("--max-num-seqs", "2"), {}, "1"),  # several: interleaved by default
+        (("--port", "8000", "--max-num-seqs=4"), {}, "1"),
+        (("--max-num-seqs", "2", "--max-num-seqs", "1"), {}, "0"),  # the last one wins, as in vLLM's parser
+        (("--max-num-seqs", "2"), {"QWEN38_VLLM_INTERLEAVE": "0"}, "0"),  # an explicit value is kept
+        ((), {"QWEN38_VLLM_INTERLEAVE": "1"}, "1"),
+    ],
+)
+def test_the_run_wrapper_interleaves_by_default_at_several_sequences_no_device(args, variables, expected) -> None:
+    lines, serve = _wrapper_env(*args, **variables)
+    # the adapter reads the decision the script exports (its class capabilities, before the model exists)
+    assert lines["QWEN38_VLLM_INTERLEAVE"] == expected
+    assert vllm_adapter.interleave_from_env(lines) is (expected == "1")
+    if expected == "1":
+        for needle in (
+            "--enable-chunked-prefill",
+            "--long-prefill-token-threshold 8192",
+            "--max-num-batched-tokens 32704",
+            r"\"decode_interleave_prefill_steps\":\ 1",
+            r"\"decode_interleave_decode_steps\":\ 1",
+        ):
+            assert needle in serve, needle
+    else:
+        assert "chunked-prefill" not in serve and "long-prefill" not in serve and "decode_interleave" not in serve
+        assert "--max-num-batched-tokens" not in serve
+
+
+@pytest.mark.skipif(not Path("/data/venvs/vllm-q38fn/activate-q38fn.sh").is_file(), reason="needs the vLLM venv")
+def test_the_run_wrapper_budget_follows_a_given_launch_length_no_device() -> None:
+    lines, serve = _wrapper_env("--max-num-seqs", "2", "--max-model-len", "262080")
+    assert lines["QWEN38_VLLM_INTERLEAVE"] == "1"
+    assert "--max-model-len 262080" in serve and "--max-num-batched-tokens 262080" in serve
+    # what check_interleave_launch then sees passes
+    vllm_adapter.check_interleave_launch(
+        SimpleNamespace(
+            scheduler_config=SimpleNamespace(enable_chunked_prefill=True, max_num_batched_tokens=262080),
+            model_config=SimpleNamespace(max_model_len=262080),
+        ),
+        lines,
+    )
+
+
+@pytest.mark.skipif(not Path("/data/venvs/vllm-q38fn/activate-q38fn.sh").is_file(), reason="needs the vLLM venv")
+def test_the_run_wrapper_refuses_a_bad_interleave_switch_no_device() -> None:
+    import subprocess
+
+    with pytest.raises(subprocess.CalledProcessError):
+        _wrapper_env("--max-num-seqs", "2", QWEN38_VLLM_INTERLEAVE="yes")
+
+
 def test_the_batched_classes_run_alignment_steps_in_the_first_chunk_no_device() -> None:
     adapter, chain, _ = make_lanes()
     assert not adapter.sequence.defer_alignment

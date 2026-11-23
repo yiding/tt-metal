@@ -118,12 +118,15 @@ PLUGIN_COMMAND_QUEUES_KEY = "num_command_queues"
 # M4 W18: a long prompt's prefill interleaved with the other requests' decode. 1: the class declares chunked prefill and
 # reads each prefill row's whole sequence (the plugin's prefill_reads_whole_sequence), so a chunk of a prompt runs the
 # passes of the whole prompt's plan (Qwen38VLLMSequence.prefill_chunk); vLLM's --long-prefill-token-threshold sizes the
-# chunks. 0 (default): whole prompts only.
+# chunks. 0: whole prompts only. qwen38_vllm_serve.sh decides it before vLLM starts (the plugin reads the class's
+# capabilities before the model exists): on for --max-num-seqs 2 or more, off at 1, an explicit value kept; it exports
+# the decision. Unset here (a launch without the script): off.
 INTERLEAVE_VARIABLE = "QWEN38_VLLM_INTERLEAVE"
 
 
 def interleave_from_env(environ: Mapping[str, str] | None = None) -> bool:
-    """``QWEN38_VLLM_INTERLEAVE`` (default off): chunked prefill whose chunks run the whole prompt's passes."""
+    """``QWEN38_VLLM_INTERLEAVE``: chunked prefill whose chunks run the whole prompt's passes (unset: off; the serve
+    script exports it, on for ``--max-num-seqs`` 2 or more)."""
 
     value = (os.environ if environ is None else environ).get(INTERLEAVE_VARIABLE, "0").strip().lower()
     if value in ("1", "true", "yes", "on"):

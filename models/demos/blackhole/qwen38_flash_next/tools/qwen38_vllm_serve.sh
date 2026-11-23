@@ -6,7 +6,7 @@
 #
 #   qwen38_vllm_serve.sh [--tp 1|2] serve [vllm serve arguments ...]
 #   qwen38_vllm_serve.sh [--tp 1|2] offline SCRIPT [script arguments ...]
-#   qwen38_vllm_serve.sh [--tp 1|2] env
+#   qwen38_vllm_serve.sh [--tp 1|2] env [vllm serve arguments ...]
 #
 # serve    `vllm serve $QWEN38_CHECKPOINT` with the arguments this port needs (below), then yours (for example
 #          --port 8241 --served-model-name q38fn).
@@ -46,7 +46,8 @@
 #
 # vLLM arguments: --max-model-len 32704 (QWEN38_VLLM_MAX_MODEL_LEN*: the 32768 build's context limit; 32768 would
 # select the 65536 build; 262080 the 262144 build),
-# --max-num-seqs 1, --no-enable-prefix-caching (QWEN38_VLLM_PREFIX_CACHING=1: --enable-prefix-caching
+# --max-num-seqs 1 (yours may raise it: 2 or more turns the interleaved prefill on, below),
+# --no-enable-prefix-caching (QWEN38_VLLM_PREFIX_CACHING=1: --enable-prefix-caching
 # --max-num-batched-tokens 32704), --block-size 2048 (the paged QSA pools' page; not with
 # QWEN38_QSA_PAGED=0), --reasoning-parser qwen3 (serve only) and
 # --additional-config '{"tt": {"num_command_queues": 2, "l1_small_size": 24576, "trace_region_size": 0,
@@ -80,7 +81,7 @@ fi
 mode="${1:-}"
 [[ $# -gt 0 ]] && shift
 case "$mode" in
-    serve | env) ;;
+    serve | env) ;; # env: the serve arguments you would pass are read the same way
     offline)
         if [[ $# -lt 1 ]]; then
             echo "qwen38_vllm_serve.sh: offline needs a script" >&2
@@ -88,7 +89,7 @@ case "$mode" in
         fi
         ;;
     *)
-        echo "usage: qwen38_vllm_serve.sh [--tp 1|2] {serve [vllm serve args] | offline SCRIPT [args] | env}" >&2
+        echo "usage: qwen38_vllm_serve.sh [--tp 1|2] {serve [vllm serve args] | offline SCRIPT [args] | env [vllm serve args]}" >&2
         exit 2
         ;;
 esac
@@ -125,6 +126,20 @@ export EXTRA_MODELS_DIR="$MODEL_DIR/vllm_bundle"
 
 MAX_MODEL_LEN=32704
 MAX_MODEL_LEN="${QWEN38_VLLM_MAX_MODEL_LEN:-$MAX_MODEL_LEN}" # the 2x262k launch: 262080 (step budgets follow it)
+# The serve arguments this script reads (the last one given wins, as in vLLM's parser): --max-num-seqs decides the
+# interleaved prefill's default; --max-model-len is the launch length the step budgets follow.
+max_num_seqs=1
+if [[ "$mode" != offline ]]; then
+    user_args=("$@")
+    for ((i = 0; i < ${#user_args[@]}; i++)); do
+        case "${user_args[i]}" in
+            --max-num-seqs) max_num_seqs="${user_args[i + 1]:-1}" ;;
+            --max-num-seqs=*) max_num_seqs="${user_args[i]#*=}" ;;
+            --max-model-len) MAX_MODEL_LEN="${user_args[i + 1]:-$MAX_MODEL_LEN}" ;;
+            --max-model-len=*) MAX_MODEL_LEN="${user_args[i]#*=}" ;;
+        esac
+    done
+fi
 TT_CONFIG='{"tt": {"num_command_queues": 2, "l1_small_size": 24576, "trace_region_size": 0, "sample_on_device_mode": "all"}}'
 # The paged QSA pools (QWEN38_QSA_PAGED, default on) take vLLM's block ids as pool blocks: vLLM's default block size
 # (16) is below the pool's minimum page (128), so the launch sets the pool's page size (QWEN38_QSA_PAGE_SIZE*, 2048).
@@ -149,14 +164,27 @@ if [[ "${QWEN38_VLLM_PREFIX_CACHING:-0}" == 1 ]]; then
     prefix_kwargs="\"enable_prefix_caching\": true, \"max_num_batched_tokens\": $MAX_MODEL_LEN"
     prefix_args=(--enable-prefix-caching --max-num-batched-tokens "$MAX_MODEL_LEN")
 fi
-# Interleaved prefill (M4 W18): QWEN38_VLLM_INTERLEAVE=1 splits a long prompt into chunks of
-# QWEN38_VLLM_INTERLEAVE_TOKENS* (vLLM's --long-prefill-token-threshold, default 8192) while other requests run, and
-# runs QWEN38_VLLM_INTERLEAVE_DECODE_STEPS* (default 1) decode steps of the running requests after every chunk. A lone
-# prompt still prefills whole (vLLM caps a chunk only while other requests are running or waiting), so this matters at
-# --max-num-seqs above 1. Chunked prefill on, with a step budget of one context.
+# Interleaved prefill (M4 W18): on by default for a serve launch with --max-num-seqs 2 or more, off at 1 (whole prompts,
+# no chunked prefill); QWEN38_VLLM_INTERLEAVE=0 / 1 overrides, and the decision is exported for the adapter. It splits a
+# long prompt into chunks of QWEN38_VLLM_INTERLEAVE_TOKENS* (vLLM's --long-prefill-token-threshold, default 8192) while
+# other requests run, and runs QWEN38_VLLM_INTERLEAVE_DECODE_STEPS* (default 1) decode steps of the running requests
+# after every chunk. A lone prompt still prefills whole (vLLM caps a chunk only while other requests are running or
+# waiting). Chunked prefill on, with a step budget of one context.
+interleave="${QWEN38_VLLM_INTERLEAVE:-}"
+if [[ -z "$interleave" ]]; then
+    interleave=0
+    if [[ "$mode" != offline && "$max_num_seqs" =~ ^[0-9]+$ && "$max_num_seqs" -ge 2 ]]; then
+        interleave=1
+    fi
+fi
+if [[ "$interleave" != 0 && "$interleave" != 1 ]]; then
+    echo "qwen38_vllm_serve.sh: QWEN38_VLLM_INTERLEAVE must be 0 or 1, got '$interleave'" >&2
+    exit 2
+fi
+export QWEN38_VLLM_INTERLEAVE="$interleave"
 interleave_kwargs=""
 interleave_args=()
-if [[ "${QWEN38_VLLM_INTERLEAVE:-0}" == 1 ]]; then
+if [[ "$interleave" == 1 ]]; then
     chunk_tokens="${QWEN38_VLLM_INTERLEAVE_TOKENS:-8192}"
     decode_steps="${QWEN38_VLLM_INTERLEAVE_DECODE_STEPS:-1}"
     TT_CONFIG="${TT_CONFIG%\}\}}, \"decode_interleave_prefill_steps\": 1, \"decode_interleave_decode_steps\": $decode_steps}}"

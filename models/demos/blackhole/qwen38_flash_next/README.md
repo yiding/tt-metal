@@ -103,6 +103,15 @@ bash "$MODEL/tools/qwen38_vllm_serve.sh" --tp 2 serve \
   --speculative-config '{"method": "mtp", "num_speculative_tokens": 4}' --served-model-name q38fn --port 8241
 ```
 
+Several conversations at once: add `--max-num-seqs 2` (up to 4). Such a launch interleaves a long prompt's prefill with
+the running conversations' decode by default: the prompt is prefilled in chunks of 8192 tokens (vLLM's
+`--long-prefill-token-threshold`, `QWEN38_VLLM_INTERLEAVE_TOKENS`), with one decode step of the others after each
+chunk (`QWEN38_VLLM_INTERLEAVE_DECODE_STEPS`); the tokens are bitwise those of whole-prompt prefill. At 32k this cuts a
+running conversation's longest pause from about 15.6 s to 4.3 s for about 0.7 s more time to the newcomer's first
+token. `QWEN38_VLLM_INTERLEAVE=0` turns it off, `=1` on whatever the sequence count. With `VLLM_SERVER_DEV_MODE=1`
+the chunk size and decode steps can be changed while the server runs (`POST /collective_rpc`, method
+`tt_decode_interleave`; the plugin's SCHEDULING.md).
+
 MTP stays off unless `--speculative-config` is given; depth 4 is the only one served. On one card (`--tp 1`) it is
 optional. With MTP on:
 

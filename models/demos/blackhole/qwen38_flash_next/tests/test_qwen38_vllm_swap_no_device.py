@@ -1,0 +1,361 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+
+"""M4 W19: the host swap's backend (``tools/qwen38_vllm_swap.Qwen38VLLMSwap``) in the vLLM adapter, on the scripted
+chain (no device, no vLLM).
+
+The fake swap device stores the fake chain's consumed tokens as a state entry (the chain's whole state there) and
+records the block jobs; the paged pool is a page-table double.  A conversation swapped out and restored must give the
+tokens of the never-swapped run, a stale or missing load falls back to a full prefill, the resident state wins when it
+covers the load, and the points saved follow the reuse the un-swapped run would make (B=1: the prompt-end snapshot;
+batched: the snapshot and the whole prompt)."""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from models.demos.blackhole.qwen38_flash_next.tests.test_qwen38_vllm_no_device import (
+    decode,
+    greedy_params,
+    make_adapter,
+    prompt,
+    reference,
+)
+from models.demos.blackhole.qwen38_flash_next.tools import qwen38_vllm as vllm_adapter
+from models.demos.blackhole.qwen38_flash_next.tools import qwen38_vllm_swap as swap
+
+PAGE = 16
+POOL_BLOCKS = 64
+TABLE = 64
+
+
+class FakePaged:
+    """The chain's paged pools as the adapter sees them: the geometry, the page table, the block copies."""
+
+    def __init__(self) -> None:
+        self.paging = SimpleNamespace(page_size=PAGE, num_pages=POOL_BLOCKS, max_blocks=TABLE)
+        self.page_table = SimpleNamespace(block_ids=())
+        self.copies: list[tuple[int, int]] = []
+
+    def write(self, block_ids) -> None:
+        self.page_table.block_ids = tuple(int(b) for b in block_ids)
+
+    def copy_blocks(self, pairs) -> None:
+        self.copies.extend(pairs)
+
+
+class FakeSwapDevice:
+    """``Qwen38SwapDevice`` on the fake chain: a state entry holds the chain's consumed tokens."""
+
+    page_size = PAGE
+
+    def __init__(self, chain) -> None:
+        self.chain = chain
+        self.states: dict[int, tuple[swap.Qwen38SwapPoint, list[int]]] = {}
+        self.blocks: set[int] = set()
+        self.loads: list[tuple[int, int]] = []
+        self.gdn_states = ()
+        self.ple = SimpleNamespace(token_context=None)
+        self.done: list[tuple[str, int]] = []
+
+    def chain_jobs(self, phase, *, to_image):
+        assert phase == len(self.chain.inputs) % 4
+        return ("chain", phase, to_image)
+
+    def lane_jobs(self, lane, ring):
+        return ("lane", lane, ring)
+
+    def save_state(self, point, jobs) -> None:
+        assert jobs[0] == "chain" and point.position == len(self.chain.inputs), (jobs, point)
+        self.states[point.entry] = (point, list(self.chain.inputs))
+        self.done.append(("state", point.entry))
+
+    def restore_state(self, entry):
+        point, inputs = self.states[entry]
+        self.chain.inputs = list(inputs)
+        return point
+
+    def point(self, entry):
+        held = self.states.get(entry)
+        return None if held is None else held[0]
+
+    def save_blocks(self, jobs) -> None:
+        for entry, _ in jobs:
+            self.blocks.add(int(entry))
+            self.done.append(("block", int(entry)))
+
+    def load_blocks(self, jobs) -> None:
+        self.loads.extend(jobs)
+
+    def has_blocks(self, entries) -> bool:
+        return all(int(e) in self.blocks for e in entries)
+
+    def free(self, entries, *, states) -> None:
+        for entry in entries:
+            if states:
+                self.states.pop(int(entry), None)
+            else:
+                self.blocks.discard(int(entry))
+
+    def wait(self):
+        done, self.done = self.done, []
+        return done
+
+
+def make_swapped(monkeypatch, *, batched: bool = False):
+    adapter, chain = make_adapter()
+    chain.built_target = SimpleNamespace(model=SimpleNamespace(paged_chain=FakePaged()))
+    device = FakeSwapDevice(chain)
+    backend = swap.Qwen38VLLMSwap(adapter, device, batched=batched)
+    adapter.attach_kv_swap(backend)
+    current = {"req": None}
+    backend.bind(lambda req_id: 0 if req_id == current["req"] else None)
+
+    def set_position(chain_, gdn_states, ple, position):
+        assert chain_.position() == position
+
+    monkeypatch.setattr(swap, "set_chain_position", set_position)
+    return adapter, chain, backend, device, current
+
+
+def table(block_ids) -> torch.Tensor:
+    row = list(block_ids) + [0] * (TABLE - len(block_ids))
+    return torch.tensor([row], dtype=torch.int32)
+
+
+def blocks_for(tokens: int, first: int) -> list[int]:
+    return list(range(first, first + -(-tokens // PAGE)))
+
+
+def run(adapter, current, req_id, ids, steps, *, first_block):
+    """vLLM's loop for one request (greedy): prefill with its block table, then decode until ``steps`` tokens."""
+
+    current["req"] = req_id
+    params = greedy_params()
+    out = adapter.prefill_forward(
+        tokens=torch.tensor([list(ids)], dtype=torch.int64),
+        start_pos=[0],
+        prompt_lens=[len(ids)],
+        page_table=table(blocks_for(len(ids) + steps, first_block)),
+        kv_cache=[],
+        enable_trace=False,
+        empty_slots=[0],
+        sampling_params=params,
+    )
+    out = out[0] if isinstance(out, tuple) else out
+    tokens = [int(out.reshape(-1)[0])]
+    position = len(ids)
+    while len(tokens) < steps:
+        out = decode(adapter, tokens[-1], position, sampling_params=params)
+        tokens.append(int(out.reshape(-1)[0]))
+        position += 1
+    return tokens
+
+
+def load_of(device, entry, *, block_entries=None) -> swap.Qwen38SwapLoad:
+    point = device.point(entry)
+    count = -(-point.position // PAGE)
+    entries = block_entries if block_entries is not None else [500 + j for j in range(count)]
+    device.save_blocks([(e, 0) for e in entries])
+    device.wait()
+    return swap.Qwen38SwapLoad(point, tuple((e, j) for j, e in enumerate(entries)))
+
+
+def finish(adapter, backend, req_id, entry):
+    session = adapter.sequence.session
+    position = len(session.committed)
+    return backend.save_request_state(
+        req_id, entry, position=position, token_crc=swap.token_checksum(session.committed), reason="finished"
+    )
+
+
+# -- host helpers ---------------------------------------------------------------------------------------------------
+
+
+def test_host_helpers_no_device() -> None:
+    assert swap.token_checksum([1, 2, 3]) == swap.token_checksum((1, 2, 3)) != swap.token_checksum([1, 2, 4])
+    assert [swap.canonical_slot(1, k, 3) for k in range(4)] == [7, 4, 5, 6]
+    assert swap.conv_image_rows(144) == 160
+    point = swap.Qwen38SwapPoint(3, 41, 7, "snapshot", "chunked", (5, 6), "req-1")
+    assert swap.Qwen38SwapPoint.from_dict(point.as_dict()) == point
+    public = swap.Qwen38SwapPoint(4, 8, 9, "extends", "forced-tail", None, None)
+    assert swap.Qwen38SwapPoint.from_dict(public.as_dict()) == public
+
+
+def test_swap_launch_rules_no_device() -> None:
+    vllm_adapter.check_swap_launch(paged=True, prefix_caching=False, mtp=False)
+    for kwargs in (
+        dict(paged=False, prefix_caching=False, mtp=False),
+        dict(paged=True, prefix_caching=True, mtp=False),
+        dict(paged=True, prefix_caching=False, mtp=True),
+    ):
+        with pytest.raises(vllm_adapter.Qwen38VLLMError):
+            vllm_adapter.check_swap_launch(**kwargs)
+
+
+# -- B=1: swapped out and back ------------------------------------------------------------------------------------
+
+
+def test_a_conversation_swapped_out_comes_back_bit_identical_no_device(monkeypatch) -> None:
+    adapter, chain, backend, device, current = make_swapped(monkeypatch)
+    turn1 = prompt(40, seed=1)
+    backend.stage("A", armed=[1])
+    out1 = run(adapter, current, "A", turn1, 6, first_block=1)
+    assert out1 == reference(turn1, 6)
+    reports = backend.take_reports()
+    assert [(r, p["kind"], p["position"]) for r, p in reports["points"]] == [("A", "snapshot", 39)]
+    assert finish(adapter, backend, "A", 2)
+    assert backend.take_reports()["points"][0][1]["kind"] == "extends"
+    backend.forget("A")
+    committed_a = list(adapter.sequence.session.committed)
+
+    # another conversation takes the chain
+    out_b = run(adapter, current, "B", prompt(50, seed=2), 4, first_block=10)
+    assert out_b == reference(prompt(50, seed=2), 4)
+    backend.forget("B")
+
+    # A's next turn: its turn-end state restored, the blocks loaded into its new blocks
+    turn2 = turn1 + out1 + prompt(9, seed=3)
+    load = load_of(device, 2)
+    assert load.point.position == len(committed_a)
+    backend.stage("A2", load=load)
+    out2 = run(adapter, current, "A2", turn2, 5, first_block=20)
+    record = adapter.sequence.last_prefill
+    assert (record.reuse, record.prefix_reused) == ("swap-extends", len(committed_a))
+    assert out2 == reference(turn2, 5)
+    assert backend.take_reports()["loads"] == [("A2", "restored", len(committed_a))]
+    assert device.loads == [(500 + j, 20 + j) for j in range(-(-len(committed_a) // PAGE))]
+    assert chain.built_target.model.paged_chain.page_table.block_ids == tuple(blocks_for(len(turn2) + 5, 20))
+
+    # the never-swapped run of A's two turns gives the same tokens through the resident reuse
+    plain, _ = make_adapter()
+    plain_current = {"req": None}
+    assert run(plain, plain_current, "A", turn1, 6, first_block=1) == out1
+    assert run(plain, plain_current, "A2", turn2, 5, first_block=20) == out2
+    assert plain.sequence.last_prefill.reuse == "extends"
+
+
+def test_a_snapshot_point_restores_a_resubmitted_prompt_no_device(monkeypatch) -> None:
+    adapter, chain, backend, device, current = make_swapped(monkeypatch)
+    ids = prompt(37, seed=4)
+    backend.stage("A", armed=[5])
+    out = run(adapter, current, "A", ids, 3, first_block=1)
+    backend.forget("A")
+    run(adapter, current, "B", prompt(30, seed=5), 2, first_block=10)
+    backend.forget("B")
+    backend.stage("A'", load=load_of(device, 5))
+    again = run(adapter, current, "A'", ids, 3, first_block=30)
+    record = adapter.sequence.last_prefill
+    assert (record.reuse, record.prefix_reused, record.forced_steps) == ("swap-snapshot", 36, 1)
+    assert again == out == reference(ids, 3)
+
+
+def test_the_resident_state_wins_over_a_load_it_covers_no_device(monkeypatch) -> None:
+    adapter, chain, backend, device, current = make_swapped(monkeypatch)
+    ids = prompt(40, seed=6)
+    backend.stage("A", armed=[1])
+    out = run(adapter, current, "A", ids, 4, first_block=1)
+    backend.forget("A")
+    backend.take_reports()
+    turn2 = ids + out + [7, 8, 9]
+    backend.stage("A2", load=load_of(device, 1))
+    assert run(adapter, current, "A2", turn2, 3, first_block=1) == reference(turn2, 3)
+    assert adapter.sequence.last_prefill.reuse == "extends"
+    assert backend.take_reports()["loads"] == [("A2", "resident", 39)]
+    assert device.loads == []
+
+
+@pytest.mark.parametrize("fault", ["tokens", "missing-state", "missing-blocks", "position"])
+def test_a_load_that_does_not_hold_the_prompt_prefills_anew_no_device(monkeypatch, fault) -> None:
+    adapter, chain, backend, device, current = make_swapped(monkeypatch)
+    ids = prompt(40, seed=7)
+    backend.stage("A", armed=[1])
+    run(adapter, current, "A", ids, 2, first_block=1)
+    backend.forget("A")
+    run(adapter, current, "B", prompt(33, seed=8), 2, first_block=10)
+    backend.forget("B")
+    backend.take_reports()
+    load = load_of(device, 1)
+    asked = list(ids)
+    expected = {"tokens": "tokens", "missing-state": "missing", "missing-blocks": "missing", "position": "position"}
+    if fault == "tokens":
+        asked[5] += 1
+    elif fault == "missing-state":
+        device.free([1], states=True)
+    elif fault == "missing-blocks":
+        device.free([load.blocks[0][0]], states=False)
+    else:
+        asked = ids[:39]  # the point would leave no token to compute
+    backend.stage("A'", load=load)
+    assert run(adapter, current, "A'", asked, 3, first_block=20) == reference(asked, 3)
+    assert adapter.sequence.last_prefill.reuse == "reset"
+    assert backend.take_reports()["loads"] == [("A'", expected[fault], 39)]
+    assert device.loads == []
+
+
+def test_points_follow_the_reuse_of_the_batch_size_no_device(monkeypatch) -> None:
+    adapter, chain, backend, device, current = make_swapped(monkeypatch, batched=True)
+    ids = prompt(40, seed=9)
+    backend.stage("A", armed=[1, 2, 3])
+    run(adapter, current, "A", ids, 2, first_block=1)
+    reports = backend.take_reports()
+    assert [(p["entry"], p["kind"], p["position"]) for _, p in reports["points"]] == [
+        (1, "snapshot", 39),
+        (2, "extends", 40),
+    ]
+    assert reports["unused"] == [3]
+    # a batched backend saves a finished request's state never (the lanes decode it; the chain keeps the prompt)
+    assert not finish(adapter, backend, "A", 4)
+
+    b1, _, b1_backend, _, b1_current = make_swapped(monkeypatch)
+    b1_backend.stage("A", armed=[1, 2])
+    run(b1, b1_current, "A", ids, 2, first_block=1)
+    reports = b1_backend.take_reports()
+    assert [(p["kind"], p["position"]) for _, p in reports["points"]] == [("snapshot", 39)]
+    assert reports["unused"] == [2]
+
+
+def test_a_forgotten_request_drops_its_load_and_armed_entries_no_device(monkeypatch) -> None:
+    adapter, chain, backend, device, current = make_swapped(monkeypatch)
+    ids = prompt(40, seed=10)
+    backend.stage("A", armed=[1])
+    run(adapter, current, "A", ids, 2, first_block=1)
+    backend.forget("A")
+    backend.take_reports()
+    backend.stage("A2", load=load_of(device, 1), armed=[7, 8])
+    backend.forget("A2")
+    assert backend.take_reports() == {"points": [], "loads": [("A2", "dropped", 39)], "unused": [7, 8]}
+    assert backend.request_for_slot(0) is None
+
+
+def test_a_finished_request_is_saved_only_at_its_committed_state_no_device(monkeypatch) -> None:
+    adapter, chain, backend, device, current = make_swapped(monkeypatch)
+    ids = prompt(40, seed=11)
+    run(adapter, current, "A", ids, 3, first_block=1)
+    session = adapter.sequence.session
+    position = len(session.committed)
+    crc = swap.token_checksum(session.committed)
+    assert not backend.save_request_state("A", 3, position=position + 1, token_crc=crc, reason="finished")
+    assert not backend.save_request_state("A", 3, position=position, token_crc=crc ^ 1, reason="finished")
+    assert not backend.save_request_state("other", 3, position=position, token_crc=crc, reason="finished")
+    assert backend.save_request_state("A", 3, position=position, token_crc=crc, reason="preempted")
+    (req_id, point), = backend.take_reports()["points"]
+    assert (req_id, point["scope"], point["position"]) == ("A", "A", position)
+
+
+def test_the_connector_stages_a_load_as_plain_data_no_device(monkeypatch) -> None:
+    adapter, chain, backend, device, current = make_swapped(monkeypatch)
+    ids = prompt(40, seed=12)
+    backend.stage("A", armed=[1])
+    run(adapter, current, "A", ids, 2, first_block=1)
+    backend.forget("A")
+    run(adapter, current, "B", prompt(30, seed=13), 2, first_block=10)
+    backend.forget("B")
+    load = load_of(device, 1)
+    backend.stage("A'", load=(load.point.as_dict(), tuple(list(pair) for pair in load.blocks)))
+    assert backend.requests["A'"].load == load
+    assert run(adapter, current, "A'", ids, 2, first_block=20) == reference(ids, 2)
+    assert adapter.sequence.last_prefill.reuse == "swap-snapshot"

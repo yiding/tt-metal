@@ -376,13 +376,22 @@ def build_chain(
     marker: Callable[[str], None],
     warm_hook: Callable[[Any], None] | None = None,
     lanes: Any = None,
+    allocate_hook: Callable[[Any], None] | None = None,
 ) -> Any:
     """``construct_chain`` with the plan's form: the live construction, then the chain open (captures, warm passes,
     the streamed prefill attach and the chunk pipeline when its switch is on)."""
 
     from models.demos.blackhole.qwen38_flash_next.tools.qwen38_chat_session import construct_chain
 
-    return construct_chain(prepared, mesh, marker=marker, warm_hook=warm_hook, lanes=lanes, **plan.construct_kwargs())
+    return construct_chain(
+        prepared,
+        mesh,
+        marker=marker,
+        warm_hook=warm_hook,
+        lanes=lanes,
+        allocate_hook=allocate_hook,
+        **plan.construct_kwargs(),
+    )
 
 
 def check_chain(plan: Qwen38ChainPlan, chain: Any, session: Any) -> None:

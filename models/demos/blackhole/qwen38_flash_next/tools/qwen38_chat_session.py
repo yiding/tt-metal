@@ -2628,6 +2628,7 @@ class Qwen38TracedChain:
         segmented_decode: bool | None = None,
         stream_min_rows: int | None = None,
         lanes: Any = None,
+        allocate_hook: Callable[[Qwen38TracedChain], None] | None = None,
     ) -> Qwen38TracedChain:
         """Build the target, allocate the states, run the warm pass under the miss guard and capture the traces.
 
@@ -2636,6 +2637,8 @@ class Qwen38TracedChain:
         pagers count against the residency), ``trace_reserve_bytes_per_device()`` added to the placement's trace
         reserve, ``warm(chain)`` after the warm hook (misses allowed), ``capture(chain, recorder, resident_owner)``
         after the decode captures, ``trace_ids()`` verified with the chain's, ``close()`` first at the chain close.
+        ``allocate_hook(chain)`` (M4 W19) runs right after the lanes' allocation, before the expert placement: a
+        caller's persistent device tensors count against the residency.
 
         ``eager`` (default: at TP1 / TP2) runs the bodies eagerly instead: the warm passes, then no capture; the
         hybrid experts are placed on the measured free DRAM once every state is allocated (the slab states too).
@@ -2968,6 +2971,12 @@ class Qwen38TracedChain:
             lanes.allocate(chain)  # before the placement: the lane states and pagers count against the residency
             synchronize()
             marker("after-chat-lanes-allocate")
+        if allocate_hook is not None:
+            # a caller's persistent device tensors (M4 W19: the host swap's staging), counted against the residency
+            marker("before-chat-allocate-hook")
+            allocate_hook(chain)
+            synchronize()
+            marker("after-chat-allocate-hook")
         if hybrid:
             # Every persistent state is allocated: the residency map takes what the allocator has left, less the
             # transient workspace and the streamed prefill's two layer slots.
@@ -4306,6 +4315,7 @@ def construct_chain(
     streamed_prefill_cq: int | None = None,
     stream_min_rows: int | None = None,
     lanes: Any = None,
+    allocate_hook: Callable[[Qwen38TracedChain], None] | None = None,
 ) -> Qwen38TracedChain:
     """Live construction on the open mesh (missing BF4 layers converted first), then the chain open.
 
@@ -4337,5 +4347,6 @@ def construct_chain(
         streamed_prefill_cq=streamed_prefill_cq,
         stream_min_rows=stream_min_rows,
         lanes=lanes,
+        allocate_hook=allocate_hook,
     )
     return chain

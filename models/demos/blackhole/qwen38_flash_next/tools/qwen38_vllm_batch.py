@@ -829,6 +829,8 @@ class Qwen38BatchForCausalLM(Qwen38ForCausalLM):
             mamba = None  # prefix caching (M4 W17b): the row's state blocks
             if kwargs.get("mamba_state") is not None:
                 mamba = vllm_prefix.mamba_row(kwargs["mamba_state"], row, start=starts[row], end=ends[row])
+            swap = self.sequence.swap  # M4 W19: the row's staged swap load and armed points
+            self.sequence.swap_request = None if swap is None else swap.request_for_slot(slot)
             try:
                 if wholes is not None:
                     residue = self.sequence.prefill_chunk(
@@ -848,6 +850,7 @@ class Qwen38BatchForCausalLM(Qwen38ForCausalLM):
                     )
             finally:
                 self.sequence.prefix_reuse = reuse
+                self.sequence.swap_request = None
             if (mamba is not None and mamba.intermediate) or (wholes is not None and residue is None):
                 # a chunk that ends before its prompt does: no token, no lane (the next chunk prefills on)
                 self.sequence.release()

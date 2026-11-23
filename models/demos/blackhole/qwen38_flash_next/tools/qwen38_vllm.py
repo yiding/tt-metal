@@ -56,9 +56,8 @@ import os
 import time
 from dataclasses import dataclass, field, replace
 from functools import partial
-from functools import partial as partial_fn
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 import numpy
 import torch
@@ -426,6 +425,27 @@ def prefix_caching_launch() -> bool:
     return config is not None and bool(getattr(config.cache_config, "enable_prefix_caching", False))
 
 
+def kv_connector_launch() -> bool:
+    """Whether this launch configured a KV connector (``--kv-transfer-config``): the host swap opens with the chain
+    (M4 W19; the plugin's ``TTHostSwapConnector`` drives it)."""
+
+    config = launch_vllm_config()
+    return getattr(config, "kv_transfer_config", None) is not None
+
+
+def check_swap_launch(*, paged: bool, prefix_caching: bool, mtp: bool) -> None:
+    """The host swap's launch rules: the paged pools, prefix caching off (its state blocks and the swap's points are
+    two answers to one question), MTP off (an MTP chain's request end leaves a pending pass the next prompt settles:
+    no fixed state to save)."""
+
+    if not paged:
+        raise Qwen38VLLMError("the KV connector's host swap needs the paged QSA pools (QWEN38_QSA_PAGED=1, TP1 / TP2)")
+    if prefix_caching:
+        raise Qwen38VLLMError("the KV connector's host swap runs with prefix caching off (QWEN38_VLLM_PREFIX_CACHING=0)")
+    if mtp:
+        raise Qwen38VLLMError("the KV connector's host swap is not served with MTP speculative decoding (yet)")
+
+
 def _is_state_spec(entry: Any) -> bool:
     """A ``MambaSpec`` entry of ``per_layer_specs``: its shapes are a tuple of shapes (an attention entry's is one)."""
 
@@ -734,6 +754,10 @@ class Qwen38VLLMSequence:
     # dropped prompt's partial state is resident (its blocks may be vLLM's free blocks): the next prefill resets
     partial: Qwen38PartialPrefill | None = None
     stale: bool = False
+    # M4 W19 host swap (``qwen38_vllm_swap``): the backend (None: no KV connector), and the swap's view of the request
+    # the class is prefilling (its staged load and armed points), set around each row's prefill
+    swap: Any = None
+    swap_request: Any = None
 
     @property
     def chain(self) -> Any:
@@ -796,7 +820,8 @@ class Qwen38VLLMSequence:
             split = self._plan_split(mamba, common, reuse, vision, total)
             if split.mode != "own":
                 common, reuse = 0, "reset"
-        if block_ids is not None:
+        swap_restore = mamba is None and vision is None and self._swap_wants(common)
+        if block_ids is not None and not swap_restore:
             common, reuse = self._rebind_blocks(common, reuse, block_ids)
             if split is not None and split.mode == "own" and reuse == "reset":
                 # the resident prefix's blocks could not move
@@ -807,8 +832,12 @@ class Qwen38VLLMSequence:
         prefill_vision = None if vision is None else vision.prompt(common)
         snapshot_before = session.snapshot
         self.row_token = None
+        restored = None
         try:
-            if reuse == "snapshot":
+            if swap_restore:
+                restored = self._swap_restore(token_ids, block_ids)
+                common, reuse = (0, "reset") if restored is None else (restored[0], f"swap-{restored[1]}")
+            elif reuse == "snapshot":
                 session._restore_prompt_snapshot()
             elif reuse == "reset":
                 session.reset()  # reset_and_seed: position 0, verified on the device
@@ -825,9 +854,11 @@ class Qwen38VLLMSequence:
                 schedule = "chunked"
             elif reuse == "snapshot" and len(suffix) == 1:
                 schedule = snapshot_before.schedule
+            elif restored is not None and restored[1] == "snapshot" and len(suffix) == 1:
+                schedule = restored[2]  # as the snapshot reuse it stands for
             else:
                 schedule = "forced-tail"
-            capture = partial(session._capture_prompt_snapshot, schedule)
+            capture = self._swap_capture(schedule, vision)
             before_last = capture
             chunked_rows = 0
             session.committed_vision = spans  # the snapshot's reuse key (the chat session's order)
@@ -869,6 +900,7 @@ class Qwen38VLLMSequence:
                     f"device position {position} / committed {len(session.committed)} after a {len(token_ids)}-token "
                     "prefill"
                 )
+            self._swap_prompt_end(vision)
         except BaseException:
             self.failed = True
             raise
@@ -1009,11 +1041,16 @@ class Qwen38VLLMSequence:
         common, reuse = (0, "reset")
         if self.prefix_reuse and not self.failed and not self.stale:
             common, reuse = session.reusable_prefix(tokens, ())
-        if block_ids is not None:
+        swap_restore = self._swap_wants(common)
+        if block_ids is not None and not swap_restore:
             common, reuse = self._rebind_blocks(common, reuse, block_ids)
         snapshot_before = session.snapshot
         self.row_token = None
-        if reuse == "snapshot":
+        restored = None
+        if swap_restore:
+            restored = self._swap_restore(tokens, block_ids)
+            common, reuse = (0, "reset") if restored is None else (restored[0], f"swap-{restored[1]}")
+        elif reuse == "snapshot":
             session._restore_prompt_snapshot()
         elif reuse == "reset":
             session.reset()
@@ -1027,6 +1064,8 @@ class Qwen38VLLMSequence:
             schedule = "chunked"
         elif reuse == "snapshot" and suffix == 1:
             schedule = snapshot_before.schedule
+        elif restored is not None and restored[1] == "snapshot" and suffix == 1:
+            schedule = restored[2]
         else:
             schedule = "forced-tail"
         from models.demos.blackhole.qwen38_flash_next.tools.qwen38_chat_session import alignment_steps
@@ -1098,7 +1137,7 @@ class Qwen38VLLMSequence:
         try:
             self._grow_blocks(partial, block_ids)
             self._begin(request, prompt_tokens=len(tokens))
-            capture = partial_fn(session._capture_prompt_snapshot, partial.schedule)
+            capture = self._swap_capture(partial.schedule, None)
             if partial.chunked:
                 self._advance_partial(partial, len(tokens) - 1)
                 capture()
@@ -1116,6 +1155,7 @@ class Qwen38VLLMSequence:
                     f"device position {position} / committed {len(session.committed)} after a {len(tokens)}-token "
                     "interleaved prefill"
                 )
+            self._swap_prompt_end(None)
         except BaseException:
             self.failed = True
             self.partial = None
@@ -1136,6 +1176,62 @@ class Qwen38VLLMSequence:
             chunks=partial.chunks,
         )
         return (len(session.committed) - 1) % RESIDUE_CLASSES
+
+    # -- host swap (M4 W19) -----------------------------------------------------------------------------
+
+    def _swap_wants(self, common: int) -> bool:
+        """Whether the request's staged load (if any) beats the resident reuse of ``common`` tokens (else the load is
+        reported unused): the restore then runs in place of the reset / snapshot restore."""
+
+        swap, request = self.swap, self.swap_request
+        if swap is None or request is None or request.load is None:
+            return False
+        if common >= request.load.point.position:
+            swap.resident_wins(request, common)
+            return False
+        return True
+
+    def _swap_restore(self, token_ids: Sequence[int], block_ids: Sequence[int] | None) -> tuple[int, str, str] | None:
+        """The staged load onto the chain (its blocks, its state; the request's blocks become the table), else the
+        reset: returns the swap's ``(position, kind, schedule)`` or None."""
+
+        chain = chain_paged_pools(self.chain)
+        restored = self.swap.restore(self.swap_request, self, token_ids, block_ids)
+        if restored is None:
+            if block_ids is not None:
+                self._rebind_blocks(0, "reset", block_ids)
+            self.session.reset()
+            return None
+        if chain is not None and block_ids is not None:
+            chain.write(block_ids)
+        self.failed = False
+        self.stale = False
+        return restored
+
+    def _swap_capture(self, schedule: str, vision: Any) -> Callable[[], None]:
+        """The prompt-end snapshot's capture, then (when the swap armed the request) its state saved as a point."""
+
+        session = self.session
+
+        def capture() -> None:
+            session._capture_prompt_snapshot(schedule)
+            snapshot = session.snapshot
+            if self.swap is None or vision is not None or snapshot is None:
+                return
+            if snapshot.ids == tuple(session.committed):
+                self.swap.prefill_point(self.swap_request, session, "snapshot", schedule)
+
+        return capture
+
+    def _swap_prompt_end(self, vision: Any) -> None:
+        """The whole prompt consumed: the chain's state as an ``extends`` point (the batched lanes decode elsewhere,
+        so the chain keeps it), and the request's unused armed entries back."""
+
+        if self.swap is None:
+            return
+        if vision is None:
+            self.swap.prefill_point(self.swap_request, self.session, "extends", "forced-tail")
+        self.swap.prefill_done(self.swap_request)
 
     # -- prefix caching (M4 W17b) -----------------------------------------------------------------------
 
@@ -1528,6 +1624,7 @@ class Qwen38ForCausalLM:
         self.timing = Qwen38StepTiming()
         # The host vision tower (lazy: nothing loads before the first image); None: image input is off.
         self.vision_encoder = vision_encoder
+        self.kv_swap = None  # M4 W19: the host swap (attach_kv_swap), on a KV connector launch
 
     # -- vLLM's text-generation protocol: inspected by the registry, never called on the TT path ----------------------
 
@@ -1683,6 +1780,24 @@ class Qwen38ForCausalLM:
                 prefix_stores.append(store)
 
             hooks["warm_hook"] = prefix_warm_hook
+        swap_devices: list[Any] = []
+        if kv_connector_launch():
+            check_swap_launch(
+                paged=paging is not None,
+                prefix_caching=prefix_caching_launch(),
+                mtp=model_class.mtp_depth() is not None,
+            )
+            from models.demos.blackhole.qwen38_flash_next.tools.qwen38_vllm_swap import Qwen38SwapDevice
+
+            def swap_allocate_hook(opened_chain: Any) -> None:
+                # M4 W19: the host swap's staging and images, before the expert placement (they count against it)
+                swap_devices.append(Qwen38SwapDevice.open(opened_chain, lanes))
+
+            def swap_warm_hook(opened_chain: Any) -> None:
+                swap_devices[0].warm()  # its programs before the traces are captured
+
+            hooks["allocate_hook"] = swap_allocate_hook
+            hooks["warm_hook"] = swap_warm_hook
         chain = build_chain(plan, prepared, mesh_device, marker=marker, **hooks)
         try:
             session = Qwen38ChatSession(chain, None, prefill_mode="chunked")
@@ -1704,7 +1819,7 @@ class Qwen38ForCausalLM:
         )
         vision_encoder = None if not vision_settings.enabled else vision_settings.encoder(settings.checkpoint)
         logger.info("qwen38 vision: %s", vision_settings)
-        return model_class(
+        model = model_class(
             sequence,
             settings=settings,
             plan=plan,
@@ -1713,6 +1828,17 @@ class Qwen38ForCausalLM:
             vision_encoder=vision_encoder,
             **({} if lanes is None else {"lanes": lanes}),
         )
+        if swap_devices:
+            from models.demos.blackhole.qwen38_flash_next.tools.qwen38_vllm_swap import Qwen38VLLMSwap
+
+            model.attach_kv_swap(Qwen38VLLMSwap(model, swap_devices[0], batched=max_batch_size > 1))
+        return model
+
+    def attach_kv_swap(self, swap: Any) -> None:
+        """M4 W19: the host-swap backend the plugin's TT host-swap KV connector drives (``kv_swap``)."""
+
+        self.kv_swap = swap
+        self.sequence.swap = swap
 
     @property
     def paged_chain(self) -> Any:
@@ -1864,6 +1990,8 @@ class Qwen38ForCausalLM:
             except vllm_prefix.Qwen38PrefixCacheError as error:
                 raise Qwen38VLLMError(str(error)) from error
         whole = interleaved_sequence(tokens, kwargs.get("sequence_lens"), 0, end, mamba, vision)
+        swap = self.sequence.swap
+        self.sequence.swap_request = None if swap is None else swap.request_for_slot(0)
         try:
             if whole is None:
                 sequence_tokens = None  # prefix caching with the whole sequence (M4 W18): the whole prompt's plan
@@ -1877,6 +2005,8 @@ class Qwen38ForCausalLM:
                 residue = self.sequence.prefill_chunk(whole, start, end, request, block_ids=block_ids)
         except vllm_vision.Qwen38VLLMVisionError as error:
             raise Qwen38VLLMError(str(error)) from error
+        finally:
+            self.sequence.swap_request = None
         route = self._route(sampling_params)
         if whole is not None and residue is None:
             logger.info("qwen38 prefill chunk: [%d, %d) of a %d-token prompt", start, end, len(whole))

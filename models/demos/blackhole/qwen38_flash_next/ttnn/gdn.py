@@ -1380,6 +1380,9 @@ class Qwen38TTNNGDNRowsState:
     # The verify-rows fold's per-layer buffers (``fused.gdn_rows_scan.attach``: the prefix states), freed with the
     # state; while they are here the fold owns the recurrence and the commit, and the wrap is not attached.
     scan_buffers: Any = None
+    # The fused slab body's per-layer constants (``fused.gdn_slab_rows.attach``: a full slab pass on this state runs
+    # gdn_pre_rows + the chunk prims + gdn_post_rows), freed with the state; None: the chain serves.
+    slab_buffers: Any = None
 
     @classmethod
     def allocate(
@@ -1492,6 +1495,9 @@ class Qwen38TTNNGDNRowsState:
         if self.scan_buffers is not None:
             self.scan_buffers.deallocate()
             self.scan_buffers = None
+        if self.slab_buffers is not None:
+            self.slab_buffers.deallocate()
+            self.slab_buffers = None
 
 
 # --------------------------------------------------------------------------- lane rows path (the MTP lanes verify)
@@ -1965,6 +1971,9 @@ class Qwen38TTNNGDN:
         # the rows body between the projection and the out-projection: the wrap's two programs around the public
         # recurrence where the rows state carries its buffers, the chain elsewhere (and under QWEN38_FUSED_OFF)
         self._rows_body_call = fused.resolve_admitted("gdn_rows_wrap")
+        # a full prefill slab: gdn_slab_rows (gdn_pre_rows + the chunk prims + gdn_post_rows) where the slab rows state
+        # carries its constants, the chain elsewhere (and under QWEN38_FUSED_OFF)
+        self._rows_slab_call = fused.resolve_admitted("gdn_slab_rows")
         # the verify rows' fold (gdn_rows_scan, a default): one serial-recurrence program where the rows state carries
         # its prefix states, the wrap or the chain (through _rows_body_wrap) elsewhere
         self._rows_scan_call = fused.resolve_admitted("gdn_rows_scan")
@@ -1999,6 +2008,17 @@ class Qwen38TTNNGDN:
         body = self.__dict__.get("_rows_body_call")
         if body is None:
             body = self._rows_body_call = fused.resolve_admitted("gdn_rows_wrap")
+        return body
+
+    def _rows_body_slab(self):
+        """The rows body on a full prefill slab: ``gdn_pre_rows`` + the chunk prims + ``gdn_post_rows``
+        (ttnn/fused/gdn_slab_rows, a default; QWEN38_FUSED_OFF=gdn_slab_rows restores the chain) on a slab rows state
+        that carries its constants, the composed chain elsewhere; resolved once (fakes that skip ``__init__`` resolve
+        here)."""
+
+        body = self.__dict__.get("_rows_slab_call")
+        if body is None:
+            body = self._rows_slab_call = fused.resolve_admitted("gdn_slab_rows")
         return body
 
     def _rows_body(self):
@@ -2681,6 +2701,8 @@ class Qwen38TTNNGDN:
         # attach.
         if fused.gdn_rows_scan.attach(self, rows_state) is None:
             fused.gdn_rows_wrap.attach(self, rows_state)
+        # A slab state: the fused slab body's per-layer constants (only where that kernel serves).
+        fused.gdn_slab_rows.attach(self, rows_state)
         return rows_state
 
     def _validate_rows_state(self, rows_state: Qwen38TTNNGDNRowsState) -> int:
@@ -3156,37 +3178,7 @@ class Qwen38TTNNGDN:
             _require_shape(normalized, (1, 1, tile_rows, VALUE_WIDTH_PER_DEVICE), label="GDN slab normalized output")
             gated = ttnn.multiply(normalized, sigmoid_bf16, memory_config=ttnn.DRAM_MEMORY_CONFIG)
             _deallocate(normalized, sigmoid_bf16)
-            partial = prefill_linear(
-                gated,
-                self.weights.out,
-                self.prefill_dense.program_config(tile_rows, VALUE_WIDTH_PER_DEVICE, HIDDEN_SIZE),
-                compute_kernel_config=self.projection_compute_config,
-            )
-            _deallocate(gated)
-            self.mesh_contract.mark_local_partial(
-                partial, replicated_reference=full_hidden, expected_shape=(1, 1, tile_rows, HIDDEN_SIZE)
-            )
-            if TP_SIZE == 1:
-                output = _local_scatter(partial)
-            else:
-                output = ttnn.reduce_scatter(
-                    partial,
-                    dim=3,
-                    cluster_axis=TP_AXIS,
-                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                    topology=self.collective_topology,
-                    **REDUCE_SCATTER_OPTIONS,
-                )
-            _deallocate(partial)
-            self.mesh_contract.mark_collective_shard(
-                output,
-                replicated_reference=full_hidden,
-                shard_dim=3,
-                expected_local_shape=(1, 1, tile_rows, HIDDEN_SIZE_PER_DEVICE),
-            )
-            _copy_inplace(output, rows_state.output, label="GDN slab output")
-            _deallocate(output)
-            output = rows_state.output
+            output = self._slab_out_project(gated, full_hidden, rows_state)
         else:
             # The long chunk folds one 32-row tile at a time (the same metadata view, gated straight into the out-proj
             # activation shard); the out-proj and reduce-scatter run per tile with the 32-row programs, and the tiles
@@ -3218,6 +3210,44 @@ class Qwen38TTNNGDN:
             output = rows_state.output
         _deallocate(full_hidden)
         return self._rows_output_tile(output, rows_state, full_tile=full_tile)
+
+    def _slab_out_project(self, gated, full_hidden, rows_state: Qwen38TTNNGDNRowsState):
+        """A slab's gated rows ``[1, 1, T, VALUE_WIDTH_PER_DEVICE]`` (consumed) through one 2D-multicast out-proj
+        over every row and one reduce-scatter, the rows copied into the persistent ``rows_state.output`` (returned).
+        Shared by the chain and the fused slab body (``fused.gdn_slab_rows``)."""
+
+        tile_rows = rows_state.constants.tile_rows
+        partial = prefill_linear(
+            gated,
+            self.weights.out,
+            self.prefill_dense.program_config(tile_rows, VALUE_WIDTH_PER_DEVICE, HIDDEN_SIZE),
+            compute_kernel_config=self.projection_compute_config,
+        )
+        _deallocate(gated)
+        self.mesh_contract.mark_local_partial(
+            partial, replicated_reference=full_hidden, expected_shape=(1, 1, tile_rows, HIDDEN_SIZE)
+        )
+        if TP_SIZE == 1:
+            output = _local_scatter(partial)
+        else:
+            output = ttnn.reduce_scatter(
+                partial,
+                dim=3,
+                cluster_axis=TP_AXIS,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                topology=self.collective_topology,
+                **REDUCE_SCATTER_OPTIONS,
+            )
+        _deallocate(partial)
+        self.mesh_contract.mark_collective_shard(
+            output,
+            replicated_reference=full_hidden,
+            shard_dim=3,
+            expected_local_shape=(1, 1, tile_rows, HIDDEN_SIZE_PER_DEVICE),
+        )
+        _copy_inplace(output, rows_state.output, label="GDN slab output")
+        _deallocate(output)
+        return rows_state.output
 
     def _rows_output_tile(self, output, rows_state: Qwen38TTNNGDNRowsState, *, full_tile: bool):
         """The rows body's tail, shared by the chain and the fused wrap: the whole 32-row reduce-scatter tile

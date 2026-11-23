@@ -10,6 +10,9 @@
 //     go into column 0 of a zeroed scratch tile (cb_col, restored after each page) written to page h * NC + c. Rows
 //     at or past `rows` stay exact zeros, the +0 of the chain's fp32 row-mask multiply.
 // (TP4 numbers; the named compile-time args give the device's: value_heads, value_tiles, gate_tiles.)
+// GDN_TOKEN_MAJOR_GATES (the slab form, gdn_slab_rows): beta_c / g_c are the token-major [1, T, value_heads] fp32
+// tensors chunk_gated_delta_rule takes (`g` / `beta`), so an a/b unit writes its two tiles as they are, to page
+// c * gate_tiles + j; rows at or past `rows` are zeroed in place first (the +0 of the chain's row-mask multiply).
 //
 // Compile-time args: 0 chunks (NC); then TensorAccessorArgs of beta_c, g_c, sig.  Runtime args: 0 beta_c, 1 g_c,
 // 2 sig addresses, 3 rows, 4 units, then (tile row, kind) pairs.
@@ -70,6 +73,28 @@ void kernel_main() {
         const uint32_t kind = get_arg_val<uint32_t>(arg++);
         const uint32_t keep = chunk > last_chunk ? 0 : (chunk == last_chunk && partial != 0 ? partial : tile_rows);
 
+#ifdef GDN_TOKEN_MAJOR_GATES
+        if (kind < gate_tiles) {
+            CircularBuffer(cb_beta).wait_front(1);
+            CircularBuffer(cb_g).wait_front(1);
+            const uint32_t sources[2] = {CircularBuffer(cb_beta).get_read_ptr(), CircularBuffer(cb_g).get_read_ptr()};
+            const uint32_t page = chunk * gate_tiles + kind;
+            for (uint32_t which = 0; which < 2; ++which) {
+                const CoreLocalMem<volatile uint32_t> source(sources[which]);
+                for (uint32_t row = keep; row < tile_rows; ++row) {
+                    for (uint32_t col = 0; col < tile_rows; ++col) {
+                        source[face_element(row, col)] = 0;
+                    }
+                }
+                const auto& gate = which == 0 ? beta_c : g_c;
+                noc.async_write(source, gate, gate.get_aligned_page_size(), {}, {.page_id = page});
+            }
+            noc.async_write_barrier();
+            CircularBuffer(cb_beta).pop_front(1);
+            CircularBuffer(cb_g).pop_front(1);
+            continue;
+        }
+#endif
         if (kind < gate_tiles) {
             CircularBuffer(cb_beta).wait_front(1);
             CircularBuffer(cb_g).wait_front(1);

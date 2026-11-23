@@ -567,6 +567,8 @@ def run(
     *,
     rows: int,
     group_b_cores: int | None = None,
+    token_major_gates: bool = False,
+    chain_softplus: bool = False,
 ):
     """The program on explicit tensors (per-device local shapes).
 
@@ -576,6 +578,11 @@ def run(
     ``[12, NC, 32, 128]`` bf16, ``v`` ``[1, 1, T, 1536]`` bf16, ``beta_c`` / ``g_c`` ``[12, NC, 32, 1]`` fp32,
     ``sig`` ``[1, 1, T, 1536]`` bf16.  ``rows`` (1..T) is the valid row count: every output row at or past it is
     zeroed by the writers, which is what the chain's ``x * row_mask`` multiplies do.
+
+    The slab form (``gdn_slab_rows``) sets ``token_major_gates``: ``beta_c`` / ``g_c`` are then the token-major
+    ``[1, T, 12]`` fp32 tensors ``chunk_gated_delta_rule`` takes as ``beta`` / ``g`` (each gate tile written as it is),
+    and ``chain_softplus``: g's softplus is tt-metal's ``softplus_tile`` (``ttnn.softplus``'s LLK) instead of the source
+    model's polynomial, so g is the chain's bits. Both default off: the 32-row wrap's program is unchanged.
     """
 
     if len(tuple(projected.shape)) != 4 or tuple(projected.shape)[:2] != (1, 1):
@@ -598,8 +605,9 @@ def run(
     _check(q_c, (HEADS, chunks, TILE, HEAD_DIM), BF16, "gdn_pre_rows q_c")
     _check(k_c, (HEADS, chunks, TILE, HEAD_DIM), BF16, "gdn_pre_rows k_c")
     _check(v, (1, 1, rows_total, VALUE_WIDTH), BF16, "gdn_pre_rows v")
-    _check(beta_c, (HEADS, chunks, TILE, 1), FP32, "gdn_pre_rows beta_c")
-    _check(g_c, (HEADS, chunks, TILE, 1), FP32, "gdn_pre_rows g_c")
+    gate_shape = (1, rows_total, HEADS) if token_major_gates else (HEADS, chunks, TILE, 1)
+    _check(beta_c, gate_shape, FP32, "gdn_pre_rows beta_c")
+    _check(g_c, gate_shape, FP32, "gdn_pre_rows g_c")
     _check(sig, (1, 1, rows_total, VALUE_WIDTH), BF16, "gdn_pre_rows sig")
 
     mesh = projected.device()
@@ -667,7 +675,7 @@ def run(
             split.b_cores,
             [],
             [(w.core, [w.count, *pairs(split.b_units, w)]) for w in split.b_work],
-            defines=[("INP_FLOAT32", "1")],
+            defines=[("INP_FLOAT32", "1"), *((("GDN_CHAIN_SOFTPLUS", "1"),) if chain_softplus else ())],
             named=NAMED_ARGS,
             fidelity=ttnn.MathFidelity.HiFi4,
             fp32_dest=True,
@@ -679,6 +687,7 @@ def run(
             split.b_cores,
             writer_b_cta,
             [(w.core, [*writer_b_addrs, w.count, *pairs(split.b_units, w)]) for w in split.b_work],
+            defines=(("GDN_TOKEN_MAJOR_GATES", "1"),) if token_major_gates else (),
             named=NAMED_ARGS,
         ),
     ]

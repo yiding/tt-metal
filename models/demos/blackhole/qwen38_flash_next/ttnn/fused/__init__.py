@@ -53,6 +53,7 @@ from . import gr_recip_last  # after gr_fold: it composes gr_fold's transports o
 from . import moe_dense  # after router_tail, shared_expert and gr_read: it hosts their kernels and untilize_rows'
 from . import qsa_rows  # after qsa_block: it composes its score merge over the verify tile's rows
 from . import gdn_rows_scan  # after gdn_rows_wrap and gdn_step: the verify rows' fold composes both
+from . import gdn_slab_rows  # after gdn_rows_wrap: the slab body composes gdn_pre_rows / gdn_post_rows
 
 __all__ = [
     "ALL",
@@ -72,6 +73,7 @@ __all__ = [
     "gdn_pre_rows",
     "gdn_rows_scan",
     "gdn_rows_wrap",
+    "gdn_slab_rows",
     "gdn_step",
     "gr_read",
     "gr_recip_last",

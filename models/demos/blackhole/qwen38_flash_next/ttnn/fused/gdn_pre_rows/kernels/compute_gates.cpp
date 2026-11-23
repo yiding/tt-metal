@@ -9,6 +9,9 @@
 // is lossless, so fusing them in DEST is bitwise.
 // Unit kind gate_tiles + hv (one z value head, 1..12 at TP4): bf16(sigmoid(fp32(z))) with the explicit RNE of
 // typecast_tile.
+// GDN_CHAIN_SOFTPLUS (the slab form, gdn_slab_rows): the softplus is tt-metal's own softplus_tile, the LLK
+// ttnn.softplus(beta = 1, threshold = 20) runs, so g is the chain's bits; unset: the source model's polynomial
+// (source_softplus.h, the 32-row wrap's arithmetic).
 //
 // CBs: ab 20, z 21, const 22 (dt_bias tiles 0..gate_tiles-1, then the neg_exp_A tiles), beta 23, g 24, sig 25.
 // Compile-time args: none (the page maps live in the reader and the writer); named: gate_tiles.  Runtime args:
@@ -74,7 +77,11 @@ ALWI void gates(uint32_t gate_tile) {
         add_binary_tile_init();
         add_binary_tile<ckernel::DstRoundingMode::NearestEven>(dst0, dst1, dst0);
         softplus_tile_init();
+#ifdef GDN_CHAIN_SOFTPLUS
+        softplus_tile(dst0, one_bits, one_bits, twenty_bits);
+#else
         qwen38_softplus_tile(dst0, one_bits, one_bits, twenty_bits);
+#endif
         copy_tile(cb_const, neg_exp_a_index, dst1);
         mul_binary_tile_init();
         mul_binary_tile(dst0, dst1, dst0);

@@ -143,6 +143,8 @@ class Qwen38StreamedPrefillStats:
     handoff_ms: float
     layers: tuple[Qwen38StreamedLayerTiming, ...] = ()
     profile: bool = False
+    traced_bodies: int = 0  # (layer, pass) bodies replayed from the slab traces (W25)
+    eager_slab_bodies: int = 0  # (layer, slab pass) bodies run eagerly (QSA layers, padded passes, untraced forms)
 
     def summary(self) -> dict:
         upload_s = self.upload_host_ms / 1e3
@@ -162,6 +164,8 @@ class Qwen38StreamedPrefillStats:
             "drain_ms": round(self.drain_ms, 1),
             "handoff_ms": round(self.handoff_ms, 1),
             "profile": self.profile,
+            "traced_bodies": self.traced_bodies,
+            "eager_slab_bodies": self.eager_slab_bodies,
         }
 
 
@@ -582,6 +586,7 @@ class Qwen38StreamedPrefill:
         long_mtp: Any | None = None,
         pass_costs: dict[int, float] | None = None,
         cover_forms: bool = False,
+        slab_traces: Any | None = None,
     ) -> None:
         if chunk_state is None or int(chunk_state.rows) != CHUNK_ROWS:
             raise ValueError(f"the streamed prefill needs the {CHUNK_ROWS}-row chunk state (the tail and the hand-off)")
@@ -628,6 +633,9 @@ class Qwen38StreamedPrefill:
         # Forces every slab pass's score width (``_score_blocks``): set only by the chain's open, which warms each
         # width of ``qsa.slab_score_widths`` (the position-bounded slab selection) before the decode captures.
         self.score_blocks_override: int | None = None
+        # W25: the chain's captured slab bodies (slab_traces.Qwen38SlabTraces) or None (every body eager)
+        self.slab_traces = slab_traces
+        self._body_counts = [0, 0]  # traced, eager slab bodies of the current prefill
         self.last_stats: Qwen38StreamedPrefillStats | None = None
 
     # ------------------------------------------------------------------ sizing
@@ -789,6 +797,7 @@ class Qwen38StreamedPrefill:
                 self.long_mtp.reset_chunk()
 
         groups = group_passes(passes, self.max_group_rows())
+        self._body_counts = [0, 0]
         layer_timings: list[Qwen38StreamedLayerTiming] = []
         uploads = []
         inputs_ms = loop_ms = 0.0
@@ -842,6 +851,8 @@ class Qwen38StreamedPrefill:
             handoff_ms=handoff_ms,
             layers=tuple(layer_timings),
             profile=self.profile,
+            traced_bodies=self._body_counts[0],
+            eager_slab_bodies=self._body_counts[1],
         )
         return ple_context, handoff_ms
 
@@ -900,7 +911,9 @@ class Qwen38StreamedPrefill:
         mtp_layer = None if self.mtp is None else self.mtp.alignment.layer
         if mtp_layer is not None:
             keys.append((mtp_layer.namespace.value, mtp_layer.layer_index))  # the 49th layer: ("mtp", 0)
-        streamer.begin(keys)
+        traces = self.slab_traces if self.slab_traces is not None and self.slab_traces.bodies else None
+        # the traced bodies bind the k-th offloaded layer to slot set k % 2 (slab_traces): pin the first set
+        streamer.begin(keys, **({} if traces is None else {"first_set": 0}))
         resident = streamer.resident_keys()
         timings: list[Qwen38StreamedLayerTiming] = []
         loop_started = time.perf_counter_ns()
@@ -924,6 +937,19 @@ class Qwen38StreamedPrefill:
                     if layer_index == PLE_LAYER:
                         ttnn.copy_host_to_device_tensor(prepared[index].embedding_rows, form.ple_rows.embedding_rows)
                         ple_rows = form.ple_rows
+                    body = None if traces is None else traces.body(layer_index, item)
+                    if body is not None and body.slot_set is not None:
+                        if streamer.slot_set_of(layer.layer_index, namespace=key[0]) != body.slot_set:
+                            body = None  # not the captured slot set: eager
+                        else:
+                            streamer.stage(layer.layer_index, namespace=key[0])  # no upload inside the replay
+                    if body is not None:
+                        # the held rows through the trace, in place (the same tensor comes back)
+                        residuals[index] = traces.replay(body, residuals[index])
+                        self._body_counts[0] += 1
+                        continue
+                    if item.kind == "slab":
+                        self._body_counts[1] += 1
                     qsa_chunk = (
                         qsa_module.derive_qsa_chunk_inputs(
                             scalars[index],
@@ -1270,6 +1296,8 @@ def streamed_prefill_runner(
             long_mtp=None if getattr(chain, "mtp", None) is None else chain.mtp.long_chunk_extension,
             pass_costs=runner.pass_costs,  # read per call: the chain's open may turn padding off
             cover_forms=runner.cover_forms,
+            # W25: the chain's captured slab bodies (none while the open warms: captured after its warm passes)
+            slab_traces=getattr(chain, "slab_traces", None),
         )
         prefill.score_blocks_override = getattr(runner, "score_blocks_override", None)  # the open's width warm (W24)
         result = prefill.run(

@@ -831,6 +831,20 @@ def test_untracked_scope_refuses_every_replay(fake_allocator, fake_ttnn) -> None
     assert [event[1] for event in fake_ttnn.events if event[0] == "execute"] == [5, 8]
 
 
+def test_untracked_scope_replays_only_the_allowed_traces(fake_allocator, fake_ttnn) -> None:
+    """W25: the streamed prefill's slab bodies (``allowed_trace_ids``) replay inside the scope; any other replay is
+    refused."""
+
+    scope = segments.Qwen38UntrackedEagerScope("mesh", label="streamed prefill", allowed_trace_ids=(11, 12))
+    with scope:
+        segments.ttnn._ttnn_execute_trace("mesh", 11, cq_id=0, blocking=False)
+        segments.ttnn._ttnn_execute_trace("mesh", 12, cq_id=0, blocking=False)
+        with pytest.raises(segments.Qwen38SegmentError, match="trace replay 13 inside"):  # allow-pytest.raises: guard
+            segments.ttnn._ttnn_execute_trace("mesh", 13, cq_id=0, blocking=False)
+    assert [event[1] for event in fake_ttnn.events if event[0] == "execute"] == [11, 12]
+    assert scope.summary()["allowed_replays"] == 2
+
+
 def test_disabled_untracked_scope_is_a_pass_through(fake_allocator, fake_ttnn) -> None:
     scope = segments.Qwen38UntrackedEagerScope("mesh", enabled=False)
     with scope:
@@ -904,8 +918,9 @@ def test_chain_runs_only_the_streamed_path_untracked(fake_allocator, monkeypatch
 
 
 def test_streamed_prefill_body_replays_no_trace() -> None:
-    """The untracked scope's contract on the streamed prefill: its module issues no trace replay (the chain runs the
-    alignment steps' forced steps before the scope; at run time the scope refuses any replay)."""
+    """The untracked scope's contract on the streamed prefill: its module issues no trace replay of its own (the chain
+    runs the alignment steps' forced steps before the scope; at run time the scope refuses any replay) -- except the
+    slab bodies through ``slab_traces`` (W25: ``traces.replay``, allowed by the scope's ``allowed_trace_ids``)."""
 
     import io
     import tokenize
@@ -915,4 +930,5 @@ def test_streamed_prefill_body_replays_no_trace() -> None:
     names = {
         token.string for token in tokenize.generate_tokens(io.StringIO(source).readline) if token.type == tokenize.NAME
     }
-    assert not names & {"execute_trace", "_ttnn_execute_trace", "replay", "replay_commit", "Qwen38SegmentReplayer"}
+    assert not names & {"execute_trace", "_ttnn_execute_trace", "replay_commit", "Qwen38SegmentReplayer"}
+    assert source.count("replay(") == source.count("traces.replay(") == 1

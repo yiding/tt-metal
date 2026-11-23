@@ -3347,9 +3347,12 @@ class Qwen38BF4PrefillStreamer:
 
     # ------------------------------------------------------------------ the driver's calls
 
-    def begin(self, keys) -> tuple[tuple[str, int], ...]:
+    def begin(self, keys, *, first_set: int | None = None) -> tuple[tuple[str, int], ...]:
         """Start a group over the MoE layers ``keys`` (in compute order): returns the offloaded ones, which are
-        uploaded once each in this order.  A slot set still held by the previous group stays fenced by its event."""
+        uploaded once each in this order.  A slot set still held by the previous group stays fenced by its event.
+        ``first_set`` pins the first offloaded layer's set (default: the one the previous group's last upload did not
+        use); the traced slab bodies (``slab_traces``) bind the k-th offloaded layer to set ``k % 2``, so a traced
+        prefill pins 0."""
 
         self._require_open("begin")
         if self._active is not None:
@@ -3368,7 +3371,12 @@ class Qwen38BF4PrefillStreamer:
                 if holder is not None and self._done_events[slot_set] is None:
                     self._done_events[slot_set] = ttnn.record_event(self.mesh_device, cq_id=0)
         self._order = {key: rank for rank, key in enumerate(offloaded)}
-        self._first_set = 0 if self._last_set is None else (self._last_set + 1) % PREFILL_STREAM_SLOT_SETS
+        if first_set is not None:
+            if first_set not in range(PREFILL_STREAM_SLOT_SETS):
+                raise ValueError(f"first_set must be in [0, {PREFILL_STREAM_SLOT_SETS}), got {first_set!r}")
+            self._first_set = int(first_set)
+        else:
+            self._first_set = 0 if self._last_set is None else (self._last_set + 1) % PREFILL_STREAM_SLOT_SETS
         self._set_of = {}
         self.uploads = []
         self._grouped = True
@@ -3402,6 +3410,17 @@ class Qwen38BF4PrefillStreamer:
             )
         )
         return slot_set
+
+    def slot_set_of(self, layer_index: int, *, namespace: str = "backbone") -> int | None:
+        """The slot set an offloaded layer of the current group is (or will be) uploaded into; None when resident or
+        outside the group."""
+
+        key = (namespace, layer_index)
+        if key in self._set_of:
+            return self._set_of[key]
+        if not self._grouped or key not in self._order:
+            return None
+        return (self._first_set + self._order[key]) % PREFILL_STREAM_SLOT_SETS
 
     def stage(self, layer_index: int, *, namespace: str = "backbone") -> None:
         """Upload an offloaded layer of the current group now (profiling: the upload timed on its own); a no-op for a

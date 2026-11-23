@@ -852,3 +852,102 @@ def test_width_warm_runs_the_width_dependent_selection_per_form_width_and_state_
     selections.clear()
     streamed_module.warm_slab_score_widths(model, "mesh", state, slabs[1], [8192])
     assert selections == [(f"L{first}", 2048, f"state-L{first}", 8192)]
+
+
+class FakeSlabTraces:
+    """``slab_traces.Qwen38SlabTraces`` over the fake layers: a body per (non-QSA layer, slab form); a replay runs the
+    fake layer's eager body (so the layer's state takes the pass as an eager run would) and logs it."""
+
+    def __init__(self, model, slab, streamer, resident_layers) -> None:
+        self.model = model
+        self.slab = slab
+        offloaded = [index for index in range(LAYERS) if index not in resident_layers]
+        self.slot_sets = {index: rank % 2 for rank, index in enumerate(offloaded)}
+        self.bodies = {
+            (index, slab.rows): SimpleNamespace(
+                layer_index=index, rows=slab.rows, slot_set=self.slot_sets.get(index)
+            )
+            for index in range(LAYERS)
+            if index not in QSA_LAYERS
+        }
+        self.replayed: list[tuple[int, int]] = []
+        self.streamer = streamer
+
+    def body(self, layer_index, item):
+        if item.kind != "slab" or item.padded or item.chunk_state is not self.slab:
+            return None
+        return self.bodies.get((layer_index, item.rows))
+
+    def replay(self, body, residual):
+        index = body.layer_index
+        # the offloaded layer was staged before the replay: its slots hold it in the pinned set
+        if body.slot_set is not None:
+            assert self.streamer._set_of[("backbone", index)] == body.slot_set
+        self.replayed.append((index, body.rows))
+        return self.model.layers[index].forward_chunk_generic(
+            residual, None, self.slab.layers[index], prepared_ple_rows=self.slab.ple_rows if index == 1 else None,
+            rope_rows=None, qsa_chunk=None, qsa_chunk_constants=None, selectors=None, padding=None,
+        )
+
+
+@pytest.mark.parametrize("count,group_rows", ((1000, None), (1000, 300)))
+def test_traced_slab_bodies_replay_the_full_slab_passes_of_the_traced_layers(
+    monkeypatch, setup, count: int, group_rows
+) -> None:
+    """W25: with slab traces, every full (unpadded) slab pass of a traced (non-QSA) layer is a replay and everything
+    else stays eager; the layers' states take the same passes in the same order as the pass-major run, each group pins
+    the streamer's first slot set to 0 (the bodies' binding) and each offloaded layer is staged before its first
+    replay (uploaded once per group, in layer order)."""
+
+    fake, world, model = setup
+    resident_layers = tuple(range(0, LAYERS, 3))
+    streamer, _resident = make_streamer(monkeypatch, fake, resident_layers)
+    short, long, slab = chunk_states()
+    tokens = list(range(1000, 1000 + count))
+    passes = streamed_module.plan_passes(
+        tokens, 0, chunk_state=short, long_chunk_state=long, slab_state=slab, pass_costs=FAKE_COSTS,
+        context_end=model.allocated_context,
+    )
+    assert any(item.padded and item.kind == "slab" for item in passes)  # a padded slab pass: eager
+    reference_world = World(fake)
+    reference = run_pass_major(reference_world, FakeModel(reference_world), passes)
+    finals = []
+    original_free = fake.deallocate
+
+    def free(tensor):
+        if isinstance(tensor, tuple) and len(tensor) == 3 and isinstance(tensor[0], int) and tensor[0] == LAYERS - 1:
+            finals.append(tensor)
+        original_free(tensor)
+
+    monkeypatch.setattr(fake, "deallocate", free)
+    first_sets = []
+    original_begin = streamer.begin
+
+    def begin(keys, **kwargs):
+        first_sets.append(kwargs.get("first_set"))
+        return original_begin(keys, **kwargs)
+
+    monkeypatch.setattr(streamer, "begin", begin)
+    traces = FakeSlabTraces(model, slab, streamer, resident_layers)
+    prefill = streamed_module.Qwen38StreamedPrefill(
+        model, "mesh", SimpleNamespace(layers=[None] * LAYERS), short, streamer=streamer,
+        forced_step=lambda token, context: context, long_chunk_state=long, slab_state=slab, group_rows=group_rows,
+        pass_costs=FAKE_COSTS, slab_traces=traces,
+    )
+    result = prefill.run(tokens, start_position=0, ple_context=None)
+    assert world.states == reference_world.states
+    assert sorted(finals, key=repr) == sorted(reference, key=repr)
+    full_slabs = sum(1 for item in passes if item.kind == "slab" and not item.padded)
+    slab_passes = sum(1 for item in passes if item.kind == "slab")
+    traced_layers = [index for index in range(LAYERS) if index not in QSA_LAYERS]
+    assert len(traces.replayed) == full_slabs * len(traced_layers)
+    assert sorted({index for index, _rows in traces.replayed}) == traced_layers
+    stats = result.streamed
+    assert stats.traced_bodies == len(traces.replayed)
+    assert stats.eager_slab_bodies == slab_passes * LAYERS - len(traces.replayed)
+    assert first_sets and set(first_sets) == {0}
+    offloaded = [index for index in range(LAYERS) if index not in resident_layers]
+    uploads = [entry for entry in fake.log if entry[0] == "upload"]
+    assert [entry[1] for entry in uploads] == offloaded * len(first_sets)
+    # with the first set pinned the k-th offloaded layer of every group lands in set k % 2 (the bodies' binding)
+    assert [entry[2] for entry in uploads] == [f"w01-set{rank % 2}" for rank in range(len(offloaded))] * len(first_sets)

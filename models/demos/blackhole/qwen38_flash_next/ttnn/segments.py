@@ -54,7 +54,7 @@ import os
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Iterator, Sequence
 
 import torch
 
@@ -586,7 +586,11 @@ class Qwen38UntrackedEagerScope:
       DRAM, L1 and L1 small equal the entry snapshot's, else :class:`Qwen38SegmentError`.
 
     ``enabled=False`` is a pass-through (no snapshot, no scope).  ``stats``: the live unsafe ids at entry (a non-zero
-    count keeps every deallocation's O(traces) erase, scope or not), the checks and their host time."""
+    count keeps every deallocation's O(traces) erase, scope or not), the checks and their host time.
+
+    ``allowed_trace_ids`` (W25): traces the body may replay -- the streamed prefill's slab bodies
+    (``slab_traces.Qwen38SlabTraces``), whose scratch lives in an arena reserved for them for the chain's life, so no
+    allocation made inside the scope can be where they write."""
 
     def __init__(
         self,
@@ -595,8 +599,10 @@ class Qwen38UntrackedEagerScope:
         label: str = "eager",
         enabled: bool = True,
         clock_ns: Callable[[], int] = time.perf_counter_ns,
+        allowed_trace_ids: Sequence[Any] = (),
     ) -> None:
         self.mesh_device = mesh_device
+        self.allowed_trace_ids = frozenset(allowed_trace_ids)
         self.label = label
         self.enabled = bool(enabled)
         self.clock_ns = clock_ns
@@ -629,6 +635,9 @@ class Qwen38UntrackedEagerScope:
             pop_corruptible_allocation_scope(self.mesh_device)
 
     def _refuse_replay(self, mesh_device, trace_id, *args, **kwargs) -> None:
+        if trace_id in self.allowed_trace_ids:
+            self.stats["allowed_replays"] = self.stats.get("allowed_replays", 0) + 1
+            return self._replay(mesh_device, trace_id, *args, **kwargs)
         raise Qwen38SegmentError(
             f"trace replay {trace_id!r} inside the untracked eager scope {self.label!r}: run replays before or after it"
         )

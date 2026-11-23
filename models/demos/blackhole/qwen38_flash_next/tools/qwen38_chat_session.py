@@ -58,6 +58,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn import mtp_v2
 from models.demos.blackhole.qwen38_flash_next.ttnn import qsa as qsa_module
 from models.demos.blackhole.qwen38_flash_next.ttnn import qsa_paged
 from models.demos.blackhole.qwen38_flash_next.ttnn import segments as segments_module
+from models.demos.blackhole.qwen38_flash_next.ttnn import slab_traces as slab_traces_module
 from models.demos.blackhole.qwen38_flash_next.ttnn.bf4 import (
     BF4_TILE_BYTES,
     BLACKHOLE_RING_SIZES,
@@ -2099,6 +2100,8 @@ class Qwen38TracedChain:
     slab_states: tuple | None = None
     slab_trace_id: int | None = None
     slab_capture_ms: float = 0.0
+    # W25: the streamed prefill's captured slab bodies (ttnn/slab_traces.py; the eager TP1 / TP2 chain), or None
+    slab_traces: Any = None
     # The GDN state re-anchor the chunk trace was captured with (every chunk replay commits through it).
     chunk_gdn_step_anchor: bool = False
     sampling: sampling_step.Qwen38SamplingChainExtension | None = None
@@ -2453,7 +2456,14 @@ class Qwen38TracedChain:
         has_features = features is not None and bool(int(features.shape[0]))
         streamed = not has_features and rows >= getattr(self.prefill_runner, "min_rows", float("inf"))
         enabled = TRACE_ALLOC_TRACKING and streamed and not self.streamed_prefill_tracked and bool(self.trace_ids())
-        return segments_module.Qwen38UntrackedEagerScope(self.mesh, label="streamed prefill", enabled=enabled)
+        slab_traces = getattr(self, "slab_traces", None)
+        return segments_module.Qwen38UntrackedEagerScope(
+            self.mesh,
+            label="streamed prefill",
+            enabled=enabled,
+            # W25: the slab bodies replay inside it (their scratch is the arena reserved for them)
+            allowed_trace_ids=() if slab_traces is None else slab_traces.trace_ids(),
+        )
 
     # -- the MTP pass loop primitives (mtp chains) ---------------------------------------------
 
@@ -3798,6 +3808,34 @@ class Qwen38TracedChain:
                     chain.streamed_warm["score_width_warm_form"] = width_warm
                     chain.streamed_warm["score_width_seconds"] = (clock_ns() - widths_started_ns) / 1e9
                     marker("after-chat-slab-width-warm")
+                # W25: the slab forms' layer bodies as traces (ttnn/slab_traces.py), captured after the warm passes
+                # (every program compiled) and before the decode captures; their arena and trace buffers come out of
+                # the slab workspace the residency plan kept.
+                trace_rows = slab_traces_module.slab_trace_rows_from_env(slab_forms) if slab_forms else ()
+                if trace_rows:
+                    marker("before-chat-slab-trace-captures")
+                    keys = [(layer.namespace.value, layer.layer_index) for layer in model.layers]
+                    if chain_mtp is not None and chain_mtp.chunk_extension is not None:
+                        mtp_layer = chain_mtp.chunk_extension.alignment.layer
+                        keys.append((mtp_layer.namespace.value, mtp_layer.layer_index))
+                    chain.slab_traces = slab_traces_module.Qwen38SlabTraces.capture(
+                        model,
+                        mesh,
+                        state,
+                        getattr(chain, "slab_states", None) or getattr(chain, "slab_state", None),
+                        runner.streamer,
+                        keys=keys,
+                        rows=trace_rows,
+                        clock_ns=clock_ns,
+                        sample=os.environ.get("QWEN38_SLAB_TRACE_SAMPLE", "") == "1",
+                    )
+                    synchronize()
+                    if chain.expert_residency is not None:
+                        chain.expert_residency["slab_traces"] = chain.slab_traces.summary()
+                    marker(
+                        "after-chat-slab-trace-captures-"
+                        + json.dumps(chain.slab_traces.summary(), separators=(",", ":"))
+                    )
             if chain_mtp is not None and not segmented_decode:
                 # U6: the eager decode runs the pass loop's forms eagerly; the stand-ins take the captured outputs'
                 # places (the traced decode captures them as segmented traces after its own: capture_segmented_mtp).
@@ -4126,6 +4164,9 @@ class Qwen38TracedChain:
         mesh = self.mesh
         ttnn.synchronize_device(mesh)
         if self.eager:
+            if self.slab_traces is not None:  # W25: before the slot sets their bodies read
+                self.slab_traces.release()
+                self.slab_traces = None
             streamer = getattr(self.prefill_runner, "streamer", None)
             if streamer is not None:  # the streamed prefill's two slot sets (detach_streamed_prefill's release)
                 streamer.close()

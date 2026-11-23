@@ -5,9 +5,12 @@
 
 ``residual [1, 4, rows, H/TP] + block_output [1, 1, rows, H/TP] * injection [1, 1, rows, 4]`` (bf16 TILE; 640 wide at
 TP4), bitwise equal to the ``reshape / permute -> multiply -> add`` chain of ``Qwen38TTNNGatedResidual.write`` /
-``write_rows``. Rows 1..32 (one tile row) only; more rows keep the chain. One output tile per core at TP4 (80 tiles); at
-TP2 / TP1 the 160 / 320 tiles split over the compute grid (the kernels loop over a core's units), and the reader reads
-the injection tile once per core instead of once per unit (``staged``; the TP4 program is unchanged).
+``write_rows``. Rows 1..32 (one tile row), or any whole number of tile rows (the 128-row chunk, the prefill slabs:
+the ``GR_WRITE_ROWS`` form, W26). One output tile per core at TP4 (80 tiles); at TP2 / TP1 the 160 / 320 tiles split
+over the compute grid (the kernels loop over a core's units), and the reader reads the injection tile once per core
+instead of once per unit (``staged``; the TP4 program is unchanged). The rows form runs ``row_tiles x 80`` units (TP4)
+in row-major order over the grid, staged, re-reading the injection tile when a core's run enters the next tile row;
+every output tile is the one-row program's arithmetic on that tile.
 """
 
 from __future__ import annotations
@@ -52,13 +55,19 @@ def _expect(tensor, shape: tuple[int, ...], label: str) -> None:
         )
 
 
+ROWS_DEFINE = "GR_WRITE_ROWS"
+
+
 def rows_of(block_output, residual, injection) -> int:
-    """The valid rows (1..32, one tile row) of the three operands, whose shapes must agree."""
+    """The valid rows of the three operands, whose shapes must agree: 1..32 (one tile row), or a whole number of tile
+    rows (the rows form)."""
 
     rows = int(residual.shape[2])
-    if not 1 <= rows <= fp.TILE or int(residual.padded_shape[2]) != fp.TILE:
+    one_row = 1 <= rows <= fp.TILE and int(residual.padded_shape[2]) == fp.TILE
+    if not one_row and not (rows > fp.TILE and rows % fp.TILE == 0):
         raise ValueError(
-            f"gr_write takes one tile row (1..{fp.TILE} rows), got {rows} padded {int(residual.padded_shape[2])}"
+            f"gr_write takes one tile row (1..{fp.TILE} rows) or whole tile rows, got {rows} padded "
+            f"{int(residual.padded_shape[2])}"
         )
     _expect(residual, (1, BRANCHES, rows, LOCAL_HIDDEN), "residual")
     _expect(block_output, (1, 1, rows, LOCAL_HIDDEN), "block output")
@@ -73,16 +82,27 @@ def staged(work) -> bool:
     return max(w.count for w in work) > 1
 
 
+def row_tiles_of(residual) -> int:
+    """1 for the one-tile-row form, else the operand's tile rows (the rows form)."""
+
+    rows = int(residual.shape[2])
+    return 1 if rows <= fp.TILE else rows // fp.TILE
+
+
 def gr_write_program(block_output, residual, injection, output, *, cores: int) -> "ttnn.ProgramDescriptor":
-    work = fp.split_work(UNITS, residual.device(), cores=cores)
+    row_tiles = row_tiles_of(residual)
+    work = fp.split_work(UNITS * row_tiles, residual.device(), cores=cores)
     grid = fp.core_rectangle(work, residual.device())
     tile_bytes = fp.TILE_BYTES[ttnn.bfloat16]
     cbs = [fp.cb_descriptor(index, ttnn.bfloat16, tile_bytes, CB_PAGES, grid) for _name, index in CBS]
-    reader_named, reader_defines = NAMED, ()
-    if staged(work):
+    named, reader_named, reader_defines, writer_defines = NAMED, NAMED, (), ()
+    if row_tiles > 1:
+        named = dict(NAMED, row_tiles=row_tiles)
+        writer_defines = ((ROWS_DEFINE, "1"),)
+    if staged(work) or row_tiles > 1:
         cbs.append(fp.cb_descriptor(CB_INJECTION, ttnn.bfloat16, tile_bytes, 1, grid))
-        reader_named = dict(NAMED, cb_injection=CB_INJECTION, coef_pages=CB_PAGES)
-        reader_defines = ((STAGED_DEFINE, "1"),)
+        reader_named = dict(named, cb_injection=CB_INJECTION, coef_pages=CB_PAGES)
+        reader_defines = ((STAGED_DEFINE, "1"), *writer_defines)
     reader = fp.reader_kernel(
         KERNELS["reader"],
         grid,
@@ -108,7 +128,8 @@ def gr_write_program(block_output, residual, injection, output, *, cores: int) -
         grid,
         fp.accessor_args(output),
         [(w.core, [output.buffer_address(), w.start, w.count]) for w in work],
-        named=NAMED,
+        defines=writer_defines,
+        named=named,
     )
     compute = fp.compute_kernel(
         KERNELS["compute"], grid, [], [(w.core, [w.count]) for w in work], named=NAMED, fp32_dest=False
@@ -123,7 +144,7 @@ def gr_write(block_output, residual, injection, *, memory_config=ttnn.DRAM_MEMOR
     mesh = residual.device()
     output = fp.allocate((1, BRANCHES, rows, LOCAL_HIDDEN), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh, memory_config)
     grid = mesh.compute_with_storage_grid_size()
-    cores = min(UNITS, grid.x * grid.y)
+    cores = min(UNITS * row_tiles_of(residual), grid.x * grid.y)
     fp.run_program(
         [block_output, residual, injection, output],
         gr_write_program(block_output, residual, injection, output, cores=cores),
@@ -160,12 +181,24 @@ def write_fused(module, block_output, state):
     return output
 
 
+ROWS_ENV = "QWEN38_GR_WRITE_ROWS"
+
+
+def rows_form_enabled(environ=None) -> bool:
+    """The rows form (more than one tile row) serves unless ``QWEN38_GR_WRITE_ROWS=0`` (then those keep the chain)."""
+
+    environ = os.environ if environ is None else environ
+    return environ.get(ROWS_ENV, "1") != "0"
+
+
 def write_rows_fused(module, block_rows, state):
-    """``Qwen38TTNNGatedResidual.write_rows`` on the fused program for one tile row; more rows keep the chain."""
+    """``Qwen38TTNNGatedResidual.write_rows`` on the fused program: one tile row, or whole tile rows (the 128-row chunk
+    and the prefill slabs) unless ``QWEN38_GR_WRITE_ROWS=0``; anything else keeps the chain."""
 
     from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import TensorPlacement
 
-    if int(state.residual.shape[2]) > fp.TILE:
+    rows = int(state.residual.shape[2])
+    if rows > fp.TILE and (rows % fp.TILE or not module.__dict__.setdefault("_gr_write_rows", rows_form_enabled())):
         return type(module).write_rows(module, block_rows, state)
     module.mesh_contract.validate_tensor(state.injection, placement=TensorPlacement.REPLICATED)
     output = gr_write(block_rows, state.residual, state.injection)

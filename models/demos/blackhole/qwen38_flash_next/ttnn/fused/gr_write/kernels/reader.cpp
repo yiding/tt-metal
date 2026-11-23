@@ -11,6 +11,11 @@
 // Compile-time args: TensorAccessorArgs for block, residual, injection, chained from 0.
 // Runtime args: 0 block addr, 1 residual addr, 2 injection addr, 3 first unit, 4 units; unit u = (column u / branches,
 // branch u % branches).
+// GR_WRITE_ROWS (more than one tile row: the 128-row chunk and the prefill slabs; named row_tiles, staged): unit u is
+// tile row u / (branches * hidden_tiles) of the one-row unit u % (branches * hidden_tiles); the block page is
+// row * hidden_tiles + column, the residual page (branch * row_tiles + row) * hidden_tiles + column and the injection
+// page the row. The staged injection tile is re-read whenever a core's run crosses into the next tile row, and the
+// coefficient pages are re-copied from it, so every unit sees the bytes the one-row program's read would give it.
 
 #include <cstdint>
 
@@ -52,21 +57,53 @@ void kernel_main() {
     DataflowBuffer staged_tile(cb_injection);
     staged_tile.reserve_back(1);  // scratch for the whole program: never pushed
     const uint32_t staged_addr = staged_tile.get_write_ptr();
+#ifdef GR_WRITE_ROWS
+    noc.async_read(
+        injection,
+        staged_tile,
+        tile_bytes,
+        {.page_id = first_unit / (branches * hidden_tiles)},
+        {.offset_bytes = 0});
+#else
     noc.async_read(injection, staged_tile, tile_bytes, {.page_id = 0}, {.offset_bytes = 0});
+#endif
     noc.async_read_barrier();
     const CoreLocalMem<volatile uint16_t> source_words(staged_addr);
 #endif
+#ifdef GR_WRITE_ROWS
+    constexpr uint32_t row_tiles = get_named_compile_time_arg_val("row_tiles");
+    constexpr uint32_t row_units = branches * hidden_tiles;
+    uint32_t staged_row = first_unit / row_units;
+    uint32_t row_first_unit = first_unit;  // the first unit of this core's run in the staged row
+#endif
     for (uint32_t u = first_unit; u < first_unit + units; ++u) {
+#ifdef GR_WRITE_ROWS
+        const uint32_t row = u / row_units;
+        const uint32_t branch = (u % row_units) % branches;
+        const uint32_t column = (u % row_units) / branches;
+        if (row != staged_row) {
+            noc.async_read(injection, staged_tile, tile_bytes, {.page_id = row}, {.offset_bytes = 0});
+            noc.async_read_barrier();
+            staged_row = row;
+            row_first_unit = u;
+        }
+        const uint32_t block_page = row * hidden_tiles + column;
+        const uint32_t residual_page = (branch * row_tiles + row) * hidden_tiles + column;
+        const uint32_t fresh_unit = u - row_first_unit;
+#else
         const uint32_t branch = u % branches;
         const uint32_t column = u / branches;
+        const uint32_t block_page = column;
+        const uint32_t residual_page = hidden_tiles * branch + column;
+        const uint32_t fresh_unit = u - first_unit;
+#endif
         block_tile.reserve_back(1);
         residual_tile.reserve_back(1);
         injection_tile.reserve_back(1);
-        noc.async_read(block, block_tile, tile_bytes, {.page_id = column}, {.offset_bytes = 0});
-        noc.async_read(
-            residual, residual_tile, tile_bytes, {.page_id = hidden_tiles * branch + column}, {.offset_bytes = 0});
+        noc.async_read(block, block_tile, tile_bytes, {.page_id = block_page}, {.offset_bytes = 0});
+        noc.async_read(residual, residual_tile, tile_bytes, {.page_id = residual_page}, {.offset_bytes = 0});
 #ifdef GR_WRITE_STAGED_INJECTION
-        if (u - first_unit < coef_pages) {  // each page of the coefficient CB once; later units rewrite column 0 only
+        if (fresh_unit < coef_pages) {  // each page of the coefficient CB once; later units rewrite column 0 only
             noc.async_read(
                 CoreLocalMem<uint32_t>(staged_addr),
                 CoreLocalMem<uint32_t>(injection_tile.get_write_ptr()),

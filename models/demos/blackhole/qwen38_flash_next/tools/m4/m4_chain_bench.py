@@ -157,6 +157,8 @@ def main() -> None:
         log("ready", startup_seconds=report["startup_seconds"], resident=len(chain.expert_residency.get("resident", [])),
             memory=report["memory_after_open"])
         save()
+        from models.demos.blackhole.qwen38_flash_next.tools.resident_decode import program_cache_count
+
         experts = chain.construction.builder.expert_streamer
         routed = RoutedLog(experts.routed, out / "routing.jsonl")
         experts.routed = routed
@@ -192,7 +194,13 @@ def main() -> None:
                         "ms_per_token": None if not completion.tokens_per_second
                         else round(1000 / completion.tokens_per_second, 3),
                         **completion.as_dict(), "cpu_moe": routed.take(),
+                        # W25: no program may compile after the open's captures (the chain forbids misses)
+                        "program_cache_entries": program_cache_count(mesh),
+                        "open_program_cache_entries": getattr(chain, "program_cache_entries", None),
                     }
+                    stats = getattr(getattr(chain, "prefill_runner", None), "last_stats", None)
+                    if stats is not None:
+                        entry["streamed"] = stats.summary()
                     if rep == 0:
                         entry["text"] = template.tokenizer.decode(completion.token_ids)
                         if spec.get("needle_code"):

@@ -92,6 +92,18 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.model import GENERIC_HEAD_LAY
 # layers' routed experts on the CPU serves it).
 STREAMED_PREFILL_VARIABLE = "QWEN38_STREAMED_PREFILL"
 STREAMED_PREFILL_MODULE = "models.demos.blackhole.qwen38_flash_next.ttnn.streamed_prefill"
+# W25: how the chain's open compiles the slab selection's other score widths (W24's position-bounded slab selection):
+# ``targeted`` (default: the width-dependent programs only, streamed_prefill.warm_slab_score_widths) or ``full`` (W24:
+# the streamed warm prompt once per width).
+SLAB_WIDTH_WARM_ENV = "QWEN38_SLAB_WIDTH_WARM"
+SLAB_WIDTH_WARM_FORMS = ("targeted", "full")
+
+
+def slab_width_warm_from_env() -> str:
+    value = os.environ.get(SLAB_WIDTH_WARM_ENV, "").strip().lower() or SLAB_WIDTH_WARM_FORMS[0]
+    if value not in SLAB_WIDTH_WARM_FORMS:
+        raise ValueError(f"{SLAB_WIDTH_WARM_ENV} must be one of {SLAB_WIDTH_WARM_FORMS}, got {value!r}")
+    return value
 
 
 # The hybrid chain's slab forms with the streamed prefill: a 2048-row slab, the 512-row one for the remainder
@@ -3747,16 +3759,29 @@ class Qwen38TracedChain:
                 chain.reset_and_seed(SEED_TOKEN_ID)
                 # W24: the position-bounded slab selection scores each slab at a width bucket of its position
                 # (qsa.slab_score_widths, the last the allocated row); the warm above starts at position 0 (the
-                # first bucket), so every other bucket runs the same warm prompt with that width forced (its
-                # selection programs compile here: no program may compile after the decode captures). The streamed
-                # forms' other programs are cache hits.
+                # first bucket), so every other bucket's programs compile here (no program may compile after the
+                # decode captures). W25: only the width-dependent ones -- the slab's QSA inputs derived at the width
+                # and the slab selection, on one QSA layer per state form (streamed_prefill.warm_slab_score_widths);
+                # QWEN38_SLAB_WIDTH_WARM=full runs W24's form instead (the warm prompt again per width).
                 if slab_forms:
                     allocated_blocks = int(model.allocated_context) // qsa_module.COMPRESS_RATIO
                     narrower = list(qsa_module.slab_score_widths(allocated_blocks)[1:])
+                    width_warm = slab_width_warm_from_env()
                     marker("before-chat-slab-width-warm")
+                    marker(f"chat-slab-width-warm-{width_warm}-{len(narrower)}")
                     widths_started_ns = clock_ns()
+                    if width_warm == "targeted" and narrower:
+                        chain.streamed_warm["score_width_warm"] = streamed_prefill.warm_slab_score_widths(
+                            model,
+                            mesh,
+                            state,
+                            getattr(chain, "slab_states", None) or getattr(chain, "slab_state", None),
+                            narrower,
+                            mtp=None if chain_mtp is None else chain_mtp.long_chunk_extension,
+                        )
+                        synchronize()
                     try:
-                        for width in narrower:
+                        for width in narrower if width_warm == "full" else ():
                             runner.score_blocks_override, runner.cover_forms = width, cover
                             chain.chunk_prefill(
                                 warm_tokens_streamed,
@@ -3770,6 +3795,7 @@ class Qwen38TracedChain:
                     finally:
                         runner.score_blocks_override, runner.cover_forms = None, False
                     chain.streamed_warm["score_widths"] = list(narrower)
+                    chain.streamed_warm["score_width_warm_form"] = width_warm
                     chain.streamed_warm["score_width_seconds"] = (clock_ns() - widths_started_ns) / 1e9
                     marker("after-chat-slab-width-warm")
             if chain_mtp is not None and not segmented_decode:

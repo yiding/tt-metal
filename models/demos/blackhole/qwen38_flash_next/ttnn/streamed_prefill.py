@@ -470,6 +470,62 @@ def _score_blocks(model, item: Qwen38StreamedPass, override: int | None = None) 
     return qsa_module.slab_score_blocks(item.position, item.rows, blocks)
 
 
+def slab_width_warm_targets(model, state, *, mtp=None, rows: int | None = None) -> list[tuple[Any, Any]]:
+    """The ``(QSA module, its generic attention state)`` pairs whose slab selection a width warm runs: one backbone
+    QSA layer (every backbone QSA layer runs the same programs: the same shapes on the same paged / flat state form)
+    and, with MTP drafting whose 128-row twin holds a whole-slab state of ``rows`` rows, the MTP layer (its own state
+    form)."""
+
+    qsa_layers = [index for index, layer in enumerate(model.layers) if layer.layer_type is Qwen38TTNNLayerType.QSA]
+    if not qsa_layers:
+        return []
+    first = qsa_layers[0]
+    targets = [(model.layers[first].attention, state.layers[first].attention)]
+    whole = getattr(mtp, "has_slab_layer_state", None)
+    if mtp is not None and callable(whole) and (rows is None or whole(rows)):
+        targets.append((mtp.alignment.layer.attention, mtp.alignment.generic_state.attention))
+    return targets
+
+
+def warm_slab_score_widths(model, mesh, state, slab_state, widths: Sequence[int], *, mtp=None) -> dict[str, Any]:
+    """W25: compile the width-dependent programs of the position-bounded slab selection (W24) for each score width in
+    ``widths`` without a prefill: per slab form and width, the slab's QSA chunk inputs derived at that width
+    (``qsa.derive_qsa_chunk_inputs``: the cut arange row and the hoisted block masks) and the slab selection
+    (``_sparse_indices_slab``: the indexer's logical k, the score slices and concat, the TP sum's all-gather, the mask,
+    the block top-k), on one backbone QSA layer and the MTP layer (:func:`slab_width_warm_targets`) with a zero index
+    query. Everything else in a slab pass is width-independent (compiled by the open's streamed warm prompt).
+
+    Changes no state: the selection reads the index cache and the page table only; its output and the derived inputs
+    are released. Returns ``{"widths", "forms", "selections"}``."""
+
+    from models.demos.blackhole.qwen38_flash_next.ttnn.qsa import INDEX_HEAD_DIM, INDEX_QUERY_HEADS_PER_DEVICE
+
+    forms = _slab_forms(slab_state)
+    selections = 0
+    scalar = _scalar_uint32(mesh, 0)
+    try:
+        for form in forms:
+            rows = int(form.rows)
+            constants = form.qsa_chunk_constants
+            for module, attention_state in slab_width_warm_targets(model, state, mtp=mtp, rows=rows):
+                query = module._allocate_replicated_tile_zeros((1, INDEX_QUERY_HEADS_PER_DEVICE, rows, INDEX_HEAD_DIM))
+                try:
+                    for width in widths:
+                        chunk = qsa_module.derive_qsa_chunk_inputs(
+                            scalar, model.qsa_position_constants, constants, score_blocks=int(width)
+                        )
+                        try:
+                            ttnn.deallocate(module._sparse_indices_slab(query, attention_state, chunk, constants))
+                        finally:
+                            chunk.deallocate()
+                        selections += 1
+                finally:
+                    ttnn.deallocate(query)
+    finally:
+        ttnn.deallocate(scalar)
+    return {"widths": [int(width) for width in widths], "forms": [int(form.rows) for form in forms], "selections": selections}
+
+
 def _scalar_uint32(mesh, value: int):
     return ttnn.from_torch(
         torch.full((1, 1, 1, 1), int(value), dtype=torch.int64).to(torch.uint32),
@@ -1342,4 +1398,6 @@ __all__ = [
     "plan_cover_passes",
     "plan_passes",
     "streamed_prefill_runner",
+    "slab_width_warm_targets",
+    "warm_slab_score_widths",
 ]

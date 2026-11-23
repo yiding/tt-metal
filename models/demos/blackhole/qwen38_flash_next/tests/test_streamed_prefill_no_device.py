@@ -782,3 +782,73 @@ def test_runner_slab_score_widths_follow_the_position_and_the_open_override(monk
     runner.score_blocks_override = blocks  # the allocated width: no narrowing
     runner(chain, list(range(600)), start_position=0, ple_context=None, forced_step=lambda t, c: c)
     assert {width for chunk, width in widths if chunk == slab.qsa_chunk_constants} == {None}
+
+
+def test_width_warm_runs_the_width_dependent_selection_per_form_width_and_state_form(monkeypatch) -> None:
+    """W25: the open's targeted width warm derives each slab form's QSA inputs at every given width and runs the slab
+    selection on one backbone QSA layer and the MTP layer (whole-slab form only for the rows it holds), with a zero
+    index query of the form's rows; it releases everything it allocates and writes no state."""
+
+    fake = FakeTTNN()
+    monkeypatch.setattr(streamed_module, "ttnn", fake)
+    monkeypatch.setattr(streamed_module, "replicate_tensor_2d_mesh_mapper", lambda mesh: "replicate")
+    derived: list = []
+
+    def derive(scalar, constants, chunk, score_blocks=None):
+        inputs = SimpleNamespace(chunk=chunk, score_blocks=score_blocks, freed=False)
+        inputs.deallocate = lambda: setattr(inputs, "freed", True)
+        derived.append(inputs)
+        return inputs
+
+    monkeypatch.setattr(streamed_module.qsa_module, "derive_qsa_chunk_inputs", derive)
+    selections: list = []
+
+    class FakeQSA:
+        def __init__(self, name) -> None:
+            self.name = name
+
+        def _allocate_replicated_tile_zeros(self, shape):
+            return ("query", self.name, shape)
+
+        def _sparse_indices_slab(self, query, state, chunk, constants):
+            assert chunk is derived[-1] and not chunk.freed and constants == chunk.chunk
+            selections.append((self.name, query[2][2], state, chunk.score_blocks))
+            return ("ids", self.name)
+
+    def layer(index):
+        qsa = index in QSA_LAYERS
+        return SimpleNamespace(
+            layer_type=Qwen38TTNNLayerType.QSA if qsa else Qwen38TTNNLayerType.GDN,
+            attention=FakeQSA(f"L{index}") if qsa else None,
+        )
+
+    model = SimpleNamespace(layers=[layer(index) for index in range(LAYERS)], qsa_position_constants="positions")
+    state = SimpleNamespace(layers=[SimpleNamespace(attention=f"state-L{index}") for index in range(LAYERS)])
+    mtp = SimpleNamespace(
+        has_slab_layer_state=lambda rows: rows == 2048,
+        alignment=SimpleNamespace(
+            layer=SimpleNamespace(attention=FakeQSA("mtp")), generic_state=SimpleNamespace(attention="state-mtp")
+        ),
+    )
+    slabs = [SimpleNamespace(rows=rows, qsa_chunk_constants=f"constants-{rows}") for rows in (512, 2048)]
+    summary = streamed_module.warm_slab_score_widths(model, "mesh", state, slabs, [8192, 12288], mtp=mtp)
+    first = min(QSA_LAYERS)
+    assert selections == [
+        (f"L{first}", 2048, f"state-L{first}", 8192),
+        (f"L{first}", 2048, f"state-L{first}", 12288),
+        ("mtp", 2048, "state-mtp", 8192),
+        ("mtp", 2048, "state-mtp", 12288),
+        (f"L{first}", 512, f"state-L{first}", 8192),
+        (f"L{first}", 512, f"state-L{first}", 12288),
+    ]
+    assert summary == {"widths": [8192, 12288], "forms": [2048, 512], "selections": 6}
+    assert all(inputs.freed for inputs in derived)
+    freed = [entry[1] for entry in fake.log if entry[0] == "free"]
+    assert freed.count(("ids", f"L{first}")) == 4 and freed.count(("ids", "mtp")) == 2
+    assert sum(1 for tensor in freed if isinstance(tensor, tuple) and tensor[0] == "query") == 3
+    assert sum(1 for tensor in freed if isinstance(tensor, tuple) and tensor[0] == "tensor") == 1  # the scalar
+    assert not [entry for entry in fake.log if entry[0] in ("copy", "upload")]  # no state written
+    # no MTP drafting: the backbone layer only
+    selections.clear()
+    streamed_module.warm_slab_score_widths(model, "mesh", state, slabs[1], [8192])
+    assert selections == [(f"L{first}", 2048, f"state-L{first}", 8192)]

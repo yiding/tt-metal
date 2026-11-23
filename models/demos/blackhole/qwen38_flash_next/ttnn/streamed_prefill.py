@@ -457,6 +457,19 @@ def group_passes(passes: Sequence[Qwen38StreamedPass], max_rows: int | None) -> 
     return groups
 
 
+def _score_blocks(model, item: Qwen38StreamedPass, override: int | None = None) -> int | None:
+    """A slab pass's QSA score width (``qsa.slab_score_blocks`` of its position: the slab path bounded by the position
+    instead of the allocated context); None for the chunk forms. ``override`` (the runner's
+    ``score_blocks_override``: the open's width warm) forces the width of every slab pass."""
+
+    if item.kind != "slab":
+        return None
+    blocks = int(model.allocated_context) // qsa_module.COMPRESS_RATIO
+    if override is not None:
+        return None if int(override) == blocks else int(override)
+    return qsa_module.slab_score_blocks(item.position, item.rows, blocks)
+
+
 def _scalar_uint32(mesh, value: int):
     return ttnn.from_torch(
         torch.full((1, 1, 1, 1), int(value), dtype=torch.int64).to(torch.uint32),
@@ -556,6 +569,9 @@ class Qwen38StreamedPrefill:
         # warm plan over every full and padded form instead (``plan_cover_passes``: the chain's warm pass at open).
         self.pass_costs = pass_costs
         self.cover_forms = bool(cover_forms)
+        # Forces every slab pass's score width (``_score_blocks``): set only by the chain's open, which warms each
+        # width of ``qsa.slab_score_widths`` (the position-bounded slab selection) before the decode captures.
+        self.score_blocks_override: int | None = None
         self.last_stats: Qwen38StreamedPrefillStats | None = None
 
     # ------------------------------------------------------------------ sizing
@@ -854,7 +870,10 @@ class Qwen38StreamedPrefill:
                         ple_rows = form.ple_rows
                     qsa_chunk = (
                         qsa_module.derive_qsa_chunk_inputs(
-                            scalars[index], model.qsa_position_constants, form.qsa_chunk_constants
+                            scalars[index],
+                            model.qsa_position_constants,
+                            form.qsa_chunk_constants,
+                            score_blocks=_score_blocks(model, item, getattr(self, "score_blocks_override", None)),
                         )
                         if qsa
                         else None
@@ -930,7 +949,13 @@ class Qwen38StreamedPrefill:
         if item.kind == "slab" and callable(whole) and whole(item.rows):
             self.long_mtp.write_whole_slab_tokens(model, item.chunk_state, ahead)
             self.long_mtp.forward_slab(
-                model, residual, slab_state=item.chunk_state, rope_rows=rope, position_scalar=scalar, padding=padding
+                model,
+                residual,
+                slab_state=item.chunk_state,
+                rope_rows=rope,
+                position_scalar=scalar,
+                padding=padding,
+                score_blocks=_score_blocks(model, item, getattr(self, "score_blocks_override", None)),
             )
             return
         if item.kind == "slab":
@@ -1190,6 +1215,7 @@ def streamed_prefill_runner(
             pass_costs=runner.pass_costs,  # read per call: the chain's open may turn padding off
             cover_forms=runner.cover_forms,
         )
+        prefill.score_blocks_override = getattr(runner, "score_blocks_override", None)  # the open's width warm (W24)
         result = prefill.run(
             token_ids,
             start_position=start_position,
@@ -1241,6 +1267,7 @@ def streamed_prefill_runner(
     runner.cutoff = cutoff
     runner.pass_costs = costs
     runner.cover_forms = False
+    runner.score_blocks_override = None
     return runner
 
 

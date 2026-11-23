@@ -213,7 +213,9 @@ def setup(monkeypatch):
     monkeypatch.setattr(
         streamed_module.qsa_module,
         "derive_qsa_chunk_inputs",
-        lambda scalar, constants, chunk: SimpleNamespace(scalar=scalar, deallocate=lambda: None),
+        lambda scalar, constants, chunk, score_blocks=None: SimpleNamespace(
+            scalar=scalar, score_blocks=score_blocks, deallocate=lambda: None
+        ),
     )
     selectors = itertools.count()
     monkeypatch.setattr(
@@ -600,7 +602,7 @@ class FakeMTPExtension:
         assert len(tokens) == slab_state.rows and slab_state.rows in self.whole_rows
         self.pending = tuple(tokens)
 
-    def forward_slab(self, model, residual, *, slab_state, rope_rows, position_scalar, padding=None):
+    def forward_slab(self, model, residual, *, slab_state, rope_rows, position_scalar, padding=None, score_blocks=None):
         packed = self._enter()
         self.log.append(("mtp-whole", slab_state.rows, self.pending, residual, packed, padding))
 
@@ -741,3 +743,42 @@ def test_the_runner_passes_the_mtp_extensions_to_both_forms(monkeypatch, setup) 
     result = runner(chain, list(range(256)), start_position=0, ple_context=None, forced_step=lambda t, c: c,
                     following_token=5)
     assert result.position == 256 and [entry[0] for entry in log].count("mtp-rows") == 2
+
+
+def test_runner_slab_score_widths_follow_the_position_and_the_open_override(monkeypatch, setup) -> None:
+    """W24: a slab pass derives its QSA inputs at ``qsa.slab_score_blocks`` of its position (None: the allocated row);
+    the runner's ``score_blocks_override`` (the chain open's width warm) reaches every slab pass of the next call."""
+
+    fake, world, model = setup
+    streamer, _ = make_streamer(monkeypatch, fake, ())
+    short, long, slab = chunk_states()
+    widths = []
+    monkeypatch.setattr(
+        streamed_module.qsa_module,
+        "derive_qsa_chunk_inputs",
+        lambda scalar, constants, chunk, score_blocks=None: (
+            widths.append((chunk, score_blocks)) or SimpleNamespace(deallocate=lambda: None)
+        ),
+    )
+    monkeypatch.setattr(streamed_module.qsa_module, "SLAB_SCORE_BOUND", True)
+    monkeypatch.setattr(streamed_module.qsa_module, "TOPK_BOUND", True)
+    chain = SimpleNamespace(
+        built_target=SimpleNamespace(model=model), mesh="mesh", state=SimpleNamespace(layers=[None] * LAYERS),
+        chunk_state=short, long_chunk_state=long, slab_state=slab,
+    )
+    runner = streamed_module.streamed_prefill_runner(streamer, min_rows=256)
+    blocks = model.allocated_context // streamed_module.qsa_module.COMPRESS_RATIO
+    expected = streamed_module.qsa_module.slab_score_blocks(0, 256, blocks)
+    assert expected < blocks
+    runner(chain, list(range(600)), start_position=0, ple_context=None, forced_step=lambda t, c: c)
+    slab_widths = {width for chunk, width in widths if chunk == slab.qsa_chunk_constants}
+    assert slab_widths == {expected}
+    assert {width for chunk, width in widths if chunk != slab.qsa_chunk_constants} == {None}
+    widths.clear()
+    runner.score_blocks_override = 2 * expected
+    runner(chain, list(range(600)), start_position=0, ple_context=None, forced_step=lambda t, c: c)
+    assert {width for chunk, width in widths if chunk == slab.qsa_chunk_constants} == {2 * expected}
+    widths.clear()
+    runner.score_blocks_override = blocks  # the allocated width: no narrowing
+    runner(chain, list(range(600)), start_position=0, ple_context=None, forced_step=lambda t, c: c)
+    assert {width for chunk, width in widths if chunk == slab.qsa_chunk_constants} == {None}

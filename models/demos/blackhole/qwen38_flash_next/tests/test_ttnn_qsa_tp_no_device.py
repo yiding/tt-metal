@@ -511,6 +511,50 @@ def test_tp_prefill_then_generic_decode_matches_the_oracle(fake, plan: str) -> N
     qsa.release_generic_state(state)
 
 
+def test_tp_slab_score_width_is_bitwise_the_allocated_row(fake) -> None:
+    """W24: a slab's selection on the first ``score_blocks`` columns (SLAB_SCORE_BOUND: narrowed scores, masks and
+    top-k, the indexer bounded by its score block's top-k bound) gives the allocated row's outputs and caches bitwise."""
+
+    passes, width = [(512, 0), (512, 512)], BLOCKS // 2
+    assert all(qsa_module.topk_bound_value(start + rows - 1, BLOCKS) <= width for rows, start in passes)
+    runs = []
+    for score_blocks in (None, width):
+        layer = _Layer(sum(rows for rows, _ in passes))
+        qsa = layer.qsa
+        state = qsa.allocate_generic_state()
+        constants = Qwen38TTNNQSAChunkConstants.build(layer.mesh, layer.contract, BLOCKS, rows=512)
+        chunk_state = qsa.allocate_chunk_state(512)
+        outputs = []
+        for rows, start in passes:
+            chunk = derive_qsa_chunk_inputs(
+                u32_scalar(start), layer.position_constants, constants, score_blocks=score_blocks
+            )
+            assert chunk.score_blocks == score_blocks
+            block_positions = [min(start + 4 * i, start + rows - 4) for i in range(constants.block_tiles * 32)]
+            output = qsa.forward_chunk_generic(
+                hidden_sharded(layer.hidden[:, start : start + rows]),
+                state,
+                chunk_state,
+                cos=layer.rope_rows(layer.cos, range(start, start + rows)),
+                sin=layer.rope_rows(layer.sin, range(start, start + rows)),
+                block_start_cos=layer.rope_rows(layer.cos, block_positions),
+                block_start_sin=layer.rope_rows(layer.sin, block_positions),
+                chunk=chunk,
+                constants=constants,
+            )
+            chunk.deallocate()
+            outputs.append(cat_shards(output))
+        caches = [shard.clone() for shard in state.compressed_index_cache.torch_shards()]
+        caches += [shard.clone() for shard in state.packed_kv_cache.torch_shards()]
+        runs.append((outputs, caches))
+        qsa.release_chunk_state(chunk_state)
+        qsa.release_generic_state(state)
+    (full, full_caches), (narrow, narrow_caches) = runs
+    for index, (want, got) in enumerate(zip(full, narrow)):
+        assert torch.equal(want, got), f"slab pass {index}: the narrowed selection changed the output"
+    assert all(torch.equal(want, got) for want, got in zip(full_caches, narrow_caches))
+
+
 def test_tp_slab_linears_over_row_blocks_are_the_one_call(fake) -> None:
     """A slab linear whose per-core output block outgrows L1 runs over row blocks: the same rows, bitwise. On the fake's
     11 x 10 grid the 1024-row query-gate projection splits at TP1 (39-tile columns) and stays one call at TP2/TP4."""

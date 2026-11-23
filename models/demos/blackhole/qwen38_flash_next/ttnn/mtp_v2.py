@@ -3423,13 +3423,22 @@ class Qwen38TTNNMTPChunkExtension:
         self._write_rows(model, token_ids, None, slab_state.token_row, slab_state.feature_rows)
 
     def forward_slab(
-        self, model: Qwen38TTNNTextModel, residual_rows, *, slab_state, rope_rows, position_scalar, padding=None
+        self,
+        model: Qwen38TTNNTextModel,
+        residual_rows,
+        *,
+        slab_state,
+        rope_rows,
+        position_scalar,
+        padding=None,
+        score_blocks: int | None = None,
     ):
         """The MTP layer's rows of a whole slab in one pass of the layer (the whole-slab form): the slab state's token
         row (:meth:`write_whole_slab_tokens`) embedded, mixed with the slab's layer-47 residual rows (not consumed),
         through the layer's slab body with its slab chunk state, the slab's RoPE rows and QSA inputs derived from its
         position scalar. ``padding`` (a padded slab) is the backbone's; the QSA layer ignores it (its pad rows only
-        write cache rows past the prompt, as the backbone's QSA layers do)."""
+        write cache rows past the prompt, as the backbone's QSA layers do). ``score_blocks``: the slab's QSA score width
+        (``qsa.slab_score_blocks`` of its host position; None: the allocated row)."""
 
         rows = int(slab_state.rows)
         if not self.has_slab_layer_state(rows):
@@ -3444,7 +3453,9 @@ class Qwen38TTNNMTPChunkExtension:
         mixed = self.alignment.input_mixer.rows(spliced, residual_rows)
         _deallocate(spliced)
         constants = slab_state.qsa_chunk_constants
-        qsa_chunk = qsa_module.derive_qsa_chunk_inputs(position_scalar, model.qsa_position_constants, constants)
+        qsa_chunk = qsa_module.derive_qsa_chunk_inputs(
+            position_scalar, model.qsa_position_constants, constants, score_blocks=score_blocks
+        )
         try:
             out = self.alignment.layer.forward_chunk_generic(
                 mixed,

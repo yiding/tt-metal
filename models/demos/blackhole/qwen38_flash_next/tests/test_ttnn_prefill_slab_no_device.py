@@ -575,7 +575,7 @@ def test_qsa_slab_emulation_is_the_one_row_rule_per_row(position: int) -> None:
 
 def _qsa_fake_ttnn(monkeypatch, blocks: int):
     """A fake ttnn for the QSA slab selection: slice/concat alias like the real ones and ops refuse a freed input."""
-    freed, parts, bounds = [], [], []
+    freed, parts, bounds, indexer_calls = [], [], [], []
     u32, rm = "uint32", "row_major"
 
     def live(*tensors):
@@ -611,6 +611,7 @@ def _qsa_fake_ttnn(monkeypatch, blocks: int):
 
     fake_ttnn = SimpleNamespace(
         DRAM_MEMORY_CONFIG="dram",
+        TILE_SIZE=32,
         ROW_MAJOR_LAYOUT=rm,
         uint32=u32,
         bfloat16="bfloat16",
@@ -630,19 +631,21 @@ def _qsa_fake_ttnn(monkeypatch, blocks: int):
         bitwise_or=lambda lhs, rhs, **kwargs: made(lhs.shape, "sparse_indices", lhs, rhs),
         deallocate=freed.append,
         experimental=SimpleNamespace(
-            indexer_score_dsa=lambda query, cache, gate, **kwargs: made(
-                (1, 1, CHUNK_ROWS, blocks + CHUNK_ROWS), "local_scores", query, cache
-            ),
+            indexer_score_dsa=lambda query, cache, gate, **kwargs: indexer_calls.append((cache, kwargs))
+            or made((1, 1, CHUNK_ROWS, blocks + CHUNK_ROWS), "local_scores", query, cache),
             topk_large_indices=topk_large_indices,
         ),
     )
     monkeypatch.setattr(qsa_module, "ttnn", fake_ttnn)
-    return SimpleNamespace(freed=freed, parts=parts, bounds=bounds, live=live)
+    return SimpleNamespace(freed=freed, parts=parts, bounds=bounds, live=live, indexer_calls=indexer_calls)
 
 
+@pytest.mark.parametrize("score_blocks", [None, 32])
 @pytest.mark.parametrize("rows", [512, 1024, 2048])
-def test_qsa_slab_selection_never_frees_its_block_ids_before_use(monkeypatch, rows: int) -> None:
-    """Each top-k block-id part is freed exactly once, after the expansion reads it; nothing else is freed."""
+def test_qsa_slab_selection_never_frees_its_block_ids_before_use(monkeypatch, rows: int, score_blocks) -> None:
+    """Each top-k block-id part is freed exactly once, after the expansion reads it; nothing else is freed but the
+    narrowed flat cache (W24's score width: cut once per call, freed once). With a score width every indexer call
+    scores the narrowed cache from column ``score_blocks`` on and is bounded by its score block's top-k bound."""
     blocks, block_rows = 64, qsa_module.SLAB_SCORE_BLOCK_ROWS
     fake = _qsa_fake_ttnn(monkeypatch, blocks)
     owner = SimpleNamespace(
@@ -659,13 +662,14 @@ def test_qsa_slab_selection_never_frees_its_block_ids_before_use(monkeypatch, ro
     capacity, budget = qsa_module.SPARSE_INDEX_CAPACITY, qsa_module.TOKEN_BUDGET
     inputs = {
         "index_query": _AliasingTensor((1, 1, rows, qsa_module.INDEX_HEAD_DIM), "index_query"),
-        "cache": _AliasingTensor((1, 1, blocks, qsa_module.INDEX_HEAD_DIM), "cache"),
+        "cache": _AliasingTensor((1, 1, blocks + CHUNK_ROWS, qsa_module.INDEX_HEAD_DIM), "cache"),
         "keep": _AliasingTensor((1, 1, rows, capacity), "keep"),
         "fill": _AliasingTensor((1, 1, rows, capacity), "fill"),
         "offsets": _AliasingTensor((1, 1, rows, budget), "offsets"),
         "pad": _AliasingTensor((1, 1, rows, capacity - budget), "pad"),
     }
-    masks = tuple(_AliasingTensor((1, 1, block_rows, blocks), f"mask{i}") for i in range(rows // block_rows))
+    width = blocks if score_blocks is None else score_blocks
+    masks = tuple(_AliasingTensor((1, 1, block_rows, width), f"mask{i}") for i in range(rows // block_rows))
     # the per-score-block top-k search bounds (W3): passed in order, owned by the chunk inputs (never freed here)
     topk_bounds = tuple(_AliasingTensor((1, 1, 1, 1), f"topk_bound{i}") for i in range(rows // block_rows))
     result = qsa_module.Qwen38TTNNQSA._sparse_indices_slab(
@@ -677,8 +681,15 @@ def test_qsa_slab_selection_never_frees_its_block_ids_before_use(monkeypatch, ro
             row_keep_bits=inputs["keep"],
             row_fill=inputs["fill"],
             topk_valid_lengths=topk_bounds,
+            score_blocks=score_blocks,
+            score_arange_row=None,
         ),
-        SimpleNamespace(rows=rows, block_offsets_rows=inputs["offsets"], sentinel_pad_rows=inputs["pad"]),
+        SimpleNamespace(
+            rows=rows,
+            block_offsets_rows=inputs["offsets"],
+            sentinel_pad_rows=inputs["pad"],
+            arange_blocks_row=_AliasingTensor((1, 1, 1, blocks), "arange_blocks_row"),
+        ),
     )
     fake.live(result)
     assert result.shape == (1, 1, rows, capacity), result.shape
@@ -690,6 +701,20 @@ def test_qsa_slab_selection_never_frees_its_block_ids_before_use(monkeypatch, ro
     for part in fake.parts:
         times = sum(part is gone for gone in fake.freed)
         assert times == 1, (part.name, times)
+    assert len(fake.indexer_calls) == rows // qsa_module.CHUNK_ROWS
+    caches = {id(cache) for cache, _ in fake.indexer_calls}
+    assert len(caches) == 1
+    cache = fake.indexer_calls[0][0]
+    if score_blocks is None:
+        assert cache is inputs["cache"]
+    else:
+        assert cache is not inputs["cache"] and cache.shape == (1, 1, width + CHUNK_ROWS, qsa_module.INDEX_HEAD_DIM)
+        assert sum(cache is gone for gone in fake.freed) == 1
+    bounded = qsa_module.SLAB_SCORE_BOUND and qsa_module.INDEXER_BOUND and qsa_module.TOPK_BOUND
+    for call, (_, kwargs) in enumerate(fake.indexer_calls):
+        assert kwargs["chunk_start_idx"] == width
+        expected = topk_bounds[call * qsa_module.CHUNK_ROWS // block_rows] if bounded else None
+        assert kwargs.get("kv_len_tensor") is expected
 
 
 @pytest.mark.parametrize("rows", [512, 1024])

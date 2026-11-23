@@ -341,7 +341,8 @@ def test_whole_slab_form_runs_the_mtp_layer_once_per_slab_on_the_slab_states_buf
     monkeypatch.setattr(
         mtp_v2.qsa_module,
         "derive_qsa_chunk_inputs",
-        lambda scalar, position_constants, constants: derived.append((scalar, constants)) or qsa_inputs,
+        lambda scalar, position_constants, constants, score_blocks=None: derived.append((scalar, constants))
+        or qsa_inputs,
     )
     model.qsa_position_constants = "positions"
     alignment.input_mixer.calls.clear()

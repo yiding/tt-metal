@@ -132,6 +132,17 @@ TOPK_BOUND = os.environ.get("QWEN38_TOPK_BOUND", "1") != "0"
 # the bounded top-k, which stops at the bound; the scores below it are bitwise the full call's. Needs TOPK_BOUND (an
 # unbounded top-k would read the stale columns). ``QWEN38_INDEXER_BOUND=0`` scores the whole row (the A/B off switch).
 INDEXER_BOUND = os.environ.get("QWEN38_INDEXER_BOUND", "1") != "0"
+# Position-bounded slab selection (W24; [[2026-11-23 - q38fn prefill traces]]): the streamed prefill's slab scores,
+# their TP sum (all-gather), the causal block masks and the block top-k run over the first ``score_blocks`` columns of
+# the compressed block row -- the smallest multiple of ``QWEN38_SLAB_SCORE_GRANULE`` blocks (default 4096 = 16k tokens)
+# holding the slab's last-row top-k bound (:func:`slab_score_blocks`) -- instead of the allocated row, and each score
+# tile's indexer call is bounded on device by its score block's top-k bound (``kv_len_tensor``, as INDEXER_BOUND does
+# for the chunk forms). Bitwise: the block top-k reads only the columns below its bound (at most the width), its order
+# does not depend on the row width (W3), and every column below the bound is computed as before. Needs TOPK_BOUND.
+# ``QWEN38_SLAB_SCORE_BOUND=0`` keeps the allocated width (the A/B off switch).
+SLAB_SCORE_BOUND = os.environ.get("QWEN38_SLAB_SCORE_BOUND", "1") != "0"
+SLAB_SCORE_GRANULE_ENV = "QWEN38_SLAB_SCORE_GRANULE"
+DEFAULT_SLAB_SCORE_GRANULE = 4096
 # Key-split sparse_sdpa (M4 W7; [[2026-11-21 - q38fn sdpa split]]): every sparse_sdpa call passes num_key_splits, so a
 # query row's selected keys (up to TOKEN_BUDGET + tail, 65 chunks of 32) are dealt over that many cores at run time and
 # the partial softmax states merged up a tree (flash decode) instead of one core walking all chunks: 254 -> 44 us per
@@ -1260,6 +1271,42 @@ def topk_bound_value(last_position: int, blocks: int) -> int:
     return min(max((int(last_position) + 1) >> 2, BLOCK_TOPK), int(blocks))
 
 
+def slab_score_granule_from_env() -> int:
+    """``QWEN38_SLAB_SCORE_GRANULE``: the slab score width's granule in compressed blocks (a positive multiple of
+    SCORE_GATHER_PAGE: the TP sum's all-gather pages)."""
+
+    value = os.environ.get(SLAB_SCORE_GRANULE_ENV, "").strip()
+    granule = int(value) if value else DEFAULT_SLAB_SCORE_GRANULE
+    if granule <= 0 or granule % SCORE_GATHER_PAGE:
+        raise ValueError(f"{SLAB_SCORE_GRANULE_ENV} must be a positive multiple of {SCORE_GATHER_PAGE}, got {value!r}")
+    return granule
+
+
+def slab_score_blocks(position: int, rows: int, blocks: int, *, granule: int | None = None) -> int:
+    """The score width (compressed blocks) of a ``rows``-row slab at ``position`` (SLAB_SCORE_BOUND): its last row's
+    top-k bound (:func:`topk_bound_value`, the largest bound of its score blocks) rounded up to ``granule`` blocks and
+    capped at ``blocks`` (the allocated row; also the result when the bound is off)."""
+
+    if not (SLAB_SCORE_BOUND and TOPK_BOUND):
+        return int(blocks)
+    granule = slab_score_granule_from_env() if granule is None else int(granule)
+    bound = topk_bound_value(int(position) + int(rows) - 1, blocks)
+    return min(int(blocks), -(-bound // granule) * granule)
+
+
+def slab_score_widths(blocks: int, *, granule: int | None = None) -> tuple[int, ...]:
+    """Every score width :func:`slab_score_blocks` can return for an allocated row of ``blocks`` (ascending; the last is
+    ``blocks``): the chain warms each one at open, since its programs (the indexer's paged rows, the mask, the top-k
+    and the gather at that width) may not compile after the decode captures."""
+
+    blocks = int(blocks)
+    if not (SLAB_SCORE_BOUND and TOPK_BOUND):
+        return (blocks,)
+    granule = slab_score_granule_from_env() if granule is None else int(granule)
+    first = -(-min(BLOCK_TOPK, blocks) // granule) * granule
+    return tuple(sorted({min(blocks, width) for width in range(first, blocks + granule, granule)}))
+
+
 def _topk_bound_from_blocks(complete_blocks, blocks: int):
     """``min(max(complete_blocks, BLOCK_TOPK), blocks)`` on a UINT32 ``[1,1,1,1]`` (exact integer ops). The clamp keeps
     the bound inside the row for rows past the allocation (pad rows at its end), which the op would reject."""
@@ -1503,6 +1550,19 @@ class Qwen38HoistedMaskAdmission:
     slab_working_set_bytes: int | None
     reason: str
 
+    def admits(self, blocks: int) -> bool:
+        """The same decision for a narrower score width (SLAB_SCORE_BOUND): the masks of ``blocks`` columns within the
+        cap and, when the free DRAM was given, beside the slab's working set."""
+
+        if blocks == self.blocks:
+            return self.hoist
+        needed = hoisted_mask_bytes(self.rows, blocks)
+        if needed > self.limit_bytes:
+            return False
+        return self.free_bytes_per_device is None or self.free_bytes_per_device >= needed + int(
+            self.slab_working_set_bytes or 0
+        )
+
 
 def admit_hoisted_masks(
     rows: int,
@@ -1741,9 +1801,15 @@ class Qwen38TTNNQSAChunkInputs:
     # (``topk_valid_lengths``, the last row of each block). None / () search the whole allocated row.
     topk_valid_length: Any = None
     topk_valid_lengths: tuple[Any, ...] = ()
+    # The slab's score width (SLAB_SCORE_BOUND, host int): its scores, masks and top-k cover the first ``score_blocks``
+    # compressed blocks (:func:`slab_score_blocks`); None covers the allocated row. ``score_arange_row`` is the
+    # constants' ``arange_blocks_row`` cut to that width (UINT32 TILE ``[1,1,1,score_blocks]``; None at full width).
+    score_blocks: int | None = None
+    score_arange_row: Any = None
 
     def deallocate(self) -> None:
         _deallocate(
+            self.score_arange_row,
             self.kv_block_start,
             *self.block_index_i32,
             self.indexer_neg_mask,
@@ -1807,13 +1873,16 @@ def derive_qsa_chunk_inputs(
     chunk: Qwen38TTNNQSAChunkConstants,
     *,
     completed_blocks: int | None = None,
+    score_blocks: int | None = None,
 ) -> Qwen38TTNNQSAChunkInputs:
     """:func:`derive_qsa_position_inputs` for the rows of a chunk: the same exact UINT32 ops on the
     same-shape templates, with ``P`` the only broadcast operand (``pos = row_index + P``).  The staging
     and ring one-hots have no chunk form: the slab and the compressed blocks are written whole.
     ``completed_blocks`` is the number of compressed block indices derived (P // 4 + i): the chunk's (eight at 32
     rows, 32 at 128 rows: the default), or the two a verify pass can complete.  A slab's block masks are derived
-    here, once, when the chunk constants' hoist admission says so (``chunk.hoist_masks``)."""
+    here, once, when the chunk constants' hoist admission says so (``chunk.hoist_masks``).  ``score_blocks`` (a slab:
+    :func:`slab_score_blocks` of its host position) narrows its scores, masks and top-k to the row's first
+    ``score_blocks`` blocks (None or the allocated count: the whole row)."""
 
     _require_shape(position_scalar, (1, 1, 1, 1), "QSA position scalar")
     if position_scalar.dtype != ttnn.uint32 or position_scalar.layout != ttnn.ROW_MAJOR_LAYOUT:
@@ -1847,10 +1916,32 @@ def derive_qsa_chunk_inputs(
     complete_blocks_col = None
     slab = is_slab_rows(template_rows)
     block_masks: tuple[Any, ...] = ()
+    score_arange_row = None
+    if score_blocks is not None:
+        if not slab:
+            raise ValueError("a score width is a slab input")
+        # whole tiles, and whole all-gather pages past one page's width (_sum_pair_by_gather)
+        if (
+            type(score_blocks) is not int
+            or not 0 < score_blocks <= blocks
+            or score_blocks % ttnn.TILE_SIZE
+            or (2 * score_blocks >= 1 << 16 and score_blocks % SCORE_GATHER_PAGE)
+        ):
+            raise ValueError(
+                f"a slab's score width must be at most the allocated {blocks} blocks, whole tiles and (past "
+                f"{(1 << 15) - 1} columns) whole {SCORE_GATHER_PAGE}-column pages, got {score_blocks!r}"
+            )
+        if score_blocks == blocks:
+            score_blocks = None
     if slab:
         compressed_tile_i32, complete_blocks_col = _derive_slab_tile_inputs(position_scalar, chunk)
+        if score_blocks is not None:
+            score_arange_row = ttnn.slice(
+                chunk.arange_blocks_row, (0, 0, 0, 0), (1, 1, 1, score_blocks), memory_config=dram
+            )
+        mask_arange = chunk.arange_blocks_row if score_arange_row is None else score_arange_row
         admission = chunk.hoist_masks
-        if admission is not None and admission.hoist:
+        if admission is not None and admission.admits(blocks if score_blocks is None else score_blocks):
             # The masks depend on P and the row index only, so they are derived once per slab (bitwise the per-layer
             # derivation: the same function on the same operands) and read by all QSA layers.  The admission
             # (slab_hoisted_mask_admission, taken once with the chunk constants) leaves them to the layers past the
@@ -1861,7 +1952,7 @@ def derive_qsa_chunk_inputs(
                     f"derives {template_rows} x {blocks}"
                 )
             block_masks = tuple(
-                slab_block_mask(complete_blocks_col, chunk.arange_blocks_row, start, INDEXER_MASK_VALUE)
+                slab_block_mask(complete_blocks_col, mask_arange, start, INDEXER_MASK_VALUE)
                 for start in range(0, template_rows, SLAB_SCORE_BLOCK_ROWS)
             )
     elif template_rows == LONG_CHUNK_ROWS:
@@ -1954,7 +2045,10 @@ def derive_qsa_chunk_inputs(
         block_masks=block_masks,
         topk_valid_length=topk_valid_length,
         topk_valid_lengths=topk_valid_lengths,
+        score_blocks=score_blocks,
+        score_arange_row=score_arange_row,
     )
+    score_width = blocks if score_blocks is None else score_blocks
     for name, tensor, shape, dtype, layout in (
         ("kv_block_start", kv_block_start, (1, 1, 1, 1), u32, ttnn.ROW_MAJOR_LAYOUT),
         *(
@@ -1975,7 +2069,13 @@ def derive_qsa_chunk_inputs(
             else (("complete_blocks_col", complete_blocks_col, (1, 1, template_rows, 1), u32, ttnn.TILE_LAYOUT),)
         ),
         *(
-            (f"block_masks[{i}]", mask, (1, 1, SLAB_SCORE_BLOCK_ROWS, blocks), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT)
+            (
+                f"block_masks[{i}]",
+                mask,
+                (1, 1, SLAB_SCORE_BLOCK_ROWS, score_width),
+                ttnn.bfloat16,
+                ttnn.ROW_MAJOR_LAYOUT,
+            )
             for i, mask in enumerate(block_masks)
         ),
         ("row_keep_bits", row_keep_bits, (1, 1, template_rows, SPARSE_INDEX_CAPACITY), u32, ttnn.ROW_MAJOR_LAYOUT),
@@ -6054,11 +6154,25 @@ class Qwen38TTNNQSA:
                 f"hoisted QSA block masks are a slab form, one per {SLAB_SCORE_BLOCK_ROWS}-row score block; "
                 f"got {len(chunk.block_masks)} for {rows} rows"
             )
+        score_width = blocks if chunk.score_blocks is None else chunk.score_blocks
+        if chunk.score_blocks is not None and (not slab or not 0 < chunk.score_blocks < blocks):
+            raise ValueError(f"a score width is a slab input below the allocated {blocks} blocks, got {chunk.score_blocks}")
         expected = (
             ("kv_block_start", chunk.kv_block_start, (1, 1, 1, 1), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT),
             *(
-                (f"block_masks[{i}]", mask, (1, 1, SLAB_SCORE_BLOCK_ROWS, blocks), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT)
+                (
+                    f"block_masks[{i}]",
+                    mask,
+                    (1, 1, SLAB_SCORE_BLOCK_ROWS, score_width),
+                    ttnn.bfloat16,
+                    ttnn.ROW_MAJOR_LAYOUT,
+                )
                 for i, mask in enumerate(chunk.block_masks)
+            ),
+            *(
+                (("score_arange_row", chunk.score_arange_row, (1, 1, 1, score_width), ttnn.uint32, ttnn.TILE_LAYOUT),)
+                if chunk.score_blocks is not None
+                else ()
             ),
             *(
                 (
@@ -6458,13 +6572,34 @@ class Qwen38TTNNQSA:
         (Sq = 32 calls), the score all-reduce, the causal block mask from the complete-block column by a broadcast
         comparison, ``topk_large_indices``; then the sparse index rows over every row as the chunk forms build them.
         The masks are the ones ``chunk.block_masks`` carries (derived once per slab, bitwise these) or, when the hoist
-        is not admitted, derived per layer below."""
+        is not admitted, derived per layer below.
+
+        With a score width (``chunk.score_blocks``, SLAB_SCORE_BOUND) everything above runs on the row's first
+        ``score_blocks`` columns: the indexer's logical k is the first ``score_blocks`` compressed rows plus the window
+        tile (a paged state's table rows; a flat cache's leading rows, cut once per call), and each score tile's
+        indexer call stops at its score block's top-k bound on device (``kv_len_tensor``); the columns past the bound
+        are never read (the bounded top-k)."""
 
         dram = ttnn.DRAM_MEMORY_CONFIG
         rows = constants.rows
-        blocks = self.allocated_compressed_blocks
+        blocks = self.allocated_compressed_blocks if chunk.score_blocks is None else chunk.score_blocks
+        narrowed = blocks != self.allocated_compressed_blocks
+        arange_row = constants.arange_blocks_row if chunk.score_arange_row is None else chunk.score_arange_row
+        index_kwargs = _paged_indexer_kwargs(state, blocks)
+        index_cache = state.compressed_index_cache
+        if narrowed and not index_kwargs:
+            index_cache = ttnn.slice(
+                state.compressed_index_cache,
+                (0, 0, 0, 0),
+                (1, 1, blocks + ttnn.TILE_SIZE, INDEX_HEAD_DIM),
+                memory_config=dram,
+            )
         block_ids_parts = []
         for start in range(0, rows, SLAB_SCORE_BLOCK_ROWS):
+            # the score block's own search bound (its last row's complete blocks)
+            bound = chunk.topk_valid_lengths[start // SLAB_SCORE_BLOCK_ROWS] if chunk.topk_valid_lengths else None
+            # the indexer stops at the same bound (SLAB_SCORE_BOUND)
+            index_bound = _indexer_bound(bound) if SLAB_SCORE_BOUND else {}
             score_tiles = []
             for tile_start in range(start, start + SLAB_SCORE_BLOCK_ROWS, CHUNK_ROWS):
                 query_tile = ttnn.slice(
@@ -6475,12 +6610,13 @@ class Qwen38TTNNQSA:
                 )
                 local_scores = ttnn.experimental.indexer_score_dsa(
                     query_tile,
-                    state.compressed_index_cache,
+                    index_cache,
                     self.index_gate,
-                    chunk_start_idx=self.indexer_chunk_start,
+                    chunk_start_idx=blocks,
                     compute_kernel_config=self.indexer_compute_config,
                     seq_shard_axes=[STAGING_AXIS],
-                    **_paged_indexer_kwargs(state, self.allocated_compressed_blocks),
+                    **index_bound,
+                    **index_kwargs,
                 )
                 _deallocate(query_tile)
                 score_tiles.append(
@@ -6501,15 +6637,15 @@ class Qwen38TTNNQSA:
             mask = (
                 chunk.block_masks[start // SLAB_SCORE_BLOCK_ROWS]
                 if hoisted
-                else slab_block_mask(chunk.complete_blocks_col, constants.arange_blocks_row, start, INDEXER_MASK_VALUE)
+                else slab_block_mask(chunk.complete_blocks_col, arange_row, start, INDEXER_MASK_VALUE)
             )
             masked = ttnn.add(scores, mask, memory_config=dram, fast_and_approximate_mode=False)
             _deallocate(scores, *(() if hoisted else (mask,)))
             _require_shape(masked, (1, 1, SLAB_SCORE_BLOCK_ROWS, blocks), "masked QSA slab block scores")
-            # the score block's own search bound (its last row's complete blocks)
-            bound = chunk.topk_valid_lengths[start // SLAB_SCORE_BLOCK_ROWS] if chunk.topk_valid_lengths else None
             block_ids_parts.append(ttnn.experimental.topk_large_indices(masked, k=BLOCK_TOPK, **_topk_bound(bound)))
             _deallocate(masked)
+        if index_cache is not state.compressed_index_cache:
+            _deallocate(index_cache)
         if len(block_ids_parts) == 1:
             block_ids = block_ids_parts[0]  # ttnn.concat of one tensor returns it (an alias): the part is the result
         else:

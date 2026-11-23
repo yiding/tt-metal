@@ -3745,6 +3745,33 @@ class Qwen38TracedChain:
                 }
                 marker("after-chat-streamed-prefill-warm-pass")
                 chain.reset_and_seed(SEED_TOKEN_ID)
+                # W24: the position-bounded slab selection scores each slab at a width bucket of its position
+                # (qsa.slab_score_widths, the last the allocated row); the warm above starts at position 0 (the
+                # first bucket), so every other bucket runs the same warm prompt with that width forced (its
+                # selection programs compile here: no program may compile after the decode captures). The streamed
+                # forms' other programs are cache hits.
+                if slab_forms:
+                    allocated_blocks = int(model.allocated_context) // qsa_module.COMPRESS_RATIO
+                    narrower = list(qsa_module.slab_score_widths(allocated_blocks)[1:])
+                    marker("before-chat-slab-width-warm")
+                    widths_started_ns = clock_ns()
+                    try:
+                        for width in narrower:
+                            runner.score_blocks_override, runner.cover_forms = width, cover
+                            chain.chunk_prefill(
+                                warm_tokens_streamed,
+                                start_position=0,
+                                ple_context=None,
+                                forced_step=no_alignment_step,
+                                following_token=warm_tokens_streamed[0],
+                            )
+                            synchronize()
+                            chain.reset_and_seed(SEED_TOKEN_ID)
+                    finally:
+                        runner.score_blocks_override, runner.cover_forms = None, False
+                    chain.streamed_warm["score_widths"] = list(narrower)
+                    chain.streamed_warm["score_width_seconds"] = (clock_ns() - widths_started_ns) / 1e9
+                    marker("after-chat-slab-width-warm")
             if chain_mtp is not None and not segmented_decode:
                 # U6: the eager decode runs the pass loop's forms eagerly; the stand-ins take the captured outputs'
                 # places (the traced decode captures them as segmented traces after its own: capture_segmented_mtp).

@@ -1789,14 +1789,13 @@ class Qwen38ForCausalLM:
             )
             from models.demos.blackhole.qwen38_flash_next.tools.qwen38_vllm_swap import Qwen38SwapDevice
 
-            def swap_allocate_hook(opened_chain: Any) -> None:
-                # M4 W19: the host swap's staging and images, before the expert placement (they count against it)
-                swap_devices.append(Qwen38SwapDevice.open(opened_chain, lanes))
-
             def swap_warm_hook(opened_chain: Any) -> None:
-                swap_devices[0].warm()  # its programs before the traces are captured
+                # M4 W19: the host swap's staging and images, after the expert placement (they take nothing from the
+                # resident layers: the workspace reserve holds them), and its programs, before the traces are captured
+                device = Qwen38SwapDevice.open(opened_chain, lanes)
+                device.warm()
+                swap_devices.append(device)
 
-            hooks["allocate_hook"] = swap_allocate_hook
             hooks["warm_hook"] = swap_warm_hook
         chain = build_chain(plan, prepared, mesh_device, marker=marker, **hooks)
         try:

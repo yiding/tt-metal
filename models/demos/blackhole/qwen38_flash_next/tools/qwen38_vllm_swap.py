@@ -19,9 +19,9 @@ A preempted or idle conversation comes back as a host hit instead of a full re-p
 
 Every copy is data movement: a restored state is bit-identical to the saved one.  The host entries are ids chosen by
 the plugin's scheduler side (which owns the index, the capacity and the eviction); the tensors are allocated on first
-use and reused.  The device tensors (two images and one staging pair, about 120 MB per device at TP2) are allocated
-when the chain opens, before the expert placement, so they count against the residency; the programs compile in the
-chain's warm hook, before the traces are captured.
+use and reused.  The device tensors (three images and one staging pair, 82 MB per device at TP2) are allocated in the
+chain's warm hook, after the expert placement (out of the workspace reserve: a resident layer would not fit beside
+them when the placement's margin is thin) and before the traces are captured; the programs compile there too.
 
 **Which points.**  A restore must give the tokens the un-swapped run gives, so the adapter saves the states that run
 would reuse (``Qwen38ChatSession.reusable_prefix``): the prompt-end snapshot (all prompt tokens but the last, kind
@@ -369,18 +369,14 @@ class Qwen38SwapDevice:
     # -- host entries
 
     def _host_pair(self) -> tuple[Any, Any]:
-        import ttnn
-
         if self.spare_blocks:
             return self.spare_blocks.pop()
-        return ttnn.from_device(self.staging.kv), ttnn.from_device(self.staging.index)
+        return _host_like(self.staging.kv), _host_like(self.staging.index)
 
     def _host_state(self) -> tuple[Any, Any, Any]:
-        import ttnn
-
         if self.spare_states:
             return self.spare_states.pop()
-        return tuple(ttnn.from_device(image) for image in self.images)
+        return tuple(_host_like(image) for image in self.images)
 
     def free(self, entries: Sequence[int], *, states: bool) -> None:
         store = self.host_states if states else self.host_blocks
@@ -526,6 +522,14 @@ class Qwen38SwapDevice:
         if self.lane_ext is not None and getattr(self.lane_ext, "lane_layout", None) is not None:
             self.run_state_jobs(self.lane_jobs(0, 0))
         ttnn.synchronize_device(self.mesh)
+
+
+def _host_like(tensor: Any) -> Any:
+    """A host tensor of ``tensor``'s spec on its mesh (allocated, not read: a host copy's target)."""
+
+    import ttnn
+
+    return ttnn.allocate_tensor_on_host(tensor.spec, tensor.device())
 
 
 # ------------------------------------------------------------------------------------------------------ the backend

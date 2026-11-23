@@ -222,3 +222,110 @@ def test_swap_round_trips_bit_identical(mesh_device) -> None:
     device.save_blocks([(9, 2)])
     device.wait()
     assert device.has_blocks([8, 9]) and not device.has_blocks([7])
+
+
+BENCH_POOLS = 13  # the backbone's 12 QSA layers and the MTP layer
+BENCH_BLOCKS = 128  # a 262k-token conversation at 2048-token blocks
+
+
+@pytest.mark.skipif(os.environ.get("QWEN38_SWAP_BENCH") != "1", reason="the swap bench (QWEN38_SWAP_BENCH=1)")
+@pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
+@pytest.mark.parametrize("device_params", [MESH_PARAMS], indirect=True)
+def test_swap_block_throughput(mesh_device) -> None:
+    """Saves and loads of a 262k conversation's blocks (13 pools of the chain's per-device block form): seconds per
+    direction, the first pass (host entries allocated) and the second (reused), and the round trip bit-identical."""
+
+    import time
+
+    pools = []
+    for p in range(BENCH_POOLS):
+        kv = ttnn.from_torch(
+            torch.zeros(1, 1, (BENCH_BLOCKS + 1) * BS, KV_ROW_WIDTH * TP_SIZE, dtype=torch.bfloat16),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=mesh_device,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ShardTensorToMesh(mesh_device, dim=3) if TP_SIZE > 1 else None,
+        )
+        index = ttnn.from_torch(
+            torch.zeros(BENCH_BLOCKS + 1, 1, BS // 4, 128, dtype=torch.bfloat16),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=mesh_device,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device) if TP_SIZE > 1 else None,
+        )
+        pools.append(swap_blocks.BlockPair(kv, index))
+    # a recognizable pattern in the first and last block of pool 0 (the rest are zeros)
+    marker = ttnn.from_torch(
+        torch.randn(1, 1, BS, KV_ROW_WIDTH * TP_SIZE).to(torch.bfloat16),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=mesh_device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        mesh_mapper=ttnn.ShardTensorToMesh(mesh_device, dim=3) if TP_SIZE > 1 else None,
+    )
+    staging_like = swap_blocks.BlockPair(marker, ttnn.from_torch(
+        torch.randn(1, 1, BS // 4, 128).to(torch.bfloat16), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
+        device=mesh_device, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device) if TP_SIZE > 1 else None))
+    swap_blocks.transfer_blocks(
+        [swap_blocks.BlockJob(staging_like, 0, pools[0], 1), swap_blocks.BlockJob(staging_like, 0, pools[0], BENCH_BLOCKS)],
+        page_size=BS,
+    )
+    t = _Tensors(mesh_device)
+    chain = _chain_state(t, "chain", None, 1000)
+    device = swap.Qwen38SwapDevice.build(
+        mesh_device,
+        BS,
+        pools,
+        fp32=chain.recurrent,
+        bf16=(*chain.staging, *chain.ring, *chain.ple),
+        conv=chain.conv,
+        gdn_states=tuple(SimpleNamespace(conv_phase=0) for _ in range(GDN_LAYERS)),
+        ple=SimpleNamespace(token_context=None),
+        lane_ext=None,
+    )
+    device.warm()
+    ttnn.synchronize_device(mesh_device)
+    want = [download_shards(pools[0].kv)[d][0, 0, BS : 2 * BS].clone() for d in range(TP_SIZE)]
+    blocks = list(range(1, BENCH_BLOCKS + 1))
+    report = {}
+    for attempt in ("first", "reused"):
+        started = time.perf_counter()
+        device.save_blocks([(1000 + b, b) for b in blocks])
+        enqueued = time.perf_counter()
+        device.wait()
+        report[f"save_{attempt}_s"] = (time.perf_counter() - started, enqueued - started)
+    started = time.perf_counter()
+    device.load_blocks([(1000 + b, BENCH_BLOCKS + 1 - b) for b in blocks])  # reversed
+    ttnn.synchronize_device(mesh_device)
+    report["load_s"] = time.perf_counter() - started
+    # the parts: the gathers alone, the host copies alone (staging only)
+    started = time.perf_counter()
+    for b in blocks:
+        swap_blocks.transfer_blocks(
+            [swap_blocks.BlockJob(pool, b, device.staging, layer) for layer, pool in enumerate(pools)], page_size=BS
+        )
+    ttnn.synchronize_device(mesh_device)
+    report["gathers_s"] = time.perf_counter() - started
+    hosts = device.spare_blocks or [device._host_pair()]
+    host = hosts[0]
+    started = time.perf_counter()
+    for b in blocks:
+        ttnn.copy_device_to_host_tensor(device.staging.kv, host[0], blocking=False, cq_id=0)
+        ttnn.copy_device_to_host_tensor(device.staging.index, host[1], blocking=False, cq_id=0)
+    enqueued = time.perf_counter()
+    ttnn.synchronize_device(mesh_device)
+    report["d2h_s"] = (time.perf_counter() - started, enqueued - started)
+    started = time.perf_counter()
+    for b in blocks:
+        ttnn.copy_host_to_device_tensor(host[0], device.staging.kv, cq_id=0)
+        ttnn.copy_host_to_device_tensor(host[1], device.staging.index, cq_id=0)
+    ttnn.synchronize_device(mesh_device)
+    report["h2d_s"] = time.perf_counter() - started
+    print(f"swap bench TP{TP_SIZE} {BENCH_POOLS} pools x {BENCH_BLOCKS} blocks: {report} "
+          f"({device.block_bytes_per_device() / 1e6:.1f} MB a block per device)")
+    got = download_shards(pools[0].kv)
+    for d in range(TP_SIZE):  # saved block 1 landed in block 128
+        assert_tensors_equal(got[d][0, 0, BENCH_BLOCKS * BS : (BENCH_BLOCKS + 1) * BS], want[d], f"device {d}")

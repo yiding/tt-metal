@@ -50,7 +50,7 @@ from models.demos.blackhole.qwen38_flash_next.tt.gdn import Qwen38GDN, Qwen38GDN
 from models.demos.blackhole.qwen38_flash_next.ttnn import gdn as gdn_module
 from models.demos.blackhole.qwen38_flash_next.ttnn import mtp_v2
 from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import CHUNK_ROWS
-from models.demos.blackhole.qwen38_flash_next.ttnn.fused import gdn_rows_wrap
+from models.demos.blackhole.qwen38_flash_next.ttnn.fused import gdn_rows_wrap, gdn_slab_rows
 
 ROOT = Path(__file__).resolve().parents[1]
 GDN_SOURCE = ROOT / "ttnn" / "gdn.py"
@@ -502,7 +502,10 @@ def test_gdn_rows_and_one_row_bodies_are_the_pinned_walks() -> None:
         "_chunk_rows",
         "_gate_and_project_rows",
     ]
-    assert walk(ast.parse(inspect.getsource(gdn_rows_wrap.rows_body_composed)), "gdn.") == [
+    # the wrap's composed fallback hands every pass to the GDN's resolved slab body (gdn_slab_rows: the fused slab body
+    # on a full slab, else the composed chain, whose walk is pinned here)
+    assert walk(ast.parse(inspect.getsource(gdn_rows_wrap.rows_body_composed)), "gdn.") == ["_rows_body_slab()", "_rows_body_slab"]
+    assert walk(ast.parse(inspect.getsource(gdn_slab_rows.rows_body_chain)), "gdn.") == [
         "_project_rows",
         "_causal_conv_rows",
         "_make_chunk_inputs",

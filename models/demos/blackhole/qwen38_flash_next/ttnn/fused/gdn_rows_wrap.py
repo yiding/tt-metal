@@ -203,12 +203,7 @@ def rows_body_composed(gdn, full_hidden, rows_state, state, *, full_tile: bool =
     """Every row count the wrap does not admit: the fused slab body on a full slab pass (``gdn_slab_rows``, through
     the GDN's resolved slab body), else the composed rows body from ``ttnn/gdn.py``."""
 
-    slab_body = getattr(gdn, "_rows_body_slab", None)
-    if slab_body is not None:
-        return slab_body()(gdn, full_hidden, rows_state, state, full_tile=full_tile)
-    from .gdn_slab_rows import rows_body_chain
-
-    return rows_body_chain(gdn, full_hidden, rows_state, state, full_tile=full_tile)
+    return gdn._rows_body_slab()(gdn, full_hidden, rows_state, state, full_tile=full_tile)
 
 
 def rows_body_wrap(gdn, full_hidden, rows_state, state, *, full_tile: bool = False):

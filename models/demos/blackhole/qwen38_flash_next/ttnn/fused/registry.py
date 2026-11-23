@@ -35,6 +35,7 @@ DEFAULT_ON: frozenset[str] = frozenset(
         "gdn_step",
         "gr_read",
         "gr_recip_last",
+        "gr_slab",
         "gr_write",
         "greedy_tail",
         "moe_post",
@@ -111,6 +112,9 @@ TP_ADMITTED["router_tail"] = frozenset({1, 2, 4})
 TP_ADMITTED["gr_read"] = frozenset({1, 2, 4})
 # gr_write: local hidden 2560/TP; rows 1 / 5 / 32.
 TP_ADMITTED["gr_write"] = frozenset({1, 2, 4})
+# gr_slab: the prefill slab read's norm and gate stretches (W26), bitwise vs the slab chain at TP2 / TP1
+# (tests/test_gr_slab_device.py; notes: 2026-11-23 - q38fn fused slab prep). TP4 keeps the chain (not validated).
+TP_ADMITTED["gr_slab"] = frozenset({1, 2})
 # shared_expert / moe_post / moe_dense: the MoE layer (moe.py's call shapes, also gated by FUSED_MOE_TP_SIZES), resident
 # and host-routed, rows 1 / 32: 2 / 4 shared-expert tiles per storage core; moe_post's owner rows are the group-call
 # union; moe_dense's down linear over K = the local intermediate.

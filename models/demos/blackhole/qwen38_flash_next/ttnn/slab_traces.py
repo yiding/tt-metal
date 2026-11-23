@@ -38,6 +38,9 @@ i.e. unless no slab body spilled out of the arena.
 Opt-in (measured, W25): after W23's one-call MoE the streamed prefill is device bound. At 32k (TP2, p150 x2) the
 traced GDN / PLE bodies cut the host enqueue of those layers 9.25 -> 1.11 s, but their device time rose 13.70 -> 13.92 s
 (the io copies) and TTFT went 21.28 -> 21.52 s; the host's savings are hidden behind the device. Off by default.
+Re-measured after W26's fused slab kernels (W27, [[2026-11-23 - q38fn slab followup]]): still device bound. At 32k the
+isolated GDN layers enqueue 6.75 s vs 9.12 s device (traced: 1.04 / 9.24 s), the QSA layers 5.51 vs 6.53 s; TTFT 32k
+16.55 -> 16.79 s with traces, 262k build 32,760 / 131,063 / 249,991 16.74 / 70.31 / 146.10 -> 16.94 / 71.47 / 147.89 s.
 
 ``QWEN38_SLAB_TRACES``: unset / ``0`` off; ``1`` every slab form; or a comma list of slab row counts (``512``).
 ``QWEN38_SLAB_TRACE_ARENA_MIB`` / ``QWEN38_SLAB_TRACE_HEADROOM_MIB``: the arena and headroom per device.

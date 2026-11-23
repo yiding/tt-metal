@@ -390,3 +390,46 @@ def test_the_connector_stages_a_load_as_plain_data_no_device(monkeypatch) -> Non
     assert backend.requests["A'"].load == load
     assert run(adapter, current, "A'", ids, 2, first_block=20) == reference(ids, 2)
     assert adapter.sequence.last_prefill.reuse == "swap-snapshot"
+
+
+# -- the run wrapper ------------------------------------------------------------------------------------------------
+
+HOST_SWAP = (
+    '{"kv_connector":"TTHostSwapConnector","kv_connector_module_path":"vllm_tt_plugin.kv_swap_connector",'
+    '"kv_role":"kv_both"%s}'
+)
+
+
+def _wrapper_pinned(tp: int, *args: str, **variables: str) -> int:
+    import os
+    import subprocess
+    from pathlib import Path
+
+    wrapper = Path(vllm_adapter.__file__).parent / "qwen38_vllm_serve.sh"
+    environ = {key: value for key, value in os.environ.items() if not key.startswith(("TT_", "VIRTUAL_ENV"))}
+    environ.update(QWEN38_CHECKPOINT="/checkpoint", **variables)
+    out = subprocess.run(
+        ["bash", str(wrapper), "--tp", str(tp), "env", *args], env=environ, capture_output=True, text=True, check=True
+    ).stdout
+    lines = dict(line.split("=", 1) for line in out.splitlines() if "=" in line and not line.startswith("serve:"))
+    return int(lines["TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES"])
+
+
+@pytest.mark.skipif(
+    not __import__("pathlib").Path("/data/venvs/vllm-q38fn-cuda/activate-q38fn.sh").is_file(),
+    reason="needs the vLLM venv",
+)
+@pytest.mark.parametrize(
+    "tp,args,variables,gib",
+    [
+        (2, (), {}, 24),  # no connector: the streamed prefill's pins
+        (1, (), {}, 64),
+        (2, ("--kv-transfer-config", HOST_SWAP % ""), {}, 24 + 32),  # host_gib's default
+        (1, ("--kv-transfer-config=" + HOST_SWAP % ',"kv_connector_extra_config":{"host_gib":8}',), {}, 64 + 8),
+        (2, ("--kv-transfer-config", HOST_SWAP % ',"kv_connector_extra_config":{"host_gib": 100}'), {}, 24 + 100),
+        (2, ("--kv-transfer-config", '{"kv_connector":"OtherConnector"}'), {}, 24),
+        (2, ("--kv-transfer-config", HOST_SWAP % ""), {"TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES": str(5 << 30)}, 5),
+    ],
+)
+def test_the_run_wrapper_pins_the_host_swap_entries_no_device(tp, args, variables, gib) -> None:
+    assert _wrapper_pinned(tp, *args, **variables) == gib << 30

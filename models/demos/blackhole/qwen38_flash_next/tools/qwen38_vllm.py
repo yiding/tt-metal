@@ -1616,6 +1616,9 @@ class Qwen38ForCausalLM:
         # Speculation: vLLM's own "mtp" method, served by the chain's MTP layer (the checkpoint's), whose hidden-state
         # handoff never leaves the device. initialize_vllm_model builds the MTP class for such a launch; spec_plan
         # admits depth 4 only. Without a speculative config none of these is read.
+        # M4 W19: the plugin's TTHostSwapConnector drives this model's host swap (kv_swap, attach_kv_swap); the
+        # launch rules it needs (paged pools, prefix caching off) are checked when the chain opens (check_swap_launch)
+        "supports_kv_host_swap": True,
         "supports_spec_decode": True,
         "spec_requirements": ["device_propose", "hidden_feed", "checkpoint_mtp"],
         "spec_hidden_handoff": ["on_device"],

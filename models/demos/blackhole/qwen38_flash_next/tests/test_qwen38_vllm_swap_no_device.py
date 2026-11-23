@@ -191,6 +191,7 @@ def test_host_helpers_no_device() -> None:
 
 
 def test_swap_launch_rules_no_device() -> None:
+    assert vllm_adapter.Qwen38ForCausalLM.model_capabilities["supports_kv_host_swap"] is True
     vllm_adapter.check_swap_launch(paged=True, prefix_caching=False, mtp=False)
     for kwargs in (
         dict(paged=False, prefix_caching=False, mtp=False),

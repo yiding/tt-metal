@@ -758,6 +758,8 @@ class Qwen38VLLMSequence:
     # the class is prefilling (its staged load and armed points), set around each row's prefill
     swap: Any = None
     swap_request: Any = None
+    # M4 W29: this sequence is the pool's only user (B = 1): a rebind may park blocks in any block its request lacks
+    pool_exclusive: bool = False
 
     @property
     def chain(self) -> Any:
@@ -1193,13 +1195,14 @@ class Qwen38VLLMSequence:
         return True
 
     def _resident_movable(self, common: int, reuse: str, block_ids: Sequence[int] | None) -> bool:
-        """Whether :meth:`_rebind_blocks` keeps the resident reuse of ``common`` tokens (no device work)."""
+        """Whether :meth:`_rebind_blocks` keeps the resident reuse of ``common`` tokens (M4 W29: any permutation moves;
+        only a page the old ids lack does not)."""
 
         chain = chain_paged_pools(self.chain)
         if chain is None or block_ids is None or reuse == "reset":
             return True
         pages = -(-common // chain.paging.page_size)
-        return not pages or qsa_paged.rebind_pairs(chain.page_table.block_ids, block_ids, pages) is not None
+        return not pages or qsa_paged.rebind_passes(chain.page_table.block_ids, block_ids, pages) is not None
 
     def _swap_restore(self, token_ids: Sequence[int], block_ids: Sequence[int] | None) -> tuple[int, str, str] | None:
         """The staged load onto the chain (its blocks, its state; the request's blocks become the table), else the
@@ -1345,21 +1348,39 @@ class Qwen38VLLMSequence:
 
     def _rebind_blocks(self, common: int, reuse: str, block_ids: Sequence[int]) -> tuple[int, str]:
         """M4 W16b: the request's vLLM block ids into the chain's page table, the reused prefix's pages copied from
-        the blocks that hold them (every pool, before the table write); a prefix whose copies cannot run in one pass
-        (a block both read and written) is not reused."""
+        the blocks that hold them (every pool, before the table write).  M4 W29: any permutation of the blocks (vLLM
+        hands a continuation its freed blocks back in reverse order), in :func:`qsa_paged.rebind_passes`' passes;
+        the cycles' temporaries are the pool's other blocks when this sequence owns the whole pool
+        (:attr:`pool_exclusive`, no prefix store), else the null block.  A prefix whose pages the old ids lack is not
+        reused."""
 
         chain = chain_paged_pools(self.chain)
         if chain is None:
             return common, reuse
         pages = -(-common // chain.paging.page_size) if reuse != "reset" else 0
-        pairs = qsa_paged.rebind_pairs(chain.page_table.block_ids, block_ids, pages) if pages else []
-        if pairs is None:
-            logger.info("qwen38 paged pool: the reused prefix's blocks cannot be moved in one pass; prefilling anew")
+        passes: list | None = []
+        if pages:
+            spares: list[int] = []
+            if self.pool_exclusive and self.prefix_store is None:
+                taken = {int(b) for b in block_ids}
+                spares = [b for b in range(1, int(chain.paging.num_pages)) if b not in taken]
+            passes = qsa_paged.rebind_passes(chain.page_table.block_ids, block_ids, pages, spares=spares)
+        if passes is None:
+            logger.info("qwen38 paged pool: the reused prefix's pages are not all held; prefilling anew")
             common, reuse = 0, "reset"
-            pairs = []
-        chain.copy_blocks(pairs)
+            passes = []
+        if passes:
+            started = self.clock()
+            chain.copy_passes(passes)
+            logger.info(
+                "qwen38 paged pool: %d reused pages moved in %d pass(es), %.3f s",
+                sum(1 for pairs in passes for src, _ in pairs if src != qsa_paged.ZERO_FILL),
+                len(passes),
+                self.clock() - started,
+            )
         if self.prefix_store is not None:
-            self.prefix_store.flush(written=[dst for _, dst in pairs])  # zeroing deferred past the copies' sources
+            written = {dst for pairs in passes for _, dst in pairs}
+            self.prefix_store.flush(written=[int(b) for b in block_ids[:pages] if int(b) in written])
         chain.write(block_ids)
         return common, reuse
 
@@ -1824,7 +1845,10 @@ class Qwen38ForCausalLM:
             plan.command_queues,
         )
         sequence = Qwen38VLLMSequence(
-            session, prefix_reuse=settings.prefix_reuse, prefix_store=prefix_stores[0] if prefix_stores else None
+            session,
+            prefix_reuse=settings.prefix_reuse,
+            prefix_store=prefix_stores[0] if prefix_stores else None,
+            pool_exclusive=lanes is None,
         )
         vision_encoder = None if not vision_settings.enabled else vision_settings.encoder(settings.checkpoint)
         logger.info("qwen38 vision: %s", vision_settings)

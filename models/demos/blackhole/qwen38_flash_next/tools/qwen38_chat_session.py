@@ -3282,6 +3282,11 @@ class Qwen38TracedChain:
                         f"{snapshot_position}: max abs {float((actual.float() - expected.float()).abs().max())}"
                     )
         marker("after-chat-snapshot-warm-pass")
+        if model.paged_chain is not None:
+            # M4 W29: the pools' block copy (vLLM's resident rebind at every B, MTP on or off) compiles here, after
+            # every warm pass (every pool bound, the MTP layer's included) and before any capture
+            model.paged_chain.warm_copies()
+            synchronize()
 
         def conv_phases() -> dict[int, int]:
             return {

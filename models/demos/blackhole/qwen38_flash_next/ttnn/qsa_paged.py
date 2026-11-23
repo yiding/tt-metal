@@ -159,18 +159,57 @@ def chain_paging_from_env(allocated_context: int, *, num_pages: int | None = Non
     return paging_for(allocated_context, page_size=page_size_from_env(), num_pages=num_pages)
 
 
-def rebind_pairs(old_ids: Sequence[int], new_ids: Sequence[int], blocks: int) -> list[tuple[int, int]] | None:
-    """The block copies that keep logical pages ``[0, blocks)`` when a request's ids change from ``old_ids`` to
-    ``new_ids`` (the vLLM adapter's prefix reuse across requests): ``(old[j], new[j])`` where they differ.  None when
-    the copies cannot run in one pass (a block both read and written, or a page the old ids lack)."""
+ZERO_FILL = 0xFFFFFFFF  # ``qsa_pages.ZERO_SOURCE``: a pair's source that zero-fills its destination
+
+
+def rebind_passes(
+    old_ids: Sequence[int], new_ids: Sequence[int], blocks: int, *, spares: Sequence[int] = ()
+) -> list[list[tuple[int, int]]] | None:
+    """M4 W29: the block copies that keep logical pages ``[0, blocks)`` when a request's ids change from ``old_ids``
+    to ``new_ids``, as passes that each run as one ``copy_blocks`` call (no block of a pass is both read and
+    written).  Any permutation: vLLM hands a continuation its freed blocks back in reverse order, so the moves form
+    chains (run from their free end) and cycles (each broken through a temporary block: one of ``spares``, blocks
+    the caller knows are free, else the null block, which nothing reads as data and which a last pass zero-fills
+    again).  Every pass is a plain byte copy, so the moved blocks are bit-identical.  None when a page cannot be
+    moved (the old ids lack it, a null block among the pages, or repeated ids)."""
 
     if blocks > len(old_ids) or blocks > len(new_ids):
         return None
-    pairs = [(int(old_ids[j]), int(new_ids[j])) for j in range(blocks) if int(old_ids[j]) != int(new_ids[j])]
-    sources = {src for src, _ in pairs}
-    if any(dst in sources for _, dst in pairs) or any(NULL_BLOCK in pair for pair in pairs):
+    old = [int(b) for b in old_ids[:blocks]]
+    new = [int(b) for b in new_ids[:blocks]]
+    if NULL_BLOCK in old or NULL_BLOCK in new or len(set(old)) != blocks or len(set(new)) != blocks:
         return None
-    return pairs
+    pending = {dst: src for src, dst in zip(old, new) if src != dst}  # dst <- src (sources distinct, dsts distinct)
+    involved = set(pending) | set(pending.values())
+    temps = [b for b in dict.fromkeys(int(b) for b in spares) if b != NULL_BLOCK and b not in involved]
+    temps.append(NULL_BLOCK)
+    used_null = False
+    passes: list[list[tuple[int, int]]] = []
+    while pending:
+        sources = set(pending.values())
+        moves = [(src, dst) for dst, src in pending.items() if dst not in sources]  # nothing left to read there
+        for _, dst in moves:
+            del pending[dst]
+        if not moves:
+            # only cycles remain: one block of each (as many cycles as there are free temporaries) moves aside
+            free = [t for t in temps if t not in sources]
+            nexts = {src: dst for dst, src in pending.items()}
+            seen: set[int] = set()
+            for start in list(nexts):
+                if start in seen or not free:
+                    continue
+                node = start
+                while node not in seen:
+                    seen.add(node)
+                    node = nexts[node]
+                temp = free.pop(0)
+                used_null |= temp == NULL_BLOCK
+                moves.append((start, temp))  # block ``start`` waits in ``temp`` for the pair that reads it,
+                pending[nexts[start]] = temp  # so the pair that writes ``start`` is free to run next pass
+        passes.append(moves)
+    if used_null:
+        passes.append([(ZERO_FILL, NULL_BLOCK)])
+    return passes
 
 
 def chain_block_ids(paging: Qwen38QSAPaging, blocks: int | None = None) -> list[int]:
@@ -503,6 +542,20 @@ class Qwen38QSAPagedChain:
 
         for _, pools in self.pools.values():
             qsa_pages.copy_blocks(pools.kv, pools.index, list(pairs), page_size=self.paging.page_size)
+
+    def copy_passes(self, passes: Sequence[Sequence[tuple[int, int]]]) -> None:
+        """:func:`rebind_passes`' passes in order, each one :meth:`copy_blocks` (M4 W29)."""
+
+        for pairs in passes:
+            self.copy_blocks(pairs)
+
+    def warm_copies(self) -> None:
+        """Compile the pools' block copy before the traces are captured (vLLM's resident rebind runs it at serve time,
+        when program cache misses are forbidden): a zero fill of the null block, which nothing reads as data.  The
+        copy's runtime arguments (pair list, count) are padded to one program per pool layout, so this one launch per
+        pool serves every later copy and zero fill."""
+
+        self.copy_blocks([(ZERO_FILL, NULL_BLOCK)])
 
     def write_chain_ids(self) -> bool:
         """The chain-owned table (no vLLM): every block of the allocated context, :func:`chain_block_ids`."""

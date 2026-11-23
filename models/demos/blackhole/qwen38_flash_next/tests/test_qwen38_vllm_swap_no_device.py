@@ -46,6 +46,10 @@ class FakePaged:
     def copy_blocks(self, pairs) -> None:
         self.copies.extend(pairs)
 
+    def copy_passes(self, passes) -> None:  # M4 W29: the rebind's passes, each one copy call
+        for pairs in passes:
+            self.copy_blocks(pairs)
+
 
 class FakeSwapDevice:
     """``Qwen38SwapDevice`` on the fake chain: a state entry holds the chain's consumed tokens."""
@@ -269,9 +273,10 @@ def test_the_resident_state_wins_over_a_load_it_covers_no_device(monkeypatch) ->
     assert device.loads == []
 
 
-def test_a_load_beats_a_resident_prefix_whose_blocks_cannot_move_no_device(monkeypatch) -> None:
-    # vLLM hands a continuation the finished request's blocks back in reverse: the resident pages cannot be copied
-    # to them in one pass, so the resident reuse would prefill anew; the staged load restores instead
+def test_a_resident_prefix_in_reversed_blocks_still_wins_no_device(monkeypatch) -> None:
+    # vLLM hands a continuation the finished request's blocks back in reverse. M4 W29: the rebind moves any
+    # permutation (qsa_paged.rebind_passes), so the resident reuse holds and beats the staged load it covers; a load
+    # still wins over a resident prefix whose pages the old ids lack (the rebind would prefill anew)
     adapter, chain, backend, device, current = make_swapped(monkeypatch)
     ids = prompt(40, seed=13)
     backend.stage("A", armed=[1])
@@ -280,12 +285,18 @@ def test_a_load_beats_a_resident_prefix_whose_blocks_cannot_move_no_device(monke
     backend.take_reports()
     turn2 = ids + out + [7, 8, 9]
     reversed_blocks = blocks_for(len(turn2) + 3, 1)[::-1]
+    paged = chain.built_target.model.paged_chain
+    held = paged.page_table.block_ids
+    paged.page_table.block_ids = held[:1]
+    assert not adapter.sequence._resident_movable(len(turn2), "extends", reversed_blocks)
+    paged.page_table.block_ids = held
     backend.stage("A2", load=load_of(device, 1))
     assert run(adapter, current, "A2", turn2, 3, first_block=1, blocks=reversed_blocks) == reference(turn2, 3)
     record = adapter.sequence.last_prefill
-    assert (record.reuse, record.prefix_reused) == ("swap-snapshot", 39)
-    assert backend.take_reports()["loads"] == [("A2", "restored", 39)]
-    assert chain.built_target.model.paged_chain.page_table.block_ids == tuple(reversed_blocks)
+    assert (record.reuse, record.prefix_reused) == ("extends", len(ids) + len(out) - 1)
+    assert backend.take_reports()["loads"] == [("A2", "resident", 39)]
+    assert paged.page_table.block_ids == tuple(reversed_blocks)
+    assert paged.copies  # the resident pages moved into the reversed blocks
 
 
 @pytest.mark.parametrize("fault", ["tokens", "missing-state", "missing-blocks", "position"])

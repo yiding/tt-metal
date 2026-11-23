@@ -9,6 +9,7 @@ copy_blocks / zero_blocks; state_to_block / block_to_state round trips; the comp
 only, so the file runs on the simulator (TT_METAL_SIMULATOR=libttsim_bh.so / _x2 at QWEN38_TP=1 / 2)."""
 
 import os
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -258,5 +259,67 @@ def test_copy_blocks_keeps_the_pools_topologies(mesh_device):
         index_expected = index_host.clone()
         index_expected[4], index_expected[0] = index_host[1], 0
         assert_tensors_equal(download_replica(index), index_expected, "index pool")
+    finally:
+        _free(owned)
+
+
+@pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
+@pytest.mark.parametrize("device_params", [MESH_PARAMS], indirect=True)
+@pytest.mark.parametrize("page_size", [128, 2048])
+def test_rebind_passes_move_any_permutation(mesh_device, page_size):
+    """M4 W29: vLLM's resident rebind on a two-layer paged chain (the KV pool pair-grouped on dim 1, the index pool
+    replicated, as the chain's): the copy compiled once by ``warm_copies``, then with program cache misses forbidden
+    the reversed order vLLM hands a continuation, a 3-cycle + 2-cycle + chain, through the null block alone and
+    through spares.  Every page lands bit-identical, every other block outside the request and its temporaries
+    keeps its bytes, and the null block ends zero."""
+
+    blocks = 12
+    layers = []
+    owned = []
+    try:
+        for seed in range(2):
+            kv_host = _bf16_rows(blocks * page_size, KV_ROW_WIDTH, 20 + seed).repeat(1, TP_SIZE, 1, 1)
+            index_host = _bf16_rows(blocks * page_size // 4, 128, 30 + seed).reshape(blocks, 1, page_size // 4, 128)
+            kv = upload(mesh_device, kv_host, BF16, layout=RM, shard_dim=1)
+            index = upload(mesh_device, index_host, BF16, layout=TILE)
+            owned += [kv, index]
+            layers.append([kv_host, index_host, kv, index])
+        chain = qsa_paged.Qwen38QSAPagedChain(SimpleNamespace(page_size=page_size), page_table=None)
+        chain.pools = {seed: (None, SimpleNamespace(kv=kv, index=index)) for seed, (_, _, kv, index) in enumerate(layers)}
+        chain.warm_copies()
+        for layer in layers:
+            layer[0][0, :, :page_size] = 0
+            layer[1][0] = 0
+        cases = [
+            ([1, 2, 3, 4, 5], [5, 4, 3, 2, 1], ()),  # vLLM's continuation order, the null block only
+            ([1, 2, 3, 4, 5], [5, 4, 3, 2, 1], (8, 9, 10)),  # with spares
+            ([1, 2, 3, 4, 5, 6], [2, 3, 1, 5, 4, 11], ()),  # a 3-cycle, a 2-cycle, a chain (6 -> 11)
+            ([1, 2, 3, 4], [4, 1, 2, 3], (7,)),  # one 4-cycle
+        ]
+        mesh_device.set_program_cache_misses_allowed(False)
+        try:
+            for old, new, spares in cases:
+                passes = qsa_paged.rebind_passes(old, new, len(old), spares=spares)
+                chain.copy_passes(passes)
+                ttnn.synchronize_device(mesh_device)
+                for kv_host, index_host, kv, index in layers:
+                    kv_was, index_was = kv_host.clone(), index_host.clone()
+                    for src, dst in zip(old, new):
+                        kv_host[0, :, dst * page_size : (dst + 1) * page_size] = kv_was[
+                            0, :, src * page_size : (src + 1) * page_size
+                        ]
+                        index_host[dst] = index_was[src]
+                    kv_got = torch.cat(download_shards(kv), dim=1)
+                    index_got = download_replica(index)
+                    for spare in spares:  # free blocks: whatever passed through them
+                        kv_host[0, :, spare * page_size : (spare + 1) * page_size] = kv_got[
+                            0, :, spare * page_size : (spare + 1) * page_size
+                        ]
+                        index_host[spare] = index_got[spare]
+                    label = f"{old} -> {new} spares {spares}"
+                    assert_tensors_equal(kv_got.view(torch.int16), kv_host.view(torch.int16), f"kv pool {label}")
+                    assert_tensors_equal(index_got.view(torch.int16), index_host.view(torch.int16), f"index {label}")
+        finally:
+            mesh_device.set_program_cache_misses_allowed(True)
     finally:
         _free(owned)

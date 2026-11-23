@@ -382,3 +382,79 @@ def test_the_run_wrapper_interleave_arguments_no_device() -> None:
     environ.pop("QWEN38_VLLM_INTERLEAVE")
     out = subprocess.run(["bash", str(wrapper), "env"], env=environ, capture_output=True, text=True, check=True).stdout
     assert "--enable-chunked-prefill" not in out and "decode_interleave" not in out
+
+
+def test_the_batched_classes_run_alignment_steps_in_the_first_chunk_no_device() -> None:
+    adapter, chain, _ = make_lanes()
+    assert not adapter.sequence.defer_alignment
+    first = _prompt(4010, salt=14)
+    chunk(adapter, [(first, 0, 4010)], params=rows_params([greedy_params()]), slots=[0])
+    adapter.release_request(0)
+    turn = first + [next_token(first)] + _prompt(5000, salt=15)
+    chain.chunk_calls.clear()
+    chunk(adapter, [(turn, 0, 7000)], slots=[0])
+    # the extends plan from 4010: its alignment steps, then the rows to the first slab edge at or below 7000
+    assert chain.chunk_calls == [(4010, 6144 - 4010)] and chain.inputs == turn[:6144]
+    out = chunk(adapter, [(turn, 7000, len(turn))], params=rows_params([greedy_params()]), slots=[0])
+    assert chain.chunk_calls[1:] == [(6144, len(turn) - 1 - 6144)] and _token(out) == next_token(turn)
+
+
+# -- with prefix caching (the state blocks of W17b) ---------------------------------------------------------------
+
+
+def make_cached():
+    from models.demos.blackhole.qwen38_flash_next.tests.test_qwen38_vllm_prefix_no_device import FakeStore
+
+    adapter, chain = make_one()
+    store = FakeStore(chain)
+    adapter.sequence.prefix_store = store
+    return adapter, chain, store
+
+
+def cached_chunk(adapter, whole, start, end, *, params=None, **state):
+    from models.demos.blackhole.qwen38_flash_next.tests.test_qwen38_vllm_prefix_no_device import mamba_state
+
+    tokens = torch.tensor([list(whole)], dtype=torch.int64)
+    return adapter.prefill_forward(
+        tokens=tokens,
+        start_pos=[start],
+        prompt_lens=[end],
+        empty_slots=[0],
+        sampling_params=params,
+        sequence_lens=np.array([len(whole)]),
+        mamba_state=mamba_state(start=start, end=end, intermediate=end < len(whole), **state),
+    )
+
+
+def test_cached_chunks_run_the_whole_prompts_plan_no_device() -> None:
+    adapter, chain, store = make_cached()
+    prompt = _prompt(9000, salt=16)
+    cached_chunk(adapter, prompt, 0, 4096, end_block=9)
+    assert chain.windows == [(0, 8999)] and store.log == [("save", 4096, (9, 109, 209))]
+    out = cached_chunk(adapter, prompt, 4096, 9000, params=greedy_params(), start_block=9, end_block=10)
+    assert chain.chunk_calls == [(0, 4096), (4096, 4903)] and chain.windows == [(0, 8999)] * 2
+    assert _token(out) == next_token(prompt) and chain.inputs == prompt
+
+
+def test_cached_chunk_ending_between_boundaries_no_device() -> None:
+    adapter, chain, store = make_cached()
+    prompt = _prompt(9000, salt=17)
+    cached_chunk(adapter, prompt, 0, 5000, end_block=9)
+    # 5000 is inside a pass of the whole plan: the chunk stops at 4096, its end blocks hold no state
+    assert chain.inputs == prompt[:4096] and store.log == [("poison", 5000, (9, 109, 209))]
+    out = cached_chunk(adapter, prompt, 5000, 9000, params=greedy_params(), start_block=9, end_block=10)
+    # the next chunk resumes the resident state of the same plan from 4096 (not the poisoned blocks at 5000)
+    assert chain.chunk_calls == [(0, 4096), (4096, 4903)] and chain.windows == [(0, 8999)] * 2
+    assert _token(out) == next_token(prompt) and ("refused", 5000) not in store.log
+
+
+def test_cached_chunk_continued_elsewhere_restores_its_end_no_device() -> None:
+    adapter, chain, store = make_cached()
+    prompt = _prompt(9000, salt=18)
+    cached_chunk(adapter, prompt, 0, 4096, end_block=9)
+    other, other_chain, other_store = make_cached()
+    other_store.blocks = dict(store.blocks)
+    out = cached_chunk(other, prompt, 4096, 9000, params=greedy_params(), start_block=9, end_block=10)
+    assert other_store.log == [("restore", 4096, (9, 109, 209))]
+    assert other_chain.chunk_calls == [(4096, 4903)] and other_chain.windows == [(0, 8999)]
+    assert _token(out) == next_token(prompt)

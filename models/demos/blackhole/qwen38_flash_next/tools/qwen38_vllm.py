@@ -667,9 +667,9 @@ class Qwen38PartialPrefill:
     ``reuse``: the whole prompt's reuse rule, decided at its first chunk) and the plan every piece runs, ``window =
     (origin, count)`` over the chunked rows (all but the last token), with the pass boundaries ``stops`` an
     intermediate chunk may stop at. ``chunked``: the rows run through the chunk prefill (else the prompt is forced
-    steps, all in its last chunk). A plan that starts with alignment steps (a reused prefix off the 32-row grid) has
-    no stops: those forced steps' TAILs run the request's sampler policy, begun only in its last chunk, so the whole
-    prompt runs there (as :meth:`Qwen38VLLMSequence.prefill` would)."""
+    steps, all in its last chunk). Under ``Qwen38VLLMSequence.defer_alignment`` a plan that starts with alignment
+    steps (a reused prefix off the 32-row grid) has no stops: those forced steps' TAILs run the request's sampler
+    policy, begun only in its last chunk, so the whole prompt runs there."""
 
     tokens: tuple[int, ...]
     chunk_end: int
@@ -721,6 +721,12 @@ class Qwen38VLLMSequence:
     # intermediate prefill chunk computed with its prompt's cold plan
     prefix_store: Any = None
     resident_cold: bool = False
+    # M4 W18: the plan (window) of the resident state when it ends an intermediate chunk of an interleaved prefill
+    resident_window: tuple[int, int] | None = None
+    # M4 W18: a plan that opens with alignment steps runs whole in its prompt's last chunk (their TAILs draw under the
+    # request's policy and mark its presence history). The batched classes clear it: a request with a presence
+    # penalty is refused there, and the drawn token of a forced step is overwritten.
+    defer_alignment: bool = True
     # M4 W18: the prompt whose chunks are under way on the chain (its state is the chain's), or None; ``stale``: a
     # dropped prompt's partial state is resident (its blocks may be vLLM's free blocks): the next prefill resets
     partial: Qwen38PartialPrefill | None = None
@@ -744,6 +750,7 @@ class Qwen38VLLMSequence:
         *,
         block_ids: Sequence[int] | None = None,
         mamba: Any = None,
+        sequence_tokens: Sequence[int] | None = None,
     ) -> int:
         """Bring the device to ``token_ids`` (all consumed; the row then holds the next token) and return the residue
         of the last step's TAIL. ``request`` (a ``Qwen38SamplingRequest``, None for greedy or vLLM-host rows) is begun
@@ -753,9 +760,13 @@ class Qwen38VLLMSequence:
 
         ``mamba`` (``qwen38_vllm_prefix.Qwen38MambaRow``, prefix caching on): the row's state blocks -- a hit's start
         state, a checkpoint and an intermediate chunk's end (then ``token_ids`` ends at the chunk end and nothing is
-        sampled; the residue is None)."""
+        sampled; the residue is None). ``sequence_tokens`` (M4 W18, with ``mamba``): the row's whole sequence, of which
+        ``token_ids`` is a chunk: the pieces run the whole prompt's plan."""
 
         token_ids = [int(value) for value in token_ids]
+        whole = None if sequence_tokens is None or mamba is None else [int(value) for value in sequence_tokens]
+        if whole is not None and whole[: len(token_ids)] != token_ids:
+            raise Qwen38VLLMError("a chunk that is not a prefix of its sequence")
         if not token_ids:
             raise Qwen38VLLMError("an empty prompt")
         if min(token_ids) < 0 or max(token_ids) >= TOKENIZER_SIZE:
@@ -777,14 +788,16 @@ class Qwen38VLLMSequence:
             if common and vision is not None and self._pads_in_single_steps(token_ids, common):
                 common, reuse = (0, "reset")
         split = None
+        total = None if whole is None else len(whole)
         if mamba is not None:
-            split = self._plan_split(mamba, common, reuse, vision)
+            split = self._plan_split(mamba, common, reuse, vision, total)
             if split.mode != "own":
                 common, reuse = 0, "reset"
         if block_ids is not None:
             common, reuse = self._rebind_blocks(common, reuse, block_ids)
             if split is not None and split.mode == "own" and reuse == "reset":
-                split = self._plan_split(mamba, 0, "reset", vision)  # the resident prefix's blocks could not move
+                # the resident prefix's blocks could not move
+                split = self._plan_split(mamba, 0, "reset", vision, total)
         if vision is not None and len(token_ids) - 1 < CHUNK_PREFILL_MIN_ROWS:
             raise Qwen38VLLMError(f"an image prompt of {len(token_ids)} tokens is too short for the chunk prefill")
         # the features of the images this prefill writes (the host tower, before any device work)
@@ -797,10 +810,11 @@ class Qwen38VLLMSequence:
             elif reuse == "reset":
                 session.reset()  # reset_and_seed: position 0, verified on the device
                 if split is not None and split.mode == "restore":
-                    split, common = self._restore_hit(mamba, split, token_ids)
+                    split, common = self._restore_hit(mamba, split, token_ids, total)
             self.failed = False
             self.stale = False
             self.resident_cold = False
+            self.resident_window = None
             # the device sampler's policy (greedy for None) and first draw, before the request's first TAIL
             self._begin(request, prompt_tokens=len(token_ids))
             suffix = token_ids[common:]
@@ -815,10 +829,13 @@ class Qwen38VLLMSequence:
             chunked_rows = 0
             session.committed_vision = spans  # the snapshot's reuse key (the chat session's order)
             if split is not None:
-                chunked_rows = self._prefill_pieces(token_ids, mamba, split, prefill_vision)
+                chunked_rows = self._prefill_pieces(token_ids, mamba, split, prefill_vision, whole)
                 suffix = token_ids[len(session.committed) :]
                 if mamba.intermediate:
                     self.resident_cold = split.window[0] == 0
+                    if whole is not None:
+                        self.resident_window = split.window
+                        suffix = []  # the rows past the plan's last boundary in the chunk: its next chunk's
                 elif chunked_rows:
                     before_last = None
                     capture()
@@ -839,7 +856,9 @@ class Qwen38VLLMSequence:
                     len(token_ids), reuse if split.mode == "own" else split.mode, common, chunked_rows, 0,
                     self.clock() - started,
                 )
-                if position != len(session.committed) or session.committed != token_ids:
+                if position != len(session.committed) or session.committed != token_ids[:position]:
+                    raise Qwen38ChatChainError(f"intermediate chunk ended at {position} of {len(token_ids)}")
+                if whole is None and position != len(token_ids):
                     raise Qwen38ChatChainError(f"intermediate chunk ended at {position} of {len(token_ids)}")
                 return None
             if position != len(session.committed) or session.committed != token_ids:
@@ -1012,7 +1031,7 @@ class Qwen38VLLMSequence:
         chunked = session.chunk_prefill_rows(suffix - 1) >= CHUNK_PREFILL_MIN_ROWS
         window = (common, suffix - 1)
         stops: tuple[int, ...] = ()
-        if chunked and alignment_steps(*window) == 0:
+        if chunked and (alignment_steps(*window) == 0 or not self.defer_alignment):
             stops = tuple(sorted(stop for stop in self._split_points(*window, None) if stop < len(tokens) - 1))
         partial = Qwen38PartialPrefill(
             tokens=tokens,
@@ -1117,12 +1136,12 @@ class Qwen38VLLMSequence:
 
     # -- prefix caching (M4 W17b) -----------------------------------------------------------------------
 
-    def _plan_split(self, mamba: Any, common: int, reuse: str, vision: Any) -> Any:
+    def _plan_split(self, mamba: Any, common: int, reuse: str, vision: Any, total: int | None = None) -> Any:
         from models.demos.blackhole.qwen38_flash_next.tools import qwen38_vllm_prefix as prefix
 
         if self.prefix_store is None:
             raise Qwen38VLLMError("vLLM sent state blocks but prefix caching is off on this chain")
-        if mamba.intermediate and getattr(self.chain, "mtp", None) is not None:
+        if mamba.intermediate and total is None and getattr(self.chain, "mtp", None) is not None:
             raise Qwen38VLLMError("an MTP chain prefills a prompt in one chunk (launch check: the step budget)")
         if vision is not None and mamba.start:
             raise Qwen38VLLMError("an image prompt starts at position 0 (vLLM never serves it a prefix hit)")
@@ -1133,6 +1152,8 @@ class Qwen38VLLMSequence:
             reuse=reuse,
             resident_cold=resident_cold,
             boundaries=lambda origin, count: self._split_points(origin, count, vision),
+            total=total,
+            resident_window=None if self.failed or self.stale else self.resident_window,
         )
 
     def _split_points(self, origin: int, count: int, vision: Any) -> frozenset[int]:
@@ -1149,7 +1170,9 @@ class Qwen38VLLMSequence:
         points = None if boundaries is None else boundaries(self.chain, origin, count)
         return ends if points is None else points
 
-    def _restore_hit(self, mamba: Any, split: Any, token_ids: Sequence[int]) -> tuple[Any, int]:
+    def _restore_hit(
+        self, mamba: Any, split: Any, token_ids: Sequence[int], total: int | None = None
+    ) -> tuple[Any, int]:
         """The hit's state from vLLM's start blocks onto the reset chain (the headers checked first); on a refusal the
         prompt prefills from position 0 and its cuts are re-planned from there."""
 
@@ -1158,22 +1181,32 @@ class Qwen38VLLMSequence:
         session, start = self.session, split.start
         if not self.prefix_store.restore(mamba.groups, mamba.start_blocks, token_ids=token_ids[:start]):
             row = replace(mamba, start=0, start_blocks=(0,) * len(mamba.start_blocks))
-            return self._plan_split(row, 0, "reset", None), 0
+            return self._plan_split(row, 0, "reset", None, total), 0
         if start < 2:
             raise Qwen38VLLMError(f"a prefix hit at {start} tokens")
         session.committed = list(token_ids[:start])
         session.ple_context = (int(token_ids[start - 2]), int(token_ids[start - 1]))  # the n-gram history (c0, c1)
         return split, start
 
-    def _prefill_pieces(self, token_ids: Sequence[int], mamba: Any, split: Any, vision: Any) -> int:
+    def _prefill_pieces(
+        self, token_ids: Sequence[int], mamba: Any, split: Any, vision: Any, whole: Sequence[int] | None = None
+    ) -> int:
         """The chunked rows of a prefill with state blocks, piece by piece: each piece runs the passes of the split's
-        plan, and the state is saved (or its blocks marked empty) at each cut.  Returns the chunked rows."""
+        plan, and the state is saved (or its blocks marked empty) at each cut.  Returns the chunked rows.  ``whole``
+        (M4 W18): the row's whole sequence; an intermediate chunk then computes to the last boundary of the whole
+        prompt's plan at or below its end (its end cut is valid only when its end is one)."""
 
         from models.demos.blackhole.qwen38_flash_next.tools.qwen38_chat_session import alignment_steps
 
         session, store = self.session, self.prefix_store
         origin, count = split.window
         end = mamba.end if mamba.intermediate else len(token_ids) - 1
+        if whole is not None:
+            if mamba.intermediate:
+                stops = self._split_points(origin, count, vision)
+                end = max((stop for stop in stops if stop <= mamba.end), default=len(session.committed))
+                end = max(end, len(session.committed))
+            token_ids = whole
         chunked = count - alignment_steps(origin, count) >= CHUNK_PREFILL_MIN_ROWS
         if not chunked and mamba.intermediate:
             raise Qwen38VLLMError(f"an intermediate chunk of {count} rows from {origin}")
@@ -1830,7 +1863,12 @@ class Qwen38ForCausalLM:
         whole = interleaved_sequence(tokens, kwargs.get("sequence_lens"), 0, end, mamba, vision)
         try:
             if whole is None:
-                residue = self.sequence.prefill(history, request, vision, block_ids=block_ids, mamba=mamba)
+                sequence_tokens = None  # prefix caching with the whole sequence (M4 W18): the whole prompt's plan
+                if mamba is not None and vision is None and kwargs.get("sequence_lens") is not None:
+                    sequence_tokens = interleaved_sequence(tokens, kwargs["sequence_lens"], 0, end)
+                residue = self.sequence.prefill(
+                    history, request, vision, block_ids=block_ids, mamba=mamba, sequence_tokens=sequence_tokens
+                )
             else:
                 self.sequence.note_prefill_rows([(whole, start)])
                 residue = self.sequence.prefill_chunk(whole, start, end, request, block_ids=block_ids)

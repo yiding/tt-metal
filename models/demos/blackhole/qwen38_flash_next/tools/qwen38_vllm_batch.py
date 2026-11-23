@@ -713,6 +713,8 @@ class Qwen38BatchForCausalLM(Qwen38ForCausalLM):
 
     def __init__(self, sequence: Any, *, lanes: Any = None, lane_device: Any = None, **kwargs: Any) -> None:
         super().__init__(sequence, **kwargs)
+        # M4 W18: no presence penalty here, so a chunk may run its plan's alignment steps before the request begins
+        sequence.defer_alignment = False
         device = lane_device if lane_device is not None else Qwen38LaneDevice(lanes)
         self.lanes = Qwen38VLLMLanes(device)
         # The plugin pads decode to the nearest declared size >= the live rows: the lane traces serve B rows only.
@@ -837,7 +839,13 @@ class Qwen38BatchForCausalLM(Qwen38ForCausalLM):
                 elif mamba is None:
                     residue = self.sequence.prefill(history, request, None, block_ids=block_ids)
                 else:
-                    residue = self.sequence.prefill(history, request, None, block_ids=block_ids, mamba=mamba)
+                    # M4 W18 with prefix caching: the row's whole sequence, when the plugin passed it
+                    whole = None
+                    if kwargs.get("sequence_lens") is not None:
+                        whole = interleaved_sequence(tokens, kwargs["sequence_lens"], row, ends[row])
+                    residue = self.sequence.prefill(
+                        history, request, None, block_ids=block_ids, mamba=mamba, sequence_tokens=whole
+                    )
             finally:
                 self.sequence.prefix_reuse = reuse
             if (mamba is not None and mamba.intermediate) or (wholes is not None and residue is None):

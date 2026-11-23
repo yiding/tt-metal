@@ -271,6 +271,8 @@ def plan_prefill_split(
     reuse: str,
     resident_cold: bool,
     boundaries: Any,
+    total: int | None = None,
+    resident_window: tuple[int, int] | None = None,
 ) -> Qwen38PrefillSplit:
     """The split of one prefill row against its state blocks.  The chunked rows end at ``row.end - 1`` (the last
     prompt token is a forced step) or, for an intermediate chunk, at ``row.end``.
@@ -281,9 +283,18 @@ def plan_prefill_split(
     caching off runs for the prompt on a fresh sequence) -- or, when the hit is not a pass boundary of that plan, the
     prompt prefills from position 0.  ``resident_cold``: the resident state ends an intermediate chunk computed with the
     cold plan (so a continuation from it keeps that plan).  ``boundaries(origin, count)``: the positions a ``count``-row
-    prefill from ``origin`` can stop at without changing a token (its pass boundaries)."""
+    prefill from ``origin`` can stop at without changing a token (its pass boundaries).
+
+    ``total`` (M4 W18, interleaved prefill: the row's whole sequence is known): every chunk runs the plan of the whole
+    prompt, ``(origin, total - 1 - origin)``, as the unchunked prefill does, so a chunk's end state is a boundary of
+    that plan (else its end blocks hold no state: the chunk computes to the last boundary before its end).  The
+    resident state serves an intermediate chunk it does not pass (``common <= row.end``).  ``resident_window``: the
+    plan of the resident state when it ends an intermediate chunk; a chunk of the same plan continues it from wherever
+    it stopped (behind ``row.start`` when the last chunk ended between two boundaries)."""
 
     rows_end = row.end if row.intermediate else row.end - 1
+    if total is not None:
+        return _plan_whole_prompt_split(row, rows_end, common, reuse, boundaries, total, resident_window)
     own = reuse != "reset" and common > 0 and common >= row.start
     if own and row.intermediate and common != row.start:
         own = False  # vLLM computed this chunk's start: a resident state past it is not this chunk's
@@ -293,6 +304,41 @@ def plan_prefill_split(
     else:
         mode, start, origin = ("restore" if row.start else "reset"), row.start, 0
     count = rows_end - origin
+    stops = boundaries(origin, count)
+    if mode == "restore" and start not in stops:
+        mode, start = "reset", 0  # the hit is inside a pass of the prompt's plan: prefill from position 0
+    cuts = []
+    targets = [(row.checkpoint, row.checkpoint_blocks)] if row.checkpoint else []
+    if row.intermediate:
+        targets.append((row.end, row.end_blocks))
+    for position, blocks in targets:
+        cuts.append((position, blocks, start <= position <= rows_end and position in stops))
+    return Qwen38PrefillSplit(mode, start, (origin, count), tuple(cuts))
+
+
+def _plan_whole_prompt_split(
+    row: Qwen38MambaRow,
+    rows_end: int,
+    common: int,
+    reuse: str,
+    boundaries: Any,
+    total: int,
+    resident_window: tuple[int, int] | None,
+) -> Qwen38PrefillSplit:
+    if not row.end <= total:
+        raise Qwen38PrefixCacheError(f"a chunk ending at {row.end} of a {total}-token sequence")
+    resumes = (
+        resident_window is not None
+        and resident_window[0] + resident_window[1] == total - 1
+        and resident_window[0] <= common
+    )
+    own = reuse != "reset" and common > 0 and common <= rows_end and (resumes or row.start <= common)
+    if own:
+        mode, start = "own", common
+        origin = resident_window[0] if resumes else common
+    else:
+        mode, start, origin = ("restore" if row.start else "reset"), row.start, 0
+    count = total - 1 - origin
     stops = boundaries(origin, count)
     if mode == "restore" and start not in stops:
         mode, start = "reset", 0  # the hit is inside a pass of the prompt's plan: prefill from position 0

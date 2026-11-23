@@ -460,6 +460,8 @@ class Qwen38MTPBatchForCausalLM(Qwen38ForCausalLM):
 
     def __init__(self, sequence: Any, *, lanes: Any = None, lane_device: Any = None, **kwargs: Any) -> None:
         super().__init__(sequence, **kwargs)
+        # M4 W18: no presence penalty here, so a chunk may run its plan's alignment steps before the request begins
+        sequence.defer_alignment = False
         self.lanes = Qwen38MTPLanes(lane_device if lane_device is not None else lanes, drafts=self.mtp_depth())
         self.tt_supported_decode_batch_sizes = [self.lanes.lanes]
         # Sampled rows (top_k in [1, 32]) are the server's host loop and the host-decided split verify, as at B=1.

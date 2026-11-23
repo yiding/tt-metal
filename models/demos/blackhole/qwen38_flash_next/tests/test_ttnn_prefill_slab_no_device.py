@@ -66,13 +66,21 @@ def test_slab_row_contract(expect_error) -> None:
 
 
 def test_slab_routes_its_rows_in_one_call_and_reduces_in_512_row_blocks() -> None:
-    """A slab instance routes its rows in one moe_compute call on the local output path (height shard 1: nothing is
-    staged) and reduces in 512-row blocks; the chunk forms are untouched."""
+    """A slab instance routes its rows in one moe_compute call on the local output path and reduces in 512-row blocks;
+    its height shard count keeps it past the ring program's capacity (32 x d x shards < rows: the expert rows path,
+    which stages nothing) with at most 4 placement shards; the chunk forms are untouched."""
     per_call = (moe_module.routed_tokens_per_call_for(SLAB), moe_module.routed_tokens_per_call_for(256))
     assert per_call == (SLAB, 256), per_call
     assert moe_module.routed_tokens_per_call_for(128) == 128 and moe_module.routed_tokens_per_call_for(32) == 32
-    for ring in (7, 8):
-        assert moe_module.moe_compute_output_height_shard_dim(SLAB, matmul_ring_size=ring) == 1
+    for ring, d in ((7, 1), (8, 4)):
+        shards = {
+            rows: moe_module.moe_compute_output_height_shard_dim(rows, matmul_ring_size=ring)
+            for rows in range(256, 2049, 128)
+        }
+        assert all(1 <= n <= moe_module.SLAB_PLACEMENT_HEIGHT_SHARDS for n in shards.values()), (ring, shards)
+        assert all(32 * d * n < rows for rows, n in shards.items() if rows > 32 * d), (ring, shards)
+        assert shards[SLAB] == 4 and moe_module.moe_compute_data_parallel_cores(ring) == d, (ring, shards)
+    assert moe_module.moe_compute_output_height_shard_dim(512, matmul_ring_size=8) == 3
     assert moe_module.SLAB_REDUCE_BLOCK_ROWS == 512 and SLAB % moe_module.SLAB_REDUCE_BLOCK_ROWS == 0
     # a slab whose rows the 512-row blocks do not divide is refused at construction, not at its first slice
     assert [rows for rows in range(256, 4097, 128) if rows % moe_module.SLAB_REDUCE_BLOCK_ROWS] == sorted(

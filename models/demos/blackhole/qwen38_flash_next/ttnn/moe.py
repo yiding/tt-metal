@@ -137,23 +137,35 @@ def moe_fp32_dest_from_env(environ=None) -> bool:
 
 
 MOE_FP32_DEST = moe_fp32_dest_from_env()
-# moe_compute processes the tokens of one expert in 32-token chunks and admits at most
+# moe_compute's ring program processes the tokens of one expert in 32-token chunks and admits at most
 # TOKEN_SIZE x num_data_parallel_cores x output_height_shard_dim tokens per call; num_data_parallel_cores is
 # the largest d <= 4 dividing both the hidden tile count (80) and the live DRAM bank count (the matmul ring).
+# Past that ring capacity only the expert rows path serves (Blackhole, SingleCluster): its outputs 1-2 move to DRAM
+# and its double buffer is not written; output_height_shard_dim then sets only the placement program's cores
+# (output_height_shard_dim x num_data_parallel_cores), not a token cap.
 MOE_COMPUTE_TOKEN_SIZE = 32
 MOE_COMPUTE_HIDDEN_TILES = HIDDEN_SIZE // 32
+# A slab's one call places its rows on this many height shards at most (4 x 4 = 16 placement cores at d = 4): the
+# placement program's time falls 2.5x from 1 to 4 shards (0.66 -> 0.27 ms at 128 experts, 2048 tokens), and the
+# slab stays past the ring capacity so the call is the expert rows path's. Bitwise the same at every shard count.
+SLAB_PLACEMENT_HEIGHT_SHARDS = 4
+
+
+def moe_compute_data_parallel_cores(matmul_ring_size: int) -> int:
+    return max(d for d in range(1, 5) if MOE_COMPUTE_HIDDEN_TILES % d == 0 and matmul_ring_size % d == 0)
 
 
 def moe_compute_output_height_shard_dim(rows: int, *, matmul_ring_size: int) -> int:
-    """The smallest ``output_height_shard_dim`` under which ``moe_compute`` admits ``rows`` tokens.
+    """The ``output_height_shard_dim`` of a ``rows``-token ``moe_compute`` call.
 
-    A slab's one call uses 1; whether the op takes that many tokens in one call is ``Qwen38TTNNMoE.admit_slab_call``'s
-    to say."""
+    Up to 128 rows: the smallest under which the ring program admits the rows. A slab: the most placement shards
+    (at most ``SLAB_PLACEMENT_HEIGHT_SHARDS``) that keep the slab past the ring capacity, so its one call is the
+    expert rows path's; whether the op takes the slab in one call is ``Qwen38TTNNMoE.admit_slab_call``'s to say."""
 
+    per_shard = MOE_COMPUTE_TOKEN_SIZE * moe_compute_data_parallel_cores(matmul_ring_size)
     if is_slab_rows(rows):
-        return 1
-    data_parallel_cores = max(d for d in range(1, 5) if MOE_COMPUTE_HIDDEN_TILES % d == 0 and matmul_ring_size % d == 0)
-    return -(-rows // (MOE_COMPUTE_TOKEN_SIZE * data_parallel_cores))
+        return max(1, min(SLAB_PLACEMENT_HEIGHT_SHARDS, (rows - 1) // per_shard))
+    return -(-rows // per_shard)
 
 
 # The multi-row counts share moe_compute's one code path past rows == 1; each was checked bitwise against the one-row
@@ -785,6 +797,9 @@ class Qwen38TTNNMoE:
         self.output_height_shard_dim = moe_compute_output_height_shard_dim(
             self.routed_tokens, matmul_ring_size=ring_size
         )
+        # The routing's L1 shard sits on the one-shard drain core at every height shard count: the ring program
+        # (rows <= 128, one shard here) tilizes from it, the slab's expert rows path reads it through an accessor, and
+        # the fused programs reserve that core (fused/placement.reserved_cores).
         drain = ttnn.experimental.get_moe_tilize_drain_core(
             mesh_device,
             1,

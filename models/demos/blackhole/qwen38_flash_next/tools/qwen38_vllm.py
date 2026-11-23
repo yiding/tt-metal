@@ -820,7 +820,7 @@ class Qwen38VLLMSequence:
             split = self._plan_split(mamba, common, reuse, vision, total)
             if split.mode != "own":
                 common, reuse = 0, "reset"
-        swap_restore = mamba is None and vision is None and self._swap_wants(common)
+        swap_restore = mamba is None and vision is None and self._swap_wants(common, reuse, block_ids)
         if block_ids is not None and not swap_restore:
             common, reuse = self._rebind_blocks(common, reuse, block_ids)
             if split is not None and split.mode == "own" and reuse == "reset":
@@ -1041,7 +1041,7 @@ class Qwen38VLLMSequence:
         common, reuse = (0, "reset")
         if self.prefix_reuse and not self.failed and not self.stale:
             common, reuse = session.reusable_prefix(tokens, ())
-        swap_restore = self._swap_wants(common)
+        swap_restore = self._swap_wants(common, reuse, block_ids)
         if block_ids is not None and not swap_restore:
             common, reuse = self._rebind_blocks(common, reuse, block_ids)
         snapshot_before = session.snapshot
@@ -1179,17 +1179,27 @@ class Qwen38VLLMSequence:
 
     # -- host swap (M4 W19) -----------------------------------------------------------------------------
 
-    def _swap_wants(self, common: int) -> bool:
+    def _swap_wants(self, common: int, reuse: str, block_ids: Sequence[int] | None) -> bool:
         """Whether the request's staged load (if any) beats the resident reuse of ``common`` tokens (else the load is
-        reported unused): the restore then runs in place of the reset / snapshot restore."""
+        reported unused): the restore then runs in place of the reset / snapshot restore. A resident prefix whose
+        blocks cannot move to the request's blocks (:meth:`_rebind_blocks` would prefill anew) does not win."""
 
         swap, request = self.swap, self.swap_request
         if swap is None or request is None or request.load is None:
             return False
-        if common >= request.load.point.position:
+        if common >= request.load.point.position and self._resident_movable(common, reuse, block_ids):
             swap.resident_wins(request, common)
             return False
         return True
+
+    def _resident_movable(self, common: int, reuse: str, block_ids: Sequence[int] | None) -> bool:
+        """Whether :meth:`_rebind_blocks` keeps the resident reuse of ``common`` tokens (no device work)."""
+
+        chain = chain_paged_pools(self.chain)
+        if chain is None or block_ids is None or reuse == "reset":
+            return True
+        pages = -(-common // chain.paging.page_size)
+        return not pages or qsa_paged.rebind_pairs(chain.page_table.block_ids, block_ids, pages) is not None
 
     def _swap_restore(self, token_ids: Sequence[int], block_ids: Sequence[int] | None) -> tuple[int, str, str] | None:
         """The staged load onto the chain (its blocks, its state; the request's blocks become the table), else the

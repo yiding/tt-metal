@@ -130,8 +130,9 @@ def blocks_for(tokens: int, first: int) -> list[int]:
     return list(range(first, first + -(-tokens // PAGE)))
 
 
-def run(adapter, current, req_id, ids, steps, *, first_block):
-    """vLLM's loop for one request (greedy): prefill with its block table, then decode until ``steps`` tokens."""
+def run(adapter, current, req_id, ids, steps, *, first_block, blocks=None):
+    """vLLM's loop for one request (greedy): prefill with its block table (``blocks``, else consecutive from
+    ``first_block``), then decode until ``steps`` tokens."""
 
     current["req"] = req_id
     params = greedy_params()
@@ -139,7 +140,7 @@ def run(adapter, current, req_id, ids, steps, *, first_block):
         tokens=torch.tensor([list(ids)], dtype=torch.int64),
         start_pos=[0],
         prompt_lens=[len(ids)],
-        page_table=table(blocks_for(len(ids) + steps, first_block)),
+        page_table=table(blocks if blocks is not None else blocks_for(len(ids) + steps, first_block)),
         kv_cache=[],
         enable_trace=False,
         empty_slots=[0],
@@ -266,6 +267,25 @@ def test_the_resident_state_wins_over_a_load_it_covers_no_device(monkeypatch) ->
     assert adapter.sequence.last_prefill.reuse == "extends"
     assert backend.take_reports()["loads"] == [("A2", "resident", 39)]
     assert device.loads == []
+
+
+def test_a_load_beats_a_resident_prefix_whose_blocks_cannot_move_no_device(monkeypatch) -> None:
+    # vLLM hands a continuation the finished request's blocks back in reverse: the resident pages cannot be copied
+    # to them in one pass, so the resident reuse would prefill anew; the staged load restores instead
+    adapter, chain, backend, device, current = make_swapped(monkeypatch)
+    ids = prompt(40, seed=13)
+    backend.stage("A", armed=[1])
+    out = run(adapter, current, "A", ids, 4, first_block=1)
+    backend.forget("A")
+    backend.take_reports()
+    turn2 = ids + out + [7, 8, 9]
+    reversed_blocks = blocks_for(len(turn2) + 3, 1)[::-1]
+    backend.stage("A2", load=load_of(device, 1))
+    assert run(adapter, current, "A2", turn2, 3, first_block=1, blocks=reversed_blocks) == reference(turn2, 3)
+    record = adapter.sequence.last_prefill
+    assert (record.reuse, record.prefix_reused) == ("swap-snapshot", 39)
+    assert backend.take_reports()["loads"] == [("A2", "restored", 39)]
+    assert chain.built_target.model.paged_chain.page_table.block_ids == tuple(reversed_blocks)
 
 
 @pytest.mark.parametrize("fault", ["tokens", "missing-state", "missing-blocks", "position"])

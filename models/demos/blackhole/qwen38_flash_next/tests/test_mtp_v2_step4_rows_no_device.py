@@ -487,7 +487,8 @@ def test_gdn_rows_and_one_row_bodies_are_the_pinned_walks() -> None:
         return [call.removeprefix(prefix) for call in ordered_calls(node) if call.startswith(prefix + "_")]
 
     # forward_rows gathers and hands the body to the resolved rows form (a padded long pass of the streamed prefill:
-    # the composed body with the pass's row masks); the composed body is walked below.
+    # the GDN's resolved slab body with the pass's padding, i.e. gdn_slab_rows on a padded slab, else the composed
+    # chain with the pass's row masks); the composed body is walked below.
     assert walk(methods["forward_rows"]) == [
         "_validate_state",
         "_validate_rows_state",
@@ -495,13 +496,16 @@ def test_gdn_rows_and_one_row_bodies_are_the_pinned_walks() -> None:
         "_rows_body_padded",
         "_rows_body",
     ]
-    assert walk(methods["_rows_body_padded"]) == [
-        "_project_rows",
-        "_causal_conv_rows",
-        "_make_chunk_inputs",
-        "_chunk_rows",
-        "_gate_and_project_rows",
-    ]
+    assert walk(methods["_rows_body_padded"]) == ["_rows_body_slab()", "_rows_body_slab"]
+    padded_call = next(
+        node
+        for node in ast.walk(methods["_rows_body_padded"])
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Call)
+    )
+    assert {keyword.arg: ast.unparse(keyword.value) for keyword in padded_call.keywords} == {
+        "full_tile": "full_tile",
+        "padding": "padding",
+    }
     # the wrap's composed fallback hands every pass to the GDN's resolved slab body (gdn_slab_rows: the fused slab body
     # on a full slab, else the composed chain, whose walk is pinned here)
     assert walk(ast.parse(inspect.getsource(gdn_rows_wrap.rows_body_composed)), "gdn.") == ["_rows_body_slab()", "_rows_body_slab"]
@@ -512,6 +516,29 @@ def test_gdn_rows_and_one_row_bodies_are_the_pinned_walks() -> None:
         "_chunk_rows",
         "_gate_and_project_rows",
     ]
+    # the chain's padded form masks the chunk inputs with the pass's padding (None on a full pass)
+    chain_calls = [
+        node
+        for node in ast.walk(ast.parse(inspect.getsource(gdn_slab_rows.rows_body_chain)))
+        if isinstance(node, ast.Call) and ast.unparse(node.func) == "gdn._make_chunk_inputs"
+    ]
+    assert [ast.unparse(keyword) for call in chain_calls for keyword in call.keywords] == ["padding=padding"]
+    # the fused slab body's call order (full and padded passes alike: the padding only sets gdn_pre_rows' row count)
+    slab_source = ast.parse(inspect.getsource(gdn_slab_rows.rows_body_slab))
+    assert walk(slab_source, "gdn.") == [
+        "_project_rows_linear",
+        "_land_rows_qkv",
+        "_validate_chunk_rows",
+        "_slab_out_project",
+        "_rows_output_tile",
+    ]
+    pre_runs = [node for node in ast.walk(slab_source) if isinstance(node, ast.Call) and ast.unparse(node.func) == "pre.run"]
+    assert len(pre_runs) == 1
+    assert {keyword.arg: ast.unparse(keyword.value) for keyword in pre_runs[0].keywords} == {
+        "rows": "real",
+        "token_major_gates": "True",
+        "chain_softplus": "True",
+    }
     assert walk(methods["_project_rows"]) == ["_project_rows_linear", "_land_rows_qkv"]
     assert walk(methods["_gate_and_project_rows"])[-1] == "_rows_output_tile"
     assert walk(methods["commit_rows"]) == [
@@ -535,6 +562,40 @@ def test_gdn_rows_and_one_row_bodies_are_the_pinned_walks() -> None:
     forward = methods["forward_decode"]
     assert walk(forward) == ["_validate_state", "_all_gather_hidden", "_project", "_gdn_step", "_out_project"]
     assert "rows" not in source_segment(GDN_SOURCE, forward)
+
+
+def test_gdn_slab_rows_admits_padded_slabs_with_whole_real_tile_rows(monkeypatch) -> None:
+    """The fused slab body serves the streamed prefill's padded last slab (W27): a padding built for the slab's rows
+    with a whole number of real tile rows below it; anything else (a padding of another form, a partial tile row, no
+    real or no pad rows) is the chain's."""
+
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(gdn_slab_rows, "geometry_admitted", lambda: True)
+    heads, dim = gdn_slab_rows.HEADS, gdn_slab_rows.HEAD_DIM
+
+    def rows_state(tile_rows):
+        return SimpleNamespace(
+            constants=SimpleNamespace(rows=tile_rows, tile_rows=tile_rows),
+            v=SimpleNamespace(buffer_address=lambda: 0),
+            slab_buffers=object(),
+        )
+
+    state = SimpleNamespace(recurrent=SimpleNamespace(shape=(1, heads, dim, dim), dtype=gdn_slab_rows.FP32))
+
+    def admits(tile_rows, padding):
+        return gdn_slab_rows.admits(None, None, rows_state(tile_rows), state, padding=padding)
+
+    def padding(real, tile_rows):
+        return SimpleNamespace(real=real, tile_rows=tile_rows)
+
+    assert admits(2048, None) and admits(512, None)
+    assert admits(2048, padding(1344, 2048)) and admits(2048, padding(32, 2048)) and admits(512, padding(480, 512))
+    assert not admits(2048, padding(2048, 2048))  # no pad rows: a full pass
+    assert not admits(2048, padding(1000, 2048))  # a partial real tile row
+    assert not admits(2048, padding(0, 2048))
+    assert not admits(2048, padding(96, 512))  # built for another form
+    assert not gdn_slab_rows.admits(None, None, rows_state(2048), state, full_tile=True, padding=padding(96, 2048))
 
 
 # --------------------------------------------------------------------------- PLE under the fake

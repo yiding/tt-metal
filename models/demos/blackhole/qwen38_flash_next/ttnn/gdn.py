@@ -3326,7 +3326,8 @@ class Qwen38TTNNGDN:
 
         ``padding`` (a long form only: the 128-row chunk or a slab) makes rows ``padding.real ..`` pad rows: their
         update is the identity, so ``final_state`` is the state after the last real row (commit it with
-        :meth:`commit_rows_padded`).  The long forms run the composed body (the fused rows forms are 32-row only).
+        :meth:`commit_rows_padded`).  A padded slab runs the fused slab body (``gdn_slab_rows``), the padded 128-row
+        chunk the composed body.
         """
 
         self._validate_state(state)
@@ -3354,16 +3355,12 @@ class Qwen38TTNNGDN:
         *,
         full_tile: bool = False,
     ):
-        """The composed rows body (``gdn_rows_wrap.rows_body_composed``) with the padded pass's row masks in the chunk
-        inputs: rows ``padding.real ..`` get beta = g = 0 and zero q / k / v (an identity update).  Returns
-        ``(output, final_state)``."""
+        """The rows body with the padded pass's row masks: rows ``padding.real ..`` get beta = g = 0 and zero q / k / v
+        (an identity update).  On a padded slab the fused slab body (``gdn_slab_rows``: ``gdn_pre_rows`` with the real
+        row count), else (the 128-row chunk, QWEN38_FUSED_OFF=gdn_slab_rows) the composed chain with the masks in the
+        chunk inputs (``gdn_slab_rows.rows_body_chain``).  Returns ``(output, final_state)``."""
 
-        z, a, b = self._project_rows(full_hidden, rows_state)
-        conv = self._causal_conv_rows(rows_state)
-        self._make_chunk_inputs(conv, a, b, rows_state, padding=padding)
-        recurrent_output, final_state = self._chunk_rows(rows_state, initial_state=state.recurrent)
-        output = self._gate_and_project_rows(recurrent_output, z, full_hidden, rows_state, full_tile=full_tile)
-        return output, final_state
+        return self._rows_body_slab()(self, full_hidden, rows_state, state, full_tile=full_tile, padding=padding)
 
     def _advance_history_rows(self, rows_state: Qwen38TTNNGDNRowsState, selectors: Qwen38TTNNRowsSelectors) -> None:
         """``history <- window[c : c + 3]`` with ``c = accepted + 1``: one exact 0/1 selection matmul against

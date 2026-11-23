@@ -23,7 +23,9 @@ the permutes back to head-major. This body runs instead:
 
 Every arithmetic step keeps the chain's ops, operand order, precision points and accumulation, so the class is
 BITWISE (tests/test_gdn_slab_rows_device.py: the body's output rows and final state against the composed body on the
-same inputs). Padded passes, the 128-row chunk and the 32-row forms keep their own bodies.
+same inputs). A padded slab (the streamed prefill's last pass) runs the same body with ``gdn_pre_rows``' row count set
+to its real rows (tests/test_gdn_slab_rows_device.py's padded case, against the masked chain); the 128-row chunk and
+the 32-row forms keep their own bodies.
 """
 
 from __future__ import annotations
@@ -190,23 +192,30 @@ def chunk(q_c, k_c, v, g, beta, initial_state, chunk_tiles, *, rows_total: int):
 # ------------------------------------------------------------------------------------------------- the two bodies
 
 
-def rows_body_chain(gdn, full_hidden, rows_state, state, *, full_tile: bool = False):
-    """The composed rows body from ``ttnn/gdn.py`` (every form, every row count)."""
+def rows_body_chain(gdn, full_hidden, rows_state, state, *, full_tile: bool = False, padding=None):
+    """The composed rows body from ``ttnn/gdn.py`` (every form, every row count); a padded long pass (``padding``)
+    masks its chunk inputs with the pass's row masks (rows ``padding.real ..``: an identity update)."""
 
     z, a, b = gdn._project_rows(full_hidden, rows_state)
     conv = gdn._causal_conv_rows(rows_state)
-    gdn._make_chunk_inputs(conv, a, b, rows_state)
+    gdn._make_chunk_inputs(conv, a, b, rows_state, padding=padding)
     recurrent_output, final_state = gdn._chunk_rows(rows_state, initial_state=state.recurrent)
     output = gdn._gate_and_project_rows(recurrent_output, z, full_hidden, rows_state, full_tile=full_tile)
     return output, final_state
 
 
-def rows_body_slab(gdn, full_hidden, rows_state, state, *, full_tile: bool = False):
+def rows_body_slab(gdn, full_hidden, rows_state, state, *, full_tile: bool = False, padding=None):
     """The fused slab body: in-projection, qkv landing, ``gdn_pre_rows``, the chunk prims, ``gdn_post_rows``,
-    out-projection. ``rows_state.q`` / ``k`` / ``beta`` / ``g`` are not written (the pass's own buffers are)."""
+    out-projection. ``rows_state.q`` / ``k`` / ``beta`` / ``g`` are not written (the pass's own buffers are).
+
+    A padded pass (``padding``: the streamed prefill's last slab, ``padding.real`` real rows, a multiple of 32) runs
+    ``gdn_pre_rows`` with ``rows = padding.real``: its writers zero q / k / beta / g of every tile row at or past it and
+    its v row mask is the pass's (``+0``, the chain's ``x * row_mask`` multiplies), so the pad rows' updates are the
+    identity and the final state is the state after the last real row, as in the masked chain."""
 
     buffers = buffers_of(rows_state)
     tile_rows = rows_state.constants.tile_rows
+    real = tile_rows if padding is None else int(padding.real)
     chunks = tile_rows // TILE
     mesh = gdn.mesh_device
     projected = gdn._project_rows_linear(full_hidden, rows_state)
@@ -230,7 +239,7 @@ def rows_body_slab(gdn, full_hidden, rows_state, state, *, full_tile: bool = Fal
         beta,
         g,
         sig,
-        rows=tile_rows,
+        rows=real,
         token_major_gates=True,
         chain_softplus=True,
     )
@@ -261,12 +270,17 @@ def rows_body_slab(gdn, full_hidden, rows_state, state, *, full_tile: bool = Fal
     return gdn._rows_output_tile(output, rows_state, full_tile=full_tile), final_state
 
 
-def admits(gdn, full_hidden, rows_state, state, *, full_tile: bool = False) -> bool:
+def admits(gdn, full_hidden, rows_state, state, *, full_tile: bool = False, padding=None) -> bool:
     """A qualifying slab rows state carrying the body's constants, the single-lane fp32 recurrent state, and the
-    rows form of the pass (no full-tile output: that is the 32-row form's option)."""
+    rows form of the pass (no full-tile output: that is the 32-row form's option); a padding, when given, built for
+    the slab's rows with whole real tile rows."""
 
     if full_tile or buffers_of(rows_state) is None or not qualifies(rows_state):
         return False
+    if padding is not None:
+        real, tile_rows = int(getattr(padding, "real", 0)), int(rows_state.constants.tile_rows)
+        if getattr(padding, "tile_rows", None) != tile_rows or real % TILE or not TILE <= real < tile_rows:
+            return False
     recurrent = getattr(state, "recurrent", None)
     if recurrent is None:
         return False

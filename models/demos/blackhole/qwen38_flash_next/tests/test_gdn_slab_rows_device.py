@@ -9,6 +9,11 @@ fused body (``gdn_pre_rows`` + the chunk prims + ``gdn_post_rows``) and the comp
 must be bitwise equal; then the fused pass is committed and two more decode positions run, and those outputs are checked
 against the oracle as in ``test_gdn_tp_slab``. Slabs 512 and 2048 rows (the streamed prefill's two forms) and 256.
 
+``test_gdn_slab_rows_padded_bitwise``: the same on a padded slab (the streamed prefill's last pass: ``real`` real rows,
+the rest pad rows of random hidden), the fused body with ``gdn_pre_rows``' row count against the masked chain
+(``rows_body_chain(padding=)``); the fused pass is committed with ``commit_rows_padded`` and the next decode positions
+continue from the last real row (oracle PCC).
+
 ``QWEN38_GDN_SLAB_TIMING=1`` also logs the synchronized wall time of both bodies (mean of 5 passes after a warm one).
 
 Run:  QWEN38_FUSED_DEVICE_TEST=1 QWEN38_TP=2 pytest models/demos/blackhole/qwen38_flash_next/tests/test_gdn_slab_rows_device.py
@@ -33,7 +38,7 @@ from models.demos.blackhole.qwen38_flash_next.tests.test_gdn_tp import (  # noqa
 )
 from models.demos.blackhole.qwen38_flash_next.ttnn import fused
 from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import MESH_SHAPE, TP_SIZE
-from models.demos.blackhole.qwen38_flash_next.ttnn.gdn import CONV_KERNEL_SIZE
+from models.demos.blackhole.qwen38_flash_next.ttnn.gdn import CONV_KERNEL_SIZE, build_rows_padding
 
 
 def _bits_equal(a: torch.Tensor, b: torch.Tensor) -> bool:
@@ -131,6 +136,93 @@ def test_gdn_slab_rows_bitwise(gdn_harness, slab_rows, pcc_thresholds, record_pr
         module._rows_slab_call = fused.resolve_admitted(fused.gdn_slab_rows.NAME)
         if rows_input is not None:
             ttnn.deallocate(rows_input)
+        rows_state.deallocate()
+        constants.deallocate()
+        state.deallocate()
+        weights.deallocate()
+
+
+@run_for_blackhole()
+@pytest.mark.timeout(3600)
+@pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
+@pytest.mark.parametrize("device_params", [GDN_DEVICE_PARAMS], indirect=True)
+@pytest.mark.parametrize("slab_rows,real", [(2048, 1344), (2048, 32), (512, 480)])
+def test_gdn_slab_rows_padded_bitwise(gdn_harness, slab_rows, real, pcc_thresholds, record_property):
+    if not fused.enabled(fused.gdn_slab_rows.NAME):
+        pytest.skip(f"gdn_slab_rows does not serve at TP{TP_SIZE} (or is switched off)")
+    harness = gdn_harness
+    weights, module, reference = harness.build(0, PROJECTION_DTYPES["bf8"])
+    generator = torch.Generator().manual_seed(4100 + slab_rows + real)
+    sizes = (5, real, 2)
+    hidden = torch.randn((1, sum(sizes), HIDDEN_SIZE), generator=generator).to(torch.bfloat16)
+    pad_rows = torch.randn((1, slab_rows - real, HIDDEN_SIZE), generator=generator).to(torch.bfloat16)
+    segments = torch.split(hidden, sizes, dim=1)
+    expected, reference_state = [], None
+    for segment in segments:
+        output, reference_state = reference.forward(segment, reference_state)
+        expected.append(output)
+
+    state = module.allocate_state()
+    constants = module.allocate_rows_constants(slab_rows)
+    rows_state = module.allocate_rows_state(constants)
+    padding = build_rows_padding(harness.mesh_device, real, slab_rows)
+    rows_input = None
+    try:
+        assert rows_state.slab_buffers is not None, "the slab rows state carries no gdn_slab_rows constants"
+        assert fused.gdn_slab_rows.admits(module, None, rows_state, state, padding=padding)
+
+        def decode(segment):
+            outputs = []
+            for row in range(segment.shape[1]):
+                token = harness.upload_sharded(segment[:, row : row + 1].reshape(1, 1, 1, HIDDEN_SIZE))
+                result = module.forward_decode(token, state)
+                outputs.append(harness.download_sharded(result.hidden_sharded))
+                ttnn.deallocate(token)
+                ttnn.deallocate(result.hidden_sharded)
+            return torch.cat(outputs, dim=2)
+
+        got = [decode(segments[0])]
+        module.sync_rows_history_from_state(state, rows_state)
+        slab_input = torch.cat([segments[1], pad_rows], dim=1)
+        rows_input = harness.upload_sharded(slab_input.reshape(1, 1, slab_rows, HIDDEN_SIZE))
+
+        def slab_pass(body):
+            module._rows_slab_call = body
+            result = module.forward_rows(rows_input, state, rows_state, padding=padding)
+            return (
+                result,
+                harness.download_sharded(result.hidden_rows),
+                harness.download_sharded(result.final_state, dim=1),
+            )
+
+        chain_result, chain_rows, chain_state = slab_pass(fused.gdn_slab_rows.rows_body_chain)
+        ttnn.deallocate(chain_result.final_state)
+        fused_result, fused_rows, fused_state = slab_pass(fused.gdn_slab_rows.rows_body_slab)
+        rows_equal, state_equal = _bits_equal(fused_rows, chain_rows), _bits_equal(fused_state, chain_state)
+        real_equal = _bits_equal(fused_rows[..., :real, :], chain_rows[..., :real, :])
+        logger.info(
+            f"TP{TP_SIZE} padded slab {slab_rows} real {real}: output rows bitwise {rows_equal} (real rows "
+            f"{real_equal}, max |d| {(fused_rows - chain_rows).abs().max().item():.3e}), final state bitwise "
+            f"{state_equal} (max |d| {(fused_state - chain_state).abs().max().item():.3e})"
+        )
+        record_property("rows_bitwise", rows_equal)
+        record_property("state_bitwise", state_equal)
+        assert rows_equal and state_equal
+
+        got.append(fused_rows[..., :real, :])
+        module.commit_rows_padded(state, rows_state, fused_result.final_state, padding)
+        state.conv_phase = (sizes[0] + real) % CONV_KERNEL_SIZE
+        module.sync_state_from_rows_history(rows_state, state)
+        got.append(decode(segments[2]))
+        for index, (actual, reference_rows) in enumerate(zip(got, expected)):
+            score = pcc(actual.reshape(-1, HIDDEN_SIZE), reference_rows.reshape(-1, HIDDEN_SIZE))
+            logger.info(f"TP{TP_SIZE} padded slab {slab_rows}/{real} segment {index} ({sizes[index]} rows): PCC {score:.6f}")
+            assert score >= pcc_thresholds["test_gdn_tp"], f"segment {index}: PCC {score:.6f}"
+    finally:
+        module._rows_slab_call = fused.resolve_admitted(fused.gdn_slab_rows.NAME)
+        if rows_input is not None:
+            ttnn.deallocate(rows_input)
+        padding.deallocate()
         rows_state.deallocate()
         constants.deallocate()
         state.deallocate()

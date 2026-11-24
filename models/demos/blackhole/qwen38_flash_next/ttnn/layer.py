@@ -1324,44 +1324,19 @@ class Qwen38TTNNDecoderLayer:
     def _inject_ple_slab(
         self, residual_rows, prepared: Qwen38TTNNPLERowsPreparedInput, rows_state, padding: Qwen38TTNNRowsPadding | None = None
     ):
-        """The slab's PLE: the 128-row chunk pass (inject + full commit, bitwise the long chunk) per 128-row block of
-        the residual rows and the prepared rows, the injected blocks concatenated.  The PLE's gate keeps token-major
-        ``[rows, 4, 2560]`` fp32 intermediates whose branch dim pads to a tile: at 2048 rows they would be 670 MB.
+        """The slab's PLE: by default (fused ``ple_slab``, W33) one branch-major pass over the slab, bitwise the chain;
+        the chain (``QWEN38_FUSED_OFF=ple_slab``, TP4) runs the 128-row chunk pass (inject + full commit, bitwise the
+        long chunk) per 128-row block of the residual rows and the prepared rows, the injected blocks concatenated.  The
+        chain's token-major gate keeps ``[rows, 4, 2560]`` fp32 intermediates whose branch dim pads to a tile: at 2048
+        rows they would be 670 MB.
 
         A padded slab (``padding``) injects only the blocks holding real rows (a block of pad rows passes through
         unchanged: its rows are never read) and commits its last real block at the last real row."""
 
-        dram = ttnn.DRAM_MEMORY_CONFIG
-        rows = _shape(residual_rows)[2]
-        blocks = []
-        for start in range(0, rows, LONG_CHUNK_ROWS):
-            residual_block = ttnn.slice(
-                residual_rows,
-                (0, 0, start, 0),
-                (1, RESIDUAL_BRANCHES, start + LONG_CHUNK_ROWS, LOCAL_HIDDEN_SIZE),
-                memory_config=dram,
-            )
-            if padding is not None and start >= padding.real:
-                blocks.append(residual_block)
-                continue
-            rows_block = ttnn.slice(
-                prepared.embedding_rows,
-                (0, 0, start, 0),
-                (1, 1, start + LONG_CHUNK_ROWS, LOCAL_HIDDEN_SIZE),
-                memory_config=dram,
-            )
-            rows_block.update_tensor_topology(prepared.embedding_rows.tensor_topology())
-            block_prepared = Qwen38TTNNPLERowsPreparedInput(rows_block, (), ())
-            blocks.append(self.ple.inject_rows(residual_block, block_prepared, rows_state))
-            if padding is not None and start + LONG_CHUNK_ROWS > padding.real:
-                self.ple.commit_rows_padded(rows_state, padding)
-            else:
-                self.ple.commit_rows_full(rows_state)
-            block_prepared.release()
-        _deallocate_unique(residual_rows)
-        residual = ttnn.concat(blocks, dim=2, memory_config=dram)
-        _deallocate_unique(*blocks)
-        return residual
+        from models.demos.blackhole.qwen38_flash_next.ttnn import fused as fused_kernels
+
+        inject = fused_kernels.resolve("ple_slab")
+        return inject(self.ple, residual_rows, prepared.embedding_rows, rows_state, padding)
 
     def forward_chunk_generic(
         self,

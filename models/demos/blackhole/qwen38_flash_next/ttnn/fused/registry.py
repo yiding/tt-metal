@@ -41,6 +41,7 @@ DEFAULT_ON: frozenset[str] = frozenset(
         "moe_post",
         "moe_slab_reduce",
         "ple",
+        "ple_slab",
         "qsa_slab",
         "position_derive",
         "qsa_index_tail",
@@ -123,6 +124,9 @@ TP_ADMITTED["host_routed_pack"] = frozenset({1, 2, 4})
 # gr_slab: the prefill slab read's norm and gate stretches (W26), bitwise vs the slab chain at TP2 / TP1
 # (tests/test_gr_slab_device.py; notes: 2026-11-23 - q38fn fused slab prep). TP4 keeps the chain (not validated).
 TP_ADMITTED["gr_slab"] = frozenset({1, 2})
+# ple_slab: the PLE layer's prefill-slab injection on the branch-major slab (W33), bitwise vs the per-128-row-block chain
+# at TP2 / TP1 (tests/test_ple_slab_device.py; notes: 2026-11-24 - q38fn prefill fuse). TP4 keeps the chain.
+TP_ADMITTED["ple_slab"] = frozenset({1, 2})
 # qsa_slab: the prefill slab's QSA keep / fill, sparse-row expansion, paged translation and block masks from the slab
 # position (W33), bitwise vs the chain at TP2 / TP1 (tests/test_qsa_slab_device.py). TP4 keeps the chain.
 TP_ADMITTED["qsa_slab"] = frozenset({1, 2})

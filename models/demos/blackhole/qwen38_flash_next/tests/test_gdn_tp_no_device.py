@@ -260,7 +260,11 @@ def test_the_step_kernels_read_the_geometry_as_named_args() -> None:
         assert literal not in reader and literal not in writer, literal
     assert "{a_tile + gate_tile, b_tile + gate_tile}" in reader and "face_element(lane, gate_column)" in reader
     source = inspect.getsource(gdn_step.run)
-    assert "named=named" in source and 'named={"value_heads": heads}' in source
+    # W32: the value-column split is a named arg of all three kernels (the reader's through ``named``)
+    assert "named=named" in source and 'named={"value_heads": heads, "split": split}' in source
+    assert 'named={"split": split}' in source and '"split": split}' in source.split("named = ", 1)[1].split("\n")[0]
+    for text in (reader, writer, (kernels / "compute.cpp").read_text()):
+        assert 'get_named_compile_time_arg_val("split")' in text
     assert "geometry = gdn_geometry.for_value_heads(recurrent.shape[1])" in source
 
 
@@ -305,6 +309,10 @@ def test_the_rows_programs_take_this_widths_geometry() -> None:
     # the fold: SPLIT blocks per head where an 11 x 10 grid holds them (TP4, TP2), whole heads at TP1
     grid = SimpleNamespace(compute_with_storage_grid_size=lambda: SimpleNamespace(x=11, y=10))
     assert gdn_rows_scan.default_split(grid) == {4: 4, 2: 4, 1: 1}[TP]
+    # the decode step's value-column split (W32): 2 parts per item for one row when they fit one per core, else 1
+    assert gdn_step.choose_split(GDN_HEADS, 110) == 2
+    assert gdn_step.choose_split(2 * GDN_HEADS, 110, rows=2) == 1
+    assert gdn_step.choose_split(200, 110) == 1
     # no geometry literal is left in the rows kernels
     for package, name in (
         (pre, "reader_qkv.cpp"),

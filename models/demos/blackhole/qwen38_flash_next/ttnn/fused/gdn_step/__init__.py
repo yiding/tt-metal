@@ -84,6 +84,11 @@ CBS = (
     (27, FP32, 1),
 )
 CB_SNEW, CB_OUTS = 24, 25
+# W32 value-column split: the parts' gathered read-out tiles (bf16, the whole head), filled by the parts' writers
+CB_GATHER = 28
+CB_OWN = 29  # this part's read-out tiles, packed by the compute for the writer to send
+SPLITS = (4, 2, 1)
+SPLIT_ENV = "QWEN38_GDN_STEP_SPLIT"
 # fp32 CBs consumed only by copy_tile (exact unpack to DST); matmul, reduce and broadcast operands stay Default
 FP32_COPY_CBS = (5, 7, 18, 19, 21, 22)
 
@@ -121,13 +126,39 @@ def constant_tiles(mesh, dt_bias, neg_exp_A):
     )
 
 
-def run(projected, older, newest, taps, constants, norm, recurrent, out):
+def split_from_env() -> int | None:
+    """``QWEN38_GDN_STEP_SPLIT`` = 1, 2 or 4 forces the value-column split (1 = the one-core-per-item program); unset
+    or ``auto``: :func:`choose_split`."""
+
+    value = os.environ.get(SPLIT_ENV, "").strip().lower()
+    if value in ("", "auto"):
+        return None
+    if value not in ("1", "2", "4"):
+        raise ValueError(f"{SPLIT_ENV} must be 1, 2, 4 or auto, got {value!r}")
+    return int(value)
+
+
+def choose_split(items: int, cores: int, rows: int = 1) -> int:
+    """The default value-column split (W32, from the p150 bench ``validation/decode-fuse/bench``, TP2): one row's items
+    over 2 parts when they fit one per core (TP2 24 items: 80.2 -> 77.9 us a call); otherwise 1. Split 4 measured
+    slower (90.2 us: the conv, l2 norms and gates every part recomputes dominate, not the state columns), as did split 2
+    at two rows (98.3 -> 104.8 us)."""
+
+    return 2 if rows == 1 and items * 2 <= cores else 1
+
+
+def run(projected, older, newest, taps, constants, norm, recurrent, out, *, split: int | None = None):
     """The program on explicit tensors (local shapes, one tile row), for the H value heads of ``recurrent`` (the
     geometry, ``gdn_geometry.for_value_heads(H)``; TP4 shapes in brackets): ``projected`` [1,1,rows,P] bf16 (P =
     4160); ``older`` the three older ring slots and ``newest`` the slot this token lands in, [1,1,rows,QKV] bf16
     (2560); ``taps`` 4 x [1,1,1,QKV] bf16; ``constants`` from ``constant_tiles``; ``norm`` [1,1,1,128] bf16;
     ``recurrent`` [rows,H,128,128] fp32 (H = 12; updated in place); ``out`` [1,1,rows,128 H] bf16 (1536; any memory
-    layout the TensorAccessor addresses)."""
+    layout the TensorAccessor addresses).
+
+    ``split`` (W32; default ``QWEN38_GDN_STEP_SPLIT`` or :func:`choose_split`): S > 1 runs each (lane, head) item on S
+    cores, part p owning value-column tiles [p 4/S, (p + 1) 4/S): each part computes the conv, the l2 norms and the gates
+    whole, the state update, read-out and gated output of its columns, and the parts gather the read-out tiles for the
+    gated norm's statistic. Every output tile's arithmetic is the S = 1 program's (bitwise)."""
 
     rows = fp.rows_of(projected)
     if len(tuple(recurrent.shape)) != 4 or recurrent.dtype != FP32:
@@ -151,13 +182,41 @@ def run(projected, older, newest, taps, constants, norm, recurrent, out):
     if int(constants.shape[1]) != 2 * heads:
         raise ValueError(f"gdn_step constants must hold {2 * heads} tiles, got {constants.shape}")
     mesh = projected.device()
-    named = geometry.named_args()
     items = [(lane, head) for lane in range(rows) for head in range(heads)]
-    work = fp.split_work(len(items), mesh)
+    grid = mesh.compute_with_storage_grid_size()
+    if split is None:
+        split = split_from_env()
+    if split is None:
+        split = choose_split(len(items), grid.x * grid.y, rows)
+    if split not in SPLITS or (split > 1 and len(items) * split > grid.x * grid.y):
+        raise ValueError(f"gdn_step split {split} for {len(items)} items on a {grid.x}x{grid.y} grid")
+    named = {**dict(geometry.named_args()), "split": split}
+    work = fp.split_work(len(items) * split, mesh)
     cores = fp.core_set(work)
+    if split > 1:
+        from .. import gr_read
 
-    def pairs(w):
-        return [value for item in items[w.start : w.start + w.count] for value in item]
+        if any(w.count != 1 for w in work):
+            raise RuntimeError(f"gdn_step split {split}: every core must take exactly one (item, part)")
+        noc = gr_read.noc_map(mesh)
+        # unit u = item u // split, part u % split; each part's writer needs every part's NoC coordinates
+        coordinates = [noc[(w.core.x, w.core.y)] for w in work]
+
+        def pairs(w):
+            item, part = divmod(w.start, split)
+            group = coordinates[item * split : (item + 1) * split]
+            return [*items[item], part, *(value for xy in group for value in xy)]
+
+        def compute_args(w):
+            return [w.count, w.start % split]
+
+    else:
+
+        def pairs(w):
+            return [value for item in items[w.start : w.start + w.count] for value in item]
+
+        def compute_args(w):
+            return [w.count]
 
     reader_cta = [rows]
     for tensor in (projected, *older, *taps, constants, norm, recurrent, newest):
@@ -175,6 +234,11 @@ def run(projected, older, newest, taps, constants, norm, recurrent, out):
     writer_addrs = [recurrent.buffer_address(), out.buffer_address()]
     defines = [("INP_FLOAT32", "1")]
     cbs = [fp.cb_descriptor(index, dtype, fp.TILE_BYTES[dtype], pages, cores) for index, dtype, pages in CBS]
+    semaphores = []
+    if split > 1:
+        cbs.append(fp.cb_descriptor(CB_GATHER, BF16, fp.TILE_BYTES[BF16], 4, cores))
+        cbs.append(fp.cb_descriptor(CB_OWN, BF16, fp.TILE_BYTES[BF16], 4 // split, cores))
+        semaphores.append(fp.semaphore_descriptor(0, cores))
     # the new state is read back by the compute (CB_SNEW) and drained by the writer (CB_OUTS): one allocation
     cbs.append(
         ttnn.CBDescriptor(
@@ -196,20 +260,21 @@ def run(projected, older, newest, taps, constants, norm, recurrent, out):
         writer_cta,
         [(w.core, [*writer_addrs, w.count, *pairs(w)]) for w in work],
         defines=defines,
-        named={"value_heads": heads},
+        named={"value_heads": heads, "split": split},
     )
     compute = fp.compute_kernel(
         COMPUTE,
         cores,
         [],
-        [(w.core, [w.count]) for w in work],
+        [(w.core, compute_args(w)) for w in work],
         defines=defines,
+        named={"split": split},
         fidelity=ttnn.MathFidelity.HiFi4,
         fp32_dest=True,
         unpack_to_dest_fp32=FP32_COPY_CBS,
     )
     io = [projected, *older, *taps, constants, norm, recurrent, newest]
-    fp.run_program([*io, out], fp.program_descriptor([reader, writer, compute], cbs))
+    fp.run_program([*io, out], fp.program_descriptor([reader, writer, compute], cbs, semaphores))
     return out
 
 

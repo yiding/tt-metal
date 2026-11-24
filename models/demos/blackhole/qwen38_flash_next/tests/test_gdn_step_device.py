@@ -110,6 +110,18 @@ def test_gdn_step_against_oracle_arithmetic(mesh_device, rows, record_property):
 
             step()
             results = [download_shards(tensor) for tensor in (newest, recurrent, out)]
+            # W32: every value-column split that fits the grid reproduces the default program bit for bit
+            grid = mesh_device.compute_with_storage_grid_size()
+            start = ttnn.from_torch(state_host, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=state_mapper)
+            for split in gs.SPLITS:
+                if split > 1 and rows * gs.HEADS * split > grid.x * grid.y:
+                    continue
+                ttnn.copy_host_to_device_tensor(start, recurrent)
+                gs.run(projected, older, newest, taps, constants, norm, recurrent, out, split=split)
+                for name, tensor, eager in zip(
+                    ("ring slot", "state", "gated output"), (newest, recurrent, out), results, strict=True
+                ):
+                    assert_shards_equal(tensor, eager, f"split {split}, {name}, seed {seed}")
             for die in range(DIES):
                 heads = slice(die * gs.HEADS, (die + 1) * gs.HEADS)
                 new_state, gated, *_ = gs.reference_step(

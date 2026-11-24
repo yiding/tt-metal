@@ -419,10 +419,14 @@ def _topology_key(tensor) -> tuple[Any, Any]:
 
 def unpack_host_routed_readback(host: torch.Tensor, rows: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """``(hidden [rows, 2560] bf16, indices [rows, 10] int64, scores [rows, 10] bf16)`` of a host-routed readback read
-    to the host (``ttnn.to_torch`` of one replica: uint16, or int32 holding the uint16 values)."""
+    to the host (``ttnn.to_torch`` of one replica: uint16, or int32 holding the uint16 values; or the replayer's staged
+    storage view, int16 holding the same bits)."""
 
     host = host.reshape(rows, HOST_ROUTED_READBACK_WIDTH)
-    bits = host.view(torch.int16) if host.dtype == torch.uint16 else host.to(torch.int16)
+    if host.dtype == torch.int16:
+        bits = host
+    else:
+        bits = host.view(torch.int16) if host.dtype == torch.uint16 else host.to(torch.int16)
     hidden = bits[:, :HIDDEN_SIZE].contiguous().view(torch.bfloat16)
     scores = bits[:, HIDDEN_SIZE : HIDDEN_SIZE + TOP_K].contiguous().view(torch.bfloat16)
     indices = bits[:, HIDDEN_SIZE + TOP_K : HIDDEN_SIZE + 2 * TOP_K].to(torch.int64) & 0xFFFF

@@ -129,6 +129,9 @@ def fake_ttnn(monkeypatch):
         "wait_for_event",
     ):
         monkeypatch.setattr(segments.ttnn, name, getattr(fake, name))
+    # the replay protocol on the to_torch / host_routed_image path the fake models; the staged buffers have their own
+    # gates below (test_host_routed_staging_*)
+    monkeypatch.setenv(segments.HOST_CUT_STAGING_ENV, "0")
     return fake
 
 
@@ -322,6 +325,138 @@ def test_unpack_matches_the_device_packing_and_the_eager_host_sum() -> None:
         assert torch.equal(got_hidden.view(torch.int16), hidden.view(torch.int16))
         assert torch.equal(got_scores.view(torch.int16), scores.view(torch.int16))
         assert torch.equal(got_indices, indices) and got_indices.dtype == torch.int64
+
+
+# -- the replayer's staged host buffers (W32) --------------------------------------------------------------------------
+
+
+def _reference_tile_image(routed: torch.Tensor, shards: int) -> list[torch.Tensor]:
+    """``host_routed_image``'s bytes per shard, built independently: bf16, rows padded to whole tiles with zeros, each
+    32 x 32 tile as four 16 x 16 faces (row-major tiles, faces and elements)."""
+
+    rows = routed.shape[0]
+    row_tiles = -(-rows // 32)
+    padded = torch.zeros((row_tiles * 32, HIDDEN_SIZE), dtype=torch.bfloat16)
+    padded[:rows] = routed.to(torch.bfloat16)
+    columns = HIDDEN_SIZE // shards
+    images = []
+    for shard in range(shards):
+        block = padded[:, shard * columns : (shard + 1) * columns]
+        tiles = block.reshape(row_tiles, 2, 16, columns // 32, 2, 16).permute(0, 3, 1, 4, 2, 5)
+        images.append(tiles.contiguous().reshape(-1).view(torch.uint8).clone())
+    return images
+
+
+class _FakeHostImage:
+    def __init__(self, shards: list[torch.Tensor]):
+        self.shards = shards
+
+    def host_buffer(self):
+        return SimpleNamespace(shape=lambda: (1, len(self.shards)))
+
+
+@pytest.fixture
+def staged_shards(monkeypatch):
+    """``host_routed_image`` -> the reference tile bytes (mapper = the shard count); shard views -> the fake's tensors."""
+
+    built = []
+
+    def image(routed, rows, mapper):
+        assert tuple(routed.shape) == (rows, HIDDEN_SIZE)
+        built.append(rows)
+        return _FakeHostImage(_reference_tile_image(routed, mapper))
+
+    monkeypatch.setattr(moe_module, "host_routed_image", image)
+    monkeypatch.setattr(segments, "_host_shard_bytes", lambda tensor, column: tensor.shards[column])
+    return built
+
+
+@pytest.mark.parametrize("shards", [1, 2])
+@pytest.mark.parametrize("rows", [1, 2, 5, 16, 17, 32, 40])
+def test_host_routed_staging_image_equals_the_host_routed_image(staged_shards, rows, shards) -> None:
+    generator = torch.Generator().manual_seed(rows * 10 + shards)
+    staging = segments.Qwen38HostRoutedStaging()
+    cut = segments.Qwen38SegmentCut(
+        segments.HOST_ROUTED, "moe layer 40", layer=40, rows=rows, routed_input=object(), mapper=shards
+    )
+    images = set()
+    for _ in range(3):  # the first call checks against host_routed_image, later ones rewrite the image in place
+        routed = torch.randn((rows, HIDDEN_SIZE), generator=generator) * 3
+        routed[0, :4] = torch.tensor([1.00390625, -2.00390625, 65504.0, 1e-40])  # ties and a denormal for the cast
+        image = staging.image(routed, cut)
+        images.add(id(image))
+        expected = _reference_tile_image(routed, shards)
+        assert all(torch.equal(image.shards[shard], expected[shard]) for shard in range(shards))
+    assert len(images) == 1 and staging.fallback_inputs == 0
+    # the zero image, the first call's check; nothing after
+    assert staged_shards == [rows, rows]
+
+
+def test_host_routed_staging_falls_back_when_the_layout_differs(staged_shards, monkeypatch) -> None:
+    staging = segments.Qwen38HostRoutedStaging()
+    cut = segments.Qwen38SegmentCut(segments.HOST_ROUTED, "moe layer 40", layer=40, rows=1, routed_input=object(), mapper=2)
+    staging.image(torch.zeros((1, HIDDEN_SIZE)), cut)  # builds the staged image (verified on zeros)
+    other = segments.Qwen38SegmentCut(segments.HOST_ROUTED, "moe layer 41", layer=41, rows=1, routed_input=object(), mapper=2)
+    real = moe_module.host_routed_image
+
+    def swapped(routed, rows, mapper):  # a layout the staging does not model: the shards' order swapped
+        image = real(routed, rows, mapper)
+        return _FakeHostImage(image.shards[::-1])
+
+    monkeypatch.setattr(moe_module, "host_routed_image", swapped)
+    routed = torch.randn((1, HIDDEN_SIZE))
+    first = staging.image(routed, other)
+    expected = swapped(routed, 1, 2).shards
+    assert staging.fallback_inputs == 1 and all(torch.equal(first.shards[i], expected[i]) for i in range(2))
+    second = staging.image(routed * 2, other)  # stays on host_routed_image
+    assert all(torch.equal(second.shards[i], swapped(routed * 2, 1, 2).shards[i]) for i in range(2))
+
+
+def test_host_routed_staging_reads_into_one_buffer_per_row_count(monkeypatch) -> None:
+    generator = torch.Generator().manual_seed(7)
+    rows = 2
+    device = {}
+
+    def readback():
+        hidden = torch.randn((rows, HIDDEN_SIZE), generator=generator).to(torch.bfloat16)
+        scores = torch.rand((rows, TOP_K), generator=generator).to(torch.bfloat16)
+        indices = torch.randint(0, ROUTED_EXPERTS, (rows, TOP_K), generator=generator)
+        return packed_readback(hidden, scores, indices)
+
+    class Host:
+        def __init__(self, data):
+            self.shards = [data.view(torch.int16).reshape(-1).view(torch.uint8).clone()]
+
+    class Local:
+        def __init__(self, name):
+            self.name = name
+
+        def cpu(self, blocking, cq_id):
+            assert blocking and cq_id == 1
+            return Host(device[self.name])
+
+    copies = []
+
+    def copy_device_to_host_tensor(local, host, blocking, cq_id):
+        assert blocking and cq_id == 1
+        copies.append(local.name)
+        host.shards[0].copy_(device[local.name].view(torch.int16).reshape(-1).view(torch.uint8))
+
+    monkeypatch.setattr(segments, "_host_shard_bytes", lambda tensor, column: tensor.shards[column])
+    monkeypatch.setattr(segments.ttnn, "copy_device_to_host_tensor", copy_device_to_host_tensor)
+    monkeypatch.setattr(
+        segments.ttnn, "to_torch", lambda host: host.shards[0].view(torch.int16).view(torch.uint16).view(1, 1, rows, -1)
+    )
+    staging = segments.Qwen38HostRoutedStaging()
+    views = []
+    for name in ("a", "b", "a"):
+        device[name] = readback()
+        view = staging.read(Local(name), rows, 1)
+        views.append(view)
+        for got, want in zip(unpack_host_routed_readback(view, rows), unpack_host_routed_readback(device[name], rows)):
+            assert torch.equal(got.view(torch.int16) if got.dtype == torch.bfloat16 else got,
+                               want.view(torch.int16) if want.dtype == torch.bfloat16 else want)
+    assert copies == ["b", "a"] and all(view.data_ptr() == views[0].data_ptr() for view in views)
 
 
 # -- the MoE forward's cut ---------------------------------------------------------------------------------------------
@@ -932,3 +1067,12 @@ def test_streamed_prefill_body_replays_no_trace() -> None:
     }
     assert not names & {"execute_trace", "_ttnn_execute_trace", "replay_commit", "Qwen38SegmentReplayer"}
     assert source.count("replay(") == source.count("traces.replay(") == 1
+
+
+def test_host_cut_staging_env_selects_the_staged_parts(monkeypatch) -> None:
+    for value, parts in (("", {"read", "image"}), ("1", {"read", "image"}), ("0", set()), ("read", {"read"}), ("image", {"image"})):
+        monkeypatch.setenv(segments.HOST_CUT_STAGING_ENV, value)
+        assert segments.host_cut_staging_from_env() == parts
+    monkeypatch.setenv(segments.HOST_CUT_STAGING_ENV, "both")
+    with pytest.raises(ValueError):
+        segments.host_cut_staging_from_env()

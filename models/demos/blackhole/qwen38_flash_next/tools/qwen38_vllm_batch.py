@@ -173,6 +173,8 @@ def install_request_guard() -> bool:
         if not hasattr(params, "presence_penalty"):  # pooling params: not served by this model anyway
             return
         why = batch_request_refusal(params, has_images=bool(processed_inputs.get("mm_placeholders")))
+        if why is None and launch_speculates(config):
+            why = speculative_batch_request_refusal(params)
         if why is not None:
             from vllm.exceptions import VLLMValidationError
 
@@ -183,6 +185,34 @@ def install_request_guard() -> bool:
     wrapped._qwen38_batch_guard = True  # type: ignore[attr-defined]
     platform.validate_request = wrapped
     return True
+
+
+def launch_speculates(config: Any) -> bool:
+    """A launch with a speculative config (the MTP lanes at ``max_num_seqs`` > 1)."""
+
+    return getattr(config, "speculative_config", None) is not None
+
+
+def speculative_batch_request_refusal(params: Any) -> str | None:
+    """M4 W35: the MTP lanes serve vLLM's ``logits`` accept mode (logprobs and host-sampled requests speculate on its
+    walk), which makes the plugin's admission take grammars and token filters too; they are not validated on the
+    lanes, so they stay refused as before (the plugin's refusal on an ``argmax_ids``-only launch)."""
+
+    controls = []
+    if getattr(params, "structured_outputs", None) is not None:
+        controls.append("structured_outputs")
+    if getattr(params, "bad_words", None):
+        controls.append("bad_words")
+    if getattr(params, "allowed_token_ids", None):
+        controls.append("allowed_token_ids")
+    if getattr(params, "min_tokens", 0):
+        controls.append(f"min_tokens={params.min_tokens!r}")
+    if not controls:
+        return None
+    return (
+        f"{controls} are not served with MTP speculative decoding and --max-num-seqs > 1 on Qwen3.8 (the MTP lanes): "
+        "send the request without them, or use a server without the speculative config"
+    )
 
 
 def launch_is_batched(config: Any) -> bool:

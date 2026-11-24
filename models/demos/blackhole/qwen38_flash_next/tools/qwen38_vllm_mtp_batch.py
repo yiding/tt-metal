@@ -16,12 +16,18 @@ generic, verify and draft states and its own captured B=1 pass-loop traces.
   pass of the lane on ``[token, drafts]``; ``propose_draft_tokens`` returns each lane's assembled drafts per row
   (``num_valid`` 0 declines a row); a short commit rolls the lane back (``mtp_leave``). Greedy rows take the fused
   verify, sampled rows the split verify decided on the host with the request's own generator (``accept_pass``).
-* **host-sampled steps** (``sampling_params`` None: the plugin keeps a step on vLLM's host sampler when a row needs
-  it, e.g. a logprobs request; such a step is an ordinary decode for every row and verifies nothing): each live lane
-  runs a *half pass*, the split head on ``[token, 0, 0, 0, 0]``, and returns row 0's full-vocabulary logits; the
-  token vLLM's sampler draws arrives with the row's next step and completes that pass (its tail, decision: the token,
-  no draft accepted). A logprobs request therefore stays unspeculated (one token per step) in its lane, as at B=1;
-  its logits are the verify form's row 0, not the 1-row decode's (the lanes keep no 1-row decode).
+* **logits verifies** (M4 W35): the plan also offers vLLM's ``logits`` accept mode, so every request is speculable;
+  a step with drafts and a row the id walk cannot certify (a logprobs request, a sampled request vLLM keeps on its
+  host sampler) is a ``logits`` verify. Each live lane runs a *half pass*: the split head on its offered drafts
+  ``[token, d_1 .. d_4]`` (one batch head over the lanes when every live lane is drafted), and the answer is every
+  verify row's full-vocabulary logits. vLLM's accept walk decides (and computes the logprobs, from the raw logits, as
+  vLLM does for spec decode); ``propose_draft_tokens`` then runs each lane's tail with that verdict (``count - 1``
+  drafts accepted, then the committed token: the split decision written, the tail and the split draft) and offers
+  the new drafts at once. A logprobs request therefore speculates like any other; its tokens are the verify form's.
+* **host-sampled steps** (``sampling_params`` None, no row drafted: e.g. the first step after a logprobs request's
+  prefill): each live lane runs the half pass on the placeholder drafts ``[token, 0, 0, 0, 0]`` and returns row 0's
+  logits; the tail runs at the proposal with vLLM's draw (no draft accepted), or, when no proposal came, with the
+  row's next step. The lanes keep no 1-row decode.
 * ``slot_remap`` is applied once to the slot -> lane map; ``note_state_slots_moved`` is checked against it;
   ``release_request(slot)`` frees the lane.
 * **the paged pool** (QWEN38_QSA_PAGED, the default at TP1 / TP2): a lane's QSA caches are the chain's pools (vLLM's
@@ -68,6 +74,7 @@ from models.demos.blackhole.qwen38_flash_next.tools.qwen38_vllm_batch import (
 )
 from models.demos.blackhole.qwen38_flash_next.tools.qwen38_vllm_mtp import (
     ACCEPT_MODE,
+    ACCEPT_MODE_LOGITS,
     MTP_DEPTH,
     PLACEHOLDER_TOKEN_ID,
     Qwen38MTPDriver,
@@ -138,19 +145,30 @@ class Qwen38MTPLaneDriver(Qwen38MTPDriver):
         return self.position if half is None else half.position + 1
 
     def _check_token(self, token: int, position: int) -> None:
+        half = self.chain.half
+        if half is not None:
+            # a pending half pass: vLLM committed 1 .. 1 + k of its tokens (accepted drafts, then the token)
+            if not half.position < position <= half.position + len(half.tokens):
+                raise Qwen38ChatChainError(f"runner position {position} after a half pass at {half.position}")
+            return
         if position != self.next_position:
             raise Qwen38ChatChainError(f"runner position {position} vs the lane's {self.next_position}")
 
     def resolve(self, token: int, position: int, count: int, *, sampled: bool | None = None) -> None:
-        """Before a pass on ``token`` at ``position``: the pending half pass completed with ``token`` (the host
-        sampler's draw), then the last device pass's commit resolved: a short ``count`` rolls back (leave), a whole
-        one stays in verify mode (the next pass's commit trace commits it). ``sampled`` (not None): a pass loop of
-        the other form is left too."""
+        """Before a pass on ``token`` at ``position``: a pending half pass not completed at the proposal is completed
+        here (its decision: the drafts up to ``position``, then ``token``: vLLM's verdict), then the last device pass's
+        commit resolved: a short ``count`` rolls back (leave), a whole one stays in verify mode (the next pass's
+        commit trace commits it). ``sampled`` (not None): a pass loop of the other form is left too."""
 
         self._require_live()
         self._check_token(token, position)
-        if self.chain.half is not None:
-            self.half_complete(token)
+        half = self.chain.half
+        if half is not None:
+            if half.batch:
+                raise Qwen38ChatChainError("a batch half pass completes with its batch, not one lane")
+            accepted = position - half.position - 1
+            self.half_complete(token, accepted)
+            count = accepted + 1  # the half pass's decision is the whole commit
         run = self.run
         if run is None:
             if self.chain.mtp.chain is not None:
@@ -194,38 +212,97 @@ class Qwen38MTPLaneDriver(Qwen38MTPDriver):
         self.stats.bootstraps += 1
         return self.run
 
-    def half_begin(self, token: int, position: int, count: int, *, decide: Any, sampled: bool) -> torch.Tensor:
-        """A host-sampled step: the half pass on ``token`` at ``position``; returns row 0's logits (fp32 [VOCAB])."""
+    def _take_offered(self, token: int, drafts: Sequence[int], position: int) -> tuple[int, ...]:
+        """A verify of the offered drafts (a prefix of them) is starting: :meth:`step`'s checks, the previous pass's
+        rows committed to the session; returns the k drafts the device assembled (the verify block's columns)."""
 
-        self.resolve(token, position, count)
-        run = self.run
-        if run is not None:  # a whole commit: the half pass's commit trace commits it
-            self.session.committed.extend(run.rows)
-            self.run, self.offered = None, None
+        self._require_live()
+        run, offered = self.run, self.offered
+        drafts = tuple(int(value) for value in drafts)
+        if self.chain.half is not None or run is None or offered is None or not drafts:
+            raise Qwen38ChatChainError(f"a verify of {len(drafts)} drafts the lane never offered")
+        if token != run.next_tokens[0] or drafts != offered[: len(drafts)]:
+            raise Qwen38ChatChainError(f"verify block {[token, *drafts]} is not the lane's next pass {list(run.next_tokens)}")
+        if position != self.position:
+            raise Qwen38ChatChainError(f"runner position {position} vs the lane's {self.position}")
+        self.session.committed.extend(run.rows)
+        self.run, self.offered = None, None
+        return tuple(int(value) for value in run.next_tokens[1:])
+
+    def half_begin(
+        self,
+        token: int,
+        position: int,
+        count: int,
+        *,
+        decide: Any,
+        sampled: bool,
+        drafts: Sequence[int] | None = None,
+    ) -> Any:
+        """A host-decided step: the half pass on ``token`` at ``position`` (``drafts``: a ``logits`` verify of the
+        offered drafts; None: a host-sampled ordinary step on the placeholder drafts). Returns the half pass (its
+        ``rows``: every verify row's fp32 logits)."""
+
+        if drafts is None:
+            self.resolve(token, position, count)
+            run = self.run
+            if run is not None:  # a whole commit: the half pass's commit trace commits it
+                self.session.committed.extend(run.rows)
+                self.run, self.offered = None, None
+            fed = None
+        else:
+            fed = self._take_offered(token, drafts, position)
         opened = self.chain.mtp.chain is None
         try:
-            half = self.chain.half_begin(token, position, self.session.ple_context, decide=decide, sampled=sampled)
+            half = self.chain.half_begin(
+                token, position, self.session.ple_context, decide=decide, sampled=sampled, drafts=fed
+            )
         except BaseException:
             self.sequence.failed = True
             raise
         if opened:  # the pass loop's form, for the device passes that may follow
             self.sampled = bool(sampled or decide is not None)
-        self.stats.one_row_steps += 1
-        return half.logits
+        if drafts is None:
+            self.stats.one_row_steps += 1
+        return half
 
-    def half_complete(self, chosen: int) -> Qwen38MTPRun:
+    def half_complete(self, chosen: int, accepted: int = 0) -> Qwen38MTPRun:
+        """The pending half pass's tail with vLLM's verdict: ``accepted`` drafts, then ``chosen``."""
+
         half = self.chain.half
         try:
-            record = self.chain.half_complete(chosen)
+            record = self.chain.half_complete(chosen, accepted)
         except BaseException:
             self.sequence.failed = True
             raise
+        return self._adopt_half(half, record, int(chosen), int(accepted))
+
+    def _adopt_half(self, half: Any, record: Any, chosen: int, accepted: int) -> Qwen38MTPRun:
         next_tokens = tuple(int(value) for value in self.chain.mtp.chain.next_tokens)
         argmaxes = tuple(int(value) for value in record.argmaxes[: self.drafts + 1])
-        self.run = Qwen38MTPRun(half.position, (half.token,), (int(chosen),), argmaxes, next_tokens)
+        drafts = tuple(int(value) for value in half.drafts[:accepted]) if accepted else ()
+        if next_tokens[0] != chosen:
+            raise Qwen38ChatChainError(f"next pass tokens {next_tokens} do not start at the chosen {chosen}")
+        self.run = Qwen38MTPRun(half.position, (half.token, *drafts), (*drafts, chosen), argmaxes, next_tokens)
         self.offered = None
         self.stats.passes += 1
         return self.run
+
+    def begin_batch_half(self, token: int, drafts: Sequence[int], position: int) -> None:
+        """A ``logits`` verify of the offered drafts in a batch head (``Qwen38ChainMTPLanes.run_batch_head``)."""
+
+        self._take_offered(token, drafts, position)
+
+    def end_batch_half(self, half: Any, record: Any, chosen: int, accepted: int) -> Qwen38MTPRun:
+        try:
+            run = self._adopt_half(half, record, chosen, accepted)
+        except BaseException:
+            self.sequence.failed = True
+            raise
+        if int(record.tokens[0]) != half.token or int(record.accepted) != accepted:
+            self.sequence.failed = True
+            raise Qwen38ChatChainError(f"batch pass record {record.tokens} / {record.accepted} vs the half pass's")
+        return run
 
     def batch_steppable(self, token: int, drafts: Sequence[int], position: int) -> bool:
         """Whether :meth:`step` on these arguments would run a plain pass (what a batch pass takes over)."""
@@ -277,6 +354,7 @@ class Qwen38MTPLaneOwner:
     timing: Qwen38StepTiming = field(default_factory=Qwen38StepTiming)
     steps: int = 0
     host_steps: int = 0
+    logits_steps: int = 0  # W35: logits verifies of its drafts (vLLM's accept walk decides)
 
 
 class Qwen38MTPLanes:
@@ -432,6 +510,59 @@ class Qwen38MTPLanes:
             lane: drivers[lane].end_batch_step(records[lane], steps[lane][0], steps[lane][2]) for lane in steps
         }
 
+    def head_batch(self, steps: dict[int, tuple[int, Sequence[int], int]]) -> dict[int, Any] | None:
+        """W35: ``steps`` as :meth:`step_batch`'s, as one batch *head* (a ``logits`` verify:
+        ``Qwen38ChainMTPLanes.run_batch_head``); each lane then holds a batch half pass until
+        :meth:`complete_batch`. None (nothing ran) when the batch does not serve them."""
+
+        if not self.batch_enabled or len(steps) < 2 or not hasattr(self.ext, "run_batch_head"):
+            return None
+        for lane, owner in enumerate(self.owners):
+            if (owner is None) != (lane not in steps):
+                return None
+            if owner is not None and not owner.driver.batch_steppable(*steps[lane]):
+                return None
+        if not self.ext.batch_head_ready(list(steps)):
+            return None
+        drivers = {lane: self.owners[lane].driver for lane in steps}
+        for lane, (token, drafts, position) in steps.items():
+            drivers[lane].begin_batch_half(token, drafts, position)
+        try:
+            return self.ext.run_batch_head(list(steps))
+        except BaseException:
+            self.failed = True
+            for driver in drivers.values():
+                driver.sequence.failed = True
+            raise
+
+    def batch_pending(self) -> dict[int, Any]:
+        """The owned lanes holding a batch half pass: ``{lane: half}``."""
+
+        pending = {}
+        for lane, owner in enumerate(self.owners):
+            half = None if owner is None else owner.driver.half
+            if half is not None and half.batch:
+                pending[lane] = half
+        return pending
+
+    def complete_batch(self, decisions: dict[int, tuple[int, int]]) -> dict[int, Qwen38MTPRun]:
+        """The pending batch pass's tail with vLLM's verdicts ``{lane: (accepted, chosen)}``: one per owned lane in
+        it."""
+
+        halves = self.batch_pending()
+        if set(halves) != set(decisions):
+            self.failed = True
+            raise Qwen38ChatChainError(f"batch half pass of lanes {sorted(halves)}: decisions for {sorted(decisions)}")
+        try:
+            records = self.ext.complete_batch({lane: tuple(decision) for lane, decision in decisions.items()})
+        except BaseException:
+            self.failed = True
+            raise
+        return {
+            lane: self.owners[lane].driver.end_batch_half(halves[lane], records[lane], decisions[lane][1], decisions[lane][0])
+            for lane in decisions
+        }
+
     def release(self, slot: int) -> Qwen38MTPLaneOwner | None:
         lane = self.lane_of(slot)
         if lane is None:
@@ -467,7 +598,14 @@ class Qwen38MTPBatchForCausalLM(Qwen38ForCausalLM):
         # Sampled rows (top_k in [1, 32]) are the server's host loop and the host-decided split verify, as at B=1.
         if self.settings is None or self.settings.device_sampler:
             self.model_capabilities["max_device_top_k"] = MAX_TOP_K
-        self.counters = {"host_steps": 0, "ordinary_steps": 0, "verify_steps": 0, "batch_steps": 0}
+        self.counters = {
+            "host_steps": 0,
+            "ordinary_steps": 0,
+            "verify_steps": 0,
+            "batch_steps": 0,
+            "logits_steps": 0,  # W35: logits verifies (vLLM's accept walk decides; the tails run at the proposal)
+            "logits_batch_steps": 0,
+        }
         # Paged: the request the chain last prefilled (its lane owner) and its blocks; the chain's prefix may be
         # reused while that request lives, or after it while no lane has been handed one of its blocks (W14b's rule).
         self.chain_owner: Qwen38MTPLaneOwner | None = None
@@ -493,7 +631,7 @@ class Qwen38MTPBatchForCausalLM(Qwen38ForCausalLM):
 
     @classmethod
     def spec_plan(cls, vllm_config: Any, max_num_seqs: int, requested_k: int) -> Any:
-        return mtp_spec_plan(vllm_config, max_num_seqs, requested_k)
+        return mtp_spec_plan(vllm_config, max_num_seqs, requested_k, logits=True)
 
     @classmethod
     def lanes_extension(cls, max_batch_size: int) -> Any:
@@ -697,10 +835,12 @@ class Qwen38MTPBatchForCausalLM(Qwen38ForCausalLM):
         width = 1 if spec_mode is None else drafts + 1
         if tokens.dim() != 2 or tokens.shape[1] != width or not 1 <= tokens.shape[0] <= self.lanes.lanes:
             raise Qwen38VLLMError(f"decode tokens must be [rows <= {self.lanes.lanes}, {width}], got {tuple(tokens.shape)}")
-        if spec_mode is not None and spec_mode != ACCEPT_MODE:
-            raise Qwen38VLLMError(f"spec_mode {spec_mode!r}: this plan serves {ACCEPT_MODE!r} only")
-        if spec_mode is not None and sampling_params is None:
+        if spec_mode is not None and spec_mode not in (ACCEPT_MODE, ACCEPT_MODE_LOGITS):
+            raise Qwen38VLLMError(f"spec_mode {spec_mode!r}: this plan serves {ACCEPT_MODE!r} and {ACCEPT_MODE_LOGITS!r}")
+        if spec_mode == ACCEPT_MODE and sampling_params is None:
             raise Qwen38VLLMError("an argmax_ids verify of host-sampled rows (the plugin certifies device-sampled rows)")
+        if spec_mode == ACCEPT_MODE_LOGITS and sampling_params is not None:
+            raise Qwen38VLLMError("a logits verify with device sampling parameters (vLLM's walk samples it)")
         rows = int(tokens.shape[0])
         block = _row_block(tokens, "tokens", rows, width)
         positions = [values[0] for values in _row_block(start_pos, "start_pos", rows, width)]
@@ -738,6 +878,9 @@ class Qwen38MTPBatchForCausalLM(Qwen38ForCausalLM):
                     self.chain_blocks_clobbered = True
         self._note_trace_mode(enable_trace)
         try:
+            self._complete_pending_batch(owners, block, positions, live)
+            if spec_mode == ACCEPT_MODE_LOGITS:
+                return self._logits_verify(owners, block, positions, valid, counts, live, rows, width)
             if sampling_params is None:
                 self.counters["host_steps"] += 1
                 out = torch.zeros((rows, 1, VOCAB_SIZE), dtype=torch.float32)
@@ -775,17 +918,79 @@ class Qwen38MTPBatchForCausalLM(Qwen38ForCausalLM):
             self.lanes.failed = True
             raise
 
-    def _host_row(self, owner: Qwen38MTPLaneOwner, token: int, position: int, count: int) -> torch.Tensor:
-        started = owner.timing.start()
+    def _complete_pending_batch(self, owners, block, positions, live) -> None:
+        """A batch half pass whose proposal never came (W35): its tail with the verdicts this step's rows imply (each
+        row's position and token). Every lane of the batch must be live in this step."""
+
+        pending = self.lanes.batch_pending()
+        if not pending:
+            return
+        decisions = {}
+        for row in live:
+            lane = owners[row].lane
+            if lane in pending:
+                decisions[lane] = (positions[row] - pending[lane].position - 1, int(block[row][0]))
+        self.lanes.complete_batch(decisions)
+
+    def _logits_verify(self, owners, block, positions, valid, counts, live, rows, width) -> Any:
+        """W35: a ``logits`` verify (a row the id walk cannot certify: logprobs, a host-sampled request). Each live
+        lane runs the split head on its offered drafts (a drafted row) or on the placeholder drafts (a row without
+        drafts: the host-sampled half pass), in one batch head when every live lane is drafted; the answer is every
+        row's fp32 logits. vLLM's accept walk decides; the tails run with its verdicts at the proposal."""
+
+        self.counters["logits_steps"] += 1
+        out = torch.zeros((rows, width, VOCAB_SIZE), dtype=torch.float32)
+        halves = self._logits_batch(owners, block, positions, valid, live)
+        for row in live:
+            owner = owners[row]
+            half = halves[owner.lane] if halves is not None else None
+            if half is None:
+                started = owner.timing.start()
+                half = self._half_row(owner, block[row], positions[row], valid[row], counts[row])
+                owner.timing.step_done(started)
+            owner.steps += 1
+            if valid[row]:
+                owner.logits_steps += 1
+            else:
+                owner.host_steps += 1
+            columns = valid[row] + 1
+            if half.rows is None or tuple(half.rows.shape) != (width, VOCAB_SIZE):
+                raise Qwen38ChatChainError(f"half pass rows {None if half.rows is None else tuple(half.rows.shape)}")
+            out[row, :columns] = half.rows[:columns]
+        out[:, :, TOKENIZER_SIZE:] = float("-inf")
+        return spec_types().VerifyOutput(spec_mode=ACCEPT_MODE_LOGITS, logits=out)
+
+    def _logits_batch(self, owners, block, positions, valid, live) -> dict[int, Any] | None:
+        if not self.lanes.batch_enabled or len(live) < 2:
+            return None
+        steps: dict[int, tuple[int, list[int], int]] = {}
+        for row in live:
+            if not valid[row]:
+                return None
+            steps[owners[row].lane] = (int(block[row][0]), [int(v) for v in block[row][1 : valid[row] + 1]], positions[row])
+        started = {row: owners[row].timing.start() for row in live}
+        halves = self.lanes.head_batch(steps)
+        if halves is None:
+            return None
+        self.counters["logits_batch_steps"] += 1
+        for row in live:
+            owners[row].timing.step_done(started[row])
+        return halves
+
+    def _half_row(self, owner: Qwen38MTPLaneOwner, block: list[int], position: int, valid: int, count: int) -> Any:
         driver = owner.driver
         sampled = owner.request is not None
-        logits = driver.half_begin(
-            int(token), position, count, decide=self._decide(owner, "sampled" if sampled else "greedy"), sampled=sampled
-        )
+        decide = self._decide(owner, "sampled" if sampled else "greedy")
+        drafts = [int(value) for value in block[1 : valid + 1]] if valid else None
+        return driver.half_begin(int(block[0]), position, count, decide=decide, sampled=sampled, drafts=drafts)
+
+    def _host_row(self, owner: Qwen38MTPLaneOwner, token: int, position: int, count: int) -> torch.Tensor:
+        started = owner.timing.start()
+        half = self._half_row(owner, [int(token)], position, 0, count)
         owner.timing.step_done(started)
         owner.steps += 1
         owner.host_steps += 1
-        logits = logits.reshape(-1).to(torch.float32).clone()
+        logits = half.logits.reshape(-1).to(torch.float32).clone()
         if logits.numel() != VOCAB_SIZE:
             raise Qwen38ChatChainError(f"half pass logits of {logits.numel()} entries, expected {VOCAB_SIZE}")
         logits[TOKENIZER_SIZE:] = float("-inf")
@@ -870,6 +1075,7 @@ class Qwen38MTPBatchForCausalLM(Qwen38ForCausalLM):
         counts = row_values(accepted_counts, "accepted_counts", rows)
         ids = torch.full((rows, drafts), PLACEHOLDER_TOKEN_ID, dtype=torch.int32)
         offered_counts = torch.zeros(rows, dtype=torch.int32)
+        self._complete_halves(blocks, positions, counts, rows)
         for row in range(rows):
             if int(positions[row]) < 0 or row >= self.lanes.lanes:
                 continue
@@ -885,6 +1091,37 @@ class Qwen38MTPBatchForCausalLM(Qwen38ForCausalLM):
                 ids[row, :offered] = torch.tensor(offered_drafts[:offered], dtype=torch.int32)
                 offered_counts[row] = offered
         return types.DraftOutput(draft_token_ids=ids, num_valid=offered_counts)
+
+    def _complete_halves(self, blocks: list[list[int]], positions: list[int], counts: list[int], rows: int) -> None:
+        """W35: every pending half pass completed with vLLM's verdict on it (the step's committed tokens: ``count - 1``
+        accepted drafts, then the token), so the lane drafts again at once: a host-sampled or logits step's row
+        keeps speculating. A batch half pass's lanes complete together."""
+
+        batch: dict[int, tuple[int, int]] = {}
+        for row in range(min(rows, self.lanes.lanes)):
+            if int(positions[row]) < 0:
+                continue
+            owner = self.lanes.owner_of(row)
+            half = None if owner is None else owner.driver.half
+            if half is None:
+                continue
+            count = int(counts[row])
+            committed = [int(value) for value in blocks[row][:count]]
+            if not 1 <= count <= len(half.tokens) or committed[:-1] != list(half.drafts[: count - 1]):
+                self.lanes.failed = True
+                raise Qwen38ChatChainError(
+                    f"lane {owner.lane}: committed {committed} is not a verdict on the half pass's drafts {half.drafts}"
+                )
+            if half.batch:
+                batch[owner.lane] = (count - 1, committed[-1])
+                continue
+            try:
+                owner.driver.half_complete(committed[-1], count - 1)
+            except BaseException:
+                self.lanes.failed = True
+                raise
+        if batch or self.lanes.batch_pending():
+            self.lanes.complete_batch(batch)
 
     def note_state_slots_moved(self, moves: dict) -> None:
         self.lanes.check_moves(moves)
@@ -902,7 +1139,8 @@ class Qwen38MTPBatchForCausalLM(Qwen38ForCausalLM):
         **kwargs: Any,
     ) -> None:
         """The one-sequence smoke, then per lane (two at most) an import, a bootstrap pass, a proposal, a verify pass,
-        a host-sampled half pass and its completion, a short settle; every lane released and the chain reset."""
+        a logits verify (W35) and its completion, a host-sampled half pass and its completion, a short settle; every lane
+        released and the chain reset."""
 
         self._require_open()
         if max_batch_size != self.lanes.lanes:
@@ -928,10 +1166,19 @@ class Qwen38MTPBatchForCausalLM(Qwen38ForCausalLM):
                 offered_drafts, offered = driver.propose(len(run.rows), run.emitted)
                 if offered:
                     run = driver.step(run.next_tokens[0], offered_drafts, driver.position)
-                driver.propose(len(run.rows), run.emitted)
+                offered_drafts, offered = driver.propose(len(run.rows), run.emitted)
+                if offered:  # W35: a logits verify of the offered drafts, its tail with the host's greedy verdict
+                    token, position = run.next_tokens[0], driver.position
+                    half = driver.half_begin(token, position, 1, decide=None, sampled=False, drafts=offered_drafts)
+                    argmaxes = [int(torch.argmax(row[:TOKENIZER_SIZE]).item()) for row in half.rows]
+                    accepted = 0
+                    while accepted < len(half.drafts) and half.drafts[accepted] == argmaxes[accepted]:
+                        accepted += 1
+                    run = driver.half_complete(argmaxes[accepted], accepted)
+                    driver.propose(len(run.rows), run.emitted)
                 token, position = run.emitted[-1], driver.position
-                logits = driver.half_begin(token, position, len(run.rows) if driver.run else 1, decide=None, sampled=False)
-                chosen = int(torch.argmax(logits[:TOKENIZER_SIZE]).item())
+                half = driver.half_begin(token, position, len(run.rows) if driver.run else 1, decide=None, sampled=False)
+                chosen = int(torch.argmax(half.logits[:TOKENIZER_SIZE]).item())
                 run = driver.ordinary(chosen, position + 1, 1, None)
                 driver.settle(1)
         finally:

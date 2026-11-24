@@ -25,8 +25,11 @@ Runtime: :meth:`import_from_chain` copies the chain's generic state and its alig
 lane (device copies of every tensor the lane-state helper ``model.generic_lane_layout`` names, the alignment layer's
 QSA cache likewise) and sets the lane's position. :class:`Qwen38MTPLaneChain` is the lane's B=1 chain: the
 ``Qwen38TracedChain`` pass-loop methods (``mtp_enter`` / ``mtp_step`` / ``mtp_leave``) bound to the lane's state and
-MTP bundle, plus the host-sampled half pass (:meth:`Qwen38MTPLaneChain.half_begin` /
-:meth:`Qwen38MTPLaneChain.half_complete`: a split pass whose decision is the token vLLM's host sampler chose).
+MTP bundle, plus the host-decided half pass (:meth:`Qwen38MTPLaneChain.half_begin` /
+:meth:`Qwen38MTPLaneChain.half_complete`: a split pass whose decision vLLM makes: the token its host sampler chose on
+the placeholder drafts, or, M4 W35, its accept walk's verdict on the lane's offered drafts in a ``logits`` verify).
+:meth:`Qwen38ChainMTPLanes.run_batch_head` / :meth:`Qwen38ChainMTPLanes.complete_batch` are the same split over a
+batch pass.
 
 The lanes run one after another (a lane step is the active lanes' B=1 passes); the shared verify head, which batches
 the lanes' verify rows through one MoE / LM-head pass, is a later step (the design note).
@@ -179,12 +182,42 @@ class Qwen38MTPLane:
 
 @dataclass
 class Qwen38MTPHalfPass:
-    """A host-sampled half pass: the split head ran on ``[token, sentinel ...]`` at ``position``; the tail waits for
-    the token vLLM's host sampler chooses from ``logits``."""
+    """A host-decided half pass: the split head ran on ``tokens`` = ``[token, d_1 .. d_k]`` at ``position`` (a
+    host-sampled step: the placeholder drafts; a ``logits`` verify (W35): the lane's offered drafts); the tail waits
+    for vLLM's decision, read from ``rows``: how many drafts it accepted and the token after them."""
 
     position: int
     token: int
     logits: torch.Tensor  # fp32 [VOCAB]: the head's row 0, gathered eagerly
+    tokens: tuple[int, ...] = ()  # the verify block the head ran on
+    rows: torch.Tensor | None = None  # fp32 [1 + k, VOCAB]: every verify row's logits (row j: after tokens[: j + 1])
+    head: Any = None  # the head's readback (the device's greedy decision and argmax lanes)
+    batch: bool = False  # the head ran in a batch pass: its tail runs with the batch's (``complete_batch``)
+
+    @property
+    def drafts(self) -> tuple[int, ...]:
+        return tuple(self.tokens[1:])
+
+
+def host_decision(half: Qwen38MTPHalfPass, accepted: int, chosen: int, rows: int) -> Any:
+    """The split tail's decision for vLLM's verdict on ``half``: ``accepted`` drafts, then ``chosen``. When the verdict
+    is the head's own greedy one (a greedy row, or a draw that landed on the argmax), the alignment tokens are the
+    head's argmax lanes, as ``mtp_v2.decide_greedy`` writes them (the fused body's); else the host-sampled alignment
+    ``[d_1 .. d_a, chosen, sentinel ...]`` (``qwen38_sampling.accept_pass``'s form)."""
+
+    accepted, chosen = int(accepted), int(chosen)
+    drafts = half.drafts
+    if not 0 <= accepted <= len(drafts) or len(drafts) + 1 != rows:
+        raise Qwen38ChatChainError(f"a decision of {accepted} accepted drafts on a {len(drafts)}-draft half pass")
+    head = half.head
+    if head is not None and (accepted, chosen) == (int(head.accepted), int(head.next_token)):
+        alignment = tuple(int(value) for value in head.argmaxes)
+        statistics = {"host_decided": True, "greedy_alignment": True}
+    else:
+        alignment = tuple(int(value) for value in drafts[:accepted]) + (chosen,)
+        alignment += (ZERO_EMBEDDING_TOKEN,) * (rows - len(alignment))
+        statistics = {"host_decided": True}
+    return mtp_v2.Qwen38TTNNVerifyDecision(accepted, chosen, alignment, statistics)
 
 
 def _in_lane_view(method: Callable[..., Any]) -> Callable[..., Any]:
@@ -265,13 +298,16 @@ class Qwen38MTPLaneChain:
         *,
         decide: Callable[..., Any] | None = None,
         sampled: bool = False,
+        drafts: Sequence[int] | None = None,
     ) -> Qwen38MTPHalfPass:
-        """Row 0 = ``token`` at ``position`` through the split head; returns its full-vocabulary logits (row 0).
+        """Row 0 = ``token`` at ``position`` through the split head; returns the half pass (every row's logits).
 
         From the 1-row mode (no pass loop) the eager seed comes first and the pass loop is created as ``mtp_enter``
         creates it (``decide`` / ``sampled`` pick its form for the device passes that may follow); in verify mode
         the previous pass's commit trace runs first (the previous pass committed whole: the caller settles a
-        partial commit before). The drafts are the zero-embedding sentinel, so no draft row is verified."""
+        partial commit before). Without ``drafts`` the drafts are the placeholder token (no draft row is verified);
+        with them (a ``logits`` verify, W35: the k drafts the lane's last pass assembled) the head verifies them and
+        the decision may accept any prefix."""
 
         mtp, model = self.mtp, self.model
         if self.half is not None:
@@ -285,45 +321,50 @@ class Qwen38MTPLaneChain:
             raise Qwen38ChatChainError(f"half pass at {position}, the lane's pass loop is at {loop.position}")
         if loop.records:
             self._replay(mtp.split_traces.commit)
-        # placeholder drafts: host_verify_token_rows refuses -1 (the decision masks them: accepted 0)
-        mtp_v2.write_verify_inputs(model, mtp.verify, [int(token)] + [MTP_BOOTSTRAP_DRAFT_TOKEN] * mtp.drafts)
+        if drafts is None:
+            # placeholder drafts: host_verify_token_rows refuses -1 (the decision masks them: accepted 0)
+            drafts = [MTP_BOOTSTRAP_DRAFT_TOKEN] * mtp.drafts
+        tokens = [int(token)] + [int(value) for value in drafts]
+        if len(tokens) != mtp.drafts + 1:
+            raise Qwen38ChatChainError(f"a half pass on {len(tokens) - 1} drafts, the lane drafts {mtp.drafts}")
+        mtp_v2.write_verify_inputs(model, mtp.verify, tokens)
         self._replay(mtp.split_traces.verify_head)
-        rows = self.sampling.read_full_logits_rows(mtp.head_output.logits)
-        self.half = Qwen38MTPHalfPass(position, int(token), rows[0].reshape(-1).to(torch.float32).clone())
+        head = mtp_v2.read_verify_head(mtp.head_output, rows=mtp.verify.rows)
+        rows = self.sampling.read_full_logits_rows(mtp.head_output.logits).to(torch.float32).clone()
+        self.half = Qwen38MTPHalfPass(position, int(token), rows[0].reshape(-1).clone(), tuple(tokens), rows, head)
         return self.half
 
     @_in_lane_view
-    def half_complete(self, chosen: int) -> Any:
-        """The pending half pass's tail with the host's token ``chosen`` (accepted 0, next token ``chosen``), the
-        split draft and the pass row; the pass loop then holds a completed pass (P + 1, its next tokens assembled
-        by the draft: ``[chosen, d_1' .. d_k']``). Returns the pass record."""
+    def half_complete(self, chosen: int, accepted: int = 0) -> Any:
+        """The pending half pass's tail with vLLM's decision (``accepted`` drafts, then ``chosen``; a host-sampled
+        step: accepted 0), the split draft and the pass row; the pass loop then holds a completed pass (P + a + 1, its
+        next tokens assembled by the draft: ``[chosen, d_1' .. d_k']``). Returns the pass record."""
 
         half, mtp, model = self.half, self.mtp, self.model
         if half is None:
             raise Qwen38ChatChainError("no half pass is pending")
+        if half.batch:
+            raise Qwen38ChatChainError("a batch half pass completes with its batch (complete_batch)")
         loop = mtp.chain
-        chosen = int(chosen)
+        chosen, accepted = int(chosen), int(accepted)
         segments: dict[str, int] = {}
-        decision = mtp_v2.Qwen38TTNNVerifyDecision(
-            0, chosen, (chosen,) + (ZERO_EMBEDDING_TOKEN,) * mtp.drafts, {"host_sampled": True}
-        )
+        decision = host_decision(half, accepted, chosen, mtp.verify.rows)
         self.half = None
         mtp_v2.write_verify_decision(model, mtp.verify, decision)
         self._replay(mtp.split_traces.verify_tail)
         self._replay(mtp.split_traces.draft)
         readback, next_tokens = mtp_v2.read_pass_row(mtp.verify, mtp.draft)
-        if (readback.accepted, readback.next_token) != (0, chosen):
+        if (readback.accepted, readback.next_token) != (accepted, chosen):
             raise Qwen38ChatChainError(
-                f"half pass row ({readback.accepted}, {readback.next_token}) is not the host's (0, {chosen})"
+                f"half pass row ({readback.accepted}, {readback.next_token}) is not the host's ({accepted}, {chosen})"
             )
-        mtp_v2.commit_verify_host(mtp.verify, 0)
-        tokens = (half.token,) + (MTP_BOOTSTRAP_DRAFT_TOKEN,) * mtp.drafts
+        mtp_v2.commit_verify_host(mtp.verify, accepted)
         record = mtp_v2.Qwen38TTNNMTPPassRecord(
             index=len(loop.records),
             position=loop.position,
-            tokens=tokens,
-            accepted=0,
-            committed=(chosen,),
+            tokens=half.tokens,
+            accepted=accepted,
+            committed=half.drafts[:accepted] + (chosen,),
             argmaxes=readback.argmaxes,
             next_token=chosen,
             first_draft=readback.first_draft,
@@ -336,7 +377,7 @@ class Qwen38MTPLaneChain:
             candidate_rows=None,
         )
         loop.records.append(record)
-        loop.position += 1
+        loop.position += accepted + 1
         loop.next_token, loop.first_draft = chosen, readback.first_draft
         loop.next_tokens = tuple(int(value) for value in next_tokens)
         loop._early_rows = None
@@ -388,6 +429,7 @@ class Qwen38ChainMTPLanes:
         self.batch_traces: mtp_batch.Qwen38TTNNMTPBatchTraces | None = None
         self.batch_capture_ms: dict[str, float] = {}
         self.batch_passes = 0
+        self.pending_batch: dict[str, Any] | None = None  # W35: a batch head awaiting vLLM's decisions
         self.clock_ns = clock_ns
         self.chain = None
         self.mesh = None
@@ -732,6 +774,8 @@ class Qwen38ChainMTPLanes:
         lane = self.lane(index)
         if lane.mtp.chain is not None or lane.chain.half is not None:
             raise Qwen38ChainMTPLanesError(f"lane {index} still holds a pass loop: release it first")
+        if self.pending_batch is not None:
+            raise Qwen38ChainMTPLanesError("an import while a batch half pass awaits its decisions (its tail rides the lane)")
         chain_position = self.chain.state.position.read()
         if chain_position != position:
             raise Qwen38ChainMTPLanesError(f"the chain is at {chain_position}, the import says {position}")
@@ -778,7 +822,7 @@ class Qwen38ChainMTPLanes:
         (no half pass, the fused or the split form), every other lane holding no pass loop (it rides along on the null
         block: its state is nobody's)."""
 
-        if self.batch_traces is None:
+        if self.batch_traces is None or self.pending_batch is not None:
             return False
         live = set(int(index) for index in live)
         if len(live) < 2 or not live <= set(range(len(self.items))):
@@ -866,6 +910,123 @@ class Qwen38ChainMTPLanes:
         self.batch_passes += 1
         return records
 
+    # ------------------------------------------------------------------ the batch half pass (W35: logits verifies)
+
+    def batch_head_ready(self, live: Sequence[int]) -> bool:
+        """Whether :meth:`run_batch_head` serves the lanes ``live``: :meth:`batch_ready` and the batch's split head."""
+
+        return (
+            self.batch_traces is not None
+            and self.batch_traces.verify_head is not None
+            and self.pending_batch is None
+            and self.batch_ready(live)
+        )
+
+    def run_batch_head(self, live: Sequence[int]) -> dict[int, Qwen38MTPHalfPass]:
+        """The first half of a batch pass whose decisions vLLM makes (a ``logits`` verify): the commit, each lane's PLE
+        rows, the split head over every lane, one read of the head row and one gather of the rows' logits. Each live
+        lane then holds a batch half pass (its ``half``) until :meth:`complete_batch` runs the tail and the draft with
+        the decisions; nothing else may run on the lanes in between."""
+
+        live = sorted(set(int(index) for index in live))
+        if not self.batch_head_ready(live):
+            raise Qwen38ChainMTPLanesError(f"lanes {live} are not ready for a batch head")
+        batch, traces, chain, model = self.batch, self.batch_traces, self.chain, self.model
+        loops = {index: self.items[index].mtp.chain for index in live}
+        for index, lane in enumerate(self.items):
+            if index not in loops:
+                lane.state.position.reset(0, 0)  # a rider decodes from P 0 into the null block
+        tokens: dict[int, tuple[int, ...]] = {}
+        for index, loop in loops.items():
+            loop._require_room()
+            tokens[index] = tuple(int(token) for token in loop.next_tokens)
+            loop._early_rows = None
+        timing: dict[str, int] = {}
+        clock = self.clock_ns
+
+        def timed(name: str, action: Callable[[], Any]) -> Any:
+            begun = clock()
+            result = action()
+            timing[name] = timing.get(name, 0) + clock() - begun
+            return result
+
+        started = clock()
+        with chain.loop_guard():
+            launch = chain._enqueue
+            timed("commit_enqueue", lambda: launch(traces.commit))
+            for index in live:
+                timed("ple_rows", lambda i=index: mtp_v2.write_verify_ple_rows(model, self.items[i].mtp.verify, tokens[i]))
+            timed("verify_head_enqueue", lambda: launch(traces.verify_head))
+            heads = timed("head_readback", lambda: mtp_batch.read_batch_head(traces.head_output, batch))
+        full = timed(
+            "logits_gather",
+            lambda: chain.sampling.read_full_logits_rows(traces.head_output.logits).to(torch.float32),
+        )
+        timing["batch_head"] = clock() - started
+        halves: dict[int, Qwen38MTPHalfPass] = {}
+        for index in live:
+            rows = full[index * batch.rows : (index + 1) * batch.rows].clone()
+            half = Qwen38MTPHalfPass(
+                loops[index].position, tokens[index][0], rows[0].reshape(-1).clone(), tokens[index], rows,
+                heads[index], batch=True,
+            )  # fmt: skip
+            self.items[index].chain.half = halves[index] = half
+        self.pending_batch = {"live": live, "tokens": tokens, "heads": heads, "timing": timing}
+        return halves
+
+    def complete_batch(self, decisions: dict[int, tuple[int, int]]) -> dict[int, Any]:
+        """The second half of the pending batch pass: ``decisions`` = ``{lane: (accepted, chosen)}`` (vLLM's verdict) for
+        every live lane still owned; a lane released meanwhile and the riders take the head's own decision. The decisions
+        written, the split tail and draft over the batch, one read of the batch pass row, each live lane's pass loop
+        completed from its row (``Qwen38TTNNMTPChain.complete_pass``). Returns the pass records of the decided lanes."""
+
+        pending, self.pending_batch = self.pending_batch, None
+        if pending is None:
+            raise Qwen38ChainMTPLanesError("no batch half pass is pending")
+        batch, traces, chain, model = self.batch, self.batch_traces, self.chain, self.model
+        live, tokens, heads, timing = pending["live"], pending["tokens"], pending["heads"], pending["timing"]
+        decided = {int(index): (int(a), int(x)) for index, (a, x) in dict(decisions).items()}
+        unknown = set(decided) - set(live)
+        if unknown:
+            raise Qwen38ChainMTPLanesError(f"decisions for lanes {sorted(unknown)} outside the batch {live}")
+        clock = self.clock_ns
+        started = clock()
+        written: dict[int, Any] = {}
+        try:
+            with chain.loop_guard():
+                launch = chain._enqueue
+                for index, lane in enumerate(self.items):
+                    half = lane.chain.half
+                    head = heads[index]
+                    if index in decided:
+                        if half is None or not half.batch:
+                            raise Qwen38ChainMTPLanesError(f"lane {index} holds no batch half pass")
+                        decision = host_decision(half, *decided[index], batch.rows)
+                        written[index] = decision
+                    else:
+                        decision = mtp_v2.Qwen38TTNNVerifyDecision(
+                            head.accepted, head.next_token, tuple(head.argmaxes), {"rider": True}
+                        )
+                    mtp_v2.write_verify_decision(model, lane.mtp.verify, decision)
+                launch(traces.verify_tail)
+                launch(traces.split_draft)
+                rows = mtp_batch.read_batch_pass_rows(batch)
+        finally:
+            for index in live:
+                half = self.items[index].chain.half
+                if half is not None and half.batch:
+                    self.items[index].chain.half = None
+        timing["batch_tail"] = clock() - started
+        records: dict[int, Any] = {}
+        for index, decision in written.items():
+            loop = self.items[index].mtp.chain
+            readback, next_tokens = rows[index]
+            segments = {f"batch_{name}": value for name, value in timing.items()}
+            record = loop.complete_pass(list(tokens[index]), segments, readback, next_tokens, decision)
+            records[index] = self.items[index].mtp.record(record)
+        self.batch_passes += 1
+        return records
+
     def release(self, index: int) -> None:
         """Lane ``index``'s pass loop dropped (nothing runs: the next import overwrites the state; its next seed
         rebuilds the verify buffers)."""
@@ -873,7 +1034,7 @@ class Qwen38ChainMTPLanes:
         lane = self.lane(index)
         lane.mtp.chain = None
         lane.mtp.step_written = False
-        lane.chain.half = None
+        lane.chain.half = None  # a pending batch head completes without it (the head's decision: a rider)
         lane.owned = False
         if lane.view is not None:
             lane.view.write(())  # its blocks go back to their owner: nothing of the lane reads them

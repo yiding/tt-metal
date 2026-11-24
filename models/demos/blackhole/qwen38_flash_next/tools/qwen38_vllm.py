@@ -1784,11 +1784,12 @@ class Qwen38ForCausalLM:
     @classmethod
     def spec_plan(cls, vllm_config: Any, max_num_seqs: int, requested_k: int) -> Any:
         """The plugin's config-time admission (``vllm_tt_plugin.spec_admission``): the MTP class's plan (vLLM's ``mtp``
-        method, depth 4, one sequence) or its refusal."""
+        method, depth 4, one sequence or the MTP lanes) or its refusal. The MTP lanes (``max_num_seqs`` > 1) also serve
+        the ``logits`` accept mode (M4 W35: ``qwen38_vllm_mtp_batch``)."""
 
         from models.demos.blackhole.qwen38_flash_next.tools import qwen38_vllm_mtp
 
-        return qwen38_vllm_mtp.mtp_spec_plan(vllm_config, max_num_seqs, requested_k)
+        return qwen38_vllm_mtp.mtp_spec_plan(vllm_config, max_num_seqs, requested_k, logits=max_num_seqs > 1)
 
     @classmethod
     def mtp_depth(cls) -> int | None:

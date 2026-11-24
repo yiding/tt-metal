@@ -53,6 +53,8 @@ request, as the server's ``drafting_admission`` refuses them. The plugin admits 
 because the plan keeps ``supports_narrow_decode`` (plugin ``q38fn/logprobs``, task V11; before it, HTTP 400). Its
 logprobs equal an MTP-off launch's only under the same expert placement: the MTP layer's experts take a resident slot,
 so at TP2 layers 30-31 run on the CPU here (``QWEN38_RESIDENT_EXPERT_LAYERS=30`` on the MTP-off launch: bitwise equal).
+On the MTP lanes (``--max-num-seqs`` > 1, ``qwen38_vllm_mtp_batch``) the plan also serves the ``logits`` accept mode
+(M4 W35): there a logprobs or host-sampled request speculates, its verify rows' logits decided by vLLM's accept walk.
 """
 
 from __future__ import annotations
@@ -85,6 +87,9 @@ MTP_DEPTH = 4  # the server's default --mtp at TP1 / TP2; the chain's traces are
 SPEC_METHOD = "mtp"  # vLLM's method for the checkpoint's own MTP layers (vllm_tt_plugin: checkpoint_mtp)
 SPECULATIVE_CONFIG = f'{{"method": "{SPEC_METHOD}", "num_speculative_tokens": {MTP_DEPTH}}}'  # the launch argument
 ACCEPT_MODE = "argmax_ids"
+# M4 W35: the MTP lanes also answer vLLM's ``logits`` verify (a step with a row the id walk cannot certify, e.g. a
+# logprobs request): the split head's rows go to vLLM's accept walk, the tail runs with its verdict at the proposal.
+ACCEPT_MODE_LOGITS = "logits"
 MTP_MAX_LANES = 4  # M4 W20: --max-num-seqs 2..4 decodes in the MTP lanes (qwen38_vllm_mtp_batch)
 PLACEHOLDER_TOKEN_ID = -1  # the plugin's PLACEHOLDER_TOKEN_ID (vllm_tt_plugin.spec_decode)
 
@@ -121,10 +126,11 @@ def mtp_lanes_served(tp_size: int | None = None) -> bool:
     return (TP_SIZE if tp_size is None else tp_size) in MTP_LANES_TP
 
 
-def mtp_spec_plan(vllm_config: Any, max_num_seqs: int, requested_k: int) -> Any:
+def mtp_spec_plan(vllm_config: Any, max_num_seqs: int, requested_k: int, *, logits: bool = False) -> Any:
     """The plan for vLLM's ``mtp`` method at depth exactly 4 (the chain's verify / draft traces are captured for one
     depth) on one sequence or on 2..4 MTP lanes (M4 W20: ``qwen38_vllm_mtp_batch``), else the refusal the plugin
-    quotes."""
+    quotes. ``logits`` (the MTP lanes, M4 W35) adds the ``logits`` accept mode: a step with a row the id walk cannot
+    certify (logprobs, a host-sampled request) verifies its drafts on vLLM's accept walk instead of decoding plainly."""
 
     types = spec_types()
     method = str(getattr(getattr(vllm_config, "speculative_config", None), "method", None))
@@ -155,7 +161,7 @@ def mtp_spec_plan(vllm_config: Any, max_num_seqs: int, requested_k: int) -> Any:
         # resident sequence); vLLM's KV pool is not used, so a speculating request adds nothing to it.
         extra_bytes_per_seq=0,
         extra_bytes_per_token=0,
-        accept_modes=(ACCEPT_MODE,),
+        accept_modes=(ACCEPT_MODE, ACCEPT_MODE_LOGITS) if logits else (ACCEPT_MODE,),
         drafter_state="internal",
         supports_narrow_decode=True,  # sampled requests decode plainly; the first step is a drafter-answered one
     )

@@ -228,6 +228,62 @@ def test_swap_round_trips_bit_identical(mesh_device) -> None:
     assert device.has_blocks([8, 9]) and not device.has_blocks([7])
 
 
+def _mtp_bundle(t: _Tensors, prefix: str, seed: int):
+    """An MTP chain's or lane's bundle as ``state_families`` reads it: the alignment layer's staging tile and ring."""
+
+    attention = SimpleNamespace(
+        kv_staging=t.make(f"{prefix} alignment staging", (1, 1, 32, KV_ROW_WIDTH), ttnn.bfloat16, 3, seed),
+        raw_key_ring=t.make(f"{prefix} alignment ring", (1, 1, 32, 128), ttnn.bfloat16, None, seed + 1),
+    )
+    return SimpleNamespace(alignment=SimpleNamespace(generic_state=SimpleNamespace(attention=attention)))
+
+
+@pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
+@pytest.mark.parametrize("device_params", [MESH_PARAMS], indirect=True)
+def test_swap_mtp_lane_round_trips_bit_identical(mesh_device) -> None:
+    """An MTP chain's families (the alignment layer's staging tile and ring after the backbone's): an MTP lane (its own
+    1-lane generic state and alignment layer, ``mtp_lane_jobs``) saved at position 4 * k + 2 and restored into the
+    scrambled chain at the same position: every chain tensor bit-identical to the lane's."""
+
+    t = _Tensors(mesh_device)
+    kv = t.make("pool kv", (1, 1, BLOCKS * BS, KV_ROW_WIDTH), ttnn.bfloat16, 3, 70, ttnn.ROW_MAJOR_LAYOUT)
+    index = t.make("pool index", (BLOCKS, 1, BS // 4, 128), ttnn.bfloat16, None, 71)
+    model = SimpleNamespace(generic_lane_layout=lambda state: state)
+    chain = _chain_state(t, "chain", None, 3000)
+    chain_mtp = _mtp_bundle(t, "chain", 3500)
+    lane = SimpleNamespace(index=1, state=_chain_state(t, "lane", None, 4000), mtp=_mtp_bundle(t, "lane", 4500))
+    fp32, bf16, conv = swap.state_families(model, chain, chain_mtp)
+    device = swap.Qwen38SwapDevice.build(
+        mesh_device,
+        BS,
+        [swap_blocks.BlockPair(kv, index)],
+        fp32=fp32,
+        bf16=bf16,
+        conv=conv,
+        gdn_states=tuple(SimpleNamespace(conv_phase=0) for _ in range(GDN_LAYERS)),
+        ple=SimpleNamespace(token_context=None),
+        lane_ext=SimpleNamespace(model=model),
+    )
+    device.warm()
+    chain_labels = [label for label in t.specs if label.startswith("chain ")]
+    lane_saved = t.download([label for label in t.specs if label.startswith("lane ")])
+    position = 4 * 9 + 2
+    point = swap.Qwen38SwapPoint(3, position, 0, "extends", "forced-tail", (4, 5), "req")
+    device.save_state(point, device.mtp_lane_jobs(lane, position % 4))
+    assert device.wait() == [("state", 3)]
+    t.scramble(seed=5000, labels=chain_labels)
+    assert device.restore_state(3) == point
+    ttnn.synchronize_device(mesh_device)
+    got = t.download(chain_labels)
+    for label in chain_labels:
+        theirs = "lane " + label[len("chain ") :]
+        for d, (g, w) in enumerate(zip(got[label], lane_saved[theirs])):
+            if " conv " in label:
+                g, w = g[0, 0, 0], w[0, 0, 0]  # row 0 is the state; the tile's padding rows are not
+            assert_tensors_equal(g, w, f"restored {label} <- {theirs}, device {d}")
+    assert any("alignment" in label for label in chain_labels)
+
+
 BENCH_POOLS = 13  # the backbone's 12 QSA layers and the MTP layer
 BENCH_BLOCKS = 128  # a 262k-token conversation at 2048-token blocks
 

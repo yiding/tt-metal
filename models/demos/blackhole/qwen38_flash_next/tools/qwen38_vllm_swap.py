@@ -30,6 +30,16 @@ extends it); at B > 1 the chain's state after the whole prompt (``extends``: the
 prompt).  A preempted request's state (its lane's, or the chain's at B=1) serves only that request's resume
 (``scope``): an exact restore at ``P = num_tokens - 1`` leaves one forced step, which the never-preempted lane would
 have run as its next decode step (lanes are bitwise equal to the one-row chain).
+
+**MTP** (B=1 and the MTP lanes).  An MTP request's last pass stays uncommitted on the device (the next prompt settles
+it at B=1).  A save of a request's own state first settles that pass at the saved position (:func:`settle_pass`:
+``mtp_leave`` commits the rows vLLM kept and rolls the rest back; the offered drafts are dropped, as vLLM drops a
+preempted or finished request's), so the images never catch a half-done pass; the state is then the generic 1-row form
+the chain's prefill leaves, with the MTP alignment layer's staging tile and raw-key ring among the bf16 family (an MTP
+lane's own, :meth:`Qwen38SwapDevice.mtp_lane_jobs`) and the MTP layer's KV in the 13th pool.  A restored request
+re-enters through the ordinary admission and its pass loop bootstraps again, as after any prefill: its tokens are the
+never-swapped run's (greedy), its logits may differ in the steps around the resume (the forced step and the bootstrap
+pass instead of the pass that would have run).
 """
 
 from __future__ import annotations
@@ -74,6 +84,23 @@ def canonical_slot(layer: int, k: int, phase: int) -> int:
     """The ring slot held in image row ``layer * 4 + k``: the k-th slot after the one the next token writes."""
 
     return layer * CONV_SLOTS + (phase + k) % CONV_SLOTS
+
+
+def state_families(model: Any, state: Any, mtp: Any = None) -> tuple[tuple[Any, ...], tuple[Any, ...], tuple[Any, ...]]:
+    """A generic (1-row) state's fixed-size tensors as the images' three families: fp32 (the GDN recurrent states),
+    bf16 (QSA staging tiles, raw-key rings, PLE slots, then -- ``mtp``, an MTP chain's or lane's bundle -- the MTP
+    alignment layer's staging tile and raw-key ring) and the conv slots."""
+
+    generic = model.generic_lane_layout(state)
+    extras: tuple[Any, ...] = ()
+    if mtp is not None:
+        alignment = mtp.alignment.generic_state.attention
+        extras = (alignment.kv_staging, alignment.raw_key_ring)
+    return (
+        tuple(generic.recurrent),
+        (*generic.staging, *generic.ring, *generic.ple, *extras),
+        tuple(generic.conv),
+    )
 
 
 @dataclass(frozen=True)
@@ -177,12 +204,8 @@ class Qwen38SwapDevice:
             raise Qwen38SwapError("the host swap needs the paged QSA pools (QWEN38_QSA_PAGED=1)")
         pools = tuple(swap_blocks.BlockPair(pools.kv, pools.index) for _, pools in paged.pools.values())
         model = chain.built_target.model
-        generic = model.generic_lane_layout(chain.state)
         mtp = getattr(chain, "mtp", None)
-        extras: list[Any] = []
-        if mtp is not None:
-            alignment = mtp.alignment.generic_state.attention
-            extras = [alignment.kv_staging, alignment.raw_key_ring]
+        fp32, bf16, conv = state_families(model, chain.state, mtp)
         gdn_states = tuple(
             s.attention for s in chain.state.layers if hasattr(s.attention, "recurrent") and hasattr(s.attention, "conv")
         )
@@ -191,9 +214,9 @@ class Qwen38SwapDevice:
             chain.mesh,
             int(paged.paging.page_size),
             pools,
-            fp32=tuple(generic.recurrent),
-            bf16=(*generic.staging, *generic.ring, *generic.ple, *extras),
-            conv=tuple(generic.conv),
+            fp32=fp32,
+            bf16=bf16,
+            conv=conv,
             gdn_states=gdn_states,
             ple=ple,
             lane_ext=lane_ext,
@@ -323,11 +346,30 @@ class Qwen38SwapDevice:
         """The chain's state into (``to_image``) or out of the images: (fp32 page jobs, bf16 page jobs, conv rows);
         the conv ring in canonical order for the chain's phase (``P mod 4``)."""
 
+        return self._state_jobs(self.fp32, self.bf16, self.conv, phase, to_image=to_image)
+
+    def mtp_lane_jobs(self, lane: Any, phase: int) -> tuple[list, list, list]:
+        """MTP lane ``lane`` (a ``Qwen38MTPLane``: its own generic state and MTP alignment layer, in the 1-row form at a
+        position of ring phase ``phase``) into the images: the chain's families on the lane's tensors (the reverse of
+        ``Qwen38ChainMTPLanes.import_from_chain``), so a restore into the chain is the lane's state."""
+
+        model = self.lane_ext.model
+        fp32, bf16, conv = state_families(model, lane.state, lane.mtp)
+        for ours, theirs in ((self.fp32, fp32), (self.bf16, bf16), (self.conv, conv)):
+            if len(ours) != len(theirs) or any(
+                tuple(a.padded_shape) != tuple(b.padded_shape) or a.dtype != b.dtype for a, b in zip(ours, theirs)
+            ):
+                raise Qwen38SwapError(f"MTP lane {lane.index}'s state does not match the chain's families")
+        return self._state_jobs(fp32, bf16, conv, phase, to_image=True)
+
+    def _state_jobs(
+        self, fp32: Sequence[Any], bf16: Sequence[Any], conv: Sequence[Any], phase: int, *, to_image: bool
+    ) -> tuple[list, list, list]:
         from models.demos.blackhole.qwen38_flash_next.ttnn.fused.state_rows import PageJob, RowJob
 
         fp32_img, bf16_img, conv_img = self.images
         jobs = []
-        for image, tensors in ((fp32_img, self.fp32), (bf16_img, self.bf16)):
+        for image, tensors in ((fp32_img, fp32), (bf16_img, bf16)):
             family = []
             for tensor, offset, pages in self._page_offsets(tensors):
                 family.append(
@@ -335,9 +377,9 @@ class Qwen38SwapDevice:
                 )
             jobs.append(family)
         rows = []
-        for layer in range(len(self.conv) // CONV_SLOTS):
+        for layer in range(len(conv) // CONV_SLOTS):
             for k in range(CONV_SLOTS):
-                slot = self.conv[canonical_slot(layer, k, phase)]
+                slot = conv[canonical_slot(layer, k, phase)]
                 row = layer * CONV_SLOTS + k
                 rows.append(RowJob(slot, conv_img, 0, row) if to_image else RowJob(conv_img, slot, row, 0))
         return jobs[0], jobs[1], rows
@@ -612,7 +654,8 @@ class Qwen38SwapDevice:
     def warm(self) -> None:
         """Compile the gather / scatter and state programs (before the traces are captured): the null block's pages
         through the staging and back are not run (block 0 is vLLM's), the pool's last block is (free at open); the
-        chain's state into the images and back (an exact round trip), and a lane's export when there are lanes."""
+        chain's state into the images and back (an exact round trip), and a lane's export when there are lanes (plain
+        or MTP)."""
 
         import ttnn
         from models.demos.blackhole.qwen38_flash_next.ttnn.fused import swap_blocks
@@ -633,6 +676,8 @@ class Qwen38SwapDevice:
         self.run_state_jobs(self.chain_jobs(0, to_image=False))
         if self.lane_ext is not None and getattr(self.lane_ext, "lane_layout", None) is not None:
             self.run_state_jobs(self.lane_jobs(0, 0))
+        elif self.lane_ext is not None and getattr(self.lane_ext, "items", None):
+            self.run_state_jobs(self.mtp_lane_jobs(self.lane_ext.lane(0), 0))  # MTP lanes: lane 0's state is scratch
         ttnn.synchronize_device(self.mesh)
 
 
@@ -760,6 +805,9 @@ class Qwen38VLLMSwap:
     def _save_chain(self, req_id: str, entry: int, position: int, token_crc: int, *, scope: str | None) -> bool:
         sequence = self.model.sequence
         session = sequence.session
+        driver = getattr(self.model, "mtp", None)  # B=1 MTP: the request's last pass may still be uncommitted
+        if driver is not None and not sequence.failed and not settle_pass(driver, position, token_crc):
+            return False
         if sequence.failed or sequence.partial is not None or len(session.committed) != position:
             return False
         if token_checksum(session.committed) != token_crc:
@@ -777,10 +825,31 @@ class Qwen38VLLMSwap:
         if lane is None or lanes.failed:
             return False
         owner = lanes.owners[lane]
+        if hasattr(owner, "driver"):
+            return self._save_mtp_lane(req_id, owner, entry, position, token_crc)
         if owner is None or owner.position != position:
             return False
         point = Qwen38SwapPoint(entry, position, token_crc, "extends", "forced-tail", owner.ple_context, req_id)
         self.device.save_state(point, self.device.lane_jobs(lane, lanes.ring))
+        self.points.append((req_id, point))
+        return True
+
+    def _save_mtp_lane(self, req_id: str, owner: Any, entry: int, position: int, token_crc: int) -> bool:
+        """An MTP lane's state at ``position``: its last pass settled there first (the rows vLLM committed of it; the
+        rest rolled back, the drafts dropped), then the lane's generic state and MTP alignment layer into the images."""
+
+        driver = owner.driver
+        if driver.sequence.failed or driver.half is not None:
+            return False  # a host-sampled half pass waits for vLLM's token: no settled state
+        if not settle_pass(driver, position, token_crc):
+            return False
+        lane = self.device.lane_ext.lane(owner.lane)
+        if len(driver.session.committed) != position or lane.state.position.read() != position:
+            return False
+        point = Qwen38SwapPoint(
+            entry, position, token_crc, "extends", "forced-tail", driver.session.ple_context, req_id
+        )
+        self.device.save_state(point, self.device.mtp_lane_jobs(lane, position % CONV_SLOTS))
         self.points.append((req_id, point))
         return True
 
@@ -877,6 +946,27 @@ class Qwen38VLLMSwap:
         if request is not None and request.load is not None and common >= request.load.point.position:
             self.load_results.append((request.req_id, "resident", request.load.point.position))
             request.load = None
+
+
+def settle_pass(driver: Any, position: int, token_crc: int) -> bool:
+    """An MTP pass loop (``Qwen38MTPDriver``: the B=1 chain's or a lane's) brought to the 1-row form at ``position``:
+    its uncommitted last pass settled with the rows up to ``position`` (``mtp_leave`` commits them and rolls the rest
+    back; the drafts are dropped, as vLLM drops a preempted or finished request's), when those are the request's tokens
+    (``token_crc``). Returns whether the committed state is now at ``position`` (no pass pending); a save of the state
+    then never catches a half-done pass. Nothing runs when the tokens do not match (the pass stays for the next
+    prefill's settle)."""
+
+    run = driver.run
+    committed = driver.session.committed
+    if run is None:
+        return len(committed) == position
+    rows = position - len(committed)
+    if not 1 <= rows <= len(run.rows):
+        return False
+    if token_checksum([*committed, *run.rows[:rows]]) != token_crc:
+        return False
+    driver.settle(rows)
+    return driver.run is None and len(driver.session.committed) == position
 
 
 def set_chain_position(chain: Any, gdn_states: Sequence[Any], ple: Any, position: int) -> None:

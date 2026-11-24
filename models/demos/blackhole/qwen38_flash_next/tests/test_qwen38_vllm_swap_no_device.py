@@ -192,11 +192,10 @@ def test_host_helpers_no_device() -> None:
 
 def test_swap_launch_rules_no_device() -> None:
     assert vllm_adapter.Qwen38ForCausalLM.model_capabilities["supports_kv_host_swap"] is True
-    vllm_adapter.check_swap_launch(paged=True, prefix_caching=False, mtp=False)
+    vllm_adapter.check_swap_launch(paged=True, prefix_caching=False)  # MTP or not
     for kwargs in (
-        dict(paged=False, prefix_caching=False, mtp=False),
-        dict(paged=True, prefix_caching=True, mtp=False),
-        dict(paged=True, prefix_caching=False, mtp=True),
+        dict(paged=False, prefix_caching=False),
+        dict(paged=True, prefix_caching=True),
     ):
         with pytest.raises(vllm_adapter.Qwen38VLLMError):
             vllm_adapter.check_swap_launch(**kwargs)
@@ -488,3 +487,138 @@ def test_the_save_queue_runs_urgent_copies_first_and_one_more_a_step_no_device(m
     device.save_blocks([(14, 5)])
     device.free([14], states=False)
     assert device.queued() == [] and device.pump(idle=True) == 0
+
+
+# -- MTP: the pass settled at the saved position --------------------------------------------------------------------
+
+
+def test_an_mtp_conversation_swapped_out_comes_back_with_the_never_swapped_tokens_no_device(monkeypatch) -> None:
+    """B=1 MTP: the request ends with its last pass uncommitted and vLLM's tokens cut mid-pass (max_tokens); the save
+    at all but the last token settles the pass there (the rest rolled back, the drafts dropped), another conversation
+    takes the chain, and the next turn restored from the host decodes the never-swapped run's tokens."""
+
+    from models.demos.blackhole.qwen38_flash_next.tests import test_qwen38_vllm_mtp_no_device as mtp_tests
+    from models.demos.blackhole.qwen38_flash_next.tools import qwen38_vllm_mtp as mtp_adapter
+
+    monkeypatch.setattr(mtp_adapter, "spec_types", lambda: mtp_tests.plugin_spec)
+
+    def with_table(adapter, ids, *, sampling_params=None):
+        return adapter.prefill_forward(
+            tokens=torch.tensor([list(ids)], dtype=torch.int64),
+            start_pos=[0],
+            prompt_lens=[len(ids)],
+            page_table=table(blocks_for(len(ids) + 64, 1)),
+            kv_cache=[],
+            enable_trace=False,
+            empty_slots=[0],
+            sampling_params=sampling_params,
+        )
+
+    monkeypatch.setattr(mtp_tests, "prefill", with_table)
+    monkeypatch.setattr(swap, "set_chain_position", lambda chain_, gdn, ple, position: None)
+    adapter, chain = mtp_tests.make_mtp_adapter()
+    chain.built_target = SimpleNamespace(model=SimpleNamespace(paged_chain=FakePaged()))
+    device = FakeSwapDevice(chain)
+    backend = swap.Qwen38VLLMSwap(adapter, device, batched=False)
+    adapter.attach_kv_swap(backend)
+    current = {"req": None}
+    backend.bind(lambda req_id: 0 if req_id == current["req"] else None)
+    loop = mtp_tests.PluginLoop(adapter)
+
+    turn1 = prompt(300, seed=1)
+    current["req"] = "A"
+    out1 = loop.request(turn1, 30)
+    assert out1 == mtp_tests.reference(turn1, 30)
+    driver = adapter.mtp
+    assert driver.run is not None  # the last pass waits for the next prompt's settle
+    history = turn1 + out1
+    position = len(history) - 1
+    crc = swap.token_checksum(history[:position])
+    # not the request's tokens: nothing runs, the pass stays pending
+    assert not backend.save_request_state("A", 2, position=position, token_crc=crc ^ 1, reason="finished")
+    assert driver.run is not None
+    assert backend.save_request_state("A", 2, position=position, token_crc=crc, reason="finished")
+    assert driver.run is None and chain.inputs == history[:position] and chain.pending is None
+    assert backend.take_reports()["points"][0][1]["position"] == position
+    backend.forget("A")
+
+    current["req"] = "B"
+    other = prompt(200, seed=2)
+    assert loop.request(other, 12) == mtp_tests.reference(other, 12)
+    backend.forget("B")
+
+    turn2 = history + prompt(20, seed=3)
+    backend.stage("A2", load=load_of(device, 2))
+    current["req"] = "A2"
+    out2 = loop.request(turn2, 25)
+    record = adapter.sequence.last_prefill
+    assert (record.reuse, record.prefix_reused) == ("swap-extends", position)
+    assert out2 == mtp_tests.reference(turn2, 25)
+
+    # never swapped: the same tokens through the resident reuse (the next prompt settles the pass)
+    plain, _ = mtp_tests.make_mtp_adapter()
+    plain_loop = mtp_tests.PluginLoop(plain)
+    assert plain_loop.request(turn1, 30) == out1
+    assert plain_loop.request(turn2, 25) == out2
+    assert plain.sequence.last_prefill.reuse == "extends"
+
+
+def test_a_preempted_mtp_lane_is_saved_settled_at_its_computed_tokens_no_device(monkeypatch) -> None:
+    """Batched MTP: a preempted lane's last pass is settled at vLLM's computed tokens and the lane's own state is the
+    point (``mtp_lane_jobs``); a lane waiting on a host-sampled half pass, or another request's tokens, is not saved."""
+
+    from models.demos.blackhole.qwen38_flash_next.tests import test_qwen38_vllm_mtp_batch_no_device as batch_tests
+    from models.demos.blackhole.qwen38_flash_next.tests import test_qwen38_vllm_mtp_no_device as mtp_tests
+    from models.demos.blackhole.qwen38_flash_next.tools import qwen38_vllm_mtp as mtp_adapter
+    from models.demos.blackhole.qwen38_flash_next.tools import qwen38_vllm_mtp_batch as mtp_batch
+
+    monkeypatch.setattr(mtp_adapter, "spec_types", lambda: mtp_tests.plugin_spec)
+    monkeypatch.setattr(mtp_batch, "spec_types", lambda: mtp_tests.plugin_spec)
+    adapter, chain, ext = batch_tests.make_adapter(2)
+    saved = {}
+
+    class LaneDevice(FakeSwapDevice):
+        lane_ext = SimpleNamespace(
+            lane=lambda index: SimpleNamespace(
+                index=index,
+                chain=ext.items[index].chain,
+                state=SimpleNamespace(position=SimpleNamespace(read=lambda: len(ext.items[index].chain.inputs))),
+            )
+        )
+
+        def mtp_lane_jobs(self, lane, phase):
+            assert phase == len(lane.chain.inputs) % 4 and lane.chain.pending is None
+            return ("mtp-lane", lane.index, list(lane.chain.inputs))
+
+        def save_state(self, point, jobs):
+            saved[point.entry] = (point, jobs)
+
+    backend = swap.Qwen38VLLMSwap(adapter, LaneDevice(chain), batched=True)
+    adapter.attach_kv_swap(backend)
+    slots = {}
+    backend.bind(slots.get)
+    loop = batch_tests.BatchLoop(adapter)
+    a, b = prompt(120, seed=4), prompt(90, seed=5)
+    loop.add("a", a, 40)
+    loop.add("b", b, 40)
+    slots.update(a=loop.requests["a"]["slot"], b=loop.requests["b"]["slot"])
+    for _ in range(4):
+        loop.step()
+    request = loop.requests["a"]
+    lane = adapter.lanes.lane_of(request["slot"])
+    driver = adapter.lanes.owners[lane].driver
+    assert driver.run is not None and driver.offered is not None  # mid-loop: drafts offered for the next pass
+    history = a + request["out"]
+    position = len(history) - 1  # vLLM's computed tokens
+    crc = swap.token_checksum(history[:position])
+    assert not backend.save_request_state("a", 7, position=position, token_crc=crc ^ 1, reason="preempted")
+    assert driver.run is not None
+    assert backend.save_request_state("a", 7, position=position, token_crc=crc, reason="preempted")
+    point, jobs = saved[7]
+    assert jobs == ("mtp-lane", lane, history[:position])
+    assert (point.position, point.scope, point.kind) == (position, "a", "extends")
+    assert driver.run is None and driver.offered is None
+    # the other lane decodes on, its tokens the request's alone
+    adapter.release_request(request["slot"])
+    del loop.requests["a"]
+    assert loop.run()["b"] == batch_tests.alone(b, 40)

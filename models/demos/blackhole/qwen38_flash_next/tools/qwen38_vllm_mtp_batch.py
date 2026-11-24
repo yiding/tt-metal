@@ -565,6 +565,8 @@ class Qwen38MTPBatchForCausalLM(Qwen38ForCausalLM):
             reuse = self.sequence.prefix_reuse
             if not self.chain_prefix_reusable():
                 self.sequence.prefix_reuse = False  # the chain's blocks were handed to another request
+            swap = self.sequence.swap  # M4 W19: the row's staged swap load and armed points
+            self.sequence.swap_request = None if swap is None else swap.request_for_slot(slot)
             try:
                 if wholes is not None:
                     residue = self.sequence.prefill_chunk(
@@ -576,6 +578,7 @@ class Qwen38MTPBatchForCausalLM(Qwen38ForCausalLM):
                     residue = self.sequence.prefill(history, request, None, block_ids=block_ids)
             finally:
                 self.sequence.prefix_reuse = reuse
+                self.sequence.swap_request = None
             if wholes is not None and residue is None:
                 # M4 W18: a chunk that ends before its prompt does: no token, no lane (the next chunk prefills on)
                 self.sequence.release()

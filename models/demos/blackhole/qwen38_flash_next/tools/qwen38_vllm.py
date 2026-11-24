@@ -433,17 +433,16 @@ def kv_connector_launch() -> bool:
     return getattr(config, "kv_transfer_config", None) is not None
 
 
-def check_swap_launch(*, paged: bool, prefix_caching: bool, mtp: bool) -> None:
+def check_swap_launch(*, paged: bool, prefix_caching: bool) -> None:
     """The host swap's launch rules: the paged pools, prefix caching off (its state blocks and the swap's points are
-    two answers to one question), MTP off (an MTP chain's request end leaves a pending pass the next prompt settles:
-    no fixed state to save)."""
+    two answers to one question). MTP is served (B=1 and the MTP lanes): a save settles the request's last pass at the
+    saved position first and drops its drafts, and a restored request bootstraps its pass loop again
+    (``qwen38_vllm_swap.settle_pass``)."""
 
     if not paged:
         raise Qwen38VLLMError("the KV connector's host swap needs the paged QSA pools (QWEN38_QSA_PAGED=1, TP1 / TP2)")
     if prefix_caching:
         raise Qwen38VLLMError("the KV connector's host swap runs with prefix caching off (QWEN38_VLLM_PREFIX_CACHING=0)")
-    if mtp:
-        raise Qwen38VLLMError("the KV connector's host swap is not served with MTP speculative decoding (yet)")
 
 
 def _is_state_spec(entry: Any) -> bool:
@@ -1816,11 +1815,7 @@ class Qwen38ForCausalLM:
             hooks["warm_hook"] = prefix_warm_hook
         swap_devices: list[Any] = []
         if kv_connector_launch():
-            check_swap_launch(
-                paged=paging is not None,
-                prefix_caching=prefix_caching_launch(),
-                mtp=model_class.mtp_depth() is not None,
-            )
+            check_swap_launch(paged=paging is not None, prefix_caching=prefix_caching_launch())
             from models.demos.blackhole.qwen38_flash_next.tools.qwen38_vllm_swap import Qwen38SwapDevice
 
             def swap_warm_hook(opened_chain: Any) -> None:

@@ -434,3 +434,57 @@ def _wrapper_pinned(tp: int, *args: str, **variables: str) -> int:
 )
 def test_the_run_wrapper_pins_the_host_swap_entries_no_device(tp, args, variables, gib) -> None:
     assert _wrapper_pinned(tp, *args, **variables) == gib << 30
+
+
+# -- the device's save queue (ttnn faked: the calls in order) -------------------------------------------------------
+
+
+def _queue_device(monkeypatch):
+    import ttnn
+
+    from models.demos.blackhole.qwen38_flash_next.ttnn.fused import swap_blocks
+
+    calls = []
+    events = iter(range(1000))
+    monkeypatch.setattr(ttnn, "record_event", lambda mesh, cq: (calls.append(("record", cq)), f"e{next(events)}")[1])
+    monkeypatch.setattr(ttnn, "wait_for_event", lambda cq, event: calls.append(("wait", cq, event)))
+    monkeypatch.setattr(ttnn, "event_synchronize", lambda event: calls.append(("sync", event)))
+    monkeypatch.setattr(
+        ttnn, "copy_device_to_host_tensor", lambda src, dst, blocking, cq_id: calls.append(("d2h", cq_id, blocking))
+    )
+    monkeypatch.setattr(
+        swap_blocks, "transfer_blocks", lambda jobs, page_size: calls.append(("gather", jobs[0].src_block))
+    )
+    monkeypatch.setattr(swap, "_host_like", lambda tensor: object())
+    device = swap.Qwen38SwapDevice.__new__(swap.Qwen38SwapDevice)
+    for name, value in dict(
+        mesh=None, page_size=PAGE, pools=(SimpleNamespace(kv=0, index=0),), staging=SimpleNamespace(kv=1, index=1),
+        host_blocks={}, host_states={}, spare_blocks=[], spare_states=[], queue=[], pending=[], settled=[],
+        staging_free=None, images_free=None, blocks_per_step=1, stats={},
+    ).items():
+        setattr(device, name, value)
+    return device, calls
+
+
+def test_the_save_queue_runs_urgent_copies_first_and_one_more_a_step_no_device(monkeypatch) -> None:
+    device, calls = _queue_device(monkeypatch)
+    device.save_blocks([(10, 1), (11, 2), (12, 3), (13, 4)])
+    assert device.queued() == [10, 11, 12, 13] and calls == []
+    # block 3 is handed out this step: copied before the forward, with one more of the rest
+    assert device.pump(reused=[3]) == 2
+    assert [c for c in calls if c[0] == "gather"] == [("gather", 3), ("gather", 1)]
+    assert {c[1] for c in calls if c[0] == "d2h"} == {swap.SAVE_CQ} and not any(c[2] for c in calls if c[0] == "d2h")
+    # the second gather waited on the device for the first one's host copy
+    second = [k for k, c in enumerate(calls) if c[0] == "gather"][1]
+    assert calls[second - 1][0:2] == ("wait", 0)
+    assert device.queued() == [11, 13]
+    # a load needs entry 13: copied and settled on the host now
+    calls.clear()
+    assert device.pump(needed=[13]) == 2
+    assert ("gather", 4) in calls and calls[-1][0] == "sync"
+    assert sorted(device.wait()) == [("block", 10), ("block", 11), ("block", 12), ("block", 13)]
+    assert device.queued() == []
+    # freeing a queued entry drops its copy
+    device.save_blocks([(14, 5)])
+    device.free([14], states=False)
+    assert device.queued() == [] and device.pump(idle=True) == 0

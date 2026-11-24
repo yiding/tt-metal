@@ -41,6 +41,8 @@ from . import program as fp
 from .registry import BITWISE, FusedKernel, enabled, register
 
 NAME = "gdn_slab_rows"
+# A full slab lands only its last q|k|v tile for the commit (W33); QWEN38_GDN_SLAB_LAND_QKV=1 lands the whole qkv.
+LAND_LAST_TILE = os.environ.get("QWEN38_GDN_SLAB_LAND_QKV") != "1"
 
 TILE = pre.TILE  # 32: the recurrence's chunk size
 HEADS = pre.HEADS  # value heads per device (12 / 24 / 48 at TP4 / TP2 / TP1)
@@ -219,8 +221,19 @@ def rows_body_slab(gdn, full_hidden, rows_state, state, *, full_tile: bool = Fal
     chunks = tile_rows // TILE
     mesh = gdn.mesh_device
     projected = gdn._project_rows_linear(full_hidden, rows_state)
-    gdn._land_rows_qkv(projected, rows_state)
     dram = ttnn.DRAM_MEMORY_CONFIG
+    _release(rows_state.qkv_last_tile)
+    rows_state.qkv_last_tile = None
+    if padding is None and LAND_LAST_TILE:
+        # a full slab's commit reads only the last q|k|v row tile (its history rows T-3..T-1): land that tile alone
+        # (W33; the whole-qkv landing was one T x 5120 copy per layer and slab), commit_rows_full takes it
+        from models.demos.blackhole.qwen38_flash_next.ttnn.gdn import QKV_WIDTH_PER_DEVICE
+
+        rows_state.qkv_last_tile = ttnn.slice(
+            projected, (0, 0, tile_rows - TILE, 0), (1, 1, tile_rows, QKV_WIDTH_PER_DEVICE), memory_config=dram
+        )
+    else:
+        gdn._land_rows_qkv(projected, rows_state)  # the padded commit selects rows real-3..real-1 of qkv
     q_c = fp.allocate((HEADS, chunks, TILE, HEAD_DIM), BF16, ttnn.TILE_LAYOUT, mesh, dram)
     k_c = fp.allocate((HEADS, chunks, TILE, HEAD_DIM), BF16, ttnn.TILE_LAYOUT, mesh, dram)
     beta = fp.allocate((1, tile_rows, HEADS), FP32, ttnn.TILE_LAYOUT, mesh, dram)

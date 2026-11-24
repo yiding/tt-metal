@@ -96,6 +96,10 @@ def test_gdn_slab_rows_bitwise(gdn_harness, slab_rows, pcc_thresholds, record_pr
 
         chain_result, chain_rows, chain_state = slab_pass(fused.gdn_slab_rows.rows_body_chain)
         ttnn.deallocate(chain_result.final_state)
+        # the history the commit must land: the chain's q|k|v rows T-3..T-1 in rows 0..2 of a zero tile
+        chain_qkv = harness.download_sharded(rows_state.qkv)
+        expected_history = torch.zeros_like(chain_qkv[:, :, :32, :])
+        expected_history[:, :, :3, :] = chain_qkv[:, :, slab_rows - 3 :, :]
         fused_result, fused_rows, fused_state = slab_pass(fused.gdn_slab_rows.rows_body_slab)
         rows_equal, state_equal = _bits_equal(fused_rows, chain_rows), _bits_equal(fused_state, chain_state)
         logger.info(
@@ -125,6 +129,12 @@ def test_gdn_slab_rows_bitwise(gdn_harness, slab_rows, pcc_thresholds, record_pr
 
         got.append(fused_rows)
         module.commit_rows_full(state, rows_state, fused_result.final_state)
+        history = harness.download_sharded(rows_state.history)
+        history_equal = history.shape == expected_history.shape and torch.equal(
+            history.contiguous().view(torch.int32), expected_history.contiguous().view(torch.int32)
+        )
+        logger.info(f"TP{TP_SIZE} slab {slab_rows}: committed FIR history bitwise the chain's rows {history_equal}")
+        assert history_equal, "the fused pass's committed FIR history differs from the chain's q|k|v rows T-3..T-1"
         state.conv_phase = (sizes[0] + slab_rows) % CONV_KERNEL_SIZE
         module.sync_state_from_rows_history(rows_state, state)
         got.append(decode(segments[2]))

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import functools
 import math
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -287,6 +288,9 @@ def rows_scratch_memory_config(tile_rows: int):
 # as whole-tile column blocks of at most this width over the same activation (each block TP4's program size), the
 # block outputs concatenated.
 SLAB_LINEAR_MAX_COLUMNS = 4160
+# The column blocks are sliced from the resident sharded weight itself (W33; tests/test_gdn_slab_linear_device.py: the
+# blocks and the projection bitwise the interleaved copy's); QWEN38_SLAB_LINEAR_COPY=1 restores the copy.
+SLAB_LINEAR_SLICE_SHARDED = os.environ.get("QWEN38_SLAB_LINEAR_COPY") != "1"
 
 
 def slab_linear_column_blocks(n: int) -> tuple[tuple[int, int], ...]:
@@ -314,7 +318,9 @@ def _slab_linear(prefill_dense, activation, weight, rows: int, k: int, n: int, *
             compute_kernel_config=compute_kernel_config,
         )
     dram = ttnn.DRAM_MEMORY_CONFIG
-    weight_interleaved = ttnn.to_memory_config(weight, dram)
+    # W33: each column block sliced from the resident DRAM-sharded weight straight into an interleaved block (the same
+    # tiles as slicing an interleaved copy, without the whole-weight copy per call)
+    weight_interleaved = weight if SLAB_LINEAR_SLICE_SHARDED else ttnn.to_memory_config(weight, dram)
     outputs = []
     try:
         for start, end in blocks:
@@ -332,7 +338,8 @@ def _slab_linear(prefill_dense, activation, weight, rows: int, k: int, n: int, *
             finally:
                 _deallocate(block)
     finally:
-        _deallocate(weight_interleaved)
+        if weight_interleaved is not weight:
+            _deallocate(weight_interleaved)
     output = ttnn.concat(outputs, dim=3, memory_config=dram)
     _deallocate(*outputs)
     return output
@@ -1383,6 +1390,10 @@ class Qwen38TTNNGDNRowsState:
     # The fused slab body's per-layer constants (``fused.gdn_slab_rows.attach``: a full slab pass on this state runs
     # gdn_pre_rows + the chunk prims + gdn_post_rows), freed with the state; None: the chain serves.
     slab_buffers: Any = None
+    # The fused slab body's last q|k|v row tile ``[1, 1, 32, QKV_WIDTH_PER_DEVICE]`` (W33): a full slab pass on the
+    # fused body lands only the tile the commit's history reads (``commit_rows_full`` takes and frees it) instead of
+    # the whole ``qkv``; None: the commit reads ``qkv``.
+    qkv_last_tile: Any = None
 
     @classmethod
     def allocate(
@@ -1488,7 +1499,9 @@ class Qwen38TTNNGDNRowsState:
         _deallocate(
             *((self.history,) if self.owns_history else ()),
             *((self.qkv, self.q, self.k, self.v, self.beta, self.g, self.output) if self.owns_body else ()),
+            self.qkv_last_tile,
         )
+        self.qkv_last_tile = None
         if self.wrap_buffers is not None:
             self.wrap_buffers.deallocate()
             self.wrap_buffers = None
@@ -3582,12 +3595,14 @@ class Qwen38TTNNGDN:
             # untilized, its rows 29..31 sliced, padded to a tile, tilized, copied into the persistent history.
             dram = ttnn.DRAM_MEMORY_CONFIG
             tile_rows = rows_state.constants.tile_rows
-            last_tile = ttnn.slice(
-                rows_state.qkv,
-                (0, 0, tile_rows - CHUNK_SIZE, 0),
-                (1, 1, tile_rows, QKV_WIDTH_PER_DEVICE),
-                memory_config=dram,
-            )
+            last_tile, rows_state.qkv_last_tile = rows_state.qkv_last_tile, None
+            if last_tile is None:
+                last_tile = ttnn.slice(
+                    rows_state.qkv,
+                    (0, 0, tile_rows - CHUNK_SIZE, 0),
+                    (1, 1, tile_rows, QKV_WIDTH_PER_DEVICE),
+                    memory_config=dram,
+                )
             last_rm = ttnn.to_layout(last_tile, ttnn.ROW_MAJOR_LAYOUT, memory_config=dram)
             _deallocate(last_tile)
             tail = ttnn.slice(

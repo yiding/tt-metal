@@ -247,8 +247,8 @@ FORCE_INLINE void send_entries_to_root(
 // The root's view of the routing scratch: per local expert its routed rows (count, then fill cursor) and first row,
 // the local experts with rows ascending, the routed rows' tokens and the job table.
 struct RoutingTable {
-    tt_l1_ptr uint16_t* expert_rows;
-    tt_l1_ptr uint16_t* expert_first_row;
+    uint16_t* expert_rows;  // in this RISC's local memory when they fit (root_counters_local), else in cb_routing
+    uint16_t* expert_first_row;
     tt_l1_ptr uint16_t* active_experts;
     tt_l1_ptr uint16_t* row_tokens;
     tt_l1_ptr uint16_t* row_k;
@@ -257,18 +257,27 @@ struct RoutingTable {
     uint32_t routed_rows = 0;
 };
 
+// The root's per-expert row counts and first rows, read and written once or twice per routed entry below: in this
+// RISC's local memory (.bss, no L1 access latency) unless they would not fit next to its stack.
+constexpr bool root_counters_local = local_experts <= 256;
+uint16_t local_expert_rows[root_counters_local ? local_experts : 1];
+uint16_t local_expert_first_rows[root_counters_local ? local_experts : 1];
+
 // Rows per local expert over every core's entries, at most `tokens` each (its e_t page).
 FORCE_INLINE void count_expert_rows(
     RoutingTable& table, uint32_t routing, uint32_t program_cores, uint32_t area_bytes, uint32_t capacity) {
+    uint16_t* expert_rows = table.expert_rows;
     for (uint32_t expert = 0; expert < local_experts; ++expert) {
-        table.expert_rows[expert] = 0;
+        expert_rows[expert] = 0;
     }
     for (uint32_t core = 0; core < program_cores; ++core) {
         const EntryArea area = entry_area(routing, core, area_bytes, capacity);
         const uint32_t entry_count = area.count();
         for (uint32_t entry = 0; entry < entry_count; ++entry) {
-            if (table.expert_rows[area.expert[entry]] < tokens) {
-                table.expert_rows[area.expert[entry]] = table.expert_rows[area.expert[entry]] + 1;
+            const uint32_t expert = area.expert[entry];
+            const uint32_t rows = expert_rows[expert];
+            if (rows < tokens) {
+                expert_rows[expert] = rows + 1;
             }
         }
     }
@@ -297,23 +306,27 @@ FORCE_INLINE void fill_rows_and_entries(
     tt_l1_ptr uint16_t* entry_scores =
         reinterpret_cast<tt_l1_ptr uint16_t*>(routing + routing_table + table_block.entry_scores);
     tt_l1_ptr uint16_t* entry_k = reinterpret_cast<tt_l1_ptr uint16_t*>(routing + routing_table + table_block.entry_k);
+    uint16_t* expert_rows = table.expert_rows;
+    const uint16_t* expert_first_row = table.expert_first_row;
     uint32_t table_entry = 0;
     for (uint32_t core = 0; core < program_cores; ++core) {
         const EntryArea area = entry_area(routing, core, area_bytes, capacity);
         const uint32_t entry_count = area.count();
         for (uint32_t entry = 0; entry < entry_count; ++entry) {
             const uint32_t expert = area.expert[entry];
-            if (table.expert_rows[expert] == tokens) {
+            const uint32_t rows = expert_rows[expert];
+            if (rows == tokens) {
                 continue;
             }
-            const uint32_t row = table.expert_first_row[expert] + table.expert_rows[expert];
-            table.row_tokens[row] = area.token[entry];
-            table.row_k[row] = area.k_index[entry];
-            table.expert_rows[expert] = table.expert_rows[expert] + 1;
+            const uint32_t token = area.token[entry], k_index = area.k_index[entry];
+            const uint32_t row = expert_first_row[expert] + rows;
+            expert_rows[expert] = rows + 1;
+            table.row_tokens[row] = token;
+            table.row_k[row] = k_index;
             entry_experts[table_entry] = expert;
-            entry_tokens[table_entry] = area.token[entry];
+            entry_tokens[table_entry] = token;
             entry_scores[table_entry] = area.score[entry];
-            entry_k[table_entry] = area.k_index[entry];
+            entry_k[table_entry] = k_index;
             ++table_entry;
         }
     }
@@ -494,8 +507,10 @@ FORCE_INLINE uint32_t build_routing_table(
     tt_l1_ptr uint16_t* group_first_job =
         reinterpret_cast<tt_l1_ptr uint16_t*>(routing + routing_ctl + expert_rows::ctl_header_bytes);
     RoutingTable table{
-        .expert_rows = reinterpret_cast<tt_l1_ptr uint16_t*>(routing + routing_expert_rows),
-        .expert_first_row = reinterpret_cast<tt_l1_ptr uint16_t*>(routing + routing_expert_first_rows),
+        .expert_rows =
+            root_counters_local ? local_expert_rows : reinterpret_cast<uint16_t*>(routing + routing_expert_rows),
+        .expert_first_row = root_counters_local ? local_expert_first_rows
+                                                : reinterpret_cast<uint16_t*>(routing + routing_expert_first_rows),
         .active_experts = reinterpret_cast<tt_l1_ptr uint16_t*>(routing + routing_active_experts),
         .row_tokens = reinterpret_cast<tt_l1_ptr uint16_t*>(routing + routing_table + table_block.row_tokens),
         .row_k = reinterpret_cast<tt_l1_ptr uint16_t*>(routing + routing_table + table_block.row_k),

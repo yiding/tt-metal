@@ -11,10 +11,14 @@ Projection, gating, dilated convolution and residual arithmetic run on the 1 x T
 from __future__ import annotations
 
 import functools
+import os
+import threading
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Sequence
 
+import numpy
 import torch
 
 import ttnn
@@ -759,12 +763,85 @@ def ngram_token_ids_decode_step(
     return ids, (c1, token_id)
 
 
+# W39: a prompt-sized batch (the streamed prefill's 2048-row passes: 32,768 hashed rows) gathers its rows from the
+# readers' mappings instead (:meth:`Qwen38ResidentPLELookup._read_rows_mapped`): hashing vectorized, one numpy gather
+# per touched part on a thread pool (the page-ins of cold rows and the first-touch faults of resident ones run in
+# parallel, the GIL released inside the gathers). The batches below it (a decode step's 16 rows, an MTP pass's 80)
+# keep the WILLNEED + ``pread`` form: a single cold row is one synchronous page-in either way, and the advice lets a
+# small batch's page-ins overlap without threads. Measured (32k-token real prompt, warm page cache): 0.64-0.84 s ->
+# ~0.1 s per prompt; random (cold) rows 16k tokens 1.2 s -> 0.7 s.
+MAPPED_MIN_ROWS = 4096
+READ_THREADS_ENV = "QWEN38_PLE_READ_THREADS"
+DEFAULT_READ_THREADS = 64
+
+
+def read_threads_from_env() -> int:
+    """``QWEN38_PLE_READ_THREADS``: the mapped gather's thread count (default 64; 1 gathers on the calling thread)."""
+
+    value = os.environ.get(READ_THREADS_ENV)
+    if value is None or not value.strip():
+        return DEFAULT_READ_THREADS
+    if not value.strip().isdigit() or int(value) < 1:
+        raise ValueError(f"{READ_THREADS_ENV} must be a positive integer, got {value!r}")
+    return int(value)
+
+
+_BACKGROUND_READS: ThreadPoolExecutor | None = None
+_BACKGROUND_READS_LOCK = threading.Lock()
+
+
+def _background_reads() -> ThreadPoolExecutor:
+    """The one thread that runs :meth:`Qwen38TTNNPLE.host_rows_streams`' batched table reads (it fans out to the
+    lookup's gather pool)."""
+
+    global _BACKGROUND_READS
+    with _BACKGROUND_READS_LOCK:
+        if _BACKGROUND_READS is None:
+            _BACKGROUND_READS = ThreadPoolExecutor(1, thread_name_prefix="qwen38-ple-rows")
+        return _BACKGROUND_READS
+
+
+class Qwen38PLEPendingRows:
+    """The n-gram rows of :meth:`Qwen38TTNNPLE.host_rows_streams`: per stream its contexts (known at once) and its
+    BF16 ``[1,1,rows,2560]`` host rows (views of the one batched payload, read on a background thread)."""
+
+    def __init__(self, contexts, counts: tuple[int, ...], future: Future) -> None:
+        self.contexts = contexts
+        self.counts = counts
+        self.offsets = tuple(int(sum(counts[:index])) for index in range(len(counts)))
+        self._future = future
+        self._rows: torch.Tensor | None = None
+        self.wait_ms = 0.0
+
+    def rows(self, index: int) -> torch.Tensor:
+        """Stream ``index``'s rows (the first call waits for the read; a failed read raises here)."""
+
+        if self._rows is None:
+            import time
+
+            started = time.perf_counter_ns()
+            payload = self._future.result()
+            self.wait_ms += (time.perf_counter_ns() - started) / 1e6
+            self._rows = torch.frombuffer(payload, dtype=torch.bfloat16).reshape(-1, EMBEDDING_WIDTH)
+        first = self.offsets[index]
+        return self._rows[first : first + self.counts[index]].reshape(1, 1, self.counts[index], EMBEDDING_WIDTH)
+
+    def wait(self) -> None:
+        """Wait for the read without raising (a teardown after a failed prefill)."""
+
+        try:
+            self._future.result()
+        except BaseException:
+            pass
+
+
 class Qwen38ResidentPLELookup:
     """``Qwen38HostPLEEmbedding.lookup`` over one persistent descriptor per table part.
 
     Same hashed ids, bytes and row order as the host oracle. A batch (:meth:`_read_rows`) re-proves the file guard's
     identity once per touched shard file before and after its reads and issues one WILLNEED and one ``pread`` per
-    distinct row.
+    distinct row; a prompt-sized stream (:meth:`lookup_tokens` of ``MAPPED_MIN_ROWS`` rows or more) hashes in numpy
+    and gathers from the parts' mappings between the same proofs (:meth:`_read_rows_mapped`).
     """
 
     def __init__(self, host_embedding: Qwen38HostPLEEmbedding) -> None:
@@ -789,6 +866,123 @@ class Qwen38ResidentPLELookup:
             raise RuntimeError("PLE hash spec head tables disagree with heads_per_ngram")
         if (self.vocab_size - 1) * max(self.multipliers) >= 1 << 63:
             raise RuntimeError("PLE hash multipliers would overflow int64 for this vocabulary")
+        self._pool: ThreadPoolExecutor | None = None
+        self._pool_lock = threading.Lock()
+
+    def _gather_pool(self) -> ThreadPoolExecutor | None:
+        threads = read_threads_from_env()
+        if threads == 1:
+            return None
+        with self._pool_lock:
+            if self._pool is None or self._pool._max_workers != threads:
+                if self._pool is not None:
+                    self._pool.shutdown(wait=True)
+                self._pool = ThreadPoolExecutor(threads, thread_name_prefix="qwen38-ple-read")
+            return self._pool
+
+    def stream_contexts(
+        self, tokens: Sequence[int], context: tuple[int, int] | None
+    ) -> tuple[tuple[int, int] | None, ...]:
+        """The ``len(tokens) + 1`` contexts a stream chains (``contexts[c]`` after c tokens): step ``x`` from
+        ``(c0, c1)`` gives ``(c1, x)``, a fresh history's ``c1`` being EOS (:func:`ngram_token_ids_decode_step`)."""
+
+        values = [self.eos_token_id if context is None else context[1], *tokens]
+        return (context, *zip(values[:-1], values[1:]))
+
+    def hashed_ids(
+        self, tokens: Sequence[int], context: tuple[int, int] | None
+    ) -> tuple[numpy.ndarray, tuple[tuple[int, int] | None, ...]]:
+        """The stream form of :func:`ngram_token_ids_decode_step` in numpy int64: the ``16 x len(tokens)`` hashed
+        rows (token-major, bigram heads first) and the ``len(tokens) + 1`` chained contexts, exactly the per-token
+        steps' (every product stays below 2**63, as the scalar form assumes: the same integers)."""
+
+        eos = self.eos_token_id
+        c0, c1 = (eos, eos) if context is None else context
+        history = numpy.empty(len(tokens) + 2, dtype=numpy.int64)
+        history[0], history[1] = c0, c1
+        history[2:] = tokens
+        current, previous, before = history[2:], history[1:-1], history[:-2]
+        multipliers = self.multipliers
+        bigram = (current * multipliers[0]) ^ (previous * multipliers[1])
+        trigram = bigram ^ (numpy.where(previous == eos, eos, before) * multipliers[2])
+        sizes = numpy.asarray(self.head_vocab_sizes, dtype=numpy.int64)
+        offsets = numpy.asarray(self.head_offsets, dtype=numpy.int64)
+        heads = len(sizes) // 2
+        ids = numpy.empty((len(tokens), len(sizes)), dtype=numpy.int64)
+        ids[:, :heads] = bigram[:, None] % sizes[None, :heads] + offsets[None, :heads]
+        ids[:, heads:] = trigram[:, None] % sizes[None, heads:] + offsets[None, heads:]
+        return ids.reshape(-1), self.stream_contexts(tokens, context)
+
+    def _validate_stream(self, tokens: Sequence[int], context: tuple[int, int] | None) -> None:
+        values = (*(() if context is None else context), *tokens)
+        if not all(type(value) is int for value in values) or not all(0 <= value < self.vocab_size for value in values):
+            bad = next(value for value in values if type(value) is not int or not 0 <= value < self.vocab_size)
+            raise ValueError(f"PLE tokens must be exact integers in [0,{self.vocab_size}), got {bad!r}")
+
+    def hash_streams(
+        self, streams: Sequence[tuple[Sequence[int], int]], context: tuple[int, int] | None
+    ) -> tuple[numpy.ndarray, tuple[tuple[tuple[int, int] | None, ...], ...]]:
+        """Several consecutive streams ``(tokens, committed)`` hashed in one call: stream i starts from the context
+        after stream i - 1's first ``committed`` tokens (a padded pass commits its real rows only), as
+        :meth:`lookup_tokens` per stream chains them. Returns every stream's hashed rows concatenated (stream-major)
+        and per stream its ``len(tokens) + 1`` contexts. Validates every stream first (nothing read)."""
+
+        ids, contexts = [], []
+        for tokens, committed in streams:
+            self._validate_stream(tokens, context)
+            if not 0 < committed <= len(tokens):
+                raise ValueError(f"a stream commits 1..{len(tokens)} of its tokens, got {committed!r}")
+            stream_ids, stream_contexts = self.hashed_ids(tokens, context)
+            ids.append(stream_ids)
+            contexts.append(stream_contexts)
+            context = stream_contexts[committed]
+        return (numpy.concatenate(ids) if ids else numpy.empty(0, dtype=numpy.int64)), tuple(contexts)
+
+    def read_hashed(self, hashed: numpy.ndarray) -> bytearray:
+        """The rows ``hashed`` (any batch size) in order: the mapped gather from ``MAPPED_MIN_ROWS`` rows, else
+        :meth:`_read_rows` (the same bytes either way)."""
+
+        if len(hashed) >= MAPPED_MIN_ROWS:
+            return self._read_rows_mapped(hashed)
+        return self._read_rows(hashed.tolist())
+
+    def _read_rows_mapped(self, hashed: numpy.ndarray) -> bytearray:
+        """:meth:`_read_rows` for a prompt-sized batch: the same bytes in the same order (duplicates included), the
+        same per-file identity proofs before and after, the rows gathered from the parts' mappings (one gather per
+        touched part, on the thread pool) instead of one WILLNEED + ``pread`` per distinct row."""
+
+        rows_per_shard = self.host_embedding.rows_per_shard
+        readers = self.readers
+        row_bytes = readers[0].row_bytes
+        parts = hashed // rows_per_shard
+        rows = hashed - parts * rows_per_shard
+        # stable argsort on a 16-bit key: numpy's radix sort (128 parts)
+        order = numpy.argsort(parts.astype(numpy.uint16) if len(readers) <= 1 << 16 else parts, kind="stable")
+        sorted_parts = parts[order]
+        bounds = numpy.flatnonzero(sorted_parts[1:] != sorted_parts[:-1]) + 1
+        touched = [int(part) for part in sorted_parts[numpy.concatenate(([0], bounds))]] if len(hashed) else []
+        proving = {readers[part].shard: readers[part] for part in touched}
+        for reader in proving.values():
+            reader.prove_identity("before")
+        views = {part: readers[part].mapped_rows() for part in touched}
+        payload = bytearray(len(hashed) * row_bytes)
+        out = numpy.frombuffer(payload, dtype=numpy.uint8).reshape(len(hashed), row_bytes)
+
+        def gather(segment: numpy.ndarray) -> None:
+            out[segment] = views[int(parts[segment[0]])][rows[segment]]
+
+        segments = numpy.split(order, bounds)
+        pool = self._gather_pool()
+        if pool is None or len(segments) == 1:
+            for segment in segments:
+                gather(segment)
+        else:
+            for future in [pool.submit(gather, segment) for segment in segments]:
+                future.result()
+        del out
+        for reader in proving.values():
+            reader.prove_identity("after")
+        return payload
 
     def _read_rows(self, hashed: Sequence[int]) -> bytearray:
         """The rows ``hashed`` in request order as one contiguous BF16 payload.
@@ -850,6 +1044,10 @@ class Qwen38ResidentPLELookup:
         """:meth:`lookup_token` over a token stream in one read: the contexts chained as the steps chain them
         (``contexts[c]`` after c tokens), every row in one ``_read_rows`` batch; same bytes as the per-token calls."""
 
+        if len(tokens) * len(self.head_vocab_sizes) >= MAPPED_MIN_ROWS:
+            self._validate_stream(tokens, context)
+            hashed_ids, contexts = self.hashed_ids(tokens, context)
+            return self._read_rows_mapped(hashed_ids), contexts
         for value in (*tokens, *(() if context is None else context)):
             if isinstance(value, bool) or type(value) is not int or not 0 <= value < self.vocab_size:
                 raise ValueError(f"PLE tokens must be exact integers in [0,{self.vocab_size}), got {value!r}")
@@ -933,6 +1131,10 @@ class Qwen38ResidentPLELookup:
         return self._read_rows(ids), tuple(next_contexts)
 
     def close(self) -> None:
+        with self._pool_lock:
+            if self._pool is not None:
+                self._pool.shutdown(wait=True)
+                self._pool = None
         for reader in self.readers:
             reader.close()
 
@@ -1284,8 +1486,41 @@ class Qwen38TTNNPLE:
         if len(tokens) == 0:
             raise ValueError("PLE rows need at least one token")
         payload, contexts = self.resident_lookup.lookup_tokens([int(token) for token in tokens], context)
-        host = torch.frombuffer(bytearray(payload), dtype=torch.bfloat16).reshape(1, 1, len(tokens), EMBEDDING_WIDTH)
+        # the payload is this call's own fresh bytearray: viewed, not copied (the tensor keeps it alive)
+        payload = payload if type(payload) is bytearray else bytearray(payload)
+        host = torch.frombuffer(payload, dtype=torch.bfloat16).reshape(1, 1, len(tokens), EMBEDDING_WIDTH)
         return host, contexts
+
+    def host_rows_streams(
+        self, streams: Sequence[tuple[Sequence[int], int]], context: tuple[int, int] | None
+    ) -> Qwen38PLEPendingRows:
+        """:meth:`host_rows` of several consecutive streams ``(tokens, committed)`` (the streamed prefill's passes):
+        hashed and validated now (the contexts, as chained per-pass ``host_rows`` calls give them), the table rows
+        read in one batch on a background thread (W39: it overlaps the first layer's enqueue). The rows are the
+        per-pass calls' bytes; :meth:`Qwen38PLEPendingRows.rows` waits for them."""
+
+        lookup = self.resident_lookup
+        streams = [([int(token) for token in tokens], int(committed)) for tokens, committed in streams]
+        contexts, starts = [], []
+        for tokens, committed in streams:  # validated and chained now: the contexts only (no hashing)
+            lookup._validate_stream(tokens, context)
+            if not 0 < committed <= len(tokens):
+                raise ValueError(f"a stream commits 1..{len(tokens)} of its tokens, got {committed!r}")
+            starts.append(context)
+            contexts.append(lookup.stream_contexts(tokens, context))
+            context = contexts[-1][committed]
+        counts = tuple(len(tokens) for tokens, _ in streams)
+
+        def read() -> bytearray:
+            hashed = [lookup.hashed_ids(tokens, start)[0] for (tokens, _), start in zip(streams, starts)]
+            return lookup.read_hashed(numpy.concatenate(hashed) if hashed else numpy.empty(0, dtype=numpy.int64))
+
+        if sum(counts) * len(lookup.head_vocab_sizes) >= MAPPED_MIN_ROWS:
+            future = _background_reads().submit(read)
+        else:
+            future = Future()
+            future.set_result(read())
+        return Qwen38PLEPendingRows(tuple(contexts), counts, future)
 
     def host_rows_lanes(
         self, tokens_by_lane: Sequence[Sequence[int]], contexts: Sequence[tuple[int, int] | None]

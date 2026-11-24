@@ -145,6 +145,7 @@ class Qwen38StreamedPrefillStats:
     profile: bool = False
     traced_bodies: int = 0  # (layer, pass) bodies replayed from the slab traces (W25)
     eager_slab_bodies: int = 0  # (layer, slab pass) bodies run eagerly (QSA layers, padded passes, untraced forms)
+    ple_wait_ms: float = 0.0  # host time the layer-1 PLE copies waited for the background n-gram table read (W39)
 
     def summary(self) -> dict:
         upload_s = self.upload_host_ms / 1e3
@@ -166,7 +167,16 @@ class Qwen38StreamedPrefillStats:
             "profile": self.profile,
             "traced_bodies": self.traced_bodies,
             "eager_slab_bodies": self.eager_slab_bodies,
+            "ple_wait_ms": round(self.ple_wait_ms, 1),
         }
+
+
+@dataclass(frozen=True)
+class _PendingPLERows:
+    """A pass's n-gram rows still being read (``ple.Qwen38PLEPendingRows``, stream ``index``)."""
+
+    pending: Any
+    index: int
 
 
 def _slab_forms(slab_state) -> tuple[Any, ...]:
@@ -763,22 +773,48 @@ class Qwen38StreamedPrefill:
 
     def _prepare(self, passes, ple_context, positions):
         """The host half of every pass (n-gram lookups and row packing), in plan order; returns the prepared inputs and
-        the context after the prompt's real rows."""
+        the context after the prompt's real rows.
 
+        W39: with a model that offers ``prepare_ple_rows`` the n-gram rows of every pass are hashed here (their
+        contexts) and read from the table in one batch on a background thread (``self._pending_ple``); the passes'
+        ``embedding_rows`` are ``(pending, pass index)`` handles until the layer-1 copies convert them
+        (:meth:`_ple_embedding_rows`), so the read overlaps the token / RoPE rows here and the first layer's enqueue.
+        Same rows as the per-pass lookups."""
+
+        prepare_rows = getattr(self.model, "prepare_ple_rows", None)
+        pending = None
+        if prepare_rows is not None and passes:
+            pending = prepare_rows([(list(item.tokens), item.real_rows) for item in passes], ple_context)
+        self._pending_ple = pending
         prepared = []
-        for item in passes:
+        for index, item in enumerate(passes):
             chunk_positions = Qwen38ChunkPrefill._chunk_positions(positions, item.position, item.tokens)
+            extra = {} if pending is None else {"ple_contexts": pending.contexts[index]}
             inputs = self.model.prepare_chunk_inputs(
-                item.chunk_state, list(item.tokens), ple_context=ple_context, positions=chunk_positions
+                item.chunk_state, list(item.tokens), ple_context=ple_context, positions=chunk_positions, **extra
             )
             ple_context = inputs.contexts[item.real_rows]
+            if pending is not None:
+                inputs = replace(inputs, embedding_rows=_PendingPLERows(pending, index))
             prepared.append(inputs)
         return prepared, ple_context
+
+    def _ple_embedding_rows(self, inputs):
+        """A pass's host PLE rows: prepared with its inputs, or (W39) converted from the background read."""
+
+        rows = inputs.embedding_rows
+        if isinstance(rows, _PendingPLERows):
+            rows = self.model.host_ple_embedding_rows(rows.pending.rows(rows.index))
+        return rows
 
     def _prefill(self, passes, ple_context, positions):
         model, mesh, state, streamer = self.model, self.mesh, self.state, self.streamer
         prepare_started = time.perf_counter_ns()
-        prepared, ple_context = self._prepare(passes, ple_context, positions)
+        try:
+            prepared, ple_context = self._prepare(passes, ple_context, positions)
+        except BaseException:
+            self._finish_pending_ple()
+            raise
         prepare_ms = (time.perf_counter_ns() - prepare_started) / 1e6
 
         ttnn.synchronize_device(mesh)
@@ -823,6 +859,7 @@ class Qwen38StreamedPrefill:
         finally:
             for layer, original in zip(layers, originals):
                 layer.expert_streamer = original
+            ple_wait_ms = self._finish_pending_ple()
 
         drain_started = time.perf_counter_ns()
         ttnn.synchronize_device(mesh)
@@ -853,8 +890,18 @@ class Qwen38StreamedPrefill:
             profile=self.profile,
             traced_bodies=self._body_counts[0],
             eager_slab_bodies=self._body_counts[1],
+            ple_wait_ms=ple_wait_ms,
         )
         return ple_context, handoff_ms
+
+    def _finish_pending_ple(self) -> float:
+        """Drop the background PLE read of this prefill (waiting for it, never raising); its wait time."""
+
+        pending, self._pending_ple = getattr(self, "_pending_ple", None), None
+        if pending is None:
+            return 0.0
+        pending.wait()
+        return pending.wait_ms
 
     def _group_inputs(self, group, prepared):
         """A group's per-pass device inputs: the embedded residual rows, the RoPE rows, the position scalar and the
@@ -935,7 +982,9 @@ class Qwen38StreamedPrefill:
                     form = item.chunk_state
                     ple_rows = None
                     if layer_index == PLE_LAYER:
-                        ttnn.copy_host_to_device_tensor(prepared[index].embedding_rows, form.ple_rows.embedding_rows)
+                        ttnn.copy_host_to_device_tensor(
+                            self._ple_embedding_rows(prepared[index]), form.ple_rows.embedding_rows
+                        )
                         ple_rows = form.ple_rows
                     body = None if traces is None else traces.body(layer_index, item)
                     if body is not None and body.slot_set is not None:

@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import mmap
 import os
 import stat
 import struct
@@ -421,6 +422,8 @@ class Qwen38CheckpointRowReader:
                 os.close(descriptor)
             raise
         self._descriptor: int | None = descriptor
+        self._mapping: mmap.mmap | None = None
+        self._mapped_rows = None
 
     def _open_descriptor(self) -> int:
         if self._descriptor is None:
@@ -482,6 +485,28 @@ class Qwen38CheckpointRowReader:
                 payloads[row_index] = payload
         return [payloads[row_index] for row_index in row_indices]
 
+    def mapped_rows(self):
+        """The tensor's rows as a read-only numpy ``uint8 [rows, row_bytes]`` view of a private mapping of the admitted
+        descriptor (opened on first use, kept until :meth:`close`; ``MADV_RANDOM``: no readahead around a row).
+
+        The batched readers gather from it (the same bytes the ``pread`` forms return); like the ``_proven`` forms,
+        a caller proves the file's identity around each batch (the mapping is of the admitted inode)."""
+
+        if self._mapped_rows is None:
+            import numpy
+
+            descriptor = self._open_descriptor()
+            start = self._tensor_base - self._tensor_base % mmap.ALLOCATIONGRANULARITY
+            skip = self._tensor_base - start
+            mapping = mmap.mmap(descriptor, skip + self.rows * self.row_bytes, prot=mmap.PROT_READ, offset=start)
+            if hasattr(mapping, "madvise") and hasattr(mmap, "MADV_RANDOM"):
+                mapping.madvise(mmap.MADV_RANDOM)
+            self._mapping = mapping
+            self._mapped_rows = numpy.frombuffer(
+                mapping, dtype=numpy.uint8, count=self.rows * self.row_bytes, offset=skip
+            ).reshape(self.rows, self.row_bytes)
+        return self._mapped_rows
+
     def read(self, indices: torch.Tensor) -> torch.Tensor:
         """Same result as ``Qwen38Checkpoint.tensor_rows`` for this tensor."""
 
@@ -497,6 +522,13 @@ class Qwen38CheckpointRowReader:
         return torch.frombuffer(payload, dtype=torch.bfloat16).reshape(*indices.shape, *self.row_shape)
 
     def close(self) -> None:
+        if self._mapping is not None:
+            self._mapped_rows = None
+            try:
+                self._mapping.close()
+            except BufferError:  # a gathered view still exports it: the mapping goes with its last view
+                pass
+            self._mapping = None
         if self._descriptor is not None:
             os.close(self._descriptor)
             self._descriptor = None

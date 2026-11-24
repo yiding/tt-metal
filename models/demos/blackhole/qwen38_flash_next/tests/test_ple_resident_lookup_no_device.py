@@ -605,3 +605,112 @@ def test_row_reader_proven_forms_are_the_checked_forms_without_the_fstat(expect_
         reader.read_rows_proven([0])
     with expect_error(RuntimeError, match="closed"):
         reader.prove_identity("before")
+
+
+# --------------------------------------------------------------------------- W39: the prompt-sized mapped gather
+
+
+def _per_token(resident, tokens, context):
+    payloads, contexts = [], [context]
+    for token in tokens:
+        payload, context = resident.lookup_token(token, context)
+        payloads.append(bytes(payload))
+        contexts.append(context)
+    return b"".join(payloads), tuple(contexts)
+
+
+@pytest.mark.parametrize("threads", ("1", "3", None))
+@pytest.mark.parametrize("parts_per_file", (1, 2))
+def test_mapped_stream_lookup_is_the_per_token_lookup_bitwise(expect_error, tmp_path, monkeypatch, threads, parts_per_file):
+    """A stream of ``MAPPED_MIN_ROWS`` hashed rows or more (numpy hash, gathers from the parts' mappings on the pool)
+    returns the per-token steps' bytes and contexts, from every start context, EOS-heavy streams included; one
+    ``fstat`` per touched file before and after, no ``pread``; a drifted file is refused before any gather."""
+
+    from models.demos.blackhole.qwen38_flash_next.ttnn import ple as ple_module
+
+    if threads is None:
+        monkeypatch.delenv(ple_module.READ_THREADS_ENV, raising=False)
+    else:
+        monkeypatch.setenv(ple_module.READ_THREADS_ENV, threads)
+    checkpoint = _synthetic_checkpoint(tmp_path, parts_per_file=parts_per_file)
+    host = _synthetic_host_embedding(checkpoint)
+    resident = Qwen38ResidentPLELookup(host)
+    generator = torch.Generator().manual_seed(39)
+    stream = torch.randint(0, 1000, (700,), generator=generator)
+    stream[::11] = EOS
+    stream[1::13] = EOS
+    stream[200:205] = EOS
+    stream = stream.tolist()
+    assert len(stream) * 16 >= ple_module.MAPPED_MIN_ROWS
+    for start_context in (None, (EOS, EOS), (5, EOS), (EOS, 9), (11, 12)):
+        expected, expected_contexts = _per_token(resident, stream, start_context)
+        log = _SyscallLog(monkeypatch)
+        payload, contexts = resident.lookup_tokens(stream, start_context)
+        assert type(payload) is bytearray and bytes(payload) == expected
+        assert contexts == expected_contexts
+        assert all(type(value) is int for context in contexts[1:] for value in context)
+        hashed = resident.hash_streams([(stream, len(stream))], start_context)[0]
+        files = {resident.readers[int(index) // ROWS_PER_PART].shard for index in hashed}
+        assert log.count("pread") == 0 and log.count("fstat") == 2 * len(files), log.calls
+        monkeypatch.undo()
+        if threads is not None:
+            monkeypatch.setenv(ple_module.READ_THREADS_ENV, threads)
+    with expect_error(ValueError, match="exact integers"):
+        resident.lookup_tokens(stream[:-1] + [1000], None)
+    with expect_error(ValueError, match="exact integers"):
+        resident.lookup_tokens(stream[:-1] + [True], None)
+    time.sleep(0.05)
+    with open(tmp_path / "part-0.safetensors", "r+b") as handle:
+        handle.seek(8)
+        handle.write(b"!")
+    with expect_error(RuntimeError, match="identity drifted before"):
+        resident.lookup_tokens(stream, None)
+    resident.close()
+
+
+def test_hash_streams_chain_on_the_committed_rows_and_read_the_per_pass_bytes(expect_error, tmp_path) -> None:
+    """The streamed prefill's passes in one call: stream i starts from the context after stream i - 1's committed
+    rows (a padded pass's pad rows hash but do not commit); the one batch read (both sides of ``MAPPED_MIN_ROWS``)
+    is the chained per-pass ``lookup_tokens`` payloads back to back."""
+
+    from models.demos.blackhole.qwen38_flash_next.ttnn import ple as ple_module
+
+    checkpoint = _synthetic_checkpoint(tmp_path)
+    host = _synthetic_host_embedding(checkpoint)
+    resident = Qwen38ResidentPLELookup(host)
+    generator = torch.Generator().manual_seed(40)
+    for lengths in (((300, 300), (128, 100), (32, 7)), ((5, 5), (3, 1))):
+        streams = [(torch.randint(0, 1000, (rows,), generator=generator).tolist(), real) for rows, real in lengths]
+        streams[0][0][3] = EOS
+        for start_context in (None, (7, EOS)):
+            hashed, contexts = resident.hash_streams(streams, start_context)
+            payload = resident.read_hashed(hashed)
+            assert (len(hashed) >= ple_module.MAPPED_MIN_ROWS) == (lengths[0][0] == 300)
+            expected = b""
+            context = start_context
+            for (tokens, real), stream_contexts in zip(streams, contexts):
+                part, chained = resident.lookup_tokens(tokens, context)
+                expected += bytes(part)
+                assert stream_contexts == chained
+                context = chained[real]
+            assert bytes(payload) == expected
+    with expect_error(ValueError, match="commits"):
+        resident.hash_streams([([1, 2, 3], 0)], None)
+    with expect_error(ValueError, match="exact integers"):
+        resident.hash_streams([([1, 2, 3], 3), ([1000], 1)], None)
+    resident.close()
+
+
+def test_mapped_stream_lookup_matches_the_real_checkpoint_per_token_rows(embedding) -> None:
+    """The real table (128 parts in 33 files): a 300-token stream's mapped rows are the per-token pread rows."""
+
+    resident = Qwen38ResidentPLELookup(embedding)
+    generator = torch.Generator().manual_seed(41)
+    stream = torch.randint(0, REAL_VOCAB_SIZE, (300,), generator=generator)
+    stream[::17] = REAL_EOS
+    stream = stream.tolist()
+    for context in (None, (17, REAL_EOS), (15, 16)):
+        expected, expected_contexts = _per_token(resident, stream, context)
+        payload, contexts = resident.lookup_tokens(stream, context)
+        assert bytes(payload) == expected and contexts == expected_contexts
+    resident.close()

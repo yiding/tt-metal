@@ -951,3 +951,87 @@ def test_traced_slab_bodies_replay_the_full_slab_passes_of_the_traced_layers(
     assert [entry[1] for entry in uploads] == offloaded * len(first_sets)
     # with the first set pinned the k-th offloaded layer of every group lands in set k % 2 (the bodies' binding)
     assert [entry[2] for entry in uploads] == [f"w01-set{rank % 2}" for rank in range(len(offloaded))] * len(first_sets)
+
+
+class PendingPLEModel(FakeModel):
+    """A model with ``prepare_ple_rows`` (W39): the passes' n-gram contexts now, their rows from a pending read
+    that the layer-1 copies take (``host_ple_embedding_rows``)."""
+
+    def prepare_ple_rows(self, streams, ple_context):
+        world = self.world
+        contexts = []
+        for tokens, committed in streams:
+            chain = [ple_context]
+            for token in tokens:
+                chain.append((chain[-1][1] if chain[-1] else 2, token))
+            contexts.append(tuple(chain))
+            ple_context = chain[committed]
+
+        class Pending:
+            waited = 0
+
+            def rows(self, index):
+                world.calls.append(("ple-rows", index))
+                return tuple(streams[index][0])
+
+            def wait(self):
+                Pending.waited += 1
+
+            wait_ms = 1.5
+
+        self.pending = Pending()
+        self.pending.contexts = tuple(contexts)
+        return self.pending
+
+    def prepare_chunk_inputs(self, chunk_state, tokens, *, ple_context, positions=None, ple_contexts=None):
+        assert ple_contexts is not None and ple_contexts[0] == ple_context and len(ple_contexts) == len(tokens) + 1
+        inputs = super().prepare_chunk_inputs(chunk_state, tokens, ple_context=ple_context, positions=positions)
+        assert inputs.contexts == ple_contexts
+        from models.demos.blackhole.qwen38_flash_next.ttnn.model import Qwen38TTNNChunkHostInputs
+
+        return Qwen38TTNNChunkHostInputs(
+            inputs.token_rows, None, inputs.contexts, inputs.rope_rows
+        )
+
+    def host_ple_embedding_rows(self, rows):
+        return ("ple", rows)
+
+
+@pytest.mark.parametrize("costs", (None, FAKE_COSTS))
+@pytest.mark.parametrize("count,group_rows", ((1000, None), (1000, 300), (95, None)))
+def test_pending_ple_rows_are_copied_at_layer_one_after_layer_zero(monkeypatch, setup, count, group_rows, costs) -> None:
+    """W39: with the model's background PLE read the passes, contexts and layer-1 copies are the per-pass lookups'
+    (same final context, same rows in pass order), the rows are first taken after layer 0's passes were enqueued,
+    and the read is waited for once at the end."""
+
+    fake, world, _model = setup
+    model = PendingPLEModel(world)
+    streamer, _ = make_streamer(monkeypatch, fake, tuple(range(0, LAYERS, 3)))
+    short, long, slab = chunk_states()
+    tokens = list(range(1000, 1000 + count))
+    passes = streamed_module.plan_passes(
+        tokens, 0, chunk_state=short, long_chunk_state=long, slab_state=slab, pass_costs=costs,
+        context_end=model.allocated_context,
+    )
+    reference_world = World(fake)
+    reference = FakeModel(reference_world)
+    expected_context = None
+    for item in passes:
+        expected_context = reference.prepare_chunk_inputs(
+            item.chunk_state, list(item.tokens), ple_context=expected_context
+        ).contexts[item.real_rows]
+    prefill = streamed_module.Qwen38StreamedPrefill(
+        model, "mesh", SimpleNamespace(layers=[None] * LAYERS), short, streamer=streamer,
+        forced_step=lambda token, context: context, long_chunk_state=long, slab_state=slab, group_rows=group_rows,
+        pass_costs=costs,
+    )
+    result = prefill.run(tokens, start_position=0, ple_context=None)
+    assert result.position == count and result.ple_context == expected_context
+    ple_copies = [entry[1][1] for entry in fake.log if entry[0] == "copy" and entry[1][0] == "ple"]
+    assert ple_copies == [item.tokens for item in passes]
+    first_rows = world.calls.index(("ple-rows", 0))
+    first_layer_one = next(index for index, call in enumerate(world.calls) if call[0] == "moe" and call[1] == 1)
+    layer_zero = [index for index, call in enumerate(world.calls[:first_layer_one]) if call[0] == "moe" and call[1] == 0]
+    assert layer_zero and max(layer_zero) < first_rows < first_layer_one  # the first group's layer 0, then the rows
+    assert model.pending.waited == 1 and result.streamed.ple_wait_ms == 1.5
+    assert prefill._pending_ple is None

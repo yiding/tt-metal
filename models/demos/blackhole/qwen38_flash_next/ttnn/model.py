@@ -2686,12 +2686,17 @@ class Qwen38TTNNTextModel:
         positions: torch.Tensor | None = None,
         features: torch.Tensor | None = None,
         start_position: int | None = None,
+        ple_contexts: tuple[tuple[int, int] | None, ...] | None = None,
     ) -> Qwen38TTNNChunkHostInputs:
         """The host half of one chunk's input write (no device call), as host tensors shaped for the chunk state.
 
         The token-rows image (zero sentinel at image pads), the n-gram rows looked up from ``ple_context``, the RoPE
         rows of ``positions`` (int64 ``[3, rows]``; None: plain text positions from ``start_position`` or the device
         ``P``) and the feature rows of the chunk's image pads (``features`` in pad order).
+
+        ``ple_contexts`` (W39, the streamed prefill): the chunk's contexts from :meth:`prepare_ple_rows`, whose
+        pending rows the caller converts (:meth:`host_ple_embedding_rows`) when it needs them: no lookup here and
+        ``embedding_rows`` None.
         """
 
         self._validate_chunk_state(chunk_state)
@@ -2711,13 +2716,13 @@ class Qwen38TTNNTextModel:
             layout=ttnn.TILE_LAYOUT,
             mesh_mapper=replicate_tensor_2d_mesh_mapper(self.mesh_device),
         )
-        rows, contexts = ple.host_rows(token_ids, ple_context)
-        embedding_rows = ttnn.from_torch(
-            rows.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.ROW_MAJOR_LAYOUT,
-            mesh_mapper=ttnn.ShardTensor2dMesh(self.mesh_device, mesh_shape=MESH_SHAPE, dims=(None, 3)),
-        )
+        if ple_contexts is None:
+            rows, contexts = ple.host_rows(token_ids, ple_context)
+            embedding_rows = self.host_ple_embedding_rows(rows)
+        else:
+            if len(ple_contexts) != chunk_state.rows + 1 or ple_contexts[0] != ple_context:
+                raise ValueError("the prepared PLE contexts are not this chunk's")
+            contexts, embedding_rows = tuple(ple_contexts), None
         if positions is None:
             if start_position is None:
                 if chunk_state.position is None:
@@ -2730,6 +2735,27 @@ class Qwen38TTNNTextModel:
         rope_rows = self.chunk_rope_host_rows(chunk_state, positions)
         feature_rows = None if feature_image is None else self.host_chunk_feature_rows(feature_image)
         return Qwen38TTNNChunkHostInputs(token_rows, embedding_rows, contexts, rope_rows, feature_rows, len(lanes))
+
+    def host_ple_embedding_rows(self, rows: torch.Tensor):
+        """The host tensor of a chunk's n-gram rows (``[1,1,rows,2560]`` BF16) for its PLE rows input: ROW_MAJOR,
+        hidden-sharded."""
+
+        return ttnn.from_torch(
+            rows.contiguous(),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            mesh_mapper=ttnn.ShardTensor2dMesh(self.mesh_device, mesh_shape=MESH_SHAPE, dims=(None, 3)),
+        )
+
+    def prepare_ple_rows(self, streams, ple_context):
+        """The n-gram rows of consecutive chunks ``(token ids, committed rows)`` (the streamed prefill's passes):
+        ``ple.Qwen38PLEPendingRows`` (contexts now, the rows read on a background thread); the same rows and
+        contexts as per-chunk :meth:`prepare_chunk_inputs` calls chained on their committed rows."""
+
+        ple = self.layers[PLE_CHECKPOINT_LAYER].ple
+        if ple is None:
+            raise RuntimeError("checkpoint layer 1 PLE owner is unavailable")
+        return ple.host_rows_streams(streams, ple_context)
 
     def upload_chunk_inputs(
         self, chunk_state: Qwen38TTNNTextModelChunkState, prepared: Qwen38TTNNChunkHostInputs

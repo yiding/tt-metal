@@ -69,6 +69,16 @@ value in the environment wins.
 | 2 x 262k serve | 24 | 35 GiB (+ 32 GiB with the host-swap connector) |
 | TP1 (any build) | ~37 at 32k | 68 GiB (every layer) |
 
+### The streamed prefill's host work
+
+Before the first layer the host prepares every pass: token rows, RoPE rows and the PLE n-gram rows (16 table rows
+of 320 B per token from the checkpoint's 102 GB n-gram table, mostly not in the page cache). The table rows of the
+whole prompt are hashed in numpy and gathered in one batch from memory mappings of the table files on a background
+thread, which fans out over a thread pool (`QWEN38_PLE_READ_THREADS`, default 64: parallel page-ins for cold rows),
+while the main thread prepares the other inputs and enqueues layer 0; layer 1 takes the rows. Batches below 4096
+table rows (decode steps, MTP passes, short chunks) keep one `posix_fadvise(WILLNEED)` and one `pread` per distinct
+row. Both forms return the same bytes.
+
 ### Choosing the streamed cutoff for a host
 
 The default 1024 was measured on the reference host (TP2, pipeline on, TTFT in seconds, chunk driver vs streamed:

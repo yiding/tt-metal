@@ -204,9 +204,13 @@ class DeviceProfileCollector:
         self.active = False
         self.dirty = False
         self.seen: set[tuple] = set()
+        # per_step (W31, --read-at-step): read only before a trace's segment 0 is enqueued (once per decode step), so
+        # a read window is one whole step as it really ran (host-routed cuts, dispatch gaps) instead of one segment
+        self.per_step = False
+        self.pending = False
 
     def set_phase(self, phase: str) -> None:
-        if self.dirty:
+        if self.dirty or self.pending:
             self.flush("phase-change")
         self.phase = phase
 
@@ -215,6 +219,7 @@ class DeviceProfileCollector:
             return
         started = time.perf_counter_ns()
         self.dirty = False
+        self.pending = False
         self.synchronize(self.mesh)
         self.read_profiler(self.mesh)
         self.reads += 1
@@ -276,6 +281,14 @@ class DeviceProfileCollector:
             return original_run(trace, start, **kwargs)
 
         def enqueue(trace_id):
+            if collector.per_step:
+                label, segment = collector.trace_labels.get(int(trace_id), ("?", None))
+                if segment == 0 and (collector.dirty or collector.pending):
+                    collector.flush("step")
+                original_enqueue(trace_id)
+                collector.pending = collector.active
+                collector.last_id = None
+                return
             if collector.dirty:
                 collector.flush("eager-before-replay")  # eager programs before the segment: their own window
             original_enqueue(trace_id)
@@ -563,6 +576,7 @@ def run_device(args: argparse.Namespace) -> None:
                 phase_timer.wrap(owner, attribute, label)
         if profiled:
             collector = DeviceProfileCollector(mesh, out, args.read_every)
+            collector.per_step = args.read_at_step
             collector.hook_replayer(replayer)
             recorder.on_top_level = collector.eager_hook
             ttnn.synchronize_device(mesh)
@@ -1240,6 +1254,11 @@ def main(argv: list[str] | None = None) -> int:
     device.add_argument("--profile", action="store_true", help="device profiler run (see the module docstring)")
     device.add_argument("--profile-steps", type=int, default=8, help="decode tokens of a profiled run")
     device.add_argument("--read-every", type=int, default=2500, help="eager device operations between profiler reads")
+    device.add_argument(
+        "--read-at-step", action="store_true",
+        help="profiled decode: read the profiler once per step (before each trace's first segment), not per segment, "
+        "so the read windows show the step's real device idle (cuts, dispatch)",
+    )
     analyze_parser = sub.add_parser("analyze")
     analyze_parser.add_argument("--dir", required=True)
     analyze_parser.add_argument("--top", type=int, default=30)

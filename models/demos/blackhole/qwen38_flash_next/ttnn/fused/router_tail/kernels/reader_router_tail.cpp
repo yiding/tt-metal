@@ -29,8 +29,12 @@ void kernel_main() {
     constexpr uint32_t cb_sum_scaler = get_named_compile_time_arg_val("cb_sum_scaler");
     constexpr uint32_t cb_norm_scaler = get_named_compile_time_arg_val("cb_norm_scaler");
     constexpr uint32_t cb_index = get_named_compile_time_arg_val("cb_index");
+    constexpr uint32_t cb_in_half = get_named_compile_time_arg_val("cb_in_half");
+    constexpr uint32_t cb_probs = get_named_compile_time_arg_val("cb_probs");
+    constexpr uint32_t cb_probs_ready = get_named_compile_time_arg_val("cb_probs_ready");
+    constexpr uint32_t cb_vals_t = get_named_compile_time_arg_val("cb_vals_t");
     constexpr uint32_t cb_vals = get_named_compile_time_arg_val("cb_vals");
-    constexpr uint32_t cb_vals_ready = get_named_compile_time_arg_val("cb_vals_ready");
+    constexpr uint32_t cb_pad_div = get_named_compile_time_arg_val("cb_pad_div");
     constexpr uint32_t cb_sums = get_named_compile_time_arg_val("cb_sums");
     constexpr uint32_t cb_sums_ready = get_named_compile_time_arg_val("cb_sums_ready");
     constexpr uint32_t Wt = get_named_compile_time_arg_val("Wt");
@@ -48,13 +52,13 @@ void kernel_main() {
     DataflowBuffer index(cb_index);
 
     {
+        // the first half of the logits tiles on this NoC; the writer reads the second half into the same pages on the
+        // other NoC and signals cb_in_half
         const uint32_t tile_bytes = in0.get_entry_size();
         in0.reserve_back(Wt);
-        for (uint32_t w = 0; w < Wt; ++w) {
+        for (uint32_t w = 0; w < Wt / 2; ++w) {
             noc.async_read(logits, in0, tile_bytes, {.page_id = tile_row * Wt + w}, {.offset_bytes = w * tile_bytes});
         }
-        noc.async_read_barrier();
-        in0.push_back(Wt);
 
         // softmax reader: MAX and SUM scalers (1.0 in row 0 of every face); reduce reader: the SUM scaler 1.0
         dataflow_kernel_lib::calculate_and_prepare_reduce_scaler<
@@ -68,6 +72,14 @@ void kernel_main() {
         dataflow_kernel_lib::
             prepare_reduce_scaler<cb_norm_scaler, ckernel::PoolType::SUM, ckernel::ReduceDim::REDUCE_ROW>(1.0f);
 
+        noc.async_read_barrier();
+        {
+            DataflowBuffer in_half(cb_in_half);
+            in_half.wait_front(1);
+            in_half.pop_front(1);
+        }
+        in0.push_back(Wt);
+
         index.reserve_back(Wt);
         for (uint32_t w = 0; w < Wt; ++w) {
             noc.async_read(index_template, index, tile_bytes, {.page_id = w}, {.offset_bytes = w * tile_bytes});
@@ -76,29 +88,84 @@ void kernel_main() {
         index.push_back(Wt);
     }
 
-    // fill_implicit_tile_padding(scores, 0) in place: columns >= top_k, and rows >= rows_in_tile or not produced by
-    // this core; the compute kernel pops the tile after its sum
-    {
-        DataflowBuffer vals(cb_vals);
-        DataflowBuffer vals_ready(cb_vals_ready);
-        vals.wait_front(1);
-        {
-            const CoreLocalMem<volatile uint32_t> tile(vals.get_read_ptr());
-            for (uint32_t i = 0; i < 256; ++i) {
-                tile[256 + i] = 0u;  // face 1: rows 0..15, columns 16..31
-                tile[768 + i] = 0u;  // face 3: rows 16..31, columns 16..31
-            }
-            for (uint32_t row = 0; row < 32; ++row) {
-                const uint32_t face = (row >> 4) * 2;
-                const uint32_t base = face * 256 + (row & 15) * 16;
-                const uint32_t first_zero = (row < rows_in_tile && ((token_mask >> row) & 1u)) ? top_k : 0u;
-                for (uint32_t col = first_zero; col < 16; ++col) {
-                    tile[base + col] = 0u;
+    // The live token rows of a tile, in the order of token_mask's bits (at most 32).
+    uint32_t live[32];
+    uint32_t live_count = 0;
+    for (uint32_t row = 0; row < rows_in_tile; ++row) {
+        if ((token_mask >> row) & 1u) {
+            live[live_count++] = row;
+        }
+    }
+    // Element (r, c) of a 32 x 32 tile in its four 16 x 16 faces.
+    auto at = [](uint32_t r, uint32_t c) -> uint32_t {
+        return ((r >> 4) * 2 + (c >> 4)) * 256 + (r & 15) * 16 + (c & 15);
+    };
+
+    DataflowBuffer pad_div(cb_pad_div);
+    pad_div.reserve_back(1);  // this core produces the division's tile; until then its page is the transpose scratch
+    if (live_count == 1) {
+        // topk.cpp's transpose of each probabilities tile, for the live token row only, in place: row t of tile w
+        // becomes column t (32-bit moves, the bits the 32-bit DST transpose lands). The other columns are tokens
+        // this core never writes; the sort's columns are independent. The compute pops cb_probs after its last load.
+        // With more live tokens the scalar moves outlast the sort, and the compute transposes (compute_router_tail).
+        DataflowBuffer probs(cb_probs);
+        DataflowBuffer probs_ready(cb_probs_ready);
+        const uint32_t tile_bytes = probs.get_entry_size();
+        const uint32_t base =
+            probs.get_read_ptr();  // this core never pops cb_probs: page w is at base + w * tile_bytes
+        uint32_t* const scratch = reinterpret_cast<uint32_t*>(pad_div.get_write_ptr());
+        for (uint32_t w = 0; w < Wt; ++w) {
+            probs.wait_front(w + 1);
+            asm volatile("" ::: "memory");  // the tile's words are read after the wait
+            uint32_t* const tile = reinterpret_cast<uint32_t*>(base + w * tile_bytes);
+            for (uint32_t i = 0; i < live_count; ++i) {
+                const uint32_t* row = tile + at(live[i], 0);  // columns 0..15 (face 0 / 2); 16..31 at + 256
+                uint32_t* const out = scratch + i * 32;
+                for (uint32_t e = 0; e < 16; ++e) {
+                    out[e] = row[e];
+                    out[16 + e] = row[256 + e];
                 }
             }
+            for (uint32_t i = 0; i < live_count; ++i) {
+                const uint32_t t = live[i];
+                const uint32_t* const in = scratch + i * 32;
+                uint32_t* const column = tile + at(0, t);  // rows 0..15 (face 0 / 1); rows 16..31 at + 512
+                for (uint32_t e = 0; e < 16; ++e) {
+                    column[e * 16] = in[e];
+                    column[512 + e * 16] = in[16 + e];
+                }
+            }
+            asm volatile("" ::: "memory");  // the words land before the token
+            probs_ready.reserve_back(1);
+            probs_ready.push_back(1);
         }
-        vals_ready.reserve_back(1);
-        vals_ready.push_back(1);
+    }
+
+    // transpose_and_pack(result_prep_val -> output_val) and fill_implicit_tile_padding(scores, 0): the sorted [k,
+    // token] values tile as the [token, k] tile, for the rows this core writes only (the row sum and the division are
+    // row-local and the writer reads only these rows); cb_vals zero padded (the sum's input), cb_pad_div the division's
+    {
+        DataflowBuffer vals_t(cb_vals_t);
+        DataflowBuffer vals(cb_vals);
+        vals_t.wait_front(1);
+        vals.reserve_back(1);
+        const CoreLocalMem<volatile uint32_t> sorted(vals_t.get_read_ptr());
+        const CoreLocalMem<volatile uint32_t> sum_in(vals.get_write_ptr());
+        const CoreLocalMem<volatile uint32_t> div_in(pad_div.get_write_ptr());
+        for (uint32_t i = 0; i < live_count; ++i) {
+            const uint32_t t = live[i];
+            for (uint32_t k = 0; k < top_k; ++k) {
+                const uint32_t value = sorted[at(k, t)];
+                sum_in[at(t, k)] = value;
+                div_in[at(t, k)] = value;
+            }
+            for (uint32_t c = top_k; c < 32; ++c) {
+                sum_in[at(t, c)] = 0u;
+            }
+        }
+        vals.push_back(1);
+        pad_div.push_back(1);
+        vals_t.pop_front(1);
     }
 
     // binary_ng col-bcast reader, in place on the sums tile: columns 1..15 of faces 0 and 2 take column 0 (the
@@ -108,11 +175,15 @@ void kernel_main() {
         DataflowBuffer sums_ready(cb_sums_ready);
         sums.wait_front(1);
         {
+            // the rows this core writes, and the quotient columns the writer reads (1..top_k-1)
             const CoreLocalMem<volatile uint32_t> tile(sums.get_read_ptr());
-            for (uint32_t row = 0; row < 32; ++row) {
+            for (uint32_t row = 0; row < rows_in_tile; ++row) {
+                if (((token_mask >> row) & 1u) == 0) {
+                    continue;
+                }
                 const uint32_t base = (row >> 4) * 2 * 256 + (row & 15) * 16;
                 const uint32_t value = tile[base];
-                for (uint32_t col = 1; col < 16; ++col) {
+                for (uint32_t col = 1; col < top_k; ++col) {
                     tile[base + col] = value;
                 }
             }

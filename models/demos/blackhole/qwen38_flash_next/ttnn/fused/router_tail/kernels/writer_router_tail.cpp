@@ -22,7 +22,11 @@ void kernel_main() {
     const uint32_t rows_in_tile = get_arg_val<uint32_t>(3);
     const uint32_t token_mask =
         get_arg_val<uint32_t>(4);  // bit r: this core writes row r (all ones: one core per tile)
+    const uint32_t logits_addr = get_arg_val<uint32_t>(5);
 
+    constexpr uint32_t cb_in0 = get_named_compile_time_arg_val("cb_in0");
+    constexpr uint32_t cb_in_half = get_named_compile_time_arg_val("cb_in_half");
+    constexpr uint32_t Wt = get_named_compile_time_arg_val("Wt");
     constexpr uint32_t cb_idx_t = get_named_compile_time_arg_val("cb_idx_t");
     constexpr uint32_t cb_scores = get_named_compile_time_arg_val("cb_scores");
     constexpr uint32_t cb_stage = get_named_compile_time_arg_val("cb_stage");
@@ -34,10 +38,27 @@ void kernel_main() {
     constexpr auto indices_args = TensorAccessorArgs<
         scores_args.next_compile_time_args_offset(),
         scores_args.next_common_runtime_args_offset()>();
+    constexpr auto logits_args = TensorAccessorArgs<
+        indices_args.next_compile_time_args_offset(),
+        indices_args.next_common_runtime_args_offset()>();
     const auto scores_out = TensorAccessor(scores_args, scores_addr);
     const auto indices_out = TensorAccessor(indices_args, indices_addr);
+    const auto logits = TensorAccessor(logits_args, logits_addr);
 
     const Noc noc;
+    {
+        // the second half of the logits tiles, on this RISC's NoC, into the pages the reader reserved (cb_in0 is
+        // filled once per program, so its write pointer here is the reader's)
+        DataflowBuffer in0(cb_in0);
+        DataflowBuffer in_half(cb_in_half);
+        const uint32_t tile_bytes = in0.get_entry_size();
+        for (uint32_t w = Wt / 2; w < Wt; ++w) {
+            noc.async_read(logits, in0, tile_bytes, {.page_id = tile_row * Wt + w}, {.offset_bytes = w * tile_bytes});
+        }
+        noc.async_read_barrier();
+        in_half.reserve_back(1);
+        in_half.push_back(1);
+    }
     DataflowBuffer index_tile(cb_idx_t);
     DataflowBuffer score_tile(cb_scores);
     DataflowBuffer stage(cb_stage);
@@ -48,26 +69,35 @@ void kernel_main() {
     const uint32_t stage_indices = stage_base + 32 * stage_pitch;
 
     {
+        // the indices land with the sort, the scores after the sum and the division: write each as it lands
         index_tile.wait_front(1);
-        score_tile.wait_front(1);
         const CoreLocalMem<volatile uint32_t> index_words(index_tile.get_read_ptr());
-        const CoreLocalMem<volatile uint16_t> score_words(score_tile.get_read_ptr());
         for (uint32_t row = 0; row < rows_in_tile; ++row) {
             if (((token_mask >> row) & 1u) == 0) {
                 continue;  // another core's token
             }
-            const CoreLocalMem<volatile uint16_t> score_row(stage_scores + row * stage_pitch);
             const CoreLocalMem<volatile uint16_t> index_row(stage_indices + row * stage_pitch);
             const uint32_t face_row = row >> 4;
             const uint32_t in_face = row & 15;
             for (uint32_t k = 0; k < top_k; ++k) {
-                score_row[k] = score_words[(face_row * 2) * 256 + in_face * 16 + k];  // [token, k] bf16, k < 16
                 index_row[k] =
                     static_cast<uint16_t>(index_words[face_row * 256 + k * 16 + in_face]);  // [k, token] uint32
             }
-            const uint32_t page = tile_row * 32 + row;
-            noc.async_write(score_row, scores_out, row_bytes, {}, {.page_id = page});
-            noc.async_write(index_row, indices_out, row_bytes, {}, {.page_id = page});
+            noc.async_write(index_row, indices_out, row_bytes, {}, {.page_id = tile_row * 32 + row});
+        }
+        score_tile.wait_front(1);
+        const CoreLocalMem<volatile uint16_t> score_words(score_tile.get_read_ptr());
+        for (uint32_t row = 0; row < rows_in_tile; ++row) {
+            if (((token_mask >> row) & 1u) == 0) {
+                continue;
+            }
+            const CoreLocalMem<volatile uint16_t> score_row(stage_scores + row * stage_pitch);
+            const uint32_t face_row = row >> 4;
+            const uint32_t in_face = row & 15;
+            for (uint32_t k = 0; k < top_k; ++k) {
+                score_row[k] = score_words[(face_row * 2) * 256 + in_face * 16 + k];  // [token, k] bf16, k < 16
+            }
+            noc.async_write(score_row, scores_out, row_bytes, {}, {.page_id = tile_row * 32 + row});
         }
         noc.async_write_barrier();
         index_tile.pop_front(1);

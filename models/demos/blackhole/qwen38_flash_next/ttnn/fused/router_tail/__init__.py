@@ -9,6 +9,12 @@ sorted) -> sum -> div -> typecast(bf16) -> to_layout(ROW_MAJOR) x2 -> typecast(u
 format and unpack mode, so the values and the top-k tie order are the chain's (BITWISE). The top-k LLK sorts a tile's
 32 token columns in four independent passes of eight tokens (``kernels/topk_lanes.h``); there is one core per pass
 that holds a live token, and each core runs only its pass of every sort and writes only its tokens.
+
+The data movement around the compute is bitwise neutral: the writer reads the second half of the logits tiles while
+the reader reads the first; the reader transposes each probabilities tile in place (32-bit moves, live token rows
+only, one ``cb_probs_ready`` token per tile) for the sort's 32-bit copy into DST, and builds the [token, k] values
+tiles of the sum (zero padded) and the division from the sorted tile; the division and the bf16 typecast run on faces
+0 and 2 only (every k < top_k the writer reads), and all of these stages are row-local or elementwise.
 """
 
 from __future__ import annotations
@@ -53,21 +59,22 @@ CBS = (
     ("cb_index", 8, ttnn.uint32, WIDTH_TILES),
     ("cb_vals_t", 9, ttnn.float32, 1),
     ("cb_idx_t", 10, ttnn.uint32, 1),
-    ("cb_vals", 11, ttnn.float32, 1),  # [token, k] values; the reader zeroes the padding in place -> the sum's input
-    ("cb_vals_ready", 12, ttnn.uint16, 1),  # token: the reader finished the zero fill
-    ("cb_pad_div", 13, ttnn.float32, 1),  # [token, k] values for the division
+    ("cb_vals", 11, ttnn.float32, 1),  # [token, k] values, zero padded, written by the reader -> the sum's input
+    ("cb_probs_ready", 12, ttnn.uint16, WIDTH_TILES),  # token per probabilities tile: the reader transposed it
+    ("cb_pad_div", 13, ttnn.float32, 1),  # [token, k] values for the division (the reader's transpose scratch before)
     ("cb_sums", 14, ttnn.float32, 1),  # row sums; the reader broadcasts column 0 in place -> the division's rhs
     ("cb_sums_ready", 15, ttnn.uint16, 1),  # token: the reader finished the broadcast
     ("cb_scores", 16, ttnn.bfloat16, 1),
     ("cb_stage", 17, ttnn.bfloat16, STAGE_PAGES),  # writer staging: 2 x 32 rows x 64 B, 64-B aligned inside
+    ("cb_in_half", 18, ttnn.uint16, 1),  # token: the writer read the second half of the logits tiles into cb_in0
 )
-TOKEN_CBS = ("cb_vals_ready", "cb_sums_ready")
+TOKEN_CBS = ("cb_probs_ready", "cb_sums_ready", "cb_in_half")
 TOKEN_PAGE_BYTES = 32
 UNPACK_TO_DEST_FP32 = ("cb_probs", "cb_vals_t", "cb_vals", "cb_pad_div", "cb_sums")
 CB_INDEX = {name: index for name, index, _dtype, _pages in CBS}
 READER_ARGS = ("logits_addr", "index_addr", "tile_row", "rows_in_tile", "token_mask")
 COMPUTE_ARGS = ("pass_mask", "token_mask")
-WRITER_ARGS = ("scores_addr", "indices_addr", "tile_row", "rows_in_tile", "token_mask")
+WRITER_ARGS = ("scores_addr", "indices_addr", "tile_row", "rows_in_tile", "token_mask", "logits_addr")
 
 
 def _compute_kernel_config(logits):
@@ -200,8 +207,10 @@ def program_parts(
     )
     writer = kernel(
         KERNELS["writer"],
-        fp.accessor_args(scores) + fp.accessor_args(indices),
-        per_core(lambda t, r, _p, m: [scores.buffer_address(), indices.buffer_address(), t, r, m]),
+        fp.accessor_args(scores) + fp.accessor_args(indices) + fp.accessor_args(logits),
+        per_core(
+            lambda t, r, _p, m: [scores.buffer_address(), indices.buffer_address(), t, r, m, logits.buffer_address()]
+        ),
         ttnn.WriterConfigDescriptor(),
     )
     compute = kernel(KERNELS["compute"], [], per_core(lambda _t, _r, p, m: [p, m]), compute_config)

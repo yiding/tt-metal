@@ -159,3 +159,29 @@ def test_live_exp_is_the_llk_precise_loop_with_a_vector_guard():
         in exp_api
     )
     assert "int iterations = 8" in exp_api  # 8 vectors per face
+
+
+def test_column_division_and_typecast_are_the_api_calls_on_faces_0_and_2():
+    # kernels/compute_router_tail.cpp's div_binary_tile_cols / typecast_fp32_to_fp16b_cols must be the SFPU calls of
+    # div_binary_tile and typecast_tile<Float32, Float16_b> with VectorMode::C in place of VectorMode::RC, and C must
+    # be faces 0 and 2 (the quotient's columns 0..15, which hold every k < top_k the writer reads).
+    kernel = _code((fp.REPO_ROOT / fp.kernel_source(rt.NAME, "compute_router_tail.cpp")).read_text())
+    binary = (fp.REPO_ROOT / "tt_metal/hw/inc/api/compute/eltwise_binary_sfpu.h").read_text()
+    body = binary[binary.index("ALWI void div_binary_tile(") :]
+    body = body[body.index("#else") + len("#else") : body.index("#endif")]
+    assert "calculate_sfpu_binary_div" in body and body.count("VectorMode::RC") == 1
+    assert _code(body.replace("VectorMode::RC", "VectorMode::C")) in kernel, "div_binary_tile changed: re-derive"
+    typecast = (fp.REPO_ROOT / "tt_metal/hw/inc/api/compute/eltwise_unary/typecast.h").read_text()
+    branch = "in_format == DataFormat::Float32 && out_format == DataFormat::Float16_b) {"
+    body = typecast[typecast.index(branch) + len(branch) :]
+    body = body[: body.index("} else if constexpr")]
+    assert "calculate_typecast_fp32_to_fp16b" in body and body.count("VectorMode::RC") == 1
+    assert _code(body.replace("VectorMode::RC", "VectorMode::C")) in kernel, "typecast_tile changed: re-derive"
+    assert kernel.count("div_binary_tile_cols(") == 2 and kernel.count("typecast_fp32_to_fp16b_cols(") == 2
+    common = (fp.REPO_ROOT / "tt_metal/tt-llk/tt_llk_blackhole/llk_lib/llk_math_eltwise_sfpu_common.h").read_text()
+    c = common[common.index("else if (vector_mode == VectorMode::C)") :]
+    c = c[: c.index("else\n")]
+    assert "for (int face = 0; face < 2; face++)" in c and c.count("_llk_math_eltwise_sfpu_inc_dst_face_addr_();") == 2
+    for params in ("llk_math_eltwise_binary_sfpu_params.h", "llk_math_eltwise_unary_sfpu_params.h"):
+        source = (fp.REPO_ROOT / "tt_metal/tt-llk/tt_llk_blackhole/llk_lib" / params).read_text()
+        assert "_llk_math_eltwise_sfpu_apply_vector_mode_(" in source

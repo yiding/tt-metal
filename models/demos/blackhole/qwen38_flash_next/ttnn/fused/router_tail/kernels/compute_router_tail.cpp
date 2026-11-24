@@ -7,10 +7,12 @@
 // on CBs of the same data format and unpack mode, so the arithmetic (and the top-k tie order) is the chain's:
 //   softmax.cpp (numeric stable, no mask, fp32 dest, exp/recip precise)      -> cb_probs
 //   topk.cpp single-core insertion sort, Wt=16, one output tile, unstable   -> cb_vals_t / cb_idx_t (transposed)
-//   transpose_and_pack of the values                                        -> cb_vals + cb_pad_div ([token, k])
-//   reduce.cpp SUM REDUCE_ROW, accurate fp32 SFPU path, on cb_vals once the reader zeroed its padding -> cb_sums
-//   eltwise_binary_sfpu.cpp DIV (in0 * recip(in1)) then typecast fp32->bf16 -> cb_scores
+//   transpose_and_pack of the values: done by the reader (a 32-bit data move) -> cb_vals + cb_pad_div ([token, k])
+//   reduce.cpp SUM REDUCE_ROW, accurate fp32 SFPU path, on cb_vals (zero padded by the reader) -> cb_sums
+//   eltwise_binary_sfpu.cpp DIV (in0 * recip(in1)) then typecast fp32->bf16, faces 0/2 only -> cb_scores
 // The index tiles arrive pre-transposed and are copied into DST: the same DST content the kernel's transpose produces.
+// On a core with one live token the reader also transposes that token's row of each probabilities tile, which is
+// then copied the same way (the same DST content in the live column).
 //
 // Runtime arg 0, pass_mask: bits 0..3 run only those passes of the LLK's four-pass local sort (topk_lanes.h); the
 // other columns are left unsorted and never read.
@@ -48,6 +50,43 @@ FORCE_INLINE void frt_load_tile(uint32_t cb_probs, uint32_t cb_index, uint32_t w
     copy_tile(cb_index, w, slot + 2);
 }
 
+// The same DST content when the reader already transposed the tile's live token row in place (a core with one live
+// token, kernels/reader_router_tail.cpp): a 32-bit copy lands the column topk.cpp's transpose produces; the other
+// columns are tokens this core never writes. copy_init ran once before the loop; only the source format switches.
+FORCE_INLINE void frt_copy_tile(uint32_t cb_probs, uint32_t cb_index, uint32_t w, uint32_t slot) {
+    reconfig_data_format_srca(cb_index, cb_probs);
+    copy_tile(cb_probs, w, slot);
+    reconfig_data_format_srca(cb_probs, cb_index);
+    copy_tile(cb_index, w, slot + 2);
+}
+
+// div_binary_tile and typecast_tile<Float32, Float16_b> (the APIs' SFPU calls) over faces 0 and 2 only
+// (VectorMode::C): the quotient's columns 0..15, which hold every k < top_k the writer reads. Elementwise, so each
+// element computed is the full-tile call's.
+template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
+ALWI void div_binary_tile_cols(uint32_t idst0, uint32_t idst1, uint32_t odst) {
+    MATH((SFPU_BINARY_CALL(
+        DST_SYNC_MODE,
+        is_fp32_dest_acc_en,
+        calculate_sfpu_binary_div,
+        (APPROX, ckernel::BinaryOp::DIV, 8 /* ITERATIONS */, is_fp32_dest_acc_en),
+        idst0,
+        idst1,
+        odst,
+        VectorMode::C)));
+}
+
+template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
+ALWI void typecast_fp32_to_fp16b_cols(uint32_t idst) {
+    MATH(SFPU_UNARY_CALL(
+        DST_SYNC_MODE,
+        is_fp32_dest_acc_en,
+        calculate_typecast_fp32_to_fp16b,
+        (APPROX, 8 /* ITERATIONS */),
+        idst,
+        VectorMode::C));
+}
+
 void kernel_main() {
     const uint32_t pass_mask = get_arg_val<uint32_t>(0);
     const uint32_t token_mask = get_arg_val<uint32_t>(1);
@@ -61,10 +100,10 @@ void kernel_main() {
     constexpr uint32_t cb_recip = get_named_compile_time_arg_val("cb_recip");
     constexpr uint32_t cb_probs = get_named_compile_time_arg_val("cb_probs");
     constexpr uint32_t cb_index = get_named_compile_time_arg_val("cb_index");
+    constexpr uint32_t cb_probs_ready = get_named_compile_time_arg_val("cb_probs_ready");
     constexpr uint32_t cb_vals_t = get_named_compile_time_arg_val("cb_vals_t");
     constexpr uint32_t cb_idx_t = get_named_compile_time_arg_val("cb_idx_t");
     constexpr uint32_t cb_vals = get_named_compile_time_arg_val("cb_vals");
-    constexpr uint32_t cb_vals_ready = get_named_compile_time_arg_val("cb_vals_ready");
     constexpr uint32_t cb_pad_div = get_named_compile_time_arg_val("cb_pad_div");
     constexpr uint32_t cb_sums = get_named_compile_time_arg_val("cb_sums");
     constexpr uint32_t cb_sums_ready = get_named_compile_time_arg_val("cb_sums_ready");
@@ -167,18 +206,32 @@ void kernel_main() {
 
     // ---- topk.cpp single core, Wt tiles, output_tiles 1, largest, stable_sort false ----
     // The running top 32 stays in DST 0 (values) / DST 2 (indices) instead of the kernel's result_prep CB round
-    // trip; every new tile transposes into DST 1 / DST 3 exactly as the kernel's insertion loads it.
+    // trip; every new tile lands in DST 1 / DST 3 as the kernel's insertion loads it.
     DataflowBuffer index(cb_index);
     DataflowBuffer vals_t(cb_vals_t);
     DataflowBuffer idx_t(cb_idx_t);
+    DataflowBuffer probs_ready(cb_probs_ready);
+    // One live token: the reader transposes its row of each tile while this core sorts (cheaper than the unpacker
+    // transpose); more: the reader's scalar moves would outlast the sort, so the unpacker transposes (topk.cpp's way).
+    const bool reader_transpose = (token_mask & (token_mask - 1)) == 0;  // one bit (a core holds >= 1 token)
     compute_kernel_hw_startup(cb_probs, cb_index, cb_vals_t);
     ckernel::topk_tile_init();
+    if (reader_transpose) {
+        copy_init(cb_probs);  // one datacopy init for both 32-bit unpack-to-dest CBs; the loads switch the format only
+        reconfig_data_format_srca(cb_probs, cb_index);
+    }
     probs.wait_front(Wt);
     index.wait_front(Wt);
     {
         tile_regs_acquire();
         for (uint32_t w = 0; w < topk_tiles; ++w) {
-            frt_load_tile(cb_probs, cb_index, w, (w == 0) ? 0 : 1);
+            const uint32_t slot = (w == 0) ? 0 : 1;
+            if (reader_transpose) {
+                probs_ready.wait_front(w + 1);  // the reader transposed tile w
+                frt_copy_tile(cb_probs, cb_index, w, slot);
+            } else {
+                frt_load_tile(cb_probs, cb_index, w, slot);
+            }
             if (w != 0) {
                 // the chain's sort of the 64 values in DST 0/1 (indices 2/3): topk.cpp's local sort call (unstable
                 // network, largest, end phase 5), this core's token passes only
@@ -188,6 +241,9 @@ void kernel_main() {
         tile_regs_commit();
     }
     probs.pop_front(Wt);
+    if (reader_transpose) {
+        probs_ready.pop_front(Wt);
+    }
     index.pop_front(Wt);
     vals_t.reserve_back(1);
     idx_t.reserve_back(1);
@@ -200,33 +256,14 @@ void kernel_main() {
     vals_t.push_back(1);
     idx_t.push_back(1);
 
-    // transpose_and_pack(result_prep_val -> output_val): the [token, k] tile, once for the sum (the reader zeroes
-    // its padding in place) and once for the division
-    DataflowBuffer vals(cb_vals);
+    // transpose_and_pack(result_prep_val -> output_val) and the padding fill: the reader writes the [token, k] tile of
+    // the rows this core produces from cb_vals_t (cb_vals: zero padded, the sum's input; cb_pad_div: the division's)
     DataflowBuffer pad_div(cb_pad_div);
-    vals_t.wait_front(1);
-    reconfig_data_format_srca(cb_vals_t);
-    transpose_init(cb_vals_t);
-    pack_reconfig_data_format(cb_vals);
-    tile_regs_acquire();
-    transpose_tile(cb_vals_t, 0, 0);
-    tile_regs_commit();
-    vals.reserve_back(1);
-    pad_div.reserve_back(1);
-    tile_regs_wait();
-    pack_tile(0, cb_vals);
-    pack_tile(0, cb_pad_div);
-    tile_regs_release();
-    vals.push_back(1);
-    pad_div.push_back(1);
-    vals_t.pop_front(1);
 
     {
         // ---- reduce.cpp: SUM REDUCE_ROW, Ht 1, Wt 1, NC 1, enable_fp32_sfpu 1 (ttnn.sum on fp32 with fp32 dest) ----
         DataflowBuffer norm_scaler(cb_norm_scaler);
-        DataflowBuffer vals_ready(cb_vals_ready);
         compute_kernel_hw_startup(cb_vals, cb_norm_scaler, cb_sums);
-        vals_ready.wait_front(1);
         compute_kernel_lib::reduce<
             PoolType::SUM,
             ReduceDim::REDUCE_ROW,
@@ -241,7 +278,6 @@ void kernel_main() {
             compute_kernel_lib::NoAccumulation{},
             compute_kernel_lib::NoOp{});
         norm_scaler.pop_front(1);
-        vals_ready.pop_front(1);
     }
 
     // ---- eltwise_binary_sfpu.cpp DIV (lhs DST 0, rhs DST 1: the sums tile with column 0 broadcast in place by the
@@ -263,9 +299,9 @@ void kernel_main() {
         reconfig_data_format_srca(cb_pad_div, cb_sums);
         copy_init(cb_sums);
         copy_tile(cb_sums, 0, 1);
-        div_binary_tile(0, 1, 0);
+        div_binary_tile_cols(0, 1, 0);
         typecast_tile_init<static_cast<uint32_t>(DataFormat::Float32), static_cast<uint32_t>(DataFormat::Float16_b)>();
-        typecast_tile<static_cast<uint32_t>(DataFormat::Float32), static_cast<uint32_t>(DataFormat::Float16_b)>(0);
+        typecast_fp32_to_fp16b_cols(0);
         tile_regs_commit();
         tile_regs_wait();
         pack_reconfig_data_format(cb_scores);

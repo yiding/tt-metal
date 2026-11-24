@@ -155,6 +155,9 @@ def test_swap_round_trips_bit_identical(mesh_device) -> None:
 
     # blocks: 1 and 2 to host entries 7 and 8 (two blocks through one staging pair), then loaded into 3 and 1
     device.save_blocks([(7, 1), (8, 2)])
+    assert device.wait() == [] and device.queued() == [7, 8]  # queued until a pump
+    assert device.pump() == 1 and device.queued() == [8]  # one a step
+    assert device.pump(idle=True) == 1
     assert sorted(device.wait()) == [("block", 7), ("block", 8)]
     t.scramble(seed=900, labels=pool_labels)
     scrambled = t.download(pool_labels)
@@ -220,6 +223,7 @@ def test_swap_round_trips_bit_identical(mesh_device) -> None:
     # host entries are reused after a free
     device.free([7], states=False)
     device.save_blocks([(9, 2)])
+    device.pump(reused=[2])  # handed out again: copied now
     device.wait()
     assert device.has_blocks([8, 9]) and not device.has_blocks([7])
 
@@ -294,6 +298,7 @@ def test_swap_block_throughput(mesh_device) -> None:
     for attempt in ("first", "reused"):
         started = time.perf_counter()
         device.save_blocks([(1000 + b, b) for b in blocks])
+        device.pump(idle=True)
         enqueued = time.perf_counter()
         device.wait()
         report[f"save_{attempt}_s"] = (time.perf_counter() - started, enqueued - started)

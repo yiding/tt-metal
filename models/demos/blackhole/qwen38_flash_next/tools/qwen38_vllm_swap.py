@@ -47,6 +47,13 @@ logger = logging.getLogger("vllm.qwen38_flash_next")
 
 CONV_SLOTS = 4  # gdn.CONV_KERNEL_SIZE
 KINDS = ("snapshot", "extends")
+# The saves' host copies run on command queue 1, behind an event on queue 0's gather: under the decode overlap a
+# copy of <= 64 MB per device there is hidden before the step's first cut (W13), where on queue 0 it would sit in
+# front of the next forward. Loads stay on queue 0 (their host copies block the calling thread either way).
+SAVE_CQ = 1
+# The share of the reserved host bytes (Qwen38SwapDevice.reserve) kept as state entries: a conversation's save holds
+# one or two states (119 MB at TP2) beside its blocks (53.5 MB each), e.g. 2 states per 16 blocks of a 32k one.
+STATE_RESERVE_SHARE = 0.25
 
 
 class Qwen38SwapError(ValueError):
@@ -147,7 +154,14 @@ class Qwen38SwapDevice:
     host_states: dict[int, _HostState] = field(default_factory=dict)
     spare_blocks: list[tuple[Any, Any]] = field(default_factory=list)
     spare_states: list[tuple[Any, Any, Any]] = field(default_factory=list)
-    pending: list[tuple[Any, list[tuple[str, int]]]] = field(default_factory=list)  # (event, saved entries)
+    # block saves not yet gathered: (entry, block), in order; :meth:`pump` runs them a few per step
+    queue: list[tuple[int, int]] = field(default_factory=list)
+    # copies to the host in flight on SAVE_CQ: (event recorded after them, the (kind, entry) they complete)
+    pending: list[tuple[Any, list[tuple[str, int]]]] = field(default_factory=list)
+    staging_free: Any = None  # SAVE_CQ event: the staging pair's last host copy is done
+    images_free: Any = None  # SAVE_CQ event: the state images' last host copy is done
+    blocks_per_step: int = 1  # the queue's pace while requests decode (stage 3: measured, module docstring)
+    settled: list[tuple[str, int]] = field(default_factory=list)  # completed, not yet reported by wait()
     stats: dict[str, float] = field(default_factory=dict)
 
     @classmethod
@@ -378,10 +392,51 @@ class Qwen38SwapDevice:
             return self.spare_states.pop()
         return tuple(_host_like(image) for image in self.images)
 
+    def reserve(self, nbytes: int, *, state_share: float = STATE_RESERVE_SHARE) -> tuple[int, int]:
+        """Host entries for ``nbytes`` of host bytes (the whole mesh's), allocated and written once now: a host
+        tensor's first copy pays its allocation and pinning (~6 ms for a 29 MB block entry), which a save during
+        decode must not. ``state_share`` of the bytes go to state entries. Returns (block entries, state entries)
+        reserved; an entry beyond them is still allocated when first needed."""
+
+        import ttnn
+        from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import TP_SIZE
+
+        block = self.block_bytes_per_device() * TP_SIZE
+        state = self.state_bytes_per_device() * TP_SIZE
+        states = int(nbytes * state_share) // state
+        blocks = max(int(nbytes) - states * state, 0) // block
+        started = time.perf_counter()
+        for _ in range(blocks):
+            host = (_host_like(self.staging.kv), _host_like(self.staging.index))
+            ttnn.copy_device_to_host_tensor(self.staging.kv, host[0], blocking=False, cq_id=0)
+            ttnn.copy_device_to_host_tensor(self.staging.index, host[1], blocking=False, cq_id=0)
+            self.spare_blocks.append(host)
+        for _ in range(states):
+            tensors = tuple(_host_like(image) for image in self.images)
+            for image, host in zip(self.images, tensors):
+                ttnn.copy_device_to_host_tensor(image, host, blocking=False, cq_id=0)
+            self.spare_states.append(tensors)
+        ttnn.synchronize_device(self.mesh)
+        logger.info(
+            "qwen38 swap: %d block and %d state host entries reserved (%.1f GiB) in %.1f s",
+            blocks,
+            states,
+            (blocks * block + states * state) / 2**30,
+            time.perf_counter() - started,
+        )
+        return blocks, states
+
     def free(self, entries: Sequence[int], *, states: bool) -> None:
+        entries = [int(entry) for entry in entries]
+        kind = "state" if states else "block"
+        if any((kind, entry) in done for _, done in self.pending for entry in entries):
+            self._settle({(kind, entry) for entry in entries})  # a host tensor still being written
+        if not states:
+            dropped = set(entries)
+            self.queue = [(entry, block) for entry, block in self.queue if entry not in dropped]
         store = self.host_states if states else self.host_blocks
         for entry in entries:
-            value = store.pop(int(entry), None)
+            value = store.pop(entry, None)
             if value is None:
                 continue
             if states:
@@ -395,41 +450,73 @@ class Qwen38SwapDevice:
     # -- block saves and loads
 
     def save_blocks(self, jobs: Sequence[tuple[int, int]]) -> None:
-        """Each ``(entry, block)``: the block of every pool into host entry ``entry`` (enqueued on queue 0 behind
-        everything before it; :meth:`wait` completes them)."""
+        """Queue each ``(entry, block)``: the block of every pool into host entry ``entry``. :meth:`pump` gathers
+        them; :meth:`wait` reports each one once its host copy is done."""
+
+        for entry, block in jobs:
+            if int(block) <= 0:
+                raise Qwen38SwapError(f"block {block} is the null block")
+            self.queue.append((int(entry), int(block)))
+
+    def pump(self, *, reused: Sequence[int] = (), needed: Sequence[int] = (), idle: bool = False) -> int:
+        """The queued block saves this step runs before its forward: every one whose block the step hands to a
+        request (``reused``: vLLM's new block ids, which the forward may write) or whose entry a load of the step
+        reads (``needed``, completed on the host before the load), then up to ``blocks_per_step`` more (every one
+        when ``idle``: no forward). Returns how many ran."""
+
+        reused_set, needed_set = {int(b) for b in reused}, {int(e) for e in needed}
+        urgent = [job for job in self.queue if job[1] in reused_set or job[0] in needed_set]
+        rest = [job for job in self.queue if job not in urgent]
+        take = urgent + (rest if idle else rest[: max(self.blocks_per_step, 0)])
+        if not take:
+            return 0
+        started = time.perf_counter()
+        taken = set(take)
+        self.queue = [job for job in self.queue if job not in taken]
+        for entry, block in take:
+            self._gather_block(entry, block)
+        if needed_set:
+            self._settle({("block", entry) for entry in needed_set})
+        self._count("block_saves", len(take), started)
+        return len(take)
+
+    def _gather_block(self, entry: int, block: int) -> None:
+        """Block ``block`` of every pool through the staging pair (CQ 0, behind everything before it) to host entry
+        ``entry`` (SAVE_CQ, non-blocking): the next use of the staging pair waits for the host copy on the device."""
 
         import ttnn
         from models.demos.blackhole.qwen38_flash_next.ttnn.fused import swap_blocks
 
-        started = time.perf_counter()
-        saved = []
-        for entry, block in jobs:
-            entry, block = int(entry), int(block)
-            if block <= 0:
-                raise Qwen38SwapError(f"block {block} is the null block")
-            host = self.host_blocks.get(entry)
-            if host is None:
-                host = self._host_pair()
-            swap_blocks.transfer_blocks(
-                [swap_blocks.BlockJob(pool, block, self.staging, layer) for layer, pool in enumerate(self.pools)],
-                page_size=self.page_size,
-            )
-            ttnn.copy_device_to_host_tensor(self.staging.kv, host[0], blocking=False, cq_id=0)
-            ttnn.copy_device_to_host_tensor(self.staging.index, host[1], blocking=False, cq_id=0)
-            self.host_blocks[entry] = host
-            saved.append(("block", entry))
-        if saved:
-            self.pending.append((ttnn.record_event(self.mesh, 0), saved))
-        self._count("block_saves", len(saved), started)
+        host = self.host_blocks.get(entry)
+        if host is None:
+            host = self._host_pair()
+        if self.staging_free is not None:
+            ttnn.wait_for_event(0, self.staging_free)
+        swap_blocks.transfer_blocks(
+            [swap_blocks.BlockJob(pool, block, self.staging, layer) for layer, pool in enumerate(self.pools)],
+            page_size=self.page_size,
+        )
+        ttnn.wait_for_event(SAVE_CQ, ttnn.record_event(self.mesh, 0))
+        ttnn.copy_device_to_host_tensor(self.staging.kv, host[0], blocking=False, cq_id=SAVE_CQ)
+        ttnn.copy_device_to_host_tensor(self.staging.index, host[1], blocking=False, cq_id=SAVE_CQ)
+        self.staging_free = ttnn.record_event(self.mesh, SAVE_CQ)
+        self.host_blocks[entry] = host
+        self.pending.append((self.staging_free, [("block", entry)]))
 
     def load_blocks(self, jobs: Sequence[tuple[int, int]]) -> None:
         """Each ``(entry, block)``: host entry ``entry`` into the block of every pool (the host copies block the
-        calling thread; the scatter is enqueued behind them)."""
+        calling thread; the scatter is enqueued behind them). An entry still queued or in flight completes first."""
 
         import ttnn
         from models.demos.blackhole.qwen38_flash_next.ttnn.fused import swap_blocks
 
+        entries = [int(entry) for entry, _ in jobs]
+        if any(job[0] in set(entries) for job in self.queue):
+            self.pump(needed=entries)
+        self._settle({("block", entry) for entry in entries})
         started = time.perf_counter()
+        if self.staging_free is not None:
+            ttnn.wait_for_event(0, self.staging_free)
         for entry, block in jobs:
             host = self.host_blocks.get(int(entry))
             if host is None:
@@ -447,18 +534,25 @@ class Qwen38SwapDevice:
     # -- state saves and restores
 
     def save_state(self, point: Qwen38SwapPoint, jobs: tuple[list, list, list]) -> None:
-        """The state ``jobs`` gather into the images, copied to host state entry ``point.entry`` (enqueued)."""
+        """The state ``jobs`` gather into the images (CQ 0, now: the state moves on with the next forward), copied
+        to host state entry ``point.entry`` on SAVE_CQ (non-blocking)."""
 
         import ttnn
 
         started = time.perf_counter()
         held = self.host_states.get(point.entry)
+        if held is not None:
+            self._settle({("state", point.entry)})
         tensors = held.tensors if held is not None else self._host_state()
+        if self.images_free is not None:
+            ttnn.wait_for_event(0, self.images_free)
         self.run_state_jobs(jobs)
+        ttnn.wait_for_event(SAVE_CQ, ttnn.record_event(self.mesh, 0))
         for image, host in zip(self.images, tensors):
-            ttnn.copy_device_to_host_tensor(image, host, blocking=False, cq_id=0)
+            ttnn.copy_device_to_host_tensor(image, host, blocking=False, cq_id=SAVE_CQ)
+        self.images_free = ttnn.record_event(self.mesh, SAVE_CQ)
         self.host_states[point.entry] = _HostState(tensors, point)
-        self.pending.append((ttnn.record_event(self.mesh, 0), [("state", point.entry)]))
+        self.pending.append((self.images_free, [("state", point.entry)]))
         self._count("state_saves", 1, started)
 
     def restore_state(self, entry: int) -> Qwen38SwapPoint:
@@ -469,7 +563,10 @@ class Qwen38SwapDevice:
         held = self.host_states.get(int(entry))
         if held is None or held.point is None:
             raise Qwen38SwapError(f"host state entry {entry} holds nothing")
+        self._settle({("state", int(entry))})
         started = time.perf_counter()
+        if self.images_free is not None:
+            ttnn.wait_for_event(0, self.images_free)
         for image, host in zip(self.images, held.tensors):
             ttnn.copy_host_to_device_tensor(host, image, cq_id=0)
         self.run_state_jobs(self.chain_jobs(held.point.position % CONV_SLOTS, to_image=False))
@@ -480,16 +577,31 @@ class Qwen38SwapDevice:
         held = self.host_states.get(int(entry))
         return None if held is None else held.point
 
-    def wait(self) -> list[tuple[str, int]]:
-        """Every enqueued save completed on the host; returns the ``(kind, entry)`` completed."""
+    def queued(self) -> list[int]:
+        """The entries of the block saves not gathered yet."""
+
+        return [entry for entry, _ in self.queue]
+
+    def _settle(self, wanted: set[tuple[str, int]]) -> None:
+        """Wait on the host for the in-flight copies up to the last one that completes a ``wanted`` entry (they
+        complete in order on SAVE_CQ)."""
 
         import ttnn
 
-        done = []
-        for event, saved in self.pending:
-            ttnn.event_synchronize(event)
-            done.extend(saved)
-        self.pending.clear()
+        last = max((k for k, (_, done) in enumerate(self.pending) if wanted & set(done)), default=None)
+        if last is None:
+            return
+        ttnn.event_synchronize(self.pending[last][0])
+        self.settled.extend(item for _, done in self.pending[: last + 1] for item in done)
+        del self.pending[: last + 1]
+
+    def wait(self) -> list[tuple[str, int]]:
+        """Every gathered save completed on the host (this step's copies took ~1 ms a block on SAVE_CQ); returns
+        the ``(kind, entry)`` completed since the last call. Queued block saves stay queued."""
+
+        if self.pending:
+            self._settle({item for _, done in self.pending for item in done})
+        done, self.settled = self.settled, []
         return done
 
     def _count(self, name: str, count: int, started: float) -> None:
@@ -576,7 +688,20 @@ class Qwen38VLLMSwap:
         self.slot_of = slot_of
 
     def save_blocks(self, jobs: Sequence[tuple[int, int]]) -> None:
+        """Queue block saves (:meth:`Qwen38SwapDevice.save_blocks`); :meth:`pump` runs them."""
+
         self.device.save_blocks(jobs)
+
+    def reserve(self, nbytes: int) -> tuple[int, int]:
+        """The connector's ``nbytes`` of host entries, pinned before serving (:meth:`Qwen38SwapDevice.reserve`)."""
+
+        return self.device.reserve(nbytes)
+
+    def pump(self, *, reused: Sequence[int] = (), needed: Sequence[int] = (), idle: bool = False) -> int:
+        """Before the step's forward: the queued block saves the step needs now (blocks it hands out, entries its
+        loads read) and the step's share of the rest (:meth:`Qwen38SwapDevice.pump`)."""
+
+        return self.device.pump(reused=reused, needed=needed, idle=idle)
 
     def free(self, *, blocks: Sequence[int] = (), states: Sequence[int] = ()) -> None:
         self.device.free(blocks, states=False)

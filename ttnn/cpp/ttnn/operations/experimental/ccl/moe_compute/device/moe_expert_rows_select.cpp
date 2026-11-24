@@ -38,6 +38,9 @@ constexpr double kMatmulCyclesPerFidelityPhase = 16.0;
 // Cycles measured on Blackhole: one FP32 partial tile written to L1 and reloaded into DEST, and one writer NoC command.
 constexpr double kReloadTileCycles = 64.0;
 constexpr double kWriterOpCycles = 60.0;
+// Routed rows per local expert on average below which jobs of one row tile run faster (Blackhole p150, 256 of 512
+// experts, top-k 10, skewed routing: 2 row tiles per job at 64 tokens +5%, 160 +2%, 256 even, 512 -12%, 2048 -18%).
+constexpr double kMinRowsPerExpertHeld = 8.0;
 constexpr uint32_t kCombinePacketHeaders = 3;  // combine_fabric.hpp: row unicasts, the barrier's two directions
 
 double ai_clock_hz(tt::ARCH arch) { return arch == tt::ARCH::BLACKHOLE ? kAiClockHzBlackhole : kAiClockHzWormhole; }
@@ -318,6 +321,13 @@ std::variant<CostedPlan, std::string> choose_row_tiles(
         std::round(jobs) >= 2.0 * best.plan.expert_groups ? std::round(compute_bound) : std::floor(compute_bound);
     uint32_t most = std::min<uint32_t>(compute_cap, tt::div_up(shape.tokens, expert_rows::tile_rows));
     uint32_t least = 2;
+    // The model routes uniformly; real routing is skewed, so held jobs pay before the uniform model sees experts of
+    // more than one row tile, but only once the experts average a few rows each: below that the weight-stationary
+    // plan's chunks cost more than its held jobs save.
+    const double rows_per_expert = static_cast<double>(shape.tokens) * shape.top_k / shape.global_experts;
+    if (rows_per_expert < kMinRowsPerExpertHeld) {
+        most = 1;
+    }
     if (forced.has_value()) {
         most = least = *forced;
     }
@@ -335,16 +345,11 @@ std::variant<CostedPlan, std::string> choose_row_tiles(
             continue;
         }
         const PlanCost cost = model.cost(*plan);
-        uint32_t most_output_groups = 0;
-        for (const auto& member : plan->cores) {
-            most_output_groups = std::max(most_output_groups, member.output_groups);
-        }
-        // the writer's NoC commands per row of a job: one x read per chunk, two face-row reads per tile of its x
-        // piece, and per output group two face-row reads per tile and one row write
+        // the writer's NoC commands per row of a job: one x read per chunk and two face-row reads per tile of its x
+        // piece; the output rows of these jobs leave from the reader, between its weight reads (rows_reader.cpp)
         const double x_reads = tt::div_up(shape.hidden_tiles(), plan->chunk_tiles);
         const double piece_reads = 2.0 * tt::div_up(shape.hidden_tiles(), plan->group_cores);
-        const double output_commands = (2.0 * kGroupTiles + 1) * most_output_groups;
-        const double row_ops = x_reads + piece_reads + output_commands;
+        const double row_ops = x_reads + piece_reads;
         const double writer_bound =
             plan->expert_groups * cost.stream_s / (expert_rows::tile_rows * row_ops * kWriterOpCycles / model.clock_hz);
         if (!forced.has_value() && (row_tiles > std::lround(writer_bound) || cost.call_s > best.cost.call_s)) {

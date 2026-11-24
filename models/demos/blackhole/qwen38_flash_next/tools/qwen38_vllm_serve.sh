@@ -34,8 +34,9 @@
 #   QWEN38_TTNN_CHECKOUT* = TT_METAL_HOME* (default /data/tt-metal: the shared ttnn build); QWEN38_TP;
 #   TT_VISIBLE_DEVICES (TP2 0,1; TP1 0) and TT_MESH_GRAPH_DESC_PATH (TP2 the 1x2 400G line descriptor in this
 #   directory; TP1 unset); the chat server launcher's process settings: TT_METAL_TRACE_ALLOC_TRACKING=1,
-#   TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES* (TP2 24 GiB, TP1 64 GiB; + host_gib with the TT host-swap KV
-#   connector), TT_METAL_CACHE* ($QWEN38_CACHE_ROOT/jit-cache),
+#   TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES* (the build's offloaded expert layers + 2, tools/qwen38_pinned_cache.sh:
+#   TP2 --max-model-len 32704 24 GiB, 262080 31 GiB, 262080 x --max-num-seqs 2 35 GiB, +1 layer with MTP; TP1 68 GiB;
+#   + host_gib with the TT host-swap KV connector; at most half the host RAM), TT_METAL_CACHE* ($QWEN38_CACHE_ROOT/jit-cache),
 #   OMP_NUM_THREADS* (4), PYTHONNOUSERSITE=1. The adapter's own switches (QWEN38_STREAM_MIN_ROWS, QWEN38_CACHE_ROOT,
 #   QWEN38_VLLM_* ...) pass through from the environment unchanged.
 #
@@ -113,11 +114,9 @@ export QWEN38_TP="$tp"
 if [[ "$tp" == 2 ]]; then
     export TT_VISIBLE_DEVICES=0,1
     export TT_MESH_GRAPH_DESC_PATH="$TOOLS_DIR/p150_x2_400g_1x2_line_mesh_graph_descriptor.textproto"
-    pinned=$((24 << 30))
 else
     export TT_VISIBLE_DEVICES=0
     unset TT_MESH_GRAPH_DESC_PATH # the 1x1 mesh: the two-card descriptor cannot embed into one chip
-    pinned=$((64 << 30))
 fi
 export TT_METAL_TRACE_ALLOC_TRACKING=1
 export TT_METAL_CACHE="${TT_METAL_CACHE:-${QWEN38_CACHE_ROOT:-/data/models/qwen38-cache}/jit-cache}"
@@ -142,20 +141,33 @@ if [[ "$mode" != offline ]]; then
             --max-model-len=*) MAX_MODEL_LEN="${user_args[i]#*=}" ;;
             --kv-transfer-config) kv_transfer="${user_args[i + 1]:-}" ;;
             --kv-transfer-config=*) kv_transfer="${user_args[i]#*=}" ;;
+            --speculative-config) speculative="${user_args[i + 1]:-}" ;;
+            --speculative-config=*) speculative="${user_args[i]#*=}" ;;
         esac
     done
 fi
-# The TT host-swap KV connector (M4 W19) keeps its host entries pinned beside the streamed prefill's buffers: the
+# The pinned cache (M4 W39): the streamed prefill re-uploads every offloaded MoE layer per prompt from pinned BF4
+# cache pages, so the default covers the build's offloaded layers (by --max-model-len x --max-num-seqs and MTP,
+# tools/qwen38_pinned_cache.sh). The TT host-swap KV connector (M4 W19) keeps its host entries pinned beside them: the
 # pinned cache grows by its host_gib (kv_connector_extra_config, default 32 GiB, the same per-block bytes at TP1 and
 # TP2). An explicit TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES wins.
+host_gib=0
 if [[ "${kv_transfer:-}" == *TTHostSwapConnector* ]]; then
     host_gib=32
     if [[ "$kv_transfer" =~ \"host_gib\"[[:space:]]*:[[:space:]]*([0-9]+) ]]; then
         host_gib="${BASH_REMATCH[1]}"
     fi
-    pinned=$((pinned + (host_gib << 30)))
 fi
-export TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES="${TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES:-$pinned}"
+pinned_mtp=0
+[[ "${speculative:-}" == *mtp* ]] && pinned_mtp=1
+pinned_seqs=1
+[[ "$max_num_seqs" =~ ^[1-9][0-9]*$ ]] && pinned_seqs="$max_num_seqs"
+# shellcheck source=qwen38_pinned_cache.sh
+source "$TOOLS_DIR/qwen38_pinned_cache.sh"
+if [[ -z "${TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES:-}" ]]; then
+    TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES=$(qwen38_pinned_cache_bytes "$tp" "$MAX_MODEL_LEN" "$pinned_seqs" "$pinned_mtp" "$host_gib")
+fi
+export TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES
 TT_CONFIG='{"tt": {"num_command_queues": 2, "l1_small_size": 24576, "trace_region_size": 0, "sample_on_device_mode": "all"}}'
 # The paged QSA pools (QWEN38_QSA_PAGED, default on) take vLLM's block ids as pool blocks: vLLM's default block size
 # (16) is below the pool's minimum page (128), so the launch sets the pool's page size (QWEN38_QSA_PAGE_SIZE*, 2048).

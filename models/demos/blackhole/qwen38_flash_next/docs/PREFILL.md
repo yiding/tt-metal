@@ -51,6 +51,24 @@ its start report). Each request's record says which path it took: `prefill_strea
 function that decides the value; `chain_plan` refuses a bad config or environment value before any device work and
 reports it in the `chain_plan` log line.
 
+### The pinned upload cache
+
+Every offloaded layer's experts (1.416 GB) are uploaded from the BF4 cache's mmapped pages, which ttnn pins on the
+first upload and keeps pinned in an LRU bounded by `TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES`. When the bound is below
+the offloaded layers' bytes the LRU evicts and re-pins every layer every prompt, and the uploads run host-blocked at
+~10 GB/s instead of ~30 GB/s (262k build, 21 offloaded layers: 1.4-1.6 s per prompt, 4k TTFT 3.2 vs 2.2 s). Both
+launchers (`run_qwen38_chat_server.sh`, `qwen38_vllm_serve.sh`) default it to the build's offloaded layers plus two,
+plus the host-swap connector's `host_gib`, at most half the host RAM (`tools/qwen38_pinned_cache.sh` derives it; run
+it with `--explain` to see the derivation, and export its output for a bench run outside the launchers). An explicit
+value in the environment wins.
+
+| launch (TP2) | offloaded layers (measured) | default |
+|---|---|---|
+| 32k build | 16 (17 with MTP, 18 at 2 sequences) | 24 GiB (26 MTP, 27 two sequences) |
+| 262k build | 21 | 31 GiB |
+| 2 x 262k serve | 24 | 35 GiB (+ 32 GiB with the host-swap connector) |
+| TP1 (any build) | ~37 at 32k | 68 GiB (every layer) |
+
 ### Choosing the streamed cutoff for a host
 
 The default 1024 was measured on the reference host (TP2, pipeline on, TTFT in seconds, chunk driver vs streamed:
@@ -60,7 +78,8 @@ cores, less memory bandwidth, another job on it) the crossover moves to shorter 
 down. To find it, run the bench's cutoff sweep on a quiet host, under the hardware lock, at the TP you serve:
 
 ```bash
-export QWEN38_TP=2 QWEN38_CHECKPOINT=<checkpoint>   # plus the TT_* environment the server uses
+export QWEN38_TP=2 QWEN38_CHECKPOINT=<checkpoint>   # plus the TT_* environment the server uses, e.g. the pinned cache:
+export TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES=$(models/demos/blackhole/qwen38_flash_next/tools/qwen38_pinned_cache.sh --tp 2 --context 32768)
 python -m models.demos.blackhole.qwen38_flash_next.tools.qwen38_decode_trace_bench device --out <DIR> \
     --phases cutoff --cutoff-lengths 512 700 1000 1500 2048 --cutoff-reps 2 --streamed-greedy 4
 ```

@@ -286,6 +286,9 @@ def test_the_p150_x2_profiles_export_their_width_and_descriptor(tmp_path, profil
     launcher = tree / LAUNCHER.relative_to(REPO_ROOT)
     launcher.parent.mkdir(parents=True)
     launcher.write_text(LAUNCHER.read_text(encoding="utf-8"))
+    # the launcher sources its sibling for the pinned-cache default (W39)
+    helper = LAUNCHER.parent / "qwen38_pinned_cache.sh"
+    (launcher.parent / helper.name).write_text(helper.read_text(encoding="utf-8"))
     build = tmp_path / "build"
     (build / "ttnn" / "ttnn").mkdir(parents=True)
     (build / "ttnn" / "ttnn" / "__init__.py").touch()

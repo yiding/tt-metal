@@ -422,17 +422,60 @@ def _wrapper_pinned(tp: int, *args: str, **variables: str) -> int:
 @pytest.mark.parametrize(
     "tp,args,variables,gib",
     [
-        (2, (), {}, 24),  # no connector: the streamed prefill's pins
-        (1, (), {}, 64),
+        # no connector: the streamed prefill's pins, the build's offloaded layers + 2 (W39; tools/qwen38_pinned_cache.sh)
+        (2, (), {}, 24),  # 32704: 16 offloaded
+        (1, (), {}, 68),  # TP1: every layer (49)
         (2, ("--kv-transfer-config", HOST_SWAP % ""), {}, 24 + 32),  # host_gib's default
-        (1, ("--kv-transfer-config=" + HOST_SWAP % ',"kv_connector_extra_config":{"host_gib":8}',), {}, 64 + 8),
-        (2, ("--kv-transfer-config", HOST_SWAP % ',"kv_connector_extra_config":{"host_gib": 100}'), {}, 24 + 100),
+        (1, ("--kv-transfer-config=" + HOST_SWAP % ',"kv_connector_extra_config":{"host_gib":8}',), {}, 68 + 8),
+        (2, ("--kv-transfer-config", HOST_SWAP % ',"kv_connector_extra_config":{"host_gib": 60}'), {}, 24 + 60),
         (2, ("--kv-transfer-config", '{"kv_connector":"OtherConnector"}'), {}, 24),
         (2, ("--kv-transfer-config", HOST_SWAP % ""), {"TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES": str(5 << 30)}, 5),
+        (2, ("--max-model-len", "262080"), {}, 31),  # the 262k build: 21 offloaded
+        (2, ("--max-model-len=262080", "--max-num-seqs", "2"), {}, 35),  # the 2 x 262k serve: 24 offloaded
+        (2, ("--max-model-len", "262080", "--max-num-seqs", "2", "--kv-transfer-config", HOST_SWAP % ""), {}, 35 + 32),
+        (2, ("--speculative-config", '{"method": "mtp", "num_speculative_tokens": 4}'), {}, 26),  # + the MTP layer
+        (2, (), {"QWEN38_VLLM_MAX_MODEL_LEN": "262080"}, 31),
     ],
 )
 def test_the_run_wrapper_pins_the_host_swap_entries_no_device(tp, args, variables, gib) -> None:
     assert _wrapper_pinned(tp, *args, **variables) == gib << 30
+
+
+def _pinned_default(*args: str, mem_total_kib: int | None = None) -> tuple[int, str]:
+    import subprocess
+    from pathlib import Path
+
+    script = Path(vllm_adapter.__file__).parent / "qwen38_pinned_cache.sh"
+    if mem_total_kib is None:
+        done = subprocess.run(["bash", str(script), *args], capture_output=True, text=True, check=True)
+        return int(done.stdout), done.stderr
+    # the host-RAM bound: the function with /proc/meminfo's MemTotal replaced
+    command = (
+        f'source "{script}"; awk() {{ echo {mem_total_kib}; }}; '
+        f"qwen38_pinned_cache_bytes {' '.join(args)}"
+    )
+    done = subprocess.run(["bash", "-c", command], capture_output=True, text=True, check=True)
+    return int(done.stdout), done.stderr
+
+
+def test_the_pinned_cache_default_covers_the_builds_offloaded_layers_no_device() -> None:
+    """W39: the default pins the build's offloaded MoE layers (1.416 GB each) + 2, rounded up to a GiB, + host_gib,
+    bounded by half the host RAM; the measured residencies (q38fn/main 1c0ad821) fit under it with the margin."""
+
+    layer = 4 * 353_894_400
+    for (context, seqs, mtp, offloaded) in ((32768, 1, False, 16), (32768, 2, False, 18), (32768, 1, True, 17),
+                                            (262144, 1, False, 21), (262144, 2, False, 24)):
+        args = ["--tp", "2", "--context", str(context), "--seqs", str(seqs)] + (["--mtp"] if mtp else [])
+        pinned, _ = _pinned_default(*args)
+        assert pinned % (1 << 30) == 0 and pinned >= (offloaded + 2) * layer > pinned - (1 << 30)
+    assert _pinned_default("--tp", "1", "--context", "32768")[0] == 68 << 30  # 49 + 2 layers
+    assert _pinned_default("--tp", "2", "--context", "262144", "--host-gib", "32")[0] == (31 + 32) << 30
+    explained = _pinned_default("--tp", "2", "--context", "262144", "--explain")[1]
+    assert "21 offloaded layers" in explained
+    # the bound: a 64 GiB host gets at most 32 GiB, with a note on stderr
+    bounded, note = _pinned_default("2", "262144", "2", "0", "32", mem_total_kib=64 << 20)
+    assert bounded == 32 << 30 and "half the host RAM" in note
+    assert _pinned_default("2", "32768", "1", "0", "0", mem_total_kib=256 << 20)[0] == 24 << 30
 
 
 # -- the device's save queue (ttnn faked: the calls in order) -------------------------------------------------------

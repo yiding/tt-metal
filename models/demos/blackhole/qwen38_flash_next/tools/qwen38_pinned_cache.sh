@@ -1,0 +1,100 @@
+#!/bin/bash
+# SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+#
+# The default TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES of a TP1 / TP2 launch (M4 W39), derived from the build.
+#
+#   qwen38_pinned_cache.sh --tp 1|2 --context N [--seqs B] [--mtp] [--host-gib G] [--explain]
+#       prints the byte count (--explain: the derivation on stderr too)
+#   source qwen38_pinned_cache.sh; qwen38_pinned_cache_bytes TP CONTEXT SEQS MTP(0|1) HOST_GIB
+#       the same as a shell function (run_qwen38_chat_server.sh and qwen38_vllm_serve.sh source it)
+#
+# The streamed prefill re-uploads every offloaded MoE layer per prompt from the BF4 cache's mmapped pages
+# (ttnn/bf4.py, Qwen38BF4PrefillStreamer): 1.416 GB per layer (4 groups x 353,894,400 B, at TP1 and TP2). The pins
+# must outlive a prompt: below the offloaded bytes the LRU evicts and re-pins every layer every prompt (uploads at
+# ~10 GB/s host-blocked instead of ~30 GB/s: W38 measured 1.42-1.56 s per prompt on the 262k build, 21 offloaded
+# layers = 29.7 GB, under the old fixed 24 GiB; 4k TTFT 3.2 -> 2.2 s with the cache above them).
+#
+# The residency map itself is decided in the process after the dense build (ttnn/hybrid.py plan_residency: free DRAM
+# less the build's state, traces and workspace), so the launcher takes the offloaded count from the build:
+#   TP2, by the tokens the build allocates per process (allocated context x sequences), measured on q38fn/main
+#   1c0ad821 (two p150): 32k x 1 -> 16 offloaded (32 resident), 32k x 2 -> 18 (30), 262k x 1 -> 21 (27),
+#   262k x 2 -> 24 (24); the buckets in between take the next measured point's count, 131k the 262k one less one.
+#   With MTP the MTP layer's MoE takes a resident slot (+1 offloaded: 32k MTP 31 resident + the MTP layer).
+#   TP1: every layer (48 backbone + the MTP layer; TP1 keeps ~11 resident at 32k).
+# plus a margin of 2 layers (a residency that moves by a layer or two still fits), rounded up to a GiB; plus the TT
+# host-swap KV connector's host_gib (its host entries are pinned through the same cache); bounded by half the host's
+# RAM (MemTotal: 251 GB on the reference host; the experts' page cache, the CPU MoE and vLLM need the rest).
+# An explicit TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES in the environment wins over all of this (the launchers keep it).
+#
+# The cache limit is an LRU bound, not an allocation: only what is uploaded gets pinned (the offloaded layers' pages
+# and the connector's entries), so a margin costs no memory by itself.
+
+QWEN38_EXPERT_LAYER_BYTES=$((4 * 353894400))
+QWEN38_PINNED_MARGIN_LAYERS=2
+
+qwen38_offloaded_layers() {  # TP CONTEXT SEQS MTP -> the build's offloaded MoE layers (estimate, see above)
+    local tp=$1 context=$2 seqs=$3 mtp=$4 tokens offloaded
+    if [[ "$tp" == 1 ]]; then
+        echo 49
+        return
+    fi
+    tokens=$((context * seqs))
+    if ((tokens <= 32768)); then
+        offloaded=16
+    elif ((tokens <= 65536)); then
+        offloaded=18
+    elif ((tokens <= 131072)); then
+        offloaded=20
+    elif ((tokens <= 262144)); then
+        offloaded=21
+    elif ((tokens <= 524288)); then
+        offloaded=24
+    else
+        offloaded=48
+    fi
+    ((mtp)) && offloaded=$((offloaded + 1))
+    ((offloaded > 49)) && offloaded=49
+    echo "$offloaded"
+}
+
+qwen38_pinned_cache_bytes() {  # TP CONTEXT SEQS MTP(0|1) HOST_GIB -> bytes
+    local tp=$1 context=$2 seqs=${3:-1} mtp=${4:-0} host_gib=${5:-0}
+    local offloaded experts gib total mem_kib bound
+    offloaded=$(qwen38_offloaded_layers "$tp" "$context" "$seqs" "$mtp")
+    experts=$(((offloaded + QWEN38_PINNED_MARGIN_LAYERS) * QWEN38_EXPERT_LAYER_BYTES))
+    gib=$(((experts + (1 << 30) - 1) >> 30))
+    total=$(((gib + host_gib) << 30))
+    mem_kib=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo 2>/dev/null || true)
+    if [[ "$mem_kib" =~ ^[0-9]+$ ]]; then
+        bound=$((((mem_kib << 10) / 2) >> 30 << 30))
+        if ((total > bound)); then
+            echo "qwen38_pinned_cache: ${total} B (${offloaded} offloaded layers + ${QWEN38_PINNED_MARGIN_LAYERS} margin = ${gib} GiB, host_gib ${host_gib}) exceeds half the host RAM; bounded to ${bound} B" >&2
+            total=$bound
+        fi
+    fi
+    if [[ -n "${QWEN38_PINNED_EXPLAIN:-}" ]]; then
+        echo "qwen38_pinned_cache: TP${tp} context ${context} x ${seqs} seqs mtp ${mtp}: ${offloaded} offloaded layers + ${QWEN38_PINNED_MARGIN_LAYERS} margin x ${QWEN38_EXPERT_LAYER_BYTES} B = ${gib} GiB, + host_gib ${host_gib} -> ${total} B" >&2
+    fi
+    echo "$total"
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    set -euo pipefail
+    tp= context= seqs=1 mtp=0 host_gib=0
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --tp) tp=${2-}; shift 2 ;;
+            --context) context=${2-}; shift 2 ;;
+            --seqs) seqs=${2-}; shift 2 ;;
+            --mtp) mtp=1; shift ;;
+            --host-gib) host_gib=${2-}; shift 2 ;;
+            --explain) export QWEN38_PINNED_EXPLAIN=1; shift ;;
+            *) echo "usage: qwen38_pinned_cache.sh --tp 1|2 --context N [--seqs B] [--mtp] [--host-gib G] [--explain]" >&2; exit 2 ;;
+        esac
+    done
+    [[ "$tp" == 1 || "$tp" == 2 ]] || { echo "qwen38_pinned_cache.sh: --tp must be 1 or 2" >&2; exit 2; }
+    [[ "$context" =~ ^[0-9]+$ && "$seqs" =~ ^[0-9]+$ && "$host_gib" =~ ^[0-9]+$ ]] \
+        || { echo "qwen38_pinned_cache.sh: --context, --seqs and --host-gib take integers" >&2; exit 2; }
+    qwen38_pinned_cache_bytes "$tp" "$context" "$seqs" "$mtp" "$host_gib"
+fi

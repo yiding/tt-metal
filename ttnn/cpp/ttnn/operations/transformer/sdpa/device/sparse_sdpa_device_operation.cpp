@@ -280,7 +280,8 @@ ttsl::hash::hash_t SparseSDPAOperation::compute_program_hash(const SparseSDPAPar
         t.indices.dtype(),
         t.attention_sink,
         attrs.worker_core_grid,
-        attrs.key_splits);
+        attrs.key_splits,
+        attrs.stage_rows_per_core);
 }
 
 Tensor sparse_sdpa(
@@ -296,7 +297,9 @@ Tensor sparse_sdpa(
     std::optional<BlockCyclicLayout> block_cyclic,
     const std::optional<Tensor>& attention_sink,
     const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids,
-    std::optional<uint32_t> num_key_splits) {
+    std::optional<uint32_t> num_key_splits,
+    std::optional<uint32_t> kv_l1_stage_rows,
+    std::optional<uint32_t> kv_valid_rows) {
     using OperationType = ttnn::prim::SparseSDPAOperation;
     // Validated (non-empty, inside the first subdevice) in validate_non_hashed, on every dispatch.
     auto* device = q.device();
@@ -315,6 +318,15 @@ Tensor sparse_sdpa(
             key_splits = 1;
         }
     }
+    // L1 KV staging: the requested rows (at most the cache length) dealt over the worker cores, for one-core-per-token
+    // programs on a plain (unscaled, natural-order) cache; anything else runs unstaged.
+    uint32_t stage_rows_per_core = 0;
+    if (kv_l1_stage_rows.value_or(0) > 0 && key_splits == 1 && kv_format != transformer::SparseKVFormat::SCALED_FP8 &&
+        !block_cyclic.has_value()) {
+        const uint32_t num_cores = worker_core_grid.num_cores();
+        const uint32_t rows = std::min(kv_l1_stage_rows.value(), kv.logical_shape()[2]);
+        stage_rows_per_core = std::max(2u, (rows + num_cores - 1) / num_cores);
+    }
     return ttnn::device_operation::launch<OperationType>(
         OperationType::operation_attributes_t{
             .scale = scale,
@@ -326,6 +338,8 @@ Tensor sparse_sdpa(
             .block_cyclic = block_cyclic,
             .worker_core_grid = worker_core_grid,
             .key_splits = key_splits,
+            .stage_rows_per_core = stage_rows_per_core,
+            .kv_valid_rows = kv_valid_rows,
         },
         OperationType::tensor_args_t{
             .q = q,

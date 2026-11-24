@@ -12,11 +12,33 @@ namespace sparse_sdpa {
 
 // Uniform dispatch values precede tensor-accessor metadata in each kernel's common arguments.
 namespace reader_common_arg {
-enum : uint32_t { Q_ADDRESS, KV_ADDRESS, INDICES_ADDRESS, KV_BATCH_PAGE_OFFSET, END };
+enum : uint32_t { Q_ADDRESS, KV_ADDRESS, INDICES_ADDRESS, KV_BATCH_PAGE_OFFSET, STAGE_BASE, STAGE_ROWS, END };
 }
 namespace writer_common_arg {
-enum : uint32_t { OUTPUT_ADDRESS, KV_ADDRESS, KV_BATCH_PAGE_OFFSET, ATTENTION_SINK_ADDRESS, END };
+enum : uint32_t {
+    OUTPUT_ADDRESS,
+    KV_ADDRESS,
+    KV_BATCH_PAGE_OFFSET,
+    ATTENTION_SINK_ADDRESS,
+    STAGE_BASE,
+    STAGE_ROWS,
+    END
+};
 }
+
+// L1 KV staging (opt-in, one-core-per-token programs on a plain KV cache): before any token runs, every worker core
+// copies its share of a window of cache rows [STAGE_BASE, STAGE_BASE + STAGE_ROWS) from DRAM into an L1 buffer at the
+// same address on every core, the rows dealt round-robin (window row r lives on core r % N in slot r / N, N the
+// worker cores, at most STAGE_ROWS_PER_CORE slots), so the consecutive keys a chunk reads come from different cores;
+// then the cores meet at a barrier (every reader and writer increments a counter on the first core, which then
+// releases all of them). The K gather then reads a key inside the window from its owner's L1 over the NoC instead of
+// DRAM; keys outside it still come from DRAM. The staged rows are exact copies, so the gathered bytes (and the
+// compute) are unchanged: only where they are read from. The common args STAGE_BASE / STAGE_ROWS are dispatch values;
+// the owner cores' packed NoC coordinates (x | y << 16) follow each kernel's tensor-accessor common args.
+namespace stage {
+constexpr uint32_t COORD_SHIFT = 16;
+constexpr uint32_t COORD_MASK = 0xFFFFu;
+}  // namespace stage
 
 constexpr uint32_t SCALE_BLOCK_WIDTH = 128;
 constexpr uint32_t PACKED_FIELD_ADDRESS_UNIT_BYTES = 16;
@@ -122,6 +144,12 @@ enum : uint32_t {
     CB_KREQ,
     CB_KACK,
     KEY_SPLITS,
+    STAGE,             // 1: L1 KV staging on (see namespace stage)
+    STAGE_ROWS_PER_CORE,  // the staging buffer's rows (slots) per core
+    CB_STAGE,          // the staging buffer (its base address only; not used as a FIFO)
+    STAGE_NUM_CORES,      // owner cores N (the worker grid's cores, in factory order)
+    STAGE_COUNT_SEMAPHORE,  // on the first core: arrivals (2 per core: reader + writer)
+    STAGE_GO_SEMAPHORE,     // on every core: set by the first core once every slice is staged
     END,
 };
 }  // namespace reader_ct_arg
@@ -157,6 +185,12 @@ enum : uint32_t {
     CB_RECV_SUM,
     CB_RECV_OUT,
     SPLIT_SEMAPHORE,
+    STAGE,
+    STAGE_ROWS_PER_CORE,
+    CB_STAGE,
+    STAGE_NUM_CORES,
+    STAGE_COUNT_SEMAPHORE,
+    STAGE_GO_SEMAPHORE,
     END,
 };
 }  // namespace writer_ct_arg
@@ -207,9 +241,19 @@ enum : uint32_t {
 };
 }  // namespace compute_ct_arg
 
-// Per-core runtime args: {tok_start, tok_count}, plus in key-split mode {split index, parent NOC x, parent NOC y}.
+// Per-core runtime args: {tok_start, tok_count}, plus in key-split mode {split index, parent NOC x, parent NOC y}, or
+// with L1 KV staging (never together with key splits) {this core's owner index, first core's NOC x, NOC y}.
 namespace core_arg {
-enum : uint32_t { TOK_START = 0, TOK_COUNT, SPLIT_INDEX, PARENT_NOC_X, PARENT_NOC_Y };
+enum : uint32_t {
+    TOK_START = 0,
+    TOK_COUNT,
+    SPLIT_INDEX,
+    PARENT_NOC_X,
+    PARENT_NOC_Y,
+    STAGE_CORE_INDEX = SPLIT_INDEX,
+    STAGE_FIRST_NOC_X = PARENT_NOC_X,
+    STAGE_FIRST_NOC_Y = PARENT_NOC_Y,
+};
 }
 
 }  // namespace sparse_sdpa

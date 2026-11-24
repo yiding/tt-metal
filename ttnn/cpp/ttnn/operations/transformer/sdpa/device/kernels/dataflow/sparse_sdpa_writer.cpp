@@ -53,6 +53,15 @@ void kernel_main() {
     constexpr uint32_t cb_recv_sum = get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::CB_RECV_SUM);
     constexpr uint32_t cb_recv_out = get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::CB_RECV_OUT);
     constexpr uint32_t split_semaphore = get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::SPLIT_SEMAPHORE);
+    // L1 KV staging (sparse_sdpa_common.hpp namespace stage).
+    constexpr bool l1_stage = get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::STAGE) != 0;
+    constexpr uint32_t stage_rows_per_core =
+        get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::STAGE_ROWS_PER_CORE);
+    constexpr uint32_t cb_stage = get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::CB_STAGE);
+    constexpr uint32_t stage_num_cores = get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::STAGE_NUM_CORES);
+    constexpr uint32_t stage_count_semaphore =
+        get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::STAGE_COUNT_SEMAPHORE);
+    constexpr uint32_t stage_go_semaphore = get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::STAGE_GO_SEMAPHORE);
     constexpr auto out_args =
         TensorAccessorArgs<sparse_sdpa::writer_ct_arg::END, sparse_sdpa::writer_common_arg::END>();
     // kv carries a RUNTIME tensor shape (T dim in common runtime args), so its accessor spans both arg streams.
@@ -161,6 +170,41 @@ void kernel_main() {
     }
     constexpr uint32_t state_tile_bytes = tt::constants::TILE_HW * sizeof(uint16_t);  // bf16 running-state tiles
 
+    // L1 KV staging: copy the second half of this core's slots of the window, arrive at the barrier, and (when this
+    // core has tokens to gather for) wait for the release. The reader clears the go flag at its end.
+    static_assert(
+        !l1_stage || (key_splits == 1 && !scaled_kv && !block_cyclic), "L1 KV staging: plain one-core-per-token only");
+    sparse_sdpa::L1Stage stage{};
+    if constexpr (l1_stage) {
+        constexpr auto sink_args_any =
+            TensorAccessorArgs<kv_args.next_compile_time_args_offset(), kv_args.next_common_runtime_args_offset()>();
+        stage.base = get_common_arg_val<uint32_t>(sparse_sdpa::writer_common_arg::STAGE_BASE);
+        stage.rows = get_common_arg_val<uint32_t>(sparse_sdpa::writer_common_arg::STAGE_ROWS);
+        stage.l1_addr = experimental::CB(cb_stage).get_write_ptr();
+        stage.coords = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
+            get_common_arg_addr(sink_args_any.next_common_runtime_args_offset()));
+        const uint32_t core_index = get_arg_val<uint32_t>(sparse_sdpa::core_arg::STAGE_CORE_INDEX);
+        sparse_sdpa::stage_rows<stage_num_cores>(
+            noc,
+            kv,
+            stage,
+            core_index,
+            stage_rows_per_core / 2,
+            stage_rows_per_core,
+            k_row_bytes,
+            kv_batch_page_offset);
+        sparse_sdpa::stage_barrier(
+            noc,
+            get_arg_val<uint32_t>(sparse_sdpa::core_arg::STAGE_FIRST_NOC_X),
+            get_arg_val<uint32_t>(sparse_sdpa::core_arg::STAGE_FIRST_NOC_Y),
+            get_semaphore(stage_count_semaphore),
+            get_semaphore(stage_go_semaphore),
+            stage_num_cores,
+            stage.coords,
+            /*release=*/false,
+            /*wait=*/tok_count > 0);
+    }
+
     for (uint32_t tok = tok_start; tok < tok_start + tok_count; ++tok) {
         uint32_t nonempty = 1, local_chunks = 1;
         // K-gather phase: process this token's active chunks (reader signals per chunk; is_last ends the token).
@@ -203,8 +247,10 @@ void kernel_main() {
                     bc_sp,
                     bc_shard_stride_gap,
                     bc_slab_stride_gap,
-                    sparse_sdpa::K_TRID_RING>(
-                    noc, kv, dst_l1, idx_ptr, base, 0, split, k_row_bytes, kv_batch_page_offset);
+                    sparse_sdpa::K_TRID_RING,
+                    l1_stage,
+                    stage_num_cores>(
+                    noc, kv, dst_l1, idx_ptr, base, 0, split, k_row_bytes, kv_batch_page_offset, stage);
             }
             kack_cb.reserve_back(1);
             kack_cb.push_back(1);

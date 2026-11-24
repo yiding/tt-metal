@@ -65,6 +65,17 @@ enum class SparseKVFormat : uint8_t {
 // merged up a binomial tree in the running-state format (bf16 tiles), then normalized once. The result equals the
 // unsplit op up to accumulation order. Capped so S * splits fits the worker grid (and by the chunk count); None or
 // < 2 (or a cap below 2) runs the default one-core-per-token program.
+//
+// kv_l1_stage_rows: opt-in L1 KV staging for many query tokens (prefill), where every token gathers its keys from the
+// same cache region and the DRAM gather is the bottleneck. Before any token runs, the worker cores copy a window of up
+// to this many cache rows (at most the cache length; rounded up to a whole number per core) from DRAM into their L1,
+// dealt round-robin over the cores, and then read every selected key inside the window from its owner core's L1 over the NoC; keys
+// outside the window still come from DRAM. The gathered bytes and the compute are unchanged, so the output is bitwise
+// the unstaged op's. Costs (kv row bytes) x (rows per core) of L1 per core. Ignored by key-split programs, scaled FP8
+// caches and block-cyclic caches.
+// kv_valid_rows: a hint for the staged window's end (exclusive), e.g. the number of populated cache rows; the window
+// is the last kv_l1_stage_rows rows below it (default: the cache length T). Not part of the program: it can change
+// every call (and a stale value only moves the window).
 ttnn::Tensor sparse_sdpa(
     const ttnn::Tensor& q,
     const ttnn::Tensor& kv,
@@ -80,6 +91,8 @@ ttnn::Tensor sparse_sdpa(
     bool block_cyclic_cache_tp_sharded = false,
     const std::optional<ttnn::Tensor>& attention_sink = std::nullopt,
     const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids = std::nullopt,
-    std::optional<uint32_t> num_key_splits = std::nullopt);
+    std::optional<uint32_t> num_key_splits = std::nullopt,
+    std::optional<uint32_t> kv_l1_stage_rows = std::nullopt,
+    std::optional<uint32_t> kv_valid_rows = std::nullopt);
 
 }  // namespace ttnn::transformer

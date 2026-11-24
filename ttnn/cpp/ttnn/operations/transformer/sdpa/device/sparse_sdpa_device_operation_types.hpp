@@ -33,6 +33,15 @@ struct SparseSDPAParams {
     // Key splits per query token (flash-decode): 1 = one core per token (default). Resolved at launch from the
     // caller's num_key_splits, capped so S * key_splits fits the worker grid; compile-time (in the program hash).
     uint32_t key_splits = 1;
+    // L1 KV staging (kernels/sparse_sdpa_common.hpp namespace stage): the cache rows each worker core holds in L1, or
+    // 0 = off. Resolved at launch from the caller's kv_l1_stage_rows (one-core-per-token programs on a plain KV cache
+    // only); compile-time (in the program hash).
+    uint32_t stage_rows_per_core = 0;
+    bool has_l1_stage() const { return stage_rows_per_core != 0; }
+    // Where the staged window ends (exclusive): the caller's kv_valid_rows hint, else the cache length. A dispatch
+    // value (not hashed): the window is [max(0, end - window rows), end), clipped to the cache, and any key outside it
+    // is still read from DRAM, so a stale hint only costs speed.
+    std::optional<uint32_t> kv_valid_rows = std::nullopt;
 };
 
 struct SparseSDPAInputs {

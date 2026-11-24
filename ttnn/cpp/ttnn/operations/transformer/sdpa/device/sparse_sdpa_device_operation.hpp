@@ -62,6 +62,8 @@ Tensor sparse_sdpa(
     std::optional<BlockCyclicLayout> block_cyclic = std::nullopt,
     const std::optional<Tensor>& attention_sink = std::nullopt,
     const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids = std::nullopt,
-    std::optional<uint32_t> num_key_splits = std::nullopt);
+    std::optional<uint32_t> num_key_splits = std::nullopt,
+    std::optional<uint32_t> kv_l1_stage_rows = std::nullopt,
+    std::optional<uint32_t> kv_valid_rows = std::nullopt);
 
 }  // namespace ttnn::prim

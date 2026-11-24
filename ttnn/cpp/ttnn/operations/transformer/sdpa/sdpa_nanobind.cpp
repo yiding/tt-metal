@@ -436,6 +436,15 @@ void bind_sdpa(nb::module_& mod) {
                 partial softmax states are merged up a tree, then normalized once. Equal to the default up to
                 accumulation order. Capped so S * splits fits the core grid (and by TOPK / k_chunk_size); None or a
                 cap below 2 runs the default one-core-per-token program. Part of the program-cache key.
+            kv_l1_stage_rows (int, optional): opt-in L1 KV staging for many query tokens (prefill): before any token
+                runs, the worker cores copy a window of up to this many cache rows (at most T, rounded up to a whole
+                number per core) from DRAM into their L1, dealt round-robin, and gather every selected key inside the
+                window from its owner core's L1 over the NoC instead of DRAM (keys outside it still come from DRAM).
+                Bitwise the unstaged output. Costs (kv row bytes) x (rows per core) of L1 per core. Ignored with key
+                splits, scaled FP8 or block-cyclic caches. The rows per core are part of the program-cache key.
+            kv_valid_rows (int, optional): where the staged window ends (exclusive), e.g. the populated cache rows;
+                the window is the last kv_l1_stage_rows rows below it (default T). A per-call value (not part of
+                the program); a stale value only moves the window.
         Returns:
             ttnn.Tensor: [1, H, S, v_dim] ROW-MAJOR, DRAM interleaved; dtype matches q (bf16->bf16, fp8->fp8).
         )doc",
@@ -455,7 +464,9 @@ void bind_sdpa(nb::module_& mod) {
         nb::arg("block_cyclic_cache_tp_sharded") = false,
         nb::arg("attention_sink") = nb::none(),
         nb::arg("sub_core_grids") = nb::none(),
-        nb::arg("num_key_splits") = nb::none());
+        nb::arg("num_key_splits") = nb::none(),
+        nb::arg("kv_l1_stage_rows") = nb::none(),
+        nb::arg("kv_valid_rows") = nb::none());
 
     ttnn::bind_function<"sparse_sdpa_msa", "ttnn.transformer.">(
         mod,

@@ -63,6 +63,15 @@ void kernel_main() {
     constexpr uint32_t cb_kack = get_compile_time_arg_val(sparse_sdpa::reader_ct_arg::CB_KACK);
     // Key splits per token (1 = off: one core runs all of a token's chunks).
     constexpr uint32_t key_splits = get_compile_time_arg_val(sparse_sdpa::reader_ct_arg::KEY_SPLITS);
+    // L1 KV staging (sparse_sdpa_common.hpp namespace stage).
+    constexpr bool l1_stage = get_compile_time_arg_val(sparse_sdpa::reader_ct_arg::STAGE) != 0;
+    constexpr uint32_t stage_rows_per_core =
+        get_compile_time_arg_val(sparse_sdpa::reader_ct_arg::STAGE_ROWS_PER_CORE);
+    constexpr uint32_t cb_stage = get_compile_time_arg_val(sparse_sdpa::reader_ct_arg::CB_STAGE);
+    constexpr uint32_t stage_num_cores = get_compile_time_arg_val(sparse_sdpa::reader_ct_arg::STAGE_NUM_CORES);
+    constexpr uint32_t stage_count_semaphore =
+        get_compile_time_arg_val(sparse_sdpa::reader_ct_arg::STAGE_COUNT_SEMAPHORE);
+    constexpr uint32_t stage_go_semaphore = get_compile_time_arg_val(sparse_sdpa::reader_ct_arg::STAGE_GO_SEMAPHORE);
 
     // kv carries a RUNTIME tensor shape (its T dim is common runtime args, not compile-time), so its accessor
     // spans both the compile-time AND common-runtime arg streams. Thread both offsets through all three.
@@ -99,6 +108,32 @@ void kernel_main() {
     idx_cb.reserve_back(1);
     const uint32_t idx_l1 = idx_cb.get_write_ptr();
     volatile tt_l1_ptr uint32_t* idx_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(idx_l1);
+
+    // L1 KV staging: copy the first half of this core's slots of the window (the writer copies the second half), then
+    // wait until every core has staged its slice.
+    static_assert(
+        !l1_stage || (key_splits == 1 && !scaled_kv && !block_cyclic), "L1 KV staging: plain one-core-per-token only");
+    sparse_sdpa::L1Stage stage{};
+    if constexpr (l1_stage) {
+        stage.base = get_common_arg_val<uint32_t>(sparse_sdpa::reader_common_arg::STAGE_BASE);
+        stage.rows = get_common_arg_val<uint32_t>(sparse_sdpa::reader_common_arg::STAGE_ROWS);
+        stage.l1_addr = experimental::CB(cb_stage).get_write_ptr();
+        stage.coords = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
+            get_common_arg_addr(idx_args.next_common_runtime_args_offset()));
+        const uint32_t core_index = get_arg_val<uint32_t>(sparse_sdpa::core_arg::STAGE_CORE_INDEX);
+        sparse_sdpa::stage_rows<stage_num_cores>(
+            noc, kv, stage, core_index, 0, stage_rows_per_core / 2, k_row_bytes, kv_batch_page_offset);
+        sparse_sdpa::stage_barrier(
+            noc,
+            get_arg_val<uint32_t>(sparse_sdpa::core_arg::STAGE_FIRST_NOC_X),
+            get_arg_val<uint32_t>(sparse_sdpa::core_arg::STAGE_FIRST_NOC_Y),
+            get_semaphore(stage_count_semaphore),
+            get_semaphore(stage_go_semaphore),
+            stage_num_cores,
+            stage.coords,
+            /*release=*/core_index == 0,
+            /*wait=*/true);
+    }
 
     for (uint32_t tok = tok_start; tok < tok_start + tok_count; ++tok) {
         // Q: H head-rows -> cb_q_rm.  Q is [1,H,S,576] row-major: row (h,tok) = page h*S+tok.
@@ -264,8 +299,10 @@ void kernel_main() {
                     bc_sp,
                     bc_shard_stride_gap,
                     bc_slab_stride_gap,
-                    sparse_sdpa::K_TRID_RING>(
-                    noc, kv, k_write_ptr, idx_ptr, base, half, valid, k_row_bytes, kv_batch_page_offset);
+                    sparse_sdpa::K_TRID_RING,
+                    l1_stage,
+                    stage_num_cores>(
+                    noc, kv, k_write_ptr, idx_ptr, base, half, valid, k_row_bytes, kv_batch_page_offset, stage);
                 kack_cb.wait_front(1);  // writer's half landed in cb_k_rm L1
                 kack_cb.pop_front(1);
                 // Zero-fill the sentinel suffix: masked-key scores become a defined 0 (compute adds -inf).
@@ -299,5 +336,10 @@ void kernel_main() {
                 mask_part_cb.push_back(1);
             }
         }
+    }
+    if constexpr (l1_stage) {
+        // Every RISC of this core has passed the release (the writer before its first gather, which this reader
+        // waited on), so the go flag can be cleared for the next dispatch.
+        noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(stage_go_semaphore)), 0);
     }
 }

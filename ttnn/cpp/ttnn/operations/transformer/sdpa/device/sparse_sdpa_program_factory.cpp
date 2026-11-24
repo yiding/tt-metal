@@ -53,8 +53,27 @@ enum SparseCB : uint32_t {
     cb_recv_max,        // key split: received partials, one slot per tree level (written by the child's writer)
     cb_recv_sum,
     cb_recv_out,
+    cb_stage,  // L1 KV staging: this core's slice of the staged cache window (base address only, not a FIFO)
     cb_count
 };
+
+namespace {
+// The staged window [base, base + rows) of an L1-staging program: it ends at the kv_valid_rows hint (else the cache
+// length T), clipped to T, and holds at most num_cores * rows-per-core rows.
+struct StageWindow {
+    uint32_t base = 0;
+    uint32_t rows = 0;
+};
+StageWindow stage_window(const SparseSDPAParams& attrs, uint32_t kv_T, uint32_t num_cores) {
+    if (!attrs.has_l1_stage()) {
+        return {};
+    }
+    const uint64_t capacity = static_cast<uint64_t>(num_cores) * attrs.stage_rows_per_core;
+    const uint32_t end = std::min(attrs.kv_valid_rows.value_or(kv_T), kv_T);
+    const uint32_t base = end > capacity ? end - static_cast<uint32_t>(capacity) : 0u;
+    return {base, end - base};
+}
+}  // namespace
 
 tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::create_descriptor(
     const SparseSDPAParams& attrs, const SparseSDPAInputs& t, Tensor& output) {
@@ -193,6 +212,32 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
         cb(cb_attention_sink, tile_bytes, Sqt, bf);
         cb(cb_sink_scratch, H * sizeof(uint16_t), 1, bf);
     }
+    // L1 KV staging: stage_rows_per_core cache rows (slots) per core, and the staging barrier's semaphores
+    // (arrivals on the first core, the release flag on every core).
+    const bool l1_stage = attrs.has_l1_stage();
+    TT_FATAL(
+        !l1_stage || (!split_keys && !scaled_kv && !attrs.has_block_cyclic()),
+        "sparse_sdpa: L1 KV staging needs a one-core-per-token program on a plain KV cache");
+    uint32_t stage_count_semaphore = 0, stage_go_semaphore = 0;
+    if (l1_stage) {
+        cb(cb_stage, k_row_bytes, attrs.stage_rows_per_core, native_kv_df);
+        stage_count_semaphore = static_cast<uint32_t>(desc.semaphores.size());
+        desc.semaphores.push_back(tt::tt_metal::SemaphoreDescriptor{
+            .id = stage_count_semaphore, .core_ranges = core_grid, .initial_value = 0});
+        stage_go_semaphore = static_cast<uint32_t>(desc.semaphores.size());
+        desc.semaphores.push_back(tt::tt_metal::SemaphoreDescriptor{
+            .id = stage_go_semaphore, .core_ranges = core_grid, .initial_value = 0});
+    }
+    // Owner cores' packed NoC coordinates, appended after each dataflow kernel's tensor-accessor common args.
+    std::vector<uint32_t> stage_coords;
+    if (l1_stage) {
+        stage_coords.reserve(num_cores);
+        for (const auto& core : cores) {
+            const CoreCoord noc = device->worker_core_from_logical_core(core);
+            stage_coords.push_back(
+                static_cast<uint32_t>(noc.x) | (static_cast<uint32_t>(noc.y) << ::sparse_sdpa::stage::COORD_SHIFT));
+        }
+    }
     uint32_t split_semaphore = 0;
     if (split_keys) {
         // Partials travel in the running-state format (bf16 tiles, like cb_max/sum/out).
@@ -238,6 +283,14 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
     reader_ct.insert(
         reader_ct.end(),
         {static_cast<uint32_t>(scaled_kv), v_dim, cb_k_scale_bcast, packed_page_bytes, cb_kreq, cb_kack, key_splits});
+    reader_ct.insert(
+        reader_ct.end(),
+        {static_cast<uint32_t>(l1_stage),
+         attrs.stage_rows_per_core,
+         cb_stage,
+         num_cores,
+         stage_count_semaphore,
+         stage_go_semaphore});
     TT_FATAL(
         reader_ct.size() == ::sparse_sdpa::reader_ct_arg::END,
         "sparse_sdpa reader compile-time argument layout is out of sync");
@@ -259,6 +312,14 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
     writer_ct.insert(writer_ct.end(), {static_cast<uint32_t>(use_attention_sink), cb_attention_sink, cb_sink_scratch});
     writer_ct.insert(
         writer_ct.end(), {key_splits, cb_part_out, cb_recv_max, cb_recv_sum, cb_recv_out, split_semaphore});
+    writer_ct.insert(
+        writer_ct.end(),
+        {static_cast<uint32_t>(l1_stage),
+         attrs.stage_rows_per_core,
+         cb_stage,
+         num_cores,
+         stage_count_semaphore,
+         stage_go_semaphore});
     TT_FATAL(
         writer_ct.size() == ::sparse_sdpa::writer_ct_arg::END,
         "sparse_sdpa writer compile-time argument layout is out of sync");
@@ -371,15 +432,25 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
     // 0 when not indexed (single [1,1,T,K_DIM]).
     const uint32_t kv_T = t.kv.logical_shape()[2];
     const uint32_t kv_batch_page_offset = attrs.cache_batch_idx.value_or(0) * kv_T;
-    reader_desc.emplace_common_runtime_args({q_buf, kv_buf, idx_buf, kv_batch_page_offset});
+    const StageWindow window = stage_window(attrs, kv_T, num_cores);
+    reader_desc.emplace_common_runtime_args({q_buf, kv_buf, idx_buf, kv_batch_page_offset, window.base, window.rows});
     writer_desc.emplace_common_runtime_args(
-        {out_buf, kv_buf, kv_batch_page_offset, use_attention_sink ? t.attention_sink->buffer() : nullptr});
+        {out_buf,
+         kv_buf,
+         kv_batch_page_offset,
+         use_attention_sink ? t.attention_sink->buffer() : nullptr,
+         window.base,
+         window.rows});
     TT_FATAL(
         reader_desc.common_runtime_args.size() == ::sparse_sdpa::reader_common_arg::END &&
             writer_desc.common_runtime_args.size() == ::sparse_sdpa::writer_common_arg::END,
         "sparse_sdpa common runtime argument layout is out of sync");
     reader_desc.common_runtime_args.insert(reader_desc.common_runtime_args.end(), reader_crt.begin(), reader_crt.end());
     writer_desc.common_runtime_args.insert(writer_desc.common_runtime_args.end(), writer_crt.begin(), writer_crt.end());
+    reader_desc.common_runtime_args.insert(
+        reader_desc.common_runtime_args.end(), stage_coords.begin(), stage_coords.end());
+    writer_desc.common_runtime_args.insert(
+        writer_desc.common_runtime_args.end(), stage_coords.begin(), stage_coords.end());
 
     if (split_keys) {
         for (uint32_t i = 0; i < num_cores; ++i) {
@@ -397,12 +468,19 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
             compute_desc.emplace_runtime_args(core, {tok, tok_count, split, px, py});
         }
     } else {
+        const CoreCoord first_noc = device->worker_core_from_logical_core(cores[0]);
         for (uint32_t i = 0; i < num_cores; ++i) {
             const auto& core = cores[i];
             uint32_t tok_start = i * base + std::min(i, extra);
             uint32_t tok_count = base + (i < extra ? 1u : 0u);
-            reader_desc.emplace_runtime_args(core, {tok_start, tok_count});
-            writer_desc.emplace_runtime_args(core, {tok_start, tok_count});
+            if (l1_stage) {
+                const auto fx = static_cast<uint32_t>(first_noc.x), fy = static_cast<uint32_t>(first_noc.y);
+                reader_desc.emplace_runtime_args(core, {tok_start, tok_count, i, fx, fy});
+                writer_desc.emplace_runtime_args(core, {tok_start, tok_count, i, fx, fy});
+            } else {
+                reader_desc.emplace_runtime_args(core, {tok_start, tok_count});
+                writer_desc.emplace_runtime_args(core, {tok_start, tok_count});
+            }
             compute_desc.emplace_runtime_args(core, {tok_start, tok_count});
         }
     }
@@ -435,6 +513,13 @@ void SparseSDPAOperation::SparseSDPAProgramFactory::override_runtime_arguments(
     writer_args[::sparse_sdpa::writer_common_arg::KV_BATCH_PAGE_OFFSET] = offset;
     writer_args[::sparse_sdpa::writer_common_arg::ATTENTION_SINK_ADDRESS] =
         t.attention_sink.has_value() ? t.attention_sink->mesh_buffer().address() : 0u;
+    // The staged window follows the kv_valid_rows hint and the cache length, neither of which is hashed.
+    const StageWindow window =
+        stage_window(operation_attributes, t.kv.logical_shape()[2], operation_attributes.worker_core_grid.num_cores());
+    reader_args[::sparse_sdpa::reader_common_arg::STAGE_BASE] = window.base;
+    reader_args[::sparse_sdpa::reader_common_arg::STAGE_ROWS] = window.rows;
+    writer_args[::sparse_sdpa::writer_common_arg::STAGE_BASE] = window.base;
+    writer_args[::sparse_sdpa::writer_common_arg::STAGE_ROWS] = window.rows;
 }
 
 }  // namespace ttnn::prim

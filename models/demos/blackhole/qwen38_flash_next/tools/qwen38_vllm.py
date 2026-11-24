@@ -702,6 +702,10 @@ class Qwen38PartialPrefill:
     stops: tuple[int, ...]
     chunked: bool
     block_ids: tuple[int, ...] | None = None
+    # M4 W30: the reused prefix's pages still in the blocks the chain's table held (the old ids, page order) while
+    # vLLM has not yet given the request a block for every one of them (its first chunk's list is shorter than the
+    # reuse): they move, and the request's ids become the table, at the first chunk whose list covers them
+    deferred: tuple[int, ...] | None = None
     chunks: int = 0
     chunked_rows: int = 0
     seconds: float = 0.0
@@ -1043,8 +1047,11 @@ class Qwen38VLLMSequence:
         if self.prefix_reuse and not self.failed and not self.stale:
             common, reuse = session.reusable_prefix(tokens, ())
         swap_restore = self._swap_wants(common, reuse, block_ids)
+        deferred = None
         if block_ids is not None and not swap_restore:
-            common, reuse = self._rebind_blocks(common, reuse, block_ids)
+            deferred = self._deferred_pages(common, reuse, block_ids)
+            if deferred is None:
+                common, reuse = self._rebind_blocks(common, reuse, block_ids)
         snapshot_before = session.snapshot
         self.row_token = None
         restored = None
@@ -1069,13 +1076,7 @@ class Qwen38VLLMSequence:
             schedule = restored[2]
         else:
             schedule = "forced-tail"
-        from models.demos.blackhole.qwen38_flash_next.tools.qwen38_chat_session import alignment_steps
-
-        chunked = session.chunk_prefill_rows(suffix - 1) >= CHUNK_PREFILL_MIN_ROWS
-        window = (common, suffix - 1)
-        stops: tuple[int, ...] = ()
-        if chunked and (alignment_steps(*window) == 0 or not self.defer_alignment):
-            stops = tuple(sorted(stop for stop in self._split_points(*window, None) if stop < len(tokens) - 1))
+        window, stops, chunked = self._partial_plan(tokens, common)
         partial = Qwen38PartialPrefill(
             tokens=tokens,
             chunk_end=chunk_end,
@@ -1086,9 +1087,47 @@ class Qwen38VLLMSequence:
             stops=stops,
             chunked=chunked,
             block_ids=None if block_ids is None else tuple(int(b) for b in block_ids),
+            deferred=deferred,
         )
         self.partial = partial
         return partial
+
+    def _partial_plan(self, tokens: tuple[int, ...], common: int) -> tuple[tuple[int, int], tuple[int, ...], bool]:
+        """A partial prompt's plan from ``common``: its ``window``, the ``stops`` an intermediate chunk may stop at and
+        whether its rows are ``chunked`` (:class:`Qwen38PartialPrefill`)."""
+
+        from models.demos.blackhole.qwen38_flash_next.tools.qwen38_chat_session import alignment_steps
+
+        suffix = len(tokens) - common
+        chunked = self.session.chunk_prefill_rows(suffix - 1) >= CHUNK_PREFILL_MIN_ROWS
+        window = (common, suffix - 1)
+        stops: tuple[int, ...] = ()
+        if chunked and (alignment_steps(*window) == 0 or not self.defer_alignment):
+            stops = tuple(sorted(stop for stop in self._split_points(*window, None) if stop < len(tokens) - 1))
+        return window, stops, chunked
+
+    def _deferred_pages(self, common: int, reuse: str, block_ids: Sequence[int]) -> tuple[int, ...] | None:
+        """M4 W30: the reused prefix's pages (the chain table's old ids) when the first chunk's block list does not
+        cover them yet, so the move waits for the chunk whose list does (:meth:`_grow_blocks`); None when the move can
+        run now (:meth:`_rebind_blocks`) or the prefix cannot be reused.  Nothing is computed meanwhile: every
+        intermediate chunk ends below the reused prefix, and the batched adapters watch the old blocks (another
+        request handed one of them clears ``prefix_reuse`` for the request's next chunk)."""
+
+        chain = chain_paged_pools(self.chain)
+        if chain is None or reuse == "reset" or self.prefix_store is not None:
+            return None
+        pages = -(-common // chain.paging.page_size)
+        if pages <= len(block_ids):
+            return None
+        held = tuple(int(b) for b in chain.page_table.block_ids[:pages])
+        if qsa_paged.rebind_passes(held, held, pages) is None:  # the old ids lack a page (or hold the null block)
+            return None
+        logger.info(
+            "qwen38 paged pool: %d reused pages wait for the chunk that holds their blocks (%d given so far)",
+            pages,
+            len(block_ids),
+        )
+        return held
 
     def _grow_blocks(self, partial: Qwen38PartialPrefill, block_ids: Sequence[int] | None) -> None:
         """A later chunk's blocks: vLLM appends the new ones; the chain's table takes the longer list."""
@@ -1101,10 +1140,32 @@ class Qwen38VLLMSequence:
         held = partial.block_ids or ()
         if ids[: len(held)] != held:
             raise Qwen38VLLMError(f"vLLM moved a prefilling request's blocks: {held} then {ids[: len(held)]}")
+        partial.block_ids = ids
         chain = chain_paged_pools(self.chain)
+        if partial.deferred is not None:
+            if not self.prefix_reuse:
+                self._restart_partial(partial)  # another request was handed one of the old blocks
+            elif len(ids) >= len(partial.deferred):
+                pages = len(partial.deferred)
+                self._move_pages(qsa_paged.rebind_passes(partial.deferred, ids, pages), pages, ids)
+                partial.deferred = None
+            else:
+                return  # the table keeps the old ids: nothing reads or writes the request's blocks yet
         if chain is not None:
             chain.write(ids)
-        partial.block_ids = ids
+
+    def _restart_partial(self, partial: Qwen38PartialPrefill) -> None:
+        """M4 W30: a deferred prefix whose old blocks another request was handed: the prompt prefills from position 0
+        (its plan re-made from there; nothing was computed under the reuse)."""
+
+        logger.info(
+            "qwen38 paged pool: a block of the %d reused pages was handed to another request; prefilling anew",
+            len(partial.deferred or ()),
+        )
+        self.session.reset()
+        partial.deferred = None
+        partial.common, partial.reuse, partial.schedule = 0, "reset", "chunked"
+        partial.window, partial.stops, partial.chunked = self._partial_plan(partial.tokens, 0)
 
     def _advance_partial(self, partial: Qwen38PartialPrefill, target: int) -> None:
         """The chunked rows from the committed position to ``target`` (a pass boundary of the plan, or its end)."""
@@ -1115,6 +1176,8 @@ class Qwen38VLLMSequence:
         position = len(session.committed)
         if target <= position:
             return
+        if partial.deferred is not None:
+            raise Qwen38ChatChainError(f"rows from {position} computed before the reused pages moved")
         tokens = partial.tokens
         result = session._prefill_chunked(
             tokens[position:target], tokens[target], None, None, window=partial.window
@@ -1201,6 +1264,11 @@ class Qwen38VLLMSequence:
         if chain is None or block_ids is None or reuse == "reset":
             return True
         pages = -(-common // chain.paging.page_size)
+        if pages > len(block_ids):  # M4 W30: a first chunk's shorter list: the move waits (:meth:`_deferred_pages`)
+            if self.prefix_store is not None:
+                return False
+            held = chain.page_table.block_ids[:pages]
+            return qsa_paged.rebind_passes(held, held, pages) is not None
         return not pages or qsa_paged.rebind_passes(chain.page_table.block_ids, block_ids, pages) is not None
 
     def _swap_restore(self, token_ids: Sequence[int], block_ids: Sequence[int] | None) -> tuple[int, str, str] | None:
@@ -1368,6 +1436,15 @@ class Qwen38VLLMSequence:
             logger.info("qwen38 paged pool: the reused prefix's pages are not all held; prefilling anew")
             common, reuse = 0, "reset"
             passes = []
+        self._move_pages(passes, pages, block_ids)
+        chain.write(block_ids)
+        return common, reuse
+
+    def _move_pages(self, passes: Sequence[Sequence[tuple[int, int]]], pages: int, block_ids: Sequence[int]) -> None:
+        """:func:`qsa_paged.rebind_passes`' passes on every pool (the reused ``pages`` into the request's
+        ``block_ids``), then the prefix store's deferred zeroing."""
+
+        chain = chain_paged_pools(self.chain)
         if passes:
             started = self.clock()
             chain.copy_passes(passes)
@@ -1380,8 +1457,6 @@ class Qwen38VLLMSequence:
         if self.prefix_store is not None:
             written = {dst for pairs in passes for _, dst in pairs}
             self.prefix_store.flush(written=[int(b) for b in block_ids[:pages] if int(b) in written])
-        chain.write(block_ids)
-        return common, reuse
 
     def _begin(self, request: Any, *, prompt_tokens: int) -> None:
         sampling = getattr(self.chain, "sampling", None)

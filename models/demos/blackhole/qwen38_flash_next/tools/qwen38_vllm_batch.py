@@ -732,9 +732,9 @@ class Qwen38BatchForCausalLM(Qwen38ForCausalLM):
     def chain_prefix_reusable(self) -> bool:
         """Whether the chain's prefix (in :attr:`chain_blocks`) may serve the next prefill (always on flat lanes)."""
 
-        if not self.paged or self.chain_owner is None:
+        if not self.paged or (self.chain_owner is None and not self.chain_blocks):
             return True
-        if any(owner is self.chain_owner for owner in self.lanes.owners):
+        if self.chain_owner is not None and any(owner is self.chain_owner for owner in self.lanes.owners):
             return True
         return not self.chain_blocks_clobbered
 
@@ -855,8 +855,14 @@ class Qwen38BatchForCausalLM(Qwen38ForCausalLM):
                 # a chunk that ends before its prompt does: no token, no lane (the next chunk prefills on)
                 self.sequence.release()
                 if wholes is not None and self.sequence.partial is not None:
-                    # the chain's state is the prompt under way: no lane's prefix (its blocks are the request's own)
-                    self.chain_owner, self.chain_blocks, self.chain_blocks_clobbered = None, (), False
+                    deferred = self.sequence.partial.deferred
+                    if deferred is None:
+                        # the chain's state is the prompt under way: no lane's prefix (its blocks are the request's own)
+                        self.chain_owner, self.chain_blocks, self.chain_blocks_clobbered = None, (), False
+                    else:
+                        # M4 W30: the reused pages sit in the chain's old blocks until they move: watched (a lane
+                        # handed one of them clears the reuse at the request's next chunk)
+                        self.chain_blocks = tuple(deferred)
                 outputs.append(intermediate_output(route))
                 continue
             if route == "greedy":
@@ -965,7 +971,7 @@ class Qwen38BatchForCausalLM(Qwen38ForCausalLM):
             if page_table is None:
                 raise Qwen38VLLMError("a paged batched decode without vLLM's block table")
             paging = self.lanes.device.paging
-            chain_alive = any(owner is self.chain_owner for owner in self.lanes.owners)
+            chain_alive = self.chain_owner is not None and any(owner is self.chain_owner for owner in self.lanes.owners)
             for row in live:
                 ids = request_block_ids(page_table, paging, row)
                 self.lanes.sync_blocks(row_lane[row], ids)

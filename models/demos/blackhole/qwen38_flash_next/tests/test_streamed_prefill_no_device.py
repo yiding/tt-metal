@@ -213,7 +213,7 @@ def setup(monkeypatch):
     monkeypatch.setattr(
         streamed_module.qsa_module,
         "derive_qsa_chunk_inputs",
-        lambda scalar, constants, chunk, score_blocks=None: SimpleNamespace(
+        lambda scalar, constants, chunk, score_blocks=None, kv_valid_rows=None: SimpleNamespace(
             scalar=scalar, score_blocks=score_blocks, deallocate=lambda: None
         ),
     )
@@ -756,7 +756,7 @@ def test_runner_slab_score_widths_follow_the_position_and_the_open_override(monk
     monkeypatch.setattr(
         streamed_module.qsa_module,
         "derive_qsa_chunk_inputs",
-        lambda scalar, constants, chunk, score_blocks=None: (
+        lambda scalar, constants, chunk, score_blocks=None, kv_valid_rows=None: (
             widths.append((chunk, score_blocks)) or SimpleNamespace(deallocate=lambda: None)
         ),
     )
@@ -794,7 +794,7 @@ def test_width_warm_runs_the_width_dependent_selection_per_form_width_and_state_
     monkeypatch.setattr(streamed_module, "replicate_tensor_2d_mesh_mapper", lambda mesh: "replicate")
     derived: list = []
 
-    def derive(scalar, constants, chunk, score_blocks=None):
+    def derive(scalar, constants, chunk, score_blocks=None, kv_valid_rows=None):
         inputs = SimpleNamespace(chunk=chunk, score_blocks=score_blocks, freed=False)
         inputs.deallocate = lambda: setattr(inputs, "freed", True)
         derived.append(inputs)

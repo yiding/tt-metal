@@ -89,6 +89,9 @@ class FakeMesh:
     def dram_grid_size(self):
         return SimpleNamespace(x=8, y=1)
 
+    def compute_with_storage_grid_size(self):
+        return SimpleNamespace(x=11, y=10)
+
 
 @pytest.fixture
 def fake(monkeypatch):

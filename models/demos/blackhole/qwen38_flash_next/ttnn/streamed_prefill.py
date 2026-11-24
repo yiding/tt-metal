@@ -1005,6 +1005,7 @@ class Qwen38StreamedPrefill:
                             model.qsa_position_constants,
                             form.qsa_chunk_constants,
                             score_blocks=_score_blocks(model, item, getattr(self, "score_blocks_override", None)),
+                            kv_valid_rows=int(item.position) + item.rows,
                         )
                         if qsa
                         else None

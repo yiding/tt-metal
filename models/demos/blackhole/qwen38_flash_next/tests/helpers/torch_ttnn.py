@@ -756,9 +756,23 @@ def _rotary_embedding_hf(x, cos, sin, *, is_decode_mode, memory_config=None):
     return FakeTensor(results, x.dtype, x.layout)
 
 
-def _sparse_sdpa(q, kv, indices, v_dim, *, kv_format, scale, k_chunk_size, compute_kernel_config, num_key_splits=None):
+def _sparse_sdpa(
+    q,
+    kv,
+    indices,
+    v_dim,
+    *,
+    kv_format,
+    scale,
+    k_chunk_size,
+    compute_kernel_config,
+    num_key_splits=None,
+    kv_l1_stage_rows=None,
+    kv_valid_rows=None,
+):
     """Per head and query row: softmax(q . kv[idx] * scale) over the valid ids times kv[idx, :v_dim]. The key split
-    (num_key_splits) only reorders the device's accumulation; the fake computes the exact softmax either way."""
+    (num_key_splits) only reorders the device's accumulation; the fake computes the exact softmax either way. The L1
+    KV staging (kv_l1_stage_rows / kv_valid_rows) only changes where the device reads the rows from."""
 
     results = []
     for qs, kvs, ids in zip(q.torch_shards(), kv.torch_shards(), indices.torch_shards()):

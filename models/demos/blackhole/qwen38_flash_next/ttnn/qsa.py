@@ -214,6 +214,63 @@ def topk_row_splits(rows: int, role: str) -> int | None:
     return 32 if rows == 1 else 64
 
 
+# L1 KV staging of the prefill sparse_sdpa (W40; [[2026-11-24 - q38fn sparse sdpa]]): a one-core-per-row call of at
+# least ``QWEN38_SDPA_L1_STAGE_MIN_ROWS`` query rows passes ``kv_l1_stage_rows``, so the op's worker cores first copy a
+# window of cache rows into their L1 (``QWEN38_SDPA_L1_STAGE_KB`` per core) and gather every selected key inside it
+# from L1 instead of DRAM (the prefill call is bound by its DRAM gather: every slab row reads 2 MB of 1 KB rows from
+# the same region). Bitwise: only where the bytes come from changes. The window ends at ``kv_valid_rows``: the slab's
+# exclusive end P + rows (a paged cache: the pool rows of the request's pages, the physical span holding most of them),
+# a host hint the op does not hash (a stale one only costs speed); without one the window is staged only when the
+# whole cache fits. ``QWEN38_SDPA_L1_STAGE=0`` is the off switch.
+SDPA_L1_STAGE = os.environ.get("QWEN38_SDPA_L1_STAGE", "1") != "0"
+SDPA_L1_STAGE_KB = int(os.environ.get("QWEN38_SDPA_L1_STAGE_KB", "1024"))
+SDPA_L1_STAGE_MIN_ROWS = int(os.environ.get("QWEN38_SDPA_L1_STAGE_MIN_ROWS", "128"))
+
+
+def sdpa_l1_stage_window(
+    rows: int,
+    cache_rows: int,
+    row_bytes: int,
+    num_cores: int,
+    *,
+    valid_end: int | None,
+    page_row=None,
+    page_size: int | None = None,
+    stage_kb: int | None = None,
+    min_rows: int | None = None,
+) -> tuple[int | None, int | None]:
+    """``(kv_l1_stage_rows, kv_valid_rows)`` of a one-core-per-row sparse_sdpa over ``rows`` query rows on a cache of
+    ``cache_rows`` rows of ``row_bytes``; ``(None, None)`` leaves the call unstaged. ``valid_end`` is the logical
+    exclusive end of the written rows (None: unknown); ``page_row`` / ``page_size`` the request's host page-table row
+    when the cache is a paged pool (the window is then placed in pool rows)."""
+
+    stage_kb = SDPA_L1_STAGE_KB if stage_kb is None else int(stage_kb)
+    min_rows = SDPA_L1_STAGE_MIN_ROWS if min_rows is None else int(min_rows)
+    if not SDPA_L1_STAGE or stage_kb <= 0 or rows < min_rows:
+        return None, None
+    capacity = (stage_kb * 1024 // int(row_bytes)) * int(num_cores)
+    if capacity <= 0:
+        return None, None
+    if valid_end is None:
+        # no hint: the op places the window at the cache's end, useful only when the whole cache fits
+        return (capacity, None) if page_row is None and cache_rows <= capacity else (None, None)
+    valid_end = min(int(valid_end), int(cache_rows))
+    if page_row is None:
+        return capacity, valid_end
+    # paged: the request's pages [0, ceil(valid_end / page_size)) in pool rows; the window end that holds the most of
+    # them (a sliding window over the sorted pages; a fresh allocation is one contiguous run), the latest on ties
+    page_size = int(page_size)
+    pages = sorted({int(page_row[i]) for i in range(-(-valid_end // page_size))})
+    span = max(1, capacity // page_size)
+    best, best_end, lo = 0, pages[-1] + 1, 0
+    for hi, page in enumerate(pages):
+        while page - pages[lo] >= span:
+            lo += 1
+        if hi - lo + 1 >= best:  # ties: the later span (the causal tail every row reads)
+            best, best_end = hi - lo + 1, page + 1
+    return capacity, min(best_end * page_size, int(cache_rows))
+
+
 def sdpa_key_splits(rows: int, role: str | None = None) -> int | None:
     """sparse_sdpa's ``num_key_splits`` for ``rows`` query rows of a call-site ``role`` (``SDPA_SPLIT_ROLES``; None:
     only the master switch applies). None: the one-core-per-row program."""
@@ -1806,6 +1863,10 @@ class Qwen38TTNNQSAChunkInputs:
     # constants' ``arange_blocks_row`` cut to that width (UINT32 TILE ``[1,1,1,score_blocks]``; None at full width).
     score_blocks: int | None = None
     score_arange_row: Any = None
+    # The chunk's host exclusive end P + rows when its caller knows P (the streamed prefill's eager passes): the
+    # sparse_sdpa L1 staging window's end (:func:`sdpa_l1_stage_window`); None: unknown (the slab falls back to its
+    # score width's bound 4 * score_blocks).
+    kv_valid_rows: int | None = None
 
     def deallocate(self) -> None:
         _deallocate(
@@ -1939,6 +2000,7 @@ def derive_qsa_chunk_inputs(
     *,
     completed_blocks: int | None = None,
     score_blocks: int | None = None,
+    kv_valid_rows: int | None = None,
 ) -> Qwen38TTNNQSAChunkInputs:
     """:func:`derive_qsa_position_inputs` for the rows of a chunk: the same exact UINT32 ops on the
     same-shape templates, with ``P`` the only broadcast operand (``pos = row_index + P``).  The staging
@@ -2087,6 +2149,7 @@ def derive_qsa_chunk_inputs(
         topk_valid_lengths=topk_valid_lengths,
         score_blocks=score_blocks,
         score_arange_row=score_arange_row,
+        kv_valid_rows=None if kv_valid_rows is None else int(kv_valid_rows),
     )
     score_width = blocks if score_blocks is None else score_blocks
     for name, tensor, shape, dtype, layout in (
@@ -4850,14 +4913,25 @@ class Qwen38TTNNQSA:
         return topk_row_splits(rows, role)
 
     def _sparse_sdpa(
-        self, sparse_query, packed_kv_cache, sparse_indices, *, live_rows: int | None = None, role: str | None = None
+        self,
+        sparse_query,
+        packed_kv_cache,
+        sparse_indices,
+        *,
+        live_rows: int | None = None,
+        role: str | None = None,
+        kv_end: int | None = None,
+        state=None,
     ):
         """sparse_sdpa of the padded query over the packed cache rows the indices name; its ``[1, 32, rows,
         LOCAL_KV_WIDTH]`` ROW_MAJOR output holds every local group's V columns. Consumes ``sparse_query``.
 
         ``live_rows`` (the MTP verify's R): with the key split on, only the first R query rows go through sparse_sdpa
         (R rows x 8 cores instead of 32 rows x 3) and the output rows past R are zero. Those rows are
-        padding: their KV / compressed writes are masked off and no real row reads them."""
+        padding: their KV / compressed writes are masked off and no real row reads them.
+
+        ``kv_end`` (a prefill chunk's host P + rows, None when unknown) and ``state`` (its page table when paged) place
+        the L1 KV staging window of a one-core-per-row call (:func:`sdpa_l1_stage_window`)."""
 
         rows = sparse_query.shape[2]
         if role is None:
@@ -4878,6 +4952,10 @@ class Qwen38TTNNQSA:
             )
             _deallocate(live_output)
             return sparse_output
+        key_splits = sdpa_key_splits(rows, role)
+        stage_kwargs = {}
+        if key_splits is None:
+            stage_kwargs = self._sdpa_l1_stage_kwargs(rows, packed_kv_cache, kv_end, state)
         sparse_output = ttnn.transformer.sparse_sdpa(
             sparse_query,
             packed_kv_cache,
@@ -4887,10 +4965,31 @@ class Qwen38TTNNQSA:
             scale=HEAD_DIM**-0.5,
             k_chunk_size=ttnn.TILE_SIZE,
             compute_kernel_config=self.compute_config,
-            num_key_splits=sdpa_key_splits(rows, role),
+            num_key_splits=key_splits,
+            **stage_kwargs,
         )
         _deallocate(sparse_query)
         return sparse_output
+
+    def _sdpa_l1_stage_kwargs(self, rows: int, packed_kv_cache, kv_end: int | None, state) -> dict:
+        """sparse_sdpa's ``kv_l1_stage_rows`` / ``kv_valid_rows`` keywords of a one-core-per-row call (empty: unstaged)."""
+
+        if not SDPA_L1_STAGE:
+            return {}
+        grid = self.mesh_device.compute_with_storage_grid_size()
+        paged = state is not None and _qsa_state_paged(state)
+        stage_rows, valid_rows = sdpa_l1_stage_window(
+            rows,
+            _shape(packed_kv_cache)[2],
+            KV_ROW_WIDTH * 2,
+            grid.x * grid.y,
+            valid_end=kv_end,
+            page_row=state.paged.page_table.page_row if paged else None,
+            page_size=state.paged.paging.page_size if paged else None,
+        )
+        if stage_rows is None:
+            return {}
+        return {"kv_l1_stage_rows": stage_rows, "kv_valid_rows": valid_rows}
 
     @staticmethod
     def _local_attention_heads(sparse_output, rows: int):
@@ -7003,6 +7102,7 @@ class Qwen38TTNNQSA:
         sparse_query=None,
         qg_ws=None,
         live_rows: int | None = None,
+        kv_end: int | None = None,
     ):
         # q = [zeros | Q at its group's K columns] per local head over the rows, untilized, the zero heads appended
         # (_sparse_query) -- unless the fused main tail of the verify rows built it (``sparse_query``; ``query`` is None
@@ -7013,7 +7113,9 @@ class Qwen38TTNNQSA:
         _require_shape(sparse_query, (1, SPARSE_QUERY_HEADS, rows, KV_ROW_WIDTH), "padded sparse QSA query rows")
         if sparse_query.layout != ttnn.ROW_MAJOR_LAYOUT:
             raise RuntimeError(f"padded sparse QSA query rows must be ROW_MAJOR, got {tensor_metadata(sparse_query)}")
-        sparse_output = self._sparse_sdpa(sparse_query, state.packed_kv_cache, sparse_indices, live_rows=live_rows)
+        sparse_output = self._sparse_sdpa(
+            sparse_query, state.packed_kv_cache, sparse_indices, live_rows=live_rows, kv_end=kv_end, state=state
+        )
         if qg_ws is not None:
             # the verify tile under program 5 (qsa_rows_post_attention): the qg shard came instead of the chain's
             # gate.  The program serves the row-tile form it admits; any other form takes the chain's gate from it.
@@ -7154,7 +7256,12 @@ class Qwen38TTNNQSA:
         if hidden_tiles is not None:
             _deallocate(*hidden_tiles)
         self._write_packed_kv_chunk(state, chunk_state, key, value, chunk)
-        local_attention = self._sparse_value_attention_rows(query, gate, sparse_indices, state, constants)
+        kv_end = chunk.kv_valid_rows
+        if kv_end is None and chunk.score_blocks is not None:
+            kv_end = COMPRESS_RATIO * chunk.score_blocks
+        local_attention = self._sparse_value_attention_rows(
+            query, gate, sparse_indices, state, constants, kv_end=kv_end
+        )
         _deallocate(sparse_indices)
         output = self._project_output_rows(local_attention, full_hidden, constants)
         _deallocate(full_hidden)

@@ -208,6 +208,7 @@ def test_chunk_constants_and_inputs_declare_the_device_fields() -> None:
         "topk_valid_lengths",
         "score_blocks",
         "score_arange_row",
+        "kv_valid_rows",
     )
     assert CHUNK_BLOCKS == 8 and CHUNK_ROWS == 32 and CHUNK_ROWS % COMPRESS_RATIO == 0
 

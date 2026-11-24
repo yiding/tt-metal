@@ -58,11 +58,14 @@
 #     serve --speculative-config '{"method": "mtp", "num_speculative_tokens": 4}'
 # (offline: speculative_config={"method": "mtp", "num_speculative_tokens": 4} in the script's LLM(...)). Depth 4 only.
 # This script never adds it: MTP is off unless you pass it. It is the documented TP2 launch (above); at TP1 it is
-# optional. With MTP on, greedy and sampled requests (temperature > 0, top_k 1-32, no penalty, no logprobs) speculate;
-# a request with logprobs, a penalty or top_k unset / above 32 runs unspeculated on vLLM's host sampler (one-row steps,
-# MTP off for that request). Its logits differ from an MTP-off launch's by about a BF16 ulp, because the MTP layer's
-# experts move backbone layers 30-31 to the CPU at TP2 (same placement, QWEN38_RESIDENT_EXPERT_LAYERS=30 on the MTP-off
-# launch: bitwise equal). Prompt logprobs are refused on every launch.
+# optional. With MTP on, greedy and sampled requests (temperature > 0, top_k 1-32, no penalty, no logprobs) speculate
+# with device sampling. With --max-num-seqs 1, a request with logprobs, a penalty or top_k unset / above 32 runs
+# unspeculated on vLLM's host sampler (one-row steps, MTP off for that request). With --max-num-seqs 2-4 (MTP lanes),
+# logprobs and host-sampled requests speculate too: vLLM's accept walk decides that step from the verify rows' logits
+# (raw logprobs of those rows, as vLLM computes them for spec decode); grammars stay refused. Logits on an MTP launch
+# differ from an MTP-off launch's by about a BF16 ulp, because the MTP layer's experts move backbone layers 30-31 to
+# the CPU at TP2 (same placement, QWEN38_RESIDENT_EXPERT_LAYERS=30 on the MTP-off launch: bitwise equal). Prompt
+# logprobs are refused on every launch.
 
 set -euo pipefail
 

@@ -122,7 +122,12 @@ optional. With MTP on:
   take a DRAM slot, so at TP2 backbone layers 30-31 run their experts on the CPU (`hybrid_expert_residency` in the
   log), and the logits move by about a BF16 ulp (logprob differences up to ~0.2 seen; tokens can differ at a near
   tie). With the same placement (`QWEN38_RESIDENT_EXPERT_LAYERS=30` on the MTP-off launch) they are bitwise equal.
-  Prompt logprobs are refused on every launch.
+  Prompt logprobs are refused on every launch. That holds with `--max-num-seqs 1`. With `--max-num-seqs` 2-4 (the MTP
+  lanes) the plan also serves vLLM's `logits` accept mode: a logprobs request, and a sampled request vLLM keeps on its
+  host sampler (`top_k` unset or above 32, `min_p`), speculate too. A step that carries such a row verifies every
+  row's drafts on vLLM's accept walk over the verify rows' logits (its logprobs are the raw logprobs of those rows,
+  as vLLM computes them for spec decode), and the lanes draft again from its verdict. Grammars and token filters stay
+  refused with MTP at `--max-num-seqs` > 1.
 
 The OpenAI endpoints are vLLM's (`/v1/completions`, `/v1/chat/completions`); `--reasoning-parser qwen3` is set.
 

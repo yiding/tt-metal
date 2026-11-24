@@ -307,6 +307,10 @@ tt::tt_metal::ProgramDescriptor build_expert_rows_program_descriptor(
         {"cb_w", cb_w},
         {"cb_routing", cb_routing},
         {"cb_ctl", cb_ctl},
+        {"cb_rows", cb_rows},
+        {"cb_scratch", cb_scratch},
+        {"row_bytes", shape.hidden_size * kBf16Bytes},
+        {"chunk_piece_max", plan.chunk_piece_max},
         {"block_tiles", plan.block_tiles},
         {"weight_tile_bytes", weight_tile_bytes},
         {"block_slots", plan.block_slots},
@@ -360,6 +364,7 @@ tt::tt_metal::ProgramDescriptor build_expert_rows_program_descriptor(
     tt::tt_metal::TensorAccessorArgs(*tensor_args.expert_scores_tensor.buffer()).append_to(reader_ct_pos);
     tt::tt_metal::TensorAccessorArgs(*tensor_args.expert_mapping_tensor.buffer()).append_to(reader_ct_pos);
     tt::tt_metal::TensorAccessorArgs(*table_tensor.buffer()).append_to(reader_ct_pos);
+    tt::tt_metal::TensorAccessorArgs(*rows_tensor.buffer()).append_to(reader_ct_pos);
 
     tt::tt_metal::KernelDescriptor::NamedCompileTimeArgs writer_ct = {
         {"cb_activated", cb_activated},
@@ -496,6 +501,8 @@ tt::tt_metal::ProgramDescriptor build_expert_rows_program_descriptor(
              device_id,
              member.half_column ? 1u : 0u,
              member.half_output ? 1u : 0u});
+        reader_args.push_back(rows_tensor.buffer());
+        reader_args.append({member.first_output_tile, member.output_tiles});
         desc.kernels[kRowsReaderKernelIdx].emplace_runtime_args(member.core, reader_args);
 
         tt::tt_metal::KernelDescriptor::RTArgList writer_args;

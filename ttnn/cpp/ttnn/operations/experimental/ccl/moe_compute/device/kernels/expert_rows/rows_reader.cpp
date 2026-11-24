@@ -12,6 +12,9 @@
 // 2. Streams this core's W0/W1 column groups and W2 output groups of each job into cb_w in compute order, from
 //    moe_compute's prepared weight layout. Weight-stationary units are gate/up chunk-major, down group-major, each
 //    padded to the same number of CB blocks.
+// 3. Weight-stationary jobs: between weight reads, writes the job rows the compute packed into cb_rows to the row
+//    buffer as row-major rows (OutputRows), off the writer, which their x pieces and exchanges keep busy. With one row
+//    tile per job the writer writes them (rows_writer.cpp).
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/circular_buffer.h"
@@ -73,6 +76,8 @@ constexpr uint32_t hidden_tiles = get_named_compile_time_arg_val("hidden_tiles")
 constexpr uint32_t intermediate_tiles = get_named_compile_time_arg_val("intermediate_tiles");
 constexpr bool has_bias = get_named_compile_time_arg_val("has_bias") == 1;
 constexpr uint32_t ctl_words = get_named_compile_time_arg_val("ctl_words");
+constexpr uint32_t row_bytes = get_named_compile_time_arg_val("row_bytes");  // 2 hidden_size
+constexpr uint32_t chunk_piece_max = get_named_compile_time_arg_val("chunk_piece_max");
 // Weight-stationary job cost in host-scaled cycles (JobCycles): weight stream, compute per row tile of a held job, and
 // compute of a one-row-tile job.
 constexpr uint32_t deal_stream = get_named_compile_time_arg_val("deal_stream");
@@ -101,8 +106,10 @@ constexpr uint32_t gate_up_chunks = expert_rows::div_up(hidden_tiles, chunk_tile
 constexpr uint32_t single_chunks = expert_rows::div_up(hidden_tiles, single_chunk_tiles);
 constexpr uint32_t down_chunks = expert_rows::div_up(intermediate_tiles, w2_chunk_rows);
 constexpr uint32_t unit_blocks = weight_stationary ? chunk_blocks : 1;
-// one transaction id per block in flight, ids 1..NOC_MAX_TRANSACTION_ID
-constexpr uint32_t transaction_ids = block_slots < NOC_MAX_TRANSACTION_ID ? block_slots : NOC_MAX_TRANSACTION_ID;
+// one transaction id per block in flight, from 1; weight-stationary, the output rows' local copies take the last id
+constexpr uint32_t copy_trid = NOC_MAX_TRANSACTION_ID;
+constexpr uint32_t block_trids = weight_stationary ? copy_trid - 1 : NOC_MAX_TRANSACTION_ID;
+constexpr uint32_t transaction_ids = block_slots < block_trids ? block_slots : block_trids;
 static_assert(blocks_in_flight < transaction_ids, "blocks_in_flight < transaction_ids: one id per block in flight");
 
 // common args: source count, mapping row of each source, virtual x / y of the grid, mask of the program's cores, bank
@@ -1102,6 +1109,8 @@ struct ReadState {
         bank = new_bank;
         tiles = new_tiles;
     }
+    // the read command buffer was set up for other reads: the next block sets it again
+    FORCE_INLINE void invalidate() { tiles = 0; }
 };
 
 // `tiles` tiles of the cursor's unit to `dst` under one transaction id; a packet ends where the cursor's bank piece
@@ -1127,10 +1136,118 @@ FORCE_INLINE void read_block(StreamCursor& cursor, ReadState& state, uint32_t ds
     }
 }
 
+// bf16 tile geometry (expert_rows_common.h): a face row, a tile row (two faces side by side), a face, a tile
+constexpr uint32_t tile_rows = expert_rows::tile_rows;
+constexpr uint32_t face_row_bytes = expert_rows::face_columns * expert_rows::bf16_bytes;
+constexpr uint32_t row_faces = tile_rows / expert_rows::face_columns;
+constexpr uint32_t tile_row_bytes = row_faces * face_row_bytes;
+constexpr uint32_t face_bytes = expert_rows::face_rows * face_row_bytes;
+constexpr uint32_t output_row_stride = expert_rows::group_tiles * tile_row_bytes;  // staging bytes of one row
+
+// Byte offset of row `row` (0..31) of a bf16 tile in its left face; the row's right half is face_bytes further.
+FORCE_INLINE uint32_t tile_row_offset(uint32_t row) {
+    return ((row / expert_rows::face_rows) * row_faces) * face_bytes + (row % expert_rows::face_rows) * face_row_bytes;
+}
+
+// This core's output rows: the compute packs each job's output groups, per (output group, row tile) 4 bf16 tiles, into
+// cb_rows; each is untilized into the staging rows by local NoC copies under copy_trid and written row by row to the
+// row buffer. Switching the packer to pack_untilize per job between rows_compute.cpp's normal packs hangs relaunches
+// on Blackhole, so the untilize stays on a data-movement RISC; here it runs while the weight reads are in flight.
+template <typename RowsAccessor>
+struct OutputRows {
+    CircularBuffer cb_rows;
+    RowsAccessor row_buffer;
+    const GroupJobs& jobs;
+    uint32_t output_groups;
+    uint32_t first_output_tile;
+    uint32_t output_tiles;                             // real output tiles of this core
+    uint32_t staging;                                  // tile_rows rows of output_row_stride
+    uint32_t job = 0, output_group = 0, row_tile = 0;  // the next (output group, row tile) of rows
+    bool copying = false;                              // its local copies are in flight
+
+    // a core without output groups writes no rows; one-row-tile jobs' rows are the writer's
+    FORCE_INLINE bool done() const { return !weight_stationary || job == jobs.count || output_groups == 0; }
+
+    // One step that does not wait: the next rows' local copies once the compute packed them and the staging rows'
+    // previous writes left L1, or their row writes once the copies landed. True if it set up the read command buffer.
+    FORCE_INLINE bool poll(const Noc& noc) {
+        if (copying) {
+            if (noc.is_read_trid_flushed(copy_trid)) {
+                write_rows(noc);
+                copying = false;
+            }
+            return false;
+        }
+        if (done() || !cb_rows.pages_available_at_front(expert_rows::group_tiles) ||
+            !ncrisc_noc_nonposted_writes_sent(noc.get_noc_id())) {
+            return false;
+        }
+        copy_rows();
+        copying = true;
+        return true;
+    }
+
+    FORCE_INLINE uint32_t real_tiles() const {
+        constexpr uint32_t group_tiles = expert_rows::group_tiles;
+        return output_tiles - group_tiles * output_group < group_tiles ? output_tiles - group_tiles * output_group
+                                                                       : group_tiles;
+    }
+    FORCE_INLINE uint32_t real_rows() const {
+        const uint32_t rows = jobs.rows(job);
+        return rows - tile_rows * row_tile < tile_rows ? rows - tile_rows * row_tile : tile_rows;
+    }
+
+    // The rows of the front 4 tiles of cb_rows into the staging rows, under copy_trid.
+    __attribute__((noinline)) void copy_rows() {
+        const uint32_t tiles_addr = cb_rows.get_read_ptr();
+        const uint32_t tiles = real_tiles(), rows = real_rows();
+        // this core's own L1 as the read source
+        const uint64_t self = get_noc_addr(0);
+        noc_async_read_one_packet_set_state</*use_vc=*/true>(self, face_row_bytes, /*vc=*/0);
+        const uint32_t self_lo = (uint32_t)self;
+        noc_async_read_set_trid(copy_trid);
+        for (uint32_t group_tile = 0; group_tile < tiles; ++group_tile) {
+            for (uint32_t row = 0; row < rows; ++row) {
+                const uint32_t src = tiles_addr + group_tile * expert_rows::bf16_tile_bytes + tile_row_offset(row);
+                const uint32_t dst = staging + row * output_row_stride + group_tile * tile_row_bytes;
+                noc_async_read_one_packet_with_state_with_trid(self_lo, src, dst, copy_trid);
+                noc_async_read_one_packet_with_state_with_trid(
+                    self_lo, src + face_bytes, dst + face_row_bytes, copy_trid);
+            }
+        }
+        noc_async_read_set_trid(0);
+    }
+
+    // The staged rows to the row buffer; then on to the job's next row tile of this output group, its next output
+    // group, or the next job.
+    __attribute__((noinline)) void write_rows(const Noc& noc) {
+        cb_rows.pop_front(expert_rows::group_tiles);
+        const uint32_t first_row = jobs.first_row(job) + tile_rows * row_tile;
+        const uint32_t bytes = real_tiles() * tile_row_bytes, rows = real_rows();
+        const uint32_t column_offset = (first_output_tile + expert_rows::group_tiles * output_group) * tile_row_bytes;
+        for (uint32_t row = 0; row < rows; ++row) {
+            noc.async_write(
+                CoreLocalMem<uint32_t>(staging + row * output_row_stride),
+                row_buffer,
+                bytes,
+                {},
+                {.page_id = first_row + row, .offset_bytes = column_offset});
+        }
+        if (++row_tile == expert_rows::row_tiles_of(jobs.rows(job))) {
+            row_tile = 0;
+            if (++output_group == output_groups) {
+                output_group = 0;
+                ++job;
+            }
+        }
+    }
+};
+
 // The whole stream into cb_w: blocks_in_flight blocks in flight at most, one transaction id each; a block is pushed
-// once its reads landed.
+// once its reads landed. Output rows are written whenever the compute packed some, until the last.
+template <typename Rows>
 FORCE_INLINE void stream_weights(
-    const Noc& noc, CircularBuffer& cb_w, StreamCursor& cursor, uint32_t total_blocks, uint32_t bank) {
+    const Noc& noc, CircularBuffer& cb_w, StreamCursor& cursor, uint32_t total_blocks, uint32_t bank, Rows& rows) {
     const uint32_t weight_slots = cb_w.get_write_ptr();
     ReadState state;
     state.set(bank, packet_tiles);
@@ -1139,6 +1256,9 @@ FORCE_INLINE void stream_weights(
     uint32_t issued = 0, pushed = 0;
     while (pushed < total_blocks) {
         invalidate_l1_cache();  // cb_w's acks come from the compute, as in cb_reserve_back
+        if (rows.poll(noc)) {
+            state.invalidate();
+        }
         if (issued < total_blocks && issued - pushed < blocks_in_flight &&
             cb_w.pages_reservable_at_back(block_tiles * (issued - pushed + 1))) {
             const uint32_t tiles = cursor.left < block_tiles ? cursor.left : block_tiles;
@@ -1161,6 +1281,10 @@ FORCE_INLINE void stream_weights(
         }
     }
     noc_async_read_set_trid(0);
+    while (!rows.done()) {
+        invalidate_l1_cache();
+        rows.poll(noc);
+    }
 }
 
 }  // namespace
@@ -1169,10 +1293,13 @@ void kernel_main() {
     CircularBuffer cb_w(get_named_compile_time_arg_val("cb_w"));
     CircularBuffer cb_routing(get_named_compile_time_arg_val("cb_routing"));
     CircularBuffer cb_ctl(get_named_compile_time_arg_val("cb_ctl"));
+    CircularBuffer cb_rows(get_named_compile_time_arg_val("cb_rows"));
+    CircularBuffer cb_scratch(get_named_compile_time_arg_val("cb_scratch"));
     constexpr auto indices_args = TensorAccessorArgs<0>();
     constexpr auto scores_args = TensorAccessorArgs<indices_args.next_compile_time_args_offset()>();
     constexpr auto mapping_args = TensorAccessorArgs<scores_args.next_compile_time_args_offset()>();
     constexpr auto table_args = TensorAccessorArgs<mapping_args.next_compile_time_args_offset()>();
+    constexpr auto row_buffer_args = TensorAccessorArgs<table_args.next_compile_time_args_offset()>();
 
     uint32_t arg = 0;
     const uint32_t bank = get_arg_val<uint32_t>(arg++);  // this ring position's bank (its W2)
@@ -1191,6 +1318,10 @@ void kernel_main() {
     const uint32_t device_id = get_arg_val<uint32_t>(arg++);
     const bool half_column = get_arg_val<uint32_t>(arg++) == 1;
     const bool half_output = get_arg_val<uint32_t>(arg++) == 1;
+    const uint32_t row_buffer_addr = get_arg_val<uint32_t>(arg++);
+    const uint32_t first_output_tile = get_arg_val<uint32_t>(arg++);
+    const uint32_t output_tiles = get_arg_val<uint32_t>(arg++);  // real output tiles
+    const auto row_buffer = TensorAccessor(row_buffer_args, row_buffer_addr, row_bytes);
     const CommonArgs common = common_args();
     const bool root = core_index == 0;
 
@@ -1265,6 +1396,14 @@ void kernel_main() {
         .half_output = half_output};
     const uint32_t passes = 2 * jobs.count;
     StreamCursor cursor(jobs, groups, passes, w0_w1_addr, w2_addr, bank, common.piece_banks_arg);
-    stream_weights(noc, cb_w, cursor, stream_blocks(jobs, groups, passes), bank);
-    noc.async_write_barrier();  // the root's table block
+    OutputRows<decltype(row_buffer)> output_rows{
+        .cb_rows = cb_rows,
+        .row_buffer = row_buffer,
+        .jobs = jobs,
+        .output_groups = output_groups,
+        .first_output_tile = first_output_tile,
+        .output_tiles = output_tiles,
+        .staging = cb_scratch.get_write_ptr() + expert_rows::scratch_row_staging_offset(row_tiles, chunk_piece_max)};
+    stream_weights(noc, cb_w, cursor, stream_blocks(jobs, groups, passes), bank, output_rows);
+    noc.async_write_barrier();  // the root's table block and the output rows
 }

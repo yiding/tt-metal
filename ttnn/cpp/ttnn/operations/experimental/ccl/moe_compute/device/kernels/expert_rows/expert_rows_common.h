@@ -36,6 +36,20 @@ constexpr uint32_t face_columns = 16;
 
 __attribute__((always_inline)) constexpr uint32_t row_tiles_of(uint32_t rows) { return div_up(rows, tile_rows); }
 
+// A row of a bf16 tile and a whole bf16 tile, in bytes.
+constexpr uint32_t bf16_tile_row_bytes = tile_rows * bf16_bytes;
+constexpr uint32_t bf16_tile_bytes = tile_rows * bf16_tile_row_bytes;
+
+// cb_scratch (writer_scratch_bytes, moe_expert_rows_plan.cpp): rows_writer.cpp's x staging (tile_rows rows per row
+// tile, each the core's piece of an x chunk of at most piece_max tiles) and that piece as tiles, then rows_reader.cpp's
+// staging of one row tile of output rows. Byte offsets of the piece tiles and of the output staging:
+constexpr uint32_t scratch_piece_tiles_offset(uint32_t row_tiles, uint32_t piece_max) {
+    return tile_rows * row_tiles * piece_max * bf16_tile_row_bytes;
+}
+constexpr uint32_t scratch_row_staging_offset(uint32_t row_tiles, uint32_t piece_max) {
+    return scratch_piece_tiles_offset(row_tiles, piece_max) + piece_max * row_tiles * bf16_tile_bytes;
+}
+
 // Tiles per K row of a W0/W1 column group (W0 j, W1 j, W0 j + 1, W1 j + 1) and of a W2 output group. The last group of
 // a ring position can be half wide: a half block-column (W0 j, W1 j), or the last output group, two tiles wide.
 constexpr uint32_t group_tiles = moe_ring::W0_W1_BLOCK_TILES_W;

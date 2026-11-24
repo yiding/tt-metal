@@ -75,8 +75,9 @@ RoutingLayout routing_layout(
     return layout;
 }
 
-// The writer's scratch (cb_scratch): the x staging (tile_rows rows per row tile, each the core's piece of an x chunk of
-// at most piece_max tiles), that piece as tiles, and the staging of one row tile of output rows (one output group).
+// cb_scratch (expert_rows::scratch_row_staging_offset): the writer's x staging (tile_rows rows per row tile, each the
+// core's piece of an x chunk of at most piece_max tiles) and that piece as tiles, then the reader's staging of one row
+// tile of output rows (one output group).
 uint64_t writer_scratch_bytes(uint32_t row_tiles, uint32_t piece_max) {
     return uint64_t{expert_rows::tile_rows} * row_tiles * piece_max * kTileRowBytesBf16 +
            uint64_t{piece_max} * row_tiles * kTileBytesBf16 + expert_rows::tile_rows * kGroupTiles * kTileRowBytesBf16;

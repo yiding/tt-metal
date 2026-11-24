@@ -3,8 +3,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Second data-movement RISC of one expert group core. Per job it tilizes this core's piece of each x chunk into every
-// group core's cb_x, exchanges this core's activated tiles into every group core's cb_intermediate, and writes the
-// job's real output rows from cb_rows to the row buffer, all acknowledged before the kernel ends.
+// group core's cb_x, exchanges this core's activated tiles into every group core's cb_intermediate, and with one row
+// tile per job writes the job's real output rows from cb_rows to the row buffer, all acknowledged before the kernel
+// ends. Weight-stationary jobs' output rows leave from the reader instead (rows_reader.cpp's OutputRows), off this
+// RISC, which their x pieces and exchanges keep busy.
 // Slot reuse: with one row tile per job, a core sends job j's activated tiles only after it holds every core's tiles of
 // job j - 1, so every core has finished down(j - 3) and intermediate_slots >= 3 suffices. Weight-stationary slots are
 // reused only after every group core hands them back (credits).
@@ -281,8 +283,9 @@ struct IntermediateExchange {
     }
 };
 
-// A job's real output rows, untilized from the compute's bf16 tiles on this RISC, to the row buffer. Switching the
-// packer to pack_untilize per job between rows_compute.cpp's normal packs hangs relaunches on Blackhole.
+// A job's real output rows (one row tile per job), untilized from the compute's bf16 tiles on this RISC, to the row
+// buffer. Switching the packer to pack_untilize per job between rows_compute.cpp's normal packs hangs relaunches on
+// Blackhole.
 template <typename RowsAccessor>
 struct OutputRows {
     CircularBuffer cb_rows;
@@ -364,10 +367,10 @@ void kernel_main() {
     const uint32_t group_mask_arg = arg;
 
     // cb_scratch: [x staging: tile_rows row_tiles rows of piece_row_stride][piece tiles: chunk_piece_max x row_tiles]
-    // [output row staging: tile_rows rows of output_row_stride]
+    // [output row staging: tile_rows rows of output_row_stride] (expert_rows::scratch_row_staging_offset)
     const uint32_t x_staging = cb_scratch.get_write_ptr();
-    const uint32_t piece_tiles_addr = x_staging + tile_rows * row_tiles * piece_row_stride;
-    const uint32_t row_staging = piece_tiles_addr + chunk_piece_max * row_tiles * tile_bytes;
+    const uint32_t piece_tiles_addr = x_staging + expert_rows::scratch_piece_tiles_offset(row_tiles, chunk_piece_max);
+    const uint32_t row_staging = x_staging + expert_rows::scratch_row_staging_offset(row_tiles, chunk_piece_max);
     const auto x_tensor = TensorAccessor(x_args, x_addr, row_bytes);
     const auto row_buffer = TensorAccessor(row_buffer_args, row_buffer_addr, row_bytes);
     const uint32_t x_base = cb_x.get_write_ptr();
@@ -439,7 +442,7 @@ void kernel_main() {
         output_rows.write(jobs, job_count - 1);
     } else {
         // One stream of x chunks over all of this group's jobs. Once the first x_slots chunks of job j + 1 are in,
-        // drain down(j - 1)'s rows and exchange job j's activated tiles.
+        // exchange job j's activated tiles.
         uint32_t seq = 0;
         x_stream.build_piece(jobs, 0, 0);
         for (uint32_t job = 0; job < job_count; ++job) {
@@ -454,18 +457,11 @@ void kernel_main() {
                 }
                 x_stream.push_chunk(seq++);
                 if (chunk == trigger && job >= 1) {
-                    if (job >= 2) {
-                        output_rows.write(jobs, job - 2);
-                    }
                     intermediate.exchange(jobs, job - 1);
                 }
             }
         }
-        if (job_count >= 2) {
-            output_rows.write(jobs, job_count - 2);
-        }
         intermediate.exchange(jobs, job_count - 1);
-        output_rows.write(jobs, job_count - 1);
     }
     noc.async_full_barrier();
 }

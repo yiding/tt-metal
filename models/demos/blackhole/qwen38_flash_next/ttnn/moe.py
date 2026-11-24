@@ -662,6 +662,7 @@ class Qwen38TTNNMoE:
     # The host-routed form's persistent buffers (``prepare_host_routed``): the readback's zero padding, the routed
     # sum's device slot (this device's hidden shard, the host writes it each call) and the write's mesh mapper.
     host_routed_pad = None
+    _host_routed_pack = None  # the readback's dispatch (fused or composed), resolved on first use
     host_routed_input = None
     _host_routed_mapper = None
     # The prefill slab's dense linears (ttnn/prefill_dense) for the shared expert; the router and every decode linear
@@ -2188,8 +2189,19 @@ class Qwen38TTNNMoE:
     def _host_routed_readback(self, full_hidden, routing: Qwen38TTNNRouting):
         """One device tensor holding what the host needs, read in one transfer: ``[1, 1, rows, 2560 + 32]`` UINT16
         ROW_MAJOR = the gathered hidden's bf16 bits, the 10 scores' bf16 bits, the 10 indices, zero padding. The bits
-        travel as UINT16 because a bf16 view of the indices would be flushed as denormals (indices < 128); the
-        bit-cast of the hidden flushes only its bf16 denormals, which the device's own matmuls flush too."""
+        travel as UINT16 because a bf16 view of the indices would be flushed as denormals (indices < 128).
+
+        W32: one program (``fused/host_routed_pack``, the chain's bits) where it admits the tensors, else the chain
+        (``_host_routed_readback_composed``; ``QWEN38_FUSED_OFF=host_routed_pack``)."""
+
+        if self._host_routed_pack is None:
+            self._host_routed_pack = fused.resolve_admitted("host_routed_pack")
+        self.prepare_host_routed()
+        return self._host_routed_pack(self, full_hidden, routing)
+
+    def _host_routed_readback_composed(self, full_hidden, routing: Qwen38TTNNRouting):
+        """The readback as the ttnn chain: to_layout + bitcast of the hidden, the routing rows moved to DRAM (the
+        scores bit-cast), a four-way concat with the zero pad."""
 
         rows = self.rows
         dram = ttnn.DRAM_MEMORY_CONFIG

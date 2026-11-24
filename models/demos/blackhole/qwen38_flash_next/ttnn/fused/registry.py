@@ -54,6 +54,7 @@ DEFAULT_ON: frozenset[str] = frozenset(
         "candidate_row",
         "shared_expert",
         "moe_dense",
+        "host_routed_pack",
     }
 )
 
@@ -112,6 +113,11 @@ TP_ADMITTED["router_tail"] = frozenset({1, 2, 4})
 TP_ADMITTED["gr_read"] = frozenset({1, 2, 4})
 # gr_write: local hidden 2560/TP; rows 1 / 5 / 32.
 TP_ADMITTED["gr_write"] = frozenset({1, 2, 4})
+# host_routed_pack (W32): the host-routed MoE readback row (hidden bits + scores + indices + pad) as the chain's
+# untilize and one data-movement program, bitwise against the chain (tests/test_host_routed_pack_device.py: rows
+# 1/2/5/32, the model's width-sharded L1 hidden and DRAM, denormals / signed zeros / inf / NaN) on the 1- / 2- / 4-chip
+# simulators (TP-free: the replicated gathered hidden).
+TP_ADMITTED["host_routed_pack"] = frozenset({1, 2, 4})
 # gr_slab: the prefill slab read's norm and gate stretches (W26), bitwise vs the slab chain at TP2 / TP1
 # (tests/test_gr_slab_device.py; notes: 2026-11-23 - q38fn fused slab prep). TP4 keeps the chain (not validated).
 TP_ADMITTED["gr_slab"] = frozenset({1, 2})

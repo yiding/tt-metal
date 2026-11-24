@@ -40,6 +40,7 @@ from . import (
     gr_slab,
     gr_write,
     greedy_tail,
+    host_routed_pack,
     moe_post,
     mtp_accept,
     ple,

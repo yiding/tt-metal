@@ -6,7 +6,9 @@
 // 1. Routing: each core turns its share of the tokens into local (expert, token, score, k) entries with moe_compute's
 //    mapping rules, one per (token, k), and sends them to the root core (core 0). The root sorts them by local expert
 //    into the routing table, splits each expert's rows into jobs dealt to the expert groups, writes the table block to
-//    DRAM for the placement program, and signals the other cores to read the table back.
+//    DRAM for the placement program, and signals the other cores to read the table back. Prefill-sized calls build the
+//    same table in parallel instead (parallel_routing_table): the cores scan their per-expert counts, place their own
+//    entries, and only gather the result at the root.
 // 2. Streams this core's W0/W1 column groups and W2 output groups of each job into cb_w in compute order, from
 //    moe_compute's prepared weight layout. Weight-stationary units are gate/up chunk-major, down group-major, each
 //    padded to the same number of CB blocks.
@@ -502,7 +504,8 @@ FORCE_INLINE uint32_t build_routing_table(
     uint32_t capacity,
     const CommonArgs& common,
     uint32_t root_x,
-    uint32_t root_y) {
+    uint32_t root_y,
+    uint32_t entries_ready) {
     auto* ctl = reinterpret_cast<volatile tt_l1_ptr expert_rows::CtlHeader*>(routing + routing_ctl);
     tt_l1_ptr uint16_t* group_first_job =
         reinterpret_cast<tt_l1_ptr uint16_t*>(routing + routing_ctl + expert_rows::ctl_header_bytes);
@@ -515,7 +518,7 @@ FORCE_INLINE uint32_t build_routing_table(
         .row_tokens = reinterpret_cast<tt_l1_ptr uint16_t*>(routing + routing_table + table_block.row_tokens),
         .row_k = reinterpret_cast<tt_l1_ptr uint16_t*>(routing + routing_table + table_block.row_k),
         .jobs = reinterpret_cast<tt_l1_ptr JobRecord*>(routing + routing_jobs)};
-    Semaphore<>(sem_entries).wait_min(program_cores - 1);
+    Semaphore<>(sem_entries).wait_min(entries_ready);
     invalidate_l1_cache();
     count_expert_rows(table, routing, program_cores, area_bytes, capacity);
     lay_out_experts(table);
@@ -534,9 +537,10 @@ FORCE_INLINE uint32_t build_routing_table(
 }
 
 // Every other core: the ctl block, the jobs and the routed rows' tokens from the root. Returns the job count.
-FORCE_INLINE uint32_t read_routing_table(const Noc& noc, uint32_t routing, uint32_t root_x, uint32_t root_y) {
+FORCE_INLINE uint32_t
+read_routing_table(const Noc& noc, uint32_t routing, uint32_t root_x, uint32_t root_y, uint32_t table_ready) {
     auto* ctl = reinterpret_cast<volatile tt_l1_ptr expert_rows::CtlHeader*>(routing + routing_ctl);
-    Semaphore<>(sem_table).wait_min(1);
+    Semaphore<>(sem_table).wait_min(table_ready);
     noc.async_read(
         UnicastEndpoint{},
         CoreLocalMem<uint32_t>(routing + routing_ctl),
@@ -561,6 +565,338 @@ FORCE_INLINE uint32_t read_routing_table(const Noc& noc, uint32_t routing, uint3
             {});
         noc.async_read_barrier();
     }
+    return table_jobs;
+}
+
+// ---- the parallel routing table (prefill) ----
+// Every core counts its entries per local expert and sends the counts of each chunk of chunk_experts experts to the
+// chunk's owner, the chunk's index-th core of the program's core mask. An owner scans its chunk over the cores in core
+// (= token) order and returns to each core its exclusive prefix and the chunk's totals. Every core then knows where
+// each of its entries lands in the table: it writes them at their places in its own copy of the table block, sends
+// those runs to the root and lists (deals) the jobs itself. The root waits for every core's runs, writes the head,
+// signals the table ready and writes the block to DRAM; the other cores read the routed rows' tokens back. The table
+// equals the root path's: rows in core order, then entry order, per expert. Entries past an expert's `tokens` rows
+// (only with repeated expert ids) take the root path after the scan.
+constexpr uint32_t chunk_experts = 8;  // 16 B of u16 counts
+constexpr uint32_t owners = local_experts / chunk_experts;
+// an owner's inbox slot per core: counts (then prefix), totals, the sender's x and y
+constexpr uint32_t inbox_slot_bytes = 48;
+constexpr uint32_t message_bytes = 32;  // sent: counts, x / y; returned: prefix, totals
+// the jobs scratch (tokens * top_k job records) holds the inbox until the jobs are listed
+constexpr uint32_t jobs_scratch_bytes = tokens * top_k * expert_rows::job_record_bytes;
+constexpr uint32_t parallel_routing_min_entries = 1024;
+// the core's counts and the owners' replies take routing_expert_rows and routing_expert_first_rows, adjacent
+constexpr bool parallel_routing_capable =
+    local_experts % chunk_experts == 0 && root_counters_local &&
+    routing_expert_first_rows == routing_expert_rows + local_experts * expert_rows::u16_bytes &&
+    tokens * top_k >= parallel_routing_min_entries && owners >= 1;
+
+FORCE_INLINE uint32_t pack_xy(uint32_t x, uint32_t y) { return (x << 16) | y; }
+
+struct Owners {
+    uint32_t xy[owners > 0 ? owners : 1];
+    uint32_t mine = owners;  // the chunk this core owns; owners when none
+    bool root_owns = false;
+};
+
+// The first `owners` cores of the core mask. False when the program has fewer cores.
+FORCE_INLINE bool find_owners(Owners& found, const CommonArgs& common, uint32_t my_xy, uint32_t root_xy) {
+    uint32_t count = 0;
+    for (uint32_t word = 0; word < mask_words && count < owners; ++word) {
+        uint32_t bits = get_common_arg_val<uint32_t>(common.all_cores_mask_arg + word);
+        while (bits && count < owners) {
+            const uint32_t bit = __builtin_ctz(bits);
+            bits &= bits - 1;
+            const uint32_t core = word * 32 + bit;
+            const uint32_t xy = pack_xy(
+                get_common_arg_val<uint32_t>(common.virtual_x_arg + core / grid_h),
+                get_common_arg_val<uint32_t>(common.virtual_y_arg + core % grid_h));
+            found.xy[count] = xy;
+            if (xy == my_xy) {
+                found.mine = count;
+            }
+            if (xy == root_xy) {
+                found.root_owns = true;
+            }
+            ++count;
+        }
+    }
+    return count == owners;
+}
+
+FORCE_INLINE uint32_t xy_x(uint32_t xy) { return xy >> 16; }
+FORCE_INLINE uint32_t xy_y(uint32_t xy) { return xy & 0xFFFF; }
+
+// This core's entries per local expert (local_expert_rows) to every owner: chunk j's counts and this core's x / y to
+// owner j's inbox slot core_index.
+FORCE_INLINE void send_counts(
+    const Noc& noc, const Owners& found, uint32_t routing, const EntryArea& area, uint32_t core_index, uint32_t my_xy) {
+    uint16_t* counts = local_expert_rows;
+    for (uint32_t expert = 0; expert < local_experts; ++expert) {
+        counts[expert] = 0;
+    }
+    const uint32_t entry_count = area.count();
+    for (uint32_t entry = 0; entry < entry_count; ++entry) {
+        ++counts[area.expert[entry]];
+    }
+    tt_l1_ptr uint32_t* staging = reinterpret_cast<tt_l1_ptr uint32_t*>(routing + routing_expert_rows);
+    for (uint32_t chunk = 0; chunk < owners; ++chunk) {
+        tt_l1_ptr uint32_t* message = staging + chunk * (message_bytes / sizeof(uint32_t));
+        const uint16_t* chunk_counts = counts + chunk * chunk_experts;
+#pragma GCC unroll 4
+        for (uint32_t word = 0; word < chunk_experts / 2; ++word) {
+            message[word] = uint32_t(chunk_counts[2 * word]) | (uint32_t(chunk_counts[2 * word + 1]) << 16);
+        }
+        message[4] = my_xy;
+    }
+    asm volatile("" ::: "memory");
+    for (uint32_t chunk = 0; chunk < owners; ++chunk) {
+        noc.async_write(
+            CoreLocalMem<uint32_t>(routing + routing_expert_rows + chunk * message_bytes),
+            UnicastEndpoint{},
+            message_bytes,
+            {},
+            {.noc_x = xy_x(found.xy[chunk]),
+             .noc_y = xy_y(found.xy[chunk]),
+             .addr = routing + routing_jobs + core_index * inbox_slot_bytes});
+    }
+    noc.async_write_barrier();
+    for (uint32_t chunk = 0; chunk < owners; ++chunk) {
+        Semaphore<>(sem_entries).up(noc, xy_x(found.xy[chunk]), xy_y(found.xy[chunk]), 1);
+    }
+    noc.async_atomic_barrier();
+}
+
+// An owner: its chunk's exclusive prefix over the cores in core order and the chunk's totals (saturated at 0xFFFF),
+// back to every core's routing_expert_rows + chunk * message_bytes.
+FORCE_INLINE void scan_chunk(const Noc& noc, uint32_t routing, uint32_t chunk, uint32_t program_cores) {
+    Semaphore<>(sem_entries).wait_min(program_cores);
+    invalidate_l1_cache();
+    const uint32_t inbox = routing + routing_jobs;
+    uint32_t running[chunk_experts];
+#pragma GCC unroll 8
+    for (uint32_t expert = 0; expert < chunk_experts; ++expert) {
+        running[expert] = 0;
+    }
+    for (uint32_t core = 0; core < program_cores; ++core) {
+        tt_l1_ptr uint16_t* slot = reinterpret_cast<tt_l1_ptr uint16_t*>(inbox + core * inbox_slot_bytes);
+        tt_l1_ptr uint32_t* words = reinterpret_cast<tt_l1_ptr uint32_t*>(slot);
+        words[8] = words[4];  // x / y out of the totals' way
+#pragma GCC unroll 8
+        for (uint32_t expert = 0; expert < chunk_experts; ++expert) {
+            const uint32_t count = slot[expert];
+            slot[expert] = running[expert] < 0xFFFF ? running[expert] : 0xFFFF;
+            running[expert] += count;
+        }
+    }
+    uint32_t totals[chunk_experts / 2];
+#pragma GCC unroll 4
+    for (uint32_t word = 0; word < chunk_experts / 2; ++word) {
+        const uint32_t low = running[2 * word] < 0xFFFF ? running[2 * word] : 0xFFFF;
+        const uint32_t high = running[2 * word + 1] < 0xFFFF ? running[2 * word + 1] : 0xFFFF;
+        totals[word] = low | (high << 16);
+    }
+    for (uint32_t core = 0; core < program_cores; ++core) {
+        tt_l1_ptr uint32_t* words = reinterpret_cast<tt_l1_ptr uint32_t*>(inbox + core * inbox_slot_bytes);
+#pragma GCC unroll 4
+        for (uint32_t word = 0; word < chunk_experts / 2; ++word) {
+            words[4 + word] = totals[word];
+        }
+    }
+    asm volatile("" ::: "memory");
+    for (uint32_t core = 0; core < program_cores; ++core) {
+        const uint32_t xy = reinterpret_cast<tt_l1_ptr uint32_t*>(inbox + core * inbox_slot_bytes)[8];
+        noc.async_write(
+            CoreLocalMem<uint32_t>(inbox + core * inbox_slot_bytes),
+            UnicastEndpoint{},
+            message_bytes,
+            {},
+            {.noc_x = xy_x(xy), .noc_y = xy_y(xy), .addr = routing + routing_expert_rows + chunk * message_bytes});
+    }
+    noc.async_write_barrier();
+    for (uint32_t core = 0; core < program_cores; ++core) {
+        const uint32_t xy = reinterpret_cast<tt_l1_ptr uint32_t*>(inbox + core * inbox_slot_bytes)[8];
+        Semaphore<>(sem_table).up(noc, xy_x(xy), xy_y(xy), 1);
+    }
+    noc.async_atomic_barrier();
+}
+
+// The owners' replies: per chunk the prefix (u16 x chunk_experts), then the totals.
+FORCE_INLINE tt_l1_ptr uint16_t* reply_prefix(uint32_t routing, uint32_t expert) {
+    return reinterpret_cast<tt_l1_ptr uint16_t*>(routing + routing_expert_rows) +
+           (expert / chunk_experts) * (message_bytes / expert_rows::u16_bytes) + expert % chunk_experts;
+}
+FORCE_INLINE uint32_t reply_total(uint32_t routing, uint32_t expert) {
+    return reply_prefix(routing, expert)[chunk_experts];
+}
+
+// Whether an expert has more than `tokens` routed entries (the root path drops the excess).
+FORCE_INLINE bool any_expert_over(uint32_t routing) {
+    for (uint32_t expert = 0; expert < local_experts; ++expert) {
+        if (reply_total(routing, expert) > tokens) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Every core: the table head (counts, first rows) in its own table block, the active experts and the routed rows.
+FORCE_INLINE void lay_out_from_totals(RoutingTable& table, uint32_t routing) {
+    uint32_t row = 0;
+    for (uint32_t expert = 0; expert < local_experts; ++expert) {
+        const uint32_t rows = reply_total(routing, expert);
+        table.expert_rows[expert] = rows;
+        table.expert_first_row[expert] = row;
+        if (rows) {
+            table.active_experts[table.active++] = expert;
+        }
+        row += rows;
+    }
+    table.routed_rows = row;
+}
+
+// This core's entries at their places in its own table block; non-root cores send them to the root's.
+FORCE_INLINE void place_own_entries(
+    const Noc& noc,
+    const RoutingTable& table,
+    uint32_t routing,
+    const EntryArea& area,
+    bool root,
+    uint32_t root_x,
+    uint32_t root_y) {
+    tt_l1_ptr uint16_t* entry_experts =
+        reinterpret_cast<tt_l1_ptr uint16_t*>(routing + routing_table + table_block.entry_experts);
+    tt_l1_ptr uint16_t* entry_tokens =
+        reinterpret_cast<tt_l1_ptr uint16_t*>(routing + routing_table + table_block.entry_tokens);
+    tt_l1_ptr uint16_t* entry_scores =
+        reinterpret_cast<tt_l1_ptr uint16_t*>(routing + routing_table + table_block.entry_scores);
+    tt_l1_ptr uint16_t* entry_k = reinterpret_cast<tt_l1_ptr uint16_t*>(routing + routing_table + table_block.entry_k);
+    // the entries of the cores before this one
+    uint32_t first_entry = 0;
+    for (uint32_t expert = 0; expert < local_experts; ++expert) {
+        first_entry += *reply_prefix(routing, expert);
+    }
+    const uint32_t entry_count = area.count();
+    for (uint32_t entry = 0; entry < entry_count; ++entry) {
+        const uint32_t expert = area.expert[entry];
+        tt_l1_ptr uint16_t* cursor = reply_prefix(routing, expert);
+        const uint32_t before = *cursor;
+        *cursor = before + 1;
+        const uint32_t row = table.expert_first_row[expert] + before;
+        const uint32_t token = area.token[entry], k_index = area.k_index[entry];
+        table.row_tokens[row] = token;
+        table.row_k[row] = k_index;
+        entry_experts[first_entry + entry] = expert;
+        entry_tokens[first_entry + entry] = token;
+        entry_scores[first_entry + entry] = area.score[entry];
+        entry_k[first_entry + entry] = k_index;
+    }
+    if (root) {
+        return;
+    }
+    asm volatile("" ::: "memory");  // the places' stores are issued before NoC commands send them
+    // each run at the same address on the root: source and destination share their alignment
+    auto send = [&](uint32_t addr, uint32_t bytes) {
+        noc.async_write(
+            CoreLocalMem<uint32_t>(addr),
+            UnicastEndpoint{},
+            bytes,
+            {},
+            {.noc_x = root_x, .noc_y = root_y, .addr = addr});
+    };
+    const uint16_t* counts = local_expert_rows;
+    for (uint32_t expert = 0; expert < local_experts; ++expert) {
+        const uint32_t rows = counts[expert];
+        if (rows) {
+            const uint32_t first = table.expert_first_row[expert] + *reply_prefix(routing, expert) - rows;
+            send(reinterpret_cast<uint32_t>(table.row_tokens + first), rows * expert_rows::u16_bytes);
+            send(reinterpret_cast<uint32_t>(table.row_k + first), rows * expert_rows::u16_bytes);
+        }
+    }
+    if (entry_count) {
+        const uint32_t bytes = entry_count * expert_rows::u16_bytes;
+        send(reinterpret_cast<uint32_t>(entry_experts + first_entry), bytes);
+        send(reinterpret_cast<uint32_t>(entry_tokens + first_entry), bytes);
+        send(reinterpret_cast<uint32_t>(entry_scores + first_entry), bytes);
+        send(reinterpret_cast<uint32_t>(entry_k + first_entry), bytes);
+    }
+    noc.async_write_barrier();
+    Semaphore<>(sem_entries).up(noc, root_x, root_y, 1);
+    noc.async_atomic_barrier();
+}
+
+// The parallel routing table on every core. Returns the job count.
+template <typename TableAccessor>
+FORCE_INLINE uint32_t parallel_routing_table(
+    const Noc& noc,
+    const TableAccessor& table_dram,
+    const Owners& found,
+    uint32_t routing,
+    const EntryArea& area,
+    uint32_t core_index,
+    uint32_t program_cores,
+    uint32_t area_bytes,
+    uint32_t capacity,
+    const CommonArgs& common,
+    uint32_t my_xy,
+    uint32_t root_x,
+    uint32_t root_y) {
+    const bool root = core_index == 0;
+    send_counts(noc, found, routing, area, core_index, my_xy);
+    if (found.mine < owners) {
+        scan_chunk(noc, routing, found.mine, program_cores);
+    }
+    Semaphore<>(sem_table).wait_min(owners);
+    invalidate_l1_cache();
+    // the root's sem_entries: its chunk's counts when it owns one, then every other core's entries
+    const uint32_t entries_ready = (found.root_owns ? program_cores : 0) + program_cores - 1;
+    if (any_expert_over(routing)) {
+        if (!root) {
+            send_entries_to_root(noc, area, area_bytes, root_x, root_y);
+            return read_routing_table(noc, routing, root_x, root_y, owners + 1);
+        }
+        return build_routing_table(
+            noc, table_dram, routing, program_cores, area_bytes, capacity, common, root_x, root_y, entries_ready);
+    }
+    RoutingTable table{
+        .expert_rows = reinterpret_cast<uint16_t*>(routing + routing_table + table_block.row_counts),
+        .expert_first_row = reinterpret_cast<uint16_t*>(routing + routing_table + table_block.first_rows),
+        .active_experts = reinterpret_cast<tt_l1_ptr uint16_t*>(routing + routing_active_experts),
+        .row_tokens = reinterpret_cast<tt_l1_ptr uint16_t*>(routing + routing_table + table_block.row_tokens),
+        .row_k = reinterpret_cast<tt_l1_ptr uint16_t*>(routing + routing_table + table_block.row_k),
+        .jobs = reinterpret_cast<tt_l1_ptr JobRecord*>(routing + routing_jobs)};
+    lay_out_from_totals(table, routing);
+    place_own_entries(noc, table, routing, area, root, root_x, root_y);
+    auto* ctl = reinterpret_cast<volatile tt_l1_ptr expert_rows::CtlHeader*>(routing + routing_ctl);
+    tt_l1_ptr uint16_t* group_first_job =
+        reinterpret_cast<tt_l1_ptr uint16_t*>(routing + routing_ctl + expert_rows::ctl_header_bytes);
+    uint32_t table_jobs;
+    if constexpr (weight_stationary) {
+        table_jobs = deal_jobs(table, routing, group_first_job);
+    } else {
+        table_jobs = list_jobs_in_expert_order(table);
+    }
+    if (!root) {
+        ctl->table_jobs = table_jobs;
+        ctl->active_experts = table.active;
+        ctl->routed_rows = table.routed_rows;
+        Semaphore<>(sem_table).wait_min(owners + 1);
+        if (table.routed_rows) {
+            noc.async_read(
+                UnicastEndpoint{},
+                CoreLocalMem<uint32_t>(routing + routing_table + table_block.row_tokens),
+                expert_rows::align_up(table.routed_rows * expert_rows::u16_bytes, l1_alignment),
+                {.noc_x = root_x, .noc_y = root_y, .addr = routing + routing_table + table_block.row_tokens},
+                {});
+            noc.async_read_barrier();
+        }
+        return table_jobs;
+    }
+    Semaphore<>(sem_entries).wait_min(entries_ready);
+    invalidate_l1_cache();
+    write_table_head(table, routing, ctl, table_jobs);
+    signal_table_ready(noc, common, root_x, root_y);
+    noc.async_write(CoreLocalMem<uint32_t>(routing + routing_table), table_dram, table_block.bytes, {}, {.page_id = 0});
     return table_jobs;
 }
 
@@ -873,14 +1209,43 @@ void kernel_main() {
     map_to_local_experts(routing, range.sources, device_id);
     const EntryArea area = entry_area(routing, core_index, area_bytes, capacity);
     collect_local_entries(routing, area, range);
-    if (!root) {
-        send_entries_to_root(noc, area, area_bytes, root_x, root_y);
-    }
     const auto table_dram = TensorAccessor(table_args, table_addr, table_block.bytes);
-    const uint32_t table_jobs =
-        root
-            ? build_routing_table(noc, table_dram, routing, program_cores, area_bytes, capacity, common, root_x, root_y)
-            : read_routing_table(noc, routing, root_x, root_y);
+    uint32_t table_jobs;
+    Owners found;
+    const uint32_t my_xy = pack_xy(my_x[noc.get_noc_id()], my_y[noc.get_noc_id()]);
+    if (parallel_routing_capable && program_cores * inbox_slot_bytes <= jobs_scratch_bytes &&
+        find_owners(found, common, my_xy, pack_xy(root_x, root_y))) {
+        table_jobs = parallel_routing_table(
+            noc,
+            table_dram,
+            found,
+            routing,
+            area,
+            core_index,
+            program_cores,
+            area_bytes,
+            capacity,
+            common,
+            my_xy,
+            root_x,
+            root_y);
+    } else {
+        if (!root) {
+            send_entries_to_root(noc, area, area_bytes, root_x, root_y);
+        }
+        table_jobs = root ? build_routing_table(
+                                noc,
+                                table_dram,
+                                routing,
+                                program_cores,
+                                area_bytes,
+                                capacity,
+                                common,
+                                root_x,
+                                root_y,
+                                program_cores - 1)
+                          : read_routing_table(noc, routing, root_x, root_y, 1);
+    }
     asm volatile("" ::: "memory");  // every table store above is issued before the CB is pushed
     cb_routing.push_back(1);
     const GroupJobs jobs = group_jobs(routing, group, table_jobs);

@@ -134,9 +134,11 @@ def test_tp_collectives_are_the_identity_at_tp1_and_the_collective_elsewhere() -
 
 
 def test_fused_kernels_serve_only_where_admitted() -> None:
-    # every default serves at TP4 except the W26 / W33 / W34 prefill-slab kernels, admitted at TP1 / TP2 only
+    # every default serves at TP4 except the W26 / W33 / W34 / W39 prefill-slab kernels, admitted at TP1 / TP2 only
     # (validated there; TP4 keeps the slab chain)
-    tp4_excluded = frozenset({"gdn_slab_rows", "gr_slab", "moe_slab_reduce", "ple_slab", "qsa_slab"})
+    tp4_excluded = frozenset(
+        {"gdn_slab_rows", "gr_slab", "moe_slab_reduce", "ple_slab", "qsa_slab", "qsa_slab_score"}
+    )
     assert frozenset(name for name in fused.default_names() if 4 not in fused.registry.tp_admitted(name)) == tp4_excluded
     assert fused.enabled_names({}, tp=4) == fused.default_names() - tp4_excluded
     for tp in (1, 2):

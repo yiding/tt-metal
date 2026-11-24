@@ -141,6 +141,23 @@ At start, before any slab state:
 
 `/health` reports `prefill_slab_rows`.
 
+### The QSA block scores at TP2
+
+A QSA layer scores the slab's rows against the compressed index keys per 512-row score block, then keeps each row's
+top 512 blocks. The four index heads are split two per card, so each card scores its two heads and the two partial
+score rows are summed across the cards. Summing them took an all-gather of the score rows, which at a 250k-token
+position is about 64 MB per card per score block, then two slices, an add and the causal mask add.
+
+At TP2 the fused `qsa_slab_score` program (ttnn/fused/qsa_slab, on by default) replaces that sum:
+
+- The rotated index query is all-gathered once per layer, about 4 KB per row.
+- Each card scores both head pairs itself: heads 0-1 are card 0's partial and heads 2-3 are card 1's.
+- One program adds the two partials in card order, builds the causal mask from the slab position, and adds it.
+
+The result is bitwise the chain's (tests/test_qsa_slab_device.py). It needs no new weights, since the index gate is
+one constant for every head. Score widths that are not a multiple of 1024 columns keep the chain.
+`QWEN38_FUSED_OFF=qsa_slab_score` restores the chain.
+
 ## Numerics
 
 The slab is tolerance class against the chunk bodies: its matmuls accumulate K in another block order than the

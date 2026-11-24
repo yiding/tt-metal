@@ -1867,6 +1867,15 @@ def slab_block_mask(complete_blocks_col, arange_blocks_row, start: int, value: f
     return mask
 
 
+def _slab_score_admits(blocks: int, chunk) -> bool:
+    """Whether a slab's score blocks take the TP2 slab score program (qsa_slab_score): whole 1024-column chunks and the
+    slab position on device (``chunk.kv_block_start``); otherwise the chain serves."""
+
+    from models.demos.blackhole.qwen38_flash_next.ttnn.fused import qsa_slab
+
+    return qsa_slab.score_merge_admits(blocks) and getattr(chunk, "kv_block_start", None) is not None
+
+
 def slab_select_fused() -> bool:
     """Whether the slab's selection runs the ``qsa_slab`` programs (W33): its chunk inputs then carry no
     ``row_keep_bits`` / ``row_fill`` (the select program derives them from the position), and its block masks and
@@ -3805,6 +3814,9 @@ class Qwen38TTNNQSA:
     _widen_partial_fused = None
     _selection_row_fused = None
     _score_merge_fused = None
+    # the TP2 prefill slab's score blocks (ttnn/fused/qsa_slab.score_merge_slab, qsa_slab_score): both head pairs scored
+    # on each device off the all-gathered index query, then one pair-add + mask program per score block (W39)
+    _slab_score_fused = None
     _post_attention_rows = None  # qsa_rows program 5: the tile's post-attention glue as one 48-core program
     # its admission predicate, bound with the handle (the fused module is a local import of __init__)
     _post_attention_rows_admits = None
@@ -3998,6 +4010,8 @@ class Qwen38TTNNQSA:
             self._widen_partial_fused = fused_kernels.kernel("qsa_widen_partial").fused
         if fused_kernels.enabled("qsa_selection_row"):
             self._selection_row_fused = fused_kernels.kernel("qsa_selection_row").fused
+        if TP_COLLECTIVES and TP_SIZE == 2 and fused_kernels.enabled("qsa_slab_score"):
+            self._slab_score_fused = fused_kernels.qsa_slab.score_merge_slab
         if fused_kernels.enabled("qsa_score_merge"):
             self._score_merge_fused = fused_kernels.kernel("qsa_score_merge").fused
             self._lane_score_rows_of = fused_kernels.qsa_block.lane_score_rows_of
@@ -6648,62 +6662,108 @@ class Qwen38TTNNQSA:
                 (1, 1, blocks + ttnn.TILE_SIZE, INDEX_HEAD_DIM),
                 memory_config=dram,
             )
+        slab_score = getattr(self, "_slab_score_fused", None)
+        if slab_score is not None and not _slab_score_admits(blocks, chunk):
+            slab_score = None
+        gathered_query = None
+        if slab_score is not None:
+            # TP2 (qsa_slab_score, W39): each device scores both head pairs off the gathered rotated index query (the
+            # [1, 2, rows, 128] local heads -> [1, 4, rows, 128], device 0's heads first: 4 KB a row), so the score
+            # rows need no all-gather. Pair A (heads 0-1) is device 0's partial of the chain and pair B device 1's,
+            # each from the same indexer program on the same operands (the gate is one constant for every head).
+            gathered_query = ttnn.all_gather(index_query, dim=1, cluster_axis=TP_AXIS, memory_config=dram)
+            _require_shape(gathered_query, (1, INDEX_QUERY_HEADS, rows, INDEX_HEAD_DIM), "gathered QSA index query")
         block_ids_parts = []
         for start in range(0, rows, SLAB_SCORE_BLOCK_ROWS):
             # the score block's own search bound (its last row's complete blocks)
             bound = chunk.topk_valid_lengths[start // SLAB_SCORE_BLOCK_ROWS] if chunk.topk_valid_lengths else None
             # the indexer stops at the same bound (SLAB_SCORE_BOUND)
             index_bound = _indexer_bound(bound) if SLAB_SCORE_BOUND else {}
-            score_tiles = []
-            for tile_start in range(start, start + SLAB_SCORE_BLOCK_ROWS, CHUNK_ROWS):
-                query_tile = ttnn.slice(
-                    index_query,
-                    (0, 0, tile_start, 0),
-                    (1, INDEX_QUERY_HEADS_PER_DEVICE, tile_start + CHUNK_ROWS, INDEX_HEAD_DIM),
-                    memory_config=dram,
-                )
-                local_scores = ttnn.experimental.indexer_score_dsa(
-                    query_tile,
-                    index_cache,
-                    self.index_gate,
-                    chunk_start_idx=blocks,
-                    compute_kernel_config=self.indexer_compute_config,
-                    seq_shard_axes=[STAGING_AXIS],
-                    **index_bound,
-                    **index_kwargs,
-                )
-                _deallocate(query_tile)
-                score_tiles.append(
-                    ttnn.slice(local_scores, (0, 0, 0, 0), (1, 1, CHUNK_ROWS, blocks), memory_config=dram)
-                )
-                _deallocate(local_scores)
-            score_rows = ttnn.concat(score_tiles, dim=2, memory_config=dram)
-            _deallocate(*score_tiles)
-            self.mesh_contract.mark_local_partial(
-                score_rows,
-                replicated_reference=state.compressed_index_cache,
-                expected_shape=(1, 1, SLAB_SCORE_BLOCK_ROWS, blocks),
-            )
-            # The mask: block b of row j is hidden when b >= complete(j) (slab_block_mask), the layer's own (derived
-            # after the all-reduce) or the hoisted one (bitwise: the same function on the same operands, once per slab).
-            hoisted = bool(chunk.block_masks)
-            scores = _sum_over_tp(score_rows, self.collective_topology)
-            if hoisted:
-                mask = chunk.block_masks[start // SLAB_SCORE_BLOCK_ROWS]
-            elif fused_slab:
-                # the same mask from the slab position on one data-movement program (fused/qsa_slab, bitwise)
-                mask = fused_slab.block_mask(
-                    chunk.kv_block_start, start, SLAB_SCORE_BLOCK_ROWS, blocks, INDEXER_MASK_VALUE
-                )
+            if slab_score is not None:
+                partials = ([], [])
+                for tile_start in range(start, start + SLAB_SCORE_BLOCK_ROWS, CHUNK_ROWS):
+                    for pair, heads in enumerate(
+                        ((0, INDEX_QUERY_HEADS_PER_DEVICE), (INDEX_QUERY_HEADS_PER_DEVICE, INDEX_QUERY_HEADS))
+                    ):
+                        query_tile = ttnn.slice(
+                            gathered_query,
+                            (0, heads[0], tile_start, 0),
+                            (1, heads[1], tile_start + CHUNK_ROWS, INDEX_HEAD_DIM),
+                            memory_config=dram,
+                        )
+                        partials[pair].append(
+                            ttnn.experimental.indexer_score_dsa(
+                                query_tile,
+                                index_cache,
+                                self.index_gate,
+                                chunk_start_idx=blocks,
+                                compute_kernel_config=self.indexer_compute_config,
+                                seq_shard_axes=[STAGING_AXIS],
+                                **index_bound,
+                                **index_kwargs,
+                            )
+                        )
+                        _deallocate(query_tile)
+                masked = slab_score(partials[0], partials[1], chunk.kv_block_start, start, blocks, INDEXER_MASK_VALUE)
+                _deallocate(*partials[0], *partials[1])
+                # generic_op leaves the allocation's topology: stamp the placement the chain's add would have given it
+                _retag_tensor(masked, reference=state.compressed_index_cache, shard_dim=None)
+                self.mesh_contract.validate_tensor(masked, placement=TensorPlacement.REPLICATED)
+                _require_shape(masked, (1, 1, SLAB_SCORE_BLOCK_ROWS, blocks), "masked QSA slab block scores")
             else:
-                mask = slab_block_mask(chunk.complete_blocks_col, arange_row, start, INDEXER_MASK_VALUE)
-            masked = ttnn.add(scores, mask, memory_config=dram, fast_and_approximate_mode=False)
-            _deallocate(scores, *(() if hoisted else (mask,)))
-            _require_shape(masked, (1, 1, SLAB_SCORE_BLOCK_ROWS, blocks), "masked QSA slab block scores")
+                score_tiles = []
+                for tile_start in range(start, start + SLAB_SCORE_BLOCK_ROWS, CHUNK_ROWS):
+                    query_tile = ttnn.slice(
+                        index_query,
+                        (0, 0, tile_start, 0),
+                        (1, INDEX_QUERY_HEADS_PER_DEVICE, tile_start + CHUNK_ROWS, INDEX_HEAD_DIM),
+                        memory_config=dram,
+                    )
+                    local_scores = ttnn.experimental.indexer_score_dsa(
+                        query_tile,
+                        index_cache,
+                        self.index_gate,
+                        chunk_start_idx=blocks,
+                        compute_kernel_config=self.indexer_compute_config,
+                        seq_shard_axes=[STAGING_AXIS],
+                        **index_bound,
+                        **index_kwargs,
+                    )
+                    _deallocate(query_tile)
+                    score_tiles.append(
+                        ttnn.slice(local_scores, (0, 0, 0, 0), (1, 1, CHUNK_ROWS, blocks), memory_config=dram)
+                    )
+                    _deallocate(local_scores)
+                score_rows = ttnn.concat(score_tiles, dim=2, memory_config=dram)
+                _deallocate(*score_tiles)
+                self.mesh_contract.mark_local_partial(
+                    score_rows,
+                    replicated_reference=state.compressed_index_cache,
+                    expected_shape=(1, 1, SLAB_SCORE_BLOCK_ROWS, blocks),
+                )
+                # The mask: block b of row j is hidden when b >= complete(j) (slab_block_mask), the layer's own
+                # (derived after the all-reduce) or the hoisted one (bitwise: the same function on the same operands,
+                # once per slab).
+                hoisted = bool(chunk.block_masks)
+                scores = _sum_over_tp(score_rows, self.collective_topology)
+                if hoisted:
+                    mask = chunk.block_masks[start // SLAB_SCORE_BLOCK_ROWS]
+                elif fused_slab:
+                    # the same mask from the slab position on one data-movement program (fused/qsa_slab, bitwise)
+                    mask = fused_slab.block_mask(
+                        chunk.kv_block_start, start, SLAB_SCORE_BLOCK_ROWS, blocks, INDEXER_MASK_VALUE
+                    )
+                else:
+                    mask = slab_block_mask(chunk.complete_blocks_col, arange_row, start, INDEXER_MASK_VALUE)
+                masked = ttnn.add(scores, mask, memory_config=dram, fast_and_approximate_mode=False)
+                _deallocate(scores, *(() if hoisted else (mask,)))
+                _require_shape(masked, (1, 1, SLAB_SCORE_BLOCK_ROWS, blocks), "masked QSA slab block scores")
             block_ids_parts.append(ttnn.experimental.topk_large_indices(masked, k=BLOCK_TOPK, **_topk_bound(bound)))
             _deallocate(masked)
         if index_cache is not state.compressed_index_cache:
             _deallocate(index_cache)
+        if gathered_query is not None:
+            _deallocate(gathered_query)
         if len(block_ids_parts) == 1:
             block_ids = block_ids_parts[0]  # ttnn.concat of one tensor returns it (an alias): the part is the result
         else:

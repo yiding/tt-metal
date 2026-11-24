@@ -83,6 +83,7 @@ QSA_FUSED = (
     "qsa_rows",
     "qsa_rows_post_attention",
     "qsa_slab",
+    "qsa_slab_score",
 )
 # The per-TP layout: local query heads, local K/V heads (their checkpoint heads per device), index heads, packed row.
 LAYOUTS = {

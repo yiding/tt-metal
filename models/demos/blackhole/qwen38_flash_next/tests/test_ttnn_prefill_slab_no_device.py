@@ -751,6 +751,142 @@ def test_qsa_slab_selection_never_frees_its_block_ids_before_use(monkeypatch, ro
         assert kwargs.get("kv_len_tensor") is expected
 
 
+@pytest.mark.parametrize("score_blocks", [None, 2048])
+@pytest.mark.parametrize("rows", [512, 1024])
+def test_qsa_slab_score_scores_both_head_pairs_and_frees_each_partial_once(
+    monkeypatch, rows: int, score_blocks
+) -> None:
+    """W39 (qsa_slab_score, TP2): the index query is all-gathered once per call; per query tile the indexer scores
+    head pair A (0-1) then B (2-3) off it; each score block's 16 + 16 outputs go to one slab score program with the
+    block's start, width and the slab position, then the top-k; every partial and the gathered query are freed exactly
+    once after their last reader, the caller's query and the hoisted masks never."""
+
+    blocks, block_rows = 4096, qsa_module.SLAB_SCORE_BLOCK_ROWS
+    fake = _qsa_fake_ttnn(monkeypatch, blocks)
+    gathers, queries, merges = [], [], []
+    # the TP2 geometry (the program serves at TP2 only; this module runs at TP4): two index heads per device
+    heads = qsa_module.INDEX_QUERY_HEADS // 2
+    monkeypatch.setattr(qsa_module, "INDEX_QUERY_HEADS_PER_DEVICE", heads)
+
+    def all_gather(tensor, dim, cluster_axis, memory_config):
+        fake.live(tensor)
+        shape = list(tensor.shape)
+        shape[dim] *= 2
+        gathers.append(_AliasingTensor(shape, "gathered_query"))
+        return gathers[-1]
+
+    indexer = qsa_module.ttnn.experimental.indexer_score_dsa
+
+    def indexer_score_dsa(query, cache, gate, **kwargs):
+        fake.live(query)
+        queries.append(query)
+        return indexer(query, cache, gate, **kwargs)
+
+    def slice_query(tensor, start, end, memory_config):
+        fake.live(tensor)
+        sliced = _AliasingTensor(tuple(e - b for b, e in zip(start, end)), f"{tensor.name}{tuple(start)}")
+        sliced.start = tuple(start)
+        return sliced
+
+    plain_slice = qsa_module.ttnn.slice
+    monkeypatch.setattr(qsa_module.ttnn, "all_gather", all_gather, raising=False)
+    monkeypatch.setattr(qsa_module.ttnn.experimental, "indexer_score_dsa", indexer_score_dsa)
+    def slice_(tensor, start, end, **kwargs):
+        cut = slice_query if tensor.name == "gathered_query" else plain_slice
+        return cut(tensor, start, end, **kwargs)
+
+    monkeypatch.setattr(qsa_module.ttnn, "slice", slice_)
+    monkeypatch.setattr(qsa_module, "_retag_tensor", lambda tensor, **kwargs: None)
+
+    def slab_score(partials_a, partials_b, position, start, width, value):
+        fake.live(*partials_a, *partials_b, position)
+        merges.append((list(partials_a), list(partials_b), position, start, width, value))
+        return _AliasingTensor((1, 1, 32 * len(partials_a), width), f"masked{start}", "bfloat16", "row_major")
+
+    owner = SimpleNamespace(
+        allocated_compressed_blocks=blocks,
+        index_gate="gate",
+        indexer_compute_config="compute",
+        collective_topology="linear",
+        _slab_score_fused=slab_score,
+        mesh_contract=SimpleNamespace(
+            mark_local_partial=lambda tensor, **kwargs: fake.live(tensor),
+            validate_tensor=lambda tensor, **kwargs: fake.live(tensor),
+        ),
+    )
+    width = blocks if score_blocks is None else score_blocks
+    index_query = _AliasingTensor((1, heads, rows, qsa_module.INDEX_HEAD_DIM), "index_query")
+    cache = _AliasingTensor((1, 1, blocks + CHUNK_ROWS, qsa_module.INDEX_HEAD_DIM), "cache")
+    position = _AliasingTensor((1, 1, 1, 1), "kv_block_start")
+    masks = tuple(_AliasingTensor((1, 1, block_rows, width), f"mask{i}") for i in range(rows // block_rows))
+    capacity, budget = qsa_module.SPARSE_INDEX_CAPACITY, qsa_module.TOKEN_BUDGET
+    keep = _AliasingTensor((1, 1, rows, capacity), "keep")
+    result = qsa_module.Qwen38TTNNQSA._sparse_indices_slab(
+        owner,
+        index_query,
+        SimpleNamespace(compressed_index_cache=cache),
+        SimpleNamespace(
+            block_masks=masks,
+            row_keep_bits=keep,
+            row_fill=_AliasingTensor((1, 1, rows, capacity), "fill"),
+            topk_valid_lengths=None,
+            score_blocks=score_blocks,
+            score_arange_row=None,
+            kv_block_start=position,
+        ),
+        SimpleNamespace(
+            rows=rows,
+            block_offsets_rows=_AliasingTensor((1, 1, rows, budget), "offsets"),
+            sentinel_pad_rows=_AliasingTensor((1, 1, rows, capacity - budget), "pad"),
+            arange_blocks_row=_AliasingTensor((1, 1, 1, blocks), "arange_blocks_row"),
+        ),
+    )
+    fake.live(result)
+    assert [g.shape for g in gathers] == [(1, 2 * heads, rows, qsa_module.INDEX_HEAD_DIM)]
+    assert sum(gathers[0] is gone for gone in fake.freed) == 1
+    for tensor in (index_query, cache, position, keep, *masks):
+        assert all(tensor is not gone for gone in fake.freed), tensor.name
+    tiles = rows // CHUNK_ROWS
+    assert len(queries) == 2 * tiles == len(fake.indexer_calls)
+    for call, query in enumerate(queries):
+        tile, pair = divmod(call, 2)
+        assert query.start == (0, pair * heads, tile * CHUNK_ROWS, 0), query.start
+        assert query.shape == (1, heads, CHUNK_ROWS, qsa_module.INDEX_HEAD_DIM)
+        assert sum(query is gone for gone in fake.freed) == 1
+        assert fake.indexer_calls[call][1]["chunk_start_idx"] == width
+    assert [m[3] for m in merges] == list(range(0, rows, block_rows))
+    per_block = block_rows // CHUNK_ROWS
+    for partials_a, partials_b, merge_position, _, merge_width, value in merges:
+        assert len(partials_a) == len(partials_b) == per_block
+        assert merge_position is position and merge_width == width and value == qsa_module.INDEXER_MASK_VALUE
+        for partial in (*partials_a, *partials_b):
+            assert sum(partial is gone for gone in fake.freed) == 1
+    assert len(fake.parts) == rows // block_rows
+    assert result.shape == (1, 1, rows, capacity)
+
+
+def test_qsa_slab_score_admission_and_work_split() -> None:
+    """The slab score program takes whole 1024-column widths with the slab position; its work covers every
+    (chunk, row) once with rectangles of chunks x rows, on at most the grid's cores."""
+
+    from models.demos.blackhole.qwen38_flash_next.ttnn.fused import qsa_slab
+
+    position = SimpleNamespace(kv_block_start="P")
+    assert qsa_module._slab_score_admits(4096, position) and qsa_module._slab_score_admits(1024, position)
+    assert not qsa_module._slab_score_admits(1536, position) and not qsa_module._slab_score_admits(512, position)
+    assert not qsa_module._slab_score_admits(4096, SimpleNamespace(kv_block_start=None))
+    for chunks in (1, 2, 8, 13, 55, 60, 64, 110, 111, 130, 256):
+        for cores in (110, 130):
+            items = qsa_slab.score_work(chunks, 512, cores)
+            assert 1 <= len(items) <= cores
+            covered = sorted(
+                (c, r) for first, n, row, k in items for c in range(first, first + n) for r in range(row, row + k)
+            )
+            assert covered == [(c, r) for c in range(chunks) for r in range(512)]
+            most = max(n * k for _, n, _, k in items)
+            assert most <= 2 * math.ceil(chunks * 512 / cores) + 512, (chunks, cores, most)
+
+
 @pytest.mark.parametrize("rows", [512, 1024])
 def test_slab_block_mask_never_frees_the_complete_block_column(monkeypatch, rows: int) -> None:
     """A one-block slab's mask must not free the complete-block column its full-extent slice returns: the next QSA

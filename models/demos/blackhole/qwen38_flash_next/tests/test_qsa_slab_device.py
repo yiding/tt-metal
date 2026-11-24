@@ -11,6 +11,10 @@
 at 2048 / 1024 / 512 slab rows, slab positions from 0 to past the 512-block top-k (the tail rows), flat and paged.
 Data movement plus the chain's ttnn ops, so it runs on hardware or the simulator.
 
+TP2 (W39): ``score_merge_slab`` (both index head pairs scored on each device off the all-gathered query, then the pair
+add and the mask add in one program) vs the chain's local scores, ``_sum_pair_by_gather`` and mask add on the real
+indexer, and vs its composed form on partials with special values.
+
 Run (hardware, under /data/tools/tt-hw):
     QWEN38_TP=2 QWEN38_FUSED_DEVICE_TEST=1 pytest models/demos/blackhole/qwen38_flash_next/tests/test_qsa_slab_device.py
 """
@@ -155,3 +159,201 @@ def test_qsa_slab_bitwise(mesh_device, rows, position, page_size):
     finally:
         _free(owned)
         constants.deallocate()
+
+
+def _local_partial_chain(index_query, cache, gate, config, start, width, bound):
+    """One score block's local partial rows as _sparse_indices_slab's chain builds them: per query tile the local
+    heads scored, cut to ``width``, the tiles concatenated."""
+
+    dram = ttnn.DRAM_MEMORY_CONFIG
+    tiles = []
+    for tile_start in range(start, start + qsa.SLAB_SCORE_BLOCK_ROWS, qsa.CHUNK_ROWS):
+        query_tile = ttnn.slice(
+            index_query,
+            (0, 0, tile_start, 0),
+            (1, qsa.INDEX_QUERY_HEADS_PER_DEVICE, tile_start + qsa.CHUNK_ROWS, qsa.INDEX_HEAD_DIM),
+            memory_config=dram,
+        )
+        scores = ttnn.experimental.indexer_score_dsa(
+            query_tile,
+            cache,
+            gate,
+            chunk_start_idx=width,
+            compute_kernel_config=config,
+            seq_shard_axes=[qsa.STAGING_AXIS],
+            **qsa._indexer_bound(bound),
+        )
+        tiles.append(ttnn.slice(scores, (0, 0, 0, 0), (1, 1, qsa.CHUNK_ROWS, width), memory_config=dram))
+        _free([query_tile, scores])
+    rows = ttnn.concat(tiles, dim=2, memory_config=dram)
+    _free(tiles)
+    return rows
+
+
+def _pair_partials(gathered_query, cache, gate, config, start, width, bound):
+    """The W39 form: per query tile both head pairs scored off the gathered query (A heads 0-1, B heads 2-3)."""
+
+    dram = ttnn.DRAM_MEMORY_CONFIG
+    heads = qsa.INDEX_QUERY_HEADS_PER_DEVICE
+    partials = ([], [])
+    for tile_start in range(start, start + qsa.SLAB_SCORE_BLOCK_ROWS, qsa.CHUNK_ROWS):
+        for pair in range(2):
+            query_tile = ttnn.slice(
+                gathered_query,
+                (0, pair * heads, tile_start, 0),
+                (1, (pair + 1) * heads, tile_start + qsa.CHUNK_ROWS, qsa.INDEX_HEAD_DIM),
+                memory_config=dram,
+            )
+            partials[pair].append(
+                ttnn.experimental.indexer_score_dsa(
+                    query_tile,
+                    cache,
+                    gate,
+                    chunk_start_idx=width,
+                    compute_kernel_config=config,
+                    seq_shard_axes=[qsa.STAGING_AXIS],
+                    **qsa._indexer_bound(bound),
+                )
+            )
+            ttnn.deallocate(query_tile)
+    return partials
+
+
+@pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
+@pytest.mark.parametrize("device_params", [MESH_PARAMS], indirect=True)
+@pytest.mark.parametrize(
+    "rows, position, width, bounded",
+    [
+        (1024, 0, 1024, False),
+        (512, 512, 2048, False),
+        (1024, 6144, 8192, False),  # the 32k build's allocated row
+        (1024, 6144, 4096, True),  # a narrowed score width, the indexer bounded at each block's top-k bound
+        (512, 29696, 8192, True),
+        (512, 130048, 33792, True),  # 33 chunks: the work split's uneven groups
+    ],
+)
+def test_qsa_slab_score_bitwise(mesh_device, rows, position, width, bounded):
+    """W39: the TP2 slab score block (qsa_slab.score_merge_slab on both head pairs scored off the all-gathered index
+    query) against _sparse_indices_slab's chain (the local heads scored, the score rows' _sum_pair_by_gather, the
+    block mask added), bitwise on the columns the top-k reads (every column unbounded; below the block's bound when
+    the indexer is bounded: past it both forms read the indexer's unwritten columns). Then the composed form of the
+    program on the same partials, every column."""
+
+    if TP_SIZE not in tp_admitted(qsa_slab.SCORE_NAME):
+        pytest.skip(f"qsa_slab_score is not admitted at TP{TP_SIZE}")
+    mesh = mesh_device
+    generator = torch.Generator().manual_seed(9300 + rows + position + width)
+    bf16 = ttnn.bfloat16
+    config = ttnn.init_device_compute_kernel_config(
+        mesh.arch(),
+        math_fidelity=ttnn.MathFidelity.HiFi4,
+        math_approx_mode=False,
+        fp32_dest_acc_en=False,
+        packer_l1_acc=False,
+    )
+    owned = []
+    try:
+        device_position = upload(mesh, torch.full((1, 1, 1, 1), position, dtype=torch.int64), U32, layout=RM)
+        cache = upload(mesh, torch.randn(1, 1, width + qsa.CHUNK_ROWS, qsa.INDEX_HEAD_DIM, generator=generator), bf16)
+        query_host = torch.randn(1, qsa.INDEX_QUERY_HEADS, rows, qsa.INDEX_HEAD_DIM, generator=generator)
+        index_query = upload(mesh, query_host, bf16, shard_dim=1)  # device d: heads 2d, 2d + 1
+        gate = upload(
+            mesh,
+            torch.full((1, 1, ttnn.TILE_SIZE, qsa.INDEX_QUERY_HEADS_PER_DEVICE), qsa.INDEX_HEAD_DIM**-0.5),
+            bf16,
+        )
+        owned += [device_position, cache, index_query, gate]
+        gathered = ttnn.all_gather(index_query, dim=1, cluster_axis=qsa.TP_AXIS, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        owned.append(gathered)
+        label = f"TP{TP_SIZE} rows {rows} P {position} width {width} bounded {bounded}"
+        for start in range(0, rows, qsa.SLAB_SCORE_BLOCK_ROWS):
+            bound = (
+                qsa.topk_search_bound(device_position, blocks=width, rows=start + qsa.SLAB_SCORE_BLOCK_ROWS)
+                if bounded
+                else None
+            )
+            columns = (
+                qsa.topk_bound_value(position + start + qsa.SLAB_SCORE_BLOCK_ROWS - 1, width) if bounded else width
+            )
+            local = _local_partial_chain(index_query, cache, gate, config, start, width, bound)
+            total = qsa._sum_pair_by_gather(local)
+            mask = qsa_slab.block_mask(device_position, start, qsa.SLAB_SCORE_BLOCK_ROWS, width, qsa.INDEXER_MASK_VALUE)
+            chain = ttnn.add(total, mask, memory_config=ttnn.DRAM_MEMORY_CONFIG, fast_and_approximate_mode=False)
+            _free([total, mask])
+            partials_a, partials_b = _pair_partials(gathered, cache, gate, config, start, width, bound)
+            fused = qsa_slab.score_merge_slab(
+                partials_a, partials_b, device_position, start, width, qsa.INDEXER_MASK_VALUE
+            )
+            composed = qsa_slab.score_merge_slab_composed(
+                partials_a, partials_b, device_position, start, width, qsa.INDEXER_MASK_VALUE
+            )
+            fused_bits = _bits16(fused)
+            assert_tensors_equal(
+                fused_bits[..., :columns], _bits16(chain)[..., :columns], f"{label} start {start}: vs the chain"
+            )
+            assert_tensors_equal(fused_bits, _bits16(composed), f"{label} start {start}: vs the composed form")
+            logger.info(f"{label} start {start}: {columns} of {width} columns bitwise the chain, all the composed form")
+            _free([chain, fused, composed, *partials_a, *partials_b, bound])
+
+        if os.environ.get("QWEN38_QSA_SLAB_TIMING") == "1":
+            dram = ttnn.DRAM_MEMORY_CONFIG
+
+            def chain_block():
+                local = _local_partial_chain(index_query, cache, gate, config, 0, width, None)
+                total = qsa._sum_pair_by_gather(local)
+                mask = qsa_slab.block_mask(device_position, 0, qsa.SLAB_SCORE_BLOCK_ROWS, width, qsa.INDEXER_MASK_VALUE)
+                out = ttnn.add(total, mask, memory_config=dram, fast_and_approximate_mode=False)
+                _free([total, mask])
+                return out
+
+            def fused_block():
+                a, b = _pair_partials(gathered, cache, gate, config, 0, width, None)
+                out = qsa_slab.score_merge_slab(a, b, device_position, 0, width, qsa.INDEXER_MASK_VALUE)
+                _free([*a, *b])
+                return out
+
+            for name, run in (("chain", chain_block), ("fused", fused_block)):
+                ttnn.deallocate(run())
+                ttnn.synchronize_device(mesh)
+                started = time.perf_counter()
+                for _ in range(5):
+                    ttnn.deallocate(run())
+                ttnn.synchronize_device(mesh)
+                logger.info(f"{label} score block {name}: {1e3 * (time.perf_counter() - started) / 5:.2f} ms (wall)")
+    finally:
+        _free(owned)
+
+
+@pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
+@pytest.mark.parametrize("device_params", [MESH_PARAMS], indirect=True)
+@pytest.mark.parametrize("position, start, width", [(0, 0, 1024), (4096, 512, 3072), (1280, 0, 2048)])
+def test_qsa_slab_score_special_values_bitwise(mesh_device, position, start, width):
+    """The program against its composed form on partials with the values the adds must carry bit for bit: signed
+    zeros, denormals, +-inf, NaN, the bf16 extremes (with the hidden mask: overflow to -inf), on a wider indexer row
+    (T = width + 32)."""
+
+    if TP_SIZE not in tp_admitted(qsa_slab.SCORE_NAME):
+        pytest.skip(f"qsa_slab_score is not admitted at TP{TP_SIZE}")
+    mesh = mesh_device
+    generator = torch.Generator().manual_seed(9400 + position + start + width)
+    specials = torch.tensor(
+        [0.0, -0.0, 1e-40, -1e-40, float("inf"), float("-inf"), float("nan"), 3.3895e38, -3.3895e38, 1.0, -1.0]
+    ).to(torch.bfloat16)
+    owned = []
+    try:
+        device_position = upload(mesh, torch.full((1, 1, 1, 1), position, dtype=torch.int64), U32, layout=RM)
+        owned.append(device_position)
+        partials = ([], [])
+        for pair in range(2):
+            for _ in range(qsa.SLAB_SCORE_BLOCK_ROWS // qsa.CHUNK_ROWS):
+                host = torch.randn(1, 1, qsa.CHUNK_ROWS, width + qsa.CHUNK_ROWS, generator=generator).to(torch.bfloat16)
+                pick = torch.rand(host.shape, generator=generator) < 0.25
+                host[pick] = specials[torch.randint(0, len(specials), (int(pick.sum()),), generator=generator)]
+                partials[pair].append(upload(mesh, host, ttnn.bfloat16, layout=RM))
+        owned += [*partials[0], *partials[1]]
+        fused = qsa_slab.score_merge_slab(*partials, device_position, start, width, qsa.INDEXER_MASK_VALUE)
+        composed = qsa_slab.score_merge_slab_composed(*partials, device_position, start, width, qsa.INDEXER_MASK_VALUE)
+        owned += [fused, composed]
+        assert_tensors_equal(_bits16(fused), _bits16(composed), f"P {position} start {start} width {width}")
+    finally:
+        _free(owned)

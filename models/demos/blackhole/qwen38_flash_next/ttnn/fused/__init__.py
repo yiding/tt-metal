@@ -57,6 +57,7 @@ from . import moe_dense  # after router_tail, shared_expert and gr_read: it host
 from . import qsa_rows  # after qsa_block: it composes its score merge over the verify tile's rows
 from . import gdn_rows_scan  # after gdn_rows_wrap and gdn_step: the verify rows' fold composes both
 from . import gdn_slab_rows  # after gdn_rows_wrap: the slab body composes gdn_pre_rows / gdn_post_rows
+from . import qsa_slab
 
 __all__ = [
     "ALL",
@@ -88,6 +89,7 @@ __all__ = [
     "moe_dense",
     "moe_post",
     "ple",
+    "qsa_slab",
     "position_derive",
     "program",
     "qsa_block",

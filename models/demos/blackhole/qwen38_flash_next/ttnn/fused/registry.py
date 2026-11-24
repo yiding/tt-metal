@@ -41,6 +41,7 @@ DEFAULT_ON: frozenset[str] = frozenset(
         "moe_post",
         "moe_slab_reduce",
         "ple",
+        "qsa_slab",
         "position_derive",
         "qsa_index_tail",
         "qsa_main_tail",
@@ -122,6 +123,9 @@ TP_ADMITTED["host_routed_pack"] = frozenset({1, 2, 4})
 # gr_slab: the prefill slab read's norm and gate stretches (W26), bitwise vs the slab chain at TP2 / TP1
 # (tests/test_gr_slab_device.py; notes: 2026-11-23 - q38fn fused slab prep). TP4 keeps the chain (not validated).
 TP_ADMITTED["gr_slab"] = frozenset({1, 2})
+# qsa_slab: the prefill slab's QSA keep / fill, sparse-row expansion, paged translation and block masks from the slab
+# position (W33), bitwise vs the chain at TP2 / TP1 (tests/test_qsa_slab_device.py). TP4 keeps the chain.
+TP_ADMITTED["qsa_slab"] = frozenset({1, 2})
 # shared_expert / moe_post / moe_dense: the MoE layer (moe.py's call shapes, also gated by FUSED_MOE_TP_SIZES), resident
 # and host-routed, rows 1 / 32: 2 / 4 shared-expert tiles per storage core; moe_post's owner rows are the group-call
 # union; moe_dense's down linear over K = the local intermediate.

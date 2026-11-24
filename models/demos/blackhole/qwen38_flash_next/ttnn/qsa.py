@@ -1867,6 +1867,62 @@ def slab_block_mask(complete_blocks_col, arange_blocks_row, start: int, value: f
     return mask
 
 
+def slab_select_fused() -> bool:
+    """Whether the slab's selection runs the ``qsa_slab`` programs (W33): its chunk inputs then carry no
+    ``row_keep_bits`` / ``row_fill`` (the select program derives them from the position), and its block masks and
+    sparse rows come from ``qsa_slab``. One switch for the derivation and every QSA layer's selection."""
+
+    from models.demos.blackhole.qwen38_flash_next.ttnn import fused as fused_kernels
+
+    return fused_kernels.enabled("qsa_slab")
+
+
+def _derive_keep_fill(position_scalar, chunk: "Qwen38TTNNQSAChunkConstants"):
+    """``row_keep_bits`` / ``row_fill`` of a chunk's rows: the 1-row chain on the ``[1,1,rows,2080]`` templates."""
+
+    dram = ttnn.DRAM_MEMORY_CONFIG
+    u32 = ttnn.uint32
+    positions = ttnn.add(chunk.row_index_slots, position_scalar, memory_config=dram)
+    context_length = ttnn.add(positions, 1, memory_config=dram)
+    complete_blocks = ttnn.bitwise_right_shift(context_length, 2, memory_config=dram)
+    selected_blocks = ttnn.minimum(complete_blocks, BLOCK_TOPK, memory_config=dram)
+    lo = ttnn.bitwise_left_shift(selected_blocks, 2, memory_config=dram)
+    tail_count = ttnn.bitwise_and(context_length, COMPRESS_RATIO - 1, memory_config=dram)
+    hi = ttnn.add(lo, tail_count, memory_config=dram)
+    before_lo = ttnn.lt(chunk.arange_slots_rows, lo, dtype=u32, memory_config=dram)
+    row_keep_bits = ttnn.multiply(before_lo, chunk.all_ones_rows, memory_config=dram)
+    skipped_blocks = ttnn.subtract(complete_blocks, selected_blocks, memory_config=dram)
+    tail_shift = ttnn.bitwise_left_shift(skipped_blocks, 2, memory_config=dram)
+    tail_ids = ttnn.add(chunk.arange_slots_rows, tail_shift, memory_config=dram)
+    from_lo = ttnn.ge(chunk.arange_slots_rows, lo, dtype=u32, memory_config=dram)
+    before_hi = ttnn.lt(chunk.arange_slots_rows, hi, dtype=u32, memory_config=dram)
+    tail_bits = ttnn.multiply(from_lo, before_hi, memory_config=dram)
+    row_tail_fill = ttnn.multiply(tail_ids, tail_bits, memory_config=dram)
+    from_hi = ttnn.ge(chunk.arange_slots_rows, hi, dtype=u32, memory_config=dram)
+    row_sentinel_bits = ttnn.multiply(from_hi, chunk.all_ones_rows, memory_config=dram)
+    row_fill = ttnn.bitwise_or(row_tail_fill, row_sentinel_bits, memory_config=dram)
+    _deallocate(
+        positions,
+        context_length,
+        complete_blocks,
+        selected_blocks,
+        lo,
+        tail_count,
+        hi,
+        before_lo,
+        skipped_blocks,
+        tail_shift,
+        tail_ids,
+        from_lo,
+        before_hi,
+        tail_bits,
+        row_tail_fill,
+        from_hi,
+        row_sentinel_bits,
+    )
+    return row_keep_bits, row_fill
+
+
 def derive_qsa_chunk_inputs(
     position_scalar,
     constants: Qwen38TTNNQSAPositionConstants,
@@ -1951,10 +2007,19 @@ def derive_qsa_chunk_inputs(
                     f"the hoist admission was taken for {admission.rows} rows x {admission.blocks} blocks, the slab "
                     f"derives {template_rows} x {blocks}"
                 )
-            block_masks = tuple(
-                slab_block_mask(complete_blocks_col, mask_arange, start, INDEXER_MASK_VALUE)
-                for start in range(0, template_rows, SLAB_SCORE_BLOCK_ROWS)
-            )
+            if slab_select_fused():
+                from models.demos.blackhole.qwen38_flash_next.ttnn.fused import qsa_slab
+
+                mask_width = blocks if score_blocks is None else score_blocks
+                block_masks = tuple(
+                    qsa_slab.block_mask(kv_block_start, start, SLAB_SCORE_BLOCK_ROWS, mask_width, INDEXER_MASK_VALUE)
+                    for start in range(0, template_rows, SLAB_SCORE_BLOCK_ROWS)
+                )
+            else:
+                block_masks = tuple(
+                    slab_block_mask(complete_blocks_col, mask_arange, start, INDEXER_MASK_VALUE)
+                    for start in range(0, template_rows, SLAB_SCORE_BLOCK_ROWS)
+                )
     elif template_rows == LONG_CHUNK_ROWS:
         # P % 128 == 0: the chunk's 32 compressed rows are the cache's tile P / 128, one paged_fill_cache page.
         tile_index = ttnn.bitwise_right_shift(position_scalar, 7, memory_config=dram)
@@ -1994,45 +2059,11 @@ def derive_qsa_chunk_inputs(
         indexer_neg_mask = ttnn.multiply(invalid, INDEXER_MASK_VALUE, memory_config=dram)
         _deallocate(context_blocks, context_blocks_plus, complete_blocks_rows, valid_bits, valid, invalid)
 
-    # The sparse row per row j, as the 1-row chain on [1,1,32,2080] operands.
-    positions = ttnn.add(chunk.row_index_slots, position_scalar, memory_config=dram)
-    context_length = ttnn.add(positions, 1, memory_config=dram)
-    complete_blocks = ttnn.bitwise_right_shift(context_length, 2, memory_config=dram)
-    selected_blocks = ttnn.minimum(complete_blocks, BLOCK_TOPK, memory_config=dram)
-    lo = ttnn.bitwise_left_shift(selected_blocks, 2, memory_config=dram)
-    tail_count = ttnn.bitwise_and(context_length, COMPRESS_RATIO - 1, memory_config=dram)
-    hi = ttnn.add(lo, tail_count, memory_config=dram)
-    before_lo = ttnn.lt(chunk.arange_slots_rows, lo, dtype=u32, memory_config=dram)
-    row_keep_bits = ttnn.multiply(before_lo, chunk.all_ones_rows, memory_config=dram)
-    skipped_blocks = ttnn.subtract(complete_blocks, selected_blocks, memory_config=dram)
-    tail_shift = ttnn.bitwise_left_shift(skipped_blocks, 2, memory_config=dram)
-    tail_ids = ttnn.add(chunk.arange_slots_rows, tail_shift, memory_config=dram)
-    from_lo = ttnn.ge(chunk.arange_slots_rows, lo, dtype=u32, memory_config=dram)
-    before_hi = ttnn.lt(chunk.arange_slots_rows, hi, dtype=u32, memory_config=dram)
-    tail_bits = ttnn.multiply(from_lo, before_hi, memory_config=dram)
-    row_tail_fill = ttnn.multiply(tail_ids, tail_bits, memory_config=dram)
-    from_hi = ttnn.ge(chunk.arange_slots_rows, hi, dtype=u32, memory_config=dram)
-    row_sentinel_bits = ttnn.multiply(from_hi, chunk.all_ones_rows, memory_config=dram)
-    row_fill = ttnn.bitwise_or(row_tail_fill, row_sentinel_bits, memory_config=dram)
-    _deallocate(
-        positions,
-        context_length,
-        complete_blocks,
-        selected_blocks,
-        lo,
-        tail_count,
-        hi,
-        before_lo,
-        skipped_blocks,
-        tail_shift,
-        tail_ids,
-        from_lo,
-        before_hi,
-        tail_bits,
-        row_tail_fill,
-        from_hi,
-        row_sentinel_bits,
-    )
+    # The sparse row per row j, as the 1-row chain on [1,1,32,2080] operands (a fused slab: in its select program).
+    if slab and slab_select_fused():
+        row_keep_bits = row_fill = None
+    else:
+        row_keep_bits, row_fill = _derive_keep_fill(position_scalar, chunk)
     inputs = Qwen38TTNNQSAChunkInputs(
         rows=template_rows,
         kv_block_start=kv_block_start,
@@ -2078,8 +2109,14 @@ def derive_qsa_chunk_inputs(
             )
             for i, mask in enumerate(block_masks)
         ),
-        ("row_keep_bits", row_keep_bits, (1, 1, template_rows, SPARSE_INDEX_CAPACITY), u32, ttnn.ROW_MAJOR_LAYOUT),
-        ("row_fill", row_fill, (1, 1, template_rows, SPARSE_INDEX_CAPACITY), u32, ttnn.ROW_MAJOR_LAYOUT),
+        *(
+            (
+                ("row_keep_bits", row_keep_bits, (1, 1, template_rows, SPARSE_INDEX_CAPACITY), u32, ttnn.ROW_MAJOR_LAYOUT),
+                ("row_fill", row_fill, (1, 1, template_rows, SPARSE_INDEX_CAPACITY), u32, ttnn.ROW_MAJOR_LAYOUT),
+            )
+            if row_keep_bits is not None
+            else ()
+        ),
         *(
             (f"block_index_i32[{i}]", t, (1,), ttnn.int32, ttnn.ROW_MAJOR_LAYOUT)
             for i, t in enumerate(block_indices_i32)
@@ -6200,14 +6237,27 @@ class Qwen38TTNNQSA:
                     ),
                 )
             ),
-            (
-                "row_keep_bits",
-                chunk.row_keep_bits,
-                (1, 1, rows, SPARSE_INDEX_CAPACITY),
-                ttnn.uint32,
-                ttnn.ROW_MAJOR_LAYOUT,
+            *(
+                (
+                    (
+                        "row_keep_bits",
+                        chunk.row_keep_bits,
+                        (1, 1, rows, SPARSE_INDEX_CAPACITY),
+                        ttnn.uint32,
+                        ttnn.ROW_MAJOR_LAYOUT,
+                    ),
+                    (
+                        "row_fill",
+                        chunk.row_fill,
+                        (1, 1, rows, SPARSE_INDEX_CAPACITY),
+                        ttnn.uint32,
+                        ttnn.ROW_MAJOR_LAYOUT,
+                    ),
+                )
+                # a slab on the qsa_slab programs carries neither (derive_qsa_chunk_inputs, slab_select_fused)
+                if not (slab and chunk.row_keep_bits is None and chunk.row_fill is None)
+                else ()
             ),
-            ("row_fill", chunk.row_fill, (1, 1, rows, SPARSE_INDEX_CAPACITY), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT),
             *(
                 (f"block_index_i32[{i}]", tensor, (1,), ttnn.int32, ttnn.ROW_MAJOR_LAYOUT)
                 for i, tensor in enumerate(chunk.block_index_i32)
@@ -6584,6 +6634,10 @@ class Qwen38TTNNQSA:
         rows = constants.rows
         blocks = self.allocated_compressed_blocks if chunk.score_blocks is None else chunk.score_blocks
         narrowed = blocks != self.allocated_compressed_blocks
+        fused_slab = None
+        if chunk.row_keep_bits is None:
+            # derive_qsa_chunk_inputs left keep / fill to the qsa_slab programs (slab_select_fused)
+            from models.demos.blackhole.qwen38_flash_next.ttnn.fused import qsa_slab as fused_slab
         arange_row = constants.arange_blocks_row if chunk.score_arange_row is None else chunk.score_arange_row
         index_kwargs = _paged_indexer_kwargs(state, blocks)
         index_cache = state.compressed_index_cache
@@ -6634,11 +6688,15 @@ class Qwen38TTNNQSA:
             # after the all-reduce) or the hoisted one (bitwise: the same function on the same operands, once per slab).
             hoisted = bool(chunk.block_masks)
             scores = _sum_over_tp(score_rows, self.collective_topology)
-            mask = (
-                chunk.block_masks[start // SLAB_SCORE_BLOCK_ROWS]
-                if hoisted
-                else slab_block_mask(chunk.complete_blocks_col, arange_row, start, INDEXER_MASK_VALUE)
-            )
+            if hoisted:
+                mask = chunk.block_masks[start // SLAB_SCORE_BLOCK_ROWS]
+            elif fused_slab:
+                # the same mask from the slab position on one data-movement program (fused/qsa_slab, bitwise)
+                mask = fused_slab.block_mask(
+                    chunk.kv_block_start, start, SLAB_SCORE_BLOCK_ROWS, blocks, INDEXER_MASK_VALUE
+                )
+            else:
+                mask = slab_block_mask(chunk.complete_blocks_col, arange_row, start, INDEXER_MASK_VALUE)
             masked = ttnn.add(scores, mask, memory_config=dram, fast_and_approximate_mode=False)
             _deallocate(scores, *(() if hoisted else (mask,)))
             _require_shape(masked, (1, 1, SLAB_SCORE_BLOCK_ROWS, blocks), "masked QSA slab block scores")
@@ -6656,6 +6714,14 @@ class Qwen38TTNNQSA:
             raise RuntimeError(
                 f"topk_large_indices must return UINT32 ROW_MAJOR block IDs, got {tensor_metadata(block_ids)}"
             )
+        if fused_slab:
+            # the expansion, keep / fill and the paged translation from the slab position (fused/qsa_slab, bitwise)
+            sparse_indices = fused_slab.select(block_ids, chunk.kv_block_start, **_paged_kwargs(state))
+            _deallocate(block_ids)
+            _require_shape(sparse_indices, (1, 1, rows, SPARSE_INDEX_CAPACITY), "QSA slab sparse indices")
+            _retag_tensor(sparse_indices, reference=self.sentinel_pad, shard_dim=None)
+            self.mesh_contract.validate_tensor(sparse_indices, placement=TensorPlacement.REPLICATED)
+            return sparse_indices
         # The expansion to token indices: the chunk forms' ops on the slab's row templates.
         starts = ttnn.bitwise_left_shift(block_ids, 2, memory_config=dram)
         _deallocate(block_ids)

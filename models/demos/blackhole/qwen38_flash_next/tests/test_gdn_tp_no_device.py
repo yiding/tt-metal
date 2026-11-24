@@ -261,10 +261,18 @@ def test_the_step_kernels_read_the_geometry_as_named_args() -> None:
     assert "{a_tile + gate_tile, b_tile + gate_tile}" in reader and "face_element(lane, gate_column)" in reader
     source = inspect.getsource(gdn_step.run)
     # W32: the value-column split is a named arg of all three kernels (the reader's through ``named``)
-    assert "named=named" in source and 'named={"value_heads": heads, "split": split}' in source
-    assert 'named={"split": split}' in source and '"split": split}' in source.split("named = ", 1)[1].split("\n")[0]
+    assert "named=named" in source
+    assert 'named={"value_heads": heads, "qk_heads": geometry.qk_heads, "split": split, "role": 0}' in source
+    assert 'named={"split": split, "role": 0}' in source
+    assert '"split": split, "role": 0}' in source.split("named = ", 1)[1].split("\n")[0]
+    # W36: the q/k-core form passes the same geometry, split 1 and its role to all three kernels
+    qk_source = inspect.getsource(gdn_step._run_qk)
+    assert 'named={**geometry_named, "split": 1, "role": role}' in qk_source
+    assert 'named={"value_heads": heads, "qk_heads": qk_heads, "split": 1, "role": role}' in qk_source
+    assert 'named={"split": 1, "role": role}' in qk_source
     for text in (reader, writer, (kernels / "compute.cpp").read_text()):
         assert 'get_named_compile_time_arg_val("split")' in text
+        assert 'get_named_compile_time_arg_val("role")' in text
     assert "geometry = gdn_geometry.for_value_heads(recurrent.shape[1])" in source
 
 
@@ -313,6 +321,10 @@ def test_the_rows_programs_take_this_widths_geometry() -> None:
     assert gdn_step.choose_split(GDN_HEADS, 110) == 2
     assert gdn_step.choose_split(2 * GDN_HEADS, 110, rows=2) == 1
     assert gdn_step.choose_split(200, 110) == 1
+    # the q/k-core form (W36): one core per (lane, value head) and per (lane, qk head, q | k)
+    assert gdn_step.qk_cores_fit(1, GDN_HEADS, GDN_HEADS // 3, 110)
+    assert gdn_step.qk_cores_fit(2, GDN_HEADS, GDN_HEADS // 3, 110) == (TP != 1)
+    assert gdn_step.qk_cores_fit(5, GDN_HEADS, GDN_HEADS // 3, 110) == (TP == 4)
     # no geometry literal is left in the rows kernels
     for package, name in (
         (pre, "reader_qkv.cpp"),

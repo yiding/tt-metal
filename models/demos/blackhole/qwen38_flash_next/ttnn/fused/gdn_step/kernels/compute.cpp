@@ -47,8 +47,11 @@ constexpr uint32_t cb_obf = cb_convsum, cb_nrmw = cb_sq, cb_nrm = cb_unit, cb_si
 constexpr uint32_t cb_og = 28, cb_oown = 29;
 constexpr uint32_t head_tiles = 4;  // 128 / 32
 constexpr uint32_t split = get_named_compile_time_arg_val("split");
+// W36 q/k cores (role, as the reader): 0 = q, k and v here; 1 = a value core (v here, q / k rows land in cb_qrow /
+// cb_krow from the q/k cores); 2 = a q/k core (one qk head's q or k: conv + l2 norm into cb_qrow for the writer)
+constexpr uint32_t role = get_named_compile_time_arg_val("role");
 constexpr uint32_t col_tiles = head_tiles / split;                 // value-column tiles of this part
-constexpr uint32_t qkv_tiles = 2 * head_tiles + col_tiles;         // q, k whole, this part's v tiles
+constexpr uint32_t qkv_tiles = role == 2 ? head_tiles : (role == 1 ? 0 : 2 * head_tiles) + col_tiles;
 constexpr uint32_t head_state_tiles = head_tiles * col_tiles;      // this part's state tiles (16 at S = 1)
 // the gated norm's statistic reads all four read-out tiles: this core's own at S = 1, the gathered ones at S > 1
 constexpr uint32_t cb_ostat = split > 1 ? cb_og : cb_convsum;
@@ -558,12 +561,22 @@ void kernel_main() {
         CircularBuffer(cb_s).pop_front(3 * qkv_tiles);
         CircularBuffer(cb_t).pop_front(4 * qkv_tiles);
 
-        CircularBuffer(cb_qkv).wait_front(2 * head_tiles);
-        {
-            l2_norm(0, cb_qrow);
-            l2_norm(head_tiles, cb_krow);
+        if constexpr (role == 2) {
+            CircularBuffer(cb_qkv).wait_front(head_tiles);
+            {
+                l2_norm(0, cb_qrow);
+            }
+            CircularBuffer(cb_qkv).pop_front(head_tiles);
+            continue;
         }
-        CircularBuffer(cb_qkv).pop_front(2 * head_tiles);
+        if constexpr (role == 0) {
+            CircularBuffer(cb_qkv).wait_front(2 * head_tiles);
+            {
+                l2_norm(0, cb_qrow);
+                l2_norm(head_tiles, cb_krow);
+            }
+            CircularBuffer(cb_qkv).pop_front(2 * head_tiles);
+        }
 
         {
             gate_scalars();

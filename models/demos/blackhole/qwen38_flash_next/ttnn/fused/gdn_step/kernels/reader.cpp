@@ -28,8 +28,12 @@ constexpr uint32_t cb_p = 0, cb_s = 1, cb_t = 2, cb_z = 3, cb_ab = 4, cb_dtna = 
 constexpr uint32_t cb_mask = 8, cb_scaler = 9, cb_og = 28;
 constexpr uint32_t head_tiles = 4, head_state_tiles = 16, tile_columns = 32;
 constexpr uint32_t split = get_named_compile_time_arg_val("split");
+// W36 q/k cores: role 0 = the item computes q, k and v; role 1 = a value core (v only, the l2-normed q / k rows land
+// from the q/k cores); role 2 = a q/k core (one qk head's q or k: conv + l2 norm, sent to its value heads' cores)
+constexpr uint32_t role = get_named_compile_time_arg_val("role");
 constexpr uint32_t col_tiles = head_tiles / split;               // value-column tiles of this core's part
-constexpr uint32_t qkv_tiles = 2 * head_tiles + col_tiles;       // q, k whole; this part's v tiles
+constexpr uint32_t qkv_tiles = role == 2 ? head_tiles : (role == 1 ? 0 : 2 * head_tiles) + col_tiles;
+constexpr uint32_t cb_qrow = 15, cb_krow = 16;
 constexpr uint32_t local_state_tiles = head_tiles * col_tiles;  // state rows i, this part's columns
 constexpr uint32_t value_heads = get_named_compile_time_arg_val("value_heads");
 constexpr uint32_t qk_repeat = value_heads / get_named_compile_time_arg_val("qk_heads");  // 3 at every width
@@ -39,6 +43,7 @@ constexpr uint32_t z_tile0 = get_named_compile_time_arg_val("z_tile0");
 constexpr uint32_t a_tile = get_named_compile_time_arg_val("a_tile");
 constexpr uint32_t b_tile = get_named_compile_time_arg_val("b_tile");
 constexpr uint32_t bf16_tile_bytes = 2048, fp32_tile_bytes = 4096, face_elements = 256;
+constexpr uint32_t face_bytes = 512, tap_row_bytes = 32;  // a face is 16 x 16 bf16; row 0 of a face is 32 B
 
 constexpr uint32_t face_element(uint32_t row, uint32_t col) {
     return ((row >> 4) * 2 + (col >> 4)) * face_elements + (row & 15) * 16 + (col & 15);
@@ -119,30 +124,18 @@ void read_conv_group(
         slot2.get_aligned_page_size(),
         {.page_id = page},
         {.offset_bytes = (3 * tile + 2) * bf16_tile_bytes});
-    noc.async_read(
-        tap0,
-        taps_l1,
-        tap0.get_aligned_page_size(),
-        {.page_id = page},
-        {.offset_bytes = (4 * tile + 0) * bf16_tile_bytes});
-    noc.async_read(
-        tap1,
-        taps_l1,
-        tap1.get_aligned_page_size(),
-        {.page_id = page},
-        {.offset_bytes = (4 * tile + 1) * bf16_tile_bytes});
-    noc.async_read(
-        tap2,
-        taps_l1,
-        tap2.get_aligned_page_size(),
-        {.page_id = page},
-        {.offset_bytes = (4 * tile + 2) * bf16_tile_bytes});
-    noc.async_read(
-        tap3,
-        taps_l1,
-        tap3.get_aligned_page_size(),
-        {.page_id = page},
-        {.offset_bytes = (4 * tile + 3) * bf16_tile_bytes});
+    // the taps: only row 0 of each tap tile is read (the conv broadcasts row 0: mul_tiles_bcast_rows), its two
+    // 16-element halves at the tile's face 0 and face 1 (W36: 64 B instead of the whole 2 KB tile, four of each
+    // group's eight reads)
+    const uint32_t tap_offsets[4] = {4 * tile * bf16_tile_bytes, (4 * tile + 1) * bf16_tile_bytes,
+                                     (4 * tile + 2) * bf16_tile_bytes, (4 * tile + 3) * bf16_tile_bytes};
+    for (uint32_t half = 0; half < 2; ++half) {
+        const uint32_t face = half * face_bytes;
+        noc.async_read(tap0, taps_l1, tap_row_bytes, {.page_id = page, .offset_bytes = face}, {.offset_bytes = tap_offsets[0] + face});
+        noc.async_read(tap1, taps_l1, tap_row_bytes, {.page_id = page, .offset_bytes = face}, {.offset_bytes = tap_offsets[1] + face});
+        noc.async_read(tap2, taps_l1, tap_row_bytes, {.page_id = page, .offset_bytes = face}, {.offset_bytes = tap_offsets[2] + face});
+        noc.async_read(tap3, taps_l1, tap_row_bytes, {.page_id = page, .offset_bytes = face}, {.offset_bytes = tap_offsets[3] + face});
+    }
 }
 }  // namespace
 
@@ -193,7 +186,7 @@ void kernel_main() {
     // S > 1: one item per core, its part after the pair
     const uint32_t part = split > 1 ? get_arg_val<uint32_t>(arg + 2 * items) : 0;
     const uint32_t col0 = part * col_tiles;
-    {
+    if constexpr (role != 2) {
         uint32_t norm_pages[col_tiles];
         for (uint32_t c = 0; c < col_tiles; ++c) {
             norm_pages[c] = col0 + c;
@@ -201,6 +194,8 @@ void kernel_main() {
         read_pages(cb_w, norm, norm_pages, col_tiles, bf16_tile_bytes);
         noc.async_read_barrier();
         CircularBuffer(cb_w).push_back(col_tiles);
+    }
+    {
         // reduce scalers (fp32, whole tiles): 1.0 for sums, 1/128 for means
         CircularBuffer(cb_scaler).reserve_back(2);
         const uint32_t scaler_l1 = CircularBuffer(cb_scaler).get_write_ptr();
@@ -211,16 +206,26 @@ void kernel_main() {
 
     for (uint32_t item = 0; item < items; ++item) {
         const uint32_t lane = get_arg_val<uint32_t>(arg++);
-        const uint32_t head = get_arg_val<uint32_t>(arg++);
-        const uint32_t qk_head = head / qk_repeat;
+        const uint32_t head = get_arg_val<uint32_t>(arg++);  // role 2: the qk head
+        const uint32_t qk_head = role == 2 ? head : head / qk_repeat;
 
         uint32_t qkv_pages[qkv_tiles];
-        for (uint32_t c = 0; c < head_tiles; ++c) {
-            qkv_pages[c] = qk_head * head_tiles + c;
-            qkv_pages[head_tiles + c] = k_tile0 + qk_head * head_tiles + c;
-        }
-        for (uint32_t c = 0; c < col_tiles; ++c) {
-            qkv_pages[2 * head_tiles + c] = v_tile0 + head * head_tiles + col0 + c;
+        if constexpr (role == 2) {
+            const uint32_t which = get_arg_val<uint32_t>(arg++);  // 0 q, 1 k
+            for (uint32_t c = 0; c < head_tiles; ++c) {
+                qkv_pages[c] = (which ? k_tile0 : 0) + qk_head * head_tiles + c;
+            }
+        } else {
+            constexpr uint32_t v0 = role == 1 ? 0 : 2 * head_tiles;
+            if constexpr (role == 0) {
+                for (uint32_t c = 0; c < head_tiles; ++c) {
+                    qkv_pages[c] = qk_head * head_tiles + c;
+                    qkv_pages[head_tiles + c] = k_tile0 + qk_head * head_tiles + c;
+                }
+            }
+            for (uint32_t c = 0; c < col_tiles; ++c) {
+                qkv_pages[v0 + c] = v_tile0 + head * head_tiles + col0 + c;
+            }
         }
         noc.async_write_barrier();  // the previous item's newest-slot writes have left the cb_p slot
         // The conv inputs go out per output tile t (P[t], the three slots' tile t at cb_s 3t.., the four taps' tile t
@@ -233,24 +238,29 @@ void kernel_main() {
             .projected = CircularBuffer(cb_p).get_write_ptr(),
             .slots = CircularBuffer(cb_s).get_write_ptr(),
             .taps = CircularBuffer(cb_t).get_write_ptr()};
-        read_conv_group(qkv_pages[0], 0, conv_l1, projected, slot0, slot1, slot2, tap0, tap1, tap2, tap3);
-        for (uint32_t t = 0; t < qkv_tiles; ++t) {
-            if (t + 1 < qkv_tiles) {
-                read_conv_group(
-                    qkv_pages[t + 1], t + 1, conv_l1, projected, slot0, slot1, slot2, tap0, tap1, tap2, tap3);
+        {
+            read_conv_group(qkv_pages[0], 0, conv_l1, projected, slot0, slot1, slot2, tap0, tap1, tap2, tap3);
+            for (uint32_t t = 0; t < qkv_tiles; ++t) {
+                if (t + 1 < qkv_tiles) {
+                    read_conv_group(
+                        qkv_pages[t + 1], t + 1, conv_l1, projected, slot0, slot1, slot2, tap0, tap1, tap2, tap3);
+                }
+                noc.async_read_barrier();  // groups <= t + 1 landed; group t goes to the compute, P[t] to the newest slot
+                noc.async_write(
+                    CoreLocalMem<uint32_t>(conv_l1.projected),
+                    newest,
+                    newest.get_aligned_page_size(),
+                    {.offset_bytes = t * bf16_tile_bytes},
+                    {.page_id = qkv_pages[t]});
+                CircularBuffer(cb_p).push_back(1);
+                CircularBuffer(cb_s).push_back(3);
+                CircularBuffer(cb_t).push_back(4);
             }
-            noc.async_read_barrier();  // groups <= t + 1 landed; group t goes to the compute, P[t] to the newest slot
-            noc.async_write(
-                CoreLocalMem<uint32_t>(conv_l1.projected),
-                newest,
-                newest.get_aligned_page_size(),
-                {.offset_bytes = t * bf16_tile_bytes},
-                {.page_id = qkv_pages[t]});
-            CircularBuffer(cb_p).push_back(1);
-            CircularBuffer(cb_s).push_back(3);
-            CircularBuffer(cb_t).push_back(4);
         }
 
+        if constexpr (role == 2) {
+            continue;
+        }
         uint32_t z_pages[col_tiles];
         for (uint32_t c = 0; c < col_tiles; ++c) {
             z_pages[c] = z_tile0 + head * head_tiles + col0 + c;
@@ -297,6 +307,15 @@ void kernel_main() {
             }
         }
         CircularBuffer(cb_mask).push_back(1);
+        if constexpr (role == 1) {
+            // the l2-normed q and k rows (fp32) land in cb_qrow / cb_krow from the item's two q/k cores
+            CircularBuffer(cb_qrow).reserve_back(head_tiles);
+            CircularBuffer(cb_krow).reserve_back(head_tiles);
+            Semaphore<> landed(0);
+            landed.wait(2);
+            CircularBuffer(cb_qrow).push_back(head_tiles);
+            CircularBuffer(cb_krow).push_back(head_tiles);
+        }
         if constexpr (split > 1) {
             // the parts' read-out tiles land in cb_og (part p at tiles [p * col_tiles, ...)) from their writers
             CircularBuffer(cb_og).reserve_back(head_tiles);

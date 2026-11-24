@@ -56,7 +56,7 @@ def _relative(actual, expected):
 
 @pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
 @pytest.mark.parametrize("device_params", [STEP_DEVICE_PARAMS], indirect=True)
-@pytest.mark.parametrize("rows", [1, 4])
+@pytest.mark.parametrize("rows", [1, 2, 4])
 def test_gdn_step_against_oracle_arithmetic(mesh_device, rows, record_property):
     entry = fused.kernel(gs.NAME)
     assert entry.tolerance == fused.COMPONENT, f"{entry.name}: tolerance {entry.tolerance}"
@@ -110,7 +110,8 @@ def test_gdn_step_against_oracle_arithmetic(mesh_device, rows, record_property):
 
             step()
             results = [download_shards(tensor) for tensor in (newest, recurrent, out)]
-            # W32: every value-column split that fits the grid reproduces the default program bit for bit
+            # W32 / W36: every value-column split that fits the grid (an explicit split runs the one-core-per-item
+            # program, not the q/k-core form) reproduces the default program bit for bit
             grid = mesh_device.compute_with_storage_grid_size()
             start = ttnn.from_torch(state_host, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=state_mapper)
             for split in gs.SPLITS:

@@ -21,6 +21,10 @@ namespace {
 constexpr uint32_t cb_oown = 29, cb_outs = 25, cb_outg = 26, cb_og = 28;
 constexpr uint32_t value_heads = get_named_compile_time_arg_val("value_heads");
 constexpr uint32_t split = get_named_compile_time_arg_val("split");
+// W36: role 2 = a q/k core: send its l2-normed q or k rows (cb_qrow, 4 fp32 tiles) to the cb_qrow / cb_krow of each
+// value core of its qk head and raise their semaphore 0 (roles 0 / 1: the item's state and output, as before)
+constexpr uint32_t role = get_named_compile_time_arg_val("role");
+constexpr uint32_t cb_qrow = 15, cb_krow = 16;
 constexpr uint32_t head_tiles = 4, head_state_tiles = 16;
 constexpr uint32_t col_tiles = head_tiles / split, local_state_tiles = head_tiles * col_tiles;
 constexpr uint32_t bf16_tile_bytes = 2048, fp32_tile_bytes = 4096, face_bytes = 512, half_row_bytes = 32;
@@ -37,6 +41,30 @@ void kernel_main() {
     const auto state = TensorAccessor(state_args, state_addr);
     const auto out = TensorAccessor(out_args, out_addr);
     const Noc noc;
+    if constexpr (role == 2) {
+        // args after the item count: lane, qk head, which (0 q, 1 k), then the value cores' NoC (x, y)
+        const uint32_t which = get_arg_val<uint32_t>(arg + 2);
+        constexpr uint32_t repeat = value_heads / get_named_compile_time_arg_val("qk_heads");
+        // every core of the program places its CBs at the same addresses: the local bases are the destinations'
+        const uint32_t dest_l1 = which ? CircularBuffer(cb_krow).get_write_ptr() : CircularBuffer(cb_qrow).get_write_ptr();
+        CircularBuffer(cb_qrow).wait_front(head_tiles);
+        for (uint32_t d = 0; d < repeat; ++d) {
+            noc.async_write(
+                CoreLocalMem<uint32_t>(CircularBuffer(cb_qrow).get_read_ptr()),
+                UnicastEndpoint{},
+                head_tiles * fp32_tile_bytes,
+                {},
+                {.noc_x = get_arg_val<uint32_t>(arg + 3 + 2 * d), .noc_y = get_arg_val<uint32_t>(arg + 4 + 2 * d), .addr = dest_l1});
+        }
+        noc.async_write_barrier();
+        Semaphore<> landed(0);
+        for (uint32_t d = 0; d < repeat; ++d) {
+            landed.up(noc, get_arg_val<uint32_t>(arg + 3 + 2 * d), get_arg_val<uint32_t>(arg + 4 + 2 * d), 1);
+        }
+        noc.async_atomic_barrier();
+        CircularBuffer(cb_qrow).pop_front(head_tiles);
+        return;
+    }
     // S > 1: one item per core; its part and the parts' NoC coordinates follow the pair
     const uint32_t part_arg = arg + 2 * items;
     const uint32_t col0 = split > 1 ? get_arg_val<uint32_t>(part_arg) * col_tiles : 0;

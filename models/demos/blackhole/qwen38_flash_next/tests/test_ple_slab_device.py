@@ -120,3 +120,62 @@ def test_ple_slab_bitwise(tp_harness, rows, real):
             state.deallocate()
         if padding is not None:
             padding.deallocate()
+
+
+@pytest.mark.timeout(2400)
+@pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
+@pytest.mark.parametrize("device_params", [SLAB_DEVICE_PARAMS], indirect=True)
+def test_ple_slab_padded_reals_share_programs(tp_harness):
+    """The streamed chain forbids program cache misses after its warm-up, which runs one padded slab per form (real =
+    rows - 128).  Every other real (any multiple of 32) must reuse those programs: warm the fused injection at one
+    real, forbid misses, run others, each bitwise the chain (run with misses allowed)."""
+
+    if TP_SIZE not in tp_admitted(ple_slab.NAME):
+        pytest.skip(f"ple_slab is not admitted at TP{TP_SIZE}")
+    harness = tp_harness
+    mesh = harness.mesh_device
+    set_misses = getattr(mesh, "set_program_cache_misses_allowed", None)
+    if not callable(set_misses):
+        pytest.skip("this ttnn has no set_program_cache_misses_allowed")
+    host = Qwen38HostPLEEmbedding(harness.checkpoint)
+    weights = Qwen38TTNNPLEWeights.from_checkpoint(
+        harness.checkpoint, mesh, harness.contract, harness.component_cache_root, tt_metal_sha=harness.tt_metal_sha
+    )
+    module = Qwen38TTNNPLE(mesh, harness.contract, host, weights, collective_topology=harness.topology)
+    rows, warm_real, reals = 2048, 1920, (1344, 96, 2016, 32)
+    generator = torch.Generator().manual_seed(7900 + TP_SIZE)
+    history_host = torch.randn((1, 9, RESIDUAL_BRANCHES, HIDDEN_SIZE), generator=generator).to(torch.bfloat16)
+    residual_host = (4 * torch.randn((1, RESIDUAL_BRANCHES, rows, HIDDEN_SIZE), generator=generator)).to(torch.bfloat16)
+    embedding = _embedding_rows(mesh, torch.randn((1, 1, rows, EMBEDDING_WIDTH), generator=generator))
+
+    def run(inject, real):
+        state = module.allocate_rows_state(LONG_CHUNK_ROWS)
+        seeded = harness.upload_sharded(history_host)
+        ttnn.copy(seeded, state.history)
+        ttnn.deallocate(seeded)
+        padding = build_rows_padding(mesh, real, rows)
+        out = inject(module, harness.upload_sharded(residual_host), embedding, state, padding)
+        padding.deallocate()
+        return out, state
+
+    try:
+        out, state = run(ple_slab.inject_slab, warm_real)
+        ttnn.deallocate(out)
+        state.deallocate()
+        chains = {real: run(ple_slab.inject_slab_composed, real) for real in reals}
+        # the paddings, inputs and states are host uploads (no programs); the fused injection must not compile
+        set_misses(False)
+        try:
+            fused = {real: run(ple_slab.inject_slab, real) for real in reals}
+        finally:
+            set_misses(True)
+        for real in reals:
+            label = f"TP{TP_SIZE} PLE slab {rows} real {real} after a warm at {warm_real} (misses forbidden)"
+            assert_shards_equal(fused[real][0], chains[real][0], f"{label}: injected rows")
+            assert_shards_equal(fused[real][1].history, chains[real][1].history, f"{label}: history")
+            logger.info(f"{label}: no program cache miss, bitwise the chain")
+            for out, state in (fused[real], chains[real]):
+                ttnn.deallocate(out)
+                state.deallocate()
+    finally:
+        ttnn.deallocate(embedding)

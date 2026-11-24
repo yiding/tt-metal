@@ -248,28 +248,29 @@ def _group_norm(module, x, gamma_bm):
 
 
 def _commit_history(module, normalized, rows_state, end: int) -> None:
-    """``history <- normalized rows [end - 9, end)`` token-major (the chain's last full / padded commit): the tile rows
-    covering them untilized, sliced, permuted to token-major, tilized and copied in place (exact moves)."""
+    """``history <- normalized rows [end - 9, end)`` token-major (the chain's last full / padded commit): 36 single-row
+    copies (``state_rows.copy_rows``: branch b's row g of the branch-major slab is row ``b * rows + g`` of its padded
+    row grid, history token t's branch b row ``t * 32 + b``) in one launch, the rows runtime arguments.  Exact moves,
+    one program whatever ``end`` (a padded slab's ``real`` varies per prompt; the chain forbids program cache misses
+    after its warm-up, so no slice may take ``end`` as a shape)."""
 
-    from models.demos.blackhole.qwen38_flash_next.ttnn import ple as pm
+    from ..state_rows import RowJob, copy_rows
 
-    dram = ttnn.DRAM_MEMORY_CONFIG
-    first = (end - CONV_STATE_LENGTH) // fp.TILE * fp.TILE
-    last = -(-end // fp.TILE) * fp.TILE
-    tiles = ttnn.slice(normalized, (0, 0, first, 0), (1, BRANCHES, last, LOCAL_HIDDEN), memory_config=dram)
-    flat = ttnn.to_layout(tiles, ttnn.ROW_MAJOR_LAYOUT, memory_config=dram)
-    ttnn.deallocate(tiles)
-    window = ttnn.slice(
-        flat, (0, 0, end - CONV_STATE_LENGTH - first, 0), (1, BRANCHES, end - first, LOCAL_HIDDEN), memory_config=dram
+    rows = slab_rows(normalized)
+    if not CONV_STATE_LENGTH <= end <= rows:
+        raise ValueError(f"ple_slab history commit at row {end} of a {rows}-row slab")
+    history = rows_state.history
+    expected = (1, CONV_STATE_LENGTH, BRANCHES, LOCAL_HIDDEN)
+    if tuple(history.shape) != expected or history.layout != ttnn.TILE_LAYOUT or history.dtype != BF16:
+        raise ValueError(f"ple_slab history must be TILE bf16 {expected}, got {tuple(history.shape)} {history.dtype}")
+    branch_rows = int(tuple(history.padded_shape)[2])
+    copy_rows(
+        [
+            RowJob(normalized, history, b * rows + end - CONV_STATE_LENGTH + t, t * branch_rows + b)
+            for t in range(CONV_STATE_LENGTH)
+            for b in range(BRANCHES)
+        ]
     )
-    ttnn.deallocate(flat)
-    token_major = ttnn.permute(window, (0, 2, 1, 3), memory_config=dram)
-    ttnn.deallocate(window)
-    history = ttnn.to_layout(token_major, ttnn.TILE_LAYOUT, memory_config=dram)
-    ttnn.deallocate(token_major)
-    history.update_tensor_topology(normalized.tensor_topology())
-    pm._copy_inplace(history, rows_state.history, label="PLE slab history")
-    ttnn.deallocate(history)
 
 
 def inject_slab(module, residual_rows, embedding_rows, rows_state, padding=None):

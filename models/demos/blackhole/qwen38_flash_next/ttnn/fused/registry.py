@@ -39,6 +39,7 @@ DEFAULT_ON: frozenset[str] = frozenset(
         "gr_write",
         "greedy_tail",
         "moe_post",
+        "moe_slab_reduce",
         "ple",
         "position_derive",
         "qsa_index_tail",
@@ -127,6 +128,9 @@ TP_ADMITTED["gr_slab"] = frozenset({1, 2})
 TP_ADMITTED["shared_expert"] = frozenset({1, 2, 4})
 TP_ADMITTED["moe_post"] = frozenset({1, 2, 4})
 TP_ADMITTED["moe_dense"] = frozenset({1, 2, 4})
+# moe_slab_reduce: the prefill slab's weighted reduce (W34), bitwise vs the slab chain at TP2 / TP1 (tests/
+# test_moe_slab_reduce_device.py; notes: 2026-11-24 - q38fn moe rows). TP4 keeps the chain (not validated).
+TP_ADMITTED["moe_slab_reduce"] = frozenset({1, 2})
 # greedy_tail / candidate_row: LM-head and planted tied logits; token row and values bitwise, candidate ids the chain's
 # up to ties (ttnn.topk does not order equal values); scan cores 40 x 4/TP, staging sized from the core's tiles.
 TP_ADMITTED["greedy_tail"] = frozenset({1, 2, 4})

@@ -205,6 +205,7 @@ def test_moe_fused_gates() -> None:
         "moe_post": (1, 2, 4),
         "shared_expert": (1, 2, 4),
         "moe_dense": (1, 2, 4),
+        "moe_slab_reduce": (1, 2),
     }
     for name, widths in moe_module.FUSED_MOE_TP_SIZES.items():
         assert moe_module.moe_fused_admitted(name) == (TP_SIZE in widths)

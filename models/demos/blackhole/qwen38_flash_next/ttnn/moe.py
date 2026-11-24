@@ -88,6 +88,7 @@ FUSED_MOE_TP_SIZES: dict[str, tuple[int, ...]] = {
     "moe_post": (1, 2, 4),
     "shared_expert": (1, 2, 4),
     "moe_dense": (1, 2, 4),
+    "moe_slab_reduce": (1, 2),
 }
 
 
@@ -647,6 +648,7 @@ class Qwen38TTNNMoE:
     """One exact fixed-row MoE layer with streamed BF4_B routed weights."""
 
     moe_post_fused = False
+    slab_reduce_fused = False
     shared_expert_fused = False
     moe_dense_fused = False
     routing_in_l1 = False
@@ -745,6 +747,13 @@ class Qwen38TTNNMoE:
         one_tile = self.row_contract.row_tiles == 1
         self.moe_post_fused = (
             one_tile and moe_fused_admitted("moe_post") and fused.resolve("moe_post") is fused.kernel("moe_post").fused
+        )
+        # The prefill slab's weighted reduce (ttnn/fused/moe_slab_reduce: the per-512-row-block slices, tilizes, fused
+        # reduces and the concat as one program).
+        self.slab_reduce_fused = (
+            self.slab
+            and moe_fused_admitted("moe_slab_reduce")
+            and fused.resolve("moe_slab_reduce") is fused.kernel("moe_slab_reduce").fused
         )
         self.shared_expert_fused = (
             one_tile
@@ -897,8 +906,8 @@ class Qwen38TTNNMoE:
                 )
             mesh_contract.validate_tensor(self.expert_mapping, placement=TensorPlacement.REPLICATED)
             mesh_contract.validate_tensor(self.local_combine_output, placement=TensorPlacement.LOCAL_PARTIAL)
-            if self.moe_post_fused:
-                # device d's [1, 512] expert owner row (the post program has no mesh coordinate)
+            if self.moe_post_fused or self.slab_reduce_fused:
+                # device d's [1, 512] expert owner row (the post / slab reduce programs have no mesh coordinate)
                 self.expert_owner = ttnn.from_torch(
                     fused.moe_post.owner_rows(MESH_SHAPE[1]),
                     device=mesh_device,
@@ -994,7 +1003,9 @@ class Qwen38TTNNMoE:
             raise RuntimeError(
                 "MoE instance is poisoned after an asynchronous forward failure"
             ) from self._poisoned_error
-        names = ("expert_mapping", "local_combine_output") + (("expert_owner",) if self.moe_post_fused else ())
+        names = ("expert_mapping", "local_combine_output") + (
+            ("expert_owner",) if self.moe_post_fused or self.slab_reduce_fused else ()
+        )
         missing = tuple(name for name in names if getattr(self, name, None) is None)
         if self._owned_buffers_released or missing:
             raise RuntimeError(f"MoE instance-owned buffers are unavailable: {missing or 'released'}")
@@ -1223,7 +1234,9 @@ class Qwen38TTNNMoE:
                 if configs is not None:
                     expected = getattr(configs, "w0_w1" if name == "packed_w0_w1" else "w2")
                 if expected is not None and tensor.memory_config() != expected:
-                    raise RuntimeError(f"{name} slot {slot} memory config differs from the live ring's {width}-expert spec")
+                    raise RuntimeError(
+                        f"{name} slot {slot} memory config differs from the live ring's {width}-expert spec"
+                    )
                 tensors.append(tensor)
         for index, tensor in enumerate(tensors):
             if any(same_buffer(tensor, other) for other in tensors[:index]):
@@ -1503,6 +1516,15 @@ class Qwen38TTNNMoE:
         ``[10, 1, block, 2560]``, with the block's scores and indices; the partials concatenated."""
 
         phase_observer("before-selective-reduce")
+        if self.slab_reduce_fused and fused.moe_slab_reduce.admits(combine, routing.scores, routing.indices):
+            partial = fused.moe_slab_reduce.moe_slab_reduce(
+                combine, routing.scores, routing.indices, owner=self.expert_owner
+            )
+            self.mesh_contract.mark_local_partial(
+                partial, replicated_reference=full_hidden, expected_shape=self.row_contract.full_hidden
+            )
+            phase_observer("after-selective-reduce")
+            return partial
         dram = ttnn.DRAM_MEMORY_CONFIG
         block = SLAB_REDUCE_BLOCK_ROWS
         # A slab of exactly one block has no sub-range: ``ttnn.slice`` over the full extent and ``ttnn.concat`` of one

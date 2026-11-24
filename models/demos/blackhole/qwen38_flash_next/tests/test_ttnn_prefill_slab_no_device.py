@@ -141,6 +141,7 @@ def test_slab_reduce_never_frees_what_it_did_not_create(monkeypatch, rows: int) 
     )
     owner = SimpleNamespace(
         rows=rows,
+        slab_reduce_fused=False,
         expert_mapping="mapping",
         compute_config="compute",
         mesh_contract=SimpleNamespace(mark_local_partial=lambda tensor, **kwargs: marked.append((tensor.name, kwargs))),
@@ -162,6 +163,39 @@ def test_slab_reduce_never_frees_what_it_did_not_create(monkeypatch, rows: int) 
         assert freed.count("combine[0]") == 1 and f"combine[{rows - 512}]" in freed
         assert all(f"partial{i}" in freed for i in range(1, blocks + 1)) and partial.name == "concat"
         assert all(f"scores[{s}]" in freed and f"indices[{s}]" in freed for s in range(0, rows, 512))
+
+
+@pytest.mark.parametrize("rows", [512, 2048])
+def test_slab_reduce_fused_is_one_program_call(monkeypatch, rows: int) -> None:
+    """With the fused slab reduce on (``slab_reduce_fused``), the slab's weighted reduce is one moe_slab_reduce call on
+    the whole combine buffer, the routing tables and the owner row; nothing is sliced, freed or concatenated."""
+    calls, marked = [], []
+    K, H = moe_module.TOP_K, moe_module.HIDDEN_SIZE
+
+    def fused_reduce(pages, scores, indices, *, owner):
+        calls.append((pages.name, scores.name, indices.name, owner))
+        return _AliasingTensor((1, 1, rows, H), "fused_partial")
+
+    fake_fused = SimpleNamespace(
+        moe_slab_reduce=SimpleNamespace(admits=lambda pages, scores, indices: True, moe_slab_reduce=fused_reduce)
+    )
+    monkeypatch.setattr(moe_module, "fused", fake_fused)
+    monkeypatch.setattr(moe_module, "ttnn", SimpleNamespace(DRAM_MEMORY_CONFIG="dram"))
+    routing = SimpleNamespace(
+        scores=_AliasingTensor((1, 1, rows, K), "scores"), indices=_AliasingTensor((1, 1, rows, K), "indices")
+    )
+    owner = SimpleNamespace(
+        rows=rows,
+        slab_reduce_fused=True,
+        expert_owner="owner_row",
+        mesh_contract=SimpleNamespace(mark_local_partial=lambda tensor, **kwargs: marked.append((tensor.name, kwargs))),
+        row_contract=SimpleNamespace(full_hidden=(1, 1, rows, H)),
+    )
+    partial = moe_module.Qwen38TTNNMoE._weighted_reduce_slab_blocks(
+        owner, _AliasingTensor((K, rows, H), "combine"), "full_hidden", routing, lambda phase: None
+    )
+    assert calls == [("combine", "scores", "indices", "owner_row")]
+    assert partial.name == "fused_partial" and marked and marked[0][0] == "fused_partial"
 
 
 @pytest.mark.parametrize("rows", [512, 2048])

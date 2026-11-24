@@ -42,6 +42,7 @@ from . import (
     greedy_tail,
     host_routed_pack,
     moe_post,
+    moe_slab_reduce,
     mtp_accept,
     ple,
     position_derive,

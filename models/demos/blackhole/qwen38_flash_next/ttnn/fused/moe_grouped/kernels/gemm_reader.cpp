@@ -125,7 +125,8 @@ void kernel_main() {
     const uint32_t x_addr = get_arg_val<uint32_t>(arg++);
     const uint32_t sched_addr = get_arg_val<uint32_t>(arg++);
     const uint32_t tokens_addr = get_arg_val<uint32_t>(arg++);
-    const uint32_t column_index = get_arg_val<uint32_t>(arg++);
+    const uint32_t column_index = get_arg_val<uint32_t>(arg++);  // the schedule page: pass * columns + column
+    const uint32_t token_page0 = get_arg_val<uint32_t>(arg++);   // the pass's first sorted_tokens page
     Column column{};
     column.self = get_arg_val<uint32_t>(arg++);
     column.noc_x = get_arg_val<uint32_t>(arg++);
@@ -244,7 +245,7 @@ void kernel_main() {
         noc_async_read_set_trid(token_trid);
         for (uint32_t n = 0; n < token_block && filled < total; ++n, ++filled) {
             noc_async_read(
-                sorted_tokens.get_noc_addr(jobs_words[2 + 3 * fill_job + 1] + fill_i),
+                sorted_tokens.get_noc_addr(token_page0 + jobs_words[2 + 3 * fill_job + 1] + fill_i),
                 tokens_l1 + (filled % token_ring) * 128,
                 128);
             if (++fill_i == (jobs_words[2 + 3 * fill_job + 2] + 31) / 32) {

@@ -96,7 +96,7 @@ void kernel_main() {
     uint32_t arg = 0;
     const uint32_t out_addr = get_arg_val<uint32_t>(arg++);
     const uint32_t sched_addr = get_arg_val<uint32_t>(arg++);
-    const uint32_t column_index = get_arg_val<uint32_t>(arg++);
+    const uint32_t column_index = get_arg_val<uint32_t>(arg++);  // the schedule page: pass * columns + column
     Column column{};
     column.noc_x = get_arg_val<uint32_t>(arg++);
     for (uint32_t i = 0; i < column_cores; ++i) {

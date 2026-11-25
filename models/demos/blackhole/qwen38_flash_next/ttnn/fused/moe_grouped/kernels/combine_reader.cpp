@@ -7,7 +7,10 @@
 // pages. A unit is one row tile r (32 token rows) by one band of `band` output column tiles. Per unit: the top_k score
 // tiles (column 0, row j = the bf16 score when the slot is owned, else +0.0) -> cb_scores; per slot k the band's 32
 // rows (row j at j * band * 64 bytes, owned rows read, the rest +0.0) as `band` row-major tile pages -> cb_stage.
-// The compute and writer are moe_slab_reduce's, so the output is its chain's bit for bit when the rows are equal.
+// The compute and writer are moe_slab_reduce's (combine_compute.cpp / combine_writer.cpp: the same code, with the
+// unit range of this core from the pass table), so the output is its chain's bit for bit when the rows are equal.
+// A pass covers rows [first, end) (pass table page `pass`); its units are split evenly over the combine cores; this
+// reader hands the count to the compute through cb_ctl.
 
 #include <cstdint>
 
@@ -16,13 +19,16 @@
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/core_local_mem.h"
 #include "api/tensor/noc_traits.h"
+#include "pass_units.h"
 
 void kernel_main() {
     const uint32_t rows_addr = get_arg_val<uint32_t>(0);
     const uint32_t scores_addr = get_arg_val<uint32_t>(1);
     const uint32_t map_addr = get_arg_val<uint32_t>(2);
-    const uint32_t first_unit = get_arg_val<uint32_t>(3);
-    const uint32_t units = get_arg_val<uint32_t>(4);
+    const uint32_t passes_addr = get_arg_val<uint32_t>(3);
+    const uint32_t pass = get_arg_val<uint32_t>(4);
+    const uint32_t core = get_arg_val<uint32_t>(5);
+    const uint32_t cores = get_arg_val<uint32_t>(6);
 
     constexpr uint32_t cb_stage = get_named_compile_time_arg_val("cb_stage");
     constexpr uint32_t cb_scores = get_named_compile_time_arg_val("cb_scores");
@@ -50,6 +56,18 @@ void kernel_main() {
     const auto sorted_rows = TensorAccessor(rows_args, rows_addr);
     const auto scores = TensorAccessor(scores_args, scores_addr);
     const auto row_map = TensorAccessor(map_args, map_addr);
+    constexpr auto passes_args = TensorAccessorArgs<
+        map_args.next_compile_time_args_offset(),
+        map_args.next_common_runtime_args_offset()>();
+    constexpr uint32_t cb_ctl = get_named_compile_time_arg_val("cb_ctl");
+    const PassUnits split = pass_units<bands>(passes_args, passes_addr, pass, core, cores, cb_ctl);
+    const uint32_t first_unit = split.first, units = split.count;
+    {
+        DataflowBuffer ctl(cb_ctl);
+        ctl.reserve_back(1);
+        *reinterpret_cast<volatile uint32_t*>(ctl.get_write_ptr()) = units;
+        ctl.push_back(1);
+    }
 
     const Noc noc;
     DataflowBuffer stage(cb_stage);

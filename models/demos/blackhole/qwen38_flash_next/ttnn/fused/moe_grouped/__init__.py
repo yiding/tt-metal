@@ -127,6 +127,104 @@ def host_dispatch(indices, *, first_expert: int, local_experts: int, columns: in
     return HostDispatch(rows, local_experts, counts, first, total, sorted_token, row_map, schedule, columns)
 
 
+# ---------------------------------------------------------------- dispatch geometry and passes
+
+DISPATCH_CORES = 110  # at most; the row group is cut into chunks of whole row tiles, one per core
+CAPACITY_FACTOR = 6  # sorted-rows capacity: about CAPACITY_FACTOR x the row group's rows (real routing: ~4.8 at 16k)
+
+
+@dataclass(frozen=True)
+class Geometry:
+    rows: int
+    local_experts: int
+    columns: int
+    chunk: int  # tokens per dispatch core, whole row tiles
+    cores: int  # dispatch cores (chunks)
+    cap_tiles: int  # sorted-rows capacity in row tiles
+    max_passes: int  # GEMM / combine passes enqueued; the dispatch's plan never needs more
+
+    @property
+    def cap_rows(self) -> int:
+        return self.cap_tiles * 32
+
+    @property
+    def list_page_bytes(self) -> int:
+        return -(-self.chunk * TOP_K * 4 // 64) * 64
+
+
+def geometry(rows: int, *, local_experts: int, columns: int, cap_rows: int | None = None, cores: int = DISPATCH_CORES):
+    """The dispatch geometry of a row group. ``max_passes`` bounds the greedy pass plan for any routing: ``n`` tokens
+    need at most ``10 n / 32 + local_experts`` row tiles, so a closed pass holds at least ``m`` chunks."""
+
+    if rows % 32:
+        raise ValueError(f"moe_grouped row groups are whole row tiles, got {rows} rows")
+    chunk = 32 * -(-rows // (32 * cores))
+    n = -(-rows // chunk)
+    cap_tiles = -(-(CAPACITY_FACTOR * rows if cap_rows is None else cap_rows) // 32)
+    m = (cap_tiles - local_experts) * 32 // (TOP_K * chunk)
+    if m < 1:
+        raise ValueError(f"capacity {cap_tiles} row tiles cannot hold one {chunk}-token chunk")
+    return Geometry(rows, local_experts, columns, chunk, n, cap_tiles, -(-n // m))
+
+
+@dataclass
+class HostPasses:
+    """The device dispatch's outputs, computed on the host."""
+
+    starts: list  # chunk index of each pass, plus the end
+    row_map: np.ndarray  # [rows, MAP_WORDS] uint32, pass-local sorted rows
+    sorted_tokens: np.ndarray  # [max_passes * cap_tiles, 32] uint32 (only each pass's row tiles are defined)
+    schedule: np.ndarray  # [max_passes * columns, SCHED_WORDS] uint32
+    passes: np.ndarray  # [max_passes, 16] uint32: first row, end row
+    row_tiles: list  # per real pass
+
+
+def host_dispatch_passes(indices, owner, geo: Geometry) -> HostPasses:
+    """``indices`` [rows, top_k] global expert ids, ``owner`` [512] (nonzero: this device's experts, ascending = local
+    0..)."""
+
+    idx = np.asarray(indices, dtype=np.int64)
+    owned_ids = np.nonzero(np.asarray(owner))[0][: geo.local_experts]
+    local = np.full(max(512, int(idx.max()) + 1), -1, dtype=np.int64)
+    local[owned_ids] = np.arange(len(owned_ids))
+    loc = local[idx]
+    hist = np.zeros((geo.cores, geo.local_experts), dtype=np.int64)
+    for j in range(geo.cores):
+        part = loc[j * geo.chunk : (j + 1) * geo.chunk]
+        hist[j] = np.bincount(part[part >= 0], minlength=geo.local_experts)
+    tiles_of = lambda c: (c + 31) // 32  # noqa: E731
+    starts, count, tiles = [0], np.zeros(geo.local_experts, dtype=np.int64), 0
+    for j in range(geo.cores):
+        grow = int((tiles_of(count + hist[j]) - tiles_of(count)).sum())
+        if tiles + grow > geo.cap_tiles and j > starts[-1] and len(starts) < geo.max_passes:
+            starts.append(j)
+            count = hist[j].copy()
+            tiles = int(tiles_of(count).sum())
+        else:
+            count += hist[j]
+            tiles += grow
+    starts.append(geo.cores)
+    row_map = np.full((geo.rows, MAP_WORDS), UNOWNED, dtype=np.uint32)
+    sorted_tokens = np.full((geo.max_passes * geo.cap_tiles, 32), UNOWNED, dtype=np.uint32)
+    schedule = np.zeros((geo.max_passes * geo.columns, SCHED_WORDS), dtype=np.uint32)
+    passes = np.zeros((geo.max_passes, 16), dtype=np.uint32)
+    row_tiles = []
+    for k in range(len(starts) - 1):
+        t0, t1 = starts[k] * geo.chunk, min(starts[k + 1] * geo.chunk, geo.rows)
+        passes[k, :2] = (t0, t1)
+        sub = np.where(loc[t0:t1] >= 0, loc[t0:t1], -1)
+        hd = host_dispatch(sub, first_expert=0, local_experts=geo.local_experts, columns=geo.columns)
+        if hd.row_tiles > geo.cap_tiles:
+            raise AssertionError(f"pass {k} needs {hd.row_tiles} row tiles > capacity {geo.cap_tiles}")
+        row_tiles.append(hd.row_tiles)
+        rm = hd.row_map
+        row_map[t0:t1, :TOP_K] = np.where(rm >= 0, rm, UNOWNED).astype(np.uint32)
+        st = hd.sorted_token.reshape(-1, 32)
+        sorted_tokens[k * geo.cap_tiles : k * geo.cap_tiles + len(st)] = np.where(st >= 0, st + t0, UNOWNED)
+        schedule[k * geo.columns : (k + 1) * geo.columns] = hd.schedule
+    return HostPasses(starts, row_map, sorted_tokens, schedule, passes, row_tiles)
+
+
 # ---------------------------------------------------------------- grouped GEMM program
 
 
@@ -158,7 +256,10 @@ def _weight_runs(groups, tiles_attr: str) -> list[int]:
     return [len(words) // 4] + words
 
 
-def grouped_gemm_program(hidden_rm, sorted_tokens, schedule, out_sorted, w01_slots, w2_slots, *, slot_width: int):
+def grouped_gemm_program(
+    hidden_rm, sorted_tokens, schedule, out_sorted, w01_slots, w2_slots, *, slot_width: int, pass_index: int = 0,
+    cap_tiles: int = 0
+):
     mesh = hidden_rm.device()
     grid = mesh.compute_with_storage_grid_size()
     if grid.y != COLUMN_CORES:
@@ -202,7 +303,8 @@ def grouped_gemm_program(hidden_rm, sorted_tokens, schedule, out_sorted, w01_slo
             reader_args.append(
                 (
                     core,
-                    [hidden_rm.buffer_address(), schedule.buffer_address(), sorted_tokens.buffer_address(), n, c, noc_x, *ys]
+                    [hidden_rm.buffer_address(), schedule.buffer_address(), sorted_tokens.buffer_address()]
+                    + [pass_index * columns + n, pass_index * cap_tiles, c, noc_x, *ys]
                     + [slot_width]
                     + w01_addr
                     + w2_addr
@@ -215,7 +317,7 @@ def grouped_gemm_program(hidden_rm, sorted_tokens, schedule, out_sorted, w01_slo
             writer_args.append(
                 (
                     core,
-                    [out_sorted.buffer_address(), schedule.buffer_address(), n, noc_x, *ys]
+                    [out_sorted.buffer_address(), schedule.buffer_address(), pass_index * columns + n, noc_x, *ys]
                     + list(plan.activated_columns)
                     + [len(plan.down)]
                     + [v for g in plan.down for v in (g.width, g.first_out_tile)],
@@ -257,7 +359,10 @@ def grouped_gemm_program(hidden_rm, sorted_tokens, schedule, out_sorted, w01_slo
     return fp.program_descriptor([reader, writer, compute], cbs=cbs, semaphores=sems)
 
 
-def grouped_gemm(hidden_rm, sorted_tokens, schedule, out_sorted, w01_slots, w2_slots, *, slot_width: int):
+def grouped_gemm(
+    hidden_rm, sorted_tokens, schedule, out_sorted, w01_slots, w2_slots, *, slot_width: int, pass_index: int = 0,
+    cap_tiles: int = 0
+):
     """Expert rows of the row group into ``out_sorted`` (ROW_MAJOR bf16 ``[1, 1, C, 2560]``, sorted row s at page s,
     real rows only). ``hidden_rm`` the row group's ROW_MAJOR bf16 ``[1, 1, rows, 2560]`` x (moe_compute's sparse
     input bytes), ``sorted_tokens`` uint32 ``[1, 1, C / 32, 32]`` the token of each sorted row (``UNOWNED``: pad),
@@ -265,7 +370,8 @@ def grouped_gemm(hidden_rm, sorted_tokens, schedule, out_sorted, w01_slots, w2_s
     BF4 weights (one or two slots of ``slot_width`` experts; a job's expert index counts across slots)."""
 
     descriptor = grouped_gemm_program(
-        hidden_rm, sorted_tokens, schedule, out_sorted, w01_slots, w2_slots, slot_width=slot_width
+        hidden_rm, sorted_tokens, schedule, out_sorted, w01_slots, w2_slots, slot_width=slot_width,
+        pass_index=pass_index, cap_tiles=cap_tiles
     )
     return fp.run_program([hidden_rm, sorted_tokens, schedule, *w01_slots, *w2_slots, out_sorted], descriptor)
 
@@ -276,13 +382,21 @@ MAP_WORDS = 16  # u32 per row map page: the top_k sorted rows of a token row (0x
 UNOWNED = 0xFFFFFFFF
 
 
-def combine_program(sorted_rows, scores, row_map, out, *, rows: int):
+COMBINE_CBS = (
+    ("cb_ctl", 5, U32, 64, 1),  # the reader's unit count for the compute
+    ("cb_wpass", 6, U32, 64, 1),  # the writer's pass table landing page
+)
+
+
+def combine_program(sorted_rows, scores, row_map, passes, out, *, rows: int, pass_index: int):
     from .. import moe_slab_reduce as sr
 
     mesh = sorted_rows.device()
-    work = fp.split_work(rows // fp.TILE * sr.BANDS, mesh)
+    grid = mesh.compute_with_storage_grid_size()
+    ncores = min(grid.x * grid.y, rows // fp.TILE * sr.BANDS)
+    work = [fp.CoreWork(ttnn.CoreCoord(i // grid.y, i % grid.y), i, 1) for i in range(ncores)]
     cores = fp.core_rectangle(work, mesh)
-    cb_specs = [c for c in sr.CBS if c[0] != "cb_owner"]
+    cb_specs = [c for c in sr.CBS if c[0] != "cb_owner"] + list(COMBINE_CBS)
     named = [(name, index) for name, index, *_ in cb_specs] + [
         ("top_k", sr.TOP_K),
         ("band", sr.BAND),
@@ -294,25 +408,29 @@ def combine_program(sorted_rows, scores, row_map, out, *, rows: int):
     reader = fp.reader_kernel(
         fp.kernel_source(NAME, "combine_reader.cpp"),
         cores,
-        [*fp.accessor_args(sorted_rows), *fp.accessor_args(scores), *fp.accessor_args(row_map)],
+        [*fp.accessor_args(sorted_rows), *fp.accessor_args(scores), *fp.accessor_args(row_map), *fp.accessor_args(passes)],
         [
-            (w.core, [sorted_rows.buffer_address(), scores.buffer_address(), row_map.buffer_address(), w.start, w.count])
+            (
+                w.core,
+                [sorted_rows.buffer_address(), scores.buffer_address(), row_map.buffer_address()]
+                + [passes.buffer_address(), pass_index, w.start, ncores],
+            )
             for w in work
         ],
         named=named,
     )
     writer = fp.writer_kernel(
-        sr.KERNELS["writer"],
+        fp.kernel_source(NAME, "combine_writer.cpp"),
         cores,
-        fp.accessor_args(out),
-        [(w.core, [out.buffer_address(), w.start, w.count]) for w in work],
+        [*fp.accessor_args(out), *fp.accessor_args(passes)],
+        [(w.core, [out.buffer_address(), passes.buffer_address(), pass_index, w.start, ncores]) for w in work],
         named=named,
     )
     compute = fp.compute_kernel(
-        sr.KERNELS["compute"],
+        fp.kernel_source(NAME, "combine_compute.cpp"),
         cores,
         [],
-        [(w.core, [w.count]) for w in work],
+        [(w.core, []) for w in work],
         named=named,
         fidelity=ttnn.MathFidelity.HiFi4,
         fp32_dest=True,
@@ -320,13 +438,153 @@ def combine_program(sorted_rows, scores, row_map, out, *, rows: int):
     return fp.program_descriptor([reader, writer, compute], cbs=cbs)
 
 
-def combine(sorted_rows, scores, row_map, *, memory_config=ttnn.DRAM_MEMORY_CONFIG):
-    """The routed local partial ``[1, 1, rows, 2560]`` bf16 TILE: moe_slab_reduce's score-weighted MAC chain (slot order
-    0..9, HiFi4, fp32 DEST) over the owned slots, each read from ``sorted_rows`` (ROW_MAJOR bf16 ``[1, 1, C, 2560]``) at
-    ``row_map`` (uint32 ``[1, 1, rows, MAP_WORDS]``, ``UNOWNED`` for the other device's slots). ``scores`` as
-    moe_slab_reduce's: ``[1, 1, rows, 10]`` bf16 ROW_MAJOR."""
+def combine(sorted_rows, scores, row_map, passes, out, *, pass_index: int = 0):
+    """Pass ``pass_index`` of the routed local partial into ``out`` (``[1, 1, rows, 2560]`` bf16 TILE; the pass's rows
+    only): moe_slab_reduce's score-weighted MAC chain (slot order 0..9, HiFi4, fp32 DEST) over the owned slots, each
+    read from ``sorted_rows`` (ROW_MAJOR bf16 ``[1, 1, C, 2560]``) at ``row_map`` (uint32 ``[1, 1, rows, MAP_WORDS]``,
+    ``UNOWNED`` for the other device's slots). ``scores`` as moe_slab_reduce's: ``[1, 1, rows, 10]`` bf16 ROW_MAJOR.
+    ``passes`` uint32 ``[1, 1, max_passes, 16]``: page k = (first row, end row) of pass k."""
 
     rows = int(scores.shape[-2])
-    mesh = sorted_rows.device()
-    out = fp.allocate((1, 1, rows, HIDDEN), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh, memory_config)
-    return fp.run_program([sorted_rows, scores, row_map, out], combine_program(sorted_rows, scores, row_map, out, rows=rows))
+    return fp.run_program(
+        [sorted_rows, scores, row_map, passes, out],
+        combine_program(sorted_rows, scores, row_map, passes, out, rows=rows, pass_index=pass_index),
+    )
+
+
+# ---------------------------------------------------------------- device dispatch
+
+DISPATCH_KERNELS = {name: fp.kernel_source(NAME, f"dispatch_{name}.cpp") for name in ("count", "map")}
+EXPERTS = 512
+
+
+def _dispatch_cores(geo: Geometry, mesh):
+    grid = mesh.compute_with_storage_grid_size()
+    work = [fp.CoreWork(ttnn.CoreCoord(i // grid.y, i % grid.y), i, 1) for i in range(geo.cores)]
+    return work, fp.core_rectangle(work, mesh)
+
+
+def _scratch_cb(bytes_: int, cores):
+    bytes_ = -(-bytes_ // 64) * 64
+    return fp.cb_descriptor(0, U32, bytes_, 1, cores)
+
+
+def dispatch_count_program(routing_rm, owner, hist, lists, geo: Geometry):
+    mesh = routing_rm.device()
+    work, cores = _dispatch_cores(geo, mesh)
+    hist_bytes = geo.local_experts * 4
+    scratch = EXPERTS * 4 + 2 * hist_bytes + geo.list_page_bytes + geo.chunk * 64
+    named = [
+        ("cb_scratch", 0),
+        ("top_k", TOP_K),
+        ("experts", EXPERTS),
+        ("local_experts", geo.local_experts),
+        ("chunk", geo.chunk),
+        ("list_page_bytes", geo.list_page_bytes),
+    ]
+    args = []
+    for w in work:
+        t0 = w.start * geo.chunk
+        n = max(0, min(geo.chunk, geo.rows - t0))
+        args.append(
+            (
+                w.core,
+                [routing_rm.buffer_address(), owner.buffer_address(), hist.buffer_address(), lists.buffer_address()]
+                + [w.start, t0, n],
+            )
+        )
+    reader = fp.reader_kernel(
+        DISPATCH_KERNELS["count"],
+        cores,
+        [*fp.accessor_args(routing_rm), *fp.accessor_args(owner), *fp.accessor_args(hist), *fp.accessor_args(lists)],
+        args,
+        named=named,
+    )
+    return fp.program_descriptor([reader], cbs=[_scratch_cb(scratch, cores)])
+
+
+def dispatch_map_program(hist, lists, row_map, sorted_tokens, schedule, passes, geo: Geometry):
+    mesh = hist.device()
+    work, cores = _dispatch_cores(geo, mesh)
+    hist_bytes = geo.local_experts * 4
+    pad = lambda b: -(-b // 64) * 64  # noqa: E731
+    scratch = (
+        pad(geo.cores * hist_bytes) + 5 * pad(hist_bytes) + pad(geo.list_page_bytes) + pad(geo.chunk * MAP_WORDS * 4)
+        + 320 + pad(SCHED_PAGE_BYTES)
+    )
+    named = [
+        ("cb_scratch", 0),
+        ("top_k", TOP_K),
+        ("local_experts", geo.local_experts),
+        ("chunk", geo.chunk),
+        ("cores", geo.cores),
+        ("list_page_bytes", geo.list_page_bytes),
+        ("cap_tiles", geo.cap_tiles),
+        ("max_passes", geo.max_passes),
+        ("columns", geo.columns),
+        ("sched_words", SCHED_WORDS),
+        ("map_words", MAP_WORDS),
+    ]
+    tensors = (hist, lists, row_map, sorted_tokens, schedule, passes)
+    reader = fp.reader_kernel(
+        DISPATCH_KERNELS["map"],
+        cores,
+        [v for t in tensors for v in fp.accessor_args(t)],
+        [(w.core, [t.buffer_address() for t in tensors] + [w.start, geo.rows]) for w in work],
+        named=named,
+    )
+    return fp.program_descriptor([reader], cbs=[_scratch_cb(scratch, cores)])
+
+
+@dataclass
+class Dispatch:
+    geo: Geometry
+    row_map: object  # uint32 [1, 1, rows, MAP_WORDS]
+    sorted_tokens: object  # uint32 [1, 1, max_passes * cap_tiles, 32]
+    schedule: object  # uint32 [1, 1, max_passes * columns, SCHED_WORDS]
+    passes: object  # uint32 [1, 1, max_passes, 16]
+
+
+def _u32(shape, mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG):
+    return fp.allocate(shape, U32, ttnn.ROW_MAJOR_LAYOUT, mesh, memory_config)
+
+
+def dispatch(routing_rm, owner, geo: Geometry) -> Dispatch:
+    """``routing_rm`` uint16 ROW_MAJOR ``[1, 1, rows, 10]`` global expert ids; ``owner`` uint16 ROW_MAJOR ``[1, 512]``
+    (nonzero: this device's experts)."""
+
+    mesh = routing_rm.device()
+    hist = _u32((1, 1, geo.cores, geo.local_experts), mesh)
+    lists = _u32((1, 1, geo.cores, geo.list_page_bytes // 4), mesh)
+    fp.run_program([routing_rm, owner, hist, lists], dispatch_count_program(routing_rm, owner, hist, lists, geo))
+    out = Dispatch(
+        geo,
+        _u32((1, 1, geo.rows, MAP_WORDS), mesh),
+        _u32((1, 1, geo.max_passes * geo.cap_tiles, 32), mesh),
+        _u32((1, 1, geo.max_passes * geo.columns, SCHED_WORDS), mesh),
+        _u32((1, 1, geo.max_passes, 16), mesh),
+    )
+    io = [hist, lists, out.row_map, out.sorted_tokens, out.schedule, out.passes]
+    fp.run_program(io, dispatch_map_program(*io, geo))
+    ttnn.deallocate(hist)
+    ttnn.deallocate(lists)
+    return out
+
+
+def routed_partial(hidden_rm, routing_rm, scores_rm, owner, w01_slots, w2_slots, *, slot_width: int, geo: Geometry):
+    """This device's routed partial of a row group, ``[1, 1, rows, 2560]`` bf16 TILE: dispatch, then per pass the
+    grouped GEMM into the sorted rows and the combine of the pass's rows."""
+
+    mesh = hidden_rm.device()
+    d = dispatch(routing_rm, owner, geo)
+    sorted_rows = fp.allocate((1, 1, geo.cap_rows, HIDDEN), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, mesh)
+    out = fp.allocate((1, 1, geo.rows, HIDDEN), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh)
+    for k in range(geo.max_passes):
+        grouped_gemm(
+            hidden_rm, d.sorted_tokens, d.schedule, sorted_rows, w01_slots, w2_slots, slot_width=slot_width,
+            pass_index=k, cap_tiles=geo.cap_tiles,
+        )
+        combine(sorted_rows, scores_rm, d.row_map, d.passes, out, pass_index=k)
+    for t in (sorted_rows, d.row_map, d.sorted_tokens, d.schedule, d.passes):
+        ttnn.deallocate(t)
+    return out

@@ -161,6 +161,24 @@ def kv_page_scatter(
     the host int ``start``.  Returns ``pool`` (updated in place).  The caller keeps ``P + rows`` inside the table's
     entries."""
 
+    groups = -(-rows // GROUP_ROWS)
+    if rows < 1 or src_row0 < 0 or src_row0 % GROUP_ROWS or src_row0 + groups * GROUP_ROWS > src.shape[2]:
+        raise ValueError(f"rows {rows} from src_row0 {src_row0} (whole 32-row groups) exceed src {tuple(src.shape)}")
+    if position is None and (start < 0 or start % GROUP_ROWS):
+        raise ValueError(f"start must be a non-negative multiple of {GROUP_ROWS}, got {start}")
+    tensors = (src, pool, page_table) + (() if position is None else (position,))
+    key = ("kv_page_scatter", groups, page_size, table_row, *(fp.tensor_key(t) for t in tensors))
+    build = lambda *args: _scatter_program(*args, groups=groups, page_size=page_size, table_row=table_row)  # noqa: E731
+    scalars = (src_row0, int(start))
+    io = [src, page_table, *([] if position is None else [position]), pool]
+    return fp.launch(key, build, tensors, scalars, io=io, meta=_meta("kv_page_scatter", pool))
+
+
+def _scatter_program(src, pool, page_table, *rest, groups: int, page_size: int, table_row: int):
+    """kv_page_scatter's program; ``rest`` = ([position,] src_row0, start)."""
+
+    position = rest[0] if len(rest) == 3 else None
+    src_row0, start = rest[-2:]
     shift = page_shift(page_size)
     page_table_entries(page_table, table_row)
     row_bytes = kv_row_bytes(pool)
@@ -168,13 +186,8 @@ def kv_page_scatter(
         raise ValueError(f"src rows of {kv_row_bytes(src)} bytes do not match the pool's {row_bytes}")
     if tuple(pool.shape)[2] % page_size:
         raise ValueError(f"the pool's {tuple(pool.shape)[2]} rows are not a whole number of {page_size}-row pages")
-    groups = -(-rows // GROUP_ROWS)
-    if rows < 1 or src_row0 < 0 or src_row0 % GROUP_ROWS or src_row0 + groups * GROUP_ROWS > tuple(src.shape)[2]:
-        raise ValueError(f"rows {rows} from src_row0 {src_row0} (whole 32-row groups) exceed src {tuple(src.shape)}")
     if position is not None:
         _check_position(position)
-    elif start < 0 or start % GROUP_ROWS:
-        raise ValueError(f"start must be a non-negative multiple of {GROUP_ROWS}, got {start}")
     cores = _cores()
     tensors = [src, pool, page_table] + ([] if position is None else [position])
     compile_args = [a for t in tensors for a in fp.accessor_args(t)]
@@ -185,7 +198,7 @@ def kv_page_scatter(
         cores,
         compile_args,
         [
-            (ttnn.CoreCoord(j, 0), [*base, page_size, j, CORES, src_row0, row_bytes, int(start), *tail])
+            (ttnn.CoreCoord(j, 0), [*base, page_size, j, CORES, src_row0, row_bytes, start, *tail])
             for j in range(CORES)
         ],
         defines=[] if position is None else [("DEVICE_POSITION", "1")],
@@ -193,8 +206,7 @@ def kv_page_scatter(
     table_bytes = tuple(page_table.shape)[3] * 4
     cb_bytes = GROUP_ROWS * row_bytes + table_bytes + 2 * SLACK
     cbs = [fp.cb_descriptor(0, ttnn.uint32, cb_bytes, 1, cores)]
-    io = [src, page_table, *([] if position is None else [position]), pool]
-    return fp.run_program(io, fp.program_descriptor([kernel], cbs=cbs), meta=_meta("kv_page_scatter", pool))
+    return fp.program_descriptor([kernel], cbs=cbs)
 
 
 def host_page_row(page_table, table_row: int = 0) -> list[int]:
@@ -277,6 +289,15 @@ def index_page_fill(src, pool, page_table, position, *, page_size: int, table_ro
     tile-row ``P / 128`` (``position`` = the device token scalar P, a multiple of 128) through row ``table_row`` of
     ``page_table``; returns ``pool`` (updated in place)."""
 
+    tensors = (src, pool, page_table, position)
+    key = ("index_page_fill", page_size, table_row, *(fp.tensor_key(t) for t in tensors))
+    build = lambda *args: _fill_program(*args, page_size=page_size, table_row=table_row)  # noqa: E731
+    return fp.launch(
+        key, build, tensors, io=[src, page_table, position, pool], meta=_meta("index_page_fill", pool)
+    )
+
+
+def _fill_program(src, pool, page_table, position, *, page_size: int, table_row: int):
     check_index_pool(pool, page_size)
     page_table_entries(page_table, table_row)
     _check_position(position)
@@ -306,9 +327,7 @@ def index_page_fill(src, pool, page_table, position, *, page_size: int, table_ro
     )
     cb_bytes = INDEX_ROW_TILES * INDEX_TILE_BYTES + tuple(page_table.shape)[3] * 4 + 3 * SLACK
     cbs = [fp.cb_descriptor(0, ttnn.uint32, cb_bytes, 1, cores)]
-    return fp.run_program(
-        [src, page_table, position, pool], fp.program_descriptor([kernel], cbs=cbs), meta=_meta("index_page_fill", pool)
-    )
+    return fp.program_descriptor([kernel], cbs=cbs)
 
 
 # ------------------------------------------------------------------------------------------------- pool_blocks

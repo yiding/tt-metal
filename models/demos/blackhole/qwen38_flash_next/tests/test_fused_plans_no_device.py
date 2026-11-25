@@ -264,6 +264,23 @@ def case_gdn_scan(h: Harness, *, chunks=64):
     m.run(q_c, k_c, v, g, beta, eye, tril, ones, masks, state, h.t((heads, chunks, 32, dim)), state, scale=dim**-0.5, nv=2)
 
 
+def case_qsa_pages(h: Harness, *, rows=2048, width=512, page_size=256, device_position=False):
+    from models.demos.blackhole.qwen38_flash_next.ttnn.fused import qsa_pages as m
+
+    page_table = h.rm((1, 1, 32, 64), ttnn.int32)
+    pool = h.rm((1, 1, 64 * page_size, width))
+    position = h.rm((1, 1, 1, 1), ttnn.uint32)
+    if device_position:
+        m.kv_page_scatter(h.rm((1, 1, rows, width)), pool, page_table, rows=rows, page_size=page_size, position=position)
+    else:
+        m.kv_page_scatter(
+            h.rm((1, 1, rows + 64, width)), pool, page_table, rows=rows, page_size=page_size, start=h.pick(0, 4096),
+            src_row0=h.pick(32, 64), table_row=3,
+        )
+    index_pool = h.t((64, 1, page_size // 4, m.INDEX_WIDTH))
+    m.index_page_fill(h.t((1, 1, rows // 4, m.INDEX_WIDTH)), index_pool, page_table, position, page_size=page_size)
+
+
 CASES = {
     "gdn_pre_rows-2048": lambda h: case_gdn_pre_rows(h, chunks=64),
     "gdn_pre_rows-8192": lambda h: case_gdn_pre_rows(h, chunks=256),
@@ -278,6 +295,8 @@ CASES = {
     "gr_slab-2048": lambda h: case_gr_slab(h, rows=2048),
     "qsa_slab-2048": lambda h: case_qsa_slab(h),
     "qsa_slab-paged": lambda h: case_qsa_slab(h, width=8192, tiles=16, paged=True),
+    "qsa_pages-host-start": lambda h: case_qsa_pages(h),
+    "qsa_pages-device-position": lambda h: case_qsa_pages(h, rows=512, width=1024, page_size=1024, device_position=True),
     "moe_grouped-4096": lambda h: case_moe_grouped(h, rows=4096),
     "moe_grouped-16384": lambda h: case_moe_grouped(h, rows=16384),
     "moe_slab_reduce-512": lambda h: case_moe_slab_reduce(h, rows=512),

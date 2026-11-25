@@ -7,7 +7,7 @@ Decode 5 positions (a non-trivial recurrent state and FIR history), then one row
 that state twice: the per-pass reference (``gdn_body.row_group_body_per_pass``: ``forward_rows`` + the commit per pass,
 T1's GDN attention) and the row-group body (``Qwen38TTNNGDN.forward_row_group``), from the same snapshot. The row
 group's output rows, the committed recurrent state and the committed FIR history must be bitwise equal. Row groups of
-4096 and 8192 rows, and 8192 with a padded last pass (the streamed prefill's last slab: ``real`` real rows).
+4096, 8192 and 16384 rows (TP2 default groups), and 8192 / 16384 with a padded last pass (the streamed prefill's last slab: ``real`` real rows).
 
 Program cache: the row-group warm (``Qwen38TTNNGDN.warm_row_group``) and the per-pass reference compile everything the
 row-group body runs (the serving chain forbids misses after its open): the entry count must not move during the
@@ -52,7 +52,7 @@ def _bits_equal(a: torch.Tensor, b: torch.Tensor) -> bool:
 @pytest.mark.timeout(3600)
 @pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
 @pytest.mark.parametrize("device_params", [GDN_DEVICE_PARAMS], indirect=True)
-@pytest.mark.parametrize("rows,real", [(4096, None), (8192, None), (8192, 1344)])
+@pytest.mark.parametrize("rows,real", [(4096, None), (8192, None), (8192, 1344), (16384, None), (16384, 1344)])
 def test_gdn_body_bitwise(gdn_harness, rows, real, record_property):
     if not fused.enabled(fused.gdn_body.NAME):
         pytest.skip(f"gdn_body does not serve at TP{TP_SIZE} (or is switched off)")

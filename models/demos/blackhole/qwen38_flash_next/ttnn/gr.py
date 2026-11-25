@@ -43,7 +43,11 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.decode_matmul import (
     dram_sharded_row_tiles,
     dram_sharded_weight_memory_config,
 )
-from models.demos.blackhole.qwen38_flash_next.ttnn.prefill_dense import Qwen38TTNNPrefillDense
+from models.demos.blackhole.qwen38_flash_next.ttnn.prefill_dense import (
+    Qwen38TTNNPrefillDense,
+    is_row_group_rows,
+    is_slab_or_row_group_rows,
+)
 
 # The TP-axis collectives through this module's ttnn (TP1: identities; see contracts.TPCollectives).
 _tp = TPCollectives(globals())
@@ -78,12 +82,14 @@ PARTIAL_REDUCTION_ROWS_SHAPE = (1, 1, CHUNK_ROWS, PARTIAL_WIDTH)
 
 
 def residual_rows_shape(rows: int) -> tuple[int, int, int, int]:
-    """Branch-major residual rows of a chunk form (32 or 128 rows), of a prefill slab, or of 1..32 batched lanes."""
+    """Branch-major residual rows of a chunk form (32 or 128 rows), of a prefill slab, of a row group of slabs (the
+    streamed prefill's stateless sections, prefill_dense.is_row_group_rows) or of 1..32 batched lanes."""
 
     lanes = not isinstance(rows, bool) and type(rows) is int and 1 <= rows <= CHUNK_ROWS
-    if rows not in CHUNK_ROW_COUNTS and not is_slab_rows(rows) and not lanes:
+    if rows not in CHUNK_ROW_COUNTS and not is_slab_rows(rows) and not is_row_group_rows(rows) and not lanes:
         raise ValueError(
-            f"GR rows path admits 1..{CHUNK_ROWS} rows, {CHUNK_ROW_COUNTS} rows or a slab row count, got {rows}"
+            f"GR rows path admits 1..{CHUNK_ROWS} rows, {CHUNK_ROW_COUNTS} rows, a slab or a row group row count, "
+            f"got {rows}"
         )
     return (1, RESIDUAL_BRANCHES, rows, LOCAL_HIDDEN_SIZE)
 
@@ -795,7 +801,9 @@ class Qwen38TTNNGatedResidual:
             raise RuntimeError(
                 f"GR rows RMS statistics have shape {_shape(gathered_stats)}, expected [1,4,{rows},{32 * TP_SIZE}]"
             )
-        slab = is_slab_rows(rows)
+        # a row group (several slabs' rows at once) runs the slab path: every op is per row, and the linears' pinned
+        # configs (prefill_dense.row_group_program_config) keep each row's arithmetic the slab's
+        slab = is_slab_or_row_group_rows(rows)
         # gr_slab (a default at TP1 / TP2): on a slab, the norm and the flattening and the gamma multiply are one
         # program, bitwise the chain below (ttnn/fused/gr_slab).
         fused_slab = self._slab_read if slab else None

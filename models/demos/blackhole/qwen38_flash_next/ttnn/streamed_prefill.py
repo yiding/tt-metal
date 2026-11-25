@@ -71,11 +71,18 @@ from models.demos.blackhole.qwen38_flash_next.ttnn import qsa as qsa_module
 from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import (
     CHUNK_ROWS,
     LONG_CHUNK_ROWS,
+    MAX_SLAB_ROWS,
     TP_SIZE,
     is_slab_rows,
     replicate_tensor_2d_mesh_mapper,
 )
-from models.demos.blackhole.qwen38_flash_next.ttnn.layer import Qwen38TTNNLayerType
+from models.demos.blackhole.qwen38_flash_next.ttnn.layer import (
+    Qwen38TTNNLayerType,
+    Qwen38TTNNRowGroupPass,
+    row_group_pass_rows,
+    row_group_rows,
+)
+from models.demos.blackhole.qwen38_flash_next.ttnn.prefill_dense import MAX_ROW_GROUP_ROWS
 from models.demos.blackhole.qwen38_flash_next.ttnn.model import Qwen38TTNNRoPEInputs
 
 BACKBONE_LAYERS = 48
@@ -146,6 +153,8 @@ class Qwen38StreamedPrefillStats:
     traced_bodies: int = 0  # (layer, pass) bodies replayed from the slab traces (W25)
     eager_slab_bodies: int = 0  # (layer, slab pass) bodies run eagerly (QSA layers, padded passes, untraced forms)
     ple_wait_ms: float = 0.0  # host time the layer-1 PLE copies waited for the background n-gram table read (W39)
+    row_groups: tuple[int, ...] = ()  # T1: the rows of each row group of the prefill (consecutive full slabs)
+    row_group_bodies: int = 0  # (layer, row group) bodies run on the row-group schedule
 
     def summary(self) -> dict:
         upload_s = self.upload_host_ms / 1e3
@@ -168,6 +177,8 @@ class Qwen38StreamedPrefillStats:
             "traced_bodies": self.traced_bodies,
             "eager_slab_bodies": self.eager_slab_bodies,
             "ple_wait_ms": round(self.ple_wait_ms, 1),
+            "row_groups": list(self.row_groups),
+            "row_group_bodies": self.row_group_bodies,
         }
 
 
@@ -562,6 +573,76 @@ def _scalar_fp32(mesh, value: float):
     )
 
 
+# T1 (lab note "2026-11-25 - q38fn rowgroup schedule"): the row-group schedule. Consecutive full-size slab passes
+# (``MAX_SLAB_ROWS`` rows each, padded or not) form row groups of these sizes (largest first); per layer a row group
+# runs its attention per pass and its stateless sections (both gated residuals, the MoE) once over its rows
+# (``Qwen38TTNNDecoderLayer.forward_row_group``), bitwise the per-pass bodies. ``QWEN38_ROW_GROUPS``: the sizes
+# (comma-separated multiples of the slab rows), ``0`` / ``off`` the per-pass schedule (kept until T8). TP2 only by
+# default (the speed target); TP1 keeps the per-pass schedule.
+ROW_GROUP_ENV = "QWEN38_ROW_GROUPS"
+ROW_GROUP_SIZES_DEFAULT: dict[int, tuple[int, ...]] = {1: (), 2: (8192, 4096), 4: ()}
+
+
+def parse_row_group_sizes(value: str | None, *, tp: int | None = None) -> tuple[int, ...]:
+    """The row-group sizes of a ``QWEN38_ROW_GROUPS`` value (None or empty: the default for ``tp``), largest first."""
+
+    tp = TP_SIZE if tp is None else tp
+    if value is None or not value.strip():
+        return ROW_GROUP_SIZES_DEFAULT.get(tp, ())
+    text = value.strip().lower()
+    if text in ("0", "off", "none"):
+        return ()
+    sizes = []
+    for token in text.split(","):
+        token = token.strip()
+        if not token.isdigit():
+            raise ValueError(f"{ROW_GROUP_ENV} takes comma-separated row counts or 0/off, got {value!r}")
+        rows = int(token)
+        if rows % MAX_SLAB_ROWS or not MAX_SLAB_ROWS < rows <= MAX_ROW_GROUP_ROWS:
+            raise ValueError(
+                f"{ROW_GROUP_ENV}: a row group is 2..{MAX_ROW_GROUP_ROWS // MAX_SLAB_ROWS} slabs of {MAX_SLAB_ROWS} "
+                f"rows, got {rows}"
+            )
+        sizes.append(rows)
+    return tuple(sorted(set(sizes), reverse=True))
+
+
+def row_group_sizes_from_env(*, tp: int | None = None) -> tuple[int, ...]:
+    return parse_row_group_sizes(os.environ.get(ROW_GROUP_ENV), tp=tp)
+
+
+def row_group_units(passes: Sequence[Qwen38StreamedPass], sizes: Sequence[int]) -> list[tuple[int, ...]]:
+    """The units of a group of passes, in plan order: each run of consecutive ``MAX_SLAB_ROWS``-row slab passes split
+    greedily into row groups of ``sizes`` (largest first), every other pass (and a run's remainder) a unit of one."""
+
+    sizes = sorted({int(size) for size in sizes}, reverse=True)
+    units: list[tuple[int, ...]] = []
+    run: list[int] = []
+
+    def flush() -> None:
+        at = 0
+        while at < len(run):
+            for size in sizes:
+                count = size // MAX_SLAB_ROWS
+                if len(run) - at >= count:
+                    units.append(tuple(run[at : at + count]))
+                    at += count
+                    break
+            else:
+                units.append((run[at],))
+                at += 1
+        run.clear()
+
+    for index, item in enumerate(passes):
+        if item.kind == "slab" and item.rows == MAX_SLAB_ROWS:
+            run.append(index)
+        else:
+            flush()
+            units.append((index,))
+    flush()
+    return units
+
+
 class Qwen38StreamedPrefill:
     """One prompt's layer-major prefill with the offloaded MoE layers streamed (see the module docstring).
 
@@ -597,6 +678,8 @@ class Qwen38StreamedPrefill:
         pass_costs: dict[int, float] | None = None,
         cover_forms: bool = False,
         slab_traces: Any | None = None,
+        row_group_sizes: Sequence[int] = (),
+        row_groups_ready: bool = False,
     ) -> None:
         if chunk_state is None or int(chunk_state.rows) != CHUNK_ROWS:
             raise ValueError(f"the streamed prefill needs the {CHUNK_ROWS}-row chunk state (the tail and the hand-off)")
@@ -647,6 +730,14 @@ class Qwen38StreamedPrefill:
         self.slab_traces = slab_traces
         self._body_counts = [0, 0]  # traced, eager slab bodies of the current prefill
         self.last_stats: Qwen38StreamedPrefillStats | None = None
+        # T1: the row-group sizes (row_group_units). They run only once their programs are compiled (``ready``: the
+        # chain's cover warm ran ``warm_row_group`` for each, see ``row_groups_warmed``) and never with slab traces
+        # (their bodies are per pass). The cover warm itself runs no row group: it compiles them.
+        self.row_group_sizes = tuple(int(size) for size in row_group_sizes)
+        self.row_groups_ready = bool(row_groups_ready)
+        self.row_groups_warmed: tuple[int, ...] = ()
+        self._row_group_rows: list[int] = []
+        self._row_group_bodies = 0
 
     # ------------------------------------------------------------------ sizing
 
@@ -834,6 +925,8 @@ class Qwen38StreamedPrefill:
 
         groups = group_passes(passes, self.max_group_rows())
         self._body_counts = [0, 0]
+        self._row_group_rows = []
+        self._row_group_bodies = 0
         layer_timings: list[Qwen38StreamedLayerTiming] = []
         uploads = []
         inputs_ms = loop_ms = 0.0
@@ -891,6 +984,8 @@ class Qwen38StreamedPrefill:
             traced_bodies=self._body_counts[0],
             eager_slab_bodies=self._body_counts[1],
             ple_wait_ms=ple_wait_ms,
+            row_groups=tuple(self._row_group_rows),
+            row_group_bodies=self._row_group_bodies,
         )
         return ple_context, handoff_ms
 
@@ -949,16 +1044,82 @@ class Qwen38StreamedPrefill:
             raise
         return residuals, ropes, scalars, selectors, paddings, owned
 
+    def _units(self, group, traces) -> list[tuple[int, ...]]:
+        """The group's units (row_group_units) when the row-group schedule runs, else one unit per pass."""
+
+        if not self.row_group_sizes or not self.row_groups_ready or traces is not None or self.cover_forms:
+            return [(index,) for index in range(len(group))]
+        return row_group_units(group, self.row_group_sizes)
+
+    def _warm_pass(self, group) -> int | None:
+        """The cover warm's full-size slab pass whose form and rows warm the row groups (None: no such pass)."""
+
+        if not self.cover_forms or not self.row_group_sizes:
+            return None
+        for index, item in enumerate(group):
+            if item.kind == "slab" and item.rows == MAX_SLAB_ROWS and not item.padded:
+                return index
+        return None
+
+    def _row_group_pass(self, model, layer_index, item, form, index, prepared, rope, scalar, padding, qsa):
+        """One pass of a row group for ``layer_index``: its PLE loader (layer 1) and QSA chunk factory bind its own
+        inputs, run when the layer reaches the pass."""
+
+        ple_load = None
+        if layer_index == PLE_LAYER:
+
+            def ple_load(form=form, inputs=prepared[index]):
+                ttnn.copy_host_to_device_tensor(self._ple_embedding_rows(inputs), form.ple_rows.embedding_rows)
+                return form.ple_rows
+
+        qsa_chunk = None
+        if qsa:
+
+            def qsa_chunk(item=item, scalar=scalar, form=form):
+                return qsa_module.derive_qsa_chunk_inputs(
+                    scalar,
+                    model.qsa_position_constants,
+                    form.qsa_chunk_constants,
+                    score_blocks=_score_blocks(model, item, getattr(self, "score_blocks_override", None)),
+                    kv_valid_rows=int(item.position) + item.rows,
+                )
+
+        return ple_load, qsa_chunk
+
     def _run_group(self, group, prepared):
         model, mesh, state, streamer = self.model, self.mesh, self.state, self.streamer
         inputs_started = time.perf_counter_ns()
         residuals, ropes, scalars, selectors, paddings, owned = self._group_inputs(group, prepared)
-        inputs_ms = (time.perf_counter_ns() - inputs_started) / 1e6
         keys = [(layer.namespace.value, layer.layer_index) for layer in model.layers]
         mtp_layer = None if self.mtp is None else self.mtp.alignment.layer
         if mtp_layer is not None:
             keys.append((mtp_layer.namespace.value, mtp_layer.layer_index))  # the 49th layer: ("mtp", 0)
         traces = self.slab_traces if self.slab_traces is not None and self.slab_traces.bodies else None
+        # T1: the units (a pass, or a row group of consecutive full slabs); a row group holds its rows in one tensor
+        units = self._units(group, traces)
+        held: list[Any] = [None] * len(units)  # a row group's [1,4,R,H/TP] rows (residuals[i] of its passes: None)
+        starts: dict[int, int] = {}  # a row-group pass's first row in its group
+        try:
+            for unit_index, unit in enumerate(units):
+                if len(unit) == 1:
+                    continue
+                held[unit_index] = row_group_rows([residuals[index] for index in unit])
+                offset = 0
+                for index in unit:
+                    ttnn.deallocate(residuals[index])
+                    residuals[index] = None
+                    starts[index] = offset
+                    offset += group[index].rows
+                self._row_group_rows.append(offset)
+        except BaseException:
+            for tensor in [*held, *residuals]:
+                if tensor is not None:
+                    ttnn.deallocate(tensor)
+            for tensor in owned:
+                ttnn.deallocate(tensor)
+            raise
+        warm_index = self._warm_pass(group)
+        inputs_ms = (time.perf_counter_ns() - inputs_started) / 1e6
         # the traced bodies bind the k-th offloaded layer to slot set k % 2 (slab_traces): pin the first set
         streamer.begin(keys, **({} if traces is None else {"first_set": 0}))
         resident = streamer.resident_keys()
@@ -978,7 +1139,34 @@ class Qwen38StreamedPrefill:
                         ttnn.synchronize_device(mesh)
                 layer_started = time.perf_counter_ns()
                 qsa = layer.layer_type is Qwen38TTNNLayerType.QSA
-                for index, item in enumerate(group):
+                for unit_index, unit in enumerate(units):
+                    if len(unit) > 1:
+                        passes = []
+                        for index in unit:
+                            item = group[index]
+                            form = item.chunk_state
+                            ple_load, qsa_chunk = self._row_group_pass(
+                                model, layer_index, item, form, index, prepared, ropes[index], scalars[index],
+                                paddings[index], qsa,
+                            )
+                            passes.append(
+                                Qwen38TTNNRowGroupPass(
+                                    form.layers[layer_index],
+                                    starts[index],
+                                    prepared_ple_rows=ple_load,
+                                    rope_rows=ropes[index],
+                                    qsa_chunk=qsa_chunk,
+                                    qsa_chunk_constants=form.qsa_chunk_constants,
+                                    padding=paddings[index],
+                                )
+                            )
+                            self._body_counts[1] += 1
+                        rows, held[unit_index] = held[unit_index], None
+                        held[unit_index] = layer.forward_row_group(rows, state.layers[layer_index], tuple(passes))
+                        self._row_group_bodies += 1
+                        continue
+                    index = unit[0]
+                    item = group[index]
                     form = item.chunk_state
                     ple_rows = None
                     if layer_index == PLE_LAYER:
@@ -1023,6 +1211,8 @@ class Qwen38StreamedPrefill:
                     )
                     if qsa_chunk is not None:
                         qsa_chunk.deallocate()
+                if warm_index is not None:
+                    self._warm_row_groups(layer, layer_index, group[warm_index], residuals[warm_index])
                 streamer.layer_done(layer.layer_index, namespace=key[0])
                 if not self.profile:
                     # The next offloaded layer uploads now if its slot set is free: cq0 runs this layer meanwhile.
@@ -1036,14 +1226,25 @@ class Qwen38StreamedPrefill:
                 timings.append(
                     Qwen38StreamedLayerTiming(layer.layer_index, is_resident, elapsed - upload_ms, upload_ms, device_ms)
                 )
+            if warm_index is not None:
+                self.row_groups_warmed = tuple(self.row_group_sizes)
             if mtp_layer is not None:
                 key = keys[-1]
                 uploads_before = len(streamer.uploads)
                 layer_started = time.perf_counter_ns()
-                for index, item in enumerate(group):
-                    self._mtp_rows(
-                        item, residuals[index], ropes[index], scalars[index], selectors[index], paddings[index]
-                    )
+                for unit_index, unit in enumerate(units):
+                    for index in unit:
+                        item = group[index]
+                        if held[unit_index] is None:
+                            self._mtp_rows(
+                                item, residuals[index], ropes[index], scalars[index], selectors[index], paddings[index]
+                            )
+                            continue
+                        rows = row_group_pass_rows(held[unit_index], starts[index], item.rows)
+                        try:
+                            self._mtp_rows(item, rows, ropes[index], scalars[index], selectors[index], paddings[index])
+                        finally:
+                            ttnn.deallocate(rows)
                 streamer.layer_done(mtp_layer.layer_index, namespace=key[0])
                 elapsed = (time.perf_counter_ns() - layer_started) / 1e6
                 upload_ms = sum(upload.host_ms for upload in streamer.uploads[uploads_before:])
@@ -1054,8 +1255,9 @@ class Qwen38StreamedPrefill:
                 )
         finally:
             loop_ms = (time.perf_counter_ns() - loop_started) / 1e6
-            for residual in residuals:
-                ttnn.deallocate(residual)
+            for residual in [*residuals, *held]:
+                if residual is not None:
+                    ttnn.deallocate(residual)
             done = set()
             for item_selectors in selectors:
                 if item_selectors is not None and id(item_selectors) not in done:
@@ -1067,6 +1269,19 @@ class Qwen38StreamedPrefill:
                 if padding is not None:
                     padding.deallocate()
         return timings, list(streamer.end()), inputs_ms, loop_ms
+
+    def _warm_row_groups(self, layer, layer_index: int, item, residual) -> None:
+        """The cover warm's row-group compile for one layer (``Qwen38TTNNDecoderLayer.warm_row_group``): per row-group
+        size, the full-size slab pass's residual rows (borrowed) repeated to the size, on its form's layer state."""
+
+        form = item.chunk_state
+        for size in self.row_group_sizes:
+            count = size // MAX_SLAB_ROWS
+            rows = row_group_rows([residual] * count)
+            passes = tuple(
+                Qwen38TTNNRowGroupPass(form.layers[layer_index], slab * MAX_SLAB_ROWS) for slab in range(count)
+            )
+            layer.warm_row_group(rows, passes)
 
     def _mtp_rows(self, item, residual, rope, scalar, selectors, padding=None) -> None:
         """The MTP layer's rows of one pass on its layer-47 residual rows (not consumed): the tokens one position
@@ -1259,6 +1474,7 @@ def streamed_prefill_runner(
     min_rows: int | None = None,
     pass_costs: dict[int, float] | None | str = "default",
     pipelined: bool | None = None,
+    row_group_sizes: Sequence[int] | None = None,
 ):
     """The eager hybrid chain's ``prefill_runner`` (``Qwen38TracedChain.chunk_prefill`` calls it at TP1 / TP2):
     ``runner(chain, token_ids, start_position=, ple_context=, forced_step=, following_token=, should_stop=,
@@ -1348,6 +1564,9 @@ def streamed_prefill_runner(
             cover_forms=runner.cover_forms,
             # W25: the chain's captured slab bodies (none while the open warms: captured after its warm passes)
             slab_traces=getattr(chain, "slab_traces", None),
+            # T1: the row-group schedule once the chain's cover warm compiled it (runner.row_groups_ready)
+            row_group_sizes=runner.row_group_sizes,
+            row_groups_ready=runner.row_groups_ready,
         )
         prefill.score_blocks_override = getattr(runner, "score_blocks_override", None)  # the open's width warm (W24)
         result = prefill.run(
@@ -1362,6 +1581,8 @@ def streamed_prefill_runner(
             window=window,
         )
         runner.last_stats = prefill.last_stats
+        if prefill.row_groups_warmed and prefill.row_groups_warmed == runner.row_group_sizes:
+            runner.row_groups_ready = True  # the cover warm compiled every row-group size
         return result
 
     def planned_rows(token_ids, start_position: int, window: tuple[int, int] | None = None) -> int:
@@ -1402,6 +1623,10 @@ def streamed_prefill_runner(
     runner.pass_costs = costs
     runner.cover_forms = False
     runner.score_blocks_override = None
+    # T1: the row-group sizes (QWEN38_ROW_GROUPS; empty: the per-pass schedule) and whether the chain's cover warm
+    # compiled them (set by the first cover warm prefill; a chain that never ran one keeps the per-pass schedule)
+    runner.row_group_sizes = row_group_sizes_from_env() if row_group_sizes is None else tuple(row_group_sizes)
+    runner.row_groups_ready = False
     return runner
 
 
@@ -1453,6 +1678,11 @@ __all__ = [
     "GROUP_DRAM_RESERVE_BYTES",
     "PASS_COSTS",
     "PASS_COST_TIE_SECONDS",
+    "ROW_GROUP_ENV",
+    "ROW_GROUP_SIZES_DEFAULT",
+    "parse_row_group_sizes",
+    "row_group_sizes_from_env",
+    "row_group_units",
     "Qwen38PassLayout",
     "STREAM_MIN_ROWS",
     "STREAM_MIN_ROWS_ENV",

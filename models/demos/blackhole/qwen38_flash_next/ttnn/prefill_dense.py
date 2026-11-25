@@ -20,7 +20,14 @@ from typing import Any, Mapping
 
 import ttnn
 from models.demos.blackhole.qwen38_flash_next.ttnn import decode_matmul
-from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import MESH_SHAPE, SLAB_ROWS_RULE, TP_SIZE, is_slab_rows
+from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import (
+    LONG_CHUNK_ROWS,
+    MAX_SLAB_ROWS,
+    MESH_SHAPE,
+    SLAB_ROWS_RULE,
+    TP_SIZE,
+    is_slab_rows,
+)
 from models.demos.blackhole.qwen38_flash_next.ttnn.decode_matmul import prefill_matmul_program_config
 
 # Bytes of one 32 x 32 tile: bf16; bfloat8_b (1024 mantissa bytes + 64 shared exponents); bfloat4_b (512 + 64).
@@ -152,6 +159,67 @@ def plan_bytes_per_device(weight_dtypes: Mapping[str, str] | None = None) -> int
     )
 
 
+# T1 row groups (lab note "2026-11-25 - q38fn rowgroup schedule"): the stateless sections of a layer (both gated
+# residuals, the MoE) run once over a row group of several consecutive full slabs instead of once per slab. A row group
+# holds more than one slab and at most MAX_ROW_GROUP_ROWS rows, in whole 128-row blocks.
+MAX_ROW_GROUP_ROWS = 16384
+
+
+def is_row_group_rows(rows) -> bool:
+    """True for a row group's row count: past the largest slab, at most ``MAX_ROW_GROUP_ROWS``, whole 128-row blocks."""
+
+    return (
+        not isinstance(rows, bool)
+        and type(rows) is int
+        and MAX_SLAB_ROWS < rows <= MAX_ROW_GROUP_ROWS
+        and rows % LONG_CHUNK_ROWS == 0
+    )
+
+
+def is_slab_or_row_group_rows(rows) -> bool:
+    """A slab's or a row group's row count: the rows the 2D-multicast slab linears serve."""
+
+    return is_slab_rows(rows) or is_row_group_rows(rows)
+
+
+def row_group_program_config(base, mesh_device, rows: int, k: int, n: int):
+    """``base(mesh_device, rows, k, n)`` (a slab's 2D-multicast config rule) extended past ``MAX_SLAB_ROWS`` rows.
+
+    Up to a slab's rows: ``base``'s config itself (the slab path unchanged). Past them: the largest slab's config with
+    its per-core M block kept as the output block (``out_block_h``) and the per-core M a whole number of such blocks,
+    so a core loops over M blocks instead of growing its circular buffers (the static CBs of one block of a 4096-row
+    call would not fit L1). Every K-dependent field (``in0_block_w``), the output subblock, the columns and the per-core
+    N are the slab's: each output tile is the same tile products accumulated over the same K blocks in the same order,
+    so a row's result does not depend on the rows beside it (bitwise the slab's; tests/test_rowgroup_device.py)."""
+
+    if rows <= MAX_SLAB_ROWS:
+        return base(mesh_device, rows, k, n)
+    if not is_row_group_rows(rows):
+        raise ValueError(f"a row group takes whole 128-row blocks past {MAX_SLAB_ROWS} up to {MAX_ROW_GROUP_ROWS}, got {rows}")
+    reference = base(mesh_device, MAX_SLAB_ROWS, k, n)
+    if getattr(reference, "per_core_M", None) is None:
+        raise ValueError(f"the slab config of [{MAX_SLAB_ROWS}, {k}] x [{k}, {n}] is not a 2D-multicast config")
+    grid = mesh_device.compute_with_storage_grid_size()
+    m_tiles = rows // ttnn.TILE_SIZE
+    block_h = int(reference.per_core_M)
+    per_core_m = math.ceil(math.ceil(m_tiles / int(grid.y)) / block_h) * block_h
+    grid_rows = math.ceil(m_tiles / per_core_m)
+    columns = int(reference.compute_with_storage_grid_size.x)
+    return ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
+        compute_with_storage_grid_size=(columns, grid_rows),
+        in0_block_w=int(reference.in0_block_w),
+        out_subblock_h=int(reference.out_subblock_h),
+        out_subblock_w=int(reference.out_subblock_w),
+        out_block_h=block_h,
+        out_block_w=int(reference.per_core_N),
+        per_core_M=per_core_m,
+        per_core_N=int(reference.per_core_N),
+        transpose_mcast=False,
+        fused_activation=None,
+        fuse_batch=False,
+    )
+
+
 def wide_prefill_matmul_program_config(mesh_device, rows: int, k: int, n: int):
     """The 2D-multicast config that runs the most columns for a ``[rows, k] x [k, n]`` slab linear.
 
@@ -206,6 +274,9 @@ def slab_linear_l1_bytes(config, *, activation_tile_bytes: int, weight_tile_byte
     block_w = getattr(config, "in0_block_w", None)
     if per_core_m is None or per_core_n is None or block_w is None:
         return 0
+    # a row group's config loops over output blocks: its CBs hold one block (row_group_program_config)
+    per_core_m = min(per_core_m, getattr(config, "out_block_h", None) or per_core_m)
+    per_core_n = min(per_core_n, getattr(config, "out_block_w", None) or per_core_n)
     return (
         2 * per_core_m * block_w * activation_tile_bytes
         + 2 * block_w * per_core_n * weight_tile_bytes
@@ -274,7 +345,9 @@ class Qwen38TTNNPrefillDense:
 
         key = (rows, k, n)
         if key not in self._program_configs:
-            self._program_configs[key] = wide_prefill_matmul_program_config(self.mesh_device, rows, k, n)
+            self._program_configs[key] = row_group_program_config(
+                wide_prefill_matmul_program_config, self.mesh_device, rows, k, n
+            )
         return self._program_configs[key]
 
     def block_rows(self, rows: int, k: int, n: int, *, weight_dtype, out_dtype=None) -> int:

@@ -55,7 +55,13 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.gr import (
     block_rows_shape,
     residual_rows_shape,
 )
-from models.demos.blackhole.qwen38_flash_next.ttnn.moe import SUPPORTED_ROWS, Qwen38TTNNMoE, Qwen38TTNNRouting
+from models.demos.blackhole.qwen38_flash_next.ttnn.moe import (
+    SUPPORTED_ROWS,
+    Qwen38TTNNMoE,
+    Qwen38TTNNMoESlabCall,
+    Qwen38TTNNRouting,
+)
+from models.demos.blackhole.qwen38_flash_next.ttnn.prefill_dense import MAX_ROW_GROUP_ROWS, is_row_group_rows
 from models.demos.blackhole.qwen38_flash_next.ttnn.hybrid import streamer_mesh_contract
 from models.demos.blackhole.qwen38_flash_next.ttnn.ple import (
     Qwen38TTNNPLE,
@@ -163,6 +169,44 @@ class Qwen38TTNNDecoderLayerChunkState:
     ple: Qwen38TTNNPLERowsState | None
     moe: Qwen38TTNNMoE
     rows: int = CHUNK_ROWS
+
+
+@dataclass(frozen=True)
+class Qwen38TTNNRowGroupPass:
+    """One slab pass of a row group (T1, ``Qwen38TTNNDecoderLayer.forward_row_group``): its form's chunk state for
+    this layer, its first row in the group, a loader of its prepared PLE rows (the PLE layer only: writes the pass's
+    rows into its form's persistent PLE rows and returns them, called right before the pass's injection), its RoPE
+    rows, a factory of its QSA chunk inputs (QSA layers: called right before the pass's attention, freed after), the
+    QSA chunk constants and its padding (a padded slab)."""
+
+    chunk_state: Qwen38TTNNDecoderLayerChunkState
+    start: int
+    prepared_ple_rows: Callable[[], Any] | None = None
+    rope_rows: Any = None
+    qsa_chunk: Callable[[], Any] | None = None
+    qsa_chunk_constants: Any = None
+    padding: Any = None
+
+    @property
+    def rows(self) -> int:
+        return int(self.chunk_state.rows)
+
+
+def row_group_pass_rows(residual_rows, start: int, rows: int):
+    """Rows ``[start, start + rows)`` of a row group's residual rows ``[1,4,R,H/TP]`` as a new tensor."""
+
+    return ttnn.slice(
+        residual_rows,
+        (0, 0, start, 0),
+        (1, RESIDUAL_BRANCHES, start + rows, LOCAL_HIDDEN_SIZE),
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+
+
+def row_group_rows(pieces):
+    """A row group's residual rows: the passes' ``[1,4,rows,H/TP]`` rows (borrowed) concatenated in row order."""
+
+    return ttnn.concat(list(pieces), dim=2, memory_config=ttnn.DRAM_MEMORY_CONFIG)
 
 
 @dataclass(frozen=True)
@@ -1338,6 +1382,54 @@ class Qwen38TTNNDecoderLayer:
         inject = fused_kernels.resolve("ple_slab")
         return inject(self.ple, residual_rows, prepared.embedding_rows, rows_state, padding)
 
+    def _chunk_attention(
+        self,
+        attention_input,
+        generic_state: Qwen38TTNNDecoderLayerGenericState,
+        chunk_state: Qwen38TTNNDecoderLayerChunkState,
+        *,
+        rope_rows,
+        qsa_chunk,
+        qsa_chunk_constants,
+        selectors,
+        gdn_step_anchor: bool,
+        padding,
+    ):
+        """One chunk's attention (GDN with its history / state commits, or QSA with its cache writes) on its attention
+        input rows (not consumed); returns ``(hidden rows, persistent)``: a GDN output is its rows state's persistent
+        buffer (never freed by the caller, overwritten by the form's next pass)."""
+
+        if isinstance(self.attention, Qwen38TTNNGDN):
+            result = self.attention.forward_rows(
+                attention_input, generic_state.attention, chunk_state.attention, padding=padding
+            )
+            if padding is not None:
+                self.attention.commit_rows_padded(
+                    generic_state.attention, chunk_state.attention, result.final_state, padding
+                )
+            elif selectors is None:
+                self.attention.commit_rows_full(generic_state.attention, chunk_state.attention, result.final_state)
+            else:
+                self.attention.commit_rows(
+                    generic_state.attention, chunk_state.attention, selectors, step_committed_rows=gdn_step_anchor
+                )
+                _deallocate_unique(result.final_state)
+            return result.hidden_rows, True  # the persistent rows output: never deallocated here
+        if rope_rows is None or qsa_chunk is None or qsa_chunk_constants is None:
+            raise ValueError("chunk QSA needs the RoPE rows, the chunk inputs and the chunk constants")
+        attention_hidden = self.attention.forward_chunk_generic(
+            attention_input,
+            generic_state.attention,
+            chunk_state.attention,
+            cos=rope_rows.cos,
+            sin=rope_rows.sin,
+            block_start_cos=rope_rows.block_start_cos,
+            block_start_sin=rope_rows.block_start_sin,
+            chunk=qsa_chunk,
+            constants=qsa_chunk_constants,
+        )
+        return attention_hidden, False
+
     def forward_chunk_generic(
         self,
         residual_rows,
@@ -1396,38 +1488,17 @@ class Qwen38TTNNDecoderLayer:
 
         attention_input, attention_gr_state = self.attention_gr.read_rows(residual)
         self._validate_block_rows(attention_input, label="chunk attention GR read", rows=rows)
-        if isinstance(self.attention, Qwen38TTNNGDN):
-            result = self.attention.forward_rows(
-                attention_input, generic_state.attention, chunk_state.attention, padding=padding
-            )
-            if padding is not None:
-                self.attention.commit_rows_padded(
-                    generic_state.attention, chunk_state.attention, result.final_state, padding
-                )
-            elif selectors is None:
-                self.attention.commit_rows_full(generic_state.attention, chunk_state.attention, result.final_state)
-            else:
-                self.attention.commit_rows(
-                    generic_state.attention, chunk_state.attention, selectors, step_committed_rows=gdn_step_anchor
-                )
-                _deallocate_unique(result.final_state)
-            attention_hidden = result.hidden_rows  # the persistent rows output: never deallocated here
-            persistent_hidden = True
-        else:
-            if rope_rows is None or qsa_chunk is None or qsa_chunk_constants is None:
-                raise ValueError("chunk QSA needs the RoPE rows, the chunk inputs and the chunk constants")
-            attention_hidden = self.attention.forward_chunk_generic(
-                attention_input,
-                generic_state.attention,
-                chunk_state.attention,
-                cos=rope_rows.cos,
-                sin=rope_rows.sin,
-                block_start_cos=rope_rows.block_start_cos,
-                block_start_sin=rope_rows.block_start_sin,
-                chunk=qsa_chunk,
-                constants=qsa_chunk_constants,
-            )
-            persistent_hidden = False
+        attention_hidden, persistent_hidden = self._chunk_attention(
+            attention_input,
+            generic_state,
+            chunk_state,
+            rope_rows=rope_rows,
+            qsa_chunk=qsa_chunk,
+            qsa_chunk_constants=qsa_chunk_constants,
+            selectors=selectors,
+            gdn_step_anchor=gdn_step_anchor,
+            padding=padding,
+        )
         _deallocate_unique(attention_input)
         self._validate_block_rows(attention_hidden, label="chunk attention output", rows=rows)
 
@@ -1452,6 +1523,168 @@ class Qwen38TTNNDecoderLayer:
         _deallocate_unique(mlp_result.hidden_sharded, mlp_gr_state.residual, mlp_gr_state.injection)
         self._validate_residual_rows(residual, label="chunk decoder-layer output residual rows", rows=rows)
         return residual
+
+    # ------------------------------------------------------------------ T1: the row-group schedule
+
+    def _row_group_passes(self, residual_rows, passes) -> int:
+        rows = int(_shape(residual_rows)[2])
+        if not is_row_group_rows(rows):
+            raise ValueError(f"a row group holds more than one slab and at most {MAX_ROW_GROUP_ROWS} rows, got {rows}")
+        self._validate_residual_rows(residual_rows, label="row-group residual rows", rows=rows)
+        covered = 0
+        for item in passes:
+            if not isinstance(item, Qwen38TTNNRowGroupPass):
+                raise TypeError(f"row-group passes are Qwen38TTNNRowGroupPass, got {type(item).__name__}")
+            self._validate_chunk_state(item.chunk_state)
+            if not is_slab_rows(item.rows) or item.start != covered:
+                raise ValueError("a row group's passes are slabs covering its rows in order")
+            if item.padding is not None:
+                item.padding.validate(item.rows)
+            covered += item.rows
+        if covered != rows:
+            raise ValueError(f"the row group's passes cover {covered} of its {rows} rows")
+        return rows
+
+    def forward_row_group(
+        self,
+        residual_rows,
+        generic_state: Qwen38TTNNDecoderLayerGenericState,
+        passes: "tuple[Qwen38TTNNRowGroupPass, ...]",
+    ):
+        """Advance a row group's residual rows ``[1,4,R,H/TP]`` (consecutive slab passes, consumed) through this layer
+        (T1, the streamed prefill's row-group schedule): the PLE (layer 1) and the attention **per pass, in order**
+        (the cross-pass state: GDN recurrence and conv history, QSA cache writes, PLE history), the attention GR read
+        and write, the MLP GR read, the MoE section (``Qwen38TTNNMoE.forward_rows``) and the MLP GR write **once over
+        the R rows**. Bitwise each pass's own ``forward_chunk_generic`` (every row-group op is per row; the attention
+        runs on each pass's rows exactly as there). Returns the ``[1,4,R,H/TP]`` output rows."""
+
+        rows = self._row_group_passes(residual_rows, passes)
+        self._validate_generic_state(generic_state)
+        dram = ttnn.DRAM_MEMORY_CONFIG
+        residual = residual_rows
+        if self.ple is not None:
+            generic_state.ple.token_context = None
+            residual = self._row_group_ple(residual, passes)
+        elif any(item.prepared_ple_rows is not None for item in passes):
+            raise ValueError("prepared PLE rows were supplied outside checkpoint layer 1")
+
+        attention_input, attention_gr_state = self.attention_gr.read_rows(residual)
+        self._validate_block_rows(attention_input, label="row-group attention GR read", rows=rows)
+        hiddens: list[Any] = []
+        try:
+            for item in passes:
+                pass_input = ttnn.slice(
+                    attention_input, (0, 0, item.start, 0), (1, 1, item.start + item.rows, LOCAL_HIDDEN_SIZE), memory_config=dram
+                )
+                chunk = item.qsa_chunk() if item.qsa_chunk is not None else None
+                try:
+                    hidden, persistent = self._chunk_attention(
+                        pass_input,
+                        generic_state,
+                        item.chunk_state,
+                        rope_rows=item.rope_rows,
+                        qsa_chunk=chunk,
+                        qsa_chunk_constants=item.qsa_chunk_constants,
+                        selectors=None,
+                        gdn_step_anchor=False,
+                        padding=item.padding,
+                    )
+                finally:
+                    if chunk is not None:
+                        chunk.deallocate()
+                _deallocate_unique(pass_input)
+                self._validate_block_rows(hidden, label="row-group pass attention output", rows=item.rows)
+                # a GDN output is its form's persistent buffer, which the form's next pass overwrites: kept as a copy
+                hiddens.append(ttnn.clone(hidden, memory_config=dram) if persistent else hidden)
+            attention_hidden = ttnn.concat(hiddens, dim=2, memory_config=dram)
+        finally:
+            _deallocate_unique(*hiddens)
+        _deallocate_unique(attention_input)
+        return self._row_group_tail(attention_hidden, attention_gr_state, passes, rows)
+
+    def _row_group_ple(self, residual, passes):
+        """The PLE layer's injection per pass on its rows of the row group (consumed), in pass order (the PLE
+        history); the injected rows concatenated."""
+
+        dram = ttnn.DRAM_MEMORY_CONFIG
+        pieces: list[Any] = []
+        try:
+            for item in passes:
+                if item.prepared_ple_rows is None:
+                    raise ValueError("the PLE layer's row-group pass needs its prepared persistent PLE rows")
+                piece = ttnn.slice(
+                    residual,
+                    (0, 0, item.start, 0),
+                    (1, RESIDUAL_BRANCHES, item.start + item.rows, LOCAL_HIDDEN_SIZE),
+                    memory_config=dram,
+                )
+                pieces.append(self._inject_ple_slab(piece, item.prepared_ple_rows(), item.chunk_state.ple, item.padding))
+            injected = ttnn.concat(pieces, dim=2, memory_config=dram)
+        finally:
+            _deallocate_unique(*pieces)
+        _deallocate_unique(residual)
+        return injected
+
+    def _row_group_tail(self, attention_hidden, attention_gr_state, passes, rows: int):
+        """The attention GR write, the MLP GR read, the MoE section and the MLP GR write over the row group's rows."""
+
+        self._validate_block_rows(attention_hidden, label="row-group attention output", rows=rows)
+        residual = self.attention_gr.write_rows(attention_hidden, attention_gr_state)
+        _deallocate_unique(attention_hidden, attention_gr_state.residual, attention_gr_state.injection)
+        self._validate_residual_rows(residual, label="row-group post-attention residual rows", rows=rows)
+
+        mlp_input, mlp_gr_state = self.mlp_gr.read_rows(residual)
+        self._validate_block_rows(mlp_input, label="row-group MLP GR read", rows=rows)
+        slabs = tuple(Qwen38TTNNMoESlabCall(item.chunk_state.moe, item.start) for item in passes)
+        with self.expert_streamer.layer(self.layer_index, namespace=self.namespace.value) as packed_experts:
+            if not isinstance(packed_experts, tuple) or len(packed_experts) != 2:
+                raise RuntimeError("BF4 streamer must yield exactly (packed_w0_w1, packed_w2)")
+            output = passes[0].chunk_state.moe.forward_rows(
+                mlp_input, packed_experts[0], packed_experts[1], slabs=slabs
+            )
+        _deallocate_unique(mlp_input)
+        self._validate_block_rows(output, label="row-group routed/shared MoE output", rows=rows)
+        residual = self.mlp_gr.write_rows(output, mlp_gr_state)
+        _deallocate_unique(output, mlp_gr_state.residual, mlp_gr_state.injection)
+        self._validate_residual_rows(residual, label="row-group decoder-layer output residual rows", rows=rows)
+        return residual
+
+    def warm_row_group(self, residual_rows, passes: "tuple[Qwen38TTNNRowGroupPass, ...]"):
+        """Compile every program :meth:`forward_row_group` runs beyond the per-pass ones, without touching any state:
+        the same op sequence on ``residual_rows`` (consumed) with each pass's attention replaced by a copy of its input
+        rows (and, on the PLE layer, the injection by the identity), plus the per-pass row slices of the output (the
+        MTP layer's inputs). The streamed prefill's cover warm runs it per layer (the serving chain forbids program
+        cache misses after its open). Returns nothing; every tensor is released."""
+
+        rows = self._row_group_passes(residual_rows, passes)
+        dram = ttnn.DRAM_MEMORY_CONFIG
+        residual = residual_rows
+        if self.ple is not None:
+            pieces = [
+                ttnn.slice(
+                    residual,
+                    (0, 0, item.start, 0),
+                    (1, RESIDUAL_BRANCHES, item.start + item.rows, LOCAL_HIDDEN_SIZE),
+                    memory_config=dram,
+                )
+                for item in passes
+            ]
+            residual = ttnn.concat(pieces, dim=2, memory_config=dram)
+            _deallocate_unique(residual_rows, *pieces)
+        attention_input, attention_gr_state = self.attention_gr.read_rows(residual)
+        hiddens = []
+        for item in passes:
+            piece = ttnn.slice(
+                attention_input, (0, 0, item.start, 0), (1, 1, item.start + item.rows, LOCAL_HIDDEN_SIZE), memory_config=dram
+            )
+            hiddens.append(ttnn.clone(piece, memory_config=dram))
+            _deallocate_unique(piece)
+        attention_hidden = ttnn.concat(hiddens, dim=2, memory_config=dram)
+        _deallocate_unique(attention_input, *hiddens)
+        output = self._row_group_tail(attention_hidden, attention_gr_state, passes, rows)
+        for item in passes:
+            _deallocate_unique(row_group_pass_rows(output, item.start, item.rows))
+        _deallocate_unique(output)
 
     def finish_chunk_state_inplace(
         self,

@@ -104,8 +104,11 @@ def test_gr_rows(tp_harness, block):
         try:
             chain = write_read(False, residual, block_rows, injection)
             owned += list(chain)
+            hits = fused.gr_rows.stats_counts["hit"]
             got = write_read(True, residual, block_rows, injection)
             owned += list(got)
+            if fused.gr_rows.admits_rows(rows):
+                assert fused.gr_rows.stats_counts["hit"] == hits + 1, "the read did not take the write's statistics"
             for name, a, b in zip(("residual", "block rows", "injection"), got, chain):
                 assert_shards_equal(a, b, f"GR {block} row group {rows} write+read {name}")
             # a fresh residual: the read's own statistics

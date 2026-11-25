@@ -426,35 +426,66 @@ def lowrank_gate_composed(gathered_partials, normalized, up_weight, prefill_dens
 
 
 # The statistics write_stats computed with the residual it wrote, for the next read_rows of that residual (the next GR
-# read: the attention write's output is the MLP read's input; the MLP write's the next layer's attention read). One
-# slot: a write replaces (and frees) an unconsumed entry; a read of another residual leaves it to the next write.
-_pending: tuple = ()
+# read: the attention write's output is the MLP read's input; the MLP write's the next layer's attention read). Keyed
+# by the residual: the streamed prefill runs a layer over every row group before the next layer, so several row groups'
+# entries are pending at once. A write whose output no GR read follows (``_read_follows``) keeps nothing, so nothing
+# outlives the prefill's scope; entries whose residual or statistics were freed are dropped on the next write.
+_pending: dict = {}
+# take hits / misses (a read without the write's statistics runs rms_norm_pre_all_gather), for the perf notes
+stats_counts = {"hit": 0, "miss": 0, "stored": 0, "skipped": 0}
+
+
+def _purge() -> None:
+    """Drop the entries whose residual or statistics were freed (a consumer that never read them, e.g. a warm)."""
+
+    for key, (r, s) in list(_pending.items()):
+        if not (r.is_allocated() and s.is_allocated()):
+            del _pending[key]
+            if s.is_allocated():
+                ttnn.deallocate(s)
 
 
 def _put_stats(residual, stats) -> None:
-    global _pending
-    drop_stats()
-    _pending = (residual, stats)
+    _purge()
+    _drop(id(residual))
+    _pending[id(residual)] = (residual, stats)
+
+
+def _drop(key) -> None:
+    entry = _pending.pop(key, None)
+    if entry is not None and entry[1].is_allocated():
+        ttnn.deallocate(entry[1])
 
 
 def drop_stats() -> None:
-    """Free the pending statistics (if any)."""
+    """Free every pending statistics tensor."""
 
-    global _pending
-    if _pending:
-        stats = _pending[1]
-        _pending = ()
-        if stats.is_allocated():
-            ttnn.deallocate(stats)
+    for key in list(_pending):
+        _drop(key)
 
 
 def _take_stats(residual):
-    global _pending
-    if _pending and _pending[0] is residual and residual.is_allocated() and _pending[1].is_allocated():
-        stats = _pending[1]
-        _pending = ()
-        return stats
+    entry = _pending.get(id(residual))
+    if entry is not None and entry[0] is residual and residual.is_allocated() and entry[1].is_allocated():
+        del _pending[id(residual)]
+        stats_counts["hit"] += 1
+        return entry[1]
+    _drop(id(residual))
+    _purge()
+    stats_counts["miss"] += 1
     return None
+
+
+def _read_follows(module) -> bool:
+    """Whether a GR read of the written residual follows this module's write: after every attention write (the MLP
+    read) and every MLP write but the last backbone layer's and the MTP layer's (the final norm reads those)."""
+
+    from ...layer import BACKBONE_LAYERS
+
+    weights = module.weights
+    if weights.block == "attn":
+        return True
+    return weights.namespace == "backbone" and weights.layer_index < BACKBONE_LAYERS - 1
 
 
 # The smallest row group served: at 4096 rows a core has one or two row tiles and the three programs are no faster
@@ -515,9 +546,13 @@ def write_rows_fused(module, block_rows, state, *, fallback):
     if not admits_rows(rows):
         return fallback(block_rows, state)
     module.mesh_contract.validate_tensor(state.injection, placement=TensorPlacement.REPLICATED)
+    if not _read_follows(module):
+        stats_counts["skipped"] += 1
+        return fallback(block_rows, state)
     output, stats = write_stats(block_rows, state.residual, state.injection)
     module.mesh_contract.validate_tensor(output, placement=TensorPlacement.HIDDEN_SHARDED, shard_dim=3)
     _put_stats(output, stats)
+    stats_counts["stored"] += 1
     return output
 
 

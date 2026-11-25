@@ -46,6 +46,7 @@ DEFAULT_ON: frozenset[str] = frozenset(
         "ple_slab",
         "qsa_slab",
         "qsa_slab_score",
+        "qsa_score_block",
         "position_derive",
         "qsa_index_tail",
         "qsa_main_tail",

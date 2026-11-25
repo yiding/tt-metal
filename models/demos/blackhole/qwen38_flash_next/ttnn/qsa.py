@@ -3880,6 +3880,7 @@ class Qwen38TTNNQSA:
     # the TP2 prefill slab's score blocks (ttnn/fused/qsa_slab.score_merge_slab, qsa_slab_score): both head pairs scored
     # on each device off the all-gathered index query, then one pair-add + mask program per score block (W39)
     _slab_score_fused = None
+    _slab_score_block_fused = None
     _post_attention_rows = None  # qsa_rows program 5: the tile's post-attention glue as one 48-core program
     # its admission predicate, bound with the handle (the fused module is a local import of __init__)
     _post_attention_rows_admits = None
@@ -4075,6 +4076,9 @@ class Qwen38TTNNQSA:
             self._selection_row_fused = fused_kernels.kernel("qsa_selection_row").fused
         if TP_COLLECTIVES and TP_SIZE == 2 and fused_kernels.enabled("qsa_slab_score"):
             self._slab_score_fused = fused_kernels.qsa_slab.score_merge_slab
+            if fused_kernels.enabled(fused_kernels.qsa_score_topk.SCORE_NAME):
+                # T5 (P10a): the whole score block (both pairs' indexer calls + the merge) in one program, bitwise
+                self._slab_score_block_fused = fused_kernels.qsa_score_topk.score_block
         if fused_kernels.enabled("qsa_score_merge"):
             self._score_merge_fused = fused_kernels.kernel("qsa_score_merge").fused
             self._lane_score_rows_of = fused_kernels.qsa_block.lane_score_rows_of
@@ -6778,7 +6782,28 @@ class Qwen38TTNNQSA:
             bound = chunk.topk_valid_lengths[start // SLAB_SCORE_BLOCK_ROWS] if chunk.topk_valid_lengths else None
             # the indexer stops at the same bound (SLAB_SCORE_BOUND)
             index_bound = _indexer_bound(bound) if SLAB_SCORE_BOUND else {}
-            if slab_score is not None:
+            score_block = getattr(self, "_slab_score_block_fused", None)
+            if slab_score is not None and score_block is not None:
+                paged = (
+                    {"page_table": index_kwargs["page_table"], "page_size": COMPRESS_RATIO * index_kwargs["paged_block_rows"]}
+                    if index_kwargs
+                    else {}
+                )
+                masked = score_block(
+                    gathered_query,
+                    index_cache,
+                    self.index_gate,
+                    chunk.kv_block_start,
+                    start,
+                    blocks,
+                    INDEXER_MASK_VALUE,
+                    index_bound.get("kv_len_tensor"),
+                    **paged,
+                )
+                _retag_tensor(masked, reference=state.compressed_index_cache, shard_dim=None)
+                self.mesh_contract.validate_tensor(masked, placement=TensorPlacement.REPLICATED)
+                _require_shape(masked, (1, 1, SLAB_SCORE_BLOCK_ROWS, blocks), "masked QSA slab block scores")
+            elif slab_score is not None:
                 partials = ([], [])
                 for tile_start in range(start, start + SLAB_SCORE_BLOCK_ROWS, CHUNK_ROWS):
                     for pair, heads in enumerate(

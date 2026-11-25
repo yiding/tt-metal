@@ -57,6 +57,7 @@ GEMM_CBS = (
     ("cb_ctl", 4, U32, SCHED_PAGE_BYTES, 1),
     ("cb_wctl", 5, U32, SCHED_PAGE_BYTES, 1),
     ("cb_stage", 6, U32, fp.TILE * OUT_TILES * 64, 1),
+    ("cb_xstage", 7, U32, fp.TILE * (HIDDEN_TILES // COLUMN_CORES) * 64 + 128, 1),
     ("cb_act", 16, ttnn.bfloat16, BF16_TILE, 2 * ACT_TILES),
     ("cb_out", 17, ttnn.bfloat16, BF16_TILE, 2 * OUT_TILES),
 )
@@ -156,8 +157,8 @@ def _weight_runs(groups, tiles_attr: str) -> list[int]:
     return [len(words) // 4] + words
 
 
-def grouped_gemm_program(x_sorted, schedule, out_sorted, w01_slots, w2_slots, *, slot_width: int):
-    mesh = x_sorted.device()
+def grouped_gemm_program(hidden_rm, sorted_tokens, schedule, out_sorted, w01_slots, w2_slots, *, slot_width: int):
+    mesh = hidden_rm.device()
     grid = mesh.compute_with_storage_grid_size()
     if grid.y != COLUMN_CORES:
         raise ValueError(f"moe_grouped needs grid columns of {COLUMN_CORES} cores, got {grid.x}x{grid.y}")
@@ -194,7 +195,8 @@ def grouped_gemm_program(x_sorted, schedule, out_sorted, w01_slots, w2_slots, *,
             reader_args.append(
                 (
                     core,
-                    [x_sorted.buffer_address(), schedule.buffer_address(), n, c, noc_x, *ys, slot_width]
+                    [hidden_rm.buffer_address(), schedule.buffer_address(), sorted_tokens.buffer_address(), n, c, noc_x, *ys]
+                    + [slot_width]
                     + w01_addr
                     + w2_addr
                     + w01_banks
@@ -224,7 +226,11 @@ def grouped_gemm_program(x_sorted, schedule, out_sorted, w01_slots, w2_slots, *,
                 first += g.width * INTER_TILES
             compute_args.append((core, words))
     reader = fp.reader_kernel(
-        KERNELS["reader"], cores, [*fp.accessor_args(x_sorted), *fp.accessor_args(schedule)], reader_args, named=named
+        KERNELS["reader"],
+        cores,
+        [*fp.accessor_args(hidden_rm), *fp.accessor_args(schedule), *fp.accessor_args(sorted_tokens)],
+        reader_args,
+        named=named,
     )
     writer = fp.writer_kernel(
         KERNELS["writer"], cores, [*fp.accessor_args(out_sorted), *fp.accessor_args(schedule)], writer_args, named=named
@@ -244,11 +250,76 @@ def grouped_gemm_program(x_sorted, schedule, out_sorted, w01_slots, w2_slots, *,
     return fp.program_descriptor([reader, writer, compute], cbs=cbs, semaphores=sems)
 
 
-def grouped_gemm(x_sorted, schedule, out_sorted, w01_slots, w2_slots, *, slot_width: int):
-    """Expert rows of the sorted x into ``out_sorted`` (ROW_MAJOR bf16 ``[1, 1, row_tiles * 32, 2560]``, real rows
-    only). ``x_sorted`` TILE bf16 of the same shape, ``schedule`` uint32 ``[columns, SCHED_WORDS]`` ROW_MAJOR job lists,
-    ``w01_slots`` / ``w2_slots`` moe_compute's prepared BF4 weights (one or two slots of ``slot_width`` experts, the
-    expert index of a job counts across slots)."""
+def grouped_gemm(hidden_rm, sorted_tokens, schedule, out_sorted, w01_slots, w2_slots, *, slot_width: int):
+    """Expert rows of the row group into ``out_sorted`` (ROW_MAJOR bf16 ``[1, 1, C, 2560]``, sorted row s at page s,
+    real rows only). ``hidden_rm`` the row group's ROW_MAJOR bf16 ``[1, 1, rows, 2560]`` x (moe_compute's sparse
+    input bytes), ``sorted_tokens`` uint32 ``[1, 1, C / 32, 32]`` the token of each sorted row (``UNOWNED``: pad),
+    ``schedule`` uint32 ``[1, 1, columns, SCHED_WORDS]`` job lists, ``w01_slots`` / ``w2_slots`` moe_compute's prepared
+    BF4 weights (one or two slots of ``slot_width`` experts; a job's expert index counts across slots)."""
 
-    descriptor = grouped_gemm_program(x_sorted, schedule, out_sorted, w01_slots, w2_slots, slot_width=slot_width)
-    return fp.run_program([x_sorted, schedule, *w01_slots, *w2_slots, out_sorted], descriptor)
+    descriptor = grouped_gemm_program(
+        hidden_rm, sorted_tokens, schedule, out_sorted, w01_slots, w2_slots, slot_width=slot_width
+    )
+    return fp.run_program([hidden_rm, sorted_tokens, schedule, *w01_slots, *w2_slots, out_sorted], descriptor)
+
+
+# ---------------------------------------------------------------- combine (moe_slab_reduce's chain over sorted rows)
+
+MAP_WORDS = 16  # u32 per row map page: the top_k sorted rows of a token row (0xFFFFFFFF: not owned), 64-byte pages
+UNOWNED = 0xFFFFFFFF
+
+
+def combine_program(sorted_rows, scores, row_map, out, *, rows: int):
+    from .. import moe_slab_reduce as sr
+
+    mesh = sorted_rows.device()
+    work = fp.split_work(rows // fp.TILE * sr.BANDS, mesh)
+    cores = fp.core_rectangle(work, mesh)
+    cb_specs = [c for c in sr.CBS if c[0] != "cb_owner"]
+    named = [(name, index) for name, index, *_ in cb_specs] + [
+        ("top_k", sr.TOP_K),
+        ("band", sr.BAND),
+        ("bands", sr.BANDS),
+        ("rows", rows),
+        ("map_words", MAP_WORDS),
+    ]
+    cbs = [fp.cb_descriptor(index, dtype, page, pages, cores) for _n, index, dtype, page, pages in cb_specs]
+    reader = fp.reader_kernel(
+        fp.kernel_source(NAME, "combine_reader.cpp"),
+        cores,
+        [*fp.accessor_args(sorted_rows), *fp.accessor_args(scores), *fp.accessor_args(row_map)],
+        [
+            (w.core, [sorted_rows.buffer_address(), scores.buffer_address(), row_map.buffer_address(), w.start, w.count])
+            for w in work
+        ],
+        named=named,
+    )
+    writer = fp.writer_kernel(
+        sr.KERNELS["writer"],
+        cores,
+        fp.accessor_args(out),
+        [(w.core, [out.buffer_address(), w.start, w.count]) for w in work],
+        named=named,
+    )
+    compute = fp.compute_kernel(
+        sr.KERNELS["compute"],
+        cores,
+        [],
+        [(w.core, [w.count]) for w in work],
+        named=named,
+        fidelity=ttnn.MathFidelity.HiFi4,
+        fp32_dest=True,
+    )
+    return fp.program_descriptor([reader, writer, compute], cbs=cbs)
+
+
+def combine(sorted_rows, scores, row_map, *, memory_config=ttnn.DRAM_MEMORY_CONFIG):
+    """The routed local partial ``[1, 1, rows, 2560]`` bf16 TILE: moe_slab_reduce's score-weighted MAC chain (slot order
+    0..9, HiFi4, fp32 DEST) over the owned slots, each read from ``sorted_rows`` (ROW_MAJOR bf16 ``[1, 1, C, 2560]``) at
+    ``row_map`` (uint32 ``[1, 1, rows, MAP_WORDS]``, ``UNOWNED`` for the other device's slots). ``scores`` as
+    moe_slab_reduce's: ``[1, 1, rows, 10]`` bf16 ROW_MAJOR."""
+
+    rows = int(scores.shape[-2])
+    mesh = sorted_rows.device()
+    out = fp.allocate((1, 1, rows, HIDDEN), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh, memory_config)
+    return fp.run_program([sorted_rows, scores, row_map, out], combine_program(sorted_rows, scores, row_map, out, rows=rows))

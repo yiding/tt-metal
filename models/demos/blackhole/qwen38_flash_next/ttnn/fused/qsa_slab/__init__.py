@@ -101,7 +101,7 @@ def _select_program(block_ids, position, out, page_table=None, *, page_size: int
     tensors = [block_ids, position, out]
     compile_args = [a for t in tensors for a in fp.accessor_args(t)]
     paged_args, defines, io = [], [], [block_ids, position]
-    cb_bytes = 64 + BLOCK_TOPK * 4 + SLOTS * 4 + 3 * SLACK
+    cb_bytes = 64 + 2 * BLOCK_TOPK * 4 + 2 * SLOTS * 4 + 3 * SLACK  # two ids / output row slots (select.cpp)
     if page_table is not None:
         from ..qsa_pages import page_shift, page_table_entries
 

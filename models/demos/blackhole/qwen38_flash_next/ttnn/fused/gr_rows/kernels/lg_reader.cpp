@@ -94,7 +94,7 @@ void kernel_main() {
                 noc.async_read_barrier();
                 w_cb.push_back(k_tiles * group);
             }
-            nws_cb.reserve_back(m * branches * group);
+            nws_cb.reserve_back(mb * branches * group);  // padded to the full block
             for (uint32_t i = 0; i < m; ++i) {
                 for (uint32_t b = 0; b < branches; ++b) {
                     for (uint32_t j = 0; j < group; ++j) {
@@ -108,7 +108,7 @@ void kernel_main() {
                 }
             }
             noc.async_read_barrier();
-            nws_cb.push_back(m * branches * group);
+            nws_cb.push_back(mb * branches * group);
         }
     }
 }

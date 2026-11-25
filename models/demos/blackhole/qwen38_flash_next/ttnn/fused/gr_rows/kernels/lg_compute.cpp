@@ -70,7 +70,7 @@ void kernel_main() {
         const uint32_t m = (rows - r0) < mb ? (rows - r0) : mb;
 
         // 1. the low-rank rows
-        lr.reserve_back(m * k_tiles);
+        lr.reserve_back(mb * k_tiles);  // short sub-blocks pad to the full block (ring positions)
         for (uint32_t i = 0; i < m; ++i) {
             pg.wait_front(devices * n_tiles);
             for (uint32_t t = 0; t < n_tiles; ++t) {
@@ -124,12 +124,12 @@ void kernel_main() {
             inj.push_back(1);
             staged.pop_front(n_tiles);
         }
-        lr.push_back(m * k_tiles);
-        lr.wait_front(m * k_tiles);
+        lr.push_back(mb * k_tiles);
+        lr.wait_front(mb * k_tiles);
 
         for (uint32_t g = 0; g < groups; ++g) {
             // 2. the up tiles of the group: CB tile (i * branches + b) * group + j
-            up.reserve_back(m * branches * group);
+            up.reserve_back(mb * branches * group);
             for (uint32_t b = 0; b < branches; ++b) {
                 w.wait_front(k_tiles * group);
                 reconfig_data_format(cb_w, cb_lr);
@@ -149,11 +149,11 @@ void kernel_main() {
                 }
                 w.pop_front(k_tiles * group);
             }
-            up.push_back(m * branches * group);
+            up.push_back(mb * branches * group);
 
             // 3. gr_slab.gate per (row, column)
-            up.wait_front(m * branches * group);
-            nws.wait_front(m * branches * group);
+            up.wait_front(mb * branches * group);
+            nws.wait_front(mb * branches * group);
             for (uint32_t i = 0; i < m; ++i) {
                 for (uint32_t j = 0; j < group; ++j) {
                     reconfig_data_format_srca(cb_up);
@@ -216,10 +216,10 @@ void kernel_main() {
                     gated.pop_front(branches);
                 }
             }
-            up.pop_front(m * branches * group);
-            nws.pop_front(m * branches * group);
+            up.pop_front(mb * branches * group);
+            nws.pop_front(mb * branches * group);
         }
-        lr.pop_front(m * k_tiles);
+        lr.pop_front(mb * k_tiles);
     }
     zero.pop_front(1);
 }

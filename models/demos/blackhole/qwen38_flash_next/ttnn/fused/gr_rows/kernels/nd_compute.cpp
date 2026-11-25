@@ -100,13 +100,16 @@ void kernel_main() {
             recip.push_back(1);
             var.pop_front(1);
         }
-        recip.wait_front(m * branches);
+        // a short sub-block pads its pushes to the full block: every ring position stays a multiple of the block
+        recip.reserve_back((mb - m) * branches);
+        recip.push_back((mb - m) * branches);
+        recip.wait_front(mb * branches);
 
         for (uint32_t kb = 0; kb < k_blocks; ++kb) {
             const uint32_t b = kb / blocks_per_branch;
             // 2. normalize the K block of every row
             gamma.wait_front(k_block);
-            in0.reserve_back(m * k_block);
+            in0.reserve_back(mb * k_block);
             for (uint32_t i = 0; i < m; ++i) {
                 const uint32_t ri = i * branches + b;
                 for (uint32_t wt = 0; wt < k_block; wt += nblock) {
@@ -155,13 +158,13 @@ void kernel_main() {
                     unit.pop_front(nblock);
                 }
             }
-            in0.push_back(m * k_block);
+            in0.push_back(mb * k_block);
             gamma.pop_front(k_block);
 
             // 3. the matmul of the K block
             const bool reload = kb > 0;
             const bool last = kb == k_blocks - 1;
-            in0.wait_front(m * k_block);
+            in0.wait_front(mb * k_block);
             w.wait_front(k_block * n_tiles);
             reconfig_data_format(cb_w, cb_in0);
             matmul_block_init(cb_in0, cb_w, 0, sub_w, 1, k_block);
@@ -198,10 +201,10 @@ void kernel_main() {
                     }
                 }
             }
-            in0.pop_front(m * k_block);
+            in0.pop_front(mb * k_block);
             w.pop_front(k_block * n_tiles);
         }
-        recip.pop_front(m * branches);
+        recip.pop_front(mb * branches);
     }
     scaler.pop_front(1);
     eps.pop_front(1);

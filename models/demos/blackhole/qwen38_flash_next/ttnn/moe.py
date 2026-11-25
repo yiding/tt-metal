@@ -736,11 +736,18 @@ def _routed_rows_grouped(moe, full_hidden, routing, packed_w0_w1, packed_w2, sla
 register_routed_rows("moe_grouped", _routed_rows_grouped)
 
 
-def routed_rows_impl(environ=None) -> Callable[..., Any]:
-    """The routed-rows implementation ``QWEN38_ROW_GROUP_ROUTED`` names (default ``moe_compute``)."""
+# The default routed form per TP: TP2 (the speed target) the grouped form (T2, lab note "2026-11-25 - q38fn moe
+# grouped"), bitwise the moe_compute form; others moe_compute.
+ROUTED_ROWS_DEFAULT: dict[int, str] = {2: "moe_grouped"}
+
+
+def routed_rows_impl(environ=None, *, tp: int | None = None) -> Callable[..., Any]:
+    """The routed-rows implementation ``QWEN38_ROW_GROUP_ROUTED`` names (default ``ROUTED_ROWS_DEFAULT`` for ``tp``,
+    else ``moe_compute``)."""
 
     environ = os.environ if environ is None else environ
-    name = (environ.get(ROUTED_ROWS_ENV) or "moe_compute").strip()
+    tp = TP_SIZE if tp is None else tp
+    name = (environ.get(ROUTED_ROWS_ENV) or ROUTED_ROWS_DEFAULT.get(tp, "moe_compute")).strip()
     if name not in _ROUTED_ROWS:
         raise ValueError(f"{ROUTED_ROWS_ENV}={name!r} is not one of {sorted(_ROUTED_ROWS)}")
     return _ROUTED_ROWS[name]

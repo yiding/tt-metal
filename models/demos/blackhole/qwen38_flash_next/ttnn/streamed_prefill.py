@@ -580,7 +580,8 @@ def _scalar_fp32(mesh, value: float):
 # (comma-separated multiples of the slab rows), ``0`` / ``off`` the per-pass schedule (kept until T8). TP2 only by
 # default (the speed target); TP1 keeps the per-pass schedule.
 ROW_GROUP_ENV = "QWEN38_ROW_GROUPS"
-ROW_GROUP_SIZES_DEFAULT: dict[int, tuple[int, ...]] = {1: (), 2: (8192, 4096), 4: ()}
+# TP2 16384 since the grouped routed form (T2): its gain grows with the group's rows.
+ROW_GROUP_SIZES_DEFAULT: dict[int, tuple[int, ...]] = {1: (), 2: (16384, 8192, 4096), 4: ()}
 
 
 def parse_row_group_sizes(value: str | None, *, tp: int | None = None) -> tuple[int, ...]:

@@ -32,8 +32,8 @@ def _passes(*rows: int):
 @pytest.mark.parametrize(
     "value,tp,expected",
     (
-        (None, 2, (8192, 4096)),
-        ("", 2, (8192, 4096)),
+        (None, 2, (16384, 8192, 4096)),
+        ("", 2, (16384, 8192, 4096)),
         (None, 1, ()),
         ("0", 2, ()),
         ("off", 2, ()),
@@ -56,7 +56,7 @@ def test_row_group_sizes_from_env(monkeypatch) -> None:
     monkeypatch.setenv(streamed_module.ROW_GROUP_ENV, "off")
     assert streamed_module.row_group_sizes_from_env(tp=2) == ()
     monkeypatch.delenv(streamed_module.ROW_GROUP_ENV)
-    assert streamed_module.row_group_sizes_from_env(tp=2) == (8192, 4096)
+    assert streamed_module.row_group_sizes_from_env(tp=2) == (16384, 8192, 4096)
 
 
 def test_units_split_slab_runs_greedily() -> None:
@@ -121,8 +121,9 @@ def test_row_group_config_keeps_the_slab_blocking(rows: int, k: int, n: int) -> 
 
 
 def test_routed_rows_registry(monkeypatch) -> None:
-    assert moe_module.routed_rows_impl({}) is moe_module.routed_rows_moe_compute
-    assert moe_module.routed_rows_impl({moe_module.ROUTED_ROWS_ENV: "moe_compute"}) is moe_module.routed_rows_moe_compute
+    assert moe_module.routed_rows_impl({}, tp=1) is moe_module.routed_rows_moe_compute
+    assert moe_module.routed_rows_impl({}, tp=4) is moe_module.routed_rows_moe_compute
+    assert moe_module.routed_rows_impl({moe_module.ROUTED_ROWS_ENV: "moe_compute"}, tp=2) is moe_module.routed_rows_moe_compute
     with pytest.raises(ValueError):
         moe_module.routed_rows_impl({moe_module.ROUTED_ROWS_ENV: "missing"})
 

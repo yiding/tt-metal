@@ -71,4 +71,6 @@ def test_single_pass_matches_host_dispatch_no_device() -> None:
 def test_routed_seam_registers_moe_grouped_no_device() -> None:
     impl = moe_module.routed_rows_impl({moe_module.ROUTED_ROWS_ENV: "moe_grouped"})
     assert impl is moe_module._routed_rows_grouped
-    assert moe_module.routed_rows_impl({}) is moe_module.routed_rows_moe_compute
+    # the TP2 default; TP1 / TP4 keep moe_compute (test_rowgroup_no_device)
+    assert moe_module.routed_rows_impl({}, tp=2) is moe_module._routed_rows_grouped
+    assert moe_module.routed_rows_impl({moe_module.ROUTED_ROWS_ENV: "moe_compute"}, tp=2) is moe_module.routed_rows_moe_compute

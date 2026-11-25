@@ -36,6 +36,7 @@ DEFAULT_ON: frozenset[str] = frozenset(
         "gdn_step",
         "gr_read",
         "gr_recip_last",
+        "gr_rows",
         "gr_slab",
         "gr_write",
         "greedy_tail",
@@ -130,6 +131,9 @@ TP_ADMITTED["host_routed_pack"] = frozenset({1, 2, 4})
 # gr_slab: the prefill slab read's norm and gate stretches (W26), bitwise vs the slab chain at TP2 / TP1
 # (tests/test_gr_slab_device.py; notes: 2026-11-23 - q38fn fused slab prep). TP4 keeps the chain (not validated).
 TP_ADMITTED["gr_slab"] = frozenset({1, 2})
+# gr_rows: the row-group GR read and write as three programs around the two all_gathers (T3), bitwise vs the
+# row-group chain (tests/test_gr_rows_device.py; notes: 2026-11-25 - q38fn gr fused). Row groups run at TP2 only.
+TP_ADMITTED["gr_rows"] = frozenset({2})
 # ple_slab: the PLE layer's prefill-slab injection on the branch-major slab (W33), bitwise vs the per-128-row-block chain
 # at TP2 / TP1 (tests/test_ple_slab_device.py; notes: 2026-11-24 - q38fn prefill fuse). TP4 keeps the chain.
 TP_ADMITTED["ple_slab"] = frozenset({1, 2})

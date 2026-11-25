@@ -491,6 +491,12 @@ class Qwen38TTNNGatedResidual:
             self._write_fused = fused_gr_write.gr_write
             self.write = functools.partial(fused_gr_write.write_fused, self)
             self.write_rows = functools.partial(fused_gr_write.write_rows_fused, self)
+        # gr_rows (a default at TP2): a row group's read_rows and write_rows as three programs around the chain's two
+        # all_gathers (ttnn/fused/gr_rows); other rows keep the paths above. QWEN38_FUSED_OFF=gr_rows keeps the chain.
+        self._rows_fused = None
+        if fused_kernels.enabled("gr_rows"):
+            self._rows_fused = fused_kernels.gr_rows
+            self.write_rows = functools.partial(fused_kernels.gr_rows.write_rows_fused, self, fallback=self.write_rows)
 
     def _validate_residual(self, residual) -> None:
         if _shape(residual) != RESIDUAL_LOCAL_SHAPE:
@@ -786,6 +792,8 @@ class Qwen38TTNNGatedResidual:
         self._validate_rows(residual_rows, residual_rows_shape(rows), label="GR residual rows")
         if flat_views and getattr(self, "_read_fused", None) is not None:
             return self._read_fused(self, residual_rows)
+        if getattr(self, "_rows_fused", None) is not None and self._rows_fused.admits_rows(rows):
+            return self._rows_fused.read_rows_fused(self, residual_rows)
         flat_rows_shape = (1, 1, rows, FLAT_LOCAL_WIDTH)
         tile_rows = max(rows, CHUNK_ROWS)
         flat_rows_padded = (1, 1, tile_rows, FLAT_LOCAL_WIDTH)

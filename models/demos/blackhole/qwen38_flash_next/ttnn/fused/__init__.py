@@ -60,6 +60,7 @@ from . import gdn_slab_rows  # after gdn_rows_wrap: the slab body composes gdn_p
 from . import gdn_body  # after gdn_slab_rows: the row-group body runs its pass programs at row offsets
 from . import ple_slab
 from . import qsa_slab
+from . import gr_rows  # after gr_slab: its composed references run gr_slab's programs
 
 __all__ = [
     "ALL",
@@ -84,6 +85,7 @@ __all__ = [
     "gdn_step",
     "gr_read",
     "gr_recip_last",
+    "gr_rows",
     "gr_slab",
     "gr_write",
     "greedy_tail",

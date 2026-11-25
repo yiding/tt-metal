@@ -27,6 +27,7 @@ import ttnn
 from models.demos.blackhole.qwen38_flash_next.config import tp_size_from_env
 
 from .. import program as fp
+from ..registry import BITWISE, FusedKernel, register
 
 NAME = "gr_rows"
 TP_SIZE = tp_size_from_env()
@@ -349,7 +350,7 @@ def lowrank_gate(gathered_partials, normalized, up_weight):
         fp.program_descriptor([reader, compute, writer], cbs=cbs),
     )
     block.update_tensor_topology(normalized.tensor_topology())
-    injection.update_tensor_topology(normalized.tensor_topology())
+    injection.update_tensor_topology(gathered_partials.tensor_topology())  # replicated, as the gathered partials
     return block, injection
 
 
@@ -379,3 +380,108 @@ def lowrank_gate_composed(gathered_partials, normalized, up_weight, prefill_dens
     for t in (reduced, reduced_bf16, inject_rows, low_rank, up_flat):
         ttnn.deallocate(t)
     return block, injection
+
+
+# The statistics write_stats computed with the residual it wrote, for the next read_rows of that residual (the next GR
+# read: the attention write's output is the MLP read's input; the MLP write's the next layer's attention read). One
+# slot: a write replaces (and frees) an unconsumed entry; a read of another residual leaves it to the next write.
+_pending: tuple = ()
+
+
+def _put_stats(residual, stats) -> None:
+    global _pending
+    drop_stats()
+    _pending = (residual, stats)
+
+
+def drop_stats() -> None:
+    """Free the pending statistics (if any)."""
+
+    global _pending
+    if _pending:
+        stats = _pending[1]
+        _pending = ()
+        if stats.is_allocated():
+            ttnn.deallocate(stats)
+
+
+def _take_stats(residual):
+    global _pending
+    if _pending and _pending[0] is residual and residual.is_allocated() and _pending[1].is_allocated():
+        stats = _pending[1]
+        _pending = ()
+        return stats
+    return None
+
+
+def admits_rows(rows: int) -> bool:
+    """The row groups (``prefill_dense.is_row_group_rows``: T1's schedule) at TP2."""
+
+    from ...prefill_dense import is_row_group_rows
+
+    return TP_SIZE == 2 and is_row_group_rows(rows)
+
+
+def read_rows_fused(module, residual_rows):
+    """``Qwen38TTNNGatedResidual.read_rows`` on a row group: the statistics (``write_stats``'s when this residual is the
+    one it wrote, else ``rms_norm_pre_all_gather``), their all_gather, ``norm_down``, the partials' all_gather and
+    ``lowrank_gate``: three programs and two collectives, bitwise the chain."""
+
+    from ...contracts import TensorPlacement
+    from ...gr import Qwen38TTNNGatedResidualState, _tp
+
+    rows = row_tiles_of(residual_rows) * TILE
+    dram = ttnn.DRAM_MEMORY_CONFIG
+    stats = _take_stats(residual_rows)
+    if stats is None:
+        stats = ttnn.rms_norm_pre_all_gather(
+            residual_rows, dtype=ttnn.bfloat16, memory_config=dram, compute_kernel_config=module.compute_config
+        )
+    module.mesh_contract.validate_tensor(stats, placement=TensorPlacement.HIDDEN_SHARDED, shard_dim=3)
+    gathered_stats = _tp.all_gather(stats, dim=3, memory_config=dram, consume=True)
+    normalized, partial = norm_down(
+        residual_rows,
+        gathered_stats,
+        module.weights.norm_scale_rows,
+        module.weights.down_inject,
+        epsilon=module.weights.epsilon,
+    )
+    ttnn.deallocate(gathered_stats)
+    gathered = _tp.all_gather(partial, dim=0, memory_config=dram, consume=True)
+    if tuple(int(v) for v in gathered.shape) != (TP_SIZE, 1, rows, PARTIAL_WIDTH):
+        raise RuntimeError(f"gr_rows partial gather returned {list(gathered.shape)}")
+    block, injection = lowrank_gate(gathered, normalized, module.weights.up)
+    ttnn.deallocate(gathered)
+    ttnn.deallocate(normalized)
+    module.mesh_contract.validate_tensor(injection, placement=TensorPlacement.REPLICATED)
+    return block, Qwen38TTNNGatedResidualState(residual=residual_rows, injection=injection)
+
+
+def write_rows_fused(module, block_rows, state, *, fallback):
+    """``write_rows`` on a row group: ``write_stats`` (the statistics kept for the next read of the new residual);
+    other rows take ``fallback`` (the bound write_rows: gr_write or the chain)."""
+
+    from ...contracts import TensorPlacement
+
+    rows = int(state.residual.shape[2])
+    if not admits_rows(rows):
+        return fallback(block_rows, state)
+    module.mesh_contract.validate_tensor(state.injection, placement=TensorPlacement.REPLICATED)
+    output, stats = write_stats(block_rows, state.residual, state.injection)
+    module.mesh_contract.validate_tensor(output, placement=TensorPlacement.HIDDEN_SHARDED, shard_dim=3)
+    _put_stats(output, stats)
+    return output
+
+
+register(
+    FusedKernel(
+        name=NAME,
+        replaces="the row-group GR read and write (T1): gr_write + rms_norm_pre_all_gather, gr_slab.norm + the down "
+        "linear, fast_reduce_nc + typecast + slice + silu + the up linear + gr_slab.gate + the injection multiply "
+        "(write_stats, norm_down, lowrank_gate)",
+        tolerance=BITWISE,
+        fused=read_rows_fused,
+        composed=norm_down_composed,
+        gate=None,
+    )
+)

@@ -46,6 +46,7 @@ constexpr uint32_t ablate = get_named_compile_time_arg_val("ablate");
 constexpr uint32_t x_tile_bytes = 2048;
 constexpr uint32_t w_tile_bytes = 576;
 constexpr uint32_t weight_trid = 1;
+constexpr uint32_t weight_chunk = get_named_compile_time_arg_val("weight_chunk");  // tiles per row tile
 constexpr uint32_t x_trid = 2;  // and 3: the two gather stages
 constexpr uint32_t token_trid = 4;
 constexpr uint32_t token_ring = 64;  // sorted_tokens pages
@@ -177,40 +178,53 @@ void kernel_main() {
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_x_landed_id));
 
     // weights: issue job j's reads into the free slots (in the background), then complete (wait + push) before job j
-    auto issue_weights = [&](uint32_t job) {
+    // weights: job j's reads go into the free slots in chunks of at most weight_chunk tiles per row tile (a whole
+    // expert at once floods the NOC ahead of the x gather), the rest when job j starts (wait + push)
+    uint32_t w_base[2] = {0, 0}, w_l1[2] = {0, 0};
+    uint32_t w_run = 0, w_done = 0;  // cursor: run (W0/W1 runs then W2 runs), tiles of it issued
+    auto begin_weights = [&](uint32_t job) {
         const uint32_t expert = jobs_words[2 + 3 * job];
         const uint32_t slot = expert / slot_width, local = expert % slot_width;
-        const uint32_t w01_base = w01_slot_addr[slot] + local * w01_expert_tiles * w_tile_bytes;
-        const uint32_t w2_base = w2_slot_addr[slot] + local * w2_expert_tiles * w_tile_bytes;
+        w_base[0] = w01_slot_addr[slot] + local * w01_expert_tiles * w_tile_bytes;
+        w_base[1] = w2_slot_addr[slot] + local * w2_expert_tiles * w_tile_bytes;
         cb_reserve_back(cb_w01, w01_tiles);
         cb_reserve_back(cb_w2, w2_tiles);
-        if (ablate & 16) {
+        w_l1[0] = get_write_ptr(cb_w01);
+        w_l1[1] = get_write_ptr(cb_w2);
+        w_run = (ablate & 16) ? w01_runs + w2_runs : 0;
+        w_done = 0;
+    };
+    auto pump_weights = [&](uint32_t budget) {
+        if (w_run == w01_runs + w2_runs) {
             return;
         }
         noc_async_read_set_trid(weight_trid);
-        const uint32_t w01_l1 = get_write_ptr(cb_w01);
-        for (uint32_t r = 0; r < w01_runs; ++r) {
-            const uint32_t a = w01_runs_arg + 4 * r;
+        while (budget > 0 && w_run < w01_runs + w2_runs) {
+            const uint32_t which = w_run < w01_runs ? 0 : 1;
+            const uint32_t a = which == 0 ? w01_runs_arg + 4 * w_run : w2_runs_arg + 4 * (w_run - w01_runs);
             const uint32_t pos = get_arg_val<uint32_t>(a), start = get_arg_val<uint32_t>(a + 1);
             const uint32_t count = get_arg_val<uint32_t>(a + 2), dst = get_arg_val<uint32_t>(a + 3);
+            const uint32_t n = count - w_done < budget ? count - w_done : budget;
+            const uint32_t bank = which == 0 ? w01_banks[pos] : w2_banks[pos];
             noc_async_read(
-                get_noc_addr_from_bank_id<true>(w01_banks[pos], w01_base + start * w_tile_bytes),
-                w01_l1 + dst * w_tile_bytes,
-                count * w_tile_bytes);
-        }
-        const uint32_t w2_l1 = get_write_ptr(cb_w2);
-        for (uint32_t r = 0; r < w2_runs; ++r) {
-            const uint32_t a = w2_runs_arg + 4 * r;
-            const uint32_t pos = get_arg_val<uint32_t>(a), start = get_arg_val<uint32_t>(a + 1);
-            const uint32_t count = get_arg_val<uint32_t>(a + 2), dst = get_arg_val<uint32_t>(a + 3);
-            noc_async_read(
-                get_noc_addr_from_bank_id<true>(w2_banks[pos], w2_base + start * w_tile_bytes),
-                w2_l1 + dst * w_tile_bytes,
-                count * w_tile_bytes);
+                get_noc_addr_from_bank_id<true>(bank, w_base[which] + (start + w_done) * w_tile_bytes),
+                w_l1[which] + (dst + w_done) * w_tile_bytes,
+                n * w_tile_bytes);
+            budget -= n;
+            w_done += n;
+            if (w_done == count) {
+                ++w_run;
+                w_done = 0;
+            }
         }
         noc_async_read_set_trid(x_trid);
     };
+    auto issue_weights = [&](uint32_t job) {
+        begin_weights(job);
+        pump_weights(weight_chunk);
+    };
     auto complete_weights = [&]() {
+        pump_weights(0xFFFFFFFFu);
         noc_async_read_barrier_with_trid(weight_trid);
         cb_push_back(cb_w01, w01_tiles);
         cb_push_back(cb_w2, w2_tiles);
@@ -284,6 +298,8 @@ void kernel_main() {
             cb_pages_reservable_at_back(cb_w2, w2_tiles)) {
             issue_weights(issued);
             ++issued;
+        } else if (issued == job + 2) {
+            pump_weights(weight_chunk);
         }
         laps.lap(0);
         cb_reserve_back(cb_x, hidden_tiles);

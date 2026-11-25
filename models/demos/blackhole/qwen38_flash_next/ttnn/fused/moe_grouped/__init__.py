@@ -191,6 +191,7 @@ def grouped_gemm_program(hidden_rm, sorted_tokens, schedule, out_sorted, w01_slo
         ("ablate", int(os.environ.get("MG_ABLATE", "0"))),
         # debug: per-phase wall-clock laps of the reader / writer, DPRINTed at the end (needs TT_METAL_DPRINT_CORES)
         ("timing", int(os.environ.get("MG_TIMING", "0"))),
+        ("weight_chunk", int(os.environ.get("MG_WCHUNK", "96"))),  # BF4 tiles of weight reads issued per row tile
     ]
     reader_args, writer_args, compute_args = [], [], []
     for n in range(columns):

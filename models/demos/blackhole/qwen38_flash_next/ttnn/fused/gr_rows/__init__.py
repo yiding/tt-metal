@@ -39,8 +39,29 @@ HIDDEN_TILES = LOCAL_HIDDEN // TILE  # 40 at TP2
 FLAT_TILES = BRANCHES * HIDDEN_TILES
 BF16, FP32 = ttnn.bfloat16, ttnn.float32
 TILE_BF16, TILE_FP32 = fp.TILE_BYTES[BF16], fp.TILE_BYTES[FP32]
-KERNELS = {name: fp.kernel_source(NAME, f"{name}.cpp") for name in ("ws_reader", "ws_compute", "ws_writer")}
+KERNELS = {
+    name: fp.kernel_source(NAME, f"{name}.cpp")
+    for name in ("ws_reader", "ws_compute", "ws_writer", "nd_reader", "nd_compute", "nd_writer")
+}
 WS_BATCH = 8  # residual tiles per reader push
+STATS_TILES = TP_SIZE  # gathered statistics tiles per (row tile, branch)
+RANK = 320
+PARTIAL_WIDTH = 384  # down + injection columns: rank, the injection tile, a zero tile
+PARTIAL_TILES = PARTIAL_WIDTH // TILE
+EPS = 1e-6
+ND_MB = 4  # row tiles per norm_down sub-block (the weight block's reuse)
+ND_K_BLOCK = 8  # K tiles per norm_down block (inside one branch)
+ND_NBLOCK = 4  # tiles per normalize block (gr_slab.norm's)
+ND_SUB_W = 4  # matmul N subblock (four fp32 dest tiles)
+
+
+def _bits(value: float) -> int:
+    import struct
+
+    return struct.unpack("<I", struct.pack("<f", value))[0]
+
+
+AVG_SCALER_BITS = _bits(1.0 / HIDDEN)
 
 
 def _expect(tensor, shape, dtype, label):
@@ -122,3 +143,119 @@ def write_stats_composed(block_rows, residual, injection, *, compute_kernel_conf
         out, dtype=ttnn.bfloat16, memory_config=ttnn.DRAM_MEMORY_CONFIG, compute_kernel_config=compute_kernel_config
     )
     return out, stats
+
+
+def norm_down(residual, gathered_stats, gamma_rows, down_weight, *, epsilon: float = EPS):
+    """``gr_slab.norm`` then the down + injection linear (fp32 out) of the row group: the flat normalized rows
+    ``[1, 1, rows, 4 * H/TP]`` bf16 (for the gate) and this device's partial ``[1, 1, rows, 384]`` fp32 (DRAM).
+
+    ``gamma_rows`` is the module's ``norm_scale_rows`` ([1, 4, 32, H/TP] fp32), ``down_weight`` its ``down_inject``
+    ([4 * H/TP, 384] bf16, any DRAM layout a TensorAccessor reads)."""
+
+    row_tiles = row_tiles_of(residual)
+    rows = row_tiles * TILE
+    _expect(residual, (1, BRANCHES, rows, LOCAL_HIDDEN), BF16, "residual")
+    _expect(gathered_stats, (1, BRANCHES, rows, TILE * STATS_TILES), BF16, "gathered stats")
+    _expect(gamma_rows, (1, BRANCHES, TILE, LOCAL_HIDDEN), FP32, "norm_scale rows")
+    _expect(down_weight, (1, 1, FLAT_WIDTH, PARTIAL_WIDTH), BF16, "down_inject")
+    mesh = residual.device()
+    work = fp.split_work(row_tiles, mesh)
+    cores = fp.core_rectangle(work, mesh)
+    normalized = fp.allocate((1, 1, rows, FLAT_WIDTH), BF16, ttnn.TILE_LAYOUT, mesh)
+    partial = fp.allocate((1, 1, rows, PARTIAL_WIDTH), FP32, ttnn.TILE_LAYOUT, mesh)
+    mb, kb, nt = ND_MB, ND_K_BLOCK, PARTIAL_TILES
+    cb = dict(
+        cb_res=0, cb_stats=1, cb_scaler=2, cb_eps=3, cb_gamma=4, cb_var=5, cb_recip=6, cb_unit=7, cb_in0=8, cb_w=9,
+        cb_acc=10, cb_nrm=16, cb_out=17,
+    )
+    cbs = [
+        fp.cb_descriptor(cb["cb_res"], BF16, TILE_BF16, 2 * kb, cores),
+        fp.cb_descriptor(cb["cb_stats"], BF16, TILE_BF16, 2 * STATS_TILES, cores),
+        fp.cb_descriptor(cb["cb_scaler"], BF16, TILE_BF16, 1, cores),
+        fp.cb_descriptor(cb["cb_eps"], BF16, TILE_BF16, 1, cores),
+        fp.cb_descriptor(cb["cb_gamma"], FP32, TILE_FP32, 2 * kb, cores),
+        fp.cb_descriptor(cb["cb_var"], FP32, TILE_FP32, 1, cores),
+        fp.cb_descriptor(cb["cb_recip"], FP32, TILE_FP32, mb * BRANCHES, cores),
+        fp.cb_descriptor(cb["cb_unit"], BF16, TILE_BF16, ND_NBLOCK, cores),
+        fp.cb_descriptor(cb["cb_in0"], BF16, TILE_BF16, mb * kb, cores),
+        fp.cb_descriptor(cb["cb_w"], BF16, TILE_BF16, 2 * kb * nt, cores),
+        fp.cb_descriptor(cb["cb_acc"], FP32, TILE_FP32, mb * nt, cores),
+        fp.cb_descriptor(cb["cb_nrm"], BF16, TILE_BF16, 4, cores),
+        fp.cb_descriptor(cb["cb_out"], FP32, TILE_FP32, 2 * nt, cores),
+    ]
+    named = dict(
+        cb,
+        hidden_tiles=HIDDEN_TILES,
+        stats_tiles=STATS_TILES,
+        row_tiles=row_tiles,
+        k_block=kb,
+        n_tiles=nt,
+        branches=BRANCHES,
+        mb=mb,
+        nblock=ND_NBLOCK,
+        sub_w=ND_SUB_W,
+    )
+    reader = fp.reader_kernel(
+        KERNELS["nd_reader"],
+        cores,
+        fp.accessor_args(gathered_stats)
+        + fp.accessor_args(residual)
+        + fp.accessor_args(gamma_rows)
+        + fp.accessor_args(down_weight),
+        [
+            (
+                w.core,
+                [
+                    gathered_stats.buffer_address(),
+                    residual.buffer_address(),
+                    gamma_rows.buffer_address(),
+                    down_weight.buffer_address(),
+                    w.start,
+                    w.count,
+                    AVG_SCALER_BITS,
+                    _bits(epsilon),
+                ],
+            )
+            for w in work
+        ],
+        named=named,
+    )
+    compute = fp.compute_kernel(
+        KERNELS["nd_compute"],
+        cores,
+        [],
+        [(w.core, [w.count]) for w in work],
+        named=named,
+        fp32_dest=True,
+        unpack_to_dest_fp32=(cb["cb_gamma"], cb["cb_unit"], cb["cb_acc"]),
+    )
+    writer = fp.writer_kernel(
+        KERNELS["nd_writer"],
+        cores,
+        fp.accessor_args(normalized) + fp.accessor_args(partial),
+        [(w.core, [normalized.buffer_address(), partial.buffer_address(), w.start, w.count]) for w in work],
+        named=named,
+    )
+    fp.run_program(
+        [residual, gathered_stats, gamma_rows, down_weight, normalized, partial],
+        fp.program_descriptor([reader, compute, writer], cbs=cbs),
+    )
+    normalized.update_tensor_topology(residual.tensor_topology())
+    partial.update_tensor_topology(residual.tensor_topology())
+    return normalized, partial
+
+
+def norm_down_composed(
+    residual, gathered_stats, gamma_rows, down_weight, prefill_dense, *, epsilon: float = EPS, compute_kernel_config
+):
+    """The chain (``read_rows`` on a row group): ``gr_slab.norm`` then ``prefill_dense.linear`` (fp32 out)."""
+
+    from .. import gr_slab
+
+    rows = int(residual.shape[2])
+    normalized = gr_slab.norm(residual, gathered_stats, gamma_rows, epsilon=epsilon)
+    partial = prefill_dense.linear(
+        normalized, down_weight, rows, FLAT_WIDTH, PARTIAL_WIDTH, compute_kernel_config=compute_kernel_config,
+        dtype=ttnn.float32,
+    )
+    return normalized, partial

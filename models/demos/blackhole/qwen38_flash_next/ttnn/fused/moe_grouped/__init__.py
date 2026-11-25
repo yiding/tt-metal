@@ -161,7 +161,8 @@ def geometry(rows: int, *, local_experts: int, columns: int, cap_rows: int | Non
         raise ValueError(f"moe_grouped row groups are whole row tiles, got {rows} rows")
     chunk = 32 * -(-rows // (32 * cores))
     n = -(-rows // chunk)
-    cap_tiles = -(-(CAPACITY_FACTOR * rows if cap_rows is None else cap_rows) // 32)
+    # about CAPACITY_FACTOR x rows, plus one pad row tile per expert (the pass plan's bound counts them)
+    cap_tiles = -(-CAPACITY_FACTOR * rows // 32) + local_experts if cap_rows is None else -(-cap_rows // 32)
     m = (cap_tiles - local_experts) * 32 // (TOP_K * chunk)
     if m < 1:
         raise ValueError(f"capacity {cap_tiles} row tiles cannot hold one {chunk}-token chunk")

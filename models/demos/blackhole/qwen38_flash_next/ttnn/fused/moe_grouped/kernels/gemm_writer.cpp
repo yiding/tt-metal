@@ -54,15 +54,17 @@ FORCE_INLINE void untilize_row(uint32_t tiles_l1, uint32_t r, uint32_t row_l1) {
     volatile tt_l1_ptr uint32_t* dst = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(row_l1);
     for (uint32_t tile = 0; tile < out_tiles; ++tile) {
         const uint32_t base = tiles_l1 + tile * tile_bytes + face * 512 + face_row * 32;
-        volatile tt_l1_ptr uint32_t* left = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
-        volatile tt_l1_ptr uint32_t* right = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base + 512);
+        const uint32_t* left = reinterpret_cast<const uint32_t*>(base);
+        const uint32_t* right = reinterpret_cast<const uint32_t*>(base + 512);
+        uint32_t v[16];
 #pragma GCC unroll 8
         for (uint32_t w = 0; w < 8; ++w) {
-            dst[w] = left[w];
+            v[w] = left[w];
+            v[8 + w] = right[w];
         }
-#pragma GCC unroll 8
-        for (uint32_t w = 0; w < 8; ++w) {
-            dst[8 + w] = right[w];
+#pragma GCC unroll 16
+        for (uint32_t w = 0; w < 16; ++w) {
+            dst[w] = v[w];
         }
         dst += 16;
     }
@@ -122,6 +124,7 @@ void kernel_main() {
         const uint32_t real = out_tile_in_job + 1 < row_tiles ? 32 : rows - 32 * out_tile_in_job;
         cb_wait_front(cb_out, out_tiles);
         const uint32_t tiles_l1 = get_read_ptr(cb_out);
+        invalidate_l1_cache();  // the packer wrote the tiles; the untilize reads them through the RISC's cache
         for (uint32_t r = 0; r < real && !(ablate & 2); ++r) {
             const uint32_t row_l1 = stage_l1 + r * stage_row_bytes;
             untilize_row(tiles_l1, r, row_l1);

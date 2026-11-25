@@ -6,7 +6,9 @@
 // expert's row tiles (its job), every core a fixed slice of the expert's N (layout.core_plan).
 // - The column's job list (schedule page `column`) -> cb_ctl for the compute kernel.
 // - Per job: this core's slice of the expert's BF4 W0/W1 (w01_tiles) and W2 (w2_tiles) tiles from moe_compute's ring
-//   layout -> cb_w01 / cb_w2, one job ahead (two slots each).
+//   layout -> cb_w01 / cb_w2, one job ahead (two slots each). The reads are issued as soon as both slots are free and
+//   complete in the background (NOC transaction id `weight_trid`; the x gather waits on `x_trid` only); they are
+//   pushed before the job's first row tile.
 // - Per row tile: the x row tile (hidden_tiles bf16 tiles of the expert-sorted rows) gathered column-wide: core c
 //   reads columns [c * piece, (c + 1) * piece) tiles of the row tile's 32 tokens (sorted_tokens page = row tile) from
 //   the ROW_MAJOR hidden rows, tilizes them on this RISC (a byte copy) into its own cb_x slot and multicasts them into
@@ -42,6 +44,8 @@ constexpr uint32_t no_token = 0xFFFFFFFFu;
 constexpr uint32_t ablate = get_named_compile_time_arg_val("ablate");
 constexpr uint32_t x_tile_bytes = 2048;
 constexpr uint32_t w_tile_bytes = 576;
+constexpr uint32_t weight_trid = 1;
+constexpr uint32_t x_trid = 2;
 static_assert(x_piece * column_cores == hidden_tiles, "the column splits the x row tile evenly");
 
 struct WeightRun {
@@ -66,6 +70,7 @@ struct Column {
 
 // The staged 32 rows (piece_row_bytes each) -> x_piece bf16 tiles at dst (faces of 16 x 16, row-major in a face).
 FORCE_INLINE void tilize_piece(uint32_t stage_l1, uint32_t dst_l1) {
+    invalidate_l1_cache();
     for (uint32_t tile = 0; tile < x_piece; ++tile) {
         for (uint32_t face = 0; face < 4; ++face) {
             const uint32_t row0 = (face >> 1) * 16;
@@ -73,11 +78,15 @@ FORCE_INLINE void tilize_piece(uint32_t stage_l1, uint32_t dst_l1) {
             volatile tt_l1_ptr uint32_t* out =
                 reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dst_l1 + tile * x_tile_bytes + face * 512);
             for (uint32_t r = 0; r < 16; ++r) {
-                volatile tt_l1_ptr uint32_t* in = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
-                    stage_l1 + (row0 + r) * piece_row_bytes + col_bytes);
+                const uint32_t* in = reinterpret_cast<const uint32_t*>(stage_l1 + (row0 + r) * piece_row_bytes + col_bytes);
+                uint32_t v[8];
 #pragma GCC unroll 8
                 for (uint32_t w = 0; w < 8; ++w) {
-                    out[w] = in[w];
+                    v[w] = in[w];
+                }
+#pragma GCC unroll 8
+                for (uint32_t w = 0; w < 8; ++w) {
+                    out[w] = v[w];
                 }
                 out += 8;
             }
@@ -127,6 +136,7 @@ void kernel_main() {
     const auto sched = TensorAccessor(sched_args, sched_addr, sched_page_bytes);
 
     // the job list for the compute kernel, and this RISC's view of it
+    noc_async_read_set_trid(x_trid);
     cb_reserve_back(cb_ctl, 1);
     const uint32_t ctl_l1 = get_write_ptr(cb_ctl);
     noc_async_read(sched.get_noc_addr(column_index), ctl_l1, sched_page_bytes);
@@ -143,19 +153,19 @@ void kernel_main() {
     volatile tt_l1_ptr uint32_t* x_landed =
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_x_landed_id));
 
-    auto load_weights = [&](uint32_t job) {
+    // weights: issue job j's reads into the free slots (in the background), then complete (wait + push) before job j
+    auto issue_weights = [&](uint32_t job) {
         const uint32_t expert = jobs_words[2 + 3 * job];
         const uint32_t slot = expert / slot_width, local = expert % slot_width;
         const uint32_t w01_base = w01_slot_addr[slot] + local * w01_expert_tiles * w_tile_bytes;
         const uint32_t w2_base = w2_slot_addr[slot] + local * w2_expert_tiles * w_tile_bytes;
         cb_reserve_back(cb_w01, w01_tiles);
-        const uint32_t w01_l1 = get_write_ptr(cb_w01);
+        cb_reserve_back(cb_w2, w2_tiles);
         if (ablate & 16) {
-            cb_reserve_back(cb_w2, w2_tiles);
-            cb_push_back(cb_w01, w01_tiles);
-            cb_push_back(cb_w2, w2_tiles);
             return;
         }
+        noc_async_read_set_trid(weight_trid);
+        const uint32_t w01_l1 = get_write_ptr(cb_w01);
         for (uint32_t r = 0; r < w01_runs; ++r) {
             const uint32_t a = w01_runs_arg + 4 * r;
             const uint32_t pos = get_arg_val<uint32_t>(a), start = get_arg_val<uint32_t>(a + 1);
@@ -165,7 +175,6 @@ void kernel_main() {
                 w01_l1 + dst * w_tile_bytes,
                 count * w_tile_bytes);
         }
-        cb_reserve_back(cb_w2, w2_tiles);
         const uint32_t w2_l1 = get_write_ptr(cb_w2);
         for (uint32_t r = 0; r < w2_runs; ++r) {
             const uint32_t a = w2_runs_arg + 4 * r;
@@ -176,7 +185,10 @@ void kernel_main() {
                 w2_l1 + dst * w_tile_bytes,
                 count * w_tile_bytes);
         }
-        noc_async_read_barrier();
+        noc_async_read_set_trid(x_trid);
+    };
+    auto complete_weights = [&]() {
+        noc_async_read_barrier_with_trid(weight_trid);
         cb_push_back(cb_w01, w01_tiles);
         cb_push_back(cb_w2, w2_tiles);
     };
@@ -185,19 +197,31 @@ void kernel_main() {
     const uint32_t stage_l1 = get_write_ptr(cb_xstage);
     const uint32_t tokens_l1 = stage_l1 + 32 * piece_row_bytes;
     volatile tt_l1_ptr uint32_t* tokens = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(tokens_l1);
-    load_weights(0);
-    uint32_t t = 0;  // row tiles of this column so far
+    issue_weights(0);
+    uint32_t issued = 1;  // jobs whose weight reads are issued
+    uint32_t t = 0;       // row tiles of this column so far
     for (uint32_t job = 0; job < jobs; ++job) {
         const uint32_t first_row_tile = jobs_words[2 + 3 * job + 1];
         const uint32_t rows = jobs_words[2 + 3 * job + 2];
         const uint32_t row_tiles = (rows + 31) / 32;
+        if (issued == job) {
+            issue_weights(job);
+            ++issued;
+        }
+        complete_weights();
         for (uint32_t i = 0; i < row_tiles; ++i, ++t) {
+            // the next job's weights as soon as its slots are free (the compute is done with job - 1)
+            if (issued == job + 1 && issued < jobs && cb_pages_reservable_at_back(cb_w01, w01_tiles) &&
+                cb_pages_reservable_at_back(cb_w2, w2_tiles)) {
+                issue_weights(issued);
+                ++issued;
+            }
             cb_reserve_back(cb_x, hidden_tiles);
             const uint32_t slot_l1 = get_write_ptr(cb_x);
             column.raise_all(get_semaphore(sem_x_free_id));
             const uint32_t piece_l1 = slot_l1 + column.self * x_piece * x_tile_bytes;
             noc_async_read(sorted_tokens.get_noc_addr(first_row_tile + i), tokens_l1, 128);
-            noc_async_read_barrier();
+            noc_async_read_barrier_with_trid(x_trid);
             for (uint32_t r = 0; r < 32 && !(ablate & 1); ++r) {
                 const uint32_t token = tokens[r];
                 if (token != no_token) {
@@ -207,7 +231,7 @@ void kernel_main() {
                         piece_row_bytes);
                 }
             }
-            noc_async_read_barrier();
+            noc_async_read_barrier_with_trid(x_trid);
             if (!(ablate & 1)) {
                 tilize_piece(stage_l1, piece_l1);
             }
@@ -218,10 +242,8 @@ void kernel_main() {
             column.raise_all(get_semaphore(sem_x_landed_id));
             noc_semaphore_wait_min(x_landed, column_cores * (t + 1));
             cb_push_back(cb_x, hidden_tiles);
-            if (i == 0 && job + 1 < jobs) {
-                load_weights(job + 1);
-            }
         }
     }
+    noc_async_read_barrier();
     noc_async_atomic_barrier();
 }

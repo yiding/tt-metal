@@ -1,0 +1,124 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+
+"""``gr_rows``: the gated residual over a prefill row group as three programs around the chain's collectives (T3).
+
+``Qwen38TTNNGatedResidual.read_rows`` / ``write_rows`` on a row group (T1's schedule) ran ~13 programs per GR:
+gr_write, rms_norm_pre_all_gather, gr_slab.norm, the down linear on a per-call weight copy, fast_reduce_nc, typecast,
+slice, silu, the up linear on its weight copy, gr_slab.gate and the injection multiply. Here:
+
+- ``write_stats`` (P1): the write-back (gr_write's arithmetic) and the RMS statistics of the new residual (the
+  rms_norm_pre_all_gather statistics) in one pass over the residual;
+- ``norm_down`` (P2): the norm (gr_slab.norm's arithmetic) as the prologue of the down + injection matmul (fp32 out);
+- ``lowrank_gate`` (P3): the device sum of the gathered partials, the bf16 cast and SiLU (gr_read's low-rank stage),
+  the up matmul and the gate / branch sum (gr_slab.gate's arithmetic), and the injection coefficients.
+
+Bitwise the row-group chain by construction: every tile goes through the chain's LLK sequence; the matmuls accumulate
+each output tile over the same K tiles in ascending order in the 32-bit dest at HiFi4 (the 2D-multicast matmul's fp32
+partials are reloaded exactly between K blocks, so its K blocking does not change a value).
+
+Registry ``gr_rows`` (BITWISE, default on, TP2 only): ``QWEN38_FUSED_OFF=gr_rows`` keeps the chain.
+"""
+
+from __future__ import annotations
+
+import ttnn
+
+from models.demos.blackhole.qwen38_flash_next.config import tp_size_from_env
+
+from .. import program as fp
+
+NAME = "gr_rows"
+TP_SIZE = tp_size_from_env()
+BRANCHES = 4
+HIDDEN = 2560
+LOCAL_HIDDEN = HIDDEN // TP_SIZE
+FLAT_WIDTH = BRANCHES * LOCAL_HIDDEN
+TILE = fp.TILE
+HIDDEN_TILES = LOCAL_HIDDEN // TILE  # 40 at TP2
+FLAT_TILES = BRANCHES * HIDDEN_TILES
+BF16, FP32 = ttnn.bfloat16, ttnn.float32
+TILE_BF16, TILE_FP32 = fp.TILE_BYTES[BF16], fp.TILE_BYTES[FP32]
+KERNELS = {name: fp.kernel_source(NAME, f"{name}.cpp") for name in ("ws_reader", "ws_compute", "ws_writer")}
+WS_BATCH = 8  # residual tiles per reader push
+
+
+def _expect(tensor, shape, dtype, label):
+    got = tuple(int(v) for v in tensor.shape)
+    if got != tuple(shape) or tensor.dtype != dtype or tensor.layout != ttnn.TILE_LAYOUT:
+        raise ValueError(f"gr_rows {label} must be TILE {dtype} {list(shape)}, got {tensor.dtype} {tensor.layout} {got}")
+
+
+def row_tiles_of(residual) -> int:
+    rows = int(residual.shape[2])
+    if rows % TILE or rows < TILE:
+        raise ValueError(f"gr_rows takes whole tile rows, got {rows}")
+    return rows // TILE
+
+
+def write_stats(block_rows, residual, injection):
+    """``gr_write(block_rows, residual, injection)`` and ``rms_norm_pre_all_gather`` of the result: the new residual
+    ``[1, 4, rows, H/TP]`` bf16 and its statistics ``[1, 4, rows, 32]`` bf16 (DRAM interleaved, TILE)."""
+
+    row_tiles = row_tiles_of(residual)
+    rows = row_tiles * TILE
+    _expect(residual, (1, BRANCHES, rows, LOCAL_HIDDEN), BF16, "residual")
+    _expect(block_rows, (1, 1, rows, LOCAL_HIDDEN), BF16, "block rows")
+    _expect(injection, (1, 1, rows, BRANCHES), BF16, "injection")
+    mesh = residual.device()
+    work = fp.split_work(row_tiles, mesh)
+    cores = fp.core_rectangle(work, mesh)
+    out = fp.allocate((1, BRANCHES, rows, LOCAL_HIDDEN), BF16, ttnn.TILE_LAYOUT, mesh)
+    stats = fp.allocate((1, BRANCHES, rows, TILE), BF16, ttnn.TILE_LAYOUT, mesh)
+    cb = dict(cb_block=0, cb_res=1, cb_coef=2, cb_inj=3, cb_scaler=4, cb_upd=5, cb_new=6, cb_x2=7, cb_out=16, cb_stats=17)
+    cbs = [
+        fp.cb_descriptor(cb["cb_block"], BF16, TILE_BF16, HIDDEN_TILES, cores),
+        fp.cb_descriptor(cb["cb_res"], BF16, TILE_BF16, 2 * WS_BATCH, cores),
+        fp.cb_descriptor(cb["cb_coef"], BF16, TILE_BF16, 2, cores),
+        fp.cb_descriptor(cb["cb_inj"], BF16, TILE_BF16, 1, cores),
+        fp.cb_descriptor(cb["cb_scaler"], FP32, TILE_FP32, 1, cores),
+        fp.cb_descriptor(cb["cb_upd"], BF16, TILE_BF16, 2, cores),
+        fp.cb_descriptor(cb["cb_new"], BF16, TILE_BF16, 2, cores),
+        fp.cb_descriptor(cb["cb_x2"], FP32, TILE_FP32, HIDDEN_TILES, cores),
+        fp.cb_descriptor(cb["cb_out"], BF16, TILE_BF16, 2 * WS_BATCH, cores),
+        fp.cb_descriptor(cb["cb_stats"], BF16, TILE_BF16, 2, cores),
+    ]
+    named = dict(cb, hidden_tiles=HIDDEN_TILES, branches=BRANCHES, row_tiles=row_tiles, batch=WS_BATCH)
+    reader = fp.reader_kernel(
+        KERNELS["ws_reader"],
+        cores,
+        fp.accessor_args(block_rows) + fp.accessor_args(residual) + fp.accessor_args(injection),
+        [
+            (w.core, [block_rows.buffer_address(), residual.buffer_address(), injection.buffer_address(), w.start, w.count])
+            for w in work
+        ],
+        named=named,
+    )
+    compute = fp.compute_kernel(
+        KERNELS["ws_compute"], cores, [], [(w.core, [w.count]) for w in work], named=named, fp32_dest=True
+    )
+    writer = fp.writer_kernel(
+        KERNELS["ws_writer"],
+        cores,
+        fp.accessor_args(out) + fp.accessor_args(stats),
+        [(w.core, [out.buffer_address(), stats.buffer_address(), w.start, w.count]) for w in work],
+        named=named,
+    )
+    fp.run_program(
+        [block_rows, residual, injection, out, stats], fp.program_descriptor([reader, compute, writer], cbs=cbs)
+    )
+    out.update_tensor_topology(residual.tensor_topology())
+    stats.update_tensor_topology(residual.tensor_topology())
+    return out, stats
+
+
+def write_stats_composed(block_rows, residual, injection, *, compute_kernel_config):
+    """The chain: ``gr_write`` (bitwise ``write_rows``) then ``rms_norm_pre_all_gather`` as ``read_rows`` calls it."""
+
+    from ..gr_write import gr_write
+
+    out = gr_write(block_rows, residual, injection)
+    stats = ttnn.rms_norm_pre_all_gather(
+        out, dtype=ttnn.bfloat16, memory_config=ttnn.DRAM_MEMORY_CONFIG, compute_kernel_config=compute_kernel_config
+    )
+    return out, stats

@@ -60,6 +60,7 @@ from . import gdn_slab_rows  # after gdn_rows_wrap: the slab body composes gdn_p
 from . import gdn_body  # after gdn_slab_rows: the row-group body runs its pass programs at row offsets
 from . import ple_slab
 from . import qsa_slab
+from . import qsa_score_topk  # after qsa_slab: its composed form runs score_merge_slab
 from . import gr_rows  # after gr_slab: its composed references run gr_slab's programs
 
 __all__ = [
@@ -96,6 +97,7 @@ __all__ = [
     "ple",
     "ple_slab",
     "qsa_slab",
+    "qsa_score_topk",
     "position_derive",
     "program",
     "qsa_block",

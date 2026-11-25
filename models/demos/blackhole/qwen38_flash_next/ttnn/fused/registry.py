@@ -144,6 +144,10 @@ TP_ADMITTED["qsa_slab"] = frozenset({1, 2})
 # scored on each device off the all-gathered index query (W39), bitwise vs the chain (tests/test_qsa_slab_device.py;
 # notes: 2026-11-24 - q38fn prefill host). TP1 has no pair to sum; TP4 keeps the chain.
 TP_ADMITTED["qsa_slab_score"] = frozenset({2})
+# qsa_score_block: the TP2 slab score block (both head pairs, pair add, block mask) as one program over a query group
+# and a band of the index cache (T5 / P10a), bitwise vs the W39 form (tests/test_qsa_score_topk_device.py; notes:
+# 2026-11-25 - q38fn qsa topk). TP1 / TP4 keep their chains.
+TP_ADMITTED["qsa_score_block"] = frozenset({2})
 # shared_expert / moe_post / moe_dense: the MoE layer (moe.py's call shapes, also gated by FUSED_MOE_TP_SIZES), resident
 # and host-routed, rows 1 / 32: 2 / 4 shared-expert tiles per storage core; moe_post's owner rows are the group-call
 # union; moe_dense's down linear over K = the local intermediate.

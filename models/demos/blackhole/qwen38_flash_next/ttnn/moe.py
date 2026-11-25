@@ -2346,13 +2346,13 @@ class Qwen38TTNNMoE:
             local_sum = ttnn.add(routed_partial, shared, memory_config=dram)  # the slab's order: routed + shared
             owned.append(local_sum)
             for tensor in (routed_partial, shared):
-                owned.remove(tensor)
+                owned[:] = [kept for kept in owned if kept is not tensor]  # identity: Tensor.__eq__ is ttnn.eq
                 ttnn.deallocate(tensor)
             self.mesh_contract.mark_local_partial(local_sum, replicated_reference=full_hidden, expected_shape=full_shape)
             self._synchronize_stage("local-add-mark")
             if TP_SIZE == 1:
                 output = local_sum
-                owned.remove(local_sum)
+                owned[:] = [kept for kept in owned if kept is not local_sum]
             else:
                 output = _tp.reduce_scatter(local_sum, dim=3, memory_config=dram)
                 self.mesh_contract.mark_collective_shard(

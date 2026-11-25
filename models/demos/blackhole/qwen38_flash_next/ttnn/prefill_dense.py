@@ -190,7 +190,8 @@ def row_group_program_config(base, mesh_device, rows: int, k: int, n: int):
     so a core loops over M blocks instead of growing its circular buffers (the static CBs of one block of a 4096-row
     call would not fit L1). Every K-dependent field (``in0_block_w``), the output subblock, the columns and the per-core
     N are the slab's: each output tile is the same tile products accumulated over the same K blocks in the same order,
-    so a row's result does not depend on the rows beside it (bitwise the slab's; tests/test_rowgroup_device.py)."""
+    so a row's result does not depend on the rows beside it (bitwise the slab's: the streamed bench's logits with
+    ``QWEN38_ROW_GROUPS`` on and off are torch.equal)."""
 
     if rows <= MAX_SLAB_ROWS:
         return base(mesh_device, rows, k, n)

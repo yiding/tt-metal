@@ -8,6 +8,8 @@ that state twice: the per-pass reference (``gdn_body.row_group_body_per_pass``: 
 T1's GDN attention) and the row-group body (``Qwen38TTNNGDN.forward_row_group``), from the same snapshot. The row
 group's output rows, the committed recurrent state and the committed FIR history must be bitwise equal. Row groups of
 4096, 8192 and 16384 rows (TP2 default groups), and 8192 / 16384 with a padded last pass (the streamed prefill's last slab: ``real`` real rows).
+T4b: the span size (``QWEN38_GDN_SPAN_ROWS``: 4096, 16384, 0 = T4's per-pass body) and the span scan
+(``QWEN38_GDN_SCAN``: the default model-dir port with the cast fused, or ``core``: chunk_gdn_fused + post_cast).
 
 Program cache: the row-group warm (``Qwen38TTNNGDN.warm_row_group``) and the per-pass reference compile everything the
 row-group body runs (the serving chain forbids misses after its open): the entry count must not move during the
@@ -53,21 +55,25 @@ def _bits_equal(a: torch.Tensor, b: torch.Tensor) -> bool:
 @pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
 @pytest.mark.parametrize("device_params", [GDN_DEVICE_PARAMS], indirect=True)
 @pytest.mark.parametrize(
-    "rows,real,span",
+    "rows,real,span,scan",
     [
-        (4096, None, None),
-        (8192, None, None),
-        (8192, 1344, None),
-        (16384, None, None),
-        (16384, 1344, None),
-        (16384, 1344, "4096"),
-        (16384, None, "16384"),
-        (8192, 1344, "0"),
+        (4096, None, None, None),
+        (8192, None, None, None),
+        (8192, 1344, None, None),
+        (16384, None, None, None),
+        (16384, 1344, None, None),
+        (16384, 1344, "4096", None),
+        (16384, None, "16384", None),
+        (8192, 1344, "0", None),
+        (8192, None, None, "core"),
+        (16384, 1344, None, "core"),
     ],
 )
-def test_gdn_body_bitwise(gdn_harness, rows, real, span, record_property, monkeypatch):
+def test_gdn_body_bitwise(gdn_harness, rows, real, span, scan, record_property, monkeypatch):
     if span is not None:
         monkeypatch.setenv(fused.gdn_body.SPAN_ROWS_ENV, span)
+    if scan is not None:
+        monkeypatch.setenv(fused.gdn_body.SCAN_ENV, scan)
     if not fused.enabled(fused.gdn_body.NAME):
         pytest.skip(f"gdn_body does not serve at TP{TP_SIZE} (or is switched off)")
     harness = gdn_harness
@@ -136,7 +142,7 @@ def test_gdn_body_bitwise(gdn_harness, rows, real, span, record_property, monkey
         assert entries_after == entries, f"the row-group body compiled {entries_after - entries} new programs"
 
         if os.environ.get("QWEN38_GDN_BODY_TIMING") == "1":
-            span_label = f"row-group span {fused.gdn_body.span_rows()}"
+            span_label = f"row-group span {fused.gdn_body.span_rows()} scan {'port' if fused.gdn_body.scan_port() else 'core'}"
             for name, body in (
                 ("per-pass", fused.gdn_body.row_group_body_per_pass),
                 (span_label, fused.gdn_body.row_group_body),

@@ -38,6 +38,7 @@ import ttnn
 
 from .. import gdn_post_rows as post
 from .. import gdn_pre_rows as pre
+from .. import gdn_scan
 from .. import gdn_slab_rows as slab
 from .. import program as fp
 from ..registry import BITWISE, FusedKernel, register
@@ -63,6 +64,53 @@ def span_rows(environ=None) -> int:
     if value <= 0 or value % 2048:
         raise ValueError(f"{SPAN_ROWS_ENV} must be 0 or a positive multiple of 2048, got {raw!r}")
     return value
+
+
+SCAN_ENV = "QWEN38_GDN_SCAN"
+
+
+def scan_port(environ=None) -> bool:
+    """Whether a span's scan is the model-dir port with the cast fused (:mod:`..gdn_scan`, the default) or the core op
+    ``chunk_gdn_fused`` + ``post_cast`` (``QWEN38_GDN_SCAN=core``): bitwise the same."""
+
+    environ = os.environ if environ is None else environ
+    raw = str(environ.get(SCAN_ENV, "port")).strip().lower()
+    if raw in ("port", "1", "on", ""):
+        return True
+    if raw in ("core", "0", "off"):
+        return False
+    raise ValueError(f"{SCAN_ENV} must be port or core, got {raw!r}")
+
+
+def _scan(q_c, k_c, v, g, beta, constants, s0, rows: int, port: bool):
+    """The span's recurrence from ``s0`` (``[1, H, 128, 128]`` fp32, final state written in place) to the bf16
+    recurrent output ``[H, rows, 128]``. Returns (o16, owner): ``owner`` is the tensor to free once o16 is consumed
+    (o16 may be a view of it)."""
+
+    eye, tril, ones, masks = constants.eye, constants.tril, constants.ones, constants.masks
+    dram = ttnn.DRAM_MEMORY_CONFIG
+    mesh = q_c.device()
+    if port:
+        o_c = fp.allocate((HEADS, rows // TILE, TILE, HEAD_DIM), BF16, ttnn.TILE_LAYOUT, mesh, dram)
+        state = ttnn.reshape(s0, (HEADS, HEAD_DIM, HEAD_DIM))
+        flat = ttnn.reshape(v, (1, rows, VALUE_WIDTH))
+        gdn_scan.run(q_c, k_c, flat, g, beta, eye, tril, ones, masks, state, o_c, state, scale=slab.QK_SCALE)
+        o16 = ttnn.reshape(o_c, (HEADS, rows, HEAD_DIM))
+        for view, base in ((state, s0), (flat, v), (o16, o_c)):
+            if view.buffer_address() != base.buffer_address():  # the reshapes are views (no copy to leak)
+                raise RuntimeError("a gdn_scan reshape is not a view")
+        return o16, o_c
+    output, final_state = slab.chunk(
+        q_c, k_c, v, g, beta, s0, (eye, tril, ones, masks), rows_total=rows, final_in_place=True
+    )
+    if final_state.buffer_address() != s0.buffer_address():
+        raise RuntimeError("the span's scan did not write its final state in place")
+    try:
+        o16 = fp.allocate((HEADS, rows, HEAD_DIM), BF16, ttnn.TILE_LAYOUT, mesh, dram)
+        post.post_cast(output, o16)
+    finally:
+        _release(output)
+    return o16, o16
 
 
 def _release(*tensors) -> None:
@@ -259,7 +307,8 @@ def span_body(gdn, projected, gated, span, state) -> None:
         )
         if landed.buffer_address() != rows_state.qkv.buffer_address():
             raise RuntimeError("the span's padded pass q|k|v rows did not land in the persistent qkv")
-    q_c = k_c = v = beta = g = sig = recurrent_output = o16 = None
+    q_c = k_c = v = beta = g = sig = owner = None
+    port = scan_port()
     try:
         q_c, k_c, v, beta, g, sig = _span_buffers(mesh, rows)
         pre.run(
@@ -282,29 +331,10 @@ def span_body(gdn, projected, gated, span, state) -> None:
             tile_rows=rows,
         )
         fp.stamp_topology(v, rows_state.v, shard_dim=3)
-        constants = rows_state.constants
-        recurrent_output, final_state = slab.chunk(
-            q_c,
-            k_c,
-            v,
-            g,
-            beta,
-            state.recurrent,
-            (constants.eye, constants.tril, constants.ones, constants.masks),
-            rows_total=rows,
-            final_in_place=True,
-        )
+        o16, owner = _scan(q_c, k_c, v, g, beta, rows_state.constants, state.recurrent, rows, port)
         _release(q_c, k_c, v, beta, g)
         q_c = k_c = v = beta = g = None
-        if final_state.buffer_address() != state.recurrent.buffer_address():
-            raise RuntimeError("the span's scan did not write its final state in place")
-        recurrent_output, final_state = gdn._validate_chunk_rows(
-            recurrent_output, final_state, rows_state, state.recurrent, rows
-        )
-        o16 = fp.allocate((HEADS, rows, HEAD_DIM), BF16, ttnn.TILE_LAYOUT, mesh, dram)
-        post.post_cast(recurrent_output, o16)
-        _release(recurrent_output)
-        recurrent_output = None
+        gdn._validate_chunk_rows(o16, state.recurrent, rows_state, state.recurrent, rows)
         full = padding is None
         post.post_norm(
             o16,
@@ -319,7 +349,7 @@ def span_body(gdn, projected, gated, span, state) -> None:
             gated_row_base=base,
         )
     finally:
-        _release(q_c, k_c, v, beta, g, sig, recurrent_output, o16)
+        _release(q_c, k_c, v, beta, g, sig, owner)
     if padding is None:
         fp.stamp_topology(rows_state.history, rows_state.v, shard_dim=3)
     else:
@@ -350,7 +380,7 @@ def warm_span_programs(gdn, projected, gated, rows_state, sizes) -> None:
     mesh = gdn.mesh_device
     dram = ttnn.DRAM_MEMORY_CONFIG
     for rows in sorted(set(int(size) for size in sizes)):
-        q_c = k_c = v = beta = g = sig = s0 = history = output = o16 = None
+        q_c = k_c = v = beta = g = sig = s0 = history = owner = None
         try:
             q_c, k_c, v, beta, g, sig = _span_buffers(mesh, rows)
             history = fp.allocate(tuple(rows_state.history.shape), BF16, ttnn.TILE_LAYOUT, mesh, dram)
@@ -375,19 +405,7 @@ def warm_span_programs(gdn, projected, gated, rows_state, sizes) -> None:
                 tile_rows=rows,
             )
             s0 = fp.allocate((1, HEADS, HEAD_DIM, HEAD_DIM), FP32, ttnn.TILE_LAYOUT, mesh, dram)
-            output, _final = slab.chunk(
-                q_c,
-                k_c,
-                v,
-                g,
-                beta,
-                s0,
-                (constants.eye, constants.tril, constants.ones, constants.masks),
-                rows_total=rows,
-                final_in_place=True,
-            )
-            o16 = fp.allocate((HEADS, rows, HEAD_DIM), BF16, ttnn.TILE_LAYOUT, mesh, dram)
-            post.post_cast(output, o16)
+            o16, owner = _scan(q_c, k_c, v, g, beta, constants, s0, rows, scan_port())
             for full in (True, False):
                 post.post_norm(
                     o16,
@@ -400,7 +418,7 @@ def warm_span_programs(gdn, projected, gated, rows_state, sizes) -> None:
                     history=full,
                 )
         finally:
-            _release(q_c, k_c, v, beta, g, sig, s0, history, output, o16)
+            _release(q_c, k_c, v, beta, g, sig, s0, history, owner)
 
 
 def warm_pass_programs(gdn, projected, gated, rows_state) -> None:

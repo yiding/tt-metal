@@ -151,208 +151,261 @@ def run(q_c, k_c, v, g, beta, eye, tril, ones, masks, initial_state, o, final_st
     o_dtype = BF16 if o_bf16 else FP32
     if tuple(o.shape) != (heads, chunks, TILE, val_dim) or o.dtype != o_dtype:
         raise ValueError(f"gdn_scan o must be {o_dtype} [{heads}, {chunks}, 32, {val_dim}], got {o.dtype} {o.shape}")
-    Ct, Kt, Vt = 1, key_dim // TILE, val_dim // TILE
+    Vt = val_dim // TILE
     mesh = q_c.device()
-    grid = mesh.compute_with_storage_grid_size()
-    geo = Geometry(grid.x, grid.y, heads, chunks, Vt)
-    NV, nbuf = geo.nv, geo.nbuf
-    Vtl = Vt // NV
-    rcv_cores, prod_cores = geo.receivers, geo.producers
-    P = len(prod_cores)
-    rcv_set, prod_set = _core_set(rcv_cores), _core_set(prod_cores)
-    union_set = _core_set([*rcv_cores, *prod_cores])
+    accessors = tuple(tuple(fp.accessor_args(t)) for t in (q_c, k_c, v, g, beta, initial_state, o, final_state))
+    key = (id(mesh), heads, chunks, key_dim // TILE, Vt, bool(o_bf16), _bits(scale), g.dtype, beta.dtype, accessors)
+    plan = _PLANS.get(key)
+    if plan is None:
+        plan = _PLANS[key] = _Plan(
+            mesh, heads, chunks, key_dim // TILE, Vt, o_bf16, scale, g.dtype, beta.dtype, accessors
+        )
+    return plan.launch(q_c, k_c, v, g, beta, eye, tril, ones, masks, initial_state, o, final_state)
 
-    cc, ck, cv, kc = Ct * Ct, Ct * Kt, Ct * Vt, Kt * Ct
-    cvl, kvl = Ct * Vtl, Kt * Vtl
-    fp32_tile = fp.TILE_BYTES[FP32]
-    cbs = []
 
-    def add(on, index, tiles, nb=1, dtype=FP32):
-        size = fp.TILE_BYTES[dtype]
-        cbs.append(fp.cb_descriptor(index, dtype, size, tiles * nb, on))
+_PLANS: dict = {}
 
-    # (1) the hand-off CBs on the union (same address on both sides), in the factory's order
-    add(union_set, CB_VBETA, cv, nbuf)
-    add(union_set, CB_NKD, ck, nbuf)
-    add(union_set, CB_QDECAY, ck, nbuf)
-    add(union_set, CB_INTRA, cc, nbuf)
-    add(union_set, CB_KDEC_T, kc, nbuf)
-    add(union_set, CB_DL, 1, nbuf)
-    add(union_set, CB_TINV, cc, nbuf)
-    add(union_set, CB_U, MASK_TILES + 1)
-    credit_off = MASK_TILES * fp32_tile
-    # (2) producer CBs
-    add(prod_set, CB_Q, ck, 2, BF16)
-    add(prod_set, CB_K, ck, 2, BF16)
-    add(prod_set, CB_V, cv, 2, BF16)
-    add(prod_set, CB_G, Ct, 2)
-    add(prod_set, CB_BETA, Ct, 2)
-    add(prod_set, CB_EYE, cc)
-    add(prod_set, CB_TRIL, cc)
-    add(prod_set, CB_ONES, cc)
-    add(prod_set, CB_S, 1)
-    add(prod_set, CB_DECAY, Ct)
-    add(prod_set, CB_DECAY_EXP, Ct)
-    add(prod_set, CB_DECAYFAC, Ct + 1)
-    add(prod_set, CB_LMASK, cc)
-    add(prod_set, CB_KBETA, ck)
-    add(prod_set, CB_KDEC, ck)
-    add(prod_set, CB_S2, 1)
-    add(prod_set, CB_OINTER, 1)
-    add(prod_set, CB_SUPD, ck)
-    add(prod_set, CB_STMP, ck)
-    add(prod_set, CB_FINAL, 1)
-    add(prod_set, CB_SCR1, Ct)
-    add(prod_set, CB_SCR2, 1)
-    add(prod_set, CB_SCR3, cc)
-    add(prod_set, CB_S3, 1)
-    # (3) receiver CBs (o: bf16 with the fused cast)
-    add(rcv_set, CB_S, kvl)
-    add(rcv_set, CB_VNEW, cvl)
-    add(rcv_set, CB_OUT, cvl, 2, o_dtype)
-    add(rcv_set, CB_S2, kvl)
-    add(rcv_set, CB_OINTER, cvl)
-    add(rcv_set, CB_FINAL, kvl)
-    add(rcv_set, CB_EYE, 1)
-    add(rcv_set, CB_S3, kvl)
 
-    if SEM_VALID + nbuf > MAX_SEMAPHORES:
-        raise ValueError(f"gdn_scan: hand-off depth {nbuf} needs too many semaphores")
-    semaphores = [fp.semaphore_descriptor(i, union_set, 0) for i in range(SEM_VALID + nbuf)]
+class _Plan:
+    """Everything of the program but the buffer addresses, built once per (device, shape, dtypes, accessors): the
+    geometry (the op's host oracles), the CBs, semaphores, compile-time args, the producer / head tables and the
+    per-core runtime args with the address words left to :meth:`launch` (the host side of a launch is then only the
+    address substitution and the descriptor)."""
 
-    prep_reader_ct = [Ct, Kt, Vt]
-    for tensor in (q_c, k_c, v, g, beta):
-        prep_reader_ct.extend(fp.accessor_args(tensor))
-    prep_reader_ct += [1, 0]  # v flat, q/k head-major
-    prep_compute_ct = [Ct, Kt, Vt, 0, _bits(scale), _bits(QK_EPS)]
-    fused_writer_ct = [Ct, Kt, Vt, SEM_VALID, SEM_INIT, nbuf, NV, CB_U, credit_off, 1, 0, HANDOFF_TAG]
-    ct_scan = [Ct, Kt, Vtl, Vt]
-    receiver_ct = [*ct_scan, *fp.accessor_args(initial_state)]
-    receiver_ct += [SEM_READY, SEM_VALID, SEM_INIT, CB_U, credit_off, nbuf, HANDOFF_TAG]
-    scan_writer_ct = [*ct_scan, *fp.accessor_args(o), *fp.accessor_args(final_state)]
+    def __init__(self, mesh, heads, chunks, Kt, Vt, o_bf16, scale, g_dtype, beta_dtype, accessors):
+        Ct = 1
+        rows = chunks * TILE
+        o_dtype = BF16 if o_bf16 else FP32
+        acc_q, acc_k, acc_v, acc_g, acc_beta, acc_s0, acc_o, acc_final = (list(a) for a in accessors)
+        grid = mesh.compute_with_storage_grid_size()
+        geo = Geometry(grid.x, grid.y, heads, chunks, Vt)
+        NV, nbuf = geo.nv, geo.nbuf
+        Vtl = Vt // NV
+        rcv_cores, prod_cores = geo.receivers, geo.producers
+        P = len(prod_cores)
+        rcv_set, prod_set = _core_set(rcv_cores), _core_set(prod_cores)
+        union_set = _core_set([*rcv_cores, *prod_cores])
 
-    def xy(core) -> int:
-        virtual = mesh.worker_core_from_logical_core(core)
-        if virtual.x >= 256 or virtual.y >= 256:
-            raise ValueError(f"gdn_scan: virtual core {virtual} does not pack into a byte")
-        return int(virtual.x) | (int(virtual.y) << 8)
+        cc, ck, cv, kc = Ct * Ct, Ct * Kt, Ct * Vt, Kt * Ct
+        cvl, kvl = Ct * Vtl, Kt * Vtl
+        fp32_tile = fp.TILE_BYTES[FP32]
+        cbs = []
 
-    head_words = 1 + (NV + 1) // 2
-    producer_table = [0] * ((P + 1) // 2)
-    for p, core in enumerate(prod_cores):
-        producer_table[p // 2] |= xy(core) << (16 * (p % 2))
-    items, _owner = _T.chunk_gdn_fused_item_map(heads, chunks, geo.nph, geo.nx, geo.num, geo.den)
-    if len(items) != P or sum(len(i) for i in items) != heads * chunks:
-        raise RuntimeError("gdn_scan: the producer map does not cover the items exactly once")
-    mask_words = (heads + 31) // 32
-    head_mask = [[0] * mask_words for _ in range(P)]
-    n_init = [0] * heads
-    for p, plist in enumerate(items):
-        for h, _c in plist:
-            if not (head_mask[p][h // 32] >> (h % 32)) & 1:
-                head_mask[p][h // 32] |= 1 << (h % 32)
-                n_init[h] += 1
+        def add(on, index, tiles, nb=1, dtype=FP32):
+            size = fp.TILE_BYTES[dtype]
+            cbs.append(fp.cb_descriptor(index, dtype, size, tiles * nb, on))
 
-    head_table = [0] * (heads * head_words)
-    receiver_args, scan_compute_args, scan_writer_args = [], [], []
-    for h in range(heads):
-        mine = rcv_cores[h * NV : (h + 1) * NV]
-        x0, y0 = min(c.x for c in mine), min(c.y for c in mine)
-        x1, y1 = max(c.x for c in mine), max(c.y for c in mine)
-        if (x1 - x0 + 1) * (y1 - y0 + 1) != NV:
-            raise RuntimeError(f"gdn_scan: head {h} receivers are not a dense rectangle")
-        # the fused writer runs on NOC_1 (Blackhole's writer NoC): its multicast goes bottom-right -> top-left
-        start, end = ttnn.CoreCoord(x1, y1), ttnn.CoreCoord(x0, y0)
-        head_table[h * head_words] = xy(start) | (xy(end) << 16)
-        for vb, core in enumerate(mine):
-            head_table[h * head_words + 1 + vb // 2] |= xy(core) << (16 * (vb % 2))
-        for vb, core in enumerate(mine):
-            receiver_args.append(
+        # (1) the hand-off CBs on the union (same address on both sides), in the factory's order
+        add(union_set, CB_VBETA, cv, nbuf)
+        add(union_set, CB_NKD, ck, nbuf)
+        add(union_set, CB_QDECAY, ck, nbuf)
+        add(union_set, CB_INTRA, cc, nbuf)
+        add(union_set, CB_KDEC_T, kc, nbuf)
+        add(union_set, CB_DL, 1, nbuf)
+        add(union_set, CB_TINV, cc, nbuf)
+        add(union_set, CB_U, MASK_TILES + 1)
+        credit_off = MASK_TILES * fp32_tile
+        # (2) producer CBs
+        add(prod_set, CB_Q, ck, 2, BF16)
+        add(prod_set, CB_K, ck, 2, BF16)
+        add(prod_set, CB_V, cv, 2, BF16)
+        add(prod_set, CB_G, Ct, 2)
+        add(prod_set, CB_BETA, Ct, 2)
+        add(prod_set, CB_EYE, cc)
+        add(prod_set, CB_TRIL, cc)
+        add(prod_set, CB_ONES, cc)
+        add(prod_set, CB_S, 1)
+        add(prod_set, CB_DECAY, Ct)
+        add(prod_set, CB_DECAY_EXP, Ct)
+        add(prod_set, CB_DECAYFAC, Ct + 1)
+        add(prod_set, CB_LMASK, cc)
+        add(prod_set, CB_KBETA, ck)
+        add(prod_set, CB_KDEC, ck)
+        add(prod_set, CB_S2, 1)
+        add(prod_set, CB_OINTER, 1)
+        add(prod_set, CB_SUPD, ck)
+        add(prod_set, CB_STMP, ck)
+        add(prod_set, CB_FINAL, 1)
+        add(prod_set, CB_SCR1, Ct)
+        add(prod_set, CB_SCR2, 1)
+        add(prod_set, CB_SCR3, cc)
+        add(prod_set, CB_S3, 1)
+        # (3) receiver CBs (o: bf16 with the fused cast)
+        add(rcv_set, CB_S, kvl)
+        add(rcv_set, CB_VNEW, cvl)
+        add(rcv_set, CB_OUT, cvl, 2, o_dtype)
+        add(rcv_set, CB_S2, kvl)
+        add(rcv_set, CB_OINTER, cvl)
+        add(rcv_set, CB_FINAL, kvl)
+        add(rcv_set, CB_EYE, 1)
+        add(rcv_set, CB_S3, kvl)
+
+        if SEM_VALID + nbuf > MAX_SEMAPHORES:
+            raise ValueError(f"gdn_scan: hand-off depth {nbuf} needs too many semaphores")
+        semaphores = [fp.semaphore_descriptor(i, union_set, 0) for i in range(SEM_VALID + nbuf)]
+
+        prep_reader_ct = [Ct, Kt, Vt]
+        for acc in (acc_q, acc_k, acc_v, acc_g, acc_beta):
+            prep_reader_ct.extend(acc)
+        prep_reader_ct += [1, 0]  # v flat, q/k head-major
+        prep_compute_ct = [Ct, Kt, Vt, 0, _bits(scale), _bits(QK_EPS)]
+        fused_writer_ct = [Ct, Kt, Vt, SEM_VALID, SEM_INIT, nbuf, NV, CB_U, credit_off, 1, 0, HANDOFF_TAG]
+        ct_scan = [Ct, Kt, Vtl, Vt]
+        receiver_ct = [*ct_scan, *acc_s0]
+        receiver_ct += [SEM_READY, SEM_VALID, SEM_INIT, CB_U, credit_off, nbuf, HANDOFF_TAG]
+        scan_writer_ct = [*ct_scan, *acc_o, *acc_final]
+
+        def xy(core) -> int:
+            virtual = mesh.worker_core_from_logical_core(core)
+            if virtual.x >= 256 or virtual.y >= 256:
+                raise ValueError(f"gdn_scan: virtual core {virtual} does not pack into a byte")
+            return int(virtual.x) | (int(virtual.y) << 8)
+
+        head_words = 1 + (NV + 1) // 2
+        producer_table = [0] * ((P + 1) // 2)
+        for p, core in enumerate(prod_cores):
+            producer_table[p // 2] |= xy(core) << (16 * (p % 2))
+        items, _owner = _T.chunk_gdn_fused_item_map(heads, chunks, geo.nph, geo.nx, geo.num, geo.den)
+        if len(items) != P or sum(len(i) for i in items) != heads * chunks:
+            raise RuntimeError("gdn_scan: the producer map does not cover the items exactly once")
+        mask_words = (heads + 31) // 32
+        head_mask = [[0] * mask_words for _ in range(P)]
+        n_init = [0] * heads
+        for p, plist in enumerate(items):
+            for h, _c in plist:
+                if not (head_mask[p][h // 32] >> (h % 32)) & 1:
+                    head_mask[p][h // 32] |= 1 << (h % 32)
+                    n_init[h] += 1
+
+        head_table = [0] * (heads * head_words)
+        receiver_args, scan_compute_args, scan_writer_args = [], [], []
+        for h in range(heads):
+            mine = rcv_cores[h * NV : (h + 1) * NV]
+            x0, y0 = min(c.x for c in mine), min(c.y for c in mine)
+            x1, y1 = max(c.x for c in mine), max(c.y for c in mine)
+            if (x1 - x0 + 1) * (y1 - y0 + 1) != NV:
+                raise RuntimeError(f"gdn_scan: head {h} receivers are not a dense rectangle")
+            # the fused writer runs on NOC_1 (Blackhole's writer NoC): its multicast goes bottom-right -> top-left
+            start, end = ttnn.CoreCoord(x1, y1), ttnn.CoreCoord(x0, y0)
+            head_table[h * head_words] = xy(start) | (xy(end) << 16)
+            for vb, core in enumerate(mine):
+                head_table[h * head_words + 1 + vb // 2] |= xy(core) << (16 * (vb % 2))
+            for vb, core in enumerate(mine):
+                receiver_args.append(
+                    (
+                        core,
+                        [
+                            h,
+                            vb,
+                            chunks,
+                            0,  # initial state address (launch)
+                            n_init[h],
+                            RECEIVER_KICKOFF_WAIT,
+                            heads,
+                            geo.nph,
+                            geo.nx,
+                            geo.num,
+                            geo.den,
+                            0,
+                        ],
+                    )
+                )
+                scan_compute_args.append((core, [chunks]))
+                scan_writer_args.append((core, [h, vb, chunks, 0, 0]))
+
+        g_tile, beta_tile = fp.TILE_BYTES[g_dtype], fp.TILE_BYTES[beta_dtype]
+        prep_reader_args, prep_compute_args, fused_writer_args = [], [], []
+        for p, core in enumerate(prod_cores):
+            count = len(items[p])
+            first_chunk = items[p][0][1] if count else 0
+            prep_reader_args.append(
                 (
                     core,
                     [
-                        h,
-                        vb,
+                        p,
+                        count,
+                        0,  # q_c, k_c, v, g, beta addresses (launch)
+                        0,
+                        0,
+                        0,
+                        0,
                         chunks,
-                        initial_state.buffer_address(),
-                        n_init[h],
-                        RECEIVER_KICKOFF_WAIT,
                         heads,
+                        heads,
+                        heads,
+                        first_chunk * PRODUCER_KICKOFF_STAGGER,
                         geo.nph,
                         geo.nx,
                         geo.num,
                         geo.den,
+                        rows,
+                        g_tile,
+                        beta_tile,
                         0,
                     ],
                 )
             )
-            scan_compute_args.append((core, [chunks]))
-            scan_writer_args.append((core, [h, vb, chunks, o.buffer_address(), final_state.buffer_address()]))
-
-    g_tile, beta_tile = fp.TILE_BYTES[g.dtype], fp.TILE_BYTES[beta.dtype]
-    prep_reader_args, prep_compute_args, fused_writer_args = [], [], []
-    for p, core in enumerate(prod_cores):
-        count = len(items[p])
-        first_chunk = items[p][0][1] if count else 0
-        prep_reader_args.append(
-            (
-                core,
-                [
-                    p,
-                    count,
-                    q_c.buffer_address(),
-                    k_c.buffer_address(),
-                    v.buffer_address(),
-                    g.buffer_address(),
-                    beta.buffer_address(),
-                    chunks,
-                    heads,
-                    heads,
-                    heads,
-                    first_chunk * PRODUCER_KICKOFF_STAGGER,
-                    geo.nph,
-                    geo.nx,
-                    geo.num,
-                    geo.den,
-                    rows,
-                    g_tile,
-                    beta_tile,
-                    0,
-                ],
+            prep_compute_args.append((core, [count]))
+            fused_writer_args.append(
+                (core, [p, count, heads, chunks, geo.nph, geo.nx, geo.num, geo.den, *head_mask[p]])
             )
-        )
-        prep_compute_args.append((core, [count]))
-        fused_writer_args.append((core, [p, count, heads, chunks, geo.nph, geo.nx, geo.num, geo.den, *head_mask[p]]))
 
-    compute_config = dict(fidelity=ttnn.MathFidelity.HiFi4, fp32_dest=True, approx=False)
-    prep_defines = [("GDN_HOIST_RECONFIG", "1"), ("GDN_TINV_SFPU", "1")]  # AUTO on Blackhole at chunk 32
-    kernels = [
-        # the op builds this reader with -Os (kernel-config size under the watcher); KernelBuildOptLevel has no Python
-        # binding, so it keeps the default here (a data-movement kernel: no arithmetic)
-        fp.reader_kernel(
-            KERNELS["prep_reader"], prod_set, prep_reader_ct, prep_reader_args, defines=[("GDN_FUSED_PRODUCER", "1")]
-        ),
-        fp.compute_kernel(
-            KERNELS["prep_compute"], prod_set, prep_compute_ct, prep_compute_args, prep_defines, **compute_config
-        ),
-        fp.writer_kernel(KERNELS["fused_writer"], prod_set, fused_writer_ct, fused_writer_args),
-        fp.reader_kernel(
-            KERNELS["receiver_reader"], rcv_set, receiver_ct, receiver_args, defines=[("GDN_FUSED_RECEIVER", "1")]
-        ),
-        fp.compute_kernel(
-            KERNELS["scan_compute"],
-            rcv_set,
-            ct_scan,
-            scan_compute_args,
-            [("GDN_O_BF16", "1")] if o_bf16 else [],
-            **compute_config,
-        ),
-        fp.writer_kernel(KERNELS["scan_writer"], rcv_set, scan_writer_ct, scan_writer_args),
-    ]
-    kernels[3].common_runtime_args = producer_table
-    kernels[2].common_runtime_args = head_table
-    io = [q_c, k_c, v, g, beta, eye, tril, ones, masks, initial_state, o]
-    if final_state.buffer_address() != initial_state.buffer_address():
-        io.append(final_state)
-    fp.run_program(io, fp.program_descriptor(kernels, cbs, semaphores))
-    return o, final_state
+        compute_config = dict(fidelity=ttnn.MathFidelity.HiFi4, fp32_dest=True, approx=False)
+        prep_defines = [("GDN_HOIST_RECONFIG", "1"), ("GDN_TINV_SFPU", "1")]  # AUTO on Blackhole at chunk 32
+        compute_kernel = lambda src, cores, ct, args, defines: fp.compute_kernel(  # noqa: E731
+            src, cores, ct, args, defines, **compute_config
+        )
+        self.cbs, self.semaphores = cbs, semaphores
+        self.prod_set, self.rcv_set = prod_set, rcv_set
+        self.prep_reader_ct, self.receiver_ct, self.scan_writer_ct = prep_reader_ct, receiver_ct, scan_writer_ct
+        self.prep_reader_args, self.receiver_args, self.scan_writer_args = (
+            prep_reader_args,
+            receiver_args,
+            scan_writer_args,
+        )
+        self.producer_table = producer_table
+        # the address-free kernels, built once
+        self.prep_compute = compute_kernel(
+            KERNELS["prep_compute"], prod_set, prep_compute_ct, prep_compute_args, prep_defines
+        )
+        self.fused_writer = fp.writer_kernel(KERNELS["fused_writer"], prod_set, fused_writer_ct, fused_writer_args)
+        self.fused_writer.common_runtime_args = head_table
+        self.scan_compute = compute_kernel(
+            KERNELS["scan_compute"], rcv_set, ct_scan, scan_compute_args, [("GDN_O_BF16", "1")] if o_bf16 else []
+        )
+
+    def launch(self, q_c, k_c, v, g, beta, eye, tril, ones, masks, initial_state, o, final_state):
+        inputs = [t.buffer_address() for t in (q_c, k_c, v, g, beta)]
+        s0, o_addr, final = initial_state.buffer_address(), o.buffer_address(), final_state.buffer_address()
+        prep_reader_args = [(core, [*a[:2], *inputs, *a[7:]]) for core, a in self.prep_reader_args]
+        receiver_args = [(core, [*a[:3], s0, *a[4:]]) for core, a in self.receiver_args]
+        scan_writer_args = [(core, [*a[:3], o_addr, final]) for core, a in self.scan_writer_args]
+        # the op builds the prep reader with -Os (kernel-config size under the watcher); KernelBuildOptLevel has no
+        # Python binding, so it keeps the default here (a data-movement kernel: no arithmetic)
+        receiver = fp.reader_kernel(
+            KERNELS["receiver_reader"],
+            self.rcv_set,
+            self.receiver_ct,
+            receiver_args,
+            defines=[("GDN_FUSED_RECEIVER", "1")],
+        )
+        receiver.common_runtime_args = self.producer_table
+        kernels = [
+            fp.reader_kernel(
+                KERNELS["prep_reader"],
+                self.prod_set,
+                self.prep_reader_ct,
+                prep_reader_args,
+                defines=[("GDN_FUSED_PRODUCER", "1")],
+            ),
+            self.prep_compute,
+            self.fused_writer,
+            receiver,
+            self.scan_compute,
+            fp.writer_kernel(KERNELS["scan_writer"], self.rcv_set, self.scan_writer_ct, scan_writer_args),
+        ]
+        io = [q_c, k_c, v, g, beta, eye, tril, ones, masks, initial_state, o]
+        if final != s0:
+            io.append(final_state)
+        fp.run_program(io, fp.program_descriptor(kernels, self.cbs, self.semaphores))
+        return o, final_state

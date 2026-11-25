@@ -140,16 +140,20 @@ def test_gdn_scan_bitwise(mesh_device, rows, record_property):
 
     if os.environ.get("QWEN38_GDN_SCAN_TIMING") == "1":
         for name, arm in (("core+post_cast", lambda: _core(mesh, x, rows)), ("gdn_scan", lambda: _port(mesh, x, rows, True))):
-            times = []
+            times, host = [], []
             for _ in range(6):
                 ttnn.synchronize_device(mesh)
                 started = time.perf_counter()
                 result = arm()
+                host.append(time.perf_counter() - started)
                 ttnn.synchronize_device(mesh)
                 times.append(time.perf_counter() - started)
                 for tensor in result:
                     if tensor.is_allocated():
                         ttnn.deallocate(tensor)
             per = 1e3 * sum(times[1:]) / 5 / (rows / 2048)
-            logger.info(f"TP{TP_SIZE} gdn_scan rows {rows} {name}: {per:.3f} ms per 2048 rows")
+            logger.info(
+                f"TP{TP_SIZE} gdn_scan rows {rows} {name}: {per:.3f} ms per 2048 rows "
+                f"(host enqueue {1e3 * sum(host[1:]) / 5:.3f} ms per call)"
+            )
             record_property(f"{name}_ms_per_2048", per)

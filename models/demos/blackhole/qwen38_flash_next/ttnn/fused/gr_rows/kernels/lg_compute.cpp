@@ -45,12 +45,13 @@ void kernel_main() {
     constexpr uint32_t branches = get_named_compile_time_arg_val("branches");
     constexpr uint32_t group = get_named_compile_time_arg_val("group");
     constexpr uint32_t mb = get_named_compile_time_arg_val("mb");
+    constexpr uint32_t sub_blocks = get_named_compile_time_arg_val("sub_blocks");
     constexpr uint32_t devices = get_named_compile_time_arg_val("devices");
     constexpr uint32_t inject = get_named_compile_time_arg_val("inject");
     constexpr uint32_t groups = hidden_tiles / group;
     constexpr uint32_t fp32 = static_cast<uint32_t>(DataFormat::Float32);
     constexpr uint32_t bf16 = static_cast<uint32_t>(DataFormat::Float16_b);
-    static_assert(group <= 4 && branches == 4 && k_tiles <= n_tiles && inject < n_tiles, "gr_rows P3 shape");
+    static_assert(group <= 4 && (branches * group) % 4 == 0 && branches == 4 && k_tiles <= n_tiles && inject < n_tiles, "gr_rows P3 shape");
 
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_lr, cb_w, cb_up);
     DataflowBuffer pg(cb_pg);
@@ -66,8 +67,8 @@ void kernel_main() {
     DataflowBuffer out(cb_out);
 
     zero.wait_front(1);
-    for (uint32_t r0 = 0; r0 < rows; r0 += mb) {
-        const uint32_t m = (rows - r0) < mb ? (rows - r0) : mb;
+    for (uint32_t s = 0; s < sub_blocks; ++s) {
+        const uint32_t m = s * mb >= rows ? 0 : (rows - s * mb < mb ? rows - s * mb : mb);
 
         // 1. the low-rank rows
         lr.reserve_back(mb * k_tiles);  // short sub-blocks pad to the full block (ring positions)
@@ -155,66 +156,76 @@ void kernel_main() {
             up.wait_front(mb * branches * group);
             nws.wait_front(mb * branches * group);
             for (uint32_t i = 0; i < m; ++i) {
-                for (uint32_t j = 0; j < group; ++j) {
-                    reconfig_data_format_srca(cb_up);
-                    copy_init(cb_up);
-                    pack_reconfig_data_format(cb_gate);
-                    sigmoid_tile_init<false>();
+                const uint32_t row = i * branches * group;  // the row's up / normalized tiles: b * group + j
+                // sigmoid of the row's up tiles (32-bit dest), packed bf16 in the up order
+                gate.reserve_back(branches * group);
+                reconfig_data_format_srca(cb_up);
+                copy_init(cb_up);
+                pack_reconfig_data_format(cb_gate);
+                sigmoid_tile_init<false>();
+                for (uint32_t q = 0; q < branches * group; q += 4) {
                     tile_regs_acquire();
-                    for (uint32_t b = 0; b < branches; ++b) {
-                        copy_tile(cb_up, (i * branches + b) * group + j, b);
-                        sigmoid_tile<VectorMode::RC, false, false>(b);
+                    for (uint32_t t = 0; t < 4; ++t) {
+                        copy_tile(cb_up, row + q + t, t);
+                        sigmoid_tile<VectorMode::RC, false, false>(t);
                     }
                     tile_regs_commit();
-                    gate.reserve_back(branches);
                     tile_regs_wait();
-                    for (uint32_t b = 0; b < branches; ++b) {
-                        pack_tile(b, cb_gate);
+                    for (uint32_t t = 0; t < 4; ++t) {
+                        pack_tile(t, cb_gate);
                     }
                     tile_regs_release();
-                    gate.push_back(branches);
+                }
+                gate.push_back(branches * group);
 
-                    gate.wait_front(branches);
-                    pack_reconfig_data_format(cb_gated);
-                    mul_binary_tile_init();
+                // the SFPU product with the normalized tiles, packed bf16 as (column, branch)
+                gate.wait_front(branches * group);
+                gated.reserve_back(branches * group);
+                pack_reconfig_data_format(cb_gated);
+                mul_binary_tile_init();
+                for (uint32_t j = 0; j < group; ++j) {
                     for (uint32_t b = 0; b < branches; b += 2) {
-                        gated.reserve_back(2);
                         tile_regs_acquire();
                         reconfig_data_format_srca(cb_nws);
                         copy_init(cb_nws);
-                        copy_tile(cb_nws, (i * branches + b) * group + j, 0);
-                        copy_tile(cb_nws, (i * branches + b + 1) * group + j, 2);
+                        copy_tile(cb_nws, row + b * group + j, 0);
+                        copy_tile(cb_nws, row + (b + 1) * group + j, 2);
                         reconfig_data_format_srca(cb_gate);
                         copy_init(cb_gate);
-                        copy_tile(cb_gate, b, 1);
+                        copy_tile(cb_gate, b * group + j, 1);
                         mul_binary_tile<false>(0, 1, 0);
-                        copy_tile(cb_gate, b + 1, 3);
+                        copy_tile(cb_gate, (b + 1) * group + j, 3);
                         mul_binary_tile<false>(2, 3, 2);
                         tile_regs_commit();
                         tile_regs_wait();
-                        pack_tile(0, cb_gated);
-                        pack_tile(2, cb_gated);
+                        pack_tile<true>(0, cb_gated, j * branches + b);
+                        pack_tile<true>(2, cb_gated, j * branches + b + 1);
                         tile_regs_release();
-                        gated.push_back(2);
                     }
-                    gate.pop_front(branches);
-
-                    gated.wait_front(branches);
-                    add_init(cb_gated, cb_zero, true);
-                    reconfig_data_format(cb_gated, cb_zero);
-                    pack_reconfig_data_format(cb_out);
-                    tile_regs_acquire();
-                    for (uint32_t b = 0; b < branches; ++b) {
-                        add_tiles(cb_gated, cb_zero, b, 0, 0);
-                    }
-                    tile_regs_commit();
-                    out.reserve_back(1);
-                    tile_regs_wait();
-                    pack_tile(0, cb_out);
-                    tile_regs_release();
-                    out.push_back(1);
-                    gated.pop_front(branches);
                 }
+                gated.push_back(branches * group);
+                gate.pop_front(branches * group);
+
+                // the branch sum with the zero tile in branch order (FPU), one dest tile per column
+                gated.wait_front(branches * group);
+                out.reserve_back(group);
+                add_init(cb_gated, cb_zero, true);
+                reconfig_data_format(cb_gated, cb_zero);
+                pack_reconfig_data_format(cb_out);
+                tile_regs_acquire();
+                for (uint32_t j = 0; j < group; ++j) {
+                    for (uint32_t b = 0; b < branches; ++b) {
+                        add_tiles(cb_gated, cb_zero, j * branches + b, 0, j);
+                    }
+                }
+                tile_regs_commit();
+                tile_regs_wait();
+                for (uint32_t j = 0; j < group; ++j) {
+                    pack_tile(j, cb_out);
+                }
+                tile_regs_release();
+                out.push_back(group);
+                gated.pop_front(branches * group);
             }
             up.pop_front(mb * branches * group);
             nws.pop_front(mb * branches * group);

@@ -54,6 +54,7 @@ void kernel_main() {
     constexpr uint32_t n_tiles = get_named_compile_time_arg_val("n_tiles");
     constexpr uint32_t branches = get_named_compile_time_arg_val("branches");
     constexpr uint32_t mb = get_named_compile_time_arg_val("mb");
+    constexpr uint32_t sub_blocks = get_named_compile_time_arg_val("sub_blocks");
     constexpr uint32_t nblock = get_named_compile_time_arg_val("nblock");
     constexpr uint32_t sub_w = get_named_compile_time_arg_val("sub_w");
     constexpr uint32_t blocks_per_branch = hidden_tiles / k_block;
@@ -77,8 +78,8 @@ void kernel_main() {
 
     scaler.wait_front(1);
     eps.wait_front(1);
-    for (uint32_t r0 = 0; r0 < rows; r0 += mb) {
-        const uint32_t m = (rows - r0) < mb ? (rows - r0) : mb;
+    for (uint32_t s = 0; s < sub_blocks; ++s) {
+        const uint32_t m = s * mb >= rows ? 0 : (rows - s * mb < mb ? rows - s * mb : mb);
 
         // 1. reciprocals, (row, branch) order
         for (uint32_t i = 0; i < m * branches; ++i) {
@@ -160,6 +161,8 @@ void kernel_main() {
             }
             in0.push_back(mb * k_block);
             gamma.pop_front(k_block);
+            res.wait_front((mb - m) * k_block);  // the residual push's padding rows
+            res.pop_front((mb - m) * k_block);
 
             // 3. the matmul of the K block
             const bool reload = kb > 0;

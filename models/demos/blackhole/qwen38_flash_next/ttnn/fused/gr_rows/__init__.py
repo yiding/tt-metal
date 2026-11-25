@@ -50,13 +50,43 @@ RANK = 320
 PARTIAL_WIDTH = 384  # down + injection columns: rank, the injection tile, a zero tile
 PARTIAL_TILES = PARTIAL_WIDTH // TILE
 EPS = 1e-6
-ND_MB = 4  # row tiles per norm_down sub-block (the weight block's reuse)
+MB_MAX = 6  # most row tiles per sub-block (the weight block's reuse; L1)
 ND_K_BLOCK = 8  # K tiles per norm_down block (inside one branch)
 ND_NBLOCK = 4  # tiles per normalize block (gr_slab.norm's)
 ND_SUB_W = 4  # matmul N subblock (four fp32 dest tiles)
-LG_MB = 4  # row tiles per lowrank_gate sub-block
 LG_GROUP = 4  # output columns per lowrank_gate column group (the up matmul's N subblock)
 INJECT_TILE = RANK // TILE
+SEM_FREE, SEM_LANDED = 0, 1  # the column's weight-sharing counters (kernels/column.h)
+
+
+def _column_plan(mesh, row_tiles: int):
+    """norm_down / lowrank_gate's split: every core of the grid, the row tiles in contiguous runs (column-major core
+    order, counts differing by at most one), each core in ``sub_blocks`` sub-blocks of at most ``mb`` row tiles (empty
+    ones too: a grid column streams one weight sequence, kernels/column.h). Returns (cores, mb, sub_blocks, column
+    cores, [(core, first row tile, row tiles, column runtime args)])."""
+
+    import math
+
+    grid = mesh.compute_with_storage_grid_size()
+    columns, height = int(grid.x), int(grid.y)
+    cores = columns * height
+    most = math.ceil(row_tiles / cores)
+    sub_blocks = math.ceil(most / MB_MAX)
+    mb = math.ceil(most / sub_blocks)
+    base, extra = divmod(row_tiles, cores)
+    plan, start = [], 0
+    for x in range(columns):
+        coords = [mesh.worker_core_from_logical_core(ttnn.CoreCoord(x, y)) for y in range(height)]
+        ys = [int(c.y) for c in coords]
+        if len({int(c.x) for c in coords}) != 1 or ys != list(range(ys[0], ys[0] + height)):
+            raise ValueError(f"gr_rows: grid column {x} is not one NoC column of consecutive rows: {coords}")
+        for y in range(height):
+            i = x * height + y
+            count = base + (1 if i < extra else 0)
+            plan.append((ttnn.CoreCoord(x, y), start, count, [y, int(coords[0].x), *ys]))
+            start += count
+    rect = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(columns - 1, height - 1))])
+    return rect, mb, sub_blocks, height, plan
 
 
 def _bits(value: float) -> int:
@@ -163,17 +193,16 @@ def norm_down(residual, gathered_stats, gamma_rows, down_weight, *, epsilon: flo
     _expect(gamma_rows, (1, BRANCHES, TILE, LOCAL_HIDDEN), FP32, "norm_scale rows")
     _expect(down_weight, (1, 1, FLAT_WIDTH, PARTIAL_WIDTH), BF16, "down_inject")
     mesh = residual.device()
-    work = fp.split_work(row_tiles, mesh)
-    cores = fp.core_rectangle(work, mesh)
+    cores, mb, sub_blocks, column_cores, plan = _column_plan(mesh, row_tiles)
     normalized = fp.allocate((1, 1, rows, FLAT_WIDTH), BF16, ttnn.TILE_LAYOUT, mesh)
     partial = fp.allocate((1, 1, rows, PARTIAL_WIDTH), FP32, ttnn.TILE_LAYOUT, mesh)
-    mb, kb, nt = ND_MB, ND_K_BLOCK, PARTIAL_TILES
+    kb, nt = ND_K_BLOCK, PARTIAL_TILES
     cb = dict(
         cb_res=0, cb_stats=1, cb_scaler=2, cb_eps=3, cb_gamma=4, cb_var=5, cb_recip=6, cb_unit=7, cb_in0=8, cb_w=9,
         cb_acc=10, cb_nrm=16, cb_out=17,
     )
     cbs = [
-        fp.cb_descriptor(cb["cb_res"], BF16, TILE_BF16, 2 * kb, cores),
+        fp.cb_descriptor(cb["cb_res"], BF16, TILE_BF16, 2 * mb * kb, cores),
         fp.cb_descriptor(cb["cb_stats"], BF16, TILE_BF16, 2 * STATS_TILES, cores),
         fp.cb_descriptor(cb["cb_scaler"], BF16, TILE_BF16, 1, cores),
         fp.cb_descriptor(cb["cb_eps"], BF16, TILE_BF16, 1, cores),
@@ -182,9 +211,9 @@ def norm_down(residual, gathered_stats, gamma_rows, down_weight, *, epsilon: flo
         fp.cb_descriptor(cb["cb_recip"], FP32, TILE_FP32, mb * BRANCHES, cores),
         fp.cb_descriptor(cb["cb_unit"], BF16, TILE_BF16, ND_NBLOCK, cores),
         fp.cb_descriptor(cb["cb_in0"], BF16, TILE_BF16, mb * kb, cores),
-        fp.cb_descriptor(cb["cb_w"], BF16, TILE_BF16, 2 * kb * nt, cores),
+        fp.cb_descriptor(cb["cb_w"], BF16, TILE_BF16, (3 if mb <= 3 else 2) * kb * nt, cores),  # rounds ahead
         fp.cb_descriptor(cb["cb_acc"], FP32, TILE_FP32, mb * nt, cores),
-        fp.cb_descriptor(cb["cb_nrm"], BF16, TILE_BF16, 4, cores),
+        fp.cb_descriptor(cb["cb_nrm"], BF16, TILE_BF16, 2 * kb, cores),
         fp.cb_descriptor(cb["cb_out"], FP32, TILE_FP32, 2 * nt, cores),
     ]
     named = dict(
@@ -198,6 +227,10 @@ def norm_down(residual, gathered_stats, gamma_rows, down_weight, *, epsilon: flo
         mb=mb,
         nblock=ND_NBLOCK,
         sub_w=ND_SUB_W,
+        sub_blocks=sub_blocks,
+        column_cores=column_cores,
+        sem_free=SEM_FREE,
+        sem_landed=SEM_LANDED,
     )
     reader = fp.reader_kernel(
         KERNELS["nd_reader"],
@@ -208,19 +241,20 @@ def norm_down(residual, gathered_stats, gamma_rows, down_weight, *, epsilon: flo
         + fp.accessor_args(down_weight),
         [
             (
-                w.core,
+                core,
                 [
                     gathered_stats.buffer_address(),
                     residual.buffer_address(),
                     gamma_rows.buffer_address(),
                     down_weight.buffer_address(),
-                    w.start,
-                    w.count,
+                    start,
+                    count,
                     AVG_SCALER_BITS,
                     _bits(epsilon),
+                    *column,
                 ],
             )
-            for w in work
+            for core, start, count, column in plan
         ],
         named=named,
     )
@@ -228,7 +262,7 @@ def norm_down(residual, gathered_stats, gamma_rows, down_weight, *, epsilon: flo
         KERNELS["nd_compute"],
         cores,
         [],
-        [(w.core, [w.count]) for w in work],
+        [(core, [count]) for core, _start, count, _column in plan],
         named=named,
         fp32_dest=True,
         unpack_to_dest_fp32=(cb["cb_gamma"], cb["cb_unit"], cb["cb_acc"]),
@@ -237,12 +271,16 @@ def norm_down(residual, gathered_stats, gamma_rows, down_weight, *, epsilon: flo
         KERNELS["nd_writer"],
         cores,
         fp.accessor_args(normalized) + fp.accessor_args(partial),
-        [(w.core, [normalized.buffer_address(), partial.buffer_address(), w.start, w.count]) for w in work],
+        [
+            (core, [normalized.buffer_address(), partial.buffer_address(), start, count])
+            for core, start, count, _column in plan
+        ],
         named=named,
     )
+    sems = [fp.semaphore_descriptor(i, cores, 0) for i in (SEM_FREE, SEM_LANDED)]
     fp.run_program(
         [residual, gathered_stats, gamma_rows, down_weight, normalized, partial],
-        fp.program_descriptor([reader, compute, writer], cbs=cbs),
+        fp.program_descriptor([reader, compute, writer], cbs=cbs, semaphores=sems),
     )
     normalized.update_tensor_topology(residual.tensor_topology())
     partial.update_tensor_topology(residual.tensor_topology())
@@ -277,11 +315,10 @@ def lowrank_gate(gathered_partials, normalized, up_weight):
     _expect(normalized, (1, 1, rows, FLAT_WIDTH), BF16, "normalized rows")
     _expect(up_weight, (1, 1, PARTIAL_WIDTH, FLAT_WIDTH), BF16, "up")
     mesh = normalized.device()
-    work = fp.split_work(row_tiles, mesh)
-    cores = fp.core_rectangle(work, mesh)
+    cores, mb, sub_blocks, column_cores, plan = _column_plan(mesh, row_tiles)
     block = fp.allocate((1, 1, rows, LOCAL_HIDDEN), BF16, ttnn.TILE_LAYOUT, mesh)
     injection = fp.allocate((1, 1, rows, BRANCHES), BF16, ttnn.TILE_LAYOUT, mesh)
-    mb, grp, nt = LG_MB, LG_GROUP, PARTIAL_TILES
+    grp, nt = LG_GROUP, PARTIAL_TILES
     cb = dict(
         cb_pg=0, cb_q=1, cb_lr=2, cb_w=3, cb_nws=4, cb_up=5, cb_zero=6, cb_gate=7, cb_gated=8, cb_inj=16, cb_out=17
     )
@@ -289,12 +326,12 @@ def lowrank_gate(gathered_partials, normalized, up_weight):
         fp.cb_descriptor(cb["cb_pg"], FP32, TILE_FP32, devices * nt, cores),
         fp.cb_descriptor(cb["cb_q"], BF16, TILE_BF16, nt, cores),
         fp.cb_descriptor(cb["cb_lr"], BF16, TILE_BF16, mb * nt, cores),
-        fp.cb_descriptor(cb["cb_w"], BF16, TILE_BF16, 2 * nt * grp, cores),
+        fp.cb_descriptor(cb["cb_w"], BF16, TILE_BF16, (6 if mb <= 3 else 4) * nt * grp, cores),  # a group ahead
         fp.cb_descriptor(cb["cb_nws"], BF16, TILE_BF16, 2 * mb * BRANCHES * grp, cores),
         fp.cb_descriptor(cb["cb_up"], BF16, TILE_BF16, mb * BRANCHES * grp, cores),
         fp.cb_descriptor(cb["cb_zero"], BF16, TILE_BF16, 1, cores),
-        fp.cb_descriptor(cb["cb_gate"], BF16, TILE_BF16, BRANCHES, cores),
-        fp.cb_descriptor(cb["cb_gated"], BF16, TILE_BF16, BRANCHES, cores),
+        fp.cb_descriptor(cb["cb_gate"], BF16, TILE_BF16, BRANCHES * grp, cores),
+        fp.cb_descriptor(cb["cb_gated"], BF16, TILE_BF16, BRANCHES * grp, cores),
         fp.cb_descriptor(cb["cb_inj"], BF16, TILE_BF16, 2, cores),
         fp.cb_descriptor(cb["cb_out"], BF16, TILE_BF16, 2 * grp, cores),
     ]
@@ -309,6 +346,10 @@ def lowrank_gate(gathered_partials, normalized, up_weight):
         mb=mb,
         devices=devices,
         inject=INJECT_TILE,
+        sub_blocks=sub_blocks,
+        column_cores=column_cores,
+        sem_free=SEM_FREE,
+        sem_landed=SEM_LANDED,
     )
     reader = fp.reader_kernel(
         KERNELS["lg_reader"],
@@ -316,16 +357,17 @@ def lowrank_gate(gathered_partials, normalized, up_weight):
         fp.accessor_args(gathered_partials) + fp.accessor_args(up_weight) + fp.accessor_args(normalized),
         [
             (
-                w.core,
+                core,
                 [
                     gathered_partials.buffer_address(),
                     up_weight.buffer_address(),
                     normalized.buffer_address(),
-                    w.start,
-                    w.count,
+                    start,
+                    count,
+                    *column,
                 ],
             )
-            for w in work
+            for core, start, count, column in plan
         ],
         named=named,
     )
@@ -333,7 +375,7 @@ def lowrank_gate(gathered_partials, normalized, up_weight):
         KERNELS["lg_compute"],
         cores,
         [],
-        [(w.core, [w.count]) for w in work],
+        [(core, [count]) for core, _start, count, _column in plan],
         named=named,
         fp32_dest=True,
         unpack_to_dest_fp32=(cb["cb_pg"], cb["cb_nws"], cb["cb_up"], cb["cb_gate"]),
@@ -342,12 +384,13 @@ def lowrank_gate(gathered_partials, normalized, up_weight):
         KERNELS["lg_writer"],
         cores,
         fp.accessor_args(injection) + fp.accessor_args(block),
-        [(w.core, [injection.buffer_address(), block.buffer_address(), w.start, w.count]) for w in work],
+        [(core, [injection.buffer_address(), block.buffer_address(), start, count]) for core, start, count, _c in plan],
         named=named,
     )
+    sems = [fp.semaphore_descriptor(i, cores, 0) for i in (SEM_FREE, SEM_LANDED)]
     fp.run_program(
         [gathered_partials, normalized, up_weight, block, injection],
-        fp.program_descriptor([reader, compute, writer], cbs=cbs),
+        fp.program_descriptor([reader, compute, writer], cbs=cbs, semaphores=sems),
     )
     block.update_tensor_topology(normalized.tensor_topology())
     injection.update_tensor_topology(gathered_partials.tensor_topology())  # replicated, as the gathered partials
@@ -414,12 +457,17 @@ def _take_stats(residual):
     return None
 
 
+# The smallest row group served: at 4096 rows a core has one or two row tiles and the three programs are no faster
+# than the chain on the device (the weight stream and its rounds are per grid column whatever the rows); 4096 keeps it.
+MIN_ROWS = 8192
+
+
 def admits_rows(rows: int) -> bool:
-    """The row groups (``prefill_dense.is_row_group_rows``: T1's schedule) at TP2."""
+    """The row groups (``prefill_dense.is_row_group_rows``: T1's schedule) of at least MIN_ROWS rows at TP2."""
 
     from ...prefill_dense import is_row_group_rows
 
-    return TP_SIZE == 2 and is_row_group_rows(rows)
+    return TP_SIZE == 2 and is_row_group_rows(rows) and rows >= MIN_ROWS
 
 
 def read_rows_fused(module, residual_rows):

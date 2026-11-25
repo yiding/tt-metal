@@ -25,6 +25,7 @@ void kernel_main() {
     constexpr uint32_t hidden_tiles = get_named_compile_time_arg_val("hidden_tiles");
     constexpr uint32_t group = get_named_compile_time_arg_val("group");
     constexpr uint32_t mb = get_named_compile_time_arg_val("mb");
+    constexpr uint32_t sub_blocks = get_named_compile_time_arg_val("sub_blocks");
     constexpr uint32_t groups = hidden_tiles / group;
     constexpr auto inj_args = TensorAccessorArgs<0>();
     constexpr auto out_args = TensorAccessorArgs<inj_args.next_compile_time_args_offset()>();
@@ -34,8 +35,9 @@ void kernel_main() {
     const Noc noc;
     DataflowBuffer inj_cb(cb_inj);
     DataflowBuffer out_cb(cb_out);
-    for (uint32_t r0 = first_row; r0 < first_row + rows; r0 += mb) {
-        const uint32_t m = (first_row + rows - r0) < mb ? (first_row + rows - r0) : mb;
+    for (uint32_t s = 0; s < sub_blocks; ++s) {
+        const uint32_t r0 = first_row + s * mb;
+        const uint32_t m = s * mb >= rows ? 0 : (rows - s * mb < mb ? rows - s * mb : mb);
         for (uint32_t i = 0; i < m; ++i) {
             inj_cb.wait_front(1);
             noc.async_write(inj_cb, inj, tile_bytes, {.offset_bytes = 0}, {.page_id = r0 + i});
@@ -44,13 +46,17 @@ void kernel_main() {
         }
         for (uint32_t g = 0; g < groups; ++g) {
             for (uint32_t i = 0; i < m; ++i) {
+                out_cb.wait_front(group);
                 for (uint32_t j = 0; j < group; ++j) {
-                    out_cb.wait_front(1);
                     noc.async_write(
-                        out_cb, out, tile_bytes, {.offset_bytes = 0}, {.page_id = (r0 + i) * hidden_tiles + g * group + j});
-                    noc.async_writes_flushed();
-                    out_cb.pop_front(1);
+                        out_cb,
+                        out,
+                        tile_bytes,
+                        {.offset_bytes = j * tile_bytes},
+                        {.page_id = (r0 + i) * hidden_tiles + g * group + j});
                 }
+                noc.async_writes_flushed();
+                out_cb.pop_front(group);
             }
         }
     }

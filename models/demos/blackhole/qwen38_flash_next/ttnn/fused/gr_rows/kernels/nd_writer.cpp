@@ -29,6 +29,7 @@ void kernel_main() {
     constexpr uint32_t n_tiles = get_named_compile_time_arg_val("n_tiles");
     constexpr uint32_t branches = get_named_compile_time_arg_val("branches");
     constexpr uint32_t mb = get_named_compile_time_arg_val("mb");
+    constexpr uint32_t sub_blocks = get_named_compile_time_arg_val("sub_blocks");
     constexpr uint32_t blocks_per_branch = hidden_tiles / k_block;
     constexpr uint32_t k_blocks = branches * blocks_per_branch;
     constexpr uint32_t flat_tiles = branches * hidden_tiles;
@@ -41,19 +42,19 @@ void kernel_main() {
     const Noc noc;
     DataflowBuffer nrm_cb(cb_nrm);
     DataflowBuffer out_cb(cb_out);
-    for (uint32_t r0 = first_row; r0 < first_row + rows; r0 += mb) {
-        const uint32_t m = (first_row + rows - r0) < mb ? (first_row + rows - r0) : mb;
+    for (uint32_t s = 0; s < sub_blocks; ++s) {
+        const uint32_t r0 = first_row + s * mb;
+        const uint32_t m = s * mb >= rows ? 0 : (rows - s * mb < mb ? rows - s * mb : mb);
         for (uint32_t kb = 0; kb < k_blocks; ++kb) {
             const uint32_t col0 = (kb / blocks_per_branch) * hidden_tiles + (kb % blocks_per_branch) * k_block;
             for (uint32_t i = 0; i < m; ++i) {
                 const uint32_t first_page = (r0 + i) * flat_tiles + col0;
-                for (uint32_t t = 0; t < k_block; t += 2) {
-                    nrm_cb.wait_front(2);
-                    noc.async_write(nrm_cb, nrm, nrm_bytes, {.offset_bytes = 0}, {.page_id = first_page + t});
-                    noc.async_write(nrm_cb, nrm, nrm_bytes, {.offset_bytes = nrm_bytes}, {.page_id = first_page + t + 1});
-                    noc.async_writes_flushed();
-                    nrm_cb.pop_front(2);
+                nrm_cb.wait_front(k_block);
+                for (uint32_t t = 0; t < k_block; ++t) {
+                    noc.async_write(nrm_cb, nrm, nrm_bytes, {.offset_bytes = t * nrm_bytes}, {.page_id = first_page + t});
                 }
+                noc.async_writes_flushed();
+                nrm_cb.pop_front(k_block);
             }
         }
         for (uint32_t i = 0; i < m; ++i) {

@@ -9,8 +9,10 @@
 // (pages r * flat_tiles + b * hidden_tiles + c0 + j, CB tile (i * branches + b) * group + j, one push). The zero tile
 // is generated once.
 // Named compile-time args: cb_pg, cb_w, cb_nws, cb_zero, hidden_tiles, n_tiles, k_tiles, branches, row_tiles, group,
-// mb, devices. Compile-time args: TensorAccessorArgs of gathered partials, up weight, normalized, chained.
-// Runtime args: 0 partials addr, 1 weight addr, 2 normalized addr, 3 first row tile, 4 row tiles.
+// mb, devices, sub_blocks, column_cores, sem_free, sem_landed. Compile-time args: TensorAccessorArgs of gathered partials, up weight, normalized, chained.
+// Runtime args: 0 partials addr, 1 weight addr, 2 normalized addr, 3 first row tile, 4 row tiles, 5.. the column
+// (column.h). Every core runs sub_blocks sub-blocks (empty ones too): the weight blocks are shared over the grid
+// column, each core reading 1/column_cores of every block.
 
 #include <cstdint>
 
@@ -21,6 +23,7 @@
 #include "api/tensor/noc_traits.h"
 #include "ttnn/cpp/ttnn/kernel_lib/reduce_helpers_dataflow.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/l1_helpers.hpp"
+#include "column.h"
 
 void kernel_main() {
     const uint32_t pg_addr = get_arg_val<uint32_t>(0);
@@ -40,6 +43,9 @@ void kernel_main() {
     constexpr uint32_t group = get_named_compile_time_arg_val("group");
     constexpr uint32_t mb = get_named_compile_time_arg_val("mb");
     constexpr uint32_t devices = get_named_compile_time_arg_val("devices");
+    constexpr uint32_t sub_blocks = get_named_compile_time_arg_val("sub_blocks");
+    constexpr uint32_t column_cores = get_named_compile_time_arg_val("column_cores");
+    constexpr uint32_t w_block = k_tiles * group;
     constexpr uint32_t flat_tiles = branches * hidden_tiles;
     constexpr uint32_t groups = hidden_tiles / group;
     static_assert(hidden_tiles % group == 0, "whole column groups");
@@ -56,12 +62,17 @@ void kernel_main() {
     const uint32_t w_bytes = get_tile_size(cb_w);
     const uint32_t nws_bytes = get_tile_size(cb_nws);
     const Noc noc;
+    GrColumn<column_cores> column;
+    column.load(5, get_named_compile_time_arg_val("sem_free"), get_named_compile_time_arg_val("sem_landed"));
+    const uint32_t piece_first = GrColumn<column_cores>::piece_first(column.self, w_block);
+    const uint32_t piece_end = GrColumn<column_cores>::piece_first(column.self + 1, w_block);
     DataflowBuffer pg_cb(cb_pg);
     DataflowBuffer w_cb(cb_w);
     DataflowBuffer nws_cb(cb_nws);
 
-    for (uint32_t r0 = first_row; r0 < first_row + rows; r0 += mb) {
-        const uint32_t m = (first_row + rows - r0) < mb ? (first_row + rows - r0) : mb;
+    for (uint32_t s = 0; s < sub_blocks; ++s) {
+        const uint32_t r0 = first_row + s * mb;
+        const uint32_t m = s * mb >= rows ? 0 : (rows - s * mb < mb ? rows - s * mb : mb);
         for (uint32_t i = 0; i < m; ++i) {
             pg_cb.reserve_back(devices * n_tiles);
             for (uint32_t d = 0; d < devices; ++d) {
@@ -80,19 +91,20 @@ void kernel_main() {
         for (uint32_t g = 0; g < groups; ++g) {
             const uint32_t c0 = g * group;
             for (uint32_t b = 0; b < branches; ++b) {
-                w_cb.reserve_back(k_tiles * group);
-                for (uint32_t k = 0; k < k_tiles; ++k) {
-                    for (uint32_t j = 0; j < group; ++j) {
-                        noc.async_read(
-                            weight,
-                            w_cb,
-                            w_bytes,
-                            {.page_id = k * flat_tiles + b * hidden_tiles + c0 + j},
-                            {.offset_bytes = (k * group + j) * w_bytes});
-                    }
+                w_cb.reserve_back(w_block);
+                column.slot_reserved();
+                const uint32_t slot_l1 = get_write_ptr(cb_w);
+                for (uint32_t t = piece_first; t < piece_end; ++t) {
+                    noc.async_read(
+                        weight,
+                        w_cb,
+                        w_bytes,
+                        {.page_id = (t / group) * flat_tiles + b * hidden_tiles + c0 + t % group},
+                        {.offset_bytes = t * w_bytes});
                 }
                 noc.async_read_barrier();
-                w_cb.push_back(k_tiles * group);
+                column.share(slot_l1 + piece_first * w_bytes, (piece_end - piece_first) * w_bytes);
+                w_cb.push_back(w_block);
             }
             nws_cb.reserve_back(mb * branches * group);  // padded to the full block
             for (uint32_t i = 0; i < m; ++i) {
@@ -111,4 +123,5 @@ void kernel_main() {
             nws_cb.push_back(mb * branches * group);
         }
     }
+    column.finish();
 }

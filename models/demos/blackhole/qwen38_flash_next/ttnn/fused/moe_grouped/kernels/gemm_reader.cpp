@@ -45,7 +45,10 @@ constexpr uint32_t ablate = get_named_compile_time_arg_val("ablate");
 constexpr uint32_t x_tile_bytes = 2048;
 constexpr uint32_t w_tile_bytes = 576;
 constexpr uint32_t weight_trid = 1;
-constexpr uint32_t x_trid = 2;
+constexpr uint32_t x_trid = 2;  // and 3: the two gather stages
+constexpr uint32_t token_trid = 4;
+constexpr uint32_t token_ring = 64;  // sorted_tokens pages
+constexpr uint32_t token_block = 32;
 static_assert(x_piece * column_cores == hidden_tiles, "the column splits the x row tile evenly");
 
 struct WeightRun {
@@ -193,55 +196,92 @@ void kernel_main() {
         cb_push_back(cb_w2, w2_tiles);
     };
 
+    // cb_xstage: two gather stages (row tile t gathers into stage t % 2 while t - 1 is tilized) and a ring of the
+    // column's sorted_tokens pages, read token_block row tiles at a time
     cb_reserve_back(cb_xstage, 1);
+    const uint32_t stage_bytes = 32 * piece_row_bytes;
     const uint32_t stage_l1 = get_write_ptr(cb_xstage);
-    const uint32_t tokens_l1 = stage_l1 + 32 * piece_row_bytes;
+    const uint32_t tokens_l1 = stage_l1 + 2 * stage_bytes;
     volatile tt_l1_ptr uint32_t* tokens = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(tokens_l1);
+    const uint32_t total = jobs_words[1];
+
+    uint32_t fill_job = 0, fill_i = 0, filled = 0;  // row tiles whose token pages are in the ring
+    auto fill_tokens = [&]() {
+        noc_async_read_set_trid(token_trid);
+        for (uint32_t n = 0; n < token_block && filled < total; ++n, ++filled) {
+            noc_async_read(
+                sorted_tokens.get_noc_addr(jobs_words[2 + 3 * fill_job + 1] + fill_i),
+                tokens_l1 + (filled % token_ring) * 128,
+                128);
+            if (++fill_i == (jobs_words[2 + 3 * fill_job + 2] + 31) / 32) {
+                fill_i = 0;
+                ++fill_job;
+            }
+        }
+        noc_async_read_barrier_with_trid(token_trid);
+    };
+    auto issue_gather = [&](uint32_t step) {
+        if (filled <= step) {
+            fill_tokens();
+        }
+        if (ablate & 1) {
+            return;
+        }
+        noc_async_read_set_trid(x_trid + (step & 1));
+        const uint32_t stage = stage_l1 + (step & 1) * stage_bytes;
+        const uint32_t page = (step % token_ring) * 32;
+        for (uint32_t r = 0; r < 32; ++r) {
+            const uint32_t token = tokens[page + r];
+            if (token != no_token) {
+                noc_async_read(
+                    hidden_rows.get_noc_addr(token, column.self * piece_row_bytes),
+                    stage + r * piece_row_bytes,
+                    piece_row_bytes);
+            }
+        }
+    };
+
     issue_weights(0);
     uint32_t issued = 1;  // jobs whose weight reads are issued
-    uint32_t t = 0;       // row tiles of this column so far
-    for (uint32_t job = 0; job < jobs; ++job) {
-        const uint32_t first_row_tile = jobs_words[2 + 3 * job + 1];
-        const uint32_t rows = jobs_words[2 + 3 * job + 2];
-        const uint32_t row_tiles = (rows + 31) / 32;
-        if (issued == job) {
-            issue_weights(job);
-            ++issued;
-        }
-        complete_weights();
-        for (uint32_t i = 0; i < row_tiles; ++i, ++t) {
-            // the next job's weights as soon as its slots are free (the compute is done with job - 1)
-            if (issued == job + 1 && issued < jobs && cb_pages_reservable_at_back(cb_w01, w01_tiles) &&
-                cb_pages_reservable_at_back(cb_w2, w2_tiles)) {
-                issue_weights(issued);
+    issue_gather(0);
+    uint32_t job = 0, i = 0;  // the job of row tile t, and t's index in it
+    uint32_t job_row_tiles = (jobs_words[2 + 2] + 31) / 32;
+    for (uint32_t t = 0; t < total; ++t) {
+        if (i == 0) {
+            if (issued == job) {
+                issue_weights(job);
                 ++issued;
             }
-            cb_reserve_back(cb_x, hidden_tiles);
-            const uint32_t slot_l1 = get_write_ptr(cb_x);
-            column.raise_all(get_semaphore(sem_x_free_id));
-            const uint32_t piece_l1 = slot_l1 + column.self * x_piece * x_tile_bytes;
-            noc_async_read(sorted_tokens.get_noc_addr(first_row_tile + i), tokens_l1, 128);
-            noc_async_read_barrier_with_trid(x_trid);
-            for (uint32_t r = 0; r < 32 && !(ablate & 1); ++r) {
-                const uint32_t token = tokens[r];
-                if (token != no_token) {
-                    noc_async_read(
-                        hidden_rows.get_noc_addr(token, column.self * piece_row_bytes),
-                        stage_l1 + r * piece_row_bytes,
-                        piece_row_bytes);
-                }
+            complete_weights();
+        }
+        // the next job's weights as soon as its slots are free (the compute is done with job - 1)
+        if (issued == job + 1 && issued < jobs && cb_pages_reservable_at_back(cb_w01, w01_tiles) &&
+            cb_pages_reservable_at_back(cb_w2, w2_tiles)) {
+            issue_weights(issued);
+            ++issued;
+        }
+        cb_reserve_back(cb_x, hidden_tiles);
+        const uint32_t slot_l1 = get_write_ptr(cb_x);
+        column.raise_all(get_semaphore(sem_x_free_id));
+        const uint32_t piece_l1 = slot_l1 + column.self * x_piece * x_tile_bytes;
+        if (t + 1 < total) {
+            issue_gather(t + 1);
+        }
+        noc_async_read_barrier_with_trid(x_trid + (t & 1));
+        if (!(ablate & 1)) {
+            tilize_piece(stage_l1 + (t & 1) * stage_bytes, piece_l1);
+        }
+        noc_semaphore_wait_min(x_free, column_cores * (t + 1));
+        noc_async_write_multicast(piece_l1, column.multicast(piece_l1), x_piece * x_tile_bytes, column_cores - 1);
+        noc_async_write_barrier();
+        column.raise_all(get_semaphore(sem_x_landed_id));
+        noc_semaphore_wait_min(x_landed, column_cores * (t + 1));
+        cb_push_back(cb_x, hidden_tiles);
+        if (++i == job_row_tiles) {
+            i = 0;
+            if (++job < jobs) {
+                job_row_tiles = (jobs_words[2 + 3 * job + 2] + 31) / 32;
             }
-            noc_async_read_barrier_with_trid(x_trid);
-            if (!(ablate & 1)) {
-                tilize_piece(stage_l1, piece_l1);
-            }
-            noc_semaphore_wait_min(x_free, column_cores * (t + 1));
-            noc_async_write_multicast(
-                piece_l1, column.multicast(piece_l1), x_piece * x_tile_bytes, column_cores - 1);
-            noc_async_write_barrier();
-            column.raise_all(get_semaphore(sem_x_landed_id));
-            noc_semaphore_wait_min(x_landed, column_cores * (t + 1));
-            cb_push_back(cb_x, hidden_tiles);
         }
     }
     noc_async_read_barrier();

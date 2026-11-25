@@ -58,7 +58,7 @@ GEMM_CBS = (
     ("cb_ctl", 4, U32, SCHED_PAGE_BYTES, 1),
     ("cb_wctl", 5, U32, SCHED_PAGE_BYTES, 1),
     ("cb_stage", 6, U32, fp.TILE * OUT_TILES * 64, 1),
-    ("cb_xstage", 7, U32, fp.TILE * (HIDDEN_TILES // COLUMN_CORES) * 64 + 128, 1),
+    ("cb_xstage", 7, U32, 2 * fp.TILE * (HIDDEN_TILES // COLUMN_CORES) * 64 + 64 * 128, 1),
     ("cb_act", 16, ttnn.bfloat16, BF16_TILE, 2 * ACT_TILES),
     ("cb_out", 17, ttnn.bfloat16, BF16_TILE, 2 * OUT_TILES),
 )

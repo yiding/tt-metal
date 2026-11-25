@@ -32,6 +32,8 @@ row-group schedule (kept until T8).
 
 from __future__ import annotations
 
+import os
+
 import ttnn
 
 from .. import gdn_post_rows as post
@@ -44,6 +46,23 @@ NAME = "gdn_body"
 TILE = pre.TILE
 HEADS, HEAD_DIM, VALUE_WIDTH = pre.HEADS, pre.HEAD_DIM, pre.VALUE_WIDTH
 BF16, FP32 = ttnn.bfloat16, ttnn.float32
+# T4b (P5 / P6): the per-pass body runs over SPANS of consecutive passes of one form, up to this many rows each: one
+# gdn_pre_rows, one chunk scan, one post_cast and one post_norm per span instead of per pass. 0 = per pass (T4).
+SPAN_ROWS_ENV = "QWEN38_GDN_SPAN_ROWS"
+DEFAULT_SPAN_ROWS = 8192
+
+
+def span_rows(environ=None) -> int:
+    """The configured span size in rows (a multiple of the 2048-row slab, or 0: the T4 per-pass body)."""
+
+    environ = os.environ if environ is None else environ
+    raw = str(environ.get(SPAN_ROWS_ENV, DEFAULT_SPAN_ROWS)).strip().lower()
+    if raw in ("0", "off", "pass", ""):
+        return 0
+    value = int(raw)
+    if value <= 0 or value % 2048:
+        raise ValueError(f"{SPAN_ROWS_ENV} must be 0 or a positive multiple of 2048, got {raw!r}")
+    return value
 
 
 def _release(*tensors) -> None:
@@ -144,6 +163,244 @@ def pass_body(gdn, projected, gated, start: int, rows_state, state, padding=None
         state.validate()
     else:
         gdn.commit_rows_padded(state, rows_state, final_state, padding)
+
+
+def split_spans(passes, limit: int) -> list[tuple]:
+    """The passes in order, cut into spans of consecutive passes of ONE form (one rows state: its history tile is
+    the conv history every pass of the form reads and writes) holding at most ``limit`` rows each; a padded pass
+    closes its span (it is the prompt's last). ``limit`` 0: one pass per span (the T4 body)."""
+
+    spans: list[list] = []
+    rows = 0
+    for item in passes:
+        rows_state, padding, _start = item
+        tile_rows = int(rows_state.constants.tile_rows)
+        if (
+            spans
+            and limit
+            and spans[-1][0][0] is rows_state
+            and spans[-1][-1][1] is None
+            and rows + tile_rows <= limit
+        ):
+            spans[-1].append(item)
+            rows += tile_rows
+        else:
+            spans.append([item])
+            rows = tile_rows
+    return [tuple(span) for span in spans]
+
+
+def span_sizes(group_rows: int, slab_rows: int, limit: int) -> tuple[int, ...]:
+    """The span row counts :func:`split_spans` makes of a row group of ``group_rows`` rows of one ``slab_rows`` form
+    (padded or not: a padded pass is the last one, so the cut is the same)."""
+
+    count = group_rows // slab_rows
+    per = max(1, limit // slab_rows) if limit else 1
+    sizes = [per * slab_rows] * (count // per)
+    if count % per:
+        sizes.append((count % per) * slab_rows)
+    return tuple(sizes)
+
+
+def _span_buffers(mesh, rows: int):
+    """The span's pre outputs: q_c / k_c head-major ``[H, NC, 32, 128]``, v and sig token-major ``[1, 1, S, V]``,
+    beta / g token-major ``[1, S, H]`` (the slab body's layouts at S rows)."""
+
+    dram = ttnn.DRAM_MEMORY_CONFIG
+    chunks = rows // TILE
+    return (
+        fp.allocate((HEADS, chunks, TILE, HEAD_DIM), BF16, ttnn.TILE_LAYOUT, mesh, dram),
+        fp.allocate((HEADS, chunks, TILE, HEAD_DIM), BF16, ttnn.TILE_LAYOUT, mesh, dram),
+        fp.allocate((1, 1, rows, VALUE_WIDTH), BF16, ttnn.TILE_LAYOUT, mesh, dram),
+        fp.allocate((1, rows, HEADS), FP32, ttnn.TILE_LAYOUT, mesh, dram),
+        fp.allocate((1, rows, HEADS), FP32, ttnn.TILE_LAYOUT, mesh, dram),
+        fp.allocate((1, 1, rows, VALUE_WIDTH), BF16, ttnn.TILE_LAYOUT, mesh, dram),
+    )
+
+
+def span_body(gdn, projected, gated, span, state) -> None:
+    """A span of consecutive passes of one form (:func:`split_spans`) from the row group's projection ``projected``,
+    committed: ONE ``gdn_pre_rows`` over the span's rows (the conv history at the span's first row is the form's
+    history tile; at every later pass boundary it is the previous tile row of the projection itself, the rows the
+    per-pass body's history tile holds: the FIR shifts are exact 0/1 selections either way), ONE chunk scan from the
+    committed state through all the span's chunks with the final state written in place (the per-pass scans chain
+    their fp32 states through DRAM bit for bit: the per-chunk prep does not read the state), ONE post_cast and ONE
+    post_norm writing the gated rows (and, when the span ends on a full pass, the next history tile).
+
+    A padded last pass: its rows past ``padding.real`` are zeroed by the pre program (``rows`` = the span's real rows,
+    an identity update in the scan), its q|k|v rows land in ``rows_state.qkv`` and the history is the padded commit's
+    exact 0/1 selection of rows real-3 .. real-1."""
+
+    from models.demos.blackhole.qwen38_flash_next.ttnn.gdn import QKV_WIDTH_PER_DEVICE
+
+    rows_state = span[0][0]
+    buffers = slab.buffers_of(rows_state)
+    tile_rows = int(rows_state.constants.tile_rows)
+    start = int(span[0][2])
+    rows = tile_rows * len(span)
+    padding = span[-1][1]
+    for index, (item_state, item_padding, item_start) in enumerate(span):
+        if item_state is not rows_state or int(item_start) != start + index * tile_rows:
+            raise ValueError("a GDN span is consecutive passes of one form")
+        if item_padding is not None and index != len(span) - 1:
+            raise ValueError("only a span's last pass may be padded")
+    real = rows if padding is None else rows - tile_rows + int(padding.real)
+    if start % TILE:
+        raise ValueError(f"a GDN span starts on a tile row, got row {start}")
+    base = start // TILE
+    mesh = gdn.mesh_device
+    dram = ttnn.DRAM_MEMORY_CONFIG
+    _release(rows_state.qkv_last_tile)
+    rows_state.qkv_last_tile = None
+    if padding is not None:
+        last = start + rows - tile_rows
+        landed = ttnn.slice(
+            projected, (0, 0, last, 0), (1, 1, last + tile_rows, QKV_WIDTH_PER_DEVICE), output_tensor=rows_state.qkv
+        )
+        if landed.buffer_address() != rows_state.qkv.buffer_address():
+            raise RuntimeError("the span's padded pass q|k|v rows did not land in the persistent qkv")
+    q_c = k_c = v = beta = g = sig = recurrent_output = o16 = None
+    try:
+        q_c, k_c, v, beta, g, sig = _span_buffers(mesh, rows)
+        pre.run(
+            projected,
+            rows_state.history,
+            gdn.weights.conv_taps,
+            buffers.pre_constants,
+            buffers.pre_selects,
+            buffers.pre_scalars,
+            q_c,
+            k_c,
+            v,
+            beta,
+            g,
+            sig,
+            rows=real,
+            token_major_gates=True,
+            chain_softplus=True,
+            row_base=base,
+            tile_rows=rows,
+        )
+        fp.stamp_topology(v, rows_state.v, shard_dim=3)
+        constants = rows_state.constants
+        recurrent_output, final_state = slab.chunk(
+            q_c,
+            k_c,
+            v,
+            g,
+            beta,
+            state.recurrent,
+            (constants.eye, constants.tril, constants.ones, constants.masks),
+            rows_total=rows,
+            final_in_place=True,
+        )
+        _release(q_c, k_c, v, beta, g)
+        q_c = k_c = v = beta = g = None
+        if final_state.buffer_address() != state.recurrent.buffer_address():
+            raise RuntimeError("the span's scan did not write its final state in place")
+        recurrent_output, final_state = gdn._validate_chunk_rows(
+            recurrent_output, final_state, rows_state, state.recurrent, rows
+        )
+        o16 = fp.allocate((HEADS, rows, HEAD_DIM), BF16, ttnn.TILE_LAYOUT, mesh, dram)
+        post.post_cast(recurrent_output, o16)
+        _release(recurrent_output)
+        recurrent_output = None
+        full = padding is None
+        post.post_norm(
+            o16,
+            sig,
+            gdn.weights.norm,
+            buffers.post_scalars,
+            projected,
+            gated,
+            rows_state.history if full else None,
+            history=full,
+            projected_row_base=base,
+            gated_row_base=base,
+        )
+    finally:
+        _release(q_c, k_c, v, beta, g, sig, recurrent_output, o16)
+    if padding is None:
+        fp.stamp_topology(rows_state.history, rows_state.v, shard_dim=3)
+    else:
+        gdn.commit_rows_padded_history(rows_state, padding)
+    state.validate()
+
+
+def run_passes(gdn, projected, gated, passes, state, limit: int | None = None) -> None:
+    """Every pass of a row group in order: spans of up to ``limit`` rows (default :func:`span_rows`) through
+    :func:`span_body`, or the T4 per-pass :func:`pass_body` when the span size is 0."""
+
+    limit = span_rows() if limit is None else int(limit)
+    if not limit:
+        for rows_state, padding, start in passes:
+            pass_body(gdn, projected, gated, int(start), rows_state, state, padding)
+        return
+    for span in split_spans(passes, limit):
+        span_body(gdn, projected, gated, span, state)
+
+
+def warm_span_programs(gdn, projected, gated, rows_state, sizes) -> None:
+    """Compile the span programs for every span row count in ``sizes`` on scratch tensors (no GDN state touched):
+    ``gdn_pre_rows`` at S rows, the scan with its final state in place, post_cast, and post_norm with and without its
+    history output (a span ending on a full pass / on the padded last pass)."""
+
+    constants = rows_state.constants
+    buffers = slab.buffers_of(rows_state)
+    mesh = gdn.mesh_device
+    dram = ttnn.DRAM_MEMORY_CONFIG
+    for rows in sorted(set(int(size) for size in sizes)):
+        q_c = k_c = v = beta = g = sig = s0 = history = output = o16 = None
+        try:
+            q_c, k_c, v, beta, g, sig = _span_buffers(mesh, rows)
+            history = fp.allocate(tuple(rows_state.history.shape), BF16, ttnn.TILE_LAYOUT, mesh, dram)
+            ttnn.copy(rows_state.history, history)
+            pre.run(
+                projected,
+                history,
+                gdn.weights.conv_taps,
+                buffers.pre_constants,
+                buffers.pre_selects,
+                buffers.pre_scalars,
+                q_c,
+                k_c,
+                v,
+                beta,
+                g,
+                sig,
+                rows=rows,
+                token_major_gates=True,
+                chain_softplus=True,
+                row_base=0,
+                tile_rows=rows,
+            )
+            s0 = fp.allocate((1, HEADS, HEAD_DIM, HEAD_DIM), FP32, ttnn.TILE_LAYOUT, mesh, dram)
+            output, _final = slab.chunk(
+                q_c,
+                k_c,
+                v,
+                g,
+                beta,
+                s0,
+                (constants.eye, constants.tril, constants.ones, constants.masks),
+                rows_total=rows,
+                final_in_place=True,
+            )
+            o16 = fp.allocate((HEADS, rows, HEAD_DIM), BF16, ttnn.TILE_LAYOUT, mesh, dram)
+            post.post_cast(output, o16)
+            for full in (True, False):
+                post.post_norm(
+                    o16,
+                    sig,
+                    gdn.weights.norm,
+                    buffers.post_scalars,
+                    projected,
+                    gated,
+                    history if full else None,
+                    history=full,
+                )
+        finally:
+            _release(q_c, k_c, v, beta, g, sig, s0, history, output, o16)
 
 
 def warm_pass_programs(gdn, projected, gated, rows_state) -> None:

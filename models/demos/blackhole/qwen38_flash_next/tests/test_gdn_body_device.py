@@ -52,8 +52,22 @@ def _bits_equal(a: torch.Tensor, b: torch.Tensor) -> bool:
 @pytest.mark.timeout(3600)
 @pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
 @pytest.mark.parametrize("device_params", [GDN_DEVICE_PARAMS], indirect=True)
-@pytest.mark.parametrize("rows,real", [(4096, None), (8192, None), (8192, 1344), (16384, None), (16384, 1344)])
-def test_gdn_body_bitwise(gdn_harness, rows, real, record_property):
+@pytest.mark.parametrize(
+    "rows,real,span",
+    [
+        (4096, None, None),
+        (8192, None, None),
+        (8192, 1344, None),
+        (16384, None, None),
+        (16384, 1344, None),
+        (16384, 1344, "4096"),
+        (16384, None, "16384"),
+        (8192, 1344, "0"),
+    ],
+)
+def test_gdn_body_bitwise(gdn_harness, rows, real, span, record_property, monkeypatch):
+    if span is not None:
+        monkeypatch.setenv(fused.gdn_body.SPAN_ROWS_ENV, span)
     if not fused.enabled(fused.gdn_body.NAME):
         pytest.skip(f"gdn_body does not serve at TP{TP_SIZE} (or is switched off)")
     harness = gdn_harness
@@ -122,9 +136,10 @@ def test_gdn_body_bitwise(gdn_harness, rows, real, record_property):
         assert entries_after == entries, f"the row-group body compiled {entries_after - entries} new programs"
 
         if os.environ.get("QWEN38_GDN_BODY_TIMING") == "1":
+            span_label = f"row-group span {fused.gdn_body.span_rows()}"
             for name, body in (
                 ("per-pass", fused.gdn_body.row_group_body_per_pass),
-                ("row-group", fused.gdn_body.row_group_body),
+                (span_label, fused.gdn_body.row_group_body),
             ):
                 times = []
                 for _ in range(4):

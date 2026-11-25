@@ -3353,7 +3353,8 @@ class Qwen38TTNNGDN:
                 self._validate_rows_state(rows_state)
                 if padding is not None:
                     padding.validate(rows_state.constants.tile_rows)
-                fused.gdn_body.pass_body(self, projected, gated, int(start), rows_state, state, padding)
+            # T4b: spans of passes (one pre / scan / cast / norm each, fused.gdn_body.span_body), or per pass (T4)
+            fused.gdn_body.run_passes(self, projected, gated, passes, state)
             _deallocate(projected)
             projected = None
             _retag_head_shard_after_reshape(gated, reference=passes[0][0].v, shard_dim=3)
@@ -3403,6 +3404,11 @@ class Qwen38TTNNGDN:
             # the full pass's post_norm writes the FIR history tile (a variant the slab body never runs): compile it
             # on scratch tensors (no state touched)
             fused.gdn_body.warm_pass_programs(self, projected, gated, reference)
+            limit = fused.gdn_body.span_rows()
+            if limit:
+                # T4b: the span programs at every span size this row group cuts into
+                sizes = fused.gdn_body.span_sizes(rows, tile_rows, limit)
+                fused.gdn_body.warm_span_programs(self, projected, gated, reference, sizes)
             _deallocate(projected)
             projected = None
             _retag_head_shard_after_reshape(gated, reference=reference.v, shard_dim=3)
@@ -3808,6 +3814,20 @@ class Qwen38TTNNGDN:
             output_tensor=rows_state.history,
         )
         state.validate()
+
+    def commit_rows_padded_history(self, rows_state: Qwen38TTNNGDNRowsState, padding: Qwen38TTNNRowsPadding) -> None:
+        """:meth:`commit_rows_padded`'s history half alone (T4b's spans write the state in place): qkv rows
+        ``real - 3 .. real - 1`` of the padded pass (landed in ``rows_state.qkv``) into the persistent history tile."""
+
+        self._validate_rows_state(rows_state)
+        padding.validate(rows_state.constants.tile_rows)
+        self._select_rows(
+            padding.history_select,
+            rows_state.qkv,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            label="GDN padded history select",
+            output_tensor=rows_state.history,
+        )
 
     # ------------------------------------------------------------------ lane rows path (MTP lanes verify)
 

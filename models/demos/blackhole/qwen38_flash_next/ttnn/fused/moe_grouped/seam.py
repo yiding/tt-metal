@@ -7,16 +7,22 @@
 A row group of at least ``MIN_ROWS`` whole row tiles runs the grouped form: the routing and the hidden rows converted
 as the moe_compute form converts them (``routing_rows_rm``; the hidden untilized ROW_MAJOR: moe_compute's sparse-input
 bytes), then ``routed_partial``. The result is the moe_compute form's partial bit for bit (moe_compute's tile products
-in its K order, moe_slab_reduce's MAC chain). Smaller groups (tails) keep the moe_compute form: streaming every
-expert's weights for fewer rows does not pay."""
+in its K order, moe_slab_reduce's MAC chain). Smaller groups keep the moe_compute form: streaming every expert's
+weights for fewer rows does not pay. The threshold is 4096 rows (``QWEN38_MOE_GROUPED_MIN_ROWS`` overrides it). In the
+32k chain bench (TP2, row groups 16384,8192,4096, load < 4) a 31992-token prompt took 8.22-8.37 s with 4096-row groups
+grouped vs 8.41-8.67 s with them on moe_compute (9.77 s all moe_compute); a lone 4096-row group (4088-token prompt) was
+within noise (1.80-2.06 s vs 1.75-1.93 s)."""
 
 from __future__ import annotations
+
+import os
 
 import ttnn
 
 from . import geometry, routed_partial, HIDDEN
 
 MIN_ROWS = 4096
+MIN_ROWS_ENV = "QWEN38_MOE_GROUPED_MIN_ROWS"
 
 
 def _owner(moe):
@@ -49,7 +55,7 @@ def routed_rows(moe, full_hidden, routing, packed_w0_w1, packed_w2, slabs):
     from ... import moe as moe_module
 
     rows = int(routing.rows)
-    if rows < MIN_ROWS or rows % 32:
+    if rows < int(os.environ.get(MIN_ROWS_ENV, MIN_ROWS)) or rows % 32:
         return moe_module.routed_rows_moe_compute(moe, full_hidden, routing, packed_w0_w1, packed_w2, slabs)
     slots = moe._expert_slots(packed_w0_w1, packed_w2)
     w01 = [w for w, _ in slots]

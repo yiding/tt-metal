@@ -28,6 +28,7 @@ constexpr uint32_t hidden = get_named_compile_time_arg_val("hidden");
 constexpr uint32_t sched_page_bytes = get_named_compile_time_arg_val("sched_page_bytes");
 constexpr uint32_t sem_free_id = get_named_compile_time_arg_val("sem_inter_free");
 constexpr uint32_t sem_landed_id = get_named_compile_time_arg_val("sem_inter_landed");
+constexpr uint32_t ablate = get_named_compile_time_arg_val("ablate");
 constexpr uint32_t tile_bytes = 2048;
 constexpr uint32_t row_bytes = hidden * 2;
 constexpr uint32_t stage_row_bytes = out_tiles * 64;  // one row of this core's output tiles
@@ -121,7 +122,7 @@ void kernel_main() {
         const uint32_t real = out_tile_in_job + 1 < row_tiles ? 32 : rows - 32 * out_tile_in_job;
         cb_wait_front(cb_out, out_tiles);
         const uint32_t tiles_l1 = get_read_ptr(cb_out);
-        for (uint32_t r = 0; r < real; ++r) {
+        for (uint32_t r = 0; r < real && !(ablate & 2); ++r) {
             const uint32_t row_l1 = stage_l1 + r * stage_row_bytes;
             untilize_row(tiles_l1, r, row_l1);
             uint32_t offset = 0;
@@ -149,7 +150,7 @@ void kernel_main() {
             cb_wait_front(cb_act, act_tiles);
             const uint32_t act_l1 = get_read_ptr(cb_act);
             noc_semaphore_wait_min(inter_free, column_cores * (t + 1));
-            for (uint32_t i = 0; i < act_tiles; ++i) {
+            for (uint32_t i = 0; i < act_tiles && !(ablate & 32); ++i) {
                 const uint32_t dst = slot_l1 + act_columns[i] * tile_bytes;
                 noc_async_write_multicast_loopback_src(
                     act_l1 + i * tile_bytes, column.multicast(dst), tile_bytes, column_cores);

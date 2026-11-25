@@ -39,6 +39,7 @@ constexpr uint32_t out_tiles = get_named_compile_time_arg_val("out_tiles");
 constexpr uint32_t max_groups = 4;
 constexpr auto activation_function = MoEActivationFunction(get_named_compile_time_arg_val("activation_function"));
 constexpr uint32_t full_width = 4;
+constexpr uint32_t ablate = get_named_compile_time_arg_val("ablate");
 
 struct Groups {
     uint32_t count;
@@ -76,7 +77,7 @@ FORCE_INLINE void gate_up(const Groups& gu) {
         const uint32_t width = gu.width[g];
         matmul_block_init(cb_x, cb_w01, /*transpose=*/false, /*ct_dim=*/width, /*rt_dim=*/1, /*kt_dim=*/1);
         tile_regs_acquire();
-        for (uint32_t k = 0; k < hidden_tiles; ++k) {
+        for (uint32_t k = 0; k < ((ablate & 4) ? 0 : hidden_tiles); ++k) {
             matmul_block(cb_x, cb_w01, k, gu.first_tile[g] + k * width, 0, false, width, 1, 1);
         }
         tile_regs_commit();
@@ -96,7 +97,7 @@ FORCE_INLINE void down(const Groups& dn) {
         const uint32_t width = dn.width[g];
         matmul_block_init(cb_inter, cb_w2, /*transpose=*/false, /*ct_dim=*/width, /*rt_dim=*/1, /*kt_dim=*/1);
         tile_regs_acquire();
-        for (uint32_t i = 0; i < intermediate_tiles; ++i) {
+        for (uint32_t i = 0; i < ((ablate & 8) ? 0 : intermediate_tiles); ++i) {
             matmul_block(cb_inter, cb_w2, dn.korder[g][i], dn.first_tile[g] + i * width, 0, false, width, 1, 1);
         }
         tile_regs_commit();

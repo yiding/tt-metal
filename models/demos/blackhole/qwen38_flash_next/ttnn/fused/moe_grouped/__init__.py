@@ -18,6 +18,7 @@ Kernels: ``kernels/gemm_{reader,compute,writer}.cpp``; the per-core weight slice
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 
 import numpy as np
@@ -185,6 +186,9 @@ def grouped_gemm_program(hidden_rm, sorted_tokens, schedule, out_sorted, w01_slo
         ("hidden", HIDDEN),
         ("activation_function", SILU),
         ("activation_limit_bits", 0),
+        # debug timing ablation bits (0 in use): 1 x gather, 2 row writes, 4 gate/up matmuls, 8 down matmuls,
+        # 16 weight loads, 32 inter exchange
+        ("ablate", int(os.environ.get("MG_ABLATE", "0"))),
     ]
     reader_args, writer_args, compute_args = [], [], []
     for n in range(columns):

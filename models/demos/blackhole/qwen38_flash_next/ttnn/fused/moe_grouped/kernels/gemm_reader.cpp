@@ -39,6 +39,7 @@ constexpr uint32_t cb_xstage = get_named_compile_time_arg_val("cb_xstage");
 constexpr uint32_t hidden = get_named_compile_time_arg_val("hidden");
 constexpr uint32_t piece_row_bytes = x_piece * 64;  // one token's piece: x_piece tiles x 32 bf16
 constexpr uint32_t no_token = 0xFFFFFFFFu;
+constexpr uint32_t ablate = get_named_compile_time_arg_val("ablate");
 constexpr uint32_t x_tile_bytes = 2048;
 constexpr uint32_t w_tile_bytes = 576;
 static_assert(x_piece * column_cores == hidden_tiles, "the column splits the x row tile evenly");
@@ -149,6 +150,12 @@ void kernel_main() {
         const uint32_t w2_base = w2_slot_addr[slot] + local * w2_expert_tiles * w_tile_bytes;
         cb_reserve_back(cb_w01, w01_tiles);
         const uint32_t w01_l1 = get_write_ptr(cb_w01);
+        if (ablate & 16) {
+            cb_reserve_back(cb_w2, w2_tiles);
+            cb_push_back(cb_w01, w01_tiles);
+            cb_push_back(cb_w2, w2_tiles);
+            return;
+        }
         for (uint32_t r = 0; r < w01_runs; ++r) {
             const uint32_t a = w01_runs_arg + 4 * r;
             const uint32_t pos = get_arg_val<uint32_t>(a), start = get_arg_val<uint32_t>(a + 1);
@@ -191,7 +198,7 @@ void kernel_main() {
             const uint32_t piece_l1 = slot_l1 + column.self * x_piece * x_tile_bytes;
             noc_async_read(sorted_tokens.get_noc_addr(first_row_tile + i), tokens_l1, 128);
             noc_async_read_barrier();
-            for (uint32_t r = 0; r < 32; ++r) {
+            for (uint32_t r = 0; r < 32 && !(ablate & 1); ++r) {
                 const uint32_t token = tokens[r];
                 if (token != no_token) {
                     noc_async_read(
@@ -201,8 +208,9 @@ void kernel_main() {
                 }
             }
             noc_async_read_barrier();
-            tilize_piece(stage_l1, piece_l1);
-            noc_async_read_barrier();
+            if (!(ablate & 1)) {
+                tilize_piece(stage_l1, piece_l1);
+            }
             noc_semaphore_wait_min(x_free, column_cores * (t + 1));
             noc_async_write_multicast(
                 piece_l1, column.multicast(piece_l1), x_piece * x_tile_bytes, column_cores - 1);

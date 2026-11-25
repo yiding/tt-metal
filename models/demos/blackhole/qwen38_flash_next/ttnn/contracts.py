@@ -328,6 +328,11 @@ def _shape_tuple(
         items = tuple(value)
     except TypeError as error:
         raise error_type(f"{label} must be an iterable of exact integers") from error
+    for item in items:
+        if type(item) is not int:  # bool, numpy ints, ...: the checked conversion below
+            break
+    else:
+        return items  # all exact ints already (a ttnn Shape's items): what the conversion below returns
     return tuple(
         _exact_integer(item, label=f"{label}[{index}]", error_type=error_type) for index, item in enumerate(items)
     )
@@ -512,11 +517,20 @@ class Qwen38MeshContract:
         """
 
         device = tensor.device()
+        validated = self.__dict__.get("_validated")  # (mesh, distribution shape, mesh coords) the slow path passed
         if require_device:
             if device is None:
                 raise RuntimeError(f"{placement.value} tensor is not device resident")
-            self.validate_mesh(device)
+            if validated is None or device is not validated[0]:
+                self.validate_mesh(device)
         topology = tensor.tensor_topology()
+        if validated is not None and (device is validated[0] or not require_device):
+            # Fast path (W45, the prefill's ~48k checks per 32k prompt): the same checks, on values compared to ones
+            # the full path below already accepted (ttnn's MeshShape / MeshCoordinate compare by value, ~0.04 us,
+            # where the exact-integer tuple conversions cost ~8 us a call).
+            if topology.distribution_shape() == validated[1] and topology.mesh_coords() == validated[2]:
+                self._validate_placements(tensor, topology, placement, shard_dim)
+                return
         distribution_shape = _shape_tuple(
             topology.distribution_shape(),
             label=f"{placement.value} tensor distribution shape",
@@ -531,7 +545,14 @@ class Qwen38MeshContract:
         expected_coords = tuple((0, column) for column in range(TP_SIZE))
         if coords != expected_coords:
             raise RuntimeError(f"{placement.value} tensor mesh-coordinate order {coords} must be {expected_coords}")
+        if require_device:
+            # the mesh passed validate_mesh and the topology the checks above: later tensors on this mesh with an
+            # equal distribution shape and coordinates take the fast path (the contract is frozen: not a field)
+            object.__setattr__(self, "_validated", (device, topology.distribution_shape(), list(raw_coords)))
+        self._validate_placements(tensor, topology, placement, shard_dim)
 
+    @staticmethod
+    def _validate_placements(tensor, topology, placement: TensorPlacement, shard_dim: int | None) -> None:
         placements = tuple(topology.placements())
         names = tuple(_placement_name(item) for item in placements)
         if len(placements) != 2:

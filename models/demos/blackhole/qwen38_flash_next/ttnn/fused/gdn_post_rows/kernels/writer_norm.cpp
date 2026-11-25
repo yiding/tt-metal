@@ -13,7 +13,8 @@
 // CBs: cb_proj (5, the projection tiles), cb_out (16, the gated tiles), cb_hist (17, the history scratch).
 // (TP4 numbers; the named compile-time args value_tiles, history_heads give the device's.)
 // Compile-time args: TensorAccessorArgs of gated, history_next, chained from 0.  Runtime args: 0 gated address,
-// 1 history_next address, 2 chunks (NC), 3 rows, 4 history, 5 units on this core, 6 first unit.
+// 1 history_next address, 2 chunks (NC), 3 rows, 4 history, 5 units on this core, 6 first unit, 7 the pass's first
+// tile row in ``gated`` (a row group's gated rows hold several passes, T4).
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
@@ -67,6 +68,7 @@ void kernel_main() {
     const uint32_t history = get_arg_val<uint32_t>(arg++);
     const uint32_t units = get_arg_val<uint32_t>(arg++);
     const uint32_t first_unit = get_arg_val<uint32_t>(arg++);
+    const uint32_t gated_row_base = get_arg_val<uint32_t>(arg++);
 
     const auto gated = TensorAccessor(gated_args, gated_addr);
     const auto history_next = TensorAccessor(history_next_args, history_next_addr);
@@ -99,7 +101,7 @@ void kernel_main() {
                     gated,
                     gated.get_aligned_page_size(),
                     {.offset_bytes = d * bf16_tile_bytes},
-                    {.page_id = chunk * value_tiles + head * head_tiles + d});
+                    {.page_id = (gated_row_base + chunk) * value_tiles + head * head_tiles + d});
             }
             noc.async_write_barrier();
         }

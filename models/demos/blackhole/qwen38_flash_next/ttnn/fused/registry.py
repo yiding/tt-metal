@@ -32,6 +32,7 @@ DEFAULT_ON: frozenset[str] = frozenset(
         "gdn_rows_wrap",
         "gdn_rows_scan",
         "gdn_slab_rows",
+        "gdn_body",
         "gdn_step",
         "gr_read",
         "gr_recip_last",
@@ -86,6 +87,10 @@ TP_ADMITTED["gdn_rows_scan"] = frozenset({1, 2, 4})
 # slab body at TP2 / TP1 on the p150s (tests/test_gdn_slab_rows_device.py; notes: 2026-11-23 - q38fn fused slab prep).
 # TP4 is not re-validated: its slabs keep the chain.
 TP_ADMITTED["gdn_slab_rows"] = frozenset({1, 2})
+# T4 (fused prefill plan): the row-group GDN body (projections and collectives over the row group, gdn_pre_rows / the
+# chunk prims / gdn_post_rows per pass at row offsets), bitwise against the per-pass schedule at TP2
+# (tests/test_gdn_body_device.py; notes: 2026-11-25 - q38fn gdn fused). Row groups run at TP2 only.
+TP_ADMITTED["gdn_body"] = frozenset({2})
 
 # ---- U3 (QSA): the qsa_block / qsa_rows programs at the TP2 / TP1 geometry (fused/qsa_block: 12 / 24 local heads,
 # 1 / 2 local K/V heads, 2 / 4 index heads). Proof: tests/test_qsa_block_device.py (each program bitwise against its

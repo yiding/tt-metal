@@ -3262,6 +3262,155 @@ class Qwen38TTNNGDN:
         _deallocate(output)
         return rows_state.output
 
+    # ------------------------------------------------------------------ T4: the row-group GDN body (fused.gdn_body)
+
+    def row_group_body(self):
+        """The GDN attention of a row group (``Qwen38TTNNDecoderLayer.forward_row_group``): the projections and
+        collectives over the row group with the recurrence per pass (``fused.gdn_body``, a default at TP2) when every
+        pass admits it, else the per-pass bodies; resolved once (fakes that skip ``__init__`` resolve here)."""
+
+        body = self.__dict__.get("_row_group_call")
+        if body is None:
+            body = self._row_group_call = fused.resolve_admitted("gdn_body")
+        return body
+
+    def _row_group_in_project(self, full_hidden, rows: int):
+        """The in-projection over a row group's rows ``[1, 1, R, P]``: one matmul on an interleaved copy of the
+        resident weight (one copy per row group), the slab column blocks' config over all columns (bitwise the
+        slab's column-block programs and their concat; ``prefill_dense.row_group_blocked_program_config``)."""
+
+        blocks = slab_linear_column_blocks(PROJECTION_WIDTH_PER_DEVICE)
+        block_n = blocks[0][1] - blocks[0][0]
+        config = self.prefill_dense.blocked_program_config(rows, HIDDEN_SIZE, PROJECTION_WIDTH_PER_DEVICE, block_n)
+        projected = prefill_linear(
+            full_hidden, self.weights.qkvzab, config, compute_kernel_config=self.projection_compute_config
+        )
+        _retag_head_shard_after_reshape(projected, reference=self.weights.qkvzab, shard_dim=3)
+        _require_shape(projected, (1, 1, rows, PROJECTION_WIDTH_PER_DEVICE), label="GDN row-group projection")
+        return projected
+
+    def _row_group_out_project(self, gated, full_hidden, rows: int):
+        """The row group's gated rows ``[1, 1, R, V/TP]`` (consumed) through the out-projection over every row and one
+        reduce-scatter: the attention output rows ``[1, 1, R, H/TP]`` (new). The slab's config extended past 2048 rows
+        (``prefill_dense.row_group_program_config``), as ``_slab_out_project`` per pass."""
+
+        partial = prefill_linear(
+            gated,
+            self.weights.out,
+            self.prefill_dense.program_config(rows, VALUE_WIDTH_PER_DEVICE, HIDDEN_SIZE),
+            compute_kernel_config=self.projection_compute_config,
+        )
+        _deallocate(gated)
+        self.mesh_contract.mark_local_partial(
+            partial, replicated_reference=full_hidden, expected_shape=(1, 1, rows, HIDDEN_SIZE)
+        )
+        if TP_SIZE == 1:
+            output = _local_scatter(partial)
+        else:
+            output = ttnn.reduce_scatter(
+                partial,
+                dim=3,
+                cluster_axis=TP_AXIS,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                topology=self.collective_topology,
+                **REDUCE_SCATTER_OPTIONS,
+            )
+        _deallocate(partial)
+        self.mesh_contract.mark_collective_shard(
+            output,
+            replicated_reference=full_hidden,
+            shard_dim=3,
+            expected_local_shape=(1, 1, rows, HIDDEN_SIZE_PER_DEVICE),
+        )
+        return output
+
+    def forward_row_group(self, hidden_rows, state: Qwen38TTNNGDNState, passes):
+        """The attention of a row group of slab passes, committed pass by pass (``fused.gdn_body``): ``hidden_rows``
+        ``[1, 1, R, H/TP]`` hidden-sharded (not consumed), ``passes`` the ``(rows_state, padding, start)`` of each
+        pass in order (``start`` its first row). Returns the ``[1, 1, R, H/TP]`` output rows (new)."""
+
+        self._validate_state(state)
+        rows = int(_shape(hidden_rows)[2])
+        _require_shape(hidden_rows, (1, 1, rows, HIDDEN_SIZE_PER_DEVICE), label="GDN row-group input")
+        self.mesh_contract.validate_tensor(hidden_rows, placement=TensorPlacement.HIDDEN_SHARDED, shard_dim=3)
+        dram = ttnn.DRAM_MEMORY_CONFIG
+        if TP_SIZE == 1:
+            full_hidden = _local_gather(hidden_rows, memory_config=dram)
+        else:
+            full_hidden = ttnn.all_gather(hidden_rows, dim=3, cluster_axis=TP_AXIS, memory_config=dram)
+        self.mesh_contract.validate_tensor(full_hidden, placement=TensorPlacement.REPLICATED)
+        projected = gated = None
+        try:
+            projected = self._row_group_in_project(full_hidden, rows)
+            gated = ttnn.allocate_tensor_on_device(
+                ttnn.Shape([1, 1, rows, VALUE_WIDTH_PER_DEVICE]),
+                ttnn.bfloat16,
+                ttnn.TILE_LAYOUT,
+                self.mesh_device,
+                dram,
+            )
+            for rows_state, padding, start in passes:
+                self._validate_rows_state(rows_state)
+                if padding is not None:
+                    padding.validate(rows_state.constants.tile_rows)
+                fused.gdn_body.pass_body(self, projected, gated, int(start), rows_state, state, padding)
+            _deallocate(projected)
+            projected = None
+            _retag_head_shard_after_reshape(gated, reference=passes[0][0].v, shard_dim=3)
+            output, gated = self._row_group_out_project(gated, full_hidden, rows), None
+        finally:
+            _deallocate(projected, gated, full_hidden)
+        return output
+
+    def warm_row_group(self, hidden_rows, passes):
+        """Compile :meth:`forward_row_group`'s row-group programs without touching any state: the gather, the
+        in-projection, a padded pass's q|k|v landing slice at every pass start (into a scratch tile row block of the
+        persistent qkv's spec), the out-projection on the row group's gated rows and the reduce-scatter, and
+        the full pass's post_norm with its history output (on scratch). The other per-pass programs are the slab
+        body's (the same kernels and compile args; the row bases are runtime args), compiled by the per-pass warm. Returns the ``[1, 1, R, H/TP]`` output-shaped rows (new)."""
+
+        rows = int(_shape(hidden_rows)[2])
+        dram = ttnn.DRAM_MEMORY_CONFIG
+        if TP_SIZE == 1:
+            full_hidden = _local_gather(hidden_rows, memory_config=dram)
+        else:
+            full_hidden = ttnn.all_gather(hidden_rows, dim=3, cluster_axis=TP_AXIS, memory_config=dram)
+        projected = gated = None
+        try:
+            projected = self._row_group_in_project(full_hidden, rows)
+            reference = passes[0][0]
+            tile_rows = reference.constants.tile_rows
+            scratch = ttnn.allocate_tensor_on_device(
+                ttnn.Shape([1, 1, tile_rows, QKV_WIDTH_PER_DEVICE]),
+                ttnn.bfloat16,
+                ttnn.TILE_LAYOUT,
+                self.mesh_device,
+                dram,
+            )
+            try:
+                for _rows_state, _padding, start in passes:
+                    ttnn.slice(
+                        projected,
+                        (0, 0, int(start), 0),
+                        (1, 1, int(start) + tile_rows, QKV_WIDTH_PER_DEVICE),
+                        output_tensor=scratch,
+                    )
+            finally:
+                _deallocate(scratch)
+            gated = ttnn.allocate_tensor_on_device(
+                ttnn.Shape([1, 1, rows, VALUE_WIDTH_PER_DEVICE]), ttnn.bfloat16, ttnn.TILE_LAYOUT, self.mesh_device, dram
+            )
+            # the full pass's post_norm writes the FIR history tile (a variant the slab body never runs): compile it
+            # on scratch tensors (no state touched)
+            fused.gdn_body.warm_pass_programs(self, projected, gated, reference)
+            _deallocate(projected)
+            projected = None
+            _retag_head_shard_after_reshape(gated, reference=reference.v, shard_dim=3)
+            output, gated = self._row_group_out_project(gated, full_hidden, rows), None
+        finally:
+            _deallocate(projected, gated, full_hidden)
+        return output
+
     def _rows_output_tile(self, output, rows_state: Qwen38TTNNGDNRowsState, *, full_tile: bool):
         """The rows body's tail, shared by the chain and the fused wrap: the whole 32-row reduce-scatter tile
         (``full_tile``) or its ``rows``-row slice written into the persistent ``rows_state.output``."""

@@ -11,7 +11,8 @@
 // CBs: cb_x (0), cb_sig (1), cb_scaler (2), cb_eps (3), cb_gamma (4), cb_proj (5); all bf16.
 // (TP4 numbers; the named compile-time args value_tiles, projection_tiles, history_heads give the device's.)
 // Compile-time args: TensorAccessorArgs of o16, sig, norm, scalars, projected, chained from 0.
-// Runtime args: 0-4 those addresses, 5 chunks (NC), 6 history, 7 units on this core, 8 first unit.
+// Runtime args: 0-4 those addresses, 5 chunks (NC), 6 history, 7 units on this core, 8 first unit, 9 the pass's first
+// tile row in ``projected`` (a row group's projection holds several passes, T4).
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
@@ -45,6 +46,7 @@ void kernel_main() {
     const uint32_t history = get_arg_val<uint32_t>(arg++);
     const uint32_t units = get_arg_val<uint32_t>(arg++);
     const uint32_t first_unit = get_arg_val<uint32_t>(arg++);
+    const uint32_t projected_row_base = get_arg_val<uint32_t>(arg++);
 
     const auto o16 = TensorAccessor(o16_args, o16_addr);
     const auto sig = TensorAccessor(sig_args, sig_addr);
@@ -109,7 +111,7 @@ void kernel_main() {
                     projected,
                     CircularBuffer(cb_proj),
                     projected.get_aligned_page_size(),
-                    {.page_id = chunk * projection_tiles + head * history_columns + j},
+                    {.page_id = (projected_row_base + chunk) * projection_tiles + head * history_columns + j},
                     {.offset_bytes = j * bf16_tile_bytes});
             }
             noc.async_read_barrier();

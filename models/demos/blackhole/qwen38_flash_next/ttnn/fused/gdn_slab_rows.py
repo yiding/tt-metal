@@ -118,7 +118,7 @@ def buffers_of(rows_state) -> Buffers | None:
 # ---------------------------------------------------------------------------------------------- the recurrence
 
 
-def chunk(q_c, k_c, v, g, beta, initial_state, chunk_tiles, *, rows_total: int):
+def chunk(q_c, k_c, v, g, beta, initial_state, chunk_tiles, *, rows_total: int, final_in_place: bool = False):
     """``chunk_gated_delta_rule(q, k, v, g, beta, scale=QK_SCALE, initial_state, output_final_state=True,
     chunk_size=32, output_head_major=True, eye/tril/ones/masks)`` for rank-4 token-major q / k (already l2-normalized
     and GQA-expanded), flat v and token-major g / beta, with its head-split already done by the producer.
@@ -129,6 +129,12 @@ def chunk(q_c, k_c, v, g, beta, initial_state, chunk_tiles, *, rows_total: int):
     config, then the fused prim (in waves) when its cost model says it pays or the heads exceed the grid, else the
     phased prep + scan; the head-major output ``[BH, NC, C, V]`` read as ``[BH, T, V]``. This replays that dispatch on
     the same prims with the same arguments. Returns ``(output [H, T, 128] fp32, final_state [1, H, 128, 128] fp32)``.
+
+    ``final_in_place`` (T4's row-group passes): the fused prim writes the final state over ``initial_state`` itself
+    (returned as the final state). Safe because receiver core (h, v) reads only its own V-slice of head h's initial
+    state, once at its start, and writes the same slice of the final state at its end (reader_chunk_gdn_scan.cpp /
+    writer_chunk_gdn_scan.cpp); the arithmetic is the same launch's, so the bits are. Only on the one-wave fused path:
+    elsewhere the result is copied into ``initial_state``.
     """
 
     heads, chunks, chunk_rows, dim = tuple(int(d) for d in q_c.shape)
@@ -154,6 +160,19 @@ def chunk(q_c, k_c, v, g, beta, initial_state, chunk_tiles, *, rows_total: int):
     if waves and (fused_pays or heads > grid.x * grid.y):
         config = ttnn.ChunkGdnFusedProgramConfig()
         tensors = (q_c, k_c, v_flat, g, beta, eye, tril, ones, masks, s0)
+        if len(waves) == 1 and final_in_place:
+            o_c = fp.allocate((heads, chunks, TILE, dim), FP32, ttnn.TILE_LAYOUT, mesh)
+            _TRANSFORMER.chunk_gdn_fused(
+                *tensors,
+                output_final_state=True,
+                program_config=config,
+                num_heads=heads,
+                head_offset=0,
+                o_out=o_c,
+                final_state_out=s0,
+                **common,
+            )
+            return ttnn.reshape(o_c, (heads, rows_total, dim)), initial_state
         if len(waves) == 1:
             o_c, final = _TRANSFORMER.chunk_gdn_fused(*tensors, output_final_state=True, program_config=config, **common)
         else:
@@ -188,6 +207,10 @@ def chunk(q_c, k_c, v, g, beta, initial_state, chunk_tiles, *, rows_total: int):
         _release(*prep)
     output = ttnn.reshape(o_c, (heads, rows_total, dim))
     final_state = ttnn.reshape(final, (1, heads, dim, dim))
+    if final_in_place:
+        ttnn.copy(final_state, initial_state)
+        _release(final_state)
+        return output, initial_state
     return output, final_state
 
 

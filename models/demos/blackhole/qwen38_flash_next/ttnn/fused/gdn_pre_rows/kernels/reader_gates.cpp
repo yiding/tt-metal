@@ -8,8 +8,8 @@
 // c * 130 + 80 + 4 hv + d) into cb_z. (TP4 numbers; the named compile-time args give the device's.)
 //
 // Compile-time args: TensorAccessorArgs of projected, constants (no chunk count); named: projection_tiles, z_tile0,
-// a_tile, b_tile, gate_tiles.  Runtime args: 0 projected, 1 constants addresses, 2 units, then (tile row, kind)
-// pairs.
+// a_tile, b_tile, gate_tiles.  Runtime args: 0 projected, 1 constants addresses, 2 row base (the pass's first tile
+// row in ``projected``, T4), 3 units, then (tile row, kind) pairs; the tile rows are the pass's own.
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
@@ -33,8 +33,9 @@ void kernel_main() {
 
     const uint32_t projected_addr = get_arg_val<uint32_t>(0);
     const uint32_t constants_addr = get_arg_val<uint32_t>(1);
-    const uint32_t units = get_arg_val<uint32_t>(2);
-    uint32_t arg = 3;
+    const uint32_t row_base = get_arg_val<uint32_t>(2);
+    const uint32_t units = get_arg_val<uint32_t>(3);
+    uint32_t arg = 4;
 
     const auto projected = TensorAccessor(projected_args, projected_addr);
     const auto constants = TensorAccessor(constants_args, constants_addr);
@@ -57,7 +58,7 @@ void kernel_main() {
     for (uint32_t unit = 0; unit < units; ++unit) {
         const uint32_t chunk = get_arg_val<uint32_t>(arg++);
         const uint32_t kind = get_arg_val<uint32_t>(arg++);
-        const uint32_t base = chunk * projection_tiles;
+        const uint32_t base = (row_base + chunk) * projection_tiles;
         if (kind < gate_tiles) {
             CircularBuffer(cb_ab).reserve_back(2);
             noc.async_read(

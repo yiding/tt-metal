@@ -221,6 +221,44 @@ def row_group_program_config(base, mesh_device, rows: int, k: int, n: int):
     )
 
 
+def row_group_blocked_program_config(base, mesh_device, rows: int, k: int, n: int, block_n: int):
+    """One 2D-multicast program over a row group's ``rows`` and all ``n`` columns of a linear whose slab form runs as
+    column blocks of ``block_n`` (T4: the GDN in-projection, whose 2048-row slab form is two blocks of 4128 columns
+    because one block's static circular buffers fill L1).
+
+    The slab block config ``base(mesh_device, MAX_SLAB_ROWS, k, block_n)`` gives every K-dependent field
+    (``in0_block_w``), the output subblock, the M block (``out_block_h``) and the N block (``out_block_w`` = its
+    ``per_core_N``): the static CBs are the slab block's. A core loops over whole M and N blocks of its
+    ``per_core_M`` x ``per_core_N`` region (``per_core_N`` a whole number of N blocks over the slab block's grid
+    columns), so each output tile is the same tile products accumulated over the same K blocks in the same order as in
+    the slab's column-block programs: bitwise, with no column blocks to slice from the weight and no concat."""
+
+    if rows <= MAX_SLAB_ROWS or not is_row_group_rows(rows):
+        raise ValueError(f"a blocked row-group linear takes a row group's rows, got {rows}")
+    reference = base(mesh_device, MAX_SLAB_ROWS, k, block_n)
+    if getattr(reference, "per_core_M", None) is None:
+        raise ValueError(f"the slab config of [{MAX_SLAB_ROWS}, {k}] x [{k}, {block_n}] is not a 2D-multicast config")
+    grid = mesh_device.compute_with_storage_grid_size()
+    m_tiles, n_tiles = rows // ttnn.TILE_SIZE, math.ceil(n / ttnn.TILE_SIZE)
+    block_h, block_w = int(reference.per_core_M), int(reference.per_core_N)
+    per_core_m = math.ceil(math.ceil(m_tiles / int(grid.y)) / block_h) * block_h
+    columns = int(reference.compute_with_storage_grid_size.x)
+    per_core_n = math.ceil(math.ceil(n_tiles / columns) / block_w) * block_w
+    return ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
+        compute_with_storage_grid_size=(math.ceil(n_tiles / per_core_n), math.ceil(m_tiles / per_core_m)),
+        in0_block_w=int(reference.in0_block_w),
+        out_subblock_h=int(reference.out_subblock_h),
+        out_subblock_w=int(reference.out_subblock_w),
+        out_block_h=block_h,
+        out_block_w=block_w,
+        per_core_M=per_core_m,
+        per_core_N=per_core_n,
+        transpose_mcast=False,
+        fused_activation=None,
+        fuse_batch=False,
+    )
+
+
 def wide_prefill_matmul_program_config(mesh_device, rows: int, k: int, n: int):
     """The 2D-multicast config that runs the most columns for a ``[rows, k] x [k, n]`` slab linear.
 
@@ -348,6 +386,16 @@ class Qwen38TTNNPrefillDense:
         if key not in self._program_configs:
             self._program_configs[key] = row_group_program_config(
                 wide_prefill_matmul_program_config, self.mesh_device, rows, k, n
+            )
+        return self._program_configs[key]
+
+    def blocked_program_config(self, rows: int, k: int, n: int, block_n: int):
+        """``row_group_blocked_program_config`` on the wide slab rule, built once per shape (T4's in-projection)."""
+
+        key = (rows, k, n, block_n)
+        if key not in self._program_configs:
+            self._program_configs[key] = row_group_blocked_program_config(
+                wide_prefill_matmul_program_config, self.mesh_device, rows, k, n, block_n
             )
         return self._program_configs[key]
 

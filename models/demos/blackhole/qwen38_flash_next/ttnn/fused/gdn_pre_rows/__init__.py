@@ -136,10 +136,22 @@ FP32_COPY_CBS = (CB_INDEX["const"],)
 
 # The fixed leading runtime args of each kernel, in order (the per-unit pairs follow); they must match the kernels'
 # literal ``get_arg_val<uint32_t>(i)`` indices.
-READER_QKV_ARGS = ("projected", "history", "tap0", "tap1", "tap2", "tap3", "selects", "scalars", "rows", "units")
+READER_QKV_ARGS = (
+    "projected",
+    "history",
+    "tap0",
+    "tap1",
+    "tap2",
+    "tap3",
+    "selects",
+    "scalars",
+    "rows",
+    "row_base",
+    "units",
+)
 COMPUTE_QKV_ARGS = ("units",)
 WRITER_QKV_ARGS = ("q_c", "k_c", "v", "rows", "units")
-READER_GATES_ARGS = ("projected", "constants", "units")
+READER_GATES_ARGS = ("projected", "constants", "row_base", "units")
 COMPUTE_GATES_ARGS = ("units",)
 WRITER_GATES_ARGS = ("beta_c", "g_c", "sig", "rows", "units")
 
@@ -569,6 +581,8 @@ def run(
     group_b_cores: int | None = None,
     token_major_gates: bool = False,
     chain_softplus: bool = False,
+    row_base: int = 0,
+    tile_rows: int | None = None,
 ):
     """The program on explicit tensors (per-device local shapes).
 
@@ -583,17 +597,27 @@ def run(
     ``[1, T, 12]`` fp32 tensors ``chunk_gated_delta_rule`` takes as ``beta`` / ``g`` (each gate tile written as it is),
     and ``chain_softplus``: g's softplus is tt-metal's ``softplus_tile`` (``ttnn.softplus``'s LLK) instead of the source
     model's polynomial, so g is the chain's bits. Both default off: the 32-row wrap's program is unchanged.
+
+    T4 (row-group projections): ``projected`` may hold several passes' rows ``[1, 1, R, 4160]``; the pass is its
+    ``tile_rows`` rows from tile row ``row_base`` on (both runtime values: the program is the same for every pass).
+    Default: the whole projection, from row 0.
     """
 
     if len(tuple(projected.shape)) != 4 or tuple(projected.shape)[:2] != (1, 1):
         raise ValueError(f"gdn_pre_rows projection must be [1, 1, T, {PROJECTION_WIDTH}], got {projected.shape}")
-    rows_total = int(projected.shape[-2])
+    projected_rows = int(projected.shape[-2])
+    rows_total = projected_rows if tile_rows is None else int(tile_rows)
     if rows_total % TILE or rows_total < TILE or int(projected.shape[-1]) != PROJECTION_WIDTH:
         raise ValueError(f"gdn_pre_rows projection must be [1, 1, 32k, {PROJECTION_WIDTH}], got {projected.shape}")
+    if row_base < 0 or projected_rows % TILE or (row_base + rows_total // TILE) * TILE > projected_rows:
+        raise ValueError(
+            f"gdn_pre_rows pass of {rows_total} rows from tile row {row_base} is outside the {projected_rows}-row "
+            "projection"
+        )
     chunks = rows_total // TILE
     if not 1 <= int(rows) <= rows_total:
         raise ValueError(f"rows must be in [1, {rows_total}], got {rows}")
-    _check(projected, (1, 1, rows_total, PROJECTION_WIDTH), BF16, "gdn_pre_rows projection")
+    _check(projected, (1, 1, projected_rows, PROJECTION_WIDTH), BF16, "gdn_pre_rows projection")
     _check(history, (1, 1, TILE, QKV_WIDTH), BF16, "gdn_pre_rows history")
     if len(taps) != CONV_KERNEL:
         raise ValueError(f"gdn_pre_rows takes {CONV_KERNEL} conv taps, got {len(taps)}")
@@ -626,11 +650,12 @@ def run(
         selects.buffer_address(),
         scalars.buffer_address(),
         int(rows),
+        int(row_base),
     ]
     writer_a_cta = [chunks, *fp.accessor_args(q_c), *fp.accessor_args(k_c), *fp.accessor_args(v)]
     writer_a_addrs = [q_c.buffer_address(), k_c.buffer_address(), v.buffer_address(), int(rows)]
     reader_b_cta = [*fp.accessor_args(projected), *fp.accessor_args(constants)]
-    reader_b_addrs = [projected.buffer_address(), constants.buffer_address()]
+    reader_b_addrs = [projected.buffer_address(), constants.buffer_address(), int(row_base)]
     writer_b_cta = [chunks, *fp.accessor_args(beta_c), *fp.accessor_args(g_c), *fp.accessor_args(sig)]
     writer_b_addrs = [beta_c.buffer_address(), g_c.buffer_address(), sig.buffer_address(), int(rows)]
 

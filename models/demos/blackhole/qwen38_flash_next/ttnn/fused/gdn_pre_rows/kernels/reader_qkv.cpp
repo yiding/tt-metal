@@ -13,8 +13,9 @@
 // Compile-time args: TensorAccessorArgs of projected, history, tap0..tap3, selects, scalars (no chunk count:
 // a projection page is c * 130 + column tile, whose stride does not depend on NC). Named compile-time args: the head
 // geometry (gdn_pre_rows.NAMED_ARGS: qk_heads, k_tile0, v_tile0, projection_tiles, ...).
-// Runtime args: 0 projected, 1 history, 2-5 tap, 6 selects, 7 scalars addresses, 8 rows, 9 units, then
-// (group, tile row) pairs.
+// Runtime args: 0 projected, 1 history, 2-5 tap, 6 selects, 7 scalars addresses, 8 rows, 9 row base (the pass's
+// first tile row in ``projected``: a row group's projection holds several passes, T4), 10 units, then (group, tile
+// row) pairs; the tile rows are the pass's own.
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
@@ -94,8 +95,9 @@ void kernel_main() {
     const uint32_t selects_addr = get_arg_val<uint32_t>(6);
     const uint32_t scalars_addr = get_arg_val<uint32_t>(7);
     const uint32_t rows = get_arg_val<uint32_t>(8);
-    const uint32_t units = get_arg_val<uint32_t>(9);
-    uint32_t arg = 10;
+    const uint32_t row_base = get_arg_val<uint32_t>(9);
+    const uint32_t units = get_arg_val<uint32_t>(10);
+    uint32_t arg = 11;
     const uint32_t last_chunk = (rows - 1) / tile_rows;
     const uint32_t partial = rows % tile_rows;
 
@@ -185,14 +187,14 @@ void kernel_main() {
                         projected,
                         CircularBuffer(cb_in),
                         projected.get_aligned_page_size(),
-                        {.page_id = (chunk - 1) * projection_tiles + first_tile + d},
+                        {.page_id = (row_base + chunk - 1) * projection_tiles + first_tile + d},
                         {.offset_bytes = d * bf16_tile_bytes});
                 }
                 noc.async_read(
                     projected,
                     CircularBuffer(cb_in),
                     projected.get_aligned_page_size(),
-                    {.page_id = chunk * projection_tiles + first_tile + d},
+                    {.page_id = (row_base + chunk) * projection_tiles + first_tile + d},
                     {.offset_bytes = (head_tiles + d) * bf16_tile_bytes});
             }
             noc.async_read_barrier();

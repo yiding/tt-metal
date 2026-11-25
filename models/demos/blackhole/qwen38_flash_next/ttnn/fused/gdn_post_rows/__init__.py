@@ -260,24 +260,46 @@ def post_cast(o, o16):
     return fp.run_program([o, o16], fp.program_descriptor([reader, writer, compute], cbs))
 
 
-def post_norm(o16, sig, norm, scalars, projected, gated, history_next=None, *, rows=None, history=True):
+def post_norm(
+    o16,
+    sig,
+    norm,
+    scalars,
+    projected,
+    gated,
+    history_next=None,
+    *,
+    rows=None,
+    history=True,
+    projected_row_base: int = 0,
+    gated_row_base: int = 0,
+):
     """The weighted RMSNorm, the head fold and the sigmoid gate, plus the next pass's history tile.
 
     ``sig`` is the pre program's token-major ``bf16(sigmoid(fp32 z))``; ``projected`` is read only for the history
     tile. ``rows`` (default all of T) is the MTP verify form's valid row count: the rest of the partial tile row is
-    written as exact zeros, as the chain's row-mask multiply leaves it."""
+    written as exact zeros, as the chain's row-mask multiply leaves it.
+
+    T4 (row-group projections): ``projected`` and ``gated`` may hold several passes' rows; the pass's tile rows start
+    at ``projected_row_base`` / ``gated_row_base`` there (runtime values: one program for every pass)."""
 
     chunks = _chunks_of(o16, "post_norm o16")
     _require(
         tuple(o16.shape) == (HEADS, chunks * TILE, HEAD_DIM) and o16.dtype == BF16,
         f"post_norm o16 must be [{HEADS}, T, {HEAD_DIM}] bf16, got {tuple(o16.shape)} {o16.dtype}",
     )
-    for label, tensor in (("sig", sig), ("gated", gated)):
-        _require(
-            tuple(tensor.shape) == (1, 1, chunks * TILE, VALUE_WIDTH) and tensor.dtype == BF16,
-            f"post_norm {label} must be [1, 1, {chunks * TILE}, {VALUE_WIDTH}] bf16, got "
-            f"{tuple(tensor.shape)} {tensor.dtype}",
-        )
+    _require(
+        tuple(sig.shape) == (1, 1, chunks * TILE, VALUE_WIDTH) and sig.dtype == BF16,
+        f"post_norm sig must be [1, 1, {chunks * TILE}, {VALUE_WIDTH}] bf16, got {tuple(sig.shape)} {sig.dtype}",
+    )
+    _require(
+        tuple(gated.shape)[:2] == (1, 1)
+        and tuple(gated.shape)[3] == VALUE_WIDTH
+        and (gated_row_base + chunks) * TILE <= int(gated.shape[2])
+        and gated.dtype == BF16,
+        f"post_norm gated must be [1, 1, R, {VALUE_WIDTH}] bf16 holding tile rows {gated_row_base} .. "
+        f"{gated_row_base + chunks - 1}, got {tuple(gated.shape)} {gated.dtype}",
+    )
     _require(
         tuple(norm.shape) == (1, 1, 1, HEAD_DIM) and norm.dtype == BF16,
         f"post_norm weight must be [1, 1, 1, {HEAD_DIM}] bf16, got {tuple(norm.shape)} {norm.dtype}",
@@ -288,9 +310,12 @@ def post_norm(o16, sig, norm, scalars, projected, gated, history_next=None, *, r
         f"{tuple(scalars.shape)} {scalars.dtype}",
     )
     _require(
-        tuple(projected.shape) == (1, 1, chunks * TILE, PROJECTION_WIDTH) and projected.dtype == BF16,
-        f"post_norm projection must be [1, 1, {chunks * TILE}, {PROJECTION_WIDTH}] bf16, got "
-        f"{tuple(projected.shape)} {projected.dtype}",
+        tuple(projected.shape)[:2] == (1, 1)
+        and tuple(projected.shape)[3] == PROJECTION_WIDTH
+        and (projected_row_base + chunks) * TILE <= int(projected.shape[2])
+        and projected.dtype == BF16,
+        f"post_norm projection must be [1, 1, R, {PROJECTION_WIDTH}] bf16 holding tile rows {projected_row_base} .. "
+        f"{projected_row_base + chunks - 1}, got {tuple(projected.shape)} {projected.dtype}",
     )
     if history:
         _require(
@@ -327,14 +352,14 @@ def post_norm(o16, sig, norm, scalars, projected, gated, history_next=None, *, r
         READER_NORM,
         cores,
         reader_cta,
-        [(w.core, [*reader_addrs, chunks, flag, w.count, w.start]) for w in work],
+        [(w.core, [*reader_addrs, chunks, flag, w.count, w.start, int(projected_row_base)]) for w in work],
         named=NORM_NAMED_ARGS,
     )
     writer = fp.writer_kernel(
         WRITER_NORM,
         cores,
         writer_cta,
-        [(w.core, [*writer_addrs, chunks, rows, flag, w.count, w.start]) for w in work],
+        [(w.core, [*writer_addrs, chunks, rows, flag, w.count, w.start, int(gated_row_base)]) for w in work],
         named=NORM_NAMED_ARGS,
     )
     compute = fp.compute_kernel(

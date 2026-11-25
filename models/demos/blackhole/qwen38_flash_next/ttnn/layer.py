@@ -1570,6 +1570,15 @@ class Qwen38TTNNDecoderLayer:
 
         attention_input, attention_gr_state = self.attention_gr.read_rows(residual)
         self._validate_block_rows(attention_input, label="row-group attention GR read", rows=rows)
+        if isinstance(self.attention, Qwen38TTNNGDN):
+            # T4 (fused.gdn_body): the projections and collectives over the row group, the recurrence per pass; the
+            # per-pass bodies when a pass does not admit it (or QWEN38_FUSED_OFF=gdn_body)
+            gdn_passes = tuple((item.chunk_state.attention, item.padding, item.start) for item in passes)
+            attention_hidden = self.attention.row_group_body()(
+                self.attention, attention_input, generic_state.attention, gdn_passes
+            )
+            _deallocate_unique(attention_input)
+            return self._row_group_tail(attention_hidden, attention_gr_state, passes, rows)
         hiddens: list[Any] = []
         try:
             for item in passes:
@@ -1672,6 +1681,22 @@ class Qwen38TTNNDecoderLayer:
             residual = ttnn.concat(pieces, dim=2, memory_config=dram)
             _deallocate_unique(residual_rows, *pieces)
         attention_input, attention_gr_state = self.attention_gr.read_rows(residual)
+        if isinstance(self.attention, Qwen38TTNNGDN):
+            # T4: the row-group GDN body's own row-group programs (gather, projections, reduce-scatter, the padded
+            # pass's q|k|v landing at every pass start); its per-pass programs are the slab body's, warmed per pass
+            gdn_passes = tuple((item.chunk_state.attention, item.padding, item.start) for item in passes)
+            from models.demos.blackhole.qwen38_flash_next.ttnn import fused as fused_kernels
+
+            if fused_kernels.enabled(fused_kernels.gdn_body.NAME) and fused_kernels.gdn_body.passes_admit(
+                attention_input, gdn_passes
+            ):
+                attention_hidden = self.attention.warm_row_group(attention_input, gdn_passes)
+                _deallocate_unique(attention_input)
+                output = self._row_group_tail(attention_hidden, attention_gr_state, passes, rows)
+                for item in passes:
+                    _deallocate_unique(row_group_pass_rows(output, item.start, item.rows))
+                _deallocate_unique(output)
+                return
         hiddens = []
         for item in passes:
             piece = ttnn.slice(

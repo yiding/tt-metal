@@ -1,0 +1,132 @@
+# Two long conversations under vLLM (TP2)
+
+This page covers the M4 configuration: two conversations of up to 262k tokens each on two p150 cards (TP2), served
+by vLLM 0.31 through vllm-tt-plugin. It runs batched decode at B=2, the paged QSA pools, the interleaved prefill and
+the TT host-swap KV connector, with MTP 4 optional. The basic launch and the request rules are in the
+[README](../README.md#vllm-one-or-two-p150-cards).
+
+## Launch
+
+```bash
+MODEL=models/demos/blackhole/qwen38_flash_next
+HOST_SWAP='{"kv_connector": "TTHostSwapConnector", "kv_connector_module_path": "vllm_tt_plugin.kv_swap_connector",
+  "kv_role": "kv_both", "kv_connector_extra_config": {"host_gib": 32}}'
+bash "$MODEL/tools/qwen38_vllm_serve.sh" --tp 2 serve --served-model-name q38fn --port 8241 \
+  --max-num-seqs 2 --max-model-len 262080 --kv-transfer-config "$HOST_SWAP" \
+  --speculative-config '{"method": "mtp", "num_speculative_tokens": 4}'   # optional: MTP 4
+```
+
+- `--max-model-len 262080` selects the 262144 build (the context limit of one conversation).
+- `--max-num-seqs 2` gives two decode lanes and turns the interleaved prefill on.
+- `--kv-transfer-config` turns on the host swap. The serve script grows the pinned host memory limit by `host_gib`.
+- Start-up takes about 80-140 s with a warm JIT cache, plus about 4 s to reserve the host entries. The run prints
+  `"resident_count": 24` in `hybrid_expert_residency`: 24 of the 48 MoE layers keep their experts in DRAM, and the
+  other 24 run them on the CPU.
+
+## What the launch does
+
+- **Batched decode.** Two conversations decode in one step (the plain lanes at MTP off, the batched MTP pass at
+  MTP 4). Each lane's tokens are bitwise those of the same request served alone on the same launch.
+- **Paged QSA pool.** The QSA KV and index of all conversations live in one pool addressed by vLLM's block ids
+  (2048-token blocks). The pool holds `max_model_len x max_num_seqs` tokens, capped at 384,000 at TP2: 190 blocks,
+  one of them the null block.
+- **Interleaved prefill.** While another request runs, a prompt is prefilled in chunks of T tokens, with M decode
+  steps of the running requests after each chunk. A prompt alone is prefilled whole. The tokens are bitwise those of a
+  whole-prompt prefill.
+- **Host swap.** At each prompt end the model saves the conversation's state (the GDN/conv/PLE state and the QSA
+  blocks under it) to host RAM: a *point*. When a request finishes, its blocks are copied to the host a block per
+  step. A later request whose tokens start with a point's tokens (the conversation's next turn) loads the point instead
+  of prefilling again. A request preempted for lack of blocks is saved at its exact position and resumes from there.
+  Host entries are evicted least recently used within `host_gib`.
+
+## Knobs
+
+| knob | default | meaning |
+|---|---|---|
+| `--max-num-seqs` | 1 (2 in this configuration) | conversations decoding at once (2-4). A further request waits in vLLM's queue. |
+| `QWEN38_VLLM_INTERLEAVE` | on at seqs >= 2 | `0` turns the interleaved prefill off: a newcomer's whole prompt then runs before the others' next token. |
+| `QWEN38_VLLM_INTERLEAVE_TOKENS` (T) | 8192 | chunk size: vLLM's `--long-prefill-token-threshold` |
+| `QWEN38_VLLM_INTERLEAVE_DECODE_STEPS` (M) | 1 | decode steps of the running requests after each chunk |
+| live T / M | | with `VLLM_SERVER_DEV_MODE=1`: `curl -X POST :PORT/collective_rpc -d '{"method": "tt_decode_interleave", "kwargs": {"long_prefill_token_threshold": "4096", "decode_steps": "2"}}'` |
+| `host_gib` (in `--kv-transfer-config`) | 32 | host RAM for the swap's entries. It is reserved (allocated and pinned) at start-up. A block takes 53.5 MB of host RAM at TP2 (both cards), and a state 119 MB. |
+| `--speculative-config` MTP 4 | off | MTP drafting, see the README. At seqs 2 the lanes speculate together; logprobs requests speculate too. |
+| `QWEN38_QSA_POOL_TOKENS` | 384000 at TP2 | the pool's size in tokens. 524160 holds two full 262k conversations on the device, but it costs resident expert layers (see below). |
+| `QWEN38_VLLM_PREFIX_CACHING` | 0 | vLLM's prefix caching. Do not combine it with the host swap: the connector refuses a launch that has prefix caching on. |
+
+## Measured (TP2, 2026-11-24, tt-metal 1c0ad821 + plugin 7c5adb24)
+
+Two conversations of five turns each: a 32,000-token first prompt, then +54,000 new tokens per turn (to 249,024),
+256 tokens out per turn, greedy (B sampled in the MTP runs), the second conversation starting while the first decodes.
+"Alone" is the same requests one after another on the same launch. Numbers from `/data/q38fn-ws/validation/e2e`
+(`e2e_client.py`, `analyze.py`); the load average of the 48-thread host was 1-8 unless noted.
+
+| | MTP off | MTP 4 |
+|---|---|---|
+| start-up (warm JIT cache) | 79-106 s | 88-140 s |
+| `resident_count` | 24 | 21 |
+| decode alone, 32k-249k | 38.1-39.0 ms/token | 18.5-29.5 ms/token |
+| decode, both conversations decoding | 38-39.4 ms/token each (~52 tok/s together) | 31-51 ms/token each |
+| a running conversation's longest pause while the other prefills | 3.6-4.4 s | 3.9-4.8 s |
+| TTFT, 32k first turn | 11.9-13.3 s | 12.8-14.3 s |
+| TTFT, a +54k turn at 86k / 141k / 195k / 249k (alone) | 21.6 / 24.3 / 26.2 / 28.9 s | 22.6 / 25.5 / 27.9 / 30.8 s |
+| TTFT, the 86k / 141k turns with the other conversation decoding | 24.1-24.6 / 26.7-27.0 s | 26.1-26.5 / 28.9-29.3 s |
+| a next turn's restore from host RAM (state + blocks) | 0.037 / 0.088 / 0.137 / 0.187 s at 32k / 86k / 141k / 195k | same |
+| tokens vs alone | all 10 turns bitwise equal | all 10 turns bitwise equal (greedy and sampled) |
+
+Past about 190k each the two conversations no longer fit the 384,000-token pool together: the fourth and fifth
+turns run one after another (a turn waits in vLLM's queue until the other conversation's request ends: A4 TTFT 64.3 s
+= about 35 s waiting + 29 s prefill).
+
+**Preemption** (two 190k prompts with 3,000 tokens out each, so the pool runs out while both decode): the running
+request vLLM preempts is saved to host RAM at its exact position (94-95 blocks plus its state) and restored when blocks
+free up, in 0.17-0.22 s (+0.3 s lane admission), against about 80 s to prefill its 192.5k tokens again. Its tokens are
+bitwise those of the request served alone, at MTP off and at MTP 4.
+
+A third conversation arriving while two run waits in vLLM's queue (`--max-num-seqs 2`) until one of them ends; it is
+not a preemption trigger.
+
+**Two full 262k conversations on the device** (`QWEN38_QSA_POOL_TOKENS=524160`, MTP off): `resident_count` 22.
+Both conversations run together to 249k (fifth turns' TTFT 32.5 / 33.8 s, against 64.3 / 67.4 s serialised at the
+default pool); all 10 turns bitwise equal to alone. Decode 39.6-42.8 ms/token alone and 39.9-40.8 each with both
+decoding, a +54k turn's TTFT about 2-4 s longer than at the default pool (part of it host load).
+
+**Soak** (MTP 4, three clients for 35 minutes: conversations growing to 157k, 2k-32k prompts, logprobs, client aborts,
+EOS stops, penalty requests): 356 requests, no failures beyond the expected penalty refusals (an error event in the
+stream), `/health` always 200, longest request 63 s, clean shutdown. DRAM and L1 allocation constant; the engine
+process's RSS rose from 111.8 to 123.1 GB in the first 11 minutes (while the conversations grew) and by 0.9 GB over
+the remaining 25.
+
+**Pinned host memory.** The serve script sets `TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES` to 24 GiB + `host_gib` at
+TP2 (56 GiB for this launch). One LRU covers every pinned host buffer: the swap's entries (32 GiB, pinned at
+start-up) and the streamed expert layers (about 34 GB for 24 offloaded layers). Against 72 GiB, only the first prompt
+after start-up was slower (+1.4 s on a 4k prompt); later 4k and 32k prompts took the same time, so the expert uploads
+did not re-pin on every prompt.
+
+## Known limits
+
+- **Two prompts prefilling at once.** The interleaved prefill keeps one prompt under way at a time. When vLLM
+  schedules chunks of two prompts in the same steps (two conversations' next turns starting while neither has
+  finished prefilling, e.g. a third conversation's turn and a running one's next turn), the prompt whose last chunk
+  comes first takes the chain, and the other starts over: its next step computes everything up to its chunk in one
+  go. Measured: one 72.8 s step (77.5 s at MTP 4) for a 194,768-token turn, a 73 s pause in the other conversation's
+  decode, and that turn's TTFT 151 s instead of 26 s. Its tokens are then not bitwise those of the turn served alone
+  (it is a whole prefill from 0, not the host restore plus the rest). Tokens are still produced and nothing fails.
+- **Pool size.** At the default 384,000-token pool two conversations fit together up to about 190k each. Past that a
+  turn waits for the other conversation's request to end, and a running request can be preempted (saved to host RAM
+  and restored when the other ends, see above). `QWEN38_QSA_POOL_TOKENS=524160` holds both at 262k at the cost of two
+  resident expert layers (22 instead of 24: about 2-3 ms/token and 2 s per 54k of prefill).
+- **MTP takes resident layers.** With MTP 4 `resident_count` is 21 instead of 24.
+- **Pinned host memory.** The swap's entries and the offloaded experts share the pinned-memory LRU, and 56 GiB is
+  less than both together. The first prompt after start-up was 1.4 s slower than at 72 GiB, most likely evicting
+  the oldest pinned buffers (the swap entries pinned at start-up), which re-pin when a save next uses them.
+  A larger `TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES` (72 GiB) avoids it, host RAM permitting.
+- **Shared prefixes are not bitwise.** Prompt-end points are global: a request whose prompt starts with another
+  request's whole prompt loads that point and prefills only the rest. Prefilling from a different split point is
+  not bitwise, so such a request's tokens can differ from the same request on a fresh server (seen at token 54 of a
+  greedy 64-token probe).
+- **A third conversation** waits in vLLM's queue while two run (`--max-num-seqs 2`). Raising `--max-num-seqs` to 3-4
+  shares the same pool.
+- **Images** are served, but a request with an image never loads a host point (it prefills in full).
+- **Start-up** takes 80-140 s with a warm JIT cache (about 5 minutes with a cold one); the host entries
+  (`host_gib`) are reserved and pinned at start-up and stay allocated.
+- **The host swap** refuses vLLM's prefix caching, async scheduling, lane-DP and a second connector at launch.

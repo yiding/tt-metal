@@ -112,6 +112,10 @@ token. `QWEN38_VLLM_INTERLEAVE=0` turns it off, `=1` on whatever the sequence co
 the chunk size and decode steps can be changed while the server runs (`POST /collective_rpc`, method
 `tt_decode_interleave`; the plugin's SCHEDULING.md).
 
+Two conversations of up to 262k each (TP2, `--max-num-seqs 2`, `--max-model-len 262080`, the TT host-swap KV
+connector, optional MTP 4): [docs/VLLM.md](docs/VLLM.md) has the launch, the knobs, the measured numbers and the
+known limits.
+
 MTP stays off unless `--speculative-config` is given; depth 4 is the only one served. On one card (`--tp 1`) it is
 optional. With MTP on:
 

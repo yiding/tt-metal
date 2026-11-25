@@ -5,7 +5,9 @@
 // moe_grouped dispatch, step 1 of 2 (one RISC per core). Core i takes the row group's tokens [i * chunk, +n): their
 // routing rows (uint16 global expert ids, top_k per token row) and the device's expert owner row (uint16 [experts], 1
 // = owned; the owned experts in ascending order are the local experts 0..local_experts-1). It writes
-// - hist page i: uint32 [local_experts], the owned (token, slot) pairs of its tokens per local expert;
+// - hist page i: uint32 [local_experts] the owned (token, slot) pairs of its tokens per local expert, then
+//   [local_experts] each expert's run offset in the list below (the exclusive prefix), then 16 words: [0] = the
+//   chunk's owned pairs;
 // - list page i: its owned pairs counting-sorted by local expert, token order inside an expert (a token routes to an
 //   expert at most once), each as token << 4 | slot.
 // Step 2 (dispatch_map.cpp) turns the histograms into the sorted rows.
@@ -23,7 +25,7 @@ constexpr uint32_t local_experts = get_named_compile_time_arg_val("local_experts
 constexpr uint32_t chunk = get_named_compile_time_arg_val("chunk");
 constexpr uint32_t list_page_bytes = get_named_compile_time_arg_val("list_page_bytes");
 constexpr uint32_t route_pitch = 64;  // one routing row per 64 bytes of L1 (DRAM read alignment)
-constexpr uint32_t hist_page_bytes = local_experts * 4;
+constexpr uint32_t hist_page_bytes = local_experts * 8 + 64;
 constexpr uint32_t not_local = 0xFFFF;
 static_assert(top_k <= 16, "the slot fits the list entry's low 4 bits");
 static_assert(experts % 32 == 0 && hist_page_bytes % 64 == 0, "64-byte aligned pages");
@@ -72,8 +74,8 @@ void kernel_main() {
     const uint32_t owner_l1 = get_write_ptr(cb_scratch);
     const uint32_t local_l1 = owner_l1 + experts * 2;
     const uint32_t hist_l1 = local_l1 + experts * 2;
-    const uint32_t fill_l1 = hist_l1 + hist_page_bytes;
-    const uint32_t list_l1 = fill_l1 + hist_page_bytes;
+    const uint32_t fill_l1 = hist_l1 + hist_page_bytes;  // [local_experts] running fill
+    const uint32_t list_l1 = fill_l1 + local_experts * 4;
     const uint32_t route_l1 = list_l1 + list_page_bytes;
 
     noc_async_read(owner.get_noc_addr(0), owner_l1, experts * 2);
@@ -83,12 +85,13 @@ void kernel_main() {
     noc_async_read_barrier();
     laps.lap(0);
 
-    volatile tt_l1_ptr uint16_t* owned = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(owner_l1);
-    volatile tt_l1_ptr uint16_t* local = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(local_l1);
-    volatile tt_l1_ptr uint32_t* hist = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hist_l1);
-    volatile tt_l1_ptr uint32_t* fill = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(fill_l1);
-    volatile tt_l1_ptr uint32_t* list = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(list_l1);
-    volatile tt_l1_ptr uint16_t* route = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(route_l1);
+    asm volatile("" ::: "memory");  // plain L1 arrays from here (the NOC reads are done)
+    const uint16_t* owned = reinterpret_cast<const uint16_t*>(owner_l1);
+    uint16_t* local = reinterpret_cast<uint16_t*>(local_l1);
+    uint32_t* hist = reinterpret_cast<uint32_t*>(hist_l1);
+    uint32_t* fill = reinterpret_cast<uint32_t*>(fill_l1);
+    uint32_t* list = reinterpret_cast<uint32_t*>(list_l1);
+    const uint16_t* route = reinterpret_cast<const uint16_t*>(route_l1);
 
     uint32_t next_local = 0;
     for (uint32_t e = 0; e < experts; ++e) {
@@ -109,8 +112,13 @@ void kernel_main() {
     uint32_t running = 0;
     for (uint32_t l = 0; l < local_experts; ++l) {
         fill[l] = running;
+        hist[local_experts + l] = running;
         running += hist[l];
     }
+    for (uint32_t w = 0; w < 16; ++w) {
+        hist[2 * local_experts + w] = 0;
+    }
+    hist[2 * local_experts] = running;
     for (uint32_t t = 0; t < tokens; ++t) {
         for (uint32_t k = 0; k < top_k; ++k) {
             const uint32_t e = route[t * (route_pitch / 2) + k];
@@ -124,6 +132,7 @@ void kernel_main() {
     }
 
     laps.lap(1);
+    asm volatile("" ::: "memory");
     noc_async_write(hist_l1, hist_out.get_noc_addr(core), hist_page_bytes);
     noc_async_write(list_l1, list_out.get_noc_addr(core), list_page_bytes);
     noc_async_write_barrier();

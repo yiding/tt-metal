@@ -153,8 +153,9 @@ class Geometry:
 
 
 def geometry(rows: int, *, local_experts: int, columns: int, cap_rows: int | None = None, cores: int = DISPATCH_CORES):
-    """The dispatch geometry of a row group. ``max_passes`` bounds the greedy pass plan for any routing: ``n`` tokens
-    need at most ``10 n / 32 + local_experts`` row tiles, so a closed pass holds at least ``m`` chunks."""
+    """The dispatch geometry of a row group. A pass is planned on the bound ``ceil(owned / 32) + local_experts`` of its
+    row tiles; ``n`` tokens own at most ``10 n`` pairs, so a closed pass holds at least ``m`` chunks and
+    ``max_passes`` passes cover any routing."""
 
     if rows % 32:
         raise ValueError(f"moe_grouped row groups are whole row tiles, got {rows} rows")
@@ -192,17 +193,15 @@ def host_dispatch_passes(indices, owner, geo: Geometry) -> HostPasses:
     for j in range(geo.cores):
         part = loc[j * geo.chunk : (j + 1) * geo.chunk]
         hist[j] = np.bincount(part[part >= 0], minlength=geo.local_experts)
-    tiles_of = lambda c: (c + 31) // 32  # noqa: E731
-    starts, count, tiles = [0], np.zeros(geo.local_experts, dtype=np.int64), 0
+    totals = hist.sum(1)
+    starts, owned = [0], 0
     for j in range(geo.cores):
-        grow = int((tiles_of(count + hist[j]) - tiles_of(count)).sum())
-        if tiles + grow > geo.cap_tiles and j > starts[-1] and len(starts) < geo.max_passes:
+        t = int(totals[j])
+        if j > starts[-1] and -(-(owned + t) // 32) + geo.local_experts > geo.cap_tiles and len(starts) < geo.max_passes:
             starts.append(j)
-            count = hist[j].copy()
-            tiles = int(tiles_of(count).sum())
+            owned = t
         else:
-            count += hist[j]
-            tiles += grow
+            owned += t
     starts.append(geo.cores)
     row_map = np.full((geo.rows, MAP_WORDS), UNOWNED, dtype=np.uint32)
     sorted_tokens = np.full((geo.max_passes * geo.cap_tiles, 32), UNOWNED, dtype=np.uint32)
@@ -454,7 +453,7 @@ def combine(sorted_rows, scores, row_map, passes, out, *, pass_index: int = 0):
 
 # ---------------------------------------------------------------- device dispatch
 
-DISPATCH_KERNELS = {name: fp.kernel_source(NAME, f"dispatch_{name}.cpp") for name in ("count", "map")}
+DISPATCH_KERNELS = {name: fp.kernel_source(NAME, f"dispatch_{name}.cpp") for name in ("count", "expert", "map")}
 EXPERTS = 512
 
 
@@ -469,11 +468,22 @@ def _scratch_cb(bytes_: int, cores):
     return fp.cb_descriptor(0, U32, bytes_, 1, cores)
 
 
+def _hist_page_bytes(geo: Geometry) -> int:
+    return geo.local_experts * 8 + 64
+
+
+def _expert_page_bytes(geo: Geometry) -> int:
+    return -(-(2 * geo.cores + 1) * 4 // 64) * 64
+
+
+def _timing():
+    return ("timing", int(os.environ.get("MG_TIMING", "0")))
+
+
 def dispatch_count_program(routing_rm, owner, hist, lists, geo: Geometry):
     mesh = routing_rm.device()
     work, cores = _dispatch_cores(geo, mesh)
-    hist_bytes = geo.local_experts * 4
-    scratch = EXPERTS * 4 + 2 * hist_bytes + geo.list_page_bytes + geo.chunk * 64
+    scratch = EXPERTS * 4 + _hist_page_bytes(geo) + geo.local_experts * 4 + geo.list_page_bytes + geo.chunk * 64
     named = [
         ("cb_scratch", 0),
         ("top_k", TOP_K),
@@ -481,7 +491,7 @@ def dispatch_count_program(routing_rm, owner, hist, lists, geo: Geometry):
         ("local_experts", geo.local_experts),
         ("chunk", geo.chunk),
         ("list_page_bytes", geo.list_page_bytes),
-        ("timing", int(os.environ.get("MG_TIMING", "0"))),
+        _timing(),
     ]
     args = []
     for w in work:
@@ -504,35 +514,54 @@ def dispatch_count_program(routing_rm, owner, hist, lists, geo: Geometry):
     return fp.program_descriptor([reader], cbs=[_scratch_cb(scratch, cores)])
 
 
-def dispatch_map_program(hist, lists, row_map, sorted_tokens, schedule, passes, geo: Geometry):
+def dispatch_expert_program(hist, expert_pages, geo: Geometry):
     mesh = hist.device()
     work, cores = _dispatch_cores(geo, mesh)
-    hist_bytes = geo.local_experts * 4
+    named = [("cb_scratch", 0), ("local_experts", geo.local_experts), ("cores", geo.cores)]
+    reader = fp.reader_kernel(
+        DISPATCH_KERNELS["expert"],
+        cores,
+        [*fp.accessor_args(hist), *fp.accessor_args(expert_pages)],
+        [(w.core, [hist.buffer_address(), expert_pages.buffer_address(), w.start]) for w in work],
+        named=named,
+    )
+    return fp.program_descriptor([reader], cbs=[_scratch_cb(2 * geo.cores * 64 + _expert_page_bytes(geo), cores)])
+
+
+def dispatch_map_program(hist, expert_pages, lists, row_map, sorted_tokens, schedule, passes, geo: Geometry):
+    mesh = hist.device()
+    work, cores = _dispatch_cores(geo, mesh)
     pad = lambda b: -(-b // 64) * 64  # noqa: E731
-    scratch = (
-        pad(geo.cores * hist_bytes) + 5 * pad(hist_bytes) + pad(geo.list_page_bytes) + pad(geo.chunk * MAP_WORDS * 4)
-        + 320 + pad(SCHED_PAGE_BYTES)
+    le = geo.local_experts
+    max_expert_tiles = -(-geo.rows // 32)
+    scratch = sum(
+        pad(b)
+        for b in (
+            3 * le * 64, geo.cores * 64, _hist_page_bytes(geo), geo.list_page_bytes, *(le * 4,) * 5,
+            (max_expert_tiles + 2) * 4, _expert_page_bytes(geo), geo.chunk * MAP_WORDS * 4, SCHED_PAGE_BYTES, 64,
+            max_expert_tiles * 128, geo.rows * 4 + geo.cores * 128 + 64,
+        )
     )
     named = [
         ("cb_scratch", 0),
-        ("top_k", TOP_K),
-        ("local_experts", geo.local_experts),
+        ("local_experts", le),
         ("chunk", geo.chunk),
         ("cores", geo.cores),
+        ("rows", geo.rows),
         ("list_page_bytes", geo.list_page_bytes),
         ("cap_tiles", geo.cap_tiles),
         ("max_passes", geo.max_passes),
         ("columns", geo.columns),
         ("sched_words", SCHED_WORDS),
         ("map_words", MAP_WORDS),
-        ("timing", int(os.environ.get("MG_TIMING", "0"))),
+        _timing(),
     ]
-    tensors = (hist, lists, row_map, sorted_tokens, schedule, passes)
+    tensors = (hist, expert_pages, lists, row_map, sorted_tokens, schedule, passes)
     reader = fp.reader_kernel(
         DISPATCH_KERNELS["map"],
         cores,
         [v for t in tensors for v in fp.accessor_args(t)],
-        [(w.core, [t.buffer_address() for t in tensors] + [w.start, geo.rows]) for w in work],
+        [(w.core, [t.buffer_address() for t in tensors] + [w.start]) for w in work],
         named=named,
     )
     return fp.program_descriptor([reader], cbs=[_scratch_cb(scratch, cores)])
@@ -556,7 +585,7 @@ def dispatch(routing_rm, owner, geo: Geometry) -> Dispatch:
     (nonzero: this device's experts)."""
 
     mesh = routing_rm.device()
-    hist = _u32((1, 1, geo.cores, geo.local_experts), mesh)
+    hist = _u32((1, 1, geo.cores, _hist_page_bytes(geo) // 4), mesh)
     lists = _u32((1, 1, geo.cores, geo.list_page_bytes // 4), mesh)
     fp.run_program([routing_rm, owner, hist, lists], dispatch_count_program(routing_rm, owner, hist, lists, geo))
     out = Dispatch(
@@ -566,10 +595,12 @@ def dispatch(routing_rm, owner, geo: Geometry) -> Dispatch:
         _u32((1, 1, geo.max_passes * geo.columns, SCHED_WORDS), mesh),
         _u32((1, 1, geo.max_passes, 16), mesh),
     )
-    io = [hist, lists, out.row_map, out.sorted_tokens, out.schedule, out.passes]
+    expert_pages = _u32((1, 1, geo.local_experts, _expert_page_bytes(geo) // 4), mesh)
+    fp.run_program([hist, expert_pages], dispatch_expert_program(hist, expert_pages, geo))
+    io = [hist, expert_pages, lists, out.row_map, out.sorted_tokens, out.schedule, out.passes]
     fp.run_program(io, dispatch_map_program(*io, geo))
-    ttnn.deallocate(hist)
-    ttnn.deallocate(lists)
+    for t in (hist, expert_pages, lists):
+        ttnn.deallocate(t)
     return out
 
 

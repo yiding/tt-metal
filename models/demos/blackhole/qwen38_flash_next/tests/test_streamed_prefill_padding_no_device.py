@@ -14,6 +14,8 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -345,3 +347,122 @@ def test_ple_padded_commit_is_the_history_at_the_last_real_row(rows_fake, real: 
     assert prepared.contexts[real] == chunks_state.token_context
     with pytest.raises(ValueError, match="full"):
         module.commit_rows_padded(long_state, fake_padding(128, 2048))
+
+
+# --------------------------------------------------------------------------- the row-group planner (W44)
+
+
+RG_SIZES = streamed_module.ROW_GROUP_SIZES_DEFAULT[2]
+RG_PRICES = streamed_module.planner_row_groups(RG_SIZES, True, tp=2)
+
+
+def rg_plan_cost(passes, costs=COSTS, prices=RG_PRICES) -> float:
+    """A plan's cost under the row-group schedule: its slab runs by their row groups, every other pass alone."""
+
+    units = streamed_module.row_group_units(passes, tuple(prices))
+    total = 0.0
+    for unit in units:
+        if len(unit) == 1:
+            total += streamed_module.pass_cost(costs, passes[unit[0]].rows)
+        else:
+            total += len(unit) * streamed_module.row_group_slab_cost(prices, len(unit) * 2048)
+    return total
+
+
+def test_planner_row_groups_only_when_the_row_groups_run() -> None:
+    assert RG_PRICES == {size: streamed_module.ROW_GROUP_SLAB_COSTS[2][size] for size in RG_SIZES}
+    assert streamed_module.planner_row_groups(RG_SIZES, False, tp=2) is None  # not warmed: the per-pass schedule
+    assert streamed_module.planner_row_groups((), True, tp=2) is None  # QWEN38_ROW_GROUPS=0
+    assert streamed_module.planner_row_groups((8192,), True, tp=1) is None  # no TP1 table: TP1 plans as before
+    traced = SimpleNamespace(bodies={"slab": object()})
+    assert streamed_module.planner_row_groups(RG_SIZES, True, traced, tp=2) is None  # captured slab bodies run per pass
+    assert streamed_module.planner_row_groups(RG_SIZES, True, SimpleNamespace(bodies={}), tp=2) == RG_PRICES
+    # a configured size without its own entry takes the nearest entries' cost
+    prices = streamed_module.planner_row_groups((16384, 6144), True, tp=2)
+    table = streamed_module.ROW_GROUP_SLAB_COSTS[2]
+    assert prices[6144] == pytest.approx((table[4096] + table[8192]) / 2)
+    assert streamed_module.row_group_slab_cost(table, 2 * 16384) == table[16384]
+
+
+@pytest.mark.parametrize("slabs", range(0, 40))
+def test_row_group_split_is_the_units_split(slabs: int) -> None:
+    passes = [SimpleNamespace(kind="slab", rows=2048) for _ in range(slabs)]
+    units = streamed_module.row_group_units(passes, RG_SIZES)
+    assert [len(unit) for unit in units] == streamed_module.row_group_split(slabs, RG_SIZES)
+    # a run's cost: its groups, the remainder slab alone
+    split = streamed_module.row_group_split(slabs, RG_SIZES)
+    expected = sum(
+        COSTS[2048] if count == 1 else count * RG_PRICES[count * 2048] for count in split
+    )
+    assert streamed_module.slab_run_cost(slabs, COSTS, RG_PRICES) == pytest.approx(expected)
+
+
+def test_row_group_layout_rule() -> None:
+    long_rows = (2048, 512, 128)
+    costs = {32: 0.1, 128: 0.3, 512: 0.45, 2048: 0.6}  # synthetic: the rule, not the measured costs
+    prices = {4096: 0.5, 8192: 0.4, 16384: 0.4}
+    # 15 full slabs leave a slab alone (8 + 4 + 2 + 1): a padded 16th completes a second 16384 group
+    layout = streamed_module.cheapest_layout(15 * 2048 + 1248 + 31, long_rows, costs, row_groups=prices)
+    assert (layout.longs, layout.padded, layout.shorts, layout.tail) == ((2048,) * 15, (2048, 1248), 0, 31)
+    # without the row-group prices the same table prices the 16th slab alone (0.6) vs 2 x 512 + 128 + 3 x 32 (1.62):
+    # still the slab, but the 15th full slab is priced alone too
+    assert streamed_module.cheapest_layout(15 * 2048 + 1248 + 31, long_rows, costs).padded == (2048, 1248)
+    # one 32-row chunk past 14 slabs: never a padded slab
+    layout = streamed_module.cheapest_layout(14 * 2048 + 32, long_rows, costs, row_groups=prices)
+    assert (layout.longs, layout.padded, layout.shorts) == ((2048,) * 14, None, 1)
+    # 1536 rows past 2 slabs: a padded slab right after them extends the run (2 + 1: priced 0.5 x 2 + 0.6), where
+    # 512 + a padded slab would price it alone after the 512-row pass (0.5 x 2 + 0.45 + 0.6)
+    table = {32: 1.0, 512: 0.45, 2048: 0.6}
+    layout = streamed_module.cheapest_layout(2 * 2048 + 1536, (2048, 512), table, row_groups=prices)
+    assert (layout.longs, layout.padded) == ((2048, 2048), (2048, 1536))
+    assert layout.cost == pytest.approx(streamed_module.slab_run_cost(3, table, prices)) == pytest.approx(1.6)
+    # a 4096 group priced above the alternatives: no two full slabs in a run
+    layout = streamed_module.cheapest_layout(2 * 2048, (2048, 512), table, row_groups={4096: 2.0})
+    assert layout.longs[:2] != (2048, 2048)
+    assert layout.cost < 4.0
+    # no room for the padded slab: the cascade
+    layout = streamed_module.cheapest_layout(15 * 2048 + 1248 + 31, long_rows, costs, row_groups=prices,
+                                             room=15 * 2048 + 1280)
+    assert layout.padded is None or layout.padded[0] < 2048
+
+
+@pytest.mark.parametrize("count", (31999, 31991, 32759))
+def test_serving_32k_prompts_are_two_16384_groups(count: int) -> None:
+    """W43 / W44: the 32k prompts (32,000 / 31,992 / 32,760 tokens: count = tokens - 1) run as 16 slabs, the last
+    padded, in two 16384-row groups, then the 32-row tail; no 512-row pass and no slab alone."""
+
+    short, long, slabs = forms(2048, 512)
+    passes = streamed_module.plan_passes(
+        list(range(count)), 0, chunk_state=short, long_chunk_state=long, slab_state=slabs, pass_costs=COSTS,
+        row_groups=RG_PRICES,
+    )
+    check_plan(passes, range(count), 0)
+    assert [p.rows for p in passes] == [2048] * 16 + [32]
+    assert [len(u) for u in streamed_module.row_group_units(passes, RG_SIZES)] == [8, 8, 1]
+
+
+RG_COUNTS = COUNTS + (12000, 14999, 16383, 16415, 20000, 29999, 30751, 30783, 31999, 65535, 131062, 249990)
+
+
+@pytest.mark.parametrize("start", STARTS)
+@pytest.mark.parametrize("count", RG_COUNTS)
+def test_row_group_plans_tile_the_prompt_and_never_cost_more(start: int, count: int) -> None:
+    """Under the row-group prices the plan keeps every invariant, and it is never costlier (by the row-group cost of
+    the plan as it runs) than the row-group-blind plan of the same table or the chunked driver's plan."""
+
+    short, long, slabs = forms(2048, 512)
+    tokens = list(range(10, 10 + count))
+    kw = dict(chunk_state=short, long_chunk_state=long, slab_state=slabs)
+    passes = streamed_module.plan_passes(tokens, start, pass_costs=COSTS, row_groups=RG_PRICES, **kw)
+    check_plan(passes, tokens, start)
+    blind = streamed_module.plan_passes(tokens, start, pass_costs=COSTS, **kw)
+    old = streamed_module.plan_passes(tokens, start, **kw)
+    tie = streamed_module.PASS_COST_TIE_SECONDS
+    assert rg_plan_cost(passes) <= rg_plan_cost(blind) + tie
+    assert rg_plan_cost(passes) <= rg_plan_cost(old) + tie
+    lead = driver_module.lead_in_rows(start, count) if count else 0
+    assert shape(passes[: lead // CHUNK_ROWS]) == [("short", 32, 32)] * (lead // CHUNK_ROWS)
+    # with room for only the prompt rounded up to 32, no pass overhangs it
+    end = start + -(-count // CHUNK_ROWS) * CHUNK_ROWS
+    tight = streamed_module.plan_passes(tokens, start, pass_costs=COSTS, row_groups=RG_PRICES, context_end=end, **kw)
+    check_plan(tight, tokens, start, end)

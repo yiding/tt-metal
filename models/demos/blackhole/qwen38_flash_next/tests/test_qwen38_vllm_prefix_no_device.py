@@ -173,26 +173,43 @@ class _Form:
         self.rows = rows
 
 
-@pytest.mark.parametrize("tp", [1, 2])
-def test_plan_window_pieces_are_the_plan_no_device(tp: int) -> None:
-    """Every split of a cold prompt at its block-aligned pass boundaries runs, piece by piece, exactly the prompt's
-    passes (form, rows, real rows, accept count, position, tokens); a split inside a pass is refused."""
+@pytest.mark.parametrize("tp, row_groups", [(1, False), (2, False), (2, True)])
+def test_plan_window_pieces_are_the_plan_no_device(tp: int, row_groups: bool) -> None:
+    """Every split of a cold prompt (from 0, and a continuation from 128) at its block-aligned pass boundaries runs,
+    piece by piece, exactly the prompt's passes (form, rows, real rows, accept count, position, tokens); a split inside
+    a pass is refused.  ``row_groups``: the TP2 serving plan, slabs priced by the row-group schedule (W44)."""
 
     costs = streamed_module.PASS_COSTS[tp]
-    forms = dict(chunk_state=_Form(32), long_chunk_state=_Form(128), slab_state=(_Form(2048), _Form(512)))
+    prices = (
+        streamed_module.planner_row_groups(streamed_module.ROW_GROUP_SIZES_DEFAULT[tp], True, tp=tp)
+        if row_groups
+        else None
+    )
+    assert (prices is not None) == row_groups
+    forms = dict(
+        chunk_state=_Form(32), long_chunk_state=_Form(128), slab_state=(_Form(2048), _Form(512)), row_groups=prices
+    )
     checked = refused = 0
-    for count in [2048, 2049, 4095, 4096, 4289, 6000, 8192 + 7, 17474, 32000, 65536 + 1234]:
+    for origin, count in [(0, n) for n in [2048, 2049, 4095, 4096, 4289, 6000, 8192 + 7, 17474, 32000, 65536 + 1234]] + [
+        (128, n) for n in [4095, 17474, 30000]
+    ]:
         tokens = [1000 + (i * 7919) % 50000 for i in range(count)]
-        whole = streamed_module.plan_passes(tokens, 0, pass_costs=costs, **forms)
-        starts = {item.position for item in whole} | {count}
-        for cut in range(BS, count, BS):
+        whole = streamed_module.plan_passes(tokens, origin, pass_costs=costs, **forms)
+        starts = {item.position for item in whole} | {origin + count}
+        for cut in range(BS, origin + count, BS):
             if cut not in starts:
                 with pytest.raises(ValueError, match="pass boundaries"):
-                    streamed_module.plan_passes(tokens[:cut], 0, pass_costs=costs, window=(0, count), **forms)
+                    streamed_module.plan_passes(
+                        tokens[: cut - origin], origin, pass_costs=costs, window=(origin, count), **forms
+                    )
                 refused += 1
                 continue
-            first = streamed_module.plan_passes(tokens[:cut], 0, pass_costs=costs, window=(0, count), **forms)
-            second = streamed_module.plan_passes(tokens[cut:], cut, pass_costs=costs, window=(0, count), **forms)
+            first = streamed_module.plan_passes(
+                tokens[: cut - origin], origin, pass_costs=costs, window=(origin, count), **forms
+            )
+            second = streamed_module.plan_passes(
+                tokens[cut - origin :], cut, pass_costs=costs, window=(origin, count), **forms
+            )
             pieces = [(p.kind, p.rows, p.real_rows, p.accepted, p.position, p.tokens) for p in first + second]
             assert pieces == [(p.kind, p.rows, p.real_rows, p.accepted, p.position, p.tokens) for p in whole]
             assert [p.start for p in second] == [p.position - cut for p in second]

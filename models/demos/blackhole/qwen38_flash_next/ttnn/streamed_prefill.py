@@ -203,14 +203,32 @@ def _slab_forms(slab_state) -> tuple[Any, ...]:
 
 
 # Seconds per (eager, layer-major) streamed pass of each form, the whole 48 layers, at TP2 / TP1: the planner's cost
-# table (``plan_passes(pass_costs=)``).  The marginal layer-loop time of one more pass of the form after a 2048-row
-# slab (forced plans [2048] + N x form, N = 1 vs 4, min of 2-3 runs; the 2048 entry at contexts 4k-10k), measured on
-# hardware 2026-11-19 at load 1.5-2.4 (U8, the lab note "2026-11-19 - q38fn prefill pad").  Small passes are host
-# enqueue bound, so a pass of a few rows costs a large fraction of a 512-row slab; a form missing from the table takes
-# the cost interpolated by rows.
+# table (``plan_passes(pass_costs=)``); a form missing from the table takes the cost interpolated by rows.
+# TP2 (W44, lab note "2026-11-25 - q38fn pass plan"): re-measured under the row-group schedule (q38fn/main 8772abdb:
+# row groups, grouped MoE, fused GR / GDN) as the layer-loop time one more pass of the form adds after N full slabs
+# (forced layouts, min of 2-3 runs, load 1.3-2.9).  The small passes cost what the host takes to enqueue them on short
+# prompts and what the device takes on long ones (the row groups' device time hides their host time):
+#   after N slabs:     1 (2k)  2 (4k)  4 (8k)  8 (16k)  14 (29k)
+#   32-row chunk       0.32    0.36    0.35    0.21     0.12      (per chunk, 4 chunks)
+#   128-row chunk              0.73    0.72    0.37     0.30
+#   512-row slab       0.48    0.53    0.38    0.29     0.27-0.33 (padded 512: the same)
+#   2048-row slab alone 0.61-0.64 at every length (12 -> 13, 14 -> 15, 8 -> 9, 4 -> 5, 2 -> 3 slabs)
+# One table serves both regimes: its choices are the measured best (or within 0.03 s of it) on both ends -- one 32-row
+# chunk, else a padded 512-row slab up to 512 rows, else a padded 2048-row slab; the 128-row chunk is never cheaper
+# than a padded 512.  The 2048 entry is a slab that runs **alone** (the per-pass body: moe_compute, the GR chain): a
+# slab inside a row group costs ``ROW_GROUP_SLAB_COSTS``.  TP1 (no row groups): measured 2026-11-19 at load 1.5-2.4
+# (U8, the lab note "2026-11-19 - q38fn prefill pad"; forced plans [2048] + N x form, N = 1 vs 4, min of 2-3 runs).
 PASS_COSTS: dict[int, dict[int, float]] = {
-    2: {CHUNK_ROWS: 0.23, LONG_CHUNK_ROWS: 0.35, 512: 0.51, 2048: 1.91},
+    2: {CHUNK_ROWS: 0.25, LONG_CHUNK_ROWS: 0.50, 512: 0.40, 2048: 0.61},
     1: {CHUNK_ROWS: 0.19, LONG_CHUNK_ROWS: 0.36, 512: 0.91, 2048: 3.43},
+}
+# Seconds per full-size slab inside a row group of each size (``row_group_split``), the whole 48 layers, at TP2: the
+# planner prices a run of consecutive full-size slabs by its row groups, so a remainder runs as one padded slab
+# that joins the run when that is cheaper (W44).  Measured as above (layer loop): 8 slabs (one 16384 group) 3.24-3.36 s,
+# 10 (8 + 2) 4.30, 12 (8 + 4) 4.91, 14 (8 + 4 + 2) 5.91, 15 (8 + 4 + 2 + 1) 6.55, 16 (8 + 8) 6.37 s; 4 (8192) 2.04,
+# 6 (4 + 2) 2.98 s.  A size missing from the table takes the nearest entries' cost.
+ROW_GROUP_SLAB_COSTS: dict[int, dict[int, float]] = {
+    2: {4096: 0.50, 8192: 0.39, 16384: 0.40},
 }
 # Costs closer than this are a tie: the plan without a padded pass (then the one with fewer pad rows) wins.
 PASS_COST_TIE_SECONDS = 0.02
@@ -247,8 +265,45 @@ class Qwen38PassLayout:
     cost: float
 
 
+def row_group_slab_cost(costs: dict[int, float], rows: int) -> float:
+    """The cost per slab of a ``rows``-row row group from :data:`ROW_GROUP_SLAB_COSTS`: the entry, else linear between
+    the nearest entries (outside them: the nearest entry)."""
+
+    if rows in costs:
+        return float(costs[rows])
+    known = sorted(costs)
+    if not known:
+        raise ValueError("an empty row-group cost table")
+    below = [size for size in known if size < rows]
+    above = [size for size in known if size > rows]
+    if not below:
+        return float(costs[known[0]])
+    if not above:
+        return float(costs[known[-1]])
+    low, high = below[-1], above[0]
+    return float(costs[low]) + (float(costs[high]) - float(costs[low])) * (rows - low) / (high - low)
+
+
+def slab_run_cost(slabs: int, costs: dict[int, float], row_groups: dict[int, float]) -> float:
+    """The cost of a run of ``slabs`` consecutive full-size slab passes under the row-group schedule: each row group of
+    :func:`row_group_split` at its size's cost per slab, a remainder slab alone at ``costs[MAX_SLAB_ROWS]``."""
+
+    total = 0.0
+    for count in row_group_split(slabs, tuple(row_groups)):
+        if count == 1:
+            total += pass_cost(costs, MAX_SLAB_ROWS)
+        else:
+            total += count * row_group_slab_cost(row_groups, count * MAX_SLAB_ROWS)
+    return total
+
+
 def cheapest_layout(
-    count: int, long_rows: Sequence[int], costs: dict[int, float], *, room: int | None = None
+    count: int,
+    long_rows: Sequence[int],
+    costs: dict[int, float],
+    *,
+    room: int | None = None,
+    row_groups: dict[int, float] | None = None,
 ) -> Qwen38PassLayout:
     """The cheapest layout of ``count`` rows from ``P % 128 == 0`` under ``costs`` (seconds per pass of each form).
 
@@ -257,11 +312,17 @@ def cheapest_layout(
     multiple of 32, so the tail and the hand-off stay the 32-row form's).  The full long passes are the cheapest cover
     of their rows (a knapsack over the long forms in 128-row units); among equal costs (within
     :data:`PASS_COST_TIE_SECONDS`) the unpadded layout, then fewer pad rows, wins.  ``room`` bounds the rows a padded
-    pass may reach past the plan's start (the cache capacity)."""
+    pass may reach past the plan's start (the cache capacity).
+
+    ``row_groups`` (``{row-group rows: seconds per slab}``, :data:`ROW_GROUP_SLAB_COSTS`; the runner passes it when the
+    row-group schedule runs) prices the full-size slabs as a run (:func:`slab_run_cost`) instead of per pass: see
+    :func:`_row_group_layout`."""
 
     long_rows = sorted({int(rows) for rows in long_rows}, reverse=True)
     if any(rows % LONG_CHUNK_ROWS for rows in long_rows):
         raise ValueError(f"long forms are multiples of {LONG_CHUNK_ROWS} rows, got {long_rows}")
+    if row_groups and MAX_SLAB_ROWS in long_rows:
+        return _row_group_layout(count, long_rows, costs, room, row_groups)
     tail = count % CHUNK_ROWS
     body = count - tail
     tail_cost = pass_cost(costs, CHUNK_ROWS) if tail else 0.0
@@ -297,9 +358,88 @@ def cheapest_layout(
                 continue
             cost = best[unit] + pass_cost(costs, rows) + tail_cost
             candidates.append((cost, rows - rest, Qwen38PassLayout(cover(unit), 0, (rows, rest), tail, cost)))
+    return _pick_layout(candidates)
+
+
+def _pick_layout(candidates) -> Qwen38PassLayout:
+    """The cheapest of ``(cost, pad rows, layout)`` candidates; within :data:`PASS_COST_TIE_SECONDS` of it the unpadded
+    layout, then the one with fewer pad rows, then the cheaper one wins."""
+
     lowest = min(cost for cost, _, _ in candidates)
     near = [item for item in candidates if item[0] <= lowest + PASS_COST_TIE_SECONDS]
     return min(near, key=lambda item: (item[1], item[0]))[2]
+
+
+# The row-group planner tries at most this many fewer full-size slabs than fit (their rows then run as smaller
+# passes): covering two whole slabs of rows by smaller passes never pays under a measured table.
+ROW_GROUP_PLAN_SLAB_SLACK = 2
+
+
+def _row_group_layout(
+    count: int, long_rows: Sequence[int], costs: dict[int, float], room: int | None, row_groups: dict[int, float]
+) -> Qwen38PassLayout:
+    """:func:`cheapest_layout` under the row-group schedule (W44).  The layout is the same shape -- ``n`` full-size
+    slabs, then full smaller long passes, then full 32-row chunks or one padded long pass, then the tail -- but the
+    slabs are priced as one run (:func:`slab_run_cost`: its row groups, a remainder slab alone).  A padded full-size
+    slab right after the full slabs (no smaller long pass between) extends the run (``n + 1`` slabs: it may complete
+    a row group); after a smaller long pass it runs alone.  ``n`` takes the largest counts that fit (down to
+    :data:`ROW_GROUP_PLAN_SLAB_SLACK` fewer); the smaller long passes are the cheapest cover of their rows."""
+
+    slab = MAX_SLAB_ROWS
+    tail = count % CHUNK_ROWS
+    body = count - tail
+    tail_cost = pass_cost(costs, CHUNK_ROWS) if tail else 0.0
+    short_cost = pass_cost(costs, CHUNK_ROWS)
+    smaller = [rows for rows in long_rows if rows < slab]
+    most = body // slab
+    span = (min(most, ROW_GROUP_PLAN_SLAB_SLACK) + 1) * slab  # the rows the smaller forms may cover
+    units = span // LONG_CHUNK_ROWS
+    best = [0.0] + [float("inf")] * units  # the cheapest full smaller long passes of ``unit`` x 128 rows
+    pick: list[int | None] = [None] * (units + 1)
+    for unit in range(1, units + 1):
+        for rows in smaller:  # largest first: a tie keeps the larger form
+            size = rows // LONG_CHUNK_ROWS
+            if size <= unit and best[unit - size] + pass_cost(costs, rows) < best[unit] - 1e-12:
+                best[unit] = best[unit - size] + pass_cost(costs, rows)
+                pick[unit] = rows
+
+    def cover(unit: int) -> tuple[int, ...]:
+        forms = []
+        while unit:
+            forms.append(pick[unit])
+            unit -= pick[unit] // LONG_CHUNK_ROWS
+        return tuple(sorted(forms, reverse=True))
+
+    run_costs = {}
+
+    def run(slabs: int) -> float:
+        if slabs not in run_costs:
+            run_costs[slabs] = slab_run_cost(slabs, costs, row_groups)
+        return run_costs[slabs]
+
+    candidates = []  # (cost, pad rows, layout)
+    for slabs in range(most, max(most - ROW_GROUP_PLAN_SLAB_SLACK, 0) - 1, -1):
+        rest = body - slabs * slab
+        for unit in range(min(rest // LONG_CHUNK_ROWS, units), -1, -1):
+            if best[unit] == float("inf"):
+                continue
+            left = rest - unit * LONG_CHUNK_ROWS
+            longs = (slab,) * slabs + cover(unit)
+            cost = run(slabs) + best[unit] + short_cost * (left // CHUNK_ROWS) + tail_cost
+            candidates.append((cost, 0, Qwen38PassLayout(longs, left // CHUNK_ROWS, None, tail, cost)))
+            if not left:
+                continue
+            for rows in long_rows:
+                if rows <= left or (room is not None and slabs * slab + unit * LONG_CHUNK_ROWS + rows > room):
+                    continue
+                if rows == slab:
+                    # right after the full slabs it extends their run, after a smaller long pass it runs alone
+                    padded = run(slabs + 1) - run(slabs) if not unit else pass_cost(costs, slab)
+                else:
+                    padded = pass_cost(costs, rows)
+                cost = run(slabs) + best[unit] + padded + tail_cost
+                candidates.append((cost, rows - left, Qwen38PassLayout(longs, 0, (rows, left), tail, cost)))
+    return _pick_layout(candidates)
 
 
 def _greedy_layout(count: int, long_rows: Sequence[int]) -> Qwen38PassLayout:
@@ -325,6 +465,7 @@ def plan_passes(
     pass_costs: dict[int, float] | None = None,
     context_end: int | None = None,
     window: tuple[int, int] | None = None,
+    row_groups: dict[int, float] | None = None,
 ) -> list[Qwen38StreamedPass]:
     """The chunked driver's plan of a 32-aligned prefill of ``tokens`` from ``position``: full 32-row chunks up to
     ``P % 128 == 0`` when slabs or 128-row chunks follow (``lead_in_rows``), slabs, then 128-row chunks, then full
@@ -335,6 +476,7 @@ def plan_passes(
     :func:`cheapest_layout`: the remainder after the full long passes may run as one **padded** long pass (a 128-row
     chunk or a slab whose rows past ``real_rows`` are pad tokens; the next pass starts at its last real row + 1)
     instead of a cascade of smaller passes.  A padded pass never reaches past ``context_end`` (the cache capacity).
+    ``row_groups`` (:func:`planner_row_groups`) prices the full-size slabs by the row groups they run in.
 
     ``window = (origin, count)`` plans ``tokens`` as the passes of a ``count``-row prefill from ``origin`` that cover
     ``[position, position + len(tokens))``: the prefix cache splits a prompt at block boundaries (it saves the state at
@@ -353,6 +495,7 @@ def plan_passes(
             pad_token_id=pad_token_id,
             pass_costs=pass_costs,
             context_end=context_end,
+            row_groups=row_groups,
         )
     tokens = list(tokens)
     long_forms = long_chunk_state is not None or slab_state is not None
@@ -363,7 +506,7 @@ def plan_passes(
     left = len(tokens) - lead
     if pass_costs is not None and states:
         room = None if context_end is None else context_end - position - lead
-        layout = cheapest_layout(left, tuple(states), pass_costs, room=room)
+        layout = cheapest_layout(left, tuple(states), pass_costs, room=room, row_groups=row_groups)
     else:
         layout = _greedy_layout(left, tuple(states))
     passes: list[Qwen38StreamedPass] = []
@@ -612,6 +755,33 @@ def row_group_sizes_from_env(*, tp: int | None = None) -> tuple[int, ...]:
     return parse_row_group_sizes(os.environ.get(ROW_GROUP_ENV), tp=tp)
 
 
+def planner_row_groups(
+    sizes: Sequence[int], ready: bool, slab_traces: Any | None = None, *, tp: int | None = None
+) -> dict[int, float] | None:
+    """The planner's row-group prices (``plan_passes(row_groups=)``) for a runner that runs ``sizes`` once ``ready``:
+    ``{size: seconds per slab}`` from :data:`ROW_GROUP_SLAB_COSTS` when the row-group schedule runs (sizes set, warmed,
+    no captured slab bodies) and the TP has a table, else None (every pass priced alone)."""
+
+    table = ROW_GROUP_SLAB_COSTS.get(TP_SIZE if tp is None else tp)
+    if not sizes or not ready or not table or (slab_traces is not None and slab_traces.bodies):
+        return None
+    return {int(size): row_group_slab_cost(table, int(size)) for size in sizes}
+
+
+def row_group_split(slabs: int, sizes: Sequence[int]) -> list[int]:
+    """The slab counts of the units a run of ``slabs`` consecutive full-size slab passes splits into: greedily the
+    largest row group of ``sizes`` that fits, then a remainder of one slab (a per-pass unit)."""
+
+    counts = sorted({int(size) // MAX_SLAB_ROWS for size in sizes} - {0}, reverse=True)
+    units: list[int] = []
+    left = int(slabs)
+    while left:
+        count = next((count for count in counts if count <= left), 1)
+        units.append(count)
+        left -= count
+    return units
+
+
 def row_group_units(passes: Sequence[Qwen38StreamedPass], sizes: Sequence[int]) -> list[tuple[int, ...]]:
     """The units of a group of passes, in plan order: each run of consecutive ``MAX_SLAB_ROWS``-row slab passes split
     greedily into row groups of ``sizes`` (largest first), every other pass (and a run's remainder) a unit of one."""
@@ -622,16 +792,9 @@ def row_group_units(passes: Sequence[Qwen38StreamedPass], sizes: Sequence[int]) 
 
     def flush() -> None:
         at = 0
-        while at < len(run):
-            for size in sizes:
-                count = size // MAX_SLAB_ROWS
-                if len(run) - at >= count:
-                    units.append(tuple(run[at : at + count]))
-                    at += count
-                    break
-            else:
-                units.append((run[at],))
-                at += 1
+        for count in row_group_split(len(run), sizes):
+            units.append(tuple(run[at : at + count]))
+            at += count
         run.clear()
 
     for index, item in enumerate(passes):
@@ -824,6 +987,7 @@ class Qwen38StreamedPrefill:
                 pass_costs=self.pass_costs,
                 context_end=self.model.allocated_context,
                 window=window,
+                row_groups=self.planner_row_groups(),
             )
         stopped = None
         handoff_ms = 0.0
@@ -1044,6 +1208,13 @@ class Qwen38StreamedPrefill:
                     padding.deallocate()
             raise
         return residuals, ropes, scalars, selectors, paddings, owned
+
+    def planner_row_groups(self) -> dict[int, float] | None:
+        """The planner's row-group prices for this prefill (:func:`planner_row_groups`; None for the cover warm)."""
+
+        if self.cover_forms:
+            return None
+        return planner_row_groups(self.row_group_sizes, self.row_groups_ready, self.slab_traces)
 
     def _units(self, group, traces) -> list[tuple[int, ...]]:
         """The group's units (row_group_units) when the row-group schedule runs, else one unit per pass."""
@@ -1612,6 +1783,10 @@ def streamed_prefill_runner(
             slab_state=getattr(chain, "slab_states", None) or getattr(chain, "slab_state", None),
             pass_costs=runner.pass_costs,
             context_end=chain.built_target.model.allocated_context,
+            # the plan the run makes: the row-group prices when the chain's row groups run (Qwen38StreamedPrefill)
+            row_groups=planner_row_groups(
+                runner.row_group_sizes, runner.row_groups_ready, getattr(chain, "slab_traces", None)
+            ),
         )
         return frozenset([*range(origin, origin + aligned + 1), *(item.position for item in passes), origin + count])
 
@@ -1678,12 +1853,17 @@ __all__ = [
     "COVER_TAIL_ROWS",
     "GROUP_DRAM_RESERVE_BYTES",
     "PASS_COSTS",
+    "ROW_GROUP_SLAB_COSTS",
     "PASS_COST_TIE_SECONDS",
     "ROW_GROUP_ENV",
     "ROW_GROUP_SIZES_DEFAULT",
     "parse_row_group_sizes",
     "row_group_sizes_from_env",
     "row_group_units",
+    "row_group_split",
+    "row_group_slab_cost",
+    "slab_run_cost",
+    "planner_row_groups",
     "Qwen38PassLayout",
     "STREAM_MIN_ROWS",
     "STREAM_MIN_ROWS_ENV",

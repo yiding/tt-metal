@@ -45,17 +45,35 @@ class _Ranges:
         return self._ranges
 
 
+class FakeShape(tuple):
+    """As a ttnn Shape: equal by value, hashed by identity, a new object on every ``tensor.shape`` (so a plan key that
+    holds the object itself never hits; the str of it does)."""
+
+    __hash__ = object.__hash__
+
+    def __str__(self):
+        return f"Shape({list(self)})"
+
+
 class FakeTensor:
     """What the builders read of a device tensor; ``address`` is its buffer address."""
 
     def __init__(self, mesh, shape, dtype, layout=ttnn.TILE_LAYOUT, address=0, banks=None):
-        self.mesh, self.shape, self.dtype, self.layout, self.address = mesh, tuple(shape), dtype, layout, address
+        self.mesh, self._shape, self.dtype, self.layout, self.address = mesh, tuple(shape), dtype, layout, address
         padded = list(shape)
         if layout == ttnn.TILE_LAYOUT:
             for d in (-1, -2):
                 padded[d] = -(-padded[d] // 32) * 32
-        self.padded_shape = tuple(padded)
+        self._padded = tuple(padded)
         self.banks = banks
+
+    @property
+    def shape(self):
+        return FakeShape(self._shape)
+
+    @property
+    def padded_shape(self):
+        return FakeShape(self._padded)
 
     def buffer_address(self):
         return self.address

@@ -495,10 +495,18 @@ class ProgramPlan:
 
 def tensor_key(tensor) -> tuple:
     """What a builder may read of a tensor besides its address: shape, padded shape, dtype, layout and its
-    TensorAccessor compile-time args (the memory layout). ttnn Shapes hash by value (~0.06 us; a tuple() of one costs
-    ~1 us)."""
+    TensorAccessor compile-time args (the memory layout).
 
-    return (tensor.shape, tensor.padded_shape, tensor.dtype, tensor.layout, tuple(tensor_accessor_args(tensor)))
+    The shapes go in as ``str``: a ttnn Shape compares by value but hashes by identity (never a dict hit), and
+    ``str`` (~0.3 us) is cheaper than ``tuple`` (~1.2 us)."""
+
+    return (
+        str(tensor.shape),
+        str(tensor.padded_shape),
+        tensor.dtype,
+        tensor.layout,
+        tuple(tensor_accessor_args(tensor)),
+    )
 
 
 def launch(key: tuple, build, tensors: Sequence, scalars: Sequence = (), *, io: Sequence | None = None, meta=None):

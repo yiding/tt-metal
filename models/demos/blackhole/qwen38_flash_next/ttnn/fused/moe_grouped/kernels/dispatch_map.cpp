@@ -21,6 +21,7 @@
 #include <cstdint>
 
 #include "api/dataflow/dataflow_api.h"
+#include "api/debug/dprint.h"
 
 namespace {
 constexpr uint32_t cb_scratch = get_named_compile_time_arg_val("cb_scratch");
@@ -43,6 +44,25 @@ static_assert(chunk % 32 == 0, "passes split at row tiles");
 FORCE_INLINE void l1_fence() { asm volatile("" ::: "memory"); }
 
 FORCE_INLINE uint32_t tiles_of(uint32_t rows) { return (rows + 31) >> 5; }
+
+// debug (named arg `timing`): wall-clock laps per phase, printed once at the end
+constexpr uint32_t timing = get_named_compile_time_arg_val("timing");
+struct Laps {
+    uint32_t acc[8] = {};
+    uint32_t last = 0;
+    FORCE_INLINE void start() {
+        if constexpr (timing != 0) {
+            last = get_timestamp_32b();
+        }
+    }
+    FORCE_INLINE void lap(uint32_t phase) {
+        if constexpr (timing != 0) {
+            const uint32_t now = get_timestamp_32b();
+            acc[phase] += now - last;
+            last = now;
+        }
+    }
+};
 }  // namespace
 
 void kernel_main() {
@@ -68,6 +88,8 @@ void kernel_main() {
     const auto sched_out = TensorAccessor(sched_args, sched_addr, sched_words * 4);
     const auto passes_out = TensorAccessor(passes_args, passes_addr, 64);
 
+    Laps laps;
+    laps.start();
     // ---- L1 ----
     cb_reserve_back(cb_scratch, 1);
     uint32_t l1 = get_write_ptr(cb_scratch);
@@ -95,6 +117,7 @@ void kernel_main() {
     noc_async_read_barrier();
     l1_fence();
 
+    laps.lap(0);
     // ---- passes: greedy over the chunks ----
     uint32_t passes = 1;
     pass_start[0] = 0;
@@ -151,6 +174,7 @@ void kernel_main() {
         return tiles;
     };
 
+    laps.lap(1);
     // ---- the row map of this chunk's tokens ----
     const uint32_t first_token = me * chunk;
     const uint32_t tokens = first_token >= rows ? 0 : (rows - first_token < chunk ? rows - first_token : chunk);
@@ -179,6 +203,7 @@ void kernel_main() {
         }
     }
 
+    laps.lap(2);
     // ---- per pass: sorted_tokens pages, schedule, pass table ----
     uint32_t* entry_page = window;
     for (uint32_t pass = 0; pass < max_passes; ++pass) {
@@ -226,6 +251,7 @@ void kernel_main() {
         }
         noc_async_write_barrier();
 
+        laps.lap(3);
         if (pass % cores == me) {
             // host_dispatch's deal: active experts by (row tiles descending, expert), least loaded column first
             uint32_t active = 0;
@@ -290,5 +316,9 @@ void kernel_main() {
         }
     }
     noc_async_write_barrier();
+    laps.lap(4);
+    if constexpr (timing != 0) {
+        DPRINT("MGD M {} {} {} {} {} {}\n", me, laps.acc[0], laps.acc[1], laps.acc[2], laps.acc[3], laps.acc[4]);
+    }
     cb_push_back(cb_scratch, 1);
 }

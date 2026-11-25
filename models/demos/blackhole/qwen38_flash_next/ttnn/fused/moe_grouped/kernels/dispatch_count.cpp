@@ -13,6 +13,7 @@
 #include <cstdint>
 
 #include "api/dataflow/dataflow_api.h"
+#include "api/debug/dprint.h"
 
 namespace {
 constexpr uint32_t cb_scratch = get_named_compile_time_arg_val("cb_scratch");
@@ -26,6 +27,25 @@ constexpr uint32_t hist_page_bytes = local_experts * 4;
 constexpr uint32_t not_local = 0xFFFF;
 static_assert(top_k <= 16, "the slot fits the list entry's low 4 bits");
 static_assert(experts % 32 == 0 && hist_page_bytes % 64 == 0, "64-byte aligned pages");
+
+// debug (named arg `timing`): wall-clock laps per phase, printed once at the end
+constexpr uint32_t timing = get_named_compile_time_arg_val("timing");
+struct Laps {
+    uint32_t acc[8] = {};
+    uint32_t last = 0;
+    FORCE_INLINE void start() {
+        if constexpr (timing != 0) {
+            last = get_timestamp_32b();
+        }
+    }
+    FORCE_INLINE void lap(uint32_t phase) {
+        if constexpr (timing != 0) {
+            const uint32_t now = get_timestamp_32b();
+            acc[phase] += now - last;
+            last = now;
+        }
+    }
+};
 }  // namespace
 
 void kernel_main() {
@@ -46,6 +66,8 @@ void kernel_main() {
     const auto hist_out = TensorAccessor(hist_args, hist_addr, hist_page_bytes);
     const auto list_out = TensorAccessor(list_args, list_addr, list_page_bytes);
 
+    Laps laps;
+    laps.start();
     cb_reserve_back(cb_scratch, 1);
     const uint32_t owner_l1 = get_write_ptr(cb_scratch);
     const uint32_t local_l1 = owner_l1 + experts * 2;
@@ -59,6 +81,7 @@ void kernel_main() {
         noc_async_read(routing.get_noc_addr(first_token + t), route_l1 + t * route_pitch, top_k * 2);
     }
     noc_async_read_barrier();
+    laps.lap(0);
 
     volatile tt_l1_ptr uint16_t* owned = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(owner_l1);
     volatile tt_l1_ptr uint16_t* local = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(local_l1);
@@ -100,8 +123,13 @@ void kernel_main() {
         }
     }
 
+    laps.lap(1);
     noc_async_write(hist_l1, hist_out.get_noc_addr(core), hist_page_bytes);
     noc_async_write(list_l1, list_out.get_noc_addr(core), list_page_bytes);
     noc_async_write_barrier();
+    laps.lap(2);
+    if constexpr (timing != 0) {
+        DPRINT("MGD C {} {} {} {}\n", core, laps.acc[0], laps.acc[1], laps.acc[2]);
+    }
     cb_push_back(cb_scratch, 1);
 }

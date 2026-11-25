@@ -481,6 +481,7 @@ def dispatch_count_program(routing_rm, owner, hist, lists, geo: Geometry):
         ("local_experts", geo.local_experts),
         ("chunk", geo.chunk),
         ("list_page_bytes", geo.list_page_bytes),
+        ("timing", int(os.environ.get("MG_TIMING", "0"))),
     ]
     args = []
     for w in work:
@@ -524,6 +525,7 @@ def dispatch_map_program(hist, lists, row_map, sorted_tokens, schedule, passes, 
         ("columns", geo.columns),
         ("sched_words", SCHED_WORDS),
         ("map_words", MAP_WORDS),
+        ("timing", int(os.environ.get("MG_TIMING", "0"))),
     ]
     tensors = (hist, lists, row_map, sorted_tokens, schedule, passes)
     reader = fp.reader_kernel(

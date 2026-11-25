@@ -19,6 +19,7 @@
 #include <cstdint>
 
 #include "api/dataflow/dataflow_api.h"
+#include "api/debug/dprint.h"
 
 namespace {
 
@@ -50,6 +51,25 @@ constexpr uint32_t token_trid = 4;
 constexpr uint32_t token_ring = 64;  // sorted_tokens pages
 constexpr uint32_t token_block = 32;
 static_assert(x_piece * column_cores == hidden_tiles, "the column splits the x row tile evenly");
+
+// debug (named arg `timing`): wall-clock laps per phase, printed once at the end
+constexpr uint32_t timing = get_named_compile_time_arg_val("timing");
+struct Laps {
+    uint32_t acc[10] = {};
+    uint32_t last = 0;
+    FORCE_INLINE void start() {
+        if constexpr (timing != 0) {
+            last = get_timestamp_32b();
+        }
+    }
+    FORCE_INLINE void lap(uint32_t phase) {
+        if constexpr (timing != 0) {
+            const uint32_t now = get_timestamp_32b();
+            acc[phase] += now - last;
+            last = now;
+        }
+    }
+};
 
 struct WeightRun {
     uint32_t pos, start, count, dst_tile;
@@ -241,9 +261,12 @@ void kernel_main() {
         }
     };
 
+    Laps laps;
+    laps.start();
     issue_weights(0);
     uint32_t issued = 1;  // jobs whose weight reads are issued
     issue_gather(0);
+    laps.lap(0);
     uint32_t job = 0, i = 0;  // the job of row tile t, and t's index in it
     uint32_t job_row_tiles = (jobs_words[2 + 2] + 31) / 32;
     for (uint32_t t = 0; t < total; ++t) {
@@ -252,7 +275,9 @@ void kernel_main() {
                 issue_weights(job);
                 ++issued;
             }
+            laps.lap(0);
             complete_weights();
+            laps.lap(1);
         }
         // the next job's weights as soon as its slots are free (the compute is done with job - 1)
         if (issued == job + 1 && issued < jobs && cb_pages_reservable_at_back(cb_w01, w01_tiles) &&
@@ -260,22 +285,30 @@ void kernel_main() {
             issue_weights(issued);
             ++issued;
         }
+        laps.lap(0);
         cb_reserve_back(cb_x, hidden_tiles);
+        laps.lap(2);
         const uint32_t slot_l1 = get_write_ptr(cb_x);
         column.raise_all(get_semaphore(sem_x_free_id));
         const uint32_t piece_l1 = slot_l1 + column.self * x_piece * x_tile_bytes;
         if (t + 1 < total) {
             issue_gather(t + 1);
         }
+        laps.lap(3);
         noc_async_read_barrier_with_trid(x_trid + (t & 1));
+        laps.lap(4);
         if (!(ablate & 1)) {
             tilize_piece(stage_l1 + (t & 1) * stage_bytes, piece_l1);
         }
+        laps.lap(5);
         noc_semaphore_wait_min(x_free, column_cores * (t + 1));
+        laps.lap(6);
         noc_async_write_multicast(piece_l1, column.multicast(piece_l1), x_piece * x_tile_bytes, column_cores - 1);
         noc_async_write_barrier();
+        laps.lap(7);
         column.raise_all(get_semaphore(sem_x_landed_id));
         noc_semaphore_wait_min(x_landed, column_cores * (t + 1));
+        laps.lap(8);
         cb_push_back(cb_x, hidden_tiles);
         if (++i == job_row_tiles) {
             i = 0;
@@ -286,4 +319,8 @@ void kernel_main() {
     }
     noc_async_read_barrier();
     noc_async_atomic_barrier();
+    if constexpr (timing != 0) {
+        DPRINT("MGT R {} {} {} {} {} {} {} {} {} {} {} {}\n", column_index, column.self, total, laps.acc[0], laps.acc[1],
+               laps.acc[2], laps.acc[3], laps.acc[4], laps.acc[5], laps.acc[6], laps.acc[7], laps.acc[8]);
+    }
 }

@@ -12,6 +12,7 @@
 #include <cstdint>
 
 #include "api/dataflow/dataflow_api.h"
+#include "api/debug/dprint.h"
 
 namespace {
 
@@ -32,6 +33,25 @@ constexpr uint32_t ablate = get_named_compile_time_arg_val("ablate");
 constexpr uint32_t tile_bytes = 2048;
 constexpr uint32_t row_bytes = hidden * 2;
 constexpr uint32_t stage_row_bytes = out_tiles * 64;  // one row of this core's output tiles
+
+// debug (named arg `timing`): wall-clock laps per phase, printed once at the end
+constexpr uint32_t timing = get_named_compile_time_arg_val("timing");
+struct Laps {
+    uint32_t acc[10] = {};
+    uint32_t last = 0;
+    FORCE_INLINE void start() {
+        if constexpr (timing != 0) {
+            last = get_timestamp_32b();
+        }
+    }
+    FORCE_INLINE void lap(uint32_t phase) {
+        if constexpr (timing != 0) {
+            const uint32_t now = get_timestamp_32b();
+            acc[phase] += now - last;
+            last = now;
+        }
+    }
+};
 
 struct Column {
     uint32_t noc_x, y_first, y_last;
@@ -114,6 +134,7 @@ void kernel_main() {
     cb_reserve_back(cb_stage, 1);
     const uint32_t stage_l1 = get_write_ptr(cb_stage);
 
+    Laps laps;
     // the output side walks the jobs one row tile behind
     uint32_t out_job = 0, out_tile_in_job = 0;
     auto write_rows = [&]() {
@@ -122,7 +143,9 @@ void kernel_main() {
         const uint32_t row_tiles = (rows + 31) / 32;
         const uint32_t row_tile = first_row_tile + out_tile_in_job;
         const uint32_t real = out_tile_in_job + 1 < row_tiles ? 32 : rows - 32 * out_tile_in_job;
+        laps.lap(0);
         cb_wait_front(cb_out, out_tiles);
+        laps.lap(6);
         const uint32_t tiles_l1 = get_read_ptr(cb_out);
         invalidate_l1_cache();  // the packer wrote the tiles; the untilize reads them through the RISC's cache
         for (uint32_t r = 0; r < real && !(ablate & 2); ++r) {
@@ -138,6 +161,7 @@ void kernel_main() {
             }
         }
         noc_async_write_barrier();
+        laps.lap(7);
         cb_pop_front(cb_out, out_tiles);
         if (++out_tile_in_job == row_tiles) {
             out_tile_in_job = 0;
@@ -145,23 +169,30 @@ void kernel_main() {
         }
     };
 
+    laps.start();
     for (uint32_t t = 0; t <= total; ++t) {
         if (t < total) {
+            laps.lap(0);
             cb_reserve_back(cb_inter, intermediate_tiles);
+            laps.lap(1);
             const uint32_t slot_l1 = get_write_ptr(cb_inter);
             column.raise_all(get_semaphore(sem_free_id));
             cb_wait_front(cb_act, act_tiles);
+            laps.lap(2);
             const uint32_t act_l1 = get_read_ptr(cb_act);
             noc_semaphore_wait_min(inter_free, column_cores * (t + 1));
+            laps.lap(3);
             for (uint32_t i = 0; i < act_tiles && !(ablate & 32); ++i) {
                 const uint32_t dst = slot_l1 + act_columns[i] * tile_bytes;
                 noc_async_write_multicast_loopback_src(
                     act_l1 + i * tile_bytes, column.multicast(dst), tile_bytes, column_cores);
             }
             noc_async_write_barrier();
+            laps.lap(4);
             column.raise_all(get_semaphore(sem_landed_id));
             cb_pop_front(cb_act, act_tiles);
             noc_semaphore_wait_min(inter_landed, column_cores * (t + 1));
+            laps.lap(5);
             cb_push_back(cb_inter, intermediate_tiles);
         }
         if (t > 0) {
@@ -169,4 +200,8 @@ void kernel_main() {
         }
     }
     noc_async_atomic_barrier();
+    if constexpr (timing != 0) {
+        DPRINT("MGT W {} {} {} {} {} {} {} {} {} {}\n", column_index, total, laps.acc[0], laps.acc[1], laps.acc[2],
+               laps.acc[3], laps.acc[4], laps.acc[5], laps.acc[6], laps.acc[7]);
+    }
 }

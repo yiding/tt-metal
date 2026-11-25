@@ -189,6 +189,8 @@ def grouped_gemm_program(hidden_rm, sorted_tokens, schedule, out_sorted, w01_slo
         # debug timing ablation bits (0 in use): 1 x gather, 2 row writes, 4 gate/up matmuls, 8 down matmuls,
         # 16 weight loads, 32 inter exchange
         ("ablate", int(os.environ.get("MG_ABLATE", "0"))),
+        # debug: per-phase wall-clock laps of the reader / writer, DPRINTed at the end (needs TT_METAL_DPRINT_CORES)
+        ("timing", int(os.environ.get("MG_TIMING", "0"))),
     ]
     reader_args, writer_args, compute_args = [], [], []
     for n in range(columns):

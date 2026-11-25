@@ -230,6 +230,11 @@ def post_cast(o, o16):
         f"post_cast output must be {tuple(o.shape)} bf16, got {tuple(o16.shape)} {o16.dtype}",
     )
     chunks = _chunks_of(o, "post_cast input")
+    key = ("gdn_post_rows.post_cast", chunks, fp.tensor_key(o), fp.tensor_key(o16))
+    return fp.launch(key, lambda o, o16: _post_cast_program(o, o16, chunks), (o, o16))
+
+
+def _post_cast_program(o, o16, chunks):
     mesh = o.device()
     work = fp.split_work(HEADS * chunks, mesh)
     cores = fp.core_rectangle(work, mesh)
@@ -257,7 +262,7 @@ def post_cast(o, o16):
         approx=False,
         unpack_to_dest_fp32=CAST_FP32_COPY_CBS,
     )
-    return fp.run_program([o, o16], fp.program_descriptor([reader, writer, compute], cbs))
+    return fp.program_descriptor([reader, writer, compute], cbs)
 
 
 def post_norm(
@@ -327,9 +332,27 @@ def post_norm(
     rows = chunks * TILE if rows is None else rows
     _require(1 <= rows <= chunks * TILE, f"rows must be in [1, {chunks * TILE}], got {rows}")
 
-    mesh = o16.device()
     # With history off the second output slot repeats the gated tensor; the kernels never touch it (the flag is 0).
     hist_out = history_next if history else gated
+    tensors = (o16, sig, norm, scalars, projected, gated, hist_out)
+    io = [o16, sig, norm, scalars, projected, gated]
+    if history:
+        io.append(history_next)
+    key = ("gdn_post_rows.post_norm", chunks, bool(history), *(fp.tensor_key(t) for t in tensors))
+    fp.launch(
+        key,
+        lambda *args: _post_norm_program(*args, chunks=chunks, history=history),
+        tensors,
+        (int(rows), int(projected_row_base), int(gated_row_base)),
+        io=io,
+    )
+    return gated, (history_next if history else None)
+
+
+def _post_norm_program(
+    o16, sig, norm, scalars, projected, gated, hist_out, rows, projected_row_base, gated_row_base, *, chunks, history
+):
+    mesh = o16.device()
     work = fp.split_work(HEADS * chunks, mesh)
     cores = fp.core_rectangle(work, mesh)
 
@@ -352,14 +375,14 @@ def post_norm(
         READER_NORM,
         cores,
         reader_cta,
-        [(w.core, [*reader_addrs, chunks, flag, w.count, w.start, int(projected_row_base)]) for w in work],
+        [(w.core, [*reader_addrs, chunks, flag, w.count, w.start, projected_row_base]) for w in work],
         named=NORM_NAMED_ARGS,
     )
     writer = fp.writer_kernel(
         WRITER_NORM,
         cores,
         writer_cta,
-        [(w.core, [*writer_addrs, chunks, rows, flag, w.count, w.start, int(gated_row_base)]) for w in work],
+        [(w.core, [*writer_addrs, chunks, rows, flag, w.count, w.start, gated_row_base]) for w in work],
         named=NORM_NAMED_ARGS,
     )
     compute = fp.compute_kernel(
@@ -371,11 +394,7 @@ def post_norm(
         fp32_dest=False,
         approx=False,
     )
-    io = [o16, sig, norm, scalars, projected, gated]
-    if history:
-        io.append(history_next)
-    fp.run_program(io, fp.program_descriptor([reader, writer, compute], cbs))
-    return gated, (history_next if history else None)
+    return fp.program_descriptor([reader, writer, compute], cbs)
 
 
 # ------------------------------------------------------------------------------------------------- the references

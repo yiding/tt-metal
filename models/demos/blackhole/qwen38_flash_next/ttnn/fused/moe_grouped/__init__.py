@@ -369,11 +369,26 @@ def grouped_gemm(
     ``schedule`` uint32 ``[1, 1, columns, SCHED_WORDS]`` job lists, ``w01_slots`` / ``w2_slots`` moe_compute's prepared
     BF4 weights (one or two slots of ``slot_width`` experts; a job's expert index counts across slots)."""
 
-    descriptor = grouped_gemm_program(
-        hidden_rm, sorted_tokens, schedule, out_sorted, w01_slots, w2_slots, slot_width=slot_width,
-        pass_index=pass_index, cap_tiles=cap_tiles
-    )
-    return fp.run_program([hidden_rm, sorted_tokens, schedule, *w01_slots, *w2_slots, out_sorted], descriptor)
+    n01, n2 = len(w01_slots), len(w2_slots)
+    tensors = (hidden_rm, sorted_tokens, schedule, *w01_slots, *w2_slots, out_sorted)
+    key = ("moe_grouped.grouped_gemm", slot_width, cap_tiles, n01, n2, _env_key())
+    key += (tuple(_banks(w01_slots[0])), tuple(_banks(w2_slots[0])), *(fp.tensor_key(t) for t in tensors))
+
+    def build(hidden_rm, sorted_tokens, schedule, *rest):
+        w01, w2, out_sorted, pass_index = rest[:n01], rest[n01 : n01 + n2], rest[n01 + n2], rest[n01 + n2 + 1]
+        return grouped_gemm_program(
+            hidden_rm, sorted_tokens, schedule, out_sorted, w01, w2, slot_width=slot_width, pass_index=pass_index,
+            cap_tiles=cap_tiles,
+        )
+
+    return fp.launch(key, build, tensors, (int(pass_index),))
+
+
+def _env_key() -> tuple:
+    """The debug switches the programs read from the environment (named compile-time args)."""
+
+    get = os.environ.get
+    return get("MG_ABLATE", "0"), get("MG_TIMING", "0"), get("MG_WCHUNK", "96")
 
 
 # ---------------------------------------------------------------- combine (moe_slab_reduce's chain over sorted rows)
@@ -446,10 +461,13 @@ def combine(sorted_rows, scores, row_map, passes, out, *, pass_index: int = 0):
     ``passes`` uint32 ``[1, 1, max_passes, 16]``: page k = (first row, end row) of pass k."""
 
     rows = int(scores.shape[-2])
-    return fp.run_program(
-        [sorted_rows, scores, row_map, passes, out],
-        combine_program(sorted_rows, scores, row_map, passes, out, rows=rows, pass_index=pass_index),
-    )
+    tensors = (sorted_rows, scores, row_map, passes, out)
+    key = ("moe_grouped.combine", rows, *(fp.tensor_key(t) for t in tensors))
+
+    def build(sorted_rows, scores, row_map, passes, out, pass_index):
+        return combine_program(sorted_rows, scores, row_map, passes, out, rows=rows, pass_index=pass_index)
+
+    return fp.launch(key, build, tensors, (int(pass_index),))
 
 
 # ---------------------------------------------------------------- device dispatch
@@ -588,7 +606,10 @@ def dispatch(routing_rm, owner, geo: Geometry) -> Dispatch:
     mesh = routing_rm.device()
     hist = _u32((1, 1, geo.cores, _hist_page_bytes(geo) // 4), mesh)
     lists = _u32((1, 1, geo.cores, geo.list_page_bytes // 4), mesh)
-    fp.run_program([routing_rm, owner, hist, lists], dispatch_count_program(routing_rm, owner, hist, lists, geo))
+    env = _env_key()
+    tensors = (routing_rm, owner, hist, lists)
+    key = ("moe_grouped.dispatch_count", geo, env, *(fp.tensor_key(t) for t in tensors))
+    fp.launch(key, lambda *args: dispatch_count_program(*args, geo), tensors)
     out = Dispatch(
         geo,
         _u32((1, 1, geo.rows, MAP_WORDS), mesh),
@@ -597,9 +618,12 @@ def dispatch(routing_rm, owner, geo: Geometry) -> Dispatch:
         _u32((1, 1, geo.max_passes, 16), mesh),
     )
     expert_pages = _u32((1, 1, geo.local_experts, _expert_page_bytes(geo) // 4), mesh)
-    fp.run_program([hist, expert_pages], dispatch_expert_program(hist, expert_pages, geo))
-    io = [hist, expert_pages, lists, out.row_map, out.sorted_tokens, out.schedule, out.passes]
-    fp.run_program(io, dispatch_map_program(*io, geo))
+    tensors = (hist, expert_pages)
+    key = ("moe_grouped.dispatch_expert", geo, *(fp.tensor_key(t) for t in tensors))
+    fp.launch(key, lambda *args: dispatch_expert_program(*args, geo), tensors)
+    io = (hist, expert_pages, lists, out.row_map, out.sorted_tokens, out.schedule, out.passes)
+    key = ("moe_grouped.dispatch_map", geo, env, *(fp.tensor_key(t) for t in io))
+    fp.launch(key, lambda *args: dispatch_map_program(*args, geo), io)
     for t in (hist, expert_pages, lists):
         ttnn.deallocate(t)
     return out

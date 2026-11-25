@@ -144,9 +144,9 @@ def moe_slab_reduce(pages, scores, indices, *, owner, mapping=None, memory_confi
     mesh = pages.device()
     out = fp.allocate((1, 1, rows, HIDDEN), BF16, ttnn.TILE_LAYOUT, mesh, memory_config)
     out.update_tensor_topology(pages.tensor_topology())  # a local partial, as the combine pages are
-    result = fp.run_program(
-        [pages, scores, indices, owner, out], moe_slab_reduce_program(pages, scores, indices, owner, out, rows=rows)
-    )
+    tensors = (pages, scores, indices, owner, out)
+    key = ("moe_slab_reduce", rows, *(fp.tensor_key(t) for t in tensors))
+    result = fp.launch(key, lambda *args: moe_slab_reduce_program(*args, rows=rows), tensors)
     result.update_tensor_topology(pages.tensor_topology())
     return result
 

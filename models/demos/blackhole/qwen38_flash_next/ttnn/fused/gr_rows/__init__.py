@@ -117,14 +117,25 @@ def write_stats(block_rows, residual, injection):
 
     row_tiles = row_tiles_of(residual)
     rows = row_tiles * TILE
+    mesh = residual.device()
+    out = fp.allocate((1, BRANCHES, rows, LOCAL_HIDDEN), BF16, ttnn.TILE_LAYOUT, mesh)
+    stats = fp.allocate((1, BRANCHES, rows, TILE), BF16, ttnn.TILE_LAYOUT, mesh)
+    tensors = (block_rows, residual, injection, out, stats)
+    key = ("gr_rows.write_stats", row_tiles, *(fp.tensor_key(t) for t in tensors))
+    fp.launch(key, lambda *args: _write_stats_program(*args, row_tiles=row_tiles), tensors)
+    out.update_tensor_topology(residual.tensor_topology())
+    stats.update_tensor_topology(residual.tensor_topology())
+    return out, stats
+
+
+def _write_stats_program(block_rows, residual, injection, out, stats, *, row_tiles):
+    rows = row_tiles * TILE
     _expect(residual, (1, BRANCHES, rows, LOCAL_HIDDEN), BF16, "residual")
     _expect(block_rows, (1, 1, rows, LOCAL_HIDDEN), BF16, "block rows")
     _expect(injection, (1, 1, rows, BRANCHES), BF16, "injection")
     mesh = residual.device()
     work = fp.split_work(row_tiles, mesh)
     cores = fp.core_rectangle(work, mesh)
-    out = fp.allocate((1, BRANCHES, rows, LOCAL_HIDDEN), BF16, ttnn.TILE_LAYOUT, mesh)
-    stats = fp.allocate((1, BRANCHES, rows, TILE), BF16, ttnn.TILE_LAYOUT, mesh)
     cb = dict(cb_block=0, cb_res=1, cb_coef=2, cb_inj=3, cb_scaler=4, cb_upd=5, cb_new=6, cb_x2=7, cb_out=16, cb_stats=17)
     cbs = [
         fp.cb_descriptor(cb["cb_block"], BF16, TILE_BF16, HIDDEN_TILES, cores),
@@ -159,12 +170,7 @@ def write_stats(block_rows, residual, injection):
         [(w.core, [out.buffer_address(), stats.buffer_address(), w.start, w.count]) for w in work],
         named=named,
     )
-    fp.run_program(
-        [block_rows, residual, injection, out, stats], fp.program_descriptor([reader, compute, writer], cbs=cbs)
-    )
-    out.update_tensor_topology(residual.tensor_topology())
-    stats.update_tensor_topology(residual.tensor_topology())
-    return out, stats
+    return fp.program_descriptor([reader, compute, writer], cbs=cbs)
 
 
 def write_stats_composed(block_rows, residual, injection, *, compute_kernel_config):
@@ -188,14 +194,25 @@ def norm_down(residual, gathered_stats, gamma_rows, down_weight, *, epsilon: flo
 
     row_tiles = row_tiles_of(residual)
     rows = row_tiles * TILE
+    mesh = residual.device()
+    normalized = fp.allocate((1, 1, rows, FLAT_WIDTH), BF16, ttnn.TILE_LAYOUT, mesh)
+    partial = fp.allocate((1, 1, rows, PARTIAL_WIDTH), FP32, ttnn.TILE_LAYOUT, mesh)
+    tensors = (residual, gathered_stats, gamma_rows, down_weight, normalized, partial)
+    key = ("gr_rows.norm_down", row_tiles, _bits(epsilon), *(fp.tensor_key(t) for t in tensors))
+    fp.launch(key, lambda *args: _norm_down_program(*args, row_tiles=row_tiles, epsilon=epsilon), tensors)
+    normalized.update_tensor_topology(residual.tensor_topology())
+    partial.update_tensor_topology(residual.tensor_topology())
+    return normalized, partial
+
+
+def _norm_down_program(residual, gathered_stats, gamma_rows, down_weight, normalized, partial, *, row_tiles, epsilon):
+    rows = row_tiles * TILE
     _expect(residual, (1, BRANCHES, rows, LOCAL_HIDDEN), BF16, "residual")
     _expect(gathered_stats, (1, BRANCHES, rows, TILE * STATS_TILES), BF16, "gathered stats")
     _expect(gamma_rows, (1, BRANCHES, TILE, LOCAL_HIDDEN), FP32, "norm_scale rows")
     _expect(down_weight, (1, 1, FLAT_WIDTH, PARTIAL_WIDTH), BF16, "down_inject")
     mesh = residual.device()
     cores, mb, sub_blocks, column_cores, plan = _column_plan(mesh, row_tiles)
-    normalized = fp.allocate((1, 1, rows, FLAT_WIDTH), BF16, ttnn.TILE_LAYOUT, mesh)
-    partial = fp.allocate((1, 1, rows, PARTIAL_WIDTH), FP32, ttnn.TILE_LAYOUT, mesh)
     kb, nt = ND_K_BLOCK, PARTIAL_TILES
     cb = dict(
         cb_res=0, cb_stats=1, cb_scaler=2, cb_eps=3, cb_gamma=4, cb_var=5, cb_recip=6, cb_unit=7, cb_in0=8, cb_w=9,
@@ -278,13 +295,7 @@ def norm_down(residual, gathered_stats, gamma_rows, down_weight, *, epsilon: flo
         named=named,
     )
     sems = [fp.semaphore_descriptor(i, cores, 0) for i in (SEM_FREE, SEM_LANDED)]
-    fp.run_program(
-        [residual, gathered_stats, gamma_rows, down_weight, normalized, partial],
-        fp.program_descriptor([reader, compute, writer], cbs=cbs, semaphores=sems),
-    )
-    normalized.update_tensor_topology(residual.tensor_topology())
-    partial.update_tensor_topology(residual.tensor_topology())
-    return normalized, partial
+    return fp.program_descriptor([reader, compute, writer], cbs=cbs, semaphores=sems)
 
 
 def norm_down_composed(
@@ -310,14 +321,25 @@ def lowrank_gate(gathered_partials, normalized, up_weight):
 
     row_tiles = row_tiles_of(normalized)
     rows = row_tiles * TILE
+    mesh = normalized.device()
+    block = fp.allocate((1, 1, rows, LOCAL_HIDDEN), BF16, ttnn.TILE_LAYOUT, mesh)
+    injection = fp.allocate((1, 1, rows, BRANCHES), BF16, ttnn.TILE_LAYOUT, mesh)
+    tensors = (gathered_partials, normalized, up_weight, block, injection)
+    key = ("gr_rows.lowrank_gate", row_tiles, *(fp.tensor_key(t) for t in tensors))
+    fp.launch(key, lambda *args: _lowrank_gate_program(*args, row_tiles=row_tiles), tensors)
+    block.update_tensor_topology(normalized.tensor_topology())
+    injection.update_tensor_topology(gathered_partials.tensor_topology())  # replicated, as the gathered partials
+    return block, injection
+
+
+def _lowrank_gate_program(gathered_partials, normalized, up_weight, block, injection, *, row_tiles):
+    rows = row_tiles * TILE
     devices = int(gathered_partials.shape[0])
     _expect(gathered_partials, (devices, 1, rows, PARTIAL_WIDTH), FP32, "gathered partials")
     _expect(normalized, (1, 1, rows, FLAT_WIDTH), BF16, "normalized rows")
     _expect(up_weight, (1, 1, PARTIAL_WIDTH, FLAT_WIDTH), BF16, "up")
     mesh = normalized.device()
     cores, mb, sub_blocks, column_cores, plan = _column_plan(mesh, row_tiles)
-    block = fp.allocate((1, 1, rows, LOCAL_HIDDEN), BF16, ttnn.TILE_LAYOUT, mesh)
-    injection = fp.allocate((1, 1, rows, BRANCHES), BF16, ttnn.TILE_LAYOUT, mesh)
     grp, nt = LG_GROUP, PARTIAL_TILES
     cb = dict(
         cb_pg=0, cb_q=1, cb_lr=2, cb_w=3, cb_nws=4, cb_up=5, cb_zero=6, cb_gate=7, cb_gated=8, cb_inj=16, cb_out=17
@@ -388,13 +410,7 @@ def lowrank_gate(gathered_partials, normalized, up_weight):
         named=named,
     )
     sems = [fp.semaphore_descriptor(i, cores, 0) for i in (SEM_FREE, SEM_LANDED)]
-    fp.run_program(
-        [gathered_partials, normalized, up_weight, block, injection],
-        fp.program_descriptor([reader, compute, writer], cbs=cbs, semaphores=sems),
-    )
-    block.update_tensor_topology(normalized.tensor_topology())
-    injection.update_tensor_topology(gathered_partials.tensor_topology())  # replicated, as the gathered partials
-    return block, injection
+    return fp.program_descriptor([reader, compute, writer], cbs=cbs, semaphores=sems)
 
 
 def lowrank_gate_composed(gathered_partials, normalized, up_weight, prefill_dense, *, compute_kernel_config):

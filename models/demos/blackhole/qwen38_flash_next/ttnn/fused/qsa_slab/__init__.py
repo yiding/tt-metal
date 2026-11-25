@@ -79,6 +79,17 @@ def select(block_ids, position, page_table=None, page_size: int = 0):
     and the slab position ``position`` (uint32 ``[1, 1, 1, 1]``); with ``page_table`` (int32 ROW_MAJOR ``[1, 1, 32,
     max_blocks]``, table row 0) and ``page_size`` the ids are pool rows."""
 
+    rows = int(block_ids.shape[2])
+    mesh = block_ids.device()
+    out = fp.allocate((1, 1, rows, SLOTS), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, mesh)
+    tensors = (block_ids, position, out) if page_table is None else (block_ids, position, out, page_table)
+    key = ("qsa_slab.select", page_size if page_table is not None else None, *(fp.tensor_key(t) for t in tensors))
+    io = [block_ids, position, out] if page_table is None else [block_ids, position, page_table, out]
+    fp.launch(key, lambda *args: _select_program(*args, page_size=page_size), tensors, io=io)
+    return out
+
+
+def _select_program(block_ids, position, out, page_table=None, *, page_size: int = 0):
     _expect_u32_rows(block_ids, BLOCK_TOPK, "block ids")
     _expect_u32_rows(position, 1, "position")
     rows = int(block_ids.shape[2])
@@ -87,7 +98,6 @@ def select(block_ids, position, page_table=None, page_size: int = 0):
     count = min(rows, gx * gy)  # core k takes rows k, k + count, ...
     cores = [ttnn.CoreCoord(k // gy, k % gy) for k in range(count)]
     core_set = fp.core_rectangle([fp.CoreWork(c, 0, 1) for c in cores], mesh)
-    out = fp.allocate((1, 1, rows, SLOTS), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, mesh)
     tensors = [block_ids, position, out]
     compile_args = [a for t in tensors for a in fp.accessor_args(t)]
     paged_args, defines, io = [], [], [block_ids, position]
@@ -113,22 +123,29 @@ def select(block_ids, position, page_table=None, page_size: int = 0):
         named={"block_topk": BLOCK_TOPK, "slots": SLOTS},
     )
     cbs = [fp.cb_descriptor(0, ttnn.uint32, cb_bytes, 1, core_set)]
-    fp.run_program([*io, out], fp.program_descriptor([kernel], cbs=cbs))
-    return out
+    return fp.program_descriptor([kernel], cbs=cbs)
 
 
 def block_mask(position, start: int, rows: int, width: int, value: float):
     """The causal block mask of the ``rows``-row score block at slab row ``start``: bf16 ROW_MAJOR ``[1, 1, rows,
     width]``, block b of row j hidden (``value``) when ``b >= (P + start + j + 1) >> 2``."""
 
-    _expect_u32_rows(position, 1, "position")
     if width % fp.TILE:
         raise ValueError(f"qsa_slab mask width must be whole tiles, got {width}")
     mesh = position.device()
-    work = fp.split_work(rows, mesh, cores=min(rows, 64))
-    core_set = fp.core_rectangle(work, mesh)
     out = fp.allocate((1, 1, rows, width), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, mesh)
     zero, hidden = _mask_bits(value)
+    key = ("qsa_slab.block_mask", rows, width, hidden, fp.tensor_key(position), fp.tensor_key(out))
+    build = lambda position, out, start: _block_mask_program(position, out, start, rows, width, zero, hidden)  # noqa: E731
+    fp.launch(key, build, (position, out), (int(start),))
+    return out
+
+
+def _block_mask_program(position, out, start, rows: int, width: int, zero: int, hidden: int):
+    _expect_u32_rows(position, 1, "position")
+    mesh = position.device()
+    work = fp.split_work(rows, mesh, cores=min(rows, 64))
+    core_set = fp.core_rectangle(work, mesh)
     kernel = fp.reader_kernel(
         MASK,
         core_set,
@@ -139,8 +156,7 @@ def block_mask(position, start: int, rows: int, width: int, value: float):
         ],
     )
     cbs = [fp.cb_descriptor(0, ttnn.bfloat16, 64 + width * 2 + 2 * SLACK, 1, core_set)]
-    fp.run_program([position, out], fp.program_descriptor([kernel], cbs=cbs))
-    return out
+    return fp.program_descriptor([kernel], cbs=cbs)
 
 
 def score_work(chunks: int, rows: int, cores: int) -> list[tuple[int, int, int, int]]:
@@ -209,6 +225,40 @@ def score_merge_slab(partials_a, partials_b, position, start: int, width: int, v
     (``_sum_pair_by_gather``'s add of device 0's and device 1's partial rows), then the causal block mask of slab rows
     ``start`` .. added (:func:`block_mask`'s values; binary_ng's NearestEven SFPU add both times)."""
 
+    tiles = len(partials_a)
+    if tiles < 1 or len(partials_b) != tiles:
+        raise ValueError(f"score merge takes one A and one B output per query tile, got {tiles} and {len(partials_b)}")
+    _same_partials(partials_a, partials_b)
+    rows = tiles * SCORE_TILE_ROWS
+    mesh = position.device()
+    out = fp.allocate((1, 1, rows, width), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, mesh)
+    zero, hidden = _mask_bits(value)
+    # the partials are one shape, dtype and layout (_same_partials): the first one's key stands for all of them
+    key = ("qsa_slab.score_merge", tiles, width, hidden, *(fp.tensor_key(t) for t in (partials_a[0], position, out)))
+    tensors = (*partials_a, *partials_b, position, out)
+
+    def build(*args):
+        a, b = args[:tiles], args[tiles : 2 * tiles]
+        return _score_merge_program(a, b, *args[2 * tiles :], width=width, zero=zero, hidden=hidden)
+
+    return fp.launch(key, build, tensors, (int(start),))
+
+
+def _same_partials(partials_a, partials_b) -> None:
+    """Every partial has the first one's shape, padded shape, dtype and layout (ttnn Shape compares by value, cheaply:
+    the full check, :func:`_expect_partials`, runs once per plan)."""
+
+    first = partials_a[0]
+    shape, padded, dtype, layout = first.shape, first.padded_shape, first.dtype, first.layout
+    for tensor in (*partials_a, *partials_b):
+        if not (
+            tensor.shape == shape and tensor.padded_shape == padded and tensor.dtype == dtype and tensor.layout == layout
+        ):
+            _expect_partials(partials_a, partials_b, int(shape[-1]))  # raises with the details
+            raise ValueError("qsa_slab partial scores must share one shape, dtype and layout")
+
+
+def _score_merge_program(partials_a, partials_b, position, out, start, *, width, zero, hidden):
     _expect_partials(partials_a, partials_b, width)
     _expect_u32_rows(position, 1, "position")
     tiles = len(partials_a)
@@ -219,8 +269,6 @@ def score_merge_slab(partials_a, partials_b, position, start: int, width: int, v
     items = score_work(chunks, rows, gx * gy)
     work = [fp.CoreWork(ttnn.CoreCoord(i // gy, i % gy), c, n) for i, (c, n, _, _) in enumerate(items)]
     cores = fp.core_rectangle(work, mesh)
-    out = fp.allocate((1, 1, rows, width), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, mesh)
-    zero, hidden = _mask_bits(value)
     page = SCORE_CHUNK * 2
     depth = 2
     cbs = [
@@ -253,9 +301,7 @@ def score_merge_slab(partials_a, partials_b, position, start: int, width: int, v
         [(w.core, [out.buffer_address(), rows, c, n, r, k]) for w, (c, n, r, k) in zip(work, items)],
         SCORE_DEFINES,
     )
-    return fp.run_program(
-        [*partials_a, *partials_b, position, out], fp.program_descriptor([reader, compute, writer], cbs=cbs)
-    )
+    return fp.program_descriptor([reader, compute, writer], cbs=cbs)
 
 
 def score_merge_slab_composed(partials_a, partials_b, position, start: int, width: int, value: float):

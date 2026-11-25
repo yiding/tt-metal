@@ -90,6 +90,16 @@ def norm(residual, gathered_stats, gamma_rows, *, epsilon: float = EPS):
     ``[1, 1, rows, 4 * H/TP]`` bf16 DRAM. ``gamma_rows`` is the module's ``norm_scale_rows`` ([1, 4, 32, H/TP] fp32)."""
 
     rows = slab_rows(residual)
+    mesh = residual.device()
+    out = fp.allocate((1, 1, rows, FLAT_WIDTH), BF16, ttnn.TILE_LAYOUT, mesh)
+    tensors = (residual, gathered_stats, gamma_rows, out)
+    key = ("gr_slab.norm", rows, _bits(epsilon), *(fp.tensor_key(t) for t in tensors))
+    fp.launch(key, lambda *args: _norm_program(*args, rows=rows, epsilon=epsilon), tensors)
+    out.update_tensor_topology(residual.tensor_topology())  # generic_op leaves the allocation's placement
+    return out
+
+
+def _norm_program(residual, gathered_stats, gamma_rows, out, *, rows, epsilon):
     row_tiles = rows // TILE
     _expect(residual, (1, BRANCHES, rows, LOCAL_HIDDEN), BF16, "residual")
     _expect(gathered_stats, (1, BRANCHES, rows, TILE * STATS_TILES), BF16, "gathered stats")
@@ -100,7 +110,6 @@ def norm(residual, gathered_stats, gamma_rows, *, epsilon: float = EPS):
     col_tiles = HIDDEN_TILES // col_blocks
     work = fp.split_work(BRANCHES * col_blocks * row_tiles, mesh)
     cores = fp.core_rectangle(work, mesh)
-    out = fp.allocate((1, 1, rows, FLAT_WIDTH), BF16, ttnn.TILE_LAYOUT, mesh)
     cbs = [
         fp.cb_descriptor(0, BF16, TILE_BF16, 2 * BLOCK, cores),
         fp.cb_descriptor(1, BF16, TILE_BF16, 2 * STATS_TILES, cores),
@@ -157,11 +166,7 @@ def norm(residual, gathered_stats, gamma_rows, *, epsilon: float = EPS):
         [(w.core, [out.buffer_address(), w.start, w.count]) for w in work],
         named=dict(named, cb_out=16, flat_tiles=FLAT_TILES),
     )
-    fp.run_program(
-        [residual, gathered_stats, gamma_rows, out], fp.program_descriptor([reader, compute, writer], cbs=cbs)
-    )
-    out.update_tensor_topology(residual.tensor_topology())  # generic_op leaves the allocation's placement
-    return out
+    return fp.program_descriptor([reader, compute, writer], cbs=cbs)
 
 
 def gate(up_flat, normalized):
@@ -169,13 +174,22 @@ def gate(up_flat, normalized):
     bf16 DRAM from the flat up projection and normalized rows ``[1, 1, rows, 4 * H/TP]``."""
 
     rows = slab_rows(up_flat)
+    mesh = up_flat.device()
+    out = fp.allocate((1, 1, rows, LOCAL_HIDDEN), BF16, ttnn.TILE_LAYOUT, mesh)
+    tensors = (up_flat, normalized, out)
+    key = ("gr_slab.gate", rows, *(fp.tensor_key(t) for t in tensors))
+    fp.launch(key, lambda *args: _gate_program(*args, rows=rows), tensors)
+    out.update_tensor_topology(up_flat.tensor_topology())
+    return out
+
+
+def _gate_program(up_flat, normalized, out, *, rows):
     _expect(up_flat, (1, 1, rows, FLAT_WIDTH), BF16, "up projection")
     _expect(normalized, (1, 1, rows, FLAT_WIDTH), BF16, "normalized rows")
     mesh = up_flat.device()
     units = (rows // TILE) * HIDDEN_TILES
     work = fp.split_work(units, mesh)
     cores = fp.core_rectangle(work, mesh)
-    out = fp.allocate((1, 1, rows, LOCAL_HIDDEN), BF16, ttnn.TILE_LAYOUT, mesh)
     cbs = [
         fp.cb_descriptor(10, BF16, TILE_BF16, 2 * BRANCHES, cores),
         fp.cb_descriptor(11, BF16, TILE_BF16, 1, cores),
@@ -214,9 +228,7 @@ def gate(up_flat, normalized):
         [(w.core, [out.buffer_address(), w.start, w.count]) for w in work],
         named={"cb_out": 18},
     )
-    fp.run_program([up_flat, normalized, out], fp.program_descriptor([reader, compute, writer], cbs=cbs))
-    out.update_tensor_topology(up_flat.tensor_topology())
-    return out
+    return fp.program_descriptor([reader, compute, writer], cbs=cbs)
 
 
 # The composed chains, as Qwen38TTNNGatedResidual.read_rows runs them on a slab (the tests' reference).

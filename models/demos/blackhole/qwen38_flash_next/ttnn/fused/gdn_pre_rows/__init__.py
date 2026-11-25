@@ -617,10 +617,32 @@ def run(
     chunks = rows_total // TILE
     if not 1 <= int(rows) <= rows_total:
         raise ValueError(f"rows must be in [1, {rows_total}], got {rows}")
-    _check(projected, (1, 1, projected_rows, PROJECTION_WIDTH), BF16, "gdn_pre_rows projection")
-    _check(history, (1, 1, TILE, QKV_WIDTH), BF16, "gdn_pre_rows history")
     if len(taps) != CONV_KERNEL:
         raise ValueError(f"gdn_pre_rows takes {CONV_KERNEL} conv taps, got {len(taps)}")
+    tensors = (projected, history, *taps, constants, selects, scalars, q_c, k_c, v, beta_c, g_c, sig)
+    # the descriptor is built once per key (fp.launch); rows and row_base are its per-launch words
+    key = ("gdn_pre_rows", chunks, group_b_cores, bool(token_major_gates), bool(chain_softplus))
+    key += tuple(fp.tensor_key(t) for t in tensors)
+
+    def build(*args):
+        return _program(*args[:2], args[2 : 2 + CONV_KERNEL], *args[2 + CONV_KERNEL :], chunks=chunks,
+                        group_b_cores=group_b_cores, token_major_gates=token_major_gates,
+                        chain_softplus=chain_softplus)
+
+    fp.launch(key, build, tensors, (int(rows), int(row_base)))
+    return q_c, k_c, v, beta_c, g_c, sig
+
+
+def _program(
+    projected, history, taps, constants, selects, scalars, q_c, k_c, v, beta_c, g_c, sig, rows, row_base, *, chunks,
+    group_b_cores, token_major_gates, chain_softplus,
+):
+    """:func:`run`'s ProgramDescriptor (``rows`` / ``row_base`` and the addresses are plan slots in a plan build)."""
+
+    projected_rows = int(projected.shape[-2])
+    rows_total = chunks * TILE
+    _check(projected, (1, 1, projected_rows, PROJECTION_WIDTH), BF16, "gdn_pre_rows projection")
+    _check(history, (1, 1, TILE, QKV_WIDTH), BF16, "gdn_pre_rows history")
     for index, tap in enumerate(taps):
         _check(tap, (1, 1, 1, QKV_WIDTH), BF16, f"gdn_pre_rows conv tap {index}")
     _check(constants, (1, CONST_TILES, TILE, TILE), FP32, "gdn_pre_rows constants")
@@ -649,15 +671,15 @@ def run(
         *(tap.buffer_address() for tap in taps),
         selects.buffer_address(),
         scalars.buffer_address(),
-        int(rows),
-        int(row_base),
+        rows,
+        row_base,
     ]
     writer_a_cta = [chunks, *fp.accessor_args(q_c), *fp.accessor_args(k_c), *fp.accessor_args(v)]
-    writer_a_addrs = [q_c.buffer_address(), k_c.buffer_address(), v.buffer_address(), int(rows)]
+    writer_a_addrs = [q_c.buffer_address(), k_c.buffer_address(), v.buffer_address(), rows]
     reader_b_cta = [*fp.accessor_args(projected), *fp.accessor_args(constants)]
-    reader_b_addrs = [projected.buffer_address(), constants.buffer_address(), int(row_base)]
+    reader_b_addrs = [projected.buffer_address(), constants.buffer_address(), row_base]
     writer_b_cta = [chunks, *fp.accessor_args(beta_c), *fp.accessor_args(g_c), *fp.accessor_args(sig)]
-    writer_b_addrs = [beta_c.buffer_address(), g_c.buffer_address(), sig.buffer_address(), int(rows)]
+    writer_b_addrs = [beta_c.buffer_address(), g_c.buffer_address(), sig.buffer_address(), rows]
 
     cbs = [
         fp.cb_descriptor(index, dtype, fp.TILE_BYTES[dtype], pages, split.a_cores if group == "A" else split.b_cores)
@@ -716,9 +738,7 @@ def run(
             named=NAMED_ARGS,
         ),
     ]
-    io = [projected, history, *taps, constants, selects, scalars, q_c, k_c, v, beta_c, g_c, sig]
-    fp.run_program(io, fp.program_descriptor(kernels, cbs))
-    return q_c, k_c, v, beta_c, g_c, sig
+    return fp.program_descriptor(kernels, cbs)
 
 
 # ------------------------------------------------------------------------------------------------ the oracles

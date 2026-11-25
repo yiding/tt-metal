@@ -145,10 +145,9 @@ def gr_write(block_output, residual, injection, *, memory_config=ttnn.DRAM_MEMOR
     output = fp.allocate((1, BRANCHES, rows, LOCAL_HIDDEN), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh, memory_config)
     grid = mesh.compute_with_storage_grid_size()
     cores = min(UNITS * row_tiles_of(residual), grid.x * grid.y)
-    fp.run_program(
-        [block_output, residual, injection, output],
-        gr_write_program(block_output, residual, injection, output, cores=cores),
-    )
+    tensors = (block_output, residual, injection, output)
+    key = ("gr_write", cores, *(fp.tensor_key(t) for t in tensors))
+    fp.launch(key, lambda *args: gr_write_program(*args, cores=cores), tensors)
     output.update_tensor_topology(residual.tensor_topology())  # generic_op leaves the allocation's placement
     return output
 

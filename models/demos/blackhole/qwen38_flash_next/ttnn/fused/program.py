@@ -146,8 +146,14 @@ def core_rectangle(work: Sequence[CoreWork], mesh=None) -> ttnn.CoreRangeSet:
     return core_set(work)
 
 
-def accessor_args(tensor) -> list[int]:
+def tensor_accessor_args(tensor) -> list[int]:
+    """The TensorAccessor compile-time args of a device tensor (the one place that asks ttnn; tests replace it)."""
+
     return list(ttnn.TensorAccessorArgs(tensor).get_compile_time_args())
+
+
+def accessor_args(tensor) -> list[int]:
+    return tensor_accessor_args(tensor._tensor if type(tensor) is AddressProxy else tensor)
 
 
 def cb_descriptor(index: int, dtype, page_bytes: int, pages: int, cores: ttnn.CoreRangeSet) -> ttnn.CBDescriptor:
@@ -164,18 +170,42 @@ def _named(named_compile_time_args) -> list[tuple[str, int]]:
 
 
 def _kernel(source, cores, compile_time_args, runtime_args, defines, config, named=()) -> ttnn.KernelDescriptor:
-    """``named`` = named compile-time args (``get_named_compile_time_arg_val`` in the kernel), a dict or pairs."""
+    """``named`` = named compile-time args (``get_named_compile_time_arg_val`` in the kernel), a dict or pairs.
 
-    return ttnn.KernelDescriptor(
+    Inside a plan build (:class:`ProgramPlan`) a runtime arg may be a :class:`Slot`: it is built as 0 and recorded,
+    and every launch of the plan writes its value in place."""
+
+    slots = []
+    try:
+        values = [(core, [int(a) for a in args]) for core, args in runtime_args]
+    except TypeError:
+        values = []
+        for core, args in runtime_args:
+            words = []
+            for index, a in enumerate(args):
+                if type(a) is Slot:
+                    slots.append((core, index, a))
+                    words.append(0)
+                else:
+                    words.append(int(a))
+            values.append((core, words))
+        if not slots:
+            raise
+    kernel = ttnn.KernelDescriptor(
         kernel_source=source,
         source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
         core_ranges=cores,
         compile_time_args=[int(a) for a in compile_time_args],
         named_compile_time_args=_named(named),
         defines=list(defines),
-        runtime_args=[(core, [int(a) for a in args]) for core, args in runtime_args],
+        runtime_args=values,
         config=config,
     )
+    if slots:
+        if _recording is None:
+            raise TypeError(f"{source}: a runtime-arg Slot outside a plan build")
+        _recording[id(kernel)] = (kernel, slots)
+    return kernel
 
 
 def reader_kernel(source, cores, compile_time_args, runtime_args, defines=(), named=()) -> ttnn.KernelDescriptor:
@@ -226,6 +256,11 @@ def semaphore_descriptor(id: int, cores: ttnn.CoreRangeSet, initial: int = 0) ->
 
 
 def program_descriptor(kernels: Sequence, cbs: Sequence = (), semaphores: Sequence = ()) -> ttnn.ProgramDescriptor:
+    """The ProgramDescriptor; inside a plan build the template :class:`ProgramPlan` keeps (the kernel objects with
+    their recorded slots, the CBs and semaphores) instead."""
+
+    if _recording is not None:
+        return _Template(list(kernels), list(cbs), list(semaphores))
     return ttnn.ProgramDescriptor(kernels=list(kernels), semaphores=list(semaphores), cbs=list(cbs))
 
 
@@ -307,3 +342,257 @@ def run_program(io_tensors: Sequence, descriptor, *, meta: FusedProgramMeta | No
     if meta is not None:
         restamp_outputs(meta.outputs, io_tensors, result)
     return result
+
+
+# ---------------------------------------------------------------- launch plans (host descriptor cache)
+#
+# A fused program's descriptor is a pure function of its shapes, dtypes, memory layouts, the grid and a few integers;
+# per launch only the buffer addresses (and per-launch integers such as a pass index or a row base) change. Building it
+# from Python costs ~0.1-4 ms per launch (the per-core runtime-arg lists, ~110 us per kernel), which the prefill pays
+# thousands of times per prompt. A plan builds it ONCE per key with the builder's own code, the addresses and the
+# per-launch integers replaced by :class:`Slot` placeholders, records where each slot landed, and per launch writes
+# only those words in place (a few hundred nanobind stores) before handing generic_op a copy of the descriptor.
+# The program bits are the builder's: the cached descriptor equals a fresh build word for word (``QWEN38_FUSED_PLANS=
+# check`` asserts it on every launch; tests/test_fused_plans_no_device.py on representative shapes).
+
+PLANS_ENV = "QWEN38_FUSED_PLANS"  # on (default) | off (build every launch, the uncached path) | check
+PLANS_MAX = 4096
+plan_stats = {"built": 0, "hits": 0, "checked": 0}
+_PLANS: dict = {}
+_recording: dict | None = None
+
+
+def plans_mode() -> str:
+    import os
+
+    mode = os.environ.get(PLANS_ENV, "on")
+    if mode not in ("on", "off", "check"):
+        raise ValueError(f"{PLANS_ENV} must be on, off or check, got {mode!r}")
+    return mode
+
+
+def clear_plans() -> None:
+    _PLANS.clear()
+
+
+class Slot:
+    """A per-launch runtime-arg word in a plan build: ``values[index] * scale + offset`` of the launch.
+
+    It takes integer ``+``, ``-`` and ``*`` (an address plus an offset, a pass index times a stride) and nothing else:
+    a comparison, ``int()`` or a truth test raises, so a builder that branches on a per-launch value fails its plan
+    build instead of baking one launch's branch into the plan (that value belongs in the key)."""
+
+    __slots__ = ("index", "scale", "offset")
+
+    def __init__(self, index: int, scale: int = 1, offset: int = 0):
+        self.index, self.scale, self.offset = index, scale, offset
+
+    def _int(self, other) -> int:
+        if type(other) is not int:
+            raise TypeError(f"a plan slot only takes integer arithmetic, got {type(other).__name__}")
+        return other
+
+    def __add__(self, other):
+        return Slot(self.index, self.scale, self.offset + self._int(other))
+
+    __radd__ = __add__
+
+    def __sub__(self, other):
+        return Slot(self.index, self.scale, self.offset - self._int(other))
+
+    def __mul__(self, other):
+        k = self._int(other)
+        return Slot(self.index, self.scale * k, self.offset * k)
+
+    __rmul__ = __mul__
+
+    def __bool__(self):
+        raise TypeError("a plan slot has no truth value (a per-launch value cannot steer the build)")
+
+    def __eq__(self, other):
+        raise TypeError("a plan slot cannot be compared (a per-launch value cannot steer the build)")
+
+    __ne__ = __lt__ = __le__ = __gt__ = __ge__ = __eq__
+    __hash__ = object.__hash__
+
+    def __repr__(self):
+        return f"Slot({self.index}, {self.scale}, {self.offset})"
+
+
+class AddressProxy:
+    """A tensor in a plan build: everything is the tensor's but ``buffer_address()``, which is the tensor's slot."""
+
+    __slots__ = ("_tensor", "_slot")
+
+    def __init__(self, tensor, slot: Slot):
+        self._tensor, self._slot = tensor, slot
+
+    def buffer_address(self):
+        return self._slot
+
+    def __getattr__(self, name):
+        return getattr(self._tensor, name)
+
+
+class _Template:
+    __slots__ = ("kernels", "cbs", "semaphores")
+
+    def __init__(self, kernels, cbs, semaphores):
+        self.kernels, self.cbs, self.semaphores = kernels, cbs, semaphores
+
+
+class ProgramPlan:
+    """One program's descriptor with its per-launch words located: :meth:`descriptor` writes a launch's values into
+    them (only those that changed since the last launch) and returns a ProgramDescriptor (a copy: generic_op's
+    attributes never alias the plan)."""
+
+    def __init__(self, build, tensors, scalar_count: int, *, mesh=None):
+        global _recording
+        if _recording is not None:
+            raise RuntimeError("nested plan builds")
+        count = len(tensors)
+        proxies = [AddressProxy(t, Slot(i)) for i, t in enumerate(tensors)]
+        slots = [Slot(count + i) for i in range(scalar_count)]
+        _recording = {}
+        try:
+            template = build(*proxies, *slots)
+            recorded = _recording
+        finally:
+            _recording = None
+        if type(template) is not _Template:
+            raise TypeError(f"a plan build must return fp.program_descriptor(...), got {type(template).__name__}")
+        self.kernels, self.cbs, self.semaphores = template.kernels, template.cbs, template.semaphores
+        self.mesh = mesh  # pins the mesh while its plans live (the key holds its id)
+        groups: dict[int, list] = {}
+        for kernel in self.kernels:
+            entry = recorded.pop(id(kernel), None)
+            if entry is None:
+                continue
+            view, vectors = kernel.runtime_args, {}
+            for core, index, slot in entry[1]:
+                xy = (int(core.x), int(core.y))
+                vector = vectors.get(xy)
+                if vector is None:
+                    vector = vectors[xy] = view[xy[0]][xy[1]]
+                groups.setdefault(slot.index, []).append((vector, index, slot.scale, slot.offset))
+        if recorded:
+            raise RuntimeError("a plan build made kernels with slots it did not put in the program")
+        self.groups = sorted(groups.items())
+        self.last = [None] * (count + scalar_count)
+
+    def descriptor(self, values) -> ttnn.ProgramDescriptor:
+        last = self.last
+        for index, patches in self.groups:
+            value = values[index]
+            if value == last[index]:
+                continue
+            last[index] = None  # a failed store below leaves the words unknown: rewrite them all next time
+            for vector, arg, scale, offset in patches:
+                vector[arg] = value * scale + offset
+            last[index] = value
+        return ttnn.ProgramDescriptor(kernels=self.kernels, semaphores=self.semaphores, cbs=self.cbs)
+
+
+def tensor_key(tensor) -> tuple:
+    """What a builder may read of a tensor besides its address: shape, padded shape, dtype, layout and its
+    TensorAccessor compile-time args (the memory layout). ttnn Shapes hash by value (~0.06 us; a tuple() of one costs
+    ~1 us)."""
+
+    return (tensor.shape, tensor.padded_shape, tensor.dtype, tensor.layout, tuple(tensor_accessor_args(tensor)))
+
+
+def launch(key: tuple, build, tensors: Sequence, scalars: Sequence = (), *, io: Sequence | None = None, meta=None):
+    """Run ``build(*tensors, *scalars)``'s program from the plan cached under ``key``.
+
+    ``build`` is the program builder (it returns ``fp.program_descriptor(...)``): it may read anything of ``tensors``
+    but their addresses, and use ``scalars`` only as runtime-arg words (the plan build passes Slots for both).
+    ``key`` must hold everything else the build reads: the caller's name, the integers it branches on and
+    :func:`tensor_key` of every tensor (the mesh's id is added). ``io`` is generic_op's tensor list (default
+    ``tensors``); ``meta`` as :func:`run_program`'s."""
+
+    io = tensors if io is None else io
+    mode = plans_mode()
+    if mode == "off":
+        return run_program(io, build(*tensors, *scalars), meta=meta)
+    mesh = tensors[0].device()
+    key = (id(mesh), *key)
+    plan = _PLANS.get(key)
+    if plan is None:
+        if len(_PLANS) >= PLANS_MAX:
+            _PLANS.clear()
+        plan = _PLANS[key] = ProgramPlan(build, tensors, len(scalars), mesh=mesh)
+        plan_stats["built"] += 1
+    else:
+        plan_stats["hits"] += 1
+    values = [t.buffer_address() for t in tensors]
+    values.extend(int(s) for s in scalars)
+    descriptor = plan.descriptor(values)
+    if mode == "check":
+        expected = describe(build(*tensors, *scalars))
+        if describe(descriptor) != expected:
+            raise RuntimeError(f"fused plan {key[1:2]}: the cached descriptor differs from a fresh build")
+        plan_stats["checked"] += 1
+    return run_program(io, descriptor, meta=meta)
+
+
+def _ranges(core_ranges) -> tuple:
+    return tuple(
+        (int(r.start.x), int(r.start.y), int(r.end.x), int(r.end.y)) for r in core_ranges.ranges()
+    )
+
+
+def _fields(obj) -> tuple:
+    names = sorted(n for n in dir(obj) if not n.startswith("_"))
+    out = [type(obj).__name__]
+    for name in names:
+        value = getattr(obj, name)
+        if callable(value):
+            continue
+        if hasattr(value, "__len__") and not isinstance(value, str):
+            value = tuple(str(v) for v in value)
+        out.append((name, str(value)))
+    return tuple(out)
+
+
+def describe(descriptor) -> tuple:
+    """Everything of a ProgramDescriptor generic_op consumes, as plain values (kernels with every core's runtime args,
+    CBs, semaphores), for equality checks."""
+
+    kernels = []
+    for kernel in descriptor.kernels:
+        ranges = _ranges(kernel.core_ranges)
+        view, per_core = kernel.runtime_args, []
+        for x0, y0, x1, y1 in ranges:
+            for x in range(x0, x1 + 1):
+                for y in range(y0, y1 + 1):
+                    try:
+                        per_core.append(((x, y), tuple(view[x][y])))
+                    except (IndexError, ValueError, KeyError):
+                        pass
+        if len(per_core) != len(view):
+            raise RuntimeError(f"{kernel.kernel_source}: runtime args on cores outside its core ranges")
+        kernels.append(
+            (
+                kernel.kernel_source,
+                str(kernel.source_type),
+                ranges,
+                tuple(kernel.compile_time_args),
+                tuple((str(n), int(v)) for n, v in kernel.named_compile_time_args),
+                tuple((str(n), str(v)) for n, v in kernel.defines),
+                tuple(sorted(per_core)),
+                tuple(kernel.common_runtime_args),
+                _fields(kernel.config),
+            )
+        )
+    cbs = tuple(
+        (
+            int(cb.total_size),
+            _ranges(cb.core_ranges),
+            tuple((int(f.buffer_index), int(f.data_format_as_uint8), int(f.page_size)) for f in cb.format_descriptors),
+        )
+        for cb in descriptor.cbs
+    )
+    semaphores = tuple(
+        (int(s.id), _ranges(s.core_ranges), int(s.initial_value), str(getattr(s, "core_type", ""))) for s in descriptor.semaphores
+    )
+    return tuple(kernels), cbs, semaphores

@@ -724,6 +724,18 @@ def register_routed_rows(name: str, fn: Callable[..., Any]) -> None:
     _ROUTED_ROWS[name] = fn
 
 
+def _routed_rows_grouped(moe, full_hidden, routing, packed_w0_w1, packed_w2, slabs):
+    """T2's grouped-GEMM form (``fused/moe_grouped``): the row group's experts each streamed once, bit for bit this
+    seam's moe_compute form; groups under 4096 rows keep the moe_compute form."""
+
+    from models.demos.blackhole.qwen38_flash_next.ttnn.fused.moe_grouped import seam
+
+    return seam.routed_rows(moe, full_hidden, routing, packed_w0_w1, packed_w2, slabs)
+
+
+register_routed_rows("moe_grouped", _routed_rows_grouped)
+
+
 def routed_rows_impl(environ=None) -> Callable[..., Any]:
     """The routed-rows implementation ``QWEN38_ROW_GROUP_ROUTED`` names (default ``moe_compute``)."""
 

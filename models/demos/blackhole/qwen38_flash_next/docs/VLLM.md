@@ -50,7 +50,7 @@ bash "$MODEL/tools/qwen38_vllm_serve.sh" --tp 2 serve --served-model-name q38fn 
 | live T / M | | with `VLLM_SERVER_DEV_MODE=1`: `curl -X POST :PORT/collective_rpc -d '{"method": "tt_decode_interleave", "kwargs": {"long_prefill_token_threshold": "4096", "decode_steps": "2"}}'` |
 | `host_gib` (in `--kv-transfer-config`) | 32 | host RAM for the swap's entries. It is reserved (allocated and pinned) at start-up. A block takes 53.5 MB of host RAM at TP2 (both cards), and a state 119 MB. |
 | `--speculative-config` MTP 4 | off | MTP drafting, see the README. At seqs 2 the lanes speculate together; logprobs requests speculate too. |
-| `QWEN38_QSA_POOL_TOKENS` | 384000 at TP2 | the pool's size in tokens. 524160 holds two full 262k conversations on the device, but it costs resident expert layers (see below). |
+| `QWEN38_QSA_POOL_TOKENS` | 384000 at TP2 | the pool's size in tokens. Set 524160 for true 2 x 262k concurrency: both conversations stay on the device to 262k, at the cost of two resident expert layers (see below). |
 | `QWEN38_VLLM_PREFIX_CACHING` | 0 | vLLM's prefix caching. Do not combine it with the host swap: the connector refuses a launch that has prefix caching on. |
 
 ## Measured (TP2, 2026-11-24, tt-metal 1c0ad821 + plugin 7c5adb24)
@@ -83,7 +83,11 @@ free up, in 0.17-0.22 s (+0.3 s lane admission), against about 80 s to prefill i
 bitwise those of the request served alone, at MTP off and at MTP 4.
 
 A third conversation arriving while two run waits in vLLM's queue (`--max-num-seqs 2`) until one of them ends; it is
-not a preemption trigger.
+not a preemption trigger. With three conversations taking turns (the five-turn pair above plus a third with a 100k
+and a 130k turn, on the one-prefill scheduler): all 12 turns bitwise equal to alone at MTP off and at MTP 4, a
+running conversation's longest pause 4.4 / 4.8 s. A turn's TTFT is then its wait for a running slot and for the
+prompt prefilling ahead of it, plus its own prefill: the 195k turn of the second conversation waited 40 s for the
+third conversation's request to end, then took 26.5 s (alone 26.2 s; 28.2 vs 27.9 s at MTP 4).
 
 **Two full 262k conversations on the device** (`QWEN38_QSA_POOL_TOKENS=524160`, MTP off): `resident_count` 22.
 Both conversations run together to 249k (fifth turns' TTFT 32.5 / 33.8 s, against 64.3 / 67.4 s serialised at the
@@ -104,26 +108,27 @@ did not re-pin on every prompt.
 
 ## Known limits
 
-- **Two prompts prefilling at once.** The interleaved prefill keeps one prompt under way at a time. When vLLM
-  schedules chunks of two prompts in the same steps (two conversations' next turns starting while neither has
-  finished prefilling, e.g. a third conversation's turn and a running one's next turn), the prompt whose last chunk
-  comes first takes the chain, and the other starts over: its next step computes everything up to its chunk in one
-  go. Measured: one 72.8 s step (77.5 s at MTP 4) for a 194,768-token turn, a 73 s pause in the other conversation's
-  decode, and that turn's TTFT 151 s instead of 26 s. Its tokens are then not bitwise those of the turn served alone
-  (it is a whole prefill from 0, not the host restore plus the rest). Tokens are still produced and nothing fails.
+- **One prompt prefills at a time.** The interleaved prefill places each chunk inside a plan of the whole prompt, so
+  the plugin's scheduler gives a step at most one prefilling request (vllm-tt-plugin with the one-prefill rule,
+  `q38fn/2prefill` 5f5790df or later). A prompt that arrives while another is prefilling waits until that prefill is
+  done, while the running conversations keep decoding between the chunks. Without the rule two prompts chunked in
+  the same steps made one of them start over in a single step (73 s at 195k, a 73 s pause in the other
+  conversation's decode, and tokens no longer bitwise those of the turn served alone).
 - **Pool size.** At the default 384,000-token pool two conversations fit together up to about 190k each. Past that a
   turn waits for the other conversation's request to end, and a running request can be preempted (saved to host RAM
-  and restored when the other ends, see above). `QWEN38_QSA_POOL_TOKENS=524160` holds both at 262k at the cost of two
-  resident expert layers (22 instead of 24: about 2-3 ms/token and 2 s per 54k of prefill).
+  and restored when the other ends, see above). The default stays 384,000. For true 2 x 262k concurrency set
+  `QWEN38_QSA_POOL_TOKENS=524160`: both conversations then stay on the device to 262k, at the cost of two resident
+  expert layers (22 instead of 24: about 2-3 ms/token of decode and about 2 s per 54k of prefill; measured above).
 - **MTP takes resident layers.** With MTP 4 `resident_count` is 21 instead of 24.
 - **Pinned host memory.** The swap's entries and the offloaded experts share the pinned-memory LRU, and 56 GiB is
   less than both together. The first prompt after start-up was 1.4 s slower than at 72 GiB, most likely evicting
   the oldest pinned buffers (the swap entries pinned at start-up), which re-pin when a save next uses them.
   A larger `TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES` (72 GiB) avoids it, host RAM permitting.
 - **Shared prefixes are not bitwise.** Prompt-end points are global: a request whose prompt starts with another
-  request's whole prompt loads that point and prefills only the rest. Prefilling from a different split point is
-  not bitwise, so such a request's tokens can differ from the same request on a fresh server (seen at token 54 of a
-  greedy 64-token probe).
+  request's whole prompt loads that point and prefills only the rest. The output is correct, but it is not bitwise
+  that of the same request on a cold server, because the prefill is split at a different point (seen at token 54 of
+  a greedy 64-token probe in the soak). A conversation's own next turn is not affected: it loads its own last turn's
+  point and stays bitwise its alone reference.
 - **A third conversation** waits in vLLM's queue while two run (`--max-num-seqs 2`). Raising `--max-num-seqs` to 3-4
   shares the same pool.
 - **Images** are served, but a request with an image never loads a host point (it prefills in full).

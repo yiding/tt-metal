@@ -41,7 +41,7 @@ BF16, FP32 = ttnn.bfloat16, ttnn.float32
 TILE_BF16, TILE_FP32 = fp.TILE_BYTES[BF16], fp.TILE_BYTES[FP32]
 KERNELS = {
     name: fp.kernel_source(NAME, f"{name}.cpp")
-    for name in ("ws_reader", "ws_compute", "ws_writer", "nd_reader", "nd_compute", "nd_writer")
+    for name in ("ws_reader", "ws_compute", "ws_writer", "nd_reader", "nd_compute", "nd_writer", "lg_reader", "lg_compute", "lg_writer")
 }
 WS_BATCH = 8  # residual tiles per reader push
 STATS_TILES = TP_SIZE  # gathered statistics tiles per (row tile, branch)
@@ -53,6 +53,9 @@ ND_MB = 4  # row tiles per norm_down sub-block (the weight block's reuse)
 ND_K_BLOCK = 8  # K tiles per norm_down block (inside one branch)
 ND_NBLOCK = 4  # tiles per normalize block (gr_slab.norm's)
 ND_SUB_W = 4  # matmul N subblock (four fp32 dest tiles)
+LG_MB = 4  # row tiles per lowrank_gate sub-block
+LG_GROUP = 4  # output columns per lowrank_gate column group (the up matmul's N subblock)
+INJECT_TILE = RANK // TILE
 
 
 def _bits(value: float) -> int:
@@ -259,3 +262,120 @@ def norm_down_composed(
         dtype=ttnn.float32,
     )
     return normalized, partial
+
+
+def lowrank_gate(gathered_partials, normalized, up_weight):
+    """The rest of ``read_rows`` on a row group from the gathered partials ``[TP, 1, rows, 384]`` fp32: the device sum,
+    bf16, SiLU, the up linear and ``gr_slab.gate`` with the normalized rows; the block rows ``[1, 1, rows, H/TP]`` and
+    the injection ``[1, 1, rows, 4]`` (sigmoid x 2 of the injection columns), bf16 DRAM."""
+
+    row_tiles = row_tiles_of(normalized)
+    rows = row_tiles * TILE
+    devices = int(gathered_partials.shape[0])
+    _expect(gathered_partials, (devices, 1, rows, PARTIAL_WIDTH), FP32, "gathered partials")
+    _expect(normalized, (1, 1, rows, FLAT_WIDTH), BF16, "normalized rows")
+    _expect(up_weight, (1, 1, PARTIAL_WIDTH, FLAT_WIDTH), BF16, "up")
+    mesh = normalized.device()
+    work = fp.split_work(row_tiles, mesh)
+    cores = fp.core_rectangle(work, mesh)
+    block = fp.allocate((1, 1, rows, LOCAL_HIDDEN), BF16, ttnn.TILE_LAYOUT, mesh)
+    injection = fp.allocate((1, 1, rows, BRANCHES), BF16, ttnn.TILE_LAYOUT, mesh)
+    mb, grp, nt = LG_MB, LG_GROUP, PARTIAL_TILES
+    cb = dict(
+        cb_pg=0, cb_q=1, cb_lr=2, cb_w=3, cb_nws=4, cb_up=5, cb_zero=6, cb_gate=7, cb_gated=8, cb_inj=16, cb_out=17
+    )
+    cbs = [
+        fp.cb_descriptor(cb["cb_pg"], FP32, TILE_FP32, devices * nt, cores),
+        fp.cb_descriptor(cb["cb_q"], BF16, TILE_BF16, nt, cores),
+        fp.cb_descriptor(cb["cb_lr"], BF16, TILE_BF16, mb * nt, cores),
+        fp.cb_descriptor(cb["cb_w"], BF16, TILE_BF16, 2 * nt * grp, cores),
+        fp.cb_descriptor(cb["cb_nws"], BF16, TILE_BF16, 2 * mb * BRANCHES * grp, cores),
+        fp.cb_descriptor(cb["cb_up"], BF16, TILE_BF16, mb * BRANCHES * grp, cores),
+        fp.cb_descriptor(cb["cb_zero"], BF16, TILE_BF16, 1, cores),
+        fp.cb_descriptor(cb["cb_gate"], BF16, TILE_BF16, BRANCHES, cores),
+        fp.cb_descriptor(cb["cb_gated"], BF16, TILE_BF16, BRANCHES, cores),
+        fp.cb_descriptor(cb["cb_inj"], BF16, TILE_BF16, 2, cores),
+        fp.cb_descriptor(cb["cb_out"], BF16, TILE_BF16, 2 * grp, cores),
+    ]
+    named = dict(
+        cb,
+        hidden_tiles=HIDDEN_TILES,
+        n_tiles=nt,
+        k_tiles=nt,
+        branches=BRANCHES,
+        row_tiles=row_tiles,
+        group=grp,
+        mb=mb,
+        devices=devices,
+        inject=INJECT_TILE,
+    )
+    reader = fp.reader_kernel(
+        KERNELS["lg_reader"],
+        cores,
+        fp.accessor_args(gathered_partials) + fp.accessor_args(up_weight) + fp.accessor_args(normalized),
+        [
+            (
+                w.core,
+                [
+                    gathered_partials.buffer_address(),
+                    up_weight.buffer_address(),
+                    normalized.buffer_address(),
+                    w.start,
+                    w.count,
+                ],
+            )
+            for w in work
+        ],
+        named=named,
+    )
+    compute = fp.compute_kernel(
+        KERNELS["lg_compute"],
+        cores,
+        [],
+        [(w.core, [w.count]) for w in work],
+        named=named,
+        fp32_dest=True,
+        unpack_to_dest_fp32=(cb["cb_pg"], cb["cb_nws"], cb["cb_up"], cb["cb_gate"]),
+    )
+    writer = fp.writer_kernel(
+        KERNELS["lg_writer"],
+        cores,
+        fp.accessor_args(injection) + fp.accessor_args(block),
+        [(w.core, [injection.buffer_address(), block.buffer_address(), w.start, w.count]) for w in work],
+        named=named,
+    )
+    fp.run_program(
+        [gathered_partials, normalized, up_weight, block, injection],
+        fp.program_descriptor([reader, compute, writer], cbs=cbs),
+    )
+    block.update_tensor_topology(normalized.tensor_topology())
+    injection.update_tensor_topology(normalized.tensor_topology())
+    return block, injection
+
+
+def lowrank_gate_composed(gathered_partials, normalized, up_weight, prefill_dense, *, compute_kernel_config):
+    """The chain (``read_rows`` on a row group after the partial gather)."""
+
+    from .. import gr_slab
+
+    dram = ttnn.DRAM_MEMORY_CONFIG
+    rows = int(normalized.shape[2])
+    reduced = ttnn.experimental.fast_reduce_nc(
+        gathered_partials, dims=[0], output=None, compute_kernel_config=compute_kernel_config, memory_config=dram
+    )
+    reduced_bf16 = ttnn.typecast(reduced, ttnn.bfloat16, memory_config=dram)
+    inject_rows = ttnn.slice(reduced_bf16, (0, 0, 0, RANK), (1, 1, rows, RANK + BRANCHES), memory_config=dram)
+    low_rank = ttnn.silu(reduced_bf16, memory_config=dram)
+    up_flat = prefill_dense.linear(
+        low_rank, up_weight, rows, PARTIAL_WIDTH, FLAT_WIDTH, compute_kernel_config=compute_kernel_config
+    )
+    block = gr_slab.gate(up_flat, normalized)
+    injection = ttnn.multiply(
+        inject_rows,
+        2.0,
+        input_tensor_a_activations=[ttnn.UnaryWithParam(ttnn.UnaryOpType.SIGMOID, 4.0, 0.0)],
+        memory_config=dram,
+    )
+    for t in (reduced, reduced_bf16, inject_rows, low_rank, up_flat):
+        ttnn.deallocate(t)
+    return block, injection

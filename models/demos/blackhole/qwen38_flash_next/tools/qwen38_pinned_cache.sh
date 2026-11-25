@@ -20,7 +20,11 @@
 #   TP2, by the tokens the build allocates per process (allocated context x sequences), measured on q38fn/main
 #   1c0ad821 (two p150): 32k x 1 -> 16 offloaded (32 resident), 32k x 2 -> 18 (30), 262k x 1 -> 21 (27),
 #   262k x 2 -> 24 (24); the buckets in between take the next measured point's count, 131k the 262k one less one.
-#   With MTP the MTP layer's MoE takes a resident slot (+1 offloaded: 32k MTP 31 resident + the MTP layer).
+#   With MTP the build offloads more: the MTP layer's MoE takes a resident slot, and its state and traces take DRAM
+#   that grows with the tokens. Measured (MTP 4; `offloaded_count` of hybrid_expert_residency, out of 49 with the
+#   MTP layer, which stays resident) on q38fn/main 0b4ad575, the same counts on 1c0ad821 where logged:
+#   32k x 1 -> 18 (+2), 32k x 2 -> 21 (+3), 262k x 1 -> 23 (+2), 262k x 2 -> 28 (+4). So one sequence takes +2 at
+#   any context; several take +3 up to 262144 tokens in all (131k x 2 and 3-4 sequences unmeasured) and +4 above.
 #   TP1: every layer (48 backbone + the MTP layer; TP1 keeps ~11 resident at 32k).
 # plus a margin of 2 layers (a residency that moves by a layer or two still fits), rounded up to a GiB; plus the TT
 # host-swap KV connector's host_gib (its host entries are pinned through the same cache); bounded by half the host's
@@ -53,7 +57,15 @@ qwen38_offloaded_layers() {  # TP CONTEXT SEQS MTP -> the build's offloaded MoE 
     else
         offloaded=48
     fi
-    ((mtp)) && offloaded=$((offloaded + 1))
+    if ((mtp)); then
+        if ((seqs <= 1)); then
+            offloaded=$((offloaded + 2))
+        elif ((tokens <= 262144)); then
+            offloaded=$((offloaded + 3))
+        else
+            offloaded=$((offloaded + 4))
+        fi
+    fi
     ((offloaded > 49)) && offloaded=49
     echo "$offloaded"
 }

@@ -100,11 +100,12 @@ stream), `/health` always 200, longest request 63 s, clean shutdown. DRAM and L1
 process's RSS rose from 111.8 to 123.1 GB in the first 11 minutes (while the conversations grew) and by 0.9 GB over
 the remaining 25.
 
-**Pinned host memory.** The serve script sets `TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES` to 24 GiB + `host_gib` at
-TP2 (56 GiB for this launch). One LRU covers every pinned host buffer: the swap's entries (32 GiB, pinned at
-start-up) and the streamed expert layers (about 34 GB for 24 offloaded layers). Against 72 GiB, only the first prompt
-after start-up was slower (+1.4 s on a 4k prompt); later 4k and 32k prompts took the same time, so the expert uploads
-did not re-pin on every prompt.
+**Pinned host memory.** One LRU (`TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES`) covers every pinned host buffer: the
+swap's entries (`host_gib`, pinned at start-up) and the streamed expert layers (1.416 GB per offloaded layer). The
+serve script sizes it from the build (`tools/qwen38_pinned_cache.sh`: the offloaded layers + 2, + `host_gib`): 67 GiB
+for this launch at MTP off (24 offloaded), 72 GiB at MTP 4 (28 offloaded). With a limit below both together (56 GiB
+in the first runs, 68 GiB before the MTP counts were corrected) the first prompt after start-up took about 1.5 s
+longer, and later prompts did not re-pin; at 72 GiB the first 1,064-token prompt takes 2.47 s like the ones after it.
 
 ## Known limits
 
@@ -120,10 +121,9 @@ did not re-pin on every prompt.
   `QWEN38_QSA_POOL_TOKENS=524160`: both conversations then stay on the device to 262k, at the cost of two resident
   expert layers (22 instead of 24: about 2-3 ms/token of decode and about 2 s per 54k of prefill; measured above).
 - **MTP takes resident layers.** With MTP 4 `resident_count` is 21 instead of 24.
-- **Pinned host memory.** The swap's entries and the offloaded experts share the pinned-memory LRU, and 56 GiB is
-  less than both together. The first prompt after start-up was 1.4 s slower than at 72 GiB, most likely evicting
-  the oldest pinned buffers (the swap entries pinned at start-up), which re-pin when a save next uses them.
-  A larger `TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES` (72 GiB) avoids it, host RAM permitting.
+- **Pinned host memory.** The swap's entries and the offloaded experts share the pinned-memory LRU. The serve
+  script's default covers both; an explicit `TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES` below them costs the first
+  prompt after start-up about 1.5 s.
 - **Shared prefixes are not bitwise.** Prompt-end points are global: a request whose prompt starts with another
   request's whole prompt loads that point and prefills only the rest. The output is correct, but it is not bitwise
   that of the same request on a cold server, because the prefill is split at a different point (seen at token 54 of

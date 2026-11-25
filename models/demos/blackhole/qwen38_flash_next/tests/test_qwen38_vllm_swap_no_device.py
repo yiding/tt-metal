@@ -433,7 +433,10 @@ def _wrapper_pinned(tp: int, *args: str, **variables: str) -> int:
         (2, ("--max-model-len", "262080"), {}, 31),  # the 262k build: 21 offloaded
         (2, ("--max-model-len=262080", "--max-num-seqs", "2"), {}, 35),  # the 2 x 262k serve: 24 offloaded
         (2, ("--max-model-len", "262080", "--max-num-seqs", "2", "--kv-transfer-config", HOST_SWAP % ""), {}, 35 + 32),
-        (2, ("--speculative-config", '{"method": "mtp", "num_speculative_tokens": 4}'), {}, 26),  # + the MTP layer
+        (2, ("--speculative-config", '{"method": "mtp", "num_speculative_tokens": 4}'), {}, 27),  # MTP: 18 offloaded
+        # the M4 launch: 2 x 262k, MTP 4, host swap: 28 offloaded + 2, + host_gib 32
+        (2, ("--max-model-len", "262080", "--max-num-seqs", "2", "--kv-transfer-config", HOST_SWAP % "",
+             "--speculative-config", '{"method": "mtp", "num_speculative_tokens": 4}'), {}, 40 + 32),
         (2, (), {"QWEN38_VLLM_MAX_MODEL_LEN": "262080"}, 31),
     ],
 )
@@ -460,11 +463,13 @@ def _pinned_default(*args: str, mem_total_kib: int | None = None) -> tuple[int, 
 
 def test_the_pinned_cache_default_covers_the_builds_offloaded_layers_no_device() -> None:
     """W39: the default pins the build's offloaded MoE layers (1.416 GB each) + 2, rounded up to a GiB, + host_gib,
-    bounded by half the host RAM; the measured residencies (q38fn/main 1c0ad821) fit under it with the margin."""
+    bounded by half the host RAM; the measured residencies fit under it with the margin (MTP off: q38fn/main
+    1c0ad821; MTP 4: 0b4ad575, `offloaded_count` of hybrid_expert_residency)."""
 
     layer = 4 * 353_894_400
-    for (context, seqs, mtp, offloaded) in ((32768, 1, False, 16), (32768, 2, False, 18), (32768, 1, True, 17),
-                                            (262144, 1, False, 21), (262144, 2, False, 24)):
+    for (context, seqs, mtp, offloaded) in ((32768, 1, False, 16), (32768, 2, False, 18), (262144, 1, False, 21),
+                                            (262144, 2, False, 24), (32768, 1, True, 18), (32768, 2, True, 21),
+                                            (262144, 1, True, 23), (262144, 2, True, 28)):
         args = ["--tp", "2", "--context", str(context), "--seqs", str(seqs)] + (["--mtp"] if mtp else [])
         pinned, _ = _pinned_default(*args)
         assert pinned % (1 << 30) == 0 and pinned >= (offloaded + 2) * layer > pinned - (1 << 30)

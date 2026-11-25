@@ -64,9 +64,9 @@ value in the environment wins.
 
 | launch (TP2) | offloaded layers (measured) | default |
 |---|---|---|
-| 32k build | 16 (17 with MTP, 18 at 2 sequences) | 24 GiB (26 MTP, 27 two sequences) |
-| 262k build | 21 | 31 GiB |
-| 2 x 262k serve | 24 | 35 GiB (+ 32 GiB with the host-swap connector) |
+| 32k build | 16; 18 at 2 sequences; MTP 4: 18, 21 at 2 sequences | 24 GiB; 27; MTP 4: 27, 31 |
+| 262k build | 21; MTP 4: 23 | 31 GiB; MTP 4: 35 GiB |
+| 2 x 262k serve | 24; MTP 4: 28 | 35 GiB; MTP 4: 40 GiB (+ 32 GiB with the host-swap connector) |
 | TP1 (any build) | ~37 at 32k | 68 GiB (every layer) |
 
 ### The streamed prefill's host work

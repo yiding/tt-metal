@@ -74,9 +74,9 @@ class Geometry:
 
     __slots__ = ("nv", "np", "placement", "nbuf", "num", "den", "nph", "nx", "receivers", "producers")
 
-    def __init__(self, grid_x: int, grid_y: int, heads: int, chunks: int, v_tiles: int):
+    def __init__(self, grid_x: int, grid_y: int, heads: int, chunks: int, v_tiles: int, fixed_nv=0, fixed_nbuf=0):
         nv, np_, placement, nbuf, _t_fused, _t_phased, _pays, extra_num = _T.chunk_gdn_fused_geometry(
-            grid_x, grid_y, heads, chunks, v_tiles
+            grid_x, grid_y, heads, chunks, v_tiles, fixed_nv=int(fixed_nv), fixed_nbuf=int(fixed_nbuf)
         )
         if nv < 1:
             raise ValueError(f"no fused chunk_gdn geometry fits {heads} heads on a {grid_x}x{grid_y} grid")
@@ -133,13 +133,16 @@ def _core_set(cores) -> ttnn.CoreRangeSet:
     )
 
 
-def run(q_c, k_c, v, g, beta, eye, tril, ones, masks, initial_state, o, final_state, *, scale: float, o_bf16=True):
+def run(
+    q_c, k_c, v, g, beta, eye, tril, ones, masks, initial_state, o, final_state, *, scale: float, o_bf16=True, nv=0, nbuf=0
+):
     """One fused scan launch: ``q_c`` / ``k_c`` ``[H, NC, 32, 128]`` bf16 (q scaled, both normalized), ``v`` the flat
     token-major ``[1, T, H * 128]`` bf16 view, ``g`` / ``beta`` ``[1, T, H]`` fp32, the four chunk constant tiles,
     ``initial_state`` ``[H, 128, 128]`` fp32. Outputs (pre-allocated): ``o`` ``[H, NC, 32, 128]`` (bf16 with
     ``o_bf16``: the post_cast bits; else fp32) and ``final_state`` ``[H, 128, 128]`` fp32, which may be
     ``initial_state`` itself (each receiver reads its V-slice of the initial state once at its start and writes the
-    same slice of the final state at its end)."""
+    same slice of the final state at its end). ``nv`` / ``nbuf`` pin the receivers per head / the hand-off depth in the
+    op's geometry model (0: the model's pick, what the op runs): scheduling only, the arithmetic per tile is the same."""
 
     heads, chunks, chunk_rows, key_dim = (int(d) for d in q_c.shape)
     if chunk_rows != TILE:
@@ -155,10 +158,11 @@ def run(q_c, k_c, v, g, beta, eye, tril, ones, masks, initial_state, o, final_st
     mesh = q_c.device()
     accessors = tuple(tuple(fp.accessor_args(t)) for t in (q_c, k_c, v, g, beta, initial_state, o, final_state))
     key = (id(mesh), heads, chunks, key_dim // TILE, Vt, bool(o_bf16), _bits(scale), g.dtype, beta.dtype, accessors)
+    key += (int(nv), int(nbuf))
     plan = _PLANS.get(key)
     if plan is None:
         plan = _PLANS[key] = _Plan(
-            mesh, heads, chunks, key_dim // TILE, Vt, o_bf16, scale, g.dtype, beta.dtype, accessors
+            mesh, heads, chunks, key_dim // TILE, Vt, o_bf16, scale, g.dtype, beta.dtype, accessors, nv, nbuf
         )
     return plan.launch(q_c, k_c, v, g, beta, eye, tril, ones, masks, initial_state, o, final_state)
 
@@ -172,13 +176,13 @@ class _Plan:
     per-core runtime args with the address words left to :meth:`launch` (the host side of a launch is then only the
     address substitution and the descriptor)."""
 
-    def __init__(self, mesh, heads, chunks, Kt, Vt, o_bf16, scale, g_dtype, beta_dtype, accessors):
+    def __init__(self, mesh, heads, chunks, Kt, Vt, o_bf16, scale, g_dtype, beta_dtype, accessors, fixed_nv, fixed_nbuf):
         Ct = 1
         rows = chunks * TILE
         o_dtype = BF16 if o_bf16 else FP32
         acc_q, acc_k, acc_v, acc_g, acc_beta, acc_s0, acc_o, acc_final = (list(a) for a in accessors)
         grid = mesh.compute_with_storage_grid_size()
-        geo = Geometry(grid.x, grid.y, heads, chunks, Vt)
+        geo = Geometry(grid.x, grid.y, heads, chunks, Vt, fixed_nv, fixed_nbuf)
         NV, nbuf = geo.nv, geo.nbuf
         Vtl = Vt // NV
         rcv_cores, prod_cores = geo.receivers, geo.producers

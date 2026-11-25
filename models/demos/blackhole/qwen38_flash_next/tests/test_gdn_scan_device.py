@@ -8,7 +8,7 @@ Synthetic chunk inputs at the device's head count (TP2: 24 value heads): l2-norm
 flat v, token-major log decays and betas, a random fp32 initial state. Both arms from the same tensors; the core op as
 ``gdn_slab_rows.chunk`` runs it (final state in place). Compared: o (bf16, after the cast), the final state. Also the
 port with ``o_bf16=False`` against the core op's fp32 o (the plain port). ``QWEN38_GDN_SCAN_TIMING=1`` logs the
-synchronized wall time of both arms (mean of 5 after a warm one).
+time of 10 back-to-back launches of each arm (device-bound), twice, alternating.
 
 Run:  QWEN38_FUSED_DEVICE_TEST=1 QWEN38_TP=2 pytest models/demos/blackhole/qwen38_flash_next/tests/test_gdn_scan_device.py
 """
@@ -88,7 +88,7 @@ def _core(mesh, x, rows):
     return output, o16, final
 
 
-def _port(mesh, x, rows, o_bf16):
+def _port(mesh, x, rows, o_bf16, nv=0):
     state = _upload(mesh, x["s0"], ttnn.float32)
     chunks = rows // TILE
     o = ttnn.allocate_tensor_on_device(
@@ -101,7 +101,7 @@ def _port(mesh, x, rows, o_bf16):
     s0 = ttnn.reshape(state, (HEADS, DIM, DIM))
     v = ttnn.reshape(x["v"], (1, rows, HEADS * DIM))
     gdn_scan.run(
-        x["q_c"], x["k_c"], v, x["g"], x["beta"], *x["constants"], s0, o, s0, scale=slab.QK_SCALE, o_bf16=o_bf16
+        x["q_c"], x["k_c"], v, x["g"], x["beta"], *x["constants"], s0, o, s0, scale=slab.QK_SCALE, o_bf16=o_bf16, nv=nv
     )
     return o, state
 
@@ -110,7 +110,7 @@ def _port(mesh, x, rows, o_bf16):
 @pytest.mark.timeout(1800)
 @pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
 @pytest.mark.parametrize("device_params", [GDN_DEVICE_PARAMS], indirect=True)
-@pytest.mark.parametrize("rows", [2048, 8192])
+@pytest.mark.parametrize("rows", [2048, 8192, 16384])
 def test_gdn_scan_bitwise(mesh_device, rows, record_property):
     if TP_SIZE != 2 and TP_SIZE != 1:
         pytest.skip("gdn_scan serves TP1 / TP2 head counts")
@@ -121,6 +121,7 @@ def test_gdn_scan_bitwise(mesh_device, rows, record_property):
 
     port32, state32 = _port(mesh, x, rows, o_bf16=False)
     port16, state16 = _port(mesh, x, rows, o_bf16=True)
+    pinned = {nv: _port(mesh, x, rows, o_bf16=True, nv=nv) for nv in (1, 2)}
     got32 = (_download(port32).reshape(HEADS, rows, DIM), _download(state32))
     got16 = (_download(port16).reshape(HEADS, rows, DIM), _download(state16))
     checks = {
@@ -129,6 +130,9 @@ def test_gdn_scan_bitwise(mesh_device, rows, record_property):
         "bf16 o (cast fused)": (got16[0], ref[1]),
         "final state (cast fused)": (got16[1], ref[2]),
     }
+    for nv, (o_nv, s_nv) in pinned.items():
+        checks[f"bf16 o (nv {nv})"] = (_download(o_nv).reshape(HEADS, rows, DIM), ref[1])
+        checks[f"final state (nv {nv})"] = (_download(s_nv), ref[2])
     ok = True
     for label, (a, b) in checks.items():
         same = a.shape == b.shape and a.dtype == b.dtype and torch.equal(_bits(a), _bits(b))
@@ -139,21 +143,52 @@ def test_gdn_scan_bitwise(mesh_device, rows, record_property):
     assert ok
 
     if os.environ.get("QWEN38_GDN_SCAN_TIMING") == "1":
-        for name, arm in (("core+post_cast", lambda: _core(mesh, x, rows)), ("gdn_scan", lambda: _port(mesh, x, rows, True))):
-            times, host = [], []
-            for _ in range(6):
-                ttnn.synchronize_device(mesh)
-                started = time.perf_counter()
-                result = arm()
-                host.append(time.perf_counter() - started)
-                ttnn.synchronize_device(mesh)
-                times.append(time.perf_counter() - started)
-                for tensor in result:
-                    if tensor.is_allocated():
-                        ttnn.deallocate(tensor)
-            per = 1e3 * sum(times[1:]) / 5 / (rows / 2048)
+        # device-bound: LAUNCHES back-to-back launches on preallocated tensors, one sync at the end (host enqueue of
+        # either arm is well under its device time)
+        launches = 10
+        state = _upload(mesh, x["s0"], ttnn.float32)
+        chunks = rows // TILE
+        o16 = ttnn.allocate_tensor_on_device(
+            ttnn.Shape([HEADS, rows, DIM]), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
+        )
+        o_c = ttnn.allocate_tensor_on_device(
+            ttnn.Shape([HEADS, chunks, TILE, DIM]), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
+        )
+        s0 = ttnn.reshape(state, (HEADS, DIM, DIM))
+        v = ttnn.reshape(x["v"], (1, rows, HEADS * DIM))
+
+        def core():
+            output, _final = slab.chunk(
+                x["q_c"], x["k_c"], x["v"], x["g"], x["beta"], state, x["constants"], rows_total=rows,
+                final_in_place=True,
+            )
+            post.post_cast(output, o16)
+            ttnn.deallocate(output)
+
+        def port(nv=0, nbuf=0):
+            return lambda: gdn_scan.run(
+                x["q_c"], x["k_c"], v, x["g"], x["beta"], *x["constants"], s0, o_c, s0, scale=slab.QK_SCALE, nv=nv,
+                nbuf=nbuf,
+            )
+
+        arms = [("core+post_cast", core), ("gdn_scan", port())]
+        arms += [(f"gdn_scan nv {nv} nbuf {nbuf}", port(nv, nbuf)) for nv in (1, 2) for nbuf in (2, 3, 4)]
+        for name, arm in arms + arms[:2]:
+            try:
+                arm()
+            except Exception as error:  # a pinned geometry that does not fit (L1 / grid)
+                logger.info(f"TP{TP_SIZE} gdn_scan rows {rows} {name}: does not run ({error})")
+                continue
+            ttnn.synchronize_device(mesh)
+            started = time.perf_counter()
+            for _ in range(launches):
+                arm()
+            enqueued = time.perf_counter() - started
+            ttnn.synchronize_device(mesh)
+            total = time.perf_counter() - started
+            per = 1e3 * total / launches / (rows / 2048)
             logger.info(
-                f"TP{TP_SIZE} gdn_scan rows {rows} {name}: {per:.3f} ms per 2048 rows "
-                f"(host enqueue {1e3 * sum(host[1:]) / 5:.3f} ms per call)"
+                f"TP{TP_SIZE} gdn_scan rows {rows} {name}: {per:.3f} ms per 2048 rows back-to-back "
+                f"({1e3 * total / launches:.3f} ms per launch; host enqueue {1e3 * enqueued / launches:.3f} ms)"
             )
             record_property(f"{name}_ms_per_2048", per)

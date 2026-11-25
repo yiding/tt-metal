@@ -82,6 +82,23 @@ def scan_port(environ=None) -> bool:
     raise ValueError(f"{SCAN_ENV} must be port or core, got {raw!r}")
 
 
+SCAN_NV_ENV = "QWEN38_GDN_SCAN_NV"
+DEFAULT_SCAN_NV = 2
+
+
+def scan_nv(environ=None) -> int:
+    """Receivers per head of the span scan (the port's pinned geometry; 0 = the op's cost-model pick). The model picks
+    1 receiver per head from 128 chunks up (106 producers), which measures 0.38-0.40 ms per 2048 rows at 8192 / 16384
+    rows; 2 receivers (82 producers, the model's own pick at 64 chunks) 0.31-0.32 ms (tests/test_gdn_scan_device.py).
+    Scheduling only: the bits are the same (each receiver computes its V-slice of the same tiles)."""
+
+    environ = os.environ if environ is None else environ
+    value = int(str(environ.get(SCAN_NV_ENV, DEFAULT_SCAN_NV)).strip() or 0)
+    if value not in (0, 1, 2, 4):
+        raise ValueError(f"{SCAN_NV_ENV} must be 0, 1, 2 or 4, got {value}")
+    return value
+
+
 def _scan(q_c, k_c, v, g, beta, constants, s0, rows: int, port: bool):
     """The span's recurrence from ``s0`` (``[1, H, 128, 128]`` fp32, final state written in place) to the bf16
     recurrent output ``[H, rows, 128]``. Returns (o16, owner): ``owner`` is the tensor to free once o16 is consumed
@@ -94,7 +111,9 @@ def _scan(q_c, k_c, v, g, beta, constants, s0, rows: int, port: bool):
         o_c = fp.allocate((HEADS, rows // TILE, TILE, HEAD_DIM), BF16, ttnn.TILE_LAYOUT, mesh, dram)
         state = ttnn.reshape(s0, (HEADS, HEAD_DIM, HEAD_DIM))
         flat = ttnn.reshape(v, (1, rows, VALUE_WIDTH))
-        gdn_scan.run(q_c, k_c, flat, g, beta, eye, tril, ones, masks, state, o_c, state, scale=slab.QK_SCALE)
+        gdn_scan.run(
+            q_c, k_c, flat, g, beta, eye, tril, ones, masks, state, o_c, state, scale=slab.QK_SCALE, nv=scan_nv()
+        )
         o16 = ttnn.reshape(o_c, (HEADS, rows, HEAD_DIM))
         for view, base in ((state, s0), (flat, v), (o16, o_c)):
             if view.buffer_address() != base.buffer_address():  # the reshapes are views (no copy to leak)

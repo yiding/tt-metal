@@ -27,6 +27,7 @@ Bitwise against ``chunk_gdn_fused`` + ``post_cast`` (tests/test_gdn_scan_device.
 
 from __future__ import annotations
 
+import os
 import struct
 
 import ttnn
@@ -61,6 +62,25 @@ CB_SCR1, CB_SCR2, CB_SCR3, CB_S3 = 28, 29, 30, 31
 PRODUCER_KICKOFF_STAGGER = 4050
 RECEIVER_KICKOFF_WAIT = 5400
 QK_EPS = 1e-6
+
+
+# W48: how the receivers apply the per-chunk state decay. "split" (the default): dl and S as bf16-exact hi parts plus
+# their remainders, so the FPU's 10-bit truncation of fp32 matmul operands no longer shrinks the state every chunk
+# (kernels/compute/chunk_gdn_math.hpp, GDN_SPLIT_DECAY). "matmul": the core op's (dl*I) @ S (bitwise the op).
+DECAY_ENV = "QWEN38_GDN_SCAN_DECAY"
+DEFAULT_DECAY = "split"
+# the split's receiver-only CBs (producer-only indices on the producer cores): S_lo ping-pong, dl hi / lo
+CB_LO2, CB_LO3, CB_DLHI, CB_DLLO = 0, 1, 2, 3
+
+
+def decay_split(environ=None) -> bool:
+    environ = os.environ if environ is None else environ
+    raw = str(environ.get(DECAY_ENV, DEFAULT_DECAY)).strip().lower()
+    if raw in ("split", "1", "on", ""):
+        return True
+    if raw in ("matmul", "core", "0", "off"):
+        return False
+    raise ValueError(f"{DECAY_ENV} must be split or matmul, got {raw!r}")
 
 
 def _bits(value: float) -> int:
@@ -134,7 +154,8 @@ def _core_set(cores) -> ttnn.CoreRangeSet:
 
 
 def run(
-    q_c, k_c, v, g, beta, eye, tril, ones, masks, initial_state, o, final_state, *, scale: float, o_bf16=True, nv=0, nbuf=0
+    q_c, k_c, v, g, beta, eye, tril, ones, masks, initial_state, o, final_state, *, scale: float, o_bf16=True, nv=0, nbuf=0,
+    split=None,
 ):
     """One fused scan launch: ``q_c`` / ``k_c`` ``[H, NC, 32, 128]`` bf16 (q scaled, both normalized), ``v`` the flat
     token-major ``[1, T, H * 128]`` bf16 view, ``g`` / ``beta`` ``[1, T, H]`` fp32, the four chunk constant tiles,
@@ -158,7 +179,8 @@ def run(
     tensors = (q_c, k_c, v, g, beta, initial_state, o, final_state)
     accessors = tuple(tuple(fp.accessor_args(t)) for t in tensors)
     key = ("gdn_scan", heads, chunks, key_dim // TILE, Vt, bool(o_bf16), _bits(scale), g.dtype, beta.dtype, accessors)
-    key += (int(nv), int(nbuf))
+    split = decay_split() if split is None else bool(split)
+    key += (int(nv), int(nbuf), split)
     io = [q_c, k_c, v, g, beta, eye, tril, ones, masks, initial_state, o]
     if final_state.buffer_address() != initial_state.buffer_address():
         io.append(final_state)
@@ -166,7 +188,7 @@ def run(
     def build(*args):
         return _program(
             *args, heads=heads, chunks=chunks, Kt=key_dim // TILE, Vt=Vt, o_bf16=o_bf16, scale=scale,
-            g_dtype=g.dtype, beta_dtype=beta.dtype, accessors=accessors, fixed_nv=nv, fixed_nbuf=nbuf,
+            g_dtype=g.dtype, beta_dtype=beta.dtype, accessors=accessors, fixed_nv=nv, fixed_nbuf=nbuf, split=split,
         )
 
     fp.launch(key, build, tensors, io=io)
@@ -175,7 +197,7 @@ def run(
 
 def _program(
     q_c, k_c, v, g, beta, initial_state, o, final_state, *, heads, chunks, Kt, Vt, o_bf16, scale, g_dtype, beta_dtype,
-    accessors, fixed_nv, fixed_nbuf
+    accessors, fixed_nv, fixed_nbuf, split=False
 ):
     """The program (the geometry from the op's host oracles, the CBs, semaphores, compile-time args, the producer /
     head tables and the per-core runtime args); built once per key by ``fp.launch``, which writes the addresses of a
@@ -248,6 +270,11 @@ def _program(
     add(rcv_set, CB_FINAL, kvl)
     add(rcv_set, CB_EYE, 1)
     add(rcv_set, CB_S3, kvl)
+    if split:
+        add(rcv_set, CB_LO2, kvl)
+        add(rcv_set, CB_LO3, kvl)
+        add(rcv_set, CB_DLHI, 1)
+        add(rcv_set, CB_DLLO, 1)
 
     if SEM_VALID + nbuf > MAX_SEMAPHORES:
         raise ValueError(f"gdn_scan: hand-off depth {nbuf} needs too many semaphores")
@@ -369,13 +396,30 @@ def _program(
     prep_reader_args = [(core, [*a[:2], *inputs, *a[7:]]) for core, a in prep_reader_args]
     receiver_args = [(core, [*a[:3], s0, *a[4:]]) for core, a in receiver_args]
     scan_writer_args = [(core, [*a[:3], o_addr, final]) for core, a in scan_writer_args]
-    prep_compute = compute_kernel(
-        KERNELS["prep_compute"], prod_set, prep_compute_ct, prep_compute_args, prep_defines
+    if split:
+        prep_defines.append(("GDN_EXACT_DL", "1"))  # dl*I to ~2^-19 (the producer's cb_final holds the exact dl)
+    prep_compute = fp.compute_kernel(
+        KERNELS["prep_compute"],
+        prod_set,
+        prep_compute_ct,
+        prep_compute_args,
+        prep_defines,
+        **compute_config,
+        unpack_to_dest_fp32=(CB_FINAL,) if split else (),
     )
     fused_writer = fp.writer_kernel(KERNELS["fused_writer"], prod_set, fused_writer_ct, fused_writer_args)
     fused_writer.common_runtime_args = head_table
-    scan_compute = compute_kernel(
-        KERNELS["scan_compute"], rcv_set, ct_scan, scan_compute_args, [("GDN_O_BF16", "1")] if o_bf16 else []
+    scan_defines = [("GDN_O_BF16", "1")] if o_bf16 else []
+    if split:
+        scan_defines.append(("GDN_SPLIT_DECAY", "1"))
+    scan_compute = fp.compute_kernel(
+        KERNELS["scan_compute"],
+        rcv_set,
+        ct_scan,
+        scan_compute_args,
+        scan_defines,
+        **compute_config,
+        unpack_to_dest_fp32=(CB_DL,) if split else (),
     )
     # the op builds the prep reader with -Os (kernel-config size under the watcher); KernelBuildOptLevel has no
     # Python binding, so it keeps the default here (a data-movement kernel: no arithmetic)

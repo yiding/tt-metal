@@ -51,7 +51,18 @@ constexpr GdnScanCbs CBS{
     .vnew = cb_vnew,
     .ointer = cb_ointer,
     .kdec_t = cb_kdec_t,
-    .eye = cb_eye};
+    .eye = cb_eye
+#ifdef GDN_SPLIT_DECAY
+    ,
+    .dlhi = 2,
+    .dllo = 3
+#endif
+};
+#ifdef GDN_SPLIT_DECAY
+// qwen38 W48: the state's lo remainders ping-pong with cb_s2 / cb_s3 (receiver-only CBs; the producer-only q / k
+// indices on the producer cores)
+constexpr uint32_t cb_lo2 = 0, cb_lo3 = 1;
+#endif
 
 }  // namespace
 
@@ -96,7 +107,13 @@ void kernel_main() {
 #endif
         {
             DeviceZoneScopedN("scan_step");
+#ifdef GDN_SPLIT_DECAY
+            const uint32_t cur_lo = (c == 0) ? kNoLo : ((c & 1u) ? cb_lo2 : cb_lo3);
+            const uint32_t dst_lo = last ? kNoLo : ((c & 1u) ? cb_lo3 : cb_lo2);
+            scan_step<Ct, Kt, Vt>(CBS, cur_S, dst, cur_lo, dst_lo);
+#else
             scan_step<Ct, Kt, Vt>(CBS, cur_S, dst);
+#endif
         }
     }
 }

@@ -129,9 +129,16 @@ void kernel_main() {
     }
 
     uint32_t previous_group = 0xFFFFFFFFu;
+    uint32_t previous_chunk = 0xFFFFFFFFu;
+    uint32_t previous_window = 0;  // L1 address of the last window pushed
     for (uint32_t unit = 0; unit < units; ++unit) {
         const uint32_t group = get_arg_val<uint32_t>(arg++);
         const uint32_t chunk = get_arg_val<uint32_t>(arg++);
+        // T11 (GDN_PRE_CARRY): the previous tile row of a run's next unit is the current half of the window pushed
+        // last, still intact in L1 (the compute only reads cb_in, and its pages are rewritten only by this kernel's
+        // own reserve two windows later): one local copy instead of a second DRAM read of the same tiles.
+        const bool carry = group == previous_group && chunk != 0 && chunk == previous_chunk + 1;
+        previous_chunk = chunk;
         const uint32_t first_tile = group_first_tile(group);
         const bool fresh = group != previous_group;
         previous_group = group;
@@ -171,10 +178,23 @@ void kernel_main() {
 
         // One whole window per unit, pushed and popped as one block of window_tiles tiles on a CB of twice that many
         // pages, so the compute's read never straddles the buffer's end (cb_api.h's contract). The previous tile row is
-        // re-read from DRAM rather than carried across the pop, the only way the window stays one contiguous block.
+        // re-read from DRAM (chain) or, under GDN_PRE_CARRY, copied from the last window's current half in L1.
         {
             CircularBuffer(cb_in).reserve_back(window_tiles);
+            const uint32_t window = CircularBuffer(cb_in).get_write_ptr();
+#ifdef GDN_PRE_CARRY
+            if (carry) {
+                noc_async_read(get_noc_addr(previous_window + head_tiles * bf16_tile_bytes), window,
+                               head_tiles * bf16_tile_bytes);
+            }
+#else
+            (void)carry;
+#endif
             for (uint32_t d = 0; d < head_tiles; ++d) {
+#ifdef GDN_PRE_CARRY
+                if (carry) {
+                } else
+#endif
                 if (chunk == 0) {
                     noc.async_read(
                         history,
@@ -199,6 +219,7 @@ void kernel_main() {
             }
             noc.async_read_barrier();
             CircularBuffer(cb_in).push_back(window_tiles);
+            previous_window = window;
         }
 
         if (group >= qk_groups) {  // a v group takes the chain's row-mask multiply, which is also its rows mask

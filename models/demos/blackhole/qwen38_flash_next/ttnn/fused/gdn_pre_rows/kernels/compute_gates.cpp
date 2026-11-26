@@ -98,6 +98,29 @@ ALWI void z_sigmoid() {
     CircularBuffer(cb_z).wait_front(head_tiles);
     CircularBuffer(cb_sig).reserve_back(head_tiles);
     pack_reconfig_data_format(cb_sig);
+#ifdef GDN_Z_BATCH
+    // T11: the unit's four tiles in one acquire (four fp32 DEST tiles), one init per op: the same per-tile ops.
+    tile_regs_acquire();
+    reconfig_data_format_srca(cb_z);
+    copy_init(cb_z);
+    for (uint32_t d = 0; d < head_tiles; ++d) {
+        copy_tile(cb_z, d, d);
+    }
+    sigmoid_tile_init<false>();
+    for (uint32_t d = 0; d < head_tiles; ++d) {
+        sigmoid_tile<VectorMode::RC, false>(d);
+    }
+    typecast_tile_init<fp32_format, bf16_format>();
+    for (uint32_t d = 0; d < head_tiles; ++d) {
+        typecast_tile<fp32_format, bf16_format>(d);
+    }
+    tile_regs_commit();
+    tile_regs_wait();
+    for (uint32_t d = 0; d < head_tiles; ++d) {
+        pack_tile(d, cb_sig);
+    }
+    tile_regs_release();
+#else
     for (uint32_t d = 0; d < head_tiles; ++d) {
         tile_regs_acquire();
         reconfig_data_format_srca(cb_z);
@@ -112,6 +135,7 @@ ALWI void z_sigmoid() {
         pack_tile(dst0, cb_sig);
         tile_regs_release();
     }
+#endif
     CircularBuffer(cb_sig).push_back(head_tiles);
     CircularBuffer(cb_z).pop_front(head_tiles);
 }

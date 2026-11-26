@@ -330,6 +330,8 @@ def test_the_rows_programs_take_this_widths_geometry() -> None:
         (pre, "reader_qkv.cpp"),
         (pre, "writer_qkv.cpp"),
         (pre, "compute_qkv.cpp"),
+        (pre, "compute_qkv_fused.cpp"),
+        (pre, "conv_silu_sfpu.h"),
         (pre, "reader_gates.cpp"),
         (pre, "writer_gates.cpp"),
         (pre, "compute_gates.cpp"),

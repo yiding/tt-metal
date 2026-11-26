@@ -23,6 +23,7 @@ writers zero q and k (the same bits as the chain's whole-tile ``x * 0.0``); ``si
 
 from __future__ import annotations
 
+import os
 import struct
 
 import torch
@@ -35,8 +36,31 @@ from .. import program as fp
 NAME = "gdn_pre_rows"
 KERNELS = {
     role: fp.kernel_source(NAME, f"{role}.cpp")
-    for role in ("reader_qkv", "compute_qkv", "writer_qkv", "reader_gates", "compute_gates", "writer_gates")
+    for role in (
+        "reader_qkv",
+        "compute_qkv",
+        "compute_qkv_fused",
+        "writer_qkv",
+        "reader_gates",
+        "compute_gates",
+        "writer_gates",
+    )
 }
+
+# T11: group A's compute form. "fused" (default) runs each column tile's conv + silu (+ v mask) in one DEST acquire
+# and the q/k scales in the norm's last acquire (compute_qkv_fused.cpp); "chain" is compute_qkv.cpp, one pack per
+# chain op. Same arithmetic, same bits (tests/test_gdn_pre_rows_device.py).
+PRE_MODES = ("fused", "chain")
+
+
+def pre_mode() -> str:
+    """``QWEN38_GDN_PRE`` (default ``fused``)."""
+
+    mode = os.environ.get("QWEN38_GDN_PRE", "fused")
+    if mode not in PRE_MODES:
+        raise ValueError(f"QWEN38_GDN_PRE must be one of {PRE_MODES}, got {mode!r}")
+    return mode
+
 
 BF16, FP32 = ttnn.bfloat16, ttnn.float32
 TILE = ref.TILE
@@ -122,7 +146,7 @@ CBS = (
     ("mask", 15, BF16, 2, "A"),  # the chain's row_mask_bf16_col tile for a v unit's tile row
     ("maskfull", 16, BF16, 2, "A"),  # the same column broadcast across the tile, as binary_ng materialises it
     ("ab", 20, BF16, 2, "B"),  # the a and b column tiles of one gate tile of the tile row
-    ("z", 21, BF16, HEAD_TILES, "B"),  # one z value head's four column tiles
+    ("z", 21, BF16, 2 * HEAD_TILES, "B"),  # one z value head's four column tiles, two units deep
     ("const", 22, FP32, CONST_TILES, "B"),  # dt_bias and neg_exp_A as full fp32 tiles, pushed once
     ("beta", 23, FP32, 2, "B"),
     ("g", 24, FP32, 2, "B"),
@@ -374,15 +398,20 @@ def _column_work(units: int, grid, first_column: int, cores: int) -> list[fp.Cor
 # Relative core time of one group A unit by column-group kind, from a device measurement. Only the ratio matters to
 # the split; whole numbers keep the cut exact and identical on every host.
 UNIT_COST = {"q": 2621, "k": 2336, "v": 2103}
+# T11: the fused form's unit costs (TP2, 16384 rows, a least-squares fit of the per-core compute kernel times) and its
+# group B width (the z sigmoid is group B's bound; the fused group A takes fewer core-cycles per unit).
+UNIT_COSTS = {"chain": UNIT_COST, "fused": {"q": 1535, "k": 1322, "v": 1160}}
+GROUP_B_COLUMNS_BY_MODE = {"chain": GROUP_B_COLUMNS, "fused": 3}
 
 
-def group_a_weights(chunks: int) -> list[int]:
+def group_a_weights(chunks: int, mode: str = "chain") -> list[int]:
     """The cost weight of every unit of :func:`group_a_units`, in that order."""
 
-    return [UNIT_COST[group_kind(group)] for group, _chunk in group_a_units(chunks)]
+    costs = UNIT_COSTS[mode]
+    return [costs[group_kind(group)] for group, _chunk in group_a_units(chunks)]
 
 
-def group_a_weight_blocks(chunks: int) -> list[tuple[int, int]]:
+def group_a_weight_blocks(chunks: int, mode: str = "chain") -> list[tuple[int, int]]:
     """:func:`group_a_weights` as ``(weight, units)`` blocks of equal weight.
 
     Column-major order puts the four q groups first, then the four k groups, then the twelve v groups, so group A
@@ -390,9 +419,10 @@ def group_a_weight_blocks(chunks: int) -> list[tuple[int, int]]:
     unit (the split is built on the host on every call).
     """
 
+    costs = UNIT_COSTS[mode]
     blocks: list[tuple[int, int]] = []
     for group in range(GROUPS):
-        weight = UNIT_COST[group_kind(group)]
+        weight = costs[group_kind(group)]
         if blocks and blocks[-1][0] == weight:
             blocks[-1] = (weight, blocks[-1][1] + chunks)
         else:
@@ -504,7 +534,7 @@ class Split:
         self.b_units, self.b_work, self.b_cores = b_units, b_work, b_cores
 
 
-def split_units(mesh, chunks: int, group_b_cores: int | None = None) -> Split:
+def split_units(mesh, chunks: int, group_b_cores: int | None = None, mode: str = "chain") -> Split:
     """The program's work split for ``chunks`` tile rows: group A takes the leading grid columns and group B the
     trailing ``ceil(group_b_cores / grid.y)`` ones, so the two kernel groups sit on disjoint rectangles.
 
@@ -516,13 +546,13 @@ def split_units(mesh, chunks: int, group_b_cores: int | None = None) -> Split:
         raise ValueError(f"at least one tile row, got {chunks}")
     grid = mesh.compute_with_storage_grid_size()
     a_units, b_units = group_a_units(chunks), group_b_units(chunks)
-    wanted = GROUP_B_COLUMNS * grid.y if group_b_cores is None else int(group_b_cores)
+    wanted = GROUP_B_COLUMNS_BY_MODE[mode] * grid.y if group_b_cores is None else int(group_b_cores)
     cores_b = max(1, min(wanted, len(b_units), (grid.x - 1) * grid.y))
     columns_b = -(-cores_b // grid.y)
     first_b = grid.x - columns_b
     if first_b < 1:
         raise ValueError(f"group B wants {columns_b} of {grid.x} grid columns, leaving none for group A")
-    a_work = _weighted_work(group_a_weight_blocks(chunks), grid, 0, min(len(a_units), first_b * grid.y))
+    a_work = _weighted_work(group_a_weight_blocks(chunks, mode), grid, 0, min(len(a_units), first_b * grid.y))
     b_work = _column_work(len(b_units), grid, first_b, cores_b)
     return Split(
         a_units,
@@ -621,13 +651,14 @@ def run(
         raise ValueError(f"gdn_pre_rows takes {CONV_KERNEL} conv taps, got {len(taps)}")
     tensors = (projected, history, *taps, constants, selects, scalars, q_c, k_c, v, beta_c, g_c, sig)
     # the descriptor is built once per key (fp.launch); rows and row_base are its per-launch words
-    key = ("gdn_pre_rows", chunks, group_b_cores, bool(token_major_gates), bool(chain_softplus))
+    mode = pre_mode()
+    key = ("gdn_pre_rows", mode, chunks, group_b_cores, bool(token_major_gates), bool(chain_softplus))
     key += tuple(fp.tensor_key(t) for t in tensors)
 
     def build(*args):
         return _program(*args[:2], args[2 : 2 + CONV_KERNEL], *args[2 + CONV_KERNEL :], chunks=chunks,
                         group_b_cores=group_b_cores, token_major_gates=token_major_gates,
-                        chain_softplus=chain_softplus)
+                        chain_softplus=chain_softplus, mode=mode)
 
     fp.launch(key, build, tensors, (int(rows), int(row_base)))
     return q_c, k_c, v, beta_c, g_c, sig
@@ -635,7 +666,7 @@ def run(
 
 def _program(
     projected, history, taps, constants, selects, scalars, q_c, k_c, v, beta_c, g_c, sig, rows, row_base, *, chunks,
-    group_b_cores, token_major_gates, chain_softplus,
+    group_b_cores, token_major_gates, chain_softplus, mode="chain",
 ):
     """:func:`run`'s ProgramDescriptor (``rows`` / ``row_base`` and the addresses are plan slots in a plan build)."""
 
@@ -657,7 +688,7 @@ def _program(
     _check(sig, (1, 1, rows_total, VALUE_WIDTH), BF16, "gdn_pre_rows sig")
 
     mesh = projected.device()
-    split = split_units(mesh, chunks, group_b_cores)
+    split = split_units(mesh, chunks, group_b_cores, mode)
 
     def pairs(units, w):
         return [value for item in units[w.start : w.start + w.count] for value in item]
@@ -691,10 +722,11 @@ def _program(
             split.a_cores,
             reader_a_cta,
             [(w.core, [*reader_a_addrs, w.count, *pairs(split.a_units, w)]) for w in split.a_work],
+            defines=[("GDN_PRE_CARRY", "1")] if mode == "fused" else [],
             named=NAMED_ARGS,
         ),
         fp.compute_kernel(
-            KERNELS["compute_qkv"],
+            KERNELS["compute_qkv_fused" if mode == "fused" else "compute_qkv"],
             split.a_cores,
             [],
             [(w.core, [w.count, *pairs(split.a_units, w)]) for w in split.a_work],
@@ -722,7 +754,11 @@ def _program(
             split.b_cores,
             [],
             [(w.core, [w.count, *pairs(split.b_units, w)]) for w in split.b_work],
-            defines=[("INP_FLOAT32", "1"), *((("GDN_CHAIN_SOFTPLUS", "1"),) if chain_softplus else ())],
+            defines=[
+                ("INP_FLOAT32", "1"),
+                *((("GDN_CHAIN_SOFTPLUS", "1"),) if chain_softplus else ()),
+                *((("GDN_Z_BATCH", "1"),) if mode == "fused" else ()),
+            ],
             named=NAMED_ARGS,
             fidelity=ttnn.MathFidelity.HiFi4,
             fp32_dest=True,

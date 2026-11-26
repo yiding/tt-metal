@@ -25,6 +25,7 @@ from typing import Any
 import torch
 
 import ttnn
+from models.demos.blackhole.qwen38_flash_next.ttnn import fused as fused_kernels
 from models.demos.blackhole.qwen38_flash_next.ttnn import qsa as qsa_module
 from models.demos.blackhole.qwen38_flash_next.ttnn.bf4 import Qwen38BF4Streamer
 from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import (
@@ -1568,12 +1569,18 @@ class Qwen38TTNNDecoderLayer:
         elif any(item.prepared_ple_rows is not None for item in passes):
             raise ValueError("prepared PLE rows were supplied outside checkpoint layer 1")
 
-        attention_input, attention_gr_state = self.attention_gr.read_rows(residual)
-        self._validate_block_rows(attention_input, label="row-group attention GR read", rows=rows)
+        gdn_passes = None
         if isinstance(self.attention, Qwen38TTNNGDN):
+            gdn_passes = tuple((item.chunk_state.attention, item.padding, item.start) for item in passes)
+        attention_input, attention_gr_state = self.attention_gr.read_rows(
+            residual,
+            gather_hidden=gdn_passes is not None
+            and self._row_group_body_gathers(residual, generic_state.attention, gdn_passes),
+        )
+        self._validate_block_rows(attention_input, label="row-group attention GR read", rows=rows)
+        if gdn_passes is not None:
             # T4 (fused.gdn_body): the projections and collectives over the row group, the recurrence per pass; the
             # per-pass bodies when a pass does not admit it (or QWEN38_FUSED_OFF=gdn_body)
-            gdn_passes = tuple((item.chunk_state.attention, item.padding, item.start) for item in passes)
             attention_hidden = self.attention.row_group_body()(
                 self.attention, attention_input, generic_state.attention, gdn_passes
             )
@@ -1611,6 +1618,20 @@ class Qwen38TTNNDecoderLayer:
         _deallocate_unique(attention_input)
         return self._row_group_tail(attention_hidden, attention_gr_state, passes, rows)
 
+    def _row_group_body_gathers(self, residual, state, gdn_passes) -> bool:
+        """Whether the GDN row-group body that will run on these passes is the fused one (``fused.gdn_body``), whose
+        hidden all-gather the attention GR read can fill (T7); ``state`` None: the warm's state-free admission."""
+
+        body = self.attention.row_group_body()
+        if body is fused_kernels.gdn_body.row_group_body:
+            return True
+        admits = getattr(body, "admits", None)
+        if admits is None or getattr(body, "fused", None) is not fused_kernels.gdn_body.row_group_body:
+            return False
+        if state is None:
+            return fused_kernels.gdn_body.passes_admit(residual, gdn_passes)
+        return bool(admits(self.attention, residual, state, gdn_passes))
+
     def _row_group_ple(self, residual, passes):
         """The PLE layer's injection per pass on its rows of the row group (consumed), in pass order (the PLE
         history); the injected rows concatenated."""
@@ -1642,7 +1663,8 @@ class Qwen38TTNNDecoderLayer:
         _deallocate_unique(attention_hidden, attention_gr_state.residual, attention_gr_state.injection)
         self._validate_residual_rows(residual, label="row-group post-attention residual rows", rows=rows)
 
-        mlp_input, mlp_gr_state = self.mlp_gr.read_rows(residual)
+        # T7: the MoE section takes the read's fabric all-gather of its rows (fused.gr_rows.take_gathered)
+        mlp_input, mlp_gr_state = self.mlp_gr.read_rows(residual, gather_hidden=True)
         self._validate_block_rows(mlp_input, label="row-group MLP GR read", rows=rows)
         slabs = tuple(Qwen38TTNNMoESlabCall(item.chunk_state.moe, item.start) for item in passes)
         with self.expert_streamer.layer(self.layer_index, namespace=self.namespace.value) as packed_experts:
@@ -1680,7 +1702,14 @@ class Qwen38TTNNDecoderLayer:
             ]
             residual = ttnn.concat(pieces, dim=2, memory_config=dram)
             _deallocate_unique(residual_rows, *pieces)
-        attention_input, attention_gr_state = self.attention_gr.read_rows(residual)
+        warm_gdn_passes = None
+        if isinstance(self.attention, Qwen38TTNNGDN):
+            warm_gdn_passes = tuple((item.chunk_state.attention, item.padding, item.start) for item in passes)
+        attention_input, attention_gr_state = self.attention_gr.read_rows(
+            residual,
+            gather_hidden=warm_gdn_passes is not None
+            and self._row_group_body_gathers(residual, None, warm_gdn_passes),
+        )
         if isinstance(self.attention, Qwen38TTNNGDN):
             # T4: the row-group GDN body's own row-group programs (gather, projections, reduce-scatter, the padded
             # pass's q|k|v landing at every pass start); its per-pass programs are the slab body's, warmed per pass

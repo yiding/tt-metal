@@ -4,8 +4,12 @@
 // gr_rows lowrank_gate writer (P3). Per sub-block of m <= mb row tiles: each row's injection tile (page r of the
 // [1, 1, rows, branches] injection), then per column group the block-row tiles in (row, column) order (pages
 // r * hidden_tiles + c0 + j of [1, 1, rows, hidden]).
-// Named compile-time args: cb_inj, cb_out, hidden_tiles, group, mb. Compile-time args: TensorAccessorArgs of
-// injection, block rows, chained. Runtime args: 0 injection addr, 1 block addr, 2 first row tile, 3 row tiles.
+// With `signal` (T7, the block rows' all-gather riding in the program: fused/line_gather), after column group g's writes
+// landed the writer raises group g's ready semaphore (ready_sem + g) of every transport core once (empty cores too), so
+// the transport sends group g while the cores compute group g + 1.
+// Named compile-time args: cb_inj, cb_out, hidden_tiles, group, mb, sub_blocks, signal, ready_sem. Compile-time args:
+// TensorAccessorArgs of injection, block rows, chained. Runtime args: 0 injection addr, 1 block addr, 2 first row tile,
+// 3 row tiles; with `signal`: 4 transport cores N, 5.. their NoC (x, y).
 
 #include <cstdint>
 
@@ -14,6 +18,7 @@
 #include "api/dataflow/noc.h"
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/tensor/noc_traits.h"
+#include "api/semaphore.h"
 
 void kernel_main() {
     const uint32_t inj_addr = get_arg_val<uint32_t>(0);
@@ -26,6 +31,8 @@ void kernel_main() {
     constexpr uint32_t group = get_named_compile_time_arg_val("group");
     constexpr uint32_t mb = get_named_compile_time_arg_val("mb");
     constexpr uint32_t sub_blocks = get_named_compile_time_arg_val("sub_blocks");
+    constexpr uint32_t signal = get_named_compile_time_arg_val("signal");
+    constexpr uint32_t ready_sem = get_named_compile_time_arg_val("ready_sem");
     constexpr uint32_t groups = hidden_tiles / group;
     constexpr auto inj_args = TensorAccessorArgs<0>();
     constexpr auto out_args = TensorAccessorArgs<inj_args.next_compile_time_args_offset()>();
@@ -57,6 +64,14 @@ void kernel_main() {
                 }
                 noc.async_writes_flushed();
                 out_cb.pop_front(group);
+            }
+            if constexpr (signal != 0) {
+                noc.async_write_barrier();  // the group's block tiles landed before the transport reads them
+                const uint32_t transports = get_arg_val<uint32_t>(4);
+                Semaphore<> ready(ready_sem + g);
+                for (uint32_t k = 0; k < transports; ++k) {
+                    ready.up(noc, get_arg_val<uint32_t>(5 + 2 * k), get_arg_val<uint32_t>(6 + 2 * k), 1);
+                }
             }
         }
     }

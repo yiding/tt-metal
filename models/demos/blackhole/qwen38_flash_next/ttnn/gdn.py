@@ -3337,7 +3337,10 @@ class Qwen38TTNNGDN:
         if TP_SIZE == 1:
             full_hidden = _local_gather(hidden_rows, memory_config=dram)
         else:
-            full_hidden = ttnn.all_gather(hidden_rows, dim=3, cluster_axis=TP_AXIS, memory_config=dram)
+            # T7: the attention GR read's lowrank_gate gathered the rows over the fabric while it computed
+            full_hidden = fused.gr_rows.take_gathered(hidden_rows)
+            if full_hidden is None:
+                full_hidden = ttnn.all_gather(hidden_rows, dim=3, cluster_axis=TP_AXIS, memory_config=dram)
         self.mesh_contract.validate_tensor(full_hidden, placement=TensorPlacement.REPLICATED)
         projected = gated = None
         try:
@@ -3375,7 +3378,10 @@ class Qwen38TTNNGDN:
         if TP_SIZE == 1:
             full_hidden = _local_gather(hidden_rows, memory_config=dram)
         else:
-            full_hidden = ttnn.all_gather(hidden_rows, dim=3, cluster_axis=TP_AXIS, memory_config=dram)
+            # T7: the attention GR read's lowrank_gate gathered the rows over the fabric while it computed
+            full_hidden = fused.gr_rows.take_gathered(hidden_rows)
+            if full_hidden is None:
+                full_hidden = ttnn.all_gather(hidden_rows, dim=3, cluster_axis=TP_AXIS, memory_config=dram)
         projected = gated = None
         try:
             projected = self._row_group_in_project(full_hidden, rows)

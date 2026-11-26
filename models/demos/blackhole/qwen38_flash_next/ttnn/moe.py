@@ -2344,7 +2344,10 @@ class Qwen38TTNNMoE:
                     full_hidden = ttnn.clone(hidden_sharded, memory_config=dram)
                 fused.program.stamp_topology(full_hidden, hidden_sharded)
             else:
-                full_hidden = ttnn.all_gather(hidden_sharded, dim=3, cluster_axis=EP_AXIS, memory_config=dram)
+                # T7: the MLP GR read's lowrank_gate gathered the rows over the fabric while it computed
+                full_hidden = fused.gr_rows.take_gathered(hidden_sharded)
+                if full_hidden is None:
+                    full_hidden = ttnn.all_gather(hidden_sharded, dim=3, cluster_axis=EP_AXIS, memory_config=dram)
             owned.append(full_hidden)
             self.mesh_contract.validate_tensor(full_hidden, placement=TensorPlacement.REPLICATED)
             if _shape(full_hidden) != full_shape:

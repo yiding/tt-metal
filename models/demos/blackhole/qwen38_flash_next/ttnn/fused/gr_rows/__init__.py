@@ -59,34 +59,50 @@ INJECT_TILE = RANK // TILE
 SEM_FREE, SEM_LANDED = 0, 1  # the column's weight-sharing counters (kernels/column.h)
 
 
-def _column_plan(mesh, row_tiles: int):
-    """norm_down / lowrank_gate's split: every core of the grid, the row tiles in contiguous runs (column-major core
-    order, counts differing by at most one), each core in ``sub_blocks`` sub-blocks of at most ``mb`` row tiles (empty
-    ones too: a grid column streams one weight sequence, kernels/column.h). Returns (cores, mb, sub_blocks, column
-    cores, [(core, first row tile, row tiles, column runtime args)])."""
+def _column_plan(mesh, row_tiles: int, reserve: int = 0):
+    """norm_down / lowrank_gate's split: every core of the grid but ``reserve`` at the foot of the last column (the
+    transport cores of a gather riding in the program, T7), the row tiles in contiguous runs (column-major core order,
+    counts differing by at most one), each core in ``sub_blocks`` sub-blocks of at most ``mb`` row tiles (empty ones
+    too: a grid column streams one weight sequence, kernels/column.h). Returns (cores, mb, sub_blocks, column cores,
+    [(core, first row tile, row tiles, column runtime args)]); with ``reserve`` the cores and column cores are
+    {height: CoreRangeSet} of the columns of each height, and the reserved cores follow as a sixth element."""
 
     import math
 
     grid = mesh.compute_with_storage_grid_size()
     columns, height = int(grid.x), int(grid.y)
-    cores = columns * height
+    heights = [height] * columns
+    heights[-1] -= reserve
+    if not 0 <= reserve < height:
+        raise ValueError(f"gr_rows: cannot reserve {reserve} cores of a {height}-core column")
+    cores = sum(heights)
     most = math.ceil(row_tiles / cores)
     sub_blocks = math.ceil(most / MB_MAX)
     mb = math.ceil(most / sub_blocks)
     base, extra = divmod(row_tiles, cores)
-    plan, start = [], 0
+    plan, start, i = [], 0, 0
     for x in range(columns):
-        coords = [mesh.worker_core_from_logical_core(ttnn.CoreCoord(x, y)) for y in range(height)]
+        h = heights[x]
+        coords = [mesh.worker_core_from_logical_core(ttnn.CoreCoord(x, y)) for y in range(h)]
         ys = [int(c.y) for c in coords]
-        if len({int(c.x) for c in coords}) != 1 or ys != list(range(ys[0], ys[0] + height)):
+        if len({int(c.x) for c in coords}) != 1 or ys != list(range(ys[0], ys[0] + h)):
             raise ValueError(f"gr_rows: grid column {x} is not one NoC column of consecutive rows: {coords}")
-        for y in range(height):
-            i = x * height + y
+        for y in range(h):
             count = base + (1 if i < extra else 0)
             plan.append((ttnn.CoreCoord(x, y), start, count, [y, int(coords[0].x), *ys]))
             start += count
-    rect = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(columns - 1, height - 1))])
-    return rect, mb, sub_blocks, height, plan
+            i += 1
+    if not reserve:
+        rect = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(columns - 1, height - 1))])
+        return rect, mb, sub_blocks, height, plan
+    by_height = {height: [ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(columns - 2, height - 1))]}
+    by_height.setdefault(heights[-1], []).append(
+        ttnn.CoreRange(ttnn.CoreCoord(columns - 1, 0), ttnn.CoreCoord(columns - 1, heights[-1] - 1))
+    )
+    groups = {h: ttnn.CoreRangeSet(r) for h, r in by_height.items()}
+    workers = ttnn.CoreRangeSet([r for rs in by_height.values() for r in rs])
+    reserved = [ttnn.CoreCoord(columns - 1, heights[-1] + k) for k in range(reserve)]
+    return workers, mb, sub_blocks, groups, plan, reserved
 
 
 def _bits(value: float) -> int:
@@ -314,32 +330,59 @@ def norm_down_composed(
     return normalized, partial
 
 
-def lowrank_gate(gathered_partials, normalized, up_weight):
+def lowrank_gate(gathered_partials, normalized, up_weight, *, gather=None):
     """The rest of ``read_rows`` on a row group from the gathered partials ``[TP, 1, rows, 384]`` fp32: the device sum,
     bf16, SiLU, the up linear and ``gr_slab.gate`` with the normalized rows; the block rows ``[1, 1, rows, H/TP]`` and
-    the injection ``[1, 1, rows, 4]`` (sigmoid x 2 of the injection columns), bf16 DRAM."""
+    the injection ``[1, 1, rows, 4]`` (sigmoid x 2 of the injection columns), bf16 DRAM.
+
+    ``gather`` (T7): a ``[1, 1, rows, H]`` tensor the program also fills with the block rows' all-gather (the
+    consumer's ``ttnn.all_gather``, bitwise: tiles copied unchanged), sent over the fabric column group by column
+    group while the program computes (``fused/line_gather``; two cores of the grid become its transport)."""
 
     row_tiles = row_tiles_of(normalized)
     rows = row_tiles * TILE
     mesh = normalized.device()
     block = fp.allocate((1, 1, rows, LOCAL_HIDDEN), BF16, ttnn.TILE_LAYOUT, mesh)
     injection = fp.allocate((1, 1, rows, BRANCHES), BF16, ttnn.TILE_LAYOUT, mesh)
-    tensors = (gathered_partials, normalized, up_weight, block, injection)
-    key = ("gr_rows.lowrank_gate", row_tiles, *(fp.tensor_key(t) for t in tensors))
-    fp.launch(key, lambda *args: _lowrank_gate_program(*args, row_tiles=row_tiles), tensors)
+    if gather is None:
+        tensors = (gathered_partials, normalized, up_weight, block, injection)
+        key = ("gr_rows.lowrank_gate", row_tiles, *(fp.tensor_key(t) for t in tensors))
+        fp.launch(key, lambda *args: _lowrank_gate_program(*args, row_tiles=row_tiles), tensors)
+    else:
+        from .. import line_gather
+
+        _expect(gather, (1, 1, rows, HIDDEN), BF16, "gathered block rows")
+        tensors = (gathered_partials, normalized, up_weight, block, injection, gather)
+        key = ("gr_rows.lowrank_gate_gather", row_tiles, *(fp.tensor_key(t) for t in tensors))
+        line_gather.launch_mesh(
+            key,
+            lambda rank, links, *args: _lowrank_gate_program(*args[:5], row_tiles=row_tiles, gather=(rank, args[5], links)),
+            tensors,
+        )
+        gather.update_tensor_topology(gathered_partials.tensor_topology())  # replicated, as the all_gather's
     block.update_tensor_topology(normalized.tensor_topology())
     injection.update_tensor_topology(gathered_partials.tensor_topology())  # replicated, as the gathered partials
     return block, injection
 
 
-def _lowrank_gate_program(gathered_partials, normalized, up_weight, block, injection, *, row_tiles):
+def _lowrank_gate_program(gathered_partials, normalized, up_weight, block, injection, *, row_tiles, gather=None):
     rows = row_tiles * TILE
     devices = int(gathered_partials.shape[0])
     _expect(gathered_partials, (devices, 1, rows, PARTIAL_WIDTH), FP32, "gathered partials")
     _expect(normalized, (1, 1, rows, FLAT_WIDTH), BF16, "normalized rows")
     _expect(up_weight, (1, 1, PARTIAL_WIDTH, FLAT_WIDTH), BF16, "up")
     mesh = normalized.device()
-    cores, mb, sub_blocks, column_cores, plan = _column_plan(mesh, row_tiles)
+    if gather is None:
+        cores, mb, sub_blocks, column_cores, plan = _column_plan(mesh, row_tiles)
+        reader_groups = {column_cores: cores}
+        transports = []
+    else:
+        from .. import line_gather
+
+        cores, mb, sub_blocks, reader_groups, plan, transports = _column_plan(mesh, row_tiles, line_gather.LINKS)
+        if sub_blocks != 1:
+            raise ValueError(f"gr_rows: the gathering lowrank_gate takes one sub-block per core, got {sub_blocks}")
+        column_cores = max(reader_groups)
     grp, nt = LG_GROUP, PARTIAL_TILES
     cb = dict(
         cb_pg=0, cb_q=1, cb_lr=2, cb_w=3, cb_nws=4, cb_up=5, cb_zero=6, cb_gate=7, cb_gated=8, cb_inj=16, cb_out=17
@@ -373,26 +416,30 @@ def _lowrank_gate_program(gathered_partials, normalized, up_weight, block, injec
         sem_free=SEM_FREE,
         sem_landed=SEM_LANDED,
     )
-    reader = fp.reader_kernel(
-        KERNELS["lg_reader"],
-        cores,
-        fp.accessor_args(gathered_partials) + fp.accessor_args(up_weight) + fp.accessor_args(normalized),
-        [
-            (
-                core,
-                [
-                    gathered_partials.buffer_address(),
-                    up_weight.buffer_address(),
-                    normalized.buffer_address(),
-                    start,
-                    count,
-                    *column,
-                ],
-            )
-            for core, start, count, column in plan
-        ],
-        named=named,
-    )
+    readers = [
+        fp.reader_kernel(
+            KERNELS["lg_reader"],
+            group_cores,
+            fp.accessor_args(gathered_partials) + fp.accessor_args(up_weight) + fp.accessor_args(normalized),
+            [
+                (
+                    core,
+                    [
+                        gathered_partials.buffer_address(),
+                        up_weight.buffer_address(),
+                        normalized.buffer_address(),
+                        start,
+                        count,
+                        *column,
+                    ],
+                )
+                for core, start, count, column in plan
+                if len(column) - 2 == height
+            ],
+            named=dict(named, column_cores=height),
+        )
+        for height, group_cores in sorted(reader_groups.items(), reverse=True)
+    ]
     compute = fp.compute_kernel(
         KERNELS["lg_compute"],
         cores,
@@ -402,15 +449,40 @@ def _lowrank_gate_program(gathered_partials, normalized, up_weight, block, injec
         fp32_dest=True,
         unpack_to_dest_fp32=(cb["cb_pg"], cb["cb_nws"], cb["cb_up"], cb["cb_gate"]),
     )
+    signal = [len(transports)]
+    for t in transports:
+        noc = mesh.worker_core_from_logical_core(t)
+        signal += [int(noc.x), int(noc.y)]
     writer = fp.writer_kernel(
         KERNELS["lg_writer"],
         cores,
         fp.accessor_args(injection) + fp.accessor_args(block),
-        [(core, [injection.buffer_address(), block.buffer_address(), start, count]) for core, start, count, _c in plan],
-        named=named,
+        [
+            (core, [injection.buffer_address(), block.buffer_address(), start, count] + (signal if transports else []))
+            for core, start, count, _c in plan
+        ],
+        named=dict(named, signal=int(bool(transports)), ready_sem=_ready_sem()),
     )
     sems = [fp.semaphore_descriptor(i, cores, 0) for i in (SEM_FREE, SEM_LANDED)]
-    return fp.program_descriptor([reader, compute, writer], cbs=cbs, semaphores=sems)
+    kernels = [*readers, compute, writer]
+    if transports:
+        from .. import line_gather
+
+        rank, out, links = gather
+        reader_t, senders, scratch = line_gather.transport_kernels(
+            mesh, rank, transports, block, out, dim=3, ppt=line_gather.PPT_BF16, sync_every=line_gather.SYNC_EVERY,
+            local_copy=True, group=grp, producers=len(plan), connections=links,
+        )
+        kernels += [reader_t, *senders]
+        cbs.append(scratch)
+        sems += line_gather.ready_semaphores(transports, HIDDEN_TILES // grp)
+    return fp.program_descriptor(kernels, cbs=cbs, semaphores=sems)
+
+
+def _ready_sem() -> int:
+    from .. import line_gather
+
+    return line_gather.READY_SEM
 
 
 def lowrank_gate_composed(gathered_partials, normalized, up_weight, prefill_dense, *, compute_kernel_config):
@@ -517,10 +589,14 @@ def admits_rows(rows: int) -> bool:
     return TP_SIZE == 2 and is_row_group_rows(rows) and rows >= MIN_ROWS
 
 
-def read_rows_fused(module, residual_rows):
+def read_rows_fused(module, residual_rows, *, gather_hidden: bool = False):
     """``Qwen38TTNNGatedResidual.read_rows`` on a row group: the statistics (``write_stats``'s when this residual is the
     one it wrote, else ``rms_norm_pre_all_gather``), their all_gather, ``norm_down``, the partials' all_gather and
-    ``lowrank_gate``: three programs and two collectives, bitwise the chain."""
+    ``lowrank_gate``: three programs and two collectives, bitwise the chain.
+
+    ``gather_hidden`` (T7, ``fused/line_gather`` on): ``lowrank_gate`` also all-gathers the block rows into a
+    ``[1, 1, R, H]`` tensor over the fabric while it computes; the consumer takes it with :func:`take_gathered` in place
+    of its own ``ttnn.all_gather`` of the block rows."""
 
     from ...contracts import TensorPlacement
     from ...gr import Qwen38TTNNGatedResidualState, _tp
@@ -545,11 +621,69 @@ def read_rows_fused(module, residual_rows):
     gathered = _tp.all_gather(partial, dim=0, memory_config=dram, consume=True)
     if tuple(int(v) for v in gathered.shape) != (TP_SIZE, 1, rows, PARTIAL_WIDTH):
         raise RuntimeError(f"gr_rows partial gather returned {list(gathered.shape)}")
-    block, injection = lowrank_gate(gathered, normalized, module.weights.up)
+    full = None
+    if gather_hidden and gathers(rows, residual_rows.device()):
+        full = fp.allocate((1, 1, rows, HIDDEN), BF16, ttnn.TILE_LAYOUT, residual_rows.device())
+    block, injection = lowrank_gate(gathered, normalized, module.weights.up, gather=full)
+    if full is not None:
+        _put_gathered(block, full)
     ttnn.deallocate(gathered)
     ttnn.deallocate(normalized)
     module.mesh_contract.validate_tensor(injection, placement=TensorPlacement.REPLICATED)
     return block, Qwen38TTNNGatedResidualState(residual=residual_rows, injection=injection)
+
+
+# T7: the block rows' all-gathers lowrank_gate filled (gather_hidden), keyed by the block rows, until the consumer
+# (the GDN row-group body, the row-group MoE) takes its own. A block no consumer took is dropped (its gathered tensor
+# freed) on the next put once the block is freed.
+_gathered: dict = {}
+gather_counts = {"put": 0, "taken": 0, "dropped": 0}
+
+
+# Below this the transport's fixed cost beats the hidden all-gather (hw-p3b/c: 1024 rows +0.03 ms, 2048 -0.08 ms).
+GATHER_MIN_ROWS = 2048
+
+
+def gathers(rows: int, mesh) -> bool:
+    """Whether a read of ``rows`` row-group rows can gather its block rows in lowrank_gate: ``line_gather`` on (TP2)
+    and one sub-block per core (``_column_plan`` with the transport cores reserved)."""
+
+    import math
+
+    from .. import line_gather
+    from ..registry import enabled
+
+    if TP_SIZE != 2 or rows < GATHER_MIN_ROWS or not admits_rows(rows) or not enabled(line_gather.NAME):
+        return False
+    grid = mesh.compute_with_storage_grid_size()
+    return math.ceil(rows // TILE / (int(grid.x) * int(grid.y) - line_gather.LINKS)) <= MB_MAX
+
+
+def _put_gathered(block, full) -> None:
+    for key, (b, f) in list(_gathered.items()):
+        if not b.is_allocated():
+            del _gathered[key]
+            if f.is_allocated():
+                ttnn.deallocate(f)
+            gather_counts["dropped"] += 1
+    _gathered[id(block)] = (block, full)
+    gather_counts["put"] += 1
+
+
+def take_gathered(block):
+    """The ``[1, 1, R, H]`` all-gather of ``block`` (replicated, the caller's to free) when the GR read that produced
+    ``block`` gathered it, else None (the caller runs its own all_gather)."""
+
+    entry = _gathered.pop(id(block), None)
+    if entry is None:
+        return None
+    if entry[0] is not block or not block.is_allocated():
+        if entry[1].is_allocated():
+            ttnn.deallocate(entry[1])
+        gather_counts["dropped"] += 1
+        return None
+    gather_counts["taken"] += 1
+    return entry[1]
 
 
 def write_rows_fused(module, block_rows, state, *, fallback):

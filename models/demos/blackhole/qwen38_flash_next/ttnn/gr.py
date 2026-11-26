@@ -780,8 +780,13 @@ class Qwen38TTNNGatedResidual:
             )
         self.mesh_contract.validate_tensor(tensor, placement=TensorPlacement.HIDDEN_SHARDED, shard_dim=3)
 
-    def read_rows(self, residual_rows, *, flat_views: bool = False) -> tuple[Any, Qwen38TTNNGatedResidualState]:
+    def read_rows(
+        self, residual_rows, *, flat_views: bool = False, gather_hidden: bool = False
+    ) -> tuple[Any, Qwen38TTNNGatedResidualState]:
         """:meth:`read` for the residual rows ``[1,4,rows,640]`` of a chunk -> block rows ``[1,1,rows,640]``.
+
+        ``gather_hidden`` (a row group on ``gr_rows``, T7): the block rows' all-gather is also filled inside the read
+        (``fused.gr_rows.take_gathered`` hands it to the consumer); elsewhere it is ignored.
 
         ``flat_views`` (at most 32 rows) walks branch-major <-> flat through ``ttnn.experimental.view`` (the same
         pages); the default permutes. Below 32 rows the fast_reduce_nc results report the padded tile as their rows
@@ -793,7 +798,7 @@ class Qwen38TTNNGatedResidual:
         if flat_views and getattr(self, "_read_fused", None) is not None:
             return self._read_fused(self, residual_rows)
         if getattr(self, "_rows_fused", None) is not None and self._rows_fused.admits_rows(rows):
-            return self._rows_fused.read_rows_fused(self, residual_rows)
+            return self._rows_fused.read_rows_fused(self, residual_rows, gather_hidden=gather_hidden)
         flat_rows_shape = (1, 1, rows, FLAT_LOCAL_WIDTH)
         tile_rows = max(rows, CHUNK_ROWS)
         flat_rows_padded = (1, 1, tile_rows, FLAT_LOCAL_WIDTH)

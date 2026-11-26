@@ -8,6 +8,8 @@ on the process's mesh (``MESH_SHAPE``, TP2).
 the written residual (the write's statistics handed to the read) and ``read_rows`` of a fresh residual (the read's own
 statistics), with ``gr_rows`` against the same module on the chain (gr_write, rms_norm_pre_all_gather, gr_slab and the
 linears): new residual, block rows and injection bitwise on every shard; the oracle's PCC on a sample of the block rows.
+At TP2 the read with ``gather_hidden`` (T7: lowrank_gate all-gathers its block rows over the fabric, ``line_gather``)
+gives the same block rows and injection, and its gathered rows equal ``ttnn.all_gather`` of the block rows.
 
 ``QWEN38_GR_TIMING=1`` also logs the synchronized wall time of write + read in both forms.
 
@@ -121,6 +123,22 @@ def test_gr_rows(tp_harness, block):
             assert_shards_equal(fresh_block, chain_block, f"GR {block} row group {rows} read block rows")
             assert_shards_equal(fresh_state.injection, chain_state.injection, f"GR {block} row group {rows} injection")
             logger.info(f"TP{TP_SIZE} GR {block} row group {rows}: write+read and read bitwise the chain")
+
+            # T7: the read that also all-gathers its block rows over the fabric inside lowrank_gate (line_gather)
+            form(True)
+            gather_block, gather_state = module.read_rows(residual, gather_hidden=True)
+            owned += [gather_block, gather_state.injection]
+            gathered = fused.gr_rows.take_gathered(gather_block)
+            if gathered is not None:
+                owned.append(gathered)
+            assert (gathered is not None) == fused.gr_rows.gathers(rows, mesh), "gather_hidden took the wrong path"
+            assert_shards_equal(gather_block, chain_block, f"GR {block} row group {rows} gathering read block rows")
+            assert_shards_equal(gather_state.injection, chain_state.injection, f"GR {block} row group {rows} injection")
+            if gathered is not None:
+                expected = ttnn.all_gather(chain_block, dim=3, cluster_axis=1, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+                owned.append(expected)
+                assert_shards_equal(gathered, expected, f"GR {block} row group {rows} gathered block rows")
+                logger.info(f"TP{TP_SIZE} GR {block} row group {rows}: fused gather bitwise ttnn.all_gather")
 
             sample = slice(0, 64)
             expected_input, _ = reference.read(residual_host[sample])

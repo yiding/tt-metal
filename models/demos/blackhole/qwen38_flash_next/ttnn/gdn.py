@@ -293,6 +293,70 @@ SLAB_LINEAR_MAX_COLUMNS = 4160
 SLAB_LINEAR_SLICE_SHARDED = os.environ.get("QWEN38_SLAB_LINEAR_COPY") != "1"
 
 
+# T11: the row-group in/out-projection configs. The slab rule (prefill_dense) uses K blocks of at most 8 tiles; with
+# fp32 DEST and packer_l1_acc off, ttnn's 2D-multicast matmul spills the K-block partials to an fp32 intermediate and
+# reloads them with UnpackToDest (exact), so every output tile is the same tile products accumulated in the same K order
+# whatever in0_block_w and the M block are: the bits do not change (validation/gdn-t11 mm_probe / mm_probe2: bitwise at
+# every variant and row count). Wider K blocks cut the per-block overhead and larger M blocks the weight re-reads; a
+# one-tile M block is slower than main's. The config minimises padded per-core M x (0.6 + 0.3 / M block + 2.6 / K block),
+# a fit of the TP2 in-projection's times (2176..16384 rows), over M blocks of 2..8 tiles and the K blocks (divisors of K,
+# at most the cap) whose per-core CB estimate fits the slab budget. TP2 16384 rows: in-projection 4.84 -> 3.66 ms,
+# out-projection 1.92 -> 1.41 ms. QWEN38_GDN_PROJ_TUNED=0 keeps main's configs.
+ROW_GROUP_PROJECTION_K_CAP = {"in": 20, "out": 32}
+ROW_GROUP_PROJECTION_TUNED = os.environ.get("QWEN38_GDN_PROJ_TUNED", "1") != "0"
+
+
+def tuned_row_group_config(mesh_device, config, rows: int, k: int, *, which: str, weight_dtype):
+    """``config`` (main's row-group config for ``[rows, k] x [k, n]``) with the K block and M block of the cost model
+    above (grid columns and every N field unchanged); ``config`` itself when nothing fits or ranks better."""
+
+    from models.demos.blackhole.qwen38_flash_next.ttnn import prefill_dense as pd
+
+    if not ROW_GROUP_PROJECTION_TUNED or getattr(config, "per_core_M", None) is None:
+        return config
+    grid = mesh_device.compute_with_storage_grid_size()
+    m_tiles, k_tiles = rows // ttnn.TILE_SIZE, k // ttnn.TILE_SIZE
+    spread = math.ceil(m_tiles / int(grid.y))
+
+    def cost(per_core_m, block_h, in0_block_w):
+        return per_core_m * (0.6 + 0.3 / block_h + 2.6 / in0_block_w)
+
+    main_block_h = int(config.out_block_h or config.per_core_M)
+    best = (cost(int(config.per_core_M), main_block_h, int(config.in0_block_w)), config)
+    for block_h in range(2, min(8, spread) + 1):
+        per_core_m = math.ceil(spread / block_h) * block_h
+        for in0_block_w in sorted((d for d in range(1, ROW_GROUP_PROJECTION_K_CAP[which] + 1) if k_tiles % d == 0),
+                                  reverse=True):
+            tuned = ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
+                compute_with_storage_grid_size=(
+                    int(config.compute_with_storage_grid_size.x),
+                    math.ceil(m_tiles / per_core_m),
+                ),
+                in0_block_w=in0_block_w,
+                out_subblock_h=int(config.out_subblock_h),
+                out_subblock_w=int(config.out_subblock_w),
+                out_block_h=block_h,
+                out_block_w=int(config.out_block_w or config.per_core_N),
+                per_core_M=per_core_m,
+                per_core_N=int(config.per_core_N),
+                transpose_mcast=False,
+                fused_activation=None,
+                fuse_batch=False,
+            )
+            estimate = pd.slab_linear_l1_bytes(
+                tuned,
+                activation_tile_bytes=pd.TILE_BYTES_BY_DTYPE[ttnn.bfloat16],
+                weight_tile_bytes=pd.TILE_BYTES_BY_DTYPE[weight_dtype],
+                out_tile_bytes=pd.TILE_BYTES_BY_DTYPE[ttnn.bfloat16],
+            )
+            if estimate <= pd.SLAB_L1_BUDGET_BYTES:  # the widest K block that fits this M block
+                score = cost(per_core_m, block_h, in0_block_w)
+                if score < best[0]:
+                    best = (score, tuned)
+                break
+    return best[1]
+
+
 def slab_linear_column_blocks(n: int) -> tuple[tuple[int, int], ...]:
     """The ``[start, end)`` column blocks of a slab linear of width ``n``: one block up to ``SLAB_LINEAR_MAX_COLUMNS``,
     else equal whole-tile blocks (the last one narrower)."""
@@ -3282,6 +3346,9 @@ class Qwen38TTNNGDN:
         blocks = slab_linear_column_blocks(PROJECTION_WIDTH_PER_DEVICE)
         block_n = blocks[0][1] - blocks[0][0]
         config = self.prefill_dense.blocked_program_config(rows, HIDDEN_SIZE, PROJECTION_WIDTH_PER_DEVICE, block_n)
+        config = tuned_row_group_config(
+            self.mesh_device, config, rows, HIDDEN_SIZE, which="in", weight_dtype=self.weights.projection_dtype
+        )
         projected = prefill_linear(
             full_hidden, self.weights.qkvzab, config, compute_kernel_config=self.projection_compute_config
         )
@@ -3297,7 +3364,14 @@ class Qwen38TTNNGDN:
         partial = prefill_linear(
             gated,
             self.weights.out,
-            self.prefill_dense.program_config(rows, VALUE_WIDTH_PER_DEVICE, HIDDEN_SIZE),
+            tuned_row_group_config(
+                self.mesh_device,
+                self.prefill_dense.program_config(rows, VALUE_WIDTH_PER_DEVICE, HIDDEN_SIZE),
+                rows,
+                VALUE_WIDTH_PER_DEVICE,
+                which="out",
+                weight_dtype=self.weights.projection_dtype,
+            ),
             compute_kernel_config=self.projection_compute_config,
         )
         _deallocate(gated)

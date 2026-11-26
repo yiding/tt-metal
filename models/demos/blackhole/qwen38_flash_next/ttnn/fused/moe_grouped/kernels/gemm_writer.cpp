@@ -90,6 +90,10 @@ FORCE_INLINE void untilize_row(uint32_t tiles_l1, uint32_t r, uint32_t row_l1) {
     }
 }
 
+// T10 (named arg `t10`): the compute packs the down output ROW_MAJOR (pack_untilize_dest): cb_out holds the row
+// tile's 32 rows of this core's out_tiles columns (row r at r * stage_row_bytes), written as they are.
+constexpr uint32_t t10 = get_named_compile_time_arg_val("t10");
+
 }  // namespace
 
 void kernel_main() {
@@ -133,7 +137,6 @@ void kernel_main() {
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_landed_id));
     cb_reserve_back(cb_stage, 1);
     const uint32_t stage_l1 = get_write_ptr(cb_stage);
-
     Laps laps;
     // the output side walks the jobs one row tile behind
     uint32_t out_job = 0, out_tile_in_job = 0;
@@ -147,10 +150,15 @@ void kernel_main() {
         cb_wait_front(cb_out, out_tiles);
         laps.lap(6);
         const uint32_t tiles_l1 = get_read_ptr(cb_out);
-        invalidate_l1_cache();  // the packer wrote the tiles; the untilize reads them through the RISC's cache
+        if constexpr (t10 == 0) {
+            invalidate_l1_cache();  // the packer wrote the tiles; the untilize reads them through the RISC's cache
+        }
         for (uint32_t r = 0; r < real && !(ablate & 2); ++r) {
-            const uint32_t row_l1 = stage_l1 + r * stage_row_bytes;
-            untilize_row(tiles_l1, r, row_l1);
+            uint32_t row_l1 = tiles_l1 + r * stage_row_bytes;  // t10: cb_out is ROW_MAJOR already
+            if constexpr (t10 == 0) {
+                row_l1 = stage_l1 + r * stage_row_bytes;
+                untilize_row(tiles_l1, r, row_l1);
+            }
             uint32_t offset = 0;
             for (uint32_t g = 0; g < groups; ++g) {
                 const uint32_t tiles = get_arg_val<uint32_t>(groups_arg + 2 * g);

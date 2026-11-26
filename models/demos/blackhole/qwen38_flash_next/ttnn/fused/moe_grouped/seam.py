@@ -48,15 +48,21 @@ def _owner(moe):
     return owner
 
 
-def routed_rows(moe, full_hidden, routing, packed_w0_w1, packed_w2, slabs):
+def routed_rows(moe, full_hidden, routing, packed_w0_w1, packed_w2, slabs, shared=None):
     """The seam's contract (``routed_rows_moe_compute``): this device's routed partial, BF16 TILE ``[1,1,R,2560]``
-    DRAM, marked LOCAL_PARTIAL; inputs borrowed."""
+    DRAM, marked LOCAL_PARTIAL; inputs borrowed.
+
+    T10: the dispatch and the combine read the router's TILE indices / scores in place (no ROW_MAJOR conversion).
+    ``shared`` = (the ungated shared partial, its sigmoid ``[1,1,R,1]``): the result is the local sum
+    ``routed + shared * sig`` with the chain's ``ttnn.mul`` / ``ttnn.add`` arithmetic (the combine's epilogue; the
+    moe_compute form runs the two ops)."""
 
     from ... import moe as moe_module
 
     rows = int(routing.rows)
     if rows < int(os.environ.get(MIN_ROWS_ENV, MIN_ROWS)) or rows % 32:
-        return moe_module.routed_rows_moe_compute(moe, full_hidden, routing, packed_w0_w1, packed_w2, slabs)
+        partial = moe_module.routed_rows_moe_compute(moe, full_hidden, routing, packed_w0_w1, packed_w2, slabs)
+        return partial if shared is None else moe_module.add_gated_shared(moe, partial, shared, full_hidden)
     slots = moe._expert_slots(packed_w0_w1, packed_w2)
     w01 = [w for w, _ in slots]
     w2 = [w for _, w in slots]
@@ -68,14 +74,14 @@ def routed_rows(moe, full_hidden, routing, packed_w0_w1, packed_w2, slabs):
         columns=mesh.compute_with_storage_grid_size().x,
     )
     dram = ttnn.DRAM_MEMORY_CONFIG
-    routing_rm = moe.routing_rows_rm(routing, 0, rows)
     hidden_rm = ttnn.to_layout(full_hidden, ttnn.ROW_MAJOR_LAYOUT, memory_config=dram)
+    partial_shared, sig = shared if shared is not None else (None, None)
     try:
         partial = routed_partial(
-            hidden_rm, routing_rm.indices, routing_rm.scores, _owner(moe), w01, w2, slot_width=slot_width, geo=geo
+            hidden_rm, routing.indices, routing.scores, _owner(moe), w01, w2, slot_width=slot_width, geo=geo,
+            shared=partial_shared, sig=sig,
         )
     finally:
-        for t in (hidden_rm, routing_rm.indices, routing_rm.scores):
-            ttnn.deallocate(t)
+        ttnn.deallocate(hidden_rm)
     moe.mesh_contract.mark_local_partial(partial, replicated_reference=full_hidden, expected_shape=(1, 1, rows, HIDDEN))
     return partial

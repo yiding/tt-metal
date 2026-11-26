@@ -59,10 +59,15 @@ GEMM_CBS = (
     ("cb_wctl", 5, U32, SCHED_PAGE_BYTES, 1),
     ("cb_stage", 6, U32, fp.TILE * OUT_TILES * 64, 1),
     ("cb_xstage", 7, U32, 2 * fp.TILE * (HIDDEN_TILES // COLUMN_CORES) * 64 + 64 * 128, 1),
+    # T10 x_tilize: the gathered ROW_MAJOR x piece (two row tiles) and its tiles from the compute
+    ("cb_xrm", 8, ttnn.bfloat16, BF16_TILE, 2 * (HIDDEN_TILES // COLUMN_CORES)),
+    ("cb_xt", 18, ttnn.bfloat16, BF16_TILE, 2 * (HIDDEN_TILES // COLUMN_CORES)),
+    # ... and the whole token rows a core gathers (rows c, c + 10, ... of two row tiles)
+    ("cb_xrows", 9, U32, 2 * -(-fp.TILE // COLUMN_CORES) * HIDDEN * 2, 1),
     ("cb_act", 16, ttnn.bfloat16, BF16_TILE, 2 * ACT_TILES),
     ("cb_out", 17, ttnn.bfloat16, BF16_TILE, 2 * OUT_TILES),
 )
-SEMAPHORES = ("sem_x_free", "sem_x_landed", "sem_inter_free", "sem_inter_landed")
+SEMAPHORES = ("sem_x_free", "sem_x_landed", "sem_inter_free", "sem_inter_landed", "sem_xrm_free", "sem_rows_landed")
 
 
 # ---------------------------------------------------------------- dispatch (host form)
@@ -293,6 +298,10 @@ def grouped_gemm_program(
         # debug: per-phase wall-clock laps of the reader / writer, DPRINTed at the end (needs TT_METAL_DPRINT_CORES)
         ("timing", int(os.environ.get("MG_TIMING", "0"))),
         ("weight_chunk", int(os.environ.get("MG_WCHUNK", "96"))),  # BF4 tiles of weight reads issued per row tile
+        # T10 (debug switches, 1 in use): t10 = the packer untilizes the down output (pack_untilize_dest; 0: the
+        # writer RISC), x_tilize = the unpacker tilizes the gathered x piece (tilize_block; 0: the reader RISC)
+        ("t10", int(os.environ.get("MG_T10", "1"))),
+        ("x_tilize", int(os.environ.get("MG_XTILIZE", "1"))),
     ]
     reader_args, writer_args, compute_args = [], [], []
     for n in range(columns):
@@ -388,7 +397,7 @@ def _env_key() -> tuple:
     """The debug switches the programs read from the environment (named compile-time args)."""
 
     get = os.environ.get
-    return get("MG_ABLATE", "0"), get("MG_TIMING", "0"), get("MG_WCHUNK", "96")
+    return get("MG_ABLATE", "0"), get("MG_TIMING", "0"), get("MG_WCHUNK", "96"), get("MG_T10", "1"), get("MG_XTILIZE", "1")
 
 
 # ---------------------------------------------------------------- combine (moe_slab_reduce's chain over sorted rows)
@@ -401,9 +410,22 @@ COMBINE_CBS = (
     ("cb_ctl", 5, U32, 64, 1),  # the reader's unit count for the compute
     ("cb_wpass", 6, U32, 64, 1),  # the writer's pass table landing page
 )
+# T10 epilogue (has_shared): the shared partial's band, the broadcast sigmoid, the MAC's routed and the gated tiles
+SHARED_CBS = (
+    ("cb_shared", 7, ttnn.bfloat16, BF16_TILE, 16),
+    ("cb_sig", 8, ttnn.bfloat16, BF16_TILE, 2),
+    ("cb_routed", 9, ttnn.bfloat16, BF16_TILE, 8),
+    ("cb_gated", 10, ttnn.bfloat16, BF16_TILE, 8),
+)
 
 
-def combine_program(sorted_rows, scores, row_map, passes, out, *, rows: int, pass_index: int):
+def _route_tiled(scores) -> int:
+    """1: ``scores`` is the router's bf16 TILE ``[1, 1, rows, 10]`` (read in place), 0: its ROW_MAJOR copy."""
+
+    return int(scores.layout == ttnn.TILE_LAYOUT)
+
+
+def combine_program(sorted_rows, scores, row_map, passes, out, shared=None, sig=None, *, rows: int, pass_index: int):
     from .. import moe_slab_reduce as sr
 
     mesh = sorted_rows.device()
@@ -411,24 +433,42 @@ def combine_program(sorted_rows, scores, row_map, passes, out, *, rows: int, pas
     ncores = min(grid.x * grid.y, rows // fp.TILE * sr.BANDS)
     work = [fp.CoreWork(ttnn.CoreCoord(i // grid.y, i % grid.y), i, 1) for i in range(ncores)]
     cores = fp.core_rectangle(work, mesh)
-    cb_specs = [c for c in sr.CBS if c[0] != "cb_owner"] + list(COMBINE_CBS)
-    named = [(name, index) for name, index, *_ in cb_specs] + [
+    has_shared = shared is not None
+    # cb_route: scores rows (or the score tile), the map rows, then (has_shared) the row tile's sigmoid tile
+    cb_specs = [
+        (c if c[0] != "cb_route" else (c[0], c[1], c[2], c[3], 3)) for c in sr.CBS if c[0] != "cb_owner"
+    ] + list(COMBINE_CBS)
+    named = [(name, index) for name, index, *_ in cb_specs] + [(name, index) for name, index, *_ in SHARED_CBS] + [
         ("top_k", sr.TOP_K),
         ("band", sr.BAND),
         ("bands", sr.BANDS),
         ("rows", rows),
         ("map_words", MAP_WORDS),
+        ("route_tiled", _route_tiled(scores)),
+        ("has_shared", int(has_shared)),
     ]
+    if has_shared:
+        cb_specs += list(SHARED_CBS)
     cbs = [fp.cb_descriptor(index, dtype, page, pages, cores) for _n, index, dtype, page, pages in cb_specs]
+    # without the epilogue the shared / sigmoid accessors are placeholders (the scores'), never read
+    extra = (shared, sig) if has_shared else (scores, scores)
     reader = fp.reader_kernel(
         fp.kernel_source(NAME, "combine_reader.cpp"),
         cores,
-        [*fp.accessor_args(sorted_rows), *fp.accessor_args(scores), *fp.accessor_args(row_map), *fp.accessor_args(passes)],
+        [
+            *fp.accessor_args(sorted_rows),
+            *fp.accessor_args(scores),
+            *fp.accessor_args(row_map),
+            *fp.accessor_args(passes),
+            *fp.accessor_args(extra[0]),
+            *fp.accessor_args(extra[1]),
+        ],
         [
             (
                 w.core,
                 [sorted_rows.buffer_address(), scores.buffer_address(), row_map.buffer_address()]
-                + [passes.buffer_address(), pass_index, w.start, ncores],
+                + [passes.buffer_address(), pass_index, w.start, ncores]
+                + ([shared.buffer_address(), sig.buffer_address()] if has_shared else [0, 0]),
             )
             for w in work
         ],
@@ -453,19 +493,27 @@ def combine_program(sorted_rows, scores, row_map, passes, out, *, rows: int, pas
     return fp.program_descriptor([reader, writer, compute], cbs=cbs)
 
 
-def combine(sorted_rows, scores, row_map, passes, out, *, pass_index: int = 0):
+def combine(sorted_rows, scores, row_map, passes, out, *, pass_index: int = 0, shared=None, sig=None):
     """Pass ``pass_index`` of the routed local partial into ``out`` (``[1, 1, rows, 2560]`` bf16 TILE; the pass's rows
     only): moe_slab_reduce's score-weighted MAC chain (slot order 0..9, HiFi4, fp32 DEST) over the owned slots, each
     read from ``sorted_rows`` (ROW_MAJOR bf16 ``[1, 1, C, 2560]``) at ``row_map`` (uint32 ``[1, 1, rows, MAP_WORDS]``,
     ``UNOWNED`` for the other device's slots). ``scores`` as moe_slab_reduce's: ``[1, 1, rows, 10]`` bf16 ROW_MAJOR.
-    ``passes`` uint32 ``[1, 1, max_passes, 16]``: page k = (first row, end row) of pass k."""
+    ``passes`` uint32 ``[1, 1, max_passes, 16]``: page k = (first row, end row) of pass k. ``scores`` may also be
+    the router's bf16 TILE ``[1, 1, rows, 10]`` (read in place, the same values).
+
+    T10: with ``shared`` (the ungated shared-expert partial, bf16 TILE ``[1, 1, rows, 2560]``) and ``sig`` (its
+    sigmoid gate, bf16 TILE ``[1, 1, rows, 1]``), ``out`` is moe_post's epilogue: ``routed + shared * sig`` with the
+    row group's ``ttnn.mul`` / ``ttnn.add`` arithmetic (the local sum ``forward_rows`` reduce-scatters)."""
 
     rows = int(scores.shape[-2])
-    tensors = (sorted_rows, scores, row_map, passes, out)
-    key = ("moe_grouped.combine", rows, *(fp.tensor_key(t) for t in tensors))
+    if (shared is None) != (sig is None):
+        raise ValueError("the combine epilogue takes both the shared partial and its sigmoid")
+    tensors = (sorted_rows, scores, row_map, passes, out) + ((shared, sig) if shared is not None else ())
+    key = ("moe_grouped.combine", rows, shared is not None, *(fp.tensor_key(t) for t in tensors))
 
-    def build(sorted_rows, scores, row_map, passes, out, pass_index):
-        return combine_program(sorted_rows, scores, row_map, passes, out, rows=rows, pass_index=pass_index)
+    def build(*args):
+        *ts, pass_index = args
+        return combine_program(*ts, rows=rows, pass_index=pass_index)
 
     return fp.launch(key, build, tensors, (int(pass_index),))
 
@@ -502,8 +550,15 @@ def _timing():
 def dispatch_count_program(routing_rm, owner, hist, lists, geo: Geometry):
     mesh = routing_rm.device()
     work, cores = _dispatch_cores(geo, mesh)
-    scratch = EXPERTS * 4 + _hist_page_bytes(geo) + geo.local_experts * 4 + geo.list_page_bytes + geo.chunk * 64
+    tiled = _route_tiled(routing_rm)
+    index_bytes = 4 if routing_rm.dtype in (ttnn.uint32, ttnn.int32) else 2
+    if not tiled and index_bytes != 2:
+        raise ValueError(f"ROW_MAJOR routing indices must be uint16, got {routing_rm.dtype}")
+    route_bytes = geo.chunk * 32 * index_bytes if tiled else geo.chunk * 64  # whole tiles / 64-byte rows
+    scratch = EXPERTS * 4 + _hist_page_bytes(geo) + geo.local_experts * 4 + geo.list_page_bytes + route_bytes
     named = [
+        ("route_tiled", tiled),
+        ("index_bytes", index_bytes),
         ("cb_scratch", 0),
         ("top_k", TOP_K),
         ("experts", EXPERTS),
@@ -600,8 +655,8 @@ def _u32(shape, mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG):
 
 
 def dispatch(routing_rm, owner, geo: Geometry) -> Dispatch:
-    """``routing_rm`` uint16 ROW_MAJOR ``[1, 1, rows, 10]`` global expert ids; ``owner`` uint16 ROW_MAJOR ``[1, 512]``
-    (nonzero: this device's experts)."""
+    """``routing_rm`` uint16 ROW_MAJOR ``[1, 1, rows, 10]`` global expert ids, or (T10) the router's own TILE indices
+    (uint16 / uint32, read in place); ``owner`` uint16 ROW_MAJOR ``[1, 512]`` (nonzero: this device's experts)."""
 
     mesh = routing_rm.device()
     hist = _u32((1, 1, geo.cores, _hist_page_bytes(geo) // 4), mesh)
@@ -629,9 +684,14 @@ def dispatch(routing_rm, owner, geo: Geometry) -> Dispatch:
     return out
 
 
-def routed_partial(hidden_rm, routing_rm, scores_rm, owner, w01_slots, w2_slots, *, slot_width: int, geo: Geometry):
+def routed_partial(
+    hidden_rm, routing_rm, scores_rm, owner, w01_slots, w2_slots, *, slot_width: int, geo: Geometry, shared=None,
+    sig=None
+):
     """This device's routed partial of a row group, ``[1, 1, rows, 2560]`` bf16 TILE: dispatch, then per pass the
-    grouped GEMM into the sorted rows and the combine of the pass's rows."""
+    grouped GEMM into the sorted rows and the combine of the pass's rows. The routing may be ROW_MAJOR or the
+    router's TILE tensors. With ``shared`` / ``sig`` (T10) the result is the local sum ``routed + shared * sig``
+    (:func:`combine`'s epilogue)."""
 
     mesh = hidden_rm.device()
     d = dispatch(routing_rm, owner, geo)
@@ -642,7 +702,7 @@ def routed_partial(hidden_rm, routing_rm, scores_rm, owner, w01_slots, w2_slots,
             hidden_rm, d.sorted_tokens, d.schedule, sorted_rows, w01_slots, w2_slots, slot_width=slot_width,
             pass_index=k, cap_tiles=geo.cap_tiles,
         )
-        combine(sorted_rows, scores_rm, d.row_map, d.passes, out, pass_index=k)
+        combine(sorted_rows, scores_rm, d.row_map, d.passes, out, pass_index=k, shared=shared, sig=sig)
     for t in (sorted_rows, d.row_map, d.sorted_tokens, d.schedule, d.passes):
         ttnn.deallocate(t)
     return out

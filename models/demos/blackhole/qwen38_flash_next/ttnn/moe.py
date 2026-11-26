@@ -724,15 +724,44 @@ def register_routed_rows(name: str, fn: Callable[..., Any]) -> None:
     _ROUTED_ROWS[name] = fn
 
 
-def _routed_rows_grouped(moe, full_hidden, routing, packed_w0_w1, packed_w2, slabs):
+SHARED_ROWS_ENV = "QWEN38_MOE_SHARED_ROWS"
+
+
+def shared_rows_fused(environ=None) -> bool:
+    """T10: the row group's shared-expert eltwise glue as one program (``fused/moe_grouped/shared.py``, bitwise);
+    ``QWEN38_MOE_SHARED_ROWS=0`` keeps the op chain."""
+
+    environ = os.environ if environ is None else environ
+    return environ.get(SHARED_ROWS_ENV, "1").strip() != "0"
+
+
+def add_gated_shared(moe, routed_partial, shared, full_hidden):
+    """``routed_partial + partial * sig`` for ``shared`` = (the ungated shared partial, its ``[1,1,R,1]`` sigmoid):
+    the row group's own ``ttnn.mul`` and ``ttnn.add`` (``forward_rows``' order: routed + shared). Frees
+    ``routed_partial``; returns the local sum marked LOCAL_PARTIAL."""
+
+    dram = ttnn.DRAM_MEMORY_CONFIG
+    partial, scalar_gate = shared
+    gated = ttnn.mul(partial, scalar_gate, memory_config=dram)
+    local_sum = ttnn.add(routed_partial, gated, memory_config=dram)
+    _deallocate(gated, routed_partial)
+    moe.mesh_contract.mark_local_partial(
+        local_sum, replicated_reference=full_hidden, expected_shape=(1, 1, int(_shape(full_hidden)[2]), HIDDEN_SIZE)
+    )
+    return local_sum
+
+
+def _routed_rows_grouped(moe, full_hidden, routing, packed_w0_w1, packed_w2, slabs, shared=None):
     """T2's grouped-GEMM form (``fused/moe_grouped``): the row group's experts each streamed once, bit for bit this
-    seam's moe_compute form; groups under 4096 rows keep the moe_compute form."""
+    seam's moe_compute form; groups under 4096 rows keep the moe_compute form. T10: with ``shared`` it returns the
+    local sum (the combine's epilogue does the shared gate multiply and the add)."""
 
     from models.demos.blackhole.qwen38_flash_next.ttnn.fused.moe_grouped import seam
 
-    return seam.routed_rows(moe, full_hidden, routing, packed_w0_w1, packed_w2, slabs)
+    return seam.routed_rows(moe, full_hidden, routing, packed_w0_w1, packed_w2, slabs, shared=shared)
 
 
+_routed_rows_grouped.fuses_shared = True  # forward_rows hands it the ungated shared partial (T10)
 register_routed_rows("moe_grouped", _routed_rows_grouped)
 
 
@@ -2067,12 +2096,13 @@ class Qwen38TTNNMoE:
         phase_observer("after-selective-reduce")
         return partial
 
-    def _shared_partial_slab(self, full_hidden, rows: int | None = None):
+    def _shared_partial_slab(self, full_hidden, rows: int | None = None, *, gated: bool = True):
         """The shared-expert chain over every slab row: the linears as 2D-multicast matmuls on interleaved weight
         copies, the activations interleaved (the same element arithmetic as the per-tile form); gate and up run as one
         [gate | up] linear on the resident prefill weight, cut into two whole-tile slices (off TP4: one
         [gate | up | scalar | 0] linear on the decode weight's per-slab copy, cut into gate, up and the scalar).
-        ``rows``: a row group's rows (default the instance's)."""
+        ``rows``: a row group's rows (default the instance's). ``gated=False`` (T10) stops before the gate multiply and
+        returns (the ungated partial, its ``[1,1,R,1]`` sigmoid gate) for a consumer that multiplies them itself."""
 
         rows = self.rows if rows is None else rows
         full_hidden_shape = (1, 1, rows, HIDDEN_SIZE)
@@ -2089,6 +2119,26 @@ class Qwen38TTNNMoE:
                 self._slab_program_config(HIDDEN_SIZE, fused.shared_expert.CAT_WIDTH, rows=rows),
                 compute_kernel_config=self.shared_compute_config,
             )
+            gate_tiles = local_intermediate // 32
+            from models.demos.blackhole.qwen38_flash_next.ttnn.fused.moe_grouped import shared as grouped_shared
+
+            if not gated and shared_rows_fused() and grouped_shared.admits(gate_up, gate_tiles):
+                # T10: the slices, silu, multiply and sigmoid as one program (the same instruction sequences)
+                intermediate, scalar_gate = grouped_shared.shared_rows(gate_up, gate_tiles=gate_tiles)
+                _deallocate(gate_up)
+                dense.retag_sharded(intermediate, reference=full_hidden, shard_dim=3)
+                fused.program.stamp_topology(scalar_gate, full_hidden)
+                partial = prefill_linear(
+                    intermediate,
+                    self.weights.shared_down,
+                    self._slab_program_config(local_intermediate, HIDDEN_SIZE, rows=rows),
+                    compute_kernel_config=self.shared_compute_config,
+                )
+                _deallocate(intermediate)
+                self.mesh_contract.mark_local_partial(
+                    partial, replicated_reference=full_hidden, expected_shape=full_hidden_shape
+                )
+                return partial, scalar_gate
             scalar = ttnn.slice(
                 gate_up,
                 (0, 0, 0, 2 * local_intermediate),
@@ -2136,6 +2186,9 @@ class Qwen38TTNNMoE:
             )
         self.mesh_contract.validate_tensor(scalar, placement=TensorPlacement.REPLICATED)
         scalar_gate = ttnn.sigmoid(scalar, memory_config=dram)
+        if not gated:
+            _deallocate(scalar)
+            return partial, scalar_gate
         gated_partial = ttnn.mul(partial, scalar_gate, memory_config=dram)
         _deallocate(partial, scalar, scalar_gate)
         self.mesh_contract.mark_local_partial(
@@ -2356,20 +2409,36 @@ class Qwen38TTNNMoE:
             routing = self._route_rows(full_hidden, rows)
             owned += [routing.scores, routing.indices]
             self._synchronize_stage("route")
-            shared = self._shared_partial_slab(full_hidden, rows)
-            owned.append(shared)
-            self._synchronize_stage("shared-partial")
-            routed_partial = routed(self, full_hidden, routing, packed_w0_w1, packed_w2, slabs)
-            owned.append(routed_partial)
-            self._synchronize_stage("routed-partial")
-            self.mesh_contract.validate_tensor(routed_partial, placement=TensorPlacement.LOCAL_PARTIAL)
-            if _shape(routed_partial) != full_shape:
-                raise RuntimeError(f"the routed rows returned {_shape(routed_partial)}, expected {full_shape}")
-            local_sum = ttnn.add(routed_partial, shared, memory_config=dram)  # the slab's order: routed + shared
-            owned.append(local_sum)
-            for tensor in (routed_partial, shared):
-                owned[:] = [kept for kept in owned if kept is not tensor]  # identity: Tensor.__eq__ is ttnn.eq
-                ttnn.deallocate(tensor)
+            if getattr(routed, "fuses_shared", False):
+                # T10: the routed form takes the ungated shared partial and its sigmoid and returns the local sum
+                # (routed + partial * sig with the chain's multiply and add, the slab's order)
+                shared_pair = self._shared_partial_slab(full_hidden, rows, gated=False)
+                owned.extend(shared_pair)
+                self._synchronize_stage("shared-partial")
+                local_sum = routed(self, full_hidden, routing, packed_w0_w1, packed_w2, slabs, shared=shared_pair)
+                owned.append(local_sum)
+                self._synchronize_stage("routed-partial")
+                self.mesh_contract.validate_tensor(local_sum, placement=TensorPlacement.LOCAL_PARTIAL)
+                if _shape(local_sum) != full_shape:
+                    raise RuntimeError(f"the routed rows returned {_shape(local_sum)}, expected {full_shape}")
+                for tensor in shared_pair:
+                    owned[:] = [kept for kept in owned if kept is not tensor]  # identity: Tensor.__eq__ is ttnn.eq
+                    ttnn.deallocate(tensor)
+            else:
+                shared = self._shared_partial_slab(full_hidden, rows)
+                owned.append(shared)
+                self._synchronize_stage("shared-partial")
+                routed_partial = routed(self, full_hidden, routing, packed_w0_w1, packed_w2, slabs)
+                owned.append(routed_partial)
+                self._synchronize_stage("routed-partial")
+                self.mesh_contract.validate_tensor(routed_partial, placement=TensorPlacement.LOCAL_PARTIAL)
+                if _shape(routed_partial) != full_shape:
+                    raise RuntimeError(f"the routed rows returned {_shape(routed_partial)}, expected {full_shape}")
+                local_sum = ttnn.add(routed_partial, shared, memory_config=dram)  # the slab's order: routed + shared
+                owned.append(local_sum)
+                for tensor in (routed_partial, shared):
+                    owned[:] = [kept for kept in owned if kept is not tensor]  # identity: Tensor.__eq__ is ttnn.eq
+                    ttnn.deallocate(tensor)
             self.mesh_contract.mark_local_partial(local_sum, replicated_reference=full_hidden, expected_shape=full_shape)
             self._synchronize_stage("local-add-mark")
             if TP_SIZE == 1:

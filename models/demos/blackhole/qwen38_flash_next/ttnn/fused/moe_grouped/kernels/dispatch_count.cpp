@@ -11,6 +11,9 @@
 // - list page i: its owned pairs counting-sorted by local expert, token order inside an expert (a token routes to an
 //   expert at most once), each as token << 4 | slot.
 // Step 2 (dispatch_map.cpp) turns the histograms into the sorted rows.
+// T10 route_tiled: the indices come as the router's TILE [rows, 10 (32)] tensor (uint16 or uint32, index_bytes),
+// whole tile pages per 32 tokens (token t's slots at face (t % 32 / 16) * 2, face row t % 16), instead of the uint16
+// ROW_MAJOR copy: the same values.
 
 #include <cstdint>
 
@@ -27,6 +30,9 @@ constexpr uint32_t list_page_bytes = get_named_compile_time_arg_val("list_page_b
 constexpr uint32_t route_pitch = 64;  // one routing row per 64 bytes of L1 (DRAM read alignment)
 constexpr uint32_t hist_page_bytes = local_experts * 8 + 64;
 constexpr uint32_t not_local = 0xFFFF;
+constexpr uint32_t route_tiled = get_named_compile_time_arg_val("route_tiled");
+constexpr uint32_t index_bytes = get_named_compile_time_arg_val("index_bytes");
+constexpr uint32_t index_tile_bytes = 1024 * index_bytes;
 static_assert(top_k <= 16, "the slot fits the list entry's low 4 bits");
 static_assert(experts % 32 == 0 && hist_page_bytes % 64 == 0, "64-byte aligned pages");
 
@@ -79,8 +85,14 @@ void kernel_main() {
     const uint32_t route_l1 = list_l1 + list_page_bytes;
 
     noc_async_read(owner.get_noc_addr(0), owner_l1, experts * 2);
-    for (uint32_t t = 0; t < tokens; ++t) {
-        noc_async_read(routing.get_noc_addr(first_token + t), route_l1 + t * route_pitch, top_k * 2);
+    if constexpr (route_tiled) {
+        for (uint32_t tile = 0; tile * 32 < tokens; ++tile) {
+            noc_async_read(routing.get_noc_addr(first_token / 32 + tile), route_l1 + tile * index_tile_bytes, index_tile_bytes);
+        }
+    } else {
+        for (uint32_t t = 0; t < tokens; ++t) {
+            noc_async_read(routing.get_noc_addr(first_token + t), route_l1 + t * route_pitch, top_k * 2);
+        }
     }
     noc_async_read_barrier();
     laps.lap(0);
@@ -92,6 +104,16 @@ void kernel_main() {
     uint32_t* fill = reinterpret_cast<uint32_t*>(fill_l1);
     uint32_t* list = reinterpret_cast<uint32_t*>(list_l1);
     const uint16_t* route = reinterpret_cast<const uint16_t*>(route_l1);
+    const uint32_t* route32 = reinterpret_cast<const uint32_t*>(route_l1);
+    auto expert_of = [&](uint32_t t, uint32_t k) -> uint32_t {
+        if constexpr (route_tiled) {
+            const uint32_t r = t & 31;
+            const uint32_t element = (t / 32) * 1024 + (r < 16 ? 0 : 512) + (r & 15) * 16 + k;
+            return index_bytes == 4 ? route32[element] : route[element];
+        } else {
+            return route[t * (route_pitch / 2) + k];
+        }
+    };
 
     uint32_t next_local = 0;
     for (uint32_t e = 0; e < experts; ++e) {
@@ -102,7 +124,7 @@ void kernel_main() {
     }
     for (uint32_t t = 0; t < tokens; ++t) {
         for (uint32_t k = 0; k < top_k; ++k) {
-            const uint32_t e = route[t * (route_pitch / 2) + k];
+            const uint32_t e = expert_of(t, k);
             const uint32_t l = e < experts ? local[e] : not_local;
             if (l != not_local) {
                 hist[l] = hist[l] + 1;
@@ -121,7 +143,7 @@ void kernel_main() {
     hist[2 * local_experts] = running;
     for (uint32_t t = 0; t < tokens; ++t) {
         for (uint32_t k = 0; k < top_k; ++k) {
-            const uint32_t e = route[t * (route_pitch / 2) + k];
+            const uint32_t e = expert_of(t, k);
             const uint32_t l = e < experts ? local[e] : not_local;
             if (l != not_local) {
                 const uint32_t at = fill[l];

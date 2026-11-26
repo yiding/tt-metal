@@ -11,6 +11,12 @@
 // unit range of this core from the pass table), so the output is its chain's bit for bit when the rows are equal.
 // A pass covers rows [first, end) (pass table page `pass`); its units are split evenly over the combine cores; this
 // reader hands the count to the compute through cb_ctl.
+// T10:
+// - route_tiled: the scores come as the router's bf16 TILE [rows, 10 (32)] tensor (one 2 KB tile page per row tile,
+//   row j's slots at face (j / 16) * 2, face row j % 16) instead of its ROW_MAJOR copy: the same values.
+// - has_shared (moe_post's epilogue): per unit also the shared partial's band tiles (bf16 TILE [rows, 2560]) ->
+//   cb_shared and the row tile's sigmoid column (bf16 TILE [rows, 1 (32)], column 0) broadcast across the 32 columns
+//   (binary_ng's unary_bcast<COL> of the broadcast operand: an exact copy) -> cb_sig.
 
 #include <cstdint>
 
@@ -29,6 +35,8 @@ void kernel_main() {
     const uint32_t pass = get_arg_val<uint32_t>(4);
     const uint32_t core = get_arg_val<uint32_t>(5);
     const uint32_t cores = get_arg_val<uint32_t>(6);
+    const uint32_t shared_addr = get_arg_val<uint32_t>(7);
+    const uint32_t sig_addr = get_arg_val<uint32_t>(8);
 
     constexpr uint32_t cb_stage = get_named_compile_time_arg_val("cb_stage");
     constexpr uint32_t cb_scores = get_named_compile_time_arg_val("cb_scores");
@@ -45,6 +53,11 @@ void kernel_main() {
     constexpr uint32_t tile_rows = 32;
     constexpr uint32_t segment_bytes = band * 64;
     constexpr uint32_t unowned = 0xFFFFFFFFu;
+    constexpr uint32_t route_tiled = get_named_compile_time_arg_val("route_tiled");
+    constexpr uint32_t has_shared = get_named_compile_time_arg_val("has_shared");
+    constexpr uint32_t cb_shared = get_named_compile_time_arg_val("cb_shared");
+    constexpr uint32_t cb_sig = get_named_compile_time_arg_val("cb_sig");
+    constexpr uint32_t hidden_tiles = band * bands;
     static_assert(top_k <= map_words && map_pitch % 64 == 0, "one row map page holds a row's slots");
 
     constexpr auto rows_args = TensorAccessorArgs<0, 0>();
@@ -60,6 +73,12 @@ void kernel_main() {
         map_args.next_compile_time_args_offset(),
         map_args.next_common_runtime_args_offset()>();
     constexpr uint32_t cb_ctl = get_named_compile_time_arg_val("cb_ctl");
+    constexpr auto shared_args = TensorAccessorArgs<
+        passes_args.next_compile_time_args_offset(),
+        passes_args.next_common_runtime_args_offset()>();
+    constexpr auto sig_args = TensorAccessorArgs<
+        shared_args.next_compile_time_args_offset(),
+        shared_args.next_common_runtime_args_offset()>();
     const PassUnits split = pass_units<bands>(passes_args, passes_addr, pass, core, cores, cb_ctl);
     const uint32_t first_unit = split.first, units = split.count;
     {
@@ -80,6 +99,8 @@ void kernel_main() {
     const CoreLocalMem<volatile uint16_t> route_scores(route_scores_base);
     const CoreLocalMem<volatile uint32_t> map_rows(map_base);
     uint32_t routed_row_tile = 0xFFFFFFFFu;
+    // has_shared: the row tile's sigmoid tile lands after the map rows (route page 2 is the map's: 32 x 64 bytes)
+    const uint32_t sig_src_base = map_base + tile_rows * map_pitch;
 
     for (uint32_t unit = first_unit; unit < first_unit + units; ++unit) {
         const uint32_t row_tile = unit / bands, column_band = unit % bands;
@@ -88,12 +109,21 @@ void kernel_main() {
                 const uint32_t row = row_tile * tile_rows + j;
                 noc.async_read(
                     row_map, CoreLocalMem<uint32_t>(map_base + j * map_pitch), map_pitch, {.page_id = row}, {});
-                noc.async_read(
-                    scores,
-                    CoreLocalMem<uint32_t>(route_scores_base + j * route_pitch),
-                    route_bytes,
-                    {.page_id = row},
-                    {});
+                if constexpr (!route_tiled) {
+                    noc.async_read(
+                        scores,
+                        CoreLocalMem<uint32_t>(route_scores_base + j * route_pitch),
+                        route_bytes,
+                        {.page_id = row},
+                        {});
+                }
+            }
+            if constexpr (route_tiled) {
+                noc.async_read(scores, CoreLocalMem<uint32_t>(route_scores_base), tile_bytes, {.page_id = row_tile}, {});
+            }
+            if constexpr (has_shared) {
+                const auto sig = TensorAccessor(sig_args, sig_addr);
+                noc.async_read(sig, CoreLocalMem<uint32_t>(sig_src_base), tile_bytes, {.page_id = row_tile}, {});
             }
             noc.async_read_barrier();
             routed_row_tile = row_tile;
@@ -113,7 +143,8 @@ void kernel_main() {
             const uint32_t column0_element = (j < 16) ? j * 16 : 512 + (j - 16) * 16;
             for (uint32_t k = 0; k < top_k; ++k) {
                 if (map_rows[j * map_words + k] != unowned) {
-                    score_words[k * 1024 + column0_element] = route_scores[j * route_words + k];
+                    score_words[k * 1024 + column0_element] =
+                        route_tiled ? route_scores[column0_element + k] : route_scores[j * route_words + k];
                 }
             }
         }
@@ -132,7 +163,39 @@ void kernel_main() {
                 }
             }
         }
-        noc.async_read_barrier();
+        if constexpr (has_shared) {
+            DataflowBuffer shared_tiles(cb_shared);
+            shared_tiles.reserve_back(band);
+            const auto shared = TensorAccessor(shared_args, shared_addr);
+            for (uint32_t c = 0; c < band; ++c) {
+                noc.async_read(
+                    shared,
+                    CoreLocalMem<uint32_t>(shared_tiles.get_write_ptr() + c * tile_bytes),
+                    tile_bytes,
+                    {.page_id = row_tile * hidden_tiles + offset / 64 + c},
+                    {});
+            }
+            DataflowBuffer sig_tile(cb_sig);
+            sig_tile.reserve_back(1);
+            const CoreLocalMem<volatile uint16_t> src(sig_src_base);
+            const CoreLocalMem<volatile uint32_t> dst(sig_tile.get_write_ptr());
+            for (uint32_t j = 0; j < tile_rows; ++j) {
+                const uint32_t face = j < 16 ? 0 : 2;
+                const uint32_t v = src[face * 256 + (j & 15) * 16];
+                const uint32_t pair = v | (v << 16);
+                for (uint32_t half = 0; half < 2; ++half) {  // faces face and face + 1: columns 0..15, 16..31
+                    const uint32_t word0 = ((face + half) * 256 + (j & 15) * 16) / 2;
+                    for (uint32_t w = 0; w < 8; ++w) {
+                        dst[word0 + w] = pair;
+                    }
+                }
+            }
+            noc.async_read_barrier();
+            shared_tiles.push_back(band);
+            sig_tile.push_back(1);
+        } else {
+            noc.async_read_barrier();
+        }
         score_tiles.push_back(top_k);
         stage.push_back(top_k * band);
     }

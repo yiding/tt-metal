@@ -16,6 +16,8 @@
 #include "api/compute/pack.h"
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/tile_move_copy.h"
+#include "api/compute/pack_untilize.h"
+#include "api/compute/tilize.h"
 #include "api/dataflow/circular_buffer.h"
 #include "ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/kernels/moe_activation.h"
 
@@ -40,6 +42,17 @@ constexpr uint32_t max_groups = 4;
 constexpr auto activation_function = MoEActivationFunction(get_named_compile_time_arg_val("activation_function"));
 constexpr uint32_t full_width = 4;
 constexpr uint32_t ablate = get_named_compile_time_arg_val("ablate");
+// T10 `t10`: the down groups packed ROW_MAJOR into cb_out (pack_untilize_dest, group g at column g * width of an
+// out_tiles-wide row; T2's held 941fbf4f); 0: bf16 tiles, untilized on the writer RISC
+constexpr uint32_t out_untilize = get_named_compile_time_arg_val("t10");
+// T10 `x_tilize`: this core's x piece of row tile t (cb_xrm, 32 ROW_MAJOR rows of x_piece tiles) tilized by the
+// unpacker (tilize_block -> cb_xt; bf16 through srcA and DEST and back, an exact copy) for the reader to multicast;
+// row tile t + 1 is tilized between the gate/up of t and the down of t - 1, so the column's x exchange of t + 1 runs
+// under the down. 0: the reader RISC tilizes.
+constexpr uint32_t x_tilize = get_named_compile_time_arg_val("x_tilize");
+constexpr uint32_t cb_xrm = get_named_compile_time_arg_val("cb_xrm");
+constexpr uint32_t cb_xt = get_named_compile_time_arg_val("cb_xt");
+constexpr uint32_t x_piece = hidden_tiles / get_named_compile_time_arg_val("column_cores");
 
 struct Groups {
     uint32_t count;
@@ -89,12 +102,17 @@ FORCE_INLINE void gate_up(const Groups& gu) {
     cb_pop_front(cb_x, hidden_tiles);
 }
 
-FORCE_INLINE void down(const Groups& dn) {
-    cb_wait_front(cb_inter, intermediate_tiles);
-    cb_reserve_back(cb_out, out_tiles);
+// The packer's untilize mode for the down groups of this core (all of one width: 4, or 2 on the half-group cores).
+// The BH DEST remap is configured once at the start (kernel_main), so these per-row-tile inits are packer-only
+// (configure_remap = false): moe_compute's comment on tt-metal#17132 is about the MATH remap write racing in-flight
+// packs.
+template <uint32_t width>
+FORCE_INLINE void down_groups(const Groups& dn) {
+    if constexpr (out_untilize != 0) {
+        pack_untilize_dest_init<width, out_tiles, false, TILE_C_DIM, false, /*configure_remap=*/false>(cb_out);
+    }
     uint32_t out_tile = 0;
     for (uint32_t g = 0; g < dn.count; ++g) {
-        const uint32_t width = dn.width[g];
         matmul_block_init(cb_inter, cb_w2, /*transpose=*/false, /*ct_dim=*/width, /*rt_dim=*/1, /*kt_dim=*/1);
         tile_regs_acquire();
         for (uint32_t i = 0; i < ((ablate & 8) ? 0 : intermediate_tiles); ++i) {
@@ -102,14 +120,43 @@ FORCE_INLINE void down(const Groups& dn) {
         }
         tile_regs_commit();
         tile_regs_wait();
-        for (uint32_t q = 0; q < width; ++q) {
-            pack_tile<true>(q, cb_out, out_tile + q);
+        if constexpr (out_untilize != 0) {
+            pack_untilize_dest<width, out_tiles>(cb_out, 1, g);
+        } else {
+            for (uint32_t q = 0; q < width; ++q) {
+                pack_tile<true>(q, cb_out, out_tile + q);
+            }
         }
         tile_regs_release();
         out_tile += width;
     }
+    if constexpr (out_untilize != 0) {
+        pack_untilize_uninit(cb_out);
+    }
+}
+
+FORCE_INLINE void down(const Groups& dn) {
+    cb_wait_front(cb_inter, intermediate_tiles);
+    cb_reserve_back(cb_out, out_tiles);
+    if (dn.width[0] == full_width) {
+        down_groups<full_width>(dn);
+    } else {
+        down_groups<full_width / 2>(dn);
+    }
     cb_push_back(cb_out, out_tiles);
     cb_pop_front(cb_inter, intermediate_tiles);
+}
+
+FORCE_INLINE void tilize_x() {
+    reconfig_data_format_srca(cb_w01, cb_xrm);
+    tilize_init(cb_xrm, x_piece, cb_xt);
+    cb_wait_front(cb_xrm, x_piece);
+    cb_reserve_back(cb_xt, x_piece);
+    tilize_block(cb_xrm, x_piece, cb_xt);
+    cb_push_back(cb_xt, x_piece);
+    cb_pop_front(cb_xrm, x_piece);
+    tilize_uninit(cb_xrm, cb_xt);
+    reconfig_data_format_srca(cb_xrm, cb_w01);
 }
 
 }  // namespace
@@ -137,6 +184,11 @@ void kernel_main() {
     if (jobs == 0) {
         return;
     }
+    if constexpr (out_untilize != 0) {
+        // the BH DEST remap pack_untilize needs, once, before any math or pack of this kernel
+        pack_untilize_dest_init<full_width, out_tiles>(cb_out);
+        pack_untilize_uninit(cb_out);
+    }
     pack_reconfig_data_format(cb_act);
     reconfig_data_format_srcb(cb_x);
     reconfig_data_format_srca(cb_w01);
@@ -147,6 +199,11 @@ void kernel_main() {
     uint32_t gu_job_tiles = (read_tile_value(cb_ctl, 0, 2 + 2) + 31) / 32;
     uint32_t dn_job_tiles = gu_job_tiles;
     const uint32_t total = read_tile_value(cb_ctl, 0, 1);
+    if constexpr (x_tilize != 0) {
+        if (total > 0) {
+            tilize_x();  // row tile 0
+        }
+    }
     for (uint32_t step = 0; step <= total; ++step) {
         if (step < total) {
             if (gu_in_job == 0) {
@@ -158,6 +215,11 @@ void kernel_main() {
                 gu_in_job = 0;
                 if (++gu_job < jobs) {
                     gu_job_tiles = (read_tile_value(cb_ctl, 0, 2 + 3 * gu_job + 2) + 31) / 32;
+                }
+            }
+            if constexpr (x_tilize != 0) {
+                if (step + 1 < total) {
+                    tilize_x();
                 }
             }
         }

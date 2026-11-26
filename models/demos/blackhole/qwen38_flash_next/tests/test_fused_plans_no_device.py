@@ -216,13 +216,15 @@ def case_qsa_slab(h: Harness, *, rows=2048, width=4096, tiles=8, paged=False):
     m.score_merge_slab(partials_a, partials_b, position, h.pick(0, 32 * tiles), width, -1e30)
 
 
-def case_moe_grouped(h: Harness, *, rows=4096):
+def case_moe_grouped(h: Harness, *, rows=4096, tiled_shared=False):
     from models.demos.blackhole.qwen38_flash_next.ttnn.fused import moe_grouped as m
     from models.demos.blackhole.qwen38_flash_next.ttnn.fused.moe_grouped import layout
 
     u32 = ttnn.uint32
     geo = m.geometry(rows, local_experts=256, columns=GRID[0])
-    m.dispatch(h.rm((1, 1, rows, m.TOP_K), ttnn.uint16), h.rm((1, 512), ttnn.uint16), geo)
+    # T10's production form: the router's TILE indices / scores read in place, the combine's shared epilogue
+    route = h.t if tiled_shared else h.rm
+    m.dispatch(route((1, 1, rows, m.TOP_K), ttnn.uint16), h.rm((1, 512), ttnn.uint16), geo)
     banks = list(range(layout.RING))
     hidden = h.rm((1, 1, rows, m.HIDDEN))
     sorted_tokens = h.rm((1, 1, geo.max_passes * geo.cap_tiles, 32), u32)
@@ -234,10 +236,17 @@ def case_moe_grouped(h: Harness, *, rows=4096):
         hidden, sorted_tokens, schedule, out_sorted, w01, w2, slot_width=128, pass_index=h.pick(0, 1),
         cap_tiles=geo.cap_tiles,
     )
+    shared = dict(shared=h.t((1, 1, rows, m.HIDDEN)), sig=h.t((1, 1, rows, 1))) if tiled_shared else {}
     m.combine(
-        out_sorted, h.rm((1, 1, rows, m.TOP_K)), h.rm((1, 1, rows, m.MAP_WORDS), u32),
-        h.rm((1, 1, geo.max_passes, 16), u32), h.t((1, 1, rows, m.HIDDEN)), pass_index=h.pick(0, 1),
+        out_sorted, route((1, 1, rows, m.TOP_K)), h.rm((1, 1, rows, m.MAP_WORDS), u32),
+        h.rm((1, 1, geo.max_passes, 16), u32), h.t((1, 1, rows, m.HIDDEN)), pass_index=h.pick(0, 1), **shared,
     )
+
+
+def case_moe_grouped_shared(h: Harness, *, rows=2048, gate_tiles=16):
+    from models.demos.blackhole.qwen38_flash_next.ttnn.fused.moe_grouped import shared as m
+
+    m.shared_rows(h.t((1, 1, rows, (2 * gate_tiles + 1) * 32)), gate_tiles=gate_tiles)
 
 
 def case_moe_slab_reduce(h: Harness, *, rows=512):
@@ -300,6 +309,9 @@ CASES = {
     "qsa_pages-device-position": lambda h: case_qsa_pages(h, rows=512, width=1024, page_size=1024, device_position=True),
     "moe_grouped-4096": lambda h: case_moe_grouped(h, rows=4096),
     "moe_grouped-16384": lambda h: case_moe_grouped(h, rows=16384),
+    "moe_grouped-16384-tiled-shared": lambda h: case_moe_grouped(h, rows=16384, tiled_shared=True),
+    "moe_grouped_shared-2048": lambda h: case_moe_grouped_shared(h, rows=2048),
+    "moe_grouped_shared-16384": lambda h: case_moe_grouped_shared(h, rows=16384, gate_tiles=10),
     "moe_slab_reduce-512": lambda h: case_moe_slab_reduce(h, rows=512),
     "gdn_scan-2048": lambda h: case_gdn_scan(h, chunks=64),
     "gdn_scan-8192": lambda h: case_gdn_scan(h, chunks=256),

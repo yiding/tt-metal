@@ -118,6 +118,21 @@ FORCE_INLINE void tilize_piece(uint32_t stage_l1, uint32_t dst_l1) {
     }
 }
 
+// T10 (named arg `x_tilize`): 1 = the compute tilizes the piece (tilize_block cb_xrm -> cb_xt, an exact copy, see
+// gemm_compute.cpp) and this RISC multicasts cb_xt into every column core's cb_x slot, itself included. The gather
+// reads whole token rows (5 KB requests; 512-byte piece reads ran the DRAM at a fraction of its rate next to the
+// weight stream): core c reads rows c, c + G, ... of row tile t two row tiles ahead (once its compute tilized t - 2)
+// and, at the top of step t, writes their pieces into the owners' cb_xrm slots t % 2 (pushed when every core's rows
+// landed, ahead of any wait on the compute). 0 = this RISC gathers its piece and tilizes it (tilize_piece).
+constexpr uint32_t x_tilize = get_named_compile_time_arg_val("x_tilize");
+constexpr uint32_t cb_xrm = get_named_compile_time_arg_val("cb_xrm");
+constexpr uint32_t cb_xt = get_named_compile_time_arg_val("cb_xt");
+constexpr uint32_t cb_xrows = get_named_compile_time_arg_val("cb_xrows");
+constexpr uint32_t sem_xrm_free_id = get_named_compile_time_arg_val("sem_xrm_free");
+constexpr uint32_t sem_rows_landed_id = get_named_compile_time_arg_val("sem_rows_landed");
+constexpr uint32_t row_bytes = hidden * 2;
+constexpr uint32_t xrows_slot_bytes = (32 + column_cores - 1) / column_cores * row_bytes;  // a core's rows
+
 }  // namespace
 
 void kernel_main() {
@@ -237,6 +252,16 @@ void kernel_main() {
     const uint32_t stage_bytes = 32 * piece_row_bytes;
     const uint32_t stage_l1 = get_write_ptr(cb_xstage);
     const uint32_t tokens_l1 = stage_l1 + 2 * stage_bytes;
+    const uint32_t xrm_l1 = x_tilize != 0 ? get_write_ptr(cb_xrm) : 0;  // slot t % 2 (pushes of x_piece pages)
+    uint32_t xrows_l1 = 0;
+    if constexpr (x_tilize != 0) {
+        cb_reserve_back(cb_xrows, 1);
+        xrows_l1 = get_write_ptr(cb_xrows);
+    }
+    volatile tt_l1_ptr uint32_t* xrm_free =
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_xrm_free_id));
+    volatile tt_l1_ptr uint32_t* rows_landed =
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_rows_landed_id));
     volatile tt_l1_ptr uint32_t* tokens = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(tokens_l1);
     const uint32_t total = jobs_words[1];
 
@@ -259,12 +284,30 @@ void kernel_main() {
         if (filled <= step) {
             fill_tokens();
         }
+        const uint32_t page = (step % token_ring) * 32;
+        if constexpr (x_tilize != 0) {
+            // this core's rows of the row tile (r = self, self + G, ...) whole into cb_xrows slot step % 2; they are
+            // cut into the column's stages by distribute(step)
+            cb_reserve_back(cb_xrm, x_piece);  // the compute tilized step - 2 (only step - 1's slot is outstanding)
+            column.raise_all(get_semaphore(sem_xrm_free_id));
+            if (ablate & 1) {
+                return;
+            }
+            noc_async_read_set_trid(x_trid + (step & 1));
+            const uint32_t rows = xrows_l1 + (step & 1) * xrows_slot_bytes;
+            for (uint32_t r = column.self, n = 0; r < 32; r += column_cores, ++n) {
+                const uint32_t token = tokens[page + r];
+                if (token != no_token) {
+                    noc_async_read(hidden_rows.get_noc_addr(token, 0), rows + n * row_bytes, row_bytes);
+                }
+            }
+            return;
+        }
         if (ablate & 1) {
             return;
         }
-        noc_async_read_set_trid(x_trid + (step & 1));
         const uint32_t stage = stage_l1 + (step & 1) * stage_bytes;
-        const uint32_t page = (step % token_ring) * 32;
+        noc_async_read_set_trid(x_trid + (step & 1));
         for (uint32_t r = 0; r < 32; ++r) {
             const uint32_t token = tokens[page + r];
             if (token != no_token) {
@@ -275,16 +318,49 @@ void kernel_main() {
             }
         }
     };
+    // x_tilize: row tile t's gathered rows -> piece p of each into column core p's cb_xrm slot t % 2 at the row (its
+    // ROW_MAJOR stage), once every core freed that slot; pushed when every core's rows landed
+    auto distribute = [&](uint32_t t) {
+        noc_async_read_barrier_with_trid(x_trid + (t & 1));
+        noc_semaphore_wait_min(xrm_free, column_cores * (t + 1));
+        const uint32_t page = (t % token_ring) * 32;
+        const uint32_t rows = xrows_l1 + (t & 1) * xrows_slot_bytes;
+        const uint32_t stage = xrm_l1 + (t & 1) * stage_bytes;
+        for (uint32_t r = column.self, n = 0; r < 32; r += column_cores, ++n) {
+            if (tokens[page + r] != no_token) {
+                for (uint32_t p = 0; p < column_cores; ++p) {
+                    noc_async_write(
+                        rows + n * row_bytes + p * piece_row_bytes,
+                        get_noc_addr(column.noc_x, column.ys[p], stage + r * piece_row_bytes),
+                        piece_row_bytes);
+                }
+            }
+        }
+        noc_async_write_barrier();
+        column.raise_all(get_semaphore(sem_rows_landed_id));
+        noc_semaphore_wait_min(rows_landed, column_cores * (t + 1));
+        cb_push_back(cb_xrm, x_piece);
+    };
 
     Laps laps;
     laps.start();
     issue_weights(0);
     uint32_t issued = 1;  // jobs whose weight reads are issued
     issue_gather(0);
+    if constexpr (x_tilize != 0) {
+        if (total > 1) {
+            issue_gather(1);  // two row tiles ahead: slot t % 2 is refilled once the compute tilized t
+        }
+    }
     laps.lap(0);
     uint32_t job = 0, i = 0;  // the job of row tile t, and t's index in it
     uint32_t job_row_tiles = (jobs_words[2 + 2] + 31) / 32;
     for (uint32_t t = 0; t < total; ++t) {
+        if constexpr (x_tilize != 0) {
+            // row tile t's rows to the compute before anything here can wait on it (the weights below wait for the
+            // compute's down of t - 2, which it runs after tilizing t)
+            distribute(t);
+        }
         if (i == 0) {
             if (issued == job) {
                 issue_weights(job);
@@ -308,20 +384,35 @@ void kernel_main() {
         const uint32_t slot_l1 = get_write_ptr(cb_x);
         column.raise_all(get_semaphore(sem_x_free_id));
         const uint32_t piece_l1 = slot_l1 + column.self * x_piece * x_tile_bytes;
-        if (t + 1 < total) {
+        if (x_tilize == 0 && t + 1 < total) {
             issue_gather(t + 1);
         }
         laps.lap(3);
-        noc_async_read_barrier_with_trid(x_trid + (t & 1));
-        laps.lap(4);
-        if (!(ablate & 1)) {
-            tilize_piece(stage_l1 + (t & 1) * stage_bytes, piece_l1);
+        if constexpr (x_tilize != 0) {
+            laps.lap(4);
+            cb_wait_front(cb_xt, x_piece);
+            if (t + 2 < total) {
+                issue_gather(t + 2);
+            }
+            laps.lap(5);
+            noc_semaphore_wait_min(x_free, column_cores * (t + 1));
+            laps.lap(6);
+            noc_async_write_multicast_loopback_src(
+                get_read_ptr(cb_xt), column.multicast(piece_l1), x_piece * x_tile_bytes, column_cores);
+            noc_async_write_barrier();
+            cb_pop_front(cb_xt, x_piece);
+        } else {
+            noc_async_read_barrier_with_trid(x_trid + (t & 1));
+            laps.lap(4);
+            if (!(ablate & 1)) {
+                tilize_piece(stage_l1 + (t & 1) * stage_bytes, piece_l1);
+            }
+            laps.lap(5);
+            noc_semaphore_wait_min(x_free, column_cores * (t + 1));
+            laps.lap(6);
+            noc_async_write_multicast(piece_l1, column.multicast(piece_l1), x_piece * x_tile_bytes, column_cores - 1);
+            noc_async_write_barrier();
         }
-        laps.lap(5);
-        noc_semaphore_wait_min(x_free, column_cores * (t + 1));
-        laps.lap(6);
-        noc_async_write_multicast(piece_l1, column.multicast(piece_l1), x_piece * x_tile_bytes, column_cores - 1);
-        noc_async_write_barrier();
         laps.lap(7);
         column.raise_all(get_semaphore(sem_x_landed_id));
         noc_semaphore_wait_min(x_landed, column_cores * (t + 1));

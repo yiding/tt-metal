@@ -7658,6 +7658,10 @@ class Qwen38TTNNQSA:
             query, gate, key, value = self._main_projection_rows(
                 full_hidden, hidden_tiles, cos, sin, constants, keep_qg=keep_qg
             )
+            if hidden_tiles is not None:
+                # the 128-row chunk's L1 activation tiles: freed before sparse_sdpa, whose static CBs fill L1
+                _deallocate(*hidden_tiles)
+                hidden_tiles = None
             self._write_packed_kv_chunk(state, chunk_state, key, value, chunk)
             local_attention = self._sparse_value_attention_rows(
                 query,

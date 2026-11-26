@@ -399,6 +399,7 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
     compute_ct.push_back(packed_page_bytes);
     compute_ct.insert(compute_ct.end(), {static_cast<uint32_t>(use_attention_sink), cb_attention_sink});
     compute_ct.insert(compute_ct.end(), {key_splits, cb_part_out, cb_recv_max, cb_recv_sum, cb_recv_out});
+    compute_ct.push_back(attrs.qk_start_dim / tt::constants::TILE_WIDTH);
     TT_FATAL(
         compute_ct.size() == ::sparse_sdpa::compute_ct_arg::END,
         "sparse_sdpa compute compile-time argument layout is out of sync");

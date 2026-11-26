@@ -131,6 +131,9 @@ void kernel_main() {
     constexpr uint32_t cb_recv_max = get_compile_time_arg_val(sparse_sdpa::compute_ct_arg::CB_RECV_MAX);
     constexpr uint32_t cb_recv_sum = get_compile_time_arg_val(sparse_sdpa::compute_ct_arg::CB_RECV_SUM);
     constexpr uint32_t cb_recv_out = get_compile_time_arg_val(sparse_sdpa::compute_ct_arg::CB_RECV_OUT);
+    // QK contracts over head-dim tiles [qk_t0, DHt) only (qk_start_dim; plain caches).
+    constexpr uint32_t qk_t0 = get_compile_time_arg_val(sparse_sdpa::compute_ct_arg::QK_START_TILE);
+    static_assert(qk_t0 < DHt, "qk_start_dim must leave at least one head-dim tile");
 
     constexpr uint32_t qsb =
         get_compile_time_arg_val(sparse_sdpa::compute_ct_arg::QUERY_SUBBLOCK);  // query tile-rows per DST group
@@ -350,7 +353,8 @@ void kernel_main() {
                         }
                         pack_reconfig_l1_acc(0);
                     } else {
-                        // scores[q,sk]=ΣQ·K. in1=K, transpose=true (within-tile transpose => Kᵀ).
+                        // scores[q,sk]=ΣQ·K over head-dim tiles [qk_t0, DHt). in1=K, transpose=true (within-tile
+                        // transpose => Kᵀ).
                         mm_no_mop_init_short(cb_q_in, cb_k_in, /*transpose=*/true, 1, qsb, DHt);
                         configure_row_pack_width(cb_qk_im, 1);
                         for (uint32_t kt = 0; kt < Skt; ++kt) {
@@ -358,13 +362,13 @@ void kernel_main() {
                                 cb_q_in,
                                 cb_k_in,
                                 cb_qk_im,
-                                /*in0_index_start=*/row_base * DHt,
-                                /*in1_index_start=*/kt * DHt,
+                                /*in0_index_start=*/row_base * DHt + qk_t0,
+                                /*in1_index_start=*/kt * DHt + qk_t0,
                                 /*row_subblock_idx=*/qg,
                                 /*out_col_offset=*/kt,
                                 /*subblock_w=*/1,
                                 /*subblock_h=*/qsb,
-                                /*inner_dim=*/DHt,
+                                /*inner_dim=*/DHt - qk_t0,
                                 /*matmul_stride=*/DHt,
                                 /*skip_pack_configure=*/true);
                         }

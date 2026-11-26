@@ -42,6 +42,9 @@ struct SparseSDPAParams {
     // value (not hashed): the window is [max(0, end - window rows), end), clipped to the cache, and any key outside it
     // is still read from DRAM, so a stale hint only costs speed.
     std::optional<uint32_t> kv_valid_rows = std::nullopt;
+    // The QK product contracts over head-dim columns [qk_start_dim, K_DIM) only (a multiple of TILE_WIDTH; 0 = all).
+    // Compile-time (in the program hash).
+    uint32_t qk_start_dim = 0;
 };
 
 struct SparseSDPAInputs {

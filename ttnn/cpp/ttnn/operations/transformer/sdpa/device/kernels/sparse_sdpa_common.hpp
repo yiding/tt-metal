@@ -237,6 +237,7 @@ enum : uint32_t {
     CB_RECV_MAX,
     CB_RECV_SUM,
     CB_RECV_OUT,
+    QK_START_TILE,  // first head-dim tile the QK product contracts over (qk_start_dim / TILE_WIDTH)
     END,
 };
 }  // namespace compute_ct_arg

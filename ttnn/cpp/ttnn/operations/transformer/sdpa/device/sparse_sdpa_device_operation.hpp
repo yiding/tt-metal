@@ -64,6 +64,7 @@ Tensor sparse_sdpa(
     const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids = std::nullopt,
     std::optional<uint32_t> num_key_splits = std::nullopt,
     std::optional<uint32_t> kv_l1_stage_rows = std::nullopt,
-    std::optional<uint32_t> kv_valid_rows = std::nullopt);
+    std::optional<uint32_t> kv_valid_rows = std::nullopt,
+    uint32_t qk_start_dim = 0);
 
 }  // namespace ttnn::prim

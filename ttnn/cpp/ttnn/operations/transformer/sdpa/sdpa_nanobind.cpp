@@ -445,6 +445,11 @@ void bind_sdpa(nb::module_& mod) {
             kv_valid_rows (int, optional): where the staged window ends (exclusive), e.g. the populated cache rows;
                 the window is the last kv_l1_stage_rows rows below it (default T). A per-call value (not part of
                 the program); a stale value only moves the window.
+            qk_start_dim (int): the QK product contracts over head-dim columns [qk_start_dim, K_DIM) only (a
+                multiple of 32 below K_DIM; default 0 = all). For q that is zero in its leading columns (e.g.
+                [0 | q_k] against [V | K] cache rows), the skipped products are exact zeros, so the output is
+                unchanged for a finite cache and the QK matmul does less work. Plain caches only. Part of the
+                program-cache key.
         Returns:
             ttnn.Tensor: [1, H, S, v_dim] ROW-MAJOR, DRAM interleaved; dtype matches q (bf16->bf16, fp8->fp8).
         )doc",
@@ -466,7 +471,8 @@ void bind_sdpa(nb::module_& mod) {
         nb::arg("sub_core_grids") = nb::none(),
         nb::arg("num_key_splits") = nb::none(),
         nb::arg("kv_l1_stage_rows") = nb::none(),
-        nb::arg("kv_valid_rows") = nb::none());
+        nb::arg("kv_valid_rows") = nb::none(),
+        nb::arg("qk_start_dim") = 0);
 
     ttnn::bind_function<"sparse_sdpa_msa", "ttnn.transformer.">(
         mod,

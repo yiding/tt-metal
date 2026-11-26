@@ -26,7 +26,8 @@ ttnn::Tensor sparse_sdpa(
     const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids,
     std::optional<uint32_t> num_key_splits,
     std::optional<uint32_t> kv_l1_stage_rows,
-    std::optional<uint32_t> kv_valid_rows) {
+    std::optional<uint32_t> kv_valid_rows,
+    uint32_t qk_start_dim) {
     const uint32_t k_dim = q.logical_shape()[3];  // head dim, from the tensor
     const float resolved_scale = scale.value_or(1.0f / std::sqrt(static_cast<float>(k_dim)));
 
@@ -101,7 +102,8 @@ ttnn::Tensor sparse_sdpa(
         sub_core_grids,
         num_key_splits,
         kv_l1_stage_rows,
-        kv_valid_rows);
+        kv_valid_rows,
+        qk_start_dim);
 }
 
 }  // namespace ttnn::transformer

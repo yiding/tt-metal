@@ -76,6 +76,12 @@ enum class SparseKVFormat : uint8_t {
 // kv_valid_rows: a hint for the staged window's end (exclusive), e.g. the number of populated cache rows; the window
 // is the last kv_l1_stage_rows rows below it (default: the cache length T). Not part of the program: it can change
 // every call (and a stale value only moves the window).
+//
+// qk_start_dim: the QK product contracts over the head-dim columns [qk_start_dim, K_DIM) only (a multiple of 32, below
+// K_DIM; default 0 = all). For callers whose q is zero in its leading columns, e.g. q = [0 | q_k] against cache rows
+// [V | K] that share one row: the skipped products are exact zeros, so the scores (and the output) are unchanged for
+// a finite cache, and the QK matmul does (K_DIM - qk_start_dim) / K_DIM of the work. V is still the leading v_dim
+// columns. Plain (BF16 / FP8) caches only; part of the program.
 ttnn::Tensor sparse_sdpa(
     const ttnn::Tensor& q,
     const ttnn::Tensor& kv,
@@ -93,6 +99,7 @@ ttnn::Tensor sparse_sdpa(
     const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids = std::nullopt,
     std::optional<uint32_t> num_key_splits = std::nullopt,
     std::optional<uint32_t> kv_l1_stage_rows = std::nullopt,
-    std::optional<uint32_t> kv_valid_rows = std::nullopt);
+    std::optional<uint32_t> kv_valid_rows = std::nullopt,
+    uint32_t qk_start_dim = 0);
 
 }  // namespace ttnn::transformer

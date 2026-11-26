@@ -193,6 +193,15 @@ void SparseSDPAOperation::validate_on_program_cache_miss(const SparseSDPAParams&
         attrs.k_chunk_size);
     TT_FATAL(TOPK % attrs.k_chunk_size == 0, "k_chunk_size must divide TOPK");
     TT_FATAL(attrs.scale > 0.0f, "scale must be > 0");
+    // qk_start_dim: whole tiles of the head dim, leaving at least one tile to contract over; plain caches only.
+    TT_FATAL(
+        attrs.qk_start_dim % tile_w == 0 && attrs.qk_start_dim < K_DIM,
+        "qk_start_dim must be a multiple of {} below K_DIM={} (got {})",
+        tile_w,
+        K_DIM,
+        attrs.qk_start_dim);
+    TT_FATAL(
+        attrs.qk_start_dim == 0 || !attrs.has_scaled_kv(), "qk_start_dim is not supported with a scaled FP8 cache");
 
     // Row-byte alignment: each Q/K/index/output row is a DRAM page the reader DMAs from / the writer DMAs
     // to (and tensors are unpadded, so the page == one row). The row byte count must be a multiple of the
@@ -281,7 +290,8 @@ ttsl::hash::hash_t SparseSDPAOperation::compute_program_hash(const SparseSDPAPar
         t.attention_sink,
         attrs.worker_core_grid,
         attrs.key_splits,
-        attrs.stage_rows_per_core);
+        attrs.stage_rows_per_core,
+        attrs.qk_start_dim);
 }
 
 Tensor sparse_sdpa(
@@ -299,7 +309,8 @@ Tensor sparse_sdpa(
     const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids,
     std::optional<uint32_t> num_key_splits,
     std::optional<uint32_t> kv_l1_stage_rows,
-    std::optional<uint32_t> kv_valid_rows) {
+    std::optional<uint32_t> kv_valid_rows,
+    uint32_t qk_start_dim) {
     using OperationType = ttnn::prim::SparseSDPAOperation;
     // Validated (non-empty, inside the first subdevice) in validate_non_hashed, on every dispatch.
     auto* device = q.device();
@@ -340,6 +351,7 @@ Tensor sparse_sdpa(
             .key_splits = key_splits,
             .stage_rows_per_core = stage_rows_per_core,
             .kv_valid_rows = kv_valid_rows,
+            .qk_start_dim = qk_start_dim,
         },
         OperationType::tensor_args_t{
             .q = q,

@@ -48,6 +48,7 @@ DEFAULT_ON: frozenset[str] = frozenset(
         "qsa_slab",
         "qsa_slab_score",
         "qsa_score_block",
+        "qsa_prefill_gate",
         "position_derive",
         "qsa_index_tail",
         "qsa_main_tail",
@@ -155,6 +156,10 @@ TP_ADMITTED["qsa_slab_score"] = frozenset({2})
 # and a band of the index cache (T5 / P10a), bitwise vs the W39 form (tests/test_qsa_score_topk_device.py; notes:
 # 2026-11-25 - q38fn qsa topk). TP1 / TP4 keep their chains.
 TP_ADMITTED["qsa_score_block"] = frozenset({2})
+# qsa_prefill_gate: the TP2 prefill slab's QSA output gate (sigmoid x attention from the qg rows) as one program (T9),
+# bitwise vs the chain (tests/test_qsa_prefill_device.py; notes: 2026-11-26 - q38fn t9 qsa glue). TP2 only (one local
+# K/V head; TP1 / TP4 keep their chains).
+TP_ADMITTED["qsa_prefill_gate"] = frozenset({2})
 # shared_expert / moe_post / moe_dense: the MoE layer (moe.py's call shapes, also gated by FUSED_MOE_TP_SIZES), resident
 # and host-routed, rows 1 / 32: 2 / 4 shared-expert tiles per storage core; moe_post's owner rows are the group-call
 # union; moe_dense's down linear over K = the local intermediate.

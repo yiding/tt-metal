@@ -63,6 +63,7 @@ from . import qsa_slab
 from . import qsa_score_topk  # after qsa_slab: its composed form runs score_merge_slab
 from . import line_gather  # after gr_fold: its transports use gr_fold's line geometry
 from . import gr_rows  # after gr_slab: its composed references run gr_slab's programs
+from . import qsa_prefill  # T9: the TP2 prefill QSA glue programs
 
 __all__ = [
     "ALL",

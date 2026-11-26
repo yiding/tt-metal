@@ -983,7 +983,9 @@ def make_gr_ttnn() -> SimpleNamespace:
     return fake
 
 
-def _topk_large_indices(scores, *, k, valid_length=None, valid_length_tensor=None, num_row_splits=None):
+def _topk_large_indices(
+    scores, *, k, valid_length=None, valid_length_tensor=None, num_row_splits=None, fused_long_rows=False
+):
     """Top-k column ids per row (sorted). ``num_row_splits`` is checked, not modelled. ``valid_length`` ranks only the first columns (the slots past it are columns
     past the valid length, which every consumer masks).
 
@@ -998,6 +1000,9 @@ def _topk_large_indices(scores, *, k, valid_length=None, valid_length_tensor=Non
     # The multi-core form (M4 W11) keeps the same values; which of several exactly tied k-th blocks it keeps, and the
     # tie order, are the device's (checked on device). The fake ranks as for the one-core form.
     assert num_row_splits is None or (isinstance(num_row_splits, int) and 0 <= num_row_splits <= 64), num_row_splits
+    # The segmented body for rows past 32 chunks (T12) keeps the same values; its tie rule is the device's (checked on
+    # device). The fake ranks as for the default body.
+    assert isinstance(fused_long_rows, bool), fused_long_rows
     shards = scores.torch_shards()
     bounds = (
         [None] * len(shards)

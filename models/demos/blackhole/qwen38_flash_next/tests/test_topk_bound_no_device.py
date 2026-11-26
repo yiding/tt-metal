@@ -237,8 +237,18 @@ def test_every_allocation_sized_topk_passes_its_bound() -> None:
     ], spreads
     for name, calls in sites.items():
         (call,) = calls
-        (spread,) = [k for k in call.keywords if k.arg is None]
-        assert ast.unparse(spread.value) == f"_topk_bound({BOUNDED_SITES[name]})", name
+        spreads = [ast.unparse(k.value) for k in call.keywords if k.arg is None]
+        # the slab's score blocks also spread the segmented-body switch (T12, QWEN38_TOPK_FUSED_LONG_ROWS)
+        extra = ["_topk_long_rows()"] if name == "_sparse_indices_slab" else []
+        assert spreads == [f"_topk_bound({BOUNDED_SITES[name]})", *extra], (name, spreads)
+
+
+def test_the_fused_long_rows_switch_is_off_by_default(monkeypatch) -> None:
+    # default off: the slab call carries no new keyword, so it runs on a build without the op parameter (bitwise main)
+    monkeypatch.setattr(qsa_module, "TOPK_FUSED_LONG_ROWS", False)
+    assert qsa_module._topk_long_rows() == {}
+    monkeypatch.setattr(qsa_module, "TOPK_FUSED_LONG_ROWS", True)
+    assert qsa_module._topk_long_rows() == {"fused_long_rows": True}
 
 
 def test_the_off_switch_searches_the_whole_row(monkeypatch) -> None:

@@ -189,6 +189,24 @@ TOPK_MULTICORE_OVERRIDE = int(_TOPK_MULTICORE_ENV) if _TOPK_MULTICORE_ENV not in
 TOPK_MULTICORE_ROLES = {
     role: os.environ.get(f"QWEN38_TOPK_MULTICORE_{role.upper()}", "1") != "0" for role in ("decode", "verify", "draft")
 }
+# Segmented fused top-k for wide prefill slab rows (T12; [[2026-11-26 - q38fn t12 streaming topk]]): the slab score
+# blocks' top-k passes topk_large_indices' ``fused_long_rows``, so a score row of more than 32 chunks of 512 (score
+# width > 16384 blocks: slab depth past ~64k tokens) is reduced in fused 32-chunk segments (exact (value, stamp) order
+# inside a segment, segments merged by value) instead of the Classic body (every chunk merged by value): ~1.7x less
+# top-k compute per chunk there. NOT bitwise: the kept values are the same multiset, but which blocks tied at the k-th
+# score are kept, and the order of tied blocks, follow the segmented rule instead of Classic's merge network. Rows of
+# at most 32 chunks (the 32k build, slabs below ~64k) are unchanged. Needs a build with the op parameter (core-op
+# commit on ``q38fn/topk-stream-op``). ``QWEN38_TOPK_FUSED_LONG_ROWS=1`` switches it on; default off (bitwise main).
+TOPK_FUSED_LONG_ROWS = os.environ.get("QWEN38_TOPK_FUSED_LONG_ROWS", "0") not in ("", "0")
+
+
+def _topk_long_rows() -> dict[str, Any]:
+    """The slab block top-k's ``fused_long_rows`` keyword (only when the switch is on, so the default call is
+    unchanged)."""
+
+    return {"fused_long_rows": True} if TOPK_FUSED_LONG_ROWS else {}
+
+
 # The plain batched lanes as B 1-row decode steps (M4 W14a, [[2026-11-22 - q38fn lanes tp2]]): each lane's row is
 # computed as its own 1-row step computes it, so a lane's tokens are bitwise those of a separate 1-row run:
 # * per-row search bounds: lane u's indexer call and its block top-k take lane u's own bound (topk_bound_value of P_u,
@@ -6980,7 +6998,9 @@ class Qwen38TTNNQSA:
                 masked = ttnn.add(scores, mask, memory_config=dram, fast_and_approximate_mode=False)
                 _deallocate(scores, *(() if hoisted else (mask,)))
                 _require_shape(masked, (1, 1, SLAB_SCORE_BLOCK_ROWS, blocks), "masked QSA slab block scores")
-            block_ids_parts.append(ttnn.experimental.topk_large_indices(masked, k=BLOCK_TOPK, **_topk_bound(bound)))
+            block_ids_parts.append(
+                ttnn.experimental.topk_large_indices(masked, k=BLOCK_TOPK, **_topk_bound(bound), **_topk_long_rows())
+            )
             _deallocate(masked)
         if index_cache is not state.compressed_index_cache:
             _deallocate(index_cache)

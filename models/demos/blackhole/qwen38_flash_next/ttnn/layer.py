@@ -1572,12 +1572,21 @@ class Qwen38TTNNDecoderLayer:
         gdn_passes = None
         if isinstance(self.attention, Qwen38TTNNGDN):
             gdn_passes = tuple((item.chunk_state.attention, item.padding, item.start) for item in passes)
+        qsa_passes = self._qsa_row_group_passes(passes)
         attention_input, attention_gr_state = self.attention_gr.read_rows(
             residual,
-            gather_hidden=gdn_passes is not None
+            gather_hidden=qsa_passes is not None
+            or gdn_passes is not None
             and self._row_group_body_gathers(residual, generic_state.attention, gdn_passes),
         )
         self._validate_block_rows(attention_input, label="row-group attention GR read", rows=rows)
+        if qsa_passes is not None:
+            # T9 (qsa_prefill_row_group): the QSA projections and collectives over the row group, the tails per pass
+            attention_hidden = self.attention.forward_row_group_generic(
+                attention_input, generic_state.attention, qsa_passes
+            )
+            _deallocate_unique(attention_input)
+            return self._row_group_tail(attention_hidden, attention_gr_state, passes, rows)
         if gdn_passes is not None:
             # T4 (fused.gdn_body): the projections and collectives over the row group, the recurrence per pass; the
             # per-pass bodies when a pass does not admit it (or QWEN38_FUSED_OFF=gdn_body)
@@ -1617,6 +1626,20 @@ class Qwen38TTNNDecoderLayer:
             _deallocate_unique(*hiddens)
         _deallocate_unique(attention_input)
         return self._row_group_tail(attention_hidden, attention_gr_state, passes, rows)
+
+    def _qsa_row_group_passes(self, passes, *, warm: bool = False):
+        """The QSA row-group body's passes (``Qwen38TTNNQSA.forward_row_group_generic``) when it serves them, else None
+        (the per-pass loop). The warm's passes carry no chunk factory."""
+
+        if not isinstance(self.attention, Qwen38TTNNQSA):
+            return None
+        if any(item.qsa_chunk_constants is None or (item.qsa_chunk is None and not warm) for item in passes):
+            return None
+        qsa_passes = tuple(
+            (item.chunk_state.attention, item.qsa_chunk, item.qsa_chunk_constants, item.rope_rows, item.start)
+            for item in passes
+        )
+        return qsa_passes if self.attention.row_group_serves(qsa_passes) else None
 
     def _row_group_body_gathers(self, residual, state, gdn_passes) -> bool:
         """Whether the GDN row-group body that will run on these passes is the fused one (``fused.gdn_body``), whose
@@ -1705,11 +1728,22 @@ class Qwen38TTNNDecoderLayer:
         warm_gdn_passes = None
         if isinstance(self.attention, Qwen38TTNNGDN):
             warm_gdn_passes = tuple((item.chunk_state.attention, item.padding, item.start) for item in passes)
+        warm_qsa_passes = self._qsa_row_group_passes(passes, warm=True)
         attention_input, attention_gr_state = self.attention_gr.read_rows(
             residual,
-            gather_hidden=warm_gdn_passes is not None
+            gather_hidden=warm_qsa_passes is not None
+            or warm_gdn_passes is not None
             and self._row_group_body_gathers(residual, None, warm_gdn_passes),
         )
+        if warm_qsa_passes is not None:
+            # T9: the QSA row-group body's own programs (its per-pass sparse attention is the slab body's)
+            attention_hidden = self.attention.warm_row_group_generic(attention_input, warm_qsa_passes)
+            _deallocate_unique(attention_input)
+            output = self._row_group_tail(attention_hidden, attention_gr_state, passes, rows)
+            for item in passes:
+                _deallocate_unique(row_group_pass_rows(output, item.start, item.rows))
+            _deallocate_unique(output)
+            return
         if isinstance(self.attention, Qwen38TTNNGDN):
             # T4: the row-group GDN body's own row-group programs (gather, projections, reduce-scatter, the padded
             # pass's q|k|v landing at every pass start); its per-pass programs are the slab body's, warmed per pass

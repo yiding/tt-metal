@@ -21,8 +21,13 @@ chain, each bitwise against it (the same arithmetic in the same order; the layou
   ROW_MAJOR sparse query ``[1, H, rows, 512]`` and the ROW_MAJOR packed ``[v | k]`` slab ``[1, 1, rows, 512]`` the
   cache write takes.
 
-Registries ``qsa_prefill_gate`` and ``qsa_prefill_qk_tail`` (BITWISE, TP2): ``QWEN38_FUSED_OFF=<name>`` keeps the
-chain.
+- ``qsa_prefill_row_group``: a row group's QSA attention (``Qwen38TTNNQSA.forward_row_group_generic``) with the
+  hidden gather (the GR read's fabric gather when it ran one), the index / qg / [k | v] linears, the out-projection and
+  its reduce-scatter once over the group's rows; per pass the index tail, cache writes, sparse indices, the two programs
+  above at the pass's row offsets and sparse_sdpa. Needs both programs above.
+
+Registries ``qsa_prefill_gate``, ``qsa_prefill_qk_tail`` and ``qsa_prefill_row_group`` (BITWISE, TP2):
+``QWEN38_FUSED_OFF=<name>`` keeps the chain.
 """
 
 from __future__ import annotations
@@ -38,6 +43,7 @@ GATE_READER = fp.kernel_source(NAME, "gate_reader.cpp")
 GATE_COMPUTE = fp.kernel_source(NAME, "gate_compute.cpp")
 GATE_WRITER = fp.kernel_source(NAME, "gate_writer.cpp")
 QK_NAME = "qsa_prefill_qk_tail"
+ROW_GROUP_NAME = "qsa_prefill_row_group"
 QK = {
     role: fp.kernel_source(NAME, f"qk_{role}.cpp")
     for role in ("norm_reader", "norm_compute", "norm_writer", "rope_reader", "rope_compute", "rope_writer")
@@ -473,8 +479,64 @@ register(
 )
 
 
+def row_group_body(module, attention_input, state, passes):
+    """The fused form: ``module.forward_row_group_generic`` (``passes`` as there)."""
+
+    return module.forward_row_group_generic(attention_input, state, passes)
+
+
+def row_group_body_per_pass(module, attention_input, state, passes):
+    """The composed form: ``forward_chunk_generic`` per pass on its rows of the group, the outputs concatenated (the
+    layer's per-pass row-group loop)."""
+
+    dram = ttnn.DRAM_MEMORY_CONFIG
+    width = int(attention_input.shape[3])
+    outputs = []
+    try:
+        for chunk_state, chunk_factory, constants, rope_rows, start in passes:
+            piece = ttnn.slice(attention_input, (0, 0, start, 0), (1, 1, start + constants.rows, width), memory_config=dram)
+            chunk = chunk_factory()
+            try:
+                outputs.append(
+                    module.forward_chunk_generic(
+                        piece,
+                        state,
+                        chunk_state,
+                        cos=rope_rows.cos,
+                        sin=rope_rows.sin,
+                        block_start_cos=rope_rows.block_start_cos,
+                        block_start_sin=rope_rows.block_start_sin,
+                        chunk=chunk,
+                        constants=constants,
+                    )
+                )
+            finally:
+                chunk.deallocate()
+                ttnn.deallocate(piece)
+        return ttnn.concat(outputs, dim=2, memory_config=dram)
+    finally:
+        for t in outputs:
+            ttnn.deallocate(t)
+
+
+register(
+    FusedKernel(
+        name=ROW_GROUP_NAME,
+        replaces="the per-pass QSA attention inside a row group (the hidden all-gather, the index / qg / [k | v] linears "
+        "with the qg weight copy, row blocks and concat, the out weight copy, out-projection, typecasts and "
+        "reduce-scatter per pass, the pass input slices and the output concat) with those over the row group and the "
+        "fused tails / gate at row offsets per pass",
+        tolerance=BITWISE,
+        fused=row_group_body,
+        composed=row_group_body_per_pass,
+        gate=None,
+    )
+)
+
+
 __all__ = [
     "GATE_NAME",
+    "ROW_GROUP_NAME",
     "QK_NAME",
     "gate_admits",
     "gate_rows",

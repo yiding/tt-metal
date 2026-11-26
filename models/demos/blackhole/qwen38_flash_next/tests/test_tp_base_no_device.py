@@ -136,7 +136,7 @@ def test_tp_collectives_are_the_identity_at_tp1_and_the_collective_elsewhere() -
 def test_fused_kernels_serve_only_where_admitted() -> None:
     # every default serves at TP4 except the W26 / W33 / W34 / W39 prefill-slab kernels, admitted at TP1 / TP2 only
     # (validated there; TP4 keeps the slab chain), and T3's / T4's row-group GR and GDN programs and T5's slab score
-    # block (TP2, where row groups run)
+    # block (TP2, where row groups run), and T9's prefill QSA glue programs (TP2)
     tp4_excluded = frozenset(
         {
             "gdn_body",
@@ -149,6 +149,9 @@ def test_fused_kernels_serve_only_where_admitted() -> None:
             "qsa_slab",
             "qsa_slab_score",
             "qsa_score_block",
+            "qsa_prefill_gate",
+            "qsa_prefill_qk_tail",
+            "qsa_prefill_row_group",
         }
     )
     assert frozenset(name for name in fused.default_names() if 4 not in fused.registry.tp_admitted(name)) == tp4_excluded

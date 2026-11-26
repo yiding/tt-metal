@@ -39,6 +39,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import (
     CHUNK_ROWS,
     LONG_CHUNK_ROWS,
     MAX_LANES,
+    MAX_SLAB_ROWS,
     MESH_SHAPE,
     POSITION_INDEX_ROW_SHAPE,
     TP_SIZE,
@@ -554,6 +555,14 @@ def _cache_dir(
 def _require_shape(tensor, expected: tuple[int, ...], label: str) -> None:
     if _shape(tensor) != expected:
         raise RuntimeError(f"{label} shape must be {list(expected)}, got {tensor_metadata(tensor)}")
+
+
+def fp_allocate_rows(rows: int, width: int, mesh):
+    """An uninitialized ``[1, 1, rows, width]`` bf16 TILE DRAM tensor (a row group's gated rows, filled pass by pass)."""
+
+    return ttnn.allocate_tensor_on_device(
+        ttnn.Shape([1, 1, rows, width]), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
+    )
 
 
 def _gather_hidden(hidden_sharded, memory_config):
@@ -3906,6 +3915,8 @@ class Qwen38TTNNQSA:
     _slab_score_fused = None
     _slab_score_block_fused = None
     _post_attention_rows = None  # qsa_rows program 5: the tile's post-attention glue as one 48-core program
+    _prefill_gate = None  # T9 qsa_prefill.gate_rows: the slab's output gate from the qg rows (TP2)
+    _prefill_qk_tail = None  # T9 qsa_prefill.qk_tail_rows: the slab's query / key tails (TP2)
     # its admission predicate, bound with the handle (the fused module is a local import of __init__)
     _post_attention_rows_admits = None
     _rows_fused = None  # ttnn/fused/qsa_rows: the verify-form glue on the 32-row tile (qsa_rows, a default)
@@ -4103,6 +4114,10 @@ class Qwen38TTNNQSA:
             if fused_kernels.enabled(fused_kernels.qsa_score_topk.SCORE_NAME):
                 # T5 (P10a): the whole score block (both pairs' indexer calls + the merge) in one program, bitwise
                 self._slab_score_block_fused = fused_kernels.qsa_score_topk.score_block
+        if fused_kernels.enabled(fused_kernels.qsa_prefill.GATE_NAME):
+            self._prefill_gate = fused_kernels.qsa_prefill
+        if fused_kernels.enabled(fused_kernels.qsa_prefill.QK_NAME):
+            self._prefill_qk_tail = fused_kernels.qsa_prefill
         if fused_kernels.enabled("qsa_score_merge"):
             self._score_merge_fused = fused_kernels.kernel("qsa_score_merge").fused
             self._lane_score_rows_of = fused_kernels.qsa_block.lane_score_rows_of
@@ -6489,6 +6504,42 @@ class Qwen38TTNNQSA:
             block_rows //= 2
         return block_rows
 
+    def _linear_rows_one_call(self, full_hidden, weight, *, exact: bool):
+        """:meth:`_linear_rows` on a slab as one 2D-multicast call however wide the weight (T9): where the slab runs as
+        row blocks (:meth:`_slab_block_rows`), the block's config with its per-core M kept as the output block
+        (``out_block_h``) and the per-core M a whole number of such blocks, so a core loops over M blocks with the
+        block's static circular buffers. Every K-dependent field, the subblock and the columns are the block's: each
+        output tile is the same tile products accumulated over the same K blocks in the same order (bitwise the row
+        blocks' concat, as prefill_dense.row_group_program_config), without the hidden slices and the concat."""
+
+        rows, k = _shape(full_hidden)[2], _shape(full_hidden)[3]
+        n = _shape(weight)[3]
+        # a row group's rows (T9: the QSA row-group body) take the slab's blocks: the per-pass slab programs' fields
+        block_rows = self._slab_block_rows(min(rows, MAX_SLAB_ROWS), k, n, exact=exact)
+        reference = self._slab_program_config(block_rows, k, n, exact=exact)
+        if block_rows == rows or getattr(reference, "per_core_M", None) is None:
+            if not is_slab_rows(rows):
+                raise ValueError(f"a one-call linear over {rows} rows needs a 2D-multicast slab config")
+            return self._linear_rows(full_hidden, weight, None, None, exact=exact)
+        grid = self.mesh_device.compute_with_storage_grid_size()
+        m_tiles = rows // ttnn.TILE_SIZE
+        block_h = int(reference.per_core_M)
+        per_core_m = math.ceil(math.ceil(m_tiles / int(grid.y)) / block_h) * block_h
+        config = ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
+            compute_with_storage_grid_size=(int(reference.compute_with_storage_grid_size.x), math.ceil(m_tiles / per_core_m)),
+            in0_block_w=int(reference.in0_block_w),
+            out_subblock_h=int(reference.out_subblock_h),
+            out_subblock_w=int(reference.out_subblock_w),
+            out_block_h=block_h,
+            out_block_w=int(reference.per_core_N),
+            per_core_M=per_core_m,
+            per_core_N=int(reference.per_core_N),
+            transpose_mcast=bool(reference.transpose_mcast),
+            fused_activation=reference.fused_activation,
+            fuse_batch=bool(reference.fuse_batch),
+        )
+        return prefill_linear(full_hidden, weight, config, compute_kernel_config=self.projection_compute_config)
+
     def _linear_row_blocks(self, full_hidden, weight, block_rows: int, *, exact: bool):
         """:func:`prefill_linear` over ``block_rows``-row blocks of the slab rows against one interleaved copy of the
         weight, the outputs concatenated on the rows (the same per-row products)."""
@@ -6577,8 +6628,14 @@ class Qwen38TTNNQSA:
         self.mesh_contract.validate_tensor(raw_key, placement=TensorPlacement.REPLICATED)
         _require_shape(index_q, (1, 1, rows, INDEX_QUERY_HEADS_PER_DEVICE * INDEX_HEAD_DIM), "local index query rows")
         _require_shape(raw_key, (1, 1, rows, INDEX_HEAD_DIM), "raw index key rows")
+        return self._index_query_tail(index_q, cos, sin, rows, full_hidden), raw_key
+
+    def _index_query_tail(self, index_q, cos, sin, rows: int, reference):
+        """The local index query rows ``[1, 1, rows, 2 * 128]`` -> per-head RMS norm and partial RoPE ``[1, 2, rows,
+        128]``; consumes ``index_q``."""
+
         index_q = self._split_heads(index_q, INDEX_QUERY_HEADS_PER_DEVICE, INDEX_HEAD_DIM, rows)
-        _retag_tensor(index_q, reference=full_hidden, shard_dim=1)
+        _retag_tensor(index_q, reference=reference, shard_dim=1)
         normalized = ttnn.rms_norm(
             index_q,
             epsilon=self.rms_norm_eps,
@@ -6589,10 +6646,10 @@ class Qwen38TTNNQSA:
         _deallocate(index_q)
         rotated = apply_partial_rope_prefill(normalized, cos, sin, INDEX_QUERY_HEADS_PER_DEVICE, ROPE_DIM)
         _deallocate(normalized)
-        _retag_tensor(rotated, reference=full_hidden, shard_dim=1)
+        _retag_tensor(rotated, reference=reference, shard_dim=1)
         self.mesh_contract.validate_tensor(rotated, placement=TensorPlacement.HEAD_SHARDED, shard_dim=1)
         _require_shape(rotated, (1, INDEX_QUERY_HEADS_PER_DEVICE, rows, INDEX_HEAD_DIM), "rotated index query rows")
-        return rotated, raw_key
+        return rotated
 
     def _write_compressed_index_chunk(
         self,
@@ -7055,7 +7112,12 @@ class Qwen38TTNNQSA:
         self.prefill_dense.retag_sharded(k, v, reference=full_hidden, shard_dim=3)
         return k, v
 
-    def _main_projection_rows(self, full_hidden, hidden_tiles, cos, sin, constants: Qwen38TTNNQSAChunkConstants):
+    def _main_projection_rows(
+        self, full_hidden, hidden_tiles, cos, sin, constants: Qwen38TTNNQSAChunkConstants, *, keep_qg: bool = False
+    ):
+        """-> (q_rotated, gate, k_rotated, v); ``keep_qg``: the qg projection rows in the gate's place (the fused gate
+        reads its columns there), no gate head slices."""
+
         rows = constants.rows
         qg = self._linear_rows(full_hidden, self.weights.qg, self.qg_program_config, hidden_tiles, exact=False)
         # the resident [k | v] sibling (prefill_dense) holds one K/V head per device: TP1's two heads run the two linears
@@ -7082,6 +7144,8 @@ class Qwen38TTNNQSA:
             q_heads.append(
                 ttnn.slice(qg, (0, 0, 0, start), (1, 1, rows, start + HEAD_DIM), memory_config=ttnn.DRAM_MEMORY_CONFIG)
             )
+            if keep_qg:
+                continue
             gate_heads.append(
                 ttnn.slice(
                     qg,
@@ -7090,14 +7154,17 @@ class Qwen38TTNNQSA:
                     memory_config=ttnn.DRAM_MEMORY_CONFIG,
                 )
             )
-        _deallocate(qg)
         q = ttnn.concat(q_heads, dim=1, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-        gate = ttnn.concat(gate_heads, dim=1, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        if keep_qg:
+            gate = qg
+        else:
+            _deallocate(qg)
+            gate = ttnn.concat(gate_heads, dim=1, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            _retag_tensor(gate, reference=full_hidden, shard_dim=1)
+            _require_shape(gate, (1, QUERY_HEADS_PER_DEVICE, rows, HEAD_DIM), "local QSA gate head rows")
         _deallocate(*q_heads, *gate_heads)
         _retag_tensor(q, reference=full_hidden, shard_dim=1)
-        _retag_tensor(gate, reference=full_hidden, shard_dim=1)
         _require_shape(q, (1, QUERY_HEADS_PER_DEVICE, rows, HEAD_DIM), "local QSA query head rows")
-        _require_shape(gate, (1, QUERY_HEADS_PER_DEVICE, rows, HEAD_DIM), "local QSA gate head rows")
         _retag_tensor(k, reference=full_hidden, shard_dim=1)
         _retag_tensor(v, reference=full_hidden, shard_dim=1)
 
@@ -7137,6 +7204,13 @@ class Qwen38TTNNQSA:
         # The whole slab, untilized once, lands at row P (the decode's staging write with every row real).
         slab_row_major = ttnn.to_layout(packed_tiled, ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         _deallocate(packed_tiled)
+        self._write_kv_slab_rows(state, slab_row_major, chunk)
+
+    def _write_kv_slab_rows(self, state: Qwen38TTNNQSAGenericState, slab_row_major, chunk: Qwen38TTNNQSAChunkInputs):
+        """The ROW_MAJOR packed ``[v | k]`` rows of the chunk into the KV cache at row P (paged: its pages); consumes
+        ``slab_row_major``."""
+
+        rows = chunk.rows
         _retag_tensor(slab_row_major, reference=state.packed_kv_cache, shard_dim=1)
         _require_shape(slab_row_major, (1, 1, rows, KV_ROW_WIDTH), "row-major QSA chunk KV slab")
         self.mesh_contract.validate_tensor(slab_row_major, placement=TensorPlacement.KV_PAIR_GROUPED, shard_dim=1)
@@ -7169,10 +7243,12 @@ class Qwen38TTNNQSA:
         qg_ws=None,
         live_rows: int | None = None,
         kv_end: int | None = None,
+        prefill_qg=None,
     ):
         # q = [zeros | Q at its group's K columns] per local head over the rows, untilized, the zero heads appended
-        # (_sparse_query) -- unless the fused main tail of the verify rows built it (``sparse_query``; ``query`` is None
-        # then).
+        # (_sparse_query) -- unless a fused tail built it (``sparse_query``: the verify rows' main tail, 32 heads, or
+        # the slab's qsa_prefill.qk_tail_rows; ``query`` is None then).  ``prefill_qg``: the slab's qg projection rows in
+        # place of ``gate`` (the fused gate reads the gate columns there; otherwise the chain's gate is cut from it).
         rows = constants.rows
         if sparse_query is None:
             heads = sparse_query_heads(self._sdpa_one_core_per_row(rows, live_rows))
@@ -7180,7 +7256,7 @@ class Qwen38TTNNQSA:
                 query, constants.zero_value_half_rows, rows, state.packed_kv_cache, heads=heads
             )
         else:
-            heads = SPARSE_QUERY_HEADS
+            heads = _shape(sparse_query)[1] if prefill_qg is not None else SPARSE_QUERY_HEADS
         _require_shape(sparse_query, (1, heads, rows, KV_ROW_WIDTH), "padded sparse QSA query rows")
         if sparse_query.layout != ttnn.ROW_MAJOR_LAYOUT:
             raise RuntimeError(f"padded sparse QSA query rows must be ROW_MAJOR, got {tensor_metadata(sparse_query)}")
@@ -7198,6 +7274,16 @@ class Qwen38TTNNQSA:
                 _require_shape(local_flat, (1, 1, rows, LOCAL_QUERY_WIDTH), "fused gated QSA attention rows")
                 return local_flat
             gate = self._gate_from_qg(qg_ws, rows, state.packed_kv_cache)
+        if prefill_qg is not None:
+            gate_rows = self._prefill_gate
+            if gate_rows is not None and gate_rows.gate_admits(sparse_output, prefill_qg, rows):
+                local_flat = gate_rows.gate_rows(sparse_output, prefill_qg, rows=rows)
+                _deallocate(sparse_output, prefill_qg)
+                _retag_tensor(local_flat, reference=state.packed_kv_cache, shard_dim=3)
+                self.mesh_contract.validate_tensor(local_flat, placement=TensorPlacement.HEAD_SHARDED, shard_dim=3)
+                _require_shape(local_flat, (1, 1, rows, LOCAL_QUERY_WIDTH), "fused gated QSA attention rows")
+                return local_flat
+            gate = self._gate_from_qg(prefill_qg, rows, state.packed_kv_cache)
         local = self._local_attention_heads(sparse_output, rows)
         local_tiled = ttnn.to_layout(local, ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         _deallocate(local)
@@ -7269,6 +7355,240 @@ class Qwen38TTNNQSA:
         self.mesh_contract.validate_tensor(output, placement=TensorPlacement.HIDDEN_SHARDED, shard_dim=3)
         return output
 
+    def row_group_serves(self, passes) -> bool:
+        """Whether :meth:`forward_row_group_generic` runs these row-group passes (``(chunk_state, chunk factory,
+        constants, rope_rows, start)``): ``qsa_prefill_row_group`` on (TP2) with the fused query / key tails and gate,
+        every pass a slab of its constants' rows, starting where the previous ended."""
+
+        from models.demos.blackhole.qwen38_flash_next.ttnn import fused as fused_kernels
+
+        if not passes or self._prefill_gate is None or not fused_kernels.enabled(fused_kernels.qsa_prefill.ROW_GROUP_NAME):
+            return False
+        start = 0
+        for chunk_state, _chunk, constants, rope_rows, first in passes:
+            rows = constants.rows
+            if first != start or chunk_state.rows != rows or not self._slab_qk_tail_serves(rows) or rope_rows is None:
+                return False
+            start += rows
+        return True
+
+    def _row_group_inputs(self, attention_input, rows: int):
+        """The row group's gathered hidden rows (the GR read's fabric gather when it ran one, else the all-gather) and
+        its projections over every row: (full hidden, index query, raw index key, qg, [k | v])."""
+
+        from models.demos.blackhole.qwen38_flash_next.ttnn import fused as fused_kernels
+
+        _require_shape(attention_input, (1, 1, rows, LOCAL_HIDDEN_SIZE), "QSA row-group hidden rows")
+        self.mesh_contract.validate_tensor(attention_input, placement=TensorPlacement.HIDDEN_SHARDED, shard_dim=3)
+        full_hidden = fused_kernels.gr_rows.take_gathered(attention_input)
+        if full_hidden is None:
+            full_hidden = _gather_hidden(attention_input, ttnn.DRAM_MEMORY_CONFIG)
+        else:
+            _retag_tensor(full_hidden, reference=attention_input, shard_dim=None)
+        _require_shape(full_hidden, (1, 1, rows, HIDDEN_SIZE), "QSA row-group hidden rows all-gather")
+        self.mesh_contract.validate_tensor(full_hidden, placement=TensorPlacement.REPLICATED)
+        index_q = self._linear_rows_one_call(full_hidden, self.weights.index_q, exact=True)
+        raw_key = self._linear_rows_one_call(full_hidden, self.weights.index_k, exact=True)
+        qg = self._linear_rows_one_call(full_hidden, self.weights.qg, exact=False)
+        kv = self.prefill_dense.fused_linear(
+            full_hidden, "kv", rows, compute_kernel_config=self.projection_compute_config
+        )
+        self.mesh_contract.validate_tensor(index_q, placement=TensorPlacement.HEAD_SHARDED, shard_dim=3)
+        self.mesh_contract.validate_tensor(raw_key, placement=TensorPlacement.REPLICATED)
+        self.mesh_contract.validate_tensor(qg, placement=TensorPlacement.HEAD_SHARDED, shard_dim=3)
+        _require_shape(index_q, (1, 1, rows, INDEX_QUERY_HEADS_PER_DEVICE * INDEX_HEAD_DIM), "row-group index query")
+        _require_shape(raw_key, (1, 1, rows, INDEX_HEAD_DIM), "row-group raw index keys")
+        _require_shape(qg, (1, 1, rows, 2 * LOCAL_QUERY_WIDTH), "row-group QSA query/gate rows")
+        return full_hidden, index_q, raw_key, qg, kv
+
+    def _row_group_output(self, gated, full_hidden, rows: int):
+        """The out-projection and its reduce-scatter over the row group's gated rows (consumed)."""
+
+        _retag_tensor(gated, reference=full_hidden, shard_dim=3)
+        self.mesh_contract.validate_tensor(gated, placement=TensorPlacement.HEAD_SHARDED, shard_dim=3)
+        partial = prefill_linear(
+            gated,
+            self.weights.out,
+            self._slab_program_config(rows, LOCAL_QUERY_WIDTH, HIDDEN_SIZE),
+            compute_kernel_config=self.projection_compute_config,
+        )
+        _deallocate(gated)
+        output = self._scatter_output(partial, full_hidden, rows)
+        _require_shape(output, (1, 1, rows, LOCAL_HIDDEN_SIZE), "QSA row-group output rows")
+        self.mesh_contract.validate_tensor(output, placement=TensorPlacement.HIDDEN_SHARDED, shard_dim=3)
+        return output
+
+    def forward_row_group_generic(self, attention_input, state: Qwen38TTNNQSAGenericState, passes):
+        """T9: the row group's QSA attention with the projections and collectives over the group (bitwise the per-pass
+        :meth:`forward_chunk_generic`): the hidden all-gather (or the GR read's fabric gather), the index, qg and
+        [k | v] linears and, after the passes, the out-projection and its reduce-scatter run once over its R rows; per
+        pass (in order: each pass's cache writes precede its attention, as there) the index tail and compressed-index
+        write, the sparse indices, ``qk_tail_rows`` at the pass's row offset with the KV write, sparse_sdpa and
+        ``gate_rows`` into the group's gated rows. ``passes``: ``(chunk_state, chunk factory, constants, rope_rows,
+        start)`` (:meth:`row_group_serves`). The input is left for the caller. Returns ``[1, 1, R, 640 / TP]``."""
+
+        self._validate_generic_state(state)
+        rows = sum(constants.rows for _state, _chunk, constants, _rope, _start in passes)
+        full_hidden, index_q, raw_key, qg, kv = self._row_group_inputs(attention_input, rows)
+        gated = fp_allocate_rows(rows, LOCAL_QUERY_WIDTH, qg.device())
+        try:
+            for chunk_state, chunk_factory, constants, rope_rows, start in passes:
+                chunk = chunk_factory()
+                try:
+                    self._row_group_pass(
+                        state, chunk_state, chunk, constants, rope_rows, start, full_hidden, index_q, raw_key, qg, kv,
+                        gated,
+                    )
+                finally:
+                    chunk.deallocate()
+        finally:
+            _deallocate(index_q, raw_key, qg, kv)
+        output = self._row_group_output(gated, full_hidden, rows)
+        _deallocate(full_hidden)
+        return output
+
+    def _row_group_pass(
+        self, state, chunk_state, chunk, constants, rope_rows, start, full_hidden, index_q, raw_key, qg, kv, gated
+    ) -> None:
+        """One pass of :meth:`forward_row_group_generic`: forward_chunk_generic's per-pass work on the group's
+        projections at row ``start``, its gated rows into ``gated`` there."""
+
+        self._validate_chunk_state(chunk_state)
+        rows = constants.rows
+        if chunk_state.rows != rows or chunk.rows != rows:
+            raise ValueError(
+                f"QSA chunk constants ({rows} rows), state ({chunk_state.rows}) and inputs ({chunk.rows}) disagree"
+            )
+        cos, sin = rope_rows.cos, rope_rows.sin
+        self._validate_rope_rows(cos, sin, rows, "QSA chunk RoPE")
+        self._validate_rope_rows(
+            rope_rows.block_start_cos,
+            rope_rows.block_start_sin,
+            constants.block_tiles * CHUNK_ROWS,
+            "QSA chunk block-start RoPE",
+        )
+        self._validate_chunk_inputs(chunk)
+        dram = ttnn.DRAM_MEMORY_CONFIG
+        width = INDEX_QUERY_HEADS_PER_DEVICE * INDEX_HEAD_DIM
+        pass_index_q = ttnn.slice(index_q, (0, 0, start, 0), (1, 1, start + rows, width), memory_config=dram)
+        pass_raw_key = ttnn.slice(raw_key, (0, 0, start, 0), (1, 1, start + rows, INDEX_HEAD_DIM), memory_config=dram)
+        _retag_tensor(pass_index_q, reference=full_hidden, shard_dim=3)
+        _retag_tensor(pass_raw_key, reference=full_hidden, shard_dim=None)
+        index_query = self._index_query_tail(pass_index_q, cos, sin, rows, full_hidden)
+        self._write_compressed_index_chunk(
+            state, chunk_state, pass_raw_key, rope_rows.block_start_cos, rope_rows.block_start_sin, chunk, constants
+        )
+        sparse_indices = self._sparse_indices_slab(index_query, state, chunk, constants)
+        _deallocate(index_query)
+        kv_end = chunk.kv_valid_rows
+        if kv_end is None and chunk.score_blocks is not None:
+            kv_end = COMPRESS_RATIO * chunk.score_blocks
+        heads = sparse_query_heads(self._sdpa_one_core_per_row(rows))
+        tail = self._prefill_qk_tail
+        sparse_query, slab = tail.qk_tail_rows(
+            qg,
+            kv,
+            self.weights.q_norm,
+            self.weights.k_norm,
+            cos,
+            sin,
+            rows=rows,
+            sparse_heads=heads,
+            eps=self.rms_norm_eps,
+            qg_row=start,
+            kv_row=start,
+        )
+        _retag_tensor(sparse_query, reference=state.packed_kv_cache, shard_dim=1)
+        self._write_kv_slab_rows(state, slab, chunk)
+        sparse_output = self._sparse_sdpa(
+            sparse_query, state.packed_kv_cache, sparse_indices, live_rows=None, kv_end=kv_end, state=state
+        )
+        _deallocate(sparse_indices)
+        if not self._prefill_gate.gate_admits(sparse_output, qg, rows):
+            raise RuntimeError(f"qsa_prefill_gate: the row group's attention {tensor_metadata(sparse_output)} not admitted")
+        self._prefill_gate.gate_rows(sparse_output, qg, gated, rows=rows, qg_row=start, out_row=start)
+        _deallocate(sparse_output)
+
+    def warm_row_group_generic(self, attention_input, passes):
+        """Compile the programs :meth:`forward_row_group_generic` runs beyond the per-pass slab ones, touching no state:
+        the group's gather, projections, out-projection and reduce-scatter, and per pass the index slices and the
+        fused tails / gate at the pass's offsets (on scratch outputs; the attention a zero stand-in). Returns the
+        group's (meaningless) output rows; the input is left for the caller."""
+
+        rows = sum(constants.rows for _state, _chunk, constants, _rope, _start in passes)
+        full_hidden, index_q, raw_key, qg, kv = self._row_group_inputs(attention_input, rows)
+        mesh = qg.device()
+        gated = fp_allocate_rows(rows, LOCAL_QUERY_WIDTH, mesh)
+        dram = ttnn.DRAM_MEMORY_CONFIG
+        width = INDEX_QUERY_HEADS_PER_DEVICE * INDEX_HEAD_DIM
+        try:
+            for _chunk_state, _chunk, constants, rope_rows, start in passes:
+                pass_rows = constants.rows
+                _deallocate(
+                    ttnn.slice(index_q, (0, 0, start, 0), (1, 1, start + pass_rows, width), memory_config=dram),
+                    ttnn.slice(raw_key, (0, 0, start, 0), (1, 1, start + pass_rows, INDEX_HEAD_DIM), memory_config=dram),
+                )
+                heads = sparse_query_heads(self._sdpa_one_core_per_row(pass_rows))
+                sparse_query, slab = self._prefill_qk_tail.qk_tail_rows(
+                    qg,
+                    kv,
+                    self.weights.q_norm,
+                    self.weights.k_norm,
+                    rope_rows.cos,
+                    rope_rows.sin,
+                    rows=pass_rows,
+                    sparse_heads=heads,
+                    eps=self.rms_norm_eps,
+                    qg_row=start,
+                    kv_row=start,
+                )
+                _deallocate(sparse_query, slab)
+                attention = ttnn.allocate_tensor_on_device(
+                    ttnn.Shape([1, heads, pass_rows, HEAD_DIM]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, mesh, dram
+                )
+                self._prefill_gate.gate_rows(attention, qg, gated, rows=pass_rows, qg_row=start, out_row=start)
+                _deallocate(attention)
+        finally:
+            _deallocate(index_q, raw_key, qg, kv)
+        output = self._row_group_output(gated, full_hidden, rows)
+        _deallocate(full_hidden)
+        return output
+
+    def _slab_qk_tail_serves(self, rows: int) -> bool:
+        """Whether the slab's query / key tails run as qsa_prefill.qk_tail_rows: admitted (TP2), slab rows, the resident
+        [k | v] linear (one local K/V head)."""
+
+        return (
+            self._prefill_qk_tail is not None
+            and is_slab_rows(rows)
+            and LOCAL_KV_HEADS == 1
+            and self.prefill_dense.resident("kv") is not None
+        )
+
+    def _slab_qk_tail(self, full_hidden, cos, sin, state, chunk, constants: Qwen38TTNNQSAChunkConstants):
+        """The slab's qg and [k | v] linears, then qk_tail_rows: the sparse query and the packed [v | k] slab, which
+        lands in the KV cache here. -> (sparse query, qg rows)."""
+
+        rows = constants.rows
+        qg = self._linear_rows_one_call(full_hidden, self.weights.qg, exact=False)
+        kv = self.prefill_dense.fused_linear(
+            full_hidden, "kv", rows, compute_kernel_config=self.projection_compute_config
+        )
+        self.mesh_contract.validate_tensor(qg, placement=TensorPlacement.HEAD_SHARDED, shard_dim=3)
+        _require_shape(qg, (1, 1, rows, 2 * LOCAL_QUERY_WIDTH), "local QSA query/gate rows")
+        heads = sparse_query_heads(self._sdpa_one_core_per_row(rows))
+        tail = self._prefill_qk_tail
+        weights = (self.weights.q_norm, self.weights.k_norm)
+        if not tail.qk_tail_admits(qg, kv, *weights, cos, sin, rows, heads):
+            raise RuntimeError(f"{tail.QK_NAME}: the slab's inputs are not admitted ({tensor_metadata(qg)})")
+        sparse_query, slab = tail.qk_tail_rows(
+            qg, kv, *weights, cos, sin, rows=rows, sparse_heads=heads, eps=self.rms_norm_eps
+        )
+        _deallocate(kv)
+        _retag_tensor(sparse_query, reference=state.packed_kv_cache, shard_dim=1)
+        self._write_kv_slab_rows(state, slab, chunk)
+        return sparse_query, qg
+
     def forward_chunk_generic(
         self,
         hidden_rows,
@@ -7323,16 +7643,33 @@ class Qwen38TTNNQSA:
             _deallocate(index_query)
             sparse_indices = self._materialize_rows_chunk(masked_scores, chunk, constants, state=state)
 
-        query, gate, key, value = self._main_projection_rows(full_hidden, hidden_tiles, cos, sin, constants)
-        if hidden_tiles is not None:
-            _deallocate(*hidden_tiles)
-        self._write_packed_kv_chunk(state, chunk_state, key, value, chunk)
         kv_end = chunk.kv_valid_rows
         if kv_end is None and chunk.score_blocks is not None:
             kv_end = COMPRESS_RATIO * chunk.score_blocks
-        local_attention = self._sparse_value_attention_rows(
-            query, gate, sparse_indices, state, constants, kv_end=kv_end
-        )
+        if self._slab_qk_tail_serves(rows):
+            # T9: the query / key tails as qsa_prefill.qk_tail_rows (bitwise vs the chain below); the slab state's kept
+            # [v|k] copy is skipped: only the 32-row chunk state's is read (handoff_chunk_state)
+            sparse_query, qg = self._slab_qk_tail(full_hidden, cos, sin, state, chunk, constants)
+            local_attention = self._sparse_value_attention_rows(
+                None, None, sparse_indices, state, constants, kv_end=kv_end, sparse_query=sparse_query, prefill_qg=qg
+            )
+        else:
+            keep_qg = is_slab_rows(rows) and self._prefill_gate is not None
+            query, gate, key, value = self._main_projection_rows(
+                full_hidden, hidden_tiles, cos, sin, constants, keep_qg=keep_qg
+            )
+            self._write_packed_kv_chunk(state, chunk_state, key, value, chunk)
+            local_attention = self._sparse_value_attention_rows(
+                query,
+                None if keep_qg else gate,
+                sparse_indices,
+                state,
+                constants,
+                kv_end=kv_end,
+                prefill_qg=gate if keep_qg else None,
+            )
+        if hidden_tiles is not None:
+            _deallocate(*hidden_tiles)
         _deallocate(sparse_indices)
         output = self._project_output_rows(local_attention, full_hidden, constants)
         _deallocate(full_hidden)

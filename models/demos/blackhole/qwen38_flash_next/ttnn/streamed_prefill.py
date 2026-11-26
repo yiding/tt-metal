@@ -1384,7 +1384,9 @@ class Qwen38StreamedPrefill:
                     if qsa_chunk is not None:
                         qsa_chunk.deallocate()
                 if warm_index is not None:
-                    self._warm_row_groups(layer, layer_index, group[warm_index], residuals[warm_index])
+                    self._warm_row_groups(
+                        layer, layer_index, group[warm_index], residuals[warm_index], ropes[warm_index]
+                    )
                 streamer.layer_done(layer.layer_index, namespace=key[0])
                 if not self.profile:
                     # The next offloaded layer uploads now if its slot set is free: cq0 runs this layer meanwhile.
@@ -1442,16 +1444,23 @@ class Qwen38StreamedPrefill:
                     padding.deallocate()
         return timings, list(streamer.end()), inputs_ms, loop_ms
 
-    def _warm_row_groups(self, layer, layer_index: int, item, residual) -> None:
+    def _warm_row_groups(self, layer, layer_index: int, item, residual, rope=None) -> None:
         """The cover warm's row-group compile for one layer (``Qwen38TTNNDecoderLayer.warm_row_group``): per row-group
-        size, the full-size slab pass's residual rows (borrowed) repeated to the size, on its form's layer state."""
+        size, the full-size slab pass's residual rows (borrowed) repeated to the size, on its form's layer state (and,
+        T9, its RoPE rows and QSA chunk constants: the QSA row-group body's per-pass tails)."""
 
         form = item.chunk_state
         for size in self.row_group_sizes:
             count = size // MAX_SLAB_ROWS
             rows = row_group_rows([residual] * count)
             passes = tuple(
-                Qwen38TTNNRowGroupPass(form.layers[layer_index], slab * MAX_SLAB_ROWS) for slab in range(count)
+                Qwen38TTNNRowGroupPass(
+                    form.layers[layer_index],
+                    slab * MAX_SLAB_ROWS,
+                    rope_rows=rope,
+                    qsa_chunk_constants=form.qsa_chunk_constants,
+                )
+                for slab in range(count)
             )
             layer.warm_row_group(rows, passes)
 

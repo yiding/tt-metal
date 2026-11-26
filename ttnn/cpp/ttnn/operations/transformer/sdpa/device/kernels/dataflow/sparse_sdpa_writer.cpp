@@ -78,7 +78,7 @@ void kernel_main() {
         get_common_arg_val<uint32_t>(sparse_sdpa::writer_common_arg::KV_BATCH_PAGE_OFFSET);
 
     constexpr uint32_t row_bytes = vDHt * tt::constants::TILE_WIDTH * out_elem_bytes;  // V_DIM bytes per head-row
-    constexpr uint32_t Sqt = H / tt::constants::TILE_HEIGHT;
+    constexpr uint32_t Sqt = H / sparse_sdpa::q_tile_height(H);  // query tile-rows (16x32 tiles at H = 16)
     constexpr uint32_t block_tiles = Sqt * vDHt;  // Sqt*vDHt: the [H,V_DIM] block
 
     Noc noc;
@@ -130,8 +130,8 @@ void kernel_main() {
             constexpr uint32_t sink_bytes = H * sizeof(uint16_t);
             constexpr uint32_t tile_bytes = tt::constants::TILE_HW * sizeof(uint16_t);
             constexpr uint32_t faces_per_row = tt::constants::TILE_WIDTH / tt::constants::FACE_WIDTH;
-            static_assert(H % tt::constants::TILE_HEIGHT == 0);
-            static_assert(sink_bytes % NOC_DRAM_READ_ALIGNMENT_BYTES == 0);
+            static_assert(!use_attention_sink || H % tt::constants::TILE_HEIGHT == 0);  // no sink at H = 16
+            static_assert(!use_attention_sink || sink_bytes % NOC_DRAM_READ_ALIGNMENT_BYTES == 0);
             constexpr uint32_t sink_tiles = H / tt::constants::TILE_HEIGHT;
             sink_cb.reserve_back(sink_tiles);
             scratch.reserve_back(1);

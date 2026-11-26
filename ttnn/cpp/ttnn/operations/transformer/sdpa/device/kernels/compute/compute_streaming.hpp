@@ -275,7 +275,15 @@ constexpr uint32_t MIN_BLOCKED_PACK_TILES = 2;
 #else
 constexpr uint32_t MIN_BLOCKED_PACK_TILES = 8;
 #endif
-ALWI bool should_use_blocked_pack_width(uint32_t pack_width) { return pack_width >= MIN_BLOCKED_PACK_TILES; }
+// SDPA_SINGLE_TILE_PACK: pack tile by tile. The blocked (multi-tile) pack MOP steps through DEST by the output's face
+// count, so it would misread 16x32 tiles, which the math writes at 32x32 DEST slots.
+ALWI bool should_use_blocked_pack_width(uint32_t pack_width) {
+#ifdef SDPA_SINGLE_TILE_PACK
+    return false;
+#else
+    return pack_width >= MIN_BLOCKED_PACK_TILES;
+#endif
+}
 
 template <uint32_t old_cb, uint32_t new_cb>
 ALWI void sdpa_maybe_pack_reconfig_data_format() {
@@ -589,8 +597,9 @@ void reduce_c_row_group(
 /**
  * In-place sub_exp on cb_qkt_im: subtracts max, applies exp with ReLU clamping,
  * writes back to same positions. Accumulates row sums into reduce_cb.
+ * exp_iterations: rows of the tile to exp (32: a 32x32 tile; 16: the two faces of a 16x32 tile).
  */
-template <bool profiling_enabled, uint32_t scale_fp32>
+template <bool profiling_enabled, uint32_t scale_fp32, int exp_iterations = 32>
 void sub_exp_block_bcast_cols(
     uint32_t inout_cb,
     uint32_t max_cb,
@@ -631,8 +640,9 @@ void sub_exp_block_bcast_cols(
     {
         MaybeDeviceZoneScopedN(profiling_enabled, "EXP");
         uint32_t dst_index = 0;
-        constexpr int iterations = 32;
-        constexpr VectorMode vector_mode_exp = VectorMode::None;
+        // A 16x32 tile: faces 0 and 1 (VectorMode::R, 8 iterations each; the replayed exp takes 8 or 32).
+        constexpr int iterations = exp_iterations == 16 ? 8 : exp_iterations;
+        constexpr VectorMode vector_mode_exp = exp_iterations == 16 ? VectorMode::R : VectorMode::None;
         for (uint32_t i = 0; i < tiles_per_row; i++) {
             for (uint32_t j = 0; j < tiles_per_column; j++) {
                 exp_packthread_tile<true, false, InputClamping::None, iterations>(dst_index++, vector_mode_exp);

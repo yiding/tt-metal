@@ -398,7 +398,10 @@ void bind_sdpa(nb::module_& mod) {
         K_DIM (the q/kv head dim) is taken from the tensors.
 
         Args:
-            q (ttnn.Tensor):       [1, H, S, K_DIM] bf16 or fp8_e4m3 (H a multiple of 32)
+            q (ttnn.Tensor):       [1, H, S, K_DIM] bf16 or fp8_e4m3 (H = 16 or a multiple of 32;
+                                   16 runs on 16x32 tiles: half the compute of padding to 32 heads,
+                                   bitwise the padded call's heads; k_chunk_size 32, no key splits,
+                                   sink or scaled FP8)
             kv (ttnn.Tensor):      [1, 1, T, K_DIM] bf16/raw fp8, or one packed scaled-FP8 row per token;
                                    interpretation is selected only by `kv_format`, never inferred from width.
                                    The packed DSA row is [512 FP8 | 4 FP32 scales | 64 BF16 RoPE] = 656 bytes.

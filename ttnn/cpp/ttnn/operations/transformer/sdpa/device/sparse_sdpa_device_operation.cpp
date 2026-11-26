@@ -143,8 +143,23 @@ void SparseSDPAOperation::validate_on_program_cache_miss(const SparseSDPAParams&
     // H heads map to H/TILE_HEIGHT query tile-rows (compute processes them in DST-sized groups, so DST
     // doesn't cap H). The upper bound is the per-core L1 budget — the flash state (out/max/sum) and Q both
     // scale with H — so a too-large H simply fails CB allocation at program creation rather than here.
+    // H == 16 runs on 16x32 tiles (one-core-per-token programs on a plain cache, no attention sink, one key tile per
+    // chunk: with k_chunk > 32 the output is not bitwise the padded 32-row call's on Blackhole).
     constexpr uint32_t tile_h = tt::constants::TILE_HEIGHT;
-    TT_FATAL(H % tile_h == 0 && H >= tile_h, "sparse_sdpa: H must be a multiple of {} (got {})", tile_h, H);
+    const bool half_tile = H == ::sparse_sdpa::HALF_TILE_HEADS;
+    TT_FATAL(
+        half_tile || (H % tile_h == 0 && H >= tile_h),
+        "sparse_sdpa: H must be {} or a multiple of {} (got {})",
+        ::sparse_sdpa::HALF_TILE_HEADS,
+        tile_h,
+        H);
+    TT_FATAL(
+        !half_tile || (attrs.key_splits == 1 && !attrs.has_scaled_kv() && !t.attention_sink.has_value() &&
+                       attrs.k_chunk_size == tt::constants::TILE_WIDTH),
+        "sparse_sdpa: H = {} (16x32 tiles) needs a one-core-per-token program (no key splits) with k_chunk_size {} on "
+        "a plain KV cache without an attention sink",
+        H,
+        tt::constants::TILE_WIDTH);
     // Validate v_dim before validate_non_hashed derives the packed mixed-format row width. In particular,
     // reject v_dim > K_DIM before the unsigned RoPE-width subtraction.
     TT_FATAL(attrs.v_dim > 0 && attrs.v_dim <= K_DIM, "v_dim must be in (0, K_DIM={}] (got {})", K_DIM, attrs.v_dim);

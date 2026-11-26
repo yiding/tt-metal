@@ -90,7 +90,11 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
     const uint32_t vDHt = v_dim / tt::constants::TILE_WIDTH;
     const uint32_t k_chunk = attrs.k_chunk_size;
     const uint32_t Skt = k_chunk / tt::constants::TILE_WIDTH;  // tiles per chunk along keys
-    const uint32_t Sqt = H / tt::constants::TILE_HEIGHT;       // query tile-rows (32 heads each)
+    // 16 heads run on 16x32 tiles: Q, the scores, the running max / sum / output and their scalar / mask tiles; K / V
+    // and the col identity stay 32x32.
+    const uint32_t q_tile_h = ::sparse_sdpa::q_tile_height(H);
+    const bool half_tile = q_tile_h != tt::constants::TILE_HEIGHT;
+    const uint32_t Sqt = H / q_tile_h;  // query tile-rows (q_tile_h heads each)
     const uint32_t scale_packed = std::bit_cast<uint32_t>(attrs.scale);
 
     // Element sizes come from the tensors (no hardcoded byte counts); passed to the kernels as compile args.
@@ -105,8 +109,10 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
     const uint32_t scale_blocks = ::sparse_sdpa::scale_block_count(v_dim);
     constexpr tt::DataFormat bf = tt::DataFormat::Float16_b;
     constexpr tt::DataFormat fp32 = tt::DataFormat::Float32;
-    constexpr uint32_t tile_bytes = tt::tile_size(bf);  // 2048
+    constexpr uint32_t full_tile_bytes = tt::tile_size(bf);  // 2048
     constexpr uint32_t fp32_tile_bytes = tt::tile_size(fp32);
+    const tt::tt_metal::Tile q_tile({q_tile_h, tt::constants::TILE_WIDTH});
+    const uint32_t tile_bytes = q_tile.get_tile_size(bf);  // query-row tiles (the scores and running state)
     // cb_k_rm holds the row-major K in its native dtype (fp8 or bf16); compute tilizes it into cb_k_in.
     // For fp8 K, cb_k_in is bfp8_b (fp8->bfp8 is near-lossless): it halves cb_k_in's L1 footprint vs bf16
     // and both matmuls read it directly (the HW within-face transpose works on block-float). The compute
@@ -124,12 +130,12 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
     const tt::DataFormat q_rm_df = tt::tt_metal::datatype_to_dataformat_converter(t.q.dtype());
     const bool q_is_fp8 = (q_rm_df == tt::DataFormat::Fp8_e4m3);
     const tt::DataFormat q_in_df = q_is_fp8 ? tt::DataFormat::Bfp8_b : bf;
-    const uint32_t q_in_tile_bytes = tt::tile_size(q_in_df);
+    const uint32_t q_in_tile_bytes = q_tile.get_tile_size(q_in_df);
     // Output dtype matches q (compute_output_specs). The final untilize packs the bf16 accumulator
     // (cb_out_im) to this format in cb_out_rm — fp8_e4m3 is a regular float8, not block-float, so it
     // untilizes fine. cb_out_rm's tile-sized pages use the output format's tile size (fp8 -> 1024, bf16 -> 2048).
     const tt::DataFormat out_df = tt::tt_metal::datatype_to_dataformat_converter(output.dtype());
-    const uint32_t out_tile_bytes = tt::tile_size(out_df);
+    const uint32_t out_tile_bytes = q_tile.get_tile_size(out_df);
 
     auto* device = t.q.device();
     const auto& core_grid = attrs.worker_core_grid;
@@ -158,8 +164,15 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
                 .buffer_index = static_cast<uint8_t>(id), .data_format = df, .page_size = page_size}}},
         });
     };
+    // A CB of query-row tiles: 16x32 tiles on the half-tile program, else as cb().
+    const auto qcb = [&](uint32_t id, uint32_t page_size, uint32_t num_pages, tt::DataFormat df) {
+        cb(id, page_size, num_pages, df);
+        if (half_tile) {
+            desc.cbs.back().format_descriptors[0].tile = tt::tt_metal::TileDescriptor{q_tile};
+        }
+    };
     cb(cb_q_rm, q_row_bytes, H, q_rm_df);              // cb_q_rm : H row-sticks (native Q dtype: fp8 or bf16)
-    cb(cb_q_in, q_in_tile_bytes, Sqt * DHt, q_in_df);  // cb_q_in : [Sqt,DHt] (bfp8 when Q is fp8)
+    qcb(cb_q_in, q_in_tile_bytes, Sqt * DHt, q_in_df);  // cb_q_in : [Sqt,DHt] (bfp8 when Q is fp8)
     if (scaled_kv) {
         // One double-buffered allocation with an owning FP8 FIFO and a format-only BF16 RoPE alias. Both use
         // the physical packed-page stride. Only cb_k_rm advances FIFO state; compute derives the alias read
@@ -183,29 +196,29 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
         cb(cb_k_rm, k_row_bytes, k_chunk, native_kv_df);
     }
     cb(cb_k_in, k_in_tile_bytes, Skt * k_in_width_tiles, k_in_df);
-    cb(cb_neginf, tile_bytes, 1, bf);
-    cb(cb_mask_part, tile_bytes, 1, bf);
-    cb(cb_scale, tile_bytes, 1, bf);
-    cb(cb_qk_im, tile_bytes, Sqt * Skt, bf);
-    cb(cb_max_a, tile_bytes, Sqt, bf);
-    cb(cb_max_b, tile_bytes, Sqt, bf);
-    cb(cb_sum_a, tile_bytes, Sqt, bf);
-    cb(cb_sum_b, tile_bytes, Sqt, bf);
-    cb(cb_out_a, tile_bytes, Sqt * vDHt, bf);
-    cb(cb_out_b, tile_bytes, Sqt * vDHt, bf);
-    cb(cb_corr, tile_bytes, Sqt, bf);
-    cb(cb_out_im, tile_bytes, Sqt * vDHt, bf);
-    cb(cb_out_rm, out_tile_bytes, Sqt * vDHt, out_df);
+    qcb(cb_neginf, tile_bytes, 1, bf);
+    qcb(cb_mask_part, tile_bytes, 1, bf);
+    qcb(cb_scale, tile_bytes, 1, bf);
+    qcb(cb_qk_im, tile_bytes, Sqt * Skt, bf);
+    qcb(cb_max_a, tile_bytes, Sqt, bf);
+    qcb(cb_max_b, tile_bytes, Sqt, bf);
+    qcb(cb_sum_a, tile_bytes, Sqt, bf);
+    qcb(cb_sum_b, tile_bytes, Sqt, bf);
+    qcb(cb_out_a, tile_bytes, Sqt * vDHt, bf);
+    qcb(cb_out_b, tile_bytes, Sqt * vDHt, bf);
+    qcb(cb_corr, tile_bytes, Sqt, bf);
+    qcb(cb_out_im, tile_bytes, Sqt * vDHt, bf);
+    qcb(cb_out_rm, out_tile_bytes, Sqt * vDHt, out_df);
     cb(cb_idx, topk * idx_elem_bytes, 1, bf);
     cb(cb_ctrl, ::sparse_sdpa::control_message::PAGE_BYTES, ::sparse_sdpa::CB_DOUBLE_BUFFER_DEPTH, bf);
-    cb(cb_col_identity, tile_bytes, 1, bf);
-    cb(cb_recip_scratch, tile_bytes, 1, bf);
+    cb(cb_col_identity, full_tile_bytes, 1, bf);
+    qcb(cb_recip_scratch, tile_bytes, 1, bf);
     cb(cb_kreq, ::sparse_sdpa::gather_request::PAGE_BYTES, ::sparse_sdpa::CB_DOUBLE_BUFFER_DEPTH, bf);
     cb(cb_kack, ::sparse_sdpa::ACK_PAGE_BYTES, ::sparse_sdpa::CB_DOUBLE_BUFFER_DEPTH, bf);
     if (scaled_kv) {
         cb(cb_k_scale_bcast, fp32_tile_bytes, scale_blocks * ::sparse_sdpa::CB_DOUBLE_BUFFER_DEPTH, fp32);
         cb(cb_k_latent_tile, k_in_tile_bytes, vDHt, tt::DataFormat::Bfp8_b);
-        cb(cb_k_rope_tile, tile_bytes, Skt * (DHt - vDHt), bf);
+        cb(cb_k_rope_tile, full_tile_bytes, Skt * (DHt - vDHt), bf);
     }
 
     if (use_attention_sink) {
@@ -409,6 +422,9 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
     compute_desc.source_type = tt::tt_metal::KernelDescriptor::SourceType::FILE_PATH;
     compute_desc.core_ranges = core_grid;
     compute_desc.compile_time_args = compute_ct;
+    if (half_tile) {
+        compute_desc.defines.emplace_back("SDPA_SINGLE_TILE_PACK", "1");
+    }
     // fp8 inputs must unpack into a 32-bit dest (fp8 -> fp32 in DEST, then packed to bfp8 cb_*_in).
     std::vector<tt::tt_metal::UnpackToDestMode> unpack_to_dest_mode(
         NUM_CIRCULAR_BUFFERS, tt::tt_metal::UnpackToDestMode::Default);

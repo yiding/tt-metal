@@ -138,7 +138,8 @@ void kernel_main() {
     constexpr uint32_t qsb =
         get_compile_time_arg_val(sparse_sdpa::compute_ct_arg::QUERY_SUBBLOCK);  // query tile-rows per DST group
     constexpr uint32_t packed_row_bytes = get_compile_time_arg_val(sparse_sdpa::compute_ct_arg::PACKED_ROW_BYTES);
-    constexpr uint32_t Sqt = H / tt::constants::TILE_HEIGHT;  // total query tile-rows (32 heads each)
+    constexpr uint32_t q_tile_h = sparse_sdpa::q_tile_height(H);  // 16x32 query-row tiles at H = 16
+    constexpr uint32_t Sqt = H / q_tile_h;  // total query tile-rows (16 or 32 heads each)
     constexpr uint32_t q_groups = Sqt / qsb;                  // DST-bound work runs in this many query-row passes
     constexpr uint32_t KT_stride = Skt;                       // cb_qk_im physical row width
     constexpr uint32_t dst_size = compute_kernel_lib::DEST_AUTO_LIMIT;
@@ -421,7 +422,7 @@ void kernel_main() {
                     // Walk key-tile columns in exp_sbw steps (one step when the group fits DST); global_col_base
                     // drives the L1-accumulate across steps.
                     for (uint32_t kc = 0; kc < Skt; kc += exp_sbw) {
-                        sub_exp_block_bcast_cols<false, scale_fp32>(
+                        sub_exp_block_bcast_cols<false, scale_fp32, static_cast<int>(q_tile_h)>(
                             cb_qk_im,
                             max_cur.get_cb_id(),
                             sum_cur.get_cb_id(),

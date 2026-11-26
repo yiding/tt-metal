@@ -18,7 +18,7 @@ enum class SparseKVFormat : uint8_t {
 };
 
 // Sparse MLA prefill (DeepSeek DSA), Blackhole single-chip.
-//   q       [1, H, S, K_DIM] bf16 or fp8_e4m3 ROW_MAJOR  (H = head count, any multiple of 32; K_DIM = head
+//   q       [1, H, S, K_DIM] bf16 or fp8_e4m3 ROW_MAJOR  (H = head count, 16 or a multiple of 32; K_DIM = head
 //                                                          dim, e.g. 576)
 //   kv      [1, 1, T, K_DIM] bf16 or fp8_e4m3 ROW_MAJOR  (K = full K_DIM, V = kv[..., :v_dim]; fp8 halves
 //                                                          the K-gather bytes, tilized in-op to bfp8_b), or a
@@ -76,6 +76,10 @@ enum class SparseKVFormat : uint8_t {
 // kv_valid_rows: a hint for the staged window's end (exclusive), e.g. the number of populated cache rows; the window
 // is the last kv_l1_stage_rows rows below it (default: the cache length T). Not part of the program: it can change
 // every call (and a stale value only moves the window).
+//
+// H = 16 runs on 16x32 query-row tiles (Q, scores, running max / sum / output): half the compute of padding the heads
+// to 32, with each head's output bitwise the padded call's. One-core-per-token programs on a plain cache without an
+// attention sink only (no key splits), with k_chunk_size 32.
 //
 // qk_start_dim: the QK product contracts over the head-dim columns [qk_start_dim, K_DIM) only (a multiple of 32, below
 // K_DIM; default 0 = all). For callers whose q is zero in its leading columns, e.g. q = [0 | q_k] against cache rows

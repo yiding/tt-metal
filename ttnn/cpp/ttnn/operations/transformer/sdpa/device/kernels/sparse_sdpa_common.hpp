@@ -40,6 +40,11 @@ constexpr uint32_t COORD_SHIFT = 16;
 constexpr uint32_t COORD_MASK = 0xFFFFu;
 }  // namespace stage
 
+// Query tile height: H == 16 heads run on 16x32 tiles (half the math and state of a 32-row tile), any other H (a
+// multiple of 32) on 32x32 tiles.
+constexpr uint32_t HALF_TILE_HEADS = 16;
+constexpr uint32_t q_tile_height(uint32_t heads) { return heads == HALF_TILE_HEADS ? 16u : 32u; }
+
 constexpr uint32_t SCALE_BLOCK_WIDTH = 128;
 constexpr uint32_t PACKED_FIELD_ADDRESS_UNIT_BYTES = 16;
 constexpr uint32_t CB_PAGE_ALIGNMENT = 16;

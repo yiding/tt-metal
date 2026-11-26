@@ -769,10 +769,12 @@ def _sparse_sdpa(
     num_key_splits=None,
     kv_l1_stage_rows=None,
     kv_valid_rows=None,
+    qk_start_dim=0,
 ):
     """Per head and query row: softmax(q . kv[idx] * scale) over the valid ids times kv[idx, :v_dim]. The key split
     (num_key_splits) only reorders the device's accumulation; the fake computes the exact softmax either way. The L1
-    KV staging (kv_l1_stage_rows / kv_valid_rows) only changes where the device reads the rows from."""
+    KV staging (kv_l1_stage_rows / kv_valid_rows) only changes where the device reads the rows from. qk_start_dim:
+    the q . kv product runs over the columns [qk_start_dim, K_DIM) only. Any head count (16 or 32) works."""
 
     results = []
     for qs, kvs, ids in zip(q.torch_shards(), kv.torch_shards(), indices.torch_shards()):
@@ -790,7 +792,8 @@ def _sparse_sdpa(
             live = torch.any(queries != 0, dim=1)
             if not torch.any(live):
                 continue
-            weights = torch.softmax((gathered @ queries[live].T) * scale, dim=0)  # [n, live heads], per head
+            scores = gathered[:, qk_start_dim:] @ queries[live][:, qk_start_dim:].T
+            weights = torch.softmax(scores * scale, dim=0)  # [n, live heads], per head
             out[0, live, row] = weights.T @ gathered[:, :v_dim]
         results.append(out.to(qs.dtype))
     return FakeTensor(results, q.dtype, ROW_MAJOR)

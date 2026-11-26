@@ -226,6 +226,30 @@ SDPA_L1_STAGE = os.environ.get("QWEN38_SDPA_L1_STAGE", "1") != "0"
 SDPA_L1_STAGE_KB = int(os.environ.get("QWEN38_SDPA_L1_STAGE_KB", "1024"))
 SDPA_L1_STAGE_MIN_ROWS = int(os.environ.get("QWEN38_SDPA_L1_STAGE_MIN_ROWS", "128"))
 
+# The one-core-per-row sparse_sdpa calls (prefill chunks / slabs, unsplit verify rows; T6,
+# [[2026-11-26 - q38fn t6 sparse sdpa]]), both bitwise:
+#  - ``qk_start_dim = LOCAL_KV_WIDTH``: every query head is zero over the packed row's V columns, so the QK product skips
+#    them (``QWEN38_SDPA_QK_START=0`` off);
+#  - with at most 16 local heads (TP2 / TP4), the query is padded to 16 heads instead of 32 and the op runs on 16x32
+#    tiles, half the per-key-chunk compute (``QWEN38_SDPA_HALF_TILE=0`` off). The output then has 16 heads.
+# Key-split calls (decode, draft, split verify) keep the 32-head query and the full product.
+# The 16-head program's smaller query / state CBs leave room for a larger staging window:
+# ``QWEN38_SDPA_L1_STAGE_KB_H16`` per core (default 1152 KB: 126,720 rows on 110 cores; the op fits up to ~1270 KB, but
+# the model keeps L1 buffers near the top of L1, W40b saw one at 1,481,920 B, which caps the CBs' end ~1184 KB).
+SDPA_QK_START = os.environ.get("QWEN38_SDPA_QK_START", "1") != "0"
+SDPA_HALF_TILE = os.environ.get("QWEN38_SDPA_HALF_TILE", "1") != "0"
+SPARSE_HALF_TILE_HEADS = 16
+SDPA_L1_STAGE_KB_H16 = int(os.environ.get("QWEN38_SDPA_L1_STAGE_KB_H16", "1152"))
+
+
+def sparse_query_heads(one_core_per_row: bool) -> int:
+    """sparse_sdpa's padded query head count: 16 (16x32 tiles) for a one-core-per-row call when the local heads fit,
+    else ``SPARSE_QUERY_HEADS``."""
+
+    if SDPA_HALF_TILE and one_core_per_row and QUERY_HEADS_PER_DEVICE <= SPARSE_HALF_TILE_HEADS:
+        return SPARSE_HALF_TILE_HEADS
+    return SPARSE_QUERY_HEADS
+
 
 def sdpa_l1_stage_window(
     rows: int,
@@ -4838,10 +4862,11 @@ class Qwen38TTNNQSA:
         _require_shape(flat, (1, 1, rows, LOCAL_KV_WIDTH), "rotated local QSA keys")
         return flat
 
-    def _sparse_query(self, query, zero_block, rows: int, reference):
+    def _sparse_query(self, query, zero_block, rows: int, reference, *, heads: int = SPARSE_QUERY_HEADS):
         """The rotated local queries ``[1, Hq, rows, 256]`` (TILE) -> sparse_sdpa's ROW_MAJOR ``[1, 32, rows,
-        KV_ROW_WIDTH]`` query: a head of local K/V group ``g`` is zero except for ``Q`` at the ``K_g`` columns of the
-        packed row ``[V_0 .. V_{n-1} | K_0 .. K_{n-1}]``; the heads past Hq are zero. ``zero_block`` is one group's zero
+        KV_ROW_WIDTH]`` query (``heads`` rows of heads: 32, or 16 for a half-tile call): a head of local K/V group ``g``
+        is zero except for ``Q`` at the ``K_g`` columns of the packed row ``[V_0 .. V_{n-1} | K_0 .. K_{n-1}]``; the
+        heads past Hq are zero. ``zero_block`` is one group's zero
         ``[1, LOCAL_GROUP_QUERY_HEADS, rows, 256]``. Consumes ``query``."""
 
         if LOCAL_KV_HEADS == 1:
@@ -4877,13 +4902,13 @@ class Qwen38TTNNQSA:
         # the zero heads appended in ROW_MAJOR, whose device pad is one program on any dim: +0.0 bf16 everywhere Q is not
         sparse_query = ttnn.pad(
             sparse_query_row_major,
-            [(0, 0), (0, SPARSE_QUERY_HEADS - QUERY_HEADS_PER_DEVICE), (0, 0), (0, 0)],
+            [(0, 0), (0, heads - QUERY_HEADS_PER_DEVICE), (0, 0), (0, 0)],
             0.0,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
         _deallocate(sparse_query_row_major)
         _retag_tensor(sparse_query, reference=reference, shard_dim=1)
-        _require_shape(sparse_query, (1, SPARSE_QUERY_HEADS, rows, KV_ROW_WIDTH), "padded sparse QSA query rows")
+        _require_shape(sparse_query, (1, heads, rows, KV_ROW_WIDTH), "padded sparse QSA query rows")
         if sparse_query.layout != ttnn.ROW_MAJOR_LAYOUT:
             raise RuntimeError(f"padded sparse QSA query rows must be ROW_MAJOR, got {tensor_metadata(sparse_query)}")
         return sparse_query
@@ -4896,6 +4921,15 @@ class Qwen38TTNNQSA:
         if self.weights.source_kind == "mtp":
             return "draft"
         return "decode" if rows == 1 or lanes else "verify"
+
+    def _sdpa_one_core_per_row(self, rows: int, live_rows: int | None = None) -> bool:
+        """Whether :meth:`_sparse_sdpa` on ``rows`` query rows (``live_rows`` as there) runs the one-core-per-row
+        program (no key split), which takes the 16-head query and ``qk_start_dim``."""
+
+        role = self._sdpa_role(rows if live_rows is None else live_rows)
+        if live_rows is not None and live_rows < rows and sdpa_key_splits(live_rows, role) is not None:
+            return False
+        return sdpa_key_splits(rows, role) is None
 
     def _topk_row_splits(self, rows: int, *, verify: bool = False, lanes: bool = False) -> int | None:
         """The block top-k's ``num_row_splits`` for this layer: a 1-row decode / draft step, or (``verify``) the MTP
@@ -4927,7 +4961,7 @@ class Qwen38TTNNQSA:
         kv_end: int | None = None,
         state=None,
     ):
-        """sparse_sdpa of the padded query over the packed cache rows the indices name; its ``[1, 32, rows,
+        """sparse_sdpa of the padded query over the packed cache rows the indices name; its ``[1, heads, rows,
         LOCAL_KV_WIDTH]`` ROW_MAJOR output holds every local group's V columns. Consumes ``sparse_query``.
 
         ``live_rows`` (the MTP verify's R): with the key split on, only the first R query rows go through sparse_sdpa
@@ -4943,7 +4977,7 @@ class Qwen38TTNNQSA:
         if live_rows is not None and live_rows < rows and sdpa_key_splits(live_rows, role) is not None:
             dram = ttnn.DRAM_MEMORY_CONFIG
             query_live = ttnn.slice(
-                sparse_query, (0, 0, 0, 0), (1, SPARSE_QUERY_HEADS, live_rows, KV_ROW_WIDTH), memory_config=dram
+                sparse_query, (0, 0, 0, 0), (1, _shape(sparse_query)[1], live_rows, KV_ROW_WIDTH), memory_config=dram
             )
             indices_live = ttnn.slice(
                 sparse_indices, (0, 0, 0, 0), (1, 1, live_rows, SPARSE_INDEX_CAPACITY), memory_config=dram
@@ -4959,7 +4993,10 @@ class Qwen38TTNNQSA:
         key_splits = sdpa_key_splits(rows, role)
         stage_kwargs = {}
         if key_splits is None:
-            stage_kwargs = self._sdpa_l1_stage_kwargs(rows, packed_kv_cache, kv_end, state)
+            stage_kb = SDPA_L1_STAGE_KB_H16 if _shape(sparse_query)[1] == SPARSE_HALF_TILE_HEADS else None
+            stage_kwargs = self._sdpa_l1_stage_kwargs(rows, packed_kv_cache, kv_end, state, stage_kb=stage_kb)
+            if SDPA_QK_START:
+                stage_kwargs["qk_start_dim"] = LOCAL_KV_WIDTH
         sparse_output = ttnn.transformer.sparse_sdpa(
             sparse_query,
             packed_kv_cache,
@@ -4975,8 +5012,11 @@ class Qwen38TTNNQSA:
         _deallocate(sparse_query)
         return sparse_output
 
-    def _sdpa_l1_stage_kwargs(self, rows: int, packed_kv_cache, kv_end: int | None, state) -> dict:
-        """sparse_sdpa's ``kv_l1_stage_rows`` / ``kv_valid_rows`` keywords of a one-core-per-row call (empty: unstaged)."""
+    def _sdpa_l1_stage_kwargs(
+        self, rows: int, packed_kv_cache, kv_end: int | None, state, *, stage_kb: int | None = None
+    ) -> dict:
+        """sparse_sdpa's ``kv_l1_stage_rows`` / ``kv_valid_rows`` keywords of a one-core-per-row call (empty: unstaged;
+        ``stage_kb``: the per-core window, default ``SDPA_L1_STAGE_KB``)."""
 
         if not SDPA_L1_STAGE:
             return {}
@@ -4990,6 +5030,7 @@ class Qwen38TTNNQSA:
             valid_end=kv_end,
             page_row=state.paged.page_table.page_row if paged else None,
             page_size=state.paged.paging.page_size if paged else None,
+            stage_kb=stage_kb,
         )
         if stage_rows is None:
             return {}
@@ -7134,8 +7175,13 @@ class Qwen38TTNNQSA:
         # then).
         rows = constants.rows
         if sparse_query is None:
-            sparse_query = self._sparse_query(query, constants.zero_value_half_rows, rows, state.packed_kv_cache)
-        _require_shape(sparse_query, (1, SPARSE_QUERY_HEADS, rows, KV_ROW_WIDTH), "padded sparse QSA query rows")
+            heads = sparse_query_heads(self._sdpa_one_core_per_row(rows, live_rows))
+            sparse_query = self._sparse_query(
+                query, constants.zero_value_half_rows, rows, state.packed_kv_cache, heads=heads
+            )
+        else:
+            heads = SPARSE_QUERY_HEADS
+        _require_shape(sparse_query, (1, heads, rows, KV_ROW_WIDTH), "padded sparse QSA query rows")
         if sparse_query.layout != ttnn.ROW_MAJOR_LAYOUT:
             raise RuntimeError(f"padded sparse QSA query rows must be ROW_MAJOR, got {tensor_metadata(sparse_query)}")
         sparse_output = self._sparse_sdpa(

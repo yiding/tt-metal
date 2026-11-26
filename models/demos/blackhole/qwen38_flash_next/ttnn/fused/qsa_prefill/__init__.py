@@ -13,7 +13,16 @@ chain, each bitwise against it (the same arithmetic in the same order; the layou
   caller's ``[1, 1, R, 3072]`` row group output at a tile-row base, so a row group's passes land in one tensor for one
   out-projection.
 
-Registry ``qsa_prefill_gate`` (BITWISE, TP2): ``QWEN38_FUSED_OFF=qsa_prefill_gate`` keeps the chain.
+- ``qk_tail_rows``: the query and key tails between the projections and sparse_sdpa / the KV write (the twelve query
+  head slices and their concat, the q / k rms_norm, the partial RoPE of both, ``_sparse_query``'s concat, untilize and
+  head pad, the [v | k] concat and its untilize) as two programs: N (fp32 dest, the rms_norm mirror) normalizes each
+  head's row tile, keeps its two RoPE tiles in a scratch and writes the untilized pass-through columns and the zero
+  parts; R (16-bit dest, the rotary_embedding_hf mirror) rotates the kept tiles and writes their 64 columns. Out: the
+  ROW_MAJOR sparse query ``[1, H, rows, 512]`` and the ROW_MAJOR packed ``[v | k]`` slab ``[1, 1, rows, 512]`` the
+  cache write takes.
+
+Registries ``qsa_prefill_gate`` and ``qsa_prefill_qk_tail`` (BITWISE, TP2): ``QWEN38_FUSED_OFF=<name>`` keeps the
+chain.
 """
 
 from __future__ import annotations
@@ -28,7 +37,16 @@ GATE_NAME = "qsa_prefill_gate"
 GATE_READER = fp.kernel_source(NAME, "gate_reader.cpp")
 GATE_COMPUTE = fp.kernel_source(NAME, "gate_compute.cpp")
 GATE_WRITER = fp.kernel_source(NAME, "gate_writer.cpp")
-BF16 = ttnn.bfloat16
+QK_NAME = "qsa_prefill_qk_tail"
+QK = {
+    role: fp.kernel_source(NAME, f"qk_{role}.cpp")
+    for role in ("norm_reader", "norm_compute", "norm_writer", "rope_reader", "rope_compute", "rope_writer")
+}
+BF16, FP32 = ttnn.bfloat16, ttnn.float32
+TILE_FP32 = fp.TILE_BYTES[FP32]
+ROPE_DIM = 64
+ROPE_TILES = ROPE_DIM // fp.TILE
+KV_ROW = 2 * 256  # the packed [v | k] row of one local K/V head
 HEAD_DIM = 256
 HEAD_TILES = HEAD_DIM // fp.TILE
 TILE_BF16 = fp.TILE_BYTES[BF16]
@@ -171,6 +189,262 @@ def gate_rows_composed(attention, qg, *, rows: int | None = None):
     return out
 
 
+# ------------------------------------------------------------------------------------------------- qk_tail_rows (N + R)
+QK_KINDS_BASE = 14  # per row tile: 12 query heads, the key, the value; then the zero heads
+
+
+def _tile_tensor(t, width: int) -> bool:
+    s = tuple(t.shape)
+    return len(s) == 4 and s[:2] == (1, 1) and s[3] == width and t.dtype == BF16 and t.layout == ttnn.TILE_LAYOUT
+
+
+def qk_tail_admits(qg, kv, q_gamma, k_gamma, cos, sin, rows: int, sparse_heads: int) -> bool:
+    """Whether :func:`qk_tail_rows` serves: one local K/V head, bf16 TILE qg ``[1, 1, >= rows, 2 heads 256]``, [k | v]
+    ``[1, 1, >= rows, 512]``, cos / sin ``[1, 1, >= rows, 64]``, the norm weights bf16 TILE ``[1, 1, 1, 256]``, whole
+    tile rows and 16 or 32 sparse heads."""
+
+    from ...qsa import LOCAL_KV_HEADS
+
+    heads = _local_heads()
+    return (
+        LOCAL_KV_HEADS == 1
+        and heads == 12
+        and rows > 0
+        and rows % fp.TILE == 0
+        and sparse_heads in (16, 32)
+        and _tile_tensor(qg, 2 * heads * HEAD_DIM)
+        and _tile_tensor(kv, KV_ROW)
+        and _tile_tensor(cos, ROPE_DIM)
+        and _tile_tensor(sin, ROPE_DIM)
+        and all(
+            tuple(g.shape) == (1, 1, 1, HEAD_DIM) and g.dtype == BF16 and g.layout == ttnn.TILE_LAYOUT
+            for g in (q_gamma, k_gamma)
+        )
+        and all(int(t.shape[2]) >= rows for t in (qg, kv, cos, sin))
+    )
+
+
+def qk_tail_rows(
+    qg,
+    kv,
+    q_gamma,
+    k_gamma,
+    cos,
+    sin,
+    *,
+    rows: int,
+    sparse_heads: int,
+    eps: float,
+    slab=None,
+    qg_row: int = 0,
+    kv_row: int = 0,
+    rope_row: int = 0,
+    slab_row: int = 0,
+):
+    """The query / key tails of ``rows`` rows: qg rows ``qg_row ..``, [k | v] rows ``kv_row ..``, cos / sin rows
+    ``rope_row ..`` -> (the ROW_MAJOR sparse query ``[1, sparse_heads, rows, 512]``, ``slab``), the packed ``[v | k]``
+    ROW_MAJOR ``[1, 1, S, 512]`` rows ``slab_row ..`` written (allocated with ``rows`` rows when None). Row offsets are
+    whole tiles."""
+
+    if not qk_tail_admits(qg, kv, q_gamma, k_gamma, cos, sin, rows, sparse_heads):
+        raise ValueError(f"{QK_NAME}: qg {tuple(qg.shape)}, kv {tuple(kv.shape)}, rows {rows} not admitted")
+    for label, row, t in (("qg", qg_row, qg), ("kv", kv_row, kv), ("rope", rope_row, cos), ("rope", rope_row, sin)):
+        if row % fp.TILE or row + rows > int(t.shape[2]):
+            raise ValueError(f"{QK_NAME}: {label} rows {row} .. {row + rows} outside its {t.shape[2]} rows")
+    mesh = qg.device()
+    heads = _local_heads()
+    if slab is None:
+        slab = fp.allocate((1, 1, rows, KV_ROW), BF16, ttnn.ROW_MAJOR_LAYOUT, mesh)
+    s = tuple(slab.shape)
+    if (
+        len(s) != 4
+        or s[:2] != (1, 1)
+        or s[3] != KV_ROW
+        or slab_row % fp.TILE
+        or slab_row + rows > s[2]
+        or slab.dtype != BF16
+        or slab.layout != ttnn.ROW_MAJOR_LAYOUT
+    ):
+        raise ValueError(f"{QK_NAME}: slab {s} cannot take rows {slab_row} .. {slab_row + rows}")
+    query = fp.allocate((1, sparse_heads, rows, KV_ROW), BF16, ttnn.ROW_MAJOR_LAYOUT, mesh)
+    scratch = fp.allocate((1, heads + 1, rows, ROPE_DIM), BF16, ttnn.TILE_LAYOUT, mesh)
+    kinds = QK_KINDS_BASE + sparse_heads - heads
+    eps_bits = _float_bits(eps)
+
+    tensors = (qg, kv, q_gamma, k_gamma, query, slab, scratch)
+    key = ("qsa_prefill.qk_norm", rows, kinds, eps_bits, *(fp.tensor_key(t) for t in tensors))
+
+    def build_norm(qg, kv, q_gamma, k_gamma, query, slab, scratch, qg_base, kv_base, slab_base):
+        return _qk_norm_program(
+            qg, kv, q_gamma, k_gamma, query, slab, scratch, qg_base, kv_base, slab_base, rows=rows, kinds=kinds,
+            eps_bits=eps_bits,
+        )
+
+    meta = fp.program_meta(QK_NAME, "qk_norm", outputs=((query, 1), (slab, 1), (scratch, 1)))
+    fp.launch(key, build_norm, tensors, (qg_row // fp.TILE, kv_row // fp.TILE, slab_row // fp.TILE), meta=meta)
+
+    tensors = (scratch, cos, sin, query, slab)
+    key = ("qsa_prefill.qk_rope", rows, *(fp.tensor_key(t) for t in tensors))
+
+    def build_rope(scratch, cos, sin, query, slab, rope_base, slab_base):
+        return _qk_rope_program(scratch, cos, sin, query, slab, rope_base, slab_base, rows=rows)
+
+    meta = fp.program_meta(QK_NAME, "qk_rope", outputs=((query, 1), (slab, 1)))
+    fp.launch(key, build_rope, tensors, (rope_row // fp.TILE, slab_row // fp.TILE), meta=meta)
+    ttnn.deallocate(scratch)
+    return query, slab
+
+
+def _float_bits(value: float) -> int:
+    import struct
+
+    return struct.unpack("<I", struct.pack("<f", float(value)))[0]
+
+
+def _qk_norm_program(qg, kv, q_gamma, k_gamma, query, slab, scratch, qg_base, kv_base, slab_base, *, rows, kinds,
+                     eps_bits):
+    mesh = qg.device()
+    work = fp.split_work(rows // fp.TILE * kinds, mesh)
+    cores = fp.core_rectangle(work, mesh)
+    reader = fp.reader_kernel(
+        QK["norm_reader"],
+        cores,
+        [*fp.accessor_args(qg), *fp.accessor_args(kv), *fp.accessor_args(q_gamma), *fp.accessor_args(k_gamma)],
+        [
+            (
+                w.core,
+                [
+                    qg.buffer_address(),
+                    kv.buffer_address(),
+                    q_gamma.buffer_address(),
+                    k_gamma.buffer_address(),
+                    w.start,
+                    w.count,
+                    qg_base,
+                    kv_base,
+                ],
+            )
+            for w in work
+        ],
+        named={"kinds": kinds, "qg_row_tiles": int(qg.shape[3]) // fp.TILE, "eps_bits": eps_bits},
+    )
+    compute = fp.compute_kernel(
+        QK["norm_compute"], cores, [], [(w.core, [w.start, w.count]) for w in work], named={"kinds": kinds},
+        fp32_dest=True,
+    )
+    writer = fp.writer_kernel(
+        QK["norm_writer"],
+        cores,
+        [*fp.accessor_args(query), *fp.accessor_args(slab), *fp.accessor_args(scratch)],
+        [
+            (
+                w.core,
+                [
+                    query.buffer_address(),
+                    slab.buffer_address(),
+                    scratch.buffer_address(),
+                    w.start,
+                    w.count,
+                    rows,
+                    slab_base,
+                ],
+            )
+            for w in work
+        ],
+        named={"kinds": kinds},
+    )
+    pages = (
+        (0, BF16, 2 * HEAD_TILES),
+        (1, BF16, 1),
+        (2, BF16, 1),
+        (3, BF16, HEAD_TILES),
+        (4, FP32, HEAD_TILES),
+        (5, FP32, 1),
+        (6, FP32, 1),
+        (7, FP32, 8),
+        (9, BF16, HEAD_TILES),
+        (16, BF16, HEAD_TILES),
+        (17, BF16, 2 * ROPE_TILES),
+        (18, BF16, 2 * (HEAD_TILES - ROPE_TILES)),
+        (19, BF16, 2 * HEAD_TILES),
+    )
+    cbs = [fp.cb_descriptor(i, dtype, fp.TILE_BYTES[dtype], n, cores) for i, dtype, n in pages]
+    cbs.append(fp.cb_descriptor(20, BF16, 2 * KV_ROW, 1, cores))
+    return fp.program_descriptor([reader, compute, writer], cbs=cbs)
+
+
+def _qk_rope_program(scratch, cos, sin, query, slab, rope_base, slab_base, *, rows):
+    mesh = scratch.device()
+    kinds = _local_heads() + 1
+    work = fp.split_work(rows // fp.TILE * kinds, mesh)
+    cores = fp.core_rectangle(work, mesh)
+    reader = fp.reader_kernel(
+        QK["rope_reader"],
+        cores,
+        [*fp.accessor_args(scratch), *fp.accessor_args(cos), *fp.accessor_args(sin)],
+        [
+            (
+                w.core,
+                [scratch.buffer_address(), cos.buffer_address(), sin.buffer_address(), w.start, w.count, rows,
+                 rope_base],
+            )
+            for w in work
+        ],
+        named={"kinds": kinds},
+    )
+    compute = fp.compute_kernel(QK["rope_compute"], cores, [], [(w.core, [w.count]) for w in work])
+    writer = fp.writer_kernel(
+        QK["rope_writer"],
+        cores,
+        [*fp.accessor_args(query), *fp.accessor_args(slab)],
+        [(w.core, [query.buffer_address(), slab.buffer_address(), w.start, w.count, rows, slab_base]) for w in work],
+        named={"kinds": kinds},
+    )
+    pages = ((0, 2 * ROPE_TILES), (1, 2 * ROPE_TILES), (2, 2 * ROPE_TILES), (3, 2 * ROPE_TILES), (4, 1), (5, 1),
+             (6, 1), (7, 1), (16, ROPE_TILES), (18, 2 * ROPE_TILES))
+    cbs = [fp.cb_descriptor(i, BF16, TILE_BF16, n, cores) for i, n in pages]
+    return fp.program_descriptor([reader, compute, writer], cbs=cbs)
+
+
+def qk_tail_rows_composed(qg, kv, q_gamma, k_gamma, cos, sin, *, rows: int, sparse_heads: int, eps: float,
+                          compute_config):
+    """The chain ``qk_tail_rows`` stands for (ttnn/qsa.py ``_main_projection_rows``' query heads, rms_norm and RoPE,
+    ``_fused_kv_rows``' slices, ``_normed_rotated_keys``, ``_sparse_query`` with one local K/V head, and
+    ``_write_packed_kv_chunk``'s [v | k] concat and untilize) on rows 0 .. rows - 1 of each input."""
+
+    from models.demos.blackhole.qwen36.tt.attention.rope_tp import apply_partial_rope_prefill
+
+    heads = _local_heads()
+    dram = ttnn.DRAM_MEMORY_CONFIG
+    owned = []
+
+    def keep(t):
+        owned.append(t)
+        return t
+
+    q_heads = [
+        keep(ttnn.slice(qg, (0, 0, 0, h * 2 * HEAD_DIM), (1, 1, rows, h * 2 * HEAD_DIM + HEAD_DIM), memory_config=dram))
+        for h in range(heads)
+    ]
+    q = keep(ttnn.concat(q_heads, dim=1, memory_config=dram))
+    q_norm = keep(ttnn.rms_norm(q, epsilon=eps, weight=q_gamma, memory_config=dram, compute_kernel_config=compute_config))
+    q_rot = keep(apply_partial_rope_prefill(q_norm, cos, sin, heads, ROPE_DIM))
+    k = keep(ttnn.slice(kv, (0, 0, 0, 0), (1, 1, rows, HEAD_DIM), memory_config=dram))
+    v = keep(ttnn.slice(kv, (0, 0, 0, HEAD_DIM), (1, 1, rows, 2 * HEAD_DIM), memory_config=dram))
+    k_norm = keep(ttnn.rms_norm(k, epsilon=eps, weight=k_gamma, memory_config=dram, compute_kernel_config=compute_config))
+    k_rot = keep(apply_partial_rope_prefill(k_norm, cos, sin, 1, ROPE_DIM))
+    zero = keep(ttnn.zeros((1, heads, rows, HEAD_DIM), BF16, ttnn.TILE_LAYOUT, device=qg.device(), memory_config=dram))
+    sq_tiled = keep(ttnn.concat([zero, q_rot], dim=3, memory_config=dram))
+    sq_rm = keep(ttnn.to_layout(sq_tiled, ttnn.ROW_MAJOR_LAYOUT, memory_config=dram))
+    query = ttnn.pad(sq_rm, [(0, 0), (0, sparse_heads - heads), (0, 0), (0, 0)], 0.0, memory_config=dram)
+    packed = keep(ttnn.concat([v, k_rot], dim=3, memory_config=dram))
+    slab = ttnn.to_layout(packed, ttnn.ROW_MAJOR_LAYOUT, memory_config=dram)
+    for t in owned:
+        if t.is_allocated():
+            ttnn.deallocate(t)
+    return query, slab
+
+
 register(
     FusedKernel(
         name=GATE_NAME,
@@ -185,4 +459,27 @@ register(
 )
 
 
-__all__ = ["GATE_NAME", "gate_admits", "gate_rows", "gate_rows_composed"]
+register(
+    FusedKernel(
+        name=QK_NAME,
+        replaces="the TP2 prefill slab's query and key tails (the query head slices and concat, the q / k rms_norm and "
+        "partial RoPE, the sparse query's concat, untilize and head pad, the [v | k] concat and untilize: ~30 programs "
+        "per slab and layer) as two programs",
+        tolerance=BITWISE,
+        fused=qk_tail_rows,
+        composed=qk_tail_rows_composed,
+        gate=None,
+    )
+)
+
+
+__all__ = [
+    "GATE_NAME",
+    "QK_NAME",
+    "gate_admits",
+    "gate_rows",
+    "gate_rows_composed",
+    "qk_tail_admits",
+    "qk_tail_rows",
+    "qk_tail_rows_composed",
+]

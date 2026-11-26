@@ -49,6 +49,7 @@ DEFAULT_ON: frozenset[str] = frozenset(
         "qsa_slab_score",
         "qsa_score_block",
         "qsa_prefill_gate",
+        "qsa_prefill_qk_tail",
         "position_derive",
         "qsa_index_tail",
         "qsa_main_tail",
@@ -160,6 +161,9 @@ TP_ADMITTED["qsa_score_block"] = frozenset({2})
 # bitwise vs the chain (tests/test_qsa_prefill_device.py; notes: 2026-11-26 - q38fn t9 qsa glue). TP2 only (one local
 # K/V head; TP1 / TP4 keep their chains).
 TP_ADMITTED["qsa_prefill_gate"] = frozenset({2})
+# qsa_prefill_qk_tail: the TP2 prefill slab's query / key tails to the sparse query and the packed [v | k] slab (T9);
+# its kernels take the TP2 geometry (12 local query heads, one K/V head).
+TP_ADMITTED["qsa_prefill_qk_tail"] = frozenset({2})
 # shared_expert / moe_post / moe_dense: the MoE layer (moe.py's call shapes, also gated by FUSED_MOE_TP_SIZES), resident
 # and host-routed, rows 1 / 32: 2 / 4 shared-expert tiles per storage core; moe_post's owner rows are the group-call
 # union; moe_dense's down linear over K = the local intermediate.

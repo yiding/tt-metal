@@ -53,13 +53,14 @@ def _assert_bits_equal(fused, composed, label, fused_rows=None):
         assert_tensors_equal(a, b, f"{label} device {device}")
 
 
-def _timed(mesh, run, reps=5):
+def _timed(mesh, run, reps=5, pair=False):
     out = run()
-    _free([out])
+    _free(list(out) if pair else [out])
     ttnn.synchronize_device(mesh)
     started = time.perf_counter()
     for _ in range(reps):
-        _free([run()])
+        out = run()
+        _free(list(out) if pair else [out])
     ttnn.synchronize_device(mesh)
     return (time.perf_counter() - started) / reps * 1e3
 
@@ -130,5 +131,92 @@ def test_gate_rows_row_group(mesh_device):
             composed = qsa_prefill.gate_rows_composed(attention, qg_pass)
             owned += [qg_pass, composed]
             _assert_bits_equal(out, composed, f"row group pass {p}", fused_rows=(p * rows, (p + 1) * rows))
+    finally:
+        _free(owned)
+
+
+def _qk_inputs(mesh, generator, rows):
+    heads = qsa.QUERY_HEADS_PER_DEVICE
+    qg = torch.randn(1, 1, rows, 2 * heads * qsa.HEAD_DIM, generator=generator) * 3.0
+    qg[..., 5, :256] = 0.0  # an all-zero query row: rsqrt(eps)
+    kv = torch.randn(1, 1, rows, 2 * qsa.HEAD_DIM, generator=generator) * 2.0
+    kv[..., 9, 256:300] = -0.0
+    gammas = [1.0 + 0.1 * torch.randn(1, 1, 1, qsa.HEAD_DIM, generator=generator) for _ in range(2)]
+    angles = torch.rand(1, 1, rows, 32, generator=generator) * 100.0
+    cos = torch.cat([angles.cos(), angles.cos()], dim=-1)
+    sin = torch.cat([angles.sin(), angles.sin()], dim=-1)
+    return [upload(mesh, t, BF16) for t in (qg, kv, *gammas, cos, sin)]
+
+
+def _compute_config(mesh):
+    return ttnn.init_device_compute_kernel_config(
+        mesh.arch(),
+        math_fidelity=ttnn.MathFidelity.HiFi4,
+        math_approx_mode=False,
+        fp32_dest_acc_en=True,
+        packer_l1_acc=False,
+    )
+
+
+@pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
+@pytest.mark.parametrize("device_params", [DEVICE_PARAMS], indirect=True)
+@pytest.mark.parametrize("sparse_heads, rows", [(16, 2048), (32, 2048), (16, 512)])
+def test_qk_tail_bitwise(mesh_device, sparse_heads, rows):
+    if TP_SIZE not in tp_admitted(qsa_prefill.QK_NAME):
+        pytest.skip(f"{qsa_prefill.QK_NAME} is not admitted at TP{TP_SIZE}")
+    mesh = mesh_device
+    generator = torch.Generator().manual_seed(9800 + sparse_heads + rows)
+    eps = 1e-6
+    owned = []
+    try:
+        inputs = _qk_inputs(mesh, generator, rows)
+        owned += inputs
+        config = _compute_config(mesh)
+        kw = dict(rows=rows, sparse_heads=sparse_heads, eps=eps)
+        c_query, c_slab = qsa_prefill.qk_tail_rows_composed(*inputs, compute_config=config, **kw)
+        f_query, f_slab = qsa_prefill.qk_tail_rows(*inputs, **kw)
+        owned += [c_query, c_slab, f_query, f_slab]
+        _assert_bits_equal(f_query, c_query, f"qk_tail query H {sparse_heads} rows {rows}")
+        _assert_bits_equal(f_slab, c_slab, f"qk_tail slab rows {rows}")
+        if TIMING:
+            t_c = _timed(mesh, lambda: qsa_prefill.qk_tail_rows_composed(*inputs, compute_config=config, **kw), pair=True)
+            t_f = _timed(mesh, lambda: qsa_prefill.qk_tail_rows(*inputs, **kw), pair=True)
+            logger.info(f"qk_tail H {sparse_heads} rows {rows}: chain {t_c:.3f} ms, fused {t_f:.3f} ms")
+    finally:
+        _free(owned)
+
+
+@pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
+@pytest.mark.parametrize("device_params", [DEVICE_PARAMS], indirect=True)
+def test_qk_tail_row_group(mesh_device):
+    """The second 2048-row pass of a 4096-row group: qg / kv / RoPE rows at 2048 and the slab rows at 2048 of a
+    4096-row slab, equal to the chain on that pass's rows."""
+
+    if TP_SIZE not in tp_admitted(qsa_prefill.QK_NAME):
+        pytest.skip(f"{qsa_prefill.QK_NAME} is not admitted at TP{TP_SIZE}")
+    mesh = mesh_device
+    generator = torch.Generator().manual_seed(9850)
+    rows, group = 2048, 4096
+    owned = []
+    try:
+        inputs = _qk_inputs(mesh, generator, group)
+        owned += inputs
+        qg, kv, q_gamma, k_gamma, cos, sin = inputs
+        slab = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, group, 512]), BF16, RM, mesh, ttnn.DRAM_MEMORY_CONFIG)
+        owned.append(slab)
+        f_query, _ = qsa_prefill.qk_tail_rows(
+            *inputs, rows=rows, sparse_heads=16, eps=1e-6, slab=slab, qg_row=rows, kv_row=rows, rope_row=rows,
+            slab_row=rows,
+        )
+        owned.append(f_query)
+        passes = [ttnn.slice(t, (0, 0, rows, 0), (1, 1, group, int(t.shape[3]))) for t in (qg, kv, cos, sin)]
+        owned += passes
+        c_query, c_slab = qsa_prefill.qk_tail_rows_composed(
+            passes[0], passes[1], q_gamma, k_gamma, passes[2], passes[3], rows=rows, sparse_heads=16, eps=1e-6,
+            compute_config=_compute_config(mesh),
+        )
+        owned += [c_query, c_slab]
+        _assert_bits_equal(f_query, c_query, "row group query")
+        _assert_bits_equal(slab, c_slab, "row group slab", fused_rows=(rows, group))
     finally:
         _free(owned)

@@ -38,6 +38,7 @@ DEFAULT_ON: frozenset[str] = frozenset(
         "gr_recip_last",
         "gr_rows",
         "gr_slab",
+        "line_gather",
         "gr_write",
         "greedy_tail",
         "moe_post",
@@ -93,6 +94,11 @@ TP_ADMITTED["gdn_slab_rows"] = frozenset({1, 2})
 # chunk prims / gdn_post_rows per pass at row offsets), bitwise against the per-pass schedule at TP2
 # (tests/test_gdn_body_device.py; notes: 2026-11-25 - q38fn gdn fused). Row groups run at TP2 only.
 TP_ADMITTED["gdn_body"] = frozenset({2})
+# T7 (CCL overlap): the row-group GR read's block-rows all-gather inside lowrank_gate (fused/line_gather: two transport
+# cores send over the fabric while the program computes), bitwise the consumer's ttnn.all_gather (tiles copied
+# unchanged) at TP2 (tests/test_gr_rows_device.py; notes: 2026-11-26 - q38fn t7 ccl overlap). TP2 only: the transport
+# is a two-device line.
+TP_ADMITTED["line_gather"] = frozenset({2})
 
 # ---- U3 (QSA): the qsa_block / qsa_rows programs at the TP2 / TP1 geometry (fused/qsa_block: 12 / 24 local heads,
 # 1 / 2 local K/V heads, 2 / 4 index heads). Proof: tests/test_qsa_block_device.py (each program bitwise against its

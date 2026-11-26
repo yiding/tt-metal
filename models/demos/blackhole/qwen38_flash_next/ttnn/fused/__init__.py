@@ -61,6 +61,7 @@ from . import gdn_body  # after gdn_slab_rows: the row-group body runs its pass 
 from . import ple_slab
 from . import qsa_slab
 from . import qsa_score_topk  # after qsa_slab: its composed form runs score_merge_slab
+from . import line_gather  # after gr_fold: its transports use gr_fold's line geometry
 from . import gr_rows  # after gr_slab: its composed references run gr_slab's programs
 
 __all__ = [
@@ -92,6 +93,7 @@ __all__ = [
     "greedy_tail",
     "kernel",
     "kernels",
+    "line_gather",
     "moe_dense",
     "moe_post",
     "ple",

@@ -143,6 +143,7 @@ def test_fused_kernels_serve_only_where_admitted() -> None:
             "gdn_slab_rows",
             "gr_rows",
             "gr_slab",
+            "line_gather",
             "moe_slab_reduce",
             "ple_slab",
             "qsa_slab",

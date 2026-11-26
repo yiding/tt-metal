@@ -83,6 +83,11 @@ void bind_topk_large_indices(nb::module_& mod) {
                 every length. Off (None, 0, 1, or fewer than two cores per row) runs the existing program.
                 The returned values are the same multiset; tied values may come back in a different order and,
                 at the k-th place, as a different subset of the tied indices than the one-core-per-row bodies.
+            fused_long_rows: optional, opt-in (default False). For k <= 512 (internal window 512), rows of more than
+                32 chunks are reduced in fused 32-chunk segments whose survivors merge by value (the k >= 528 body)
+                instead of sorting and merging every chunk by value. Faster; the returned values are the same
+                multiset, but tied values may be kept and ordered differently. Rows of at most 32 chunks and
+                larger k are unaffected.
         )doc",
         &ttnn::experimental::topk_large_indices,
         nb::arg("input_tensor"),
@@ -95,7 +100,8 @@ void bind_topk_large_indices(nb::module_& mod) {
         nb::arg("sub_core_grids") = nb::none(),
         nb::arg("valid_end_tensor") = nb::none(),
         nb::arg("dram_read_noc") = nb::none(),
-        nb::arg("num_row_splits") = nb::none());
+        nb::arg("num_row_splits") = nb::none(),
+        nb::arg("fused_long_rows") = false);
 }
 
 }  // namespace ttnn::operations::experimental::topk_large_indices::detail

@@ -206,11 +206,11 @@ ttsl::hash::hash_t TopkLargeIndicesDeviceOperation::compute_program_hash(
         input.layout(),
         input.memory_config().memory_layout(),
         input.memory_config().buffer_type(),
-        static_cast<uint32_t>(program::compute_body_mode(attrs.k, input_last_dim)),
+        static_cast<uint32_t>(program::compute_body_mode(attrs.k, input_last_dim, attrs.fused_long_rows)),
         // The row count and width enter the key only through these classes of program.
         program::multi_chunk_rows(attrs.k, input_last_dim),
-        program::split_whole_rows(attrs.k, num_rows, input_last_dim, num_cores),
-        program::row_split_enabled(attrs.k, num_rows, input_last_dim, num_cores),
+        program::split_whole_rows(attrs.k, num_rows, input_last_dim, num_cores, attrs.fused_long_rows),
+        program::row_split_enabled(attrs.k, num_rows, input_last_dim, num_cores, attrs.fused_long_rows),
         program::long_rows(attrs.k, input_last_dim));
 }
 
@@ -246,7 +246,8 @@ TopkLargeIndicesDeviceOperation::invoke(
     const std::optional<CoreRangeSet>& sub_core_grid,
     const std::optional<Tensor>& valid_end_tensor,
     std::optional<tt::tt_metal::NOC> dram_read_noc,
-    std::optional<uint32_t> num_row_splits) {
+    std::optional<uint32_t> num_row_splits,
+    bool fused_long_rows) {
     TT_FATAL(input_tensor.storage_type() == StorageType::DEVICE, "topk_large_indices input must be on device");
     auto* device = input_tensor.device();
     TT_FATAL(device != nullptr, "topk_large_indices input must have a device");
@@ -285,7 +286,8 @@ TopkLargeIndicesDeviceOperation::invoke(
             .valid_length = valid_length,
             .valid_length_offset = valid_length_offset,
             .dram_read_noc = resolved_dram_read_noc,
-            .num_row_splits = num_row_splits.value_or(0)},
+            .num_row_splits = num_row_splits.value_or(0),
+            .fused_long_rows = fused_long_rows},
         tensor_args_t{
             .input_tensor = input_tensor,
             .valid_length_tensor = valid_length_tensor,
@@ -306,7 +308,8 @@ Tensor topk_large_indices(
     const std::optional<CoreRangeSet>& sub_core_grid,
     const std::optional<Tensor>& valid_end_tensor,
     std::optional<tt::tt_metal::NOC> dram_read_noc,
-    std::optional<uint32_t> num_row_splits) {
+    std::optional<uint32_t> num_row_splits,
+    bool fused_long_rows) {
     auto [operation_attributes, tensor_args] =
         operations::experimental::topk_large_indices::TopkLargeIndicesDeviceOperation::invoke(
             input_tensor,
@@ -318,7 +321,8 @@ Tensor topk_large_indices(
             sub_core_grid,
             valid_end_tensor,
             dram_read_noc,
-            num_row_splits);
+            num_row_splits,
+            fused_long_rows);
     return ttnn::device_operation::launch<
         operations::experimental::topk_large_indices::TopkLargeIndicesDeviceOperation>(
         operation_attributes, tensor_args);

@@ -1876,3 +1876,122 @@ def test_topk_large_indices_row_splits_restricted_grid(device):
         _to_device(torch_input, device), k=512, num_row_splits=8, sub_core_grids=grid
     )
     _assert_topk_matches_torch(torch_input, out, 512)
+
+
+# ------------------------------------------------------------------------------------------------ fused long rows
+# fused_long_rows=True runs K' 512 rows past 32 chunks on the segmented body (fused 32-chunk segments, merged
+# value-only) instead of Classic. The kept values are torch's top-k either way (so the tests compare gathered values);
+# which of several exactly tied k-th values are kept, and the order of ties, follow the segment merge.
+
+FUSED_LONG_ROWS_CASES = [
+    # (k, rows, n): rows < cores / 2 take the leftover-row pair split, 160 rows the whole-row path
+    (512, 1, 33 * 512),  # one chunk past a fused segment
+    (512, 2, 65536),
+    (512, 3, 100 * 512 + 17),  # partial last chunk and a partial last segment
+    (512, 160, 40 * 512),
+    (16, 2, 65536),  # small k snaps to the 512 window
+    (256, 1, 131072),
+]
+
+
+@pytest.mark.parametrize("case", FUSED_LONG_ROWS_CASES, ids=lambda c: f"k{c[0]}_r{c[1]}_n{c[2]}")
+@pytest.mark.parametrize("data", ["random", "ties"])
+def test_topk_large_indices_fused_long_rows_match_torch(device, case, data):
+    k, rows, n = case
+    if data == "random":
+        torch_input = _make_random_winner_rows(rows, n, k, seed=13)
+        torch_input += torch.randn(rows, n).to(torch.bfloat16) * 0.01
+    else:
+        torch_input = _make_tie_saturated_rows(num_rows=rows, n=n, distinct=8, seed=14)
+    out = ttnn.experimental.topk_large_indices(_to_device(torch_input, device), k=k, fused_long_rows=True)
+    _assert_topk_values_match_torch(torch_input, out, k)
+
+
+def test_topk_large_indices_fused_long_rows_unique_winners_are_exact(device):
+    """With every top-k value distinct the answer is unique: indices and order equal torch's."""
+    for rows, n in ((2, 65536), (1, 100 * 512 + 17), (140, 40 * 512)):
+        torch_input = _make_random_winner_rows(rows, n, 512, seed=15)
+        out = ttnn.experimental.topk_large_indices(_to_device(torch_input, device), k=512, fused_long_rows=True)
+        _assert_topk_matches_torch(torch_input, out, 512)
+
+
+@pytest.mark.parametrize(
+    "k,n",
+    [(512, 32 * 512), (512, 4096), (1024, 65536), (2048, 131072)],
+    ids=["k512_32chunks", "k512_8chunks", "k1024", "k2048"],
+)
+def test_topk_large_indices_fused_long_rows_is_a_no_op_where_classic_is_not_used(device, k, n):
+    """Rows of at most 32 chunks, and K' >= 1024 at any width, already run a fused body: the flag changes nothing."""
+    torch_input = _make_tie_saturated_rows(num_rows=3, n=n, distinct=8, seed=16)
+    tt_input = _to_device(torch_input, device)
+    base = ttnn.to_torch(ttnn.experimental.topk_large_indices(tt_input, k=k), dtype=torch.uint32)
+    flr = ttnn.to_torch(ttnn.experimental.topk_large_indices(tt_input, k=k, fused_long_rows=True), dtype=torch.uint32)
+    assert torch.equal(base, flr)
+
+
+def test_topk_large_indices_fused_long_rows_off_is_the_existing_program(device):
+    torch_input = _make_tie_saturated_rows(num_rows=2, n=65536, distinct=8, seed=17)
+    tt_input = _to_device(torch_input, device)
+    base = ttnn.to_torch(ttnn.experimental.topk_large_indices(tt_input, k=512), dtype=torch.uint32)
+    off = ttnn.to_torch(ttnn.experimental.topk_large_indices(tt_input, k=512, fused_long_rows=False), dtype=torch.uint32)
+    assert torch.equal(base, off)
+
+
+@pytest.mark.parametrize("rows", [2, 160])
+def test_topk_large_indices_fused_long_rows_tie_saturated_is_deterministic(device, rows):
+    torch_input = _make_tie_saturated_rows(num_rows=rows, n=65536, distinct=2, seed=18)
+    tt_input = _to_device(torch_input, device)
+    first = ttnn.experimental.topk_large_indices(tt_input, k=512, fused_long_rows=True)
+    second = ttnn.experimental.topk_large_indices(tt_input, k=512, fused_long_rows=True)
+    first_ids = ttnn.to_torch(first, dtype=torch.uint32)
+    assert torch.equal(first_ids, ttnn.to_torch(second, dtype=torch.uint32)), "tie-break order differed between runs"
+    _assert_topk_values_match_torch(torch_input, first, 512)
+
+
+@pytest.mark.parametrize("valid_length", [512, 600, 16384, 16896, 30000, 65536])
+def test_topk_large_indices_fused_long_rows_valid_length_forms_agree(device, valid_length):
+    """The flag picks the body from the physical width; a scalar and a metadata length give bitwise equal results,
+    and the values are torch's over the prefix."""
+    n, k = 65536, 512
+    torch_input = _make_tie_saturated_rows(num_rows=2, n=n, distinct=8, seed=19)
+    tt_input = _to_device(torch_input, device)
+    scalar = ttnn.experimental.topk_large_indices(tt_input, k=k, valid_length=valid_length, fused_long_rows=True)
+    meta = ttnn.experimental.topk_large_indices(
+        tt_input, k=k, valid_length_tensor=_make_valid_length_metadata(device, valid_length), fused_long_rows=True
+    )
+    assert torch.equal(ttnn.to_torch(scalar, dtype=torch.uint32), ttnn.to_torch(meta, dtype=torch.uint32))
+    _assert_topk_values_match_torch(torch_input[:, :valid_length].contiguous(), scalar, k)
+
+
+def test_topk_large_indices_fused_long_rows_negative_infinity_indices_are_sentinel(device):
+    n, k = 65536, 512
+    torch_input = torch.full((2, n), float("-inf"), dtype=torch.bfloat16)
+    finite = torch.tensor([7, 513, 20000, 40000, 65535])
+    torch_input[:, finite] = torch.arange(1, 6, dtype=torch.bfloat16)
+    out = ttnn.to_torch(
+        ttnn.experimental.topk_large_indices(_to_device(torch_input, device), k=k, fused_long_rows=True),
+        dtype=torch.uint32,
+    ).to(torch.int64)
+    expected_head = finite.flip(0)
+    for row in out:
+        assert torch.equal(row[:5], expected_head)
+        assert bool((row[5:] == 0xFFFFFFFF).all())
+
+
+def test_topk_large_indices_fused_long_rows_program_cache_separates_bodies(device):
+    k = 512
+    torch_input = _make_random_winner_rows(1, 33 * k, k, seed=20)
+    tt_input = _to_device(torch_input, device)
+    device.enable_program_cache()
+    device.clear_program_cache()
+    try:
+        classic = ttnn.experimental.topk_large_indices(tt_input, k=k)
+        entries_after_classic = device.num_program_cache_entries()
+        fused = ttnn.experimental.topk_large_indices(tt_input, k=k, fused_long_rows=True)
+        assert device.num_program_cache_entries() == entries_after_classic + 1
+        ttnn.experimental.topk_large_indices(tt_input, k=k, fused_long_rows=True)
+        assert device.num_program_cache_entries() == entries_after_classic + 1
+        _assert_topk_matches_torch(torch_input, classic, k)
+        _assert_topk_matches_torch(torch_input, fused, k)
+    finally:
+        device.clear_program_cache()

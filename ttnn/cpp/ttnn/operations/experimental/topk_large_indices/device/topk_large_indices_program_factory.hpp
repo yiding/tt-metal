@@ -89,7 +89,9 @@ struct TopkLargeIndicesProgramFactory {
         tensor_return_value_t& tensor_return_value);
 };
 
-ComputeBodyMode compute_body_mode(uint32_t k, uint32_t input_last_dim);
+// fused_long_rows (opt-in): a K' 512 row past 32 chunks takes the segmented fused body (K' >= 1024's) instead of the
+// Classic one. Same top-k values; the order of tied values differs (see operation_attributes_t::fused_long_rows).
+ComputeBodyMode compute_body_mode(uint32_t k, uint32_t input_last_dim, bool fused_long_rows = false);
 
 // Rows split across cores only when two cores per split row are free (all rows, or the rows left after whole
 // rounds), so other programs carry no transfer code.
@@ -104,7 +106,8 @@ bool multi_chunk_rows(uint32_t k, uint32_t input_last_dim);
 // Whether the leftover rows are actually halved across core pairs: the geometry must allow it and the body must be
 // able to reduce a chunk range that does not start at zero. The Classic body carries its own per-chunk index
 // epilogue and has no such form.
-bool row_split_enabled(uint32_t k, uint32_t num_rows, uint32_t input_last_dim, uint32_t num_cores);
+bool row_split_enabled(
+    uint32_t k, uint32_t num_rows, uint32_t input_last_dim, uint32_t num_cores, bool fused_long_rows = false);
 
 // Whether a row spans more than one fused segment, so the K' 2048 split body has to round-trip its accumulator
 // through L1.
@@ -112,6 +115,7 @@ bool long_rows(uint32_t k, uint32_t input_last_dim);
 
 // Whether a core can hold a whole row of several chunks, which the compute kernel splits across MATH and PACK.
 // A program whose rows all go to core pairs has no whole rows, so it builds no split code.
-bool split_whole_rows(uint32_t k, uint32_t num_rows, uint32_t input_last_dim, uint32_t num_cores);
+bool split_whole_rows(
+    uint32_t k, uint32_t num_rows, uint32_t input_last_dim, uint32_t num_cores, bool fused_long_rows = false);
 
 }  // namespace ttnn::operations::experimental::topk_large_indices::program

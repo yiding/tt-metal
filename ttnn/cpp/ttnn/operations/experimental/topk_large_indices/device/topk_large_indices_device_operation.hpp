@@ -47,7 +47,9 @@ struct TopkLargeIndicesDeviceOperation {
         // preferred DRAM-read NoC.
         std::optional<tt::tt_metal::NOC> dram_read_noc = std::nullopt,
         // Opt-in: split each row over up to this many cores (see operation_attributes_t::num_row_splits).
-        std::optional<uint32_t> num_row_splits = std::nullopt);
+        std::optional<uint32_t> num_row_splits = std::nullopt,
+        // Opt-in: K' 512 rows past 32 chunks in fused segments (see operation_attributes_t::fused_long_rows).
+        bool fused_long_rows = false);
 };
 
 }  // namespace ttnn::operations::experimental::topk_large_indices
@@ -73,6 +75,10 @@ Tensor topk_large_indices(
     // Opt-in multi-core rows: each row's chunks are dealt over up to this many cores and the survivors merged
     // in a binomial tree. nullopt / 0 / 1 = off. Ties may be ordered differently from the one-core-per-row
     // bodies (the kept values are the same multiset).
-    std::optional<uint32_t> num_row_splits = std::nullopt);
+    std::optional<uint32_t> num_row_splits = std::nullopt,
+    // Opt-in: k <= 512 rows of more than 32 chunks of 512 are reduced in fused 32-chunk segments instead of the
+    // Classic body (~1.7x less compute per chunk). The kept values are the same multiset; tied values may be kept
+    // and ordered differently. No effect on shorter rows or larger k.
+    bool fused_long_rows = false);
 
 }  // namespace ttnn::experimental

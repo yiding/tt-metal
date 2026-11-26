@@ -198,7 +198,7 @@ void set_runtime_args(
 
 }  // namespace
 
-ComputeBodyMode compute_body_mode(uint32_t k, uint32_t input_last_dim) {
+ComputeBodyMode compute_body_mode(uint32_t k, uint32_t input_last_dim, bool fused_long_rows) {
     const uint32_t llk_k = to_uint32(snap_to_llk_target_k(k));
 
     // For an internal K >= 1024, segmented fusion handles every width with
@@ -210,7 +210,13 @@ ComputeBodyMode compute_body_mode(uint32_t k, uint32_t input_last_dim) {
     }
 
     const uint32_t physical_chunks = tt::div_up(input_last_dim, llk_k);
-    return physical_chunks <= max_fused_chunks ? ComputeBodyMode::FusedEndToEnd : ComputeBodyMode::Classic;
+    if (physical_chunks <= max_fused_chunks) {
+        return ComputeBodyMode::FusedEndToEnd;
+    }
+    // Past 32 chunks the five-bit stamp no longer names a chunk. Classic sorts each chunk fused and merges every
+    // chunk value-only; the segmented body (opt-in here) keeps 32-chunk segments fused and merges only the
+    // segments value-only.
+    return fused_long_rows ? ComputeBodyMode::FusedSegmented : ComputeBodyMode::Classic;
 }
 
 bool multi_chunk_rows(uint32_t k, uint32_t input_last_dim) {
@@ -221,14 +227,16 @@ bool long_rows(uint32_t k, uint32_t input_last_dim) {
     return tt::div_up(input_last_dim, to_uint32(snap_to_llk_target_k(k))) > max_fused_chunks;
 }
 
-bool row_split_enabled(uint32_t k, uint32_t num_rows, uint32_t input_last_dim, uint32_t num_cores) {
-    return compute_body_mode(k, input_last_dim) != ComputeBodyMode::Classic && multi_chunk_rows(k, input_last_dim) &&
-           row_split_possible(num_rows, num_cores);
+bool row_split_enabled(
+    uint32_t k, uint32_t num_rows, uint32_t input_last_dim, uint32_t num_cores, bool fused_long_rows) {
+    return compute_body_mode(k, input_last_dim, fused_long_rows) != ComputeBodyMode::Classic &&
+           multi_chunk_rows(k, input_last_dim) && row_split_possible(num_rows, num_cores);
 }
 
-bool split_whole_rows(uint32_t k, uint32_t num_rows, uint32_t input_last_dim, uint32_t num_cores) {
+bool split_whole_rows(
+    uint32_t k, uint32_t num_rows, uint32_t input_last_dim, uint32_t num_cores, bool fused_long_rows) {
     // The Classic body has no split form either (see row_split_enabled).
-    if (compute_body_mode(k, input_last_dim) == ComputeBodyMode::Classic) {
+    if (compute_body_mode(k, input_last_dim, fused_long_rows) == ComputeBodyMode::Classic) {
         return false;
     }
     // Only K' 2048 has a split body for a row past one fused segment. Below that the split needs the whole row
@@ -445,7 +453,8 @@ TopkLargeIndicesProgramFactory::cached_program_t TopkLargeIndicesProgramFactory:
                                    k,
                                    flattened_rows_excluding_last_dim(input.logical_shape()),
                                    input.logical_shape()[-1],
-                                   static_cast<uint32_t>(cores.size()))
+                                   static_cast<uint32_t>(cores.size()),
+                                   operation_attributes.fused_long_rows)
                                    ? 1u
                                    : 0u;
     uint32_t credit_semaphore_id = 0;
@@ -497,13 +506,14 @@ TopkLargeIndicesProgramFactory::cached_program_t TopkLargeIndicesProgramFactory:
             .compile_args = reader_compile_args,
             .named_compile_args = {{"row_split", row_split}, {"tree_splits", tree_n}, {"tree_meta_cb", cb_tree_meta}}});
 
-    const auto body_mode = compute_body_mode(k, input.logical_shape()[-1]);
+    const auto body_mode = compute_body_mode(k, input.logical_shape()[-1], operation_attributes.fused_long_rows);
     const bool rows_are_multi_chunk = multi_chunk_rows(k, input.logical_shape()[-1]);
     const bool whole_rows_split = !tree && split_whole_rows(
         k,
         flattened_rows_excluding_last_dim(input.logical_shape()),
         input.logical_shape()[-1],
-        static_cast<uint32_t>(cores.size()));
+        static_cast<uint32_t>(cores.size()),
+        operation_attributes.fused_long_rows);
     // The K' 2048 segmented body holds its unfused accumulator in L1 while a later segment is split across the
     // threads: two sequences of raw 32-bit words, packed out of Dst and unpacked back. Whole rows and
     // block-aligned halves both take it, but only past one segment -- a shorter row never touches the CB.

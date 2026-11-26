@@ -49,6 +49,10 @@ struct operation_attributes_t {
     // shape by program::tree_splits (0 when fewer than two cores per row are available) and enters the program
     // hash; the chunk deal follows the run-time search length on device.
     uint32_t num_row_splits{0};
+    // Opt-in: a K' 512 row of more than 32 chunks is reduced in 32-chunk fused segments (the K' >= 1024 segmented
+    // body) instead of the Classic body (every chunk merged value-only). Faster; the same multiset of values, but
+    // tied values are kept and ordered by a different rule. No effect on rows of at most 32 chunks or on K' >= 1024.
+    bool fused_long_rows{false};
 };
 
 struct tensor_args_t {

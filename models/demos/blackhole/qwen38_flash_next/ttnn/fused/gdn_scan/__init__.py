@@ -21,8 +21,17 @@ SFPU typecast on it before a bf16 pack gives the same bits (kernels/compute/chun
 writer writes whatever tile size its CB has (unchanged). Nothing else in the recurrence changes: the state never
 passes through the cast.
 
-Bitwise against ``chunk_gdn_fused`` + ``post_cast`` (tests/test_gdn_scan_device.py). TP2 / TP1 shapes; the caller
-(``gdn_body.span_body``) runs it once per span of passes.
+W48, the second change (``QWEN38_GDN_SCAN_DECAY=split``, the default): the per-chunk state decay. The op decays the
+fp32 state as the matmul ``(dl*I) @ S``; the FPU reads fp32 matmul operands with a 10-bit mantissa truncated toward
+zero, so dl and S both lose up to 2^-10 every 32 rows, a systematic extra decay that compounds with depth (at 32k the
+recurrent output was ~0.09 relative off an fp64 reference, the state of long-memory heads down to ~0.76x). The split
+decay builds ``dl*I`` exactly on the producers (``dl_tile_exact``) and applies it on the receivers as bf16-exact hi
+parts plus remainders of dl and S (``GDN_SPLIT_DECAY``): error ~0.002, flat over the depth. ``QWEN38_GDN_SCAN_DECAY=
+matmul`` keeps the op's arithmetic.
+
+With ``split=False``: bitwise against ``chunk_gdn_fused`` + ``post_cast`` (tests/test_gdn_scan_device.py; the default
+split is held to an fp64 serial recurrence there). TP2 / TP1 shapes; the caller (``gdn_body.span_body``) runs it once
+per span of passes.
 """
 
 from __future__ import annotations

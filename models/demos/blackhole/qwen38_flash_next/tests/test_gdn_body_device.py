@@ -70,6 +70,9 @@ def _bits_equal(a: torch.Tensor, b: torch.Tensor) -> bool:
     ],
 )
 def test_gdn_body_bitwise(gdn_harness, rows, real, span, scan, record_property, monkeypatch):
+    # the per-pass reference runs the core op's chunk prims: the span scan must use the same (dl*I) @ S decay for the
+    # schedules to be bitwise (the default split decay, W48, is held to an fp64 reference in test_gdn_scan_device.py)
+    monkeypatch.setenv(fused.gdn_scan.DECAY_ENV, "matmul")
     if span is not None:
         monkeypatch.setenv(fused.gdn_body.SPAN_ROWS_ENV, span)
     if scan is not None:

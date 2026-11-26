@@ -727,3 +727,151 @@ def test_state_decay_vs_fp64_reference(device):
     assert ok_o, f"o vs fp64 recurrence: {pcc_o}"
     assert ok_s, f"final_state vs fp64 recurrence: {pcc_s}"
     assert rms <= 5.0e-4, f"final-state rms error {rms:.3e} > 5.0e-4 (shipped kernel: 4.5e-4)"
+
+
+# --------------------------------------------------------------------------------------------
+# State-decay accuracy over depth. The scan decays its fp32 state by dl = exp(sum of the chunk's g) every chunk. Done as
+# a matmul (dl*I) @ S, or through any FPU operand, the decay reads dl and S at the FPU's 10-bit mantissa, truncated
+# toward zero: up to 2^-10 of extra decay per chunk, which compounds over the chunks. On long-memory heads (per-token
+# decay close to 1) the error then grows with depth (measured with that form: o relative error vs fp64 0.011 at 2k
+# rows and 0.09 at 32k on a real model's inputs). The op decays the state exactly in DEST (scan_step / decay_update),
+# leaving a flat floor from the other, non-compounding operand roundings. This test chains calls (the state carried
+# between them, as a long prefill does) and holds the error after each call to a bound and to the first call's.
+# --------------------------------------------------------------------------------------------
+
+_DEPTH_CALLS, _DEPTH_ROWS = 4, 4096
+# Calibrated on p150 hardware: the exact decay measures o 0.0034-0.0038 / state 0.0020-0.0029 at every depth (last /
+# first 0.9-1.0); the former matmul decay measured o 0.011-0.019 at 4096 rows growing to 0.037-0.060 at 16384 (3.2x).
+_DEPTH_BOUND = 0.006
+_DEPTH_GROWTH = 1.5
+
+
+@pytest.mark.skipif(not is_blackhole(), reason="chunk_gated_delta_rule is Blackhole-only")
+@_hw_only
+@pytest.mark.parametrize(
+    "make_program_config",
+    [ttnn.ChunkGdnMonoProgramConfig, ttnn.ChunkGdnPhasedProgramConfig, ttnn.ChunkGdnFusedProgramConfig],
+    ids=["mono", "phased", "fused"],
+)
+def test_state_decay_flat_with_depth(device, make_program_config):
+    torch.manual_seed(20261126)
+    B, Hk, Hv, Dk, Dv = 1, 4, 12, 128, 128
+    T = _DEPTH_CALLS * _DEPTH_ROWS
+    G = Hv // Hk
+    # Long memory, as in trained models' slow heads: per-token log decay ~1e-5 .. 1e-2 by head, small write
+    # strengths (beta ~0.02) and keys concentrated around a per-head direction (|mean key| ~0.9), so the delta
+    # rule's erase step rarely touches most of the state and a per-chunk decay error compounds instead of being
+    # overwritten. (With isotropic keys and beta ~0.3 the state forgets within a few hundred tokens and a
+    # truncating decay shows no growth.)
+    mu = l2_norm(torch.randn(Hk, Dk), dim=-1)
+    q = l2_norm(2.0 * mu + torch.randn(B, T, Hk, Dk) / Dk**0.5, dim=-1).to(torch.bfloat16)
+    k = l2_norm(2.0 * mu + torch.randn(B, T, Hk, Dk) / Dk**0.5, dim=-1).to(torch.bfloat16)
+    v = torch.randn(B, T, Hv, Dv).to(torch.bfloat16)
+    beta = torch.sigmoid(torch.randn(B, T, Hv) - 4.0)
+    g = -torch.logspace(-5, -2, Hv)[None, None, :] * torch.exp(0.5 * torch.randn(B, T, Hv))
+
+    def dev(t, dtype):
+        return ttnn.from_torch(t.contiguous(), dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device)
+
+    q_ref = q.float().repeat_interleave(G, dim=2)
+    k_ref = k.float().repeat_interleave(G, dim=2)
+    eye, tril, ones, masks = _const_tiles(device)
+    state_ref = torch.zeros(B, Hv, Dk, Dv)
+    state = dev(state_ref, ttnn.float32)
+    rel = lambda a, b: ((a.double() - b.double()).norm() / b.double().norm()).item()  # noqa: E731
+    errors = []
+    for call in range(_DEPTH_CALLS):
+        span = slice(call * _DEPTH_ROWS, (call + 1) * _DEPTH_ROWS)
+        o_ref, state_ref = _fp64_token_recurrence(
+            q_ref[:, span], k_ref[:, span], v[:, span].float(), beta[:, span], g[:, span], state_ref, scale=Dk**-0.5
+        )
+        o_tt, state = ttnn.transformer.chunk_gated_delta_rule(
+            dev(q[:, span], ttnn.bfloat16),
+            dev(k[:, span], ttnn.bfloat16),
+            dev(v[:, span], ttnn.bfloat16),
+            dev(g[:, span], ttnn.float32),
+            dev(beta[:, span], ttnn.float32),
+            initial_state=state,
+            output_final_state=True,
+            chunk_size=CHUNK,
+            eye=eye,
+            tril=tril,
+            ones=ones,
+            masks=masks,
+            program_config=make_program_config(),
+        )
+        o_dev = ttnn.to_torch(o_tt).reshape(B, _DEPTH_ROWS, Hv, Dv)
+        s_dev = ttnn.to_torch(state).reshape(B, Hv, Dk, Dv)
+        errors.append((rel(o_dev[:, -256:], o_ref[:, -256:]), rel(s_dev, state_ref)))
+        print(f"\ndepth {(call + 1) * _DEPTH_ROWS}: o rel {errors[-1][0]:.5f} state rel {errors[-1][1]:.5f}")
+        state_ref = state_ref.float()
+    for i, name in enumerate(("o", "final state")):
+        worst = max(e[i] for e in errors)
+        assert worst < _DEPTH_BOUND, f"{name} relative error {worst:.5f} vs fp64 > {_DEPTH_BOUND}: {errors}"
+        assert errors[-1][i] < _DEPTH_GROWTH * errors[0][i], (
+            f"{name} relative error grows with depth ({errors[0][i]:.5f} at {_DEPTH_ROWS} rows, {errors[-1][i]:.5f} at "
+            f"{T}): the state decay compounds a rounding error"
+        )
+
+
+# The same rows cut into different calls, the fp32 state carried between them (initial_state = the previous call's
+# final_state, as a long prefill or a prefix-cache restore does), must give bitwise the same o and final state: the scan
+# reads the carried state exactly and decays it exactly, so where the calls are cut does not matter.
+_SEGMENTATIONS = ((4096,), (1024, 1024, 1024, 1024), (1024, 3072), (3072, 1024))
+
+
+@pytest.mark.skipif(not is_blackhole(), reason="chunk_gated_delta_rule is Blackhole-only")
+@_hw_only
+@pytest.mark.parametrize(
+    "make_program_config",
+    [ttnn.ChunkGdnMonoProgramConfig, ttnn.ChunkGdnPhasedProgramConfig, ttnn.ChunkGdnFusedProgramConfig],
+    ids=["mono", "phased", "fused"],
+)
+def test_state_carry_segmentation_bitwise(device, make_program_config):
+    torch.manual_seed(20261127)
+    B, Hk, Hv, Dk, Dv = 1, 4, 12, 128, 128
+    T = sum(_SEGMENTATIONS[0])
+    mu = l2_norm(torch.randn(Hk, Dk), dim=-1)
+    q = l2_norm(2.0 * mu + torch.randn(B, T, Hk, Dk) / Dk**0.5, dim=-1).to(torch.bfloat16)
+    k = l2_norm(2.0 * mu + torch.randn(B, T, Hk, Dk) / Dk**0.5, dim=-1).to(torch.bfloat16)
+    v = torch.randn(B, T, Hv, Dv).to(torch.bfloat16)
+    beta = torch.sigmoid(torch.randn(B, T, Hv) - 2.0)
+    g = -torch.logspace(-5, -1, Hv)[None, None, :] * torch.exp(0.5 * torch.randn(B, T, Hv))
+    s0 = 0.05 * torch.randn(B, Hv, Dk, Dv)
+
+    def dev(t, dtype):
+        return ttnn.from_torch(t.contiguous(), dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device)
+
+    eye, tril, ones, masks = _const_tiles(device)
+
+    def run(cuts):
+        state, outs, start = dev(s0, ttnn.float32), [], 0
+        for rows in cuts:
+            span = slice(start, start + rows)
+            o_tt, state = ttnn.transformer.chunk_gated_delta_rule(
+                dev(q[:, span], ttnn.bfloat16),
+                dev(k[:, span], ttnn.bfloat16),
+                dev(v[:, span], ttnn.bfloat16),
+                dev(g[:, span], ttnn.float32),
+                dev(beta[:, span], ttnn.float32),
+                initial_state=state,
+                output_final_state=True,
+                chunk_size=CHUNK,
+                eye=eye,
+                tril=tril,
+                ones=ones,
+                masks=masks,
+                program_config=make_program_config(),
+            )
+            outs.append(ttnn.to_torch(o_tt).reshape(B, rows, Hv, Dv))
+            start += rows
+        return torch.cat(outs, dim=1), ttnn.to_torch(state).reshape(B, Hv, Dk, Dv)
+
+    ref_o, ref_s = run(_SEGMENTATIONS[0])
+    for cuts in _SEGMENTATIONS[1:]:
+        got_o, got_s = run(cuts)
+        for name, a, b in (("o", got_o, ref_o), ("final state", got_s, ref_s)):
+            assert torch.equal(a, b), (
+                f"{name} differs between calls of {cuts} and one call of {_SEGMENTATIONS[0]} rows "
+                f"(max |d| {(a.double() - b.double()).abs().max().item():.3e})"
+            )

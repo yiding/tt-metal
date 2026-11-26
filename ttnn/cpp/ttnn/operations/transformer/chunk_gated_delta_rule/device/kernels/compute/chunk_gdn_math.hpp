@@ -24,6 +24,7 @@
 #include "api/compute/transpose.h"
 #include "api/compute/reconfig_data_format.h"
 #include "api/dataflow/circular_buffer.h"
+#include "../dataflow/chunk_gdn_handoff.hpp"
 
 // GDN_HOIST_RECONFIG (a per-kernel define, set by the fused factory on the producer compute
 // kernel only): hoist the packer/unpacker format reconfigs out of the WY hot path (invert16 /
@@ -202,18 +203,27 @@ template <VectorMode Mode = VectorMode::RC>
 // packed as is), DST3 (decay again, for the exp) and DST1 (g_sum); then SFPU: DST1 -= DST0, exp on DST1 and
 // DST3, and DST2 = DST1 * DST3 -- dl as the exact fp32 product of the two exps, not the broadcast product whose
 // rounded factors cost ~1e-3 on the value that decays the state every chunk. Packs: decay -> o_decay[i],
-// decay_exp -> o_exp[i], decayfac -> o_fac[i], dl -> o_fac[Ct] (from the last tile's window; every row of every
-// window holds g_sum).
-// ColExp: exp faces 0 and 2 only; every reader of decay_exp and decayfac broadcasts column 0 (bcast_cols_mul*,
-// dl_tile), so faces 1 and 3 of o_exp / o_fac are never read.
+// decay_exp -> o_exp[i], decayfac -> o_fac[i], dl -> o_dl (from the last tile's window; every row of every
+// window holds g_sum, so every row of column 0 of o_dl is dl, as that row's product of two exps). The scan reads
+// element (0, 0) of o_dl as an fp32 scalar (gdn_handoff::kDlElem).
+// ColExp: exp faces 0 and 2 only; every reader of decay_exp and decayfac broadcasts column 0 (bcast_cols_mul*), and
+// the scan reads dl from column 0, so faces 1 and 3 of o_exp / o_fac / o_dl are never read.
 // EarlyPush: publish o_decay right after its pack instead of after the release; Ct == 1 only (one tile is the
 // whole block).
 template <bool ColExp = false, bool EarlyPush = false>
 inline void decay_all(
-    uint32_t tril, uint32_t ones, uint32_t g, uint32_t o_decay, uint32_t o_exp, uint32_t o_fac, uint32_t Ct) {
+    uint32_t tril,
+    uint32_t ones,
+    uint32_t g,
+    uint32_t o_decay,
+    uint32_t o_exp,
+    uint32_t o_fac,
+    uint32_t o_dl,
+    uint32_t Ct) {
     CircularBuffer(o_decay).reserve_back(Ct);
     CircularBuffer(o_exp).reserve_back(Ct);
-    CircularBuffer(o_fac).reserve_back(Ct + 1);
+    CircularBuffer(o_fac).reserve_back(Ct);
+    CircularBuffer(o_dl).reserve_back(1);
     pack_reconfig_data_format(o_decay);  // all fp32
     reconfig_data_format(g, tril);       // matmul(tril|ones, g): in0->srcB, g->srcA
     matmul_init(tril, g, 0);
@@ -243,9 +253,7 @@ inline void decay_all(
         pack_tile(3, o_exp, i);
         pack_tile(1, o_fac, i);
         if (i + 1 == Ct) {
-            // pack_tile fills o_fac in call order, whatever index it is given: dl is its last tile, so it is taken
-            // from the last window.
-            pack_tile(2, o_fac, Ct);
+            pack_tile(2, o_dl, 0);
         }
         tile_regs_release();
     }
@@ -253,7 +261,8 @@ inline void decay_all(
         CircularBuffer(o_decay).push_back(Ct);
     }
     CircularBuffer(o_exp).push_back(Ct);
-    CircularBuffer(o_fac).push_back(Ct + 1);
+    CircularBuffer(o_fac).push_back(Ct);
+    CircularBuffer(o_dl).push_back(1);
 }
 
 // L_mask[i,j] = tril * exp(decay_i - decay_j), one DST pass per output tile: decay_i (col broadcast of
@@ -322,21 +331,6 @@ inline void lmask_negexp_fused(
     pack_tile(2, o_neg, 0);
     tile_regs_release();
     CircularBuffer(o_neg).push_back(1);
-}
-
-// dl*I: the identity tile scaled by column 0 of tile `col_tile` of `col` (dl in every row).
-inline void dl_tile(uint32_t eye, uint32_t col, uint32_t col_tile, uint32_t o) {
-    CircularBuffer(o).reserve_back(1);
-    pack_reconfig_data_format(o);
-    reconfig_data_format(eye, col);  // bcast(a,col): a->srcA, col->srcB
-    mul_bcast_cols_init(eye, col);
-    tile_regs_acquire();
-    mul_tiles_bcast_cols(eye, col, 0, col_tile, 0);
-    tile_regs_commit();
-    tile_regs_wait();
-    pack_tile(0, o, 0);
-    tile_regs_release();
-    CircularBuffer(o).push_back(1);
 }
 
 // out[Mt,Nt] = -(A[Mt,Nt] * col[Mt,1]): the broadcast product lands in DST, the sign flip is an exact SFPU op on
@@ -767,7 +761,8 @@ struct GdnScanCbs {
     uint32_t dl, Tinv, out;
     uint32_t vbeta, nkd, qdecay, intra;
     uint32_t vnew, ointer, kdec_t;
-    uint32_t eye;  // one 32x32 identity tile (fp32), written by the reader at kernel start
+    uint32_t eye;    // one 32x32 identity tile (fp32), written by the reader at kernel start
+    uint32_t sview;  // the state's unpack-to-DEST view (gdn_handoff::kCbStateView): no data of its own
 };
 
 // PHASE A (prep): one state-independent (head, chunk) work-item. No recurrent state here; the
@@ -849,8 +844,8 @@ inline void prep_chunk(const GdnPrepCbs& cb, uint32_t scale_bits, uint32_t eps_b
     {
         GDN_ZONE("pp_decay");
         // ---- P2: decay = tril@g, decay_exp, decayfac = exp(g_sum - decay), dl = exp(g_sum): one DST pass;
-        // then decay_row ----
-        decay_all<kCt1Sfpu, kCt1Sfpu>(cb.tril, cb.ones, cb.g, cb.decay, cb.decay_exp, cb.decayfac, ct);
+        // then decay_row. dl is an output (cb.dl): pushed here, drained by the writer. ----
+        decay_all<kCt1Sfpu, kCt1Sfpu>(cb.tril, cb.ones, cb.g, cb.decay, cb.decay_exp, cb.decayfac, cb.dl, ct);
         WAIT(cb.decay, Ct);  // decay_exp / decayfac are waited for at pp_kd / pp_kdec
         POP(cb.g, Ct);
         transpose_col(cb.decay, cb.scr1, ct);  // decay_row in scr1
@@ -1002,11 +997,11 @@ inline void prep_chunk(const GdnPrepCbs& cb, uint32_t scale_bits, uint32_t eps_b
     }
     {
         GDN_ZONE("pp_kdec");
-        WAIT(cb.decayfac, Ct + 1);
+        WAIT(cb.decayfac, Ct);
         bcast_cols_mul(Kk, cb.decayfac, cb.kdec, ct, Kt);  // k * exp(decay_last-decay)
         WAIT(cb.kdec, ck);
         POP(Kk, ck);
-        // decayfac[Ct] (dl) is read at pp_dl.
+        POP(cb.decayfac, Ct);
         // k_dec_t = transpose(k_dec) [K,C]: transpose each [Ct,Kt] tile block into [Kt,Ct].
         CircularBuffer(cb.kdec_t).reserve_back(Kt * Ct);
         pack_reconfig_data_format(cb.kdec_t);
@@ -1026,15 +1021,7 @@ inline void prep_chunk(const GdnPrepCbs& cb, uint32_t scale_bits, uint32_t eps_b
         POP(cb.kdec, ck);
     }
 
-    {
-        GDN_ZONE("pp_dl");
-        // ---- dl*I: dl = exp(g_sum) (decayfac's extra tile Ct, the same value in every row of column 0)
-        // broadcast down the identity -> one tile with dl on the diagonal. The scan decays the state as
-        // the matmul (dl*I) @ S_tile so the update S <- dl*S + k_dec_t@v_new accumulates in one DST pass.
-        dl_tile(cb.eye, cb.decayfac, Ct, cb.dl);
-        POP(cb.decayfac, Ct + 1);
-        POP(cb.decay_exp, Ct);
-    }
+    POP(cb.decay_exp, Ct);
     // u, w, k_dec_t, q_decay, intra, dl remain pushed in their CBs -> prep writer -> DRAM.
     // (They are NOT popped here; the writer drains them per chunk.)
 }
@@ -1140,26 +1127,42 @@ inline void scan_step(const GdnScanCbs& cb, uint32_t cur_S, uint32_t dst) {
         POP(cb.qdecay, ck);
         POP(cb.intra, cc);
     }
-    // S_new = (dl*I) @ S + k_dec_t @ v_new -> dst (the next chunk's cur_S, or the final state).
-    // The decay is block-diagonal, so every state tile (i,j) uses the single dl*I tile as in0.
+    // S_new = dl * S + k_dec_t @ v_new -> dst (the next chunk's cur_S, or the final state).
+    // The decay runs in DEST, exactly: S is unpacked straight into DEST as fp32 through the sview CB (pointed at
+    // cur_S's tiles), scaled by the scalar dl on the SFPU (one fp32 multiply per element), and the k_dec_t @ v_new
+    // products accumulate onto it. A matmul form (dl*I) @ S would read dl and S as FPU operands, whose fp32 mantissa
+    // the FPU truncates to 10 bits: up to 2^-10 of extra decay every chunk, compounding with depth.
+    // dl is the exact fp32 exp(g_sum) at element kDlElem of the dl tile, read once by the unpack thread and handed
+    // to the math thread as a scalar.
     {
         GDN_ZONE("st_snew");
         WAIT(cb.kdec_t, kc);
         WAIT(cb.dl, 1);
+        const uint32_t dl_bits = CircularBuffer(cb.dl).read_tile_value(0, gdn_handoff::kDlElem);
+        // The view reads at cur_S's read pointer (the unpack thread's copy of the CB interface is the one the
+        // unpacker addresses tiles from).
+        UNPACK((get_local_cb_interface(cb.sview).fifo_rd_ptr = get_local_cb_interface(cur_S).fifo_rd_ptr));
         CircularBuffer(dst).reserve_back(kv);
-        matmul_init(cb.dl, cur_S, 0);
         for (uint32_t t0 = 0; t0 < kv; t0 += kDstTiles) {
             const uint32_t nb = (kv - t0 < kDstTiles) ? (kv - t0) : kDstTiles;
+            reconfig_data_format_srca(cb.sview);  // unpack-to-DEST fp32
+            copy_init(cb.sview);
             tile_regs_acquire();
             for (uint32_t j = 0; j < nb; j++) {
-                matmul_tiles(cb.dl, cur_S, 0, t0 + j, j);
+                copy_tile(cb.sview, t0 + j, j);  // DST[j] = S tile, exact fp32
             }
+            binop_with_scalar_tile_init();
+            for (uint32_t j = 0; j < nb; j++) {
+                mul_unary_tile(j, dl_bits);  // DST[j] = dl * S
+            }
+            reconfig_data_format_srca(cb.vnew);  // back to the matmul operands' format (TF32 srcA)
+            matmul_init(cb.kdec_t, cb.vnew, 0);
             for (uint32_t j = 0; j < nb; j++) {
                 const uint32_t t = t0 + j;
                 const uint32_t mi = t / Vt;
                 const uint32_t ni = t - mi * Vt;
                 for (uint32_t kc_ = 0; kc_ < Ct; kc_++) {
-                    matmul_tiles(cb.kdec_t, cb.vnew, mi * Ct + kc_, kc_ * Vt + ni, j);
+                    matmul_tiles(cb.kdec_t, cb.vnew, mi * Ct + kc_, kc_ * Vt + ni, j);  // DST[j] += k_dec_t @ v_new
                 }
             }
             tile_regs_commit();

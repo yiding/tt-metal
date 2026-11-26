@@ -50,14 +50,14 @@ constexpr uint32_t s2 = tt::CBIndex::c_21;         // [K,V] ping-pong state buff
 constexpr uint32_t vnew = tt::CBIndex::c_22;       // [C,V]
 constexpr uint32_t ointer = tt::CBIndex::c_23;     // [C,V]
 constexpr uint32_t kdec_t = tt::CBIndex::c_24;     // [K,C]
-constexpr uint32_t supd = tt::CBIndex::c_25;       // [K,V]
-constexpr uint32_t stmp = tt::CBIndex::c_26;       // [K,V]
+constexpr uint32_t sview = tt::CBIndex::c_26;      // unpack-to-DEST view of the state (no memory of its own)
 constexpr uint32_t final_s = tt::CBIndex::c_27;    // [K,V]
 constexpr uint32_t scr1 = tt::CBIndex::c_28;       // scratch [C,C]
 constexpr uint32_t scr2 = tt::CBIndex::c_29;       // scratch [C,C]
 constexpr uint32_t scr3 = tt::CBIndex::c_30;       // scratch [C,C]
 constexpr uint32_t s3 = tt::CBIndex::c_31;         // [K,V] ping-pong state buffer 3
 }  // namespace cb
+static_assert(cb::sview == gdn_handoff::kCbStateView, "mono CB plan drifted from kernels/dataflow/chunk_gdn_handoff.hpp");
 
 tt::tt_metal::ProgramDescriptor ChunkGdnMonoProgramFactory::create_descriptor(
     const ChunkGdnParams& attrs, const ChunkGdnInputs& in, std::vector<Tensor>& outputs) {
@@ -114,6 +114,7 @@ tt::tt_metal::ProgramDescriptor ChunkGdnMonoProgramFactory::create_descriptor(
     add_cb(cb::tril, cc);
     add_cb(cb::ones, cc);
     add_cb(cb::S, kv, 2);
+    gdn_add_state_view(desc.cbs.back());  // the state update's exact (unpack-to-DEST) view of the state
     add_cb(cb::decay, Ct);
     add_cb(cb::decay_exp, Ct);
     add_cb(cb::decay_row, Ct);
@@ -130,8 +131,6 @@ tt::tt_metal::ProgramDescriptor ChunkGdnMonoProgramFactory::create_descriptor(
     add_cb(cb::vnew, cv);
     add_cb(cb::ointer, cv);
     add_cb(cb::kdec_t, kc);
-    add_cb(cb::supd, kv);
-    add_cb(cb::stmp, kv);
     add_cb(cb::final_s, kv);
     add_cb(cb::scr1, scr);
     add_cb(cb::scr2, scr);
@@ -178,7 +177,7 @@ tt::tt_metal::ProgramDescriptor ChunkGdnMonoProgramFactory::create_descriptor(
     compute.source_type = KernelDescriptor::SourceType::FILE_PATH;
     compute.core_ranges = cores;
     compute.compile_time_args = ct_args;
-    compute.config = gdn_compute_config(attrs.compute_kernel_config);
+    compute.config = gdn_state_compute_config(attrs.compute_kernel_config);
     compute.runtime_args.reserve(BH);
 
     auto* q_buf = in.q.buffer();

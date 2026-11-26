@@ -112,8 +112,9 @@ def _prep_reference(q, k, v, g, beta):
     intra = (q @ k.transpose(-1, -2) * l_mask).masked_fill(mask_causal, 0)  # :222
     # :237 — k * exp(decay_last - decay), transposed to [K,C]
     k_dec_t = (k * (decay[..., -1:] - decay).exp().unsqueeze(-1)).transpose(-1, -2)
-    # dl*I: exp(g_sum) on the diagonal of one 32x32 tile (the scan decays each state tile as (dl*I) @ S_tile,
-    # so the tile is a single 32x32 identity block whatever C or K are)
+    # dl = exp(g_sum) in one 32x32 tile. The scan reads only element (0,0) and decays the state elementwise
+    # (S * dl on the SFPU), so any tile with dl at (0,0) is a valid scan input; dl*I is used here. The device
+    # prep writes dl into column 0 of every row (other columns are unspecified), see the prep check below.
     dl = decay[..., -1].exp()[..., None, None] * torch.eye(32, dtype=torch.float32)
     return v_beta, nkd, q_decay, intra, k_dec_t, dl, t_inv
 
@@ -177,7 +178,8 @@ def test_prep_outputs_vs_torch(device, bh, nc, chunk):
     #   intra   1e-3: |q@k^T| <= scale (Cauchy-Schwarz on L2-normalized rows), L_mask <= 1;
     #                 128-term fp32 accumulation + one exp in the mask
     #   k_dec_t 5e-3: |k| <= 1 elementwise, decay factor exp(<=0) <= 1; one exp
-    #   dl      1e-4: dl*I tile; exp(sum g) <= 1 on the diagonal, exact zeros elsewhere; device forms dl as
+    #   dl      1e-4: column 0 of the dl tile, exp(sum g) <= 1 in every row (the device prep writes dl
+    #                 there; the scan reads (0,0); the other columns are unspecified); device forms dl as
     #                 exp(gsum-d0)*exp(d0) (two exps + a mul) vs torch's single exp — pure relative error
     #   t_inv   2.5e-3: both sides are mathematically exact inverses of the same matrix (device:
     #                 quadrant-split bounded Horner; golden: forward substitution); the device's
@@ -192,6 +194,10 @@ def test_prep_outputs_vs_torch(device, bh, nc, chunk):
     for name, out, ref, bound in zip(names, outs, refs, bounds):
         got = ttnn.to_torch(out)
         assert got.shape == ref.shape, f"{name}: shape {got.shape} != {ref.shape}"
+        if name == "dl":
+            # Only column 0 is specified: dl in every row. The reference's diagonal value is dl.
+            got = got[..., :, 0]
+            ref = ref[..., :1, 0].expand_as(got)
         pcc = _pcc(ref, got)
         assert pcc >= 0.999, f"{name}: PCC {pcc} < 0.999"
         max_abs = (got - ref).abs().max().item()
@@ -456,9 +462,9 @@ def test_prep_tinv_methods(device, regime):
         errs["forward_substitution"] <= 1.05 * errs["horner"]
     ), f"{regime}: SFPU solve less accurate than Horner: {errs}"
     for i, name in enumerate(["v_beta", "kd", "q_decay", "intra", "k_dec_t", "dl"]):
-        assert torch.equal(
-            outs["forward_substitution"][i], outs["horner"][i]
-        ), f"{name} changed (only T_inv may differ)"
+        # dl: only column 0 is specified (the rest of the tile is whatever the method's DEST held)
+        a, b = (outs[m][i][..., 0] if name == "dl" else outs[m][i] for m in ("forward_substitution", "horner"))
+        assert torch.equal(a, b), f"{name} changed (only T_inv may differ)"
     auto = prep(ttnn.ChunkGdnWyInverse.AUTO)
     assert torch.equal(
         auto[6], outs["forward_substitution"][6]

@@ -4,6 +4,7 @@
 #pragma once
 
 #include <tt-metalium/base_types.hpp>
+#include <tt-metalium/circular_buffer_constants.h>
 #include <tt-metalium/constants.hpp>
 #include <tt-metalium/mesh_device.hpp>
 #include <tt-metalium/program_descriptors.hpp>
@@ -12,6 +13,7 @@
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
 #include "ttnn/operations/transformer/chunk_gated_delta_rule/chunk_gated_delta_rule_config.hpp"
 #include "ttnn/tensor/tensor.hpp"
+#include "kernels/dataflow/chunk_gdn_handoff.hpp"
 
 namespace ttnn::prim {
 
@@ -34,6 +36,25 @@ inline tt::tt_metal::ComputeConfigDescriptor gdn_compute_config(const DeviceComp
         .fp32_dest_acc_en = cfg.fp32_dest_acc_en,
         .dst_full_sync_en = cfg.dst_full_sync_en,
         .math_approx_mode = cfg.math_approx_mode};
+}
+
+// The compute configuration of the kernels that carry the recurrent state (the scan, and the mono kernel): the one
+// above, with the state view CB (gdn_handoff::kCbStateView) unpacked to DEST as exact fp32. The state decay reads S
+// through it (the FPU reads fp32 operands at a 10-bit mantissa, truncated toward zero, which as the decay's operand
+// compounds over the chunks). Every other CB keeps the default.
+inline tt::tt_metal::ComputeConfigDescriptor gdn_state_compute_config(const DeviceComputeKernelConfig& cfg) {
+    auto config = gdn_compute_config(cfg);
+    config.unpack_to_dest_mode.assign(NUM_CIRCULAR_BUFFERS, tt::tt_metal::UnpackToDestMode::Default);
+    config.unpack_to_dest_mode[gdn_handoff::kCbStateView] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
+    return config;
+}
+
+// Declares the state view (gdn_handoff::kCbStateView) as a second index on a state CB's memory: the view carries no
+// data of its own (the kernel points its read pointer at whichever state CB it decays), so it costs no L1.
+inline void gdn_add_state_view(tt::tt_metal::CBDescriptor& state_cb) {
+    auto view = state_cb.format_descriptors.front();
+    view.buffer_index = static_cast<uint8_t>(gdn_handoff::kCbStateView);
+    state_cb.format_descriptors.push_back(view);
 }
 
 // The chunk sizes every chunk_gated_delta_rule program (mono, phased, fused) accepts: one or two tile rows per

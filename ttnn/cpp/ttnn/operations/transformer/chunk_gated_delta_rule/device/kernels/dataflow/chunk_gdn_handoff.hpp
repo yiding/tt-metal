@@ -26,6 +26,15 @@ constexpr uint32_t kCbKdecT = 24;
 constexpr uint32_t kCbU = 17;
 constexpr uint32_t kMaskTiles = 3;
 
+// The scan's exact view of its state: a second CB index on the state's memory, declared unpack-to-DEST fp32 on the
+// scan cores, through which the state decay reads S without the FPU's operand truncation (scan_step). It never
+// carries data of its own: the kernel points its read pointer at the state CB being decayed. Scan cores only (the
+// prep's stmp slot on the producer cores).
+constexpr uint32_t kCbStateView = 26;
+// The element of the per-chunk dl tile the scan reads as the chunk's state decay dl = exp(g_sum): (0, 0). The prep
+// writes dl as exact fp32 into column 0 of every row (chunk_gdn_math.hpp decay_all); a dl*I tile has it there too.
+constexpr uint32_t kDlElem = 0;
+
 // Fused-program semaphore ids: ready (unused by the fused variant, kept for the shared scan reader's trailing-arg
 // layout), init, then one VALID flag per hand-off slot at kSemValid + slot.
 constexpr uint32_t kFusedSemReady = 0;

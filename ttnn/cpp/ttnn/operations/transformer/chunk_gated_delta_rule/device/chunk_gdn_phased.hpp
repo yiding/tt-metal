@@ -135,7 +135,7 @@ struct ChunkGdnScanInputs {
     Tensor q_decay;        // [BH, NC, C, K] fp32
     Tensor intra;          // [BH, NC, C, C] fp32
     Tensor k_dec_t;        // [BH, NC, K, C] fp32
-    Tensor dl;             // [BH, NC, 32, 32] fp32: dl*I, dl = exp(g_sum) of the chunk on the diagonal
+    Tensor dl;             // [BH, NC, 32, 32] fp32: dl = exp(g_sum) of the chunk in column 0 of every row; the scan reads (0,0)
     Tensor t_inv;          // [BH, NC, C, C] fp32  (WY inverse)
     Tensor initial_state;  // [BH, K, V] fp32, REQUIRED: the scan reader always reads it (zeros for a fresh sequence)
 };

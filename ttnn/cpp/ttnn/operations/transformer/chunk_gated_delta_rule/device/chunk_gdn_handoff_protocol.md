@@ -46,7 +46,7 @@ output index equals scan's input index, so one physical CB is both:
 | nkd | `kCbNkd` (18) | ck = Ct·Kt | ck |
 | q_decay | `kCbQdecay` (19) | ck | ck |
 | intra | `kCbIntra` (20) | cc | cc |
-| dl·I | `kCbDl` (22) | 1 | 1 |
+| dl | `kCbDl` (22) | 1 | 1 |
 | k_dec_t | `kCbKdecT` (24) | kc = Kt·Ct | kc |
 
 Each CB holds `NBUF` producer-sized slots. The **producer** computes the receiver's slot address from the global chunk

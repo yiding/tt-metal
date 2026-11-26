@@ -212,7 +212,7 @@ tt::tt_metal::ProgramDescriptor ChunkGdnPrepProgramFactory::create_descriptor(
     // decay_row (Ct); kdec k_dec (ck); scr2 the WY inverse's tmpT (1); scr3 negN (cc) and the qk-norm's diagonal
     // tile (Ct <= cc). supd/stmp hold the normalized q/k (ck) or, at Ct == 2, one diagonal inverse each;
     // S/final_s/s2/s3 are invert_block's single-tile private scratch A..D; ointer its tmpN and the Ct == 2
-    // off-diagonal block; the vnew slot carries the one dl*I tile. Prep holds no [K,V] state, so nothing
+    // off-diagonal block; the vnew slot carries the one dl tile. Prep holds no [K,V] state, so nothing
     // here is kv-sized (the mono op's plan was, and prep inherited it: ~750 KB of idle L1 at K = V = 128).
     const uint32_t scr1_tiles = Ct, scr2_tiles = 1, scr3_tiles = cc, kdec_tiles = ck, qk_tiles = ck, one_tile = 1;
 
@@ -252,7 +252,7 @@ tt::tt_metal::ProgramDescriptor ChunkGdnPrepProgramFactory::create_descriptor(
     add_cb(pcb::S, one_tile);  // invert_block scratch A
     add_cb(pcb::decay, Ct);
     add_cb(pcb::decay_exp, Ct);
-    add_cb(pcb::decayfac, Ct + 1);  // + the dl = exp(g_sum) column tile
+    add_cb(pcb::decayfac, Ct);
     add_cb(pcb::lmask, cc);
     add_cb(pcb::Tinv, cc, kPrepOutBuf);
     add_cb(pcb::vbeta, cv, kPrepOutBuf);
@@ -263,7 +263,7 @@ tt::tt_metal::ProgramDescriptor ChunkGdnPrepProgramFactory::create_descriptor(
     add_cb(pcb::qdecay, ck, kPrepOutBuf);
     add_cb(pcb::intra, cc, kPrepOutBuf);
     add_cb(pcb::s2, one_tile);                 // invert_block scratch C
-    add_cb(pcb::vnew, one_tile, kPrepOutBuf);  // cb_dl in the prep kernel: the dl*I tile
+    add_cb(pcb::vnew, one_tile, kPrepOutBuf);  // cb_dl in the prep kernel: the dl tile
     add_cb(pcb::ointer, one_tile);             // invert_block's tmpN; Ct == 2: the off-diagonal inverse block
     add_cb(pcb::kdec_t, kc, kPrepOutBuf);
     add_cb(pcb::supd, qk_tiles);
@@ -453,6 +453,7 @@ tt::tt_metal::ProgramDescriptor ChunkGdnScanProgramFactory::create_descriptor(
     add_cb(pcb::Tinv, cc, 1);  // t_inv (WY inverse)
     // State: cb_S is reader-produced (chunk 0 only); s2/s3 are compute-only ping-pong.
     add_cb(pcb::S, kv);
+    gdn_add_state_view(desc.cbs.back());  // the scan's exact (unpack-to-DEST) view of the state
     add_cb(pcb::s2, kv);
     add_cb(pcb::s3, kv);
     // Outputs.
@@ -558,7 +559,7 @@ tt::tt_metal::ProgramDescriptor ChunkGdnScanProgramFactory::create_descriptor(
     compute.source_type = KernelDescriptor::SourceType::FILE_PATH;
     compute.core_ranges = cores;
     compute.compile_time_args = ct_args;
-    compute.config = gdn_compute_config(attrs.compute_kernel_config);
+    compute.config = gdn_state_compute_config(attrs.compute_kernel_config);
     compute.runtime_args.reserve(n_used);
 
     auto* vb_buf = in.v_beta.buffer();

@@ -14,7 +14,7 @@
 //   intra = (q@k^T) * L_mask
 //   q_decay = q*decay_exp ; k_dec_t = transpose(k * exp(decay_last - decay))
 //   v_prime = w@S ; v_new = u - v_prime ; o = q_decay@S + intra@v_new
-//   S = S*exp(decay_last) + k_dec_t@v_new
+//   S = S*exp(decay_last) + k_dec_t@v_new   (the decay exact in DEST: decay_update)
 
 #include <cstdint>
 #include "api/compute/common.h"
@@ -22,11 +22,13 @@
 #include "api/compute/eltwise_binary.h"
 #include "api/compute/eltwise_unary/eltwise_unary.h"
 #include "api/compute/eltwise_unary/exp.h"
+#include "api/compute/eltwise_unary/binop_with_scalar.h"
 #include "api/compute/bcast.h"
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/transpose.h"
 #include "api/compute/reconfig_data_format.h"
 #include "api/dataflow/circular_buffer.h"
+#include "../dataflow/chunk_gdn_handoff.hpp"
 
 namespace {
 
@@ -36,7 +38,10 @@ constexpr uint32_t cb_decay = 9, cb_decay_exp = 10, cb_decayfac = 11;
 constexpr uint32_t cb_lmask = 12, cb_Tinv = 13, cb_vbeta = 14, cb_kbeta = 15;
 constexpr uint32_t cb_out = 16, cb_u = 17, cb_w = 18, cb_qdecay = 19;
 constexpr uint32_t cb_intra = 20, cb_s2 = 21, cb_vnew = 22, cb_ointer = 23;
-constexpr uint32_t cb_kdec_t = 24, cb_supd = 25, cb_stmp = 26, cb_final = 27;
+constexpr uint32_t cb_kdec_t = 24, cb_final = 27;
+// Unpack-to-DEST fp32 view of the state being decayed (the state update reads S through it; no data of its own).
+constexpr uint32_t cb_sview = gdn_handoff::kCbStateView;
+constexpr uint32_t kLastRowCol0 = 2 * 16 * 16 + 15 * 16;  // element (31, 0) of a tile (face 2, row 15)
 constexpr uint32_t cb_scr1 = 28, cb_scr2 = 29, cb_scr3 = 30, cb_s3 = 31;
 
 inline void WAIT(uint32_t cb, uint32_t n) { CircularBuffer(cb).wait_front(n); }
@@ -178,23 +183,37 @@ void bcast_rows_sub(uint32_t a, uint32_t row, uint32_t o, uint32_t Mt, uint32_t 
     CircularBuffer(o).push_back(Mt * Nt);
 }
 
-// out = S * scalar[0,0], n tiles.
-void bcast_scalar_mul(uint32_t a, uint32_t scal, uint32_t o, uint32_t n) {
-    CircularBuffer(o).reserve_back(n);
-    pack_reconfig_data_format(o);
-    reconfig_data_format(a, scal);  // bcast(a,scal): a->srcA, scal->srcB
-    mul_bcast_scalar_init(a, scal);
-    for (uint32_t i = 0; i < n; i++) {
+// dst = dl * S + k_dec_t @ v_new, kv tiles, one DST pass per tile: S is unpacked straight into DEST as fp32 through
+// the view CB (pointed at S's tiles), scaled by the scalar dl on the SFPU, and the k_dec_t @ v_new products accumulate
+// onto it. Exact: a matmul or FPU broadcast form would read dl and S as FPU operands, whose fp32 mantissa the FPU
+// truncates to 10 bits (up to 2^-10 of extra decay every chunk, compounding with depth).
+void decay_update(uint32_t S, uint32_t view, uint32_t kdec_t, uint32_t vnew, uint32_t dst, uint32_t dl_bits,
+                  uint32_t Ct, uint32_t Kt, uint32_t Vt) {
+    const uint32_t kv = Kt * Vt;
+    UNPACK((get_local_cb_interface(view).fifo_rd_ptr = get_local_cb_interface(S).fifo_rd_ptr));
+    CircularBuffer(dst).reserve_back(kv);
+    pack_reconfig_data_format(dst);
+    for (uint32_t t = 0; t < kv; t++) {
+        const uint32_t mi = t / Vt;
+        const uint32_t ni = t - mi * Vt;
+        reconfig_data_format_srca(view);  // unpack-to-DEST fp32
+        copy_init(view);
         tile_regs_acquire();
-        mul_tiles_bcast_scalar(a, scal, i, 0, 0);
+        copy_tile(view, t, 0);
+        binop_with_scalar_tile_init();
+        mul_unary_tile(0, dl_bits);
+        reconfig_data_format(vnew, kdec_t);  // matmul(kdec_t, vnew): kdec_t->srcB, vnew->srcA
+        matmul_init(kdec_t, vnew, 0);
+        for (uint32_t kc = 0; kc < Ct; kc++) {
+            matmul_tiles(kdec_t, vnew, mi * Ct + kc, kc * Vt + ni, 0);
+        }
         tile_regs_commit();
         tile_regs_wait();
-        pack_tile(0, o, i);
+        pack_tile(0, dst, t);
         tile_regs_release();
     }
-    CircularBuffer(o).push_back(n);
+    CircularBuffer(dst).push_back(kv);
 }
-
 // out[1,Ct] row-form = transpose of col[Ct,1]; produces Ct tiles (each row0 = a 32-chunk of col).
 void transpose_col(uint32_t in, uint32_t o, uint32_t Ct) {
     CircularBuffer(o).reserve_back(Ct);
@@ -286,8 +305,8 @@ void kernel_main() {
         POP(cb_scr3, cc);
 
         // ---- decayfac = exp(g_sum - decay) ----
-        // (dl = exp(g_sum) is recomputed at the scan from decayfac[0]*decay_exp[0] so its CB
-        //  slot can be reused as the third ping-pong state buffer cb_s3.)
+        // (dl = exp(g_sum) is read at the scan from the last decay_exp tile, so no CB slot holds it and slot 31
+        //  serves as the third ping-pong state buffer cb_s3.)
         mm(cb_ones, cb_g, cb_scr1, Ct, Ct, 1, false);  // g_sum in every row (col form)
         WAIT(cb_scr1, Ct);
         POP(cb_g, Ct);
@@ -353,11 +372,10 @@ void kernel_main() {
         bcast_cols_mul(cb_q, cb_decay_exp, cb_qdecay, Ct, Kt);
         WAIT(cb_qdecay, ck);
         POP(cb_q, ck);
-        // decay_exp kept alive: reused at the scan to recompute dl = exp(g_sum).
+        // decay_exp kept alive: the scan reads dl = exp(g_sum) from it.
         bcast_cols_mul(cb_k, cb_decayfac, cb_scr1, Ct, Kt);  // k * exp(decay_last-decay)
         WAIT(cb_scr1, ck);
         POP(cb_k, ck);
-        // decayfac kept alive: reused at the scan to recompute dl = exp(g_sum).
         // k_dec_t = transpose(k_dec) [K,C]: transpose each [Ct,Kt] tile block into [Kt,Ct].
         CircularBuffer(cb_kdec_t).reserve_back(Kt * Ct);
         pack_reconfig_data_format(cb_kdec_t);
@@ -395,27 +413,18 @@ void kernel_main() {
         ew(cb_ointer, cb_scr1, cb_out, cv, 0);  // o = o_inter + intra_v
         POP(cb_ointer, cv);
         POP(cb_scr1, cv);
-        mm(cb_kdec_t, cb_vnew, cb_supd, Kt, Ct, Vt, false);  // s_upd = k_dec_t @ v_new
-        WAIT(cb_supd, kv);
-        POP(cb_kdec_t, Kt * Ct);
-        POP(cb_vnew, cv);
-        // ---- S_new = cur_S*exp(decay_last) + s_upd, written to nxt_S (or cb_final on last).
+        // ---- S_new = dl * cur_S + k_dec_t @ v_new, written to nxt_S (or cb_final on the last chunk).
         // Ping-pong avoids reading and writing the same state CB across the chunk boundary.
+        // dl = exp(g_sum) = exp(decay at the chunk's last row): row 31 (face 2, row 15), column 0 of the last
+        // decay_exp tile, exact fp32.
         const bool last = (c == NC - 1);
-        // dl = exp(g_sum): for any row i, decayfac[i]*decay_exp[i]
-        //   = exp(g_sum - decay_i)*exp(decay_i) = exp(g_sum). Tile 0's [0,0] element = dl,
-        //   which is all bcast_scalar_mul reads. (scr2 is free during the scan.)
-        ew(cb_decayfac, cb_decay_exp, cb_scr2, 1, 2);  // scr2[0] = dl (broadcast)
-        WAIT(cb_scr2, 1);
+        const uint32_t dst = last ? cb_final : nxt_S;
+        const uint32_t dl_bits = CircularBuffer(cb_decay_exp).read_tile_value(Ct - 1, kLastRowCol0);
+        decay_update(cur_S, cb_sview, cb_kdec_t, cb_vnew, dst, dl_bits, Ct, Kt, Vt);
         POP(cb_decayfac, Ct);
         POP(cb_decay_exp, Ct);
-        bcast_scalar_mul(cur_S, cb_scr2, cb_stmp, kv);  // stmp = cur_S * dl
-        WAIT(cb_stmp, kv);
-        POP(cb_scr2, 1);
+        POP(cb_kdec_t, Kt * Ct);
+        POP(cb_vnew, cv);
         POP(cur_S, kv);  // cur_S fully read -> drop it
-        const uint32_t dst = last ? cb_final : nxt_S;
-        ew(cb_stmp, cb_supd, dst, kv, 0);  // dst = stmp + s_upd
-        POP(cb_stmp, kv);
-        POP(cb_supd, kv);
     }
 }

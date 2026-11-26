@@ -195,8 +195,7 @@ tt::tt_metal::ProgramDescriptor ChunkGdnFusedProgramFactory::create_descriptor(
     add_cb(union_set, fcb::qdecay, ck, kHandoffNbuf);
     add_cb(union_set, fcb::intra, cc, kHandoffNbuf);
     add_cb(union_set, fcb::kdec_t, kc, kHandoffNbuf);
-    // dl*I is 1 tile. (The phased prep factory sized this index cv as cb_vnew for monolithic layout
-    // parity, but the prep kernel only ever uses 1 tile of it, as cb_dl.)
+    // dl is 1 tile (the exact decay_exp tile whose last row holds exp(g_sum); the scan reads that one element).
     add_cb(union_set, fcb::dl, 1, kHandoffNbuf);
     add_cb(union_set, fcb::Tinv, cc, kHandoffNbuf);
     // (1b) The u/mask CB, ALSO on the union: 3 mask tiles (prep reads them once) + 1 credit tile whose
@@ -227,7 +226,7 @@ tt::tt_metal::ProgramDescriptor ChunkGdnFusedProgramFactory::create_descriptor(
     add_cb(prod_set, fcb::S, one_tile);  // invert_block scratch A
     add_cb(prod_set, fcb::decay, Ct);
     add_cb(prod_set, fcb::decay_exp, Ct);
-    add_cb(prod_set, fcb::decayfac, Ct + 1);  // + the dl = exp(g_sum) column tile
+    add_cb(prod_set, fcb::decayfac, Ct);
     add_cb(prod_set, fcb::lmask, cc);
     add_cb(prod_set, fcb::kbeta, ck);
     add_cb(prod_set, fcb::kdec, kdec_tiles);
@@ -245,6 +244,7 @@ tt::tt_metal::ProgramDescriptor ChunkGdnFusedProgramFactory::create_descriptor(
     // Vtl (exactly the phased scan factory's sizes at Vt = Vtl) and the post-renumber indices
     // (vnew = 11). o is fp32 (see compute_output_specs).
     add_cb(rcv_set, fcb::S, kvl);
+    gdn_add_state_view(desc.cbs.back());  // the scan's exact (unpack-to-DEST) view of the state
     add_cb(rcv_set, fcb::vnew, cvl);
     add_cb(rcv_set, fcb::out, cvl, 2, tt::DataFormat::Float32);
     add_cb(rcv_set, fcb::s2, kvl);
@@ -402,7 +402,7 @@ tt::tt_metal::ProgramDescriptor ChunkGdnFusedProgramFactory::create_descriptor(
         .source_type = KernelDescriptor::SourceType::FILE_PATH,
         .core_ranges = rcv_set,
         .compile_time_args = ct_scan,
-        .config = gdn_compute_config(attrs.compute_kernel_config),
+        .config = gdn_state_compute_config(attrs.compute_kernel_config),
     };
     scan_compute.runtime_args.reserve(R);
 

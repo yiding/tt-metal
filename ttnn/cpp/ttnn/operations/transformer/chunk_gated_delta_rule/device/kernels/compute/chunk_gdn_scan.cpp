@@ -8,7 +8,7 @@
 // Per chunk (Ct=C/32, Kt=K/32, Vt=V/32):
 //   v_new = T_inv @ (v_beta + nkd @ S)      (nkd = -(k_beta*decay_exp), handed off negated)
 //   o     = q_decay @ S + intra @ v_new         (one DST accumulate)
-//   S     = (dl*I) @ S + k_dec_t @ v_new        (one DST accumulate; dl = exp(g_sum) on the diagonal)
+//   S     = dl * S + k_dec_t @ v_new            (one DST pass; dl = exp(g_sum), S scaled exactly in DEST)
 // No matrix inverse here — that (the expensive part) lives entirely in the prep phase.
 //
 
@@ -39,6 +39,7 @@ static_assert(
         cb_kdec_t == gdn_handoff::kCbKdecT && cb_dl == gdn_handoff::kCbDl,
     "scan input CB indices drifted from ../dataflow/chunk_gdn_handoff.hpp");
 constexpr uint32_t cb_s3 = 31;
+constexpr uint32_t cb_sview = gdn_handoff::kCbStateView;  // unpack-to-DEST view of the state being decayed
 
 constexpr GdnScanCbs CBS{
     .dl = cb_dl,
@@ -51,7 +52,8 @@ constexpr GdnScanCbs CBS{
     .vnew = cb_vnew,
     .ointer = cb_ointer,
     .kdec_t = cb_kdec_t,
-    .eye = cb_eye};
+    .eye = cb_eye,
+    .sview = cb_sview};
 
 }  // namespace
 

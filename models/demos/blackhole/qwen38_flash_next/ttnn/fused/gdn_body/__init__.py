@@ -25,9 +25,10 @@ body runs:
 
 Every arithmetic op is the per-pass body's on the same operands (matmul tiles by the K-order argument above; the pre /
 post / scan programs unchanged but for where they read and write), so the class is BITWISE against the per-pass
-schedule (tests/test_gdn_body_device.py; the streamed bench's logits) with ``QWEN38_GDN_SCAN_DECAY=matmul``. The
-default span scan (the ``gdn_scan`` port) applies the state decay exactly (W48), which the per-pass body's core-op
-prims do not: the default is more accurate than the per-pass schedule and no longer bitwise with it. TP2 (the speed target); TP1 keeps the per-pass
+schedule (tests/test_gdn_body_device.py; the streamed bench's logits). The span scan (the ``gdn_scan`` port) and the
+per-pass body's core-op prims apply the same exact state decay (W49, ``QWEN38_GDN_SCAN_DECAY=sfpu``, the default; the
+core op carries the same fix); ``split`` / ``matmul`` select W48's split decay / the old truncating decay in the port
+only, which breaks the equality. TP2 (the speed target); TP1 keeps the per-pass
 schedule (row groups are off there). ``QWEN38_FUSED_OFF=gdn_body`` restores the per-pass GDN attention inside the
 row-group schedule (kept until T8).
 """
@@ -73,8 +74,8 @@ SCAN_ENV = "QWEN38_GDN_SCAN"
 
 def scan_port(environ=None) -> bool:
     """Whether a span's scan is the model-dir port with the cast fused (:mod:`..gdn_scan`, the default) or the core op
-    ``chunk_gdn_fused`` + ``post_cast`` (``QWEN38_GDN_SCAN=core``): bitwise the same with QWEN38_GDN_SCAN_DECAY=matmul
-    (the port's default split decay is exact where the core op truncates, W48)."""
+    ``chunk_gdn_fused`` + ``post_cast`` (``QWEN38_GDN_SCAN=core``): bitwise the same under the default
+    QWEN38_GDN_SCAN_DECAY=sfpu (the core op's own exact decay, W49)."""
 
     environ = os.environ if environ is None else environ
     raw = str(environ.get(SCAN_ENV, "port")).strip().lower()

@@ -21,17 +21,22 @@ SFPU typecast on it before a bf16 pack gives the same bits (kernels/compute/chun
 writer writes whatever tile size its CB has (unchanged). Nothing else in the recurrence changes: the state never
 passes through the cast.
 
-W48, the second change (``QWEN38_GDN_SCAN_DECAY=split``, the default): the per-chunk state decay. The op decays the
-fp32 state as the matmul ``(dl*I) @ S``; the FPU reads fp32 matmul operands with a 10-bit mantissa truncated toward
-zero, so dl and S both lose up to 2^-10 every 32 rows, a systematic extra decay that compounds with depth (at 32k the
-recurrent output was ~0.09 relative off an fp64 reference, the state of long-memory heads down to ~0.76x). The split
-decay builds ``dl*I`` exactly on the producers (``dl_tile_exact``) and applies it on the receivers as bf16-exact hi
-parts plus remainders of dl and S (``GDN_SPLIT_DECAY``): error ~0.002, flat over the depth. ``QWEN38_GDN_SCAN_DECAY=
-matmul`` keeps the op's arithmetic.
+The second change, the per-chunk state decay (``QWEN38_GDN_SCAN_DECAY``). W48 found that the op decayed the fp32 state as
+the matmul ``(dl*I) @ S``; the FPU reads fp32 matmul operands with a 10-bit mantissa truncated toward zero, so dl and S
+both lost up to 2^-10 every 32 rows, a systematic extra decay that compounds with depth (at 32k the recurrent output
+was ~0.09 relative off an fp64 reference, the state of long-memory heads down to ~0.76x). Three forms:
 
-With ``split=False``: bitwise against ``chunk_gdn_fused`` + ``post_cast`` (tests/test_gdn_scan_device.py; the default
-split is held to an fp64 serial recurrence there). TP2 / TP1 shapes; the caller (``gdn_body.span_body``) runs it once
-per span of passes.
+- ``sfpu`` (the default, W49): the core op's current decay, verbatim. The producers hand over dl as exact fp32; the
+  receivers unpack S straight into DEST as fp32 (an unpack-to-DEST view CB on the state's memory), scale it by dl on
+  the SFPU and accumulate the ``k_dec_t @ v_new`` products onto it (``GDN_SFPU_DECAY``). Exact, and as fast as the
+  matmul. Bitwise the core op (``chunk_gdn_fused`` + ``post_cast``) once the op carries the same fix.
+- ``split`` (W48): ``dl*I`` built exactly on the producers (``dl_tile_exact``) and applied on the receivers as
+  bf16-exact hi parts plus remainders of dl and S (``GDN_SPLIT_DECAY``): error ~0.002, flat over the depth, ~2.8x the
+  scan time.
+- ``matmul``: the op's old ``(dl*I) @ S`` arithmetic (bitwise the op before the fix).
+
+tests/test_gdn_scan_device.py holds the port bitwise to the core op under the default and every form to an fp64
+serial recurrence. TP2 / TP1 shapes; the caller (``gdn_body.span_body``) runs it once per span of passes.
 """
 
 from __future__ import annotations
@@ -73,23 +78,26 @@ RECEIVER_KICKOFF_WAIT = 5400
 QK_EPS = 1e-6
 
 
-# W48: how the receivers apply the per-chunk state decay. "split" (the default): dl and S as bf16-exact hi parts plus
-# their remainders, so the FPU's 10-bit truncation of fp32 matmul operands no longer shrinks the state every chunk
-# (kernels/compute/chunk_gdn_math.hpp, GDN_SPLIT_DECAY). "matmul": the core op's (dl*I) @ S (bitwise the op).
+# How the receivers apply the per-chunk state decay (module docstring): "sfpu" (W49, the default; the core op's form),
+# "split" (W48) or "matmul" (the op's old arithmetic).
 DECAY_ENV = "QWEN38_GDN_SCAN_DECAY"
-DEFAULT_DECAY = "split"
+DECAY_MODES = ("sfpu", "split", "matmul")
+DEFAULT_DECAY = "sfpu"
 # the split's receiver-only CBs (producer-only indices on the producer cores): S_lo ping-pong, dl hi / lo
 CB_LO2, CB_LO3, CB_DLHI, CB_DLLO = 0, 1, 2, 3
+# the sfpu decay's unpack-to-DEST view of the state (chunk_gdn_handoff.hpp kCbStateView): a second index on the
+# receivers' cb_S memory (the producers' stmp index on the producer cores)
+CB_SVIEW = 26
 
 
-def decay_split(environ=None) -> bool:
+def decay_mode(environ=None) -> str:
     environ = os.environ if environ is None else environ
-    raw = str(environ.get(DECAY_ENV, DEFAULT_DECAY)).strip().lower()
-    if raw in ("split", "1", "on", ""):
-        return True
-    if raw in ("matmul", "core", "0", "off"):
-        return False
-    raise ValueError(f"{DECAY_ENV} must be split or matmul, got {raw!r}")
+    raw = str(environ.get(DECAY_ENV, DEFAULT_DECAY)).strip().lower() or DEFAULT_DECAY
+    if raw in ("core", "off", "0"):
+        raw = "matmul"
+    if raw not in DECAY_MODES:
+        raise ValueError(f"{DECAY_ENV} must be one of {', '.join(DECAY_MODES)}, got {raw!r}")
+    return raw
 
 
 def _bits(value: float) -> int:
@@ -164,7 +172,7 @@ def _core_set(cores) -> ttnn.CoreRangeSet:
 
 def run(
     q_c, k_c, v, g, beta, eye, tril, ones, masks, initial_state, o, final_state, *, scale: float, o_bf16=True, nv=0, nbuf=0,
-    split=None,
+    decay=None,
 ):
     """One fused scan launch: ``q_c`` / ``k_c`` ``[H, NC, 32, 128]`` bf16 (q scaled, both normalized), ``v`` the flat
     token-major ``[1, T, H * 128]`` bf16 view, ``g`` / ``beta`` ``[1, T, H]`` fp32, the four chunk constant tiles,
@@ -172,7 +180,8 @@ def run(
     ``o_bf16``: the post_cast bits; else fp32) and ``final_state`` ``[H, 128, 128]`` fp32, which may be
     ``initial_state`` itself (each receiver reads its V-slice of the initial state once at its start and writes the
     same slice of the final state at its end). ``nv`` / ``nbuf`` pin the receivers per head / the hand-off depth in the
-    op's geometry model (0: the model's pick, what the op runs): scheduling only, the arithmetic per tile is the same."""
+    op's geometry model (0: the model's pick, what the op runs): scheduling only, the arithmetic per tile is the same.
+    ``decay``: "sfpu" / "split" / "matmul" (None: ``QWEN38_GDN_SCAN_DECAY``, default sfpu)."""
 
     heads, chunks, chunk_rows, key_dim = (int(d) for d in q_c.shape)
     if chunk_rows != TILE:
@@ -188,8 +197,8 @@ def run(
     tensors = (q_c, k_c, v, g, beta, initial_state, o, final_state)
     accessors = tuple(tuple(fp.accessor_args(t)) for t in tensors)
     key = ("gdn_scan", heads, chunks, key_dim // TILE, Vt, bool(o_bf16), _bits(scale), g.dtype, beta.dtype, accessors)
-    split = decay_split() if split is None else bool(split)
-    key += (int(nv), int(nbuf), split)
+    decay = decay_mode() if decay is None else decay_mode({DECAY_ENV: decay})
+    key += (int(nv), int(nbuf), decay)
     io = [q_c, k_c, v, g, beta, eye, tril, ones, masks, initial_state, o]
     if final_state.buffer_address() != initial_state.buffer_address():
         io.append(final_state)
@@ -197,7 +206,7 @@ def run(
     def build(*args):
         return _program(
             *args, heads=heads, chunks=chunks, Kt=key_dim // TILE, Vt=Vt, o_bf16=o_bf16, scale=scale,
-            g_dtype=g.dtype, beta_dtype=beta.dtype, accessors=accessors, fixed_nv=nv, fixed_nbuf=nbuf, split=split,
+            g_dtype=g.dtype, beta_dtype=beta.dtype, accessors=accessors, fixed_nv=nv, fixed_nbuf=nbuf, decay=decay,
         )
 
     fp.launch(key, build, tensors, io=io)
@@ -206,7 +215,7 @@ def run(
 
 def _program(
     q_c, k_c, v, g, beta, initial_state, o, final_state, *, heads, chunks, Kt, Vt, o_bf16, scale, g_dtype, beta_dtype,
-    accessors, fixed_nv, fixed_nbuf, split=False
+    accessors, fixed_nv, fixed_nbuf, decay="sfpu"
 ):
     """The program (the geometry from the op's host oracles, the CBs, semaphores, compile-time args, the producer /
     head tables and the per-core runtime args); built once per key by ``fp.launch``, which writes the addresses of a
@@ -216,6 +225,7 @@ def _program(
     Ct = 1
     rows = chunks * TILE
     o_dtype = BF16 if o_bf16 else FP32
+    split, sfpu = decay == "split", decay == "sfpu"
     acc_q, acc_k, acc_v, acc_g, acc_beta, acc_s0, acc_o, acc_final = (list(a) for a in accessors)
     grid = mesh.compute_with_storage_grid_size()
     geo = Geometry(grid.x, grid.y, heads, chunks, Vt, fixed_nv, fixed_nbuf)
@@ -257,7 +267,7 @@ def _program(
     add(prod_set, CB_S, 1)
     add(prod_set, CB_DECAY, Ct)
     add(prod_set, CB_DECAY_EXP, Ct)
-    add(prod_set, CB_DECAYFAC, Ct + 1)
+    add(prod_set, CB_DECAYFAC, Ct if sfpu else Ct + 1)  # + dl as its last tile, unless dl has its own CB
     add(prod_set, CB_LMASK, cc)
     add(prod_set, CB_KBETA, ck)
     add(prod_set, CB_KDEC, ck)
@@ -271,7 +281,19 @@ def _program(
     add(prod_set, CB_SCR3, cc)
     add(prod_set, CB_S3, 1)
     # (3) receiver CBs (o: bf16 with the fused cast)
-    add(rcv_set, CB_S, kvl)
+    if sfpu:  # cb_S with the view as a second index on its memory (the op's gdn_add_state_view)
+        cbs.append(
+            ttnn.CBDescriptor(
+                total_size=kvl * fp32_tile,
+                core_ranges=rcv_set,
+                format_descriptors=[
+                    ttnn.CBFormatDescriptor(buffer_index=index, data_format=FP32, page_size=fp32_tile)
+                    for index in (CB_S, CB_SVIEW)
+                ],
+            )
+        )
+    else:
+        add(rcv_set, CB_S, kvl)
     add(rcv_set, CB_VNEW, cvl)
     add(rcv_set, CB_OUT, cvl, 2, o_dtype)
     add(rcv_set, CB_S2, kvl)
@@ -407,6 +429,8 @@ def _program(
     scan_writer_args = [(core, [*a[:3], o_addr, final]) for core, a in scan_writer_args]
     if split:
         prep_defines.append(("GDN_EXACT_DL", "1"))  # dl*I to ~2^-19 (the producer's cb_final holds the exact dl)
+    if sfpu:
+        prep_defines.append(("GDN_SFPU_DECAY", "1"))  # dl as its own exact fp32 tile
     prep_compute = fp.compute_kernel(
         KERNELS["prep_compute"],
         prod_set,
@@ -421,6 +445,8 @@ def _program(
     scan_defines = [("GDN_O_BF16", "1")] if o_bf16 else []
     if split:
         scan_defines.append(("GDN_SPLIT_DECAY", "1"))
+    if sfpu:
+        scan_defines.append(("GDN_SFPU_DECAY", "1"))
     scan_compute = fp.compute_kernel(
         KERNELS["scan_compute"],
         rcv_set,
@@ -428,7 +454,7 @@ def _program(
         scan_compute_args,
         scan_defines,
         **compute_config,
-        unpack_to_dest_fp32=(CB_DL,) if split else (),
+        unpack_to_dest_fp32=(CB_DL,) if split else (CB_SVIEW,) if sfpu else (),
     )
     # the op builds the prep reader with -Os (kernel-config size under the watcher); KernelBuildOptLevel has no
     # Python binding, so it keeps the default here (a data-movement kernel: no arithmetic)

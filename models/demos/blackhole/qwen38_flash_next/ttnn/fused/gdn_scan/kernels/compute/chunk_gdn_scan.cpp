@@ -57,6 +57,10 @@ constexpr GdnScanCbs CBS{
     .dlhi = 2,
     .dllo = 3
 #endif
+#ifdef GDN_SFPU_DECAY
+    ,
+    .sview = gdn_handoff::kCbStateView
+#endif
 };
 #ifdef GDN_SPLIT_DECAY
 // qwen38 W48: the state's lo remainders ping-pong with cb_s2 / cb_s3 (receiver-only CBs; the producer-only q / k

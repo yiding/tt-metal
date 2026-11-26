@@ -7,9 +7,10 @@
 Synthetic chunk inputs at the device's head count (TP2: 24 value heads): l2-normalized q (scaled) / k head-major,
 flat v, token-major log decays and betas, a random fp32 initial state. Both arms from the same tensors; the core op as
 ``gdn_slab_rows.chunk`` runs it (final state in place). Compared: o (bf16, after the cast), the final state. Also the
-port with ``o_bf16=False`` against the core op's fp32 o (the plain port). The bitwise arms pin ``split=False`` (the core op's ``(dl*I) @ S`` decay); ``test_gdn_scan_split_accuracy`` holds the
-default split decay (W48) to an fp64 serial recurrence over a deep run. ``QWEN38_GDN_SCAN_TIMING=1`` logs the
-time of 10 back-to-back launches of each arm (device-bound), twice, alternating.
+port with ``o_bf16=False`` against the core op's fp32 o (the plain port). The bitwise arms pin ``decay="sfpu"`` (the
+default: the core op's exact state decay, W49); ``test_gdn_scan_decay_accuracy`` holds every decay form to an fp64
+serial recurrence over a deep run. ``QWEN38_GDN_SCAN_TIMING=1`` logs the time of 10 back-to-back launches of each arm
+(device-bound), twice, alternating.
 
 Run:  QWEN38_FUSED_DEVICE_TEST=1 QWEN38_TP=2 pytest models/demos/blackhole/qwen38_flash_next/tests/test_gdn_scan_device.py
 """
@@ -89,7 +90,7 @@ def _core(mesh, x, rows):
     return output, o16, final
 
 
-def _port(mesh, x, rows, o_bf16, nv=0, split=False):
+def _port(mesh, x, rows, o_bf16, nv=0, decay="sfpu"):
     state = _upload(mesh, x["s0"], ttnn.float32)
     chunks = rows // TILE
     o = ttnn.allocate_tensor_on_device(
@@ -103,7 +104,7 @@ def _port(mesh, x, rows, o_bf16, nv=0, split=False):
     v = ttnn.reshape(x["v"], (1, rows, HEADS * DIM))
     gdn_scan.run(
         x["q_c"], x["k_c"], v, x["g"], x["beta"], *x["constants"], s0, o, s0, scale=slab.QK_SCALE, o_bf16=o_bf16, nv=nv,
-        split=split,
+        decay=decay,
     )
     return o, state
 
@@ -167,13 +168,14 @@ def test_gdn_scan_bitwise(mesh_device, rows, record_property):
             post.post_cast(output, o16)
             ttnn.deallocate(output)
 
-        def port(nv=0, nbuf=0, split=False):
+        def port(nv=0, nbuf=0, decay="sfpu"):
             return lambda: gdn_scan.run(
                 x["q_c"], x["k_c"], v, x["g"], x["beta"], *x["constants"], s0, o_c, s0, scale=slab.QK_SCALE, nv=nv,
-                nbuf=nbuf, split=split,
+                nbuf=nbuf, decay=decay,
             )
 
-        arms = [("core+post_cast", core), ("gdn_scan", port()), ("gdn_scan split decay", port(split=True))]
+        arms = [("core+post_cast", core), ("gdn_scan", port())]
+        arms += [(f"gdn_scan {decay} decay", port(decay=decay)) for decay in ("split", "matmul")]
         arms += [(f"gdn_scan nv {nv} nbuf {nbuf}", port(nv, nbuf)) for nv in (1, 2) for nbuf in (2, 3, 4)]
         for name, arm in arms + arms[:2]:
             try:
@@ -215,14 +217,15 @@ def _serial_fp64(q, k, v, g, beta, s0):
 @pytest.mark.timeout(1800)
 @pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
 @pytest.mark.parametrize("device_params", [GDN_DEVICE_PARAMS], indirect=True)
-def test_gdn_scan_split_accuracy(mesh_device, record_property):
-    """W48: the split decay (default) against an fp64 serial recurrence over 4 x 8192 rows (the span size, the state
-    carried between launches in place), with slowly decaying heads (per-row decay 1 - 1e-5 .. 1 - 1e-2: long memory,
-    where the matmul decay's 10-bit operand truncation compounds). The split's relative error of o (the last 256 rows)
-    and the final state must stay under 0.006 and at least 2x below the matmul decay's.  The split leaves a flat floor
-    (~0.003-0.004 here: the other scan / prep matmul operands still go through the FPU's 10-bit truncation, which does
-    not compound), so on these synthetic inputs the gap is ~3x (first run 2026-11-26: split o 0.00374 state 0.00306,
-    matmul o 0.01068 state 0.01006); on the oracle's layer-4 inputs at 32k it is ~50x (0.0016 vs 0.0925)."""
+def test_gdn_scan_decay_accuracy(mesh_device, record_property):
+    """The three state decays against an fp64 serial recurrence over 4 x 8192 rows (the span size, the state carried
+    between launches in place), with slowly decaying heads (per-row decay 1 - 1e-5 .. 1 - 1e-2), concentrated keys and
+    small beta: long memory, where the matmul decay's 10-bit operand truncation compounds. After each launch: the
+    relative error of o (that launch's last 256 rows) and of the state. The exact decays (sfpu, the default, W49; split,
+    W48) leave a flat floor (the other scan / prep matmul operands still go through the FPU's 10-bit truncation, which
+    does not compound); the matmul decay grows with depth. Bars: sfpu under 0.006 at every depth, no worse than split
+    + 10 %, at least 2x below matmul at 32k, and flat (32k within 1.5x of 8k); matmul must grow (32k over 1.5x of 8k:
+    the test still sees the drift it guards against)."""
 
     if TP_SIZE != 2 and TP_SIZE != 1:
         pytest.skip("gdn_scan serves TP1 / TP2 head counts")
@@ -230,22 +233,35 @@ def test_gdn_scan_split_accuracy(mesh_device, record_property):
     rows, launches = 8192, 4
     gen = torch.Generator().manual_seed(4848)
     total = rows * launches
-    q = torch.randn(HEADS, total, DIM, generator=gen)
-    k = torch.randn(HEADS, total, DIM, generator=gen)
+    # Keys / queries concentrated around a per-head direction (|mean key| ~0.9, as in the model's slow heads) and small
+    # write strengths (beta ~0.02): the delta rule's erase then rarely touches most of the state, so the memory is
+    # long and a per-chunk decay error compounds (isotropic keys with beta ~0.3 forget within a few hundred rows).
+    mu = torch.randn(HEADS, 1, DIM, generator=gen)
+    mu = 2.0 * mu / mu.norm(dim=-1, keepdim=True)
+    q = mu + torch.randn(HEADS, total, DIM, generator=gen) / DIM**0.5
+    k = mu + torch.randn(HEADS, total, DIM, generator=gen) / DIM**0.5
     q = (q / q.norm(dim=-1, keepdim=True)).bfloat16().float()
     q = (q * slab.QK_SCALE).bfloat16().float()
     k = (k / k.norm(dim=-1, keepdim=True)).bfloat16().float()
     v = torch.randn(HEADS, total, DIM, generator=gen).bfloat16().float()
     rate = torch.logspace(-5, -2, HEADS)[:, None] * torch.exp(0.5 * torch.randn(HEADS, total, generator=gen))
     g = -rate
-    beta = torch.sigmoid(torch.randn(HEADS, total, generator=gen) - 1.0)
-    ref_o, ref_s = _serial_fp64(q, k, v, g, beta, torch.zeros(HEADS, DIM, DIM))
+    beta = torch.sigmoid(torch.randn(HEADS, total, generator=gen) - 4.0)
+    ref_o, ref_s = [], []
+    state = torch.zeros(HEADS, DIM, DIM)
+    for launch in range(launches):
+        span = slice(launch * rows, (launch + 1) * rows)
+        o_l, state = _serial_fp64(q[:, span], k[:, span], v[:, span], g[:, span], beta[:, span], state)
+        ref_o.append(o_l[:, -256:])
+        ref_s.append(state.clone())
     tiles = chunk_constant_tiles()
     constants = tuple(_upload(mesh, tiles[n], ttnn.float32) for n in ("eye", "tril", "ones", "masks"))
     chunks = rows // TILE
+    rel = lambda a, b: float((a.double() - b).norm() / b.norm())  # noqa: E731
     errors = {}
-    for split in (True, False):
+    for decay in gdn_scan.DECAY_MODES:
         state = _upload(mesh, torch.zeros(HEADS, DIM, DIM), ttnn.float32)
+        errors[decay] = []
         for launch in range(launches):
             span = slice(launch * rows, (launch + 1) * rows)
             q_c = _upload(mesh, q[:, span].reshape(HEADS, chunks, TILE, DIM), ttnn.bfloat16)
@@ -258,16 +274,114 @@ def test_gdn_scan_split_accuracy(mesh_device, record_property):
             )
             gdn_scan.run(
                 q_c, k_c, v_flat, g_t, beta_t, *constants, state, o, state, scale=slab.QK_SCALE, o_bf16=False,
-                split=split,
+                decay=decay,
             )
-        got_o = _download(o).reshape(HEADS, rows, DIM)[:, -256:]
-        got_s = _download(state)
-        rel = lambda a, b: float((a.double() - b).norm() / b.norm())  # noqa: E731
-        errors[split] = (rel(got_o, ref_o[:, -256:]), rel(got_s, ref_s))
-        label = "split" if split else "matmul"
-        logger.info(f"TP{TP_SIZE} gdn_scan {label} decay over {total} rows: o rel {errors[split][0]:.5f} "
-                    f"state rel {errors[split][1]:.5f}")
-        record_property(f"{label}_o_rel", errors[split][0])
-        record_property(f"{label}_state_rel", errors[split][1])
-    assert max(errors[True]) < 0.006
-    assert errors[True][0] * 2 < errors[False][0] and errors[True][1] * 2 < errors[False][1]
+            got_o = _download(o).reshape(HEADS, rows, DIM)[:, -256:]
+            errors[decay].append((rel(got_o, ref_o[launch]), rel(_download(state), ref_s[launch])))
+        for launch, (eo, es) in enumerate(errors[decay]):
+            depth = (launch + 1) * rows
+            logger.info(f"TP{TP_SIZE} gdn_scan {decay} decay at {depth} rows: o rel {eo:.5f} state rel {es:.5f}")
+            record_property(f"{decay}_{depth}_o_rel", eo)
+            record_property(f"{decay}_{depth}_state_rel", es)
+    sfpu, split, matmul = (errors[d] for d in ("sfpu", "split", "matmul"))
+    for i in range(2):  # o, state
+        assert max(e[i] for e in sfpu) < 0.006
+        assert sfpu[-1][i] <= 1.1 * split[-1][i] + 1e-4
+        assert sfpu[-1][i] * 2 < matmul[-1][i]
+        assert sfpu[-1][i] < 1.5 * sfpu[0][i]
+        assert matmul[-1][i] > 1.5 * matmul[0][i]
+
+
+_SEGMENTATIONS = ((8192,), (2048, 2048, 2048, 2048), (2048, 6144), (6144, 2048))
+
+
+@run_for_blackhole()
+@pytest.mark.timeout(1800)
+@pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
+@pytest.mark.parametrize("device_params", [GDN_DEVICE_PARAMS], indirect=True)
+def test_gdn_scan_segmentation_bitwise(mesh_device, record_property):
+    """The same 8192 rows cut into different calls (the fp32 state carried between them in DRAM, as the span path,
+    the per-pass core path and a prefix-cache restore do) give bitwise the same o and final state, on the port (default
+    decay) and on the core op (gdn_slab_rows.chunk), and the two agree with each other. A call must read its carried
+    state exactly: any rounding of the state at a call boundary (or a decay that differs between the port and the core
+    op) makes the result depend on where the calls were cut. Pinned to the default decay (sfpu). W48's split decay
+    fails this (it reads the carried state's low part as zero in each call's first chunk: o differs by up to 5e-4, the
+    state by 2e-3), and so does matmul against the core op."""
+
+    if TP_SIZE != 2 and TP_SIZE != 1:
+        pytest.skip("gdn_scan serves TP1 / TP2 head counts")
+    mesh = mesh_device
+    total = 8192
+    gen = torch.Generator().manual_seed(4949)
+    mu = torch.randn(HEADS, 1, DIM, generator=gen)
+    mu = 2.0 * mu / mu.norm(dim=-1, keepdim=True)
+    q = mu + torch.randn(HEADS, total, DIM, generator=gen) / DIM**0.5
+    k = mu + torch.randn(HEADS, total, DIM, generator=gen) / DIM**0.5
+    q = (q / q.norm(dim=-1, keepdim=True) * slab.QK_SCALE).bfloat16().float()
+    k = (k / k.norm(dim=-1, keepdim=True)).bfloat16().float()
+    v = torch.randn(HEADS, total, DIM, generator=gen).bfloat16().float()
+    g = -torch.logspace(-5, -1, HEADS)[:, None] * torch.exp(0.5 * torch.randn(HEADS, total, generator=gen))
+    beta = torch.sigmoid(torch.randn(HEADS, total, generator=gen) - 2.0)
+    s0 = torch.randn(HEADS, DIM, DIM, generator=gen) * 0.05
+    tiles = chunk_constant_tiles()
+    constants = tuple(_upload(mesh, tiles[n], ttnn.float32) for n in ("eye", "tril", "ones", "masks"))
+
+    def run(arm, cuts):
+        state = _upload(mesh, s0[None], ttnn.float32)  # [1, H, K, V], as the span body carries it
+        state3 = ttnn.reshape(state, (HEADS, DIM, DIM))  # the same buffer, as the port takes it
+        outs, start = [], 0
+        for rows in cuts:
+            span = slice(start, start + rows)
+            chunks = rows // TILE
+            q_c = _upload(mesh, q[:, span].reshape(HEADS, chunks, TILE, DIM), ttnn.bfloat16)
+            k_c = _upload(mesh, k[:, span].reshape(HEADS, chunks, TILE, DIM), ttnn.bfloat16)
+            v_t = _upload(mesh, v[:, span].permute(1, 0, 2).reshape(1, rows, HEADS * DIM), ttnn.bfloat16)
+            g_t = _upload(mesh, g[:, span].T.reshape(1, rows, HEADS).contiguous(), ttnn.float32)
+            beta_t = _upload(mesh, beta[:, span].T.reshape(1, rows, HEADS).contiguous(), ttnn.float32)
+            if arm == "core":
+                o, _final = slab.chunk(
+                    q_c, k_c, v_t, g_t, beta_t, state, constants, rows_total=rows, final_in_place=True
+                )
+            else:
+                o = ttnn.allocate_tensor_on_device(
+                    ttnn.Shape([HEADS, chunks, TILE, DIM]),
+                    ttnn.float32,
+                    ttnn.TILE_LAYOUT,
+                    mesh,
+                    ttnn.DRAM_MEMORY_CONFIG,
+                )
+                gdn_scan.run(
+                    q_c,
+                    k_c,
+                    v_t,
+                    g_t,
+                    beta_t,
+                    *constants,
+                    state3,
+                    o,
+                    state3,
+                    scale=slab.QK_SCALE,
+                    o_bf16=False,
+                    decay=gdn_scan.DEFAULT_DECAY,
+                )
+            outs.append(_download(o).reshape(HEADS, rows, DIM))
+            start += rows
+        return torch.cat(outs, dim=1), _download(state).reshape(HEADS, DIM, DIM)
+
+    ref_o, ref_s = run("port", _SEGMENTATIONS[0])
+    ok = True
+    for arm in ("port", "core"):
+        for cuts in _SEGMENTATIONS:
+            if arm == "port" and cuts == _SEGMENTATIONS[0]:
+                continue
+            got_o, got_s = run(arm, cuts)
+            label = f"{arm} {'+'.join(map(str, cuts))}"
+            for what, a, b in (("o", got_o, ref_o), ("final state", got_s, ref_s)):
+                same = torch.equal(_bits(a), _bits(b))
+                diff = (a - b).abs().max().item()
+                logger.info(
+                    f"TP{TP_SIZE} gdn_scan segmentation {label} vs port 8192: {what} bitwise {same} (max {diff:.3e})"
+                )
+                record_property(f"{label}_{what}".replace(" ", "_"), same)
+                ok = ok and same
+    assert ok

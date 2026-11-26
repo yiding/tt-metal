@@ -30,6 +30,7 @@
 #include "api/compute/copy_dest_values.h"
 #endif
 #include "api/dataflow/circular_buffer.h"
+#include "../dataflow/chunk_gdn_handoff.hpp"
 
 // GDN_HOIST_RECONFIG (a per-kernel define, set by the fused factory on the producer compute
 // kernel only): hoist the packer/unpacker format reconfigs out of the WY hot path (invert16 /
@@ -220,12 +221,29 @@ template <VectorMode Mode = VectorMode::RC>
 // Ct == 1 forward-substitution build, the only one that defines GDN_EXACT_DL.
 inline constexpr uint32_t kCbDlExact = 27;
 #endif
+// qwen38 W49 (GDN_SFPU_DECAY, the core op's current form): dl is packed into its own output CB o_dl (column 0, every
+// row; the scan reads element (0, 0) as a scalar) instead of as o_fac's extra tile Ct, which then has Ct tiles.
+#ifdef GDN_SFPU_DECAY
+inline constexpr uint32_t kFacDlTiles = 0;
+#else
+inline constexpr uint32_t kFacDlTiles = 1;  // dl rides as o_fac's tile Ct (pp_dl builds dl*I from it)
+#endif
 template <bool ColExp = false, bool EarlyPush = false>
 inline void decay_all(
-    uint32_t tril, uint32_t ones, uint32_t g, uint32_t o_decay, uint32_t o_exp, uint32_t o_fac, uint32_t Ct) {
+    uint32_t tril,
+    uint32_t ones,
+    uint32_t g,
+    uint32_t o_decay,
+    uint32_t o_exp,
+    uint32_t o_fac,
+    [[maybe_unused]] uint32_t o_dl,
+    uint32_t Ct) {
     CircularBuffer(o_decay).reserve_back(Ct);
     CircularBuffer(o_exp).reserve_back(Ct);
-    CircularBuffer(o_fac).reserve_back(Ct + 1);
+    CircularBuffer(o_fac).reserve_back(Ct + kFacDlTiles);
+#ifdef GDN_SFPU_DECAY
+    CircularBuffer(o_dl).reserve_back(1);
+#endif
 #ifdef GDN_EXACT_DL
     CircularBuffer(kCbDlExact).reserve_back(1);
 #endif
@@ -258,9 +276,13 @@ inline void decay_all(
         pack_tile(3, o_exp, i);
         pack_tile(1, o_fac, i);
         if (i + 1 == Ct) {
+#ifdef GDN_SFPU_DECAY
+            pack_tile(2, o_dl, 0);
+#else
             // pack_tile fills o_fac in call order, whatever index it is given: dl is its last tile, so it is taken
             // from the last window.
             pack_tile(2, o_fac, Ct);
+#endif
 #ifdef GDN_EXACT_DL
             pack_tile(2, kCbDlExact, 0);  // qwen38 W48: dl again, for dl_tile_exact's exact (unpack-to-DEST) read
 #endif
@@ -271,7 +293,10 @@ inline void decay_all(
         CircularBuffer(o_decay).push_back(Ct);
     }
     CircularBuffer(o_exp).push_back(Ct);
-    CircularBuffer(o_fac).push_back(Ct + 1);
+    CircularBuffer(o_fac).push_back(Ct + kFacDlTiles);
+#ifdef GDN_SFPU_DECAY
+    CircularBuffer(o_dl).push_back(1);
+#endif
 #ifdef GDN_EXACT_DL
     CircularBuffer(kCbDlExact).push_back(1);
 #endif
@@ -842,6 +867,9 @@ struct GdnScanCbs {
 #ifdef GDN_SPLIT_DECAY
     uint32_t dlhi, dllo;  // qwen38 W48: dl's exact split (one tile each, compute-only)
 #endif
+#ifdef GDN_SFPU_DECAY
+    uint32_t sview;  // qwen38 W49: the state's unpack-to-DEST view (gdn_handoff::kCbStateView): no data of its own
+#endif
 };
 #ifdef GDN_SPLIT_DECAY
 inline constexpr uint32_t kNoLo = 0xFFFFFFFFu;
@@ -927,7 +955,7 @@ inline void prep_chunk(const GdnPrepCbs& cb, uint32_t scale_bits, uint32_t eps_b
         GDN_ZONE("pp_decay");
         // ---- P2: decay = tril@g, decay_exp, decayfac = exp(g_sum - decay), dl = exp(g_sum): one DST pass;
         // then decay_row ----
-        decay_all<kCt1Sfpu, kCt1Sfpu>(cb.tril, cb.ones, cb.g, cb.decay, cb.decay_exp, cb.decayfac, ct);
+        decay_all<kCt1Sfpu, kCt1Sfpu>(cb.tril, cb.ones, cb.g, cb.decay, cb.decay_exp, cb.decayfac, cb.dl, ct);
         WAIT(cb.decay, Ct);  // decay_exp / decayfac are waited for at pp_kd / pp_kdec
         POP(cb.g, Ct);
         transpose_col(cb.decay, cb.scr1, ct);  // decay_row in scr1
@@ -1079,11 +1107,15 @@ inline void prep_chunk(const GdnPrepCbs& cb, uint32_t scale_bits, uint32_t eps_b
     }
     {
         GDN_ZONE("pp_kdec");
-        WAIT(cb.decayfac, Ct + 1);
+        WAIT(cb.decayfac, Ct + kFacDlTiles);
         bcast_cols_mul(Kk, cb.decayfac, cb.kdec, ct, Kt);  // k * exp(decay_last-decay)
         WAIT(cb.kdec, ck);
         POP(Kk, ck);
+#ifdef GDN_SFPU_DECAY
+        POP(cb.decayfac, Ct);
+#else
         // decayfac[Ct] (dl) is read at pp_dl.
+#endif
         // k_dec_t = transpose(k_dec) [K,C]: transpose each [Ct,Kt] tile block into [Kt,Ct].
         CircularBuffer(cb.kdec_t).reserve_back(Kt * Ct);
         pack_reconfig_data_format(cb.kdec_t);
@@ -1103,6 +1135,9 @@ inline void prep_chunk(const GdnPrepCbs& cb, uint32_t scale_bits, uint32_t eps_b
         POP(cb.kdec, ck);
     }
 
+#ifdef GDN_SFPU_DECAY
+    POP(cb.decay_exp, Ct);  // dl was pushed by decay_all (the scan scales the state by it on the SFPU)
+#else
     {
         GDN_ZONE("pp_dl");
         // ---- dl*I: dl = exp(g_sum) (decayfac's extra tile Ct, the same value in every row of column 0)
@@ -1117,6 +1152,7 @@ inline void prep_chunk(const GdnPrepCbs& cb, uint32_t scale_bits, uint32_t eps_b
         POP(cb.decayfac, Ct + 1);
         POP(cb.decay_exp, Ct);
     }
+#endif  // GDN_SFPU_DECAY
     // u, w, k_dec_t, q_decay, intra, dl remain pushed in their CBs -> prep writer -> DRAM.
     // (They are NOT popped here; the writer drains them per chunk.)
 }
@@ -1246,7 +1282,58 @@ inline void scan_step(const GdnScanCbs& cb, uint32_t cur_S, uint32_t dst) {
         POP(cb.qdecay, ck);
         POP(cb.intra, cc);
     }
-#ifdef GDN_SPLIT_DECAY
+#if defined(GDN_SFPU_DECAY)
+    // qwen38 W49 (QWEN38_GDN_SCAN_DECAY=sfpu, the default): the core op's state decay, verbatim.
+    // S_new = dl * S + k_dec_t @ v_new -> dst (the next chunk's cur_S, or the final state).
+    // The decay runs in DEST, exactly: S is unpacked straight into DEST as fp32 through the sview CB (pointed at
+    // cur_S's tiles), scaled by the scalar dl on the SFPU (one fp32 multiply per element), and the k_dec_t @ v_new
+    // products accumulate onto it. A matmul form (dl*I) @ S would read dl and S as FPU operands, whose fp32 mantissa
+    // the FPU truncates to 10 bits: up to 2^-10 of extra decay every chunk, compounding with depth.
+    // dl is the exact fp32 exp(g_sum) at element kDlElem of the dl tile, read once by the unpack thread and handed
+    // to the math thread as a scalar.
+    {
+        GDN_ZONE("st_snew");
+        WAIT(cb.kdec_t, kc);
+        WAIT(cb.dl, 1);
+        const uint32_t dl_bits = CircularBuffer(cb.dl).read_tile_value(0, gdn_handoff::kDlElem);
+        // The view reads at cur_S's read pointer (the unpack thread's copy of the CB interface is the one the
+        // unpacker addresses tiles from).
+        UNPACK((get_local_cb_interface(cb.sview).fifo_rd_ptr = get_local_cb_interface(cur_S).fifo_rd_ptr));
+        CircularBuffer(dst).reserve_back(kv);
+        for (uint32_t t0 = 0; t0 < kv; t0 += kDstTiles) {
+            const uint32_t nb = (kv - t0 < kDstTiles) ? (kv - t0) : kDstTiles;
+            reconfig_data_format_srca(cb.sview);  // unpack-to-DEST fp32
+            copy_init(cb.sview);
+            tile_regs_acquire();
+            for (uint32_t j = 0; j < nb; j++) {
+                copy_tile(cb.sview, t0 + j, j);  // DST[j] = S tile, exact fp32
+            }
+            binop_with_scalar_tile_init();
+            for (uint32_t j = 0; j < nb; j++) {
+                mul_unary_tile(j, dl_bits);  // DST[j] = dl * S
+            }
+            reconfig_data_format_srca(cb.vnew);  // back to the matmul operands' format (TF32 srcA)
+            matmul_init(cb.kdec_t, cb.vnew, 0);
+            for (uint32_t j = 0; j < nb; j++) {
+                const uint32_t t = t0 + j;
+                const uint32_t mi = t / Vt;
+                const uint32_t ni = t - mi * Vt;
+                for (uint32_t kc_ = 0; kc_ < Ct; kc_++) {
+                    matmul_tiles(cb.kdec_t, cb.vnew, mi * Ct + kc_, kc_ * Vt + ni, j);  // DST[j] += k_dec_t @ v_new
+                }
+            }
+            tile_regs_commit();
+            tile_regs_wait();
+            for (uint32_t j = 0; j < nb; j++) {
+                pack_tile(j, dst, t0 + j);
+            }
+            tile_regs_release();
+        }
+        CircularBuffer(dst).push_back(kv);
+        POP(cb.kdec_t, kc);
+        POP(cb.dl, 1);
+    }
+#elif defined(GDN_SPLIT_DECAY)
     // qwen38 W48 (QWEN38_GDN_SCAN_DECAY=split): the state decay without operand truncation. The FPU reads fp32 matmul
     // operands with a 10-bit mantissa, truncated toward zero, so (dl*I) @ S shrank both dl and S by up to 2^-10 every
     // chunk: a systematic extra decay that compounds over the depth (the 32k drift). Here dl and S each enter as a
@@ -1383,7 +1470,7 @@ inline void scan_step(const GdnScanCbs& cb, uint32_t cur_S, uint32_t dst) {
         POP(cb.kdec_t, kc);
         POP(cb.dl, 1);
     }
-#endif  // GDN_SPLIT_DECAY
+#endif  // GDN_SFPU_DECAY / GDN_SPLIT_DECAY
     // v_new and the input state fed both blocks; release them once everything is packed.
     POP(cb.vnew, cv);
     POP(cur_S, kv);

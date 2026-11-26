@@ -249,7 +249,7 @@ def case_moe_slab_reduce(h: Harness, *, rows=512):
     )
 
 
-def case_gdn_scan(h: Harness, *, chunks=64, split=None):
+def case_gdn_scan(h: Harness, *, chunks=64, decay=None):
     from models.demos.blackhole.qwen38_flash_next.ttnn.fused import gdn_post_rows, gdn_scan as m
 
     heads, dim, T = gdn_post_rows.HEADS, 128, chunks * 32
@@ -262,7 +262,7 @@ def case_gdn_scan(h: Harness, *, chunks=64, split=None):
     eye, tril, ones, masks = (h.t((1, 1, 32, 32), f32) for _ in range(4))
     state = h.t((heads, dim, dim), f32)
     m.run(q_c, k_c, v, g, beta, eye, tril, ones, masks, state, h.t((heads, chunks, 32, dim)), state, scale=dim**-0.5, nv=2,
-          split=split)
+          decay=decay)
 
 
 def case_qsa_pages(h: Harness, *, rows=2048, width=512, page_size=256, device_position=False):
@@ -303,7 +303,8 @@ CASES = {
     "moe_slab_reduce-512": lambda h: case_moe_slab_reduce(h, rows=512),
     "gdn_scan-2048": lambda h: case_gdn_scan(h, chunks=64),
     "gdn_scan-8192": lambda h: case_gdn_scan(h, chunks=256),
-    "gdn_scan-2048-matmul-decay": lambda h: case_gdn_scan(h, chunks=64, split=False),
+    "gdn_scan-2048-matmul-decay": lambda h: case_gdn_scan(h, chunks=64, decay="matmul"),
+    "gdn_scan-2048-split-decay": lambda h: case_gdn_scan(h, chunks=64, decay="split"),
 }
 
 

@@ -6,8 +6,8 @@
 // Compile-time args: 0 rows; then TensorAccessorArgs of state and out; named: value_heads (the device's value heads,
 // 12 at TP4) and split (W32: S > 1 = this core is part `part` of an item split over S cores by value-column tiles; it
 // writes its state and output columns and sends its read-out tiles (cb_oown) to every part's cb_og, raising their
-// semaphore 0).  Runtime args: 0 state, 1 out addresses, then items, then (lane, head) pairs; S > 1: then the part and
-// the S parts' NoC (x, y).
+// semaphore gather_sem).  Runtime args: 0 state, 1 out addresses, then items, then (lane, head) pairs; S > 1: then the
+// part and the S parts' NoC (x, y).
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
@@ -25,6 +25,8 @@ constexpr uint32_t split = get_named_compile_time_arg_val("split");
 // value core of its qk head and raise their semaphore 0 (roles 0 / 1: the item's state and output, as before)
 constexpr uint32_t role = get_named_compile_time_arg_val("role");
 constexpr uint32_t cb_qrow = 15, cb_krow = 16;
+// the parts' read-out gather semaphore (0 in the one-core-per-item program, 1 in the q/k-core form)
+constexpr uint32_t gather_sem = get_named_compile_time_arg_val("gather_sem");
 constexpr uint32_t head_tiles = 4, head_state_tiles = 16;
 constexpr uint32_t col_tiles = head_tiles / split, local_state_tiles = head_tiles * col_tiles;
 constexpr uint32_t bf16_tile_bytes = 2048, fp32_tile_bytes = 4096, face_bytes = 512, half_row_bytes = 32;
@@ -42,24 +44,26 @@ void kernel_main() {
     const auto out = TensorAccessor(out_args, out_addr);
     const Noc noc;
     if constexpr (role == 2) {
-        // args after the item count: lane, qk head, which (0 q, 1 k), then the value cores' NoC (x, y)
+        // args after the item count: lane (unused), qk head, which (0 q, 1 k), the destination count, then the value
+        // cores' NoC (x, y): its qk head's value heads on every lane (D4: the q / k tile holds every lane's row, so
+        // one q/k core serves all lanes)
         const uint32_t which = get_arg_val<uint32_t>(arg + 2);
-        constexpr uint32_t repeat = value_heads / get_named_compile_time_arg_val("qk_heads");
+        const uint32_t dests = get_arg_val<uint32_t>(arg + 3);
         // every core of the program places its CBs at the same addresses: the local bases are the destinations'
         const uint32_t dest_l1 = which ? CircularBuffer(cb_krow).get_write_ptr() : CircularBuffer(cb_qrow).get_write_ptr();
         CircularBuffer(cb_qrow).wait_front(head_tiles);
-        for (uint32_t d = 0; d < repeat; ++d) {
+        for (uint32_t d = 0; d < dests; ++d) {
             noc.async_write(
                 CoreLocalMem<uint32_t>(CircularBuffer(cb_qrow).get_read_ptr()),
                 UnicastEndpoint{},
                 head_tiles * fp32_tile_bytes,
                 {},
-                {.noc_x = get_arg_val<uint32_t>(arg + 3 + 2 * d), .noc_y = get_arg_val<uint32_t>(arg + 4 + 2 * d), .addr = dest_l1});
+                {.noc_x = get_arg_val<uint32_t>(arg + 4 + 2 * d), .noc_y = get_arg_val<uint32_t>(arg + 5 + 2 * d), .addr = dest_l1});
         }
         noc.async_write_barrier();
         Semaphore<> landed(0);
-        for (uint32_t d = 0; d < repeat; ++d) {
-            landed.up(noc, get_arg_val<uint32_t>(arg + 3 + 2 * d), get_arg_val<uint32_t>(arg + 4 + 2 * d), 1);
+        for (uint32_t d = 0; d < dests; ++d) {
+            landed.up(noc, get_arg_val<uint32_t>(arg + 4 + 2 * d), get_arg_val<uint32_t>(arg + 5 + 2 * d), 1);
         }
         noc.async_atomic_barrier();
         CircularBuffer(cb_qrow).pop_front(head_tiles);
@@ -78,7 +82,7 @@ void kernel_main() {
             CircularBuffer(cb_oown).wait_front(col_tiles);
             const uint32_t gather_offset = col0 * bf16_tile_bytes;
             const uint32_t gather_l1 = CircularBuffer(cb_og).get_write_ptr() + gather_offset;
-            Semaphore<> landed(0);
+            Semaphore<> landed(gather_sem);
             for (uint32_t p = 0; p < split; ++p) {
                 const uint32_t x = get_arg_val<uint32_t>(part_arg + 1 + 2 * p);
                 const uint32_t y = get_arg_val<uint32_t>(part_arg + 2 + 2 * p);

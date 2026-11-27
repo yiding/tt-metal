@@ -45,6 +45,8 @@ constexpr uint32_t cb_vread = 22, cb_deltab = 23, cb_snew = 24, cb_outs = 25, cb
 constexpr uint32_t cb_obf = cb_convsum, cb_nrmw = cb_sq, cb_nrm = cb_unit, cb_sig = cb_vread, cb_sqo = cb_deltab;
 
 constexpr uint32_t cb_og = 28, cb_oown = 29;
+// D4: a value core's (role 1) sigmoid(z), computed ahead of the recurrence (fp32, as cb_sig)
+constexpr uint32_t cb_sigz = 30;
 constexpr uint32_t head_tiles = 4;  // 128 / 32
 constexpr uint32_t split = get_named_compile_time_arg_val("split");
 // W36 q/k cores (role, as the reader): 0 = q, k and v here; 1 = a value core (v here, q / k rows land in cb_qrow /
@@ -58,6 +60,7 @@ constexpr uint32_t cb_ostat = split > 1 ? cb_og : cb_convsum;
 // the read-out's own tiles: cb_obf at S = 1; at S > 1 a CB only the writer consumes (cb_convsum's pages were consumed
 // by this thread during the conv: the writer's read pointer never followed them)
 constexpr uint32_t cb_oout = split > 1 ? cb_oown : cb_convsum;
+constexpr uint32_t cb_gsig = role == 1 ? cb_sigz : cb_sig;  // the gated norm's sigmoid(z) tiles
 constexpr uint32_t eps_bits = 0x358637BD;       // 1e-6f: l2 norm eps and RMS_NORM_EPS
 constexpr uint32_t qk_scale_bits = 0x3DB504F3;  // 128^-0.5
 constexpr uint32_t one_bits = 0x3F800000, twenty_bits = 0x41A00000;
@@ -261,14 +264,11 @@ ALWI void gate_scalars() {
 
 // S' = S * decay; v_read = k S'; delta_b = ((v - v_read) * mask) * beta; S_new = S' + k^T delta_b; o = (q S_new) *
 // 128^-0.5.
-ALWI void recurrence() {
+// The decay half (S' = S * decay into cb_sdec / cb_sdecc): needs only the state and the decay, so the value cores
+// (role 1) run it before the q / k rows land.
+ALWI void recurrence_decay() {
     CircularBuffer(cb_state).wait_front(head_state_tiles);
     CircularBuffer(cb_decay).wait_front(1);
-    CircularBuffer(cb_beta).wait_front(1);
-    CircularBuffer(cb_mask).wait_front(1);
-    CircularBuffer(cb_krow).wait_front(head_tiles);
-    CircularBuffer(cb_qrow).wait_front(head_tiles);
-    CircularBuffer(cb_qkv).wait_front(col_tiles);  // v (this part's tiles)
 
     reconfig_data_format_srca(cb_state);
     copy_init(cb_state);
@@ -294,6 +294,14 @@ ALWI void recurrence() {
     }
     CircularBuffer(cb_sdec).push_back(head_state_tiles);
     CircularBuffer(cb_sdecc).push_back(head_state_tiles);
+}
+
+ALWI void recurrence_rest() {
+    CircularBuffer(cb_beta).wait_front(1);
+    CircularBuffer(cb_mask).wait_front(1);
+    CircularBuffer(cb_krow).wait_front(head_tiles);
+    CircularBuffer(cb_qrow).wait_front(head_tiles);
+    CircularBuffer(cb_qkv).wait_front(col_tiles);  // v (this part's tiles)
     CircularBuffer(cb_sdec).wait_front(head_state_tiles);
     CircularBuffer(cb_sdecc).wait_front(head_state_tiles);
 
@@ -422,13 +430,34 @@ ALWI void recurrence() {
     CircularBuffer(cb_qrow).pop_front(head_tiles);
 }
 
+// sigmoid(z) (fp32) for this part's columns -> sig_cb: inside the gated norm (roles 0 / 2), ahead of the recurrence
+// on a value core (role 1: cb_sigz, its own CB, so it does not hold the recurrence's cb_vread pages)
+ALWI void sigmoid_z(uint32_t sig_cb) {
+    CircularBuffer(cb_z).wait_front(col_tiles);
+    reconfig_data_format_srca(cb_z);
+    copy_init(cb_z);
+    sigmoid_tile_init<false>();
+    pack_reconfig_data_format(sig_cb);
+    CircularBuffer(sig_cb).reserve_back(col_tiles);
+    for (uint32_t j = 0; j < col_tiles; ++j) {
+        tile_regs_acquire();
+        copy_tile(cb_z, j, 0);
+        sigmoid_tile<VectorMode::RC, false>(0);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_tile(0, sig_cb);
+        tile_regs_release();
+    }
+    CircularBuffer(sig_cb).push_back(col_tiles);
+    CircularBuffer(cb_z).pop_front(col_tiles);
+}
+
 // gated = bf16(bf16(w * bf16(o * rsqrt(mean(o^2) + eps))) * sigmoid(z)), for this part's columns (the statistic over
 // all four read-out tiles of cb_ostat; at S > 1 the own tiles come from cb_og too, the same bf16 bits).
 ALWI void gated_norm(uint32_t col0) {
     // S > 1: cb_oout (this part's read-out) is the writer's to send and pop; cb_og is pushed once every part's landed
     CircularBuffer(cb_ostat).wait_front(head_tiles);
     CircularBuffer(cb_w).wait_front(col_tiles);
-    CircularBuffer(cb_z).wait_front(col_tiles);
 
     reconfig_data_format(cb_ostat, cb_ostat);
     mul_init(cb_ostat, cb_ostat);
@@ -500,25 +529,12 @@ ALWI void gated_norm(uint32_t col0) {
     CircularBuffer(cb_nrmw).push_back(col_tiles);
     CircularBuffer(cb_nrm).pop_front(col_tiles);
 
-    reconfig_data_format_srca(cb_z);
-    copy_init(cb_z);
-    sigmoid_tile_init<false>();
-    pack_reconfig_data_format(cb_sig);
-    CircularBuffer(cb_sig).reserve_back(col_tiles);
-    for (uint32_t j = 0; j < col_tiles; ++j) {
-        tile_regs_acquire();
-        copy_tile(cb_z, j, 0);
-        sigmoid_tile<VectorMode::RC, false>(0);
-        tile_regs_commit();
-        tile_regs_wait();
-        pack_tile(0, cb_sig);
-        tile_regs_release();
+    if constexpr (role != 1) {
+        sigmoid_z(cb_sig);
     }
-    CircularBuffer(cb_sig).push_back(col_tiles);
-    CircularBuffer(cb_z).pop_front(col_tiles);
 
     CircularBuffer(cb_nrmw).wait_front(col_tiles);
-    CircularBuffer(cb_sig).wait_front(col_tiles);
+    CircularBuffer(cb_gsig).wait_front(col_tiles);
     pack_reconfig_data_format(cb_outg);
     CircularBuffer(cb_outg).reserve_back(col_tiles);
     mul_binary_tile_init();
@@ -527,9 +543,9 @@ ALWI void gated_norm(uint32_t col0) {
         reconfig_data_format_srca(cb_nrmw);
         copy_init(cb_nrmw);
         copy_tile(cb_nrmw, j, 0);
-        reconfig_data_format_srca(cb_sig);
-        copy_init(cb_sig);
-        copy_tile(cb_sig, j, 1);
+        reconfig_data_format_srca(cb_gsig);
+        copy_init(cb_gsig);
+        copy_tile(cb_gsig, j, 1);
         mul_binary_tile(0, 1, 0);
         tile_regs_commit();
         tile_regs_wait();
@@ -538,7 +554,7 @@ ALWI void gated_norm(uint32_t col0) {
     }
     CircularBuffer(cb_outg).push_back(col_tiles);
     CircularBuffer(cb_nrmw).pop_front(col_tiles);
-    CircularBuffer(cb_sig).pop_front(col_tiles);
+    CircularBuffer(cb_gsig).pop_front(col_tiles);
 }
 }  // namespace
 
@@ -546,9 +562,27 @@ void kernel_main() {
     const uint32_t items = get_arg_val<uint32_t>(0);
     const uint32_t col0 = split > 1 ? get_arg_val<uint32_t>(1) * col_tiles : 0;
     compute_kernel_hw_startup(cb_s, cb_t, cb_convsum);
-    CircularBuffer(cb_scaler).wait_front(2);  // reader-built: tile 0 = 1.0 (sums), tile 1 = 1/128 (means)
+    if constexpr (role == 0) {
+        CircularBuffer(cb_scaler).wait_front(2);  // reader-built: tile 0 = 1.0 (sums), tile 1 = 1/128 (means)
+    }
 
     for (uint32_t item = 0; item < items; ++item) {
+        if constexpr (role == 1) {
+            // D4: a value core's own work ahead of the q / k rows, in the order its inputs land (the reader sends a / b
+            // and the gate constants first, then the v conv groups, then z and the state); every step's arithmetic is
+            // unchanged (each writes its own CBs)
+            gate_scalars();
+            conv_silu();
+            CircularBuffer(cb_p).pop_front(qkv_tiles);
+            CircularBuffer(cb_s).pop_front(3 * qkv_tiles);
+            CircularBuffer(cb_t).pop_front(4 * qkv_tiles);
+            sigmoid_z(cb_sigz);
+            recurrence_decay();
+            recurrence_rest();
+            CircularBuffer(cb_scaler).wait_front(2);  // filled by the reader while the state landed
+            gated_norm(col0);
+            continue;
+        }
         {
             CircularBuffer(cb_p).wait_front(1);  // the first tile's group; the conv waits for the rest tile by tile
             CircularBuffer(cb_s).wait_front(3);
@@ -562,6 +596,7 @@ void kernel_main() {
         CircularBuffer(cb_t).pop_front(4 * qkv_tiles);
 
         if constexpr (role == 2) {
+            CircularBuffer(cb_scaler).wait_front(2);  // filled by the reader during the conv
             CircularBuffer(cb_qkv).wait_front(head_tiles);
             {
                 l2_norm(0, cb_qrow);
@@ -582,7 +617,8 @@ void kernel_main() {
             gate_scalars();
         }
         {
-            recurrence();
+            recurrence_decay();
+            recurrence_rest();
         }
         {
             gated_norm(col0);

@@ -91,6 +91,11 @@ SPLITS = (4, 2, 1)
 SPLIT_ENV = "QWEN38_GDN_STEP_SPLIT"
 # fp32 CBs consumed only by copy_tile (exact unpack to DST); matmul, reduce and broadcast operands stay Default
 FP32_COPY_CBS = (5, 7, 18, 19, 21, 22)
+# D4: the q/k-core form's value cores compute sigmoid(z) ahead of the recurrence into a CB of their own (fp32, copied
+# as cb_sig is)
+CB_SIGZ = 30
+QK_GATHER_SEM = 1  # the q/k-core form's split read-out gather (its semaphore 0 counts the q / k rows)
+QK_FP32_COPY_CBS = (*FP32_COPY_CBS, CB_SIGZ)
 
 
 def constant_tiles(mesh, dt_bias, neg_exp_A):
@@ -153,9 +158,18 @@ def qk_cores_from_env() -> bool:
 
 
 def qk_cores_fit(rows: int, heads: int, qk_heads: int, cores: int) -> bool:
-    """The q/k-core form (W36) places one core per (lane, value head) and one per (lane, qk head, q or k)."""
+    """The q/k-core form (W36) places one core per (lane, value head) and one per (qk head, q or k) (D4: one q/k core
+    serves every lane, its tile holding all lanes' rows)."""
 
-    return rows * (heads + 2 * qk_heads) <= cores
+    return rows * heads + 2 * qk_heads <= cores
+
+
+def choose_qk_split(rows: int, heads: int, qk_heads: int, cores: int) -> int:
+    """D4: the q/k-core form's value-column split: 2 at one row where its 2 H value cores and 2 qk-head q/k cores fit
+    (TP2: 48 + 16 of 110), else 1 (the value core's state update and gated norm halve; the gates and the read-out
+    statistic stay whole on each part, as in W32's split)."""
+
+    return 2 if rows == 1 and 2 * heads + 2 * qk_heads <= cores else 1
 
 
 def choose_split(items: int, cores: int, rows: int = 1) -> int:
@@ -168,7 +182,18 @@ def choose_split(items: int, cores: int, rows: int = 1) -> int:
 
 
 def run(
-    projected, older, newest, taps, constants, norm, recurrent, out, *, split: int | None = None, qk: bool | None = None
+    projected,
+    older,
+    newest,
+    taps,
+    constants,
+    norm,
+    recurrent,
+    out,
+    *,
+    split: int | None = None,
+    qk: bool | None = None,
+    qk_split: int | None = None,
 ):
     """The program on explicit tensors (local shapes, one tile row), for the H value heads of ``recurrent`` (the
     geometry, ``gdn_geometry.for_value_heads(H)``; TP4 shapes in brackets): ``projected`` [1,1,rows,P] bf16 (P =
@@ -183,9 +208,11 @@ def run(
     gated norm's statistic. Every output tile's arithmetic is the S = 1 program's (bitwise).
 
     ``qk`` (W36; default ``QWEN38_GDN_STEP_QK``, on): with no split asked for and when it fits the grid
-    (:func:`qk_cores_fit`), the q/k-core form: each (lane, qk head)'s q and k conv + l2 norm run once, on two cores of
-    their own, and are sent to the cores of its value heads (3 per qk head), which keep the v conv, the gates, the state
-    update and the gated norm. Each value's arithmetic is the one-core program's (bitwise)."""
+    (:func:`qk_cores_fit`), the q/k-core form: each qk head's q and k conv + l2 norm run once, on two cores of their
+    own (D4: once for all lanes, whose rows share the tile), and are sent to the cores of its value heads (3 per qk head
+    and lane), which keep the v conv, the gates, the state update and the gated norm. Each value's arithmetic is the
+    one-core program's (bitwise). ``qk_split`` (D4; default :func:`choose_qk_split`) splits its value cores' columns
+    as ``split`` does (1 or 2)."""
 
     rows = fp.rows_of(projected)
     if len(tuple(recurrent.shape)) != 4 or recurrent.dtype != FP32:
@@ -216,13 +243,17 @@ def run(
     if split is None and qk is None:
         qk = qk_cores_from_env()
     if split is None and qk and qk_cores_fit(rows, heads, geometry.qk_heads, grid.x * grid.y):
-        _run_qk(geometry, rows, projected, older, newest, taps, constants, norm, recurrent, out)
+        if qk_split is None:
+            qk_split = choose_qk_split(rows, heads, geometry.qk_heads, grid.x * grid.y)
+        if qk_split not in (1, 2) or rows * heads * qk_split + 2 * geometry.qk_heads > grid.x * grid.y:
+            raise ValueError(f"gdn_step q/k-core split {qk_split} at {rows} rows on a {grid.x}x{grid.y} grid")
+        _run_qk(geometry, rows, projected, older, newest, taps, constants, norm, recurrent, out, qk_split)
         return out
     if split is None:
         split = choose_split(len(items), grid.x * grid.y, rows)
     if split not in SPLITS or (split > 1 and len(items) * split > grid.x * grid.y):
         raise ValueError(f"gdn_step split {split} for {len(items)} items on a {grid.x}x{grid.y} grid")
-    named = {**dict(geometry.named_args()), "split": split, "role": 0}
+    named = {**dict(geometry.named_args()), "split": split, "role": 0, "gather_sem": 0}
     work = fp.split_work(len(items) * split, mesh)
     cores = fp.core_set(work)
     if split > 1:
@@ -292,7 +323,7 @@ def run(
         writer_cta,
         [(w.core, [*writer_addrs, w.count, *pairs(w)]) for w in work],
         defines=defines,
-        named={"value_heads": heads, "qk_heads": geometry.qk_heads, "split": split, "role": 0},
+        named={"value_heads": heads, "qk_heads": geometry.qk_heads, "split": split, "role": 0, "gather_sem": 0},
     )
     compute = fp.compute_kernel(
         COMPUTE,
@@ -312,6 +343,7 @@ def run(
 
 def _cbs(cores):
     cbs = [fp.cb_descriptor(index, dtype, fp.TILE_BYTES[dtype], pages, cores) for index, dtype, pages in CBS]
+    cbs.append(fp.cb_descriptor(CB_SIGZ, FP32, fp.TILE_BYTES[FP32], 4, cores))
     # the new state is read back by the compute (CB_SNEW) and drained by the writer (CB_OUTS): one allocation
     cbs.append(
         ttnn.CBDescriptor(
@@ -326,18 +358,26 @@ def _cbs(cores):
     return cbs
 
 
-def _run_qk(geometry, rows, projected, older, newest, taps, constants, norm, recurrent, out):
+def _run_qk(geometry, rows, projected, older, newest, taps, constants, norm, recurrent, out, split=1):
     """The q/k-core form (W36): value cores first (lane-major, one per (lane, value head)), then the q/k cores (one per
-    (lane, qk head, q | k)). Every CB is declared on every core so a q/k core's cb_qrow / cb_krow base is its value
-    cores' too; a q/k core's writer sends its 4 fp32 rows there and raises their semaphore 0 (two arrivals each)."""
+    (qk head, q | k), serving every lane). Every CB is declared on every core so a q/k core's cb_qrow / cb_krow base is
+    its value cores' too; a q/k core's writer sends its 4 fp32 rows there and raises their semaphore 0 (two arrivals
+    each).
+
+    D4: a value core runs its gates while its v conv groups land (one batch of reads), then sigmoid(z) and the state
+    decay before it waits for the q / k rows; a q/k core issues its four conv groups as one batch. Each step's
+    arithmetic is unchanged (bitwise the W36 program)."""
 
     from .. import gr_read
 
     heads, qk_heads = geometry.value_heads, geometry.qk_heads
     repeat = heads // qk_heads
     mesh = projected.device()
-    values = [(lane, head) for lane in range(rows) for head in range(heads)]
-    qks = [(lane, group, which) for lane in range(rows) for group in range(qk_heads) for which in (0, 1)]
+    # value unit (lane, head, part): split S > 1 runs a value head over S cores by value-column tiles (W32's split,
+    # gathering the read-out on semaphore QK_GATHER_SEM)
+    values = [(lane, head, part) for lane in range(rows) for head in range(heads) for part in range(split)]
+    # D4: one q/k core per (qk head, q | k) for every lane (the conv and l2 norm are row-wise over the lanes' tile)
+    qks = [(0, group, which) for group in range(qk_heads) for which in (0, 1)]
     work = fp.split_work(len(values) + len(qks), mesh)
     if any(w.count != 1 for w in work):
         raise RuntimeError("gdn_step q/k cores: every core must take exactly one unit")
@@ -366,14 +406,27 @@ def _run_qk(geometry, rows, projected, older, newest, taps, constants, norm, rec
 
     def qk_args(unit):
         lane, group, which = unit
-        dests = [value_xy[(lane, group * repeat + r)] for r in range(repeat)]
-        return [lane, group, which, *(value for xy in dests for value in xy)]
+        dests = [
+            value_xy[(lane, group * repeat + r, part)]
+            for lane in range(rows)
+            for r in range(repeat)
+            for part in range(split)
+        ]
+        return [lane, group, which, len(dests), *(value for xy in dests for value in xy)]
+
+    def value_args(unit):
+        lane, head, part = unit
+        if split == 1:
+            return [lane, head]
+        parts = [value_xy[(lane, head, p)] for p in range(split)]
+        return [lane, head, part, *(value for xy in parts for value in xy)]
 
     kernels = []
     for role, role_work, units, args in (
-        (1, value_work, values, lambda unit: list(unit)),
+        (1, value_work, values, value_args),
         (2, qk_work, qks, qk_args),
     ):
+        role_split = split if role == 1 else 1
         role_cores = value_cores if role == 1 else qk_cores
         per_core = [(w.core, args(unit)) for w, unit in zip(role_work, units)]
         kernels.append(
@@ -382,7 +435,7 @@ def _run_qk(geometry, rows, projected, older, newest, taps, constants, norm, rec
                 role_cores,
                 reader_cta,
                 [(core, [*reader_addrs, 1, *a]) for core, a in per_core],
-                named={**geometry_named, "split": 1, "role": role},
+                named={**geometry_named, "split": role_split, "role": role, "gather_sem": QK_GATHER_SEM},
             )
         )
         kernels.append(
@@ -392,7 +445,13 @@ def _run_qk(geometry, rows, projected, older, newest, taps, constants, norm, rec
                 writer_cta,
                 [(core, [*writer_addrs, 1, *a]) for core, a in per_core],
                 defines=defines,
-                named={"value_heads": heads, "qk_heads": qk_heads, "split": 1, "role": role},
+                named={
+                    "value_heads": heads,
+                    "qk_heads": qk_heads,
+                    "split": role_split,
+                    "role": role,
+                    "gather_sem": QK_GATHER_SEM,
+                },
             )
         )
         kernels.append(
@@ -400,17 +459,22 @@ def _run_qk(geometry, rows, projected, older, newest, taps, constants, norm, rec
                 COMPUTE,
                 role_cores,
                 [],
-                [(core, [1]) for core, _ in per_core],
+                [(core, [1, unit[2] if role == 1 else 0]) for (core, _), unit in zip(per_core, units)],
                 defines=defines,
-                named={"split": 1, "role": role},
+                named={"split": role_split, "role": role},
                 fidelity=ttnn.MathFidelity.HiFi4,
                 fp32_dest=True,
-                unpack_to_dest_fp32=FP32_COPY_CBS,
+                unpack_to_dest_fp32=QK_FP32_COPY_CBS,
             )
         )
     io = [projected, *older, *taps, constants, norm, recurrent, newest]
     semaphores = [fp.semaphore_descriptor(0, every)]
-    fp.run_program([*io, out], fp.program_descriptor(kernels, _cbs(every), semaphores))
+    cbs = _cbs(every)
+    if split > 1:
+        cbs.append(fp.cb_descriptor(CB_GATHER, BF16, fp.TILE_BYTES[BF16], 4, every))
+        cbs.append(fp.cb_descriptor(CB_OWN, BF16, fp.TILE_BYTES[BF16], 4 // split, every))
+        semaphores.append(fp.semaphore_descriptor(QK_GATHER_SEM, every))
+    fp.run_program([*io, out], fp.program_descriptor(kernels, cbs, semaphores))
 
 
 def _constants(gdn):

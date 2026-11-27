@@ -62,3 +62,5 @@ def test_moe_compute_call_passes_the_dest_format(monkeypatch, fp32_dest: bool) -
     ((kwargs,),) = (calls,)
     assert kwargs["fp32_dest_acc_en"] is fp32_dest, kwargs
     assert "math_fidelity" not in kwargs, kwargs
+    # the model reads only the combine output (slot 5): the op may skip writing slots 0-4
+    assert kwargs["placement_outputs"] is False, kwargs

@@ -1437,6 +1437,8 @@ class Qwen38TTNNMoE:
             compute_only=False,
             num_shared_experts_per_device=0,
             fp32_dest_acc_en=MOE_FP32_DEST,
+            # only the combine output (slot 5) is read: the expert rows path skips writing slots 0-4
+            placement_outputs=False,
         )
         # Slot 5 matched by buffer: while a graph capture runs, ttnn gives an op's outputs new tensor ids.
         if len(outputs) != 6 or not same_buffer(outputs[5], self.local_combine_output):

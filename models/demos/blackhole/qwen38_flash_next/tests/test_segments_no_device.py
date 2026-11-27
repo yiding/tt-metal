@@ -418,11 +418,16 @@ def staged_shards(monkeypatch):
     return built
 
 
+@pytest.mark.parametrize("writer", ["c", "torch"])
 @pytest.mark.parametrize("shards", [1, 2])
-@pytest.mark.parametrize("rows", [1, 2, 5, 16, 17, 32, 40])
-def test_host_routed_staging_image_equals_the_host_routed_image(staged_shards, rows, shards) -> None:
+@pytest.mark.parametrize("rows", [1, 2, 5, 16, 17, 32, 40, 130])
+def test_host_routed_staging_image_equals_the_host_routed_image(staged_shards, rows, shards, writer) -> None:
+    """D13: ``c`` = ``q38_tile_image`` (the default), ``torch`` = W32's strided copies: the same bytes as the reference
+    (ties, a denormal, infinities and NaNs of either sign and payload in the cast)."""
+
     generator = torch.Generator().manual_seed(rows * 10 + shards)
-    staging = segments.Qwen38HostRoutedStaging()
+    staging = segments.Qwen38HostRoutedStaging(image_writer=writer)
+    assert (staging._tile_image is not None) == (writer == "c")
     cut = segments.Qwen38SegmentCut(
         segments.HOST_ROUTED, "moe layer 40", layer=40, rows=rows, routed_input=object(), mapper=shards
     )
@@ -430,6 +435,8 @@ def test_host_routed_staging_image_equals_the_host_routed_image(staged_shards, r
     for _ in range(3):  # the first call checks against host_routed_image, later ones rewrite the image in place
         routed = torch.randn((rows, HIDDEN_SIZE), generator=generator) * 3
         routed[0, :4] = torch.tensor([1.00390625, -2.00390625, 65504.0, 1e-40])  # ties and a denormal for the cast
+        routed[-1, -6:] = torch.tensor([float("inf"), -float("inf"), float("nan"), -float("nan"), -1e-41, 3.4e38])
+        routed.view(torch.int32)[rows // 2, 1283] = 0x7F800001  # a signalling NaN payload
         image = staging.image(routed, cut)
         images.add(id(image))
         expected = _reference_tile_image(routed, shards)

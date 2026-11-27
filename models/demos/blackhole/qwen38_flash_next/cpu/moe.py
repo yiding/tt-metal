@@ -31,6 +31,8 @@ from models.demos.blackhole.qwen38_flash_next.cpu.build import library_path
 HIDDEN = 2560
 TOP_K = 10
 NUM_EXPERTS = 512
+DEFAULT_CALLER_IDLE_ROWS = 2  # bf4_moe.cpp: calls of <= 2 rows run on the workers only (D13)
+CALLER_IDLE_ROWS_ENV = "QWEN38_CPU_MOE_CALLER_IDLE_ROWS"  # override (0 = the caller always works)
 DEFAULT_W2_MERGE = 1  # bf4_moe.cpp DEFAULT_W2_MERGE_PAIRS: merged down units for every call (D11)
 MAX_ROWS = 128  # rows per kernel call (bf4_moe.cpp MAX_ROWS); routed() splits larger R into such calls
 
@@ -70,6 +72,18 @@ def _lib() -> ctypes.CDLL:
         lib.q38_routed.restype = i
         lib.q38_routed_packed.argtypes = [vp, i, vp, i, i, vp]
         lib.q38_routed_packed.restype = i
+        lib.q38_tile_image.argtypes = [vp, i, i, vp]
+        lib.q38_tile_image.restype = i
+        lib.q38_set_caller_idle_rows.argtypes = [i]
+        lib.q38_caller_idle_rows.restype = i
+        lib.q38_default_caller_idle_rows.restype = i
+        if lib.q38_default_caller_idle_rows() != DEFAULT_CALLER_IDLE_ROWS:
+            raise RuntimeError(
+                f"bf4_moe DEFAULT_CALLER_IDLE_ROWS {lib.q38_default_caller_idle_rows()} != {DEFAULT_CALLER_IDLE_ROWS}"
+            )
+        rows = os.environ.get(CALLER_IDLE_ROWS_ENV, "").strip()
+        if rows:
+            lib.q38_set_caller_idle_rows(int(rows))
         lib.q38_set_prefetch.argtypes = [i]
         lib.q38_set_order.argtypes = [i]
         lib.q38_set_row_block.argtypes = [i]
@@ -332,6 +346,13 @@ class Qwen38CpuMoE:
         1 expert-major, 2 balanced (largest first, compute-heavy and memory-heavy units interleaved). Process-wide."""
 
         self._lib.q38_set_order(int(mode))
+
+    def set_caller_idle_rows(self, rows: int) -> None:
+        """Calls of at most ``rows`` rows run on the workers only, the caller waits (default
+        ``DEFAULT_CALLER_IDLE_ROWS`` = 2, or ``QWEN38_CPU_MOE_CALLER_IDLE_ROWS``; 0 = the caller always works).
+        Process-wide. Results are bitwise independent of it."""
+
+        self._lib.q38_set_caller_idle_rows(int(rows))
 
     def set_row_block(self, rows: int) -> None:
         """Most rows per register-blocked pass over an expert's tiles (1..12, default 12; 3 = the original blocking).

@@ -481,6 +481,14 @@ void spin_pause(uint32_t& spins) {
         _mm_pause();
 }
 
+// D13: calls of at most this many rows run on the workers only; the calling thread (worker 0) just waits. A caller
+// that does not stream expert data keeps its own caches warm for what it does right after the call (the host-routed
+// cut's image, the ttnn write: ~3-10 us less per decode cut). At R = 1 / 2 the call is bandwidth-bound and takes the
+// same time on one worker fewer; at R = 5 it was ~3 % slower, so larger calls keep the caller working. 0 = the caller
+// always works. Results are bitwise the same either way (work units are reduced in a fixed order).
+constexpr int DEFAULT_CALLER_IDLE_ROWS = 2;
+std::atomic<int> g_caller_idle_rows{DEFAULT_CALLER_IDLE_ROWS};
+
 struct Pool {
     int nthreads = 1;  // including the caller (worker 0)
     std::vector<std::thread> threads;
@@ -560,10 +568,10 @@ struct Pool {
     }
 
     // Publish j (its work lists must already be published), work on it, return when it is complete.
-    void run(Job* j) {
+    void run(Job* j, bool caller_works = true) {
         job.store(j, std::memory_order_release);
         if (nthreads > 1) notify();
-        j->run(0, nthreads);
+        if (nthreads == 1 || caller_works) j->run(0, nthreads);
         j->wait();
     }
 };
@@ -976,7 +984,7 @@ struct Engine {
             if (error.empty()) error = "unsupported indices/scores dtype";
             return rc;
         }
-        pool->run(&job);
+        pool->run(&job, R > g_caller_idle_rows.load(std::memory_order_relaxed));
         return 0;
     }
 };
@@ -1120,9 +1128,46 @@ int q38_routed_packed(void* h, int slot, const uint16_t* bits, int rows, int wid
     return rc;
 }
 
+// D13: the routed sum's bf16 TILE host image, written in place (segments.Qwen38HostRoutedStaging's persistent image of
+// ttnn/moe.py host_routed_image). `src`: `rows` x HIDDEN fp32 (row-major); `dst[s]`: shard s's TILE buffer, the hidden
+// columns [s * HIDDEN / shards, (s + 1) * HIDDEN / shards) of ceil(rows / 32) x (HIDDEN / shards / 32) row-major 32 x 32
+// tiles of four row-major 16 x 16 faces. Only the `rows` data rows are written (the tile padding keeps what is there).
+// The cast is torch's float -> bfloat16 (round to nearest even; any NaN -> 0xFFFF, as ATen's vectorized conversion).
+static inline uint16_t bf16_bits_rne(uint32_t u) {
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return 0xFFFFu;
+    return uint16_t((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+}
+
+int q38_tile_image(const float* src, int rows, int shards, uint16_t* const* dst) {
+    if (rows < 0 || shards < 1 || HIDDEN % (shards * 32) != 0) {
+        g_last_error = "tile image: bad rows / shards";
+        return -2;
+    }
+    const int columns = HIDDEN / shards;
+    const int column_tiles = columns / 32;
+    for (int r = 0; r < rows; ++r) {
+        const uint32_t* row = reinterpret_cast<const uint32_t*>(src) + size_t(r) * HIDDEN;
+        const int tile_row = r / 32, in_tile = r % 32;
+        const size_t face_row = size_t(in_tile >= 16 ? 2 : 0) * 256 + size_t(in_tile % 16) * 16;
+        for (int s = 0; s < shards; ++s) {
+            uint16_t* base = dst[s] + size_t(tile_row) * column_tiles * 1024 + face_row;
+            const uint32_t* from = row + size_t(s) * columns;
+            for (int t = 0; t < column_tiles; ++t) {
+                uint16_t* tile = base + size_t(t) * 1024;
+                for (int c = 0; c < 16; ++c) tile[c] = bf16_bits_rne(from[t * 32 + c]);
+                for (int c = 0; c < 16; ++c) tile[256 + c] = bf16_bits_rne(from[t * 32 + 16 + c]);
+            }
+        }
+    }
+    return 0;
+}
+
 void q38_set_prefetch(int tile_rows) { g_prefetch_rows.store(std::max(0, tile_rows)); }
 void q38_set_order(int mode) { g_order_mode.store(mode >= -1 && mode <= 2 ? mode : 0); }
 void q38_set_w2_merge(int min_pairs) { g_w2_merge_pairs.store(std::max(0, min_pairs)); }
+void q38_set_caller_idle_rows(int rows) { g_caller_idle_rows.store(std::max(0, rows)); }
+int q38_caller_idle_rows() { return g_caller_idle_rows.load(); }
+int q38_default_caller_idle_rows() { return DEFAULT_CALLER_IDLE_ROWS; }
 void q38_set_row_block(int rows) { g_row_block.store(std::clamp(rows, 1, MAX_ROW_BLOCK)); }
 int q38_max_rows() { return MAX_ROWS; }
 int q38_default_w2_merge() { return DEFAULT_W2_MERGE_PAIRS; }

@@ -18,6 +18,8 @@ from pathlib import Path
 import pytest
 import torch
 
+from models.demos.blackhole.qwen38_flash_next.cpu import moe as moe_module
+
 from models.demos.blackhole.qwen38_flash_next.cpu import cache_format
 from models.demos.blackhole.qwen38_flash_next.cpu.moe import DEFAULT_W2_MERGE, Qwen38CpuMoE, kernel_tile_map
 from models.demos.blackhole.qwen38_flash_next.cpu.reference import (
@@ -418,6 +420,31 @@ def test_packed_readback_is_bitwise_the_unpacked_call(synthetic, rows):
         finally:
             cpu.set_order(-1)
             cpu.set_w2_merge(DEFAULT_W2_MERGE)
+
+
+@pytest.mark.parametrize("rows", [1, 2, 5, 40])
+def test_idle_caller_is_bitwise_the_working_caller(synthetic, rows):
+    """D13: a call the caller only waits for (``set_caller_idle_rows``: decode-size calls by default) gives the same
+    bits as one it works on, through both entry points; 1 thread (the caller alone) always works."""
+
+    generator = torch.Generator().manual_seed(270 + rows)
+    indices, scores = _routing(generator, rows, shared=2)
+    synthetic.fill(indices)
+    hidden = torch.randn(rows, 2560, generator=generator)
+    bits = _readback(hidden, indices, scores, generator)
+    assert moe_module.DEFAULT_CALLER_IDLE_ROWS == 2
+    for threads in (1, 5):
+        with Qwen38CpuMoE.from_pointers([synthetic.pointers()], threads=threads) as cpu:
+            try:
+                results = []
+                for idle in (0, rows, 128):
+                    cpu.set_caller_idle_rows(idle)
+                    out = torch.full((rows, 2560), float("nan"))
+                    results.append((cpu.routed(0, *_unpack(bits, rows)), cpu.routed_packed(0, bits, out).clone()))
+                ref = results[0][0]
+                assert all(torch.equal(a, ref) and torch.equal(b, ref) for a, b in results)
+            finally:
+                cpu.set_caller_idle_rows(moe_module.DEFAULT_CALLER_IDLE_ROWS)
 
 
 def test_packed_readback_contracts(synthetic):

@@ -402,6 +402,37 @@ class _StagedImage:
     copies: list  # (destination view in the image, row start, rows, column start, columns, column tiles)
     verified: bool = False
     fallback: bool = False
+    shards: int = 0
+    pointers: Any = None  # D13: ctypes array of the shards' storage addresses (the C image writer's destinations)
+
+
+HOST_CUT_IMAGE_ENV = "QWEN38_HOST_CUT_IMAGE"
+
+
+def host_cut_image_from_env() -> str:
+    """``QWEN38_HOST_CUT_IMAGE``: how the staged image is written: ``c`` (default, D13: one C call writes the bf16 tiles
+    straight from the routed sum, ``bf4_moe.cpp`` ``q38_tile_image``) or ``torch`` (W32's strided copies). Same bytes."""
+
+    value = os.environ.get(HOST_CUT_IMAGE_ENV, "").strip().lower()
+    if value in ("", "c"):
+        return "c"
+    if value == "torch":
+        return "torch"
+    raise ValueError(f"{HOST_CUT_IMAGE_ENV} must be c or torch, got {value!r}")
+
+
+def _tile_image_function():
+    """``q38_tile_image`` of the CPU MoE library, or None when it cannot be loaded (the torch copies then)."""
+
+    try:
+        from models.demos.blackhole.qwen38_flash_next.cpu.moe import _lib
+
+        return _lib().q38_tile_image
+    except Exception as error:  # noqa: BLE001 (no compiler / library: the torch path is the same bytes)
+        from loguru import logger
+
+        logger.warning(f"host-routed image staging: the C image writer is unavailable ({error}); using torch copies")
+        return None
 
 
 class Qwen38HostRoutedStaging:
@@ -412,8 +443,9 @@ class Qwen38HostRoutedStaging:
       allocated a host tensor and converted it to a fresh torch tensor on every cut). The view is valid until the next
       read of the same row count; the cut consumes it (the routed sum) before the next cut reads.
     * **write**: one host TILE image per ``routed_input`` (the same spec as ``host_routed_image``: bf16, each device's
-      hidden shard); each cut writes the routed sum's bf16 cast straight into the image's tile positions (one strided
-      ``copy_`` per 16-row face band and shard: the fp32 -> bf16 cast is torch's round-to-nearest-even, as
+      hidden shard); each cut writes the routed sum's bf16 cast straight into the image's tile positions (D13: one C
+      call, ``bf4_moe.cpp`` ``q38_tile_image``, ``QWEN38_HOST_CUT_IMAGE``; W32: one strided ``copy_`` per 16-row face
+      band and shard: the fp32 -> bf16 cast is torch's round-to-nearest-even, as
       ``routed.to(torch.bfloat16)``) and copies the image to the device. The padding rows keep the zeros of the image's
       first build. The first image of every ``routed_input`` is checked byte for byte against ``host_routed_image``;
       a mismatch (an unexpected layout) puts that input back on ``host_routed_image`` for good.
@@ -421,19 +453,21 @@ class Qwen38HostRoutedStaging:
     The image is rewritten in place for the next cut of the same input: that cut reads a readback the device writes
     after this image's write on the same command queue (in order), so the previous transfer is complete by then."""
 
-    def __init__(self) -> None:
+    def __init__(self, image_writer: str | None = None) -> None:
         self._reads: dict[int, tuple[Any, torch.Tensor]] = {}
         self._images: dict[int, _StagedImage] = {}
         self.fallback_inputs = 0
+        self.image_writer = host_cut_image_from_env() if image_writer is None else image_writer
+        self._tile_image = _tile_image_function() if self.image_writer == "c" else None
 
     def read(self, local, rows: int, cq_id: int) -> torch.Tensor:
         """Read ``local`` (device 0's replica of a host-routed readback) into the persistent host tensor for ``rows``;
         returns its storage as ``[1, 1, rows, HOST_ROUTED_READBACK_WIDTH]`` int16 (the uint16 bits)."""
 
-        from models.demos.blackhole.qwen38_flash_next.ttnn.moe import HOST_ROUTED_READBACK_WIDTH
-
         entry = self._reads.get(rows)
         if entry is None:
+            from models.demos.blackhole.qwen38_flash_next.ttnn.moe import HOST_ROUTED_READBACK_WIDTH
+
             host = local.cpu(blocking=True, cq_id=cq_id)
             raw = _host_shard_bytes(host, 0)
             expected = rows * HOST_ROUTED_READBACK_WIDTH * 2
@@ -450,11 +484,11 @@ class Qwen38HostRoutedStaging:
         return view
 
     def _image_entry(self, cut: Qwen38SegmentCut) -> _StagedImage:
-        from models.demos.blackhole.qwen38_flash_next.ttnn.moe import HIDDEN_SIZE, host_routed_image
-
         entry = self._images.get(id(cut.routed_input))
         if entry is not None and entry.routed_input is cut.routed_input:
             return entry
+        from models.demos.blackhole.qwen38_flash_next.ttnn.moe import HIDDEN_SIZE, host_routed_image
+
         rows = cut.rows
         image = host_routed_image(torch.zeros((rows, HIDDEN_SIZE), dtype=torch.float32), rows, cut.mapper)
         shards = int(image.host_buffer().shape()[1])
@@ -473,7 +507,13 @@ class Qwen38HostRoutedStaging:
             for band in range(-(-rows // 16)):
                 start, count = band * 16, min(16, rows - band * 16)
                 copies.append((tiles[band // 2, :, band % 2, :, :count, :], start, count, shard * columns, columns, column_tiles))
-        entry = _StagedImage(routed_input=cut.routed_input, image=image, copies=copies)
+        entry = _StagedImage(routed_input=cut.routed_input, image=image, copies=copies, shards=shards)
+        if self._tile_image is not None:
+            import ctypes
+
+            entry.pointers = (ctypes.c_void_p * shards)(
+                *(_host_shard_bytes(image, shard).data_ptr() for shard in range(shards))
+            )
         self._images[id(cut.routed_input)] = entry
         return entry
 
@@ -481,16 +521,18 @@ class Qwen38HostRoutedStaging:
         """The host image of ``routed`` (``[rows, 2560]`` fp32) for ``cut.routed_input``: the persistent staged image
         rewritten in place (or ``host_routed_image``'s for an input that failed its check)."""
 
-        from models.demos.blackhole.qwen38_flash_next.ttnn.moe import host_routed_image
-
         entry = self._image_entry(cut)
         if entry.fallback:
-            return host_routed_image(routed, cut.rows, cut.mapper)
-        for destination, start, count, column, columns, column_tiles in entry.copies:
-            source = routed[start : start + count, column : column + columns]
-            destination.copy_(source.reshape(count, column_tiles, 2, 16).permute(1, 2, 0, 3))
+            return _moe_module().host_routed_image(routed, cut.rows, cut.mapper)
+        if entry.pointers is not None and routed.dtype == torch.float32 and routed.is_contiguous():
+            if self._tile_image(routed.data_ptr(), cut.rows, entry.shards, entry.pointers) != 0:
+                raise Qwen38SegmentError(f"host-routed image staging: q38_tile_image failed ({cut.label})")
+        else:
+            for destination, start, count, column, columns, column_tiles in entry.copies:
+                source = routed[start : start + count, column : column + columns]
+                destination.copy_(source.reshape(count, column_tiles, 2, 16).permute(1, 2, 0, 3))
         if not entry.verified:
-            reference = host_routed_image(routed, cut.rows, cut.mapper)
+            reference = _moe_module().host_routed_image(routed, cut.rows, cut.mapper)
             shards = int(reference.host_buffer().shape()[1])
             entry.verified = True
             if not all(
@@ -551,6 +593,20 @@ class Qwen38SegmentCounters:
             "image_ms": self.image_ns / 1e6 / units,
             "write_ms": self.write_ns / 1e6 / units,
         }
+
+
+_MOE = None
+
+
+def _moe_module():
+    """``ttnn/moe.py`` (imported lazily: it imports this module), cached for the cut's hot path."""
+
+    global _MOE
+    if _MOE is None:
+        from models.demos.blackhole.qwen38_flash_next.ttnn import moe
+
+        _MOE = moe
+    return _MOE
 
 
 class Qwen38SegmentReplayer:
@@ -697,13 +753,7 @@ class Qwen38SegmentReplayer:
         write it into the cut's ``routed_input`` (queued on ``cq_id`` behind the segments enqueued so far).
         ``after_read`` is called right after the read (before the routed sum)."""
 
-        from models.demos.blackhole.qwen38_flash_next.ttnn.moe import (
-            HIDDEN_SIZE,
-            host_routed_image,
-            routed_host_sum,
-            unpack_host_routed_readback,
-        )
-
+        moe = _moe_module()
         counters, clock = self.counters, self.clock_ns
         staging = self.staging
         read_cq = self.cq_id if read_cq_id is None else read_cq_id
@@ -719,16 +769,16 @@ class Qwen38SegmentReplayer:
             read = clock()
         out = self._routed_out.get(cut.rows)
         if out is None:
-            out = self._routed_out[cut.rows] = torch.empty((cut.rows, HIDDEN_SIZE), dtype=torch.float32)
+            out = self._routed_out[cut.rows] = torch.empty((cut.rows, moe.HIDDEN_SIZE), dtype=torch.float32)
         packed = getattr(cut.routed, "packed", None) if self.packed else None
         if packed is not None and host.element_size() == 2 and host.is_contiguous():
             # D11: the CPU MoE reads the readback's bits in place (no unpack): the same bits as below
             routed = packed(cut.layer, host, cut.rows, out)
         else:
-            hidden, indices, scores = unpack_host_routed_readback(host, cut.rows)
-            routed = routed_host_sum(cut.routed, cut.layer, hidden, indices, scores, rows=cut.rows, out=out)
+            hidden, indices, scores = moe.unpack_host_routed_readback(host, cut.rows)
+            routed = moe.routed_host_sum(cut.routed, cut.layer, hidden, indices, scores, rows=cut.rows, out=out)
         computed = clock()
-        image = staging.image(routed, cut) if self.staged_image else host_routed_image(routed, cut.rows, cut.mapper)
+        image = staging.image(routed, cut) if self.staged_image else moe.host_routed_image(routed, cut.rows, cut.mapper)
         imaged = clock()
         ttnn.copy_host_to_device_tensor(image, cut.routed_input, cq_id=self.cq_id)
         written = clock()

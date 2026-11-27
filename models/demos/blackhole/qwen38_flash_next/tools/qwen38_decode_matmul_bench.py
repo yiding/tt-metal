@@ -12,6 +12,7 @@ by it under each program variant:
 - ``r<R>w<W>``: the single-reader DRAM-sharded program with R readers per bank (1..3) and K block W, the output shard
   layout (``per_core_N``) left as the one-reader program writes it;
 - ``p<C>k<KB>``: the multi-core pipeline (``use_multicore_pipeline``) with C cores per bank and K block KB;
+  ``p<C>k<KB>r0`` the same with ``rotate_k_blocks=False`` (``--pipeline-rot 0``: every core sums K in order);
 - ``model`` (``--model``): the program this checkout runs (the table on, whatever ``QWEN38_DECODE_TP_PROGRAMS`` says).
 
 Each variant's output is compared bitwise with ``current`` and against a host fp32 product of the packed weight, and
@@ -199,11 +200,12 @@ def single_variants(shape: Shape, budget: int, min_w: int = 1, max_w: int = 16) 
     return out
 
 
-def pipeline_variants(shape: Shape, budget: int, kbs=(4, 8, 16)) -> list[tuple[str, int, object, dict]]:
+def pipeline_variants(shape: Shape, budget: int, kbs=(4, 8, 16), rots=(1,)) -> list[tuple[str, int, object, dict]]:
     out = []
     tiles = bank_tiles(shape, 1)
     for cores in (2, 3):
         cn = min(cores, tiles)
+        ck = cores // cn  # cores per bank beyond the shard width split K (the factory rounds cores down)
         ncmax = math.ceil(tiles / cn)
         passes = math.ceil(ncmax / 8)
         ncp = math.ceil(ncmax / passes)
@@ -214,15 +216,18 @@ def pipeline_variants(shape: Shape, budget: int, kbs=(4, 8, 16)) -> list[tuple[s
             x_cb = math.ceil(shape.k_tiles / kb) * kb * 2048
             if w_cb + x_cb > budget:
                 continue
-            program = ttnn.MatmulMultiCoreReuseMultiCastDRAMShardedProgramConfig(
-                in0_block_w=kb,
-                per_core_M=1,
-                per_core_N=one_reader_per_core_n(shape),
-                fused_activation=None,
-                num_workers_per_dram_bank=cores,
-                use_multicore_pipeline=True,
-            )
-            out.append((f"p{cores}k{kb}", tiles, program, {"pipeline_cores": cores, "kb": kb, "l1": w_cb + x_cb}))
+            for rot in rots:
+                program = ttnn.MatmulMultiCoreReuseMultiCastDRAMShardedProgramConfig(
+                    in0_block_w=kb,
+                    per_core_M=1,
+                    per_core_N=one_reader_per_core_n(shape),
+                    fused_activation=None,
+                    num_workers_per_dram_bank=cores,
+                    use_multicore_pipeline=True,
+                    **({} if rot else {"rotate_k_blocks": False}),
+                )
+                extra = {"pipeline_cores": cores, "kb": kb, "rot": rot, "ck": ck, "l1": w_cb + x_cb}
+                out.append((f"p{cores}k{kb}" + ("" if rot else "r0"), tiles, program, extra))
     return out
 
 
@@ -290,7 +295,7 @@ def bench_shape(device, shape: Shape, args, log, tp: int) -> list[dict]:
         if shape.cores != 40:
             min_w = int(current.in0_block_w) if args.wider else 1
             variants += single_variants(shape, args.l1_budget, min_w=min_w, max_w=args.max_w)
-        variants += pipeline_variants(shape, args.l1_budget, tuple(args.pipeline_kb))
+        variants += pipeline_variants(shape, args.l1_budget, tuple(args.pipeline_kb), tuple(args.pipeline_rot))
     if args.model:
         with tp_programs(True):
             if dm.tp_decode_program(device, shape.k, shape.n, shape.cores) is not None:
@@ -309,6 +314,7 @@ def bench_shape(device, shape: Shape, args, log, tp: int) -> list[dict]:
             "k": shape.k,
             "n": shape.n,
             "dtype": dm.dense_dtype_tag(shape.dtype),
+            "out_dtype": "fp32" if shape.out_dtype == ttnn.float32 else "bf16",
             "cores": shape.cores,
             "per_step": shape.per_step,
             "variant": name,
@@ -375,6 +381,20 @@ def main() -> int:
     parser.add_argument(
         "--pipeline-kb", type=int, nargs="+", default=[4, 8, 16], help="pipeline K blocks (tiles) to try (must divide K)"
     )
+    parser.add_argument(
+        "--pipeline-rot",
+        type=int,
+        nargs="+",
+        choices=[0, 1],
+        default=[1],
+        help="pipeline K-block rotation(s) to try: 1 the factory default, 0 rotate_k_blocks=False (variant suffix r0)",
+    )
+    parser.add_argument(
+        "--out-dtype",
+        choices=["model", "fp32"],
+        default="model",
+        help="fp32: every linear writes fp32 (the summation-order check: fp32 outputs show any re-association)",
+    )
     parser.add_argument("--only", default=None, help="regex (full match) of the variant names to run besides current")
     parser.add_argument(
         "--weight-dtype",
@@ -399,6 +419,8 @@ def main() -> int:
                     continue
                 if args.weight_dtype == "bf16" and shape.dtype == ttnn.bfloat8_b:
                     shape = dataclasses.replace(shape, dtype=ttnn.bfloat16)
+                if args.out_dtype == "fp32":
+                    shape = dataclasses.replace(shape, out_dtype=ttnn.float32)
                 record["results"] += bench_shape(device, shape, args, log, tp)
                 args.out.write_text(json.dumps(record, indent=1) + "\n")
     finally:

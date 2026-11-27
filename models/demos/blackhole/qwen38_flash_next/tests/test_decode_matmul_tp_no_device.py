@@ -1,7 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
-"""The TP1 / TP2 decode-matmul program table (``decode_matmul.TP_DECODE_PROGRAMS``, and the opt-in pipeline programs
+"""The TP1 / TP2 decode-matmul program table (``decode_matmul.TP_DECODE_PROGRAMS``, the default ordered (unrotated,
+bitwise) pipeline programs over it ``TP_DECODE_ORDERED_PIPELINE_PROGRAMS``, and the opt-in rotated pipeline programs
 ``TP_DECODE_PIPELINE_PROGRAMS``) at the process width (``QWEN38_TP`` = 1, 2 or 4; run this file at each): every entry
 is a program the DRAM-sharded factory accepts with the one-reader output layout, the weight layouts it implies, the
 call sites' shapes it serves, the ``QWEN38_DECODE_TP_PROGRAMS`` modes, the fallback on meshes that run one reader per
@@ -102,7 +103,17 @@ CALL_SITES = {
 }
 
 
-TABLES = {"programs": dm.TP_DECODE_PROGRAMS, "pipeline": dm.TP_DECODE_PIPELINE_PROGRAMS}
+TABLES = {
+    "programs": dm.TP_DECODE_PROGRAMS,
+    "pipeline": dm.TP_DECODE_PIPELINE_PROGRAMS,
+    "ordered": dm.TP_DECODE_ORDERED_PIPELINE_PROGRAMS,
+}
+MODE_TABLES = {
+    "on": {**TABLES["programs"], **TABLES["ordered"]},
+    "single": dm.TP_DECODE_PROGRAMS,
+    "off": {},
+    "pipeline": {**TABLES["programs"], **TABLES["pipeline"]},
+}
 
 
 @pytest.fixture
@@ -124,7 +135,9 @@ def mode(monkeypatch):
 def test_table_program_is_one_the_factory_accepts(table, key) -> None:
     k, n, cores = key
     program = TABLES[table][key]
-    assert program.pipeline == (table == "pipeline")
+    assert program.pipeline == (table in ("pipeline", "ordered"))
+    # the ordered pipeline turns the K-block rotation off; the others keep tt-metal's default
+    assert program.rotate_k_blocks == (table != "ordered")
     k_tiles, n_tiles = k // TILE, math.ceil(n / TILE)
     assert k % (TILE * cores) == 0 and (cores <= 8 or cores % 8 == 0)
     shard_tiles = k_tiles // cores
@@ -142,6 +155,9 @@ def test_table_program_is_one_the_factory_accepts(table, key) -> None:
         weight_bytes = 2 * 3 * program.in0_block_w * columns * TILE_BYTES["bf16"]
         activation_bytes = math.ceil(k_tiles / program.in0_block_w) * program.in0_block_w * 2048
         assert weight_bytes + activation_bytes <= L1_BUDGET_BYTES
+        if not program.rotate_k_blocks:
+            # bitwise only without a K split: no more cores per bank than the bank has column tiles
+            assert program.readers <= tiles
         return
     # single-reader program: the block divides K and is a fraction or a whole number of activation shards
     assert k_tiles % program.in0_block_w == 0
@@ -163,25 +179,41 @@ def test_tables_cover_call_sites_and_agree_on_layouts() -> None:
     # every table program serves a TP1 / TP2 call site; the pipeline only replaces programs of the bitwise table
     assert set(dm.TP_DECODE_PROGRAMS) <= sites
     assert set(dm.TP_DECODE_PIPELINE_PROGRAMS) <= set(dm.TP_DECODE_PROGRAMS)
+    assert set(dm.TP_DECODE_ORDERED_PIPELINE_PROGRAMS) <= set(dm.TP_DECODE_PROGRAMS)
     assert dm.TP_DECODE_LAYOUT_CHANGES <= {(k, n) for k, n, _ in dm.TP_DECODE_PROGRAMS}
     for table in TABLES.values():
         for k, n, _ in table:
             assert len({program.layout_readers for (pk, pn, _), program in table.items() if (pk, pn) == (k, n)}) == 1
 
 
+def test_default_runs_the_ordered_pipeline_on_tp2_large_projections() -> None:
+    """The default TP2 programs of the four large projections are the unrotated multi-core pipeline with no K split
+    (bitwise the single-reader table); TP1 keeps the single-reader table."""
+
+    assert dm.TP_DECODE_ORDERED_PIPELINE_PROGRAMS == {
+        (2560, 8256, 8): dm.TPDecodeProgram(3, 4, pipeline=True, rotate_k_blocks=False),
+        (3072, 2560, 16): dm.TPDecodeProgram(2, 2, pipeline=True, rotate_k_blocks=False),
+        (2560, 6144, 8): dm.TPDecodeProgram(3, 4, pipeline=True, rotate_k_blocks=False),
+    }
+    assert set(dm.TP_DECODE_ORDERED_PIPELINE_PROGRAMS) <= set(CALL_SITES[2].values())
+    with pytest.raises(ValueError, match="multi-core pipeline only"):
+        dm.TPDecodeProgram(2, 4, rotate_k_blocks=False)
+
+
 def test_mode_parsing() -> None:
     assert dm.tp_decode_programs_mode({}) == "on"
     assert dm.tp_decode_programs_mode({dm.TP_DECODE_PROGRAMS_ENV: " Pipeline "}) == "pipeline"
+    assert dm.tp_decode_programs_mode({dm.TP_DECODE_PROGRAMS_ENV: "single"}) == "single"
     assert not dm.tp_decode_programs_enabled({dm.TP_DECODE_PROGRAMS_ENV: "off"})
     with pytest.raises(ValueError, match="must be one of"):
         dm.tp_decode_programs_mode({dm.TP_DECODE_PROGRAMS_ENV: "1"})
 
 
-@pytest.mark.parametrize("program_mode", ["on", "off", "pipeline"])
+@pytest.mark.parametrize("program_mode", ["on", "single", "off", "pipeline"])
 def test_tp_programs_serve_the_call_sites_with_the_one_reader_output_layout(fake_programs, mode, program_mode) -> None:
     mode(program_mode)
     mesh = FakeMesh(devices=TP_SIZE if TP_SIZE != 4 else 1)
-    expected_table = {"on": dm.TP_DECODE_PROGRAMS, "off": {}, "pipeline": {**TABLES["programs"], **TABLES["pipeline"]}}
+    expected_table = MODE_TABLES
     assert dm.active_tp_decode_programs() == ({} if TP_SIZE == 4 else expected_table[program_mode])
     for name, (k, n, cores) in CALL_SITES.get(TP_SIZE, {}).items():
         program = dm.tp_decode_program(mesh, k, n, cores)
@@ -193,16 +225,18 @@ def test_tp_programs_serve_the_call_sites_with_the_one_reader_output_layout(fake
         assert config.in0_block_w == program.in0_block_w, name
         assert getattr(config, "num_workers_per_dram_bank", 1) == program.readers, name
         assert getattr(config, "use_multicore_pipeline", False) == program.pipeline, name
+        # the field is passed only to turn the rotation off (so the default path builds on any tt-metal)
+        assert getattr(config, "rotate_k_blocks", True) == program.rotate_k_blocks, name
         # the weight layout every call site uploads and validates with (requested readers do not matter)
         tiles = dm.bank_tiles(mesh, k, n)
         assert tiles == dm.bank_tiles(mesh, k, n, 2) == dm.bank_tiles(mesh, k, n, 1)
         tag = dm.weight_layout_tag(mesh, k, n, num_workers_per_dram_bank=1)
-        assert (tag != "") == (program_mode == "on" and (k, n) in dm.TP_DECODE_LAYOUT_CHANGES), name
+        assert (tag != "") == (not program.pipeline and (k, n) in dm.TP_DECODE_LAYOUT_CHANGES), name
         if tag:
             assert tag == f"_bank{tiles * TILE}"
 
 
-@pytest.mark.parametrize("program_mode", ["on", "pipeline"])
+@pytest.mark.parametrize("program_mode", ["on", "single", "pipeline"])
 def test_tp_programs_need_a_mesh_that_runs_several_readers(fake_programs, mode, program_mode) -> None:
     mode(program_mode)
     if TP_SIZE == 4:

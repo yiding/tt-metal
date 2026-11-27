@@ -71,12 +71,17 @@ class TPDecodeProgram:
     readers: int
     in0_block_w: int
     pipeline: bool = False
+    # pipeline only: tt-metal's K-block rotation (``rotate_k_blocks``). False sums K in order on every core, which with
+    # fp32 Dest and no K split (cores per bank <= the bank's column tiles) is bitwise the single-reader program.
+    rotate_k_blocks: bool = True
 
     def __post_init__(self) -> None:
         if self.readers not in (1, 2, 3) or self.in0_block_w < 1:
             raise ValueError(f"decode program needs 1-3 readers per bank and a K block >= 1, got {self}")
         if self.pipeline and self.readers < 2:
             raise ValueError("the multi-core pipeline needs at least two cores per bank")
+        if not self.rotate_k_blocks and not self.pipeline:
+            raise ValueError("rotate_k_blocks applies to the multi-core pipeline only")
 
     @property
     def layout_readers(self) -> int:
@@ -146,11 +151,27 @@ TP_DECODE_PIPELINE_PROGRAMS: dict[tuple[int, int, int], TPDecodeProgram] = {
     (6144, 2560, 16): TPDecodeProgram(2, 4, pipeline=True),  # GDN out, QSA out: 98.1 -> 43.7 us
     (2560, 12288, 8): TPDecodeProgram(3, 4, pipeline=True),  # QSA q-gate: 543.9 -> 72.7 us
 }
-# ``QWEN38_DECODE_TP_PROGRAMS``: ``on`` (default) TP_DECODE_PROGRAMS; ``off`` the rules above instead of the table
-# (A/B runs; the table's wider layouts are other cache files, so both coexist); ``pipeline`` TP_DECODE_PROGRAMS with
-# TP_DECODE_PIPELINE_PROGRAMS over it (numerics A/B against the CPU oracle).
+# Default on TP2 (D6c, lab note "2026-11-27 - q38fn d6c bitwise pipeline"): the multi-core pipeline with tt-metal's
+# K-block rotation off (``rotate_k_blocks=False``) for the four large projections, over TP_DECODE_PROGRAMS. Every core
+# sums its K blocks in order; with fp32 Dest, packer_l1_acc off and no K split (cores per bank <= the bank's column
+# tiles) each output accumulates its K tiles in the single-reader program's order, so the output is bitwise the
+# table's (simulator: fp32 and BF16 outputs, BF8 and BF16 weights, every p2 / p3 x K block 2-8; served gates bitwise
+# against main). One-reader weight layout, as the single-reader entries they replace. TP2 B=1 device step -1.7 ms per
+# token (the same as the rotated pipeline: unrotated starts cost 0.3-2.8 us per call on one chip). K block 4 for the
+# K=2560 projections: K block 2 is ~1 us faster per call on one chip and in the kernel profile, but 0.24 ms per token
+# slower in device time (trace replay) at B=1. TP1 keeps the single-reader table.
+TP_DECODE_ORDERED_PIPELINE_PROGRAMS: dict[tuple[int, int, int], TPDecodeProgram] = {
+    (2560, 8256, 8): TPDecodeProgram(3, 4, pipeline=True, rotate_k_blocks=False),  # GDN in: 77.9 -> 53.7 us
+    (3072, 2560, 16): TPDecodeProgram(2, 2, pipeline=True, rotate_k_blocks=False),  # GDN out, QSA out: 31.0 -> 22.7 us
+    (2560, 6144, 8): TPDecodeProgram(3, 4, pipeline=True, rotate_k_blocks=False),  # QSA q-gate: 51.9 -> 39.6 us
+}
+# ``QWEN38_DECODE_TP_PROGRAMS``: ``on`` (default) TP_DECODE_PROGRAMS with TP_DECODE_ORDERED_PIPELINE_PROGRAMS over it;
+# ``single`` TP_DECODE_PROGRAMS alone (the single-reader table before D6c: the same bits, for timing A/B); ``off`` the
+# rules above instead of the table (A/B runs; the table's wider layouts are other cache files, so both coexist);
+# ``pipeline`` TP_DECODE_PROGRAMS with TP_DECODE_PIPELINE_PROGRAMS over it (rotated, not bitwise; numerics A/B against
+# the CPU oracle).
 TP_DECODE_PROGRAMS_ENV = "QWEN38_DECODE_TP_PROGRAMS"
-TP_DECODE_PROGRAM_MODES = ("on", "off", "pipeline")
+TP_DECODE_PROGRAM_MODES = ("on", "single", "off", "pipeline")
 
 
 def tp_decode_programs_mode(environ: Mapping[str, str] | None = None) -> str:
@@ -175,7 +196,9 @@ def active_tp_decode_programs() -> dict[tuple[int, int, int], TPDecodeProgram]:
         return {}
     if TP_DECODE_PROGRAMS_MODE == "pipeline":
         return {**TP_DECODE_PROGRAMS, **TP_DECODE_PIPELINE_PROGRAMS}
-    return TP_DECODE_PROGRAMS
+    if TP_DECODE_PROGRAMS_MODE == "single":
+        return TP_DECODE_PROGRAMS
+    return {**TP_DECODE_PROGRAMS, **TP_DECODE_ORDERED_PIPELINE_PROGRAMS}
 
 
 def _one_reader_bank_tiles(n: int, banks: int) -> int:
@@ -540,6 +563,8 @@ def _tp_decode_configs(mesh_device, k: int, n: int, num_cores: int, program: TPD
         workers = {}
     elif program.pipeline:
         workers = {"num_workers_per_dram_bank": program.readers, "use_multicore_pipeline": True}
+        if not program.rotate_k_blocks:
+            workers["rotate_k_blocks"] = False
     else:
         workers = {"num_workers_per_dram_bank": program.readers}
     program_config = ttnn.MatmulMultiCoreReuseMultiCastDRAMShardedProgramConfig(

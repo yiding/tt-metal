@@ -636,7 +636,9 @@ def _qsa_fake_ttnn(monkeypatch, blocks: int):
         shape[dim] = sum(part.shape[dim] for part in tensors)
         return _AliasingTensor(shape, "concat", tensors[0].dtype, tensors[0].layout)
 
-    def topk_large_indices(masked, k, valid_length_tensor=None):
+    def topk_large_indices(masked, k, valid_length_tensor=None, fused_long_rows=False):
+        # T12: the slab block top-k passes the segmented-body switch (QWEN38_TOPK_FUSED_LONG_ROWS, default on)
+        assert fused_long_rows is True or fused_long_rows is False, fused_long_rows
         if valid_length_tensor is not None:
             live(valid_length_tensor)
             bounds.append(valid_length_tensor)

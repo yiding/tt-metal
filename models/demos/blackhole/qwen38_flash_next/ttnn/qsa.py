@@ -196,13 +196,23 @@ TOPK_MULTICORE_ROLES = {
 # top-k compute per chunk there. NOT bitwise: the kept values are the same multiset, but which blocks tied at the k-th
 # score are kept, and the order of tied blocks, follow the segmented rule instead of Classic's merge network. Rows of
 # at most 32 chunks (the 32k build, slabs below ~64k) are unchanged. Needs a build with the op parameter (core-op
-# commit on ``q38fn/topk-stream-op``). ``QWEN38_TOPK_FUSED_LONG_ROWS=1`` switches it on; default off (bitwise main).
-TOPK_FUSED_LONG_ROWS = os.environ.get("QWEN38_TOPK_FUSED_LONG_ROWS", "0") not in ("", "0")
+# commit on ``q38fn/topk-stream-op``). Default ON (user-approved after gate v2, [[2026-11-26 - q38fn nb gate recal]]:
+# oracle sets bitwise, depth 64k-160k KL vs the Classic order 0.0099, inside the benign controls' range);
+# ``QWEN38_TOPK_FUSED_LONG_ROWS=0`` restores the Classic body (bitwise the pre-T12 main).
+
+
+def _fused_long_rows_from_env(value: str | None) -> bool:
+    """The switch's value: on unless set to ``0``."""
+
+    return value != "0"
+
+
+TOPK_FUSED_LONG_ROWS = _fused_long_rows_from_env(os.environ.get("QWEN38_TOPK_FUSED_LONG_ROWS"))
 
 
 def _topk_long_rows() -> dict[str, Any]:
-    """The slab block top-k's ``fused_long_rows`` keyword (only when the switch is on, so the default call is
-    unchanged)."""
+    """The slab block top-k's ``fused_long_rows`` keyword (only when the switch is on; off passes nothing, so the
+    call is the pre-T12 one)."""
 
     return {"fused_long_rows": True} if TOPK_FUSED_LONG_ROWS else {}
 

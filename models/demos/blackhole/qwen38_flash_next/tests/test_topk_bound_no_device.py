@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import ast
 import inspect
+import os
 import textwrap
 
 import pytest
@@ -243,8 +244,21 @@ def test_every_allocation_sized_topk_passes_its_bound() -> None:
         assert spreads == [f"_topk_bound({BOUNDED_SITES[name]})", *extra], (name, spreads)
 
 
-def test_the_fused_long_rows_switch_is_off_by_default(monkeypatch) -> None:
-    # default off: the slab call carries no new keyword, so it runs on a build without the op parameter (bitwise main)
+@pytest.mark.parametrize(
+    "value,expected", [(None, True), ("1", True), ("", True), ("yes", True), ("0", False)], ids=lambda v: repr(v)
+)
+def test_the_fused_long_rows_switch_is_on_unless_zero(value, expected) -> None:
+    # default on (T12 flip); QWEN38_TOPK_FUSED_LONG_ROWS=0 turns it off
+    assert qsa_module._fused_long_rows_from_env(value) is expected
+
+
+def test_the_fused_long_rows_switch_is_on_by_default(monkeypatch) -> None:
+    monkeypatch.delenv("QWEN38_TOPK_FUSED_LONG_ROWS", raising=False)
+    assert qsa_module._fused_long_rows_from_env(os.environ.get("QWEN38_TOPK_FUSED_LONG_ROWS")) is True
+
+
+def test_the_fused_long_rows_switch_states(monkeypatch) -> None:
+    # off: the slab call carries no new keyword, so it is the pre-T12 call (Classic past 32 chunks, bitwise old main)
     monkeypatch.setattr(qsa_module, "TOPK_FUSED_LONG_ROWS", False)
     assert qsa_module._topk_long_rows() == {}
     monkeypatch.setattr(qsa_module, "TOPK_FUSED_LONG_ROWS", True)

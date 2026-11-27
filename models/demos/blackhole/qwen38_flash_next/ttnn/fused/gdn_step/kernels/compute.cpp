@@ -9,7 +9,7 @@
 // [part * 4/S, ...): the conv, the l2 norms and the gates whole, the state update, read-out and gated output on its
 // columns only (each output tile's arithmetic and accumulation order are the S = 1 program's).  The gated norm's
 // statistic takes the gathered read-out (cb_og: all parts' bf16 tiles, as cb_obf holds them at S = 1).
-// Runtime args: 0 items on this core; 1 the part (S > 1).
+// Runtime args: 0 items on this core; 1 the part (S > 1); 2 (role 1) the own v / z tile count (lane sharing).
 
 #include <cstdint>
 
@@ -47,6 +47,10 @@ constexpr uint32_t cb_obf = cb_convsum, cb_nrmw = cb_sq, cb_nrm = cb_unit, cb_si
 constexpr uint32_t cb_og = 28, cb_oown = 29;
 // D4: a value core's (role 1) sigmoid(z), computed ahead of the recurrence (fp32, as cb_sig)
 constexpr uint32_t cb_sigz = 30;
+// D4 lane sharing (role 1, split 1, L > 1 lanes): this core's own convolved v tiles (bf16) and sigmoid(z) tiles (fp32)
+// for its writer to send to the head's L value cores
+constexpr uint32_t share = get_named_compile_time_arg_val("share");
+constexpr uint32_t cb_vown = 29, cb_zown = 31;
 constexpr uint32_t head_tiles = 4;  // 128 / 32
 constexpr uint32_t split = get_named_compile_time_arg_val("split");
 // W36 q/k cores (role, as the reader): 0 = q, k and v here; 1 = a value core (v here, q / k rows land in cb_qrow /
@@ -68,8 +72,8 @@ constexpr uint32_t one_bits = 0x3F800000, twenty_bits = 0x41A00000;
 // conv[t] = silu(bf16(sum_i slot_i[t] * tap_i[t])) for the 12 q/k/v tiles; taps broadcast row 0.  The reader pushes
 // the inputs per tile (cb_s tile-major: tile t's slots at 3t + i; cb_t: its taps at 4t + i), so tile t starts as soon
 // as its own eight tiles landed.
-ALWI void conv_silu() {
-    for (uint32_t t = 0; t < qkv_tiles; ++t) {
+ALWI void conv_silu(uint32_t tiles = qkv_tiles, uint32_t out_cb = cb_qkv) {
+    for (uint32_t t = 0; t < tiles; ++t) {
         CircularBuffer(cb_p).wait_front(t + 1);
         CircularBuffer(cb_s).wait_front(3 * (t + 1));
         CircularBuffer(cb_t).wait_front(4 * (t + 1));
@@ -99,10 +103,10 @@ ALWI void conv_silu() {
         silu_tile(0);
         tile_regs_commit();
         tile_regs_wait();
-        CircularBuffer(cb_qkv).reserve_back(1);
-        pack_reconfig_data_format(cb_qkv);
-        pack_tile(0, cb_qkv);
-        CircularBuffer(cb_qkv).push_back(1);
+        CircularBuffer(out_cb).reserve_back(1);
+        pack_reconfig_data_format(out_cb);
+        pack_tile(0, out_cb);
+        CircularBuffer(out_cb).push_back(1);
         tile_regs_release();
         CircularBuffer(cb_convsum).pop_front(1);
     }
@@ -432,14 +436,14 @@ ALWI void recurrence_rest() {
 
 // sigmoid(z) (fp32) for this part's columns -> sig_cb: inside the gated norm (roles 0 / 2), ahead of the recurrence
 // on a value core (role 1: cb_sigz, its own CB, so it does not hold the recurrence's cb_vread pages)
-ALWI void sigmoid_z(uint32_t sig_cb) {
-    CircularBuffer(cb_z).wait_front(col_tiles);
+ALWI void sigmoid_z(uint32_t sig_cb, uint32_t tiles = col_tiles) {
+    CircularBuffer(cb_z).wait_front(tiles);
     reconfig_data_format_srca(cb_z);
     copy_init(cb_z);
     sigmoid_tile_init<false>();
     pack_reconfig_data_format(sig_cb);
-    CircularBuffer(sig_cb).reserve_back(col_tiles);
-    for (uint32_t j = 0; j < col_tiles; ++j) {
+    CircularBuffer(sig_cb).reserve_back(tiles);
+    for (uint32_t j = 0; j < tiles; ++j) {
         tile_regs_acquire();
         copy_tile(cb_z, j, 0);
         sigmoid_tile<VectorMode::RC, false>(0);
@@ -448,8 +452,8 @@ ALWI void sigmoid_z(uint32_t sig_cb) {
         pack_tile(0, sig_cb);
         tile_regs_release();
     }
-    CircularBuffer(sig_cb).push_back(col_tiles);
-    CircularBuffer(cb_z).pop_front(col_tiles);
+    CircularBuffer(sig_cb).push_back(tiles);
+    CircularBuffer(cb_z).pop_front(tiles);
 }
 
 // gated = bf16(bf16(w * bf16(o * rsqrt(mean(o^2) + eps))) * sigmoid(z)), for this part's columns (the statistic over
@@ -571,12 +575,15 @@ void kernel_main() {
             // D4: a value core's own work ahead of the q / k rows, in the order its inputs land (the reader sends a / b
             // and the gate constants first, then the v conv groups, then z and the state); every step's arithmetic is
             // unchanged (each writes its own CBs)
+            // lane sharing (share = L > 1): only this core's own v / z tiles, packed for the writer to send to the
+            // head's L cores (cb_vown / cb_zown); the reader pushes the gathered cb_qkv / cb_sigz
+            const uint32_t own = share > 1 ? get_arg_val<uint32_t>(2) : qkv_tiles;
             gate_scalars();
-            conv_silu();
-            CircularBuffer(cb_p).pop_front(qkv_tiles);
-            CircularBuffer(cb_s).pop_front(3 * qkv_tiles);
-            CircularBuffer(cb_t).pop_front(4 * qkv_tiles);
-            sigmoid_z(cb_sigz);
+            conv_silu(own, share > 1 ? cb_vown : cb_qkv);
+            CircularBuffer(cb_p).pop_front(own);
+            CircularBuffer(cb_s).pop_front(3 * own);
+            CircularBuffer(cb_t).pop_front(4 * own);
+            sigmoid_z(share > 1 ? cb_zown : cb_sigz, own);
             recurrence_decay();
             recurrence_rest();
             CircularBuffer(cb_scaler).wait_front(2);  // filled by the reader while the state landed

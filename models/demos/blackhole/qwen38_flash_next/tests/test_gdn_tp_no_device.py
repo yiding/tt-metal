@@ -262,14 +262,17 @@ def test_the_step_kernels_read_the_geometry_as_named_args() -> None:
     source = inspect.getsource(gdn_step.run)
     # W32: the value-column split is a named arg of all three kernels (the reader's through ``named``)
     assert "named=named" in source
-    assert 'named={"value_heads": heads, "qk_heads": geometry.qk_heads, "split": split, "role": 0}' in source
-    assert 'named={"split": split, "role": 0}' in source
-    assert '"split": split, "role": 0}' in source.split("named = ", 1)[1].split("\n")[0]
-    # W36: the q/k-core form passes the same geometry, split 1 and its role to all three kernels
+    # D4: the classic form passes the no-sharing args (NO_SHARE: gather semaphore 0, share 1) with them
+    assert 'named={"value_heads": heads, "qk_heads": geometry.qk_heads, "split": split, "role": 0, **NO_SHARE}' in source
+    assert 'named={"split": split, "role": 0, "share": 1}' in source
+    assert '"split": split, "role": 0, **NO_SHARE}' in source.split("named = ", 1)[1].split("\n")[0]
+    # W36: the q/k-core form passes the same geometry, its split (D4: the value cores' qk_split) and its role to all
+    # three kernels, plus (D4) the gather / lane-sharing args
     qk_source = inspect.getsource(gdn_step._run_qk)
-    assert 'named={**geometry_named, "split": 1, "role": role}' in qk_source
-    assert 'named={"value_heads": heads, "qk_heads": qk_heads, "split": 1, "role": role}' in qk_source
-    assert 'named={"split": 1, "role": role}' in qk_source
+    assert 'role_split = split if role == 1 else 1' in qk_source
+    assert 'named={**geometry_named, "split": role_split, "role": role, **role_named}' in qk_source
+    assert 'named={"value_heads": heads, "qk_heads": qk_heads, "split": role_split, "role": role, **role_named}' in qk_source
+    assert 'named={"split": role_split, "role": role, "share": role_named["share"]}' in qk_source
     for text in (reader, writer, (kernels / "compute.cpp").read_text()):
         assert 'get_named_compile_time_arg_val("split")' in text
         assert 'get_named_compile_time_arg_val("role")' in text

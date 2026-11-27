@@ -38,6 +38,13 @@ static_assert(role != 2 || split == 1, "the q/k cores run unsplit");
 // the semaphore the split parts' read-out tiles land on (0 in the one-core-per-item program, 1 in the q/k-core form,
 // whose semaphore 0 counts the q / k rows)
 constexpr uint32_t gather_sem = get_named_compile_time_arg_val("gather_sem");
+// D4 lane sharing (q/k-core form, split 1, rows L > 1): the lanes' value cores of a head split its v conv and sigmoid(z)
+// tiles; 1 = off
+constexpr uint32_t share = get_named_compile_time_arg_val("share");
+constexpr uint32_t share_v_sem = get_named_compile_time_arg_val("share_v_sem");
+constexpr uint32_t share_z_sem = get_named_compile_time_arg_val("share_z_sem");
+static_assert(share == 1 || (role == 1 && split == 1), "lane sharing runs on unsplit value cores");
+constexpr uint32_t cb_qkv = 11, cb_sigz = 30;
 constexpr uint32_t local_state_tiles = head_tiles * col_tiles;  // state rows i, this part's columns
 constexpr uint32_t value_heads = get_named_compile_time_arg_val("value_heads");
 constexpr uint32_t qk_repeat = value_heads / get_named_compile_time_arg_val("qk_heads");  // 3 at every width
@@ -224,18 +231,28 @@ void kernel_main() {
         // D4: a q/k-form core (one unit) lands its reads in the order its compute uses them, each batch behind one
         // barrier: (role 1) the a / b tiles and gate constants first (the compute's gates run while the rest lands),
         // then the conv groups (role 1: its v columns and the norm weight; role 2: the four q or k tiles), then
-        // (role 1) the z and state tiles while the row mask and the scalers are filled, the q / k rows, and at split
-        // S > 1 the parts' gathered read-out (semaphore gather_sem).  The scalers are filled off the critical path (the
-        // compute waits for them at the l2 / gated norm).  Role 1 args: lane, head, then at S > 1 the part.
+        // (role 1) the z and state tiles, the row mask, the scalers (off the critical path: the compute waits for
+        // them at the l2 / gated norm), the q / k rows, and at split S > 1 the parts' gathered read-out (semaphore
+        // gather_sem).  Lane sharing (`share` = L > 1 lanes, split 1): the L value cores of a head each convolve and
+        // gate only their own v / z tiles (t % L == lane) and their writers send them to all L cores' cb_qkv / cb_sigz
+        // (semaphores share_v_sem / share_z_sem, L arrivals each).
+        // Role 1 args: lane, head, then at S > 1 the part (and the parts' NoC (x, y), the writer's); at L > 1 the own
+        // tile count and four own tile slots (and the L cores' NoC (x, y), the writer's).
         const uint32_t lane = get_arg_val<uint32_t>(arg++);
         const uint32_t head = get_arg_val<uint32_t>(arg++);  // role 2: the qk head
         const uint32_t col0 = split > 1 ? get_arg_val<uint32_t>(arg) * col_tiles : 0;
+        // the v / z tiles this core convolves / gates: all its columns, or at L > 1 its own share
+        const uint32_t own_tiles = share > 1 ? get_arg_val<uint32_t>(arg) : qkv_tiles;
+        uint32_t own[qkv_tiles];
+        for (uint32_t c = 0; c < own_tiles; ++c) {
+            own[c] = share > 1 ? get_arg_val<uint32_t>(arg + 1 + c) : col0 + c;
+        }
         uint32_t qkv_pages[qkv_tiles];
-        for (uint32_t c = 0; c < qkv_tiles; ++c) {
+        for (uint32_t c = 0; c < own_tiles; ++c) {
             if constexpr (role == 2) {
                 qkv_pages[c] = (get_arg_val<uint32_t>(arg) ? k_tile0 : 0) + head * head_tiles + c;  // 0 q, 1 k
             } else {
-                qkv_pages[c] = v_tile0 + head * head_tiles + col0 + c;
+                qkv_pages[c] = v_tile0 + head * head_tiles + own[c];
             }
         }
         // a and b take whole tiles each (two at TP1's 48 heads): head h is column h % 32 of tile h / 32
@@ -250,14 +267,14 @@ void kernel_main() {
             CircularBuffer(cb_ab).push_back(2);
             CircularBuffer(cb_dtna).push_back(2);
         }
-        CircularBuffer(cb_p).reserve_back(qkv_tiles);
-        CircularBuffer(cb_s).reserve_back(3 * qkv_tiles);
-        CircularBuffer(cb_t).reserve_back(4 * qkv_tiles);
+        CircularBuffer(cb_p).reserve_back(own_tiles);
+        CircularBuffer(cb_s).reserve_back(3 * own_tiles);
+        CircularBuffer(cb_t).reserve_back(4 * own_tiles);
         const ConvInputs conv_l1 = {
             .projected = CircularBuffer(cb_p).get_write_ptr(),
             .slots = CircularBuffer(cb_s).get_write_ptr(),
             .taps = CircularBuffer(cb_t).get_write_ptr()};
-        for (uint32_t t = 0; t < qkv_tiles; ++t) {
+        for (uint32_t t = 0; t < own_tiles; ++t) {
             read_conv_group(qkv_pages[t], t, conv_l1, projected, slot0, slot1, slot2, tap0, tap1, tap2, tap3);
         }
         if constexpr (role == 1) {
@@ -268,7 +285,7 @@ void kernel_main() {
             read_pages(cb_w, norm, norm_pages, col_tiles, bf16_tile_bytes);
         }
         noc.async_read_barrier();
-        for (uint32_t t = 0; t < qkv_tiles; ++t) {
+        for (uint32_t t = 0; t < own_tiles; ++t) {
             noc.async_write(
                 CoreLocalMem<uint32_t>(conv_l1.projected),
                 newest,
@@ -276,9 +293,9 @@ void kernel_main() {
                 {.offset_bytes = t * bf16_tile_bytes},
                 {.page_id = qkv_pages[t]});
         }
-        CircularBuffer(cb_p).push_back(qkv_tiles);
-        CircularBuffer(cb_s).push_back(3 * qkv_tiles);
-        CircularBuffer(cb_t).push_back(4 * qkv_tiles);
+        CircularBuffer(cb_p).push_back(own_tiles);
+        CircularBuffer(cb_s).push_back(3 * own_tiles);
+        CircularBuffer(cb_t).push_back(4 * own_tiles);
         if constexpr (role == 2) {
             fill_scalers();  // the l2 norm's (the compute's conv runs meanwhile)
         }
@@ -286,8 +303,8 @@ void kernel_main() {
             CircularBuffer(cb_w).push_back(col_tiles);
             uint32_t z_pages[col_tiles];
             uint32_t state_pages[local_state_tiles];
-            for (uint32_t c = 0; c < col_tiles; ++c) {
-                z_pages[c] = z_tile0 + head * head_tiles + col0 + c;
+            for (uint32_t c = 0; c < own_tiles; ++c) {
+                z_pages[c] = z_tile0 + head * head_tiles + own[c];
             }
             // local state tile i * col_tiles + c = the head's tile (row i, column col0 + c)
             for (uint32_t i = 0; i < head_tiles; ++i) {
@@ -296,13 +313,20 @@ void kernel_main() {
                         (lane * value_heads + head) * head_state_tiles + i * head_tiles + col0 + c;
                 }
             }
-            read_pages(cb_z, projected, z_pages, col_tiles, bf16_tile_bytes);
+            read_pages(cb_z, projected, z_pages, own_tiles, bf16_tile_bytes);
             read_pages(cb_state, state, state_pages, local_state_tiles, fp32_tile_bytes);
             fill_mask(lane);
-            fill_scalers();  // the gated norm's
             noc.async_read_barrier();
-            CircularBuffer(cb_z).push_back(col_tiles);
+            CircularBuffer(cb_z).push_back(own_tiles);
             CircularBuffer(cb_state).push_back(local_state_tiles);
+            fill_scalers();  // the gated norm's
+            if constexpr (share > 1) {
+                // every lane's convolved v tiles (bf16) land in cb_qkv at their column from the head's L cores
+                CircularBuffer(cb_qkv).reserve_back(head_tiles);
+                Semaphore<> shared_v(share_v_sem);
+                shared_v.wait(share);
+                CircularBuffer(cb_qkv).push_back(head_tiles);
+            }
             // the l2-normed q and k rows (fp32) land in cb_qrow / cb_krow from the item's two q/k cores
             CircularBuffer(cb_qrow).reserve_back(head_tiles);
             CircularBuffer(cb_krow).reserve_back(head_tiles);
@@ -310,6 +334,13 @@ void kernel_main() {
             landed.wait(2);
             CircularBuffer(cb_qrow).push_back(head_tiles);
             CircularBuffer(cb_krow).push_back(head_tiles);
+            if constexpr (share > 1) {
+                // and the sigmoid(z) tiles (fp32) in cb_sigz
+                CircularBuffer(cb_sigz).reserve_back(head_tiles);
+                Semaphore<> shared_z(share_z_sem);
+                shared_z.wait(share);
+                CircularBuffer(cb_sigz).push_back(head_tiles);
+            }
             if constexpr (split > 1) {
                 // the parts' read-out tiles land in cb_og (part p at tiles [p * col_tiles, ...)) from their writers
                 CircularBuffer(cb_og).reserve_back(head_tiles);

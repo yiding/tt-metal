@@ -59,6 +59,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.decode_matmul import (
     prefill_linear,
     prefill_matmul_program_config,
 )
+from models.demos.blackhole.qwen38_flash_next.ttnn import prefill_dense as prefill_dense_module
 from models.demos.blackhole.qwen38_flash_next.ttnn.prefill_dense import (
     Qwen38TTNNPrefillDense,
     is_row_group_rows,
@@ -106,6 +107,10 @@ FUSED_MOE_TP_SIZES: dict[str, tuple[int, ...]] = {
 # linear's column bit for bit (the same K sequence and K-block points). TP4 keeps the separate weights, and the merged
 # one beside them when the fused shared expert is on.
 SHARED_MERGED_ONLY = TP_SIZE != 4
+# T13: the K-block caps of the row-group dense linears' tuned configs (validation/dense-t13 sweep): the router 20, the
+# narrow shared [gate | up | scalar] 40 (the shared down's K is 10 tiles: one block).
+ROW_GROUP_ROUTER_K_CAP = 20
+ROW_GROUP_K_CAP = 40
 
 
 def moe_fused_admitted(name: str) -> bool:
@@ -1978,12 +1983,22 @@ class Qwen38TTNNMoE:
 
         rows = self.rows if rows is None else rows
         configs = self.__dict__.setdefault("_slab_program_configs", {})
-        key = (k, n, exact, rows)
+        key = (k, n, exact, rows, prefill_dense_module.ROW_GROUP_TUNED)
         if key not in configs:
             if exact:
-                configs[key] = row_group_program_config(prefill_matmul_program_config, self.mesh_device, rows, k, n)
+                config = row_group_program_config(prefill_matmul_program_config, self.mesh_device, rows, k, n)
             else:
-                configs[key] = self.prefill_dense.program_config(rows, k, n)
+                config = self.prefill_dense.program_config(rows, k, n)
+            # T13: a row group's config with the tuned K / M blocks (prefill_dense.tuned_row_group_config; the router's
+            # compute_config and the shared linears' shared_compute_config have fp32 DEST and no L1 acc: bitwise)
+            configs[key] = prefill_dense_module.tuned_row_group_config(
+                self.mesh_device,
+                config,
+                rows,
+                k,
+                k_cap=ROW_GROUP_ROUTER_K_CAP if exact else ROW_GROUP_K_CAP,
+                weight_dtype=self.weights.router.dtype if exact else self.weights.shared_dtype,
+            )
         return configs[key]
 
     def _routed_partial_blocks(self, full_hidden, routing: Qwen38TTNNRouting, packed_w0_w1, packed_w2, phase_observer):

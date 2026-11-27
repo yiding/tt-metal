@@ -66,6 +66,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.decode_matmul import (
     validate_dram_sharded_weight,
 )
 from models.demos.blackhole.qwen38_flash_next.ttnn.prefill_dense import Qwen38TTNNPrefillDense, slab_working_set_bytes
+from models.demos.blackhole.qwen38_flash_next.ttnn import prefill_dense as prefill_dense_module
 from models.demos.blackhole.qwen38_flash_next.ttnn.qsa_paged import Qwen38QSAPagedBinding, Qwen38QSAPagedPools, Qwen38QSAPaging
 
 # Every per-device width below follows contracts.TP_SIZE (QWEN38_TP: 4, 2 or 1).
@@ -76,6 +77,12 @@ SLAB_SCORE_BLOCK_ROWS = 512
 # program) is at most this: the TP4 query-gate projection at 2048 rows (8 x 10 tiles), the largest served block. TP4's
 # slab linears all fit it; TP2's query-gate projection splits 2048-row slabs, TP1's every slab past 512 rows.
 SLAB_OUTPUT_TILES_PER_CORE = 80
+# T13: the K-block caps of the row-group projections' tuned configs (prefill_dense.tuned_row_group_config), from the
+# validation/dense-t13 sweep (TP2, 4096 / 16384 rows): the K = 2560 qg / index_q / index_k projections 20, the narrow
+# [k | v] 40, the K = 3072 out-projection 32 (the GDN out-projection's shape).
+ROW_GROUP_K_CAP = 20
+ROW_GROUP_KV_K_CAP = 40
+ROW_GROUP_OUT_K_CAP = 32
 TP_AXIS = 1
 STAGING_AXIS = 0  # the admitted mesh is 1 x TP_SIZE, so this axis has extent one
 # One device has no peer: at TP1 the hidden gather, the block-score all-reduce and the output reduce-scatter are skipped
@@ -6538,17 +6545,34 @@ class Qwen38TTNNQSA:
         (``out_block_h``) and the per-core M a whole number of such blocks, so a core loops over M blocks with the
         block's static circular buffers. Every K-dependent field, the subblock and the columns are the block's: each
         output tile is the same tile products accumulated over the same K blocks in the same order (bitwise the row
-        blocks' concat, as prefill_dense.row_group_program_config), without the hidden slices and the concat."""
+        blocks' concat, as prefill_dense.row_group_program_config), without the hidden slices and the concat. A row
+        group's config takes the tuned K / M blocks (T13, :meth:`_one_call_config`)."""
 
         rows, k = _shape(full_hidden)[2], _shape(full_hidden)[3]
         n = _shape(weight)[3]
+        config = self._one_call_config(rows, k, n, exact=exact)
+        if config is None:
+            if not is_slab_rows(rows):
+                raise ValueError(f"a one-call linear over {rows} rows needs a 2D-multicast slab config")
+            return self._linear_rows(full_hidden, weight, None, None, exact=exact)
+        return prefill_linear(full_hidden, weight, config, compute_kernel_config=self.projection_compute_config)
+
+    def _one_call_config(self, rows: int, k: int, n: int, *, exact: bool):
+        """The one-call config of :meth:`_linear_rows_one_call` (None: the slab's own path, ``_linear_rows``), built
+        once per shape. A row group's (``prefill_dense.is_row_group_rows``) takes
+        ``prefill_dense.tuned_row_group_config``'s K and M blocks (``ROW_GROUP_K_CAP``; bitwise: the projection
+        compute config has fp32 DEST and no packer L1 accumulation)."""
+
+        configs = self.__dict__.setdefault("_one_call_configs", {})
+        key = (rows, k, n, exact, prefill_dense_module.ROW_GROUP_TUNED)
+        if key in configs:
+            return configs[key]
         # a row group's rows (T9: the QSA row-group body) take the slab's blocks: the per-pass slab programs' fields
         block_rows = self._slab_block_rows(min(rows, MAX_SLAB_ROWS), k, n, exact=exact)
         reference = self._slab_program_config(block_rows, k, n, exact=exact)
         if block_rows == rows or getattr(reference, "per_core_M", None) is None:
-            if not is_slab_rows(rows):
-                raise ValueError(f"a one-call linear over {rows} rows needs a 2D-multicast slab config")
-            return self._linear_rows(full_hidden, weight, None, None, exact=exact)
+            configs[key] = None
+            return None
         grid = self.mesh_device.compute_with_storage_grid_size()
         m_tiles = rows // ttnn.TILE_SIZE
         block_h = int(reference.per_core_M)
@@ -6566,7 +6590,10 @@ class Qwen38TTNNQSA:
             fused_activation=reference.fused_activation,
             fuse_batch=bool(reference.fuse_batch),
         )
-        return prefill_linear(full_hidden, weight, config, compute_kernel_config=self.projection_compute_config)
+        configs[key] = prefill_dense_module.tuned_row_group_config(
+            self.mesh_device, config, rows, k, k_cap=ROW_GROUP_K_CAP, weight_dtype=self.weights.weight_dtype
+        )
+        return configs[key]
 
     def _linear_row_blocks(self, full_hidden, weight, block_rows: int, *, exact: bool):
         """:func:`prefill_linear` over ``block_rows``-row blocks of the slab rows against one interleaved copy of the
@@ -7421,7 +7448,7 @@ class Qwen38TTNNQSA:
         raw_key = self._linear_rows_one_call(full_hidden, self.weights.index_k, exact=True)
         qg = self._linear_rows_one_call(full_hidden, self.weights.qg, exact=False)
         kv = self.prefill_dense.fused_linear(
-            full_hidden, "kv", rows, compute_kernel_config=self.projection_compute_config
+            full_hidden, "kv", rows, compute_kernel_config=self.projection_compute_config, k_cap=ROW_GROUP_KV_K_CAP
         )
         self.mesh_contract.validate_tensor(index_q, placement=TensorPlacement.HEAD_SHARDED, shard_dim=3)
         self.mesh_contract.validate_tensor(raw_key, placement=TensorPlacement.REPLICATED)
@@ -7436,10 +7463,13 @@ class Qwen38TTNNQSA:
 
         _retag_tensor(gated, reference=full_hidden, shard_dim=3)
         self.mesh_contract.validate_tensor(gated, placement=TensorPlacement.HEAD_SHARDED, shard_dim=3)
+        # T13: the slab's config extended over the row group with the tuned K / M blocks (fp32 DEST, no L1 acc: bitwise)
         partial = prefill_linear(
             gated,
             self.weights.out,
-            self._slab_program_config(rows, LOCAL_QUERY_WIDTH, HIDDEN_SIZE),
+            self.prefill_dense.tuned_program_config(
+                rows, LOCAL_QUERY_WIDTH, HIDDEN_SIZE, k_cap=ROW_GROUP_OUT_K_CAP, weight_dtype=self.weights.weight_dtype
+            ),
             compute_kernel_config=self.projection_compute_config,
         )
         _deallocate(gated)

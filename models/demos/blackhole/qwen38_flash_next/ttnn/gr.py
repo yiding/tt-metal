@@ -68,6 +68,10 @@ INJECTION_SHAPE = (1, 1, 1, RESIDUAL_BRANCHES)
 # both).  Twelve tiles let the K-padded up matmul split the whole row over two
 # storage cores in one K block (decode_matmul needs K % (32 x cores) == 0).
 PARTIAL_WIDTH = RESIDUAL_RANK + 2 * 32
+# T13: the K-block cap of the chain's row-group down_inject linear (K = 4 H/TP) in prefill_dense.tuned_row_group_config
+# (the chain serves the row groups gr_rows does not: 4096 rows at TP2). The up linear (K = 384) keeps main's config: the
+# rule's pick was slower there (validation/dense-t13 sweep: 4096 rows 1.12x).
+ROW_GROUP_K_CAP = 32
 PARTIAL_REDUCTION_SHAPE = (1, 1, 1, PARTIAL_WIDTH)
 PARTIAL_REDUCTION_PADDED_SHAPE = (1, 1, 32, PARTIAL_WIDTH)
 # The prefill chunk's 32-row forms.  With 32 tokens the flat (branch, local hidden) row of token j
@@ -915,6 +919,7 @@ class Qwen38TTNNGatedResidual:
                 PARTIAL_WIDTH,
                 compute_kernel_config=self.compute_config,
                 dtype=ttnn.float32,
+                k_cap=ROW_GROUP_K_CAP,  # T13: a row group's tuned K / M blocks (fp32 DEST, no L1 acc: bitwise)
             )
         elif rows <= CHUNK_ROWS:
             partial = partial_tiles[0]

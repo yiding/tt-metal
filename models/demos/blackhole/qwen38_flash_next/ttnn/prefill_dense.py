@@ -14,6 +14,7 @@ because its outputs select experts and blocks; call sites ask for it with ``exac
 from __future__ import annotations
 
 import math
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
@@ -323,6 +324,86 @@ def slab_linear_l1_bytes(config, *, activation_tile_bytes: int, weight_tile_byte
     )
 
 
+# T11 / T13: the row-group linears' K and M blocks. The slab rule above uses K blocks of at most 8 tiles; with fp32 DEST
+# and packer_l1_acc off (every module's projection / shared / router compute config), ttnn's 2D-multicast matmul packs
+# the K-block partials to an fp32 intermediate and reloads them with UnpackToDest (exact), so every output tile is the
+# same tile products accumulated in the same K order whatever in0_block_w and the M block are: the bits do not change
+# (validation/gdn-t11 mm_probe*, validation/dense-t13 probes: bitwise at every variant, shape and row count). Wider K
+# blocks cut the per-block overhead and larger M blocks the weight re-reads; a one-tile M block is slower than main's.
+# ``tuned_row_group_config`` minimises padded per-core M x (0.6 + 0.3 / M block + 2.6 / K block) (T11's fit of the TP2
+# GDN in-projection's times) over M blocks of 2..8 tiles and the K blocks (divisors of K, at most the linear's cap)
+# whose per-core CB estimate fits ``SLAB_L1_BUDGET_BYTES``; grid columns and every N field stay the config's.
+# QWEN38_DENSE_PROJ_TUNED=0 keeps main's configs for every row-group linear (QWEN38_GDN_PROJ_TUNED=0: the GDN's only).
+DENSE_PROJ_TUNED_ENV = "QWEN38_DENSE_PROJ_TUNED"
+ROW_GROUP_TUNED = os.environ.get(DENSE_PROJ_TUNED_ENV, "1") != "0"
+ROW_GROUP_M_BLOCKS = range(2, 9)
+
+
+def _row_group_cost(per_core_m: int, block_h: int, in0_block_w: int) -> float:
+    return per_core_m * (0.6 + 0.3 / block_h + 2.6 / in0_block_w)
+
+
+def tuned_row_group_config(
+    mesh_device,
+    config,
+    rows: int,
+    k: int,
+    *,
+    k_cap: int,
+    weight_dtype,
+    out_dtype=None,
+    activation_dtype=None,
+):
+    """``config`` (main's row-group config for ``[rows, k] x [k, n]``, 2D multicast) with the K block and M block of the
+    cost model above (grid columns, the output subblock and every N field unchanged); ``config`` itself when tuning is
+    off (``ROW_GROUP_TUNED``), for a slab's rows, a config without the per-core fields, or when nothing fits or ranks
+    better. The caller's compute config must have fp32 DEST and packer_l1_acc off (the bitwise argument above)."""
+
+    if not ROW_GROUP_TUNED or not is_row_group_rows(rows) or getattr(config, "per_core_M", None) is None:
+        return config
+    grid = mesh_device.compute_with_storage_grid_size()
+    m_tiles, k_tiles = rows // ttnn.TILE_SIZE, k // ttnn.TILE_SIZE
+    spread = math.ceil(m_tiles / int(grid.y))
+    activation_bytes = TILE_BYTES_BY_DTYPE[activation_dtype or ttnn.bfloat16]
+    weight_bytes = TILE_BYTES_BY_DTYPE[weight_dtype]
+    out_bytes = TILE_BYTES_BY_DTYPE[out_dtype or ttnn.bfloat16]
+    main_block_h = int(config.out_block_h or config.per_core_M)
+    best = (_row_group_cost(int(config.per_core_M), main_block_h, int(config.in0_block_w)), config)
+    k_blocks = sorted((d for d in range(1, k_cap + 1) if k_tiles % d == 0), reverse=True)
+    for block_h in ROW_GROUP_M_BLOCKS:
+        if block_h > spread:
+            break
+        if block_h % int(config.out_subblock_h):
+            continue  # the output subblock tiles the M block
+        per_core_m = math.ceil(spread / block_h) * block_h
+        for in0_block_w in k_blocks:
+            tuned = ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
+                compute_with_storage_grid_size=(
+                    int(config.compute_with_storage_grid_size.x),
+                    math.ceil(m_tiles / per_core_m),
+                ),
+                in0_block_w=in0_block_w,
+                out_subblock_h=int(config.out_subblock_h),
+                out_subblock_w=int(config.out_subblock_w),
+                out_block_h=block_h,
+                out_block_w=int(config.out_block_w or config.per_core_N),
+                per_core_M=per_core_m,
+                per_core_N=int(config.per_core_N),
+                transpose_mcast=bool(config.transpose_mcast),
+                fused_activation=config.fused_activation,
+                fuse_batch=bool(config.fuse_batch),
+            )
+            estimate = slab_linear_l1_bytes(
+                tuned, activation_tile_bytes=activation_bytes, weight_tile_bytes=weight_bytes, out_tile_bytes=out_bytes
+            )
+            if estimate <= SLAB_L1_BUDGET_BYTES:  # the widest K block that fits this M block
+                score = _row_group_cost(per_core_m, block_h, in0_block_w)
+                if score < best[0]:
+                    best = (score, tuned)
+                break
+    return best[1]
+
+
 class Qwen38TTNNPrefillDenseWeights:
     """The resident prefill weights of one module: name -> (device tensor, spec).  Empty in every module but the QSA
     and the MoE."""
@@ -389,6 +470,23 @@ class Qwen38TTNNPrefillDense:
             )
         return self._program_configs[key]
 
+    def tuned_program_config(
+        self, rows: int, k: int, n: int, *, k_cap: int, weight_dtype, out_dtype=None, base=None, base_key=None
+    ):
+        """:func:`tuned_row_group_config` of a row group's config (``base``, named by the hashable ``base_key``; default
+        :meth:`program_config`), built once per shape and switch state; a slab's rows keep the base config."""
+
+        if (base is None) != (base_key is None):
+            raise ValueError("a caller's base config and its base_key go together")
+        key = ("tuned", ROW_GROUP_TUNED, rows, k, n, k_cap, weight_dtype, out_dtype, base_key)
+        if key not in self._program_configs:
+            if base is None:
+                base = self.program_config(rows, k, n)
+            self._program_configs[key] = tuned_row_group_config(
+                self.mesh_device, base, rows, k, k_cap=k_cap, weight_dtype=weight_dtype, out_dtype=out_dtype
+            )
+        return self._program_configs[key]
+
     def blocked_program_config(self, rows: int, k: int, n: int, block_n: int):
         """``row_group_blocked_program_config`` on the wide slab rule, built once per shape (T4's in-projection)."""
 
@@ -419,16 +517,24 @@ class Qwen38TTNNPrefillDense:
             block //= 2
         return block
 
-    def linear(self, activation, weight, rows: int, k: int, n: int, *, compute_kernel_config, dtype=None):
+    def linear(
+        self, activation, weight, rows: int, k: int, n: int, *, compute_kernel_config, dtype=None, k_cap: int | None = None
+    ):
         """``decode_matmul.prefill_linear`` over the slab rows on the wide config, in row blocks when one call would
-        not fit L1 (:meth:`block_rows`; the same per-row products, concatenated on the rows)."""
+        not fit L1 (:meth:`block_rows`; the same per-row products, concatenated on the rows). ``k_cap`` (T13): a row
+        group's one call takes :meth:`tuned_program_config` at that K-block cap (``compute_kernel_config`` fp32 DEST,
+        no L1 acc)."""
 
         block = self.block_rows(rows, k, n, weight_dtype=weight.dtype, out_dtype=dtype)
         if block == rows:
+            if k_cap is None:
+                config = self.program_config(rows, k, n)
+            else:
+                config = self.tuned_program_config(rows, k, n, k_cap=k_cap, weight_dtype=weight.dtype, out_dtype=dtype)
             return decode_matmul.prefill_linear(
                 activation,
                 weight,
-                self.program_config(rows, k, n),
+                config,
                 compute_kernel_config=compute_kernel_config,
                 dtype=dtype,
             )
@@ -468,19 +574,24 @@ class Qwen38TTNNPrefillDense:
                 raise ValueError(f"prefill dense weight {name!r} is attached twice")
             self.weights._entries[name] = entry
 
-    def fused_linear(self, activation, name: str, rows: int, *, compute_kernel_config):
+    def fused_linear(self, activation, name: str, rows: int, *, compute_kernel_config, k_cap: int | None = None):
         """One linear on the fused sibling ``name`` over the slab rows: the ``[1, 1, rows, N]`` interleaved DRAM output
         the caller cuts into the spec's whole-tile column slices with its own literal bounds (a captured body admits no
-        host-integer shape op) and hands to :meth:`retag_sharded`."""
+        host-integer shape op) and hands to :meth:`retag_sharded`. ``k_cap`` (T13): a row group's rows take
+        :meth:`tuned_program_config` at that K-block cap (``compute_kernel_config`` fp32 DEST, no L1 acc)."""
 
         weight, spec = self.weights.tensor(name), self.weights.spec(name)
         if not spec.columns:
             raise ValueError(f"prefill dense weight {name!r} is not a fused sibling")
+        if k_cap is None:
+            config = self.program_config(rows, spec.k, spec.n)
+        else:
+            config = self.tuned_program_config(rows, spec.k, spec.n, k_cap=k_cap, weight_dtype=spec.ttnn_dtype)
         return ttnn.linear(
             activation,
             weight,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            program_config=self.program_config(rows, spec.k, spec.n),
+            program_config=config,
             compute_kernel_config=compute_kernel_config,
         )
 

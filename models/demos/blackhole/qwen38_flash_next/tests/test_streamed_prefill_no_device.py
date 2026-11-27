@@ -214,7 +214,7 @@ def setup(monkeypatch):
         streamed_module.qsa_module,
         "derive_qsa_chunk_inputs",
         lambda scalar, constants, chunk, score_blocks=None, kv_valid_rows=None: SimpleNamespace(
-            scalar=scalar, score_blocks=score_blocks, deallocate=lambda: None
+            scalar=scalar, score_blocks=score_blocks, kv_valid_rows=kv_valid_rows, deallocate=lambda: None
         ),
     )
     selectors = itertools.count()
@@ -602,9 +602,12 @@ class FakeMTPExtension:
         assert len(tokens) == slab_state.rows and slab_state.rows in self.whole_rows
         self.pending = tuple(tokens)
 
-    def forward_slab(self, model, residual, *, slab_state, rope_rows, position_scalar, padding=None, score_blocks=None):
+    def forward_slab(
+        self, model, residual, *, slab_state, rope_rows, position_scalar, padding=None, score_blocks=None,
+        kv_valid_rows=None,
+    ):
         packed = self._enter()
-        self.log.append(("mtp-whole", slab_state.rows, self.pending, residual, packed, padding))
+        self.log.append(("mtp-whole", slab_state.rows, self.pending, residual, packed, padding, kv_valid_rows))
 
     def reset_chunk(self):
         self.log.append(("mtp-reset", self.rows))
@@ -624,7 +627,7 @@ class FakeMTPExtension:
     def forward_chunk_rows(self, model, residual, *, rope_rows, qsa_chunk, qsa_chunk_constants, selectors):
         assert qsa_chunk is not None and (selectors is None) == (self.rows != CHUNK_ROWS)
         packed = self._enter()
-        self.log.append(("mtp-rows", self.rows, self.pending, residual, packed))
+        self.log.append(("mtp-rows", self.rows, self.pending, residual, packed, qsa_chunk.kv_valid_rows))
 
     def forward_slab_rows(self, model, residual, *, rope_rows, position_scalar, real_rows=None):
         packed = self._enter()
@@ -694,12 +697,16 @@ def test_mtp_rows_run_after_layer_47_per_pass_with_the_tokens_one_ahead(
             expected = expected[: -(-item.real_rows // LONG_CHUNK_ROWS) * LONG_CHUNK_ROWS]
         assert call[2] == expected, item
         assert call[3] == final  # the pass's layer-47 output
+        # D2: the whole-slab and chunk rows take the pass's sparse_sdpa staging hint P + rows, as the backbone's QSA
+        # layers do (the same program as the backbone's on that pass at any depth)
         if item.kind == "slab" and whole:  # one pass on the slab state, the pass's padding with it
             assert call[0] == "mtp-whole" and call[1] == item.rows and (call[5] is not None) == item.padded
+            assert call[6] == item.position + item.rows
         elif item.kind == "slab":
             assert call[0] == "mtp-slab" and call[1] == len(expected)
         else:
             assert call[0] == "mtp-rows" and call[1] == item.rows
+            assert call[5] == item.position + item.rows
         packed = call[4]
         assert (packed == (("resident", 0), ("resident-w2", 0))) == mtp_resident
     # the MTP layer's MoE: resident, or streamed once per group as the last (49th) upload

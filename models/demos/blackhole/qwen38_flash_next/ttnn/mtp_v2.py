@@ -3432,13 +3432,17 @@ class Qwen38TTNNMTPChunkExtension:
         position_scalar,
         padding=None,
         score_blocks: int | None = None,
+        kv_valid_rows: int | None = None,
     ):
         """The MTP layer's rows of a whole slab in one pass of the layer (the whole-slab form): the slab state's token
         row (:meth:`write_whole_slab_tokens`) embedded, mixed with the slab's layer-47 residual rows (not consumed),
         through the layer's slab body with its slab chunk state, the slab's RoPE rows and QSA inputs derived from its
         position scalar. ``padding`` (a padded slab) is the backbone's; the QSA layer ignores it (its pad rows only
         write cache rows past the prompt, as the backbone's QSA layers do). ``score_blocks``: the slab's QSA score width
-        (``qsa.slab_score_blocks`` of its host position; None: the allocated row)."""
+        (``qsa.slab_score_blocks`` of its host position; None: the allocated row). ``kv_valid_rows``: the slab's host
+        end P + rows, the sparse_sdpa L1 staging hint the backbone's QSA layers get for the same pass (D2: without it
+        the call at the allocated width, ``score_blocks`` None, had no window end and ran an unstaged slab program on a
+        paged pool or a cache past the window, which no warm compiles: a program cache miss after the captures)."""
 
         rows = int(slab_state.rows)
         if not self.has_slab_layer_state(rows):
@@ -3454,7 +3458,11 @@ class Qwen38TTNNMTPChunkExtension:
         _deallocate(spliced)
         constants = slab_state.qsa_chunk_constants
         qsa_chunk = qsa_module.derive_qsa_chunk_inputs(
-            position_scalar, model.qsa_position_constants, constants, score_blocks=score_blocks
+            position_scalar,
+            model.qsa_position_constants,
+            constants,
+            score_blocks=score_blocks,
+            kv_valid_rows=kv_valid_rows,
         )
         try:
             out = self.alignment.layer.forward_chunk_generic(

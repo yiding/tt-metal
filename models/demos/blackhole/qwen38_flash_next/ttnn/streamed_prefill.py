@@ -1467,7 +1467,12 @@ class Qwen38StreamedPrefill:
     def _mtp_rows(self, item, residual, rope, scalar, selectors, padding=None) -> None:
         """The MTP layer's rows of one pass on its layer-47 residual rows (not consumed): the tokens one position
         ahead, the extension of the pass's form (a slab: the 128-row twin's whole-slab form when it holds a state of
-        the slab's rows, one pass of the layer on the slab state's buffers; else its slab form, 128-row slices)."""
+        the slab's rows, one pass of the layer on the slab state's buffers; else its slab form, 128-row slices).
+
+        D2: the whole-slab and 128-row chunk calls take the pass's ``kv_valid_rows`` (P + rows) as the backbone's QSA
+        layers do, so the MTP layer's sparse_sdpa runs the program the backbone ran on the same pass (same rows, same
+        L1 staging window): covered at any depth. The 128-row slices of a slab without a whole-slab state keep the
+        unhinted form (the backbone's pass there is the slab, not 128 rows); 32-row chunks never stage."""
 
         model = self.model
         ahead = self._mtp_ahead[item.start : item.start + item.real_rows]
@@ -1484,6 +1489,7 @@ class Qwen38StreamedPrefill:
                 position_scalar=scalar,
                 padding=padding,
                 score_blocks=_score_blocks(model, item, getattr(self, "score_blocks_override", None)),
+                kv_valid_rows=int(item.position) + item.rows,
             )
             return
         if item.kind == "slab":
@@ -1501,7 +1507,9 @@ class Qwen38StreamedPrefill:
         extension = self.mtp if item.kind == "short" else self.long_mtp
         extension.write_tokens(model, ahead)
         constants = item.chunk_state.qsa_chunk_constants
-        qsa_chunk = qsa_module.derive_qsa_chunk_inputs(scalar, model.qsa_position_constants, constants)
+        qsa_chunk = qsa_module.derive_qsa_chunk_inputs(
+            scalar, model.qsa_position_constants, constants, kv_valid_rows=int(item.position) + item.rows
+        )
         extension.forward_chunk_rows(
             model, residual, rope_rows=rope, qsa_chunk=qsa_chunk, qsa_chunk_constants=constants, selectors=selectors
         )

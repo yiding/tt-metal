@@ -341,16 +341,21 @@ def test_whole_slab_form_runs_the_mtp_layer_once_per_slab_on_the_slab_states_buf
     monkeypatch.setattr(
         mtp_v2.qsa_module,
         "derive_qsa_chunk_inputs",
-        lambda scalar, position_constants, constants, score_blocks=None: derived.append((scalar, constants))
+        lambda scalar, position_constants, constants, score_blocks=None, kv_valid_rows=None: derived.append(
+            (scalar, constants, kv_valid_rows)
+        )
         or qsa_inputs,
     )
     model.qsa_position_constants = "positions"
     alignment.input_mixer.calls.clear()
     layer.calls.clear()
     roots = SimpleNamespace(shape=(1, 4, 512, LOCAL))
-    ext128.forward_slab(model, roots, slab_state=slab512, rope_rows="rope512", position_scalar="P", padding="pad")
+    ext128.forward_slab(
+        model, roots, slab_state=slab512, rope_rows="rope512", position_scalar="P", padding="pad", kv_valid_rows=4608
+    )
     assert alignment.input_mixer.calls == [((1, 1, 512, LOCAL), (1, 4, 512, LOCAL))]
-    assert derived == [("P", "constants512"), "released"]
+    # D2: the slab's staging hint reaches the QSA inputs (the backbone's program for the pass at any depth)
+    assert derived == [("P", "constants512", 4608), "released"]
     (forward,) = layer.calls
     assert forward[0] == "forward" and forward[1].name == "mixed" and forward[2] == 512
     assert forward[3] == {

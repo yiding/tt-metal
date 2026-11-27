@@ -53,17 +53,17 @@ class _TimedRouted:
         self.inner = inner
         self.counters = self.Counters()
         self.table: dict[int, list[int]] = {}
+        self.pending: list = []
         self.summary = lambda expert_bytes: by_rows_cls.summary(self, expert_bytes)
+        self.record = lambda rows, elapsed, indices: by_rows_cls.record(self, rows, elapsed, indices)
+        self.clear = lambda: by_rows_cls.clear(self)
 
     def __call__(self, layer, hidden, indices, scores, out=None):
         started = time.perf_counter_ns()
         result = self.inner(layer, hidden, indices, scores) if out is None else self.inner(
             layer, hidden, indices, scores, out=out)
         elapsed = time.perf_counter_ns() - started
-        entry = self.table.setdefault(int(hidden.shape[0]), [0, 0, 0])
-        entry[0] += 1
-        entry[1] += elapsed
-        entry[2] += int(indices.reshape(-1).unique().numel())
+        self.record(int(hidden.shape[0]), elapsed, indices)  # D12: distinct experts counted at summary time
         self.counters.per_layer_ns[int(layer)] = self.counters.per_layer_ns.get(int(layer), 0) + elapsed
         return result
 
@@ -241,7 +241,7 @@ def main() -> None:
                 for number, trace_id in enumerate(capture.trace.trace_ids):
                     segment_of[int(trace_id)] = number
             replayer.counters.reset()
-            routed.table.clear()
+            routed.clear()
             routed.counters.reset()
             events.clear()
             activate(f"one-row-{index}")
@@ -278,7 +278,7 @@ def main() -> None:
                 lanes.step()
             ttnn.synchronize_device(mesh)
             replayer.counters.reset()
-            routed.table.clear()
+            routed.clear()
             routed.counters.reset()
             activate(f"lanes-{index}")
             steps = []

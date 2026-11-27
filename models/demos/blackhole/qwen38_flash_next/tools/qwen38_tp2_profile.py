@@ -369,18 +369,35 @@ class RoutedByRows:
         self.inner = inner
         self.counters = inner.counters
         self.table: dict[int, list[int]] = {}
+        # D12: the distinct-expert count (``unique()``, ~20-25 us) used to run inside the cut, on the critical path
+        # (D11: it inflated each cut's "routed" time and the walls). Only a copy of the indices is taken in the cut;
+        # the count is folded in at ``summary`` / ``clear``.
+        self.pending: list[tuple[int, Any]] = []
+
+    def record(self, rows: int, elapsed: int, indices) -> None:
+        entry = self.table.setdefault(rows, [0, 0, 0])
+        entry[0] += 1
+        entry[1] += elapsed
+        self.pending.append((rows, indices.detach().clone()))
+
+    def fold(self) -> None:
+        for rows, indices in self.pending:
+            self.table[rows][2] += int(indices.reshape(-1).unique().numel())
+        self.pending.clear()
+
+    def clear(self) -> None:
+        self.table.clear()
+        self.pending.clear()
 
     def __call__(self, layer, hidden, indices, scores, out=None):
         started = time.perf_counter_ns()
         result = self.inner(layer, hidden, indices, scores, out=out)
         elapsed = time.perf_counter_ns() - started
-        entry = self.table.setdefault(int(hidden.shape[0]), [0, 0, 0])
-        entry[0] += 1
-        entry[1] += elapsed
-        entry[2] += int(indices.reshape(-1).unique().numel())
+        self.record(int(hidden.shape[0]), elapsed, indices)
         return result
 
     def summary(self, expert_bytes: int) -> dict[str, Any]:
+        RoutedByRows.fold(self)
         return {
             str(rows): {
                 "calls": calls,
@@ -585,7 +602,7 @@ def run_device(args: argparse.Namespace) -> None:
 
         def reset_counters() -> None:
             routed.counters.reset()
-            routed.table.clear()
+            routed.clear()
             replayer.counters.reset()
             cut_recorder.reset()
             pass_segments.clear()

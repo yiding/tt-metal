@@ -87,6 +87,11 @@ struct MatmulMultiCoreReuseMultiCastDRAMShardedProgramConfig {
     // bank run the multi-core pipeline; a call that does not qualify keeps the behaviour above and its
     // validation (num_workers_per_dram_bank > 1 is then Blackhole only).
     bool use_multicore_pipeline = false;
+    // Multi-core pipeline only. true (the default): each core group starts its K blocks at a rotated
+    // position so that cores reading the same activation rows do not hit the same shard at the same
+    // time. false: every core sums its K blocks in order (with no K split, the same summation order as
+    // the single-reader program).
+    bool rotate_k_blocks = true;
 };
 
 struct MatmulMultiCoreReuseMultiCastBatchedDRAMShardedProgramConfig {

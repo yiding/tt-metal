@@ -26,7 +26,7 @@ from tt_py_test_utils_common.utility_functions import comp_pcc, is_blackhole, is
 
 pytestmark = pytest.mark.use_module_device
 
-DTYPES = {"bf16": ttnn.bfloat16, "bfp8": ttnn.bfloat8_b, "bfp4": ttnn.bfloat4_b}
+DTYPES = {"bf16": ttnn.bfloat16, "bfp8": ttnn.bfloat8_b, "bfp4": ttnn.bfloat4_b, "fp32": ttnn.float32}
 
 # Blackhole: (K, N, weight, activation, output dtype, activation shard grid, activation shard width (tiles),
 #             output shard grid, output shard width (tiles), fidelity, fp32 Dest, stock in0_block_w, cores_per_bank
@@ -263,6 +263,7 @@ def _matmul(
     fp32=True,
     fused_activation=None,
     use_multicore_pipeline=None,
+    rotate_k_blocks=True,
     per_core_m=1,
     bias=None,
     packer_l1_acc=True,
@@ -277,6 +278,7 @@ def _matmul(
         num_workers_per_dram_bank=max(cores_per_bank, 1),
         # cores_per_bank >= 2 opts into the multi-core pipeline unless the caller says otherwise
         use_multicore_pipeline=cores_per_bank >= 2 if use_multicore_pipeline is None else use_multicore_pipeline,
+        rotate_k_blocks=rotate_k_blocks,
     )
     compute = ttnn.init_device_compute_kernel_config(
         x.device().arch(),
@@ -541,3 +543,51 @@ def test_pipeline_needs_the_opt_in(device, expect_error):
     pipeline = ttnn.to_torch(_matmul(x, w, in0_block_w=2, cores_per_bank=2, use_multicore_pipeline=True, **kw))
     assert not torch.equal(pipeline, one)
     _check(pipeline.reshape(32, -1), _reference(x, w, n), "bf16")
+
+
+@pytest.mark.parametrize(
+    "k, n, cores_per_bank, in0_block_w",
+    [
+        (4096, 4096, 2, 2),
+        # uneven columns (5 / 5 / 6 per bank) and a short last K block (128 = 25 x 5 + 3)
+        (4096, 4096, 3, 5),
+        # several column passes per core
+        (4096, 14336, 2, 4),
+        (3072, 2560, 2, 2),
+    ],
+)
+def test_unrotated_pipeline_matches_single_reader(device, k, n, cores_per_bank, in0_block_w):
+    """rotate_k_blocks=False: every core sums its K blocks in order. With fp32 Dest, one tile row and no K split
+    (cores per bank <= the bank's column tiles), each output then accumulates its K tiles in the single-reader
+    program's order, so the fp32 output (which shows any re-association) is bitwise the single-reader output.
+    The default rotation starts most core groups elsewhere in K and re-associates the sums. packer_l1_acc is off:
+    with it the single-reader program adds each K block's Dest sum into its L1 partial (blockwise association)
+    instead of reloading the partial into Dest, and no longer sums K strictly in order."""
+    case = _bank_case(device, k, n)
+    x, w = _operands(device, k, n, "bfp8", "bf16", case[5], case[6])
+    out_sw = case[8]
+    kw = dict(out_mc=_out(device, case[7], out_sw), out_dtype="fp32", per_core_n=out_sw, fidelity="HiFi2", fp32=True)
+    kw["packer_l1_acc"] = False
+
+    def run(**extra):
+        return ttnn.to_torch(_matmul(x, w, **kw, **extra)).reshape(32, -1)[:, :n]
+
+    single = run(in0_block_w=case[6], cores_per_bank=0)
+    unrotated = run(in0_block_w=in0_block_w, cores_per_bank=cores_per_bank, rotate_k_blocks=False)
+    rotated = run(in0_block_w=in0_block_w, cores_per_bank=cores_per_bank)
+    assert torch.equal(unrotated.view(torch.int32), single.view(torch.int32))
+    assert not torch.equal(rotated.view(torch.int32), single.view(torch.int32))
+    _check(rotated, _reference(x, w, n), "fp32")
+
+
+def test_rotate_k_blocks_default_and_repr():
+    config = ttnn.MatmulMultiCoreReuseMultiCastDRAMShardedProgramConfig(
+        in0_block_w=2, per_core_M=1, per_core_N=1, num_workers_per_dram_bank=2, use_multicore_pipeline=True
+    )
+    assert config.rotate_k_blocks
+    assert "rotate_k_blocks" in repr(config)
+    config.rotate_k_blocks = False
+    assert not config.rotate_k_blocks
+    assert not ttnn.MatmulMultiCoreReuseMultiCastDRAMShardedProgramConfig(
+        in0_block_w=2, per_core_M=1, per_core_N=1, rotate_k_blocks=False
+    ).rotate_k_blocks

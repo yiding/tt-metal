@@ -564,14 +564,15 @@ void py_module(nb::module_& mod) {
 
     matmul_multi_core_reuse_multicast_dram_sharded_program_config
         .def(
-            nb::init<std::size_t, std::size_t, std::size_t, std::optional<UnaryWithParam>, std::size_t, bool>(),
+            nb::init<std::size_t, std::size_t, std::size_t, std::optional<UnaryWithParam>, std::size_t, bool, bool>(),
             nb::kw_only(),
             nb::arg("in0_block_w").noconvert(),
             nb::arg("per_core_M").noconvert(),
             nb::arg("per_core_N").noconvert(),
             nb::arg("fused_activation") = nb::none(),
             nb::arg("num_workers_per_dram_bank") = 1,
-            nb::arg("use_multicore_pipeline") = false)
+            nb::arg("use_multicore_pipeline") = false,
+            nb::arg("rotate_k_blocks") = true)
         .def_rw("in0_block_w", &MatmulMultiCoreReuseMultiCastDRAMShardedProgramConfig::in0_block_w, R"doc(
             Block width for both input tensors along the K dimension (shared inner dimension).
 
@@ -636,19 +637,33 @@ void py_module(nb::module_& mod) {
             would otherwise duplicate activation traffic; each group then reads the weights.
             A call that does not qualify runs as if the flag were False.
         )doc")
+        .def_rw(
+            "rotate_k_blocks",
+            &MatmulMultiCoreReuseMultiCastDRAMShardedProgramConfig::rotate_k_blocks,
+            R"doc(
+            Multi-core pipeline only: rotate each core group's K block start (default True).
+
+            True starts each core group's K blocks at a rotated position, so that cores reading the
+            same activation rows do not hit the same shard at the same time; the K sums of most output
+            columns are then associated in another order than the single-reader program's. False sums
+            every core's K blocks in order; on a call that does not split K over cores, fp32 Dest
+            accumulation then gives the single-reader program's bits. Ignored by the single-reader
+            program.
+        )doc")
         .def("__repr__", [](const MatmulMultiCoreReuseMultiCastDRAMShardedProgramConfig& config) {
             // Include fused_activation in the repr for full visibility during tracing/debugging.
             std::string fused_activation_repr =
                 config.fused_activation.has_value() ? fmt::format("{}", config.fused_activation.value()) : "None";
             return fmt::format(
                 "MatmulMultiCoreReuseMultiCastDRAMShardedProgramConfig(in0_block_w={}, per_core_M={}, per_core_N={}, "
-                "fused_activation={}, num_workers_per_dram_bank={}, use_multicore_pipeline={})",
+                "fused_activation={}, num_workers_per_dram_bank={}, use_multicore_pipeline={}, rotate_k_blocks={})",
                 config.in0_block_w,
                 config.per_core_M,
                 config.per_core_N,
                 fused_activation_repr,
                 config.num_workers_per_dram_bank,
-                config.use_multicore_pipeline ? "True" : "False");
+                config.use_multicore_pipeline ? "True" : "False",
+                config.rotate_k_blocks ? "True" : "False");
         });
 
     auto matmul_multi_core_reuse_multicast_batched_dram_sharded_program_config =

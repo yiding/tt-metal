@@ -389,6 +389,59 @@ class Qwen38HybridRoutedCPU:
         counters.per_layer_ns[layer] = counters.per_layer_ns.get(layer, 0) + elapsed
         return result
 
+    def packed(self, layer: int, bits, rows: int, out) -> torch.Tensor:
+        """The routed sum straight from a host-routed readback (``Qwen38CpuMoE.routed_packed``: no unpack; bitwise the
+        same as ``self(layer, *unpack_host_routed_readback(bits, rows), out=out)``), timed like a call."""
+
+        started = time.perf_counter_ns()
+        result = self.cpu.routed_packed(layer, bits, out)
+        elapsed = time.perf_counter_ns() - started
+        counters = self.counters
+        counters.calls += 1
+        counters.rows += rows
+        counters.ns += elapsed
+        counters.per_layer_ns[layer] = counters.per_layer_ns.get(layer, 0) + elapsed
+        return result
+
+
+def packed_host_routed(routed, layer: int, bits, rows: int, out):
+    """The routed sum of a host-routed readback ``bits`` through ``routed``: its ``packed(layer, bits, rows, out)`` when
+    it has one (the CPU MoE's no-unpack path), else ``routed(layer, *unpack_host_routed_readback(bits, rows), out=out)``
+    (a wrapper or a torch fallback). Both give the same bits."""
+
+    packed = getattr(routed, "packed", None)
+    if packed is not None:
+        return packed(layer, bits, rows, out)
+    from models.demos.blackhole.qwen38_flash_next.ttnn.moe import unpack_host_routed_readback
+
+    hidden, indices, scores = unpack_host_routed_readback(bits, rows)
+    return routed(layer, hidden, indices, scores, out=out)
+
+
+def readback_expert_ids(bits, rows: int) -> torch.Tensor:
+    """The ``[rows, 10]`` expert ids of a host-routed readback (as ``unpack_host_routed_readback`` returns them)."""
+
+    from models.demos.blackhole.qwen38_flash_next.ttnn.moe import HIDDEN_SIZE, TOP_K
+
+    return bits.reshape(rows, -1)[:, HIDDEN_SIZE + TOP_K : HIDDEN_SIZE + 2 * TOP_K].to(torch.int64) & 0xFFFF
+
+
+class Qwen38HybridHostRouted:
+    """The offloaded layers' host-routed callable (``Qwen38HostRoutedExperts.routed``): ``owner.routed`` (the CPU MoE,
+    or whatever a tool wrapped it in) looked up per call, plus ``packed`` (the segment replayer's no-unpack cut)."""
+
+    def __init__(self, owner: "Qwen38HybridExperts") -> None:
+        self.owner = owner
+
+    def __call__(self, layer: int, hidden, indices, scores, out=None):
+        return self.owner._routed(layer, hidden, indices, scores, out=out)
+
+    def packed(self, layer: int, bits, rows: int, out) -> torch.Tensor:
+        routed = self.owner.routed
+        if routed is None:
+            raise RuntimeError(f"MoE layer {layer} is offloaded but no CPU MoE is mapped")
+        return packed_host_routed(routed, layer, bits, rows, out)
+
 
 class Qwen38HybridExperts:
     """The TP1 / TP2 routed-expert owner: the BF4 group cache, the resident group slots of the layers the residency map
@@ -407,7 +460,9 @@ class Qwen38HybridExperts:
         self.plan: Qwen38ExpertResidencyPlan | None = None
         self.cpu = None
         self.routed: Qwen38HybridRoutedCPU | None = None
-        self.resident_set = Qwen38BF4GroupResidentSet(cache, mesh_device, mesh_contract, routed=self._routed)
+        self.resident_set = Qwen38BF4GroupResidentSet(
+            cache, mesh_device, mesh_contract, routed=Qwen38HybridHostRouted(self)
+        )
         self.place_seconds: float | None = None
         self.closed = False
         self._probe_slots = None

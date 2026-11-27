@@ -19,7 +19,7 @@ import pytest
 import torch
 
 from models.demos.blackhole.qwen38_flash_next.cpu import cache_format
-from models.demos.blackhole.qwen38_flash_next.cpu.moe import Qwen38CpuMoE, kernel_tile_map
+from models.demos.blackhole.qwen38_flash_next.cpu.moe import DEFAULT_W2_MERGE, Qwen38CpuMoE, kernel_tile_map
 from models.demos.blackhole.qwen38_flash_next.cpu.reference import (
     bf4_oracle_routed,
     expert_from_group_shards,
@@ -201,13 +201,13 @@ def test_rows_are_bitwise_independent_of_blocking_order_and_splitting(synthetic)
                 outs.append(cpu.routed(0, hidden, indices, scores))
             cpu.set_row_block(12)
             cpu.set_order(-1)
-            cpu.set_w2_merge(64)
+            cpu.set_w2_merge(DEFAULT_W2_MERGE)
             pieces = torch.cat([cpu.routed(0, hidden[s : s + 37], indices[s : s + 37], scores[s : s + 37]) for s in range(0, rows, 37)])
             singles = {r: cpu.routed(0, hidden[r : r + 1], indices[r : r + 1], scores[r : r + 1]) for r in (0, 7, 128, 299)}
         finally:
             cpu.set_row_block(12)
             cpu.set_order(-1)
-            cpu.set_w2_merge(64)
+            cpu.set_w2_merge(DEFAULT_W2_MERGE)
     with Qwen38CpuMoE.from_pointers([synthetic.pointers()], threads=3) as cpu:
         outs.append(cpu.routed(0, hidden[:128], indices[:128], scores[:128]))
     for other in outs[1:-1]:
@@ -276,7 +276,7 @@ def test_pair_layout_is_bitwise_the_group_layout(synthetic, rows):
                     results.append(cpu.routed(0, hidden, indices, scores))
             finally:
                 cpu.set_order(-1)
-                cpu.set_w2_merge(64)
+                cpu.set_w2_merge(DEFAULT_W2_MERGE)
         outs[label] = results
     for group_out, pair_out in zip(outs["groups"], outs["pairs"]):
         assert torch.equal(group_out, pair_out)
@@ -364,6 +364,86 @@ def test_close_while_another_thread_calls(zero_layer):
         cpu.wake()
     with pytest.raises(RuntimeError, match="closed"):
         _ = cpu.threads
+
+
+READBACK_WIDTH = 2592  # ttnn/moe.py HOST_ROUTED_READBACK_WIDTH (HIDDEN + one tile of 32)
+
+
+def _readback(hidden, indices, scores, generator):
+    """A host-routed readback as the device packs it (ttnn/moe.py): [rows, 2592] 16-bit words, hidden bf16 bits, the
+    scores' bf16 bits, the expert ids, then padding (random here: the kernel must not read it)."""
+
+    rows = hidden.shape[0]
+    bits = torch.randint(-(2**15), 2**15, (rows, READBACK_WIDTH), dtype=torch.int32, generator=generator).to(torch.int16)
+    bits[:, :2560] = hidden.to(torch.bfloat16).view(torch.int16)
+    bits[:, 2560:2570] = scores.to(torch.bfloat16).view(torch.int16)
+    bits[:, 2570:2580] = indices.to(torch.int16)
+    return bits
+
+
+def _unpack(bits, rows):
+    """ttnn/moe.py ``unpack_host_routed_readback`` (kept torch-only here: this suite imports no ttnn)."""
+
+    bits = bits.reshape(rows, READBACK_WIDTH).view(torch.int16)
+    hidden = bits[:, :2560].contiguous().view(torch.bfloat16)
+    scores = bits[:, 2560:2570].contiguous().view(torch.bfloat16)
+    indices = bits[:, 2570:2580].to(torch.int64) & 0xFFFF
+    return hidden, indices, scores
+
+
+@pytest.mark.parametrize("rows", [1, 2, 5, 32, 128, 300])
+def test_packed_readback_is_bitwise_the_unpacked_call(synthetic, rows):
+    """D11: ``routed_packed`` on the readback's bits (strided hidden / scores / uint16 ids, padding ignored) gives
+    bitwise ``routed`` on the unpacked tensors, for decode / MTP / prefill row counts (300: three kernel calls), every
+    W2 merge mode and unit order, int16 / uint16 bits and the staged [1, 1, rows, 2592] view."""
+
+    generator = torch.Generator().manual_seed(170 + rows)
+    indices, scores = _skewed_routing(generator, rows) if rows > 32 else _routing(generator, rows, shared=2)
+    if rows >= 5:
+        indices[3, 4] = 511  # the top expert id (uint16 path)
+        indices[4, 2] = indices[4, 6]  # a duplicated slot
+    synthetic.fill(indices)
+    hidden = torch.randn(rows, 2560, generator=generator)
+    bits = _readback(hidden, indices, scores, generator)
+    with Qwen38CpuMoE.from_pointers([synthetic.pointers()], threads=7) as cpu:
+        try:
+            for order, merge in ((-1, DEFAULT_W2_MERGE), (0, 0), (1, 64), (2, 1)):
+                cpu.set_order(order)
+                cpu.set_w2_merge(merge)
+                ref = cpu.routed(0, *_unpack(bits, rows))
+                for view in (bits, bits.view(torch.uint16), bits.view(1, 1, rows, READBACK_WIDTH)):
+                    out = torch.full((rows, 2560), float("nan"))
+                    assert cpu.routed_packed(0, view, out) is out
+                    assert torch.equal(out, ref), (order, merge, view.dtype, tuple(view.shape))
+        finally:
+            cpu.set_order(-1)
+            cpu.set_w2_merge(DEFAULT_W2_MERGE)
+
+
+def test_packed_readback_contracts(synthetic):
+    generator = torch.Generator().manual_seed(9)
+    indices, scores = _routing(generator, 2)
+    synthetic.fill(indices)
+    bits = _readback(torch.randn(2, 2560, generator=generator), indices, scores, generator)
+    with Qwen38CpuMoE.from_pointers([synthetic.pointers()], threads=2) as cpu:
+        out = torch.empty(2, 2560)
+        bad = bits.clone()
+        bad[1, 2575] = 512
+        with pytest.raises(ValueError, match="outside"):  # allow-pytest.raises: the kernel's index check
+            cpu.routed_packed(0, bad, out)
+        with pytest.raises(ValueError, match="width"):  # allow-pytest.raises: a row too narrow for the layout
+            cpu.routed_packed(0, bits[:, :2575].contiguous(), torch.empty(2, 2560))
+        with pytest.raises(ValueError):  # allow-pytest.raises: a strided view
+            cpu.routed_packed(0, bits[:, :2580], out)
+        with pytest.raises(ValueError):  # allow-pytest.raises: a 32-bit tensor
+            cpu.routed_packed(0, bits.to(torch.int32), out)
+        with pytest.raises(ValueError):  # allow-pytest.raises: out of the wrong size
+            cpu.routed_packed(0, bits, torch.empty(1, 2560))
+        with pytest.raises(KeyError):  # allow-pytest.raises: an unmapped layer
+            cpu.routed_packed(3, bits, out)
+        assert cpu.routed_packed(0, bits[:0], torch.empty(0, 2560)).shape == (0, 2560)
+    with pytest.raises(RuntimeError, match="closed"):  # allow-pytest.raises: use after close
+        cpu.routed_packed(0, bits, out)
 
 
 def test_api_contracts(synthetic):

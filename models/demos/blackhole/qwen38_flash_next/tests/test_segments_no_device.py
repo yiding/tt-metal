@@ -266,6 +266,53 @@ def test_replayer_services_host_routed_cuts_between_segments_and_returns_at_paus
         replayer.run(trace)
 
 
+@pytest.mark.parametrize("packed_env", ["", "0"])
+def test_replayer_hands_the_readback_bits_to_a_packed_routed_callable(fake_ttnn, monkeypatch, packed_env) -> None:
+    """D11: a cut whose routed callable has ``packed`` gets the readback's bits (no unpack) unless
+    ``QWEN38_HOST_CUT_PACKED=0``; either way the routed sum written is the same."""
+
+    monkeypatch.setenv(segments.HOST_CUT_PACKED_ENV, packed_env)
+    seen = []
+
+    class Routed:
+        def __call__(self, layer, hidden, indices, scores, out=None):
+            seen.append(("call", layer))
+            return out.copy_(hidden.float() * layer + indices[:, :1].float() + scores[:, 1:2].float())
+
+        def packed(self, layer, bits, rows, out):
+            seen.append(("packed", layer, bits.dtype, tuple(bits.shape)))
+            hidden, indices, scores = unpack_host_routed_readback(bits, rows)
+            return out.copy_(hidden.float() * layer + indices[:, :1].float() + scores[:, 1:2].float())
+
+    recorder = segments.Qwen38SegmentRecorder(mesh_device=object())
+    readback = SimpleNamespace(name="rb6")
+    with recorder.capture("decode") as trace:
+        recorder.host_routed_cut(fake_moe(6, rows=2), Qwen38HostRoutedExperts(6, Routed()), readback)
+    generator = torch.Generator().manual_seed(1)
+    hidden = torch.randn((2, HIDDEN_SIZE), generator=generator).to(torch.bfloat16)
+    fake_ttnn.readbacks[id(readback)] = packed_readback(
+        hidden, torch.full((2, TOP_K), 0.25), torch.arange(2 * TOP_K).reshape(2, TOP_K) + 300
+    )
+    replayer = segments.Qwen38SegmentReplayer(object())
+    assert replayer.packed == (packed_env != "0")
+    replayer.run(trace)
+    if packed_env == "0":
+        assert seen == [("call", 6)]
+    else:
+        assert seen == [("packed", 6, torch.uint16, (1, 1, 2, HOST_ROUTED_READBACK_WIDTH))]
+    expected = hidden.float() * 6 + torch.tensor([[300.0], [310.0]]) + 0.25
+    assert torch.equal(trace.cuts[0].routed_input.written.reshape(2, HIDDEN_SIZE), expected.to(torch.bfloat16))
+
+
+def test_host_cut_packed_env(monkeypatch) -> None:
+    for value, packed in (("", True), ("1", True), ("on", True), ("0", False), ("off", False)):
+        monkeypatch.setenv(segments.HOST_CUT_PACKED_ENV, value)
+        assert segments.host_cut_packed_from_env() is packed
+    monkeypatch.setenv(segments.HOST_CUT_PACKED_ENV, "maybe")
+    with pytest.raises(ValueError):  # allow-pytest.raises: contract
+        segments.host_cut_packed_from_env()
+
+
 @pytest.mark.parametrize("read_cq", [1, 0])
 def test_overlapped_replay_reads_behind_an_event_while_the_shared_expert_runs(fake_ttnn, read_cq) -> None:
     """Overlapped captures cut each host-routed layer twice; the replayer enqueues the shared expert's segment before

@@ -69,6 +69,77 @@ class _FakeCPU:
         return result
 
 
+class _FakePackedCPU(_FakeCPU):
+    """The fake CPU MoE with ``routed_packed``: unpacks with the model's function and calls ``routed``."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.packed_calls: list[int] = []
+
+    def routed_packed(self, layer, bits, out):
+        from models.demos.blackhole.qwen38_flash_next.ttnn.moe import unpack_host_routed_readback
+
+        rows = bits.numel() // bits.shape[-1]
+        self.packed_calls.append(rows)
+        return self.routed(layer, *unpack_host_routed_readback(bits, rows), out=out)
+
+
+def _fake_readback(rows: int) -> torch.Tensor:
+    generator = torch.Generator().manual_seed(rows)
+    bits = torch.zeros(1, 1, rows, 2592, dtype=torch.int16)
+    bits[..., :2560] = torch.randn(rows, 2560, generator=generator).to(torch.bfloat16).view(torch.int16)
+    bits[..., 2570:2580] = torch.randint(0, 512, (rows, 10), generator=generator).to(torch.int16)
+    return bits
+
+
+def test_packed_host_routed_uses_packed_or_unpacks() -> None:
+    """D11: the replayer's no-unpack cut goes to the CPU MoE's ``routed_packed`` (timed in the counters); a routed
+    callable without ``packed`` (a tool's wrapper, a torch fallback) gets the unpacked tensors instead."""
+
+    from models.demos.blackhole.qwen38_flash_next.ttnn.moe import unpack_host_routed_readback
+
+    bits = _fake_readback(5)
+    cpu = _FakePackedCPU()
+    routed = hybrid.Qwen38HybridRoutedCPU(cpu)
+    out = torch.empty(5, 2560)
+    assert hybrid.packed_host_routed(routed, 7, bits, 5, out) is out
+    assert cpu.packed_calls == [5] and cpu.rows == [5]
+    assert routed.counters.calls == 1 and routed.counters.rows == 5 and set(routed.counters.per_layer_ns) == {7}
+    hidden, indices, scores = unpack_host_routed_readback(bits, 5)
+    assert torch.equal(out, hidden.float() * 7)
+    assert torch.equal(hybrid.readback_expert_ids(bits, 5), indices)
+
+    plain = []
+
+    def fallback(layer, hidden, indices, scores, out=None):
+        plain.append((layer, hidden.dtype, indices.dtype, scores.dtype))
+        return out.copy_(hidden.float() * layer)
+
+    out2 = torch.empty(5, 2560)
+    assert torch.equal(hybrid.packed_host_routed(fallback, 7, bits, 5, out2), out)
+    assert plain == [(7, torch.bfloat16, torch.int64, torch.bfloat16)]
+
+
+def test_hybrid_host_routed_callable_looks_up_the_owner_routed() -> None:
+    owner = object.__new__(hybrid.Qwen38HybridExperts)
+    owner.routed = None
+    callable_ = hybrid.Qwen38HybridHostRouted(owner)
+    bits = _fake_readback(2)
+    with pytest.raises(RuntimeError, match="no CPU MoE"):  # allow-pytest.raises: contract
+        callable_.packed(3, bits, 2, torch.empty(2, 2560))
+    cpu = _FakePackedCPU()
+    owner.routed = hybrid.Qwen38HybridRoutedCPU(cpu)
+    out = callable_.packed(3, bits, 2, torch.empty(2, 2560))
+    assert cpu.packed_calls == [2]
+    hidden = bits.reshape(2, 2592)[:, :2560].contiguous().view(torch.bfloat16)
+    assert torch.equal(out, hidden.float() * 3)
+    # __call__ goes through the owner's current routed (a tool may wrap it after the placement)
+    seen = []
+    owner.routed = lambda layer, hidden, indices, scores, out=None: seen.append(layer) or hidden.float()
+    callable_(4, hidden, torch.zeros(2, 10, dtype=torch.int64), torch.ones(2, 10))
+    assert seen == [4]
+
+
 def test_cpu_callable_splits_rows_into_blocks_of_128() -> None:
     """The 128-row prefill chunk is one CPU kernel call (U12); longer inputs split into 128-row blocks."""
 

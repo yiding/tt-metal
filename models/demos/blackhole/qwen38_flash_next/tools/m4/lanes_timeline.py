@@ -67,6 +67,21 @@ class _TimedRouted:
         self.counters.per_layer_ns[int(layer)] = self.counters.per_layer_ns.get(int(layer), 0) + elapsed
         return result
 
+    def packed(self, layer, bits, rows, out):
+        """The replayer's no-unpack cut (D11), recorded like a call."""
+
+        from models.demos.blackhole.qwen38_flash_next.ttnn.hybrid import packed_host_routed, readback_expert_ids
+
+        started = time.perf_counter_ns()
+        result = packed_host_routed(self.inner, layer, bits, rows, out)
+        elapsed = time.perf_counter_ns() - started
+        entry = self.table.setdefault(int(rows), [0, 0, 0])
+        entry[0] += 1
+        entry[1] += elapsed
+        entry[2] += int(readback_expert_ids(bits, rows).reshape(-1).unique().numel())
+        self.counters.per_layer_ns[int(layer)] = self.counters.per_layer_ns.get(int(layer), 0) + elapsed
+        return result
+
 
 def main() -> None:
     parser = argparse.ArgumentParser()

@@ -297,6 +297,20 @@ HOST_CUT_STAGING_ENV = "QWEN38_HOST_CUT_STAGING"
 
 STAGING_PARTS = frozenset({"read", "image"})
 
+HOST_CUT_PACKED_ENV = "QWEN38_HOST_CUT_PACKED"
+
+
+def host_cut_packed_from_env() -> bool:
+    """``QWEN38_HOST_CUT_PACKED`` (default 1): a host-routed cut hands the readback's bits straight to the CPU MoE
+    (``Qwen38CpuMoE.routed_packed``) instead of unpacking them first. 0 is the A/B switch; both give the same bits."""
+
+    value = os.environ.get(HOST_CUT_PACKED_ENV, "").strip().lower()
+    if value in ("", "1", "true", "yes", "on"):
+        return True
+    if value in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(f"{HOST_CUT_PACKED_ENV} must be 0 or 1, got {value!r}")
+
 
 def host_cut_staging_from_env() -> frozenset[str]:
     """The staged parts of the replayer's host-routed cuts (:class:`Qwen38HostRoutedStaging`): ``QWEN38_HOST_CUT_STAGING``
@@ -516,6 +530,8 @@ class Qwen38SegmentReplayer:
         self.staging = Qwen38HostRoutedStaging() if parts else None
         self.staged_read = "read" in parts
         self.staged_image = "image" in parts
+        # D11: cuts whose routed callable has ``packed`` (the CPU MoE) skip the readback's unpack
+        self.packed = host_cut_packed_from_env()
 
     def run(
         self, trace: Qwen38SegmentedTrace, start: int = 0, *, between: Callable[[], None] | None = None
@@ -597,6 +613,7 @@ class Qwen38SegmentReplayer:
         ``after_read`` is called right after the read (before the routed sum)."""
 
         from models.demos.blackhole.qwen38_flash_next.ttnn.moe import (
+            HIDDEN_SIZE,
             host_routed_image,
             routed_host_sum,
             unpack_host_routed_readback,
@@ -615,11 +632,16 @@ class Qwen38SegmentReplayer:
             after_read()
             started += clock() - read  # the read's time without the callback's
             read = clock()
-        hidden, indices, scores = unpack_host_routed_readback(host, cut.rows)
         out = self._routed_out.get(cut.rows)
         if out is None:
-            out = self._routed_out[cut.rows] = torch.empty((cut.rows, hidden.shape[1]), dtype=torch.float32)
-        routed = routed_host_sum(cut.routed, cut.layer, hidden, indices, scores, rows=cut.rows, out=out)
+            out = self._routed_out[cut.rows] = torch.empty((cut.rows, HIDDEN_SIZE), dtype=torch.float32)
+        packed = getattr(cut.routed, "packed", None) if self.packed else None
+        if packed is not None and host.element_size() == 2 and host.is_contiguous():
+            # D11: the CPU MoE reads the readback's bits in place (no unpack): the same bits as below
+            routed = packed(cut.layer, host, cut.rows, out)
+        else:
+            hidden, indices, scores = unpack_host_routed_readback(host, cut.rows)
+            routed = routed_host_sum(cut.routed, cut.layer, hidden, indices, scores, rows=cut.rows, out=out)
         computed = clock()
         image = staging.image(routed, cut) if self.staged_image else host_routed_image(routed, cut.rows, cut.mapper)
         imaged = clock()

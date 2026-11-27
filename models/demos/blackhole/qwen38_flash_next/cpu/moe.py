@@ -30,6 +30,7 @@ from models.demos.blackhole.qwen38_flash_next.cpu.build import library_path
 HIDDEN = 2560
 TOP_K = 10
 NUM_EXPERTS = 512
+DEFAULT_W2_MERGE = 1  # bf4_moe.cpp DEFAULT_W2_MERGE_PAIRS: merged down units for every call (D11)
 MAX_ROWS = 128  # rows per kernel call (bf4_moe.cpp MAX_ROWS); routed() splits larger R into such calls
 
 _DT_F32, _DT_BF16, _DT_I16, _DT_I32, _DT_I64, _DT_U16 = range(6)
@@ -66,6 +67,8 @@ def _lib() -> ctypes.CDLL:
         lib.q38_set_layer_banked.restype = i
         lib.q38_routed.argtypes = [vp, i, vp, i, i, vp, i, vp, i, vp]
         lib.q38_routed.restype = i
+        lib.q38_routed_packed.argtypes = [vp, i, vp, i, i, vp]
+        lib.q38_routed_packed.restype = i
         lib.q38_set_prefetch.argtypes = [i]
         lib.q38_set_order.argtypes = [i]
         lib.q38_set_row_block.argtypes = [i]
@@ -75,6 +78,9 @@ def _lib() -> ctypes.CDLL:
         lib.q38_group_bytes.restype = u64
         lib.q38_tile_map.argtypes = [i, vp]
         lib.q38_tile_map.restype = i
+        lib.q38_default_w2_merge.restype = i
+        if lib.q38_default_w2_merge() != DEFAULT_W2_MERGE:
+            raise RuntimeError(f"bf4_moe DEFAULT_W2_MERGE_PAIRS {lib.q38_default_w2_merge()} != {DEFAULT_W2_MERGE}")
         if lib.q38_max_rows() != MAX_ROWS:
             raise RuntimeError(f"bf4_moe MAX_ROWS {lib.q38_max_rows()} != {MAX_ROWS}")
         if not lib.q38_cpu_supported():
@@ -315,7 +321,8 @@ class Qwen38CpuMoE:
 
     def set_w2_merge(self, min_pairs: int) -> None:
         """Down-projection work units: one per (expert, ring core) instead of per (expert, ring core, column group)
-        for calls with at least ``min_pairs`` (expert, row) pairs (default 64; 0 = never). Process-wide."""
+        for calls with at least ``min_pairs`` (expert, row) pairs (default ``DEFAULT_W2_MERGE`` = 1: every call; 0 =
+        never). Process-wide. Results are bitwise independent of it."""
 
         self._lib.q38_set_w2_merge(int(min_pairs))
 
@@ -403,6 +410,37 @@ class Qwen38CpuMoE:
                 )
                 if rc != 0:
                     raise ValueError(f"Qwen38CpuMoE.routed failed ({rc}): {self._lib.q38_last_error().decode()}")
+        return out
+
+    def routed_packed(self, layer: int, bits: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+        """``routed`` straight from a host-routed readback (``ttnn/moe.py`` ``HOST_ROUTED_READBACK_WIDTH`` rows of
+        16-bit words: hidden bf16 bits x 2560, scores bf16 bits x 10, expert ids x 10, padding), without unpacking it:
+        bitwise the same as ``routed(layer, *unpack_host_routed_readback(bits, rows), out=out)``.
+
+        ``bits``: a contiguous CPU int16 / uint16 tensor whose last dimension is the row width (``rows`` = numel /
+        width); ``out``: contiguous fp32 ``[rows, 2560]``, written in place and returned. Lean checks only (the decode
+        cut's hot path)."""
+
+        slot = self._slot.get(layer)
+        if slot is None:
+            raise KeyError(f"layer {layer} is not mapped (mapped: {self.layers})")
+        if bits.element_size() != 2 or bits.device.type != "cpu" or not bits.is_contiguous():
+            raise ValueError("routed_packed: bits must be a contiguous CPU 16-bit tensor")
+        width = int(bits.shape[-1])
+        rows = bits.numel() // width if width else 0
+        if out.dtype != torch.float32 or out.numel() != rows * HIDDEN or not out.is_contiguous():
+            raise ValueError(f"out must be a contiguous fp32 [{rows}, {HIDDEN}] tensor")
+        with self._lock:
+            handle = self._live_handle()
+            for start in range(0, rows, MAX_ROWS):
+                n = min(MAX_ROWS, rows - start)
+                rc = self._lib.q38_routed_packed(
+                    handle, slot, bits.data_ptr() + start * width * 2, n, width, out.data_ptr() + start * HIDDEN * 4
+                )
+                if rc != 0:
+                    raise ValueError(
+                        f"Qwen38CpuMoE.routed_packed failed ({rc}): {self._lib.q38_last_error().decode()}"
+                    )
         return out
 
     def close(self) -> None:

@@ -214,6 +214,21 @@ def run(args: argparse.Namespace) -> None:
                     entry[2] += int(indices.reshape(-1).unique().numel())
                     return result
 
+                def packed(self, layer, bits, rows, out):
+                    from models.demos.blackhole.qwen38_flash_next.ttnn.hybrid import (
+                        packed_host_routed,
+                        readback_expert_ids,
+                    )
+
+                    started_ns = time.perf_counter_ns()
+                    result = packed_host_routed(routed_inner, layer, bits, rows, out)
+                    elapsed = time.perf_counter_ns() - started_ns
+                    entry = routed_by_rows.setdefault(int(rows), [0, 0, 0])
+                    entry[0] += 1
+                    entry[1] += elapsed
+                    entry[2] += int(readback_expert_ids(bits, rows).reshape(-1).unique().numel())
+                    return result
+
             experts.routed = RoutedByRows()
 
         def complete(prompt: list[int], steps: int, *, speculative: bool, sampling=None) -> dict[str, Any]:

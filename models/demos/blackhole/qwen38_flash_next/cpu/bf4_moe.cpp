@@ -320,8 +320,11 @@ std::atomic<int> g_order_mode{-1};
 // multi-row schedule by default: balanced unit order and merged down units.
 constexpr int MULTI_ROW_PAIRS = 64;
 // Merge the down units of a ring core (its 3 column groups) into one unit when a call has at least this many (expert,
-// row) pairs (0 = never). Tunable via q38_set_w2_merge.
-std::atomic<int> g_w2_merge_pairs{MULTI_ROW_PAIRS};
+// row) pairs (0 = never). Tunable via q38_set_w2_merge. D11: every call (1): the merged unit reads the core's whole
+// 115,200-byte W2 run front to back; at the decode shapes (R = 1 / 2 / 5, real routing) that is 1-3 % faster than
+// per column group units (paired A/B, see the lab note 2026-11-27 - q38fn d11 cpu moe bw). Results are bitwise the same.
+constexpr int DEFAULT_W2_MERGE_PAIRS = 1;
+std::atomic<int> g_w2_merge_pairs{DEFAULT_W2_MERGE_PAIRS};
 // Most rows per register-blocked pass of a section (see run_section_rows). Tunable via q38_set_row_block; 3 is the
 // original decode-only blocking (all 4 tiles of a tile row at once).
 std::atomic<int> g_row_block{MAX_ROW_BLOCK};
@@ -628,6 +631,7 @@ struct Engine {
     const LayerSlot* layer = nullptr;
     const void* hidden = nullptr;
     int hidden_dtype = DT_F32;
+    size_t hidden_stride = HIDDEN;  // elements between hidden rows (HIDDEN, or a packed readback row's width)
     float* out = nullptr;
     int R = 0;
     int U = 0;  // unique experts
@@ -698,7 +702,7 @@ struct Engine {
         const XT* x[MAX_PAIRS];
         float* o[MAX_PAIRS];
         for (int i = 0; i < nr; ++i) {
-            x[i] = static_cast<const XT*>(hidden) + size_t(pair_row[p0 + i]) * HIDDEN;
+            x[i] = static_cast<const XT*>(hidden) + size_t(pair_row[p0 + i]) * hidden_stride;
             o[i] = gu + size_t(p0 + i) * 2 * INTER;
         }
         run_section_rows<XT>(layer->tab->w01[sec], base, x, o, nr);
@@ -802,13 +806,16 @@ struct Engine {
         std::memcpy(units, units_tmp, sizeof(uint32_t) * size_t(n));
     }
 
-    // Build the plan; returns 0 or a negative error code.
-    int plan(const void* indices, int idx_dtype, const void* scores, int score_dtype) {
+    // Build the plan; returns 0 or a negative error code. Row r's indices / scores start idx_stride / score_stride
+    // elements after row r-1's (TOPK for [R, 10] tensors; the readback row width for a packed readback).
+    int plan(const void* indices, int idx_dtype, const void* scores, int score_dtype, size_t idx_stride,
+             size_t score_stride) {
         // gather (row, k) -> expert
         int eid[MAX_ROWS][TOPK];
         for (int r = 0; r < R; ++r)
             for (int k = 0; k < TOPK; ++k) {
-                const size_t o = size_t(r) * TOPK + k;
+                const size_t o = size_t(r) * idx_stride + k;
+                const size_t os = size_t(r) * score_stride + k;
                 long long e;
                 switch (idx_dtype) {
                     case DT_I16: e = static_cast<const int16_t*>(indices)[o]; break;
@@ -825,9 +832,9 @@ struct Engine {
                 eid[r][k] = int(e);
                 float s;
                 switch (score_dtype) {
-                    case DT_F32: s = static_cast<const float*>(scores)[o]; break;
+                    case DT_F32: s = static_cast<const float*>(scores)[os]; break;
                     case DT_BF16: {
-                        const uint32_t b = uint32_t(static_cast<const uint16_t*>(scores)[o]) << 16;
+                        const uint32_t b = uint32_t(static_cast<const uint16_t*>(scores)[os]) << 16;
                         std::memcpy(&s, &b, 4);
                         break;
                     }
@@ -943,7 +950,8 @@ struct Engine {
     }
 
     int routed(int slot, const void* hid, int hdtype, int rows, const void* indices, int idx_dtype,
-               const void* scores, int score_dtype, float* output) {
+               const void* scores, int score_dtype, float* output, size_t hstride = HIDDEN, size_t istride = TOPK,
+               size_t sstride = TOPK) {
         if (slot < 0 || size_t(slot) >= layers.size() || !layers[size_t(slot)].set) {
             error = "layer slot " + std::to_string(slot) + " is not registered";
             return -1;
@@ -960,9 +968,10 @@ struct Engine {
         layer = &layers[size_t(slot)];
         hidden = hid;
         hidden_dtype = hdtype;
+        hidden_stride = hstride;
         out = output;
         R = rows;
-        const int rc = plan(indices, idx_dtype, scores, score_dtype);
+        const int rc = plan(indices, idx_dtype, scores, score_dtype, istride, sstride);
         if (rc != 0) {
             if (error.empty()) error = "unsupported indices/scores dtype";
             return rc;
@@ -1094,11 +1103,29 @@ int q38_routed(void* h, int slot, const void* hidden, int hidden_dtype, int rows
     return rc;
 }
 
+// The routed sum straight from a host-routed readback (ttnn/moe.py HOST_ROUTED_READBACK_WIDTH layout): `rows` rows of
+// `width` uint16 each, [hidden bf16 bits x 2560 | scores bf16 bits x 10 | expert ids x 10 | padding]. Same values,
+// same plan, same bits as q38_routed on the unpacked hidden (bf16) / indices (uint16) / scores (bf16).
+int q38_routed_packed(void* h, int slot, const uint16_t* bits, int rows, int width, float* out) {
+    auto* eng = static_cast<Engine*>(h);
+    eng->error.clear();
+    if (width < HIDDEN + 2 * TOPK) {
+        g_last_error = "packed readback width " + std::to_string(width) + " < " + std::to_string(HIDDEN + 2 * TOPK);
+        return -2;
+    }
+    const size_t w = size_t(width);
+    const int rc = eng->routed(slot, bits, DT_BF16, rows, bits + HIDDEN + TOPK, DT_U16, bits + HIDDEN, DT_BF16, out,
+                               w, w, w);
+    if (rc != 0) g_last_error = eng->error;
+    return rc;
+}
+
 void q38_set_prefetch(int tile_rows) { g_prefetch_rows.store(std::max(0, tile_rows)); }
 void q38_set_order(int mode) { g_order_mode.store(mode >= -1 && mode <= 2 ? mode : 0); }
 void q38_set_w2_merge(int min_pairs) { g_w2_merge_pairs.store(std::max(0, min_pairs)); }
 void q38_set_row_block(int rows) { g_row_block.store(std::clamp(rows, 1, MAX_ROW_BLOCK)); }
 int q38_max_rows() { return MAX_ROWS; }
+int q38_default_w2_merge() { return DEFAULT_W2_MERGE_PAIRS; }
 
 uint64_t q38_group_bytes(int which) { return which == 0 ? W01_GROUP_BYTES : W2_GROUP_BYTES; }
 

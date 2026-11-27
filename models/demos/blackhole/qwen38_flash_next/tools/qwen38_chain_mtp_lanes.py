@@ -922,11 +922,13 @@ class Qwen38ChainMTPLanes:
             and self.batch_ready(live)
         )
 
-    def run_batch_head(self, live: Sequence[int]) -> dict[int, Qwen38MTPHalfPass]:
+    def run_batch_head(self, live: Sequence[int], *, gather: bool = True) -> dict[int, Qwen38MTPHalfPass]:
         """The first half of a batch pass whose decisions vLLM makes (a ``logits`` verify): the commit, each lane's PLE
         rows, the split head over every lane, one read of the head row and one gather of the rows' logits. Each live
         lane then holds a batch half pass (its ``half``) until :meth:`complete_batch` runs the tail and the draft with
-        the decisions; nothing else may run on the lanes in between."""
+        the decisions; nothing else may run on the lanes in between. ``gather`` False (D14: the decisions are the
+        head's own; the rows are read under the tail, :meth:`complete_batch`'s ``under_tail``) skips the gather: the
+        halves carry no logits."""
 
         live = sorted(set(int(index) for index in live))
         if not self.batch_head_ready(live):
@@ -958,27 +960,34 @@ class Qwen38ChainMTPLanes:
                 timed("ple_rows", lambda i=index: mtp_v2.write_verify_ple_rows(model, self.items[i].mtp.verify, tokens[i]))
             timed("verify_head_enqueue", lambda: launch(traces.verify_head))
             heads = timed("head_readback", lambda: mtp_batch.read_batch_head(traces.head_output, batch))
-        full = timed(
-            "logits_gather",
-            lambda: chain.sampling.read_full_logits_rows(traces.head_output.logits).to(torch.float32),
-        )
+        full = None
+        if gather:
+            full = timed(
+                "logits_gather",
+                lambda: chain.sampling.read_full_logits_rows(traces.head_output.logits).to(torch.float32),
+            )
         timing["batch_head"] = clock() - started
         halves: dict[int, Qwen38MTPHalfPass] = {}
         for index in live:
-            rows = full[index * batch.rows : (index + 1) * batch.rows].clone()
+            rows = None if full is None else full[index * batch.rows : (index + 1) * batch.rows].clone()
             half = Qwen38MTPHalfPass(
-                loops[index].position, tokens[index][0], rows[0].reshape(-1).clone(), tokens[index], rows,
-                heads[index], batch=True,
+                loops[index].position, tokens[index][0], None if rows is None else rows[0].reshape(-1).clone(),
+                tokens[index], rows, heads[index], batch=True,
             )  # fmt: skip
             self.items[index].chain.half = halves[index] = half
         self.pending_batch = {"live": live, "tokens": tokens, "heads": heads, "timing": timing}
         return halves
 
-    def complete_batch(self, decisions: dict[int, tuple[int, int]]) -> dict[int, Any]:
+    def complete_batch(
+        self, decisions: dict[int, tuple[int, int]], *, under_tail: Callable[[torch.Tensor], Any] | None = None
+    ) -> dict[int, Any]:
         """The second half of the pending batch pass: ``decisions`` = ``{lane: (accepted, chosen)}`` (vLLM's verdict) for
         every live lane still owned; a lane released meanwhile and the riders take the head's own decision. The decisions
         written, the split tail and draft over the batch, one read of the batch pass row, each live lane's pass loop
-        completed from its row (``Qwen38TTNNMTPChain.complete_pass``). Returns the pass records of the decided lanes."""
+        completed from its row (``Qwen38TTNNMTPChain.complete_pass``). Returns the pass records of the decided lanes.
+
+        ``under_tail`` (D14) is called with the head's fp32 ``[B * R, VOCAB]`` logits rows (:meth:`read_head_logits`,
+        on the second queue) after the tail and the draft are enqueued, so its host work runs under them."""
 
         pending, self.pending_batch = self.pending_batch, None
         if pending is None:
@@ -1010,6 +1019,10 @@ class Qwen38ChainMTPLanes:
                     mtp_v2.write_verify_decision(model, lane.mtp.verify, decision)
                 launch(traces.verify_tail)
                 launch(traces.split_draft)
+                if under_tail is not None:
+                    begun = clock()
+                    under_tail(self.read_head_logits())
+                    timing["under_tail"] = clock() - begun
                 rows = mtp_batch.read_batch_pass_rows(batch)
         finally:
             for index in live:
@@ -1026,6 +1039,39 @@ class Qwen38ChainMTPLanes:
             records[index] = self.items[index].mtp.record(record)
         self.batch_passes += 1
         return records
+
+    def read_head_logits(self, *, cq_id: int = 1) -> torch.Tensor:
+        """D14: the batch head's retained logits rows as fp32 ``[B * R, VOCAB]``, each device's vocabulary shard read on
+        queue ``cq_id`` (no device op: the head finished when its readback returned, and nothing after it writes the
+        retained tensor until the next head). The values are those of ``read_full_logits_rows`` (the all-gather):
+        ``check_head_logits`` compares the two once."""
+
+        logits = self.batch_traces.head_output.logits
+        shards = ttnn.get_device_tensors(logits.tensor)
+        ranges = tuple(tuple(int(v) for v in r) for r in logits.vocab_ranges)
+        if len(shards) != len(ranges):
+            raise Qwen38ChainMTPLanesError(f"{len(shards)} logits shards for vocabulary ranges {ranges}")
+        rows = int(logits.global_shape[2])
+        parts = []
+        for shard, (start, end) in zip(shards, ranges):
+            part = ttnn.to_torch(shard, cq_id=cq_id)
+            parts.append(part.reshape(-1, part.shape[-1])[:rows, : end - start])
+        order = sorted(range(len(ranges)), key=lambda i: ranges[i][0])
+        if [ranges[i][0] for i in order] != [0] + [ranges[i][1] for i in order[:-1]]:
+            raise Qwen38ChainMTPLanesError(f"vocabulary ranges {ranges} are not contiguous")
+        return torch.cat([parts[i] for i in order], dim=1).to(torch.float32)
+
+    def check_head_logits(self) -> None:
+        """D14: :meth:`read_head_logits` against ``read_full_logits_rows`` of the same head (bitwise), once; raises on
+        any difference. Runs on the main queue while the device is idle."""
+
+        direct = self.read_head_logits(cq_id=0)
+        gathered = self.chain.sampling.read_full_logits_rows(self.batch_traces.head_output.logits).to(torch.float32)
+        if direct.shape != gathered.shape or not torch.equal(direct, gathered):
+            raise Qwen38ChainMTPLanesError(
+                f"the shard read of the head logits {tuple(direct.shape)} differs from the gather "
+                f"{tuple(gathered.shape)}"
+            )
 
     def release(self, index: int) -> None:
         """Lane ``index``'s pass loop dropped (nothing runs: the next import overwrites the state; its next seed

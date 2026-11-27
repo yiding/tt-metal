@@ -24,6 +24,16 @@ generic, verify and draft states and its own captured B=1 pass-loop traces.
   vLLM does for spec decode); ``propose_draft_tokens`` then runs each lane's tail with that verdict (``count - 1``
   drafts accepted, then the committed token: the split decision written, the tail and the split draft) and offers
   the new drafts at once. A logprobs request therefore speculates like any other; its tokens are the verify form's.
+* **id verifies with logprobs** (D14, default on; ``QWEN38_VLLM_MTP_ARGMAX_LOGPROBS=0``: off, every logprobs step
+  the ``logits`` verify above): the class declares ``spec_argmax_logprobs``, so a step whose rows are all greedy and
+  need the logits only for logprobs stays an ``argmax_ids`` verify with ``spec_logprobs`` (the step's
+  ``max_num_logprobs``). The lanes run the batch head, write the head's own greedy decisions (the decisions vLLM's
+  greedy walk takes on the same rows) and enqueue the tail and the draft at once; under them the host reads the
+  head's logits rows on the second queue and computes every verify column's logprobs with vLLM's own
+  ``Sampler.compute_logprobs`` / ``gather_logprobs`` (the formula and the rows of vLLM's logits walk), returned as
+  ``VerifyOutput.logprobs``. No vLLM round trip sits between head and tail, and the gather and the logprobs leave the
+  pass's critical path. A step the batch does not serve runs each lane's half pass with the host's greedy verdict.
+  A step with a random row stays a ``logits`` verify (vLLM's draws).
 * **host-sampled steps** (``sampling_params`` None, no row drafted: e.g. the first step after a logprobs request's
   prefill): each live lane runs the half pass on the placeholder drafts ``[token, 0, 0, 0, 0]`` and returns row 0's
   logits; the tail runs at the proposal with vLLM's draw (no draft accepted), or, when no proposal came, with the
@@ -44,6 +54,7 @@ token filters with MTP (deferred device sampling is not declared).
 from __future__ import annotations
 
 import logging
+import os
 import time
 from dataclasses import dataclass, field
 from functools import partial
@@ -355,6 +366,7 @@ class Qwen38MTPLaneOwner:
     steps: int = 0
     host_steps: int = 0
     logits_steps: int = 0  # W35: logits verifies of its drafts (vLLM's accept walk decides)
+    logprob_steps: int = 0  # D14: argmax_ids verifies answering its logprobs
 
 
 class Qwen38MTPLanes:
@@ -510,7 +522,9 @@ class Qwen38MTPLanes:
             lane: drivers[lane].end_batch_step(records[lane], steps[lane][0], steps[lane][2]) for lane in steps
         }
 
-    def head_batch(self, steps: dict[int, tuple[int, Sequence[int], int]]) -> dict[int, Any] | None:
+    def head_batch(
+        self, steps: dict[int, tuple[int, Sequence[int], int]], *, gather: bool = True
+    ) -> dict[int, Any] | None:
         """W35: ``steps`` as :meth:`step_batch`'s, as one batch *head* (a ``logits`` verify:
         ``Qwen38ChainMTPLanes.run_batch_head``); each lane then holds a batch half pass until
         :meth:`complete_batch`. None (nothing ran) when the batch does not serve them."""
@@ -528,7 +542,9 @@ class Qwen38MTPLanes:
         for lane, (token, drafts, position) in steps.items():
             drivers[lane].begin_batch_half(token, drafts, position)
         try:
-            return self.ext.run_batch_head(list(steps))
+            if gather:
+                return self.ext.run_batch_head(list(steps))
+            return self.ext.run_batch_head(list(steps), gather=False)
         except BaseException:
             self.failed = True
             for driver in drivers.values():
@@ -545,16 +561,22 @@ class Qwen38MTPLanes:
                 pending[lane] = half
         return pending
 
-    def complete_batch(self, decisions: dict[int, tuple[int, int]]) -> dict[int, Qwen38MTPRun]:
+    def complete_batch(
+        self, decisions: dict[int, tuple[int, int]], *, under_tail: Any = None
+    ) -> dict[int, Qwen38MTPRun]:
         """The pending batch pass's tail with vLLM's verdicts ``{lane: (accepted, chosen)}``: one per owned lane in
-        it."""
+        it. ``under_tail``: ``Qwen38ChainMTPLanes.complete_batch``'s (D14)."""
 
         halves = self.batch_pending()
         if set(halves) != set(decisions):
             self.failed = True
             raise Qwen38ChatChainError(f"batch half pass of lanes {sorted(halves)}: decisions for {sorted(decisions)}")
         try:
-            records = self.ext.complete_batch({lane: tuple(decision) for lane, decision in decisions.items()})
+            decided = {lane: tuple(decision) for lane, decision in decisions.items()}
+            if under_tail is None:
+                records = self.ext.complete_batch(decided)
+            else:
+                records = self.ext.complete_batch(decided, under_tail=under_tail)
         except BaseException:
             self.failed = True
             raise
@@ -605,7 +627,15 @@ class Qwen38MTPBatchForCausalLM(Qwen38ForCausalLM):
             "batch_steps": 0,
             "logits_steps": 0,  # W35: logits verifies (vLLM's accept walk decides; the tails run at the proposal)
             "logits_batch_steps": 0,
+            "logprob_steps": 0,  # D14: argmax_ids verifies answering logprobs (spec_argmax_logprobs)
+            "logprob_batch_steps": 0,
+            "logprob_argmax_mismatch": 0,  # columns whose device argmax differs from the host's (must stay 0)
+            "logprob_under_tail_ms": 0.0,
         }
+        # D14: answer the logprobs of an all-greedy verify with its ids (default on)
+        if os.environ.get("QWEN38_VLLM_MTP_ARGMAX_LOGPROBS", "1") != "0":
+            self.model_capabilities["spec_argmax_logprobs"] = True
+        self.head_logits_checked = False
         # Paged: the request the chain last prefilled (its lane owner) and its blocks; the chain's prefix may be
         # reused while that request lives, or after it while no lane has been handed one of its blocks (W14b's rule).
         self.chain_owner: Qwen38MTPLaneOwner | None = None
@@ -821,6 +851,7 @@ class Qwen38MTPBatchForCausalLM(Qwen38ForCausalLM):
         spec_mode = kwargs.pop("spec_mode", None)
         num_valid_drafts = kwargs.pop("num_valid_drafts", None)
         accepted_counts = kwargs.pop("accepted_counts", None)
+        spec_logprobs = kwargs.pop("spec_logprobs", None)
         if "reset_batch" in kwargs:
             raise TypeError("decode_input_update_contract 1: reset_batch is not accepted")
         if (spec_mode is None) != (num_valid_drafts is None):
@@ -837,7 +868,11 @@ class Qwen38MTPBatchForCausalLM(Qwen38ForCausalLM):
             raise Qwen38VLLMError(f"decode tokens must be [rows <= {self.lanes.lanes}, {width}], got {tuple(tokens.shape)}")
         if spec_mode is not None and spec_mode not in (ACCEPT_MODE, ACCEPT_MODE_LOGITS):
             raise Qwen38VLLMError(f"spec_mode {spec_mode!r}: this plan serves {ACCEPT_MODE!r} and {ACCEPT_MODE_LOGITS!r}")
-        if spec_mode == ACCEPT_MODE and sampling_params is None:
+        if spec_logprobs is not None and (
+            spec_mode != ACCEPT_MODE or not self.model_capabilities.get("spec_argmax_logprobs")
+        ):
+            raise Qwen38VLLMError(f"spec_logprobs on a {spec_mode!r} verify (spec_argmax_logprobs off, or not ids)")
+        if spec_mode == ACCEPT_MODE and sampling_params is None and spec_logprobs is None:
             raise Qwen38VLLMError("an argmax_ids verify of host-sampled rows (the plugin certifies device-sampled rows)")
         if spec_mode == ACCEPT_MODE_LOGITS and sampling_params is not None:
             raise Qwen38VLLMError("a logits verify with device sampling parameters (vLLM's walk samples it)")
@@ -881,6 +916,12 @@ class Qwen38MTPBatchForCausalLM(Qwen38ForCausalLM):
             self._complete_pending_batch(owners, block, positions, live)
             if spec_mode == ACCEPT_MODE_LOGITS:
                 return self._logits_verify(owners, block, positions, valid, counts, live, rows, width)
+            if spec_logprobs is not None:
+                if any(kinds[row] == "sampled" for row in live):
+                    raise Qwen38VLLMError("an argmax_ids verify with logprobs carries a sampled row (all rows greedy)")
+                return self._logprobs_verify(
+                    owners, block, positions, valid, counts, live, rows, width, int(spec_logprobs)
+                )
             if sampling_params is None:
                 self.counters["host_steps"] += 1
                 out = torch.zeros((rows, 1, VOCAB_SIZE), dtype=torch.float32)
@@ -959,6 +1000,116 @@ class Qwen38MTPBatchForCausalLM(Qwen38ForCausalLM):
             out[row, :columns] = half.rows[:columns]
         out[:, :, TOKENIZER_SIZE:] = float("-inf")
         return spec_types().VerifyOutput(spec_mode=ACCEPT_MODE_LOGITS, logits=out)
+
+    def _logprobs_verify(self, owners, block, positions, valid, counts, live, rows, width, num_logprobs: int) -> Any:
+        """D14: an ``argmax_ids`` verify of greedy rows that answers their logprobs (``spec_argmax_logprobs``). One
+        batch pass when the batch serves the step: the head, the head's own greedy decisions written, tail and draft
+        enqueued, and under them the head's logits rows read and every column's logprobs computed; else each lane's
+        half pass decided by the host's greedy walk on its rows (vLLM's greedy walk). Returns the committed ids and the
+        column logprobs (each column's entry for its host argmax, the id a greedy walk commits there)."""
+
+        self.counters["logprob_steps"] += 1
+        argmax = torch.full((rows, width), PLACEHOLDER_TOKEN_ID, dtype=torch.int32)
+        n_ids = num_logprobs + 1
+        column = {"ids": None, "values": None, "ranks": None, "argmax": {}, "rows": {}}
+
+        def answer(row: int, logits_rows: torch.Tensor) -> None:
+            masked = _vllm_rows(logits_rows)
+            ids, values, ranks, host_argmax = _column_logprobs(masked, num_logprobs)
+            if column["ids"] is None:
+                column["ids"] = torch.zeros((rows, width, n_ids), dtype=ids.dtype)
+                column["values"] = torch.zeros((rows, width, n_ids), dtype=values.dtype)
+                column["ranks"] = torch.zeros((rows, width), dtype=ranks.dtype)
+            column["ids"][row], column["values"][row], column["ranks"][row] = ids, values, ranks
+            column["argmax"][row] = host_argmax
+            column["rows"][row] = masked
+
+        emitted = self._logprobs_batch(owners, block, positions, valid, live, answer)
+        if emitted is None:
+            emitted = {}
+            for row in live:
+                owner = owners[row]
+                started = owner.timing.start()
+                half = self._half_row(owner, block[row], positions[row], valid[row], counts[row])
+                if half.rows is None or tuple(half.rows.shape) != (width, VOCAB_SIZE):
+                    shape = None if half.rows is None else tuple(half.rows.shape)
+                    raise Qwen38ChatChainError(f"half pass rows {shape}")
+                answer(row, half.rows)
+                accepted, chosen = _greedy_verdict(column["argmax"][row], block[row][1 : valid[row] + 1])
+                run = owner.driver.half_complete(chosen, accepted)
+                owner.timing.step_done(started)
+                owner.steps += 1
+                owner.logprob_steps += 1
+                emitted[row] = run.emitted
+        for row in live:
+            run_emitted = tuple(int(value) for value in emitted[row])
+            if any(not 0 <= value < TOKENIZER_SIZE for value in run_emitted):
+                raise Qwen38ChatChainError(f"row {row} emitted {run_emitted}: an LM-head padding row")
+            host = column["argmax"][row]
+            for j, value in enumerate(run_emitted):
+                if value != int(host[j]):
+                    # the device's argmax where the host's differs (a tie broken otherwise; the tie rules are meant to
+                    # agree, so this is counted and logged): the column's logprobs follow the committed id
+                    self.counters["logprob_argmax_mismatch"] += 1
+                    logger.warning(
+                        "qwen38 MTP logprobs: row %d column %d device id %d, host argmax %d",
+                        row,
+                        j,
+                        value,
+                        int(host[j]),
+                    )
+                    ids, values, ranks, _ = _column_logprobs(
+                        column["rows"][row][j : j + 1], num_logprobs, torch.tensor([value], dtype=torch.int64)
+                    )
+                    column["ids"][row, j] = ids[0]
+                    column["values"][row, j] = values[0]
+                    column["ranks"][row, j] = ranks[0]
+            argmax[row, : len(run_emitted)] = torch.tensor(run_emitted, dtype=torch.int32)
+        logprobs = spec_types().ColumnLogprobs(column["ids"], column["values"], column["ranks"])
+        return spec_types().VerifyOutput(spec_mode=ACCEPT_MODE, argmax_ids=argmax, logprobs=logprobs)
+
+    def _logprobs_batch(self, owners, block, positions, valid, live, answer) -> dict[int, tuple[int, ...]] | None:
+        """D14's batch pass (``_logprobs_verify``); None when the batch does not serve the step."""
+
+        if not self.lanes.batch_enabled or len(live) < 2:
+            return None
+        steps: dict[int, tuple[int, list[int], int]] = {}
+        for row in live:
+            if not valid[row]:
+                return None
+            drafts = [int(v) for v in block[row][1 : valid[row] + 1]]
+            steps[owners[row].lane] = (int(block[row][0]), drafts, positions[row])
+        started = {row: owners[row].timing.start() for row in live}
+        halves = self.lanes.head_batch(steps, gather=False)
+        if halves is None:
+            return None
+        self.counters["logprob_batch_steps"] += 1
+        decisions = {}
+        for row in live:
+            lane = owners[row].lane
+            # vLLM's greedy walk on the head's argmax lanes (the device's argmax of the same rows)
+            decisions[lane] = _greedy_verdict(tuple(halves[lane].head.argmaxes), block[row][1 : valid[row] + 1])
+        rows_per_lane = len(block[live[0]])
+
+        def under_tail(full: torch.Tensor) -> None:
+            begun = time.perf_counter()
+            for row in live:
+                lane = owners[row].lane
+                answer(row, full[lane * rows_per_lane : (lane + 1) * rows_per_lane])
+            self.counters["logprob_under_tail_ms"] += 1e3 * (time.perf_counter() - begun)
+
+        runs = self.lanes.complete_batch(decisions, under_tail=under_tail)
+        if not self.head_logits_checked and hasattr(self.lanes.ext, "check_head_logits"):
+            self.lanes.ext.check_head_logits()  # the shard read equals the gather (once)
+            self.head_logits_checked = True
+        emitted = {}
+        for row in live:
+            owner = owners[row]
+            owner.timing.step_done(started[row])
+            owner.steps += 1
+            owner.logprob_steps += 1
+            emitted[row] = runs[owner.lane].emitted
+        return emitted
 
     def _logits_batch(self, owners, block, positions, valid, live) -> dict[int, Any] | None:
         if not self.lanes.batch_enabled or len(live) < 2:
@@ -1223,3 +1374,46 @@ __all__ = [
     "Qwen38VLLMSamplingRow",
     "mtp_lanes_extension",
 ]
+
+
+# -- D14: logprobs with the ids ----------------------------------------------------------------------------------------
+
+
+def _vllm_rows(logits_rows: torch.Tensor) -> torch.Tensor:
+    """The verify rows as vLLM's ``logits`` walk reads them (``_logits_verify``'s answer): fp32, the LM head's
+    padding columns past the tokenizer at -inf."""
+
+    rows = logits_rows.to(torch.float32).clone()
+    rows[:, TOKENIZER_SIZE:] = float("-inf")
+    return rows
+
+
+def _column_logprobs(
+    rows: torch.Tensor, num_logprobs: int, ids: torch.Tensor | None = None
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, list[int]]:
+    """Every column's logprobs for its argmax id (or ``ids``) with vLLM's own ``Sampler`` arithmetic (the plugin's
+    ``committed_logprobs`` on the same rows): ``(ids [W, n + 1], values [W, n + 1], ranks [W], argmaxes)``."""
+
+    argmaxes = rows.argmax(dim=-1).to(torch.int64) if ids is None else ids
+    try:
+        from vllm.v1.sample.sampler import Sampler
+    except ImportError:  # python_env (the no-device suites): the same arithmetic, written out
+        logprobs = rows.log_softmax(dim=-1, dtype=torch.float32)
+        top_values, top_ids = torch.topk(logprobs, num_logprobs, dim=-1)
+        chosen = logprobs.gather(-1, argmaxes.unsqueeze(-1))
+        ranks = (logprobs >= chosen).sum(-1)
+        ids = torch.cat((argmaxes.unsqueeze(-1), top_ids), dim=1).to(torch.int32)
+        return ids, torch.cat((chosen, top_values), dim=1), ranks, [int(value) for value in argmaxes.tolist()]
+    gathered = Sampler.gather_logprobs(Sampler.compute_logprobs(rows), num_logprobs, argmaxes)
+    ids, values, ranks = gathered[:3]
+    return ids, values, ranks, [int(value) for value in argmaxes.tolist()]
+
+
+def _greedy_verdict(argmaxes: Sequence[int], drafts: Sequence[int]) -> tuple[int, int]:
+    """vLLM's greedy walk (``accept_greedy_drafts``): the drafts accepted while each equals its column's argmax, then
+    the argmax after them: ``(accepted, chosen)``."""
+
+    accepted = 0
+    while accepted < len(drafts) and int(drafts[accepted]) == int(argmaxes[accepted]):
+        accepted += 1
+    return accepted, int(argmaxes[accepted])

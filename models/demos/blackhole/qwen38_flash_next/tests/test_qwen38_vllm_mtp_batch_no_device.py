@@ -145,6 +145,9 @@ class FakeMTPLanes:
         self.batches: list[tuple[int, ...]] = []
         self.batch_heads: list[tuple[int, ...]] = []  # W35: batch heads of logits verifies
         self.pending_batch = None
+        self.head_rows: dict = {}
+        self.gatherless_heads = 0  # D14
+        self.under_tails = 0
 
     def batch_ready(self, live: list[int]) -> bool:
         assert len(live) >= 2
@@ -170,8 +173,9 @@ class FakeMTPLanes:
     def batch_head_ready(self, live: list[int]) -> bool:
         return self.pending_batch is None and self.batch_ready(live)
 
-    def run_batch_head(self, live: list[int]) -> dict:
-        """W35: each live lane's split head on its assembled drafts, held as a batch half pass."""
+    def run_batch_head(self, live: list[int], *, gather: bool = True) -> dict:
+        """W35: each live lane's split head on its assembled drafts, held as a batch half pass (D14 ``gather`` False:
+        the rows are handed to ``complete_batch``'s ``under_tail`` instead)."""
 
         assert self.batch_head_ready(live)
         halves = {}
@@ -183,11 +187,20 @@ class FakeMTPLanes:
             halves[index].batch = True
         self.pending_batch = list(live)
         self.batch_heads.append(tuple(live))
+        self.head_rows = {index: half.rows for index, half in halves.items()}
+        if not gather:
+            self.gatherless_heads += 1
         return halves
 
-    def complete_batch(self, decisions: dict) -> dict:
+    def complete_batch(self, decisions: dict, *, under_tail=None) -> dict:
         live, self.pending_batch = self.pending_batch, None
         assert live is not None and set(decisions) <= set(live)
+        if under_tail is not None:  # D14: the head's rows of every lane (a rider's: zeros), under the tail
+            full = torch.zeros((self.lanes * (K + 1), VOCAB_SIZE), dtype=torch.float32)
+            for index, rows in self.head_rows.items():
+                full[index * (K + 1) : (index + 1) * (K + 1)] = rows
+            under_tail(full)
+            self.under_tails += 1
         records = {}
         for index in live:
             lane = self.items[index].chain
@@ -239,7 +252,7 @@ def alone(ids, max_tokens, *, params=None, spread=False):
 class BatchLoop:
     """vLLM's runner over the MTP lanes: per request its slot, output, offered drafts and unresolved count."""
 
-    def __init__(self, adapter, *, logits: bool = True) -> None:
+    def __init__(self, adapter, *, logits: bool = True, argmax_logprobs: int | None = None) -> None:
         """``logits``: the plugin on a plan with the ``logits`` accept mode (W35: the MTP lanes' plan). Every request
         is speculable; a step with drafts and a host-sampled row is a ``logits`` verify on vLLM's accept walk (greedy
         here), a step without drafts and with one an ordinary host-sampled decode. False: an ``argmax_ids``-only plan
@@ -247,6 +260,11 @@ class BatchLoop:
 
         self.adapter = adapter
         self.logits = logits
+        # D14: the plugin with spec_argmax_logprobs: a verify whose host rows are greedy logprobs rows is an argmax_ids
+        # verify sent ``spec_logprobs`` = this; the logprobs of every committed token are kept in ``logprob_rows``
+        # (also in logits mode, from vLLM's arithmetic on the logits) for comparison.
+        self.argmax_logprobs = argmax_logprobs
+        self.logprob_rows: dict[str, list] = {}
         self.skip_proposals = 0  # W35: steps whose proposal the runner does not ask for (the tails then run late)
         self.rows = adapter.lanes.lanes
         self.requests: dict[str, dict] = {}
@@ -288,7 +306,8 @@ class BatchLoop:
         assert by_slot, "a step with no live request"
         host = any(request["params"] == "host" for request in by_slot.values())
         verify = (self.logits or not host) and any(r["drafts"] or r["count"] > 1 for r in by_slot.values())
-        logits_verify = verify and host
+        logits_verify = verify and host and self.argmax_logprobs is None
+        logprob_verify = verify and host and self.argmax_logprobs is not None
         width = K + 1 if verify else 1
         tokens = torch.zeros((rows, width), dtype=torch.int32)
         positions = torch.full((rows, width), -1, dtype=torch.int32)
@@ -318,6 +337,8 @@ class BatchLoop:
             kwargs.update(
                 num_valid_drafts=valid, accepted_counts=counts, spec_mode="logits" if logits_verify else "argmax_ids"
             )
+            if logprob_verify:
+                kwargs.update(spec_logprobs=self.argmax_logprobs)
         elif any(r["count"] > 1 for r in by_slot.values()):
             kwargs.update(accepted_counts=counts)  # an ordinary decode carries an unresolved commit's count
         result = self.adapter.decode_forward(**kwargs)
@@ -337,8 +358,15 @@ class BatchLoop:
                 if len(new) > 1 and self.cuts.get(name, 0) > 0:
                     self.cuts[name] -= 1
                     new = new[:1]
-            elif host:
+                ids, values, ranks, _ = mtp_batch._column_logprobs(result.logits[slot, : len(new)], 2)
+                self.logprob_rows.setdefault(name, []).extend(
+                    (i.tolist(), v.tolist(), int(r)) for i, v, r in zip(ids, values, ranks)
+                )
+            elif host and not logprob_verify:
                 new = [int(result[slot, 0].argmax())]  # vLLM's host sampler (greedy here)
+                ids, values, ranks, _ = mtp_batch._column_logprobs(result[slot, :1], 2)
+                name = next(n for n, r in self.requests.items() if r is request)
+                self.logprob_rows.setdefault(name, []).append((ids[0].tolist(), values[0].tolist(), int(ranks[0])))
                 assert float(result[slot, 0, TOKENIZER_SIZE:].max()) == float("-inf")
             elif verify:
                 drafts = request["drafts"]
@@ -351,12 +379,24 @@ class BatchLoop:
                 if len(new) > 1 and self.cuts.get(name, 0) > 0:
                     self.cuts[name] -= 1
                     new = new[:1]
+                if logprob_verify:
+                    column = result.logprobs
+                    assert column.logprob_token_ids[slot, : len(new), 0].tolist() == new
+                    self.logprob_rows.setdefault(name, []).extend(
+                        (column.logprob_token_ids[slot, j].tolist(), column.logprobs[slot, j].tolist(),
+                         int(column.selected_token_ranks[slot, j]))
+                        for j in range(len(new))
+                    )  # fmt: skip
             else:
                 new = [int(result[slot, 0])]
             request["out"].extend(new)
             request["count"] = len(new)
             committed_rows[slot, : len(new)] = torch.tensor(new, dtype=torch.int32)
-        self.steps.append("logits" if logits_verify else "host" if host else "verify" if verify else "decode")
+        self.steps.append(
+            "logits"
+            if logits_verify
+            else "logprobs" if logprob_verify else "host" if host else "verify" if verify else "decode"
+        )
         if self.skip_proposals > 0:
             self.skip_proposals -= 1
             for slot, request in by_slot.items():
@@ -767,3 +807,67 @@ def test_no_device_mtp_lanes_speculative_batch_guard_keeps_grammars_refused() ->
         assert why is not None and field in why
     assert batch_adapter.launch_speculates(SimpleNamespace(speculative_config=object()))
     assert not batch_adapter.launch_speculates(SimpleNamespace(speculative_config=None))
+
+
+# -- D14: logprobs answered with the ids ------------------------------------------------------------------------------
+
+
+def _logprob_runs(specs, *, batch, lanes=2, spread=True, cuts=None):
+    """The same requests on a logits-verify loop and on an argmax-logprobs loop: (done, logprob rows, steps, adapter,
+    ext) of each."""
+
+    out = []
+    for mode in (None, 2):
+        adapter, _, ext = make_adapter(lanes, spread=spread, batch=batch)
+        loop = BatchLoop(adapter, argmax_logprobs=mode)
+        for name, (ids, max_tokens, params) in specs.items():
+            loop.add(name, ids, max_tokens, params=params)
+        loop.cuts.update(cuts or {})
+        done = loop.run()
+        out.append((done, loop.logprob_rows, loop.steps, adapter, ext))
+    return out
+
+
+@pytest.mark.parametrize("batch", [False, True])
+def test_no_device_mtp_lanes_argmax_logprobs_match_the_logits_walk(batch) -> None:
+    specs = {
+        "h": (prompt(45, seed=32), 40, "host"),
+        "g": (prompt(60, seed=31), 50, "host"),
+    }
+    (done_l, rows_l, steps_l, _, _), (done_a, rows_a, steps_a, adapter, ext) = _logprob_runs(specs, batch=batch)
+    assert done_a == done_l
+    assert rows_a == rows_l and rows_a["h"] and rows_a["g"]
+    assert "logits" not in steps_a and steps_a.count("logprobs") == steps_l.count("logits") > 0
+    assert adapter.counters["logprob_steps"] == steps_a.count("logprobs")
+    assert adapter.counters["logprob_argmax_mismatch"] == 0
+    assert any(any(accepted > 0 for accepted, _ in item.chain.decided) for item in ext.items)
+    if batch:
+        assert adapter.counters["logprob_batch_steps"] > 0 and ext.under_tails == ext.gatherless_heads > 0
+    else:
+        assert adapter.counters["logprob_batch_steps"] == 0 and ext.under_tails == 0
+    assert adapter.lanes.active_lanes() == []
+
+
+def test_no_device_mtp_lanes_argmax_logprobs_alone_and_cut() -> None:
+    """A runner cut of an id verify's commit: the lane rolls back at the next step (a host-sampled step, where the
+    logits walk's tail had run with the cut verdict); the tokens and every logprob row stay the logits walk's."""
+
+    specs = {"h": (prompt(80, seed=52), 30, "host")}
+    (done_l, rows_l, _, _, _), (done_a, rows_a, steps_a, adapter, _) = _logprob_runs(specs, batch=True, cuts={"h": 2})
+    assert done_a == done_l and rows_a == rows_l and "logprobs" in steps_a
+
+
+def test_no_device_mtp_lanes_argmax_logprobs_capability_switch(monkeypatch) -> None:
+    adapter, _, _ = make_adapter(2)
+    assert adapter.model_capabilities.get("spec_argmax_logprobs") is True
+    monkeypatch.setenv("QWEN38_VLLM_MTP_ARGMAX_LOGPROBS", "0")
+    adapter, _, _ = make_adapter(2)
+    assert not adapter.model_capabilities.get("spec_argmax_logprobs")
+    with pytest.raises(vllm_adapter.Qwen38VLLMError, match="spec_logprobs"):
+        adapter.decode_forward(
+            tokens=torch.zeros((2, K + 1), dtype=torch.int32),
+            start_pos=torch.zeros((2, K + 1), dtype=torch.int32),
+            num_valid_drafts=torch.zeros(2, dtype=torch.int32),
+            spec_mode="argmax_ids",
+            spec_logprobs=1,
+        )

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from types import SimpleNamespace
+from typing import NamedTuple
 
 import pytest
 import torch
@@ -78,6 +79,12 @@ except ImportError:  # python_env: stand-ins with the contract's fields
         argmax_ids: torch.Tensor | None = None
         logits: torch.Tensor | None = None
         hidden: object = None
+        logprobs: object = None  # D14: ColumnLogprobs (argmax_ids)
+
+    class _ColumnLogprobs(NamedTuple):
+        logprob_token_ids: torch.Tensor
+        logprobs: torch.Tensor
+        selected_token_ranks: torch.Tensor
 
     def _accept_greedy_drafts(argmax_ids, draft_token_ids, num_valid_drafts):
         ids = argmax_ids.to(torch.int32)
@@ -99,6 +106,7 @@ except ImportError:  # python_env: stand-ins with the contract's fields
         SpecReject=_SpecReject,
         DraftOutput=_DraftOutput,
         VerifyOutput=_VerifyOutput,
+        ColumnLogprobs=_ColumnLogprobs,
         accept_greedy_drafts=_accept_greedy_drafts,
         PLACEHOLDER_TOKEN_ID=-1,
     )

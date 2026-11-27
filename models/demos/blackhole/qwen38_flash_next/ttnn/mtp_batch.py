@@ -33,6 +33,7 @@ import torch
 from ttnn.tools.trace_allocation_tracker import corruptible_allocation_scope
 
 import ttnn
+from models.demos.blackhole.qwen38_flash_next.ttnn.gr import fused_write_read
 from models.demos.blackhole.qwen38_flash_next.ttnn import mtp_v2
 from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import CHUNK_ROWS, TensorPlacement, tensor_metadata
 from models.demos.blackhole.qwen38_flash_next.ttnn.embedding import TOKEN_ROW_SHAPE, ZERO_EMBEDDING_TOKEN
@@ -534,10 +535,16 @@ def _forward_layer_batch(
     attention_hidden = _merge(batch, moves, outputs)
     _deallocate(*outputs)
 
-    residual = layer.attention_gr.write_rows(attention_hidden, attention_gr_state)
+    # D4: the write and the MLP read's front as one program where it serves (gr.fused_write_read)
+    pair = fused_write_read(layer.attention_gr, layer.mlp_gr, attention_hidden, attention_gr_state)
+    if pair is None:
+        residual = layer.attention_gr.write_rows(attention_hidden, attention_gr_state)
+    else:
+        residual, mlp_input, mlp_gr_state = pair
     _deallocate(attention_hidden, residual_owner, attention_gr_state.injection)
 
-    mlp_input, mlp_gr_state = layer.mlp_gr.read_rows(residual, flat_views=True)
+    if pair is None:
+        mlp_input, mlp_gr_state = layer.mlp_gr.read_rows(residual, flat_views=True)
     if moe.moe_input is None:
         moe_input = mlp_input
     else:

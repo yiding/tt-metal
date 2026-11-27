@@ -15,6 +15,10 @@
 // repeat; then the residual's and the gamma's).  Runtime args: 0-12 the stats phase, 13-25 the u-row phase, 26-38 the
 // recip phase (mcast_phase.h's layout each), 39-40 this core's NoC (x, y) for the gate increment, 41-44 the residual
 // stream (address, tiles, first page, batch), 45-47 the gamma rows (address, tiles, first page).
+// GR_RESIDUAL_LANDS (D4, gr_write_front: the previous GR's write fused in front): the residual is not read; the write
+// cores of the same program NoC-write the branch's new residual tiles into CB residual_cb (one address on every core
+// that declares it) and raise semaphore residual_semaphore_id once per tile. This RISC reads the gamma rows first, then
+// waits for all `tiles` arrivals and pushes the whole row (runtime arg 44, the batch, is unused).
 
 #include "../../gr_read/kernels/mcast_phase.h"
 
@@ -35,6 +39,7 @@ void kernel_main() {
     constexpr auto residual_args = TensorAccessorArgs<recip_extra_args.next_compile_time_args_offset()>();
     constexpr auto gamma_args = TensorAccessorArgs<residual_args.next_compile_time_args_offset()>();
     const Noc noc;
+#ifndef GR_RESIDUAL_LANDS
     {
         const auto residual = TensorAccessor(residual_args, get_arg_val<uint32_t>(41));
         const uint32_t tiles = get_arg_val<uint32_t>(42);
@@ -51,6 +56,7 @@ void kernel_main() {
             res.push_back(batch);
         }
     }
+#endif
     {
         const auto gamma = TensorAccessor(gamma_args, get_arg_val<uint32_t>(45));
         const uint32_t tiles = get_arg_val<uint32_t>(46);
@@ -68,6 +74,16 @@ void kernel_main() {
         noc.async_read_barrier();
         rows.push_back(tiles);
     }
+#ifdef GR_RESIDUAL_LANDS
+    {
+        const uint32_t tiles = get_arg_val<uint32_t>(42);
+        DataflowBuffer res(residual_cb);
+        res.reserve_back(tiles);
+        Semaphore<> landed(GR_RESIDUAL_LANDS);
+        landed.wait(tiles);
+        res.push_back(tiles);
+    }
+#endif
     {
         mcast_phase<
             get_compile_time_arg_val(0),

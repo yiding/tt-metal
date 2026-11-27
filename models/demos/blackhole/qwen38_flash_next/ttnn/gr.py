@@ -1116,3 +1116,20 @@ class Qwen38TTNNGatedResidual:
         _deallocate(update)
         self._validate_rows(output, residual_rows_shape(rows), label="GR rows output")
         return output
+
+
+def fused_write_read(write_gr: Qwen38TTNNGatedResidual, read_gr: Qwen38TTNNGatedResidual, block_output, state):
+    """D4: ``write_gr.write`` / ``write_rows`` of ``block_output`` and ``read_gr``'s read of the written residual (the
+    1-row ``read`` or the lanes' ``read_rows(flat_views=True)``: the same fused read) with the write and the read's
+    front as one program (``ttnn/fused/gr_recip_last.gr_write_read``, bitwise the two calls), when that serves the pair
+    (TP2's split front, one tile row, both modules on their fused programs, ``QWEN38_GR_WRITE_FRONT=1``; default off:
+    not faster, see ``gr_recip_last.write_front_enabled``).
+
+    Returns ``(residual, block_input, read_state)``, or None when it does not serve (the caller runs the two calls).
+    The write's inputs stay the caller's to release."""
+
+    from models.demos.blackhole.qwen38_flash_next.ttnn.fused import gr_recip_last
+
+    if not gr_recip_last.write_read_admits(write_gr, read_gr, block_output, state):
+        return None
+    return gr_recip_last.gr_write_read(write_gr, read_gr, block_output, state)

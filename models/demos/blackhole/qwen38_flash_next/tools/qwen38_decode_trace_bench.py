@@ -547,6 +547,9 @@ def _streamed_measure(args: argparse.Namespace, session, chain, tokens: list[int
         if args.streamed_greedy:
             completion = session.complete(tokens, args.streamed_greedy, stop_ids=(), prefill_mode="chunked")
             timing["greedy_token_ids"] = list(completion.token_ids)
+            if completion.mtp is not None:
+                # the MTP pass loop's counters: equal drafts / acceptance mean the MTP layer's prefilled KV agrees (D2)
+                timing["greedy_mtp"] = completion.mtp
             chain.prefill_runner.last_stats = stats  # the teacher-forced prefill's statistics
         return timing, rows.full_logits[length - 1]
     session.reset()

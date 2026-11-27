@@ -434,11 +434,15 @@ class Qwen38LaneDevice:
         model.write_lane_tokens(state, list(tokens))
         return list(model.write_lane_ple_rows(state, list(tokens), list(contexts)))
 
-    def replay(self, ring: int) -> None:
-        trace = self.ext.captures[ring].trace
-        end = self.ext.replayer.run(trace)
-        if end != trace.segments:
-            raise Qwen38ChatChainError(f"lane replay stopped at segment {end} of {trace.segments}")
+    def replay(self, ring: int, *, candidates: bool = True) -> None:
+        """One lane step; ``candidates`` False (no sampled lane) skips the candidate row's segment (D5)."""
+
+        from models.demos.blackhole.qwen38_flash_next.tools.qwen38_chain_lanes import Qwen38ChainLanesError
+
+        try:
+            self.ext.replay(ring, candidates=candidates)
+        except Qwen38ChainLanesError as error:
+            raise Qwen38ChatChainError(str(error)) from error
 
     def read_tokens(self) -> list[int]:
         import ttnn
@@ -747,7 +751,7 @@ class Qwen38VLLMLanes:
                 self.device.write_positions(self.positions)
                 self.positions_dirty = False
             next_contexts = self.device.write_inputs(tokens, contexts)
-            self.device.replay(ring)
+            self.device.replay(ring, candidates=bool(sampled_lanes))
             result = Qwen38LaneStep(ring=ring)
             if sampled_lanes:
                 result.candidates = self.device.read_candidate_rows()

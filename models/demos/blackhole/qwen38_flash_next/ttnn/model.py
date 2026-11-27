@@ -99,6 +99,8 @@ EXPECTED_VOCAB_RANGES = tuple(
 GENERIC_HEAD_LAYERS = 1
 GENERIC_TRACE_PARTS_SINGLE = ("body",)
 GENERIC_TRACE_PARTS_SPLIT = ("head", "tail")
+# D5: the pause before the lanes' optional candidate tail (capture_decode_lanes_segmented's ``tail``)
+LANE_TAIL_PAUSE = "lane candidates"
 
 
 class Qwen38TTNNCleanupError(RuntimeError):
@@ -896,6 +898,10 @@ class Qwen38TTNNSegmentedLanesCapture:
     output: Qwen38TTNNGenericDecodeOutput
     epilogue: Any
     guard_attempts: tuple[str, ...] = ()
+    # D5: the optional tail after a pause (the lanes' sampling candidate row): ``tail_cursor`` is the segment it starts
+    # at (``trace.pause_cursors()[0]``); a replay may stop there when no lane samples. None: no tail, no pause.
+    tail: Any = None
+    tail_cursor: int | None = None
 
 
 @dataclass
@@ -3644,12 +3650,16 @@ class Qwen38TTNNTextModel:
         recorder,
         guard: Callable[[str], AbstractContextManager[Any]],
         epilogue: Callable[[Qwen38TTNNGenericDecodeOutput], Any],
+        tail: Callable[[Qwen38TTNNGenericDecodeOutput], Any] | None = None,
     ) -> Qwen38TTNNSegmentedLanesCapture:
         """:meth:`capture_decode_lanes` as one segmented trace (``segments.Qwen38SegmentRecorder``, the hybrid TP1 /
         TP2 model, M4 W14a): the whole body and ``epilogue(output)`` with no pause (the caller writes the token and PLE
         rows between replays), cut at each host-routed MoE layer the caller routes to ``recorder``
         (``Qwen38HybridExperts.segmented``). The residue rule and the capture discipline are
-        :meth:`capture_decode_lanes`'s; a body failure poisons this owner."""
+        :meth:`capture_decode_lanes`'s; a body failure poisons this owner.
+
+        ``tail`` (D5, the lanes' sampling candidate row): captured after ``recorder.pause`` behind the epilogue, so a
+        replay that needs no candidates stops at the pause and skips it (``tail_cursor``)."""
 
         self._validate_lane_state(state)
         if not isinstance(residue, int) or not 0 <= residue < gdn_module.CONV_KERNEL_SIZE:
@@ -3666,20 +3676,28 @@ class Qwen38TTNNTextModel:
             )
         output: Qwen38TTNNGenericDecodeOutput | None = None
         epilogue_result: Any = None
+        tail_result: Any = None
         label = f"segmented lanes {state.lanes} residue {residue}"
         with corruptible_allocation_scope(self.mesh_device):
             with recorder.capture(label) as trace:
                 with guard(f"{label} capture") as blocked:
                     output = self.forward_decode_lanes(state)
                     epilogue_result = epilogue(output)
-        if output is None or trace.pause_cursors():
-            raise RuntimeError(f"{label}: completed without its output or with pauses ({trace.pause_cursors()})")
+                    if tail is not None:
+                        recorder.pause(LANE_TAIL_PAUSE)
+                        tail_result = tail(output)
+        pauses = trace.pause_cursors()
+        expected = (trace.segments - 1,) if tail is not None else ()
+        if output is None or pauses != expected:
+            raise RuntimeError(f"{label}: completed without its output or with pauses {pauses} (expected {expected})")
         return Qwen38TTNNSegmentedLanesCapture(
             residue=residue,
             trace=trace,
             output=output,
             epilogue=epilogue_result,
             guard_attempts=tuple(blocked or ()),
+            tail=tail_result,
+            tail_cursor=expected[0] if expected else None,
         )
 
 

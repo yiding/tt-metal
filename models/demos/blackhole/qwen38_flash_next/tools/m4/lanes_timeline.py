@@ -308,12 +308,15 @@ def main() -> None:
             log("lanes", pair=spec, tok_s=entry["lanes_tok_s"], **entry["lanes_mean"])
             # device time of a lane step with no host work (stale state afterwards)
             trace = lanes.captures[lanes.ring].trace
-            for trace_id in trace.trace_ids:
+            # a greedy step: the candidate row's on-demand segment (D5) does not run
+            tail = lanes.captures[lanes.ring].tail_cursor
+            step_ids = trace.trace_ids if tail is None else trace.trace_ids[:tail]
+            for trace_id in step_ids:
                 ttnn._ttnn_execute_trace(mesh, trace_id, cq_id=0, blocking=False)
             ttnn.synchronize_device(mesh)
             started = clock()
             for _ in range(args.replays):
-                for trace_id in trace.trace_ids:
+                for trace_id in step_ids:
                     ttnn._ttnn_execute_trace(mesh, trace_id, cq_id=0, blocking=False)
             ttnn.synchronize_device(mesh)
             lane_dev = (clock() - started) / 1e6 / args.replays
@@ -326,7 +329,7 @@ def main() -> None:
                     samples.append((clock() - begun) / 1e6)
                 cut = trace.cuts[number] if number < len(trace.cuts) else None
                 per_segment.append({"segment": number, "kind": None if cut is None else cut.kind,
-                                    "layer": None if cut is None else int(cut.layer),
+                                    "layer": None if cut is None or cut.layer is None else int(cut.layer),  # the candidate pause: no layer
                                     "blocking_ms_median": sorted(samples)[2]})  # fmt: skip
             entry["lanes_devtime"] = {"step_ms": lane_dev, "segments": per_segment}
             log("lanes_devtime", pair=spec, step_ms=lane_dev)

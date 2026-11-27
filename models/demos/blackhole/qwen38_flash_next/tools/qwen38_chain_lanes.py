@@ -56,6 +56,20 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.lanes import Qwen38LaneHostPo
 # (``trace_dram_bytes_per_bank`` x 8 banks): 82 MB at 32k (37 segments), 90 MB at 262k (65 segments); TP1's traces
 # (more host-routed cuts) are not measured yet, so TP1 keeps the 1-row decode reserve (hybrid.py, 224 MiB).
 LANE_TRACE_RESERVE_MIB = {1: 224, 2: 128, 4: 0}
+# D5: the lane step's sampling candidate row (``lm_head.sampling_candidates``, the per-shard ttnn.topk: ~0.5 ms of a
+# B=2 step) is captured as the trace's last segment behind a pause, so a step with no sampled lane stops before it.
+# The same programs on the same buffers when a lane samples (bitwise either way). ``QWEN38_LANE_CANDIDATES_ON_DEMAND=0``
+# captures it inside the body's last segment and runs it every step (main's form).
+CANDIDATES_ON_DEMAND_ENV = "QWEN38_LANE_CANDIDATES_ON_DEMAND"
+
+
+def candidates_on_demand(environ=None) -> bool:
+    import os
+
+    value = ((os.environ if environ is None else environ).get(CANDIDATES_ON_DEMAND_ENV) or "1").strip()
+    if value not in ("0", "1"):
+        raise ValueError(f"{CANDIDATES_ON_DEMAND_ENV} must be 0 or 1, got {value!r}")
+    return value == "1"
 WARM_TOKEN_IDS = resident_decode.SEQUENTIAL_TRACE_WARM_EMBEDDING_TOKEN_IDS
 
 
@@ -87,6 +101,7 @@ class Qwen38ChainLanes:
         self.paged = False  # set at allocate: the chain's QSA caches are the paged pools
         self.ring = 0  # the GDN ring residue the next replay binds (begin: the lanes' shared residue)
         self.lane_pager = self.import_pager = self.pool = None
+        self.on_demand = candidates_on_demand()  # D5: the candidate row runs only on steps with a sampled lane
         self.clock_ns = clock_ns
         self.chain = None
         self.state = None
@@ -137,9 +152,35 @@ class Qwen38ChainLanes:
         """The lane epilogue: the per-row greedy resolve into the state's token row, then the B candidate rows (the
         single-stream sampler's row, row u = lane u)."""
 
-        candidates, token_row = self.model.resolve_lane_tokens(output, self.state)
-        row = self.lm_head.sampling_candidates(output.logits, self.candidate_constants, into=self.candidate_rows)
-        return candidates, token_row, row
+        candidates, token_row = self._epilogue_tokens(output)
+        return candidates, token_row, self._candidate_tail(output)
+
+    def _epilogue_tokens(self, output):
+        """The epilogue's greedy part: the per-row resolve into the state's token row."""
+
+        return self.model.resolve_lane_tokens(output, self.state)
+
+    def _candidate_tail(self, output):
+        """The epilogue's sampling part: the B candidate rows into ``candidate_rows``."""
+
+        return self.lm_head.sampling_candidates(output.logits, self.candidate_constants, into=self.candidate_rows)
+
+    def replay(self, ring: int, *, candidates: bool = True) -> int:
+        """Replay residue ``ring``'s trace (host-routed cuts serviced); ``candidates`` False stops before the candidate
+        row's segment when it is captured on demand. Returns the segment the replay stopped at."""
+
+        trace = self.captures[ring].trace
+        tail = self.captures[ring].tail_cursor
+        end = self.replayer.run(trace)
+        if tail is not None:
+            if end != tail:
+                raise Qwen38ChainLanesError(f"lane replay stopped at segment {end}, the candidate pause is at {tail}")
+            if not candidates:
+                return end
+            end = self.replayer.run(trace, end)
+        if end != trace.segments:
+            raise Qwen38ChainLanesError(f"lane replay stopped at segment {end} of {trace.segments}")
+        return end
 
     def warm(self, chain) -> None:
         """Eager lane steps at the four ring residues (misses allowed) and the pagers' moves; the lane state is left
@@ -201,8 +242,11 @@ class Qwen38ChainLanes:
                     residue=residue,
                     recorder=recorder,
                     guard=lambda label: resident_decode.forbid_trace_body_host_io_and_sync(phase=f"chat {label}"),
-                    epilogue=self._epilogue,
+                    epilogue=self._epilogue_tokens if self.on_demand else self._epilogue,
+                    tail=self._candidate_tail if self.on_demand else None,
                 )
+                if self.on_demand:
+                    capture.epilogue = (*capture.epilogue, capture.tail)  # (candidates, token_row, row) as before
                 self.captures.append(capture)
                 if capture.guard_attempts:
                     raise Qwen38ChainLanesError(f"lane capture residue {residue} attempted host I/O: {capture}")
@@ -455,13 +499,10 @@ class Qwen38ChainLanes:
         """One batched step: replay the residue's trace, read the rows, decide each lane's token, write the next
         inputs. Returns the B tokens produced (lane u's token at its position + 1)."""
 
-        trace = self.captures[self.ring].trace
-        end = self.replayer.run(trace)
-        if end != trace.segments:
-            raise Qwen38ChainLanesError(f"lane replay stopped at segment {end} of {trace.segments}")
+        sampled = any(record is not None and record.request is not None for record in self.records)
+        self.replay(self.ring, candidates=sampled)
         self.state.position.advance_replayed()
         self.ring = (self.ring + 1) % GDN_RESIDUE_CLASSES
-        sampled = any(record is not None and record.request is not None for record in self.records)
         if sampled:
             rows = ttnn.to_torch(ttnn.get_device_tensors(self.candidate_rows)[0]).reshape(self.lanes, -1)
         tokens_row = ttnn.to_torch(ttnn.get_device_tensors(self.state.token_row)[0]).reshape(-1)

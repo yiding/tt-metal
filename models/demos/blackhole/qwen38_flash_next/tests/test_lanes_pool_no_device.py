@@ -222,7 +222,7 @@ class FakePagedLaneDevice(FakeLaneDevice):
         self.flushes += 1
         return True
 
-    def replay(self, ring: int) -> None:
+    def replay(self, ring: int, *, candidates: bool = True) -> None:
         for lane in range(self.lanes):
             history = self.histories[lane]
             live = history is not None and self.positions[lane] == len(history)
@@ -232,7 +232,7 @@ class FakePagedLaneDevice(FakeLaneDevice):
                 assert len(ids) * PAGE > self.positions[lane]
             else:
                 assert self.device_rows[lane] == (), f"idle lane {lane} holds blocks {self.device_rows[lane]}"
-        super().replay(ring)
+        super().replay(ring, candidates=candidates)
 
 
 class PagedRequests(Requests):

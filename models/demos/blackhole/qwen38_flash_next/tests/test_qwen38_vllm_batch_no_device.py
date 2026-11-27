@@ -62,6 +62,7 @@ class FakeLaneDevice:
         self.last_logits = [torch.zeros(VOCAB_SIZE) for _ in range(lanes)]
         self.log: list[tuple] = []
         self.replays = 0
+        self.candidates_replayed = False
         self.fail_next_replay = False
 
     def import_from_chain(self, lane: int, chain_phase: int, ring: int) -> dict:
@@ -79,7 +80,8 @@ class FakeLaneDevice:
         self.tokens = list(tokens)
         return [(token, 0 if context is None else context[0]) for token, context in zip(tokens, contexts)]
 
-    def replay(self, ring: int) -> None:
+    def replay(self, ring: int, *, candidates: bool = True) -> None:
+        self.candidates_replayed = candidates  # D5: the candidate row's segment ran (read_candidate_rows needs it)
         if self.fail_next_replay:
             self.fail_next_replay = False
             raise RuntimeError("device fault")
@@ -109,6 +111,7 @@ class FakeLaneDevice:
         return list(self.row)
 
     def read_candidate_rows(self) -> torch.Tensor:
+        assert self.candidates_replayed, "candidate rows read after a replay that skipped their segment"
         rows = [Qwen38CandidateRow.emulate(logits.to(torch.bfloat16)).to_host_row() for logits in self.last_logits]
         return torch.stack([row.reshape(-1) for row in rows])
 

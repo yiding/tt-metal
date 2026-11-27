@@ -169,9 +169,11 @@ def kv_cache_spec(vllm_config: Any, *, layer_types: Sequence[str]) -> dict[str, 
 
 
 def check_launch(vllm_config: Any, *, mtp: bool, max_num_seqs: int) -> None:
-    """The adapter's own launch rules for prefix caching (the plugin checks vLLM's): an MTP launch never splits a prompt
-    into chunks (the MTP layer's row of a chunk's last token needs the next token), so its step budget holds a whole
-    context.  The MTP lanes (``--max-num-seqs`` above 1, ``qwen38_vllm_mtp_batch``: per-lane B=1 states over the shared
+    """The adapter's own launch rules for prefix caching (the plugin checks vLLM's): an MTP launch's step budget holds a
+    whole context, so the budget never splits a prompt.  vLLM's align scheduler still may (a chunk stops at a
+    shared-prefix junction whose state it has not cached, D9): the MTP class then reads each prefill row's whole
+    sequence (its instance declares ``prefill_reads_whole_sequence``), because the MTP layer's row of a chunk's last
+    token needs the next token.  The MTP lanes (``--max-num-seqs`` above 1, ``qwen38_vllm_mtp_batch``: per-lane B=1 states over the shared
     pools) take no state blocks: prefix caching with batched MTP is refused here, before the chain opens."""
 
     scheduler = vllm_config.scheduler_config

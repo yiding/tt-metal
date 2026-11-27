@@ -1321,7 +1321,10 @@ class Qwen38VLLMSequence:
         if self.prefix_store is None:
             raise Qwen38VLLMError("vLLM sent state blocks but prefix caching is off on this chain")
         if mamba.intermediate and total is None and getattr(self.chain, "mtp", None) is not None:
-            raise Qwen38VLLMError("an MTP chain prefills a prompt in one chunk (launch check: the step budget)")
+            # D9: the MTP class declares prefill_reads_whole_sequence with a prefix store, so a chunk has its total
+            raise Qwen38VLLMError(
+                "an MTP chain prefills a chunk of a prompt only with the whole sequence (prefill_reads_whole_sequence)"
+            )
         if vision is not None and mamba.start:
             raise Qwen38VLLMError("an image prompt starts at position 0 (vLLM never serves it a prefix hit)")
         resident_cold = self.resident_cold and not self.failed

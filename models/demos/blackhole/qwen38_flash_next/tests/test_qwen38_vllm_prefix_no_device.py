@@ -389,3 +389,79 @@ def test_adapter_intermediate_chunks_no_device() -> None:
     other_store.blocks = dict(store.blocks)
     prefill_rows(other, prompt, start=4096, start_block=9, end_block=10)
     assert other_store.log == [("restore", 4096, (9, 109, 209))] and other_chain.chunk_calls == [(4096, 4903)]
+
+
+def make_mtp_prefix_adapter():
+    """The MTP class over a prefix store; its chain records each chunk call's following token (the MTP layer's token
+    after the chunk's last row) and plan window."""
+
+    from models.demos.blackhole.qwen38_flash_next.tests.test_qwen38_vllm_mtp_no_device import FakeMTPChain
+    from models.demos.blackhole.qwen38_flash_next.tools import qwen38_vllm_mtp as mtp_adapter
+
+    class Chain(FakeMTPChain):
+        def __init__(self) -> None:
+            super().__init__()
+            self.following: list[tuple[int, int, int | None, tuple[int, int] | None]] = []
+
+        def chunk_prefill(self, token_ids, *, start_position, ple_context, forced_step, following_token=None, **hooks):
+            self.following.append((start_position, len(token_ids), following_token, hooks.get("window")))
+            return super().chunk_prefill(
+                token_ids, start_position=start_position, ple_context=ple_context, forced_step=forced_step,
+                following_token=following_token, **hooks
+            )
+
+    chain = Chain()
+    chain.prefill_runner = FakeRunner()
+    session = Qwen38ChatSession(chain, None, prefill_mode="chunked")
+    store = FakeStore(chain)
+    sequence = vllm_adapter.Qwen38VLLMSequence(session, prefix_store=store)
+    return mtp_adapter.Qwen38MTPForCausalLM(sequence), chain, store
+
+
+def test_mtp_adapter_chunked_prompt_reads_the_whole_sequence_no_device() -> None:
+    """D9: vLLM's align scheduler stops an MTP prompt's chunk at a shared-prefix junction (an attention hit whose GDN
+    state is not cached) even within the step budget. The MTP class over a prefix store declares
+    ``prefill_reads_whole_sequence`` on the instance (the class keeps the registered declaration), so the plugin passes
+    the whole sequence: the chunk runs the whole prompt's plan up to its last boundary, its MTP rows get their following
+    tokens from the sequence, and the next chunk finishes the prompt as the unchunked prefill does."""
+
+    adapter, chain, store = make_mtp_prefix_adapter()
+    assert adapter.model_capabilities["prefill_reads_whole_sequence"] is True
+    assert not type(adapter).model_capabilities.get("prefill_reads_whole_sequence", False) or (
+        vllm_adapter.interleave_from_env()
+    )
+    prompt = _prompt(9000)
+    tokens = torch.tensor([prompt], dtype=torch.int64)
+    sequence_lens = torch.tensor([len(prompt)], dtype=torch.int64)
+    common = dict(page_table=None, kv_cache=[], empty_slots=[0], sequence_lens=sequence_lens)
+    adapter.prefill_forward(
+        tokens=tokens, start_pos=[0], prompt_lens=[6144],
+        mamba_state=mamba_state(start=0, end=6144, end_block=9, intermediate=True), **common
+    )
+    assert store.log == [("save", 6144, (9, 109, 209))] and chain.inputs == prompt[:6144]
+    adapter.prefill_forward(
+        tokens=tokens, start_pos=[6144], prompt_lens=[len(prompt)],
+        mamba_state=mamba_state(start=6144, start_block=9, end=len(prompt), end_block=10), **common
+    )
+    assert chain.inputs == prompt and adapter.sequence.last_prefill.reuse == "extends"
+    # the pieces of the whole prompt's plan, each MTP row's following token the sequence's next one
+    assert [(start, rows) for start, rows, _, _ in chain.following] == [(0, 6144), (6144, 2855)]
+    assert all(window == (0, len(prompt) - 1) for *_, window in chain.following)
+    assert all(following == prompt[start + rows] for start, rows, following, _ in chain.following)
+    # the unchunked prompt on a fresh chain: the same tokens out
+    whole, whole_chain, _ = make_mtp_prefix_adapter()
+    whole.prefill_forward(
+        tokens=tokens, start_pos=[0], prompt_lens=[len(prompt)],
+        mamba_state=mamba_state(start=0, end=len(prompt)), **common
+    )
+    assert whole_chain.inputs == chain.inputs and whole_chain.row == chain.row
+
+
+def test_mtp_adapter_chunk_without_the_whole_sequence_is_refused_no_device() -> None:
+    """Without ``sequence_lens`` (a plugin that does not read the declaration) an MTP chunk is refused as before: its
+    last row's MTP token is unknown."""
+
+    adapter, _, _ = make_mtp_prefix_adapter()
+    prompt = _prompt(9000)
+    with pytest.raises(vllm_adapter.Qwen38VLLMError, match="whole sequence"):
+        prefill_rows(adapter, prompt[:6144], end_block=9, intermediate=True)

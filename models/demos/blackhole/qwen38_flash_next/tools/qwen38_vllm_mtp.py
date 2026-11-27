@@ -462,6 +462,14 @@ class Qwen38MTPForCausalLM(Qwen38ForCausalLM):
         # them here; QWEN38_VLLM_DEVICE_SAMPLER=0 keeps every sampled row on vLLM's host sampler instead.
         if self.settings is None or self.settings.device_sampler:
             self.model_capabilities["max_device_top_k"] = MAX_TOP_K
+        if sequence.prefix_store is not None:
+            # D9: vLLM's mamba "align" scheduler splits a prompt even within the step budget (it stops a chunk at a
+            # shared-prefix junction whose GDN state it has not cached, to cache it there), and the MTP layer's row of
+            # a chunk's last token needs the token after it. This instance (the plugin's model runner reads its
+            # declaration per step) asks for every prefill row's whole sequence, so each chunk runs the passes of the
+            # whole prompt's plan (Qwen38VLLMSequence.prefill(sequence_tokens=), M4 W18's form) and its MTP rows get
+            # their following tokens. One sequence: the scheduler's one-prefill-per-step rule changes nothing here.
+            self.model_capabilities = {**self.model_capabilities, "prefill_reads_whole_sequence": True}
 
     @classmethod
     def mtp_depth(cls) -> int:

@@ -70,20 +70,21 @@ class _TimedRouted:
     def packed(self, layer, bits, rows, out):
         """The replayer's no-unpack cut (D11), recorded like a call."""
 
-        from models.demos.blackhole.qwen38_flash_next.ttnn.hybrid import packed_host_routed, readback_expert_ids
+        from models.demos.blackhole.qwen38_flash_next.ttnn.hybrid import packed_host_routed
+        from models.demos.blackhole.qwen38_flash_next.ttnn.moe import HIDDEN_SIZE, TOP_K
 
         started = time.perf_counter_ns()
         result = packed_host_routed(self.inner, layer, bits, rows, out)
         elapsed = time.perf_counter_ns() - started
-        entry = self.table.setdefault(int(rows), [0, 0, 0])
-        entry[0] += 1
-        entry[1] += elapsed
-        entry[2] += int(readback_expert_ids(bits, rows).reshape(-1).unique().numel())
+        # D13: only a copy of the ids in the cut; the distinct count is folded in at summary time (as ``record``)
+        self.record(int(rows), elapsed, bits.reshape(int(rows), -1)[:, HIDDEN_SIZE + TOP_K : HIDDEN_SIZE + 2 * TOP_K])
         self.counters.per_layer_ns[int(layer)] = self.counters.per_layer_ns.get(int(layer), 0) + elapsed
         return result
 
 
 def main() -> None:
+    from models.demos.blackhole.qwen38_flash_next.ttnn import segments
+
     parser = argparse.ArgumentParser()
     parser.add_argument("mode", nargs="?", default="device")
     parser.add_argument("--out", required=True)
@@ -171,6 +172,9 @@ def main() -> None:
         model = chain.built_target.model
         allocator = qsa_paged.Qwen38QSABlockAllocator(model.paged_chain.paging)
         replayer = chain.segment_replayer
+        if replayer.cut_trace is not None:  # D13: QWEN38_CUT_TRACE=1
+            cpu_engine = getattr(chain.construction.builder.expert_streamer, "cpu", None)
+            replayer.cut_trace_kernel = lambda: getattr(cpu_engine, "last_call_ns", (0, 0))
         # the cuts hold the routed callable captured at the open: wrap it there (by rows, distinct experts)
         routed = None
         for capture in list(chain.segment_captures) + list(lanes.captures):
@@ -256,6 +260,8 @@ def main() -> None:
                 for number, trace_id in enumerate(capture.trace.trace_ids):
                     segment_of[int(trace_id)] = number
             replayer.counters.reset()
+            if replayer.cut_trace is not None:
+                replayer.cut_trace.clear()
             routed.clear()
             routed.counters.reset()
             events.clear()
@@ -272,6 +278,8 @@ def main() -> None:
                 "cpu_moe_by_rows": routed.summary(expert_bytes),
                 "wall_ms_including_prompt_restore": wall / 1e6,
             }
+            if replayer.cut_trace is not None:
+                entry["one_row"]["cut_trace"] = segments.cut_trace_summary(replayer.cut_trace)
             log("one_row", pair=spec, **{k: v for k, v in entry["one_row"].items() if k != "cpu_moe_by_rows"})
             # import both conversations
             imports = []
@@ -293,6 +301,8 @@ def main() -> None:
                 lanes.step()
             ttnn.synchronize_device(mesh)
             replayer.counters.reset()
+            if replayer.cut_trace is not None:
+                replayer.cut_trace.clear()
             routed.clear()
             routed.counters.reset()
             activate(f"lanes-{index}")
@@ -314,6 +324,8 @@ def main() -> None:
             entry["lanes_mean"] = mean_of(steps)
             entry["lanes_steps"] = steps
             entry["lanes_tok_s"] = round(2000 / entry["lanes_mean"]["wall_ms"], 2)
+            if replayer.cut_trace is not None:
+                entry["cut_trace_lanes"] = segments.cut_trace_summary(replayer.cut_trace)
             entry["cpu_moe_by_rows_lanes"] = routed.summary(expert_bytes)
             entry["cpu_moe_per_layer_ms"] = {
                 str(layer): round(ns / 1e6 / args.steps, 4)

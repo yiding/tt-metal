@@ -17,6 +17,7 @@ released for the call. See the lab note ``2026-11-18 - q38fn cpu moe``.
 from __future__ import annotations
 
 import ctypes
+import time
 import os
 import threading
 from collections.abc import Callable, Iterable, Sequence
@@ -432,6 +433,7 @@ class Qwen38CpuMoE:
             raise ValueError(f"out must be a contiguous fp32 [{rows}, {HIDDEN}] tensor")
         with self._lock:
             handle = self._live_handle()
+            started = time.perf_counter_ns()
             for start in range(0, rows, MAX_ROWS):
                 n = min(MAX_ROWS, rows - start)
                 rc = self._lib.q38_routed_packed(
@@ -441,6 +443,7 @@ class Qwen38CpuMoE:
                     raise ValueError(
                         f"Qwen38CpuMoE.routed_packed failed ({rc}): {self._lib.q38_last_error().decode()}"
                     )
+            self.last_call_ns = (started, time.perf_counter_ns())
         return out
 
     def close(self) -> None:

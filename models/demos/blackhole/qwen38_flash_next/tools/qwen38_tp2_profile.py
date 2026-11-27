@@ -306,6 +306,12 @@ class DeviceProfileCollector:
 # ------------------------------------------------------------------------------------------------- host-side timing
 
 
+def segments_cut_trace_summary(records):
+    from models.demos.blackhole.qwen38_flash_next.ttnn.segments import cut_trace_summary
+
+    return cut_trace_summary(records)
+
+
 class CutRecorder:
     """Per host-routed cut: the replayer's read / routed / image / write deltas with the cut's layer and rows."""
 
@@ -399,15 +405,14 @@ class RoutedByRows:
     def packed(self, layer, bits, rows, out):
         """The replayer's no-unpack cut (D11), recorded like a call."""
 
-        from models.demos.blackhole.qwen38_flash_next.ttnn.hybrid import packed_host_routed, readback_expert_ids
+        from models.demos.blackhole.qwen38_flash_next.ttnn.hybrid import packed_host_routed
+        from models.demos.blackhole.qwen38_flash_next.ttnn.moe import HIDDEN_SIZE, TOP_K
 
         started = time.perf_counter_ns()
         result = packed_host_routed(self.inner, layer, bits, rows, out)
         elapsed = time.perf_counter_ns() - started
-        entry = self.table.setdefault(int(rows), [0, 0, 0])
-        entry[0] += 1
-        entry[1] += elapsed
-        entry[2] += int(readback_expert_ids(bits, rows).reshape(-1).unique().numel())
+        # D13: only a copy of the ids in the cut; the distinct count is folded in at summary time (as ``record``)
+        self.record(int(rows), elapsed, bits.reshape(int(rows), -1)[:, HIDDEN_SIZE + TOP_K : HIDDEN_SIZE + 2 * TOP_K])
         return result
 
     def summary(self, expert_bytes: int) -> dict[str, Any]:
@@ -573,6 +578,9 @@ def run_device(args: argparse.Namespace) -> None:
         session = Qwen38ChatSession(chain, template, prefill_mode="chunked")
         experts = chain.construction.builder.expert_streamer
         replayer = chain.segment_replayer
+        if replayer.cut_trace is not None:  # D13: QWEN38_CUT_TRACE=1
+            cpu_engine = getattr(experts, "cpu", None)
+            replayer.cut_trace_kernel = lambda: getattr(cpu_engine, "last_call_ns", (0, 0))
         cut_recorder = CutRecorder(replayer)
         routed = RoutedByRows(experts.routed)
         experts.routed = routed
@@ -618,6 +626,8 @@ def run_device(args: argparse.Namespace) -> None:
             routed.counters.reset()
             routed.clear()
             replayer.counters.reset()
+            if replayer.cut_trace is not None:
+                replayer.cut_trace.clear()
             cut_recorder.reset()
             pass_segments.clear()
             pass_marks.clear()
@@ -633,6 +643,11 @@ def run_device(args: argparse.Namespace) -> None:
                     for layer, ns in sorted(routed.counters.per_layer_ns.items())
                 },
                 "cpu_moe_by_rows": routed.summary(expert_bytes),
+                **(
+                    {"cut_trace": segments_cut_trace_summary(replayer.cut_trace)}
+                    if replayer.cut_trace is not None
+                    else {}
+                ),
             }
 
         document = [int(token) for token in acceptance_record("document")["prompt_token_ids"]]

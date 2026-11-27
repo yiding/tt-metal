@@ -312,6 +312,68 @@ def host_cut_packed_from_env() -> bool:
     raise ValueError(f"{HOST_CUT_PACKED_ENV} must be 0 or 1, got {value!r}")
 
 
+CUT_TRACE_ENV = "QWEN38_CUT_TRACE"
+# One record per host-routed cut (perf_counter_ns): the cut's segment enqueued, the shared expert's segment enqueued
+# (overlapped captures), the read issued / returned, the CPU MoE kernel call's start / end (a tool's hook), the routed
+# sum returned, the image done, the write returned, the next segment enqueued.
+CUT_TRACE_FIELDS = (
+    "layer",
+    "rows",
+    "segment_enqueued",
+    "shared_enqueued",
+    "read_issued",
+    "read_done",
+    "kernel_start",
+    "kernel_end",
+    "routed_done",
+    "image_done",
+    "write_done",
+    "next_enqueued",
+)
+
+
+def cut_trace_from_env() -> bool:
+    return os.environ.get(CUT_TRACE_ENV, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+CUT_TRACE_SPANS = (
+    ("read", "read_issued", "read_done"),
+    ("pre_kernel", "read_done", "kernel_start"),
+    ("kernel", "kernel_start", "kernel_end"),
+    ("post_kernel", "kernel_end", "routed_done"),
+    ("image", "routed_done", "image_done"),
+    ("write", "image_done", "write_done"),
+    ("handoff", "write_done", "next_enqueued"),
+    ("cut", "read_issued", "next_enqueued"),
+    ("issue_to_read", "segment_enqueued", "read_issued"),
+)
+
+
+def cut_trace_summary(records: Sequence[Sequence[int]]) -> dict[str, Any]:
+    """Median / mean microseconds of each span of the cut trace, by row count (complete records only; the kernel spans
+    are left out when no kernel hook ran)."""
+
+    index = {name: i for i, name in enumerate(CUT_TRACE_FIELDS)}
+    by_rows: dict[int, list[Sequence[int]]] = {}
+    for record in records:
+        if record[index["next_enqueued"]] and record[index["read_issued"]]:
+            by_rows.setdefault(int(record[1]), []).append(record)
+    result: dict[str, Any] = {}
+    for rows, group in sorted(by_rows.items()):
+        entry: dict[str, Any] = {"cuts": len(group)}
+        for name, start, end in CUT_TRACE_SPANS:
+            values = sorted(
+                (r[index[end]] - r[index[start]]) / 1e3 for r in group if r[index[start]] and r[index[end]]
+            )
+            if values:
+                entry[name] = {
+                    "median_us": round(values[len(values) // 2], 2),
+                    "mean_us": round(sum(values) / len(values), 2),
+                }
+        result[str(rows)] = entry
+    return result
+
+
 def host_cut_staging_from_env() -> frozenset[str]:
     """The staged parts of the replayer's host-routed cuts (:class:`Qwen38HostRoutedStaging`): ``QWEN38_HOST_CUT_STAGING``
     = ``1`` both (default), ``0`` none (the pre-W32 path: ``ttnn.to_torch`` reads and ``host_routed_image`` images),
@@ -532,6 +594,12 @@ class Qwen38SegmentReplayer:
         self.staged_image = "image" in parts
         # D11: cuts whose routed callable has ``packed`` (the CPU MoE) skip the readback's unpack
         self.packed = host_cut_packed_from_env()
+        # D13: per-cut host timestamps (``QWEN38_CUT_TRACE=1`` or a tool sets a list): see ``CUT_TRACE_FIELDS``
+        self.cut_trace: list[list[int]] | None = [] if cut_trace_from_env() else None
+        # a tool's ``() -> (start_ns, end_ns)`` of the CPU MoE's last kernel call (``Qwen38CpuMoE.last_call_ns``)
+        self.cut_trace_kernel: Callable[[], tuple[int, int]] | None = None
+        self._trace_pending: list[int] | None = None
+        self._enqueued_ns = 0
 
     def run(
         self, trace: Qwen38SegmentedTrace, start: int = 0, *, between: Callable[[], None] | None = None
@@ -568,6 +636,8 @@ class Qwen38SegmentReplayer:
                 raise Qwen38SegmentError(
                     f"segmented trace {trace.label!r}: {cut.label!r} ({cut.kind}) without its read"
                 )
+            if self.cut_trace is not None:
+                self._trace_cut_start(cut)
             if self.wake is not None:
                 self.wake()
             resume = trace.cuts[index] if index < len(trace.cuts) else None
@@ -585,6 +655,8 @@ class Qwen38SegmentReplayer:
             event = None if self.read_cq_id == self.cq_id else ttnn.record_event(self.mesh_device, cq_id=self.cq_id)
             self._enqueue(trace.trace_ids[index])
             index += 1
+            if self.cut_trace is not None:
+                self.cut_trace[-1][CUT_TRACE_FIELDS.index("shared_enqueued")] = self._enqueued_ns
             if event is None:
                 # one queue (U22): a read queued behind ``between``'s work would wait for it, so read first (behind the
                 # shared expert) and queue ``between`` before the host's routed sum: the device runs it meanwhile
@@ -598,8 +670,21 @@ class Qwen38SegmentReplayer:
     def _enqueue(self, trace_id) -> None:
         started = self.clock_ns()
         ttnn._ttnn_execute_trace(self.mesh_device, trace_id, cq_id=self.cq_id, blocking=False)
-        self.counters.enqueue_ns += self.clock_ns() - started
+        ended = self.clock_ns()
+        self.counters.enqueue_ns += ended - started
         self.counters.segments += 1
+        if self.cut_trace is not None:
+            self._enqueued_ns = ended
+            pending = self._trace_pending
+            if pending is not None:
+                pending[CUT_TRACE_FIELDS.index("next_enqueued")] = ended
+                self._trace_pending = None
+
+    def _trace_cut_start(self, cut: Qwen38SegmentCut) -> None:
+        record = [0] * len(CUT_TRACE_FIELDS)
+        record[0], record[1], record[2] = int(cut.layer), int(cut.rows), self._enqueued_ns
+        self.cut_trace.append(record)
+        self._trace_pending = None
 
     def service_host_routed(
         self,
@@ -647,6 +732,12 @@ class Qwen38SegmentReplayer:
         imaged = clock()
         ttnn.copy_host_to_device_tensor(image, cut.routed_input, cq_id=self.cq_id)
         written = clock()
+        if self.cut_trace is not None and self.cut_trace:
+            record = self.cut_trace[-1]
+            kernel = self.cut_trace_kernel() if self.cut_trace_kernel is not None else (0, 0)
+            record[4:10] = [started, read, kernel[0], kernel[1], computed, imaged]
+            record[10] = written
+            self._trace_pending = record
         counters.cuts += 1
         counters.read_ns += read - started
         counters.routed_ns += computed - read

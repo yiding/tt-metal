@@ -70,6 +70,10 @@ struct MoEComputeParams {
     tt::tt_metal::MathFidelity math_fidelity = tt::tt_metal::MathFidelity::LoFi;
     bool fp32_dest_acc_en = false;
 
+    // With a combine: false lets the expert rows path skip writing outputs 0-4 (counts, activation rows, e_t pages,
+    // the double buffer), for callers that read only the combine output. The ring path writes them either way.
+    bool placement_outputs = true;
+
     // Same value as combine_params->axis (single source of truth when combine_params is set).
     // ComputeOnly path returns nullopt; Full-path call-sites must unwrap with .value().
     std::optional<uint32_t> cluster_axis() const {
@@ -79,7 +83,7 @@ struct MoEComputeParams {
     auto attributes() const {
         using ttsl::reflection::Attribute;
         std::vector<std::tuple<std::string, Attribute>> attrs;
-        attrs.reserve(14);
+        attrs.reserve(15);
         attrs.emplace_back("layer_id", layer_id);
         attrs.emplace_back("output_height_shard_dim", output_height_shard_dim);
         attrs.emplace_back("intermediate_size", intermediate_size);
@@ -94,6 +98,7 @@ struct MoEComputeParams {
         attrs.emplace_back("activation_limit", activation_limit);
         attrs.emplace_back("math_fidelity", static_cast<uint32_t>(math_fidelity));
         attrs.emplace_back("fp32_dest_acc_en", fp32_dest_acc_en);
+        attrs.emplace_back("placement_outputs", placement_outputs);
         return attrs;
     }
 };

@@ -88,12 +88,15 @@ tt::tt_metal::ProgramDescriptor build_place_program_descriptor(
     }
     const CoreRangeSet core_set = CoreRangeSet(ttsl::Span<const CoreCoord>(cores));
 
-    // place.cpp
-    // TODO: with a combine no caller reads outputs 0-4; skip place.cpp then, once moe_compute's outputs and
+    // place.cpp. With a combine and placement_outputs off, nobody reads outputs 0-4: place.cpp is built to return at
+    // once (it stays kernel 0, so the combine's kernel index holds).
+    // TODO: with a combine no caller reads outputs 0-4; skip place.cpp then by default, once moe_compute's outputs and
     // test_moe_compute_6U.py no longer include them.
+    const bool write_outputs = !combine || args.placement_outputs;
     create_cb(desc, core_set, kPlaceScratchCb, place.scratch_bytes, tt::DataFormat::UInt32, place.scratch_bytes);
     tt::tt_metal::KernelDescriptor::NamedCompileTimeArgs place_ct = {
         {"cb_scratch", kPlaceScratchCb},
+        {"write_outputs", static_cast<uint32_t>(write_outputs)},
         {"tokens", tokens},
         {"top_k", top_k},
         {"local_experts", local_experts},

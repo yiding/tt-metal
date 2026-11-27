@@ -272,6 +272,11 @@ FORCE_INLINE void place_double_buffer_shard(
 }  // namespace
 
 void kernel_main() {
+    // off when the caller reads only the combine output (moe_compute placement_outputs=False)
+    constexpr bool write_outputs = get_named_compile_time_arg_val("write_outputs") == 1;
+    if constexpr (!write_outputs) {
+        return;
+    }
     CircularBuffer cb_scratch(get_named_compile_time_arg_val("cb_scratch"));
     constexpr auto rows_args = TensorAccessorArgs<0>();
     constexpr auto e_t_args = TensorAccessorArgs<rows_args.next_compile_time_args_offset()>();

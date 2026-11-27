@@ -2508,6 +2508,39 @@ def test_moe_compute_expert_rows_decode_tokens(mesh_device, mesh_shape, tokens, 
 
 
 @pytest.mark.parametrize("device_params", _EXPERT_ROWS_DEVICE_PARAMS, indirect=True)
+@pytest.mark.parametrize("tokens, height_shards", [(1, 1), (5, 1), (17, 1), (160, 4)])
+@pytest.mark.parametrize("mesh_shape, mesh_device", [((1, 1), (1, 1))], indirect=["mesh_device"])
+def test_moe_compute_expert_rows_no_placement_outputs(mesh_device, mesh_shape, expect_error, tokens, height_shards):
+    """placement_outputs=False, SingleCluster at Flash-Next shapes: the combine output is bitwise equal to a default
+    call's; the call shares the expert rows program and adds only its own placement program; with compute_only it is
+    refused."""
+    _skip_unless_supported_arch(mesh_device)
+    case = _Case(mesh_device, 128, tokens, 10, 640, 2560, output_height_shard_dim=height_shards, goldens=False)
+    precision = _PRECISION_MODES["lofi_fp32"]
+    mesh_device.disable_and_clear_program_cache()
+    mesh_device.enable_program_cache()
+    combine = {}
+    with _kernel("expert_rows"):
+        for placement_outputs, programs in ((True, 2), (False, 1)):
+            out = case.new_combine_output()
+            outs, added = _programs_added(
+                mesh_device,
+                lambda: case.call(
+                    compute_only=False, out=out, cluster_axis=0, placement_outputs=placement_outputs, **precision
+                ),
+            )
+            assert len(outs) == 6, f"a call with the combine must return 6 tensors, got {len(outs)}"
+            assert added == programs, f"placement_outputs={placement_outputs} compiled {added} programs, not {programs}"
+            combine[placement_outputs] = ttnn.to_torch(outs[5]).view(torch.int16)
+            for tensor in (outs[0], outs[1], outs[2], outs[4], outs[5]):
+                ttnn.deallocate(tensor)
+        got, want = combine[False], combine[True]
+        assert torch.equal(got, want), f"combine outputs differ without placement outputs: {_mismatch(got, want)}"
+        with expect_error(RuntimeError, "placement_outputs=False leaves outputs 0-4 unwritten"):
+            case.call(compute_only=True, placement_outputs=False, **precision)
+
+
+@pytest.mark.parametrize("device_params", _EXPERT_ROWS_DEVICE_PARAMS, indirect=True)
 @pytest.mark.parametrize("mesh_shape, mesh_device", [((1, 1), (1, 1))], indirect=["mesh_device"])
 def test_moe_compute_expert_rows_single_device_routing(mesh_device, mesh_shape):
     """SingleDevice with uneven experts: one expert in every token, experts with no token."""

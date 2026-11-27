@@ -590,8 +590,12 @@ std::vector<ttnn::Tensor> moe_compute(
     const std::optional<uint32_t>& num_shared_experts_per_device,
     const std::optional<float>& activation_limit,
     const tt::tt_metal::MathFidelity math_fidelity,
-    const bool fp32_dest_acc_en) {
+    const bool fp32_dest_acc_en,
+    const bool placement_outputs) {
     using OperationType = ttnn::experimental::prim::MoEComputeDeviceOperation;
+    TT_FATAL(
+        placement_outputs || !compute_only,
+        "moe_compute: placement_outputs=False leaves outputs 0-4 unwritten; it needs the combine (compute_only=False)");
 
     const auto& input_shape = tilize_input_tensor.tensor_spec().logical_shape();
     const auto& indices_shape = tilize_expert_indices_tensor.tensor_spec().logical_shape();
@@ -789,7 +793,8 @@ std::vector<ttnn::Tensor> moe_compute(
         .activation_type = activation_type.value_or(experimental::prim::detail::MoEActivationFunction::SILU),
         .activation_limit = activation_limit,
         .math_fidelity = math_fidelity,
-        .fp32_dest_acc_en = fp32_dest_acc_en};
+        .fp32_dest_acc_en = fp32_dest_acc_en,
+        .placement_outputs = placement_outputs};
     const OperationType::tensor_args_t tensor_args{
         .tilize_input_tensor = tilize_input_tensor,
         .tilize_expert_indices_tensor = tilize_expert_indices_tensor,

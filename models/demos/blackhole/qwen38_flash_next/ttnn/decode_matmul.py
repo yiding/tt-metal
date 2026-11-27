@@ -132,12 +132,15 @@ TP_DECODE_LAYOUT_CHANGES: frozenset[tuple[int, int]] = frozenset({(2560, 16512)}
 # projections, over TP_DECODE_PROGRAMS. Its cores start their K blocks at a rotated position (the factory's ROT = 1),
 # which re-associates each output's fp32 K sum: ~1 fp32 ULP, so a BF16 output flips by one ULP only when the sum sits
 # within that of a rounding boundary (0-1 elements of 264K-528K per call measured on random data). One-reader layout
-# (the TP1 GDN in-projection keeps its 65-tile banks).
+# (the TP1 GDN in-projection keeps its 65-tile banks). TP2 end to end (D6, lab note "2026-11-27 - q38fn d6 decode
+# pipeline"): device step -1.7 ms at B=1 and B=2; nb-gate v2 FAIL on the short / eval128 median bars, so it stays
+# opt-in. The QSA K / V / index linears (one tile per bank: the pipeline also splits K there, ~8 % of the elements
+# move) and PLE (interleaved BF16) stay off it: <= 0.1 ms per step together.
 TP_DECODE_PIPELINE_PROGRAMS: dict[tuple[int, int, int], TPDecodeProgram] = {
-    # TP2
-    (2560, 8256, 8): TPDecodeProgram(3, 4, pipeline=True),  # GDN in: 137.5 -> 50.9 us
-    (3072, 2560, 16): TPDecodeProgram(2, 4, pipeline=True),  # GDN out, QSA out: 50.2 -> 23.6 us
-    (2560, 6144, 8): TPDecodeProgram(3, 4, pipeline=True),  # QSA q-gate: 163.9 -> 37.7 us
+    # TP2 (re-swept on main 7269fba0 by D6, 2026-11-27: table program -> pipeline; K block 2 for the out projections)
+    (2560, 8256, 8): TPDecodeProgram(3, 4, pipeline=True),  # GDN in: 77.7 -> 50.8 us
+    (3072, 2560, 16): TPDecodeProgram(2, 2, pipeline=True),  # GDN out, QSA out: 30.8 -> 21.8 us
+    (2560, 6144, 8): TPDecodeProgram(3, 4, pipeline=True),  # QSA q-gate: 51.7 -> 37.6 us
     # TP1
     (2560, 16512, 8): TPDecodeProgram(3, 4, pipeline=True),  # GDN in: 457.5 -> 97.4 us
     (6144, 2560, 16): TPDecodeProgram(2, 4, pipeline=True),  # GDN out, QSA out: 98.1 -> 43.7 us

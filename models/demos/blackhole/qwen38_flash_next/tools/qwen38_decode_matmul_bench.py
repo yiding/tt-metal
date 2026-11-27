@@ -199,7 +199,7 @@ def single_variants(shape: Shape, budget: int, min_w: int = 1, max_w: int = 16) 
     return out
 
 
-def pipeline_variants(shape: Shape, budget: int) -> list[tuple[str, int, object, dict]]:
+def pipeline_variants(shape: Shape, budget: int, kbs=(4, 8, 16)) -> list[tuple[str, int, object, dict]]:
     out = []
     tiles = bank_tiles(shape, 1)
     for cores in (2, 3):
@@ -207,8 +207,8 @@ def pipeline_variants(shape: Shape, budget: int) -> list[tuple[str, int, object,
         ncmax = math.ceil(tiles / cn)
         passes = math.ceil(ncmax / 8)
         ncp = math.ceil(ncmax / passes)
-        for kb in (4, 8, 16):
-            if kb > shape.k_tiles:
+        for kb in kbs:
+            if kb > shape.k_tiles or shape.k_tiles % kb:
                 continue
             w_cb = 2 * 3 * kb * ncp * aligned_tile_bytes(shape.dtype)
             x_cb = math.ceil(shape.k_tiles / kb) * kb * 2048
@@ -290,7 +290,7 @@ def bench_shape(device, shape: Shape, args, log, tp: int) -> list[dict]:
         if shape.cores != 40:
             min_w = int(current.in0_block_w) if args.wider else 1
             variants += single_variants(shape, args.l1_budget, min_w=min_w, max_w=args.max_w)
-        variants += pipeline_variants(shape, args.l1_budget)
+        variants += pipeline_variants(shape, args.l1_budget, tuple(args.pipeline_kb))
     if args.model:
         with tp_programs(True):
             if dm.tp_decode_program(device, shape.k, shape.n, shape.cores) is not None:
@@ -372,6 +372,9 @@ def main() -> int:
     parser.add_argument("--max-w", type=int, default=16, help="widest single-reader K block (tiles)")
     parser.add_argument("--model", action="store_true", help="also run the TP1 / TP2 program table's choice")
     parser.add_argument("--no-timing", action="store_true")
+    parser.add_argument(
+        "--pipeline-kb", type=int, nargs="+", default=[4, 8, 16], help="pipeline K blocks (tiles) to try (must divide K)"
+    )
     parser.add_argument("--only", default=None, help="regex (full match) of the variant names to run besides current")
     parser.add_argument(
         "--weight-dtype",

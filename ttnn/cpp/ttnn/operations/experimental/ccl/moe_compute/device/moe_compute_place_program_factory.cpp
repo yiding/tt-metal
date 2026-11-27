@@ -103,6 +103,7 @@ tt::tt_metal::ProgramDescriptor build_place_program_descriptor(
         {"count_words", place.count_words},
         {"e_t_entry_words", place.e_t_entry_words},
         {"e_t_page_bytes", place.e_t_page_bytes},
+        {"e_t_buffers", place.e_t_buffers},
         {"activation_row_bytes", place.activation_row_bytes},
         {"grid_w", grid.x},
         {"grid_h", grid.y},

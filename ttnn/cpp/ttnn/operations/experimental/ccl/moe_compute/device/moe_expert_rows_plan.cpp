@@ -51,14 +51,24 @@ struct LayoutCursor {
 };
 
 RoutingLayout routing_layout(
-    const MoEExpertRowsShape& shape, uint32_t program_cores, uint32_t sources_per_core, uint32_t expert_groups) {
-    const uint32_t tokens_per_core = tt::div_up(shape.tokens, program_cores);
+    const MoEExpertRowsShape& shape,
+    uint32_t program_cores,
+    uint32_t sources_per_core,
+    uint32_t expert_groups,
+    bool replicated) {
+    // replicated: every core routes every token, from every source, into one entry area
+    const uint32_t routing_cores = replicated ? 1 : program_cores;
+    const uint32_t tokens_per_core = tt::div_up(shape.tokens, routing_cores);
+    if (replicated) {
+        sources_per_core = shape.num_sources;
+    }
     const uint32_t area_bytes = expert_rows::entry_area_bytes(
-        expert_rows::entry_capacity(shape.tokens, shape.top_k, program_cores), tt::tt_metal::hal::get_l1_alignment());
+        expert_rows::entry_capacity(shape.tokens, shape.top_k, routing_cores), tt::tt_metal::hal::get_l1_alignment());
     const auto block = expert_rows::table_layout(
         shape.tokens, shape.top_k, shape.local_experts, tt::tt_metal::hal::get_dram_alignment());
     LayoutCursor cursor;
     RoutingLayout layout;
+    layout.replicated = replicated;
     layout.own_mapping = cursor.take(shape.global_experts * kBf16Bytes);
     layout.source_mappings = cursor.take(sources_per_core * shape.mapping_page_bytes);
     layout.token_ids = cursor.take(tokens_per_core * shape.index_page_bytes);
@@ -70,7 +80,7 @@ RoutingLayout routing_layout(
     layout.table = cursor.take(block.bytes);
     layout.row_tokens = layout.table + block.row_tokens;
     layout.jobs = cursor.take(shape.tokens * shape.top_k * sizeof(expert_rows::JobRecord));
-    layout.entry_areas = cursor.take(program_cores * area_bytes);
+    layout.entry_areas = cursor.take(routing_cores * area_bytes);
     layout.size = cursor.end;
     return layout;
 }
@@ -366,8 +376,12 @@ struct Planner {
             for (const auto& [x_slots, intermediate_slots] : kBuffering) {
                 for (uint32_t expert_groups = grid_cores() / group_cores; expert_groups >= 1; --expert_groups) {
                     const uint32_t program_cores = expert_groups * group_cores;
-                    const RoutingLayout routing =
-                        routing_layout(shape, program_cores, sources_per_core(program_cores), expert_groups);
+                    const RoutingLayout routing = routing_layout(
+                        shape,
+                        program_cores,
+                        sources_per_core(program_cores),
+                        expert_groups,
+                        replicated_routing(shape, 1));
                     const Buffering buffering{
                         .row_tiles = 1,
                         .x_slots = x_slots,
@@ -405,8 +419,12 @@ struct Planner {
         for (const uint32_t block_slots : kBlockSlots) {
             for (uint32_t expert_groups = grid_cores() / group_cores; expert_groups >= 1; --expert_groups) {
                 const uint32_t program_cores = expert_groups * group_cores;
-                const RoutingLayout routing =
-                    routing_layout(shape, program_cores, sources_per_core(program_cores), expert_groups);
+                const RoutingLayout routing = routing_layout(
+                    shape,
+                    program_cores,
+                    sources_per_core(program_cores),
+                    expert_groups,
+                    replicated_routing(shape, row_tiles));
                 const uint32_t ctl_bytes = ctl_cb_bytes(1 + tt::div_up(jobs_max, expert_groups));
                 for (const uint32_t chunk : chunks) {
                     const uint32_t chunk_blocks =
@@ -634,8 +652,11 @@ PlaceLayout place_layout(uint32_t tokens, uint32_t top_k, uint32_t local_experts
     layout.e_t_entry_words = tt::align(2 * kWordBytes, l1_align) / kWordBytes;  // token, k (the ring's e_t entry)
     layout.e_t_page_bytes = (tokens + 1) * layout.e_t_entry_words * kWordBytes;
     layout.activation_row_bytes = tt::align((2 * local_experts + 1) * kWordBytes, l1_align);
+    // small pages (decode-sized calls) go out several at a time, within kETBufferBytes
+    constexpr uint32_t kETBufferBytes = 4 * 1024;
+    layout.e_t_buffers = std::clamp(kETBufferBytes / layout.e_t_page_bytes, 1u, std::max(local_experts, 1u));
     LayoutCursor cursor;
-    layout.scratch_e_t = cursor.take(layout.e_t_page_bytes);
+    layout.scratch_e_t = cursor.take(layout.e_t_buffers * layout.e_t_page_bytes);
     layout.scratch_activation = cursor.take(expert_rows::activation_buffers * layout.activation_row_bytes);
     layout.scratch_count_row = cursor.take(layout.count_words * kWordBytes);
     layout.scratch_table = cursor.take(layout.table.bytes);

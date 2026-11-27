@@ -86,13 +86,27 @@ std::vector<ShardLayout> shard_layouts(
     uint32_t hidden_tiles, uint32_t intermediate_tiles, bool has_bias, uint32_t num_shards);
 
 // Byte offsets of the expert rows reader's routing scratch (cb_routing). [table, jobs) is the routing table block the
-// root core writes to DRAM for the placement program.
+// root core writes to DRAM for the placement program. With replicated routing every core reads every token's routing
+// and builds the whole table itself (one entry area of tokens x top_k entries); otherwise each core routes its share of
+// the tokens into its own entry area of the root's.
 struct RoutingLayout {
+    bool replicated = false;
     uint32_t own_mapping = 0, source_mappings = 0, token_ids = 0, token_scores = 0, ctl = 0;
     uint32_t active_experts = 0, expert_rows = 0, expert_first_rows = 0;
     uint32_t table = 0, row_tokens = 0;  // the table block (expert_rows::table_layout) and its row tokens
     uint32_t jobs = 0, entry_areas = 0, size = 0;
 };
+
+// Calls of at most this many tokens (decode, MTP verify) build the routing table on every core (replicated routing):
+// no gather at the root core, no table-ready signal to every core and no read back of the table. The table is the
+// same one. Every core reads and scans all the tokens' routing, so it pays off only for few tokens: on Blackhole p150
+// (one device, 2 x 128-expert calls, 2026-11-27) it is faster up to 16 tokens and slower from 20 (6% at 28).
+constexpr uint32_t kReplicatedRoutingMaxTokens = 16;
+
+// Whether a call of `shape` with jobs of `row_tiles` row tiles builds its routing table on every core.
+inline bool replicated_routing(const MoEExpertRowsShape& shape, uint32_t row_tiles) {
+    return row_tiles == 1 && shape.tokens <= kReplicatedRoutingMaxTokens;
+}
 
 // Circular buffer bytes per core of one plan.
 struct CbSizes {
@@ -176,6 +190,7 @@ struct PlaceLayout {
     uint32_t scratch_e_t = 0, scratch_activation = 0;
     uint32_t scratch_count_row = 0, scratch_table = 0, scratch_bytes = 0;
     uint32_t count_words = 0, e_t_entry_words = 0, e_t_page_bytes = 0, activation_row_bytes = 0;
+    uint32_t e_t_buffers = 1;  // e_t pages place.cpp keeps in flight before a write barrier
 };
 
 PlaceLayout place_layout(uint32_t tokens, uint32_t top_k, uint32_t local_experts);

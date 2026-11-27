@@ -354,6 +354,7 @@ tt::tt_metal::ProgramDescriptor build_expert_rows_program_descriptor(
         {"routing_table", routing.table},
         {"routing_jobs", routing.jobs},
         {"routing_entry_areas", routing.entry_areas},
+        {"replicated_routing", routing.replicated ? 1u : 0u},
         {"w0_w1_group_tiles", layout.w0_w1_group_tiles},
         {"w0_w1_piece_tiles", layout.w0_w1_piece_tiles},
         {"w2_group_tiles", layout.w2_group_tiles},

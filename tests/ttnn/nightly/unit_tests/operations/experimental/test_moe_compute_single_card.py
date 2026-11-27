@@ -2493,6 +2493,21 @@ def test_moe_compute_expert_rows_single_cluster(mesh_device, mesh_shape):
 
 
 @pytest.mark.parametrize("device_params", _EXPERT_ROWS_DEVICE_PARAMS, indirect=True)
+@pytest.mark.parametrize("kind", ["random", "skewed", "hot_last"])
+@pytest.mark.parametrize("tokens", [1, 2, 5, 10, 16, 17])
+@pytest.mark.parametrize("mesh_shape, mesh_device", [((1, 1), (1, 1))], indirect=["mesh_device"])
+def test_moe_compute_expert_rows_decode_tokens(mesh_device, mesh_shape, tokens, kind):
+    """Flash-Next decode and MTP-verify shapes (128 local experts, top-10, I 640, H 2560, SingleCluster, one output
+    height shard, LoFi with FP32 DEST): up to 16 tokens every core builds the routing table itself (replicated
+    routing), 17 tokens take the root core's gathered table. The combine output is bitwise equal to the ring's."""
+    _skip_unless_supported_arch(mesh_device)
+    case = _Case(mesh_device, 128, tokens, 10, 640, 2560, kind=kind, output_height_shard_dim=1)
+    res = _single_device(case, cluster_axis=0, **_PRECISION_MODES["lofi_fp32"])
+    rel = case.combine_rel_l2(res["expert_rows"])
+    assert rel <= 0.05, f"combine output rel L2 {rel}"
+
+
+@pytest.mark.parametrize("device_params", _EXPERT_ROWS_DEVICE_PARAMS, indirect=True)
 @pytest.mark.parametrize("mesh_shape, mesh_device", [((1, 1), (1, 1))], indirect=["mesh_device"])
 def test_moe_compute_expert_rows_single_device_routing(mesh_device, mesh_shape):
     """SingleDevice with uneven experts: one expert in every token, experts with no token."""

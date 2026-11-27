@@ -30,6 +30,7 @@ constexpr uint32_t segment_bytes = get_named_compile_time_arg_val("segment_bytes
 constexpr uint32_t half_rows = get_named_compile_time_arg_val("half_rows");
 constexpr uint32_t count_words = get_named_compile_time_arg_val("count_words");
 constexpr uint32_t e_t_page_bytes = get_named_compile_time_arg_val("e_t_page_bytes");
+constexpr uint32_t e_t_buffers = get_named_compile_time_arg_val("e_t_buffers");  // pages in flight per barrier
 constexpr uint32_t activation_row_bytes = get_named_compile_time_arg_val("activation_row_bytes");
 constexpr uint32_t grid_w = get_named_compile_time_arg_val("grid_w");
 constexpr uint32_t grid_h = get_named_compile_time_arg_val("grid_h");
@@ -50,10 +51,23 @@ constexpr uint32_t word_bytes = sizeof(uint32_t);
 constexpr uint32_t e_t_entry_words = get_named_compile_time_arg_val("e_t_entry_words");
 constexpr uint32_t end_of_list = 0xFFFFFFFFu;
 
+// A table block up to this size is read whole, in one read, instead of its head first and then the routed rows' parts.
+constexpr uint32_t whole_table_read_bytes = 8 * 1024;
+
 // Reads the routing table into scratch: the parts before row_tokens, then the per-row parts. Returns the routed rows.
 template <typename TableAccessor>
 FORCE_INLINE uint32_t read_routing_table(const Noc& noc, const TableAccessor& table, uint32_t scratch) {
     const uint64_t table_noc_addr = table.get_noc_addr(0);
+    if constexpr (table_block.bytes <= whole_table_read_bytes) {
+        noc.async_read(
+            PrecomposedUnicastEndpoint{},
+            CoreLocalMem<uint32_t>(scratch + scratch_table),
+            table_block.bytes,
+            {.noc_addr = table_noc_addr},
+            {});
+        noc.async_read_barrier();
+        return *reinterpret_cast<const tt_l1_ptr uint32_t*>(scratch + scratch_table);
+    }
     noc.async_read(
         PrecomposedUnicastEndpoint{},
         CoreLocalMem<uint32_t>(scratch + scratch_table),
@@ -122,9 +136,14 @@ FORCE_INLINE void write_e_t_pages(
     const tt_l1_ptr uint16_t* row_tokens,
     const tt_l1_ptr uint16_t* row_k,
     uint32_t core_index) {
-    volatile tt_l1_ptr uint32_t* page = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch + scratch_e_t);
+    uint32_t buffer = 0;
     for (uint32_t expert = core_index; expert < local_experts; expert += program_cores) {
-        noc.async_write_barrier();  // the page buffer is reused per page
+        if (buffer == 0) {
+            noc.async_write_barrier();  // every page buffer is about to be refilled
+        }
+        const uint32_t page_addr = scratch + scratch_e_t + buffer * e_t_page_bytes;
+        volatile tt_l1_ptr uint32_t* page = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(page_addr);
+        buffer = (buffer + 1) % e_t_buffers;
         const uint32_t row_count = expert_row_counts[expert];
         for (uint32_t entry = 0; entry <= row_count; ++entry) {
             const uint32_t row = expert_first_rows[expert] + entry;
@@ -135,7 +154,7 @@ FORCE_INLINE void write_e_t_pages(
             }
         }
         noc.async_write(
-            CoreLocalMem<uint32_t>(scratch + scratch_e_t),
+            CoreLocalMem<uint32_t>(page_addr),
             e_t,
             (row_count + 1) * e_t_entry_words * word_bytes,
             {},

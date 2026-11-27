@@ -194,21 +194,17 @@ struct XStream {
         const XPiece piece = x_piece(jobs, job, chunk, member);
         if (piece.tiles) {
             const uint32_t dst = x_base + (slot * chunk_tiles * row_tiles + piece.first * job_row_tiles) * tile_bytes;
-            if (job_row_tiles == 1 && rows <= expert_rows::face_rows) {  // the rows are in the top two faces of a tile
+            if (job_row_tiles == 1 && rows <= expert_rows::face_rows) {
+                // the rows are in the top two faces of a tile: one write per tile from face 0's first row to face 1's
+                // last real row (face 0's other rows travel too; they are not real rows of the job)
                 for (GroupCoreIterator core(group_mask_arg); core.next();) {
                     for (uint32_t piece_tile = 0; piece_tile < piece.tiles; ++piece_tile) {
                         noc.async_write(
                             CoreLocalMem<uint32_t>(piece_tiles_addr + piece_tile * tile_bytes),
                             UnicastEndpoint{},
-                            rows * face_row_bytes,
+                            face_bytes + rows * face_row_bytes,
                             {},
                             {.noc_x = core.x, .noc_y = core.y, .addr = dst + piece_tile * tile_bytes});
-                        noc.async_write(
-                            CoreLocalMem<uint32_t>(piece_tiles_addr + piece_tile * tile_bytes + face_bytes),
-                            UnicastEndpoint{},
-                            rows * face_row_bytes,
-                            {},
-                            {.noc_x = core.x, .noc_y = core.y, .addr = dst + piece_tile * tile_bytes + face_bytes});
                     }
                 }
             } else {
@@ -260,6 +256,13 @@ struct IntermediateExchange {
                 Semaphore<>(sem_intermediate_free + slot).wait_min(group_cores * use);
             }
         }
+        // a job of at most face_rows rows: its rows are in the top two faces of each tile, so the last tile's write ends
+        // after face 1's last real row
+        const uint32_t rows = jobs.rows(job);
+        const uint32_t activated_bytes =
+            job_row_tiles == 1 && rows <= expert_rows::face_rows && activated_columns > 0
+                ? (activated_columns - 1) * tile_bytes + face_bytes + rows * face_row_bytes
+                : activated_columns * tile_bytes;
         for (GroupCoreIterator core(group_mask_arg); core.next();) {
             for (uint32_t row_tile = 0; row_tile < job_row_tiles; ++row_tile) {
                 const uint32_t tile =
@@ -267,7 +270,7 @@ struct IntermediateExchange {
                 noc.async_write(
                     CoreLocalMem<uint32_t>(activated_addr + row_tile * activated_tiles * tile_bytes),
                     UnicastEndpoint{},
-                    activated_columns * tile_bytes,
+                    activated_bytes,
                     {},
                     {.noc_x = core.x, .noc_y = core.y, .addr = intermediate_base + tile * tile_bytes});
             }

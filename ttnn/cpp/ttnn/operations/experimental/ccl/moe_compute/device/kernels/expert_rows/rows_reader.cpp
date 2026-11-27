@@ -8,7 +8,9 @@
 //    into the routing table, splits each expert's rows into jobs dealt to the expert groups, writes the table block to
 //    DRAM for the placement program, and signals the other cores to read the table back. Prefill-sized calls build the
 //    same table in parallel instead (parallel_routing_table): the cores scan their per-expert counts, place their own
-//    entries, and only gather the result at the root.
+//    entries, and only gather the result at the root. Small calls (decode) route every token on every core and build
+//    the same table there (replicated_routing): no gather, no ready signal, no read back; the root still writes the
+//    table block.
 // 2. Streams this core's W0/W1 column groups and W2 output groups of each job into cb_w in compute order, from
 //    moe_compute's prepared weight layout. Weight-stationary units are gate/up chunk-major, down group-major, each
 //    padded to the same number of CB blocks.
@@ -63,6 +65,8 @@ constexpr uint32_t routing_expert_first_rows = get_named_compile_time_arg_val("r
 constexpr uint32_t routing_table = get_named_compile_time_arg_val("routing_table");  // the table block
 constexpr uint32_t routing_jobs = get_named_compile_time_arg_val("routing_jobs");
 constexpr uint32_t routing_entry_areas = get_named_compile_time_arg_val("routing_entry_areas");
+// every core routes every token and builds the whole routing table itself (RoutingLayout, moe_expert_rows_plan.hpp)
+constexpr bool replicated_routing = get_named_compile_time_arg_val("replicated_routing") == 1;
 // prepared weight layout, in tiles (PreparedLayout, moe_expert_rows_plan.hpp)
 constexpr uint32_t w0_w1_group_tiles = get_named_compile_time_arg_val("w0_w1_group_tiles");
 constexpr uint32_t w0_w1_piece_tiles = get_named_compile_time_arg_val("w0_w1_piece_tiles");
@@ -87,6 +91,7 @@ constexpr uint32_t deal_single = get_named_compile_time_arg_val("deal_single");
 constexpr uint32_t bias_rows = has_bias ? 1 : 0;  // the bias K row of the prepared weights
 // jobs of several row tiles: held units, padded passes, per-job row tiles
 constexpr bool weight_stationary = row_tiles > 1;
+static_assert(!(replicated_routing && weight_stationary), "replicated routing lists one-row-tile jobs only");
 constexpr expert_rows::TableLayout table_block =
     expert_rows::table_layout(tokens, top_k, local_experts, dram_alignment);
 // what the other cores read of the ctl block (expert_rows::ctl_bytes)
@@ -172,6 +177,9 @@ FORCE_INLINE void read_routing_inputs(
     noc.async_read(
         mapping, CoreLocalMem<uint32_t>(routing + routing_own_mapping), mapping_bytes, {.page_id = device_id}, {});
     for (uint32_t source = 0; source < range.sources; ++source) {
+        if (replicated_routing && source_mapping_row(range.first_source + source) == device_id) {
+            continue;  // collect_entries_direct reads the own row for this source
+        }
         noc.async_read(
             mapping,
             CoreLocalMem<uint32_t>(routing + routing_source_mappings + source * mapping_page_bytes),
@@ -238,6 +246,94 @@ FORCE_INLINE void collect_local_entries(uint32_t routing, const EntryArea& area,
     }
     *reinterpret_cast<tt_l1_ptr uint32_t*>(area.addr) = entry_count;
     asm volatile("" ::: "memory");  // the area's stores are issued before a NoC command reads it
+}
+
+// Replicated routing: the same entries as map_to_local_experts + collect_local_entries for the tokens of `range`, with
+// each id's local expert counted from the device's own mapping row instead of mapping all global experts first. The
+// local expert of a global expert is the number of earlier experts the own row maps to this device: counted once per
+// block of block_experts experts, up to the block of the last local id only, then within each local id's block.
+constexpr uint32_t block_experts = 32;
+constexpr uint32_t block_words = block_experts / 2;
+constexpr uint32_t mapping_blocks = expert_rows::div_up(global_experts, block_experts);
+
+// this device's experts among the first `experts` of the own row (u16 pairs, the last one possibly half used)
+FORCE_INLINE uint32_t count_own_experts(const tt_l1_ptr uint32_t* words, uint32_t experts, uint32_t device_pair) {
+    uint32_t count = 0;
+    const uint32_t pairs = experts / 2;
+    uint32_t pair = 0;
+    for (; pair + 4 <= pairs; pair += 4) {
+        const uint32_t w0 = words[pair] ^ device_pair, w1 = words[pair + 1] ^ device_pair;
+        const uint32_t w2 = words[pair + 2] ^ device_pair, w3 = words[pair + 3] ^ device_pair;
+        count += ((w0 & 0xFFFFu) == 0) + ((w0 >> 16) == 0) + ((w1 & 0xFFFFu) == 0) + ((w1 >> 16) == 0) +
+                 ((w2 & 0xFFFFu) == 0) + ((w2 >> 16) == 0) + ((w3 & 0xFFFFu) == 0) + ((w3 >> 16) == 0);
+    }
+    for (; pair < pairs; ++pair) {
+        const uint32_t w = words[pair] ^ device_pair;
+        count += ((w & 0xFFFFu) == 0) + ((w >> 16) == 0);
+    }
+    if (experts % 2) {
+        count += ((words[pair] ^ device_pair) & 0xFFFFu) == 0;
+    }
+    return count;
+}
+
+FORCE_INLINE void collect_entries_direct(
+    uint32_t routing, const EntryArea& area, const TokenRange& range, uint32_t device_id) {
+    const tt_l1_ptr uint16_t* own = reinterpret_cast<const tt_l1_ptr uint16_t*>(routing + routing_own_mapping);
+    const tt_l1_ptr uint32_t* own_words = reinterpret_cast<const tt_l1_ptr uint32_t*>(routing + routing_own_mapping);
+    const uint32_t device_pair = device_id | (device_id << 16);
+    const tt_l1_ptr uint16_t* token_ids = reinterpret_cast<const tt_l1_ptr uint16_t*>(routing + routing_token_ids);
+    const tt_l1_ptr uint16_t* token_scores =
+        reinterpret_cast<const tt_l1_ptr uint16_t*>(routing + routing_token_scores);
+    // the entries whose expert this device computes, with their global id in place of the local expert for now
+    uint32_t entry_count = 0, last_id = 0;
+    for (uint32_t token = range.first; token < range.end; ++token) {
+        const uint32_t source = token / tokens_per_source;
+        const tt_l1_ptr uint16_t* source_row =
+            source_mapping_row(source) == device_id
+                ? own
+                : reinterpret_cast<const tt_l1_ptr uint16_t*>(
+                      routing + routing_source_mappings + (source - range.first_source) * mapping_page_bytes);
+        const tt_l1_ptr uint16_t* ids = token_ids + (token - range.first) * index_page_entries;
+        for (uint32_t k_index = 0; k_index < top_k; ++k_index) {
+            const uint32_t id = ids[k_index];
+            if (id >= global_experts || own[id] != device_id || source_row[id] != device_id) {
+                continue;
+            }
+            last_id = id > last_id ? id : last_id;
+            area.expert[entry_count] = id;
+            area.token[entry_count] = token;
+            area.score[entry_count] = token_scores[(token - range.first) * index_page_entries + k_index];
+            area.k_index[entry_count] = k_index;
+            ++entry_count;
+        }
+    }
+    uint16_t block_first[mapping_blocks];
+    if (entry_count) {
+        uint32_t count = 0;
+        // the last local id's block needs only the count before it
+        for (uint32_t block = 0; block < last_id / block_experts; ++block) {
+            block_first[block] = count;
+            count += count_own_experts(own_words + block * block_words, block_experts, device_pair);
+        }
+        block_first[last_id / block_experts] = count;
+    }
+    // global id -> local expert; entries past local_experts are dropped as collect_local_entries drops them
+    uint32_t kept = 0;
+    for (uint32_t entry = 0; entry < entry_count; ++entry) {
+        const uint32_t id = area.expert[entry];
+        const uint32_t block = id / block_experts;
+        const uint32_t expert = block_first[block] +
+                                count_own_experts(own_words + block * block_words, id % block_experts, device_pair);
+        if (expert < local_experts) {
+            area.expert[kept] = expert;
+            area.token[kept] = area.token[entry];
+            area.score[kept] = area.score[entry];
+            area.k_index[kept] = area.k_index[entry];
+            ++kept;
+        }
+    }
+    *reinterpret_cast<tt_l1_ptr uint32_t*>(area.addr) = kept;
 }
 
 FORCE_INLINE void send_entries_to_root(
@@ -499,6 +595,38 @@ FORCE_INLINE void signal_table_ready(const Noc& noc, const CommonArgs& common, u
     noc.async_atomic_barrier();
 }
 
+FORCE_INLINE RoutingTable routing_table_view(uint32_t routing) {
+    return RoutingTable{
+        .expert_rows =
+            root_counters_local ? local_expert_rows : reinterpret_cast<uint16_t*>(routing + routing_expert_rows),
+        .expert_first_row = root_counters_local ? local_expert_first_rows
+                                                : reinterpret_cast<uint16_t*>(routing + routing_expert_first_rows),
+        .active_experts = reinterpret_cast<tt_l1_ptr uint16_t*>(routing + routing_active_experts),
+        .row_tokens = reinterpret_cast<tt_l1_ptr uint16_t*>(routing + routing_table + table_block.row_tokens),
+        .row_k = reinterpret_cast<tt_l1_ptr uint16_t*>(routing + routing_table + table_block.row_k),
+        .jobs = reinterpret_cast<tt_l1_ptr JobRecord*>(routing + routing_jobs)};
+}
+
+// The routing table from the entry areas of `areas` cores (in core = token order): rows, entries, jobs, the ctl block
+// and the table head. Returns the job count.
+FORCE_INLINE uint32_t
+assemble_routing_table(RoutingTable& table, uint32_t routing, uint32_t areas, uint32_t area_bytes, uint32_t capacity) {
+    auto* ctl = reinterpret_cast<volatile tt_l1_ptr expert_rows::CtlHeader*>(routing + routing_ctl);
+    tt_l1_ptr uint16_t* group_first_job =
+        reinterpret_cast<tt_l1_ptr uint16_t*>(routing + routing_ctl + expert_rows::ctl_header_bytes);
+    count_expert_rows(table, routing, areas, area_bytes, capacity);
+    lay_out_experts(table);
+    fill_rows_and_entries(table, routing, areas, area_bytes, capacity);
+    uint32_t table_jobs;
+    if constexpr (weight_stationary) {
+        table_jobs = deal_jobs(table, routing, group_first_job);
+    } else {
+        table_jobs = list_jobs_in_expert_order(table);
+    }
+    write_table_head(table, routing, ctl, table_jobs);
+    return table_jobs;
+}
+
 // The root core: the routing table from every core's entries, the ready signal, and the table block to DRAM. Returns
 // the job count.
 template <typename TableAccessor>
@@ -513,33 +641,72 @@ FORCE_INLINE uint32_t build_routing_table(
     uint32_t root_x,
     uint32_t root_y,
     uint32_t entries_ready) {
-    auto* ctl = reinterpret_cast<volatile tt_l1_ptr expert_rows::CtlHeader*>(routing + routing_ctl);
-    tt_l1_ptr uint16_t* group_first_job =
-        reinterpret_cast<tt_l1_ptr uint16_t*>(routing + routing_ctl + expert_rows::ctl_header_bytes);
-    RoutingTable table{
-        .expert_rows =
-            root_counters_local ? local_expert_rows : reinterpret_cast<uint16_t*>(routing + routing_expert_rows),
-        .expert_first_row = root_counters_local ? local_expert_first_rows
-                                                : reinterpret_cast<uint16_t*>(routing + routing_expert_first_rows),
-        .active_experts = reinterpret_cast<tt_l1_ptr uint16_t*>(routing + routing_active_experts),
-        .row_tokens = reinterpret_cast<tt_l1_ptr uint16_t*>(routing + routing_table + table_block.row_tokens),
-        .row_k = reinterpret_cast<tt_l1_ptr uint16_t*>(routing + routing_table + table_block.row_k),
-        .jobs = reinterpret_cast<tt_l1_ptr JobRecord*>(routing + routing_jobs)};
+    RoutingTable table = routing_table_view(routing);
     Semaphore<>(sem_entries).wait_min(entries_ready);
     invalidate_l1_cache();
-    count_expert_rows(table, routing, program_cores, area_bytes, capacity);
-    lay_out_experts(table);
-    fill_rows_and_entries(table, routing, program_cores, area_bytes, capacity);
-    uint32_t table_jobs;
-    if constexpr (weight_stationary) {
-        table_jobs = deal_jobs(table, routing, group_first_job);
-    } else {
-        table_jobs = list_jobs_in_expert_order(table);
-    }
-    write_table_head(table, routing, ctl, table_jobs);
+    const uint32_t table_jobs = assemble_routing_table(table, routing, program_cores, area_bytes, capacity);
     signal_table_ready(noc, common, root_x, root_y);
     // drained before this kernel ends
     noc.async_write(CoreLocalMem<uint32_t>(routing + routing_table), table_dram, table_block.bytes, {}, {.page_id = 0});
+    return table_jobs;
+}
+
+// Replicated routing: the active experts ascending from the one entry area's entries instead of a pass over every local
+// expert (lay_out_experts' result: same experts, order, first rows and fill cursors).
+FORCE_INLINE void lay_out_entry_experts(RoutingTable& table, const EntryArea& area) {
+    constexpr uint32_t seen_words = expert_rows::div_up(local_experts, 32);
+    uint32_t seen[seen_words];
+    for (uint32_t word = 0; word < seen_words; ++word) {
+        seen[word] = 0;
+    }
+    uint16_t active[tokens * top_k < local_experts ? tokens * top_k : local_experts];
+    uint32_t count = 0;
+    const uint32_t entry_count = area.count();
+    for (uint32_t entry = 0; entry < entry_count; ++entry) {
+        const uint32_t expert = area.expert[entry];
+        if (seen[expert / 32] & (1u << (expert % 32))) {
+            continue;
+        }
+        seen[expert / 32] |= 1u << (expert % 32);
+        uint32_t slot = count++;
+        for (; slot > 0 && active[slot - 1] > expert; --slot) {
+            active[slot] = active[slot - 1];
+        }
+        active[slot] = expert;
+    }
+    for (uint32_t slot = 0; slot < count; ++slot) {
+        const uint32_t expert = active[slot];
+        table.active_experts[table.active++] = expert;
+        table.expert_first_row[expert] = table.routed_rows;
+        table.routed_rows += table.expert_rows[expert];
+        table.expert_rows[expert] = 0;
+    }
+}
+
+// Replicated routing: this core's own copy of the table from its one entry area (all tokens); the root core also writes
+// the table head and block to DRAM, which only the placement program reads. Returns the job count.
+template <typename TableAccessor>
+FORCE_INLINE uint32_t build_replicated_routing_table(
+    const Noc& noc, const TableAccessor& table_dram, uint32_t routing, const EntryArea& area, uint32_t area_bytes,
+    uint32_t capacity, bool root) {
+    RoutingTable table = routing_table_view(routing);
+    auto* ctl = reinterpret_cast<volatile tt_l1_ptr expert_rows::CtlHeader*>(routing + routing_ctl);
+    count_expert_rows(table, routing, 1, area_bytes, capacity);
+    lay_out_entry_experts(table, area);
+    fill_rows_and_entries(table, routing, 1, area_bytes, capacity);
+    const uint32_t table_jobs = list_jobs_in_expert_order(table);
+    if (root) {
+        write_table_head(table, routing, ctl, table_jobs);
+    } else {
+        ctl->table_jobs = table_jobs;
+        ctl->active_experts = table.active;
+        ctl->routed_rows = table.routed_rows;
+    }
+    if (root) {
+        // drained before this kernel ends
+        noc.async_write(
+            CoreLocalMem<uint32_t>(routing + routing_table), table_dram, table_block.bytes, {}, {.page_id = 0});
+    }
     return table_jobs;
 }
 
@@ -1326,9 +1493,10 @@ void kernel_main() {
     const bool root = core_index == 0;
 
     // ---- routing ----
-    const TokenRange range = token_range(core_index, program_cores);
+    // replicated routing: every token, in the one entry area
+    const TokenRange range = replicated_routing ? token_range(0, 1) : token_range(core_index, program_cores);
     // entries per token at most: one per k
-    const uint32_t capacity = expert_rows::entry_capacity(tokens, top_k, program_cores);
+    const uint32_t capacity = expert_rows::entry_capacity(tokens, top_k, replicated_routing ? 1 : program_cores);
     const uint32_t area_bytes = expert_rows::entry_area_bytes(capacity, l1_alignment);
     const Noc noc;
     cb_routing.reserve_back(1);
@@ -1337,14 +1505,20 @@ void kernel_main() {
     const auto indices = TensorAccessor(indices_args, indices_addr, index_page_bytes);
     const auto scores = TensorAccessor(scores_args, scores_addr, index_page_bytes);
     read_routing_inputs(noc, mapping, indices, scores, routing, range, device_id);
-    map_to_local_experts(routing, range.sources, device_id);
-    const EntryArea area = entry_area(routing, core_index, area_bytes, capacity);
-    collect_local_entries(routing, area, range);
+    const EntryArea area = entry_area(routing, replicated_routing ? 0 : core_index, area_bytes, capacity);
+    if constexpr (replicated_routing) {
+        collect_entries_direct(routing, area, range, device_id);
+    } else {
+        map_to_local_experts(routing, range.sources, device_id);
+        collect_local_entries(routing, area, range);
+    }
     const auto table_dram = TensorAccessor(table_args, table_addr, table_block.bytes);
     uint32_t table_jobs;
     Owners found;
     const uint32_t my_xy = pack_xy(my_x[noc.get_noc_id()], my_y[noc.get_noc_id()]);
-    if (parallel_routing_capable && program_cores * inbox_slot_bytes <= jobs_scratch_bytes &&
+    if constexpr (replicated_routing) {
+        table_jobs = build_replicated_routing_table(noc, table_dram, routing, area, area_bytes, capacity, root);
+    } else if (parallel_routing_capable && program_cores * inbox_slot_bytes <= jobs_scratch_bytes &&
         find_owners(found, common, my_xy, pack_xy(root_x, root_y))) {
         table_jobs = parallel_routing_table(
             noc,

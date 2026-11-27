@@ -167,6 +167,9 @@ class Qwen38ChainLanes:
             model.import_generic_into_lane(
                 self.chain.state, state, 0, from_phase=1, to_phase=0, layouts=(self.generic_layout, self.lane_layout)
             )
+            # M4 D3: the inverse copies (a lone vLLM request leaves its lane for the chain's 1-row trace) compile
+            # here too; this exact inverse puts the chain's state back bit for bit
+            self._export_copies(0, lane_phase=0, chain_phase=1)
             # the pools' block copy (vLLM's prefix rebind, the bench's forks) compiles here too: a zero fill of the
             # null block, which nothing reads as data
             from models.demos.blackhole.qwen38_flash_next.ttnn.fused import qsa_pages
@@ -314,6 +317,51 @@ class Qwen38ChainLanes:
             ttnn.synchronize_device(self.mesh)
         done = self.clock_ns()
         return {"table_ms": (written - started) / 1e6, "copy_ms": (done - written) / 1e6, "wall_ms": (done - started) / 1e6}
+
+    def _export_copies(self, lane: int, *, lane_phase: int, chain_phase: int) -> None:
+        """The device copies of :meth:`export_paged`: :meth:`import_paged`'s jobs with source and destination
+        swapped (generic slot ``(chain_phase + k) % 4`` takes lane slot ``(lane_phase + k) % 4``), enqueued."""
+
+        from models.demos.blackhole.qwen38_flash_next.ttnn.fused import state_rows
+
+        wide, narrow, rows = self.model.lane_import_jobs(
+            self.generic_layout, self.lane_layout, lane, from_phase=chain_phase, to_phase=lane_phase
+        )
+        swap = lambda jobs: [state_rows.PageJob(j.dst, j.src, j.dst_first, j.src_first, j.pages) for j in jobs]
+        state_rows.copy_pages(swap(wide))
+        state_rows.copy_pages(swap(narrow))
+        state_rows.copy_rows([state_rows.RowJob(j.dst, j.src, j.dst_row, j.src_row) for j in rows])
+
+    def export_paged(
+        self, lane: int, block_ids: Sequence[int], *, lane_phase: int, position: int
+    ) -> dict[str, float]:
+        """M4 D3, the inverse of :meth:`import_paged`: lane ``lane``'s fixed-size state into the chain's generic state
+        (its GDN ring moved from ``lane_phase``, the lanes' ring, to the chain's ``position mod 4``), the chain's table
+        = ``block_ids`` (the conversation's pages; no KV moves) and the chain's position = ``position``, with the
+        bookkeeping of a snapshot restore (GDN conv phases, the PLE host context).  The chain's 1-row decode then
+        continues the conversation exactly where the lane left it (the lane is left as it was)."""
+
+        if not self.paged:
+            raise Qwen38ChainLanesError("export_paged needs the paged lanes")
+        started = self.clock_ns()
+        chain_phase = int(position) % GDN_RESIDUE_CLASSES
+        self._export_copies(lane, lane_phase=lane_phase, chain_phase=chain_phase)
+        self.model.paged_chain.write(block_ids)
+        state = self.chain.state
+        state.position.reset(int(position), 0)
+        for layer_state in state.layers:
+            if isinstance(layer_state.attention, gdn_module.Qwen38TTNNGDNState):
+                layer_state.attention.conv_phase = chain_phase
+            if layer_state.ple is not None:
+                layer_state.ple.token_context = None
+        mtp = getattr(self.chain, "mtp", None)
+        if mtp is not None:
+            mtp.step_written = False
+        ttnn.synchronize_device(self.mesh)
+        read = int(state.position.read())
+        if read != int(position):
+            raise Qwen38ChainLanesError(f"export left the chain's position at {read}, expected {position}")
+        return {"wall_ms": (self.clock_ns() - started) / 1e6}
 
     def release_lane(self, lane: int) -> None:
         """Paged: lane ``lane``'s table row back to the null block (its blocks are the caller's to free)."""

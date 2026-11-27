@@ -44,6 +44,18 @@ table grows as it decodes; only a changed table is uploaded); a released lane's 
 chain's prefix reuse reads the blocks its last prefill wrote, which vLLM may hand to another request once that
 request is released: a prefill reuses the chain's prefix only while those blocks still hold it (:attr:`chain_blocks`).
 
+**A lone request on the chain (M4 D3).** On the paged lanes a request that decodes alone runs the chain's own 1-row
+decode trace instead of the B-row lane step (~27.9 vs ~34.3 ms per step at TP2): the lanes compute a lane's row exactly
+as its 1-row step would (W14a / W15), so the move is bitwise.  A request prefilled while no other request decodes stays
+on the chain (its lane is only reserved); a request left alone in its lane (the other finished) moves onto the chain
+(``Qwen38ChainLanes.export_paged``: the inverse of the admission's device copy, its ring moved to the chain's phase, the
+chain's table and position set; the session's committed ids and PLE context follow it).  Before the chain prefills
+(a new prompt, or the next chunk of an interleaved one) or a step serves several rows, the request goes back to its
+lane (the admission's import).  The request's sampler state moves with it: the device policy is written to the chain's
+sampler, and the same uniform stream draws one value per device-sampled step on either side.  Not while a prompt is
+under way on the chain (W18's chunks): the lone request then stays in its lane.  ``QWEN38_LONE_CHAIN=0`` keeps every
+request in its lane; the flat lanes always do (their KV would have to move).
+
 Refused for B > 1 (at the frontend through :func:`install_request_guard`, and again at prefill): presence and
 frequency penalties, images, and a device-routed sampled row the device sampler cannot serve (temperature above its
 table). ``--max-num-seqs`` above 1 together with vLLM's ``mtp`` method builds the MTP lanes' class instead (W20,
@@ -53,6 +65,7 @@ table). ``--max-num-seqs`` above 1 together with vLLM's ``mtp`` method builds th
 from __future__ import annotations
 
 import logging
+import os
 import time
 from dataclasses import dataclass, field
 from typing import Any, Sequence
@@ -87,6 +100,16 @@ RING = 4  # the GDN conv ring (gdn.CONV_KERNEL_SIZE): one lane trace per residue
 # An idle lane's position keeps advancing with every replay; it is parked back at 0 before it can run off its slab.
 IDLE_POSITION_MARGIN = 64
 BATCH_PENALTIES = ("presence_penalty", "frequency_penalty")
+# M4 D3: a request decoding alone runs the chain's 1-row trace instead of the B-row lane step (paged lanes only)
+LONE_CHAIN_ENV = "QWEN38_LONE_CHAIN"
+
+
+def lone_chain_from_env(environ: Any = None) -> bool:
+    """``QWEN38_LONE_CHAIN`` (default 1): a lone decoding request moves to the chain's 1-row trace."""
+
+    from models.demos.blackhole.qwen38_flash_next.tools.qwen38_vllm import _flag
+
+    return _flag(os.environ if environ is None else environ, LONE_CHAIN_ENV, True)
 
 
 # -- launch and admission rules ----------------------------------------------------------------------------------------
@@ -385,6 +408,14 @@ class Qwen38LaneDevice:
             "wall_ms": round((time.perf_counter() - started) * 1e3, 3),
         }
 
+    def export_to_chain(self, lane: int, lane_phase: int, position: int, block_ids: Sequence[int]) -> dict[str, float]:
+        """M4 D3, paged only: lane ``lane``'s fixed-size state into the chain's generic state at ``position`` (its ring
+        moved from ``lane_phase`` to ``position mod 4``), the chain's table = ``block_ids``: the chain's 1-row decode
+        continues the request (``Qwen38ChainLanes.export_paged``)."""
+
+        moved = self.ext.export_paged(lane, block_ids, lane_phase=lane_phase, position=position)
+        return {key: round(value, 3) for key, value in moved.items()}
+
     def write_positions(self, positions: Sequence[int]) -> None:
         """The whole position row from the host (lanes may hold different residues: the phase was converted at
         import; ``Qwen38TTNNDevicePositionRow.reset`` would refuse them). Idle tail lanes 0, no rotary shift."""
@@ -447,6 +478,11 @@ class Qwen38LaneOwner:
     timing: Qwen38StepTiming = field(default_factory=Qwen38StepTiming)
     steps: int = 0
     block_ids: tuple = ()  # paged lanes: the request's vLLM block ids (its lane's table row)
+    # M4 D3: the request decodes on the chain's 1-row trace (its state is the chain's, its lane only reserved), and
+    # every token it consumed (the prompt, then each decode's input): the chain's host mirror when it moves there
+    on_chain: bool = False
+    tokens: list = field(default_factory=list)
+    moves: int = 0  # lane <-> chain moves
 
 
 @dataclass
@@ -524,32 +560,48 @@ class Qwen38VLLMLanes:
 
     # -- admission and release
 
+    def lane_resident(self) -> list[int]:
+        """The active lanes whose state is in the lanes (not on the chain): the ones a replay serves."""
+
+        return [lane for lane, owner in enumerate(self.owners) if owner is not None and not owner.on_chain]
+
+    def on_chain(self) -> Qwen38LaneOwner | None:
+        """The owner decoding on the chain's 1-row trace (M4 D3), or None."""
+
+        return next((owner for owner in self.owners if owner is not None and owner.on_chain), None)
+
     def admit(
-        self, slot: int, sequence: Any, *, request: Any = None, policy: Any = None, block_ids: Sequence[int] | None = None
+        self,
+        slot: int,
+        sequence: Any,
+        *,
+        request: Any = None,
+        policy: Any = None,
+        block_ids: Sequence[int] | None = None,
+        on_chain: bool = False,
     ) -> Qwen38LaneOwner:
         """The chain's state after ``sequence``'s prefill into a free lane for vLLM slot ``slot`` (paged: the request's
-        ``block_ids``, default the chain's, become the lane's table row)."""
+        ``block_ids``, default the chain's, become the lane's table row).  ``on_chain`` (M4 D3): the lane is only
+        reserved, nothing moves: the request goes on decoding on the chain (:meth:`to_lane` imports it later)."""
 
         if self.lane_of(slot) is not None:
             raise Qwen38VLLMError(f"slot {slot} already decodes in lane {self.slot_lane[slot]}")
+        if on_chain and self.on_chain() is not None:
+            raise Qwen38VLLMError("the chain already decodes a request")
         lane = self.free_lane()
         session = sequence.session
         position = len(session.committed)
         chain_phase = position % RING
-        if not self.active_lanes():
-            self.ring = chain_phase  # no running lane: the ring follows the newcomer, no conversion
         paged = bool(getattr(self.device, "paged", False))
         if paged and block_ids is None:
             block_ids = sequence.chain.built_target.model.paged_chain.page_table.block_ids
         started = self.clock()
-        try:
-            if paged:
-                moved = self.device.import_from_chain(lane, chain_phase, self.ring, block_ids=block_ids)
-            else:
-                moved = self.device.import_from_chain(lane, chain_phase, self.ring)
-        except BaseException:
-            self.failed = True
-            raise
+        if on_chain:
+            moved = {}
+        else:
+            if not self.lane_resident():
+                self.ring = chain_phase  # no running lane: the ring follows the newcomer, no conversion
+            moved = self._import(lane, chain_phase, block_ids if paged else None)
         owner = Qwen38LaneOwner(
             slot=slot,
             position=position,
@@ -560,13 +612,68 @@ class Qwen38VLLMLanes:
             prompt_tokens=position,
             admission=dict(moved, lane=lane, position=position, chain_phase=chain_phase, ring=self.ring),
             block_ids=tuple(int(b) for b in block_ids) if paged else (),
+            on_chain=on_chain,
+            tokens=list(session.committed),
         )
+        if on_chain:
+            owner.admission["ring"] = None
         owner.admission["admit_s"] = round(self.clock() - started, 4)
         self.owners[lane] = owner
         self.slot_lane[slot] = lane
+        if not on_chain:
+            self.positions[lane] = position
+            self.positions_dirty = True
+        return owner
+
+    def _import(self, lane: int, chain_phase: int, block_ids: Sequence[int] | None) -> dict:
+        try:
+            if block_ids is not None:
+                return self.device.import_from_chain(lane, chain_phase, self.ring, block_ids=block_ids)
+            return self.device.import_from_chain(lane, chain_phase, self.ring)
+        except BaseException:
+            self.failed = True
+            raise
+
+    def to_lane(self, owner: Qwen38LaneOwner, session: Any) -> dict:
+        """M4 D3: the on-chain request into its reserved lane (the chain's state after ``session.committed``, its ring
+        converted to the lanes' as at an admission); its host record follows the chain's."""
+
+        if not owner.on_chain:
+            raise Qwen38VLLMError("to_lane: the request is not on the chain")
+        lane = self.owners.index(owner)
+        position = len(session.committed)
+        if position != owner.position:
+            self.failed = True
+            raise Qwen38ChatChainError(f"the chain is at {position}, its request at {owner.position}")
+        chain_phase = position % RING
+        if not self.lane_resident():
+            self.ring = chain_phase
+        moved = self._import(lane, chain_phase, owner.block_ids if getattr(self.device, "paged", False) else None)
+        owner.on_chain = False
+        owner.ple_context = session.ple_context
+        owner.tokens = list(session.committed)
+        owner.moves += 1
         self.positions[lane] = position
         self.positions_dirty = True
-        return owner
+        return moved
+
+    def to_chain(self, owner: Qwen38LaneOwner) -> dict:
+        """M4 D3 (paged): the lane-resident request onto the chain (its lane stays reserved): the device copy of its
+        fixed-size state into the chain's, the chain's table and position."""
+
+        if owner.on_chain:
+            raise Qwen38VLLMError("to_chain: the request is on the chain already")
+        if self.on_chain() is not None:
+            raise Qwen38VLLMError("to_chain: the chain already decodes a request")
+        lane = self.owners.index(owner)
+        try:
+            moved = self.device.export_to_chain(lane, self.ring, owner.position, owner.block_ids)
+        except BaseException:
+            self.failed = True
+            raise
+        owner.on_chain = True
+        owner.moves += 1
+        return moved
 
     def release(self, slot: int) -> Qwen38LaneOwner | None:
         lane = self.lane_of(slot)
@@ -608,6 +715,8 @@ class Qwen38VLLMLanes:
 
         if self.failed:
             raise Qwen38ChatChainError("a lane step failed earlier: the batched lanes are not usable")
+        if self.on_chain() is not None:
+            raise Qwen38VLLMError("a lane step while a request decodes on the chain (move it to its lane first)")
         active = self.active_lanes()
         if sorted(consumed) != active:
             raise Qwen38VLLMError(f"the step names lanes {sorted(consumed)}, the active lanes are {active}")
@@ -654,6 +763,7 @@ class Qwen38VLLMLanes:
             if owner is not None:
                 owner.ple_context = next_contexts[lane]
                 owner.emitted.add(int(consumed[lane]))
+                owner.tokens.append(int(consumed[lane]))
                 owner.position += 1
                 owner.steps += 1
         return result
@@ -741,8 +851,13 @@ class Qwen38BatchForCausalLM(Qwen38ForCausalLM):
     """The vLLM adapter at ``--max-num-seqs`` B > 1 (MTP off): prefill on the chain's single stream, decode in the
     B plain lanes (module docstring)."""
 
-    def __init__(self, sequence: Any, *, lanes: Any = None, lane_device: Any = None, **kwargs: Any) -> None:
+    def __init__(
+        self, sequence: Any, *, lanes: Any = None, lane_device: Any = None, lone_chain: bool | None = None, **kwargs: Any
+    ) -> None:
         super().__init__(sequence, **kwargs)
+        # M4 D3: a lone decoding request runs the chain's 1-row trace (paged lanes; QWEN38_LONE_CHAIN)
+        self.lone_chain = lone_chain_from_env() if lone_chain is None else bool(lone_chain)
+        self._chain_policy_key: tuple | None = None  # (owner, request) the chain's device sampler policy was written for
         # M4 W18: no presence penalty here, so a chunk may run its plan's alignment steps before the request begins
         sequence.defer_alignment = False
         device = lane_device if lane_device is not None else Qwen38LaneDevice(lanes)
@@ -758,6 +873,122 @@ class Qwen38BatchForCausalLM(Qwen38ForCausalLM):
     @property
     def paged(self) -> bool:
         return bool(getattr(self.lanes.device, "paged", False))
+
+    # -- M4 D3: the lone request on the chain's 1-row trace
+
+    @property
+    def lone_chain_active(self) -> bool:
+        """Lone requests move to the chain (the paged lanes only: a flat lane's KV would have to move too)."""
+
+        return self.lone_chain and self.paged
+
+    def _chain_ready(self) -> bool:
+        """The chain may take a lone request: no prompt under way on it (an interleaved prefill's chunks), not failed."""
+
+        return self.lone_chain_active and self.sequence.partial is None and not self.sequence.failed
+
+    def _leave_chain(self) -> None:
+        """The on-chain request (if any) into its lane, before the chain prefills or a step serves several rows.  The
+        chain keeps its state (the request's so far): a later prompt may extend it while the request lives, as after
+        an admission."""
+
+        owner = self.lanes.on_chain()
+        if owner is None:
+            return
+        started = time.perf_counter()
+        moved = self.lanes.to_lane(owner, self.sequence.session)
+        self.sequence.release()
+        self._chain_policy_key = None
+        logger.info(
+            "qwen38 lone request: slot %d chain -> lane %d at %d (%s, %.2f ms)",
+            owner.slot,
+            self.lanes.owners.index(owner),
+            owner.position,
+            moved,
+            (time.perf_counter() - started) * 1e3,
+        )
+
+    def _enter_chain(self, owner: Qwen38LaneOwner) -> None:
+        """The lone lane-resident request onto the chain: the device copy of its fixed-size state, the chain's table
+        and position, and the chain's host mirror (the session's committed ids and PLE context, no prompt snapshot:
+        the snapshot of another prompt's blocks is not this request's)."""
+
+        started = time.perf_counter()
+        moved = self.lanes.to_chain(owner)
+        sequence, session = self.sequence, self.sequence.session
+        session.committed = list(owner.tokens)
+        session.ple_context = owner.ple_context
+        session.snapshot = None
+        session.committed_vision = ()
+        session.last_finish = None
+        session.row_unconsumed = False
+        session.row_token = None
+        sequence.row_token = None  # the chain's token row holds another step's token
+        sequence.active = True
+        sequence.stale = False
+        sequence.resident_cold = False
+        sequence.resident_window = None
+        sequence.rope_delta = 0
+        sequence.check_first_draw = False
+        sequence.sampling_request = None
+        sequence.device_draws = False
+        self._chain_policy_key = None
+        if self.paged:
+            # the chain's prefix is this request's from here (its blocks grow as it decodes)
+            self.chain_owner, self.chain_blocks, self.chain_blocks_clobbered = owner, tuple(owner.block_ids), False
+        logger.info(
+            "qwen38 lone request: slot %d lane %d -> chain at %d (%s, %.2f ms)",
+            owner.slot,
+            self.lanes.owners.index(owner),
+            owner.position,
+            moved,
+            (time.perf_counter() - started) * 1e3,
+        )
+
+    def _chain_sampling(self, owner: Qwen38LaneOwner, route: str) -> None:
+        """The chain's sampler for this step: the request's device policy (greedy when it has none), written when the
+        chain's request or its policy changed; a draw behind HEAD only on a device-sampled step (a lane step draws
+        only then too)."""
+
+        sequence = self.sequence
+        sequence.sampling_request = owner.request
+        sequence.device_draws = route == "device"
+        key = (owner, owner.request)
+        if self._chain_policy_key is not None and self._chain_policy_key[0] is owner and self._chain_policy_key[1] is owner.request:
+            return
+        sampler = getattr(getattr(sequence.chain, "sampling", None), "sampler", None)
+        if sampler is not None:
+            policy = owner.policy if owner.request is not None else None
+            sampler.write_policy(policy if policy is not None else Qwen38DeviceSamplerPolicy.greedy_policy())
+        self._chain_policy_key = key
+
+    def _chain_step(self, owner: Qwen38LaneOwner, token: int, route: str) -> Any:
+        """One 1-row step of the on-chain request (``Qwen38VLLMSequence.step``, the chain's table grown first): its
+        token (greedy, device) or its fp32 ``[1, 1, VOCAB]`` logits (vllm-host)."""
+
+        sequence = self.sequence
+        pools = self.paged_chain
+        try:
+            if pools is not None:
+                pools.write(owner.block_ids)  # a host upload only when vLLM gave the request a new block
+            self._chain_sampling(owner, route)
+            residue = sequence.step(int(token), owner.position)
+            if route == "greedy":
+                result: Any = sequence.read_token()
+            elif route == "device":
+                result = sequence.sample(residue)
+            else:
+                result = sequence.read_logits(residue)
+        except BaseException:
+            self.lanes.failed = True
+            raise
+        owner.position += 1
+        owner.steps += 1
+        owner.tokens.append(int(token))
+        owner.emitted.add(int(token))
+        if self.paged and self.chain_owner is owner:
+            self.chain_blocks = tuple(owner.block_ids)
+        return result
 
     def chain_prefix_reusable(self) -> bool:
         """Whether the chain's prefix (in :attr:`chain_blocks`) may serve the next prefill (always on flat lanes)."""
@@ -839,11 +1070,19 @@ class Qwen38BatchForCausalLM(Qwen38ForCausalLM):
                     raise Qwen38VLLMError(why)
             plans.append(self._row_request(sampling_params, row))
         self._note_trace_mode(enable_trace)
+        for slot in slots:  # M4 D3: a re-prefilled request on the chain is superseded where it is
+            lane = self.lanes.lane_of(slot)
+            if lane is not None and self.lanes.owners[lane].on_chain:
+                self.lanes.release(slot)
+                self.sequence.release()
+                self._chain_policy_key = None
+        self._leave_chain()  # the chain prefills: a request decoding on it goes to its lane first
         wholes = interleaved_rows(tokens, kwargs, ends)
         if wholes is not None:
             self.sequence.note_prefill_rows(list(zip(wholes, starts)))
         outputs = []
         for row, (history, slot, (request, route)) in enumerate(zip(histories, slots, plans)):
+            self._leave_chain()  # an earlier row of this step stayed on the chain
             if self.lanes.lane_of(slot) is not None:
                 # a continuation chunk (or a re-prefill) of a request that decodes in a lane: its lane is superseded
                 self.lanes.release(slot)
@@ -906,8 +1145,16 @@ class Qwen38BatchForCausalLM(Qwen38ForCausalLM):
             if request is not None:
                 policy = self.sequence.chain.sampling.device_policy_of(request)
             record = self.sequence.last_prefill
-            self.sequence.release()  # the chain holds no request: the lane decodes it from here
-            owner = self.lanes.admit(slot, self.sequence, request=request, policy=policy, block_ids=block_ids)
+            # M4 D3: alone (no other request decodes, no prompt under way), the request stays on the chain and decodes
+            # on its 1-row trace; else the lane decodes it from here and the chain holds no request
+            on_chain = self._chain_ready() and not self.lanes.active_lanes()
+            if not on_chain:
+                self.sequence.release()
+            owner = self.lanes.admit(
+                slot, self.sequence, request=request, policy=policy, block_ids=block_ids, on_chain=on_chain
+            )
+            if on_chain:
+                self._chain_policy_key = (owner, request)  # the prefill began the request's policy on the sampler
             if self.paged:
                 self.chain_owner, self.chain_blocks, self.chain_blocks_clobbered = owner, tuple(block_ids), False
             owner.timing.prefill_s = prefill_s
@@ -1023,9 +1270,28 @@ class Qwen38BatchForCausalLM(Qwen38ForCausalLM):
                     owner.request = request
                     owner.policy = self.sequence.chain.sampling.device_policy_of(request)
                 routes[row] = "device"
+        self._note_trace_mode(enable_trace)
+        if len(live) == 1 and self._chain_ready():
+            # M4 D3: the lone request on the chain's 1-row trace (moved there first when it decodes in its lane)
+            row = live[0]
+            owner = self.lanes.owners[row_lane[row]]
+            if not owner.on_chain:
+                self._enter_chain(owner)
+            route = routes.get(row, "vllm-host")
+            now = time.perf_counter()
+            owner.timing.start()
+            result = self._chain_step(owner, consumed[row_lane[row]], route)
+            if route == "vllm-host":
+                out = torch.zeros((rows, 1, VOCAB_SIZE), dtype=torch.float32)
+                out[row, 0] = result.reshape(-1)
+            else:
+                out = torch.zeros((rows, 1), dtype=torch.int32)
+                out[row, 0] = int(result)
+            owner.timing.step_done(now)
+            return out
+        self._leave_chain()
         sampled = [row_lane[row] for row in live if routes.get(row) == "device"]
         greedy = [row_lane[row] for row in live if routes.get(row) == "greedy"]
-        self._note_trace_mode(enable_trace)
         now = time.perf_counter()
         for row in live:
             self.lanes.owners[row_lane[row]].timing.start()
@@ -1089,6 +1355,14 @@ class Qwen38BatchForCausalLM(Qwen38ForCausalLM):
                 lanes.admit(1, sequence)  # the same state one ring residue behind: a converted phase
                 step = lanes.step({0: step.tokens[0], 1: first}, greedy_lanes=[0, 1], sampled_lanes=[1])
             lanes.logits(step)
+            if self.lone_chain_active and lanes.lanes > 1:
+                # M4 D3: lane 0 alone -> the chain (one 1-row step) -> back to its lane (one lane step)
+                lanes.release(1)
+                owner = lanes.owners[0]
+                self._enter_chain(owner)
+                token = self._chain_step(owner, step.tokens[0], "greedy")
+                self._leave_chain()
+                lanes.step({0: token}, greedy_lanes=[0])
         finally:
             for slot in range(lanes.lanes):
                 lanes.release(slot)
@@ -1099,9 +1373,12 @@ class Qwen38BatchForCausalLM(Qwen38ForCausalLM):
         """The request's slot is free: its lane is released (nothing runs)."""
 
         owner = self.lanes.release(int(slot))
+        if owner is not None and owner.on_chain:
+            self.sequence.release()  # the chain keeps the request's state (a later prompt may extend it)
+            self._chain_policy_key = None
         if owner is not None:
             summary = owner.timing.summary()
-            summary.update(lane_admission=owner.admission, steps=owner.steps)
+            summary.update(lane_admission=owner.admission, steps=owner.steps, chain_moves=owner.moves)
             logger.info("qwen38 request timing (slot %d): %s", int(slot), summary)
 
     def release_persistent_capture(self) -> None:

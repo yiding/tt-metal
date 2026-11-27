@@ -199,6 +199,17 @@ class FakePagedLaneDevice(FakeLaneDevice):
         self.log.append(("row", lane, tuple(block_ids)))
         return moved
 
+    def export_to_chain(self, lane, lane_phase, position, block_ids):
+        """M4 D3: the lane's history onto the chain (the chain's 1-row steps continue it); the lane keeps stale data."""
+
+        assert self.phase[lane] == lane_phase, f"lane {lane} data at phase {self.phase[lane]}, exported from {lane_phase}"
+        assert len(self.histories[lane]) == position
+        self.chain.inputs = list(self.histories[lane])
+        self.chain.row = 7  # the token row holds another step's token
+        self.chain_table = tuple(block_ids)
+        self.log.append(("export", lane, lane_phase, position, tuple(block_ids)))
+        return {"wall_ms": 1.0}
+
     def set_lane_blocks(self, lane, block_ids) -> bool:
         changed = tuple(block_ids) != self.mirror[lane]
         self.mirror[lane] = tuple(block_ids)
@@ -283,12 +294,18 @@ class PagedRequests(Requests):
         self.free_blocks.extend(self.blocks.pop(name))  # vLLM frees the request's blocks
 
 
-def make_paged(lanes: int = 2):
-    chain = FakeChain()
+def make_paged(lanes: int = 2, *, lone_chain: bool = False, spread: bool = False, adapter_class=None):
+    """The paged fake. ``lone_chain`` (M4 D3) off by default: these tests check the lanes' own table mechanics on a
+    lone request too (the lane path is still every multi-row step's, and QWEN38_LONE_CHAIN=0's)."""
+
+    chain = FakeChain(spread=spread)
     session = Qwen38ChatSession(chain, None, prefill_mode="chunked")
     sequence = vllm_adapter.Qwen38VLLMSequence(session)
     device = FakePagedLaneDevice(chain, lanes, expected=None)
-    adapter = batch.Qwen38BatchForCausalLM(sequence, lane_device=device, mrope=False)
+    device.spread = spread
+    adapter = (adapter_class or batch.Qwen38BatchForCausalLM)(
+        sequence, lane_device=device, mrope=False, lone_chain=lone_chain
+    )
     prefills = []
     original = sequence.prefill
 

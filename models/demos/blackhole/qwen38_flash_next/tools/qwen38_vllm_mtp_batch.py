@@ -99,6 +99,8 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.device_sampler import MAX_TOP
 
 logger = logging.getLogger("vllm.qwen38_flash_next.mtp_batch")
 
+MTP_ROWS_DUMP_ENV = "QWEN38_D15_MTP_ROWS_DUMP"  # D15 diagnostic: a directory for the MTP layer's KV rows at release
+
 BOOTSTRAP_DRAFT_TOKEN = 0  # the chat session's MTP_BOOTSTRAP_DRAFT_TOKEN: a restart pass's placeholder drafts
 
 
@@ -1348,6 +1350,9 @@ class Qwen38MTPBatchForCausalLM(Qwen38ForCausalLM):
         logger.info("qwen38 MTP lanes warmup: %.2f s", time.perf_counter() - started)
 
     def release_request(self, slot: int) -> None:
+        dump = os.environ.get(MTP_ROWS_DUMP_ENV)
+        if dump:
+            self._dump_mtp_rows(int(slot), dump)
         owner = self.lanes.release(int(slot))
         if owner is not None:
             summary = owner.timing.summary()
@@ -1360,6 +1365,35 @@ class Qwen38MTPBatchForCausalLM(Qwen38ForCausalLM):
             )
             stats = owner.driver.stats.summary()
             logger.info("qwen38 MTP lane request (slot %d): %s, MTP %s", int(slot), summary, stats)
+
+    def _dump_mtp_rows(self, slot: int, out_dir: str) -> None:
+        """D15 diagnostic: the MTP layer's paged KV rows around the request's first decode position (its prompt end),
+        read from the pool through the lane's blocks, saved to ``out_dir`` (a debugging aid: a whole-pool readback)."""
+
+        from pathlib import Path
+
+        import ttnn
+
+        owner = self.lanes.owner_of(slot)
+        if owner is None or not self.paged:
+            return
+        lane = self.lanes.ext.lane(owner.lane)
+        kv = lane.mtp.verify.alignment.generic_state.attention.packed_kv_cache
+        blocks = self.lanes.ext.lane_blocks(owner.lane)
+        page = self.lanes.paging.page_size
+        start = int(owner.prompt_tokens)
+        positions = list(range(max(0, start - 4), start + 12))
+        pool_rows = [blocks[p // page] * page + p % page for p in positions if p // page < len(blocks)]
+        shards = [ttnn.to_torch(shard) for shard in ttnn.get_device_tensors(kv)]
+        rows = torch.stack([shard.reshape(-1, shard.shape[-1])[pool_rows] for shard in shards])
+        path = Path(out_dir) / f"mtp_rows_slot{slot}_lane{owner.lane}_p{start}_{time.time_ns()}.pt"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        torch.save(
+            {"slot": slot, "lane": owner.lane, "prompt_tokens": start, "positions": positions, "rows": rows,
+             "committed": list(owner.driver.session.committed[:start + 16])},
+            path,
+        )  # fmt: skip
+        logger.info("qwen38 D15 MTP rows of slot %d (lane %d, P %d) -> %s", slot, owner.lane, start, path)
 
     def release_persistent_capture(self) -> None:
         if self.closed:

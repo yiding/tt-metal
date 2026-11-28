@@ -627,7 +627,15 @@ def _rms_norm_pre_all_gather(tensor, *, dtype, memory_config=None, compute_kerne
 
 
 def _rms_norm_post_all_gather(
-    tensor, gathered, *, epsilon, weight=None, memory_config=None, compute_kernel_config=None, dtype
+    tensor,
+    gathered,
+    *,
+    epsilon,
+    weight=None,
+    memory_config=None,
+    compute_kernel_config=None,
+    dtype,
+    use_2d_core_grid=None,  # the device op's core split only (D19: bitwise either way)
 ):
     """Every row normalized by its gathered statistics; ``weight`` on the device's semantics (:func:`_gamma_row`:
     one gamma row for every input row, so a multi-row per-branch weight is NOT applied per branch). Without a weight

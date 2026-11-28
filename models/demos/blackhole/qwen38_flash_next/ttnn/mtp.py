@@ -14,6 +14,7 @@ column-parallel, so the normalized activation is all-gathered before each linear
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping, NoReturn, Sequence
@@ -58,6 +59,20 @@ RMS_STATS_GLOBAL_WIDTH = RMS_STATS_WIDTH_PER_DEVICE * TP_SIZE
 # device, 4 x 32 gathered statistics lanes at every TP), so every chunk divides by the RMS of the whole 10240 row.
 RMS_CHUNK_WIDTH = 2560
 MTP_INPUT_CACHE_FORMAT_VERSION = 1
+# D19 ([[2026-11-28 - q38fn d19 mtp draft tt]]): the mixer's faster forms, bitwise the chain (tests/test_mtp_input_fast
+# _device.py). Every rms_norm_post_all_gather runs on the 2D core grid (each core its slice of the row's tiles, the same
+# recip and per-tile math: bitwise); the hidden scale is cut into its chunks once at construction; the 1-row form keeps
+# its norm temporaries in L1 and projects the four branches as four rows of one tile ([1,1,4,H] x fc_hidden, one
+# M-tile, bitwise the [1,4,1,H] batch form). QWEN38_MTP_MIXER_FAST=0 keeps the chain.
+MTP_MIXER_FAST_ENV = "QWEN38_MTP_MIXER_FAST"
+
+
+def mtp_mixer_fast(environ: Mapping[str, str] | None = None) -> bool:
+    env = os.environ if environ is None else environ
+    raw = env.get(MTP_MIXER_FAST_ENV, "1").strip()
+    if raw not in ("0", "1"):
+        raise ValueError(f"{MTP_MIXER_FAST_ENV} must be 0 or 1, got {raw!r}")
+    return raw == "1"
 
 EMBEDDING_LOCAL_SHAPE = (1, 1, 1, LOCAL_HIDDEN_SIZE)
 RESIDUAL_LOCAL_SHAPE = (1, RESIDUAL_BRANCHES, 1, LOCAL_HIDDEN_SIZE)
@@ -437,6 +452,10 @@ class Qwen38TTNNMTPInput:
     Stateless; owns the resident weights until :meth:`deallocate`.
     """
 
+    # D19 fast forms (set in __init__; these class defaults keep an instance built without it on the chain)
+    fast: bool = False
+    _hidden_scale_chunks: Sequence[Any] = ()
+
     def __init__(
         self,
         mesh_device,
@@ -467,11 +486,54 @@ class Qwen38TTNNMTPInput:
             fp32_dest_acc_en=True,
             packer_l1_acc=False,
         )
+        self.fast = mtp_mixer_fast()
+        self._hidden_scale_chunks: list[Any] = []
+        if self.fast:
+            self._precut_hidden_scale()
+
+    def _precut_hidden_scale(self) -> None:
+        """The flattened hidden scale cut into its RMS_CHUNK_WIDTH chunks once (the chain reshapes and slices the
+        resident [1,1,4,H/TP] scale on every call; same values, so bitwise). TP4's row is one chunk: nothing to cut."""
+
+        weights = self.weights
+        flat_width = RESIDUAL_BRANCHES * LOCAL_HIDDEN_SIZE
+        if flat_width <= RMS_CHUNK_WIDTH:
+            return
+        chunks: list[Any] = []
+        flat = ttnn.reshape(weights.hidden_norm_scale, (1, 1, 1, flat_width))
+        try:
+            for chunk in range(flat_width // RMS_CHUNK_WIDTH):
+                start, end = chunk * RMS_CHUNK_WIDTH, (chunk + 1) * RMS_CHUNK_WIDTH
+                piece = ttnn.slice(flat, (0, 0, 0, start), (1, 1, 1, end), memory_config=ttnn.DRAM_MEMORY_CONFIG)
+                piece.update_tensor_topology(weights.hidden_norm_scale.tensor_topology())
+                chunks.append(piece)
+        except BaseException as error:
+            _cleanup_after_failure(chunks, label="MTP hidden scale chunks", primary=error)
+        if not same_buffer(flat, weights.hidden_norm_scale):
+            ttnn.deallocate(flat)
+        self._hidden_scale_chunks = chunks
 
     def deallocate(self) -> None:
-        """Release the four mixer-owned resident tensors."""
+        """Release the four mixer-owned resident tensors (and the fast form's scale chunks)."""
 
+        chunks, self._hidden_scale_chunks = list(self._hidden_scale_chunks), []
+        _release_slots(chunks, label="MTP hidden scale chunks")
         self.weights.deallocate()
+
+    def _post(self, tensor, gathered, weight, *, memory_config):
+        """``rms_norm_post_all_gather`` as the chain calls it; the fast form on the 2D core grid (bitwise)."""
+
+        extra = {"use_2d_core_grid": True} if self.fast else {}
+        return ttnn.rms_norm_post_all_gather(
+            tensor,
+            gathered,
+            epsilon=self.weights.epsilon,
+            weight=weight,
+            memory_config=memory_config,
+            compute_kernel_config=self.compute_config,
+            dtype=ttnn.bfloat16,
+            **extra,
+        )
 
     def _validate_input(self, tensor, *, label: str, shape: tuple[int, ...]) -> None:
         if _shape(tensor) != shape or tensor.dtype != ttnn.bfloat16 or tensor.layout != ttnn.TILE_LAYOUT:
@@ -501,6 +563,11 @@ class Qwen38TTNNMTPInput:
                 raise ValueError("only the four-branch hidden residual may use the flattened MTP RMS path")
             operation_shape = (1, 1, 1, RESIDUAL_BRANCHES * LOCAL_HIDDEN_SIZE)
             operation_tensor = ttnn.reshape(tensor, operation_shape)
+            if self._hidden_scale_chunks and operation_shape[-1] > RMS_CHUNK_WIDTH:
+                normalized = self._normalize_chunked(operation_tensor, None, label=label)
+                normalized = ttnn.reshape(normalized, local_shape)
+                self.mesh_contract.validate_tensor(normalized, placement=TensorPlacement.HIDDEN_SHARDED, shard_dim=3)
+                return normalized
             operation_weight = ttnn.reshape(weight, operation_shape)
             self.mesh_contract.validate_tensor(
                 operation_tensor,
@@ -554,14 +621,8 @@ class Qwen38TTNNMTPInput:
                 raise RuntimeError(
                     f"MTP {label} gathered RMS statistics have shape {_shape(gathered)}, expected {gathered_shape}"
                 )
-            normalized = ttnn.rms_norm_post_all_gather(
-                operation_tensor,
-                gathered,
-                epsilon=self.weights.epsilon,
-                weight=operation_weight,
-                memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                compute_kernel_config=self.compute_config,
-                dtype=ttnn.bfloat16,
+            normalized = self._post(
+                operation_tensor, gathered, operation_weight, memory_config=ttnn.DRAM_MEMORY_CONFIG
             )
             if flatten_residual_branches:
                 normalized = ttnn.reshape(normalized, local_shape)
@@ -588,7 +649,7 @@ class Qwen38TTNNMTPInput:
             _cleanup_after_failure([normalized], label=f"MTP {label} normalization result", primary=error)
         return normalized
 
-    def _normalize_chunked(self, tensor, weight, *, label: str):
+    def _normalize_chunked(self, tensor, weight, *, label: str, memory_config=None):
         """The RMS norm of rows wider than :data:`RMS_CHUNK_WIDTH` (TP2 / TP1's flattened hidden): per 2560-wide column
         chunk its pre-all-gather statistics, the chunks' statistics side by side gathered over the TP axis (as 4 / TP
         devices each), then each chunk normalized against all of them and the chunks concatenated."""
@@ -597,20 +658,27 @@ class Qwen38TTNNMTPInput:
         width = shape[-1]
         if width % RMS_CHUNK_WIDTH:
             raise RuntimeError(f"MTP {label} RMS row of {width} columns is not a multiple of {RMS_CHUNK_WIDTH}")
-        dram = ttnn.DRAM_MEMORY_CONFIG
+        dram = ttnn.DRAM_MEMORY_CONFIG if memory_config is None else memory_config
         owned: list[Any] = []
+        precut = self._hidden_scale_chunks if weight is None else None
+        if precut is not None and len(precut) != width // RMS_CHUNK_WIDTH:
+            raise RuntimeError(f"MTP {label}: {len(precut)} precut scale chunks for a {width}-wide row")
         try:
             pieces, scales, stats = [], [], []
             for chunk in range(width // RMS_CHUNK_WIDTH):
                 start, end = chunk * RMS_CHUNK_WIDTH, (chunk + 1) * RMS_CHUNK_WIDTH
                 piece = ttnn.slice(tensor, (0, 0, 0, start), (*shape[:-1], end), memory_config=dram)
                 piece.update_tensor_topology(tensor.tensor_topology())
-                scale_shape = _shape(weight)
-                scale = ttnn.slice(weight, (0, 0, 0, start), (*scale_shape[:-1], end), memory_config=dram)
-                scale.update_tensor_topology(weight.tensor_topology())
                 pieces.append(piece)
-                scales.append(scale)
-                owned += [piece, scale]
+                owned.append(piece)
+                if precut is not None:
+                    scales.append(precut[chunk])  # resident: never released here
+                else:
+                    scale_shape = _shape(weight)
+                    scale = ttnn.slice(weight, (0, 0, 0, start), (*scale_shape[:-1], end), memory_config=dram)
+                    scale.update_tensor_topology(weight.tensor_topology())
+                    scales.append(scale)
+                    owned.append(scale)
                 part = ttnn.rms_norm_pre_all_gather(
                     piece, dtype=ttnn.float32, memory_config=dram, compute_kernel_config=self.compute_config
                 )
@@ -625,15 +693,7 @@ class Qwen38TTNNMTPInput:
                 raise RuntimeError(f"MTP {label} gathered chunk statistics are {_shape(gathered)}, expected {expected}")
             normalized = []
             for piece, scale in zip(pieces, scales):
-                out = ttnn.rms_norm_post_all_gather(
-                    piece,
-                    gathered,
-                    epsilon=self.weights.epsilon,
-                    weight=scale,
-                    memory_config=dram,
-                    compute_kernel_config=self.compute_config,
-                    dtype=ttnn.bfloat16,
-                )
+                out = self._post(piece, gathered, scale, memory_config=dram)
                 owned.append(out)
                 normalized.append(out)
             result = ttnn.concat(normalized, dim=3, memory_config=dram)
@@ -654,11 +714,77 @@ class Qwen38TTNNMTPInput:
             _cleanup_after_failure([gathered], label=f"invalid MTP {label} all-gather", primary=error)
         return gathered
 
+    def _call_fast(self, input_embedding, hidden_residual):
+        """D19's 1-row form (bitwise :meth:`__call__`'s chain): the hidden norm's temporaries in L1, the four branch
+        rows projected as rows of one tile and the projected embedding added by a row broadcast."""
+
+        dram, l1 = ttnn.DRAM_MEMORY_CONFIG, ttnn.L1_MEMORY_CONFIG
+        flat_shape = (1, 1, 1, RESIDUAL_BRANCHES * LOCAL_HIDDEN_SIZE)
+        rows_shape = (1, 1, RESIDUAL_BRANCHES, LOCAL_HIDDEN_SIZE)
+        owned: list[Any] = []
+        output = None
+        try:
+            normalized_embedding = self._normalize(
+                input_embedding, self.weights.embedding_norm_scale, label="embedding", local_shape=EMBEDDING_LOCAL_SHAPE
+            )
+            owned.append(normalized_embedding)
+            flat = ttnn.reshape(hidden_residual, flat_shape)
+            if not same_buffer(flat, hidden_residual):
+                owned.append(flat)
+            self.mesh_contract.validate_tensor(flat, placement=TensorPlacement.HIDDEN_SHARDED, shard_dim=3)
+            normalized_flat = self._normalize_chunked(flat, None, label="hidden residual", memory_config=l1)
+            owned.append(normalized_flat)
+            normalized_rows = ttnn.reshape(normalized_flat, rows_shape)
+            if not same_buffer(normalized_rows, normalized_flat):
+                owned.append(normalized_rows)
+            full_embedding = _tp.all_gather(normalized_embedding, dim=3, memory_config=dram)
+            owned.append(full_embedding)
+            full_rows = _tp.all_gather(normalized_rows, dim=3, memory_config=l1)
+            owned.append(full_rows)
+            if _shape(full_embedding) != EMBEDDING_GLOBAL_SHAPE or _shape(full_rows) != (1, 1, RESIDUAL_BRANCHES, HIDDEN_SIZE):
+                raise RuntimeError(
+                    f"MTP fast all-gathers produced {_shape(full_embedding)} / {_shape(full_rows)}"
+                )
+            projected_embedding = ttnn.linear(
+                full_embedding,
+                self.weights.fc_embedding,
+                memory_config=dram,
+                dtype=ttnn.bfloat16,
+                compute_kernel_config=self.projection_compute_config,
+            )
+            owned.append(projected_embedding)
+            projected_rows = ttnn.linear(
+                full_rows,
+                self.weights.fc_hidden,
+                memory_config=l1,
+                dtype=ttnn.bfloat16,
+                compute_kernel_config=self.projection_compute_config,
+            )
+            owned.append(projected_rows)
+            fused_rows = ttnn.add(projected_rows, projected_embedding, memory_config=dram)  # row broadcast
+            owned.append(fused_rows)
+            output = ttnn.reshape(fused_rows, RESIDUAL_LOCAL_SHAPE)
+            if same_buffer(output, fused_rows):
+                owned.remove(fused_rows)
+            output.update_tensor_topology(hidden_residual.tensor_topology())
+            self._validate_input(output, label="fused output", shape=RESIDUAL_LOCAL_SHAPE)
+        except BaseException as error:
+            if output is not None:
+                owned.append(output)
+            _cleanup_after_failure(owned, label="failed MTP fast input fusion", primary=error)
+        try:
+            _release_slots(owned, label="MTP fast input fusion temporaries")
+        except BaseException as error:
+            _cleanup_after_failure([output], label="MTP fast input fusion output", primary=error)
+        return output
+
     def __call__(self, input_embedding, hidden_residual):
         if self.weights.released:
             raise RuntimeError("cannot run MTP input fusion after its weights were deallocated")
         self._validate_input(input_embedding, label="embedding", shape=EMBEDDING_LOCAL_SHAPE)
         self._validate_input(hidden_residual, label="hidden residual", shape=RESIDUAL_LOCAL_SHAPE)
+        if self._hidden_scale_chunks:
+            return self._call_fast(input_embedding, hidden_residual)
 
         temporaries: list[Any | None] = []
         output = None
@@ -770,7 +896,10 @@ class Qwen38TTNNMTPInput:
         # The flattened scale broadcasts over the token rows (one [1,1,1,2560] row).
         normalized_flat = self._normalize(
             flat_rows,
-            ttnn.reshape(self.weights.hidden_norm_scale, (1, 1, 1, RESIDUAL_BRANCHES * LOCAL_HIDDEN_SIZE)),
+            # the fast form's precut chunks (None) or the chain's per-call reshape of the resident scale
+            None
+            if self._hidden_scale_chunks
+            else ttnn.reshape(self.weights.hidden_norm_scale, (1, 1, 1, RESIDUAL_BRANCHES * LOCAL_HIDDEN_SIZE)),
             label="hidden residual rows",
             local_shape=flat_shape,
         )

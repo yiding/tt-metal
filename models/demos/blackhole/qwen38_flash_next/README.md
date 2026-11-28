@@ -140,8 +140,9 @@ optional. With MTP on:
   `logits` path or the logprobs fallback) overwrites a later lane's head roots with an earlier lane's trace scratch
   (they were allocated inside the head's capture): that lane drafts from garbage once, and the MTP layer keeps a+1
   garbage rows. Tokens are unaffected (the target model's state is not touched). `QWEN38_MTP_LANE_DRAFT_FIX=1`
-  allocates the roots before any capture (D15, `2026-11-28 - q38fn d15 mtp lane draft`); default off (it changes
-  drafts, so it is not bitwise the default).
+  (the default since D15b) allocates the roots before any capture (D15, `2026-11-28 - q38fn d15 mtp lane draft`);
+  `0` keeps the old capture for A/B (it changes drafts after an overwritten head, so logprob values and sampled
+  streams differ from `1`; greedy tokens are equal).
 
 The OpenAI endpoints are vLLM's (`/v1/completions`, `/v1/chat/completions`); `--reasoning-parser qwen3` is set.
 

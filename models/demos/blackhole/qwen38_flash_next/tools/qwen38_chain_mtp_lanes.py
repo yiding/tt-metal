@@ -79,11 +79,12 @@ LANES_TRACE_RESERVE_ENV = "QWEN38_MTP_LANES_TRACE_RESERVE_MIB"  # override of th
 # head's capture (0, main's): there they share addresses with intermediates of traces captured earlier (another
 # lane's, the chain's), so a replay of one of those between a head and its tail overwrites the tail's roots (another
 # lane's head in a logits verify that ran its heads first: the MTP layer's rows and the next drafts come out of
-# overwritten roots). Default off (1 changes drafts, so the partitions and later logits move: not bitwise main).
+# overwritten roots). Default on since D15b (user's call); 0 is main's old capture for A/B (it differs from 1 only
+# in the drafts after an overwritten head, so partitions, later logits and sampled streams move; greedy ids equal).
 LANE_DRAFT_FIX_ENV = "QWEN38_MTP_LANE_DRAFT_FIX"
 
 
-def lane_draft_fix_from_env(default: bool = False) -> bool:
+def lane_draft_fix_from_env(default: bool = True) -> bool:
     value = os.environ.get(LANE_DRAFT_FIX_ENV)
     if value is None or value == "":
         return default

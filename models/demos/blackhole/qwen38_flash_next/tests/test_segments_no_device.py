@@ -298,12 +298,16 @@ def test_replayer_cut_trace_records_every_span(fake_ttnn, monkeypatch) -> None:
     assert summary["1"]["cuts"] == 2 and {"read", "write", "handoff", "cut", "image"} <= set(summary["1"])
 
 
-@pytest.mark.parametrize("packed_env", ["", "0"])
+@pytest.mark.parametrize("packed_env", ["", "0", "big"])
 def test_replayer_hands_the_readback_bits_to_a_packed_routed_callable(fake_ttnn, monkeypatch, packed_env) -> None:
     """D11: a cut whose routed callable has ``packed`` gets the readback's bits (no unpack) unless
-    ``QWEN38_HOST_CUT_PACKED=0``; either way the routed sum written is the same."""
+    ``QWEN38_HOST_CUT_PACKED=0`` or the cut has more than ``HOST_CUT_PACKED_MAX_ROWS`` rows ("big": a prefill-size
+    cut, where reading the readback in place is slower); either way the routed sum written is the same."""
 
-    monkeypatch.setenv(segments.HOST_CUT_PACKED_ENV, packed_env)
+    big = packed_env == "big"
+    monkeypatch.setenv(segments.HOST_CUT_PACKED_ENV, "" if big else packed_env)
+    if big:
+        monkeypatch.setattr(segments, "HOST_CUT_PACKED_MAX_ROWS", 1)
     seen = []
 
     class Routed:
@@ -328,7 +332,7 @@ def test_replayer_hands_the_readback_bits_to_a_packed_routed_callable(fake_ttnn,
     replayer = segments.Qwen38SegmentReplayer(object())
     assert replayer.packed == (packed_env != "0")
     replayer.run(trace)
-    if packed_env == "0":
+    if packed_env in ("0", "big"):
         assert seen == [("call", 6)]
     else:
         assert seen == [("packed", 6, torch.uint16, (1, 1, 2, HOST_ROUTED_READBACK_WIDTH))]

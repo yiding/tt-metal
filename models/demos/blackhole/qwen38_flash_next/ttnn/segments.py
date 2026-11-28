@@ -298,6 +298,10 @@ HOST_CUT_STAGING_ENV = "QWEN38_HOST_CUT_STAGING"
 STAGING_PARTS = frozenset({"read", "image"})
 
 HOST_CUT_PACKED_ENV = "QWEN38_HOST_CUT_PACKED"
+# D13: the packed path is for decode-size cuts only. Read in place, a prefill-size readback (2048 rows) is slower than
+# the unpack path (TTFT at 2000 tokens +30-40 ms in the tool, +185 ms in serve); decode, lanes and MTP verify cuts
+# (<= 2 x 5 rows) are well under this limit. Both paths give the same bits.
+HOST_CUT_PACKED_MAX_ROWS = 32
 
 
 def host_cut_packed_from_env() -> bool:
@@ -802,7 +806,7 @@ class Qwen38SegmentReplayer:
         out = self._routed_out.get(cut.rows)
         if out is None:
             out = self._routed_out[cut.rows] = torch.empty((cut.rows, moe.HIDDEN_SIZE), dtype=torch.float32)
-        packed = getattr(cut.routed, "packed", None) if self.packed else None
+        packed = getattr(cut.routed, "packed", None) if self.packed and cut.rows <= HOST_CUT_PACKED_MAX_ROWS else None
         if packed is not None and host.element_size() == 2 and host.is_contiguous():
             # D11: the CPU MoE reads the readback's bits in place (no unpack): the same bits as below
             during = self._warm_write(cut) if self.warm_write else None
@@ -1041,6 +1045,7 @@ class Qwen38UntrackedEagerScope:
 __all__ = [
     "CUT_KINDS",
     "HOST_CUT_STAGING_ENV",
+    "HOST_CUT_PACKED_MAX_ROWS",
     "HOST_ROUTED",
     "PAUSE",
     "RESUME",

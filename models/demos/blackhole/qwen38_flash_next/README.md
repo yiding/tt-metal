@@ -130,8 +130,12 @@ optional. With MTP on:
   lanes) the plan also serves vLLM's `logits` accept mode: a logprobs request, and a sampled request vLLM keeps on its
   host sampler (`top_k` unset or above 32, `min_p`), speculate too. A step that carries such a row verifies every
   row's drafts on vLLM's accept walk over the verify rows' logits (its logprobs are the raw logprobs of those rows,
-  as vLLM computes them for spec decode), and the lanes draft again from its verdict. Grammars and token filters stay
-  refused with MTP at `--max-num-seqs` > 1.
+  as vLLM computes them for spec decode), and the lanes draft again from its verdict. A step whose rows are all greedy
+  (logprobs or not) instead takes the device's own greedy decisions and answers the logprobs alongside the ids: the
+  tail and draft run at once, and under them the host reads the head's logits and computes the committed columns'
+  logprobs with vLLM's sampler (`spec_argmax_logprobs`; tokens and logprobs bitwise those of the `logits` path, about
+  9 ms a pass less at B=2; `QWEN38_VLLM_MTP_ARGMAX_LOGPROBS=0` turns it off). Grammars and token filters stay refused
+  with MTP at `--max-num-seqs` > 1.
 
 The OpenAI endpoints are vLLM's (`/v1/completions`, `/v1/chat/completions`); `--reasoning-parser qwen3` is set.
 

@@ -50,6 +50,7 @@ bash "$MODEL/tools/qwen38_vllm_serve.sh" --tp 2 serve --served-model-name q38fn 
 | live T / M | | with `VLLM_SERVER_DEV_MODE=1`: `curl -X POST :PORT/collective_rpc -d '{"method": "tt_decode_interleave", "kwargs": {"long_prefill_token_threshold": "4096", "decode_steps": "2"}}'` |
 | `host_gib` (in `--kv-transfer-config`) | 32 | host RAM for the swap's entries. It is reserved (allocated and pinned) at start-up. A block takes 53.5 MB of host RAM at TP2 (both cards), and a state 119 MB. |
 | `--speculative-config` MTP 4 | off | MTP drafting, see the README. At seqs 2 the lanes speculate together; logprobs requests speculate too. |
+| `QWEN38_VLLM_MTP_ARGMAX_LOGPROBS` | 1 | with MTP at seqs >= 2: a step of greedy rows with logprobs verifies on the device's ids and answers the logprobs under the tail (README). `0`: such steps take vLLM's `logits` accept walk, as before D14 (same tokens and logprobs, ~9 ms a pass slower). |
 | `QWEN38_QSA_POOL_TOKENS` | 384000 at TP2 | the pool's size in tokens. Set 524160 for true 2 x 262k concurrency: both conversations stay on the device to 262k, at the cost of two resident expert layers (see below). |
 | `QWEN38_VLLM_PREFIX_CACHING` | 0 | vLLM's prefix caching. Do not combine it with the host swap: the connector refuses a launch that has prefix caching on. |
 

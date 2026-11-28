@@ -1026,20 +1026,28 @@ class Qwen38MTPBatchForCausalLM(Qwen38ForCausalLM):
 
         emitted = self._logprobs_batch(owners, block, positions, valid, live, answer)
         if emitted is None:
-            emitted = {}
+            # every lane's head first, then each tail in row order: the device order of the logits verify's half
+            # passes (``_logits_verify``, tails at the proposal), so a lane's draft is the one the logits path made
+            # (a tail run before the next lane's head drafts differently; see the D14 note)
+            emitted, halves, started = {}, {}, {}
             for row in live:
                 owner = owners[row]
-                started = owner.timing.start()
+                started[row] = owner.timing.start()
                 half = self._half_row(owner, block[row], positions[row], valid[row], counts[row])
                 if half.rows is None or tuple(half.rows.shape) != (width, VOCAB_SIZE):
                     shape = None if half.rows is None else tuple(half.rows.shape)
                     raise Qwen38ChatChainError(f"half pass rows {shape}")
-                answer(row, half.rows)
+                halves[row] = half
+            for row in live:
+                owner = owners[row]
+                answer(row, halves[row].rows)
                 accepted, chosen = _greedy_verdict(column["argmax"][row], block[row][1 : valid[row] + 1])
                 run = owner.driver.half_complete(chosen, accepted)
-                owner.timing.step_done(started)
+                owner.timing.step_done(started[row])
                 owner.steps += 1
                 owner.logprob_steps += 1
+                if not valid[row]:
+                    owner.host_steps += 1
                 emitted[row] = run.emitted
         for row in live:
             run_emitted = tuple(int(value) for value in emitted[row])

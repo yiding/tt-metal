@@ -980,12 +980,24 @@ def forward_draft_batch(
                     index_rows = ttnn.add(rope_index_row, chunk_constants.arange32_lanes, memory_config=dram)
                     block_start_rows = ttnn.add(block_start_row, chunk_constants.block_start_lanes, memory_config=dram)
                     rope = model.rope_table.rows_chunk(index_rows, block_start_rows)
+                    single_row_chunk = None
+                    if lane.draft.zero_row is not None:  # D19: as mtp_v2.forward_draft (index_row is P in all lanes)
+                        single_row_chunk = mtp_v2.qsa_module.derive_qsa_single_row_chunk(
+                            position,
+                            index_row,
+                            model.qsa_position_constants,
+                            lane.draft.qsa_constants,
+                            zero_row=lane.draft.zero_row,
+                            cos_table=model.rope_table.cos_table,
+                            sin_table=model.rope_table.sin_table,
+                        )
                     _deallocate(index_row, rope_index_row, block_start_row, index_rows, block_start_rows)
                     qsa_inputs = mtp_v2.qsa_module.derive_qsa_verify_inputs(
                         position,
                         model.qsa_position_constants,
                         lane.draft.qsa_constants,
                         single_row=True,
+                        chunk=single_row_chunk,
                         **mtp_v2.qsa_paged.derive_kwargs(getattr(model, "paged_chain", None)),
                     )
                 inputs.append(_LaneInputs(rope, qsa_inputs))

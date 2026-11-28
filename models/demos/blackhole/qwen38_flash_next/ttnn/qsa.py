@@ -3058,6 +3058,57 @@ class Qwen38TTNNQSAVerifyInputs:
         )
 
 
+def derive_qsa_single_row_chunk(
+    position_scalar,
+    position_row,
+    constants: Qwen38TTNNQSAPositionConstants,
+    verify: Qwen38TTNNQSAVerifyConstants,
+    *,
+    zero_row,
+    cos_table,
+    sin_table,
+) -> Qwen38TTNNQSAChunkInputs:
+    """D19: the chunk inputs of ``derive_qsa_verify_inputs(single_row=True)`` (the MTP draft rows) with the 32-row
+    masks, sparse rows and top-k bound from one ``position_derive_lanes`` program instead of ~35 uint32 ops on the
+    ``[32, blocks]`` / ``[32, 2080]`` templates.
+
+    ``position_row`` is ``P`` in all 32 lanes (UINT32 ROW_MAJOR ``[1,1,1,32]``), ``zero_row`` a UINT32 zero row (no
+    lane KV offset, no rotary shift). With one live row the verify templates are clamped to row 0, so every template
+    row is the 1-row derive at ``P``: lane u of the lanes program at ``P_u = P``, bitwise (exact integer and copy work
+    on both sides; ``tests/test_d19_draft_derive_device.py``). The program's RoPE and KV-hit outputs are unused."""
+
+    from models.demos.blackhole.qwen38_flash_next.ttnn.fused import position_derive as pd
+
+    if verify.rows != 1:
+        raise ValueError(f"the single-row chunk derive serves one live row, got {verify.rows}")
+    dram = ttnn.DRAM_MEMORY_CONFIG
+    outs = pd.position_derive_lanes(
+        position_row,
+        zero_row,
+        cos_table,
+        sin_table,
+        blocks=constants.allocated_compressed_blocks,
+        lanes=1,
+        rope_shift_row=zero_row,
+    )
+    for name in ("kv_block_start", "kv_row_hit", "index_row", "block_start_row", "cos", "sin", "block_start_cos",
+                 "block_start_sin"):
+        ttnn.deallocate(outs[name])
+    kv_block_start = ttnn.bitwise_and(position_scalar, constants.high27_mask, memory_config=dram)
+    block_index = ttnn.bitwise_right_shift(position_scalar, 2, memory_config=dram)
+    block_index_i32 = ttnn.reshape(ttnn.typecast(block_index, ttnn.int32, memory_config=dram), (1,))
+    _deallocate(block_index)
+    return Qwen38TTNNQSAChunkInputs(
+        rows=CHUNK_ROWS,
+        kv_block_start=kv_block_start,
+        block_index_i32=(block_index_i32,),
+        indexer_neg_mask=outs["indexer_neg_mask"],
+        row_keep_bits=outs["row_keep_bits"],
+        row_fill=outs["row_fill"],
+        topk_valid_length=outs["topk_valid_length"],
+    )
+
+
 def derive_qsa_verify_inputs(
     position_scalar,
     constants: Qwen38TTNNQSAPositionConstants,
@@ -3066,6 +3117,7 @@ def derive_qsa_verify_inputs(
     single_row: bool = False,
     page_table=None,
     page_size: int = 0,
+    chunk: Qwen38TTNNQSAChunkInputs | None = None,
 ) -> Qwen38TTNNQSAVerifyInputs:
     """:func:`derive_qsa_chunk_inputs` on the clamped templates plus the two-block staging selects.
 
@@ -3076,9 +3128,12 @@ def derive_qsa_verify_inputs(
     (one translation per step, shared by every layer's pool: all pools share the table).
     """
 
-    chunk = derive_qsa_chunk_inputs(
-        position_scalar, constants, verify, completed_blocks=1 if single_row else VERIFY_COMPLETED_BLOCKS
-    )
+    if chunk is None:
+        chunk = derive_qsa_chunk_inputs(
+            position_scalar, constants, verify, completed_blocks=1 if single_row else VERIFY_COMPLETED_BLOCKS
+        )
+    elif not single_row:
+        raise ValueError("precomputed chunk inputs serve the single-row (draft) form only")
     dram = ttnn.DRAM_MEMORY_CONFIG
     u32 = ttnn.uint32
     allocated: list[Any] = []

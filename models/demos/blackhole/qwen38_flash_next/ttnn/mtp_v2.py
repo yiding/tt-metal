@@ -13,6 +13,7 @@ rewrites before any sparse row or indexer mask can expose them.
 
 from __future__ import annotations
 
+import os
 import time
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager
@@ -2068,6 +2069,24 @@ class Qwen38TTNNDraftState:
     sentinel_rest: Any
     pass_row: Any
     _owner: object = field(repr=False, compare=False)
+    # D19: a UINT32 ROW_MAJOR [1,1,1,32] zero row when the draft rows derive their QSA inputs through the
+    # position_derive lanes program (draft_derive_fused); None keeps the op chain.
+    zero_row: Any = None
+
+
+DRAFT_DERIVE_ENV = "QWEN38_MTP_DRAFT_DERIVE_FUSED"
+
+
+def draft_derive_fused(model, environ: Mapping[str, str] | None = None) -> bool:
+    """D19 ([[2026-11-28 - q38fn d19 mtp draft tt]]): whether the draft rows take
+    ``qsa.derive_qsa_single_row_chunk`` (bitwise the chain; default on where the model runs the fused position derive,
+    ``QWEN38_MTP_DRAFT_DERIVE_FUSED=0`` keeps the chain)."""
+
+    env = os.environ if environ is None else environ
+    raw = env.get(DRAFT_DERIVE_ENV, "1").strip()
+    if raw not in ("0", "1"):
+        raise ValueError(f"{DRAFT_DERIVE_ENV} must be 0 or 1, got {raw!r}")
+    return raw == "1" and getattr(model, "_position_derive", None) is not None
 
 
 def _validate_draft_state(model: Qwen38TTNNTextModel, verify: Qwen38TTNNVerifyState, draft: Qwen38TTNNDraftState):
@@ -2145,6 +2164,12 @@ def allocate_draft_state(model: Qwen38TTNNTextModel, verify: Qwen38TTNNVerifySta
             label="draft pass row",
         )
         actions.append(("draft pass row", lambda: _deallocate(pass_row)))
+        zero_row = None
+        if draft_derive_fused(model):
+            zero_row = qsa_module._upload_uint32(
+                mesh_device, mesh_contract, torch.zeros((1, 1, 1, CHUNK_ROWS)), layout=ttnn.ROW_MAJOR_LAYOUT
+            )
+            actions.append(("draft zero row", lambda: _deallocate(zero_row)))
         draft = Qwen38TTNNDraftState(
             drafts=verify.drafts,
             qsa_state=qsa_state,
@@ -2155,6 +2180,7 @@ def allocate_draft_state(model: Qwen38TTNNTextModel, verify: Qwen38TTNNVerifySta
             sentinel_rest=sentinel_rest,
             pass_row=pass_row,
             _owner=model._state_owner,
+            zero_row=zero_row,
         )
         _validate_draft_state(model, verify, draft)
         return draft
@@ -2172,6 +2198,7 @@ def release_draft_state(model: Qwen38TTNNTextModel, verify: Qwen38TTNNVerifyStat
         "draft state",
         [
             ("draft pass row", lambda: _deallocate(draft.pass_row)),
+            ("draft zero row", lambda: _deallocate(draft.zero_row)),
             ("draft sentinel rest", lambda: _deallocate(draft.sentinel_rest)),
             ("draft advance selectors", draft.advance_selectors.deallocate),
             ("draft zero accept", lambda: _deallocate(draft.zero_accept)),
@@ -2309,12 +2336,24 @@ def forward_draft(
             index_rows = ttnn.add(rope_index_row, chunk_constants.arange32_lanes, memory_config=dram)
             block_start_rows = ttnn.add(block_start_row, chunk_constants.block_start_lanes, memory_config=dram)
             rope = model.rope_table.rows_chunk(index_rows, block_start_rows)
+            single_row_chunk = None
+            if draft.zero_row is not None:  # D19: index_row is P in all 32 lanes, the lanes program's position row
+                single_row_chunk = qsa_module.derive_qsa_single_row_chunk(
+                    position,
+                    index_row,
+                    model.qsa_position_constants,
+                    draft.qsa_constants,
+                    zero_row=draft.zero_row,
+                    cos_table=model.rope_table.cos_table,
+                    sin_table=model.rope_table.sin_table,
+                )
             _deallocate(index_row, rope_index_row, block_start_row, index_rows, block_start_rows)
             qsa_inputs = qsa_module.derive_qsa_verify_inputs(
                 position,
                 model.qsa_position_constants,
                 draft.qsa_constants,
                 single_row=True,
+                chunk=single_row_chunk,
                 **qsa_paged.derive_kwargs(getattr(model, "paged_chain", None)),
             )
             stage(f"row-{row}:inputs")

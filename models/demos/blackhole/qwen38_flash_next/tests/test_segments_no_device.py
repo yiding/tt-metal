@@ -478,6 +478,60 @@ def test_host_routed_staging_image_equals_the_host_routed_image(staged_shards, r
     assert staged_shards == [rows, rows]
 
 
+@pytest.mark.parametrize("warm_env", ["", "0"])
+def test_replayer_warms_the_write_while_the_cpu_moe_computes(fake_ttnn, staged_shards, monkeypatch, warm_env) -> None:
+    """D13: once a cut's staged image exists, the packed call gets a ``during`` that rewrites ``routed_input`` with the
+    staged image (the previous sum) on the replay queue; the real write follows, so the device's last write of the
+    input is always the new sum. ``QWEN38_HOST_CUT_WARM_WRITE=0``: no ``during``."""
+
+    monkeypatch.setenv(segments.HOST_CUT_STAGING_ENV, "image")
+    monkeypatch.setenv(segments.HOST_CUT_WARM_WRITE_ENV, warm_env)
+    events = fake_ttnn.events
+    images = []
+
+    def write(host, device, cq_id=None):
+        images.append(torch.cat([shard.clone() for shard in host.shards]))
+        events.append(("write", device.name, cq_id))
+
+    monkeypatch.setattr(segments.ttnn, "copy_host_to_device_tensor", write)
+
+    class Routed:
+        def __call__(self, layer, hidden, indices, scores, out=None):
+            raise AssertionError("the packed path is expected")
+
+        def packed(self, layer, bits, rows, out, during=None):
+            events.append(("kernel start", layer))
+            if during is not None:
+                during()
+            hidden, _, _ = unpack_host_routed_readback(bits, rows)
+            events.append(("kernel end", layer))
+            return out.copy_(hidden.float() * 2)
+
+    recorder = segments.Qwen38SegmentRecorder(mesh_device=object())
+    readback = SimpleNamespace(name="rb7")
+    moe = fake_moe(7)
+    moe._host_routed_mapper = 2  # staged_shards: the mapper is the shard count
+    with recorder.capture("decode") as trace:
+        recorder.host_routed_cut(moe, Qwen38HostRoutedExperts(7, Routed()), readback)
+    replayer = segments.Qwen38SegmentReplayer(object(), cq_id=0)
+    assert replayer.warm_write == (warm_env != "0") and replayer.staged_image and not replayer.staged_read
+    sums = []
+    for token in range(3):
+        hidden = torch.full((1, HIDDEN_SIZE), float(token + 1)).to(torch.bfloat16)
+        fake_ttnn.readbacks[id(readback)] = packed_readback(hidden, torch.full((1, TOP_K), 0.1), torch.zeros((1, TOP_K)))
+        events.clear()
+        replayer.run(trace)
+        sums.append(_reference_tile_image(hidden.float() * 2, 2))
+        cut_events = [e[0] for e in events if e[0] in ("kernel start", "kernel end", "write")]
+        warm = warm_env != "0" and token > 0
+        assert cut_events == (["kernel start", "write", "kernel end", "write"] if warm else ["kernel start", "kernel end", "write"])
+        # the last write of the input carries this token's sum; the warm one the previous token's
+        assert torch.equal(images[-1], torch.cat(sums[-1]))
+        if warm:
+            assert torch.equal(images[-2], torch.cat(sums[-2]))
+        assert all(e[2] == 0 for e in events if e[0] == "write")
+
+
 def test_host_routed_staging_falls_back_when_the_layout_differs(staged_shards, monkeypatch) -> None:
     staging = segments.Qwen38HostRoutedStaging()
     cut = segments.Qwen38SegmentCut(segments.HOST_ROUTED, "moe layer 40", layer=40, rows=1, routed_input=object(), mapper=2)

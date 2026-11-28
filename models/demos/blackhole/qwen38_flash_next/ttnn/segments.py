@@ -312,6 +312,22 @@ def host_cut_packed_from_env() -> bool:
     raise ValueError(f"{HOST_CUT_PACKED_ENV} must be 0 or 1, got {value!r}")
 
 
+HOST_CUT_WARM_WRITE_ENV = "QWEN38_HOST_CUT_WARM_WRITE"
+
+
+def host_cut_warm_write_from_env() -> bool:
+    """``QWEN38_HOST_CUT_WARM_WRITE`` (default 1): while the CPU MoE workers compute an idle-caller call, the cut
+    rewrites ``routed_input`` with the staged image (the previous sum) so the real write after the call runs warm. 0 is
+    the A/B switch; the device adds the same sum either way."""
+
+    value = os.environ.get(HOST_CUT_WARM_WRITE_ENV, "").strip().lower()
+    if value in ("", "1", "true", "yes", "on"):
+        return True
+    if value in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(f"{HOST_CUT_WARM_WRITE_ENV} must be 0 or 1, got {value!r}")
+
+
 CUT_TRACE_ENV = "QWEN38_CUT_TRACE"
 # One record per host-routed cut (perf_counter_ns): the cut's segment enqueued, the shared expert's segment enqueued
 # (overlapped captures), the read issued / returned, the CPU MoE kernel call's start / end (a tool's hook), the routed
@@ -650,6 +666,8 @@ class Qwen38SegmentReplayer:
         self.staged_image = "image" in parts
         # D11: cuts whose routed callable has ``packed`` (the CPU MoE) skip the readback's unpack
         self.packed = host_cut_packed_from_env()
+        # D13: warm the write path while the CPU MoE computes (``_warm_write``)
+        self.warm_write = host_cut_warm_write_from_env()
         # D13: per-cut host timestamps (``QWEN38_CUT_TRACE=1`` or a tool sets a list): see ``CUT_TRACE_FIELDS``
         self.cut_trace: list[list[int]] | None = [] if cut_trace_from_env() else None
         # a tool's ``() -> (start_ns, end_ns)`` of the CPU MoE's last kernel call (``Qwen38CpuMoE.last_call_ns``)
@@ -736,6 +754,20 @@ class Qwen38SegmentReplayer:
                 pending[CUT_TRACE_FIELDS.index("next_enqueued")] = ended
                 self._trace_pending = None
 
+    def _warm_write(self, cut: Qwen38SegmentCut) -> Callable[[], None] | None:
+        """D13: the cut's write path, run once while the CPU MoE workers compute (``during``): the staged image (the
+        previous routed sum of this input) written to ``routed_input`` on ``cq_id``. The real write follows on the same
+        queue before the segment that reads it is enqueued, so the device only ever adds the new sum; this write just
+        brings the host's write path into this thread's caches (the cut's write: ~23 -> ~9 us)."""
+
+        if not self.staged_image:
+            return None
+        entry = self.staging._images.get(id(cut.routed_input))
+        if entry is None or entry.routed_input is not cut.routed_input or not entry.verified or entry.fallback:
+            return None
+        image, target, cq_id = entry.image, cut.routed_input, self.cq_id
+        return lambda: ttnn.copy_host_to_device_tensor(image, target, cq_id=cq_id)
+
     def _trace_cut_start(self, cut: Qwen38SegmentCut) -> None:
         record = [0] * len(CUT_TRACE_FIELDS)
         record[0], record[1], record[2] = int(cut.layer), int(cut.rows), self._enqueued_ns
@@ -773,7 +805,11 @@ class Qwen38SegmentReplayer:
         packed = getattr(cut.routed, "packed", None) if self.packed else None
         if packed is not None and host.element_size() == 2 and host.is_contiguous():
             # D11: the CPU MoE reads the readback's bits in place (no unpack): the same bits as below
-            routed = packed(cut.layer, host, cut.rows, out)
+            during = self._warm_write(cut) if self.warm_write else None
+            if during is None:
+                routed = packed(cut.layer, host, cut.rows, out)
+            else:
+                routed = packed(cut.layer, host, cut.rows, out, during=during)
         else:
             hidden, indices, scores = moe.unpack_host_routed_readback(host, cut.rows)
             routed = moe.routed_host_sum(cut.routed, cut.layer, hidden, indices, scores, rows=cut.rows, out=out)

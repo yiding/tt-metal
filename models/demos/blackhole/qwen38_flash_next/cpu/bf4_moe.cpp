@@ -568,9 +568,14 @@ struct Pool {
     }
 
     // Publish j (its work lists must already be published), work on it, return when it is complete.
-    void run(Job* j, bool caller_works = true) {
+    // Publish j and wake the workers (the caller does not work on it; it must call j->wait() before the next call).
+    void start(Job* j) {
         job.store(j, std::memory_order_release);
         if (nthreads > 1) notify();
+    }
+
+    void run(Job* j, bool caller_works = true) {
+        start(j);
         if (nthreads == 1 || caller_works) j->run(0, nthreads);
         j->wait();
     }
@@ -957,9 +962,22 @@ struct Engine {
         return 0;
     }
 
+    bool pending = false;  // an asynchronous call (routed(..., async=true) returned 1) not yet waited for
+
+    // Wait for a pending asynchronous call (no-op otherwise).
+    void finish() {
+        if (pending) {
+            job.wait();
+            pending = false;
+        }
+    }
+
+    // Returns 0 when the call is complete, 1 when `async` started it on the workers only (an idle-caller call, see
+    // g_caller_idle_rows; the caller must finish() before reading `output` or making another call), < 0 on error.
     int routed(int slot, const void* hid, int hdtype, int rows, const void* indices, int idx_dtype,
                const void* scores, int score_dtype, float* output, size_t hstride = HIDDEN, size_t istride = TOPK,
-               size_t sstride = TOPK) {
+               size_t sstride = TOPK, bool async = false) {
+        finish();
         if (slot < 0 || size_t(slot) >= layers.size() || !layers[size_t(slot)].set) {
             error = "layer slot " + std::to_string(slot) + " is not registered";
             return -1;
@@ -984,7 +1002,13 @@ struct Engine {
             if (error.empty()) error = "unsupported indices/scores dtype";
             return rc;
         }
-        pool->run(&job, R > g_caller_idle_rows.load(std::memory_order_relaxed));
+        const bool caller_idle = R <= g_caller_idle_rows.load(std::memory_order_relaxed) && pool->nthreads > 1;
+        if (async && caller_idle) {
+            pool->start(&job);
+            pending = true;
+            return 1;
+        }
+        pool->run(&job, !caller_idle);
         return 0;
     }
 };
@@ -1161,6 +1185,24 @@ int q38_tile_image(const float* src, int rows, int shards, uint16_t* const* dst)
     }
     return 0;
 }
+
+// D13: q38_routed_packed that returns as soon as the workers have the call when it is an idle-caller call (returns 1;
+// the caller does other work, then q38_finish), else runs it to completion (returns 0). Same bits either way.
+int q38_routed_packed_async(void* h, int slot, const uint16_t* bits, int rows, int width, float* out) {
+    auto* eng = static_cast<Engine*>(h);
+    eng->error.clear();
+    if (width < HIDDEN + 2 * TOPK) {
+        g_last_error = "packed readback width " + std::to_string(width) + " < " + std::to_string(HIDDEN + 2 * TOPK);
+        return -2;
+    }
+    const size_t w = size_t(width);
+    const int rc = eng->routed(slot, bits, DT_BF16, rows, bits + HIDDEN + TOPK, DT_U16, bits + HIDDEN, DT_BF16, out,
+                               w, w, w, true);
+    if (rc < 0) g_last_error = eng->error;
+    return rc;
+}
+
+void q38_finish(void* h) { static_cast<Engine*>(h)->finish(); }
 
 void q38_set_prefetch(int tile_rows) { g_prefetch_rows.store(std::max(0, tile_rows)); }
 void q38_set_order(int mode) { g_order_mode.store(mode >= -1 && mode <= 2 ? mode : 0); }

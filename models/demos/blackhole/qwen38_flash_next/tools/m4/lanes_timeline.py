@@ -67,14 +67,14 @@ class _TimedRouted:
         self.counters.per_layer_ns[int(layer)] = self.counters.per_layer_ns.get(int(layer), 0) + elapsed
         return result
 
-    def packed(self, layer, bits, rows, out):
+    def packed(self, layer, bits, rows, out, during=None):
         """The replayer's no-unpack cut (D11), recorded like a call."""
 
         from models.demos.blackhole.qwen38_flash_next.ttnn.hybrid import packed_host_routed
         from models.demos.blackhole.qwen38_flash_next.ttnn.moe import HIDDEN_SIZE, TOP_K
 
         started = time.perf_counter_ns()
-        result = packed_host_routed(self.inner, layer, bits, rows, out)
+        result = packed_host_routed(self.inner, layer, bits, rows, out, during=during)
         elapsed = time.perf_counter_ns() - started
         # D13: only a copy of the ids in the cut; the distinct count is folded in at summary time (as ``record``)
         self.record(int(rows), elapsed, bits.reshape(int(rows), -1)[:, HIDDEN_SIZE + TOP_K : HIDDEN_SIZE + 2 * TOP_K])

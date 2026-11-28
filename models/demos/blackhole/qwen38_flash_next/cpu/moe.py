@@ -72,6 +72,9 @@ def _lib() -> ctypes.CDLL:
         lib.q38_routed.restype = i
         lib.q38_routed_packed.argtypes = [vp, i, vp, i, i, vp]
         lib.q38_routed_packed.restype = i
+        lib.q38_routed_packed_async.argtypes = [vp, i, vp, i, i, vp]
+        lib.q38_routed_packed_async.restype = i
+        lib.q38_finish.argtypes = [vp]
         lib.q38_tile_image.argtypes = [vp, i, i, vp]
         lib.q38_tile_image.restype = i
         lib.q38_set_caller_idle_rows.argtypes = [i]
@@ -434,14 +437,18 @@ class Qwen38CpuMoE:
                     raise ValueError(f"Qwen38CpuMoE.routed failed ({rc}): {self._lib.q38_last_error().decode()}")
         return out
 
-    def routed_packed(self, layer: int, bits: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    def routed_packed(self, layer: int, bits: torch.Tensor, out: torch.Tensor, during=None) -> torch.Tensor:
         """``routed`` straight from a host-routed readback (``ttnn/moe.py`` ``HOST_ROUTED_READBACK_WIDTH`` rows of
         16-bit words: hidden bf16 bits x 2560, scores bf16 bits x 10, expert ids x 10, padding), without unpacking it:
         bitwise the same as ``routed(layer, *unpack_host_routed_readback(bits, rows), out=out)``.
 
         ``bits``: a contiguous CPU int16 / uint16 tensor whose last dimension is the row width (``rows`` = numel /
         width); ``out``: contiguous fp32 ``[rows, 2560]``, written in place and returned. Lean checks only (the decode
-        cut's hot path)."""
+        cut's hot path).
+
+        ``during`` (D13): an optional ``() -> None`` called at most once while the CPU MoE workers compute an idle-caller
+        call (``set_caller_idle_rows``; a single kernel call), on this thread; not called for other calls. The result
+        is the same either way."""
 
         slot = self._slot.get(layer)
         if slot is None:
@@ -455,6 +462,19 @@ class Qwen38CpuMoE:
         with self._lock:
             handle = self._live_handle()
             started = time.perf_counter_ns()
+            if during is not None and 0 < rows <= MAX_ROWS:
+                rc = self._lib.q38_routed_packed_async(handle, slot, bits.data_ptr(), rows, width, out.data_ptr())
+                if rc < 0:
+                    raise ValueError(
+                        f"Qwen38CpuMoE.routed_packed failed ({rc}): {self._lib.q38_last_error().decode()}"
+                    )
+                if rc == 1:
+                    try:
+                        during()
+                    finally:
+                        self._lib.q38_finish(handle)
+                self.last_call_ns = (started, time.perf_counter_ns())
+                return out
             for start in range(0, rows, MAX_ROWS):
                 n = min(MAX_ROWS, rows - start)
                 rc = self._lib.q38_routed_packed(

@@ -389,12 +389,15 @@ class Qwen38HybridRoutedCPU:
         counters.per_layer_ns[layer] = counters.per_layer_ns.get(layer, 0) + elapsed
         return result
 
-    def packed(self, layer: int, bits, rows: int, out) -> torch.Tensor:
+    def packed(self, layer: int, bits, rows: int, out, during=None) -> torch.Tensor:
         """The routed sum straight from a host-routed readback (``Qwen38CpuMoE.routed_packed``: no unpack; bitwise the
-        same as ``self(layer, *unpack_host_routed_readback(bits, rows), out=out)``), timed like a call."""
+        same as ``self(layer, *unpack_host_routed_readback(bits, rows), out=out)``), timed like a call. ``during``: see
+        ``Qwen38CpuMoE.routed_packed`` (called at most once while the workers compute)."""
 
         started = time.perf_counter_ns()
-        result = self.cpu.routed_packed(layer, bits, out)
+        result = self.cpu.routed_packed(layer, bits, out) if during is None else self.cpu.routed_packed(
+            layer, bits, out, during=during
+        )
         elapsed = time.perf_counter_ns() - started
         counters = self.counters
         counters.calls += 1
@@ -404,14 +407,15 @@ class Qwen38HybridRoutedCPU:
         return result
 
 
-def packed_host_routed(routed, layer: int, bits, rows: int, out):
+def packed_host_routed(routed, layer: int, bits, rows: int, out, during=None):
     """The routed sum of a host-routed readback ``bits`` through ``routed``: its ``packed(layer, bits, rows, out)`` when
     it has one (the CPU MoE's no-unpack path), else ``routed(layer, *unpack_host_routed_readback(bits, rows), out=out)``
-    (a wrapper or a torch fallback). Both give the same bits."""
+    (a wrapper or a torch fallback). Both give the same bits. ``during`` (D13) is passed on to ``packed`` (called at
+    most once while the CPU MoE computes); the unpack path does not call it."""
 
     packed = getattr(routed, "packed", None)
     if packed is not None:
-        return packed(layer, bits, rows, out)
+        return packed(layer, bits, rows, out) if during is None else packed(layer, bits, rows, out, during=during)
     from models.demos.blackhole.qwen38_flash_next.ttnn.moe import unpack_host_routed_readback
 
     hidden, indices, scores = unpack_host_routed_readback(bits, rows)
@@ -436,11 +440,11 @@ class Qwen38HybridHostRouted:
     def __call__(self, layer: int, hidden, indices, scores, out=None):
         return self.owner._routed(layer, hidden, indices, scores, out=out)
 
-    def packed(self, layer: int, bits, rows: int, out) -> torch.Tensor:
+    def packed(self, layer: int, bits, rows: int, out, during=None) -> torch.Tensor:
         routed = self.owner.routed
         if routed is None:
             raise RuntimeError(f"MoE layer {layer} is offloaded but no CPU MoE is mapped")
-        return packed_host_routed(routed, layer, bits, rows, out)
+        return packed_host_routed(routed, layer, bits, rows, out, during=during)
 
 
 class Qwen38HybridExperts:

@@ -447,6 +447,35 @@ def test_idle_caller_is_bitwise_the_working_caller(synthetic, rows):
                 cpu.set_caller_idle_rows(moe_module.DEFAULT_CALLER_IDLE_ROWS)
 
 
+@pytest.mark.parametrize("threads", [1, 5])
+@pytest.mark.parametrize("rows", [1, 2, 5])
+def test_packed_during_runs_while_the_workers_compute(synthetic, rows, threads):
+    """D13: ``routed_packed(..., during=)`` calls ``during`` once while the workers compute an idle-caller call (the
+    async start + finish), never for other calls (rows > the idle bound, or the caller alone), and gives the same bits;
+    an exception in ``during`` still waits for the call (the next call is correct)."""
+
+    generator = torch.Generator().manual_seed(370 + rows)
+    indices, scores = _routing(generator, rows, shared=2)
+    synthetic.fill(indices)
+    bits = _readback(torch.randn(rows, 2560, generator=generator), indices, scores, generator)
+    with Qwen38CpuMoE.from_pointers([synthetic.pointers()], threads=threads) as cpu:
+        ref = cpu.routed_packed(0, bits, torch.empty(rows, 2560)).clone()
+        calls = []
+        out = torch.full((rows, 2560), float("nan"))
+        assert cpu.routed_packed(0, bits, out, during=lambda: calls.append(1)) is out
+        assert torch.equal(out, ref)
+        assert calls == ([1] if threads > 1 and rows <= moe_module.DEFAULT_CALLER_IDLE_ROWS else [])
+        if calls:
+
+            def fail():
+                raise RuntimeError("during failed")
+
+            with pytest.raises(RuntimeError, match="during failed"):  # allow-pytest.raises: propagated after the wait
+                cpu.routed_packed(0, bits, torch.empty(rows, 2560), during=fail)
+            again = cpu.routed_packed(0, bits, torch.empty(rows, 2560), during=lambda: None)
+            assert torch.equal(again, ref)
+
+
 def test_packed_readback_contracts(synthetic):
     generator = torch.Generator().manual_seed(9)
     indices, scores = _routing(generator, 2)

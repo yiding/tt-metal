@@ -1533,12 +1533,17 @@ def forward_verify_head(
     *,
     catch_up: bool,
     observer: Callable[[str], Any] | None = None,
+    roots_into: Any = None,
 ) -> Qwen38TTNNVerifyHeadOutput:
     """The verify body up to and including the device accept, for a pass the host decides.
 
     Runs the 48 layers, the final mixer, the per-row argmaxes, ``accept_rows`` and the candidates epilogue, and lands
     the readback row ``[a, t', argmax_0 .. argmax_31 | candidates rows]``. No alignment, no position update: the
     layer-47 residual rows and the sharded logits stay allocated for the tail. Same contract as :func:`forward_verify`.
+
+    ``roots_into`` (D15): a buffer allocated before any capture that the roots are copied into (the output's ``roots``
+    is then that buffer). A root tensor allocated inside the capture lands where an earlier-captured trace keeps its
+    intermediates, so replaying that trace between this head and its tail overwrites the tail's input.
     """
 
     _validate_verify_state(model, verify)
@@ -1600,10 +1605,31 @@ def forward_verify_head(
         rope.deallocate()
         if selectors is not None:
             selectors.deallocate()
+        if roots_into is not None:
+            residual = land_roots(residual, roots_into)
         stage("epilogue")
         return Qwen38TTNNVerifyHeadOutput(readback, residual, logits)
     except BaseException as error:
         model._mark_poisoned("forward_verify_head", processed_layers, error)
+
+
+def allocate_head_roots(model: Qwen38TTNNTextModel, *, label: str = "verify head roots"):
+    """D15: a split head's roots buffer ``[1,4,32,640]`` BF16 hidden-sharded (the layer-47 residual rows' form), to be
+    allocated before any trace capture (``forward_verify_head``'s ``roots_into``)."""
+
+    return _allocate_hidden_sharded_zeros(model.mesh_device, model.mesh_contract, RESIDUAL_ROWS_SHAPE, label=label)
+
+
+def land_roots(residual, roots_into):
+    """``residual`` copied into the persistent ``roots_into`` (the head's last op on them); returns ``roots_into``."""
+
+    if _shape(roots_into) != _shape(residual) or roots_into.dtype != residual.dtype:
+        raise RuntimeError(f"head roots buffer {tensor_metadata(roots_into)} does not hold {tensor_metadata(residual)}")
+    landed = ttnn.copy(residual, roots_into)
+    if landed is not None and _tensor_key(landed) != _tensor_key(roots_into):
+        raise RuntimeError("verify head roots did not land in their persistent buffer")
+    _deallocate(residual)
+    return roots_into
 
 
 def forward_verify_tail(
@@ -1695,12 +1721,13 @@ def capture_verify_head(
     guard: Callable[[str], AbstractContextManager[Any]],
     cq_id: int = 0,
     recorder: Any = None,
+    roots_into: Any = None,
 ) -> tuple[Any, Qwen38TTNNVerifyHeadOutput]:
     with corruptible_allocation_scope(model.mesh_device):
 
         def _body():
             with guard(f"verify head capture catch_up={catch_up}"):
-                return forward_verify_head(model, verify, state, catch_up=catch_up)
+                return forward_verify_head(model, verify, state, catch_up=catch_up, roots_into=roots_into)
 
         trace_id, output = _capture_trace(
             model.mesh_device, cq_id, _body, recorder=recorder, label=f"mtp verify head catch_up={catch_up}"

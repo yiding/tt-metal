@@ -75,6 +75,21 @@ MTP_BATCH_ENV = "QWEN38_MTP_BATCH"
 LANE_TRACE_RESERVE_SHARE = (13, 20)  # 0.65: TP2 67.6 MiB per lane (measured 59.6)
 BATCH_TRACE_RESERVE_SHARE = (1, 2)  # 0.5: TP2 52 MiB per lane (measured 45.2 at B=2)
 LANES_TRACE_RESERVE_ENV = "QWEN38_MTP_LANES_TRACE_RESERVE_MIB"  # override of the lanes' trace reserve (experiments)
+# D15: the split heads' roots (the tail's input) in buffers allocated before any capture (1), or allocated inside the
+# head's capture (0, main's): there they share addresses with intermediates of traces captured earlier (another
+# lane's, the chain's), so a replay of one of those between a head and its tail overwrites the tail's roots (another
+# lane's head in a logits verify that ran its heads first: the MTP layer's rows and the next drafts come out of
+# overwritten roots). Default off (1 changes drafts, so the partitions and later logits move: not bitwise main).
+LANE_DRAFT_FIX_ENV = "QWEN38_MTP_LANE_DRAFT_FIX"
+
+
+def lane_draft_fix_from_env(default: bool = False) -> bool:
+    value = os.environ.get(LANE_DRAFT_FIX_ENV)
+    if value is None or value == "":
+        return default
+    if value not in ("0", "1"):
+        raise ValueError(f"{LANE_DRAFT_FIX_ENV} must be 0 or 1, got {value!r}")
+    return value == "1"
 
 
 def mtp_batch_from_env(default: bool = True) -> bool:
@@ -178,6 +193,7 @@ class Qwen38MTPLane:
     view: Any = None  # paged: the lane's view of the chain's pools (``lane_paged_view``), None for flat caches
     capture_ms: dict[str, float] = field(default_factory=dict)
     owned: bool = False  # a request was imported and not released (a batch pass never rides an owned lane along)
+    head_roots: Any = None  # D15: the split head's roots buffer, allocated before any capture (the fix on)
 
 
 @dataclass
@@ -332,6 +348,8 @@ class Qwen38MTPLaneChain:
         head = mtp_v2.read_verify_head(mtp.head_output, rows=mtp.verify.rows)
         rows = self.sampling.read_full_logits_rows(mtp.head_output.logits).to(torch.float32).clone()
         self.half = Qwen38MTPHalfPass(position, int(token), rows[0].reshape(-1).clone(), tuple(tokens), rows, head)
+        if CLOBBER_CHECK:
+            self._clobber_snapshot = _device_snapshot(mtp.head_output.roots)
         return self.half
 
     @_in_lane_view
@@ -350,6 +368,8 @@ class Qwen38MTPLaneChain:
         segments: dict[str, int] = {}
         decision = host_decision(half, accepted, chosen, mtp.verify.rows)
         self.half = None
+        if CLOBBER_CHECK:
+            _clobber_report(self.lane.index, half.position, self._clobber_snapshot, mtp.head_output.roots)
         mtp_v2.write_verify_decision(model, mtp.verify, decision)
         self._replay(mtp.split_traces.verify_tail)
         self._replay(mtp.split_traces.draft)
@@ -418,7 +438,12 @@ class Qwen38ChainMTPLanes:
     """The chain open's ``lanes`` extension for B MTP lanes (module docstring)."""
 
     def __init__(
-        self, lanes: int, *, batch: bool | None = None, clock_ns: Callable[[], int] = time.perf_counter_ns
+        self,
+        lanes: int,
+        *,
+        batch: bool | None = None,
+        clock_ns: Callable[[], int] = time.perf_counter_ns,
+        draft_fix: bool | None = None,
     ) -> None:
         if isinstance(lanes, bool) or type(lanes) is not int or not 1 <= lanes <= MAX_MTP_LANES:
             raise ValueError(f"the chain's MTP lanes take 1..{MAX_MTP_LANES} lanes (D7), got {lanes!r}")
@@ -430,6 +455,8 @@ class Qwen38ChainMTPLanes:
         self.batch_capture_ms: dict[str, float] = {}
         self.batch_passes = 0
         self.pending_batch: dict[str, Any] | None = None  # W35: a batch head awaiting vLLM's decisions
+        self.draft_fix = lane_draft_fix_from_env() if draft_fix is None else bool(draft_fix)  # D15
+        self.batch_head_roots: Any = None  # D15: the batch head's roots buffer (the fix on)
         self.clock_ns = clock_ns
         self.chain = None
         self.mesh = None
@@ -511,6 +538,8 @@ class Qwen38ChainMTPLanes:
                 ple_early=mtp.ple_early,
             )
             lane = Qwen38MTPLane(index=index, state=state, mtp=bundle, view=view)
+            if self.draft_fix and mtp.sampled:
+                lane.head_roots = mtp_v2.allocate_head_roots(model, label=f"lane {index} verify head roots")
             lane_tensors = self._layout_tensors(state, bundle)
             if len(lane_tensors) != len(chain_pairs):
                 raise Qwen38ChainMTPLanesError(f"lane {index} holds {len(lane_tensors)} tensors, the chain {len(chain_pairs)}")
@@ -528,10 +557,13 @@ class Qwen38ChainMTPLanes:
                 paged_view=self._paged_view,
             )
             ttnn.synchronize_device(mesh)
+            if self.draft_fix and mtp.sampled:
+                self.batch_head_roots = mtp_v2.allocate_head_roots(model, label="batch verify head roots")
             self.dram["batch_allocated_bytes_per_bank"] = _dram_allocated_per_bank(mesh) - before_batch
         self.dram["batch"] = self.batch_enabled
         self.dram["lane_image_bytes_per_device"] = model.generic_lane_layout(chain.state).image_bytes_per_device()
         self.dram["paged"] = self.paged
+        self.dram["draft_fix"] = self.draft_fix
         self.timing["allocate_s"] = (self.clock_ns() - started) / 1e9
 
     def _layout_tensors(self, state, bundle: Qwen38ChainMTP) -> list[Any]:
@@ -580,6 +612,13 @@ class Qwen38ChainMTPLanes:
                 self.batch_enabled = False
                 self.dram["batch"] = False
                 self.dram["batch_warm_fallback"] = True
+        if self.draft_fix:
+            # D15: the roots copy's program (a zero buffer into each roots buffer) compiles here: the captures may not
+            # miss
+            for roots in [lane.head_roots for lane in self.items] + [self.batch_head_roots]:
+                if roots is not None:
+                    source = mtp_v2.allocate_head_roots(self.model, label="roots warm source")
+                    mtp_v2.land_roots(source, roots)
         if self.paged:
             # the pools' block copy (vLLM's prefix rebind, the bench's forks) compiles here (W14b): a zero fill of the
             # null block, which nothing reads as data
@@ -603,6 +642,18 @@ class Qwen38ChainMTPLanes:
             ttnn.synchronize_device(self.mesh)
             self.dram["batch_trace_bytes_per_bank"] = _dram_allocated_per_bank(self.mesh) - before_batch
         self.timing["capture_s"] = (self.clock_ns() - started) / 1e9
+        if CLOBBER_CHECK:
+            addresses = {}
+            for lane in self.items:
+                head = lane.mtp.head_output
+                if head is not None:
+                    addresses[lane.index] = {
+                        "roots": int(head.roots.buffer_address()),
+                        "logits": int(head.logits.tensor.buffer_address()),
+                        "head_readback": int(head.readback.buffer_address()),
+                        "split_readback": int(lane.mtp.split_verify_output.readback.buffer_address()),
+                    }
+            print(json.dumps({"event": "mtp_lane_retained_addresses", "lanes": addresses}), flush=True)
 
     def _capture_lane(self, chain, lane: Qwen38MTPLane, recorder, resident_owner) -> None:
         """The chain's ``capture_segmented_mtp`` (fused and split forms) on the lane's buffers."""
@@ -647,7 +698,10 @@ class Qwen38ChainMTPLanes:
         acknowledge_corruptible(verify_output.readback)
         if target.sampled:
             verify_head, head_output = captured(
-                "verify_head", lambda: mtp_v2.capture_verify_head(model, verify, state, catch_up=False, **common)
+                "verify_head",
+                lambda: mtp_v2.capture_verify_head(
+                    model, verify, state, catch_up=False, roots_into=lane.head_roots, **common
+                ),
             )
             verify_tail, split_output = captured(
                 "verify_tail",
@@ -686,7 +740,13 @@ class Qwen38ChainMTPLanes:
             return segments_module.Qwen38SegmentedReplay(trace, replayer), output
 
         traces = mtp_batch.capture_batch(
-            self.model, batch, paged_view=self._paged_view, guard=guard, recorder=recorder, wrap=wrap
+            self.model,
+            batch,
+            paged_view=self._paged_view,
+            guard=guard,
+            recorder=recorder,
+            wrap=wrap,
+            head_roots=self.batch_head_roots,
         )
         for output in traces.outputs():
             if isinstance(output, mtp_batch.Qwen38TTNNBatchHeadOutput):
@@ -744,9 +804,23 @@ class Qwen38ChainMTPLanes:
             if lane.view is not None:
                 lane.view.page_table.deallocate()  # the lane's table only: the pools are the chain's
                 lane.view = None
+        self._release_uncaptured_roots()  # after the head outputs (a captured head's roots went with them)
         self.items = []
         gc.collect()
         ttnn.synchronize_device(mesh)
+
+    def _release_uncaptured_roots(self) -> None:
+        """D15: a roots buffer whose head was captured is its head output's (released with it); one never captured
+        (a failed open) is released here."""
+
+        batch_roots = self.batch_head_roots
+        if batch_roots is not None and batch_roots.is_allocated():
+            ttnn.deallocate(batch_roots)
+        self.batch_head_roots = None
+        for lane in self.items:
+            if lane.head_roots is not None and lane.head_roots.is_allocated():
+                ttnn.deallocate(lane.head_roots)
+            lane.head_roots = None
 
     # ------------------------------------------------------------------ the runtime
 
@@ -1084,6 +1158,34 @@ class Qwen38ChainMTPLanes:
         lane.owned = False
         if lane.view is not None:
             lane.view.write(())  # its blocks go back to their owner: nothing of the lane reads them
+
+
+CLOBBER_CHECK = os.environ.get("QWEN38_MTP_LANE_CLOBBER_CHECK", "0") == "1"  # D15 diagnostic
+
+
+def _device_snapshot(tensor) -> list[torch.Tensor]:
+    return [ttnn.to_torch(shard).clone() for shard in ttnn.get_device_tensors(tensor)]
+
+
+def _clobber_report(lane: int, position: int, before: list[torch.Tensor], tensor) -> None:
+    """D15 diagnostic: the head's retained roots at the tail against their value right after the head."""
+
+    after = _device_snapshot(tensor)
+    equal = all(torch.equal(a, b) for a, b in zip(before, after))
+    diff = max(float((a.float() - b.float()).abs().max()) for a, b in zip(before, after))
+    print(
+        json.dumps(
+            {
+                "event": "mtp_lane_clobber_check",
+                "lane": lane,
+                "position": int(position),
+                "roots_equal": equal,
+                "max_abs_diff": diff,
+                "address": int(tensor.buffer_address()),
+            }
+        ),
+        flush=True,
+    )
 
 
 def _tensor_key(tensor) -> tuple[str, int]:

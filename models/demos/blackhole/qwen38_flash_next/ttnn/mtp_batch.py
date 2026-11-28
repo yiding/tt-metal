@@ -785,7 +785,12 @@ class Qwen38TTNNBatchHeadOutput:
 
 
 def forward_verify_head_batch(
-    model, batch: Qwen38TTNNMTPBatchState, *, paged_view, observer: Callable[[str], Any] | None = None
+    model,
+    batch: Qwen38TTNNMTPBatchState,
+    *,
+    paged_view,
+    observer: Callable[[str], Any] | None = None,
+    roots_into: Any = None,
 ) -> Qwen38TTNNBatchHeadOutput:
     """``mtp_v2.forward_verify_head(catch_up=False)`` for every lane: the 48 layers, the argmaxes, each lane's
     accept and candidate rows, one readback row of every lane's B=1 head row."""
@@ -841,6 +846,8 @@ def forward_verify_head_batch(
         _deallocate(argmax_row)
         for lane_inputs in inputs:
             lane_inputs.deallocate()
+        if roots_into is not None:  # D15: the roots in a buffer allocated before any capture
+            residual = mtp_v2.land_roots(residual, roots_into)
         stage("epilogue")
         return Qwen38TTNNBatchHeadOutput(row, residual, logits)
     except BaseException as error:
@@ -1186,6 +1193,7 @@ def capture_batch(
     recorder: Any = None,
     wrap: Callable[[str, Callable[[], tuple[Any, Any]]], tuple[Any, Any]] | None = None,
     cq_id: int = 0,
+    head_roots: Any = None,
 ) -> Qwen38TTNNMTPBatchTraces:
     """Capture the batch bodies in order (commit, verify, draft; sampled: head, tail, split draft). ``wrap(name,
     capture)`` wraps each capture (the chain's segmented-expert scope and replay handle); it returns
@@ -1203,7 +1211,8 @@ def capture_batch(
     traces = Qwen38TTNNMTPBatchTraces(commit=commit, verify=verify, draft=draft, verify_output=verify_output)
     if batch.sampled:
         head, head_output = captured(
-            "verify_head", lambda: forward_verify_head_batch(model, batch, paged_view=paged_view)
+            "verify_head",
+            lambda: forward_verify_head_batch(model, batch, paged_view=paged_view, roots_into=head_roots),
         )
         tail, split_output = captured(
             "verify_tail", lambda: forward_verify_tail_batch(model, batch, head_output, paged_view=paged_view)

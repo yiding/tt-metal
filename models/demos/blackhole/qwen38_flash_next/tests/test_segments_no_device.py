@@ -266,6 +266,38 @@ def test_replayer_services_host_routed_cuts_between_segments_and_returns_at_paus
         replayer.run(trace)
 
 
+def test_replayer_cut_trace_records_every_span(fake_ttnn, monkeypatch) -> None:
+    """D13: ``QWEN38_CUT_TRACE=1`` records one ordered timestamp row per host-routed cut (the kernel span from the
+    tool's hook), closed by the next segment's enqueue; the summary gives the spans by row count. Off by default."""
+
+    assert segments.Qwen38SegmentReplayer(object()).cut_trace is None
+    monkeypatch.setenv(segments.CUT_TRACE_ENV, "1")
+    ticks = iter(range(1000, 10**6, 10))
+    recorder = segments.Qwen38SegmentRecorder(mesh_device=object())
+    readbacks = {layer: SimpleNamespace(name=f"rb{layer}") for layer in (4, 9)}
+    routed = lambda layer, hidden, indices, scores, out=None: out.copy_(hidden.float())  # noqa: E731
+    with recorder.capture("decode") as trace:
+        for layer in (4, 9):
+            recorder.host_routed_cut(fake_moe(layer), Qwen38HostRoutedExperts(layer, routed), readbacks[layer])
+    for layer in (4, 9):
+        fake_ttnn.readbacks[id(readbacks[layer])] = packed_readback(
+            torch.zeros((1, HIDDEN_SIZE), dtype=torch.bfloat16), torch.full((1, TOP_K), 0.1), torch.zeros((1, TOP_K))
+        )
+    replayer = segments.Qwen38SegmentReplayer(object(), clock_ns=lambda: next(ticks))
+    replayer.cut_trace_kernel = lambda: (1, 2)
+    replayer.run(trace)
+    records = replayer.cut_trace
+    assert [r[:2] for r in records] == [[4, 1], [9, 1]]
+    index = {name: i for i, name in enumerate(segments.CUT_TRACE_FIELDS)}
+    for record in records:
+        times = [record[index[name]] for name in ("segment_enqueued", "read_issued", "read_done", "routed_done",
+                                                  "image_done", "write_done", "next_enqueued")]  # fmt: skip
+        assert times == sorted(times) and times[0] > 0
+        assert (record[index["kernel_start"]], record[index["kernel_end"]]) == (1, 2)
+    summary = segments.cut_trace_summary(records)
+    assert summary["1"]["cuts"] == 2 and {"read", "write", "handoff", "cut", "image"} <= set(summary["1"])
+
+
 @pytest.mark.parametrize("packed_env", ["", "0"])
 def test_replayer_hands_the_readback_bits_to_a_packed_routed_callable(fake_ttnn, monkeypatch, packed_env) -> None:
     """D11: a cut whose routed callable has ``packed`` gets the readback's bits (no unpack) unless

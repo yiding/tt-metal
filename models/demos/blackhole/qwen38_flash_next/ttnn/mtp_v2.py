@@ -378,7 +378,7 @@ class Qwen38TTNNVerifySplit:
     next_token: Any
     alignment_tokens: Any
     statistics: Any
-    # D21 (QWEN38_MTP_SAMPLED_DRAFTS=1): the split tail's and draft's device draft sampler; None: argmax drafts
+    # D21 (QWEN38_MTP_SAMPLED_DRAFTS, default on; =0 off): the split tail's and draft's device draft sampler; None: argmax drafts
     draft_sampler: Any = None
 
     @classmethod

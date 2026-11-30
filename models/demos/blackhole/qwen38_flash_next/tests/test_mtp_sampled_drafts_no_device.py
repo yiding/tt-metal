@@ -172,7 +172,8 @@ def test_check_draws_and_the_proposal() -> None:
 
 
 def test_switch_and_draft_stream(expect_error) -> None:
-    assert mds.sampled_drafts_from_env({}) is False
+    assert mds.sampled_drafts_from_env({}) is True  # default on since D21b
+    assert mds.sampled_drafts_from_env({mds.SAMPLED_DRAFTS_ENV: ""}) is True
     assert mds.sampled_drafts_from_env({mds.SAMPLED_DRAFTS_ENV: "0"}) is False
     assert mds.sampled_drafts_from_env({mds.SAMPLED_DRAFTS_ENV: "1"}) is True
     with expect_error(ValueError, match=mds.SAMPLED_DRAFTS_ENV):

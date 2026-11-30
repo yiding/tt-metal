@@ -100,7 +100,10 @@ The launcher (`tools/run_qwen38_chat_server.sh`) turns MTP on at depth 4 by defa
 
 The chain also holds the MTP layer and its verify, draft and commit traces. Greedy requests draft through the fused
 verify; on an `--mtp --sampling` server sampled requests draft too, through the split verify, decided per pass by
-exact speculative sampling on the host. `QWEN38_MTP_DEVICE_ACCEPT=1` (default off; needs the split verify) adds a
+exact speculative sampling on the host. The split verify samples its drafts on the device from the drafter's
+distribution and accepts them with speculative sampling (D21; `QWEN38_MTP_SAMPLED_DRAFTS`, default on, `=0` keeps
+argmax drafts with point-mass acceptance; requests with logprobs, penalties or top_k > 32 keep argmax drafts
+either way). `QWEN38_MTP_DEVICE_ACCEPT=1` (default off; needs the split verify) adds a
 form whose acceptance runs on the device. MTP servers sample on the host, so `--device-sampler` with `--mtp` is
 refused. `--mtp-gdn-anchor layer0` re-anchors layer 0's GDN state from the 1-row recurrence. The open checks the
 chain's DRAM growth against the admission's estimate (`/health.mtp.admission`). `QWEN38_MTP_SAMPLED`,

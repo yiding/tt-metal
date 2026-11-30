@@ -3,7 +3,7 @@
 
 """D21: MTP drafts sampled on the device from the drafter's distribution q, for speculative-sampling acceptance.
 
-``QWEN38_MTP_SAMPLED_DRAFTS=1`` (default off) gives every split verify (the host-decided sampled form) a
+``QWEN38_MTP_SAMPLED_DRAFTS`` (default on since D21b; ``=0`` turns it off) gives every split verify (the host-decided sampled form) a
 :class:`Qwen38TTNNDraftSampler`. Its tail and its draft then draw each draft token with the one-program device sampler
 (``fused/sampler_tail``) from the draft row's candidate row (``lm_head.sampling_candidates``): the alignment row ``a``
 for ``d_1``, each draft row for ``d_2 .. d_k``. The host writes the policy (the request's temperature / top-k / top-p)
@@ -59,14 +59,14 @@ DRAFT_STREAM_SALT = 0xD21D_5A3B_9C4E_7F01  # the draft uniforms' splitmix64 stre
 
 
 def sampled_drafts_from_env(environ: Mapping[str, str] | None = None) -> bool:
-    """``QWEN38_MTP_SAMPLED_DRAFTS``: 1 samples the split verify's drafts on the device (D21), 0 / unset keeps the argmax
-    drafts (main's forms, bitwise)."""
+    """``QWEN38_MTP_SAMPLED_DRAFTS``: 1 / unset (the default since D21b) samples the split verify's drafts on the device
+    (D21), 0 keeps the argmax drafts (the pre-D21 forms, bitwise)."""
 
     env = os.environ if environ is None else environ
-    raw = env.get(SAMPLED_DRAFTS_ENV, "0").strip()
+    raw = env.get(SAMPLED_DRAFTS_ENV, "1").strip()
     if raw not in ("0", "1", ""):
         raise ValueError(f"{SAMPLED_DRAFTS_ENV} must be 0 or 1, got {raw!r}")
-    return raw == "1"
+    return raw != "0"
 
 
 def draft_stream_seed(seed: int) -> int:

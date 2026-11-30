@@ -400,7 +400,8 @@ def interleaved_sequence(
     tokens: torch.Tensor, sequence_lens: Any, row: int, end: int, mamba: Any = None, vision: Any = None
 ) -> list[int] | None:
     """Row ``row``'s whole sequence when its prefill runs interleaved (M4 W18: the plugin passed ``sequence_lens``,
-    the row carries no state blocks and no image), else None (the row prefills as before)."""
+    the row carries no state blocks and no ``vision``; T15: callers pass no vision when the runner streams images, so
+    an image prompt interleaves too), else None (the row prefills as before)."""
 
     if sequence_lens is None or mamba is not None or vision is not None:
         return None
@@ -408,6 +409,16 @@ def interleaved_sequence(
     if not end <= total <= tokens.shape[1]:
         raise Qwen38VLLMError(f"sequence length {total} outside the chunk end {end} and tokens {tuple(tokens.shape)}")
     return tokens[row, :total].tolist()
+
+
+def _pads_before(tokens: Sequence[int], common: int) -> tuple[int, ...]:
+    """``out[i]``: the image pads among ``tokens[common:common + i]`` (T15: a piece's slice of an image prompt's
+    features, which hold the images from ``common``)."""
+
+    out = [0]
+    for token in tokens[common:]:
+        out.append(out[-1] + (int(token) == vision_splice.IMAGE_TOKEN_ID))
+    return tuple(out)
 
 
 def row_values_of(values: Any) -> list[int]:
@@ -709,6 +720,12 @@ class Qwen38PartialPrefill:
     chunks: int = 0
     chunked_rows: int = 0
     seconds: float = 0.0
+    # T15: an image prompt's inputs (``qwen38_vllm_vision.Qwen38VLLMVisionInputs``) and the tower's features of its
+    # images from ``common`` (``vision_splice.Qwen38VisionPrompt``, computed at the first chunk), or None (text);
+    # ``pads_before[i]``: the image pads among ``tokens[common:common + i]`` (each piece's slice of the features)
+    vision: Any = None
+    prompt: Any = None
+    pads_before: tuple[int, ...] = ()
 
     def target(self, limit: int) -> int:
         """Where an intermediate chunk ending at ``limit`` stops: the last pass boundary at or below it (the plan's
@@ -771,6 +788,15 @@ class Qwen38VLLMSequence:
     @property
     def position(self) -> int:
         return len(self.session.committed)
+
+    @property
+    def streams_images(self) -> bool:
+        """T15: the chain's prefill runner streams image prompts (``QWEN38_STREAMED_IMAGES``, default on; TP1 / TP2),
+        so an image prompt has pass boundaries and its prefill interleaves like text's. Off (or a chain without the
+        streamed runner): VS4's chunk driver, and an image prompt prefills whole in its last chunk."""
+
+        runner = getattr(self.chain, "prefill_runner", None)
+        return bool(getattr(runner, "stream_images", False))
 
     # -- prefill ----------------------------------------------------------------------------------------
 
@@ -932,6 +958,7 @@ class Qwen38VLLMSequence:
         request: Any = None,
         *,
         block_ids: Sequence[int] | None = None,
+        vision: Any = None,
     ) -> int | None:
         """One vLLM chunk ``[chunk_start, chunk_end)`` of the sequence ``token_ids`` (the whole of it: the plugin's
         ``prefill_reads_whole_sequence``). Returns the residue as :meth:`prefill` does for the chunk that ends the
@@ -946,16 +973,30 @@ class Qwen38VLLMSequence:
         of another request while one is under way is deferred (it computes nothing: its own next chunk catches up
         from its plan's start), unless it ends its sequence, which then prefills and drops the other's progress (that
         request starts over at its next chunk). A prompt whose rows are not chunked (forced steps, or the chunk
-        driver below the streamed cutoff: no pass boundary to stop at) computes everything in its last chunk."""
+        driver below the streamed cutoff: no pass boundary to stop at) computes everything in its last chunk.
+
+        ``vision`` (T15, ``qwen38_vllm_vision.Qwen38VLLMVisionInputs`` of the whole sequence; only when
+        :attr:`streams_images`): an image prompt interleaves like text. The tower runs at its first chunk (the images
+        from the reuse point), each piece gets its slice of the features, and the last chunk sets the request's image
+        spans and MRoPE delta."""
 
         tokens = tuple(int(value) for value in token_ids)
         total = len(tokens)
         if not 0 <= chunk_start < chunk_end <= total:
             raise Qwen38VLLMError(f"prefill chunk [{chunk_start}, {chunk_end}) outside a {total}-token sequence")
         partial = self.partial
-        own = partial is not None and partial.tokens == tokens and partial.chunk_end == chunk_start
+        spans = () if vision is None else vision.spans
+        own = (
+            partial is not None
+            and partial.tokens == tokens
+            and partial.chunk_end == chunk_start
+            and (() if partial.vision is None else partial.vision.spans) == spans
+        )
         if chunk_end == total:
             if own:
+                if vision is not None and partial.vision is not None and vision is not partial.vision:
+                    # the tower ran at the first chunk: its time and image count are the request's (the logs)
+                    vision.tower_s, vision.computed = partial.vision.tower_s, partial.vision.computed
                 return self._finish_partial(partial, request, block_ids)
             if partial is not None:
                 logger.info(
@@ -965,7 +1006,7 @@ class Qwen38VLLMSequence:
                     len(partial.tokens),
                 )
                 self.partial = None  # its state is this prefill's prefix at most; its blocks still hold that prefix
-            return self.prefill(list(tokens), request, None, block_ids=block_ids)
+            return self.prefill(list(tokens), request, vision, block_ids=block_ids)
         if not own and partial is not None:
             logger.info(
                 "qwen38 interleave: chunk [%d, %d) of a %d-token prompt deferred behind the one under way",
@@ -977,7 +1018,7 @@ class Qwen38VLLMSequence:
         started = self.clock()
         try:
             if partial is None:
-                partial = self._begin_partial(tokens, chunk_end, block_ids)
+                partial = self._begin_partial(tokens, chunk_end, block_ids, vision)
             else:
                 self._grow_blocks(partial, block_ids)
             partial.chunk_end = chunk_end
@@ -1031,27 +1072,40 @@ class Qwen38VLLMSequence:
         self.drop_partial()
 
     def _begin_partial(
-        self, tokens: tuple[int, ...], chunk_end: int, block_ids: Sequence[int] | None
+        self, tokens: tuple[int, ...], chunk_end: int, block_ids: Sequence[int] | None, vision: Any = None
     ) -> Qwen38PartialPrefill:
-        """The first chunk's setup, as :meth:`prefill` meets a whole prompt: the reuse rule on the whole sequence,
-        the request's blocks into the chain's table, the reset or snapshot restore."""
+        """The first chunk's setup, as :meth:`prefill` meets a whole prompt: the reuse rule on the whole sequence
+        (an image prompt's spans in the key), the request's blocks into the chain's table, the host tower for the
+        images from the reuse point (before any device work), the reset or snapshot restore."""
 
         session = self.session
         if len(tokens) > session.context_limit:
             raise Qwen38VLLMError(f"prompt of {len(tokens)} tokens exceeds the context limit {session.context_limit}")
         if min(tokens) < 0 or max(tokens) >= TOKENIZER_SIZE:
             raise Qwen38VLLMError(f"prompt ids must be in [0, {TOKENIZER_SIZE}), got {min(tokens)}..{max(tokens)}")
-        if vision_splice.image_lanes(tokens):
+        if vision_splice.image_lanes(tokens) and (vision is None or not self.streams_images):
+            if vision is None and self.streams_images:
+                raise Qwen38VLLMError("the prompt holds image pads but the request carries no image")
             raise Qwen38VLLMError("an image prompt prefills in one chunk")
+        if vision is not None and len(tokens) - 1 < CHUNK_PREFILL_MIN_ROWS:
+            raise Qwen38VLLMError(f"an image prompt of {len(tokens)} tokens is too short for the chunk prefill")
+        spans = () if vision is None else vision.spans
         common, reuse = (0, "reset")
         if self.prefix_reuse and not self.failed and not self.stale:
-            common, reuse = session.reusable_prefix(tokens, ())
-        swap_restore = self._swap_wants(common, reuse, block_ids)
+            common, reuse = session.reusable_prefix(tokens, spans)
+            if common and vision is not None and self._pads_in_single_steps(tokens, common):
+                common, reuse = (0, "reset")
+        # M4 W19: the swap's key is the ids alone, so an image prompt never restores (as in :meth:`prefill`)
+        swap_restore = vision is None and self._swap_wants(common, reuse, block_ids)
         deferred = None
         if block_ids is not None and not swap_restore:
             deferred = self._deferred_pages(common, reuse, block_ids)
             if deferred is None:
                 common, reuse = self._rebind_blocks(common, reuse, block_ids)
+        if vision is not None and self.session.chunk_prefill_rows(len(tokens) - common - 1) < CHUNK_PREFILL_MIN_ROWS:
+            raise Qwen38VLLMError(f"an image prompt's {len(tokens) - common} new tokens are too few for the chunk prefill")
+        # T15: the features of the images this prefill writes (the host tower, before any device work)
+        prompt = None if vision is None else vision.prompt(common)
         snapshot_before = session.snapshot
         self.row_token = None
         restored = None
@@ -1088,6 +1142,9 @@ class Qwen38VLLMSequence:
             chunked=chunked,
             block_ids=None if block_ids is None else tuple(int(b) for b in block_ids),
             deferred=deferred,
+            vision=vision,
+            prompt=prompt,
+            pads_before=_pads_before(tokens, common) if vision is not None else (),
         )
         self.partial = partial
         return partial
@@ -1166,6 +1223,10 @@ class Qwen38VLLMSequence:
         partial.deferred = None
         partial.common, partial.reuse, partial.schedule = 0, "reset", "chunked"
         partial.window, partial.stops, partial.chunked = self._partial_plan(partial.tokens, 0)
+        if partial.vision is not None:
+            # T15: every image from position 0 (the encoder's cache serves those it already computed)
+            partial.prompt = partial.vision.prompt(0)
+            partial.pads_before = _pads_before(partial.tokens, 0)
 
     def _advance_partial(self, partial: Qwen38PartialPrefill, target: int) -> None:
         """The chunked rows from the committed position to ``target`` (a pass boundary of the plan, or its end)."""
@@ -1180,7 +1241,8 @@ class Qwen38VLLMSequence:
             raise Qwen38ChatChainError(f"rows from {position} computed before the reused pages moved")
         tokens = partial.tokens
         result = session._prefill_chunked(
-            tokens[position:target], tokens[target], None, None, window=partial.window
+            tokens[position:target], tokens[target], None, self._piece_vision(partial, position, target),
+            window=partial.window,
         )
         partial.chunked_rows += result.position - position - result.timing.alignment_steps
         if len(session.committed) != target or self.chain.position() != target:
@@ -1188,6 +1250,19 @@ class Qwen38VLLMSequence:
                 f"interleaved piece ended at {self.chain.position()} / committed {len(session.committed)}, "
                 f"expected {target}"
             )
+
+    @staticmethod
+    def _piece_vision(partial: Qwen38PartialPrefill, position: int, target: int) -> Any:
+        """T15: a piece's vision input: the whole prompt's rotary positions and the features of the pads in
+        ``tokens[position:target]``, then the row of ``tokens[target]`` when it is a pad (the piece stops inside an
+        image: the MTP layer's last row reads it). None for text."""
+
+        if partial.prompt is None:
+            return None
+        base, pads = partial.common, partial.pads_before
+        first = pads[position - base]
+        last = pads[target - base] + int(partial.tokens[target] == vision_splice.IMAGE_TOKEN_ID)
+        return replace(partial.prompt, features=partial.prompt.features[first:last])
 
     def _finish_partial(
         self, partial: Qwen38PartialPrefill, request: Any, block_ids: Sequence[int] | None
@@ -1198,10 +1273,13 @@ class Qwen38VLLMSequence:
         session = self.session
         tokens = partial.tokens
         started = self.clock()
+        vision = partial.vision
         try:
             self._grow_blocks(partial, block_ids)
             self._begin(request, prompt_tokens=len(tokens))
-            capture = self._swap_capture(partial.schedule, None)
+            capture = self._swap_capture(partial.schedule, vision)
+            if vision is not None:
+                session.committed_vision = vision.spans  # the snapshot's reuse key (the chat session's order)
             if partial.chunked:
                 self._advance_partial(partial, len(tokens) - 1)
                 capture()
@@ -1219,14 +1297,14 @@ class Qwen38VLLMSequence:
                     f"device position {position} / committed {len(session.committed)} after a {len(tokens)}-token "
                     "interleaved prefill"
                 )
-            self._swap_prompt_end(None)
+            self._swap_prompt_end(vision)
         except BaseException:
             self.failed = True
             self.partial = None
             raise
         self.partial = None
         self.active = True
-        self.rope_delta = 0
+        self.rope_delta = 0 if vision is None else vision.delta
         self.check_first_draw = self.device_draws
         partial.chunks += 1
         partial.seconds += self.clock() - started
@@ -2083,8 +2161,15 @@ class Qwen38ForCausalLM:
         if sampling_params is not None:
             request = sampling_request(Qwen38VLLMSamplingRow.from_params(sampling_params))
         history = tokens[0, :end].tolist()
+        # T15: an interleaved image prompt (the runner streams images) is checked against its whole sequence (a chunk's
+        # placeholders are the whole prompt's) and interleaves like text
+        streamed_whole = None
+        if self.sequence.streams_images and kwargs.get("mamba_state") is None:
+            streamed_whole = interleaved_sequence(tokens, kwargs.get("sequence_lens"), 0, end)
         try:
-            vision = vllm_vision.vision_inputs(history, kwargs, self.vision_encoder)
+            vision = vllm_vision.vision_inputs(
+                history if streamed_whole is None else streamed_whole, kwargs, self.vision_encoder
+            )
         except vllm_vision.Qwen38VLLMVisionError as error:
             raise Qwen38VLLMError(str(error)) from error
         self._note_trace_mode(enable_trace)
@@ -2099,7 +2184,9 @@ class Qwen38ForCausalLM:
                 mamba = vllm_prefix.mamba_row(kwargs["mamba_state"], 0, start=start, end=end)
             except vllm_prefix.Qwen38PrefixCacheError as error:
                 raise Qwen38VLLMError(str(error)) from error
-        whole = interleaved_sequence(tokens, kwargs.get("sequence_lens"), 0, end, mamba, vision)
+        whole = interleaved_sequence(
+            tokens, kwargs.get("sequence_lens"), 0, end, mamba, None if streamed_whole is not None else vision
+        )
         swap = self.sequence.swap
         self.sequence.swap_request = None if swap is None else swap.request_for_slot(0)
         try:
@@ -2112,7 +2199,7 @@ class Qwen38ForCausalLM:
                 )
             else:
                 self.sequence.note_prefill_rows([(whole, start)])
-                residue = self.sequence.prefill_chunk(whole, start, end, request, block_ids=block_ids)
+                residue = self.sequence.prefill_chunk(whole, start, end, request, block_ids=block_ids, vision=vision)
         except vllm_vision.Qwen38VLLMVisionError as error:
             raise Qwen38VLLMError(str(error)) from error
         finally:

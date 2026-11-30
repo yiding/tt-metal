@@ -53,7 +53,9 @@ with MTP (deferred device sampling is not declared).
 **Images** (D22): served, unlike the plain lanes. Each prefill row takes its slice of the plugin's per-request
 multimodal lists (``qwen38_vllm_vision.row_kwargs``) and prefills on the chain as the one-sequence class does (the host
 tower for the images it writes, the image spans in the reuse key, no host swap); an image prompt under interleaving
-takes the whole-prompt route (its intermediate chunks compute nothing, its last chunk prefills it whole). The
+interleaves like text (T15: the runner streams it; the tower at its first chunk, each piece its features' slice), or,
+with ``QWEN38_STREAMED_IMAGES=0``, takes the whole-prompt route (its intermediate chunks compute nothing, its last
+chunk prefills it whole). The
 admission carries the prompt's rotary shift into the lane's position (``import_from_chain(rope_shift=)``: the lane's
 B=1 traces and the batch pass read every RoPE row at ``P - S``); a release and a batch ride return it to 0. The
 prefill returns each row's rope delta; a decode checks vLLM's per-row deltas against each lane's request
@@ -775,9 +777,11 @@ class Qwen38MTPBatchForCausalLM(Qwen38ForCausalLM):
         for row, (history, slot, (request, route), vision) in enumerate(zip(histories, slots, plans, visions)):
             if self.lanes.lane_of(slot) is not None:
                 self.release_request(slot)  # a re-prefill of a request that decodes in a lane: its lane is superseded
-            if vision is not None and wholes is not None:
-                # D22: an image prompt takes the whole-prompt route (as at B=1, where nothing interleaves): its
-                # intermediate chunks compute nothing (no token, no lane); its last chunk prefills the whole prompt
+            interleave_vision = vision is not None and wholes is not None and self.sequence.streams_images
+            if vision is not None and wholes is not None and not interleave_vision:
+                # D22 (QWEN38_STREAMED_IMAGES=0: the chunk driver, no pass boundaries): an image prompt takes the
+                # whole-prompt route: its intermediate chunks compute nothing (no token, no lane); its last chunk
+                # prefills the whole prompt. T15 (streamed images): it interleaves like text (prefill_chunk below).
                 if ends[row] < len(wholes[row]):
                     logger.info(
                         "qwen38 MTP lanes: chunk [%d, %d) of a %d-token image prompt (slot %d): deferred to its last "
@@ -806,9 +810,9 @@ class Qwen38MTPBatchForCausalLM(Qwen38ForCausalLM):
             swap = self.sequence.swap  # M4 W19: the row's staged swap load and armed points
             self.sequence.swap_request = None if swap is None else swap.request_for_slot(slot)
             try:
-                if wholes is not None and vision is None:
+                if wholes is not None and (vision is None or interleave_vision):
                     residue = self.sequence.prefill_chunk(
-                        wholes[row], starts[row], ends[row], request, block_ids=block_ids
+                        wholes[row], starts[row], ends[row], request, block_ids=block_ids, vision=vision
                     )
                 elif block_ids is None:
                     residue = self.sequence.prefill(history, request, vision)

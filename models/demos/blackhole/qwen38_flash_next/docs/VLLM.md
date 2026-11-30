@@ -32,7 +32,9 @@ bash "$MODEL/tools/qwen38_vllm_serve.sh" --tp 2 serve --served-model-name q38fn 
   one of them the null block.
 - **Interleaved prefill.** While another request runs, a prompt is prefilled in chunks of T tokens, with M decode
   steps of the running requests after each chunk. A prompt alone is prefilled whole. The tokens are bitwise those of a
-  whole-prompt prefill.
+  whole-prompt prefill. Image prompts interleave too (T15): the tower runs at the first chunk and each chunk splices
+  its own pads' rows. With `QWEN38_STREAMED_IMAGES=0` (image prompts on the chunk driver) an image prompt's
+  intermediate chunks compute nothing and its last chunk prefills it whole.
 - **Host swap.** At each prompt end the model saves the conversation's state (the GDN/conv/PLE state and the QSA
   blocks under it) to host RAM: a *point*. When a request finishes, its blocks are copied to the host a block per
   step. A later request whose tokens start with a point's tokens (the conversation's next turn) loads the point instead
@@ -47,6 +49,7 @@ bash "$MODEL/tools/qwen38_vllm_serve.sh" --tp 2 serve --served-model-name q38fn 
 | `QWEN38_VLLM_INTERLEAVE` | on at seqs >= 2 | `0` turns the interleaved prefill off: a newcomer's whole prompt then runs before the others' next token. |
 | `QWEN38_VLLM_INTERLEAVE_TOKENS` (T) | 8192 | chunk size: vLLM's `--long-prefill-token-threshold` |
 | `QWEN38_VLLM_INTERLEAVE_DECODE_STEPS` (M) | 1 | decode steps of the running requests after each chunk |
+| `QWEN38_STREAMED_IMAGES` | on | image prompts from the streamed cutoff (1024 rows at TP2) up take the streamed prefill and interleave; `0`: the chunk driver for every image prompt, prefilled whole in its last chunk |
 | live T / M | | with `VLLM_SERVER_DEV_MODE=1`: `curl -X POST :PORT/collective_rpc -d '{"method": "tt_decode_interleave", "kwargs": {"long_prefill_token_threshold": "4096", "decode_steps": "2"}}'` |
 | `host_gib` (in `--kv-transfer-config`) | 32 | host RAM for the swap's entries. It is reserved (allocated and pinned) at start-up. A block takes 53.5 MB of host RAM at TP2 (both cards), and a state 119 MB. |
 | `--speculative-config` MTP 4 | off | MTP drafting, see the README. At seqs 2 the lanes speculate together; logprobs requests speculate too. |
@@ -133,7 +136,8 @@ longer, and later prompts did not re-pin; at 72 GiB the first 1,064-token prompt
   point and stays bitwise its alone reference.
 - **A third conversation** waits in vLLM's queue while two run (`--max-num-seqs 2`). Raising `--max-num-seqs` to 3-4
   shares the same pool.
-- **Images** are served, but a request with an image never loads a host point (it prefills in full).
+- **Images** are served, but a request with an image never loads a host point (it prefills in full), and its prefill
+  saves no prefix-cache states inside the prompt.
 - **Start-up** takes 80-140 s with a warm JIT cache (about 5 minutes with a cold one); the host entries
   (`host_gib`) are reserved and pinned at start-up and stay allocated.
 - **The host swap** refuses vLLM's prefix caching, async scheduling, lane-DP and a second connector at launch.

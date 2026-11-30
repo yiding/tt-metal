@@ -13,8 +13,9 @@
   runner (rope deltas on the first decode after the request set changes): image + text and two images in one prefill
   and staggered, each lane's shift and delta at admission, each lane's tokens the scripted chain's; a text request
   admitted into an image request's freed lane runs at shift 0; a slot remap keeps each request's shift with its lane;
-  a decode's per-row rope deltas must be each lane's request's; an image prompt in interleaved chunks prefills whole
-  at its last chunk; a continuation with the image in its history reuses the chain's prefix without the tower;
+  a decode's per-row rope deltas must be each lane's request's; with ``QWEN38_STREAMED_IMAGES=0`` (the scripted
+  chain has no streaming runner) an image prompt in interleaved chunks prefills whole at its last chunk (T15's
+  default, the interleave, is ``test_t15_image_interleave_no_device``'s); a continuation with the image in its history reuses the chain's prefix without the tower;
 * the frontend guard still refuses images on the plain batched lanes (MTP off) and serves them on the MTP lanes.
 """
 
@@ -377,8 +378,12 @@ def test_no_device_decode_rope_deltas_per_row() -> None:
     mtp_batch.check_lane_rope_deltas([5, 0], {1: owners[1]})  # only live rows are checked
 
 
-def test_no_device_an_image_prompt_in_interleaved_chunks_prefills_whole_at_its_last_chunk() -> None:
+def test_no_device_streamed_images_off_an_image_prompt_in_interleaved_chunks_prefills_whole_at_its_last_chunk() -> None:
+    """D22's route, kept by ``QWEN38_STREAMED_IMAGES=0`` (T15): the chunk driver has no pass boundaries."""
+
     adapter, chain, ext, encoder = make_vision_adapter()
+    chain.prefill_runner = SimpleNamespace(stream_images=False, pass_boundaries=lambda chain, origin, count: None)
+    assert not adapter.sequence.streams_images
     image, items = image_prompt([(1, 4, 6)], seed=10, before=60)
     whole = torch.tensor([image], dtype=torch.int64)
     common = dict(tokens=whole, sampling_params=rows_params([greedy_params()]), empty_slots=[0],

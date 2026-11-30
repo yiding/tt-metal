@@ -357,3 +357,56 @@ def test_accept_pass_falls_back_to_the_point_mass_on_a_mismatched_draft_and_asks
     decision = step.accept_pass(_session(), request, 3, tokens, _head(target_rows, tokens, None, samplable=False))
     assert decision.draft_policy is None and decision.draft_uniforms is None
     assert request.draft_stream.draws == 0
+
+
+# --------------------------------------------------------------------------- D25: the numpy law, N(c) in closed form
+
+
+def test_theta_below_closed_form_equals_the_search():
+    import numpy as np
+
+    rng = np.random.default_rng(23)
+    for trial in range(2000):
+        total = int(rng.integers(1 << 18, 33 << 18)) if trial % 4 else int(rng.integers(2, SCALE))
+        c = np.unique(
+            np.concatenate(
+                [
+                    rng.integers(1, total + 1, 30),
+                    [1, 2, total, max(1, total - 1)],
+                    [1 << e for e in range(1, 24) if (1 << e) <= total],
+                ]
+            )
+        )
+        assert np.array_equal(mds._theta_below_closed(c, total), mds._theta_below(c, total)), (total, c)
+
+
+@pytest.mark.parametrize("policy", POLICIES, ids=lambda p: f"T{p.temperature}-k{p.top_k}-p{p.top_p}-m{p.min_p}")
+def test_numpy_law_equals_the_reference(policy):
+    rows = torch.cat(
+        [_rows(range(60)), _rows(range(60, 80), quantum=0.5), _drafter_rows(range(80, 120)), _tie_row().reshape(1, -1)]
+    )
+    for row in rows:
+        got, ref = mds.draft_law(row, policy), mds.draft_law_reference(row, policy)
+        assert (
+            torch.equal(got.tokens, ref.tokens)
+            and torch.equal(got.counts, ref.counts)
+            and torch.equal(got.starts, ref.starts)
+        )
+
+
+def test_cached_weight_tables_are_the_sampler_tables_and_read_only():
+    import numpy as np
+
+    for temperature in (0.1, 0.6, 1.0, 1.5, 4.0):
+        table = mds._table_weights(temperature)
+        assert table is mds._table_weights(temperature)
+        assert np.array_equal(table, ds.weight_table(temperature).reshape(-1).numpy().astype(np.int64))
+        assert not table.flags.writeable
+
+
+def test_draft_law_with_an_explicit_table_equals_the_cached_one():
+    policy = POLICIES[0]
+    for row in _drafter_rows(range(10)):
+        a = mds.draft_law(row, policy)
+        b = mds.draft_law(row, policy, table=ds.weight_table(policy.temperature))
+        assert torch.equal(a.tokens, b.tokens) and torch.equal(a.counts, b.counts) and torch.equal(a.starts, b.starts)

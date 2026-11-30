@@ -17,7 +17,9 @@ The host's q is the device sampler's law, exactly: :func:`draft_law` counts, for
 prefix sums, ``theta = fp32(u * S)``); ``q(lane) = count / 2**24``, exact in fp32. The same counts give the lane each
 uniform draws, so the host re-derives every draft from its uniform and its row (:func:`check_draws`): a draft the law
 does not predict (never expected) makes the pass fall back to the point-mass acceptance, which is exact for any
-drafts.
+drafts. D25: :func:`draft_law` runs in numpy with N(c) in closed form (:func:`_theta_below_closed`) and the weight
+table cached per temperature; :func:`draft_law_reference` (torch, the binary search :func:`_theta_below`) is the same
+law, kept as the tests' reference and for device-side acceptance work.
 
 The acceptance itself (``speculative_sampling.accept_speculative``: accept ``d_j`` w.p. ``min(1, p_j(d_j) / q_j(d_j))``,
 else ``x ~ norm(max(0, p_j - q_j))``) stays in the host-decided split verify (``qwen38_sampling.accept_pass``).
@@ -101,8 +103,8 @@ class Qwen38DraftLaw:
         n = int(round(float(uniform) * UNIFORM_SCALE))
         if n * 1.0 != float(uniform) * UNIFORM_SCALE or not 0 <= n < UNIFORM_SCALE:
             raise ValueError(f"uniform must be a multiple of 2**-{UNIFORM_BITS} in [0, 1), got {uniform!r}")
-        ends = self.starts + self.counts
-        lane = int(torch.searchsorted(ends, torch.tensor([n], dtype=torch.int64), right=True).item())
+        ends = (self.starts + self.counts).numpy()
+        lane = int(np.searchsorted(ends, n, side="right"))
         return int(self.tokens[min(lane, self.tokens.numel() - 1)])
 
 
@@ -124,10 +126,90 @@ def _theta_below(thresholds: np.ndarray, total: int) -> np.ndarray:
     return low
 
 
-def draft_law(row: torch.Tensor, policy: Qwen38DeviceSamplerPolicy, *, table: torch.Tensor | None = None) -> Qwen38DraftLaw:
+def _theta_below_closed(thresholds: np.ndarray, total: int) -> np.ndarray:
+    """:func:`_theta_below` in closed form (D23 / D25). Every threshold ``c`` is an integer in ``[1, 2**24)`` (a prefix sum of
+    integer table weights; ``total < 2**24``), so ``fp32(x) >= c`` iff ``x > m``, or ``x == m`` when ``c``'s mantissa is
+    even (ties to even), with ``m = (prev_fp32(c) + c) / 2``. ``x = n * total / 2**24``, so with ``B = 2m * 2**24`` (an
+    integer < 2**49: ``prev_fp32(c)`` has at most 24 fraction bits) the first ``n`` with ``fp32(x) >= c`` is
+    ``ceil(B / 2 total)`` (c even) or ``floor(B / 2 total) + 1`` (c odd): one integer division per threshold."""
+
+    c = np.asarray(thresholds, dtype=np.int64)
+    if c.size == 0:
+        return c.copy()
+    if int(c.min()) < 1 or int(c.max()) >= UNIFORM_SCALE or not 1 <= int(total) < UNIFORM_SCALE:
+        return _theta_below(c, total)  # outside the closed form's domain (never for a real row): the search
+    c32 = c.astype(np.float32)
+    prev = np.nextafter(c32, np.float32(-np.inf)).astype(np.float64)
+    b = ((prev + c.astype(np.float64)) * float(UNIFORM_SCALE)).astype(np.int64)
+    d = 2 * int(total)
+    even = (c32.view(np.int32) & 1) == 0
+    n = np.where(even, -((-b) // d), b // d + 1)
+    return np.clip(n, 0, UNIFORM_SCALE)
+
+
+_TABLES: dict[float, np.ndarray] = {}
+
+
+def _table_weights(temperature: float) -> np.ndarray:
+    """``weight_table(temperature)`` as int64 numpy (its entries are integers below 2**19), built once per temperature
+    and shared read only."""
+
+    table = _TABLES.get(float(temperature))
+    if table is None:
+        table = weight_table(temperature).reshape(-1).numpy().astype(np.int64)
+        table.setflags(write=False)
+        _TABLES[float(temperature)] = table
+    return table
+
+
+def draft_law(
+    row: torch.Tensor, policy: Qwen38DeviceSamplerPolicy, *, table: torch.Tensor | None = None
+) -> Qwen38DraftLaw:
+    """The exact law of ``device_sampler_reference`` / ``fused/sampler_tail`` on one host candidate row (fp32
+    ``[ROW_WIDTH]``) under a sampled ``policy`` (no presence penalty), in numpy (D25): the arithmetic of
+    :func:`draft_law_reference` (rank by value then id, table weights, top-k / top-p / min-p, ``theta = fp32(u * S)``)
+    with N(c) in closed form; equal to it lane for lane (tests). ``table`` (FP32 ``weight_table``) overrides the
+    cached table."""
+
+    if policy.greedy:
+        raise ValueError("the greedy policy has no draft law (the drafts are the argmaxes)")
+    if policy.presence_penalty != 0:
+        raise ValueError("draft sampling takes no presence penalty")
+    weights_table = _table_weights(policy.temperature) if table is None else table.reshape(-1).numpy().astype(np.int64)
+    packs = row.reshape(-1).to(torch.float32).numpy().reshape(TP_SIZE, 2, SAMPLING_CANDIDATES_PER_DEVICE)
+    values = packs[:, 0].reshape(-1)
+    ids = packs[:, 1].reshape(-1).astype(np.int64)
+    order = np.lexsort((ids, -values))  # value descending, then id ascending (the reference's two stable sorts)
+    s_sorted, g_sorted = values[order], ids[order]
+    delta = (s_sorted - s_sorted[0]) * np.float32(-float(DELTA_GRID))
+    index = np.clip(np.floor(delta), 0.0, float(TABLE_SIZE - 1)).astype(np.int64)
+    weights = weights_table[index]  # fancy indexing: a copy
+    weights[policy.top_k :] = 0
+    inclusive = np.cumsum(weights)
+    exclusive = inclusive - weights
+    tau = np.float32(policy.top_p) * np.float32(inclusive[policy.top_k - 1])
+    k_p = int(np.count_nonzero(exclusive.astype(np.float32) <= tau))
+    k_m = int(np.count_nonzero(weights.astype(np.float32) >= np.float32(policy.min_weight)))
+    kept = min(k_p, k_m)
+    if kept < 1:
+        raise AssertionError(f"kept prefix {kept}: lane 0 always has the full weight")
+    total = int(inclusive[kept - 1])
+    below = np.empty(kept + 1, dtype=np.int64)
+    below[0] = 0
+    if kept > 1:
+        below[1:kept] = _theta_below_closed(inclusive[: kept - 1], total)
+    below[kept] = UNIFORM_SCALE
+    tokens = torch.from_numpy(g_sorted[:kept].copy())
+    return Qwen38DraftLaw(tokens, torch.from_numpy(np.diff(below)), torch.from_numpy(below[:kept].copy()))
+
+
+def draft_law_reference(
+    row: torch.Tensor, policy: Qwen38DeviceSamplerPolicy, *, table: torch.Tensor | None = None
+) -> Qwen38DraftLaw:
     """The exact law of ``device_sampler_reference`` / ``fused/sampler_tail`` on one host candidate row (fp32
     ``[ROW_WIDTH]``) under a sampled ``policy`` (no presence penalty): the same rank, table weights, filters and
-    ``theta = fp32(u * S)``, with ``u`` ranging over the 2**24 draws."""
+    ``theta = fp32(u * S)``, with ``u`` ranging over the 2**24 draws. The D21 form (torch, N(c) by binary search):
+    the reference :func:`draft_law` is tested against."""
 
     if policy.greedy:
         raise ValueError("the greedy policy has no draft law (the drafts are the argmaxes)")
@@ -173,8 +255,7 @@ class Qwen38DraftProposal:
     uniforms: tuple[float, ...]
 
     def laws(self) -> list[Qwen38DraftLaw]:
-        table = weight_table(self.policy.temperature)
-        return [draft_law(self.rows[j], self.policy, table=table) for j in range(self.rows.shape[0])]
+        return [draft_law(self.rows[j], self.policy) for j in range(self.rows.shape[0])]
 
 
 def check_draws(laws: Sequence[Qwen38DraftLaw], uniforms: Sequence[float], drafts: Sequence[int]) -> list[int]:
@@ -255,6 +336,8 @@ class Qwen38TTNNDraftSampler:
     mesh_device: Any = field(repr=False, default=None)
     written_accept: int | None = None
     passes_sampled: int = 0
+    # D25: the q_index host tensors by accepted count (built once each, copied on a change of a)
+    q_index_host: dict[int, Any] = field(default_factory=dict, repr=False)
 
     @classmethod
     def allocate(cls, mesh_device, *, drafts: int, pass_row_width: int) -> "Qwen38TTNNDraftSampler":
@@ -351,11 +434,15 @@ class Qwen38TTNNDraftSampler:
             ttnn.from_torch(row, dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=replicate), self.uniforms
         )
         if accepted != self.written_accept:
-            index = (torch.arange(ROW_WIDTH, dtype=torch.int32) + int(accepted) * ROW_WIDTH).reshape(1, 1, 1, ROW_WIDTH)
-            ttnn.copy_host_to_device_tensor(
-                ttnn.from_torch(index, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=replicate),
-                self.q_index,
-            )
+            host_index = self.q_index_host.get(int(accepted))
+            if host_index is None:
+                index = (torch.arange(ROW_WIDTH, dtype=torch.int32) + int(accepted) * ROW_WIDTH).reshape(
+                    1, 1, 1, ROW_WIDTH
+                )
+                host_index = self.q_index_host[int(accepted)] = ttnn.from_torch(
+                    index, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=replicate
+                )
+            ttnn.copy_host_to_device_tensor(host_index, self.q_index)
             self.written_accept = int(accepted)
         self.passes_sampled += 1
 
@@ -381,6 +468,7 @@ class Qwen38TTNNDraftSampler:
             self.rest_lanes,
         ):
             ttnn.deallocate(tensor)
+        self.q_index_host.clear()
         _release_history(self.mesh_device)
 
     # -- device ops (inside the captured tail and draft)
@@ -480,6 +568,7 @@ __all__ = [
     "Qwen38TTNNDraftSampler",
     "check_draws",
     "draft_law",
+    "draft_law_reference",
     "draft_stream_seed",
     "proposal_for",
     "sampled_drafts_from_env",

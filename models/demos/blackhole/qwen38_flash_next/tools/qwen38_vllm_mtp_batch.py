@@ -1364,7 +1364,14 @@ class Qwen38MTPBatchForCausalLM(Qwen38ForCausalLM):
                 adapter_counters=dict(self.counters),
             )
             stats = owner.driver.stats.summary()
-            logger.info("qwen38 MTP lane request (slot %d): %s, MTP %s", int(slot), summary, stats)
+            request = owner.request
+            if request is not None and request.mtp_drafting == "drafted":  # D21: the sampled counters, as at B=1
+                logger.info(
+                    "qwen38 MTP lane request (slot %d): %s, MTP %s, sampled %s",
+                    int(slot), summary, stats, request.mtp.as_dict(),
+                )  # fmt: skip
+            else:
+                logger.info("qwen38 MTP lane request (slot %d): %s, MTP %s", int(slot), summary, stats)
 
     def _dump_mtp_rows(self, slot: int, out_dir: str) -> None:
         """D15 diagnostic: the MTP layer's paged KV rows around the request's first decode position (its prompt end),

@@ -47,8 +47,17 @@ generic, verify and draft states and its own captured B=1 pass-loop traces.
   points the lane at the null block. The chain's prefix reuse follows the batched class's rule (W14b,
   ``qwen38_vllm_batch``): the chain's last prefill's blocks are reused only while they still hold it.
 
-Refused at B > 1 as with MTP off (W15): penalties and images (the frontend guard and again at prefill), grammars and
-token filters with MTP (deferred device sampling is not declared).
+Refused at B > 1 as with MTP off (W15): penalties (the frontend guard and again at prefill), grammars and token filters
+with MTP (deferred device sampling is not declared).
+
+**Images** (D22): served, unlike the plain lanes. Each prefill row takes its slice of the plugin's per-request
+multimodal lists (``qwen38_vllm_vision.row_kwargs``) and prefills on the chain as the one-sequence class does (the host
+tower for the images it writes, the image spans in the reuse key, no host swap); an image prompt under interleaving
+takes the whole-prompt route (its intermediate chunks compute nothing, its last chunk prefills it whole). The
+admission carries the prompt's rotary shift into the lane's position (``import_from_chain(rope_shift=)``: the lane's
+B=1 traces and the batch pass read every RoPE row at ``P - S``); a release and a batch ride return it to 0. The
+prefill returns each row's rope delta; a decode checks vLLM's per-row deltas against each lane's request
+(:func:`check_lane_rope_deltas`).
 """
 
 from __future__ import annotations
@@ -62,9 +71,9 @@ from typing import Any, Sequence
 
 import torch
 
-from models.demos.blackhole.qwen38_flash_next import vision_splice
 from models.demos.blackhole.qwen38_flash_next.chat import TOKENIZER_SIZE, VOCAB_SIZE
 from models.demos.blackhole.qwen38_flash_next.tools import qwen38_sampling as sampling_step
+from models.demos.blackhole.qwen38_flash_next.tools import qwen38_vllm_vision as vllm_vision
 from models.demos.blackhole.qwen38_flash_next.tools.qwen38_chat_session import Qwen38ChatChainError
 from models.demos.blackhole.qwen38_flash_next.tools.qwen38_vllm import (
     Qwen38ForCausalLM,
@@ -78,7 +87,6 @@ from models.demos.blackhole.qwen38_flash_next.tools.qwen38_vllm import (
 from models.demos.blackhole.qwen38_flash_next.tools.qwen38_vllm_batch import (
     MAX_BATCH,
     batch_request_refusal,
-    image_input_present,
     interleaved_rows,
     row_values,
     sampling_row,
@@ -363,6 +371,8 @@ class Qwen38MTPLaneOwner:
     request: Any = None
     prompt_tokens: int = 0
     block_ids: tuple = ()  # paged: the request's vLLM block ids (its lane's table)
+    rope_delta: int = 0  # D22: the request's MRoPE delta (0 for text), what vLLM's decode rope deltas must carry
+    rope_shift: int = 0  # D22: the rotary shift its lane's position carries (0 for text)
     admission: dict = field(default_factory=dict)
     timing: Qwen38StepTiming = field(default_factory=Qwen38StepTiming)
     steps: int = 0
@@ -373,7 +383,9 @@ class Qwen38MTPLaneOwner:
 
 class Qwen38MTPLanes:
     """The vLLM slot -> lane bookkeeping over the chain's MTP lanes extension (``Qwen38ChainMTPLanes``, or the
-    no-device tests' stand-in: ``lanes``, ``lane(i).chain``, ``import_from_chain(i, position)``, ``release(i)``)."""
+    no-device tests' stand-in: ``lanes``, ``lane(i).chain``, ``import_from_chain(i, position, rope_shift=)``,
+    ``release(i)``). A slot remap moves only the slot -> lane map: each request's rotary shift stays in its lane's
+    position and its rope delta with its owner."""
 
     def __init__(self, ext: Any, *, drafts: int = MTP_DEPTH, clock: Any = time.perf_counter) -> None:
         self.ext = ext
@@ -452,10 +464,19 @@ class Qwen38MTPLanes:
         self.last_moves = None
 
     def admit(
-        self, slot: int, sequence: Any, *, request: Any = None, block_ids: Sequence[int] | None = None
+        self,
+        slot: int,
+        sequence: Any,
+        *,
+        request: Any = None,
+        block_ids: Sequence[int] | None = None,
+        rope_shift: int = 0,
+        rope_delta: int = 0,
     ) -> Qwen38MTPLaneOwner:
         """The chain's state after ``sequence``'s prefill into a free lane for vLLM slot ``slot`` (paged: the request's
-        ``block_ids``, default the chain's table, become the lane's table)."""
+        ``block_ids``, default the chain's table, become the lane's table). D22: ``rope_shift`` (an image prompt's
+        rotary shift, ``qwen38_vllm_vision.admission_rope_shift``; 0 for text) goes with the state into the lane's
+        position; ``rope_delta`` (the prompt's MRoPE delta) is what the request's decode rope deltas must carry."""
 
         if self.lane_of(slot) is not None:
             raise Qwen38VLLMError(f"slot {slot} already decodes in lane {self.slot_lane[slot]}")
@@ -467,9 +488,9 @@ class Qwen38MTPLanes:
             block_ids = sequence.chain.built_target.model.paged_chain.page_table.block_ids
         try:
             if self.paged:
-                moved = self.ext.import_from_chain(lane, position, block_ids)
+                moved = self.ext.import_from_chain(lane, position, block_ids, rope_shift=int(rope_shift))
             else:
-                moved = self.ext.import_from_chain(lane, position)
+                moved = self.ext.import_from_chain(lane, position, rope_shift=int(rope_shift))
         except BaseException:
             self.failed = True
             raise
@@ -485,8 +506,12 @@ class Qwen38MTPLanes:
             request=request,
             prompt_tokens=position,
             block_ids=tuple(int(b) for b in block_ids) if self.paged else (),
+            rope_delta=int(rope_delta),
+            rope_shift=int(rope_shift),
             admission=dict(moved, lane=lane, position=position),
         )
+        if rope_shift or rope_delta:
+            owner.admission.update(rope_shift=int(rope_shift), rope_delta=int(rope_delta))
         owner.admission["admit_s"] = round(self.clock() - started, 4)
         self.owners[lane] = owner
         self.slot_lane[slot] = lane
@@ -599,6 +624,22 @@ class Qwen38MTPLanes:
         return owner
 
 
+def check_lane_rope_deltas(rope_deltas_all_users: Any, owners: dict[int, Qwen38MTPLaneOwner]) -> None:
+    """D22, ``check_rope_deltas`` per row: the plugin's decode rope deltas (None between steps of the same requests;
+    else one per row, in the row order the slot remap gave) must be each live row's request delta, the prefill's,
+    whose rotary shift its lane's position carries (0 for text). Rows past the list (padding) are not checked."""
+
+    if rope_deltas_all_users is None:
+        return
+    deltas = [int(delta) for delta in torch.as_tensor(rope_deltas_all_users).reshape(-1).tolist()]
+    for row, owner in sorted(owners.items()):
+        if row < len(deltas) and deltas[row] != owner.rope_delta:
+            raise Qwen38VLLMError(
+                f"decode rope delta {deltas[row]} of row {row} (slot {owner.slot}, lane {owner.lane}) vs its request's "
+                f"{owner.rope_delta} (the lane's device position carries the prefill's rotary shift {owner.rope_shift})"
+            )
+
+
 def _row_block(values: Any, name: str, rows: int, width: int) -> list[list[int]]:
     tensor = torch.as_tensor(values)
     if tensor.dim() == 1 and width == 1:
@@ -706,26 +747,53 @@ class Qwen38MTPBatchForCausalLM(Qwen38ForCausalLM):
         for start, end in zip(starts, ends):
             if not 0 <= start < end <= tokens.shape[1]:
                 raise Qwen38VLLMError(f"prefill span [{start}, {end}) outside tokens {tuple(tokens.shape)}")
-        if any(image_input_present(kwargs.get(key)) for key in ("pixel_values", "image_grid_thw")):
-            raise Qwen38VLLMError(batch_request_refusal(None, has_images=True))
         histories = [tokens[row, : ends[row]].tolist() for row in range(rows)]
-        plans = []
+        wholes = interleaved_rows(tokens, kwargs, ends)
+        plans, visions = [], []
         for row, history in enumerate(histories):
-            if vision_splice.image_lanes(history):
-                raise Qwen38VLLMError(batch_request_refusal(None, has_images=True))
             if sampling_params is not None:
                 why = batch_request_refusal(sampling_row(sampling_params, row))
                 if why is not None:
                     raise Qwen38VLLMError(why)
             plans.append(self._row_request(sampling_params, row))
+            # D22: the row's images (its slice of the plugin's per-request multimodal lists), checked against its
+            # whole sequence (an interleaved chunk's placeholders are the whole prompt's); the tower runs at its prefill
+            try:
+                visions.append(
+                    vllm_vision.vision_inputs(
+                        history if wholes is None else wholes[row],
+                        vllm_vision.row_kwargs(kwargs, row, rows),
+                        self.vision_encoder,
+                    )
+                )
+            except vllm_vision.Qwen38VLLMVisionError as error:
+                raise Qwen38VLLMError(f"prefill row {row}: {error}") from error
         self._note_trace_mode(enable_trace)
-        wholes = interleaved_rows(tokens, kwargs, ends)
         if wholes is not None:
             self.sequence.note_prefill_rows(list(zip(wholes, starts)))
-        outputs = []
-        for row, (history, slot, (request, route)) in enumerate(zip(histories, slots, plans)):
+        outputs, deltas = [], []
+        for row, (history, slot, (request, route), vision) in enumerate(zip(histories, slots, plans, visions)):
             if self.lanes.lane_of(slot) is not None:
                 self.release_request(slot)  # a re-prefill of a request that decodes in a lane: its lane is superseded
+            if vision is not None and wholes is not None:
+                # D22: an image prompt takes the whole-prompt route (as at B=1, where nothing interleaves): its
+                # intermediate chunks compute nothing (no token, no lane); its last chunk prefills the whole prompt
+                if ends[row] < len(wholes[row]):
+                    logger.info(
+                        "qwen38 MTP lanes: chunk [%d, %d) of a %d-token image prompt (slot %d): deferred to its last "
+                        "chunk (an image prompt prefills whole)",
+                        starts[row], ends[row], len(wholes[row]), slot,
+                    )  # fmt: skip
+                    outputs.append(intermediate_output(route))
+                    deltas.append(0)
+                    continue
+                if self.sequence.partial is not None:
+                    logger.info(
+                        "qwen38 interleave: an image prompt prefills over the one under way (%d of %d tokens "
+                        "computed): that one starts over at its next chunk",
+                        len(self.sequence.session.committed), len(self.sequence.partial.tokens),
+                    )  # fmt: skip
+                    self.sequence.partial = None  # prefill_chunk's rule for a prompt ending in its chunk
             started = time.perf_counter()
             block_ids = None
             if self.paged:
@@ -738,14 +806,16 @@ class Qwen38MTPBatchForCausalLM(Qwen38ForCausalLM):
             swap = self.sequence.swap  # M4 W19: the row's staged swap load and armed points
             self.sequence.swap_request = None if swap is None else swap.request_for_slot(slot)
             try:
-                if wholes is not None:
+                if wholes is not None and vision is None:
                     residue = self.sequence.prefill_chunk(
                         wholes[row], starts[row], ends[row], request, block_ids=block_ids
                     )
                 elif block_ids is None:
-                    residue = self.sequence.prefill(history, request, None)
+                    residue = self.sequence.prefill(history, request, vision)
                 else:
-                    residue = self.sequence.prefill(history, request, None, block_ids=block_ids)
+                    residue = self.sequence.prefill(history, request, vision, block_ids=block_ids)
+            except vllm_vision.Qwen38VLLMVisionError as error:
+                raise Qwen38VLLMError(str(error)) from error
             finally:
                 self.sequence.prefix_reuse = reuse
                 self.sequence.swap_request = None
@@ -762,6 +832,7 @@ class Qwen38MTPBatchForCausalLM(Qwen38ForCausalLM):
                         # handed one of them clears the reuse at the request's next chunk)
                         self.chain_blocks = tuple(deferred)
                 outputs.append(intermediate_output(route))
+                deltas.append(0)
                 continue
             if route == "greedy":
                 output = torch.tensor([[self.sequence.read_token()]], dtype=torch.int32)
@@ -771,13 +842,21 @@ class Qwen38MTPBatchForCausalLM(Qwen38ForCausalLM):
                 output = self.sequence.read_logits(residue)
             prefill_s = time.perf_counter() - started
             record = self.sequence.last_prefill
+            rope_delta = int(self.sequence.rope_delta)  # the prompt's MRoPE delta (0 for text)
+            rope_shift = vllm_vision.admission_rope_shift(vision, len(self.sequence.session.committed))
+            if vision is not None:
+                self._log_vision(history, vision, record)
             self.sequence.release()  # the chain holds no request: the lane decodes it from here
-            owner = self.lanes.admit(slot, self.sequence, request=request, block_ids=block_ids)
+            owner = self.lanes.admit(
+                slot, self.sequence, request=request, block_ids=block_ids, rope_shift=rope_shift, rope_delta=rope_delta
+            )
             if self.paged:
                 self.chain_owner, self.chain_blocks, self.chain_blocks_clobbered = owner, tuple(block_ids), False
             owner.timing.prefill_s = prefill_s
             owner.timing.last_return = time.perf_counter()
             owner.admission.update(prefill_s=round(prefill_s, 4), reuse=record.reuse, reused=record.prefix_reused)
+            if vision is not None:
+                owner.admission.update(images=len(vision.images), tower_s=round(vision.tower_s, 4))
             logger.info(
                 "qwen38 MTP lane admission: slot %d, %d tokens (%s %d reused), route %s, prefill %.3f s, %s",
                 slot,
@@ -789,12 +868,13 @@ class Qwen38MTPBatchForCausalLM(Qwen38ForCausalLM):
                 owner.admission,
             )
             outputs.append(output)
+            deltas.append(rope_delta)
         if sampling_params is None:
             out = torch.cat([output.reshape(1, 1, VOCAB_SIZE) for output in outputs], dim=0)
         else:
             out = torch.cat([output.reshape(1, 1) for output in outputs], dim=0)
         if self.mrope:
-            return out, torch.zeros(rows, dtype=torch.long)
+            return out, torch.tensor(deltas, dtype=torch.long)  # D22: each row's delta (0 for text)
         return out
 
     # -- decode
@@ -883,10 +963,6 @@ class Qwen38MTPBatchForCausalLM(Qwen38ForCausalLM):
         positions = [values[0] for values in _row_block(start_pos, "start_pos", rows, width)]
         valid = [0] * rows if num_valid_drafts is None else row_values(num_valid_drafts, "num_valid_drafts", rows)
         counts = [1] * rows if accepted_counts is None else row_values(accepted_counts, "accepted_counts", rows)
-        if rope_deltas_all_users is not None:
-            deltas = row_values(rope_deltas_all_users, "rope_deltas_all_users")
-            if any(deltas[row] for row in range(min(rows, len(deltas))) if positions[row] >= 0):
-                raise Qwen38VLLMError(f"nonzero rope deltas {deltas} on the MTP lanes (text only)")
         self.lanes.apply_remap(None if slot_remap is None else row_values(slot_remap, "slot_remap"))
         live = [row for row in range(rows) if positions[row] >= 0]
         if not live:
@@ -899,6 +975,7 @@ class Qwen38MTPBatchForCausalLM(Qwen38ForCausalLM):
             if not 0 <= valid[row] <= drafts:
                 raise Qwen38VLLMError(f"row {row}: num_valid_drafts {valid[row]} outside [0, {drafts}]")
             owners[row] = owner
+        check_lane_rope_deltas(rope_deltas_all_users, owners)
         kinds = {row: self._row_kind(owners[row], sampling_params, row) for row in live}
         if self.paged:
             if page_table is None:

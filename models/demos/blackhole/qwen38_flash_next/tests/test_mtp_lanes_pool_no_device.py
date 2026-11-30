@@ -147,7 +147,7 @@ def paged_extension(monkeypatch, lanes: int = 2, position: int = 300):
     ext.model = SimpleNamespace(paged_chain=SimpleNamespace(paging=p, page_table=chain_table))
     ext.chain = SimpleNamespace(state=SimpleNamespace(position=SimpleNamespace(read=lambda: position)))
     copies = []
-    monkeypatch.setattr(ext, "_copy_into", lambda lane, *, position: copies.append((lane.index, position)))
+    monkeypatch.setattr(ext, "_copy_into", lambda lane, *, position, rope_shift=0: copies.append((lane.index, position)))
     monkeypatch.setattr(mtp_lanes.ttnn, "synchronize_device", lambda mesh: None)
     for index in range(lanes):
         table = FakeTable(p)
@@ -207,9 +207,9 @@ class FakePagedMTPLanes(FakeMTPLanes):
         self.uploads = 0
         self.syncs: list[tuple] = []
 
-    def import_from_chain(self, index, position, block_ids=None):
+    def import_from_chain(self, index, position, block_ids=None, *, rope_shift=0):
         assert block_ids is not None, "a paged admission names the request's blocks"
-        moved = super().import_from_chain(index, position)
+        moved = super().import_from_chain(index, position, rope_shift=rope_shift)
         assert len(block_ids) * PAGE >= position + 1
         self.tables[index] = tuple(block_ids)
         self.uploads += 1

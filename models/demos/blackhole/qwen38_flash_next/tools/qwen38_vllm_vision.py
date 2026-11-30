@@ -215,6 +215,40 @@ class Qwen38VLLMVisionInputs:
         )
 
 
+ROW_FIELDS = MM_FIELDS + ("pixel_values_videos",)  # the per-request lists vision_inputs reads
+
+
+def row_kwargs(kwargs: Mapping[str, Any], row: int, rows: int) -> dict[str, Any]:
+    """Row ``row``'s multimodal kwargs of a batched prefill (D22, the MTP lanes) as one request's: the plugin passes
+    each field as a list over the step's ``rows`` requests (``_gather_multi_modal_inputs``: None for a text request,
+    else one value per item), so each field becomes the one-request list ``[values[row]]`` :func:`vision_inputs`
+    reads. Fields absent (or None) stay absent."""
+
+    if not 0 <= row < rows:
+        raise Qwen38VLLMVisionError(f"row {row} outside a prefill of {rows} rows")
+    out: dict[str, Any] = {}
+    for key in ROW_FIELDS:
+        values = kwargs.get(key)
+        if values is None:
+            continue
+        values = list(values)
+        if len(values) != rows:
+            raise Qwen38VLLMVisionError(f"{key} holds {len(values)} requests for a prefill of {rows} rows")
+        out[key] = [values[row]]
+    return out
+
+
+def admission_rope_shift(vision: "Qwen38VLLMVisionInputs | None", position: int) -> int:
+    """The rotary shift the device position carries after a prefill of ``position`` tokens (0 for text): the chunk
+    prefill's hand-off value ``min(shift_at(P), P & ~3)`` (``streamed_prefill`` / ``qwen38_prefill_driver``; the
+    forced tail after it is plain text, so the shift is the prompt end's)."""
+
+    if vision is None:
+        return 0
+    position = int(position)
+    return min(vision.positions.shift_at(position), position & ~3)
+
+
 def _request_items(kwargs: Mapping[str, Any], key: str) -> list[Any] | None:
     """The one request's per-item list of ``key`` (None: the request has no items, or the field is absent)."""
 

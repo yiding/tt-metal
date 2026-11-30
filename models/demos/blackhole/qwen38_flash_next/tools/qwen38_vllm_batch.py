@@ -59,7 +59,7 @@ request in its lane; the flat lanes always do (their KV would have to move).
 Refused for B > 1 (at the frontend through :func:`install_request_guard`, and again at prefill): presence and
 frequency penalties, images, and a device-routed sampled row the device sampler cannot serve (temperature above its
 table). ``--max-num-seqs`` above 1 together with vLLM's ``mtp`` method builds the MTP lanes' class instead (W20,
-``qwen38_vllm_mtp_batch``).
+``qwen38_vllm_mtp_batch``), which serves images (D22).
 """
 
 from __future__ import annotations
@@ -156,10 +156,29 @@ def batch_request_refusal(params: Any, *, has_images: bool = False) -> str | Non
         )
     if has_images:
         return (
-            "image input is not served with --max-num-seqs > 1 on Qwen3.8 (the batched decode lanes carry no rotary "
-            "shift yet): use a --max-num-seqs 1 server for image prompts"
+            "image input is not served with --max-num-seqs > 1 on Qwen3.8 without MTP (the plain batched decode lanes "
+            "carry no rotary shift): use a --max-num-seqs 1 server, or the MTP lanes launch (--speculative-config "
+            "mtp), for image prompts"
         )
     return None
+
+
+def frontend_request_refusal(config: Any, processed_inputs: Any, params: Any) -> str | None:
+    """The frontend guard's decision for one request on the launch ``config`` (None: served). Only a launch of this
+    architecture with ``max_num_seqs`` > 1 refuses anything: penalties; images on the plain lanes (MTP off), which
+    carry no rotary shift (D22: the MTP lanes serve images, each lane carrying its prompt's shift); with MTP, the
+    controls :func:`speculative_batch_request_refusal` names."""
+
+    if not launch_is_batched(config):
+        return None
+    if not hasattr(params, "presence_penalty"):  # pooling params: not served by this model anyway
+        return None
+    speculative = launch_speculates(config)
+    has_images = bool((processed_inputs or {}).get("mm_placeholders")) and not speculative
+    why = batch_request_refusal(params, has_images=has_images)
+    if why is None and speculative:
+        why = speculative_batch_request_refusal(params)
+    return why
 
 
 def install_request_guard() -> bool:
@@ -191,13 +210,7 @@ def install_request_guard() -> bool:
         if config is None:
             resolve = getattr(cls, "_resolve_tt_admission_handle", None)
             config = resolve() if callable(resolve) else None
-        if not launch_is_batched(config):
-            return
-        if not hasattr(params, "presence_penalty"):  # pooling params: not served by this model anyway
-            return
-        why = batch_request_refusal(params, has_images=bool(processed_inputs.get("mm_placeholders")))
-        if why is None and launch_speculates(config):
-            why = speculative_batch_request_refusal(params)
+        why = frontend_request_refusal(config, processed_inputs, params)
         if why is not None:
             from vllm.exceptions import VLLMValidationError
 

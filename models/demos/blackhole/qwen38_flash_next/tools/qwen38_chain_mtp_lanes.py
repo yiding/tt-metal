@@ -842,21 +842,26 @@ class Qwen38ChainMTPLanes:
             raise Qwen38ChainMTPLanesError(f"lane {index} outside the {len(self.items)} MTP lanes")
         return self.items[index]
 
-    def _copy_into(self, lane: Qwen38MTPLane, *, position: int) -> None:
+    def _copy_into(self, lane: Qwen38MTPLane, *, position: int, rope_shift: int = 0) -> None:
         for source, target in lane.copies:
             landed = ttnn.copy(source, target)
             if landed is not None and _tensor_key(landed) != _tensor_key(target):
                 raise Qwen38ChainMTPLanesError(f"lane {lane.index} import copy did not land in its buffer")
-        lane.state.position.reset(int(position), 0)
+        lane.state.position.reset(int(position), int(rope_shift))
 
     def import_from_chain(
-        self, index: int, position: int, block_ids: Sequence[int] | None = None
+        self, index: int, position: int, block_ids: Sequence[int] | None = None, *, rope_shift: int | None = None
     ) -> dict[str, float]:
         """The chain's generic state and its alignment layer's (after a prefill: 1-row mode at ``position``) into
         lane ``index``, which must hold no live pass loop. Synchronizes.
 
         Paged: ``block_ids`` (default the chain's table: the blocks the prefill wrote) become the lane's table (no KV
-        moves); the copies are the fixed-size families only."""
+        moves); the copies are the fixed-size families only.
+
+        D22: the lane's position carries the prompt's rotary shift (an image prompt's, 0 for text): ``rope_shift``,
+        which must equal the shift the chain's prefill left on the chain's position (its host mirror; None: that
+        one). Every RoPE row of the lane's forms, its own B=1 traces and the batch pass's verify, alignment and
+        draft rows, reads ``P - S`` through the position's shift tensor."""
 
         lane = self.lane(index)
         if lane.mtp.chain is not None or lane.chain.half is not None:
@@ -866,6 +871,15 @@ class Qwen38ChainMTPLanes:
         chain_position = self.chain.state.position.read()
         if chain_position != position:
             raise Qwen38ChainMTPLanesError(f"the chain is at {chain_position}, the import says {position}")
+        chain_shift = int(getattr(self.chain.state.position, "rope_shift", 0) or 0)
+        if rope_shift is None:
+            rope_shift = chain_shift
+        elif int(rope_shift) != chain_shift:
+            raise Qwen38ChainMTPLanesError(
+                f"lane {index}: the admission's rotary shift {rope_shift} is not the chain's {chain_shift} after the "
+                "prefill"
+            )
+        rope_shift = int(rope_shift)
         started = self.clock_ns()
         timing: dict[str, float] = {}
         if lane.view is not None:
@@ -878,7 +892,7 @@ class Qwen38ChainMTPLanes:
             timing["table_ms"] = round((self.clock_ns() - started) / 1e6, 3)
         elif block_ids is not None:
             raise Qwen38ChainMTPLanesError("block ids for a flat lane")
-        self._copy_into(lane, position=position)
+        self._copy_into(lane, position=position, rope_shift=rope_shift)
         lane.owned = True
         ttnn.synchronize_device(self.mesh)
         timing["copy_ms"] = round((self.clock_ns() - started) / 1e6, 3)
@@ -925,6 +939,14 @@ class Qwen38ChainMTPLanes:
                 return False
         return True
 
+    def _park_riders(self, live: Any) -> None:
+        """Every lane outside ``live`` rides the batch pass: its position at 0 and its rotary shift 0 (D22: a released
+        image lane's shift must not stay, or its RoPE rows would read ``0 - S``), decoding into the null block."""
+
+        for index, lane in enumerate(self.items):
+            if index not in live:
+                lane.state.position.reset(0, 0)  # a rider decodes from P 0 into the null block
+
     def run_batch(self, live: Sequence[int]) -> dict[int, Any]:
         """One batch pass of the lanes ``live`` (``batch_ready``): the commit, each lane's PLE rows, the fused verify
         (every live lane greedy) or the split head / decisions / tail, the draft, one read of the batch pass row;
@@ -937,9 +959,7 @@ class Qwen38ChainMTPLanes:
         batch, traces, chain, model = self.batch, self.batch_traces, self.chain, self.model
         loops = {index: self.items[index].mtp.chain for index in live}
         split = any(loop.traces.split for loop in loops.values())
-        for index, lane in enumerate(self.items):
-            if index not in loops:
-                lane.state.position.reset(0, 0)  # a rider decodes from P 0 into the null block
+        self._park_riders(loops)
         tokens: dict[int, tuple[int, ...]] = {}
         for index, loop in loops.items():
             loop._require_room()
@@ -1034,9 +1054,7 @@ class Qwen38ChainMTPLanes:
             raise Qwen38ChainMTPLanesError(f"lanes {live} are not ready for a batch head")
         batch, traces, chain, model = self.batch, self.batch_traces, self.chain, self.model
         loops = {index: self.items[index].mtp.chain for index in live}
-        for index, lane in enumerate(self.items):
-            if index not in loops:
-                lane.state.position.reset(0, 0)  # a rider decodes from P 0 into the null block
+        self._park_riders(loops)
         tokens: dict[int, tuple[int, ...]] = {}
         for index, loop in loops.items():
             loop._require_room()
@@ -1183,6 +1201,11 @@ class Qwen38ChainMTPLanes:
         lane.owned = False
         if lane.view is not None:
             lane.view.write(())  # its blocks go back to their owner: nothing of the lane reads them
+        position = getattr(lane.state, "position", None)
+        if int(getattr(position, "rope_shift", 0) or 0):
+            # D22: an image request's lane returns to text (P 0, shift 0); a text lane's release writes nothing (as
+            # before), its next import or batch ride sets the position
+            position.reset(0, 0)
 
 
 CLOBBER_CHECK = os.environ.get("QWEN38_MTP_LANE_CLOBBER_CHECK", "0") == "1"  # D15 diagnostic

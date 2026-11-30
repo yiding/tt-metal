@@ -139,6 +139,7 @@ class FakeMTPLanes:
         self.lanes = lanes
         self.items = [SimpleNamespace(chain=FakeMTPLaneChain(spread=spread)) for _ in range(lanes)]
         self.imports: list[tuple[int, int]] = []
+        self.shifts: list[int] = [0] * lanes  # D22: each lane position's rotary shift (the import's, 0 at release)
         # Stage 2's batch pass (``batch_traces`` / ``batch_ready`` / ``run_batch``): every live lane's plain step at
         # once; the fake runs each lane's step under its guard (the device pass is bitwise each lane's B=1 pass).
         self.batch_traces = object() if batch else None
@@ -216,18 +217,20 @@ class FakeMTPLanes:
     def lane(self, index: int):
         return self.items[index]
 
-    def import_from_chain(self, index: int, position: int) -> dict:
+    def import_from_chain(self, index: int, position: int, *, rope_shift: int = 0) -> dict:
         lane = self.items[index].chain
         assert lane.mtp.chain is None and lane.half is None, "import into a lane that holds a pass loop"
         assert self.chain.mtp.chain is None and len(self.chain.inputs) == position
         lane.inputs = list(self.chain.inputs)
         lane.pending, lane.decide = None, None
         self.imports.append((index, position))
+        self.shifts[index] = int(rope_shift)
         return {"copy_ms": 1.0}
 
     def release(self, index: int) -> None:
         lane = self.items[index].chain
         lane.mtp.chain, lane.half, lane.pending, lane.decide = None, None, None, None
+        self.shifts[index] = 0
 
 
 def make_adapter(lanes: int = 2, *, spread: bool = False, batch: bool = False):

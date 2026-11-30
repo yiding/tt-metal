@@ -1,12 +1,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
-"""T14 (prototype, scratch bookmark): image prompts on the layer-major streamed prefill without a device.
+"""T14 / T15: image prompts on the layer-major streamed prefill without a device.
 
 Every pass gets the feature rows of its own real rows' image pads (in prompt order, none for a text pass), its form's
 feature rows are written with them right before its embedding, and the MTP layer's rows get the features of the
-tokens one position ahead; the runner streams image prompts only with ``stream_images`` on (else VS4's chunk driver).
-Fixtures are the streamed prefill suite's fakes."""
+tokens one position ahead; the runner streams image prompts from the cutoff with ``stream_images`` on (T15: the
+default; ``QWEN38_STREAMED_IMAGES=0`` keeps VS4's chunk driver). A prompt prefilled in pieces at pass boundaries
+(``window=``, the interleave's split) gets exactly the unsplit prompt's per-pass and MTP features, including a piece
+that stops inside an image (its following pad's row comes last). Fixtures are the streamed prefill suite's fakes."""
 
 from __future__ import annotations
 
@@ -233,13 +235,15 @@ def test_runner_streams_image_prompts_only_when_switched_on(monkeypatch, setup, 
         built_target=SimpleNamespace(model=model), mesh="mesh", state=SimpleNamespace(layers=[None] * LAYERS),
         chunk_state=short, long_chunk_state=long, slab_state=None,
     )
-    monkeypatch.delenv(streamed_module.STREAMED_IMAGES_ENV, raising=False)
+    monkeypatch.setenv(streamed_module.STREAMED_IMAGES_ENV, "0")
     runner = streamed_module.streamed_prefill_runner(streamer, min_rows=256)
     assert runner.stream_images is False
     tokens, features, positions = image_prompt(300, [(40, 100)])
     assert runner(chain, tokens, start_position=0, ple_context=None, forced_step=None, features=features,
                   positions=positions) == "pass-major"
-    runner.stream_images = True
+    monkeypatch.delenv(streamed_module.STREAMED_IMAGES_ENV, raising=False)
+    runner = streamed_module.streamed_prefill_runner(streamer, min_rows=256)
+    assert runner.stream_images is True  # T15: the default
     result = runner(chain, tokens, start_position=0, ple_context=None, forced_step=lambda t, c: c, features=features,
                     positions=positions)
     assert calls == [300] and result.position == 300 and result.streamed is not None
@@ -249,3 +253,112 @@ def test_runner_streams_image_prompts_only_when_switched_on(monkeypatch, setup, 
                   positions=short_positions) == "pass-major"
     monkeypatch.setenv(streamed_module.STREAMED_IMAGES_ENV, "1")
     assert streamed_module.streamed_prefill_runner(streamer, min_rows=256).stream_images is True
+
+
+@pytest.mark.parametrize(
+    "value,expected",
+    ((None, True), ("", True), ("1", True), ("on", True), ("0", False), ("off", False), ("false", False)),
+)
+def test_streamed_images_switch_defaults_on(value, expected) -> None:
+    environ = {} if value is None else {streamed_module.STREAMED_IMAGES_ENV: value}
+    assert streamed_module.streamed_images_from_env(environ) is expected
+
+
+def test_streamed_images_switch_refuses_other_values() -> None:
+    with pytest.raises(ValueError, match="QWEN38_STREAMED_IMAGES"):
+        streamed_module.streamed_images_from_env({streamed_module.STREAMED_IMAGES_ENV: "2"})
+
+
+def _run_recorded(monkeypatch, setup, tokens, features, positions, following, pieces, costs):
+    """The prompt prefilled in ``pieces`` (stops at pass boundaries; empty: whole) on a fresh fake model; returns the
+    per-pass (tokens, feature ids) and the MTP writes' feature ids in order."""
+
+    fake, world, _model = setup
+    model = ImageModel(world)
+    streamer, _ = make_streamer(monkeypatch, fake, tuple(range(0, LAYERS, 3)))
+    short, long, slab = chunk_states()
+    log: list = []
+    mtp_layer = SimpleNamespace(namespace=_MTPNamespace.MTP, layer_index=0, expert_streamer="owner")
+    mtp = ImageMTPExtension(CHUNK_ROWS, mtp_layer, log)
+    long_mtp = ImageMTPExtension(LONG_CHUNK_ROWS, mtp_layer, log, slab_rows=256, whole_rows=(256,))
+    prefill = streamed_module.Qwen38StreamedPrefill(
+        model, "mesh", SimpleNamespace(layers=[None] * LAYERS), short, streamer=streamer,
+        forced_step=lambda token, context: context, long_chunk_state=long, slab_state=slab, mtp=mtp, long_mtp=long_mtp,
+        pass_costs=costs, images=True,
+    )
+    count = len(tokens)
+    stops = [0, *pieces, count]
+    pads = streamed_module._pad_prefix(tokens)
+    mtp_order: list = []
+    mtp.features = long_mtp.features = mtp_order  # one list: the MTP writes in order
+    for start, stop in zip(stops, stops[1:]):
+        nxt = tokens[stop] if stop < count else following
+        extra = int(stop < count and nxt == PAD)
+        piece_features = features[pads[start] : pads[stop] + extra]
+        result = prefill.run(
+            tokens[start:stop], start_position=start, ple_context=None, following_token=nxt, positions=positions,
+            features=piece_features if int(piece_features.shape[0]) else None,
+            window=None if not pieces else (0, count),
+        )
+        assert result.position == stop
+    return (
+        [(prepared[0], feature_ids(prepared[1])) for prepared in model.prepared],
+        [feature_ids(rows) for rows in mtp_order],
+    )
+
+
+@pytest.mark.parametrize("costs", (None, FAKE_COSTS))
+@pytest.mark.parametrize(
+    "count,spans",
+    (
+        (1000, [(5, 300), (500, 260)]),  # pieces stop inside both images
+        (700, [(100, 400)]),
+        (900, [(300, 30), (600, 200)]),
+    ),
+)
+def test_pieces_at_pass_boundaries_get_the_unsplit_prompts_features(
+    monkeypatch, setup, plain_positions, count, spans, costs
+) -> None:
+    """T15 (the interleave): pieces at the plan's pass boundaries, each with the features of its own pads and, when it
+    stops inside an image, the following pad's row last, write exactly the unsplit prompt's feature rows per pass and
+    per MTP pass."""
+
+    tokens, features, positions = image_prompt(count, spans)
+    following = 77
+    whole = _run_recorded(monkeypatch, setup, tokens, features, positions, following, [], costs)
+    _fake, _world, model = setup
+    short, long, slab = chunk_states()
+    passes = streamed_module.plan_passes(
+        tokens, 0, chunk_state=short, long_chunk_state=long, slab_state=slab, pass_costs=costs,
+        context_end=model.allocated_context,
+    )
+    boundaries = [item.position for item in passes][1:]
+    assert any(tokens[stop] == PAD for stop in boundaries)  # some piece stops inside an image
+    split = _run_recorded(monkeypatch, setup, tokens, features, positions, following, boundaries, costs)
+    assert split == whole
+    assert sum((ids for _tokens, ids in whole[0]), []) == list(range(int(features.shape[0])))
+
+
+def test_a_piece_stopping_inside_an_image_needs_the_following_pads_row(monkeypatch, setup, plain_positions) -> None:
+    fake, world, _model = setup
+    model = ImageModel(world)
+    streamer, _ = make_streamer(monkeypatch, fake, ())
+    short, long, slab = chunk_states()
+    log: list = []
+    mtp_layer = SimpleNamespace(namespace=_MTPNamespace.MTP, layer_index=0, expert_streamer="owner")
+    prefill = streamed_module.Qwen38StreamedPrefill(
+        model, "mesh", SimpleNamespace(layers=[None] * LAYERS), short, streamer=streamer,
+        forced_step=lambda token, context: context, long_chunk_state=long, slab_state=slab,
+        mtp=ImageMTPExtension(CHUNK_ROWS, mtp_layer, log),
+        long_mtp=ImageMTPExtension(LONG_CHUNK_ROWS, mtp_layer, log, slab_rows=256), images=True,
+    )
+    tokens, features, positions = image_prompt(600, [(200, 200)])
+    piece = tokens[:256]  # stops inside the image: tokens[256] is a pad
+    assert tokens[256] == PAD
+    pads = sum(1 for token in piece if token == PAD)
+    with pytest.raises(ValueError, match="a pad following it"):
+        prefill.run(piece, start_position=0, ple_context=None, following_token=PAD, positions=positions,
+                    features=features[:pads])
+    result = prefill.run(piece, start_position=0, ple_context=None, following_token=PAD, positions=positions,
+                         features=features[: pads + 1])
+    assert result.position == 256

@@ -89,13 +89,20 @@ BACKBONE_LAYERS = 48
 PLE_LAYER = 1
 RESIDUAL_BRANCHES = 4
 HIDDEN_SIZE = 2560
-# T14 (prototype): image prompts (feature rows) on the streamed path instead of the pass-major chunk driver.
-# ``QWEN38_STREAMED_IMAGES=1`` turns it on (default off in the prototype: main's VS4 routing).
+# T15: image prompts (feature rows) take the streamed path from the same cutoff as text (default on).
+# ``QWEN38_STREAMED_IMAGES=0`` restores VS4's routing: every prompt with feature rows runs the pass-major chunk driver.
 STREAMED_IMAGES_ENV = "QWEN38_STREAMED_IMAGES"
 
 
-def streamed_images_from_env() -> bool:
-    return os.environ.get(STREAMED_IMAGES_ENV, "0").strip().lower() in ("1", "true", "on", "yes")
+def streamed_images_from_env(environ=None) -> bool:
+    """``QWEN38_STREAMED_IMAGES``: image prompts on the streamed path (unset: on; 0 / off: VS4's chunk driver)."""
+
+    value = (os.environ if environ is None else environ).get(STREAMED_IMAGES_ENV, "1").strip().lower()
+    if value in ("1", "true", "on", "yes", ""):
+        return True
+    if value in ("0", "false", "off", "no"):
+        return False
+    raise ValueError(f"{STREAMED_IMAGES_ENV} must be 0 or 1, got {value!r}")
 
 
 def _pad_prefix(tokens: Sequence[int]) -> list[int]:
@@ -834,7 +841,9 @@ class Qwen38StreamedPrefill:
     row counts, the largest run first), ``forced_step`` for the alignment steps -- plus
     ``streamer`` (``bf4.Qwen38BF4PrefillStreamer``).  ``mtp`` / ``long_mtp`` are the MTP-drafting chain's chunk
     extensions (``mtp_v2.Qwen38TTNNMTPChunkExtension``: the 32-row one and its 128-row twin, with the slab form when
-    there is a slab).  No traces, lanes or vision (TP4 features).
+    there is a slab).  No traces or lanes (TP4 features).  ``images`` (T14 / T15: the runner's ``stream_images``) takes
+    image prompts' feature rows: each pass's pads get their rows through ``prepare_chunk_inputs(features=)`` and the
+    pass form's feature rows, spliced by its embedding; the MTP layer's rows get those of the tokens one ahead.
 
     ``group_rows`` caps the prompt rows held between layers (None: the whole prompt when the free DRAM holds its
     residual rows, else groups sized from it); ``profile`` synchronizes around every layer and upload to time them
@@ -891,7 +900,7 @@ class Qwen38StreamedPrefill:
         self.mtp = mtp
         self.long_mtp = long_mtp
         self._mtp_ahead: list[int] | None = None
-        self.images = bool(images)  # T14 prototype: feature rows (image pads) taken; else refused (VS4)
+        self.images = bool(images)  # T14 / T15: feature rows (image pads) taken; else refused (VS4)
         # T14: the prompt's feature rows (one per image pad of the streamed rows, in order) and the pads before each
         # row of the passes' tokens / of the MTP layer's tokens one ahead; None for text
         self._features: torch.Tensor | None = None
@@ -967,8 +976,12 @@ class Qwen38StreamedPrefill:
         ``should_stop`` is polled before the device work and after the hand-off: a layer-major prefill has no pass
         boundary to stop at, so a stop asked during the layer loop takes effect after the whole prompt is committed
         (``stopped`` set, the position the full prompt's).  ``following_token`` is the MTP layer's token after the
-        last prefilled one (required with ``mtp``).  ``between_chunks`` (lanes) and ``features`` (images) are TP4
-        features and refused."""
+        last prefilled one (required with ``mtp``).  ``between_chunks`` (lanes) is a TP4 feature and refused.
+
+        ``features`` (with ``images``; refused otherwise): the tower's row of every image pad of ``token_ids`` in
+        order, then, when ``following_token`` is a pad (a piece of an interleaved image prompt that stops inside an
+        image; required with ``mtp``), that pad's row.  ``positions`` (the prompt's rotary positions) comes with them;
+        pads never take the alignment steps."""
 
         del time_each_chunk  # a pass-major option: no per-chunk replays here
         if between_chunks is not None:
@@ -979,9 +992,16 @@ class Qwen38StreamedPrefill:
         if features is not None and not int(features.shape[0]):
             features = None
         pads = sum(1 for token in tokens if token == mrope.IMAGE_TOKEN_ID)
-        if pads != (0 if features is None else int(features.shape[0])):
-            raise ValueError(f"{pads} image pads in the prefill vs {0 if features is None else int(features.shape[0])} feature rows")
-        if pads and positions is None:
+        # T15: a piece of an interleaved image prompt may stop inside an image: its following token is then a pad, and
+        # ``features`` carries that pad's row last (the MTP layer's last row reads it)
+        following_pad = following_token is not None and int(following_token) == mrope.IMAGE_TOKEN_ID
+        rows = 0 if features is None else int(features.shape[0])
+        if rows != pads + int(following_pad and self.mtp is not None) and not (following_pad and rows == pads + 1):
+            raise ValueError(
+                f"{pads} image pads in the prefill{' and a pad following it' if following_pad else ''} vs {rows} "
+                "feature rows"
+            )
+        if rows and positions is None:
             raise ValueError("image pads need the prompt's rotary positions (mrope) and their feature rows")
         if self.mtp is not None and following_token is None:
             raise ValueError("an MTP-drafting chain's prefill needs the token following the prefilled ones")
@@ -1006,18 +1026,18 @@ class Qwen38StreamedPrefill:
         position = start_position + aligned
         remaining = tokens[aligned:]
         self._features = self._pads_before = self._mtp_features = self._mtp_pads_before = None
-        if pads:
-            # the alignment steps hold no pads: the features are the streamed rows' own, in order
-            self._features = features
-            self._pads_before = _pad_prefix(remaining)
+        if rows:
+            # the alignment steps hold no pads: the features are the streamed rows' own, in order (then the following
+            # pad's row, when the prefill stops inside an image)
+            if pads:
+                self._features = features[:pads]
+                self._pads_before = _pad_prefix(remaining)
             if self.mtp is not None:
-                # the MTP layer's tokens one ahead (remaining[1:] + following): the pads of remaining[1:] (the
-                # following token is the prompt's last, text: a prompt ends in text after its last image)
+                # the MTP layer's tokens one ahead (remaining[1:] + following): the pads of remaining[1:] and of the
+                # following token (a pad only when this prefill is a piece that stops inside an image)
                 first_pad = int(remaining[0] == mrope.IMAGE_TOKEN_ID) if remaining else 0
                 self._mtp_features = features[first_pad:]
                 ahead = remaining[1:] + [int(following_token)]
-                if int(following_token) == mrope.IMAGE_TOKEN_ID:
-                    raise ValueError("the token following the prefill is an image pad (the prompt must end in text)")
                 self._mtp_pads_before = _pad_prefix(ahead)
         if self.cover_forms:
             passes = plan_cover_passes(
@@ -1782,8 +1802,8 @@ def streamed_prefill_runner(
         rows = runner.planned_rows(token_ids, start_position, window)
         if features is not None and not int(features.shape[0]):
             features = None  # an image prompt's extension without pads: its rotary positions alone stream
-        # VS4: feature rows (image pads) run the chunk driver, which splices them; T14 (QWEN38_STREAMED_IMAGES /
-        # runner.stream_images): they stream like text, from the same cutoff.
+        # T15 (runner.stream_images, default on): feature rows (image pads) stream like text, from the same cutoff;
+        # QWEN38_STREAMED_IMAGES=0: VS4's route, the chunk driver (which splices them) for every image prompt.
         if rows < threshold or (features is not None and not runner.stream_images):
             runner.last_stats = None
             # the chain's segmented chunk traces when it captured them (TP1 / TP2 traced decode), else eager bodies
@@ -1892,7 +1912,7 @@ def streamed_prefill_runner(
     runner.cutoff = cutoff
     runner.pass_costs = costs
     runner.cover_forms = False
-    runner.stream_images = streamed_images_from_env()  # T14 prototype switch
+    runner.stream_images = streamed_images_from_env()  # T15: QWEN38_STREAMED_IMAGES (default on)
     runner.score_blocks_override = None
     # T1: the row-group sizes (QWEN38_ROW_GROUPS; empty: the per-pass schedule) and whether the chain's cover warm
     # compiled them (set by the first cover warm prefill; a chain that never ran one keeps the per-pass schedule)

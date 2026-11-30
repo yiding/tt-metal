@@ -28,6 +28,12 @@ paths, decided by its row count past the alignment steps:
   are uploaded to the device once per prompt and all passes run on the device. Its cost is a fixed upload time per
   prompt plus device time, so it hardly depends on the host CPU.
 
+Image prompts (feature rows) take the same two paths at the same cutoff (T15, `QWEN38_STREAMED_IMAGES`, default on):
+each streamed pass splices its image pads' tower rows into its embedding, and the MTP layer's rows get the rows of the
+tokens one ahead. `QWEN38_STREAMED_IMAGES=0` restores the earlier routing (VS4), where every image prompt runs the
+chunk driver whatever its length. The two routes are not bitwise for an image prompt (CPU vs device routed experts,
+different row grouping), as for a text prompt near the cutoff.
+
 | chain | default cutoff (rows) |
 |---|---|
 | TP1 / TP2, chunk pipeline on (default) | 1024 |

@@ -528,8 +528,9 @@ def test_runner_hands_short_prompts_to_the_pass_major_driver(monkeypatch, setup)
 
 
 def test_runner_hands_image_prompts_to_the_pass_major_driver(monkeypatch, setup) -> None:
-    """VS4: feature rows (image pads) take the chunk driver whatever the length (the streamed body refuses them); an
-    extension without pads (empty features) streams with its rotary positions."""
+    """VS4 (``QWEN38_STREAMED_IMAGES=0`` since T15): feature rows (image pads) take the chunk driver whatever the
+    length (the streamed body refuses them); an extension without pads (empty features) streams with its rotary
+    positions. T15's default (image prompts stream from the cutoff) is ``test_t14_streamed_images_no_device``'s."""
 
     fake, world, model = setup
     streamer, _ = make_streamer(monkeypatch, fake, ())
@@ -551,7 +552,9 @@ def test_runner_hands_image_prompts_to_the_pass_major_driver(monkeypatch, setup)
         built_target=SimpleNamespace(model=model), mesh="mesh", state=SimpleNamespace(layers=[None] * LAYERS),
         chunk_state=short, long_chunk_state=long, slab_state=None,
     )
+    monkeypatch.setenv(streamed_module.STREAMED_IMAGES_ENV, "0")
     runner = streamed_module.streamed_prefill_runner(streamer, min_rows=256)
+    assert runner.stream_images is False
     features = torch.zeros((4, 2560), dtype=torch.bfloat16)
     out = runner(chain, list(range(300)), start_position=0, ple_context=None, forced_step=None, features=features)
     assert out == "pass-major" and calls[0][0] == 300 and calls[0][1] is features and runner.last_stats is None

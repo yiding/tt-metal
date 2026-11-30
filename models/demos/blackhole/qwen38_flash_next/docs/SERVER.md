@@ -55,7 +55,10 @@ servers add their own blocks. `HEAD` and `OPTIONS` are served; a request body ne
   checkpoint's image processor; `low` caps the pixel count at 512 x 512. Video parts, images in a system message
   and unknown part types are HTTP 400; undecodable bytes are `invalid_image`. The vision tower loads at start when
   the DRAM admission allows it; otherwise the server starts text-only and image requests get `vision_unavailable`.
-  `usage.prompt_tokens` counts the image tokens; `qwen38.vision` reports the grids and tower time.
+  `usage.prompt_tokens` counts the image tokens; `qwen38.vision` reports the grids and tower time. On TP1 / TP2 an
+  image prompt from the streamed cutoff (1024 rows at TP2) up takes the streamed prefill like a text prompt
+  (`QWEN38_STREAMED_IMAGES`, default on; `0` keeps every image prompt on the chunk driver, about 1.3 ms per token
+  slower); see `PREFILL.md`. TP4 keeps the chunk driver.
 
 ## Follow-up turns and the prompt-end snapshot
 

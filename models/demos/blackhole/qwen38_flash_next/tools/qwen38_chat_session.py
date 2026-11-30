@@ -2454,7 +2454,7 @@ class Qwen38TracedChain:
         else:
             rows = len(token_ids) - alignment_steps(start_position, len(token_ids))
         has_features = features is not None and bool(int(features.shape[0]))
-        images_stream = bool(getattr(self.prefill_runner, "stream_images", False))  # T14 prototype
+        images_stream = bool(getattr(self.prefill_runner, "stream_images", False))  # T15: QWEN38_STREAMED_IMAGES
         streamed = (not has_features or images_stream) and rows >= getattr(self.prefill_runner, "min_rows", float("inf"))
         enabled = TRACE_ALLOC_TRACKING and streamed and not self.streamed_prefill_tracked and bool(self.trace_ids())
         slab_traces = getattr(self, "slab_traces", None)

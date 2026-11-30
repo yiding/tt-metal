@@ -195,9 +195,13 @@ class Qwen38TTNNMTPBatchState:
 
     ``layers`` the 48 backbone layers' MoE at ``B*R`` rows, ``alignment_moe`` the MTP layer's at ``B*R`` rows and
     ``draft_moe`` at B rows; ``verify_moves`` / ``draft_moves`` the row moves; ``sentinel_tail`` / ``draft_sentinel``
-    FP32 ROW_MAJOR ``ZERO_EMBEDDING_TOKEN`` lanes past ``B*R`` / B; ``candidates`` the head's ``[1,1,B*R,256]``
+    FP32 ROW_MAJOR ``ZERO_EMBEDDING_TOKEN`` lanes past ``B*R`` / B; ``candidates`` the head's ``[1,1,B*R,128]``
     candidate rows; ``pass_row`` the batched pass row ``[1,1,1,B*PASS_ROW_WIDTH]``; ``alignment_tokens`` the split
-    tail's batch token row (assembled on device from the lanes' host-written rows)."""
+    tail's batch token row (assembled on device from the lanes' host-written rows).
+
+    D21 (``draft_samplers``: every lane's verify split carries a draft sampler): ``sampler_rows`` ``[1,1,B*R,128]``
+    the tail's alignment candidate rows, ``draft_rows`` ``[1,1,B,128]`` a draft row's, and ``wide_row`` the lanes'
+    wide rows ``[1,1,1,B*(PASS_ROW_WIDTH + k*128)]`` (one read: each lane's pass row and the k rows its draws read)."""
 
     lanes: tuple[Qwen38TTNNBatchLane, ...]
     drafts: int
@@ -215,6 +219,10 @@ class Qwen38TTNNMTPBatchState:
     compute_config: Any
     sampled: bool
     _owner: object = field(repr=False, compare=False)
+    draft_samplers: tuple[Any, ...] | None = None
+    sampler_rows: Any = None
+    draft_rows: Any = None
+    wide_row: Any = None
 
     @property
     def batch(self) -> int:
@@ -222,6 +230,17 @@ class Qwen38TTNNMTPBatchState:
 
     def moe_instances(self) -> list[Qwen38TTNNMoE]:
         return [layer.moe for layer in (*self.layers, self.alignment_moe, self.draft_moe)]
+
+    @property
+    def wide_width(self) -> int:
+        return PASS_ROW_WIDTH + self.drafts * CANDIDATE_LANES_PER_ROW
+
+    def sampler_written(self) -> tuple[Any, ...]:
+        """D21: the batch's device-written draft sampler buffers (none without samplers)."""
+
+        if self.draft_samplers is None:
+            return ()
+        return (self.sampler_rows, self.draft_rows, self.wide_row)
 
 
 def _make_batch_moe(layer, rows: int, *, label: str) -> Qwen38TTNNBatchLayer:
@@ -329,6 +348,26 @@ def allocate_batch_state(
             ttnn.ROW_MAJOR_LAYOUT,
             "batch pass row",
         )
+        samplers = [None if verify.split is None else verify.split.draft_sampler for _, verify, _, _ in lanes]
+        draft_samplers = sampler_rows = draft_rows = wide_row = None
+        if sampled and any(sampler is not None for sampler in samplers):
+            if any(sampler is None for sampler in samplers):
+                raise Qwen38MTPBatchError("D21: either every lane's verify split has a draft sampler or none has")
+            draft_samplers = tuple(samplers)
+            sampler_rows = upload(
+                torch.zeros((1, 1, total, CANDIDATE_LANES_PER_ROW)), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT,
+                "batch sampler candidate rows",
+            )  # fmt: skip
+            draft_rows = upload(
+                torch.zeros((1, 1, len(lanes), CANDIDATE_LANES_PER_ROW)), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT,
+                "batch draft candidate rows",
+            )  # fmt: skip
+            wide_row = upload(
+                torch.zeros((1, 1, 1, len(lanes) * (PASS_ROW_WIDTH + k * CANDIDATE_LANES_PER_ROW))),
+                ttnn.float32,
+                ttnn.ROW_MAJOR_LAYOUT,
+                "batch wide row",
+            )
         return Qwen38TTNNMTPBatchState(
             lanes=tuple(batch_lanes),
             drafts=k,
@@ -351,6 +390,10 @@ def allocate_batch_state(
             ),
             sampled=bool(sampled),
             _owner=model._state_owner,
+            draft_samplers=draft_samplers,
+            sampler_rows=sampler_rows,
+            draft_rows=draft_rows,
+            wide_row=wide_row,
         )
     except BaseException as error:
         _run_cleanup("MTP batch state allocation", list(reversed(actions)), primary=error)
@@ -374,6 +417,10 @@ def release_batch_state(batch: Qwen38TTNNMTPBatchState) -> None:
     ]
     if batch.candidates is not None:
         actions.append(("batch candidates", lambda: _deallocate(batch.candidates)))
+    for name, tensor in (("batch sampler rows", batch.sampler_rows), ("batch draft rows", batch.draft_rows),
+                         ("batch wide row", batch.wide_row)):  # fmt: skip
+        if tensor is not None:
+            actions.append((name, lambda t=tensor: _deallocate(t)))
     if batch.sentinel_tail is not None:
         actions.append(("batch sentinel", lambda: _deallocate(batch.sentinel_tail)))
     for layer in batch.layers:
@@ -641,11 +688,15 @@ def _select_alignment_rows(batch, residual, accepts) -> None:
         _deallocate(row)
 
 
-def _forward_alignment_batch(model, batch, roots, accepts, tokens_row, inputs, paged_view) -> list[Any]:
+def _forward_alignment_batch(
+    model, batch, roots, accepts, tokens_row, inputs, paged_view, *, draft_samplers: Sequence[Any] | None = None
+) -> list[Any]:
     """``mtp_v2._forward_alignment`` for every lane at once: the batch row ``tokens_row`` (FP32 ROW_MAJOR
     ``[1,1,1,32]``, lane u's R tokens at ``u*R ..``, the sentinel past ``B*R``) through the MTP layer on the batch
     tile; returns ``d_1'`` per lane and lands lane u's row ``a_u`` of the alignment residuals in its
-    ``alignment.residual``."""
+    ``alignment.residual``. ``draft_samplers`` (D21, the split tail): each lane's ``d_1'`` is its sampler's draw 0
+    from its row ``a_u``'s candidate row (``mtp_v2._sample_alignment_draft`` per lane; a greedy-policy lane's draw is
+    a copy of its argmax)."""
 
     dram = ttnn.DRAM_MEMORY_CONFIG
     alignment = batch.lanes[0].verify.alignment
@@ -667,16 +718,48 @@ def _forward_alignment_batch(model, batch, roots, accepts, tokens_row, inputs, p
         qsa_chunk_constants=[lane.verify.qsa_chunk_constants for lane in batch.lanes],
     )
     hidden = alignment.final_mixer.rows(residual, flat_views=True)
-    lanes_row = _resolve_rows(model, hidden, rows=batch.total_rows, sentinel_tail=batch.sentinel_tail)
+    retained: list[Any] | None = None if draft_samplers is None else []
+    lanes_row = _resolve_rows(
+        model, hidden, rows=batch.total_rows, sentinel_tail=batch.sentinel_tail, retain=retained
+    )
     _deallocate(hidden)
     first_drafts = []
     for lane, accept, own in zip(batch.lanes, accepts, _lane_argmaxes(batch, lanes_row)):
         first_drafts.append(ttnn.gather(own, 3, accept.accepted_index, memory_config=dram))
         _deallocate(own)
     _deallocate(lanes_row)
+    if draft_samplers is not None:
+        (logits,) = retained
+        first_drafts = _sample_alignment_drafts(model, batch, draft_samplers, logits, first_drafts)
     _select_alignment_rows(batch, residual, accepts)
     _deallocate(residual)
     return first_drafts
+
+
+def _sample_alignment_drafts(model, batch, draft_samplers, logits, greedy_lanes) -> list[Any]:
+    """D21: the batch alignment rows' candidate rows (one ``sampling_candidates`` over ``B*R`` rows), then per lane
+    its R rows, row ``a_u`` gathered (its sampler's ``q_index``) into its ``first_row`` and draw 0 beside its greedy
+    ``d_1'``; returns the drawn lanes (the greedy lanes and the logits released)."""
+
+    dram = ttnn.DRAM_MEMORY_CONFIG
+    constants = batch.lanes[0].verify.split.candidates_constants
+    candidates = model.model_io.lm_head.sampling_candidates(logits, constants, into=batch.sampler_rows)
+    _deallocate(logits.tensor)
+    rows, width = batch.rows, CANDIDATE_LANES_PER_ROW
+    drawn = []
+    for lane, sampler, greedy_lane in zip(batch.lanes, draft_samplers, greedy_lanes):
+        own = ttnn.slice(
+            candidates, (0, 0, lane.index * rows, 0), (1, 1, (lane.index + 1) * rows, width), memory_config=dram
+        )
+        row = sampler.alignment_row(own)
+        _deallocate(own)
+        _land(row, sampler.first_row, label=f"lane {lane.index} draft sampler first row")
+        greedy_tile = sampler.greedy_tile(greedy_lane)
+        drawn.append(sampler.draw(row, greedy_tile, 0))
+        _deallocate(row, greedy_tile, greedy_lane)
+    if not mtp_v2.same_buffer(candidates, batch.sampler_rows):
+        _deallocate(candidates)
+    return drawn
 
 
 def _shifted_tokens(batch, argmax_row):
@@ -861,11 +944,14 @@ def forward_verify_tail_batch(
     *,
     paged_view,
     observer: Callable[[str], Any] | None = None,
+    draft_samplers: Sequence[Any] | None = None,
 ) -> Qwen38TTNNBatchVerifyOutput:
     """``mtp_v2.forward_verify_tail(catch_up=False)`` for every lane on its host-written decision (the split
-    buffers of its verify state): the alignment rows on the head's roots, each lane's readback row and advance."""
+    buffers of its verify state): the alignment rows on the head's roots, each lane's readback row and advance.
+    ``draft_samplers`` (D21, ``batch.draft_samplers``): each lane's ``d_1'`` is its sampler's draw."""
 
     _validate(model, batch)
+    _check_samplers(batch, draft_samplers)
     if not isinstance(head, Qwen38TTNNBatchHeadOutput) or not head.active:
         raise ValueError("the batch verify tail needs the live batch head output whose roots it reads")
     dram = ttnn.DRAM_MEMORY_CONFIG
@@ -890,7 +976,9 @@ def forward_verify_tail_batch(
         tokens_row = ttnn.concat(token_parts, dim=3, memory_config=dram)
         _deallocate(*token_parts[: batch.batch])
         stage("prologue")
-        first_drafts = _forward_alignment_batch(model, batch, head.roots, accepts, tokens_row, inputs, paged_view)
+        first_drafts = _forward_alignment_batch(
+            model, batch, head.roots, accepts, tokens_row, inputs, paged_view, draft_samplers=draft_samplers
+        )
         _deallocate(tokens_row)
         stage("alignment")
         outputs = []
@@ -914,6 +1002,13 @@ def forward_verify_tail_batch(
         model._mark_poisoned("forward_verify_tail_batch", 0, error)
 
 
+def _check_samplers(batch, draft_samplers) -> None:
+    if draft_samplers is None:
+        return
+    if batch.draft_samplers is None or tuple(draft_samplers) != batch.draft_samplers:
+        raise ValueError("D21: the batch bodies draw only with the batch state's own lane draft samplers")
+
+
 def forward_commit_batch(model, batch: Qwen38TTNNMTPBatchState, *, paged_view) -> None:
     """Every lane's B=1 commit body (``mtp_v2.forward_commit``) in one body."""
 
@@ -933,17 +1028,21 @@ def forward_draft_batch(
     *,
     paged_view,
     observer: Callable[[str], Any] | None = None,
+    draft_samplers: Sequence[Any] | None = None,
 ) -> None:
     """``mtp_v2.forward_draft`` for every lane: per draft row the lanes' rows (row u = lane u) through one MTP-layer
     pass (the QSA rows per lane on its own state and position, the mixers, the MoE and the LM head on the batch
     rows); then each lane's next verify inputs and pass row (B=1 layout, landed in the lane's buffers) and the batch
-    pass row."""
+    pass row. ``draft_samplers`` (D21, after the sampled split tail): each lane's ``d_{i+1}`` is its sampler's draw i
+    from its row of the batch candidate rows (a greedy-policy lane's draw copies its argmax), and the batch wide row
+    ``[lane 0 pass row, its first row, its draw rows | lane 1 ...]`` lands beside the batch pass row."""
 
     def stage(name: str) -> None:
         if observer is not None:
             observer(f"draft_batch:{name}")
 
     _validate(model, batch)
+    _check_samplers(batch, draft_samplers)
     if not isinstance(verify_output, Qwen38TTNNBatchVerifyOutput) or not verify_output.active:
         raise ValueError("the batch draft needs the live batch verify output whose readback rows it reads")
     dram = ttnn.DRAM_MEMORY_CONFIG
@@ -952,6 +1051,7 @@ def forward_draft_batch(
     qsa = alignment.layer.attention
     moves = batch.draft_moves
     processed_rows = 0
+    draw_rows: list[list[Any]] = [[] for _ in lanes]
     try:
         for lane in lanes:
             with paged_view(lane.view):
@@ -1026,10 +1126,29 @@ def forward_draft_batch(
             )
             stage(f"row-{row}:layer")
             hidden = alignment.final_mixer.rows(residual, flat_views=True)
-            resolved = _resolve_rows(model, hidden, rows=batch.batch, sentinel_tail=batch.draft_sentinel)
+            retained: list[Any] | None = None if draft_samplers is None else []
+            resolved = _resolve_rows(
+                model, hidden, rows=batch.batch, sentinel_tail=batch.draft_sentinel, retain=retained
+            )
             _deallocate(hidden)
-            for lane_drafts, lane in zip(drafts, lanes):
-                lane_drafts.append(_lane(resolved, lane.index))
+            if draft_samplers is None:
+                for lane_drafts, lane in zip(drafts, lanes):
+                    lane_drafts.append(_lane(resolved, lane.index))
+            else:
+                (logits,) = retained
+                constants = lanes[0].verify.split.candidates_constants
+                candidates = model.model_io.lm_head.sampling_candidates(logits, constants, into=batch.draft_rows)
+                _deallocate(logits.tensor)
+                width = CANDIDATE_LANES_PER_ROW
+                for lane_drafts, lane, sampler, lane_rows in zip(drafts, lanes, draft_samplers, draw_rows):
+                    own = ttnn.slice(candidates, (0, 0, lane.index, 0), (1, 1, lane.index + 1, width), memory_config=dram)
+                    greedy_lane = _lane(resolved, lane.index)
+                    greedy_tile = sampler.greedy_tile(greedy_lane)
+                    lane_drafts.append(sampler.draw(own, greedy_tile, row + 1))
+                    lane_rows.append(own)
+                    _deallocate(greedy_lane, greedy_tile)
+                if not mtp_v2.same_buffer(candidates, batch.draft_rows):
+                    _deallocate(candidates)
             _deallocate(resolved, *positions)
             for lane_inputs in inputs:
                 lane_inputs.deallocate()
@@ -1060,7 +1179,19 @@ def forward_draft_batch(
             pass_rows.append(pass_row)
         batch_row = ttnn.concat(pass_rows, dim=3, memory_config=dram)
         _land(batch_row, batch.pass_row, label="batch pass row")
-        _deallocate(batch_row, *pass_rows)
+        _deallocate(batch_row)
+        if draft_samplers is not None:
+            parts = [
+                part
+                for pass_row, sampler, lane_rows in zip(pass_rows, draft_samplers, draw_rows)
+                for part in (pass_row, sampler.first_row, *lane_rows)
+            ]
+            wide = ttnn.concat(parts, dim=3, memory_config=dram)
+            _land(wide, batch.wide_row, label="batch wide row")
+            _deallocate(wide)
+            for lane_rows in draw_rows:
+                _deallocate(*lane_rows)
+        _deallocate(*pass_rows)
         stage("assemble")
     except BaseException as error:
         model._mark_poisoned("forward_draft_batch", processed_rows, error)
@@ -1141,10 +1272,15 @@ def warm_batch(model, batch: Qwen38TTNNMTPBatchState, *, paged_view, sampling: A
             report["full_nonfinite_rows"] = [int((~torch.isfinite(row)).sum()) for row in full[: batch.total_rows]]
         for lane, lane_head in zip(batch.lanes, heads):
             mtp_v2.write_verify_decision(model, lane.verify, mtp_v2.decide_greedy(tokens, lane_head))
-        split = forward_verify_tail_batch(model, batch, head, paged_view=paged_view)
-        forward_draft_batch(model, batch, split, paged_view=paged_view)
+        samplers = batch.draft_samplers
+        split = forward_verify_tail_batch(model, batch, head, paged_view=paged_view, draft_samplers=samplers)
+        forward_draft_batch(model, batch, split, paged_view=paged_view, draft_samplers=samplers)
         ttnn.synchronize_device(mesh)
         split_rows = [summary(*row) for row in read_batch_pass_rows(batch)]
+        if samplers is not None:  # D21: the wide row's pass rows are the pass row's (greedy policy: the argmaxes)
+            wide = [summary(*row[:2]) for row in read_batch_pass_rows_sampled(batch)]
+            report["wide_equal"] = [own == reference for own, reference in zip(wide, split_rows)]
+            report["equal"] &= all(report["wide_equal"])
         split.release_tensors()
         head.release_tensors()
         report["split"] = split_rows
@@ -1226,11 +1362,16 @@ def capture_batch(
             "verify_head",
             lambda: forward_verify_head_batch(model, batch, paged_view=paged_view, roots_into=head_roots),
         )
+        samplers = batch.draft_samplers
         tail, split_output = captured(
-            "verify_tail", lambda: forward_verify_tail_batch(model, batch, head_output, paged_view=paged_view)
+            "verify_tail",
+            lambda: forward_verify_tail_batch(
+                model, batch, head_output, paged_view=paged_view, draft_samplers=samplers
+            ),
         )
         split_draft, _ = captured(
-            "split_draft", lambda: forward_draft_batch(model, batch, split_output, paged_view=paged_view)
+            "split_draft",
+            lambda: forward_draft_batch(model, batch, split_output, paged_view=paged_view, draft_samplers=samplers),
         )
         traces.verify_head, traces.verify_tail, traces.split_draft = head, tail, split_draft
         traces.head_output, traces.split_output = head_output, split_output
@@ -1247,6 +1388,25 @@ def read_batch_pass_rows(batch: Qwen38TTNNMTPBatchState) -> list[tuple[mtp_v2.Qw
     if values.numel() != batch.batch * PASS_ROW_WIDTH:
         raise RuntimeError(f"batch pass row has {values.numel()} lanes, expected {batch.batch * PASS_ROW_WIDTH}")
     return [parse_pass_row(values[u * PASS_ROW_WIDTH : (u + 1) * PASS_ROW_WIDTH], rows=batch.rows) for u in range(batch.batch)]
+
+
+def read_batch_pass_rows_sampled(
+    batch: Qwen38TTNNMTPBatchState,
+) -> list[tuple[mtp_v2.Qwen38TTNNVerifyReadback, tuple[int, ...], torch.Tensor]]:
+    """D21: one read of the batch wide row; per lane ``mtp_v2.read_pass_row_sampled``'s result (readback, tokens and
+    the k candidate rows its draws read, fp32 ``[k, 128]``)."""
+
+    if batch.draft_samplers is None:
+        raise RuntimeError("the batch has no draft samplers (no wide row)")
+    values = ttnn.to_torch(ttnn.get_device_tensors(batch.wide_row)[0]).reshape(-1)
+    width = batch.wide_width
+    if values.numel() != batch.batch * width:
+        raise RuntimeError(f"batch wide row has {values.numel()} lanes, expected {batch.batch * width}")
+    result = []
+    for u, sampler in enumerate(batch.draft_samplers):
+        pass_values, rows = sampler.parse_wide_row(values[u * width : (u + 1) * width])
+        result.append((*parse_pass_row(pass_values, rows=batch.rows), rows))
+    return result
 
 
 def parse_pass_row(values: torch.Tensor, *, rows: int):

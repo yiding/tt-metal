@@ -300,6 +300,7 @@ class Qwen38MTPLaneChain:
         tokens = [int(token) for token in tokens]
         segments: dict[str, int] = {}
         loop._early_rows = None
+        loop.forget_proposal()  # D21: host-written drafts
         loop._timed(segments, "commit_enqueue", lambda: loop.enqueue(loop.traces.commit))
         loop._timed(segments, "host_inputs", lambda: mtp_v2.write_verify_inputs(self.model, mtp.verify, tokens))
         return mtp.record(loop._finish_pass(tokens, segments))
@@ -401,6 +402,7 @@ class Qwen38MTPLaneChain:
         loop.position += accepted + 1
         loop.next_token, loop.first_draft = chosen, readback.first_draft
         loop.next_tokens = tuple(int(value) for value in next_tokens)
+        loop.forget_proposal()  # D21: vLLM's verdict writes no draft policy: the next drafts are the argmaxes
         loop._early_rows = None
         return mtp.record(record)
 
@@ -704,13 +706,21 @@ class Qwen38ChainMTPLanes:
                     model, verify, state, catch_up=False, roots_into=lane.head_roots, **common
                 ),
             )
+            draft_sampler = verify.split.draft_sampler  # D21 (QWEN38_MTP_SAMPLED_DRAFTS), else None
             verify_tail, split_output = captured(
                 "verify_tail",
-                lambda: mtp_v2.capture_verify_tail(model, verify, state, head_output, catch_up=False, **common),
+                lambda: mtp_v2.capture_verify_tail(
+                    model, verify, state, head_output, catch_up=False, draft_sampler=draft_sampler, **common
+                ),
             )
             split_draft, _ = captured(
                 "split_draft",
-                lambda: (mtp_v2.capture_draft(model, verify, draft_state, state, split_output, **common), None),
+                lambda: (
+                    mtp_v2.capture_draft(
+                        model, verify, draft_state, state, split_output, draft_sampler=draft_sampler, **common
+                    ),
+                    None,
+                ),
             )
             target.split_traces = mtp_v2.Qwen38TTNNMTPTraces(
                 verify_first=None, draft=split_draft, commit=commit, verify_head=verify_head, verify_tail=verify_tail
@@ -726,6 +736,8 @@ class Qwen38ChainMTPLanes:
         acknowledge_corruptible(batch.pass_row)
         if batch.candidates is not None:
             acknowledge_corruptible(batch.candidates)
+        for tensor in batch.sampler_written():  # D21: the batch draft sampler rows and wide row
+            acknowledge_corruptible(tensor)
 
         def guard(label: str):
             return resident_decode.forbid_trace_body_host_io_and_sync(phase=f"mtp batch {label}")
@@ -963,7 +975,9 @@ class Qwen38ChainMTPLanes:
                             traces.head_output.logits
                         )[rows]
                         try:
-                            decision = timed("decision", lambda i=index, h=head: loops[i].decide(list(tokens[i]), h))
+                            decision = timed(
+                                "decision", lambda i=index, h=head: loops[i].decide_pass(list(tokens[i]), h)
+                            )
                         finally:
                             lane.chain.full_logits_rows = None
                         decisions[index] = decision
@@ -974,13 +988,23 @@ class Qwen38ChainMTPLanes:
                     timed("decision_write", lambda d=decision, l=lane: mtp_v2.write_verify_decision(model, l.mtp.verify, d))
                 timed("verify_tail_enqueue", lambda: launch(traces.verify_tail))
                 timed("draft_enqueue", lambda: launch(traces.split_draft))
-            rows = timed("readback", lambda: mtp_batch.read_batch_pass_rows(batch))
+            if split and batch.draft_samplers is not None:
+                rows = timed("readback", lambda: mtp_batch.read_batch_pass_rows_sampled(batch))
+            else:
+                rows = timed("readback", lambda: mtp_batch.read_batch_pass_rows(batch))
         timing["batch_pass"] = clock() - started
         records: dict[int, Any] = {}
         for index, loop in loops.items():
-            readback, next_tokens = rows[index]
+            readback, next_tokens, *draw_rows = rows[index]
             segments = {f"batch_{name}": value for name, value in timing.items()}
-            record = loop.complete_pass(list(tokens[index]), segments, readback, next_tokens, decisions.get(index))
+            record = loop.complete_pass(
+                list(tokens[index]),
+                segments,
+                readback,
+                next_tokens,
+                decisions.get(index),
+                draw_rows=draw_rows[0] if draw_rows else None,
+            )
             records[index] = self.items[index].mtp.record(record)
         self.batch_passes += 1
         return records

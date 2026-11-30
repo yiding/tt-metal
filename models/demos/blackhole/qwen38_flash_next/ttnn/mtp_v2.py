@@ -13,6 +13,7 @@ rewrites before any sparse row or indexer mask can expose them.
 
 from __future__ import annotations
 
+import dataclasses
 import os
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -67,6 +68,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.model import (
 )
 from models.demos.blackhole.qwen38_flash_next.ttnn.moe import SUPPORTED_ROWS, TARGET_VERIFIER_ROWS, Qwen38TTNNMoE
 from models.demos.blackhole.qwen38_flash_next.ttnn.mtp import Qwen38TTNNMTPInput
+from models.demos.blackhole.qwen38_flash_next.ttnn import mtp_draft_sampling as draft_sampling_module
 from models.demos.blackhole.qwen38_flash_next.ttnn.ple import (
     Qwen38TTNNPLE,
     Qwen38TTNNPLERowsPreparedInput,
@@ -376,6 +378,8 @@ class Qwen38TTNNVerifySplit:
     next_token: Any
     alignment_tokens: Any
     statistics: Any
+    # D21 (QWEN38_MTP_SAMPLED_DRAFTS=1): the split tail's and draft's device draft sampler; None: argmax drafts
+    draft_sampler: Any = None
 
     @classmethod
     def allocate(
@@ -385,6 +389,7 @@ class Qwen38TTNNVerifySplit:
         candidates_constants: Qwen38TTNNSamplingCandidateConstants,
         *,
         rows: int,
+        draft_sampler: Any = None,
     ) -> "Qwen38TTNNVerifySplit":
         candidates_constants.validate(mesh_contract)
         uploaded: list[Any] = []
@@ -420,19 +425,31 @@ class Qwen38TTNNVerifySplit:
                 statistics=upload(
                     torch.zeros(mtp_accept_module.STATS_SHAPE), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT, "accept statistics"
                 ),
+                draft_sampler=draft_sampler,
             )
         except BaseException:
             _deallocate(*uploaded)
             raise
 
     def host_written(self) -> tuple[Any, ...]:
-        return (self.accept_tile, self.accept_index, self.next_token, self.alignment_tokens)
+        own = (self.accept_tile, self.accept_index, self.next_token, self.alignment_tokens)
+        return own if self.draft_sampler is None else own + self.draft_sampler.host_written()
 
     def device_written(self) -> tuple[Any, ...]:
-        return (self.candidates_readback, self.statistics)
+        own = (self.candidates_readback, self.statistics)
+        return own if self.draft_sampler is None else own + self.draft_sampler.device_written()
 
     def deallocate(self) -> None:
-        _deallocate(*self.device_written(), *self.host_written())
+        _deallocate(
+            self.candidates_readback,
+            self.statistics,
+            self.accept_tile,
+            self.accept_index,
+            self.next_token,
+            self.alignment_tokens,
+        )
+        if self.draft_sampler is not None:
+            self.draft_sampler.release()
 
 
 @dataclass(frozen=True)
@@ -709,12 +726,14 @@ def allocate_verify_state(
     mtp_components=None,
     gdn_step_anchor_layers: Sequence[int] = (),
     candidates_constants: Qwen38TTNNSamplingCandidateConstants | None = None,
+    draft_sampling: bool | None = None,
 ) -> Qwen38TTNNVerifyState:
     """Allocate the verify constants and every layer's verify buffers beside ``state`` (before any capture).
 
     ``mtp_components`` (the builder's) enables the alignment rows; without it the pass reports ``first_draft = None``.
     ``gdn_step_anchor_layers`` names the GDN layers whose commits use the 1-row FP32 step recurrence;
-    ``candidates_constants`` adds the split verify's buffers (:class:`Qwen38TTNNVerifySplit`).
+    ``candidates_constants`` adds the split verify's buffers (:class:`Qwen38TTNNVerifySplit`); with them and the
+    alignment rows, ``draft_sampling`` (None: ``QWEN38_MTP_SAMPLED_DRAFTS``) adds the D21 device draft sampler.
     """
 
     if drafts not in SUPPORTED_DRAFTS:
@@ -811,7 +830,19 @@ def allocate_verify_state(
             )
         split = None
         if candidates_constants is not None:
-            split = Qwen38TTNNVerifySplit.allocate(mesh_device, mesh_contract, candidates_constants, rows=rows)
+            if draft_sampling is None:
+                draft_sampling = draft_sampling_module.sampled_drafts_from_env()
+            sampler = None
+            if draft_sampling and alignment is not None:
+                sampler = draft_sampling_module.Qwen38TTNNDraftSampler.allocate(
+                    mesh_device, drafts=drafts, pass_row_width=PASS_ROW_WIDTH
+                )
+                actions.append(("draft sampler", sampler.release))
+            split = Qwen38TTNNVerifySplit.allocate(
+                mesh_device, mesh_contract, candidates_constants, rows=rows, draft_sampler=sampler
+            )
+            if sampler is not None:
+                actions.pop()  # the split's deallocate releases it
             actions.append(("verify split buffers", split.deallocate))
         verify = Qwen38TTNNVerifyState(
             drafts=drafts,
@@ -1233,6 +1264,7 @@ def _forward_alignment(
     rope_rows,
     qsa_verify,
     selectors,
+    draft_sampler: Any = None,
 ):
     """The R alignment rows at P .. P + k: row j takes the target root at P + j and the target's prediction there,
     ``argmax_j``; returns ``d_1'`` (lane ``a`` of its argmaxes) and lands row ``a`` of its residuals in
@@ -1240,6 +1272,9 @@ def _forward_alignment(
 
     The tokens must be the argmaxes, not the shifted verify tokens ``[d_1 .. d_k, t']``: that form gives row a the
     rejected draft ``d_{a+1}`` whenever a < k. Rows past a are speculative and rewritten by the next pass.
+
+    ``draft_sampler`` (D21): ``d_1'`` is drawn by the device sampler from row ``a``'s candidate row (the host-written
+    ``q_index``) under the host-written policy (greedy: the argmax, bitwise); that row lands in ``first_row``.
     """
 
     alignment = verify.alignment
@@ -1268,13 +1303,36 @@ def _forward_alignment(
         selectors=selectors,
     )
     hidden = alignment.final_mixer.rows(residual, flat_views=True)
-    lanes = _resolve_rows(model, hidden, rows=verify.rows, sentinel_tail=constants.sentinel_tail)
+    retained: list[Any] | None = None if draft_sampler is None else []
+    lanes = _resolve_rows(model, hidden, rows=verify.rows, sentinel_tail=constants.sentinel_tail, retain=retained)
     _deallocate(hidden)
     first_draft = ttnn.gather(lanes, 3, accept.accepted_index, memory_config=dram)
     _deallocate(lanes)
+    if draft_sampler is not None:
+        (logits,) = retained
+        first_draft = _sample_alignment_draft(model, verify, draft_sampler, logits, first_draft)
     select_residual_row(residual, accept.accepted_tile, constants, output=alignment.residual)
     _deallocate(residual)
     return first_draft
+
+
+def _sample_alignment_draft(model, verify, draft_sampler, logits, greedy_lane):
+    """D21: the alignment rows' candidate rows, row ``a``'s gathered and landed in ``draft_sampler.first_row``, and
+    draw 0 from it beside the greedy ``d_1'`` lane; returns the drawn lane (the greedy lane and the logits released)."""
+
+    lm_head = model.model_io.lm_head
+    candidates = lm_head.sampling_candidates(
+        logits, verify.split.candidates_constants, into=draft_sampler.alignment_candidates
+    )
+    _deallocate(logits.tensor)
+    row = draft_sampler.alignment_row(candidates)
+    if not same_buffer(candidates, draft_sampler.alignment_candidates):
+        _deallocate(candidates)
+    _land(row, draft_sampler.first_row, label="draft sampler first row")
+    greedy_tile = draft_sampler.greedy_tile(greedy_lane)
+    drawn = draft_sampler.draw(row, greedy_tile, 0)
+    _deallocate(row, greedy_tile, greedy_lane)
+    return drawn
 
 
 def forward_verify(
@@ -1488,6 +1546,10 @@ class Qwen38TTNNVerifyHeadReadback:
     next_token: int
     argmaxes: tuple[int, ...]
     candidate_rows: torch.Tensor
+    # D21: the chain's draft proposal of this pass's drafts (``mtp_draft_sampling.Qwen38DraftProposal``; None: argmax
+    # drafts) and whether this pass's tail and draft can sample the next drafts (a draft sampler on the form)
+    draft_proposal: Any = None
+    drafts_samplable: bool = False
 
 
 @dataclass(frozen=True)
@@ -1500,6 +1562,9 @@ class Qwen38TTNNVerifyDecision:
     next_token: int
     alignment_tokens: tuple[int, ...]
     statistics: Mapping[str, Any] = field(default_factory=dict)
+    # D21: the next drafts' policy and uniforms (a device draft sampler draws them); None: the argmax drafts
+    draft_policy: Any = None
+    draft_uniforms: tuple[float, ...] | None = None
 
 
 def _split_prologue(model: Qwen38TTNNTextModel, verify: Qwen38TTNNVerifyState, state, *, catch_up: bool):
@@ -1641,10 +1706,12 @@ def forward_verify_tail(
     *,
     catch_up: bool,
     observer: Callable[[str], Any] | None = None,
+    draft_sampler: Any = None,
 ) -> Qwen38TTNNVerifyOutput:
     """The rest of a split pass once the host wrote its decision (:func:`write_verify_decision`): the alignment rows on
     the head's roots with the host's tokens, the readback row ``[a*, x*, d_1', alignment tokens]``, the accept scalar
-    for the next commit, then ``P <- P + a* + 1`` as the last op."""
+    for the next commit, then ``P <- P + a* + 1`` as the last op. ``draft_sampler`` (D21, the split's): ``d_1'`` is
+    the device sampler's draw (:func:`_forward_alignment`)."""
 
     _validate_verify_state(model, verify)
     if verify.split is None:
@@ -1681,6 +1748,7 @@ def forward_verify_tail(
                 rope_rows=rope,
                 qsa_verify=qsa_verify,
                 selectors=selectors,
+                draft_sampler=draft_sampler,
             )
         stage("alignment")
         readback = ttnn.concat(
@@ -1746,6 +1814,7 @@ def capture_verify_tail(
     guard: Callable[[str], AbstractContextManager[Any]],
     cq_id: int = 0,
     recorder: Any = None,
+    draft_sampler: Any = None,
 ) -> tuple[Any, Qwen38TTNNVerifyOutput]:
     """Capture the tail after the head whose roots it reads; the draft body is captured after this tail's output."""
 
@@ -1753,7 +1822,9 @@ def capture_verify_tail(
 
         def _body():
             with guard(f"verify tail capture catch_up={catch_up}"):
-                return forward_verify_tail(model, verify, state, head, catch_up=catch_up)
+                return forward_verify_tail(
+                    model, verify, state, head, catch_up=catch_up, draft_sampler=draft_sampler
+                )
 
         trace_id, output = _capture_trace(
             model.mesh_device, cq_id, _body, recorder=recorder, label=f"mtp verify tail catch_up={catch_up}"
@@ -1835,6 +1906,10 @@ def write_verify_decision(
         ttnn.copy_host_to_device_tensor(
             ttnn.from_torch(host, dtype=target.dtype, layout=layout, mesh_mapper=replicate), target
         )
+    if split.draft_sampler is not None:
+        # D21: the next drafts' policy (greedy unless the decision samples them) and, sampled, their uniforms and the
+        # alignment row index
+        split.draft_sampler.write_decision(accepted, decision.draft_policy, decision.draft_uniforms)
 
 
 # --------------------------------------------------------------------------- the device-decided sampled form
@@ -2284,6 +2359,7 @@ def forward_draft(
     *,
     derive_history: bool = True,
     observer: Callable[[str], Any] | None = None,
+    draft_sampler: Any = None,
 ) -> None:
     """The k - 1 draft rows of one pass at the device position ``P`` (after the previous verify's ``P <- P + a + 1``).
 
@@ -2292,6 +2368,10 @@ def forward_draft(
     resolve, and emits ``d_{i+1}``. Afterwards the next verify pass's ``token_row``, ``draft_lanes`` and
     ``draft.pass_row`` are assembled on device. No host tensor, no position change, no id through an FPU or reduce
     stage. ``derive_history=False`` leaves the history derivation to :func:`forward_draft_history`.
+
+    ``draft_sampler`` (D21, after the split tail that drew ``d_1``): each row's ``d_{i+1}`` is the device sampler's
+    draw from its candidate row (greedy policy: the argmax, bitwise), and the wide row ``[pass row | the k rows the
+    draws read]`` lands in ``draft_sampler.wide_row`` beside the pass row.
     """
 
     def stage(name: str) -> None:
@@ -2317,8 +2397,11 @@ def forward_draft(
     dram = ttnn.DRAM_MEMORY_CONFIG
     processed_rows = 0
     try:
+        if draft_sampler is not None and (verify.split is None or verify.split.draft_sampler is not draft_sampler):
+            raise ValueError("the draft sampler must be the verify state's split's")
         if derive_history:
             forward_draft_history(model, verify, draft)
+        draw_rows: list[Any] = []
         next_token = _lane(verify_output.readback, READBACK_FIXED_LANES.index("next_token"))
         drafts = [_lane(verify_output.readback, READBACK_FIXED_LANES.index("first_draft"))]
         # One real row per draft step: the mixers, the LM head and the resolve run their 1-row forms (row 0 of the
@@ -2392,13 +2475,25 @@ def forward_draft(
             hidden = alignment.final_mixer(residual_row)
             logits = lm_head(hidden)
             candidates = lm_head.greedy_candidates(logits, values_by_gather=True)
-            _deallocate(logits.tensor, hidden)
-            resolved = lm_head.resolve_greedy_on_device(candidates)  # FP32 TILE token row, column 0 = the id
-            _deallocate(candidates.local_indices, candidates.local_values)
-            resolved_lanes = ttnn.to_layout(resolved, ttnn.ROW_MAJOR_LAYOUT, memory_config=dram)
-            _deallocate(resolved)
-            drafts.append(_lane(resolved_lanes, 0))
-            _deallocate(resolved_lanes, position)
+            if draft_sampler is None:
+                _deallocate(logits.tensor, hidden)
+                resolved = lm_head.resolve_greedy_on_device(candidates)  # FP32 TILE token row, column 0 = the id
+                _deallocate(candidates.local_indices, candidates.local_values)
+                resolved_lanes = ttnn.to_layout(resolved, ttnn.ROW_MAJOR_LAYOUT, memory_config=dram)
+                _deallocate(resolved)
+                drafts.append(_lane(resolved_lanes, 0))
+                _deallocate(resolved_lanes, position)
+            else:
+                _deallocate(hidden)
+                resolved = lm_head.resolve_greedy_on_device(candidates)
+                _deallocate(candidates.local_indices, candidates.local_values)
+                draw_row = lm_head.sampling_candidates(
+                    logits, verify.split.candidates_constants, into=draft_sampler.scratch_row
+                )
+                _deallocate(logits.tensor)
+                drafts.append(draft_sampler.draw(draw_row, resolved, row + 1))
+                draw_rows.append(draw_row)
+                _deallocate(resolved, position)
             qsa_inputs.deallocate()
             rope.deallocate()
             processed_rows += 1
@@ -2418,6 +2513,8 @@ def forward_draft(
             if _shape(lanes) != shape or lanes.dtype != ttnn.float32 or lanes.layout != ttnn.ROW_MAJOR_LAYOUT:
                 raise RuntimeError(f"{name} must be FP32 ROW_MAJOR {shape}, got {tensor_metadata(lanes)}")
         _land(pass_row, draft.pass_row, label="assembled pass row")
+        if draft_sampler is not None:
+            draft_sampler.land_wide_row(pass_row, draw_rows)
         token_tile = ttnn.to_layout(token_lanes, ttnn.TILE_LAYOUT, memory_config=dram)
         model.model_io.embedding.validate_token_row(token_tile, label="assembled verify token row")
         _land(token_tile, verify.token_row, label="assembled verify token row")
@@ -2439,6 +2536,7 @@ def capture_draft(
     cq_id: int = 0,
     recorder: Any = None,
     derive_history: bool = True,
+    draft_sampler: Any = None,
 ) -> Any:
     """Capture the draft body (after the verify body whose readback address it reads); returns the trace id."""
 
@@ -2446,7 +2544,15 @@ def capture_draft(
 
         def _body():
             with guard(f"draft capture k={verify.drafts}"):
-                forward_draft(model, verify, draft, state, verify_output, derive_history=derive_history)
+                forward_draft(
+                    model,
+                    verify,
+                    draft,
+                    state,
+                    verify_output,
+                    derive_history=derive_history,
+                    draft_sampler=draft_sampler,
+                )
 
         trace_id, _ = _capture_trace(
             model.mesh_device, cq_id, _body, recorder=recorder, label=f"mtp draft k={verify.drafts}"
@@ -2469,6 +2575,35 @@ def read_pass_row(
     tokens = tuple(int(value) for value in lanes[: verify.rows])
     if any(token < 0 for token in tokens) or any(int(value) != ZERO_EMBEDDING_TOKEN for value in lanes[verify.rows :]):
         raise RuntimeError(f"pass row token lanes hold {lanes.tolist()}, expected {verify.rows} ids then the sentinel")
+    if tokens[0] != readback.next_token or tokens[1] != readback.first_draft:
+        expected = (readback.next_token, readback.first_draft)
+        raise RuntimeError(f"pass row token lanes start {tokens[:2]}, its verify row says {expected}")
+    return readback, tokens
+
+
+def read_pass_row_sampled(
+    verify: Qwen38TTNNVerifyState, draft: Qwen38TTNNDraftState
+) -> tuple[Qwen38TTNNVerifyReadback, tuple[int, ...], torch.Tensor]:
+    """D21: :func:`read_pass_row` from the draft sampler's wide row (one read): also the k candidate rows the draws
+    read (fp32 ``[k, ROW_WIDTH]``)."""
+
+    sampler = verify.split.draft_sampler
+    values, rows = sampler.read_wide_row()
+    readback, tokens = parse_pass_row_values(values, rows=verify.rows)
+    return readback, tokens, rows
+
+
+def parse_pass_row_values(values: torch.Tensor, *, rows: int) -> tuple[Qwen38TTNNVerifyReadback, tuple[int, ...]]:
+    """:func:`read_pass_row`'s parse and checks of a pass row's ``PASS_ROW_WIDTH`` lanes."""
+
+    values = values.reshape(-1)
+    if values.numel() != PASS_ROW_WIDTH:
+        raise RuntimeError(f"pass row readback has {values.numel()} lanes, expected {PASS_ROW_WIDTH}")
+    readback = _verify_readback(values[:READBACK_WIDTH], rows=rows)
+    lanes = values[READBACK_WIDTH:]
+    tokens = tuple(int(value) for value in lanes[:rows])
+    if any(token < 0 for token in tokens) or any(int(value) != ZERO_EMBEDDING_TOKEN for value in lanes[rows:]):
+        raise RuntimeError(f"pass row token lanes hold {lanes.tolist()}, expected {rows} ids then the sentinel")
     if tokens[0] != readback.next_token or tokens[1] != readback.first_draft:
         expected = (readback.next_token, readback.first_draft)
         raise RuntimeError(f"pass row token lanes start {tokens[:2]}, its verify row says {expected}")
@@ -2731,6 +2866,11 @@ class Qwen38TTNNMTPChain:
         self.first_draft: int | None = None
         self.next_tokens: tuple[int, ...] | None = None  # the next pass's verify tokens, assembled by the draft
         self.finished = False
+        # D21: the split form's device draft sampler (QWEN38_MTP_SAMPLED_DRAFTS) and the proposal of next_tokens' drafts
+        # (None: argmax drafts, decided by the point-mass acceptance)
+        self.draft_sampler = verify.split.draft_sampler if traces.split and verify.split is not None else None
+        self.draft_proposal: Any = None
+        self.draft_mismatches = 0  # sampled drafts the host law did not predict (never expected)
 
     def _require_room(self) -> None:
         if self.finished:
@@ -2747,6 +2887,19 @@ class Qwen38TTNNMTPChain:
         result = action()
         segments[name] = self.clock_ns() - started
         return result
+
+    def decide_pass(self, tokens: Sequence[int], head: Qwen38TTNNVerifyHeadReadback) -> Qwen38TTNNVerifyDecision:
+        """``decide`` on a split head, with the drafts' proposal (D21: the q rows, policy and uniforms they were drawn
+        with) and whether the tail can sample the next drafts."""
+
+        if self.draft_sampler is not None:
+            head = dataclasses.replace(head, draft_proposal=self.draft_proposal, drafts_samplable=True)
+        return self.decide(tokens, head)
+
+    def forget_proposal(self) -> None:
+        """Host-written drafts follow (a restart, a half pass): the next pass's drafts are not the sampler's."""
+
+        self.draft_proposal = None
 
     def _finish_pass(self, tokens: Sequence[int], segments: dict[str, int]) -> Qwen38TTNNMTPPassRecord:
         launch, form = (self.replay, "replay") if self.enqueue is None else (self.enqueue, "enqueue")
@@ -2773,7 +2926,7 @@ class Qwen38TTNNMTPChain:
             head = self._timed(
                 segments, "head_readback", lambda: read_verify_head(self.head_output, rows=self.verify.rows)
             )
-            decision = self._timed(segments, "decision", lambda: self.decide(tokens, head))
+            decision = self._timed(segments, "decision", lambda: self.decide_pass(tokens, head))
             self._timed(segments, "decision_write", lambda: write_verify_decision(self.model, self.verify, decision))
             self._timed(segments, f"verify_tail_{form}", lambda: launch(self.traces.verify_tail))
         if self.traces.draft_history is not None:
@@ -2792,14 +2945,22 @@ class Qwen38TTNNMTPChain:
                     self.model, self.verify, accepted=lanes[0], next_token=lanes[1], first_draft=lanes[2]
                 ),
             )
-        readback, next_tokens = self._timed(segments, "readback", lambda: read_pass_row(self.verify, self.draft))
+        draw_rows = None
+        if self.draft_sampler is not None:
+            readback, next_tokens, draw_rows = self._timed(
+                segments, "readback", lambda: read_pass_row_sampled(self.verify, self.draft)
+            )
+        else:
+            readback, next_tokens = self._timed(segments, "readback", lambda: read_pass_row(self.verify, self.draft))
         if lanes is not None and lanes != (
             readback.accepted,
             readback.next_token,
             ZERO_EMBEDDING_TOKEN if readback.first_draft is None else readback.first_draft,
         ):
             raise RuntimeError(f"the early verify lanes {lanes} are not the pass row's verify lanes")
-        return self.complete_pass(tokens, segments, readback, next_tokens, decision, early_rows=early_rows)
+        return self.complete_pass(
+            tokens, segments, readback, next_tokens, decision, early_rows=early_rows, draw_rows=draw_rows
+        )
 
     def complete_pass(
         self,
@@ -2810,11 +2971,14 @@ class Qwen38TTNNMTPChain:
         decision: Qwen38TTNNVerifyDecision | None,
         *,
         early_rows: Qwen38TTNNPLEEarlyRows | None = None,
+        draw_rows: torch.Tensor | None = None,
     ) -> Qwen38TTNNMTPPassRecord:
         """The host side of a pass after its pass row was read: the checks, the PLE context commit, the record and
-        the loop's position (also a batch pass's per-lane completion, ``mtp_batch``)."""
+        the loop's position (also a batch pass's per-lane completion, ``mtp_batch``). ``draw_rows`` (D21): the
+        candidate rows the next drafts were drawn from (the wide row's)."""
 
         self.next_tokens = tuple(int(value) for value in next_tokens)
+        self.draft_proposal = draft_sampling_module.proposal_for(self.draft_sampler, draw_rows, decision)
         if readback.first_draft is None:
             raise RuntimeError("the verify readback carries no first draft; the chain needs the alignment rows")
         if decision is not None and (readback.accepted, readback.next_token) != (
@@ -2996,6 +3160,9 @@ class Qwen38TTNNMTPEagerBodies:
         )
         self.timings_ns: dict[str, int] = {name: 0 for name in EAGER_BODY_NAMES.values()}
         self.runs: dict[str, int] = {name: 0 for name in EAGER_BODY_NAMES.values()}
+        # D21: the split tail and its draft take the split's draft sampler (the fused and device-decided forms do not)
+        self.draft_sampler = None if verify.split is None else verify.split.draft_sampler
+        self._tail_ran = False
 
     def _land_verify(self, output: Qwen38TTNNVerifyOutput) -> None:
         if self.verify_output.active:
@@ -3015,13 +3182,16 @@ class Qwen38TTNNMTPEagerBodies:
         started = self.clock_ns()
         model, verify, state = self.model, self.verify, self.state
         if trace_id == EAGER_VERIFY_FIRST or trace_id == EAGER_VERIFY_CATCH_UP:
+            self._tail_ran = False
             self._land_verify(forward_verify(model, verify, state, catch_up=trace_id == EAGER_VERIFY_CATCH_UP))
         elif trace_id == EAGER_COMMIT:
             forward_commit(model, verify, state)
         elif trace_id == EAGER_DRAFT:
             if not self.verify_output.active:
                 raise RuntimeError("the eager draft needs the verify body's readback row")
-            forward_draft(model, verify, self.draft, state, self.verify_output)
+            sampler, self._tail_ran = (self.draft_sampler if self._tail_ran else None), False
+            sampled = {} if sampler is None else {"draft_sampler": sampler}  # switch off: main's call
+            forward_draft(model, verify, self.draft, state, self.verify_output, **sampled)
             # the draft landed the verify row in the pass row: the readback buffer is free
             self.verify_output.release_tensors()
         elif trace_id == EAGER_VERIFY_HEAD:
@@ -3034,11 +3204,14 @@ class Qwen38TTNNMTPEagerBodies:
         elif trace_id == EAGER_VERIFY_TAIL:
             if self.head_output is None or not self.head_output.active:
                 raise RuntimeError("the eager verify tail needs the live head output")
-            self._land_verify(forward_verify_tail(model, verify, state, self.head_output, catch_up=False))
+            sampled = {} if self.draft_sampler is None else {"draft_sampler": self.draft_sampler}
+            self._land_verify(forward_verify_tail(model, verify, state, self.head_output, catch_up=False, **sampled))
+            self._tail_ran = True
             self._release_head()
         else:  # EAGER_VERIFY_SAMPLED
             if self.accept_constants is None:
                 raise RuntimeError("the device-decided sampled form needs the accept constants")
+            self._tail_ran = False
             self._land_verify(forward_verify_sampled(model, verify, state, self.accept_constants, catch_up=False))
         self.timings_ns[name] += self.clock_ns() - started
         self.runs[name] += 1
@@ -3912,6 +4085,8 @@ __all__ = [
     "read_accept_statistics",
     "read_candidate_rows",
     "read_pass_row",
+    "read_pass_row_sampled",
+    "parse_pass_row_values",
     "read_verify_head",
     "read_verify_output",
     "READBACK_WIDTH",

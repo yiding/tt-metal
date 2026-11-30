@@ -3151,8 +3151,22 @@ class Qwen38TracedChain:
                         mtp_v2.write_verify_decision(
                             model, target.verify, mtp_v2.decide_greedy(warm_tokens_pass, head_readback)
                         )
-                        output = mtp_v2.forward_verify_tail(model, target.verify, state, head, catch_up=False)
-                    mtp_v2.forward_draft(model, target.verify, target.draft, state, output)
+                        output = mtp_v2.forward_verify_tail(
+                            model,
+                            target.verify,
+                            state,
+                            head,
+                            catch_up=False,
+                            draft_sampler=target.verify.split.draft_sampler,
+                        )
+                    mtp_v2.forward_draft(
+                        model,
+                        target.verify,
+                        target.draft,
+                        state,
+                        output,
+                        draft_sampler=None if head is None else target.verify.split.draft_sampler,
+                    )
                     synchronize()
                     if head is not None:
                         head.release_tensors()
@@ -3604,10 +3618,19 @@ class Qwen38TracedChain:
                         model, verify, state, catch_up=False, guard=guard, cq_id=0, recorder=recorder
                     ),
                 )
+                draft_sampler = verify.split.draft_sampler  # D21 (QWEN38_MTP_SAMPLED_DRAFTS), else None
                 verify_tail, split_verify_output = captured(
                     "verify_tail",
                     lambda: mtp_v2.capture_verify_tail(
-                        model, verify, state, head_output, catch_up=False, guard=guard, cq_id=0, recorder=recorder
+                        model,
+                        verify,
+                        state,
+                        head_output,
+                        catch_up=False,
+                        guard=guard,
+                        cq_id=0,
+                        recorder=recorder,
+                        draft_sampler=draft_sampler,
                     ),
                 )
                 split_draft, _ = captured(
@@ -3622,6 +3645,7 @@ class Qwen38TracedChain:
                             guard=guard,
                             cq_id=0,
                             recorder=recorder,
+                            draft_sampler=draft_sampler,
                         ),
                         None,
                     ),
@@ -4031,13 +4055,28 @@ class Qwen38TracedChain:
                 )
                 target.capture_ms["verify_head"] = (clock_ns() - capture_started_ns) / 1e6
                 capture_started_ns = clock_ns()
+                draft_sampler = target.verify.split.draft_sampler  # D21 (QWEN38_MTP_SAMPLED_DRAFTS), else None
                 verify_tail, split_verify_output = mtp_v2.capture_verify_tail(
-                    model, target.verify, state, head_output, catch_up=False, guard=guard, cq_id=0
+                    model,
+                    target.verify,
+                    state,
+                    head_output,
+                    catch_up=False,
+                    guard=guard,
+                    cq_id=0,
+                    draft_sampler=draft_sampler,
                 )
                 target.capture_ms["verify_tail"] = (clock_ns() - capture_started_ns) / 1e6
                 capture_started_ns = clock_ns()
                 split_draft = mtp_v2.capture_draft(
-                    model, target.verify, target.draft, state, split_verify_output, guard=guard, cq_id=0
+                    model,
+                    target.verify,
+                    target.draft,
+                    state,
+                    split_verify_output,
+                    guard=guard,
+                    cq_id=0,
+                    draft_sampler=draft_sampler,
                 )
                 target.capture_ms["split_draft"] = (clock_ns() - capture_started_ns) / 1e6
                 target.split_traces = mtp_v2.Qwen38TTNNMTPTraces(

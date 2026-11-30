@@ -91,9 +91,11 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.sampling import (
     sample_candidates,
     sample_full_vocabulary,
 )
+from models.demos.blackhole.qwen38_flash_next.ttnn import mtp_draft_sampling
 from models.demos.blackhole.qwen38_flash_next.ttnn.speculative_sampling import (
     Qwen38SpeculativeAcceptance,
     accept_point_mass,
+    accept_speculative,
 )
 
 SAMPLING_REQUEST_FIELDS = (
@@ -548,6 +550,10 @@ class Qwen38SampledDraftingStats:
     resampled: int = 0
     guard_deviations: int = 0  # device-decided rows whose kept minimum did not clear the shard floor
     acceptance_probabilities: list[float] = field(default_factory=list)
+    # D21 (QWEN38_MTP_SAMPLED_DRAFTS): passes decided by the speculative-sampling acceptance on device-sampled drafts,
+    # and passes whose sampled drafts the host law did not predict (decided by the point-mass acceptance instead)
+    speculative_passes: int = 0
+    draft_mismatches: int = 0
 
     def record_device(self, statistics: Sequence[float], drafts: int) -> None:
         """One device-decided pass from its 16 statistics lanes (``fused/mtp_accept``): ``a*`` drafts accepted,
@@ -591,6 +597,11 @@ class Qwen38SampledDraftingStats:
             if not probabilities
             else round(sum(probabilities) / len(probabilities), 4),
             "acceptance_probability_histogram": histogram,  # equal bins over [0, 1]; the last one holds 1.0
+            **(
+                {"speculative_passes": self.speculative_passes, "draft_mismatches": self.draft_mismatches}
+                if self.speculative_passes or self.draft_mismatches
+                else {}
+            ),
         }
 
 
@@ -613,6 +624,8 @@ class Qwen38SamplingRequest:
     # The device path (``generate_sampled_on_device``): its splitmix64 stream, the draws written (the ledger), how
     # many first tokens the host had to rewrite (a continuation whose row the previous request's policy chose).
     stream: UniformStream = field(init=False, repr=False)
+    # D21: the device draft draws' uniforms (their own splitmix64 stream, so the acceptance's draws stay the generator's)
+    draft_stream: UniformStream = field(init=False, repr=False)
     uniforms: list[float] = field(default_factory=list)
     first_token_rewrites: int = 0
     verified_steps: int = 0
@@ -630,6 +643,7 @@ class Qwen38SamplingRequest:
             raise TypeError(f"logprobs must be a bool, got {self.logprobs!r}")
         self.generator = torch.Generator(device="cpu").manual_seed(self.parameters.seed)
         self.stream = UniformStream(self.parameters.seed)
+        self.draft_stream = UniformStream(mtp_draft_sampling.draft_stream_seed(self.parameters.seed))
 
     def device_policy(self, *, presence_on_device: bool = False) -> Qwen38DeviceSamplerPolicy | None:
         """The device sampler's policy for this request, or ``None`` when it takes the host loop: penalties, a
@@ -760,7 +774,14 @@ def accept_pass(
     Row j of ``tokens`` ``[t_P, d_1 .. d_k]`` gives ``p_j`` from its candidate row with the history
     ``session.committed + tokens[:j + 1]``, or from the eagerly gathered verify logits when the guard fails; the
     point-mass acceptance draws from ``request.draw``. The alignment tokens are ``[d_1 .. d_a*, x*]`` then the
-    zero-embedding sentinel."""
+    zero-embedding sentinel.
+
+    D21: drafts the device sampled (``head.draft_proposal``: the q rows, policy and uniforms they were drawn with) take
+    the speculative-sampling acceptance against q, the device sampler's exact law (``mtp_draft_sampling.draft_law``),
+    after the host re-derived every draft from its uniform; a draft the law does not predict sends the pass to the
+    point-mass acceptance (exact for any drafts). With ``head.drafts_samplable`` the decision asks the tail to sample
+    the next drafts under the request's device policy (None: argmax drafts) with k uniforms of ``request.draft_stream``.
+    """
 
     rows = len(tokens)
     if tuple(head.candidate_rows.shape) != (rows, SAMPLING_CANDIDATE_ROW_SHAPE[3]):
@@ -792,23 +813,46 @@ def accept_pass(
                 prompt_tokens=prompt_tokens,
             )
 
-    acceptance = accept_point_mass(distribution, pass_tokens[1:], request.draw)
+    drafts = pass_tokens[1:]
+    proposal = getattr(head, "draft_proposal", None)
+    laws = None
+    if proposal is not None:
+        laws = proposal.laws()
+        if len(laws) != len(drafts) or mtp_draft_sampling.check_draws(laws, proposal.uniforms, drafts):
+            request.mtp.draft_mismatches += 1
+            laws = None
+    if laws is not None:
+        acceptance = accept_speculative(distribution, drafts, [law.distribution() for law in laws], request.draw)
+        request.mtp.speculative_passes += 1
+    else:
+        acceptance = accept_point_mass(distribution, drafts, request.draw)
     request.mtp.record(acceptance, fallbacks)
     if request.mtp_arithmetic is None:
         request.mtp_arithmetic = ARITHMETIC_HOST
     alignment = pass_tokens[1 : acceptance.accepted + 1] + [acceptance.token]
     alignment += [ZERO_EMBEDDING_TOKEN] * (rows - len(alignment))
+    draft_policy = draft_uniforms = None
+    if getattr(head, "drafts_samplable", False):
+        policy = request.device_policy()
+        if policy is not None and not policy.greedy:
+            draft_policy = policy
+            draft_uniforms = tuple(request.draft_stream.next_uniform() for _ in range(rows - 1))
+    statistics = {
+        "sampled": True,
+        "draws": acceptance.draws,
+        "fallbacks": fallbacks,
+        "resampled": acceptance.resampled,
+        "acceptance_probabilities": acceptance.acceptance_probabilities,
+    }
+    if laws is not None:
+        statistics["speculative"] = True
     return mtp_v2.Qwen38TTNNVerifyDecision(
         acceptance.accepted,
         acceptance.token,
         tuple(alignment),
-        {
-            "sampled": True,
-            "draws": acceptance.draws,
-            "fallbacks": fallbacks,
-            "resampled": acceptance.resampled,
-            "acceptance_probabilities": acceptance.acceptance_probabilities,
-        },
+        statistics,
+        draft_policy=draft_policy,
+        draft_uniforms=draft_uniforms,
     )
 
 

@@ -3653,9 +3653,12 @@ class Qwen38TTNNMTPChunkExtension:
             if index:
                 _deallocate(scalar)
 
-    def write_whole_slab_tokens(self, model: Qwen38TTNNTextModel, slab_state, token_ids: Sequence[int]) -> None:
+    def write_whole_slab_tokens(
+        self, model: Qwen38TTNNTextModel, slab_state, token_ids: Sequence[int], features=None
+    ) -> None:
         """Host write of a slab's MTP tokens (the tokens at P + 1 .. P + rows, pads past the real rows) into the slab
-        state's own token row, with its feature rows cleared (text: the hybrid chain has no image prefill).
+        state's own token row, with its feature rows (``features``: the tower's row of every image pad among them in
+        order, T14; None: cleared, text).
 
         The streamed prefill embedded the slab's backbone rows from that token row at the start of the group, before
         layer 0; the MTP layer runs after layer 47, and the next group rewrites the row before it reads it."""
@@ -3666,7 +3669,7 @@ class Qwen38TTNNMTPChunkExtension:
         token_ids = [int(token) for token in token_ids]
         if len(token_ids) != rows:
             raise ValueError(f"a {rows}-row MTP slab takes {rows} tokens, got {len(token_ids)}")
-        self._write_rows(model, token_ids, None, slab_state.token_row, slab_state.feature_rows)
+        self._write_rows(model, token_ids, features, slab_state.token_row, slab_state.feature_rows)
 
     def forward_slab(
         self,

@@ -53,7 +53,7 @@ import torch
 from loguru import logger
 
 import ttnn
-from models.demos.blackhole.qwen38_flash_next import mrope
+from models.demos.blackhole.qwen38_flash_next import mrope, vision_splice
 from models.demos.blackhole.qwen38_flash_next.tools.qwen38_prefill_driver import (
     CHUNK_PAD_TOKEN_ID,
     Qwen38ChunkPrefill,
@@ -89,6 +89,24 @@ BACKBONE_LAYERS = 48
 PLE_LAYER = 1
 RESIDUAL_BRANCHES = 4
 HIDDEN_SIZE = 2560
+# T14 (prototype): image prompts (feature rows) on the streamed path instead of the pass-major chunk driver.
+# ``QWEN38_STREAMED_IMAGES=1`` turns it on (default off in the prototype: main's VS4 routing).
+STREAMED_IMAGES_ENV = "QWEN38_STREAMED_IMAGES"
+
+
+def streamed_images_from_env() -> bool:
+    return os.environ.get(STREAMED_IMAGES_ENV, "0").strip().lower() in ("1", "true", "on", "yes")
+
+
+def _pad_prefix(tokens: Sequence[int]) -> list[int]:
+    """``out[i]`` = the image pads among ``tokens[:i]`` (the feature cursor of row i)."""
+
+    out = [0]
+    for token in tokens:
+        out.append(out[-1] + (int(token) == mrope.IMAGE_TOKEN_ID))
+    return out
+
+
 # BF16 residual rows of one prompt row held between layers, per device.
 RESIDUAL_BYTES_PER_ROW = RESIDUAL_BRANCHES * (HIDDEN_SIZE // TP_SIZE) * 2
 # DRAM kept free beyond the held residual rows when a group's size is derived from the free DRAM: a pass's transients
@@ -844,6 +862,7 @@ class Qwen38StreamedPrefill:
         slab_traces: Any | None = None,
         row_group_sizes: Sequence[int] = (),
         row_groups_ready: bool = False,
+        images: bool = False,
     ) -> None:
         if chunk_state is None or int(chunk_state.rows) != CHUNK_ROWS:
             raise ValueError(f"the streamed prefill needs the {CHUNK_ROWS}-row chunk state (the tail and the hand-off)")
@@ -872,6 +891,13 @@ class Qwen38StreamedPrefill:
         self.mtp = mtp
         self.long_mtp = long_mtp
         self._mtp_ahead: list[int] | None = None
+        self.images = bool(images)  # T14 prototype: feature rows (image pads) taken; else refused (VS4)
+        # T14: the prompt's feature rows (one per image pad of the streamed rows, in order) and the pads before each
+        # row of the passes' tokens / of the MTP layer's tokens one ahead; None for text
+        self._features: torch.Tensor | None = None
+        self._pads_before: list[int] | None = None
+        self._mtp_features: torch.Tensor | None = None
+        self._mtp_pads_before: list[int] | None = None
         self.model = model
         self.mesh = mesh
         self.state = state
@@ -947,9 +973,16 @@ class Qwen38StreamedPrefill:
         del time_each_chunk  # a pass-major option: no per-chunk replays here
         if between_chunks is not None:
             raise ValueError("the streamed prefill runs no lanes admission (between_chunks is a TP4 lanes hook)")
-        if features is not None:
-            raise ValueError("the streamed prefill takes text prompts only (vision is a TP4 feature)")
+        if features is not None and not self.images:
+            raise ValueError("the streamed prefill takes text prompts only (T14: images=True streams feature rows)")
         tokens = [int(token) for token in token_ids]
+        if features is not None and not int(features.shape[0]):
+            features = None
+        pads = sum(1 for token in tokens if token == mrope.IMAGE_TOKEN_ID)
+        if pads != (0 if features is None else int(features.shape[0])):
+            raise ValueError(f"{pads} image pads in the prefill vs {0 if features is None else int(features.shape[0])} feature rows")
+        if pads and positions is None:
+            raise ValueError("image pads need the prompt's rotary positions (mrope) and their feature rows")
         if self.mtp is not None and following_token is None:
             raise ValueError("an MTP-drafting chain's prefill needs the token following the prefilled ones")
         if isinstance(start_position, bool) or type(start_position) is not int or start_position < 0:
@@ -963,10 +996,29 @@ class Qwen38StreamedPrefill:
             raise ValueError(f"{positions.length} rotary positions for a prefill ending at {start_position + len(tokens)}")
         started_ns = time.perf_counter_ns()
         aligned = alignment_steps(start_position, len(tokens))
+        if pads and any(token == mrope.IMAGE_TOKEN_ID for token in tokens[:aligned]):
+            raise ValueError(
+                f"image pads in the {aligned} alignment steps from position {start_position}: an image prompt's pads "
+                "never take 1-row steps"
+            )
         for token in tokens[:aligned]:
             ple_context = self.forced_step(token, ple_context)
         position = start_position + aligned
         remaining = tokens[aligned:]
+        self._features = self._pads_before = self._mtp_features = self._mtp_pads_before = None
+        if pads:
+            # the alignment steps hold no pads: the features are the streamed rows' own, in order
+            self._features = features
+            self._pads_before = _pad_prefix(remaining)
+            if self.mtp is not None:
+                # the MTP layer's tokens one ahead (remaining[1:] + following): the pads of remaining[1:] (the
+                # following token is the prompt's last, text: a prompt ends in text after its last image)
+                first_pad = int(remaining[0] == mrope.IMAGE_TOKEN_ID) if remaining else 0
+                self._mtp_features = features[first_pad:]
+                ahead = remaining[1:] + [int(following_token)]
+                if int(following_token) == mrope.IMAGE_TOKEN_ID:
+                    raise ValueError("the token following the prefill is an image pad (the prompt must end in text)")
+                self._mtp_pads_before = _pad_prefix(ahead)
         if self.cover_forms:
             passes = plan_cover_passes(
                 remaining,
@@ -1046,6 +1098,9 @@ class Qwen38StreamedPrefill:
         for index, item in enumerate(passes):
             chunk_positions = Qwen38ChunkPrefill._chunk_positions(positions, item.position, item.tokens)
             extra = {} if pending is None else {"ple_contexts": pending.contexts[index]}
+            pass_features = self._pass_features(item)
+            if pass_features is not None:
+                extra["features"] = pass_features
             inputs = self.model.prepare_chunk_inputs(
                 item.chunk_state, list(item.tokens), ple_context=ple_context, positions=chunk_positions, **extra
             )
@@ -1054,6 +1109,24 @@ class Qwen38StreamedPrefill:
                 inputs = replace(inputs, embedding_rows=_PendingPLERows(pending, index))
             prepared.append(inputs)
         return prepared, ple_context
+
+    def _pass_features(self, item):
+        """T14: the feature rows of a pass's image pads (its real rows; the padding is the pad token), None for text."""
+
+        if self._features is None:
+            return None
+        first = self._pads_before[item.start]
+        last = self._pads_before[item.start + item.real_rows]
+        return self._features[first:last] if last > first else None
+
+    def _mtp_pass_features(self, item):
+        """T14: the feature rows of the MTP layer's tokens one ahead of a pass's real rows, None for text."""
+
+        if self._mtp_features is None:
+            return None
+        first = self._mtp_pads_before[item.start]
+        last = self._mtp_pads_before[item.start + item.real_rows]
+        return self._mtp_features[first:last] if last > first else None
 
     def _ple_embedding_rows(self, inputs):
         """A pass's host PLE rows: prepared with its inputs, or (W39) converted from the background read."""
@@ -1176,7 +1249,7 @@ class Qwen38StreamedPrefill:
             for item, inputs in zip(group, prepared):
                 form = item.chunk_state
                 ttnn.copy_host_to_device_tensor(inputs.token_rows, form.token_row)
-                model.write_chunk_feature_rows(form.feature_rows, None)
+                model.write_chunk_feature_rows(form.feature_rows, getattr(inputs, "feature_rows", None))
                 residuals.append(
                     model._embed_residual_rows_from_device_token(form.token_row, feature_rows=form.feature_rows.tensor)
                 )
@@ -1478,9 +1551,11 @@ class Qwen38StreamedPrefill:
         ahead = self._mtp_ahead[item.start : item.start + item.real_rows]
         # the padded tail and a padded long pass pad their MTP tokens too
         ahead = ahead + [self.pad_token_id] * (item.rows - len(ahead))
+        mtp_features = self._mtp_pass_features(item)
+        feature_kwargs = {} if mtp_features is None else {"features": mtp_features}
         whole = getattr(self.long_mtp, "has_slab_layer_state", None)
         if item.kind == "slab" and callable(whole) and whole(item.rows):
-            self.long_mtp.write_whole_slab_tokens(model, item.chunk_state, ahead)
+            self.long_mtp.write_whole_slab_tokens(model, item.chunk_state, ahead, **feature_kwargs)
             self.long_mtp.forward_slab(
                 model,
                 residual,
@@ -1495,7 +1570,7 @@ class Qwen38StreamedPrefill:
         if item.kind == "slab":
             # a padded slab runs the 128-row slices that hold real rows only (the MTP layer is a QSA layer)
             slices = -(-item.real_rows // LONG_CHUNK_ROWS)
-            self.long_mtp.write_slab_tokens(model, ahead[: slices * LONG_CHUNK_ROWS])
+            self.long_mtp.write_slab_tokens(model, ahead[: slices * LONG_CHUNK_ROWS], **feature_kwargs)
             self.long_mtp.forward_slab_rows(
                 model,
                 residual,
@@ -1505,7 +1580,7 @@ class Qwen38StreamedPrefill:
             )
             return
         extension = self.mtp if item.kind == "short" else self.long_mtp
-        extension.write_tokens(model, ahead)
+        extension.write_tokens(model, ahead, **feature_kwargs)
         constants = item.chunk_state.qsa_chunk_constants
         qsa_chunk = qsa_module.derive_qsa_chunk_inputs(
             scalar, model.qsa_position_constants, constants, kv_valid_rows=int(item.position) + item.rows
@@ -1707,8 +1782,9 @@ def streamed_prefill_runner(
         rows = runner.planned_rows(token_ids, start_position, window)
         if features is not None and not int(features.shape[0]):
             features = None  # an image prompt's extension without pads: its rotary positions alone stream
-        # VS4: feature rows (image pads) run the chunk driver, which splices them; the streamed body takes text only.
-        if rows < threshold or features is not None:
+        # VS4: feature rows (image pads) run the chunk driver, which splices them; T14 (QWEN38_STREAMED_IMAGES /
+        # runner.stream_images): they stream like text, from the same cutoff.
+        if rows < threshold or (features is not None and not runner.stream_images):
             runner.last_stats = None
             # the chain's segmented chunk traces when it captured them (TP1 / TP2 traced decode), else eager bodies
             chain_mtp = getattr(chain, "mtp", None)
@@ -1756,6 +1832,7 @@ def streamed_prefill_runner(
             # T1: the row-group schedule once the chain's cover warm compiled it (runner.row_groups_ready)
             row_group_sizes=runner.row_group_sizes,
             row_groups_ready=runner.row_groups_ready,
+            images=runner.stream_images,
         )
         prefill.score_blocks_override = getattr(runner, "score_blocks_override", None)  # the open's width warm (W24)
         result = prefill.run(
@@ -1815,6 +1892,7 @@ def streamed_prefill_runner(
     runner.cutoff = cutoff
     runner.pass_costs = costs
     runner.cover_forms = False
+    runner.stream_images = streamed_images_from_env()  # T14 prototype switch
     runner.score_blocks_override = None
     # T1: the row-group sizes (QWEN38_ROW_GROUPS; empty: the per-pass schedule) and whether the chain's cover warm
     # compiled them (set by the first cover warm prefill; a chain that never ran one keeps the per-pass schedule)

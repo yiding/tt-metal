@@ -73,12 +73,12 @@ def reference_penalties(logits: torch.Tensor, output: list[int], presence: float
     return logits.reshape(-1)
 
 
-def _history(seed: int, ids: torch.Tensor, prompt_len: int = 6, length: int = 40) -> list[int]:
-    """A prompt then an output that repeats some candidate ids and some unread ids."""
+def _history(seed: int, ids: torch.Tensor, prompt_len: int = 6, length: int = 40, unread: float = 0.4) -> list[int]:
+    """A prompt then an output that repeats some candidate ids and (a fraction ``unread``) unread ids."""
 
     rng = random.Random(seed)
     pool = ids.reshape(-1).tolist()
-    out = [rng.choice(pool) if rng.random() < 0.6 else rng.randrange(TOKENIZER_SIZE) for _ in range(length)]
+    out = [rng.choice(pool) if rng.random() >= unread else rng.randrange(TOKENIZER_SIZE) for _ in range(length)]
     out += [out[0]] * rng.randrange(4)  # a token repeated several times
     return [rng.randrange(TOKENIZER_SIZE) for _ in range(prompt_len)] + out
 
@@ -318,7 +318,9 @@ def test_the_pass_rows_count_vllms_speculative_outputs(presence, frequency) -> N
             torch.stack([Qwen38CandidateRow.emulate(l).to_host_row().reshape(-1) for l in rows_logits])
         )
         prompt_part = [7, 8, 9]
-        committed = prompt_part + _history(seed, rows.ids[0], prompt_len=0, length=20)
+        # a lifting penalty sends a row with an unread output token to the full row (the guard tests cover that): none
+        lifts = presence < 0 or frequency < 0
+        committed = prompt_part + _history(seed, rows.ids[0], prompt_len=0, length=20, unread=0.0 if lifts else 0.4)
         pass_tokens = [int(rows.ids[j, 0, j]) for j in range(5)]  # drafts among the candidates
         pass_tokens[3] = pass_tokens[1]  # a draft repeated inside the pass
         # vLLM's target rows: the output (with the last sampled token t_P), then the drafts before the row

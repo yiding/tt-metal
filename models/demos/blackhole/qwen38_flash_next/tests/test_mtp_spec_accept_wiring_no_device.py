@@ -231,3 +231,35 @@ def test_no_device_a_lanes_own_pass_reads_q_source_b_from_its_batch_segment(monk
     assert (own_after_batch.q_a, own_after_batch.q_a_offset) == ("own wide", 40)
     assert (own_after_batch.q_b, own_after_batch.q_b_offset) == ("batch wide", 300 + mtp_batch.PASS_ROW_WIDTH)
     assert (chat.q_b, chat.q_b_offset) == ("own wide", 40)
+
+
+def test_no_device_the_batch_warm_compiles_each_lanes_batch_bound_accept(monkeypatch) -> None:
+    """The lanes' own accept traces bind q source B to the batch wide row (compile-time offsets: one program per lane);
+    the batch warm (misses allowed) runs each in mode 0 before the captures (misses forbidden)."""
+
+    from models.demos.blackhole.qwen38_flash_next.ttnn import mtp_batch
+
+    calls = []
+    monkeypatch.setattr(mtp_v2, "_upload_replicated", lambda *args, **kwargs: "zero head")
+    monkeypatch.setattr(mtp_batch.ttnn, "deallocate", lambda tensor: calls.append(("free", tensor)))
+    monkeypatch.setattr(mtp_batch.ttnn, "synchronize_device", lambda mesh: None)
+    monkeypatch.setattr(mtp_v2, "write_spec_control", lambda model, verify, plan: calls.append(("control", verify, plan.mode)))
+    monkeypatch.setattr(
+        mtp_v2,
+        "forward_spec_accept",
+        lambda verify, head, **keywords: calls.append(("accept", verify, head.readback, keywords["q_b_offset"])),
+    )
+    monkeypatch.setattr(
+        mtp_v2, "read_spec_statistics", lambda verify: mtp_v2.parse_spec_statistics(_spec_row(mode=0, requested=0, accepted=0, token=0))
+    )
+    batch = SimpleNamespace(
+        rows=K + 1, wide_row="batch wide", wide_width=300, lanes=[SimpleNamespace(verify="v0"), SimpleNamespace(verify="v1")]
+    )
+    model = SimpleNamespace(mesh_device=None, mesh_contract=None)
+    assert mtp_batch.warm_lane_spec_accept(model, batch) == [True, True]
+    p = mtp_batch.PASS_ROW_WIDTH
+    assert calls == [
+        ("control", "v0", msa.MODE_GREEDY), ("accept", "v0", "zero head", p),
+        ("control", "v1", msa.MODE_GREEDY), ("accept", "v1", "zero head", 300 + p),
+        ("free", "zero head"),
+    ]  # fmt: skip

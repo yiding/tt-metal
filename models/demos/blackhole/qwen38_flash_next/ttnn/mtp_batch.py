@@ -1023,6 +1023,31 @@ def lane_q_source_b(batch: Qwen38TTNNMTPBatchState, u: int) -> dict[str, Any]:
     return dict(q_b=batch.wide_row, q_b_offset=u * batch.wide_width + PASS_ROW_WIDTH)
 
 
+def warm_lane_spec_accept(model, batch: Qwen38TTNNMTPBatchState) -> list[bool]:
+    """D26: compile every lane's own (B=1) accept program in its batch-bound form (q source B = the lane's segment of
+    the batch wide row, :func:`lane_q_source_b`; one program variant per lane, compile-time offsets) before the
+    captures, which may not miss. Mode 0 on a zero head row of the head readback's spec: True per lane when the copy
+    is the zero head's verdict (0 accepted, token 0). Writes only the lane's split decision buffers (scratch here)."""
+
+    width = head_readback_width(batch.rows)
+    readback = mtp_v2._upload_replicated(
+        model.mesh_device, model.mesh_contract, torch.zeros((1, 1, 1, width)), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT,
+        label="lane spec accept warm head row",
+    )  # fmt: skip
+    copies = []
+    try:
+        head = mtp_v2.Qwen38TTNNVerifyHeadOutput(readback, None, None)
+        for u, lane in enumerate(batch.lanes):
+            mtp_v2.write_spec_control(model, lane.verify, mtp_v2.GREEDY_SPEC_PLAN)
+            mtp_v2.forward_spec_accept(lane.verify, head, **lane_q_source_b(batch, u))
+            ttnn.synchronize_device(model.mesh_device)
+            spec = mtp_v2.read_spec_statistics(lane.verify)
+            copies.append((spec.mode, spec.accepted, spec.token) == (0, 0, 0))
+    finally:
+        ttnn.deallocate(readback)
+    return copies
+
+
 def forward_spec_accept_batch(batch: Qwen38TTNNMTPBatchState, head: Qwen38TTNNBatchHeadOutput):
     """D26: the accept program of every lane (lane u on core ``(u, 0)`` of one program) between the batch split head
     and tail: lane u reads its B=1 head row at ``u * head_readback_width(R)`` of the batch head row, q source A its own
@@ -1339,6 +1364,11 @@ def warm_batch(model, batch: Qwen38TTNNMTPBatchState, *, paged_view, sampling: A
         report["equal"] &= all(report["split_equal"])
     forward_commit_batch(model, batch, paged_view=paged_view)
     ttnn.synchronize_device(mesh)
+    if spec_accept_batch_ready(batch):
+        # D26, last (after the tail and the commit read the decisions): it overwrites every lane's split decision
+        # buffers, scratch from here (every admission imports, every pass writes them)
+        report["spec_lane_copy"] = warm_lane_spec_accept(model, batch)
+        report["equal"] &= all(report["spec_lane_copy"])
     for lane, position in zip(batch.lanes, positions):
         lane.state.position.reset(position, 0)
     return report

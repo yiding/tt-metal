@@ -35,6 +35,7 @@ from ttnn.tools.trace_allocation_tracker import corruptible_allocation_scope
 import ttnn
 from models.demos.blackhole.qwen38_flash_next.ttnn.gr import fused_write_read
 from models.demos.blackhole.qwen38_flash_next.ttnn import mtp_v2
+from models.demos.blackhole.qwen38_flash_next.ttnn.fused import mtp_spec_accept as spec_accept_module
 from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import CHUNK_ROWS, TensorPlacement, tensor_metadata
 from models.demos.blackhole.qwen38_flash_next.ttnn.embedding import TOKEN_ROW_SHAPE, ZERO_EMBEDDING_TOKEN
 from models.demos.blackhole.qwen38_flash_next.ttnn.gdn import Qwen38TTNNGDN
@@ -1002,6 +1003,40 @@ def forward_verify_tail_batch(
         model._mark_poisoned("forward_verify_tail_batch", 0, error)
 
 
+def spec_accept_batch_ready(batch: Qwen38TTNNMTPBatchState) -> bool:
+    """D26: every lane's split carries the device accept's control row (QWEN38_MTP_SPEC_DEVICE_ACCEPT=1) and its draft
+    sampler is the batch's."""
+
+    return (
+        batch.sampled
+        and batch.draft_samplers is not None
+        and all(mtp_v2.spec_accept_ready(lane.verify) for lane in batch.lanes)
+    )
+
+
+def forward_spec_accept_batch(batch: Qwen38TTNNMTPBatchState, head: Qwen38TTNNBatchHeadOutput):
+    """D26: the accept program of every lane (lane u on core ``(u, 0)`` of one program) between the batch split head
+    and tail: lane u reads its B=1 head row at ``u * head_readback_width(R)`` of the batch head row, q source A its own
+    wide row (its last draft was a B=1 pass), q source B its segment of the batch wide row (a batch pass)."""
+
+    if not spec_accept_batch_ready(batch):
+        raise ValueError("the batch device accept needs every lane's control row and the batch draft samplers")
+    if not isinstance(head, Qwen38TTNNBatchHeadOutput) or not head.active:
+        raise ValueError("the batch device accept reads the live batch head row")
+    width = head_readback_width(batch.rows)
+    lanes = [
+        mtp_v2.spec_accept_lane(
+            lane.verify,
+            head.readback,
+            head_offset=u * width,
+            q_b=batch.wide_row,
+            q_b_offset=u * batch.wide_width + PASS_ROW_WIDTH,
+        )
+        for u, lane in enumerate(batch.lanes)
+    ]
+    return spec_accept_module.mtp_spec_accept(lanes, rows=batch.rows, lanes=mtp_v2.SPEC_LANES)
+
+
 def _check_samplers(batch, draft_samplers) -> None:
     if draft_samplers is None:
         return
@@ -1272,6 +1307,19 @@ def warm_batch(model, batch: Qwen38TTNNMTPBatchState, *, paged_view, sampling: A
             report["full_nonfinite_rows"] = [int((~torch.isfinite(row)).sum()) for row in full[: batch.total_rows]]
         for lane, lane_head in zip(batch.lanes, heads):
             mtp_v2.write_verify_decision(model, lane.verify, mtp_v2.decide_greedy(tokens, lane_head))
+        if spec_accept_batch_ready(batch):
+            # D26: the batch accept program compiles here; its greedy copies must be the host verdicts just written
+            for lane in batch.lanes:
+                mtp_v2.write_spec_control(model, lane.verify, mtp_v2.GREEDY_SPEC_PLAN)
+            forward_spec_accept_batch(batch, head)
+            ttnn.synchronize_device(mesh)
+            spec_equal = []
+            for lane, lane_head in zip(batch.lanes, heads):
+                spec = mtp_v2.read_spec_statistics(lane.verify)
+                greedy = mtp_v2.decide_greedy(tokens, lane_head)
+                spec_equal.append((spec.mode, spec.accepted, spec.token) == (0, greedy.accepted, greedy.next_token))
+            report["spec_equal"] = spec_equal
+            report["equal"] &= all(spec_equal)
         samplers = batch.draft_samplers
         split = forward_verify_tail_batch(model, batch, head, paged_view=paged_view, draft_samplers=samplers)
         forward_draft_batch(model, batch, split, paged_view=paged_view, draft_samplers=samplers)
@@ -1320,11 +1368,20 @@ class Qwen38TTNNMTPBatchTraces:
     split_draft: Any = None
     head_output: Qwen38TTNNBatchHeadOutput | None = None
     split_output: Qwen38TTNNBatchVerifyOutput | None = None
+    verify_accept: Any = None  # D26: the batch device accept program (QWEN38_MTP_SPEC_DEVICE_ACCEPT=1)
 
     def handles(self) -> list[Any]:
         return [
             handle
-            for handle in (self.commit, self.verify, self.draft, self.verify_head, self.verify_tail, self.split_draft)
+            for handle in (
+                self.commit,
+                self.verify,
+                self.draft,
+                self.verify_head,
+                self.verify_tail,
+                self.split_draft,
+                self.verify_accept,
+            )
             if handle is not None
         ]
 
@@ -1375,6 +1432,9 @@ def capture_batch(
         )
         traces.verify_head, traces.verify_tail, traces.split_draft = head, tail, split_draft
         traces.head_output, traces.split_output = head_output, split_output
+        if spec_accept_batch_ready(batch):
+            # D26: the accept program alone (no MoE: one segment), replayed between the head and the tail
+            traces.verify_accept, _ = captured("verify_accept", lambda: forward_spec_accept_batch(batch, head_output))
     return traces
 
 

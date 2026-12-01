@@ -92,6 +92,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.sampling import (
     sample_full_vocabulary,
 )
 from models.demos.blackhole.qwen38_flash_next.ttnn import mtp_draft_sampling
+from models.demos.blackhole.qwen38_flash_next.ttnn.fused import mtp_spec_accept as spec_accept_module
 from models.demos.blackhole.qwen38_flash_next.ttnn.speculative_sampling import (
     Qwen38SpeculativeAcceptance,
     accept_point_mass,
@@ -854,6 +855,68 @@ def accept_pass(
         draft_policy=draft_policy,
         draft_uniforms=draft_uniforms,
     )
+
+
+def spec_device_admission(request: Qwen38SamplingRequest | None) -> str | None:
+    """D26 (``QWEN38_MTP_SPEC_DEVICE_ACCEPT``): why a request's split passes stay host-decided, or ``None`` when the
+    device accept program decides them: a greedy request (its passes copy the head's verdict), or a sampled request the
+    device policy serves (no logprobs, no penalties, ``top_k`` in [1, 32], a table temperature)."""
+
+    if request is None:
+        return None
+    policy = request.device_policy()
+    if policy is None:
+        return "host route: the device policy refuses the request"
+    if policy.greedy:
+        return "host route: greedy policy on a sampled request"
+    return None
+
+
+class Qwen38SpecDevicePlanner:
+    """D26: the host side of the device-decided split passes of one request (``Qwen38TTNNMTPChain.spec_planner``).
+
+    ``plan`` writes no device buffer: it picks the control row's mode (greedy request: 0, the head's verdict copied;
+    sampled: 2 / 3 when the pass's drafts are the sampler's draws under this policy, q in the lane's own / the batch's
+    wide row, else 1, the point mass) and consumes k + 1 acceptance uniforms of ``request.stream`` and the next
+    drafts' k uniforms of ``request.draft_stream`` (the same draft stream the host-decided passes consume). ``record``
+    adds the pass's statistics row to the request's counters."""
+
+    def __init__(self, request: Qwen38SamplingRequest | None) -> None:
+        refusal = spec_device_admission(request)
+        if refusal is not None:
+            raise ValueError(refusal)
+        self.request = request
+        self.policy = None if request is None else request.device_policy()
+
+    def plan(self, tokens: Sequence[int], proposal: Any, source: int) -> mtp_v2.Qwen38TTNNSpecPlan:
+        if self.request is None:
+            return mtp_v2.GREEDY_SPEC_PLAN
+        drafts = len(tokens) - 1
+        stream, draft_stream = self.request.stream, self.request.draft_stream
+        accept = tuple(stream.next_uniform() for _ in range(drafts + 1))
+        following = tuple(draft_stream.next_uniform() for _ in range(drafts))
+        if proposal is None or proposal.policy != self.policy or len(proposal.uniforms) != drafts:
+            mode, previous = spec_accept_module.MODE_POINT_MASS, ()
+        else:
+            mode, previous = int(source), tuple(proposal.uniforms)
+        return mtp_v2.Qwen38TTNNSpecPlan(mode, accept, previous, self.policy, following, sampled=True)
+
+    def record(self, plan: mtp_v2.Qwen38TTNNSpecPlan, statistics: mtp_v2.Qwen38TTNNSpecStatistics) -> None:
+        if not plan.sampled:
+            return
+        counters = self.request.mtp
+        counters.passes += 1
+        counters.accepted_drafts += statistics.accepted
+        counters.draws += statistics.draws
+        counters.resampled += int(statistics.resampled)
+        counters.guard_deviations += bin(statistics.guard_mask).count("1")
+        counters.acceptance_probabilities.extend(statistics.ratios)
+        if statistics.mode in (spec_accept_module.MODE_SPEC_A, spec_accept_module.MODE_SPEC_B):
+            counters.speculative_passes += 1
+        if statistics.draft_mismatch:
+            counters.draft_mismatches += 1
+        if self.request.mtp_arithmetic is None:
+            self.request.mtp_arithmetic = mtp_v2.DEVICE_ACCEPT_ARITHMETIC
 
 
 def sample_next_token(session: Any, request: Qwen38SamplingRequest, *, prompt_tokens: int) -> Qwen38CandidateSample:

@@ -207,12 +207,13 @@ class Qwen38MTPLaneDriver(Qwen38MTPDriver):
         elif sampled is not None and sampled != self.sampled:
             self.settle(count)  # the request changed form (host-routed at its prefill, sampled on the device now)
 
-    def ordinary(self, token: int, position: int, count: int, decide: Any) -> Qwen38MTPRun:
-        """A drafter-answered ordinary decode: the bootstrap pass (1-row mode) or the restart pass (verify mode)."""
+    def ordinary(self, token: int, position: int, count: int, decide: Any, spec_planner: Any = None) -> Qwen38MTPRun:
+        """A drafter-answered ordinary decode: the bootstrap pass (1-row mode) or the restart pass (verify mode).
+        ``spec_planner`` (D26): the device decides the new pass loop's split passes."""
 
         self.resolve(token, position, count, sampled=decide is not None)
         if self.run is None:
-            return self.enter(token, position, decide)
+            return self.enter(token, position, decide, spec_planner)
         return self.restart(token, position)
 
     def restart(self, token: int, position: int) -> Qwen38MTPRun:
@@ -892,6 +893,17 @@ class Qwen38MTPBatchForCausalLM(Qwen38ForCausalLM):
         request.mtp_drafting = "drafted"
         return partial(sampling_step.accept_pass, owner.driver.session, request, request.prompt_tokens)
 
+    def _spec_planner(self, owner: Qwen38MTPLaneOwner, kind: str) -> Any:
+        """D26: the device accept planner of a sampled request the device policy serves, on a lane whose split traces
+        carry the accept program (QWEN38_MTP_SPEC_DEVICE_ACCEPT=1); None keeps the host decision."""
+
+        if kind != "sampled" or not getattr(owner.driver.chain, "mtp_spec_device_accept", False):
+            return None
+        request = owner.request
+        if request is None or sampling_step.spec_device_admission(request) is not None:
+            return None
+        return sampling_step.Qwen38SpecDevicePlanner(request)
+
     def _row_kind(self, owner: Qwen38MTPLaneOwner, sampling_params: Any, row: int) -> str:
         """``host`` (vLLM's host sampler: a half pass), ``greedy`` or ``sampled``; a sampled row host-routed at its
         prefill begins its request here (its draws start now)."""
@@ -1018,7 +1030,11 @@ class Qwen38MTPBatchForCausalLM(Qwen38ForCausalLM):
                     owner = owners[row]
                     started = owner.timing.start()
                     run = owner.driver.ordinary(
-                        block[row][0], positions[row], counts[row], self._decide(owner, kinds[row])
+                        block[row][0],
+                        positions[row],
+                        counts[row],
+                        self._decide(owner, kinds[row]),
+                        self._spec_planner(owner, kinds[row]),
                     )
                     owner.timing.step_done(started)
                     owner.steps += 1
@@ -1289,7 +1305,7 @@ class Qwen38MTPBatchForCausalLM(Qwen38ForCausalLM):
                 )
             run = driver.step(token, drafts, position)
         else:
-            run = driver.ordinary(token, position, count, self._decide(owner, kind))
+            run = driver.ordinary(token, position, count, self._decide(owner, kind), self._spec_planner(owner, kind))
         owner.timing.step_done(started)
         owner.steps += 1
         if any(not 0 <= value < TOKENIZER_SIZE for value in run.emitted):

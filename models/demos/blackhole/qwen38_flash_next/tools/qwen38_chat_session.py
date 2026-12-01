@@ -1135,6 +1135,14 @@ class Qwen38ChatSession:
             _refusal, before_verify_sampled = self.chain.sampling.device_acceptance_for(sampling)
             if before_verify_sampled is not None:
                 decide = None
+        # D26 (QWEN38_MTP_SPEC_DEVICE_ACCEPT=1): the split passes of a request the device policy serves decided on device
+        spec_planner = None
+        if (
+            decide is not None
+            and getattr(self.chain, "mtp_spec_device_accept", False)
+            and sampling_step.spec_device_admission(sampling) is None
+        ):
+            spec_planner = sampling_step.Qwen38SpecDevicePlanner(sampling)
         record_rows = self.device_accept_dump is not None
 
         def next_pending() -> int:
@@ -1268,7 +1276,8 @@ class Qwen38ChatSession:
                 elif decide is None:
                     record = self.chain.mtp_enter(pending, self.ple_context)
                 else:
-                    record = self.chain.mtp_enter(pending, self.ple_context, decide=decide)
+                    planner = {} if spec_planner is None else {"spec_planner": spec_planner}
+                    record = self.chain.mtp_enter(pending, self.ple_context, decide=decide, **planner)
                 entered = True
             if getattr(record, "arithmetic", None) == mtp_v2.DEVICE_ACCEPT_ARITHMETIC:
                 # The device-decided pass's ledger and, with the dump on, its record.
@@ -1960,6 +1969,11 @@ class Qwen38ChainMTP:
     sampled_fallbacks: int = 0
     device_accept_passes: int = 0  # sampled passes the device decided (counted in the sampled_* counters too)
     device_accept_guard_deviations: int = 0  # rows of those passes whose kept minimum did not clear the shard floor
+    # D26 (QWEN38_MTP_SPEC_DEVICE_ACCEPT): split passes the device accept program decided (greedy copies included), the
+    # sampled ones decided by speculative sampling, and the sampled ones whose drafts missed their q rows (never expected)
+    spec_device_passes: int = 0
+    spec_speculative_passes: int = 0
+    spec_draft_mismatches: int = 0
     # U6: the hybrid (eager) chain's pass loop runs the bodies eagerly (mtp_v2.Qwen38TTNNMTPEagerBodies): the forms'
     # traces are its pseudo ids and the outputs above its stand-ins.
     eager_bodies: Any = None
@@ -2002,6 +2016,10 @@ class Qwen38ChainMTP:
         self.accepted_drafts += pass_record.accepted
         statistics = {} if pass_record.decision is None else pass_record.decision.statistics
         self.accept_checks += int(statistics.get("accept_checks", 0))
+        if statistics.get("device_spec"):
+            self.spec_device_passes += 1
+            self.spec_speculative_passes += int(bool(statistics.get("speculative")))
+            self.spec_draft_mismatches += int(bool(statistics.get("draft_mismatch")))
         if statistics.get("sampled"):
             self.sampled_passes += 1
             self.sampled_accepted_drafts += pass_record.accepted
@@ -2028,6 +2046,9 @@ class Qwen38ChainMTP:
         "sampled_fallbacks",
         "device_accept_passes",
         "device_accept_guard_deviations",
+        "spec_device_passes",
+        "spec_speculative_passes",
+        "spec_draft_mismatches",
     )
 
     def counters(self) -> dict[str, int]:
@@ -2064,6 +2085,13 @@ class Qwen38ChainMTP:
                 device_accept_passes=counts["device_accept_passes"],
                 device_accept_guard_deviations=counts["device_accept_guard_deviations"],
             )
+            if mtp_v2.spec_accept_ready(self.verify):
+                summary.update(
+                    spec_device_accept=True,
+                    spec_device_passes=counts["spec_device_passes"],
+                    spec_speculative_passes=counts["spec_speculative_passes"],
+                    spec_draft_mismatches=counts["spec_draft_mismatches"],
+                )
         return summary
 
 
@@ -2474,6 +2502,13 @@ class Qwen38TracedChain:
 
         return self.chunk_trace_id is not None or (self.eager and self.chunk_state is not None)
 
+    @property
+    def mtp_spec_device_accept(self) -> bool:
+        """D26: whether the split traces carry the device accept program (QWEN38_MTP_SPEC_DEVICE_ACCEPT=1 at open)."""
+
+        mtp = getattr(self, "mtp", None)
+        return mtp is not None and mtp.split_traces is not None and mtp.split_traces.verify_accept is not None
+
     def mtp_pass_fits(self, position: int) -> bool:
         return mtp_v2.verify_pass_fits(position, self.built_target.model.allocated_context)
 
@@ -2500,12 +2535,14 @@ class Qwen38TracedChain:
         decide: Callable[..., Any] | None = None,
         before_verify_sampled: Callable[[list[int]], Any] | None = None,
         record_candidate_rows: bool = False,
+        spec_planner: Any = None,
     ) -> mtp_v2.Qwen38TTNNMTPPassRecord:
         """Eager switch into verify mode, then the bootstrap pass with row 0 ``first_token``; returns its record.
 
         Neither hook runs the fused verify traces (greedy); ``decide`` runs the split traces, the host deciding
         between head and tail; ``before_verify_sampled`` writes each pass's uniforms and runs the device-decided
-        traces."""
+        traces. ``spec_planner`` (D26, with ``decide``: the split traces' accept program captured) lets the device
+        decide the split passes it plans (``mtp_v2.Qwen38TTNNMTPChain``)."""
 
         mtp = self.mtp
         model = self.built_target.model
@@ -2516,6 +2553,12 @@ class Qwen38TracedChain:
         if decide is not None and (not mtp.sampled or mtp.split_traces is None):
             raise Qwen38ChatChainError(
                 "a host decision needs the split verify (the chain was opened without mtp_sampled)"
+            )
+        if spec_planner is not None and (
+            decide is None or mtp.split_traces is None or mtp.split_traces.verify_accept is None
+        ):
+            raise Qwen38ChatChainError(
+                "the device accept planner needs the split traces' accept program (QWEN38_MTP_SPEC_DEVICE_ACCEPT=1)"
             )
         if before_verify_sampled is not None and mtp.sampled_traces is None:
             raise Qwen38ChatChainError(
@@ -2557,6 +2600,7 @@ class Qwen38TracedChain:
             before_verify_sampled=before_verify_sampled,
             record_candidate_rows=record_candidate_rows,
             early_reader=early_reader,
+            spec_planner=spec_planner,
         )
         return mtp.record(mtp.chain.bootstrap([first_token] + [MTP_BOOTSTRAP_DRAFT_TOKEN] * mtp.drafts))
 
@@ -3149,9 +3193,23 @@ class Qwen38TracedChain:
                         chain.sampling.warm_rows(
                             head.logits, head_readback.candidate_rows, label=f"MTP warm round {residue} verify rows"
                         )
-                        mtp_v2.write_verify_decision(
-                            model, target.verify, mtp_v2.decide_greedy(warm_tokens_pass, head_readback)
-                        )
+                        greedy_decision = mtp_v2.decide_greedy(warm_tokens_pass, head_readback)
+                        if mtp_v2.spec_accept_ready(target.verify):
+                            # D26: the accept program compiles here; its greedy copy must be the host's verdict
+                            mtp_v2.write_spec_control(model, target.verify, mtp_v2.GREEDY_SPEC_PLAN)
+                            mtp_v2.forward_spec_accept(target.verify, head)
+                            synchronize()
+                            spec = mtp_v2.read_spec_statistics(target.verify)
+                            if (spec.mode, spec.accepted, spec.token) != (
+                                0,
+                                greedy_decision.accepted,
+                                greedy_decision.next_token,
+                            ):
+                                raise Qwen38ChatChainError(
+                                    f"MTP warm round {residue} device accept copy {spec.row} vs the greedy verdict "
+                                    f"({greedy_decision.accepted}, {greedy_decision.next_token})"
+                                )
+                        mtp_v2.write_verify_decision(model, target.verify, greedy_decision)
                         output = mtp_v2.forward_verify_tail(
                             model,
                             target.verify,
@@ -3666,6 +3724,15 @@ class Qwen38TracedChain:
                     head_output.logits.tensor,
                 ):
                     acknowledge_corruptible(tensor)
+                if mtp_v2.spec_accept_ready(verify):
+                    # D26: the device accept program on its own (no MoE: one segment)
+                    verify_accept, _ = captured(
+                        "verify_accept",
+                        lambda: mtp_v2.capture_spec_accept(
+                            model, verify, head_output, guard=guard, cq_id=0, recorder=recorder
+                        ),
+                    )
+                    target.split_traces = replace(target.split_traces, verify_accept=verify_accept)
             after_split = dram()
             if target.sampled:
                 sizes["mtp_split_traces"] = after_split - after_fused
@@ -4096,6 +4163,14 @@ class Qwen38TracedChain:
                     head_output.logits.tensor,
                 ):
                     acknowledge_corruptible(tensor)
+                if mtp_v2.spec_accept_ready(target.verify):
+                    # D26: the device accept program on its own (between head and tail at replay)
+                    capture_started_ns = clock_ns()
+                    verify_accept, _ = mtp_v2.capture_spec_accept(
+                        model, target.verify, head_output, guard=guard, cq_id=0
+                    )
+                    target.capture_ms["verify_accept"] = (clock_ns() - capture_started_ns) / 1e6
+                    target.split_traces = replace(target.split_traces, verify_accept=verify_accept)
                 synchronize()
             dram_after_split = dram_allocated_per_bank()
             if target.device_accept:

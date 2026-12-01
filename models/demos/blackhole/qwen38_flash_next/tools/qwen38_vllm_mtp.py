@@ -267,11 +267,14 @@ class Qwen38MTPDriver:
 
     # -- device passes ---------------------------------------------------------------------------------------------
 
-    def enter(self, token: int, position: int, decide: Callable[..., Any] | None = None) -> Qwen38MTPRun:
+    def enter(
+        self, token: int, position: int, decide: Callable[..., Any] | None = None, spec_planner: Any = None
+    ) -> Qwen38MTPRun:
         """1-row mode -> verify mode: the bootstrap pass with row 0 ``token`` (the server's first pass after the
         prompt); its first column is the next token whatever its placeholder drafts were. ``decide`` (a sampled
         request: ``sampling_step.accept_pass`` bound to it) runs the split verify, the host deciding every pass of the
-        loop; None runs the fused greedy verify."""
+        loop; None runs the fused greedy verify. ``spec_planner`` (D26, with ``decide``) lets the device decide the
+        split passes."""
 
         self._require_live()
         if self.run is not None:
@@ -286,8 +289,12 @@ class Qwen38MTPDriver:
             # The mode switch synchronizes: outside the loop guard, as the server's _generate_mtp
             if decide is None:
                 record = self.chain.mtp_enter(token, session.ple_context)
-            else:
+            elif spec_planner is None:
                 record = self.chain.mtp_enter(token, session.ple_context, decide=decide)
+            else:
+                record = self.chain.mtp_enter(
+                    token, session.ple_context, decide=decide, spec_planner=spec_planner
+                )
             self.run = self._run_from(record, token, position)
         except BaseException:
             self.sequence.failed = True
@@ -517,6 +524,17 @@ class Qwen38MTPForCausalLM(Qwen38ForCausalLM):
         request.mtp_drafting = "drafted"
         return partial(sampling_step.accept_pass, self.sequence.session, request, request.prompt_tokens)
 
+    def _spec_planner(self, kind: str) -> Any:
+        """D26: the device accept planner of a sampled request the device policy serves, on a chain whose split traces
+        carry the accept program (QWEN38_MTP_SPEC_DEVICE_ACCEPT=1); None keeps the host decision."""
+
+        if kind != "sampled" or not getattr(self.sequence.chain, "mtp_spec_device_accept", False):
+            return None
+        request = self.sequence.sampling_request
+        if request is None or sampling_step.spec_device_admission(request) is not None:
+            return None
+        return sampling_step.Qwen38SpecDevicePlanner(request)
+
     def _ordinary_decode(self, tokens, start_pos, kind, accepted_counts, kwargs) -> torch.Tensor:
         driver = self.mtp
         if accepted_counts is not None and _first(accepted_counts, "accepted_counts") != 1:
@@ -535,7 +553,7 @@ class Qwen38MTPForCausalLM(Qwen38ForCausalLM):
         if kind != "host" and driver.pass_fits(position):
             self._check_decode_kwargs(kwargs)
             started = self.timing.start()
-            run = driver.enter(token, position, self._decide(kind))
+            run = driver.enter(token, position, self._decide(kind), self._spec_planner(kind))
             self.timing.step_done(started)
             return torch.tensor([[run.emitted[0]]], dtype=torch.int32)
         driver.stats.one_row_steps += 1
@@ -571,7 +589,8 @@ class Qwen38MTPForCausalLM(Qwen38ForCausalLM):
         elif valid:
             raise Qwen38VLLMError(f"a verify of {valid} drafts in the 1-row mode (none was offered)")
         elif driver.pass_fits(position):
-            run = driver.enter(token, position, self._decide(kind))  # the step after a rollback (counts {counts})
+            # the step after a rollback (counts {counts})
+            run = driver.enter(token, position, self._decide(kind), self._spec_planner(kind))
         else:
             # No room for a pass: one 1-row step answers column 0 (the only column a draftless walk reads).
             driver.stats.one_row_steps += 1

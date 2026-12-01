@@ -50,6 +50,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.embedding import (
 )
 from models.demos.blackhole.qwen38_flash_next.ttnn.final_mixer import Qwen38TTNNFinalMixer
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import mtp_accept as mtp_accept_module
+from models.demos.blackhole.qwen38_flash_next.ttnn.fused import mtp_spec_accept as spec_accept_module
 from models.demos.blackhole.qwen38_flash_next.ttnn.gdn import Qwen38TTNNGDN, Qwen38TTNNGDNRowsState
 from models.demos.blackhole.qwen38_flash_next.ttnn.layer import (
     BACKBONE_LAYERS,
@@ -380,6 +381,10 @@ class Qwen38TTNNVerifySplit:
     statistics: Any
     # D21 (QWEN38_MTP_SAMPLED_DRAFTS, default on; =0 off): the split tail's and draft's device draft sampler; None: argmax drafts
     draft_sampler: Any = None
+    # D26 (QWEN38_MTP_SPEC_DEVICE_ACCEPT=1, needs the draft sampler): the host-written control row fp32 ``[1,1,1,32]`` of
+    # ``fused.mtp_spec_accept`` (the device decides the split pass; it writes the decision buffers above, ``statistics``
+    # and the draft sampler's uniforms / q_index); None: the host decides every split pass
+    spec_control: Any = None
 
     @classmethod
     def allocate(
@@ -390,8 +395,11 @@ class Qwen38TTNNVerifySplit:
         *,
         rows: int,
         draft_sampler: Any = None,
+        spec_control: bool = False,
     ) -> "Qwen38TTNNVerifySplit":
         candidates_constants.validate(mesh_contract)
+        if spec_control and draft_sampler is None:
+            raise ValueError("the device speculative accept (D26) needs the split's draft sampler (D21)")
         uploaded: list[Any] = []
 
         def upload(host: torch.Tensor, dtype, layout, label: str):
@@ -426,6 +434,16 @@ class Qwen38TTNNVerifySplit:
                     torch.zeros(mtp_accept_module.STATS_SHAPE), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT, "accept statistics"
                 ),
                 draft_sampler=draft_sampler,
+                spec_control=(
+                    upload(
+                        torch.zeros(spec_accept_module.CONTROL_SHAPE),
+                        ttnn.float32,
+                        ttnn.ROW_MAJOR_LAYOUT,
+                        "spec accept control row",
+                    )
+                    if spec_control
+                    else None
+                ),
             )
         except BaseException:
             _deallocate(*uploaded)
@@ -433,6 +451,8 @@ class Qwen38TTNNVerifySplit:
 
     def host_written(self) -> tuple[Any, ...]:
         own = (self.accept_tile, self.accept_index, self.next_token, self.alignment_tokens)
+        if self.spec_control is not None:
+            own += (self.spec_control,)
         return own if self.draft_sampler is None else own + self.draft_sampler.host_written()
 
     def device_written(self) -> tuple[Any, ...]:
@@ -448,6 +468,8 @@ class Qwen38TTNNVerifySplit:
             self.next_token,
             self.alignment_tokens,
         )
+        if self.spec_control is not None:
+            _deallocate(self.spec_control)
         if self.draft_sampler is not None:
             self.draft_sampler.release()
 
@@ -727,13 +749,15 @@ def allocate_verify_state(
     gdn_step_anchor_layers: Sequence[int] = (),
     candidates_constants: Qwen38TTNNSamplingCandidateConstants | None = None,
     draft_sampling: bool | None = None,
+    spec_accept: bool | None = None,
 ) -> Qwen38TTNNVerifyState:
     """Allocate the verify constants and every layer's verify buffers beside ``state`` (before any capture).
 
     ``mtp_components`` (the builder's) enables the alignment rows; without it the pass reports ``first_draft = None``.
     ``gdn_step_anchor_layers`` names the GDN layers whose commits use the 1-row FP32 step recurrence;
     ``candidates_constants`` adds the split verify's buffers (:class:`Qwen38TTNNVerifySplit`); with them and the
-    alignment rows, ``draft_sampling`` (None: ``QWEN38_MTP_SAMPLED_DRAFTS``) adds the D21 device draft sampler.
+    alignment rows, ``draft_sampling`` (None: ``QWEN38_MTP_SAMPLED_DRAFTS``) adds the D21 device draft sampler, and with
+    it ``spec_accept`` (None: ``QWEN38_MTP_SPEC_DEVICE_ACCEPT``) the D26 device accept's control row.
     """
 
     if drafts not in SUPPORTED_DRAFTS:
@@ -839,7 +863,13 @@ def allocate_verify_state(
                 )
                 actions.append(("draft sampler", sampler.release))
             split = Qwen38TTNNVerifySplit.allocate(
-                mesh_device, mesh_contract, candidates_constants, rows=rows, draft_sampler=sampler
+                mesh_device,
+                mesh_contract,
+                candidates_constants,
+                rows=rows,
+                draft_sampler=sampler,
+                spec_control=sampler is not None
+                and (spec_device_accept_from_env() if spec_accept is None else bool(spec_accept)),
             )
             if sampler is not None:
                 actions.pop()  # the split's deallocate releases it
@@ -1912,6 +1942,238 @@ def write_verify_decision(
         split.draft_sampler.write_decision(accepted, decision.draft_policy, decision.draft_uniforms)
 
 
+# --------------------------------------------------------------------------- D26: the split pass decided on device
+
+SPEC_DEVICE_ACCEPT_ENV = "QWEN38_MTP_SPEC_DEVICE_ACCEPT"
+
+
+def spec_device_accept_from_env(environ: Mapping[str, str] | None = None) -> bool:
+    """``QWEN38_MTP_SPEC_DEVICE_ACCEPT``: 1 lets ``fused.mtp_spec_accept`` decide the split passes of the requests its
+    planner admits (D26: speculative sampling over D21's device-sampled drafts, the device-theta law); 0 / unset (the
+    default) keeps every split pass host-decided, bitwise the pre-D26 forms."""
+
+    env = os.environ if environ is None else environ
+    raw = env.get(SPEC_DEVICE_ACCEPT_ENV, "0").strip()
+    if raw not in ("0", "1", ""):
+        raise ValueError(f"{SPEC_DEVICE_ACCEPT_ENV} must be 0 or 1, got {raw!r}")
+    return raw == "1"
+
+
+@dataclass(frozen=True)
+class Qwen38TTNNSpecPlan:
+    """The host's plan of one device-decided split pass (D26): the control row's ``mode`` (``mtp_spec_accept``'s
+    0 greedy copy, 1 point mass, 2 / 3 speculative with q from the lane's own / the batch's wide row), its k + 1
+    acceptance uniforms, the k uniforms the incoming drafts were drawn with, and the next drafts' policy and uniforms
+    (None: greedy, the argmax drafts). ``sampled``: a sampled request's pass."""
+
+    mode: int
+    accept_uniforms: tuple[float, ...] = ()
+    previous_uniforms: tuple[float, ...] = ()
+    draft_policy: Any = None
+    draft_uniforms: tuple[float, ...] | None = None
+    sampled: bool = False
+
+    def control_row(self, drafts: int) -> torch.Tensor:
+        return spec_accept_module.control_row(
+            self.mode,
+            drafts=drafts,
+            accept_uniforms=self.accept_uniforms,
+            previous_uniforms=self.previous_uniforms,
+            next_uniforms=() if self.draft_uniforms is None else self.draft_uniforms,
+        )
+
+
+GREEDY_SPEC_PLAN = Qwen38TTNNSpecPlan(spec_accept_module.MODE_GREEDY)
+
+
+@dataclass(frozen=True)
+class Qwen38TTNNSpecStatistics:
+    """``mtp_spec_accept``'s statistics row parsed: the rule that decided (``mode``; a speculative request whose drafts
+    missed their q rows reads 1) and the one requested, a* and x*, whether x* came from a residual / the bonus draw,
+    the miss and guard masks, the drawing row's kept lanes, the per-row acceptance ratios min(1, p/q) of the evaluated
+    rows (point mass: p(d)), and the uniforms consumed."""
+
+    row: tuple[float, ...]
+    mode: int
+    requested: int
+    accepted: int
+    token: int
+    resampled: bool
+    miss_mask: int
+    guard_mask: int
+    kept: int
+    ratios: tuple[float, ...]
+    draws: int
+
+    @property
+    def draft_mismatch(self) -> bool:
+        return self.requested in (spec_accept_module.MODE_SPEC_A, spec_accept_module.MODE_SPEC_B) and bool(
+            self.miss_mask
+        )
+
+
+def parse_spec_statistics(values: torch.Tensor) -> Qwen38TTNNSpecStatistics:
+    sa = spec_accept_module
+    lanes = values.reshape(-1).to(torch.float32)
+    if lanes.numel() != sa.STATS_LANES:
+        raise RuntimeError(f"spec accept statistics row has {lanes.numel()} lanes, expected {sa.STATS_LANES}")
+    row = tuple(float(value) for value in lanes.tolist())
+    return Qwen38TTNNSpecStatistics(
+        row=row,
+        mode=int(row[sa.STAT_MODE]),
+        requested=int(row[sa.STAT_REQUESTED]),
+        accepted=int(row[sa.STAT_ACCEPTED]),
+        token=int(row[sa.STAT_TOKEN]),
+        resampled=bool(row[sa.STAT_RESAMPLED]),
+        miss_mask=int(row[sa.STAT_MISS]),
+        guard_mask=int(row[sa.STAT_GUARD]),
+        kept=int(row[sa.STAT_KEPT]),
+        ratios=tuple(value for value in row[sa.STAT_RATIO : sa.STAT_DRAWS] if value >= 0),
+        draws=int(row[sa.STAT_DRAWS]),
+    )
+
+
+def read_spec_statistics(verify: Qwen38TTNNVerifyState) -> Qwen38TTNNSpecStatistics:
+    """Host readback (after a device-decided split pass) of the statistics row the accept program wrote."""
+
+    if verify.split is None or verify.split.spec_control is None:
+        raise ValueError("the verify state has no device speculative accept")
+    return parse_spec_statistics(ttnn.to_torch(ttnn.get_device_tensors(verify.split.statistics)[0]))
+
+
+def spec_accept_ready(verify: Qwen38TTNNVerifyState) -> bool:
+    split = verify.split
+    return split is not None and split.spec_control is not None and split.draft_sampler is not None
+
+
+def spec_accept_lane(
+    verify: Qwen38TTNNVerifyState, head_readback, *, head_offset: int = 0, q_b: Any = None, q_b_offset: int = 0
+):
+    """One lane's ``mtp_spec_accept`` inputs: the head row (at ``head_offset``), the lane's draft lanes, its draft
+    sampler (q source A: its own wide row; its policy, table, uniforms and q_index) and split buffers; q source B
+    (the batch wide row) defaults to source A."""
+
+    if not spec_accept_ready(verify):
+        raise ValueError("the device speculative accept needs the split's control row and its draft sampler")
+    split = verify.split
+    sampler = split.draft_sampler
+    if q_b is None:
+        q_b, q_b_offset = sampler.wide_row, sampler.pass_row_width
+    return spec_accept_module.SpecAcceptLane(
+        head=head_readback,
+        head_offset=head_offset,
+        draft_lanes=verify.draft_lanes,
+        q_a=sampler.wide_row,
+        q_a_offset=sampler.pass_row_width,
+        q_b=q_b,
+        q_b_offset=q_b_offset,
+        policy_row=sampler.constants.policy_row,
+        weight_table=sampler.constants.weight_table,
+        control=split.spec_control,
+        accept_tile=split.accept_tile,
+        accept_index=split.accept_index,
+        next_token=split.next_token,
+        alignment_tokens=split.alignment_tokens,
+        statistics=split.statistics,
+        sampler_uniforms=sampler.uniforms,
+        q_index=sampler.q_index,
+    )
+
+
+SPEC_LANES = CANDIDATE_LANES_PER_ROW // 2  # one candidate row: [values | ids] of this many lanes
+
+
+def forward_spec_accept(verify: Qwen38TTNNVerifyState, head: Qwen38TTNNVerifyHeadOutput):
+    """The accept program between the split head and tail (B=1): decides the pass into the split's buffers."""
+
+    if not isinstance(head, Qwen38TTNNVerifyHeadOutput) or not head.active:
+        raise ValueError("the device accept reads the live split head's readback row")
+    statistics = spec_accept_module.mtp_spec_accept(
+        [spec_accept_lane(verify, head.readback)], rows=verify.rows, lanes=SPEC_LANES
+    )
+    if _tensor_key(statistics) != _tensor_key(verify.split.statistics):
+        raise RuntimeError("the spec accept statistics did not land in the split's statistics row")
+    return statistics
+
+
+def capture_spec_accept(
+    model: Qwen38TTNNTextModel,
+    verify: Qwen38TTNNVerifyState,
+    head: Qwen38TTNNVerifyHeadOutput,
+    *,
+    guard: Callable[[str], AbstractContextManager[Any]],
+    cq_id: int = 0,
+    recorder: Any = None,
+) -> tuple[Any, None]:
+    """Capture the accept program alone (no MoE: one segment on the hybrid chain), after the head it reads."""
+
+    with corruptible_allocation_scope(model.mesh_device):
+
+        def _body():
+            with guard("verify spec accept capture"):
+                forward_spec_accept(verify, head)
+
+        trace_id, _ = _capture_trace(model.mesh_device, cq_id, _body, recorder=recorder, label="mtp verify spec accept")
+    return trace_id, None
+
+
+def write_spec_control(model: Qwen38TTNNTextModel, verify: Qwen38TTNNVerifyState, plan: Qwen38TTNNSpecPlan) -> None:
+    """Host writes of a device-decided pass (before its head): the control row, and the draft sampler's policy when it
+    changes. The device writes q_index and the uniforms row on the sampled modes, so the sampler's cached q_index is
+    forgotten."""
+
+    if not spec_accept_ready(verify):
+        raise ValueError("the verify state has no device speculative accept")
+    sampler = verify.split.draft_sampler
+    host = plan.control_row(verify.drafts)
+    replicate = replicate_tensor_2d_mesh_mapper(model.mesh_device) if model.mesh_device.get_num_devices() > 1 else None
+    ttnn.copy_host_to_device_tensor(
+        ttnn.from_torch(host, dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=replicate),
+        verify.split.spec_control,
+    )
+    policy = plan.draft_policy
+    sampler.write_policy(policy if policy is not None and not policy.greedy else None)
+    if plan.mode != spec_accept_module.MODE_GREEDY:
+        sampler.written_accept = -1  # the device wrote q_index
+    if policy is not None and not policy.greedy:
+        sampler.passes_sampled += 1
+
+
+def spec_decision(
+    plan: Qwen38TTNNSpecPlan, readback: Qwen38TTNNVerifyReadback, statistics: Qwen38TTNNSpecStatistics
+) -> Qwen38TTNNVerifyDecision:
+    """The decision record of a device-decided pass (what the device wrote; checked against the pass row)."""
+
+    if (readback.accepted, readback.next_token) != (statistics.accepted, statistics.token):
+        raise RuntimeError(
+            f"pass row ({readback.accepted}, {readback.next_token}) is not the device decision "
+            f"({statistics.accepted}, {statistics.token})"
+        )
+    if statistics.requested != plan.mode:
+        raise RuntimeError(f"the accept program ran mode {statistics.requested}, the host planned {plan.mode}")
+    record: dict[str, Any] = {"device_spec": True, "mode": statistics.mode}
+    if plan.sampled:
+        record.update(
+            sampled=True,
+            draws=statistics.draws,
+            fallbacks=0,
+            resampled=statistics.resampled,
+            acceptance_probabilities=list(statistics.ratios),
+            draft_mismatch=statistics.draft_mismatch,
+            guard_deviations=bin(statistics.guard_mask).count("1"),
+        )
+        if statistics.mode in (spec_accept_module.MODE_SPEC_A, spec_accept_module.MODE_SPEC_B):
+            record["speculative"] = True
+    return Qwen38TTNNVerifyDecision(
+        statistics.accepted,
+        statistics.token,
+        tuple(readback.argmaxes),
+        record,
+        draft_policy=plan.draft_policy,
+        draft_uniforms=plan.draft_uniforms,
+    )
+
+
 # --------------------------------------------------------------------------- the device-decided sampled form
 
 DEVICE_ACCEPT_ARITHMETIC = "device-theta"  # the accept program's law: the sampler tail's table weights, fp32 products
@@ -2636,6 +2898,9 @@ class Qwen38TTNNMTPTraces:
     verify_head: int | None = None
     verify_tail: int | None = None
     verify_sampled: int | None = None
+    # D26: the split form's device accept program (``mtp_spec_accept``), replayed between head and tail when the
+    # chain's planner decides a pass on device
+    verify_accept: Any = None
 
     def __post_init__(self) -> None:
         if (self.verify_catch_up is None) == (self.commit is None):
@@ -2658,6 +2923,8 @@ class Qwen38TTNNMTPTraces:
             )
         if forms[0] != "fused" and self.commit is None:
             raise ValueError("the split verify and the device-decided form run the commit form")
+        if self.verify_accept is not None and forms[0] != "split":
+            raise ValueError("the device speculative accept runs between the split head and tail")
 
     @property
     def split(self) -> bool:
@@ -2680,6 +2947,7 @@ class Qwen38TTNNMTPTraces:
                 self.verify_first,
                 self.verify_head,
                 self.verify_tail,
+                self.verify_accept,
                 self.verify_sampled,
                 self.verify_catch_up,
                 self.commit,
@@ -2823,6 +3091,7 @@ class Qwen38TTNNMTPChain:
         before_verify_sampled: Callable[[list[int]], Any] | None = None,
         record_candidate_rows: bool = False,
         early_reader: Qwen38TTNNEarlyRowsReader | None = None,
+        spec_planner: Any = None,
     ) -> None:
         _validate_draft_state(model, verify, draft)
         if not isinstance(traces, Qwen38TTNNMTPTraces) or not callable(replay):
@@ -2852,6 +3121,13 @@ class Qwen38TTNNMTPChain:
                 # The host-decided split form's head readback already blocks the host before the tail, so (a, t') are
                 # known before the draft anyway and d_1 only lands with the tail.
                 raise ValueError("the early rows reader serves the fused and the device-decided forms, not the split")
+        if spec_planner is not None and (traces.verify_accept is None or not spec_accept_ready(verify)):
+            raise ValueError("a device accept planner needs the split form's accept trace and the split's control row")
+        # D26: ``spec_planner.plan(tokens, proposal, source)`` -> Qwen38TTNNSpecPlan (the device decides the pass) or
+        # None (the host decides it, ``decide``); ``spec_planner.record(plan, statistics)`` after the pass
+        self.spec_planner = spec_planner
+        self.q_source = spec_accept_module.MODE_SPEC_A  # where the last draft landed its q rows (A: own, B: batch)
+        self.spec_passes = 0
         self.early_reader = early_reader
         self._early_rows: Qwen38TTNNPLEEarlyRows | None = None
         self.before_verify_sampled, self.record_candidate_rows = before_verify_sampled, record_candidate_rows
@@ -2903,7 +3179,7 @@ class Qwen38TTNNMTPChain:
 
     def _finish_pass(self, tokens: Sequence[int], segments: dict[str, int]) -> Qwen38TTNNMTPPassRecord:
         launch, form = (self.replay, "replay") if self.enqueue is None else (self.enqueue, "enqueue")
-        decision = None
+        decision = plan = None
         early_reader = self.early_reader
         if self.traces.device_sampled:
             # The device decides: the hook writes the pass's uniforms, one launch runs the head, the accept program
@@ -2920,6 +3196,20 @@ class Qwen38TTNNMTPChain:
             self._timed(segments, f"verify_{form}", lambda: launch(verify_trace))
             if early_reader is not None:
                 early_reader.verify_launched()
+        elif (
+            plan := (
+                None
+                if self.spec_planner is None
+                else self._timed(
+                    segments, "plan", lambda: self.spec_planner.plan(list(tokens), self.draft_proposal, self.q_source)
+                )
+            )
+        ) is not None:
+            # D26: the device decides: the control row, then head, accept program and tail back to back (no host stop)
+            self._timed(segments, "control_write", lambda: write_spec_control(self.model, self.verify, plan))
+            self._timed(segments, f"verify_head_{form}", lambda: launch(self.traces.verify_head))
+            self._timed(segments, f"verify_accept_{form}", lambda: launch(self.traces.verify_accept))
+            self._timed(segments, f"verify_tail_{form}", lambda: launch(self.traces.verify_tail))
         else:
             # The head, the one blocking read of its row, the host's verdict, its four writes, the tail.
             self._timed(segments, f"verify_head_{form}", lambda: launch(self.traces.verify_head))
@@ -2959,7 +3249,14 @@ class Qwen38TTNNMTPChain:
         ):
             raise RuntimeError(f"the early verify lanes {lanes} are not the pass row's verify lanes")
         return self.complete_pass(
-            tokens, segments, readback, next_tokens, decision, early_rows=early_rows, draw_rows=draw_rows
+            tokens,
+            segments,
+            readback,
+            next_tokens,
+            decision,
+            early_rows=early_rows,
+            draw_rows=draw_rows,
+            spec_plan=plan if self.traces.split else None,
         )
 
     def complete_pass(
@@ -2972,11 +3269,23 @@ class Qwen38TTNNMTPChain:
         *,
         early_rows: Qwen38TTNNPLEEarlyRows | None = None,
         draw_rows: torch.Tensor | None = None,
+        spec_plan: Qwen38TTNNSpecPlan | None = None,
+        q_source: int = spec_accept_module.MODE_SPEC_A,
     ) -> Qwen38TTNNMTPPassRecord:
         """The host side of a pass after its pass row was read: the checks, the PLE context commit, the record and
         the loop's position (also a batch pass's per-lane completion, ``mtp_batch``). ``draw_rows`` (D21): the
-        candidate rows the next drafts were drawn from (the wide row's)."""
+        candidate rows the next drafts were drawn from (the wide row's). ``spec_plan`` (D26): the device decided the pass
+        on this plan (its statistics are read here and become the decision); ``q_source`` where this pass's draft
+        landed the next drafts' q rows."""
 
+        if spec_plan is not None:
+            if decision is not None:
+                raise ValueError("a device-decided pass has no host decision")
+            statistics_row = self._timed(segments, "spec_statistics", lambda: read_spec_statistics(self.verify))
+            decision = spec_decision(spec_plan, readback, statistics_row)
+            self.spec_passes += 1
+            self.spec_planner.record(spec_plan, statistics_row)
+        self.q_source = q_source
         self.next_tokens = tuple(int(value) for value in next_tokens)
         self.draft_proposal = draft_sampling_module.proposal_for(self.draft_sampler, draw_rows, decision)
         if readback.first_draft is None:

@@ -43,7 +43,7 @@ import os
 import contextlib
 import gc
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Sequence
 
 import torch
@@ -60,6 +60,7 @@ from models.demos.blackhole.qwen38_flash_next.tools.qwen38_chat_session import (
 from models.demos.blackhole.qwen38_flash_next.ttnn import hybrid as hybrid_module
 from models.demos.blackhole.qwen38_flash_next.ttnn import mtp_batch
 from models.demos.blackhole.qwen38_flash_next.ttnn import mtp_v2
+from models.demos.blackhole.qwen38_flash_next.ttnn.fused import mtp_spec_accept as spec_accept_module
 from models.demos.blackhole.qwen38_flash_next.ttnn import qsa_paged
 from models.demos.blackhole.qwen38_flash_next.ttnn import segments as segments_module
 from models.demos.blackhole.qwen38_flash_next.ttnn.embedding import ZERO_EMBEDDING_TOKEN
@@ -258,6 +259,7 @@ class Qwen38MTPLaneChain:
     mtp_step = _in_lane_view(Qwen38TracedChain.mtp_step)
     mtp_leave = _in_lane_view(Qwen38TracedChain.mtp_leave)
     mtp_pass_fits = Qwen38TracedChain.mtp_pass_fits
+    mtp_spec_device_accept = Qwen38TracedChain.mtp_spec_device_accept
     _replay = Qwen38TracedChain._replay
     _enqueue = Qwen38TracedChain._enqueue
 
@@ -728,6 +730,12 @@ class Qwen38ChainMTPLanes:
             target.split_verify_output, target.head_output = split_output, head_output
             for tensor in (split_output.readback, head_output.readback, head_output.roots, head_output.logits.tensor):
                 acknowledge_corruptible(tensor)
+            if mtp_v2.spec_accept_ready(verify):
+                # D26: the lane's device accept program (QWEN38_MTP_SPEC_DEVICE_ACCEPT=1), between head and tail
+                verify_accept, _ = captured(
+                    "verify_accept", lambda: mtp_v2.capture_spec_accept(model, verify, head_output, **common)
+                )
+                target.split_traces = replace(target.split_traces, verify_accept=verify_accept)
 
     def _capture_batch(self, chain, recorder, resident_owner) -> None:
         """The batch bodies (``mtp_batch.capture_batch``) as segmented traces, as the lanes' own."""
@@ -965,6 +973,14 @@ class Qwen38ChainMTPLanes:
             loop._require_room()
             tokens[index] = tuple(int(token) for token in loop.next_tokens)
             loop._early_rows = None  # the lane's next B=1 pass (if any) looks every row up
+        # D26: the device decides the batch pass when the batch accept program is captured and every live split lane
+        # has a planner (greedy lanes and riders: the head's verdict copied); else the host decides it
+        device = (
+            split
+            and traces.verify_accept is not None
+            and all(loop.spec_planner is not None for loop in loops.values() if loop.traces.split)
+        )
+        plans: dict[int, Any] = {}
         decisions: dict[int, Any] = {}
         timing: dict[str, int] = {}
         clock = self.clock_ns
@@ -984,6 +1000,23 @@ class Qwen38ChainMTPLanes:
             if not split:
                 timed("verify_enqueue", lambda: launch(traces.verify))
                 timed("draft_enqueue", lambda: launch(traces.draft))
+            elif device:
+                for index, lane in enumerate(self.items):
+                    loop = loops.get(index)
+                    if loop is not None and loop.traces.split:
+                        plan = timed(
+                            "plan",
+                            lambda l=loop, i=index: l.spec_planner.plan(list(tokens[i]), l.draft_proposal, l.q_source),
+                        )
+                    else:
+                        plan = mtp_v2.GREEDY_SPEC_PLAN  # a greedy lane or a rider: the head's verdict
+                    if loop is not None:
+                        plans[index] = plan
+                    timed("control_write", lambda p=plan, l=lane: mtp_v2.write_spec_control(model, l.mtp.verify, p))
+                timed("verify_head_enqueue", lambda: launch(traces.verify_head))
+                timed("verify_accept_enqueue", lambda: launch(traces.verify_accept))
+                timed("verify_tail_enqueue", lambda: launch(traces.verify_tail))
+                timed("draft_enqueue", lambda: launch(traces.split_draft))
             else:
                 timed("verify_head_enqueue", lambda: launch(traces.verify_head))
                 heads = timed("head_readback", lambda: mtp_batch.read_batch_head(traces.head_output, batch))
@@ -1017,6 +1050,8 @@ class Qwen38ChainMTPLanes:
         for index, loop in loops.items():
             readback, next_tokens, *draw_rows = rows[index]
             segments = {f"batch_{name}": value for name, value in timing.items()}
+            if index in plans and not loop.traces.split:
+                plans.pop(index)  # a greedy (fused-form) lane of a device-decided batch: the head's verdict, copied
             record = loop.complete_pass(
                 list(tokens[index]),
                 segments,
@@ -1024,6 +1059,8 @@ class Qwen38ChainMTPLanes:
                 next_tokens,
                 decisions.get(index),
                 draw_rows=draw_rows[0] if draw_rows else None,
+                spec_plan=plans.get(index),
+                q_source=spec_accept_module.MODE_SPEC_B,
             )
             records[index] = self.items[index].mtp.record(record)
         self.batch_passes += 1

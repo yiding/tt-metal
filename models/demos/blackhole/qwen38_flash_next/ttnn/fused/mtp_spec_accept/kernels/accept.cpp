@@ -125,6 +125,29 @@ FORCE_INLINE uint32_t as_bits(float value) {
     return pun.word;
 }
 
+// D29: the data-movement cores are rv32im (no F): every float op is a soft-float call.  These are the bit-exact
+// integer forms of the casts / compares the kernel makes on its hot paths.
+// static_cast<uint32_t>(float) (truncation; libgcc's __fixunssfsi: 0 for negatives) for |x| < 2**32
+FORCE_INLINE uint32_t trunc_u32(uint32_t bits) {
+    if (bits & 0x80000000u) {
+        return 0;
+    }
+    const int32_t e = static_cast<int32_t>((bits >> 23) & 0xFFu) - 127;
+    if (e < 0) {
+        return 0;
+    }
+    const uint32_t mantissa = (bits & 0x7FFFFFu) | 0x800000u;
+    return e >= 23 ? mantissa << (e - 23) : mantissa >> (23 - e);
+}
+// the largest integer m with float(m) <= x, for x >= 0 below 2**32 (x < 0: no integer qualifies -> returns false)
+FORCE_INLINE bool floor_u32(float x, uint32_t& m) {
+    if (!(x >= 0.0f)) {
+        return false;
+    }
+    m = trunc_u32(as_bits(x));
+    return true;
+}
+
 namespace {
 
 struct SamplingPolicy {
@@ -172,7 +195,7 @@ void build(
         for (uint32_t c = 0; c < shard_lanes; ++c) {
             const uint32_t lane = d * shard_lanes + c;
             values[lane] = row_lanes[d * 2 * shard_lanes + c];
-            ids[lane] = static_cast<uint32_t>(as_float(row_lanes[d * 2 * shard_lanes + shard_lanes + c]));
+            ids[lane] = trunc_u32(row_lanes[d * 2 * shard_lanes + shard_lanes + c]);
             keys[lane] = key_of(values[lane]);
             if (keys[lane] < shard_min_key) {
                 shard_min_key = keys[lane];
@@ -229,13 +252,29 @@ void build(
     }
     const uint32_t total_top_k = running;
     const float tau = policy.top_p * static_cast<float>(total_top_k);  // RNE site 1
+    // float(exclusive) <= tau  <=>  exclusive <= floor(tau) (integers < 2**24 are exact floats); likewise
+    // float(w) >= min_weight  <=>  w >= ceil(min_weight) (min_weight <= 0: every lane)
+    uint32_t tau_floor = 0;
+    const bool tau_ok = floor_u32(tau, tau_floor);
+    uint32_t weight_floor = 0;
+    bool weight_none = false;
+    if (policy.min_weight > 0.0f) {
+        if (policy.min_weight >= 4294967296.0f) {
+            weight_none = true;
+        } else {
+            weight_floor = trunc_u32(as_bits(policy.min_weight));
+            if (static_cast<float>(weight_floor) < policy.min_weight) {
+                ++weight_floor;
+            }
+        }
+    }
     uint32_t kept_top_p = 0, kept_min_weight = 0;
     for (uint32_t j = 0; j < lanes; ++j) {
         const uint32_t exclusive = j < top_k ? set.inclusive[j] - set.weights[j] : total_top_k;
-        if (static_cast<float>(exclusive) <= tau) {
+        if (tau_ok && exclusive <= tau_floor) {
             ++kept_top_p;
         }
-        if (j < top_k && static_cast<float>(set.weights[j]) >= policy.min_weight) {
+        if (j < top_k && !weight_none && set.weights[j] >= weight_floor) {
             ++kept_min_weight;
         }
     }
@@ -249,7 +288,7 @@ void build(
 }
 
 // N(c): the uniforms n * 2**-24 whose sampler theta fl32(u * S) is below c (theta is non-decreasing in n).
-uint32_t theta_below(uint32_t c, uint32_t total) {
+uint32_t theta_below_search(uint32_t c, uint32_t total) {
     const float total_f = static_cast<float>(total);
     const float c_f = static_cast<float>(c);
     uint32_t low = 0, high = uniform_scale;
@@ -264,6 +303,24 @@ uint32_t theta_below(uint32_t c, uint32_t total) {
         }
     }
     return low;
+}
+
+// D29: N(c) in closed form (D25's _theta_below_closed, in integers): for c, total in [1, 2**24) fl32(x) >= c iff
+// x > m, or x == m when fl32(c)'s mantissa is even, m = (prev_fl32(c) + c) / 2; x = n * total / 2**24, so with
+// B = (prev + c) * 2**24 = 2c 2**24 - (2**e if c = 2**e else 2**(e+1)) (e = floor(log2 c)) the first n is
+// ceil(B / 2 total) (even) or floor(B / 2 total) + 1 (odd: only e = 23 with c odd).  One 64 / 32 division instead of
+// 24 soft-float steps; outside the domain (never for a kept set: weights < 2**19, at most 32 lanes) the search.
+uint32_t theta_below(uint32_t c, uint32_t total) {
+    if (c < 1 || c >= uniform_scale || total < 1 || total >= uniform_scale) {
+        return theta_below_search(c, total);
+    }
+    const uint32_t e = 31u - static_cast<uint32_t>(__builtin_clz(c));
+    const bool pow2 = (c & (c - 1)) == 0;
+    const uint64_t b = (static_cast<uint64_t>(c) << 25) - (pow2 ? (1ull << e) : (1ull << (e + 1)));
+    const uint64_t d = static_cast<uint64_t>(total) << 1;
+    const bool odd = e == 23 && (c & 1u);
+    const uint64_t n = odd ? b / d + 1 : (b + d - 1) / d;
+    return n > uniform_scale ? uniform_scale : static_cast<uint32_t>(n);
 }
 
 // lane i of the Q set draws n in [start(i), end(i)): start(0) = 0, end(kept - 1) = 2**24, else N(C_i)
@@ -292,6 +349,8 @@ FORCE_INLINE uint64_t mul_shift24(uint32_t n, uint64_t a) {
 // The theta rule (mtp_accept's draw): the lane whose prefix first exceeds fl32(u * total), skipping lane `skip`.
 uint32_t theta_draw(uint32_t uniform_bits, uint32_t skip, uint32_t total, const KeptSet& set, uint32_t& kept_out) {
     const float theta = as_float(uniform_bits) * static_cast<float>(total);
+    uint32_t theta_floor = 0;
+    const bool theta_ok = floor_u32(theta, theta_floor);  // float(running) <= theta  <=>  running <= floor(theta)
     uint32_t below = 0, count = 0, running = 0;
     for (uint32_t i = 0; i < set.kept; ++i) {
         if (i == skip) {
@@ -299,7 +358,7 @@ uint32_t theta_draw(uint32_t uniform_bits, uint32_t skip, uint32_t total, const 
         }
         running += set.weights[i];
         ++count;
-        if (static_cast<float>(running) <= theta) {
+        if (theta_ok && running <= theta_floor) {
             ++below;
         }
     }

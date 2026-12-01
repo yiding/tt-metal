@@ -344,3 +344,93 @@ def test_mtp_spec_accept_on_recorded_rows(mesh_device) -> None:
     finally:
         holder.release()
         constants.release()
+
+
+BENCH = os.environ.get("QWEN38_D29_BENCH")  # D29: a JSON path; the kernel source resolves from the CWD first
+
+
+@pytest.mark.skipif(not (BENCH and RECORDED), reason="QWEN38_D29_BENCH (out JSON) and QWEN38_D26_ROWS")
+@pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
+@pytest.mark.parametrize("device_params", [DEVICE_PARAMS], indirect=True)
+def test_mtp_spec_accept_timing(mesh_device) -> None:
+    """D29: per-call wall time of the accept program on the recorded rows (the first 32 passes), per mode: 0 (greedy
+    copy: the dispatch floor), 1 (point mass), 2 (speculative). Each pass's inputs are uploaded once, then the
+    program runs REPS times back to back and synchronizes once; ms per call = wall / REPS. Mode 2 also counts how
+    the passes ended (accepted drafts) from the statistics row."""
+
+    import json
+    import time
+
+    reps = int(os.environ.get("QWEN38_D29_REPS", "50"))
+    contract = Qwen38MeshContract(tuple(int(device_id) for device_id in mesh_device.get_device_ids()))
+    policy = POLICIES[0]
+    constants = st.Qwen38TTNNSamplerTailConstants.build(mesh_device, contract, rows=1)
+    constants.write_policy(policy)
+    records = torch.load(sorted(glob.glob(os.path.join(RECORDED, "rows-*.pt")))[0])[:32]
+    holder = _Lane(mesh_device, 64)
+    table = ds.weight_table(policy.temperature)
+    result = {"reps": reps, "modes": {}}
+    try:
+        for mode in (msa.MODE_GREEDY, msa.MODE_POINT_MASS, msa.MODE_SPEC_A):
+            per_pass, accepted = [], []
+            for index, record in enumerate(records):
+                p_rows = record["rows"].to(torch.float32)
+                rows, drafts = p_rows.shape[0], p_rows.shape[0] - 1
+                rng = torch.Generator().manual_seed(index)
+                q_rows = torch.stack([_candidate_row(64, rng, base=p_rows[j], noise=0.5) for j in range(drafts)])
+                previous = [int(n) for n in torch.randint(0, SCALE, (drafts,), generator=rng)]
+                draft_ids = [_draw(q_rows[j], policy, table, previous[j]) for j in range(drafts)]
+                argmaxes = [_argmax(row, 64) for row in p_rows]
+                head_host = torch.cat(
+                    [
+                        torch.tensor([0.0, float(argmaxes[0])]),
+                        torch.tensor(argmaxes + [SENTINEL] * (32 - rows), dtype=torch.float32),
+                        p_rows.reshape(-1),
+                    ]
+                )
+                control = msa.control_row(
+                    mode,
+                    drafts=drafts,
+                    accept_uniforms=[int(n) / SCALE for n in torch.randint(0, SCALE, (rows,), generator=rng)],
+                    previous_uniforms=[n / SCALE for n in previous],
+                    next_uniforms=[0.5] * drafts,
+                )
+                holder.outputs()
+                q_a = holder.up(torch.cat([torch.zeros(35), q_rows.reshape(-1)]).reshape(1, 1, 1, -1), ttnn.float32)
+                draft_host = torch.full((1, 1, 1, 32), float(SENTINEL))
+                draft_host[0, 0, 0, :drafts] = torch.tensor(draft_ids, dtype=torch.float32)
+                lane = msa.SpecAcceptLane(
+                    head=holder.up(head_host.reshape(1, 1, 1, -1), ttnn.float32), head_offset=0,
+                    draft_lanes=holder.up(draft_host, ttnn.float32), q_a=q_a, q_a_offset=35, q_b=q_a, q_b_offset=35,
+                    policy_row=constants.policy_row, weight_table=constants.weight_table,
+                    control=holder.up(control, ttnn.float32), accept_tile=holder.accept_tile,
+                    accept_index=holder.accept_index, next_token=holder.next_token,
+                    alignment_tokens=holder.alignment, statistics=holder.statistics,
+                    sampler_uniforms=holder.sampler_uniforms, q_index=holder.q_index,
+                )  # fmt: skip
+                msa.mtp_spec_accept([lane], rows=rows, lanes=64)  # compile / cache
+                ttnn.synchronize_device(mesh_device)
+                begun = time.perf_counter()
+                for _ in range(reps):
+                    msa.mtp_spec_accept([lane], rows=rows, lanes=64)
+                ttnn.synchronize_device(mesh_device)
+                per_pass.append((time.perf_counter() - begun) * 1e3 / reps)
+                stats = ttnn.to_torch(ttnn.get_device_tensors(holder.statistics)[0]).reshape(-1)
+                accepted.append(int(stats[msa.STAT_ACCEPTED]))
+                if mode == msa.MODE_SPEC_A:
+                    reference = msa.spec_accept_reference(head_host, draft_ids, q_rows, policy, control, sentinel=SENTINEL)
+                    _check(holder, reference, f"bench pass {index}")
+                holder.release()
+                holder.made.clear()
+            result["modes"][str(mode)] = {
+                "ms_per_call_mean": sum(per_pass) / len(per_pass),
+                "ms_per_call_max": max(per_pass),
+                "ms_per_call": per_pass,
+                "accepted": accepted,
+            }
+    finally:
+        holder.release()
+    result["cwd"] = os.getcwd()
+    with open(BENCH, "w") as f:
+        json.dump(result, f)
+    print({mode: round(v["ms_per_call_mean"], 4) for mode, v in result["modes"].items()})

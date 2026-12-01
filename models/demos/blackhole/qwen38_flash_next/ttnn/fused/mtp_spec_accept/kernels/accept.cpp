@@ -173,6 +173,28 @@ KeptSet set_at(CoreLocalMem<volatile uint32_t> words, uint32_t base) {
         false};
 }
 
+// fl32(x * -1024) on bits: exact as an exponent shift and sign flip for normal x whose result stays normal (and +-0);
+// subnormals, overflow, inf and NaN take the soft-float multiply (the same RNE result).
+FORCE_INLINE uint32_t times_minus_1024(uint32_t bits) {
+    const uint32_t exponent = (bits >> 23) & 0xFFu;
+    if ((bits & 0x7FFFFFFFu) == 0) {
+        return bits ^ 0x80000000u;
+    }
+    if (exponent >= 1 && exponent + 10 <= 254) {
+        return (bits ^ 0x80000000u) + (10u << 23);
+    }
+    return as_bits(as_float(bits) * -1024.0f);
+}
+
+constexpr uint32_t float_bits_of_integer(uint32_t n) {  // n < 2**24, n > 0: the exact float's bits
+    uint32_t e = 0;
+    while ((n >> e) > 1) {
+        ++e;
+    }
+    return ((127 + e) << 23) | ((n << (23 - e)) & 0x7FFFFFu);
+}
+constexpr uint32_t table_last_bits = float_bits_of_integer(table_size - 1);
+
 // The sampler's kept set of the candidate row at `row_lanes` into `set` (sample.cpp's code: rank, table weights,
 // prefix sums, top-p over the exclusive prefixes, min-p over the weights, at least one lane).
 template <typename Table>
@@ -205,34 +227,42 @@ void build(
             floor_key = shard_min_key;
         }
     }
-    uint32_t taken[lanes / 32] = {};
-    for (uint32_t k = 0; k < top_k; ++k) {
-        uint32_t best = lanes, best_key = 0, best_id = 0;
-        for (uint32_t j = 0; j < lanes; ++j) {
-            if ((taken[j >> 5] >> (j & 31)) & 1u) {
-                continue;
-            }
-            if (best == lanes || keys[j] > best_key || (keys[j] == best_key && ids[j] < best_id)) {
-                best = j;
-                best_key = keys[j];
-                best_id = ids[j];
-            }
+    // D29: the top_k lanes by (key descending, id ascending), ties to the lower lane: one pass with a stable insertion
+    // into a sorted list of top_k (was top_k selection passes over every lane); the same order lane for lane.
+    uint64_t rank[max_top_k];
+    uint32_t order[max_top_k];
+    uint32_t filled = 0;
+    for (uint32_t j = 0; j < lanes; ++j) {
+        const uint64_t r = (static_cast<uint64_t>(keys[j]) << 32) | (0xFFFFFFFFu - ids[j]);
+        if (filled == top_k && r <= rank[top_k - 1]) {
+            continue;  // not above the current last (an equal rank keeps the earlier lane)
         }
-        taken[best >> 5] |= 1u << (best & 31);
-        set.values[k] = values[best];
-        set.ids[k] = ids[best];
+        uint32_t at = filled < top_k ? filled++ : top_k - 1;
+        while (at > 0 && rank[at - 1] < r) {
+            rank[at] = rank[at - 1];
+            order[at] = order[at - 1];
+            --at;
+        }
+        rank[at] = r;
+        order[at] = j;
+    }
+    for (uint32_t k = 0; k < top_k; ++k) {
+        set.values[k] = values[order[k]];
+        set.ids[k] = ids[order[k]];
     }
     const float s_max = as_float(set.values[0]);
     for (uint32_t k = 0; k < top_k; ++k) {
         const float below = as_float(set.values[k]) - s_max;
-        const float scaled = below * -1024.0f;
+        const uint32_t scaled = times_minus_1024(as_bits(below));
+        // scaled >= table_size - 1 -> the last entry; scaled > 0 -> trunc; else (<= 0, NaN) 0.  Positive floats order
+        // as their bits, so the compares are integer compares (bit-exact with the float ones).
         uint32_t index;
-        if (scaled >= static_cast<float>(table_size - 1)) {
-            index = table_size - 1;
-        } else if (scaled > 0.0f) {
-            index = static_cast<uint32_t>(scaled);
-        } else {
+        if ((scaled & 0x7FFFFFFFu) > 0x7F800000u || (scaled & 0x80000000u) || scaled == 0) {
             index = 0;
+        } else if (scaled >= table_last_bits) {
+            index = table_size - 1;
+        } else {
+            index = trunc_u32(scaled);
         }
         const uint32_t byte = index * 4;
         chunk_offset[k] = byte & (grain - 1);

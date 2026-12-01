@@ -1135,7 +1135,7 @@ class Qwen38ChatSession:
             _refusal, before_verify_sampled = self.chain.sampling.device_acceptance_for(sampling)
             if before_verify_sampled is not None:
                 decide = None
-        # D26 (QWEN38_MTP_SPEC_DEVICE_ACCEPT=1): the split passes of a request the device policy serves decided on device
+        # D26 (QWEN38_MTP_SPEC_DEVICE_ACCEPT): the split passes of a request the device policy serves decided on device
         spec_planner = None
         if (
             decide is not None

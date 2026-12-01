@@ -536,7 +536,7 @@ class Qwen38MTPForCausalLM(Qwen38ForCausalLM):
 
     def _spec_planner(self, kind: str) -> Any:
         """D26: the device accept planner of a sampled request the device policy serves, on a chain whose split traces
-        carry the accept program (QWEN38_MTP_SPEC_DEVICE_ACCEPT=1); None keeps the host decision."""
+        carry the accept program (QWEN38_MTP_SPEC_DEVICE_ACCEPT on); None keeps the host decision."""
 
         if kind != "sampled" or not getattr(self.sequence.chain, "mtp_spec_device_accept", False):
             return None

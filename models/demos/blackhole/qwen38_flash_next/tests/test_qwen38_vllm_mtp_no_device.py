@@ -656,9 +656,10 @@ def test_no_device_mtp_sampled_then_greedy_then_sampled_alternate() -> None:
     assert sampled != greedy
 
 
-def test_no_device_mtp_instance_routes_sampled_rows_to_the_device() -> None:
+def test_no_device_mtp_instance_routes_sampled_rows_to_the_device(monkeypatch) -> None:
     """``max_device_top_k`` 32 on the instance (the host loop serves them, the chain has no device sampler);
     ``QWEN38_VLLM_DEVICE_SAMPLER=0`` keeps sampled rows on vLLM's host sampler (MTP off for them)."""
+    monkeypatch.setenv("QWEN38_DEVICE_PENALTIES", "0")  # D31: the switch-off behaviour (on: test_d28_penalties_no_device)
 
     adapter, _ = make_mtp_adapter()
     assert adapter.model_capabilities["max_device_top_k"] == 32

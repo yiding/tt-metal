@@ -445,7 +445,8 @@ def _config(seqs: int, *, speculative: bool):
     )
 
 
-def test_no_device_frontend_guard_refuses_images_on_the_plain_lanes_only() -> None:
+def test_no_device_frontend_guard_refuses_images_on_the_plain_lanes_only(monkeypatch) -> None:
+    monkeypatch.setenv("QWEN38_DEVICE_PENALTIES", "0")  # D31: the switch-off behaviour (on: test_d28_penalties_no_device)
     params = SimpleNamespace(presence_penalty=0.0, frequency_penalty=0.0, structured_outputs=None, bad_words=None,
                              allowed_token_ids=None, min_tokens=0)  # fmt: skip
     image = {"mm_placeholders": {"image": [object()]}}

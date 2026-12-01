@@ -106,9 +106,10 @@ verify; on an `--mtp --sampling` server sampled requests draft too, through the 
 exact speculative sampling on the host. The split verify samples its drafts on the device from the drafter's
 distribution and accepts them with speculative sampling (D21; `QWEN38_MTP_SAMPLED_DRAFTS`, default on, `=0` keeps
 argmax drafts with point-mass acceptance; requests with logprobs, penalties or top_k > 32 keep argmax drafts
-either way). `QWEN38_MTP_DEVICE_ACCEPT=1` (default off; needs the split verify) adds a
-form whose acceptance runs on the device. MTP servers sample on the host, so `--device-sampler` with `--mtp` is
-refused. `--mtp-gdn-anchor layer0` re-anchors layer 0's GDN state from the 1-row recurrence. The open checks the
+either way). With the sampled drafts, `QWEN38_MTP_SPEC_DEVICE_ACCEPT` (D26; default on since D31, `=0` off) decides
+those split passes on the device instead of the host; requests its planner refuses stay host-decided.
+`QWEN38_MTP_DEVICE_ACCEPT=1` (default off; needs the split verify) adds a form whose acceptance runs on the device.
+MTP servers sample on the host, so `--device-sampler` with `--mtp` is refused. `--mtp-gdn-anchor layer0` re-anchors layer 0's GDN state from the 1-row recurrence. The open checks the
 chain's DRAM growth against the admission's estimate (`/health.mtp.admission`). `QWEN38_MTP_SAMPLED`,
 `QWEN38_MTP_PLE_EARLY`, `QWEN38_MTP_DRAFTS_PER_REQUEST` and `QWEN38_MTP_MOE_ROWS` are not read; setting one refuses
 the start.

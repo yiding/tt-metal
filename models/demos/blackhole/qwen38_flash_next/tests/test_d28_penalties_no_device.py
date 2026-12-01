@@ -421,13 +421,15 @@ def test_accept_pass_greedy_penalized_takes_the_penalized_argmax() -> None:
 # --- admission and the switch ---------------------------------------------------------------------------------------
 
 
-def test_the_switch_is_default_off(monkeypatch) -> None:
+def test_the_switch_is_default_on(monkeypatch) -> None:
+    # D31: unset / empty is on, 0 off, anything else an error (as QWEN38_MTP_SAMPLED_DRAFTS since D21b)
     monkeypatch.delenv(step.DEVICE_PENALTIES_ENV, raising=False)
-    assert step.device_penalties_from_env() is False
-    for value, expected in (("1", True), ("on", True), ("0", False), ("", False)):
+    assert step.device_penalties_from_env() is True
+    for value, expected in (("1", True), (" 1 ", True), ("0", False), ("", True)):
         assert step.device_penalties_from_env({step.DEVICE_PENALTIES_ENV: value}) is expected
-    with pytest.raises(ValueError):
-        step.device_penalties_from_env({step.DEVICE_PENALTIES_ENV: "maybe"})
+    for value in ("maybe", "on", "true", "off", "no"):
+        with pytest.raises(ValueError):
+            step.device_penalties_from_env({step.DEVICE_PENALTIES_ENV: value})
     assert step.penalty_drafts_from_env({}) == "argmax"
     with pytest.raises(ValueError):
         step.penalty_drafts_from_env({step.PENALTY_DRAFTS_ENV: "both"})

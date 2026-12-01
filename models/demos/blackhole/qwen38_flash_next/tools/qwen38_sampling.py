@@ -105,23 +105,23 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.speculative_sampling import (
 )
 
 # D28: presence / frequency penalties on the device-routed (candidate-row) paths under vLLM, vLLM's arithmetic and the
-# exact unread-token guard (``ttnn.sampling.unread_bound``); default off. QWEN38_PENALTY_DRAFTS: the drafts of a
-# penalized sampled request: ``argmax`` (default, point-mass acceptance) or ``sampled`` (D21's drafts from the
-# unpenalized law, speculative acceptance).
+# exact unread-token guard (``ttnn.sampling.unread_bound``); default on since D31 (``=0`` off). QWEN38_PENALTY_DRAFTS:
+# the drafts of a penalized sampled request: ``argmax`` (default, point-mass acceptance) or ``sampled`` (D21's drafts
+# from the unpenalized law, speculative acceptance).
 DEVICE_PENALTIES_ENV = "QWEN38_DEVICE_PENALTIES"
 PENALTY_DRAFTS_ENV = "QWEN38_PENALTY_DRAFTS"
 PENALTY_DRAFTS = ("argmax", "sampled")
 
 
 def device_penalties_from_env(environ: Any = None) -> bool:
-    """``QWEN38_DEVICE_PENALTIES`` (default 0)."""
+    """``QWEN38_DEVICE_PENALTIES``: 1 / unset / empty (the default since D31) serves presence / frequency penalties on
+    the device-routed paths (D28); 0 leaves them to vLLM's host sampler, as before D28. Any other value is an error
+    (as ``QWEN38_MTP_SAMPLED_DRAFTS``)."""
 
-    value = (os.environ if environ is None else environ).get(DEVICE_PENALTIES_ENV, "").strip().lower()
-    if value in ("", "0", "false", "off", "no"):
-        return False
-    if value in ("1", "true", "on", "yes"):
-        return True
-    raise ValueError(f"{DEVICE_PENALTIES_ENV} must be 0 or 1, got {value!r}")
+    value = (os.environ if environ is None else environ).get(DEVICE_PENALTIES_ENV, "1").strip()
+    if value not in ("0", "1", ""):
+        raise ValueError(f"{DEVICE_PENALTIES_ENV} must be 0 or 1, got {value!r}")
+    return value != "0"
 
 
 def penalty_drafts_from_env(environ: Any = None) -> str:

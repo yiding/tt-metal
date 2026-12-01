@@ -28,9 +28,11 @@ def _request(**overrides):
     return step.Qwen38SamplingRequest(sampling_parameters(**{**RECOMMENDED, **overrides}))
 
 
-def test_no_device_switch_defaults_off(expect_error) -> None:
-    assert mtp_v2.spec_device_accept_from_env({}) is False
-    assert mtp_v2.spec_device_accept_from_env({mtp_v2.SPEC_DEVICE_ACCEPT_ENV: ""}) is False
+def test_no_device_switch_defaults_on(expect_error) -> None:
+    # D31: unset / empty is on, 0 off, anything else an error (as QWEN38_MTP_SAMPLED_DRAFTS since D21b)
+    assert mtp_v2.spec_device_accept_from_env({}) is True
+    assert mtp_v2.spec_device_accept_from_env({mtp_v2.SPEC_DEVICE_ACCEPT_ENV: ""}) is True
+    assert mtp_v2.spec_device_accept_from_env({mtp_v2.SPEC_DEVICE_ACCEPT_ENV: " "}) is True
     assert mtp_v2.spec_device_accept_from_env({mtp_v2.SPEC_DEVICE_ACCEPT_ENV: "0"}) is False
     assert mtp_v2.spec_device_accept_from_env({mtp_v2.SPEC_DEVICE_ACCEPT_ENV: "1"}) is True
     with expect_error(ValueError, match=mtp_v2.SPEC_DEVICE_ACCEPT_ENV):

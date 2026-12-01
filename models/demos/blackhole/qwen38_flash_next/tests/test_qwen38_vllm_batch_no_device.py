@@ -244,7 +244,8 @@ def test_no_device_serving_class_by_batch() -> None:
     assert issubclass(batch.Qwen38BatchForCausalLM, vllm_adapter.Qwen38ForCausalLM)
 
 
-def test_no_device_batch_request_refusal() -> None:
+def test_no_device_batch_request_refusal(monkeypatch) -> None:
+    monkeypatch.setenv("QWEN38_DEVICE_PENALTIES", "0")  # D31: the switch-off behaviour (on: test_d28_penalties_no_device)
     assert batch.batch_request_refusal(SimpleNamespace(presence_penalty=0.0, frequency_penalty=0.0)) is None
     why = batch.batch_request_refusal(SimpleNamespace(presence_penalty=0.5, frequency_penalty=0.0))
     assert "presence_penalty=0.5" in why and "--max-num-seqs 1" in why
@@ -511,7 +512,8 @@ def test_no_device_a_row_host_routed_at_prefill_begins_its_draws_on_the_device()
 # -- refusals and failures --------------------------------------------------------------------------------------------------
 
 
-def test_no_device_penalties_and_images_are_refused_before_the_device() -> None:
+def test_no_device_penalties_and_images_are_refused_before_the_device(monkeypatch) -> None:
+    monkeypatch.setenv("QWEN38_DEVICE_PENALTIES", "0")  # D31: the switch-off behaviour (on: test_d28_penalties_no_device)
     adapter, chain, device = make_adapter()
     with pytest.raises(vllm_adapter.Qwen38VLLMError, match="presence_penalty"):
         prefill_rows(adapter, [prompt(20)], [0], rows_params([sampled_params(presence_penalty=[0.5])]))

@@ -327,7 +327,8 @@ def reference(ids, steps):
 # -- capabilities and registration --------------------------------------------------------------------------------
 
 
-def test_no_device_capabilities_are_declared_on_class_and_instance() -> None:
+def test_no_device_capabilities_are_declared_on_class_and_instance(monkeypatch) -> None:
+    monkeypatch.setenv("QWEN38_DEVICE_PENALTIES", "0")  # D31: the switch-off behaviour (on: test_d28_penalties_no_device)
     capabilities = vllm_adapter.Qwen38ForCausalLM.model_capabilities
     assert capabilities["supports_sample_on_device"] is True
     assert capabilities["max_device_top_k"] == 32  # top_k in [1, 32]: the device sampler (V5)
@@ -752,7 +753,10 @@ def test_no_device_the_sampling_request_is_the_servers() -> None:
         (dict(temperature=[0.7, 0.7]), "one row"),
     ],
 )
-def test_no_device_what_the_capabilities_keep_on_the_host_is_refused_before_the_device(overrides, message) -> None:
+def test_no_device_what_the_capabilities_keep_on_the_host_is_refused_before_the_device(
+    overrides, message, monkeypatch
+) -> None:
+    monkeypatch.setenv("QWEN38_DEVICE_PENALTIES", "0")  # D31: the switch-off behaviour (on: test_d28_penalties_no_device)
     adapter, chain = make_adapter()
     params = sampled_params()
     vars(params).update(overrides)

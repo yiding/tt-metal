@@ -618,7 +618,7 @@ class Qwen38ChainMTPLanes:
                 if spec_device:
                     failed = sorted(k for k, v in self.batch_warm.items() if isinstance(v, list) and k.endswith(("_equal", "_copy")) and not all(v))
                     logger.error(
-                        "!!! D26 QWEN38_MTP_SPEC_DEVICE_ACCEPT=1: MTP BATCH WARM FAILED (%s); B=2 BATCH PASSES ARE OFF, "
+                        "!!! D26 QWEN38_MTP_SPEC_DEVICE_ACCEPT: MTP BATCH WARM FAILED (%s); B=2 BATCH PASSES ARE OFF, "
                         "every lane serves lane-by-lane (a B=2 perf regression) !!! %s",
                         ", ".join(failed) or "equal",
                         self.batch_warm,

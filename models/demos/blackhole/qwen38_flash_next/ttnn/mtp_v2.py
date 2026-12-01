@@ -381,9 +381,10 @@ class Qwen38TTNNVerifySplit:
     statistics: Any
     # D21 (QWEN38_MTP_SAMPLED_DRAFTS, default on; =0 off): the split tail's and draft's device draft sampler; None: argmax drafts
     draft_sampler: Any = None
-    # D26 (QWEN38_MTP_SPEC_DEVICE_ACCEPT=1, needs the draft sampler): the host-written control row fp32 ``[1,1,1,32]`` of
-    # ``fused.mtp_spec_accept`` (the device decides the split pass; it writes the decision buffers above, ``statistics``
-    # and the draft sampler's uniforms / q_index); None: the host decides every split pass
+    # D26 (QWEN38_MTP_SPEC_DEVICE_ACCEPT, default on since D31, =0 off; needs the draft sampler): the host-written
+    # control row fp32 ``[1,1,1,32]`` of ``fused.mtp_spec_accept`` (the device decides the split pass; it writes the
+    # decision buffers above, ``statistics`` and the draft sampler's uniforms / q_index); None: the host decides every
+    # split pass
     spec_control: Any = None
 
     @classmethod
@@ -1948,15 +1949,17 @@ SPEC_DEVICE_ACCEPT_ENV = "QWEN38_MTP_SPEC_DEVICE_ACCEPT"
 
 
 def spec_device_accept_from_env(environ: Mapping[str, str] | None = None) -> bool:
-    """``QWEN38_MTP_SPEC_DEVICE_ACCEPT``: 1 lets ``fused.mtp_spec_accept`` decide the split passes of the requests its
-    planner admits (D26: speculative sampling over D21's device-sampled drafts, the device-theta law); 0 / unset (the
-    default) keeps every split pass host-decided, bitwise the pre-D26 forms."""
+    """``QWEN38_MTP_SPEC_DEVICE_ACCEPT``: 1 / unset / empty (the default since D31) lets ``fused.mtp_spec_accept``
+    decide the split passes of the requests its planner admits (D26: speculative sampling over D21's device-sampled
+    drafts, the device-theta law); 0 keeps every split pass host-decided, bitwise the pre-D26 forms. Any other value is
+    an error (as ``QWEN38_MTP_SAMPLED_DRAFTS``). Needs the D21 draft sampler: with ``QWEN38_MTP_SAMPLED_DRAFTS=0`` the
+    split carries no accept program."""
 
     env = os.environ if environ is None else environ
-    raw = env.get(SPEC_DEVICE_ACCEPT_ENV, "0").strip()
+    raw = env.get(SPEC_DEVICE_ACCEPT_ENV, "1").strip()
     if raw not in ("0", "1", ""):
         raise ValueError(f"{SPEC_DEVICE_ACCEPT_ENV} must be 0 or 1, got {raw!r}")
-    return raw == "1"
+    return raw != "0"
 
 
 @dataclass(frozen=True)

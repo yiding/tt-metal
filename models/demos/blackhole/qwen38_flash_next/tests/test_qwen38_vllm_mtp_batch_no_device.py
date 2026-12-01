@@ -587,7 +587,8 @@ def test_no_device_mtp_lanes_short_commit_rolls_the_lane_back() -> None:
     assert adapter.lanes.lanes == 2 and ext.items[0].chain.leaves
 
 
-def test_no_device_mtp_lanes_refusals() -> None:
+def test_no_device_mtp_lanes_refusals(monkeypatch) -> None:
+    monkeypatch.setenv("QWEN38_DEVICE_PENALTIES", "0")  # D31: the switch-off behaviour (on: test_d28_penalties_no_device)
     adapter, _, _ = make_adapter(2)
     a = prompt(30, seed=71)
     with pytest.raises(vllm_adapter.Qwen38VLLMError, match="presence"):

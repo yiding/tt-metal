@@ -1004,7 +1004,7 @@ def forward_verify_tail_batch(
 
 
 def spec_accept_batch_ready(batch: Qwen38TTNNMTPBatchState) -> bool:
-    """D26: every lane's split carries the device accept's control row (QWEN38_MTP_SPEC_DEVICE_ACCEPT=1) and its draft
+    """D26: every lane's split carries the device accept's control row (QWEN38_MTP_SPEC_DEVICE_ACCEPT on) and its draft
     sampler is the batch's."""
 
     return (
@@ -1401,7 +1401,7 @@ class Qwen38TTNNMTPBatchTraces:
     split_draft: Any = None
     head_output: Qwen38TTNNBatchHeadOutput | None = None
     split_output: Qwen38TTNNBatchVerifyOutput | None = None
-    verify_accept: Any = None  # D26: the batch device accept program (QWEN38_MTP_SPEC_DEVICE_ACCEPT=1)
+    verify_accept: Any = None  # D26: the batch device accept program (QWEN38_MTP_SPEC_DEVICE_ACCEPT on)
 
     def handles(self) -> list[Any]:
         return [

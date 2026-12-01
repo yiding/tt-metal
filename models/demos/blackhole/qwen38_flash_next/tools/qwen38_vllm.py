@@ -1825,7 +1825,7 @@ class Qwen38ForCausalLM:
         # every penalty samples on the host: the flag covers all three, and the device sampler serves only the
         # presence penalty (frequency and repetition need the counts and the prompt)
         "supports_device_penalties": False,
-        # D28: QWEN38_DEVICE_PENALTIES=1 declares "device_penalties" (presence / frequency: the plugin keeps such a row
+        # D28: QWEN38_DEVICE_PENALTIES on declares "device_penalties" (presence / frequency: the plugin keeps such a row
         # on the device route and passes its output tokens; repetition stays on vLLM's host sampler); set per instance
         # Speculation: vLLM's own "mtp" method, served by the chain's MTP layer (the checkpoint's), whose hidden-state
         # handoff never leaves the device. initialize_vllm_model builds the MTP class for such a launch; spec_plan

@@ -605,13 +605,28 @@ class Qwen38ChainMTPLanes:
             self.timing["batch_warm_s"] = (self.clock_ns() - begun) / 1e9
             for lane in self.items:  # the warm's scratch states out: a rider lane decodes from an imported state
                 self._copy_into(lane, position=0)
+            spec_device = mtp_batch.spec_accept_batch_ready(self.batch)
+            if spec_device and not self.batch_warm["equal"]:
+                # D26 (switch on only): the fallback below is a B=2 perf regression, counted in the warm report
+                self.batch_warm["batch_fallback"] = 1
             print(json.dumps({"event": "mtp_batch_warm", **self.batch_warm}, default=str), flush=True)
             if not self.batch_warm["equal"]:
                 # A batch pass that is not bitwise the lanes' B=1 passes is a bug: fatal under
                 # QWEN38_MTP_BATCH_WARM_STRICT=1, otherwise the lanes serve stage 1's lane-by-lane passes (logged).
                 if os.environ.get("QWEN38_MTP_BATCH_WARM_STRICT", "0") == "1":
                     raise Qwen38ChainMTPLanesError(f"the batch pass differs from the lanes' B=1 passes: {self.batch_warm}")
-                logger.warning("MTP batch warm differs from the lanes' B=1 passes; serving lane passes: %s", self.batch_warm)
+                if spec_device:
+                    failed = sorted(k for k, v in self.batch_warm.items() if isinstance(v, list) and k.endswith(("_equal", "_copy")) and not all(v))
+                    logger.error(
+                        "!!! D26 QWEN38_MTP_SPEC_DEVICE_ACCEPT=1: MTP BATCH WARM FAILED (%s); B=2 BATCH PASSES ARE OFF, "
+                        "every lane serves lane-by-lane (a B=2 perf regression) !!! %s",
+                        ", ".join(failed) or "equal",
+                        self.batch_warm,
+                    )
+                else:
+                    logger.warning(
+                        "MTP batch warm differs from the lanes' B=1 passes; serving lane passes: %s", self.batch_warm
+                    )
                 mtp_batch.release_batch_state(self.batch)
                 self.batch = None
                 self.batch_enabled = False

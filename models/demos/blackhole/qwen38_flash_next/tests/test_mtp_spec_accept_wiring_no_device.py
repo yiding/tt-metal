@@ -263,3 +263,87 @@ def test_no_device_the_batch_warm_compiles_each_lanes_batch_bound_accept(monkeyp
         ("control", "v1", msa.MODE_GREEDY), ("accept", "v1", "zero head", 300 + p),
         ("free", "zero head"),
     ]  # fmt: skip
+
+
+def test_no_device_the_batch_warm_runs_the_lane_accept_warm_last(monkeypatch) -> None:
+    """``warm_batch`` (switch on) order: the batch accept's greedy copies, then the tail and the draft (which read the
+    lanes' decision buffers), the commit, and only then the lanes' own accept warm (which overwrites those buffers):
+    the tail and the commit see the greedy decisions, the split comparison holds, the report carries both D26 fields."""
+
+    import contextlib
+
+    from models.demos.blackhole.qwen38_flash_next.ttnn import mtp_batch
+
+    events: list[tuple] = []
+    decisions: dict[str, tuple[int, int]] = {}  # the lanes' split decision buffers (accepted, next token)
+    lanes = [
+        SimpleNamespace(
+            verify=f"v{u}", draft=f"d{u}", view=u,
+            state=SimpleNamespace(position=SimpleNamespace(read=lambda: 0, reset=lambda *args: None)),
+        )
+        for u in range(2)
+    ]  # fmt: skip
+    batch = SimpleNamespace(rows=K + 1, sampled=True, lanes=lanes, draft_samplers=None, wide_row="batch wide", wide_width=300)
+    model = SimpleNamespace(mesh_device=None, mesh_contract=None)
+    greedy = {"v0": (2, 701), "v1": (3, 702)}
+    readback = lambda: SimpleNamespace(accepted=1, next_token=5, first_draft=6, argmaxes=list(range(K + 1)))
+    head_of = lambda verify: SimpleNamespace(
+        accepted=greedy[verify][0], next_token=greedy[verify][1], argmaxes=[1] * (K + 1), candidate_rows=torch.zeros(1)
+    )
+    released = SimpleNamespace(release_tensors=lambda: None)
+    head_lanes = iter(["v0", "v1"])  # the B=1 head references, lane by lane
+
+    def tail(model_, batch_, head, **kwargs):
+        events.append(("tail", dict(decisions)))
+        return released
+
+    def commit(model_, batch_, **kwargs):
+        events.append(("commit", dict(decisions)))
+
+    def lane_accept(verify, head, **keywords):
+        events.append(("lane accept", verify, keywords["q_b_offset"]))
+        decisions[verify] = (0, 0)  # the zero head's verdict
+
+    v2 = {
+        "write_verify_inputs": lambda *args, **kwargs: None,
+        "forward_verify": lambda *args, **kwargs: released,
+        "forward_draft": lambda *args, **kwargs: None,
+        "read_pass_row": lambda verify, draft: (readback(), [1] * (K + 1)),
+        "forward_verify_head": lambda *args, **kwargs: released,
+        "read_verify_head": lambda head, rows: head_of(next(head_lanes)),
+        "decide_greedy": lambda tokens, head: SimpleNamespace(accepted=head.accepted, next_token=head.next_token),
+        "write_verify_decision": lambda model_, verify, d: decisions.__setitem__(verify, (d.accepted, d.next_token)),
+        "write_spec_control": lambda model_, verify, plan: events.append(("control", verify, plan.mode)),
+        "read_spec_statistics": lambda verify: SimpleNamespace(mode=0, accepted=decisions[verify][0], token=decisions[verify][1]),
+        "forward_spec_accept": lane_accept,
+        "_upload_replicated": lambda *args, **kwargs: "zero head",
+    }  # fmt: skip
+    for name, value in v2.items():
+        monkeypatch.setattr(mtp_v2, name, value)
+    heads = [head_of("v0"), head_of("v1")]
+    rows = [(readback(), [1] * (K + 1)), (readback(), [1] * (K + 1))]
+    mb = {
+        "forward_verify_batch": lambda *args, **kwargs: released,
+        "forward_draft_batch": lambda *args, **kwargs: events.append(("draft",)),
+        "read_batch_pass_rows": lambda batch_: rows,
+        "forward_verify_head_batch": lambda *args, **kwargs: released,
+        "read_batch_head": lambda head, batch_: heads,
+        "spec_accept_batch_ready": lambda batch_: True,
+        "forward_spec_accept_batch": lambda batch_, head: events.append(("batch accept", dict(decisions))),
+        "forward_verify_tail_batch": tail,
+        "forward_commit_batch": commit,
+    }  # fmt: skip
+    for name, value in mb.items():
+        monkeypatch.setattr(mtp_batch, name, value)
+    monkeypatch.setattr(mtp_batch.ttnn, "synchronize_device", lambda mesh: None)
+    monkeypatch.setattr(mtp_batch.ttnn, "deallocate", lambda tensor: None)
+    report = mtp_batch.warm_batch(model, batch, paged_view=lambda view: contextlib.nullcontext())
+    order = {name: max(i for i, event in enumerate(events) if event[0] == name) for name in ("tail", "commit")}
+    first_lane = min(i for i, event in enumerate(events) if event[0] == "lane accept")
+    assert order["tail"] < first_lane and order["commit"] < first_lane
+    assert dict(events[order["tail"]][1]) == greedy and dict(events[order["commit"]][1]) == greedy
+    assert report["spec_equal"] == [True, True] and report["spec_lane_copy"] == [True, True]
+    assert report["split_equal"] == [True, True] and report["equal"]
+    assert [event[2] for event in events if event[0] == "lane accept"] == [
+        mtp_batch.PASS_ROW_WIDTH, 300 + mtp_batch.PASS_ROW_WIDTH
+    ]  # fmt: skip

@@ -1014,6 +1014,15 @@ def spec_accept_batch_ready(batch: Qwen38TTNNMTPBatchState) -> bool:
     )
 
 
+def lane_q_source_b(batch: Qwen38TTNNMTPBatchState, u: int) -> dict[str, Any]:
+    """D26: lane u's q source B, its segment of the batch wide row (where a batch pass lands its next drafts' q rows),
+    as ``capture_spec_accept`` / ``spec_accept_lane`` keywords; empty when the batch draws no sampled drafts."""
+
+    if batch.wide_row is None:
+        return {}
+    return dict(q_b=batch.wide_row, q_b_offset=u * batch.wide_width + PASS_ROW_WIDTH)
+
+
 def forward_spec_accept_batch(batch: Qwen38TTNNMTPBatchState, head: Qwen38TTNNBatchHeadOutput):
     """D26: the accept program of every lane (lane u on core ``(u, 0)`` of one program) between the batch split head
     and tail: lane u reads its B=1 head row at ``u * head_readback_width(R)`` of the batch head row, q source A its own
@@ -1025,13 +1034,7 @@ def forward_spec_accept_batch(batch: Qwen38TTNNMTPBatchState, head: Qwen38TTNNBa
         raise ValueError("the batch device accept reads the live batch head row")
     width = head_readback_width(batch.rows)
     lanes = [
-        mtp_v2.spec_accept_lane(
-            lane.verify,
-            head.readback,
-            head_offset=u * width,
-            q_b=batch.wide_row,
-            q_b_offset=u * batch.wide_width + PASS_ROW_WIDTH,
-        )
+        mtp_v2.spec_accept_lane(lane.verify, head.readback, head_offset=u * width, **lane_q_source_b(batch, u))
         for u, lane in enumerate(batch.lanes)
     ]
     return spec_accept_module.mtp_spec_accept(lanes, rows=batch.rows, lanes=mtp_v2.SPEC_LANES)

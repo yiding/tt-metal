@@ -2087,13 +2087,17 @@ def spec_accept_lane(
 SPEC_LANES = CANDIDATE_LANES_PER_ROW // 2  # one candidate row: [values | ids] of this many lanes
 
 
-def forward_spec_accept(verify: Qwen38TTNNVerifyState, head: Qwen38TTNNVerifyHeadOutput):
-    """The accept program between the split head and tail (B=1): decides the pass into the split's buffers."""
+def forward_spec_accept(
+    verify: Qwen38TTNNVerifyState, head: Qwen38TTNNVerifyHeadOutput, *, q_b: Any = None, q_b_offset: int = 0
+):
+    """The accept program between the split head and tail (B=1): decides the pass into the split's buffers. ``q_b``
+    (a B=2 lane's own pass): the lane's segment of the batch wide row, where a batch pass landed its next drafts' q
+    rows (source B), so the first own pass after a batch pass stays speculative; unset, source B is source A."""
 
     if not isinstance(head, Qwen38TTNNVerifyHeadOutput) or not head.active:
         raise ValueError("the device accept reads the live split head's readback row")
     statistics = spec_accept_module.mtp_spec_accept(
-        [spec_accept_lane(verify, head.readback)], rows=verify.rows, lanes=SPEC_LANES
+        [spec_accept_lane(verify, head.readback, q_b=q_b, q_b_offset=q_b_offset)], rows=verify.rows, lanes=SPEC_LANES
     )
     if _tensor_key(statistics) != _tensor_key(verify.split.statistics):
         raise RuntimeError("the spec accept statistics did not land in the split's statistics row")
@@ -2108,14 +2112,17 @@ def capture_spec_accept(
     guard: Callable[[str], AbstractContextManager[Any]],
     cq_id: int = 0,
     recorder: Any = None,
+    q_b: Any = None,
+    q_b_offset: int = 0,
 ) -> tuple[Any, None]:
-    """Capture the accept program alone (no MoE: one segment on the hybrid chain), after the head it reads."""
+    """Capture the accept program alone (no MoE: one segment on the hybrid chain), after the head it reads
+    (``q_b``: :func:`forward_spec_accept`)."""
 
     with corruptible_allocation_scope(model.mesh_device):
 
         def _body():
             with guard("verify spec accept capture"):
-                forward_spec_accept(verify, head)
+                forward_spec_accept(verify, head, q_b=q_b, q_b_offset=q_b_offset)
 
         trace_id, _ = _capture_trace(model.mesh_device, cq_id, _body, recorder=recorder, label="mtp verify spec accept")
     return trace_id, None

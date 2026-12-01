@@ -732,8 +732,11 @@ class Qwen38ChainMTPLanes:
                 acknowledge_corruptible(tensor)
             if mtp_v2.spec_accept_ready(verify):
                 # D26: the lane's device accept program (QWEN38_MTP_SPEC_DEVICE_ACCEPT=1), between head and tail
+                # q source B: the lane's segment of the batch wide row (its next drafts' q after a batch pass)
+                q_b = mtp_batch.lane_q_source_b(self.batch, self.items.index(lane)) if self.batch is not None else {}
                 verify_accept, _ = captured(
-                    "verify_accept", lambda: mtp_v2.capture_spec_accept(model, verify, head_output, **common)
+                    "verify_accept",
+                    lambda: mtp_v2.capture_spec_accept(model, verify, head_output, **common, **q_b),
                 )
                 target.split_traces = replace(target.split_traces, verify_accept=verify_accept)
 

@@ -196,3 +196,38 @@ def test_no_device_chain_runs_head_accept_tail_without_a_host_stop(monkeypatch) 
     current.update({"pass": (0, 503, 603, 9), "mode": msa.MODE_POINT_MASS})
     with pytest.raises(RuntimeError, match="host planned"):
         chain.step()
+
+
+def test_no_device_a_lanes_own_pass_reads_q_source_b_from_its_batch_segment(monkeypatch) -> None:
+    """After a batch pass the lane's next drafts' q rows sit in its segment of the batch wide row: the lane's own
+    (B=1) accept program reads source B there, the batch program likewise; a chat chain (no batch) keeps B = A."""
+
+    from models.demos.blackhole.qwen38_flash_next.ttnn import mtp_batch
+
+    seen = []
+    monkeypatch.setattr(mtp_v2, "spec_accept_ready", lambda verify: True)
+    monkeypatch.setattr(
+        mtp_v2.spec_accept_module, "mtp_spec_accept", lambda specs, **kwargs: seen.extend(specs) or "statistics"
+    )
+    monkeypatch.setattr(mtp_v2, "_tensor_key", lambda tensor: 0)
+    monkeypatch.setattr(mtp_v2, "Qwen38TTNNVerifyHeadOutput", SimpleNamespace)
+    sampler = SimpleNamespace(
+        wide_row="own wide", pass_row_width=40, constants=SimpleNamespace(policy_row=1, weight_table=2),
+        uniforms=3, q_index=4,
+    )  # fmt: skip
+    split = SimpleNamespace(
+        draft_sampler=sampler, spec_control=5, accept_tile=6, accept_index=7, next_token=8, alignment_tokens=9,
+        statistics=10,
+    )  # fmt: skip
+    verify = SimpleNamespace(split=split, draft_lanes=11, rows=K + 1)
+    head = SimpleNamespace(active=True, readback="head row")
+    batch = SimpleNamespace(wide_row="batch wide", wide_width=300)
+    assert mtp_batch.lane_q_source_b(SimpleNamespace(wide_row=None), 1) == {}
+    keywords = mtp_batch.lane_q_source_b(batch, 1)
+    assert keywords == dict(q_b="batch wide", q_b_offset=300 + mtp_batch.PASS_ROW_WIDTH)
+    mtp_v2.forward_spec_accept(verify, head, **keywords)
+    mtp_v2.forward_spec_accept(verify, head)
+    own_after_batch, chat = seen
+    assert (own_after_batch.q_a, own_after_batch.q_a_offset) == ("own wide", 40)
+    assert (own_after_batch.q_b, own_after_batch.q_b_offset) == ("batch wide", 300 + mtp_batch.PASS_ROW_WIDTH)
+    assert (chat.q_b, chat.q_b_offset) == ("own wide", 40)

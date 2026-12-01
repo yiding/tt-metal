@@ -378,6 +378,36 @@ class Qwen38OutputCounts:
             self._seen_tensor = torch.tensor(self.seen, dtype=torch.int64)
         return self._seen_tensor
 
+    def by_count(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """The seen ids in ascending count order and their counts (cached until the counts change)."""
+
+        key = (self.length, self.rebuilds, self.last)
+        if getattr(self, "_order_key", None) != key:
+            seen = self.seen_ids
+            seen_counts = self.counts[seen]
+            order = torch.argsort(seen_counts, stable=True)
+            self._order = (seen[order], seen_counts[order])
+            self._order_key = key
+        return self._order
+
+    def unread_counts(self, ids: torch.Tensor, extra: torch.Tensor | None = None) -> torch.Tensor:
+        """The counts that decide :func:`unread_bound` for a row that read ``ids``: those of the unread seen tokens
+        with the smallest and the largest count (``min fp32(f c)`` over the unread is at one of them, f's sign
+        choosing which), with ``extra`` (int64 tokens: this row's pass tokens past the prompt) added to the counts.
+        A seen token outside ``ids`` and ``extra`` keeps its sorted place, so the first and last
+        ``len(ids) + len(extra) + 1`` of :meth:`by_count` hold both extremes among them; ``extra`` is taken whole."""
+
+        order_ids, _ = self.by_count()
+        reach = ids.numel() + (0 if extra is None else extra.numel()) + 1
+        picked = order_ids if order_ids.numel() <= 2 * reach else torch.cat([order_ids[:reach], order_ids[-reach:]])
+        if extra is not None and extra.numel():
+            picked = torch.cat([picked, extra]).unique()
+            row_counts = self.counts[picked] + (picked.reshape(-1, 1) == extra.reshape(1, -1)).sum(-1)
+        else:
+            row_counts = self.counts[picked]
+        keep = (row_counts > 0) & ~torch.isin(picked, ids)
+        return row_counts[keep]
+
 
 def _seen(ids: torch.Tensor | None, tokens: tuple[int, ...]) -> tuple[torch.Tensor, torch.Tensor]:
     """The row positions of ``tokens`` (the ids themselves over the full vocabulary) and their occurrence counts."""
@@ -781,9 +811,9 @@ def _candidate_scores(
                 raise ValueError(f"prompt_tokens must be an integer in [0, {len(history)}], got {prompt_tokens!r}")
             counts = Qwen38OutputCounts().update(history, prompt_tokens)
         scores = vllm_penalize(raw.clone(), counts.counts[ids], parameters)
-        seen = counts.seen_ids
-        unread = seen[~torch.isin(seen, ids)] if seen.numel() else seen
-        return ids, raw, scores, unread_bound(row.shard_floor, counts.counts[unread], parameters)
+        if not parameters.raises_logits:  # an unread token cannot rise above its raw value
+            return ids, raw, scores, row.shard_floor
+        return ids, raw, scores, unread_bound(row.shard_floor, counts.unread_counts(ids), parameters)
     scores = _penalize(raw.clone(), ids, history, parameters, prompt_tokens=prompt_tokens)
     return ids, raw, scores, row.shard_floor
 
@@ -1012,14 +1042,9 @@ def _vllm_penalize_rows(
     scores = vllm_penalize(scores, row_counts, p)
     if not p.raises_logits:
         return scores, floors
-    bounds = []
-    seen = counts.seen_ids
-    for row in range(rows):
-        extra = tokens[counted[row]]
-        candidates = torch.cat([seen, extra]).unique() if extra.numel() else seen
-        unread = candidates[~torch.isin(candidates, ids[row])] if candidates.numel() else candidates
-        unread_counts = counts.counts[unread] + (unread.reshape(-1, 1) == extra.reshape(1, -1)).sum(-1)
-        bounds.append(unread_bound(floors[row], unread_counts, p))
+    bounds = [
+        unread_bound(floors[row], counts.unread_counts(ids[row], tokens[counted[row]]), p) for row in range(rows)
+    ]
     return scores, torch.stack(bounds)
 
 

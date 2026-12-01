@@ -189,6 +189,24 @@ def test_unread_bound_is_attained_by_a_token_at_the_floor(presence, frequency) -
     assert torch.equal(unread_bound(floor, torch.tensor([4]), vllm_parameters(1.5, 0.5)), floor)
 
 
+def test_unread_counts_give_the_brute_force_bound() -> None:
+    rng = random.Random(5)
+    for trial in range(200):
+        history = [rng.randrange(60) for _ in range(rng.randrange(1, 120))]
+        start = rng.randrange(len(history) + 1)
+        counts = Qwen38OutputCounts().update(history, start)
+        ids = torch.tensor(sorted(rng.sample(range(80), rng.randrange(1, 40))), dtype=torch.int64)
+        extra = torch.tensor([rng.randrange(70) for _ in range(rng.randrange(0, 5))], dtype=torch.int64)
+        floor = torch.tensor(rng.uniform(-2, 12))
+        output = history[start:] + extra.tolist()
+        unread = [t for t in set(output) if t not in ids.tolist()]
+        brute = torch.tensor([output.count(t) for t in unread], dtype=torch.int64)
+        for presence, frequency in PENALTIES:
+            p = vllm_parameters(presence, frequency)
+            got = unread_bound(floor, counts.unread_counts(ids, extra if extra.numel() else None), p)
+            assert torch.equal(got, unread_bound(floor, brute, p)), (trial, presence, frequency)
+
+
 @pytest.mark.parametrize("presence, frequency", PENALTIES)
 def test_candidate_distribution_is_the_full_distribution_or_falls_back(presence, frequency) -> None:
     exact = fallbacks = 0

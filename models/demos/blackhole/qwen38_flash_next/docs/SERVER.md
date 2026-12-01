@@ -112,3 +112,33 @@ refused. `--mtp-gdn-anchor layer0` re-anchors layer 0's GDN state from the 1-row
 chain's DRAM growth against the admission's estimate (`/health.mtp.admission`). `QWEN38_MTP_SAMPLED`,
 `QWEN38_MTP_PLE_EARLY`, `QWEN38_MTP_DRAFTS_PER_REQUEST` and `QWEN38_MTP_MOE_ROWS` are not read; setting one refuses
 the start.
+
+## Host CPUs: keep other work on one CCD
+
+The routed experts that run on the CPU (`cpu/moe.py`, one worker per physical core of the process's affinity) make
+decode sensitive to other CPU work on the host, for this server and for the vLLM serve ([VLLM.md](VLLM.md)) alike.
+On the 24-core / 48-thread Threadripper PRO 9965WX (4 CCDs of 6 cores, L3 domains 0-5,24-29 | 6-11,30-35 |
+12-17,36-41 | 18-23,42-47; CPU c's SMT sibling is c+24):
+
+- Leave the server unpinned, and confine every other CPU-heavy job (tests, builds, analysis) to CCD 3:
+  `taskset -c 18-23,42-47 nice -n 10 CMD`, at most 12 threads or pytest workers.
+- Pinning the server itself buys nothing once the other work is confined, and pinning it to fewer cores costs
+  decode time on a quiet host (fewer expert workers).
+
+Measured (D27, 2026-12-01; vLLM serve TP2, `--max-num-seqs 2`, MTP 4, sampled thinking prompts, median step time
+B=1 / B=2; load: one pure-Python spinner, or half spinners and half numpy streaming copies, on each CPU of the named
+set):
+
+| server CPUs | other load | step ms B=1 / B=2 |
+|---|---|---|
+| all | none | 59.2-59.9 / 94.4 |
+| all | CCD 3, spinners / streaming | 64.0 / 101.2, 64.1 / 101.9 |
+| all | CCDs 2-3 (not confined), spinners / streaming | 75.9 / 118.9, 77.9 / 121.0 |
+| CCDs 0-2 (`taskset -c 0-17,24-41`) | none | 62.2 / 100.6 |
+| CCDs 0-2 | CCD 3, spinners / streaming | 65.3 / 103.4, 67.2 / 108.9 |
+| CCDs 0-1 | none | 69.1 / 114.6 |
+
+"none": no load on CCDs 0-2 (other agents' jobs, already confined, could still run on CCD 3). The streaming copies
+(memory bandwidth) add 0-5% beyond the spinners (cores): most of the penalty is CPU time taken from the expert
+workers, which confinement removes. (Six streams on one CCD may also be capped by that CCD's own memory link; a
+bandwidth-heavy job spread over more CCDs was not measured.)

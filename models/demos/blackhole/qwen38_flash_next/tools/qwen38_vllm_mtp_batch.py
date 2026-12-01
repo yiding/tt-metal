@@ -85,6 +85,7 @@ from models.demos.blackhole.qwen38_flash_next.tools.qwen38_vllm import (
     intermediate_output,
     request_block_ids,
     sampling_request,
+    sync_output_start,
 )
 from models.demos.blackhole.qwen38_flash_next.tools.qwen38_vllm_batch import (
     MAX_BATCH,
@@ -914,7 +915,7 @@ class Qwen38MTPBatchForCausalLM(Qwen38ForCausalLM):
         why = params.refusal() or batch_request_refusal(params)
         if why is not None:
             raise Qwen38VLLMError(why)
-        if params.greedy:
+        if params.greedy and not params.penalized:  # D28: a penalized greedy row is decided on the host
             return "greedy"
         if owner.request is None:
             owner.request = sampling_request(params)
@@ -993,6 +994,9 @@ class Qwen38MTPBatchForCausalLM(Qwen38ForCausalLM):
             owners[row] = owner
         check_lane_rope_deltas(rope_deltas_all_users, owners)
         kinds = {row: self._row_kind(owners[row], sampling_params, row) for row in live}
+        for row in live:
+            if kinds[row] == "sampled":  # D28: a penalized request's output start from vLLM's output tokens
+                sync_output_start(owners[row].request, positions[row], output_tokens, row, last_token=block[row][0])
         if self.paged:
             if page_table is None:
                 raise Qwen38VLLMError("a paged batched decode without vLLM's block table")

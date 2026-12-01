@@ -90,6 +90,8 @@ from models.demos.blackhole.qwen38_flash_next.ttnn import qsa_paged
 # Under vLLM's logger tree: vLLM configures only the "vllm" logger (INFO, its own handler, no propagation to the
 # root), so a module-named logger's INFO records (queue count, plan, prefill records) would be dropped.
 logger = logging.getLogger("vllm.qwen38_flash_next")
+# D28: the penalties the device-routed paths serve under QWEN38_DEVICE_PENALTIES (the plugin capability's names)
+DEVICE_PENALTIES = ("presence_penalty", "frequency_penalty")
 
 ARCHITECTURE = "Qwen4ExpForConditionalGeneration"  # the checkpoint's; the plugin registers it as TT<arch>
 OPTIMIZATIONS = (None, "performance", "accuracy")  # the plugin's tt.optimizations values; no effect on this chain
@@ -618,6 +620,12 @@ class Qwen38VLLMSamplingRow:
     def greedy(self) -> bool:
         return self.temperature == 0.0
 
+    @property
+    def penalized(self) -> bool:
+        """D28: a presence or frequency penalty (served on the device-routed paths under QWEN38_DEVICE_PENALTIES)."""
+
+        return self.presence_penalty != 0.0 or self.frequency_penalty != 0.0
+
     def refusal(self) -> str | None:
         """What this adapter does not sample on the device path (the declared capabilities keep it on vLLM's host
         sampler, so reaching here means the plugin's routing changed): named, or None."""
@@ -631,7 +639,7 @@ class Qwen38VLLMSamplingRow:
             )
             if value != neutral
         ]
-        if active:
+        if active and not (sampling_step.device_penalties_from_env() and set(active) <= set(DEVICE_PENALTIES)):
             return f"device sampling with {active}: penalties are host-sampled (supports_device_penalties False)"
         if self.logprobs:
             return "device sampling with logprobs: logprobs are host-sampled on this mesh"
@@ -659,22 +667,71 @@ def sampling_request(row: Qwen38VLLMSamplingRow, *, draw: Any = None) -> "sampli
     why = row.refusal()
     if why is not None:
         raise Qwen38VLLMError(why)
-    if row.greedy:
+    if row.greedy and not row.penalized:
         return None
     # top_k 1 is the argmax whatever top_p: the plugin then forces top_p to 0 (its own sampler's workaround), which
     # the server's policy does not take
     top_p = 1.0 if row.top_k == 1 and row.top_p == 0.0 else row.top_p
     try:
-        parameters = Qwen38SamplingParameters(
-            temperature=row.temperature,
-            top_p=top_p,
-            top_k=row.top_k,
-            presence_penalty=0.0,
-            seed=request_seed(row.seed, draw),
-        )
+        if row.penalized:
+            # D28 (QWEN38_DEVICE_PENALTIES): vLLM's penalty arithmetic on the candidate rows; a greedy row is the
+            # penalized argmax (top_k / top_p unused: 1 / 1.0 pass the candidate sampler's checks)
+            parameters = Qwen38SamplingParameters(
+                temperature=row.temperature,
+                top_p=1.0 if row.greedy else top_p,
+                top_k=1 if row.greedy else row.top_k,
+                presence_penalty=row.presence_penalty,
+                frequency_penalty=row.frequency_penalty,
+                seed=request_seed(row.seed, draw),
+                vllm_penalties=True,
+            )
+        else:
+            parameters = Qwen38SamplingParameters(
+                temperature=row.temperature,
+                top_p=top_p,
+                top_k=row.top_k,
+                presence_penalty=0.0,
+                seed=request_seed(row.seed, draw),
+            )
     except (TypeError, ValueError) as error:
         raise Qwen38VLLMError(f"sampling parameters: {error}") from error
     return sampling_step.Qwen38SamplingRequest(parameters=parameters)
+
+
+def output_start(position: int, output_tokens: Any, row: int = 0, *, last_token: int | None = None) -> int | None:
+    """D28: where row ``row``'s output starts in its history, from vLLM's output tokens (the plugin's ``output_tokens``,
+    -1 padded; the last committed token, at ``position``, is its last one): ``position + 1 - len(output)``. None when
+    the plugin passed none (it builds them for a device-sampled step with a penalty only)."""
+
+    if output_tokens is None:
+        return None
+    tokens = torch.as_tensor(output_tokens)
+    if tokens.dim() == 1:
+        tokens = tokens.reshape(1, -1)
+    if tokens.dim() != 2 or row >= tokens.shape[0]:
+        return None
+    valid = tokens[row][tokens[row] >= 0]
+    if last_token is not None and (not valid.numel() or int(valid[-1]) != int(last_token)):
+        return None  # not this row's output (a row order this adapter does not know): keep the admission's start
+    start = int(position) + 1 - int(valid.numel())
+    return start if 0 <= start <= int(position) + 1 else None
+
+
+def sync_output_start(
+    request: Any, position: int, output_tokens: Any, row: int = 0, *, last_token: int | None = None
+) -> None:
+    """D28: a penalized request's output start (its penalties' history) from vLLM's own output tokens: exact after a
+    route change mid-request (``begin_request`` starts the history at the current position) or a resumed request
+    (re-prefilled with its outputs as prompt)."""
+
+    if request is None or not request.parameters.vllm_penalties or not request.parameters.penalizes:
+        return
+    start = output_start(position, output_tokens, row, last_token=last_token)
+    if start is not None and start != request.prompt_tokens:
+        if request.prompt_tokens and not getattr(request, "_output_start_synced", False):
+            logger.info("qwen38 penalties: output start %d -> %d (vLLM's output tokens)", request.prompt_tokens, start)
+        request.prompt_tokens = start
+    request._output_start_synced = True
 
 
 # -- the step driver -------------------------------------------------------------------------------------------------
@@ -1768,6 +1825,8 @@ class Qwen38ForCausalLM:
         # every penalty samples on the host: the flag covers all three, and the device sampler serves only the
         # presence penalty (frequency and repetition need the counts and the prompt)
         "supports_device_penalties": False,
+        # D28: QWEN38_DEVICE_PENALTIES=1 declares "device_penalties" (presence / frequency: the plugin keeps such a row
+        # on the device route and passes its output tokens; repetition stays on vLLM's host sampler); set per instance
         # Speculation: vLLM's own "mtp" method, served by the chain's MTP layer (the checkpoint's), whose hidden-state
         # handoff never leaves the device. initialize_vllm_model builds the MTP class for such a launch; spec_plan
         # admits depth 4 only. Without a speculative config none of these is read.
@@ -1807,6 +1866,8 @@ class Qwen38ForCausalLM:
         if getattr(getattr(sequence.chain, "sampling", None), "sampler", None) is None:
             # no device sampler on this chain (QWEN38_VLLM_DEVICE_SAMPLER=0): sampled rows stay on the host
             self.model_capabilities["max_device_top_k"] = 0
+        if sampling_step.device_penalties_from_env():
+            self.model_capabilities["device_penalties"] = list(DEVICE_PENALTIES)
         self.warmed = False
         self.trace_mode_logged = False
         self.closed = False
@@ -2302,6 +2363,7 @@ class Qwen38ForCausalLM:
         if position < 0:
             raise Qwen38VLLMError("the one decode row is inactive (start_pos -1)")
         self._begin_moved_request(sampling_params)
+        sync_output_start(self.sequence.sampling_request, position, output_tokens, last_token=int(tokens[0, 0]))
         self._note_trace_mode(enable_trace)
         self._sync_page_table(page_table)
         started = self.timing.start()
@@ -2358,6 +2420,8 @@ class Qwen38ForCausalLM:
                 )
 
     def _host_loop_reason(self, request: Any) -> str:
+        if request.parameters.vllm_penalties and request.parameters.penalizes:
+            return "D28 penalties: vLLM's arithmetic on the candidate row"
         sampling = getattr(self.sequence.chain, "sampling", None)
         if getattr(sampling, "sampler", None) is None:
             return "no device sampler on this chain"

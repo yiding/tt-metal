@@ -77,6 +77,7 @@ from models.demos.blackhole.qwen38_flash_next.tools.qwen38_vllm import (
     Qwen38VLLMSamplingRow,
     Qwen38VLLMSequence,
     _first,
+    sync_output_start,
 )
 from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import TP_SIZE
 from models.demos.blackhole.qwen38_flash_next.ttnn.device_sampler import MAX_TOP_K
@@ -105,7 +106,8 @@ def device_row_kind(sampling_params: Any) -> str:
     why = row.refusal()
     if why is not None:
         raise Qwen38VLLMError(why)
-    return "greedy" if row.greedy else "sampled"
+    # D28: a penalized greedy row is decided on the host too (the penalized argmax of the split verify's rows)
+    return "greedy" if row.greedy and not row.penalized else "sampled"
 
 
 def spec_types() -> Any:
@@ -508,6 +510,14 @@ class Qwen38MTPForCausalLM(Qwen38ForCausalLM):
         kind = device_row_kind(sampling_params)
         if kind == "sampled":
             self._begin_moved_request(sampling_params)
+            start = torch.as_tensor(start_pos).reshape(-1)
+            if start.numel():
+                sync_output_start(
+                    self.sequence.sampling_request,
+                    int(start[0]),
+                    kwargs.get("output_tokens"),
+                    last_token=int(torch.as_tensor(tokens).reshape(-1)[0]),
+                )
         if spec_mode is None:
             return self._ordinary_decode(tokens, start_pos, kind, accepted_counts, kwargs)
         return self._verify(tokens, start_pos, num_valid_drafts, accepted_counts, spec_mode, kind, kwargs)

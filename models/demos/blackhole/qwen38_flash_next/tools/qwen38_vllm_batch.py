@@ -74,6 +74,7 @@ import torch
 
 from models.demos.blackhole.qwen38_flash_next import vision_splice
 from models.demos.blackhole.qwen38_flash_next.chat import TOKENIZER_SIZE, VOCAB_SIZE
+from models.demos.blackhole.qwen38_flash_next.tools import qwen38_sampling as sampling_step
 from models.demos.blackhole.qwen38_flash_next.tools.qwen38_chat_session import Qwen38ChatChainError
 from models.demos.blackhole.qwen38_flash_next.tools.qwen38_vllm import (
     ARCHITECTURE,
@@ -85,6 +86,14 @@ from models.demos.blackhole.qwen38_flash_next.tools.qwen38_vllm import (
     interleaved_sequence,
     request_block_ids,
     sampling_request,
+    sync_output_start,
+)
+from models.demos.blackhole.qwen38_flash_next.ttnn.embedding import SAMPLING_CANDIDATE_ROW_SHAPE
+from models.demos.blackhole.qwen38_flash_next.ttnn.sampling import (
+    Qwen38CandidateFallback,
+    Qwen38CandidateRow,
+    sample_candidates,
+    sample_full_vocabulary,
 )
 from models.demos.blackhole.qwen38_flash_next.tools import qwen38_vllm_prefix as vllm_prefix
 from models.demos.blackhole.qwen38_flash_next.ttnn.device_sampler import (
@@ -148,7 +157,7 @@ def batch_request_refusal(params: Any, *, has_images: bool = False) -> str | Non
     """Why a request cannot join a batched (``--max-num-seqs`` > 1) launch, or None."""
 
     active = [name for name in BATCH_PENALTIES if float(getattr(params, name, 0.0) or 0.0) != 0.0]
-    if active:
+    if active and not sampling_step.device_penalties_from_env():  # D28: served under QWEN38_DEVICE_PENALTIES
         return (
             f"{', '.join(f'{name}={float(getattr(params, name))!r}' for name in active)} is not served with "
             "--max-num-seqs > 1 on Qwen3.8 (batched decode lanes): send it without the presence / frequency penalty, "
@@ -799,6 +808,40 @@ class Qwen38VLLMLanes:
             raise Qwen38ChatChainError(f"lane {lane} sampled the LM-head padding row {token}")
         return int(token)
 
+    def sample_host(self, lane: int, step: Qwen38LaneStep) -> int:
+        """D28: lane ``lane``'s penalized token: the server's host loop on its candidate row (vLLM's penalty
+        arithmetic, the exact unread-token guard, the request's generator); a row the guard cannot prove takes the
+        lane's full-vocabulary row."""
+
+        owner = self.owners[lane]
+        request = owner.request
+        row = Qwen38CandidateRow.from_host_row(step.candidates[lane].to(torch.float32).reshape(SAMPLING_CANDIDATE_ROW_SHAPE))
+        history, start = owner.tokens, request.prompt_tokens
+        try:
+            sample = sample_candidates(
+                row,
+                request.parameters,
+                token_history=history,
+                prompt_tokens=start,
+                generator=request.generator,
+                output_counts=request.output_counts(history, start),
+            )
+        except Qwen38CandidateFallback:
+            request.clocks.fallbacks += 1
+            try:
+                full = self.device.read_logits(step.ring)[lane].to(torch.float32)
+            except BaseException:
+                self.failed = True
+                raise
+            sample = sample_full_vocabulary(
+                full, request.parameters, token_history=history, prompt_tokens=start, generator=request.generator
+            )
+        request.samples.append(sample)
+        if not 0 <= sample.token_id < TOKENIZER_SIZE:
+            self.failed = True
+            raise Qwen38ChatChainError(f"lane {lane} sampled the LM-head padding row {sample.token_id}")
+        return int(sample.token_id)
+
     def logits(self, step: Qwen38LaneStep) -> torch.Tensor:
         try:
             rows = self.device.read_logits(step.ring).to(torch.float32)
@@ -992,7 +1035,7 @@ class Qwen38BatchForCausalLM(Qwen38ForCausalLM):
             residue = sequence.step(int(token), owner.position)
             if route == "greedy":
                 result: Any = sequence.read_token()
-            elif route == "device":
+            elif route in ("device", "host-loop"):
                 result = sequence.sample(residue)
             else:
                 result = sequence.read_logits(residue)
@@ -1034,6 +1077,9 @@ class Qwen38BatchForCausalLM(Qwen38ForCausalLM):
         request = sampling_request(params)
         if request is None:
             return None, "greedy"
+        if params.penalized:
+            # D28: vLLM's penalties on the lane's candidate row, the request's generator (the server's host loop)
+            return request, "host-loop"
         sampling = getattr(self.sequence.chain, "sampling", None)
         why = Qwen38DeviceSamplerPolicy.refusal(
             request.parameters, presence_on_device=bool(getattr(sampling, "presence_on_device", False))
@@ -1153,7 +1199,7 @@ class Qwen38BatchForCausalLM(Qwen38ForCausalLM):
                 continue
             if route == "greedy":
                 output = torch.tensor([[self.sequence.read_token()]], dtype=torch.int32)
-            elif route == "device":
+            elif route in ("device", "host-loop"):
                 output = torch.tensor([[self.sequence.sample(residue)]], dtype=torch.int32)
             else:
                 output = self.sequence.read_logits(residue)
@@ -1279,14 +1325,19 @@ class Qwen38BatchForCausalLM(Qwen38ForCausalLM):
                 why = batch_request_refusal(params)
                 if why is not None:
                     raise Qwen38VLLMError(why)
-                if params.greedy:
+                if params.greedy and not params.penalized:
                     routes[row] = "greedy"
                     continue
                 if owner.request is None:  # host-routed at its prefill, device-routed now: its draws begin here
                     request, _ = self._row_request(sampling_params, row)
+                    request.prompt_tokens = owner.prompt_tokens  # the request's output starts after its prompt
                     owner.request = request
                     owner.policy = self.sequence.chain.sampling.device_policy_of(request)
-                routes[row] = "device"
+                if params.penalized:
+                    routes[row] = "host-loop"  # D28
+                    sync_output_start(owner.request, positions[row], output_tokens, row, last_token=consumed[row_lane[row]])
+                else:
+                    routes[row] = "device"
         self._note_trace_mode(enable_trace)
         if len(live) == 1 and self._chain_ready():
             # M4 D3: the lone request on the chain's 1-row trace (moved there first when it decodes in its lane)
@@ -1307,7 +1358,7 @@ class Qwen38BatchForCausalLM(Qwen38ForCausalLM):
             owner.timing.step_done(now)
             return out
         self._leave_chain()
-        sampled = [row_lane[row] for row in live if routes.get(row) == "device"]
+        sampled = [row_lane[row] for row in live if routes.get(row) in ("device", "host-loop")]
         greedy = [row_lane[row] for row in live if routes.get(row) == "greedy"]
         now = time.perf_counter()
         for row in live:
@@ -1322,7 +1373,12 @@ class Qwen38BatchForCausalLM(Qwen38ForCausalLM):
             out = torch.zeros((rows, 1), dtype=torch.int32)
             for row in live:
                 lane = row_lane[row]
-                out[row, 0] = step.tokens[lane] if routes[row] == "greedy" else self.lanes.sample(lane, step)
+                if routes[row] == "greedy":
+                    out[row, 0] = step.tokens[lane]
+                elif routes[row] == "host-loop":
+                    out[row, 0] = self.lanes.sample_host(lane, step)
+                else:
+                    out[row, 0] = self.lanes.sample(lane, step)
                 if not 0 <= int(out[row, 0]) < TOKENIZER_SIZE:
                     self.lanes.failed = True
                     raise Qwen38ChatChainError(f"lane {lane}'s device token {int(out[row, 0])} is a padding row")

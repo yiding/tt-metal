@@ -66,6 +66,11 @@ class Qwen38SamplingParameters:
     min_p: float = 0.0
     frequency_penalty: float = 0.0
     repetition_penalty: float = 1.0
+    # D28: vLLM 0.31's penalty arithmetic (``model_executor.layers.utils.apply_penalties``): ``(x - fp32(f * count)) -
+    # fp32(p) * (count > 0)`` over the output tokens, frequency first, in fp32, and the generalized candidate guard
+    # (:func:`unread_bound`), which serves negative penalties exactly. Off: the chat server's OpenAI order (presence
+    # first). Repetition is not served in this mode.
+    vllm_penalties: bool = False
 
     def __post_init__(self) -> None:
         temperature = _finite_real(self.temperature, label="temperature")
@@ -88,6 +93,10 @@ class Qwen38SamplingParameters:
             raise ValueError(f"frequency_penalty must be in [-2,2], got {frequency_penalty}")
         if repetition_penalty <= 0:
             raise ValueError(f"repetition_penalty must be positive, got {repetition_penalty}")
+        if type(self.vllm_penalties) is not bool:
+            raise TypeError(f"vllm_penalties must be a bool, got {self.vllm_penalties!r}")
+        if self.vllm_penalties and repetition_penalty != 1:
+            raise ValueError("vllm_penalties serves presence and frequency only (repetition_penalty must be 1)")
         if isinstance(self.seed, bool) or not isinstance(self.seed, int) or not 0 <= self.seed <= MAX_SEED:
             raise ValueError(f"seed must be an integer in [0,{MAX_SEED}], got {self.seed!r}")
         if not isinstance(self.profile, Qwen38SamplingProfile):
@@ -125,6 +134,13 @@ class Qwen38SamplingParameters:
         """A penalty that can lift a token: the candidate guard cannot bound unread tokens then."""
 
         return self.presence_penalty < 0 or self.frequency_penalty < 0 or self.repetition_penalty < 1
+
+    @property
+    def candidate_refuses_lift(self) -> bool:
+        """A lifting penalty the candidate sampler sends to the full vocabulary: the OpenAI-order mode's blanket rule.
+        The vLLM mode bounds the unread tokens instead (:func:`unread_bound`)."""
+
+        return self.raises_logits and not self.vllm_penalties
 
     @classmethod
     def official_thinking(cls, *, seed: int) -> "Qwen38SamplingParameters":
@@ -257,6 +273,10 @@ def _penalize(
         raise ValueError(f"prompt_tokens must be an integer in [0, {len(history)}], got {prompt_tokens!r}")
     if not history or not p.penalizes:
         return scores
+    if p.vllm_penalties:
+        if prompt_tokens >= len(history):
+            return scores
+        return vllm_penalize(scores, _output_counts_at(ids, history[prompt_tokens:]), p)
     if (p.presence_penalty != 0 or p.frequency_penalty != 0) and prompt_tokens < len(history):
         positions, counts = _seen(ids, history[prompt_tokens:])
         if p.presence_penalty != 0:
@@ -270,6 +290,93 @@ def _penalize(
             hit_scores < 0, hit_scores * p.repetition_penalty, hit_scores / p.repetition_penalty
         )
     return scores
+
+
+def vllm_penalize(scores: torch.Tensor, counts: torch.Tensor, p: Qwen38SamplingParameters) -> torch.Tensor:
+    """vLLM 0.31's ``apply_penalties`` (presence / frequency part) on fp32 ``scores`` with the output counts of the same
+    positions (int64, same shape): ``scores -= f * counts`` then ``scores -= p * (counts > 0)``, each operand fp32 as
+    vLLM's per-request penalty tensors are (fp32 ``[1]`` times int64 promotes to fp32, the count cast exactly)."""
+
+    frequency = torch.tensor([p.frequency_penalty], dtype=torch.float32)
+    presence = torch.tensor([p.presence_penalty], dtype=torch.float32)
+    scores = scores - frequency * counts
+    return scores - presence * (counts > 0)
+
+
+def _output_counts_at(ids: torch.Tensor | None, output: Sequence[int]) -> torch.Tensor:
+    """int64 occurrence counts of ``output`` at ``ids`` (the whole vocabulary when ``ids`` is None)."""
+
+    tokens = torch.as_tensor(list(output), dtype=torch.int64)
+    counts = torch.bincount(tokens, minlength=VOCAB_SIZE) if tokens.numel() else torch.zeros(VOCAB_SIZE, dtype=torch.int64)
+    return counts if ids is None else counts[ids]
+
+
+def unread_bound(
+    floor: torch.Tensor,
+    seen_counts: torch.Tensor,
+    p: Qwen38SamplingParameters,
+) -> torch.Tensor:
+    """D28: the largest penalized value an unread token can take (vLLM mode). An unread token's raw logit is at most
+    ``floor`` (the largest shard k-th value). An unseen one keeps its raw value; a seen one (output count c > 0) is
+    ``(x - fp32(f c)) - fp32(p)``, monotone non-decreasing in x and non-increasing in ``fp32(f c)``, so its largest
+    value is ``(floor - min fp32(f c)) - p`` over the seen tokens the row did not read (``seen_counts``: their counts).
+    Returns fp32 0-dim ``max(floor, that)``; equal to ``floor`` for nonnegative penalties."""
+
+    floor = floor.to(torch.float32).reshape(())
+    if not seen_counts.numel() or not p.raises_logits:
+        return floor
+    frequency = torch.tensor([p.frequency_penalty], dtype=torch.float32)
+    presence = torch.tensor([p.presence_penalty], dtype=torch.float32)
+    smallest = (frequency * seen_counts.to(torch.int64)).min()
+    lifted = ((floor - smallest) - presence).reshape(())
+    return torch.maximum(floor, lifted)
+
+
+class Qwen38OutputCounts:
+    """D28: a request's output token counts, kept incrementally (``update`` adds what the history grew by and rebuilds
+    when it shrank, or its prompt split or its last counted token changed): ``counts`` int64 ``[VOCAB_SIZE]`` and the
+    seen ids in first-seen order."""
+
+    def __init__(self) -> None:
+        self.counts = torch.zeros(VOCAB_SIZE, dtype=torch.int64)
+        self.seen: list[int] = []
+        self._seen_tensor: torch.Tensor | None = None
+        self.prompt_tokens = -1
+        self.length = 0  # history entries counted (prompt included)
+        self.last = -1
+        self.rebuilds = 0
+
+    def update(self, history: Sequence[int], prompt_tokens: int) -> "Qwen38OutputCounts":
+        length = len(history)
+        if (
+            prompt_tokens != self.prompt_tokens
+            or length < self.length
+            or (self.length > prompt_tokens and int(history[self.length - 1]) != self.last)
+        ):
+            self.counts.zero_()
+            self.seen = []
+            self._seen_tensor = None
+            self.prompt_tokens = prompt_tokens
+            self.length = min(prompt_tokens, length)
+            self.rebuilds += 1
+        if length > self.length:
+            new = torch.as_tensor(list(history[self.length : length]), dtype=torch.int64)
+            if bool(torch.any(new < 0)) or bool(torch.any(new >= VOCAB_SIZE)):
+                raise ValueError(f"token history contains a token outside [0,{VOCAB_SIZE})")
+            fresh = new.unique()
+            fresh = fresh[self.counts[fresh] == 0]
+            self.seen.extend(fresh.tolist())
+            self.counts.index_add_(0, new, torch.ones_like(new))
+            self._seen_tensor = None
+            self.length = length
+            self.last = int(new[-1])
+        return self
+
+    @property
+    def seen_ids(self) -> torch.Tensor:
+        if self._seen_tensor is None:
+            self._seen_tensor = torch.tensor(self.seen, dtype=torch.int64)
+        return self._seen_tensor
 
 
 def _seen(ids: torch.Tensor | None, tokens: tuple[int, ...]) -> tuple[torch.Tensor, torch.Tensor]:
@@ -605,6 +712,7 @@ def sample_candidates(
     prompt_tokens: int = 0,
     generator: torch.Generator | None = None,
     top_logprobs: int = 0,
+    output_counts: "Qwen38OutputCounts | None" = None,
 ) -> Qwen38CandidateSample:
     """Sample from the candidate row exactly as :func:`sample_full_vocabulary` would, or raise the fallback.
 
@@ -618,8 +726,12 @@ def sample_candidates(
         raise TypeError("parameters must be Qwen38SamplingParameters")
     if generator is not None:
         _validate_generator(generator, seed=parameters.seed)
-    history = _normalize_one_history(token_history, label="token history")
-    ids, raw, scores, floor = _candidate_scores(row, parameters, history, prompt_tokens)
+    history = (
+        ()  # D28: the counts carry the output; the history is not walked again
+        if output_counts is not None and parameters.vllm_penalties
+        else _normalize_one_history(token_history, label="token history")
+    )
+    ids, raw, scores, floor = _candidate_scores(row, parameters, history, prompt_tokens, output_counts)
     log_normalizer = row.log_normalizer
     if parameters.temperature == 0:
         position = int(torch.argmax(scores))
@@ -644,7 +756,11 @@ def sample_candidates(
 
 
 def _candidate_scores(
-    row: Qwen38CandidateRow, parameters: Qwen38SamplingParameters, history: tuple[int, ...], prompt_tokens: int
+    row: Qwen38CandidateRow,
+    parameters: Qwen38SamplingParameters,
+    history: tuple[int, ...],
+    prompt_tokens: int,
+    counts: "Qwen38OutputCounts | None" = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """The read candidates in ascending id order, their raw and penalized scores and the shard floor.
 
@@ -654,10 +770,20 @@ def _candidate_scores(
         raise Qwen38SamplingError(f"top_k {parameters.top_k} exceeds the candidate limit {CANDIDATE_TOP_K_LIMIT}")
     if parameters.top_k == 0:
         raise Qwen38CandidateFallback("top_k 0: the nucleus may extend past the candidate row")
-    if history and parameters.raises_logits:
+    if history and parameters.candidate_refuses_lift:
         raise Qwen38CandidateFallback("a penalty raises logits: unread tokens are unbounded")
     ids, order = torch.sort(row.ids.reshape(-1))
     raw = row.values.reshape(-1)[order]
+    if parameters.vllm_penalties and parameters.penalizes:
+        # D28: vLLM's arithmetic on the read candidates; the floor becomes the unread tokens' bound
+        if counts is None:
+            if isinstance(prompt_tokens, bool) or type(prompt_tokens) is not int or not 0 <= prompt_tokens <= len(history):
+                raise ValueError(f"prompt_tokens must be an integer in [0, {len(history)}], got {prompt_tokens!r}")
+            counts = Qwen38OutputCounts().update(history, prompt_tokens)
+        scores = vllm_penalize(raw.clone(), counts.counts[ids], parameters)
+        seen = counts.seen_ids
+        unread = seen[~torch.isin(seen, ids)] if seen.numel() else seen
+        return ids, raw, scores, unread_bound(row.shard_floor, counts.counts[unread], parameters)
     scores = _penalize(raw.clone(), ids, history, parameters, prompt_tokens=prompt_tokens)
     return ids, raw, scores, row.shard_floor
 
@@ -682,6 +808,7 @@ def candidate_distribution(
     *,
     token_history: Sequence[int] = (),
     prompt_tokens: int = 0,
+    output_counts: "Qwen38OutputCounts | None" = None,
 ) -> Qwen38RowDistribution:
     """:func:`sample_candidates` stopped before its draw: the row's distribution, exact under the same guard (the
     same :class:`Qwen38CandidateFallback` where that sampler would fall back)."""
@@ -692,8 +819,12 @@ def candidate_distribution(
         raise TypeError("parameters must be Qwen38SamplingParameters")
     if parameters.temperature == 0:
         raise ValueError("a distribution needs temperature > 0 (temperature 0 is the argmax)")
-    history = _normalize_one_history(token_history, label="token history")
-    ids, _raw, scores, floor = _candidate_scores(row, parameters, history, prompt_tokens)
+    history = (
+        ()  # D28: the counts carry the output; the history is not walked again
+        if output_counts is not None and parameters.vllm_penalties
+        else _normalize_one_history(token_history, label="token history")
+    )
+    ids, _raw, scores, floor = _candidate_scores(row, parameters, history, prompt_tokens, output_counts)
     positions, probabilities = _kept_candidates(scores, parameters, floor)
     return Qwen38RowDistribution(ids[positions], probabilities)
 
@@ -857,6 +988,41 @@ def _penalize_rows(
     return scores
 
 
+def _vllm_penalize_rows(
+    scores: torch.Tensor,
+    ids: torch.Tensor,
+    counts: Qwen38OutputCounts,
+    pass_tokens: tuple[int, ...],
+    p: Qwen38SamplingParameters,
+    *,
+    prompt_tokens: int,
+    floors: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """D28: vLLM's penalties over the rows of one pass and each row's unread bound. Row j's output is the request's
+    output (``counts``) then the pass tokens ``[:j + 1]`` that lie past the prompt (vLLM's target row j: the outputs,
+    the last sampled token among them, then the drafts before it). Returns ``(scores, bounds)``."""
+
+    rows = scores.shape[0]
+    index = torch.arange(rows)
+    in_output = index >= prompt_tokens - counts.length  # pass token i lies in the output unless the prompt covers it
+    tokens = torch.tensor(pass_tokens, dtype=torch.int64)
+    counted = (index.reshape(-1, 1) >= index.reshape(1, -1)) & in_output.reshape(1, -1)  # [row j, pass token i]
+    hits = ids.unsqueeze(-1) == tokens.reshape(1, 1, rows)  # [rows, n, rows]
+    row_counts = counts.counts[ids] + (hits & counted.unsqueeze(1)).sum(-1)
+    scores = vllm_penalize(scores, row_counts, p)
+    if not p.raises_logits:
+        return scores, floors
+    bounds = []
+    seen = counts.seen_ids
+    for row in range(rows):
+        extra = tokens[counted[row]]
+        candidates = torch.cat([seen, extra]).unique() if extra.numel() else seen
+        unread = candidates[~torch.isin(candidates, ids[row])] if candidates.numel() else candidates
+        unread_counts = counts.counts[unread] + (unread.reshape(-1, 1) == extra.reshape(1, -1)).sum(-1)
+        bounds.append(unread_bound(floors[row], unread_counts, p))
+    return scores, torch.stack(bounds)
+
+
 def _row_sums(values: torch.Tensor) -> torch.Tensor:
     """Each row's ``.sum()`` as :func:`_filter` takes it (the full reduction of one vector; its kernel and the
     last-dimension reduction's need not agree bitwise), ``[rows, 1]``."""
@@ -880,6 +1046,7 @@ def candidate_distributions(
     token_history: Sequence[int] = (),
     row_tokens: Sequence[int],
     prompt_tokens: int = 0,
+    output_counts: "Qwen38OutputCounts | None" = None,
 ) -> Qwen38CandidateDistributions:
     """:func:`candidate_distribution` over the ``rows`` of one MTP pass in one batched pass, bitwise per row.
 
@@ -896,12 +1063,23 @@ def candidate_distributions(
     pass_tokens = _normalize_one_history(row_tokens, label="row tokens")
     if len(pass_tokens) != count:
         raise ValueError(f"expected one token per row ({count}), got {len(pass_tokens)}")
-    committed = _history_tensor(token_history, label="token history")
+    vllm_counts = parameters.vllm_penalties and parameters.penalizes
+    if vllm_counts and output_counts is None:
+        history_length = len(token_history)
+        if isinstance(prompt_tokens, bool) or type(prompt_tokens) is not int or not 0 <= prompt_tokens <= history_length + 1:
+            raise ValueError(f"prompt_tokens must be an integer in [0, {history_length + 1}], got {prompt_tokens!r}")
+        output_counts = Qwen38OutputCounts().update(token_history, min(prompt_tokens, history_length))
+    # D28: with the counts kept per request the long committed stream is not converted again
+    committed = (
+        torch.empty(output_counts.length if vllm_counts else 0, dtype=torch.int64)
+        if vllm_counts
+        else _history_tensor(token_history, label="token history")
+    )
     if parameters.top_k > CANDIDATE_TOP_K_LIMIT:
         raise Qwen38SamplingError(f"top_k {parameters.top_k} exceeds the candidate limit {CANDIDATE_TOP_K_LIMIT}")
     if parameters.top_k == 0:
         return _every_row(rows, Qwen38CandidateFallback, "top_k 0: the nucleus may extend past the candidate row")
-    if parameters.raises_logits:  # every row's history holds at least its own token
+    if parameters.candidate_refuses_lift:  # every row's history holds at least its own token
         return _every_row(rows, Qwen38CandidateFallback, "a penalty raises logits: unread tokens are unbounded")
     shortest = committed.numel() + 1  # row 0's history, the shortest
     if isinstance(prompt_tokens, bool) or type(prompt_tokens) is not int or not 0 <= prompt_tokens <= shortest:
@@ -909,7 +1087,12 @@ def candidate_distributions(
 
     ids, order = torch.sort(rows.ids.reshape(count, -1), dim=-1)
     scores = torch.gather(rows.values.reshape(count, -1), 1, order)
-    if parameters.penalizes:
+    floors = rows.shard_floors
+    if vllm_counts:
+        scores, floors = _vllm_penalize_rows(
+            scores, ids, output_counts, pass_tokens, parameters, prompt_tokens=prompt_tokens, floors=floors
+        )
+    elif parameters.penalizes:
         scores = _penalize_rows(scores, ids, committed, pass_tokens, parameters, prompt_tokens=prompt_tokens)
     # _filter along the last dimension
     scaled = scores / parameters.temperature
@@ -930,7 +1113,9 @@ def candidate_distributions(
         probabilities = probabilities / _row_sums(probabilities)
     positive = torch.isfinite(probabilities).all(dim=-1) & (probabilities.sum(dim=-1) > 0)
     # _kept_candidates' guard per row
-    floors = rows.shard_floors / parameters.temperature
+    # the guard on the top-k minimum (the k-th largest penalized value, ``ordered[:, -1]``), not the nucleus minimum:
+    # an unread token inside the top-k would change the softmax every top-p cut is taken over
+    floors = floors / parameters.temperature
     kept_minimum = ordered[:, -1]
     exact = kept_minimum > floors
     outcomes: list[Exception | None] = []
@@ -950,7 +1135,62 @@ def candidate_distributions(
     return Qwen38CandidateDistributions(torch.gather(ids, 1, positions), probabilities, tuple(outcomes))
 
 
+def candidate_greedy(
+    rows: Qwen38CandidateRows,
+    parameters: Qwen38SamplingParameters,
+    *,
+    output_counts: Qwen38OutputCounts,
+    row_tokens: Sequence[int],
+    prompt_tokens: int,
+) -> Qwen38CandidateDistributions:
+    """D28: the penalized argmax of each verify row as a point mass (vLLM's greedy sampler on the penalized logits:
+    the first, lowest-id maximum), with the guard: a row whose maximum does not exceed its unread bound records the
+    fallback (its full row decides)."""
+
+    if not isinstance(rows, Qwen38CandidateRows):
+        raise TypeError("rows must be Qwen38CandidateRows")
+    if parameters.temperature != 0 or not parameters.vllm_penalties:
+        raise ValueError("candidate_greedy serves the vLLM-mode greedy rows (temperature 0)")
+    count = rows.rows
+    pass_tokens = _normalize_one_history(row_tokens, label="row tokens")
+    if len(pass_tokens) != count:
+        raise ValueError(f"expected one token per row ({count}), got {len(pass_tokens)}")
+    ids, order = torch.sort(rows.ids.reshape(count, -1), dim=-1)
+    scores = torch.gather(rows.values.reshape(count, -1), 1, order)
+    floors = rows.shard_floors
+    if parameters.penalizes:
+        scores, floors = _vllm_penalize_rows(
+            scores, ids, output_counts, pass_tokens, parameters, prompt_tokens=prompt_tokens, floors=floors
+        )
+    positions = torch.argmax(scores, dim=-1)  # the first maximum: the lowest id among equal scores
+    best = torch.gather(scores, 1, positions.reshape(-1, 1)).reshape(-1)
+    tokens = torch.gather(ids, 1, positions.reshape(-1, 1))
+    outcomes = tuple(
+        None
+        if bool(best[row] > floors[row])
+        else Qwen38CandidateFallback(
+            f"greedy candidate {float(best[row])} does not exceed the unread bound {float(floors[row])}"
+        )
+        for row in range(count)
+    )
+    return Qwen38CandidateDistributions(tokens, torch.ones((count, 1), dtype=torch.float32), outcomes)
+
+
+def full_greedy(
+    logits: torch.Tensor, parameters: Qwen38SamplingParameters, *, token_history: Sequence[int], prompt_tokens: int
+) -> Qwen38RowDistribution:
+    """D28: the fallback of :func:`candidate_greedy`: the penalized full-row argmax as a point mass."""
+
+    sample = sample_full_vocabulary(logits, parameters, token_history=token_history, prompt_tokens=prompt_tokens)
+    return Qwen38RowDistribution(torch.tensor([sample.token_id], dtype=torch.int64), torch.ones(1))
+
+
 __all__ = [
+    "Qwen38OutputCounts",
+    "candidate_greedy",
+    "full_greedy",
+    "unread_bound",
+    "vllm_penalize",
     "CANDIDATE_TOP_K_LIMIT",
     "EXPECTED_VOCAB_RANGES",
     "MAX_TOP_LOGPROBS",

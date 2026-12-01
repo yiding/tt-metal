@@ -40,6 +40,8 @@ On an ``--mtp --sampling`` server the MTP pass loop asks :func:`accept_pass` for
 
 from __future__ import annotations
 
+import dataclasses
+import os
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from numbers import Real
@@ -83,11 +85,14 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.sampling import (
     Qwen38CandidateRow,
     Qwen38CandidateRows,
     Qwen38CandidateSample,
+    Qwen38OutputCounts,
     Qwen38RowDistribution,
     Qwen38SamplingParameters,
     UniformStream,
     candidate_distributions,
+    candidate_greedy,
     full_distribution,
+    full_greedy,
     sample_candidates,
     sample_full_vocabulary,
 )
@@ -98,6 +103,35 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.speculative_sampling import (
     accept_point_mass,
     accept_speculative,
 )
+
+# D28: presence / frequency penalties on the device-routed (candidate-row) paths under vLLM, vLLM's arithmetic and the
+# exact unread-token guard (``ttnn.sampling.unread_bound``); default off. QWEN38_PENALTY_DRAFTS: the drafts of a
+# penalized sampled request: ``argmax`` (default, point-mass acceptance) or ``sampled`` (D21's drafts from the
+# unpenalized law, speculative acceptance).
+DEVICE_PENALTIES_ENV = "QWEN38_DEVICE_PENALTIES"
+PENALTY_DRAFTS_ENV = "QWEN38_PENALTY_DRAFTS"
+PENALTY_DRAFTS = ("argmax", "sampled")
+
+
+def device_penalties_from_env(environ: Any = None) -> bool:
+    """``QWEN38_DEVICE_PENALTIES`` (default 0)."""
+
+    value = (os.environ if environ is None else environ).get(DEVICE_PENALTIES_ENV, "").strip().lower()
+    if value in ("", "0", "false", "off", "no"):
+        return False
+    if value in ("1", "true", "on", "yes"):
+        return True
+    raise ValueError(f"{DEVICE_PENALTIES_ENV} must be 0 or 1, got {value!r}")
+
+
+def penalty_drafts_from_env(environ: Any = None) -> str:
+    """``QWEN38_PENALTY_DRAFTS`` (default ``argmax``)."""
+
+    value = (os.environ if environ is None else environ).get(PENALTY_DRAFTS_ENV, "").strip().lower() or "argmax"
+    if value not in PENALTY_DRAFTS:
+        raise ValueError(f"{PENALTY_DRAFTS_ENV} must be one of {PENALTY_DRAFTS}, got {value!r}")
+    return value
+
 
 SAMPLING_REQUEST_FIELDS = (
     "temperature",
@@ -555,6 +589,7 @@ class Qwen38SampledDraftingStats:
     # and passes whose sampled drafts the host law did not predict (decided by the point-mass acceptance instead)
     speculative_passes: int = 0
     draft_mismatches: int = 0
+    fallback_passes: int = 0  # D28: passes with at least one full-row (guard-failed) row
 
     def record_device(self, statistics: Sequence[float], drafts: int) -> None:
         """One device-decided pass from its 16 statistics lanes (``fused/mtp_accept``): ``a*`` drafts accepted,
@@ -575,6 +610,7 @@ class Qwen38SampledDraftingStats:
         self.accepted_drafts += acceptance.accepted
         self.draws += acceptance.draws
         self.fallbacks += fallbacks
+        self.fallback_passes += int(fallbacks > 0)
         self.resampled += int(acceptance.resampled)
         self.acceptance_probabilities.extend(acceptance.acceptance_probabilities)
 
@@ -603,6 +639,7 @@ class Qwen38SampledDraftingStats:
                 if self.speculative_passes or self.draft_mismatches
                 else {}
             ),
+            **({"fallback_passes": self.fallback_passes} if self.fallback_passes else {}),
         }
 
 
@@ -634,9 +671,12 @@ class Qwen38SamplingRequest:
     mtp: Qwen38SampledDraftingStats = field(default_factory=Qwen38SampledDraftingStats)
     mtp_arithmetic: str | None = None  # the pass decisions' law realisation: host-fp32 or device-theta
     prompt_tokens: int = 0  # the device loop's history starts after these (set at its entry)
+    penalty_counts: Qwen38OutputCounts | None = field(default=None, repr=False)  # D28: see output_counts
 
     def __post_init__(self) -> None:
-        if not isinstance(self.parameters, Qwen38SamplingParameters) or self.parameters.temperature == 0:
+        if not isinstance(self.parameters, Qwen38SamplingParameters) or (
+            self.parameters.temperature == 0 and not self.penalized_greedy_allowed(self.parameters)
+        ):
             raise ValueError("a sampling request needs Qwen38SamplingParameters with temperature > 0")
         if isinstance(self.top_logprobs, bool) or type(self.top_logprobs) is not int:
             raise TypeError(f"top_logprobs must be an integer, got {self.top_logprobs!r}")
@@ -646,12 +686,47 @@ class Qwen38SamplingRequest:
         self.stream = UniformStream(self.parameters.seed)
         self.draft_stream = UniformStream(mtp_draft_sampling.draft_stream_seed(self.parameters.seed))
 
+    @staticmethod
+    def penalized_greedy_allowed(parameters: Any) -> bool:
+        """D28: a greedy row with a vLLM-mode penalty is a request too (its argmax is the penalized one, decided on the
+        host from the candidate rows)."""
+
+        return isinstance(parameters, Qwen38SamplingParameters) and parameters.vllm_penalties and parameters.penalizes
+
+    @property
+    def greedy(self) -> bool:
+        return self.parameters.temperature == 0
+
+    def output_counts(self, history: Sequence[int], prompt_tokens: int) -> Qwen38OutputCounts | None:
+        """D28: the request's output token counts, kept incrementally (vLLM-mode penalties only, else None)."""
+
+        if not (self.parameters.vllm_penalties and self.parameters.penalizes):
+            return None
+        if self.penalty_counts is None:
+            self.penalty_counts = Qwen38OutputCounts()
+        return self.penalty_counts.update(history, min(int(prompt_tokens), len(history)))
+
+    def draft_policy(self) -> Qwen38DeviceSamplerPolicy | None:
+        """D21's draft policy: the device policy, or (D28, QWEN38_PENALTY_DRAFTS=sampled) for a vLLM-mode penalized
+        sampled request the policy without its penalties: the drafts are then drawn from the unpenalized law q, which
+        the speculative acceptance against the penalized p takes as exactly as any other q."""
+
+        p = self.parameters
+        if p.vllm_penalties and p.penalizes and p.temperature > 0 and penalty_drafts_from_env() == "sampled":
+            if self.logprobs or self.top_logprobs:
+                return None
+            plain = dataclasses.replace(p, presence_penalty=0.0, frequency_penalty=0.0)
+            return Qwen38DeviceSamplerPolicy.from_parameters(plain)
+        return self.device_policy()
+
     def device_policy(self, *, presence_on_device: bool = False) -> Qwen38DeviceSamplerPolicy | None:
         """The device sampler's policy for this request, or ``None`` when it takes the host loop: penalties, a
         temperature above the table's range, ``top_k`` 0, or the logprobs the device loop does not read."""
 
         if self.logprobs or self.top_logprobs:
             return None
+        if self.parameters.vllm_penalties and self.parameters.penalizes:
+            return None  # D28: vLLM's penalty arithmetic over the output counts lives on the host (the host loop)
         return Qwen38DeviceSamplerPolicy.from_parameters(self.parameters, presence_on_device=presence_on_device)
 
     def next_uniform(self) -> float:
@@ -712,6 +787,7 @@ def choose_token(
             prompt_tokens=prompt_tokens,
             generator=request.generator,
             top_logprobs=request.top_logprobs,
+            output_counts=request.output_counts(session.committed, prompt_tokens),
         )
     except Qwen38CandidateFallback:
         sample = sample_tail_logits(session, request, tail_residue=tail_residue, prompt_tokens=prompt_tokens)
@@ -756,7 +832,7 @@ def drafting_admission(mtp: Any, request: Qwen38SamplingRequest | None, *, devic
         return "refused: device sampler loop"
     if request.parameters.top_k == 0:
         return "refused: top_k 0"
-    if request.parameters.raises_logits:
+    if request.parameters.candidate_refuses_lift:
         return "refused: penalty raises logits"
     if request.logprobs or request.top_logprobs:
         return "refused: logprobs"
@@ -789,13 +865,21 @@ def accept_pass(
         raise ValueError(f"{tuple(head.candidate_rows.shape)} candidate rows for a {rows}-row pass")
     pass_tokens = [int(token) for token in tokens]
     committed = session.committed
-    distributions = candidate_distributions(
-        Qwen38CandidateRows.from_host_rows(head.candidate_rows),
-        request.parameters,
-        token_history=committed,
-        row_tokens=pass_tokens,
-        prompt_tokens=prompt_tokens,
-    )
+    counts = request.output_counts(committed, prompt_tokens)  # D28: None unless vLLM-mode penalties
+    candidate_rows = Qwen38CandidateRows.from_host_rows(head.candidate_rows)
+    if request.greedy:  # D28: a penalized greedy row: the penalized argmax as a point mass
+        distributions = candidate_greedy(
+            candidate_rows, request.parameters, output_counts=counts, row_tokens=pass_tokens, prompt_tokens=prompt_tokens
+        )
+    else:
+        distributions = candidate_distributions(
+            candidate_rows,
+            request.parameters,
+            token_history=committed,
+            row_tokens=pass_tokens,
+            prompt_tokens=prompt_tokens,
+            output_counts=counts,
+        )
     fallbacks = 0
     full_rows: torch.Tensor | None = None
 
@@ -807,7 +891,8 @@ def accept_pass(
             fallbacks += 1
             if full_rows is None:
                 full_rows = session.chain.mtp_read_full_logits_rows()
-            return full_distribution(
+            exact = full_greedy if request.greedy else full_distribution
+            return exact(
                 full_rows[row],
                 request.parameters,
                 token_history=[*committed, *pass_tokens[: row + 1]],
@@ -834,7 +919,7 @@ def accept_pass(
     alignment += [ZERO_EMBEDDING_TOKEN] * (rows - len(alignment))
     draft_policy = draft_uniforms = None
     if getattr(head, "drafts_samplable", False):
-        policy = request.device_policy()
+        policy = request.draft_policy()
         if policy is not None and not policy.greedy:
             draft_policy = policy
             draft_uniforms = tuple(request.draft_stream.next_uniform() for _ in range(rows - 1))

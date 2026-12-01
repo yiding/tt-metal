@@ -565,3 +565,33 @@ def test_penalties_zero_keep_the_device_route(monkeypatch) -> None:
     off, chain_off = make_adapter(spread=True)
     assert vllm_sampled(off, ids, 10, sampled_params()) == tokens_on
     assert on.sequence.device_draws and chain_on.log == chain_off.log
+
+
+@pytest.mark.parametrize("greedy", [False, True])
+def test_d26_device_accept_leaves_penalized_rows_to_accept_pass(monkeypatch, greedy) -> None:
+    """D26 on + D28 on: a penalized request never gets the device accept planner; its passes are accept_pass's."""
+
+    from functools import partial
+
+    from models.demos.blackhole.qwen38_flash_next.tools import qwen38_mtp_device_accept as device_accept
+    from models.demos.blackhole.qwen38_flash_next.tools import qwen38_vllm_mtp as one
+    from models.demos.blackhole.qwen38_flash_next.tools import qwen38_vllm_mtp_batch as lanes
+
+    monkeypatch.setenv(step.DEVICE_PENALTIES_ENV, "1")
+    params = (greedy_params if greedy else sampled_params)(presence_penalty=[1.5], frequency_penalty=[0.5])
+    request = vllm_adapter.sampling_request(vllm_adapter.Qwen38VLLMSamplingRow.from_params(params))
+    plain = vllm_adapter.sampling_request(vllm_adapter.Qwen38VLLMSamplingRow.from_params(sampled_params()))
+    assert step.spec_device_admission(request) is not None and step.spec_device_admission(plain) is None
+    assert device_accept.refusal(request, 4) == "refused: penalties"
+    chain = SimpleNamespace(mtp_spec_device_accept=True)
+    sequence = SimpleNamespace(chain=chain, sampling_request=request, session=SimpleNamespace(committed=[1, 2]))
+    adapter = SimpleNamespace(sequence=sequence)
+    assert one.Qwen38MTPForCausalLM._spec_planner(adapter, "sampled") is None
+    decide = one.Qwen38MTPForCausalLM._decide(adapter, "sampled")
+    assert isinstance(decide, partial) and decide.func is step.accept_pass
+    owner = SimpleNamespace(request=request, driver=SimpleNamespace(chain=chain, session=sequence.session))
+    assert lanes.Qwen38MTPBatchForCausalLM._spec_planner(None, owner, "sampled") is None
+    assert lanes.Qwen38MTPBatchForCausalLM._decide(None, owner, "sampled").func is step.accept_pass
+    sequence.sampling_request = owner.request = plain  # the unpenalized request keeps D26's planner
+    assert one.Qwen38MTPForCausalLM._spec_planner(adapter, "sampled") is not None
+    assert lanes.Qwen38MTPBatchForCausalLM._spec_planner(None, owner, "sampled") is not None

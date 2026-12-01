@@ -2046,13 +2046,13 @@ class Qwen38ChainMTP:
         "sampled_fallbacks",
         "device_accept_passes",
         "device_accept_guard_deviations",
-        "spec_device_passes",
-        "spec_speculative_passes",
-        "spec_draft_mismatches",
     )
+    # D26: counted on every chain, reported only by a chain whose split carries the device accept (switch on)
+    SPEC_COUNTERS = ("spec_device_passes", "spec_speculative_passes", "spec_draft_mismatches")
 
     def counters(self) -> dict[str, int]:
-        return {name: getattr(self, name) for name in self.COUNTERS}
+        names = self.COUNTERS + (self.SPEC_COUNTERS if mtp_v2.spec_accept_ready(self.verify) else ())
+        return {name: getattr(self, name) for name in names}
 
     def summary(self, *, since: Mapping[str, int] | None = None) -> dict[str, Any]:
         """The ``qwen38.mtp`` object: cumulative since the chain opened, or the counts added since a ``counters()``
@@ -2060,7 +2060,7 @@ class Qwen38ChainMTP:
 
         counts = self.counters()
         if since is not None:
-            counts = {name: value - since[name] for name, value in counts.items()}
+            counts = {name: value - since.get(name, 0) for name, value in counts.items()}
         passes, accepted_drafts = counts["passes"], counts["accepted_drafts"]
         summary = {
             "k": self.drafts,

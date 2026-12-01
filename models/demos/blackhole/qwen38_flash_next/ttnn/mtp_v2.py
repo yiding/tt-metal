@@ -2041,9 +2041,13 @@ def read_spec_statistics(verify: Qwen38TTNNVerifyState) -> Qwen38TTNNSpecStatist
     return parse_spec_statistics(ttnn.to_torch(ttnn.get_device_tensors(verify.split.statistics)[0]))
 
 
-def spec_accept_ready(verify: Qwen38TTNNVerifyState) -> bool:
-    split = verify.split
-    return split is not None and split.spec_control is not None and split.draft_sampler is not None
+def spec_accept_ready(verify: Qwen38TTNNVerifyState | None) -> bool:
+    split = getattr(verify, "split", None)
+    return (
+        split is not None
+        and getattr(split, "spec_control", None) is not None
+        and getattr(split, "draft_sampler", None) is not None
+    )
 
 
 def spec_accept_lane(

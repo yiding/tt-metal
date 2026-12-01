@@ -273,3 +273,23 @@ def test_no_device_monte_carlo_k3_emits_the_device_law() -> None:
     q0 = _law(q_rows[0], RECOMMENDED)
     overlap = sum(min(p0.get(t, 0.0), q0.get(t, 0.0)) for t in set(p0) | set(q0))
     assert accepted_total > 0 and overlap > 0
+
+
+def test_no_device_a_non_finite_min_weight_never_reaches_a_policy_row() -> None:
+    """D29: the accept kernel's integer min-p compare keeps every lane for a NaN min_weight (the float compare kept
+    none); the host refuses to write such a row, so that path is unreachable."""
+
+    import math
+
+    from models.demos.blackhole.qwen38_flash_next.ttnn.fused import sampler_tail
+
+    row = sampler_tail._policy_row(ds.Qwen38DeviceSamplerPolicy(temperature=1.0, top_k=20, top_p=0.95, min_p=0.05))
+    assert math.isfinite(float(row[0, 0, 0, sampler_tail.POLICY_MIN_WEIGHT]))
+    from types import SimpleNamespace
+
+    for bad in (float("nan"), float("inf")):
+        with pytest.raises(ValueError):  # the policy itself refuses a non-finite min_p
+            ds.Qwen38DeviceSamplerPolicy(temperature=1.0, top_k=20, top_p=0.95, min_p=bad)
+        duck = SimpleNamespace(top_k=20, top_p=0.95, min_weight=bad, greedy=False, presence_penalty=0.0, min_p=bad)
+        with pytest.raises(ValueError, match="not finite"):  # and the row writer refuses any policy-like object
+            sampler_tail._policy_row(duck)

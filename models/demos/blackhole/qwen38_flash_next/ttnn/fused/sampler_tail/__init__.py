@@ -16,6 +16,7 @@ when the emitted token is not the device's draw. Frequency and repetition penalt
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import math
 from typing import Any
 
 import torch
@@ -261,6 +262,10 @@ class Qwen38TTNNSamplerTailConstants:
 
 
 def _policy_row(policy) -> torch.Tensor:
+    # D29: the accept kernel compares weights to ceil(min_weight) in integers, which keeps every lane for a NaN
+    # min_weight (the float compare kept none): a non-finite min_weight never reaches a policy row
+    if not math.isfinite(float(policy.min_weight)):
+        raise ValueError(f"policy min_weight {policy.min_weight} (min_p {getattr(policy, 'min_p', None)}) is not finite")
     row = torch.zeros(1, 1, 1, SCALAR_LANES, dtype=torch.float32)
     row[0, 0, 0, POLICY_TOP_K] = float(policy.top_k)
     row[0, 0, 0, POLICY_TOP_P] = policy.top_p

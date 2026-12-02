@@ -755,6 +755,7 @@ class Qwen38ExpertCache:
         self._plan = None
         self.early = config.stage == "early"
         self._stage_trace = os.environ.get(STAGE_TRACE_ENV) or None
+        self._parts_ms = dict.fromkeys(("stage", "write", "copy", "table", "masks"), 0.0)  # boundary host ms, per log
         from concurrent.futures import ThreadPoolExecutor
 
         self._background = ThreadPoolExecutor(1, thread_name_prefix="q38-expert-plan")
@@ -826,13 +827,13 @@ class Qwen38ExpertCache:
         batches = self._batches(admissions)
         future = None
         if background and batches:
-            future = self._background.submit(self._stage_traced, batches[0])
+            future = self._background.submit(self._stage_traced, batches[0], time.perf_counter_ns())
         self._plan = (admissions, batches, future)
         self.policy_ms += (time.perf_counter() - started) * 1e3
 
-    def _stage_traced(self, items):
+    def _stage_traced(self, items, submitted: int = 0):
         """:meth:`ExpertStager.stage` on the background thread; with ``QWEN38_EXPERT_CACHE_STAGE_TRACE=<file>`` each
-        call appends ``start_ns end_ns experts`` (perf_counter_ns, the cut trace's clock) to the file (profiling)."""
+        call appends ``start_ns end_ns experts submit_ns`` (perf_counter_ns, the cut trace's clock) to the file."""
 
         import time
 
@@ -840,7 +841,7 @@ class Qwen38ExpertCache:
         pairs = self.stager.stage(items)
         if self._stage_trace:
             with open(self._stage_trace, "a") as f:
-                f.write(f"{started} {time.perf_counter_ns()} {len(items)}\n")
+                f.write(f"{started} {time.perf_counter_ns()} {len(items)} {submitted}\n")
         return pairs
 
     def _batches(self, admissions: list[Admission]) -> list[list[tuple[int, int, int]]]:
@@ -880,6 +881,7 @@ class Qwen38ExpertCache:
             self._decide(background=False)
         admissions, batches, future = self._plan
         self._plan = None
+        full = False
         if self._pending_reset:
             if future is not None:
                 future.result()
@@ -887,32 +889,59 @@ class Qwen38ExpertCache:
             admissions = admissions + extra
             batches, future = self._batches(admissions), None
             self._pending_reset = False
+            full = True
         if admissions:
-            self._apply(admissions, batches, future)
+            self._apply(admissions, batches, future, full=full)
             stats.upload_ms += (time.perf_counter() - started) * 1e3
             self.policy.passes_with_uploads += 1
         closed = self.policy.close_pass_stats()
         self.passes += 1
         self._log(closed)
 
-    def _apply(self, admissions: list[Admission], batches=None, future=None) -> None:
+    def _apply(self, admissions: list[Admission], batches=None, future=None, *, full: bool = False) -> None:
         """Upload the admitted experts into their slots and switch the table and the CPU masks (blocking, queue 0).
-        ``future``: the first batch already being staged in the background."""
+        ``future``: the first batch already being staged in the background. The table rows change incrementally
+        (admissions in order: the victim back to its sentinel, the expert to its slot); ``full`` (a reset: experts
+        leave without being victims) rebuilds the changed layers' rows."""
 
+        import time
+
+        clock, parts = time.perf_counter, self._parts_ms
         if batches is None:
             batches = self._batches(admissions)
         for i, chunk in enumerate(batches):
+            t0 = clock()
             pairs = future.result() if i == 0 and future is not None else self.stager.stage(chunk)
+            t1 = clock()
             self.stager.write(max(len(p) for p in pairs), cq_id=0)
+            t2 = clock()
             self.stager.copy({l: (self.slots[l].w0_w1, self.slots[l].w2) for l in {i[0] for i in chunk}}, pairs)
+            t3 = clock()
+            parts["stage"] += (t1 - t0) * 1e3
+            parts["write"] += (t2 - t1) * 1e3
+            parts["copy"] += (t3 - t2) * 1e3
             if self.config.assert_mode:
                 self._check_uploads(chunk)
+        t0 = clock()
         changed = sorted({a.layer for a in admissions})
-        table = self.policy.table()
-        self._table_np[changed] = table[changed]
+        if full:
+            for layer in changed:
+                self._table_np[layer] = self.policy.layers[layer].row()
+        else:
+            for a in admissions:
+                row = self._table_np[a.layer]
+                if a.victim is not None:
+                    row[a.victim] = sentinel_id(home_card(a.victim, self.tp_size))
+                row[a.expert] = virtual_id(home_card(a.expert, self.tp_size), a.slot)
+        if self.config.assert_mode and not np.array_equal(self._table_np, self.policy.table()):
+            raise RuntimeError("expert cache: the incremental table differs from the policy's contents")
+        t1 = clock()
         self._write_table()
+        t2 = clock()
         for layer in changed:
             self._set_mask(layer)
+        parts["table"] += (t2 - t0) * 1e3
+        parts["masks"] += (clock() - t2) * 1e3
 
     def _set_mask(self, layer: int) -> None:
         cached = self.policy.cached(layer)
@@ -1006,9 +1035,12 @@ class Qwen38ExpertCache:
             logger.info(
                 f"expert cache: {n} passes: per pass hits {w.hits / n:.1f} misses {w.misses / n:.1f} "
                 f"(hit {w.hits / seen:.3f}) admissions {w.admissions / n:.2f} evictions {w.evictions / n:.2f} "
-                f"upload {w.upload_ms / n:.3f} ms; total passes {self.passes} prefill chunks {self.prefill_chunks}"
+                f"upload {w.upload_ms / n:.3f} ms ("
+                + " ".join(f"{k} {v / n:.3f}" for k, v in self._parts_ms.items())
+                + f"); total passes {self.passes} prefill chunks {self.prefill_chunks}"
             )
             self._log_window, self._log_passes = PassStats(), 0
+            self._parts_ms = dict.fromkeys(self._parts_ms, 0.0)
 
     def summary(self) -> dict[str, Any]:
         t = self.policy.total

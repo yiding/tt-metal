@@ -31,16 +31,50 @@
 # RAM (MemTotal: 251 GB on the reference host; the experts' page cache, the CPU MoE and vLLM need the rest).
 # An explicit TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES in the environment wins over all of this (the launchers keep it).
 #
+# With the M5 expert cache on (QWEN38_EXPERT_CACHE, ttnn/expert_cache.py) the build streams every non-resident layer,
+# cached ones included (the cache's slots take the DRAM of the layers it gives up): the count is the 48 backbone
+# layers less the QWEN38_RESIDENT_EXPERT_LAYERS list ("0,1,2,6-8" form; the MTP layer stays resident), or 48 without one.
+# Each is counted at the full layer's bytes (an upper bound: the C3 complement path uploads half of a cached layer).
+# The cache-off estimate above and TP1 (every layer) are unchanged.
+#
 # The cache limit is an LRU bound, not an allocation: only what is uploaded gets pinned (the offloaded layers' pages
 # and the connector's entries), so a margin costs no memory by itself.
 
 QWEN38_EXPERT_LAYER_BYTES=$((4 * 353894400))
 QWEN38_PINNED_MARGIN_LAYERS=2
 
+qwen38_expert_cache_streamed() {  # -> the streamed layers of an expert-cache build, or nothing when the cache is off
+    local cache=${QWEN38_EXPERT_CACHE:-} resident=${QWEN38_RESIDENT_EXPERT_LAYERS:-} count=0 part lo hi
+    cache=${cache,,}
+    [[ -z "$cache" || "$cache" == 0 || "$cache" == off || "$cache" == none ]] && return
+    if [[ -z "$resident" ]]; then
+        echo 48
+        return
+    fi
+    IFS=',' read -ra parts <<<"$resident"
+    for part in "${parts[@]}"; do
+        part=${part// /}
+        [[ -z "$part" ]] && continue
+        if [[ "$part" == *-* ]]; then
+            lo=${part%-*} hi=${part#*-}
+            count=$((count + hi - lo + 1))
+        else
+            count=$((count + 1))
+        fi
+    done
+    ((count > 48)) && count=48
+    echo $((48 - count))
+}
+
 qwen38_offloaded_layers() {  # TP CONTEXT SEQS MTP -> the build's offloaded MoE layers (estimate, see above)
     local tp=$1 context=$2 seqs=$3 mtp=$4 tokens offloaded
     if [[ "$tp" == 1 ]]; then
         echo 49
+        return
+    fi
+    offloaded=$(qwen38_expert_cache_streamed)
+    if [[ -n "$offloaded" ]]; then
+        echo "$offloaded"
         return
     fi
     tokens=$((context * seqs))

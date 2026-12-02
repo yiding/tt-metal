@@ -444,20 +444,26 @@ def test_the_run_wrapper_pins_the_host_swap_entries_no_device(tp, args, variable
     assert _wrapper_pinned(tp, *args, **variables) == gib << 30
 
 
-def _pinned_default(*args: str, mem_total_kib: int | None = None) -> tuple[int, str]:
+_CACHE_VARIABLES = ("QWEN38_EXPERT_CACHE", "QWEN38_RESIDENT_EXPERT_LAYERS")
+
+
+def _pinned_default(*args: str, mem_total_kib: int | None = None, env: dict | None = None) -> tuple[int, str]:
+    import os
     import subprocess
     from pathlib import Path
 
     script = Path(vllm_adapter.__file__).parent / "qwen38_pinned_cache.sh"
+    base = {key: value for key, value in os.environ.items() if key not in _CACHE_VARIABLES}
+    environ = {**base, **(env or {})}
     if mem_total_kib is None:
-        done = subprocess.run(["bash", str(script), *args], capture_output=True, text=True, check=True)
+        done = subprocess.run(["bash", str(script), *args], capture_output=True, text=True, check=True, env=environ)
         return int(done.stdout), done.stderr
     # the host-RAM bound: the function with /proc/meminfo's MemTotal replaced
     command = (
         f'source "{script}"; awk() {{ echo {mem_total_kib}; }}; '
         f"qwen38_pinned_cache_bytes {' '.join(args)}"
     )
-    done = subprocess.run(["bash", "-c", command], capture_output=True, text=True, check=True)
+    done = subprocess.run(["bash", "-c", command], capture_output=True, text=True, check=True, env=environ)
     return int(done.stdout), done.stderr
 
 
@@ -481,6 +487,30 @@ def test_the_pinned_cache_default_covers_the_builds_offloaded_layers_no_device()
     bounded, note = _pinned_default("2", "262144", "2", "0", "32", mem_total_kib=64 << 20)
     assert bounded == 32 << 30 and "half the host RAM" in note
     assert _pinned_default("2", "32768", "1", "0", "0", mem_total_kib=256 << 20)[0] == 24 << 30
+
+
+def test_the_pinned_cache_default_counts_the_expert_cache_streamed_layers_no_device() -> None:
+    """M5 C3 step 0: with QWEN38_EXPERT_CACHE on, every non-resident backbone layer streams (cached ones included), so
+    the default counts 48 less the QWEN38_RESIDENT_EXPERT_LAYERS list (48 without one); cache off, and TP1, keep the
+    W39 estimate byte for byte."""
+
+    layer = 4 * 353_894_400
+    args = ("--tp", "2", "--context", "32768", "--mtp")
+    production = _pinned_default(*args)[0]
+    for off in ({}, {"QWEN38_EXPERT_CACHE": ""}, {"QWEN38_EXPERT_CACHE": "off"}, {"QWEN38_EXPERT_CACHE": "0"},
+                {"QWEN38_EXPERT_CACHE": "OFF", "QWEN38_RESIDENT_EXPERT_LAYERS": "0,1,2"}):
+        assert _pinned_default(*args, env=off)[0] == production == 27 << 30  # 18 offloaded + 2
+    resident = "0,1,2,6,7,8,10,11,13,18,22,26"  # the C2 B=1 list: 12 resident, 36 streamed
+    pinned, explained = _pinned_default(*args, "--explain", env={"QWEN38_EXPERT_CACHE": "128",
+                                                                 "QWEN38_RESIDENT_EXPERT_LAYERS": resident})
+    assert pinned == ((38 * layer + (1 << 30) - 1) >> 30) << 30 and "36 offloaded layers" in explained
+    ranged = _pinned_default(*args, env={"QWEN38_EXPERT_CACHE": "on", "QWEN38_RESIDENT_EXPERT_LAYERS": "0-2, 6-8"})
+    assert ranged[0] == ((44 * layer + (1 << 30) - 1) >> 30) << 30  # 42 streamed + 2
+    assert _pinned_default(*args, env={"QWEN38_EXPERT_CACHE": "on"})[0] == ((50 * layer + (1 << 30) - 1) >> 30) << 30
+    tp1 = ("--tp", "1", "--context", "32768")
+    assert _pinned_default(*tp1, env={"QWEN38_EXPERT_CACHE": "on", "QWEN38_RESIDENT_EXPERT_LAYERS": resident})[0] == (
+        _pinned_default(*tp1)[0]
+    )
 
 
 # -- the device's save queue (ttnn faked: the calls in order) -------------------------------------------------------

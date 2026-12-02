@@ -185,8 +185,8 @@ def test_config_default_off(monkeypatch):
     assert ec.config_from_env() is None
     monkeypatch.setenv(ec.CACHE_ENV, "on")
     config = ec.config_from_env()
-    assert config.slots == 128 and config.mode == "lru" and config.window == 8 and config.budget_mb == 16.0
-    assert abs(config.budget_experts - 16.0 / 2.7648) < 1e-9
+    assert config.slots == 128 and config.mode == "lru" and config.window == 8 and config.budget_mb == 8.0
+    assert abs(config.budget_experts - 8.0 / 2.7648) < 1e-9
     monkeypatch.setenv(ec.MODE_ENV, "frozen")
     monkeypatch.setenv(ec.LAYERS_ENV, "30-31,40")
     config = ec.config_from_env()

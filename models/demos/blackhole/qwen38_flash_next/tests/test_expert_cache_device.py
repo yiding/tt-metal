@@ -252,8 +252,8 @@ def test_slot_copy_bitwise(mesh_device, name):
 
 @pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
 @pytest.mark.parametrize("device_params", [PARAMS], indirect=True)
-@pytest.mark.parametrize("cq_id", [0, 1])
-def test_stager_matches_the_c1_builder(mesh_device, cq_id):
+@pytest.mark.parametrize("cq_id,copier", [(0, False), (1, False), (0, True), (1, True)])
+def test_stager_matches_the_c1_builder(mesh_device, cq_id, copier):
     """Experts uploaded through the stager into permuted slots equal the C1 builder's (id-ordered) slot bytes, slot by
     slot."""
 
@@ -280,6 +280,8 @@ def test_stager_matches_the_c1_builder(mesh_device, cq_id):
     stager = ec.ExpertStager(mesh_device, cache, staged=4)
     rng = torch.Generator().manual_seed(1)
     targets = {l: tuple(_random_slot_tensor(mesh_device, width, n, rng)[0] for n in ("w0_w1", "w2")) for l in plan}
+    if copier:  # the fixed-program work-list copy (built for the slot spec; serves both layers' slot tensors)
+        stager.attach(*targets[33])
     try:
         work = []  # (layer, card, local, expert, slot)
         slots_of = {}

@@ -240,3 +240,149 @@ def slot_copy(sources, slot, pairs_by_device: Sequence[Sequence[tuple]], *, core
 
     slot_copy_groups([(sources, slot, pairs_by_device)], cores_per_group=cores_per_group)
     return slot
+
+
+LIST_KERNEL = fp.kernel_source(NAME, "slot_copy_list.cpp")
+
+
+class SlotCopier:
+    """The upload copy with a fixed program: per group (one staging spec -> one slot spec, e.g. w0_w1 and w2) one
+    kernel on ``cores_per_group`` cores reading its items from a device work list (``[rows, width]`` uint32, a row
+    per core, per-device contents). Per upload the host writes the work list and replays the one cached program (no
+    descriptor build, no runtime-arg patching). ``groups``: ``(staging tensors, a slot tensor of the slot spec)``."""
+
+    def __init__(self, mesh, groups, *, cores_per_group: int = COPY_CORES_PER_GROUP) -> None:
+        import numpy as np
+
+        self.mesh = mesh
+        self.columns = int(mesh.shape[1])
+        self.cores_per_group = int(cores_per_group)
+        self.groups = []
+        for sources, slot_spec in groups:
+            banks, staged = _shard_geometry(sources[0])
+            slot_banks, width = _shard_geometry(slot_spec)
+            if banks != slot_banks:
+                raise ValueError("expert_cache.SlotCopier: staging and slot banks differ")
+            capacity = -(-len(sources) * banks * staged // self.cores_per_group)
+            self.groups.append(
+                {
+                    "sources": list(sources),
+                    "slot_spec": slot_spec,
+                    "banks": banks,
+                    "staged": staged,
+                    "width": width,
+                    "run": run_pages_of(slot_spec),
+                    "capacity": capacity,
+                    "shape": tuple(slot_spec.shape),
+                    "config": slot_spec.memory_config(),
+                }
+            )
+        self.row_words = 1 + 4 * max(g["capacity"] for g in self.groups)
+        self.row_words += (-self.row_words) % 16  # 64-byte rows
+        self.rows = self.cores_per_group * len(self.groups)
+        grid = mesh.compute_with_storage_grid_size()
+        if self.rows > grid.x * grid.y:
+            raise ValueError("expert_cache.SlotCopier: more cores than the grid")
+        self.host = np.zeros((self.columns, self.rows, self.row_words), dtype=np.uint32)
+        from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import MESH_SHAPE
+
+        torch_host = __import__("torch").from_numpy(self.host.view(np.int32).copy())
+        self.list = ttnn.from_torch(
+            torch_host.reshape(self.columns * self.rows, self.row_words),
+            dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=mesh,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ShardTensor2dMesh(mesh, mesh_shape=MESH_SHAPE, dims=(None, 0)),
+        )
+        self.list_host = ttnn.from_device(self.list)
+        from models.demos.blackhole.qwen38_flash_next.ttnn.bf4 import _writable_bytes
+
+        self.views = [
+            _writable_bytes(
+                np.from_dlpack(self.list_host.host_buffer().get_shard(ttnn.MeshCoordinate(0, d)))
+            ).numpy().view(np.uint32).reshape(self.rows, self.row_words)
+            for d in range(self.columns)
+        ]
+        self.descriptor = self._build(grid)
+
+    def _build(self, grid):
+        mesh_program = ttnn.MeshProgramDescriptor()
+        for d in range(self.columns):
+            kernels, cbs = [], []
+            for g, group in enumerate(self.groups):
+                cores, runtime = [], []
+                for i in range(self.cores_per_group):
+                    row = g * self.cores_per_group + i
+                    core = ttnn.CoreCoord(row // grid.y, row % grid.y)
+                    cores.append(core)
+                    runtime.append((core, [self.list.buffer_address(), row]))
+                core_set = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cores])
+                compile_args = [
+                    group["run"],
+                    BF4_TILE_BYTES,
+                    COPY_CHUNK_BYTES,
+                    self.row_words * 4,
+                    *fp.accessor_args(group["sources"][0]),
+                    *fp.accessor_args(group["slot_spec"]),
+                    *fp.accessor_args(self.list),
+                ]
+                kernels.append(fp.reader_kernel(LIST_KERNEL, core_set, compile_args, runtime))
+                total = self.row_words * 4 + 2 * COPY_CHUNK_BYTES
+                cbs.append(
+                    ttnn.CBDescriptor(
+                        total_size=total,
+                        core_ranges=core_set,
+                        format_descriptors=[
+                            ttnn.CBFormatDescriptor(buffer_index=0, data_format=ttnn.uint16, page_size=total)
+                        ],
+                    )
+                )
+            coordinate = ttnn.MeshCoordinate(0, d)
+            mesh_program[ttnn.MeshCoordinateRange(coordinate, coordinate)] = fp.program_descriptor(kernels, cbs)
+        return mesh_program
+
+    def copy(self, per_group) -> None:
+        """``per_group[g]``: per device the items ``(t, j, slot tensor, s)``: position ``j`` of staging tensor ``t``
+        -> slot ``s`` of ``slot tensor`` (of the group's slot spec)."""
+
+        any_items = False
+        for d in range(self.columns):
+            self.views[d][:] = 0
+        for g, group in enumerate(self.groups):
+            for d, items in enumerate(per_group[g]):
+                words = []
+                for t, j, slot, s in items:
+                    if tuple(slot.shape) != group["shape"] or slot.memory_config() != group["config"]:
+                        raise ValueError("expert_cache.SlotCopier: a slot tensor of another spec")
+                    if not (0 <= j < group["staged"] and 0 <= s < group["width"]):
+                        raise ValueError(f"expert_cache.SlotCopier: item ({t}, {j}, {s}) out of range")
+                    src_base = group["sources"][t].buffer_address()
+                    dst_base = slot.buffer_address()
+                    for b in range(group["banks"]):
+                        words.append(
+                            (src_base, (b * group["staged"] + j) * group["run"], dst_base, (b * group["width"] + s) * group["run"])
+                        )
+                if len(words) > group["capacity"] * self.cores_per_group:
+                    raise ValueError("expert_cache.SlotCopier: more items than the work list holds")
+                per, extra = divmod(len(words), self.cores_per_group)
+                at = 0
+                for i in range(self.cores_per_group):
+                    n = per + (1 if i < extra else 0)
+                    row = self.views[d][g * self.cores_per_group + i]
+                    row[0] = n
+                    for k, item in enumerate(words[at : at + n]):
+                        row[1 + 4 * k : 5 + 4 * k] = item
+                    at += n
+                any_items = any_items or bool(words)
+        if not any_items:
+            return
+        ttnn.copy_host_to_device_tensor(self.list_host, self.list, cq_id=0)
+        io = [self.list]
+        for group in self.groups:
+            io.extend(group["sources"])
+        io.append(self.groups[0]["slot_spec"])
+        fp.run_program(io, self.descriptor)
+
+    def close(self) -> None:
+        ttnn.deallocate(self.list)

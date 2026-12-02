@@ -75,6 +75,8 @@ def _lib() -> ctypes.CDLL:
         lib.q38_routed_packed_async.argtypes = [vp, i, vp, i, i, vp]
         lib.q38_routed_packed_async.restype = i
         lib.q38_finish.argtypes = [vp]
+        lib.q38_set_layer_mask.argtypes = [vp, i, vp]
+        lib.q38_set_layer_mask.restype = i
         lib.q38_tile_image.argtypes = [vp, i, i, vp]
         lib.q38_tile_image.restype = i
         lib.q38_set_caller_idle_rows.argtypes = [i]
@@ -370,6 +372,28 @@ class Qwen38CpuMoE:
         # just waits for that call (which wakes the workers anyway); it can never touch a closed engine.
         with self._lock:
             self._lib.q38_wake(self._live_handle())
+
+    def set_layer_mask(self, layer: int, experts: Iterable[int] | None) -> None:
+        """M5 C1 (expert cache prototype): ``experts`` of ``layer`` are computed elsewhere (the device's cache slot):
+        the layer's calls drop their ``(row, k)`` entries and return the routed sum of the other experts only. None or
+        empty clears the mask."""
+
+        slot = self._slot.get(layer)
+        if slot is None:
+            raise KeyError(f"layer {layer} is not mapped (mapped: {self.layers})")
+        mask = None
+        if experts is not None:
+            table = torch.zeros(512, dtype=torch.uint8)
+            ids = torch.as_tensor(list(experts), dtype=torch.int64)
+            if ids.numel() and (int(ids.min()) < 0 or int(ids.max()) >= 512):
+                raise ValueError("cached experts must lie in [0, 512)")
+            table[ids] = 1
+            mask = table
+        with self._lock:
+            handle = self._live_handle()
+            rc = self._lib.q38_set_layer_mask(handle, slot, None if mask is None else mask.data_ptr())
+            if rc != 0:
+                raise RuntimeError(f"q38_set_layer_mask failed: {self._lib.q38_last_error().decode()}")
 
     def routed(
         self,

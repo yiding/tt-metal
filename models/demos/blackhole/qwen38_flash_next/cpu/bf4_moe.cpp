@@ -616,6 +616,10 @@ struct LayerSlot {
     const Tables* tab = nullptr;  // the section tables of the layer's file layout (tables(bank_experts))
     const uint8_t* w01[NUM_GROUPS] = {};
     const uint8_t* w2[NUM_GROUPS] = {};
+    // M5 C1 (expert cache prototype): experts the device computes for this layer (q38_set_layer_mask). Their (row, k)
+    // entries are dropped from the plan: the call returns the routed sum of the other (missed) experts only.
+    bool masked = false;
+    uint8_t cached[NUM_EXPERTS] = {};
 };
 
 struct Mapping {
@@ -842,7 +846,7 @@ struct Engine {
                             std::to_string(k) + "] is outside [0, 512)";
                     return -4;
                 }
-                eid[r][k] = int(e);
+                eid[r][k] = layer->masked && layer->cached[e] ? -1 : int(e);
                 float s;
                 switch (score_dtype) {
                     case DT_F32: s = static_cast<const float*>(scores)[os]; break;
@@ -857,9 +861,14 @@ struct Engine {
             }
         // unique experts in first-seen order and their row counts
         U = 0;
+        bool dropped = false;
         for (int r = 0; r < R; ++r)
             for (int k = 0; k < TOPK; ++k) {
                 const int e = eid[r][k];
+                if (e < 0) {
+                    dropped = true;
+                    continue;
+                }
                 if (expert_slot[e] < 0) {
                     expert_slot[e] = int16_t(U);
                     expert_id[U] = e;
@@ -874,13 +883,21 @@ struct Engine {
             tmp_cnt[u] = 0;
             P += expert_nr[u];
         }
+        // a dropped (cached) entry reads the zero pair P (score 0 x 0: adds +0 to the row's sum)
+        if (dropped) std::memset(ybuf + size_t(P) * HIDDEN, 0, sizeof(float) * HIDDEN);
         for (int r = 0; r < R; ++r)
             for (int k = 0; k < TOPK; ++k) {
+                if (eid[r][k] < 0) {
+                    row_pair[r][k] = P;
+                    row_score[r][k] = 0.0f;
+                    continue;
+                }
                 const int u = expert_slot[eid[r][k]];
                 const int p = expert_p0[u] + tmp_cnt[u]++;
                 pair_row[p] = r;
                 row_pair[r][k] = p;
             }
+        if (U == 0) return 0;  // every entry cached: routed() writes zeros
         for (int u = 0; u < U; ++u) expert_slot[expert_id[u]] = -1;
 
         // order experts by pair count, descending (counting sort; stable). A pair count is <= R for distinct top-k
@@ -1002,6 +1019,10 @@ struct Engine {
             if (error.empty()) error = "unsupported indices/scores dtype";
             return rc;
         }
+        if (U == 0) {  // M5 C1: every entry is cached (computed on the device): the missed experts' sum is zero
+            for (int r = 0; r < R; ++r) std::memset(out + size_t(r) * HIDDEN, 0, sizeof(float) * HIDDEN);
+            return 0;
+        }
         const bool caller_idle = R <= g_caller_idle_rows.load(std::memory_order_relaxed) && pool->nthreads > 1;
         if (async && caller_idle) {
             pool->start(&job);
@@ -1118,6 +1139,23 @@ int q38_set_layer_banked(void* h, int slot, const uint8_t* const* w01, const uin
     }
     s.tab = &tables(bank_experts);
     s.set = true;
+    return 0;
+}
+
+// M5 C1: the layer slot's cached experts (`mask`: 512 bytes, nonzero = cached; null clears it). Calls on the slot then
+// skip those (row, k) entries and return the sum of the other experts only.
+int q38_set_layer_mask(void* h, int slot, const uint8_t* mask) {
+    auto* eng = static_cast<Engine*>(h);
+    if (slot < 0 || size_t(slot) >= eng->layers.size()) {
+        g_last_error = "layer slot out of range";
+        return -1;
+    }
+    LayerSlot& s = eng->layers[size_t(slot)];
+    s.masked = false;
+    for (int e = 0; e < NUM_EXPERTS; ++e) {
+        s.cached[e] = mask != nullptr && mask[e] ? 1 : 0;
+        s.masked = s.masked || s.cached[e];
+    }
     return 0;
 }
 

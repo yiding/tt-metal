@@ -40,7 +40,11 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.bf4 import (
     routed_expert_cache,
 )
 from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import TP_SIZE, Qwen38MeshContract
-from models.demos.blackhole.qwen38_flash_next.ttnn.moe import Qwen38HostRoutedExperts
+from models.demos.blackhole.qwen38_flash_next.ttnn.moe import (
+    Qwen38ExpertCacheSlot,
+    Qwen38HostRoutedExperts,
+    expert_cache_mapping,
+)
 
 BACKBONE_MOE_LAYERS = 48
 # U6 (MTP): the MTP layer's flat MoE number (backbone 0..47, MTP 48) and its residency switch.
@@ -99,6 +103,51 @@ MTP_TRACE_RESERVE_BYTES_PER_DEVICE = {
     4: {"rows": 0, "fused": 0, "split": 0, "sampled": 0},
 }
 MTP_TRACE_FORMS = ("fused", "split", "sampled")
+
+
+# M5 C1 (expert cache prototype; default off): ``QWEN38_EXPERT_CACHE_PROTO`` = ``layer:K[,layer:K...]`` gives those
+# backbone layers (which must be offloaded by the residency plan) a static cache of their K hottest experts per card
+# (home card, ``QWEN38_EXPERT_CACHE_SETS``: the hot-set ranking JSON of ``tools/expert_cache_scoping/fit_hotsets.py``).
+# The device computes the cached experts, the CPU MoE the rest. Not bitwise vs the CPU-only layer.
+EXPERT_CACHE_ENV = "QWEN38_EXPERT_CACHE_PROTO"
+EXPERT_CACHE_SETS_ENV = "QWEN38_EXPERT_CACHE_SETS"
+EXPERT_CACHE_WIDTHS = (32, 64, 128, 256)
+
+
+def expert_cache_from_env(environ=None) -> dict[int, int]:
+    """``QWEN38_EXPERT_CACHE_PROTO``: ``{flat layer: experts per card}`` (empty: off)."""
+
+    environ = os.environ if environ is None else environ
+    text = (environ.get(EXPERT_CACHE_ENV) or "").strip()
+    if not text or text in ("0", "off", "none"):
+        return {}
+    result = {}
+    for part in text.split(","):
+        layer, _, width = part.strip().partition(":")
+        layer, width = int(layer), int(width or 128)
+        if not 0 <= layer < BACKBONE_MOE_LAYERS or width not in EXPERT_CACHE_WIDTHS:
+            raise ValueError(
+                f"{EXPERT_CACHE_ENV}: entries are backbone layer:K with K in {EXPERT_CACHE_WIDTHS}, got {part!r}"
+            )
+        result[layer] = width
+    return result
+
+
+def expert_cache_hot_sets(path, layer: int, width: int, tp_size: int = TP_SIZE) -> tuple[int, ...]:
+    """The ``width`` hottest experts per card of ``layer`` (home cards), sorted, from the hot-set ranking file."""
+
+    import json
+
+    document = json.loads(open(path).read())
+    ranks = document["rank"][str(layer)]
+    per_device = 512 // tp_size
+    chosen = []
+    for device in range(tp_size):
+        ranked = [int(e) for e in ranks if int(e) // per_device == device]
+        if len(ranked) < width:
+            raise ValueError(f"hot-set file {path}: layer {layer} ranks {len(ranked)} experts of card {device}")
+        chosen += ranked[:width]
+    return tuple(sorted(chosen))
 
 
 def expert_layer_bytes_per_device(tp_size: int = TP_SIZE) -> int:
@@ -475,6 +524,8 @@ class Qwen38HybridExperts:
         self._recorder = None
         # U6: the MTP layer's MoE (flat 48) joins the residency map (require_mtp_layer, before the placement)
         self.serve_mtp = False
+        # M5 C1: the expert cache prototype's slots ({flat layer: Qwen38ExpertCacheSlot})
+        self.caches: dict[int, Qwen38ExpertCacheSlot] = {}
 
     def _routed(self, layer: int, hidden, indices, scores, out=None):
         if self.routed is None:
@@ -524,9 +575,93 @@ class Qwen38HybridExperts:
                 cpu_threads = int(os.environ[CPU_THREADS_ENV])
             self.cpu = Qwen38CpuMoE(self.cache.root, layers=plan.offloaded, threads=cpu_threads)
             self.routed = Qwen38HybridRoutedCPU(self.cpu)
+        wanted = expert_cache_from_env()
+        if wanted:
+            self._place_expert_caches(plan, wanted)
         self.plan = plan
         self.place_seconds = time.monotonic() - started
         return plan
+
+    def _place_expert_caches(self, plan, wanted: dict[int, int]) -> None:
+        """M5 C1: upload each cached layer's hot experts into one weight slot per card and mask them in the CPU MoE."""
+
+        from models.demos.blackhole.qwen38_flash_next.ttnn import bf4_pack
+        from models.demos.blackhole.qwen38_flash_next.ttnn.bf4 import (
+            _host_tensor_bytes,
+            _readonly_bytes,
+            _stamp_expert_sharded,
+            expert_byte_runs,
+            expert_run_bytes,
+            expert_slot_shapes,
+            expert_weight_memory_configs,
+        )
+        from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import TensorPlacement
+
+        path = os.environ.get(EXPERT_CACHE_SETS_ENV)
+        if not path:
+            raise RuntimeError(f"{EXPERT_CACHE_ENV} needs {EXPERT_CACHE_SETS_ENV} (the hot-set ranking JSON)")
+        tp_size = int(self.mesh_device.shape[1])
+        ring = live_ring_size(self.mesh_device)
+        runs = expert_run_bytes(ring_size=ring)
+        for layer, width in sorted(wanted.items()):
+            if layer not in plan.offloaded:
+                raise RuntimeError(
+                    f"{EXPERT_CACHE_ENV}: layer {layer} is resident in this plan; offload it "
+                    f"({RESIDENT_LAYERS_ENV}) to give it a cache"
+                )
+            cached = expert_cache_hot_sets(path, layer, width, tp_size)
+            namespace, index = moe_layer_key(layer)
+            record = self.cache.verify_layer(namespace, index)
+            shapes = expert_slot_shapes(ring_size=ring, experts=width)
+            configs = expert_weight_memory_configs(self.mesh_device, width)
+            per_device = 512 // tp_size
+            tensors = {}
+            for name, config in (("w0_w1", configs.w0_w1), ("w2", configs.w2)):
+                source = _readonly_bytes(self.cache._mmap(namespace, index, name))
+                offset = int(record.files[name]["data_offset"])
+                run = runs[name]
+                hosts = []
+                for device in range(tp_size):
+                    experts = [e for e in cached if e // per_device == device]
+                    host = ttnn.from_torch(
+                        torch.zeros(shapes[name], dtype=torch.bfloat16), dtype=ttnn.bfloat4_b, layout=ttnn.TILE_LAYOUT
+                    )
+                    target = _host_tensor_bytes(host)
+                    if target.numel() != ring * width * run:
+                        raise RuntimeError(f"cache slot host tensor is {target.numel()} bytes, expected {ring * width * run}")
+                    for local, expert in enumerate(experts):
+                        spans = expert_byte_runs(
+                            expert, ring_size=ring, data_offset=offset, name=name, shard_experts=self.cache.shard_experts
+                        )
+                        for bank, (start, size) in enumerate(spans):
+                            at = (bank * width + local) * run
+                            target[at : at + size] = source[start : start + size]
+                    hosts.append(host)
+                device_tensor = ttnn.allocate_tensor_on_device(
+                    ttnn.Shape(list(shapes[name])), ttnn.bfloat4_b, ttnn.TILE_LAYOUT, self.mesh_device, config
+                )
+                _stamp_expert_sharded(device_tensor, self.mesh_device)
+                ttnn.copy_host_to_device_tensor(
+                    ttnn.from_host_shards(hosts, ttnn.MeshShape(1, tp_size)), device_tensor
+                )
+                _stamp_expert_sharded(device_tensor, self.mesh_device)
+                self.mesh_contract.validate_tensor(device_tensor, placement=TensorPlacement.EXPERT_SHARDED, shard_dim=2)
+                tensors[name] = device_tensor
+            from models.demos.blackhole.qwen38_flash_next.ttnn.moe import replicate_tensor_2d_mesh_mapper
+
+            mapping = ttnn.from_torch(
+                expert_cache_mapping(cached, tp_size),
+                device=self.mesh_device,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                dtype=ttnn.uint16,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                mesh_mapper=replicate_tensor_2d_mesh_mapper(self.mesh_device),
+            )
+            self.caches[layer] = Qwen38ExpertCacheSlot(
+                layer=layer, experts=width, w0_w1=tensors["w0_w1"], w2=tensors["w2"], mapping=mapping, cached=cached
+            )
+            self.cpu.set_layer_mask(layer, cached)
+        del bf4_pack
 
     def place_from_budget(
         self,
@@ -562,6 +697,7 @@ class Qwen38HybridExperts:
             "largest_contiguous_bytes_per_bank_after_place": contiguous,
             "place_seconds": None if self.place_seconds is None else round(self.place_seconds, 2),
             "cpu_threads": None if self.cpu is None else self.cpu.threads,
+            "expert_cache": {str(layer): slot.experts for layer, slot in sorted(getattr(self, "caches", {}).items())},
             "cache_root": str(self.cache.root),
         }
 
@@ -597,6 +733,9 @@ class Qwen38HybridExperts:
         if self.cpu is not None and offloaded and self._recorder is None:
             self.cpu.wake()  # the workers spin again while the device runs up to this layer's readback
         with self.resident_set.layer(layer_index, namespace=namespace) as packed:
+            slot = getattr(self, "caches", {}).get(moe_layer_number(namespace, layer_index))
+            if slot is not None and isinstance(packed[0], Qwen38HostRoutedExperts):
+                packed = (replace(packed[0], cache=slot), packed[1])
             if self._recorder is not None and isinstance(packed[0], Qwen38HostRoutedExperts):
                 # a segmented capture: the layer's host-routed MoE ends the segment at its readback
                 recorder = self._recorder
@@ -633,6 +772,10 @@ class Qwen38HybridExperts:
     def close(self) -> None:
         if self.closed:
             return
+        for slot in getattr(self, "caches", {}).values():
+            for tensor in (slot.w0_w1, slot.w2, slot.mapping):
+                ttnn.deallocate(tensor)
+        getattr(self, "caches", {}).clear()
         self.resident_set.close()
         if self.cpu is not None:
             self.cpu.close()

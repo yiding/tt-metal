@@ -23,7 +23,7 @@ import warnings
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 import torch
 from loguru import logger
@@ -415,6 +415,37 @@ class Qwen38HostRoutedExperts:
     # reads neither after the reduce-scatter, and another chunk's segments run at that cut (no L1 tensor may live
     # across it). The add's shard mark then takes the persistent replicated ``host_routed_pad`` as its reference.
     release_before_resume: bool = False
+    # M5 C1 (expert cache prototype, ``QWEN38_EXPERT_CACHE_PROTO``): a :class:`Qwen38ExpertCacheSlot` of this layer's
+    # hot experts on the device. The device computes their (row, k) entries (one ``moe_compute`` call on the slot, in
+    # the segment after the cut, so it overlaps the host's read and CPU call) and adds them to the shared partial before
+    # the all-reduce; the CPU MoE's mask drops them, so the host's sum holds the missed experts only.
+    cache: Any = None
+
+
+@dataclass(frozen=True)
+class Qwen38ExpertCacheSlot:
+    """M5 C1: one cached layer's device side. ``w0_w1`` / ``w2``: one weight slot of ``experts`` local experts per
+    device (the hot experts of the device's home range, increasing id order: ``moe_compute``'s local slot index is an
+    expert's rank among the ids its mapping row marks local). ``mapping``: ``[TP, 512]`` replicated uint16, every row
+    ``expert -> home device`` for the cached experts and ``NOT_LOCAL_EXPERT`` for the rest; it is both the call's
+    mapping and the weighted reduce's (so only the cached k slots are summed)."""
+
+    layer: int
+    experts: int
+    w0_w1: Any
+    w2: Any
+    mapping: Any
+    cached: tuple[int, ...] = ()
+
+
+def expert_cache_mapping(cached: Sequence[int], tp_size: int = TP_SIZE) -> torch.Tensor:
+    """M5 C1: the cache slot's ``[TP, 512]`` mapping (identical rows): cached expert ``e`` -> ``e // (512 / TP)``."""
+
+    per_device = ROUTED_EXPERTS // tp_size
+    row = torch.full((ROUTED_EXPERTS,), NOT_LOCAL_EXPERT, dtype=torch.int32)
+    ids = torch.as_tensor(sorted(int(e) for e in cached), dtype=torch.int64)
+    row[ids] = (ids // per_device).to(torch.int32)
+    return row.unsqueeze(0).repeat(tp_size, 1).contiguous()
 
 
 # The host-routed readback row: the gathered hidden's bf16 bits, the 10 scores' bf16 bits, the 10 indices, zero padding.
@@ -1397,16 +1428,17 @@ class Qwen38TTNNMoE:
             raise RuntimeError(f"no moe_compute mappings for {width}-expert weight slots at TP{TP_SIZE}")
         return self.call_mappings[width]
 
-    def _moe_compute(self, sparse_input, indices_l1, scores_l1, packed_w0_w1, packed_w2):
+    def _moe_compute(self, sparse_input, indices_l1, scores_l1, packed_w0_w1, packed_w2, *, mappings=None):
         """This instance's moe_compute calls on the local output path, one per weight slot (each with its slot's
         mapping, all into the one combine buffer): returns the combine buffer (slot 5 of the six outputs) and frees
-        the other slots."""
+        the other slots. ``mappings`` (M5 C1's cache slot): the calls' mappings instead of the width's."""
 
         if isinstance(packed_w0_w1, (tuple, list)):
             slots = tuple(zip(packed_w0_w1, packed_w2))
         else:
             slots = ((packed_w0_w1, packed_w2),)
-        mappings = self._call_mappings(slots)
+        if mappings is None:
+            mappings = self._call_mappings(slots)
         if len(slots) != len(mappings):
             raise RuntimeError(f"{len(slots)} routed weight slot(s) for {len(mappings)} group mapping(s)")
         combine = None
@@ -1522,7 +1554,10 @@ class Qwen38TTNNMoE:
         packed_w2,
         *,
         phase_observer=None,
+        cache: "Qwen38ExpertCacheSlot | None" = None,
     ):
+        """``cache`` (M5 C1): ``packed_w0_w1`` / ``packed_w2`` are its slot; its mapping drives the call and the
+        weighted reduce, and the combine is always cleared (only the cached k slots are written)."""
         if phase_observer is None:
             phase_observer = _ignore_phase
         if _shape(full_hidden) != self.row_contract.full_hidden:
@@ -1532,12 +1567,17 @@ class Qwen38TTNNMoE:
                 f"routing must retain external shape {self.row_contract.routing}, got "
                 f"scores={_shape(routing.scores)} indices={_shape(routing.indices)}"
             )
-        self._expert_slots(packed_w0_w1, packed_w2)
+        if cache is None:
+            self._expert_slots(packed_w0_w1, packed_w2)
+        elif self.slab:
+            raise ValueError("the expert cache prototype serves the decode and chunk forms, not a slab")
 
         if self.block_slab:
             return self._routed_partial_blocks(full_hidden, routing, packed_w0_w1, packed_w2, phase_observer)
         if self.routed_calls != 1:
-            return self._routed_partial_tiles(full_hidden, routing, packed_w0_w1, packed_w2, phase_observer)
+            return self._routed_partial_tiles(
+                full_hidden, routing, packed_w0_w1, packed_w2, phase_observer, cache=cache
+            )
         phase_observer("before-routed-dispatch")
         # One row keeps the rank-four input; a multi-row instance exposes its rows in dim 1 (moe_compute derives
         # total_tokens from sparse_input.shape[0:2]). The rows are untilized first and reshaped ROW_MAJOR (same bytes).
@@ -1587,13 +1627,20 @@ class Qwen38TTNNMoE:
         # Local combine writes only owned k slots; clear every invocation so a masked 0 * uninitialized NaN cannot
         # poison fast-reduce. The long chunk's shared buffer and the slab's buffer are zero at allocation and only ever
         # hold finite expert outputs (unowned slots are multiplied by an exact 0), so they skip the fill.
-        if self.rows != LONG_PREFILL_CHUNK_ROWS and not self.slab:
+        if (self.rows != LONG_PREFILL_CHUNK_ROWS and not self.slab) or cache is not None:
             zeroed = ttnn.fill(self.local_combine_output, 0.0, output_tensor=self.local_combine_output)
             if zeroed.tensor_id != self.local_combine_output.tensor_id:
                 raise RuntimeError("ttnn.fill did not update the persistent local-combine buffer in place")
 
         phase_observer("before-moe-compute-launch")
-        combine = self._moe_compute(sparse_input, indices_l1, scores_l1, packed_w0_w1, packed_w2)
+        combine = self._moe_compute(
+            sparse_input,
+            indices_l1,
+            scores_l1,
+            packed_w0_w1,
+            packed_w2,
+            mappings=None if cache is None else (cache.mapping,),
+        )
         phase_observer("after-moe-compute-launch")
         self.mesh_contract.validate_tensor(combine, placement=TensorPlacement.LOCAL_PARTIAL)
         if _shape(combine) != self.row_contract.local_combine:
@@ -1635,7 +1682,7 @@ class Qwen38TTNNMoE:
         fast_outputs = ttnn.experimental.deepseek_moe_fast_reduce_nc_fused(
             local_stack_tiled,
             routing.indices,
-            self.expert_mapping,
+            self.expert_mapping if cache is None else cache.mapping,
             reduce_dim=0,
             split_size=HIDDEN_SIZE,
             cluster_axis=LOCAL_COMBINE_AXIS,
@@ -2035,7 +2082,9 @@ class Qwen38TTNNMoE:
         phase_observer("after-selective-reduce")
         return partial
 
-    def _routed_partial_tiles(self, full_hidden, routing: Qwen38TTNNRouting, packed_w0_w1, packed_w2, phase_observer):
+    def _routed_partial_tiles(
+        self, full_hidden, routing: Qwen38TTNNRouting, packed_w0_w1, packed_w2, phase_observer, *, cache=None
+    ):
         """The routed stream one 32-row tile at a time: the 32-row instance's ``moe_compute`` and weighted reduce
         on each tile (its rows and its ROW_MAJOR routing), the partials concatenated; bitwise the 32-row chunk."""
 
@@ -2075,7 +2124,14 @@ class Qwen38TTNNMoE:
             if zeroed.tensor_id != self.local_combine_output.tensor_id:
                 raise RuntimeError("ttnn.fill did not update the persistent local-combine buffer in place")
             phase_observer("before-moe-compute-launch")
-            combine = self._moe_compute(sparse_input, indices_l1, scores_l1, packed_w0_w1, packed_w2)
+            combine = self._moe_compute(
+                sparse_input,
+                indices_l1,
+                scores_l1,
+                packed_w0_w1,
+                packed_w2,
+                mappings=None if cache is None else (cache.mapping,),
+            )
             phase_observer("after-moe-compute-launch")
             if _shape(combine) != combine_shape:
                 raise RuntimeError(f"local combine produced {_shape(combine)}, expected {combine_shape}")
@@ -2086,7 +2142,7 @@ class Qwen38TTNNMoE:
             fast_outputs = ttnn.experimental.deepseek_moe_fast_reduce_nc_fused(
                 local_stack_tiled,
                 tile_routing.indices,
-                self.expert_mapping,
+                self.expert_mapping if cache is None else cache.mapping,
                 reduce_dim=0,
                 split_size=HIDDEN_SIZE,
                 cluster_axis=LOCAL_COMBINE_AXIS,
@@ -2665,6 +2721,7 @@ class Qwen38TTNNMoE:
             "local_sum": None,
             "output": None,
             "host_readback": None,
+            "cache_partial": None,
         }
 
         def release(name: str) -> None:
@@ -2754,6 +2811,13 @@ class Qwen38TTNNMoE:
                 observe("after-shared-partial")
             raise_deferred_phase_error()
 
+            if host_routed is not None and host_routed.cache is not None:
+                # M5 C1: the cached experts on the device. In a segmented capture this runs in the segment after the
+                # cut, i.e. while the host reads the readback and computes the missed experts.
+                cache = host_routed.cache
+                temporaries["cache_partial"] = self._routed_partial(
+                    temporaries["full_hidden"], routing, cache.w0_w1, cache.w2, phase_observer=None, cache=cache
+                )
             if host_routed is not None:
                 if routed_host is None:
                     # one device->host read of the gathered hidden and the routing, the host's routed sum
@@ -2807,6 +2871,13 @@ class Qwen38TTNNMoE:
                     )
                 else:
                     temporaries["local_sum"], temporaries["shared_partial"] = shared, None
+                if temporaries["cache_partial"] is not None:
+                    # M5 C1: the cached experts' partial joins the local sum (the all-reduce combines the cards)
+                    summed_local = ttnn.add(
+                        temporaries["local_sum"], temporaries["cache_partial"], memory_config=ttnn.DRAM_MEMORY_CONFIG
+                    )
+                    release_many("local_sum", "cache_partial")
+                    temporaries["local_sum"] = summed_local
             elif self.moe_post_fused:
                 release("shared_partial")
             else:
@@ -2932,6 +3003,7 @@ class Qwen38TTNNMoE:
             cleanup_failures: list[tuple[str, BaseException]] = []
             for name in (
                 "host_readback",
+                "cache_partial",
                 "output",
                 "local_sum",
                 "routed_partial",

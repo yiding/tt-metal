@@ -269,36 +269,55 @@ def test_stager_matches_the_c1_builder(mesh_device, cq_id):
     ring = live_ring_size(mesh_device)
     cache = routed_expert_cache(CACHE_ROOT / "caches", TP_SIZE, ring)
     contract = Qwen38MeshContract(tuple(int(d) for d in mesh_device.get_device_ids()))
-    layer, width = 33, 8
+    width = 8
     per = ec.experts_per_card(TP_SIZE)
-    cached = [3, 40, 77, 200, 255][: width] + [per + e for e in (1, 2, 130)][: (TP_SIZE - 1) * 8]
-    reference = build_expert_cache_slot(mesh_device, contract, cache, layer, cached, width)
+    # two layers uploaded in shared batches (one copy program covers both layers' slot tensors)
+    plan = {
+        33: [3, 40, 77, 200, 255] + [per + e for e in (1, 2, 130)][: (TP_SIZE - 1) * 8],
+        34: [0, 9] + [per + e for e in (5, 250, 255, 100)][: (TP_SIZE - 1) * 8],
+    }
+    references = {l: build_expert_cache_slot(mesh_device, contract, cache, l, c, width) for l, c in plan.items()}
     stager = ec.ExpertStager(mesh_device, cache, staged=4)
     rng = torch.Generator().manual_seed(1)
-    targets = [_random_slot_tensor(mesh_device, width, n, rng)[0] for n in ("w0_w1", "w2")]
+    targets = {l: tuple(_random_slot_tensor(mesh_device, width, n, rng)[0] for n in ("w0_w1", "w2")) for l in plan}
     try:
-        by_card = [[e for e in cached if ec.home_card(e, TP_SIZE) == d] for d in range(TP_SIZE)]
-        slots = [list(reversed(range(width)))[: len(c)] for c in by_card]  # permuted: highest slot first
-        # in batches of at most 4 per card
-        for start in range(0, max(len(c) for c in by_card), 4):
-            items = [(layer, e, slots[d][start + j]) for d in range(TP_SIZE) for j, e in enumerate(by_card[d][start : start + 4])]
-            pairs = stager.stage(items)
+        work = []  # (layer, card, local, expert, slot)
+        slots_of = {}
+        for l, cached in plan.items():
+            for d in range(TP_SIZE):
+                mine = [e for e in cached if ec.home_card(e, TP_SIZE) == d]
+                order = list(reversed(range(width))) if l == 33 else [2 * i + 1 for i in range(width // 2)]
+                for local, e in enumerate(mine):
+                    slots_of[(l, d, local)] = order[local]
+                    work.append((l, d, local, e, order[local]))
+        # batches: at most 4 per card per batch, layers interleaved
+        queue = {d: [w for w in work if w[1] == d] for d in range(TP_SIZE)}
+        while any(queue.values()):
+            batch = []
+            for d in range(TP_SIZE):
+                batch += queue[d][:4]
+                queue[d] = queue[d][4:]
+            pairs = stager.stage([(l, e, s) for l, _, _, e, s in batch])
             stager.write(max(len(p) for p in pairs), cq_id=cq_id)
             if cq_id == 1:
                 event = ttnn.record_event(mesh_device, cq_id=1)
                 ttnn.wait_for_event(0, event)
-            stager.copy(*targets, pairs)
-        for name, target, ref in zip(("w0_w1", "w2"), targets, (reference.w0_w1, reference.w2)):
-            run = expert_run_bytes(ring_size=ring)[name]
-            got, want = _shard_bytes(target), _shard_bytes(ref)
-            for d in range(TP_SIZE):
-                for local, e in enumerate(by_card[d]):  # the C1 slot holds card d's cached experts in id order
-                    s = slots[d][local]
-                    for b in range(ring):
-                        g = got[d][(b * width + s) * run : (b * width + s + 1) * run]
-                        w = want[d][(b * width + local) * run : (b * width + local + 1) * run]
-                        assert torch.equal(g, w), f"{name} card {d} expert {e} slot {s} bank {b}"
+            stager.copy(targets, pairs)
+        for l in plan:
+            ref = references[l]
+            for k, (name, refw) in enumerate((("w0_w1", ref.w0_w1), ("w2", ref.w2))):
+                run = expert_run_bytes(ring_size=ring)[name]
+                got, want = _shard_bytes(targets[l][k]), _shard_bytes(refw)
+                for d in range(TP_SIZE):
+                    mine = [e for e in plan[l] if ec.home_card(e, TP_SIZE) == d]
+                    for local, e in enumerate(mine):  # the C1 slot holds card d's cached experts in id order
+                        s = slots_of[(l, d, local)]
+                        for b in range(ring):
+                            g = got[d][(b * width + s) * run : (b * width + s + 1) * run]
+                            w = want[d][(b * width + local) * run : (b * width + local + 1) * run]
+                            assert torch.equal(g, w), f"layer {l} {name} card {d} expert {e} slot {s} bank {b}"
     finally:
         stager.close()
-        for t in (*targets, reference.w0_w1, reference.w2, reference.mapping, reference.owner):
-            ttnn.deallocate(t)
+        for l, ref in references.items():
+            for t in (*targets[l], ref.w0_w1, ref.w2, ref.mapping, ref.owner):
+                ttnn.deallocate(t)

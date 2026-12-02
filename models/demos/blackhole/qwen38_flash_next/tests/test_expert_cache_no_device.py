@@ -1,0 +1,196 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+
+"""No-device checks of the M5 C2 dynamic expert cache's host side (``ttnn/expert_cache.py``): the virtual ids and the
+never-local sentinel, the remap table, the policy against the step-0 simulator (``dynsim.run_global``), frozen and
+reset modes, an invalidated expert routed in the next pass, the configuration switch (default off)."""
+
+import importlib.util
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+
+from models.demos.blackhole.qwen38_flash_next.ttnn import expert_cache as ec
+from models.demos.blackhole.qwen38_flash_next.ttnn.moe import (
+    NOT_LOCAL_EXPERT,
+    expert_cache_mapping,
+    expert_cache_owner_rows,
+)
+
+TOOLS = Path(__file__).resolve().parents[1] / "tools" / "expert_cache_scoping"
+
+
+def _dynsim():
+    sys.path.insert(0, str(TOOLS))
+    try:
+        spec = importlib.util.spec_from_file_location("q38_dynsim", TOOLS / "dynsim.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+    finally:
+        sys.path.remove(str(TOOLS))
+
+
+@pytest.mark.parametrize("tp", [1, 2])
+@pytest.mark.parametrize("slots", [1, 128, 254, 255])
+def test_sentinel_is_never_local(tp, slots):
+    """The static cache mapping marks d*256 + [0, K) local to card d; every card's sentinel d*256+255 stays NOT_LOCAL
+    on every mapping row, even at K = 255, and no owner row marks it."""
+
+    if slots > ec.experts_per_card(tp):
+        pytest.skip("more slots than home experts")
+    virtual = ec.virtual_cached_ids(slots, tp)
+    mapping = expert_cache_mapping(virtual, tp)
+    owner = expert_cache_owner_rows(virtual, tp)
+    for d in range(tp):
+        sentinel = ec.sentinel_id(d)
+        assert sentinel % 256 == 255
+        assert (mapping[:, sentinel] == NOT_LOCAL_EXPERT).all()
+        assert int(owner[:, sentinel].sum()) == 0
+        for s in range(slots):
+            assert (mapping[:, d * 256 + s] == d).all()
+            assert int(owner[d, d * 256 + s]) == 1
+    # moe_compute's local slot is the rank among the ids marked local: the rank of d*256+s is s
+    for d in range(tp):
+        local = [v for v in range(512) if int(mapping[d, v]) == d]
+        assert local == [d * 256 + s for s in range(slots)]
+    with pytest.raises(ValueError):
+        ec.virtual_cached_ids(256, tp)
+
+
+def test_table_rows_roundtrip_and_misses():
+    tp = 2
+    slot_of = {0: 5, 255: 0, 256: 7, 511: 127}
+    row = ec.table_row(slot_of, tp)
+    assert row.dtype == np.uint16 and row.shape == (512,)
+    assert row[0] == 5 and row[255] == 0 and row[256] == 256 + 7 and row[511] == 256 + 127
+    # several uncached experts of one card all on that card's sentinel
+    assert set(row[[1, 2, 3, 254]].tolist()) == {255}
+    assert set(row[[257, 300, 510]].tolist()) == {511}
+    assert ec.cached_from_row(row, tp) == slot_of
+    assert ec.cached_from_row(ec.uncached_row(tp), tp) == {}
+    # all-hit / all-miss rows through the table
+    ids = np.array([[0, 255, 256, 511], [1, 2, 257, 258]])
+    remapped = row[ids]
+    assert ((remapped[0] % 256) != 255).all() and ((remapped[1] % 256) == 255).all()
+
+
+def _traffic(passes, layers, rows, seed):
+    rng = np.random.default_rng(seed)
+    weights = 1.0 / np.arange(1, 257) ** 1.1
+    weights /= weights.sum()
+    perm = {l: [rng.permutation(256), rng.permutation(256) + 256] for l in layers}
+    out = []
+    for k in range(passes):
+        arr = np.zeros((48, rows, 10), np.int16)
+        for l in layers:
+            for r in range(rows):
+                drift = (k // 50) % 3  # the hot set moves every 50 passes
+                card0 = perm[l][0][(rng.choice(256, 5, replace=False, p=weights) + drift * 17) % 256]
+                card1 = perm[l][1][(rng.choice(256, 5, replace=False, p=weights) + drift * 29) % 256]
+                arr[l, r] = np.concatenate([card0, card1])
+        out.append(arr)
+    return {"ids": out}
+
+
+@pytest.mark.parametrize("window,warm", [(8, True), (8, False), (0, True)])
+def test_policy_matches_dynsim_global(window, warm):
+    """Per pass and layer, the hits and the uploads equal dynsim.run_global's (TP2, two layers, a small cache that
+    evicts)."""
+
+    dynsim = _dynsim()
+    layers, frac = (3, 7), 0.0625
+    slots = int(round(frac * 256))
+    data = _traffic(300, layers, 5, seed=1)
+    warm_data = _traffic(100, layers, 5, seed=2) if warm else None
+    rule = f"w{window}" if window else "first"
+    budget = 2.5
+    if rule == "first":
+        pytest.skip("dynsim's 'first' orders by (row, k) slots; the policy's no-window form orders by frequency")
+    expected = dynsim.run_global(data, {str(l): frac for l in layers}, budget, rule, warm_data)
+    policy = ec.ExpertCachePolicy(
+        layers,
+        slots,
+        2,
+        budget=budget,
+        window=window,
+        warm={l: dynsim.static_rank(warm_data, l) for l in layers} if warm else None,
+    )
+    for k, arr in enumerate(data["ids"]):
+        for l in layers:
+            ex = np.unique(arr[l]).astype(np.int64)
+            hits = sum(int(e) in policy.layers[l].slot_of for e in ex)
+            assert hits == int(expected[l][0][k]), f"pass {k} layer {l}: hits {hits} vs dynsim {expected[l][0][k]}"
+            policy.observe(l, arr[l])
+        admissions = policy.end_pass()
+        for l in layers:
+            mine = sum(a.layer == l for a in admissions)
+            assert mine == int(expected[l][2][k]), f"pass {k} layer {l}: uploads {mine} vs dynsim {expected[l][2][k]}"
+        policy.close_pass_stats()
+    assert policy.total.admissions > 20 and policy.total.evictions > 0
+
+
+def test_frozen_and_reset_modes():
+    layers = (3,)
+    warm = {3: [list(range(0, 256)), list(range(256, 512))]}
+    data = _traffic(60, layers, 5, seed=3)
+    frozen = ec.ExpertCachePolicy(layers, 8, 2, budget=4.0, window=0, mode="frozen", warm=warm)
+    for arr in data["ids"]:
+        frozen.observe(3, arr[3])
+        assert frozen.end_pass() == []
+        frozen.close_pass_stats()
+    assert frozen.cached(3) == tuple(range(8)) + tuple(range(256, 264))
+    assert frozen.total.hits + frozen.total.misses > 0
+
+    lru = ec.ExpertCachePolicy(layers, 8, 2, budget=4.0, window=0, mode="reset", warm=warm)
+    for arr in data["ids"][:20]:
+        lru.observe(3, arr[3])
+        lru.end_pass()
+    assert lru.cached(3) != frozen.cached(3)
+    changes = lru.reset_to_warm()
+    assert lru.cached(3) == frozen.cached(3)
+    assert changes and all(lru.layers[3].slot_of[a.expert] == a.slot for a in changes)
+    assert np.array_equal(lru.table()[3], frozen.table()[3])
+
+
+def test_invalidated_expert_routed_next_pass():
+    """An evicted expert is a miss (its home sentinel) in the very next pass's table, and the expert that took its slot
+    maps to that slot."""
+
+    policy = ec.ExpertCachePolicy((5,), 2, 2, budget=8.0, window=0, warm={5: [[0, 1, 2], [256, 257]]})
+    assert policy.cached(5) == (0, 1, 256, 257)
+    # pass 0 routes 1 and 9 (9 misses); window 0 admits 9 at once, evicting the LRU expert of card 0 (expert 0? no:
+    # 1 was just touched, so 0)
+    policy.observe(5, np.array([[1, 9, 256, 257, 300, 301, 302, 303, 304, 305]]))
+    admissions = policy.end_pass()
+    nine = [a for a in admissions if a.expert == 9]
+    assert nine and nine[0].victim == 0
+    table = policy.table()
+    assert table[5, 0] == ec.sentinel_id(0)  # the evicted expert: a miss in pass 1
+    assert table[5, 9] == nine[0].slot  # card 0: virtual id = slot
+    assert table[5, 1] == policy.layers[5].slot_of[1]
+    # the remap of pass 1 for a row routing the evicted expert
+    row = table[5][np.array([0, 1, 9])]
+    assert row.tolist() == [255, policy.layers[5].slot_of[1], nine[0].slot]
+
+
+def test_config_default_off(monkeypatch):
+    for name in (ec.CACHE_ENV, ec.MODE_ENV, ec.LAYERS_ENV):
+        monkeypatch.delenv(name, raising=False)
+    assert ec.config_from_env() is None
+    monkeypatch.setenv(ec.CACHE_ENV, "off")
+    assert ec.config_from_env() is None
+    monkeypatch.setenv(ec.CACHE_ENV, "on")
+    config = ec.config_from_env()
+    assert config.slots == 128 and config.mode == "lru" and config.window == 8 and config.budget_mb == 16.0
+    assert abs(config.budget_experts - 16.0 / 2.7648) < 1e-9
+    monkeypatch.setenv(ec.MODE_ENV, "frozen")
+    monkeypatch.setenv(ec.LAYERS_ENV, "30-31,40")
+    config = ec.config_from_env()
+    assert config.mode == "frozen" and config.layers == (30, 31, 40)
+    monkeypatch.setenv(ec.MODE_ENV, "bogus")
+    with pytest.raises(ValueError):
+        ec.config_from_env()

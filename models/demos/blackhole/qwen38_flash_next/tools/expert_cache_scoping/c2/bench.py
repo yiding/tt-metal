@@ -63,56 +63,65 @@ def bench_upload(mesh):
 
     ring = live_ring_size(mesh)
     cache = routed_expert_cache(CACHE_ROOT / "caches", TP_SIZE, ring)
-    stager = ec.ExpertStager(mesh, cache, staged=8)
+    stager_threads = int(os.environ.get("Q38_STAGE_THREADS", "4"))
+    stager = ec.ExpertStager(mesh, cache, staged=8, threads=stager_threads)
     width = 128
     shapes = expert_slot_shapes(ring_size=ring, experts=width)
     configs = expert_weight_memory_configs(mesh, width)
-    slots = []
-    for name in ("w0_w1", "w2"):
-        t = ttnn.allocate_tensor_on_device(ttnn.Shape(list(shapes[name])), ttnn.bfloat4_b, ttnn.TILE_LAYOUT, mesh, getattr(configs, name))
-        _stamp_expert_sharded(t, mesh); slots.append(t)
+    LAYERS = 4  # target slot tensors for 4 layers (uploads spread over them)
+    slots = {}
+    for layer in range(LAYERS):
+        pair = []
+        for name in ("w0_w1", "w2"):
+            t = ttnn.allocate_tensor_on_device(ttnn.Shape(list(shapes[name])), ttnn.bfloat4_b, ttnn.TILE_LAYOUT, mesh, getattr(configs, name))
+            _stamp_expert_sharded(t, mesh); pair.append(t)
+        slots[layer] = tuple(pair)
     rng = np.random.default_rng(1)
     per = ec.experts_per_card(TP_SIZE)
     for cq in (0, 1):
         for n in (1, 2, 4, 6, 8):
             rec = {k: [] for k in ("stage", "write", "copy_enq", "sync_after_write", "sync_after_copy")}
-            for rep in range(12):
-                layer = int(rng.integers(0, 48))
-                items = []
+            for rep in range(14):
+                items, used = [], set()
                 for d in range(TP_SIZE):
-                    for j, e in enumerate(rng.choice(per, n, replace=False)):
-                        items.append((layer, int(e) + d * per, int(rng.integers(0, width))))
-                # unique slots per card
-                seen = set(); items = [it for it in items if not ((ec.home_card(it[1], TP_SIZE), it[2]) in seen or seen.add((ec.home_card(it[1], TP_SIZE), it[2])))]
+                    for e in rng.choice(per, n, replace=False):
+                        layer = int(rng.integers(0, LAYERS))
+                        s = int(rng.integers(0, width))
+                        while (d, layer, s) in used:
+                            s = int(rng.integers(0, width))
+                        used.add((d, layer, s))
+                        items.append((layer + int(rng.integers(0, 12)) * LAYERS, int(e) + d * per, s))
                 ttnn.synchronize_device(mesh)
                 t0 = time.perf_counter()
                 pairs = stager.stage(items)
+                pairs = [[(j, l % LAYERS, s) for j, l, s in p] for p in pairs]
                 t1 = time.perf_counter()
                 stager.write(max(len(p) for p in pairs), cq_id=cq)
                 t2 = time.perf_counter()
                 ttnn.synchronize_device(mesh)
                 t3 = time.perf_counter()
-                stager.copy(*slots, pairs)
+                stager.copy(slots, pairs)
                 t4 = time.perf_counter()
                 ttnn.synchronize_device(mesh)
                 t5 = time.perf_counter()
-                if rep >= 2:
+                if rep >= 4:
                     rec["stage"].append(t1 - t0); rec["write"].append(t2 - t1); rec["sync_after_write"].append(t3 - t1)
                     rec["copy_enq"].append(t4 - t3); rec["sync_after_copy"].append(t5 - t3)
-            print(json.dumps({"what": "upload", "cq": cq, "n_per_card": n,
+            print(json.dumps({"what": "upload", "cq": cq, "n_per_card": n, "threads": stager_threads,
                               **{k: round(float(np.median(v)) * 1e3, 4) for k, v in rec.items()}}), flush=True)
     stager.close()
-    for t in slots:
-        ttnn.deallocate(t)
+    for pair in slots.values():
+        for t in pair:
+            ttnn.deallocate(t)
 
 
 def main():
     ttnn.set_fabric_config(FABRIC_CONFIG["config"], FABRIC_CONFIG["reliability_mode"], None, FABRIC_CONFIG["fabric_tensix_config"])
     mesh = ttnn.open_mesh_device(ttnn.MeshShape(*MESH_SHAPE), l1_small_size=24576, num_command_queues=2, trace_region_size=4_000_000)
     try:
-        if "remap" in sys.argv[1:] or len(sys.argv) == 1:
+        if "remap" in sys.argv[1:]:
             bench_remap(mesh)
-        if "upload" in sys.argv[1:] or len(sys.argv) == 1:
+        if "upload" in sys.argv[1:]:
             bench_upload(mesh)
     finally:
         ttnn.close_mesh_device(mesh)

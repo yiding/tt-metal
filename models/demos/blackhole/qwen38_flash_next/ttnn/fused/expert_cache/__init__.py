@@ -30,7 +30,7 @@ TABLE_WIDTH = 512
 TABLE_PAGE_BYTES = TABLE_WIDTH * 2
 BF4_TILE_BYTES = 576
 COPY_CHUNK_BYTES = 23040  # 40 bf4 tiles; two per core
-COPY_CORES_MAX = 64
+COPY_CORES_PER_GROUP = 8
 
 
 def _core_of(tensor) -> ttnn.CoreCoord:
@@ -55,16 +55,26 @@ def remap_rows_of(indices) -> int:
     return rows
 
 
+REMAP_ROWS_PER_CORE = 16  # above one row tile the rows split over cores, 16 each
+
+
 def _remap_build(indices, table, out, layer):
     rows = remap_rows_of(indices)
-    core = _core_of(indices)
-    cores = ttnn.CoreRangeSet([ttnn.CoreRange(core, core)])
+    if rows <= fp.TILE:
+        core = _core_of(indices)
+        spans = [(core, 0, rows)]
+    else:
+        mesh = indices.device()
+        work = fp.split_work(rows, mesh, min(-(-rows // REMAP_ROWS_PER_CORE), 32))
+        spans = [(w.core, w.start, w.count) for w in work]
+    cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c, _, _ in spans])
     compile_args = []
     for tensor in (indices, table, out):
         compile_args.extend(fp.accessor_args(tensor))
-    runtime = [indices.buffer_address(), table.buffer_address(), out.buffer_address(), layer, rows]
-    kernel = fp.reader_kernel(REMAP_KERNEL, cores, compile_args, [(core, runtime)])
-    stage_bytes = TABLE_PAGE_BYTES + rows * 2 * 64
+    addresses = [indices.buffer_address(), table.buffer_address(), out.buffer_address(), layer]
+    kernel = fp.reader_kernel(REMAP_KERNEL, cores, compile_args, [(c, [*addresses, f, n]) for c, f, n in spans])
+    most = max(n for _, _, n in spans)
+    stage_bytes = TABLE_PAGE_BYTES + most * 2 * 64
     stage = ttnn.CBDescriptor(
         total_size=stage_bytes,
         core_ranges=cores,
@@ -111,73 +121,122 @@ def run_pages_of(tensor) -> int:
     return int(shape[3]) * (int(shape[4]) // fp.TILE) * (int(shape[5]) // fp.TILE)
 
 
-def _copy_program(sources, slot, pairs, mesh, cores_max):
-    """``pairs``: (staging tensor index, staged position j, slot s)."""
+def _copy_kernels(groups, mesh, cores_per_group: int, capacity: int):
+    """One device's program: per group ``(sources, slots, items)`` one kernel on its own ``cores_per_group`` cores
+    (the groups' core blocks follow each other in linear core order); ``items`` ``(t, j, slot tensor index, s)``.
+    Every core's runtime args are padded to ``capacity`` items: the program's shape depends only on the groups'
+    specs, so ``generic_op`` reuses one cached program and only the runtime args change."""
 
-    banks, staged = _shard_geometry(sources[0])
-    _, width = _shard_geometry(slot)
-    run = run_pages_of(slot)
-    items = [
-        (sources[t].buffer_address(), (b * staged + j) * run, (b * width + s) * run)
-        for t, j, s in pairs
-        for b in range(banks)
-    ]
-    work = fp.split_work(max(len(items), 1), mesh, max(1, min(len(items), cores_max)))
-    cores = fp.core_set(work)
-    compile_args = [run, BF4_TILE_BYTES, COPY_CHUNK_BYTES, *fp.accessor_args(sources[0]), *fp.accessor_args(slot)]
-    runtime = []
-    for w in work:
-        chunk = items[w.start : w.start + w.count] if items else []
-        args = [slot.buffer_address(), len(chunk)]
-        for item in chunk:
-            args.extend(item)
-        runtime.append((w.core, args))
-    kernel = fp.reader_kernel(COPY_KERNEL, cores, compile_args, runtime)
-    stage = ttnn.CBDescriptor(
-        total_size=2 * COPY_CHUNK_BYTES,
-        core_ranges=cores,
-        format_descriptors=[
-            ttnn.CBFormatDescriptor(buffer_index=0, data_format=ttnn.uint16, page_size=2 * COPY_CHUNK_BYTES)
-        ],
-    )
-    return fp.program_descriptor([kernel], [stage])
+    grid = mesh.compute_with_storage_grid_size()
+    kernels, cbs, base = [], [], 0
+    for sources, slots, pairs in groups:
+        banks, staged = _shard_geometry(sources[0])
+        _, width = _shard_geometry(slots[0])
+        run = run_pages_of(slots[0])
+        items = [
+            (sources[t].buffer_address(), (b * staged + j) * run, slots[k].buffer_address(), (b * width + s) * run)
+            for t, j, k, s in pairs
+            for b in range(banks)
+        ]
+        if len(items) > capacity * cores_per_group:
+            raise ValueError(f"expert_cache.slot_copy: {len(items)} items exceed {cores_per_group} x {capacity}")
+        per, extra = divmod(len(items), cores_per_group)
+        cores, runtime, at = [], [], 0
+        for i in range(cores_per_group):
+            n = per + (1 if i < extra else 0)
+            linear = base + i
+            core = ttnn.CoreCoord(linear // grid.y, linear % grid.y)
+            args = [n]
+            for item in items[at : at + n]:
+                args.extend(item)
+            args.extend([0] * (4 * (capacity - n)))
+            at += n
+            cores.append(core)
+            runtime.append((core, args))
+        base += cores_per_group
+        core_set = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cores])
+        compile_args = [run, BF4_TILE_BYTES, COPY_CHUNK_BYTES, *fp.accessor_args(sources[0]), *fp.accessor_args(slots[0])]
+        kernels.append(fp.reader_kernel(COPY_KERNEL, core_set, compile_args, runtime))
+        cbs.append(
+            ttnn.CBDescriptor(
+                total_size=2 * COPY_CHUNK_BYTES,
+                core_ranges=core_set,
+                format_descriptors=[
+                    ttnn.CBFormatDescriptor(buffer_index=0, data_format=ttnn.uint16, page_size=2 * COPY_CHUNK_BYTES)
+                ],
+            )
+        )
+    if base > grid.x * grid.y:
+        raise ValueError(f"expert_cache.slot_copy: {base} cores exceed the grid")
+    return fp.program_descriptor(kernels, cbs)
 
 
-def slot_copy(sources, slot, pairs_by_device: Sequence[Sequence[tuple]], *, cores_max: int = COPY_CORES_MAX):
-    """On device ``d`` (mesh column ``d``), copy staged experts into slots of ``slot``, on every DRAM bank.
-
-    ``sources``: one staging tensor or a list of them (one spec). ``pairs_by_device[d]``: ``(j, s)`` (staged position
-    ``j`` of ``sources[0]``) or ``(t, j, s)`` (position ``j`` of ``sources[t]``) -> slot ``s``. One mesh program
-    (per-device runtime args); returns ``slot``."""
+def _check_group(sources, slots, pairs_by_device, columns):
+    """``sources``: staging tensors (one spec); ``slots``: slot tensors (one spec); pairs ``(t, j, k, s)``: position
+    ``j`` of ``sources[t]`` -> slot ``s`` of ``slots[k]`` (``(j, s)`` / ``(t, j, s)`` short forms: ``t = k = 0``)."""
 
     if not isinstance(sources, (list, tuple)):
         sources = [sources]
+    if not isinstance(slots, (list, tuple)):
+        slots = [slots]
     banks, staged = _shard_geometry(sources[0])
-    slot_banks, width = _shard_geometry(slot)
+    slot_banks, width = _shard_geometry(slots[0])
     for source in sources:
-        if tuple(source.shape) != tuple(sources[0].shape):
-            raise ValueError("expert_cache.slot_copy: the staging tensors differ in shape")
-    if banks != slot_banks or tuple(sources[0].shape)[3:] != tuple(slot.shape)[3:]:
-        raise ValueError(f"expert_cache.slot_copy: staging {tuple(sources[0].shape)} and slot {tuple(slot.shape)} differ")
-    mesh = slot.device()
-    columns = int(mesh.shape[1])
+        if tuple(source.shape) != tuple(sources[0].shape) or source.memory_config() != sources[0].memory_config():
+            raise ValueError("expert_cache.slot_copy: the staging tensors differ in spec")
+    for slot in slots:
+        if tuple(slot.shape) != tuple(slots[0].shape) or slot.memory_config() != slots[0].memory_config():
+            raise ValueError("expert_cache.slot_copy: the slot tensors of one group differ in spec")
+    if banks != slot_banks or tuple(sources[0].shape)[3:] != tuple(slots[0].shape)[3:]:
+        raise ValueError(f"expert_cache.slot_copy: staging {tuple(sources[0].shape)} and slot {tuple(slots[0].shape)} differ")
     if len(pairs_by_device) != columns:
         raise ValueError(f"expert_cache.slot_copy: {len(pairs_by_device)} pair lists for {columns} devices")
     clean = []
     for pairs in pairs_by_device:
-        pairs = [(0, int(p[0]), int(p[1])) if len(p) == 2 else tuple(int(v) for v in p) for p in pairs]
-        if any(not (0 <= t < len(sources) and 0 <= j < staged and 0 <= s < width) for t, j, s in pairs):
-            raise ValueError(f"expert_cache.slot_copy: pairs {pairs} outside {len(sources)} x {staged} staged / width {width}")
-        if len({s for _, _, s in pairs}) != len(pairs):
-            raise ValueError(f"expert_cache.slot_copy: a slot is written twice in {pairs}")
-        clean.append(pairs)
-    if not any(clean):
-        return slot
+        full = []
+        for p in pairs:
+            p = tuple(int(v) for v in p)
+            full.append((0, p[0], 0, p[1]) if len(p) == 2 else (p[0], p[1], 0, p[2]) if len(p) == 3 else p)
+        if any(not (0 <= t < len(sources) and 0 <= j < staged and 0 <= k < len(slots) and 0 <= s < width) for t, j, k, s in full):
+            raise ValueError(f"expert_cache.slot_copy: pairs {full} outside the staging / slot tensors")
+        if len({(k, s) for _, _, k, s in full}) != len(full):
+            raise ValueError(f"expert_cache.slot_copy: a slot is written twice in {full}")
+        if len({(t, j) for t, j, _, _ in full}) != len(full):
+            raise ValueError(f"expert_cache.slot_copy: a staged expert is copied twice in {full}")
+        clean.append(full)
+    return list(sources), list(slots), clean
+
+
+def slot_copy_groups(groups, *, cores_per_group: int = COPY_CORES_PER_GROUP) -> None:
+    """Several copies in one mesh program: ``groups`` of ``(sources, slots, pairs_by_device)`` (see
+    :func:`_check_group`); each group one kernel. Per core capacity: every staged expert of the group on every bank."""
+
+    groups = list(groups)
+    if not groups:
+        return
+    mesh = groups[0][1][0].device() if isinstance(groups[0][1], (list, tuple)) else groups[0][1].device()
+    columns = int(mesh.shape[1])
+    checked = [_check_group(sources, slots, pairs, columns) for sources, slots, pairs in groups]
+    if not any(any(pairs) for _, _, pairs in checked):
+        return
+    capacity = max(-(-len(sources) * _shard_geometry(sources[0])[0] * _shard_geometry(sources[0])[1] // cores_per_group) for sources, _, _ in checked)
     mesh_program = ttnn.MeshProgramDescriptor()
-    for d, pairs in enumerate(clean):
+    for d in range(columns):
         coordinate = ttnn.MeshCoordinate(0, d)
-        mesh_program[ttnn.MeshCoordinateRange(coordinate, coordinate)] = _copy_program(
-            sources, slot, pairs, mesh, cores_max
+        mesh_program[ttnn.MeshCoordinateRange(coordinate, coordinate)] = _copy_kernels(
+            [(sources, slots, pairs[d]) for sources, slots, pairs in checked], mesh, cores_per_group, capacity
         )
-    fp.run_program([*sources, slot], mesh_program)
+    io = []  # a fixed tensor list per group shape (the addresses travel in the runtime args)
+    for sources, slots, _ in checked:
+        io.extend(sources)
+        io.append(slots[0])
+    fp.run_program(io, mesh_program)
+
+
+def slot_copy(sources, slot, pairs_by_device: Sequence[Sequence[tuple]], *, cores_per_group: int = COPY_CORES_PER_GROUP):
+    """On device ``d`` (mesh column ``d``), copy staged experts into slots of ``slot`` (one tensor or a list of one
+    spec), on every DRAM bank. ``pairs_by_device[d]``: ``(j, s)``, ``(t, j, s)`` or ``(t, j, k, s)``: position ``j``
+    of ``sources[t]`` -> slot ``s`` of ``slot[k]``. One mesh program (per-device runtime args); returns ``slot``."""
+
+    slot_copy_groups([(sources, slot, pairs_by_device)], cores_per_group=cores_per_group)
     return slot

@@ -3429,6 +3429,8 @@ class Qwen38TracedChain:
             chain.segment_replayer = segments_module.Qwen38SegmentReplayer(
                 mesh, cq_id=0, read_cq_id=read_cq, wake=resident_owner.wake, clock_ns=clock_ns
             )
+            if hasattr(resident_owner, "attach_replayer"):
+                resident_owner.attach_replayer(chain.segment_replayer)  # M5 C2: the expert cache's pass boundary
             marker("before-chat-segmented-captures")
             dram_before_captures = dram_allocated_per_bank()
             with resident_owner.segmented(recorder):

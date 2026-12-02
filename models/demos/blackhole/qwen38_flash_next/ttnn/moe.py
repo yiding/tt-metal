@@ -439,6 +439,34 @@ class Qwen38ExpertCacheSlot:
     mapping: Any
     cached: tuple[int, ...] = ()
     owner: Any = None
+    # M5 C2 (the dynamic cache, ``ttnn/expert_cache.py``): the ``[48, 512]`` remap table. With it, ``cached`` /
+    # ``mapping`` / ``owner`` are in virtual ids (``d * 256 + slot``) and the routing indices are remapped on the device
+    # (``fused.expert_cache.remap``) before ``moe_compute`` / ``moe_post`` read them; the host keeps the original ids.
+    table: Any = None
+    # assert mode: a persistent ``(1, 32, 10)`` DRAM copy of the layer's remapped indices (read by the host per pass)
+    debug: Any = None
+
+
+def expert_cache_remap_routing(routing, cache):
+    """M5 C2: ``routing`` with its indices (and per-tile indices) remapped through ``cache.table``'s row of
+    ``cache.layer``; returns ``(routing, owned tensors to free after the call)``. Scores pass through."""
+
+    from models.demos.blackhole.qwen38_flash_next.ttnn.fused import expert_cache as kernels
+
+    owned = []
+    indices = kernels.remap(routing.indices, cache.table, cache.layer)
+    owned.append(indices)
+    if cache.debug is not None and kernels.remap_rows_of(routing.indices) <= int(cache.debug.shape[-2]):
+        kernels.remap(routing.indices, cache.table, cache.layer, out=cache.debug)
+    tiles = None
+    if routing.tiles is not None:
+        tiles = []
+        for tile in routing.tiles:
+            remapped = kernels.remap(tile.indices, cache.table, cache.layer)
+            owned.append(remapped)
+            tiles.append(Qwen38TTNNRouting(scores=tile.scores, indices=remapped, tiles=None))
+        tiles = tuple(tiles)
+    return Qwen38TTNNRouting(scores=routing.scores, indices=indices, tiles=tiles), owned
 
 
 def expert_cache_owner_rows(cached: Sequence[int], tp_size: int = TP_SIZE) -> torch.Tensor:
@@ -2838,10 +2866,14 @@ class Qwen38TTNNMoE:
                 # cut, i.e. while the host reads the readback and computes the missed experts.
                 # The fused post form (moe_post with the cache's owner rows) returns shared (gated) + cached hits.
                 cache = host_routed.cache
+                cache_routing, remapped = routing, []
+                if cache.table is not None:
+                    # M5 C2: the routing in virtual ids (the readback above kept the original ids for the host)
+                    cache_routing, remapped = expert_cache_remap_routing(routing, cache)
                 if self.moe_post_fused and cache.owner is not None:
                     temporaries["local_sum"] = self._routed_local_sum(
                         temporaries["full_hidden"],
-                        routing,
+                        cache_routing,
                         cache.w0_w1,
                         cache.w2,
                         temporaries["shared_partial"],
@@ -2851,8 +2883,9 @@ class Qwen38TTNNMoE:
                     release("shared_partial")
                 else:
                     temporaries["cache_partial"] = self._routed_partial(
-                        temporaries["full_hidden"], routing, cache.w0_w1, cache.w2, phase_observer=None, cache=cache
+                        temporaries["full_hidden"], cache_routing, cache.w0_w1, cache.w2, phase_observer=None, cache=cache
                     )
+                _deallocate(*remapped)
             if host_routed is not None:
                 if routed_host is None:
                     # one device->host read of the gathered hidden and the routing, the host's routed sum

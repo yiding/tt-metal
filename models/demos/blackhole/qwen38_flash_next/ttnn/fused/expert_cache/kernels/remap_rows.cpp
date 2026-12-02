@@ -3,9 +3,10 @@
 //
 // M5 C2 expert cache: the routing indices remapped to the cache's virtual expert ids. Output row r, entry k is
 // table[layer][indices[r][k]] (the [48, 512] uint16 remap table, one 1 KB page per layer, read at run time: a table
-// rewritten between trace replays is seen by the next replay). One data-movement kernel on one core.
+// rewritten between trace replays is seen by the next replay). One data-movement kernel per core, rows
+// [first, first + rows).
 // Compile-time args: TensorAccessorArgs of indices, table, out.
-// Runtime args: 0 indices, 1 table, 2 out addresses, 3 layer (table page), 4 rows.
+// Runtime args: 0 indices, 1 table, 2 out addresses, 3 layer (table page), 4 first row, 5 rows.
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/circular_buffer.h"
@@ -24,7 +25,8 @@ void kernel_main() {
     const auto table = TensorAccessor(table_args, get_arg_val<uint32_t>(1));
     const auto out = TensorAccessor(out_args, get_arg_val<uint32_t>(2));
     const uint32_t layer = get_arg_val<uint32_t>(3);
-    const uint32_t rows = get_arg_val<uint32_t>(4);
+    const uint32_t first = get_arg_val<uint32_t>(4);
+    const uint32_t rows = get_arg_val<uint32_t>(5);
 
     CircularBuffer stage(cb_stage);
     stage.reserve_back(1);
@@ -36,7 +38,7 @@ void kernel_main() {
 
     noc_async_read(table.get_noc_addr(layer), table_l1, table_bytes);
     for (uint32_t r = 0; r < rows; ++r) {
-        noc_async_read(indices.get_noc_addr(r), in_l1 + r * in_pitch, top_k * 2);
+        noc_async_read(indices.get_noc_addr(first + r), in_l1 + r * in_pitch, top_k * 2);
     }
     noc_async_read_barrier();
     volatile tt_l1_ptr uint16_t* map = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(table_l1);
@@ -46,7 +48,7 @@ void kernel_main() {
         for (uint32_t k = 0; k < top_k; ++k) {
             dst[k] = map[src[k] & 511u];
         }
-        noc_async_write(out_l1 + r * out_pitch, out.get_noc_addr(r), top_k * 2);
+        noc_async_write(out_l1 + r * out_pitch, out.get_noc_addr(first + r), top_k * 2);
     }
     noc_async_write_barrier();
 }

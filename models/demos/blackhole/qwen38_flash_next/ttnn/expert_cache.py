@@ -83,6 +83,270 @@ def cached_from_row(row: np.ndarray, tp_size: int) -> dict[int, int]:
     return out
 
 
+# ---------------------------------------------------------------- configuration
+
+CACHE_ENV = "QWEN38_EXPERT_CACHE"  # off (default) | on | K (slots per card per cached layer; on = 128)
+MODE_ENV = "QWEN38_EXPERT_CACHE_MODE"  # lru (default) | frozen | reset
+BUDGET_ENV = "QWEN38_EXPERT_CACHE_BUDGET_MB"  # upload budget per device per pass (default 16)
+WINDOW_ENV = "QWEN38_EXPERT_CACHE_WINDOW"  # doorkeeper window in passes (default 8; 0 = admit every miss)
+LAYERS_ENV = "QWEN38_EXPERT_CACHE_LAYERS"  # cached layers (default: every offloaded backbone layer), "0-11,20" form
+WARM_ENV = "QWEN38_EXPERT_CACHE_SETS"  # the hot-set ranking JSON (warm start); unset: empty start
+ASSERT_ENV = "QWEN38_EXPERT_CACHE_ASSERT"  # 1: per pass, compare the host's hit/miss view with the device's
+STAGED_ENV = "QWEN38_EXPERT_CACHE_STAGED"  # staging positions (experts per card per upload batch, default 8)
+MODES = ("lru", "frozen", "reset")
+EXPERT_MB = 2.7648  # one expert's w0_w1 + w2 on its card at ring 8
+HALF_LIFE = 64.0  # passes: the decayed miss frequency that ranks candidates across layers (dynsim's)
+DECAY = 0.5 ** (1.0 / HALF_LIFE)
+LOG_EVERY = 256  # passes between serve-log counter lines
+
+
+@dataclass(frozen=True)
+class ExpertCacheConfig:
+    slots: int
+    mode: str = "lru"
+    budget_mb: float = 16.0
+    window: int = 8
+    layers: tuple[int, ...] | None = None  # None: every offloaded backbone layer
+    warm: str | None = None
+    assert_mode: bool = False
+    staged: int = 8
+
+    @property
+    def budget_experts(self) -> float:
+        """Upload credit per card per pass (experts)."""
+
+        return self.budget_mb / EXPERT_MB
+
+
+def config_from_env(environ=None) -> ExpertCacheConfig | None:
+    import os
+
+    from models.demos.blackhole.qwen38_flash_next.ttnn.hybrid import parse_resident_override
+
+    environ = os.environ if environ is None else environ
+    text = (environ.get(CACHE_ENV) or "").strip().lower()
+    if not text or text in ("0", "off", "none"):
+        return None
+    slots = 128 if text in ("1", "on") else int(text)
+    if not 1 <= slots <= MAX_SLOTS:
+        raise ValueError(f"{CACHE_ENV}: 1..{MAX_SLOTS} slots per card, got {text!r}")
+    mode = (environ.get(MODE_ENV) or "lru").strip().lower()
+    if mode not in MODES:
+        raise ValueError(f"{MODE_ENV} must be one of {MODES}, got {mode!r}")
+    layers = environ.get(LAYERS_ENV)
+    return ExpertCacheConfig(
+        slots=slots,
+        mode=mode,
+        budget_mb=float(environ.get(BUDGET_ENV) or 16.0),
+        window=int(environ.get(WINDOW_ENV) or 8),
+        layers=None if not layers else parse_resident_override(layers),
+        warm=environ.get(WARM_ENV) or None,
+        assert_mode=(environ.get(ASSERT_ENV) or "0").strip() == "1",
+        staged=int(environ.get(STAGED_ENV) or 8),
+    )
+
+
+def warm_ranks(path: str, layer: int, tp_size: int) -> list[list[int]]:
+    """Per card, the layer's home experts ranked hottest first (the hot-set ranking JSON's ``rank``)."""
+
+    import json
+
+    with open(path) as stream:
+        ranks = [int(e) for e in json.load(stream)["rank"][str(layer)]]
+    return [[e for e in ranks if home_card(e, tp_size) == d] for d in range(tp_size)]
+
+
+# ---------------------------------------------------------------- the policy (host only)
+
+
+@dataclass
+class Admission:
+    layer: int
+    expert: int
+    slot: int
+    victim: int | None  # the evicted expert (None: a free slot)
+
+
+class _LayerState:
+    def __init__(self, layer: int, slots: int, tp_size: int, warm: list[list[int]] | None) -> None:
+        self.layer, self.slots, self.tp_size = layer, slots, tp_size
+        self.warm = warm
+        self.slot_of: dict[int, int] = {}
+        self.expert_in = [[-1] * slots for _ in range(tp_size)]  # per card, slot -> expert (-1 free)
+        self.last = np.full(ROUTED_EXPERTS, -1e18)
+        self.miss_at = np.full(ROUTED_EXPERTS, -1e18)
+        self.freq = np.zeros(ROUTED_EXPERTS)
+        self.fill_warm()
+
+    def warm_assignment(self) -> dict[int, int]:
+        out = {}
+        if self.warm is not None:
+            for d in range(self.tp_size):
+                for slot, e in enumerate(self.warm[d][: self.slots]):
+                    out[int(e)] = slot
+        return out
+
+    def fill_warm(self) -> None:
+        """The warm contents (rank order: slot j holds the card's j-th hottest expert) and their LRU order."""
+
+        self.slot_of = {}
+        self.expert_in = [[-1] * self.slots for _ in range(self.tp_size)]
+        self.last[:] = -1e18
+        for e, slot in self.warm_assignment().items():
+            self.slot_of[e] = slot
+            self.expert_in[home_card(e, self.tp_size)][slot] = e
+            self.last[e] = -1e9 - slot  # the hottest is the most recent
+
+    def cached_mask(self, ex: np.ndarray) -> np.ndarray:
+        return np.fromiter((int(e) in self.slot_of for e in ex), dtype=bool, count=len(ex))
+
+    def admit(self, e: int, k: int) -> Admission:
+        d = home_card(e, self.tp_size)
+        row = self.expert_in[d]
+        victim = None
+        try:
+            slot = row.index(-1)
+        except ValueError:
+            occupants = np.asarray(row)
+            lasts = self.last[occupants]
+            victim = int(occupants[lasts == lasts.min()].min())  # the LRU expert; ties: the lowest id (dynsim's)
+            slot = row.index(victim)
+            del self.slot_of[victim]
+            self.last[victim] = -1e18
+        row[slot] = e
+        self.slot_of[e] = slot
+        self.last[e] = k
+        return Admission(self.layer, e, slot, victim)
+
+    def row(self) -> np.ndarray:
+        return table_row(self.slot_of, self.tp_size)
+
+
+@dataclass
+class PassStats:
+    hits: int = 0
+    misses: int = 0
+    admissions: int = 0
+    evictions: int = 0
+    upload_ms: float = 0.0
+
+
+class ExpertCachePolicy:
+    """The dynamic cache's decisions, host only (mirrors ``tools/expert_cache_scoping/dynsim.py`` ``run_global``):
+    LRU per card per layer, doorkeeper admission (an expert is admitted only if it already missed within ``window``
+    passes; 0 admits every miss), one upload credit per card (``budget`` experts per pass, capped at 4 passes' worth)
+    spent on the candidates of every layer ranked by their decayed miss frequency, warm start from ranked hot sets.
+
+    Per pass: :meth:`observe` each cached layer's routed ids (the host-routed readback), then :meth:`end_pass` returns
+    the admissions that serve the next pass (``frozen``: none)."""
+
+    def __init__(
+        self,
+        layers: Sequence[int],
+        slots: int,
+        tp_size: int,
+        *,
+        budget: float,
+        window: int = 8,
+        mode: str = "lru",
+        warm: dict[int, list[list[int]]] | None = None,
+    ) -> None:
+        if mode not in MODES:
+            raise ValueError(f"mode must be one of {MODES}, got {mode!r}")
+        if not 1 <= slots <= MAX_SLOTS or slots > experts_per_card(tp_size):
+            raise ValueError(f"{slots} slots per card: 1..{min(MAX_SLOTS, experts_per_card(tp_size))}")
+        self.slots, self.tp_size, self.mode = int(slots), int(tp_size), mode
+        self.budget, self.window = float(budget), int(window)
+        self.layers = {int(l): _LayerState(int(l), self.slots, self.tp_size, (warm or {}).get(int(l))) for l in layers}
+        self.k = 0  # passes ended
+        self.credit = [0.0] * self.tp_size
+        self.credit_max = 4.0 * max(self.budget, 1.0)
+        self._seen: dict[int, np.ndarray] = {}
+        self.current = PassStats()
+        self.total = PassStats()
+        self.passes_with_uploads = 0
+
+    def table(self) -> np.ndarray:
+        """The ``[48, 512]`` remap table of the current contents (uncached layers: every expert on its sentinel)."""
+
+        out = np.stack([uncached_row(self.tp_size)] * MOE_LAYERS)
+        for layer, state in self.layers.items():
+            out[layer] = state.row()
+        return out
+
+    def cached(self, layer: int) -> tuple[int, ...]:
+        return tuple(sorted(self.layers[layer].slot_of))
+
+    def observe(self, layer: int, ids) -> None:
+        """The routed expert ids (any shape) of cached layer ``layer`` in the current pass (one call per layer per
+        pass; a second call in the same pass adds to the first)."""
+
+        state = self.layers.get(int(layer))
+        if state is None:
+            return
+        ex = np.unique(np.asarray(ids, dtype=np.int64).reshape(-1))
+        previous = self._seen.get(int(layer))
+        self._seen[int(layer)] = ex if previous is None else np.union1d(previous, ex)
+
+    def end_pass(self) -> list[Admission]:
+        """Account the observed pass, touch the hits, rank the doorkeeper-admitted misses of every layer and spend
+        each card's credit; returns the admissions (they serve the next pass)."""
+
+        k = self.k
+        pool: list[list[tuple[float, int, int]]] = [[] for _ in range(self.tp_size)]
+        stats = self.current
+        for layer, ex in sorted(self._seen.items()):
+            state = self.layers[layer]
+            hit = state.cached_mask(ex)
+            stats.hits += int(hit.sum())
+            stats.misses += int((~hit).sum())
+            if self.mode == "frozen":
+                continue
+            state.last[ex[hit]] = k
+            state.freq *= DECAY
+            state.freq[ex] += 1.0
+            miss = ex[~hit]
+            if self.window > 0:
+                ok = (k - state.miss_at[miss]) <= self.window
+                state.miss_at[miss] = k
+                miss = miss[ok]
+            for e in miss.tolist():
+                pool[home_card(e, self.tp_size)].append((float(state.freq[e]), layer, int(e)))
+        self._seen = {}
+        admissions: list[Admission] = []
+        if self.mode != "frozen":
+            for d in range(self.tp_size):
+                self.credit[d] = min(self.credit[d] + self.budget, self.credit_max)
+                for _, layer, e in sorted(pool[d], reverse=True):
+                    if self.credit[d] < 1.0:
+                        break
+                    admissions.append(self.layers[layer].admit(e, k))
+                    self.credit[d] -= 1.0
+        stats.admissions += len(admissions)
+        stats.evictions += sum(a.victim is not None for a in admissions)
+        self.k += 1
+        return admissions
+
+    def reset_to_warm(self) -> list[Admission]:
+        """``reset`` mode at a request start: the warm contents back (frequencies and the doorkeeper's history kept, as
+        dynsim's reset); returns the slots whose expert changes (to re-upload)."""
+
+        changes = []
+        for layer, state in self.layers.items():
+            before = dict(state.slot_of)
+            state.fill_warm()
+            for e, slot in state.slot_of.items():
+                if before.get(e) != slot:
+                    changes.append(Admission(layer, e, slot, None))
+        return changes
+
+    def close_pass_stats(self) -> PassStats:
+        stats, self.current = self.current, PassStats()
+        for name in ("hits", "misses", "admissions", "evictions", "upload_ms"):
+            setattr(self.total, name, getattr(self.total, name) + getattr(stats, name))
+        return stats
+
+
 # ---------------------------------------------------------------- upload path
 
 
@@ -101,9 +365,10 @@ class ExpertStager:
     the host twins (position ``j`` of card ``d``: the ``j``-th expert homed on ``d``), :meth:`write` writes the first
     ``count`` positions whole (``copy_host_to_device_tensor`` on ``cq_id``; a mesh write covers every card, so cards
     with fewer experts carry an unused position), and :meth:`copy` moves each staged expert into its slot with
-    ``fused.expert_cache.slot_copy`` (DRAM to DRAM, on queue 0). ttnn has no partial DRAM write."""
+    ``fused.expert_cache.slot_copy_groups`` (DRAM to DRAM, one mesh program on queue 0). ttnn has no partial DRAM
+    write. The reads use ``preadv`` on the cache files (no mmap page faults) on a small thread pool."""
 
-    def __init__(self, mesh_device, cache, *, staged: int = 8) -> None:
+    def __init__(self, mesh_device, cache, *, staged: int = 8, threads: int = 4) -> None:
         import ttnn
 
         from models.demos.blackhole.qwen38_flash_next.ttnn.bf4 import (
@@ -148,9 +413,21 @@ class ExpertStager:
                 _stamp_expert_sharded(device, mesh_device)
                 position[name] = _StagedTensor(name, runs[name], host, views, device)
             self.positions.append(position)
+        self._memoryviews = [
+            {name: [memoryview(v.numpy()) for v in t.views] for name, t in position.items()} for position in self.positions
+        ]
+        self._pool = None
+        if threads > 1:
+            from concurrent.futures import ThreadPoolExecutor
 
-    def _source(self, layer: int, name: str):
-        from models.demos.blackhole.qwen38_flash_next.ttnn.bf4 import _readonly_bytes, moe_layer_key
+            self._pool = ThreadPoolExecutor(threads, thread_name_prefix="q38-expert-stage")
+
+    def _source(self, layer: int, name: str) -> tuple[int, int]:
+        """(file descriptor, data offset) of the pair cache's ``name`` file of flat MoE layer ``layer``."""
+
+        import os
+
+        from models.demos.blackhole.qwen38_flash_next.ttnn.bf4 import moe_layer_key
 
         key = (layer, name)
         src = self._sources.get(key)
@@ -159,33 +436,45 @@ class ExpertStager:
             record = self._records.get(layer)
             if record is None:
                 record = self._records[layer] = self.cache.verify_layer(namespace, index)
-            src = self._sources[key] = (
-                _readonly_bytes(self.cache._mmap(namespace, index, name)),
-                int(record.files[name]["data_offset"]),
-            )
+            path = self.cache.tensor_path(namespace, index, name)
+            src = self._sources[key] = (os.open(path, os.O_RDONLY), int(record.files[name]["data_offset"]))
         return src
 
-    def stage(self, items: Sequence[tuple[int, int, int]]) -> list[list[tuple[int, int]]]:
-        """``items``: ``(layer, expert, slot)``. Fill staging positions (card ``d``'s ``j``-th item at position ``j``)
-        and return per card the ``(position, slot)`` pairs; the caller writes ``max(len(pairs))`` positions."""
+    def _read_expert(self, d: int, j: int, layer: int, expert: int) -> None:
+        import os
 
         from models.demos.blackhole.qwen38_flash_next.ttnn.bf4 import expert_byte_runs
 
-        pairs: list[list[tuple[int, int]]] = [[] for _ in range(self.tp_size)]
+        for name, tensor in self.positions[j].items():
+            fd, offset = self._source(int(layer), name)
+            run, view = tensor.run, self._memoryviews[j][name][d]
+            spans = expert_byte_runs(
+                int(expert), ring_size=self.ring, data_offset=offset, name=name, shard_experts=self.cache.shard_experts
+            )
+            for bank, (start, size) in enumerate(spans):
+                got = os.preadv(fd, [view[bank * run : bank * run + size]], start)
+                if got != size:
+                    raise OSError(f"expert cache stage: short read of layer {layer} expert {expert} {name}")
+
+    def stage(self, items: Sequence[tuple[int, int, int]]) -> list[list[tuple[int, int, int]]]:
+        """``items``: ``(layer, expert, slot)``. Read each expert's bank runs from the pair cache files (``preadv``,
+        on ``threads`` threads) into a staging position (card ``d``'s ``j``-th item at position ``j``); returns per card
+        ``(position, layer, slot)``. The caller writes ``max(len(pairs))`` positions."""
+
+        pairs: list[list[tuple[int, int, int]]] = [[] for _ in range(self.tp_size)]
+        jobs = []
         for layer, expert, slot in items:
             d = home_card(expert, self.tp_size)
             j = len(pairs[d])
             if j >= self.staged:
                 raise ValueError(f"card {d}: more than {self.staged} experts staged")
-            for name, tensor in self.positions[j].items():
-                source, offset = self._source(int(layer), name)
-                run, view = tensor.run, tensor.views[d]
-                spans = expert_byte_runs(
-                    int(expert), ring_size=self.ring, data_offset=offset, name=name, shard_experts=self.cache.shard_experts
-                )
-                for bank, (start, size) in enumerate(spans):
-                    view[bank * run : bank * run + size] = source[start : start + size]
-            pairs[d].append((j, int(slot)))
+            pairs[d].append((j, int(layer), int(slot)))
+            jobs.append((d, j, int(layer), int(expert)))
+        if self._pool is None or len(jobs) < 2:
+            for job in jobs:
+                self._read_expert(*job)
+        else:
+            list(self._pool.map(lambda job: self._read_expert(*job), jobs))
         return pairs
 
     def write(self, count: int, cq_id: int = 0) -> None:
@@ -197,20 +486,457 @@ class ExpertStager:
             for tensor in position.values():
                 ttnn.copy_host_to_device_tensor(tensor.host, tensor.device, cq_id=cq_id)
 
-    def copy(self, w0_w1, w2, pairs_by_device: Sequence[Sequence[tuple[int, int]]]) -> None:
-        """Staging position ``j`` -> slot ``s`` for each card's ``(j, s)`` pairs, into the slot tensors of one layer
-        (queue 0). All pairs of one call target the same slot tensors."""
+    def copy(self, slots: dict, pairs_by_device: Sequence[Sequence[tuple[int, int, int]]]) -> None:
+        """Staging position ``j`` -> slot ``s`` of layer ``l``'s slot tensors for each card's ``(j, l, s)``, one mesh
+        program on queue 0. ``slots``: layer -> ``(w0_w1, w2)`` slot tensors."""
 
         from models.demos.blackhole.qwen38_flash_next.ttnn.fused import expert_cache as kernels
 
-        for name, target in (("w0_w1", w0_w1), ("w2", w2)):
+        layers = sorted({l for pairs in pairs_by_device for _, l, _ in pairs})
+        if not layers:
+            return
+        index = {layer: k for k, layer in enumerate(layers)}
+        groups = []
+        for n, name in enumerate(("w0_w1", "w2")):
             sources = [position[name].device for position in self.positions]
-            kernels.slot_copy(sources, target, [[(j, 0, s) for j, s in pairs] for pairs in pairs_by_device])
+            targets = [slots[layer][n] for layer in layers]
+            per_card = [[(j, 0, index[l], s) for j, l, s in pairs] for pairs in pairs_by_device]
+            groups.append((sources, targets, per_card))
+        kernels.slot_copy_groups(groups)
 
     def close(self) -> None:
         import ttnn
+
+        import os
 
         for position in self.positions:
             for tensor in position.values():
                 ttnn.deallocate(tensor.device)
         self.positions = []
+        for fd, _ in self._sources.values():
+            os.close(fd)
+        self._sources = {}
+        if self._pool is not None:
+            self._pool.shutdown()
+            self._pool = None
+
+
+# ---------------------------------------------------------------- the device-side cache
+
+
+def upload_slot_tensors(mesh_device, cache, layer: int, per_card: Sequence[Sequence[int]], width: int):
+    """``(w0_w1, w2)`` weight slots of ``width`` experts per card for flat MoE layer ``layer``, slot ``j`` of card
+    ``d`` holding ``per_card[d][j]`` (the rest zero), uploaded whole from the pair cache (the warm start)."""
+
+    import ttnn
+
+    from models.demos.blackhole.qwen38_flash_next.ttnn.bf4 import (
+        _host_tensor_bytes,
+        _readonly_bytes,
+        _stamp_expert_sharded,
+        expert_byte_runs,
+        expert_run_bytes,
+        expert_slot_shapes,
+        expert_weight_memory_configs,
+        live_ring_size,
+        moe_layer_key,
+    )
+
+    tp_size = int(mesh_device.shape[1])
+    ring = live_ring_size(mesh_device)
+    runs = expert_run_bytes(ring_size=ring)
+    namespace, index = moe_layer_key(layer)
+    record = cache.verify_layer(namespace, index)
+    shapes = expert_slot_shapes(ring_size=ring, experts=width)
+    configs = expert_weight_memory_configs(mesh_device, width)
+    out = []
+    for name, config in (("w0_w1", configs.w0_w1), ("w2", configs.w2)):
+        source = _readonly_bytes(cache._mmap(namespace, index, name))
+        offset = int(record.files[name]["data_offset"])
+        run = runs[name]
+        hosts = []
+        for d in range(tp_size):
+            host = ttnn.from_torch(torch.zeros(shapes[name], dtype=torch.bfloat16), dtype=ttnn.bfloat4_b, layout=ttnn.TILE_LAYOUT)
+            target = _host_tensor_bytes(host)
+            if len(per_card[d]) > width:
+                raise ValueError(f"layer {layer} card {d}: {len(per_card[d])} experts for {width} slots")
+            for local, expert in enumerate(per_card[d]):
+                if home_card(expert, tp_size) != d:
+                    raise ValueError(f"expert {expert} is not homed on card {d}")
+                spans = expert_byte_runs(
+                    int(expert), ring_size=ring, data_offset=offset, name=name, shard_experts=cache.shard_experts
+                )
+                for bank, (start, size) in enumerate(spans):
+                    at = (bank * width + local) * run
+                    target[at : at + size] = source[start : start + size]
+            hosts.append(host)
+        device_tensor = ttnn.allocate_tensor_on_device(
+            ttnn.Shape(list(shapes[name])), ttnn.bfloat4_b, ttnn.TILE_LAYOUT, mesh_device, config
+        )
+        _stamp_expert_sharded(device_tensor, mesh_device)
+        ttnn.copy_host_to_device_tensor(ttnn.from_host_shards(hosts, ttnn.MeshShape(1, tp_size)), device_tensor)
+        _stamp_expert_sharded(device_tensor, mesh_device)
+        out.append(device_tensor)
+    return tuple(out)
+
+
+class Qwen38ExpertCache:
+    """M5 C2: the dynamic expert cache of the hybrid TP1 / TP2 model (behind ``QWEN38_EXPERT_CACHE``, default off).
+
+    Device state: per cached layer a ``(w0_w1, w2)`` weight slot of ``K`` experts per card with the static virtual
+    mapping and ``moe_post`` owner rows (virtual ``d * 256 + [0, K)``), and one remap table ``[48, 512]`` uint16
+    (replicated, DRAM) the traced passes read through ``fused.expert_cache.remap``. Host state: the policy and the CPU
+    MoE's per-layer masks (the cached experts the CPU skips).
+
+    The pass protocol (the segment replayer's pass hook, :meth:`boundary`, before each decode pass is enqueued; the
+    host-routed cut's :meth:`observe` during it):
+    1. the previous pass's observations go to the policy, which returns admissions (LRU victims included);
+    2. blocking uploads, all on queue 0 behind the previous pass's segments: the experts' runs are staged, written
+       and copied into their slots (a victim's slot is overwritten only after every enqueued pass that could read it),
+       then the new table is written;
+    3. in the same host step the CPU masks of the changed layers switch to the new contents.
+    So every pass sees one table version on the device and the same version in the CPU masks; a slot is never read
+    while it is written (queue order). Prefill chunk traces read the same table and are no boundary: the cache does
+    not change while a prompt is prefilled (``boundary`` skips traces labelled prefill)."""
+
+    def __init__(self, mesh_device, mesh_contract, cache, cpu, layers: Sequence[int], config: ExpertCacheConfig) -> None:
+        import ttnn
+
+        from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import MESH_SHAPE, TensorPlacement
+        from models.demos.blackhole.qwen38_flash_next.ttnn.moe import (
+            Qwen38ExpertCacheSlot,
+            expert_cache_mapping,
+            expert_cache_owner_rows,
+            replicate_tensor_2d_mesh_mapper,
+        )
+
+        self.mesh_device = mesh_device
+        self.config = config
+        self.cpu = cpu
+        self.tp_size = int(mesh_device.shape[1])
+        self.layers = tuple(sorted(int(l) for l in layers))
+        warm = None
+        if config.warm:
+            warm = {l: warm_ranks(config.warm, l, self.tp_size) for l in self.layers}
+        self.policy = ExpertCachePolicy(
+            self.layers,
+            config.slots,
+            self.tp_size,
+            budget=config.budget_experts,
+            window=config.window,
+            mode=config.mode,
+            warm=warm,
+        )
+        self.stager = ExpertStager(mesh_device, cache, staged=config.staged)
+        self._table_np = self.policy.table()
+        self._table_host = ttnn.from_torch(
+            torch.from_numpy(self._table_np.astype(np.int32)),
+            dtype=ttnn.uint16,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            mesh_mapper=replicate_tensor_2d_mesh_mapper(mesh_device),
+        )
+        self.table = ttnn.from_torch(
+            torch.from_numpy(self._table_np.astype(np.int32)),
+            dtype=ttnn.uint16,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=mesh_device,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=replicate_tensor_2d_mesh_mapper(mesh_device),
+        )
+        virtual = virtual_cached_ids(config.slots, self.tp_size)
+        self.slots: dict[int, Any] = {}
+        self._owned: list[Any] = [self.table]
+        self.debug: dict[int, Any] = {}
+        for layer in self.layers:
+            state = self.policy.layers[layer]
+            per_card = [[-1] * 0 for _ in range(self.tp_size)]
+            for d in range(self.tp_size):
+                row = state.expert_in[d]
+                used = [e for e in row if e >= 0]
+                if used != row[: len(used)]:
+                    raise RuntimeError("the warm contents must fill the first slots")
+                per_card[d] = used
+            w0_w1, w2 = upload_slot_tensors(mesh_device, cache, layer, per_card, config.slots)
+            mapping = ttnn.from_torch(
+                expert_cache_mapping(virtual, self.tp_size),
+                device=mesh_device,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                dtype=ttnn.uint16,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                mesh_mapper=replicate_tensor_2d_mesh_mapper(mesh_device),
+            )
+            owner = ttnn.from_torch(
+                expert_cache_owner_rows(virtual, self.tp_size),
+                device=mesh_device,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                dtype=ttnn.uint16,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=MESH_SHAPE, dims=(None, 0)),
+            )
+            mesh_contract.validate_tensor(owner, placement=TensorPlacement.EXPERT_SHARDED, shard_dim=0)
+            debug = None
+            if config.assert_mode:
+                debug = ttnn.from_torch(
+                    torch.zeros((1, 32, 10), dtype=torch.int32),
+                    dtype=ttnn.uint16,
+                    layout=ttnn.ROW_MAJOR_LAYOUT,
+                    device=mesh_device,
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                    mesh_mapper=replicate_tensor_2d_mesh_mapper(mesh_device),
+                )
+                self.debug[layer] = debug
+                self._owned.append(debug)
+            self._owned += [w0_w1, w2, mapping, owner]
+            self.slots[layer] = Qwen38ExpertCacheSlot(
+                layer=layer,
+                experts=config.slots,
+                w0_w1=w0_w1,
+                w2=w2,
+                mapping=mapping,
+                cached=virtual,
+                owner=owner,
+                table=self.table,
+                debug=debug,
+            )
+            if cpu is not None:
+                cpu.set_layer_mask(layer, self.policy.cached(layer))
+        self._warm_copy_program()
+        # the pass the host is in and the table version its device remap reads (assert mode: what the device saw)
+        self._pass_rows: dict[int, np.ndarray] = {}
+        self._pending_reset = False
+        self.passes = 0
+        self.prefill_chunks = 0
+        self.policy_ms = 0.0
+        self.closed = False
+        self._log_window = PassStats()
+        self._log_passes = 0
+        self.assert_checks = 0
+        self.upload_checks = 0
+
+    # -- setup helpers
+
+    def _warm_copy_program(self) -> None:
+        """Compile the slot copy program now (program-cache misses are forbidden once the chain is warm): one copy of
+        an expert into its own warm slot (bitwise a no-op), or into an empty slot."""
+
+        import ttnn
+
+        layer = self.layers[0]
+        state = self.policy.layers[layer]
+        items = []
+        for d in range(self.tp_size):
+            row = state.expert_in[d]
+            slot = 0
+            expert = row[0] if row[0] >= 0 else d * experts_per_card(self.tp_size)
+            items.append((layer, expert, slot))
+        pairs = self.stager.stage(items)
+        self.stager.write(max(len(p) for p in pairs), cq_id=0)
+        self.stager.copy({layer: (self.slots[layer].w0_w1, self.slots[layer].w2)}, pairs)
+        if self.config.assert_mode:
+            self.upload_checks = 0
+            self._check_uploads(items[:1])  # compiles the read-back copy too (and checks the warm slot 0)
+        ttnn.synchronize_device(self.mesh_device)
+
+    # -- the per-pass protocol
+
+    def slot(self, layer: int):
+        return self.slots.get(int(layer))
+
+    def observe(self, layer: int, ids) -> None:
+        """A host-routed cut's routed ids (original ids) of ``layer`` in the current pass."""
+
+        if int(layer) in self.slots:
+            ids = np.asarray(ids)
+            self.policy.observe(layer, ids)
+            if self.config.assert_mode:
+                self._pass_rows[int(layer)] = ids.reshape(-1, 10).astype(np.int64)
+
+    def note_prefill(self) -> None:
+        self.prefill_chunks += 1
+        if self.config.mode == "reset":
+            self._pending_reset = True
+
+    def boundary(self, trace=None) -> None:
+        """Before a decode pass is enqueued (no host-routed cut outstanding)."""
+
+        import time
+
+        if self.closed:
+            return
+        if trace is not None and "prefill" in str(getattr(trace, "label", "")):
+            self.note_prefill()
+            return
+        if self.config.assert_mode and self._pass_rows:
+            self._check_device_view()
+        stats = self.policy.current
+        started = time.perf_counter()
+        admissions = self.policy.end_pass()
+        if self._pending_reset:
+            admissions = admissions + self.policy.reset_to_warm()
+            self._pending_reset = False
+        decided = time.perf_counter()
+        self.policy_ms += (decided - started) * 1e3
+        if admissions:
+            self._apply(admissions)
+            stats.upload_ms += (time.perf_counter() - decided) * 1e3
+            self.policy.passes_with_uploads += 1
+        closed = self.policy.close_pass_stats()
+        self.passes += 1
+        self._log(closed)
+
+    def _apply(self, admissions: list[Admission]) -> None:
+        """Upload the admitted experts into their slots and switch the table and the CPU masks (blocking, queue 0)."""
+
+        import ttnn
+
+        # the last admission of a (layer, card, slot) wins (an expert admitted then evicted in one pass is skipped)
+        final: dict[tuple[int, int, int], int] = {}
+        for a in admissions:
+            final[(a.layer, home_card(a.expert, self.tp_size), a.slot)] = a.expert
+        items = [(layer, expert, slot) for (layer, _, slot), expert in final.items()
+                 if self.policy.layers[layer].slot_of.get(expert) == slot]
+        staged = self.stager.staged
+        by_card: list[list[tuple[int, int, int]]] = [[] for _ in range(self.tp_size)]
+        for item in items:
+            by_card[home_card(item[1], self.tp_size)].append(item)
+        batches = max((len(b) + staged - 1) // staged for b in by_card) if items else 0
+        for batch in range(batches):
+            chunk = [item for b in by_card for item in b[batch * staged : (batch + 1) * staged]]
+            pairs = self.stager.stage(chunk)
+            self.stager.write(max(len(p) for p in pairs), cq_id=0)
+            self.stager.copy({l: (self.slots[l].w0_w1, self.slots[l].w2) for l in {i[0] for i in chunk}}, pairs)
+            if self.config.assert_mode:
+                self._check_uploads(chunk)
+        changed = sorted({a.layer for a in admissions})
+        table = self.policy.table()
+        self._table_np[changed] = table[changed]
+        self._write_table()
+        if self.cpu is not None:
+            for layer in changed:
+                self.cpu.set_layer_mask(layer, self.policy.cached(layer))
+
+    def _write_table(self) -> None:
+        import ttnn
+
+        from models.demos.blackhole.qwen38_flash_next.ttnn.bf4 import _writable_bytes
+
+        for d in range(self.tp_size):
+            view = _writable_bytes(np.from_dlpack(self._table_host.host_buffer().get_shard(ttnn.MeshCoordinate(0, d))))
+            view.view(torch.int16)[:] = torch.from_numpy(self._table_np.astype(np.int16).reshape(-1))
+        ttnn.copy_host_to_device_tensor(self._table_host, self.table, cq_id=0)
+
+    # -- assert mode
+
+    def _check_device_view(self) -> None:
+        """The pass just run: each observed layer's device remap (its debug copy) must equal the host's table applied
+        to the original ids, and its hits the host's hits."""
+
+        import ttnn
+
+        table = self._table_np
+        for layer, ids in self._pass_rows.items():
+            rows = ids.shape[0]
+            device = ttnn.to_torch(ttnn.get_device_tensors(self.debug[layer])[0]).reshape(-1, 10)[:rows].to(torch.int64) & 0xFFFF
+            expected = torch.from_numpy(table[layer].astype(np.int64)[ids])
+            if not torch.equal(device, expected):
+                bad = int((device != expected).sum())
+                raise RuntimeError(
+                    f"expert cache assert: layer {layer} pass {self.passes}: the device remap differs from the host's "
+                    f"table in {bad} of {device.numel()} entries"
+                )
+            for other in ttnn.get_device_tensors(self.debug[layer])[1:]:
+                if not torch.equal(ttnn.to_torch(other).reshape(-1, 10)[:rows].to(torch.int64) & 0xFFFF, device):
+                    raise RuntimeError(f"expert cache assert: layer {layer}: the cards' remaps differ")
+            device_hits = int(((device % CARD_SPAN) != SENTINEL_SLOT).sum())
+            host_hits = int(sum(int(e) in self.policy.layers[layer].slot_of for e in ids.reshape(-1)))
+            if device_hits != host_hits:
+                raise RuntimeError(f"expert cache assert: layer {layer}: device hits {device_hits} vs host {host_hits}")
+            self.assert_checks += 1
+        self._pass_rows = {}
+
+    def _check_uploads(self, chunk) -> None:
+        """Read one uploaded slot back (slot -> staging position 0 with the copy kernel, then to the host) and compare
+        it with the pair cache's bytes of the expert."""
+
+        import ttnn
+
+        from models.demos.blackhole.qwen38_flash_next.ttnn.bf4 import _writable_bytes, expert_byte_runs
+        from models.demos.blackhole.qwen38_flash_next.ttnn.fused import expert_cache as kernels
+
+        layer, expert, slot = chunk[self.upload_checks % len(chunk)]
+        d = home_card(expert, self.tp_size)
+        position = self.stager.positions[0]
+        for k, name in enumerate(("w0_w1", "w2")):
+            target = position[name].device
+            pairs = [[] for _ in range(self.tp_size)]
+            pairs[d] = [(0, slot, 0, 0)]
+            source = self.slots[layer].w0_w1 if k == 0 else self.slots[layer].w2
+            kernels.slot_copy_groups([([source], [target], pairs)], cores_per_group=kernels.COPY_CORES_PER_GROUP)
+            host = ttnn.from_device(target)
+            got = _writable_bytes(np.from_dlpack(host.host_buffer().get_shard(ttnn.MeshCoordinate(0, d))))
+            fd, offset = self.stager._source(layer, name)
+            import os
+
+            run = position[name].run
+            for bank, (start, size) in enumerate(
+                expert_byte_runs(expert, ring_size=self.stager.ring, data_offset=offset, name=name, shard_experts=self.stager.cache.shard_experts)
+            ):
+                want = os.pread(fd, size, start)
+                if bytes(got[bank * run : bank * run + size].numpy().tobytes()) != want:
+                    raise RuntimeError(f"expert cache assert: layer {layer} expert {expert} slot {slot} {name} bank {bank}")
+        self.upload_checks += 1
+
+    # -- reporting
+
+    def _log(self, stats: PassStats) -> None:
+        w = self._log_window
+        for name in ("hits", "misses", "admissions", "evictions", "upload_ms"):
+            setattr(w, name, getattr(w, name) + getattr(stats, name))
+        self._log_passes += 1
+        if self._log_passes >= LOG_EVERY:
+            from loguru import logger
+
+            n = self._log_passes
+            seen = max(1, w.hits + w.misses)
+            logger.info(
+                f"expert cache: {n} passes: per pass hits {w.hits / n:.1f} misses {w.misses / n:.1f} "
+                f"(hit {w.hits / seen:.3f}) admissions {w.admissions / n:.2f} evictions {w.evictions / n:.2f} "
+                f"upload {w.upload_ms / n:.3f} ms; total passes {self.passes} prefill chunks {self.prefill_chunks}"
+            )
+            self._log_window, self._log_passes = PassStats(), 0
+
+    def summary(self) -> dict[str, Any]:
+        t = self.policy.total
+        seen = max(1, t.hits + t.misses)
+        return {
+            "layers": list(self.layers),
+            "slots": self.config.slots,
+            "mode": self.config.mode,
+            "budget_mb": self.config.budget_mb,
+            "window": self.config.window,
+            "warm": self.config.warm,
+            "passes": self.passes,
+            "prefill_chunks": self.prefill_chunks,
+            "policy_ms": self.policy_ms,
+            "hits": t.hits,
+            "misses": t.misses,
+            "hit_rate": t.hits / seen,
+            "admissions": t.admissions,
+            "evictions": t.evictions,
+            "upload_ms": t.upload_ms,
+            "passes_with_uploads": self.policy.passes_with_uploads,
+            "assert_checks": self.assert_checks,
+            "upload_checks": self.upload_checks,
+        }
+
+    def close(self) -> None:
+        import ttnn
+
+        if self.closed:
+            return
+        self.closed = True
+        self.stager.close()
+        for tensor in self._owned:
+            ttnn.deallocate(tensor)
+        self._owned = []
+        self.slots = {}

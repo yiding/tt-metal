@@ -678,6 +678,11 @@ class Qwen38SegmentReplayer:
         self.cut_trace_kernel: Callable[[], tuple[int, int]] | None = None
         self._trace_pending: list[int] | None = None
         self._enqueued_ns = 0
+        # M5 C2: called as ``hook(trace)`` before a trace with host-routed cuts is replayed from its first segment
+        # while no other replay is running on this replayer (so no host-routed cut is outstanding): the expert
+        # cache's pass boundary (``expert_cache.Qwen38ExpertCache.boundary``)
+        self.pass_hooks: list[Callable[[Qwen38SegmentedTrace], None]] = []
+        self._depth = 0
 
     def run(
         self, trace: Qwen38SegmentedTrace, start: int = 0, *, between: Callable[[], None] | None = None
@@ -699,6 +704,17 @@ class Qwen38SegmentReplayer:
         segments = len(trace.trace_ids)
         if not 0 <= start < segments:
             raise Qwen38SegmentError(f"segmented trace {trace.label!r}: cursor {start} outside [0, {segments})")
+        if start == 0 and self._depth == 0 and self.pass_hooks and trace.host_routed_cuts:
+            for hook in self.pass_hooks:
+                hook(trace)
+        self._depth += 1
+        try:
+            return self._run(trace, start, between)
+        finally:
+            self._depth -= 1
+
+    def _run(self, trace: Qwen38SegmentedTrace, start: int, between: Callable[[], None] | None) -> int:
+        segments = len(trace.trace_ids)
         counters = self.counters
         counters.runs += 1
         index = start

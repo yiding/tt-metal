@@ -112,6 +112,8 @@ MTP_TRACE_FORMS = ("fused", "split", "sampled")
 EXPERT_CACHE_ENV = "QWEN38_EXPERT_CACHE_PROTO"
 EXPERT_CACHE_SETS_ENV = "QWEN38_EXPERT_CACHE_SETS"
 EXPERT_CACHE_WIDTHS = (32, 64, 128, 256)
+# M5 C2: the dynamic cache's policy sees the decode passes' routing only (a prefill chunk's rows would flood the LRU)
+EXPERT_CACHE_OBSERVE_ROWS = 32
 
 
 def expert_cache_from_env(environ=None) -> dict[int, int]:
@@ -131,6 +133,14 @@ def expert_cache_from_env(environ=None) -> dict[int, int]:
             )
         result[layer] = width
     return result
+
+
+def expert_cache_config_from_env(environ=None):
+    """M5 C2: the dynamic cache's configuration (``QWEN38_EXPERT_CACHE``; None: off, the default)."""
+
+    from models.demos.blackhole.qwen38_flash_next.ttnn.expert_cache import config_from_env
+
+    return config_from_env(environ)
 
 
 def expert_cache_hot_sets(path, layer: int, width: int, tp_size: int = TP_SIZE) -> tuple[int, ...]:
@@ -487,12 +497,19 @@ class Qwen38HybridHostRouted:
         self.owner = owner
 
     def __call__(self, layer: int, hidden, indices, scores, out=None):
+        cache = self.owner.expert_cache
+        if cache is not None and int(indices.shape[0]) <= EXPERT_CACHE_OBSERVE_ROWS:
+            cache.observe(layer, indices.numpy() if hasattr(indices, "numpy") else indices)
         return self.owner._routed(layer, hidden, indices, scores, out=out)
 
     def packed(self, layer: int, bits, rows: int, out, during=None) -> torch.Tensor:
         routed = self.owner.routed
         if routed is None:
             raise RuntimeError(f"MoE layer {layer} is offloaded but no CPU MoE is mapped")
+        cache = self.owner.expert_cache
+        if cache is not None and rows <= EXPERT_CACHE_OBSERVE_ROWS:
+            # M5 C2: the pass's routed ids (original ids: the readback precedes the device's remap) feed the policy
+            cache.observe(layer, readback_expert_ids(bits, rows).numpy())
         return packed_host_routed(routed, layer, bits, rows, out, during=during)
 
 
@@ -526,6 +543,8 @@ class Qwen38HybridExperts:
         self.serve_mtp = False
         # M5 C1: the expert cache prototype's slots ({flat layer: Qwen38ExpertCacheSlot})
         self.caches: dict[int, Qwen38ExpertCacheSlot] = {}
+        # M5 C2: the dynamic expert cache (``QWEN38_EXPERT_CACHE``; None: off)
+        self.expert_cache = None
 
     def _routed(self, layer: int, hidden, indices, scores, out=None):
         if self.routed is None:
@@ -578,6 +597,11 @@ class Qwen38HybridExperts:
         wanted = expert_cache_from_env()
         if wanted:
             self._place_expert_caches(plan, wanted)
+        dynamic = expert_cache_config_from_env()
+        if dynamic is not None:
+            if wanted:
+                raise RuntimeError(f"{EXPERT_CACHE_ENV} (the C1 prototype) and the dynamic cache are exclusive")
+            self._place_dynamic_cache(plan, dynamic)
         self.plan = plan
         self.place_seconds = time.monotonic() - started
         return plan
@@ -600,6 +624,30 @@ class Qwen38HybridExperts:
                 self.mesh_device, self.mesh_contract, self.cache, layer, cached, width
             )
             self.cpu.set_layer_mask(layer, cached)
+
+    def _place_dynamic_cache(self, plan, config) -> None:
+        """M5 C2: the dynamic cache on the offloaded backbone layers (or the configured ones, all offloaded)."""
+
+        from models.demos.blackhole.qwen38_flash_next.ttnn.expert_cache import Qwen38ExpertCache
+
+        offloaded = [l for l in plan.offloaded if l < BACKBONE_MOE_LAYERS]
+        layers = offloaded if config.layers is None else list(config.layers)
+        resident = [l for l in layers if l not in offloaded]
+        if resident:
+            raise RuntimeError(f"expert cache layers {resident} are resident in this plan")
+        if not layers:
+            return
+        if self.cpu is None:
+            raise RuntimeError("the expert cache needs the CPU MoE of the offloaded layers")
+        self.expert_cache = Qwen38ExpertCache(
+            self.mesh_device, self.mesh_contract, self.cache, self.cpu, layers, config
+        )
+
+    def attach_replayer(self, replayer) -> None:
+        """M5 C2: the cache's pass boundary runs before each decode pass ``replayer`` replays."""
+
+        if self.expert_cache is not None and self.expert_cache.boundary not in replayer.pass_hooks:
+            replayer.pass_hooks.append(self.expert_cache.boundary)
 
     def place_from_budget(
         self,
@@ -636,6 +684,7 @@ class Qwen38HybridExperts:
             "place_seconds": None if self.place_seconds is None else round(self.place_seconds, 2),
             "cpu_threads": None if self.cpu is None else self.cpu.threads,
             "expert_cache": {str(layer): slot.experts for layer, slot in sorted(getattr(self, "caches", {}).items())},
+            "dynamic_expert_cache": None if self.expert_cache is None else self.expert_cache.summary(),
             "cache_root": str(self.cache.root),
         }
 
@@ -672,6 +721,8 @@ class Qwen38HybridExperts:
             self.cpu.wake()  # the workers spin again while the device runs up to this layer's readback
         with self.resident_set.layer(layer_index, namespace=namespace) as packed:
             slot = getattr(self, "caches", {}).get(moe_layer_number(namespace, layer_index))
+            if slot is None and self.expert_cache is not None:
+                slot = self.expert_cache.slot(moe_layer_number(namespace, layer_index))
             if slot is not None and isinstance(packed[0], Qwen38HostRoutedExperts):
                 packed = (replace(packed[0], cache=slot), packed[1])
             if self._recorder is not None and isinstance(packed[0], Qwen38HostRoutedExperts):
@@ -714,6 +765,12 @@ class Qwen38HybridExperts:
             for tensor in (slot.w0_w1, slot.w2, slot.mapping, slot.owner):
                 ttnn.deallocate(tensor)
         getattr(self, "caches", {}).clear()
+        if getattr(self, "expert_cache", None) is not None:
+            from loguru import logger
+
+            logger.info(f"expert cache summary: {self.expert_cache.summary()}")
+            self.expert_cache.close()
+            self.expert_cache = None
         self.resident_set.close()
         if self.cpu is not None:
             self.cpu.close()

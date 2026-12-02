@@ -754,6 +754,7 @@ class Qwen38ExpertCache:
         self._observed: set[int] = set()
         self._plan = None
         self.early = config.stage == "early"
+        self._last_layer = max(self.layers)
         self._stage_trace = os.environ.get(STAGE_TRACE_ENV) or None
         self._parts_ms = dict.fromkeys(("stage", "write", "copy", "table", "masks"), 0.0)  # boundary host ms, per log
         from concurrent.futures import ThreadPoolExecutor
@@ -810,7 +811,9 @@ class Qwen38ExpertCache:
         if self.config.assert_mode:
             self._pass_rows[layer] = ids.reshape(-1, 10).astype(np.int64)
         self._observed.add(layer)
-        if self.early and self._plan is None and len(self._observed) == len(self.layers):
+        # the pass's last cached layer (in layer order) closes it; a set-complete rule would drift by a layer for good
+        # once a pass observes a partial set (e.g. a prefill chunk's rows, which the boundary does not close)
+        if self.early and self._plan is None and layer == self._last_layer:
             self._decide(background=True)
 
     def note_prefill(self) -> None:

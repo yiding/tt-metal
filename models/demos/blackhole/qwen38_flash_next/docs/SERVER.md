@@ -108,6 +108,9 @@ distribution and accepts them with speculative sampling (D21; `QWEN38_MTP_SAMPLE
 argmax drafts with point-mass acceptance; requests with logprobs, penalties or top_k > 32 keep argmax drafts
 either way). With the sampled drafts, `QWEN38_MTP_SPEC_DEVICE_ACCEPT` (D26; default on since D31, `=0` off) decides
 those split passes on the device instead of the host; requests its planner refuses stay host-decided.
+The split verify's candidate rows (head, tail, draft; at seqs 2 the batch's) come from the greedy_tail scan's
+per-row candidate lists instead of `ttnn.topk` (D32, `QWEN38_MTP_FUSED_CANDIDATES`; default on since D34, `=0` keeps
+the topk chain), ~2.5 ms less device time per sampled pass at B=1 and ~3.3 ms per batch pass at B=2, same tokens.
 `QWEN38_MTP_DEVICE_ACCEPT=1` (default off; needs the split verify) adds a form whose acceptance runs on the device.
 MTP servers sample on the host, so `--device-sampler` with `--mtp` is refused. `--mtp-gdn-anchor layer0` re-anchors layer 0's GDN state from the 1-row recurrence. The open checks the
 chain's DRAM growth against the admission's estimate (`/health.mtp.admission`). `QWEN38_MTP_SAMPLED`,

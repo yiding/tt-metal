@@ -500,7 +500,10 @@ class Qwen38HybridHostRouted:
         cache = self.owner.expert_cache
         if cache is not None and int(indices.shape[0]) <= EXPERT_CACHE_OBSERVE_ROWS:
             cache.observe(layer, indices.numpy() if hasattr(indices, "numpy") else indices)
-        return self.owner._routed(layer, hidden, indices, scores, out=out)
+        result = self.owner._routed(layer, hidden, indices, scores, out=out)
+        if cache is not None:
+            cache.routed_done(layer)  # after the CPU kernel: the early decision's staging must not contend with it
+        return result
 
     def packed(self, layer: int, bits, rows: int, out, during=None) -> torch.Tensor:
         routed = self.owner.routed
@@ -510,7 +513,10 @@ class Qwen38HybridHostRouted:
         if cache is not None and rows <= EXPERT_CACHE_OBSERVE_ROWS:
             # M5 C2: the pass's routed ids (original ids: the readback precedes the device's remap) feed the policy
             cache.observe(layer, readback_expert_ids(bits, rows).numpy())
-        return packed_host_routed(routed, layer, bits, rows, out, during=during)
+        result = packed_host_routed(routed, layer, bits, rows, out, during=during)
+        if cache is not None:
+            cache.routed_done(layer)  # after the CPU kernel: the early decision's staging must not contend with it
+        return result
 
 
 class Qwen38HybridExperts:
@@ -520,6 +526,8 @@ class Qwen38HybridExperts:
     Construct it as the builder's ``expert_backend`` (:func:`hybrid_expert_backend`); it is placed once with
     :meth:`place` (the builder does it after the dense build, or the chat chain after its states are allocated, on the
     measured free DRAM)."""
+
+    expert_cache = None  # M5 C2 dynamic cache (set by place(); the class default covers owners built without it)
 
     def __init__(self, cache: Qwen38BF4GroupCache, mesh_device, mesh_contract: Qwen38MeshContract) -> None:
         if TP_SIZE == 4:

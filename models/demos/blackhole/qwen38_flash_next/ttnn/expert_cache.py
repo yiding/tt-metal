@@ -799,9 +799,8 @@ class Qwen38ExpertCache:
         return self.slots.get(int(layer))
 
     def observe(self, layer: int, ids) -> None:
-        """A host-routed cut's routed ids (original ids) of ``layer`` in the current pass. Once every cached layer of
-        the pass is observed (its last cut), the next pass's admissions are decided and the first upload batch is
-        staged on a background thread (``early`` staging), so the pass boundary only writes, copies and switches."""
+        """A host-routed cut's routed ids (original ids) of ``layer`` in the current pass (before its CPU kernel); see
+        :meth:`routed_done` for the early decision."""
 
         layer = int(layer)
         if layer not in self.slots:
@@ -811,9 +810,14 @@ class Qwen38ExpertCache:
         if self.config.assert_mode:
             self._pass_rows[layer] = ids.reshape(-1, 10).astype(np.int64)
         self._observed.add(layer)
-        # the pass's last cached layer (in layer order) closes it; a set-complete rule would drift by a layer for good
-        # once a pass observes a partial set (e.g. a prefill chunk's rows, which the boundary does not close)
-        if self.early and self._plan is None and layer == self._last_layer:
+
+    def routed_done(self, layer: int) -> None:
+        """The host-routed call of ``layer`` returned (its CPU kernel is done). The pass's last cached layer (layer
+        order) closes the pass: early mode decides now and stages in the background during the pass tail (after the
+        last CPU kernel, so the staging reads do not slow it). A set-complete rule would drift by a layer for good once
+        a pass observes a partial set (e.g. a prefill chunk's rows, which the boundary does not close)."""
+
+        if self.early and self._plan is None and int(layer) == self._last_layer and self._observed:
             self._decide(background=True)
 
     def note_prefill(self) -> None:

@@ -585,24 +585,10 @@ class Qwen38HybridExperts:
     def _place_expert_caches(self, plan, wanted: dict[int, int]) -> None:
         """M5 C1: upload each cached layer's hot experts into one weight slot per card and mask them in the CPU MoE."""
 
-        from models.demos.blackhole.qwen38_flash_next.ttnn import bf4_pack
-        from models.demos.blackhole.qwen38_flash_next.ttnn.bf4 import (
-            _host_tensor_bytes,
-            _readonly_bytes,
-            _stamp_expert_sharded,
-            expert_byte_runs,
-            expert_run_bytes,
-            expert_slot_shapes,
-            expert_weight_memory_configs,
-        )
-        from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import TensorPlacement
-
         path = os.environ.get(EXPERT_CACHE_SETS_ENV)
         if not path:
             raise RuntimeError(f"{EXPERT_CACHE_ENV} needs {EXPERT_CACHE_SETS_ENV} (the hot-set ranking JSON)")
         tp_size = int(self.mesh_device.shape[1])
-        ring = live_ring_size(self.mesh_device)
-        runs = expert_run_bytes(ring_size=ring)
         for layer, width in sorted(wanted.items()):
             if layer not in plan.offloaded:
                 raise RuntimeError(
@@ -610,58 +596,10 @@ class Qwen38HybridExperts:
                     f"({RESIDENT_LAYERS_ENV}) to give it a cache"
                 )
             cached = expert_cache_hot_sets(path, layer, width, tp_size)
-            namespace, index = moe_layer_key(layer)
-            record = self.cache.verify_layer(namespace, index)
-            shapes = expert_slot_shapes(ring_size=ring, experts=width)
-            configs = expert_weight_memory_configs(self.mesh_device, width)
-            per_device = 512 // tp_size
-            tensors = {}
-            for name, config in (("w0_w1", configs.w0_w1), ("w2", configs.w2)):
-                source = _readonly_bytes(self.cache._mmap(namespace, index, name))
-                offset = int(record.files[name]["data_offset"])
-                run = runs[name]
-                hosts = []
-                for device in range(tp_size):
-                    experts = [e for e in cached if e // per_device == device]
-                    host = ttnn.from_torch(
-                        torch.zeros(shapes[name], dtype=torch.bfloat16), dtype=ttnn.bfloat4_b, layout=ttnn.TILE_LAYOUT
-                    )
-                    target = _host_tensor_bytes(host)
-                    if target.numel() != ring * width * run:
-                        raise RuntimeError(f"cache slot host tensor is {target.numel()} bytes, expected {ring * width * run}")
-                    for local, expert in enumerate(experts):
-                        spans = expert_byte_runs(
-                            expert, ring_size=ring, data_offset=offset, name=name, shard_experts=self.cache.shard_experts
-                        )
-                        for bank, (start, size) in enumerate(spans):
-                            at = (bank * width + local) * run
-                            target[at : at + size] = source[start : start + size]
-                    hosts.append(host)
-                device_tensor = ttnn.allocate_tensor_on_device(
-                    ttnn.Shape(list(shapes[name])), ttnn.bfloat4_b, ttnn.TILE_LAYOUT, self.mesh_device, config
-                )
-                _stamp_expert_sharded(device_tensor, self.mesh_device)
-                ttnn.copy_host_to_device_tensor(
-                    ttnn.from_host_shards(hosts, ttnn.MeshShape(1, tp_size)), device_tensor
-                )
-                _stamp_expert_sharded(device_tensor, self.mesh_device)
-                self.mesh_contract.validate_tensor(device_tensor, placement=TensorPlacement.EXPERT_SHARDED, shard_dim=2)
-                tensors[name] = device_tensor
-            from models.demos.blackhole.qwen38_flash_next.ttnn.moe import replicate_tensor_2d_mesh_mapper
-
-            mapping = ttnn.from_torch(
-                expert_cache_mapping(cached, tp_size),
-                device=self.mesh_device,
-                layout=ttnn.ROW_MAJOR_LAYOUT,
-                dtype=ttnn.uint16,
-                memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                mesh_mapper=replicate_tensor_2d_mesh_mapper(self.mesh_device),
-            )
-            self.caches[layer] = Qwen38ExpertCacheSlot(
-                layer=layer, experts=width, w0_w1=tensors["w0_w1"], w2=tensors["w2"], mapping=mapping, cached=cached
+            self.caches[layer] = build_expert_cache_slot(
+                self.mesh_device, self.mesh_contract, self.cache, layer, cached, width
             )
             self.cpu.set_layer_mask(layer, cached)
-        del bf4_pack
 
     def place_from_budget(
         self,
@@ -773,7 +711,7 @@ class Qwen38HybridExperts:
         if self.closed:
             return
         for slot in getattr(self, "caches", {}).values():
-            for tensor in (slot.w0_w1, slot.w2, slot.mapping):
+            for tensor in (slot.w0_w1, slot.w2, slot.mapping, slot.owner):
                 ttnn.deallocate(tensor)
         getattr(self, "caches", {}).clear()
         self.resident_set.close()
@@ -845,3 +783,91 @@ __all__ = [
     "streamer_mesh_contract",
     "trace_reserve_bytes_per_device",
 ]
+
+
+def build_expert_cache_slot(mesh_device, mesh_contract, cache, layer: int, cached, width: int):
+    """M5 C1: one weight slot per card holding ``cached`` experts of flat MoE layer ``layer`` (each card the cached
+    experts of its own home half, in id order, the rest of the slot zero), uploaded from the pair cache, and the
+    mapping that marks only those experts local."""
+
+    from models.demos.blackhole.qwen38_flash_next.ttnn.bf4 import (
+        _host_tensor_bytes,
+        _readonly_bytes,
+        _stamp_expert_sharded,
+        expert_byte_runs,
+        expert_run_bytes,
+        expert_slot_shapes,
+        expert_weight_memory_configs,
+    )
+    from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import TensorPlacement
+    from models.demos.blackhole.qwen38_flash_next.ttnn.moe import replicate_tensor_2d_mesh_mapper
+
+    tp_size = int(mesh_device.shape[1])
+    ring = live_ring_size(mesh_device)
+    runs = expert_run_bytes(ring_size=ring)
+    namespace, index = moe_layer_key(layer)
+    record = cache.verify_layer(namespace, index)
+    shapes = expert_slot_shapes(ring_size=ring, experts=width)
+    configs = expert_weight_memory_configs(mesh_device, width)
+    per_device = 512 // tp_size
+    if any(sum(1 for e in cached if e // per_device == d) > width for d in range(tp_size)):
+        raise ValueError(f"layer {layer}: more cached experts on one card than the slot width {width}")
+    tensors = {}
+    for name, config in (("w0_w1", configs.w0_w1), ("w2", configs.w2)):
+        source = _readonly_bytes(cache._mmap(namespace, index, name))
+        offset = int(record.files[name]["data_offset"])
+        run = runs[name]
+        hosts = []
+        for device in range(tp_size):
+            experts = [e for e in cached if e // per_device == device]
+            host = ttnn.from_torch(
+                torch.zeros(shapes[name], dtype=torch.bfloat16), dtype=ttnn.bfloat4_b, layout=ttnn.TILE_LAYOUT
+            )
+            target = _host_tensor_bytes(host)
+            if target.numel() != ring * width * run:
+                raise RuntimeError(f"cache slot host tensor is {target.numel()} bytes, expected {ring * width * run}")
+            for local, expert in enumerate(experts):
+                spans = expert_byte_runs(
+                    expert, ring_size=ring, data_offset=offset, name=name, shard_experts=cache.shard_experts
+                )
+                for bank, (start, size) in enumerate(spans):
+                    at = (bank * width + local) * run
+                    target[at : at + size] = source[start : start + size]
+            hosts.append(host)
+        device_tensor = ttnn.allocate_tensor_on_device(
+            ttnn.Shape(list(shapes[name])), ttnn.bfloat4_b, ttnn.TILE_LAYOUT, mesh_device, config
+        )
+        _stamp_expert_sharded(device_tensor, mesh_device)
+        ttnn.copy_host_to_device_tensor(ttnn.from_host_shards(hosts, ttnn.MeshShape(1, tp_size)), device_tensor)
+        _stamp_expert_sharded(device_tensor, mesh_device)
+        mesh_contract.validate_tensor(device_tensor, placement=TensorPlacement.EXPERT_SHARDED, shard_dim=2)
+        tensors[name] = device_tensor
+    mapping = ttnn.from_torch(
+        expert_cache_mapping(cached, tp_size),
+        device=mesh_device,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        dtype=ttnn.uint16,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        mesh_mapper=replicate_tensor_2d_mesh_mapper(mesh_device),
+    )
+    from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import MESH_SHAPE
+    from models.demos.blackhole.qwen38_flash_next.ttnn.moe import expert_cache_owner_rows
+
+    owner = ttnn.from_torch(
+        expert_cache_owner_rows(cached, tp_size),
+        device=mesh_device,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        dtype=ttnn.uint16,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=MESH_SHAPE, dims=(None, 0)),
+    )
+    mesh_contract.validate_tensor(owner, placement=TensorPlacement.EXPERT_SHARDED, shard_dim=0)
+    return Qwen38ExpertCacheSlot(
+        layer=layer,
+        experts=width,
+        w0_w1=tensors["w0_w1"],
+        w2=tensors["w2"],
+        mapping=mapping,
+        cached=tuple(cached),
+        owner=owner,
+    )

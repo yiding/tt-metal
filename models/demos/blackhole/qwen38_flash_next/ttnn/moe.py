@@ -428,7 +428,9 @@ class Qwen38ExpertCacheSlot:
     device (the hot experts of the device's home range, increasing id order: ``moe_compute``'s local slot index is an
     expert's rank among the ids its mapping row marks local). ``mapping``: ``[TP, 512]`` replicated uint16, every row
     ``expert -> home device`` for the cached experts and ``NOT_LOCAL_EXPERT`` for the rest; it is both the call's
-    mapping and the weighted reduce's (so only the cached k slots are summed)."""
+    mapping and the composed weighted reduce's (so only the cached k slots are summed). ``owner``: device ``d``'s
+    ``[1, 512]`` row marking its cached experts (``moe_post``'s owner row: the fused post form sums only those slots
+    and adds the gated shared partial in the same program)."""
 
     layer: int
     experts: int
@@ -436,6 +438,17 @@ class Qwen38ExpertCacheSlot:
     w2: Any
     mapping: Any
     cached: tuple[int, ...] = ()
+    owner: Any = None
+
+
+def expert_cache_owner_rows(cached: Sequence[int], tp_size: int = TP_SIZE) -> torch.Tensor:
+    """M5 C1: ``[TP, 512]`` uint16 owner rows for ``moe_post``: row ``d`` marks the cached experts of device ``d``."""
+
+    per_device = ROUTED_EXPERTS // tp_size
+    rows = torch.zeros((tp_size, ROUTED_EXPERTS), dtype=torch.int16)
+    for e in cached:
+        rows[int(e) // per_device, int(e)] = 1
+    return rows
 
 
 def expert_cache_mapping(cached: Sequence[int], tp_size: int = TP_SIZE) -> torch.Tensor:
@@ -1790,6 +1803,7 @@ class Qwen38TTNNMoE:
         *,
         phase_observer,
         sparse_rows=None,
+        cache: "Qwen38ExpertCacheSlot | None" = None,
     ):
         """The fused post form (``moe_post``, a default): ``moe_compute`` on the routing rows (in the drain-core
         shards already when the fused tail wrote them there), then one program for the weighted reduce of the owned
@@ -1804,7 +1818,8 @@ class Qwen38TTNNMoE:
                 f"routing must retain shape {routing_shape}, got scores={_shape(routing.scores)} "
                 f"indices={_shape(routing.indices)}"
             )
-        self._expert_slots(packed_w0_w1, packed_w2)
+        if cache is None:
+            self._expert_slots(packed_w0_w1, packed_w2)
         phase_observer("before-routed-dispatch")
         # The untilize reads the width-sharded hidden at any row count; several rows then take the ROW_MAJOR view
         # moe_compute counts (dims 0 x 1), with no un-sharding of the tiles first.
@@ -1831,7 +1846,14 @@ class Qwen38TTNNMoE:
         self._check_routing_shards(indices_l1, scores_l1)
         phase_observer("after-routed-dispatch")
         phase_observer("before-moe-compute-launch")
-        combine = self._moe_compute(sparse_input, indices_l1, scores_l1, packed_w0_w1, packed_w2)
+        combine = self._moe_compute(
+            sparse_input,
+            indices_l1,
+            scores_l1,
+            packed_w0_w1,
+            packed_w2,
+            mappings=None if cache is None else (cache.mapping,),
+        )
         phase_observer("after-moe-compute-launch")
         self.mesh_contract.validate_tensor(combine, placement=TensorPlacement.LOCAL_PARTIAL)
         if _shape(combine) != self.row_contract.local_combine:
@@ -1850,7 +1872,7 @@ class Qwen38TTNNMoE:
             combine,
             routing.scores,
             routing.indices,
-            self.expert_owner,
+            self.expert_owner if cache is None else cache.owner,
             shared_partial,
             sigmoid=sigmoid,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
@@ -2814,10 +2836,23 @@ class Qwen38TTNNMoE:
             if host_routed is not None and host_routed.cache is not None:
                 # M5 C1: the cached experts on the device. In a segmented capture this runs in the segment after the
                 # cut, i.e. while the host reads the readback and computes the missed experts.
+                # The fused post form (moe_post with the cache's owner rows) returns shared (gated) + cached hits.
                 cache = host_routed.cache
-                temporaries["cache_partial"] = self._routed_partial(
-                    temporaries["full_hidden"], routing, cache.w0_w1, cache.w2, phase_observer=None, cache=cache
-                )
+                if self.moe_post_fused and cache.owner is not None:
+                    temporaries["local_sum"] = self._routed_local_sum(
+                        temporaries["full_hidden"],
+                        routing,
+                        cache.w0_w1,
+                        cache.w2,
+                        temporaries["shared_partial"],
+                        phase_observer=_ignore_phase,
+                        cache=cache,
+                    )
+                    release("shared_partial")
+                else:
+                    temporaries["cache_partial"] = self._routed_partial(
+                        temporaries["full_hidden"], routing, cache.w0_w1, cache.w2, phase_observer=None, cache=cache
+                    )
             if host_routed is not None:
                 if routed_host is None:
                     # one device->host read of the gathered hidden and the routing, the host's routed sum
@@ -2857,7 +2892,9 @@ class Qwen38TTNNMoE:
 
             observe("before-partial-combine")
             raise_deferred_phase_error()
-            if host_routed is not None:
+            if host_routed is not None and temporaries["local_sum"] is not None:
+                pass  # M5 C1: the fused post form already summed the gated shared partial and the cached hits
+            elif host_routed is not None:
                 # the local sum is the gated shared partial alone; the routed sum is added after the collective
                 shared = temporaries["shared_partial"]
                 if isinstance(shared, Qwen38TTNNSharedPartial):

@@ -30,7 +30,9 @@ TP_SIZE = tp_size_from_env()  # the process's TP width (registry.TP_ADMITTED say
 CANDIDATE_ROW = "candidate_row"  # the sampling server's per-shard top-k row, folded into the scan and the merge
 CANDIDATES = 32  # = embedding.SAMPLING_CANDIDATES_PER_DEVICE, the sampler's candidates per device
 TILE = fp.TILE
-KERNELS = {name: fp.kernel_source(NAME, f"{name}.cpp") for name in ("scan", "merge", "resolve")}
+KERNELS = {
+    name: fp.kernel_source(NAME, f"{name}.cpp") for name in ("scan", "merge", "resolve", "rows_scan", "rows_merge")
+}
 CB_STAGE = 0
 SCAN_CORES = 40 * 4 // TP_SIZE  # the one-row scan's cores (40 at TP4; capped by the compute grid)
 LANE_SPLIT_ENV = "QWEN38_FUSED_GREEDY_TAIL_LANE_SPLIT"  # 0 runs the lanes' per-core all-rows scan
@@ -520,6 +522,150 @@ def sampling_candidates_fused(lm_head, logits, constants, *, into=None, candidat
     ):
         raise RuntimeError(
             f"the gathered candidate row must be fp32 ROW_MAJOR {embedding.SAMPLING_CANDIDATE_ROW_SHAPE}, got {row.dtype} {row.layout} {shape}"
+        )
+    lm_head.mesh_contract.validate_tensor(row, placement=embedding.TensorPlacement.REPLICATED)
+    ttnn.copy(row, target)
+    return row
+
+
+def _even_ranges(units: int, parts: int) -> list[tuple[int, int]]:
+    base, extra = divmod(units, parts)
+    ranges, start = [], 0
+    for i in range(parts):
+        count = base + (1 if i < extra else 0)
+        ranges.append((start, count))
+        start += count
+    return ranges
+
+
+ROWS_SCAN_RISCS = 2  # rows_scan runs on both data-movement RISCs of a core, one (row, tile group) item each
+
+
+def rows_scan_groups(rows: int, tiles: int, grid_cores: int) -> int:
+    """D32: the candidate rows' tile groups per row: the grid's data-movement RISCs shared by the rows (one (row, group)
+    item each), at least one group and at most one tile per group."""
+
+    return max(1, min(tiles, ROWS_SCAN_RISCS * grid_cores // rows))
+
+
+def rows_scan_stage_pages(tiles_per_core: int, candidates: int = CANDIDATES) -> int:
+    """rows_scan.cpp's staging in 2 KB pages: 128 bytes of face-row grains per tile, then the list at the next 64-byte
+    boundary."""
+
+    return -(-((((128 * tiles_per_core) + 63) & ~63) + 8 * candidates) // 2048)
+
+
+def rows_merge_stage_pages(groups: int, candidates: int = CANDIDATES) -> int:
+    """rows_merge.cpp's staging in 2 KB pages: the row's lists, the vocab-start read and the merged row."""
+
+    return -(-((((groups * 8 * candidates) + 63) & ~63) + 64 + 8 * candidates) // 2048)
+
+
+def candidate_rows(logits, *, vocab_start, memory_config=ttnn.DRAM_MEMORY_CONFIG, candidates: int = CANDIDATES):
+    """D32: each valid row's shard candidate row, fp32 ROW_MAJOR ``[1,1,rows,2 * candidates]`` = [values | global ids]
+    (the chain's per-shard pack before its all_gather) from two data-movement programs: ``rows_scan`` keeps each (row,
+    tile group) item's top ``candidates`` (two items per core, one on each data-movement RISC) and ``rows_merge`` (one
+    core per row) merges a row's groups. Values are the
+    chain's lane for lane; ids in (value desc, id asc) order, a tie across the ``candidates``-th place keeping the lowest
+    ids (the one-row candidate row's rule)."""
+
+    rows = _rows_of(logits)
+    if not 1 <= rows <= TILE:
+        raise ValueError(f"candidate rows take 1..{TILE} rows (one row tile), got {rows}")
+    if candidates != CANDIDATES:
+        raise ValueError(f"candidates is {CANDIDATES}, got {candidates}")
+    mesh = logits.device()
+    tiles = int(logits.shape[3]) // TILE
+    grid = mesh.compute_with_storage_grid_size()
+    groups = rows_scan_groups(rows, tiles, grid.x * grid.y)
+    ranges = _even_ranges(tiles, groups)  # (first tile, count) per group, in id order
+    items = rows * groups
+    cores = fp.split_work(-(-items // ROWS_SCAN_RISCS), mesh, cores=-(-items // ROWS_SCAN_RISCS))
+    lists = fp.allocate((1, 1, items, 2 * candidates), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT, mesh, memory_config)
+    pages = rows_scan_stage_pages(max(count for _, count in ranges))
+    kernels, cbs = [], []
+    for risc, make in enumerate((fp.reader_kernel, fp.writer_kernel)):
+        # item i runs on core i // 2, the reader RISC for even i and the writer RISC for odd i, each with its own CB
+        mine = [(i, cores[i // ROWS_SCAN_RISCS]) for i in range(risc, items, ROWS_SCAN_RISCS)]
+        if not mine:
+            continue
+        risc_grid = fp.core_set(core for _, core in mine)
+        kernels.append(
+            make(
+                KERNELS["rows_scan"],
+                risc_grid,
+                [a for t in (logits, lists) for a in fp.accessor_args(t)],
+                [
+                    (
+                        core.core,
+                        [
+                            logits.buffer_address(),
+                            lists.buffer_address(),
+                            ranges[i % groups][0],
+                            ranges[i % groups][1],
+                            i // groups,
+                            i,
+                        ],
+                    )
+                    for i, core in mine
+                ],
+                named={"cb_stage": CB_STAGE + risc, "lanes_per_tile": TILE, "candidates": candidates},
+            )
+        )
+        cbs.append(fp.cb_descriptor(CB_STAGE + risc, ttnn.bfloat16, 2048, pages, risc_grid))
+    fp.run_program([logits, lists], fp.program_descriptor(kernels, cbs=cbs))
+    out = fp.allocate((1, 1, rows, 2 * candidates), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT, mesh, memory_config)
+    row_cores = fp.split_work(rows, mesh, cores=rows)
+    merge_grid = fp.core_rectangle(row_cores, mesh)
+    tensors = [lists, vocab_start, out]
+    merge = fp.reader_kernel(
+        KERNELS["rows_merge"],
+        merge_grid,
+        [a for t in tensors for a in fp.accessor_args(t)],
+        [(c.core, [t.buffer_address() for t in tensors] + [r]) for r, c in enumerate(row_cores)],
+        named={"cb_stage": CB_STAGE, "groups": groups, "candidates": candidates},
+    )
+    fp.run_program(
+        tensors,
+        fp.program_descriptor(
+            [merge], cbs=[fp.cb_descriptor(CB_STAGE, ttnn.bfloat16, 2048, rows_merge_stage_pages(groups), merge_grid)]
+        ),
+    )
+    ttnn.deallocate(lists)
+    out.update_tensor_topology(logits.tensor_topology())  # local partials, as the chain's per-shard pack
+    return out
+
+
+def sampling_candidates_rows_fused(lm_head, logits, constants, *, into=None):
+    """D32 (``QWEN38_MTP_FUSED_CANDIDATES``): ``Qwen38TTNNLMHead.sampling_candidates`` for 1..32 rows from
+    :func:`candidate_rows` and the chain's one all_gather, copied into ``into`` (``constants.readback_row`` by
+    default); returns the gathered replicated rows ``[1,1,rows,SAMPLING_CANDIDATE_ROW_SHAPE[3]]``."""
+
+    embedding = _embedding()
+    rows = lm_head._validate_logits(logits)
+    if not 1 <= rows <= TILE:
+        raise TypeError(f"sampling candidates require 1..{TILE}-row logits, got {rows} rows")
+    if lm_head.collective_topology != ttnn.Topology.Linear:
+        raise RuntimeError("sampling candidates require Linear topology")
+    constants.validate(lm_head.mesh_contract)
+    target = constants.readback_row if into is None else into
+    row_shape = (1, 1, rows, embedding.SAMPLING_CANDIDATE_ROW_SHAPE[3])
+    if (
+        tuple(int(v) for v in target.shape) != row_shape
+        or target.dtype != ttnn.float32
+        or target.layout != ttnn.ROW_MAJOR_LAYOUT
+    ):
+        raise RuntimeError(f"sampling candidates readback must be fp32 ROW_MAJOR {row_shape}, got {target.shape}")
+    shard = candidate_rows(logits.tensor, vocab_start=constants.shard_vocab_start)
+    lm_head.mesh_contract.mark_local_partial(
+        shard, replicated_reference=lm_head.weights.replicated_anchor, expected_shape=(1, 1, rows, 2 * CANDIDATES)
+    )
+    row = _tp_all_gather(shard, dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    ttnn.deallocate(shard)
+    shape = tuple(int(v) for v in row.shape)
+    if shape != row_shape or row.dtype != ttnn.float32 or row.layout != ttnn.ROW_MAJOR_LAYOUT:
+        raise RuntimeError(
+            f"the gathered candidate rows must be fp32 ROW_MAJOR {row_shape}, got {row.dtype} {row.layout} {shape}"
         )
     lm_head.mesh_contract.validate_tensor(row, placement=embedding.TensorPlacement.REPLICATED)
     ttnn.copy(row, target)

@@ -386,6 +386,8 @@ class Qwen38TTNNVerifySplit:
     # decision buffers above, ``statistics`` and the draft sampler's uniforms / q_index); None: the host decides every
     # split pass
     spec_control: Any = None
+    # D32 (QWEN38_MTP_FUSED_CANDIDATES, default off; =1 on): the candidate rows from the greedy_tail scan, not ttnn.topk
+    fused_candidates: bool = False
 
     @classmethod
     def allocate(
@@ -397,8 +399,17 @@ class Qwen38TTNNVerifySplit:
         rows: int,
         draft_sampler: Any = None,
         spec_control: bool = False,
+        fused_candidates: bool = False,
     ) -> "Qwen38TTNNVerifySplit":
         candidates_constants.validate(mesh_contract)
+        if fused_candidates:
+            from models.demos.blackhole.qwen38_flash_next.ttnn import fused as fused_kernels
+            from models.demos.blackhole.qwen38_flash_next.ttnn.fused import greedy_tail as fused_greedy_tail
+
+            if not fused_kernels.enabled(fused_greedy_tail.CANDIDATE_ROW):
+                raise ValueError(
+                    f"{FUSED_CANDIDATES_ENV}=1 needs the greedy_tail scan's candidate row (QWEN38_FUSED_OFF names it)"
+                )
         if spec_control and draft_sampler is None:
             raise ValueError("the device speculative accept (D26) needs the split's draft sampler (D21)")
         uploaded: list[Any] = []
@@ -445,6 +456,7 @@ class Qwen38TTNNVerifySplit:
                     if spec_control
                     else None
                 ),
+                fused_candidates=bool(fused_candidates),
             )
         except BaseException:
             _deallocate(*uploaded)
@@ -751,6 +763,7 @@ def allocate_verify_state(
     candidates_constants: Qwen38TTNNSamplingCandidateConstants | None = None,
     draft_sampling: bool | None = None,
     spec_accept: bool | None = None,
+    fused_candidates: bool | None = None,
 ) -> Qwen38TTNNVerifyState:
     """Allocate the verify constants and every layer's verify buffers beside ``state`` (before any capture).
 
@@ -758,7 +771,8 @@ def allocate_verify_state(
     ``gdn_step_anchor_layers`` names the GDN layers whose commits use the 1-row FP32 step recurrence;
     ``candidates_constants`` adds the split verify's buffers (:class:`Qwen38TTNNVerifySplit`); with them and the
     alignment rows, ``draft_sampling`` (None: ``QWEN38_MTP_SAMPLED_DRAFTS``) adds the D21 device draft sampler, and with
-    it ``spec_accept`` (None: ``QWEN38_MTP_SPEC_DEVICE_ACCEPT``) the D26 device accept's control row.
+    it ``spec_accept`` (None: ``QWEN38_MTP_SPEC_DEVICE_ACCEPT``) the D26 device accept's control row;
+    ``fused_candidates`` (None: ``QWEN38_MTP_FUSED_CANDIDATES``) builds the split's candidate rows from the scan (D32).
     """
 
     if drafts not in SUPPORTED_DRAFTS:
@@ -871,6 +885,7 @@ def allocate_verify_state(
                 draft_sampler=sampler,
                 spec_control=sampler is not None
                 and (spec_device_accept_from_env() if spec_accept is None else bool(spec_accept)),
+                fused_candidates=fused_candidates_from_env() if fused_candidates is None else bool(fused_candidates),
             )
             if sampler is not None:
                 actions.pop()  # the split's deallocate releases it
@@ -1352,9 +1367,7 @@ def _sample_alignment_draft(model, verify, draft_sampler, logits, greedy_lane):
     draw 0 from it beside the greedy ``d_1'`` lane; returns the drawn lane (the greedy lane and the logits released)."""
 
     lm_head = model.model_io.lm_head
-    candidates = lm_head.sampling_candidates(
-        logits, verify.split.candidates_constants, into=draft_sampler.alignment_candidates
-    )
+    candidates = split_candidate_rows(lm_head, logits, verify.split, into=draft_sampler.alignment_candidates)
     _deallocate(logits.tensor)
     row = draft_sampler.alignment_row(candidates)
     if not same_buffer(candidates, draft_sampler.alignment_candidates):
@@ -1686,9 +1699,7 @@ def forward_verify_head(
         stage("head")
         accept = accept_rows(argmax_lanes, verify.draft_lanes, verify.accept_constants)
         stage("accept")
-        candidates = model.model_io.lm_head.sampling_candidates(
-            logits, split.candidates_constants, into=split.candidates_readback
-        )
+        candidates = split_candidate_rows(model.model_io.lm_head, logits, split, into=split.candidates_readback)
         flat = ttnn.reshape(candidates, (1, 1, 1, verify.rows * CANDIDATE_LANES_PER_ROW))
         if not same_buffer(flat, candidates):  # never free a view's source
             _deallocate(candidates)
@@ -1960,6 +1971,36 @@ def spec_device_accept_from_env(environ: Mapping[str, str] | None = None) -> boo
     if raw not in ("0", "1", ""):
         raise ValueError(f"{SPEC_DEVICE_ACCEPT_ENV} must be 0 or 1, got {raw!r}")
     return raw != "0"
+
+
+FUSED_CANDIDATES_ENV = "QWEN38_MTP_FUSED_CANDIDATES"
+
+
+def fused_candidates_from_env(environ: Mapping[str, str] | None = None) -> bool:
+    """``QWEN38_MTP_FUSED_CANDIDATES`` (D32): 1 builds the split verify's candidate rows (head, tail, draft) from the
+    ``greedy_tail`` scan's per-core candidate lists instead of ``ttnn.topk``; 0 / unset / empty (the default) keeps the
+    topk chain, bitwise the pre-D32 forms. Any other value is an error (as ``QWEN38_MTP_SPEC_DEVICE_ACCEPT``). The scan
+    gives the chain's values lane for lane and the ids in (value desc, id asc) order; ttnn.topk leaves a tie group's
+    ids unordered, and at a tie across a shard's 32nd place the scan keeps the lowest ids. Every consumer orders a row
+    by (value desc, id asc) first (``device_sampler_reference``, ``mtp_accept.row_kept_set``, the host's
+    ``_candidate_scores``)."""
+
+    env = os.environ if environ is None else environ
+    raw = env.get(FUSED_CANDIDATES_ENV, "0").strip()
+    if raw not in ("0", "1", ""):
+        raise ValueError(f"{FUSED_CANDIDATES_ENV} must be 0 or 1, got {raw!r}")
+    return raw == "1"
+
+
+def split_candidate_rows(lm_head, logits, split, *, into):
+    """The split verify's candidate rows of ``logits`` (1..32 rows) landed in ``into``: the topk chain
+    (``lm_head.sampling_candidates``), or with ``split.fused_candidates`` (D32) the greedy_tail scan's rows."""
+
+    if split.fused_candidates:
+        from models.demos.blackhole.qwen38_flash_next.ttnn.fused import greedy_tail as fused_greedy_tail
+
+        return fused_greedy_tail.sampling_candidates_rows_fused(lm_head, logits, split.candidates_constants, into=into)
+    return lm_head.sampling_candidates(logits, split.candidates_constants, into=into)
 
 
 @dataclass(frozen=True)
@@ -2763,9 +2804,8 @@ def forward_draft(
                 _deallocate(hidden)
                 resolved = lm_head.resolve_greedy_on_device(candidates)
                 _deallocate(candidates.local_indices, candidates.local_values)
-                draw_row = lm_head.sampling_candidates(
-                    logits, verify.split.candidates_constants, into=draft_sampler.scratch_row
-                )
+                # D32: the greedy scan stays the greedy form's (the captured greedy draft shares its programs)
+                draw_row = split_candidate_rows(lm_head, logits, verify.split, into=draft_sampler.scratch_row)
                 _deallocate(logits.tensor)
                 drafts.append(draft_sampler.draw(draw_row, resolved, row + 1))
                 draw_rows.append(draw_row)
@@ -4352,6 +4392,9 @@ def capture_mode_switches(
 
 
 __all__ = [
+    "FUSED_CANDIDATES_ENV",
+    "fused_candidates_from_env",
+    "split_candidate_rows",
     "accept_rows",
     "allocate_draft_state",
     "allocate_verify_state",

@@ -743,8 +743,9 @@ def _sample_alignment_drafts(model, batch, draft_samplers, logits, greedy_lanes)
     ``d_1'``; returns the drawn lanes (the greedy lanes and the logits released)."""
 
     dram = ttnn.DRAM_MEMORY_CONFIG
-    constants = batch.lanes[0].verify.split.candidates_constants
-    candidates = model.model_io.lm_head.sampling_candidates(logits, constants, into=batch.sampler_rows)
+    candidates = mtp_v2.split_candidate_rows(
+        model.model_io.lm_head, logits, batch.lanes[0].verify.split, into=batch.sampler_rows
+    )
     _deallocate(logits.tensor)
     rows, width = batch.rows, CANDIDATE_LANES_PER_ROW
     drawn = []
@@ -889,7 +890,6 @@ def forward_verify_head_batch(
             observer(f"verify_head_batch:{name}")
 
     try:
-        constants = batch.lanes[0].verify.split.candidates_constants
         inputs = _prologues(model, batch, paged_view, catch_up=False)
         residual = _backbone(model, batch, inputs, paged_view, stage)
         hidden = model.final_mixer.rows(residual, flat_views=True)
@@ -900,7 +900,9 @@ def forward_verify_head_batch(
         _deallocate(hidden)
         (logits,) = retained
         stage("head")
-        candidates = model.model_io.lm_head.sampling_candidates(logits, constants, into=batch.candidates)
+        candidates = mtp_v2.split_candidate_rows(
+            model.model_io.lm_head, logits, batch.lanes[0].verify.split, into=batch.candidates
+        )
         rows, width = batch.rows, CANDIDATE_LANES_PER_ROW
         pieces = []
         for lane, own in zip(batch.lanes, _lane_argmaxes(batch, argmax_row)):
@@ -1199,8 +1201,9 @@ def forward_draft_batch(
                     lane_drafts.append(_lane(resolved, lane.index))
             else:
                 (logits,) = retained
-                constants = lanes[0].verify.split.candidates_constants
-                candidates = model.model_io.lm_head.sampling_candidates(logits, constants, into=batch.draft_rows)
+                candidates = mtp_v2.split_candidate_rows(
+                    model.model_io.lm_head, logits, lanes[0].verify.split, into=batch.draft_rows
+                )
                 _deallocate(logits.tensor)
                 width = CANDIDATE_LANES_PER_ROW
                 for lane_drafts, lane, sampler, lane_rows in zip(drafts, lanes, draft_samplers, draw_rows):

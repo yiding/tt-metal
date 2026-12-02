@@ -15,6 +15,7 @@ This module holds the pure host parts (ids, tables, the LRU policy) and the uplo
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from typing import Any, Sequence
 
@@ -94,6 +95,7 @@ WARM_ENV = "QWEN38_EXPERT_CACHE_SETS"  # the hot-set ranking JSON (warm start); 
 ASSERT_ENV = "QWEN38_EXPERT_CACHE_ASSERT"  # 1: per pass, compare the host's hit/miss view with the device's
 STAGED_ENV = "QWEN38_EXPERT_CACHE_STAGED"  # staging positions (experts per card per upload batch, default 8)
 STAGE_ENV = "QWEN38_EXPERT_CACHE_STAGE"  # early (default: stage in the background after the pass's last cut) | boundary
+STAGE_TRACE_ENV = "QWEN38_EXPERT_CACHE_STAGE_TRACE"  # profiling: a file for the background staging spans
 COPY_ENV = "QWEN38_EXPERT_CACHE_COPY"  # list (default: fixed program + device work list) | args (runtime-arg program)
 MODES = ("lru", "frozen", "reset")
 EXPERT_MB = 2.7648  # one expert's w0_w1 + w2 on its card at ring 8
@@ -752,6 +754,7 @@ class Qwen38ExpertCache:
         self._observed: set[int] = set()
         self._plan = None
         self.early = config.stage == "early"
+        self._stage_trace = os.environ.get(STAGE_TRACE_ENV) or None
         from concurrent.futures import ThreadPoolExecutor
 
         self._background = ThreadPoolExecutor(1, thread_name_prefix="q38-expert-plan")
@@ -823,9 +826,22 @@ class Qwen38ExpertCache:
         batches = self._batches(admissions)
         future = None
         if background and batches:
-            future = self._background.submit(self.stager.stage, batches[0])
+            future = self._background.submit(self._stage_traced, batches[0])
         self._plan = (admissions, batches, future)
         self.policy_ms += (time.perf_counter() - started) * 1e3
+
+    def _stage_traced(self, items):
+        """:meth:`ExpertStager.stage` on the background thread; with ``QWEN38_EXPERT_CACHE_STAGE_TRACE=<file>`` each
+        call appends ``start_ns end_ns experts`` (perf_counter_ns, the cut trace's clock) to the file (profiling)."""
+
+        import time
+
+        started = time.perf_counter_ns()
+        pairs = self.stager.stage(items)
+        if self._stage_trace:
+            with open(self._stage_trace, "a") as f:
+                f.write(f"{started} {time.perf_counter_ns()} {len(items)}\n")
+        return pairs
 
     def _batches(self, admissions: list[Admission]) -> list[list[tuple[int, int, int]]]:
         """The upload items ``(layer, expert, slot)`` in batches of at most ``staged`` per card; the last admission of

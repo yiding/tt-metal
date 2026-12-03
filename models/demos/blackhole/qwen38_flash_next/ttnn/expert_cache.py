@@ -350,13 +350,18 @@ class ExpertCachePolicy:
         return admissions
 
     def reset_to_warm(self) -> list[Admission]:
-        """``reset`` mode at a request start: the warm contents back (frequencies and the doorkeeper's history kept, as
-        dynsim's reset); returns the slots whose expert changes (to re-upload)."""
+        """``reset`` mode at a request start: the warm contents back, with the decayed frequencies, the doorkeeper's
+        miss history and the upload credit cleared too, so a request's decisions depend only on its own traffic (the
+        same request replays bitwise; dynsim's reset kept the history). Returns the slots whose expert changes (to
+        re-upload)."""
 
         changes = []
+        self.credit = [0.0] * self.tp_size
         for layer, state in self.layers.items():
             before = dict(state.slot_of)
             state.fill_warm()
+            state.freq[:] = 0.0
+            state.miss_at[:] = -1e18
             for e, slot in state.slot_of.items():
                 if before.get(e) != slot:
                     changes.append(Admission(layer, e, slot, None))

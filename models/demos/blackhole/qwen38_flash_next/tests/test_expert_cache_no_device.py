@@ -154,6 +154,17 @@ def test_frozen_and_reset_modes():
     assert lru.cached(3) == frozen.cached(3)
     assert changes and all(lru.layers[3].slot_of[a.expert] == a.slot for a in changes)
     assert np.array_equal(lru.table()[3], frozen.table()[3])
+    # the history is cleared too: the same traffic after a reset makes the same decisions (a replay is bitwise)
+    def replay():
+        out = []
+        for arr in data["ids"][20:40]:
+            lru.observe(3, arr[3])
+            out.append([(a.layer, a.expert, a.slot, a.victim) for a in lru.end_pass()])
+        return out
+
+    first = replay()
+    lru.reset_to_warm()
+    assert replay() == first and any(first)
 
 
 def test_invalidated_expert_routed_next_pass():

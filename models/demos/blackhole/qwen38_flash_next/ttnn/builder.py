@@ -1431,6 +1431,16 @@ class Qwen38TTNNBuilder:
             model_io.shadow_lm_head = head(
                 weights.lm_head_dtype if plan.shadow_dtype is None else plan.shadow_dtype, plan.shadow_fidelity
             )
+        if model_io.draft_lm_head is not model_io.lm_head or model_io.shadow_lm_head is not None:
+            from loguru import logger
+
+            def describe(h):
+                return None if h is None else f"{dense_dtype_tag(h.weights.lm_head_dtype)}/{h.math_fidelity}"
+
+            logger.info(
+                f"qwen38 drafter LM head: verify {describe(model_io.lm_head)}, drafter "
+                f"{describe(model_io.draft_lm_head)}, shadow {describe(model_io.shadow_lm_head)}"
+            )
 
     def _build_final_mixer(self, *, namespace: Namespace) -> Qwen38TTNNFinalMixer:
         weights = Qwen38TTNNFinalMixerWeights.from_checkpoint(

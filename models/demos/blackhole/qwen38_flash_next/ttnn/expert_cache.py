@@ -756,6 +756,7 @@ class Qwen38ExpertCache:
         # the pass the host is in and the table version its device remap reads (assert mode: what the device saw)
         self._pass_rows: dict[int, np.ndarray] = {}
         self._pending_reset = False
+        self._prefilling = False  # a prompt's prefill started after the last decode pass (note_prompt)
         self._observed: set[int] = set()
         self._plan = None
         self.early = config.stage == "early"
@@ -827,8 +828,17 @@ class Qwen38ExpertCache:
 
     def note_prefill(self) -> None:
         self.prefill_chunks += 1
-        if self.config.mode == "reset":
-            self._pending_reset = True
+
+    def note_prompt(self) -> None:
+        """A prompt's prefill starts (the chain's prefill runner, any route, or a traced prefill chunk; repeated calls
+        until the next decode pass are the same prompt). ``reset`` mode: the reset is due before anything reads the
+        cache again -- the prompt's first traced chunk, else (a streamed prefill does not read it) its first decode
+        pass."""
+
+        if not self._prefilling:
+            self._prefilling = True
+            if self.config.mode == "reset":
+                self._pending_reset = True
 
     def _decide(self, *, background: bool) -> None:
         import time
@@ -876,7 +886,9 @@ class Qwen38ExpertCache:
         return [[item for b in by_card for item in b[i * staged : (i + 1) * staged]] for i in range(count)]
 
     def boundary(self, trace=None) -> None:
-        """Before a decode pass is enqueued (no host-routed cut outstanding)."""
+        """Before a decode pass is enqueued (no host-routed cut outstanding). Before a prefill chunk it only counts
+        the chunk, except when a ``reset`` is due (:meth:`note_prompt`): it is applied there, so the prompt's own
+        prefill already reads the warm contents."""
 
         import time
 
@@ -884,7 +896,11 @@ class Qwen38ExpertCache:
             return
         if trace is not None and "prefill" in str(getattr(trace, "label", "")):
             self.note_prefill()
-            return
+            self.note_prompt()
+            if not self._pending_reset:
+                return
+        else:
+            self._prefilling = False
         if self.config.assert_mode and self._pass_rows:
             self._check_device_view()
         stats = self.policy.current

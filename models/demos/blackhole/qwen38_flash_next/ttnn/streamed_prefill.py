@@ -1799,6 +1799,9 @@ def streamed_prefill_runner(
         window: tuple[int, int] | None = None,
     ) -> Qwen38PrefillResult:
         del event_rows  # the lanes' event cadence: no lanes at TP1 / TP2
+        cache = getattr(getattr(streamer, "resident", None), "expert_cache", None)
+        if cache is not None:
+            cache.note_prompt()  # M5 C2 dynamic cache: reset mode resets before the prompt reads the cache
         rows = runner.planned_rows(token_ids, start_position, window)
         if features is not None and not int(features.shape[0]):
             features = None  # an image prompt's extension without pads: its rotary positions alone stream

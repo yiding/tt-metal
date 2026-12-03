@@ -205,3 +205,64 @@ def test_config_default_off(monkeypatch):
     monkeypatch.setenv(ec.MODE_ENV, "bogus")
     with pytest.raises(ValueError):
         ec.config_from_env()
+
+
+def test_reset_mode_applies_at_the_prompts_first_prefill_chunk():
+    """Reset mode restores the warm contents before a prompt's first prefill chunk (so the prefill reads them), once
+    per prompt: later chunks and decode passes do not reset; a streamed prompt (the prefill runner's note_prompt, no
+    traced chunk) resets at its first decode pass; lru mode never resets (host side, uploads stubbed)."""
+
+    class Trace:
+        def __init__(self, label):
+            self.label = label
+
+    def make(mode):
+        warm = {3: [list(range(0, 256)), list(range(256, 512))]}
+        cache = ec.Qwen38ExpertCache.__new__(ec.Qwen38ExpertCache)
+        cache.config = ec.ExpertCacheConfig(slots=8, mode=mode, window=0, budget_mb=4.0 * ec.EXPERT_MB)
+        cache.policy = ec.ExpertCachePolicy((3,), 8, 2, budget=4.0, window=0, mode=mode, warm=warm)
+        cache.closed, cache.passes, cache.prefill_chunks, cache.policy_ms = False, 0, 0, 0.0
+        cache._pass_rows, cache._pending_reset, cache._prefilling = {}, False, False
+        cache._observed, cache._plan = set(), None
+        cache.applied = []
+        cache._apply = lambda admissions, batches=None, future=None, *, full=False: cache.applied.append(full)
+        cache._batches = lambda admissions: [[(a.layer, a.expert, a.slot) for a in admissions]] if admissions else []
+        cache._log = lambda stats: None
+        return cache
+
+    data = _traffic(30, (3,), 5, seed=4)
+    for mode in ("reset", "lru"):
+        cache = make(mode)
+        warm_contents = cache.policy.cached(3)
+        for arr in data["ids"][:10]:  # a request's decode passes move the cache away from the warm contents
+            cache.boundary(Trace("decode"))
+            cache.policy.observe(3, arr[3])
+        cache.boundary(Trace("decode"))
+        assert cache.policy.cached(3) != warm_contents
+        fulls = len([f for f in cache.applied if f])
+        cache.boundary(Trace("prefill chunk 0"))  # the next prompt's first chunk
+        after_first = cache.policy.cached(3)
+        cache.policy.observe(3, data["ids"][10][3])
+        cache.boundary(Trace("prefill chunk 1"))  # its second chunk: no reset, no decision
+        if mode == "reset":
+            assert after_first == warm_contents and cache.applied[-1] is True
+            assert len([f for f in cache.applied if f]) == fulls + 1
+        else:
+            assert after_first != warm_contents and len([f for f in cache.applied if f]) == fulls == 0
+        assert cache.policy.cached(3) == after_first
+        cache.boundary(Trace("decode"))  # the first decode pass: an ordinary boundary
+        assert len([f for f in cache.applied if f]) == (fulls + 1 if mode == "reset" else 0)
+        # a streamed prompt (no traced chunk): the runner's note_prompt, the reset at its first decode pass
+        for arr in data["ids"][11:21]:
+            cache.policy.observe(3, arr[3])
+            cache.boundary(Trace("decode"))
+        moved = cache.policy.cached(3)
+        cache.note_prompt()
+        cache.note_prompt()  # the same prompt's next scheduler chunk
+        assert cache.policy.cached(3) == moved
+        cache.boundary(Trace("decode"))
+        if mode == "reset":
+            assert moved != warm_contents and cache.policy.cached(3) == warm_contents
+            assert len([f for f in cache.applied if f]) == fulls + 2
+        else:
+            assert len([f for f in cache.applied if f]) == 0

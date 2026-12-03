@@ -1069,56 +1069,12 @@ class Qwen38TTNNModelIOWeights:
     # The LM-head chunks' dtype (QWEN38_DENSE_WEIGHT_DTYPE); the embedding gather table stays BF16.
     lm_head_dtype: Any = ttnn.bfloat16
 
-    @classmethod
-    def from_checkpoint(
-        cls,
-        checkpoint: Qwen38Checkpoint,
-        placement: Qwen38Placement,
-        mesh_device,
-        mesh_contract: Qwen38MeshContract,
-        cache: Qwen38IOCache,
-        lm_head_dtype=None,
-    ) -> "Qwen38TTNNModelIOWeights":
-        mesh_contract.validate_mesh(mesh_device)
-        if lm_head_dtype is None:
-            lm_head_dtype = ttnn.bfloat16  # the production path
+    @staticmethod
+    def load_lm_head_chunks(checkpoint, placement, mesh_device, cache, lm_head_dtype) -> tuple[Any, ...]:
+        """The LM head's DRAM width-sharded vocab chunks in ``lm_head_dtype`` (cached per dtype tag); also the D36
+        drafter-only copy (``QWEN38_MTP_DRAFT_LM_HEAD_DTYPE``)."""
+
         lm_head_tag = dense_dtype_tag(lm_head_dtype)
-        _validate_exact_config(checkpoint, placement)
-        validate_terminal_architecture(checkpoint)
-        if tuple(placement.physical_ids) != mesh_contract.physical_ids:
-            raise ValueError("numerical placement and live mesh contract have different physical order")
-        if cache.mesh_contract != mesh_contract:
-            raise ValueError("model I/O cache was not constructed for this mesh contract")
-        if cache.identity.checkpoint_config_sha256 != checkpoint.config.config_sha256:
-            raise ValueError("model I/O cache and checkpoint config identities differ")
-
-        for name in (EMBEDDING_NAME, LM_HEAD_NAME):
-            metadata = checkpoint.metadata(name)
-            if metadata.dtype != "BF16" or metadata.shape != (VOCAB_SIZE, HIDDEN_SIZE):
-                raise ValueError(
-                    f"checkpoint model I/O tensor {name} must be BF16 {(VOCAB_SIZE, HIDDEN_SIZE)}, "
-                    f"got {metadata.dtype} {metadata.shape}"
-                )
-        if checkpoint.weight_map[EMBEDDING_NAME] == checkpoint.weight_map[LM_HEAD_NAME]:
-            # The released tensors are untied and live in distinct source shards; catch accidental aliasing before a
-            # 1.27-GB tensor is read.
-            raise ValueError("pinned input embedding and LM head must be distinct checkpoint artifacts")
-
-        embedding_mapper = ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=MESH_SHAPE, dims=(None, 0))
-        embedding = cache.load_or_create(
-            name="embedding",
-            mesh_device=mesh_device,
-            host_factory=lambda: checkpoint.tensor(EMBEDDING_NAME),
-            mapper=embedding_mapper,
-            dtype=ttnn.bfloat16,
-            layout=ttnn.ROW_MAJOR_LAYOUT,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            global_shape=(VOCAB_SIZE, HIDDEN_SIZE),
-            local_shape=(LOCAL_VOCAB_SIZE, HIDDEN_SIZE),
-            placement=TensorPlacement.VOCAB_SHARDED,
-            shard_dim=0,
-        )
-
         lm_head_chunks = []
         chunk_offset = 0
         for chunk_index, chunk_size in enumerate(LM_HEAD_CHUNK_COLUMNS):
@@ -1162,6 +1118,58 @@ class Qwen38TTNNModelIOWeights:
             chunk_offset += chunk_size
         if chunk_offset != LOCAL_VOCAB_SIZE:
             raise AssertionError("LM-head chunks do not cover one exact vocabulary shard")
+        return tuple(lm_head_chunks)
+
+    @classmethod
+    def from_checkpoint(
+        cls,
+        checkpoint: Qwen38Checkpoint,
+        placement: Qwen38Placement,
+        mesh_device,
+        mesh_contract: Qwen38MeshContract,
+        cache: Qwen38IOCache,
+        lm_head_dtype=None,
+    ) -> "Qwen38TTNNModelIOWeights":
+        mesh_contract.validate_mesh(mesh_device)
+        if lm_head_dtype is None:
+            lm_head_dtype = ttnn.bfloat16  # the production path
+        _validate_exact_config(checkpoint, placement)
+        validate_terminal_architecture(checkpoint)
+        if tuple(placement.physical_ids) != mesh_contract.physical_ids:
+            raise ValueError("numerical placement and live mesh contract have different physical order")
+        if cache.mesh_contract != mesh_contract:
+            raise ValueError("model I/O cache was not constructed for this mesh contract")
+        if cache.identity.checkpoint_config_sha256 != checkpoint.config.config_sha256:
+            raise ValueError("model I/O cache and checkpoint config identities differ")
+
+        for name in (EMBEDDING_NAME, LM_HEAD_NAME):
+            metadata = checkpoint.metadata(name)
+            if metadata.dtype != "BF16" or metadata.shape != (VOCAB_SIZE, HIDDEN_SIZE):
+                raise ValueError(
+                    f"checkpoint model I/O tensor {name} must be BF16 {(VOCAB_SIZE, HIDDEN_SIZE)}, "
+                    f"got {metadata.dtype} {metadata.shape}"
+                )
+        if checkpoint.weight_map[EMBEDDING_NAME] == checkpoint.weight_map[LM_HEAD_NAME]:
+            # The released tensors are untied and live in distinct source shards; catch accidental aliasing before a
+            # 1.27-GB tensor is read.
+            raise ValueError("pinned input embedding and LM head must be distinct checkpoint artifacts")
+
+        embedding_mapper = ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=MESH_SHAPE, dims=(None, 0))
+        embedding = cache.load_or_create(
+            name="embedding",
+            mesh_device=mesh_device,
+            host_factory=lambda: checkpoint.tensor(EMBEDDING_NAME),
+            mapper=embedding_mapper,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            global_shape=(VOCAB_SIZE, HIDDEN_SIZE),
+            local_shape=(LOCAL_VOCAB_SIZE, HIDDEN_SIZE),
+            placement=TensorPlacement.VOCAB_SHARDED,
+            shard_dim=0,
+        )
+
+        lm_head_chunks = cls.load_lm_head_chunks(checkpoint, placement, mesh_device, cache, lm_head_dtype)
 
         replicated_anchor = ttnn.from_torch(
             torch.zeros((1, 1, 1, 1), dtype=torch.bfloat16),
@@ -1682,6 +1690,7 @@ class Qwen38TTNNLMHead:
         *,
         collective_topology=None,
         decode_dram_workers_per_bank: int = 1,
+        math_fidelity: str | None = None,
     ) -> None:
         mesh_contract.validate_mesh(mesh_device)
         if mesh_device.arch() != ttnn.Arch.BLACKHOLE:
@@ -1711,10 +1720,12 @@ class Qwen38TTNNLMHead:
             packer_l1_acc=False,
         )
         # The chunk linears run the fidelity of their weight format (decode_matmul: HiFi4 for bf16, HiFi2 for bf8,
-        # LoFi for bf4); every other program keeps compute_config.
+        # LoFi for bf4); every other program keeps compute_config. ``math_fidelity`` (a ttnn.MathFidelity name)
+        # overrides it (D36: the drafter-only head's QWEN38_MTP_DRAFT_LM_HEAD_FIDELITY).
+        self.math_fidelity = math_fidelity or dense_math_fidelity_name(weights.lm_head_dtype)
         self.weight_compute_config = ttnn.init_device_compute_kernel_config(
             mesh_device.arch(),
-            math_fidelity=getattr(ttnn.MathFidelity, dense_math_fidelity_name(weights.lm_head_dtype)),
+            math_fidelity=getattr(ttnn.MathFidelity, self.math_fidelity),
             math_approx_mode=False,
             fp32_dest_acc_en=True,
             packer_l1_acc=False,
@@ -2212,3 +2223,9 @@ class Qwen38TTNNModelIO:
             collective_topology=collective_topology,
             decode_dram_workers_per_bank=decode_dram_workers_per_bank,
         )
+        # D36: the MTP drafter's head calls (the verify tail's alignment head and the draft rows) go through
+        # draft_lm_head: the verify head's own module unless the builder attached a drafter-only copy
+        # (QWEN38_MTP_DRAFT_LM_HEAD_DTYPE); shadow_lm_head is the measurement-only second head
+        # (QWEN38_MTP_DRAFT_LM_HEAD_SHADOW), never on a served path.
+        self.draft_lm_head = self.lm_head
+        self.shadow_lm_head = None

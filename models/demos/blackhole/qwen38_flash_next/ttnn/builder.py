@@ -16,6 +16,7 @@ routed experts.
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import inspect
 import json
@@ -58,6 +59,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.decode_matmul import (  # noq
     decode_dram_workers_placement,
     default_dense_weight_plan,
     dense_dtype_tag,
+    draft_lm_head_plan,
     qualify_decode_dram_workers,
     validate_decode_dram_workers,
 )
@@ -68,6 +70,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.embedding import (
     Qwen38IOCacheIdentity,
     Qwen38TTNNEmbeddingSyncPolicy,
     Qwen38TTNNModelIO,
+    Qwen38TTNNLMHead,
     Qwen38TTNNModelIOWeights,
     validate_terminal_architecture,
 )
@@ -1391,12 +1394,43 @@ class Qwen38TTNNBuilder:
                 else Qwen38TTNNEmbeddingSyncPolicy.CORRECTNESS_FENCED
             ),
         )
+        self._attach_drafter_heads(model_io, weights)
         if TP_SIZE != 4:
             # The lookups read only the sentinel-padded copy the embedding made at construction (the pad is queued
             # ahead of any later write): the unpadded table goes, 0.64 GB per card at TP2, 1.27 GB at TP1 (about one
             # more resident expert layer). TP4 keeps its validated layout.
             ttnn.deallocate(weights.embedding)
         return model_io
+
+    def _attach_drafter_heads(self, model_io: Qwen38TTNNModelIO, weights: Qwen38TTNNModelIOWeights) -> None:
+        """D36 (``draft_lm_head_plan``): a drafter-only LM head copy and the measurement-only shadow head; nothing
+        when the switches are unset (the drafter shares ``model_io.lm_head``)."""
+
+        plan = draft_lm_head_plan()
+
+        def head(dtype, fidelity):
+            if dtype == weights.lm_head_dtype and fidelity in (None, model_io.lm_head.math_fidelity):
+                return model_io.lm_head
+            chunks = Qwen38TTNNModelIOWeights.load_lm_head_chunks(
+                self.checkpoint, self.placement, self.mesh_device, self.io_cache, dtype
+            )
+            return Qwen38TTNNLMHead(
+                self.mesh_device,
+                self.mesh_contract,
+                dataclasses.replace(weights, lm_head_chunks=chunks, lm_head_dtype=dtype),
+                collective_topology=self.collective_topology,
+                decode_dram_workers_per_bank=self.decode_dram_workers_per_bank,
+                math_fidelity=fidelity,
+            )
+
+        if plan.dtype is not None or plan.fidelity is not None:
+            model_io.draft_lm_head = head(
+                weights.lm_head_dtype if plan.dtype is None else plan.dtype, plan.fidelity
+            )
+        if plan.shadow_dtype is not None or plan.shadow_fidelity is not None:
+            model_io.shadow_lm_head = head(
+                weights.lm_head_dtype if plan.shadow_dtype is None else plan.shadow_dtype, plan.shadow_fidelity
+            )
 
     def _build_final_mixer(self, *, namespace: Namespace) -> Qwen38TTNNFinalMixer:
         weights = Qwen38TTNNFinalMixerWeights.from_checkpoint(
@@ -1492,6 +1526,18 @@ class Qwen38TTNNBuilder:
                 layers=components.layers,
                 final_mixer=components.final_mixer,
             )
+            if components.model_io.shadow_lm_head is not None:
+                from models.demos.blackhole.qwen38_flash_next.ttnn.mtp_draft_head_shadow import (
+                    Qwen38TTNNDraftHeadShadow,
+                )
+
+                # D36 measurement only: the drafter's head calls recorded beside the shadow head's
+                model.draft_head_shadow = Qwen38TTNNDraftHeadShadow(
+                    self.mesh_device,
+                    self.mesh_contract,
+                    components.model_io.draft_lm_head,
+                    components.model_io.shadow_lm_head,
+                )
             result = Qwen38TTNNBuiltTarget(model=model, components=components)
             self._built_target = True
             return result

@@ -365,6 +365,58 @@ def default_dense_weight_plan(environ: Mapping[str, str] | None = None) -> Dense
     return DenseWeightPlan(dtypes)
 
 
+# D36: a drafter-only copy of the LM head. ``QWEN38_MTP_DRAFT_LM_HEAD_DTYPE`` (bf16 / bf8 / bf4; unset: the drafter
+# shares the verify head) builds a second set of LM-head chunks that only the MTP drafter's head calls read (the verify
+# tail's alignment head, the draft rows); the verify head keeps the dense plan's ``lm_head`` dtype.
+# ``QWEN38_MTP_DRAFT_LM_HEAD_FIDELITY`` (LoFi / HiFi2 / HiFi3 / HiFi4) overrides the dtype's DENSE_MATH_FIDELITY_NAMES
+# entry. ``QWEN38_MTP_DRAFT_LM_HEAD_SHADOW`` (a dtype; measurement only) builds a third head that the drafter also
+# runs on the same rows, its candidate rows recorded beside the drafter's (``mtp_draft_head_shadow``).
+DRAFT_LM_HEAD_DTYPE_ENV = "QWEN38_MTP_DRAFT_LM_HEAD_DTYPE"
+DRAFT_LM_HEAD_FIDELITY_ENV = "QWEN38_MTP_DRAFT_LM_HEAD_FIDELITY"
+DRAFT_LM_HEAD_SHADOW_ENV = "QWEN38_MTP_DRAFT_LM_HEAD_SHADOW"
+MATH_FIDELITY_NAMES = ("LoFi", "HiFi2", "HiFi3", "HiFi4")
+
+
+@dataclass(frozen=True)
+class DraftLMHeadPlan:
+    """The drafter's head (``dtype`` None: share the verify head) and the measurement-only shadow head."""
+
+    dtype: Any = None
+    fidelity: str | None = None
+    shadow_dtype: Any = None
+    shadow_fidelity: str | None = None
+
+
+def _parse_fidelity(raw: str, *, source: str) -> str | None:
+    key = raw.strip()
+    if not key:
+        return None
+    for name in MATH_FIDELITY_NAMES:
+        if key.lower() == name.lower():
+            return name
+    raise ValueError(f"{source} must be one of {MATH_FIDELITY_NAMES}, got {raw!r}")
+
+
+def draft_lm_head_plan(environ: Mapping[str, str] | None = None) -> DraftLMHeadPlan:
+    """``QWEN38_MTP_DRAFT_LM_HEAD_{DTYPE,FIDELITY,SHADOW,SHADOW_FIDELITY}``; all unset: the drafter shares the verify
+    head and no shadow runs (the default)."""
+
+    env = os.environ if environ is None else environ
+
+    def dtype_of(key):
+        raw = env.get(key, "").strip()
+        return parse_dense_weight_dtype(raw, source=key) if raw else None
+
+    return DraftLMHeadPlan(
+        dtype=dtype_of(DRAFT_LM_HEAD_DTYPE_ENV),
+        fidelity=_parse_fidelity(env.get(DRAFT_LM_HEAD_FIDELITY_ENV, ""), source=DRAFT_LM_HEAD_FIDELITY_ENV),
+        shadow_dtype=dtype_of(DRAFT_LM_HEAD_SHADOW_ENV),
+        shadow_fidelity=_parse_fidelity(
+            env.get(DRAFT_LM_HEAD_SHADOW_ENV + "_FIDELITY", ""), source=DRAFT_LM_HEAD_SHADOW_ENV + "_FIDELITY"
+        ),
+    )
+
+
 def mesh_dram_bank_worker_signatures(mesh_device) -> dict[tuple[int, int], tuple[tuple[int, int], ...]]:
     """Per mesh coordinate, the DRAM bank -> worker core order the DRAM-sharded matmul reads in1 with (NOC 0)."""
 

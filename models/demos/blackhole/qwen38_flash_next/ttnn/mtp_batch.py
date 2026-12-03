@@ -742,7 +742,12 @@ def _forward_alignment_batch(
     # which a greedy-policy pass does not write; see mtp_v2._forward_alignment)
     retained: list[Any] | None = None if draft_samplers is None else []
     lanes_row = _resolve_rows(
-        model, hidden, rows=batch.total_rows, sentinel_tail=batch.sentinel_tail, retain=retained
+        model,
+        hidden,
+        rows=batch.total_rows,
+        sentinel_tail=batch.sentinel_tail,
+        retain=retained,
+        lm_head=mtp_v2.drafter_lm_head(model),
     )
     _deallocate(hidden)
     first_drafts = []
@@ -803,7 +808,7 @@ def _sample_alignment_drafts(model, batch, draft_samplers, logits, greedy_lanes)
 
     dram = ttnn.DRAM_MEMORY_CONFIG
     candidates = mtp_v2.split_candidate_rows(
-        model.model_io.lm_head, logits, batch.lanes[0].verify.split, into=batch.sampler_rows
+        mtp_v2.drafter_lm_head(model), logits, batch.lanes[0].verify.split, into=batch.sampler_rows
     )
     mtp_v2.release_logits(logits)
     rows, width = batch.rows, CANDIDATE_LANES_PER_ROW
@@ -1241,7 +1246,12 @@ def forward_draft_batch(
                 resolved = None
             else:
                 resolved = _resolve_rows(
-                    model, hidden, rows=batch.batch, sentinel_tail=batch.draft_sentinel, retain=retained
+                    model,
+                    hidden,
+                    rows=batch.batch,
+                    sentinel_tail=batch.draft_sentinel,
+                    retain=retained,
+                    lm_head=mtp_v2.drafter_lm_head(model),
                 )
             _deallocate(hidden)
             if draft_samplers is None:
@@ -1250,7 +1260,7 @@ def forward_draft_batch(
             else:
                 (logits,) = retained
                 candidates = mtp_v2.split_candidate_rows(
-                    model.model_io.lm_head, logits, lanes[0].verify.split, into=batch.draft_rows
+                    mtp_v2.drafter_lm_head(model), logits, lanes[0].verify.split, into=batch.draft_rows
                 )
                 mtp_v2.release_logits(logits)
                 width = CANDIDATE_LANES_PER_ROW

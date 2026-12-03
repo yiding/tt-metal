@@ -768,7 +768,7 @@ def _sample_alignment_drafts(model, batch, draft_samplers, logits, greedy_lanes)
     candidates = mtp_v2.split_candidate_rows(
         model.model_io.lm_head, logits, batch.lanes[0].verify.split, into=batch.sampler_rows
     )
-    _deallocate(logits.tensor)
+    mtp_v2.release_logits(logits)
     rows, width = batch.rows, CANDIDATE_LANES_PER_ROW
     drawn = []
     for lane, sampler, greedy_lane in zip(batch.lanes, draft_samplers, greedy_lanes):
@@ -1237,7 +1237,7 @@ def forward_draft_batch(
                 candidates = mtp_v2.split_candidate_rows(
                     model.model_io.lm_head, logits, lanes[0].verify.split, into=batch.draft_rows
                 )
-                _deallocate(logits.tensor)
+                mtp_v2.release_logits(logits)
                 width = CANDIDATE_LANES_PER_ROW
                 for lane_drafts, lane, sampler, lane_rows in zip(drafts, lanes, draft_samplers, draw_rows):
                     own = ttnn.slice(candidates, (0, 0, lane.index, 0), (1, 1, lane.index + 1, width), memory_config=dram)

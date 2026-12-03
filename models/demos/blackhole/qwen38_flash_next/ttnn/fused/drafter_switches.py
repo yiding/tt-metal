@@ -16,6 +16,7 @@ from .registry import BITWISE, FusedKernel, enabled, register
 
 MTP_MIXER_DS = "mtp_mixer_ds"  # item 1a: the MTP input mixer's fc linears on the DRAM-sharded program
 MTP_TAIL_REUSE_INPUTS = "mtp_tail_reuse_inputs"  # item 7a: the split tail reads the head's position inputs
+MTP_LM_HEAD_CHUNKS = "mtp_lm_head_chunks"  # item 3a: the drafter's scans read the LM head's chunks (no concat)
 
 
 def _switch_only(*_args, **_kwargs):
@@ -37,7 +38,17 @@ for _name, _replaces in (
         "the split verify tail's second derivation of the RoPE rows and QSA verify inputs at the same P: the head "
         "copies its own into buffers allocated before any capture and the tail reads them",
     ),
+    (
+        MTP_LM_HEAD_CHUNKS,
+        "the drafter LM head's concat of its column chunks (16 at TP2) into the [1,1,rows,vocab/TP] logits: the greedy_tail "
+        "scans (scan, rows_scan) read the chunks through (chunk, page) segments",
+    ),
 ):
     register(FusedKernel(name=_name, replaces=_replaces, tolerance=BITWISE, fused=_switch_only, composed=_switch_only))
 
-__all__ = ["MTP_MIXER_DS", "MTP_TAIL_REUSE_INPUTS", "switch_on"]
+__all__ = [
+    "MTP_LM_HEAD_CHUNKS",
+    "MTP_MIXER_DS",
+    "MTP_TAIL_REUSE_INPUTS",
+    "switch_on",
+]

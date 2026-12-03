@@ -1736,7 +1736,9 @@ class Qwen38TTNNLMHead:
         # greedy_tail (a default): candidates and the device resolve bind to ttnn/fused/greedy_tail at construction.
         from models.demos.blackhole.qwen38_flash_next.ttnn import fused as fused_kernels
 
-        if fused_kernels.enabled("greedy_tail"):
+        # D37 item 3a: whether greedy_candidates is the scan's (one row), the only greedy reader of logit_chunks
+        self.greedy_tail_fused = fused_kernels.enabled("greedy_tail")
+        if self.greedy_tail_fused:
             from models.demos.blackhole.qwen38_flash_next.ttnn.fused import greedy_tail as fused_greedy_tail
 
             self.greedy_candidates = functools.partial(fused_greedy_tail.greedy_candidates_fused, self)
@@ -1754,8 +1756,8 @@ class Qwen38TTNNLMHead:
                 "candidate_row folds into greedy_tail's scan: QWEN38_FUSED_OFF=greedy_tail must take it off too"
             )
 
-    def _mark_vocab_shard(self, tensor, *, rows: int) -> None:
-        expected = (1, 1, rows, LOCAL_VOCAB_SIZE)
+    def _mark_vocab_shard(self, tensor, *, rows: int, width: int = LOCAL_VOCAB_SIZE) -> None:
+        expected = (1, 1, rows, width)
         if _shape(tensor) != expected:
             raise RuntimeError(f"LM-head logits have local shape {_shape(tensor)}, expected {expected}")
         reference_topology = self.weights.lm_head_chunks[0].tensor_topology()
@@ -1769,6 +1771,38 @@ class Qwen38TTNNLMHead:
         self.mesh_contract.validate_tensor(tensor, placement=TensorPlacement.VOCAB_SHARDED, shard_dim=3)
 
     def __call__(self, hidden_shard) -> Qwen38ShardedLogits:
+        outputs, rows = self._chunk_outputs(hidden_shard)
+        logits = outputs[0] if len(outputs) == 1 else ttnn.concat(outputs, dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        if len(outputs) > 1:
+            _deallocate(*outputs)
+        self._mark_vocab_shard(logits, rows=rows)
+        if logits.dtype != ttnn.bfloat16 or logits.layout != ttnn.TILE_LAYOUT:
+            raise RuntimeError("LM-head logits must be TILE BF16")
+        return Qwen38ShardedLogits(
+            tensor=logits,
+            vocab_ranges=self.weights.vocab_ranges,
+            global_shape=(1, 1, rows, VOCAB_SIZE),
+        )
+
+    def logit_chunks(self, hidden_shard) -> Qwen38ShardedLogits:
+        """D37 item 3a: :meth:`__call__` without the concat: ``tensor`` is a ``greedy_tail.LogitChunks`` of the chunk
+        linears' DRAM outputs (each stamped vocab-sharded). Only the greedy_tail scans (``scan``, ``rows_scan``) read
+        it; release it with ``release_logits``."""
+
+        from models.demos.blackhole.qwen38_flash_next.ttnn.fused.greedy_tail import LogitChunks
+
+        outputs, rows = self._chunk_outputs(hidden_shard)
+        for tensor, width in zip(outputs, self.weights.lm_head_chunk_sizes):
+            self._mark_vocab_shard(tensor, rows=rows, width=width)
+        return Qwen38ShardedLogits(
+            tensor=LogitChunks(outputs),
+            vocab_ranges=self.weights.vocab_ranges,
+            global_shape=(1, 1, rows, VOCAB_SIZE),
+        )
+
+    def _chunk_outputs(self, hidden_shard) -> tuple[list[Any], int]:
+        """The chunk linears' DRAM interleaved outputs ``[1,1,rows,width_c]`` in column order, and ``rows``."""
+
         shape = _shape(hidden_shard)
         if len(shape) != 4 or shape[:2] != (1, 1) or shape[2] <= 0 or shape[3] != LOCAL_HIDDEN_SIZE:
             raise ValueError(f"LM-head input must be global-B1 [1,1,rows,{LOCAL_HIDDEN_SIZE}], got {shape}")
@@ -1801,17 +1835,7 @@ class Qwen38TTNNLMHead:
             outputs.append(ttnn.to_memory_config(chunk_ws, ttnn.DRAM_MEMORY_CONFIG))
             _deallocate(chunk_ws)
         _deallocate(hidden_ws, full_hidden)
-        logits = outputs[0] if len(outputs) == 1 else ttnn.concat(outputs, dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-        if len(outputs) > 1:
-            _deallocate(*outputs)
-        self._mark_vocab_shard(logits, rows=rows)
-        if logits.dtype != ttnn.bfloat16 or logits.layout != ttnn.TILE_LAYOUT:
-            raise RuntimeError("LM-head logits must be TILE BF16")
-        return Qwen38ShardedLogits(
-            tensor=logits,
-            vocab_ranges=self.weights.vocab_ranges,
-            global_shape=(1, 1, rows, VOCAB_SIZE),
-        )
+        return outputs, rows
 
     def _validate_logits(self, logits: Qwen38ShardedLogits) -> int:
         if not isinstance(logits, Qwen38ShardedLogits):
@@ -1824,11 +1848,12 @@ class Qwen38TTNNLMHead:
             or _shape(logits.tensor) != (1, 1, rows, LOCAL_VOCAB_SIZE)
         ):
             raise ValueError(f"sharded-logit shape or vocabulary ownership differs from the exact TP{TP_SIZE} contract")
-        self.mesh_contract.validate_tensor(
-            logits.tensor,
-            placement=TensorPlacement.VOCAB_SHARDED,
-            shard_dim=3,
-        )
+        # D37 item 3a: a LogitChunks tensor (``logit_chunks``) holds the shard's column chunks
+        from models.demos.blackhole.qwen38_flash_next.ttnn.fused.greedy_tail import LogitChunks
+
+        chunked = isinstance(logits.tensor, LogitChunks)
+        for tensor in logits.tensor.tensors if chunked else (logits.tensor,):
+            self.mesh_contract.validate_tensor(tensor, placement=TensorPlacement.VOCAB_SHARDED, shard_dim=3)
         return rows
 
     def gather_full_logits(self, logits: Qwen38ShardedLogits):

@@ -1399,7 +1399,7 @@ def _sample_alignment_draft(model, verify, draft_sampler, logits, greedy_lane):
 
     lm_head = model.model_io.lm_head
     candidates = split_candidate_rows(lm_head, logits, verify.split, into=draft_sampler.alignment_candidates)
-    _deallocate(logits.tensor)
+    release_logits(logits)
     row = draft_sampler.alignment_row(candidates)
     if not same_buffer(candidates, draft_sampler.alignment_candidates):
         _deallocate(candidates)
@@ -2206,17 +2206,57 @@ def greedy_from_row_resolved(
     return fused_sampler_tail.greedy_from_row_enabled(environ)
 
 
-def head_logits_rows(model: Qwen38TTNNTextModel, hidden_rows, *, rows: int):
-    """D37 item 2: :func:`_resolve_rows`' LM head without its greedy chain: the ``rows`` real rows' sharded logits."""
+def head_logits_rows(model: Qwen38TTNNTextModel, hidden_rows, *, rows: int, chunks: bool | None = None):
+    """D37 item 2: :func:`_resolve_rows`' LM head without its greedy chain: the ``rows`` real rows' sharded logits,
+    read only by the candidate rows' scan; with ``chunks`` (item 3a; None: ``logit_chunks_enabled``) the LM head's
+    chunks unconcatenated. Release them with :func:`release_logits`."""
 
     lm_head = model.model_io.lm_head
+    if chunks is None:
+        chunks = logit_chunks_enabled()
     if rows == CHUNK_ROWS:
-        return lm_head(hidden_rows)
+        return drafter_logits(lm_head, hidden_rows, chunks=chunks)
     head_rows = ttnn.slice(hidden_rows, (0, 0, 0, 0), (1, 1, rows, LOCAL_HIDDEN_SIZE), memory_config=ttnn.DRAM_MEMORY_CONFIG)
     head_rows.update_tensor_topology(hidden_rows.tensor_topology())
-    logits = lm_head(head_rows)
+    logits = drafter_logits(lm_head, head_rows, chunks=chunks)
     _deallocate(head_rows)
     return logits
+
+
+def logit_chunks_enabled(environ: Mapping[str, str] | None = None) -> bool:
+    """D37 item 3a: whether the drafter's scan-only LM-head reads take the chunks (``QWEN38_FUSED_OFF`` naming
+    ``mtp_lm_head_chunks`` keeps the concat)."""
+
+    from models.demos.blackhole.qwen38_flash_next.ttnn.fused import drafter_switches
+
+    return drafter_switches.switch_on(drafter_switches.MTP_LM_HEAD_CHUNKS, environ)
+
+
+def drafter_logits(lm_head, hidden, *, chunks: bool):
+    """The LM head's sharded logits of ``hidden``; with ``chunks`` (D37 item 3a) its column chunks unconcatenated
+    (``Qwen38TTNNLMHead.logit_chunks``), for callers whose every reader is a greedy_tail scan."""
+
+    if chunks and hasattr(lm_head, "logit_chunks"):
+        return lm_head.logit_chunks(hidden)
+    return lm_head(hidden)
+
+
+def draft_step_chunks(lm_head, split, *, sampled: bool) -> bool:
+    """D37 item 3a: whether a draft step's logits can stay chunks: its greedy read is the one-row scan (greedy_tail
+    bound at the LM head) and, when it samples, its candidate row is the scan's (``split.fused_candidates``)."""
+
+    if not logit_chunks_enabled() or not getattr(lm_head, "greedy_tail_fused", False) or not hasattr(lm_head, "logit_chunks"):
+        return False
+    return not sampled or bool(getattr(split, "fused_candidates", False))
+
+
+def release_logits(logits) -> None:
+    """Free sharded logits from :func:`drafter_logits`: the tensor, or each of its chunks."""
+
+    from models.demos.blackhole.qwen38_flash_next.ttnn.fused.greedy_tail import LogitChunks
+
+    tensor = logits.tensor
+    _deallocate(*(tensor.tensors if isinstance(tensor, LogitChunks) else (tensor,)))
 
 
 def split_candidate_rows(lm_head, logits, split, *, into):
@@ -2945,6 +2985,7 @@ def forward_draft(
             raise ValueError("the draft sampler must be the verify state's split's")
         if derive_history:
             forward_draft_history(model, verify, draft)
+        chunked = draft_step_chunks(lm_head, getattr(verify, "split", None), sampled=draft_sampler is not None)  # D37 3a
         draw_rows: list[Any] = []
         next_token = _lane(verify_output.readback, READBACK_FIXED_LANES.index("next_token"))
         drafts = [_lane(verify_output.readback, READBACK_FIXED_LANES.index("first_draft"))]
@@ -3017,12 +3058,12 @@ def forward_draft(
                     f"draft residual row has shape {_shape(residual_row)}, expected {MTP_RESIDUAL_SHAPE}"
                 )
             hidden = alignment.final_mixer(residual_row)
-            logits = lm_head(hidden)
+            logits = lm_head.logit_chunks(hidden) if chunked else lm_head(hidden)  # D37 item 3a: chunks for the scans
             if draft_sampler is not None and verify.split.greedy_from_row:
                 # D37 item 2: no greedy chain; the draw takes the greedy id from its candidate row
                 _deallocate(hidden)
                 draw_row = split_candidate_rows(lm_head, logits, verify.split, into=draft_sampler.scratch_row)
-                _deallocate(logits.tensor)
+                release_logits(logits)
                 drafts.append(draft_sampler.draw(draw_row, None, row + 1))
                 draw_rows.append(draw_row)
                 _deallocate(position)
@@ -3033,7 +3074,8 @@ def forward_draft(
                 continue
             candidates = lm_head.greedy_candidates(logits, values_by_gather=True)
             if draft_sampler is None:
-                _deallocate(logits.tensor, hidden)
+                release_logits(logits)
+                _deallocate(hidden)
                 resolved = lm_head.resolve_greedy_on_device(candidates)  # FP32 TILE token row, column 0 = the id
                 _deallocate(candidates.local_indices, candidates.local_values)
                 resolved_lanes = ttnn.to_layout(resolved, ttnn.ROW_MAJOR_LAYOUT, memory_config=dram)
@@ -3046,7 +3088,7 @@ def forward_draft(
                 _deallocate(candidates.local_indices, candidates.local_values)
                 # D32: the greedy scan stays the greedy form's (the captured greedy draft shares its programs)
                 draw_row = split_candidate_rows(lm_head, logits, verify.split, into=draft_sampler.scratch_row)
-                _deallocate(logits.tensor)
+                release_logits(logits)
                 drafts.append(draft_sampler.draw(draw_row, resolved, row + 1))
                 draw_rows.append(draw_row)
                 _deallocate(resolved, position)
@@ -4653,6 +4695,9 @@ __all__ = [
     "capture_mode_switches",
     "capture_verify",
     "capture_verify_head",
+    "drafter_logits",
+    "logit_chunks_enabled",
+    "release_logits",
     "fill_prologue_slot",
     "Qwen38TTNNSplitPrologueSlot",
     "tail_reuse_inputs_enabled",

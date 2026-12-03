@@ -66,6 +66,7 @@ DEFAULT_ON: frozenset[str] = frozenset(
         "candidate_row",
         "mtp_mixer_ds",
         "mtp_tail_reuse_inputs",
+        "mtp_lm_head_chunks",
         "shared_expert",
         "moe_dense",
         "host_routed_pack",
@@ -194,6 +195,9 @@ TP_ADMITTED["mtp_mixer_ds"] = frozenset({2})
 # D37 item 7a: the split tail reads the head's RoPE rows / QSA verify inputs (ttnn.copy into pre-capture buffers): no
 # kernel, TP-free (replicated position inputs); the tail's inputs are the head's bytes at the same P.
 TP_ADMITTED["mtp_tail_reuse_inputs"] = frozenset({1, 2, 4})
+# D37 item 3a: the greedy_tail scans' segmented reads of the LM head's column chunks (8 / 16 / 32 at TP4 / TP2 / TP1; any
+# count of tile-aligned chunks): the concat's values and global ids (tests/test_d37_logit_chunks_device.py).
+TP_ADMITTED["mtp_lm_head_chunks"] = frozenset({1, 2, 4})
 # ple: local hidden 2560/TP (PLE_BRANCH_TILES conv geometry), body and injected forms over 4 positions, conv state rows.
 TP_ADMITTED["ple"] = frozenset({1, 2, 4})
 # position_derive: TP-free (replicated position rows).

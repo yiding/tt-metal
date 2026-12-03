@@ -11,8 +11,11 @@
 // The hot loop reads two lanes per 32-bit word and rejects a lane whose raw key is not above the list's last key
 // (the raw key of -0.0, 0x7FFF, sits just below +0.0's 0x8000 and is never a kept key, so the raw test rejects exactly
 // what the canonical one would); a lane that passes is canonicalized and inserted.
-// Named compile-time args: cb_stage, lanes_per_tile, candidates.  Compile-time args: TensorAccessorArgs(logits),
-// (lists).  Runtime args: 0 logits addr, 1 lists addr, 2 first tile, 3 tile count, 4 row, 5 list page.
+// segmented (D37 item 3a): the logits are the LM head's column chunks (scan.cpp's form): from runtime arg 6 the
+// segment count, then (chunk addr, first page in the chunk, pages) per segment; tile ids stay global.
+// Named compile-time args: cb_stage, lanes_per_tile, candidates, segmented.  Compile-time args:
+// TensorAccessorArgs(logits), (lists).  Runtime args: 0 logits addr, 1 lists addr, 2 first tile, 3 tile count, 4 row,
+// 5 list page, 6.. the segments (segmented).
 
 #include <cstdint>
 
@@ -26,6 +29,8 @@
 constexpr uint32_t cb_stage = get_named_compile_time_arg_val("cb_stage");
 constexpr uint32_t lanes_per_tile = get_named_compile_time_arg_val("lanes_per_tile");
 constexpr uint32_t candidates = get_named_compile_time_arg_val("candidates");
+constexpr uint32_t segmented = get_named_compile_time_arg_val("segmented");
+constexpr uint32_t segments_arg = 6;
 static_assert(candidates > 0, "the candidate rows keep at least one candidate per item");
 static_assert(lanes_per_tile == 32, "a tile row is two 16-lane face rows");
 constexpr uint32_t grain_bytes = 64;
@@ -69,6 +74,28 @@ void __attribute__((noinline)) insert(List& list, uint32_t bits, uint32_t id) {
     }
 }
 
+// read(accessor, page, t) for the item's tiles t = 0 .. count - 1 in order (scan.cpp's for_each_tile)
+template <typename Args, typename Read>
+FORCE_INLINE void for_each_tile(const Args& args, uint32_t logits_addr, uint32_t first, uint32_t count, Read read) {
+    if constexpr (segmented) {
+        const uint32_t segments = get_arg_val<uint32_t>(segments_arg);
+        uint32_t t = 0;
+        for (uint32_t s = 0; s < segments; ++s) {
+            const auto chunk = TensorAccessor(args, get_arg_val<uint32_t>(segments_arg + 1 + 3 * s));
+            const uint32_t page = get_arg_val<uint32_t>(segments_arg + 2 + 3 * s);
+            const uint32_t pages = get_arg_val<uint32_t>(segments_arg + 3 + 3 * s);
+            for (uint32_t i = 0; i < pages; ++i, ++t) {
+                read(chunk, page + i, t);
+            }
+        }
+    } else {
+        const auto logits = TensorAccessor(args, logits_addr);
+        for (uint32_t t = 0; t < count; ++t) {
+            read(logits, first + t, t);
+        }
+    }
+}
+
 void kernel_main() {
     const uint32_t logits_addr = get_arg_val<uint32_t>(0);
     const uint32_t lists_addr = get_arg_val<uint32_t>(1);
@@ -78,7 +105,6 @@ void kernel_main() {
     const uint32_t page = get_arg_val<uint32_t>(5);
     constexpr auto logits_args = TensorAccessorArgs<0>();
     constexpr auto lists_args = TensorAccessorArgs<logits_args.next_compile_time_args_offset()>();
-    const auto logits = TensorAccessor(logits_args, logits_addr);
     const auto lists = TensorAccessor(lists_args, lists_addr);
 
     const Noc noc;
@@ -91,20 +117,20 @@ void kernel_main() {
     const uint32_t row_bytes = (row & 15) * face_row_bytes;
     const uint32_t grain_offset = row_bytes & ~(grain_bytes - 1);
     const uint32_t in_grain_words = (row_bytes & (grain_bytes - 1)) / 4;  // 32-bit words into the grain: 0 or 8
-    for (uint32_t t = 0; t < count; ++t) {
+    for_each_tile(logits_args, logits_addr, first, count, [&](const auto& logits, uint32_t page, uint32_t t) {
         noc.async_read(
             logits,
             stage,
             grain_bytes,
-            {.page_id = first + t, .offset_bytes = left_face_offset + grain_offset},
+            {.page_id = page, .offset_bytes = left_face_offset + grain_offset},
             {.offset_bytes = 128 * t});
         noc.async_read(
             logits,
             stage,
             grain_bytes,
-            {.page_id = first + t, .offset_bytes = left_face_offset + face_bytes + grain_offset},
+            {.page_id = page, .offset_bytes = left_face_offset + face_bytes + grain_offset},
             {.offset_bytes = 128 * t + 64});
-    }
+    });
     noc.async_read_barrier();
 
     List list;

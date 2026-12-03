@@ -112,6 +112,69 @@ def _one_core(mesh):
     return core, ttnn.CoreRangeSet([ttnn.CoreRange(core, core)])
 
 
+class LogitChunks:
+    """D37 item 3a: the LM head's column chunks of one vocabulary shard in place of their concat.
+
+    Each chunk is a one-row-tile DRAM interleaved bf16 TILE tensor ``[1,1,rows,width_c]`` (the chunk linears' outputs,
+    in column order); ``scan`` and ``rows_scan`` read a core's tiles through (chunk, page) segments, so the 7.9 MB concat
+    of the padded logits tile never runs. The values read are the concat's (a column copy), the tile ids global:
+    bitwise. Shaped like the logits tensor for the hosts' checks (``shape``, ``dtype``, ``layout``)."""
+
+    def __init__(self, tensors) -> None:
+        tensors = tuple(tensors)
+        if not tensors:
+            raise ValueError("logit chunks need at least one chunk")
+        first = tensors[0]
+        rows = int(first.shape[2])
+        for tensor in tensors:
+            shape = tuple(int(v) for v in tensor.shape)
+            if (
+                len(shape) != 4
+                or shape[:3] != (1, 1, rows)
+                or shape[3] % TILE
+                or tensor.dtype != ttnn.bfloat16
+                or tensor.layout != ttnn.TILE_LAYOUT
+                or tensor.memory_config().buffer_type != ttnn.BufferType.DRAM
+                or tensor.memory_config().memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED
+            ):
+                raise ValueError(
+                    f"logit chunks must be DRAM interleaved bf16 TILE [1,1,{rows},w], got {tensor.dtype} "
+                    f"{tensor.layout} {shape}"
+                )
+        self.tensors = tensors
+        self.tiles = tuple(int(t.shape[3]) // TILE for t in tensors)
+        self.shape = (1, 1, rows, TILE * sum(self.tiles))
+        self.dtype, self.layout = first.dtype, first.layout
+
+    def device(self):
+        return self.tensors[0].device()
+
+    def tensor_topology(self):
+        return self.tensors[0].tensor_topology()
+
+    def segments(self, first: int, count: int) -> list[int]:
+        """``[n, (addr, first page, pages) x n]`` covering global tiles ``first .. first + count - 1``."""
+
+        out, start = [0], 0
+        for tensor, tiles in zip(self.tensors, self.tiles):
+            lo, hi = max(first, start), min(first + count, start + tiles)
+            if lo < hi:
+                out += [tensor.buffer_address(), lo - start, hi - lo]
+                out[0] += 1
+            start += tiles
+        if sum(out[3::3]) != count:
+            raise ValueError(f"tiles {first}..{first + count} are outside the {start} chunk tiles")
+        return out
+
+
+def _scan_source(logits):
+    """``(accessor tensor, io tensors, segmented)`` of a logits tensor or :class:`LogitChunks`."""
+
+    if isinstance(logits, LogitChunks):
+        return logits.tensors[0], list(logits.tensors), True
+    return logits, [logits], False
+
+
 def _rows_of(logits) -> int:
     shape = tuple(int(v) for v in logits.shape)
     if len(shape) != 4 or shape[:2] != (1, 1) or logits.dtype != ttnn.bfloat16 or logits.layout != ttnn.TILE_LAYOUT:
@@ -198,7 +261,8 @@ def greedy_candidates(
     if candidates:
         lists = fp.allocate((1, 1, len(work), 2 * candidates), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT, mesh, memory_config)
         row = fp.allocate((1, 1, 1, 2 * candidates), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT, mesh, memory_config)
-    scan_tensors = [logits, pairs] + ([lists] if candidates else [])
+    source, sources, segmented = _scan_source(logits)
+    scan_tensors = [source, pairs] + ([lists] if candidates else [])
     defines = [("GT_CANDIDATE_ROW", "1")] if candidates else []  # the kernels' list / row branches (see scan.cpp)
     scan = fp.reader_kernel(
         KERNELS["scan"],
@@ -207,9 +271,10 @@ def greedy_candidates(
         [
             (
                 w.core,
-                [logits.buffer_address(), pairs.buffer_address(), w.start, w.count, item_group[i]]
+                [source.buffer_address(), pairs.buffer_address(), w.start, w.count, item_group[i]]
                 + ([lists.buffer_address()] if candidates else [0])
-                + ([item_row[i]] if split else []),
+                + ([item_row[i]] if split else [0] if segmented else [])
+                + (logits.segments(w.start, w.count) if segmented else []),
             )
             for i, w in enumerate(work)
         ],
@@ -220,8 +285,10 @@ def greedy_candidates(
             "rows": rows,
             "candidates": candidates,
             "lane_split": int(split),
+            "segmented": int(segmented),
         },
     )
+    scan_tensors = sources + scan_tensors[1:]
     if rows == 1:
         scan_pages = scan_stage_pages(max(w.count for w in work), candidates)
     elif split:
@@ -570,6 +637,7 @@ def candidate_rows(logits, *, vocab_start, memory_config=ttnn.DRAM_MEMORY_CONFIG
     ids (the one-row candidate row's rule)."""
 
     rows = _rows_of(logits)
+    source, sources, segmented = _scan_source(logits)
     if not 1 <= rows <= TILE:
         raise ValueError(f"candidate rows take 1..{TILE} rows (one row tile), got {rows}")
     if candidates != CANDIDATES:
@@ -594,26 +662,32 @@ def candidate_rows(logits, *, vocab_start, memory_config=ttnn.DRAM_MEMORY_CONFIG
             make(
                 KERNELS["rows_scan"],
                 risc_grid,
-                [a for t in (logits, lists) for a in fp.accessor_args(t)],
+                [a for t in (source, lists) for a in fp.accessor_args(t)],
                 [
                     (
                         core.core,
                         [
-                            logits.buffer_address(),
+                            source.buffer_address(),
                             lists.buffer_address(),
                             ranges[i % groups][0],
                             ranges[i % groups][1],
                             i // groups,
                             i,
-                        ],
+                        ]
+                        + (logits.segments(*ranges[i % groups]) if segmented else []),
                     )
                     for i, core in mine
                 ],
-                named={"cb_stage": CB_STAGE + risc, "lanes_per_tile": TILE, "candidates": candidates},
+                named={
+                    "cb_stage": CB_STAGE + risc,
+                    "lanes_per_tile": TILE,
+                    "candidates": candidates,
+                    "segmented": int(segmented),
+                },
             )
         )
         cbs.append(fp.cb_descriptor(CB_STAGE + risc, ttnn.bfloat16, 2048, pages, risc_grid))
-    fp.run_program([logits, lists], fp.program_descriptor(kernels, cbs=cbs))
+    fp.run_program([*sources, lists], fp.program_descriptor(kernels, cbs=cbs))
     out = fp.allocate((1, 1, rows, 2 * candidates), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT, mesh, memory_config)
     row_cores = fp.split_work(rows, mesh, cores=rows)
     merge_grid = fp.core_rectangle(row_cores, mesh)

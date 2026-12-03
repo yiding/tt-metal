@@ -10,9 +10,14 @@
 // as one fp32 ROW_MAJOR page [values | ids] of the lists tensor (page = core); entry 0 is the argmax pair.
 // lane_split (rows > 1): each core reads only row r of its tiles and writes its pair to pairs row r, lane 4 g of its
 // tile group g; the merge compares the groups in increasing id order, so the result is bitwise the all-rows scan's.
-// Named compile-time args: cb_stage, lanes_per_tile, rows, candidates, lane_split.  Compile-time args:
+// segmented (D37 item 3a): the logits are the LM head's column chunks, not their concat.  Each chunk is a one-row-tile
+// DRAM interleaved bf16 TILE tensor (the first chunk's accessor args serve every chunk); the core's tiles (global
+// tiles first .. first + count - 1, whose ids stay global) come as segments (chunk addr, first page in the chunk,
+// pages) from runtime arg 7 on: 7 segment count, then three words per segment.  Every value read is the concat's.
+// Named compile-time args: cb_stage, lanes_per_tile, rows, candidates, lane_split, segmented.  Compile-time args:
 // TensorAccessorArgs(logits), (pairs), (lists when candidates > 0).  Runtime args: 0 logits addr, 1 pairs addr,
-// 2 first tile, 3 tile count, 4 core index (the tile group), 5 lists addr (candidates > 0), 6 row (lane_split).
+// 2 first tile, 3 tile count, 4 core index (the tile group), 5 lists addr (candidates > 0), 6 row (lane_split; 0 when
+// segmented without lane_split), 7.. the segments (segmented).
 
 #include <cstdint>
 
@@ -28,6 +33,8 @@ constexpr uint32_t lanes_per_tile = get_named_compile_time_arg_val("lanes_per_ti
 constexpr uint32_t rows = get_named_compile_time_arg_val("rows");
 constexpr uint32_t candidates = get_named_compile_time_arg_val("candidates");
 constexpr uint32_t lane_split = get_named_compile_time_arg_val("lane_split");
+constexpr uint32_t segmented = get_named_compile_time_arg_val("segmented");
+constexpr uint32_t segments_arg = 7;
 static_assert(
     lane_split == 0 || (rows > 1 && candidates == 0), "lane_split is the lanes' form (rows > 1, no candidate row)");
 static_assert(candidates == 0 || rows == 1, "the candidate row folds into the one-row scan");
@@ -47,6 +54,29 @@ constexpr uint32_t bf16_tile_bytes = 2048, face_bytes = 512, face_row_bytes = 32
 FORCE_INLINE uint16_t canonical(uint16_t bits) { return (bits & 0x7FFFu) ? bits : uint16_t(0); }
 FORCE_INLINE uint32_t key_of(uint16_t bits) { return (bits & 0x8000u) ? (~bits & 0xFFFFu) : (bits | 0x8000u); }
 
+// read(accessor, page, t) for the core's tiles t = 0 .. count - 1 in order: page first + t of the logits, or with
+// `segmented` page p of the chunk that holds global tile first + t
+template <typename Args, typename Read>
+FORCE_INLINE void for_each_tile(const Args& args, uint32_t logits_addr, uint32_t first, uint32_t count, Read read) {
+    if constexpr (segmented) {
+        const uint32_t segments = get_arg_val<uint32_t>(segments_arg);
+        uint32_t t = 0;
+        for (uint32_t s = 0; s < segments; ++s) {
+            const auto chunk = TensorAccessor(args, get_arg_val<uint32_t>(segments_arg + 1 + 3 * s));
+            const uint32_t page = get_arg_val<uint32_t>(segments_arg + 2 + 3 * s);
+            const uint32_t pages = get_arg_val<uint32_t>(segments_arg + 3 + 3 * s);
+            for (uint32_t i = 0; i < pages; ++i, ++t) {
+                read(chunk, page + i, t);
+            }
+        }
+    } else {
+        const auto logits = TensorAccessor(args, logits_addr);
+        for (uint32_t t = 0; t < count; ++t) {
+            read(logits, first + t, t);
+        }
+    }
+}
+
 void kernel_main() {
     const uint32_t logits_addr = get_arg_val<uint32_t>(0);
     const uint32_t pairs_addr = get_arg_val<uint32_t>(1);
@@ -55,7 +85,6 @@ void kernel_main() {
     const uint32_t core = get_arg_val<uint32_t>(4);
     constexpr auto logits_args = TensorAccessorArgs<0>();
     constexpr auto pairs_args = TensorAccessorArgs<logits_args.next_compile_time_args_offset()>();
-    const auto logits = TensorAccessor(logits_args, logits_addr);
     const auto pairs = TensorAccessor(pairs_args, pairs_addr);
 
     const Noc noc;
@@ -72,20 +101,20 @@ void kernel_main() {
         const uint32_t grain_offset = row_bytes & ~(grain_bytes - 1);
         const uint32_t in_grain = (row_bytes & (grain_bytes - 1)) / 2;  // half-words into the grain: 0 or 16
         {
-            for (uint32_t t = 0; t < count; ++t) {
+            for_each_tile(logits_args, logits_addr, first, count, [&](const auto& logits, uint32_t page, uint32_t t) {
                 noc.async_read(
                     logits,
                     stage,
                     grain_bytes,
-                    {.page_id = first + t, .offset_bytes = left_face_offset + grain_offset},
+                    {.page_id = page, .offset_bytes = left_face_offset + grain_offset},
                     {.offset_bytes = 128 * t});
                 noc.async_read(
                     logits,
                     stage,
                     grain_bytes,
-                    {.page_id = first + t, .offset_bytes = left_face_offset + face_bytes + grain_offset},
+                    {.page_id = page, .offset_bytes = left_face_offset + face_bytes + grain_offset},
                     {.offset_bytes = 128 * t + 64});
-            }
+            });
             noc.async_read_barrier();
         }
 
@@ -177,31 +206,30 @@ void kernel_main() {
         constexpr uint32_t low_bytes = (low_rows * face_row_bytes + grain_bytes - 1) & ~(grain_bytes - 1);
         constexpr uint32_t high_bytes = (high_rows * face_row_bytes + grain_bytes - 1) & ~(grain_bytes - 1);
         {
-            for (uint32_t t = 0; t < count; ++t) {
+            for_each_tile(logits_args, logits_addr, first, count, [&](const auto& logits, uint32_t page, uint32_t t) {
                 const uint32_t slot = bf16_tile_bytes * t;
-                noc.async_read(
-                    logits, stage, low_bytes, {.page_id = first + t, .offset_bytes = 0}, {.offset_bytes = slot});
+                noc.async_read(logits, stage, low_bytes, {.page_id = page, .offset_bytes = 0}, {.offset_bytes = slot});
                 noc.async_read(
                     logits,
                     stage,
                     low_bytes,
-                    {.page_id = first + t, .offset_bytes = face_bytes},
+                    {.page_id = page, .offset_bytes = face_bytes},
                     {.offset_bytes = slot + face_bytes});
                 if constexpr (high_rows > 0) {
                     noc.async_read(
                         logits,
                         stage,
                         high_bytes,
-                        {.page_id = first + t, .offset_bytes = 2 * face_bytes},
+                        {.page_id = page, .offset_bytes = 2 * face_bytes},
                         {.offset_bytes = slot + 2 * face_bytes});
                     noc.async_read(
                         logits,
                         stage,
                         high_bytes,
-                        {.page_id = first + t, .offset_bytes = 3 * face_bytes},
+                        {.page_id = page, .offset_bytes = 3 * face_bytes},
                         {.offset_bytes = slot + 3 * face_bytes});
                 }
-            }
+            });
             noc.async_read_barrier();
         }
 

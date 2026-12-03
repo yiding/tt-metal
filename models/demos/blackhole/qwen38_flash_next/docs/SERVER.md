@@ -20,6 +20,10 @@ This page covers what the flags do not: start-up, the request rules, `/health`, 
   the checkpoint, the converter's sources and the mesh's DRAM bank count and order, not by the tt-metal revision.
   Every start re-packs one expert and compares it with the cache; a mismatch is refused, naming the layer, expert and
   tensor.
+- **Decode expert cache** (M5): on the two-card profile with a context of at most 32768 and 1-2 lanes, the launcher
+  turns on the decode expert cache with its resident layers and warm set (`INFO qwen38: expert cache on ...`);
+  `QWEN38_EXPERT_CACHE=0` is the launch without it, exactly. Other one- and two-card launches run without it (one
+  info line). [VLLM.md](VLLM.md#decode-expert-cache) covers what it does, the knobs and the log lines.
 - **READY**: the weights load, the traces are captured, the acceptance records replay
   ([NUMERICS.md](NUMERICS.md)), then the server writes `READY` and listens.
 

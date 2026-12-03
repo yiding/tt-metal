@@ -63,6 +63,38 @@ bash "$MODEL/tools/qwen38_vllm_serve.sh" --tp 2 serve --served-model-name q38fn 
 | `QWEN38_MTP_SPEC_DEVICE_ACCEPT` | 1 | with MTP and `QWEN38_MTP_SAMPLED_DRAFTS` on: the accept program (`fused/mtp_spec_accept`) decides a sampled request's split passes on the device, so the host no longer stops mid-pass (D26, kernel D29; the default since D31). Requests the planner refuses (penalties, logprobs, top_k > 32, ...) keep the host-decided pass. `0`: every split pass host-decided, bitwise as before D26. Notes `2026-11-30 - q38fn d26 device mtp accept`, `2026-12-01 - q38fn d29 accept kernel speed`. |
 | `QWEN38_MTP_FUSED_CANDIDATES` | 1 | with MTP: the split verify's candidate rows (head, tail and draft, B=1 and the seqs-2 batch) come from the greedy_tail scan's per-row lists (`fused/greedy_tail` `rows_scan` / `rows_merge`) instead of `ttnn.topk` (D32; the default since D34). Values are the chain's lane for lane; ids come in (value desc, id asc) order, which every consumer applies anyway, so the served tokens are the same. Saves ~2.5 ms per sampled pass at B=1 and ~3.3 ms per batch pass at B=2. `0`: the topk chain, bitwise as before D32. Values other than `0`, `1` or empty refuse the start. With `QWEN38_FUSED_OFF` naming `candidate_row` the default is off. Note `2026-12-02 - q38fn d32 cheaper candidate rows`. |
 
+## Decode expert cache
+
+M5 (notes `2026-12-02 - q38fn milestone 5 plan`, `2026-12-02 - q38fn m5 c4 gates`). The launch keeps some backbone
+MoE layers' experts resident in DRAM and runs the rest on the CPU (`hybrid_expert_residency` in the log). With the
+cache on, each of those offloaded layers also gets 128 expert slots per card in DRAM: a routed expert found there runs
+on the device, a missed one on the CPU. After each decode pass, experts that missed again within the doorkeeper window
+(8 passes) are uploaded, least recently used out, ranked by their decayed miss count within an upload budget of 8 MB
+per card per pass.
+
+- **When it is on.** By default on the TP2 launch with `--max-model-len` <= 32768 and `--max-num-seqs` 1 or 2, MTP or
+  not. The launcher (`tools/qwen38_pinned_cache.sh`, `qwen38_expert_cache_gate`) then exports
+  `QWEN38_EXPERT_CACHE=1`, `QWEN38_RESIDENT_EXPERT_LAYERS` (seqs 1: `0,1,2,6,7,8,10,11,13,18,22,26`; seqs 2:
+  `0,1,2,7,10,13`: fewer fully resident layers leave DRAM for the slots) and `QWEN38_EXPERT_CACHE_SETS` (the warm start,
+  `ttnn/expert_cache_warm.json`, the C1 hot-set ranking), keeping any of them you set. It prints
+  `INFO qwen38: expert cache on (...)`.
+- **Off.** `QWEN38_EXPERT_CACHE=0` (or `off`, `false`, `no`): no gate exports, the resident layers and pinned cache
+  size are those of the launch without the cache, and the tokens are bitwise those of that launch.
+- **Other launches** (TP1, `--max-model-len` above 32768, seqs 3-4): off, with one line
+  `INFO qwen38: expert cache off for this launch (...)`. An explicit `QWEN38_EXPERT_CACHE=1` there prints a `WARNING`
+  and falls back to off (the chain's startup summary names the reason).
+- **Cost and gain** (TP2 32k, sampled mix, C4): decode +7.6% (seqs 1) and +12.7% (seqs 2); time to first token
+  +0.12-0.45 s from 512 to 8k tokens, +0.08 s from 17.5k. Not bitwise the cache-off launch: an expert on the device
+  and on the CPU round differently. Measured KL to the reference and IFBench are equal within noise.
+- **Log.** Every 256 passes `expert cache: ...` gives the window's hit rate and uploads; every fourth such
+  line adds `expert cache per-layer hit since start (N passes): L:rate ...` (distinct routed experts per pass found
+  in the cache, per cached layer, since the start). The close summary (`summary()`, also in the chain's shutdown
+  log) carries the totals and `per_layer` hits, misses and admissions.
+- **Knobs** (`ttnn/expert_cache.py`): `QWEN38_EXPERT_CACHE=K` (slots per card per layer, `1` = 128),
+  `QWEN38_EXPERT_CACHE_MODE` (`lru`, `frozen`: the warm set only, `reset`), `QWEN38_EXPERT_CACHE_BUDGET_MB` (8),
+  `QWEN38_EXPERT_CACHE_WINDOW` (8), `QWEN38_EXPERT_CACHE_LAYERS`, `QWEN38_EXPERT_CACHE_SETS` (empty value: the repo
+  file), `QWEN38_EXPERT_CACHE_ASSERT=1` (compare the host's hit view with the device's every pass; slow).
+
 ## Measured (TP2, 2026-11-24, tt-metal 1c0ad821 + plugin 7c5adb24)
 
 Two conversations of five turns each: a 32,000-token first prompt, then +54,000 new tokens per turn (to 249,024),

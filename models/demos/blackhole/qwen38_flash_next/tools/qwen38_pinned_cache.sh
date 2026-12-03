@@ -8,9 +8,9 @@
 #       prints the byte count (--explain: the derivation on stderr too)
 #   source qwen38_pinned_cache.sh; qwen38_pinned_cache_bytes TP CONTEXT SEQS MTP(0|1) HOST_GIB
 #       the same as a shell function (run_qwen38_chat_server.sh and qwen38_vllm_serve.sh source it)
-#   qwen38_expert_cache_gate TP CONTEXT SEQS (sourced, before the pinned default): QWEN38_EXPERT_CACHE in a launch the
-#       cache is not validated on -> one warning, QWEN38_EXPERT_CACHE=off and QWEN38_EXPERT_CACHE_FALLBACK=<reason>
-#       (a QWEN38_RESIDENT_EXPERT_LAYERS list set with the cache is dropped too: the cache-off build plans its own)
+#   qwen38_expert_cache_gate TP CONTEXT SEQS (sourced, before the pinned default): the expert cache's launch decision --
+#       on by default in a validated launch (with the per-seqs resident list and the repo warm set), off elsewhere;
+#       QWEN38_EXPERT_CACHE=0 turns it off; an explicit request in an unsupported launch falls back to off (one warning)
 #
 # The streamed prefill re-uploads every offloaded MoE layer per prompt from the BF4 cache's mmapped pages
 # (ttnn/bf4.py, Qwen38BF4PrefillStreamer): 1.416 GB per layer (4 groups x 353,894,400 B, at TP1 and TP2). The pins
@@ -68,13 +68,18 @@ qwen38_expert_cache_streamed() {  # -> the streamed layers of an expert-cache bu
     echo $((48 - count))
 }
 
-# The launch configurations the M5 expert cache is validated on (M5 C4): TP2, a launch length up to the 32k build
-# (--max-model-len <= 32768), 1-2 sequences. Elsewhere it does not fit the DRAM the build plans for (C4 gate 5: TP1
-# and the 262k launch failed at start), so the launcher turns it off. The chain checks the same allowlist
-# (ttnn/expert_cache.py launch_support) and both record the reason.
+# The M5 expert cache (ttnn/expert_cache.py) is on by default where it is validated (M5 C4, default since C5): TP2, a
+# launch length up to the 32k build (--max-model-len <= 32768), 1-2 sequences. Elsewhere it does not fit the DRAM the
+# build plans for (C4 gate 5: TP1 and the 262k launch failed at start), so it stays off there. The chain checks the
+# same allowlist (ttnn/expert_cache.py launch_support, SUPPORTED_*) and the same defaults (DEFAULT_RESIDENT, WARM_FILE).
 QWEN38_EXPERT_CACHE_TP=2
 QWEN38_EXPERT_CACHE_MAX_CONTEXT=32768
 QWEN38_EXPERT_CACHE_MAX_SEQS=2
+# The cache build's resident MoE layers per --max-num-seqs (M5 C2; the cache's slots take the DRAM of the rest)
+QWEN38_EXPERT_CACHE_RESIDENT_1="0,1,2,6,7,8,10,11,13,18,22,26"
+QWEN38_EXPERT_CACHE_RESIDENT_2="0,1,2,7,10,13"
+# The warm start (M5 C1 hot sets, the ranking only): the repo file next to the cache's code
+QWEN38_EXPERT_CACHE_WARM_FILE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/ttnn/expert_cache_warm.json"
 
 qwen38_expert_cache_on() {  # -> success when QWEN38_EXPERT_CACHE asks for the cache
     local cache=${QWEN38_EXPERT_CACHE:-}
@@ -82,10 +87,18 @@ qwen38_expert_cache_on() {  # -> success when QWEN38_EXPERT_CACHE asks for the c
     [[ -n "$cache" && "$cache" != 0 && "$cache" != off && "$cache" != none ]]
 }
 
-qwen38_expert_cache_gate() {  # TP CONTEXT SEQS: the cache in an unsupported launch falls back to off (one warning)
-    local tp=$1 context=$2 seqs=${3:-1} why=
+qwen38_expert_cache_gate() {  # TP CONTEXT SEQS: the cache's launch decision (sourced; exports what it decides)
+    # QWEN38_EXPERT_CACHE unset or empty (the default): on in a validated launch -- QWEN38_EXPERT_CACHE=1, the per-seqs
+    #   resident list and the repo warm set unless they are set -- with one info line; off elsewhere (one info line,
+    #   nothing exported: the cache-off launch).
+    # 0 / off / none: nothing (the cache-off launch, byte for byte).
+    # on / 1 / K slots (explicit): the same defaults where unset in a validated launch; elsewhere one warning and the
+    #   fallback to off (QWEN38_EXPERT_CACHE=off, QWEN38_EXPERT_CACHE_FALLBACK=<reason> for the chain's startup
+    #   summary; a resident list set with it is dropped, as a cache build's list can exceed what TP1 holds).
+    local tp=$1 context=$2 seqs=${3:-1} why= explicit=1 resident
     unset QWEN38_EXPERT_CACHE_FALLBACK  # only this launch's own reason reaches the chain
-    qwen38_expert_cache_on || return 0
+    [[ -z "${QWEN38_EXPERT_CACHE:-}" ]] && explicit=0
+    ((explicit)) && ! qwen38_expert_cache_on && return 0
     if [[ "$tp" != "$QWEN38_EXPERT_CACHE_TP" ]]; then
         why="TP${tp}"
     elif ! [[ "$context" =~ ^[0-9]+$ ]] || ((context > QWEN38_EXPERT_CACHE_MAX_CONTEXT)); then
@@ -93,16 +106,30 @@ qwen38_expert_cache_gate() {  # TP CONTEXT SEQS: the cache in an unsupported lau
     elif ! [[ "$seqs" =~ ^[0-9]+$ ]] || ((seqs < 1 || seqs > QWEN38_EXPERT_CACHE_MAX_SEQS)); then
         why="--max-num-seqs ${seqs}"
     fi
-    [[ -z "$why" ]] && return 0
-    QWEN38_EXPERT_CACHE_FALLBACK="QWEN38_EXPERT_CACHE=${QWEN38_EXPERT_CACHE} is not supported with ${why} (validated: TP${QWEN38_EXPERT_CACHE_TP}, --max-model-len <= ${QWEN38_EXPERT_CACHE_MAX_CONTEXT}, --max-num-seqs 1-${QWEN38_EXPERT_CACHE_MAX_SEQS}); the expert cache is off for this launch"
-    if [[ -n "${QWEN38_RESIDENT_EXPERT_LAYERS:-}" ]]; then
-        # the resident list was the cache build's (C2: few resident layers, the cache's slots take the rest); the
-        # cache-off build plans its own residency (a cache list can exceed what TP1 holds)
-        QWEN38_EXPERT_CACHE_FALLBACK+=", with its QWEN38_RESIDENT_EXPERT_LAYERS=${QWEN38_RESIDENT_EXPERT_LAYERS} dropped (the build plans the residency)"
-        unset QWEN38_RESIDENT_EXPERT_LAYERS
+    local validated="TP${QWEN38_EXPERT_CACHE_TP}, --max-model-len <= ${QWEN38_EXPERT_CACHE_MAX_CONTEXT}, --max-num-seqs 1-${QWEN38_EXPERT_CACHE_MAX_SEQS}"
+    if [[ -n "$why" ]]; then
+        if ((!explicit)); then
+            echo "INFO qwen38: expert cache off for this launch (${why}; it is on by default only with ${validated})" >&2
+            return 0
+        fi
+        QWEN38_EXPERT_CACHE_FALLBACK="QWEN38_EXPERT_CACHE=${QWEN38_EXPERT_CACHE} is not supported with ${why} (validated: ${validated}); the expert cache is off for this launch"
+        if [[ -n "${QWEN38_RESIDENT_EXPERT_LAYERS:-}" ]]; then
+            # the resident list was the cache build's (C2: few resident layers, the cache's slots take the rest); the
+            # cache-off build plans its own residency (a cache list can exceed what TP1 holds)
+            QWEN38_EXPERT_CACHE_FALLBACK+=", with its QWEN38_RESIDENT_EXPERT_LAYERS=${QWEN38_RESIDENT_EXPERT_LAYERS} dropped (the build plans the residency)"
+            unset QWEN38_RESIDENT_EXPERT_LAYERS
+        fi
+        echo "WARNING qwen38: ${QWEN38_EXPERT_CACHE_FALLBACK}" >&2
+        export QWEN38_EXPERT_CACHE=off QWEN38_EXPERT_CACHE_FALLBACK
+        return 0
     fi
-    echo "WARNING qwen38: ${QWEN38_EXPERT_CACHE_FALLBACK}" >&2
-    export QWEN38_EXPERT_CACHE=off QWEN38_EXPERT_CACHE_FALLBACK
+    ((explicit)) || export QWEN38_EXPERT_CACHE=1
+    if [[ -z "${QWEN38_RESIDENT_EXPERT_LAYERS:-}" ]]; then
+        resident="QWEN38_EXPERT_CACHE_RESIDENT_${seqs}"
+        export QWEN38_RESIDENT_EXPERT_LAYERS="${!resident}"
+    fi
+    [[ -n "${QWEN38_EXPERT_CACHE_SETS:-}" ]] || export QWEN38_EXPERT_CACHE_SETS="$QWEN38_EXPERT_CACHE_WARM_FILE"
+    echo "INFO qwen38: expert cache on ($([[ $explicit == 1 ]] && echo "QWEN38_EXPERT_CACHE=${QWEN38_EXPERT_CACHE}" || echo "the default with ${validated}"); resident MoE layers ${QWEN38_RESIDENT_EXPERT_LAYERS}; QWEN38_EXPERT_CACHE=0 turns it off)" >&2
 }
 
 qwen38_offloaded_layers() {  # TP CONTEXT SEQS MTP -> the build's offloaded MoE layers (estimate, see above)

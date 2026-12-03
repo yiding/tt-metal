@@ -112,6 +112,16 @@ token. `QWEN38_VLLM_INTERLEAVE=0` turns it off, `=1` on whatever the sequence co
 the chunk size and decode steps can be changed while the server runs (`POST /collective_rpc`, method
 `tt_decode_interleave`; the plugin's SCHEDULING.md).
 
+Decode expert cache (M5): on the TP2 launch with `--max-model-len` up to 32768 and `--max-num-seqs` 1 or 2 (the
+default launch above, with or without MTP), the backbone layers whose experts would run on the CPU keep a cache of
+128 experts per card in DRAM, filled least recently used from the routed experts each decode pass (warm-started from
+`ttnn/expert_cache_warm.json`). It is on by default there: decode +7.6% at seqs 1 and +12.7% at seqs 2 on the
+sampled mix, about 0.1-0.45 s more time to first token, outputs not bitwise those of the cache-off launch (accuracy
+measured equal: note `2026-12-02 - q38fn m5 c4 gates`). `QWEN38_EXPERT_CACHE=0` turns it off and restores the
+cache-off launch exactly (resident layers and pinned cache size included). Every other launch (TP1, 262k, seqs 3-4)
+runs without it and says so in one info line; asking for it there (`QWEN38_EXPERT_CACHE=1`) falls back to off with
+a warning. [docs/VLLM.md](docs/VLLM.md#decode-expert-cache) has the knobs and the log lines.
+
 Two conversations of up to 262k each (TP2, `--max-num-seqs 2`, `--max-model-len 262080`, the TT host-swap KV
 connector, optional MTP 4): [docs/VLLM.md](docs/VLLM.md) has the launch, the knobs, the measured numbers and the
 known limits.

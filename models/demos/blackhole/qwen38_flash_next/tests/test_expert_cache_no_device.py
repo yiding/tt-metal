@@ -279,3 +279,47 @@ def test_launch_support_allowlist():
                        ((2, 32704, 3), "--max-num-seqs 3"), ((2, 32704, 0), "--max-num-seqs 0")):
         why = ec.launch_support(*args)
         assert why is not None and f"with {part} " in why and why.startswith("QWEN38_EXPERT_CACHE is not supported")
+
+
+def test_per_layer_counters_add_up():
+    """C5: per cached layer, distinct hits / misses per pass and admissions, summed over the serve; they add up to the
+    pooled totals and do not change a decision; frozen counts hits and misses, no admissions."""
+
+    layers = (3, 7)
+    warm = {l: [list(range(0, 256)), list(range(256, 512))] for l in layers}
+    data = _traffic(40, layers, 5, seed=5)
+    for mode in ("lru", "frozen"):
+        policy = ec.ExpertCachePolicy(layers, 8, 2, budget=4.0, window=0, mode=mode, warm=warm)
+        twin = ec.ExpertCachePolicy(layers, 8, 2, budget=4.0, window=0, mode=mode, warm=warm)
+        for arr in data["ids"]:
+            for l in layers:
+                policy.observe(l, arr[l])
+                twin.observe(l, arr[l])
+            assert policy.end_pass() == twin.end_pass()
+            policy.close_pass_stats()
+            twin.close_pass_stats()
+        per = policy.layer_summary()
+        assert set(per) == {"3", "7"}
+        assert sum(v["hits"] for v in per.values()) == policy.total.hits
+        assert sum(v["misses"] for v in per.values()) == policy.total.misses
+        assert sum(v["admissions"] for v in per.values()) == policy.total.admissions
+        assert all(0.0 <= v["hit"] <= 1.0 for v in per.values())
+        assert (policy.total.admissions > 0) == (mode == "lru")
+
+
+def test_warm_default_is_the_repo_file():
+    """C5: with the cache on and no QWEN38_EXPERT_CACHE_SETS the chain starts from the repo warm set (48 layers, 512
+    ranked experts each); an explicit file wins; the defaults' resident lists parse."""
+
+    import json
+
+    from models.demos.blackhole.qwen38_flash_next.ttnn.hybrid import parse_resident_override
+
+    assert ec.config_from_env({"QWEN38_EXPERT_CACHE": "1"}).warm == ec.WARM_FILE
+    assert ec.config_from_env({"QWEN38_EXPERT_CACHE": "1", "QWEN38_EXPERT_CACHE_SETS": "/x.json"}).warm == "/x.json"
+    assert ec.config_from_env({}) is None and ec.config_from_env({"QWEN38_EXPERT_CACHE": "0"}) is None
+    ranks = json.load(open(ec.WARM_FILE))["rank"]
+    assert sorted(map(int, ranks)) == list(range(48)) and all(sorted(v) == list(range(512)) for v in ranks.values())
+    assert ec.warm_ranks(ec.WARM_FILE, 5, 2)[1][0] >= 256
+    for seqs, text in ec.DEFAULT_RESIDENT.items():
+        assert parse_resident_override(text)

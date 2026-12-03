@@ -164,8 +164,10 @@ pinned_seqs=1
 [[ "$max_num_seqs" =~ ^[1-9][0-9]*$ ]] && pinned_seqs="$max_num_seqs"
 # shellcheck source=qwen38_pinned_cache.sh
 source "$TOOLS_DIR/qwen38_pinned_cache.sh"
-# M5: QWEN38_EXPERT_CACHE outside the validated launches (TP2, --max-model-len <= 32768, 1-2 seqs) falls back to off
-# with one warning (QWEN38_EXPERT_CACHE_FALLBACK carries the reason into the chain's startup summary)
+# M5 decode expert cache: on by default on the validated launches (TP2, --max-model-len <= 32768, 1-2 seqs), with the
+# per-seqs resident layers and the repo warm set; QWEN38_EXPERT_CACHE=0 is the launch without it, exactly. Elsewhere off
+# with one info line; an explicit QWEN38_EXPERT_CACHE there falls back to off with one warning
+# (QWEN38_EXPERT_CACHE_FALLBACK carries the reason into the chain's startup summary). docs/VLLM.md.
 qwen38_expert_cache_gate "$tp" "$MAX_MODEL_LEN" "$pinned_seqs"
 if [[ -z "${TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES:-}" ]]; then
     TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES=$(qwen38_pinned_cache_bytes "$tp" "$MAX_MODEL_LEN" "$pinned_seqs" "$pinned_mtp" "$host_gib")

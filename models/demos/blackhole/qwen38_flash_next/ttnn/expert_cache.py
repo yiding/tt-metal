@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Sequence
 
 import numpy as np
@@ -86,12 +87,12 @@ def cached_from_row(row: np.ndarray, tp_size: int) -> dict[int, int]:
 
 # ---------------------------------------------------------------- configuration
 
-CACHE_ENV = "QWEN38_EXPERT_CACHE"  # off (default) | on | K (slots per card per cached layer; on = 128)
+CACHE_ENV = "QWEN38_EXPERT_CACHE"  # off (the chain default; the launcher turns it on for TP2 <= 32k, 1-2 seqs) | on | K (slots per card per cached layer; on = 128)
 MODE_ENV = "QWEN38_EXPERT_CACHE_MODE"  # lru (default) | frozen | reset
 BUDGET_ENV = "QWEN38_EXPERT_CACHE_BUDGET_MB"  # upload budget per device per pass (default 8: the C2 re-pick at the measured upload cost)
 WINDOW_ENV = "QWEN38_EXPERT_CACHE_WINDOW"  # doorkeeper window in passes (default 8; 0 = admit every miss)
 LAYERS_ENV = "QWEN38_EXPERT_CACHE_LAYERS"  # cached layers (default: every offloaded backbone layer), "0-11,20" form
-WARM_ENV = "QWEN38_EXPERT_CACHE_SETS"  # the hot-set ranking JSON (warm start); unset: empty start
+WARM_ENV = "QWEN38_EXPERT_CACHE_SETS"  # the hot-set ranking JSON (warm start); unset or empty: ttnn/expert_cache_warm.json
 ASSERT_ENV = "QWEN38_EXPERT_CACHE_ASSERT"  # 1: per pass, compare the host's hit/miss view with the device's
 STAGED_ENV = "QWEN38_EXPERT_CACHE_STAGED"  # staging positions (experts per card per upload batch, default 8)
 STAGE_ENV = "QWEN38_EXPERT_CACHE_STAGE"  # early (default: stage in the background after the pass's last cut) | boundary
@@ -132,6 +133,12 @@ FALLBACK_ENV = "QWEN38_EXPERT_CACHE_FALLBACK"
 SUPPORTED_TP = 2
 SUPPORTED_MAX_CONTEXT = 32768
 SUPPORTED_MAX_SEQS = 2
+# The defaults the launchers apply in a validated launch (tools/qwen38_pinned_cache.sh, QWEN38_EXPERT_CACHE_RESIDENT_*
+# and QWEN38_EXPERT_CACHE_WARM_FILE; a no-device test keeps them equal): the cache build's resident MoE layers per
+# --max-num-seqs (M5 C2) and the warm start (M5 C1 hot sets, the ranking; also the chain's default with the cache on).
+DEFAULT_RESIDENT = {1: "0,1,2,6,7,8,10,11,13,18,22,26", 2: "0,1,2,7,10,13"}
+WARM_FILE = str(Path(__file__).with_name("expert_cache_warm.json"))
+LAYER_LOG_EVERY = 4  # periodic counter lines between the cumulative per-layer hit lines
 
 
 def launch_support(tp: int, context: int | None = None, seqs: int | None = None) -> str | None:
@@ -174,7 +181,7 @@ def config_from_env(environ=None) -> ExpertCacheConfig | None:
         budget_mb=float(environ.get(BUDGET_ENV) or 8.0),
         window=int(environ.get(WINDOW_ENV) or 8),
         layers=None if not layers else parse_resident_override(layers),
-        warm=environ.get(WARM_ENV) or None,
+        warm=environ.get(WARM_ENV) or WARM_FILE,
         assert_mode=(environ.get(ASSERT_ENV) or "0").strip() == "1",
         staged=int(environ.get(STAGED_ENV) or 8),
         stage=_stage_mode(environ.get(STAGE_ENV)),
@@ -315,6 +322,8 @@ class ExpertCachePolicy:
         self.current = PassStats()
         self.total = PassStats()
         self.passes_with_uploads = 0
+        # per cached layer, over the serve: distinct hits, distinct misses (per pass), admissions
+        self.layer_counts = {int(l): [0, 0, 0] for l in layers}
 
     def table(self) -> np.ndarray:
         """The ``[48, 512]`` remap table of the current contents (uncached layers: every expert on its sentinel)."""
@@ -348,8 +357,12 @@ class ExpertCachePolicy:
         for layer, ex in sorted(self._seen.items()):
             state = self.layers[layer]
             hit = state.cached_mask(ex)
-            stats.hits += int(hit.sum())
-            stats.misses += int((~hit).sum())
+            hits = int(hit.sum())
+            stats.hits += hits
+            stats.misses += len(ex) - hits
+            counts = self.layer_counts[layer]
+            counts[0] += hits
+            counts[1] += len(ex) - hits
             if self.mode == "frozen":
                 continue
             state.last[ex[hit]] = k
@@ -371,6 +384,7 @@ class ExpertCachePolicy:
                     if self.credit[d] < 1.0:
                         break
                     admissions.append(self.layers[layer].admit(e, k))
+                    self.layer_counts[layer][2] += 1
                     self.credit[d] -= 1.0
         stats.admissions += len(admissions)
         stats.evictions += sum(a.victim is not None for a in admissions)
@@ -394,6 +408,14 @@ class ExpertCachePolicy:
                 if before.get(e) != slot:
                     changes.append(Admission(layer, e, slot, None))
         return changes
+
+    def layer_summary(self) -> dict[str, dict[str, float]]:
+        """Per cached layer since the start: distinct hits and misses (summed over passes), admissions, hit rate."""
+
+        return {
+            str(layer): {"hits": h, "misses": m, "admissions": a, "hit": round(h / max(1, h + m), 4)}
+            for layer, (h, m, a) in sorted(self.layer_counts.items())
+        }
 
     def close_pass_stats(self) -> PassStats:
         stats, self.current = self.current, PassStats()
@@ -800,6 +822,7 @@ class Qwen38ExpertCache:
         self.closed = False
         self._log_window = PassStats()
         self._log_passes = 0
+        self._log_lines = 0
         self.assert_checks = 0
         self.upload_checks = 0
 
@@ -1097,6 +1120,13 @@ class Qwen38ExpertCache:
             )
             self._log_window, self._log_passes = PassStats(), 0
             self._parts_ms = dict.fromkeys(self._parts_ms, 0.0)
+            self._log_lines += 1
+            if self._log_lines % LAYER_LOG_EVERY == 0:
+                # cumulative, so the latest line stands in for the close summary of a serve that is killed
+                logger.info(
+                    f"expert cache per-layer hit since start ({self.passes} passes): "
+                    + " ".join(f"{l}:{v['hit']:.3f}" for l, v in self.policy.layer_summary().items())
+                )
 
     def summary(self) -> dict[str, Any]:
         t = self.policy.total
@@ -1120,6 +1150,7 @@ class Qwen38ExpertCache:
             "passes_with_uploads": self.policy.passes_with_uploads,
             "assert_checks": self.assert_checks,
             "upload_checks": self.upload_checks,
+            "per_layer": self.policy.layer_summary(),
         }
 
     def close(self) -> None:

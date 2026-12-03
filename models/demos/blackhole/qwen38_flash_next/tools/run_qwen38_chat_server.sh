@@ -240,9 +240,10 @@ if [[ "$mtp" != 0 ]]; then
     args+=(--mtp "$mtp")
 fi
 if [[ "$tp" != 4 ]]; then
-    # M5: QWEN38_EXPERT_CACHE outside the validated launches (TP2, context <= 32768, 1-2 lanes) falls back to off with
-    # one warning (QWEN38_EXPERT_CACHE_FALLBACK carries the reason into the chain's startup summary). TP4 builds no
-    # hybrid experts: the cache's variables do nothing there.
+    # M5 decode expert cache: on by default on the validated launches (TP2, context <= 32768, 1-2 lanes);
+    # QWEN38_EXPERT_CACHE=0 turns it off. Elsewhere off with one info line; an explicit QWEN38_EXPERT_CACHE there falls
+    # back to off with one warning (QWEN38_EXPERT_CACHE_FALLBACK carries the reason into the chain's startup summary).
+    # TP4 builds no hybrid experts: the cache's variables do nothing there.
     # shellcheck source=qwen38_pinned_cache.sh
     source "$HERE/qwen38_pinned_cache.sh"
     qwen38_expert_cache_gate "$tp" "$allocated_context" "${lanes:-1}"

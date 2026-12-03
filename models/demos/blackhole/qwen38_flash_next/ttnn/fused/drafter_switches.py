@@ -15,6 +15,7 @@ from typing import Mapping
 from .registry import BITWISE, FusedKernel, enabled, register
 
 MTP_MIXER_DS = "mtp_mixer_ds"  # item 1a: the MTP input mixer's fc linears on the DRAM-sharded program
+MTP_TAIL_REUSE_INPUTS = "mtp_tail_reuse_inputs"  # item 7a: the split tail reads the head's position inputs
 
 
 def _switch_only(*_args, **_kwargs):
@@ -31,7 +32,12 @@ for _name, _replaces in (
         "the MTP input mixer's interleaved fc_embedding / fc_hidden linears (and the rows form's 4-batch fc_hidden and "
         "repeat): the TP2 DRAM-sharded program, two readers per bank, K block 10, one 32-row tile per call",
     ),
+    (
+        MTP_TAIL_REUSE_INPUTS,
+        "the split verify tail's second derivation of the RoPE rows and QSA verify inputs at the same P: the head "
+        "copies its own into buffers allocated before any capture and the tail reads them",
+    ),
 ):
     register(FusedKernel(name=_name, replaces=_replaces, tolerance=BITWISE, fused=_switch_only, composed=_switch_only))
 
-__all__ = ["MTP_MIXER_DS", "switch_on"]
+__all__ = ["MTP_MIXER_DS", "MTP_TAIL_REUSE_INPUTS", "switch_on"]

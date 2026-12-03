@@ -65,6 +65,7 @@ DEFAULT_ON: frozenset[str] = frozenset(
         "sampler_greedy_from_row",
         "candidate_row",
         "mtp_mixer_ds",
+        "mtp_tail_reuse_inputs",
         "shared_expert",
         "moe_dense",
         "host_routed_pack",
@@ -190,6 +191,9 @@ TP_ADMITTED["sampler_greedy_from_row"] = frozenset({1, 2, 4})
 # D37 item 1a: the MTP input mixer's fc on the TP2 DRAM-sharded program (TP_DECODE_PROGRAMS (2560, 1280, 8)), bitwise
 # the interleaved linear (tests/test_mtp_input_fast_device.py); TP1 / TP4 keep the interleaved linears.
 TP_ADMITTED["mtp_mixer_ds"] = frozenset({2})
+# D37 item 7a: the split tail reads the head's RoPE rows / QSA verify inputs (ttnn.copy into pre-capture buffers): no
+# kernel, TP-free (replicated position inputs); the tail's inputs are the head's bytes at the same P.
+TP_ADMITTED["mtp_tail_reuse_inputs"] = frozenset({1, 2, 4})
 # ple: local hidden 2560/TP (PLE_BRANCH_TILES conv geometry), body and injected forms over 4 positions, conv state rows.
 TP_ADMITTED["ple"] = frozenset({1, 2, 4})
 # position_derive: TP-free (replicated position rows).

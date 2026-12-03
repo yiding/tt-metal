@@ -487,10 +487,12 @@ class _LaneInputs:
     rope: Any
     qsa_verify: Any
     selectors: Any = None
+    owned: bool = True  # False: the lane split's prologue slot holds rope / qsa_verify (D37 item 7a)
 
     def deallocate(self) -> None:
-        self.qsa_verify.deallocate()
-        self.rope.deallocate()
+        if self.owned:
+            self.qsa_verify.deallocate()
+            self.rope.deallocate()
         if self.selectors is not None:
             self.selectors.deallocate()
 
@@ -636,6 +638,18 @@ def _prologues(model, batch, paged_view, *, catch_up: bool) -> list[_LaneInputs]
         with paged_view(lane.view):
             selectors, rope, qsa_verify = _split_prologue(model, lane.verify, lane.state, catch_up=catch_up)
         inputs.append(_LaneInputs(rope, qsa_verify, selectors))
+    return inputs
+
+
+def _tail_prologues(model, batch, paged_view) -> list[_LaneInputs]:
+    """The tail's lane inputs: each lane's head inputs from its split's prologue slot (D37 item 7a) when a head
+    landed them, else its own derivation (as :func:`_prologues`)."""
+
+    inputs = []
+    for lane in batch.lanes:
+        with paged_view(lane.view):
+            selectors, rope, qsa_verify, owned = mtp_v2._tail_prologue(model, lane.verify, lane.state, catch_up=False)
+        inputs.append(_LaneInputs(rope, qsa_verify, selectors, owned))
     return inputs
 
 
@@ -903,6 +917,8 @@ def forward_verify_head_batch(
 
     try:
         inputs = _prologues(model, batch, paged_view, catch_up=False)
+        for lane, lane_inputs in zip(batch.lanes, inputs):  # D37 item 7a: the tail's inputs, before the layers
+            mtp_v2._land_head_prologue(lane.verify, lane_inputs.rope, lane_inputs.qsa_verify)
         residual = _backbone(model, batch, inputs, paged_view, stage)
         hidden = model.final_mixer.rows(residual, flat_views=True)
         retained: list[Any] = []
@@ -976,7 +992,7 @@ def forward_verify_tail_batch(
             observer(f"verify_tail_batch:{name}")
 
     try:
-        inputs = _prologues(model, batch, paged_view, catch_up=False)
+        inputs = _tail_prologues(model, batch, paged_view)
         accepts, accepted_lanes, token_parts = [], [], []
         for lane in batch.lanes:
             split = lane.verify.split
@@ -1472,6 +1488,9 @@ def capture_batch(
     draft, _ = captured("draft", lambda: forward_draft_batch(model, batch, verify_output, paged_view=paged_view))
     traces = Qwen38TTNNMTPBatchTraces(commit=commit, verify=verify, draft=draft, verify_output=verify_output)
     if batch.sampled:
+        for lane in batch.lanes:  # D37 item 7a: each lane's tail inputs, allocated before the head's capture
+            with paged_view(lane.view):
+                mtp_v2.fill_prologue_slot(model, lane.verify, lane.state)
         head, head_output = captured(
             "verify_head",
             lambda: forward_verify_head_batch(model, batch, paged_view=paged_view, roots_into=head_roots),

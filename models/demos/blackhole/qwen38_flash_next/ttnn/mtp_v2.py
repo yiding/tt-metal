@@ -392,6 +392,9 @@ class Qwen38TTNNVerifySplit:
     # D37 item 2 (QWEN38_FUSED_OFF=sampler_greedy_from_row turns it off; needs the draft sampler and fused_candidates):
     # the split traces run no greedy chain; every draw's greedy id comes from its canonical candidate row
     greedy_from_row: bool = False
+    # D37 item 7a (QWEN38_FUSED_OFF=mtp_tail_reuse_inputs turns it off): the head's position inputs for the tail
+    # (:class:`Qwen38TTNNSplitPrologueSlot`, filled before the head's capture); None: the tail derives its own
+    prologue_slot: Any = None
 
     @classmethod
     def allocate(
@@ -405,6 +408,7 @@ class Qwen38TTNNVerifySplit:
         spec_control: bool = False,
         fused_candidates: bool = False,
         greedy_from_row: bool | None = None,
+        reuse_prologue: bool | None = None,
     ) -> "Qwen38TTNNVerifySplit":
         candidates_constants.validate(mesh_contract)
         if greedy_from_row is None:
@@ -467,6 +471,11 @@ class Qwen38TTNNVerifySplit:
                 ),
                 fused_candidates=bool(fused_candidates),
                 greedy_from_row=bool(greedy_from_row),
+                prologue_slot=(
+                    Qwen38TTNNSplitPrologueSlot()
+                    if (tail_reuse_inputs_enabled() if reuse_prologue is None else reuse_prologue)
+                    else None
+                ),
             )
         except BaseException:
             _deallocate(*uploaded)
@@ -493,6 +502,8 @@ class Qwen38TTNNVerifySplit:
         )
         if self.spec_control is not None:
             _deallocate(self.spec_control)
+        if self.prologue_slot is not None:
+            self.prologue_slot.release()
         if self.draft_sampler is not None:
             self.draft_sampler.release()
 
@@ -1660,6 +1671,150 @@ def _split_prologue(model: Qwen38TTNNTextModel, verify: Qwen38TTNNVerifyState, s
     return selectors, rope, qsa_verify
 
 
+def tail_reuse_inputs_enabled(environ: Mapping[str, str] | None = None) -> bool:
+    """D37 item 7a: whether new splits carry a prologue slot (``QWEN38_FUSED_OFF`` naming ``mtp_tail_reuse_inputs``
+    turns it off)."""
+
+    from models.demos.blackhole.qwen38_flash_next.ttnn.fused import drafter_switches
+
+    return drafter_switches.switch_on(drafter_switches.MTP_TAIL_REUSE_INPUTS, environ)
+
+
+# Fields of the QSA verify inputs that reference the caller's tensors (the position scalar, a constant row); neither
+# side owns them, so the slot never writes them.
+_PROLOGUE_REFERENCE_FIELDS = frozenset({"position", "rows_u32"})
+
+
+def _prologue_leaves(value, path: str):
+    """``(path, leaf)`` over a prologue object's owned fields in declaration order: device tensors and the host values
+    (ints, bools, None) that fix its form. Private fields (``_owned_tensors``) and references are skipped."""
+
+    if value is None or isinstance(value, (bool, int, float, str)):
+        yield path, value
+    elif dataclasses.is_dataclass(value) and not isinstance(value, type):
+        for item in dataclasses.fields(value):
+            if item.name.startswith("_") or item.name in _PROLOGUE_REFERENCE_FIELDS or item.name == "active":
+                continue
+            yield from _prologue_leaves(getattr(value, item.name), f"{path}.{item.name}")
+    elif isinstance(value, (tuple, list)):
+        yield path, len(value)
+        for index, item in enumerate(value):
+            yield from _prologue_leaves(item, f"{path}[{index}]")
+    else:
+        yield path, value  # a device tensor
+
+
+def _is_host_leaf(value) -> bool:
+    return value is None or isinstance(value, (bool, int, float, str))
+
+
+class Qwen38TTNNSplitPrologueSlot:
+    """D37 item 7a: the split head's RoPE rows and QSA verify inputs kept for its tail.
+
+    The head and the tail run at the same P (the head leaves the position where it found it) on the same constants
+    and page table, so the tail's :func:`_split_prologue` re-derived the head's bytes (~85 small ops a lane). With a
+    slot, :meth:`fill` derives one set into buffers allocated before any capture (the D15 rule: a tensor allocated
+    inside one capture lands where other traces keep their intermediates), the head copies its fresh inputs into them
+    (:meth:`land`, ~20 ``ttnn.copy`` ops, views and shared references deduplicated by buffer), and the tail reads
+    them (:meth:`inputs`) and frees nothing. The catch-up selectors stay per body (the split traces run catch_up
+    False). The tail reads the slot only once a head body ran with it ready (``landed``)."""
+
+    def __init__(self) -> None:
+        self.rope = None
+        self.qsa_verify = None
+        self.landed = False
+
+    @property
+    def ready(self) -> bool:
+        return self.rope is not None
+
+    def fill(self, model, verify, state) -> None:
+        """Allocate the slot (idempotent; outside any capture, under the paged view the bodies run in)."""
+
+        if self.ready:
+            return
+        _selectors, rope, qsa_verify = _split_prologue(model, verify, state, catch_up=False)
+        self.rope, self.qsa_verify = rope, qsa_verify
+
+    def land(self, rope, qsa_verify) -> None:
+        """Copy the head's fresh inputs into the slot (the caller still frees the fresh ones)."""
+
+        if not self.ready:
+            raise RuntimeError("the split prologue slot is not allocated")
+        fresh = list(_prologue_leaves(rope, "rope")) + list(_prologue_leaves(qsa_verify, "qsa_verify"))
+        held = list(_prologue_leaves(self.rope, "rope")) + list(_prologue_leaves(self.qsa_verify, "qsa_verify"))
+        if [path for path, _ in fresh] != [path for path, _ in held]:
+            raise RuntimeError("the split prologue slot's form differs from the head's inputs")
+        written: list[Any] = []
+        for (path, source), (_, target) in zip(fresh, held):
+            if _is_host_leaf(source) or _is_host_leaf(target):
+                if source != target:
+                    raise RuntimeError(f"split prologue {path}: the head's {source!r}, the slot's {target!r}")
+                continue
+            if source is target or same_buffer(source, target):
+                continue  # a reference both sides share (a constant): nothing to copy
+            if any(same_buffer(target, done) for done in written):
+                continue  # a view of a buffer already written
+            if (
+                _shape(source) != _shape(target)
+                or source.dtype != target.dtype
+                or source.layout != target.layout
+            ):
+                raise RuntimeError(
+                    f"split prologue {path}: slot {tensor_metadata(target)} does not hold {tensor_metadata(source)}"
+                )
+            copied = ttnn.copy(source, target)
+            if copied is not None and _tensor_key(copied) != _tensor_key(target):
+                raise RuntimeError(f"split prologue {path} did not land in its slot")
+            written.append(target)
+        self.landed = True
+
+    def inputs(self):
+        """``(rope, qsa_verify)`` for the tail, or None while no head landed in the slot."""
+
+        if not (self.ready and self.landed):
+            return None
+        return self.rope, self.qsa_verify
+
+    def release(self) -> None:
+        if self.qsa_verify is not None:
+            self.qsa_verify.deallocate()
+        if self.rope is not None:
+            self.rope.deallocate()
+        self.rope = self.qsa_verify = None
+        self.landed = False
+
+
+def fill_prologue_slot(model, verify, state) -> bool:
+    """D37 item 7a: allocate ``verify``'s split prologue slot if it has one (before the head's capture); returns
+    whether a slot is ready."""
+
+    slot = getattr(getattr(verify, "split", None), "prologue_slot", None)
+    if slot is None:
+        return False
+    slot.fill(model, verify, state)
+    return True
+
+
+def _tail_prologue(model, verify, state, *, catch_up: bool):
+    """The tail's ``(selectors, rope, qsa_verify, owned)``: the head's inputs from the split's slot when a head landed
+    them (``owned`` False: the tail frees only its selectors), else its own derivation."""
+
+    slot = getattr(verify.split, "prologue_slot", None)
+    reused = None if slot is None else slot.inputs()
+    if reused is None:
+        selectors, rope, qsa_verify = _split_prologue(model, verify, state, catch_up=catch_up)
+        return selectors, rope, qsa_verify, True
+    selectors = gdn_module.build_rows_selectors(verify.accepted, verify.rows_constants) if catch_up else None
+    return selectors, reused[0], reused[1], False
+
+
+def _land_head_prologue(verify, rope, qsa_verify) -> None:
+    slot = getattr(verify.split, "prologue_slot", None)
+    if slot is not None and slot.ready:
+        slot.land(rope, qsa_verify)
+
+
 def forward_verify_head(
     model: Qwen38TTNNTextModel,
     verify: Qwen38TTNNVerifyState,
@@ -1697,6 +1852,7 @@ def forward_verify_head(
 
     try:
         selectors, rope, qsa_verify = _split_prologue(model, verify, state, catch_up=catch_up)
+        _land_head_prologue(verify, rope, qsa_verify)  # D37 item 7a: the tail's inputs, before any layer reads them
         residual = _embed_rows(model, verify.token_row)
         stage("prologue")
         for layer_index in range(BACKBONE_LAYERS):
@@ -1798,7 +1954,7 @@ def forward_verify_tail(
             observer(f"verify_tail:{name}")
 
     try:
-        selectors, rope, qsa_verify = _split_prologue(model, verify, state, catch_up=catch_up)
+        selectors, rope, qsa_verify, owned = _tail_prologue(model, verify, state, catch_up=catch_up)
         accepted_lane = ttnn.to_layout(split.accept_tile, ttnn.ROW_MAJOR_LAYOUT, memory_config=dram)
         accept = Qwen38TTNNAcceptResult(split.accept_tile, accepted_lane, split.accept_index, split.next_token)
         stage("prologue")
@@ -1837,8 +1993,9 @@ def forward_verify_tail(
         if _tensor_key(state.position.scalar) != key or (copied is not None and _tensor_key(copied) != key):
             raise RuntimeError("verify position advance did not write the resident scalar in place")
         _deallocate(advanced, advanced_next, accepted_lane)  # the host-written scalars stay
-        qsa_verify.deallocate()
-        rope.deallocate()
+        if owned:  # else the split's slot holds them (D37 item 7a)
+            qsa_verify.deallocate()
+            rope.deallocate()
         if selectors is not None:
             selectors.deallocate()
         stage("epilogue")
@@ -1858,6 +2015,7 @@ def capture_verify_head(
     recorder: Any = None,
     roots_into: Any = None,
 ) -> tuple[Any, Qwen38TTNNVerifyHeadOutput]:
+    fill_prologue_slot(model, verify, state)  # D37 item 7a: the tail's inputs, allocated before the capture
     with corruptible_allocation_scope(model.mesh_device):
 
         def _body():
@@ -4495,6 +4653,9 @@ __all__ = [
     "capture_mode_switches",
     "capture_verify",
     "capture_verify_head",
+    "fill_prologue_slot",
+    "Qwen38TTNNSplitPrologueSlot",
+    "tail_reuse_inputs_enabled",
     "capture_verify_sampled",
     "capture_verify_tail",
     "commit_verify_host",

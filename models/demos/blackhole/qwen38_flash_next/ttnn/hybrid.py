@@ -670,10 +670,18 @@ class Qwen38HybridExperts:
         )
 
     def attach_replayer(self, replayer) -> None:
-        """M5 C2: the cache's pass boundary runs before each decode pass ``replayer`` replays."""
+        """M5 C2: the cache's pass boundary runs before each decode pass ``replayer`` replays; M5 C6: its pass tail when
+        a driver calls ``replayer.pass_tail()``."""
 
         if self.expert_cache is not None and self.expert_cache.boundary not in replayer.pass_hooks:
             replayer.pass_hooks.append(self.expert_cache.boundary)
+        tail_hooks = getattr(replayer, "tail_hooks", None)
+        if self.expert_cache is not None and tail_hooks is not None and self.expert_cache.pass_tail not in tail_hooks:
+            # M5 C6: the pass tail's staging write goes on the replayer's read queue (None: one queue, the boundary
+            # writes on queue 0 as before)
+            tail_cq = getattr(replayer, "read_cq_id", None)
+            self.expert_cache.tail_cq = None if tail_cq is None or tail_cq == getattr(replayer, "cq_id", 0) else tail_cq
+            tail_hooks.append(self.expert_cache.pass_tail)
 
     def place_from_budget(
         self,

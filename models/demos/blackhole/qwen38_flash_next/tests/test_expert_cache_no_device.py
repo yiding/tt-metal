@@ -323,3 +323,254 @@ def test_warm_default_is_the_repo_file():
     assert ec.warm_ranks(ec.WARM_FILE, 5, 2)[1][0] >= 256
     for seqs, text in ec.DEFAULT_RESIDENT.items():
         assert parse_resident_override(text)
+
+
+# ---------------------------------------------------------------- M5 C6: the decision and the staging write off the path
+
+
+class _FakeStager:
+    def __init__(self, log, tp, staged=8):
+        self.log, self.tp, self.staged = log, tp, staged
+
+    def stage(self, items):
+        pairs = [[] for _ in range(self.tp)]
+        for layer, expert, slot in items:
+            d = ec.home_card(expert, self.tp)
+            pairs[d].append((len(pairs[d]), int(layer), int(slot)))
+        self.log.append(("stage", tuple(items)))
+        return pairs
+
+    def write(self, count, cq_id=0):
+        self.log.append(("write", count, cq_id))
+
+    def copy(self, slots, pairs):
+        self.log.append(("copy", tuple(tuple(p) for p in pairs)))
+
+
+class _FakeCpu:
+    def __init__(self, log):
+        self.log = log
+
+    def set_layer_mask(self, layer, cached):
+        self.log.append(("mask", layer, tuple(cached)))
+
+
+class _InlineFuture:
+    """The plan thread, deferred: the job runs when its result is asked for (so a test sees what happens before)."""
+
+    def __init__(self, job, args, log):
+        self.job, self.args, self.log, self.done = job, args, log, None
+
+    def result(self):
+        if self.done is None:
+            self.log.append(("plan_thread",))
+            self.done = self.job(*self.args)
+        return self.done
+
+
+class _InlineExecutor:
+    def __init__(self, log):
+        self.log = log
+
+    def submit(self, job, *args):
+        return _InlineFuture(job, args, self.log)
+
+
+@pytest.fixture
+def fake_events(monkeypatch):
+    import ttnn
+
+    log = []
+    counter = iter(range(1, 10**6))
+
+    def record_event(mesh, cq_id=0):
+        token = ("event", cq_id, next(counter))
+        log.append(("record", cq_id, token))
+        return token
+
+    def wait_for_event(cq_id, token):
+        log.append(("wait", cq_id, token))
+
+    monkeypatch.setattr(ttnn, "record_event", record_event)
+    monkeypatch.setattr(ttnn, "wait_for_event", wait_for_event)
+    return log
+
+
+def _fake_cache(log, *, stage, tail_cq, mode="lru", layers=(3, 7), slots=8, staged=8, budget=6.0):
+    tp = 2
+    warm = {l: [list(range(0, 256)), list(range(256, 512))] for l in layers}
+    cache = ec.Qwen38ExpertCache.__new__(ec.Qwen38ExpertCache)
+    cache.config = ec.ExpertCacheConfig(slots=slots, mode=mode, window=0, budget_mb=budget * ec.EXPERT_MB, stage=stage)
+    cache.policy = ec.ExpertCachePolicy(layers, slots, tp, budget=budget, window=0, mode=mode, warm=warm)
+    cache.tp_size, cache.layers, cache.stage, cache.tail_cq = tp, tuple(layers), stage, tail_cq
+    cache.mesh_device, cache._last_layer = None, max(layers)
+    cache.closed, cache.passes, cache.prefill_chunks, cache.policy_ms = False, 0, 0, 0.0
+    cache._pass_rows, cache._pending_reset, cache._prefilling = {}, False, False
+    cache._observed, cache._plan, cache._stage_trace = set(), None, None
+    cache._parts_ms = dict.fromkeys(("stage", "write", "copy", "table", "masks", "tail"), 0.0)
+    cache._table_np = cache.policy.table()
+    cache._masks = {l: frozenset(cache.policy.cached(l)) for l in layers}
+    cache.stager = _FakeStager(log, tp, staged)
+    cache.cpu = _FakeCpu(log)
+    cache.slots = {l: type("Slot", (), {"w0_w1": None, "w2": None})() for l in layers}
+    cache._background = _InlineExecutor(log)
+    cache._write_table = lambda: log.append(("table", cache._table_np.tobytes()))
+    cache._log = lambda stats: None
+    return cache
+
+
+def _drive(cache, data, layers, *, tail=True, prefill_at=()):
+    """Decode passes: boundary, then each layer's cut (observe, routed_done), then the driver's pass tail. A prefill
+    chunk (boundary with a prefill label, no tail) runs before the passes in ``prefill_at``."""
+
+    class Trace:
+        def __init__(self, label):
+            self.label = label
+
+    log = cache.stager.log
+    for k, arr in enumerate(data["ids"]):
+        if k in prefill_at:
+            log.append(("boundary", "prefill"))
+            cache.boundary(Trace("prefill chunk 0"))
+        log.append(("boundary", "decode"))
+        cache.boundary(Trace("decode"))
+        for l in layers:
+            cache.observe(l, arr[l])
+            cache.routed_done(l)
+        log.append(("tail",))
+        if tail:
+            cache.pass_tail()
+    log.append(("boundary", "decode"))
+    cache.boundary(Trace("decode"))
+
+
+def _switches(log):
+    """What the device and the CPU see, in order: the slot copies, the tables, the masks (the staging write's queue
+    and its timing aside)."""
+
+    return [e for e in log if e[0] in ("copy", "table", "mask", "boundary", "tail")]
+
+
+@pytest.mark.parametrize("mode", ["lru", "reset"])
+def test_tail_stages_switch_like_the_boundary(fake_events, mode):
+    """M5 C6: every stage mode (early with the plan thread, tail on the pass thread, with or without the driver's pass
+    tail, with or without a tail queue) makes the same decisions and the same switches (slot copies, tables, CPU masks)
+    in the same order as the C2 boundary form; prefill chunks in between see no switch."""
+
+    layers = (3, 7)
+    data = _traffic(60, layers, 5, seed=11)
+    runs = {}
+    for stage, tail_cq, tail in [
+        ("boundary", None, False),
+        ("early", 1, True),
+        ("early", None, True),
+        ("early", 1, False),
+        ("tail", 1, True),
+        ("tail", 1, False),
+    ]:
+        log = []
+        cache = _fake_cache(log, stage=stage, tail_cq=tail_cq, mode=mode)
+        _drive(cache, data, layers, tail=tail, prefill_at=(20, 41))
+        runs[(stage, tail_cq, tail)] = (_switches(log), cache.policy.layer_summary(), cache.policy.table().tobytes())
+        assert np.array_equal(cache._table_np, cache.policy.table())
+        assert all(cache._masks[l] == frozenset(cache.policy.cached(l)) for l in layers)
+    reference = runs[("boundary", None, False)]
+    assert sum(e[0] == "copy" for e in reference[0]) > 20
+    for key, run in runs.items():
+        assert run == reference, key
+
+
+def test_tail_write_ordering(fake_events):
+    """The pass tail writes the first batch's staging on the tail queue after the last copy out of the positions
+    (queue 0's event), then records an event; the boundary waits for it on queue 0 before the copy and does not write
+    that batch again; with no tail queue the boundary writes on queue 0 as before (no events)."""
+
+    layers = (3, 7)
+    data = _traffic(12, layers, 5, seed=12)
+    shared = fake_events  # the stager's, the CPU's and the events' calls in one order
+    cache = _fake_cache(shared, stage="early", tail_cq=1)
+    _drive(cache, data, layers)
+    writes = [e for e in shared if e[0] == "write"]
+    assert writes and all(e[2] == 1 for e in writes), "every first-batch staging write is on the tail queue"
+    copies = 0
+    last_release = None
+    for i, e in enumerate(shared):
+        if e[0] == "write":
+            # after the plan was resolved and the positions' release event (if any) waited for on the tail queue
+            if last_release is not None:
+                assert shared[i - 1] == ("wait", 1, last_release)
+            assert shared[i + 1][:2] == ("record", 1)
+            pending = shared[i + 1][2]
+        if e[0] == "copy":
+            copies += 1
+            j = max(k for k in range(i) if shared[k][0] in ("wait", "write"))
+            assert shared[j] == ("wait", 0, pending), "queue 0 waits for the tail's write, which it does not repeat"
+            assert shared[i + 1][:2] == ("record", 0), "the positions' release event follows the copy"
+            last_release = shared[i + 1][2]
+    assert copies >= 5
+    assert ("plan_thread",) in shared  # the decision ran at the pass tail (deferred here), not inside the last cut
+    # no tail queue: the boundary writes on queue 0, no events
+    log = []
+    before = len(fake_events)
+    cache = _fake_cache(log, stage="early", tail_cq=None)
+    _drive(cache, data, layers)
+    assert [e for e in log if e[0] == "write"] and all(e[2] == 0 for e in log if e[0] == "write")
+    assert len(fake_events) == before
+
+
+def test_observations_after_the_last_cut_are_the_next_pass(fake_events):
+    """The pass's observations are taken at its last cached cut: observations recorded while its decision is still
+    pending (e.g. a prefill chunk's rows) belong to the next pass, as with the C2 synchronous decision."""
+
+    layers = (3, 7)
+    data = _traffic(3, layers, 5, seed=13)
+    results = []
+    for stage in ("early", "tail"):
+        log = []
+        cache = _fake_cache(log, stage=stage, tail_cq=1)
+        for l in layers:
+            cache.observe(l, data["ids"][0][l])
+            cache.routed_done(l)
+        pending = cache._plan
+        assert pending is not None and not isinstance(pending, ec._Plan)
+        cache.observe(3, data["ids"][1][3])  # before the decision ran
+        assert set(cache.policy._seen) == {3}
+        cache.pass_tail()
+        assert isinstance(cache._plan, ec._Plan) and set(cache.policy._seen) == {3}
+        results.append((cache._plan.admissions, cache.policy.current.hits, cache.policy.current.misses))
+    reference = ec.ExpertCachePolicy(layers, 8, 2, budget=6.0, window=0, warm={l: [list(range(256)), list(range(256, 512))] for l in layers})
+    for l in layers:
+        reference.observe(l, data["ids"][0][l])
+    admissions = reference.end_pass()
+    for got, hits, misses in results:
+        assert [(a.layer, a.expert, a.slot, a.victim) for a in got] == [(a.layer, a.expert, a.slot, a.victim) for a in admissions]
+        assert (hits, misses) == (reference.current.hits, reference.current.misses)
+
+
+def test_reset_waits_for_the_tail_write(fake_events):
+    """A reset due at a prompt's first prefill chunk, after a pass tail wrote a staging batch: queue 0 waits for that
+    write before it stages and writes the reset's batches (they reuse the positions), and the table is rebuilt."""
+
+    layers = (3, 7)
+    data = _traffic(8, layers, 5, seed=14)
+    log = []
+    cache = _fake_cache(log, stage="early", tail_cq=1, mode="reset")
+    _drive(cache, {"ids": data["ids"][:7]}, layers)
+    for l in layers:
+        cache.observe(l, data["ids"][7][l])
+        cache.routed_done(l)
+    cache.pass_tail()
+    written = cache._plan.written
+    assert written is not None
+    cache.note_prompt()
+    before = len(log), len(fake_events)
+
+    class Trace:
+        label = "prefill chunk 0"
+
+    cache.boundary(Trace())
+    waits = [e for e in fake_events[before[1]:] if e[0] == "wait"]
+    assert waits[0] == ("wait", 0, written)
+    assert [e[2] for e in log[before[0]:] if e[0] == "write"] and all(e[2] == 0 for e in log[before[0]:] if e[0] == "write")
+    assert np.array_equal(cache._table_np, cache.policy.table())
+    assert all(cache.policy.cached(l) == tuple(range(8)) + tuple(range(256, 264)) for l in layers)

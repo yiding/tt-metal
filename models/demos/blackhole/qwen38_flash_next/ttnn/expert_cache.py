@@ -95,10 +95,17 @@ LAYERS_ENV = "QWEN38_EXPERT_CACHE_LAYERS"  # cached layers (default: every offlo
 WARM_ENV = "QWEN38_EXPERT_CACHE_SETS"  # the hot-set ranking JSON (warm start); unset or empty: ttnn/expert_cache_warm.json
 ASSERT_ENV = "QWEN38_EXPERT_CACHE_ASSERT"  # 1: per pass, compare the host's hit/miss view with the device's
 STAGED_ENV = "QWEN38_EXPERT_CACHE_STAGED"  # staging positions (experts per card per upload batch, default 8)
-STAGE_ENV = "QWEN38_EXPERT_CACHE_STAGE"  # early (default: stage in the background after the pass's last cut) | boundary
+STAGE_ENV = "QWEN38_EXPERT_CACHE_STAGE"  # early (default) | tail | boundary: where a pass's decision and staging run (STAGES)
 STAGE_TRACE_ENV = "QWEN38_EXPERT_CACHE_STAGE_TRACE"  # profiling: a file for the background staging spans
 COPY_ENV = "QWEN38_EXPERT_CACHE_COPY"  # list (default: fixed program + device work list) | args (runtime-arg program)
 MODES = ("lru", "frozen", "reset")
+# M5 C6: where a pass's decision (``end_pass`` + batches), the first batch's staging and its staging write run. The
+# switch (slot copies, table, CPU masks) is always at the next decode pass's boundary.
+#   early: the decision and the staging on the plan thread from the pass's last cached cut on; the staging write at the
+#          pass tail (``pass_tail``: the driver's call after the pass's last enqueue, on the replayer's read queue);
+#   tail: the decision and the staging on the pass thread at the pass tail, then the write (no second Python thread);
+#   boundary: everything at the boundary (C2's blocking form).
+STAGES = ("early", "tail", "boundary")
 EXPERT_MB = 2.7648  # one expert's w0_w1 + w2 on its card at ring 8
 HALF_LIFE = 64.0  # passes: the decayed miss frequency that ranks candidates across layers (dynsim's)
 DECAY = 0.5 ** (1.0 / HALF_LIFE)
@@ -115,7 +122,7 @@ class ExpertCacheConfig:
     warm: str | None = None
     assert_mode: bool = False
     staged: int = 8
-    stage: str = "early"  # early: decide + stage after the pass's last cut (background); boundary: all at the boundary
+    stage: str = "early"  # STAGES: where the decision and the staging (and the staging write) run
     copy: str = "list"  # list: SlotCopier (fixed program, device work list); args: slot_copy_groups (runtime args)
 
     @property
@@ -198,8 +205,8 @@ def _copy_mode(value) -> str:
 
 def _stage_mode(value) -> str:
     mode = (value or "early").strip().lower()
-    if mode not in ("early", "boundary"):
-        raise ValueError(f"{STAGE_ENV} must be early or boundary, got {value!r}")
+    if mode not in STAGES:
+        raise ValueError(f"{STAGE_ENV} must be one of {STAGES}, got {value!r}")
     return mode
 
 
@@ -347,14 +354,24 @@ class ExpertCachePolicy:
         previous = self._seen.get(int(layer))
         self._seen[int(layer)] = ex if previous is None else np.union1d(previous, ex)
 
-    def end_pass(self) -> list[Admission]:
-        """Account the observed pass, touch the hits, rank the doorkeeper-admitted misses of every layer and spend
-        each card's credit; returns the admissions (they serve the next pass)."""
+    def take_seen(self) -> dict[int, np.ndarray]:
+        """The observations of the pass so far (handed to :meth:`end_pass`); later observations start the next pass."""
 
+        seen, self._seen = self._seen, {}
+        return seen
+
+    def end_pass(self, seen: dict[int, np.ndarray] | None = None) -> list[Admission]:
+        """Account the observed pass (``seen``: a :meth:`take_seen` result; None: the observations so far), touch the
+        hits, rank the doorkeeper-admitted misses of every layer and spend each card's credit; returns the admissions
+        (they serve the next pass). With ``seen`` given it may run on another thread while :meth:`observe` records the
+        next pass (it does not touch the observations)."""
+
+        if seen is None:
+            seen = self.take_seen()
         k = self.k
         pool: list[list[tuple[float, int, int]]] = [[] for _ in range(self.tp_size)]
         stats = self.current
-        for layer, ex in sorted(self._seen.items()):
+        for layer, ex in sorted(seen.items()):
             state = self.layers[layer]
             hit = state.cached_mask(ex)
             hits = int(hit.sum())
@@ -375,7 +392,6 @@ class ExpertCachePolicy:
                 miss = miss[ok]
             for e in miss.tolist():
                 pool[home_card(e, self.tp_size)].append((float(state.freq[e]), layer, int(e)))
-        self._seen = {}
         admissions: list[Admission] = []
         if self.mode != "frozen":
             for d in range(self.tp_size):
@@ -678,6 +694,29 @@ def upload_slot_tensors(mesh_device, cache, layer: int, per_card: Sequence[Seque
     return tuple(out)
 
 
+@dataclass
+class _Due:
+    """A closed pass's observations, not yet decided (``tail`` stage: decided at the pass tail or the boundary)."""
+
+    seen: dict
+
+
+@dataclass
+class _Plan:
+    """A decided pass: the policy already holds the new contents; the device slots, the table and the CPU masks do not
+    until the boundary. ``pairs``: the first batch staged in the host twins; ``table``: the next remap table and
+    ``cached``: each changed layer's cached experts (prepared off the boundary); ``written``: the event on the tail
+    queue after the first batch's staging write (the pass tail), which queue 0 waits for before touching the staging
+    positions."""
+
+    admissions: list
+    batches: list
+    pairs: list | None = None
+    table: np.ndarray | None = None
+    cached: dict | None = None
+    written: Any = None
+
+
 class Qwen38ExpertCache:
     """M5 C2: the dynamic expert cache of the hybrid TP1 / TP2 model (behind ``QWEN38_EXPERT_CACHE``, default off).
 
@@ -693,9 +732,18 @@ class Qwen38ExpertCache:
        and copied into their slots (a victim's slot is overwritten only after every enqueued pass that could read it),
        then the new table is written;
     3. in the same host step the CPU masks of the changed layers switch to the new contents.
+    M5 C6 moves what nothing else reads off the boundary (``STAGES``): step 1, the staging and the staging write of
+    the first batch run between the pass's last cached cut and its readback (the plan thread, then the driver's
+    :meth:`pass_tail` on the replayer's read queue: only the cache's own staging positions change). The visible switch
+    (slot copies, table, masks) stays at the boundary: a prefill chunk between two decode passes (a new prompt, the
+    other lane's) still reads the old contents, as before.
     So every pass sees one table version on the device and the same version in the CPU masks; a slot is never read
     while it is written (queue order). Prefill chunk traces read the same table and are no boundary: the cache does
     not change while a prompt is prefilled (``boundary`` skips traces labelled prefill)."""
+
+    tail_cq: int | None = None  # M5 C6: the queue of the pass tail's staging write (hybrid.attach_replayer: the read queue)
+    _copied = None  # the queue-0 event after the last slot copy out of the staging positions (the tail write waits)
+    stage = "early"
 
     def __init__(self, mesh_device, mesh_contract, cache, cpu, layers: Sequence[int], config: ExpertCacheConfig) -> None:
         import ttnn
@@ -808,11 +856,12 @@ class Qwen38ExpertCache:
         self._pending_reset = False
         self._prefilling = False  # a prompt's prefill started after the last decode pass (note_prompt)
         self._observed: set[int] = set()
-        self._plan = None
-        self.early = config.stage == "early"
+        self._plan = None  # None | _Due | a Future of a _Plan (the plan thread) | _Plan
+        self.stage = config.stage
         self._last_layer = max(self.layers)
         self._stage_trace = os.environ.get(STAGE_TRACE_ENV) or None
-        self._parts_ms = dict.fromkeys(("stage", "write", "copy", "table", "masks"), 0.0)  # boundary host ms, per log
+        # boundary host ms per log window, and the pass tail's ("tail": the decision wait, staging and write there)
+        self._parts_ms = dict.fromkeys(("stage", "write", "copy", "table", "masks", "tail"), 0.0)
         from concurrent.futures import ThreadPoolExecutor
 
         self._background = ThreadPoolExecutor(1, thread_name_prefix="q38-expert-plan")
@@ -870,12 +919,21 @@ class Qwen38ExpertCache:
 
     def routed_done(self, layer: int) -> None:
         """The host-routed call of ``layer`` returned (its CPU kernel is done). The pass's last cached layer (layer
-        order) closes the pass: early mode decides now and stages in the background during the pass tail (after the
-        last CPU kernel, so the staging reads do not slow it). A set-complete rule would drift by a layer for good once
-        a pass observes a partial set (e.g. a prefill chunk's rows, which the boundary does not close)."""
+        order) closes the pass: its observations are taken now (later ones are the next pass's) and decided off the
+        cut (``early``: the plan thread starts at once; ``tail``: :meth:`pass_tail` or the boundary decides them). A
+        set-complete rule would drift by a layer for good once a pass observes a partial set (e.g. a prefill chunk's
+        rows, which the boundary does not close)."""
 
-        if self.early and self._plan is None and int(layer) == self._last_layer and self._observed:
-            self._decide(background=True)
+        if self.stage == "boundary" or self._plan is not None or int(layer) != self._last_layer or not self._observed:
+            return
+        import time
+
+        seen = self.policy.take_seen()
+        self._observed = set()
+        if self.stage == "early":
+            self._plan = self._background.submit(self._prepare, seen, time.perf_counter_ns())
+        else:
+            self._plan = _Due(seen)
 
     def note_prefill(self) -> None:
         self.prefill_chunks += 1
@@ -891,22 +949,73 @@ class Qwen38ExpertCache:
             if self.config.mode == "reset":
                 self._pending_reset = True
 
-    def _decide(self, *, background: bool) -> None:
+    def _prepare(self, seen: dict, submitted: int = 0, *, stage: bool = True) -> _Plan:
+        """Decide a closed pass (``seen``: its observations): the admissions and their upload batches; off the boundary
+        (``stage``) also the next table, the changed layers' cached sets and the first batch staged into the host twins. Reads and writes
+        only the policy and the host twins, so it runs on the plan thread while the pass thread goes on (nothing else
+        touches them before :meth:`_resolve`)."""
+
         import time
 
         started = time.perf_counter()
-        admissions = self.policy.end_pass()
-        self._observed = set()
+        admissions = self.policy.end_pass(seen)
         batches = self._batches(admissions)
-        future = None
-        if background and batches:
-            future = self._background.submit(self._stage_traced, batches[0], time.perf_counter_ns())
-        self._plan = (admissions, batches, future)
         self.policy_ms += (time.perf_counter() - started) * 1e3
+        plan = _Plan(admissions, batches)
+        if stage and admissions:  # off the boundary: what the switch needs, ready
+            table = self._table_np.copy()
+            for a in admissions:
+                row = table[a.layer]
+                if a.victim is not None:
+                    row[a.victim] = sentinel_id(home_card(a.victim, self.tp_size))
+                row[a.expert] = virtual_id(home_card(a.expert, self.tp_size), a.slot)
+            plan.table = table
+            plan.cached = {layer: self.policy.cached(layer) for layer in sorted({a.layer for a in admissions})}
+        if stage and batches:
+            plan.pairs = self._stage_traced(batches[0], submitted)
+        return plan
+
+    def _resolve(self) -> _Plan | None:
+        """The pending plan, decided (``tail``: here, on the calling thread) or waited for (``early``)."""
+
+        plan = self._plan
+        if plan is None or isinstance(plan, _Plan):
+            return plan
+        if isinstance(plan, _Due):
+            plan = self._prepare(plan.seen)
+        else:
+            plan = plan.result()
+        self._plan = plan
+        return plan
+
+    def pass_tail(self) -> None:
+        """M5 C6: a decode pass's last device work is enqueued and its final readback comes next (the pass driver's
+        call, through the replayer's ``tail_hooks``). The pending decision is resolved and the first upload batch's
+        staging write goes out on ``tail_cq`` (the replayer's read queue), under the device's remaining work. Only the
+        cache's staging positions change: queue 0 waits for the write before it copies them (the boundary), and the
+        write waits for the last copy out of them (``_copied``). Nothing when no tail queue is known (then the
+        boundary writes on queue 0, as before), in ``boundary`` stage, or with a reset due (the boundary rebuilds)."""
+
+        if self.closed or self._plan is None or self.stage == "boundary" or self._pending_reset:
+            return
+        import time
+
+        import ttnn
+
+        started = time.perf_counter()
+        plan = self._resolve()
+        if plan.batches and plan.written is None and self.tail_cq is not None:
+            if plan.pairs is None:
+                plan.pairs = self._stage_traced(plan.batches[0])
+            if self._copied is not None:
+                ttnn.wait_for_event(self.tail_cq, self._copied)
+            self.stager.write(max(len(p) for p in plan.pairs), cq_id=self.tail_cq)
+            plan.written = ttnn.record_event(self.mesh_device, cq_id=self.tail_cq)
+        self._parts_ms["tail"] += (time.perf_counter() - started) * 1e3
 
     def _stage_traced(self, items, submitted: int = 0):
-        """:meth:`ExpertStager.stage` on the background thread; with ``QWEN38_EXPERT_CACHE_STAGE_TRACE=<file>`` each
-        call appends ``start_ns end_ns experts submit_ns`` (perf_counter_ns, the cut trace's clock) to the file."""
+        """:meth:`ExpertStager.stage`; with ``QWEN38_EXPERT_CACHE_STAGE_TRACE=<file>`` each call appends ``start_ns
+        end_ns experts submit_ns`` (perf_counter_ns, the cut trace's clock) to the file."""
 
         import time
 
@@ -954,45 +1063,52 @@ class Qwen38ExpertCache:
             self._prefilling = False
         if self.config.assert_mode and self._pass_rows:
             self._check_device_view()
-        stats = self.policy.current
         started = time.perf_counter()
         if self._plan is None:
-            self._decide(background=False)
-        admissions, batches, future = self._plan
+            self._plan = self._prepare(self.policy.take_seen(), stage=False)
+        plan = self._resolve()
         self._plan = None
-        full = False
+        stats = self.policy.current
+        admissions, full = plan.admissions, False
         if self._pending_reset:
-            if future is not None:
-                future.result()
             extra = self.policy.reset_to_warm()
             admissions = admissions + extra
-            batches, future = self._batches(admissions), None
+            # the prepared batch, table and sets are stale; a staging write still in flight is waited for
+            plan = _Plan(admissions, self._batches(admissions), written=plan.written)
             self._pending_reset = False
             full = True
         if admissions:
-            self._apply(admissions, batches, future, full=full)
+            self._apply(admissions, plan.batches, plan, full=full)
             stats.upload_ms += (time.perf_counter() - started) * 1e3
             self.policy.passes_with_uploads += 1
         closed = self.policy.close_pass_stats()
         self.passes += 1
         self._log(closed)
 
-    def _apply(self, admissions: list[Admission], batches=None, future=None, *, full: bool = False) -> None:
+    def _apply(self, admissions: list[Admission], batches=None, prepared: _Plan | None = None, *, full: bool = False) -> None:
         """Upload the admitted experts into their slots and switch the table and the CPU masks (blocking, queue 0).
-        ``future``: the first batch already being staged in the background. The table rows change incrementally
-        (admissions in order: the victim back to its sentinel, the expert to its slot); ``full`` (a reset: experts
-        leave without being victims) rebuilds the changed layers' rows."""
+        ``prepared``: what :meth:`_prepare` / :meth:`pass_tail` already did (the first batch staged, maybe written on
+        the tail queue; the next table and cached sets). The table rows change incrementally (admissions in order: the
+        victim back to its sentinel, the expert to its slot); ``full`` (a reset: experts leave without being victims)
+        rebuilds the changed layers' rows."""
 
         import time
+
+        import ttnn
 
         clock, parts = time.perf_counter, self._parts_ms
         if batches is None:
             batches = self._batches(admissions)
+        written = None if prepared is None else prepared.written
+        if written is not None:
+            ttnn.wait_for_event(0, written)  # the tail's staging write lands before queue 0 reads or rewrites a position
+        staged = None if prepared is None else prepared.pairs
         for i, chunk in enumerate(batches):
             t0 = clock()
-            pairs = future.result() if i == 0 and future is not None else self.stager.stage(chunk)
+            pairs = staged if i == 0 and staged is not None else self.stager.stage(chunk)
             t1 = clock()
-            self.stager.write(max(len(p) for p in pairs), cq_id=0)
+            if not (i == 0 and staged is not None and written is not None):
+                self.stager.write(max(len(p) for p in pairs), cq_id=0)
             t2 = clock()
             self.stager.copy({l: (self.slots[l].w0_w1, self.slots[l].w2) for l in {i[0] for i in chunk}}, pairs)
             t3 = clock()
@@ -1001,11 +1117,16 @@ class Qwen38ExpertCache:
             parts["copy"] += (t3 - t2) * 1e3
             if self.config.assert_mode:
                 self._check_uploads(chunk)
+        if self.tail_cq is not None and self.stage != "boundary":
+            self._copied = ttnn.record_event(self.mesh_device, cq_id=0)  # the positions are free once this completes
         t0 = clock()
         changed = sorted({a.layer for a in admissions})
+        cached = None if full or prepared is None else prepared.cached
         if full:
             for layer in changed:
                 self._table_np[layer] = self.policy.layers[layer].row()
+        elif prepared is not None and prepared.table is not None:
+            self._table_np = prepared.table
         else:
             for a in admissions:
                 row = self._table_np[a.layer]
@@ -1018,12 +1139,13 @@ class Qwen38ExpertCache:
         self._write_table()
         t2 = clock()
         for layer in changed:
-            self._set_mask(layer)
+            self._set_mask(layer, None if cached is None else cached.get(layer))
         parts["table"] += (t2 - t0) * 1e3
         parts["masks"] += (clock() - t2) * 1e3
 
-    def _set_mask(self, layer: int) -> None:
-        cached = self.policy.cached(layer)
+    def _set_mask(self, layer: int, cached: tuple[int, ...] | None = None) -> None:
+        if cached is None:
+            cached = self.policy.cached(layer)
         self._masks[layer] = frozenset(cached)
         if self.cpu is not None:
             self.cpu.set_layer_mask(layer, cached)
@@ -1159,8 +1281,8 @@ class Qwen38ExpertCache:
         if self.closed:
             return
         self.closed = True
-        if self._plan is not None and self._plan[2] is not None:
-            self._plan[2].result()
+        if self._plan is not None and not isinstance(self._plan, (_Due, _Plan)):
+            self._plan.result()  # the plan thread's staging reads the stager's files
         self._background.shutdown()
         self.stager.close()
         for tensor in self._owned:

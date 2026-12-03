@@ -682,6 +682,9 @@ class Qwen38SegmentReplayer:
         # while no other replay is running on this replayer (so no host-routed cut is outstanding): the expert
         # cache's pass boundary (``expert_cache.Qwen38ExpertCache.boundary``)
         self.pass_hooks: list[Callable[[Qwen38SegmentedTrace], None]] = []
+        # M5 C6: called by :meth:`pass_tail` (a pass driver, once a decode pass's last device work is enqueued and
+        # before its final readback): the expert cache's tail (``expert_cache.Qwen38ExpertCache.pass_tail``)
+        self.tail_hooks: list[Callable[[], None]] = []
         self._depth = 0
 
     def run(
@@ -712,6 +715,14 @@ class Qwen38SegmentReplayer:
             return self._run(trace, start, between)
         finally:
             self._depth -= 1
+
+    def pass_tail(self) -> None:
+        """A decode pass's last device work is enqueued and its final readback comes next (the pass driver's call):
+        the tail hooks run (host work and side-queue writes that overlap the device's remaining work)."""
+
+        if self._depth == 0:
+            for hook in self.tail_hooks:
+                hook()
 
     def _run(self, trace: Qwen38SegmentedTrace, start: int, between: Callable[[], None] | None) -> int:
         segments = len(trace.trace_ids)

@@ -2521,6 +2521,12 @@ class Qwen38TracedChain:
             return
         ttnn._ttnn_execute_trace(self.mesh, trace_id, cq_id=0, blocking=True)
 
+    def _cache_pass_tail(self) -> Callable[[], None] | None:
+        """M5 C6: the segment replayer's pass tail (the expert cache's tail work) for a traced pass loop, if any."""
+
+        replayer = getattr(self, "segment_replayer", None)
+        return None if replayer is None or not getattr(replayer, "tail_hooks", None) else replayer.pass_tail
+
     def _enqueue(self, trace_id: int) -> None:
         if isinstance(trace_id, segments_module.Qwen38SegmentedReplay):
             trace_id.replay(blocking=False)  # blocks at each cut's readback, non-blocking past the last segment
@@ -2601,6 +2607,7 @@ class Qwen38TracedChain:
             record_candidate_rows=record_candidate_rows,
             early_reader=early_reader,
             spec_planner=spec_planner,
+            pass_tail=None if eager else self._cache_pass_tail(),
         )
         return mtp.record(mtp.chain.bootstrap([first_token] + [MTP_BOOTSTRAP_DRAFT_TOKEN] * mtp.drafts))
 

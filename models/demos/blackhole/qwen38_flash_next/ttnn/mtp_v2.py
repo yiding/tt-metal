@@ -3141,7 +3141,8 @@ class Qwen38TTNNMTPChain:
     ``enqueue`` every trace replays blocking. ``commit_queue`` runs the commit on its own command queue; the split
     verify adds a host decision between head and tail; the device-decided form runs head, accept program and tail in
     one launch; ``early_reader`` reads the verify lanes on a second queue to look up the next rows 0-1 under the draft.
-    ``observer(segment)`` is called before every segment.
+    ``observer(segment)`` is called before every segment. ``pass_tail`` (M5 C6: the segment replayer's, the expert
+    cache's tail work) is called once the pass's last trace is enqueued (after the early rows), before the readback.
     """
 
     def __init__(
@@ -3165,8 +3166,11 @@ class Qwen38TTNNMTPChain:
         record_candidate_rows: bool = False,
         early_reader: Qwen38TTNNEarlyRowsReader | None = None,
         spec_planner: Any = None,
+        pass_tail: Callable[[], Any] | None = None,
     ) -> None:
         _validate_draft_state(model, verify, draft)
+        if pass_tail is not None and not callable(pass_tail):
+            raise TypeError("pass_tail must be a callable or None")
         if not isinstance(traces, Qwen38TTNNMTPTraces) or not callable(replay):
             raise TypeError("the chain needs the captured traces and a replay callable")
         if isinstance(position, bool) or type(position) is not int or position < 0:
@@ -3202,6 +3206,7 @@ class Qwen38TTNNMTPChain:
         self.q_source = spec_accept_module.MODE_SPEC_A  # where the last draft landed its q rows (A: own, B: batch)
         self.spec_passes = 0
         self.early_reader = early_reader
+        self.pass_tail = pass_tail
         self._early_rows: Qwen38TTNNPLEEarlyRows | None = None
         self.before_verify_sampled, self.record_candidate_rows = before_verify_sampled, record_candidate_rows
         self.model, self.verify, self.draft, self.traces = model, verify, draft, traces
@@ -3308,6 +3313,8 @@ class Qwen38TTNNMTPChain:
                     self.model, self.verify, accepted=lanes[0], next_token=lanes[1], first_draft=lanes[2]
                 ),
             )
+        if self.pass_tail is not None:
+            self._timed(segments, "cache_tail", self.pass_tail)
         draw_rows = None
         if self.draft_sampler is not None:
             readback, next_tokens, draw_rows = self._timed(

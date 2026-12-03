@@ -263,6 +263,11 @@ class Qwen38MTPLaneChain:
     _replay = Qwen38TracedChain._replay
     _enqueue = Qwen38TracedChain._enqueue
 
+    def _cache_pass_tail(self) -> Callable[[], None] | None:
+        """M5 C6: the shared segment replayer's pass tail (the chain's)."""
+
+        return Qwen38TracedChain._cache_pass_tail(self.parent)
+
     def __init__(self, parent: Any, lane: Qwen38MTPLane) -> None:
         self.parent = parent
         self.lane = lane
@@ -436,6 +441,7 @@ class Qwen38MTPLaneChain:
             head_output=head_output,
             decide=decision,
             early_reader=early_reader,
+            pass_tail=self._cache_pass_tail(),
         )
 
 
@@ -1059,6 +1065,9 @@ class Qwen38ChainMTPLanes:
                     timed("decision_write", lambda d=decision, l=lane: mtp_v2.write_verify_decision(model, l.mtp.verify, d))
                 timed("verify_tail_enqueue", lambda: launch(traces.verify_tail))
                 timed("draft_enqueue", lambda: launch(traces.split_draft))
+            tail = chain._cache_pass_tail()
+            if tail is not None:
+                timed("cache_tail", tail)  # M5 C6: the expert cache's tail work under the tail and the draft
             if split and batch.draft_samplers is not None:
                 rows = timed("readback", lambda: mtp_batch.read_batch_pass_rows_sampled(batch))
             else:
@@ -1195,6 +1204,11 @@ class Qwen38ChainMTPLanes:
                     begun = clock()
                     under_tail(self.read_head_logits())
                     timing["under_tail"] = clock() - begun
+                tail = chain._cache_pass_tail()
+                if tail is not None:
+                    begun = clock()
+                    tail()  # M5 C6: after the under-tail read on the second queue, which the tail's write would delay
+                    timing["cache_tail"] = clock() - begun
                 rows = mtp_batch.read_batch_pass_rows(batch)
         finally:
             for index in live:

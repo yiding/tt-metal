@@ -62,6 +62,7 @@ DEFAULT_ON: frozenset[str] = frozenset(
         "qsa_widen_partial",
         "router_tail",
         "sampler_tail",
+        "sampler_greedy_from_row",
         "candidate_row",
         "shared_expert",
         "moe_dense",
@@ -182,6 +183,9 @@ TP_ADMITTED["greedy_tail"] = frozenset({1, 2, 4})
 TP_ADMITTED["candidate_row"] = frozenset({1, 2, 4})
 # sampler_tail: LANES = 32 x TP, bitwise the host reference and the composite.
 TP_ADMITTED["sampler_tail"] = frozenset({1, 2, 4})
+# D37 item 2: sampler_tail's greedy flag from the candidate row (owner tie-break of resolve.cpp over 32 x TP lanes),
+# bitwise the greedy chain's id on canonical rows (tests/test_sampler_greedy_from_row_device.py).
+TP_ADMITTED["sampler_greedy_from_row"] = frozenset({1, 2, 4})
 # ple: local hidden 2560/TP (PLE_BRANCH_TILES conv geometry), body and injected forms over 4 positions, conv state rows.
 TP_ADMITTED["ple"] = frozenset({1, 2, 4})
 # position_derive: TP-free (replicated position rows).

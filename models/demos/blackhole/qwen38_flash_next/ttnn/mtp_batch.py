@@ -719,6 +719,14 @@ def _forward_alignment_batch(
         qsa_chunk_constants=[lane.verify.qsa_chunk_constants for lane in batch.lanes],
     )
     hidden = alignment.final_mixer.rows(residual, flat_views=True)
+    if draft_samplers is not None and batch.lanes[0].verify.split.greedy_from_row:
+        # D37 item 2: no greedy chain; each lane's draw 0 takes the greedy id from its row a_u's candidate row
+        logits = mtp_v2.head_logits_rows(model, hidden, rows=batch.total_rows)
+        _deallocate(hidden)
+        first_drafts = _sample_alignment_drafts(model, batch, draft_samplers, logits, [None] * len(batch.lanes))
+        _select_alignment_rows(batch, residual, accepts)
+        _deallocate(residual)
+        return first_drafts
     retained: list[Any] | None = None if draft_samplers is None else []
     lanes_row = _resolve_rows(
         model, hidden, rows=batch.total_rows, sentinel_tail=batch.sentinel_tail, retain=retained
@@ -756,6 +764,10 @@ def _sample_alignment_drafts(model, batch, draft_samplers, logits, greedy_lanes)
         row = sampler.alignment_row(own)
         _deallocate(own)
         _land(row, sampler.first_row, label=f"lane {lane.index} draft sampler first row")
+        if greedy_lane is None:  # D37 item 2: the greedy id from the row
+            drawn.append(sampler.draw(row, None, 0))
+            _deallocate(row)
+            continue
         greedy_tile = sampler.greedy_tile(greedy_lane)
         drawn.append(sampler.draw(row, greedy_tile, 0))
         _deallocate(row, greedy_tile, greedy_lane)
@@ -1191,10 +1203,15 @@ def forward_draft_batch(
             )
             stage(f"row-{row}:layer")
             hidden = alignment.final_mixer.rows(residual, flat_views=True)
+            from_row = draft_samplers is not None and lanes[0].verify.split.greedy_from_row
             retained: list[Any] | None = None if draft_samplers is None else []
-            resolved = _resolve_rows(
-                model, hidden, rows=batch.batch, sentinel_tail=batch.draft_sentinel, retain=retained
-            )
+            if from_row:  # D37 item 2: no greedy chain; each draw takes the greedy id from its candidate row
+                retained.append(mtp_v2.head_logits_rows(model, hidden, rows=batch.batch))
+                resolved = None
+            else:
+                resolved = _resolve_rows(
+                    model, hidden, rows=batch.batch, sentinel_tail=batch.draft_sentinel, retain=retained
+                )
             _deallocate(hidden)
             if draft_samplers is None:
                 for lane_drafts, lane in zip(drafts, lanes):
@@ -1208,6 +1225,10 @@ def forward_draft_batch(
                 width = CANDIDATE_LANES_PER_ROW
                 for lane_drafts, lane, sampler, lane_rows in zip(drafts, lanes, draft_samplers, draw_rows):
                     own = ttnn.slice(candidates, (0, 0, lane.index, 0), (1, 1, lane.index + 1, width), memory_config=dram)
+                    if from_row:
+                        lane_drafts.append(sampler.draw(own, None, row + 1))
+                        lane_rows.append(own)
+                        continue
                     greedy_lane = _lane(resolved, lane.index)
                     greedy_tile = sampler.greedy_tile(greedy_lane)
                     lane_drafts.append(sampler.draw(own, greedy_tile, row + 1))
@@ -1215,7 +1236,7 @@ def forward_draft_batch(
                     _deallocate(greedy_lane, greedy_tile)
                 if not mtp_v2.same_buffer(candidates, batch.draft_rows):
                     _deallocate(candidates)
-            _deallocate(resolved, *positions)
+            _deallocate(*(() if resolved is None else (resolved,)), *positions)
             for lane_inputs in inputs:
                 lane_inputs.deallocate()
             processed_rows += 1

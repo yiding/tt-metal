@@ -278,14 +278,22 @@ def _policy_row(policy) -> torch.Tensor:
 def sampler_tail(row: Any, greedy_token_row: Any, constants: "Qwen38TTNNSamplerTailConstants", *, memory_config=None):
     """The composite's contract: the candidate row(s), the greedy token tile and the constants -> the fp32 TILE token
     row (lane r = row r's id; the greedy tile itself when the flag is set), the rows' guard mask into
-    ``constants.guard``.  Neither input is consumed."""
+    ``constants.guard``.  Neither input is consumed.
+
+    D37: ``greedy_token_row=None`` (``GREEDY_FROM_ROW``) takes the greedy flag's ids from the candidate rows themselves:
+    the shards' lane 0 resolved by the owner tie-break (:func:`greedy_from_row_reference`), lane r of an otherwise zero
+    tile. Only canonical rows qualify (every shard's list in (value desc, id asc) order, -0.0 as +0.0: the greedy_tail
+    scans' rows, not ttnn.topk's), and then the id is the greedy chain's, bitwise."""
 
     if not isinstance(constants, Qwen38TTNNSamplerTailConstants):
         raise TypeError("sampler_tail needs Qwen38TTNNSamplerTailConstants (the composite takes its own)")
     rows = _rows_of(row)
     if rows != constants.rows:
         raise ValueError(f"candidate rows {rows} vs the constants' {constants.rows} rows")
-    if (
+    from_row = greedy_token_row is None
+    if from_row:
+        greedy_token_row = row  # the accessor slot is unused under greedy_from_row: the row stands in
+    elif (
         _shape(greedy_token_row) != TOKEN_ROW_SHAPE
         or greedy_token_row.dtype != ttnn.float32
         or greedy_token_row.layout != ttnn.TILE_LAYOUT
@@ -322,14 +330,56 @@ def sampler_tail(row: Any, greedy_token_row: Any, constants: "Qwen38TTNNSamplerT
                 ],
             )
         ],
-        named={"cb_stage": CB_STAGE, "rows": rows, "lanes": LANES, "table_size": TABLE_SIZE, "hist_words": HIST_WORDS},
+        named={
+            "cb_stage": CB_STAGE,
+            "rows": rows,
+            "lanes": LANES,
+            "table_size": TABLE_SIZE,
+            "hist_words": HIST_WORDS,
+            "greedy_from_row": int(from_row),
+        },
     )
     pages = -(-stage_bytes(rows) // TILE_BYTES)
     fp.run_program(
-        [row, greedy_token_row, *constants.tensors(), token],
+        [row, *(() if from_row else (greedy_token_row,)), *constants.tensors(), token],
         fp.program_descriptor([kernel], cbs=[fp.cb_descriptor(CB_STAGE, ttnn.float32, TILE_BYTES, pages, one)]),
     )
-    return fp.stamp_topology(token, greedy_token_row)
+    # from_row: the replicated uniforms (the draft sampler's per-draw gather, an op output as the greedy tile was) stand
+    # in for the greedy tile's topology
+    return fp.stamp_topology(token, constants.uniforms if from_row else greedy_token_row)
+
+
+def greedy_from_row_reference(rows: torch.Tensor) -> torch.Tensor:
+    """Host model of the kernel's ``greedy_from_row`` ids: fp32 ``[rows, ROW_LANES]`` candidate rows -> fp32 ``[rows]``
+    global ids. Per row the shards' lane 0 (value, global id); the owner is the first maximum of ``value_d - d * 2**-16``
+    (fp32 RNE subtract, ``>`` in owner order: greedy_tail's resolve), as ``resolve_greedy_on_device`` picks it."""
+
+    rows = rows.to(torch.float32).reshape(-1, ROW_LANES)
+    out = torch.zeros(rows.shape[0], dtype=torch.float32)
+    shards = LANES // 32
+    for r in range(rows.shape[0]):
+        owner = 0
+        best = rows[r, 0] - torch.tensor(0.0, dtype=torch.float32)
+        for d in range(1, shards):
+            ranked = rows[r, d * 64] - torch.tensor(d * 2.0**-16, dtype=torch.float32)
+            if bool(ranked > best):
+                best, owner = ranked, d
+        out[r] = rows[r, owner * 64 + 32]
+    return out
+
+
+GREEDY_FROM_ROW = "sampler_greedy_from_row"
+
+
+def greedy_from_row_enabled(environ=None) -> bool:
+    """D37 item 2: the split traces' draws take their greedy id from the candidate row (``QWEN38_FUSED_OFF`` names
+    ``sampler_greedy_from_row`` to keep the greedy chain); resolved once where a split is built."""
+
+    import os
+
+    from .. import registry
+
+    return registry.enabled(GREEDY_FROM_ROW, os.environ if environ is None else environ)
 
 
 def sample_on_device_composed(row: Any, greedy_token_row: Any, constants: Any):
@@ -349,7 +399,22 @@ register(
     )
 )
 
+register(
+    FusedKernel(
+        name=GREEDY_FROM_ROW,
+        replaces="the split traces' greedy chain (scan, gathers, resolve, greedy tile) beside every draft draw: the "
+        "sampler's greedy flag takes the id from the canonical candidate row's shard lanes 0 (D37 item 2)",
+        tolerance=BITWISE,
+        fused=sampler_tail,
+        composed=sampler_tail,
+        gate=None,  # tests/test_sampler_greedy_from_row_device.py against the greedy chain over planted ties
+    )
+)
+
 __all__ = [
+    "GREEDY_FROM_ROW",
+    "greedy_from_row_enabled",
+    "greedy_from_row_reference",
     "HIST_WORDS",
     "MAX_ROWS",
     "NAME",

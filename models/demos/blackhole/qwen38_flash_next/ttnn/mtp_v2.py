@@ -389,6 +389,9 @@ class Qwen38TTNNVerifySplit:
     # D32 (QWEN38_MTP_FUSED_CANDIDATES, default on since D34, =0 off): the candidate rows from the greedy_tail scan,
     # not ttnn.topk
     fused_candidates: bool = False
+    # D37 item 2 (QWEN38_FUSED_OFF=sampler_greedy_from_row turns it off; needs the draft sampler and fused_candidates):
+    # the split traces run no greedy chain; every draw's greedy id comes from its canonical candidate row
+    greedy_from_row: bool = False
 
     @classmethod
     def allocate(
@@ -401,8 +404,13 @@ class Qwen38TTNNVerifySplit:
         draft_sampler: Any = None,
         spec_control: bool = False,
         fused_candidates: bool = False,
+        greedy_from_row: bool | None = None,
     ) -> "Qwen38TTNNVerifySplit":
         candidates_constants.validate(mesh_contract)
+        if greedy_from_row is None:
+            greedy_from_row = greedy_from_row_resolved(draft_sampler=draft_sampler, fused_candidates=fused_candidates)
+        elif greedy_from_row and (draft_sampler is None or not fused_candidates):
+            raise ValueError("the greedy id from the candidate row (D37) needs the draft sampler and fused_candidates")
         if fused_candidates:
             from models.demos.blackhole.qwen38_flash_next.ttnn import fused as fused_kernels
             from models.demos.blackhole.qwen38_flash_next.ttnn.fused import greedy_tail as fused_greedy_tail
@@ -458,6 +466,7 @@ class Qwen38TTNNVerifySplit:
                     else None
                 ),
                 fused_candidates=bool(fused_candidates),
+                greedy_from_row=bool(greedy_from_row),
             )
         except BaseException:
             _deallocate(*uploaded)
@@ -1351,6 +1360,14 @@ def _forward_alignment(
         selectors=selectors,
     )
     hidden = alignment.final_mixer.rows(residual, flat_views=True)
+    if draft_sampler is not None and verify.split.greedy_from_row:
+        # D37 item 2: no greedy chain; draw 0 takes the greedy id from row a's candidate row
+        logits = head_logits_rows(model, hidden, rows=verify.rows)
+        _deallocate(hidden)
+        first_draft = _sample_alignment_draft(model, verify, draft_sampler, logits, None)
+        select_residual_row(residual, accept.accepted_tile, constants, output=alignment.residual)
+        _deallocate(residual)
+        return first_draft
     retained: list[Any] | None = None if draft_sampler is None else []
     lanes = _resolve_rows(model, hidden, rows=verify.rows, sentinel_tail=constants.sentinel_tail, retain=retained)
     _deallocate(hidden)
@@ -1366,7 +1383,8 @@ def _forward_alignment(
 
 def _sample_alignment_draft(model, verify, draft_sampler, logits, greedy_lane):
     """D21: the alignment rows' candidate rows, row ``a``'s gathered and landed in ``draft_sampler.first_row``, and
-    draw 0 from it beside the greedy ``d_1'`` lane; returns the drawn lane (the greedy lane and the logits released)."""
+    draw 0 from it beside the greedy ``d_1'`` lane; returns the drawn lane (the greedy lane and the logits released).
+    ``greedy_lane=None`` (D37 item 2): the draw's greedy id comes from the row itself."""
 
     lm_head = model.model_io.lm_head
     candidates = split_candidate_rows(lm_head, logits, verify.split, into=draft_sampler.alignment_candidates)
@@ -1375,6 +1393,10 @@ def _sample_alignment_draft(model, verify, draft_sampler, logits, greedy_lane):
     if not same_buffer(candidates, draft_sampler.alignment_candidates):
         _deallocate(candidates)
     _land(row, draft_sampler.first_row, label="draft sampler first row")
+    if greedy_lane is None:
+        drawn = draft_sampler.draw(row, None, 0)
+        _deallocate(row)
+        return drawn
     greedy_tile = draft_sampler.greedy_tile(greedy_lane)
     drawn = draft_sampler.draw(row, greedy_tile, 0)
     _deallocate(row, greedy_tile, greedy_lane)
@@ -2009,6 +2031,34 @@ def fused_candidates_resolved(environ: Mapping[str, str] | None = None) -> bool:
     from models.demos.blackhole.qwen38_flash_next.ttnn.fused import greedy_tail as fused_greedy_tail
 
     return fused_kernels.enabled(fused_greedy_tail.CANDIDATE_ROW, env)
+
+
+def greedy_from_row_resolved(
+    *, draft_sampler: Any, fused_candidates: bool, environ: Mapping[str, str] | None = None
+) -> bool:
+    """D37 item 2: whether a split drops its greedy chain and lets every draw take the greedy id from its candidate row.
+    Only canonical rows qualify (``fused_candidates``: the greedy_tail scan's (value desc, id asc) lists; ttnn.topk
+    leaves tie groups unordered), and only a split with a draft sampler draws. ``QWEN38_FUSED_OFF`` naming
+    ``sampler_greedy_from_row`` keeps the chain."""
+
+    if draft_sampler is None or not fused_candidates:
+        return False
+    from models.demos.blackhole.qwen38_flash_next.ttnn.fused import sampler_tail as fused_sampler_tail
+
+    return fused_sampler_tail.greedy_from_row_enabled(environ)
+
+
+def head_logits_rows(model: Qwen38TTNNTextModel, hidden_rows, *, rows: int):
+    """D37 item 2: :func:`_resolve_rows`' LM head without its greedy chain: the ``rows`` real rows' sharded logits."""
+
+    lm_head = model.model_io.lm_head
+    if rows == CHUNK_ROWS:
+        return lm_head(hidden_rows)
+    head_rows = ttnn.slice(hidden_rows, (0, 0, 0, 0), (1, 1, rows, LOCAL_HIDDEN_SIZE), memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    head_rows.update_tensor_topology(hidden_rows.tensor_topology())
+    logits = lm_head(head_rows)
+    _deallocate(head_rows)
+    return logits
 
 
 def split_candidate_rows(lm_head, logits, split, *, into):
@@ -2810,6 +2860,19 @@ def forward_draft(
                 )
             hidden = alignment.final_mixer(residual_row)
             logits = lm_head(hidden)
+            if draft_sampler is not None and verify.split.greedy_from_row:
+                # D37 item 2: no greedy chain; the draw takes the greedy id from its candidate row
+                _deallocate(hidden)
+                draw_row = split_candidate_rows(lm_head, logits, verify.split, into=draft_sampler.scratch_row)
+                _deallocate(logits.tensor)
+                drafts.append(draft_sampler.draw(draw_row, None, row + 1))
+                draw_rows.append(draw_row)
+                _deallocate(position)
+                qsa_inputs.deallocate()
+                rope.deallocate()
+                processed_rows += 1
+                stage(f"row-{row}:head")
+                continue
             candidates = lm_head.greedy_candidates(logits, values_by_gather=True)
             if draft_sampler is None:
                 _deallocate(logits.tensor, hidden)

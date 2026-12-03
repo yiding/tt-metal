@@ -10,7 +10,13 @@
 // greedy tile.  History: rows x history_words uint32 words in this core's L1 shard, bit id of row r at word
 // r * history_words + (id >> 5).  Bit r of the guard page's lane 0 (fp32) is set when a token row r did not read could
 // change its draw (the kept or top-k minimum below the shard floor, the largest shard minimum); 0 under greedy.
-// Named compile-time args: cb_stage, rows, lanes (32 x TP: 128 at TP4), table_size, hist_words (history_words).  Compile-time args:
+// D37 greedy_from_row = 1: the greedy flag takes row r's greedy id from its candidate row instead of a greedy tile (the
+// greedy accessor then names the row): each shard's lane 0 is its local argmax (the scan's lists are in (value desc, id
+// asc) order, -0.0 as +0.0), and the owner is resolved as greedy_tail's resolve.cpp does it, the first maximum of
+// value_d - d * 2**-16 in owner order (RISC soft-float RNE, as the SFPU's); its global id goes to lane (0, r) of a zero
+// token tile.
+// Named compile-time args: cb_stage, rows, lanes (32 x TP: 128 at TP4), table_size, hist_words (history_words),
+// greedy_from_row.  Compile-time args:
 // TensorAccessorArgs of row, greedy, policy, uniforms, table, token, guard.  Runtime args: 0 row, 1 greedy, 2 policy,
 // 3 uniforms, 4 table, 5 history (this core's L1 address), 6 token, 7 guard addresses.
 
@@ -28,6 +34,7 @@ constexpr uint32_t rows = get_named_compile_time_arg_val("rows");
 constexpr uint32_t lanes = get_named_compile_time_arg_val("lanes");
 constexpr uint32_t table_size = get_named_compile_time_arg_val("table_size");
 constexpr uint32_t history_words = get_named_compile_time_arg_val("hist_words");
+constexpr uint32_t greedy_from_row = get_named_compile_time_arg_val("greedy_from_row");
 constexpr uint32_t shard_lanes = 32;           // candidates per shard
 constexpr uint32_t row_bytes = 2 * lanes * 4;  // 256 fp32 lanes: values and ids per shard
 constexpr uint32_t fp32_tile_bytes = 4096;     // one fp32 tile
@@ -114,9 +121,32 @@ void kernel_main() {
     }
 
     if (greedy_flag) {
-        // the composite's greedy_row * 1 + sampled * 0: the greedy tile, bitwise
-        noc.async_read(greedy, stage, fp32_tile_bytes, {.page_id = 0, .offset_bytes = 0}, {.offset_bytes = stage_tile});
-        noc.async_read_barrier();
+        if constexpr (greedy_from_row) {
+            // D37: the greedy id from the candidate row (see the header); the owner tie-break of resolve.cpp
+            CoreLocalMem<volatile uint32_t> greedy_tile = words + stage_tile / 4;
+            for (uint32_t i = 0; i < fp32_tile_bytes / 4; ++i) {
+                greedy_tile[i] = 0;
+            }
+            for (uint32_t r = 0; r < rows; ++r) {
+                CoreLocalMem<volatile uint32_t> row_lanes = words + (stage_rows + r * row_bytes) / 4;
+                uint32_t owner = 0;
+                float best = as_float(row_lanes[0]) - 0.0f;
+                for (uint32_t d = 1; d < lanes / shard_lanes; ++d) {
+                    const float tie_break = static_cast<float>(d) * (1.0f / 65536.0f);  // GREEDY_TIE_BREAK_EPS, exact
+                    const float ranked = as_float(row_lanes[d * 2 * shard_lanes]) - tie_break;
+                    if (ranked > best) {
+                        best = ranked;
+                        owner = d;
+                    }
+                }
+                greedy_tile[(r >> 4) * 256 + (r & 15)] = row_lanes[owner * 2 * shard_lanes + shard_lanes];
+            }
+        } else {
+            // the composite's greedy_row * 1 + sampled * 0: the greedy tile, bitwise
+            noc.async_read(
+                greedy, stage, fp32_tile_bytes, {.page_id = 0, .offset_bytes = 0}, {.offset_bytes = stage_tile});
+            noc.async_read_barrier();
+        }
         noc.async_write(stage, token, fp32_tile_bytes, {.offset_bytes = stage_tile}, {.page_id = 0, .offset_bytes = 0});
         noc.async_write(stage, guard, grain_bytes, {.offset_bytes = stage_guard}, {.page_id = 0, .offset_bytes = 0});
         noc.async_write_barrier();

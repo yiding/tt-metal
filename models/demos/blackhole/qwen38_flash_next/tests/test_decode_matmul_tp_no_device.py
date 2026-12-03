@@ -82,6 +82,7 @@ CALL_SITES = {
         "shared [gate | up | scalar]": (2560, 672, 5),
         "final mixer down": (5120, 320, 5),
         "final mixer up": (320, 5120, 2),
+        "mtp input fc (D37)": (2560, 1280, 8),
     },
     1: {
         "gdn in": (2560, 16512, 8),

@@ -136,9 +136,11 @@ def test_tp_collectives_are_the_identity_at_tp1_and_the_collective_elsewhere() -
 def test_fused_kernels_serve_only_where_admitted() -> None:
     # every default serves at TP4 except the W26 / W33 / W34 / W39 prefill-slab kernels, admitted at TP1 / TP2 only
     # (validated there; TP4 keeps the slab chain), and T3's / T4's row-group GR and GDN programs and T5's slab score
-    # block (TP2, where row groups run), and T9's prefill QSA glue programs (TP2)
+    # block (TP2, where row groups run), and T9's prefill QSA glue programs (TP2), and D37's DRAM-sharded MTP mixer fc
+    # (a TP2 decode program)
     tp4_excluded = frozenset(
         {
+            "mtp_mixer_ds",
             "gdn_body",
             "gdn_slab_rows",
             "gr_rows",

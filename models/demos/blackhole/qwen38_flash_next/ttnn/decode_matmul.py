@@ -112,6 +112,9 @@ TP_DECODE_PROGRAMS: dict[tuple[int, int, int], TPDecodeProgram] = {
     (2560, 672, 5): TPDecodeProgram(3, 16),  # shared [gate | up | scalar] (fused shared expert): 13.2 -> 10.0 us
     (5120, 320, 5): TPDecodeProgram(2, 32),  # final mixer down: 19.1 -> 11.2 us
     (320, 5120, 2): TPDecodeProgram(2, 5),  # final mixer up: 30.5 -> 11.7 us
+    # MTP input mixer fc_embedding / fc_hidden (D37, 6-tile banks: TP_DECODE_LAYOUT_CHANGES; mtp.py builds the DS copy
+    # only under its mtp_mixer_ds switch): 39.45 (the interleaved linear) / 24.2 (one reader) -> 13.65 us
+    (2560, 1280, 8): TPDecodeProgram(2, 10),
     # TP1 and TP2
     (2560, 128, 8): TPDecodeProgram(1, 40),  # QSA index k: 13.7 -> 7.4 us
     (2560, 512, 5): TPDecodeProgram(2, 16),  # router (BF16): 13.7 -> 12.3 us
@@ -131,8 +134,9 @@ TP_DECODE_PROGRAMS: dict[tuple[int, int, int], TPDecodeProgram] = {
 }
 # (K, N) whose TP_DECODE_PROGRAMS layout is wider than the one-reader layout (their call sites name the cache file by
 # weight_layout_tag and validate the loaded members): the TP1 GDN in-projection, 516 column tiles in 8 x 66 (three
-# readers of 22) instead of 8 x 65.
-TP_DECODE_LAYOUT_CHANGES: frozenset[tuple[int, int]] = frozenset({(2560, 16512)})
+# readers of 22) instead of 8 x 65; the TP2 MTP input fc (D37), 40 column tiles in 8 x 6 (two readers of 3) instead of
+# 8 x 5 (its DS copy is moved on device from the resident interleaved weight: no tensorbin).
+TP_DECODE_LAYOUT_CHANGES: frozenset[tuple[int, int]] = frozenset({(2560, 16512), (2560, 1280)})
 # Opt-in (QWEN38_DECODE_TP_PROGRAMS=pipeline), NOT bitwise: tt-metal's multi-core pipeline for the four large BF16-out
 # projections, over TP_DECODE_PROGRAMS. Its cores start their K blocks at a rotated position (the factory's ROT = 1),
 # which re-associates each output's fp32 K sum: ~1 fp32 ULP, so a BF16 output flips by one ULP only when the sum sits

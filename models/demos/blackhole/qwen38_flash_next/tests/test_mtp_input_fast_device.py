@@ -5,6 +5,9 @@
 ``__call__`` and the rows form at 32 and 128 rows, bitwise on every device, with the production dense dtype of the fc
 weights (``default_dense_weight_plan``) and bf16. ``D19_TIMING=1`` prints traced times.
 
+D37 item 1a: the fast form with the DRAM-sharded fc (``mtp_mixer_ds``, default on at TP2 on a two-reader mesh) against
+the D19 fast form (``QWEN38_FUSED_OFF=mtp_mixer_ds``) and the chain, the same inputs.
+
     QWEN38_FUSED_DEVICE_TEST=1 QWEN38_CHECKPOINT=... pytest tests/test_mtp_input_fast_device.py
 """
 
@@ -53,9 +56,12 @@ def _mixers(mesh, monkeypatch, projection_dtype):
     monkeypatch.setenv(M.MTP_MIXER_FAST_ENV, "0")
     chain = M.Qwen38TTNNMTPInput(mesh, contract, weights)
     monkeypatch.setenv(M.MTP_MIXER_FAST_ENV, "1")
+    monkeypatch.setenv("QWEN38_FUSED_OFF", "mtp_mixer_ds")
     fast = M.Qwen38TTNNMTPInput(mesh, contract, weights)
-    assert not chain.fast and fast.fast
-    return chain, fast
+    monkeypatch.delenv("QWEN38_FUSED_OFF")
+    ds = M.Qwen38TTNNMTPInput(mesh, contract, weights)
+    assert not chain.fast and fast.fast and fast._ds is None
+    return chain, fast, ds
 
 
 def _up(mesh, host):
@@ -97,23 +103,28 @@ def test_mtp_input_fast_bitwise(mesh_device, monkeypatch, dtype_index):
     if dtype_index >= len(dtypes):
         pytest.skip("the production dense dtype is bf16")
     mesh = mesh_device
-    chain, fast = _mixers(mesh, monkeypatch, dtypes[dtype_index])
+    chain, fast, ds = _mixers(mesh, monkeypatch, dtypes[dtype_index])
+    print(f"\nD37 mixer DS form built: {ds._ds is not None}")
     gen = torch.Generator().manual_seed(1910 + dtype_index)
     for trial, scale in enumerate((0.02, 1.0, 9.0)):
         emb = _up(mesh, torch.randn(1, 1, 1, M.HIDDEN_SIZE, generator=gen) * 0.05)
         hid = _up(mesh, torch.randn(1, 4, 1, M.HIDDEN_SIZE, generator=gen) * scale)
-        _equal(fast(emb, hid), chain(emb, hid), f"1-row trial {trial}")
+        want = chain(emb, hid)
+        _equal(fast(emb, hid), want, f"1-row trial {trial}")
+        _equal(ds(emb, hid), want, f"D37 DS 1-row trial {trial}")
     for rows in (32, 128):
         emb = _up(mesh, torch.randn(1, 1, rows, M.HIDDEN_SIZE, generator=gen) * 0.05)
         hid = _up(mesh, torch.randn(1, 4, rows, M.HIDDEN_SIZE, generator=gen) * 2.0)
-        _equal(fast.rows(emb, hid), chain.rows(emb, hid), f"rows {rows}")
+        want = chain.rows(emb, hid)
+        _equal(fast.rows(emb, hid), want, f"rows {rows}")
+        _equal(ds.rows(emb, hid), want, f"D37 DS rows {rows}")
     if os.environ.get("D19_TIMING") == "1":
         emb = _up(mesh, torch.randn(1, 1, 1, M.HIDDEN_SIZE, generator=gen) * 0.05)
         hid = _up(mesh, torch.randn(1, 4, 1, M.HIDDEN_SIZE, generator=gen))
         embr = _up(mesh, torch.randn(1, 1, 32, M.HIDDEN_SIZE, generator=gen) * 0.05)
         hidr = _up(mesh, torch.randn(1, 4, 32, M.HIDDEN_SIZE, generator=gen))
         load = open("/proc/loadavg").read().split()[:3]
-        for name, mixer in (("chain", chain), ("fast", fast)):
+        for name, mixer in (("chain", chain), ("fast", fast), ("ds", ds)):
             one = _traced_us(mesh, lambda: mixer(emb, hid))
             r32 = _traced_us(mesh, lambda: mixer.rows(embr, hidr))
             print(f"\nD19MIX {dtypes[dtype_index]} {name}: 1-row {one:.1f} us, rows32 {r32:.1f} us, load {load}")

@@ -41,7 +41,13 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import (
     mesh_cache_label,
     same_buffer,
 )
-from models.demos.blackhole.qwen38_flash_next.ttnn.decode_matmul import dense_dtype_tag, dense_math_fidelity_name
+from models.demos.blackhole.qwen38_flash_next.ttnn.decode_matmul import (
+    dense_dtype_tag,
+    dense_math_fidelity_name,
+    dram_sharded_matmul_configs,
+    dram_sharded_weight_memory_config,
+    tp_decode_program,
+)
 
 # The TP-axis collectives through this module's ttnn (TP1: identities; see contracts.TPCollectives).
 _tp = TPCollectives(globals())
@@ -73,6 +79,26 @@ def mtp_mixer_fast(environ: Mapping[str, str] | None = None) -> bool:
     if raw not in ("0", "1"):
         raise ValueError(f"{MTP_MIXER_FAST_ENV} must be 0 or 1, got {raw!r}")
     return raw == "1"
+
+# D37 item 1a: the mixer fc's activation storage cores (2560 / 8 = 10 K tiles each; TP_DECODE_PROGRAMS (2560, 1280, 8))
+DS_CORES = 8
+
+
+def mtp_mixer_ds_enabled(environ: Mapping[str, str] | None = None) -> bool:
+    """D37 item 1a's switch (``QWEN38_FUSED_OFF=mtp_mixer_ds`` turns it off; admitted at TP2 only)."""
+
+    from models.demos.blackhole.qwen38_flash_next.ttnn.fused import drafter_switches
+
+    return drafter_switches.switch_on(drafter_switches.MTP_MIXER_DS, environ)
+
+
+@dataclass(frozen=True)
+class _MixerDS:
+    fc_embedding: Any
+    fc_hidden: Any
+    activation_config: Any
+    program_config: Any
+
 
 EMBEDDING_LOCAL_SHAPE = (1, 1, 1, LOCAL_HIDDEN_SIZE)
 RESIDUAL_LOCAL_SHAPE = (1, RESIDUAL_BRANCHES, 1, LOCAL_HIDDEN_SIZE)
@@ -455,6 +481,9 @@ class Qwen38TTNNMTPInput:
     # D19 fast forms (set in __init__; these class defaults keep an instance built without it on the chain)
     fast: bool = False
     _hidden_scale_chunks: Sequence[Any] = ()
+    # D37 item 1a (QWEN38_FUSED_OFF=mtp_mixer_ds keeps the interleaved linears): the fc weights' DRAM-sharded copies and
+    # the program of TP_DECODE_PROGRAMS (2560, 1280, 8); None: the interleaved linears
+    _ds: Any = None
 
     def __init__(
         self,
@@ -490,6 +519,47 @@ class Qwen38TTNNMTPInput:
         self._hidden_scale_chunks: list[Any] = []
         if self.fast:
             self._precut_hidden_scale()
+        self._ds = None
+        if self.fast and mtp_mixer_ds_enabled() and tp_decode_program(mesh_device, HIDDEN_SIZE, LOCAL_HIDDEN_SIZE, DS_CORES):
+            self._build_ds()
+
+    def _build_ds(self) -> None:
+        """D37 item 1a: the fc weights moved on device into the DRAM-sharded bank layout (the same tiles, 6-tile banks of
+        two readers) and the program / activation configs of the 2560 x 1280 TP2 decode linear."""
+
+        mesh, k, n = self.mesh_device, HIDDEN_SIZE, LOCAL_HIDDEN_SIZE
+        weight_config = dram_sharded_weight_memory_config(mesh, k, n)
+        activation_config, program_config = dram_sharded_matmul_configs(mesh, k, n, num_cores=DS_CORES)
+        made: list[Any] = []
+        try:
+            for weight in (self.weights.fc_embedding, self.weights.fc_hidden):
+                moved = ttnn.to_memory_config(weight, weight_config)
+                moved.update_tensor_topology(weight.tensor_topology())
+                made.append(moved)
+        except BaseException as error:
+            _cleanup_after_failure(made, label="MTP input DRAM-sharded fc", primary=error)
+        self._ds = _MixerDS(made[0], made[1], activation_config, program_config)
+
+    def _ds_linear(self, activation, weight, *, memory_config):
+        """One 32-row tile ``[1,1,rows<=32,2560]`` through the DRAM-sharded fc: bitwise the interleaved ``ttnn.linear``
+        (every output tile sums its K tiles in order through fp32 Dest), returned interleaved in ``memory_config``."""
+
+        ds = self._ds
+        sharded = ttnn.to_memory_config(activation, ds.activation_config)
+        try:
+            out = ttnn.linear(
+                sharded,
+                weight,
+                program_config=ds.program_config,
+                memory_config=ttnn.L1_WIDTH_SHARDED_MEMORY_CONFIG,
+                dtype=ttnn.bfloat16,
+                compute_kernel_config=self.projection_compute_config,
+            )
+        finally:
+            ttnn.deallocate(sharded)
+        result = ttnn.to_memory_config(out, memory_config)  # the linear's output topology (the weight's shards)
+        ttnn.deallocate(out)
+        return result
 
     def _precut_hidden_scale(self) -> None:
         """The flattened hidden scale cut into its RMS_CHUNK_WIDTH chunks once (the chain reshapes and slices the
@@ -517,6 +587,9 @@ class Qwen38TTNNMTPInput:
         """Release the four mixer-owned resident tensors (and the fast form's scale chunks)."""
 
         chunks, self._hidden_scale_chunks = list(self._hidden_scale_chunks), []
+        if self._ds is not None:
+            chunks += [self._ds.fc_embedding, self._ds.fc_hidden]
+            self._ds = None
         _release_slots(chunks, label="MTP hidden scale chunks")
         self.weights.deallocate()
 
@@ -745,22 +818,28 @@ class Qwen38TTNNMTPInput:
                 raise RuntimeError(
                     f"MTP fast all-gathers produced {_shape(full_embedding)} / {_shape(full_rows)}"
                 )
-            projected_embedding = ttnn.linear(
-                full_embedding,
-                self.weights.fc_embedding,
-                memory_config=dram,
-                dtype=ttnn.bfloat16,
-                compute_kernel_config=self.projection_compute_config,
-            )
-            owned.append(projected_embedding)
-            projected_rows = ttnn.linear(
-                full_rows,
-                self.weights.fc_hidden,
-                memory_config=l1,
-                dtype=ttnn.bfloat16,
-                compute_kernel_config=self.projection_compute_config,
-            )
-            owned.append(projected_rows)
+            if self._ds is not None:  # D37 item 1a: the DRAM-sharded fc (bitwise the interleaved linear)
+                projected_embedding = self._ds_linear(full_embedding, self._ds.fc_embedding, memory_config=dram)
+                owned.append(projected_embedding)
+                projected_rows = self._ds_linear(full_rows, self._ds.fc_hidden, memory_config=l1)
+                owned.append(projected_rows)
+            else:
+                projected_embedding = ttnn.linear(
+                    full_embedding,
+                    self.weights.fc_embedding,
+                    memory_config=dram,
+                    dtype=ttnn.bfloat16,
+                    compute_kernel_config=self.projection_compute_config,
+                )
+                owned.append(projected_embedding)
+                projected_rows = ttnn.linear(
+                    full_rows,
+                    self.weights.fc_hidden,
+                    memory_config=l1,
+                    dtype=ttnn.bfloat16,
+                    compute_kernel_config=self.projection_compute_config,
+                )
+                owned.append(projected_rows)
             fused_rows = ttnn.add(projected_rows, projected_embedding, memory_config=dram)  # row broadcast
             owned.append(fused_rows)
             output = ttnn.reshape(fused_rows, RESIDUAL_LOCAL_SHAPE)
@@ -919,6 +998,8 @@ class Qwen38TTNNMTPInput:
         )
         ttnn.deallocate(normalized_embedding)
         ttnn.deallocate(normalized_hidden)
+        if self._ds is not None and rows == ttnn.TILE_SIZE:
+            return self._rows_ds_tail(full_embedding, full_hidden, embedding_shape, residual_shape)
         projected_embedding = self._project_rows(full_embedding, self.weights.fc_embedding, rows=rows)
         projected_hidden = self._project_rows(full_hidden, self.weights.fc_hidden, rows=rows)
         ttnn.deallocate(full_embedding)
@@ -931,6 +1012,43 @@ class Qwen38TTNNMTPInput:
         output = ttnn.add(projected_hidden, broadcast_embedding, memory_config=dram)
         ttnn.deallocate(projected_hidden)
         ttnn.deallocate(broadcast_embedding)
+        self._validate_input(output, label="fused output rows", shape=residual_shape)
+        return output
+
+    def _rows_ds_tail(self, full_embedding, full_hidden, embedding_shape, residual_shape):
+        """D37 item 1a, the 32-row form's projections and add: the embedding tile and each branch's tile (the batch
+        ``[1,4,32,2560]`` viewed as ``[1,1,128,2560]``) through the DRAM-sharded fc, the branch tiles concatenated back
+        and the projected embedding added by a branch broadcast (no ``repeat``). Every row is the 4-batch interleaved
+        linear's (rows independent, the same K order), and the add the same elementwise bf16 adds: bitwise."""
+
+        dram = ttnn.DRAM_MEMORY_CONFIG
+        tile, width = ttnn.TILE_SIZE, HIDDEN_SIZE
+        projected_embedding = self._ds_linear(full_embedding, self._ds.fc_embedding, memory_config=dram)
+        ttnn.deallocate(full_embedding)
+        stacked = ttnn.reshape(full_hidden, (1, 1, RESIDUAL_BRANCHES * tile, width))
+        branches = []
+        for branch in range(RESIDUAL_BRANCHES):
+            rows_tile = ttnn.slice(
+                stacked, (0, 0, branch * tile, 0), (1, 1, (branch + 1) * tile, width), memory_config=dram
+            )
+            rows_tile.update_tensor_topology(full_hidden.tensor_topology())
+            branches.append(self._ds_linear(rows_tile, self._ds.fc_hidden, memory_config=dram))
+            ttnn.deallocate(rows_tile)
+        if not same_buffer(stacked, full_hidden):
+            ttnn.deallocate(stacked)
+        ttnn.deallocate(full_hidden)
+        joined = ttnn.concat(branches, dim=2, memory_config=dram)
+        for branch in branches:
+            ttnn.deallocate(branch)
+        projected_hidden = ttnn.reshape(joined, residual_shape)
+        if not same_buffer(projected_hidden, joined):
+            ttnn.deallocate(joined)
+        projected_hidden.update_tensor_topology(projected_embedding.tensor_topology())
+        self._validate_input(projected_embedding, label="projected embedding rows", shape=embedding_shape)
+        self._validate_input(projected_hidden, label="projected hidden rows", shape=residual_shape)
+        output = ttnn.add(projected_hidden, projected_embedding, memory_config=dram)  # branch broadcast
+        ttnn.deallocate(projected_hidden)
+        ttnn.deallocate(projected_embedding)
         self._validate_input(output, label="fused output rows", shape=residual_shape)
         return output
 

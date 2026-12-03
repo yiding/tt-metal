@@ -124,6 +124,34 @@ class ExpertCacheConfig:
         return self.budget_mb / EXPERT_MB
 
 
+# The launches the cache is validated on (M5 C4): TP2, a launch length up to the 32k build, 1-2 sequences. Elsewhere it
+# does not fit the DRAM the build plans for (C4 gate 5: TP1 and the 262k launch failed at start), so the launchers
+# (tools/qwen38_pinned_cache.sh qwen38_expert_cache_gate, the same limits) turn it off and say why in
+# FALLBACK_ENV; the chain checks again what it knows (the TP) and records the reason in its startup summary.
+FALLBACK_ENV = "QWEN38_EXPERT_CACHE_FALLBACK"
+SUPPORTED_TP = 2
+SUPPORTED_MAX_CONTEXT = 32768
+SUPPORTED_MAX_SEQS = 2
+
+
+def launch_support(tp: int, context: int | None = None, seqs: int | None = None) -> str | None:
+    """None when the cache is validated for this launch, else the reason it falls back to off (``None`` arguments:
+    unknown, not checked)."""
+
+    if int(tp) != SUPPORTED_TP:
+        why = f"TP{int(tp)}"
+    elif context is not None and int(context) > SUPPORTED_MAX_CONTEXT:
+        why = f"--max-model-len {int(context)}"
+    elif seqs is not None and not 1 <= int(seqs) <= SUPPORTED_MAX_SEQS:
+        why = f"--max-num-seqs {int(seqs)}"
+    else:
+        return None
+    return (
+        f"{CACHE_ENV} is not supported with {why} (validated: TP{SUPPORTED_TP}, --max-model-len <= "
+        f"{SUPPORTED_MAX_CONTEXT}, --max-num-seqs 1-{SUPPORTED_MAX_SEQS}); the expert cache is off for this launch"
+    )
+
+
 def config_from_env(environ=None) -> ExpertCacheConfig | None:
     import os
 

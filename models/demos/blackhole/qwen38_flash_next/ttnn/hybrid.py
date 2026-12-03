@@ -135,6 +135,9 @@ def expert_cache_from_env(environ=None) -> dict[int, int]:
     return result
 
 
+EXPERT_CACHE_FALLBACK_ENV = "QWEN38_EXPERT_CACHE_FALLBACK"  # set by the launcher: why the requested cache is off
+
+
 def expert_cache_config_from_env(environ=None):
     """M5 C2: the dynamic cache's configuration (``QWEN38_EXPERT_CACHE``; None: off, the default)."""
 
@@ -553,6 +556,9 @@ class Qwen38HybridExperts:
         self.caches: dict[int, Qwen38ExpertCacheSlot] = {}
         # M5 C2: the dynamic expert cache (``QWEN38_EXPERT_CACHE``; None: off)
         self.expert_cache = None
+        # M5 C4: why a requested cache is off for this launch (``QWEN38_EXPERT_CACHE_FALLBACK``; None: not requested,
+        # or on)
+        self.expert_cache_fallback: str | None = None
 
     def _routed(self, layer: int, hidden, indices, scores, out=None):
         if self.routed is None:
@@ -606,6 +612,18 @@ class Qwen38HybridExperts:
         if wanted:
             self._place_expert_caches(plan, wanted)
         dynamic = expert_cache_config_from_env()
+        # M5 C4: the launcher's fallback (an unsupported launch: the cache is off, the reason kept), or the chain's
+        # own check of what it knows (the TP) when the launcher let the cache through
+        self.expert_cache_fallback = os.environ.get(EXPERT_CACHE_FALLBACK_ENV) or None
+        if dynamic is not None:
+            from models.demos.blackhole.qwen38_flash_next.ttnn.expert_cache import launch_support
+
+            why = launch_support(int(self.mesh_device.shape[1]))
+            if why is not None:
+                from loguru import logger
+
+                logger.warning(f"qwen38: {why}")
+                self.expert_cache_fallback, dynamic = why, None
         if dynamic is not None:
             if wanted:
                 raise RuntimeError(f"{EXPERT_CACHE_ENV} (the C1 prototype) and the dynamic cache are exclusive")
@@ -693,6 +711,7 @@ class Qwen38HybridExperts:
             "cpu_threads": None if self.cpu is None else self.cpu.threads,
             "expert_cache": {str(layer): slot.experts for layer, slot in sorted(getattr(self, "caches", {}).items())},
             "dynamic_expert_cache": None if self.expert_cache is None else self.expert_cache.summary(),
+            "dynamic_expert_cache_fallback": getattr(self, "expert_cache_fallback", None),
             "cache_root": str(self.cache.root),
         }
 

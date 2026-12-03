@@ -239,6 +239,14 @@ if [[ "$mtp" != 0 ]]; then
     [[ "$mtp" == 3 || "$mtp" == 4 || "$mtp" == 5 ]] || die "--mtp takes 3, 4 or 5 (0 or --no-mtp: off), got $mtp"
     args+=(--mtp "$mtp")
 fi
+if [[ "$tp" != 4 ]]; then
+    # M5: QWEN38_EXPERT_CACHE outside the validated launches (TP2, context <= 32768, 1-2 lanes) falls back to off with
+    # one warning (QWEN38_EXPERT_CACHE_FALLBACK carries the reason into the chain's startup summary). TP4 builds no
+    # hybrid experts: the cache's variables do nothing there.
+    # shellcheck source=qwen38_pinned_cache.sh
+    source "$HERE/qwen38_pinned_cache.sh"
+    qwen38_expert_cache_gate "$tp" "$allocated_context" "${lanes:-1}"
+fi
 if [[ "$tp" != 4 && -z "${TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES:-}" ]]; then
     # TP1 / TP2: the streamed prefill re-uploads every offloaded MoE layer per prompt from pinned BF4 cache pages; the
     # pins must outlive a prompt (below the offloaded bytes the LRU re-pins every layer every prompt, ~3x slower

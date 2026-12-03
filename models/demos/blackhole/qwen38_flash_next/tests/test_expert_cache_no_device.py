@@ -266,3 +266,16 @@ def test_reset_mode_applies_at_the_prompts_first_prefill_chunk():
             assert len([f for f in cache.applied if f]) == fulls + 2
         else:
             assert len([f for f in cache.applied if f]) == 0
+
+
+def test_launch_support_allowlist():
+    """M5 C4: the cache is validated on TP2, --max-model-len <= 32768, 1-2 sequences; anything else gets a reason
+    (unknown context / seqs are not checked: the chain knows only its TP)."""
+
+    for tp, context, seqs in ((2, 32704, 1), (2, 32768, 2), (2, None, None)):
+        assert ec.launch_support(tp, context, seqs) is None
+    for args, part in (((1,), "TP1"), ((1, 32704, 1), "TP1"), ((4, None, None), "TP4"),
+                       ((2, 262080, 1), "--max-model-len 262080"), ((2, 65536, 2), "--max-model-len 65536"),
+                       ((2, 32704, 3), "--max-num-seqs 3"), ((2, 32704, 0), "--max-num-seqs 0")):
+        why = ec.launch_support(*args)
+        assert why is not None and f"with {part} " in why and why.startswith("QWEN38_EXPERT_CACHE is not supported")

@@ -164,6 +164,9 @@ pinned_seqs=1
 [[ "$max_num_seqs" =~ ^[1-9][0-9]*$ ]] && pinned_seqs="$max_num_seqs"
 # shellcheck source=qwen38_pinned_cache.sh
 source "$TOOLS_DIR/qwen38_pinned_cache.sh"
+# M5: QWEN38_EXPERT_CACHE outside the validated launches (TP2, --max-model-len <= 32768, 1-2 seqs) falls back to off
+# with one warning (QWEN38_EXPERT_CACHE_FALLBACK carries the reason into the chain's startup summary)
+qwen38_expert_cache_gate "$tp" "$MAX_MODEL_LEN" "$pinned_seqs"
 if [[ -z "${TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES:-}" ]]; then
     TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES=$(qwen38_pinned_cache_bytes "$tp" "$MAX_MODEL_LEN" "$pinned_seqs" "$pinned_mtp" "$host_gib")
 fi

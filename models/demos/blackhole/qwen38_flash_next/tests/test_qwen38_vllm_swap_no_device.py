@@ -513,6 +513,74 @@ def test_the_pinned_cache_default_counts_the_expert_cache_streamed_layers_no_dev
     )
 
 
+def _cache_gate(tp: str, context: str, seqs: str, env: dict) -> tuple[str, str, str]:
+    """``qwen38_expert_cache_gate`` sourced as the launchers do: (QWEN38_EXPERT_CACHE after it, the fallback reason,
+    stderr)."""
+
+    import os
+    import subprocess
+    from pathlib import Path
+
+    script = Path(vllm_adapter.__file__).parent / "qwen38_pinned_cache.sh"
+    base = {k: v for k, v in os.environ.items() if k not in (*_CACHE_VARIABLES, "QWEN38_EXPERT_CACHE_FALLBACK")}
+    command = (
+        f'set -euo pipefail; source "{script}"; qwen38_expert_cache_gate {tp} {context} {seqs}; '
+        'printf "%s\\n%s\\n" "${QWEN38_EXPERT_CACHE:-}" "${QWEN38_EXPERT_CACHE_FALLBACK:-}"; '
+        'bash -c \'printf "%s\\n%s" "${QWEN38_EXPERT_CACHE:-}" "${QWEN38_RESIDENT_EXPERT_LAYERS:-}"\''
+    )
+    done = subprocess.run(["bash", "-c", command], capture_output=True, text=True, check=True, env={**base, **env})
+    lines = done.stdout.split("\n")
+    assert lines[2] == lines[0], "the gate's value is exported to the serve's children"
+    if lines[0] == "off" and lines[1]:
+        assert lines[3] == "", "a fallback drops the cache build's resident list"
+    else:
+        assert lines[3] == env.get("QWEN38_RESIDENT_EXPERT_LAYERS", ""), "no fallback: the resident list is kept"
+    return lines[0], lines[1], done.stderr
+
+
+def test_the_expert_cache_falls_back_to_off_outside_its_validated_launches_no_device() -> None:
+    """M5 C4: QWEN38_EXPERT_CACHE on TP1 or the 262k launch (or more than 2 sequences) falls back to off with one
+    warning and the reason in QWEN38_EXPERT_CACHE_FALLBACK (both crashed at start before); the validated TP2 32k
+    launches at 1 and 2 sequences keep it. The pinned default then follows the cache-off build."""
+
+    from models.demos.blackhole.qwen38_flash_next.ttnn import expert_cache as ec
+
+    on = {"QWEN38_EXPERT_CACHE": "1", "QWEN38_RESIDENT_EXPERT_LAYERS": "0,1,2,7,10,13"}
+    for seqs in ("1", "2"):
+        for context in ("32704", "32768"):
+            value, why, err = _cache_gate("2", context, seqs, on)
+            assert (value, why, err) == ("1", "", "")
+            assert ec.launch_support(2, int(context), int(seqs)) is None
+    for tp, context, seqs, reason in (("1", "32704", "1", "TP1"), ("2", "262080", "1", "--max-model-len 262080"),
+                                      ("2", "262080", "2", "--max-model-len 262080"), ("2", "32704", "4", "--max-num-seqs 4"),
+                                      ("4", "32704", "1", "TP4")):
+        value, why, err = _cache_gate(tp, context, seqs, on)
+        assert value == "off" and f"not supported with {reason} " in why
+        assert why.endswith("with its QWEN38_RESIDENT_EXPERT_LAYERS=0,1,2,7,10,13 dropped (the build plans the residency)")
+        assert err.count("\n") == 1 and err.startswith("WARNING qwen38: QWEN38_EXPERT_CACHE=1 is not supported")
+        python_why = ec.launch_support(int(tp), int(context), int(seqs))
+        assert python_why is not None and f"not supported with {reason} " in python_why
+    stale = {**on, "QWEN38_EXPERT_CACHE_FALLBACK": "an earlier launch's reason"}  # inherited: dropped
+    assert _cache_gate("2", "32704", "2", stale) == ("1", "", "")
+    value, why, _ = _cache_gate("1", "32704", "1", {"QWEN38_EXPERT_CACHE": "on"})  # no resident list: nothing to drop
+    assert value == "off" and why.endswith("the expert cache is off for this launch")
+    for off in ({}, {"QWEN38_EXPERT_CACHE": "off"}, {"QWEN38_EXPERT_CACHE": "0"}):  # not asked: nothing to say
+        assert _cache_gate("1", "262080", "4", off) == (off.get("QWEN38_EXPERT_CACHE", ""), "", "")
+    # the pinned default after the gate: the 262k launch counts the cache-off build, not 48 - 6 streamed layers
+    import os
+    import subprocess
+    from pathlib import Path
+
+    script = Path(vllm_adapter.__file__).parent / "qwen38_pinned_cache.sh"
+    base = {k: v for k, v in os.environ.items() if k not in _CACHE_VARIABLES}
+    gated = subprocess.run(
+        ["bash", "-c", f'source "{script}"; qwen38_expert_cache_gate 2 262080 1 2>/dev/null; '
+                       "qwen38_pinned_cache_bytes 2 262080 1 1 0"],
+        capture_output=True, text=True, check=True, env={**base, **on},
+    )
+    assert int(gated.stdout) == _pinned_default("--tp", "2", "--context", "262080", "--mtp")[0]
+
+
 # -- the device's save queue (ttnn faked: the calls in order) -------------------------------------------------------
 
 

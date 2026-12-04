@@ -131,8 +131,10 @@ def main_tail_rows(
     v_first: int = 0,
     page_table=None,
     page_size: int = 0,
+    query_rows: int | None = None,
 ):
-    """The verify tile's main tail; returns the sparse query [1, 32, 32, 512] bf16 ROW_MAJOR.
+    """The verify tile's main tail; returns the sparse query [1, 32, 32, 512] bf16 ROW_MAJOR (``query_rows``, D40 D: its
+    first R rows only, [1, 32, R, 512], the rows sparse_sdpa takes).
 
     ``qg_ws`` / ``k_ws`` / ``v_ws`` are 32-row TILE row tiles (rows past R stale), ``position`` / ``rows`` device
     scalars P / R, the RoPE tables [1, 1, 32, 64] hold row j at P + j; ``kv_cache`` is updated in place (a KV pool
@@ -175,6 +177,7 @@ def main_tail_rows(
         k_first=k_first,
         v_first=v_first,
         kv_stage=stage,
+        query_rows=query_rows,
     )
 
 

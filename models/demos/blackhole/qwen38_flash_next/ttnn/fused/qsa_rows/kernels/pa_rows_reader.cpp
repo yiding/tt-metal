@@ -22,7 +22,8 @@ void kernel_main() {
     constexpr auto qg_args = TensorAccessorArgs<attention_args.next_compile_time_args_offset()>();
     const uint32_t attention_addr = get_arg_val<uint32_t>(0);
     const uint32_t qg_addr = get_arg_val<uint32_t>(1);
-    const uint32_t rows = get_arg_val<uint32_t>(2);  // the tile's rows in the sparse output (32 on the verify tile)
+    // the sparse output's rows: 32 on the verify tile, or (D40 D) its R live rows; the tile rows past them stay zero
+    const uint32_t rows = get_arg_val<uint32_t>(2);
     const uint32_t head = get_arg_val<uint32_t>(3);
     const uint32_t column = get_arg_val<uint32_t>(4);  // tile column t of the head's 8
     const uint32_t qg_first = get_arg_val<uint32_t>(5);

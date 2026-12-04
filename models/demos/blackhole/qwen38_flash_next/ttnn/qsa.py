@@ -392,6 +392,10 @@ ROWS_MAIN_TAIL_FUSED = TP_SIZE == 4 or (
 # block mask is cut once per pass in derive_qsa_verify_inputs. QWEN38_QSA_LIVE_ROWS=0: the 32-row form. TP2 only (the
 # width it is proven at); TP4 keeps the 32-row form.
 QSA_LIVE_ROWS = TP_SIZE == 2 and os.environ.get("QWEN38_QSA_LIVE_ROWS", "1") != "0"
+# D40 step D: the R-row views through the attention at TP2: the fused main tail writes only the sparse query's R live
+# rows (no query slice before the live sparse_sdpa) and program 5 reads the R-row attention, zero-filling the tile rows
+# past it (no pad after it). Bitwise: the same bytes reach every op. QWEN38_QSA_LIVE_VIEWS=0: slice / pad.
+QSA_LIVE_VIEWS = TP_SIZE == 2 and os.environ.get("QWEN38_QSA_LIVE_VIEWS", "1") != "0"
 
 MAX_CONTEXT = 262144
 MAX_COMPRESSED_BLOCKS = MAX_CONTEXT // COMPRESS_RATIO
@@ -5088,6 +5092,7 @@ class Qwen38TTNNQSA:
         role: str | None = None,
         kv_end: int | None = None,
         state=None,
+        pad_to: int | None = 0,
     ):
         """sparse_sdpa of the padded query over the packed cache rows the indices name; its ``[1, heads, rows,
         LOCAL_KV_WIDTH]`` ROW_MAJOR output holds every local group's V columns. Consumes ``sparse_query``.
@@ -5097,9 +5102,14 @@ class Qwen38TTNNQSA:
         padding: their KV / compressed writes are masked off and no real row reads them.
 
         ``kv_end`` (a prefill chunk's host P + rows, None when unknown) and ``state`` (its page table when paged) place
-        the L1 KV staging window of a one-core-per-row call (:func:`sdpa_l1_stage_window`)."""
+        the L1 KV staging window of a one-core-per-row call (:func:`sdpa_l1_stage_window`).
+
+        D40 D: ``sparse_query`` may hold only the R live rows already (the fused main tail's: no slice). ``pad_to``: the
+        rows the live output is padded back to with zero rows (0: the query's rows; None: the R live rows, unpadded)."""
 
         rows = sparse_query.shape[2]
+        if pad_to == 0:
+            pad_to = rows
         if role is None:
             role = self._sdpa_role(rows if live_rows is None else live_rows)
         if live_rows is not None and live_rows < rows and sdpa_key_splits(live_rows, role) is not None:
@@ -5119,11 +5129,7 @@ class Qwen38TTNNQSA:
             live_output = self._sparse_sdpa(query_live, packed_kv_cache, indices_live, role=role)
             if not live_indices_in:
                 _deallocate(indices_live)
-            sparse_output = ttnn.pad(
-                live_output, [(0, 0), (0, 0), (0, rows - live_rows), (0, 0)], 0.0, memory_config=dram
-            )
-            _deallocate(live_output)
-            return sparse_output
+            return self._pad_live_output(live_output, pad_to)
         key_splits = sdpa_key_splits(rows, role)
         stage_kwargs = {}
         if key_splits is None:
@@ -5144,7 +5150,20 @@ class Qwen38TTNNQSA:
             **stage_kwargs,
         )
         _deallocate(sparse_query)
-        return sparse_output
+        return self._pad_live_output(sparse_output, pad_to)
+
+    @staticmethod
+    def _pad_live_output(live_output, pad_to: int | None):
+        """sparse_sdpa's output padded with zero rows to ``pad_to`` rows (None, or already that many: as it is)."""
+
+        live = _shape(live_output)[2]
+        if pad_to is None or pad_to == live:
+            return live_output
+        padded = ttnn.pad(
+            live_output, [(0, 0), (0, 0), (0, pad_to - live), (0, 0)], 0.0, memory_config=ttnn.DRAM_MEMORY_CONFIG
+        )
+        _deallocate(live_output)
+        return padded
 
     def _sdpa_l1_stage_kwargs(
         self, rows: int, packed_kv_cache, kv_end: int | None, state, *, stage_kb: int | None = None
@@ -7449,12 +7468,28 @@ class Qwen38TTNNQSA:
             )
         else:
             heads = _shape(sparse_query)[1] if prefill_qg is not None else SPARSE_QUERY_HEADS
-        _require_shape(sparse_query, (1, heads, rows, KV_ROW_WIDTH), "padded sparse QSA query rows")
+        query_rows = _shape(sparse_query)[2]  # D40 D: the fused main tail's R live rows, or the tile's
+        if query_rows != rows and query_rows != live_rows:
+            raise RuntimeError(f"a sparse query of {query_rows} rows serves {rows} rows (live {live_rows})")
+        _require_shape(sparse_query, (1, heads, query_rows, KV_ROW_WIDTH), "padded sparse QSA query rows")
         if sparse_query.layout != ttnn.ROW_MAJOR_LAYOUT:
             raise RuntimeError(f"padded sparse QSA query rows must be ROW_MAJOR, got {tensor_metadata(sparse_query)}")
+        # D40 D: program 5 reads the live rows' attention itself (the tile rows past it are zero): no pad back to the tile
+        live_view = QSA_LIVE_VIEWS and qg_ws is not None and self._post_attention_rows is not None
         sparse_output = self._sparse_sdpa(
-            sparse_query, state.packed_kv_cache, sparse_indices, live_rows=live_rows, kv_end=kv_end, state=state
+            sparse_query,
+            state.packed_kv_cache,
+            sparse_indices,
+            live_rows=live_rows,
+            kv_end=kv_end,
+            state=state,
+            pad_to=None if live_view else rows,
         )
+        if _shape(sparse_output)[2] != rows and not (
+            self._post_attention_rows is not None and self._post_attention_rows_admits(sparse_output, qg_ws)
+        ):
+            # program 5 refuses the live rows: the chain's tile
+            sparse_output = self._pad_live_output(sparse_output, rows)
         if qg_ws is not None:
             # the verify tile under program 5 (qsa_rows_post_attention): the qg shard came instead of the chain's
             # gate.  The program serves the row-tile form it admits; any other form takes the chain's gate from it.
@@ -8301,6 +8336,13 @@ class Qwen38TTNNQSA:
             program_config=self.kv_program_config,
             compute_kernel_config=self.projection_compute_config,
         )
+        # D40 D: the query's R live rows only, where the live rows' key-split sparse_sdpa takes them
+        live = (
+            QSA_LIVE_VIEWS
+            and verify.rows < rows
+            and sdpa_key_splits(verify.rows, self._sdpa_role(verify.rows)) is not None
+        )
+        query_rows = verify.rows if live else rows
         sparse_query = self._rows_fused.main_tail_rows(
             qg_ws,
             k_ws,
@@ -8315,9 +8357,10 @@ class Qwen38TTNNQSA:
             single_row=verify.single_row,
             eps=self.rms_norm_eps,
             **_paged_kwargs(state),
+            query_rows=query_rows,
         )
         _deallocate(k_ws, v_ws)
-        _require_shape(sparse_query, (1, 32, rows, 2 * HEAD_DIM), "fused padded sparse QSA query rows")
+        _require_shape(sparse_query, (1, 32, query_rows, 2 * HEAD_DIM), "fused padded sparse QSA query rows")
         _retag_tensor(sparse_query, reference=state.packed_kv_cache, shard_dim=1)
         if self._post_attention_rows is not None:
             # program 5 (qsa_rows_post_attention) reads the gate straight from the qg shard after sparse_sdpa: the

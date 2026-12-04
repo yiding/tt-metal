@@ -122,9 +122,9 @@ def test_main_tail_rows(mesh_device, position, rows, page_size):
         owned += [*norms, *ropes, pos, count]
         cache_host = torch.randn(1, 1, KV_ROWS, qb.KV_WIDTH, generator=rng).to(torch.bfloat16)
 
-        def fused(cache, **paged):
+        def fused(cache, **kwargs):
             return qr.main_tail_rows(
-                *projections, pos, *norms, *ropes, cache, rows=count, single_row=single_row, **paged
+                *projections, pos, *norms, *ropes, cache, rows=count, single_row=single_row, **kwargs
             )
 
         flat = upload(mesh, cache_host, BF16, layout=RM)
@@ -183,6 +183,16 @@ def test_main_tail_rows(mesh_device, position, rows, page_size):
         owned.extend(outputs)
         check(outputs)
         replay_trace(mesh, run, check, owned)
+        # D40 D: the R-row sparse query (query_rows) is the 32-row query's first R rows, the pool written the same
+        pool_again = upload(mesh, pool_host.reshape(1, 1, -1, qb.KV_WIDTH), BF16, layout=RM)
+        owned.append(pool_again)
+        live = fused(pool_again, page_table=table, page_size=page_size, query_rows=rows)
+        owned.append(live)
+        assert tuple(live.shape) == (1, qb.SPARSE_HEADS, rows, qb.KV_WIDTH)
+        for device, (got, want) in enumerate(zip(download_shards(live), want_query, strict=True)):
+            assert_tensors_equal(got, want[:, :, :rows], f"R-row sparse query, device {device}")
+        for device, (got, want) in enumerate(zip(download_shards(pool_again), want_pool, strict=True)):
+            assert_tensors_equal(got.reshape(-1, qb.KV_WIDTH), want, f"KV pool (query_rows), device {device}")
     finally:
         _free(owned)
 
@@ -190,17 +200,19 @@ def test_main_tail_rows(mesh_device, position, rows, page_size):
 @pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
 @pytest.mark.parametrize("device_params", [TRACED], indirect=True)
 @pytest.mark.parametrize("shard", [False, True], ids=["dram", "out_shard"])
-def test_post_attention_rows(mesh_device, shard):
+@pytest.mark.parametrize("attention_rows", [32, 5, 1])
+def test_post_attention_rows(mesh_device, shard, attention_rows):
     """Program 5 (``qsa_rows_post_attention``, one core per (head, tile column): 96 cores at TP2) against its composed
-    chain on a 32-row tile, into DRAM and into the out-projection's activation shard as the module lands it."""
+    chain on a 32-row tile, into DRAM and into the out-projection's activation shard as the module lands it; D40 D: also
+    from the R live rows' attention (the chain pads it to the tile with zero rows first)."""
 
-    mesh, rng = mesh_device, torch.Generator().manual_seed(4141 + int(shard))
+    mesh, rng = mesh_device, torch.Generator().manual_seed(4141 + int(shard) + attention_rows)
     entry_admits = qr.post_attention_rows_admits
     owned = []
     try:
         qg_ws, more = _projection_rows(mesh, rng, qb.QG_WIDTH)
         owned += more
-        attention_host = torch.randn(1, qb.SPARSE_HEADS, 32, qb.HEAD_DIM, generator=rng).to(torch.bfloat16)
+        attention_host = torch.randn(1, qb.SPARSE_HEADS, attention_rows, qb.HEAD_DIM, generator=rng).to(torch.bfloat16)
         attention = upload(mesh, attention_host, BF16, layout=RM)
         owned.append(attention)
         memory_config = None

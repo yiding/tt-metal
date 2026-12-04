@@ -173,8 +173,12 @@ def post_attention_rows_admits(attention, qg_ws, qg_first: int = 0) -> bool:
     rows = int(qg_ws.shape[-2])
     window_tiles = qsa_block.QG_WIDTH // fp.TILE
     width_tiles = fp.tile_width_of(qg_ws) // fp.TILE
+    shape = tuple(attention.shape)
     return (
-        tuple(attention.shape) == (1, qsa_block.SPARSE_HEADS, rows, qsa_block.HEAD_DIM)
+        len(shape) == 4
+        and shape[:2] == (1, qsa_block.SPARSE_HEADS)
+        and 1 <= shape[2] <= rows  # D40 D: the live rows' attention (the rows past it read as zero)
+        and shape[3] == qsa_block.HEAD_DIM
         and attention.dtype == ttnn.bfloat16
         and attention.layout == ttnn.ROW_MAJOR_LAYOUT
         and qg_first + window_tiles <= width_tiles
@@ -190,6 +194,7 @@ def post_attention_rows(attention, qg_ws, *, memory_config=None, qg_first: int =
 
     qsa_block.require_geometry(PA_NAME, qsa_block.LOCAL_KV_HEADS == 1, "the rows read one K/V head's 256 columns")
     rows = _pa_inputs(attention, qg_ws, qg_first)
+    attention_rows = int(attention.shape[2])  # the reader zero-fills the tile rows past it (D40 D: the live rows)
     mesh = qg_ws.device()
     out = fp.allocate(
         (1, 1, rows, qsa_block.OUT_WIDTH),
@@ -210,7 +215,10 @@ def post_attention_rows(attention, qg_ws, *, memory_config=None, qg_first: int =
         cores,
         [*fp.accessor_args(attention), *fp.accessor_args(qg_ws)],
         [
-            (w.core, [attention.buffer_address(), qg_ws.buffer_address(), rows, *PA_ITEMS[w.start], qg_first])
+            (
+                w.core,
+                [attention.buffer_address(), qg_ws.buffer_address(), attention_rows, *PA_ITEMS[w.start], qg_first],
+            )
             for w in work
         ],
     )

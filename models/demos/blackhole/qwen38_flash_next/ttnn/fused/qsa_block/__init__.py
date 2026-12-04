@@ -789,8 +789,12 @@ def main_tail(
     kv_stage: KVStage | None = None,
     page_table=None,
     page_size: int = 0,
+    query_rows: int | None = None,
 ):
     """The fused main tail on ``rows`` lanes; returns the sparse query [1, 32, rows, KV_WIDTH] bf16 ROW_MAJOR.
+
+    ``query_rows`` (D40 D, the verify tile's R live rows): the sparse query holds only the first ``query_rows`` rows
+    [1, 32, query_rows, KV_WIDTH] (the query writers' row count; the norm / RoPE still run on the whole tile).
 
     Updates ``staging`` [1, rows, 32, KV_WIDTH] TILE and ``kv_cache`` [1, 1, C, KV_WIDTH] ROW_MAJOR (lane r's block at
     r * lane_rows + (P_r & ~31)) in place. The gate halves stay in ``qg_ws`` for the post-attention program.
@@ -827,8 +831,11 @@ def main_tail(
         raise ValueError(
             f"{rows} lanes need lane_rows a multiple of 32 with {rows} * lane_rows <= {cache_shape[2]}, got {lane_rows}"
         )
+    query_rows = rows if query_rows is None else int(query_rows)
+    if not 1 <= query_rows <= rows:
+        raise ValueError(f"main_tail query_rows must be in 1..{rows}, got {query_rows}")
     mesh = qg_ws.device()
-    query = fp.allocate((1, SPARSE_HEADS, rows, KV_WIDTH), BF16, ttnn.ROW_MAJOR_LAYOUT, mesh)
+    query = fp.allocate((1, SPARSE_HEADS, query_rows, KV_WIDTH), BF16, ttnn.ROW_MAJOR_LAYOUT, mesh)
     layout = MAIN_TAIL_LAYOUT
     q_norm_cores, q_rope_cores = layout.q_norm, layout.q_rope
     k_norm_cores, k_rope_cores = layout.k_norm, layout.k_rope
@@ -901,7 +908,10 @@ def main_tail(
             MAIN_TAIL["writer_norm"],
             q_norm_set,
             [0, *acc(query)],
-            [(c, [query.buffer_address(), rows, h, *xy(q_rope_cores[h]), 0]) for h, c in enumerate(q_norm_cores)],
+            [
+                (c, [query.buffer_address(), query_rows, h, *xy(q_rope_cores[h]), 0])
+                for h, c in enumerate(q_norm_cores)
+            ],
             defines,
         ),
         fp.writer_kernel(
@@ -933,7 +943,7 @@ def main_tail(
             MAIN_TAIL["writer_rope"],
             q_rope_set,
             [0, *acc(query)],
-            [(c, [query.buffer_address(), rows, h, 0]) for h, c in enumerate(q_rope_cores)],
+            [(c, [query.buffer_address(), query_rows, h, 0]) for h, c in enumerate(q_rope_cores)],
             defines,
         ),
         fp.writer_kernel(

@@ -34,16 +34,22 @@ PA_WRITER = fp.kernel_source(NAME, "pa_rows_writer.cpp")
 
 
 def _check_inputs(attention, qg_ws, qg_first: int) -> int:
+    """The qg tile's rows; ``attention`` holds that many rows or (D40 D) its first R live rows, the rest zero."""
+
     rows = fp.rows_of(qg_ws)
     qsa_block._window(qg_ws, qg_first, QG_WIDTH, "qg")
+    shape = tuple(attention.shape)
     if (
-        tuple(attention.shape) != (1, SPARSE_HEADS, rows, HEAD_DIM)
+        len(shape) != 4
+        or shape[:2] != (1, SPARSE_HEADS)
+        or not 1 <= shape[2] <= rows
+        or shape[3] != HEAD_DIM
         or attention.dtype != BF16
         or attention.layout != ttnn.ROW_MAJOR_LAYOUT
     ):
         raise ValueError(
-            f"attention must be ROW_MAJOR bf16 [1, {SPARSE_HEADS}, {rows}, {HEAD_DIM}], got "
-            f"{attention.layout} {attention.dtype} {tuple(attention.shape)}"
+            f"attention must be ROW_MAJOR bf16 [1, {SPARSE_HEADS}, 1..{rows}, {HEAD_DIM}], got "
+            f"{attention.layout} {attention.dtype} {shape}"
         )
     return rows
 
@@ -53,6 +59,12 @@ def post_attention_rows_composed(attention, qg_ws, *, memory_config=None):
 
     rows = _check_inputs(attention, qg_ws, 0)
     dram = ttnn.DRAM_MEMORY_CONFIG
+    padded = None
+    if attention.shape[2] < rows:
+        # the live rows' attention: the chain's sparse_sdpa pads it back to the tile with zero rows
+        padded = attention = ttnn.pad(
+            attention, [(0, 0), (0, 0), (0, rows - attention.shape[2]), (0, 0)], 0.0, memory_config=dram
+        )
     qg = ttnn.to_memory_config(qg_ws, dram)
     gate_heads = [
         ttnn.slice(
@@ -76,6 +88,8 @@ def post_attention_rows_composed(attention, qg_ws, *, memory_config=None):
     out = ttnn.to_memory_config(local_flat, memory_config or dram)
     for t in (qg, *gate_heads, gate, local, local_tiled, activated_gate, gated, *heads):
         ttnn.deallocate(t)
+    if padded is not None:
+        ttnn.deallocate(padded)
     if out.buffer_address() != local_flat.buffer_address():
         ttnn.deallocate(local_flat)
     return out

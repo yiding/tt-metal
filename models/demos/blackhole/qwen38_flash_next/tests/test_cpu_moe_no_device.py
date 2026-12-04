@@ -432,7 +432,7 @@ def test_idle_caller_is_bitwise_the_working_caller(synthetic, rows):
     synthetic.fill(indices)
     hidden = torch.randn(rows, 2560, generator=generator)
     bits = _readback(hidden, indices, scores, generator)
-    assert moe_module.DEFAULT_CALLER_IDLE_ROWS == 2
+    assert moe_module.DEFAULT_CALLER_IDLE_ROWS == 10  # D43 (D13: 2)
     for threads in (1, 5):
         with Qwen38CpuMoE.from_pointers([synthetic.pointers()], threads=threads) as cpu:
             try:
@@ -448,7 +448,7 @@ def test_idle_caller_is_bitwise_the_working_caller(synthetic, rows):
 
 
 @pytest.mark.parametrize("threads", [1, 5])
-@pytest.mark.parametrize("rows", [1, 2, 5])
+@pytest.mark.parametrize("rows", [1, 2, 5, 10, 11])
 def test_packed_during_runs_while_the_workers_compute(synthetic, rows, threads):
     """D13: ``routed_packed(..., during=)`` calls ``during`` once while the workers compute an idle-caller call (the
     async start + finish), never for other calls (rows > the idle bound, or the caller alone), and gives the same bits;

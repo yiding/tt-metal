@@ -31,7 +31,7 @@ from models.demos.blackhole.qwen38_flash_next.cpu.build import library_path
 HIDDEN = 2560
 TOP_K = 10
 NUM_EXPERTS = 512
-DEFAULT_CALLER_IDLE_ROWS = 2  # bf4_moe.cpp: calls of <= 2 rows run on the workers only (D13)
+DEFAULT_CALLER_IDLE_ROWS = 10  # bf4_moe.cpp: calls of <= 10 rows run on the workers only (D13: 2; D43: 10, MTP verify)
 CALLER_IDLE_ROWS_ENV = "QWEN38_CPU_MOE_CALLER_IDLE_ROWS"  # override (0 = the caller always works)
 DEFAULT_W2_MERGE = 1  # bf4_moe.cpp DEFAULT_W2_MERGE_PAIRS: merged down units for every call (D11)
 MAX_ROWS = 128  # rows per kernel call (bf4_moe.cpp MAX_ROWS); routed() splits larger R into such calls
@@ -354,7 +354,7 @@ class Qwen38CpuMoE:
 
     def set_caller_idle_rows(self, rows: int) -> None:
         """Calls of at most ``rows`` rows run on the workers only, the caller waits (default
-        ``DEFAULT_CALLER_IDLE_ROWS`` = 2, or ``QWEN38_CPU_MOE_CALLER_IDLE_ROWS``; 0 = the caller always works).
+        ``DEFAULT_CALLER_IDLE_ROWS`` = 10, or ``QWEN38_CPU_MOE_CALLER_IDLE_ROWS``; 0 = the caller always works).
         Process-wide. Results are bitwise independent of it."""
 
         self._lib.q38_set_caller_idle_rows(int(rows))

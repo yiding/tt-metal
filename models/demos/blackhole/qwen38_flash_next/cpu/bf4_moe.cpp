@@ -484,9 +484,12 @@ void spin_pause(uint32_t& spins) {
 // D13: calls of at most this many rows run on the workers only; the calling thread (worker 0) just waits. A caller
 // that does not stream expert data keeps its own caches warm for what it does right after the call (the host-routed
 // cut's image, the ttnn write: ~3-10 us less per decode cut). At R = 1 / 2 the call is bandwidth-bound and takes the
-// same time on one worker fewer; at R = 5 it was ~3 % slower, so larger calls keep the caller working. 0 = the caller
-// always works. Results are bitwise the same either way (work units are reduced in a fixed order).
-constexpr int DEFAULT_CALLER_IDLE_ROWS = 2;
+// same time on one worker fewer; at R = 5 it was ~3 % slower, so larger calls kept the caller working. D43: on the
+// current kernel the MTP verify calls (R = 5 at B=1, R = 10 at B=2) take the same time with the caller idle (CPU
+// replay of real cuts, 24 threads: within the +-3 % noise) and the cut's write runs warm (25 -> 14 us on the cards),
+// so the bound is 10. 0 = the caller always works. Results are bitwise the same either way (work units are reduced in a
+// fixed order).
+constexpr int DEFAULT_CALLER_IDLE_ROWS = 10;
 std::atomic<int> g_caller_idle_rows{DEFAULT_CALLER_IDLE_ROWS};
 
 struct Pool {

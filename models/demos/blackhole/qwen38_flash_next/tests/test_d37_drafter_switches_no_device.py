@@ -104,6 +104,15 @@ def test_no_device_draft_step_chunks_resolution(monkeypatch) -> None:
     assert not mtp_v2.logit_chunks_enabled()
 
 
+def test_no_device_fused_form_warm_resolution() -> None:
+    fused = type("H", (), {"greedy_tail_fused": True, "logit_chunks": lambda self, hidden: None})()
+    chain = type("H", (), {"greedy_tail_fused": False})()
+    on = {"QWEN38_TP": "2"}
+    assert mtp_v2.fused_form_warm_needed(fused, on)  # the fused form's chunk scans are not the split forms' programs
+    assert not mtp_v2.fused_form_warm_needed(fused, {**on, "QWEN38_FUSED_OFF": sw.MTP_LM_HEAD_CHUNKS})  # main's warm
+    assert not mtp_v2.fused_form_warm_needed(chain, on)
+
+
 def test_no_device_sampler_merge_resolution() -> None:
     on = {"QWEN38_TP": "2"}
     assert mtp_v2.sampler_merge_resolved(fused_candidates=True, environ=on)

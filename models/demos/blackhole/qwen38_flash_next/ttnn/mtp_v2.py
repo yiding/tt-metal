@@ -2307,6 +2307,19 @@ def draft_step_chunks(lm_head, split, *, sampled: bool) -> bool:
     return not sampled or bool(getattr(split, "fused_candidates", False))
 
 
+def fused_form_warm_needed(lm_head, environ: Mapping[str, str] | None = None) -> bool:
+    """D37 item 3a: whether a sampled chain's MTP warm also runs one fused (greedy) round. With the drafter's chunk
+    reads on, the fused form's 1-row greedy scan on the chunks (its draft steps, item 7b's row-a head) is a program the
+    split forms never run (their drafts take the candidate-row scan), so their warm no longer covers the fused
+    captures. Off (``QWEN38_FUSED_OFF=mtp_lm_head_chunks``): main's warm."""
+
+    if not getattr(lm_head, "greedy_tail_fused", False) or not hasattr(lm_head, "logit_chunks"):
+        return False
+    from models.demos.blackhole.qwen38_flash_next.ttnn.fused import drafter_switches
+
+    return drafter_switches.switch_on(drafter_switches.MTP_LM_HEAD_CHUNKS, environ)
+
+
 def release_logits(logits) -> None:
     """Free sharded logits from :func:`drafter_logits`: the tensor, or each of its chunks."""
 
@@ -4753,6 +4766,7 @@ __all__ = [
     "capture_verify",
     "capture_verify_head",
     "drafter_logits",
+    "fused_form_warm_needed",
     "logit_chunks_enabled",
     "release_logits",
     "fill_prologue_slot",

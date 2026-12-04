@@ -480,7 +480,8 @@ def test_tail_stages_switch_like_the_boundary(fake_events, mode):
         assert run == reference, key
 
 
-def test_tail_write_ordering(fake_events):
+@pytest.mark.parametrize("stage", ["tail", "early"])
+def test_tail_write_ordering(fake_events, stage):
     """The pass tail writes the first batch's staging on the tail queue after the last copy out of the positions
     (queue 0's event), then records an event; the boundary waits for it on queue 0 before the copy and does not write
     that batch again; with no tail queue the boundary writes on queue 0 as before (no events)."""
@@ -488,7 +489,7 @@ def test_tail_write_ordering(fake_events):
     layers = (3, 7)
     data = _traffic(12, layers, 5, seed=12)
     shared = fake_events  # the stager's, the CPU's and the events' calls in one order
-    cache = _fake_cache(shared, stage="early", tail_cq=1)
+    cache = _fake_cache(shared, stage=stage, tail_cq=1)
     _drive(cache, data, layers)
     writes = [e for e in shared if e[0] == "write"]
     assert writes and all(e[2] == 1 for e in writes), "every first-batch staging write is on the tail queue"
@@ -508,11 +509,17 @@ def test_tail_write_ordering(fake_events):
             assert shared[i + 1][:2] == ("record", 0), "the positions' release event follows the copy"
             last_release = shared[i + 1][2]
     assert copies >= 5
-    assert ("plan_thread",) in shared  # the decision ran at the pass tail (deferred here), not inside the last cut
+    # the decision runs at the pass tail (early: the plan thread, deferred here), never inside the last cut
+    assert (("plan_thread",) in shared) == (stage == "early")
+    for i, e in enumerate(shared):
+        if e[0] == "stage":
+            assert max(k for k in range(i) if shared[k][0] in ("tail", "boundary")) == max(
+                k for k in range(i) if shared[k][0] == "tail"
+            ), "first-batch staging happens at the pass tail"
     # no tail queue: the boundary writes on queue 0, no events
     log = []
     before = len(fake_events)
-    cache = _fake_cache(log, stage="early", tail_cq=None)
+    cache = _fake_cache(log, stage=stage, tail_cq=None)
     _drive(cache, data, layers)
     assert [e for e in log if e[0] == "write"] and all(e[2] == 0 for e in log if e[0] == "write")
     assert len(fake_events) == before
@@ -547,14 +554,15 @@ def test_observations_after_the_last_cut_are_the_next_pass(fake_events):
         assert (hits, misses) == (reference.current.hits, reference.current.misses)
 
 
-def test_reset_waits_for_the_tail_write(fake_events):
+@pytest.mark.parametrize("stage", ["tail", "early"])
+def test_reset_waits_for_the_tail_write(fake_events, stage):
     """A reset due at a prompt's first prefill chunk, after a pass tail wrote a staging batch: queue 0 waits for that
     write before it stages and writes the reset's batches (they reuse the positions), and the table is rebuilt."""
 
     layers = (3, 7)
     data = _traffic(8, layers, 5, seed=14)
     log = []
-    cache = _fake_cache(log, stage="early", tail_cq=1, mode="reset")
+    cache = _fake_cache(log, stage=stage, tail_cq=1, mode="reset")
     _drive(cache, {"ids": data["ids"][:7]}, layers)
     for l in layers:
         cache.observe(l, data["ids"][7][l])
@@ -574,3 +582,18 @@ def test_reset_waits_for_the_tail_write(fake_events):
     assert [e[2] for e in log[before[0]:] if e[0] == "write"] and all(e[2] == 0 for e in log[before[0]:] if e[0] == "write")
     assert np.array_equal(cache._table_np, cache.policy.table())
     assert all(cache.policy.cached(l) == tuple(range(8)) + tuple(range(256, 264)) for l in layers)
+
+
+def test_stage_default_is_tail(monkeypatch):
+    """M5 C6: the default stage is ``tail`` (the decision on the pass thread at the pass tail); early and boundary stay
+    selectable; anything else is refused."""
+
+    monkeypatch.setenv(ec.CACHE_ENV, "on")
+    monkeypatch.delenv(ec.STAGE_ENV, raising=False)
+    assert ec.config_from_env().stage == "tail" and ec.ExpertCacheConfig(slots=8).stage == "tail"
+    for stage in ("early", "boundary", "tail"):
+        monkeypatch.setenv(ec.STAGE_ENV, stage)
+        assert ec.config_from_env().stage == stage
+    monkeypatch.setenv(ec.STAGE_ENV, "bogus")
+    with pytest.raises(ValueError):
+        ec.config_from_env()

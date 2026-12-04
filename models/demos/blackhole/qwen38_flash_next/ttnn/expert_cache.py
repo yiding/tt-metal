@@ -95,17 +95,20 @@ LAYERS_ENV = "QWEN38_EXPERT_CACHE_LAYERS"  # cached layers (default: every offlo
 WARM_ENV = "QWEN38_EXPERT_CACHE_SETS"  # the hot-set ranking JSON (warm start); unset or empty: ttnn/expert_cache_warm.json
 ASSERT_ENV = "QWEN38_EXPERT_CACHE_ASSERT"  # 1: per pass, compare the host's hit/miss view with the device's
 STAGED_ENV = "QWEN38_EXPERT_CACHE_STAGED"  # staging positions (experts per card per upload batch, default 8)
-STAGE_ENV = "QWEN38_EXPERT_CACHE_STAGE"  # early (default) | tail | boundary: where a pass's decision and staging run (STAGES)
+STAGE_ENV = "QWEN38_EXPERT_CACHE_STAGE"  # tail (default) | early | boundary: where a pass's decision and staging run (STAGES)
 STAGE_TRACE_ENV = "QWEN38_EXPERT_CACHE_STAGE_TRACE"  # profiling: a file for the background staging spans
 COPY_ENV = "QWEN38_EXPERT_CACHE_COPY"  # list (default: fixed program + device work list) | args (runtime-arg program)
 MODES = ("lru", "frozen", "reset")
 # M5 C6: where a pass's decision (``end_pass`` + batches), the first batch's staging and its staging write run. The
 # switch (slot copies, table, CPU masks) is always at the next decode pass's boundary.
-#   early: the decision and the staging on the plan thread from the pass's last cached cut on; the staging write at the
-#          pass tail (``pass_tail``: the driver's call after the pass's last enqueue, on the replayer's read queue);
-#   tail: the decision and the staging on the pass thread at the pass tail, then the write (no second Python thread);
+#   tail (default): the decision and the staging on the pass thread at the pass tail (``pass_tail``: the driver's call
+#          after the pass's last enqueue, before its readback, under the device's remaining work), then the staging
+#          write on the replayer's read queue;
+#   early: the decision and the staging on the plan thread from the pass's last cached cut on, the write at the pass
+#          tail. Measured (M5 C6): the plan thread's Python holds the GIL while the pass thread finishes layer 47's cut,
+#          so that cut stays ~1 ms slower than in tail mode (no gain there);
 #   boundary: everything at the boundary (C2's blocking form).
-STAGES = ("early", "tail", "boundary")
+STAGES = ("tail", "early", "boundary")
 EXPERT_MB = 2.7648  # one expert's w0_w1 + w2 on its card at ring 8
 HALF_LIFE = 64.0  # passes: the decayed miss frequency that ranks candidates across layers (dynsim's)
 DECAY = 0.5 ** (1.0 / HALF_LIFE)
@@ -122,7 +125,7 @@ class ExpertCacheConfig:
     warm: str | None = None
     assert_mode: bool = False
     staged: int = 8
-    stage: str = "early"  # STAGES: where the decision and the staging (and the staging write) run
+    stage: str = "tail"  # STAGES: where the decision and the staging (and the staging write) run
     copy: str = "list"  # list: SlotCopier (fixed program, device work list); args: slot_copy_groups (runtime args)
 
     @property
@@ -204,7 +207,7 @@ def _copy_mode(value) -> str:
 
 
 def _stage_mode(value) -> str:
-    mode = (value or "early").strip().lower()
+    mode = (value or "tail").strip().lower()
     if mode not in STAGES:
         raise ValueError(f"{STAGE_ENV} must be one of {STAGES}, got {value!r}")
     return mode
@@ -733,17 +736,18 @@ class Qwen38ExpertCache:
        then the new table is written;
     3. in the same host step the CPU masks of the changed layers switch to the new contents.
     M5 C6 moves what nothing else reads off the boundary (``STAGES``): step 1, the staging and the staging write of
-    the first batch run between the pass's last cached cut and its readback (the plan thread, then the driver's
-    :meth:`pass_tail` on the replayer's read queue: only the cache's own staging positions change). The visible switch
-    (slot copies, table, masks) stays at the boundary: a prefill chunk between two decode passes (a new prompt, the
-    other lane's) still reads the old contents, as before.
+    the first batch run between the pass's last cached cut and its readback (the driver's :meth:`pass_tail`, under the
+    device's remaining work; the write on the replayer's read queue: only the cache's own staging positions change).
+    The visible switch (slot copies, table, masks) stays at the boundary: a prefill chunk between two decode passes (a
+    new prompt, the other lane's) still reads the old contents, as before.
+
     So every pass sees one table version on the device and the same version in the CPU masks; a slot is never read
     while it is written (queue order). Prefill chunk traces read the same table and are no boundary: the cache does
     not change while a prompt is prefilled (``boundary`` skips traces labelled prefill)."""
 
     tail_cq: int | None = None  # M5 C6: the queue of the pass tail's staging write (hybrid.attach_replayer: the read queue)
     _copied = None  # the queue-0 event after the last slot copy out of the staging positions (the tail write waits)
-    stage = "early"
+    stage = "tail"
 
     def __init__(self, mesh_device, mesh_contract, cache, cpu, layers: Sequence[int], config: ExpertCacheConfig) -> None:
         import ttnn

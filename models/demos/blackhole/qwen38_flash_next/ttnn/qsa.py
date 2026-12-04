@@ -389,8 +389,9 @@ ROWS_MAIN_TAIL_FUSED = TP_SIZE == 4 or (
 # D40 step A (D38 option A): the verify form's score gather / merge, top-k and selection run on the R live rows only
 # (rows past R never reach the gather, the merge, the selection or sparse_sdpa's index slice). Bitwise: the gather
 # moves bytes, and the merge and the selection are per-row programs (tests/test_qsa_block_device.py per row). The R-row
-# block mask is cut once per pass in derive_qsa_verify_inputs. QWEN38_QSA_LIVE_ROWS=0: the 32-row form.
-QSA_LIVE_ROWS = os.environ.get("QWEN38_QSA_LIVE_ROWS", "1") != "0"
+# block mask is cut once per pass in derive_qsa_verify_inputs. QWEN38_QSA_LIVE_ROWS=0: the 32-row form. TP2 only (the
+# width it is proven at); TP4 keeps the 32-row form.
+QSA_LIVE_ROWS = TP_SIZE == 2 and os.environ.get("QWEN38_QSA_LIVE_ROWS", "1") != "0"
 
 MAX_CONTEXT = 262144
 MAX_COMPRESSED_BLOCKS = MAX_CONTEXT // COMPRESS_RATIO

@@ -19,6 +19,7 @@ MTP_TAIL_REUSE_INPUTS = "mtp_tail_reuse_inputs"  # item 7a: the split tail reads
 MTP_LM_HEAD_CHUNKS = "mtp_lm_head_chunks"  # item 3a: the drafter's scans read the LM head's chunks (no concat)
 MTP_SAMPLER_MERGE = "mtp_sampler_merge"  # item 8: the draft draws' top_k by a merge of the sorted shard lists
 MTP_TAIL_ROW_A = "mtp_tail_row_a"  # item 7b: the alignment's head (final mixer, LM head, greedy / candidates) on row a
+MTP_FINAL_POST_2D = "mtp_final_post_2d"  # item 4 (post half): the MTP final mixer's RMS post on the 2D core grid
 
 
 def _switch_only(*_args, **_kwargs):
@@ -56,10 +57,16 @@ for _name, _replaces in (
         "the rows greedy chain or the candidate rows, then the gather by a): row a's residual first, then the 1-row "
         "(B-row) head",
     ),
+    (
+        MTP_FINAL_POST_2D,
+        "the MTP final mixer's rms_norm_post_all_gather on its default (few-core) grid, 1-row and rows forms: the 2D "
+        "core grid (each core its slice of the tiles, the same reciprocal and per-tile math)",
+    ),
 ):
     register(FusedKernel(name=_name, replaces=_replaces, tolerance=BITWISE, fused=_switch_only, composed=_switch_only))
 
 __all__ = [
+    "MTP_FINAL_POST_2D",
     "MTP_LM_HEAD_CHUNKS",
     "MTP_MIXER_DS",
     "MTP_SAMPLER_MERGE",

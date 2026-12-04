@@ -19,6 +19,7 @@ SWITCHES = {
     sw.MTP_LM_HEAD_CHUNKS: {1, 2, 4},
     sw.MTP_SAMPLER_MERGE: {1, 2, 4},
     sw.MTP_TAIL_ROW_A: {1, 2, 4},
+    sw.MTP_FINAL_POST_2D: {1, 2, 4},
 }
 
 

@@ -300,6 +300,15 @@ class Qwen38TTNNFinalMixer:
         self.up_act_memory_config, self.up_program_config = dram_sharded_matmul_configs(
             mesh_device, RESIDUAL_RANK, FLAT_LOCAL_WIDTH, num_cores=2
         )
+        # D37 item 4 (post half; QWEN38_FUSED_OFF=mtp_final_post_2d turns it off): the MTP (drafter) final mixer's RMS
+        # post runs on the 2D core grid, bitwise the default grid; the backbone's keeps its programs.
+        from models.demos.blackhole.qwen38_flash_next.ttnn.fused import drafter_switches
+
+        self.post_extra = (
+            {"use_2d_core_grid": True}
+            if weights.namespace == "mtp" and drafter_switches.switch_on(drafter_switches.MTP_FINAL_POST_2D)
+            else {}
+        )
         # The gamma multiply runs on the flat row (the GR pattern); this view
         # shares the resident weight's buffer.
         self.norm_scale_flat = ttnn.experimental.view(weights.norm_scale, FLAT_LOCAL_SHAPE)
@@ -327,6 +336,7 @@ class Qwen38TTNNFinalMixer:
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
             compute_kernel_config=self.compute_config,
             dtype=ttnn.bfloat16,
+            **getattr(self, "post_extra", {}),  # D37 item 4 (an instance built without __init__: the default grid)
         )
         _deallocate(gathered)
         normalized_ws = ttnn.multiply(
@@ -457,6 +467,7 @@ class Qwen38TTNNFinalMixer:
             memory_config=dram,
             compute_kernel_config=self.compute_config,
             dtype=ttnn.bfloat16,
+            **getattr(self, "post_extra", {}),  # D37 item 4 (an instance built without __init__: the default grid)
         )
         _deallocate(gathered)
         self._validate_rows(unit, residual_shape, label="final mixer rows RMS unit")

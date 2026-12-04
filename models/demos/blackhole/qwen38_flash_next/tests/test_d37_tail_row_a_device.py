@@ -97,3 +97,42 @@ def test_alignment_head_on_row_a(tp_harness):
         for tensor in owned:
             ttnn.deallocate(tensor)
         weights.deallocate()
+
+
+@pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
+@pytest.mark.parametrize("device_params", [DEVICE_PARAMS], indirect=True)
+def test_final_mixer_post_on_the_2d_grid(tp_harness, monkeypatch):
+    """D37 item 4 (post half): the MTP final mixer with its RMS post on the 2D core grid (default) against the default
+    grid (``QWEN38_FUSED_OFF=mtp_final_post_2d``): the 1-row and the 32-row forms bitwise."""
+
+    harness = tp_harness
+    weights = Qwen38TTNNFinalMixerWeights.from_checkpoint(
+        harness.checkpoint,
+        harness.placement,
+        harness.mesh_device,
+        harness.contract,
+        harness.component_cache_root,
+        namespace="mtp",
+        tt_metal_sha=harness.tt_metal_sha,
+        weight_dtype=default_dense_weight_plan().dtype("final_mixer"),
+    )
+    grid = Qwen38TTNNFinalMixer(harness.mesh_device, harness.contract, weights, collective_topology=harness.topology)
+    monkeypatch.setenv("QWEN38_FUSED_OFF", "mtp_final_post_2d")
+    plain = Qwen38TTNNFinalMixer(harness.mesh_device, harness.contract, weights, collective_topology=harness.topology)
+    assert grid.post_extra == {"use_2d_core_grid": True} and plain.post_extra == {}
+    g = torch.Generator().manual_seed(3702)
+    owned = []
+    try:
+        for rows_count in (1, 32):
+            host = (torch.randn((1, 4, rows_count, HIDDEN), generator=g) * 2.0).to(torch.bfloat16)
+            rows = harness.upload_sharded(host)
+            owned.append(rows)
+            outs = [(m(rows) if rows_count == 1 else m.rows(rows, flat_views=True)) for m in (grid, plain)]
+            owned += outs
+            a, b = (harness.download_sharded(t).reshape(-1, HIDDEN) for t in outs)
+            assert torch.equal(_bits(a), _bits(b)), f"{rows_count} rows: {int((_bits(a) != _bits(b)).sum())} lanes differ"
+        print("D37 final mixer post on the 2D grid: the 1-row and 32-row forms equal the default grid")
+    finally:
+        for tensor in owned:
+            ttnn.deallocate(tensor)
+        weights.deallocate()

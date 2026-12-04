@@ -3259,9 +3259,9 @@ class Qwen38TracedChain:
                     resolved = readback.argmaxes[readback.accepted]
 
             warm_mtp_chain(chain_mtp)
-            # D37 item 3a: the fused form's 1-row greedy scan on the LM head's chunks (its draft steps, item 7b's row-a
-            # head) is not a split-form program; compile it without a model pass (no state changes: the expert
-            # cache, the KV pages and the position stay main's)
+            # D37 items 3a / 2: the fused draft's 1-row greedy chain is no longer a split-form program (3a: it scans
+            # the chunks; 2: the split drafts drop their greedy chain); compile it without a model pass (no state
+            # changes: the expert cache, the KV pages and the position stay main's)
             mtp_v2.warm_fused_chunk_programs(model, chain_mtp.verify)
             synchronize()
             marker("after-chat-mtp-warm-pass")

@@ -2310,13 +2310,20 @@ def draft_step_chunks(lm_head, split, *, sampled: bool) -> bool:
     return not sampled or bool(getattr(split, "fused_candidates", False))
 
 
-def fused_form_warm_needed(lm_head, environ: Mapping[str, str] | None = None) -> bool:
-    """D37 item 3a: whether the MTP warm compiles the fused form's chunk programs (:func:`warm_fused_chunk_programs`).
-    With the drafter's chunk reads on, the fused form's 1-row greedy scan on the chunks (its draft steps, item 7b's
-    row-a head) is a program the split forms never run (their drafts take the candidate-row scan), so a sampled
-    chain's warm (split forms only) no longer covers the fused captures. Off (``QWEN38_FUSED_OFF=mtp_lm_head_chunks``):
-    main's warm."""
+def fused_form_warm_needed(lm_head, environ: Mapping[str, str] | None = None, *, split: Any = None) -> bool:
+    """D37 items 3a and 2: whether the MTP warm compiles the fused form's 1-row greedy chain
+    (:func:`warm_fused_chunk_programs`). A sampled chain's warm runs the split forms only, and on main their sampled
+    drafts also ran the fused draft's greedy chain (D32: the captured greedy draft shares its programs). Two D37 items
+    break that sharing:
 
+    - 3a: with the drafter's chunk reads on, the fused form's greedy scan on the chunks (its draft steps, item 7b's
+      row-a head) is a program the split drafts never run (they take the candidate-row scan).
+    - 2: with ``split.greedy_from_row`` the split drafts drop their greedy chain altogether.
+
+    Both off (``QWEN38_FUSED_OFF`` naming ``mtp_lm_head_chunks`` and ``sampler_greedy_from_row``): main's warm."""
+
+    if bool(getattr(split, "greedy_from_row", False)):
+        return True
     if not getattr(lm_head, "greedy_tail_fused", False) or not hasattr(lm_head, "logit_chunks"):
         return False
     from models.demos.blackhole.qwen38_flash_next.ttnn.fused import drafter_switches
@@ -2325,17 +2332,19 @@ def fused_form_warm_needed(lm_head, environ: Mapping[str, str] | None = None) ->
 
 
 def warm_fused_chunk_programs(model, verify) -> bool:
-    """D37 item 3a: compile the 1-row greedy chain on the LM head's chunks (final mixer, chunk linears, scan, merge,
-    resolve, the lane) on ``alignment.residual`` without a model pass: no MoE layer runs, so the expert cache, the KV
-    pages and the position are untouched (an extra warm pass would move the cache's state away from main's). Before
-    any capture, misses allowed. Returns whether it ran."""
+    """D37 items 3a and 2: compile the fused draft's 1-row greedy chain (final mixer, the LM head on the logits form the
+    fused draft reads (chunks under 3a, else the concat), scan, merge, resolve, the lane) on ``alignment.residual``
+    without a model pass: no MoE layer runs, so the expert cache, the KV pages and the position are untouched (an extra
+    warm pass would move the cache's state away from main's). Before any capture, misses allowed. Returns whether it
+    ran."""
 
     lm_head = model.model_io.lm_head
-    if not fused_form_warm_needed(lm_head):
+    if not fused_form_warm_needed(lm_head, split=getattr(verify, "split", None)):
         return False
     dram = ttnn.DRAM_MEMORY_CONFIG
+    chunked = draft_step_chunks(lm_head, getattr(verify, "split", None), sampled=False)  # the fused draft's form
     hidden = verify.alignment.final_mixer(verify.alignment.residual)
-    logits = lm_head.logit_chunks(hidden)
+    logits = lm_head.logit_chunks(hidden) if chunked else lm_head(hidden)  # forward_draft's literal form
     _deallocate(hidden)
     candidates = lm_head.greedy_candidates(logits, values_by_gather=True)
     release_logits(logits)

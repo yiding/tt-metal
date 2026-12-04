@@ -111,6 +111,12 @@ def test_no_device_fused_form_warm_resolution() -> None:
     assert mtp_v2.fused_form_warm_needed(fused, on)  # the fused form's chunk scans are not the split forms' programs
     assert not mtp_v2.fused_form_warm_needed(fused, {**on, "QWEN38_FUSED_OFF": sw.MTP_LM_HEAD_CHUNKS})  # main's warm
     assert not mtp_v2.fused_form_warm_needed(chain, on)
+    from_row = type("S", (), {"greedy_from_row": True})()
+    keep_chain = type("S", (), {"greedy_from_row": False})()
+    off_3a = {**on, "QWEN38_FUSED_OFF": sw.MTP_LM_HEAD_CHUNKS}
+    assert mtp_v2.fused_form_warm_needed(fused, off_3a, split=from_row)  # item 2: the split drafts drop the chain
+    assert mtp_v2.fused_form_warm_needed(chain, on, split=from_row)
+    assert not mtp_v2.fused_form_warm_needed(fused, off_3a, split=keep_chain)  # main's warm
 
 
 def test_no_device_sampler_merge_resolution() -> None:

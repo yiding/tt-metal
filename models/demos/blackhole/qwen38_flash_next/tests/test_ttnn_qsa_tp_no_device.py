@@ -331,9 +331,10 @@ def _call_with_nones(program):
 
 def test_tp_fused_programs_admission(fake, monkeypatch) -> None:
     """With the fused defaults on, the module binds every QSA program the registry admits at this TP (TP_ADMITTED) and
-    no other: TP4 and (since D40 B) TP2 all of them; TP1 all but the verify rows' post-attention (program 5), the
-    widened partial and the score merge (no collective to feed, nothing to merge). The programs with no form at TP1
-    refuse a direct call, and the rows post-attention admission refuses a shard it would gate only partly."""
+    no other: TP2 all of them; TP4 all but the verify index tail (program 6, D40 C: proven at TP2 only); TP1 also
+    without the verify rows' post-attention (program 5), the widened partial and the score merge (no collective to
+    feed, nothing to merge). The programs with no form at TP1 refuse a direct call, and the rows post-attention
+    admission refuses a shard it would gate only partly."""
 
     monkeypatch.delenv("QWEN38_FUSED_OFF", raising=False)
     monkeypatch.delenv("QWEN38_FUSED", raising=False)
@@ -347,11 +348,12 @@ def test_tp_fused_programs_admission(fake, monkeypatch) -> None:
         "qsa_score_merge": qsa._score_merge_fused,
         "qsa_rows": qsa._rows_fused,
         "qsa_rows_post_attention": qsa._post_attention_rows,
+        "qsa_rows_index_tail": qsa._index_tail_rows,
     }
     expected = {
-        4: set(handles),
+        4: set(handles) - {"qsa_rows_index_tail"},  # D40 C's program 6 is proven at TP2 only
         2: set(handles),
-        1: set(handles) - {"qsa_rows_post_attention", "qsa_widen_partial", "qsa_score_merge"},
+        1: set(handles) - {"qsa_rows_post_attention", "qsa_widen_partial", "qsa_score_merge", "qsa_rows_index_tail"},
     }[TP_SIZE]
     assert {name for name, handle in handles.items() if handle is not None} == expected
     assert qsa.merged_projections == (TP_SIZE == 4 and qsa.weights.projections is not None)

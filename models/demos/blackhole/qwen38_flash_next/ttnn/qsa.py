@@ -4023,6 +4023,7 @@ class Qwen38TTNNQSA:
     _slab_score_fused = None
     _slab_score_block_fused = None
     _post_attention_rows = None  # qsa_rows program 5: the tile's post-attention glue as one 48-core program
+    _index_tail_rows = None  # qsa_rows program 6 (D40 C): the verify tile's index tail as one program
     _prefill_gate = None  # T9 qsa_prefill.gate_rows: the slab's output gate from the qg rows (TP2)
     _prefill_qk_tail = None  # T9 qsa_prefill.qk_tail_rows: the slab's query / key tails (TP2)
     # its admission predicate, bound with the handle (the fused module is a local import of __init__)
@@ -4236,6 +4237,9 @@ class Qwen38TTNNQSA:
             if fused_kernels.enabled(fused_kernels.qsa_rows.PA_NAME):
                 # program 5: the post-attention glue of the tile as one 48-core program
                 self._post_attention_rows = fused_kernels.kernel(fused_kernels.qsa_rows.PA_NAME).fused
+            if fused_kernels.enabled(fused_kernels.qsa_rows.IT_NAME):
+                # program 6: the verify tile's index query tail and compressed-index write as one program
+                self._index_tail_rows = fused_kernels.kernel(fused_kernels.qsa_rows.IT_NAME).fused
         # The served path's one linear for the five projections (_project_merged): both fused tails read their column
         # windows of its shard, so it needs both on and the merged weight resident (a container built without it, the
         # dev microtests' random weights, runs the separate linears).  The lanes run the separate linears.
@@ -8213,6 +8217,59 @@ class Qwen38TTNNQSA:
             _deallocate(row_sharded)
         _deallocate(rotated)
 
+    def _index_tail_rows_step(
+        self,
+        full_hidden,
+        cos,
+        sin,
+        block_start_cos,
+        block_start_sin,
+        state,
+        verify_state: Qwen38TTNNQSAVerifyState,
+        verify: Qwen38TTNNQSAVerifyInputs,
+    ):
+        """The two index linears on the gathered tile, then the fused index tail of the verify rows (ttnn/fused/qsa_rows
+        index_tail_rows) in place of :meth:`_index_query_tail` and :meth:`_write_compressed_index_verify`: the rotated
+        index queries ``[1, H, 32, 128]``, ``verify_state.raw_rows`` and the compressed rows of blocks P // 4 (+ 1)."""
+
+        index_q_ws = ttnn.linear(
+            full_hidden,
+            self.weights.index_q,
+            memory_config=ttnn.L1_WIDTH_SHARDED_MEMORY_CONFIG,
+            program_config=self.index_q_program_config,
+            compute_kernel_config=self.projection_compute_config,
+        )
+        raw_key_ws = ttnn.linear(
+            full_hidden,
+            self.weights.index_k,
+            memory_config=ttnn.L1_WIDTH_SHARDED_MEMORY_CONFIG,
+            program_config=self.index_program_config,
+            compute_kernel_config=self.projection_compute_config,
+        )
+        rotated = self._index_tail_rows(
+            index_q_ws,
+            raw_key_ws,
+            verify.position,
+            verify.pool_select,
+            verify_state.raw_history,
+            verify_state.raw_rows,
+            self.weights.index_q_norm,
+            self.weights.index_k_norm,
+            cos,
+            sin,
+            block_start_cos,
+            block_start_sin,
+            state.compressed_index_cache,
+            blocks=len(verify.chunk.block_index_i32),
+            eps=self.rms_norm_eps,
+            **_paged_kwargs(state),
+        )
+        _deallocate(index_q_ws, raw_key_ws)
+        _require_shape(rotated, (1, INDEX_QUERY_HEADS_PER_DEVICE, CHUNK_ROWS, INDEX_HEAD_DIM), "fused verify index query")
+        _retag_tensor(rotated, reference=full_hidden, shard_dim=1)
+        self.mesh_contract.validate_tensor(rotated, placement=TensorPlacement.HEAD_SHARDED, shard_dim=1)
+        return rotated
+
     def _main_tail_rows_step(self, full_hidden, cos, sin, state, verify: Qwen38TTNNQSAVerifyInputs, constants):
         """The three main linears on the gathered tile, then the fused main tail of the verify rows
         (ttnn/fused/qsa_rows main_tail_rows) in place of the chain: the decode program's norm / RoPE / head-split /
@@ -8410,10 +8467,16 @@ class Qwen38TTNNQSA:
 
         full_hidden = self._all_gather_hidden_rows(hidden_rows, constants)
         # The verify rows are one 32-row tile: the gathered shard is every linear's input (no row tiles).
-        index_query, raw_key = self._index_projection_rows(full_hidden, None, cos, sin, constants)
-        self._write_compressed_index_verify(
-            state, verify_state, raw_key, block_start_cos, block_start_sin, verify, constants
-        )
+        if self._index_tail_rows is not None and verify.position is not None:
+            # qsa_rows program 6 (D40 C): the index query tail and the compressed-index write as one program
+            index_query = self._index_tail_rows_step(
+                full_hidden, cos, sin, block_start_cos, block_start_sin, state, verify_state, verify
+            )
+        else:
+            index_query, raw_key = self._index_projection_rows(full_hidden, None, cos, sin, constants)
+            self._write_compressed_index_verify(
+                state, verify_state, raw_key, block_start_cos, block_start_sin, verify, constants
+            )
         live_mask = (
             verify.live_neg_mask
             if verify.live_neg_mask is not None

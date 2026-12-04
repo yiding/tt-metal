@@ -56,6 +56,7 @@ DEFAULT_ON: frozenset[str] = frozenset(
         "qsa_main_tail",
         "qsa_rows",
         "qsa_rows_post_attention",
+        "qsa_rows_index_tail",
         "qsa_post_attention",
         "qsa_score_merge",
         "qsa_selection_row",
@@ -132,6 +133,10 @@ TP_ADMITTED.update(
 # D40 B: program 5 (the verify tile's post-attention, 96 cores at TP2) with the TP2 main_tail_rows (flat / paged KV
 # stage). Proof: tests/test_qsa_rows_main_tail_device.py (bitwise against the composed chains, simulator x2, hardware).
 TP_ADMITTED["qsa_rows_post_attention"] = frozenset({2, 4})
+# D40 C: program 6, the verify tile's index tail (query tail + the pooled compressed-index write, flat / paged). Proof:
+# tests/test_qsa_rows_index_tail_device.py (bitwise against the chain, simulator x2, hardware); TP2 only (the other
+# widths' head layouts are the decode index_tail's, not proven here).
+TP_ADMITTED["qsa_rows_index_tail"] = frozenset({2})
 
 # ---- U4 (dense): GR, PLE, MoE dense, sampling tails; proofs in the lab note "2026-11-18 - q38fn fused dense" ----
 # Each entry below: a device proof at that width against the composed chain (bitwise unless noted) on the 1- / 2-chip

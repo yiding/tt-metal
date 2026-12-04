@@ -250,8 +250,30 @@ register(
 )
 
 
+# program 6 (D40 C): the verify tile's index tail (query tail + pooled compressed-index write) as one program
+from .index_tail_rows import IT_NAME, index_tail_rows, index_tail_rows_composed  # noqa: E402
+
+register(
+    FusedKernel(
+        name=IT_NAME,
+        replaces=(
+            "the QSA verify tile's index tail (~20 programs per attention layer: the index query's head slices, concat, "
+            "rms_norm and partial RoPE; the raw rows' copy, the raw window concat, the 0.25-select pooling matmul, "
+            "rms_norm, block-start RoPE and per completed block a one-hot row pick, shard move and paged_update_cache)"
+        ),
+        tolerance=BITWISE,
+        fused=index_tail_rows,
+        composed=index_tail_rows_composed,
+        gate=None,  # stateful: writes raw_rows and the compressed cache in place
+    )
+)
+
+
 __all__ = [
     "NAME",
+    "IT_NAME",
+    "index_tail_rows",
+    "index_tail_rows_composed",
     "post_attention_rows_admits",
     "PA_NAME",
     "post_attention_rows",

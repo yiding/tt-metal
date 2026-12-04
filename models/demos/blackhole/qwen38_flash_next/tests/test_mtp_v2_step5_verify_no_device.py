@@ -581,6 +581,8 @@ def test_qsa_verify_methods_are_the_chunk_ops_plus_two_block_writes_without_host
         "_validate_verify_inputs",
         "_generic_paged",  # M4 W16b: a paged state needs paged verify inputs
         "_all_gather_hidden_rows",
+        # D40 C: qsa_rows program 6 (the index tail) where admitted, the chain's index tail as the fallback branch
+        "_index_tail_rows_step",
         "_index_projection_rows",
         "_write_compressed_index_verify",
         # D40 A: the live-row score / selection serves when the R-row top-k and sparse_sdpa splits do
@@ -628,6 +630,16 @@ def test_qsa_verify_methods_are_the_chunk_ops_plus_two_block_writes_without_host
     score = source_segment(QSA_SOURCE, functions["_score_blocks_live"])
     assert "score_blocks_rows(score_rows, live_mask" in score and "indexer_neg_mask" not in score
     assert "live_mask=live_mask" in source_segment(QSA_SOURCE, functions["forward_verify_generic"])
+    # D40 C: the fused index tail takes the pass's pool select, raw window and block count, the state's paging
+    index_step = source_segment(QSA_SOURCE, functions["_index_tail_rows_step"])
+    for needle in (
+        "verify.pool_select",
+        "verify_state.raw_history",
+        "verify_state.raw_rows",
+        "blocks=len(verify.chunk.block_index_i32)",
+        "**_paged_kwargs(state)",
+    ):
+        assert needle in index_step, needle
     # D40 B: the rows main tail writes a paged pool through the state's table (the fused PAGED KV stage)
     assert "**_paged_kwargs(state)" in source_segment(QSA_SOURCE, functions["_main_tail_rows_step"])
     derive = source_segment(QSA_SOURCE, functions["derive_qsa_verify_inputs"])

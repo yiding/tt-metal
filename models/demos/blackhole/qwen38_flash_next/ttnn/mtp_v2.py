@@ -2311,16 +2311,41 @@ def draft_step_chunks(lm_head, split, *, sampled: bool) -> bool:
 
 
 def fused_form_warm_needed(lm_head, environ: Mapping[str, str] | None = None) -> bool:
-    """D37 item 3a: whether a sampled chain's MTP warm also runs one fused (greedy) round. With the drafter's chunk
-    reads on, the fused form's 1-row greedy scan on the chunks (its draft steps, item 7b's row-a head) is a program the
-    split forms never run (their drafts take the candidate-row scan), so their warm no longer covers the fused
-    captures. Off (``QWEN38_FUSED_OFF=mtp_lm_head_chunks``): main's warm."""
+    """D37 item 3a: whether the MTP warm compiles the fused form's chunk programs (:func:`warm_fused_chunk_programs`).
+    With the drafter's chunk reads on, the fused form's 1-row greedy scan on the chunks (its draft steps, item 7b's
+    row-a head) is a program the split forms never run (their drafts take the candidate-row scan), so a sampled
+    chain's warm (split forms only) no longer covers the fused captures. Off (``QWEN38_FUSED_OFF=mtp_lm_head_chunks``):
+    main's warm."""
 
     if not getattr(lm_head, "greedy_tail_fused", False) or not hasattr(lm_head, "logit_chunks"):
         return False
     from models.demos.blackhole.qwen38_flash_next.ttnn.fused import drafter_switches
 
     return drafter_switches.switch_on(drafter_switches.MTP_LM_HEAD_CHUNKS, environ)
+
+
+def warm_fused_chunk_programs(model, verify) -> bool:
+    """D37 item 3a: compile the 1-row greedy chain on the LM head's chunks (final mixer, chunk linears, scan, merge,
+    resolve, the lane) on ``alignment.residual`` without a model pass: no MoE layer runs, so the expert cache, the KV
+    pages and the position are untouched (an extra warm pass would move the cache's state away from main's). Before
+    any capture, misses allowed. Returns whether it ran."""
+
+    lm_head = model.model_io.lm_head
+    if not fused_form_warm_needed(lm_head):
+        return False
+    dram = ttnn.DRAM_MEMORY_CONFIG
+    hidden = verify.alignment.final_mixer(verify.alignment.residual)
+    logits = lm_head.logit_chunks(hidden)
+    _deallocate(hidden)
+    candidates = lm_head.greedy_candidates(logits, values_by_gather=True)
+    release_logits(logits)
+    resolved = lm_head.resolve_greedy_on_device(candidates)
+    _deallocate(candidates.local_indices, candidates.local_values)
+    resolved_lanes = ttnn.to_layout(resolved, ttnn.ROW_MAJOR_LAYOUT, memory_config=dram)
+    _deallocate(resolved)
+    lane = _lane(resolved_lanes, 0)
+    _deallocate(resolved_lanes, lane)
+    return True
 
 
 def release_logits(logits) -> None:
@@ -4770,6 +4795,7 @@ __all__ = [
     "capture_verify_head",
     "drafter_logits",
     "fused_form_warm_needed",
+    "warm_fused_chunk_programs",
     "logit_chunks_enabled",
     "release_logits",
     "fill_prologue_slot",

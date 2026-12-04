@@ -3151,10 +3151,6 @@ class Qwen38TracedChain:
                     ("fused",) if not target.sampled else ("split", "sampled") if target.device_accept else ("split",)
                 )
                 rounds = [(residue, warm_form) for residue in range(RESIDUE_CLASSES) for warm_form in warm_forms]
-                if "fused" not in warm_forms and mtp_v2.fused_form_warm_needed(model.model_io.lm_head):
-                    # D37 item 3a: the fused form's 1-row chunk scans (greedy draft, row-a alignment head) are no
-                    # longer the split forms' programs; one round compiles them (1-row, residue-independent)
-                    rounds.append((0, "fused"))
                 for index, (residue, warm_form) in enumerate(rounds):
                     # 1-row steps to this round's residue class (the seed's programs at every P mod 4)
                     while warm_fed % RESIDUE_CLASSES != residue:
@@ -3263,6 +3259,10 @@ class Qwen38TracedChain:
                     resolved = readback.argmaxes[readback.accepted]
 
             warm_mtp_chain(chain_mtp)
+            # D37 item 3a: the fused form's 1-row greedy scan on the LM head's chunks (its draft steps, item 7b's row-a
+            # head) is not a split-form program; compile it without a model pass (no state changes: the expert
+            # cache, the KV pages and the position stay main's)
+            mtp_v2.warm_fused_chunk_programs(model, chain_mtp.verify)
             synchronize()
             marker("after-chat-mtp-warm-pass")
 

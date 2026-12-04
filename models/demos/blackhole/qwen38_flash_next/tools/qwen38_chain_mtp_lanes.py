@@ -62,6 +62,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn import mtp_batch
 from models.demos.blackhole.qwen38_flash_next.ttnn import mtp_v2
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import mtp_spec_accept as spec_accept_module
 from models.demos.blackhole.qwen38_flash_next.ttnn import qsa_paged
+from models.demos.blackhole.qwen38_flash_next.ttnn import early_pass
 from models.demos.blackhole.qwen38_flash_next.ttnn import segments as segments_module
 from models.demos.blackhole.qwen38_flash_next.ttnn.embedding import ZERO_EMBEDDING_TOKEN
 from models.demos.blackhole.qwen38_flash_next.ttnn.lanes import Qwen38LaneLayout
@@ -466,6 +467,7 @@ class Qwen38ChainMTPLanes:
         self.batch_capture_ms: dict[str, float] = {}
         self.batch_passes = 0
         self.pending_batch: dict[str, Any] | None = None  # W35: a batch head awaiting vLLM's decisions
+        self.prelaunched_batch: dict[str, Any] | None = None  # D42: a batch pass launched up to its first cut
         self.draft_fix = lane_draft_fix_from_env() if draft_fix is None else bool(draft_fix)  # D15
         self.batch_head_roots: Any = None  # D15: the batch head's roots buffer (the fix on)
         self.clock_ns = clock_ns
@@ -983,11 +985,63 @@ class Qwen38ChainMTPLanes:
         """One batch pass of the lanes ``live`` (``batch_ready``): the commit, each lane's PLE rows, the fused verify
         (every live lane greedy) or the split head / decisions / tail, the draft, one read of the batch pass row;
         each lane's pass loop then completes its pass from its row (``Qwen38TTNNMTPChain.complete_pass``). Returns the
-        lanes' pass records."""
+        lanes' pass records. D42: a pass prelaunched for exactly these lanes (:meth:`prelaunch_batch`) resumes."""
 
         live = sorted(set(int(index) for index in live))
+        state, self.prelaunched_batch = self.prelaunched_batch, None
+        if state is not None:
+            if state["live"] != live:
+                self.prelaunched_batch = state
+                raise Qwen38ChainMTPLanesError(f"lanes {live}: the prelaunched batch pass is of lanes {state['live']}")
+        else:
+            if not self.batch_ready(live):
+                raise Qwen38ChainMTPLanesError(f"lanes {live} are not ready for a batch pass")
+            state = self._batch_begin(live, prefix=False)
+        return self._batch_finish(state)
+
+    @property
+    def batch_prelaunched(self) -> tuple[int, ...] | None:
+        """D42: the lanes of the prelaunched batch pass (None: none)."""
+
+        return None if self.prelaunched_batch is None else tuple(self.prelaunched_batch["live"])
+
+    def prelaunch_refusal(self, live: Sequence[int]) -> str | None:
+        """D42: why the next batch pass of ``live`` cannot be prelaunched (None: it can)."""
+
+        live = sorted(set(int(index) for index in live))
+        if self.prelaunched_batch is not None:
+            return "already prelaunched"
         if not self.batch_ready(live):
-            raise Qwen38ChainMTPLanesError(f"lanes {live} are not ready for a batch pass")
+            return "batch not ready"
+        for index in live:
+            loop = self.items[index].mtp.chain
+            if loop.commit_queue is not None or loop.early_reader is not None or loop.enqueue is None:
+                return "lane loop form"
+            if not mtp_v2.verify_pass_fits(loop.position, loop.model.allocated_context):
+                return "no room"
+        return None
+
+    def prelaunch_batch(self, live: Sequence[int]) -> None:
+        """D42: the next batch pass's first part now (as :meth:`run_batch` starts it: the commit, the PLE rows, the
+        plans and control rows, the verify or head launched up to its first host-routed cut); :meth:`run_batch` of the
+        same lanes resumes it, :meth:`drain_batch` completes it otherwise."""
+
+        live = sorted(set(int(index) for index in live))
+        why = self.prelaunch_refusal(live)
+        if why is not None:
+            raise Qwen38ChainMTPLanesError(f"lanes {live}: the next batch pass cannot be prelaunched: {why}")
+        self.prelaunched_batch = self._batch_begin(live, prefix=True)
+
+    def drain_batch(self) -> dict[int, Any] | None:
+        """D42: complete the prelaunched batch pass (None: none); returns the lanes' pass records."""
+
+        state, self.prelaunched_batch = self.prelaunched_batch, None
+        return None if state is None else self._batch_finish(state)
+
+    def _batch_begin(self, live: list[int], *, prefix: bool) -> dict[str, Any]:
+        """:meth:`run_batch` up to and including its first launch (the verify, or the head); ``prefix`` (D42) launches
+        it only up to its first host-routed cut (``early_pass.launch_prefix``)."""
+
         batch, traces, chain, model = self.batch, self.batch_traces, self.chain, self.model
         loops = {index: self.items[index].mtp.chain for index in live}
         split = any(loop.traces.split for loop in loops.values())
@@ -1005,15 +1059,24 @@ class Qwen38ChainMTPLanes:
             and all(loop.spec_planner is not None for loop in loops.values() if loop.traces.split)
         )
         plans: dict[int, Any] = {}
-        decisions: dict[int, Any] = {}
         timing: dict[str, int] = {}
         clock = self.clock_ns
+        state = {
+            "live": live, "loops": loops, "split": split, "device": device, "tokens": tokens, "plans": plans,
+            "timing": timing, "pending": None, "elapsed": 0,
+        }
 
         def timed(name: str, action: Callable[[], Any]) -> Any:
             begun = clock()
             result = action()
             timing[name] = timing.get(name, 0) + clock() - begun
             return result
+
+        def first_launch(name: str, trace: Any) -> None:
+            if prefix:
+                state["pending"] = timed(name, lambda: early_pass.launch_prefix(trace, chain._enqueue))
+            else:
+                timed(name, lambda: chain._enqueue(trace))
 
         started = clock()
         with chain.loop_guard():
@@ -1022,8 +1085,7 @@ class Qwen38ChainMTPLanes:
             for index in live:
                 timed("ple_rows", lambda i=index: mtp_v2.write_verify_ple_rows(model, self.items[i].mtp.verify, tokens[i]))
             if not split:
-                timed("verify_enqueue", lambda: launch(traces.verify))
-                timed("draft_enqueue", lambda: launch(traces.draft))
+                first_launch("verify_enqueue", traces.verify)
             elif device:
                 for index, lane in enumerate(self.items):
                     loop = loops.get(index)
@@ -1037,12 +1099,39 @@ class Qwen38ChainMTPLanes:
                     if loop is not None:
                         plans[index] = plan
                     timed("control_write", lambda p=plan, l=lane: mtp_v2.write_spec_control(model, l.mtp.verify, p))
-                timed("verify_head_enqueue", lambda: launch(traces.verify_head))
+                first_launch("verify_head_enqueue", traces.verify_head)
+            else:
+                first_launch("verify_head_enqueue", traces.verify_head)
+        state["elapsed"] = clock() - started
+        return state
+
+    def _batch_finish(self, state: dict[str, Any]) -> dict[int, Any]:
+        """:meth:`run_batch` from its first launch on (a prelaunched launch's cut serviced and the launch completed)."""
+
+        batch, traces, chain, model = self.batch, self.batch_traces, self.chain, self.model
+        loops, split, device = state["loops"], state["split"], state["device"]
+        tokens, plans, timing = state["tokens"], state["plans"], state["timing"]
+        decisions: dict[int, Any] = {}
+        clock = self.clock_ns
+
+        def timed(name: str, action: Callable[[], Any]) -> Any:
+            begun = clock()
+            result = action()
+            timing[name] = timing.get(name, 0) + clock() - begun
+            return result
+
+        started = clock()
+        with chain.loop_guard():
+            launch = chain._enqueue
+            if state["pending"] is not None:
+                timed("prefix_resume", lambda: early_pass.resume_prefix(state["pending"]))
+            if not split:
+                timed("draft_enqueue", lambda: launch(traces.draft))
+            elif device:
                 timed("verify_accept_enqueue", lambda: launch(traces.verify_accept))
                 timed("verify_tail_enqueue", lambda: launch(traces.verify_tail))
                 timed("draft_enqueue", lambda: launch(traces.split_draft))
             else:
-                timed("verify_head_enqueue", lambda: launch(traces.verify_head))
                 heads = timed("head_readback", lambda: mtp_batch.read_batch_head(traces.head_output, batch))
                 for index, lane in enumerate(self.items):
                     head = heads[index]
@@ -1072,7 +1161,7 @@ class Qwen38ChainMTPLanes:
                 rows = timed("readback", lambda: mtp_batch.read_batch_pass_rows_sampled(batch))
             else:
                 rows = timed("readback", lambda: mtp_batch.read_batch_pass_rows(batch))
-        timing["batch_pass"] = clock() - started
+        timing["batch_pass"] = state["elapsed"] + clock() - started
         records: dict[int, Any] = {}
         for index, loop in loops.items():
             readback, next_tokens, *draw_rows = rows[index]

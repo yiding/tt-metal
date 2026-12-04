@@ -67,6 +67,7 @@ from __future__ import annotations
 import logging
 import os
 import time
+from collections import Counter
 from dataclasses import dataclass, field
 from functools import partial
 from typing import Any, Sequence
@@ -107,6 +108,7 @@ from models.demos.blackhole.qwen38_flash_next.tools.qwen38_vllm_mtp import (
     spec_types,
 )
 from models.demos.blackhole.qwen38_flash_next.ttnn.device_sampler import MAX_TOP_K
+from models.demos.blackhole.qwen38_flash_next.ttnn.early_pass import early_next_pass_from_env
 
 logger = logging.getLogger("vllm.qwen38_flash_next.mtp_batch")
 
@@ -335,6 +337,8 @@ class Qwen38MTPLaneDriver(Qwen38MTPDriver):
         run, offered = self.run, self.offered
         if self.sequence.failed or not self.sequence.active or self.chain.half is not None:
             return False
+        if self.drained_step is not None:
+            return False  # D42: a drained pass; the lane's own step takes it
         if run is None or offered is None or position != self.position or token != run.next_tokens[0]:
             return False
         drafts = tuple(int(value) for value in drafts)
@@ -346,7 +350,10 @@ class Qwen38MTPLaneDriver(Qwen38MTPDriver):
 
         if not self.batch_steppable(token, drafts, position):
             raise Qwen38ChatChainError(f"lane pass on {[token, *drafts]} at {position} is not a plain verify step")
-        self.session.committed.extend(self.run.rows)
+        if self.prelaunched:
+            self.prelaunched = False  # D42: the rows went to the session at the prelaunch (Qwen38MTPLanes.prelaunch)
+        else:
+            self.session.committed.extend(self.run.rows)
 
     def end_batch_step(self, record: Any, token: int, position: int) -> Qwen38MTPRun:
         try:
@@ -361,7 +368,7 @@ class Qwen38MTPLaneDriver(Qwen38MTPDriver):
     def drop(self) -> None:
         """The request's lane is released: nothing runs (the next import overwrites the lane)."""
 
-        self.run, self.offered = None, None
+        self.run, self.offered, self.prelaunched, self.drained_step = None, None, False, None
 
 
 @dataclass
@@ -553,6 +560,71 @@ class Qwen38MTPLanes:
             lane: drivers[lane].end_batch_step(records[lane], steps[lane][0], steps[lane][2]) for lane in steps
         }
 
+    # -- D42: the early next batch pass
+
+    @property
+    def prelaunched(self) -> tuple[int, ...] | None:
+        """The lanes of the prelaunched batch pass (None: none)."""
+
+        return getattr(self.ext, "batch_prelaunched", None)
+
+    def prelaunch_refusal(self, lanes: Sequence[int]) -> str | None:
+        """Why the next batch pass of ``lanes`` (every owned lane, each after a batch verify pass) cannot be
+        prelaunched now (None: it can)."""
+
+        lanes = sorted(int(lane) for lane in lanes)
+        if self.failed or not hasattr(self.ext, "prelaunch_batch"):
+            return "lanes"
+        if lanes != self.active_lanes():
+            return "lane set"
+        for lane in lanes:
+            driver = self.owners[lane].driver
+            if driver.sequence.failed or not driver.sequence.active or driver.half is not None:
+                return "pass loop state"
+            if driver.run is None or driver.offered is not None or driver.prelaunched or driver.drained_step is not None:
+                return "pass loop state"
+            if not driver.pass_fits(driver.position):
+                return "no room"
+        return self.ext.prelaunch_refusal(lanes)
+
+    def prelaunch(self, lanes: Sequence[int]) -> None:
+        """The next batch pass's first part now (``Qwen38ChainMTPLanes.prelaunch_batch``); each lane's last pass rows
+        go to its session first, as ``begin_batch_step`` does."""
+
+        lanes = sorted(int(lane) for lane in lanes)
+        why = self.prelaunch_refusal(lanes)
+        if why is not None:
+            raise Qwen38ChatChainError(f"lanes {lanes}: the next batch pass cannot be prelaunched: {why}")
+        drivers = [self.owners[lane].driver for lane in lanes]
+        try:
+            for driver in drivers:
+                driver.session.committed.extend(driver.run.rows)
+                driver.prelaunched = True
+            self.ext.prelaunch_batch(lanes)
+        except BaseException:
+            self.failed = True
+            for driver in drivers:
+                driver.sequence.failed = True
+            raise
+
+    def drain(self) -> list[int]:
+        """The prelaunched batch pass completed (``drain_batch``): each lane holds it as a drained pass that its own
+        step on that block takes (``Qwen38MTPDriver.drained_step``). Returns the lanes drained."""
+
+        lanes = self.prelaunched
+        if lanes is None:
+            return []
+        try:
+            records = self.ext.drain_batch()
+            for lane in lanes:
+                driver = self.owners[lane].driver
+                driver.prelaunched = False
+                driver.adopt_drained(records[lane], driver.run.next_tokens[0], len(driver.session.committed))
+        except BaseException:
+            self.failed = True
+            raise
+        return list(lanes)
+
     def head_batch(
         self, steps: dict[int, tuple[int, Sequence[int], int]], *, gather: bool = True
     ) -> dict[int, Any] | None:
@@ -620,6 +692,8 @@ class Qwen38MTPLanes:
         lane = self.lane_of(slot)
         if lane is None:
             return None
+        if self.prelaunched is not None and not self.failed:
+            self.drain()  # D42: the batch pass's other lanes keep their pass
         owner = self.owners[lane]
         self.owners[lane] = None
         self.slot_lane[slot] = None
@@ -664,6 +738,11 @@ class Qwen38MTPBatchForCausalLM(Qwen38ForCausalLM):
         sequence.defer_alignment = False
         self.lanes = Qwen38MTPLanes(lane_device if lane_device is not None else lanes, drafts=self.mtp_depth())
         self.tt_supported_decode_batch_sizes = [self.lanes.lanes]
+        # D42: the plugin's early_next_pass gate on each batch verify (QWEN38_EARLY_NEXT_PASS: on at TP2)
+        self.early_next_pass = early_next_pass_from_env()
+        self.early: Counter = Counter()
+        if self.early_next_pass:
+            self.model_capabilities = {**self.model_capabilities, "supports_early_next_pass": True}
         # Sampled rows (top_k in [1, 32]) are the server's host loop and the host-decided split verify, as at B=1.
         if self.settings is None or self.settings.device_sampler:
             self.model_capabilities["max_device_top_k"] = MAX_TOP_K
@@ -738,6 +817,9 @@ class Qwen38MTPBatchForCausalLM(Qwen38ForCausalLM):
         """Each row's history through the chain's single stream, its first token (or logits) from the chain, then
         the chain's state copied into a free lane for slot ``empty_slots[r]``."""
 
+        if self.lanes.prelaunched is not None and not self.lanes.failed:
+            self.early["drained_prefill"] += 1
+            self.lanes.drain()  # D42: a request that arrived after the gate answered
         if tokens.dim() != 2 or not 1 <= tokens.shape[0] <= self.lanes.lanes:
             raise Qwen38VLLMError(f"prefill tokens must be [rows <= {self.lanes.lanes}, T], got {tuple(tokens.shape)}")
         if kwargs.get("stage_inputs") is not None:
@@ -947,6 +1029,7 @@ class Qwen38MTPBatchForCausalLM(Qwen38ForCausalLM):
         """An ordinary decode (``[R, 1]``) or a verify (``[R, 1 + K]``) of the R slot rows: each live row is its lane's
         B=1 pass (or its half pass on a host-sampled step); rows with position -1 are inactive."""
 
+        gate = kwargs.pop("early_next_pass", None)
         spec_mode = kwargs.pop("spec_mode", None)
         num_valid_drafts = kwargs.pop("num_valid_drafts", None)
         accepted_counts = kwargs.pop("accepted_counts", None)
@@ -997,6 +1080,10 @@ class Qwen38MTPBatchForCausalLM(Qwen38ForCausalLM):
         for row in live:
             if kinds[row] == "sampled":  # D28: a penalized request's output start from vLLM's output tokens
                 sync_output_start(owners[row].request, positions[row], output_tokens, row, last_token=block[row][0])
+        resuming = self._resumes_prelaunched(owners, block, positions, valid, kinds, live, spec_mode, spec_logprobs)
+        if self.lanes.prelaunched is not None and not resuming:
+            self.early["drained_steps"] += 1
+            self.lanes.drain()
         if self.paged:
             if page_table is None:
                 raise Qwen38VLLMError("a paged batched decode without vLLM's block table")
@@ -1007,7 +1094,8 @@ class Qwen38MTPBatchForCausalLM(Qwen38ForCausalLM):
                     raise Qwen38VLLMError(f"decode row {row} has no block table row")
                 # the pass writes the consumed token's row and the verified drafts' rows (vLLM's slots)
                 written = 1 + (valid[row] if spec_mode is not None else 0)
-                self.lanes.sync_blocks(row, ids, positions[row], written)
+                if self.lanes.sync_blocks(row, ids, positions[row], written) and resuming:
+                    self.early["table_after_prefix"] += 1  # past the prefix's rows (_early_refusal's margin)
                 if not chain_alive and self.chain_blocks and set(ids) & set(self.chain_blocks):
                     self.chain_blocks_clobbered = True
         self._note_trace_mode(enable_trace)
@@ -1047,6 +1135,10 @@ class Qwen38MTPBatchForCausalLM(Qwen38ForCausalLM):
             self.counters["verify_steps"] += 1
             argmax = torch.full((rows, width), PLACEHOLDER_TOKEN_ID, dtype=torch.int32)
             batched = self._verify_batch(owners, block, positions, valid, kinds, live)
+            if batched is not None:
+                self._maybe_prelaunch(gate, owners, kinds, live, batched)
+            elif gate is not None:
+                self.early["fallback:not a batch pass"] += 1
             for row in live:
                 if batched is not None:
                     emitted = batched[row]
@@ -1061,6 +1153,65 @@ class Qwen38MTPBatchForCausalLM(Qwen38ForCausalLM):
         except BaseException:
             self.lanes.failed = True
             raise
+
+    # -- D42: the early next batch pass
+
+    def _resumes_prelaunched(self, owners, block, positions, valid, kinds, live, spec_mode, spec_logprobs) -> bool:
+        """Whether this step is the batch verify the prelaunched batch pass started (else it is drained first)."""
+
+        lanes = self.lanes.prelaunched
+        if lanes is None:
+            return False
+        if spec_mode != ACCEPT_MODE or spec_logprobs is not None or sorted(owners[row].lane for row in live) != list(
+            lanes
+        ):
+            return False
+        for row in live:
+            driver = owners[row].driver
+            run = driver.run
+            if valid[row] != driver.drafts or (kinds[row] == "sampled") != driver.sampled:
+                return False
+            if positions[row] != driver.position or tuple(block[row]) != (run.next_tokens[0], *(driver.offered or ())):
+                return False
+        return True
+
+    def _early_refusal(self, owners, kinds, live) -> str | None:
+        """The adapter's own conditions for prelaunching the next batch pass (None: it may)."""
+
+        lanes = [owners[row].lane for row in live]
+        for row in live:
+            owner = owners[row]
+            if kinds[row] == "sampled":
+                loop = self.lanes.ext.lane(owner.lane).mtp.chain if hasattr(self.lanes.ext, "lane") else None
+                if loop is None or loop.spec_planner is None:
+                    return "host decision"
+                if owner.request is None or getattr(owner.request.parameters, "penalizes", False):
+                    return "penalized"
+            if self.paged:
+                # the next pass's rows and vLLM's lookahead inside the lane's synced blocks (as at B=1)
+                driver = owner.driver
+                page_size = self.lanes.paging.page_size
+                if -(-(driver.position + 2 * (driver.drafts + 1)) // page_size) > len(owner.block_ids):
+                    return "page block"
+        return self.lanes.prelaunch_refusal(lanes)
+
+    def _maybe_prelaunch(self, gate, owners, kinds, live, emitted) -> None:
+        """After a batch verify pass: the next batch pass's first part now, when the plugin's gate and the adapter
+        agree."""
+
+        if gate is None:
+            return
+        if not self.early_next_pass:
+            self.early["off"] += 1
+            return
+        why = self._early_refusal(owners, kinds, live)
+        if why is None:
+            why = gate({row: emitted[row] for row in live})
+        if why is not None:
+            self.early[f"fallback:{why}"] += 1
+            return
+        self.lanes.prelaunch([owners[row].lane for row in live])
+        self.early["early"] += 1
 
     def _complete_pending_batch(self, owners, block, positions, live) -> None:
         """A batch half pass whose proposal never came (W35): its tail with the verdicts this step's rows imply (each
@@ -1301,7 +1452,7 @@ class Qwen38MTPBatchForCausalLM(Qwen38ForCausalLM):
         token, drafts = int(block[0]), [int(value) for value in block[1 : valid + 1]]
         started = owner.timing.start()
         if valid:
-            if driver.half is not None or driver.run is None or driver.offered is None:
+            if driver.half is not None or driver.run is None or (driver.offered is None and driver.drained_step is None):
                 raise Qwen38VLLMError(f"a verify of {valid} drafts lane {owner.lane} never offered")
             if (kind == "sampled") != driver.sampled:
                 raise Qwen38VLLMError(
@@ -1454,7 +1605,10 @@ class Qwen38MTPBatchForCausalLM(Qwen38ForCausalLM):
         dump = os.environ.get(MTP_ROWS_DUMP_ENV)
         if dump:
             self._dump_mtp_rows(int(slot), dump)
-        owner = self.lanes.release(int(slot))
+        owner = self.lanes.release(int(slot))  # D42: drains a prelaunched batch pass first
+        if self.early:
+            logger.info("qwen38 early next pass (lanes): %s", dict(sorted(self.early.items())))
+            self.early = Counter()
         if owner is not None:
             summary = owner.timing.summary()
             summary.update(
@@ -1506,6 +1660,11 @@ class Qwen38MTPBatchForCausalLM(Qwen38ForCausalLM):
     def release_persistent_capture(self) -> None:
         if self.closed:
             return
+        if self.lanes.prelaunched is not None and not self.lanes.failed:
+            try:
+                self.lanes.drain()
+            except BaseException:
+                logger.exception("qwen38: draining the prelaunched batch pass failed before the chain close")
         if self.lanes.failed:
             self.sequence.failed = True
         super().release_persistent_capture()

@@ -3585,6 +3585,8 @@ class Qwen38TTNNMTPChain:
         self.draft_sampler = verify.split.draft_sampler if traces.split and verify.split is not None else None
         self.draft_proposal: Any = None
         self.draft_mismatches = 0  # sampled drafts the host law did not predict (never expected)
+        # D42: the next pass prelaunched (``prelaunch``): (tokens, segments, form, plan, pending cut); ``step`` resumes it
+        self._prelaunched: tuple[Any, ...] | None = None
 
     def _require_room(self) -> None:
         if self.finished:
@@ -3615,11 +3617,35 @@ class Qwen38TTNNMTPChain:
 
         self.draft_proposal = None
 
-    def _finish_pass(self, tokens: Sequence[int], segments: dict[str, int]) -> Qwen38TTNNMTPPassRecord:
+    def _finish_pass(
+        self, tokens: Sequence[int], segments: dict[str, int], resumed: tuple[str, Any, Any] | None = None
+    ) -> Qwen38TTNNMTPPassRecord:
+        """The pass from its verify launch on. ``resumed`` (D42, ``prelaunch``): ``(form, plan, pending)``, the verify (or
+        head) already launched up to its first host-routed cut (and the plan / control row written): the cut is serviced,
+        the launch completed, and the pass goes on from there."""
+
         launch, form = (self.replay, "replay") if self.enqueue is None else (self.enqueue, "enqueue")
         decision = plan = None
         early_reader = self.early_reader
-        if self.traces.device_sampled:
+        if resumed is not None:
+            from models.demos.blackhole.qwen38_flash_next.ttnn import early_pass
+
+            resumed_form, plan, pending = resumed
+            self._timed(segments, f"{resumed_form}_resume", lambda: early_pass.resume_prefix(pending))
+            if resumed_form == "verify":
+                if early_reader is not None:
+                    early_reader.verify_launched()
+            elif plan is not None:
+                self._timed(segments, f"verify_accept_{form}", lambda: launch(self.traces.verify_accept))
+                self._timed(segments, f"verify_tail_{form}", lambda: launch(self.traces.verify_tail))
+            else:
+                head = self._timed(
+                    segments, "head_readback", lambda: read_verify_head(self.head_output, rows=self.verify.rows)
+                )
+                decision = self._timed(segments, "decision", lambda: self.decide_pass(tokens, head))
+                self._timed(segments, "decision_write", lambda: write_verify_decision(self.model, self.verify, decision))
+                self._timed(segments, f"verify_tail_{form}", lambda: launch(self.traces.verify_tail))
+        elif self.traces.device_sampled:
             # The device decides: the hook writes the pass's uniforms, one launch runs the head, the accept program
             # and the tail; no host stop, no decision writes (the program wrote the split's buffers).
             if self.before_verify_sampled is not None:
@@ -3796,6 +3822,10 @@ class Qwen38TTNNMTPChain:
 
         if not self.records:
             raise RuntimeError("bootstrap the chain first")
+        if self._prelaunched is not None:
+            tokens, segments, resumed_form, plan, pending = self._prelaunched
+            self._prelaunched = None
+            return self._finish_pass(tokens, segments, resumed=(resumed_form, plan, pending))
         self._require_room()
         segments: dict[str, int] = {}
         tokens = self.next_tokens
@@ -3819,6 +3849,66 @@ class Qwen38TTNNMTPChain:
         if self.commit_queue is not None:
             self._timed(segments, "commit_wait", self.commit_queue.wait_committed)  # the verify's fence
         return self._finish_pass(tokens, segments)
+
+    @property
+    def prelaunched(self) -> bool:
+        """D42: the next pass was prelaunched and :meth:`step` resumes it."""
+
+        return self._prelaunched is not None
+
+    def prelaunch_refusal(self) -> str | None:
+        """Why :meth:`prelaunch` would not run (None: it can): the forms it serves are the pipelined fused verify and
+        the split verify (device- or host-decided), without the commit queue or the early rows reader."""
+
+        if not self.records:
+            return "not bootstrapped"
+        if self._prelaunched is not None:
+            return "already prelaunched"
+        if self.finished:
+            return "finished"
+        if self.enqueue is None:
+            return "not pipelined"
+        if self.commit_queue is not None or self.early_reader is not None:
+            return "commit queue or early rows reader"
+        if self.traces.device_sampled:
+            return "device-sampled form"
+        if self.traces.commit is None:
+            return "no commit trace"
+        if not verify_pass_fits(self.position, self.model.allocated_context):
+            return "no room"
+        return None
+
+    def prelaunch(self) -> None:
+        """D42: the first part of the next :meth:`step` now: the commit enqueued, the PLE rows written, the plan and its
+        control row (the device-decided split), and the verify (fused) or head (split) launched up to its first
+        host-routed cut (``early_pass.launch_prefix``: the replayer's pass boundary first). The same host and device
+        work in the same order as :meth:`step`'s; the next :meth:`step` resumes from the cut."""
+
+        from models.demos.blackhole.qwen38_flash_next.ttnn import early_pass
+
+        why = self.prelaunch_refusal()
+        if why is not None:
+            raise RuntimeError(f"the next pass cannot be prelaunched: {why}")
+        segments: dict[str, int] = {}
+        tokens = self.next_tokens
+        self._early_rows = None
+        self._timed(segments, "commit_enqueue", lambda: self.enqueue(self.traces.commit))
+        self._timed(segments, "ple_rows", lambda: write_verify_ple_rows(self.model, self.verify, tokens))
+        plan = None
+        if not self.traces.split:
+            form = "verify"
+            trace = self.traces.verify_catch_up if self.traces.commit is None else self.traces.verify_first
+        else:
+            form = "verify_head"
+            trace = self.traces.verify_head
+            if self.spec_planner is not None:
+                plan = self._timed(
+                    segments, "plan", lambda: self.spec_planner.plan(list(tokens), self.draft_proposal, self.q_source)
+                )
+            if plan is not None:
+                self._timed(segments, "control_write", lambda: write_spec_control(self.model, self.verify, plan))
+        pending = self._timed(segments, f"{form}_prefix", lambda: early_pass.launch_prefix(trace, self.enqueue))
+        self._prelaunched = (tokens, segments, form, plan, pending)
 
     def run(self, max_new_tokens: int, *, bootstrap_drafts: Sequence[int]) -> list[int]:
         """Bootstrap, then pass after pass until ``max_new_tokens`` ids are emitted, EOS, or the cache is full."""

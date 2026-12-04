@@ -61,6 +61,7 @@ from __future__ import annotations
 
 import logging
 import time
+from collections import Counter
 from dataclasses import dataclass, field
 from functools import partial
 from typing import Any, Callable, Sequence
@@ -81,6 +82,7 @@ from models.demos.blackhole.qwen38_flash_next.tools.qwen38_vllm import (
 )
 from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import TP_SIZE
 from models.demos.blackhole.qwen38_flash_next.ttnn.device_sampler import MAX_TOP_K
+from models.demos.blackhole.qwen38_flash_next.ttnn.early_pass import early_next_pass_from_env
 
 logger = logging.getLogger("vllm.qwen38_flash_next.mtp")
 
@@ -227,6 +229,12 @@ class Qwen38MTPDriver:
     proposals_seen: int = 0
     stats: Qwen38MTPStats = field(default_factory=Qwen38MTPStats)
     clock: Any = field(default=time.perf_counter)
+    # D42: the next pass is prelaunched (its commit of ``run``'s rows enqueued, ``session.committed`` extended by them)
+    prelaunched: bool = False
+    # D42: a drained prelaunched pass the plugin has not stepped on yet: its (token, drafts, position); the step on
+    # exactly that block takes the pass (``run``) without running anything
+    drained_step: tuple | None = None
+    early: Counter = field(default_factory=Counter)  # early next pass counts (logged apart from the MTP stats)
 
     @property
     def session(self) -> Any:
@@ -241,7 +249,7 @@ class Qwen38MTPDriver:
         """The position of the next token the device consumes (the plugin's column-0 position)."""
 
         committed = len(self.session.committed)
-        return committed if self.run is None else committed + len(self.run.rows)
+        return committed if self.run is None or self.prelaunched else committed + len(self.run.rows)
 
     def pass_fits(self, position: int) -> bool:
         return bool(self.chain.mtp_pass_fits(position))
@@ -311,6 +319,16 @@ class Qwen38MTPDriver:
         """One pass on the verify block ``[token, *drafts]``: the block must be the offered one (a prefix of it)."""
 
         self._require_live()
+        if self.drained_step is not None:
+            # D42: the pass this block asks for already ran (drained); it is the pending pass
+            drafts = tuple(int(value) for value in drafts)
+            if (token, drafts, position) != self.drained_step:
+                raise Qwen38ChatChainError(
+                    f"verify block {[token, *drafts]} at {position} is not the drained pass's {self.drained_step}"
+                )
+            self.drained_step = None
+            self.stats.passes += 1
+            return self.run
         run, offered = self.run, self.offered
         if run is None or offered is None:
             raise Qwen38ChatChainError(
@@ -318,6 +336,13 @@ class Qwen38MTPDriver:
                 f"config --speculative-config '{SPECULATIVE_CONFIG}'"
             )
         drafts = tuple(int(value) for value in drafts)
+        if self.prelaunched and (
+            token != run.next_tokens[0] or drafts != offered or position != self.position
+        ):
+            self.drain()  # D42: never leave a prelaunched pass outstanding
+            raise Qwen38ChatChainError(
+                f"verify block {[token, *drafts]} at {position} is not the prelaunched pass {list(run.next_tokens)}"
+            )
         if token != run.next_tokens[0] or drafts != offered[: len(drafts)]:
             raise Qwen38ChatChainError(
                 f"verify block {[token, *drafts]} is not the device's next pass {list(run.next_tokens)}"
@@ -325,9 +350,13 @@ class Qwen38MTPDriver:
         if position != self.position:
             raise Qwen38ChatChainError(f"runner position {position} vs device position {self.position}")
         try:
-            # The previous pass's rows are committed first, as the server's loop does: a sampled pass's decision
-            # reads session.committed as the history before its row 0.
-            self.session.committed.extend(run.rows)
+            if self.prelaunched:
+                # D42: the commit and the first part of this pass were enqueued at the last pass's end (prelaunch)
+                self.prelaunched = False
+            else:
+                # The previous pass's rows are committed first, as the server's loop does: a sampled pass's decision
+                # reads session.committed as the history before its row 0.
+                self.session.committed.extend(run.rows)
             with self.chain.loop_guard():
                 record = self.chain.mtp_step()  # commits the previous pass's rows, then verify + draft
             self.run = self._run_from(record, token, position)
@@ -338,6 +367,61 @@ class Qwen38MTPDriver:
         self.stats.passes += 1
         return self.run
 
+    def prelaunch_refusal(self) -> str | None:
+        """D42: why the next pass cannot be prelaunched now (None: it can): after a verify pass (not a bootstrap: its
+        placeholder drafts can match, so the plugin may commit fewer rows), before the proposal."""
+
+        if self.sequence.failed or not self.sequence.active:
+            return "sequence"
+        if self.run is None or self.offered is not None or self.prelaunched or self.drained_step is not None:
+            return "pass loop state"
+        if not self.pass_fits(self.position):
+            return "no room"
+        return self.chain.mtp_prelaunch_refusal()
+
+    def prelaunch(self) -> None:
+        """D42: the next pass's commit and first part now, before the plugin's between-step work. The caller (the
+        adapter, on the plugin's gate) guarantees the plugin commits all of ``run``'s rows and steps on its next
+        tokens; ``propose`` refuses anything else."""
+
+        why = self.prelaunch_refusal()
+        if why is not None:
+            raise Qwen38ChatChainError(f"the next pass cannot be prelaunched: {why}")
+        try:
+            self.session.committed.extend(self.run.rows)  # as step() does first (the planner reads the history)
+            self.prelaunched = True
+            with self.chain.loop_guard():
+                self.chain.mtp_prelaunch()
+        except BaseException:
+            self.sequence.failed = True
+            raise
+
+    def drain(self) -> None:
+        """D42: a prelaunched pass the plugin will not step on (a release, a prefill, a mismatch): run it to its
+        readback now; it becomes the pending pass (as if the plugin had stepped on it and the request ended)."""
+
+        if not self.prelaunched:
+            return
+        run = self.run
+        token, position = run.next_tokens[0], len(self.session.committed)
+        try:
+            self.prelaunched = False
+            with self.chain.loop_guard():
+                record = self.chain.mtp_step()
+            self.adopt_drained(record, token, position)
+        except BaseException:
+            self.sequence.failed = True
+            raise
+
+    def adopt_drained(self, record: Any, token: int, position: int) -> None:
+        """D42: the drained pass becomes the pending pass; the plugin's step on its block (if one comes) takes it.
+        ``stats.passes`` counts it only then."""
+
+        self.drained_step = (int(token), tuple(self.offered or ()), int(position))
+        self.run = self._run_from(record, token, position)
+        self.offered = None
+        self.early["drained"] += 1
+
     def settle(self, rows: int, *, consume_next: bool = False) -> None:
         """Verify mode -> 1-row mode: commit ``rows`` of the last pass (fewer than accepted roll the rest back) and
         leave the row as the server's ``_mtp_settle`` does: the model's next token unconsumed, or (``consume_next``,
@@ -346,6 +430,9 @@ class Qwen38MTPDriver:
         run = self.run
         if run is None:
             return
+        if self.prelaunched:
+            raise Qwen38ChatChainError("settle with a prelaunched pass: drain it first (D42)")
+        self.drained_step = None
         if not 1 <= rows <= len(run.rows) or (consume_next and rows != len(run.rows)):
             raise Qwen38ChatChainError(f"settle {rows} rows (consume {consume_next}) of a {len(run.rows)}-row pass")
         started = self.clock()
@@ -374,6 +461,7 @@ class Qwen38MTPDriver:
         not repeat the pass's first row commits that row and leaves the prefix rule to restore or reset. Returns the
         rows committed (None: nothing was pending)."""
 
+        self.drain()
         run = self.run
         if run is None:
             return None
@@ -422,6 +510,12 @@ class Qwen38MTPDriver:
                 raise Qwen38ChatChainError(
                     f"committed {list(committed_tokens[:count])} vs the pass's emitted {list(run.emitted)}"
                 )
+            if self.prelaunched and count != len(run.rows):
+                # The prelaunched pass already enqueued the commit of every row: the gate promised all of them.
+                self.sequence.failed = True
+                raise Qwen38ChatChainError(
+                    f"the plugin committed {count} of a prelaunched pass's {len(run.rows)} rows (D42 gate violated)"
+                )
             if count < len(run.rows):
                 self.stats.rollbacks += 1
                 self.stats.declined += 1
@@ -441,9 +535,11 @@ class Qwen38MTPDriver:
     def close(self) -> None:
         """Before the chain closes: back to the 1-row mode (one row committed), skipped after a failed device call."""
 
+        if self.prelaunched and not self.sequence.failed:
+            self.drain()
         if self.run is not None and not self.sequence.failed:
             self.settle(1)
-        self.run, self.offered = None, None
+        self.run, self.offered, self.prelaunched, self.drained_step = None, None, False, None
 
 
 def _rows(value: Any, name: str, width: int) -> list[int]:
@@ -466,6 +562,10 @@ class Qwen38MTPForCausalLM(Qwen38ForCausalLM):
     ) -> None:
         super().__init__(sequence, vllm_config=vllm_config, prefix=prefix, **kwargs)
         self.mtp = Qwen38MTPDriver(sequence, drafts=self.mtp_depth())
+        # D42: the plugin's early_next_pass gate on each argmax_ids verify (QWEN38_EARLY_NEXT_PASS: on at TP2)
+        self.early_next_pass = early_next_pass_from_env()
+        if self.early_next_pass:
+            self.model_capabilities = {**self.model_capabilities, "supports_early_next_pass": True}
         # The MTP chain has no device sampler (the base then declares 0), yet its sampled rows are the server's: the
         # host loop on the candidate row, the passes decided on the host (module docstring). top_k in [1, 32] routes
         # them here; QWEN38_VLLM_DEVICE_SAMPLER=0 keeps every sampled row on vLLM's host sampler instead.
@@ -494,13 +594,24 @@ class Qwen38MTPForCausalLM(Qwen38ForCausalLM):
         """Settle the last request's pending pass against this history, then the base prefill."""
 
         end = _first(prompt_lens, "prompt_lens")
+        self._drain_early()
         if tokens.dim() == 2 and tokens.shape[0] == 1 and 0 < end <= tokens.shape[1] and not self.sequence.failed:
             self.mtp.settle_for_prompt(tokens[0, :end].tolist())
         self.mtp.stats = Qwen38MTPStats()
+        self.mtp.early = Counter()
         return super().prefill_forward(tokens=tokens, prompt_lens=prompt_lens, **kwargs)
 
     def decode_forward(self, *, tokens: torch.Tensor, start_pos: Any, **kwargs: Any) -> Any:
+        gate = kwargs.pop("early_next_pass", None)
+        spec_mode = kwargs.get("spec_mode")
+        if self.mtp.prelaunched and spec_mode is None:
+            self._drain_early()  # D42: only a verify resumes a prelaunched pass
+        paged = self.paged_chain if self.mtp.prelaunched else None
+        writes = None if paged is None else paged.page_table.writes
         self._sync_page_table(kwargs.get("page_table"))  # M4 W16b: before any pass writes the pools
+        if writes is not None and paged.page_table.writes != writes:
+            # D42: the prelaunch's margin (_early_refusal) keeps the rows the prefix touched in blocks it already had
+            self.mtp.early["table_after_prefix"] += 1
         spec_mode = kwargs.pop("spec_mode", None)
         num_valid_drafts = kwargs.pop("num_valid_drafts", None)
         accepted_counts = kwargs.pop("accepted_counts", None)
@@ -520,7 +631,53 @@ class Qwen38MTPForCausalLM(Qwen38ForCausalLM):
                 )
         if spec_mode is None:
             return self._ordinary_decode(tokens, start_pos, kind, accepted_counts, kwargs)
-        return self._verify(tokens, start_pos, num_valid_drafts, accepted_counts, spec_mode, kind, kwargs)
+        return self._verify(tokens, start_pos, num_valid_drafts, accepted_counts, spec_mode, kind, kwargs, gate)
+
+    # -- D42: the early next pass --------------------------------------------------------------------------------
+
+    def _drain_early(self) -> None:
+        """A prelaunched pass the plugin will not step on: run it to its readback (``Qwen38MTPDriver.drain``)."""
+
+        if self.mtp.prelaunched and not self.sequence.failed:
+            self.mtp.drain()
+
+    def _early_refusal(self, kind: str) -> str | None:
+        """The adapter's own conditions for prelaunching the next pass (None: it may)."""
+
+        driver = self.mtp
+        if kind == "sampled":
+            mtp = getattr(driver.chain, "mtp", None)
+            if mtp is None or mtp.chain is None or mtp.chain.spec_planner is None:
+                return "host decision"
+            request = self.sequence.sampling_request
+            if request is None or getattr(request.parameters, "penalizes", False):
+                return "penalized"
+        paged = self.paged_chain
+        if paged is not None:
+            # the next pass's rows and vLLM's lookahead stay inside the blocks synced now: the next step's sync then
+            # writes no block the prelaunched prefix depends on (a block vLLM adds lies past its rows)
+            page_size = paged.paging.page_size
+            if -(-(driver.position + 2 * (driver.drafts + 1)) // page_size) > len(paged.page_table.block_ids):
+                return "page block"
+        return driver.prelaunch_refusal()
+
+    def _maybe_prelaunch(self, gate: Callable[..., Any] | None, kind: str, run: Qwen38MTPRun) -> None:
+        """After a verify pass: the next pass's first part now, when the plugin's gate and the adapter agree."""
+
+        early = self.mtp.early
+        if gate is None:
+            return
+        if not self.early_next_pass:
+            early["off"] += 1
+            return
+        why = self._early_refusal(kind)
+        if why is None:
+            why = gate({0: run.emitted})
+        if why is not None:
+            early[f"fallback:{why}"] += 1
+            return
+        self.mtp.prelaunch()
+        early["early"] += 1
 
     def _decide(self, kind: str) -> Callable[..., Any] | None:
         """The pass loop's decision for this request: None (greedy: the fused verify decides on the device) or the
@@ -569,7 +726,7 @@ class Qwen38MTPForCausalLM(Qwen38ForCausalLM):
         driver.stats.one_row_steps += 1
         return super().decode_forward(tokens=tokens, start_pos=start_pos, **kwargs)
 
-    def _verify(self, tokens, start_pos, num_valid_drafts, accepted_counts, spec_mode, kind, kwargs) -> Any:
+    def _verify(self, tokens, start_pos, num_valid_drafts, accepted_counts, spec_mode, kind, kwargs, gate=None) -> Any:
         types = spec_types()
         driver = self.mtp
         width = driver.drafts + 1
@@ -590,12 +747,14 @@ class Qwen38MTPForCausalLM(Qwen38ForCausalLM):
             raise Qwen38VLLMError(f"verify positions {positions} are not consecutive over {valid} drafts")
         token, position, drafts = block[0], positions[0], block[1 : valid + 1]
         started = self.timing.start()
+        stepped = False
         if driver.run is not None:
             if (kind == "sampled") != driver.sampled:
                 raise Qwen38VLLMError(
                     f"a {kind} verify of a pass loop entered {'sampled' if driver.sampled else 'greedy'}"
                 )
             run = driver.step(token, drafts, position)
+            stepped = True
         elif valid:
             raise Qwen38VLLMError(f"a verify of {valid} drafts in the 1-row mode (none was offered)")
         elif driver.pass_fits(position):
@@ -611,6 +770,8 @@ class Qwen38MTPForCausalLM(Qwen38ForCausalLM):
             argmax[0, 0] = first
             return types.VerifyOutput(spec_mode=ACCEPT_MODE, argmax_ids=argmax)
         self.timing.step_done(started)
+        if stepped:
+            self._maybe_prelaunch(gate, kind, run)
         # The pass's decision [d_1 .. d_a, t'], then PLACEHOLDER_TOKEN_ID: the walk stops at t', which never equals
         # the draft it replaced (greedy: the argmax that rejected it; sampled: x*, drawn with that draft excluded).
         argmax = torch.full((1, width), PLACEHOLDER_TOKEN_ID, dtype=torch.int32)
@@ -694,6 +855,10 @@ class Qwen38MTPForCausalLM(Qwen38ForCausalLM):
     def release_request(self, slot: int) -> None:
         """The request ended: its last pass stays pending until the next prefill settles it (module docstring)."""
 
+        self._drain_early()  # D42: an abort that reached the engine after the gate answered
+        if self.mtp.early:
+            logger.info("qwen38 early next pass: %s", dict(sorted(self.mtp.early.items())))
+            self.mtp.early = Counter()
         if self.timing.last_return is not None:
             request = self.sequence.sampling_request
             if request is not None and request.mtp_drafting == "drafted":

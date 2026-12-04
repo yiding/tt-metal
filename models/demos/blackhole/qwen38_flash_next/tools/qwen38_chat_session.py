@@ -2624,12 +2624,34 @@ class Qwen38TracedChain:
             raise Qwen38ChatChainError("the MTP pass loop is not active")
         return self.mtp.record(self.mtp.chain.step())
 
+    def mtp_prelaunch_refusal(self) -> str | None:
+        """D42: why the next pass cannot be prelaunched (None: it can)."""
+
+        if self.mtp is None or self.mtp.chain is None:
+            return "the MTP pass loop is not active"
+        if self.mtp.eager_bodies is not None:
+            return "eager bodies"
+        return self.mtp.chain.prelaunch_refusal()
+
+    def mtp_prelaunch(self) -> None:
+        """D42: the next pass's first part now (``mtp_v2.Qwen38TTNNMTPChain.prelaunch``); :meth:`mtp_step` resumes it."""
+
+        if self.mtp.chain is None:
+            raise Qwen38ChatChainError("the MTP pass loop is not active")
+        self.mtp.chain.prelaunch()
+
+    @property
+    def mtp_prelaunched(self) -> bool:
+        return self.mtp is not None and getattr(self.mtp.chain, "prelaunched", False)
+
     def mtp_leave(self, *, position: int, committed_rows: int) -> tuple[int, int] | None:
         """Commit ``committed_rows`` of the last pass (its commit trace) and rebuild the 1-row buffers at ``position``."""
 
         mtp = self.mtp
         if mtp.chain is None:
             raise Qwen38ChatChainError("the MTP pass loop is not active")
+        if getattr(mtp.chain, "prelaunched", False):
+            raise Qwen38ChatChainError("leaving the pass loop with a prelaunched pass: drain it first (D42)")
         mtp.chain = None
         mtp.step_written = False
         if mtp.eager_bodies is not None:

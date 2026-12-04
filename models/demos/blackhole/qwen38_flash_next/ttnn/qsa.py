@@ -382,6 +382,11 @@ PAGED_ROWS_SELECTION_FUSED_ROWS = (CHUNK_ROWS, LONG_CHUNK_ROWS)
 # U6 (MTP): the verify rows' main tail program (qsa_rows main_tail_rows) has TP4's KV stage only; at TP2 / TP1 the
 # MTP verify body keeps the composed projections and packed KV write.
 ROWS_MAIN_TAIL_FUSED = TP_SIZE == 4
+# D40 step A (D38 option A): the verify form's score gather / merge, top-k and selection run on the R live rows only
+# (rows past R never reach the gather, the merge, the selection or sparse_sdpa's index slice). Bitwise: the gather
+# moves bytes, and the merge and the selection are per-row programs (tests/test_qsa_block_device.py per row). The R-row
+# block mask is cut once per pass in derive_qsa_verify_inputs. QWEN38_QSA_LIVE_ROWS=0: the 32-row form.
+QSA_LIVE_ROWS = os.environ.get("QWEN38_QSA_LIVE_ROWS", "1") != "0"
 
 MAX_CONTEXT = 262144
 MAX_COMPRESSED_BLOCKS = MAX_CONTEXT // COMPRESS_RATIO
@@ -3045,10 +3050,14 @@ class Qwen38TTNNQSAVerifyInputs:
     rows_u32: Any = None
     rows: int = CHUNK_ROWS  # R, the pass's live rows (host constant of the verify constants); rows past R are padding
     paged: bool = False  # M4 W16b: kv_read_indices are pool rows through the chain's page table
+    # D40 A (QSA_LIVE_ROWS): the chunk's block mask cut to its R live rows, BF16 ROW_MAJOR [1, 1, R, blocks]; None
+    # when the live-row score does not serve (R = 32, no collective, or no 32-row mask)
+    live_neg_mask: Any = None
 
     def deallocate(self) -> None:
         self.chunk.deallocate()
         _deallocate(
+            self.live_neg_mask,
             self.kv_block_start_next,
             self.kv_read_row,
             self.stage_keep,
@@ -3194,7 +3203,12 @@ def derive_qsa_verify_inputs(
         chunk.deallocate()
         _deallocate(*allocated)
         raise
+    live_neg_mask = None
+    if QSA_LIVE_ROWS and TP_COLLECTIVES and verify.rows < CHUNK_ROWS and chunk.indexer_neg_mask is not None:
+        blocks = _shape(chunk.indexer_neg_mask)[3]
+        live_neg_mask = ttnn.slice(chunk.indexer_neg_mask, (0, 0, 0, 0), (1, 1, verify.rows, blocks), memory_config=dram)
     inputs = Qwen38TTNNQSAVerifyInputs(
+        live_neg_mask=live_neg_mask,
         chunk=chunk,
         kv_block_start_next=kv_block_start_next,
         kv_read_indices=kv_read_indices,
@@ -5084,12 +5098,18 @@ class Qwen38TTNNQSA:
             query_live = ttnn.slice(
                 sparse_query, (0, 0, 0, 0), (1, _shape(sparse_query)[1], live_rows, KV_ROW_WIDTH), memory_config=dram
             )
-            indices_live = ttnn.slice(
-                sparse_indices, (0, 0, 0, 0), (1, 1, live_rows, SPARSE_INDEX_CAPACITY), memory_config=dram
+            live_indices_in = _shape(sparse_indices)[2] == live_rows  # QSA_LIVE_ROWS: the selection made live rows
+            indices_live = (
+                sparse_indices
+                if live_indices_in
+                else ttnn.slice(
+                    sparse_indices, (0, 0, 0, 0), (1, 1, live_rows, SPARSE_INDEX_CAPACITY), memory_config=dram
+                )
             )
             _deallocate(sparse_query)
             live_output = self._sparse_sdpa(query_live, packed_kv_cache, indices_live, role=role)
-            _deallocate(indices_live)
+            if not live_indices_in:
+                _deallocate(indices_live)
             sparse_output = ttnn.pad(
                 live_output, [(0, 0), (0, 0), (0, rows - live_rows), (0, 0)], 0.0, memory_config=dram
             )
@@ -6858,7 +6878,11 @@ class Qwen38TTNNQSA:
             _deallocate(row_sharded)
         _deallocate(rotated)
 
-    def _score_blocks_chunk(self, index_query, state: Qwen38TTNNQSAGenericState, chunk: Qwen38TTNNQSAChunkInputs):
+    def _score_blocks_chunk(
+        self, index_query, state: Qwen38TTNNQSAGenericState, chunk: Qwen38TTNNQSAChunkInputs, *, live_mask=None
+    ):
+        if live_mask is not None:
+            return self._score_blocks_live(index_query, state, chunk, live_mask)
         # The query rows are scored one 32-row tile at a time (the indexer's query window is the cache's one
         # extra tile); the window past the last resident block ends at the cache's last row, so every
         # resident column is visible to every row and the per-row additive mask hides the blocks at or past
@@ -6934,6 +6958,36 @@ class Qwen38TTNNQSA:
         _require_shape(masked, (1, 1, rows, self.allocated_compressed_blocks), "masked QSA chunk block scores")
         if masked.dtype != ttnn.bfloat16 or masked.layout != ttnn.ROW_MAJOR_LAYOUT:
             raise RuntimeError(f"masked QSA chunk block scores must be BF16 ROW_MAJOR, got {tensor_metadata(masked)}")
+        return masked
+
+    def _score_blocks_live(self, index_query, state, chunk, live_mask):
+        """:meth:`_score_blocks_chunk` on the 32-row verify tile with only its first R score rows gathered and merged
+        (qsa_rows program 1 at R rows, ``live_mask`` the pass's R-row block mask): ``[1, 1, R, blocks]``."""
+
+        dram = ttnn.DRAM_MEMORY_CONFIG
+        blocks = self.allocated_compressed_blocks
+        live_rows = _shape(live_mask)[2]
+        _require_shape(live_mask, (1, 1, live_rows, blocks), "live QSA block mask")
+        local_scores = ttnn.experimental.indexer_score_dsa(
+            index_query,
+            state.compressed_index_cache,
+            self.index_gate,
+            chunk_start_idx=self.indexer_chunk_start,
+            compute_kernel_config=self.indexer_compute_config,
+            seq_shard_axes=[STAGING_AXIS],
+            **_indexer_bound(chunk.topk_valid_length),
+            **_paged_indexer_kwargs(state, blocks),
+        )
+        score_rows = ttnn.slice(local_scores, (0, 0, 0, 0), (1, 1, live_rows, blocks), memory_config=dram)
+        _deallocate(local_scores)
+        self.mesh_contract.mark_local_partial(
+            score_rows, replicated_reference=state.compressed_index_cache, expected_shape=(1, 1, live_rows, blocks)
+        )
+        masked = self._rows_fused.score_blocks_rows(score_rows, live_mask, cluster_axis=TP_AXIS)
+        _deallocate(score_rows)
+        _retag_tensor(masked, reference=state.compressed_index_cache, shard_dim=None)
+        self.mesh_contract.validate_tensor(masked, placement=TensorPlacement.REPLICATED)
+        _require_shape(masked, (1, 1, live_rows, blocks), "masked QSA live block scores")
         return masked
 
     def _sparse_indices_slab(
@@ -7152,8 +7206,11 @@ class Qwen38TTNNQSA:
 
         rows = chunk.rows
         splits = self._topk_row_splits(live_rows, verify=True) if live_rows is not None and live_rows < rows else None
-        if splits is not None:
-            dram = ttnn.DRAM_MEMORY_CONFIG
+        # QSA_LIVE_ROWS: the live score rows come in already (no slice), the live sparse rows go out (no pad, no 32-row
+        # selection)
+        live_in = splits is not None and _shape(masked_scores)[2] == live_rows
+        dram = ttnn.DRAM_MEMORY_CONFIG
+        if splits is not None and not live_in:
             blocks = self.allocated_compressed_blocks
             live_scores = ttnn.slice(masked_scores, (0, 0, 0, 0), (1, 1, live_rows, blocks), memory_config=dram)
             _deallocate(masked_scores)
@@ -7162,6 +7219,20 @@ class Qwen38TTNNQSA:
             masked_scores, k=BLOCK_TOPK, num_row_splits=splits, **_topk_bound(chunk.topk_valid_length)
         )
         _deallocate(masked_scores)
+        if live_in:
+            sparse_indices = self._selection_row_fused(
+                block_ids,
+                self.sentinel_pad,
+                constants.block_offsets_rows,
+                chunk.row_keep_bits,
+                chunk.row_fill,
+                **_paged_kwargs(state),
+            )
+            _deallocate(block_ids)
+            _require_shape(sparse_indices, (1, 1, live_rows, SPARSE_INDEX_CAPACITY), "live QSA verify sparse indices")
+            _retag_tensor(sparse_indices, reference=self.sentinel_pad, shard_dim=None)
+            self.mesh_contract.validate_tensor(sparse_indices, placement=TensorPlacement.REPLICATED)
+            return sparse_indices
         if splits is not None:
             live_ids = block_ids
             block_ids = ttnn.pad(live_ids, [(0, 0), (0, 0), (0, rows - live_rows), (0, 0)], 0, memory_config=dram)
@@ -8338,7 +8409,18 @@ class Qwen38TTNNQSA:
         self._write_compressed_index_verify(
             state, verify_state, raw_key, block_start_cos, block_start_sin, verify, constants
         )
-        masked_scores = self._score_blocks_chunk(index_query, state, verify.chunk)
+        live_mask = (
+            verify.live_neg_mask
+            if verify.live_neg_mask is not None
+            and self._rows_fused is not None
+            and self._selection_row_fused is not None
+            and TP_COLLECTIVES
+            and verify.chunk.indexer_neg_mask is not None
+            and self._topk_row_splits(verify.rows, verify=True) is not None
+            and sdpa_key_splits(verify.rows, self._sdpa_role(verify.rows)) is not None
+            else None
+        )
+        masked_scores = self._score_blocks_chunk(index_query, state, verify.chunk, live_mask=live_mask)
         _deallocate(index_query)
         sparse_indices = self._materialize_rows_chunk(
             masked_scores, verify.chunk, constants, live_rows=verify.rows, state=state

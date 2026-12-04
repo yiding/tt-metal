@@ -1168,7 +1168,7 @@ PARTIAL_TILES = PARTIAL_WIDTH // fp.TILE  # 80
 WIDEN_CORES = 16
 SELECTION_WIDTH, EXPANDED_WIDTH, BLOCK_IDS = 2080, 2048, 512
 SELECTION_SLICES = 8
-SELECTION_ROW_GROUPS = 8  # the lanes' rows spread over up to 8 core rows (row r on core row r % 8)
+SELECTION_ROW_GROUPS = 10  # rows spread over up to 10 core rows (row r on core row r % 10): one row per core up to R = 10 (D40)
 SELECTION_SCRATCH_BYTES = 256 + 1024 + 128 + 3 * 1152  # the kernel's scratch layout (selection_row.cpp)
 
 

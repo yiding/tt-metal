@@ -583,6 +583,9 @@ def test_qsa_verify_methods_are_the_chunk_ops_plus_two_block_writes_without_host
         "_all_gather_hidden_rows",
         "_index_projection_rows",
         "_write_compressed_index_verify",
+        # D40 A: the live-row score / selection serves when the R-row top-k and sparse_sdpa splits do
+        "_topk_row_splits",
+        "_sdpa_role",
         "_score_blocks_chunk",
         "_materialize_rows_chunk",
         # the qsa_rows family: the fused main tail of the verify rows, then the attention on its query; the chain's
@@ -619,7 +622,12 @@ def test_qsa_verify_methods_are_the_chunk_ops_plus_two_block_writes_without_host
     commit = source_segment(QSA_SOURCE, functions["commit_verify"])
     assert "optional_output_tensor=target.raw_history" in commit and "ttnn.slice" not in commit
     assert "target = verify_state if target is None else target" in commit
+    # D40 A: the live rows' score takes the pass's R-row mask (cut once per pass in the derive, never per layer)
+    score = source_segment(QSA_SOURCE, functions["_score_blocks_live"])
+    assert "score_blocks_rows(score_rows, live_mask" in score and "indexer_neg_mask" not in score
+    assert "live_mask=live_mask" in source_segment(QSA_SOURCE, functions["forward_verify_generic"])
     derive = source_segment(QSA_SOURCE, functions["derive_qsa_verify_inputs"])
+    assert "live_neg_mask = ttnn.slice(chunk.indexer_neg_mask" in derive
     for forbidden in ("to_torch", ".item()", "position %", "position //", "synchronize", "for row in"):
         assert forbidden not in derive, forbidden
     # The verify pass completes two compressed blocks at most: only their indices are derived (the chunk's eight

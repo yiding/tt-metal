@@ -8557,7 +8557,8 @@ class Qwen38TTNNQSA:
 
         # main_tail_rows writes the flat cache or (D40, TP2) the paged pool through table row 0; its sparse query has
         # 32 heads, which only the live rows' key-split sdpa takes at TP2 (a one-core-per-row call wants 16)
-        if self.verify_rows_main_tail(verify.rows, state) and verify.position is not None:
+        # (verify_rows_main_tail checks ROWS_MAIN_TAIL_FUSED too; kept here so the switch stays visible at the branch)
+        if self.verify_rows_main_tail(verify.rows, state) and verify.position is not None and ROWS_MAIN_TAIL_FUSED:
             sparse_query, gate, qg_ws = self._main_tail_rows_step(full_hidden, cos, sin, state, verify, constants)
             local_attention = self._sparse_value_attention_rows(
                 None,

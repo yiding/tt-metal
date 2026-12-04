@@ -44,6 +44,7 @@ from . import (
     moe_post,
     moe_slab_reduce,
     mtp_accept,
+    mtp_mixer,
     mtp_spec_accept,
     ple,
     position_derive,

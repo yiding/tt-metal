@@ -92,6 +92,15 @@ def mtp_mixer_ds_enabled(environ: Mapping[str, str] | None = None) -> bool:
     return drafter_switches.switch_on(drafter_switches.MTP_MIXER_DS, environ)
 
 
+def mtp_mixer_fused_enabled(environ: Mapping[str, str] | None = None) -> bool:
+    """D45's switch: the fused mixer programs (``fused/mtp_mixer``; ``QWEN38_FUSED_OFF=mtp_mixer`` keeps the op
+    sequence; admitted at TP2 only)."""
+
+    from models.demos.blackhole.qwen38_flash_next.ttnn import fused
+
+    return fused.enabled("mtp_mixer", os.environ if environ is None else environ)
+
+
 @dataclass(frozen=True)
 class _MixerDS:
     fc_embedding: Any
@@ -484,6 +493,10 @@ class Qwen38TTNNMTPInput:
     # D37 item 1a (QWEN38_FUSED_OFF=mtp_mixer_ds keeps the interleaved linears): the fc weights' DRAM-sharded copies and
     # the program of TP_DECODE_PROGRAMS (2560, 1280, 8); None: the interleaved linears
     _ds: Any = None
+    # D45 (QWEN38_FUSED_OFF=mtp_mixer keeps the op sequence): the fused programs' replicated [1,5,1,2560] fp32 gamma;
+    # None: the op sequence serves
+    _fused_gamma: Any = None
+    _fused_split: int = 1  # D45: 1 bitwise; QWEN38_FUSED=mtp_mixer_fast: mtp_mixer.FAST_SPLIT partial statistics
 
     def __init__(
         self,
@@ -520,7 +533,23 @@ class Qwen38TTNNMTPInput:
         if self.fast:
             self._precut_hidden_scale()
         self._ds = None
-        if self.fast and mtp_mixer_ds_enabled() and tp_decode_program(mesh_device, HIDDEN_SIZE, LOCAL_HIDDEN_SIZE, DS_CORES):
+        self._fused_gamma = None
+        if self.fast and mtp_mixer_fused_enabled():
+            # D45: the 1-row and 32-row forms run fused (P1, one all-gather, P2 on the interleaved fc weights); the
+            # DRAM-sharded fc copies serve only those forms, so they are not built.
+            from models.demos.blackhole.qwen38_flash_next.ttnn.fused import mtp_mixer
+
+            if weights.epsilon != mtp_mixer.EPS:
+                raise RuntimeError(f"fused MTP mixer is built for eps {mtp_mixer.EPS}, weights carry {weights.epsilon}")
+            self._fused_gamma = mtp_mixer.build_gamma(
+                weights.embedding_norm_scale, weights.hidden_norm_scale, _tp.all_gather
+            )
+            from models.demos.blackhole.qwen38_flash_next.ttnn import fused
+
+            self._fused_split = mtp_mixer.FAST_SPLIT if fused.enabled(mtp_mixer.FAST_NAME) else 1
+        elif self.fast and mtp_mixer_ds_enabled() and tp_decode_program(
+            mesh_device, HIDDEN_SIZE, LOCAL_HIDDEN_SIZE, DS_CORES
+        ):
             self._build_ds()
 
     def _build_ds(self) -> None:
@@ -587,6 +616,9 @@ class Qwen38TTNNMTPInput:
         """Release the four mixer-owned resident tensors (and the fast form's scale chunks)."""
 
         chunks, self._hidden_scale_chunks = list(self._hidden_scale_chunks), []
+        if self._fused_gamma is not None:
+            chunks.append(self._fused_gamma)
+            self._fused_gamma = None
         if self._ds is not None:
             chunks += [self._ds.fc_embedding, self._ds.fc_hidden]
             self._ds = None
@@ -787,6 +819,25 @@ class Qwen38TTNNMTPInput:
             _cleanup_after_failure([gathered], label=f"invalid MTP {label} all-gather", primary=error)
         return gathered
 
+    def _call_fused(self, input_embedding, hidden_residual, residual_shape):
+        """D45: the 1-row / 32-row form as the fused programs (bitwise the op sequence; fused/mtp_mixer)."""
+
+        from models.demos.blackhole.qwen38_flash_next.ttnn.fused import mtp_mixer
+
+        output = mtp_mixer.mix(
+            input_embedding,
+            hidden_residual,
+            self._fused_gamma,
+            self.weights.fc_embedding,
+            self.weights.fc_hidden,
+            fidelity=self.projection_compute_config.math_fidelity,
+            all_gather=_tp.all_gather,
+            split=self._fused_split,
+        )
+        output.update_tensor_topology(hidden_residual.tensor_topology())
+        self._validate_input(output, label="fused output", shape=residual_shape)
+        return output
+
     def _call_fast(self, input_embedding, hidden_residual):
         """D19's 1-row form (bitwise :meth:`__call__`'s chain): the hidden norm's temporaries in L1, the four branch
         rows projected as rows of one tile and the projected embedding added by a row broadcast."""
@@ -862,6 +913,8 @@ class Qwen38TTNNMTPInput:
             raise RuntimeError("cannot run MTP input fusion after its weights were deallocated")
         self._validate_input(input_embedding, label="embedding", shape=EMBEDDING_LOCAL_SHAPE)
         self._validate_input(hidden_residual, label="hidden residual", shape=RESIDUAL_LOCAL_SHAPE)
+        if self._fused_gamma is not None:
+            return self._call_fused(input_embedding, hidden_residual, RESIDUAL_LOCAL_SHAPE)
         if self._hidden_scale_chunks:
             return self._call_fast(input_embedding, hidden_residual)
 
@@ -962,6 +1015,8 @@ class Qwen38TTNNMTPInput:
         flat_shape = (1, 1, rows, RESIDUAL_BRANCHES * LOCAL_HIDDEN_SIZE)
         self._validate_input(input_embedding_rows, label="embedding rows", shape=embedding_shape)
         self._validate_input(hidden_residual_rows, label="hidden residual rows", shape=residual_shape)
+        if self._fused_gamma is not None and rows == ttnn.TILE_SIZE:
+            return self._call_fused(input_embedding_rows, hidden_residual_rows, residual_shape)
         dram = ttnn.DRAM_MEMORY_CONFIG
 
         normalized_embedding = self._normalize(

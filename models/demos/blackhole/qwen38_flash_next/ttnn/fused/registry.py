@@ -66,6 +66,7 @@ DEFAULT_ON: frozenset[str] = frozenset(
         "sampler_greedy_from_row",
         "candidate_row",
         "mtp_mixer_ds",
+        "mtp_mixer",
         "mtp_tail_reuse_inputs",
         "mtp_lm_head_chunks",
         "mtp_sampler_merge",
@@ -204,6 +205,10 @@ TP_ADMITTED["sampler_greedy_from_row"] = frozenset({1, 2, 4})
 # D37 item 1a: the MTP input mixer's fc on the TP2 DRAM-sharded program (TP_DECODE_PROGRAMS (2560, 1280, 8)), bitwise
 # the interleaved linear (tests/test_mtp_input_fast_device.py); TP1 / TP4 keep the interleaved linears.
 TP_ADMITTED["mtp_mixer_ds"] = frozenset({2})
+# D45: the MTP input mixer as fused programs (fused/mtp_mixer: P1, one staging all-gather, P2), bitwise the chain in the
+# 1-row and 32-row forms (tests/test_mtp_mixer_fused_device.py, tests/test_mtp_input_fast_device.py); TP2's layout only.
+TP_ADMITTED["mtp_mixer"] = frozenset({2})
+TP_ADMITTED["mtp_mixer_fast"] = frozenset({2})  # D45's fast mode (ULP; opt-in)
 # D37 item 7a: the split tail reads the head's RoPE rows / QSA verify inputs (ttnn.copy into pre-capture buffers): no
 # kernel, TP-free (replicated position inputs); the tail's inputs are the head's bytes at the same P.
 TP_ADMITTED["mtp_tail_reuse_inputs"] = frozenset({1, 2, 4})

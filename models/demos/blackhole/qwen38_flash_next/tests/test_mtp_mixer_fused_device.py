@@ -120,3 +120,148 @@ def test_mtp_mixer_p1(mesh_device, rows):
                 ref[:, :1].contiguous().view(torch.int32),
                 f"stats {s} device {d}",
             )
+
+
+def _synthetic_mixer(mesh, monkeypatch, projection_dtype, seed):
+    """A D19 fast / D37 DS mixer (bitwise the chain) on random weights in the checkpoint's prepared layout."""
+
+    from models.demos.blackhole.qwen38_flash_next.ttnn import mtp as M
+    from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import Qwen38MeshContract
+
+    gen = torch.Generator().manual_seed(seed)
+    host = {
+        "embedding_norm_scale": 1.0 + 0.1 * torch.randn(1, 1, 1, HIDDEN, generator=gen),
+        "hidden_norm_scale": 1.0 + 0.1 * torch.randn(1, 1, 4, HIDDEN, generator=gen),
+        "fc_embedding": torch.randn(1, 1, HIDDEN, HIDDEN, generator=gen) * 0.02,
+        "fc_hidden": torch.randn(1, 1, HIDDEN, HIDDEN, generator=gen) * 0.02,
+    }
+    weights = M.Qwen38TTNNMTPInputWeights(
+        embedding_norm_scale=_up(mesh, host["embedding_norm_scale"], ttnn.float32),
+        hidden_norm_scale=_up(mesh, host["hidden_norm_scale"], ttnn.float32),
+        fc_embedding=_up(mesh, host["fc_embedding"], projection_dtype),
+        fc_hidden=_up(mesh, host["fc_hidden"], projection_dtype),
+        epsilon=M.RMS_NORM_EPS,
+        cache_directory=None,
+        projection_dtype=projection_dtype,
+    )
+    contract = Qwen38MeshContract(tuple(int(i) for i in mesh.get_device_ids()))
+    monkeypatch.setenv(M.MTP_MIXER_FAST_ENV, "1")
+    mixer = M.Qwen38TTNNMTPInput(mesh, contract, weights)
+    return M, mixer
+
+
+def _equal_shards(got, want, label, rows=None):
+    for d, (g, w) in enumerate(zip(ttnn.get_device_tensors(got), ttnn.get_device_tensors(want))):
+        gt, wt = ttnn.to_torch(g), ttnn.to_torch(w)
+        if rows is not None:
+            gt, wt = gt[..., :rows, :], wt[..., :rows, :]
+        assert_tensors_equal(_bits16(gt), _bits16(wt), f"{label} device {d}")
+
+
+@pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
+@pytest.mark.parametrize("device_params", [DEVICE_PARAMS], indirect=True)
+@pytest.mark.parametrize("rows", [1, 32])
+def test_mtp_mixer_fused(mesh_device, monkeypatch, rows):
+    """P1 + all-gather + P2 against the D19 / D37 mixer (bitwise the chain): 1-row ``__call__`` / 32-row ``rows``,
+    every row of the padded tile in the rows form; for the 1-row form the normalised and projected stages too."""
+
+    mesh = mesh_device
+    grid = mesh.compute_with_storage_grid_size()
+    print(f"\ngrid {grid.x}x{grid.y}")
+    from models.demos.blackhole.qwen38_flash_next.ttnn.decode_matmul import default_dense_weight_plan
+
+    dtype = default_dense_weight_plan().dtype("mtp")
+    M, mixer = _synthetic_mixer(mesh, monkeypatch, dtype, 4510 + rows)
+    w = mixer.weights
+    gamma = MX.build_gamma(w.embedding_norm_scale, w.hidden_norm_scale, M._tp.all_gather)
+    fidelity = mixer.projection_compute_config.math_fidelity
+    if os.environ.get("D45_DEBUG") == "1":
+        gh = ttnn.to_torch(ttnn.get_device_tensors(gamma)[0]).reshape(5, HIDDEN)
+        es = ttnn.to_torch(ttnn.get_device_tensors(M._tp.all_gather(w.embedding_norm_scale, dim=3))[0]).reshape(HIDDEN)
+        print("gamma", gh[0, :4], es[:4], gh[0, 1280:1284], es[1280:1284], "equal", torch.equal(gh[0], es))
+    gen = torch.Generator().manual_seed(4520 + rows)
+    for trial, scale in enumerate((0.02, 1.0, 9.0)):
+        emb = _up(mesh, torch.randn(1, 1, rows, HIDDEN, generator=gen) * 0.05)
+        hid = _up(mesh, torch.randn(1, 4, rows, HIDDEN, generator=gen) * scale)
+        debug = None
+        if rows == 1:
+            debug = (
+                MX.fp.allocate((1, 5, 32, HIDDEN), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh),
+                MX.fp.allocate((1, 5, 32, MX.LOCAL_HIDDEN), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh),
+            )
+        got = MX.mix(emb, hid, gamma, w.fc_embedding, w.fc_hidden, fidelity=fidelity, all_gather=M._tp.all_gather, debug=debug)
+        if rows == 1:
+            want = mixer(emb, hid)
+            if debug is not None:
+                _check_stages_1row(M, mixer, emb, hid, debug, trial)
+            _equal_shards(got, want, f"1-row trial {trial}", rows=1)
+        else:
+            want = mixer.rows(emb, hid)
+            _equal_shards(got, want, f"rows trial {trial}")
+
+
+def _check_stages_1row(M, mixer, emb, hid, debug, trial):
+    norm_dbg, proj_dbg = debug
+    w = mixer.weights
+    ne = mixer._normalize(emb, w.embedding_norm_scale, label="e", local_shape=(1, 1, 1, MX.LOCAL_HIDDEN))
+    full_e = M._tp.all_gather(ne, dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    flat = ttnn.reshape(hid, (1, 1, 1, 4 * MX.LOCAL_HIDDEN))
+    nf = mixer._normalize_chunked(flat, None, label="h")
+    full_rows = M._tp.all_gather(ttnn.reshape(nf, (1, 1, 4, MX.LOCAL_HIDDEN)), dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    proj_e = ttnn.linear(full_e, w.fc_embedding, dtype=ttnn.bfloat16, compute_kernel_config=mixer.projection_compute_config)
+    proj_h = ttnn.linear(full_rows, w.fc_hidden, dtype=ttnn.bfloat16, compute_kernel_config=mixer.projection_compute_config)
+    for d in range(2):
+        n = ttnn.to_torch(ttnn.get_device_tensors(norm_dbg)[d]).reshape(5, 32, HIDDEN)
+        e_ref = ttnn.to_torch(ttnn.get_device_tensors(full_e)[d]).reshape(1, HIDDEN)
+        h_ref = ttnn.to_torch(ttnn.get_device_tensors(full_rows)[d]).reshape(4, HIDDEN)
+        if os.environ.get("D45_DEBUG") == "1":
+            print("norm e got", n[0, 0, :6], n[0, 0, 1280:1286], "\nwant", e_ref[0, :6], e_ref[0, 1280:1286])
+            print("norm h got", n[1, 0, :6], "want", h_ref[0, :6])
+            g = n[0, 0].float()
+            cands = {"e": e_ref[0].float(), "e_swapped": torch.cat([e_ref[0, 1280:], e_ref[0, :1280]]).float()}
+            for b in range(4):
+                cands[f"h{b}"] = h_ref[b].float()
+            for name, c in cands.items():
+                for lo in (0, 1280):
+                    a, bb = g[lo:lo + 1280], c[lo:lo + 1280]
+                    print("corr", name, lo, float(torch.corrcoef(torch.stack([a, bb]))[0, 1]))
+            pp = ttnn.to_torch(ttnn.get_device_tensors(proj_dbg)[d]).reshape(5, 32, MX.LOCAL_HIDDEN)
+            print("proj e got", pp[0, 0, :6], "want", ttnn.to_torch(ttnn.get_device_tensors(proj_e)[d]).reshape(-1)[:6])
+        assert_tensors_equal(_bits16(n[0, :1]), _bits16(e_ref), f"normalised embedding trial {trial} device {d}")
+        for b in range(4):
+            assert_tensors_equal(_bits16(n[1 + b, :1]), _bits16(h_ref[b : b + 1]), f"normalised branch {b} trial {trial} device {d}")
+        p = ttnn.to_torch(ttnn.get_device_tensors(proj_dbg)[d]).reshape(5, 32, MX.LOCAL_HIDDEN)
+        pe = ttnn.to_torch(ttnn.get_device_tensors(proj_e)[d]).reshape(1, MX.LOCAL_HIDDEN)
+        ph = ttnn.to_torch(ttnn.get_device_tensors(proj_h)[d]).reshape(4, MX.LOCAL_HIDDEN)
+        assert_tensors_equal(_bits16(p[0, :1]), _bits16(pe), f"projected embedding trial {trial} device {d}")
+        for b in range(4):
+            assert_tensors_equal(_bits16(p[1 + b, :1]), _bits16(ph[b : b + 1]), f"projected branch {b} trial {trial} device {d}")
+
+
+@pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
+@pytest.mark.parametrize("device_params", [DEVICE_PARAMS], indirect=True)
+@pytest.mark.parametrize("rows", [1, 32])
+@pytest.mark.parametrize("split", [2, 4])
+def test_mtp_mixer_fast_mode(mesh_device, monkeypatch, rows, split):
+    """The fast mode (each RMS group's statistics as ``split`` partial sums, added by the post's row reduce): close to
+    the chain (the reciprocal moves by an fp32 rounding or so), with the share of differing bf16 outputs reported."""
+
+    mesh = mesh_device
+    from models.demos.blackhole.qwen38_flash_next.ttnn.decode_matmul import default_dense_weight_plan
+
+    M, mixer = _synthetic_mixer(mesh, monkeypatch, default_dense_weight_plan().dtype("mtp"), 4530 + rows)
+    w = mixer.weights
+    gamma = MX.build_gamma(w.embedding_norm_scale, w.hidden_norm_scale, M._tp.all_gather)
+    fidelity = mixer.projection_compute_config.math_fidelity
+    gen = torch.Generator().manual_seed(4540 + rows)
+    for trial, scale in enumerate((0.02, 1.0, 9.0)):
+        emb = _up(mesh, torch.randn(1, 1, rows, HIDDEN, generator=gen) * 0.05)
+        hid = _up(mesh, torch.randn(1, 4, rows, HIDDEN, generator=gen) * scale)
+        got = MX.mix(emb, hid, gamma, w.fc_embedding, w.fc_hidden, fidelity=fidelity, all_gather=M._tp.all_gather, split=split)
+        want = mixer(emb, hid) if rows == 1 else mixer.rows(emb, hid)
+        for d, (g, wt) in enumerate(zip(ttnn.get_device_tensors(got), ttnn.get_device_tensors(want))):
+            g, wt = ttnn.to_torch(g).float(), ttnn.to_torch(wt).float()
+            differ = float((g != wt).float().mean())
+            rel = float((g - wt).abs().max() / wt.abs().max())
+            print(f"\nD45FAST split {split} rows {rows} trial {trial} device {d}: differ {differ:.4f} max rel {rel:.2e}")
+            assert rel < 2e-2, f"fast mode drifted: {rel}"

@@ -4,6 +4,8 @@
 """No-device checks of the hybrid residency map (ttnn/hybrid.py): the override grammar, the budget arithmetic, the
 CPU callable's 32-row blocks."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -138,6 +140,50 @@ def test_hybrid_host_routed_callable_looks_up_the_owner_routed() -> None:
     owner.routed = lambda layer, hidden, indices, scores, out=None: seen.append(layer) or hidden.float()
     callable_(4, hidden, torch.zeros(2, 10, dtype=torch.int64), torch.ones(2, 10))
     assert seen == [4]
+
+
+@pytest.mark.parametrize("defer_on", [True, False])
+def test_hybrid_host_routed_defers_the_cache_bookkeeping(defer_on) -> None:
+    """D43: with the replayer's ``defer`` attached (QWEN38_HOST_CUT_DEFER on), the packed call runs the kernel first
+    and queues the cache's observe + routed_done (the readback's ids); off (None), the pre-D43 order: observe, kernel,
+    routed_done. The output is the same either way."""
+
+    log = []
+
+    class Cache:
+        def observe(self, layer, ids):
+            log.append(("observe", layer, ids.tolist()))
+
+        def routed_done(self, layer):
+            log.append(("routed_done", layer))
+
+    class Cpu(_FakePackedCPU):
+        def routed_packed(self, *a, **k):
+            log.append(("kernel",))
+            return super().routed_packed(*a, **k)
+
+    owner = object.__new__(hybrid.Qwen38HybridExperts)
+    cpu = Cpu()
+    owner.routed = hybrid.Qwen38HybridRoutedCPU(cpu)
+    owner.expert_cache = Cache()
+    queued = []
+    replayer = SimpleNamespace(defer=lambda work: queued.append(work) or True, defer_bookkeeping=defer_on,
+                               pass_hooks=[], tail_hooks=None)
+    owner.expert_cache = None  # attach without registering hooks
+    hybrid.Qwen38HybridExperts.attach_replayer(owner, replayer)
+    owner.expert_cache = Cache()
+    assert (owner._defer is not None) == defer_on
+    bits = _fake_readback(2)
+    ids = hybrid.readback_expert_ids(bits, 2).tolist()
+    out = hybrid.Qwen38HybridHostRouted(owner).packed(3, bits, 2, torch.empty(2, 2560))
+    hidden = bits.reshape(2, 2592)[:, :2560].contiguous().view(torch.bfloat16)
+    assert torch.equal(out, hidden.float() * 3)
+    if defer_on:
+        assert log == [("kernel",)] and len(queued) == 1
+        queued[0]()
+        assert log == [("kernel",), ("observe", 3, ids), ("routed_done", 3)]
+    else:
+        assert log == [("observe", 3, ids), ("kernel",), ("routed_done", 3)] and not queued
 
 
 def test_cpu_callable_splits_rows_into_blocks_of_128() -> None:

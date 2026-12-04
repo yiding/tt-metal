@@ -332,6 +332,23 @@ def host_cut_warm_write_from_env() -> bool:
     raise ValueError(f"{HOST_CUT_WARM_WRITE_ENV} must be 0 or 1, got {value!r}")
 
 
+HOST_CUT_DEFER_ENV = "QWEN38_HOST_CUT_DEFER"
+
+
+def host_cut_defer_from_env() -> bool:
+    """``QWEN38_HOST_CUT_DEFER`` (default 1, D43): a host-routed cut's bookkeeping that nothing on the device waits for
+    (the expert cache's observation of the routed ids, its ``routed_done``; a tool's per-call record) runs right after
+    the next segment is enqueued (:meth:`Qwen38SegmentReplayer.defer`), under the device's work, instead of between the
+    readback and the write. 0 is the A/B switch; the device reads the same bytes either way."""
+
+    value = os.environ.get(HOST_CUT_DEFER_ENV, "").strip().lower()
+    if value in ("", "1", "true", "yes", "on"):
+        return True
+    if value in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(f"{HOST_CUT_DEFER_ENV} must be 0 or 1, got {value!r}")
+
+
 CUT_TRACE_ENV = "QWEN38_CUT_TRACE"
 # One record per host-routed cut (perf_counter_ns): the cut's segment enqueued, the shared expert's segment enqueued
 # (overlapped captures), the read issued / returned, the CPU MoE kernel call's start / end (a tool's hook), the routed
@@ -672,6 +689,9 @@ class Qwen38SegmentReplayer:
         self.packed = host_cut_packed_from_env()
         # D13: warm the write path while the CPU MoE computes (``_warm_write``)
         self.warm_write = host_cut_warm_write_from_env()
+        # D43: the cuts' deferred bookkeeping (``defer``), run once the next segment is enqueued
+        self.defer_bookkeeping = host_cut_defer_from_env()
+        self._deferred: list[Callable[[], None]] = []
         # D13: per-cut host timestamps (``QWEN38_CUT_TRACE=1`` or a tool sets a list): see ``CUT_TRACE_FIELDS``
         self.cut_trace: list[list[int]] | None = [] if cut_trace_from_env() else None
         # a tool's ``() -> (start_ns, end_ns)`` of the CPU MoE's last kernel call (``Qwen38CpuMoE.last_call_ns``)
@@ -712,9 +732,31 @@ class Qwen38SegmentReplayer:
                 hook(trace)
         self._depth += 1
         try:
-            return self._run(trace, start, between)
+            cursor = self._run(trace, start, between)
         finally:
             self._depth -= 1
+        if self._deferred:
+            self.flush_deferred()
+        return cursor
+
+    def defer(self, work: Callable[[], None]) -> bool:
+        """D43: queue a cut's host bookkeeping that nothing on the device waits for; it runs right after the next segment
+        is enqueued (the device runs that segment meanwhile), before any later readback is read, and at the latest when
+        the replay returns. ``work`` may read the cut's readback view: the next read into it comes after the flush.
+        Returns False (nothing queued: the caller runs ``work`` itself) with ``QWEN38_HOST_CUT_DEFER=0``."""
+
+        if not self.defer_bookkeeping:
+            return False
+        self._deferred.append(work)
+        return True
+
+    def flush_deferred(self) -> None:
+        """Run the deferred bookkeeping, in the order it was queued."""
+
+        while self._deferred:
+            work, self._deferred = self._deferred, []
+            for item in work:
+                item()
 
     def pass_tail(self) -> None:
         """A decode pass's last device work is enqueued and its final readback comes next (the pass driver's call):
@@ -731,6 +773,8 @@ class Qwen38SegmentReplayer:
         index = start
         while True:
             self._enqueue(trace.trace_ids[index])
+            if self._deferred:  # D43: the previous cut's bookkeeping, under the segment just enqueued
+                self.flush_deferred()
             if index == segments - 1:
                 return segments
             cut = trace.cuts[index]
@@ -816,6 +860,8 @@ class Qwen38SegmentReplayer:
         write it into the cut's ``routed_input`` (queued on ``cq_id`` behind the segments enqueued so far).
         ``after_read`` is called right after the read (before the routed sum)."""
 
+        if self._deferred:  # D43: a deferred cut's bookkeeping may still read its readback view: before this read
+            self.flush_deferred()
         moe = _moe_module()
         counters, clock = self.counters, self.clock_ns
         staging = self.staging
@@ -860,6 +906,8 @@ class Qwen38SegmentReplayer:
         counters.routed_ns += computed - read
         counters.image_ns += imaged - computed
         counters.write_ns += written - imaged
+        if self._depth == 0 and self._deferred:  # serviced outside a replay: nothing else would flush it
+            self.flush_deferred()
 
 
 class Qwen38SegmentedReplay:

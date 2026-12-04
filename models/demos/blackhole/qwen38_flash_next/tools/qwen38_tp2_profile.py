@@ -371,8 +371,11 @@ class CutRecorder:
 class RoutedByRows:
     """The CPU MoE per call by row count, with the distinct experts each call reads (bytes from host memory)."""
 
-    def __init__(self, inner) -> None:
+    def __init__(self, inner, defer=None) -> None:
         self.inner = inner
+        # D43: the replayer's ``defer``: the packed cut's record (an ids copy) runs after the next segment's enqueue,
+        # as the serve's own cut bookkeeping does, so the tool's cuts cost what the serve's do
+        self.defer = defer
         self.counters = inner.counters
         self.table: dict[int, list[int]] = {}
         # D12: the distinct-expert count (``unique()``, ~20-25 us) used to run inside the cut, on the critical path
@@ -411,8 +414,13 @@ class RoutedByRows:
         started = time.perf_counter_ns()
         result = packed_host_routed(self.inner, layer, bits, rows, out, during=during)
         elapsed = time.perf_counter_ns() - started
-        # D13: only a copy of the ids in the cut; the distinct count is folded in at summary time (as ``record``)
-        self.record(int(rows), elapsed, bits.reshape(int(rows), -1)[:, HIDDEN_SIZE + TOP_K : HIDDEN_SIZE + 2 * TOP_K])
+
+        def record() -> None:
+            # D13: only a copy of the ids in the cut; the distinct count is folded in at summary time (as ``record``)
+            self.record(int(rows), elapsed, bits.reshape(int(rows), -1)[:, HIDDEN_SIZE + TOP_K : HIDDEN_SIZE + 2 * TOP_K])
+
+        if self.defer is None or not self.defer(record):
+            record()
         return result
 
     def summary(self, expert_bytes: int) -> dict[str, Any]:
@@ -582,7 +590,7 @@ def run_device(args: argparse.Namespace) -> None:
             cpu_engine = getattr(experts, "cpu", None)
             replayer.cut_trace_kernel = lambda: getattr(cpu_engine, "last_call_ns", (0, 0))
         cut_recorder = CutRecorder(replayer)
-        routed = RoutedByRows(experts.routed)
+        routed = RoutedByRows(experts.routed, defer=getattr(replayer, "defer", None))
         experts.routed = routed
         expert_bytes = hybrid_module.EXPERT_GROUP_BYTES * hybrid_module.EXPERT_GROUPS // 512 * TP_SIZE
         report["expert_bytes_host"] = expert_bytes

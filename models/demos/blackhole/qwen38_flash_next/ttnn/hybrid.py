@@ -513,13 +513,28 @@ class Qwen38HybridHostRouted:
         if routed is None:
             raise RuntimeError(f"MoE layer {layer} is offloaded but no CPU MoE is mapped")
         cache = self.owner.expert_cache
-        if cache is not None and rows <= EXPERT_CACHE_OBSERVE_ROWS:
+        observe = cache is not None and rows <= EXPERT_CACHE_OBSERVE_ROWS
+        defer = getattr(self.owner, "_defer", None)
+        if observe and defer is not None:
+            # D43: the observation and routed_done are bookkeeping nothing on the device waits for: the replayer runs
+            # them once the next segment is enqueued (``Qwen38SegmentReplayer.defer``), not on the cut's critical path
+            result = packed_host_routed(routed, layer, bits, rows, out, during=during)
+            if defer(lambda: self._observe_done(cache, layer, bits, rows)):
+                return result
+            self._observe_done(cache, layer, bits, rows)
+            return result
+        if observe:
             # M5 C2: the pass's routed ids (original ids: the readback precedes the device's remap) feed the policy
             cache.observe(layer, readback_expert_ids(bits, rows).numpy())
         result = packed_host_routed(routed, layer, bits, rows, out, during=during)
         if cache is not None:
             cache.routed_done(layer)  # after the CPU kernel: the early decision's staging must not contend with it
         return result
+
+    @staticmethod
+    def _observe_done(cache, layer: int, bits, rows: int) -> None:
+        cache.observe(layer, readback_expert_ids(bits, rows).numpy())
+        cache.routed_done(layer)
 
 
 class Qwen38HybridExperts:
@@ -556,6 +571,8 @@ class Qwen38HybridExperts:
         self.caches: dict[int, Qwen38ExpertCacheSlot] = {}
         # M5 C2: the dynamic expert cache (``QWEN38_EXPERT_CACHE``; None: off)
         self.expert_cache = None
+        # D43: the replayer's ``defer`` (attach_replayer; None: the cut's bookkeeping runs inline)
+        self._defer = None
         # M5 C4: why a requested cache is off for this launch (``QWEN38_EXPERT_CACHE_FALLBACK``; None: not requested,
         # or on)
         self.expert_cache_fallback: str | None = None
@@ -675,6 +692,9 @@ class Qwen38HybridExperts:
 
         if self.expert_cache is not None and self.expert_cache.boundary not in replayer.pass_hooks:
             replayer.pass_hooks.append(self.expert_cache.boundary)
+        # D43: the cuts' cache bookkeeping runs after the next segment's enqueue (QWEN38_HOST_CUT_DEFER, default on)
+        # (0: None, so the cut runs exactly the pre-D43 order: observe, kernel, routed_done)
+        self._defer = getattr(replayer, "defer", None) if getattr(replayer, "defer_bookkeeping", False) else None
         tail_hooks = getattr(replayer, "tail_hooks", None)
         if self.expert_cache is not None and tail_hooks is not None and self.expert_cache.pass_tail not in tail_hooks:
             # M5 C6: the pass tail's staging write goes on the replayer's read queue (None: one queue, the boundary

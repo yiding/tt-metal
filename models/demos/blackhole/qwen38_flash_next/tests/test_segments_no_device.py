@@ -1220,3 +1220,78 @@ def test_host_cut_staging_env_selects_the_staged_parts(monkeypatch) -> None:
     monkeypatch.setenv(segments.HOST_CUT_STAGING_ENV, "both")
     with pytest.raises(ValueError):
         segments.host_cut_staging_from_env()
+
+
+@pytest.mark.parametrize("defer_env", ["", "0"])
+def test_replayer_runs_deferred_cut_bookkeeping_after_the_next_enqueue(fake_ttnn, monkeypatch, defer_env) -> None:
+    """D43: a packed call's ``defer``-ed bookkeeping runs right after the next segment is enqueued, before the next
+    cut's read, and the last cut's before ``run`` returns; ``QWEN38_HOST_CUT_DEFER=0``: ``defer`` returns False (the
+    caller runs it inline, before the write). The writes are the same either way."""
+
+    monkeypatch.setenv(segments.HOST_CUT_DEFER_ENV, defer_env)
+    events = fake_ttnn.events
+    replayer = segments.Qwen38SegmentReplayer(object())
+    assert replayer.defer_bookkeeping == (defer_env != "0")
+
+    class Routed:
+        def __call__(self, layer, hidden, indices, scores, out=None):
+            raise AssertionError("the packed path is expected")
+
+        def packed(self, layer, bits, rows, out):
+            hidden, _, _ = unpack_host_routed_readback(bits, rows)
+
+            def work() -> None:  # reads the readback view, as the expert cache's observation does
+                events.append(("bookkeeping", layer, int(bits.reshape(-1)[0])))
+
+            if not replayer.defer(work):
+                work()
+            return out.copy_(hidden.float() * layer)
+
+    recorder = segments.Qwen38SegmentRecorder(mesh_device=object())
+    readbacks = {layer: SimpleNamespace(name=f"rb{layer}") for layer in (5, 6)}
+    with recorder.capture("decode") as trace:
+        for layer in (5, 6):
+            recorder.host_routed_cut(fake_moe(layer), Qwen38HostRoutedExperts(layer, Routed()), readbacks[layer])
+    hidden = {layer: torch.full((1, HIDDEN_SIZE), float(layer)).to(torch.bfloat16) for layer in (5, 6)}
+    for layer in (5, 6):
+        fake_ttnn.readbacks[id(readbacks[layer])] = packed_readback(hidden[layer], torch.zeros((1, TOP_K)), torch.zeros((1, TOP_K)))
+    events.clear()
+    replayer.run(trace)
+    order = [e[:2] for e in events if e[0] in ("execute", "read", "write", "bookkeeping")]
+    first = int(fake_ttnn.readbacks[id(readbacks[5])].reshape(-1)[0])
+    assert [e for e in events if e[0] == "bookkeeping"] == [("bookkeeping", 5, first), ("bookkeeping", 6, first * 0 + int(fake_ttnn.readbacks[id(readbacks[6])].reshape(-1)[0]))]
+    t = trace.trace_ids
+    if defer_env == "0":
+        assert order == [("execute", t[0]), ("read", "rb5[0]"), ("bookkeeping", 5), ("write", "routed_input[5]"),
+                         ("execute", t[1]), ("read", "rb6[0]"), ("bookkeeping", 6), ("write", "routed_input[6]"),
+                         ("execute", t[2])]
+    else:
+        assert order == [("execute", t[0]), ("read", "rb5[0]"), ("write", "routed_input[5]"),
+                         ("execute", t[1]), ("bookkeeping", 5), ("read", "rb6[0]"), ("write", "routed_input[6]"),
+                         ("execute", t[2]), ("bookkeeping", 6)]
+    assert not replayer._deferred
+    for layer in (5, 6):
+        assert torch.equal(trace.cuts[layer - 5].routed_input.written.reshape(1, HIDDEN_SIZE),
+                           (hidden[layer].float() * layer).to(torch.bfloat16))
+
+
+def test_replayer_flushes_deferred_work_outside_a_replay(fake_ttnn, monkeypatch) -> None:
+    """D43: a cut serviced outside ``run`` (depth 0) flushes its own deferred work before returning; a cut's service
+    flushes anything still queued before its read; ``flush_deferred`` runs work queued by work, in order."""
+
+    monkeypatch.setenv(segments.HOST_CUT_DEFER_ENV, "1")
+    replayer = segments.Qwen38SegmentReplayer(object())
+    log = []
+    assert replayer.defer(lambda: (log.append(1), replayer.defer(lambda: log.append(3))))
+    assert replayer.defer(lambda: log.append(2))
+    replayer.flush_deferred()
+    assert log == [1, 2, 3] and not replayer._deferred
+
+
+def test_host_cut_defer_env(monkeypatch) -> None:
+    for value, on in (("", True), ("1", True), ("on", True), ("0", False), ("off", False)):
+        monkeypatch.setenv(segments.HOST_CUT_DEFER_ENV, value)
+        assert segments.host_cut_defer_from_env() is on
+    monkeypatch.setenv(segments.HOST_CUT_DEFER_ENV, "maybe")
+    with pytest.raises(ValueError):  # allow-pytest.raises: contract
+        segments.host_cut_defer_from_env()

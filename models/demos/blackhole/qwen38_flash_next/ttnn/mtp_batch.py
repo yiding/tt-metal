@@ -738,14 +738,8 @@ def _forward_alignment_batch(
         _deallocate(residual)
         return _alignment_rows_a_head(model, batch, draft_samplers)
     hidden = alignment.final_mixer.rows(residual, flat_views=True)
-    if draft_samplers is not None and batch.lanes[0].verify.split.greedy_from_row:
-        # D37 item 2: no greedy chain; each lane's draw 0 takes the greedy id from its row a_u's candidate row
-        logits = mtp_v2.head_logits_rows(model, hidden, rows=batch.total_rows)
-        _deallocate(hidden)
-        first_drafts = _sample_alignment_drafts(model, batch, draft_samplers, logits, [None] * len(batch.lanes))
-        _select_alignment_rows(batch, residual, accepts)
-        _deallocate(residual)
-        return first_drafts
+    # D37 item 2 without 7b: the B*R-row head keeps its greedy chain (row a_u is read through the host-written q_index,
+    # which a greedy-policy pass does not write; see mtp_v2._forward_alignment)
     retained: list[Any] | None = None if draft_samplers is None else []
     lanes_row = _resolve_rows(
         model, hidden, rows=batch.total_rows, sentinel_tail=batch.sentinel_tail, retain=retained
@@ -821,10 +815,6 @@ def _sample_alignment_drafts(model, batch, draft_samplers, logits, greedy_lanes)
         row = sampler.alignment_row(own)
         _deallocate(own)
         _land(row, sampler.first_row, label=f"lane {lane.index} draft sampler first row")
-        if greedy_lane is None:  # D37 item 2: the greedy id from the row
-            drawn.append(sampler.draw(row, None, 0))
-            _deallocate(row)
-            continue
         greedy_tile = sampler.greedy_tile(greedy_lane)
         drawn.append(sampler.draw(row, greedy_tile, 0))
         _deallocate(row, greedy_tile, greedy_lane)

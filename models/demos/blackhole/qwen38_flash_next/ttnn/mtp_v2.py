@@ -1378,14 +1378,9 @@ def _forward_alignment(
         _deallocate(residual)
         return _alignment_row_a_head(model, verify, draft_sampler)
     hidden = alignment.final_mixer.rows(residual, flat_views=True)
-    if draft_sampler is not None and verify.split.greedy_from_row:
-        # D37 item 2: no greedy chain; draw 0 takes the greedy id from row a's candidate row
-        logits = head_logits_rows(model, hidden, rows=verify.rows)
-        _deallocate(hidden)
-        first_draft = _sample_alignment_draft(model, verify, draft_sampler, logits, None)
-        select_residual_row(residual, accept.accepted_tile, constants, output=alignment.residual)
-        _deallocate(residual)
-        return first_draft
+    # D37 item 2 without 7b: the R-row head keeps its greedy chain. Its draw 0 reads row a through the host-written
+    # q_index, which a greedy-policy pass does not write (its draw copies the greedy tile gathered at the device's
+    # accepted_index), so the greedy id must not come from that row. 7b (above) selects row a on device instead.
     retained: list[Any] | None = None if draft_sampler is None else []
     lanes = _resolve_rows(model, hidden, rows=verify.rows, sentinel_tail=constants.sentinel_tail, retain=retained)
     _deallocate(hidden)
@@ -1440,8 +1435,7 @@ def _alignment_row_a_head(model, verify, draft_sampler):
 
 def _sample_alignment_draft(model, verify, draft_sampler, logits, greedy_lane):
     """D21: the alignment rows' candidate rows, row ``a``'s gathered and landed in ``draft_sampler.first_row``, and
-    draw 0 from it beside the greedy ``d_1'`` lane; returns the drawn lane (the greedy lane and the logits released).
-    ``greedy_lane=None`` (D37 item 2): the draw's greedy id comes from the row itself."""
+    draw 0 from it beside the greedy ``d_1'`` lane; returns the drawn lane (the greedy lane and the logits released)."""
 
     lm_head = model.model_io.lm_head
     candidates = split_candidate_rows(lm_head, logits, verify.split, into=draft_sampler.alignment_candidates)
@@ -1450,10 +1444,6 @@ def _sample_alignment_draft(model, verify, draft_sampler, logits, greedy_lane):
     if not same_buffer(candidates, draft_sampler.alignment_candidates):
         _deallocate(candidates)
     _land(row, draft_sampler.first_row, label="draft sampler first row")
-    if greedy_lane is None:
-        drawn = draft_sampler.draw(row, None, 0)
-        _deallocate(row)
-        return drawn
     greedy_tile = draft_sampler.greedy_tile(greedy_lane)
     drawn = draft_sampler.draw(row, greedy_tile, 0)
     _deallocate(row, greedy_tile, greedy_lane)

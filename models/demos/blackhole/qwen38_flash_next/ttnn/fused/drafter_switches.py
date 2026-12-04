@@ -18,6 +18,7 @@ MTP_MIXER_DS = "mtp_mixer_ds"  # item 1a: the MTP input mixer's fc linears on th
 MTP_TAIL_REUSE_INPUTS = "mtp_tail_reuse_inputs"  # item 7a: the split tail reads the head's position inputs
 MTP_LM_HEAD_CHUNKS = "mtp_lm_head_chunks"  # item 3a: the drafter's scans read the LM head's chunks (no concat)
 MTP_SAMPLER_MERGE = "mtp_sampler_merge"  # item 8: the draft draws' top_k by a merge of the sorted shard lists
+MTP_TAIL_ROW_A = "mtp_tail_row_a"  # item 7b: the alignment's head (final mixer, LM head, greedy / candidates) on row a
 
 
 def _switch_only(*_args, **_kwargs):
@@ -49,6 +50,12 @@ for _name, _replaces in (
         "sampler_tail's O(top_k x lanes) selection of the draft draws' top_k (and its per-lane top-p / inverse-CDF "
         "counts past top_k) on canonical candidate rows with no presence penalty: a merge of the sorted shard lists",
     ),
+    (
+        MTP_TAIL_ROW_A,
+        "the alignment rows' head on all R (B*R) rows and the pick of row a after it (the final mixer rows, the LM head, "
+        "the rows greedy chain or the candidate rows, then the gather by a): row a's residual first, then the 1-row "
+        "(B-row) head",
+    ),
 ):
     register(FusedKernel(name=_name, replaces=_replaces, tolerance=BITWISE, fused=_switch_only, composed=_switch_only))
 
@@ -57,5 +64,6 @@ __all__ = [
     "MTP_MIXER_DS",
     "MTP_SAMPLER_MERGE",
     "MTP_TAIL_REUSE_INPUTS",
+    "MTP_TAIL_ROW_A",
     "switch_on",
 ]

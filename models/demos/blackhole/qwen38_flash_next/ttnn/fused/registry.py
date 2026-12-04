@@ -68,6 +68,7 @@ DEFAULT_ON: frozenset[str] = frozenset(
         "mtp_tail_reuse_inputs",
         "mtp_lm_head_chunks",
         "mtp_sampler_merge",
+        "mtp_tail_row_a",
         "shared_expert",
         "moe_dense",
         "host_routed_pack",
@@ -202,6 +203,9 @@ TP_ADMITTED["mtp_lm_head_chunks"] = frozenset({1, 2, 4})
 # D37 item 8: sampler_tail's sorted_rows form (a TP-way merge of the canonical shard lists), bitwise the selection at any
 # TP (tests/test_d37_sampler_merge_device.py).
 TP_ADMITTED["mtp_sampler_merge"] = frozenset({1, 2, 4})
+# D37 item 7b: the alignment head on the selected row(s); every op is row-independent (per-row norms, one-tile DS
+# matmuls, per-row scans), so row a's results are the R-row forms' row a (tests/test_d37_tail_row_a_device.py).
+TP_ADMITTED["mtp_tail_row_a"] = frozenset({1, 2, 4})
 # ple: local hidden 2560/TP (PLE_BRANCH_TILES conv geometry), body and injected forms over 4 positions, conv state rows.
 TP_ADMITTED["ple"] = frozenset({1, 2, 4})
 # position_derive: TP-free (replicated position rows).

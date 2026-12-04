@@ -1372,6 +1372,11 @@ def _forward_alignment(
         qsa_chunk_constants=verify.qsa_chunk_constants,
         selectors=selectors,
     )
+    if tail_row_a_enabled() and (draft_sampler is None or verify.split.greedy_from_row):
+        # D37 item 7b: row a's residual first, then the 1-row head on it (row a of the R-row head, bitwise)
+        select_residual_row(residual, accept.accepted_tile, constants, output=alignment.residual)
+        _deallocate(residual)
+        return _alignment_row_a_head(model, verify, draft_sampler)
     hidden = alignment.final_mixer.rows(residual, flat_views=True)
     if draft_sampler is not None and verify.split.greedy_from_row:
         # D37 item 2: no greedy chain; draw 0 takes the greedy id from row a's candidate row
@@ -1391,6 +1396,45 @@ def _forward_alignment(
         first_draft = _sample_alignment_draft(model, verify, draft_sampler, logits, first_draft)
     select_residual_row(residual, accept.accepted_tile, constants, output=alignment.residual)
     _deallocate(residual)
+    return first_draft
+
+
+def tail_row_a_enabled(environ: Mapping[str, str] | None = None) -> bool:
+    """D37 item 7b: whether the alignment head runs on row a alone (``QWEN38_FUSED_OFF`` naming ``mtp_tail_row_a``
+    keeps the R-row head and the gather)."""
+
+    from models.demos.blackhole.qwen38_flash_next.ttnn.fused import drafter_switches
+
+    return drafter_switches.switch_on(drafter_switches.MTP_TAIL_ROW_A, environ)
+
+
+def _alignment_row_a_head(model, verify, draft_sampler):
+    """D37 item 7b: ``d_1'`` from ``alignment.residual`` (row a, landed): the 1-row final mixer and LM head, then the
+    greedy draft (the one-row resolve) or, with the draft sampler (greedy_from_row), draw 0 from row a's candidate
+    row, which lands in ``first_row``. The R-row head computes each row independently (per-row norms, one-tile DS
+    matmuls, per-row scans and resolves), so row a's values are its."""
+
+    alignment = verify.alignment
+    lm_head = model.model_io.lm_head
+    dram = ttnn.DRAM_MEMORY_CONFIG
+    hidden = alignment.final_mixer(alignment.residual)
+    logits = drafter_logits(lm_head, hidden, chunks=draft_step_chunks(lm_head, verify.split, sampled=draft_sampler is not None))
+    _deallocate(hidden)
+    if draft_sampler is not None:
+        row = split_candidate_rows(lm_head, logits, verify.split, into=draft_sampler.first_row)
+        release_logits(logits)
+        drawn = draft_sampler.draw(row, None, 0)
+        if not same_buffer(row, draft_sampler.first_row):
+            _deallocate(row)
+        return drawn
+    candidates = lm_head.greedy_candidates(logits, values_by_gather=True)
+    release_logits(logits)
+    resolved = lm_head.resolve_greedy_on_device(candidates)  # FP32 TILE token row, column 0 = the id
+    _deallocate(candidates.local_indices, candidates.local_values)
+    resolved_lanes = ttnn.to_layout(resolved, ttnn.ROW_MAJOR_LAYOUT, memory_config=dram)
+    _deallocate(resolved)
+    first_draft = _lane(resolved_lanes, 0)
+    _deallocate(resolved_lanes)
     return first_draft
 
 

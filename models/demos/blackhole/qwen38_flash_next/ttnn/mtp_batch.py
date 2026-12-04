@@ -732,6 +732,11 @@ def _forward_alignment_batch(
         ple_rows=None,
         qsa_chunk_constants=[lane.verify.qsa_chunk_constants for lane in batch.lanes],
     )
+    if mtp_v2.tail_row_a_enabled() and (draft_samplers is None or batch.lanes[0].verify.split.greedy_from_row):
+        # D37 item 7b: each lane's row a_u first (its alignment residual), then the B-row head on them
+        _select_alignment_rows(batch, residual, accepts)
+        _deallocate(residual)
+        return _alignment_rows_a_head(model, batch, draft_samplers)
     hidden = alignment.final_mixer.rows(residual, flat_views=True)
     if draft_samplers is not None and batch.lanes[0].verify.split.greedy_from_row:
         # D37 item 2: no greedy chain; each lane's draw 0 takes the greedy id from its row a_u's candidate row
@@ -757,6 +762,44 @@ def _forward_alignment_batch(
     _select_alignment_rows(batch, residual, accepts)
     _deallocate(residual)
     return first_drafts
+
+
+def _alignment_rows_a_head(model, batch, draft_samplers) -> list[Any]:
+    """D37 item 7b: ``d_1'`` per lane from the lanes' landed alignment residuals (row u = lane u's row a_u): the B-row
+    final mixer and LM head, then the rows greedy (lane u of its id row) or, with the draft samplers
+    (greedy_from_row), each lane's draw 0 from its row of the B candidate rows, landed in its ``first_row``. Every op
+    of the B*R-row head is row-independent, so each row's values are its row a_u's there."""
+
+    dram = ttnn.DRAM_MEMORY_CONFIG
+    alignment = batch.lanes[0].verify.alignment
+    lanes = batch.batch
+    rows_in = ttnn.concat([lane.verify.alignment.residual for lane in batch.lanes], dim=2, memory_config=dram)
+    rows_in.update_tensor_topology(alignment.residual.tensor_topology())
+    hidden = alignment.final_mixer.rows(rows_in, flat_views=True)
+    _deallocate(rows_in)
+    if draft_samplers is None:
+        lanes_row = _resolve_rows(model, hidden, rows=lanes, sentinel_tail=batch.draft_sentinel)
+        _deallocate(hidden)
+        first_drafts = [_lane(lanes_row, lane.index) for lane in batch.lanes]
+        _deallocate(lanes_row)
+        return first_drafts
+    logits = mtp_v2.head_logits_rows(model, hidden, rows=lanes)
+    _deallocate(hidden)
+    candidates = mtp_v2.split_candidate_rows(
+        model.model_io.lm_head, logits, batch.lanes[0].verify.split, into=batch.draft_rows
+    )
+    mtp_v2.release_logits(logits)
+    drawn = []
+    for lane, sampler in zip(batch.lanes, draft_samplers):
+        own = ttnn.slice(
+            candidates, (0, 0, lane.index, 0), (1, 1, lane.index + 1, CANDIDATE_LANES_PER_ROW), memory_config=dram
+        )
+        _land(own, sampler.first_row, label=f"lane {lane.index} draft sampler first row")
+        drawn.append(sampler.draw(own, None, 0))
+        _deallocate(own)
+    if not mtp_v2.same_buffer(candidates, batch.draft_rows):
+        _deallocate(candidates)
+    return drawn
 
 
 def _sample_alignment_drafts(model, batch, draft_samplers, logits, greedy_lanes) -> list[Any]:

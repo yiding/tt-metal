@@ -18,6 +18,7 @@ SWITCHES = {
     sw.MTP_TAIL_REUSE_INPUTS: {1, 2, 4},
     sw.MTP_LM_HEAD_CHUNKS: {1, 2, 4},
     sw.MTP_SAMPLER_MERGE: {1, 2, 4},
+    sw.MTP_TAIL_ROW_A: {1, 2, 4},
 }
 
 
@@ -113,3 +114,9 @@ def test_no_device_sampler_merge_resolution() -> None:
 
     field = mtp_draft_sampling.Qwen38TTNNDraftSampler.__dataclass_fields__["sorted_rows"]
     assert field.default is False
+
+
+def test_no_device_tail_row_a_resolution() -> None:
+    on = {"QWEN38_TP": "2"}
+    assert mtp_v2.tail_row_a_enabled(on)
+    assert not mtp_v2.tail_row_a_enabled({**on, "QWEN38_FUSED_OFF": sw.MTP_TAIL_ROW_A})

@@ -8,6 +8,8 @@
 #       prints the byte count (--explain: the derivation on stderr too)
 #   source qwen38_pinned_cache.sh; qwen38_pinned_cache_bytes TP CONTEXT SEQS MTP(0|1) HOST_GIB
 #       the same as a shell function (run_qwen38_chat_server.sh and qwen38_vllm_serve.sh source it)
+#   qwen38_draft_lm_head_gate TP CONTEXT SEQS MTP (sourced): the MTP drafter's sampled-draft bf4 LM head (D39), on by
+#       default in a validated launch, off elsewhere; QWEN38_MTP_DRAFT_LM_HEAD_DTYPE=bf8 turns it off
 #   qwen38_expert_cache_gate TP CONTEXT SEQS (sourced, before the pinned default): the expert cache's launch decision --
 #       on by default in a validated launch (with the per-seqs resident list and the repo warm set), off elsewhere;
 #       QWEN38_EXPERT_CACHE=0 turns it off; an explicit request in an unsupported launch falls back to off (one warning)
@@ -130,6 +132,38 @@ qwen38_expert_cache_gate() {  # TP CONTEXT SEQS: the cache's launch decision (so
     fi
     [[ -n "${QWEN38_EXPERT_CACHE_SETS:-}" ]] || export QWEN38_EXPERT_CACHE_SETS="$QWEN38_EXPERT_CACHE_WARM_FILE"
     echo "INFO qwen38: expert cache on ($([[ $explicit == 1 ]] && echo "QWEN38_EXPERT_CACHE=${QWEN38_EXPERT_CACHE}" || echo "the default with ${validated}"); resident MoE layers ${QWEN38_RESIDENT_EXPERT_LAYERS}; QWEN38_EXPERT_CACHE=0 turns it off)" >&2
+}
+
+# D39: the MTP drafter's bf4 LM head copy (QWEN38_MTP_DRAFT_LM_HEAD_DTYPE, ttnn/decode_matmul.py), read only by the
+# split form's sampled-draft twins (the passes whose next drafts are sampled draws; greedy and argmax-draft passes keep
+# the bf8 verify head). On by default where it was measured to fit (D36: 171.6 MiB per card at TP2, beside the expert
+# cache's 128 slots at --max-model-len 32768, 1-2 sequences); elsewhere (TP1, TP4, longer launches, more sequences) it
+# would take DRAM the build gives to resident experts or the cache, so it stays off there with one info line.
+QWEN38_DRAFT_LM_HEAD_TP=2
+QWEN38_DRAFT_LM_HEAD_MAX_CONTEXT=32768
+QWEN38_DRAFT_LM_HEAD_MAX_SEQS=2
+
+qwen38_draft_lm_head_gate() {  # TP CONTEXT SEQS MTP: the drafter head copy's launch decision (sourced; exports it)
+    # QWEN38_MTP_DRAFT_LM_HEAD_DTYPE unset or empty (the default): bf4 in a validated MTP launch (one info line); off
+    #   elsewhere (one info line when MTP is on, nothing exported: the drafter shares the verify head).
+    # Set (bf4 / bf8 / bf16 / off ...): kept as given; bf8 or off is the kill switch (no copy, the D37 forms exactly).
+    local tp=$1 context=$2 seqs=${3:-1} mtp=${4:-1} why=
+    [[ -n "${QWEN38_MTP_DRAFT_LM_HEAD_DTYPE:-}" ]] && return 0
+    [[ "$mtp" == 0 ]] && return 0
+    if [[ "$tp" != "$QWEN38_DRAFT_LM_HEAD_TP" ]]; then
+        why="TP${tp}"
+    elif ! [[ "$context" =~ ^[0-9]+$ ]] || ((context > QWEN38_DRAFT_LM_HEAD_MAX_CONTEXT)); then
+        why="--max-model-len ${context}"
+    elif ! [[ "$seqs" =~ ^[0-9]+$ ]] || ((seqs < 1 || seqs > QWEN38_DRAFT_LM_HEAD_MAX_SEQS)); then
+        why="--max-num-seqs ${seqs}"
+    fi
+    local validated="TP${QWEN38_DRAFT_LM_HEAD_TP}, --max-model-len <= ${QWEN38_DRAFT_LM_HEAD_MAX_CONTEXT}, --max-num-seqs 1-${QWEN38_DRAFT_LM_HEAD_MAX_SEQS}"
+    if [[ -n "$why" ]]; then
+        echo "INFO qwen38: sampled-draft bf4 LM head off for this launch (${why}; it is on by default only with ${validated})" >&2
+        return 0
+    fi
+    export QWEN38_MTP_DRAFT_LM_HEAD_DTYPE=bf4
+    echo "INFO qwen38: sampled-draft bf4 LM head on (the default with ${validated}; QWEN38_MTP_DRAFT_LM_HEAD_DTYPE=bf8 turns it off)" >&2
 }
 
 qwen38_offloaded_layers() {  # TP CONTEXT SEQS MTP -> the build's offloaded MoE layers (estimate, see above)

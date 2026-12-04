@@ -9,7 +9,7 @@ import pytest
 
 import ttnn
 from models.demos.blackhole.qwen38_flash_next.ttnn.decode_matmul import DraftLMHeadPlan, draft_lm_head_plan
-from models.demos.blackhole.qwen38_flash_next.ttnn.mtp_v2 import drafter_lm_head
+from models.demos.blackhole.qwen38_flash_next.ttnn.mtp_v2 import drafter_lm_head, sampled_draft_head
 
 
 def test_unset_shares_the_verify_head():
@@ -49,5 +49,8 @@ def test_drafter_head_lookup():
     split = SimpleNamespace(model_io=SimpleNamespace(lm_head=verify_head, draft_lm_head=draft_head))
     legacy = SimpleNamespace(model_io=SimpleNamespace(lm_head=verify_head))
     assert drafter_lm_head(shared) is verify_head
-    assert drafter_lm_head(split) is draft_head
+    # D39: the copy serves only the sampled-draft twins' scope (tests/test_draft_head_sampled_no_device.py)
+    assert drafter_lm_head(split) is verify_head
+    with sampled_draft_head(split):
+        assert drafter_lm_head(split) is draft_head
     assert drafter_lm_head(legacy) is verify_head

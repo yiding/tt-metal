@@ -1290,11 +1290,81 @@ def _embed_rows(model: Qwen38TTNNTextModel, token_row):
 
 
 def drafter_lm_head(model):
-    """D36: the head the MTP drafter's calls run (the tail's alignment head, the draft rows): ``model_io.draft_lm_head``,
-    the verify head itself unless the builder attached a drafter-only copy (QWEN38_MTP_DRAFT_LM_HEAD_DTYPE)."""
+    """The head the MTP drafter's calls run (the tail's alignment head, the draft rows). D39: the verify head
+    (``model_io.lm_head``) everywhere except inside :func:`sampled_draft_head`, the capture of the sampled-draft twins,
+    where it is the drafter-only copy the builder attached (``model_io.draft_lm_head``, QWEN38_MTP_DRAFT_LM_HEAD_DTYPE;
+    the verify head itself when none was)."""
 
     model_io = model.model_io
-    return getattr(model_io, "draft_lm_head", model_io.lm_head)
+    if getattr(model_io, "draft_head_sampled", False):
+        return getattr(model_io, "draft_lm_head", model_io.lm_head)
+    return model_io.lm_head
+
+
+def has_drafter_head_copy(model) -> bool:
+    """D39: whether the builder attached a drafter-only LM head (a copy distinct from the verify head)."""
+
+    model_io = model.model_io
+    return getattr(model_io, "draft_lm_head", model_io.lm_head) is not model_io.lm_head
+
+
+def sampled_head_forms_supported(split: Any = None, environ: Mapping[str, str] | None = None) -> bool:
+    """D39: whether the sampled split pass runs the drafter's head only in the 1-row (B-row) forms that
+    :func:`warm_sampled_head_programs` compiles without a model pass: D37 item 7b (the row-a head) and item 2 (the draws
+    take their greedy id from the candidate row), both default on. With either off the tail runs the R-row head (and a
+    greedy chain on the drafter's logits), so no drafter-only copy is used. ``split``: its ``greedy_from_row`` (else the
+    switch)."""
+
+    if not tail_row_a_enabled(environ):
+        return False
+    if split is not None:
+        return bool(getattr(split, "greedy_from_row", False))
+    from models.demos.blackhole.qwen38_flash_next.ttnn.fused import sampler_tail as fused_sampler_tail
+
+    return fused_sampler_tail.greedy_from_row_enabled(environ)
+
+
+def sampled_head_twins_wanted(model, draft_sampler, split: Any = None) -> bool:
+    """D39: whether a split capture also captures the sampled-draft twins of its tail and draft (the drafter-only head):
+    a draft sampler (the drafts can be sampled at all), a drafter-only copy and the supported head forms
+    (:func:`sampled_head_forms_supported`)."""
+
+    return draft_sampler is not None and has_drafter_head_copy(model) and sampled_head_forms_supported(split)
+
+
+class sampled_draft_head(AbstractContextManager):
+    """D39: inside, :func:`drafter_lm_head` is the drafter-only copy (the capture of the sampled-draft twins: the split
+    tail's alignment head and the draft rows). Outside, every drafter call runs the verify head."""
+
+    def __init__(self, model) -> None:
+        self.model_io = model.model_io
+        if not has_drafter_head_copy(model):
+            raise ValueError("the sampled-draft head needs a drafter-only LM head copy (QWEN38_MTP_DRAFT_LM_HEAD_DTYPE)")
+
+    def __enter__(self):
+        if getattr(self.model_io, "draft_head_sampled", False):
+            raise RuntimeError("the sampled-draft head is already selected")
+        self.model_io.draft_head_sampled = True
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self.model_io.draft_head_sampled = False
+
+
+# D39: process-wide counts of the passes that replayed the sampled-draft twins (B=1 split passes, batch passes), for the
+# serve log's per-request line (cumulative; ``sampled_head_counts``)
+SAMPLED_HEAD_PASSES = {"passes": 0, "batch_passes": 0}
+
+
+def sampled_head_counts() -> dict[str, int]:
+    return dict(SAMPLED_HEAD_PASSES)
+
+
+def draws_sampled(policy) -> bool:
+    """D39: whether a pass's next drafts are sampled draws (a draft policy that is not greedy); the sampled-draft twins
+    (the drafter-only head) serve exactly these passes, the argmax drafts keep the verify head."""
+
+    return policy is not None and not getattr(policy, "greedy", True)
 
 
 def _resolve_rows(
@@ -1440,7 +1510,7 @@ def _alignment_row_a_head(model, verify, draft_sampler):
     matmuls, per-row scans and resolves), so row a's values are its."""
 
     alignment = verify.alignment
-    lm_head = model.model_io.lm_head
+    lm_head = drafter_lm_head(model)
     dram = ttnn.DRAM_MEMORY_CONFIG
     hidden = alignment.final_mixer(alignment.residual)
     logits = drafter_logits(lm_head, hidden, chunks=draft_step_chunks(lm_head, verify.split, sampled=draft_sampler is not None))
@@ -2289,9 +2359,9 @@ def greedy_from_row_resolved(
 def head_logits_rows(model: Qwen38TTNNTextModel, hidden_rows, *, rows: int, chunks: bool | None = None):
     """D37 item 2: :func:`_resolve_rows`' LM head without its greedy chain: the ``rows`` real rows' sharded logits,
     read only by the candidate rows' scan; with ``chunks`` (item 3a; None: ``logit_chunks_enabled``) the LM head's
-    chunks unconcatenated. Release them with :func:`release_logits`."""
+    chunks unconcatenated. Release them with :func:`release_logits`. The drafter's head (:func:`drafter_lm_head`)."""
 
-    lm_head = model.model_io.lm_head
+    lm_head = drafter_lm_head(model)
     if chunks is None:
         chunks = logit_chunks_enabled()
     if rows == CHUNK_ROWS:
@@ -2374,6 +2444,32 @@ def warm_fused_chunk_programs(model, verify) -> bool:
     _deallocate(resolved)
     lane = _lane(resolved_lanes, 0)
     _deallocate(resolved_lanes, lane)
+    return True
+
+
+def warm_sampled_head_programs(model, verify) -> bool:
+    """D39: compile the sampled-draft twins' programs on the drafter-only head (the 1-row form: final mixer, the head on
+    the logits form a sampled draft reads, the candidate-row scan into the first row (the row-a head) and the scratch
+    row (a draft step)) on ``alignment.residual`` without a model pass: no MoE layer runs, so the expert cache, the KV
+    pages and the position are untouched (D37's lesson: an extra warm pass moves the cache's state at serve start and
+    greedy requests drift). Before any capture, misses allowed. Returns whether it ran."""
+
+    split = getattr(verify, "split", None)
+    sampler = getattr(split, "draft_sampler", None)
+    if not sampled_head_twins_wanted(model, sampler, split):
+        return False
+    alignment = verify.alignment
+    with sampled_draft_head(model):
+        lm_head = drafter_lm_head(model)
+        chunked = draft_step_chunks(lm_head, split, sampled=True)
+        hidden = alignment.final_mixer(alignment.residual)
+        for into in (sampler.first_row, sampler.scratch_row):
+            logits = drafter_logits(lm_head, hidden, chunks=chunked)
+            row = split_candidate_rows(lm_head, logits, split, into=into)
+            release_logits(logits)
+            if not same_buffer(row, into):
+                _deallocate(row)
+        _deallocate(hidden)
     return True
 
 
@@ -3430,12 +3526,20 @@ class Qwen38TTNNMTPTraces:
     # D26: the split form's device accept program (``mtp_spec_accept``), replayed between head and tail when the
     # chain's planner decides a pass on device
     verify_accept: Any = None
+    # D39: the split form's sampled-draft twins of its tail and draft, captured on the drafter-only LM head
+    # (``sampled_draft_head``); a pass replays them when its next drafts are sampled draws (``tail_and_draft``)
+    verify_tail_sampled_head: Any = None
+    draft_sampled_head: Any = None
 
     def __post_init__(self) -> None:
         if (self.verify_catch_up is None) == (self.commit is None):
             raise ValueError("exactly one of verify_catch_up / commit must be captured")
         if (self.verify_head is None) != (self.verify_tail is None):
             raise ValueError("the split verify captures its head and its tail together")
+        if (self.verify_tail_sampled_head is None) != (self.draft_sampled_head is None):
+            raise ValueError("the sampled-draft twins capture the tail and the draft together")
+        if self.verify_tail_sampled_head is not None and self.verify_head is None:
+            raise ValueError("the sampled-draft twins belong to the split verify")
         forms = [
             name
             for name, captured in (
@@ -3467,6 +3571,20 @@ class Qwen38TTNNMTPTraces:
     def form(self) -> str:
         return "split" if self.split else "sampled" if self.device_sampled else "fused"
 
+    @property
+    def sampled_head(self) -> bool:
+        """D39: whether the sampled-draft twins (the drafter-only head) were captured."""
+
+        return self.draft_sampled_head is not None
+
+    def tail_and_draft(self, sampled_draws: bool) -> tuple[Any, Any, bool]:
+        """D39: the split tail and draft a pass replays: the sampled-draft twins when its next drafts are sampled draws
+        and they were captured, else the verify head's; and whether the twins were chosen."""
+
+        if sampled_draws and self.sampled_head:
+            return self.verify_tail_sampled_head, self.draft_sampled_head, True
+        return self.verify_tail, self.draft, False
+
     def ids(self) -> list[int]:
         """Every captured trace id, for release and the pre-replay allocation check."""
 
@@ -3482,6 +3600,8 @@ class Qwen38TTNNMTPTraces:
                 self.commit,
                 self.draft_history,
                 self.draft,
+                self.verify_tail_sampled_head,
+                self.draft_sampled_head,
             )
             if trace_id is not None
         ]
@@ -3683,6 +3803,7 @@ class Qwen38TTNNMTPChain:
         self.draft_mismatches = 0  # sampled drafts the host law did not predict (never expected)
         # D42: the next pass prelaunched (``prelaunch``): (tokens, segments, form, plan, pending cut); ``step`` resumes it
         self._prelaunched: tuple[Any, ...] | None = None
+        self.sampled_head_passes = 0  # D39: split passes that replayed the sampled-draft twins (the drafter-only head)
 
     def _require_room(self) -> None:
         if self.finished:
@@ -3732,15 +3853,18 @@ class Qwen38TTNNMTPChain:
                 if early_reader is not None:
                     early_reader.verify_launched()
             elif plan is not None:
+                # D39: the twins by the plan's draft policy, as the unprelaunched device-decided pass picks them
+                tail, draft, chosen = self.traces.tail_and_draft(draws_sampled(plan.draft_policy))
                 self._timed(segments, f"verify_accept_{form}", lambda: launch(self.traces.verify_accept))
-                self._timed(segments, f"verify_tail_{form}", lambda: launch(self.traces.verify_tail))
+                self._timed(segments, f"verify_tail_{form}", lambda: launch(tail))
             else:
                 head = self._timed(
                     segments, "head_readback", lambda: read_verify_head(self.head_output, rows=self.verify.rows)
                 )
                 decision = self._timed(segments, "decision", lambda: self.decide_pass(tokens, head))
+                tail, draft, chosen = self.traces.tail_and_draft(draws_sampled(decision.draft_policy))
                 self._timed(segments, "decision_write", lambda: write_verify_decision(self.model, self.verify, decision))
-                self._timed(segments, f"verify_tail_{form}", lambda: launch(self.traces.verify_tail))
+                self._timed(segments, f"verify_tail_{form}", lambda: launch(tail))
         elif self.traces.device_sampled:
             # The device decides: the hook writes the pass's uniforms, one launch runs the head, the accept program
             # and the tail; no host stop, no decision writes (the program wrote the split's buffers).
@@ -3766,10 +3890,11 @@ class Qwen38TTNNMTPChain:
             )
         ) is not None:
             # D26: the device decides: the control row, then head, accept program and tail back to back (no host stop)
+            tail, draft, chosen = self.traces.tail_and_draft(draws_sampled(plan.draft_policy))
             self._timed(segments, "control_write", lambda: write_spec_control(self.model, self.verify, plan))
             self._timed(segments, f"verify_head_{form}", lambda: launch(self.traces.verify_head))
             self._timed(segments, f"verify_accept_{form}", lambda: launch(self.traces.verify_accept))
-            self._timed(segments, f"verify_tail_{form}", lambda: launch(self.traces.verify_tail))
+            self._timed(segments, f"verify_tail_{form}", lambda: launch(tail))
         else:
             # The head, the one blocking read of its row, the host's verdict, its four writes, the tail.
             self._timed(segments, f"verify_head_{form}", lambda: launch(self.traces.verify_head))
@@ -3777,13 +3902,19 @@ class Qwen38TTNNMTPChain:
                 segments, "head_readback", lambda: read_verify_head(self.head_output, rows=self.verify.rows)
             )
             decision = self._timed(segments, "decision", lambda: self.decide_pass(tokens, head))
+            tail, draft, chosen = self.traces.tail_and_draft(draws_sampled(decision.draft_policy))
             self._timed(segments, "decision_write", lambda: write_verify_decision(self.model, self.verify, decision))
-            self._timed(segments, f"verify_tail_{form}", lambda: launch(self.traces.verify_tail))
+            self._timed(segments, f"verify_tail_{form}", lambda: launch(tail))
         if self.traces.draft_history is not None:
             self._timed(segments, f"draft_history_{form}", lambda: launch(self.traces.draft_history))
             if self.commit_queue is not None:
                 self.commit_queue.history_derived()  # the commit of this pass may start here, on its own queue
-        self._timed(segments, f"draft_{form}", lambda: launch(self.traces.draft))
+        if self.traces.split:
+            self.sampled_head_passes += int(chosen)
+            SAMPLED_HEAD_PASSES["passes"] += int(chosen)
+        else:
+            draft = self.traces.draft
+        self._timed(segments, f"draft_{form}", lambda: launch(draft))
         early_rows = lanes = None
         if early_reader is not None:
             # The verify lanes on the second queue while the draft runs, then the next pass's rows 0-1.
@@ -4989,6 +5120,8 @@ __all__ = [
     "drafter_logits",
     "fused_form_warm_needed",
     "warm_fused_chunk_programs",
+    "sampled_head_forms_supported",
+    "warm_sampled_head_programs",
     "logit_chunks_enabled",
     "release_logits",
     "fill_prologue_slot",

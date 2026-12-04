@@ -777,7 +777,9 @@ def _alignment_rows_a_head(model, batch, draft_samplers) -> list[Any]:
     hidden = alignment.final_mixer.rows(rows_in, flat_views=True)
     _deallocate(rows_in)
     if draft_samplers is None:
-        lanes_row = _resolve_rows(model, hidden, rows=lanes, sentinel_tail=batch.draft_sentinel)
+        lanes_row = _resolve_rows(
+            model, hidden, rows=lanes, sentinel_tail=batch.draft_sentinel, lm_head=mtp_v2.drafter_lm_head(model)
+        )
         _deallocate(hidden)
         first_drafts = [_lane(lanes_row, lane.index) for lane in batch.lanes]
         _deallocate(lanes_row)
@@ -785,7 +787,7 @@ def _alignment_rows_a_head(model, batch, draft_samplers) -> list[Any]:
     logits = mtp_v2.head_logits_rows(model, hidden, rows=lanes)
     _deallocate(hidden)
     candidates = mtp_v2.split_candidate_rows(
-        model.model_io.lm_head, logits, batch.lanes[0].verify.split, into=batch.draft_rows
+        mtp_v2.drafter_lm_head(model), logits, batch.lanes[0].verify.split, into=batch.draft_rows
     )
     mtp_v2.release_logits(logits)
     drawn = []
@@ -1427,6 +1429,10 @@ def warm_batch(model, batch: Qwen38TTNNMTPBatchState, *, paged_view, sampling: A
         report["split"] = split_rows
         report["split_equal"] = [own == reference for own, reference in zip(split_rows, references)]
         report["equal"] &= all(report["split_equal"])
+        if mtp_v2.sampled_head_twins_wanted(model, samplers, batch.lanes[0].verify.split):
+            # D39: the sampled-draft twins' programs (the drafter-only head's B-row forms) without a model pass, so the
+            # expert cache's state at serve start stays the verify head's (D37's lesson)
+            report["sampled_head"] = warm_batch_sampled_head_programs(model, batch)
     forward_commit_batch(model, batch, paged_view=paged_view)
     ttnn.synchronize_device(mesh)
     if spec_accept_batch_ready(batch):
@@ -1437,6 +1443,31 @@ def warm_batch(model, batch: Qwen38TTNNMTPBatchState, *, paged_view, sampling: A
     for lane, position in zip(batch.lanes, positions):
         lane.state.position.reset(position, 0)
     return report
+
+
+def warm_batch_sampled_head_programs(model, batch) -> bool:
+    """D39: compile the batch sampled-draft twins' programs on the drafter-only head without a model pass: the B-row
+    final mixer on the lanes' alignment residuals, the head on the B rows (:func:`mtp_v2.head_logits_rows`, the form
+    the row-a heads and every draft step read) and the candidate-row scan into ``batch.draft_rows``. No MoE layer
+    runs: the expert cache, the KV pages and the positions are untouched. Returns whether it ran."""
+
+    split = batch.lanes[0].verify.split
+    if not mtp_v2.sampled_head_twins_wanted(model, batch.draft_samplers, split):
+        return False
+    dram = ttnn.DRAM_MEMORY_CONFIG
+    alignment = batch.lanes[0].verify.alignment
+    with mtp_v2.sampled_draft_head(model):
+        rows_in = ttnn.concat([lane.verify.alignment.residual for lane in batch.lanes], dim=2, memory_config=dram)
+        rows_in.update_tensor_topology(alignment.residual.tensor_topology())
+        hidden = alignment.final_mixer.rows(rows_in, flat_views=True)
+        _deallocate(rows_in)
+        logits = mtp_v2.head_logits_rows(model, hidden, rows=batch.batch)
+        _deallocate(hidden)
+        candidates = mtp_v2.split_candidate_rows(mtp_v2.drafter_lm_head(model), logits, split, into=batch.draft_rows)
+        mtp_v2.release_logits(logits)
+        if not mtp_v2.same_buffer(candidates, batch.draft_rows):
+            _deallocate(candidates)
+    return True
 
 
 # --------------------------------------------------------------------------- captures
@@ -1467,6 +1498,25 @@ class Qwen38TTNNMTPBatchTraces:
     head_output: Qwen38TTNNBatchHeadOutput | None = None
     split_output: Qwen38TTNNBatchVerifyOutput | None = None
     verify_accept: Any = None  # D26: the batch device accept program (QWEN38_MTP_SPEC_DEVICE_ACCEPT on)
+    # D39: the split tail's and draft's sampled-draft twins on the drafter-only LM head (``mtp_v2.sampled_draft_head``)
+    # and the twin tail's output (the twin draft's input); a batch pass replays them when every live lane's next drafts
+    # are sampled draws (``tail_and_draft``)
+    verify_tail_sampled_head: Any = None
+    split_draft_sampled_head: Any = None
+    split_output_sampled_head: Qwen38TTNNBatchVerifyOutput | None = None
+
+    @property
+    def sampled_head(self) -> bool:
+        return self.split_draft_sampled_head is not None
+
+    def tail_and_draft(self, sampled_draws: bool) -> tuple[Any, Any, bool]:
+        """D39: the split tail and draft of a batch pass: the sampled-draft twins when ``sampled_draws`` (every live
+        lane's next drafts are sampled draws) and they were captured, else the verify head's; and whether the twins
+        were chosen."""
+
+        if sampled_draws and self.sampled_head:
+            return self.verify_tail_sampled_head, self.split_draft_sampled_head, True
+        return self.verify_tail, self.split_draft, False
 
     def handles(self) -> list[Any]:
         return [
@@ -1479,12 +1529,18 @@ class Qwen38TTNNMTPBatchTraces:
                 self.verify_tail,
                 self.split_draft,
                 self.verify_accept,
+                self.verify_tail_sampled_head,
+                self.split_draft_sampled_head,
             )
             if handle is not None
         ]
 
     def outputs(self) -> list[Any]:
-        return [output for output in (self.verify_output, self.head_output, self.split_output) if output is not None]
+        return [
+            output
+            for output in (self.verify_output, self.head_output, self.split_output, self.split_output_sampled_head)
+            if output is not None
+        ]
 
 
 def capture_batch(
@@ -1533,6 +1589,23 @@ def capture_batch(
         )
         traces.verify_head, traces.verify_tail, traces.split_draft = head, tail, split_draft
         traces.head_output, traces.split_output = head_output, split_output
+        if mtp_v2.sampled_head_twins_wanted(model, samplers):
+            # D39: the tail and its draft again on the drafter-only head, for the all-sampled batch passes
+            with mtp_v2.sampled_draft_head(model):
+                tail_s, split_output_s = captured(
+                    "verify_tail_sampled_head",
+                    lambda: forward_verify_tail_batch(
+                        model, batch, head_output, paged_view=paged_view, draft_samplers=samplers
+                    ),
+                )
+                split_draft_s, _ = captured(
+                    "split_draft_sampled_head",
+                    lambda: forward_draft_batch(
+                        model, batch, split_output_s, paged_view=paged_view, draft_samplers=samplers
+                    ),
+                )
+            traces.verify_tail_sampled_head, traces.split_draft_sampled_head = tail_s, split_draft_s
+            traces.split_output_sampled_head = split_output_s
         if spec_accept_batch_ready(batch):
             # D26: the accept program alone (no MoE: one segment), replayed between the head and the tail
             traces.verify_accept, _ = captured("verify_accept", lambda: forward_spec_accept_batch(batch, head_output))

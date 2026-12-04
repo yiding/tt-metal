@@ -97,10 +97,14 @@ CHUNK_TRACE_RESERVE_BYTES_PER_DEVICE = {1: 192 << 20, 2: 160 << 20, 4: 0}
 # 34.5 / 26.2 MB, TP1 30.2 / 46.5 / 29.9 MB. The decode + chunk traces with MTP minus without: TP2 8.8 / 7.7 MB, TP1
 # 9.5 / 8.4 MB (an upper bound: it also holds the cuts of the layers the MTP layer and its states moved to the CPU).
 # Rounded up from the larger (the fused kernels can be switched off) like the decode and chunk terms.
+# D39 ``sampled_head``: the split form's sampled-draft twins (its tail and draft again, on the drafter-only LM head;
+# captured with QWEN38_MTP_DRAFT_LM_HEAD_DTYPE): an estimate until measured (the tail and draft are under two thirds of
+# the split form's 34.5 / 46.5 MB at TP2 / TP1), the chain's open records the measured size
+# (``mtp_split_sampled_head_traces``).
 MTP_TRACE_RESERVE_BYTES_PER_DEVICE = {
-    1: {"rows": 16 << 20, "fused": 56 << 20, "split": 68 << 20, "sampled": 56 << 20},
-    2: {"rows": 16 << 20, "fused": 48 << 20, "split": 56 << 20, "sampled": 48 << 20},
-    4: {"rows": 0, "fused": 0, "split": 0, "sampled": 0},
+    1: {"rows": 16 << 20, "fused": 56 << 20, "split": 68 << 20, "sampled": 56 << 20, "sampled_head": 32 << 20},
+    2: {"rows": 16 << 20, "fused": 48 << 20, "split": 56 << 20, "sampled": 48 << 20, "sampled_head": 24 << 20},
+    4: {"rows": 0, "fused": 0, "split": 0, "sampled": 0, "sampled_head": 0},
 }
 MTP_TRACE_FORMS = ("fused", "split", "sampled")
 
@@ -346,10 +350,13 @@ def chunk_traces_from_env() -> bool:
     return value == "1"
 
 
-def mtp_trace_reserve_bytes_per_device(tp_size: int = TP_SIZE, *, forms: tuple[str, ...] = ()) -> int:
+def mtp_trace_reserve_bytes_per_device(
+    tp_size: int = TP_SIZE, *, forms: tuple[str, ...] = (), sampled_head: bool = False
+) -> int:
     """U6 (MTP): the traced MTP chain's extra trace DRAM per device for the verify ``forms`` captured (``fused`` always
     first; ``split`` with sampling; ``sampled`` with the device acceptance): the MTP layer's rows in the decode and chunk
-    traces plus each form's bodies. 0 without forms."""
+    traces plus each form's bodies, plus (D39 ``sampled_head``, with ``split``) the split form's sampled-draft twins.
+    0 without forms."""
 
     forms = tuple(forms)
     if not forms:
@@ -357,7 +364,8 @@ def mtp_trace_reserve_bytes_per_device(tp_size: int = TP_SIZE, *, forms: tuple[s
     if forms[0] != "fused" or len(set(forms)) != len(forms) or any(form not in MTP_TRACE_FORMS for form in forms):
         raise ValueError(f"MTP verify forms must start with 'fused' and come from {MTP_TRACE_FORMS}, got {forms!r}")
     table = MTP_TRACE_RESERVE_BYTES_PER_DEVICE[tp_size]
-    return table["rows"] + sum(table[form] for form in forms)
+    twins = table["sampled_head"] if sampled_head and "split" in forms else 0
+    return table["rows"] + sum(table[form] for form in forms) + twins
 
 
 def trace_reserve_bytes_per_device(
@@ -366,6 +374,7 @@ def trace_reserve_bytes_per_device(
     traced: bool | None = None,
     chunks: bool | None = None,
     mtp_forms: tuple[str, ...] = (),
+    mtp_sampled_head: bool = False,
 ) -> int:
     """DRAM per device the segmented traces take after the placement (trace buffers, the readbacks, the retained HEAD
     handoffs): ``QWEN38_HYBRID_TRACE_RESERVE_MIB`` when set, else the measured composed-chain size at this TP (fused
@@ -386,7 +395,7 @@ def trace_reserve_bytes_per_device(
     if chunks is None:
         chunks = chunk_traces_from_env()
     chunk_bytes = CHUNK_TRACE_RESERVE_BYTES_PER_DEVICE[tp_size] if chunks else 0
-    mtp_bytes = mtp_trace_reserve_bytes_per_device(tp_size, forms=mtp_forms)
+    mtp_bytes = mtp_trace_reserve_bytes_per_device(tp_size, forms=mtp_forms, sampled_head=mtp_sampled_head)
     return DECODE_TRACE_RESERVE_BYTES_PER_DEVICE[tp_size] + chunk_bytes + mtp_bytes
 
 

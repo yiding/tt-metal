@@ -119,6 +119,16 @@ def lane_trace_reserve_bytes_per_device(forms: Sequence[str], tp_size: int | Non
     return sum(table[form] for form in forms)
 
 
+def batch_draws_sampled(policies: Sequence[Any]) -> bool:
+    """D39: whether a batch pass replays the sampled-draft twins (the drafter-only LM head): every live lane's next
+    drafts are sampled draws (``mtp_v2.draws_sampled`` of its plan's or decision's draft policy). A greedy lane (the
+    fused form, or a split lane with argmax drafts: logprobs, greedy parameters) keeps the verify head for the whole
+    batch, so its drafts are the ones its B=1 passes would draw."""
+
+    policies = list(policies)
+    return bool(policies) and all(mtp_v2.draws_sampled(policy) for policy in policies)
+
+
 def lane_paged_view(paged_chain: Any, mesh_device: Any) -> Any:
     """A lane's view of the chain's paged QSA caches (M4 W20 on the pool): the same pools (the very dict: a module bound
     later binds once for everyone) read through the lane's own page table (``Qwen38QSAPageTable``, a fixed-address
@@ -466,6 +476,7 @@ class Qwen38ChainMTPLanes:
         self.batch_traces: mtp_batch.Qwen38TTNNMTPBatchTraces | None = None
         self.batch_capture_ms: dict[str, float] = {}
         self.batch_passes = 0
+        self.batch_sampled_head_passes = 0  # D39: batch passes that replayed the sampled-draft twins
         self.pending_batch: dict[str, Any] | None = None  # W35: a batch head awaiting vLLM's decisions
         self.prelaunched_batch: dict[str, Any] | None = None  # D42: a batch pass launched up to its first cut
         self.draft_fix = lane_draft_fix_from_env() if draft_fix is None else bool(draft_fix)  # D15
@@ -480,6 +491,8 @@ class Qwen38ChainMTPLanes:
         self.timing: dict[str, float] = {}
         self.trace_dram_bytes_per_bank: int | None = None
         self.paged = False
+        # D39: whether the split captures add the sampled-draft twins (the chain open sets it before the placement)
+        self.sampled_head = False
 
     # ------------------------------------------------------------------ the chain open's hooks
 
@@ -498,6 +511,9 @@ class Qwen38ChainMTPLanes:
         if override:  # an experiment's knob: the lanes' whole trace reserve in MiB
             return int(override) << 20
         per_lane = lane_trace_reserve_bytes_per_device(self.forms or ("fused", "split"))
+        if self.sampled_head:
+            # D39: each lane's (and, through the batch share, the batch's) sampled-draft twins of the split tail and draft
+            per_lane += lane_trace_reserve_bytes_per_device(("sampled_head",))
         if not self.batch_enabled:
             return self.lanes * per_lane  # stage 1, unchanged
         # Stage 2 (lab note 2026-11-22 - q38fn mtp batched verify): the B=1 table's reserve is ~1.75x what the lanes'
@@ -753,6 +769,29 @@ class Qwen38ChainMTPLanes:
             target.split_verify_output, target.head_output = split_output, head_output
             for tensor in (split_output.readback, head_output.readback, head_output.roots, head_output.logits.tensor):
                 acknowledge_corruptible(tensor)
+            if mtp_v2.sampled_head_twins_wanted(model, draft_sampler):
+                # D39: the tail and its draft again on the drafter-only head (the lane's sampled-draft passes)
+                with mtp_v2.sampled_draft_head(model):
+                    twin_tail, twin_output = captured(
+                        "verify_tail_sampled_head",
+                        lambda: mtp_v2.capture_verify_tail(
+                            model, verify, state, head_output, catch_up=False, draft_sampler=draft_sampler, **common
+                        ),
+                    )
+                    twin_draft, _ = captured(
+                        "split_draft_sampled_head",
+                        lambda: (
+                            mtp_v2.capture_draft(
+                                model, verify, draft_state, state, twin_output, draft_sampler=draft_sampler, **common
+                            ),
+                            None,
+                        ),
+                    )
+                target.split_traces = replace(
+                    target.split_traces, verify_tail_sampled_head=twin_tail, draft_sampled_head=twin_draft
+                )
+                target.split_verify_output_sampled_head = twin_output
+                acknowledge_corruptible(twin_output.readback)
             if mtp_v2.spec_accept_ready(verify):
                 # D26: the lane's device accept program (QWEN38_MTP_SPEC_DEVICE_ACCEPT=1), between head and tail
                 # q source B: the lane's segment of the batch wide row (its next drafts' q after a batch pass)
@@ -839,7 +878,7 @@ class Qwen38ChainMTPLanes:
             for handle in target.segmented_handles():
                 handle.trace.release(mesh)
             target.traces = target.split_traces = None
-            for name in ("verify_output", "split_verify_output", "head_output"):
+            for name in ("verify_output", "split_verify_output", "split_verify_output_sampled_head", "head_output"):
                 output = getattr(target, name)
                 if output is not None and getattr(output, "active", True):
                     output.release_tensors()
@@ -1128,9 +1167,13 @@ class Qwen38ChainMTPLanes:
             if not split:
                 timed("draft_enqueue", lambda: launch(traces.draft))
             elif device:
+                # D39: the twins (the drafter-only head's tail and draft) when every live lane's next drafts are sampled
+                tail, draft, chosen = traces.tail_and_draft(
+                    batch_draws_sampled([plans[index].draft_policy for index in sorted(loops)])
+                )
                 timed("verify_accept_enqueue", lambda: launch(traces.verify_accept))
-                timed("verify_tail_enqueue", lambda: launch(traces.verify_tail))
-                timed("draft_enqueue", lambda: launch(traces.split_draft))
+                timed("verify_tail_enqueue", lambda: launch(tail))
+                timed("draft_enqueue", lambda: launch(draft))
             else:
                 heads = timed("head_readback", lambda: mtp_batch.read_batch_head(traces.head_output, batch))
                 for index, lane in enumerate(self.items):
@@ -1152,16 +1195,23 @@ class Qwen38ChainMTPLanes:
                             head.accepted, head.next_token, tuple(head.argmaxes), {"rider": True}
                         )
                     timed("decision_write", lambda d=decision, l=lane: mtp_v2.write_verify_decision(model, l.mtp.verify, d))
-                timed("verify_tail_enqueue", lambda: launch(traces.verify_tail))
-                timed("draft_enqueue", lambda: launch(traces.split_draft))
-            tail = chain._cache_pass_tail()
-            if tail is not None:
-                timed("cache_tail", tail)  # M5 C6: the expert cache's tail work under the tail and the draft
+                lane_policies = [
+                    decisions[index].draft_policy if index in decisions else None for index in sorted(loops)
+                ]
+                tail, draft, chosen = traces.tail_and_draft(batch_draws_sampled(lane_policies))
+                timed("verify_tail_enqueue", lambda: launch(tail))
+                timed("draft_enqueue", lambda: launch(draft))
+            cache_tail = chain._cache_pass_tail()
+            if cache_tail is not None:
+                timed("cache_tail", cache_tail)  # M5 C6: the expert cache's tail work under the tail and the draft
             if split and batch.draft_samplers is not None:
                 rows = timed("readback", lambda: mtp_batch.read_batch_pass_rows_sampled(batch))
             else:
                 rows = timed("readback", lambda: mtp_batch.read_batch_pass_rows(batch))
         timing["batch_pass"] = state["elapsed"] + clock() - started
+        if split:
+            self.batch_sampled_head_passes += int(chosen)
+            mtp_v2.SAMPLED_HEAD_PASSES["batch_passes"] += int(chosen)
         records: dict[int, Any] = {}
         for index, loop in loops.items():
             readback, next_tokens, *draw_rows = rows[index]

@@ -365,9 +365,12 @@ def default_dense_weight_plan(environ: Mapping[str, str] | None = None) -> Dense
     return DenseWeightPlan(dtypes)
 
 
-# D36: a drafter-only copy of the LM head. ``QWEN38_MTP_DRAFT_LM_HEAD_DTYPE`` (bf16 / bf8 / bf4; unset: the drafter
-# shares the verify head) builds a second set of LM-head chunks that only the MTP drafter's head calls read (the verify
-# tail's alignment head, the draft rows); the verify head keeps the dense plan's ``lm_head`` dtype.
+# D36: a drafter-only copy of the LM head. ``QWEN38_MTP_DRAFT_LM_HEAD_DTYPE`` (bf16 / bf8 / bf4; unset, off, 0, none
+# or shared: the drafter shares the verify head; the verify head's own dtype is the same) builds a second set of LM-head
+# chunks that only the MTP drafter's head calls read; the verify head keeps the dense plan's ``lm_head`` dtype. D39: only
+# the split form's sampled-draft twins read it (the passes whose next drafts are sampled draws; mtp_v2.sampled_draft_head);
+# the launchers set bf4 on the validated launches (tools/qwen38_pinned_cache.sh qwen38_draft_lm_head_gate), and
+# ``bf8`` (or ``off``) is the kill switch.
 # ``QWEN38_MTP_DRAFT_LM_HEAD_FIDELITY`` (LoFi / HiFi2 / HiFi3 / HiFi4) overrides the dtype's DENSE_MATH_FIDELITY_NAMES
 # entry. ``QWEN38_MTP_DRAFT_LM_HEAD_SHADOW`` (a dtype; measurement only) builds a third head that the drafter also
 # runs on the same rows, its candidate rows recorded beside the drafter's (``mtp_draft_head_shadow``).
@@ -375,6 +378,7 @@ DRAFT_LM_HEAD_DTYPE_ENV = "QWEN38_MTP_DRAFT_LM_HEAD_DTYPE"
 DRAFT_LM_HEAD_FIDELITY_ENV = "QWEN38_MTP_DRAFT_LM_HEAD_FIDELITY"
 DRAFT_LM_HEAD_SHADOW_ENV = "QWEN38_MTP_DRAFT_LM_HEAD_SHADOW"
 MATH_FIDELITY_NAMES = ("LoFi", "HiFi2", "HiFi3", "HiFi4")
+DRAFT_LM_HEAD_SHARED_VALUES = ("", "off", "0", "none", "shared")  # the drafter shares the verify head
 
 
 @dataclass(frozen=True)
@@ -405,7 +409,9 @@ def draft_lm_head_plan(environ: Mapping[str, str] | None = None) -> DraftLMHeadP
 
     def dtype_of(key):
         raw = env.get(key, "").strip()
-        return parse_dense_weight_dtype(raw, source=key) if raw else None
+        if raw.lower() in DRAFT_LM_HEAD_SHARED_VALUES:
+            return None
+        return parse_dense_weight_dtype(raw, source=key)
 
     return DraftLMHeadPlan(
         dtype=dtype_of(DRAFT_LM_HEAD_DTYPE_ENV),

@@ -1406,7 +1406,29 @@ class Qwen38TTNNBuilder:
         """D36 (``draft_lm_head_plan``): a drafter-only LM head copy and the measurement-only shadow head; nothing
         when the switches are unset (the drafter shares ``model_io.lm_head``)."""
 
+        from models.demos.blackhole.qwen38_flash_next.ttnn.mtp_draft_sampling import sampled_drafts_from_env
+
         plan = draft_lm_head_plan()
+        if plan.dtype is not None and not sampled_drafts_from_env():
+            # D39: only the sampled-draft twins read the copy, and with the argmax drafts no pass draws
+            from loguru import logger
+
+            logger.info(
+                "qwen38 drafter LM head: QWEN38_MTP_SAMPLED_DRAFTS=0 (argmax drafts): no drafter-only copy is built"
+            )
+            plan = dataclasses.replace(plan, dtype=None, fidelity=None)
+        if plan.dtype is not None:
+            from models.demos.blackhole.qwen38_flash_next.ttnn import mtp_v2
+
+            if not mtp_v2.sampled_head_forms_supported():
+                # D39: the twins' programs warm without a model pass only in the row-a / greedy-from-row forms
+                from loguru import logger
+
+                logger.info(
+                    "qwen38 drafter LM head: QWEN38_FUSED_OFF turns off mtp_tail_row_a or sampler_greedy_from_row: "
+                    "the sampled drafts keep the verify head, no drafter-only copy is built"
+                )
+                plan = dataclasses.replace(plan, dtype=None, fidelity=None)
 
         def head(dtype, fidelity):
             if dtype == weights.lm_head_dtype and fidelity in (None, model_io.lm_head.math_fidelity):

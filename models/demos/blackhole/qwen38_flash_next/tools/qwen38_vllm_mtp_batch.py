@@ -109,6 +109,7 @@ from models.demos.blackhole.qwen38_flash_next.tools.qwen38_vllm_mtp import (
 )
 from models.demos.blackhole.qwen38_flash_next.ttnn.device_sampler import MAX_TOP_K
 from models.demos.blackhole.qwen38_flash_next.ttnn.early_pass import early_next_pass_from_env
+from models.demos.blackhole.qwen38_flash_next.ttnn import mtp_v2
 
 logger = logging.getLogger("vllm.qwen38_flash_next.mtp_batch")
 
@@ -1627,6 +1628,9 @@ class Qwen38MTPBatchForCausalLM(Qwen38ForCausalLM):
                 )  # fmt: skip
             else:
                 logger.info("qwen38 MTP lane request (slot %d): %s, MTP %s", int(slot), summary, stats)
+            twins = mtp_v2.sampled_head_counts()  # D39: cumulative sampled-draft head passes (only once any ran)
+            if any(twins.values()):
+                logger.info("qwen38 MTP sampled-draft head passes (cumulative): %s", twins)
 
     def _dump_mtp_rows(self, slot: int, out_dir: str) -> None:
         """D15 diagnostic: the MTP layer's paged KV rows around the request's first decode position (its prompt end),

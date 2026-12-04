@@ -54,6 +54,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn import chunk_pipeline as chun
 from models.demos.blackhole.qwen38_flash_next.ttnn import fused as fused_module
 from models.demos.blackhole.qwen38_flash_next.ttnn import gdn as gdn_module
 from models.demos.blackhole.qwen38_flash_next.ttnn import hybrid as hybrid_module
+from models.demos.blackhole.qwen38_flash_next.ttnn import mtp_draft_sampling as draft_sampling_module
 from models.demos.blackhole.qwen38_flash_next.ttnn import mtp_v2
 from models.demos.blackhole.qwen38_flash_next.ttnn import qsa as qsa_module
 from models.demos.blackhole.qwen38_flash_next.ttnn import qsa_paged
@@ -1952,6 +1953,8 @@ class Qwen38ChainMTP:
     sampled: bool = False
     split_traces: mtp_v2.Qwen38TTNNMTPTraces | None = None  # verify_head, verify_tail, their draft; commit = traces'
     split_verify_output: mtp_v2.Qwen38TTNNVerifyOutput | None = None  # the tail's readback row (the split draft's)
+    # D39: the sampled-draft twin tail's output (its draft's input), with the twins in split_traces
+    split_verify_output_sampled_head: mtp_v2.Qwen38TTNNVerifyOutput | None = None
     head_output: mtp_v2.Qwen38TTNNVerifyHeadOutput | None = None
     # The device-decided sampled form (QWEN38_MTP_DEVICE_ACCEPT=1): head, accept program and tail in one trace, for
     # the sampled requests the device acceptance admits.
@@ -3047,6 +3050,15 @@ class Qwen38TracedChain:
             # transient workspace and the streamed prefill's two layer slots.
             synchronize()
             marker("before-chat-expert-placement")
+            # D39: the split form's sampled-draft twins (a drafter-only head and the draft sampler) take trace DRAM
+            mtp_sampled_head = (
+                mtp is not None
+                and bool(mtp_sampled)
+                and mtp_v2.has_drafter_head_copy(model)
+                and draft_sampling_module.sampled_drafts_from_env()
+            )
+            if lanes is not None:
+                lanes.sampled_head = mtp_sampled_head
             resident_owner.place_from_budget(
                 workspace_bytes_per_device=hybrid_module.workspace_bytes_from_env(
                     default=hybrid_module.SLAB_WORKSPACE_BYTES_PER_DEVICE if slab_forms else None
@@ -3057,6 +3069,7 @@ class Qwen38TracedChain:
                     chunks=chunked_prefill and hybrid_module.chunk_traces_from_env(),
                     # U6: the MTP pass loop's segmented bodies per verify form, and the MTP rows in the others
                     mtp_forms=() if mtp is None else mtp_verify_forms(mtp_sampled, mtp_device_accept),
+                    mtp_sampled_head=mtp_sampled_head,
                 )
                 + (0 if lanes is None else lanes.trace_reserve_bytes_per_device()),
             )
@@ -3285,6 +3298,8 @@ class Qwen38TracedChain:
             # the chunks; 2: the split drafts drop their greedy chain); compile it without a model pass (no state
             # changes: the expert cache, the KV pages and the position stay main's)
             mtp_v2.warm_fused_chunk_programs(model, chain_mtp.verify)
+            # D39: the sampled-draft twins' programs (the drafter-only head's 1-row forms), also without a model pass
+            mtp_v2.warm_sampled_head_programs(model, chain_mtp.verify)
             synchronize()
             marker("after-chat-mtp-warm-pass")
 
@@ -3759,6 +3774,47 @@ class Qwen38TracedChain:
                     head_output.logits.tensor,
                 ):
                     acknowledge_corruptible(tensor)
+                if mtp_v2.sampled_head_twins_wanted(model, draft_sampler):
+                    # D39: the tail and its draft again on the drafter-only head (the sampled-draft passes')
+                    before_twins = dram()
+                    with mtp_v2.sampled_draft_head(model):
+                        twin_tail, twin_output = captured(
+                            "verify_tail_sampled_head",
+                            lambda: mtp_v2.capture_verify_tail(
+                                model,
+                                verify,
+                                state,
+                                head_output,
+                                catch_up=False,
+                                guard=guard,
+                                cq_id=0,
+                                recorder=recorder,
+                                draft_sampler=draft_sampler,
+                            ),
+                        )
+                        twin_draft, _ = captured(
+                            "split_draft_sampled_head",
+                            lambda: (
+                                mtp_v2.capture_draft(
+                                    model,
+                                    verify,
+                                    draft_state,
+                                    state,
+                                    twin_output,
+                                    guard=guard,
+                                    cq_id=0,
+                                    recorder=recorder,
+                                    draft_sampler=draft_sampler,
+                                ),
+                                None,
+                            ),
+                        )
+                    target.split_traces = replace(
+                        target.split_traces, verify_tail_sampled_head=twin_tail, draft_sampled_head=twin_draft
+                    )
+                    target.split_verify_output_sampled_head = twin_output
+                    acknowledge_corruptible(twin_output.readback)
+                    sizes["mtp_split_sampled_head_traces"] = dram() - before_twins
                 if mtp_v2.spec_accept_ready(verify):
                     # D26: the device accept program on its own (no MoE: one segment)
                     verify_accept, _ = captured(
@@ -4345,6 +4401,7 @@ class Qwen38TracedChain:
                     "sampled_traces",
                     "verify_output",
                     "split_verify_output",
+                    "split_verify_output_sampled_head",
                     "sampled_verify_output",
                     "head_output",
                 ):
@@ -4386,7 +4443,13 @@ class Qwen38TracedChain:
             self.mtp.traces = None
             self.mtp.split_traces = None
             self.mtp.sampled_traces = None
-            for name in ("verify_output", "split_verify_output", "sampled_verify_output", "head_output"):
+            for name in (
+                "verify_output",
+                "split_verify_output",
+                "split_verify_output_sampled_head",
+                "sampled_verify_output",
+                "head_output",
+            ):
                 output = getattr(self.mtp, name)
                 if output is not None:
                     output.release_tensors()

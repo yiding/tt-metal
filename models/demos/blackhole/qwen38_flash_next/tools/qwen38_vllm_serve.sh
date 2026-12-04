@@ -169,6 +169,9 @@ source "$TOOLS_DIR/qwen38_pinned_cache.sh"
 # with one info line; an explicit QWEN38_EXPERT_CACHE there falls back to off with one warning
 # (QWEN38_EXPERT_CACHE_FALLBACK carries the reason into the chain's startup summary). docs/VLLM.md.
 qwen38_expert_cache_gate "$tp" "$MAX_MODEL_LEN" "$pinned_seqs"
+# D39: the MTP drafter's sampled-draft bf4 LM head, on by default on the same validated launches;
+# QWEN38_MTP_DRAFT_LM_HEAD_DTYPE=bf8 turns it off.
+qwen38_draft_lm_head_gate "$tp" "$MAX_MODEL_LEN" "$pinned_seqs" "$pinned_mtp"
 if [[ -z "${TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES:-}" ]]; then
     TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES=$(qwen38_pinned_cache_bytes "$tp" "$MAX_MODEL_LEN" "$pinned_seqs" "$pinned_mtp" "$host_gib")
 fi

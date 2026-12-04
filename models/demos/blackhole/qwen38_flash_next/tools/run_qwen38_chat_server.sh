@@ -247,6 +247,9 @@ if [[ "$tp" != 4 ]]; then
     # shellcheck source=qwen38_pinned_cache.sh
     source "$HERE/qwen38_pinned_cache.sh"
     qwen38_expert_cache_gate "$tp" "$allocated_context" "${lanes:-1}"
+    # D39: the MTP drafter's sampled-draft bf4 LM head, on by default on the validated launches (TP4 is not one);
+    # QWEN38_MTP_DRAFT_LM_HEAD_DTYPE=bf8 turns it off.
+    qwen38_draft_lm_head_gate "$tp" "$allocated_context" "${lanes:-1}" "$([[ "$mtp" == 0 ]] && echo 0 || echo 1)"
 fi
 if [[ "$tp" != 4 && -z "${TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES:-}" ]]; then
     # TP1 / TP2: the streamed prefill re-uploads every offloaded MoE layer per prompt from pinned BF4 cache pages; the

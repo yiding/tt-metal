@@ -848,7 +848,7 @@ def test_pass_loop_step_order_and_the_verify_body_are_pinned() -> None:
     complete_source = source_segment(MTP_V2_SOURCE, methods["complete_pass"])
     assert (
         finish_source.index("launch(verify_trace)")
-        < finish_source.index("launch(self.traces.draft)")
+        < finish_source.index("launch(draft)")  # D39: the form's draft or its sampled-draft twin (tail_and_draft)
         < finish_source.index("read_pass_row(self.verify, self.draft)")
         < finish_source.index("self.complete_pass(")
     )

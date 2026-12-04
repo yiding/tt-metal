@@ -83,6 +83,7 @@ from models.demos.blackhole.qwen38_flash_next.tools.qwen38_vllm import (
 from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import TP_SIZE
 from models.demos.blackhole.qwen38_flash_next.ttnn.device_sampler import MAX_TOP_K
 from models.demos.blackhole.qwen38_flash_next.ttnn.early_pass import early_next_pass_from_env
+from models.demos.blackhole.qwen38_flash_next.ttnn import mtp_v2
 
 logger = logging.getLogger("vllm.qwen38_flash_next.mtp")
 
@@ -865,6 +866,9 @@ class Qwen38MTPForCausalLM(Qwen38ForCausalLM):
                 logger.info("qwen38 MTP request: %s, sampled %s", self.mtp.stats.summary(), request.mtp.as_dict())
             else:
                 logger.info("qwen38 MTP request: %s", self.mtp.stats.summary())
+            twins = mtp_v2.sampled_head_counts()  # D39: cumulative sampled-draft head passes (only once any ran)
+            if any(twins.values()):
+                logger.info("qwen38 MTP sampled-draft head passes (cumulative): %s", twins)
         super().release_request(slot)
 
     def release_persistent_capture(self) -> None:

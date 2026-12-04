@@ -1897,6 +1897,9 @@ def forward_verify_head(
             observer(f"verify_head:{name}")
 
     try:
+        # D37 item 7a: an eager head (the warm, before any capture) allocates the slot first, so the landing copies
+        # compile there; a capture fills it before capturing (a no-op here then)
+        fill_prologue_slot(model, verify, state)
         selectors, rope, qsa_verify = _split_prologue(model, verify, state, catch_up=catch_up)
         _land_head_prologue(verify, rope, qsa_verify)  # D37 item 7a: the tail's inputs, before any layer reads them
         residual = _embed_rows(model, verify.token_row)

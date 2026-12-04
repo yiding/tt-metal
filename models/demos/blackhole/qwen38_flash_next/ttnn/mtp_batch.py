@@ -961,6 +961,8 @@ def forward_verify_head_batch(
     try:
         inputs = _prologues(model, batch, paged_view, catch_up=False)
         for lane, lane_inputs in zip(batch.lanes, inputs):  # D37 item 7a: the tail's inputs, before the layers
+            with paged_view(lane.view):  # an eager head (the warm) allocates the slot: the copies compile there
+                mtp_v2.fill_prologue_slot(model, lane.verify, lane.state)
             mtp_v2._land_head_prologue(lane.verify, lane_inputs.rope, lane_inputs.qsa_verify)
         residual = _backbone(model, batch, inputs, paged_view, stage)
         hidden = model.final_mixer.rows(residual, flat_views=True)

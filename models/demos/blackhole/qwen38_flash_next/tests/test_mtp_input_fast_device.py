@@ -136,7 +136,14 @@ def test_mtp_input_fast_bitwise(mesh_device, monkeypatch, dtype_index):
         embr = _up(mesh, torch.randn(1, 1, 32, M.HIDDEN_SIZE, generator=gen) * 0.05)
         hidr = _up(mesh, torch.randn(1, 4, 32, M.HIDDEN_SIZE, generator=gen))
         load = open("/proc/loadavg").read().split()[:3]
-        for name, mixer in (("chain", chain), ("fast", fast), ("ds", ds)) + ((("fused", fused),) if fused else ()):
+        timed = [("chain", chain), ("fast", fast), ("ds", ds)]
+        if fused is not None:
+            monkeypatch.setenv("QWEN38_FUSED", "mtp_mixer_fast")
+            fused_fast = M.Qwen38TTNNMTPInput(mesh, fused.mesh_contract, fused.weights)
+            monkeypatch.delenv("QWEN38_FUSED")
+            assert fused_fast._fused_split > 1
+            timed += [("fused", fused), ("fused_fast", fused_fast)]
+        for name, mixer in timed:
             one = _traced_us(mesh, lambda: mixer(emb, hid))
             r32 = _traced_us(mesh, lambda: mixer.rows(embr, hidr))
             print(f"\nD19MIX {dtypes[dtype_index]} {name}: 1-row {one:.1f} us, rows32 {r32:.1f} us, load {load}")

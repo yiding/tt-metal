@@ -166,7 +166,9 @@ def p1(embedding, residual, staging=None, split: int = 1):
     mesh = embedding.device()
     staging = allocate_staging(mesh, split) if staging is None else staging
     meta = fp.program_meta(NAME, "p1", outputs=((staging, 3),))
-    return fp.run_program([embedding, residual, staging], build_p1(embedding, residual, staging, split), meta=meta)
+    tensors = (embedding, residual, staging)
+    key = ("mtp_mixer.p1", split, *(fp.tensor_key(t) for t in tensors))
+    return fp.launch(key, lambda *args: build_p1(*args, split=split), tensors, meta=meta)
 
 
 # ---------------------------------------------------------------- P2: normalise, project, add
@@ -442,9 +444,14 @@ def p2(gathered, gamma, fc_embedding, fc_hidden, rows: int, *, fidelity, debug=N
 
     mesh = gathered.device()
     output = fp.allocate((1, BRANCHES, rows, LOCAL_HIDDEN), BF16, ttnn.TILE_LAYOUT, mesh)
-    descriptor = build_p2(gathered, gamma, fc_embedding, fc_hidden, output, fidelity=fidelity, debug=debug, split=split)
-    io = [gathered, gamma, fc_embedding, fc_hidden, *(debug or ()), output]
-    return fp.run_program(io, descriptor, meta=fp.program_meta(NAME, "p2", outputs=((output, 3),)))
+    meta = fp.program_meta(NAME, "p2", outputs=((output, 3),))
+    if debug is not None:
+        descriptor = build_p2(gathered, gamma, fc_embedding, fc_hidden, output, fidelity=fidelity, debug=debug, split=split)
+        return fp.run_program([gathered, gamma, fc_embedding, fc_hidden, *debug, output], descriptor, meta=meta)
+    tensors = (gathered, gamma, fc_embedding, fc_hidden, output)
+    key = ("mtp_mixer.p2", split, str(fidelity), *(fp.tensor_key(t) for t in tensors))
+    build = lambda g, ga, fe, fh, o: build_p2(g, ga, fe, fh, o, fidelity=fidelity, split=split)  # noqa: E731
+    return fp.launch(key, build, tensors, meta=meta)
 
 
 

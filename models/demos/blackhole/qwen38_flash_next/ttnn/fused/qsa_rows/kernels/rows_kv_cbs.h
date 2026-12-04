@@ -16,6 +16,9 @@ constexpr uint32_t block_pages = tile_rows::rows_per_tile;  // one 1 KB row-majo
 // start for the writer), the row-count page at +64. Each scalar's page read may cover up to 64 B, so a smaller offset
 // would overwrite R.
 constexpr uint32_t row_count_offset_bytes = 64;
+// PAGED (D40): word 1 / word 2 of the page carry the current / next block's first cache (pool) row to the writer; the
+// reader's 64-byte page-table window sits at +128.
+constexpr uint32_t table_window_offset_bytes = 128;
 
 // Row `tile_row` of the 16 pack tiles ([v tiles 0..7 | k tiles 8..15], TILE layout: two 16-column faces per row) as
 // the 1 KB row-major cache row [v (256) | k (256)] at `row_l1`; -0 -> +0, as a one-hot placement in fp32 accumulate

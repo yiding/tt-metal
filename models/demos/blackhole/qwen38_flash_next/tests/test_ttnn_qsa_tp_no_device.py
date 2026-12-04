@@ -331,9 +331,9 @@ def _call_with_nones(program):
 
 def test_tp_fused_programs_admission(fake, monkeypatch) -> None:
     """With the fused defaults on, the module binds every QSA program the registry admits at this TP (TP_ADMITTED) and
-    no other: TP4 all of them; TP2 all but the verify rows' post-attention (program 5); TP1 also without the widened
-    partial and the score merge (no collective to feed, nothing to merge). The programs with no form at this TP refuse
-    a direct call, and the rows post-attention admission refuses a shard it would gate only partly."""
+    no other: TP4 and (since D40 B) TP2 all of them; TP1 all but the verify rows' post-attention (program 5), the
+    widened partial and the score merge (no collective to feed, nothing to merge). The programs with no form at TP1
+    refuse a direct call, and the rows post-attention admission refuses a shard it would gate only partly."""
 
     monkeypatch.delenv("QWEN38_FUSED_OFF", raising=False)
     monkeypatch.delenv("QWEN38_FUSED", raising=False)
@@ -350,26 +350,26 @@ def test_tp_fused_programs_admission(fake, monkeypatch) -> None:
     }
     expected = {
         4: set(handles),
-        2: set(handles) - {"qsa_rows_post_attention"},
+        2: set(handles),
         1: set(handles) - {"qsa_rows_post_attention", "qsa_widen_partial", "qsa_score_merge"},
     }[TP_SIZE]
     assert {name for name, handle in handles.items() if handle is not None} == expected
     assert qsa.merged_projections == (TP_SIZE == 4 and qsa.weights.projections is not None)
     assert ("forward_decode_generic" in vars(qsa)) is True  # the fused partial, bound at every TP now
-    if TP_SIZE == 4:
+    if TP_SIZE != 1:
         return
     # an explicit request for a program not admitted here raises (the registry's refusal), whatever the defaults
     monkeypatch.setenv("QWEN38_FUSED", "qsa_rows_post_attention")
     with pytest.raises(ValueError, match="not admitted"):
         _Layer(8)
     monkeypatch.delenv("QWEN38_FUSED")
-    refusing = [fused.qsa_rows.main_tail_rows]  # the verify rows' KV stage is TP4's
-    if TP_SIZE == 1:
-        refusing += [fused.qsa_block.score_merge, fused.qsa_rows.score_blocks_rows, fused.qsa_rows.post_attention_rows]
+    # the verify rows' KV stage packs one K/V head (TP4 / TP2)
+    refusing = [fused.qsa_rows.main_tail_rows]
+    refusing += [fused.qsa_block.score_merge, fused.qsa_rows.score_blocks_rows, fused.qsa_rows.post_attention_rows]
     for program in refusing:
         with pytest.raises(ValueError, match="has no form at QWEN38_TP"):
             _call_with_nones(program)
-    # program 5 is not admitted at TP2/TP1: a bare qg shard of this TP's width is refused, so no head goes ungated
+    # program 5 is not admitted at TP1: a bare qg shard of this TP's width is refused, so no head goes ungated
     width = fused.qsa_block.QG_WIDTH
     qg = SimpleNamespace(shape=(1, 1, 1, width), padded_shape=(1, 1, 32, width), layout="TILE_LAYOUT")
     attention = SimpleNamespace(shape=(1, 32, 1, 256), dtype="bf16", layout="ROW_MAJOR_LAYOUT")

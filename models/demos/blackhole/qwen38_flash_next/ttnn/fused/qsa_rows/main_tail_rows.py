@@ -24,9 +24,9 @@ ROWS_KV_READER = fp.kernel_source(NAME, "rows_kv_reader.cpp")
 ROWS_KV_WRITER = fp.kernel_source(NAME, "rows_kv_writer.cpp")
 CB_BLOCK, CB_NEXT, CB_KV_POS = 29, 30, 31
 ROW_BYTES = KV_WIDTH * 2  # one row-major cache row, 512 bf16
-POS_PAGE = (
-    128  # the position page at +0 (with the writer's block word at +4), the row-count page at +64 (rows_kv_cbs.h)
-)
+# the position page at +0 (with the writer's current / next block row words at +4 / +8), the row-count page at +64, the
+# PAGED form's 64-byte page-table window at +128 (rows_kv_cbs.h)
+POS_PAGE = 192
 
 
 def _expect_rows_tile(tensor, width: int, label: str) -> None:
@@ -41,11 +41,17 @@ def _expect_rows_tile(tensor, width: int, label: str) -> None:
         raise ValueError(f"{label} must be a TILE row tile [1, 1, 32, >= {width}], got {tensor.layout} {shape}")
 
 
-def kv_stage(position, rows, kv_cache, *, single_row: bool, v_ws, v_first: int, core=None) -> qsa_block.KVStage:
+def kv_stage(
+    position, rows, kv_cache, *, single_row: bool, v_ws, v_first: int, core=None, page_table=None, page_size: int = 0
+) -> qsa_block.KVStage:
     """The verify rows' KV stage on one core: writes the current and (unless ``single_row``) the next KV block.
 
     ``position`` / ``rows`` are uint32 ROW_MAJOR [1, 1, 1, 1] device scalars P (the tile's first position) and R (read
-    on the core, clamped to 32); ``kv_cache`` is the packed KV cache [1, 1, C, 512] bf16 ROW_MAJOR."""
+    on the core, clamped to 32); ``kv_cache`` is the packed KV cache [1, 1, C, 512] bf16 ROW_MAJOR.
+
+    PAGED (``page_table`` int32 ROW_MAJOR [1, 1, 32, max_blocks] and ``page_size``, D40): ``kv_cache`` is the KV pool
+    [1, 1, blocks * page_size, 512] and each 32-row block b (P & ~31, and + 32) sits at pool row pt[0][b >> shift] *
+    page_size + (b & (page_size - 1)) -- table row 0, as the chain's kv_page_scatter and selection (table_step 0)."""
 
     for label, scalar in (("position", position), ("rows", rows)):
         shape = tuple(scalar.shape)
@@ -61,8 +67,10 @@ def kv_stage(position, rows, kv_cache, *, single_row: bool, v_ws, v_first: int, 
         or kv_cache.layout != ttnn.ROW_MAJOR_LAYOUT
     ):
         raise ValueError(f"KV cache must be ROW_MAJOR bf16 [1, 1, C, 512] with C a multiple of 32, got {cache_shape}")
-    core = ttnn.CoreCoord(0, 2) if core is None else core  # the decode form's first staging core
+    # the decode form's first staging core: below the head and key cores (TP4 row 2, TP2 row 4)
+    core = ttnn.CoreCoord(0, qsa_block.MAIN_TAIL_LAYOUT.staging_row) if core is None else core
     acc = fp.accessor_args
+    paged_compile, paged_args, paged_defines, paged_io = qsa_block._paged_kernel_args(page_table, page_size)
 
     def cb_descriptors(all_set):
         return [
@@ -77,7 +85,7 @@ def kv_stage(position, rows, kv_cache, *, single_row: bool, v_ws, v_first: int, 
             fp.reader_kernel(
                 ROWS_KV_READER,
                 core_set,
-                [*acc(kv_cache), *acc(v_ws), *acc(position), *acc(rows)],
+                [*acc(kv_cache), *acc(v_ws), *acc(position), *acc(rows), *paged_compile],
                 [
                     (
                         core,
@@ -88,9 +96,11 @@ def kv_stage(position, rows, kv_cache, *, single_row: bool, v_ws, v_first: int, 
                             rows.buffer_address(),
                             v_first,
                             int(single_row),
+                            *paged_args,
                         ],
                     )
                 ],
+                paged_defines,
             ),
             fp.writer_kernel(
                 ROWS_KV_WRITER, core_set, acc(kv_cache), [(core, [kv_cache.buffer_address(), int(single_row)])]
@@ -98,7 +108,7 @@ def kv_stage(position, rows, kv_cache, *, single_row: bool, v_ws, v_first: int, 
         ]
 
     return qsa_block.KVStage(
-        cores=[core], cb_descriptors=cb_descriptors, kernels=kernels, io=[position, rows, kv_cache]
+        cores=[core], cb_descriptors=cb_descriptors, kernels=kernels, io=[position, rows, kv_cache, *paged_io]
     )
 
 
@@ -119,16 +129,19 @@ def main_tail_rows(
     qg_first: int = 0,
     k_first: int = 0,
     v_first: int = 0,
+    page_table=None,
+    page_size: int = 0,
 ):
     """The verify tile's main tail; returns the sparse query [1, 32, 32, 512] bf16 ROW_MAJOR.
 
     ``qg_ws`` / ``k_ws`` / ``v_ws`` are 32-row TILE row tiles (rows past R stale), ``position`` / ``rows`` device
-    scalars P / R, the RoPE tables [1, 1, 32, 64] hold row j at P + j; ``kv_cache`` is updated in place."""
+    scalars P / R, the RoPE tables [1, 1, 32, 64] hold row j at P + j; ``kv_cache`` is updated in place (a KV pool
+    through ``page_table`` / ``page_size``: :func:`kv_stage`)."""
 
     qsa_block.require_geometry(
         "main_tail_rows",
-        qsa_block.TP_SIZE == 4,
-        "the verify rows' KV stage is TP4's: one 512-wide K/V row on core (0, 2), below TP4's head rows",
+        qsa_block.LOCAL_KV_HEADS == 1,
+        "the verify rows' KV stage packs one 512-wide K/V row (TP4 and TP2; TP1 holds two K/V heads)",
     )
     for tensor, width, label in (
         (qg_ws, 2 * LOCAL_HEADS * HEAD_DIM, "qg"),
@@ -136,7 +149,16 @@ def main_tail_rows(
         (v_ws, HEAD_DIM, "v"),
     ):
         _expect_rows_tile(tensor, width, label)
-    stage = kv_stage(position, rows, kv_cache, single_row=single_row, v_ws=v_ws, v_first=v_first)
+    stage = kv_stage(
+        position,
+        rows,
+        kv_cache,
+        single_row=single_row,
+        v_ws=v_ws,
+        v_first=v_first,
+        page_table=page_table,
+        page_size=page_size,
+    )
     return qsa_block.main_tail(
         qg_ws,
         k_ws,

@@ -4,6 +4,7 @@
 """U6: MTP drafting at TP1 / TP2 without a device: the MTP layer's MoE (flat MoE layer 48) in the hybrid residency map,
 the MTP input mixer's per-TP geometry and the hybrid owner's MTP namespace."""
 
+import os
 from contextlib import contextmanager
 from types import SimpleNamespace
 
@@ -341,15 +342,17 @@ def test_the_traced_hybrid_open_captures_the_mtp_rows_and_bodies_after_its_own()
     assert "mtp_forms=() if mtp is None else mtp_verify_forms(mtp_sampled, mtp_device_accept)" in source
 
 
-def test_the_mtp_verify_rows_keep_the_composed_qsa_main_tail_off_tp4() -> None:
-    """U3's qsa_rows family serves its chunk programs at TP2 / TP1, but its verify main tail (main_tail_rows) has TP4's
-    KV stage only: the MTP verify body takes the composed projections and packed KV write there."""
+def test_the_mtp_verify_rows_keep_the_composed_qsa_main_tail_at_tp1() -> None:
+    """U3's qsa_rows family serves its chunk programs at TP2 / TP1; its verify main tail (main_tail_rows) has TP4's
+    KV stage and (D40 B) TP2's, flat or paged: TP1 (two local K/V heads) takes the composed projections and packed KV
+    write, and QWEN38_QSA_ROWS_MAIN_TAIL=0 the chain at TP2."""
 
     import inspect
 
     from models.demos.blackhole.qwen38_flash_next.ttnn import qsa
 
-    assert qsa.ROWS_MAIN_TAIL_FUSED == (TP_SIZE == 4)
+    expected = TP_SIZE == 4 or (TP_SIZE == 2 and os.environ.get("QWEN38_QSA_ROWS_MAIN_TAIL", "1") != "0")
+    assert qsa.ROWS_MAIN_TAIL_FUSED == expected
     owner = next(
         value for value in vars(qsa).values() if inspect.isclass(value) and hasattr(value, "forward_verify_generic")
     )

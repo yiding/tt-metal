@@ -589,7 +589,9 @@ def test_qsa_verify_methods_are_the_chunk_ops_plus_two_block_writes_without_host
         "_score_blocks_chunk",
         "_materialize_rows_chunk",
         # the qsa_rows family: the fused main tail of the verify rows, then the attention on its query; the chain's
-        # projection + KV write + attention stay as the fallback branch (and serve a paged state: M4 W16b)
+        # projection + KV write + attention stay as the fallback branch. D40 B: TP2 takes the fused tail flat or paged
+        # where the live rows' key-split sdpa serves (its 32-head query); TP4 keeps the flat state only
+        "_sdpa_role",
         "_generic_paged",
         "_main_tail_rows_step",
         "_sparse_value_attention_rows",
@@ -626,6 +628,8 @@ def test_qsa_verify_methods_are_the_chunk_ops_plus_two_block_writes_without_host
     score = source_segment(QSA_SOURCE, functions["_score_blocks_live"])
     assert "score_blocks_rows(score_rows, live_mask" in score and "indexer_neg_mask" not in score
     assert "live_mask=live_mask" in source_segment(QSA_SOURCE, functions["forward_verify_generic"])
+    # D40 B: the rows main tail writes a paged pool through the state's table (the fused PAGED KV stage)
+    assert "**_paged_kwargs(state)" in source_segment(QSA_SOURCE, functions["_main_tail_rows_step"])
     derive = source_segment(QSA_SOURCE, functions["derive_qsa_verify_inputs"])
     assert "live_neg_mask = ttnn.slice(chunk.indexer_neg_mask" in derive
     for forbidden in ("to_torch", ".item()", "position %", "position //", "synchronize", "for row in"):

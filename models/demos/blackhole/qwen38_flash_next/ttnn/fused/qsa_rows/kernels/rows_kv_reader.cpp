@@ -10,6 +10,10 @@
 // are never read; R is read from a uint32 [1, 1, 1, 1] page and clamped to 32.
 // Compile-time args: TensorAccessorArgs cache, v, position, rows.  Runtime args: 0 cache, 1 v, 2 position, 3 rows
 // addresses, 4 first tile of the value in v, 5 single_row.
+// PAGED (compile-time define, D40): + TensorAccessorArgs page table; runtime args 6 table address, 7 shift, 8 page
+// size. The cache is the KV pool: block b (b = P & ~31, and b + 32 unless single_row) starts at pool row
+// pt[0][b >> shift] * bs + (b & (bs - 1)) (one 32-row block never straddles a page: bs is a power of two >= 128).
+// The block rows go to the writer in words 1 (current) and 2 (next) of the position page.
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
 #include "api/dataflow/circular_buffer.h"
@@ -18,6 +22,9 @@
 #include "api/tensor/noc_traits.h"
 #include "../../qsa_block/kernels/main_tail_cbs.h"
 #include "rows_kv_cbs.h"
+#ifdef PAGED
+#include "../../qsa_block/kernels/positions.h"
+#endif
 using namespace main_tail;
 using namespace rows_kv;
 
@@ -36,6 +43,12 @@ void kernel_main() {
     const auto value = TensorAccessor(value_args, value_addr);
     const auto position_page = TensorAccessor(position_args, position_addr);
     const auto rows_page = TensorAccessor(rows_args, rows_addr);
+#ifdef PAGED
+    constexpr auto pt_args = TensorAccessorArgs<rows_args.next_compile_time_args_offset()>();
+    const auto pt = TensorAccessor(pt_args, get_arg_val<uint32_t>(6));
+    const uint32_t shift = get_arg_val<uint32_t>(7);
+    const uint32_t bs = get_arg_val<uint32_t>(8);
+#endif
     const Noc noc;
     Semaphore<> key_rotated_handoff(key_rotated_semaphore_id), key_normalized_handoff(key_normalized_semaphore_id);
 
@@ -69,7 +82,19 @@ void kernel_main() {
     const uint32_t rows_read = kv_pos[row_count_offset_bytes / sizeof(uint32_t)];
     const uint32_t rows = rows_read < tile_rows::rows_per_tile ? rows_read : tile_rows::rows_per_tile;
     const uint32_t block = first_position & ~31u;
-    kv_pos[1] = block;  // the writer reads the block start here
+#ifdef PAGED
+    const uint32_t window_l1 = CircularBuffer(cb_kv_pos).get_write_ptr() + table_window_offset_bytes;
+    const uint32_t block_row = tile_rows::page_table_entry(pt, 0, block >> shift, window_l1) * bs + (block & (bs - 1));
+    uint32_t next_row = 0;
+    if (!single_row) {
+        const uint32_t next = block + tile_rows::rows_per_tile;
+        next_row = tile_rows::page_table_entry(pt, 0, next >> shift, window_l1) * bs + (next & (bs - 1));
+    }
+#else
+    const uint32_t block_row = block, next_row = block + tile_rows::rows_per_tile;
+#endif
+    kv_pos[1] = block_row;  // the writer reads the blocks' first cache rows here
+    kv_pos[2] = next_row;
     CircularBuffer(cb_kv_pos).push_back(1);
 
     // the current block, read back
@@ -81,7 +106,7 @@ void kernel_main() {
                 cache,
                 CircularBuffer(cb_block),
                 query_row_bytes,
-                {.page_id = block + k, .offset_bytes = 0},
+                {.page_id = block_row + k, .offset_bytes = 0},
                 {.offset_bytes = k * query_row_bytes});
         }
         noc.async_read_barrier();

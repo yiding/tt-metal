@@ -115,9 +115,9 @@ TP_ADMITTED["line_gather"] = frozenset({2})
 # composed chain at that TP, simulator and hardware) and tests/test_qsa_fused_tp.py (the module's fused decode, 32/128-row
 # chunks and slabs bitwise against the composed module on the real checkpoint, hardware). Not admitted: the widened
 # fp32 partial and the score merge at TP1 (no collective to feed, nothing to merge), qsa_rows_post_attention (the MTP
-# verify body's, TP4 only). qsa_rows at TP1/TP2 is proven for its chunk programs (the score merge on 32/128 rows at TP2,
+# verify body's, TP4 only until D40 B, below). qsa_rows at TP1/TP2 is proven for its chunk programs (the score merge on 32/128 rows at TP2,
 # the selection rows at both); the module serves the TP2 score merge and keeps the chain's selection where the program
-# measured no faster (ttnn/qsa.py ROWS_*_FUSED_ROWS); its verify program (main_tail_rows) refuses at TP != 4.
+# measured no faster (ttnn/qsa.py ROWS_*_FUSED_ROWS); its verify program (main_tail_rows) refuses at TP1 (and at TP2 until D40 B).
 TP_ADMITTED.update(
     {
         "qsa_index_tail": frozenset({1, 2, 4}),
@@ -129,6 +129,9 @@ TP_ADMITTED.update(
         "qsa_rows": frozenset({1, 2, 4}),
     }
 )
+# D40 B: program 5 (the verify tile's post-attention, 96 cores at TP2) with the TP2 main_tail_rows (flat / paged KV
+# stage). Proof: tests/test_qsa_rows_main_tail_device.py (bitwise against the composed chains, simulator x2, hardware).
+TP_ADMITTED["qsa_rows_post_attention"] = frozenset({2, 4})
 
 # ---- U4 (dense): GR, PLE, MoE dense, sampling tails; proofs in the lab note "2026-11-18 - q38fn fused dense" ----
 # Each entry below: a device proof at that width against the composed chain (bitwise unless noted) on the 1- / 2-chip

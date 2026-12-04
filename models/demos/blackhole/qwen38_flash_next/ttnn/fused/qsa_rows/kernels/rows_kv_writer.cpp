@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // main_tail_rows, the KV core's writer (one core): the current block's 32 row-major rows (cb_block) to the cache at
-// P & ~31 (page = row), then, unless single_row, the next block's 32 rows (cb_next) at (P & ~31) + 32.  Every row of
+// P & ~31 (page = row), then, unless single_row, the next block's 32 rows (cb_next) at (P & ~31) + 32 (their cache rows
+// from the reader: pool rows on a paged cache).  Every row of
 // both blocks is rewritten, as the op chain rewrites them.
 // Compile-time args: TensorAccessorArgs cache.  Runtime args: 0 cache address, 1 single_row.
 #include "api/dataflow/dataflow_api.h"
@@ -22,7 +23,10 @@ void kernel_main() {
     const auto cache = TensorAccessor(cache_args, cache_addr);
     const Noc noc;
     CircularBuffer(cb_kv_pos).wait_front(1);
-    const uint32_t block = CoreLocalMem<volatile uint32_t>(CircularBuffer(cb_kv_pos).get_read_ptr())[1];  // word 1
+    // words 1 / 2: the current and next blocks' first cache rows (pool rows when PAGED: the reader translated them)
+    const CoreLocalMem<volatile uint32_t> kv_pos(CircularBuffer(cb_kv_pos).get_read_ptr());
+    const uint32_t block = kv_pos[1];
+    const uint32_t next = kv_pos[2];
     CircularBuffer(cb_block).wait_front(block_pages);
     {
         for (uint32_t k = 0; k < tile_rows::rows_per_tile; ++k) {
@@ -38,7 +42,6 @@ void kernel_main() {
     CircularBuffer(cb_block).pop_front(block_pages);
     CircularBuffer(cb_next).wait_front(block_pages);
     if (!single_row) {
-        const uint32_t next = block + tile_rows::rows_per_tile;
         for (uint32_t k = 0; k < tile_rows::rows_per_tile; ++k) {
             noc.async_write(
                 CircularBuffer(cb_next),

@@ -379,9 +379,13 @@ ROWS_SELECTION_FUSED_ROWS = (CHUNK_ROWS,) if TP_SIZE == 4 else ()
 # PAGED form maps the ids as it writes them: a paged chunk takes the program at every width (the verify tile and the
 # 128-row chunk).
 PAGED_ROWS_SELECTION_FUSED_ROWS = (CHUNK_ROWS, LONG_CHUNK_ROWS)
-# U6 (MTP): the verify rows' main tail program (qsa_rows main_tail_rows) has TP4's KV stage only; at TP2 / TP1 the
-# MTP verify body keeps the composed projections and packed KV write.
-ROWS_MAIN_TAIL_FUSED = TP_SIZE == 4
+# U6 (MTP): the verify rows' main tail program (qsa_rows main_tail_rows): TP4's flat KV stage; D40 step B also TP2's,
+# flat or paged (the stage translates its two blocks through table row 0), with program 5 (post_attention_rows) for the
+# gate. TP1 (two local K/V heads) keeps the composed projections and packed KV write.
+# QWEN38_QSA_ROWS_MAIN_TAIL=0: the chain at TP2.
+ROWS_MAIN_TAIL_FUSED = TP_SIZE == 4 or (
+    TP_SIZE == 2 and os.environ.get("QWEN38_QSA_ROWS_MAIN_TAIL", "1") != "0"
+)
 # D40 step A (D38 option A): the verify form's score gather / merge, top-k and selection run on the R live rows only
 # (rows past R never reach the gather, the merge, the selection or sparse_sdpa's index slice). Bitwise: the gather
 # moves bytes, and the merge and the selection are per-row programs (tests/test_qsa_block_device.py per row). The R-row
@@ -8252,6 +8256,7 @@ class Qwen38TTNNQSA:
             rows=verify.rows_u32,
             single_row=verify.single_row,
             eps=self.rms_norm_eps,
+            **_paged_kwargs(state),
         )
         _deallocate(k_ws, v_ws)
         _require_shape(sparse_query, (1, 32, rows, 2 * HEAD_DIM), "fused padded sparse QSA query rows")
@@ -8426,8 +8431,12 @@ class Qwen38TTNNQSA:
             masked_scores, verify.chunk, constants, live_rows=verify.rows, state=state
         )
 
-        # main_tail_rows (TP4) writes the flat cache: a paged state takes the composed KV write (kv_page_scatter)
-        rows_main_tail = self._rows_fused is not None and not self._generic_paged(state)
+        # main_tail_rows writes the flat cache or (D40, TP2) the paged pool through table row 0; its sparse query has
+        # 32 heads, which only the live rows' key-split sdpa takes at TP2 (a one-core-per-row call wants 16)
+        rows_main_tail = self._rows_fused is not None and (
+            (TP_SIZE == 2 and sdpa_key_splits(verify.rows, self._sdpa_role(verify.rows)) is not None)
+            or (TP_SIZE == 4 and not self._generic_paged(state))
+        )
         if rows_main_tail and verify.position is not None and ROWS_MAIN_TAIL_FUSED:
             sparse_query, gate, qg_ws = self._main_tail_rows_step(full_hidden, cos, sin, state, verify, constants)
             local_attention = self._sparse_value_attention_rows(

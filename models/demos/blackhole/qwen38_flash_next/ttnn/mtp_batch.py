@@ -1191,43 +1191,23 @@ def forward_draft_batch(
         # The lanes' alignment rows (each lane's verify landed row a_u in its alignment.residual) into rows 0 .. B-1.
         views = [_pad_rows(lane.verify.alignment.residual, 1, label="batch draft alignment row") for lane in lanes]
         residual = _merge(batch, moves, views)  # the pads are views of the persistent rows: never freed
+        hoisted = None  # D44: every lane's rows' position inputs from one program up front
+        if mtp_v2.draft_derive_pass(model, lanes[0].verify, lanes[0].draft):
+            hoisted = mtp_v2.draft_derive_rows(model, [(lane.state, lane.draft) for lane in lanes], batch.drafts - 1)
         stage("history")
         for row in range(batch.drafts - 1):
             inputs: list[_LaneInputs] = []
             positions = []
-            for lane in lanes:
+            for index, lane in enumerate(lanes):
                 with paged_view(lane.view):
                     if row:
                         qsa.commit_verify(lane.draft.qsa_state, lane.draft.advance_selectors)
-                    state = lane.state
-                    chunk_constants = lane.verify.qsa_chunk_constants
-                    position = ttnn.add(state.position.scalar, row, memory_config=dram)
-                    index_row = ttnn.multiply(state.position.ones_row, position, memory_config=dram)
-                    rope_index_row = state.position.rope_index_row(index_row)
-                    block_start_row = state.position.rope_block_start_index_row(index_row)
-                    index_rows = ttnn.add(rope_index_row, chunk_constants.arange32_lanes, memory_config=dram)
-                    block_start_rows = ttnn.add(block_start_row, chunk_constants.block_start_lanes, memory_config=dram)
-                    rope = model.rope_table.rows_chunk(index_rows, block_start_rows)
-                    single_row_chunk = None
-                    if lane.draft.zero_row is not None:  # D19: as mtp_v2.forward_draft (index_row is P in all lanes)
-                        single_row_chunk = mtp_v2.qsa_module.derive_qsa_single_row_chunk(
-                            position,
-                            index_row,
-                            model.qsa_position_constants,
-                            lane.draft.qsa_constants,
-                            zero_row=lane.draft.zero_row,
-                            cos_table=model.rope_table.cos_table,
-                            sin_table=model.rope_table.sin_table,
+                    if hoisted is not None:  # D44: this lane's row from the pass's one derive program
+                        position, rope, qsa_inputs = hoisted[index][row]
+                    else:
+                        position, rope, qsa_inputs = mtp_v2.draft_row_inputs_chain(
+                            model, lane.state, lane.draft, lane.verify.qsa_chunk_constants, row
                         )
-                    _deallocate(index_row, rope_index_row, block_start_row, index_rows, block_start_rows)
-                    qsa_inputs = mtp_v2.qsa_module.derive_qsa_verify_inputs(
-                        position,
-                        model.qsa_position_constants,
-                        lane.draft.qsa_constants,
-                        single_row=True,
-                        chunk=single_row_chunk,
-                        **mtp_v2.qsa_paged.derive_kwargs(getattr(model, "paged_chain", None)),
-                    )
                 inputs.append(_LaneInputs(rope, qsa_inputs))
                 positions.append(position)
             stage(f"row-{row}:inputs")

@@ -71,6 +71,7 @@ DEFAULT_ON: frozenset[str] = frozenset(
         "mtp_sampler_merge",
         "mtp_tail_row_a",
         "mtp_final_post_2d",
+        "mtp_draft_derive",
         "shared_expert",
         "moe_dense",
         "host_routed_pack",
@@ -218,6 +219,10 @@ TP_ADMITTED["mtp_tail_row_a"] = frozenset({1, 2, 4})
 # D37 item 4 (post half): the MTP final mixer's RMS post with use_2d_core_grid, bitwise the default grid (D19's argument
 # for the input mixer's posts; tests/test_d37_tail_row_a_device.py).
 TP_ADMITTED["mtp_final_post_2d"] = frozenset({1, 2, 4})
+# D44: the MTP draft pass's position inputs (every lane and row) as one data-movement program, bitwise the per-row
+# chain (tests/test_d44_draft_derive_device.py); TP2 only: the draft takes it where its QSA layer runs the fused rows
+# main tail at one row (TP1 keeps the op-chain KV write, which reads the staging inputs the program leaves out).
+TP_ADMITTED["mtp_draft_derive"] = frozenset({2})
 # ple: local hidden 2560/TP (PLE_BRANCH_TILES conv geometry), body and injected forms over 4 positions, conv state rows.
 TP_ADMITTED["ple"] = frozenset({1, 2, 4})
 # position_derive: TP-free (replicated position rows).

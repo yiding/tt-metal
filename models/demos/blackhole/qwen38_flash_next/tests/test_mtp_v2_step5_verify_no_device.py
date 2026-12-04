@@ -592,9 +592,8 @@ def test_qsa_verify_methods_are_the_chunk_ops_plus_two_block_writes_without_host
         "_materialize_rows_chunk",
         # the qsa_rows family: the fused main tail of the verify rows, then the attention on its query; the chain's
         # projection + KV write + attention stay as the fallback branch. D40 B: TP2 takes the fused tail flat or paged
-        # where the live rows' key-split sdpa serves (its 32-head query); TP4 keeps the flat state only
-        "_sdpa_role",
-        "_generic_paged",
+        # where the live rows' key-split sdpa serves (its 32-head query); TP4 keeps the flat state only (D44: that
+        # predicate is the public verify_rows_main_tail, which the MTP draft also asks; pinned below)
         "_main_tail_rows_step",
         "_sparse_value_attention_rows",
         "_main_projection_rows",
@@ -630,6 +629,13 @@ def test_qsa_verify_methods_are_the_chunk_ops_plus_two_block_writes_without_host
     score = source_segment(QSA_SOURCE, functions["_score_blocks_live"])
     assert "score_blocks_rows(score_rows, live_mask" in score and "indexer_neg_mask" not in score
     assert "live_mask=live_mask" in source_segment(QSA_SOURCE, functions["forward_verify_generic"])
+    # D44: the fused rows main tail's predicate (verify_rows_main_tail) chooses the KV write; the chain's write refuses
+    # verify inputs derived without its staging inputs (the MTP draft's mtp_draft_derive leaves them out)
+    verify_body = source_segment(QSA_SOURCE, functions["forward_verify_generic"])
+    assert "self.verify_rows_main_tail(verify.rows, state)" in verify_body
+    assert "verify.kv_read_indices is None" in verify_body
+    predicate = [c.removeprefix("self.") for c in ordered_calls(functions["verify_rows_main_tail"]) if c.startswith("self._")]
+    assert predicate == ["_sdpa_role", "_generic_paged"]
     # D40 C: the fused index tail takes the pass's pool select, raw window and block count, the state's paging
     index_step = source_segment(QSA_SOURCE, functions["_index_tail_rows_step"])
     for needle in (

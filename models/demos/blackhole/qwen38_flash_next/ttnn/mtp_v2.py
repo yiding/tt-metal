@@ -3031,6 +3031,89 @@ def capture_draft_history(
     return trace_id
 
 
+def draft_row_inputs_chain(model: Qwen38TTNNTextModel, state, draft: Qwen38TTNNDraftState, chunk_constants, row: int):
+    """One draft row's ``(position, rope, qsa_inputs)`` at ``P + row`` by the op chain (the RoPE index rows, the four
+    lookups, D19's lanes program where ``draft.zero_row`` is set, ``derive_qsa_verify_inputs(single_row=True)``)."""
+
+    dram = ttnn.DRAM_MEMORY_CONFIG
+    position = ttnn.add(state.position.scalar, row, memory_config=dram)
+    index_row = ttnn.multiply(state.position.ones_row, position, memory_config=dram)
+    rope_index_row = state.position.rope_index_row(index_row)
+    block_start_row = state.position.rope_block_start_index_row(index_row)
+    index_rows = ttnn.add(rope_index_row, chunk_constants.arange32_lanes, memory_config=dram)
+    block_start_rows = ttnn.add(block_start_row, chunk_constants.block_start_lanes, memory_config=dram)
+    rope = model.rope_table.rows_chunk(index_rows, block_start_rows)
+    single_row_chunk = None
+    if draft.zero_row is not None:  # D19: index_row is P in all 32 lanes, the lanes program's position row
+        single_row_chunk = qsa_module.derive_qsa_single_row_chunk(
+            position,
+            index_row,
+            model.qsa_position_constants,
+            draft.qsa_constants,
+            zero_row=draft.zero_row,
+            cos_table=model.rope_table.cos_table,
+            sin_table=model.rope_table.sin_table,
+        )
+    _deallocate(index_row, rope_index_row, block_start_row, index_rows, block_start_rows)
+    qsa_inputs = qsa_module.derive_qsa_verify_inputs(
+        position,
+        model.qsa_position_constants,
+        draft.qsa_constants,
+        single_row=True,
+        chunk=single_row_chunk,
+        **qsa_paged.derive_kwargs(getattr(model, "paged_chain", None)),
+    )
+    return position, rope, qsa_inputs
+
+
+DRAFT_DERIVE_PASS = "mtp_draft_derive"  # D44's kill switch: QWEN38_FUSED_OFF=mtp_draft_derive
+
+
+def draft_derive_pass(
+    model: Qwen38TTNNTextModel, verify, draft: Qwen38TTNNDraftState, environ: Mapping[str, str] | None = None
+) -> bool:
+    """D44 ([[2026-12-04 - q38fn d44 draft position derive]]): whether the draft pass derives every row's position
+    inputs in one ``mtp_draft_derive`` program up front (default on at TP2). It needs the one-row draft constants and the
+    MTP QSA layer on the fused rows main tail at one row (the program leaves out the op-chain KV write's staging
+    inputs)."""
+
+    from models.demos.blackhole.qwen38_flash_next.ttnn.fused import registry
+
+    env = os.environ if environ is None else environ
+    if not registry.enabled(DRAFT_DERIVE_PASS, env) or draft.qsa_constants.rows != 1:
+        return False
+    return verify.alignment.layer.attention.verify_rows_main_tail(draft.qsa_constants.rows)
+
+
+def draft_derive_rows(model: Qwen38TTNNTextModel, lanes, steps: int) -> list[list[tuple]]:
+    """D44: every draft row's ``(position, rope, qsa_inputs)`` for the lanes ``[(state, draft), ...]`` at
+    ``P_lane + row`` (row < ``steps``), from one ``mtp_draft_derive`` program; bitwise :func:`draft_row_inputs_chain`'s
+    (without its op-chain staging inputs)."""
+
+    from models.demos.blackhole.qwen38_flash_next.ttnn.fused import draft_derive as fused_draft_derive
+
+    outs = fused_draft_derive.draft_derive(
+        [state.position.scalar for state, _ in lanes],
+        [state.position.shift for state, _ in lanes],
+        model.rope_table.cos_table,
+        model.rope_table.sin_table,
+        steps=steps,
+        blocks=model.qsa_position_constants.allocated_compressed_blocks,
+        verify_rows=lanes[0][1].qsa_constants.rows,
+    )
+    paged = getattr(model, "paged_chain", None) is not None
+    result = []
+    for (state, draft), lane_outs in zip(lanes, outs):
+        rows = []
+        for set_outs in lane_outs:
+            for tensor in set_outs.values():
+                model.mesh_contract.validate_tensor(tensor, placement=TensorPlacement.REPLICATED)
+            inputs = fused_draft_derive.row_inputs(set_outs, draft.qsa_constants, paged=paged)
+            rows.append((inputs.position, inputs.rope, inputs.qsa_inputs))
+        result.append(rows)
+    return result
+
+
 def forward_draft(
     model: Qwen38TTNNTextModel,
     verify: Qwen38TTNNVerifyState,
@@ -3090,37 +3173,17 @@ def forward_draft(
         # rows forms bitwise), the MTP layer its 32-row verify form on the row padded in place; only the layer's
         # input tile and its output are 32 rows.
         residual_row = alignment.residual  # the persistent row: never deallocated here
+        hoisted = None  # D44: every row's position inputs from one program up front
+        if draft_derive_pass(model, verify, draft):
+            hoisted = draft_derive_rows(model, [(state, draft)], verify.drafts - 1)[0]
         stage("history")
         for row in range(verify.drafts - 1):
             if row:
                 qsa.commit_verify(draft.qsa_state, draft.advance_selectors)  # the previous draft row joins the history
-            position = ttnn.add(state.position.scalar, row, memory_config=dram)
-            index_row = ttnn.multiply(state.position.ones_row, position, memory_config=dram)
-            rope_index_row = state.position.rope_index_row(index_row)
-            block_start_row = state.position.rope_block_start_index_row(index_row)
-            index_rows = ttnn.add(rope_index_row, chunk_constants.arange32_lanes, memory_config=dram)
-            block_start_rows = ttnn.add(block_start_row, chunk_constants.block_start_lanes, memory_config=dram)
-            rope = model.rope_table.rows_chunk(index_rows, block_start_rows)
-            single_row_chunk = None
-            if draft.zero_row is not None:  # D19: index_row is P in all 32 lanes, the lanes program's position row
-                single_row_chunk = qsa_module.derive_qsa_single_row_chunk(
-                    position,
-                    index_row,
-                    model.qsa_position_constants,
-                    draft.qsa_constants,
-                    zero_row=draft.zero_row,
-                    cos_table=model.rope_table.cos_table,
-                    sin_table=model.rope_table.sin_table,
-                )
-            _deallocate(index_row, rope_index_row, block_start_row, index_rows, block_start_rows)
-            qsa_inputs = qsa_module.derive_qsa_verify_inputs(
-                position,
-                model.qsa_position_constants,
-                draft.qsa_constants,
-                single_row=True,
-                chunk=single_row_chunk,
-                **qsa_paged.derive_kwargs(getattr(model, "paged_chain", None)),
-            )
+            if hoisted is not None:  # D44: this row's slice of the pass's one derive program
+                position, rope, qsa_inputs = hoisted[row]
+            else:
+                position, rope, qsa_inputs = draft_row_inputs_chain(model, state, draft, chunk_constants, row)
             stage(f"row-{row}:inputs")
             token_row = _token_row_from_lane(model, drafts[-1], draft.sentinel_rest)
             embedding = model.model_io.embedding.embed_device_token(token_row)

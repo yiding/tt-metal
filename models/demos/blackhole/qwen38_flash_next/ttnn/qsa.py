@@ -397,6 +397,12 @@ QSA_LIVE_ROWS = TP_SIZE == 2 and os.environ.get("QWEN38_QSA_LIVE_ROWS", "1") != 
 # past it (no pad after it). Bitwise: the same bytes reach every op. QWEN38_QSA_LIVE_VIEWS=0: slice / pad.
 QSA_LIVE_VIEWS = TP_SIZE == 2 and os.environ.get("QWEN38_QSA_LIVE_VIEWS", "1") != "0"
 
+
+def live_neg_mask_applies(rows: int) -> bool:
+    """Whether a verify pass of ``rows`` live rows cuts its R-row block mask (``live_neg_mask``; D40 step A)."""
+
+    return QSA_LIVE_ROWS and TP_COLLECTIVES and rows < CHUNK_ROWS
+
 MAX_CONTEXT = 262144
 MAX_COMPRESSED_BLOCKS = MAX_CONTEXT // COMPRESS_RATIO
 # The fused block-score gather moves the score row as pages of this many bf16 columns (2 KB): ttnn.all_gather's
@@ -3213,7 +3219,7 @@ def derive_qsa_verify_inputs(
         _deallocate(*allocated)
         raise
     live_neg_mask = None
-    if QSA_LIVE_ROWS and TP_COLLECTIVES and verify.rows < CHUNK_ROWS and chunk.indexer_neg_mask is not None:
+    if live_neg_mask_applies(verify.rows) and chunk.indexer_neg_mask is not None:
         blocks = _shape(chunk.indexer_neg_mask)[3]
         live_neg_mask = ttnn.slice(chunk.indexer_neg_mask, (0, 0, 0, 0), (1, 1, verify.rows, blocks), memory_config=dram)
     inputs = Qwen38TTNNQSAVerifyInputs(
@@ -8471,6 +8477,17 @@ class Qwen38TTNNQSA:
             raise RuntimeError(f"row-major QSA verify {label} block update was not in place")
         _deallocate(staging_row_major)
 
+    def verify_rows_main_tail(self, rows: int, state=None) -> bool:
+        """Whether a verify call of ``rows`` live rows runs the fused rows main tail (qsa_rows main_tail_rows; its KV
+        write reads P and R on the core, not the chain's staging inputs). ``state`` (the generic state) matters only
+        at TP4, where a paged state keeps the chain; None there answers False."""
+
+        if self._rows_fused is None or not ROWS_MAIN_TAIL_FUSED:
+            return False
+        if TP_SIZE == 2:
+            return sdpa_key_splits(rows, self._sdpa_role(rows)) is not None
+        return TP_SIZE == 4 and state is not None and not self._generic_paged(state)
+
     def forward_verify_generic(
         self,
         hidden_rows,
@@ -8540,11 +8557,7 @@ class Qwen38TTNNQSA:
 
         # main_tail_rows writes the flat cache or (D40, TP2) the paged pool through table row 0; its sparse query has
         # 32 heads, which only the live rows' key-split sdpa takes at TP2 (a one-core-per-row call wants 16)
-        rows_main_tail = self._rows_fused is not None and (
-            (TP_SIZE == 2 and sdpa_key_splits(verify.rows, self._sdpa_role(verify.rows)) is not None)
-            or (TP_SIZE == 4 and not self._generic_paged(state))
-        )
-        if rows_main_tail and verify.position is not None and ROWS_MAIN_TAIL_FUSED:
+        if self.verify_rows_main_tail(verify.rows, state) and verify.position is not None:
             sparse_query, gate, qg_ws = self._main_tail_rows_step(full_hidden, cos, sin, state, verify, constants)
             local_attention = self._sparse_value_attention_rows(
                 None,
@@ -8557,6 +8570,11 @@ class Qwen38TTNNQSA:
                 live_rows=verify.rows,
             )
         else:
+            if verify.kv_read_indices is None:
+                raise ValueError(
+                    "the op-chain QSA verify KV write needs the staging inputs; these verify inputs were derived for "
+                    "the fused rows main tail only (mtp_draft_derive)"
+                )
             query, gate, key, value = self._main_projection_rows(full_hidden, None, cos, sin, constants)
             self._write_packed_kv_verify(state, key, value, verify)
             local_attention = self._sparse_value_attention_rows(

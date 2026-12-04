@@ -66,6 +66,7 @@ from . import line_gather  # after gr_fold: its transports use gr_fold's line ge
 from . import gr_rows  # after gr_slab: its composed references run gr_slab's programs
 from . import qsa_prefill  # T9: the TP2 prefill QSA glue programs
 from . import drafter_switches  # D37: the drafter's op-sequence kill switches
+from . import draft_derive  # D44: after position_derive (its templates and staging helpers)
 
 __all__ = [
     "ALL",

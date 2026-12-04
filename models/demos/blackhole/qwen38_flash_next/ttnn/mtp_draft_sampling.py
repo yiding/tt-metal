@@ -338,6 +338,9 @@ class Qwen38TTNNDraftSampler:
     passes_sampled: int = 0
     # D25: the q_index host tensors by accepted count (built once each, copied on a change of a)
     q_index_host: dict[int, Any] = field(default_factory=dict, repr=False)
+    # D37 item 8 (``mtp_sampler_merge``): the rows it draws from are canonical (the split's fused candidates), so
+    # sampler_tail merges the shard lists; set by the split that owns it (``Qwen38TTNNVerifySplit.allocate``)
+    sorted_rows: bool = False
 
     @classmethod
     def allocate(cls, mesh_device, *, drafts: int, pass_row_width: int) -> "Qwen38TTNNDraftSampler":
@@ -483,7 +486,7 @@ class Qwen38TTNNDraftSampler:
         dram = ttnn.DRAM_MEMORY_CONFIG
         uniform = ttnn.gather(self.uniforms, 3, self.uniform_index[draw_index], memory_config=dram)
         constants = dataclasses.replace(self.constants, uniforms=uniform)
-        token_tile = sampler_tail.sampler_tail(row, greedy_tile, constants)
+        token_tile = sampler_tail.sampler_tail(row, greedy_tile, constants, sorted_rows=self.sorted_rows)
         ttnn.deallocate(uniform)
         token_lanes = ttnn.to_layout(token_tile, ttnn.ROW_MAJOR_LAYOUT, memory_config=dram)
         ttnn.deallocate(token_tile)

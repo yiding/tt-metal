@@ -275,7 +275,14 @@ def _policy_row(policy) -> torch.Tensor:
     return row
 
 
-def sampler_tail(row: Any, greedy_token_row: Any, constants: "Qwen38TTNNSamplerTailConstants", *, memory_config=None):
+def sampler_tail(
+    row: Any,
+    greedy_token_row: Any,
+    constants: "Qwen38TTNNSamplerTailConstants",
+    *,
+    memory_config=None,
+    sorted_rows: bool = False,
+):
     """The composite's contract: the candidate row(s), the greedy token tile and the constants -> the fp32 TILE token
     row (lane r = row r's id; the greedy tile itself when the flag is set), the rows' guard mask into
     ``constants.guard``.  Neither input is consumed.
@@ -283,7 +290,10 @@ def sampler_tail(row: Any, greedy_token_row: Any, constants: "Qwen38TTNNSamplerT
     D37: ``greedy_token_row=None`` (``GREEDY_FROM_ROW``) takes the greedy flag's ids from the candidate rows themselves:
     the shards' lane 0 resolved by the owner tie-break (:func:`greedy_from_row_reference`), lane r of an otherwise zero
     tile. Only canonical rows qualify (every shard's list in (value desc, id asc) order, -0.0 as +0.0: the greedy_tail
-    scans' rows, not ttnn.topk's), and then the id is the greedy chain's, bitwise."""
+    scans' rows, not ttnn.topk's), and then the id is the greedy chain's, bitwise.
+
+    D37 item 8: ``sorted_rows`` (canonical rows only, the same condition) takes the sampled top_k by merging the shards'
+    lists when no presence penalty applies, and counts the lanes past top_k at once: bitwise the generic form."""
 
     if not isinstance(constants, Qwen38TTNNSamplerTailConstants):
         raise TypeError("sampler_tail needs Qwen38TTNNSamplerTailConstants (the composite takes its own)")
@@ -337,6 +347,7 @@ def sampler_tail(row: Any, greedy_token_row: Any, constants: "Qwen38TTNNSamplerT
             "table_size": TABLE_SIZE,
             "hist_words": HIST_WORDS,
             "greedy_from_row": int(from_row),
+            "sorted_rows": int(bool(sorted_rows)),
         },
     )
     pages = -(-stage_bytes(rows) // TILE_BYTES)

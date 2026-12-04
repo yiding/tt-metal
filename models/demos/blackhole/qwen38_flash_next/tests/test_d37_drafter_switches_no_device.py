@@ -17,6 +17,7 @@ SWITCHES = {
     sw.MTP_MIXER_DS: {2},
     sw.MTP_TAIL_REUSE_INPUTS: {1, 2, 4},
     sw.MTP_LM_HEAD_CHUNKS: {1, 2, 4},
+    sw.MTP_SAMPLER_MERGE: {1, 2, 4},
 }
 
 
@@ -99,3 +100,16 @@ def test_no_device_draft_step_chunks_resolution(monkeypatch) -> None:
     monkeypatch.setenv("QWEN38_FUSED_OFF", sw.MTP_LM_HEAD_CHUNKS)
     assert not mtp_v2.draft_step_chunks(fused, split, sampled=True)
     assert not mtp_v2.logit_chunks_enabled()
+
+
+def test_no_device_sampler_merge_resolution() -> None:
+    on = {"QWEN38_TP": "2"}
+    assert mtp_v2.sampler_merge_resolved(fused_candidates=True, environ=on)
+    assert not mtp_v2.sampler_merge_resolved(fused_candidates=False, environ=on)  # topk rows are not canonical
+    assert not mtp_v2.sampler_merge_resolved(
+        fused_candidates=True, environ={**on, "QWEN38_FUSED_OFF": sw.MTP_SAMPLER_MERGE}
+    )
+    from models.demos.blackhole.qwen38_flash_next.ttnn import mtp_draft_sampling
+
+    field = mtp_draft_sampling.Qwen38TTNNDraftSampler.__dataclass_fields__["sorted_rows"]
+    assert field.default is False

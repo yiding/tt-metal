@@ -15,8 +15,13 @@
 // asc) order, -0.0 as +0.0), and the owner is resolved as greedy_tail's resolve.cpp does it, the first maximum of
 // value_d - d * 2**-16 in owner order (RISC soft-float RNE, as the SFPU's); its global id goes to lane (0, r) of a zero
 // token tile.
+// D37 sorted_rows = 1 (item 8; canonical rows only): with no presence penalty the top_k lanes come from a merge of the
+// shards' lists, each already in (value desc, id asc) order (-0.0 as +0.0): the merge's head-by-head choice is the
+// selection's global choice, O(top_k x TP) instead of O(top_k x lanes). The top-p and inverse-CDF counts take the
+// lanes at and beyond top_k (all at the top-k total) as one comparison times their count. Same comparisons, same
+// results: bitwise the generic form.
 // Named compile-time args: cb_stage, rows, lanes (32 x TP: 128 at TP4), table_size, hist_words (history_words),
-// greedy_from_row.  Compile-time args:
+// greedy_from_row, sorted_rows.  Compile-time args:
 // TensorAccessorArgs of row, greedy, policy, uniforms, table, token, guard.  Runtime args: 0 row, 1 greedy, 2 policy,
 // 3 uniforms, 4 table, 5 history (this core's L1 address), 6 token, 7 guard addresses.
 
@@ -35,6 +40,7 @@ constexpr uint32_t lanes = get_named_compile_time_arg_val("lanes");
 constexpr uint32_t table_size = get_named_compile_time_arg_val("table_size");
 constexpr uint32_t history_words = get_named_compile_time_arg_val("hist_words");
 constexpr uint32_t greedy_from_row = get_named_compile_time_arg_val("greedy_from_row");
+constexpr uint32_t sorted_rows = get_named_compile_time_arg_val("sorted_rows");
 constexpr uint32_t shard_lanes = 32;           // candidates per shard
 constexpr uint32_t row_bytes = 2 * lanes * 4;  // 256 fp32 lanes: values and ids per shard
 constexpr uint32_t fp32_tile_bytes = 4096;     // one fp32 tile
@@ -196,8 +202,36 @@ void kernel_main() {
             }
         }
         // the first top_k lanes of the order value descending, global id ascending
+        bool merged = false;
+        if constexpr (sorted_rows) {
+            if (presence == 0.0f) {
+                // D37 item 8: each shard's list is that order already; the best untaken lane is a list head
+                constexpr uint32_t shards = lanes / shard_lanes;
+                uint32_t head[shards] = {};
+                for (uint32_t k = 0; k < top_k; ++k) {
+                    uint32_t best = lanes, best_shard = 0, best_key = 0, best_id = 0;
+                    for (uint32_t d = 0; d < shards; ++d) {
+                        if (head[d] == shard_lanes) {
+                            continue;
+                        }
+                        const uint32_t j = d * shard_lanes + head[d];
+                        const uint32_t key = keys[j], id = ids[j];
+                        if (best == lanes || key > best_key || (key == best_key && id < best_id)) {
+                            best = j;
+                            best_shard = d;
+                            best_key = key;
+                            best_id = id;
+                        }
+                    }
+                    ++head[best_shard];
+                    sorted_values[k] = values[best];
+                    sorted_ids[k] = best_id;
+                }
+                merged = true;
+            }
+        }
         uint32_t taken[lanes / 32] = {};  // one bit per lane, zeroed (lanes = 32 x TP: 128 / 64 / 32)
-        for (uint32_t k = 0; k < top_k; ++k) {
+        for (uint32_t k = 0; !merged && k < top_k; ++k) {
             uint32_t best = lanes, best_key = 0, best_id = 0;
             for (uint32_t j = 0; j < lanes; ++j) {
                 if ((taken[j >> 5] >> (j & 31)) & 1u) {
@@ -248,7 +282,9 @@ void kernel_main() {
         const uint32_t total_top_k = running;
         const float tau = top_p * static_cast<float>(total_top_k);  // RNE site 1
         uint32_t kept_top_p = 0, kept_min_weight = 0;
-        for (uint32_t j = 0; j < lanes; ++j) {
+        // sorted_rows: the lanes at and beyond top_k share one exclusive prefix (the top-k total)
+        const uint32_t counted = sorted_rows ? top_k : lanes;
+        for (uint32_t j = 0; j < counted; ++j) {
             const uint32_t exclusive = j < top_k ? inclusive[j] - weights[j] : total_top_k;
             if (static_cast<float>(exclusive) <= tau) {
                 ++kept_top_p;
@@ -256,6 +292,9 @@ void kernel_main() {
             if (j < top_k && static_cast<float>(weights[j]) >= min_weight) {
                 ++kept_min_weight;
             }
+        }
+        if (sorted_rows && static_cast<float>(total_top_k) <= tau) {
+            kept_top_p += lanes - top_k;
         }
         uint32_t kept = kept_top_p < kept_min_weight ? kept_top_p : kept_min_weight;
         if (kept < 1) {
@@ -268,11 +307,14 @@ void kernel_main() {
         CoreLocalMem<volatile uint32_t> uniform_words = words + stage_uniforms / 4;
         const float theta = as_float(uniform_words[r]) * static_cast<float>(total_kept);  // RNE site 2
         uint32_t below = 0;
-        for (uint32_t j = 0; j < lanes; ++j) {
+        for (uint32_t j = 0; j < counted; ++j) {
             const uint32_t prefix = j < top_k ? inclusive[j] : total_top_k;
             if (static_cast<float>(prefix) <= theta) {
                 ++below;
             }
+        }
+        if (sorted_rows && static_cast<float>(total_top_k) <= theta) {
+            below += lanes - top_k;
         }
         const uint32_t lane = below < kept - 1 ? below : kept - 1;
         const uint32_t chosen = sorted_ids[lane];

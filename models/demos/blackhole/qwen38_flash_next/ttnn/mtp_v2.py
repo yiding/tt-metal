@@ -425,6 +425,8 @@ class Qwen38TTNNVerifySplit:
                 )
         if spec_control and draft_sampler is None:
             raise ValueError("the device speculative accept (D26) needs the split's draft sampler (D21)")
+        if draft_sampler is not None:  # D37 item 8: its rows are canonical exactly when they are the scan's
+            draft_sampler.sorted_rows = sampler_merge_resolved(fused_candidates=fused_candidates)
         uploaded: list[Any] = []
 
         def upload(host: torch.Tensor, dtype, layout, label: str):
@@ -2189,6 +2191,17 @@ def fused_candidates_resolved(environ: Mapping[str, str] | None = None) -> bool:
     from models.demos.blackhole.qwen38_flash_next.ttnn.fused import greedy_tail as fused_greedy_tail
 
     return fused_kernels.enabled(fused_greedy_tail.CANDIDATE_ROW, env)
+
+
+def sampler_merge_resolved(*, fused_candidates: bool, environ: Mapping[str, str] | None = None) -> bool:
+    """D37 item 8: whether a split's draft sampler merges the shard lists (``sampler_tail``'s ``sorted_rows``): only on
+    canonical rows (``fused_candidates``); ``QWEN38_FUSED_OFF`` naming ``mtp_sampler_merge`` keeps the selection."""
+
+    if not fused_candidates:
+        return False
+    from models.demos.blackhole.qwen38_flash_next.ttnn.fused import drafter_switches
+
+    return drafter_switches.switch_on(drafter_switches.MTP_SAMPLER_MERGE, environ)
 
 
 def greedy_from_row_resolved(

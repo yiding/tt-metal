@@ -17,6 +17,7 @@ from .registry import BITWISE, FusedKernel, enabled, register
 MTP_MIXER_DS = "mtp_mixer_ds"  # item 1a: the MTP input mixer's fc linears on the DRAM-sharded program
 MTP_TAIL_REUSE_INPUTS = "mtp_tail_reuse_inputs"  # item 7a: the split tail reads the head's position inputs
 MTP_LM_HEAD_CHUNKS = "mtp_lm_head_chunks"  # item 3a: the drafter's scans read the LM head's chunks (no concat)
+MTP_SAMPLER_MERGE = "mtp_sampler_merge"  # item 8: the draft draws' top_k by a merge of the sorted shard lists
 
 
 def _switch_only(*_args, **_kwargs):
@@ -43,12 +44,18 @@ for _name, _replaces in (
         "the drafter LM head's concat of its column chunks (16 at TP2) into the [1,1,rows,vocab/TP] logits: the greedy_tail "
         "scans (scan, rows_scan) read the chunks through (chunk, page) segments",
     ),
+    (
+        MTP_SAMPLER_MERGE,
+        "sampler_tail's O(top_k x lanes) selection of the draft draws' top_k (and its per-lane top-p / inverse-CDF "
+        "counts past top_k) on canonical candidate rows with no presence penalty: a merge of the sorted shard lists",
+    ),
 ):
     register(FusedKernel(name=_name, replaces=_replaces, tolerance=BITWISE, fused=_switch_only, composed=_switch_only))
 
 __all__ = [
     "MTP_LM_HEAD_CHUNKS",
     "MTP_MIXER_DS",
+    "MTP_SAMPLER_MERGE",
     "MTP_TAIL_REUSE_INPUTS",
     "switch_on",
 ]

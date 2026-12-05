@@ -270,6 +270,17 @@ TP_ADMITTED_BY_MODEL[QWEN4_35B_A3B.key] = {
     "mtp_mixer_fast": frozenset({2}),
     # ple: the lanes conv block from the local tiles (tests/test_ple_fused_tp_device.py, body, injected and lanes).
     "ple": frozenset({2}),
+    # Q3b (prefill): the layer-major prefill's fused programs, each bitwise its composed chain at the second model's
+    # shapes on the 2-chip simulator and the p150 pair (TP2; the admit plugin of validation/q4a3b-q3b runs each test
+    # file at QWEN38_MODEL=qwen4-35b-a3b; notes: 2026-12-05 - q4a3b q3b prefill fused kernels).
+    # moe_slab_reduce: the slab's weighted reduce over the top-8 slots (tests/test_moe_slab_reduce_device.py).
+    "moe_slab_reduce": frozenset({2}),
+    # gr_slab: the slab GR read / write glue at 32-tile branches (tests/test_gr_slab_device.py).
+    "gr_slab": frozenset({2}),
+    # gdn_slab_rows: the slab GDN body at 16 / 32 local heads (tests/test_gdn_pre_rows_device.py,
+    # tests/test_gdn_slab_rows_device.py); gdn_body: the row-group GDN body (tests/test_gdn_body_device.py).
+    "gdn_slab_rows": frozenset({2}),
+    "gdn_body": frozenset({2}),
 }
 
 TP_ADMITTED = TP_ADMITTED_BY_MODEL[ACTIVE_MANIFEST.key]

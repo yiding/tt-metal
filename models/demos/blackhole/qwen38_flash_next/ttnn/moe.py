@@ -870,10 +870,10 @@ register_routed_rows("moe_grouped", _routed_rows_grouped)
 
 
 # The default routed form per TP: TP2 (the speed target) the grouped form (T2, lab note "2026-11-25 - q38fn moe
-# grouped"), bitwise the moe_compute form; others moe_compute. A model at other than the reference dims takes
-# moe_compute at every width (moe_grouped's core plan is built for the reference dims; its redesign is pending) and
-# refuses an explicit grouped request.
-ROUTED_ROWS_DEFAULT: dict[int, str] = {2: "moe_grouped"} if DIMS.manifest.reference_dims else {}
+# grouped"), bitwise the moe_compute form; others moe_compute. The second model's grouped form (8-core columns, Q3b:
+# "2026-12-05 - q4a3b q3b prefill fused kernels") is bitwise its moe_compute form at TP2 on the simulator and the p150
+# (BF4 slots; BF8 slots keep moe_compute in the seam).
+ROUTED_ROWS_DEFAULT: dict[int, str] = {2: "moe_grouped"}
 
 
 def routed_rows_impl(environ=None, *, tp: int | None = None) -> Callable[..., Any]:

@@ -180,7 +180,7 @@ FIRST_MODEL_GRIDS = {
     )
 }
 # The second model's at TP2 (its served width): four storage cores, 32 LM-head K cores, 8-row mixer rectangles,
-# power-of-two lanes-conv blocks, moe_compute at every width, BF4 or BF8 experts.
+# power-of-two lanes-conv blocks, moe_grouped as the TP2 routed default (8-core columns), BF4 or BF8 experts.
 SECOND_MODEL_GRIDS_TP2 = {
     "ttnn.grids:MOE_STORAGE_CORES": "4",
     "ttnn.grids:FLAT_STORAGE_CORES": "4",
@@ -190,7 +190,7 @@ SECOND_MODEL_GRIDS_TP2 = {
     "ttnn.fused.mtp_mixer:RECT_ROWS": "8",
     "ttnn.fused.ple:CONV_LANES_BLOCKS": "tuple(1, 2, 4, 8, 16, 32)",
     "ttnn.qsa:QUERY_HEADS_PER_DEVICE": "8",
-    "ttnn.moe:ROUTED_ROWS_DEFAULT": "{}",
+    "ttnn.moe:ROUTED_ROWS_DEFAULT": "{2: 'moe_grouped'}",
     "ttnn.moe:ROUTED_EXPERT_DTYPES": "tuple(DataType.BFLOAT4_B, DataType.BFLOAT8_B)",
     "ttnn.fused.gr_rows:PARTIAL_WIDTH": "320",
     "ttnn.fused.gr_rows:PARTIAL_TILES": "10",
@@ -328,6 +328,7 @@ SECOND_MODEL_PROCESS = textwrap.dedent("""
     assert names, "no fused kernel registered"
     # Only the kernels proven at these shapes serve, at TP2 only; every other kernel is refused at every width.
     proven = {"qsa_prefill_gate", "qsa_prefill_qk_tail", "qsa_prefill_row_group", "mtp_mixer", "mtp_mixer_fast", "ple"}
+    proven |= {"moe_slab_reduce", "gr_slab", "gdn_slab_rows", "gdn_body"}  # Q3b (prefill)
     assert {name: set(tps) for name, tps in registry.TP_ADMITTED.items()} == {name: {2} for name in proven}
     refused = [name for name in names if name not in proven]
     for tp in (1, 2, 4):

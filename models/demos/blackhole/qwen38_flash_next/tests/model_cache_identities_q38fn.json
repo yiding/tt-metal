@@ -1,0 +1,63 @@
+{
+ "about": "The first model's cache identities at each TP width, from tests/helpers/model_dims_pins.py --identities run on the code before per-model manifests (q38fn/main eadbc6cc); runtime-dependent inputs (tt-metal revision, runtime and tt-metal converter-source digests) are fixed stand-ins. tests/test_model_dims_static.py checks today's code against it: a mismatch means that model's caches would be reconverted or invalidated.",
+ "tp": {
+  "1": {
+   "bf4.directories.ring7": "bf4-groups/bf4-pairs",
+   "bf4.directories.ring8": "bf4-groups/bf4-pairs",
+   "bf4.groups.ring7": "3275b34f211c4f18b470f15061cdcded20da85ada835b26918a84e151f5e3037",
+   "bf4.groups.ring8": "af5ea546477df1c27b7d823a424c63cf5a411e04427bec98139d1c31dd253f22",
+   "bf4.pairs.ring7": "a548b972211d92bb3860e2e68730bbfb1d2a8a0be83fe84df39e68b9d07fe892",
+   "bf4.pairs.ring8": "64eb347acf8cf7540b0d199c2a14226416cd08d0326a7a2fb7b891a01e2da9ca",
+   "builder.live.c262144": "e0f2e87fbd180f35000390dbaed967f04e13a044f3b88a446613f83016a3711b",
+   "builder.live.c32768": "06675c8b2c7850348255767a97638851b4edf796f6c1264df4ba9f6afcb3f751",
+   "checkpoint.CHECKPOINT_FILE_MANIFEST_SHA256": "13c88f393ffbe4f5e9733d8e48a59f21c77e69a5f02b76bb073835d9a1ca0ea9",
+   "checkpoint.CHECKPOINT_TENSOR_MANIFEST_SHA256": "ebf4de2015233c20e21ff1e7e388e871208158ed350fea42964dbd52ca69359b",
+   "checkpoint.INDEX_SHA256": "99e815241ef03325536b0aaa4441deea45174c17fae31e10f0bb456410c590de",
+   "checkpoint.PINNED_CHECKPOINT_REVISION": "f5d08274bafd880402bd16f5e3e6c514136ec06c",
+   "config.CONFIG_SHA256": "889658f2508e8c61d409b02e70e0d78d8d4452ec65aaafbe129805d213d2e74b",
+   "embedding.io": "b1cffee97b4405421a8afc0009b8bd19f0a70ff51ea51c118aad25f29e3e9e02",
+   "source:ttnn/bf4.py": "203c9075da4f62789ec5886d4297dbea123882e50c301cad1e9dd8ee40535d3c",
+   "source:ttnn/bf4_pack.py": "5d2578d289e7bcaa5523cfe11dc594438b2c8f0f34e373dbc122890c0ca3e4a5",
+   "source:ttnn/bf4_pair_pack.py": "9d12044899c9cb43c82fed8fe4ce738026a8fc55110924b8a38cdf1f469abdc1"
+  },
+  "2": {
+   "bf4.directories.ring7": "bf4-groups/bf4-pairs",
+   "bf4.directories.ring8": "bf4-groups/bf4-pairs",
+   "bf4.groups.ring7": "3275b34f211c4f18b470f15061cdcded20da85ada835b26918a84e151f5e3037",
+   "bf4.groups.ring8": "af5ea546477df1c27b7d823a424c63cf5a411e04427bec98139d1c31dd253f22",
+   "bf4.pairs.ring7": "a548b972211d92bb3860e2e68730bbfb1d2a8a0be83fe84df39e68b9d07fe892",
+   "bf4.pairs.ring8": "64eb347acf8cf7540b0d199c2a14226416cd08d0326a7a2fb7b891a01e2da9ca",
+   "builder.live.c262144": "010b4dbc7eccfd716a48b02d0c142b3861aed8ae48fc7f4d14131b9610e72591",
+   "builder.live.c32768": "9b14d77acbb43779ea8b487c78d173a121ca5a3d1e674bda1e6cd599a1a3579c",
+   "checkpoint.CHECKPOINT_FILE_MANIFEST_SHA256": "13c88f393ffbe4f5e9733d8e48a59f21c77e69a5f02b76bb073835d9a1ca0ea9",
+   "checkpoint.CHECKPOINT_TENSOR_MANIFEST_SHA256": "ebf4de2015233c20e21ff1e7e388e871208158ed350fea42964dbd52ca69359b",
+   "checkpoint.INDEX_SHA256": "99e815241ef03325536b0aaa4441deea45174c17fae31e10f0bb456410c590de",
+   "checkpoint.PINNED_CHECKPOINT_REVISION": "f5d08274bafd880402bd16f5e3e6c514136ec06c",
+   "config.CONFIG_SHA256": "889658f2508e8c61d409b02e70e0d78d8d4452ec65aaafbe129805d213d2e74b",
+   "embedding.io": "35b8bb415dcd8a21f51904716a549ebbe6ed8502aa081ed0980ca716226ec81b",
+   "source:ttnn/bf4.py": "203c9075da4f62789ec5886d4297dbea123882e50c301cad1e9dd8ee40535d3c",
+   "source:ttnn/bf4_pack.py": "5d2578d289e7bcaa5523cfe11dc594438b2c8f0f34e373dbc122890c0ca3e4a5",
+   "source:ttnn/bf4_pair_pack.py": "9d12044899c9cb43c82fed8fe4ce738026a8fc55110924b8a38cdf1f469abdc1"
+  },
+  "4": {
+   "bf4.directories.ring7": "bf4-groups/bf4-pairs",
+   "bf4.directories.ring8": "bf4-groups/bf4-pairs",
+   "bf4.groups.ring7": "3275b34f211c4f18b470f15061cdcded20da85ada835b26918a84e151f5e3037",
+   "bf4.groups.ring8": "af5ea546477df1c27b7d823a424c63cf5a411e04427bec98139d1c31dd253f22",
+   "bf4.pairs.ring7": "a548b972211d92bb3860e2e68730bbfb1d2a8a0be83fe84df39e68b9d07fe892",
+   "bf4.pairs.ring8": "64eb347acf8cf7540b0d199c2a14226416cd08d0326a7a2fb7b891a01e2da9ca",
+   "bf4.tp4.ring8": "9bbfcbe1767db6fa53628efa5cd122fe7604d045be6432277ae76c39baf967ca",
+   "builder.live.c262144": "a701c68af420320f9eeb8891d4ec779f63b1b25244741da884eb7fb5ae39fbee",
+   "builder.live.c32768": "0ee528699e4bf11503c4d1f678fda7426890d75ce16a56aa51c25336c3d75bde",
+   "checkpoint.CHECKPOINT_FILE_MANIFEST_SHA256": "13c88f393ffbe4f5e9733d8e48a59f21c77e69a5f02b76bb073835d9a1ca0ea9",
+   "checkpoint.CHECKPOINT_TENSOR_MANIFEST_SHA256": "ebf4de2015233c20e21ff1e7e388e871208158ed350fea42964dbd52ca69359b",
+   "checkpoint.INDEX_SHA256": "99e815241ef03325536b0aaa4441deea45174c17fae31e10f0bb456410c590de",
+   "checkpoint.PINNED_CHECKPOINT_REVISION": "f5d08274bafd880402bd16f5e3e6c514136ec06c",
+   "config.CONFIG_SHA256": "889658f2508e8c61d409b02e70e0d78d8d4452ec65aaafbe129805d213d2e74b",
+   "embedding.io": "25cde1ab1096784cc5725e98a4d4759066c0d434ecaf3d540b3bb3e5cd3ef2b8",
+   "source:ttnn/bf4.py": "203c9075da4f62789ec5886d4297dbea123882e50c301cad1e9dd8ee40535d3c",
+   "source:ttnn/bf4_pack.py": "5d2578d289e7bcaa5523cfe11dc594438b2c8f0f34e373dbc122890c0ca3e4a5",
+   "source:ttnn/bf4_pair_pack.py": "9d12044899c9cb43c82fed8fe4ce738026a8fc55110924b8a38cdf1f469abdc1"
+  }
+ }
+}

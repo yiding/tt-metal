@@ -1943,13 +1943,14 @@ def attach_streamed_prefill(
     builder = chain.construction.builder
     owner = builder.expert_streamer
     if getattr(owner, "all_resident", False):
-        raise RuntimeError(
-            "the all-resident experts (ttnn/resident_experts.py) stream nothing: run without the streamed prefill "
-            "(QWEN38_STREAMED_PREFILL=0)"
+        # every layer resident (ttnn/resident_experts.py): the layer-major prefill with no slot sets and no uploads
+        from models.demos.blackhole.qwen38_flash_next.ttnn.resident_experts import Qwen38ResidentPrefillStreamer
+
+        streamer = Qwen38ResidentPrefillStreamer(owner)
+    else:
+        streamer = Qwen38BF4PrefillStreamer(
+            owner.cache, builder.mesh_device, builder.mesh_contract, resident=owner, upload_cq=upload_cq
         )
-    streamer = Qwen38BF4PrefillStreamer(
-        owner.cache, builder.mesh_device, builder.mesh_contract, resident=owner, upload_cq=upload_cq
-    )
     # the chain's chunk traces pipeline when the chain open planned a split (chain.chunk_pipeline, U20)
     pipelined = None
     if hasattr(chain, "chunk_pipeline"):

@@ -208,11 +208,14 @@ class DeviceProfileCollector:
         # a read window is one whole step as it really ran (host-routed cuts, dispatch gaps) instead of one segment
         self.per_step = False
         self.pending = False
+        self.on_phase = None
 
     def set_phase(self, phase: str) -> None:
         if self.dirty or self.pending:
             self.flush("phase-change")
         self.phase = phase
+        if self.on_phase is not None:
+            self.on_phase()  # e.g. the call names so far (a run stopped by its guard keeps them)
 
     def flush(self, window: str, label: str | None = None, segment: int | None = None) -> None:
         if not self.active:
@@ -437,6 +440,28 @@ class RoutedByRows:
         }
 
 
+class NoRouted:
+    """RoutedByRows' counters for an owner with no host-routed experts (all resident)."""
+
+    class _Counters:
+        per_layer_ns: dict[int, int] = {}
+
+        def reset(self) -> None:
+            return None
+
+        def snapshot(self) -> dict[str, Any]:
+            return {}
+
+    def __init__(self) -> None:
+        self.counters = NoRouted._Counters()
+
+    def clear(self) -> None:
+        return None
+
+    def summary(self, expert_bytes: int) -> dict[str, Any]:
+        return {}
+
+
 class PhaseTimer:
     """Wall time of named host calls (wrapped in place): the MTP request's fixed pieces (prompt tail step, snapshot,
     the mode switches, the bootstrap pass, the settle). Nested wraps each count their own time."""
@@ -535,12 +560,15 @@ def run_device(args: argparse.Namespace) -> None:
     profile_name = f"p150-x2-tp{TP_SIZE}"
     profile, _ = resolve_route(hardware_profiles.resolve_hardware_profile(profile_name))
     identity = runtime_admission.checkout_identity()
-    caches = CACHE_ROOT / "caches" / f"c{args.allocated_context}-{profile_name}"
+    from models.demos.blackhole.qwen38_flash_next.tools.qwen38_chain_build import cache_layout
+
+    # the launcher's layout for the active model (the first model's paths unchanged)
+    layout = cache_layout(CACHE_ROOT, f"c{args.allocated_context}-{profile_name}")
     prepared = prepare_live_decode(
         checkpoint_root=CHECKPOINT,
-        component_cache_root=caches / "components",
-        routed_bf4_scratch_root=CACHE_ROOT / "caches" / "bf4-experts",
-        model_io_cache_root=caches / "model-io",
+        component_cache_root=layout["component_cache_root"],
+        routed_bf4_scratch_root=layout["routed_bf4_scratch_root"],
+        model_io_cache_root=layout["model_io_cache_root"],
         tt_metal_sha=identity["tt_metal_sha"],
         runtime_extension=Path(identity["extension"]),
         runtime_sha256=identity["extension_sha256"],
@@ -548,8 +576,12 @@ def run_device(args: argparse.Namespace) -> None:
         physical_ids=profile.route,
         marker=lambda phase: _log("phase", phase=phase),
     )
-    template = Qwen38OfficialChatTemplate(CHECKPOINT)
-    mesh, _topology = open_partition_b_mesh(lambda phase: None, profile, command_queues=2)
+    from models.demos.blackhole.qwen38_flash_next.config import DIMS
+
+    # the chat template is pinned for the first model; the prefill / decode phases here run on token ids
+    template = Qwen38OfficialChatTemplate(CHECKPOINT) if DIMS.manifest.reference_dims else None
+    # --chunks-only: the chain without the streamed prefill, slabs or 128-row chunks (32-row chunk traces only)
+    mesh, _topology = open_partition_b_mesh(lambda phase: None, profile, command_queues=1 if args.chunks_only else 2)
     chain = None
     recorder = CallRecorder() if profiled else None
     collector = None
@@ -566,13 +598,13 @@ def run_device(args: argparse.Namespace) -> None:
             marker=lambda phase: _log("phase", phase=phase),
             chunked_prefill=True,
             sampling=True,
-            long_chunks=True,
-            slab_rows=hybrid_slab_rows() or None,
+            long_chunks=not args.chunks_only,
+            slab_rows=None if args.chunks_only else (hybrid_slab_rows() or None),
             mtp=mtp,
             device_sampler=mtp is None,
             mtp_sampled=mtp is not None,
             mtp_ple_early=mtp is not None,
-            streamed_prefill_cq=1,
+            streamed_prefill_cq=None if args.chunks_only else 1,
         )
         report["startup"] = {
             "chain_open_seconds": round(chain.open_seconds, 2),
@@ -590,8 +622,11 @@ def run_device(args: argparse.Namespace) -> None:
             cpu_engine = getattr(experts, "cpu", None)
             replayer.cut_trace_kernel = lambda: getattr(cpu_engine, "last_call_ns", (0, 0))
         cut_recorder = CutRecorder(replayer)
-        routed = RoutedByRows(experts.routed, defer=getattr(replayer, "defer", None))
-        experts.routed = routed
+        if getattr(experts, "routed", None) is not None:
+            routed = RoutedByRows(experts.routed, defer=getattr(replayer, "defer", None))
+            experts.routed = routed
+        else:
+            routed = NoRouted()  # the all-resident experts (ttnn/resident_experts.py): no CPU MoE
         expert_bytes = hybrid_module.EXPERT_GROUP_BYTES * hybrid_module.EXPERT_GROUPS // 512 * TP_SIZE
         report["expert_bytes_host"] = expert_bytes
         pass_segments: dict[str, int] = {}
@@ -626,6 +661,9 @@ def run_device(args: argparse.Namespace) -> None:
             collector.per_step = args.read_at_step
             collector.hook_replayer(replayer)
             recorder.on_top_level = collector.eager_hook
+            collector.on_phase = lambda: (out / "names.json").write_text(
+                json.dumps({str(k): v for k, v in recorder.names.items()})
+            )
             ttnn.synchronize_device(mesh)
             ttnn.ReadDeviceProfiler(mesh)  # drop the open's programs
             collector.active = True
@@ -658,7 +696,10 @@ def run_device(args: argparse.Namespace) -> None:
                 ),
             }
 
-        document = [int(token) for token in acceptance_record("document")["prompt_token_ids"]]
+        if args.document is not None:
+            document = [int(token) for token in json.loads(args.document.read_text())]
+        else:
+            document = [int(token) for token in acceptance_record("document")["prompt_token_ids"]]
 
         if "decode" in args.phases:
             runs = []
@@ -1306,6 +1347,12 @@ def main(argv: list[str] | None = None) -> int:
     device.add_argument("--streamed-isolated", action=argparse.BooleanOptionalAction, default=True)
     device.add_argument("--allocated-context", type=int, default=32768)
     device.add_argument("--profile", action="store_true", help="device profiler run (see the module docstring)")
+    device.add_argument(
+        "--chunks-only",
+        action="store_true",
+        help="open the chain without the streamed prefill, slabs or 128-row chunks (the 32-row chunk traces only)",
+    )
+    device.add_argument("--document", type=Path, help="a JSON list of token ids for the chunk / streamed prompts")
     device.add_argument("--profile-steps", type=int, default=8, help="decode tokens of a profiled run")
     device.add_argument("--read-every", type=int, default=2500, help="eager device operations between profiler reads")
     device.add_argument(

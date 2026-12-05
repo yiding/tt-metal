@@ -6,6 +6,8 @@
 Every routed expert of every MoE layer (the backbone layers and the MTP layer) lives in DRAM in the model's expert
 cache dtype (``model_experts``: bf4 default, bf8 by option). There is no CPU MoE, no hybrid offload, no expert cache
 and no streamed-prefill slot set: each of those is refused loudly when its switch asks for it (:func:`refuse_offload`).
+The layer-major prefill (``ttnn/streamed_prefill.py``: slabs, row groups) runs on :class:`Qwen38ResidentPrefillStreamer`,
+which streams nothing: every layer is resident.
 
 :func:`card_budget` is the per-card DRAM plan (the q4a3b scoping note's section 5 terms; the expert term is the
 packed bytes this module allocates, which include the ``moe_compute`` packer's K padding), and
@@ -53,8 +55,6 @@ def offload_requests(environ=None) -> tuple[str, ...]:
     cache = _expert_cache_requested(environ)
     if cache is not None:
         found.append(cache)
-    if (environ.get("QWEN38_STREAMED_PREFILL") or "").strip() == "1":
-        found.append("QWEN38_STREAMED_PREFILL=1")
     return tuple(found)
 
 
@@ -361,6 +361,68 @@ class Qwen38ResidentExperts(hybrid.Qwen38HybridExperts):
         if self.closed:
             return
         self.resident_set.close()
+        self.closed = True
+
+
+class Qwen38ResidentPrefillStreamer:
+    """The layer-major prefill's streamer contract (``bf4.Qwen38BF4PrefillStreamer``'s calls, which
+    ``ttnn/streamed_prefill.py`` makes) over the all-resident owner: every layer is resident, so a group offloads
+    nothing, no slot set is allocated and nothing is uploaded; ``layer(i)`` is the owner's resident slots."""
+
+    upload_cq = 0
+    slot_sets = ()
+
+    def __init__(self, resident: Qwen38ResidentExperts) -> None:
+        if not getattr(resident, "all_resident", False):
+            raise ValueError("the resident prefill streamer serves the all-resident experts only")
+        self.resident = resident
+        self.uploads: list[Any] = []
+        self.closed = False
+        self._active = None
+
+    def resident_keys(self) -> frozenset[tuple[str, int]]:
+        plan = self.resident.plan
+        if plan is None:
+            raise RuntimeError("the resident experts are not placed yet")
+        return frozenset(model_experts.moe_layer_key(layer) for layer in plan.resident)
+
+    def is_resident(self, layer_index: int, namespace: str = "backbone") -> bool:
+        return (namespace, layer_index) in self.resident_keys()
+
+    def _require_open(self, operation: str) -> None:
+        if self.closed:
+            raise RuntimeError(f"resident prefill streamer {operation} after close")
+
+    def begin(self, keys, *, first_set: int | None = None) -> tuple[tuple[str, int], ...]:
+        del first_set
+        self._require_open("begin")
+        resident = self.resident_keys()
+        missing = [tuple(key) for key in keys if tuple(key) not in resident]
+        if missing:
+            raise RuntimeError(f"the all-resident experts do not hold MoE layers {missing}")
+        self.uploads = []
+        return ()
+
+    def slot_set_of(self, layer_index: int, *, namespace: str = "backbone") -> None:
+        return None
+
+    def stage(self, layer_index: int, *, namespace: str = "backbone") -> None:
+        return None
+
+    def layer(self, layer_index: int, *, namespace: str = "backbone"):
+        self._require_open("layer")
+        return self.resident.layer(layer_index, namespace=namespace)
+
+    def layer_done(self, layer_index: int, *, namespace: str = "backbone") -> None:
+        return None
+
+    def prefetch(self, after_layer: int, *, namespace: str = "backbone") -> None:
+        return None
+
+    def end(self) -> tuple[()]:
+        return ()
+
+    def close(self) -> None:
         self.closed = True
 
 

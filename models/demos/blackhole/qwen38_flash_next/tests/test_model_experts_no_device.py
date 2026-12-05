@@ -143,9 +143,10 @@ def test_offload_switches_are_refused():
         hybrid.RESIDENT_MTP_ENV: "0",
         hybrid.EXPERT_CACHE_ENV: "3:128",
         "QWEN38_EXPERT_CACHE": "on",
-        "QWEN38_STREAMED_PREFILL": "1",
     }
-    assert len(resident_experts.offload_requests(environ)) == 5
+    assert len(resident_experts.offload_requests(environ)) == 4
+    # the layer-major prefill runs on the resident streamer (nothing streamed): its switch is no offload request
+    assert resident_experts.offload_requests({"QWEN38_STREAMED_PREFILL": "1"}) == ()
     with pytest.raises(RuntimeError, match="resident"):  # allow-pytest.raises: loud refusal
         resident_experts.refuse_offload(environ)
     assert resident_experts.offload_requests({"QWEN38_EXPERT_CACHE": "0"}) == ()

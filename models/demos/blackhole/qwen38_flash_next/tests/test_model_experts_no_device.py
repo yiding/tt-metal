@@ -68,7 +68,9 @@ def test_dtype_option_and_fidelity(monkeypatch):
             self.dtype = dtype
 
     assert moe_module.routed_fidelity_kwargs(Slot(ttnn.bfloat4_b)) == {}
-    assert moe_module.routed_fidelity_kwargs(Slot(ttnn.bfloat8_b)) == {"math_fidelity": ttnn.MathFidelity.HiFi2}
+    # the reference dims take BFLOAT4_B only (the dtype check refuses BFLOAT8_B there): their call stays unchanged
+    bf8_kwargs = {} if DIMS.manifest.reference_dims else {"math_fidelity": ttnn.MathFidelity.HiFi2}
+    assert moe_module.routed_fidelity_kwargs(Slot(ttnn.bfloat8_b)) == bf8_kwargs
     assert ttnn.bfloat4_b in moe_module.ROUTED_EXPERT_DTYPES
     assert (ttnn.bfloat8_b in moe_module.ROUTED_EXPERT_DTYPES) == (not DIMS.manifest.reference_dims)
 

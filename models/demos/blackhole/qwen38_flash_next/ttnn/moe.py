@@ -98,7 +98,10 @@ def routed_fidelity_kwargs(packed_w0_w1) -> dict[str, Any]:
     """``moe_compute``'s fidelity argument for the slot's dtype: none for BFLOAT4_B (the op's LoFi default, the
     reference call unchanged), HiFi2 for BFLOAT8_B."""
 
-    if getattr(packed_w0_w1, "dtype", None) == ttnn.bfloat8_b:
+    if DIMS.manifest.reference_dims:
+        return {}  # BFLOAT4_B only: the reference call unchanged
+    bf8 = getattr(ttnn, "bfloat8_b", None)  # absent from the no-device tests' stand-in ttnn
+    if bf8 is not None and getattr(packed_w0_w1, "dtype", None) == bf8:
         return {"math_fidelity": ttnn.MathFidelity.HiFi2}
     return {}
 

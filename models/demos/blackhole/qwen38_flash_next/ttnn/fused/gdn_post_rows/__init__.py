@@ -38,6 +38,7 @@ import struct
 import torch
 
 import ttnn
+from models.demos.blackhole.qwen38_flash_next.manifests import require_tiles_divide
 
 from .. import program as fp
 from ..gdn_rows_reference import (
@@ -75,7 +76,9 @@ VALUE_TILES = VALUE_WIDTH // TILE  # 48
 QKV_TILES = QKV_WIDTH // TILE  # 80
 PROJECTION_TILES = PROJECTION_WIDTH // TILE  # 130
 HISTORY_COLUMNS = 8  # projection column tiles per history unit
-HISTORY_HEADS = QKV_TILES // HISTORY_COLUMNS  # 10 of the 12 heads carry the history (20 of 24, 40 of 48)
+HISTORY_HEADS = (
+    QKV_TILES // HISTORY_COLUMNS
+)  # exact: checked in post_norm; 10 of the 12 heads carry the history (20 of 24, 40 of 48)
 # The norm kernels' named compile-time args.
 NORM_NAMED_ARGS = {"value_tiles": VALUE_TILES, "projection_tiles": PROJECTION_TILES, "history_heads": HISTORY_HEADS}
 SCALAR_TILES = 2  # the reduce scaler tile and the eps tile, side by side
@@ -287,6 +290,7 @@ def post_norm(
 
     T4 (row-group projections): ``projected`` and ``gated`` may hold several passes' rows; the pass's tile rows start
     at ``projected_row_base`` / ``gated_row_base`` there (runtime values: one program for every pass)."""
+    require_tiles_divide("ttnn/fused/gdn_post_rows history heads", QKV_TILES, HISTORY_COLUMNS, what="qkv tiles")
 
     chunks = _chunks_of(o16, "post_norm o16")
     _require(

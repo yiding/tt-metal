@@ -31,15 +31,15 @@ import torch
 
 import ttnn
 
-from models.demos.blackhole.qwen38_flash_next.config import tp_size_from_env
+from models.demos.blackhole.qwen38_flash_next.config import DIMS, tp_size_from_env
 
 from .. import program as fp
 from ..registry import BITWISE, FusedKernel, register
 
 NAME = "ple_slab"
 TP_SIZE = tp_size_from_env()
-BRANCHES = 4
-HIDDEN = 2560
+BRANCHES = DIMS.residual_branches
+HIDDEN = DIMS.hidden_size
 LOCAL_HIDDEN = HIDDEN // TP_SIZE
 GLOBAL_TILES = HIDDEN // fp.TILE
 LOCAL_TILES = LOCAL_HIDDEN // fp.TILE

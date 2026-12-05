@@ -20,7 +20,8 @@ import torch
 
 import ttnn
 from models.demos.blackhole.qwen38_flash_next.checkpoint import INDEX_SHA256, Qwen38Checkpoint
-from models.demos.blackhole.qwen38_flash_next.config import Qwen38Placement
+from models.demos.blackhole.qwen38_flash_next.config import DIMS, Qwen38Placement
+from models.demos.blackhole.qwen38_flash_next.manifests import require_tiles_divide
 from models.demos.blackhole.qwen38_flash_next.tt.gr import Qwen38GatedResidualWeights
 from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import (
     CHUNK_ROW_COUNTS,
@@ -51,10 +52,10 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.prefill_dense import (
 
 # The TP-axis collectives through this module's ttnn (TP1: identities; see contracts.TPCollectives).
 _tp = TPCollectives(globals())
-HIDDEN_SIZE = 2560
+HIDDEN_SIZE = DIMS.hidden_size
 LOCAL_HIDDEN_SIZE = HIDDEN_SIZE // TP_SIZE
-RESIDUAL_BRANCHES = 4
-RESIDUAL_RANK = 320
+RESIDUAL_BRANCHES = DIMS.residual_branches
+RESIDUAL_RANK = DIMS.residual_rank
 RESIDUAL_LOCAL_SHAPE = (1, RESIDUAL_BRANCHES, 1, LOCAL_HIDDEN_SIZE)
 # The branch-major residual read as one row.  Tile pages of [1,4,32,640] and
 # [1,1,32,2560] coincide ((branch b, tile j) -> page 20b+j), so the view moves
@@ -459,6 +460,7 @@ class Qwen38TTNNGatedResidual:
         # Decode matmul configs.  The flat normalized row splits its K=2560
         # over five cores (eight-tile K blocks); the twelve-tile low-rank row
         # splits over two cores (one six-tile K block) for the wide up weight.
+        require_tiles_divide("ttnn/gr.py decode down_inject linear (5 storage cores)", FLAT_LOCAL_WIDTH // 32, 5)
         self.down_inject_act_memory_config, self.down_inject_program_config = dram_sharded_matmul_configs(
             mesh_device, FLAT_LOCAL_WIDTH, PARTIAL_WIDTH, num_cores=5
         )

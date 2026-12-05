@@ -18,11 +18,12 @@ import ttnn
 
 from .. import program as fp
 from ..registry import BITWISE, FusedKernel, register
+from models.demos.blackhole.qwen38_flash_next.config import DIMS
 
 NAME = "host_routed_pack"
 KERNEL = fp.kernel_source(NAME, "pack_rows.cpp")
-HIDDEN = 2560
-TOP_K = 10
+HIDDEN = DIMS.hidden_size
+TOP_K = DIMS.top_k
 WIDTH = HIDDEN + 32
 STAGE_BYTES = 8192  # the packed row (5184 B) + two 128-B routing scratch pages
 

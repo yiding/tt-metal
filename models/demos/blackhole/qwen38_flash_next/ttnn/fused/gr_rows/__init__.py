@@ -24,15 +24,16 @@ from __future__ import annotations
 
 import ttnn
 
-from models.demos.blackhole.qwen38_flash_next.config import tp_size_from_env
+from models.demos.blackhole.qwen38_flash_next.config import DIMS, tp_size_from_env
 
 from .. import program as fp
 from ..registry import BITWISE, FusedKernel, register
+from models.demos.blackhole.qwen38_flash_next.manifests import require_reference_dims
 
 NAME = "gr_rows"
 TP_SIZE = tp_size_from_env()
-BRANCHES = 4
-HIDDEN = 2560
+BRANCHES = DIMS.residual_branches
+HIDDEN = DIMS.hidden_size
 LOCAL_HIDDEN = HIDDEN // TP_SIZE
 FLAT_WIDTH = BRANCHES * LOCAL_HIDDEN
 TILE = fp.TILE
@@ -46,7 +47,7 @@ KERNELS = {
 }
 WS_BATCH = 8  # residual tiles per reader push
 STATS_TILES = TP_SIZE  # gathered statistics tiles per (row tile, branch)
-RANK = 320
+RANK = DIMS.residual_rank
 PARTIAL_WIDTH = 384  # down + injection columns: rank, the injection tile, a zero tile
 PARTIAL_TILES = PARTIAL_WIDTH // TILE
 EPS = 1e-6
@@ -66,6 +67,7 @@ def _column_plan(mesh, row_tiles: int, reserve: int = 0):
     too: a grid column streams one weight sequence, kernels/column.h). Returns (cores, mb, sub_blocks, column cores,
     [(core, first row tile, row tiles, column runtime args)]); with ``reserve`` the cores and column cores are
     {height: CoreRangeSet} of the columns of each height, and the reserved cores follow as a sixth element."""
+    require_reference_dims("ttnn/fused/gr_rows GR front", "12-tile partial row and its matmul subblocks")
 
     import math
 

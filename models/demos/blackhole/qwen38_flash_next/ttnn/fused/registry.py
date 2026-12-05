@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Mapping
 
 from models.demos.blackhole.qwen38_flash_next.config import tp_size_from_env
+from models.demos.blackhole.qwen38_flash_next.manifests import ACTIVE_MANIFEST, QWEN38_FLASH_NEXT, QWEN4_35B_A3B
 
 ENV = "QWEN38_FUSED"
 OFF_ENV = "QWEN38_FUSED_OFF"
@@ -85,8 +86,12 @@ DEFAULT_ON: frozenset[str] = frozenset(
 # the composed chain or the tt/ oracle), otherwise it is refused by admission and its composed chain serves. Several
 # kernels are silently wrong at another width (gr_read's 1/H scaler, greedy_tail's staging, qsa_index_tail's head 0,
 # the GDN rows buffers), so the default is refusal. An explicit QWEN38_FUSED request for a refused kernel raises.
+#
+# The proofs are per model (keyed (model, TP)): a proof at one model's shapes says nothing about another's.
+# TP_ADMITTED is the active model's table (QWEN38_MODEL); the first model's entries follow.
 TP4_ONLY = frozenset({4})
-TP_ADMITTED: dict[str, frozenset[int]] = {}
+TP_ADMITTED_BY_MODEL: dict[str, dict[str, frozenset[int]]] = {QWEN38_FLASH_NEXT.key: {}}
+TP_ADMITTED: dict[str, frozenset[int]] = TP_ADMITTED_BY_MODEL[QWEN38_FLASH_NEXT.key]
 
 # U2 (GDN): the fused GDN programs compiled for each width's head geometry (gdn_geometry: 12 / 24 / 48 value heads per
 # device): the decode step, the 32-row wrap (gdn_pre_rows / gdn_post_rows around the public recurrence) and the
@@ -247,11 +252,22 @@ TP_ADMITTED["gr_recip_last"] = frozenset({2, 4})
 TP_ADMITTED["mtp_accept"] = frozenset({1, 2, 4})
 # --- end U6 (MTP) -----------------------------------------------------------------------------------------------------
 
+# Second model: no fused kernel is proven at its shapes yet, at any width (and several grids are built for the first
+# model's tile counts), so every kernel is refused there and the composed chains serve; an explicit QWEN38_FUSED request
+# raises. Entries are added per kernel as each is re-parameterized and proven.
+TP_ADMITTED_BY_MODEL[QWEN4_35B_A3B.key] = {}
+
+TP_ADMITTED = TP_ADMITTED_BY_MODEL[ACTIVE_MANIFEST.key]
+# A kernel the table does not name: the first model's TP4 (every kernel was written for and validated on its 1x4
+# layout); nothing for any other model.
+UNLISTED_ADMITTED = TP4_ONLY if ACTIVE_MANIFEST.reference_dims else frozenset()
+
 
 def tp_admitted(name: str) -> frozenset[int]:
-    """The TP widths ``name`` serves at (TP4 only unless ``TP_ADMITTED`` names more)."""
+    """The TP widths ``name`` serves at for the active model (first model: TP4 only unless ``TP_ADMITTED`` names
+    more; other models: only what their table names)."""
 
-    return TP_ADMITTED.get(name, TP4_ONLY)
+    return TP_ADMITTED.get(name, UNLISTED_ADMITTED)
 
 
 @dataclass(frozen=True)

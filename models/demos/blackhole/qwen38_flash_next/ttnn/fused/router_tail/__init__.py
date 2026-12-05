@@ -26,11 +26,12 @@ import ttnn
 from .. import placement
 from .. import program as fp
 from ..registry import BITWISE, FusedKernel, GateSpec, register
+from models.demos.blackhole.qwen38_flash_next.config import DIMS
 
 NAME = "router_tail"
-EXPERTS = 512
+EXPERTS = DIMS.num_experts
 WIDTH_TILES = EXPERTS // fp.TILE
-TOP_K = 10
+TOP_K = DIMS.top_k
 STAGE_PAGES = 4  # 8 KB of bf16 tile pages for the writer's two 2 KB row stages plus alignment
 KERNELS = {name: fp.kernel_source(NAME, f"{name}_router_tail.cpp") for name in ("reader", "compute", "writer")}
 LANES_HEADER = fp.kernel_source(NAME, "topk_lanes.h")

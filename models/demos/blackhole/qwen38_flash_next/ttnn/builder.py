@@ -30,8 +30,10 @@ from models.demos.blackhole.qwen38_flash_next.checkpoint import (
     INDEX_SHA256,
     Qwen38Checkpoint,
 )
-from models.demos.blackhole.qwen38_flash_next.config import CONFIG_SHA256, LAYER_PATTERN, Qwen38Placement
+from models.demos.blackhole.qwen38_flash_next.config import CONFIG_SHA256, DIMS, LAYER_PATTERN, Qwen38Placement
+from models.demos.blackhole.qwen38_flash_next.manifests import require_reference_dims
 from models.demos.blackhole.qwen38_flash_next.tt.ple import Qwen38HostPLEEmbedding
+from models.demos.blackhole.qwen38_flash_next.ttnn import bf4_pack
 from models.demos.blackhole.qwen38_flash_next.ttnn.bf4 import (
     BLACKHOLE_RING_SIZES,
     BF4CacheIdentity,
@@ -110,14 +112,15 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.qsa import (
 from models.demos.blackhole.qwen38_flash_next.ttnn.vision_residency import VISION_ROW_BUCKETS, Qwen38VisionResidency
 from models.ttt_compat.tt.ccl import TT_CCL
 
-BACKBONE_LAYERS = 48
-MTP_LAYERS = 1
-PLE_LAYER = 1
-HIDDEN_SIZE = 2560
-VOCAB_SIZE = 248_320
-ROUTED_EXPERTS = 512
+# The active model's dims (config.DIMS; first model: 48 layers, hidden 2560, 512 experts, top-10).
+BACKBONE_LAYERS = DIMS.layers
+MTP_LAYERS = DIMS.mtp_layers
+PLE_LAYER = DIMS.ple_checkpoint_layer
+HIDDEN_SIZE = DIMS.hidden_size
+VOCAB_SIZE = DIMS.vocab_size
+ROUTED_EXPERTS = DIMS.num_experts
 EXPERTS_PER_DEVICE = ROUTED_EXPERTS // TP_SIZE
-TOP_K = 10
+TOP_K = DIMS.top_k
 BUILDER_FORMAT_VERSION = 1
 # The resident build allocates one of RESIDENT_QSA_CACHE_CAPACITIES (32,768 by default). The state grows by 1,088 bytes
 # per token per QSA layer, so 262,144 leaves only about 1 GB of DRAM headroom (a single-user configuration).
@@ -131,7 +134,7 @@ RESIDENT_DEFAULT_RESERVE_BYTES_PER_DEVICE = 5 << 30
 # The device position P must stay below the allocated context (RoPE table lookup, KV write); the consumed EOS step
 # and a little slack are the headroom the chat session keeps.
 RESIDENT_CONTEXT_HEADROOM = 64
-QSA_LAYERS = BACKBONE_LAYERS // 4
+QSA_LAYERS = DIMS.qsa_layers
 # QSA KV heads each device stores (Qwen38Placement.qsa_kv_head_ranges): one at TP4 (each head on a device pair) and
 # TP2, both at TP1. The packed cache row is qsa.KV_ROW_WIDTH = 2 * HEAD_DIM per stored head ([V0|V1|K0|K1] at TP1).
 QSA_KV_HEADS_PER_DEVICE = {4: 1, 2: 1, 1: 2}[TP_SIZE]
@@ -139,7 +142,7 @@ if KV_ROW_WIDTH != 2 * HEAD_DIM * QSA_KV_HEADS_PER_DEVICE:
     raise RuntimeError(f"qsa.KV_ROW_WIDTH {KV_ROW_WIDTH} is not two head widths per stored KV head at TP{TP_SIZE}")
 # One expert group's BF4 bytes per device (128 experts, the 8-bank packing; bf4.py layout v2): 353.9 MB. A layer is four
 # groups: 1.416 GB, held by TP / 4 ... all of them on one device at TP1.
-EXPERT_GROUP_BYTES = 353_894_400
+EXPERT_GROUP_BYTES = sum(bf4_pack.group_shard_bytes(ring_size=8).values())
 # The DRAM kept free beyond the dense components and the context state at TP1 / TP2 when sizing the routed-expert
 # residency (transients and traces; TP4's measured post-build workspace is ~2 GB; not yet measured at TP1 / TP2).
 HYBRID_WORKSPACE_RESERVE_BYTES_PER_DEVICE = 2 << 30
@@ -359,7 +362,7 @@ class Qwen38TargetObjectGraph:
 BACKBONE_PLAN = tuple(
     Qwen38LayerBuildSpec(
         layer_index=layer_index,
-        attention="qsa" if layer_index % 4 == 3 else "gdn",
+        attention="qsa" if LAYER_PATTERN[layer_index] == "full_attention" else "gdn",
         has_ple=layer_index == PLE_LAYER,
     )
     for layer_index in range(BACKBONE_LAYERS)
@@ -558,16 +561,20 @@ def validate_builder_static_contract() -> None:
     ):
         raise RuntimeError("builder layer plan differs from the pinned Qwen4Exp configuration")
     if tuple(spec.layer_index for spec in BACKBONE_PLAN) != tuple(range(BACKBONE_LAYERS)):
-        raise RuntimeError("builder layer indices are not the exact contiguous range 0..47")
-    if sum(spec.attention == "gdn" for spec in BACKBONE_PLAN) != 36:
-        raise RuntimeError("builder must contain exactly 36 GDN layers")
-    if sum(spec.attention == "qsa" for spec in BACKBONE_PLAN) != 12:
-        raise RuntimeError("builder must contain exactly 12 QSA layers")
+        raise RuntimeError(f"builder layer indices are not the exact contiguous range 0..{BACKBONE_LAYERS - 1}")
+    if sum(spec.attention == "gdn" for spec in BACKBONE_PLAN) != DIMS.gdn_layers:
+        raise RuntimeError(f"builder must contain exactly {DIMS.gdn_layers} GDN layers")
+    if sum(spec.attention == "qsa" for spec in BACKBONE_PLAN) != DIMS.qsa_layers:
+        raise RuntimeError(f"builder must contain exactly {DIMS.qsa_layers} QSA layers")
+    if tuple(index for index, spec in enumerate(BACKBONE_PLAN) if spec.attention == "qsa") != tuple(
+        range(3, BACKBONE_LAYERS, 4)
+    ):
+        raise RuntimeError("builder must place QSA at every fourth layer (3, 7, ...)")
     if tuple(spec.layer_index for spec in BACKBONE_PLAN if spec.has_ple) != (PLE_LAYER,):
         raise RuntimeError("builder must place PLE only at zero-based checkpoint layer 1")
     graph = TARGET_OBJECT_GRAPH
     if len(graph.layers) != BACKBONE_LAYERS:
-        raise RuntimeError("builder object graph must contain exactly 48 target layers")
+        raise RuntimeError(f"builder object graph must contain exactly {BACKBONE_LAYERS} target layers")
     for spec, node in zip(BACKBONE_PLAN, graph.layers):
         expected = (
             spec.layer_index,
@@ -594,11 +601,11 @@ def validate_builder_static_contract() -> None:
     if graph.model_io != "vocab-row-sharded-untied" or graph.final_mixer_namespace != "backbone":
         raise RuntimeError("builder model-I/O or terminal-mixer graph drifted")
     if TP_SIZE not in (1, 2, 4) or (HIDDEN_SIZE, VOCAB_SIZE, ROUTED_EXPERTS, EXPERTS_PER_DEVICE, TOP_K) != (
-        2560,
-        248_320,
-        512,
-        512 // TP_SIZE,
-        10,
+        DIMS.hidden_size,
+        DIMS.vocab_size,
+        DIMS.num_experts,
+        DIMS.num_experts // TP_SIZE,
+        DIMS.top_k,
     ):
         raise RuntimeError(f"builder TP{TP_SIZE}/model/MoE geometry drifted from the pinned target")
 
@@ -808,6 +815,10 @@ class Qwen38TTNNBuilder:
         dense_weight_plan: DenseWeightPlan | None = None,
         expert_backend: ExpertBackend | None = None,
     ) -> None:
+        # The routed BF4 converter and its caches (ttnn/bf4.py, ttnn/bf4_pack.py) keep the first model's literals:
+        # their source bytes are part of that model's cache identity, so they are re-parameterized only with a
+        # versioned identity.
+        require_reference_dims("ttnn.builder.Qwen38TTNNBuilder", "routed BF4 converter / cache layout (bf4, bf4_pack)")
         # The decode linears' DRAM readers per bank (decode_matmul): the serving default unless the caller names the
         # count; the GDN weights, the QSA and the LM head (backbone and MTP) run it.
         decode_dram_workers_per_bank = (
@@ -988,7 +999,7 @@ class Qwen38TTNNBuilder:
             "context_state_bytes_per_device": state,
             "workspace_reserve_bytes_per_device": int(workspace_bytes_per_device),
             "expert_budget_bytes_per_device": max(0, free - state - int(workspace_bytes_per_device)),
-            "expert_layer_bytes_per_device": EXPERT_GROUP_BYTES * (4 // TP_SIZE),
+            "expert_layer_bytes_per_device": EXPERT_GROUP_BYTES * (DIMS.expert_groups // TP_SIZE),
         }
 
     def _resident_graph_is_published(self) -> bool:

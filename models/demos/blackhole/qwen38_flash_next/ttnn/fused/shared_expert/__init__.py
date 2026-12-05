@@ -20,15 +20,16 @@ import torch
 
 import ttnn
 
-from models.demos.blackhole.qwen38_flash_next.config import tp_size_from_env
+from models.demos.blackhole.qwen38_flash_next.config import DIMS, tp_size_from_env
 
 from .. import program as fp
 from ..registry import BITWISE, FusedKernel, GateSpec, register
 from ...decode_matmul import dram_sharded_matmul_configs, dram_sharded_weight_memory_config
+from models.demos.blackhole.qwen38_flash_next.manifests import require_tiles_divide
 
 NAME = "shared_expert"
-HIDDEN = 2560
-INTERMEDIATE = 640
+HIDDEN = DIMS.hidden_size
+INTERMEDIATE = DIMS.expert_intermediate_size
 DEVICES = tp_size_from_env()  # the process's TP width: the shared columns' shards (registry.TP_ADMITTED admits it)
 LOCAL_INTERMEDIATE = INTERMEDIATE // DEVICES  # 160 at TP4: five tiles, one per storage core
 GATE_TILES = LOCAL_INTERMEDIATE // fp.TILE
@@ -86,6 +87,7 @@ def _require_tp4() -> None:
 
 
 def shared_eltwise_program(gate_up_scalar_ws, intermediate, sigmoid) -> "ttnn.ProgramDescriptor":
+    require_tiles_divide("ttnn/fused/shared_expert (5 storage cores)", GATE_TILES, STORAGE_CORES, what="gate tiles")
     cores_list = [ttnn.CoreCoord(c, 0) for c in range(STORAGE_CORES)]  # the intermediate shard's storage cores
     cores = ttnn.CoreRangeSet([ttnn.CoreRange(cores_list[0], cores_list[-1])])
     named = [(name, index) for name, index, _dtype, _pages in CBS] + [("gate_tiles", GATE_TILES)]

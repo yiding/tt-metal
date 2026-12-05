@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 import ttnn
+from models.demos.blackhole.qwen38_flash_next.config import DIMS
 from models.demos.blackhole.qwen38_flash_next.ttnn import decode_matmul
 from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import (
     LONG_CHUNK_ROWS,
@@ -77,20 +78,21 @@ def slab_working_set_bytes(rows: int) -> int:
 # ``shard_dim`` is the mesh shard axis of the [1, 1, K_total, N_total] host block (3: the columns over the devices),
 # ``columns`` the sibling's whole-tile column slices.  Layer counts: 36 GDN, 12 QSA, 48 gated residuals per block
 # (attn, mlp), 48 MoE.
-HIDDEN = 2560
-QSA_HEAD_DIM = 256
+HIDDEN = DIMS.hidden_size
+QSA_HEAD_DIM = DIMS.qsa_head_dim
 # QSA K/V heads per device (qsa.LOCAL_KV_HEADS: two heads over the mesh, at least one per device).  The [k | v] sibling
 # is one head's pair, so it serves only where a device holds one head (TP4, TP2); QSA runs TP1's two heads through the
 # two decode-layout linears and the sibling is not built there.
-QSA_LOCAL_KV_HEADS = max(1, 2 // TP_SIZE)
-MOE_LOCAL_INTERMEDIATE = 640 // TP_SIZE  # the shared expert's intermediate slice per device (160 at TP4)
+QSA_LOCAL_KV_HEADS = max(1, DIMS.qsa_kv_heads // TP_SIZE)
+# the shared expert's intermediate slice per device (160 at TP4)
+MOE_LOCAL_INTERMEDIATE = DIMS.shared_expert_intermediate_size // TP_SIZE
 KV_COLUMNS = (("k", 0, QSA_HEAD_DIM), ("v", QSA_HEAD_DIM, QSA_HEAD_DIM))
 SHARED_COLUMNS = (
     ("shared_gate", 0, MOE_LOCAL_INTERMEDIATE),
     ("shared_up", MOE_LOCAL_INTERMEDIATE, MOE_LOCAL_INTERMEDIATE),
 )
 MODULES = ("gr", "gdn", "qsa", "moe")
-LAYER_COUNTS = {"gr": 96, "gdn": 36, "qsa": 12, "moe": 48}
+LAYER_COUNTS = {"gr": 2 * DIMS.layers, "gdn": DIMS.gdn_layers, "qsa": DIMS.qsa_layers, "moe": DIMS.layers}
 
 
 @dataclass(frozen=True)

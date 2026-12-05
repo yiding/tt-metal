@@ -29,7 +29,7 @@ from models.demos.blackhole.qwen38_flash_next.checkpoint import (
     PINNED_CHECKPOINT_REVISION,
     Qwen38Checkpoint,
 )
-from models.demos.blackhole.qwen38_flash_next.config import CONFIG_SHA256, Qwen38Placement
+from models.demos.blackhole.qwen38_flash_next.config import CONFIG_SHA256, DIMS, Qwen38Placement
 from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import (
     CHUNK_ROW_COUNTS,
     MESH_SHAPE,
@@ -52,18 +52,18 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.decode_matmul import (
 # The TP-axis collectives through this module's ttnn (TP1: identities; see contracts.TPCollectives).
 _tp = TPCollectives(globals())
 
-HIDDEN_SIZE = 2560
+HIDDEN_SIZE = DIMS.hidden_size
 LOCAL_HIDDEN_SIZE = HIDDEN_SIZE // TP_SIZE
-RESIDUAL_BRANCHES = 4
+RESIDUAL_BRANCHES = DIMS.residual_branches
 RESIDUAL_WIDTH = RESIDUAL_BRANCHES * HIDDEN_SIZE
-RMS_NORM_EPS = 1.0e-6
+RMS_NORM_EPS = DIMS.rms_norm_eps
 RMS_STATS_WIDTH_PER_DEVICE = 32
 RMS_STATS_GLOBAL_WIDTH = RMS_STATS_WIDTH_PER_DEVICE * TP_SIZE
 # The widest row one rms_norm_post_all_gather program holds in L1 (TP4's flattened 4 x 640 hidden row). At TP2 / TP1
 # the flattened hidden row is 5120 / 10240 wide (the 1-row program would need 2.1 MB of circular buffers): it is
 # normalized in 2560-wide column chunks, each chunk's statistics gathered as a device's would be (4 / TP chunks per
 # device, 4 x 32 gathered statistics lanes at every TP), so every chunk divides by the RMS of the whole 10240 row.
-RMS_CHUNK_WIDTH = 2560
+RMS_CHUNK_WIDTH = RESIDUAL_BRANCHES * (HIDDEN_SIZE // 4)  # TP4's flattened row (first model: 2560)
 MTP_INPUT_CACHE_FORMAT_VERSION = 1
 # D19 ([[2026-11-28 - q38fn d19 mtp draft tt]]): the mixer's faster forms, bitwise the chain (tests/test_mtp_input_fast
 # _device.py). Every rms_norm_post_all_gather runs on the 2D core grid (each core its slice of the row's tiles, the same
@@ -315,19 +315,20 @@ def _prepare_host_weights(tensors: Mapping[str, torch.Tensor]) -> dict[str, torc
     return prepared
 
 
-# The per-device geometry at each admitted TP width (hidden-sharded 2560 / TP).
+# The per-device geometry at each admitted TP width (hidden-sharded H / TP; first model H = 2560).
+_H, _B = DIMS.hidden_size, DIMS.residual_branches
 MTP_INPUT_STATIC_CONTRACTS = {
     tp: (
         tp,
-        2560,
-        2560 // tp,
-        4,
-        10240,
-        1.0e-6,
-        (1, 1, 1, 2560 // tp),
-        (1, 4, 1, 2560 // tp),
-        (1, 1, 4, 2560 // tp),
-        (1, 1, 2560, 2560 // tp),
+        _H,
+        _H // tp,
+        _B,
+        _B * _H,
+        DIMS.rms_norm_eps,
+        (1, 1, 1, _H // tp),
+        (1, _B, 1, _H // tp),
+        (1, 1, _B, _H // tp),
+        (1, 1, _H, _H // tp),
     )
     for tp in (1, 2, 4)
 }
@@ -337,10 +338,10 @@ def validate_mtp_input_static_contract() -> None:
     """No-device proof of the released MTP input geometry and tensor names (TP4's pinned target unchanged)."""
 
     expected_specs = {
-        "mtp.pre_fc_norm_embedding.weight": ("BF16", (2560,)),
-        "mtp.pre_fc_norm_hidden.weight": ("BF16", (10240,)),
-        "mtp.fc_embedding.weight": ("BF16", (2560, 2560)),
-        "mtp.fc_hidden.weight": ("BF16", (2560, 2560)),
+        "mtp.pre_fc_norm_embedding.weight": ("BF16", (_H,)),
+        "mtp.pre_fc_norm_hidden.weight": ("BF16", (_B * _H,)),
+        "mtp.fc_embedding.weight": ("BF16", (_H, _H)),
+        "mtp.fc_hidden.weight": ("BF16", (_H, _H)),
     }
     if dict(MTP_INPUT_TENSOR_SPECS) != expected_specs:
         raise RuntimeError("MTP input checkpoint tensor contract drifted")
@@ -359,15 +360,15 @@ def validate_mtp_input_static_contract() -> None:
         raise RuntimeError(f"MTP input TP{TP_SIZE} geometry drifted from the pinned target")
     if MTP_INPUT_STATIC_CONTRACTS[4] != (
         4,
-        2560,
-        640,
-        4,
-        10240,
-        1.0e-6,
-        (1, 1, 1, 640),
-        (1, 4, 1, 640),
-        (1, 1, 4, 640),
-        (1, 1, 2560, 640),
+        _H,
+        _H // 4,
+        _B,
+        _B * _H,
+        DIMS.rms_norm_eps,
+        (1, 1, 1, _H // 4),
+        (1, _B, 1, _H // 4),
+        (1, 1, _B, _H // 4),
+        (1, 1, _H, _H // 4),
     ):
         raise RuntimeError("MTP input TP4 geometry drifted from the pinned target")
 

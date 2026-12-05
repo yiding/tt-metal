@@ -27,6 +27,7 @@ import torch
 
 import ttnn
 from models.demos.blackhole.qwen38_flash_next.checkpoint import INDEX_SHA256, Qwen38Checkpoint
+from models.demos.blackhole.qwen38_flash_next.config import DIMS
 from models.demos.blackhole.qwen38_flash_next.tt.gdn import Qwen38GDNWeights
 from models.demos.blackhole.qwen38_flash_next.ttnn import fused
 from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import (
@@ -58,20 +59,22 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.decode_matmul import (
 from models.demos.blackhole.qwen38_flash_next.ttnn.prefill_dense import Qwen38TTNNPrefillDense
 
 TP_AXIS = 1
-HIDDEN_SIZE = 2560
+HIDDEN_SIZE = DIMS.hidden_size
 HIDDEN_SIZE_PER_DEVICE = HIDDEN_SIZE // TP_SIZE
-QK_HEADS = 16
+QK_HEADS = DIMS.gdn_qk_heads
 QK_HEADS_PER_DEVICE = QK_HEADS // TP_SIZE
-VALUE_HEADS = 48
+VALUE_HEADS = DIMS.gdn_value_heads
 VALUE_HEADS_PER_DEVICE = VALUE_HEADS // TP_SIZE
-HEAD_DIM = 128
+HEAD_DIM = DIMS.gdn_key_head_dim
+if DIMS.gdn_value_head_dim != HEAD_DIM:
+    raise ValueError(f"GDN key and value head dims must match, got {HEAD_DIM} and {DIMS.gdn_value_head_dim}")
 QK_WIDTH = QK_HEADS * HEAD_DIM
 QK_WIDTH_PER_DEVICE = QK_HEADS_PER_DEVICE * HEAD_DIM
 VALUE_WIDTH = VALUE_HEADS * HEAD_DIM
 VALUE_WIDTH_PER_DEVICE = VALUE_HEADS_PER_DEVICE * HEAD_DIM
 QKV_WIDTH = 2 * QK_WIDTH + VALUE_WIDTH
 QKV_WIDTH_PER_DEVICE = 2 * QK_WIDTH_PER_DEVICE + VALUE_WIDTH_PER_DEVICE
-CONV_KERNEL_SIZE = 4
+CONV_KERNEL_SIZE = DIMS.gdn_conv_kernel
 QK_REPEAT_FACTOR = VALUE_HEADS // QK_HEADS
 # Checkpoint order [q|k|v|z|a|b] packs to 4120 columns (TP4).  On device the packed
 # weight keeps that order but starts ``a`` and ``b`` on tile boundaries, with
@@ -4207,8 +4210,9 @@ class Qwen38TTNNGDN:
         state.validate()
 
 
-# The pinned per-device geometry at each admitted mesh width (TP4 the validated 1x4 line).
-GDN_STATIC_CONTRACTS = {
+# The pinned per-device geometry at each admitted mesh width (TP4 the validated 1x4 line), per model.
+GDN_STATIC_CONTRACTS_BY_MODEL = {}
+GDN_STATIC_CONTRACTS_BY_MODEL["qwen38-flash-next"] = {
     4: {
         "HIDDEN_SIZE": 2560,
         "HIDDEN_SIZE_PER_DEVICE": 640,
@@ -4265,6 +4269,64 @@ GDN_STATIC_CONTRACTS = {
         "QK_REPEAT_FACTOR": 3,
     },
 }
+# Second model (16 key / 32 value heads, hidden 2048): its widths at each TP (QK repeat 2; a and b take one tile each).
+GDN_STATIC_CONTRACTS_BY_MODEL["qwen4-35b-a3b"] = {
+    4: {
+        "HIDDEN_SIZE": 2048,
+        "HIDDEN_SIZE_PER_DEVICE": 512,
+        "QK_HEADS": 16,
+        "QK_HEADS_PER_DEVICE": 4,
+        "VALUE_HEADS": 32,
+        "VALUE_HEADS_PER_DEVICE": 8,
+        "HEAD_DIM": 128,
+        "QKV_WIDTH": 8192,
+        "QKV_WIDTH_PER_DEVICE": 2048,
+        "VALUE_WIDTH_PER_DEVICE": 1024,
+        "QKVZAB_WIDTH_PER_DEVICE": 3088,
+        "A_COLUMN": 3072,
+        "B_COLUMN": 3104,
+        "PROJECTION_WIDTH_PER_DEVICE": 3136,
+        "CONV_KERNEL_SIZE": 4,
+        "QK_REPEAT_FACTOR": 2,
+    },
+    2: {
+        "HIDDEN_SIZE": 2048,
+        "HIDDEN_SIZE_PER_DEVICE": 1024,
+        "QK_HEADS": 16,
+        "QK_HEADS_PER_DEVICE": 8,
+        "VALUE_HEADS": 32,
+        "VALUE_HEADS_PER_DEVICE": 16,
+        "HEAD_DIM": 128,
+        "QKV_WIDTH": 8192,
+        "QKV_WIDTH_PER_DEVICE": 4096,
+        "VALUE_WIDTH_PER_DEVICE": 2048,
+        "QKVZAB_WIDTH_PER_DEVICE": 6176,
+        "A_COLUMN": 6144,
+        "B_COLUMN": 6176,
+        "PROJECTION_WIDTH_PER_DEVICE": 6208,
+        "CONV_KERNEL_SIZE": 4,
+        "QK_REPEAT_FACTOR": 2,
+    },
+    1: {
+        "HIDDEN_SIZE": 2048,
+        "HIDDEN_SIZE_PER_DEVICE": 2048,
+        "QK_HEADS": 16,
+        "QK_HEADS_PER_DEVICE": 16,
+        "VALUE_HEADS": 32,
+        "VALUE_HEADS_PER_DEVICE": 32,
+        "HEAD_DIM": 128,
+        "QKV_WIDTH": 8192,
+        "QKV_WIDTH_PER_DEVICE": 8192,
+        "VALUE_WIDTH_PER_DEVICE": 4096,
+        "QKVZAB_WIDTH_PER_DEVICE": 12352,
+        "A_COLUMN": 12288,
+        "B_COLUMN": 12320,
+        "PROJECTION_WIDTH_PER_DEVICE": 12352,
+        "CONV_KERNEL_SIZE": 4,
+        "QK_REPEAT_FACTOR": 2,
+    },
+}
+GDN_STATIC_CONTRACTS = GDN_STATIC_CONTRACTS_BY_MODEL.get(DIMS.key, {})
 
 
 def validate_gdn_static_contract() -> None:
@@ -4290,7 +4352,7 @@ def validate_gdn_static_contract() -> None:
         "QK_REPEAT_FACTOR": QK_REPEAT_FACTOR,
     }
     if TP_SIZE not in GDN_STATIC_CONTRACTS:
-        raise RuntimeError(f"Qwen3.8 GDN has no static contract for TP={TP_SIZE}")
+        raise RuntimeError(f"GDN has no static contract for {DIMS.key} at TP={TP_SIZE}")
     expected = {"TP_SIZE": TP_SIZE, **GDN_STATIC_CONTRACTS[TP_SIZE]}
     if exact != expected:
         raise RuntimeError(f"Qwen3.8 GDN static contract drifted: {exact} != {expected}")

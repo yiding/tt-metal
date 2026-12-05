@@ -48,6 +48,7 @@ from typing import Any, Callable, Sequence
 
 import ttnn
 
+from models.demos.blackhole.qwen38_flash_next.config import DIMS
 from models.demos.blackhole.qwen38_flash_next.ttnn.segments import (
     HOST_ROUTED,
     PAUSE,
@@ -75,7 +76,7 @@ PLACEMENT_ENV = "QWEN38_CHUNK_PIPELINE_PLACEMENT"
 PLACEMENTS = ("bottom", "top")
 # Room the heads' transients need at least next to the tail region (per bank).
 MIN_HEAD_BYTES_PER_BANK = 64 << 20
-BACKBONE_LAYERS = 48
+BACKBONE_LAYERS = DIMS.layers
 SPLIT_PAUSE = "pipeline split"
 HEAD_PAUSE_PREFIX = "pipeline head"
 # A filler's page (bytes): a power of two dividing the free block, at most this.

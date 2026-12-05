@@ -3,9 +3,9 @@
 
 """Exact Qwen4Exp MoE semantics and non-replicated TP1/TP2/TP4 placement.
 
-The CPU implementation is the numerical oracle for the device paths. The 512 routed experts form four groups of 128
-(the BF4 cache's unit); at TP ``t`` each device holds ``4 / t`` groups (512 / t experts), localizes the global top-10
-and the partial outputs are reduce-scattered.
+The CPU implementation is the numerical oracle for the device paths. The routed experts form groups of 128 (the BF4
+cache's unit; first model: 512 experts in four groups); at TP ``t`` each device holds ``groups / t`` groups, localizes
+the global top-k and the partial outputs are reduce-scattered.
 
 All-to-all dispatch defines global batch as ``tokens_per_device * dispatch_devices``, so it cannot represent a
 global B=1 over four devices; ``admit_moe_compute_global_batch`` fails closed on that.
@@ -20,12 +20,13 @@ import torch
 import torch.nn.functional as F
 
 from models.demos.blackhole.qwen38_flash_next.checkpoint import Qwen38Checkpoint
-from models.demos.blackhole.qwen38_flash_next.config import Qwen38Placement
+from models.demos.blackhole.qwen38_flash_next.config import DIMS, EXPERT_GROUP_SIZE, Qwen38Placement
 
 BF4_TILE_BYTES = 576
 TILE_ELEMENTS = 32 * 32
-# The BF4 cache and moe_compute unit: four groups of 128 experts (one moe_compute call each).
-EXPERT_GROUPS = 4
+# The BF4 cache and moe_compute unit: groups of 128 experts (one moe_compute call each); the active model's count
+# (first model: four). The oracle itself uses its checkpoint config's count (``Qwen38MoEWeights.expert_groups``).
+EXPERT_GROUPS = DIMS.expert_groups
 
 
 def process_tp_size() -> int:
@@ -147,7 +148,9 @@ class Qwen38MoEWeights:
         self.tp_size = tp_size
         if layer_index is not None:
             if not 0 <= layer_index < checkpoint.config.num_hidden_layers:
-                raise ValueError(f"layer_index is outside the 48-layer backbone: {layer_index}")
+                raise ValueError(
+                    f"layer_index is outside the {checkpoint.config.num_hidden_layers}-layer backbone: {layer_index}"
+                )
             prefix = f"model.language_model.layers.{layer_index}.mlp"
         else:
             if not 0 <= mtp_layer_index < checkpoint.config.mtp_layers:
@@ -168,10 +171,16 @@ class Qwen38MoEWeights:
         return _ranges(self.config.num_experts, self.tp_size)
 
     @property
-    def group_ranges(self) -> tuple[tuple[int, int], ...]:
-        """The four topology-free 128-expert groups."""
+    def expert_groups(self) -> int:
+        """This checkpoint's count of 128-expert groups (first model: four)."""
 
-        return _ranges(self.config.num_experts, EXPERT_GROUPS)
+        return self.config.num_experts // EXPERT_GROUP_SIZE
+
+    @property
+    def group_ranges(self) -> tuple[tuple[int, int], ...]:
+        """The topology-free 128-expert groups."""
+
+        return _ranges(self.config.num_experts, self.expert_groups)
 
     @property
     def hidden_ranges(self) -> tuple[tuple[int, int], ...]:
@@ -296,8 +305,8 @@ class Qwen38MoEWeights:
         """One 128-expert group in checkpoint orientation: ``gate_up_proj[128 g : 128 g + 128]`` ``[128, 1280, 2560]``
         and ``down_proj[...]`` ``[128, 2560, 640]`` (BF16), the BF4 group converter's input."""
 
-        if not 0 <= group < EXPERT_GROUPS:
-            raise IndexError(f"expert group is outside [0, {EXPERT_GROUPS}): {group}")
+        if not 0 <= group < self.expert_groups:
+            raise IndexError(f"expert group is outside [0, {self.expert_groups}): {group}")
         start, end = self.group_ranges[group]
         gate_up = self.checkpoint.tensor_slice(self._gate_up_name, (slice(start, end), slice(None), slice(None)))
         down = self.checkpoint.tensor_slice(self._down_name, (slice(start, end), slice(None), slice(None)))

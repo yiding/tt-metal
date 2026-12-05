@@ -13,7 +13,8 @@ import torch
 
 import ttnn
 from models.demos.blackhole.qwen38_flash_next.checkpoint import INDEX_SHA256, Qwen38Checkpoint
-from models.demos.blackhole.qwen38_flash_next.config import Qwen38Placement
+from models.demos.blackhole.qwen38_flash_next.config import DIMS, Qwen38Placement
+from models.demos.blackhole.qwen38_flash_next.manifests import require_tiles_divide
 from models.demos.blackhole.qwen38_flash_next.tt.model import Qwen38FinalMixerWeights
 from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import (
     MESH_SHAPE,
@@ -35,11 +36,11 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.decode_matmul import (
 
 # The TP-axis collectives through this module's ttnn (TP1: identities; see contracts.TPCollectives).
 _tp = TPCollectives(globals())
-HIDDEN_SIZE = 2560
+HIDDEN_SIZE = DIMS.hidden_size
 LOCAL_HIDDEN_SIZE = HIDDEN_SIZE // TP_SIZE
-RESIDUAL_BRANCHES = 4
-RESIDUAL_RANK = 320
-RMS_NORM_EPS = 1.0e-6
+RESIDUAL_BRANCHES = DIMS.residual_branches
+RESIDUAL_RANK = DIMS.residual_rank
+RMS_NORM_EPS = DIMS.rms_norm_eps
 RESIDUAL_LOCAL_SHAPE = (1, RESIDUAL_BRANCHES, 1, LOCAL_HIDDEN_SIZE)
 # The branch-major residual read as one (branch, local hidden) row; the tile
 # pages coincide, so the view moves no data (see ttnn/gr.py).
@@ -294,6 +295,7 @@ class Qwen38TTNNFinalMixer:
         )
         # Decode matmul configs, the GR read pattern: K=2560 over five cores
         # (eight-tile K blocks), K=320 over two cores (five-tile K blocks).
+        require_tiles_divide("ttnn/final_mixer.py decode down linear (5 storage cores)", FLAT_LOCAL_WIDTH // 32, 5)
         self.down_act_memory_config, self.down_program_config = dram_sharded_matmul_configs(
             mesh_device, FLAT_LOCAL_WIDTH, RESIDUAL_RANK, num_cores=5
         )

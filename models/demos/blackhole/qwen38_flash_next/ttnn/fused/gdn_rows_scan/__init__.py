@@ -38,6 +38,7 @@ from ..gdn_step import (
     VALUE_WIDTH,
 )
 from ..registry import COMPONENT, FusedKernel, enabled, register
+from models.demos.blackhole.qwen38_flash_next.manifests import require_reference_dims
 
 NAME = "gdn_rows_scan"
 READER = fp.kernel_source(NAME, "reader.cpp")
@@ -334,6 +335,7 @@ def run_lanes(projected, history, taps, constants, norm, recurrent, prefix, out,
     ``history`` [1,lanes,32,2560] bf16 (rows 0..2 of every lane valid, the rest finite); ``recurrent``
     [lanes,12,128,128] fp32 (read only); ``prefix`` [lanes*rows,12,128,128] fp32 (slot u*rows + j = lane u's state
     after j + 1 rows); ``out`` [1,1,32,1536] bf16 (rows >= lanes*rows exact zeros). Other arguments as ``run``."""
+    require_reference_dims("ttnn/fused/gdn_rows_scan lanes form", "kernels/reader_lanes.cpp hard-codes qkv_tiles = 80")
 
     lanes, rows = int(lanes), int(rows)
     if not lanes_admitted(lanes, rows):

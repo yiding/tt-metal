@@ -25,6 +25,7 @@ from typing import Any
 import torch
 
 import ttnn
+from models.demos.blackhole.qwen38_flash_next.config import DIMS
 from models.demos.blackhole.qwen38_flash_next.ttnn import fused as fused_kernels
 from models.demos.blackhole.qwen38_flash_next.ttnn import qsa as qsa_module
 from models.demos.blackhole.qwen38_flash_next.ttnn.bf4 import Qwen38BF4Streamer
@@ -78,18 +79,18 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.ple import (
 )
 from models.demos.blackhole.qwen38_flash_next.ttnn.qsa import Qwen38TTNNQSA, Qwen38TTNNQSASelection, Qwen38TTNNQSAState
 
-BACKBONE_LAYERS = 48
-MTP_LAYERS = 1
-HIDDEN_SIZE = 2560
+BACKBONE_LAYERS = DIMS.layers
+MTP_LAYERS = DIMS.mtp_layers
+HIDDEN_SIZE = DIMS.hidden_size
 LOCAL_HIDDEN_SIZE = HIDDEN_SIZE // TP_SIZE
-RESIDUAL_BRANCHES = 4
+RESIDUAL_BRANCHES = DIMS.residual_branches
 RESIDUAL_LOCAL_SHAPE = (1, RESIDUAL_BRANCHES, 1, LOCAL_HIDDEN_SIZE)
 BLOCK_LOCAL_SHAPE = (1, 1, 1, LOCAL_HIDDEN_SIZE)
 # The prefill chunk's 32-row forms of the two local shapes (branch-major residual rows, block rows).
 RESIDUAL_ROWS_LOCAL_SHAPE = (1, RESIDUAL_BRANCHES, CHUNK_ROWS, LOCAL_HIDDEN_SIZE)
 BLOCK_ROWS_LOCAL_SHAPE = (1, 1, CHUNK_ROWS, LOCAL_HIDDEN_SIZE)
-PLE_CHECKPOINT_LAYER = 1  # zero based; the official documentation calls this layer 2
-VOCAB_SIZE = 248320
+PLE_CHECKPOINT_LAYER = DIMS.ple_checkpoint_layer  # zero based (1); the official documentation calls this layer 2
+VOCAB_SIZE = DIMS.vocab_size
 
 
 class Qwen38TTNNLayerCleanupError(RuntimeError):
@@ -2071,9 +2072,14 @@ class Qwen38TTNNDecoderLayer:
 def validate_layer_static_contract() -> None:
     """No-device guard for exact layer order and local shapes."""
 
-    if (BACKBONE_LAYERS, MTP_LAYERS, HIDDEN_SIZE, RESIDUAL_BRANCHES) != (48, 1, 2560, 4) or TP_SIZE not in (1, 2, 4):
+    if (BACKBONE_LAYERS, MTP_LAYERS, HIDDEN_SIZE, RESIDUAL_BRANCHES) != (
+        DIMS.layers,
+        DIMS.mtp_layers,
+        DIMS.hidden_size,
+        DIMS.residual_branches,
+    ) or TP_SIZE not in (1, 2, 4):
         raise RuntimeError("Qwen3.8 decoder-layer geometry drifted")
-    local_hidden = 2560 // TP_SIZE
+    local_hidden = DIMS.hidden_size // TP_SIZE
     if RESIDUAL_LOCAL_SHAPE != (1, 4, 1, local_hidden) or BLOCK_LOCAL_SHAPE != (1, 1, 1, local_hidden):
         raise RuntimeError("Qwen3.8 decoder-layer local shapes drifted")
     if tuple(_expected_layer_type(Qwen38TTNNLayerNamespace.BACKBONE, index).value for index in range(8)) != (

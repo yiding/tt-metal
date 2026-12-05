@@ -25,7 +25,7 @@ from ttnn.tools.trace_allocation_tracker import corruptible_allocation_scope
 
 import ttnn
 from models.demos.blackhole.qwen38_flash_next import mrope, vision_splice
-from models.demos.blackhole.qwen38_flash_next.config import CONFIG_SHA256, LAYER_PATTERN, Qwen38Config
+from models.demos.blackhole.qwen38_flash_next.config import CONFIG_SHA256, DIMS, LAYER_PATTERN, Qwen38Config
 from models.demos.blackhole.qwen38_flash_next.ttnn import gdn as gdn_module
 from models.demos.blackhole.qwen38_flash_next.ttnn import moe as moe_module
 from models.demos.blackhole.qwen38_flash_next.ttnn import qsa as qsa_module
@@ -79,17 +79,19 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.ple import (
     Qwen38TTNNPLERowsPreparedInput,
 )
 
-HIDDEN_SIZE = 2560
+# The active model's dims and identity (config.DIMS / manifests.ACTIVE_MANIFEST; first model: hidden 2560, vocab
+# 248320, 262144 positions, (3 GDN + 1 QSA) x 12).
+HIDDEN_SIZE = DIMS.hidden_size
 LOCAL_HIDDEN_SIZE = HIDDEN_SIZE // TP_SIZE
-RESIDUAL_BRANCHES = 4
-VOCAB_SIZE = 248320
+RESIDUAL_BRANCHES = DIMS.residual_branches
+VOCAB_SIZE = DIMS.vocab_size
 LOCAL_VOCAB_SIZE = VOCAB_SIZE // TP_SIZE
-QSA_ROPE_DIM = 64
-QSA_COMPRESS_RATIO = 4
-ROPE_THETA = 10_000_000
-MAX_CONTEXT = 262144
-EXPECTED_CONFIG_SHA256 = "889658f2508e8c61d409b02e70e0d78d8d4452ec65aaafbe129805d213d2e74b"
-EXPECTED_LAYER_PATTERN = ("linear_attention", "linear_attention", "linear_attention", "full_attention") * 12
+QSA_ROPE_DIM = DIMS.qsa_rope_dim
+QSA_COMPRESS_RATIO = DIMS.index_compress_ratio
+ROPE_THETA = DIMS.rope_theta
+MAX_CONTEXT = DIMS.max_position_embeddings
+EXPECTED_CONFIG_SHA256 = DIMS.manifest.config_sha256
+EXPECTED_LAYER_PATTERN = DIMS.layer_types
 EXPECTED_VOCAB_RANGES = tuple(
     (coordinate * LOCAL_VOCAB_SIZE, (coordinate + 1) * LOCAL_VOCAB_SIZE) for coordinate in range(TP_SIZE)
 )
@@ -259,7 +261,7 @@ def _validate_exact_config(config: Qwen38Config) -> None:
     for name, required in expected.items():
         actual = getattr(config, name)
         if actual != required:
-            raise ValueError(f"pinned Qwen3.8 model requires {name}={required!r}, got {actual!r}")
+            raise ValueError(f"pinned {DIMS.manifest.display_name} model requires {name}={required!r}, got {actual!r}")
     if CONFIG_SHA256 != EXPECTED_CONFIG_SHA256:
         raise RuntimeError("compiled Qwen3.8 config identity drifted")
     if tuple(LAYER_PATTERN) != EXPECTED_LAYER_PATTERN:
@@ -3716,11 +3718,21 @@ def validate_model_static_contract() -> None:
         QSA_COMPRESS_RATIO,
         ROPE_THETA,
         MAX_CONTEXT,
-    ) != (TP_SIZE, 48, 2560, 2560 // TP_SIZE, 4, 248320, 248320 // TP_SIZE, 64, 4, 10_000_000, 262144) or (
-        TP_SIZE not in (1, 2, 4)
-    ):
+    ) != (
+        TP_SIZE,
+        DIMS.layers,
+        DIMS.hidden_size,
+        DIMS.hidden_size // TP_SIZE,
+        DIMS.residual_branches,
+        DIMS.vocab_size,
+        DIMS.vocab_size // TP_SIZE,
+        DIMS.qsa_rope_dim,
+        DIMS.index_compress_ratio,
+        DIMS.rope_theta,
+        DIMS.max_position_embeddings,
+    ) or (TP_SIZE not in (1, 2, 4)):
         raise RuntimeError("Qwen3.8 TTNN text-model geometry drifted")
-    local_hidden = 2560 // TP_SIZE
+    local_hidden = DIMS.hidden_size // TP_SIZE
     if RESIDUAL_LOCAL_SHAPE != (1, 4, 1, local_hidden) or BLOCK_LOCAL_SHAPE != (1, 1, 1, local_hidden):
         raise RuntimeError("Qwen3.8 TTNN text-model local shapes drifted")
     if EXPECTED_LAYER_PATTERN != tuple(LAYER_PATTERN) or len(EXPECTED_LAYER_PATTERN) != BACKBONE_LAYERS:
@@ -3729,11 +3741,8 @@ def validate_model_static_contract() -> None:
         range(3, BACKBONE_LAYERS, QSA_COMPRESS_RATIO)
     ):
         raise RuntimeError("Qwen3.8 TTNN QSA layer locations drifted")
-    expected_vocab_ranges = {
-        4: ((0, 62080), (62080, 124160), (124160, 186240), (186240, 248320)),
-        2: ((0, 124160), (124160, 248320)),
-        1: ((0, 248320),),
-    }[TP_SIZE]
+    local_vocab = DIMS.vocab_size // TP_SIZE
+    expected_vocab_ranges = tuple((d * local_vocab, (d + 1) * local_vocab) for d in range(TP_SIZE))
     if EXPECTED_VOCAB_RANGES != expected_vocab_ranges:
         raise RuntimeError("Qwen3.8 TTNN vocabulary placement drifted")
     # The split: HEAD is GDN-only (reads no position), the first TAIL layer is the PLE consumer.

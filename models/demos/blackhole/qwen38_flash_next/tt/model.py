@@ -3,7 +3,8 @@
 
 """Lazy exact-checkpoint text-model integration oracle and TP I/O placement (the placement's TP width).
 
-CPU only: checks the complete 48-layer state and tensor-name contract without loading the checkpoint twice.
+CPU only: checks the complete backbone (first model: 48-layer) state and tensor-name contract without loading the
+checkpoint twice.
 """
 
 from __future__ import annotations
@@ -282,7 +283,7 @@ class Qwen38TextModelState:
 
     def validate(self, config: Qwen38Config) -> None:
         if self.position < 0 or len(self.layers) != config.num_hidden_layers:
-            raise ValueError("text-model state does not cover the exact 48-layer backbone")
+            raise ValueError(f"text-model state does not cover the exact {config.num_hidden_layers}-layer backbone")
 
 
 @dataclass(frozen=True)
@@ -294,7 +295,7 @@ class Qwen38TextModelOutput:
 
 
 class Qwen38TextModelOracle:
-    """Complete lazy 48-layer CPU oracle for ordinary prefill and decode."""
+    """Complete lazy CPU oracle (every backbone layer) for ordinary prefill and decode."""
 
     def __init__(self, checkpoint: Qwen38Checkpoint, placement: Qwen38Placement):
         self.checkpoint = checkpoint

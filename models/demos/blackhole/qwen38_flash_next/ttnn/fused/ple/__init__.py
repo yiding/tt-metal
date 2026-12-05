@@ -18,16 +18,17 @@ import torch
 
 import ttnn
 
-from models.demos.blackhole.qwen38_flash_next.config import tp_size_from_env
+from models.demos.blackhole.qwen38_flash_next.config import DIMS, tp_size_from_env
 
 from .. import program as fp
 from ..registry import BITWISE, FusedKernel, register
+from models.demos.blackhole.qwen38_flash_next.manifests import require_tiles_divide
 
 NAME = "ple"
 TP_SIZE, TP_AXIS = tp_size_from_env(), 1  # the process's TP width (registry.TP_ADMITTED says where it serves)
-HIDDEN = 2560
+HIDDEN = DIMS.hidden_size
 LOCAL_HIDDEN = HIDDEN // TP_SIZE  # 640 at TP4
-BRANCHES = 4
+BRANCHES = DIMS.residual_branches
 GLOBAL_TILES = HIDDEN // fp.TILE  # 80
 LOCAL_TILES = LOCAL_HIDDEN // fp.TILE  # 20 at TP4
 # the conv kernels' residual branch-block stride (tiles): 20 at TP4 is the kernels' own default
@@ -683,6 +684,7 @@ def conv_lanes(state_rows, normalized, taps, gated, lanes: int, *, mac_form: int
     grid = mesh.compute_with_storage_grid_size()
     tiles = lanes * LOCAL_TILES
     per_core = next(T for T in (1, 2, 4, 5, 10, 20) if tiles // T <= grid.x * grid.y)
+    require_tiles_divide("ttnn/fused/ple lanes conv (tiles per core from the divisors of 20)", tiles, per_core)
     work = fp.split_work(tiles // per_core, mesh)  # one block of per_core consecutive tiles per core
     cores = fp.core_rectangle(work, mesh)
     inputs = [state_rows[0], state_rows[3], state_rows[6], normalized, *taps, gated]

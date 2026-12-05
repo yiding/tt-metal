@@ -16,10 +16,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from models.demos.blackhole.qwen38_flash_next.config import DIMS
+
 TILE = 32
-HEAD_DIM = 128
+HEAD_DIM = DIMS.gdn_key_head_dim
 HEAD_TILES = HEAD_DIM // TILE  # 4
-MODEL_QK_HEADS, MODEL_VALUE_HEADS = 16, 48
+# The active model's heads (first model 16 key / 48 value heads).
+MODEL_QK_HEADS, MODEL_VALUE_HEADS = DIMS.gdn_qk_heads, DIMS.gdn_value_heads
 QK_REPEAT = MODEL_VALUE_HEADS // MODEL_QK_HEADS  # 3 value heads per key head at every width
 # The widths whose split is exact (16 and 48 heads divide).
 SUPPORTED_TP = (1, 2, 4)

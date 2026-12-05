@@ -34,13 +34,15 @@ import ttnn
 
 from .. import program as fp
 from ..registry import BITWISE, ULP, FusedKernel, register
+from models.demos.blackhole.qwen38_flash_next.config import DIMS
+from models.demos.blackhole.qwen38_flash_next.manifests import require_reference_dims
 
 NAME = "mtp_mixer"
 BF16, FP32, BF8 = ttnn.bfloat16, ttnn.float32, ttnn.bfloat8_b
 TILE = fp.TILE
 TP = 2  # the only admitted width
-BRANCHES = 4
-HIDDEN = 2560
+BRANCHES = DIMS.residual_branches
+HIDDEN = DIMS.hidden_size
 LOCAL_HIDDEN = HIDDEN // TP  # 1280
 LOCAL_TILES = LOCAL_HIDDEN // TILE  # 40 local column tiles per row (embedding / one branch)
 CHUNK_TILES = HIDDEN // TILE  # 80: one RMS chunk (2560 wide) of the flattened residual
@@ -116,6 +118,7 @@ def _stats_jobs(split: int = 1) -> list[tuple[int, int, int, int, int]]:
 def build_p1(embedding, residual, staging, split: int = 1):
     """P1's program: one core per statistics slot (3 x split, row-major from (0, 0)), each its part's statistics tile and
     its raw tiles' copy."""
+    require_reference_dims("ttnn/fused/mtp_mixer", "4x10 rectangles over 40 local tiles, grid.y == 10")
 
     kernels, cbs = [], []
     grid_x = embedding.device().compute_with_storage_grid_size().x
@@ -274,6 +277,7 @@ def layout(mesh) -> tuple[int, int, int, list[int]]:
     """(E rectangle x, H rectangle x, add x, norm columns): the two matmul rectangles on logical columns whose NoC x are
     contiguous (multicast targets; Blackhole's worker columns jump over the DRAM columns), the add columns next, every
     other column normalises."""
+    require_reference_dims("ttnn/fused/mtp_mixer", "4x10 rectangles over 40 local tiles, grid.y == 10")
 
     key = id(mesh)
     if key not in _LAYOUTS:

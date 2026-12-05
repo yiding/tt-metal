@@ -24,19 +24,21 @@ import struct
 
 import ttnn
 
-from models.demos.blackhole.qwen38_flash_next.config import tp_size_from_env
+from models.demos.blackhole.qwen38_flash_next.config import DIMS, tp_size_from_env
 
 from .. import program as fp
 from ..registry import BITWISE, FusedKernel, register
+from models.demos.blackhole.qwen38_flash_next.manifests import require_reference_dims
 
 NAME = "gr_read"
+SITE = "ttnn/fused/gr_read GR front"
 TP_SIZE = tp_size_from_env()  # the process's TP width (registry.TP_ADMITTED says where the kernel serves)
 TP_AXIS = 1
-BRANCHES = 4
-HIDDEN = 2560
+BRANCHES = DIMS.residual_branches
+HIDDEN = DIMS.hidden_size
 LOCAL_HIDDEN = HIDDEN // TP_SIZE  # 640 at TP4
 FLAT_WIDTH = BRANCHES * LOCAL_HIDDEN  # 2560 at TP4
-RANK = 320
+RANK = DIMS.residual_rank
 PARTIAL_WIDTH = 384
 TILE = fp.TILE
 HIDDEN_TILES = LOCAL_HIDDEN // TILE  # 20 at TP4
@@ -351,6 +353,9 @@ def normalize_down(residual, gathered_stats, norm_scale, down_inject, *, down_sp
     """Stages 2a+2b as one program: the four norm cores multicast the normalized row into the twelve matmul cores'
     CB (and write it for stage 3) while those cores prefetch their weight column. ``down_spill``: the chain's down
     linear's in0_block_w."""
+    require_reference_dims(
+        SITE, "GATE_COLUMNS=5 gate grid over the local hidden tiles, 12-tile partial row (rank 320 + inject)"
+    )
 
     rows = residual_rows(residual)
     _expect(gathered_stats, (1, BRANCHES, rows, TILE * STATS_TILES), BF16, "GR gathered stats")
@@ -449,6 +454,9 @@ def low_rank_gate(gathered_partials, normalized, up, *, up_spill: int = UP_SPILL
     ``GATE_PIPE`` (TP2): twelve one-tile row cores gather their tiles on a hub that multicasts the row once, and the
     gate cores stream their weight one branch column at a time over both NoCs, computing each branch as it lands (the
     same per-tile LLK sequences: bitwise the program above)."""
+    require_reference_dims(
+        SITE, "GATE_COLUMNS=5 gate grid over the local hidden tiles, 12-tile partial row (rank 320 + inject)"
+    )
 
     shape = tuple(gathered_partials.shape)
     if len(shape) != 4 or shape[:2] != (TP_SIZE, 1) or shape[3] != PARTIAL_WIDTH or gathered_partials.dtype != FP32:
@@ -551,6 +559,9 @@ def _gate_pipe_cores(mesh):
     """The pipelined program's cores: the gate cores on logical [0, GATE_COLUMNS) x [0, GATE_ROWS) (one NoC
     rectangle, x-major order) and the PARTIAL_TILES one-tile low-rank producers on logical x 5..6 (beside it);
     returns (gate cores, producers, [rectangle])."""
+    require_reference_dims(
+        SITE, "GATE_COLUMNS=5 gate grid over the local hidden tiles, 12-tile partial row (rank 320 + inject)"
+    )
 
     grid = mesh.compute_with_storage_grid_size()
     if grid.x < GATE_COLUMNS + 2 or grid.y < max(GATE_ROWS, PARTIAL_TILES // 2):

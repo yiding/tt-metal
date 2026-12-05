@@ -23,11 +23,13 @@ from typing import Any, Sequence
 import numpy as np
 import torch
 
-ROUTED_EXPERTS = 512
+from models.demos.blackhole.qwen38_flash_next.config import DIMS
+
+ROUTED_EXPERTS = DIMS.num_experts
 CARD_SPAN = 256
 SENTINEL_SLOT = 255
 MAX_SLOTS = SENTINEL_SLOT  # slots 0..254; slot 255 is the never-local sentinel
-MOE_LAYERS = 48
+MOE_LAYERS = DIMS.layers
 
 
 def experts_per_card(tp_size: int) -> int:
@@ -155,6 +157,12 @@ def launch_support(tp: int, context: int | None = None, seqs: int | None = None)
     """None when the cache is validated for this launch, else the reason it falls back to off (``None`` arguments:
     unknown, not checked)."""
 
+    if not DIMS.manifest.reference_dims:
+        # validated (sizes, warm set, resident layers) for the first model only
+        return (
+            f"{CACHE_ENV} is validated for the first model only, not {DIMS.manifest.display_name}; "
+            "the expert cache is off"
+        )
     if int(tp) != SUPPORTED_TP:
         why = f"TP{int(tp)}"
     elif context is not None and int(context) > SUPPORTED_MAX_CONTEXT:

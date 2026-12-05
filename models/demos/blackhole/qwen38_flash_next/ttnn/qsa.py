@@ -33,7 +33,7 @@ from loguru import logger
 import ttnn
 from models.demos.blackhole.qwen36.tt.attention.rope_tp import apply_partial_rope_prefill
 from models.demos.blackhole.qwen38_flash_next.checkpoint import INDEX_SHA256, Qwen38Checkpoint
-from models.demos.blackhole.qwen38_flash_next.config import Qwen38Placement
+from models.demos.blackhole.qwen38_flash_next.config import DIMS, Qwen38Placement
 from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import (
     CHUNK_ROW_COUNTS,
     CHUNK_ROWS,
@@ -94,19 +94,19 @@ TP_COLLECTIVES = TP_SIZE > 1
 # 0.78 -> 0.9999, and on the 4-chip one, 0.71 -> 0.9999).
 REDUCE_SCATTER_KWARGS = {"use_l1_small_for_semaphores": True} if TP_COLLECTIVES else {}
 
-HIDDEN_SIZE = 2560
+HIDDEN_SIZE = DIMS.hidden_size
 LOCAL_HIDDEN_SIZE = HIDDEN_SIZE // TP_SIZE
-QUERY_HEADS = 24
+QUERY_HEADS = DIMS.qsa_query_heads
 QUERY_HEADS_PER_DEVICE = QUERY_HEADS // TP_SIZE
-KV_HEADS = 2
+KV_HEADS = DIMS.qsa_kv_heads
 QUERY_HEADS_PER_KV_HEAD = QUERY_HEADS // KV_HEADS
 # The K/V heads a device's query heads read: one at TP4 (devices 0/1 read head 0 and 2/3 head 1, each projecting and
 # caching its own copy) and at TP2 (one head per device), both at TP1.
 LOCAL_KV_HEADS = max(1, KV_HEADS // TP_SIZE)
 LOCAL_GROUP_QUERY_HEADS = QUERY_HEADS_PER_DEVICE // LOCAL_KV_HEADS  # query heads per local K/V head: 6, 12, 12
 EXPANDED_KV_HEADS = TP_SIZE * LOCAL_KV_HEADS
-HEAD_DIM = 256
-ROPE_DIM = 64
+HEAD_DIM = DIMS.qsa_head_dim
+ROPE_DIM = DIMS.qsa_rope_dim
 QUERY_WIDTH = QUERY_HEADS * HEAD_DIM
 LOCAL_QUERY_WIDTH = QUERY_WIDTH // TP_SIZE
 # The local K (or V) projection width, and sparse_sdpa's v_dim: the V columns of every local head.
@@ -116,14 +116,14 @@ LOCAL_KV_WIDTH = LOCAL_KV_HEADS * HEAD_DIM
 KV_ROW_WIDTH = 2 * LOCAL_KV_WIDTH
 SPARSE_QUERY_HEADS = 32  # sparse_sdpa's query heads: the local heads padded to one tile row of heads
 
-INDEX_QUERY_HEADS = 4
+INDEX_QUERY_HEADS = DIMS.index_query_heads
 INDEX_QUERY_HEADS_PER_DEVICE = INDEX_QUERY_HEADS // TP_SIZE
 if QUERY_HEADS % TP_SIZE or INDEX_QUERY_HEADS % TP_SIZE or QUERY_HEADS_PER_DEVICE > SPARSE_QUERY_HEADS:
     raise ValueError(f"QSA heads do not shard over TP={TP_SIZE}")
-INDEX_KV_HEADS = 1
-INDEX_HEAD_DIM = 128
-COMPRESS_RATIO = 4
-TOKEN_BUDGET = 2048
+INDEX_KV_HEADS = DIMS.index_kv_heads
+INDEX_HEAD_DIM = DIMS.index_head_dim
+COMPRESS_RATIO = DIMS.index_compress_ratio
+TOKEN_BUDGET = DIMS.index_budget
 BLOCK_TOPK = TOKEN_BUDGET // COMPRESS_RATIO
 # Position-bounded block top-k (M4 W3; [[2026-11-21 - q38fn topk bound]]): every top-k over the allocated block row
 # searches only its first ``min(max(complete_blocks, BLOCK_TOPK), blocks)`` columns, ``complete_blocks`` the largest
@@ -403,7 +403,7 @@ def live_neg_mask_applies(rows: int) -> bool:
 
     return QSA_LIVE_ROWS and TP_COLLECTIVES and rows < CHUNK_ROWS
 
-MAX_CONTEXT = 262144
+MAX_CONTEXT = DIMS.max_position_embeddings
 MAX_COMPRESSED_BLOCKS = MAX_CONTEXT // COMPRESS_RATIO
 # The fused block-score gather moves the score row as pages of this many bf16 columns (2 KB): ttnn.all_gather's
 # kernel headers refuse a page of 65,536 bytes or more (the whole row is 65,536 bytes at a 131072-token context).

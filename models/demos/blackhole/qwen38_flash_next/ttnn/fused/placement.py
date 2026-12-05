@@ -13,12 +13,13 @@ from __future__ import annotations
 from typing import Callable, Iterable
 
 import ttnn
+from models.demos.blackhole.qwen38_flash_next.config import DIMS
 
 Core = tuple[int, int]
 Rect = tuple[int, int, int, int]  # x0, y0, x1, y1 inclusive
 
 STORAGE_CORES: tuple[Core, ...] = tuple((x, 0) for x in range(5))  # the decode linears' activation shard
-HIDDEN = 2560
+HIDDEN = DIMS.hidden_size
 _RESERVED: dict[int, frozenset[Core]] = {}
 
 

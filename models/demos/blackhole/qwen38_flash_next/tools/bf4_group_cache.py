@@ -298,6 +298,9 @@ def main(argv=None) -> int:
     parser.add_argument("--decode", type=int, default=0)
     parser.add_argument("--allow-hardware", action="store_true")
     args = parser.parse_args(argv)
+    from models.demos.blackhole.qwen38_flash_next.manifests import require_reference_dims
+
+    require_reference_dims("tools.bf4_group_cache", "the routed BF4 converter (bf4_pack) keeps the first model's shape")
     if args.command != "info" and not os.environ.get("TT_METAL_SIMULATOR") and not args.allow_hardware:
         print("set TT_METAL_SIMULATOR (ttnn's host BF4 conversion opens a MetalContext)", file=sys.stderr)
         return 2

@@ -28,11 +28,14 @@ import ttnn
 
 from .. import program as fp
 from . import layout
+from models.demos.blackhole.qwen38_flash_next.config import DIMS
+from models.demos.blackhole.qwen38_flash_next.manifests import require_reference_dims
 
 NAME = "moe_grouped"
-HIDDEN = 2560
-INTERMEDIATE = 640
-TOP_K = 10
+SITE = "ttnn/fused/moe_grouped core plan"
+HIDDEN = DIMS.hidden_size
+INTERMEDIATE = DIMS.expert_intermediate_size
+TOP_K = DIMS.top_k
 HIDDEN_TILES = HIDDEN // fp.TILE
 INTER_TILES = INTERMEDIATE // fp.TILE
 COLUMN_CORES = layout.COLUMN_CORES
@@ -161,6 +164,7 @@ def geometry(rows: int, *, local_experts: int, columns: int, cap_rows: int | Non
     """The dispatch geometry of a row group. A pass is planned on the bound ``ceil(owned / 32) + local_experts`` of its
     row tiles; ``n`` tokens own at most ``10 n`` pairs, so a closed pass holds at least ``m`` chunks and
     ``max_passes`` passes cover any routing."""
+    require_reference_dims(SITE)
 
     if rows % 32:
         raise ValueError(f"moe_grouped row groups are whole row tiles, got {rows} rows")
@@ -265,6 +269,7 @@ def grouped_gemm_program(
     hidden_rm, sorted_tokens, schedule, out_sorted, w01_slots, w2_slots, *, slot_width: int, pass_index: int = 0,
     cap_tiles: int = 0
 ):
+    require_reference_dims(SITE, "one expert per 10-core column, 20-tile intermediate as 8 full + 2 half groups")
     mesh = hidden_rm.device()
     grid = mesh.compute_with_storage_grid_size()
     if grid.y != COLUMN_CORES:
@@ -521,7 +526,7 @@ def combine(sorted_rows, scores, row_map, passes, out, *, pass_index: int = 0, s
 # ---------------------------------------------------------------- device dispatch
 
 DISPATCH_KERNELS = {name: fp.kernel_source(NAME, f"dispatch_{name}.cpp") for name in ("count", "expert", "map")}
-EXPERTS = 512
+EXPERTS = DIMS.num_experts
 
 
 def _dispatch_cores(geo: Geometry, mesh):

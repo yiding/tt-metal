@@ -32,7 +32,8 @@ from ttnn.operations.ccl import MoEActivationFunction
 
 import ttnn
 from models.demos.blackhole.qwen38_flash_next.checkpoint import INDEX_SHA256, Qwen38Checkpoint
-from models.demos.blackhole.qwen38_flash_next.config import Qwen38Placement
+from models.demos.blackhole.qwen38_flash_next.config import DIMS, Qwen38Placement
+from models.demos.blackhole.qwen38_flash_next.manifests import require_tiles_divide
 from models.demos.blackhole.qwen38_flash_next.tt.moe import Qwen38MoEWeights
 from models.demos.blackhole.qwen38_flash_next.ttnn import fused
 from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import (
@@ -69,12 +70,14 @@ from models.ttt_compat.tt.ccl import tt_all_reduce
 
 _tp = TPCollectives(globals())  # the row-group section's generic reduce-scatter (T1)
 
-HIDDEN_SIZE = 2560
-INTERMEDIATE_SIZE = 640
-ROUTED_EXPERTS = 512
+HIDDEN_SIZE = DIMS.hidden_size
+INTERMEDIATE_SIZE = DIMS.expert_intermediate_size
+if DIMS.shared_expert_intermediate_size != INTERMEDIATE_SIZE:
+    raise ValueError("the MoE block assumes equal routed and shared expert intermediate sizes")
+ROUTED_EXPERTS = DIMS.num_experts
 # The topology-free expert groups: one BF4 cache shard and one moe_compute call each (moe_compute's L1 holds at most
-# 128 experts per call).
-EXPERT_GROUPS = 4
+# 128 experts per call); first model: four.
+EXPERT_GROUPS = DIMS.expert_groups
 EXPERTS_PER_CALL = ROUTED_EXPERTS // EXPERT_GROUPS
 # Per device at this process's TP: the union of the experts it owns, the moe_compute calls (group slots) per layer,
 # and its hidden / shared-intermediate widths.
@@ -119,7 +122,7 @@ def moe_fused_admitted(name: str) -> bool:
     return TP_SIZE in FUSED_MOE_TP_SIZES[name]
 
 
-TOP_K = 10
+TOP_K = DIMS.top_k
 LOCAL_COMBINE_AXIS = 0
 # The one-call slab's weighted reduce runs in blocks of this many rows: the fused reduce keeps one score table per
 # row tile in L1 (512 rows is the largest block that fits), and the whole [10, rows, 2560] page set tilized at once
@@ -1045,6 +1048,9 @@ class Qwen38TTNNMoE:
         # width-sharded layout the all-gather writes; the router's 16 logit tiles land four per core on four cores, and
         # the shared chain stays on that grid (the down input's 160-column K is one tile per core).
         local_intermediate = LOCAL_INTERMEDIATE_SIZE
+        site = "ttnn/moe.py decode router / shared-expert linears (5 storage cores)"
+        require_tiles_divide(site, HIDDEN_SIZE // 32, 5)
+        require_tiles_divide(site, local_intermediate // 32, 5)
         self.hidden_act_memory_config, self.router_program_config = dram_sharded_matmul_configs(
             mesh_device, HIDDEN_SIZE, ROUTED_EXPERTS, num_cores=5
         )

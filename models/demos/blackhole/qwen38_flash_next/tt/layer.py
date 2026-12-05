@@ -62,7 +62,9 @@ class Qwen38DecoderLayer:
     ) -> "Qwen38DecoderLayer":
         config = checkpoint.config
         if not 0 <= layer_index < config.num_hidden_layers:
-            raise ValueError(f"layer index is outside the 48-layer backbone: {layer_index}")
+            raise ValueError(
+                f"layer index is outside the {checkpoint.config.num_hidden_layers}-layer backbone: {layer_index}"
+            )
         layer_type = config.layer_types[layer_index]
         if layer_type == "linear_attention":
             attention = Qwen38GDN(Qwen38GDNWeights.from_checkpoint(checkpoint, layer_index))

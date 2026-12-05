@@ -18,12 +18,13 @@ import ttnn
 from .. import program as fp
 from ..moe_post import owner_rows  # noqa: F401  (the same [devices, 512] owner rows)
 from ..registry import BITWISE, FusedKernel, register
+from models.demos.blackhole.qwen38_flash_next.config import DIMS
 
 NAME = "moe_slab_reduce"
-TOP_K = 10
-HIDDEN = 2560
+TOP_K = DIMS.top_k
+HIDDEN = DIMS.hidden_size
 HIDDEN_TILES = HIDDEN // fp.TILE
-EXPERTS = 512
+EXPERTS = DIMS.num_experts
 OWNER_BYTES = EXPERTS * 2
 ROUTE_PAGE_BYTES = 32 * 64  # 32 staged routing rows at a 64-byte pitch
 BAND = 8  # output column tiles per unit: 512-byte DRAM reads per owned (row, slot)

@@ -27,10 +27,12 @@ from ...contracts import TP_SIZE
 from .. import program as fp
 from ..gr_read import CONST_COL_SCALAR, CONST_SCALER, NOC_PROBE, _reader, _stream, _writer
 from ..registry import BITWISE, FusedKernel, register
+from models.demos.blackhole.qwen38_flash_next.config import DIMS
 
 
 # ------------------------------------------------------------------------------------------- per-device geometry
-QUERY_HEADS, KV_HEADS, INDEX_HEADS = 24, 2, 4  # the checkpoint's heads (ttnn/qsa.py)
+# the checkpoint's heads (ttnn/qsa.py; first model 24, 2, 4)
+QUERY_HEADS, KV_HEADS, INDEX_HEADS = DIMS.qsa_query_heads, DIMS.qsa_kv_heads, DIMS.index_query_heads
 LOCAL_HEADS = QUERY_HEADS // TP_SIZE  # 6, 12, 24
 LOCAL_KV_HEADS = max(1, KV_HEADS // TP_SIZE)  # 1 (TP4: a pair-grouped copy), 1, 2
 GROUP_HEADS = LOCAL_HEADS // LOCAL_KV_HEADS  # query heads per local K/V head: 6, 12, 12
@@ -214,7 +216,7 @@ def rope64(x, cos, sin, *, dest: str = "dest16"):
 # u + 1), so there are max(lanes, LOCAL_INDEX_HEADS) pairs; a pair past the lanes takes a query head only. CB indices:
 # index_tail_cbs.h.
 
-INDEX_HEAD_DIM = 128
+INDEX_HEAD_DIM = DIMS.index_head_dim
 INDEX_TILES = INDEX_HEAD_DIM // fp.TILE
 COMPRESS_RATIO = 4
 _INDEX_TAIL_CBS = (
@@ -696,7 +698,7 @@ register(
 # [zeros | q_h at its group's K columns | zeros] with zero rows for absent heads. Row r of the q/k/v tiles is lane r:
 # tile row r of ``staging``, KV rows from r * lane_rows in ``kv_cache``, position P_r. CB indices: main_tail_cbs.h.
 
-HEAD_DIM = 256
+HEAD_DIM = DIMS.qsa_head_dim
 HEAD_TILES = HEAD_DIM // fp.TILE
 SPARSE_HEADS = 32
 QG_WIDTH = 2 * LOCAL_HEADS * HEAD_DIM  # the local [q_h | gate_h] heads: 3072, 6144, 12288
@@ -1173,7 +1175,7 @@ register(
 OUT_WIDTH = LOCAL_HEADS * HEAD_DIM  # 1536, 3072, 6144
 # head h of local group g reads the V_g columns of sparse_sdpa's output (TP1: two groups of twelve)
 POST_ATTENTION_DEFINES = [("QSA_GROUP_HEADS", str(GROUP_HEADS))] if LOCAL_KV_HEADS > 1 else []
-PARTIAL_WIDTH = 2560
+PARTIAL_WIDTH = DIMS.hidden_size  # the widened out-projection partial (first model 2560)
 PARTIAL_TILES = PARTIAL_WIDTH // fp.TILE  # 80
 WIDEN_CORES = 16
 SELECTION_WIDTH, EXPANDED_WIDTH, BLOCK_IDS = 2080, 2048, 512

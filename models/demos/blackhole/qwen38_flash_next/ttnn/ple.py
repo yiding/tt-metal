@@ -27,6 +27,7 @@ from models.demos.blackhole.qwen38_flash_next.checkpoint import (
     Qwen38Checkpoint,
     Qwen38CheckpointRowReader,
 )
+from models.demos.blackhole.qwen38_flash_next.config import DIMS
 from models.demos.blackhole.qwen38_flash_next.reference import ngram_token_ids
 from models.demos.blackhole.qwen38_flash_next.tt.ple import Qwen38HostPLEEmbedding, Qwen38PLEWeights
 from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import (
@@ -50,13 +51,13 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.gdn import (
 
 # The TP-axis collectives through this module's ttnn (TP1: identities; see contracts.TPCollectives).
 _tp = TPCollectives(globals())
-HIDDEN_SIZE = 2560
+HIDDEN_SIZE = DIMS.hidden_size
 LOCAL_HIDDEN_SIZE = HIDDEN_SIZE // TP_SIZE
-RESIDUAL_BRANCHES = 4
+RESIDUAL_BRANCHES = DIMS.residual_branches
 RESIDUAL_WIDTH = RESIDUAL_BRANCHES * HIDDEN_SIZE
-EMBEDDING_WIDTH = 2560
-NGRAM_SIZE = 3
-CONV_KERNEL_SIZE = 4
+EMBEDDING_WIDTH = DIMS.ple_embedding_width
+NGRAM_SIZE = DIMS.ngram_size
+CONV_KERNEL_SIZE = DIMS.ple_conv_kernel
 CONV_DILATION = NGRAM_SIZE
 CONV_STATE_LENGTH = (CONV_KERNEL_SIZE - 1) * CONV_DILATION
 RMS_NORM_EPS = 1.0e-6
@@ -132,17 +133,17 @@ def _cache_directory(
 def _validate_source(weights: Qwen38PLEWeights, checkpoint: Qwen38Checkpoint) -> None:
     config = checkpoint.config
     exact = {
-        "layer_idx": (weights.layer_idx, 1),
+        "layer_idx": (weights.layer_idx, DIMS.ple_checkpoint_layer),
         "hidden_size": (weights.hidden_size, HIDDEN_SIZE),
         "residual_branches": (weights.residual_branches, RESIDUAL_BRANCHES),
         "embedding_width": (weights.embedding_width, EMBEDDING_WIDTH),
         "conv_kernel": (weights.conv_kernel, CONV_KERNEL_SIZE),
         "conv_dilation": (weights.conv_dilation, CONV_DILATION),
         "rms_norm_eps": (weights.rms_norm_eps, RMS_NORM_EPS),
-        "config_ple_layer": (config.ple_checkpoint_layer, 1),
+        "config_ple_layer": (config.ple_checkpoint_layer, DIMS.ple_checkpoint_layer),
         "config_ngram_size": (config.ngram_size, NGRAM_SIZE),
-        "config_heads_per_ngram": (config.heads_per_ngram, 8),
-        "config_ngram_shards": (config.ngram_shards, 128),
+        "config_heads_per_ngram": (config.heads_per_ngram, DIMS.heads_per_ngram),
+        "config_ngram_shards": (config.ngram_shards, DIMS.ngram_shards),
     }
     for name, (actual, expected) in exact.items():
         if actual != expected:
@@ -2148,15 +2149,15 @@ def validate_ple_static_contract() -> None:
     }
     expected = {
         "tp": TP_SIZE,
-        "hidden": 2560,
-        "local_hidden": 2560 // TP_SIZE,
-        "branches": 4,
-        "residual": 10240,
-        "embedding": 2560,
-        "ngram": 3,
-        "kernel": 4,
-        "dilation": 3,
-        "state": 9,
+        "hidden": DIMS.hidden_size,
+        "local_hidden": DIMS.hidden_size // TP_SIZE,
+        "branches": DIMS.residual_branches,
+        "residual": DIMS.residual_branches * DIMS.hidden_size,
+        "embedding": DIMS.ple_embedding_width,
+        "ngram": DIMS.ngram_size,
+        "kernel": DIMS.ple_conv_kernel,
+        "dilation": DIMS.ngram_size,
+        "state": (DIMS.ple_conv_kernel - 1) * DIMS.ngram_size,
     }
     if actual != expected:
         raise RuntimeError(f"Qwen3.8 PLE static contract drifted: {actual} != {expected}")

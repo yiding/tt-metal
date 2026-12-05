@@ -30,6 +30,8 @@ from typing import Any, Sequence
 import torch
 
 import ttnn
+from models.demos.blackhole.qwen38_flash_next.config import DIMS, EXPERT_GROUP_SIZE
+from models.demos.blackhole.qwen38_flash_next.ttnn import bf4_pack
 from models.demos.blackhole.qwen38_flash_next.ttnn.bf4 import (
     Qwen38BF4GroupCache,
     Qwen38BF4GroupResidentSet,
@@ -46,14 +48,15 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.moe import (
     expert_cache_mapping,
 )
 
-BACKBONE_MOE_LAYERS = 48
+BACKBONE_MOE_LAYERS = DIMS.layers
 # U6 (MTP): the MTP layer's flat MoE number (backbone 0..47, MTP 48) and its residency switch.
 MTP_MOE_LAYER = BACKBONE_MOE_LAYERS
 RESIDENT_MTP_ENV = "QWEN38_RESIDENT_MTP_EXPERTS"
-EXPERT_GROUPS = 4
-EXPERT_GROUP_EXPERTS = 128
-# One 128-expert group's BF4 bytes per device on an 8-bank die (w0_w1 235,929,600 + w2 117,964,800; bf4 layout v2).
-EXPERT_GROUP_BYTES = 353_894_400
+EXPERT_GROUPS = DIMS.expert_groups
+EXPERT_GROUP_EXPERTS = EXPERT_GROUP_SIZE
+# One 128-expert group's BF4 bytes per device on an 8-bank die (first model: w0_w1 235,929,600 + w2 117,964,800 =
+# 353,894,400; bf4 layout v2).
+EXPERT_GROUP_BYTES = sum(bf4_pack.group_shard_bytes(ring_size=8).values())
 RESIDENT_LAYERS_ENV = "QWEN38_RESIDENT_EXPERT_LAYERS"
 WORKSPACE_ENV = "QWEN38_HYBRID_WORKSPACE_GIB"
 CPU_THREADS_ENV = "QWEN38_CPU_MOE_THREADS"

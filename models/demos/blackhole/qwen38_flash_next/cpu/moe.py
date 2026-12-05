@@ -27,6 +27,7 @@ import torch
 
 from models.demos.blackhole.qwen38_flash_next.cpu import cache_format
 from models.demos.blackhole.qwen38_flash_next.cpu.build import library_path
+from models.demos.blackhole.qwen38_flash_next.manifests import require_reference_dims
 
 HIDDEN = 2560
 TOP_K = 10
@@ -192,6 +193,9 @@ class Qwen38CpuMoE:
         share_mappings: bool = True,
         layout: str | None = None,
     ):
+        require_reference_dims(
+            "cpu/moe.py CPU MoE", "cpu/cache_format.py packed group shapes (hidden 2560, intermediate 640)"
+        )
         self._lib = _lib()
         self.layers = tuple(int(layer) for layer in layers)
         if len(set(self.layers)) != len(self.layers):

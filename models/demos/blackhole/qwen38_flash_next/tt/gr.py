@@ -47,7 +47,9 @@ class Qwen38GatedResidualWeights:
         if placement.config != config:
             raise ValueError("checkpoint and placement configurations differ")
         if not 0 <= layer_index < config.num_hidden_layers:
-            raise ValueError(f"layer index is outside the 48-layer backbone: {layer_index}")
+            raise ValueError(
+                f"layer index is outside the {checkpoint.config.num_hidden_layers}-layer backbone: {layer_index}"
+            )
         return cls._from_prefix(
             checkpoint,
             placement,

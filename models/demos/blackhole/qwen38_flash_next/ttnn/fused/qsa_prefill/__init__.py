@@ -36,6 +36,7 @@ import ttnn
 
 from .. import program as fp
 from ..registry import BITWISE, FusedKernel, register
+from models.demos.blackhole.qwen38_flash_next.manifests import require_reference_dims
 
 NAME = "qsa_prefill"
 GATE_NAME = "qsa_prefill_gate"
@@ -251,6 +252,7 @@ def qk_tail_rows(
     ``rope_row ..`` -> (the ROW_MAJOR sparse query ``[1, sparse_heads, rows, 512]``, ``slab``), the packed ``[v | k]``
     ROW_MAJOR ``[1, 1, S, 512]`` rows ``slab_row ..`` written (allocated with ``rows`` rows when None). Row offsets are
     whole tiles."""
+    require_reference_dims("ttnn/fused/qsa_prefill qk_tail", "kernels/qk_cbs.h hard-codes 12 local query heads")
 
     if not qk_tail_admits(qg, kv, q_gamma, k_gamma, cos, sin, rows, sparse_heads):
         raise ValueError(f"{QK_NAME}: qg {tuple(qg.shape)}, kv {tuple(kv.shape)}, rows {rows} not admitted")

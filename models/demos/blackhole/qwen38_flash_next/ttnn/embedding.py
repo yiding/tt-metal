@@ -37,7 +37,8 @@ from models.demos.blackhole.qwen38_flash_next.checkpoint import (
     PINNED_CHECKPOINT_REVISION,
     Qwen38Checkpoint,
 )
-from models.demos.blackhole.qwen38_flash_next.config import CONFIG_SHA256, Qwen38Placement
+from models.demos.blackhole.qwen38_flash_next.config import CONFIG_SHA256, DIMS, Qwen38Placement
+from models.demos.blackhole.qwen38_flash_next.manifests import require_tiles_divide
 from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import (
     CHUNK_ROWS,
     MESH_SHAPE,
@@ -63,11 +64,11 @@ from models.ttt_compat.tt.ccl import tt_all_reduce
 
 # The TP-axis collectives through this module's ttnn (TP1: identities; see contracts.TPCollectives).
 _tp = TPCollectives(globals())
-HIDDEN_SIZE = 2560
+HIDDEN_SIZE = DIMS.hidden_size
 LOCAL_HIDDEN_SIZE = HIDDEN_SIZE // TP_SIZE
-VOCAB_SIZE = 248_320
+VOCAB_SIZE = DIMS.vocab_size
 LOCAL_VOCAB_SIZE = VOCAB_SIZE // TP_SIZE
-RMS_NORM_EPS = 1e-6
+RMS_NORM_EPS = DIMS.rms_norm_eps
 # Owner tie-break of resolve_greedy_on_device: owner d's bf16 maximum is lowered by d * GREEDY_TIE_BREAK_EPS in FP32 so
 # equal maxima leave a unique maximum at the lowest owner (torch.argmax's rule). 2**-16 is the FP32 ulp of |v| in
 # [128, 256): the shifts are exact and ordered for |v| < 256, and 3 * 2**-16 is below the spacing of distinct bf16
@@ -78,9 +79,9 @@ EMBEDDING_NAME = "model.language_model.embed_tokens.weight"
 LM_HEAD_NAME = "lm_head.weight"
 TERMINAL_MIXER_PREFIX = "model.language_model.hyper_connection_mixer."
 TERMINAL_MIXER_NAMES = {
-    TERMINAL_MIXER_PREFIX + "hc_norm.weight": (4 * HIDDEN_SIZE,),
-    TERMINAL_MIXER_PREFIX + "input_mix_weight_down.weight": (320, 4 * HIDDEN_SIZE),
-    TERMINAL_MIXER_PREFIX + "input_mix_weight_up.weight": (4 * HIDDEN_SIZE, 320),
+    TERMINAL_MIXER_PREFIX + "hc_norm.weight": (DIMS.residual_branches * HIDDEN_SIZE,),
+    TERMINAL_MIXER_PREFIX + "input_mix_weight_down.weight": (DIMS.residual_rank, DIMS.residual_branches * HIDDEN_SIZE),
+    TERMINAL_MIXER_PREFIX + "input_mix_weight_up.weight": (DIMS.residual_branches * HIDDEN_SIZE, DIMS.residual_rank),
 }
 FORBIDDEN_STANDALONE_NORMS = (
     "model.language_model.norm.weight",
@@ -1736,6 +1737,7 @@ class Qwen38TTNNLMHead:
         self.decode_dram_workers_per_bank = workers
         for tensor, width in zip(weights.lm_head_chunks, weights.lm_head_chunk_sizes):
             validate_dram_sharded_weight(tensor, mesh_device, HIDDEN_SIZE, width, num_workers_per_dram_bank=workers)
+        require_tiles_divide("ttnn/embedding.py LM head decode linear (40 storage cores)", HIDDEN_SIZE // 32, 40)
         chunk_configs = tuple(
             dram_sharded_matmul_configs(
                 mesh_device, HIDDEN_SIZE, width, num_cores=40, num_workers_per_dram_bank=workers

@@ -54,6 +54,7 @@ from loguru import logger
 
 import ttnn
 from models.demos.blackhole.qwen38_flash_next import mrope, vision_splice
+from models.demos.blackhole.qwen38_flash_next.config import DIMS
 from models.demos.blackhole.qwen38_flash_next.tools.qwen38_prefill_driver import (
     CHUNK_PAD_TOKEN_ID,
     Qwen38ChunkPrefill,
@@ -85,10 +86,10 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.layer import (
 from models.demos.blackhole.qwen38_flash_next.ttnn.prefill_dense import MAX_ROW_GROUP_ROWS
 from models.demos.blackhole.qwen38_flash_next.ttnn.model import Qwen38TTNNRoPEInputs
 
-BACKBONE_LAYERS = 48
-PLE_LAYER = 1
-RESIDUAL_BRANCHES = 4
-HIDDEN_SIZE = 2560
+BACKBONE_LAYERS = DIMS.layers
+PLE_LAYER = DIMS.ple_checkpoint_layer
+RESIDUAL_BRANCHES = DIMS.residual_branches
+HIDDEN_SIZE = DIMS.hidden_size
 # T15: image prompts (feature rows) take the streamed path from the same cutoff as text (default on).
 # ``QWEN38_STREAMED_IMAGES=0`` restores VS4's routing: every prompt with feature rows runs the pass-major chunk driver.
 STREAMED_IMAGES_ENV = "QWEN38_STREAMED_IMAGES"

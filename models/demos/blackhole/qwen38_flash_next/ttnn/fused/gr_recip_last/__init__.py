@@ -29,6 +29,7 @@ import ttnn
 from .. import gr_fold, gr_read
 from .. import program as fp
 from ..registry import COMPONENT, FusedKernel, register
+from models.demos.blackhole.qwen38_flash_next.manifests import require_reference_dims
 
 NAME = "gr_recip_last"
 TP_SIZE = gr_fold.TP_SIZE
@@ -257,6 +258,7 @@ def gr_write_read(write_module, read_module, block_output, state):
 
 def _program(residual, norm_scale, down_inject, gathered_stats, normalized, gathered, links):
     """TP4's validated layout: twelve down workers, one per output column tile, each over all four branches."""
+    require_reference_dims("ttnn/fused/gr_recip_last GR front", "12 partial tiles, 5x8 write cores, 40-tile branches")
 
     mesh = residual.device()
     transports = gr_fold.TRANSPORT["partials"][:links]
@@ -472,6 +474,7 @@ def _range_set(x0, y0, x1, y1) -> ttnn.CoreRangeSet:
 
 def _write_cores(mesh, units: int):
     """The gr_write_front write cores (``WRITE_CORES``), one per ``WRITE_UNITS_PER_CORE`` units, x-major."""
+    require_reference_dims("ttnn/fused/gr_recip_last GR front", "12 partial tiles, 5x8 write cores, 40-tile branches")
 
     x0, y0, width, height = WRITE_CORES
     grid = mesh.compute_with_storage_grid_size()
@@ -557,6 +560,7 @@ def _split_program(residual, norm_scale, down_inject, gathered_stats, normalized
     ``write`` (D4, gr_write_front): ``(block_output, old_residual, injection, new_residual)``, the previous GR's write
     on write cores of this program (``_write_kernels``); ``residual`` is then the new residual, which the norm cores
     receive from the write cores instead of reading it."""
+    require_reference_dims("ttnn/fused/gr_recip_last GR front", "12 partial tiles, 5x8 write cores, 40-tile branches")
 
     mesh = residual.device()
     transports = gr_fold.TRANSPORT["partials"][:links]

@@ -19,12 +19,13 @@ import ttnn
 from .. import program as fp
 from ..registry import BITWISE, FusedKernel, GateSpec, register
 from ..shared_expert import gate_partial
+from models.demos.blackhole.qwen38_flash_next.config import DIMS
 
 NAME = "moe_post"
-TOP_K = 10
-HIDDEN = 2560
+TOP_K = DIMS.top_k
+HIDDEN = DIMS.hidden_size
 HIDDEN_TILES = HIDDEN // fp.TILE
-EXPERTS = 512
+EXPERTS = DIMS.num_experts
 EXPERTS_PER_DEVICE = EXPERTS // 4
 OWNER_BYTES = EXPERTS * 2
 ROUTE_PAGE_BYTES = 32 * 64  # 32 staged routing rows at a 64-byte pitch (a DRAM page's own alignment phase)

@@ -14,11 +14,13 @@ from typing import Callable, Iterable
 
 import ttnn
 from models.demos.blackhole.qwen38_flash_next.config import DIMS
+from models.demos.blackhole.qwen38_flash_next.ttnn import grids
 
 Core = tuple[int, int]
 Rect = tuple[int, int, int, int]  # x0, y0, x1, y1 inclusive
 
-STORAGE_CORES: tuple[Core, ...] = tuple((x, 0) for x in range(5))  # the decode linears' activation shard
+# the decode linears' activation shard (grids.MOE_STORAGE_CORES: (0..4, 0) for the first model)
+STORAGE_CORES: tuple[Core, ...] = tuple((x, 0) for x in range(grids.MOE_STORAGE_CORES))
 HIDDEN = DIMS.hidden_size
 _RESERVED: dict[int, frozenset[Core]] = {}
 

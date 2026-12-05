@@ -22,7 +22,7 @@ import torch
 
 import ttnn
 from models.demos.blackhole.qwen38_flash_next.checkpoint import Qwen38Checkpoint
-from models.demos.blackhole.qwen38_flash_next.config import Qwen38Placement
+from models.demos.blackhole.qwen38_flash_next.config import DIMS, Qwen38Placement
 from models.demos.blackhole.qwen38_flash_next.tools.live_decode_construction import prepare_live_decode
 from models.demos.blackhole.qwen38_flash_next.tools.runtime_admission import git_identity, sha256_of
 from models.demos.blackhole.qwen38_flash_next.ttnn.builder import RESIDENT_DEFAULT_QSA_CACHE_CAPACITY, Qwen38TTNNBuilder
@@ -36,8 +36,8 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import (
 )
 from models.demos.blackhole.qwen38_flash_next.ttnn.model import Qwen38TTNNRoPE
 
-HIDDEN_SIZE = 2560
-RESIDUAL_BRANCHES = 4
+HIDDEN_SIZE = DIMS.hidden_size
+RESIDUAL_BRANCHES = DIMS.residual_branches
 # open_partition_b_mesh's parameters (tools/qwen38_chat_session.py) with the second command queue of the MTP form. The
 # 1x1 mesh (QWEN38_TP=1) opens without fabric.
 DEVICE_PARAMS = {

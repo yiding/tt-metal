@@ -14,7 +14,7 @@ import torch
 import ttnn
 from models.demos.blackhole.qwen38_flash_next.checkpoint import INDEX_SHA256, Qwen38Checkpoint
 from models.demos.blackhole.qwen38_flash_next.config import DIMS, Qwen38Placement
-from models.demos.blackhole.qwen38_flash_next.manifests import require_tiles_divide
+from models.demos.blackhole.qwen38_flash_next.ttnn import grids
 from models.demos.blackhole.qwen38_flash_next.tt.model import Qwen38FinalMixerWeights
 from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import (
     MESH_SHAPE,
@@ -295,9 +295,8 @@ class Qwen38TTNNFinalMixer:
         )
         # Decode matmul configs, the GR read pattern: K=2560 over five cores
         # (eight-tile K blocks), K=320 over two cores (five-tile K blocks).
-        require_tiles_divide("ttnn/final_mixer.py decode down linear (5 storage cores)", FLAT_LOCAL_WIDTH // 32, 5)
         self.down_act_memory_config, self.down_program_config = dram_sharded_matmul_configs(
-            mesh_device, FLAT_LOCAL_WIDTH, RESIDUAL_RANK, num_cores=5
+            mesh_device, FLAT_LOCAL_WIDTH, RESIDUAL_RANK, num_cores=grids.FLAT_STORAGE_CORES  # 5: first model
         )
         self.up_act_memory_config, self.up_program_config = dram_sharded_matmul_configs(
             mesh_device, RESIDUAL_RANK, FLAT_LOCAL_WIDTH, num_cores=2

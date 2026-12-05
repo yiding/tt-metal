@@ -21,7 +21,7 @@ import torch
 import ttnn
 from models.demos.blackhole.qwen38_flash_next.checkpoint import INDEX_SHA256, Qwen38Checkpoint
 from models.demos.blackhole.qwen38_flash_next.config import DIMS, Qwen38Placement
-from models.demos.blackhole.qwen38_flash_next.manifests import require_tiles_divide
+from models.demos.blackhole.qwen38_flash_next.ttnn import grids
 from models.demos.blackhole.qwen38_flash_next.tt.gr import Qwen38GatedResidualWeights
 from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import (
     CHUNK_ROW_COUNTS,
@@ -460,9 +460,8 @@ class Qwen38TTNNGatedResidual:
         # Decode matmul configs.  The flat normalized row splits its K=2560
         # over five cores (eight-tile K blocks); the twelve-tile low-rank row
         # splits over two cores (one six-tile K block) for the wide up weight.
-        require_tiles_divide("ttnn/gr.py decode down_inject linear (5 storage cores)", FLAT_LOCAL_WIDTH // 32, 5)
         self.down_inject_act_memory_config, self.down_inject_program_config = dram_sharded_matmul_configs(
-            mesh_device, FLAT_LOCAL_WIDTH, PARTIAL_WIDTH, num_cores=5
+            mesh_device, FLAT_LOCAL_WIDTH, PARTIAL_WIDTH, num_cores=grids.FLAT_STORAGE_CORES  # 5: first model
         )
         self.up_act_memory_config, self.up_program_config = dram_sharded_matmul_configs(
             mesh_device, PARTIAL_WIDTH, FLAT_LOCAL_WIDTH, num_cores=2

@@ -26,6 +26,7 @@ import torch
 from loguru import logger
 
 import ttnn
+from models.demos.blackhole.qwen38_flash_next.config import DIMS
 from models.common.utility_functions import run_for_blackhole
 from models.demos.blackhole.qwen38_flash_next.checkpoint import Qwen38Checkpoint
 from models.demos.blackhole.qwen38_flash_next.tests.helpers.tp_harness import DEVICE_PARAMS, HIDDEN_SIZE, pcc
@@ -129,7 +130,8 @@ def gdn_harness(mesh_device, tmp_path, device_checkpoint_dir):
 @pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
 @pytest.mark.parametrize("device_params", [GDN_DEVICE_PARAMS], indirect=True)
 @pytest.mark.parametrize("projection", ["bf16", "bf8"])
-@pytest.mark.parametrize("layer_index", [0, 46])  # the first and the last GDN layer (layers 3 mod 4 are QSA)
+# the first and the last GDN layer (layers 3 mod 4 are QSA; first model: 0, 46)
+@pytest.mark.parametrize("layer_index", [0, DIMS.layers - 2])
 def test_gdn_tp(gdn_harness, layer_index, projection, pcc_thresholds, record_property):
     harness = gdn_harness
     weights, module, reference = harness.build(layer_index, PROJECTION_DTYPES[projection])

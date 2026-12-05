@@ -34,6 +34,7 @@ import torch
 from loguru import logger
 
 import ttnn
+from models.demos.blackhole.qwen38_flash_next.config import DIMS
 from models.common.utility_functions import run_for_blackhole
 from models.demos.blackhole.qwen38_flash_next.checkpoint import Qwen38Checkpoint
 from models.demos.blackhole.qwen38_flash_next.config import Qwen38Placement
@@ -172,7 +173,7 @@ def qsa_harness(mesh_device, tmp_path, device_checkpoint_dir):
 @pytest.mark.timeout(600)
 @pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
 @pytest.mark.parametrize("device_params", [QSA_DEVICE_PARAMS], indirect=True)
-@pytest.mark.parametrize("layer_index", [3, 47])  # the first and the last QSA layer
+@pytest.mark.parametrize("layer_index", [3, DIMS.layers - 1])  # the first and the last QSA layer (first model: 3, 47)
 def test_qsa_tp(qsa_harness, layer_index, pcc_thresholds):
     harness = qsa_harness
     weights, module = harness.layer(layer_index)

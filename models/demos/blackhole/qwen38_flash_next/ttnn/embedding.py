@@ -38,7 +38,7 @@ from models.demos.blackhole.qwen38_flash_next.checkpoint import (
     Qwen38Checkpoint,
 )
 from models.demos.blackhole.qwen38_flash_next.config import CONFIG_SHA256, DIMS, Qwen38Placement
-from models.demos.blackhole.qwen38_flash_next.manifests import require_tiles_divide
+from models.demos.blackhole.qwen38_flash_next.ttnn import grids
 from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import (
     CHUNK_ROWS,
     MESH_SHAPE,
@@ -1737,10 +1737,13 @@ class Qwen38TTNNLMHead:
         self.decode_dram_workers_per_bank = workers
         for tensor, width in zip(weights.lm_head_chunks, weights.lm_head_chunk_sizes):
             validate_dram_sharded_weight(tensor, mesh_device, HIDDEN_SIZE, width, num_workers_per_dram_bank=workers)
-        require_tiles_divide("ttnn/embedding.py LM head decode linear (40 storage cores)", HIDDEN_SIZE // 32, 40)
         chunk_configs = tuple(
             dram_sharded_matmul_configs(
-                mesh_device, HIDDEN_SIZE, width, num_cores=40, num_workers_per_dram_bank=workers
+                mesh_device,
+                HIDDEN_SIZE,
+                width,
+                num_cores=grids.LM_HEAD_STORAGE_CORES,  # 40 for the first model
+                num_workers_per_dram_bank=workers,
             )
             for width in weights.lm_head_chunk_sizes
         )

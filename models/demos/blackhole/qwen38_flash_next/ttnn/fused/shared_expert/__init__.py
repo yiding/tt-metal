@@ -24,6 +24,7 @@ from models.demos.blackhole.qwen38_flash_next.config import DIMS, tp_size_from_e
 
 from .. import program as fp
 from ..registry import BITWISE, FusedKernel, GateSpec, register
+from ... import grids
 from ...decode_matmul import dram_sharded_matmul_configs, dram_sharded_weight_memory_config
 from models.demos.blackhole.qwen38_flash_next.manifests import require_tiles_divide
 
@@ -35,7 +36,7 @@ LOCAL_INTERMEDIATE = INTERMEDIATE // DEVICES  # 160 at TP4: five tiles, one per 
 GATE_TILES = LOCAL_INTERMEDIATE // fp.TILE
 SCALAR_COLUMN = 2 * LOCAL_INTERMEDIATE  # column 320 of the concatenated output at TP4
 CAT_WIDTH = SCALAR_COLUMN + fp.TILE  # 352 at TP4: gate | up | scalar padded to a tile
-STORAGE_CORES = 5
+STORAGE_CORES = grids.MOE_STORAGE_CORES  # 5 for the first model (the MoE decode linears' storage cores)
 TILES_PER_CORE = GATE_TILES // STORAGE_CORES  # 1 at TP4
 DEFINES = () if TILES_PER_CORE == 1 else (("SHARED_TILES_PER_CORE", str(TILES_PER_CORE)),)
 KERNELS = {name: fp.kernel_source(NAME, f"{name}_shared_eltwise.cpp") for name in ("reader", "compute", "writer")}
@@ -87,7 +88,7 @@ def _require_tp4() -> None:
 
 
 def shared_eltwise_program(gate_up_scalar_ws, intermediate, sigmoid) -> "ttnn.ProgramDescriptor":
-    require_tiles_divide("ttnn/fused/shared_expert (5 storage cores)", GATE_TILES, STORAGE_CORES, what="gate tiles")
+    require_tiles_divide("ttnn/fused/shared_expert (storage cores)", GATE_TILES, STORAGE_CORES, what="gate tiles")
     cores_list = [ttnn.CoreCoord(c, 0) for c in range(STORAGE_CORES)]  # the intermediate shard's storage cores
     cores = ttnn.CoreRangeSet([ttnn.CoreRange(cores_list[0], cores_list[-1])])
     named = [(name, index) for name, index, _dtype, _pages in CBS] + [("gate_tiles", GATE_TILES)]

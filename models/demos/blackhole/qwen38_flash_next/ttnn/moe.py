@@ -33,7 +33,8 @@ from ttnn.operations.ccl import MoEActivationFunction
 import ttnn
 from models.demos.blackhole.qwen38_flash_next.checkpoint import INDEX_SHA256, Qwen38Checkpoint
 from models.demos.blackhole.qwen38_flash_next.config import DIMS, Qwen38Placement
-from models.demos.blackhole.qwen38_flash_next.manifests import require_tiles_divide
+from models.demos.blackhole.qwen38_flash_next.manifests import require_reference_dims
+from models.demos.blackhole.qwen38_flash_next.ttnn import grids
 from models.demos.blackhole.qwen38_flash_next.tt.moe import Qwen38MoEWeights
 from models.demos.blackhole.qwen38_flash_next.ttnn import fused
 from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import (
@@ -809,10 +810,16 @@ SHARED_ROWS_ENV = "QWEN38_MOE_SHARED_ROWS"
 
 def shared_rows_fused(environ=None) -> bool:
     """T10: the row group's shared-expert eltwise glue as one program (``fused/moe_grouped/shared.py``, bitwise);
-    ``QWEN38_MOE_SHARED_ROWS=0`` keeps the op chain."""
+    ``QWEN38_MOE_SHARED_ROWS=0`` keeps the op chain. Only at the reference dims (the program is not proven at
+    another model's): elsewhere the op chain, and an explicit ``1`` raises."""
 
     environ = os.environ if environ is None else environ
-    return environ.get(SHARED_ROWS_ENV, "1").strip() != "0"
+    value = environ.get(SHARED_ROWS_ENV)
+    if not DIMS.manifest.reference_dims:
+        if value is not None and value.strip() == "1":
+            require_reference_dims("ttnn/fused/moe_grouped/shared.py (QWEN38_MOE_SHARED_ROWS=1)")
+        return False
+    return (value or "1").strip() != "0"
 
 
 def add_gated_shared(moe, routed_partial, shared, full_hidden):
@@ -846,8 +853,10 @@ register_routed_rows("moe_grouped", _routed_rows_grouped)
 
 
 # The default routed form per TP: TP2 (the speed target) the grouped form (T2, lab note "2026-11-25 - q38fn moe
-# grouped"), bitwise the moe_compute form; others moe_compute.
-ROUTED_ROWS_DEFAULT: dict[int, str] = {2: "moe_grouped"}
+# grouped"), bitwise the moe_compute form; others moe_compute. A model at other than the reference dims takes
+# moe_compute at every width (moe_grouped's core plan is built for the reference dims; its redesign is pending) and
+# refuses an explicit grouped request.
+ROUTED_ROWS_DEFAULT: dict[int, str] = {2: "moe_grouped"} if DIMS.manifest.reference_dims else {}
 
 
 def routed_rows_impl(environ=None, *, tp: int | None = None) -> Callable[..., Any]:
@@ -859,6 +868,8 @@ def routed_rows_impl(environ=None, *, tp: int | None = None) -> Callable[..., An
     name = (environ.get(ROUTED_ROWS_ENV) or ROUTED_ROWS_DEFAULT.get(tp, "moe_compute")).strip()
     if name not in _ROUTED_ROWS:
         raise ValueError(f"{ROUTED_ROWS_ENV}={name!r} is not one of {sorted(_ROUTED_ROWS)}")
+    if name == "moe_grouped":
+        require_reference_dims(f"ttnn/fused/moe_grouped ({ROUTED_ROWS_ENV}={name})")
     return _ROUTED_ROWS[name]
 
 
@@ -1048,21 +1059,19 @@ class Qwen38TTNNMoE:
         # width-sharded layout the all-gather writes; the router's 16 logit tiles land four per core on four cores, and
         # the shared chain stays on that grid (the down input's 160-column K is one tile per core).
         local_intermediate = LOCAL_INTERMEDIATE_SIZE
-        site = "ttnn/moe.py decode router / shared-expert linears (5 storage cores)"
-        require_tiles_divide(site, HIDDEN_SIZE // 32, 5)
-        require_tiles_divide(site, local_intermediate // 32, 5)
+        cores = grids.MOE_STORAGE_CORES  # the first model's five (x, 0) cores
         self.hidden_act_memory_config, self.router_program_config = dram_sharded_matmul_configs(
-            mesh_device, HIDDEN_SIZE, ROUTED_EXPERTS, num_cores=5
+            mesh_device, HIDDEN_SIZE, ROUTED_EXPERTS, num_cores=cores
         )
         _, self.shared_gate_up_program_config = dram_sharded_matmul_configs(
-            mesh_device, HIDDEN_SIZE, local_intermediate, num_cores=5
+            mesh_device, HIDDEN_SIZE, local_intermediate, num_cores=cores
         )
         self.shared_intermediate_memory_config, self.shared_down_program_config = dram_sharded_matmul_configs(
-            mesh_device, local_intermediate, HIDDEN_SIZE, num_cores=5
+            mesh_device, local_intermediate, HIDDEN_SIZE, num_cores=cores
         )
-        _, self.shared_scalar_program_config = dram_sharded_matmul_configs(mesh_device, HIDDEN_SIZE, 1, num_cores=5)
+        _, self.shared_scalar_program_config = dram_sharded_matmul_configs(mesh_device, HIDDEN_SIZE, 1, num_cores=cores)
         _, self.shared_gate_up_scalar_program_config = dram_sharded_matmul_configs(
-            mesh_device, HIDDEN_SIZE, fused.shared_expert.CAT_WIDTH, num_cores=5
+            mesh_device, HIDDEN_SIZE, fused.shared_expert.CAT_WIDTH, num_cores=cores
         )
         # The gathered hidden lands in the five-core shard the dense linears read; the long chunk gathers its four
         # row tiles interleaved and moves each tile into that shard per linear.

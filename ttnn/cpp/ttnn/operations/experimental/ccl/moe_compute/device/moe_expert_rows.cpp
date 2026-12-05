@@ -62,7 +62,7 @@ constexpr uint32_t kReaderLayerWeightArgs = 5;
 // The bank address of `layer` of prepared weights whose (layer, expert) holds tiles_per_expert tiles per bank.
 uint32_t layer_address(const ttnn::Tensor& weights, uint32_t layer, uint32_t local_experts, uint32_t tiles_per_expert) {
     const uint64_t address = uint64_t{weights.buffer()->address()} +
-                             uint64_t{layer} * local_experts * tiles_per_expert * tt::tile_size(tt::DataFormat::Bfp4_b);
+                             uint64_t{layer} * local_experts * tiles_per_expert * moe_weight_tile_bytes(weights);
     TT_FATAL(
         address <= std::numeric_limits<uint32_t>::max(),
         "moe_compute expert rows: layer {} of the weights at {} B in a bank is past 32 bits",
@@ -124,11 +124,13 @@ void MoEExpertRowsDeviceOperation::validate_on_program_cache_miss(
     TT_FATAL(!refusal.has_value(), "moe_compute expert rows: {}", refusal.value_or(""));
     const auto& w0_w1 = tensor_args.w0_w1_tensor;
     const auto& w2 = tensor_args.w2_tensor;
+    const auto weight_refusal = moe_weight_dtype_refusal(w0_w1, w2);
+    TT_FATAL(!weight_refusal.has_value(), "moe_compute expert rows: {}", weight_refusal.value_or(""));
     TT_FATAL(
-        w0_w1.dtype() == DataType::BFLOAT4_B && w2.dtype() == DataType::BFLOAT4_B,
-        "moe_compute expert rows: weights must be bfloat4_b, got W0/W1 {} and W2 {}",
+        moe_weight_format(w0_w1) == shape.weight_format,
+        "moe_compute expert rows: the weights are {}, the call's shape was planned for {}",
         w0_w1.dtype(),
-        w2.dtype());
+        shape.weight_format);
     const uint32_t indices_page = aligned_page(tensor_args.expert_indices_tensor);
     const uint32_t scores_page = aligned_page(tensor_args.expert_scores_tensor);
     TT_FATAL(
@@ -222,7 +224,7 @@ tt::tt_metal::ProgramDescriptor build_expert_rows_program_descriptor(
     const ttnn::Tensor& rows_tensor = tensor_return_value[0];
     const ttnn::Tensor& table_tensor = tensor_return_value[1];
 
-    const uint32_t weight_tile_bytes = tt::tile_size(tt::DataFormat::Bfp4_b);
+    const uint32_t weight_tile_bytes = shape.weight_tile_bytes();
     const PreparedLayout layout = prepared_layout(hidden_tiles, intermediate_tiles, shape.has_bias, num_shards);
     const auto shards = shard_layouts(hidden_tiles, intermediate_tiles, shape.has_bias, num_shards);
     const uint32_t w0_w1_tiles = prepared_tiles_per_expert(tensor_args.w0_w1_tensor.logical_shape());
@@ -263,7 +265,7 @@ tt::tt_metal::ProgramDescriptor build_expert_rows_program_descriptor(
     };
     const CbSizes& cbs = plan.cbs;
     create_cb(desc, all_set, cb_x, cbs.x_chunks, tt::DataFormat::Float16_b, kTileBytesBf16);
-    create_cb(desc, all_set, cb_w, cbs.weights, tt::DataFormat::Bfp4_b, weight_tile_bytes);
+    create_cb(desc, all_set, cb_w, cbs.weights, shape.weight_format, weight_tile_bytes);
     create_cb(desc, all_set, cb_activated, cbs.activated, tt::DataFormat::Float16_b, kTileBytesBf16);
     create_cb(desc, all_set, cb_intermediate, cbs.intermediate, tt::DataFormat::Float16_b, kTileBytesBf16);
     create_cb(desc, all_set, cb_rows, cbs.rows, tt::DataFormat::Float16_b, kTileBytesBf16);

@@ -12,6 +12,7 @@
 #include <tt-metalium/math.hpp>
 
 #include "kernels/moe_ring_common.h"
+#include "moe_compute_device_operation.hpp"
 #include "moe_compute_program_factory.hpp"
 
 namespace ttnn::experimental::prim::expert_rows_host {
@@ -115,7 +116,7 @@ std::optional<CbSizes> cb_sizes(
     const bool spill = buffering.chunk_tiles < hidden_tiles || buffering.w2_chunk_rows < intermediate_tiles;
     const uint64_t x_chunks =
         uint64_t{buffering.x_slots} * buffering.chunk_tiles * buffering.row_tiles * kTileBytesBf16;
-    const uint64_t weights = uint64_t{buffering.block_slots} * block_tiles * tt::tile_size(tt::DataFormat::Bfp4_b);
+    const uint64_t weights = uint64_t{buffering.block_slots} * block_tiles * shape.weight_tile_bytes();
     const uint64_t activated = uint64_t{kActivatedSlots} * buffering.row_tiles * activated_tiles * kTileBytesBf16;
     const uint64_t intermediate =
         uint64_t{buffering.intermediate_slots} * buffering.row_tiles * intermediate_tiles * kTileBytesBf16;
@@ -518,11 +519,16 @@ PlanOrRefusal plan_expert_rows(
     if (row_tiles == 0) {
         return std::string("zero row tiles per job");
     }
+    // the prepared layout's transaction at the weights' tile size (both paths read the same layout)
+    if (auto refusal =
+            moe_weight_txn_refusal(hidden_tiles, intermediate_tiles, shape.has_bias, num_shards, shape.weight_format)) {
+        return *refusal;
+    }
     const CoreCoord grid = mesh_device->compute_with_storage_grid_size();
     const uint32_t grid_cores = grid.x * grid.y;
     // a read block is kBlockBytes of whole K rows of a column group in as many NoC packets as that takes; one packet
     // per block when the larger block does not fit
-    const uint32_t weight_tile_bytes = tt::tile_size(tt::DataFormat::Bfp4_b);
+    const uint32_t weight_tile_bytes = shape.weight_tile_bytes();
     const uint32_t burst = tt::tt_metal::hal::get_noc_max_burst_size_bytes();
     const uint32_t packet_tiles = burst / weight_tile_bytes;
     std::vector<uint32_t> packet_counts = {std::max(1u, kBlockBytes / burst)};

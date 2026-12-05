@@ -121,7 +121,7 @@ JobCost job_cost(const MoEExpertRowsShape& shape, const ExpertRowsPlan& plan, ui
         }
     }
     const double busiest_bank = *std::max_element(bank_tiles.begin(), bank_tiles.end());
-    per_job.stream_s = busiest_bank * num_shards * tt::tile_size(tt::DataFormat::Bfp4_b) / dram_peak_bytes_per_s(arch);
+    per_job.stream_s = busiest_bank * num_shards * shape.weight_tile_bytes() / dram_peak_bytes_per_s(arch);
     return per_job;
 }
 
@@ -241,14 +241,14 @@ std::optional<std::string> input_layout_refusal(const MoEComputeInputs& tensor_a
         return fmt::format(
             "the expert mapping is {}, expected UINT16", tensor_args.tilize_expert_mapping_tensor.dtype());
     }
+    if (auto refusal = moe_weight_dtype_refusal(tensor_args.matmul_w0_w1_tensor, tensor_args.matmul_w2_tensor)) {
+        return refusal;
+    }
     const std::array<NamedTensor, 2> weights = {{
         {"W0/W1", &tensor_args.matmul_w0_w1_tensor},
         {"W2", &tensor_args.matmul_w2_tensor},
     }};
     for (const auto& [name, tensor] : weights) {
-        if (tensor->dtype() != DataType::BFLOAT4_B) {
-            return fmt::format("the {} weights are {}, expected BFLOAT4_B", name, tensor->dtype());
-        }
         if (tensor->memory_config().memory_layout() != TensorMemoryLayout::HEIGHT_SHARDED) {
             return fmt::format(
                 "the {} weights are {}, expected HEIGHT_SHARDED", name, tensor->memory_config().memory_layout());
@@ -273,6 +273,7 @@ MoEExpertRowsShape expert_rows_shape(
     shape.index_page_bytes = aligned_page(tensor_args.tilize_expert_indices_tensor);
     shape.mapping_page_bytes = aligned_page(tensor_args.tilize_expert_mapping_tensor);
     shape.has_bias = args.has_bias;
+    shape.weight_format = moe_weight_format(tensor_args.matmul_w0_w1_tensor);
     return shape;
 }
 

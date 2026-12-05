@@ -50,6 +50,44 @@ uint32_t moe_compute_ring_max_tokens(const MoEComputeParams& args) {
     return detail::TOKEN_SIZE * args.num_data_parallel_cores * args.num_token_parallel_cores;
 }
 
+std::optional<std::string> moe_weight_dtype_refusal(const ttnn::Tensor& w0_w1, const ttnn::Tensor& w2) {
+    if (w0_w1.dtype() != w2.dtype()) {
+        return fmt::format(
+            "the W0/W1 and W2 weights must share one dtype, got W0/W1 {} and W2 {}", w0_w1.dtype(), w2.dtype());
+    }
+    if (w0_w1.dtype() != tt::tt_metal::DataType::BFLOAT4_B && w0_w1.dtype() != tt::tt_metal::DataType::BFLOAT8_B) {
+        return fmt::format("the weights are {}, expected BFLOAT4_B or BFLOAT8_B", w0_w1.dtype());
+    }
+    return std::nullopt;
+}
+
+tt::DataFormat moe_weight_format(const ttnn::Tensor& weights) {
+    return tt::tt_metal::datatype_to_dataformat_converter(weights.dtype());
+}
+
+uint32_t moe_weight_tile_bytes(const ttnn::Tensor& weights) { return tt::tile_size(moe_weight_format(weights)); }
+
+std::optional<std::string> moe_weight_txn_refusal(
+    uint32_t hidden_tiles,
+    uint32_t intermediate_tiles,
+    bool has_bias,
+    uint32_t num_cores,
+    tt::DataFormat weight_format) {
+    const uint32_t tiles_per_txn =
+        moe_ring::tiles_per_txn_for_shape(hidden_tiles, intermediate_tiles, has_bias, num_cores);
+    const uint32_t weight_tile_bytes = tt::tile_size(weight_format);
+    const uint32_t burst = tt::tt_metal::hal::get_noc_max_burst_size_bytes();
+    if (tiles_per_txn * weight_tile_bytes > burst) {
+        return fmt::format(
+            "a weight transaction of {} {} tiles ({} B) does not fit one {} B NoC packet",
+            tiles_per_txn,
+            weight_format,
+            tiles_per_txn * weight_tile_bytes,
+            burst);
+    }
+    return std::nullopt;
+}
+
 void MoEComputeDeviceOperation::validate_on_program_cache_hit(
     const operation_attributes_t& args, const tensor_args_t& tensor_args) {
     validate_on_program_cache_miss(args, tensor_args);
@@ -58,6 +96,19 @@ void MoEComputeDeviceOperation::validate_on_program_cache_hit(
 void MoEComputeDeviceOperation::validate_on_program_cache_miss(
     const operation_attributes_t& args, const tensor_args_t& tensor_args) {
     validate_call(args, tensor_args);
+
+    // dm0 reads each weight transaction as one NoC packet: the shape's transaction must fit one at the weights' tile
+    // size (moe_weight_txn_refusal).
+    {
+        constexpr uint32_t tile_w = tt::constants::TILE_WIDTH;
+        const auto txn_refusal = moe_weight_txn_refusal(
+            tensor_args.tilize_input_tensor.logical_shape()[-1] / tile_w,
+            args.intermediate_size / tile_w,
+            args.has_bias,
+            args.bh_ring_size,
+            moe_weight_format(tensor_args.matmul_w0_w1_tensor));
+        TT_FATAL(!txn_refusal.has_value(), "moe_compute: {}", txn_refusal.value_or(""));
+    }
 
     // The ring program stages every output token in the shared L1 buffer of the combine cores (TOKEN_SIZE rows per
     // token-parallel x data-parallel core), so it takes at most that many tokens. The expert rows path writes its rows
@@ -102,6 +153,8 @@ void MoEComputeDeviceOperation::validate_call(const operation_attributes_t& args
         rank_of(tensor_args.tilize_expert_mapping_tensor) == 2,
         "tilize_expert_mapping_tensor must be rank 2 ([num_devices, experts]); got rank {}",
         rank_of(tensor_args.tilize_expert_mapping_tensor));
+    const auto weight_refusal = moe_weight_dtype_refusal(tensor_args.matmul_w0_w1_tensor, tensor_args.matmul_w2_tensor);
+    TT_FATAL(!weight_refusal.has_value(), "moe_compute: {}", weight_refusal.value_or(""));
     TT_FATAL(
         rank_of(tensor_args.matmul_w0_w1_tensor) == 6,
         "matmul_w0_w1_tensor must be rank 6 ([num_cores, L, E, groups_per_core, K, 4*TILE_SIZE]); got rank {}",

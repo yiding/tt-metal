@@ -17,6 +17,7 @@
 #include <tt-metalium/constants.hpp>
 #include <tt-metalium/core_coord.hpp>
 #include <tt-metalium/program_descriptors.hpp>
+#include <tt-metalium/tt_backend_api_types.hpp>
 #include <tt-metalium/workload_descriptor.hpp>
 
 #include "moe_compute_device_operation_types.hpp"
@@ -38,10 +39,12 @@ struct MoEExpertRowsShape {
     uint32_t index_page_bytes = 0;    // aligned page of the indices / scores tensors (one token's top-k)
     uint32_t mapping_page_bytes = 0;  // aligned page of the expert mapping tensor (one device's row)
     bool has_bias = false;
+    tt::DataFormat weight_format = tt::DataFormat::Bfp4_b;  // the weights' dtype: Bfp4_b or Bfp8_b
 
     uint32_t hidden_tiles() const { return hidden_size / tt::constants::TILE_WIDTH; }
     uint32_t intermediate_tiles() const { return intermediate_size / tt::constants::TILE_WIDTH; }
     uint32_t bias_rows() const { return has_bias ? 1 : 0; }  // the prepared weights' bias K row
+    uint32_t weight_tile_bytes() const { return tt::tile_size(weight_format); }
 };
 
 struct MoEExpertRowsParams {
@@ -59,7 +62,7 @@ struct MoEExpertRowsParams {
     auto attributes() const {
         using ttsl::reflection::Attribute;
         std::vector<std::tuple<std::string, Attribute>> attrs;
-        attrs.reserve(18);
+        attrs.reserve(19);
         attrs.emplace_back("hidden_size", shape.hidden_size);
         attrs.emplace_back("intermediate_size", shape.intermediate_size);
         attrs.emplace_back("local_experts", shape.local_experts);
@@ -70,6 +73,7 @@ struct MoEExpertRowsParams {
         attrs.emplace_back("index_page_bytes", shape.index_page_bytes);
         attrs.emplace_back("mapping_page_bytes", shape.mapping_page_bytes);
         attrs.emplace_back("has_bias", shape.has_bias);
+        attrs.emplace_back("weight_format", static_cast<uint32_t>(shape.weight_format));
         attrs.emplace_back("layer_id", layer_id);
         attrs.emplace_back("cluster_axis", cluster_axis);
         attrs.emplace_back("cb_budget", cb_budget);

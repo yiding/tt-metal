@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <string>
 #include <variant>
 
 #include "hostdevcommon/config.hpp"
@@ -21,6 +22,24 @@ namespace ttnn::experimental::prim {
 // The most tokens one call of the ring program takes: TOKEN_SIZE x data-parallel x token-parallel cores, the rows of
 // the combine cores' shared L1 buffer. The expert rows path takes more (its rows go to DRAM).
 uint32_t moe_compute_ring_max_tokens(const MoEComputeParams& args);
+
+// The expert weights' dtype rule of both paths: W0/W1 and W2 share one dtype, BFLOAT4_B or BFLOAT8_B. The first rule
+// the two tensors break, with their dtypes, or nullopt.
+std::optional<std::string> moe_weight_dtype_refusal(const ttnn::Tensor& w0_w1, const ttnn::Tensor& w2);
+
+// The circular-buffer format of the expert weights (Bfp4_b or Bfp8_b) and its tile bytes: the weights' dtype.
+tt::DataFormat moe_weight_format(const ttnn::Tensor& weights);
+uint32_t moe_weight_tile_bytes(const ttnn::Tensor& weights);
+
+// The shape's weight transaction (moe_ring::tiles_per_txn_for_shape, which does not depend on the dtype, so the
+// prepared layout does not either) must fit one NoC packet at the weights' tile size: BFLOAT8_B is refused at the
+// 20-tile shape (20 x 1088 B > 16 KB). Both paths read that layout. The reason, or nullopt.
+std::optional<std::string> moe_weight_txn_refusal(
+    uint32_t hidden_tiles,
+    uint32_t intermediate_tiles,
+    bool has_bias,
+    uint32_t num_cores,
+    tt::DataFormat weight_format);
 
 struct MoEComputeDeviceOperation {
     using operation_attributes_t = MoEComputeParams;

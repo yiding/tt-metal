@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "moe_compute_program_factory.hpp"
+#include "moe_compute_device_operation.hpp"
 #include "moe_compute_device_operation_types.hpp"
 
 #include "ttnn/global_semaphore.hpp"
@@ -414,8 +415,12 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
         matmul_num_cores);
     const uint32_t a2a_cb_pages = moe_ring::a2a_exchange_tiles(intermediate_tiles, matmul_num_cores);
 
+    // The weights' format (BFP4 or BFP8, validate_call): the weight CB's format and tile size, from which dm0 and dm1
+    // take their tile bytes.
+    const tt::DataFormat weight_format = moe_weight_format(matmul_w0_w1_tensor);
     // Per-shape DRAM transaction size of both weight streams (moe_ring::tiles_per_txn_for_shape: 14 tiles, or 20
-    // for the 2560/640 expert on the 8-bank ring), passed to the kernels as the "tiles_per_txn" compile arg.
+    // for the 2560/640 expert on the 8-bank ring, BFP4 only: moe_weight_txn_refusal), passed to the kernels as the
+    // "tiles_per_txn" compile arg.
     const uint32_t weight_tiles_per_txn =
         moe_ring::tiles_per_txn_for_shape(hidden_tiles, intermediate_tiles, args.has_bias, matmul_num_cores);
     const uint32_t weight_tiles_per_block = moe_ring::W0_W1_TXNS_PER_BLOCK * weight_tiles_per_txn;
@@ -802,7 +807,7 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
         | Name           | CB Index     | Dtype     | Tile? | Tiles/CB  | DS  | GPT | Remarks                    |
         ----------------------------------------------------------------------------------------------------------
         | cb_s2c_in      | CBIndex::c_0 | Float16_b | true  | (shared)  | 448 | 180 | Shared output buf          |
-        | cb_r2c_w0      | CBIndex::c_3 | Bfp4_b    | true  | slots*2*t |  84 |  84 | 3 blocks W0/W1 + W2 (txn=  |
+        | cb_r2c_w0      | CBIndex::c_3 | Bfp4/8_b  | true  | slots*2*t |  84 |  84 | 3 blocks W0/W1 + W2 (txn=  |
         |                |              |           |       |           |     |     | 14 tiles; 20 -> 3 x 40)    |
         | cb_c2w_rdy     | CBIndex::c_4 | Float32   | false | 1         |   — |   — | Compute->writer ready      |
         | cb_w2c_rdy     | CBIndex::c_5 | Float32   | false | 1         |   — |   — | Writer->compute ready      |
@@ -820,7 +825,7 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
         // whole blocks so the ring buffer wraps on a block boundary.
         {"cb_r2c_w0",
          tt::CBIndex::c_3,
-         tt::DataFormat::Bfp4_b,
+         weight_format,
          true,
          moe_ring::weight_cb_slots(weight_tiles_per_txn) * weight_tiles_per_block},
         {"cb_c2w_rdy", tt::CBIndex::c_4, tt::DataFormat::Float32, false, 1},

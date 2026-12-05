@@ -3823,9 +3823,7 @@ class Qwen38TTNNMTPChain:
         if not self.records:
             raise RuntimeError("bootstrap the chain first")
         if self._prelaunched is not None:
-            tokens, segments, resumed_form, plan, pending = self._prelaunched
-            self._prelaunched = None
-            return self._finish_pass(tokens, segments, resumed=(resumed_form, plan, pending))
+            return self._resume_prelaunched()
         self._require_room()
         segments: dict[str, int] = {}
         tokens = self.next_tokens
@@ -3849,6 +3847,13 @@ class Qwen38TTNNMTPChain:
         if self.commit_queue is not None:
             self._timed(segments, "commit_wait", self.commit_queue.wait_committed)  # the verify's fence
         return self._finish_pass(tokens, segments)
+
+    def _resume_prelaunched(self) -> Qwen38TTNNMTPPassRecord:
+        """D42: :meth:`step` after :meth:`prelaunch`: the rest of the pass from the prelaunched launch's cut."""
+
+        tokens, segments, resumed_form, plan, pending = self._prelaunched
+        self._prelaunched = None
+        return self._finish_pass(tokens, segments, resumed=(resumed_form, plan, pending))
 
     @property
     def prelaunched(self) -> bool:

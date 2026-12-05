@@ -25,7 +25,7 @@ from models.demos.blackhole.qwen38_flash_next.checkpoint import (
     INDEX_SHA256,
     Qwen38Checkpoint,
 )
-from models.demos.blackhole.qwen38_flash_next.config import CONFIG_SHA256, Qwen38Placement
+from models.demos.blackhole.qwen38_flash_next.config import CONFIG_SHA256, DIMS, Qwen38Placement
 from models.demos.blackhole.qwen38_flash_next.ttnn.bf4 import Qwen38BF4Cache
 from models.demos.blackhole.qwen38_flash_next.ttnn.builder import (
     BACKBONE_LAYERS,
@@ -228,6 +228,14 @@ def missing_bf4_layers(builder: Qwen38TTNNBuilder) -> tuple[tuple[str, int], ...
     return tuple(slot for slot in EXPECTED_SLOTS if builder.bf4_cache.verify_layer(*slot) is None)
 
 
+def _expert_backend():
+    if DIMS.manifest.reference_dims:
+        return hybrid_expert_backend
+    from models.demos.blackhole.qwen38_flash_next.ttnn.resident_experts import resident_expert_backend
+
+    return resident_expert_backend
+
+
 def construct_live_decode(
     prepared: Qwen38PreparedLiveDecode,
     *,
@@ -262,8 +270,9 @@ def construct_live_decode(
         collective_topology=collective_topology,
         expert_residency=prepared.expert_residency,
         qsa_cache_capacity=prepared.qsa_cache_capacity,
-        # TP1 / TP2: the BF4 group cache with the per-layer residency map and the CPU-offloaded layers (ttnn/hybrid.py)
-        expert_backend=None if TP_SIZE == 4 else hybrid_expert_backend,
+        # TP1 / TP2: the BF4 group cache with the per-layer residency map and the CPU-offloaded layers (ttnn/hybrid.py);
+        # a model at other dims keeps every layer resident (ttnn/resident_experts.py)
+        expert_backend=None if TP_SIZE == 4 else _expert_backend(),
     )
     _mark(marker, "after-live-builder-construction")
     if TP_SIZE != 4:
@@ -272,7 +281,8 @@ def construct_live_decode(
         experts = builder.expert_streamer
         _mark(marker, "before-bf4-group-cache-admission")
         admission = experts.cache.admit_converted_bytes(prepared.checkpoint, namespace="backbone", layer_index=0)
-        _mark(marker, f"after-bf4-group-cache-admission-expert-{admission['expert']}-{admission['seconds']}s")
+        which = admission.get("expert", admission.get("group"))
+        _mark(marker, f"after-bf4-group-cache-admission-expert-{which}-{admission['seconds']}s")
         return Qwen38LiveDecodeConstruction(
             prepared=prepared,
             builder=builder,

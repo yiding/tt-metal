@@ -214,7 +214,7 @@ def test_first_model_cache_layout_unchanged_static():
 
     first = manifests.QWEN38_FLASH_NEXT
     root = Path("/data/models/qwen38-cache")
-    assert cache_layout(root, "c32768-p150-x2-tp2") == {
+    assert cache_layout(root, "c32768-p150-x2-tp2", first) == {
         "component_cache_root": root / "caches/c32768-p150-x2-tp2/components",
         "routed_bf4_scratch_root": root / "caches/bf4-experts",
         "model_io_cache_root": root / "caches/c32768-p150-x2-tp2/model-io",

@@ -28,7 +28,6 @@ from models.demos.blackhole.qwen38_flash_next.config import DIMS, tp_size_from_e
 
 from .. import program as fp
 from ..registry import BITWISE, FusedKernel, register
-from models.demos.blackhole.qwen38_flash_next.manifests import require_reference_dims
 
 NAME = "gr_rows"
 TP_SIZE = tp_size_from_env()
@@ -48,13 +47,16 @@ KERNELS = {
 WS_BATCH = 8  # residual tiles per reader push
 STATS_TILES = TP_SIZE  # gathered statistics tiles per (row tile, branch)
 RANK = DIMS.residual_rank
-PARTIAL_WIDTH = 384  # down + injection columns: rank, the injection tile, a zero tile
+PARTIAL_WIDTH = RANK + 2 * TILE  # down + injection columns: rank, the injection tile, a zero tile (384 at the first
+# model, gr.PARTIAL_WIDTH)
 PARTIAL_TILES = PARTIAL_WIDTH // TILE
 EPS = 1e-6
 MB_MAX = 6  # most row tiles per sub-block (the weight block's reuse; L1)
 ND_K_BLOCK = 8  # K tiles per norm_down block (inside one branch)
 ND_NBLOCK = 4  # tiles per normalize block (gr_slab.norm's)
-ND_SUB_W = 4  # matmul N subblock (four fp32 dest tiles)
+# matmul N subblock (four fp32 dest tiles; two where four do not divide the partial row: every output tile sums its
+# own K sequence, so the subblock width does not change any value)
+ND_SUB_W = 4 if PARTIAL_TILES % 4 == 0 else 2
 LG_GROUP = 4  # output columns per lowrank_gate column group (the up matmul's N subblock)
 INJECT_TILE = RANK // TILE
 SEM_FREE, SEM_LANDED = 0, 1  # the column's weight-sharing counters (kernels/column.h)
@@ -67,8 +69,6 @@ def _column_plan(mesh, row_tiles: int, reserve: int = 0):
     too: a grid column streams one weight sequence, kernels/column.h). Returns (cores, mb, sub_blocks, column cores,
     [(core, first row tile, row tiles, column runtime args)]); with ``reserve`` the cores and column cores are
     {height: CoreRangeSet} of the columns of each height, and the reserved cores follow as a sixth element."""
-    require_reference_dims("ttnn/fused/gr_rows GR front", "12-tile partial row and its matmul subblocks")
-
     import math
 
     grid = mesh.compute_with_storage_grid_size()

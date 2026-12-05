@@ -160,6 +160,10 @@ _FIRST_GRIDS = {
     "ttnn.fused.qsa_prefill:REFERENCE_LOCAL_HEADS": "12",
     "ttnn.moe:ROUTED_ROWS_DEFAULT": "{2: 'moe_grouped'}",
     "ttnn.moe:ROUTED_EXPERT_DTYPES": "tuple(DataType.BFLOAT4_B)",
+    # gr_rows' partial row (rank + injection + zero tile) and its norm_down N subblock, derived from the rank
+    "ttnn.fused.gr_rows:PARTIAL_WIDTH": "384",
+    "ttnn.fused.gr_rows:PARTIAL_TILES": "12",
+    "ttnn.fused.gr_rows:ND_SUB_W": "4",
     # the chain-open layer counts (chat session target-graph check, resident cache loads, GDN state count)
     "tools.qwen38_chat_session:TARGET_LAYERS": "48",
     "tools.qwen38_chat_session:GDN_LAYERS": "36",
@@ -188,6 +192,9 @@ SECOND_MODEL_GRIDS_TP2 = {
     "ttnn.qsa:QUERY_HEADS_PER_DEVICE": "8",
     "ttnn.moe:ROUTED_ROWS_DEFAULT": "{}",
     "ttnn.moe:ROUTED_EXPERT_DTYPES": "tuple(DataType.BFLOAT4_B, DataType.BFLOAT8_B)",
+    "ttnn.fused.gr_rows:PARTIAL_WIDTH": "320",
+    "ttnn.fused.gr_rows:PARTIAL_TILES": "10",
+    "ttnn.fused.gr_rows:ND_SUB_W": "2",
     "tools.qwen38_chat_session:TARGET_LAYERS": "40",
     "tools.qwen38_chat_session:GDN_LAYERS": "30",
     "tools.resident_decode:EXPECTED_CACHE_LOADS": "40",

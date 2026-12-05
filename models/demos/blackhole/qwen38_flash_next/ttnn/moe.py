@@ -885,8 +885,9 @@ def routed_rows_impl(environ=None, *, tp: int | None = None) -> Callable[..., An
     name = (environ.get(ROUTED_ROWS_ENV) or ROUTED_ROWS_DEFAULT.get(tp, "moe_compute")).strip()
     if name not in _ROUTED_ROWS:
         raise ValueError(f"{ROUTED_ROWS_ENV}={name!r} is not one of {sorted(_ROUTED_ROWS)}")
-    if name == "moe_grouped":
-        require_reference_dims(f"ttnn/fused/moe_grouped ({ROUTED_ROWS_ENV}={name})")
+    if name == "moe_grouped" and not DIMS.manifest.reference_dims and tp != 2:
+        # another model's core plan (8-core columns) is proven at TP2 only
+        raise ValueError(f"{ROUTED_ROWS_ENV}={name} is proven at TP2 only for {DIMS.key}, not TP{tp}")
     return _ROUTED_ROWS[name]
 
 

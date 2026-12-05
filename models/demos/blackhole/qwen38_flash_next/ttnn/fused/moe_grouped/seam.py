@@ -60,10 +60,12 @@ def routed_rows(moe, full_hidden, routing, packed_w0_w1, packed_w2, slabs, share
     from ... import moe as moe_module
 
     rows = int(routing.rows)
-    if rows < int(os.environ.get(MIN_ROWS_ENV, MIN_ROWS)) or rows % 32:
+    small = rows < int(os.environ.get(MIN_ROWS_ENV, MIN_ROWS)) or rows % 32
+    slots = None if small else moe._expert_slots(packed_w0_w1, packed_w2)
+    # the grouped GEMM reads BF4 tiles (LoFi, moe_compute's BF4 call); BF8 experts (second model) keep moe_compute
+    if small or any(w.dtype != ttnn.bfloat4_b for pair in slots for w in pair):
         partial = moe_module.routed_rows_moe_compute(moe, full_hidden, routing, packed_w0_w1, packed_w2, slabs)
         return partial if shared is None else moe_module.add_gated_shared(moe, partial, shared, full_hidden)
-    slots = moe._expert_slots(packed_w0_w1, packed_w2)
     w01 = [w for w, _ in slots]
     w2 = [w for _, w in slots]
     slot_width = int(w01[0].shape[2])

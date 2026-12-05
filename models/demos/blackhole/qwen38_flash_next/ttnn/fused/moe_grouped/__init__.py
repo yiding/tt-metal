@@ -8,7 +8,8 @@ Replaces moe_compute on the prefill path (moe_compute itself is untouched and ke
 1. dispatch: the row group's owned (token, slot) pairs sorted by local expert (token order inside an expert), each
    expert's rows starting at a row tile; the x rows gathered and tilized in that order (``x_sorted``); the
    (token, slot) -> sorted row map; per grid column a job list (expert, first row tile, rows);
-2. ``grouped_gemm`` (this module's program): each grid column of 10 cores computes one expert at a time over all of
+2. ``grouped_gemm`` (this module's program): each grid column of ``COLUMN_CORES`` cores (10 at the first model, 8 at
+   the second) computes one expert at a time over all of
    its row tiles, so every expert's BF4 weights (moe_compute's ring layout, read in place) are read once per row group;
    gate/up, moe_compute's activation, down: each output row bit for bit moe_compute's;
 3. combine: moe_slab_reduce's MAC chain over the sorted rows.
@@ -29,7 +30,6 @@ import ttnn
 from .. import program as fp
 from . import layout
 from models.demos.blackhole.qwen38_flash_next.config import DIMS
-from models.demos.blackhole.qwen38_flash_next.manifests import require_reference_dims
 
 NAME = "moe_grouped"
 SITE = "ttnn/fused/moe_grouped core plan"
@@ -39,8 +39,8 @@ TOP_K = DIMS.top_k
 HIDDEN_TILES = HIDDEN // fp.TILE
 INTER_TILES = INTERMEDIATE // fp.TILE
 COLUMN_CORES = layout.COLUMN_CORES
-W01_CORE_TILES = 320  # per core per expert: 4 tiles per K row x 80 K rows
-W2_CORE_TILES = 160  # 8 output tiles x 20 K rows
+W01_CORE_TILES = layout.GATE_UP_CORE_WIDTH * HIDDEN_TILES  # per core per expert: 4 tiles per K row x 80 K rows
+W2_CORE_TILES = layout.DOWN_CORE_WIDTH * INTER_TILES  # 8 output tiles x 20 K rows
 ACT_TILES = 2
 OUT_TILES = 8
 BF4_TILE = fp.TILE_BYTES[ttnn.bfloat4_b]
@@ -164,8 +164,6 @@ def geometry(rows: int, *, local_experts: int, columns: int, cap_rows: int | Non
     """The dispatch geometry of a row group. A pass is planned on the bound ``ceil(owned / 32) + local_experts`` of its
     row tiles; ``n`` tokens own at most ``10 n`` pairs, so a closed pass holds at least ``m`` chunks and
     ``max_passes`` passes cover any routing."""
-    require_reference_dims(SITE)
-
     if rows % 32:
         raise ValueError(f"moe_grouped row groups are whole row tiles, got {rows} rows")
     chunk = 32 * -(-rows // (32 * cores))
@@ -269,13 +267,15 @@ def grouped_gemm_program(
     hidden_rm, sorted_tokens, schedule, out_sorted, w01_slots, w2_slots, *, slot_width: int, pass_index: int = 0,
     cap_tiles: int = 0
 ):
-    require_reference_dims(SITE, "one expert per 10-core column, 20-tile intermediate as 8 full + 2 half groups")
     mesh = hidden_rm.device()
     grid = mesh.compute_with_storage_grid_size()
-    if grid.y != COLUMN_CORES:
+    if grid.y < COLUMN_CORES:
         raise ValueError(f"moe_grouped needs grid columns of {COLUMN_CORES} cores, got {grid.x}x{grid.y}")
     columns = grid.x
-    cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(columns - 1, grid.y - 1))])
+    # one expert per grid column of COLUMN_CORES cores (rows 0..COLUMN_CORES - 1: the whole 10-row column at the
+    # first model, 8 of its rows at the second)
+    cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(columns - 1, COLUMN_CORES - 1))])
+    w01_run_tiles, w2_run_tiles = layout.run_tiles()
     plans = layout.core_plan()
     w01_addr = [t.buffer_address() for t in w01_slots] + [0] * (2 - len(w01_slots))
     w2_addr = [t.buffer_address() for t in w2_slots] + [0] * (2 - len(w2_slots))
@@ -288,8 +288,8 @@ def grouped_gemm_program(
         ("intermediate_tiles", INTER_TILES),
         ("w01_tiles", W01_CORE_TILES),
         ("w2_tiles", W2_CORE_TILES),
-        ("w01_expert_tiles", layout.W01_RUN_TILES),
-        ("w2_expert_tiles", layout.W2_RUN_TILES),
+        ("w01_expert_tiles", w01_run_tiles),
+        ("w2_expert_tiles", w2_run_tiles),
         ("sched_page_bytes", SCHED_PAGE_BYTES),
         ("ring", layout.RING),
         ("act_tiles", ACT_TILES),

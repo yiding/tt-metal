@@ -14,11 +14,14 @@ from models.demos.blackhole.qwen38_flash_next.ttnn import moe as moe_module
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import moe_grouped as mg
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused.moe_grouped import layout
 
-TOP_K = 10
+# the active model's routing (first model: top-10 of 512 experts, 256 per device at TP2)
+TOP_K = mg.TOP_K
+EXPERTS = mg.EXPERTS
+LOCAL = EXPERTS // 2
 
 
 def _owner(first: int, count: int) -> np.ndarray:
-    owner = np.zeros(512, dtype=np.int64)
+    owner = np.zeros(EXPERTS, dtype=np.int64)
     owner[first : first + count] = 1
     return owner
 
@@ -39,24 +42,24 @@ def test_core_plan_covers_every_column_once_no_device() -> None:
 
 @pytest.mark.parametrize("rows", [4096, 8192, 16384])
 def test_geometry_bounds_the_passes_for_any_routing_no_device(rows: int) -> None:
-    geo = mg.geometry(rows, local_experts=256, columns=11)
+    geo = mg.geometry(rows, local_experts=LOCAL, columns=11)
     assert geo.chunk % 32 == 0 and geo.cores <= mg.DISPATCH_CORES and geo.cores * geo.chunk >= rows
-    # every slot local: ten pairs per token, the worst case
-    worst = mg.host_dispatch_passes(_routing(rows, 256, 1), _owner(0, 256), geo)
+    # every slot local: TOP_K pairs per token, the worst case
+    worst = mg.host_dispatch_passes(_routing(rows, LOCAL, 1), _owner(0, LOCAL), geo)
     assert 1 < len(worst.row_tiles) <= geo.max_passes
     assert all(t <= geo.cap_tiles for t in worst.row_tiles)
     # every token routed to this device's half: one pass
-    half = mg.host_dispatch_passes(_routing(rows, 512, 2), _owner(0, 256), geo)
+    half = mg.host_dispatch_passes(_routing(rows, EXPERTS, 2), _owner(0, LOCAL), geo)
     assert len(half.row_tiles) == 1
 
 
 def test_single_pass_matches_host_dispatch_no_device() -> None:
     rows = 4096
-    idx = _routing(rows, 512, 3)
-    geo = mg.geometry(rows, local_experts=256, columns=11)
-    passes = mg.host_dispatch_passes(idx, _owner(256, 256), geo)  # device 1's experts
-    local = np.where((idx >= 256) & (idx < 512), idx - 256, -1)
-    one = mg.host_dispatch(local, first_expert=0, local_experts=256, columns=11)
+    idx = _routing(rows, EXPERTS, 3)
+    geo = mg.geometry(rows, local_experts=LOCAL, columns=11)
+    passes = mg.host_dispatch_passes(idx, _owner(LOCAL, LOCAL), geo)  # device 1's experts
+    local = np.where((idx >= LOCAL) & (idx < EXPERTS), idx - LOCAL, -1)
+    one = mg.host_dispatch(local, first_expert=0, local_experts=LOCAL, columns=11)
     assert passes.row_tiles == [one.row_tiles]
     assert np.array_equal(passes.row_map[:, :TOP_K], np.where(one.row_map >= 0, one.row_map, mg.UNOWNED))
     assert np.array_equal(passes.schedule[:11], one.schedule)

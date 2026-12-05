@@ -149,6 +149,18 @@ class Qwen38TPHarness:
             runtime_sha256=sha256_of(extension),
             physical_ids=self.contract.physical_ids,
         )
+        # TP1 / TP2: the expert backend the serving chain uses (the hybrid owner over the BF4 pair / group cache; a
+        # model at other than the reference dims its own cache, all resident: ttnn/resident_experts.py), with only
+        # this layer placed on device
+        backend = None
+        if not DIMS.manifest.reference_dims:
+            from models.demos.blackhole.qwen38_flash_next.ttnn.resident_experts import resident_expert_backend
+
+            backend = resident_expert_backend
+        elif MESH_SHAPE[1] != 4:
+            from models.demos.blackhole.qwen38_flash_next.ttnn.hybrid import hybrid_expert_backend
+
+            backend = hybrid_expert_backend
         builder = Qwen38TTNNBuilder(
             checkpoint=prepared.checkpoint,
             placement=prepared.placement,
@@ -159,13 +171,34 @@ class Qwen38TPHarness:
             collective_topology=self.topology,
             expert_residency="streamed",
             qsa_cache_capacity=prepared.qsa_cache_capacity,
+            expert_backend=backend,
         )
+        if backend is not None:
+            self.place_resident_layers(builder, (layer_index,))
+            return builder, builder.build_backbone_layer(layer_index)
         if builder.bf4_cache.verify_layer("backbone", layer_index) is None:
             pytest.skip(
                 f"BF4 expert layer {layer_index} is not in the cache under {self.caches / 'bf4-experts'}; "
                 "the chat server converts it on its first start"
             )
         return builder, builder.build_backbone_layer(layer_index)
+
+    @staticmethod
+    def place_resident_layers(builder, layers, *, mtp: bool = False) -> None:
+        """Place only ``layers`` (flat MoE numbers) of the expert owner (all-resident or hybrid), nothing offloaded: a
+        unit test's subset of the plan."""
+
+        from dataclasses import replace
+
+        from models.demos.blackhole.qwen38_flash_next.ttnn import resident_experts
+
+        owner = builder.expert_streamer
+        if mtp:
+            owner.require_mtp_layer()
+        plan = resident_experts.plan_all_resident(
+            free_bytes_per_device=1 << 62, layer_bytes_per_device=1, workspace_bytes_per_device=0, mtp=mtp
+        )
+        owner.place(replace(plan, resident=tuple(layers), source="test-subset"))
 
 
 # Transfers and checks of the fused-kernel device tests (test_*_device.py).

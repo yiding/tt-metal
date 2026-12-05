@@ -816,9 +816,20 @@ class Qwen38TTNNBuilder:
         expert_backend: ExpertBackend | None = None,
     ) -> None:
         # The routed BF4 converter and its caches (ttnn/bf4.py, ttnn/bf4_pack.py) keep the first model's literals:
-        # their source bytes are part of that model's cache identity, so they are re-parameterized only with a
-        # versioned identity.
-        require_reference_dims("ttnn.builder.Qwen38TTNNBuilder", "routed BF4 converter / cache layout (bf4, bf4_pack)")
+        # their source bytes are part of that model's cache identity. A model at other dims takes its experts from its
+        # own cache (ttnn/model_experts.py), all resident at TP2 (ttnn/resident_experts.py), and nothing else.
+        if not DIMS.manifest.reference_dims:
+            from models.demos.blackhole.qwen38_flash_next.ttnn.resident_experts import (
+                RESIDENT_TP_SIZES,
+                resident_expert_backend,
+            )
+
+            if TP_SIZE not in RESIDENT_TP_SIZES or expert_backend is not resident_expert_backend:
+                require_reference_dims(
+                    "ttnn.builder.Qwen38TTNNBuilder",
+                    f"TP{TP_SIZE} / {getattr(expert_backend, '__name__', expert_backend)!r} expert backend "
+                    f"(this model serves TP{RESIDENT_TP_SIZES} with resident_expert_backend)",
+                )
         # The decode linears' DRAM readers per bank (decode_matmul): the serving default unless the caller names the
         # count; the GDN weights, the QSA and the LM head (backbone and MTP) run it.
         decode_dram_workers_per_bank = (

@@ -1942,6 +1942,11 @@ def attach_streamed_prefill(
 
     builder = chain.construction.builder
     owner = builder.expert_streamer
+    if getattr(owner, "all_resident", False):
+        raise RuntimeError(
+            "the all-resident experts (ttnn/resident_experts.py) stream nothing: run without the streamed prefill "
+            "(QWEN38_STREAMED_PREFILL=0)"
+        )
     streamer = Qwen38BF4PrefillStreamer(
         owner.cache, builder.mesh_device, builder.mesh_contract, resident=owner, upload_cq=upload_cq
     )

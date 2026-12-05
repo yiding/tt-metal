@@ -89,6 +89,20 @@ LOCAL_INTERMEDIATE_SIZE = INTERMEDIATE_SIZE // TP_SIZE
 # The weight slot widths (experts per moe_compute call) an instance serves at this TP: a cache group, and off TP4 two
 # consecutive groups (U14).
 CALL_WIDTHS = tuple(width for width in (EXPERTS_PER_CALL, 2 * EXPERTS_PER_CALL) if width <= EXPERTS_PER_DEVICE)
+# The routed experts' block-float dtypes: BFLOAT4_B (the op's default LoFi); off the reference dims also BFLOAT8_B,
+# which runs at HiFi2 (ttnn/model_experts.py; needs a moe_compute build with BFLOAT8_B expert weights).
+ROUTED_EXPERT_DTYPES = (ttnn.bfloat4_b,) if DIMS.manifest.reference_dims else (ttnn.bfloat4_b, ttnn.bfloat8_b)
+
+
+def routed_fidelity_kwargs(packed_w0_w1) -> dict[str, Any]:
+    """``moe_compute``'s fidelity argument for the slot's dtype: none for BFLOAT4_B (the op's LoFi default, the
+    reference call unchanged), HiFi2 for BFLOAT8_B."""
+
+    if getattr(packed_w0_w1, "dtype", None) == ttnn.bfloat8_b:
+        return {"math_fidelity": ttnn.MathFidelity.HiFi2}
+    return {}
+
+
 # A group call's mapping value for the experts it does not hold: never a device's linearized coordinate.
 NOT_LOCAL_EXPERT = 0xFFFF
 # The TP widths each fused MoE kernel is proven at in this module's call shapes; elsewhere its composed chain serves
@@ -1453,8 +1467,10 @@ class Qwen38TTNNMoE:
                         f"{name} slot {slot} must expose exactly {width} local experts with dimension 2 "
                         f"sharded across the mesh, got {shape}"
                     )
-                if tensor.dtype != ttnn.bfloat4_b:
-                    raise RuntimeError("routed expert tensors must be BFLOAT4_B")
+                if tensor.dtype not in ROUTED_EXPERT_DTYPES:
+                    raise RuntimeError(
+                        f"routed expert tensors must be {' or '.join(map(str, ROUTED_EXPERT_DTYPES))}, got {tensor.dtype}"
+                    )
                 expected = None
                 configs = (
                     self.call_memory_configs.get(width)
@@ -1525,6 +1541,7 @@ class Qwen38TTNNMoE:
             compute_only=False,
             num_shared_experts_per_device=0,
             fp32_dest_acc_en=MOE_FP32_DEST,
+            **routed_fidelity_kwargs(packed_w0_w1),
             # only the combine output (slot 5) is read: the expert rows path skips writing slots 0-4
             placement_outputs=False,
         )

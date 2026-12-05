@@ -94,7 +94,8 @@ logger = logging.getLogger("vllm.qwen38_flash_next")
 # D28: the penalties the device-routed paths serve under QWEN38_DEVICE_PENALTIES (the plugin capability's names)
 DEVICE_PENALTIES = ("presence_penalty", "frequency_penalty")
 
-ARCHITECTURE = "Qwen4ExpForConditionalGeneration"  # the checkpoint's; the plugin registers it as TT<arch>
+# the active model's (QWEN38_MODEL) checkpoint architecture; the plugin registers it as TT<arch> (one bundle per model)
+ARCHITECTURE = DIMS.manifest.architectures[0]
 OPTIMIZATIONS = (None, "performance", "accuracy")  # the plugin's tt.optimizations values; no effect on this chain
 PROTOCOL_SHIM_MESSAGE = "Qwen38ForCausalLM runs on the device through prefill_forward and decode_forward"
 
@@ -155,6 +156,31 @@ def _flag(environ: Mapping[str, str], name: str, default: bool) -> bool:
     raise Qwen38VLLMError(f"{name} must be 0 or 1, got {raw!r}")
 
 
+def require_active_model(checkpoint: Path) -> None:
+    """The checkpoint is the model this process was built for (``QWEN38_MODEL``, read at import): the dims, caches and
+    programs all follow that choice, so a checkpoint of another model is refused with the setting that serves it. A
+    directory without a config.json is left to the chain build, which reads and checks the config itself."""
+
+    import json
+
+    from models.demos.blackhole.qwen38_flash_next.manifests import MODEL_ENV, manifest_for_document
+
+    path = checkpoint / "config.json"
+    if not path.is_file():
+        return
+    try:
+        document = json.loads(path.read_text())
+        manifest = manifest_for_document(document)
+    except (OSError, ValueError) as error:
+        raise Qwen38VLLMError(f"the checkpoint {checkpoint} is no model this port serves: {error}") from error
+    if manifest.key != DIMS.manifest.key:
+        raise Qwen38VLLMError(
+            f"the checkpoint {checkpoint} is {manifest.display_name}, but this process serves "
+            f"{DIMS.manifest.display_name}: set {MODEL_ENV}={manifest.key} (qwen38_vllm_serve.sh sets it from the "
+            "checkpoint)"
+        )
+
+
 def allocated_context_for(max_model_len: int) -> int:
     """The smallest resident build whose context limit holds ``max_model_len``."""
 
@@ -205,6 +231,7 @@ class Qwen38VLLMSettings:
                 f"the checkpoint must be a local directory: pass it as vLLM's --model or set {CHECKPOINT_VARIABLE} "
                 f"(got {checkpoint!r})"
             )
+        require_active_model(Path(checkpoint))
         allocated_context = allocated_context_for(max_seq_len)
         profile = environ.get(HARDWARE_PROFILE_VARIABLE) or f"p150-x2-tp{TP_SIZE}"
         stream_min_rows = environ.get(STREAM_MIN_ROWS_VARIABLE, "").strip()

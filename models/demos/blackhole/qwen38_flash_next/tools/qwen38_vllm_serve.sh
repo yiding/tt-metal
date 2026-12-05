@@ -68,6 +68,13 @@
 # the CPU at TP2 (same placement, QWEN38_RESIDENT_EXPERT_LAYERS=30 on the MTP-off launch: bitwise equal). Prompt
 # logprobs are refused on every launch.
 
+# The second model (Q3a): QWEN38_CHECKPOINT=/data/models/Qwen4-35B-A3B selects it (QWEN38_MODEL follows the checkpoint's
+# config.json). QWEN38_EXPERT_DTYPE* picks its experts (bf4, the default, or bf8). Defaults: --max-model-len 262080 (bf8
+# at --max-num-seqs 2 or more: 131008), the checkpoint's tokenizer-compat tokenizer (reasoning_effort xhigh / high / low;
+# chat_template_kwargs {"enable_thinking": false} for off), --tool-call-parser qwen3_coder --enable-auto-tool-choice, the
+# expert cache off (QWEN38_EXPERT_CACHE=0: every expert layer is resident). MTP is the same speculative config as above.
+# The paged pool's TP2 cap is the model's own (tools/qwen38_vllm.py paged_pool_cap_tp2).
+
 set -euo pipefail
 
 TOOLS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -126,8 +133,29 @@ export PYTHONNOUSERSITE=1
 export VLLM_WORKER_MULTIPROC_METHOD=spawn
 export EXTRA_MODELS_DIR="$MODEL_DIR/vllm_bundle"
 
+# Q3a: the model follows the checkpoint (QWEN38_MODEL, the manifest whose architecture and model type its config.json
+# declares; a QWEN38_MODEL already set must name the same model, or the adapter refuses at start).
+# Without a config.json nothing is decided here (the adapter refuses a checkpoint that is not a local directory).
+checkpoint_model=
+if [[ -f "$QWEN38_CHECKPOINT/config.json" ]]; then
+    checkpoint_model=$(PYTHONPATH="$REPO_ROOT" python -c '
+import json, sys
+from models.demos.blackhole.qwen38_flash_next.manifests import manifest_for_document
+print(manifest_for_document(json.load(open(sys.argv[1] + "/config.json"))).key)' "$QWEN38_CHECKPOINT") || {
+        echo "qwen38_vllm_serve.sh: $QWEN38_CHECKPOINT is no checkpoint this port serves" >&2
+        exit 2
+    }
+fi
+QWEN38_MODEL="${QWEN38_MODEL:-$checkpoint_model}"
+[[ -n "$QWEN38_MODEL" ]] && export QWEN38_MODEL
+second_model=0
+[[ "$QWEN38_MODEL" == qwen4-35b-a3b ]] && second_model=1
+
 MAX_MODEL_LEN=32704
+((second_model)) && MAX_MODEL_LEN=262080 # Q2b's accepted default: the 262144 build at either expert dtype
 MAX_MODEL_LEN="${QWEN38_VLLM_MAX_MODEL_LEN:-$MAX_MODEL_LEN}" # the 2x262k launch: 262080 (step budgets follow it)
+user_max_model_len=0
+[[ -n "${QWEN38_VLLM_MAX_MODEL_LEN:-}" ]] && user_max_model_len=1
 # The serve arguments this script reads (the last one given wins, as in vLLM's parser): --max-num-seqs decides the
 # interleaved prefill's default; --max-model-len is the launch length the step budgets follow.
 max_num_seqs=1
@@ -137,14 +165,39 @@ if [[ "$mode" != offline ]]; then
         case "${user_args[i]}" in
             --max-num-seqs) max_num_seqs="${user_args[i + 1]:-1}" ;;
             --max-num-seqs=*) max_num_seqs="${user_args[i]#*=}" ;;
-            --max-model-len) MAX_MODEL_LEN="${user_args[i + 1]:-$MAX_MODEL_LEN}" ;;
-            --max-model-len=*) MAX_MODEL_LEN="${user_args[i]#*=}" ;;
+            --max-model-len) MAX_MODEL_LEN="${user_args[i + 1]:-$MAX_MODEL_LEN}" user_max_model_len=1 ;;
+            --max-model-len=*) MAX_MODEL_LEN="${user_args[i]#*=}" user_max_model_len=1 ;;
             --kv-transfer-config) kv_transfer="${user_args[i + 1]:-}" ;;
             --kv-transfer-config=*) kv_transfer="${user_args[i]#*=}" ;;
             --speculative-config) speculative="${user_args[i + 1]:-}" ;;
             --speculative-config=*) speculative="${user_args[i]#*=}" ;;
         esac
     done
+fi
+# The second model (Q3a): the expert dtype (QWEN38_EXPERT_DTYPE*, bf4 default, or bf8) and its accepted defaults: bf4
+# the 262144 build at 1-2 sequences; bf8 the 262144 build at one sequence, the 131072 build (131008) at two or more.
+# Every expert layer is resident at TP2, so nothing streams: no expert cache (validated for the first model only), no
+# drafter head copy (D39, likewise), and no pinned-cache default beyond the host-swap connector's entries.
+second_args=()
+if ((second_model)); then
+    export QWEN38_EXPERT_DTYPE="${QWEN38_EXPERT_DTYPE:-bf4}"
+    if [[ "$QWEN38_EXPERT_DTYPE" == bf8 && "$max_num_seqs" =~ ^[0-9]+$ && "$max_num_seqs" -ge 2 ]] &&
+        ((!user_max_model_len)); then
+        MAX_MODEL_LEN=131008
+    fi
+    export QWEN38_EXPERT_CACHE="${QWEN38_EXPERT_CACHE:-0}"
+    # vLLM resolves the checkpoint's bare architecture before the platform's TT prefix, and upstream has no class for
+    # this one: the plugin's TT_MODEL_CLASS_OVERRIDES registers both spellings on the adapter class (the bundle alone
+    # registers only the TT one)
+    second_class="Qwen4MoeForConditionalGeneration=models.demos.blackhole.qwen38_flash_next.tools.qwen38_vllm:Qwen38ForCausalLM"
+    case ",${TT_MODEL_CLASS_OVERRIDES:-}," in
+        *",Qwen4MoeForConditionalGeneration="* | *",TTQwen4MoeForConditionalGeneration="*) ;;
+        *) export TT_MODEL_CLASS_OVERRIDES="${TT_MODEL_CLASS_OVERRIDES:+$TT_MODEL_CLASS_OVERRIDES,}$second_class" ;;
+    esac
+    # the checkpoint's compatibility tokenizer (its chat template: reasoning_effort xhigh / high / low, and
+    # enable_thinking false for off) and its tool calls (<tool_call><function=...>: vLLM's qwen3_coder parser)
+    second_args=(--tokenizer "$QWEN38_CHECKPOINT/tokenizer-compat" --tool-call-parser qwen3_coder
+        --enable-auto-tool-choice)
 fi
 # The pinned cache (M4 W39): the streamed prefill re-uploads every offloaded MoE layer per prompt from pinned BF4
 # cache pages, so the default covers the build's offloaded layers (by --max-model-len x --max-num-seqs and MTP,
@@ -168,14 +221,18 @@ source "$TOOLS_DIR/qwen38_pinned_cache.sh"
 # per-seqs resident layers and the repo warm set; QWEN38_EXPERT_CACHE=0 is the launch without it, exactly. Elsewhere off
 # with one info line; an explicit QWEN38_EXPERT_CACHE there falls back to off with one warning
 # (QWEN38_EXPERT_CACHE_FALLBACK carries the reason into the chain's startup summary). docs/VLLM.md.
-qwen38_expert_cache_gate "$tp" "$MAX_MODEL_LEN" "$pinned_seqs"
+((second_model)) || qwen38_expert_cache_gate "$tp" "$MAX_MODEL_LEN" "$pinned_seqs"
 # D39: the MTP drafter's sampled-draft bf4 LM head, on by default on the same validated launches;
 # QWEN38_MTP_DRAFT_LM_HEAD_DTYPE=bf8 turns it off.
-qwen38_draft_lm_head_gate "$tp" "$MAX_MODEL_LEN" "$pinned_seqs" "$pinned_mtp"
+((second_model)) || qwen38_draft_lm_head_gate "$tp" "$MAX_MODEL_LEN" "$pinned_seqs" "$pinned_mtp"
 if [[ -z "${TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES:-}" ]]; then
-    TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES=$(qwen38_pinned_cache_bytes "$tp" "$MAX_MODEL_LEN" "$pinned_seqs" "$pinned_mtp" "$host_gib")
+    if ((!second_model)); then
+        TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES=$(qwen38_pinned_cache_bytes "$tp" "$MAX_MODEL_LEN" "$pinned_seqs" "$pinned_mtp" "$host_gib")
+    elif ((host_gib > 0)); then
+        TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES=$((host_gib << 30))
+    fi
 fi
-export TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES
+[[ -n "${TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES:-}" ]] && export TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES
 TT_CONFIG='{"tt": {"num_command_queues": 2, "l1_small_size": 24576, "trace_region_size": 0, "sample_on_device_mode": "all"}}'
 # The paged QSA pools (QWEN38_QSA_PAGED, default on) take vLLM's block ids as pool blocks: vLLM's default block size
 # (16) is below the pool's minimum page (128), so the launch sets the pool's page size (QWEN38_QSA_PAGE_SIZE*, 2048).
@@ -231,9 +288,11 @@ if [[ "$interleave" == 1 ]]; then
         interleave_args+=(--max-num-batched-tokens "$MAX_MODEL_LEN")
     fi
 fi
-export QWEN38_VLLM_LLM_KWARGS="{\"max_model_len\": $MAX_MODEL_LEN, \"max_num_seqs\": 1, $prefix_kwargs$block_kwargs$interleave_kwargs, \"additional_config\": $TT_CONFIG}"
+tokenizer_kwargs=""
+((second_model)) && tokenizer_kwargs=", \"tokenizer\": \"$QWEN38_CHECKPOINT/tokenizer-compat\""
+export QWEN38_VLLM_LLM_KWARGS="{\"max_model_len\": $MAX_MODEL_LEN, \"max_num_seqs\": 1, $prefix_kwargs$block_kwargs$interleave_kwargs$tokenizer_kwargs, \"additional_config\": $TT_CONFIG}"
 serve=(vllm serve "$QWEN38_CHECKPOINT" --max-model-len "$MAX_MODEL_LEN" --max-num-seqs 1 "${prefix_args[@]}"
-    "${block_args[@]}" "${interleave_args[@]}" --reasoning-parser qwen3 --additional-config "$TT_CONFIG")
+    "${block_args[@]}" "${interleave_args[@]}" --reasoning-parser qwen3 "${second_args[@]}" --additional-config "$TT_CONFIG")
 
 cd "$REPO_ROOT"
 case "$mode" in

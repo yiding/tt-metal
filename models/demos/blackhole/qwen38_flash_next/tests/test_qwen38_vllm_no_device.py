@@ -349,11 +349,41 @@ def test_no_device_capabilities_are_declared_on_class_and_instance(monkeypatch) 
 
 
 def test_no_device_the_bundle_registers_the_checkpoint_architecture() -> None:
+    from models.demos.blackhole.qwen38_flash_next.manifests import MANIFESTS
+
     bundles = MODEL_DIR / "vllm_bundle"
     metadata = json.loads((bundles / "qwen38_flash_next" / "vllm_metadata.json").read_text())
-    assert metadata["arch"] == vllm_adapter.ARCHITECTURE == "Qwen4ExpForConditionalGeneration"
-    module, _, name = metadata["main_class"].partition(":")
-    assert module == vllm_adapter.__name__ and getattr(vllm_adapter, name) is vllm_adapter.Qwen38ForCausalLM
+    assert metadata["arch"] == "Qwen4ExpForConditionalGeneration"
+    assert vllm_adapter.ARCHITECTURE == DIMS.manifest.architectures[0]
+    # Q3a: one bundle per model, each its checkpoint's architecture on the one adapter class
+    registered = {}
+    for folder in sorted(bundles.iterdir()):
+        metadata = json.loads((folder / "vllm_metadata.json").read_text())
+        module, _, name = metadata["main_class"].partition(":")
+        assert module == vllm_adapter.__name__ and getattr(vllm_adapter, name) is vllm_adapter.Qwen38ForCausalLM
+        registered[metadata["arch"]] = folder.name
+    assert set(registered) == {manifest.architectures[0] for manifest in MANIFESTS.values()}
+
+
+def test_no_device_a_checkpoint_of_another_model_is_refused(tmp_path) -> None:
+    """Q3a: the process serves the model QWEN38_MODEL chose at import; another model's checkpoint names the setting."""
+
+    from models.demos.blackhole.qwen38_flash_next.manifests import MANIFESTS
+
+    for manifest in MANIFESTS.values():
+        checkpoint = tmp_path / manifest.key
+        checkpoint.mkdir()
+        (checkpoint / "config.json").write_bytes(manifest.config_path.read_bytes())
+        if manifest.key == DIMS.manifest.key:
+            vllm_adapter.require_active_model(checkpoint)
+        else:
+            with pytest.raises(vllm_adapter.Qwen38VLLMError, match=f"QWEN38_MODEL={manifest.key}"):
+                vllm_adapter.require_active_model(checkpoint)
+    unknown = tmp_path / "unknown"
+    unknown.mkdir()
+    (unknown / "config.json").write_text(json.dumps({"architectures": ["LlamaForCausalLM"], "model_type": "llama"}))
+    with pytest.raises(vllm_adapter.Qwen38VLLMError, match="no model this port serves"):
+        vllm_adapter.require_active_model(unknown)
 
 
 def test_no_device_the_protocol_shims_refuse() -> None:
@@ -1199,3 +1229,67 @@ def test_no_device_the_run_wrapper_environment_per_tp(tp) -> None:
     kwargs = json.loads(lines["QWEN38_VLLM_LLM_KWARGS"])
     assert kwargs["additional_config"]["tt"]["num_command_queues"] == 2 and kwargs["max_model_len"] == 32704
     assert subprocess.run(["bash", str(WRAPPER), "--tp", "4", "env"], env=environ, capture_output=True).returncode == 2
+
+
+@pytest.mark.skipif(
+    not Path("/data/venvs/vllm-q38fn-cuda/activate-q38fn.sh").is_file(),
+    reason="needs the vLLM venv",
+)
+def test_no_device_the_serve_script_takes_the_model_and_its_defaults_from_the_checkpoint(tmp_path) -> None:
+    """Q3a: qwen38_vllm_serve.sh sets QWEN38_MODEL from the checkpoint's config.json and, for the second model, the
+    expert dtype, the accepted contexts (bf8 at two sequences: 131008), its tokenizer and tool parser, the cache off."""
+
+    import os
+    import subprocess
+
+    from models.demos.blackhole.qwen38_flash_next.manifests import MANIFESTS
+
+    wrapper = Path(vllm_adapter.__file__).parent / "qwen38_vllm_serve.sh"
+
+    def launch(key: str | None, *args: str, **variables: str) -> tuple[dict[str, str], str]:
+        environ = {
+            name: value for name, value in os.environ.items() if not name.startswith(("TT_", "VIRTUAL_ENV", "QWEN38_"))
+        }
+        checkpoint = tmp_path / (key or "none")
+        checkpoint.mkdir(exist_ok=True)
+        if key is not None:
+            (checkpoint / "config.json").write_bytes(MANIFESTS[key].config_path.read_bytes())
+        environ.update(QWEN38_CHECKPOINT=str(checkpoint), **variables)
+        out = subprocess.run(
+            ["bash", str(wrapper), "--tp", "2", "env", *args], env=environ, capture_output=True, text=True, check=True
+        ).stdout
+        lines = out.splitlines()
+        serve = next(line for line in lines if line.startswith("serve:"))
+        return dict(line.split("=", 1) for line in lines if "=" in line and not line.startswith("serve:")), serve
+
+    first, serve = launch("qwen38-flash-next")
+    assert first["QWEN38_MODEL"] == "qwen38-flash-next" and "QWEN38_EXPERT_DTYPE" not in first
+    assert "TT_MODEL_CLASS_OVERRIDES" not in first
+    assert "--max-model-len 32704" in serve and "--tokenizer" not in serve and "--tool-call-parser" not in serve
+    _, serve = launch(None)  # no config.json: nothing decided (the adapter refuses the checkpoint)
+    assert "--max-model-len 32704" in serve
+
+    second = "qwen4-35b-a3b"
+    for dtype, seqs, context in (
+        ("bf4", "1", 262080),
+        ("bf4", "2", 262080),
+        ("bf8", "1", 262080),
+        ("bf8", "2", 131008),
+    ):
+        variables = {} if dtype == "bf4" else {"QWEN38_EXPERT_DTYPE": dtype}
+        values, serve = launch(second, "--max-num-seqs", seqs, **variables)
+        assert values["QWEN38_MODEL"] == second and values["QWEN38_EXPERT_DTYPE"] == dtype
+        assert values["QWEN38_EXPERT_CACHE"] == "0" and "QWEN38_MTP_DRAFT_LM_HEAD_DTYPE" not in values
+        assert "TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES" not in values
+        # the bare architecture on the adapter class (vLLM resolves it before the TT prefix)
+        assert values["TT_MODEL_CLASS_OVERRIDES"] == (
+            "Qwen4MoeForConditionalGeneration=models.demos.blackhole.qwen38_flash_next.tools.qwen38_vllm:Qwen38ForCausalLM"
+        )
+        assert f"--max-model-len {context}" in serve
+        assert f"--tokenizer {tmp_path / second}/tokenizer-compat" in serve
+        assert (
+            "--tool-call-parser qwen3_coder --enable-auto-tool-choice" in serve and "--reasoning-parser qwen3" in serve
+        )
+    # an explicit length wins over the bf8 two-sequence default
+    _, serve = launch(second, "--max-num-seqs", "2", "--max-model-len", "65472", QWEN38_EXPERT_DTYPE="bf8")
+    assert "--max-model-len 65472" in serve

@@ -14,6 +14,9 @@ any of:
                       decode step at a time) for at most N tokens or EOS: ``greedy.jsonl``.
 ``--prefill LENGTHS`` chunked prefill timings on prompts cut from the corpus' longest text item.
 ``--decode-steps N``  decode speed: N forced steps after a short prefill, timed.
+``--tf-split name:N`` (with ``--tf``) the item's first N tokens prefilled as one stretch, then its oracle positions >= N
+                      forced (``tf-split/<name>@<N>.pt``): the long prefill path against the oracle.
+``--streamed``        the server's TP2 chain (layer-major streamed prefill, slab forms, 128-row chunks).
 
 Every phase of the open and every run logs the mesh allocator's DRAM view (``memory.jsonl``): bytes allocated per bank
 at each chain-open marker, and the free / largest-contiguous bytes.
@@ -148,12 +151,28 @@ def run_device(args: argparse.Namespace) -> int:
         physical_ids=profile.route,
         marker=view,
     )
-    mesh, _topology = open_partition_b_mesh(lambda phase: None, profile, command_queues=1)
+    # --streamed: the server's TP2 prefill (the layer-major streamed prefill on a second queue, the default slab forms,
+    # the 128-row chunks); default: the 32-row chunk traces only
+    mesh, _topology = open_partition_b_mesh(lambda phase: None, profile, command_queues=2 if args.streamed else 1)
     mesh_box["mesh"] = mesh
     view("mesh-open")
     chain = None
     try:
-        chain = construct_chain(prepared, mesh, marker=view, chunked_prefill=True, sampling=True)
+        if args.streamed:
+            from models.demos.blackhole.qwen38_flash_next.tools.qwen38_chat_session import hybrid_slab_rows
+
+            chain = construct_chain(
+                prepared,
+                mesh,
+                marker=view,
+                chunked_prefill=True,
+                sampling=True,
+                long_chunks=True,
+                slab_rows=hybrid_slab_rows() or None,
+                streamed_prefill_cq=1,
+            )
+        else:
+            chain = construct_chain(prepared, mesh, marker=view, chunked_prefill=True, sampling=True)
         view("chain-open")
         _log(log, "chain_open", seconds=round(time.monotonic() - started, 1), residency=chain.expert_residency)
         (out / "residency.json").write_text(json.dumps(chain.expert_residency, indent=1, default=str))
@@ -187,6 +206,41 @@ def run_device(args: argparse.Namespace) -> int:
                     load=os.getloadavg(),
                 )
             view("after-tf")
+
+        if args.tf and args.tf_split:
+            # name:N -- the item's first N tokens prefilled as one stretch (the streamed prefill from its cutoff), then
+            # the oracle positions >= N teacher-forced; saved as <name>@<N>.pt with those positions only
+            split_out = out / "tf-split"
+            split_out.mkdir(exist_ok=True)
+            for spec in args.tf_split.split(","):
+                name, cut = spec.rsplit(":", 1)
+                cut = int(cut)
+                target = split_out / f"{name}@{cut}.pt"
+                if target.exists():
+                    continue
+                oracle = torch.load(Path(args.tf) / f"{name}.pt", weights_only=False, map_location="cpu")
+                tokens, positions = forced_sequence(corpus[name], oracle)
+                del oracle
+                kept = [p for p in positions if p >= cut]
+                item_started = time.monotonic()
+                rows = session.teacher_force(tokens, positions=kept, prefill_mode="chunked", full_logits=True)
+                logits = torch.stack([rows.full_logits[p].float().reshape(-1) for p in kept]).to(torch.bfloat16)
+                argmax = [int(rows.rows[p][0]) for p in kept]
+                torch.save({"positions": kept, "logits": logits, "argmax": argmax}, target)
+                stats = getattr(getattr(chain, "prefill_runner", None), "last_stats", None)
+                _log(
+                    log,
+                    "tf_split_done",
+                    item=name,
+                    cut=cut,
+                    positions=len(kept),
+                    chunks=rows.chunks,
+                    forced=rows.forced_tokens,
+                    streamed=None if stats is None else stats.summary(),
+                    seconds=round(time.monotonic() - item_started, 1),
+                    load=os.getloadavg(),
+                )
+            view("after-tf-split")
 
         if args.greedy:
             done = set()
@@ -304,11 +358,15 @@ def run_compare(args: argparse.Namespace) -> int:
     rows, pooled = [], {"kl": [], "top1": [], "dlogp": []}
     for path in sorted(device_dir.glob("*.pt")):
         device = torch.load(path, weights_only=False)
-        oracle = torch.load(oracle_dir / path.name, weights_only=False)
-        if list(oracle["positions"]) != list(device["positions"]):
+        oracle = torch.load(oracle_dir / (path.stem.split("@")[0] + ".pt"), weights_only=False)
+        oracle_positions = [int(p) for p in oracle["positions"]]
+        # a split item (<name>@<N>) holds a subset of the oracle positions
+        index_of = {p: i for i, p in enumerate(oracle_positions)}
+        if any(int(p) not in index_of for p in device["positions"]):
             raise SystemExit(f"{path.stem}: positions differ")
-        targets = torch.tensor([int(t) for t in oracle["targets"]])
-        lp_oracle = oracle["logp"].float()
+        keep = torch.tensor([index_of[int(p)] for p in device["positions"]])
+        targets = torch.tensor([int(t) for t in oracle["targets"]])[keep]
+        lp_oracle = oracle["logp"].float()[keep]
         lp_device = torch.log_softmax(device["logits"].float(), dim=-1)
         kl = (lp_oracle.exp() * (lp_oracle - lp_device)).sum(-1)
         top1 = (lp_oracle.argmax(-1) == lp_device.argmax(-1)).float()
@@ -365,6 +423,8 @@ def main(argv: list[str] | None = None) -> int:
     device.add_argument("--corpus", default=None)
     device.add_argument("--tf", default=None, help="oracle directory of <item>.pt teacher-forced logprobs")
     device.add_argument("--items", default="", help="comma list of corpus items for --tf (default: every oracle file)")
+    device.add_argument("--tf-split", default="", help="name:N,... items prefilled through N, then forced (--tf)")
+    device.add_argument("--streamed", action="store_true", help="the server's TP2 chain: streamed prefill, slabs")
     device.add_argument("--greedy", type=int, default=0)
     device.add_argument("--greedy-items", default="")
     device.add_argument("--prefill", default="", help="comma list of prompt lengths to time")

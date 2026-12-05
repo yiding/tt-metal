@@ -908,11 +908,13 @@ def test_no_device_mtp_eos_ids_are_the_sessions() -> None:
 )
 @pytest.mark.parametrize("tp", [1, 2])
 def test_no_device_the_run_wrapper_has_no_mtp_flag_of_its_own(tp) -> None:
-    """MTP is vLLM's --speculative-config, passed through: the wrapper sets no class override, no hf override and no
-    speculative or scheduling argument, and refuses a --mtp flag as an unknown mode."""
+    """MTP is vLLM's --speculative-config, passed through: the wrapper sets no class override for this model (the
+    second model's bare-architecture override names the plain adapter), no hf override and no speculative or
+    scheduling argument, and refuses a --mtp flag as an unknown mode."""
 
     import json
     import os
+    import re
     import subprocess
     from pathlib import Path
 
@@ -931,6 +933,14 @@ def test_no_device_the_run_wrapper_has_no_mtp_flag_of_its_own(tp) -> None:
     for flag in ("--speculative-config", "--hf-overrides", "async-scheduling"):
         assert flag not in serve
     text = wrapper.read_text()
-    assert "TT_MODEL_CLASS_OVERRIDES" not in text and "hf-overrides" not in text
+    assert "hf-overrides" not in text
+    # the only class override in the wrapper is the second model's bare-architecture registration (vLLM resolves that
+    # name before the TT prefix), and it names the plain adapter class, never an MTP class: MTP stays vLLM's own
+    # --speculative-config
+    overrides = re.findall(r"^\s*second_class=\"([^\"]*)\"", text, flags=re.M)
+    assert len(overrides) == 1 and overrides[0].endswith("tools.qwen38_vllm:Qwen38ForCausalLM"), overrides
+    assert "mtp" not in overrides[0].lower()
+    exports = [line for line in text.splitlines() if "TT_MODEL_CLASS_OVERRIDES=" in line]
+    assert exports and all("$second_class" in line for line in exports), exports
     bad = subprocess.run(["bash", str(wrapper), "--tp", str(tp), "--mtp", "4", "env"], env=environ, capture_output=True)
     assert bad.returncode == 2

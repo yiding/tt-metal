@@ -26,12 +26,12 @@ EXPECTED_CACHE_LOADS = DIMS.num_hidden_layers  # one resident expert pair per ba
 WARM_TOKEN_ID = 17  # "2"
 
 
-PLE_EMBEDDING_WIDTH = 2560
+PLE_EMBEDDING_WIDTH = DIMS.ple_embedding_width  # 2560 on q38fn
 
 
 # The row is written ROW_MAJOR, so these 5,120 B (4 x 1,280 B) are also the
 # wire bytes; the body tilizes the row with one op.
-PLE_EMBEDDING_UPLOAD_BYTES = 5120
+PLE_EMBEDDING_UPLOAD_BYTES = 2 * PLE_EMBEDDING_WIDTH  # bf16; 5120 on q38fn
 
 
 GDN_TRACE_FORBIDDEN_BODY_CALLS = (

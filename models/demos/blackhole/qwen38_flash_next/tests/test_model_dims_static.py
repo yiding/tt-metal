@@ -164,6 +164,8 @@ _FIRST_GRIDS = {
     "tools.qwen38_chat_session:TARGET_LAYERS": "48",
     "tools.qwen38_chat_session:GDN_LAYERS": "36",
     "tools.resident_decode:EXPECTED_CACHE_LOADS": "48",
+    "tools.resident_decode:PLE_EMBEDDING_WIDTH": "2560",
+    "tools.resident_decode:PLE_EMBEDDING_UPLOAD_BYTES": "5120",
 }
 FIRST_MODEL_GRIDS = {
     tp: {**_FIRST_GRIDS, "ttnn.fused.ple:CONV_LANES_BLOCKS": blocks}
@@ -189,6 +191,8 @@ SECOND_MODEL_GRIDS_TP2 = {
     "tools.qwen38_chat_session:TARGET_LAYERS": "40",
     "tools.qwen38_chat_session:GDN_LAYERS": "30",
     "tools.resident_decode:EXPECTED_CACHE_LOADS": "40",
+    "tools.resident_decode:PLE_EMBEDDING_WIDTH": "2048",
+    "tools.resident_decode:PLE_EMBEDDING_UPLOAD_BYTES": "4096",
 }
 
 

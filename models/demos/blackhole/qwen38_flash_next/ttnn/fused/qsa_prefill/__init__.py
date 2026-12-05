@@ -36,7 +36,6 @@ import ttnn
 
 from .. import program as fp
 from ..registry import BITWISE, FusedKernel, register
-from models.demos.blackhole.qwen38_flash_next.manifests import require_reference_dims
 
 NAME = "qsa_prefill"
 GATE_NAME = "qsa_prefill_gate"
@@ -197,7 +196,16 @@ def gate_rows_composed(attention, qg, *, rows: int | None = None):
 
 
 # ------------------------------------------------------------------------------------------------- qk_tail_rows (N + R)
-QK_KINDS_BASE = 14  # per row tile: 12 query heads, the key, the value; then the zero heads
+QK_KINDS_BASE = 14  # per row tile at 12 local heads: 12 query heads, the key, the value; then the zero heads
+REFERENCE_LOCAL_HEADS = 12  # qk_cbs.h's default ``QK_LOCAL_HEADS``
+
+
+def _qk_defines() -> tuple[tuple[str, str], ...]:
+    """The qk_tail kernels' head-count define: none at the 12 local heads the header defaults to (the programs are
+    then the reference ones), ``QK_LOCAL_HEADS`` otherwise."""
+
+    heads = _local_heads()
+    return () if heads == REFERENCE_LOCAL_HEADS else (("QK_LOCAL_HEADS", str(heads)),)
 
 
 def _tile_tensor(t, width: int) -> bool:
@@ -215,7 +223,7 @@ def qk_tail_admits(qg, kv, q_gamma, k_gamma, cos, sin, rows: int, sparse_heads: 
     heads = _local_heads()
     return (
         LOCAL_KV_HEADS == 1
-        and heads == 12
+        and 1 <= heads <= sparse_heads
         and rows > 0
         and rows % fp.TILE == 0
         and sparse_heads in (16, 32)
@@ -252,7 +260,6 @@ def qk_tail_rows(
     ``rope_row ..`` -> (the ROW_MAJOR sparse query ``[1, sparse_heads, rows, 512]``, ``slab``), the packed ``[v | k]``
     ROW_MAJOR ``[1, 1, S, 512]`` rows ``slab_row ..`` written (allocated with ``rows`` rows when None). Row offsets are
     whole tiles."""
-    require_reference_dims("ttnn/fused/qsa_prefill qk_tail", "kernels/qk_cbs.h hard-codes 12 local query heads")
 
     if not qk_tail_admits(qg, kv, q_gamma, k_gamma, cos, sin, rows, sparse_heads):
         raise ValueError(f"{QK_NAME}: qg {tuple(qg.shape)}, kv {tuple(kv.shape)}, rows {rows} not admitted")
@@ -276,7 +283,7 @@ def qk_tail_rows(
         raise ValueError(f"{QK_NAME}: slab {s} cannot take rows {slab_row} .. {slab_row + rows}")
     query = fp.allocate((1, sparse_heads, rows, KV_ROW), BF16, ttnn.ROW_MAJOR_LAYOUT, mesh)
     scratch = fp.allocate((1, heads + 1, rows, ROPE_DIM), BF16, ttnn.TILE_LAYOUT, mesh)
-    kinds = QK_KINDS_BASE + sparse_heads - heads
+    kinds = sparse_heads + 2  # the local query heads, the key, the value, then the sparse query's zero heads
     eps_bits = _float_bits(eps)
 
     tensors = (qg, kv, q_gamma, k_gamma, query, slab, scratch)
@@ -334,10 +341,12 @@ def _qk_norm_program(qg, kv, q_gamma, k_gamma, query, slab, scratch, qg_base, kv
             )
             for w in work
         ],
+        defines=_qk_defines(),
         named={"kinds": kinds, "qg_row_tiles": int(qg.shape[3]) // fp.TILE, "eps_bits": eps_bits},
     )
     compute = fp.compute_kernel(
-        QK["norm_compute"], cores, [], [(w.core, [w.start, w.count]) for w in work], named={"kinds": kinds},
+        QK["norm_compute"], cores, [], [(w.core, [w.start, w.count]) for w in work], defines=_qk_defines(),
+        named={"kinds": kinds},
         fp32_dest=True,
     )
     writer = fp.writer_kernel(
@@ -359,6 +368,7 @@ def _qk_norm_program(qg, kv, q_gamma, k_gamma, query, slab, scratch, qg_base, kv
             )
             for w in work
         ],
+        defines=_qk_defines(),
         named={"kinds": kinds},
     )
     pages = (
@@ -398,14 +408,18 @@ def _qk_rope_program(scratch, cos, sin, query, slab, rope_base, slab_base, *, ro
             )
             for w in work
         ],
+        defines=_qk_defines(),
         named={"kinds": kinds},
     )
-    compute = fp.compute_kernel(QK["rope_compute"], cores, [], [(w.core, [w.count]) for w in work])
+    compute = fp.compute_kernel(
+        QK["rope_compute"], cores, [], [(w.core, [w.count]) for w in work], defines=_qk_defines()
+    )
     writer = fp.writer_kernel(
         QK["rope_writer"],
         cores,
         [*fp.accessor_args(query), *fp.accessor_args(slab)],
         [(w.core, [query.buffer_address(), slab.buffer_address(), w.start, w.count, rows, slab_base]) for w in work],
+        defines=_qk_defines(),
         named={"kinds": kinds},
     )
     pages = ((0, 2 * ROPE_TILES), (1, 2 * ROPE_TILES), (2, 2 * ROPE_TILES), (3, 2 * ROPE_TILES), (4, 1), (5, 1),

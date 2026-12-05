@@ -37,7 +37,7 @@ constexpr uint32_t v_tile0 = get_named_compile_time_arg_val("v_tile0");  // 32
 constexpr uint32_t z_tile0 = get_named_compile_time_arg_val("z_tile0");  // 80
 constexpr uint32_t a_tile = get_named_compile_time_arg_val("a_tile");    // 128
 constexpr uint32_t b_tile = get_named_compile_time_arg_val("b_tile");    // 129
-constexpr uint32_t qkv_tiles = 80;  // column tiles of one lane's history tile row
+constexpr uint32_t qkv_tiles = z_tile0;  // column tiles of one lane's history tile row (q|k|v, then z)
 constexpr uint32_t bf16_tile_bytes = 2048, fp32_tile_bytes = 4096;
 constexpr uint32_t face_bytes = fused_rows::face_bytes, half_row_bytes = fused_rows::half_row_bytes, face_rows = 16;
 static_assert(block_tiles == head_tiles, "the lanes form runs the whole head on one core");

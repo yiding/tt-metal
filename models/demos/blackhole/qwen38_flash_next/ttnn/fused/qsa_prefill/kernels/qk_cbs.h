@@ -4,16 +4,22 @@
 // qsa_prefill qk_tail: CB indices and item geometry shared by the norm program (N) and the rope program (R)
 // (must match qsa_prefill/__init__.py).
 //
-// N's items per row tile r (``kinds`` of them, r-major): j < 12 query head j (rms_norm with q_norm), j == 12 the key
-// (rms_norm with k_norm), j == 13 the value (untilize only), j >= 14 a zero head 12 + j - 14 of the sparse query.
-// R's items per row tile: j < 12 query head j, j == 12 the key (RoPE on the two normalized tiles N kept).
+// N's items per row tile r (``kinds`` of them, r-major), H = local_heads: j < H query head j (rms_norm with q_norm),
+// j == H the key (rms_norm with k_norm), j == H + 1 the value (untilize only), j >= H + 2 a zero head H + j - (H + 2)
+// of the sparse query. R's items per row tile: j < H query head j, j == H the key (RoPE on the two normalized tiles N
+// kept).
 
 #pragma once
 
 #include <cstdint>
 
 namespace qk_tail {
-constexpr uint32_t local_heads = 12, key_item = 12, value_item = 13, pad_first = 14;
+// QK_LOCAL_HEADS: the local query heads (12 unless the program defines another count).
+#ifndef QK_LOCAL_HEADS
+#define QK_LOCAL_HEADS 12
+#endif
+constexpr uint32_t local_heads = QK_LOCAL_HEADS, key_item = local_heads, value_item = local_heads + 1,
+                   pad_first = local_heads + 2;
 constexpr uint32_t head_tiles = 8, rope_tiles = 2, pass_tiles = head_tiles - rope_tiles, tile_bytes = 2048;
 constexpr uint32_t head_row_bytes = 512, rope_row_bytes = rope_tiles * 64, pass_row_bytes = pass_tiles * 64;
 constexpr uint32_t query_row_bytes = 2 * head_row_bytes;

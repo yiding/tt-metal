@@ -35,7 +35,7 @@ import ttnn
 from .. import program as fp
 from ..registry import BITWISE, ULP, FusedKernel, register
 from models.demos.blackhole.qwen38_flash_next.config import DIMS
-from models.demos.blackhole.qwen38_flash_next.manifests import require_reference_dims
+from models.demos.blackhole.qwen38_flash_next.manifests import UnsupportedModelDims
 
 NAME = "mtp_mixer"
 BF16, FP32, BF8 = ttnn.bfloat16, ttnn.float32, ttnn.bfloat8_b
@@ -118,7 +118,6 @@ def _stats_jobs(split: int = 1) -> list[tuple[int, int, int, int, int]]:
 def build_p1(embedding, residual, staging, split: int = 1):
     """P1's program: one core per statistics slot (3 x split, row-major from (0, 0)), each its part's statistics tile and
     its raw tiles' copy."""
-    require_reference_dims("ttnn/fused/mtp_mixer", "4x10 rectangles over 40 local tiles, grid.y == 10")
 
     kernels, cbs = [], []
     grid_x = embedding.device().compute_with_storage_grid_size().x
@@ -192,9 +191,17 @@ GAMMA_SHAPE = (1, 1 + BRANCHES, 1, HIDDEN)  # embedding gamma, then each branch'
 EPS = 1e-6
 NORM_BATCH = 4  # the post's block: 4 tiles fill the 32-bit dest (half sync)
 WEIGHT_BATCH = 8
-GRID_ROWS = 10
-MM_WIDTH, ADD_WIDTH = 4, 2  # E / H matmul rectangles 4 x 10 (one output column per core), add cores 2 x 10
+GRID_ROWS = 10  # the worker grid's rows (the norm cores take every row of their columns)
+MM_WIDTH, ADD_WIDTH = 4, 2  # E / H matmul rectangles 4 x RECT_ROWS (one output column per core), add cores 2 x RECT_ROWS
 ADD_COLUMNS = 2  # output columns per add core
+# The matmul and add rectangles' rows: the local output columns over the rectangles' widths (first model: 40 / 4 = 10,
+# the whole grid height).
+RECT_ROWS = N_TILES // MM_WIDTH
+if RECT_ROWS * MM_WIDTH != N_TILES or RECT_ROWS * ADD_WIDTH * ADD_COLUMNS != N_TILES or RECT_ROWS > GRID_ROWS:
+    raise UnsupportedModelDims(
+        f"mtp_mixer: {N_TILES} local output tiles do not fill {MM_WIDTH}- / {ADD_WIDTH}-column rectangles of at most "
+        f"{GRID_ROWS} rows"
+    )
 SEM_E, SEM_H, SEM_ADD = 0, 1, 2
 CB_ACT, CB_H, CB_E = 24, 26, 27
 # The groups' RMS statistics in the gathered staging tensor (the first page of each fp32 tile's pair) and the post's
@@ -224,7 +231,7 @@ def _one(core) -> ttnn.CoreRangeSet:
 
 def _rect(x0: int, width: int) -> ttnn.CoreRangeSet:
     return ttnn.CoreRangeSet(
-        [ttnn.CoreRange(ttnn.CoreCoord(x0, 0), ttnn.CoreCoord(x0 + width - 1, GRID_ROWS - 1))]
+        [ttnn.CoreRange(ttnn.CoreCoord(x0, 0), ttnn.CoreCoord(x0 + width - 1, RECT_ROWS - 1))]
     )
 
 
@@ -277,7 +284,6 @@ def layout(mesh) -> tuple[int, int, int, list[int]]:
     """(E rectangle x, H rectangle x, add x, norm columns): the two matmul rectangles on logical columns whose NoC x are
     contiguous (multicast targets; Blackhole's worker columns jump over the DRAM columns), the add columns next, every
     other column normalises."""
-    require_reference_dims("ttnn/fused/mtp_mixer", "4x10 rectangles over 40 local tiles, grid.y == 10")
 
     key = id(mesh)
     if key not in _LAYOUTS:
@@ -311,9 +317,9 @@ def _noc(mesh, x: int, y: int) -> tuple[int, int]:
 
 
 def _noc_rect(mesh, x0: int, width: int) -> list[int]:
-    a, b = _noc(mesh, x0, 0), _noc(mesh, x0 + width - 1, GRID_ROWS - 1)
+    a, b = _noc(mesh, x0, 0), _noc(mesh, x0 + width - 1, RECT_ROWS - 1)
     rect = [min(a[0], b[0]), min(a[1], b[1]), max(a[0], b[0]), max(a[1], b[1])]
-    if (rect[2] - rect[0] + 1) * (rect[3] - rect[1] + 1) != width * GRID_ROWS:
+    if (rect[2] - rect[0] + 1) * (rect[3] - rect[1] + 1) != width * RECT_ROWS:
         raise RuntimeError(f"mtp_mixer P2: logical columns {x0}..{x0 + width - 1} are not a NoC rectangle: {rect}")
     return rect
 
@@ -400,7 +406,7 @@ def build_p2(gathered, gamma, fc_embedding, fc_hidden, output, *, fidelity, debu
         ("h", H_MM_X, fc_hidden, BRANCHES, r_senders, SEM_H, CB_H),
     ):
         cores = _rect(rect_x, 4)
-        columns = [(ttnn.CoreCoord(rect_x + n // GRID_ROWS, n % GRID_ROWS), n) for n in range(N_TILES)]
+        columns = [(ttnn.CoreCoord(rect_x + n // RECT_ROWS, n % RECT_ROWS), n) for n in range(N_TILES)]
         kernels.append(
             fp.reader_kernel(
                 MM_READER,
@@ -415,7 +421,7 @@ def build_p2(gathered, gamma, fc_embedding, fc_hidden, output, *, fidelity, debu
         runtime = []
         for c, n in columns:
             a = n // ADD_COLUMNS
-            ax, ay = _noc(mesh, ADD_X + a // GRID_ROWS, a % GRID_ROWS)
+            ax, ay = _noc(mesh, ADD_X + a // RECT_ROWS, a % RECT_ROWS)
             runtime.append(
                 (c, [ax, ay, (n % ADD_COLUMNS) * m_tiles, dbg_proj.buffer_address(), n if which == "e" else N_TILES + n, N_TILES])
             )
@@ -435,7 +441,7 @@ def build_p2(gathered, gamma, fc_embedding, fc_hidden, output, *, fidelity, debu
             adders,
             [16, ADD_COLUMNS, BRANCHES, N_TILES, *fp.accessor_args(output)],
             [
-                (ttnn.CoreCoord(ADD_X + a // GRID_ROWS, a % GRID_ROWS), [output.buffer_address(), a * ADD_COLUMNS])
+                (ttnn.CoreCoord(ADD_X + a // RECT_ROWS, a % RECT_ROWS), [output.buffer_address(), a * ADD_COLUMNS])
                 for a in range(N_TILES // ADD_COLUMNS)
             ],
         )

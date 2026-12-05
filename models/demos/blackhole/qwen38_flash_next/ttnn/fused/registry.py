@@ -252,10 +252,25 @@ TP_ADMITTED["gr_recip_last"] = frozenset({2, 4})
 TP_ADMITTED["mtp_accept"] = frozenset({1, 2, 4})
 # --- end U6 (MTP) -----------------------------------------------------------------------------------------------------
 
-# Second model: no fused kernel is proven at its shapes yet, at any width (and several grids are built for the first
-# model's tile counts), so every kernel is refused there and the composed chains serve; an explicit QWEN38_FUSED request
-# raises. Entries are added per kernel as each is re-parameterized and proven.
-TP_ADMITTED_BY_MODEL[QWEN4_35B_A3B.key] = {}
+# Second model: a kernel serves only where it is proven at its shapes (several grids are still built for the first
+# model's tile counts); every other kernel is refused there and its composed chain serves; an explicit QWEN38_FUSED
+# request for a refused one raises. Entries are added per kernel as each is re-parameterized and proven.
+TP_ADMITTED_BY_MODEL[QWEN4_35B_A3B.key] = {
+    # The kernels re-parameterized from the dims (head counts, tile counts, block divisors) and proven bitwise their
+    # composed chains at the second model's shapes on the 2-chip simulator (TP2 only; the first model's geometry
+    # is unchanged, pinned by tests/test_model_dims_static.py):
+    # qsa_prefill: 8 local query heads (qk_cbs.h QK_LOCAL_HEADS), tests/test_qsa_prefill_device.py (gate, qk tail at
+    # 16 / 32 sparse heads, rows 512 / 2048, and the row-group passes).
+    "qsa_prefill_gate": frozenset({2}),
+    "qsa_prefill_qk_tail": frozenset({2}),
+    "qsa_prefill_row_group": frozenset({2}),
+    # mtp_mixer: RECT_ROWS = local hidden tiles / matmul width (tests/test_mtp_mixer_fused_device.py, 1 and 32 rows,
+    # and the fast mode's splits).
+    "mtp_mixer": frozenset({2}),
+    "mtp_mixer_fast": frozenset({2}),
+    # ple: the lanes conv block from the local tiles (tests/test_ple_fused_tp_device.py, body, injected and lanes).
+    "ple": frozenset({2}),
+}
 
 TP_ADMITTED = TP_ADMITTED_BY_MODEL[ACTIVE_MANIFEST.key]
 # A kernel the table does not name: the first model's TP4 (every kernel was written for and validated on its 1x4

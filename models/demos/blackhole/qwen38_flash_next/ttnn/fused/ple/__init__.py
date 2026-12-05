@@ -22,7 +22,7 @@ from models.demos.blackhole.qwen38_flash_next.config import DIMS, tp_size_from_e
 
 from .. import program as fp
 from ..registry import BITWISE, FusedKernel, register
-from models.demos.blackhole.qwen38_flash_next.manifests import require_tiles_divide
+from models.demos.blackhole.qwen38_flash_next.manifests import UnsupportedModelDims, require_tiles_divide
 
 NAME = "ple"
 TP_SIZE, TP_AXIS = tp_size_from_env(), 1  # the process's TP width (registry.TP_ADMITTED says where it serves)
@@ -33,6 +33,9 @@ GLOBAL_TILES = HIDDEN // fp.TILE  # 80
 LOCAL_TILES = LOCAL_HIDDEN // fp.TILE  # 20 at TP4
 # the conv kernels' residual branch-block stride (tiles): 20 at TP4 is the kernels' own default
 CONV_DEFINES = () if LOCAL_TILES == 20 else (("PLE_BRANCH_TILES", str(LOCAL_TILES)),)
+# The lanes conv's tiles per core, smallest first: a block must divide one lane's LOCAL_TILES (first model: 1, 2, 4,
+# 5, 10, 20, all of which divide its 20 / 40 / 80; the powers of two after them serve a 16 / 32 / 64-tile lane).
+CONV_LANES_BLOCKS = tuple(T for T in (1, 2, 4, 5, 10, 20, 8, 16, 32) if LOCAL_TILES % T == 0)
 GATE_SCALE = HIDDEN**-0.5
 BF16, FP32 = ttnn.bfloat16, ttnn.float32
 TILE_BF16, TILE_FP32 = fp.TILE_BYTES[BF16], fp.TILE_BYTES[FP32]
@@ -667,7 +670,7 @@ def conv_lanes(state_rows, normalized, taps, gated, lanes: int, *, mac_form: int
     """``_convolve_lanes`` + the delta add on the B row-blocks -> the delta ``[1,B,4,640]``.
 
     ``state_rows`` are the nine bf16 ``[1,B,4,640]`` slots, shifted in place by the reader. One block of T tiles per
-    core, with T dividing 20 so a block stays inside one lane."""
+    core, with T dividing the lane's LOCAL_TILES so a block stays inside one lane (``CONV_LANES_BLOCKS``)."""
 
     if len(state_rows) != CONV_STATE_LENGTH or len(taps) != CONV_TAPS:
         raise ValueError("PLE conv takes nine state rows and four taps")
@@ -683,8 +686,11 @@ def conv_lanes(state_rows, normalized, taps, gated, lanes: int, *, mac_form: int
     out = fp.allocate((1, lanes, BRANCHES, LOCAL_HIDDEN), BF16, ttnn.TILE_LAYOUT, mesh)
     grid = mesh.compute_with_storage_grid_size()
     tiles = lanes * LOCAL_TILES
-    per_core = next(T for T in (1, 2, 4, 5, 10, 20) if tiles // T <= grid.x * grid.y)
-    require_tiles_divide("ttnn/fused/ple lanes conv (tiles per core from the divisors of 20)", tiles, per_core)
+    fitting = [T for T in CONV_LANES_BLOCKS if tiles // T <= grid.x * grid.y]
+    if not fitting:
+        raise UnsupportedModelDims(f"ple lanes conv: {tiles} tiles fit no {CONV_LANES_BLOCKS}-tile block per core")
+    per_core = fitting[0]
+    require_tiles_divide("ttnn/fused/ple lanes conv (tiles per core)", tiles, per_core)
     work = fp.split_work(tiles // per_core, mesh)  # one block of per_core consecutive tiles per core
     cores = fp.core_rectangle(work, mesh)
     inputs = [state_rows[0], state_rows[3], state_rows[6], normalized, *taps, gated]

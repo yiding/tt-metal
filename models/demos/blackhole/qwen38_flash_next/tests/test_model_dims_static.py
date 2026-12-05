@@ -78,6 +78,69 @@ def test_first_model_cache_identities_unchanged_static(tmp_path, tp):
     )
 
 
+# The dims-derived core grids (ttnn/grids.py and the fused sites re-parameterized with it): at the first model's dims
+# each equals the literal it replaced (storage cores 5 on (x, 0), the LM head's 40 K cores, the MTP mixer's 10-row
+# rectangles, the PLE lanes conv's 1 / 2 / 4 / 5 / 10 / 20-tile blocks tried first, qk_tail's 12-head header default,
+# moe_grouped as the TP2 routed default, BF4 experts only), at every TP width.
+_FIRST_GRIDS = {
+    "ttnn.grids:MOE_STORAGE_CORES": "5",
+    "ttnn.grids:FLAT_STORAGE_CORES": "5",
+    "ttnn.grids:LM_HEAD_STORAGE_CORES": "40",
+    "ttnn.fused.shared_expert:STORAGE_CORES": "5",
+    "ttnn.fused.placement:STORAGE_CORES": "tuple(tuple(0, 0), tuple(1, 0), tuple(2, 0), tuple(3, 0), tuple(4, 0))",
+    "ttnn.fused.mtp_mixer:RECT_ROWS": "10",
+    "ttnn.fused.qsa_prefill:REFERENCE_LOCAL_HEADS": "12",
+    "ttnn.moe:ROUTED_ROWS_DEFAULT": "{2: 'moe_grouped'}",
+    "ttnn.moe:ROUTED_EXPERT_DTYPES": "tuple(DataType.BFLOAT4_B)",
+}
+FIRST_MODEL_GRIDS = {
+    tp: {**_FIRST_GRIDS, "ttnn.fused.ple:CONV_LANES_BLOCKS": blocks}
+    for tp, blocks in (
+        (1, "tuple(1, 2, 4, 5, 10, 20, 8, 16)"),
+        (2, "tuple(1, 2, 4, 5, 10, 20, 8)"),
+        (4, "tuple(1, 2, 4, 5, 10, 20)"),
+    )
+}
+# The second model's at TP2 (its served width): four storage cores, 32 LM-head K cores, 8-row mixer rectangles,
+# power-of-two lanes-conv blocks, moe_compute at every width, BF4 or BF8 experts.
+SECOND_MODEL_GRIDS_TP2 = {
+    "ttnn.grids:MOE_STORAGE_CORES": "4",
+    "ttnn.grids:FLAT_STORAGE_CORES": "4",
+    "ttnn.grids:LM_HEAD_STORAGE_CORES": "32",
+    "ttnn.fused.shared_expert:STORAGE_CORES": "4",
+    "ttnn.fused.placement:STORAGE_CORES": "tuple(tuple(0, 0), tuple(1, 0), tuple(2, 0), tuple(3, 0))",
+    "ttnn.fused.mtp_mixer:RECT_ROWS": "8",
+    "ttnn.fused.ple:CONV_LANES_BLOCKS": "tuple(1, 2, 4, 8, 16, 32)",
+    "ttnn.qsa:QUERY_HEADS_PER_DEVICE": "8",
+    "ttnn.moe:ROUTED_ROWS_DEFAULT": "{}",
+    "ttnn.moe:ROUTED_EXPERT_DTYPES": "tuple(DataType.BFLOAT4_B, DataType.BFLOAT8_B)",
+}
+
+
+def _dump(tmp_path: Path, tp: int, entries: dict[str, str], model: str | None = None) -> dict[str, str]:
+    names = tmp_path / f"grid-names-{tp}.json"
+    names.write_text(json.dumps(sorted(entries)))
+    out = tmp_path / f"grid-out-{tp}.json"
+    result = _run(["-m", HELPER, str(names), str(out)], _environment(tp, model))
+    assert result.returncode == 0, result.stderr[-4000:]
+    return json.loads(out.read_text())
+
+
+@pytest.mark.parametrize("tp", (1, 2, 4))
+def test_first_model_grids_equal_the_literals_static(tmp_path, tp):
+    expected = FIRST_MODEL_GRIDS[tp]
+    actual = _dump(tmp_path, tp, expected)
+    differing = {name: (expected[name], actual[name]) for name in expected if actual[name] != expected[name]}
+    assert not differing, f"TP{tp}: the first model's core grids differ from the literals they replaced: {differing}"
+
+
+def test_second_model_grids_static(tmp_path):
+    expected = SECOND_MODEL_GRIDS_TP2
+    actual = _dump(tmp_path, 2, expected, SECOND)
+    differing = {name: (expected[name], actual[name]) for name in expected if actual[name] != expected[name]}
+    assert not differing, f"the second model's TP2 core grids: {differing}"
+
+
 def test_first_model_cache_layout_unchanged_static():
     from models.demos.blackhole.qwen38_flash_next.tools.qwen38_chain_build import cache_layout
 
@@ -178,10 +241,14 @@ SECOND_MODEL_PROCESS = textwrap.dedent(
     assert config.DIMS.hidden_size == 2048 and len(config.LAYER_PATTERN) == 40
     names = sorted(registry.kernels())
     assert names, "no fused kernel registered"
+    # Only the kernels proven at these shapes serve, at TP2 only; every other kernel is refused at every width.
+    proven = {"qsa_prefill_gate", "qsa_prefill_qk_tail", "qsa_prefill_row_group", "mtp_mixer", "mtp_mixer_fast", "ple"}
+    assert {name: set(tps) for name, tps in registry.TP_ADMITTED.items()} == {name: {2} for name in proven}
+    refused = [name for name in names if name not in proven]
     for tp in (1, 2, 4):
-        assert registry.enabled_names({}, tp=tp) == frozenset(), tp
+        assert registry.enabled_names({}, tp=tp) <= (frozenset(proven) if tp == 2 else frozenset()), tp
         with pytest.raises(ValueError, match="not admitted"):
-            registry.enabled_names({registry.ENV: names[0]}, tp=tp)
+            registry.enabled_names({registry.ENV: refused[0]}, tp=tp)
     assert cache_layout("/r", "c1-p")["routed_bf4_scratch_root"].as_posix() == f"/r/caches/{SECOND}/bf4-experts"
     with pytest.raises(manifests.UnsupportedModelDims, match="Qwen38TTNNBuilder"):
         builder.Qwen38TTNNBuilder(

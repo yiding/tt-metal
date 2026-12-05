@@ -238,12 +238,7 @@ def test_ple_tp_base(tp_harness):
     assert min(scores) >= PLE_PCC
 
 
-@run_for_blackhole()
-@pytest.mark.timeout(1800)
-@pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
-@pytest.mark.parametrize("device_params", [DEVICE_PARAMS], indirect=True)
-def test_model_io_tp_base(tp_harness, tmp_path):
-    harness = tp_harness
+def _model_io(harness, tmp_path):
     mesh = harness.mesh_device
     extension = ttnn._ttnn.__file__
     identity = Qwen38IOCacheIdentity(
@@ -272,6 +267,17 @@ def test_model_io_tp_base(tp_harness, tmp_path):
         decode_dram_workers_per_bank=workers,
     )
     assert len(weights.lm_head_chunks) == 8 * (4 // TP_SIZE)
+    return model_io
+
+
+@run_for_blackhole()
+@pytest.mark.timeout(1800)
+@pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
+@pytest.mark.parametrize("device_params", [DEVICE_PARAMS], indirect=True)
+def test_model_io_tp_base(tp_harness, tmp_path):
+    harness = tp_harness
+    mesh = harness.mesh_device
+    model_io = _model_io(harness, tmp_path)
 
     # Embedding: the device-token path (token row) and the host-token paths (S=1 and a multi-token row), bitwise.
     table = harness.checkpoint
@@ -364,6 +370,33 @@ def test_model_io_tp_base(tp_harness, tmp_path):
             constants.readback_row,
         ):
             ttnn.deallocate(tensor)
+        assert logit_score >= LM_HEAD_PCC
+
+
+@run_for_blackhole()
+@pytest.mark.timeout(1800)
+@pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
+@pytest.mark.parametrize("device_params", [DEVICE_PARAMS], indirect=True)
+def test_lm_head_logits_tp_base(tp_harness, tmp_path):
+    """The LM head's logits alone against the BF16 checkpoint head (test_model_io_tp_base's first check; the
+    simulator cannot run the candidate scans that follow it there)."""
+
+    harness = tp_harness
+    model_io = _model_io(harness, tmp_path)
+    lm_head = harness.checkpoint.tensor(LM_HEAD_NAME)
+    generator = torch.Generator().manual_seed(7400 + TP_SIZE)
+    for trial in range(3):
+        hidden_host = torch.randn((1, 1, HIDDEN_SIZE), generator=generator).to(torch.bfloat16)
+        hidden_shard = harness.upload_sharded(hidden_host.reshape(1, 1, 1, HIDDEN_SIZE))
+        logits = model_io.lm_head(hidden_shard)
+        device_logits = torch.cat(
+            [ttnn.to_torch(local).float() for local in ttnn.get_device_tensors(logits.tensor)], dim=3
+        ).flatten()
+        expected_logits = F.linear(hidden_host.float(), lm_head.float()).flatten()
+        logit_score = pcc(device_logits, expected_logits)
+        logger.info(f"TP{TP_SIZE} LM head logits trial {trial}: PCC {logit_score:.6f}")
+        ttnn.deallocate(hidden_shard)
+        ttnn.deallocate(logits.tensor)
         assert logit_score >= LM_HEAD_PCC
 
 

@@ -1150,9 +1150,13 @@ class Qwen38TTNNModelIOWeights:
                     f"checkpoint model I/O tensor {name} must be BF16 {(VOCAB_SIZE, HIDDEN_SIZE)}, "
                     f"got {metadata.dtype} {metadata.shape}"
                 )
-        if checkpoint.weight_map[EMBEDDING_NAME] == checkpoint.weight_map[LM_HEAD_NAME]:
-            # The released tensors are untied and live in distinct source shards; catch accidental aliasing before a
-            # 1.27-GB tensor is read.
+        embedding_meta, lm_head_meta = checkpoint.metadata(EMBEDDING_NAME), checkpoint.metadata(LM_HEAD_NAME)
+        if embedding_meta.shard == lm_head_meta.shard and (
+            embedding_meta.data_offsets[0] < lm_head_meta.data_offsets[1]
+            and lm_head_meta.data_offsets[0] < embedding_meta.data_offsets[1]
+        ):
+            # The released tensors are untied (the first model keeps them in distinct source shards, others may share
+            # one shard file); catch accidental aliasing (overlapping bytes) before a 1.27-GB tensor is read.
             raise ValueError("pinned input embedding and LM head must be distinct checkpoint artifacts")
 
         embedding_mapper = ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=MESH_SHAPE, dims=(None, 0))

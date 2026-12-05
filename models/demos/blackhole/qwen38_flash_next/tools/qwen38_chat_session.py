@@ -268,6 +268,7 @@ RESIDENT_FREE_BYTES_PER_BANK_AFTER_CAPTURES = {
 # The verify-rows fold (gdn_rows_scan) keeps every GDN layer's k + 1 fp32 prefix states ``[k + 1, 12, 128, 128]`` in
 # DRAM for the pass, interleaved one 4 KiB tile page at a time over the banks.
 GDN_LAYERS = LAYER_PATTERN.count("linear_attention")
+TARGET_LAYERS = len(LAYER_PATTERN)  # the backbone layers the target graph builds (48 on q38fn)
 GDN_STATE_TILE_PAGES = gdn_rows_scan_module.HEADS * (gdn_rows_scan_module.HEAD_DIM // gdn_rows_scan_module.TILE) ** 2
 GDN_STATE_PAGE_BYTES = gdn_rows_scan_module.TILE * gdn_rows_scan_module.TILE * 4  # one fp32 tile
 
@@ -2825,8 +2826,13 @@ class Qwen38TracedChain:
         synchronize()
         resident_owner = builder.expert_streamer
         chunk_split = None  # U20: the chunk pipeline split, set after the placement when the chunk traces pipeline
-        if len(built_target.components.layers) != 48 or built_target.components.expert_streamer is not resident_owner:
-            raise Qwen38ChatChainError(f"target graph has {len(built_target.components.layers)} layers, expected 48")
+        if (
+            len(built_target.components.layers) != TARGET_LAYERS
+            or built_target.components.expert_streamer is not resident_owner
+        ):
+            raise Qwen38ChatChainError(
+                f"target graph has {len(built_target.components.layers)} layers, expected {TARGET_LAYERS}"
+            )
         if not hybrid and resident_owner.cache_load_success_count != resident_decode.EXPECTED_CACHE_LOADS:
             raise Qwen38ChatChainError(
                 f"resident expert pairs loaded {resident_owner.cache_load_success_count}, "

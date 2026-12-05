@@ -160,6 +160,10 @@ _FIRST_GRIDS = {
     "ttnn.fused.qsa_prefill:REFERENCE_LOCAL_HEADS": "12",
     "ttnn.moe:ROUTED_ROWS_DEFAULT": "{2: 'moe_grouped'}",
     "ttnn.moe:ROUTED_EXPERT_DTYPES": "tuple(DataType.BFLOAT4_B)",
+    # the chain-open layer counts (chat session target-graph check, resident cache loads, GDN state count)
+    "tools.qwen38_chat_session:TARGET_LAYERS": "48",
+    "tools.qwen38_chat_session:GDN_LAYERS": "36",
+    "tools.resident_decode:EXPECTED_CACHE_LOADS": "48",
 }
 FIRST_MODEL_GRIDS = {
     tp: {**_FIRST_GRIDS, "ttnn.fused.ple:CONV_LANES_BLOCKS": blocks}
@@ -182,6 +186,9 @@ SECOND_MODEL_GRIDS_TP2 = {
     "ttnn.qsa:QUERY_HEADS_PER_DEVICE": "8",
     "ttnn.moe:ROUTED_ROWS_DEFAULT": "{}",
     "ttnn.moe:ROUTED_EXPERT_DTYPES": "tuple(DataType.BFLOAT4_B, DataType.BFLOAT8_B)",
+    "tools.qwen38_chat_session:TARGET_LAYERS": "40",
+    "tools.qwen38_chat_session:GDN_LAYERS": "30",
+    "tools.resident_decode:EXPECTED_CACHE_LOADS": "40",
 }
 
 

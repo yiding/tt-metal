@@ -9,8 +9,8 @@ their source digests are that model's cache identity. A model at other dims conv
 with the expert shape taken from ``config.DIMS`` and the block-float dtype a model-level option:
 
 * ``QWEN38_EXPERT_DTYPE=bf4`` (default): ``BFLOAT4_B`` tiles, ``moe_compute`` at its default LoFi;
-* ``QWEN38_EXPERT_DTYPE=bf8``: ``BFLOAT8_B`` tiles, ``moe_compute`` at HiFi2. Needs an op build with BFLOAT8_B
-  expert weights (:func:`moe_compute_bf8_support` refuses otherwise).
+* ``QWEN38_EXPERT_DTYPE=bf8``: ``BFLOAT8_B`` tiles, ``moe_compute`` at HiFi2 (the op takes BFLOAT8_B expert weights
+  at this rev); refused at the reference dims and at TP4 (:func:`require_op_support`).
 
 The cache identity (:class:`ModelExpertCacheIdentity`) names the model, the checkpoint, the dims, the dtype and this
 module's own sources, so the two dtypes (and two models) never share a key or a directory, and nothing here is part of
@@ -96,26 +96,22 @@ def expert_dtype_from_env(environ=None) -> ExpertDtype:
     return EXPERT_DTYPES[value]
 
 
-def moe_compute_bf8_support() -> str | None:
-    """None when this ttnn's ``moe_compute`` takes BFLOAT8_B expert weights; else why not. The op documents the
-    weight dtypes it accepts; a build without BFLOAT8_B there has the BF4-only programs."""
+def require_op_support(expert_dtype: ExpertDtype, tp_size: int) -> None:
+    """Refuse a dtype this model and width cannot serve. ``moe_compute`` takes BFLOAT8_B expert weights at this rev
+    (the op and the model ship together, so there is no probe); bf8 is refused at the reference dims (their cache
+    and programs are BF4 only) and at TP4 (no 128-expert group layout for this cache there)."""
 
-    doc = getattr(ttnn.experimental.moe_compute, "__doc__", None) or ""
-    if "BFLOAT8_B" in doc or "bfloat8_b" in doc:
-        return None
-    return (
-        "this ttnn build's moe_compute takes BFLOAT4_B expert weights only (its docstring names no BFLOAT8_B): "
-        f"{EXPERT_DTYPE_ENV}=bf8 needs the moe_compute build with BFLOAT8_B expert weights"
-    )
-
-
-def require_op_support(expert_dtype: ExpertDtype) -> None:
-    """Refuse a dtype the loaded ``moe_compute`` cannot run (bf8 on a BF4-only build)."""
-
-    if expert_dtype.name == "bf8":
-        why = moe_compute_bf8_support()
-        if why is not None:
-            raise RuntimeError(why)
+    if expert_dtype.name == DEFAULT_EXPERT_DTYPE:
+        return
+    if DIMS.manifest.reference_dims:
+        raise UnsupportedModelDims(
+            f"{EXPERT_DTYPE_ENV}={expert_dtype.name}: {DIMS.manifest.display_name} serves its BF4 expert cache only"
+        )
+    if tp_size == 4:
+        raise UnsupportedModelDims(
+            f"{EXPERT_DTYPE_ENV}={expert_dtype.name} at TP4: {DIMS.manifest.display_name}'s BF8 experts serve TP1 and "
+            "TP2 only"
+        )
 
 
 def moe_compute_kwargs(expert_dtype: ExpertDtype) -> dict[str, Any]:

@@ -75,19 +75,18 @@ def test_dtype_option_and_fidelity(monkeypatch):
     assert (ttnn.bfloat8_b in moe_module.ROUTED_EXPERT_DTYPES) == (not DIMS.manifest.reference_dims)
 
 
-def test_bf8_refused_without_op_support(monkeypatch):
-    import ttnn
-
-    class Op:
-        __doc__ = "moe_compute(..., w0_w1: BFLOAT4_B, ...)"
-
-    monkeypatch.setattr(ttnn.experimental, "moe_compute", Op())
-    assert "BFLOAT8_B" in model_experts.moe_compute_bf8_support()
-    with pytest.raises(RuntimeError, match="BFLOAT8_B"):  # allow-pytest.raises: loud refusal
-        model_experts.require_op_support(BF8)
-    model_experts.require_op_support(BF4)
-    Op.__doc__ = "weights: BFLOAT4_B or BFLOAT8_B"
-    assert model_experts.moe_compute_bf8_support() is None
+def test_bf8_refused_at_the_reference_dims_and_tp4():
+    for tp in (1, 2, 4):
+        model_experts.require_op_support(BF4, tp)
+    if DIMS.manifest.reference_dims:
+        for tp in (1, 2, 4):
+            with pytest.raises(UnsupportedModelDims, match="cache only"):  # allow-pytest.raises: loud refusal
+                model_experts.require_op_support(BF8, tp)
+    else:
+        model_experts.require_op_support(BF8, 1)
+        model_experts.require_op_support(BF8, 2)
+        with pytest.raises(UnsupportedModelDims, match="TP4"):  # allow-pytest.raises: loud refusal
+            model_experts.require_op_support(BF8, 4)
 
 
 def test_identity_keyed_by_model_and_dtype_outside_the_reference_converter():

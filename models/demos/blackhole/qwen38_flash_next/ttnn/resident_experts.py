@@ -256,7 +256,7 @@ class Qwen38ResidentExperts(hybrid.Qwen38HybridExperts):
                 f"{DIMS.manifest.display_name}: the all-resident experts serve TP{RESIDENT_TP_SIZES}, not TP{TP_SIZE}"
             )
         refuse_offload()
-        model_experts.require_op_support(cache.expert_dtype)
+        model_experts.require_op_support(cache.expert_dtype, TP_SIZE)
         self.cache = cache
         self.mesh_device = mesh_device
         self.mesh_contract = mesh_contract

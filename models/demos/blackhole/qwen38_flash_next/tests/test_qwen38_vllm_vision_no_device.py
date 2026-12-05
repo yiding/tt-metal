@@ -414,7 +414,13 @@ class _Limits(dict):
     pass
 
 
-def _fake_info(limit_per_prompt, mm_processor_kwargs=None, language_model_only=False):
+def _fake_info(
+    limit_per_prompt,
+    mm_processor_kwargs=None,
+    language_model_only=False,
+    checkpoint="/nonexistent",
+    trust_remote_code=False,
+):
     from vllm.config.multimodal import MultiModalConfig
 
     info_cls = vllm_adapter.Qwen38ForCausalLM._processor_factory.info
@@ -426,6 +432,9 @@ def _fake_info(limit_per_prompt, mm_processor_kwargs=None, language_model_only=F
     seen = {}
 
     class Ctx:
+        model_config = SimpleNamespace(model=str(checkpoint), trust_remote_code=trust_remote_code)
+        tokenizer = "served-tokenizer"
+
         def get_mm_config(self):
             return mm_config
 
@@ -458,6 +467,72 @@ def test_no_device_default_caps_and_their_overrides(monkeypatch) -> None:
     monkeypatch.setenv(vllm_vision.VISION_DEVICE_VARIABLE, "off")
     info, _ = _fake_info({})
     assert info.get_supported_mm_limits() == {"image": 0, "video": 0} and info.allowed_mm_limits["image"] == 0
+
+
+def test_no_device_processor_names_checkpoint_code(tmp_path) -> None:
+    assert not vllm_vision.processor_names_checkpoint_code(tmp_path / "missing")
+    (tmp_path / "preprocessor_config.json").write_text('{"image_processor_type": "Qwen2VLImageProcessorFast"}')
+    (tmp_path / "tokenizer_config.json").write_text("not json")
+    assert not vllm_vision.processor_names_checkpoint_code(tmp_path)
+    (tmp_path / "processor_config.json").write_text('{"auto_map": {"AutoProcessor": "processing_x.XProcessor"}}')
+    assert vllm_vision.processor_names_checkpoint_code(tmp_path)
+
+
+@needs_vllm
+def test_no_device_a_checkpoint_with_its_own_processor_code_gets_the_stock_processor(tmp_path, monkeypatch) -> None:
+    """Such a checkpoint's processor is built from stock parts and the served tokenizer with the default pixel cap;
+    with --trust-remote-code (or a checkpoint without code) the context loads it as before."""
+
+    monkeypatch.delenv(vllm_vision.VISION_DEVICE_VARIABLE, raising=False)
+    (tmp_path / "processor_config.json").write_text('{"auto_map": {"AutoProcessor": "processing_x.XProcessor"}}')
+    built = []
+    monkeypatch.setattr(
+        vllm_vision,
+        "stock_hf_processor",
+        lambda checkpoint, tokenizer, **kwargs: built.append((checkpoint, tokenizer, kwargs)),
+    )
+    info, seen = _fake_info({}, checkpoint=tmp_path)
+    info.get_hf_processor()
+    # the context's merged mm kwargs (the configured ones, and the pixel cap), as the context's own load gets them
+    merged = info.ctx.get_merged_mm_kwargs({"max_pixels": 1792 * 1792})
+    assert built == [(str(tmp_path), "served-tokenizer", merged)] and not seen
+    info, seen = _fake_info({}, {"max_pixels": 1024 * 1024}, checkpoint=tmp_path)
+    info.get_hf_processor()
+    assert built[-1][2] == info.ctx.get_merged_mm_kwargs({}) and built[-1][2]["max_pixels"] == 1024 * 1024
+    built.clear()
+    info, seen = _fake_info({}, checkpoint=tmp_path, trust_remote_code=True)
+    info.get_hf_processor()
+    assert not built and seen == {"max_pixels": 1792 * 1792}
+
+
+SECOND_CHECKPOINT = vllm_adapter.Path("/data/models/Qwen4-35B-A3B")
+
+
+@pytest.mark.skipif(
+    not (SECOND_CHECKPOINT / "tokenizer-compat" / "tokenizer.json").is_file()
+    or importlib.util.find_spec("transformers.models.qwen3_vl") is None,
+    reason="needs the second model's checkpoint and Transformers' Qwen3-VL",
+)
+def test_no_device_the_second_checkpoint_stock_processor_runs_no_checkpoint_code() -> None:
+    from PIL import Image
+    from transformers import AutoTokenizer
+
+    assert vllm_vision.processor_names_checkpoint_code(SECOND_CHECKPOINT)
+    tokenizer = AutoTokenizer.from_pretrained(str(SECOND_CHECKPOINT / "tokenizer-compat"))
+    processor = vllm_vision.stock_hf_processor(SECOND_CHECKPOINT, tokenizer, max_pixels=vllm_vision.DEFAULT_MAX_PIXELS)
+    assert processor is vllm_vision.stock_hf_processor(
+        SECOND_CHECKPOINT, tokenizer, max_pixels=vllm_vision.DEFAULT_MAX_PIXELS
+    )
+    assert processor.tokenizer is tokenizer and processor.image_token == "<|image_pad|>"
+    assert processor.image_token_id == tokenizer.convert_tokens_to_ids("<|image_pad|>")
+    assert processor.image_processor.size["longest_edge"] == vllm_vision.DEFAULT_MAX_PIXELS
+    out = processor(
+        text=[vllm_vision.IMAGE_PLACEHOLDER + "hi"], images=[Image.new("RGB", (640, 480))], return_tensors="pt"
+    )
+    grid = out["image_grid_thw"].tolist()
+    assert grid == [[1, 30, 40]]
+    pads = int((out["input_ids"] == processor.image_token_id).sum())
+    assert pads == 30 * 40 // 4 and out["pixel_values"].shape == (30 * 40, vllm_vision.PATCH_DIM)
 
 
 # -- VS4: the chain's untracked streamed scope stays off for image prompts ----------------------------------------------

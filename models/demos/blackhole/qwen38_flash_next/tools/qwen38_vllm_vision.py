@@ -11,7 +11,7 @@ call (``QWEN38_VLLM_VISION_THREADS``), an LRU of features by vLLM's ``mm_identif
 with the prompt's MRoPE positions (``vision_splice.Qwen38VisionPrompt``), as the chat server does at TP4.
 
 * Registration (:func:`register_multimodal`): vLLM's Qwen3-VL processor (the checkpoint's own processor, run in the API
-  server) with :class:`Qwen38ProcessingInfo` (the ``Qwen4ExpConfig``; images only; the default caps below) and vLLM's
+  server; for a checkpoint whose processor config names its own code, :func:`stock_hf_processor`) with :class:`Qwen38ProcessingInfo` (the ``Qwen4ExpConfig``; images only; the default caps below) and vLLM's
   Qwen3-VL dummy inputs; ``get_placeholder_str`` is the chat template's image marker. Without vLLM (the no-device
   suites in python_env) nothing is registered.
 * Caps (user decision 2026-11-22): at most ``DEFAULT_MAX_PIXELS`` = 1792² pixels per image (larger images are resized
@@ -36,6 +36,7 @@ Debug: ``QWEN38_VLLM_VISION_DUMP=<dir>`` saves each image prefill's ids, grids, 
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
 import time
@@ -396,6 +397,53 @@ def _explicit_pixel_cap(kwargs: Mapping[str, Any]) -> bool:
     return any(key in source for source in (kwargs, nested) for key in ("max_pixels", "size"))
 
 
+PROCESSOR_CONFIG_FILES = ("processor_config.json", "preprocessor_config.json", "tokenizer_config.json")
+_STOCK_PROCESSORS: dict[tuple, Any] = {}
+
+
+def processor_names_checkpoint_code(checkpoint: str | os.PathLike) -> bool:
+    """True when the checkpoint's processor, image processor or tokenizer config names code shipped in the checkpoint
+    (``auto_map``). Transformers then refuses ``Qwen3VLProcessor.from_pretrained`` without ``trust_remote_code``, even
+    with the served tokenizer passed in, because it loads the checkpoint's own tokenizer first."""
+
+    for name in PROCESSOR_CONFIG_FILES:
+        try:
+            document = json.loads((Path(checkpoint) / name).read_text())
+        except (OSError, ValueError):
+            continue
+        if isinstance(document, Mapping) and "auto_map" in document:
+            return True
+    return False
+
+
+def stock_hf_processor(checkpoint: str | os.PathLike, tokenizer: Any, **kwargs: object):
+    """vLLM's Qwen3-VL processor built from stock Transformers parts: the checkpoint's image and video processors
+    (their ``*_processor_type``, loaded with ``trust_remote_code=False``) and the served tokenizer (``--tokenizer``,
+    with its chat template). Runs no checkpoint code. ``kwargs`` (vLLM's merged mm kwargs: ``max_pixels``, ``size``,
+    ``images_kwargs``) go to the image processor. Cached per checkpoint, tokenizer and kwargs."""
+
+    from transformers import AutoImageProcessor, AutoVideoProcessor
+    from transformers.models.qwen3_vl.processing_qwen3_vl import Qwen3VLProcessor
+
+    image_kwargs = {key: value for key, value in kwargs.items() if key not in ("tokenizer", "images_kwargs")}
+    nested = kwargs.get("images_kwargs")
+    if isinstance(nested, Mapping):
+        image_kwargs.update(nested)
+    key = (str(checkpoint), id(tokenizer), repr(sorted(image_kwargs.items())))
+    processor = _STOCK_PROCESSORS.get(key)
+    if processor is None:
+        image_processor = AutoImageProcessor.from_pretrained(str(checkpoint), trust_remote_code=False, **image_kwargs)
+        video_processor = AutoVideoProcessor.from_pretrained(str(checkpoint), trust_remote_code=False)
+        processor = Qwen3VLProcessor(
+            image_processor=image_processor,
+            tokenizer=tokenizer,
+            video_processor=video_processor,
+            chat_template=getattr(tokenizer, "chat_template", None),
+        )
+        _STOCK_PROCESSORS[key] = processor
+    return processor
+
+
 def processing_info_class() -> type:
     """:class:`Qwen38ProcessingInfo` (built on first use: it subclasses vLLM's Qwen3-VL processing info)."""
 
@@ -429,6 +477,13 @@ def processing_info_class() -> type:
 
             if not _explicit_pixel_cap(self.ctx.get_merged_mm_kwargs(kwargs)):
                 kwargs = {**kwargs, "max_pixels": DEFAULT_MAX_PIXELS}
+            model_config = self.ctx.model_config
+            if not model_config.trust_remote_code and processor_names_checkpoint_code(model_config.model):
+                # a checkpoint whose processor is its own code (the second model): the same processor from stock
+                # parts and the served tokenizer, without running that code
+                return stock_hf_processor(
+                    model_config.model, self.ctx.tokenizer, **self.ctx.get_merged_mm_kwargs(kwargs)
+                )
             return self.ctx.get_hf_processor(Qwen3VLProcessor, **kwargs)
 
     return Qwen38ProcessingInfo

@@ -12,8 +12,10 @@ the same order: :func:`launch_prefix` does what :meth:`segments.Qwen38SegmentRep
 host-routed cut (the pass hooks, i.e. the expert cache's boundary, then the segments; for an overlapped cut also the
 shared expert's segment), :func:`resume_prefix` what it does from that cut on (service it, run the rest).
 
-Only the replayer's public pieces are used (``pass_hooks``, ``service_host_routed``, ``run(trace, start)``), plus its
-``_enqueue`` (the timed enqueue the replay loop itself uses) and ``_trace_cut_start`` (the cut trace's record).
+Only the replayer's public pieces are used (``pass_hooks``, ``service_host_routed``, ``run(trace, start)``,
+``flush_deferred``), plus its ``_enqueue`` (the timed enqueue the replay loop itself uses), ``_trace_cut_start`` (the
+cut trace's record) and ``_depth`` (the resume services its cut as inside a replay, so D43's deferred cut bookkeeping
+lands where :meth:`run` puts it: after the next segment's enqueue).
 """
 
 from __future__ import annotations
@@ -86,6 +88,8 @@ def launch_prefix(trace_id: Any, enqueue: Callable[[Any], Any]) -> Qwen38Pending
     index = 0
     while True:
         replayer._enqueue(trace.trace_ids[index])
+        if replayer._deferred:  # as run(): earlier bookkeeping under the segment just enqueued (none is left normally)
+            replayer.flush_deferred()
         if index == segments - 1:
             replayer.counters.runs += 1
             return LAUNCHED
@@ -126,16 +130,23 @@ def resume_prefix(pending: Qwen38PendingCut | str) -> None:
         # the CPU workers spin from here (run() wakes them at the cut's enqueue; here the plugin's Python ran between,
         # and spinning workers would only slow it down). Host-side only: the device order is unchanged.
         replayer.wake()
-    if not pending.overlapped:
-        replayer.service_host_routed(pending.cut)
-    elif pending.event is None:
-        replayer.service_host_routed(pending.cut, read_cq_id=replayer.read_cq_id)
-    else:
-        ttnn.wait_for_event(replayer.read_cq_id, pending.event)
-        replayer.service_host_routed(pending.cut, read_cq_id=replayer.read_cq_id)
+    # serviced as inside run() (depth 1): the cut's deferred bookkeeping (D43, ``defer``) then runs right after the
+    # next segment's enqueue, as in run(), not at the end of the service (where a service outside a replay flushes)
+    replayer._depth += 1
+    try:
+        if not pending.overlapped:
+            replayer.service_host_routed(pending.cut)
+        elif pending.event is None:
+            replayer.service_host_routed(pending.cut, read_cq_id=replayer.read_cq_id)
+        else:
+            ttnn.wait_for_event(replayer.read_cq_id, pending.event)
+            replayer.service_host_routed(pending.cut, read_cq_id=replayer.read_cq_id)
+    finally:
+        replayer._depth -= 1
     if pending.next_index < trace.segments:
-        end = replayer.run(trace, pending.next_index)
+        end = replayer.run(trace, pending.next_index)  # flushes the deferred bookkeeping under its first enqueue
         if end != trace.segments:
             raise segments_module.Qwen38SegmentError(f"segmented trace {trace.label!r} stopped at segment {end}")
     else:
         replayer.counters.runs += 1
+        replayer.flush_deferred()  # as run() on its return

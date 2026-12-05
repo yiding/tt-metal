@@ -45,11 +45,16 @@ from models.demos.blackhole.qwen38_flash_next.ttnn import early_pass, segments
 # -- the prefix and its resume against the replayer's own run ----------------------------------------------------------
 
 
-def _verify_trace(fake_ttnn, *, overlap: bool):
-    """A pass launch as the chain captures it: segments with host-routed cuts at layers 4 and 9 (no pause)."""
+def _verify_trace(fake_ttnn, *, overlap: bool, defers: list | None = None):
+    """A pass launch as the chain captures it: segments with host-routed cuts at layers 4 and 9 (no pause). With
+    ``defers``, each cut hands its bookkeeping to ``defers[-1]`` (a replayer's ``defer``, D43) and logs it when it runs."""
 
     def routed(layer, hidden, indices, scores, out=None):
         fake_ttnn.events.append(("routed", layer))
+        if defers:
+            work = partial(fake_ttnn.events.append, ("bookkeeping", layer))
+            if not defers[-1](work):
+                work()
         out.zero_()
         return out
 
@@ -75,15 +80,20 @@ def _replayer(fake_ttnn, read_cq: int, hooks: list):
     return replayer, woken
 
 
+@pytest.mark.parametrize("defer", [False, True])
 @pytest.mark.parametrize("overlap", [False, True])
 @pytest.mark.parametrize("read_cq", [0, 1])
-def test_prefix_and_resume_put_the_runs_events_on_the_device(fake_ttnn, overlap, read_cq) -> None:
-    trace = _verify_trace(fake_ttnn, overlap=overlap)
+def test_prefix_and_resume_put_the_runs_events_on_the_device(fake_ttnn, overlap, read_cq, defer) -> None:
+    defers: list = []
+    trace = _verify_trace(fake_ttnn, overlap=overlap, defers=defers)
 
     fake_ttnn.events.clear()
     hooks: list = []
     replayer, woken = _replayer(fake_ttnn, read_cq, hooks)
+    replayer.defer_bookkeeping = defer
+    defers.append(replayer.defer)
     assert replayer.run(trace) == trace.segments
+    assert sum(event[0] == "bookkeeping" for event in fake_ttnn.events) == 2
     expected = list(fake_ttnn.events)
     expected_counters = (replayer.counters.runs, replayer.counters.segments, replayer.counters.cuts)
     assert hooks == ["verify_head"] and woken == ["wake", "wake"]
@@ -91,6 +101,8 @@ def test_prefix_and_resume_put_the_runs_events_on_the_device(fake_ttnn, overlap,
     fake_ttnn.events.clear()
     hooks = []
     replayer, woken = _replayer(fake_ttnn, read_cq, hooks)
+    replayer.defer_bookkeeping = defer
+    defers.append(replayer.defer)
     handle = segments.Qwen38SegmentedReplay(trace, replayer)
     pending = early_pass.launch_prefix(handle, lambda _: pytest.fail("a segmented launch goes through the replayer"))
     assert isinstance(pending, early_pass.Qwen38PendingCut) and pending.overlapped == overlap
@@ -107,6 +119,7 @@ def test_prefix_and_resume_put_the_runs_events_on_the_device(fake_ttnn, overlap,
     assert events[:marker] == first
     assert hooks == ["verify_head"] and woken == ["wake", "wake"]
     assert (replayer.counters.runs, replayer.counters.segments, replayer.counters.cuts) == expected_counters
+    assert not replayer._deferred
 
 
 def test_prefix_of_an_unsegmented_launch_enqueues_it_whole() -> None:

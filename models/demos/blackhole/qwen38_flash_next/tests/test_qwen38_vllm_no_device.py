@@ -18,6 +18,7 @@ import pytest
 import torch
 
 from models.demos.blackhole.qwen38_flash_next.chat import IM_START_ID, TOKENIZER_SIZE, VOCAB_SIZE
+from models.demos.blackhole.qwen38_flash_next.config import DIMS
 from models.demos.blackhole.qwen38_flash_next.mrope import IMAGE_TOKEN_ID
 from models.demos.blackhole.qwen38_flash_next.tools import qwen38_chain_build as chain_build
 from models.demos.blackhole.qwen38_flash_next.tools import qwen38_sampling as sampling_step
@@ -388,6 +389,22 @@ def test_no_device_kv_budget_and_allocation(monkeypatch) -> None:
     monkeypatch.setenv(vllm_adapter.POOL_TOKENS_ENV, "100000")
     assert cls.get_max_tokens_all_users(max_model_len=32000, max_num_seqs=1, num_devices=2) == 100000
     assert cls.get_max_tokens_all_users(max_model_len=262016, max_num_seqs=1, num_devices=2) == 262016
+
+
+def test_no_device_paged_pool_cap_from_the_measurement() -> None:
+    """Q3a: the first model keeps D2's 384k TP2 cap; a model at other dims caps at its dtype's two default contexts,
+    held to the measured free bytes beside the 262,144 build's pool."""
+
+    if DIMS.manifest.reference_dims:
+        assert vllm_adapter.paged_pool_cap_tp2() == vllm_adapter.PAGED_POOL_TOKENS_TP2 == 384_000
+    # the second model's QSA row (10 QSA layers x (1,024 + 64) bytes): bf4 2 x 262,144, bf8 2 x 131,072
+    assert vllm_adapter.measured_pool_cap("bf4", 10_880) == 2 * 262_144
+    assert vllm_adapter.measured_pool_cap("bf8", 10_880) == 2 * 131_072
+    # the measurement holds the cap: a row that leaves too little beside the 262,144 pool caps below two contexts
+    tight = vllm_adapter.measured_pool_cap("bf4", 1 << 20)
+    assert 262_144 < tight < 2 * 262_144
+    spare = 17_841_000_000 - (4 << 30)
+    assert tight == 262_144 + spare // (1 << 20)
 
 
 def test_no_device_paged_pool_geometry_from_the_launch(monkeypatch) -> None:

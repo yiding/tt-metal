@@ -64,7 +64,7 @@ import torch
 
 from models.demos.blackhole.qwen38_flash_next import vision_splice
 from models.demos.blackhole.qwen38_flash_next.chat import TOKENIZER_SIZE, VOCAB_SIZE
-from models.demos.blackhole.qwen38_flash_next.config import LAYER_PATTERN
+from models.demos.blackhole.qwen38_flash_next.config import DIMS, LAYER_PATTERN
 from models.demos.blackhole.qwen38_flash_next.tools import qwen38_sampling as sampling_step
 from models.demos.blackhole.qwen38_flash_next.tools import qwen38_vllm_prefix as vllm_prefix
 from models.demos.blackhole.qwen38_flash_next.tools import qwen38_vllm_vision as vllm_vision
@@ -78,6 +78,7 @@ from models.demos.blackhole.qwen38_flash_next.tools.qwen38_chain_build import (
 from models.demos.blackhole.qwen38_flash_next.tools.qwen38_chat_session import (
     CHUNK_PREFILL_MIN_ROWS,
     RESIDUE_CLASSES,
+    LANES_IMAGE_BYTES_PER_DEVICE_SLOPE,
     Qwen38ChatChainError,
     Qwen38ChatSession,
 )
@@ -297,10 +298,44 @@ def launch_command_queues() -> int | None:
 # least one context).
 PAGED_POOL_TOKENS_TP2 = 384_000
 POOL_TOKENS_ENV = "QWEN38_QSA_POOL_TOKENS"
+# Q3a: a model at other dims caps the TP2 pool from its own measurement instead of D2's: one dtype-default context per
+# sequence for two sequences (bf4 2 x 262,144; bf8 2 x 131,072), held to what the free bytes per card measured during
+# decode of the 262,144 one-sequence build (Q2b) keep beside that build's own pool, after the dtype's workspace.
+POOL_SEQS2_CONTEXT_BY_EXPERT_DTYPE = {"bf4": 262_144, "bf8": 131_072}
+POOL_FREE_BYTES_AT_262K_BY_EXPERT_DTYPE = {"bf4": 17_841_000_000, "bf8": 8_450_000_000}  # per card, TP2, seqs 1
+POOL_WORKSPACE_BYTES_BY_EXPERT_DTYPE = {"bf4": 4 << 30, "bf8": 4 << 30}  # the launcher's dtype default workspace
+POOL_MEASURED_CONTEXT = 262_144
+
+
+def paged_pool_bytes_per_token() -> int:
+    """The paged pool's bytes per token per device: every QSA layer's K/V row and its compressed index row."""
+
+    return LANES_IMAGE_BYTES_PER_DEVICE_SLOPE
+
+
+def paged_pool_cap_tp2(expert_dtype: str | None = None) -> int:
+    """The TP2 pool cap: D2's 384k on the first model; elsewhere the dtype's two default contexts, held to the measured
+    free bytes (see :data:`POOL_SEQS2_CONTEXT_BY_EXPERT_DTYPE`)."""
+
+    if DIMS.manifest.reference_dims:
+        return PAGED_POOL_TOKENS_TP2
+    from models.demos.blackhole.qwen38_flash_next.ttnn.model_experts import expert_dtype_from_env
+
+    return measured_pool_cap(expert_dtype or expert_dtype_from_env().name, paged_pool_bytes_per_token())
+
+
+def measured_pool_cap(expert_dtype: str, bytes_per_token: int) -> int:
+    """Two dtype-default contexts, held to the measured free bytes beside the 262,144 build's own pool."""
+
+    wanted = 2 * POOL_SEQS2_CONTEXT_BY_EXPERT_DTYPE[expert_dtype]
+    spare = POOL_FREE_BYTES_AT_262K_BY_EXPERT_DTYPE[expert_dtype] - POOL_WORKSPACE_BYTES_BY_EXPERT_DTYPE[expert_dtype]
+    held = POOL_MEASURED_CONTEXT + max(spare, 0) // int(bytes_per_token)
+    return min(wanted, held)
 
 
 def paged_pool_tokens(max_model_len: int, seqs: int) -> int:
-    """The pool's tokens under paging: the launch's contexts (D2's cap at TP2), at least one full context."""
+    """The pool's tokens under paging: the launch's contexts (the TP2 cap, :func:`paged_pool_cap_tp2`), at least one
+    full context."""
 
     context = int(max_model_len or 0)
     value = os.environ.get(POOL_TOKENS_ENV, "")
@@ -309,7 +344,7 @@ def paged_pool_tokens(max_model_len: int, seqs: int) -> int:
     else:
         tokens = context * max(int(seqs), 1)
         if TP_SIZE == 2:
-            tokens = min(tokens, PAGED_POOL_TOKENS_TP2)
+            tokens = min(tokens, paged_pool_cap_tp2())
     return max(tokens, context)
 
 

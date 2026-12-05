@@ -8,6 +8,8 @@
 * The first model's cache identities (checkpoint hashes, routed BF4 group / pair / TP4 keys, the model-I/O and
   live-build keys, the converter-source digests, the cache layout) are byte-identical to before
   (``tests/model_cache_identities_q38fn.json``), so none of its caches is reconverted or invalidated.
+* The same routed BF4 group / pair keys computed with every converter source at its real digest (tt-metal's
+  moe_compute layout packer and host block-float encoders included) equal today's on-disk keys.
 * The second model's dims parse from its checked-in config, its caches are keyed, every fused kernel is refused for
   it, and the device sites that are not re-parameterized for it fail loudly.
 
@@ -75,6 +77,72 @@ def test_first_model_cache_identities_unchanged_static(tmp_path, tp):
     assert not differing, (
         f"TP{tp}: the first model's cache identities changed (its caches would be reconverted or invalidated; "
         f"ttnn/bf4.py, bf4_pack.py and bf4_pair_pack.py are part of the routed BF4 identity): {differing}"
+    )
+
+
+# The first model's routed BF4 group and pair cache keys as they are on disk today (bf4-groups/<ring8 key> and
+# bf4-pairs/<ring8 key> under /data/models/qwen38-cache/caches; ring 7 computed the same day), with every converter
+# source they hash at its real digest: the model's packers, tt-metal's moe_compute layout packer
+# (ttnn/ttnn/_experimental/moe_compute_utils.py) and tt-metal's host block-float encoders. The identity test above fixes
+# the source digests to stand-ins, so it does not see a change to a tt-metal converter source; this one does. The
+# digests of the tt-metal sources here also cover the TP4 BF4 identity (bf4.CONVERTER_SOURCES is bf4.py plus the same
+# tt-metal files). Computed from the ttnn package the process imports (the tree whose caches it would read).
+ROUTED_BF4_LIVE_KEYS = {
+    "bf4.groups.ring7": "7f700cc67b46da7cbc76579d017c636f9613eca16a655bc16eb2c7be7097536d",
+    "bf4.groups.ring8": "14b84e343f0769b67394e78cf19029fbef32f886fc63e4af7fecd8b8bb2c0d2d",
+    "bf4.pairs.ring7": "c4657e62e9cdd566d8b90f0936b7bff19f142831440b973475c98591c7b4c706",
+    "bf4.pairs.ring8": "16734777e25681e34d99f240ec684618b16cc93f71749215832aa6929c3f078a",
+    "source:models/demos/blackhole/qwen38_flash_next/ttnn/bf4_pack.py": (
+        "5d2578d289e7bcaa5523cfe11dc594438b2c8f0f34e373dbc122890c0ca3e4a5"
+    ),
+    "source:models/demos/blackhole/qwen38_flash_next/ttnn/bf4_pair_pack.py": (
+        "9d12044899c9cb43c82fed8fe4ce738026a8fc55110924b8a38cdf1f469abdc1"
+    ),
+    "source:tt_metal/impl/data_format/bfloat4.cpp": "555512d30e4c3a05228f7954b0ef520b1de62adefc62851dd7cca4c19f554c84",
+    "source:tt_metal/impl/data_format/bfp_simd.hpp": "a6dadf193cf8e8cd78cdea30c32cfa8decabf6a1445ac7eab3a19f69de929db9",
+    "source:tt_metal/impl/data_format/bfp_tile_encode.hpp": (
+        "750c8babae3a245f9da0ac590cf41377aa2f427c4f49fe6aeb8d86ab5483f5f3"
+    ),
+    "source:tt_metal/impl/data_format/blockfloat_common.cpp": (
+        "65e00dd2823532b1fd4254f0801cce1ea5c48ed41a6a2ba43cb7bb2ad193a020"
+    ),
+    "source:tt_metal/impl/data_format/blockfloat_common.hpp": (
+        "9d8d9d2f11427c4ccaf7b5c68e1e4e27e5f9a808d3f5c4b565f3b7c3de82a82b"
+    ),
+    "source:tt_metal/impl/tensor/host_tensor_factory.cpp": (
+        "bcbac3cb398ef000a6f5f3aeecf2e359c5cbcc7098f65b2134ec3c173fd4cad0"
+    ),
+    "source:ttnn/ttnn/_experimental/moe_compute_utils.py": (
+        "80630a25afdd553b9cdd635c43fa9782332b4b44c25b7105cde33d8a966198fc"
+    ),
+}
+
+ROUTED_BF4_LIVE_PROCESS = textwrap.dedent("""
+    import json
+    from models.demos.blackhole.qwen38_flash_next.ttnn import bf4, bf4_pack, bf4_pair_pack
+
+    keys = {}
+    for ring in bf4_pack.BLACKHOLE_RING_SIZES:
+        keys[f"bf4.groups.ring{ring}"] = bf4.BF4GroupCacheIdentity.for_ring(ring).key
+        keys[f"bf4.pairs.ring{ring}"] = bf4.BF4PairCacheIdentity.for_ring(ring).key
+    # the pair sources are the group sources plus bf4_pair_pack.py
+    for path, digest in bf4_pair_pack.pair_converter_source_identity():
+        keys[f"source:{path}"] = digest
+    print("KEYS " + json.dumps(keys, sort_keys=True))
+    """)
+
+
+def test_first_model_routed_bf4_live_keys_unchanged_static():
+    result = _run(["-c", ROUTED_BF4_LIVE_PROCESS], _environment(2))
+    assert result.returncode == 0, result.stderr[-4000:]
+    line = next(line for line in result.stdout.splitlines() if line.startswith("KEYS "))
+    actual = json.loads(line[len("KEYS ") :])
+    expected = ROUTED_BF4_LIVE_KEYS
+    differing = {name: (expected.get(name), actual.get(name)) for name in expected.keys() | actual.keys()}
+    differing = {name: pair for name, pair in differing.items() if pair[0] != pair[1]}
+    assert not differing, (
+        "the first model's routed BF4 group / pair cache keys or their converter sources changed (its 65 GB caches "
+        f"would no longer be found and would be reconverted; tt-metal's converter sources are part of them): {differing}"
     )
 
 
@@ -228,8 +296,7 @@ def test_second_model_dims_static():
         manifests.require_tiles_divide("test site", dims.hidden_tiles, 5)
 
 
-SECOND_MODEL_PROCESS = textwrap.dedent(
-    """
+SECOND_MODEL_PROCESS = textwrap.dedent("""
     import pytest
     from models.demos.blackhole.qwen38_flash_next import config, manifests
     from models.demos.blackhole.qwen38_flash_next import ttnn as model_ttnn  # registers every fused kernel
@@ -259,8 +326,7 @@ SECOND_MODEL_PROCESS = textwrap.dedent(
         from models.demos.blackhole.qwen38_flash_next.tools import bf4_group_cache
         bf4_group_cache.main(["info"])
     print("ok")
-    """
-)
+    """)
 
 
 def test_second_model_is_keyed_refused_and_fails_closed_static():

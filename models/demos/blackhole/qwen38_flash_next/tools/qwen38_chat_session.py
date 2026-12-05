@@ -34,7 +34,7 @@ from models.demos.blackhole.qwen38_flash_next.chat import (
     VOCAB_SIZE,
     Qwen38ChatFormatError,
 )
-from models.demos.blackhole.qwen38_flash_next.config import LAYER_PATTERN
+from models.demos.blackhole.qwen38_flash_next.config import DIMS, LAYER_PATTERN
 from models.demos.blackhole.qwen38_flash_next.tools import hardware_profiles, physical_route
 from models.demos.blackhole.qwen38_flash_next.tools import qwen38_chat_protocol as protocol
 from models.demos.blackhole.qwen38_flash_next.tools import qwen38_sampling as sampling_step
@@ -56,6 +56,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn import gdn as gdn_module
 from models.demos.blackhole.qwen38_flash_next.ttnn import hybrid as hybrid_module
 from models.demos.blackhole.qwen38_flash_next.ttnn import mtp_draft_sampling as draft_sampling_module
 from models.demos.blackhole.qwen38_flash_next.ttnn import mtp_v2
+from models.demos.blackhole.qwen38_flash_next.ttnn import ple as ple_module
 from models.demos.blackhole.qwen38_flash_next.ttnn import qsa as qsa_module
 from models.demos.blackhole.qwen38_flash_next.ttnn import qsa_paged
 from models.demos.blackhole.qwen38_flash_next.ttnn import segments as segments_module
@@ -456,9 +457,41 @@ def mtp_capacity_admission(
 # The lanes' DRAM per bank (``--lanes B``), modeled from the lane families' shapes (ttnn/lanes.py, ttnn/mtp_lanes.py)
 # with a measured per-lane slope correction and the growth margin on every term; the required side of
 # ``lanes_capacity_admission``.
-LANES_IMAGE_BYTES_PER_DEVICE_SLOPE = 13_056  # per context row: the 12 KV slabs and the 12 compressed caches
-LANES_IMAGE_BYTES_PER_DEVICE_FIXED = 29_684_736  # the recurrent states, ring slots, stagings, rings, PLE slots
-LANES_FIXED_BYTES_PER_DEVICE = 60_424_192  # the KV import scratch (13 layers x 4,096 rows) and the GDN lane rows qkv
+# The lane families' dims (ttnn/lanes.py _lane_shapes): QSA layers, the per-device KV row and index head, the GDN
+# recurrent state and qkv row, the PLE slots (first model: 12 QSA / 36 GDN layers, 512 / 128 / 24 x 128^2 / 5120, 4 x 640).
+LANES_QSA_LAYERS = LAYER_PATTERN.count("full_attention")
+LANES_KV_ROW_BYTES = qsa_module.KV_ROW_WIDTH * 2  # bf16 K and V of the card's KV head per row
+LANES_PLE_SLOT_BYTES = ple_module.RESIDUAL_BRANCHES * (DIMS.hidden_size // 4) * 2  # one PLE slot (bf16, 4 branches)
+LANES_IMAGE_BYTES_PER_DEVICE_SLOPE = LANES_QSA_LAYERS * (
+    LANES_KV_ROW_BYTES + qsa_module.INDEX_HEAD_DIM * 2 // qsa_module.COMPRESS_RATIO
+)  # per context row: the KV slabs and the compressed caches of every QSA layer (13,056 on the first model)
+
+
+def _lanes_image_fixed_bytes_from_families() -> int:
+    """The context-independent part of one lane's image modeled from the family shapes (``ttnn/lanes.py``): the
+    compressed caches' tile row, stagings and rings per QSA layer, recurrent states and ring slots per GDN layer, the
+    PLE slots. A model without a measured value uses it."""
+
+    tile, rows = ttnn.TILE_SIZE, qsa_module.CACHE_WRITE_ROWS
+    qsa_part = LANES_QSA_LAYERS * (
+        tile * qsa_module.INDEX_HEAD_DIM * 2 + rows * LANES_KV_ROW_BYTES + rows * qsa_module.INDEX_HEAD_DIM * 2
+    )
+    gdn_part = GDN_LAYERS * (
+        gdn_module.VALUE_HEADS_PER_DEVICE * gdn_module.HEAD_DIM * gdn_module.HEAD_DIM * 4
+        + gdn_module.CONV_KERNEL_SIZE * gdn_module.QKV_WIDTH_PER_DEVICE * 2
+    )
+    return qsa_part + gdn_part + ple_module.CONV_STATE_LENGTH * LANES_PLE_SLOT_BYTES
+
+
+# the recurrent states, ring slots, stagings, rings, PLE slots: measured on the first model; modeled elsewhere
+LANES_IMAGE_BYTES_PER_DEVICE_FIXED = (
+    29_684_736 if DIMS.manifest.reference_dims else _lanes_image_fixed_bytes_from_families()
+)
+# the KV import scratch (QSA + MTP layers x 4,096 rows) and the GDN lane rows qkv (bf16 32-row tiles at the TP4 width,
+# the measured form; 60,424,192 on the first model at every width)
+LANES_FIXED_BYTES_PER_DEVICE = (LANES_QSA_LAYERS + 1) * 4096 * LANES_KV_ROW_BYTES + GDN_LAYERS * CHUNK_ROWS * (
+    gdn_module.QKV_WIDTH_PER_DEVICE * TP_SIZE // 4
+) * 2
 LANES_MOE_ROWS_SLOPE_BYTES_PER_BANK = 295_632  # the states remainder per verify MoE row (the 5- and 32-row terms' line)
 LANES_PER_LANE_SLOPE_CORRECTION_PERCENT = 7  # the measured per-lane increment over the modeled one
 # The three lane traces, an upper bound: two measured per device (spread over the banks) and one measured per bank.
@@ -489,7 +522,13 @@ def lanes_mtp_extra_bytes_per_device(allocated_context: int, rows: int) -> int:
     states, the GDN lane rows buffers and constants, the PLE lane rows state, the residual and draft rows."""
 
     context = int(allocated_context)
-    qsa_layers, gdn_layers, heads, head_dim = 12, GDN_LAYERS, gdn_module.VALUE_HEADS_PER_DEVICE, gdn_module.HEAD_DIM
+    qsa_layers, gdn_layers, heads, head_dim = (
+        LANES_QSA_LAYERS,
+        GDN_LAYERS,
+        gdn_module.VALUE_HEADS_PER_DEVICE,
+        gdn_module.HEAD_DIM,
+    )
+    quarter = DIMS.hidden_size // 4  # a PLE / residual branch row (640 on the first model)
     qkv_width, chunk_rows = gdn_module.QKV_WIDTH_PER_DEVICE, CHUNK_ROWS
     mtp_layer_qsa = Qwen38ResidentContext(context).qsa_generic_state_bytes + 2 * 32 * 128 * 2
     backbone_qsa_verify = qsa_layers * 2 * 32 * 128 * 2
@@ -498,8 +537,8 @@ def lanes_mtp_extra_bytes_per_device(allocated_context: int, rows: int) -> int:
     )
     gdn_rows = gdn_layers * gdn_rows_per_layer
     gdn_lane_constants = 2 * chunk_rows * chunk_rows * 2 + 4 * chunk_rows * 4
-    ple_rows = (9 + rows) * 4 * 640 * 2
-    misc = 4 * 640 * 2 + rows * 640 * 2 + 2 * 32 * 128 * 2
+    ple_rows = (ple_module.CONV_STATE_LENGTH + rows) * ple_module.RESIDUAL_BRANCHES * quarter * 2
+    misc = ple_module.RESIDUAL_BRANCHES * quarter * 2 + rows * quarter * 2 + 2 * 32 * 128 * 2
     return mtp_layer_qsa + backbone_qsa_verify + gdn_rows + gdn_lane_constants + ple_rows + misc
 
 
@@ -510,12 +549,12 @@ def lanes_pager_bytes_per_device(allocated_context: int) -> int:
     context = int(allocated_context)
     compressed_rows = context // 4 + 32
     backbone = (
-        12 * compressed_rows * 128 * 2
-        + 36 * gdn_module.VALUE_HEADS_PER_DEVICE * gdn_module.HEAD_DIM * gdn_module.HEAD_DIM * 4
-        + 12 * 32 * 512 * 2
-        + 12 * 32 * 128 * 2
-        + 144 * gdn_module.QKV_WIDTH_PER_DEVICE * 2
-        + 9 * 4 * 640 * 2
+        LANES_QSA_LAYERS * compressed_rows * 128 * 2
+        + GDN_LAYERS * gdn_module.VALUE_HEADS_PER_DEVICE * gdn_module.HEAD_DIM * gdn_module.HEAD_DIM * 4
+        + LANES_QSA_LAYERS * 32 * 512 * 2
+        + LANES_QSA_LAYERS * 32 * 128 * 2
+        + gdn_module.CONV_KERNEL_SIZE * GDN_LAYERS * gdn_module.QKV_WIDTH_PER_DEVICE * 2
+        + ple_module.CONV_STATE_LENGTH * LANES_PLE_SLOT_BYTES
     )
     alignment = compressed_rows * 128 * 2 + 32 * 512 * 2 + 32 * 128 * 2
     stagings = 2 * LANE_KV_STAGINGS * context * 512 * 2

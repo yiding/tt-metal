@@ -28,6 +28,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
+from models.demos.blackhole.qwen38_flash_next.manifests import keyed_cache_root
 from models.demos.blackhole.qwen38_flash_next.tools.qwen38_chat_session import (
     DEFAULT_PREFILL_MODE,
     MTP_DRAFTS,
@@ -418,7 +419,7 @@ def cache_layout(cache_root: Path, label: str) -> dict[str, Path]:
     """The chat server launcher's cache layout under ``cache_root``: ``caches/<label>/{components,model-io}`` and the
     shared ``caches/bf4-experts`` (``label`` is ``c<context>-<profile>``)."""
 
-    caches = Path(cache_root) / "caches"
+    caches = keyed_cache_root(Path(cache_root) / "caches")  # first model: unchanged; others: caches/<model key>
     return {
         "component_cache_root": caches / label / "components",
         "routed_bf4_scratch_root": caches / "bf4-experts",

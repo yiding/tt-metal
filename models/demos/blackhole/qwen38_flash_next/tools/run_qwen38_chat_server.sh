@@ -197,9 +197,15 @@ esac
 
 # -- caches, run directory, environment ---------------------------------------------------------------------------------
 label="c$allocated_context-$hardware_profile"
-caches="$cache_root/caches/$label"
+# Model-keyed caches (manifests.keyed_cache_root): the first model's caches stay at caches/; any other model's
+# (QWEN38_MODEL) go under caches/<model key>/.
+model_caches="$cache_root/caches"
+if [[ -n "${QWEN38_MODEL:-}" && "$QWEN38_MODEL" != qwen38-flash-next ]]; then
+    model_caches="$cache_root/caches/$QWEN38_MODEL"
+fi
+caches="$model_caches/$label"
 run_dir="$cache_root/runs/q38-chat-server-$hardware_profile-$(date -u +%Y%m%dT%H%M%SZ)-$$"
-mkdir -p "$caches/components" "$cache_root/caches/bf4-experts" "$caches/model-io" "$cache_root/jit-cache" "$run_dir/tmp"
+mkdir -p "$caches/components" "$model_caches/bf4-experts" "$caches/model-io" "$cache_root/jit-cache" "$run_dir/tmp"
 
 export TT_METAL_HOME="$TTNN_ROOT"
 export TT_VISIBLE_DEVICES="$visible_devices"
@@ -222,7 +228,7 @@ args=(
     --hardware-profile "$hardware_profile"
     --checkpoint "$checkpoint"
     --component-cache-root "$caches/components"
-    --routed-bf4-scratch-root "$cache_root/caches/bf4-experts"
+    --routed-bf4-scratch-root "$model_caches/bf4-experts"
     --model-io-cache-root "$caches/model-io"
     --phase-log "$run_dir/phase-markers.jsonl"
     --evidence "$run_dir"

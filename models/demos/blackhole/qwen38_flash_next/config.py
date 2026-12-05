@@ -9,8 +9,16 @@ import hashlib
 import json
 import os
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
+
+from models.demos.blackhole.qwen38_flash_next.manifests import (
+    ACTIVE_MANIFEST,
+    MANIFESTS,
+    ModelManifest,
+    manifest_for_document,
+)
 
 # Tensor-parallel widths of the model: 4 is the validated 1x4 mesh; 1 (one card) and 2 (a 1x2 mesh) are the hybrid
 # CPU-offload configurations. The process-wide width is ``QWEN38_TP`` (``ttnn/contracts.py`` TP_SIZE reads it once
@@ -37,8 +45,12 @@ def tp_size_from_env(environ=os.environ) -> int:
 
 _COUNT_WORDS = {1: "one", 2: "two", 4: "four"}
 
-CONFIG_SHA256 = "889658f2508e8c61d409b02e70e0d78d8d4452ec65aaafbe129805d213d2e74b"
-LAYER_PATTERN = ("linear_attention", "linear_attention", "linear_attention", "full_attention") * 12
+# The active model's (``QWEN38_MODEL``, see ``manifests.py``) config identity and layer schedule; for the first model
+# these are its release config's SHA-256 and (3 linear + 1 full attention) x 12.
+CONFIG_SHA256 = ACTIVE_MANIFEST.config_sha256
+
+
+LAYER_TYPE_CYCLE = ("linear_attention", "linear_attention", "linear_attention", "full_attention")
 
 
 def _expect(mapping: dict[str, Any], name: str, expected: Any) -> Any:
@@ -94,6 +106,8 @@ class Qwen38Config:
     mtp_uses_shared_embeddings: bool
     eos_token_id: int
     rope_theta: int
+    # The manifest key (``manifests.MANIFESTS``) this config was admitted as.
+    model: str = "qwen38-flash-next"
 
     @property
     def residual_width(self) -> int:
@@ -122,76 +136,91 @@ class Qwen38Config:
         *,
         config_file: str | Path | None = None,
     ) -> "Qwen38Config":
+        """The config of the checkpoint at ``checkpoint_root``: one of ``manifests.MANIFESTS`` (chosen by its declared
+        architecture), every field equal to that manifest's checked-in config and the bytes hashing to its pin."""
+
         checkpoint_root = Path(checkpoint_root).resolve()
         config_path = Path(config_file) if config_file is not None else checkpoint_root / "config.json"
-        raw = config_path.read_bytes()
+        return cls.from_bytes(config_path.read_bytes(), checkpoint_root=checkpoint_root)
+
+    @classmethod
+    def from_bytes(cls, raw: bytes, *, checkpoint_root: Path, manifest: ModelManifest | None = None) -> "Qwen38Config":
         document = json.loads(raw)
         text = document.get("text_config")
         if not isinstance(text, dict):
             raise ValueError("config field text_config must be an object")
+        if manifest is None:
+            manifest = manifest_for_document(document)
+        reference = _reference_document(manifest.key)
+        ref_text = reference["text_config"]
 
-        _expect(document, "architectures", ["Qwen4ExpForConditionalGeneration"])
-        _expect(document, "model_type", "qwen4_exp")
+        _expect(document, "architectures", list(manifest.architectures))
+        _expect(document, "model_type", manifest.model_type)
         _expect(document, "language_model_only", False)
-        _expect(text, "model_type", "qwen4_exp_text")
+        _expect(text, "model_type", manifest.text_model_type)
         _expect(text, "dtype", "bfloat16")
-        _expect(text, "hidden_size", 2560)
-        _expect(text, "hc_count", 4)
-        _expect(text, "hc_lowrank", 320)
-        _expect(text, "vocab_size", 248320)
-        _expect(text, "num_hidden_layers", 48)
-        _expect(text, "layer_types", list(LAYER_PATTERN))
-        _expect(text, "rms_norm_eps", 1e-6)
-        _expect(text, "max_position_embeddings", 262144)
-        _expect(text, "hidden_act", "silu")
-        _expect(text, "linear_num_key_heads", 16)
-        _expect(text, "linear_num_value_heads", 48)
-        _expect(text, "linear_key_head_dim", 128)
-        _expect(text, "linear_value_head_dim", 128)
-        _expect(text, "linear_conv_kernel_dim", 4)
-        _expect(text, "output_gate_type", "sigmoid")
-        _expect(text, "mamba_ssm_dtype", "float32")
-        _expect(text, "num_attention_heads", 24)
-        _expect(text, "num_key_value_heads", 2)
-        _expect(text, "head_dim", 256)
-        _expect(text, "partial_rotary_factor", 0.25)
-        _expect(text, "indexer_n_heads", 4)
-        _expect(text, "indexer_kv_heads", 1)
-        _expect(text, "indexer_head_dim", 128)
-        _expect(text, "indexer_budget", 2048)
-        _expect(text, "indexer_compress_ratio", 4)
-        _expect(text, "num_experts", 512)
-        _expect(text, "num_experts_per_tok", 10)
+        for name in (
+            "hidden_size",
+            "hc_count",
+            "hc_lowrank",
+            "vocab_size",
+            "num_hidden_layers",
+            "layer_types",
+            "rms_norm_eps",
+            "max_position_embeddings",
+            "hidden_act",
+            "linear_num_key_heads",
+            "linear_num_value_heads",
+            "linear_key_head_dim",
+            "linear_value_head_dim",
+            "linear_conv_kernel_dim",
+            "output_gate_type",
+            "mamba_ssm_dtype",
+            "num_attention_heads",
+            "num_key_value_heads",
+            "head_dim",
+            "partial_rotary_factor",
+            "indexer_n_heads",
+            "indexer_kv_heads",
+            "indexer_head_dim",
+            "indexer_budget",
+            "indexer_compress_ratio",
+            "num_experts",
+            "num_experts_per_tok",
+        ):
+            _expect(text, name, ref_text[name])
+        _check_layer_types(text["layer_types"], text["num_hidden_layers"])
         norm_topk_prob = text.get("norm_topk_prob", True)
         if norm_topk_prob is not True:
             raise ValueError(
                 f"config field norm_topk_prob must resolve to the Qwen4Exp default True, got {norm_topk_prob!r}"
             )
-        _expect(text, "moe_intermediate_size", 640)
-        _expect(text, "shared_expert_intermediate_size", 640)
-        _expect(text, "ple_layer_ids", [2])
-        _expect(text, "ple_embed_dim", 2560)
-        _expect(text, "ngram_size", 3)
-        _expect(text, "heads_per_ngram", 8)
-        _expect(text, "ngram_vocab_size_base", 20_000_000)
-        _expect(text, "split_ngram_parts", 128)
-        _expect(text, "make_ngram_vocab_size_divisible_by", 128)
+        for name in (
+            "moe_intermediate_size",
+            "shared_expert_intermediate_size",
+            "ple_layer_ids",
+            "ple_embed_dim",
+            "ngram_size",
+            "heads_per_ngram",
+            "ngram_vocab_size_base",
+            "split_ngram_parts",
+            "make_ngram_vocab_size_divisible_by",
+        ):
+            _expect(text, name, ref_text[name])
         ple_seed = text.get("seed", 1234)
         if ple_seed != 1234:
             raise ValueError(f"config field seed must resolve to the Qwen4Exp default 1234, got {ple_seed!r}")
-        _expect(text, "ple_conv_kernel_size", 4)
-        _expect(text, "mtp_num_hidden_layers", 1)
-        _expect(text, "mtp_use_dedicated_embeddings", False)
-        _expect(text, "eos_token_id", 248044)
+        for name in ("ple_conv_kernel_size", "mtp_num_hidden_layers", "mtp_use_dedicated_embeddings", "eos_token_id"):
+            _expect(text, name, ref_text[name])
         rope = text.get("rope_parameters")
         if not isinstance(rope, dict):
             raise ValueError("config field rope_parameters must be an object")
-        _expect(rope, "rope_theta", 10_000_000)
-        _expect(rope, "partial_rotary_factor", 0.25)
+        _expect(rope, "rope_theta", ref_text["rope_parameters"]["rope_theta"])
+        _expect(rope, "partial_rotary_factor", ref_text["rope_parameters"]["partial_rotary_factor"])
 
         digest = hashlib.sha256(raw).hexdigest()
-        if digest != CONFIG_SHA256:
-            raise ValueError(f"config SHA-256 must be {CONFIG_SHA256}, got {digest}")
+        if digest != manifest.config_sha256:
+            raise ValueError(f"config SHA-256 must be {manifest.config_sha256}, got {digest}")
 
         return cls(
             checkpoint_root=checkpoint_root,
@@ -238,7 +267,136 @@ class Qwen38Config:
             mtp_uses_shared_embeddings=not text["mtp_use_dedicated_embeddings"],
             eos_token_id=text["eos_token_id"],
             rope_theta=rope["rope_theta"],
+            model=manifest.key,
         )
+
+    @property
+    def manifest(self) -> ModelManifest:
+        return MANIFESTS[self.model]
+
+
+def _check_layer_types(layer_types: list[str], layers: int) -> None:
+    """The hybrid schedule every supported model uses: three linear-attention layers, then one full-attention."""
+
+    expected = [LAYER_TYPE_CYCLE[index % len(LAYER_TYPE_CYCLE)] for index in range(layers)]
+    if layers % len(LAYER_TYPE_CYCLE) or list(layer_types) != expected:
+        raise ValueError(f"config field layer_types must be {tuple(LAYER_TYPE_CYCLE)} repeated, got {layer_types!r}")
+
+
+@lru_cache(maxsize=None)
+def _reference_bytes(key: str) -> bytes:
+    manifest = MANIFESTS[key]
+    raw = manifest.config_path.read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
+    if digest != manifest.config_sha256:
+        raise ValueError(
+            f"checked-in config {manifest.config_path} SHA-256 must be {manifest.config_sha256}, got {digest}"
+        )
+    return raw
+
+
+@lru_cache(maxsize=None)
+def _reference_document(key: str) -> dict[str, Any]:
+    return json.loads(_reference_bytes(key))
+
+
+@dataclass(frozen=True)
+class VisionDims:
+    """The ``vision_config`` dims the device and host vision code depend on."""
+
+    model_type: str
+    depth: int
+    hidden_size: int
+    num_heads: int
+    intermediate_size: int
+    patch_size: int
+    temporal_patch_size: int
+    spatial_merge_size: int
+    in_channels: int
+    num_position_embeddings: int
+    out_hidden_size: int
+
+    @classmethod
+    def from_document(cls, document: dict[str, Any]) -> "VisionDims":
+        vision = document["vision_config"]
+        return cls(**{name: vision[name] for name in cls.__dataclass_fields__})
+
+
+TILE = 32
+
+
+@dataclass(frozen=True)
+class ModelDims:
+    """One model's dims, built from its checked-in config.json (text: :class:`Qwen38Config`, vision:
+    :class:`VisionDims`), with the derived counts the device code uses. Text fields read through (``dims.hidden_size``).
+    """
+
+    manifest: ModelManifest
+    text: Qwen38Config
+    vision: VisionDims
+
+    def __getattr__(self, name: str):
+        # Only reached for names that are not ModelDims fields/properties: read through to the text config.
+        if name.startswith("__"):
+            raise AttributeError(name)
+        return getattr(self.text, name)
+
+    @property
+    def key(self) -> str:
+        return self.manifest.key
+
+    @property
+    def layers(self) -> int:
+        return self.text.num_hidden_layers
+
+    @property
+    def layer_types(self) -> tuple[str, ...]:
+        return self.text.layer_types
+
+    @property
+    def gdn_layers(self) -> int:
+        return self.text.layer_types.count("linear_attention")
+
+    @property
+    def qsa_layers(self) -> int:
+        return self.text.layer_types.count("full_attention")
+
+    @property
+    def qsa_layer_indices(self) -> tuple[int, ...]:
+        return tuple(index for index, kind in enumerate(self.text.layer_types) if kind == "full_attention")
+
+    @property
+    def hidden_tiles(self) -> int:
+        return self.text.hidden_size // TILE
+
+    @property
+    def expert_groups(self) -> int:
+        """Routed experts in groups of ``EXPERT_GROUP_SIZE`` (the per-device unit at TP4)."""
+
+        if self.text.num_experts % EXPERT_GROUP_SIZE:
+            raise ValueError(f"{self.text.num_experts} experts are not whole groups of {EXPERT_GROUP_SIZE}")
+        return self.text.num_experts // EXPERT_GROUP_SIZE
+
+    @property
+    def gdn_qk_repeat(self) -> int:
+        return self.text.gdn_value_heads // self.text.gdn_qk_heads
+
+    def local(self, total: int, tp: int, *, what: str = "dimension") -> int:
+        """``total`` split evenly over ``tp`` devices (fail-closed)."""
+
+        if total % tp:
+            raise ValueError(f"{what} {total} does not divide over {tp} devices")
+        return total // tp
+
+
+@lru_cache(maxsize=None)
+def model_dims(key: str = ACTIVE_MANIFEST.key) -> ModelDims:
+    """The dims of the manifest ``key`` (default: the active model), from its checked-in config.json."""
+
+    manifest = MANIFESTS[key]
+    raw = _reference_bytes(key)
+    text = Qwen38Config.from_bytes(raw, checkpoint_root=manifest.config_path.parent, manifest=manifest)
+    return ModelDims(manifest=manifest, text=text, vision=VisionDims.from_document(json.loads(raw)))
 
 
 def _ranges(total: int, parts: int) -> tuple[tuple[int, int], ...]:
@@ -376,3 +534,8 @@ class Qwen38Placement:
         if ".self_attn.indexer.index_qk_proj.weight" in name:
             return "qsa_index_explicit"
         return "tensor_parallel"
+
+
+# The active model's dims (``QWEN38_MODEL``) and layer schedule. Device modules read their dims from ``DIMS``.
+DIMS = model_dims()
+LAYER_PATTERN = DIMS.layer_types

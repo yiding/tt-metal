@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
-"""Lazy, header-validated access to the exact Qwen3.8-Flash-Next checkpoint."""
+"""Lazy, header-validated access to the exact checkpoint of a supported model (``manifests.py``)."""
 
 from __future__ import annotations
 
@@ -21,21 +21,28 @@ import torch
 from safetensors import safe_open
 
 from models.demos.blackhole.qwen38_flash_next.config import Qwen38Config
+from models.demos.blackhole.qwen38_flash_next.manifests import ACTIVE_MANIFEST, CheckpointManifest
 
-PINNED_CHECKPOINT_REVISION = "f5d08274bafd880402bd16f5e3e6c514136ec06c"
-INDEX_SHA256 = "99e815241ef03325536b0aaa4441deea45174c17fae31e10f0bb456410c590de"
-CHECKPOINT_FILE_MANIFEST_SHA256 = "13c88f393ffbe4f5e9733d8e48a59f21c77e69a5f02b76bb073835d9a1ca0ea9"
-CHECKPOINT_TENSOR_MANIFEST_SHA256 = "ebf4de2015233c20e21ff1e7e388e871208158ed350fea42964dbd52ca69359b"
-EXPECTED_SHARDS = 131
-EXPECTED_TENSORS = 1658
-EXPECTED_TENSOR_BYTES = 359_999_963_128
-EXPECTED_FILE_BYTES = 360_000_192_888
-EXPECTED_INT64_ELEMENTS = 35
-# The vision tower (model.visual.*): 333 BF16 tensors, all in the first shard, read only when the tower is requested.
+# The active model's (``QWEN38_MODEL``) checkpoint pins. ``Qwen38Checkpoint`` itself checks a checkpoint against the
+# manifest its own config.json selects (``Qwen38Checkpoint.pins``); these module names are the active model's, which
+# device code and cache identities use.
+_ACTIVE = ACTIVE_MANIFEST.checkpoint
+PINNED_CHECKPOINT_REVISION = _ACTIVE.revision
+INDEX_SHA256 = _ACTIVE.index_sha256
+CHECKPOINT_FILE_MANIFEST_SHA256 = _ACTIVE.file_manifest_sha256
+CHECKPOINT_TENSOR_MANIFEST_SHA256 = _ACTIVE.tensor_manifest_sha256
+EXPECTED_SHARDS = _ACTIVE.shards
+EXPECTED_TENSORS = _ACTIVE.tensors
+EXPECTED_TENSOR_BYTES = _ACTIVE.tensor_bytes
+EXPECTED_FILE_BYTES = _ACTIVE.file_bytes
+EXPECTED_INT64_ELEMENTS = _ACTIVE.int64_elements
+# The vision tower (model.visual.*): 333 BF16 tensors (first model: all in the first shard), read only when the tower
+# is requested.
 VISION_TENSOR_PREFIX = "model.visual."
-VISION_TENSOR_COUNT = 333
-VISION_TENSOR_BYTES = 897_862_112
-VISION_SHARD = "model-00001-of-00131.safetensors"
+VISION_TENSOR_COUNT = _ACTIVE.vision_tensor_count
+VISION_TENSOR_BYTES = _ACTIVE.vision_tensor_bytes
+VISION_SHARDS = _ACTIVE.vision_shards
+VISION_SHARD = VISION_SHARDS[0]
 
 _DTYPE_BYTES = {
     "BOOL": 1,
@@ -133,21 +140,28 @@ class Qwen38Checkpoint:
             index_bytes = stable_index_path.read_bytes()
         finally:
             self._guard(index_path, "after-index-read")
+        pins = self.pins
         digest = hashlib.sha256(index_bytes).hexdigest()
-        if digest != INDEX_SHA256:
-            raise ValueError(f"safetensors index SHA-256 must be {INDEX_SHA256}, got {digest}")
+        if digest != pins.index_sha256:
+            raise ValueError(f"safetensors index SHA-256 must be {pins.index_sha256}, got {digest}")
         index = json.loads(index_bytes)
         weight_map = index.get("weight_map")
-        if not isinstance(weight_map, dict) or len(weight_map) != EXPECTED_TENSORS:
-            raise ValueError(f"weight_map must contain exactly {EXPECTED_TENSORS} tensors")
+        if not isinstance(weight_map, dict) or len(weight_map) != pins.tensors:
+            raise ValueError(f"weight_map must contain exactly {pins.tensors} tensors")
         if any(not isinstance(name, str) or not isinstance(shard, str) for name, shard in weight_map.items()):
             raise ValueError("weight_map names and shard paths must be strings")
         if any(Path(shard).name != shard or not shard.endswith(".safetensors") for shard in weight_map.values()):
             raise ValueError("weight_map contains a non-local or non-safetensors shard path")
         self.weight_map: dict[str, str] = weight_map
         self.shards = tuple(sorted(set(weight_map.values())))
-        if len(self.shards) != EXPECTED_SHARDS:
-            raise ValueError(f"weight_map must contain exactly {EXPECTED_SHARDS} shards")
+        if len(self.shards) != pins.shards:
+            raise ValueError(f"weight_map must contain exactly {pins.shards} shards")
+
+    @property
+    def pins(self) -> CheckpointManifest:
+        """The checkpoint manifest of the model this checkpoint's config.json was admitted as."""
+
+        return self.config.manifest.checkpoint
 
     def file(self, name: str) -> Path:
         """The admitted path of the checkpoint file ``name``, resolved on first use and pinned for this instance."""
@@ -225,40 +239,47 @@ class Qwen38Checkpoint:
         return tuple(sorted(name for name in self.weight_map if name.startswith(prefix)))
 
     def vision_tensor_names(self) -> tuple[str, ...]:
-        """The vision load domain: every ``model.visual.*`` tensor, proven to be the 333 BF16 tensors of shard 1."""
+        """The vision load domain: every ``model.visual.*`` tensor, proven to be the pinned BF16 tensors of the pinned
+        vision shards (first model: the 333 tensors of shard 1)."""
 
+        pins = self.pins
         names = self.names_with_prefix(VISION_TENSOR_PREFIX)
-        if len(names) != VISION_TENSOR_COUNT:
-            raise ValueError(f"expected {VISION_TENSOR_COUNT} vision tensors, got {len(names)}")
+        if len(names) != pins.vision_tensor_count:
+            raise ValueError(f"expected {pins.vision_tensor_count} vision tensors, got {len(names)}")
+        allowed = " / ".join(pins.vision_shards)
         total = 0
         for name in names:
             metadata = self.metadata(name)
-            if metadata.shard != VISION_SHARD or metadata.dtype != "BF16":
+            if metadata.shard not in pins.vision_shards or metadata.dtype != "BF16":
                 raise ValueError(
-                    f"{name}: vision tensors are BF16 in {VISION_SHARD}, got {metadata.dtype} in {metadata.shard}"
+                    f"{name}: vision tensors are BF16 in {allowed}, got {metadata.dtype} in {metadata.shard}"
                 )
             total += metadata.data_bytes
-        if total != VISION_TENSOR_BYTES:
-            raise ValueError(f"vision tensor bytes {total} differ from the pinned {VISION_TENSOR_BYTES}")
+        if total != pins.vision_tensor_bytes:
+            raise ValueError(f"vision tensor bytes {total} differ from the pinned {pins.vision_tensor_bytes}")
         return names
 
     def vision_state_dict(self) -> dict[str, torch.Tensor]:
-        """Host BF16 ``{name without the model.visual. prefix: tensor}`` of the whole tower from one open of shard 1."""
+        """Host BF16 ``{name without the model.visual. prefix: tensor}`` of the whole tower, one open per vision shard
+        (first model: one open of shard 1)."""
 
         names = self.vision_tensor_names()
-        path = self.file(VISION_SHARD)
-        stable_path = self._guard(path, "before-vision-read")
         tensors: dict[str, torch.Tensor] = {}
-        try:
-            with safe_open(stable_path, framework="pt", device="cpu") as handle:
-                for name in names:
-                    tensor = handle.get_tensor(name)
-                    if tuple(tensor.shape) != self.metadata(name).shape or tensor.dtype != torch.bfloat16:
-                        raise ValueError(f"loaded shape or dtype disagrees with header for {name}")
-                    tensors[name[len(VISION_TENSOR_PREFIX) :]] = tensor
-        finally:
-            self._guard(path, "after-vision-read")
-        return tensors
+        for shard in self.pins.vision_shards:
+            path = self.file(shard)
+            stable_path = self._guard(path, "before-vision-read")
+            try:
+                with safe_open(stable_path, framework="pt", device="cpu") as handle:
+                    for name in names:
+                        if self.weight_map[name] != shard:
+                            continue
+                        tensor = handle.get_tensor(name)
+                        if tuple(tensor.shape) != self.metadata(name).shape or tensor.dtype != torch.bfloat16:
+                            raise ValueError(f"loaded shape or dtype disagrees with header for {name}")
+                        tensors[name[len(VISION_TENSOR_PREFIX) :]] = tensor
+            finally:
+                self._guard(path, "after-vision-read")
+        return {name[len(VISION_TENSOR_PREFIX) :]: tensors[name[len(VISION_TENSOR_PREFIX) :]] for name in names}
 
     def tensor(self, name: str) -> torch.Tensor:
         metadata = self.metadata(name)
@@ -374,12 +395,13 @@ class Qwen38Checkpoint:
         if missing or extra:
             raise ValueError(f"header/index tensor mismatch: missing={sorted(missing)[:4]}, extra={sorted(extra)[:4]}")
         summary = CheckpointSummary(len(self.shards), len(header_names), tensor_bytes, file_bytes, int64_elements)
+        pins = self.pins
         expected = CheckpointSummary(
-            EXPECTED_SHARDS,
-            EXPECTED_TENSORS,
-            EXPECTED_TENSOR_BYTES,
-            EXPECTED_FILE_BYTES,
-            EXPECTED_INT64_ELEMENTS,
+            pins.shards,
+            pins.tensors,
+            pins.tensor_bytes,
+            pins.file_bytes,
+            pins.int64_elements,
         )
         if summary != expected:
             raise ValueError(f"checkpoint totals disagree with pinned release: {summary} != {expected}")

@@ -14,10 +14,11 @@ from typing import Sequence
 
 import torch
 
+from models.demos.blackhole.qwen38_flash_next.config import DIMS
 from models.demos.blackhole.qwen38_flash_next.mrope import IMAGE_TOKEN_ID, Qwen38MRoPEPositions
 
 IMAGE_LANE_SENTINEL_TOKEN = -1  # embedding.ZERO_EMBEDDING_TOKEN: the lane embeds to an exact zero row
-HIDDEN_SIZE = 2560
+HIDDEN_SIZE = DIMS.hidden_size  # the language model's hidden (= vision out_hidden_size; first model 2560)
 NEGATIVE_ZERO_BF16_BITS = -0x8000  # 0x8000 as the int16 view: the add's identity element
 
 

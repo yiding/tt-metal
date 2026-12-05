@@ -22,9 +22,12 @@ from typing import Any, Mapping
 import torch
 import torch.nn.functional as F
 
+from models.demos.blackhole.qwen38_flash_next.manifests import ACTIVE_MANIFEST, manifest_for_document
+
 VISION_TENSOR_PREFIX = "model.visual."
-VISION_TENSOR_COUNT = 333
-VISION_TENSOR_BYTES = 897_862_112
+# The active model's vision load domain (manifests; first model 333 tensors, 897,862,112 bytes).
+VISION_TENSOR_COUNT = ACTIVE_MANIFEST.checkpoint.vision_tensor_count
+VISION_TENSOR_BYTES = ACTIVE_MANIFEST.checkpoint.vision_tensor_bytes
 
 
 @dataclass(frozen=True)
@@ -90,7 +93,7 @@ class VisionTowerConfig:
         if not isinstance(vision, dict):
             raise ValueError("config.json has no vision_config object")
         expected_fixed = {
-            "model_type": "qwen4_exp",
+            "model_type": manifest_for_document(document).vision_model_type,
             "hidden_act": "gelu_pytorch_tanh",
             "deepstack_visual_indexes": [],
         }

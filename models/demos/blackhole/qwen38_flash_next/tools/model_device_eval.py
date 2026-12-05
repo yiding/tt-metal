@@ -170,9 +170,10 @@ def run_device(args: argparse.Namespace) -> int:
                 long_chunks=True,
                 slab_rows=hybrid_slab_rows() or None,
                 streamed_prefill_cq=1,
+                mtp=args.mtp,
             )
         else:
-            chain = construct_chain(prepared, mesh, marker=view, chunked_prefill=True, sampling=True)
+            chain = construct_chain(prepared, mesh, marker=view, chunked_prefill=True, sampling=True, mtp=args.mtp)
         view("chain-open")
         _log(log, "chain_open", seconds=round(time.monotonic() - started, 1), residency=chain.expert_residency)
         (out / "residency.json").write_text(json.dumps(chain.expert_residency, indent=1, default=str))
@@ -315,6 +316,39 @@ def run_device(args: argparse.Namespace) -> int:
                     stream.write(json.dumps(record) + "\n")
                 _log(log, "greedy_done", **{k: v for k, v in record.items() if k != "tokens"}, generated=len(generated))
             view("after-greedy")
+
+        if args.complete:
+            done = set()
+            complete_path = out / "complete.jsonl"
+            if complete_path.exists():
+                done = {json.loads(line)["id"] for line in complete_path.read_text().splitlines() if line.strip()}
+            names = (
+                args.complete_items.split(",")
+                if args.complete_items
+                else [key for key, item in corpus.items() if item.get("part") == "acceptance"]
+            )
+            for name in names:
+                if name in done:
+                    continue
+                ids = [int(t) for t in corpus[name]["ids"]]
+                completion = session.complete(ids, args.complete, prefill_mode="chunked")
+                record = {
+                    "id": name,
+                    "n_prompt": len(ids),
+                    "tokens": list(completion.token_ids),
+                    "finish": completion.finish_reason,
+                    "prefill_seconds": round(completion.prefill_seconds, 3),
+                    "decode_seconds": round(completion.decode_seconds, 3),
+                    "tokens_per_second": completion.tokens_per_second,
+                    "reset": completion.reset,
+                    "prefix_reused": completion.prefix_reused,
+                    "mtp": completion.mtp,
+                    "load": os.getloadavg(),
+                }
+                with open(complete_path, "a") as stream:
+                    stream.write(json.dumps(record, default=str) + "\n")
+                _log(log, "complete_done", **{k: v for k, v in record.items() if k not in ("tokens", "mtp")})
+            view("after-complete")
 
         if args.prefill:
             source = max((item for item in corpus.values()), key=lambda item: len(item["ids"]))
@@ -467,6 +501,9 @@ def main(argv: list[str] | None = None) -> int:
     device.add_argument("--prefill", default="", help="comma list of prompt lengths to time")
     device.add_argument("--repeats", type=int, default=2)
     device.add_argument("--decode-steps", type=int, default=0)
+    device.add_argument("--mtp", type=int, default=None, help="open the chain with MTP drafting at k drafts")
+    device.add_argument("--complete", type=int, default=0, help="greedy session.complete (MTP when the chain has it)")
+    device.add_argument("--complete-items", default="")
     device.add_argument("--decode-prompt", type=int, default=128)
     compare = sub.add_parser("compare")
     compare.add_argument("--device", required=True, help="a device run's tf directory")

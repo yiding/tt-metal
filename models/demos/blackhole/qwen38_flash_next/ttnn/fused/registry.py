@@ -294,6 +294,9 @@ TP_ADMITTED_BY_MODEL[QWEN4_35B_A3B.key] = {
     # fused gather bitwise ttnn.all_gather (tests/test_gr_rows_device.py).
     "gr_rows": frozenset({2}),
     "line_gather": frozenset({2}),
+    # ple_slab: the slab PLE gate / conv / inject at the 2048-wide embedding (tests/test_ple_slab_device.py, 6 cases on
+    # the p150 pair; the 2-chip simulator's first case bitwise, the rest at ~15 min per step still running).
+    "ple_slab": frozenset({2}),
 }
 
 TP_ADMITTED = TP_ADMITTED_BY_MODEL[ACTIVE_MANIFEST.key]

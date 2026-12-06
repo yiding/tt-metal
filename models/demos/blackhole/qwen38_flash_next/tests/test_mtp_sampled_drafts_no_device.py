@@ -171,6 +171,19 @@ def test_check_draws_and_the_proposal() -> None:
     assert mds.proposal_for(object(), rows, SimpleNamespace(draft_policy=None, draft_uniforms=None)) is None
 
 
+def test_switch_default_follows_the_sampler_program(monkeypatch) -> None:
+    """Where the active model does not admit ``fused/sampler_tail`` (the second model at TP2), unset / empty is off;
+    an explicit 1 or 0 is taken as given. The first model admits it at TP1 / TP2 / TP4 (default on)."""
+
+    monkeypatch.setattr(mds, "sampler_tail_admitted", lambda: False)
+    assert mds.sampled_drafts_from_env({}) is False
+    assert mds.sampled_drafts_from_env({mds.SAMPLED_DRAFTS_ENV: ""}) is False
+    assert mds.sampled_drafts_from_env({mds.SAMPLED_DRAFTS_ENV: "1"}) is True
+    assert mds.sampled_drafts_from_env({mds.SAMPLED_DRAFTS_ENV: "0"}) is False
+    monkeypatch.setattr(mds, "sampler_tail_admitted", lambda: True)
+    assert mds.sampled_drafts_from_env({}) is True
+
+
 def test_switch_and_draft_stream(expect_error) -> None:
     assert mds.sampled_drafts_from_env({}) is True  # default on since D21b
     assert mds.sampled_drafts_from_env({mds.SAMPLED_DRAFTS_ENV: ""}) is True

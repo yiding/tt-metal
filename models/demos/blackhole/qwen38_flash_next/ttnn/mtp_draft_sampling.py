@@ -62,13 +62,26 @@ DRAFT_STREAM_SALT = 0xD21D_5A3B_9C4E_7F01  # the draft uniforms' splitmix64 stre
 
 def sampled_drafts_from_env(environ: Mapping[str, str] | None = None) -> bool:
     """``QWEN38_MTP_SAMPLED_DRAFTS``: 1 / unset (the default since D21b) samples the split verify's drafts on the device
-    (D21), 0 keeps the argmax drafts (the pre-D21 forms, bitwise)."""
+    (D21), 0 keeps the argmax drafts (the pre-D21 forms, bitwise). The default follows the draft sampler's program: where
+    the active model does not admit ``fused/sampler_tail`` at this TP width (the second model) unset / empty is off; an
+    explicit 1 there is refused when the sampler is allocated."""
 
     env = os.environ if environ is None else environ
-    raw = env.get(SAMPLED_DRAFTS_ENV, "1").strip()
+    raw = env.get(SAMPLED_DRAFTS_ENV, "").strip()
     if raw not in ("0", "1", ""):
         raise ValueError(f"{SAMPLED_DRAFTS_ENV} must be 0 or 1, got {raw!r}")
-    return raw != "0"
+    if raw:
+        return raw == "1"
+    return sampler_tail_admitted()
+
+
+def sampler_tail_admitted() -> bool:
+    """Whether the active model admits ``fused/sampler_tail`` (the draft sampler's program) at this TP width."""
+
+    from models.demos.blackhole.qwen38_flash_next.ttnn.fused import sampler_tail
+    from models.demos.blackhole.qwen38_flash_next.ttnn.fused.registry import TP_ADMITTED
+
+    return TP_SIZE in TP_ADMITTED.get(sampler_tail.NAME, frozenset())
 
 
 def draft_stream_seed(seed: int) -> int:

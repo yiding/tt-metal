@@ -895,6 +895,12 @@ class FakeSlabTraces:
     def padding_for(self, item):
         return None
 
+    def rope_for(self, item, host_rope_rows):
+        return None  # no start bodies here (the QSA layers stay eager)
+
+    def rope_for_view(self, item):
+        return None
+
     def replay(self, body, residual):
         index = body.layer_index
         # the offloaded layer was staged before the replay: its slots hold it in the pinned set

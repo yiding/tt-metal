@@ -4063,6 +4063,7 @@ class Qwen38TracedChain:
                             keys=keys,
                             rows=trace_rows,
                             padded_rows=trace_rows,
+                            start_rows=trace_rows,
                             clock_ns=clock_ns,
                             sample=os.environ.get("QWEN38_SLAB_TRACE_SAMPLE", "") == "1",
                         )

@@ -1276,9 +1276,18 @@ class Qwen38StreamedPrefill:
                 residuals.append(
                     model._embed_residual_rows_from_device_token(form.token_row, feature_rows=form.feature_rows.tensor)
                 )
-                rope_tensors = [ttnn.to_device(host, mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG) for host in inputs.rope_rows]
-                owned.extend(rope_tensors)
-                ropes.append(Qwen38TTNNRoPEInputs(None, *rope_tensors))  # released through ``owned``
+                # Q4c: a position-0 slab pass of a form with QSA start bodies writes its RoPE rows into the form's
+                # persistent ones (the start bodies read them; not owned)
+                rope = None
+                if self.slab_traces is not None and getattr(self, "score_blocks_override", None) is None:
+                    rope = self.slab_traces.rope_for(item, inputs.rope_rows)
+                if rope is None:
+                    rope_tensors = [
+                        ttnn.to_device(host, mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG) for host in inputs.rope_rows
+                    ]
+                    owned.extend(rope_tensors)
+                    rope = Qwen38TTNNRoPEInputs(None, *rope_tensors)  # released through ``owned``
+                ropes.append(rope)
                 scalar = _scalar_uint32(mesh, item.position)
                 owned.append(scalar)
                 scalars.append(scalar)
@@ -1455,6 +1464,11 @@ class Qwen38StreamedPrefill:
                         )
                         ple_rows = form.ple_rows
                     body = None if traces is None else traces.body(layer_index, item)
+                    if body is not None and getattr(body, "start", False) and (
+                        getattr(self, "score_blocks_override", None) is not None
+                        or ropes[index] is not traces.rope_for_view(item)
+                    ):
+                        body = None  # a start body needs the pass's RoPE rows in the persistent inputs
                     if body is not None and body.slot_set is not None:
                         if streamer.slot_set_of(layer.layer_index, namespace=key[0]) != body.slot_set:
                             body = None  # not the captured slot set: eager

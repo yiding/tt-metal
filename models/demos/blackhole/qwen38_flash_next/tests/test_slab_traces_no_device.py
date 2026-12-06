@@ -300,3 +300,43 @@ def test_padded_traced_layers_skip_the_qsa_and_ple_layers() -> None:
     model = SimpleNamespace(layers=layers)
     assert module.traced_layers(model) == (0, 1, 3)
     assert module.padded_traced_layers(model) == (0, 3)
+
+
+def test_start_bodies_serve_the_qsa_layers_at_position_zero(monkeypatch) -> None:
+    """Q4c follow-up: a QSA layer's start body serves a slab pass of its form at position 0, full or padded, and its
+    persistent RoPE rows take the pass's own rows (host-to-device copies); elsewhere the QSA layer stays eager."""
+
+    log = []
+    traces, form = _traces(monkeypatch, log)
+    rope = SimpleNamespace(cos="cos-512", sin="sin-512", block_start_cos="bcos-512", block_start_sin="bsin-512")
+    traces.start_bodies = {(1, 512): module._Body(1, 512, 11, None, True)}
+    traces.start_inputs = {512: (rope, "scalar-0")}
+    copies = []
+    monkeypatch.setattr(module.ttnn, "copy_host_to_device_tensor", lambda host, device: copies.append((host, device)), raising=False)
+
+    def item(position=0, rows=512, real=512, state=form, kind="slab"):
+        return SimpleNamespace(
+            kind=kind, rows=rows, real_rows=real, padded=real < rows, chunk_state=state, position=position
+        )
+
+    assert traces.body(1, item()).trace_id == 11 and traces.body(1, item()).start
+    assert traces.body(1, item(real=384)).trace_id == 11  # padded alike: the QSA layer does not read the padding
+    assert traces.body(1, item(position=512)) is None  # not the first pass: eager
+    assert traces.body(0, item()).trace_id == 7  # the GDN layers keep their bodies at position 0
+    assert traces.covers(item(position=0, real=384))
+    assert traces.rope_for(item(), ["c", "s", "bc", "bs"]) is rope
+    assert copies == [("c", "cos-512"), ("s", "sin-512"), ("bc", "bcos-512"), ("bs", "bsin-512")]
+    assert traces.rope_for(item(position=512), ["c"]) is None and traces.rope_for_view(item(position=512)) is None
+    assert traces.rope_for(item(state=SimpleNamespace(rows=512)), ["c"]) is None  # another chain's form
+    assert traces.rope_for_view(item()) is rope
+    assert 11 in traces.trace_ids()
+
+
+def test_start_traced_layers_are_the_qsa_layers() -> None:
+    layers = [
+        SimpleNamespace(layer_type=Qwen38TTNNLayerType.GDN, ple=None),
+        SimpleNamespace(layer_type=Qwen38TTNNLayerType.QSA, ple=None),
+        SimpleNamespace(layer_type=Qwen38TTNNLayerType.GDN, ple="ple"),
+        SimpleNamespace(layer_type=Qwen38TTNNLayerType.QSA, ple=None),
+    ]
+    assert module.start_traced_layers(SimpleNamespace(layers=layers)) == (1, 3)

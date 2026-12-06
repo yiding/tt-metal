@@ -8,9 +8,10 @@
 the residual ``[1, 4, rows, H/TP]`` is four branch row-blocks of one row tile each. The builders take device tensors
 only, so one chip can run the four device slices in turn with host gathers between them.
 
-TP geometry (``QWEN38_TP``): the local hidden is ``2560 / TP`` (640 at TP4, 1280 at TP2), one gate core per local
-hidden tile (a 5 x ``HIDDEN_TILES / 5`` rectangle: 5 x 4 at TP4, 5 x 8 at TP2), the RMS mean is over the global
-hidden (``1 / 2560`` at every width), and the K-block spills follow the chain's decode-matmul configs
+TP geometry (``QWEN38_TP``): the local hidden is ``hidden / TP`` (first model: 640 at TP4, 1280 at TP2), one gate core
+per local hidden tile (a ``GATE_COLUMNS`` x ``HIDDEN_TILES / GATE_COLUMNS`` rectangle: 5 x 4 at TP4, 5 x 8 at TP2; a
+model whose local hidden tiles five does not divide takes four columns, 4 x 8 for the second model at TP2), the RMS mean
+is over the global hidden (``1 / 2560`` at every width for the first model), and the K-block spills follow the chain's decode-matmul configs
 (``in0_block_w`` at TP4; off TP4 the current chain's exact reloads: see ``chain_spills``). TP4's values are the ones this
 kernel was validated with. TP1 (local hidden 2560) halves the per-core work where L1 would overflow: two norm cores per
 branch (``NORM_SPLIT``), a streamed weight column on the down workers, and two hidden tiles per gate core on a 5 x 8
@@ -28,7 +29,6 @@ from models.demos.blackhole.qwen38_flash_next.config import DIMS, tp_size_from_e
 
 from .. import program as fp
 from ..registry import BITWISE, FusedKernel, register
-from models.demos.blackhole.qwen38_flash_next.manifests import require_reference_dims
 
 NAME = "gr_read"
 SITE = "ttnn/fused/gr_read GR front"
@@ -39,24 +39,39 @@ HIDDEN = DIMS.hidden_size
 LOCAL_HIDDEN = HIDDEN // TP_SIZE  # 640 at TP4
 FLAT_WIDTH = BRANCHES * LOCAL_HIDDEN  # 2560 at TP4
 RANK = DIMS.residual_rank
-PARTIAL_WIDTH = 384
 TILE = fp.TILE
+# down + injection columns: the rank, the injection tile, a zero tile (384 at the first model, 320 at the second)
+PARTIAL_WIDTH = RANK + 2 * TILE
 HIDDEN_TILES = LOCAL_HIDDEN // TILE  # 20 at TP4
 FLAT_TILES = FLAT_WIDTH // TILE  # 80 at TP4
-PARTIAL_TILES = PARTIAL_WIDTH // TILE  # 12
-INJECT_TILE = RANK // TILE  # 10: the inject columns 320-323 sit in this partial tile
+PARTIAL_TILES = PARTIAL_WIDTH // TILE  # 12 at the first model, 10 at the second
+INJECT_TILE = RANK // TILE  # 10 at the first model: the inject columns 320-323 sit in this partial tile
 STATS_TILES = TP_SIZE  # gathered stats tiles per branch row-block
-LOW_RANK_CORES = 4
-LOW_RANK_TILES_PER_CORE = PARTIAL_TILES // LOW_RANK_CORES  # 3
+# normalize_down's matmul cores: one per partial tile on a PARTIAL_TILES / 2 x 2 rectangle (6 x 2 at the first model)
+DOWN_COLUMNS = PARTIAL_TILES // 2
+# low_rank_gate's row cores off the pipelined form (TP4 / TP1): four of three tiles at the first model; five of two
+# where four do not divide the partial row
+LOW_RANK_CORES = 4 if PARTIAL_TILES % 4 == 0 else 5
+LOW_RANK_TILES_PER_CORE = PARTIAL_TILES // LOW_RANK_CORES  # 3 at the first model
 # The low-rank-gate consumers: one core per local hidden tile on a GATE_COLUMNS-wide rectangle (5 x 4 at TP4, 5 x 8 at
 # TP2); TP1's 80 tiles take two per core on 5 x 8 (a multicast rectangle's rows stay within the grid with the producer
 # row above it).
-GATE_COLUMNS = 5
+GATE_COLUMNS = 5 if HIDDEN_TILES % 5 == 0 else 4
 GATE_ROWS = min(HIDDEN_TILES // GATE_COLUMNS, 8)
 GATE_TILES_PER_CORE = HIDDEN_TILES // (GATE_COLUMNS * GATE_ROWS)  # 1 at TP4 / TP2, 2 at TP1
 # Norm cores per branch in normalize_down: 1 at TP4 / TP2; TP1's 80-tile branch is split over two (L1).
 NORM_SPLIT = 2 if TP_SIZE == 1 else 1
 NORM_TILES = HIDDEN_TILES // NORM_SPLIT
+if (
+    PARTIAL_TILES % 2
+    or PARTIAL_TILES % LOW_RANK_CORES
+    or HIDDEN_TILES % (GATE_COLUMNS * GATE_ROWS)
+    or INJECT_TILE >= PARTIAL_TILES
+):
+    raise ValueError(
+        f"gr_read layout: {PARTIAL_TILES} partial tiles over {DOWN_COLUMNS} x 2 down cores / {LOW_RANK_CORES} row cores, "
+        f"{HIDDEN_TILES} local hidden tiles over a {GATE_COLUMNS} x {GATE_ROWS} gate rectangle, inject tile {INJECT_TILE}"
+    )
 EPS = 1e-6
 BF16, FP32 = ttnn.bfloat16, ttnn.float32
 TILE_BF16, TILE_FP32 = fp.TILE_BYTES[BF16], fp.TILE_BYTES[FP32]
@@ -350,12 +365,9 @@ def _mcast_reader(cores, streams, runtime, *, recv_cb, recv_tiles, senders, zero
 
 
 def normalize_down(residual, gathered_stats, norm_scale, down_inject, *, down_spill: int = DOWN_SPILL):
-    """Stages 2a+2b as one program: the four norm cores multicast the normalized row into the twelve matmul cores'
-    CB (and write it for stage 3) while those cores prefetch their weight column. ``down_spill``: the chain's down
+    """Stages 2a+2b as one program: the four norm cores multicast the normalized row into the matmul cores' (one per
+    partial tile: twelve at the first model) (and write it for stage 3) while those cores prefetch their weight column. ``down_spill``: the chain's down
     linear's in0_block_w."""
-    require_reference_dims(
-        SITE, "GATE_COLUMNS=5 gate grid over the local hidden tiles, 12-tile partial row (rank 320 + inject)"
-    )
 
     rows = residual_rows(residual)
     _expect(gathered_stats, (1, BRANCHES, rows, TILE * STATS_TILES), BF16, "GR gathered stats")
@@ -365,7 +377,7 @@ def normalize_down(residual, gathered_stats, norm_scale, down_inject, *, down_sp
     normalized = fp.allocate((1, 1, rows, FLAT_WIDTH), BF16, ttnn.TILE_LAYOUT, mesh)
     partial = fp.allocate((1, 1, rows, PARTIAL_WIDTH), FP32, ttnn.TILE_LAYOUT, mesh)
     n_tiles = _tiles_wide(down_inject)
-    workers, producers, rect = _rectangle(mesh, 6, 2, rows_above=BRANCHES * NORM_SPLIT)
+    workers, producers, rect = _rectangle(mesh, DOWN_COLUMNS, 2, rows_above=BRANCHES * NORM_SPLIT)
     # norm core p normalizes branch p // NORM_SPLIT, its tiles [h * NORM_TILES, (h + 1) * NORM_TILES), h = p % NORM_SPLIT
     first_tile = [(p // NORM_SPLIT) * HIDDEN_TILES + (p % NORM_SPLIT) * NORM_TILES for p in range(len(producers))]
     w_set, p_set, all_set = _core_set(workers), _core_set(producers), _core_set(workers + producers)
@@ -451,12 +463,9 @@ def low_rank_gate(gathered_partials, normalized, up, *, up_spill: int = UP_SPILL
     local hidden tile: twenty at TP4) while those cores prefetch their weight columns and normalized tiles; the
     injection tile comes from row core 3. ``up_spill``: the chain's up linear's in0_block_w.
 
-    ``GATE_PIPE`` (TP2): twelve one-tile row cores gather their tiles on a hub that multicasts the row once, and the
+    ``GATE_PIPE`` (TP2): ``PARTIAL_TILES`` one-tile row cores (twelve at the first model) gather their tiles on a hub that multicasts the row once, and the
     gate cores stream their weight one branch column at a time over both NoCs, computing each branch as it lands (the
     same per-tile LLK sequences: bitwise the program above)."""
-    require_reference_dims(
-        SITE, "GATE_COLUMNS=5 gate grid over the local hidden tiles, 12-tile partial row (rank 320 + inject)"
-    )
 
     shape = tuple(gathered_partials.shape)
     if len(shape) != 4 or shape[:2] != (TP_SIZE, 1) or shape[3] != PARTIAL_WIDTH or gathered_partials.dtype != FP32:
@@ -557,11 +566,9 @@ def low_rank_gate(gathered_partials, normalized, up, *, up_spill: int = UP_SPILL
 
 def _gate_pipe_cores(mesh):
     """The pipelined program's cores: the gate cores on logical [0, GATE_COLUMNS) x [0, GATE_ROWS) (one NoC
-    rectangle, x-major order) and the PARTIAL_TILES one-tile low-rank producers on logical x 5..6 (beside it);
+    rectangle, x-major order) and the PARTIAL_TILES one-tile low-rank producers on the two logical columns beside it
+    (x 5..6 at the first model, six to a column);
     returns (gate cores, producers, [rectangle])."""
-    require_reference_dims(
-        SITE, "GATE_COLUMNS=5 gate grid over the local hidden tiles, 12-tile partial row (rank 320 + inject)"
-    )
 
     grid = mesh.compute_with_storage_grid_size()
     if grid.x < GATE_COLUMNS + 2 or grid.y < max(GATE_ROWS, PARTIAL_TILES // 2):

@@ -164,6 +164,11 @@ _FIRST_GRIDS = {
     "ttnn.fused.gr_rows:PARTIAL_WIDTH": "384",
     "ttnn.fused.gr_rows:PARTIAL_TILES": "12",
     "ttnn.fused.gr_rows:ND_SUB_W": "4",
+    # gr_read's decode partial row and its normalize-down / low-rank / gate rectangles, derived from the rank and hidden
+    "ttnn.fused.gr_read:PARTIAL_WIDTH": "384",
+    "ttnn.fused.gr_read:DOWN_COLUMNS": "6",
+    "ttnn.fused.gr_read:LOW_RANK_CORES": "4",
+    "ttnn.fused.gr_read:GATE_COLUMNS": "5",
     # moe_grouped's core plan: 10-core grid columns, 320 gate/up + 160 down weight tiles per core per expert
     "ttnn.fused.moe_grouped:COLUMN_CORES": "10",
     "ttnn.fused.moe_grouped:W01_CORE_TILES": "320",
@@ -199,6 +204,10 @@ SECOND_MODEL_GRIDS_TP2 = {
     "ttnn.fused.gr_rows:PARTIAL_WIDTH": "320",
     "ttnn.fused.gr_rows:PARTIAL_TILES": "10",
     "ttnn.fused.gr_rows:ND_SUB_W": "2",
+    "ttnn.fused.gr_read:PARTIAL_WIDTH": "320",
+    "ttnn.fused.gr_read:DOWN_COLUMNS": "5",
+    "ttnn.fused.gr_read:LOW_RANK_CORES": "5",
+    "ttnn.fused.gr_read:GATE_COLUMNS": "4",
     "ttnn.fused.moe_grouped:COLUMN_CORES": "8",
     "ttnn.fused.moe_grouped:W01_CORE_TILES": "256",
     "ttnn.fused.moe_grouped:W2_CORE_TILES": "128",

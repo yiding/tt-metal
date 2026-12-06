@@ -21,6 +21,7 @@ import torch
 from loguru import logger
 
 import ttnn
+from models.demos.blackhole.qwen38_flash_next.config import DIMS
 from models.demos.blackhole.qwen38_flash_next.tests.helpers.tp_harness import (
     DEVICE_PARAMS,
     assert_tensors_equal,
@@ -42,7 +43,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 DIES = MESH_SHAPE[1]
-HIDDEN = 2560
+HIDDEN = DIMS.hidden_size  # 2560 at the first model
 SCAN_DEVICE_PARAMS = {
     **DEVICE_PARAMS,
     **({"fabric_config": None, "reliability_mode": None, "fabric_tensix_config": None} if TP_SIZE == 1 else {}),

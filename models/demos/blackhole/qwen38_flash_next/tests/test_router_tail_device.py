@@ -51,7 +51,7 @@ def test_router_tail_current_llk_and_reuse(mesh_device, rows, logit_values):
     cached = None
     for seed in (310, 311):
         generator = torch.Generator().manual_seed(seed)
-        values = torch.randn((1, 1, rows, 512), generator=generator)
+        values = torch.randn((1, 1, rows, router_tail.EXPERTS), generator=generator)
         if logit_values == "bf16":
             values = values.to(torch.bfloat16).float()
         # Repeated maxima exercise the default unstabilized tie order, independent for each row.

@@ -17,6 +17,7 @@ import torch
 from loguru import logger
 
 import ttnn
+from models.demos.blackhole.qwen38_flash_next.config import DIMS
 from models.demos.blackhole.qwen38_flash_next.tests.helpers.tp_harness import (
     DEVICE_PARAMS,
     assert_program_cache_stable,
@@ -43,7 +44,7 @@ STEP_DEVICE_PARAMS = {
     **({"fabric_config": None, "reliability_mode": None, "fabric_tensix_config": None} if TP_SIZE == 1 else {}),
     "trace_region_size": 2_000_000,
 }
-HIDDEN = 2560
+HIDDEN = DIMS.hidden_size  # 2560 at the first model
 # COMPONENT: the program keeps tt/gdn.py's rounding points except the q scale (applied to the read-out in fp32), so it
 # is held to the oracle's arithmetic, at about twice a measured 64-step component bound.
 STATE_RELATIVE, GATED_RELATIVE, GATED_PCC = 0.01, 0.02, 0.999

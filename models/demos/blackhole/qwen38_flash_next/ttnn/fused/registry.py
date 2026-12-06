@@ -347,6 +347,16 @@ TP_ADMITTED_BY_MODEL[QWEN4_35B_A3B.key] = {
     "mtp_draft_derive": frozenset({2}),
     "mtp_accept": frozenset({2}),
     "mtp_mixer_ds": frozenset({2}),
+    # Off the chain (served outputs change, as at the first model, where all three serve by default): the GDN decode
+    # step and the verify-rows fold (COMPONENT: fp32 recurrent state) at 8 key / 16 value heads per device, each against
+    # the CPU oracle arithmetic (tests/test_gdn_step_device.py rows 1-4, tests/test_gdn_rows_scan_device.py rows 1 / 5:
+    # also bitwise the step run row by row) on the 2-chip simulator and the p150 pair; and the 32-row wrap (the source
+    # model's softplus for g, see above; tests/test_gdn_rows_device.py, g to a tolerance, the rest bitwise), which the
+    # fold composes. End to end against P1's oracle by teacher forcing on the 35 items, greedy against the bitwise set
+    # (lab note "2026-12-06 - q4a3b q4a decode fused kernels").
+    "gdn_step": frozenset({2}),
+    "gdn_rows_scan": frozenset({2}),
+    "gdn_rows_wrap": frozenset({2}),
 }
 
 TP_ADMITTED = TP_ADMITTED_BY_MODEL[ACTIVE_MANIFEST.key]

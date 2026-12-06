@@ -356,6 +356,7 @@ SECOND_MODEL_PROCESS = textwrap.dedent("""
         "mtp_lm_head_chunks", "mtp_tail_row_a", "mtp_final_post_2d", "mtp_tail_reuse_inputs", "mtp_draft_derive",
         "mtp_accept", "mtp_mixer_ds",
     }
+    proven |= {"gdn_step", "gdn_rows_scan", "gdn_rows_wrap"}  # Q4a, off the chain (against the oracle)
     assert {name: set(tps) for name, tps in registry.TP_ADMITTED.items()} == {name: {2} for name in proven}
     refused = [name for name in names if name not in proven]
     for tp in (1, 2, 4):

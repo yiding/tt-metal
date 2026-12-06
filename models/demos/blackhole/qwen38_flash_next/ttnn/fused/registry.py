@@ -326,6 +326,26 @@ TP_ADMITTED_BY_MODEL[QWEN4_35B_A3B.key] = {
     "position_derive": frozenset({2}),
     # gdn_rows_wrap: the 32-row GDN wrap at 32 local value heads (tests/test_gdn_rows_device.py).
     "gdn_rows_wrap": frozenset({2}),
+    # gr_read (the partial row rank + 2 tiles, DOWN_COLUMNS / LOW_RANK_CORES / GATE_COLUMNS from the rank and hidden;
+    # tests/test_gr_fused_tp_device.py, attn and mlp) and gr_write (tests/test_gr_device.py). gr_recip_last is not
+    # re-parameterized (and COMPONENT): the read front serves as gr_read alone, bitwise.
+    "gr_read": frozenset({2}),
+    "gr_write": frozenset({2}),
+    # The sampling tail and the MTP pass's bitwise programs and switches (tests/test_sampling_tails_device.py,
+    # test_d37_greedy_from_row_device.py, test_d37_sampler_merge_device.py, test_d37_logit_chunks_device.py,
+    # test_d37_tail_row_a_device.py, test_d44_draft_derive_device.py, test_mtp_accept_device.py,
+    # test_mtp_input_fast_device.py; mtp_tail_reuse_inputs is a copy of the head's inputs, no kernel). sampler_tail's
+    # admission turns QWEN38_MTP_SAMPLED_DRAFTS' default on here (mtp_draft_sampling.sampled_drafts_from_env).
+    "sampler_tail": frozenset({2}),
+    "sampler_greedy_from_row": frozenset({2}),
+    "mtp_sampler_merge": frozenset({2}),
+    "mtp_lm_head_chunks": frozenset({2}),
+    "mtp_tail_row_a": frozenset({2}),
+    "mtp_final_post_2d": frozenset({2}),
+    "mtp_tail_reuse_inputs": frozenset({2}),
+    "mtp_draft_derive": frozenset({2}),
+    "mtp_accept": frozenset({2}),
+    "mtp_mixer_ds": frozenset({2}),
 }
 
 TP_ADMITTED = TP_ADMITTED_BY_MODEL[ACTIVE_MANIFEST.key]

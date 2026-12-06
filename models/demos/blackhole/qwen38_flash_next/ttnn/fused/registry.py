@@ -324,8 +324,9 @@ TP_ADMITTED_BY_MODEL[QWEN4_35B_A3B.key] = {
     "greedy_tail": frozenset({2}),
     "candidate_row": frozenset({2}),
     "position_derive": frozenset({2}),
-    # gdn_rows_wrap: the 32-row GDN wrap at 32 local value heads (tests/test_gdn_rows_device.py).
-    "gdn_rows_wrap": frozenset({2}),
+    # Not here: gdn_rows_wrap. Its programs keep the source model's softplus for the log decay g while the chain's
+    # ttnn.softplus has since been rewritten (~3e-5 relative; tests/test_gdn_rows_device.py holds g to a tolerance), so
+    # it moves the 32-row chunked prefill and the verify rows off the chain: 1 of 24 greedy completions unchanged.
     # gr_read (the partial row rank + 2 tiles, DOWN_COLUMNS / LOW_RANK_CORES / GATE_COLUMNS from the rank and hidden;
     # tests/test_gr_fused_tp_device.py, attn and mlp) and gr_write (tests/test_gr_device.py). gr_recip_last is not
     # re-parameterized (and COMPONENT): the read front serves as gr_read alone, bitwise.

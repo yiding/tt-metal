@@ -352,7 +352,7 @@ SECOND_MODEL_PROCESS = textwrap.dedent("""
         "router_tail", "shared_expert", "moe_post", "moe_dense", "qsa_index_tail", "qsa_main_tail",
         "qsa_post_attention", "qsa_widen_partial", "qsa_selection_row", "qsa_score_merge", "qsa_rows",
         "qsa_rows_post_attention", "qsa_rows_index_tail", "greedy_tail", "candidate_row", "position_derive",
-        "gdn_rows_wrap", "gr_read", "gr_write", "sampler_tail", "sampler_greedy_from_row", "mtp_sampler_merge",
+        "gr_read", "gr_write", "sampler_tail", "sampler_greedy_from_row", "mtp_sampler_merge",
         "mtp_lm_head_chunks", "mtp_tail_row_a", "mtp_final_post_2d", "mtp_tail_reuse_inputs", "mtp_draft_derive",
         "mtp_accept", "mtp_mixer_ds",
     }

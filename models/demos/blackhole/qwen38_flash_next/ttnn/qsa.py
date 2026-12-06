@@ -3375,6 +3375,23 @@ def _paged_table_kwargs(state) -> dict:
     return {"page_table": state.paged.page_table.tensor} if _qsa_state_paged(state) else {}
 
 
+def _paged_lane_table_rows(state):
+    """``paged_update_cache``'s ``page_table`` for a B-lane write (``(None, None)`` when flat): the op takes user ``u``'s
+    table row as row ``u`` of a ``[B, max_blocks]`` table (it checks the table's first dim against the input's B), so the
+    lanes' ``[1, 1, 32, max_blocks]`` table is viewed as ``[32, max_blocks]`` (same pages) and cut to its first B rows.
+    Returns ``(kwargs, temporary)``; the caller frees the temporary after the write."""
+
+    if not _qsa_state_paged(state):
+        return {}, None
+    table = state.paged.page_table.tensor
+    rows, width = int(table.shape[-2]), int(table.shape[-1])
+    flat = ttnn.experimental.view(table, (rows, width))  # same pages
+    if state.lanes == rows:
+        return {"page_table": flat}, None
+    cut = ttnn.slice(flat, (0, 0), (state.lanes, width), memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    return {"page_table": cut}, cut
+
+
 def _paged_indexer_kwargs(state, allocated_compressed_blocks: int) -> dict:
     """``indexer_score_dsa``'s keywords on the index pool: the logical k is the flat cache's ``blocks + 32`` rows of the
     request in table row 0 (the window tile on entries that are always 0, read as zero keys)."""
@@ -8943,15 +8960,16 @@ class Qwen38TTNNQSA:
         _require_shape(users_tiled, (1, count, 1, INDEX_HEAD_DIM), "compressed lane rows as users")
         users_sharded = ttnn.to_memory_config(users_tiled, lane_constants.compressed_rows_memory_config)
         _deallocate(users_tiled)
+        table_kwargs, table_rows = _paged_lane_table_rows(state)  # paged lanes: user u's stick is table row u
         result = ttnn.experimental.paged_update_cache(
             state.compressed_index_cache,
             users_sharded,
             update_idxs_tensor=lanes.block_index_i32,
-            **_paged_table_kwargs(state),  # paged lanes: user u's stick is the lanes' table row u
+            **table_kwargs,
         )
         if _tensor_key(result) != _tensor_key(state.compressed_index_cache):
             raise RuntimeError("compressed QSA lane index update was not in place")
-        _deallocate(users_sharded)
+        _deallocate(users_sharded, table_rows)
 
     def _score_blocks_lanes(
         self,

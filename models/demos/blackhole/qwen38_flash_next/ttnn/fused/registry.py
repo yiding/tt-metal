@@ -281,6 +281,13 @@ TP_ADMITTED_BY_MODEL[QWEN4_35B_A3B.key] = {
     # tests/test_gdn_slab_rows_device.py); gdn_body: the row-group GDN body (tests/test_gdn_body_device.py).
     "gdn_slab_rows": frozenset({2}),
     "gdn_body": frozenset({2}),
+    # qsa_slab / qsa_slab_score: the slab QSA selection and score glue at 8 local query heads
+    # (tests/test_qsa_slab_device.py, 16 cases sim and hardware); qsa_score_block: the score block top-k
+    # (tests/test_qsa_score_topk_device.py, 8 cases hardware; the 2-chip simulator stops after the first case, bitwise,
+    # at an SFPCONFIG mode it does not model).
+    "qsa_slab": frozenset({2}),
+    "qsa_slab_score": frozenset({2}),
+    "qsa_score_block": frozenset({2}),
 }
 
 TP_ADMITTED = TP_ADMITTED_BY_MODEL[ACTIVE_MANIFEST.key]

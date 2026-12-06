@@ -16,6 +16,9 @@
 #include "api/dataflow/circular_buffer.h"
 #include "api/core_local_mem.h"
 #include "api/tensor/noc_traits.h"
+#ifdef GDN_ROWS_WORD
+#include "rows_word.h"
+#endif
 
 namespace {
 constexpr uint32_t cb_out = 14;
@@ -51,7 +54,12 @@ void kernel_main() {
     const uint32_t q_addr = get_arg_val<uint32_t>(0);
     const uint32_t k_addr = get_arg_val<uint32_t>(1);
     const uint32_t values_addr = get_arg_val<uint32_t>(2);
+#ifdef GDN_ROWS_WORD
+    constexpr auto rows_args = TensorAccessorArgs<values_args.next_compile_time_args_offset()>();
+    const uint32_t rows = gdn_rows_word::read(TensorAccessor(rows_args, get_arg_val<uint32_t>(3)), 1);
+#else
     const uint32_t rows = get_arg_val<uint32_t>(3);
+#endif
     const uint32_t units = get_arg_val<uint32_t>(4);
     uint32_t arg = 5;
 

@@ -880,6 +880,7 @@ class FakeSlabTraces:
             for index in range(LAYERS)
             if index not in QSA_LAYERS
         }
+        self.padded_bodies = {}  # Q4c: no padded bodies here (the padded pass stays eager)
         self.replayed: list[tuple[int, int]] = []
         self.streamer = streamer
 
@@ -887,6 +888,12 @@ class FakeSlabTraces:
         if item.kind != "slab" or item.padded or item.chunk_state is not self.slab:
             return None
         return self.bodies.get((layer_index, item.rows))
+
+    def covers(self, item):
+        return item.kind == "slab" and not item.padded and item.chunk_state is self.slab
+
+    def padding_for(self, item):
+        return None
 
     def replay(self, body, residual):
         index = body.layer_index
@@ -955,12 +962,17 @@ def test_traced_slab_bodies_replay_the_full_slab_passes_of_the_traced_layers(
     stats = result.streamed
     assert stats.traced_bodies == len(traces.replayed)
     assert stats.eager_slab_bodies == slab_passes * LAYERS - len(traces.replayed)
-    assert first_sets and set(first_sets) == {0}
+    # Q4c: a group pins the first set only when one of its lone passes has bodies (here: a full slab); a group of
+    # the padded pass and the 32-row passes keeps the streamer's own choice
+    assert first_sets and first_sets[0] == 0 and set(first_sets) <= {0, None}
     offloaded = [index for index in range(LAYERS) if index not in resident_layers]
     uploads = [entry for entry in fake.log if entry[0] == "upload"]
     assert [entry[1] for entry in uploads] == offloaded * len(first_sets)
-    # with the first set pinned the k-th offloaded layer of every group lands in set k % 2 (the bodies' binding)
-    assert [entry[2] for entry in uploads] == [f"w01-set{rank % 2}" for rank in range(len(offloaded))] * len(first_sets)
+    # with the first set pinned the k-th offloaded layer of the group lands in set k % 2 (the bodies' binding)
+    for group, first_set in enumerate(first_sets):
+        sets = [entry[2] for entry in uploads[group * len(offloaded) : (group + 1) * len(offloaded)]]
+        if first_set == 0:
+            assert sets == [f"w01-set{rank % 2}" for rank in range(len(offloaded))]
 
 
 class PendingPLEModel(FakeModel):

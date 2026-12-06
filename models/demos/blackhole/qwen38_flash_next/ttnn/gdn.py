@@ -1301,6 +1301,11 @@ class Qwen38TTNNRowsPadding:
     row_mask_fp32: Any  # [1, 1, T, 1] FP32
     history_select: Any  # [1, 1, CHUNK_SIZE, T] BF16
     ple_onehots: tuple[Any, ...]  # len(PADDED_PLE_BLOCK_ENDS) x [1, 1, 1, 1] BF16
+    # Q4c (the traced padded slab bodies, slab_traces): ``real`` as a uint32 [1, 1, 1, 1] device word, which the GDN
+    # slab body's pre program reads instead of a runtime arg; None (the per-pass paddings) keeps the runtime arg.
+    rows_word: Any = None
+    # False: the device tensors belong to someone else (a persistent padding's per-pass view): deallocate is a no-op.
+    owned: bool = True
 
     @property
     def ple_block_end(self) -> int:
@@ -1321,8 +1326,15 @@ class Qwen38TTNNRowsPadding:
             raise ValueError(f"padding carries {len(self.ple_onehots)} PLE one-hots, expected {len(PADDED_PLE_BLOCK_ENDS)}")
 
     def deallocate(self) -> None:
+        if not self.owned:
+            return
         _deallocate(
-            self.row_mask_bf16, self.row_mask_bf16_col, self.row_mask_fp32, self.history_select, *self.ple_onehots
+            self.row_mask_bf16,
+            self.row_mask_bf16_col,
+            self.row_mask_fp32,
+            self.history_select,
+            *self.ple_onehots,
+            *(() if self.rows_word is None else (self.rows_word,)),
         )
 
 
@@ -1345,19 +1357,68 @@ def rows_padding_host_images(real: int, tile_rows: int) -> dict[str, torch.Tenso
     }
 
 
-def build_rows_padding(mesh_device, real: int, tile_rows: int) -> Qwen38TTNNRowsPadding:
-    """Upload one padded pass's :class:`Qwen38TTNNRowsPadding` (host-tilized images, replicated)."""
+def rows_padding_host_tensors(mesh_device, real: int, tile_rows: int, *, rows_word: bool = False) -> dict[str, Any]:
+    """:func:`rows_padding_host_images` as host ttnn tensors (tilized, replicated; the dtypes of the device ones), the
+    ``ple_onehots`` a list; with ``rows_word`` also ``rows_word``, ``real`` as uint32 ``[1, 1, 1, 1]`` row major."""
 
     images = rows_padding_host_images(real, tile_rows)
     mapper = replicate_tensor_2d_mesh_mapper(mesh_device)
+
+    def host(image: torch.Tensor, dtype):
+        return ttnn.from_torch(image.contiguous(), dtype=dtype, layout=ttnn.TILE_LAYOUT, mesh_mapper=mapper)
+
+    tensors: dict[str, Any] = {
+        "row_mask_bf16": host(images["row_mask_bf16"], ttnn.bfloat16),
+        "row_mask_bf16_col": host(images["row_mask_bf16_col"], ttnn.bfloat16),
+        "row_mask_fp32": host(images["row_mask_fp32"], ttnn.float32),
+        "history_select": host(images["history_select"], ttnn.bfloat16),
+        "ple_onehots": [host(image, ttnn.bfloat16) for image in images["ple_onehots"]],
+    }
+    if rows_word:
+        tensors["rows_word"] = ttnn.from_torch(
+            torch.full((1, 1, 1, 1), int(real), dtype=torch.int64).to(torch.uint32),
+            dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            mesh_mapper=mapper,
+        )
+    return tensors
+
+
+def refill_rows_padding(padding: Qwen38TTNNRowsPadding, real: int) -> Qwen38TTNNRowsPadding:
+    """Write the images of a ``real``-row pass into ``padding``'s device tensors in place (host-to-device copies on
+    cq0, no device program; with its rows word) and return a view of them for that pass: ``real`` set, not owned (its
+    ``deallocate`` is a no-op). The traced padded slab bodies (``slab_traces``) bind one persistent padding per form."""
+
+    from dataclasses import replace
+
+    hosts = rows_padding_host_tensors(
+        padding.row_mask_bf16.device(), real, padding.tile_rows, rows_word=padding.rows_word is not None
+    )
+    pairs = [
+        (hosts["row_mask_bf16"], padding.row_mask_bf16),
+        (hosts["row_mask_bf16_col"], padding.row_mask_bf16_col),
+        (hosts["row_mask_fp32"], padding.row_mask_fp32),
+        (hosts["history_select"], padding.history_select),
+        *zip(hosts["ple_onehots"], padding.ple_onehots),
+    ]
+    if padding.rows_word is not None:
+        pairs.append((hosts["rows_word"], padding.rows_word))
+    for host, device in pairs:
+        ttnn.copy_host_to_device_tensor(host, device)
+    view = replace(padding, real=int(real), owned=False)
+    view.validate(padding.tile_rows)
+    return view
+
+
+def build_rows_padding(mesh_device, real: int, tile_rows: int, *, rows_word: bool = False) -> Qwen38TTNNRowsPadding:
+    """Upload one padded pass's :class:`Qwen38TTNNRowsPadding` (host-tilized images, replicated); ``rows_word``
+    also uploads ``real`` as the device word (the persistent padding of the traced padded bodies)."""
+
+    hosts = rows_padding_host_tensors(mesh_device, real, tile_rows, rows_word=rows_word)
     uploaded: list[Any] = []
 
-    def upload(host: torch.Tensor, dtype):
-        tensor = ttnn.to_device(
-            ttnn.from_torch(host.contiguous(), dtype=dtype, layout=ttnn.TILE_LAYOUT, mesh_mapper=mapper),
-            mesh_device,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        )
+    def upload(host, dtype=None):
+        tensor = ttnn.to_device(host, mesh_device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         uploaded.append(tensor)
         return tensor
 
@@ -1365,11 +1426,12 @@ def build_rows_padding(mesh_device, real: int, tile_rows: int) -> Qwen38TTNNRows
         padding = Qwen38TTNNRowsPadding(
             real=real,
             tile_rows=tile_rows,
-            row_mask_bf16=upload(images["row_mask_bf16"], ttnn.bfloat16),
-            row_mask_bf16_col=upload(images["row_mask_bf16_col"], ttnn.bfloat16),
-            row_mask_fp32=upload(images["row_mask_fp32"], ttnn.float32),
-            history_select=upload(images["history_select"], ttnn.bfloat16),
-            ple_onehots=tuple(upload(host, ttnn.bfloat16) for host in images["ple_onehots"]),
+            row_mask_bf16=upload(hosts["row_mask_bf16"]),
+            row_mask_bf16_col=upload(hosts["row_mask_bf16_col"]),
+            row_mask_fp32=upload(hosts["row_mask_fp32"]),
+            history_select=upload(hosts["history_select"]),
+            ple_onehots=tuple(upload(host) for host in hosts["ple_onehots"]),
+            rows_word=upload(hosts["rows_word"]) if rows_word else None,
         )
         padding.validate(tile_rows)
         return padding

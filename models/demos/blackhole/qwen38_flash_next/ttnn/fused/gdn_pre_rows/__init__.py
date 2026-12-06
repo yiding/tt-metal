@@ -157,6 +157,9 @@ CB_INDEX = {name: index for name, index, _dtype, _pages, _group in CBS}
 CB_GROUP = {name: group for name, _index, _dtype, _pages, group in CBS}
 # The fp32 CBs group B's compute reads with copy_tile: without this they would arrive through the 19-bit source path.
 FP32_COPY_CBS = (CB_INDEX["const"],)
+# Q4c (``rows`` as a device word, ``GDN_ROWS_WORD``, kernels/rows_word.h): the landing scratch of the word on every
+# core (A: the reader at +0, the writer at +128; B: the writer at +128), after a 64 B alignment of the write pointer.
+CB_ROWS_WORD, ROWS_WORD_SCRATCH_BYTES = 27, 384
 
 # The fixed leading runtime args of each kernel, in order (the per-unit pairs follow); they must match the kernels'
 # literal ``get_arg_val<uint32_t>(i)`` indices.
@@ -607,7 +610,7 @@ def run(
     g_c,
     sig,
     *,
-    rows: int,
+    rows,
     group_b_cores: int | None = None,
     token_major_gates: bool = False,
     chain_softplus: bool = False,
@@ -621,7 +624,9 @@ def run(
     tensors of :func:`upload_constants`.  Outputs (pre-allocated by the caller, returned): ``q_c`` / ``k_c``
     ``[12, NC, 32, 128]`` bf16, ``v`` ``[1, 1, T, 1536]`` bf16, ``beta_c`` / ``g_c`` ``[12, NC, 32, 1]`` fp32,
     ``sig`` ``[1, 1, T, 1536]`` bf16.  ``rows`` (1..T) is the valid row count: every output row at or past it is
-    zeroed by the writers, which is what the chain's ``x * row_mask`` multiplies do.
+    zeroed by the writers, which is what the chain's ``x * row_mask`` multiplies do.  ``rows`` may instead be a
+    uint32 ``[1, 1, 1, 1]`` device tensor holding it (Q4c: the traced padded slab bodies write the pass's real rows
+    there before each replay; the program reads the word, the arithmetic is the same).
 
     The slab form (``gdn_slab_rows``) sets ``token_major_gates``: ``beta_c`` / ``g_c`` are then the token-major
     ``[1, T, 12]`` fp32 tensors ``chunk_gated_delta_rule`` takes as ``beta`` / ``g`` (each gate tile written as it is),
@@ -645,30 +650,40 @@ def run(
             "projection"
         )
     chunks = rows_total // TILE
-    if not 1 <= int(rows) <= rows_total:
+    word = rows if hasattr(rows, "buffer_address") else None
+    if word is not None:
+        if tuple(word.shape) != (1, 1, 1, 1) or word.dtype != ttnn.uint32:
+            raise ValueError(f"a rows word must be uint32 [1, 1, 1, 1], got {word.dtype} {tuple(word.shape)}")
+    elif not 1 <= int(rows) <= rows_total:
         raise ValueError(f"rows must be in [1, {rows_total}], got {rows}")
     if len(taps) != CONV_KERNEL:
         raise ValueError(f"gdn_pre_rows takes {CONV_KERNEL} conv taps, got {len(taps)}")
     tensors = (projected, history, *taps, constants, selects, scalars, q_c, k_c, v, beta_c, g_c, sig)
-    # the descriptor is built once per key (fp.launch); rows and row_base are its per-launch words
+    # the descriptor is built once per key (fp.launch); rows and row_base are its per-launch words (a rows word: its
+    # address, a tensor of the launch)
     mode = pre_mode()
     key = ("gdn_pre_rows", mode, chunks, group_b_cores, bool(token_major_gates), bool(chain_softplus))
+    if word is not None:
+        tensors += (word,)
+        key += ("rows_word",)
     key += tuple(fp.tensor_key(t) for t in tensors)
 
     def build(*args):
         return _program(*args[:2], args[2 : 2 + CONV_KERNEL], *args[2 + CONV_KERNEL :], chunks=chunks,
                         group_b_cores=group_b_cores, token_major_gates=token_major_gates,
-                        chain_softplus=chain_softplus, mode=mode)
+                        chain_softplus=chain_softplus, mode=mode, rows_word=word is not None)
 
-    fp.launch(key, build, tensors, (int(rows), int(row_base)))
+    fp.launch(key, build, tensors, ((int(rows),) if word is None else ()) + (int(row_base),))
     return q_c, k_c, v, beta_c, g_c, sig
 
 
 def _program(
     projected, history, taps, constants, selects, scalars, q_c, k_c, v, beta_c, g_c, sig, rows, row_base, *, chunks,
-    group_b_cores, token_major_gates, chain_softplus, mode="chain",
+    group_b_cores, token_major_gates, chain_softplus, mode="chain", rows_word=False,
 ):
-    """:func:`run`'s ProgramDescriptor (``rows`` / ``row_base`` and the addresses are plan slots in a plan build)."""
+    """:func:`run`'s ProgramDescriptor (``rows`` / ``row_base`` and the addresses are plan slots in a plan build).
+    ``rows_word``: ``rows`` is the uint32 word tensor; its address takes the rows slot of the three kernels that read
+    it (``GDN_ROWS_WORD``) and its accessor args follow theirs."""
 
     projected_rows = int(projected.shape[-2])
     rows_total = chunks * TILE
@@ -696,33 +711,42 @@ def _program(
     reader_a_cta = []  # the readers address the projection by its fixed row stride (130 tiles at TP4), not by NC
     for tensor in (projected, history, *taps, selects, scalars):
         reader_a_cta.extend(fp.accessor_args(tensor))
+    rows_cta, rows_arg, word_defines = [], rows, []
+    if rows_word:
+        rows_cta, rows_arg, word_defines = fp.accessor_args(rows), rows.buffer_address(), [("GDN_ROWS_WORD", "1")]
+        reader_a_cta.extend(rows_cta)
     reader_a_addrs = [
         projected.buffer_address(),
         history.buffer_address(),
         *(tap.buffer_address() for tap in taps),
         selects.buffer_address(),
         scalars.buffer_address(),
-        rows,
+        rows_arg,
         row_base,
     ]
-    writer_a_cta = [chunks, *fp.accessor_args(q_c), *fp.accessor_args(k_c), *fp.accessor_args(v)]
-    writer_a_addrs = [q_c.buffer_address(), k_c.buffer_address(), v.buffer_address(), rows]
+    writer_a_cta = [chunks, *fp.accessor_args(q_c), *fp.accessor_args(k_c), *fp.accessor_args(v), *rows_cta]
+    writer_a_addrs = [q_c.buffer_address(), k_c.buffer_address(), v.buffer_address(), rows_arg]
     reader_b_cta = [*fp.accessor_args(projected), *fp.accessor_args(constants)]
     reader_b_addrs = [projected.buffer_address(), constants.buffer_address(), row_base]
-    writer_b_cta = [chunks, *fp.accessor_args(beta_c), *fp.accessor_args(g_c), *fp.accessor_args(sig)]
-    writer_b_addrs = [beta_c.buffer_address(), g_c.buffer_address(), sig.buffer_address(), rows]
+    writer_b_cta = [chunks, *fp.accessor_args(beta_c), *fp.accessor_args(g_c), *fp.accessor_args(sig), *rows_cta]
+    writer_b_addrs = [beta_c.buffer_address(), g_c.buffer_address(), sig.buffer_address(), rows_arg]
 
     cbs = [
         fp.cb_descriptor(index, dtype, fp.TILE_BYTES[dtype], pages, split.a_cores if group == "A" else split.b_cores)
         for _name, index, dtype, pages, group in CBS
     ]
+    if rows_word:
+        cbs += [
+            fp.cb_descriptor(CB_ROWS_WORD, ttnn.uint32, ROWS_WORD_SCRATCH_BYTES, 1, cores)
+            for cores in (split.a_cores, split.b_cores)
+        ]
     kernels = [
         fp.reader_kernel(
             KERNELS["reader_qkv"],
             split.a_cores,
             reader_a_cta,
             [(w.core, [*reader_a_addrs, w.count, *pairs(split.a_units, w)]) for w in split.a_work],
-            defines=[("GDN_PRE_CARRY", "1")] if mode == "fused" else [],
+            defines=([("GDN_PRE_CARRY", "1")] if mode == "fused" else []) + word_defines,
             named=NAMED_ARGS,
         ),
         fp.compute_kernel(
@@ -740,6 +764,7 @@ def _program(
             split.a_cores,
             writer_a_cta,
             [(w.core, [*writer_a_addrs, w.count, *pairs(split.a_units, w)]) for w in split.a_work],
+            defines=word_defines,
             named=NAMED_ARGS,
         ),
         fp.reader_kernel(
@@ -770,7 +795,7 @@ def _program(
             split.b_cores,
             writer_b_cta,
             [(w.core, [*writer_b_addrs, w.count, *pairs(split.b_units, w)]) for w in split.b_work],
-            defines=(("GDN_TOKEN_MAJOR_GATES", "1"),) if token_major_gates else (),
+            defines=((("GDN_TOKEN_MAJOR_GATES", "1"),) if token_major_gates else ()) + tuple(word_defines),
             named=NAMED_ARGS,
         ),
     ]

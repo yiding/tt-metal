@@ -18,7 +18,8 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.layer import Qwen38TTNNLayerT
 
 def test_slab_trace_rows_env(monkeypatch) -> None:
     monkeypatch.delenv(module.SLAB_TRACES_ENV, raising=False)
-    assert module.slab_trace_rows_from_env((512, 2048)) == ()  # opt-in
+    assert module.slab_trace_rows_from_env((512, 2048)) == (2048, 512)  # Q4c: on by default
+    assert not module.slab_traces_env_set()
     monkeypatch.setenv(module.SLAB_TRACES_ENV, "all")
     assert module.slab_trace_rows_from_env((512, 2048)) == (2048, 512)
     for value, expected in (("0", ()), ("1", (2048, 512)), ("512", (512,)), ("2048,512", (2048, 512))):
@@ -63,7 +64,8 @@ def test_body_selection_and_replay(monkeypatch) -> None:
     assert traces.body(0, item()).trace_id == 7
     assert traces.body(2, item()).slot_set == 1
     assert traces.body(1, item()) is None  # an untraced (QSA) layer
-    assert traces.body(0, item(real=384)) is None  # a padded pass
+    assert traces.body(0, item(real=384)) is None  # a padded pass of a form without padded bodies
+    assert traces.padding_for(item(real=384)) is None and traces.covers(item()) and not traces.covers(item(real=384))
     assert traces.body(0, item(kind="long", rows=128, real=128)) is None
     assert traces.body(0, item(state=SimpleNamespace(rows=512))) is None  # another chain's form
     assert traces.replay(traces.bodies[(0, 512)], "hold") == "hold"
@@ -260,3 +262,41 @@ def test_capture_places_the_arena_headroom_and_sentinel(monkeypatch, spill: bool
     assert traces.stats["trace_bytes_per_bank"] == 2 * mib
     traces.release()
     assert dram.traces == {}
+
+
+def test_padded_bodies_and_the_persistent_padding(monkeypatch) -> None:
+    """Q4c: a padded slab pass of a form with padded bodies takes its layer's padded body and the form's persistent
+    padding, refilled with the pass's real rows (a view the pass may 'deallocate' without freeing it)."""
+
+    from models.demos.blackhole.qwen38_flash_next.ttnn import gdn as gdn_module
+
+    log = []
+    traces, form = _traces(monkeypatch, log)
+    traces.padded_bodies = {(0, 512): module._Body(0, 512, 9, None)}
+    traces.paddings = {512: "persistent-512"}
+    refills = []
+    monkeypatch.setattr(gdn_module, "refill_rows_padding", lambda padding, real: refills.append((padding, real)) or real)
+
+    def item(rows=512, real=512, state=form, kind="slab"):
+        return SimpleNamespace(kind=kind, rows=rows, real_rows=real, padded=real < rows, chunk_state=state)
+
+    assert traces.body(0, item(real=384)).trace_id == 9
+    assert traces.body(2, item(real=384)) is None  # no padded body for that layer (e.g. the PLE layer)
+    assert traces.body(0, item()).trace_id == 7  # a full pass keeps the full body
+    assert traces.covers(item(real=384)) and traces.covers(item())
+    assert traces.padding_for(item(real=384)) == 384 and refills == [("persistent-512", 384)]
+    assert traces.padding_for(item()) is None  # not padded
+    assert traces.padding_for(item(real=384, state=SimpleNamespace(rows=512))) is None  # another chain's form
+    assert traces.trace_ids() == [7, 8, 9]
+
+
+def test_padded_traced_layers_skip_the_qsa_and_ple_layers() -> None:
+    layers = [
+        SimpleNamespace(layer_type=Qwen38TTNNLayerType.GDN, ple=None),
+        SimpleNamespace(layer_type=Qwen38TTNNLayerType.GDN, ple="ple"),
+        SimpleNamespace(layer_type=Qwen38TTNNLayerType.QSA, ple=None),
+        SimpleNamespace(layer_type=Qwen38TTNNLayerType.GDN, ple=None),
+    ]
+    model = SimpleNamespace(layers=layers)
+    assert module.traced_layers(model) == (0, 1, 3)
+    assert module.padded_traced_layers(model) == (0, 3)

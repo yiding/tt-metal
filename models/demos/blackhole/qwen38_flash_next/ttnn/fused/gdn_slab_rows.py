@@ -241,6 +241,9 @@ def rows_body_slab(gdn, full_hidden, rows_state, state, *, full_tile: bool = Fal
     buffers = buffers_of(rows_state)
     tile_rows = rows_state.constants.tile_rows
     real = tile_rows if padding is None else int(padding.real)
+    # Q4c: a padding with a rows word (the traced padded bodies' persistent padding) hands the program the word, so a
+    # captured body reads each replay's real rows from device; the value and the arithmetic are the same
+    rows_arg = real if padding is None or getattr(padding, "rows_word", None) is None else padding.rows_word
     chunks = tile_rows // TILE
     mesh = gdn.mesh_device
     projected = gdn._project_rows_linear(full_hidden, rows_state)
@@ -275,7 +278,7 @@ def rows_body_slab(gdn, full_hidden, rows_state, state, *, full_tile: bool = Fal
         beta,
         g,
         sig,
-        rows=real,
+        rows=rows_arg,
         token_major_gates=True,
         chain_softplus=True,
     )

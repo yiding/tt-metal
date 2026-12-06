@@ -785,11 +785,13 @@ def planner_row_groups(
     sizes: Sequence[int], ready: bool, slab_traces: Any | None = None, *, tp: int | None = None
 ) -> dict[int, float] | None:
     """The planner's row-group prices (``plan_passes(row_groups=)``) for a runner that runs ``sizes`` once ``ready``:
-    ``{size: seconds per slab}`` from :data:`ROW_GROUP_SLAB_COSTS` when the row-group schedule runs (sizes set, warmed,
-    no captured slab bodies) and the TP has a table, else None (every pass priced alone)."""
+    ``{size: seconds per slab}`` from :data:`ROW_GROUP_SLAB_COSTS` when the row-group schedule runs (sizes set, warmed)
+    and the TP has a table, else None (every pass priced alone).  The captured slab bodies (``slab_traces``) do not
+    change it since Q4c: they replace only a pass that runs alone, never a row group."""
 
+    del slab_traces  # Q4c: the row groups run with or without the bodies
     table = ROW_GROUP_SLAB_COSTS.get(TP_SIZE if tp is None else tp)
-    if not sizes or not ready or not table or (slab_traces is not None and slab_traces.bodies):
+    if not sizes or not ready or not table:
         return None
     return {int(size): row_group_slab_cost(table, int(size)) for size in sizes}
 
@@ -1280,8 +1282,14 @@ class Qwen38StreamedPrefill:
                 scalar = _scalar_uint32(mesh, item.position)
                 owned.append(scalar)
                 scalars.append(scalar)
-                # a padded long pass's masks and history selects (host images: no device program)
-                paddings.append(gdn_module.build_rows_padding(mesh, item.real_rows, item.rows) if item.padded else None)
+                # a padded long pass's masks and history selects (host images: no device program); Q4c: written into
+                # the form's persistent padding when the slab traces hold its padded bodies
+                padding = None
+                if item.padded and self.slab_traces is not None:
+                    padding = self.slab_traces.padding_for(item)
+                if padding is None and item.padded:
+                    padding = gdn_module.build_rows_padding(mesh, item.real_rows, item.rows)
+                paddings.append(padding)
                 if item.kind != "short":
                     selectors.append(None)
                 elif item.accepted == CHUNK_ROWS - 1:
@@ -1311,9 +1319,11 @@ class Qwen38StreamedPrefill:
         return planner_row_groups(self.row_group_sizes, self.row_groups_ready, self.slab_traces)
 
     def _units(self, group, traces) -> list[tuple[int, ...]]:
-        """The group's units (row_group_units) when the row-group schedule runs, else one unit per pass."""
+        """The group's units (row_group_units) when the row-group schedule runs, else one unit per pass.  Q4c: the
+        slab bodies (``traces``) no longer turn the row groups off; they replay only for a unit of one pass."""
 
-        if not self.row_group_sizes or not self.row_groups_ready or traces is not None or self.cover_forms:
+        del traces
+        if not self.row_group_sizes or not self.row_groups_ready or self.cover_forms:
             return [(index,) for index in range(len(group))]
         return row_group_units(group, self.row_group_sizes)
 
@@ -1360,7 +1370,9 @@ class Qwen38StreamedPrefill:
         mtp_layer = None if self.mtp is None else self.mtp.alignment.layer
         if mtp_layer is not None:
             keys.append((mtp_layer.namespace.value, mtp_layer.layer_index))  # the 49th layer: ("mtp", 0)
-        traces = self.slab_traces if self.slab_traces is not None and self.slab_traces.bodies else None
+        traces = self.slab_traces
+        if traces is not None and not (traces.bodies or traces.padded_bodies):
+            traces = None
         # T1: the units (a pass, or a row group of consecutive full slabs); a row group holds its rows in one tensor
         units = self._units(group, traces)
         held: list[Any] = [None] * len(units)  # a row group's [1,4,R,H/TP] rows (residuals[i] of its passes: None)
@@ -1386,8 +1398,10 @@ class Qwen38StreamedPrefill:
             raise
         warm_index = self._warm_pass(group)
         inputs_ms = (time.perf_counter_ns() - inputs_started) / 1e6
-        # the traced bodies bind the k-th offloaded layer to slot set k % 2 (slab_traces): pin the first set
-        streamer.begin(keys, **({} if traces is None else {"first_set": 0}))
+        # the traced bodies bind the k-th offloaded layer to slot set k % 2 (slab_traces): pin the first set when a
+        # pass that runs alone has bodies (Q4c: a group of row groups only keeps the streamer's own choice)
+        pin = traces is not None and any(len(unit) == 1 and traces.covers(group[unit[0]]) for unit in units)
+        streamer.begin(keys, **({"first_set": 0} if pin else {}))
         resident = streamer.resident_keys()
         timings: list[Qwen38StreamedLayerTiming] = []
         loop_started = time.perf_counter_ns()

@@ -38,7 +38,7 @@ from models.demos.blackhole.qwen38_flash_next.tests.test_gdn_tp import (  # noqa
 )
 from models.demos.blackhole.qwen38_flash_next.ttnn import fused
 from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import MESH_SHAPE, TP_SIZE
-from models.demos.blackhole.qwen38_flash_next.ttnn.gdn import CONV_KERNEL_SIZE, build_rows_padding
+from models.demos.blackhole.qwen38_flash_next.ttnn.gdn import CONV_KERNEL_SIZE, build_rows_padding, refill_rows_padding
 
 
 def _bits_equal(a: torch.Tensor, b: torch.Tensor) -> bool:
@@ -196,9 +196,9 @@ def test_gdn_slab_rows_padded_bitwise(gdn_harness, slab_rows, real, pcc_threshol
         slab_input = torch.cat([segments[1], pad_rows], dim=1)
         rows_input = harness.upload_sharded(slab_input.reshape(1, 1, slab_rows, HIDDEN_SIZE))
 
-        def slab_pass(body):
+        def slab_pass(body, pass_padding=padding):
             module._rows_slab_call = body
-            result = module.forward_rows(rows_input, state, rows_state, padding=padding)
+            result = module.forward_rows(rows_input, state, rows_state, padding=pass_padding)
             return (
                 result,
                 harness.download_sharded(result.hidden_rows),
@@ -208,6 +208,20 @@ def test_gdn_slab_rows_padded_bitwise(gdn_harness, slab_rows, real, pcc_threshol
         chain_result, chain_rows, chain_state = slab_pass(fused.gdn_slab_rows.rows_body_chain)
         ttnn.deallocate(chain_result.final_state)
         fused_result, fused_rows, fused_state = slab_pass(fused.gdn_slab_rows.rows_body_slab)
+        # Q4c: the rows-word program (the traced padded bodies' form) on a persistent padding built for another real
+        # count, refilled with this pass's images: the program reads the word, so it must give the runtime-arg bits
+        other = slab_rows - 32 if real != slab_rows - 32 else 32
+        word_padding = build_rows_padding(harness.mesh_device, other, slab_rows, rows_word=True)
+        try:
+            refill_rows_padding(word_padding, real)
+            word_result, word_rows, word_state = slab_pass(fused.gdn_slab_rows.rows_body_slab, word_padding)
+            ttnn.deallocate(word_result.final_state)
+        finally:
+            word_padding.deallocate()
+        word_equal = _bits_equal(word_rows, fused_rows) and _bits_equal(word_state, fused_state)
+        logger.info(f"TP{TP_SIZE} padded slab {slab_rows} real {real}: rows word vs runtime arg bitwise {word_equal}")
+        record_property("rows_word_bitwise", word_equal)
+        assert word_equal
         rows_equal, state_equal = _bits_equal(fused_rows, chain_rows), _bits_equal(fused_state, chain_state)
         real_equal = _bits_equal(fused_rows[..., :real, :], chain_rows[..., :real, :])
         logger.info(

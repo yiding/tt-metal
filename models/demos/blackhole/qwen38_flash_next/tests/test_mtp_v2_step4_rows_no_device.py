@@ -535,7 +535,7 @@ def test_gdn_rows_and_one_row_bodies_are_the_pinned_walks() -> None:
     pre_runs = [node for node in ast.walk(slab_source) if isinstance(node, ast.Call) and ast.unparse(node.func) == "pre.run"]
     assert len(pre_runs) == 1
     assert {keyword.arg: ast.unparse(keyword.value) for keyword in pre_runs[0].keywords} == {
-        "rows": "real",
+        "rows": "rows_arg",  # Q4c: real, or the persistent padding's rows word (the traced padded bodies)
         "token_major_gates": "True",
         "chain_softplus": "True",
     }

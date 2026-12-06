@@ -375,7 +375,8 @@ def test_planner_row_groups_only_when_the_row_groups_run() -> None:
     assert streamed_module.planner_row_groups((), True, tp=2) is None  # QWEN38_ROW_GROUPS=0
     assert streamed_module.planner_row_groups((8192,), True, tp=1) is None  # no TP1 table: TP1 plans as before
     traced = SimpleNamespace(bodies={"slab": object()})
-    assert streamed_module.planner_row_groups(RG_SIZES, True, traced, tp=2) is None  # captured slab bodies run per pass
+    # Q4c: the captured slab bodies replay only passes that run alone; the row groups (and their prices) stay
+    assert streamed_module.planner_row_groups(RG_SIZES, True, traced, tp=2) == RG_PRICES
     assert streamed_module.planner_row_groups(RG_SIZES, True, SimpleNamespace(bodies={}), tp=2) == RG_PRICES
     # a configured size without its own entry takes the nearest entries' cost
     prices = streamed_module.planner_row_groups((16384, 6144), True, tp=2)

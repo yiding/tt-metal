@@ -22,6 +22,9 @@
 #include "api/dataflow/circular_buffer.h"
 #include "api/core_local_mem.h"
 #include "api/tensor/noc_traits.h"
+#ifdef GDN_ROWS_WORD
+#include "rows_word.h"
+#endif
 
 namespace {
 constexpr uint32_t cb_in = 0, cb_sel = 1, cb_tap = 2, cb_scaler = 8, cb_eps = 9, cb_scale = 10, cb_mask = 15;
@@ -94,7 +97,12 @@ void kernel_main() {
     const uint32_t tap3_addr = get_arg_val<uint32_t>(5);
     const uint32_t selects_addr = get_arg_val<uint32_t>(6);
     const uint32_t scalars_addr = get_arg_val<uint32_t>(7);
+#ifdef GDN_ROWS_WORD
+    constexpr auto rows_args = TensorAccessorArgs<scalars_args.next_compile_time_args_offset()>();
+    const uint32_t rows = gdn_rows_word::read(TensorAccessor(rows_args, get_arg_val<uint32_t>(8)), 0);
+#else
     const uint32_t rows = get_arg_val<uint32_t>(8);
+#endif
     const uint32_t row_base = get_arg_val<uint32_t>(9);
     const uint32_t units = get_arg_val<uint32_t>(10);
     uint32_t arg = 11;

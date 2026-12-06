@@ -23,7 +23,19 @@ What a body binds, and why each is fixed:
 
 Which bodies: the GDN layers and the PLE layer (``traced_layers``). The QSA layers stay eager: their slab selection
 runs at a width bucket picked per pass on the host (W24's position-bounded selection), so one trace per (layer, form)
-would be one per (layer, form, bucket). Padded slab passes (rows past the prompt) stay eager (their padding masks).
+would be one per (layer, form, bucket).
+
+Padded bodies (Q4c, [[2026-12-06 - q4a3b q4c short prompt prefill]]): a padded slab pass (rows past the prompt: the
+short prompts' one pass) takes its own body per (GDN layer, form), captured on a **persistent padding** per form
+(``gdn.build_rows_padding(rows_word=True)``). Per padded pass the driver writes the pass's images into it
+(:meth:`padding_for`: host-to-device copies, no program) and every layer of the pass, traced or eager, reads it. The
+padding's tensors are the masks and history selects the eager path uploads per pass, plus ``real`` as a device word
+that the GDN slab body's pre program reads (``gdn_pre_rows`` ``GDN_ROWS_WORD``) instead of a runtime arg; nothing
+else of a GDN layer's padded body depends on ``real`` on the host. The PLE layer's padded body does (``ple_slab``
+skips the blocks past ``real``), so it stays eager, as do the QSA layers.
+
+Row groups (T4) are unchanged by the bodies: a body replaces only a pass that runs alone (a unit of one pass), so a
+long prompt's full-size slabs still run in their row groups and a short prompt's single slab is replayed.
 
 DRAM. A replay writes its intermediates where the capture put them. The captures run with every free DRAM block filled
 except an **arena** at the bottom of the largest free block (where the bodies' intermediates go) and a **headroom** at
@@ -42,7 +54,9 @@ Re-measured after W26's fused slab kernels (W27, [[2026-11-23 - q38fn slab follo
 isolated GDN layers enqueue 6.75 s vs 9.12 s device (traced: 1.04 / 9.24 s), the QSA layers 5.51 vs 6.53 s; TTFT 32k
 16.55 -> 16.79 s with traces, 262k build 32,760 / 131,063 / 249,991 16.74 / 70.31 / 146.10 -> 16.94 / 71.47 / 147.89 s.
 
-``QWEN38_SLAB_TRACES``: unset / ``0`` off; ``1`` every slab form; or a comma list of slab row counts (``512``).
+``QWEN38_SLAB_TRACES`` (Q4c: on by default): unset / ``1`` every slab form's full and padded bodies; ``0`` off; or a
+comma list of slab row counts (``512``). Unset, a capture that does not fit the DRAM left is skipped (the chain opens
+without bodies, marked); set, it raises.
 ``QWEN38_SLAB_TRACE_ARENA_MIB`` / ``QWEN38_SLAB_TRACE_HEADROOM_MIB``: the arena and headroom per device.
 """
 
@@ -82,15 +96,22 @@ class Qwen38SlabTraceError(RuntimeError):
     pass
 
 
+def slab_traces_env_set() -> bool:
+    """Whether ``QWEN38_SLAB_TRACES`` is set (a capture that does not fit then raises instead of being skipped)."""
+
+    return bool(os.environ.get(SLAB_TRACES_ENV, "").strip())
+
+
 def slab_trace_rows_from_env(available: Sequence[int]) -> tuple[int, ...]:
-    """The slab forms to trace (``QWEN38_SLAB_TRACES``): unset / ``0`` none (the default: see the module docstring),
-    ``1`` all of ``available``, else a comma list of row counts (each must be available)."""
+    """The slab forms to trace, full and padded bodies (``QWEN38_SLAB_TRACES``): unset / ``1`` all of ``available``
+    (the default since Q4c: see the module docstring), ``0`` none, else a comma list of row counts (each must be
+    available)."""
 
     value = os.environ.get(SLAB_TRACES_ENV, "").strip().lower()
     available = tuple(sorted({int(rows) for rows in available}, reverse=True))
-    if value in ("", "0", "off", "false", "no"):
+    if value in ("0", "off", "false", "no"):
         return ()
-    if value in ("1", "on", "true", "yes", "all"):
+    if value in ("", "1", "on", "true", "yes", "all"):
         return available
     try:
         chosen = {int(part) for part in value.replace(" ", "").split(",") if part}
@@ -115,6 +136,13 @@ def traced_layers(model) -> tuple[int, ...]:
     """The decoder layers whose slab bodies are traced: every non-QSA layer (the GDN layers and the PLE layer)."""
 
     return tuple(index for index, layer in enumerate(model.layers) if layer.layer_type is not Qwen38TTNNLayerType.QSA)
+
+
+def padded_traced_layers(model) -> tuple[int, ...]:
+    """The decoder layers whose padded slab bodies are traced: the GDN layers (:func:`traced_layers` without the PLE
+    layer, whose padded body skips blocks by ``real`` on the host)."""
+
+    return tuple(index for index in traced_layers(model) if getattr(model.layers[index], "ple", None) is None)
 
 
 def offloaded_slot_sets(keys: Sequence[tuple[str, int]], resident: frozenset) -> dict[tuple[str, int], int]:
@@ -207,6 +235,9 @@ class Qwen38SlabTraces:
         self.io: dict[int, Any] = {}
         self.forms: dict[int, Any] = {}
         self.bodies: dict[tuple[int, int], _Body] = {}
+        # Q4c: the padded bodies, (layer, form rows) -> body, and each padded form's persistent padding
+        self.padded_bodies: dict[tuple[int, int], _Body] = {}
+        self.paddings: dict[int, Any] = {}
         self.slot_sets: dict[tuple[str, int], int] = {}
         self.arena: tuple[int, int] | None = None  # (low, high) per bank, allocator view addresses
         self._arena_filler = None
@@ -227,14 +258,19 @@ class Qwen38SlabTraces:
         *,
         keys: Sequence[tuple[str, int]],
         rows: Sequence[int] | None = None,
+        padded_rows: Sequence[int] = (),
         layers: Sequence[int] | None = None,
+        padded_layers: Sequence[int] | None = None,
         arena_bytes_per_device: int | None = None,
         headroom_bytes_per_device: int | None = None,
         clock_ns: Callable[[], int] = time.perf_counter_ns,
         sample: bool = False,
     ) -> "Qwen38SlabTraces":
         """Capture every (layer in ``layers``, slab form of ``rows``) body (defaults: :func:`traced_layers`, every
-        form of ``slab_state``). ``keys`` is the streamed prefill's MoE key order (backbone, then the MTP layer when
+        form of ``slab_state``) and every padded (layer in ``padded_layers``, form of ``padded_rows``) body (defaults:
+        :func:`padded_traced_layers`, no form). A padded form's rows-word programs are compiled first by one eager
+        padded body of its first padded layer: that layer's state is advanced, so the caller resets the chain's state
+        after the capture. ``keys`` is the streamed prefill's MoE key order (backbone, then the MTP layer when
         drafting): it fixes the offloaded layers' pinned slot sets. The program cache must already hold every
         program of the bodies (the open's streamed warm); misses are forbidden while capturing. ``sample`` records the
         arena's highest allocated byte seen at each deallocation inside the captures (a lower bound of its use)."""
@@ -242,12 +278,19 @@ class Qwen38SlabTraces:
         from models.demos.blackhole.qwen38_flash_next.ttnn.streamed_prefill import _slab_forms
 
         traces = cls(mesh, model, state, streamer)
-        forms = [form for form in _slab_forms(slab_state) if rows is None or int(form.rows) in set(rows)]
-        if not forms:
+        all_forms = _slab_forms(slab_state)
+        forms = [form for form in all_forms if rows is None or int(form.rows) in set(rows)]
+        padded_forms = [form for form in all_forms if int(form.rows) in {int(count) for count in padded_rows}]
+        if not forms and not padded_forms:
             return traces
         layers = tuple(traced_layers(model) if layers is None else layers)
-        if any(model.layers[index].layer_type is Qwen38TTNNLayerType.QSA for index in layers):
+        if not padded_forms:
+            padded_layers = ()
+        padded_layers = tuple(padded_traced_layers(model) if padded_layers is None else padded_layers)
+        if any(model.layers[index].layer_type is Qwen38TTNNLayerType.QSA for index in layers + padded_layers):
             raise Qwen38SlabTraceError("the QSA layers' slab bodies are not traced (their selection width is per pass)")
+        if any(getattr(model.layers[index], "ple", None) is not None for index in padded_layers):
+            raise Qwen38SlabTraceError("the PLE layer's padded body is not traced (it skips blocks by real rows)")
         arena_bytes = _mib_env(ARENA_ENV, DEFAULT_ARENA_BYTES_PER_DEVICE) if arena_bytes_per_device is None else int(
             arena_bytes_per_device
         )
@@ -260,7 +303,7 @@ class Qwen38SlabTraces:
         started = clock_ns()
         dram = ttnn.DRAM_MEMORY_CONFIG
         try:
-            for form in forms:
+            for form in {id(form): form for form in forms + padded_forms}.values():
                 count = int(form.rows)
                 traces.forms[count] = form
                 # the form's residual rows as the embedding makes them (spec and mesh topology of a pass's rows)
@@ -271,10 +314,14 @@ class Qwen38SlabTraces:
                 scratch = ttnn.clone(traces.io[count], memory_config=dram)
                 ttnn.copy(scratch, traces.io[count])
                 ttnn.deallocate(scratch)
+            for form in padded_forms if padded_layers else ():
+                traces._warm_padded(form, padded_layers[0])
             sentinel_pair = (traces._small(), traces._small())
             ttnn.copy(sentinel_pair[0], sentinel_pair[1])  # the sentinel's program
             ttnn.synchronize_device(mesh)
-            traces._capture_all(forms, layers, arena_bytes, headroom_bytes, sentinel_pair, sample=sample)
+            plan = [(form, layers, False) for form in forms]
+            plan += [(form, padded_layers, True) for form in padded_forms if padded_layers]
+            traces._capture_all(plan, arena_bytes, headroom_bytes, sentinel_pair, sample=sample)
             for tensor in sentinel_pair:
                 ttnn.deallocate(tensor)
         except BaseException:
@@ -283,12 +330,31 @@ class Qwen38SlabTraces:
         traces.stats["capture_ms"] = round((clock_ns() - started) / 1e6, 1)
         return traces
 
+    def _warm_padded(self, form, index: int) -> None:
+        """The form's persistent padding (built for ``rows - 32`` real rows; every pass refills it), and one eager
+        padded body of layer ``index`` on it: compiles the programs only the rows word adds (the capture forbids
+        misses). Advances that layer's state (see :meth:`capture`)."""
+
+        from models.demos.blackhole.qwen38_flash_next.ttnn.gdn import CHUNK_SIZE, build_rows_padding
+
+        count = int(form.rows)
+        self.paddings[count] = build_rows_padding(self.mesh, count - CHUNK_SIZE, count, rows_word=True)
+        layer = self.model.layers[index]
+        original = layer.expert_streamer
+        layer.expert_streamer = _PinnedExperts(self.streamer, self.slot_sets)
+        try:
+            self._body(index, form, self.paddings[count])
+        finally:
+            layer.expert_streamer = original
+
     def _small(self):
         return ttnn.allocate_tensor_on_device(
             ttnn.Shape([1, 1, 32, 32]), ttnn.bfloat16, ttnn.TILE_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG
         )
 
-    def _capture_all(self, forms, layers, arena_bytes, headroom_bytes, sentinel_pair, *, sample: bool) -> None:
+    def _capture_all(self, plan, arena_bytes, headroom_bytes, sentinel_pair, *, sample: bool) -> None:
+        """``plan``: ``(form, layers, padded)`` triples, captured in order."""
+
         mesh = self.mesh
         placer = _Placer(mesh)
         banks = placer.banks
@@ -335,8 +401,9 @@ class Qwen38SlabTraces:
         try:
             if callable(set_misses):
                 set_misses(False)
-            for form in forms:
+            for form, layers, padded in plan:
                 count = int(form.rows)
+                padding = self.paddings[count] if padded else None
                 for index in layers:
                     layer = layer_objects[index]
                     key = (layer.namespace.value, layer.layer_index)
@@ -346,12 +413,13 @@ class Qwen38SlabTraces:
                         ttnn.deallocate = sampling_deallocate
                     trace_id = ttnn.begin_trace_capture(mesh, cq_id=0)
                     try:
-                        self._body(index, form)
+                        self._body(index, form, padding)
                     finally:
                         ttnn.end_trace_capture(mesh, trace_id, cq_id=0)
                         ttnn.deallocate = original_deallocate
                         layer.expert_streamer = original
-                    self.bodies[(index, count)] = _Body(index, count, trace_id, self.slot_sets.get(key))
+                    target = self.padded_bodies if padded else self.bodies
+                    target[(index, count)] = _Body(index, count, trace_id, self.slot_sets.get(key))
             view = ttnn.get_memory_view(mesh, ttnn.BufferType.DRAM)
             trace_bytes_per_bank = int(view.total_bytes_allocated_per_bank) - allocated_before
             # the sentinel: every free block filled except the slot right above the arena
@@ -392,9 +460,12 @@ class Qwen38SlabTraces:
             raise Qwen38SlabTraceError("the arena's filler was not placed at the arena")
         self.stats.update(
             {
-                "forms": [int(form.rows) for form in forms],
-                "layers": len(layers),
+                "forms": sorted({int(form.rows) for form, _layers, padded in plan if not padded}, reverse=True),
+                "padded_forms": sorted({int(form.rows) for form, _layers, padded in plan if padded}, reverse=True),
+                "layers": max([len(layers) for _form, layers, padded in plan if not padded] or [0]),
+                "padded_layers": max([len(layers) for _form, layers, padded in plan if padded] or [0]),
                 "bodies": len(self.bodies),
+                "padded_bodies": len(self.padded_bodies),
                 "arena_bytes_per_bank": arena,
                 "headroom_bytes_per_bank": headroom,
                 "trace_bytes_per_bank": trace_bytes_per_bank,
@@ -403,7 +474,7 @@ class Qwen38SlabTraces:
             }
         )
 
-    def _body(self, index: int, form) -> None:
+    def _body(self, index: int, form, padding=None) -> None:
         layer = self.model.layers[index]
         io = self.io[int(form.rows)]
         rows = ttnn.clone(io, memory_config=ttnn.DRAM_MEMORY_CONFIG)
@@ -416,7 +487,7 @@ class Qwen38SlabTraces:
             qsa_chunk=None,
             qsa_chunk_constants=None,
             selectors=None,
-            padding=None,
+            padding=padding,
         )
         ttnn.copy(out, io)
         ttnn.deallocate(out)
@@ -424,15 +495,37 @@ class Qwen38SlabTraces:
     # ------------------------------------------------------------------ replay
 
     def body(self, layer_index: int, item) -> _Body | None:
-        """The captured body for this (layer, pass): a full (unpadded) slab pass of a traced form on this chain's
-        state, else None (eager)."""
+        """The captured body for this (layer, pass): a slab pass of a traced form on this chain's state, full or (its
+        padding from :meth:`padding_for`) padded, else None (eager)."""
 
-        if self.released or item.kind != "slab" or item.padded:
+        if self.released or item.kind != "slab":
             return None
-        body = self.bodies.get((layer_index, int(item.rows)))
+        bodies = self.padded_bodies if item.padded else self.bodies
+        body = bodies.get((layer_index, int(item.rows)))
         if body is None or self.forms.get(int(item.rows)) is not item.chunk_state:
             return None
         return body
+
+    def covers(self, item) -> bool:
+        """Whether some layer of this pass has a body (the streamed driver pins the streamer's first slot set then)."""
+
+        if self.released or item.kind != "slab" or self.forms.get(int(item.rows)) is not item.chunk_state:
+            return False
+        bodies = self.padded_bodies if item.padded else self.bodies
+        return any(rows == int(item.rows) for _layer, rows in bodies)
+
+    def padding_for(self, item):
+        """A padded pass of a form with padded bodies: its padding, written into the form's persistent one (a view,
+        not owned: its ``deallocate`` is a no-op); else None (the caller builds the per-pass padding)."""
+
+        from models.demos.blackhole.qwen38_flash_next.ttnn.gdn import refill_rows_padding
+
+        if self.released or not item.padded or item.kind != "slab":
+            return None
+        padding = self.paddings.get(int(item.rows))
+        if padding is None or self.forms.get(int(item.rows)) is not item.chunk_state:
+            return None
+        return refill_rows_padding(padding, int(item.real_rows))
 
     def replay(self, body: _Body, residual):
         """The pass's residual rows (held between layers) through the body, in place: copy in, replay, copy out.
@@ -446,16 +539,20 @@ class Qwen38SlabTraces:
         return residual
 
     def trace_ids(self) -> list:
-        return [body.trace_id for body in self.bodies.values()]
+        return [body.trace_id for body in (*self.bodies.values(), *self.padded_bodies.values())]
 
     # ------------------------------------------------------------------ lifetime
 
     def release(self) -> None:
         if self.released:
             return
-        for body in self.bodies.values():
+        for body in (*self.bodies.values(), *self.padded_bodies.values()):
             ttnn.release_trace(self.mesh, body.trace_id)
         self.bodies = {}
+        self.padded_bodies = {}
+        for padding in self.paddings.values():
+            padding.deallocate()
+        self.paddings = {}
         for tensor in self.io.values():
             ttnn.deallocate(tensor)
         self.io = {}
@@ -477,6 +574,8 @@ __all__ = [
     "Qwen38SlabTraceError",
     "Qwen38SlabTraces",
     "offloaded_slot_sets",
+    "padded_traced_layers",
     "slab_trace_rows_from_env",
+    "slab_traces_env_set",
     "traced_layers",
 ]

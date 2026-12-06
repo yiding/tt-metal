@@ -4044,6 +4044,8 @@ class Qwen38TracedChain:
                 # W25: the slab forms' layer bodies as traces (ttnn/slab_traces.py), captured after the warm passes
                 # (every program compiled) and before the decode captures; their arena and trace buffers come out of
                 # the slab workspace the residency plan kept.
+                # Q4c: on by default, full and padded bodies (the short prompts' one padded slab); a default capture
+                # that does not fit the DRAM left is skipped (marked), a requested one raises.
                 trace_rows = slab_traces_module.slab_trace_rows_from_env(slab_forms) if slab_forms else ()
                 if trace_rows:
                     marker("before-chat-slab-trace-captures")
@@ -4051,24 +4053,34 @@ class Qwen38TracedChain:
                     if chain_mtp is not None and chain_mtp.chunk_extension is not None:
                         mtp_layer = chain_mtp.chunk_extension.alignment.layer
                         keys.append((mtp_layer.namespace.value, mtp_layer.layer_index))
-                    chain.slab_traces = slab_traces_module.Qwen38SlabTraces.capture(
-                        model,
-                        mesh,
-                        state,
-                        getattr(chain, "slab_states", None) or getattr(chain, "slab_state", None),
-                        runner.streamer,
-                        keys=keys,
-                        rows=trace_rows,
-                        clock_ns=clock_ns,
-                        sample=os.environ.get("QWEN38_SLAB_TRACE_SAMPLE", "") == "1",
-                    )
+                    try:
+                        chain.slab_traces = slab_traces_module.Qwen38SlabTraces.capture(
+                            model,
+                            mesh,
+                            state,
+                            getattr(chain, "slab_states", None) or getattr(chain, "slab_state", None),
+                            runner.streamer,
+                            keys=keys,
+                            rows=trace_rows,
+                            padded_rows=trace_rows,
+                            clock_ns=clock_ns,
+                            sample=os.environ.get("QWEN38_SLAB_TRACE_SAMPLE", "") == "1",
+                        )
+                    except slab_traces_module.Qwen38SlabTraceError as error:
+                        if slab_traces_module.slab_traces_env_set():
+                            raise
+                        chain.slab_traces = None
+                        marker("chat-slab-trace-captures-skipped-" + str(error).replace(" ", "_")[:200])
+                    # the padded forms' program warm advanced one layer's state
+                    chain.reset_and_seed(SEED_TOKEN_ID)
                     synchronize()
-                    if chain.expert_residency is not None:
-                        chain.expert_residency["slab_traces"] = chain.slab_traces.summary()
-                    marker(
-                        "after-chat-slab-trace-captures-"
-                        + json.dumps(chain.slab_traces.summary(), separators=(",", ":"))
-                    )
+                    if chain.slab_traces is not None:
+                        if chain.expert_residency is not None:
+                            chain.expert_residency["slab_traces"] = chain.slab_traces.summary()
+                        marker(
+                            "after-chat-slab-trace-captures-"
+                            + json.dumps(chain.slab_traces.summary(), separators=(",", ":"))
+                        )
             if chain_mtp is not None and not segmented_decode:
                 # U6: the eager decode runs the pass loop's forms eagerly; the stand-ins take the captured outputs'
                 # places (the traced decode captures them as segmented traces after its own: capture_segmented_mtp).

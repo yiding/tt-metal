@@ -8,11 +8,15 @@ padded MLP width, the budget's byte model) against ``vision_reference.py``.  No 
 
 from __future__ import annotations
 
+import json
+
 import pytest
 import torch
 import torch.nn.functional as F
 
 from models.demos.blackhole.qwen38_flash_next.checkpoint import VISION_SHARD
+from models.demos.blackhole.qwen38_flash_next.config import model_dims
+from models.demos.blackhole.qwen38_flash_next.manifests import ACTIVE_MANIFEST, MANIFESTS
 from models.demos.blackhole.qwen38_flash_next.tests.helpers import vision_fixture
 from models.demos.blackhole.qwen38_flash_next.tools.checkpoint_budget import vision_resident_layout
 from models.demos.blackhole.qwen38_flash_next.ttnn import vision_layout
@@ -44,6 +48,36 @@ def test_pinned_configuration_and_inventory():
     assert all(name.startswith("model.visual.") for name in names)
     assert {name[len("model.visual.") :] for name in names} == set(shapes)
     assert sum(2 * torch.Size(shape).numel() for shape in shapes.values()) == VISION_TENSOR_BYTES
+
+
+def test_default_projects_to_the_active_language_model():
+    assert CONFIG.out_hidden_size == model_dims(ACTIVE_MANIFEST.key).vision.out_hidden_size
+
+
+@pytest.mark.parametrize("key", sorted(MANIFESTS))
+def test_configuration_is_pinned_to_the_checkpoints_own_model(key, tmp_path):
+    """Every model shares the tower; only its projection follows that model's hidden, whichever model is active."""
+
+    document = json.loads(MANIFESTS[key].config_path.read_text())
+    preprocessor = {
+        "size": {"shortest_edge": CONFIG.min_pixels, "longest_edge": CONFIG.max_pixels},
+        "patch_size": CONFIG.patch_size,
+        "temporal_patch_size": CONFIG.temporal_patch_size,
+        "merge_size": CONFIG.spatial_merge_size,
+        "image_mean": [0.5, 0.5, 0.5],
+        "image_std": [0.5, 0.5, 0.5],
+    }
+    (tmp_path / "preprocessor_config.json").write_text(json.dumps(preprocessor))
+    (tmp_path / "config.json").write_text(json.dumps(document))
+    config = VisionTowerConfig.from_checkpoint(tmp_path)
+    assert (
+        config.out_hidden_size == model_dims(key).vision.out_hidden_size == document["vision_config"]["out_hidden_size"]
+    )
+    assert config.depth == CONFIG.depth and config.hidden_size == CONFIG.hidden_size
+    document["vision_config"]["out_hidden_size"] += 32
+    (tmp_path / "config.json").write_text(json.dumps(document))
+    with pytest.raises(ValueError, match="differs from the pinned release"):
+        VisionTowerConfig.from_checkpoint(tmp_path)
 
 
 def test_checkpoint_vision_domain_reads_the_tower_from_shard_one(release_checkpoint, checkpoint_dir):

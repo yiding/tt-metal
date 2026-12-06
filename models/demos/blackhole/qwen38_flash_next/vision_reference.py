@@ -22,6 +22,7 @@ from typing import Any, Mapping
 import torch
 import torch.nn.functional as F
 
+from models.demos.blackhole.qwen38_flash_next.config import model_dims
 from models.demos.blackhole.qwen38_flash_next.manifests import ACTIVE_MANIFEST, manifest_for_document
 
 VISION_TENSOR_PREFIX = "model.visual."
@@ -43,7 +44,7 @@ class VisionTowerConfig:
     spatial_merge_size: int = 2
     in_channels: int = 3
     num_position_embeddings: int = 2304
-    out_hidden_size: int = 2560
+    out_hidden_size: int = model_dims().vision.out_hidden_size  # the language model's hidden (first model 2560)
     layer_norm_eps: float = 1e-6
     rope_theta: float = 10000.0
     image_mean: float = 0.5
@@ -139,7 +140,9 @@ class VisionTowerConfig:
         if mean != [0.5, 0.5, 0.5] or std != [0.5, 0.5, 0.5]:
             raise ValueError(f"preprocessor image_mean/image_std must be 0.5 per channel, got {mean} / {std}")
         config = cls(**values)
-        if config != cls():
+        # The pinned release of the checkpoint's own model: the shared tower, projected to that model's hidden.
+        pinned = cls(out_hidden_size=model_dims(manifest_for_document(document).key).vision.out_hidden_size)
+        if config != pinned:
             raise ValueError(f"vision configuration differs from the pinned release: {config}")
         return config
 

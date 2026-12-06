@@ -23,7 +23,7 @@ import pytest
 import torch
 
 import ttnn
-from models.demos.blackhole.qwen38_flash_next.tests.helpers.tp_harness import DEVICE_PARAMS
+from models.demos.blackhole.qwen38_flash_next.tests.helpers.tp_harness import DEVICE_PARAMS, HIDDEN_SIZE
 from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import MESH_SHAPE
 from models.demos.blackhole.qwen38_flash_next.ttnn.decode_matmul import default_dense_weight_plan
 from models.demos.blackhole.qwen38_flash_next.ttnn.final_mixer import Qwen38TTNNFinalMixer, Qwen38TTNNFinalMixerWeights
@@ -34,7 +34,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 R = 5
-HIDDEN = 2560
+HIDDEN = HIDDEN_SIZE  # 2560 at the first model
 
 
 def _bits(host: torch.Tensor) -> torch.Tensor:

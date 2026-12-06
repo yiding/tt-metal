@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """The streamed prefill's cutoff (U21, ``ttnn/streamed_prefill.py``) without a device: the knob's parsing
-(``QWEN38_STREAM_MIN_ROWS``, ``--stream-min-rows``), the defaults per TP and chunk pipeline (1024 with the pipeline
-on, ``STREAM_MIN_ROWS``' 512 with it off), the precedence (argument, environment, default), the runner and the chain
+(``QWEN38_STREAM_MIN_ROWS``, ``--stream-min-rows``), the defaults per TP and chunk pipeline (TP2 since Q4c: 672 with the
+pipeline on, 448 with it off; TP1: 1024 on, 512 off), the precedence (argument, environment, default), the runner and the chain
 attach taking it (and logging it with its source), and the calibration sweep's recommendation."""
 
 from __future__ import annotations
@@ -33,8 +33,8 @@ def clean_env(monkeypatch):
 
 def test_the_tables_keep_the_pipeline_off_cutoff_and_raise_the_pipelined_one() -> None:
     # STREAM_MIN_ROWS stays importable under its name (the vLLM adapter reads it): the pipeline-off cutoff
-    assert streamed_module.STREAM_MIN_ROWS == {1: 512, 2: 512, 4: 0}
-    assert streamed_module.STREAM_MIN_ROWS_PIPELINED == {1: 1024, 2: 1024, 4: 0}
+    assert streamed_module.STREAM_MIN_ROWS == {1: 512, 2: 448, 4: 0}  # Q4c: TP2 448 (the re-measured crossover)
+    assert streamed_module.STREAM_MIN_ROWS_PIPELINED == {1: 1024, 2: 672, 4: 0}  # Q4c: served crossover
     assert ENV == "QWEN38_STREAM_MIN_ROWS"
     for name in ("STREAM_MIN_ROWS", "STREAM_MIN_ROWS_PIPELINED", "resolve_stream_min_rows", "parse_stream_min_rows"):
         assert name in streamed_module.__all__
@@ -66,7 +66,7 @@ def test_the_environment_variable_is_read_and_validated(clean_env, expect_error)
         streamed_module.resolve_stream_min_rows(tp=2, pipelined=True)
 
 
-@pytest.mark.parametrize("tp, on, off", [(1, 1024, 512), (2, 1024, 512), (4, 0, 0)])
+@pytest.mark.parametrize("tp, on, off", [(1, 1024, 512), (2, 672, 448), (4, 0, 0)])
 def test_the_default_follows_tp_and_the_chunk_pipeline(clean_env, tp, on, off) -> None:
     cutoff = streamed_module.resolve_stream_min_rows(tp=tp, pipelined=True)
     assert (cutoff.rows, cutoff.source) == (on, "default (chunk pipeline on)")
@@ -76,12 +76,15 @@ def test_the_default_follows_tp_and_the_chunk_pipeline(clean_env, tp, on, off) -
 
 def test_the_pipeline_off_fallback_reads_the_pipeline_switch(clean_env) -> None:
     # pipelined None: QWEN38_CHUNK_PIPELINE decides (default on)
-    assert streamed_module.resolve_stream_min_rows(tp=2).rows == 1024
+    assert streamed_module.resolve_stream_min_rows(tp=1).rows == 1024
+    assert streamed_module.resolve_stream_min_rows(tp=2).rows == 672
     clean_env.setenv(chunk_pipeline.CHUNK_PIPELINE_ENV, "0")
-    cutoff = streamed_module.resolve_stream_min_rows(tp=2)
+    cutoff = streamed_module.resolve_stream_min_rows(tp=1)
     assert (cutoff.rows, cutoff.source) == (512, "default (chunk pipeline off)")
+    assert streamed_module.resolve_stream_min_rows(tp=2).rows == 448
     clean_env.setenv(chunk_pipeline.CHUNK_PIPELINE_ENV, "1")
     assert streamed_module.resolve_stream_min_rows(tp=1).rows == 1024
+    assert streamed_module.resolve_stream_min_rows(tp=2).rows == 672
 
 
 def test_an_argument_beats_the_environment_which_beats_the_default(clean_env) -> None:

@@ -1633,13 +1633,23 @@ class Qwen38StreamedPrefill:
 # vs streamed 3.0 / 4.4 s (TP2 / TP1); 600 rows CPU 3.9 / 5.8 s vs streamed 1.8 / 3.5 s.
 # ``STREAM_MIN_ROWS`` is the cutoff with the chunk pipeline off (QWEN38_CHUNK_PIPELINE=0): the chunk driver loses to
 # streaming from ~1000 rows there (U20: chunk 2.21 s vs streamed 1.91 s at 1000, TP2).
-STREAM_MIN_ROWS = {1: 512, 2: 512, 4: 0}
+# Q4c (TP2, both models, after the traced padded slab bodies; lab note "2026-12-06 - q4a3b q4c short prompt prefill"):
+# the bench's cutoff sweep (MTP 4 chain, TTFT s, chunk / streamed, load 1-5) crosses at ~430-440 rows on both the
+# first model (pipeline on: 384 0.91 / 0.94, 416 0.88 / 0.92, 448 0.98 / 0.93, 512 1.12 / 0.89) and the second
+# (pipeline off: 384 0.41 / 0.39-0.44, 416 0.38 / 0.39, 448 0.43 / 0.43, 480 0.47 / 0.42, 512 0.52 / 0.39);
+# 448 is the shortest length from which streaming won in every sweep; the served second model (pipeline off, every
+# prompt streamed vs chunk, TTFT s) agrees: 384 0.44 / 0.47, 448 0.46 / 0.46, 512 0.55 / 0.46, 640 0.65 / 0.53.
+STREAM_MIN_ROWS = {1: 512, 2: 448, 4: 0}
 # U21: the cutoff with the chunk pipeline on (the default).  U20 at TP2: chunk vs streamed TTFT 1.07 / 1.83 s at 700,
 # 1.51 / 1.78 s at 1000, 2.10 / 2.24 s at 1500, 2.82 / 2.17 s at 2048 (the crossover ~1600); 1024 is the user's choice
 # (2026-11-21) with margin for load.  The crossover follows the host CPU's routed-expert speed (the chunk driver's
 # critical path): a slower host wants a lower cutoff -- QWEN38_STREAM_MIN_ROWS overrides it without code edits
 # (docs/PREFILL.md#Choosing the streamed cutoff, the bench's ``cutoff`` phase).
-STREAM_MIN_ROWS_PIPELINED = {1: 1024, 2: 1024, 4: 0}
+# Q4c: 672 at TP2, from the served first model (vLLM, MTP 4, expert cache on by default: 36 offloaded layers to
+# stream, twice the bench's 18), every prompt streamed vs every prompt on the chunk driver, TTFT s, load 1-2:
+# 512 1.18 / 1.33, 640 1.37 / 1.43, 768 1.56 / 1.42, 1024 1.98 / 1.43 (crossover ~680). The bench above (cache
+# off) crosses at ~440; serving is what the default is for.
+STREAM_MIN_ROWS_PIPELINED = {1: 1024, 2: 672, 4: 0}
 STREAM_MIN_ROWS_ENV = "QWEN38_STREAM_MIN_ROWS"
 
 

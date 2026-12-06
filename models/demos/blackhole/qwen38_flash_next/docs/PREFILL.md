@@ -50,7 +50,7 @@ Override it without code edits, first match wins:
 3. the default in the table.
 
 N is an integer of 0 or more; 0 streams every prompt. Anything else is refused at start. The start-up log names the
-effective cutoff and where it came from (`streamed prefill cutoff 1024 rows (default (chunk pipeline on))`; the
+effective cutoff and where it came from (`streamed prefill cutoff 672 rows (default (chunk pipeline on))`; the
 server also logs a `stream_cutoff` event and reports `stream_min_rows` / `stream_min_rows_source` under `chain` in
 its start report). Each request's record says which path it took: `prefill_streamed` (true: streamed) and
 `prefill_pipelined` (true: the pipelined chunk driver). `streamed_prefill.resolve_stream_min_rows()` is the one
@@ -87,9 +87,14 @@ row. Both forms return the same bytes.
 
 ### Choosing the streamed cutoff for a host
 
-The default 1024 was measured on the reference host (TP2, pipeline on, TTFT in seconds, chunk driver vs streamed:
-700 rows 1.07 vs 1.83, 1000 rows 1.51 vs 1.78, 1500 rows 2.10 vs 2.24, 2048 rows 2.82 vs 2.17; TP1: see the lab note
-of 2026-11-21). The chunk driver's critical path is the CPU's routed experts, so on a host whose CPU is slower (fewer
+The TP2 defaults were measured on the reference host after the traced padded slab bodies (2026-12-06), served
+through vLLM (MTP 4, seqs 1, the default expert cache), every prompt streamed vs every prompt on the chunk driver
+(`QWEN38_STREAM_MIN_ROWS=0` / `4096`), TTFT in seconds. Chunk pipeline on (the first model): 512 tokens 1.18 vs 1.33,
+640 1.37 vs 1.43, 768 1.56 vs 1.42, 1024 1.98 vs 1.43; crossover ~680, default 672. Chunk pipeline off (the second
+model): 384 0.44 vs 0.47, 448 0.46 vs 0.46, 512 0.55 vs 0.46; default 448. The bench's cutoff sweep runs without
+the expert cache (half the offloaded layers to stream) and crosses lower (~440 for both); measure in the
+configuration you serve. The earlier 1024 (pipeline on, before the traced
+bodies: 700 rows 1.07 vs 1.83, 1000 rows 1.51 vs 1.78) stays the TP1 default (lab note of 2026-11-21). The chunk driver's critical path is the CPU's routed experts, so on a host whose CPU is slower (fewer
 cores, less memory bandwidth, another job on it) the crossover moves to shorter prompts and the cutoff should go
 down. To find it, run the bench's cutoff sweep on a quiet host, under the hardware lock, at the TP you serve:
 

@@ -75,7 +75,7 @@ Main flags (`run_qwen38_chat_server.sh --help` lists all of them):
 | `--prepare-only [--bf4-stage-limit N]` | build the BF4 expert cache, at most N layers per run |
 | `--mtp K` | MTP drafting with K = 3, 4 or 5 drafts; `--mtp 4` is the serving form (off by default on the four-device profiles; the two-card `p150-x2-tp2` / `p150-x2-tp1` profiles default to `--mtp 4`; `--mtp 0` or `--no-mtp` turns it off) |
 | `--prefill-slab ROWS` | prefill in slabs ahead of the 128-row chunks; where `moe_compute` refuses the slab in one call (as on main), each layer routes it in 128-token calls |
-| `--stream-min-rows N` | two-card profiles: prompts of N or more rows take the streamed prefill, shorter ones the chunk driver (default 1024, or `QWEN38_STREAM_MIN_ROWS`; lower it on a host with a slower CPU, see [docs/PREFILL.md](docs/PREFILL.md)) |
+| `--stream-min-rows N` | two-card profiles: prompts of N or more rows take the streamed prefill, shorter ones the chunk driver (default at TP2 672 with the chunk pipeline on, 448 with it off; 1024 at TP1; or `QWEN38_STREAM_MIN_ROWS`; lower it on a host with a slower CPU, see [docs/PREFILL.md](docs/PREFILL.md)) |
 | `--no-sampling` | greedy requests only (the default server samples when a request asks for it) |
 | `--stall-seconds N` | exit 1 after N seconds without device progress (default 300; 0 disables) |
 | `--host ADDR --port N` | listen address; use `--host 127.0.0.1` for a local endpoint |

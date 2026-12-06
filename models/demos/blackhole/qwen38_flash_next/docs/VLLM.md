@@ -49,7 +49,7 @@ bash "$MODEL/tools/qwen38_vllm_serve.sh" --tp 2 serve --served-model-name q38fn 
 | `QWEN38_VLLM_INTERLEAVE` | on at seqs >= 2 | `0` turns the interleaved prefill off: a newcomer's whole prompt then runs before the others' next token. |
 | `QWEN38_VLLM_INTERLEAVE_TOKENS` (T) | 8192 | chunk size: vLLM's `--long-prefill-token-threshold` |
 | `QWEN38_VLLM_INTERLEAVE_DECODE_STEPS` (M) | 1 | decode steps of the running requests after each chunk |
-| `QWEN38_STREAMED_IMAGES` | on | image prompts from the streamed cutoff (1024 rows at TP2) up take the streamed prefill and interleave; `0`: the chunk driver for every image prompt, prefilled whole in its last chunk |
+| `QWEN38_STREAMED_IMAGES` | on | image prompts from the streamed cutoff (at TP2 672 rows, 448 with the chunk pipeline off) up take the streamed prefill and interleave; `0`: the chunk driver for every image prompt, prefilled whole in its last chunk |
 | live T / M | | with `VLLM_SERVER_DEV_MODE=1`: `curl -X POST :PORT/collective_rpc -d '{"method": "tt_decode_interleave", "kwargs": {"long_prefill_token_threshold": "4096", "decode_steps": "2"}}'` |
 | `host_gib` (in `--kv-transfer-config`) | 32 | host RAM for the swap's entries. It is reserved (allocated and pinned) at start-up. A block takes 53.5 MB of host RAM at TP2 (both cards), and a state 119 MB. |
 | `--speculative-config` MTP 4 | off | MTP drafting, see the README. At seqs 2 the lanes speculate together; logprobs requests speculate too. |

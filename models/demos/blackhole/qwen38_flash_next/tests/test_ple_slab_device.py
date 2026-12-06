@@ -21,6 +21,7 @@ import torch
 from loguru import logger
 
 import ttnn
+from models.demos.blackhole.qwen38_flash_next.config import DIMS
 from models.demos.blackhole.qwen38_flash_next.tests.helpers.tp_harness import (
     DEVICE_PARAMS,
     HIDDEN_SIZE,
@@ -44,7 +45,7 @@ SLAB_DEVICE_PARAMS = (
     if TP_SIZE == 1
     else DEVICE_PARAMS
 )
-EMBEDDING_WIDTH = 2560
+EMBEDDING_WIDTH = DIMS.ple_embedding_width  # 2560 at the first model
 
 
 def _embedding_rows(mesh, host):

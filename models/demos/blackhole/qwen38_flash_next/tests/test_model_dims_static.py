@@ -164,6 +164,10 @@ _FIRST_GRIDS = {
     "ttnn.fused.gr_rows:PARTIAL_WIDTH": "384",
     "ttnn.fused.gr_rows:PARTIAL_TILES": "12",
     "ttnn.fused.gr_rows:ND_SUB_W": "4",
+    # moe_grouped's core plan: 10-core grid columns, 320 gate/up + 160 down weight tiles per core per expert
+    "ttnn.fused.moe_grouped:COLUMN_CORES": "10",
+    "ttnn.fused.moe_grouped:W01_CORE_TILES": "320",
+    "ttnn.fused.moe_grouped:W2_CORE_TILES": "160",
     # the chain-open layer counts (chat session target-graph check, resident cache loads, GDN state count)
     "tools.qwen38_chat_session:TARGET_LAYERS": "48",
     "tools.qwen38_chat_session:GDN_LAYERS": "36",
@@ -195,6 +199,9 @@ SECOND_MODEL_GRIDS_TP2 = {
     "ttnn.fused.gr_rows:PARTIAL_WIDTH": "320",
     "ttnn.fused.gr_rows:PARTIAL_TILES": "10",
     "ttnn.fused.gr_rows:ND_SUB_W": "2",
+    "ttnn.fused.moe_grouped:COLUMN_CORES": "8",
+    "ttnn.fused.moe_grouped:W01_CORE_TILES": "256",
+    "ttnn.fused.moe_grouped:W2_CORE_TILES": "128",
     "tools.qwen38_chat_session:TARGET_LAYERS": "40",
     "tools.qwen38_chat_session:GDN_LAYERS": "30",
     "tools.resident_decode:EXPECTED_CACHE_LOADS": "40",

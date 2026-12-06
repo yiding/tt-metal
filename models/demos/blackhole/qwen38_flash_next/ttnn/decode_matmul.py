@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from typing import Any, Mapping
 
 import ttnn
+from models.demos.blackhole.qwen38_flash_next.manifests import ACTIVE_MANIFEST, QWEN4_35B_A3B
 from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import TP_SIZE
 
 
@@ -169,6 +170,35 @@ TP_DECODE_ORDERED_PIPELINE_PROGRAMS: dict[tuple[int, int, int], TPDecodeProgram]
     (3072, 2560, 16): TPDecodeProgram(2, 2, pipeline=True, rotate_k_blocks=False),  # GDN out, QSA out: 31.0 -> 22.7 us
     (2560, 6144, 8): TPDecodeProgram(3, 4, pipeline=True, rotate_k_blocks=False),  # QSA q-gate: 51.9 -> 39.6 us
 }
+# The TP2 decode programs of the models after the first, by manifest key (the first model's are the tables above, which
+# never serve another model's shapes). Each entry keeps the one-reader weight layout (no TP_DECODE_LAYOUT_CHANGES) and
+# is bitwise the one-reader program by construction: several single-reader cores per bank (``readers``, a bank shard
+# the readers split evenly), or the multi-core pipeline with the K-block rotation off and no K split (cores per bank
+# <= the bank's column tiles), as TP_DECODE_ORDERED_PIPELINE_PROGRAMS. Measured on one p150 by
+# tools/qwen38_decode_matmul_bench.py --shape-file (trace replay, kernel us, one reader -> entry; every candidate also
+# bitwise the one-reader program with model and fp32 outputs), 2026-12-06, lab note
+# "2026-12-06 - q4a3b q4a decode fused kernels". The pipeline's K split on one-tile banks (QSA K / V / index, router,
+# shared scalar) is not bitwise there, so those take the single-reader program with a wider K block.
+MODEL_TP_DECODE_PROGRAMS: dict[str, dict[tuple[int, int, int], TPDecodeProgram]] = {
+    QWEN4_35B_A3B.key: {
+        (2048, 6208, 8): TPDecodeProgram(3, 4, pipeline=True, rotate_k_blocks=False),  # GDN in: 96.3 -> 34.3 us
+        (2048, 2048, 16): TPDecodeProgram(2, 4, pipeline=True, rotate_k_blocks=False),  # GDN / QSA out: 29.9 -> 15.4
+        (2048, 4096, 8): TPDecodeProgram(3, 4, pipeline=True, rotate_k_blocks=False),  # QSA q-gate: 58.7 -> 23.3 us
+        (2048, 4992, 8): TPDecodeProgram(3, 4, pipeline=True, rotate_k_blocks=False),  # 71.9 -> 27.6 us
+        (2048, 256, 8): TPDecodeProgram(1, 16),  # QSA K, V: 9.0 -> 7.0 us
+        (2048, 128, 8): TPDecodeProgram(1, 16),  # QSA index k: 8.7 -> 7.0 us
+        (4096, 320, 4): TPDecodeProgram(2, 16),  # GR down: 20.6 -> 13.5 us
+        (320, 4096, 2): TPDecodeProgram(2, 5),  # GR up: 15.7 -> 14.1 us
+        (2048, 256, 4): TPDecodeProgram(1, 16),  # router (BF16 9.2 -> 7.0 us), shared gate / up (8.8 -> 6.7 us)
+        (256, 2048, 4): TPDecodeProgram(3, 4, pipeline=True, rotate_k_blocks=False),  # shared down: 7.4 -> 4.1 us
+        (2048, 544, 4): TPDecodeProgram(3, 16),  # shared [gate | up | scalar]: 11.0 -> 8.3 us
+        (2048, 1, 4): TPDecodeProgram(1, 16),  # shared scalar gate: 7.8 -> 5.9 us
+        (4096, 256, 4): TPDecodeProgram(1, 16),  # final mixer down: 15.8 -> 10.8 us
+        (256, 4096, 2): TPDecodeProgram(3, 4, pipeline=True, rotate_k_blocks=False),  # final mixer up: 9.7 -> 6.2 us
+        (2048, 8192, 32): TPDecodeProgram(3, 4, pipeline=True, rotate_k_blocks=False),  # LM head chunk: 176.0 -> 41.5
+        (2048, 7040, 32): TPDecodeProgram(3, 4, pipeline=True, rotate_k_blocks=False),  # LM head last: 152.8 -> 37.5
+    },
+}
 # ``QWEN38_DECODE_TP_PROGRAMS``: ``on`` (default) TP_DECODE_PROGRAMS with TP_DECODE_ORDERED_PIPELINE_PROGRAMS over it;
 # ``single`` TP_DECODE_PROGRAMS alone (the single-reader table before D6c: the same bits, for timing A/B); ``off`` the
 # rules above instead of the table (A/B runs; the table's wider layouts are other cache files, so both coexist);
@@ -198,6 +228,12 @@ def active_tp_decode_programs() -> dict[tuple[int, int, int], TPDecodeProgram]:
 
     if TP_SIZE == 4 or not TP_DECODE_PROGRAMS_ENABLED:
         return {}
+    if not ACTIVE_MANIFEST.reference_dims:
+        # a later model: its own TP2 table (``single``: its single-reader entries; no rotated pipeline table)
+        table = MODEL_TP_DECODE_PROGRAMS.get(ACTIVE_MANIFEST.key, {}) if TP_SIZE == 2 else {}
+        if TP_DECODE_PROGRAMS_MODE == "single":
+            return {key: program for key, program in table.items() if not program.pipeline}
+        return table
     if TP_DECODE_PROGRAMS_MODE == "pipeline":
         return {**TP_DECODE_PROGRAMS, **TP_DECODE_PIPELINE_PROGRAMS}
     if TP_DECODE_PROGRAMS_MODE == "single":

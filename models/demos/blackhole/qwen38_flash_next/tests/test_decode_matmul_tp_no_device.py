@@ -104,6 +104,35 @@ CALL_SITES = {
 }
 
 
+# The second model's TP2 decode linears (dm.MODEL_TP_DECODE_PROGRAMS; logged on the p150 pair by a decode run's
+# tp_decode_program calls, 2026-12-06).
+MODEL_CALL_SITES = {
+    "qwen4-35b-a3b": {
+        2: {
+            "gdn in": (2048, 6208, 8),
+            "gdn out, qsa out": (2048, 2048, 16),
+            "qsa q-gate": (2048, 4096, 8),
+            "qsa merged projection": (2048, 4992, 8),
+            "qsa k / v / index q": (2048, 256, 8),
+            "qsa index k": (2048, 128, 8),
+            "gr down": (4096, 320, 4),
+            "gr up": (320, 4096, 2),
+            "router, shared gate / up": (2048, 256, 4),
+            "shared down": (256, 2048, 4),
+            "shared [gate | up | scalar]": (2048, 544, 4),
+            "shared scalar": (2048, 1, 4),
+            "final mixer down": (4096, 256, 4),
+            "final mixer up": (256, 4096, 2),
+            "lm head chunk": (2048, 8192, 32),
+            "lm head last chunk": (2048, 7040, 32),
+        }
+    }
+}
+FIRST_MODEL = dm.ACTIVE_MANIFEST.reference_dims
+MODEL_TABLE = dm.MODEL_TP_DECODE_PROGRAMS.get(dm.ACTIVE_MANIFEST.key, {}) if TP_SIZE == 2 else {}
+# the call sites of the process's model
+ACTIVE_CALL_SITES = CALL_SITES if FIRST_MODEL else MODEL_CALL_SITES.get(dm.ACTIVE_MANIFEST.key, {})
+
 TABLES = {
     "programs": dm.TP_DECODE_PROGRAMS,
     "pipeline": dm.TP_DECODE_PIPELINE_PROGRAMS,
@@ -115,6 +144,14 @@ MODE_TABLES = {
     "off": {},
     "pipeline": {**TABLES["programs"], **TABLES["pipeline"]},
 }
+if not FIRST_MODEL:
+    # a later model runs its own table (no rotated pipeline table; ``single`` its single-reader entries)
+    MODE_TABLES = {
+        "on": MODEL_TABLE,
+        "single": {key: program for key, program in MODEL_TABLE.items() if not program.pipeline},
+        "off": {},
+        "pipeline": MODEL_TABLE,
+    }
 
 
 @pytest.fixture
@@ -134,11 +171,28 @@ def mode(monkeypatch):
     ids=lambda value: "x".join(map(str, value)) if isinstance(value, tuple) else value,
 )
 def test_table_program_is_one_the_factory_accepts(table, key) -> None:
-    k, n, cores = key
     program = TABLES[table][key]
     assert program.pipeline == (table in ("pipeline", "ordered"))
     # the ordered pipeline turns the K-block rotation off; the others keep tt-metal's default
     assert program.rotate_k_blocks == (table != "ordered")
+    _assert_factory_accepts(key, program, table == "programs" and key[:2] in dm.TP_DECODE_LAYOUT_CHANGES)
+
+
+@pytest.mark.parametrize(
+    "model, key",
+    [(model, key) for model, table in dm.MODEL_TP_DECODE_PROGRAMS.items() for key in sorted(table)],
+    ids=lambda value: "x".join(map(str, value)) if isinstance(value, tuple) else value,
+)
+def test_model_table_program_is_one_the_factory_accepts(model, key) -> None:
+    """A later model's entries: single-reader programs, or the ordered (bitwise) pipeline; none widens the layout."""
+
+    program = dm.MODEL_TP_DECODE_PROGRAMS[model][key]
+    assert program.rotate_k_blocks == (not program.pipeline)
+    _assert_factory_accepts(key, program, False)
+
+
+def _assert_factory_accepts(key, program, layout_change: bool) -> None:
+    k, n, cores = key
     k_tiles, n_tiles = k // TILE, math.ceil(n / TILE)
     assert k % (TILE * cores) == 0 and (cores <= 8 or cores % 8 == 0)
     shard_tiles = k_tiles // cores
@@ -146,7 +200,7 @@ def test_table_program_is_one_the_factory_accepts(table, key) -> None:
     tiles = math.ceil(n_tiles / (BANKS * layout_readers)) * layout_readers
     # every storage-core variant of one (K, N) shares one layout; a wider layout is named in TP_DECODE_LAYOUT_CHANGES
     # (the pipeline keeps the one-reader layout)
-    assert (tiles != _one_reader_tiles(n)) == (table == "programs" and (k, n) in dm.TP_DECODE_LAYOUT_CHANGES)
+    assert (tiles != _one_reader_tiles(n)) == layout_change
     if program.pipeline:
         # the pipeline splits any bank width and runs a ragged last K block; its weight blocks (two streams, three
         # deep) and the resident activation stay within the budget
@@ -187,6 +241,42 @@ def test_tables_cover_call_sites_and_agree_on_layouts() -> None:
             assert len({program.layout_readers for (pk, pn, _), program in table.items() if (pk, pn) == (k, n)}) == 1
 
 
+def test_model_tables_cover_their_call_sites() -> None:
+    """Every later model's table serves its TP2 call sites (each one a key) and keeps the one-reader layouts; the first
+    model's tables never see those shapes."""
+
+    assert set(dm.MODEL_TP_DECODE_PROGRAMS) == set(MODEL_CALL_SITES)
+    for model, table in dm.MODEL_TP_DECODE_PROGRAMS.items():
+        assert set(table) == set(MODEL_CALL_SITES[model][2].values()), model
+        assert not {(k, n) for k, n, _ in table} & dm.TP_DECODE_LAYOUT_CHANGES
+        first_model_keys = {key for first in TABLES.values() for key in first}
+        assert not set(table) & first_model_keys, model
+
+
+def test_second_model_table_is_pinned() -> None:
+    """The measured programs (lab note "2026-12-06 - q4a3b q4a decode fused kernels")."""
+
+    ordered = dict(pipeline=True, rotate_k_blocks=False)
+    assert dm.MODEL_TP_DECODE_PROGRAMS["qwen4-35b-a3b"] == {
+        (2048, 6208, 8): dm.TPDecodeProgram(3, 4, **ordered),
+        (2048, 2048, 16): dm.TPDecodeProgram(2, 4, **ordered),
+        (2048, 4096, 8): dm.TPDecodeProgram(3, 4, **ordered),
+        (2048, 4992, 8): dm.TPDecodeProgram(3, 4, **ordered),
+        (2048, 256, 8): dm.TPDecodeProgram(1, 16),
+        (2048, 128, 8): dm.TPDecodeProgram(1, 16),
+        (4096, 320, 4): dm.TPDecodeProgram(2, 16),
+        (320, 4096, 2): dm.TPDecodeProgram(2, 5),
+        (2048, 256, 4): dm.TPDecodeProgram(1, 16),
+        (256, 2048, 4): dm.TPDecodeProgram(3, 4, **ordered),
+        (2048, 544, 4): dm.TPDecodeProgram(3, 16),
+        (2048, 1, 4): dm.TPDecodeProgram(1, 16),
+        (4096, 256, 4): dm.TPDecodeProgram(1, 16),
+        (256, 4096, 2): dm.TPDecodeProgram(3, 4, **ordered),
+        (2048, 8192, 32): dm.TPDecodeProgram(3, 4, **ordered),
+        (2048, 7040, 32): dm.TPDecodeProgram(3, 4, **ordered),
+    }
+
+
 def test_default_runs_the_ordered_pipeline_on_tp2_large_projections() -> None:
     """The default TP2 programs of the four large projections are the unrotated multi-core pipeline with no K split
     (bitwise the single-reader table); TP1 keeps the single-reader table."""
@@ -216,7 +306,7 @@ def test_tp_programs_serve_the_call_sites_with_the_one_reader_output_layout(fake
     mesh = FakeMesh(devices=TP_SIZE if TP_SIZE != 4 else 1)
     expected_table = MODE_TABLES
     assert dm.active_tp_decode_programs() == ({} if TP_SIZE == 4 else expected_table[program_mode])
-    for name, (k, n, cores) in CALL_SITES.get(TP_SIZE, {}).items():
+    for name, (k, n, cores) in ACTIVE_CALL_SITES.get(TP_SIZE, {}).items():
         program = dm.tp_decode_program(mesh, k, n, cores)
         assert program == expected_table[program_mode].get((k, n, cores)), name
         _, config = dm.dram_sharded_matmul_configs(mesh, k, n, num_cores=cores)

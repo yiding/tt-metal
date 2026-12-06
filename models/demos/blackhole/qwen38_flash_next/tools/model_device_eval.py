@@ -242,6 +242,37 @@ def run_device(args: argparse.Namespace) -> int:
                 )
             view("after-tf-split")
 
+        if args.long_split:
+            long_out = out / "long-split"
+            long_out.mkdir(exist_ok=True)
+            for spec in args.long_split.split(","):
+                path, cut, count = spec.rsplit(":", 2)
+                cut, count = int(cut), int(count)
+                target = long_out / f"{Path(path).stem}@{cut}.pt"
+                if target.exists():
+                    continue
+                ids = [int(t) for t in json.loads(Path(path).read_text())][: cut + count]
+                kept = list(range(cut, len(ids)))
+                item_started = time.monotonic()
+                rows = session.teacher_force(ids, positions=kept, prefill_mode="chunked", full_logits=True)
+                logits = torch.stack([rows.full_logits[p].float().reshape(-1) for p in kept]).to(torch.bfloat16)
+                argmax = [int(rows.rows[p][0]) for p in kept]
+                torch.save({"positions": kept, "logits": logits, "argmax": argmax}, target)
+                stats = getattr(getattr(chain, "prefill_runner", None), "last_stats", None)
+                _log(
+                    log,
+                    "long_split_done",
+                    doc=str(path),
+                    cut=cut,
+                    positions=len(kept),
+                    chunks=rows.chunks,
+                    forced=rows.forced_tokens,
+                    streamed=None if stats is None else stats.summary(),
+                    seconds=round(time.monotonic() - item_started, 1),
+                    load=os.getloadavg(),
+                )
+            view("after-long-split")
+
         if args.greedy:
             done = set()
             greedy_path = out / "greedy.jsonl"
@@ -424,6 +455,12 @@ def main(argv: list[str] | None = None) -> int:
     device.add_argument("--tf", default=None, help="oracle directory of <item>.pt teacher-forced logprobs")
     device.add_argument("--items", default="", help="comma list of corpus items for --tf (default: every oracle file)")
     device.add_argument("--tf-split", default="", help="name:N,... items prefilled through N, then forced (--tf)")
+    device.add_argument(
+        "--long-split",
+        default="",
+        help="DOC.json:CUT:N,...: a JSON token-id list prefilled through CUT, then N positions forced; logits saved "
+        "under long-split/ (no oracle: for device-vs-device checks of prompts longer than the corpus)",
+    )
     device.add_argument("--streamed", action="store_true", help="the server's TP2 chain: streamed prefill, slabs")
     device.add_argument("--greedy", type=int, default=0)
     device.add_argument("--greedy-items", default="")

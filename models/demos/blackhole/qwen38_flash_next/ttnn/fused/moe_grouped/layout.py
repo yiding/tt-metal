@@ -217,7 +217,8 @@ def core_plan(ring: int = RING) -> tuple[CorePlan, ...]:
     for h in range(nh // 2):
         plans.append(CorePlan(tuple(half_gu[2 * h : 2 * h + 2]), tuple(half_dn[4 * h : 4 * h + 4])))
     for c, plan in enumerate(plans):
-        if sum(g.width for g in plan.gate_up) != GATE_UP_CORE_WIDTH or sum(g.width for g in plan.down) != DOWN_CORE_WIDTH:
+        widths = (sum(g.width for g in plan.gate_up), sum(g.width for g in plan.down))
+        if widths != (GATE_UP_CORE_WIDTH, DOWN_CORE_WIDTH):
             raise AssertionError(f"core {c} is unbalanced")
     columns = sorted(c for p in plans for c in p.activated_columns)
     outs = sorted(t for p in plans for g in p.down for t in range(g.first_out_tile, g.first_out_tile + g.width))

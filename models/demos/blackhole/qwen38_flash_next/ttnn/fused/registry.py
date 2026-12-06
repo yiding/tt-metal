@@ -288,6 +288,12 @@ TP_ADMITTED_BY_MODEL[QWEN4_35B_A3B.key] = {
     "qsa_slab": frozenset({2}),
     "qsa_slab_score": frozenset({2}),
     "qsa_score_block": frozenset({2}),
+    # gr_rows (with its line_gather transport): the row-group GR write / read programs with the partial row derived from
+    # the rank (320 wide: rank 256, the injection tile, a zero tile; norm_down N subblocks of 2), bitwise the chain at
+    # 16384 / 8192 rows (attn and mlp; 8192 on the 2-chip simulator, 16384 / 8192 / 4096 on the p150 pair) and the
+    # fused gather bitwise ttnn.all_gather (tests/test_gr_rows_device.py).
+    "gr_rows": frozenset({2}),
+    "line_gather": frozenset({2}),
 }
 
 TP_ADMITTED = TP_ADMITTED_BY_MODEL[ACTIVE_MANIFEST.key]

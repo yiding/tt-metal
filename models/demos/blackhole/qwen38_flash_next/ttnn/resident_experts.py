@@ -6,8 +6,8 @@
 Every routed expert of every MoE layer (the backbone layers and the MTP layer) lives in DRAM in the model's expert
 cache dtype (``model_experts``: bf4 default, bf8 by option). There is no CPU MoE, no hybrid offload, no expert cache
 and no streamed-prefill slot set: each of those is refused loudly when its switch asks for it (:func:`refuse_offload`).
-The layer-major prefill (``ttnn/streamed_prefill.py``: slabs, row groups) runs on :class:`Qwen38ResidentPrefillStreamer`,
-which streams nothing: every layer is resident.
+The layer-major prefill (``ttnn/streamed_prefill.py``: slabs, row groups) runs on
+:class:`Qwen38ResidentPrefillStreamer`, which streams nothing: every layer is resident.
 
 :func:`card_budget` is the per-card DRAM plan (the q4a3b scoping note's section 5 terms; the expert term is the
 packed bytes this module allocates, which include the ``moe_compute`` packer's K padding), and

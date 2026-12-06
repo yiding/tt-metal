@@ -328,7 +328,10 @@ SECOND_MODEL_PROCESS = textwrap.dedent("""
     assert names, "no fused kernel registered"
     # Only the kernels proven at these shapes serve, at TP2 only; every other kernel is refused at every width.
     proven = {"qsa_prefill_gate", "qsa_prefill_qk_tail", "qsa_prefill_row_group", "mtp_mixer", "mtp_mixer_fast", "ple"}
-    proven |= {"moe_slab_reduce", "gr_slab", "gdn_slab_rows", "gdn_body", "qsa_slab", "qsa_slab_score", "qsa_score_block"}  # Q3b
+    proven |= {  # Q3b (prefill)
+        "moe_slab_reduce", "gr_slab", "gdn_slab_rows", "gdn_body", "qsa_slab", "qsa_slab_score", "qsa_score_block",
+        "gr_rows", "line_gather",
+    }
     assert {name: set(tps) for name, tps in registry.TP_ADMITTED.items()} == {name: {2} for name in proven}
     refused = [name for name in names if name not in proven]
     for tp in (1, 2, 4):

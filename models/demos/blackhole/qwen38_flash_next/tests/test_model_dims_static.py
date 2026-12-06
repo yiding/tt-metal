@@ -348,6 +348,12 @@ SECOND_MODEL_PROCESS = textwrap.dedent("""
         "moe_slab_reduce", "gr_slab", "gdn_slab_rows", "gdn_body", "qsa_slab", "qsa_slab_score", "qsa_score_block",
         "gr_rows", "line_gather", "ple_slab",
     }
+    proven |= {  # Q4a (decode)
+        "router_tail", "shared_expert", "moe_post", "moe_dense", "qsa_index_tail", "qsa_main_tail",
+        "qsa_post_attention", "qsa_widen_partial", "qsa_selection_row", "qsa_score_merge", "qsa_rows",
+        "qsa_rows_post_attention", "qsa_rows_index_tail", "greedy_tail", "candidate_row", "position_derive",
+        "gdn_rows_wrap",
+    }
     assert {name: set(tps) for name, tps in registry.TP_ADMITTED.items()} == {name: {2} for name in proven}
     refused = [name for name in names if name not in proven]
     for tp in (1, 2, 4):

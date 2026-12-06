@@ -297,6 +297,35 @@ TP_ADMITTED_BY_MODEL[QWEN4_35B_A3B.key] = {
     # ple_slab: the slab PLE gate / conv / inject at the 2048-wide embedding (tests/test_ple_slab_device.py, 6 cases on
     # the p150 pair; the 2-chip simulator's first case bitwise, the rest at ~15 min per step still running).
     "ple_slab": frozenset({2}),
+    # Q4a (decode): the decode / verify programs, each bitwise its composed chain at the second model's shapes on the
+    # 2-chip simulator and the p150 pair (TP2; the admit plugin of validation/q4a3b-q4a runs each test file at
+    # QWEN38_MODEL=qwen4-35b-a3b; notes: 2026-12-06 - q4a3b q4a decode fused kernels).
+    # router_tail: 256 experts, top 8 (tests/test_router_tail_device.py, rows 1 / 5 / 32).
+    "router_tail": frozenset({2}),
+    # shared_expert / moe_post / moe_dense: the MoE layer on the serving backend (all-resident), each cumulative case
+    # bitwise the composed layer per device, eager and traced, rows 1 / 5 / 32 (tests/test_moe_fused_model_device.py;
+    # hardware: the 2-chip simulator's composed chain is not reproducible at rows 5, nor its fused shared expert at 32).
+    "shared_expert": frozenset({2}),
+    "moe_post": frozenset({2}),
+    "moe_dense": frozenset({2}),
+    # The decode QSA programs at 8 local query heads (tests/test_qsa_block_device.py, test_qsa_rows_main_tail_device.py,
+    # test_qsa_rows_index_tail_device.py, and the module's fused decode on the checkpoint, tests/test_qsa_fused_tp.py).
+    "qsa_index_tail": frozenset({2}),
+    "qsa_main_tail": frozenset({2}),
+    "qsa_post_attention": frozenset({2}),
+    "qsa_widen_partial": frozenset({2}),
+    "qsa_selection_row": frozenset({2}),
+    "qsa_score_merge": frozenset({2}),
+    "qsa_rows": frozenset({2}),
+    "qsa_rows_post_attention": frozenset({2}),
+    "qsa_rows_index_tail": frozenset({2}),
+    # The head: greedy_tail / candidate_row (tests/test_greedy_tail_tp_device.py, test_candidate_rows_device.py),
+    # position_derive (tests/test_position_derive_tp_device.py).
+    "greedy_tail": frozenset({2}),
+    "candidate_row": frozenset({2}),
+    "position_derive": frozenset({2}),
+    # gdn_rows_wrap: the 32-row GDN wrap at 32 local value heads (tests/test_gdn_rows_device.py).
+    "gdn_rows_wrap": frozenset({2}),
 }
 
 TP_ADMITTED = TP_ADMITTED_BY_MODEL[ACTIVE_MANIFEST.key]

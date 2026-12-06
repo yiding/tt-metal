@@ -169,6 +169,8 @@ _FIRST_GRIDS = {
     "ttnn.fused.gr_read:DOWN_COLUMNS": "6",
     "ttnn.fused.gr_read:LOW_RANK_CORES": "4",
     "ttnn.fused.gr_read:GATE_COLUMNS": "5",
+    # gr_recip_last's TP2 split front: a branch's down workers and the write-front cores, from the same widths
+    "ttnn.fused.gr_recip_last:SPLIT_WIDTH": "6",
     # moe_grouped's core plan: 10-core grid columns, 320 gate/up + 160 down weight tiles per core per expert
     "ttnn.fused.moe_grouped:COLUMN_CORES": "10",
     "ttnn.fused.moe_grouped:W01_CORE_TILES": "320",
@@ -181,7 +183,12 @@ _FIRST_GRIDS = {
     "tools.resident_decode:PLE_EMBEDDING_UPLOAD_BYTES": "5120",
 }
 FIRST_MODEL_GRIDS = {
-    tp: {**_FIRST_GRIDS, "ttnn.fused.ple:CONV_LANES_BLOCKS": blocks}
+    tp: {
+        **_FIRST_GRIDS,
+        "ttnn.fused.ple:CONV_LANES_BLOCKS": blocks,
+        # the write-front cores (TP2's; 5 x 8 = the literal they replaced)
+        **({"ttnn.fused.gr_recip_last:WRITE_CORES": "tuple(6, 1, 5, 8)"} if tp == 2 else {}),
+    }
     for tp, blocks in (
         (1, "tuple(1, 2, 4, 5, 10, 20, 8, 16)"),
         (2, "tuple(1, 2, 4, 5, 10, 20, 8)"),
@@ -208,6 +215,8 @@ SECOND_MODEL_GRIDS_TP2 = {
     "ttnn.fused.gr_read:DOWN_COLUMNS": "5",
     "ttnn.fused.gr_read:LOW_RANK_CORES": "5",
     "ttnn.fused.gr_read:GATE_COLUMNS": "4",
+    "ttnn.fused.gr_recip_last:SPLIT_WIDTH": "5",
+    "ttnn.fused.gr_recip_last:WRITE_CORES": "tuple(6, 1, 4, 8)",
     "ttnn.fused.moe_grouped:COLUMN_CORES": "8",
     "ttnn.fused.moe_grouped:W01_CORE_TILES": "256",
     "ttnn.fused.moe_grouped:W2_CORE_TILES": "128",
@@ -356,7 +365,7 @@ SECOND_MODEL_PROCESS = textwrap.dedent("""
         "mtp_lm_head_chunks", "mtp_tail_row_a", "mtp_final_post_2d", "mtp_tail_reuse_inputs", "mtp_draft_derive",
         "mtp_accept", "mtp_mixer_ds",
     }
-    proven |= {"gdn_step", "gdn_rows_scan", "gdn_rows_wrap"}  # Q4a, off the chain (against the oracle)
+    proven |= {"gdn_step", "gdn_rows_scan", "gdn_rows_wrap", "gr_recip_last"}  # Q4a, off the chain (against the oracle)
     assert {name: set(tps) for name, tps in registry.TP_ADMITTED.items()} == {name: {2} for name in proven}
     refused = [name for name in names if name not in proven]
     for tp in (1, 2, 4):

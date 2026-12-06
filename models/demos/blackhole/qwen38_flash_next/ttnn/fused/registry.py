@@ -328,8 +328,8 @@ TP_ADMITTED_BY_MODEL[QWEN4_35B_A3B.key] = {
     # ttnn.softplus has since been rewritten (~3e-5 relative; tests/test_gdn_rows_device.py holds g to a tolerance), so
     # it moves the 32-row chunked prefill and the verify rows off the chain: 1 of 24 greedy completions unchanged.
     # gr_read (the partial row rank + 2 tiles, DOWN_COLUMNS / LOW_RANK_CORES / GATE_COLUMNS from the rank and hidden;
-    # tests/test_gr_fused_tp_device.py, attn and mlp) and gr_write (tests/test_gr_device.py). gr_recip_last is not
-    # re-parameterized (and COMPONENT): the read front serves as gr_read alone, bitwise.
+    # tests/test_gr_fused_tp_device.py, attn and mlp) and gr_write (tests/test_gr_device.py). gr_recip_last is
+    # COMPONENT: below, with the off-chain set.
     "gr_read": frozenset({2}),
     "gr_write": frozenset({2}),
     # The sampling tail and the MTP pass's bitwise programs and switches (tests/test_sampling_tails_device.py,
@@ -357,6 +357,10 @@ TP_ADMITTED_BY_MODEL[QWEN4_35B_A3B.key] = {
     "gdn_step": frozenset({2}),
     "gdn_rows_scan": frozenset({2}),
     "gdn_rows_wrap": frozenset({2}),
+    # gr_recip_last (COMPONENT): TP2's split GR front, its widths from gr_read's (SPLIT_WIDTH = DOWN_COLUMNS, 5 x 2
+    # workers a branch; WRITE_CORES 4 x 8, one per local hidden column), against the oracle as at the first model
+    # (tests/test_gr_recip_last_tp_device.py, attn and mlp, 2-chip simulator and the p150 pair).
+    "gr_recip_last": frozenset({2}),
 }
 
 TP_ADMITTED = TP_ADMITTED_BY_MODEL[ACTIVE_MANIFEST.key]

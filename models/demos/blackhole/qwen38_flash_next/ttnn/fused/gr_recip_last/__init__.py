@@ -14,8 +14,9 @@ branch at TP4 / TP2); off TP4 the transports' scratch CBs and the two CBs shared
 placed first, so the norm cores' and the workers' own CBs stack side by side (the model's L1 buffers fit above them).
 TP1 has no line (``gr_read`` serves).
 
-TP2 runs the split front (``SPLIT``, ``_split_program``): each branch's down projection on its own 6 x 2 rectangle
-of workers (48 in all, one output column tile each, ``branch_reader.cpp`` / ``down_branch_compute.cpp``), the branch-0
+TP2 runs the split front (``SPLIT``, ``_split_program``): each branch's down projection on its own
+``PARTIAL_TILES / 2`` x 2 rectangle of workers (6 x 2, 48 in all, at the first model; 5 x 2 at the second; one output
+column tile each, ``branch_reader.cpp`` / ``down_branch_compute.cpp``), the branch-0
 worker of each column folding the four scaled products in branch order, so the outputs stay bitwise the 12-worker
 program's; the norm core's BRISC reads the residual and only gamma's row 0 (``norm_writer.cpp``, the u phase
 broadcasts it, ``GR_GAMMA_ROW``) on NOC_0 while the weight streams use NOC_1. About 51 -> 26 us a call on device.
@@ -29,7 +30,6 @@ import ttnn
 from .. import gr_fold, gr_read
 from .. import program as fp
 from ..registry import COMPONENT, FusedKernel, register
-from models.demos.blackhole.qwen38_flash_next.manifests import require_reference_dims
 
 NAME = "gr_recip_last"
 TP_SIZE = gr_fold.TP_SIZE
@@ -63,7 +63,8 @@ DOWN_BRANCH = fp.kernel_source(NAME, "down_branch_compute.cpp")
 NORM_WRITER = fp.kernel_source(NAME, "norm_writer.cpp")
 KERNELS.update({"branch_reader": BRANCH_READER, "down_branch_compute": DOWN_BRANCH, "norm_writer": NORM_WRITER})
 SPLIT = TP_SIZE == 2  # TP4 keeps its validated 12-worker program (_program)
-SPLIT_WIDTH, SPLIT_HEIGHT = 6, 2  # one branch's workers: 6 x 2 = PARTIAL_TILES
+# one branch's workers: one per partial tile, gr_read's down rectangle (6 x 2 at the first model, 5 x 2 at the second)
+SPLIT_WIDTH, SPLIT_HEIGHT = gr_read.DOWN_COLUMNS, 2
 CB_REMOTE = 15  # the fold worker's landing CB for the other branches' scaled partials (fp32, branches - 1)
 PROD_READY = 7  # program-local semaphore on the fold workers: the other branches' products landed
 RESIDUAL_BATCH = 8  # residual tiles per read barrier on the norm cores
@@ -72,7 +73,14 @@ RESIDUAL_BATCH = 8  # residual tiles per read barrier on the norm cores
 WRITE_LAND_WRITER = fp.kernel_source(NAME, "write_land_writer.cpp")
 WRITE_LAND_READER = fp.kernel_source(NAME, "write_land_reader.cpp")  # gr_write's staged reader, reads batched
 KERNELS.update({"write_land_writer": WRITE_LAND_WRITER, "write_land_reader": WRITE_LAND_READER})
-WRITE_CORES = (6, 1, 5, 8)  # logical x0, y0, width, height: 40 cores clear of the front (x < 6, row 8, the transports)
+# logical x0, y0, width, height: one core per local hidden column (5 x 8 = 40 at the first model, 4 x 8 at the second),
+# clear of the front (x < SPLIT_WIDTH <= 6, row 8, the transports at x 6 / 7 of row 0)
+WRITE_CORES = (6, 1, gr_read.HIDDEN_TILES // 8, 8)
+if SPLIT and (SPLIT_WIDTH * SPLIT_HEIGHT != gr_read.PARTIAL_TILES or gr_read.HIDDEN_TILES % 8 or SPLIT_WIDTH > 6):
+    raise ValueError(
+        f"gr_recip_last layout: {gr_read.PARTIAL_TILES} partial tiles on {SPLIT_WIDTH} x {SPLIT_HEIGHT} workers a "
+        f"branch, {gr_read.HIDDEN_TILES} local hidden tiles on 8-row write columns"
+    )
 WRITE_UNITS_PER_CORE = 4  # one hidden column, all four branches (gr_write's unit order)
 RESIDUAL_LANDED = 8  # program semaphore on the norm cores: the new residual tiles landed (one per tile)
 # the write cores' CBs: gr_write's (named compile-time args, so its kernels run unchanged) above the front's indices
@@ -257,13 +265,13 @@ def gr_write_read(write_module, read_module, block_output, state):
 
 
 def _program(residual, norm_scale, down_inject, gathered_stats, normalized, gathered, links):
-    """TP4's validated layout: twelve down workers, one per output column tile, each over all four branches."""
-    require_reference_dims("ttnn/fused/gr_recip_last GR front", "12 partial tiles, 5x8 write cores, 40-tile branches")
+    """TP4's validated layout: one down worker per output column tile (twelve at the first model), each over all four
+    branches."""
 
     mesh = residual.device()
     transports = gr_fold.TRANSPORT["partials"][:links]
     n_tiles = gr_read._tiles_wide(down_inject)
-    workers, producers, rect = gr_read._rectangle(mesh, 6, 2, rows_above=gr_read.BRANCHES)
+    workers, producers, rect = gr_read._rectangle(mesh, SPLIT_WIDTH, SPLIT_HEIGHT, rows_above=gr_read.BRANCHES)
     if any(c in transports for c in workers + producers):
         raise RuntimeError(f"the transport cores {transports} overlap the front's cores")
     noc = gr_read.noc_map(mesh)
@@ -446,7 +454,8 @@ def _program(residual, norm_scale, down_inject, gathered_stats, normalized, gath
 
 
 def _branch_rectangles(mesh):
-    """TP2's split layout: branch b's twelve workers on the logical rectangle [0, 6) x [2b, 2b + 2) (column tile t =
+    """TP2's split layout: branch b's workers (twelve at the first model) on the logical rectangle [0, SPLIT_WIDTH) x
+    [2b, 2b + 2) (column tile t =
     x-major index t), the norm cores on row 2 * BRANCHES (x < BRANCHES), clear of the transports (x 6, 7 on row 0).
     Returns (workers per branch, norm cores, NoC rectangle per branch)."""
 
@@ -474,7 +483,6 @@ def _range_set(x0, y0, x1, y1) -> ttnn.CoreRangeSet:
 
 def _write_cores(mesh, units: int):
     """The gr_write_front write cores (``WRITE_CORES``), one per ``WRITE_UNITS_PER_CORE`` units, x-major."""
-    require_reference_dims("ttnn/fused/gr_recip_last GR front", "12 partial tiles, 5x8 write cores, 40-tile branches")
 
     x0, y0, width, height = WRITE_CORES
     grid = mesh.compute_with_storage_grid_size()
@@ -560,7 +568,6 @@ def _split_program(residual, norm_scale, down_inject, gathered_stats, normalized
     ``write`` (D4, gr_write_front): ``(block_output, old_residual, injection, new_residual)``, the previous GR's write
     on write cores of this program (``_write_kernels``); ``residual`` is then the new residual, which the norm cores
     receive from the write cores instead of reading it."""
-    require_reference_dims("ttnn/fused/gr_recip_last GR front", "12 partial tiles, 5x8 write cores, 40-tile branches")
 
     mesh = residual.device()
     transports = gr_fold.TRANSPORT["partials"][:links]

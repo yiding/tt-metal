@@ -104,6 +104,25 @@ def decode_shapes(tp: int) -> list[Shape]:
     return shapes
 
 
+def shapes_from_file(path: Path) -> list[Shape]:
+    """``--shape-file``: a JSON list of ``{"name", "k", "n", "cores", "dtype", "out_dtype", "per_step"[, "gdn"]}`` (dtype
+    names as ttnn's: bfloat8_b / bfloat16 / float32), e.g. another model's per-device decode linears."""
+
+    return [
+        Shape(
+            row["name"],
+            int(row["k"]),
+            int(row["n"]),
+            getattr(ttnn, row["dtype"]),
+            int(row["cores"]),
+            getattr(ttnn, row["out_dtype"]),
+            int(row["per_step"]),
+            bool(row.get("gdn", False)),
+        )
+        for row in json.loads(path.read_text())
+    ]
+
+
 def weight_bytes(shape: Shape) -> int:
     return shape.k_tiles * shape.n_tiles * dm.DENSE_TILE_BYTES[shape.dtype]
 
@@ -369,6 +388,7 @@ def main() -> int:
     parser.add_argument("--tp", type=int, nargs="+", default=[2, 1], choices=[1, 2])
     parser.add_argument("--shapes", nargs="*", default=None, help="shape names (default: all)")
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--shape-file", type=Path, default=None, help="JSON shape list instead of the built-in ones")
     parser.add_argument("--device-id", type=int, default=0)
     parser.add_argument("--reps", type=int, default=20)
     parser.add_argument("--replays", type=int, default=10)
@@ -414,7 +434,7 @@ def main() -> int:
         if int(device.dram_grid_size().x) != BANKS:
             raise SystemExit(f"expects {BANKS} DRAM banks")
         for tp in args.tp:
-            for shape in decode_shapes(tp):
+            for shape in shapes_from_file(args.shape_file) if args.shape_file else decode_shapes(tp):
                 if args.shapes and shape.name not in args.shapes:
                     continue
                 if args.weight_dtype == "bf16" and shape.dtype == ttnn.bfloat8_b:

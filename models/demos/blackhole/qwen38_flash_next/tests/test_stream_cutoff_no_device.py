@@ -113,10 +113,14 @@ def test_the_runner_takes_the_resolved_cutoff(clean_env) -> None:
     assert (runner.min_rows, runner.cutoff.source) == (0, "argument")
 
 
-@pytest.mark.parametrize("chunk_split, rows", [({"split_layer": 32}, 1024), (None, 512)])
-def test_attach_takes_the_chains_pipeline_and_logs_the_cutoff(clean_env, chunk_split, rows) -> None:
+@pytest.mark.parametrize("chunk_split", [{"split_layer": 32}, None])
+def test_attach_takes_the_chains_pipeline_and_logs_the_cutoff(clean_env, chunk_split) -> None:
     """The chain open's split (``chain.chunk_pipeline``) decides the default, not only the switch: a chain whose
-    chunk traces did not pipeline keeps 512.  The effective cutoff and its source are logged."""
+    chunk traces did not pipeline keeps the pipeline-off cutoff (TP1 1024 / 512, TP2 672 / 448 since Q4c).  The
+    effective cutoff and its source are logged."""
+
+    table = streamed_module.STREAM_MIN_ROWS_PIPELINED if chunk_split is not None else streamed_module.STREAM_MIN_ROWS
+    rows = table.get(streamed_module.TP_SIZE)
 
     made = []
 

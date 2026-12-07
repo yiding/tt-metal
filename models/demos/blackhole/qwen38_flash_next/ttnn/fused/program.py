@@ -147,6 +147,42 @@ def core_rectangle(work: Sequence[CoreWork], mesh=None) -> ttnn.CoreRangeSet:
     return core_set(work)
 
 
+def cell_rectangles(cells: Iterable[tuple[int, int]]) -> list[tuple[int, int, int, int]]:
+    """An exact, non-overlapping cover of the logical cells ``(x, y)`` by rectangles ``(x0, y0, x1, y1)`` (inclusive),
+    greedy in (x, y) order: from each uncovered cell the longest run up in y, then as many whole such columns right in
+    x as are all uncovered cells. Duplicates are ignored."""
+
+    left = set((int(x), int(y)) for x, y in cells)
+    rectangles = []
+    for x, y in sorted(left):
+        if (x, y) not in left:
+            continue
+        y1 = y
+        while (x, y1 + 1) in left:
+            y1 += 1
+        x1 = x
+        while all((x1 + 1, yy) in left for yy in range(y, y1 + 1)):
+            x1 += 1
+        for xx in range(x, x1 + 1):
+            for yy in range(y, y1 + 1):
+                left.discard((xx, yy))
+        rectangles.append((x, y, x1, y1))
+    return rectangles
+
+
+def cells_to_ranges(cores: Iterable) -> ttnn.CoreRangeSet:
+    """The cores (``ttnn.CoreCoord``s) as few CoreRanges (:func:`cell_rectangles`): the same core set as one range per
+    core, launched faster since dispatch writes the binaries, CB and semaphore configs once per range (dg9: the
+    rows_scan q/k form's 104 single-core ranges cost ~40 us per launch at the start of a B=1 trace segment)."""
+
+    return ttnn.CoreRangeSet(
+        [
+            ttnn.CoreRange(ttnn.CoreCoord(x0, y0), ttnn.CoreCoord(x1, y1))
+            for x0, y0, x1, y1 in cell_rectangles((c.x, c.y) for c in cores)
+        ]
+    )
+
+
 def tensor_accessor_args(tensor) -> list[int]:
     """The TensorAccessor compile-time args of a device tensor (the one place that asks ttnn; tests replace it)."""
 

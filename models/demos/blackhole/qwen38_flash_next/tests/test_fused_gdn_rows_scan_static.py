@@ -720,3 +720,52 @@ def test_qk_placement_covers_each_group_with_noc_rectangles(heads, qk_heads, per
         assert covered == dests  # the multicasts reach exactly the group's value cores
     # no placement where the value cores alone overflow the grid
     assert module.qk_placement(noc, 11, 10, 48, 16, module.SPLIT) is None
+
+
+def _exact_cover(cells, rectangles):
+    covered = []
+    for x0, y0, x1, y1 in rectangles:
+        assert x0 <= x1 and y0 <= y1
+        covered += [(x, y) for x in range(x0, x1 + 1) for y in range(y0, y1 + 1)]
+    assert len(covered) == len(set(covered))  # no overlap
+    assert set(covered) == set(cells)  # the same core set
+
+
+@pytest.mark.parametrize("heads, qk_heads, per_head", [(24, 8, 1), (16, 8, 2), (12, 4, 2)])
+def test_qk_core_sets_merge_into_an_exact_rectangle_cover(heads, qk_heads, per_head):
+    # dg9: the q/k form's value / q/k / every core sets, as run_qk_lanes builds them, merge into few rectangles that
+    # cover exactly the same cores, without overlap
+    plan = module.qk_placement(_blackhole_noc(), 11, 10, heads, qk_heads, module.SPLIT)
+    value = list(plan.value_at.values())
+    qk = [cell for cell, _, _ in plan.qk]
+    for cells in (value, qk, value + qk):
+        rectangles = fp.cell_rectangles(cells)
+        _exact_cover(cells, rectangles)
+        assert len(rectangles) < len(set(cells)) or len(set(cells)) <= 2
+
+
+def test_cell_rectangles_is_an_exact_cover_of_any_cell_set():
+    generator = torch.Generator().manual_seed(9)
+    assert fp.cell_rectangles([]) == []
+    assert fp.cell_rectangles([(3, 4), (3, 4)]) == [(3, 4, 3, 4)]
+    assert fp.cell_rectangles([(x, y) for x in range(2, 5) for y in range(1, 7)]) == [(2, 1, 4, 6)]
+    for _ in range(200):
+        mask = torch.rand(11, 10, generator=generator) < float(torch.rand(1, generator=generator))
+        cells = [(x, y) for x in range(11) for y in range(10) if mask[x, y]]
+        _exact_cover(cells, fp.cell_rectangles(cells))
+
+
+def test_qk_merge_switch_and_the_builder(monkeypatch):
+    source = inspect.getsource(module.run_qk_lanes)
+    assert "merge = qk_merge_from_env()" in source and "fp.cells_to_ranges(cores) if merge else" in source
+    assert module.QK_MERGE_ENV == "QWEN38_GDN_ROWS_SCAN_QK_MERGE"
+    monkeypatch.delenv(module.QK_MERGE_ENV, raising=False)
+    assert module.qk_merge_from_env() is True
+    monkeypatch.setenv(module.QK_MERGE_ENV, "0")
+    assert module.qk_merge_from_env() is False
+    monkeypatch.setenv(module.QK_MERGE_ENV, "maybe")
+    with pytest.raises(ValueError):
+        module.qk_merge_from_env()
+    cores = [ttnn.CoreCoord(x, y) for x in range(2) for y in range(3)] + [ttnn.CoreCoord(5, 5)]
+    ranges = fp.cells_to_ranges(cores)
+    assert ranges.num_cores() == len(cores) and len(ranges.ranges()) == 2

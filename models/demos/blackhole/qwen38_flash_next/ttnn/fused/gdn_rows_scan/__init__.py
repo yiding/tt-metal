@@ -90,6 +90,7 @@ QK_K_SEM, QK_Q_SEM = 1, 2
 MAX_QK_LANES = 4
 CB_LANEHIST = 32  # lanes 1 .. B-1's history tiles of the conv tile in flight (reader_qk.cpp)
 QK_ENV = "QWEN38_GDN_ROWS_SCAN_QK"
+QK_MERGE_ENV = "QWEN38_GDN_ROWS_SCAN_QK_MERGE"
 
 
 def cb_table(rows: int, vbt: int, *, lanes: int = 1) -> tuple[tuple[int, object, int], ...]:
@@ -301,6 +302,19 @@ def qk_from_env() -> bool:
     raise ValueError(f"{QK_ENV} must be 0 or 1, got {value!r}")
 
 
+def qk_merge_from_env() -> bool:
+    """dg9: the q/k form's kernel, CB and semaphore core sets as few rectangles (default); ``QWEN38_GDN_ROWS_SCAN_QK_MERGE=0``
+    keeps one CoreRange per core. Same cores, args and programs either way (bitwise); only the launch's dispatch
+    differs."""
+
+    value = os.environ.get(QK_MERGE_ENV, "").strip().lower()
+    if value in ("", "1", "on", "true", "yes"):
+        return True
+    if value in ("0", "off", "false", "no"):
+        return False
+    raise ValueError(f"{QK_MERGE_ENV} must be 0 or 1, got {value!r}")
+
+
 class QKPlan:
     """The q/k-core form's placement: ``value_at[(head, block)]`` the value cores (logical (x, y)), ``qk`` a list of
     (logical core, qk head, which: 0 q, 1 k, 2 k then q), ``rectangles[group]`` the NoC rectangles (x0, y0, x1, y1,
@@ -455,8 +469,11 @@ def run_qk_lanes(projected, histories, taps, constants, norm, recurrents, prefix
     value_cores = [ttnn.CoreCoord(*plan.value_at[unit]) for unit in value_units]
     qk_cores = [ttnn.CoreCoord(*cell) for cell, _, _ in plan.qk]
 
+    merge = qk_merge_from_env()
+
     def core_set(cores):
-        return ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cores])
+        # dg9: merged into rectangles (the same cores) unless QWEN38_GDN_ROWS_SCAN_QK_MERGE=0 (one range per core)
+        return fp.cells_to_ranges(cores) if merge else ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cores])
 
     value_set, qk_set, every = core_set(value_cores), core_set(qk_cores), core_set([*value_cores, *qk_cores])
     repeat = HEADS // gdn_step.QK_HEADS

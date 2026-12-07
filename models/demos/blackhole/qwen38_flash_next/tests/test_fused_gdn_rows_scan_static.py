@@ -57,8 +57,9 @@ def test_cb_indices_agree_between_kernels_and_python():
         assert compute[name] == index, name
     for rows, vbt in ((5, 4), (2, 1), (8, 4)):
         table = module.cb_table(rows, vbt)
-        declared = {index for index, _, _ in table} | {module.CB_SNEWC, module.CB_OUTS}
-        assert len(declared) == len(table) + 2 and max(declared) <= 31
+        # CB_SIGZ: the q/k-core form's value cores only (run_qk declares it next to the table)
+        declared = {index for index, _, _ in table} | {module.CB_SNEWC, module.CB_OUTS, module.CB_SIGZ}
+        assert len(declared) == len(table) + 3 and max(declared) <= 31
         used = set(compute.values())
         assert used <= declared, sorted(used - declared)
         # the depths that follow the item: the conv tiles, the state tiles, one a/b pair and one mask per row
@@ -634,3 +635,71 @@ def test_reference_rows_lanes_is_reference_rows_per_lane():
         p_lane, g_lane = module.reference_rows(tile, history[lane], taps, dt, na, norm, state[lane], rows)
         assert torch.equal(prefix[lane * rows : (lane + 1) * rows], p_lane)
         assert torch.equal(gated[lane * rows : (lane + 1) * rows], g_lane)
+
+
+# ------------------------------------------------------------------------------------------ G3: the q/k-core form
+
+
+def _blackhole_noc():
+    """A Blackhole-like logical -> NoC map (11 x 10 workers, the DRAM / ARC columns 8 and 9 skipped)."""
+
+    return {(x, y): (x + 1 if x < 7 else x + 3, y + 2) for x in range(11) for y in range(10)}
+
+
+def test_qk_form_kernels_share_the_cb_indices_and_the_compute_kernel():
+    compute = _constants("compute.cpp")
+    for source in ("reader_qk.cpp", "writer_qk.cpp"):
+        for name, index in _constants(source).items():
+            assert compute[name] == index, (source, name)
+    assert compute["CB_SIGZ"] == module.CB_SIGZ == 28 and module.CB_SIGZ in module.QK_FP32_COPY_CBS
+    declared = {index for index, _, _ in module.cb_table(5, 4)} | {module.CB_SNEWC, module.CB_OUTS}
+    assert module.CB_SIGZ not in declared  # its own CB, declared by run_qk only
+    assert module.READER_QK.endswith("reader_qk.cpp") and module.WRITER_QK.endswith("writer_qk.cpp")
+    text = (KERNELS / "compute.cpp").read_text()
+    assert 'get_named_compile_time_arg_val("role")' in text and "qk_core(" in text and "value_core(" in text
+    # role 0 (the single and lanes forms) is named explicitly by both existing builders
+    for fn in (module.run, module.run_lanes):
+        assert 'named={"role": 0}' in inspect.getsource(fn)
+    for source in ("reader_qk.cpp", "writer_qk.cpp"):
+        assert 'get_named_compile_time_arg_val("role")' in (KERNELS / source).read_text()
+
+
+def test_qk_form_builder_and_the_switch(monkeypatch):
+    source = inspect.getsource(module.run_qk)
+    assert "READER_QK," in source and "WRITER_QK," in source and "COMPUTE," in source
+    assert "unpack_to_dest_fp32=QK_FP32_COPY_CBS" in source and "fp32_dest=True" in source
+    assert "for sem in (0, QK_K_SEM, QK_Q_SEM)" in source and '"verify_rows"' in source
+    assert "outputs=((out, 3), (prefix, 1))" in source
+    run_source = inspect.getsource(module.run)
+    assert "qk_from_env() if qk is None else qk" in run_source and "return run_qk(" in run_source
+    monkeypatch.delenv(module.QK_ENV, raising=False)
+    assert module.qk_from_env() is True
+    monkeypatch.setenv(module.QK_ENV, "0")
+    assert module.qk_from_env() is False
+    monkeypatch.setenv(module.QK_ENV, "maybe")
+    with pytest.raises(ValueError):
+        module.qk_from_env()
+
+
+@pytest.mark.parametrize("heads, qk_heads, per_head", [(24, 8, 1), (16, 8, 2), (12, 4, 2)])
+def test_qk_placement_covers_each_group_with_noc_rectangles(heads, qk_heads, per_head):
+    noc = _blackhole_noc()
+    plan = module.qk_placement(noc, 11, 10, heads, qk_heads, module.SPLIT)
+    assert plan is not None
+    repeat = heads // qk_heads
+    assert sorted(plan.value_at) == sorted((h, b) for h in range(heads) for b in range(module.SPLIT))
+    used = list(plan.value_at.values()) + [cell for cell, _, _ in plan.qk]
+    assert len(set(used)) == len(used)  # one role per core
+    assert len(plan.qk) == qk_heads * per_head
+    for group in range(qk_heads):
+        whiches = sorted(which for _, g, which in plan.qk if g == group)
+        assert whiches == ([0, 1] if per_head == 2 else [2])
+        dests = {noc[plan.value_at[(group * repeat + r, b)]] for r in range(repeat) for b in range(module.SPLIT)}
+        covered = set()
+        for x0, y0, x1, y1, n in plan.rectangles[group]:
+            cells = {(x, y) for x in range(x0, x1 + 1) for y in range(y0, y1 + 1)}
+            assert len(cells) == n and not cells & covered
+            covered |= cells
+        assert covered == dests  # the multicasts reach exactly the group's value cores
+    # no placement where the value cores alone overflow the grid
+    assert module.qk_placement(noc, 11, 10, 48, 16, module.SPLIT) is None

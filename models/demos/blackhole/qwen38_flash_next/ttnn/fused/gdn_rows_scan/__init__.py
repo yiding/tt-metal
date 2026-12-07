@@ -48,6 +48,9 @@ PICK = fp.kernel_source(NAME, "pick.cpp")
 READER_LANES = fp.kernel_source(NAME, "reader_lanes.cpp")
 WRITER_LANES = fp.kernel_source(NAME, "writer_lanes.cpp")
 PICK_LANES = fp.kernel_source(NAME, "pick_lanes.cpp")
+# G3: the q/k-core form (value cores + q/k cores; compute.cpp shared under the named `role`)
+READER_QK = fp.kernel_source(NAME, "reader_qk.cpp")
+WRITER_QK = fp.kernel_source(NAME, "writer_qk.cpp")
 
 TILE = fp.TILE  # the verify tile: 32 rows
 HT = HEAD_DIM // TILE  # 4 column tiles per head
@@ -78,6 +81,12 @@ BF16, FP32 = ttnn.bfloat16, ttnn.float32
 CB_STATE, CB_SNEW, CB_OUTS, CB_SNEWC, CB_OROWS, CB_OBF = 7, 24, 25, 30, 29, 31
 # fp32 CBs consumed only by copy_tile (exact unpack to DST); matmul, reduce and broadcast operands stay Default
 FP32_COPY_CBS = (5, 7, 18, 19, 21, 22, 30)
+# G3's q/k-core form: a value core's own sigmoid(z) tiles (fp32, copied into the gated norm's last multiply as cb_sig)
+CB_SIGZ = 28
+QK_FP32_COPY_CBS = (*FP32_COPY_CBS, CB_SIGZ)
+# semaphores of the q/k-core form: 0 the o exchange (as the single form), 1 the k rows / columns landed, 2 the q rows
+QK_K_SEM, QK_Q_SEM = 1, 2
+QK_ENV = "QWEN38_GDN_ROWS_SCAN_QK"
 
 
 def cb_table(rows: int, vbt: int) -> tuple[tuple[int, object, int], ...]:
@@ -141,13 +150,18 @@ def _geometry_named() -> dict[str, int]:
     return gdn_step.GEOMETRY.named_args()
 
 
-def run(projected, history, taps, constants, norm, recurrent, prefix, out, *, split: int | None = None):
+def run(
+    projected, history, taps, constants, norm, recurrent, prefix, out, *, split: int | None = None, qk: bool | None = None
+):
     """The scan program on explicit tensors (local shapes).
 
     ``projected`` [1,1,32,4160] bf16 TILE (rows past the real ones finite); ``history`` [1,1,32,2560] bf16 (rows 0..2
     valid); ``taps`` 4 x [1,1,1,2560] bf16; ``constants`` from ``gdn_step.constant_tiles``; ``norm`` [1,1,1,128] bf16;
     ``recurrent`` [1,12,128,128] fp32 (read only); ``prefix`` [rows,12,128,128] fp32 (slot a = the state after a + 1
-    rows); ``out`` [1,1,32,1536] bf16 (rows >= rows exact zeros). ``split`` overrides ``SPLIT``."""
+    rows); ``out`` [1,1,32,1536] bf16 (rows >= rows exact zeros). ``split`` overrides ``SPLIT``.
+
+    ``qk`` (G3; default ``QWEN38_GDN_ROWS_SCAN_QK``, on): with the column-block split at TP2, the q/k-core form
+    (:func:`run_qk`) where its placement fits the grid; bitwise this program."""
 
     rows = int(prefix.shape[0])
     split = default_split(projected.device()) if split is None else int(split)
@@ -168,6 +182,10 @@ def run(projected, history, taps, constants, norm, recurrent, prefix, out, *, sp
     if len(taps) != 4:
         raise ValueError(f"{NAME} takes four conv taps")
     mesh = projected.device()
+    if (qk_from_env() if qk is None else qk) and split == SPLIT and gdn_step.GEOMETRY.tp == 2:
+        plan = qk_plan(mesh)
+        if plan is not None:
+            return run_qk(projected, history, taps, constants, norm, recurrent, prefix, out, plan)
     vbt = HT // split
     items = _items(split)
     work = fp.split_work(len(items), mesh)
@@ -245,6 +263,7 @@ def run(projected, history, taps, constants, norm, recurrent, prefix, out, *, sp
         [rows, vbt],
         [(w.core, [w.count]) for w in work],
         defines=defines,
+        named={"role": 0},
         fidelity=ttnn.MathFidelity.HiFi4,
         fp32_dest=True,
         unpack_to_dest_fp32=FP32_COPY_CBS,
@@ -259,6 +278,246 @@ def run(projected, history, taps, constants, norm, recurrent, prefix, out, *, sp
     )
     descriptor = fp.program_descriptor([reader, writer, compute], cbs, semaphores=[fp.semaphore_descriptor(0, cores)])
     fp.run_program(io, descriptor, meta=meta)
+    return out
+
+
+# ------------------------------------------------------------------------------------ G3: the q/k-core form
+
+
+def qk_from_env() -> bool:
+    """``QWEN38_GDN_ROWS_SCAN_QK=0`` keeps the single form (every core convolves and normalizes its q and k); default
+    on."""
+
+    value = os.environ.get(QK_ENV, "").strip().lower()
+    if value in ("", "1", "on", "true", "yes"):
+        return True
+    if value in ("0", "off", "false", "no"):
+        return False
+    raise ValueError(f"{QK_ENV} must be 0 or 1, got {value!r}")
+
+
+class QKPlan:
+    """The q/k-core form's placement: ``value_at[(head, block)]`` the value cores (logical (x, y)), ``qk`` a list of
+    (logical core, qk head, which: 0 q, 1 k, 2 k then q), ``rectangles[group]`` the NoC rectangles (x0, y0, x1, y1,
+    cores) that cover exactly the group's value cores, ``noc`` the logical -> NoC map."""
+
+    __slots__ = ("value_at", "qk", "rectangles", "noc")
+
+    def __init__(self, value_at, qk, rectangles, noc):
+        self.value_at, self.qk, self.rectangles, self.noc = value_at, qk, rectangles, noc
+
+
+def _noc_rectangle(noc, cells):
+    """The NoC (x0, y0, x1, y1, n) of logical ``cells`` when their NoC images are exactly a rectangle, else None."""
+
+    points = {tuple(noc[cell]) for cell in cells}
+    xs, ys = sorted({x for x, _ in points}), sorted({y for _, y in points})
+    if xs != list(range(xs[0], xs[-1] + 1)) or ys != list(range(ys[0], ys[-1] + 1)):
+        return None
+    if len(points) != len(xs) * len(ys) or len(points) != len(cells):
+        return None
+    return (xs[0], ys[0], xs[-1], ys[-1], len(points))
+
+
+def qk_placement(noc, grid_x: int, grid_y: int, heads: int, qk_heads: int, split: int, budget: int = 200_000):
+    """Pure placement search for the q/k-core form (no device): each qk group's ``heads // qk_heads x split`` value
+    cores on logical rectangles whose NoC images are rectangles (one multicast each; a group takes one rectangle, or
+    two halves where whole ones do not fit), then the q/k cores on the free cores: two per qk head (q, k) where they
+    fit, else one doing k then q. Returns a QKPlan or None."""
+
+    if heads % qk_heads:
+        return None
+    repeat = heads // qk_heads
+    size = repeat * split
+    cells_all = [(x, y) for y in range(grid_y) for x in range(grid_x)]
+    if heads * split + qk_heads > len(cells_all):
+        return None
+
+    def candidates(n):
+        out = []
+        for w in range(1, n + 1):
+            if n % w or w > grid_x or n // w > grid_y:
+                continue
+            h = n // w
+            for y0 in range(grid_y - h + 1):
+                for x0 in range(grid_x - w + 1):
+                    cells = [(x0 + dx, y0 + dy) for dy in range(h) for dx in range(w)]
+                    rect = _noc_rectangle(noc, cells)
+                    if rect is not None:
+                        out.append((frozenset(cells), rect))
+        out.sort(key=lambda c: (min(y for _, y in c[0]), min(x for x, _ in c[0])))
+        return out
+
+    for pieces in (1, 2):
+        if size % pieces:
+            continue
+        options = candidates(size // pieces)
+        need = qk_heads * pieces
+        chosen, used, nodes = [], set(), [0]
+
+        def search(start):
+            if len(chosen) == need:
+                return True
+            nodes[0] += 1
+            if nodes[0] > budget:
+                return False
+            for i in range(start, len(options)):
+                cells, rect = options[i]
+                if cells & used:
+                    continue
+                chosen.append((cells, rect))
+                used.update(cells)
+                if search(i + 1):
+                    return True
+                used.difference_update(cells)
+                chosen.pop()
+            return False
+
+        if not search(0):
+            continue
+        free = [cell for cell in cells_all if cell not in used]
+        per_head = 2 if len(free) >= 2 * qk_heads else 1
+        if len(free) < qk_heads * per_head:
+            continue
+        value_at, rectangles = {}, {}
+        for group in range(qk_heads):
+            group_cells = []
+            rectangles[group] = []
+            for cells, rect in chosen[group * pieces : (group + 1) * pieces]:
+                group_cells.extend(sorted(cells, key=lambda c: (c[1], c[0])))
+                rectangles[group].append(rect)
+            units = [(group * repeat + r, b) for r in range(repeat) for b in range(split)]
+            for unit, cell in zip(units, group_cells):
+                value_at[unit] = cell
+        qk = []
+        for group in range(qk_heads):
+            if per_head == 2:
+                qk.append((free[2 * group + 1], group, 1))  # k
+                qk.append((free[2 * group], group, 0))  # q
+            else:
+                qk.append((free[group], group, 2))  # k then q
+        return QKPlan(value_at, qk, rectangles, noc)
+    return None
+
+
+_QK_PLANS: dict = {}
+
+
+def qk_plan(mesh):
+    """The process geometry's q/k-core placement on ``mesh`` (cached per mesh, as the NoC map), or None when it does not fit."""
+
+    grid = mesh.compute_with_storage_grid_size()
+    key = (id(mesh), HEADS, gdn_step.QK_HEADS)
+    if key not in _QK_PLANS:
+        noc = {cell: tuple(xy) for cell, xy in gr_read.noc_map(mesh).items()}
+        _QK_PLANS[key] = qk_placement(noc, grid.x, grid.y, HEADS, gdn_step.QK_HEADS, SPLIT)
+    return _QK_PLANS[key]
+
+
+def run_qk(projected, history, taps, constants, norm, recurrent, prefix, out, plan):
+    """G3: the scan program's q/k-core form (D4's gdn_step structure). Value cores (value head, column block) run
+    their gates, own v conv, own sigmoid(z) and row 0's decay while their qk head's q/k core convolves and
+    l2-normalizes k (and transposes it) and q, which it multicasts into the value cores' CBs (semaphores 1 / 2); the
+    gated norm runs on each value core's own columns. Every tile's LLK sequence is the single form's, so the outputs
+    are bitwise ``run``'s; same tensors and contract (``run`` validated them)."""
+
+    rows = int(prefix.shape[0])
+    vbt = HT // SPLIT
+    noc = plan.noc
+    value_units = _items(SPLIT)
+    value_cores = [ttnn.CoreCoord(*plan.value_at[unit]) for unit in value_units]
+    qk_cores = [ttnn.CoreCoord(*cell) for cell, _, _ in plan.qk]
+
+    def core_set(cores):
+        return ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cores])
+
+    value_set, qk_set, every = core_set(value_cores), core_set(qk_cores), core_set([*value_cores, *qk_cores])
+    repeat = HEADS // gdn_step.QK_HEADS
+
+    reader_cta = [rows, vbt]
+    for tensor in (projected, history, *taps, constants, norm, recurrent):
+        reader_cta.extend(fp.accessor_args(tensor))
+    reader_addrs = [
+        projected.buffer_address(),
+        history.buffer_address(),
+        *(t.buffer_address() for t in taps),
+        constants.buffer_address(),
+        norm.buffer_address(),
+        recurrent.buffer_address(),
+    ]
+    writer_cta = [rows, vbt, *fp.accessor_args(prefix), *fp.accessor_args(out)]
+    writer_addrs = [prefix.buffer_address(), out.buffer_address()]
+    defines = [("INP_FLOAT32", "1")]
+
+    def peers(head, block):
+        return [v for other in range(SPLIT) if other != block for v in noc[plan.value_at[(head, other)]]]
+
+    def qk_writer_args(group, which):
+        dests = [noc[plan.value_at[(group * repeat + r, b)]] for r in range(repeat) for b in range(SPLIT)]
+        rects = plan.rectangles[group]
+        return [which, len(dests), *(v for xy in dests for v in xy), len(rects), *(v for rect in rects for v in rect)]
+
+    kernels = []
+    for role, cores, per_core in (
+        (1, value_set, list(zip(value_cores, value_units))),
+        (2, qk_set, [(core, (group, which)) for core, (_, group, which) in zip(qk_cores, plan.qk)]),
+    ):
+        kernels.append(
+            fp.reader_kernel(
+                READER_QK,
+                cores,
+                reader_cta,
+                [(core, [*reader_addrs, *unit]) for core, unit in per_core],
+                defines=defines,
+                named={**_geometry_named(), "role": role},
+            )
+        )
+        kernels.append(
+            fp.writer_kernel(
+                WRITER_QK,
+                cores,
+                writer_cta,
+                [
+                    (core, [*writer_addrs, *unit, *peers(*unit)] if role == 1 else [*writer_addrs, *qk_writer_args(*unit)])
+                    for core, unit in per_core
+                ],
+                defines=defines,
+                named={"value_heads": HEADS, "role": role},
+            )
+        )
+        kernels.append(
+            fp.compute_kernel(
+                COMPUTE,
+                cores,
+                [rows, vbt],
+                [(core, [1, unit[1]]) for core, unit in per_core],
+                defines=defines,
+                named={"role": role},
+                fidelity=ttnn.MathFidelity.HiFi4,
+                fp32_dest=True,
+                unpack_to_dest_fp32=QK_FP32_COPY_CBS,
+            )
+        )
+    # every CB on every core: the q/k cores write into the value cores' CBs at their own CB addresses
+    cbs = [
+        fp.cb_descriptor(index, dtype, fp.TILE_BYTES[dtype], pages, every)
+        for index, dtype, pages in cb_table(rows, vbt)
+    ]
+    cbs.append(fp.cb_descriptor(CB_SIGZ, FP32, fp.TILE_BYTES[FP32], vbt, every))
+    cbs.append(
+        ttnn.CBDescriptor(
+            total_size=2 * HT * vbt * fp.TILE_BYTES[FP32],
+            core_ranges=every,
+            format_descriptors=[
+                ttnn.CBFormatDescriptor(buffer_index=CB_SNEWC, data_format=FP32, page_size=fp.TILE_BYTES[FP32]),
+                ttnn.CBFormatDescriptor(buffer_index=CB_OUTS, data_format=FP32, page_size=fp.TILE_BYTES[FP32]),
+            ],
+        )
+    )
+    semaphores = [fp.semaphore_descriptor(sem, every) for sem in (0, QK_K_SEM, QK_Q_SEM)]
+    io = [projected, history, *taps, constants, norm, recurrent, prefix, out]
+    meta = fp.program_meta(NAME, "verify_rows", outputs=((out, 3), (prefix, 1)))
+    fp.run_program(io, fp.program_descriptor(kernels, cbs, semaphores=semaphores), meta=meta)
     return out
 
 
@@ -415,6 +674,7 @@ def run_lanes(projected, history, taps, constants, norm, recurrent, prefix, out,
         [rows, vbt],
         [(w.core, [w.count]) for w in work],
         defines=defines,
+        named={"role": 0},
         fidelity=ttnn.MathFidelity.HiFi4,
         fp32_dest=True,
         unpack_to_dest_fp32=FP32_COPY_CBS,

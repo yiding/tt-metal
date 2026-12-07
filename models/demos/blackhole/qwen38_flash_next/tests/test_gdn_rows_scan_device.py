@@ -73,8 +73,14 @@ def _relative(actual, expected):
 @pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
 @pytest.mark.parametrize("device_params", [SCAN_DEVICE_PARAMS], indirect=True)
 @pytest.mark.parametrize("rows", [1, 5])
-def test_gdn_rows_scan_against_the_oracle_and_the_step(mesh_device, rows):
+@pytest.mark.parametrize("form", ["qk", "single"])
+def test_gdn_rows_scan_against_the_oracle_and_the_step(mesh_device, rows, form):
+    """Both program forms (G3's q/k-core form where it is placed: TP2 with the column-block split) against the oracle
+    and bitwise against the step."""
+
     assert scan.geometry_admitted(), f"the fold's kernels are not compiled for TP{TP_SIZE}"
+    if form == "qk" and TP_SIZE == 2 and scan.default_split(mesh_device) == scan.SPLIT:
+        assert scan.qk_plan(mesh_device) is not None, "the q/k-core form does not fit the grid"
     rng = torch.Generator().manual_seed(1300 + rows)
     owned = []
 
@@ -110,7 +116,7 @@ def test_gdn_rows_scan_against_the_oracle_and_the_step(mesh_device, rows):
         prefix = keep(fp.allocate((rows, gs.HEADS, gs.HEAD_DIM, gs.HEAD_DIM), ttnn.float32, ttnn.TILE_LAYOUT, mesh_device))
         out = keep(fp.allocate((1, 1, fp.TILE, gs.VALUE_WIDTH), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh_device, out_config))
 
-        scan.run(projected, history, taps, constants, norm, recurrent, prefix, out)
+        scan.run(projected, history, taps, constants, norm, recurrent, prefix, out, qk=(form == "qk"))
         prefix_shards, out_shards, state_before = download_shards(prefix), download_shards(out), download_shards(recurrent)
 
         # the oracle arithmetic per die

@@ -46,6 +46,12 @@ constexpr uint32_t cb_nrmw = cb_sq, cb_nrm = cb_unit, cb_sig = cb_vread, cb_sqo 
 
 constexpr uint32_t rows = get_compile_time_arg_val(0);
 constexpr uint32_t block_tiles = get_compile_time_arg_val(1);
+// G3 (named `role`): 0 = the item computes its q, k and v (the single and per-lane forms); 1 = a value core of the q/k
+// form (its own v conv, gates, sigmoid(z) and row 0's decay ahead of the k rows / columns and q rows, which land from
+// its q/k core; the gated norm on its own columns); 2 = a q/k core (one qk head's k then q: conv, l2 norm, and the k
+// transpose, for its writer to send). Each tile's LLK sequence is role 0's (bitwise).
+constexpr uint32_t role = get_named_compile_time_arg_val("role");
+constexpr uint32_t cb_sigz = 28;  // role 1: sigmoid(z) of the own columns (fp32, as cb_sig)
 constexpr uint32_t head_tiles = 4;                                // 128 / 32
 constexpr uint32_t qk_tiles = 2 * head_tiles;                     // the q and k tiles of the item's key head
 constexpr uint32_t conv_tiles = qk_tiles + block_tiles;           // conv tiles per item: q, k, the item's v tiles
@@ -58,8 +64,8 @@ static_assert(block_tiles == 4 || block_tiles == 1, "a whole head or one of four
 
 // conv[t] = silu(bf16(sum_i slot_i[t] * tap_i[t])) for the item's `conv_tiles` tiles; taps broadcast row 0.  The reader
 // pushes the inputs per tile (cb_s tile-major: tile t's slots at 3t + i; cb_t: its taps at 4t + i).
-ALWI void conv_silu() {
-    for (uint32_t t = 0; t < conv_tiles; ++t) {
+ALWI void conv_silu(uint32_t tiles = conv_tiles) {
+    for (uint32_t t = 0; t < tiles; ++t) {
         CircularBuffer(cb_p).wait_front(t + 1);
         CircularBuffer(cb_s).wait_front(3 * (t + 1));
         CircularBuffer(cb_t).wait_front(4 * (t + 1));
@@ -310,6 +316,9 @@ ALWI void recurrence(uint32_t row, bool first) {
     }
     {
     GZONE("r-kS");
+    if constexpr (role == 1) {
+        CircularBuffer(cb_krow).wait_front(head_tiles);  // row 0: the k rows land from the q/k core
+    }
     reconfig_data_format<SrcOrder::Reverse>(cb_krow, cb_sdec);
     matmul_init(cb_krow, cb_sdec);
     pack_reconfig_data_format(cb_vread);
@@ -369,6 +378,9 @@ ALWI void recurrence(uint32_t row, bool first) {
     CircularBuffer(cb_outs).reserve_back(block_state_tiles);
     CircularBuffer(cb_snew).reserve_back(block_state_tiles);
     CircularBuffer(cb_snewc).reserve_back(block_state_tiles);
+    if constexpr (role == 1) {
+        CircularBuffer(cb_kcol).wait_front(head_tiles);
+    }
     pack_reconfig_data_format(cb_snew);
     for (uint32_t i = 0; i < head_tiles; ++i) {
         tile_regs_acquire();
@@ -401,6 +413,9 @@ ALWI void recurrence(uint32_t row, bool first) {
     CircularBuffer(cb_snew).wait_front(block_state_tiles);
     }
     GZONE("r-qS");
+    if constexpr (role == 1) {
+        CircularBuffer(cb_qrow).wait_front(head_tiles);
+    }
     reconfig_data_format<SrcOrder::Reverse>(cb_qrow, cb_snew);
     matmul_init(cb_qrow, cb_snew);
     pack_reconfig_data_format(cb_obf);
@@ -541,11 +556,212 @@ ALWI void gated_norm() {
     CircularBuffer(cb_nrmw).pop_front(head_tiles);
     CircularBuffer(cb_sig).pop_front(head_tiles);
 }
+// role 1: sigmoid(z) of the item's own columns -> cb_sigz (gated_norm's sigmoid, tile for tile)
+ALWI void sigmoid_own() {
+    CircularBuffer(cb_z).wait_front(block_tiles);
+    reconfig_data_format_srca(cb_z);
+    copy_init(cb_z);
+    sigmoid_tile_init<false>();
+    pack_reconfig_data_format(cb_sigz);
+    CircularBuffer(cb_sigz).reserve_back(block_tiles);
+    for (uint32_t j = 0; j < block_tiles; ++j) {
+        tile_regs_acquire();
+        copy_tile(cb_z, j, 0);
+        sigmoid_tile<VectorMode::RC, false>(0);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_tile(0, cb_sigz);
+        tile_regs_release();
+    }
+    CircularBuffer(cb_sigz).push_back(block_tiles);
+    CircularBuffer(cb_z).pop_front(block_tiles);
+}
+
+// role 1: gated_norm on the item's own columns col0.. (the statistic over all four assembled o-row tiles, as
+// gated_norm; cb_w holds the own norm-weight tiles, cb_sigz the own sigmoid(z)); cb_outg gets block_tiles tiles.
+ALWI void gated_norm_own(uint32_t col0) {
+    CircularBuffer(cb_orows).wait_front(head_tiles);
+    CircularBuffer(cb_w).wait_front(block_tiles);
+
+    reconfig_data_format(cb_orows, cb_orows);
+    mul_init(cb_orows, cb_orows);
+    pack_reconfig_data_format(cb_sqo);
+    CircularBuffer(cb_sqo).reserve_back(head_tiles);
+    for (uint32_t j = 0; j < head_tiles; ++j) {
+        tile_regs_acquire();
+        mul_tiles(cb_orows, cb_orows, j, j, 0);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_tile(0, cb_sqo);
+        tile_regs_release();
+    }
+    CircularBuffer(cb_sqo).push_back(head_tiles);
+
+    CircularBuffer(cb_sqo).wait_front(head_tiles);
+    reconfig_data_format(cb_scaler, cb_sqo);
+    reduce_init<PoolType::SUM, ReduceDim::REDUCE_ROW>(cb_sqo, cb_scaler, cb_rs);
+    pack_reconfig_data_format(cb_rs);
+    binop_with_scalar_tile_init();
+    sqrt_tile_init();
+    qwen38_recip_tile_init();
+    tile_regs_acquire();
+    for (uint32_t j = 0; j < head_tiles; ++j) {
+        reduce_tile<PoolType::SUM, ReduceDim::REDUCE_ROW>(cb_sqo, cb_scaler, j, 1, 0);
+    }
+    add_unary_tile(0, eps_bits);
+    sqrt_tile(0);
+    qwen38_recip_tile(0);
+    tile_regs_commit();
+    tile_regs_wait();
+    CircularBuffer(cb_rs).reserve_back(1);
+    pack_tile(0, cb_rs);
+    CircularBuffer(cb_rs).push_back(1);
+    tile_regs_release();
+    reduce_uninit();
+    CircularBuffer(cb_sqo).pop_front(head_tiles);
+
+    CircularBuffer(cb_rs).wait_front(1);
+    reconfig_data_format(cb_orows, cb_rs);
+    mul_bcast_cols_init(cb_orows, cb_rs);
+    pack_reconfig_data_format(cb_nrm);
+    CircularBuffer(cb_nrm).reserve_back(block_tiles);
+    for (uint32_t j = 0; j < block_tiles; ++j) {
+        tile_regs_acquire();
+        mul_tiles_bcast_cols(cb_orows, cb_rs, col0 + j, 0, 0);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_tile(0, cb_nrm);
+        tile_regs_release();
+    }
+    CircularBuffer(cb_nrm).push_back(block_tiles);
+    CircularBuffer(cb_rs).pop_front(1);
+    CircularBuffer(cb_orows).pop_front(head_tiles);
+
+    CircularBuffer(cb_nrm).wait_front(block_tiles);
+    reconfig_data_format(cb_nrm, cb_w);
+    mul_bcast_rows_init(cb_nrm, cb_w);
+    pack_reconfig_data_format(cb_nrmw);
+    CircularBuffer(cb_nrmw).reserve_back(block_tiles);
+    for (uint32_t j = 0; j < block_tiles; ++j) {
+        tile_regs_acquire();
+        mul_tiles_bcast_rows(cb_nrm, cb_w, j, j, 0);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_tile(0, cb_nrmw);
+        tile_regs_release();
+    }
+    CircularBuffer(cb_nrmw).push_back(block_tiles);
+    CircularBuffer(cb_nrm).pop_front(block_tiles);
+
+    CircularBuffer(cb_nrmw).wait_front(block_tiles);
+    CircularBuffer(cb_sigz).wait_front(block_tiles);
+    pack_reconfig_data_format(cb_outg);
+    CircularBuffer(cb_outg).reserve_back(block_tiles);
+    mul_binary_tile_init();
+    for (uint32_t j = 0; j < block_tiles; ++j) {
+        tile_regs_acquire();
+        reconfig_data_format_srca(cb_nrmw);
+        copy_init(cb_nrmw);
+        copy_tile(cb_nrmw, j, 0);
+        reconfig_data_format_srca(cb_sigz);
+        copy_init(cb_sigz);
+        copy_tile(cb_sigz, j, 1);
+        mul_binary_tile(0, 1, 0);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_tile(0, cb_outg);
+        tile_regs_release();
+    }
+    CircularBuffer(cb_outg).push_back(block_tiles);
+    CircularBuffer(cb_nrmw).pop_front(block_tiles);
+    CircularBuffer(cb_sigz).pop_front(block_tiles);
+    CircularBuffer(cb_w).pop_front(block_tiles);
+}
+
+// role 2: one qk head's k (then q) rows: conv, l2 norm, the k transpose; the writer sends and pops them
+ALWI void qk_core(uint32_t which) {
+    if (which != 0) {
+        GZONE("q-k");
+        conv_silu(head_tiles);
+        CircularBuffer(cb_p).pop_front(head_tiles);
+        CircularBuffer(cb_s).pop_front(3 * head_tiles);
+        CircularBuffer(cb_t).pop_front(4 * head_tiles);
+        CircularBuffer(cb_scaler).wait_front(2);
+        CircularBuffer(cb_qkv).wait_front(head_tiles);
+        l2_norm(0, cb_krow);
+        CircularBuffer(cb_qkv).pop_front(head_tiles);
+        k_columns();
+    }
+    if (which != 1) {
+        GZONE("q-q");
+        conv_silu(head_tiles);
+        CircularBuffer(cb_p).pop_front(head_tiles);
+        CircularBuffer(cb_s).pop_front(3 * head_tiles);
+        CircularBuffer(cb_t).pop_front(4 * head_tiles);
+        CircularBuffer(cb_scaler).wait_front(2);
+        CircularBuffer(cb_qkv).wait_front(head_tiles);
+        l2_norm(0, cb_qrow);
+        CircularBuffer(cb_qkv).pop_front(head_tiles);
+    }
+}
+
+// role 1: one value core's item
+ALWI void value_core(uint32_t block) {
+    {
+        GZONE("v-gates");
+        gates_all();
+    }
+    CircularBuffer(cb_ab).pop_front(2);
+    CircularBuffer(cb_dtna).pop_front(2);
+    {
+        GZONE("v-conv");
+        conv_silu(block_tiles);
+    }
+    CircularBuffer(cb_p).pop_front(block_tiles);
+    CircularBuffer(cb_s).pop_front(3 * block_tiles);
+    CircularBuffer(cb_t).pop_front(4 * block_tiles);
+    {
+        GZONE("v-sigz");
+        sigmoid_own();
+    }
+    CircularBuffer(cb_qkv).wait_front(block_tiles);
+    CircularBuffer(cb_mask).wait_front(rows);
+    for (uint32_t row = 0; row < rows; ++row) {
+        CircularBuffer(cb_beta).wait_front(row + 1);
+        CircularBuffer(cb_decay).wait_front(row + 1);
+        recurrence(row, row == 0);
+    }
+    {
+        GZONE("e-last");
+        CircularBuffer(cb_snewc).wait_front(block_state_tiles);
+        CircularBuffer(cb_snewc).pop_front(block_state_tiles);
+        CircularBuffer(cb_outs).push_back(block_state_tiles);
+    }
+    CircularBuffer(cb_scaler).wait_front(2);  // the writer's mean scaler
+    {
+        GZONE("e-norm");
+        gated_norm_own(block * block_tiles);
+    }
+    CircularBuffer(cb_qkv).pop_front(block_tiles);
+    CircularBuffer(cb_qrow).pop_front(head_tiles);
+    CircularBuffer(cb_krow).pop_front(head_tiles);
+    CircularBuffer(cb_kcol).pop_front(head_tiles);
+    CircularBuffer(cb_mask).pop_front(rows);
+    CircularBuffer(cb_beta).pop_front(rows);
+    CircularBuffer(cb_decay).pop_front(rows);
+}
 }  // namespace
 
 void kernel_main() {
     const uint32_t items = get_arg_val<uint32_t>(0);
     compute_kernel_hw_startup(cb_s, cb_t, cb_convsum);
+    if constexpr (role == 1) {
+        value_core(get_arg_val<uint32_t>(1));
+        return;
+    } else if constexpr (role == 2) {
+        qk_core(get_arg_val<uint32_t>(1));
+        return;
+    }
     CircularBuffer(cb_scaler).wait_front(2);  // reader-built: tile 0 = 1.0 (sums), tile 1 = 1/128 (means)
 
     for (uint32_t item = 0; item < items; ++item) {

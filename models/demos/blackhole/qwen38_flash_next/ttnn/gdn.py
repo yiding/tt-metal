@@ -3633,9 +3633,11 @@ class Qwen38TTNNGDN:
         one reduce-scatter over the lane-major tile (G2), where :meth:`rows_shared_admits` holds.
 
         ``hidden_tile`` is the lane-major ``[1,1,32,640]`` tile (row ``u*R + j`` = lane u's row j, rows past ``B*R``
-        zero); ``lanes`` the lanes' ``(state, rows_state)`` (B=1 states, each lane's own); ``extract(projected, u)``
-        and ``merge(tiles)`` the caller's exact 0/1 row moves (lane u's rows to rows ``0 .. R-1`` of a tile of their
-        own, and the lanes' rows ``0 .. R-1`` back lane-major). Each lane's scan reads its own rows exactly as its B=1
+        zero); ``lanes`` the lanes' ``(state, rows_state)`` (B=1 states, each lane's own);
+        ``extract(source, u, output_tensor=None)`` and ``merge(tiles)`` the caller's exact 0/1 row moves (lane u's
+        rows to rows ``0 .. R-1`` of a tile of their own, and the lanes' rows ``0 .. R-1`` back lane-major). Where
+        the q/k form serves (TP2), the lanes' scans are one q/k lanes launch on the lane-major projection (G4:
+        ``gdn_rows_scan.run_qk_lanes``) and only each lane's q|k|v rows are extracted (for its commit). Each lane's scan reads its own rows exactly as its B=1
         pass would (row-independent projections on the same 32-row programs), so the result is bitwise the lanes'
         B=1 outputs merged. Returns the lane-major ``[1,1,32,640]`` output tile (a new buffer the caller frees); every
         lane's state after its rows is its prefix slot ``R - 1``, as in the B=1 fold."""

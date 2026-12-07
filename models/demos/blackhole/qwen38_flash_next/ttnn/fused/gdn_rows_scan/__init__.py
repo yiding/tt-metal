@@ -86,14 +86,19 @@ CB_SIGZ = 28
 QK_FP32_COPY_CBS = (*FP32_COPY_CBS, CB_SIGZ)
 # semaphores of the q/k-core form: 0 the o exchange (as the single form), 1 the k rows / columns landed, 2 the q rows
 QK_K_SEM, QK_Q_SEM = 1, 2
+# G4: the q/k lanes form (B lanes' rows lane-major in one launch, each lane's own state, history and prefix tensors)
+MAX_QK_LANES = 4
+CB_LANEHIST = 32  # lanes 1 .. B-1's history tiles of the conv tile in flight (reader_qk.cpp)
 QK_ENV = "QWEN38_GDN_ROWS_SCAN_QK"
 
 
-def cb_table(rows: int, vbt: int) -> tuple[tuple[int, object, int], ...]:
-    """The plain CBs of the scan program for ``rows`` real rows and ``vbt`` state column tiles per item."""
+def cb_table(rows: int, vbt: int, *, lanes: int = 1) -> tuple[tuple[int, object, int], ...]:
+    """The plain CBs of the scan program for ``rows`` real rows and ``vbt`` state column tiles per item (``lanes``:
+    G4's q/k lanes form, B lanes' rows, masks, gate tiles and states)."""
 
     nt = 2 * HT + vbt  # conv tiles per item: q, k, the item's v tiles
     st = HT * vbt  # state tiles per item
+    tr = lanes * rows  # tile rows
     return (
         (0, BF16, nt),  # P: the projection's q|k|v tiles (conv slot 3)
         (1, BF16, 3 * nt),  # S: the three shifted slots per tile
@@ -102,8 +107,8 @@ def cb_table(rows: int, vbt: int) -> tuple[tuple[int, object, int], ...]:
         (4, BF16, 2),  # AB: the a and b tiles (every row's gate scalars; the gates take all rows in one pass)
         (5, FP32, 2),  # DTNA
         (6, BF16, HT),  # W
-        (7, FP32, st),  # STATE (S at pass start)
-        (8, BF16, rows),  # MASK: one-hot row masks
+        (7, FP32, lanes * st),  # STATE (S at pass start; every lane's)
+        (8, BF16, tr),  # MASK: one-hot row masks
         (9, FP32, 2),  # SCALER
         (10, BF16, 4),  # CONVSUM
         (11, BF16, nt),  # QKV: silu(conv)
@@ -113,8 +118,8 @@ def cb_table(rows: int, vbt: int) -> tuple[tuple[int, object, int], ...]:
         (15, FP32, HT),  # QROW
         (16, FP32, HT),  # KROW
         (17, FP32, HT),  # KCOL
-        (18, FP32, rows),  # BETA: one tile per row
-        (19, FP32, rows),  # DECAY: one tile per row
+        (18, FP32, tr),  # BETA: one tile per row
+        (19, FP32, tr),  # DECAY: one tile per row
         (20, FP32, st),  # SDEC
         (21, FP32, st),  # SDECC
         (22, FP32, HT),  # VREAD / SIG
@@ -263,7 +268,7 @@ def run(
         [rows, vbt],
         [(w.core, [w.count]) for w in work],
         defines=defines,
-        named={"role": 0, "tile_rows": rows},
+        named={"role": 0, "tile_rows": rows, "lanes": 1},
         fidelity=ttnn.MathFidelity.HiFi4,
         fp32_dest=True,
         unpack_to_dest_fp32=FP32_COPY_CBS,
@@ -421,7 +426,29 @@ def run_qk(projected, history, taps, constants, norm, recurrent, prefix, out, pl
     gated norm runs on each value core's own columns. Every tile's LLK sequence is the single form's, so the outputs
     are bitwise ``run``'s; same tensors and contract (``run`` validated them)."""
 
+    return run_qk_lanes(projected, [history], taps, constants, norm, [recurrent], [prefix], out, plan)
+
+
+def run_qk_lanes(projected, histories, taps, constants, norm, recurrents, prefixes, out, plan):
+    """G4: the q/k-core form over B lanes in one launch. ``projected`` is lane-major (lane u's row r is tile row
+    ``u * R + r``, R = the prefix slots; rows past ``B * R`` finite); lane u has its own ``histories[u]``,
+    ``recurrents[u]`` and ``prefixes[u]`` (each the B=1 tensor). The conv, the l2 norms, the gates, sigmoid(z) and the
+    gated norm run once over the whole tile (row-wise ops, lane u's first rows patched with its own history); each
+    value core runs lane 0's recurrence then lane 1's ... from each lane's own state. ``out`` gets every lane's gated
+    rows lane-major (rows past ``B * R`` exact zeros). Each row meets the B=1 program's LLK sequence on the same
+    values, so lane u's prefix states and gated rows are bitwise its own ``run_qk``. B = 1 is ``run_qk``."""
+
+    lanes = len(histories)
+    if not (lanes == len(recurrents) == len(prefixes)) or not 1 <= lanes <= MAX_QK_LANES:
+        raise ValueError(f"{NAME} q/k lanes form takes 1..{MAX_QK_LANES} lanes' histories, states and prefixes")
+    history, recurrent, prefix = histories[0], recurrents[0], prefixes[0]
     rows = int(prefix.shape[0])
+    if lanes * rows > TILE:
+        raise ValueError(f"{NAME} q/k lanes form: {lanes} lanes x {rows} rows do not fit one tile")
+    for u in range(1, lanes):
+        for got, want, label in ((histories[u], history, "history"), (recurrents[u], recurrent, "state"), (prefixes[u], prefix, "prefix")):
+            if tuple(got.shape) != tuple(want.shape) or got.dtype != want.dtype or fp.accessor_args(got) != fp.accessor_args(want):
+                raise ValueError(f"{NAME} q/k lanes form: lane {u}'s {label} differs from lane 0's layout")
     vbt = HT // SPLIT
     noc = plan.noc
     value_units = _items(SPLIT)
@@ -462,14 +489,17 @@ def run_qk(projected, history, taps, constants, norm, recurrent, prefix, out, pl
         (1, value_set, list(zip(value_cores, value_units))),
         (2, qk_set, [(core, (group, which)) for core, (_, group, which) in zip(qk_cores, plan.qk)]),
     ):
+        lane_reader_addrs = [t.buffer_address() for t in histories[1:]]
+        if role == 1:
+            lane_reader_addrs += [t.buffer_address() for t in recurrents[1:]]
         kernels.append(
             fp.reader_kernel(
                 READER_QK,
                 cores,
                 reader_cta,
-                [(core, [*reader_addrs, *unit]) for core, unit in per_core],
+                [(core, [*reader_addrs, *unit, *lane_reader_addrs]) for core, unit in per_core],
                 defines=defines,
-                named={**_geometry_named(), "role": role},
+                named={**_geometry_named(), "role": role, "lanes": lanes},
             )
         )
         kernels.append(
@@ -478,11 +508,16 @@ def run_qk(projected, history, taps, constants, norm, recurrent, prefix, out, pl
                 cores,
                 writer_cta,
                 [
-                    (core, [*writer_addrs, *unit, *peers(*unit)] if role == 1 else [*writer_addrs, *qk_writer_args(*unit)])
+                    (
+                        core,
+                        [*writer_addrs, *unit, *peers(*unit), *(t.buffer_address() for t in prefixes[1:])]
+                        if role == 1
+                        else [*writer_addrs, *qk_writer_args(*unit)],
+                    )
                     for core, unit in per_core
                 ],
                 defines=defines,
-                named={"value_heads": HEADS, "role": role},
+                named={"value_heads": HEADS, "role": role, "lanes": lanes},
             )
         )
         kernels.append(
@@ -492,7 +527,7 @@ def run_qk(projected, history, taps, constants, norm, recurrent, prefix, out, pl
                 [rows, vbt],
                 [(core, [1, unit[1]]) for core, unit in per_core],
                 defines=defines,
-                named={"role": role, "tile_rows": rows},
+                named={"role": role, "tile_rows": lanes * rows, "lanes": lanes if role == 1 else 1},
                 fidelity=ttnn.MathFidelity.HiFi4,
                 fp32_dest=True,
                 unpack_to_dest_fp32=QK_FP32_COPY_CBS,
@@ -501,9 +536,11 @@ def run_qk(projected, history, taps, constants, norm, recurrent, prefix, out, pl
     # every CB on every core: the q/k cores write into the value cores' CBs at their own CB addresses
     cbs = [
         fp.cb_descriptor(index, dtype, fp.TILE_BYTES[dtype], pages, every)
-        for index, dtype, pages in cb_table(rows, vbt)
+        for index, dtype, pages in cb_table(rows, vbt, lanes=lanes)
     ]
     cbs.append(fp.cb_descriptor(CB_SIGZ, FP32, fp.TILE_BYTES[FP32], vbt, every))
+    if lanes > 1:  # lanes 1 .. B-1's history tiles of a conv group (a q/k core's head_tiles tiles)
+        cbs.append(fp.cb_descriptor(CB_LANEHIST, BF16, fp.TILE_BYTES[BF16], (lanes - 1) * HT, every))
     cbs.append(
         ttnn.CBDescriptor(
             total_size=2 * HT * vbt * fp.TILE_BYTES[FP32],
@@ -515,8 +552,10 @@ def run_qk(projected, history, taps, constants, norm, recurrent, prefix, out, pl
         )
     )
     semaphores = [fp.semaphore_descriptor(sem, every) for sem in (0, QK_K_SEM, QK_Q_SEM)]
-    io = [projected, history, *taps, constants, norm, recurrent, prefix, out]
-    meta = fp.program_meta(NAME, "verify_rows", outputs=((out, 3), (prefix, 1)))
+    io = [projected, *histories, *taps, constants, norm, *recurrents, *prefixes, out]
+    meta = fp.program_meta(
+        NAME, "verify_rows" if lanes == 1 else "verify_rows_qk_lanes", outputs=((out, 3), *((p, 1) for p in prefixes))
+    )
     fp.run_program(io, fp.program_descriptor(kernels, cbs, semaphores=semaphores), meta=meta)
     return out
 
@@ -674,7 +713,7 @@ def run_lanes(projected, history, taps, constants, norm, recurrent, prefix, out,
         [rows, vbt],
         [(w.core, [w.count]) for w in work],
         defines=defines,
-        named={"role": 0, "tile_rows": lanes * rows},
+        named={"role": 0, "tile_rows": lanes * rows, "lanes": 1},
         fidelity=ttnn.MathFidelity.HiFi4,
         fp32_dest=True,
         unpack_to_dest_fp32=FP32_COPY_CBS,
@@ -955,6 +994,62 @@ def admits_shared(lanes) -> bool:
     return True
 
 
+LANES_QK_ENV = "QWEN38_GDN_ROWS_LANES_QK"
+
+
+def lanes_qk_from_env(environ=None) -> bool:
+    """``QWEN38_GDN_ROWS_LANES_QK=0`` keeps G2's per-lane scans in the shared body (each lane's rows extracted, the
+    gated tiles merged); default on (G4: one q/k lanes launch on the lane-major projection)."""
+
+    value = (os.environ if environ is None else environ).get(LANES_QK_ENV, "1")
+    if value in ("0", "1"):
+        return value == "1"
+    raise ValueError(f"{LANES_QK_ENV} must be 0 or 1, got {value!r}")
+
+
+def shared_qk_plan(mesh, lanes: int, rows: int):
+    """The q/k-core placement when the shared body runs the lanes in one q/k launch (G4): the q/k form serves (TP2,
+    the column-block split, the placement fits), the lanes fit one tile and ``QWEN38_GDN_ROWS_LANES_QK`` is on."""
+
+    if not lanes_qk_from_env() or not qk_from_env() or gdn_step.GEOMETRY.tp != 2:
+        return None
+    if not 2 <= lanes <= MAX_QK_LANES or lanes * rows > TILE or default_split(mesh) != SPLIT:
+        return None
+    return qk_plan(mesh)
+
+
+def _rows_body_scan_shared_qk(gdn, full_hidden, projected, lanes, plan, *, extract):
+    """G4's shared body after the projection: each lane's q|k|v rows into its own ``rows_state.qkv`` (the commit's FIR
+    history reads them: the exact extract on the q|k|v columns), one q/k lanes launch on the lane-major projection
+    into the out-projection's activation shard, then the out-projection and its reduce-scatter."""
+
+    first = lanes[0][1]
+    tile_rows = first.constants.tile_rows
+    qkv = ttnn.slice(projected, (0, 0, 0, 0), (1, 1, tile_rows, QKV_WIDTH), memory_config=ttnn.L1_MEMORY_CONFIG)
+    qkv.update_tensor_topology(projected.tensor_topology())
+    for u, (_, rows_state) in enumerate(lanes):
+        extract(qkv, u, output_tensor=rows_state.qkv)
+    _release(qkv)
+    gated = fp.allocate(
+        (1, 1, TILE, VALUE_WIDTH), BF16, ttnn.TILE_LAYOUT, gdn.mesh_device, first.scan_buffers.gated_memory_config
+    )
+    run_qk_lanes(
+        projected,
+        [rows_state.history for _, rows_state in lanes],
+        gdn.weights.conv_taps,
+        first.scan_buffers.constants,
+        gdn.weights.norm,
+        [state.recurrent for state, _ in lanes],
+        [buffers_of(rows_state).prefix for _, rows_state in lanes],
+        gated,
+        plan,
+    )
+    _release(projected)
+    output = gdn._out_proj_tile(gated, full_hidden)  # consumes the gated tile
+    _release(full_hidden)
+    return output
+
+
 def rows_body_scan_shared(gdn, full_hidden, lanes, *, extract, merge):
     """The B lanes' folded bodies around one projection and one out-projection (G2).
 
@@ -968,6 +1063,9 @@ def rows_body_scan_shared(gdn, full_hidden, lanes, *, extract, merge):
 
     first = lanes[0][1]
     projected = gdn._project_rows_linear(full_hidden, first)
+    plan = shared_qk_plan(projected.device(), len(lanes), first.constants.rows)
+    if plan is not None:
+        return _rows_body_scan_shared_qk(gdn, full_hidden, projected, lanes, plan, extract=extract)
     gated_tiles = []
     try:
         for u, (state, rows_state) in enumerate(lanes):

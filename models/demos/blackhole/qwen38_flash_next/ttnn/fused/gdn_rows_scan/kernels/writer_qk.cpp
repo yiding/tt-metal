@@ -14,6 +14,9 @@
 // Runtime args: 0 prefix, 1 out addresses; role 1: 2 head, 3 block, then the peers' (noc x, noc y);
 // role 2: 2 which (0 q, 1 k, 2 k then q), 3 destination count D, D x (noc x, noc y), rectangle count C,
 // C x (x0, y0, x1, y1, cores).
+// G4 (named `lanes` = B > 1, role 1): the recurrence runs lane after lane (lane u's row r is tile row u * rows + r of
+// the o tiles); lane u's prefix states go to its own prefix tensor, whose addresses (lanes 1 .. B-1) follow the peers.
+// The exchange, the gated norm and the output run once over every lane's rows.
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
@@ -31,6 +34,7 @@ constexpr uint32_t cb_outs = 25, cb_outg = 26, cb_orows = 29, cb_obf = 31;
 constexpr uint32_t rows = get_compile_time_arg_val(0);
 constexpr uint32_t block_tiles = get_compile_time_arg_val(1);
 constexpr uint32_t role = get_named_compile_time_arg_val("role");
+constexpr uint32_t lanes = get_named_compile_time_arg_val("lanes");
 constexpr uint32_t value_heads = get_named_compile_time_arg_val("value_heads");
 constexpr uint32_t head_tiles = 4, block_state_tiles = head_tiles * block_tiles;
 constexpr uint32_t head_state_tiles = head_tiles * head_tiles;
@@ -155,7 +159,6 @@ void kernel_main() {
     }
 
     fill_scaler(1, 0x3C000000u);  // 1/128: the gated norm's mean
-    const auto prefix = TensorAccessor(prefix_args, prefix_addr);
     const auto out = TensorAccessor(out_args, out_addr);
     Semaphore<> exchange(exchange_semaphore_id);
     const uint32_t head = get_arg_val<uint32_t>(arg++);
@@ -170,15 +173,22 @@ void kernel_main() {
     const uint32_t own_tiles = CircularBuffer(cb_orows).get_write_ptr() + block * block_tiles * bf16_tile_bytes;
     fused_rows::fill_words(own_tiles, block_tiles * bf16_tile_bytes / 4, 0);
 
-    for (uint32_t r = 0; r < rows; ++r) {
-        CircularBuffer(cb_obf).wait_front(block_tiles);
-        const uint32_t o_tiles = CircularBuffer(cb_obf).get_read_ptr();
-        for (uint32_t j = 0; j < block_tiles; ++j) {
-            fused_rows::copy_row_bf16(own_tiles + j * bf16_tile_bytes, o_tiles + j * bf16_tile_bytes, r);
+    for (uint32_t lane = 0; lane < lanes; ++lane) {
+        const auto lane_prefix = TensorAccessor(prefix_args, lane == 0 ? prefix_addr : get_arg_val<uint32_t>(arg + lane - 1));
+        for (uint32_t r = 0; r < rows; ++r) {
+            CircularBuffer(cb_obf).wait_front(block_tiles);
+            const uint32_t o_tiles = CircularBuffer(cb_obf).get_read_ptr();
+            for (uint32_t j = 0; j < block_tiles; ++j) {
+                fused_rows::copy_row_bf16(
+                    own_tiles + j * bf16_tile_bytes, o_tiles + j * bf16_tile_bytes, lane * rows + r);
+            }
+            CircularBuffer(cb_obf).pop_front(block_tiles);
+            if (r + 1 < rows) {
+                drain_state(lane_prefix, r, head, block);
+            }
         }
-        CircularBuffer(cb_obf).pop_front(block_tiles);
-        if (r + 1 < rows) {
-            drain_state(prefix, r, head, block);
+        if (lane + 1 < lanes) {
+            drain_state(lane_prefix, rows - 1, head, block);  // the lane's last state (the last lane's: below)
         }
     }
     if constexpr (peers > 0) {
@@ -199,7 +209,11 @@ void kernel_main() {
         exchange.set(0);
     }
     CircularBuffer(cb_orows).push_back(head_tiles);
-    drain_state(prefix, rows - 1, head, block);
+    drain_state(
+        TensorAccessor(prefix_args, lanes == 1 ? prefix_addr : get_arg_val<uint32_t>(arg + lanes - 2)),
+        rows - 1,
+        head,
+        block);
     {
         GZONE("w-out");
         CircularBuffer(cb_outg).wait_front(block_tiles);

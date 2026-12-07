@@ -434,8 +434,9 @@ def release_batch_state(batch: Qwen38TTNNMTPBatchState) -> None:
 # --------------------------------------------------------------------------- row moves
 
 
-def _move(batch: Qwen38TTNNMTPBatchState, matrix, source, memory_config=ttnn.DRAM_MEMORY_CONFIG):
-    """``matrix @ source`` (exact 0/1 rows), the source's mesh topology kept (hidden-sharded on dim 3)."""
+def _move(batch: Qwen38TTNNMTPBatchState, matrix, source, memory_config=ttnn.DRAM_MEMORY_CONFIG, output_tensor=None):
+    """``matrix @ source`` (exact 0/1 rows), the source's mesh topology kept (hidden-sharded on dim 3); with
+    ``output_tensor`` into that buffer."""
 
     moved = ttnn.matmul(
         matrix,
@@ -443,6 +444,7 @@ def _move(batch: Qwen38TTNNMTPBatchState, matrix, source, memory_config=ttnn.DRA
         memory_config=memory_config,
         dtype=ttnn.bfloat16,
         compute_kernel_config=batch.compute_config,
+        optional_output_tensor=output_tensor,
     )
     moved.update_tensor_topology(source.tensor_topology())
     return moved
@@ -520,7 +522,9 @@ def _gdn_layer_shared(batch, layer, attention_input, lane_states, moves, inputs,
     return layer.attention.forward_rows_shared(
         attention_input,
         lanes,
-        extract=lambda projected, u: _move(batch, moves.extract[batch.lanes[u].index], projected, l1),
+        extract=lambda source, u, output_tensor=None: _move(
+            batch, moves.extract[batch.lanes[u].index], source, l1, output_tensor
+        ),
         merge=lambda tiles: _merge(batch, moves, tiles, l1),
     )
 

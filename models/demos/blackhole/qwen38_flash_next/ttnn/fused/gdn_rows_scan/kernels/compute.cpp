@@ -56,6 +56,11 @@ constexpr uint32_t tile_rows = get_named_compile_time_arg_val("tile_rows");
 // transpose, for its writer to send). Each tile's LLK sequence is role 0's (bitwise).
 constexpr uint32_t role = get_named_compile_time_arg_val("role");
 constexpr uint32_t cb_sigz = 28;  // role 1: sigmoid(z) of the own columns (fp32, as cb_sig)
+// G4 (named `lanes`, role 1): the value core runs the recurrence of B lanes whose rows sit lane-major in the verify
+// tile (lane u's row r is tile row u * rows + r) one lane after another, each from its own state; the conv, the gates,
+// sigmoid(z) and the gated norm run once over every lane's rows (they are row-wise). 1 elsewhere.
+constexpr uint32_t lanes = get_named_compile_time_arg_val("lanes");
+static_assert(lanes == 1 || role == 1, "B lanes in one launch is the q/k form's value core");
 constexpr uint32_t head_tiles = 4;                                // 128 / 32
 constexpr uint32_t qk_tiles = 2 * head_tiles;                     // the q and k tiles of the item's key head
 constexpr uint32_t conv_tiles = qk_tiles + block_tiles;           // conv tiles per item: q, k, the item's v tiles
@@ -729,17 +734,20 @@ ALWI void value_core(uint32_t block) {
         sigmoid_own();
     }
     CircularBuffer(cb_qkv).wait_front(block_tiles);
-    CircularBuffer(cb_mask).wait_front(rows);
-    for (uint32_t row = 0; row < rows; ++row) {
-        CircularBuffer(cb_beta).wait_front(row + 1);
-        CircularBuffer(cb_decay).wait_front(row + 1);
-        recurrence(row, row == 0);
-    }
-    {
-        GZONE("e-last");
-        CircularBuffer(cb_snewc).wait_front(block_state_tiles);
-        CircularBuffer(cb_snewc).pop_front(block_state_tiles);
-        CircularBuffer(cb_outs).push_back(block_state_tiles);
+    CircularBuffer(cb_mask).wait_front(lanes * rows);
+    for (uint32_t lane = 0; lane < lanes; ++lane) {
+        for (uint32_t row = 0; row < rows; ++row) {
+            const uint32_t t = lane * rows + row;  // the tile row: its mask, beta and decay tiles
+            CircularBuffer(cb_beta).wait_front(t + 1);
+            CircularBuffer(cb_decay).wait_front(t + 1);
+            recurrence(t, row == 0);
+        }
+        {
+            GZONE("e-last");
+            CircularBuffer(cb_snewc).wait_front(block_state_tiles);
+            CircularBuffer(cb_snewc).pop_front(block_state_tiles);
+            CircularBuffer(cb_outs).push_back(block_state_tiles);
+        }
     }
     CircularBuffer(cb_scaler).wait_front(2);  // the writer's mean scaler
     {
@@ -750,9 +758,9 @@ ALWI void value_core(uint32_t block) {
     CircularBuffer(cb_qrow).pop_front(head_tiles);
     CircularBuffer(cb_krow).pop_front(head_tiles);
     CircularBuffer(cb_kcol).pop_front(head_tiles);
-    CircularBuffer(cb_mask).pop_front(rows);
-    CircularBuffer(cb_beta).pop_front(rows);
-    CircularBuffer(cb_decay).pop_front(rows);
+    CircularBuffer(cb_mask).pop_front(lanes * rows);
+    CircularBuffer(cb_beta).pop_front(lanes * rows);
+    CircularBuffer(cb_decay).pop_front(lanes * rows);
 }
 }  // namespace
 

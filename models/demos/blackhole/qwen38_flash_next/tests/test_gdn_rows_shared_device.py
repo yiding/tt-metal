@@ -124,7 +124,9 @@ class _Layer:
         output = self.module.forward_rows_shared(
             tile,
             self.lanes,
-            extract=lambda projected, u: mtp_batch._move(self.batch, self.moves.extract[u], projected, l1),
+            extract=lambda source, u, output_tensor=None: mtp_batch._move(
+                self.batch, self.moves.extract[u], source, l1, output_tensor
+            ),
             merge=lambda tiles: mtp_batch._merge(self.batch, self.moves, tiles, l1),
         )
         shards = download_shards(output)

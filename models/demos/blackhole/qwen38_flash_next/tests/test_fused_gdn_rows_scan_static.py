@@ -401,10 +401,15 @@ def test_lanes_form_shares_the_compute_kernel_and_leaves_the_single_form_untouch
     """The lanes form reuses the single form's compute kernel with its own reader / writer / pick; the single form's
     kernels and ``run`` do not know the lanes exist."""
 
-    for source in ("reader.cpp", "writer.cpp", "pick.cpp", "compute.cpp"):
+    for source in ("reader.cpp", "writer.cpp", "pick.cpp"):
         text = (KERNELS / source).read_text()
         assert "lanes" not in text and "lane *" not in text and "row0" not in text, source
-    assert "lanes" not in inspect.getsource(module.run) and "lanes" not in inspect.getsource(module.run_pick)
+    # G4: the compute's lanes loop is the q/k form's value core only (role 1); every other role compiles lanes = 1
+    text = (KERNELS / "compute.cpp").read_text()
+    assert 'static_assert(lanes == 1 || role == 1' in text and "row0" not in text
+    # (the single form names the compute's lanes = 1 and nothing else)
+    assert "lanes" not in inspect.getsource(module.run).replace('"lanes": 1', "")
+    assert "lanes" not in inspect.getsource(module.run_pick)
     for source in ("reader_lanes.cpp", "writer_lanes.cpp", "pick_lanes.cpp"):
         assert (KERNELS / source).is_file(), source
     assert module.READER_LANES.endswith("reader_lanes.cpp") and module.WRITER_LANES.endswith("writer_lanes.cpp")
@@ -650,6 +655,9 @@ def test_qk_form_kernels_share_the_cb_indices_and_the_compute_kernel():
     compute = _constants("compute.cpp")
     for source in ("reader_qk.cpp", "writer_qk.cpp"):
         for name, index in _constants(source).items():
+            if name == "CB_LANEHIST":  # G4: the q/k reader's own CB, declared by run_qk_lanes only (lanes > 1)
+                assert index == module.CB_LANEHIST and source == "reader_qk.cpp"
+                continue
             assert compute[name] == index, (source, name)
     assert compute["CB_SIGZ"] == module.CB_SIGZ == 28 and module.CB_SIGZ in module.QK_FP32_COPY_CBS
     declared = {index for index, _, _ in module.cb_table(5, 4)} | {module.CB_SNEWC, module.CB_OUTS}
@@ -659,19 +667,26 @@ def test_qk_form_kernels_share_the_cb_indices_and_the_compute_kernel():
     assert 'get_named_compile_time_arg_val("role")' in text and "qk_core(" in text and "value_core(" in text
     # role 0 (the single and lanes forms) is named explicitly by both existing builders
     # (G5) with the tile rows that hold real rows: rows, and B x rows in the per-lane form
-    assert 'named={"role": 0, "tile_rows": rows}' in inspect.getsource(module.run)
-    assert 'named={"role": 0, "tile_rows": lanes * rows}' in inspect.getsource(module.run_lanes)
-    assert '"role": role, "tile_rows": rows}' in inspect.getsource(module.run_qk)
+    # (G4) and lanes = 1 (the compute's lanes loop is the q/k lanes form's value core only)
+    assert 'named={"role": 0, "tile_rows": rows, "lanes": 1}' in inspect.getsource(module.run)
+    assert 'named={"role": 0, "tile_rows": lanes * rows, "lanes": 1}' in inspect.getsource(module.run_lanes)
+    assert '"role": role, "tile_rows": lanes * rows, "lanes": lanes if role == 1 else 1}' in inspect.getsource(
+        module.run_qk_lanes
+    )
     for source in ("reader_qk.cpp", "writer_qk.cpp"):
         assert 'get_named_compile_time_arg_val("role")' in (KERNELS / source).read_text()
 
 
 def test_qk_form_builder_and_the_switch(monkeypatch):
-    source = inspect.getsource(module.run_qk)
+    # run_qk is the q/k lanes form at one lane (G4)
+    assert "return run_qk_lanes(projected, [history], taps, constants, norm, [recurrent], [prefix], out, plan)" in (
+        inspect.getsource(module.run_qk)
+    )
+    source = inspect.getsource(module.run_qk_lanes)
     assert "READER_QK," in source and "WRITER_QK," in source and "COMPUTE," in source
     assert "unpack_to_dest_fp32=QK_FP32_COPY_CBS" in source and "fp32_dest=True" in source
-    assert "for sem in (0, QK_K_SEM, QK_Q_SEM)" in source and '"verify_rows"' in source
-    assert "outputs=((out, 3), (prefix, 1))" in source
+    assert "for sem in (0, QK_K_SEM, QK_Q_SEM)" in source and '"verify_rows" if lanes == 1' in source
+    assert "outputs=((out, 3), *((p, 1) for p in prefixes))" in source
     run_source = inspect.getsource(module.run)
     assert "qk_from_env() if qk is None else qk" in run_source and "return run_qk(" in run_source
     monkeypatch.delenv(module.QK_ENV, raising=False)

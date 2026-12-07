@@ -9,8 +9,14 @@
 // (semaphore 2) that the item's q/k core wrote into cb_krow / cb_kcol / cb_qrow at this core's CB addresses.
 // Role 2, a q/k core (one qk head): its k conv tiles, then its q conv tiles (`which`: 0 q, 1 k, 2 both, k first).
 // Compile-time args: 0 rows, 1 block_tiles; TensorAccessorArgs of projected, history, tap0..tap3, dtna, norm, state;
-// named: the head geometry and `role`. Runtime args: 0 projected, 1 history, 2-5 taps, 6 dtna, 7 norm, 8 state
-// addresses; role 1: 9 head, 10 block; role 2: 9 qk head, 10 which.
+// named: the head geometry, `role` and `lanes`. Runtime args: 0 projected, 1 history, 2-5 taps, 6 dtna, 7 norm, 8 state
+// addresses; role 1: 9 head, 10 block; role 2: 9 qk head, 10 which; then (G4, lanes > 1) lanes 1.. B-1's history
+// addresses, then (role 1) their state addresses.
+// G4 (`lanes` = B > 1): the projection is lane-major (lane u's row r is tile row u * rows + r) and each lane has its
+// own history and state tensors (same layouts). The conv slots are assembled once over the whole tile (lane 0's history
+// in slot 0), then lane u's first rows are patched with its own history rows (reader_lanes.cpp's patch); the masks
+// and gate tiles cover all B * rows tile rows; lane u's state follows lane u - 1's through cb_state.
+// FINITENESS RULE (as reader_lanes.cpp): every slot row is a real projection or history row.
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
@@ -27,6 +33,9 @@ constexpr uint32_t cb_mask = 8, cb_gall = 13, cb_qrow = 15, cb_krow = 16, cb_kco
 constexpr uint32_t rows = get_compile_time_arg_val(0);
 constexpr uint32_t block_tiles = get_compile_time_arg_val(1);
 constexpr uint32_t role = get_named_compile_time_arg_val("role");
+constexpr uint32_t lanes = get_named_compile_time_arg_val("lanes");
+constexpr uint32_t cb_lanehist = 32;  // G4: lanes 1.. B-1's history tiles of the conv tile in flight
+static_assert(lanes >= 1 && lanes <= 4 && lanes * rows <= 32, "B <= 4 lanes x rows in one tile");
 constexpr uint32_t value_heads = get_named_compile_time_arg_val("value_heads");
 constexpr uint32_t head_tiles = 4, tile_columns = 32;
 constexpr uint32_t block_state_tiles = head_tiles * block_tiles, history_rows = 3;
@@ -106,7 +115,30 @@ struct ConvInputs {
     uint32_t projected;  // cb_p: conv_tiles projection tiles
     uint32_t slots;      // cb_s: three slots per tile, tile-major
     uint32_t taps;       // cb_t: four taps per tile, tile-major
+    uint32_t lane_hist;  // cb_lanehist: lanes 1.. B-1's history tiles, tile-major (G4)
 };
+
+// Copy tile row `src_row` of the bf16 tile at `src_tile` into tile row `dst_row` of the tile at `dst_tile` (64 B: two
+// 32 B face pieces) with RISC word stores.
+inline void copy_row_bf16_between(uint32_t dst_tile, uint32_t dst_row, uint32_t src_tile, uint32_t src_row) {
+    CoreLocalMem<volatile uint32_t> dst(dst_tile + fused_rows::bf16_row_offset(dst_row));
+    CoreLocalMem<const volatile uint32_t> src(src_tile + fused_rows::bf16_row_offset(src_row));
+    for (uint32_t k = 0; k < half_row_bytes / 4; ++k) {
+        dst[k] = src[k];
+        dst[k + face_bytes / 4] = src[k + face_bytes / 4];
+    }
+}
+
+// Lane u's patch (G4), after the whole-tile assembly has landed: slot i (shift = 3 - i), rows u * rows + j for
+// j < min(shift, rows) take lane u's history rows i + j (from its history tile at `hist_tile`).
+inline void patch_lane_rows(uint32_t slot0_tile, uint32_t hist_tile, uint32_t row0) {
+    for (uint32_t i = 0; i < history_rows; ++i) {
+        const uint32_t shift = history_rows - i;
+        for (uint32_t j = 0; j < shift && j < rows; ++j) {
+            copy_row_bf16_between(slot0_tile + i * bf16_tile_bytes, row0 + j, hist_tile, i + j);
+        }
+    }
+}
 
 // Issues (without a barrier) tile `tile`'s conv input reads: the projection tile and the four taps at page `page`, the
 // history tile at `history_page` as slot 0.
@@ -121,8 +153,19 @@ void read_conv_tile(
     const Tap0& tap0,
     const Tap1& tap1,
     const Tap2& tap2,
-    const Tap3& tap3) {
+    const Tap3& tap3,
+    const History* lane_histories) {
     const Noc noc;
+    if constexpr (lanes > 1) {
+        for (uint32_t u = 1; u < lanes; ++u) {
+            noc.async_read(
+                lane_histories[u - 1],
+                CoreLocalMem<uint32_t>(l1.lane_hist),
+                history.get_aligned_page_size(),
+                {.page_id = history_page},
+                {.offset_bytes = (tile * (lanes - 1) + u - 1) * bf16_tile_bytes});
+        }
+    }
     const CoreLocalMem<uint32_t> projected_l1(l1.projected), slots_l1(l1.slots), taps_l1(l1.taps);
     noc.async_read(
         projected,
@@ -173,7 +216,8 @@ void conv_inputs(
     const Tap0& tap0,
     const Tap1& tap1,
     const Tap2& tap2,
-    const Tap3& tap3) {
+    const Tap3& tap3,
+    const History* lane_histories) {
     const Noc noc;
     CircularBuffer(cb_p).reserve_back(count);
     CircularBuffer(cb_s).reserve_back(3 * count);
@@ -181,15 +225,26 @@ void conv_inputs(
     const ConvInputs l1 = {
         .projected = CircularBuffer(cb_p).get_write_ptr(),
         .slots = CircularBuffer(cb_s).get_write_ptr(),
-        .taps = CircularBuffer(cb_t).get_write_ptr()};
-    read_conv_tile(pages[0], pages[0], 0, l1, projected, history, tap0, tap1, tap2, tap3);
+        .taps = CircularBuffer(cb_t).get_write_ptr(),
+        .lane_hist = lanes > 1 ? CircularBuffer(cb_lanehist).get_write_ptr() : 0};
+    read_conv_tile(pages[0], pages[0], 0, l1, projected, history, tap0, tap1, tap2, tap3, lane_histories);
     noc.async_read_barrier();
     for (uint32_t t = 0; t < count; ++t) {
         if (t + 1 < count) {
-            read_conv_tile(pages[t + 1], pages[t + 1], t + 1, l1, projected, history, tap0, tap1, tap2, tap3);
+            read_conv_tile(
+                pages[t + 1], pages[t + 1], t + 1, l1, projected, history, tap0, tap1, tap2, tap3, lane_histories);
         }
         assemble_slots(l1.projected + t * bf16_tile_bytes, l1.slots + (3 * t) * bf16_tile_bytes);
         noc.async_read_barrier();
+        if constexpr (lanes > 1) {
+            // the assembly and tile t's lane histories have landed (tile t + 1's reads may still be in flight)
+            for (uint32_t u = 1; u < lanes; ++u) {
+                patch_lane_rows(
+                    l1.slots + (3 * t) * bf16_tile_bytes,
+                    l1.lane_hist + (t * (lanes - 1) + u - 1) * bf16_tile_bytes,
+                    u * rows);
+            }
+        }
         CircularBuffer(cb_p).push_back(1);
         CircularBuffer(cb_s).push_back(3);
         CircularBuffer(cb_t).push_back(4);
@@ -231,6 +286,15 @@ void kernel_main() {
     const auto norm = TensorAccessor(norm_args, norm_addr);
     const auto state = TensorAccessor(state_args, state_addr);
     const Noc noc;
+    // G4: lanes 1 .. B-1's history (then, role 1, state) addresses after the role's two args (unused slots: lane 0's)
+    const uint32_t lanes_arg = arg;
+    auto lane_addr = [&](uint32_t which, uint32_t u, uint32_t fallback) {
+        return u + 1 < lanes ? get_arg_val<uint32_t>(lanes_arg + which * (lanes - 1) + u) : fallback;
+    };
+    const decltype(history) lane_histories[3] = {
+        TensorAccessor(history_args, lane_addr(0, 0, history_addr)),
+        TensorAccessor(history_args, lane_addr(0, 1, history_addr)),
+        TensorAccessor(history_args, lane_addr(0, 2, history_addr))};
 
     if constexpr (role == 2) {
         const uint32_t qk_head = head, which = block;
@@ -240,14 +304,14 @@ void kernel_main() {
             for (uint32_t c = 0; c < head_tiles; ++c) {
                 pages[c] = k_tile0 + qk_head * head_tiles + c;
             }
-            conv_inputs(pages, head_tiles, projected, history, tap0, tap1, tap2, tap3);
+            conv_inputs(pages, head_tiles, projected, history, tap0, tap1, tap2, tap3, lane_histories);
         }
         if (which != 1) {
             GZONE("rd-q");
             for (uint32_t c = 0; c < head_tiles; ++c) {
                 pages[c] = qk_head * head_tiles + c;
             }
-            conv_inputs(pages, head_tiles, projected, history, tap0, tap1, tap2, tap3);
+            conv_inputs(pages, head_tiles, projected, history, tap0, tap1, tap2, tap3, lane_histories);
         }
         return;
     }
@@ -281,7 +345,7 @@ void kernel_main() {
         for (uint32_t c = 0; c < block_tiles; ++c) {
             pages[c] = v_tile0 + head * head_tiles + block * block_tiles + c;
         }
-        conv_inputs(pages, block_tiles, projected, history, tap0, tap1, tap2, tap3);
+        conv_inputs(pages, block_tiles, projected, history, tap0, tap1, tap2, tap3, lane_histories);
     }
     {
         GZONE("rd-rest");
@@ -302,32 +366,44 @@ void kernel_main() {
                     head * head_tiles * head_tiles + kt * head_tiles + block * block_tiles + c;
             }
         }
-        read_pages(cb_state, state, state_pages, block_state_tiles, fp32_tile_bytes);
-        CircularBuffer(cb_mask).reserve_back(rows);
+        // every lane's state (cb_state holds B states; lane u's follows lane u - 1's)
+        CircularBuffer(cb_state).reserve_back(lanes * block_state_tiles);
+        for (uint32_t u = 0; u < lanes; ++u) {
+            const auto lane_state = TensorAccessor(state_args, u == 0 ? state_addr : lane_addr(1, u - 1, state_addr));
+            for (uint32_t t = 0; t < block_state_tiles; ++t) {
+                noc.async_read(
+                    lane_state,
+                    CircularBuffer(cb_state),
+                    lane_state.get_aligned_page_size(),
+                    {.page_id = state_pages[t]},
+                    {.offset_bytes = (u * block_state_tiles + t) * fp32_tile_bytes});
+            }
+        }
+        CircularBuffer(cb_mask).reserve_back(lanes * rows);
         {
             const uint32_t mask_l1 = CircularBuffer(cb_mask).get_write_ptr();
-            for (uint32_t r = 0; r < rows; ++r) {
+            for (uint32_t r = 0; r < lanes * rows; ++r) {
                 fused_rows::one_hot_row_bf16(mask_l1 + r * bf16_tile_bytes, r);
             }
         }
         noc.async_read_barrier();
         CircularBuffer(cb_z).push_back(block_tiles);
         CircularBuffer(cb_w).push_back(block_tiles);
-        CircularBuffer(cb_state).push_back(block_state_tiles);
-        CircularBuffer(cb_mask).push_back(rows);
+        CircularBuffer(cb_state).push_back(lanes * block_state_tiles);
+        CircularBuffer(cb_mask).push_back(lanes * rows);
     }
     {
         GZONE("rd-gates");
         const uint32_t gate_column = head % tile_columns;
         CircularBuffer(cb_gall).wait_front(2);
         const CoreLocalMem<volatile uint32_t> gates(CircularBuffer(cb_gall).get_read_ptr());
-        CircularBuffer(cb_beta).reserve_back(rows);
-        CircularBuffer(cb_decay).reserve_back(rows);
+        CircularBuffer(cb_beta).reserve_back(lanes * rows);
+        CircularBuffer(cb_decay).reserve_back(lanes * rows);
         const uint32_t beta_l1 = CircularBuffer(cb_beta).get_write_ptr();
         const uint32_t decay_l1 = CircularBuffer(cb_decay).get_write_ptr();
         Semaphore<> k_landed(k_sem);
         bool k_pushed = false;
-        for (uint32_t r = 0; r < rows; ++r) {
+        for (uint32_t r = 0; r < lanes * rows; ++r) {  // tile rows (lane-major)
             const uint32_t element = fused_rows::face_element(r, gate_column);
             fill_tile_words(decay_l1 + r * fp32_tile_bytes, gates[fp32_tile_bytes / 4 + element]);
             fill_tile_words(beta_l1 + r * fp32_tile_bytes, gates[element]);

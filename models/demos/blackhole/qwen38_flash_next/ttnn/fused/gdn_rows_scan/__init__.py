@@ -925,6 +925,81 @@ def rows_body_scan(gdn, full_hidden, rows_state, state, *, full_tile: bool = Fal
     return gdn._rows_output_tile(output, rows_state, full_tile=full_tile), None
 
 
+SHARED_ENV = "QWEN38_GDN_ROWS_SHARED"
+
+
+def shared_from_env(environ=None) -> bool:
+    """``QWEN38_GDN_ROWS_SHARED=0`` keeps the B=2 batch's per-lane GDN rows bodies (a gather, an in-projection, an
+    out-projection and a reduce-scatter per lane); default on (G2: one of each over the lane-major tile)."""
+
+    value = (os.environ if environ is None else environ).get(SHARED_ENV, "1")
+    if value in ("0", "1"):
+        return value == "1"
+    raise ValueError(f"{SHARED_ENV} must be 0 or 1, got {value!r}")
+
+
+def admits_shared(lanes) -> bool:
+    """Whether every lane's ``(state, rows_state)`` runs the fold on the 32-row verify tile with one row count: the
+    shared body's contract (each lane's scan as its B=1 forward pass would run it)."""
+
+    if not lanes:
+        return False
+    rows = None
+    for state, rows_state in lanes:
+        if admitted_buffers(rows_state, state) is None:
+            return False
+        if rows is None:
+            rows = rows_state.constants.rows
+        elif rows_state.constants.rows != rows:
+            return False
+    return True
+
+
+def rows_body_scan_shared(gdn, full_hidden, lanes, *, extract, merge):
+    """The B lanes' folded bodies around one projection and one out-projection (G2).
+
+    ``full_hidden`` is the gathered lane-major ``[1,1,32,H]`` tile (row ``u*R + j`` = lane u's row j, the rest zero);
+    ``lanes`` the lanes' ``(state, rows_state)``. The projection runs once on that tile; ``extract(projected, u)``
+    moves lane u's rows to rows ``0 .. R-1`` of a tile of their own (an exact 0/1 selection), which is the B=1
+    projection of the lane's rows bitwise (the decode matmul is row-independent and both tiles run the same 32-row
+    program). Each lane lands its q|k|v and runs its own scan into its own gated tile (rows past R exact zeros, as
+    in the B=1 pass); ``merge(tiles)`` stacks the lanes' rows back lane-major and the out-projection and its
+    reduce-scatter run once. Returns the lane-major ``[1,1,32,640]`` output tile (consumes ``full_hidden``)."""
+
+    first = lanes[0][1]
+    projected = gdn._project_rows_linear(full_hidden, first)
+    gated_tiles = []
+    try:
+        for u, (state, rows_state) in enumerate(lanes):
+            buffers = buffers_of(rows_state)
+            own = extract(projected, u)
+            gdn._land_rows_qkv(own, rows_state)
+            gated = fp.allocate((1, 1, TILE, VALUE_WIDTH), BF16, ttnn.TILE_LAYOUT, gdn.mesh_device, ttnn.L1_MEMORY_CONFIG)
+            gated_tiles.append(gated)
+            run(
+                own,
+                rows_state.history,
+                gdn.weights.conv_taps,
+                buffers.constants,
+                gdn.weights.norm,
+                state.recurrent,
+                buffers.prefix,
+                gated,
+            )
+            _release(own)
+        _release(projected)
+        projected = None
+        merged = merge(gated_tiles)
+    finally:
+        _release(projected, *gated_tiles)
+    sharded = ttnn.to_memory_config(merged, first.scan_buffers.gated_memory_config)
+    sharded.update_tensor_topology(merged.tensor_topology())
+    _release(merged)
+    output = gdn._out_proj_tile(sharded, full_hidden)  # consumes the gated tile
+    _release(full_hidden)
+    return output
+
+
 def rows_body_fallback(gdn, full_hidden, rows_state, state, *, full_tile: bool = False):
     """Where the fold does not serve: the layer's wrap-or-chain body, or the lanes chain on a lane rows state."""
 

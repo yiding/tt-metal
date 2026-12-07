@@ -3617,6 +3617,38 @@ class Qwen38TTNNGDN:
         output, final_state = body(self, full_hidden, rows_state, state, full_tile=full_tile)
         return Qwen38TTNNGDNRowsResult(output, final_state, state, rows_state)
 
+    def rows_shared_admits(self, lanes) -> bool:
+        """Whether :meth:`forward_rows_shared` serves the lanes' ``(state, rows_state)``: two or more lanes, each on the
+        verify-rows fold with one row count, and ``QWEN38_GDN_ROWS_SHARED`` on (the default)."""
+
+        if len(lanes) < 2 or not fused.gdn_rows_scan.shared_from_env():
+            return False
+        for state, rows_state in lanes:
+            self._validate_state(state)
+            self._validate_rows_state(rows_state)
+        return fused.gdn_rows_scan.admits_shared(lanes)
+
+    def forward_rows_shared(self, hidden_tile, lanes, *, extract, merge):
+        """Every lane's ``forward_rows(..., full_tile=True)`` with one gather, one in-projection, one out-projection and
+        one reduce-scatter over the lane-major tile (G2), where :meth:`rows_shared_admits` holds.
+
+        ``hidden_tile`` is the lane-major ``[1,1,32,640]`` tile (row ``u*R + j`` = lane u's row j, rows past ``B*R``
+        zero); ``lanes`` the lanes' ``(state, rows_state)`` (B=1 states, each lane's own); ``extract(projected, u)``
+        and ``merge(tiles)`` the caller's exact 0/1 row moves (lane u's rows to rows ``0 .. R-1`` of a tile of their
+        own, and the lanes' rows ``0 .. R-1`` back lane-major). Each lane's scan reads its own rows exactly as its B=1
+        pass would (row-independent projections on the same 32-row programs), so the result is bitwise the lanes'
+        B=1 outputs merged. Returns the lane-major ``[1,1,32,640]`` output tile (a new buffer the caller frees); every
+        lane's state after its rows is its prefix slot ``R - 1``, as in the B=1 fold."""
+
+        if not self.rows_shared_admits(lanes):
+            raise ValueError("the shared GDN rows body needs two or more lanes on the verify-rows fold with one row count")
+        rows = lanes[0][1].constants.rows
+        full_hidden = self._all_gather_rows(hidden_tile, len(lanes) * rows)
+        output = fused.gdn_rows_scan.rows_body_scan_shared(self, full_hidden, lanes, extract=extract, merge=merge)
+        _require_shape(output, (1, 1, CHUNK_SIZE, HIDDEN_SIZE_PER_DEVICE), label="GDN shared rows output tile")
+        self.mesh_contract.validate_tensor(output, placement=TensorPlacement.HIDDEN_SHARDED, shard_dim=3)
+        return output
+
     def _rows_body_padded(
         self,
         full_hidden,

@@ -434,13 +434,13 @@ def release_batch_state(batch: Qwen38TTNNMTPBatchState) -> None:
 # --------------------------------------------------------------------------- row moves
 
 
-def _move(batch: Qwen38TTNNMTPBatchState, matrix, source):
+def _move(batch: Qwen38TTNNMTPBatchState, matrix, source, memory_config=ttnn.DRAM_MEMORY_CONFIG):
     """``matrix @ source`` (exact 0/1 rows), the source's mesh topology kept (hidden-sharded on dim 3)."""
 
     moved = ttnn.matmul(
         matrix,
         source,
-        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        memory_config=memory_config,
         dtype=ttnn.bfloat16,
         compute_kernel_config=batch.compute_config,
     )
@@ -453,13 +453,13 @@ def _extract(batch, moves: Qwen38TTNNBatchMoves, source, lane: int):
     return _move(batch, (moves.extract_residual if residual else moves.extract)[lane], source)
 
 
-def _merge(batch, moves: Qwen38TTNNBatchMoves, tiles: Sequence[Any]):
+def _merge(batch, moves: Qwen38TTNNBatchMoves, tiles: Sequence[Any], memory_config=ttnn.DRAM_MEMORY_CONFIG):
     """Rows ``0 .. rows-1`` of each lane's 32-row tile to its rows of one batch tile (the tiles stay the caller's)."""
 
     residual = _shape(tiles[0])[1] == RESIDUAL_BRANCHES
-    stacked = ttnn.concat(list(tiles), dim=2, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    stacked = ttnn.concat(list(tiles), dim=2, memory_config=memory_config)
     stacked.update_tensor_topology(tiles[0].tensor_topology())
-    merged = _move(batch, moves.merge_residual if residual else moves.merge, stacked)
+    merged = _move(batch, moves.merge_residual if residual else moves.merge, stacked, memory_config)
     _deallocate(stacked)
     return merged
 
@@ -495,6 +495,34 @@ class _LaneInputs:
             self.rope.deallocate()
         if self.selectors is not None:
             self.selectors.deallocate()
+
+
+def _gdn_layer_shared(batch, layer, attention_input, lane_states, moves, inputs, paged_view):
+    """G2: the GDN layer's lanes around one gather, one in-projection, one out-projection and one reduce-scatter on the
+    batch tile (``Qwen38TTNNGDN.forward_rows_shared``), each lane's scan and commit on its own B=1 state. Every
+    lane's commit of the previous pass runs first (as in the per-lane loop: the lanes' states are disjoint, so the
+    order across lanes is immaterial). Returns the lane-major attention output tile, or None where the shared body
+    does not serve (nothing has run then: the per-lane loop commits and runs each lane)."""
+
+    lanes = [(generic_state.attention, layer_verify.attention) for generic_state, layer_verify in lane_states]
+    if not layer.attention.rows_shared_admits(lanes):
+        return None
+    for lane, (generic_state, layer_verify), lane_inputs in zip(batch.lanes, lane_states, inputs):
+        if lane_inputs.selectors is not None:
+            with paged_view(lane.view):
+                layer.attention.commit_rows(
+                    generic_state.attention,
+                    layer_verify.attention,
+                    lane_inputs.selectors,
+                    step_committed_rows=layer_verify.gdn_step_anchor,
+                )
+    l1 = ttnn.L1_MEMORY_CONFIG
+    return layer.attention.forward_rows_shared(
+        attention_input,
+        lanes,
+        extract=lambda projected, u: _move(batch, moves.extract[batch.lanes[u].index], projected, l1),
+        merge=lambda tiles: _merge(batch, moves, tiles, l1),
+    )
 
 
 def _forward_layer_batch(
@@ -544,10 +572,15 @@ def _forward_layer_batch(
     residual_owner = residual
 
     attention_input, attention_gr_state = layer.attention_gr.read_rows(residual, flat_views=True)
+    attention_hidden = None
+    if isinstance(layer.attention, Qwen38TTNNGDN):
+        attention_hidden = _gdn_layer_shared(batch, layer, attention_input, lane_states, moves, inputs, paged_view)
     outputs = []
     for lane, (generic_state, layer_verify), lane_inputs, chunk_constants in zip(
         batch.lanes, lane_states, inputs, qsa_chunk_constants
     ):
+        if attention_hidden is not None:
+            break
         with paged_view(lane.view):
             lane_input = _extract(batch, moves, attention_input, lane.index)
             if isinstance(layer.attention, Qwen38TTNNGDN):
@@ -582,8 +615,9 @@ def _forward_layer_batch(
                 raise RuntimeError(f"batch lane attention output has shape {_shape(hidden)}, expected {BLOCK_ROWS_SHAPE}")
             outputs.append(hidden)
     _deallocate(attention_input)
-    attention_hidden = _merge(batch, moves, outputs)
-    _deallocate(*outputs)
+    if attention_hidden is None:
+        attention_hidden = _merge(batch, moves, outputs)
+        _deallocate(*outputs)
 
     # D4: the write and the MLP read's front as one program where it serves (gr.fused_write_read)
     pair = fused_write_read(layer.attention_gr, layer.mlp_gr, attention_hidden, attention_gr_state)

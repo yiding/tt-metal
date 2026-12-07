@@ -16,6 +16,7 @@ with ``program_meta`` and ``run_program`` stamps them after the launch.
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, Sequence
@@ -197,7 +198,7 @@ def _kernel(source, cores, compile_time_args, runtime_args, defines, config, nam
         core_ranges=cores,
         compile_time_args=[int(a) for a in compile_time_args],
         named_compile_time_args=_named(named),
-        defines=list(defines),
+        defines=list(defines) + ([("GDN_ZONES", "1")] if os.environ.get("QWEN38_GDN_ZONES") == "1" else []),
         runtime_args=values,
         config=config,
     )

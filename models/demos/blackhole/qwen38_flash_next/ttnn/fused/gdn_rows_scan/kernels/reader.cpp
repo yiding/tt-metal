@@ -17,6 +17,7 @@
 #include "api/core_local_mem.h"
 #include "api/tensor/noc_traits.h"
 #include "../../kernels/row_mask.h"
+#include "../../kernels/gdn_zone.h"
 
 namespace {
 constexpr uint32_t cb_p = 0, cb_s = 1, cb_t = 2, cb_z = 3, cb_ab = 4, cb_dtna = 5, cb_w = 6, cb_state = 7;
@@ -211,6 +212,8 @@ void kernel_main() {
         const uint32_t block = get_arg_val<uint32_t>(arg++);
         const uint32_t qk_head = head / qk_repeat;
 
+        {
+        GZONE("rd-conv");
         uint32_t conv_pages[conv_tiles];
         for (uint32_t c = 0; c < head_tiles; ++c) {
             conv_pages[c] = qk_head * head_tiles + c;
@@ -240,6 +243,7 @@ void kernel_main() {
             CircularBuffer(cb_p).push_back(1);
             CircularBuffer(cb_s).push_back(3);
             CircularBuffer(cb_t).push_back(4);
+        }
         }
 
         uint32_t z_pages[head_tiles];
@@ -287,6 +291,7 @@ void kernel_main() {
             }
         }
         CircularBuffer(cb_mask).push_back(rows);
+        GZONE("rd-gates");
         // The gates: each row's element of cb_gall (tile 0 beta, tile 1 decay) replicated into one full fp32 tile per
         // row (exact 32-bit copies), pushed row by row so row 0 starts first.
         {

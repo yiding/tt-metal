@@ -17,6 +17,7 @@
 #include "api/core_local_mem.h"
 #include "api/tensor/noc_traits.h"
 #include "../../kernels/row_mask.h"
+#include "../../kernels/gdn_zone.h"
 
 namespace {
 constexpr uint32_t cb_outs = 25, cb_outg = 26, cb_orows = 29, cb_obf = 31;
@@ -79,7 +80,10 @@ void kernel_main() {
         fused_rows::fill_words(own_tiles, block_tiles * bf16_tile_bytes / 4, 0);
 
         for (uint32_t r = 0; r < rows; ++r) {
+            {
+            GZONE("w-owait");
             CircularBuffer(cb_obf).wait_front(block_tiles);
+            }
             const uint32_t o_tiles = CircularBuffer(cb_obf).get_read_ptr();
             for (uint32_t j = 0; j < block_tiles; ++j) {
                 fused_rows::copy_row_bf16(own_tiles + j * bf16_tile_bytes, o_tiles + j * bf16_tile_bytes, r);
@@ -90,6 +94,7 @@ void kernel_main() {
             }
         }
         if constexpr (peers > 0) {
+            GZONE("w-xchg");
             for (uint32_t p = 0; p < peers; ++p) {
                 noc.async_write(
                     CoreLocalMem<uint32_t>(own_tiles),
@@ -109,6 +114,7 @@ void kernel_main() {
         CircularBuffer(cb_orows).push_back(head_tiles);
         drain_state(prefix, rows - 1, head, block);
         {
+            GZONE("w-out");
             CircularBuffer(cb_outg).wait_front(head_tiles);
             for (uint32_t c = 0; c < block_tiles; ++c) {
                 const uint32_t col = block * block_tiles + c;

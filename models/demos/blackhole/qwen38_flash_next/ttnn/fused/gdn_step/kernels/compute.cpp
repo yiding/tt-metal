@@ -33,6 +33,7 @@
 #include "api/compute/eltwise_unary/sqrt.h"
 #include "../../kernels/source_reciprocal.h"
 #include "api/compute/eltwise_unary/binop_with_scalar.h"
+#include "../../kernels/gdn_zone.h"
 
 using namespace ckernel;
 
@@ -578,16 +579,23 @@ void kernel_main() {
             // lane sharing (share = L > 1): only this core's own v / z tiles, packed for the writer to send to the
             // head's L cores (cb_vown / cb_zown); the reader pushes the gathered cb_qkv / cb_sigz
             const uint32_t own = share > 1 ? get_arg_val<uint32_t>(2) : qkv_tiles;
-            gate_scalars();
-            conv_silu(own, share > 1 ? cb_vown : cb_qkv);
+            { GZONE("v-gates"); gate_scalars(); }
+            { GZONE("v-conv");
+            conv_silu(own, share > 1 ? cb_vown : cb_qkv); }
             CircularBuffer(cb_p).pop_front(own);
             CircularBuffer(cb_s).pop_front(3 * own);
             CircularBuffer(cb_t).pop_front(4 * own);
-            sigmoid_z(share > 1 ? cb_zown : cb_sigz, own);
-            recurrence_decay();
-            recurrence_rest();
+            { GZONE("v-sigz"); sigmoid_z(share > 1 ? cb_zown : cb_sigz, own); }
+            { GZONE("v-decay"); recurrence_decay(); }
+#if defined(GDN_ZONES)
+            { GZONE("v-qkwait");
+              CircularBuffer(cb_qkv).wait_front(col_tiles);
+              CircularBuffer(cb_krow).wait_front(head_tiles);
+              CircularBuffer(cb_qrow).wait_front(head_tiles); }
+#endif
+            { GZONE("v-rest"); recurrence_rest(); }
             CircularBuffer(cb_scaler).wait_front(2);  // filled by the reader while the state landed
-            gated_norm(col0);
+            { GZONE("v-norm"); gated_norm(col0); }
             continue;
         }
         {
@@ -596,6 +604,7 @@ void kernel_main() {
             CircularBuffer(cb_t).wait_front(4);
         }
         {
+            GZONE("q-conv");
             conv_silu();
         }
         CircularBuffer(cb_p).pop_front(qkv_tiles);
@@ -606,6 +615,7 @@ void kernel_main() {
             CircularBuffer(cb_scaler).wait_front(2);  // filled by the reader during the conv
             CircularBuffer(cb_qkv).wait_front(head_tiles);
             {
+                GZONE("q-l2");
                 l2_norm(0, cb_qrow);
             }
             CircularBuffer(cb_qkv).pop_front(head_tiles);

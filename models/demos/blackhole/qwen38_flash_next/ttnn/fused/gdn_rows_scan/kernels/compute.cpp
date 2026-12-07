@@ -30,6 +30,7 @@
 #include "api/compute/eltwise_unary/sqrt.h"
 #include "../../kernels/source_reciprocal.h"
 #include "api/compute/eltwise_unary/binop_with_scalar.h"
+#include "../../kernels/gdn_zone.h"
 
 using namespace ckernel;
 
@@ -271,6 +272,8 @@ ALWI void gates_all() {
 // afterwards; the consumed state is handed to the writer through the cb_outs alias (prefix state row).
 ALWI void recurrence(uint32_t row, bool first) {
     const uint32_t src = first ? cb_state : cb_snewc;
+    {
+    GZONE("r-decay");
     CircularBuffer(src).wait_front(block_state_tiles);
 
     reconfig_data_format_srca(src);
@@ -304,7 +307,9 @@ ALWI void recurrence(uint32_t row, bool first) {
     }
     CircularBuffer(cb_sdec).wait_front(block_state_tiles);
     CircularBuffer(cb_sdecc).wait_front(block_state_tiles);
-
+    }
+    {
+    GZONE("r-kS");
     reconfig_data_format<SrcOrder::Reverse>(cb_krow, cb_sdec);
     matmul_init(cb_krow, cb_sdec);
     pack_reconfig_data_format(cb_vread);
@@ -324,6 +329,9 @@ ALWI void recurrence(uint32_t row, bool first) {
     tile_regs_release();
 
     CircularBuffer(cb_vread).wait_front(block_tiles);
+    }
+    {
+    GZONE("r-delta");
     pack_reconfig_data_format(cb_deltab);
     CircularBuffer(cb_deltab).reserve_back(block_tiles);
     for (uint32_t j = 0; j < block_tiles; ++j) {
@@ -354,6 +362,9 @@ ALWI void recurrence(uint32_t row, bool first) {
     CircularBuffer(cb_vread).pop_front(block_tiles);
 
     CircularBuffer(cb_deltab).wait_front(block_tiles);
+    }
+    {
+    GZONE("r-upd");
     // the writer has drained the prefix state two rows back (depth 2 x block_state_tiles)
     CircularBuffer(cb_outs).reserve_back(block_state_tiles);
     CircularBuffer(cb_snew).reserve_back(block_state_tiles);
@@ -388,6 +399,8 @@ ALWI void recurrence(uint32_t row, bool first) {
     CircularBuffer(cb_deltab).pop_front(block_tiles);
 
     CircularBuffer(cb_snew).wait_front(block_state_tiles);
+    }
+    GZONE("r-qS");
     reconfig_data_format<SrcOrder::Reverse>(cb_qrow, cb_snew);
     matmul_init(cb_qrow, cb_snew);
     pack_reconfig_data_format(cb_obf);
@@ -537,11 +550,13 @@ void kernel_main() {
 
     for (uint32_t item = 0; item < items; ++item) {
         {
+            GZONE("p-wait");
             CircularBuffer(cb_p).wait_front(1);  // the first tile's group; the conv waits for the rest tile by tile
             CircularBuffer(cb_s).wait_front(3);
             CircularBuffer(cb_t).wait_front(4);
         }
         {
+            GZONE("p-conv");
             conv_silu();
         }
         CircularBuffer(cb_p).pop_front(conv_tiles);
@@ -550,11 +565,13 @@ void kernel_main() {
 
         CircularBuffer(cb_qkv).wait_front(qk_tiles);
         {
+            GZONE("p-l2");
             l2_norm(0, cb_qrow);
             l2_norm(head_tiles, cb_krow);
         }
         CircularBuffer(cb_qkv).pop_front(qk_tiles);  // the item's v tiles are the front for every row
         {
+            GZONE("p-gates");
             gates_all();
         }
         CircularBuffer(cb_ab).pop_front(2);
@@ -562,6 +579,7 @@ void kernel_main() {
         CircularBuffer(cb_qkv).wait_front(block_tiles);
         CircularBuffer(cb_qrow).wait_front(head_tiles);
         {
+            GZONE("p-kcol");
             k_columns();
         }
         CircularBuffer(cb_kcol).wait_front(head_tiles);
@@ -575,10 +593,20 @@ void kernel_main() {
             }
         }
         // the state after every row: to the writer (prefix state rows-1)
+        {
+        GZONE("e-last");
         CircularBuffer(cb_snewc).wait_front(block_state_tiles);
         CircularBuffer(cb_snewc).pop_front(block_state_tiles);
         CircularBuffer(cb_outs).push_back(block_state_tiles);
+        }
+#if defined(GDN_ZONES)
         {
+            GZONE("e-xwait");
+            CircularBuffer(cb_orows).wait_front(head_tiles);
+        }
+#endif
+        {
+            GZONE("e-norm");
             gated_norm();
         }
         CircularBuffer(cb_qkv).pop_front(block_tiles);

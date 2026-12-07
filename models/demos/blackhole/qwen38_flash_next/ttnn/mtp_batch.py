@@ -436,12 +436,12 @@ def release_batch_state(batch: Qwen38TTNNMTPBatchState) -> None:
 
 def _move(batch: Qwen38TTNNMTPBatchState, matrix, source, memory_config=ttnn.DRAM_MEMORY_CONFIG, output_tensor=None):
     """``matrix @ source`` (exact 0/1 rows), the source's mesh topology kept (hidden-sharded on dim 3); with
-    ``output_tensor`` into that buffer."""
+    ``output_tensor`` into that buffer (in its memory config)."""
 
     moved = ttnn.matmul(
         matrix,
         source,
-        memory_config=memory_config,
+        memory_config=memory_config if output_tensor is None else output_tensor.memory_config(),
         dtype=ttnn.bfloat16,
         compute_kernel_config=batch.compute_config,
         optional_output_tensor=output_tensor,

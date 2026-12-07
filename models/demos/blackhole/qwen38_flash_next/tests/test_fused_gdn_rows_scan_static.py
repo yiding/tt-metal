@@ -658,8 +658,10 @@ def test_qk_form_kernels_share_the_cb_indices_and_the_compute_kernel():
     text = (KERNELS / "compute.cpp").read_text()
     assert 'get_named_compile_time_arg_val("role")' in text and "qk_core(" in text and "value_core(" in text
     # role 0 (the single and lanes forms) is named explicitly by both existing builders
-    for fn in (module.run, module.run_lanes):
-        assert 'named={"role": 0}' in inspect.getsource(fn)
+    # (G5) with the tile rows that hold real rows: rows, and B x rows in the per-lane form
+    assert 'named={"role": 0, "tile_rows": rows}' in inspect.getsource(module.run)
+    assert 'named={"role": 0, "tile_rows": lanes * rows}' in inspect.getsource(module.run_lanes)
+    assert '"role": role, "tile_rows": rows}' in inspect.getsource(module.run_qk)
     for source in ("reader_qk.cpp", "writer_qk.cpp"):
         assert 'get_named_compile_time_arg_val("role")' in (KERNELS / source).read_text()
 

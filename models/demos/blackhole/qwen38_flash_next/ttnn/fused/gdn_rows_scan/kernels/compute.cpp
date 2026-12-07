@@ -31,6 +31,7 @@
 #include "../../kernels/source_reciprocal.h"
 #include "api/compute/eltwise_unary/binop_with_scalar.h"
 #include "../../kernels/gdn_zone.h"
+#include "../../kernels/gdn_lane_rows.h"
 
 using namespace ckernel;
 
@@ -46,6 +47,9 @@ constexpr uint32_t cb_nrmw = cb_sq, cb_nrm = cb_unit, cb_sig = cb_vread, cb_sqo 
 
 constexpr uint32_t rows = get_compile_time_arg_val(0);
 constexpr uint32_t block_tiles = get_compile_time_arg_val(1);
+// named `tile_rows`: the tile rows that hold real rows (rows; B x rows in the per-lane form): the conv's SiLU and the
+// gates run over them only (gdn_lane_rows.h); every other row is padding no output reads
+constexpr uint32_t tile_rows = get_named_compile_time_arg_val("tile_rows");
 // G3 (named `role`): 0 = the item computes its q, k and v (the single and per-lane forms); 1 = a value core of the q/k
 // form (its own v conv, gates, sigmoid(z) and row 0's decay ahead of the k rows / columns and q rows, which land from
 // its q/k core; the gated norm on its own columns); 2 = a q/k core (one qk head's k then q: conv, l2 norm, and the k
@@ -92,7 +96,7 @@ ALWI void conv_silu(uint32_t tiles = conv_tiles) {
         copy_init(cb_convsum);
         copy_tile(cb_convsum, 0, 0);
         silu_tile_init();
-        silu_tile(0);
+        gdn_rows::silu<tile_rows>(0);  // the verify rows (gdn_lane_rows.h)
         tile_regs_commit();
         tile_regs_wait();
         CircularBuffer(cb_qkv).reserve_back(1);
@@ -230,7 +234,7 @@ ALWI void gates_all() {
     copy_init(cb_ab);
     copy_tile(cb_ab, 1, 0);
     sigmoid_tile_init<false>();
-    sigmoid_tile<VectorMode::RC, false>(0);
+    gdn_rows::sigmoid<tile_rows>(0);
     tile_regs_commit();
     tile_regs_wait();
     CircularBuffer(cb_convsum).reserve_back(1);
@@ -258,14 +262,14 @@ ALWI void gates_all() {
     copy_init(cb_dtna);
     copy_tile(cb_dtna, 0, 1);
     add_binary_tile_init();
-    add_binary_tile(0, 1, 0);
+    gdn_rows::add<tile_rows>(0, 1, 0);
     softplus_tile_init();
-    qwen38_softplus_tile(0, one_bits, one_bits, twenty_bits);
+    gdn_rows::softplus<tile_rows>(0, one_bits, one_bits, twenty_bits);
     copy_tile(cb_dtna, 1, 1);
     mul_binary_tile_init();
-    mul_binary_tile(0, 1, 0);
+    gdn_rows::mul<tile_rows>(0, 1, 0);
     exp_tile_init<false>();
-    exp_tile<false>(0);
+    gdn_rows::exp<tile_rows>(0);
     tile_regs_commit();
     tile_regs_wait();
     pack_tile(0, cb_gall);
@@ -822,7 +826,7 @@ void kernel_main() {
         }
 #endif
         {
-            GZONE("e-norm");
+            GZONE("e-gnorm");
             gated_norm();
         }
         CircularBuffer(cb_qkv).pop_front(block_tiles);

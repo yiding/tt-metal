@@ -351,7 +351,7 @@ def run(
         [],
         [(w.core, compute_args(w)) for w in work],
         defines=defines,
-        named={"split": split, "role": 0, "share": 1},
+        named={"split": split, "role": 0, "share": 1, "lane_rows": rows},
         fidelity=ttnn.MathFidelity.HiFi4,
         fp32_dest=True,
         unpack_to_dest_fp32=FP32_COPY_CBS,
@@ -548,7 +548,7 @@ def _run_qk(geometry, rows, projected, older, newest, taps, constants, norm, rec
                     for (core, _), unit in zip(per_core, units)
                 ],
                 defines=defines,
-                named={"split": role_split, "role": role, "share": role_named["share"]},
+                named={"split": role_split, "role": role, "share": role_named["share"], "lane_rows": rows},
                 fidelity=ttnn.MathFidelity.HiFi4,
                 fp32_dest=True,
                 unpack_to_dest_fp32=QK_FP32_COPY_CBS,

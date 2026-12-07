@@ -34,6 +34,7 @@
 #include "../../kernels/source_reciprocal.h"
 #include "api/compute/eltwise_unary/binop_with_scalar.h"
 #include "../../kernels/gdn_zone.h"
+#include "../../kernels/gdn_lane_rows.h"
 
 using namespace ckernel;
 
@@ -53,6 +54,8 @@ constexpr uint32_t cb_sigz = 30;
 constexpr uint32_t share = get_named_compile_time_arg_val("share");
 constexpr uint32_t cb_vown = 29, cb_zown = 31;
 constexpr uint32_t head_tiles = 4;  // 128 / 32
+// the call's lane rows (rows 0 .. lane_rows - 1 of every q / k / v / z tile hold the lanes; the rest are padding)
+constexpr uint32_t lane_rows = get_named_compile_time_arg_val("lane_rows");
 constexpr uint32_t split = get_named_compile_time_arg_val("split");
 // W36 q/k cores (role, as the reader): 0 = q, k and v here; 1 = a value core (v here, q / k rows land in cb_qrow /
 // cb_krow from the q/k cores); 2 = a q/k core (one qk head's q or k: conv + l2 norm into cb_qrow for the writer)
@@ -101,7 +104,7 @@ ALWI void conv_silu(uint32_t tiles = qkv_tiles, uint32_t out_cb = cb_qkv) {
         copy_init(cb_convsum);
         copy_tile(cb_convsum, 0, 0);
         silu_tile_init();
-        silu_tile(0);
+        gdn_rows::silu<lane_rows>(0);  // the lane rows (gdn_lane_rows.h)
         tile_regs_commit();
         tile_regs_wait();
         CircularBuffer(out_cb).reserve_back(1);
@@ -447,7 +450,7 @@ ALWI void sigmoid_z(uint32_t sig_cb, uint32_t tiles = col_tiles) {
     for (uint32_t j = 0; j < tiles; ++j) {
         tile_regs_acquire();
         copy_tile(cb_z, j, 0);
-        sigmoid_tile<VectorMode::RC, false>(0);
+        gdn_rows::sigmoid<lane_rows>(0);
         tile_regs_commit();
         tile_regs_wait();
         pack_tile(0, sig_cb);

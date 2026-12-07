@@ -179,15 +179,17 @@ inline void qwen38_calculate_softplus(std::uint32_t param0, std::uint32_t param1
 #endif
 
 namespace ckernel {
-template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
-ALWI void qwen38_softplus_tile(uint32_t idst, uint32_t beta, uint32_t beta_reciprocal, uint32_t threshold) {
+// vector_mode / ITERATIONS: the faces and the SFPU iterations per face (gdn_lane_rows.h limits them to the lane rows)
+template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE, int ITERATIONS = 8>
+ALWI void qwen38_softplus_tile(
+    uint32_t idst, uint32_t beta, uint32_t beta_reciprocal, uint32_t threshold, VectorMode vector_mode = VectorMode::RC) {
     MATH(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
         qwen38_calculate_softplus,
-        (APPROX, is_fp32_dest_acc_en),
+        (APPROX, is_fp32_dest_acc_en, ITERATIONS),
         idst,
-        VectorMode::RC,
+        vector_mode,
         beta,
         beta_reciprocal,
         threshold));

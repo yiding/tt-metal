@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Callable, Sequence
 
 import torch
+from loguru import logger
 from safetensors import safe_open
 
 from models.demos.blackhole.qwen38_flash_next.config import Qwen38Config
@@ -107,6 +108,54 @@ class TensorMetadata:
         return self.data_offsets[1] - self.data_offsets[0]
 
 
+HUB_RECORD_DIRECTORY = Path(".cache") / "huggingface" / "download"
+
+
+def hub_record_sha256(root: Path, name: str) -> str | None:
+    """The SHA-256 a hub download record (``<root>/.cache/huggingface/download/<name>.metadata``) holds for ``name``,
+    or None without a record. Only the second line (the etag, an LFS file's SHA-256) is read: the first line is the
+    commit the file was fetched at, which a file unchanged across revisions keeps from its first download."""
+
+    record = Path(root) / HUB_RECORD_DIRECTORY / f"{name}.metadata"
+    if not record.is_file():
+        return None
+    lines = record.read_text().split("\n")
+    etag = lines[1].strip().strip('"') if len(lines) > 1 else ""
+    return etag if len(etag) == 64 and all(c in "0123456789abcdef" for c in etag) else None
+
+
+def verify_hub_file_manifest(root: str | Path, shards: Sequence[str], pins: CheckpointManifest) -> str | None:
+    """Refuse a checkpoint directory whose hub download records give another file manifest than ``pins``.
+
+    The index and headers cannot tell two revisions apart that change only tensor contents (the second model's MTP
+    update), and every converted cache is keyed by the pinned file manifest, so a run on the wrong directory would fill
+    the pinned caches with the other revision's weights. Applies only to manifests whose file manifest is measured from
+    the records (``CheckpointManifest.file_manifest_from_hub_records``); 33 small reads. Returns the measured manifest,
+    or None when not applicable or when a shard has no record (logged; hashing every shard is too slow to do here)."""
+
+    if not pins.file_manifest_from_hub_records:
+        return None
+    root = Path(root)
+    lines = []
+    for shard in shards:
+        sha = hub_record_sha256(root, shard)
+        if sha is None:
+            logger.info(
+                f"checkpoint {root}: no hub download record for {shard}; file manifest not verified against the pinned "
+                f"{pins.file_manifest_sha256} (revision {pins.revision})"
+            )
+            return None
+        lines.append(f"{sha}  {shard}")
+    measured = hashlib.sha256("\n".join(sorted(lines)).encode()).hexdigest()
+    if measured != pins.file_manifest_sha256:
+        raise ValueError(
+            f"checkpoint {root} has file manifest {measured} (hub download records), but this code pins "
+            f"{pins.file_manifest_sha256} (revision {pins.revision}); point QWEN38_CHECKPOINT at a checkpoint of "
+            f"revision {pins.revision}"
+        )
+    return measured
+
+
 @dataclass(frozen=True)
 class CheckpointSummary:
     shard_count: int
@@ -156,6 +205,7 @@ class Qwen38Checkpoint:
         self.shards = tuple(sorted(set(weight_map.values())))
         if len(self.shards) != pins.shards:
             raise ValueError(f"weight_map must contain exactly {pins.shards} shards")
+        verify_hub_file_manifest(self.root, self.shards, pins)
 
     @property
     def pins(self) -> CheckpointManifest:

@@ -44,6 +44,10 @@ class CheckpointManifest:
     vision_tensor_count: int
     vision_tensor_bytes: int
     vision_shards: tuple[str, ...]
+    # True when ``file_manifest_sha256`` is ``tools/model_manifest.py``'s definition (sorted ``<sha256>  <shard>`` lines
+    # from the hub download records): ``Qwen38Checkpoint`` then refuses a directory whose records disagree
+    # (``checkpoint.verify_hub_file_manifest``). The first model's pin came from its release's own manifests.
+    file_manifest_from_hub_records: bool = False
 
 
 @dataclass(frozen=True)
@@ -94,7 +98,8 @@ QWEN38_FLASH_NEXT = ModelManifest(
 )
 
 # Measured with ``tools/model_manifest.py`` (hub revision from the snapshot's download records; the two manifest
-# hashes are that tool's definitions).
+# hashes are that tool's definitions). Revision e45bb95 replaced every ``mtp.*`` tensor's content (shards 31-33, same
+# header) over 849378c; only the file manifest and the revision differ, and both key every converted cache.
 QWEN4_35B_A3B = ModelManifest(
     key="qwen4-35b-a3b",
     display_name="Qwen4-35B-A3B",
@@ -104,9 +109,9 @@ QWEN4_35B_A3B = ModelManifest(
     vision_model_type="qwen4_moe_vision",
     config_sha256="14f1a7430d1af641c545ad54bff3c0541994dc5a8061cd58245ff6f484a0b1ba",
     checkpoint=CheckpointManifest(
-        revision="849378c8db0d4537b7c6731738147378729d8920",
+        revision="e45bb9529f2e6c3f4c2c91984926a3e1619f296d",
         index_sha256="0e83dee470bca51ebfd44394ac57cd7136e3ce497660af7c47c171348242e947",
-        file_manifest_sha256="24863287bf6aafdca069ed0e41e985d995803fb25d67fe029ca7e75df3a3b8f9",
+        file_manifest_sha256="de0bdfb82fc289bd95934df848c345388901aba0a8e3b1066266bf8e30b9b5b7",
         tensor_manifest_sha256="3671e1b33a522c1b855f535dc72e73c2c9cdede06c97e692245a8c723e6407a0",
         shards=33,
         tensors=1466,
@@ -121,6 +126,7 @@ QWEN4_35B_A3B = ModelManifest(
             "model-00032-of-00033.safetensors",
             "model-00033-of-00033.safetensors",
         ),
+        file_manifest_from_hub_records=True,
     ),
     cache_key="qwen4-35b-a3b",
 )

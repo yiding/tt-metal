@@ -44,7 +44,7 @@ from pathlib import Path
 from typing import Any
 
 T0 = time.monotonic()
-CHECKPOINT = Path("/data/models/Qwen3.8-Flash-Next")
+CHECKPOINT = Path(os.environ.get("QWEN38_CHECKPOINT", "/data/models/Qwen3.8-Flash-Next"))
 CACHE_ROOT = Path("/data/models/qwen38-cache")
 
 

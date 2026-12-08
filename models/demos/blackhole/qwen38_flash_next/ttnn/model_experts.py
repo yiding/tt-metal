@@ -12,9 +12,15 @@ with the expert shape taken from ``config.DIMS`` and the block-float dtype a mod
 * ``QWEN38_EXPERT_DTYPE=bf8``: ``BFLOAT8_B`` tiles, ``moe_compute`` at HiFi2 (the op takes BFLOAT8_B expert weights
   at this rev); refused at the reference dims and at TP4 (:func:`require_op_support`).
 
-The cache identity (:class:`ModelExpertCacheIdentity`) names the model, the checkpoint, the dims, the dtype and this
-module's own sources, so the two dtypes (and two models) never share a key or a directory, and nothing here is part of
-the reference model's identity.
+The packed layout's DRAM transaction (:func:`layout_tiles_per_txn`) is the op's shape rule, except bf4 at the 2048 / 512
+expert on the 8-bank ring: there 16-tile transactions leave no K padding (the shape's 14 pad gate/up K 64 -> 70 and
+down K 16 -> 21 tiles, +16.7 % bytes), and every call passes ``weight_tiles_per_txn=16`` (:func:`moe_compute_kwargs`).
+The loaded tt-metal must take what the layout and dtype need (:func:`require_op_support`, via the op's
+``moe_compute_capabilities``): an older build would read these weights wrong without an error.
+
+The cache identity (:class:`ModelExpertCacheIdentity`) names the model, the checkpoint, the dims, the dtype, the
+layout's transaction and this module's own sources, so the two dtypes, two layouts (and two models) never share a key
+or a directory, and nothing here is part of the reference model's identity.
 
 Layout (as ``bf4_pack``, generalized): ``<root>/expert-model-groups/<key>/<namespace>/layer-NN/{w0_w1,w2}.tensorbin``
 plus ``record.json``. Each tensorbin holds ``groups`` shards; shard ``g`` is the per-device packed tensor
@@ -96,31 +102,74 @@ def expert_dtype_from_env(environ=None) -> ExpertDtype:
     return EXPERT_DTYPES[value]
 
 
-def require_op_support(expert_dtype: ExpertDtype, tp_size: int) -> None:
-    """Refuse a dtype this model and width cannot serve. ``moe_compute`` takes BFLOAT8_B expert weights at this rev
-    (the op and the model ship together, so there is no probe); bf8 is refused at the reference dims (their cache
-    and programs are BF4 only) and at TP4 (no 128-expert group layout for this cache there)."""
+# What the loaded moe_compute must take (``ttnn.experimental.moe_compute_capabilities``): BFLOAT8_B expert weights, and
+# the weight_tiles_per_txn argument of a layout other than the shape's. A build without the query has neither. Older
+# builds take both weights without an error and compute garbage (a BFLOAT8_B cache on a build before the op took
+# BFLOAT8_B served garbage from the first token, 2026-12-08), so the model refuses them at startup instead.
+OP_CAPABILITY_BF8 = "expert_weights_bfloat8_b"
+OP_CAPABILITY_TILES_PER_TXN = "weight_tiles_per_txn"
 
-    if expert_dtype.name == DEFAULT_EXPERT_DTYPE:
-        return
+
+class MoEComputeBuildError(RuntimeError):
+    """The loaded tt-metal's moe_compute lacks what this model's expert layout or dtype needs."""
+
+
+def moe_compute_capabilities() -> frozenset[str]:
+    """The loaded tt-metal's ``moe_compute`` capabilities (empty for a build without the query)."""
+
+    query = getattr(getattr(ttnn, "experimental", None), "moe_compute_capabilities", None)
+    return frozenset() if query is None else frozenset(query())
+
+
+def required_op_capabilities(expert_dtype: ExpertDtype, ring_size: int) -> tuple[str, ...]:
+    """The ``moe_compute`` capabilities this model's experts of ``expert_dtype`` need on a ``ring_size``-bank die."""
+
     if DIMS.manifest.reference_dims:
-        raise UnsupportedModelDims(
-            f"{EXPERT_DTYPE_ENV}={expert_dtype.name}: {DIMS.manifest.display_name} serves its BF4 expert cache only"
+        return ()  # the reference model's bf4 layout and call are the op's first form
+    needed = []
+    if expert_dtype.name == "bf8":
+        needed.append(OP_CAPABILITY_BF8)
+    if layout_tiles_per_txn(expert_dtype, ring_size) != shape_tiles_per_txn(ring_size):
+        needed.append(OP_CAPABILITY_TILES_PER_TXN)
+    return tuple(needed)
+
+
+def require_op_support(expert_dtype: ExpertDtype, tp_size: int, *, ring_size: int) -> None:
+    """Refuse a dtype this model and width cannot serve, and a tt-metal build whose ``moe_compute`` lacks what the
+    dtype and the packed layout need (:func:`required_op_capabilities`). bf8 is refused at the reference dims (their
+    cache and programs are BF4 only) and at TP4 (no 128-expert group layout for this cache there)."""
+
+    if expert_dtype.name != DEFAULT_EXPERT_DTYPE:
+        if DIMS.manifest.reference_dims:
+            raise UnsupportedModelDims(
+                f"{EXPERT_DTYPE_ENV}={expert_dtype.name}: {DIMS.manifest.display_name} serves its BF4 expert cache only"
+            )
+        if tp_size == 4:
+            raise UnsupportedModelDims(
+                f"{EXPERT_DTYPE_ENV}={expert_dtype.name} at TP4: {DIMS.manifest.display_name}'s BF8 experts serve TP1 "
+                "and TP2 only"
+            )
+    missing = [name for name in required_op_capabilities(expert_dtype, ring_size) if name not in moe_compute_capabilities()]
+    if missing:
+        raise MoEComputeBuildError(
+            f"{DIMS.manifest.display_name} {expert_dtype.name} experts (packed with {layout_tiles_per_txn(expert_dtype, ring_size)}"
+            f"-tile transactions on the {ring_size}-bank ring) need moe_compute capabilities {missing}, which the loaded "
+            f"tt-metal ({Path(ttnn.__file__).resolve().parents[1]}) lacks: an older build would compute garbage from "
+            "these weights without an error. Build tt-metal from this checkout's revision and point TT_METAL_HOME / "
+            "TT_METAL_RUNTIME_ROOT / PYTHONPATH at it."
         )
-    if tp_size == 4:
-        raise UnsupportedModelDims(
-            f"{EXPERT_DTYPE_ENV}={expert_dtype.name} at TP4: {DIMS.manifest.display_name}'s BF8 experts serve TP1 and "
-            "TP2 only"
-        )
 
 
-def moe_compute_kwargs(expert_dtype: ExpertDtype) -> dict[str, Any]:
-    """The ``moe_compute`` keyword arguments of the dtype: none for bf4 (the op's LoFi default, so the call is the
-    reference model's), ``math_fidelity=HiFi2`` for bf8."""
+def moe_compute_kwargs(expert_dtype: ExpertDtype, *, ring_size: int) -> dict[str, Any]:
+    """The ``moe_compute`` keyword arguments of the dtype and its packed layout: ``math_fidelity=HiFi2`` for bf8 (none
+    for bf4: the op's LoFi default, as the reference model's call), and ``weight_tiles_per_txn`` where the layout's
+    transaction is not the op's shape rule (:func:`layout_tiles_per_txn`)."""
 
-    if expert_dtype.math_fidelity is None:
-        return {}
-    return {"math_fidelity": getattr(ttnn.MathFidelity, expert_dtype.math_fidelity)}
+    kwargs: dict[str, Any] = {}
+    if expert_dtype.math_fidelity is not None:
+        kwargs["math_fidelity"] = getattr(ttnn.MathFidelity, expert_dtype.math_fidelity)
+    kwargs.update(layout_kwargs(expert_dtype, ring_size))
+    return kwargs
 
 
 # ---------------------------------------------------------------- the model's routed shape
@@ -183,19 +232,77 @@ def converter_source_identity() -> tuple[tuple[str, str], ...]:
     return tuple(sorted(identity))
 
 
+# ---------------------------------------------------------------- the packed layout's transaction
+
+# moe_compute reads each expert's packed weights in blocks of 2 DRAM transactions of tiles_per_txn tiles (block height
+# tiles_per_txn / 2 K rows), so K is padded to whole blocks. The op's shape rule (moe_compute_utils._tiles_per_txn) gives
+# 14 tiles at the 2048 / 512 expert: blocks of 7 K rows pad gate/up K 64 -> 70 and down K 16 -> 21 (+16.7 % bytes).
+# 16-tile transactions (blocks of 8 rows) divide both: no padding. The op takes them as weight_tiles_per_txn=16 in
+# BFLOAT4_B (9,216 B); 16 BFLOAT8_B tiles (17,408 B) exceed one 16 KB NoC packet, so bf8 keeps the shape's 14.
+PADDING_FREE_TILES_PER_TXN = 16
+# (hidden tiles, intermediate tiles, ring size) whose layout takes PADDING_FREE_TILES_PER_TXN where it fits a packet
+PADDING_FREE_SHAPES = frozenset({(64, 16, 8)})
+NOC_PACKET_BYTES = 16384  # Blackhole
+
+
+def _expert_tiles(hidden_size: int | None, intermediate_size: int | None) -> tuple[int, int]:
+    hidden_size = HIDDEN_SIZE if hidden_size is None else hidden_size
+    intermediate_size = INTERMEDIATE_SIZE if intermediate_size is None else intermediate_size
+    if hidden_size % TILE or intermediate_size % TILE:
+        raise UnsupportedModelDims(f"expert shape {hidden_size} x {intermediate_size} is not whole tiles")
+    return hidden_size // TILE, intermediate_size // TILE
+
+
+def shape_tiles_per_txn(ring_size: int, *, hidden_size: int | None = None, intermediate_size: int | None = None) -> int:
+    """The op's shape rule at this expert shape (the transaction ``moe_compute`` takes without an argument)."""
+
+    hidden_tiles, intermediate_tiles = _expert_tiles(hidden_size, intermediate_size)
+    return _tiles_per_txn(hidden_tiles, intermediate_tiles, False, ring_size)
+
+
+def layout_tiles_per_txn(
+    expert_dtype: ExpertDtype, ring_size: int, *, hidden_size: int | None = None, intermediate_size: int | None = None
+) -> int:
+    """The DRAM transaction (tiles) this model packs ``expert_dtype`` experts with on a ``ring_size``-bank die:
+    ``PADDING_FREE_TILES_PER_TXN`` at a padding-free shape where it fits one NoC packet, else the op's shape rule."""
+
+    hidden_tiles, intermediate_tiles = _expert_tiles(hidden_size, intermediate_size)
+    if (hidden_tiles, intermediate_tiles, ring_size) in PADDING_FREE_SHAPES and (
+        PADDING_FREE_TILES_PER_TXN * expert_dtype.tile_bytes <= NOC_PACKET_BYTES
+    ):
+        return PADDING_FREE_TILES_PER_TXN
+    return _tiles_per_txn(hidden_tiles, intermediate_tiles, False, ring_size)
+
+
+def layout_kwargs(expert_dtype: ExpertDtype, ring_size: int) -> dict[str, int]:
+    """``{"weight_tiles_per_txn": n}`` for ``moe_compute`` and ``get_weight_mem_configs`` where the layout's
+    transaction is not the shape's; none where it is (the call is the op's first form)."""
+
+    tiles_per_txn = layout_tiles_per_txn(expert_dtype, ring_size)
+    return {} if tiles_per_txn == shape_tiles_per_txn(ring_size) else {"weight_tiles_per_txn": tiles_per_txn}
+
+
 # ---------------------------------------------------------------- packed shapes and bytes
 
 
-def packed_block_dims(*, ring_size: int, hidden_size: int = HIDDEN_SIZE, intermediate_size: int = INTERMEDIATE_SIZE):
-    """``(blocks, rows per block)`` of each packed tensor: ``bf4_pack.packed_block_dims`` at the given expert shape
-    (at 2560 / 640 it is that function's result)."""
+def packed_block_dims(
+    *,
+    ring_size: int,
+    expert_dtype: ExpertDtype,
+    hidden_size: int = HIDDEN_SIZE,
+    intermediate_size: int = INTERMEDIATE_SIZE,
+):
+    """``(blocks, rows per block)`` of each packed tensor in ``expert_dtype``'s layout (:func:`layout_tiles_per_txn`):
+    ``bf4_pack.packed_block_dims`` at the given expert shape (at 2560 / 640 it is that function's result)."""
 
     if ring_size not in BLACKHOLE_RING_SIZES:
         raise ValueError(f"unsupported Blackhole ring size {ring_size}")
     if hidden_size % TILE or intermediate_size % TILE:
         raise UnsupportedModelDims(f"expert shape {hidden_size} x {intermediate_size} is not whole tiles")
     hidden_tiles, intermediate_tiles = hidden_size // TILE, intermediate_size // TILE
-    tiles_per_txn = _tiles_per_txn(hidden_tiles, intermediate_tiles, False, ring_size)
+    tiles_per_txn = layout_tiles_per_txn(
+        expert_dtype, ring_size, hidden_size=hidden_size, intermediate_size=intermediate_size
+    )
     block_tiles_h = _block_tiles_h(tiles_per_txn)
     block_rows = block_tiles_h * TILE
     w0_w1 = _w0_w1_compact_layout(hidden_tiles, intermediate_tiles, ring_size, ring_size, tiles_per_txn)
@@ -210,10 +317,13 @@ def packed_block_dims(*, ring_size: int, hidden_size: int = HIDDEN_SIZE, interme
     return {"w0_w1": w0_w1_dims, "w2": w2_dims}
 
 
-def slot_shapes(*, ring_size: int, experts: int = GROUP_EXPERTS, **shape) -> dict[str, tuple[int, ...]]:
-    """Per tensor, an ``experts``-expert weight slot's per-device shape ``(ring, 1, experts, blocks, rows, 128)``."""
+def slot_shapes(
+    *, ring_size: int, expert_dtype: ExpertDtype, experts: int = GROUP_EXPERTS, **shape
+) -> dict[str, tuple[int, ...]]:
+    """Per tensor, an ``experts``-expert weight slot's per-device shape ``(ring, 1, experts, blocks, rows, 128)`` in
+    ``expert_dtype``'s layout."""
 
-    dims = packed_block_dims(ring_size=ring_size, **shape)
+    dims = packed_block_dims(ring_size=ring_size, expert_dtype=expert_dtype, **shape)
     return {name: (ring_size, 1, experts, *dims[name], 4 * TILE) for name in TENSOR_NAMES}
 
 
@@ -227,7 +337,10 @@ def shard_bytes(shape: tuple[int, ...], expert_dtype: ExpertDtype) -> int:
 def group_bytes_per_device(expert_dtype: ExpertDtype, *, ring_size: int = 8) -> int:
     """One 128-expert group's packed bytes (w0_w1 + w2) on one device."""
 
-    return sum(shard_bytes(shape, expert_dtype) for shape in slot_shapes(ring_size=ring_size).values())
+    return sum(
+        shard_bytes(shape, expert_dtype)
+        for shape in slot_shapes(ring_size=ring_size, expert_dtype=expert_dtype).values()
+    )
 
 
 def pack_group(gate_up: torch.Tensor, down: torch.Tensor, *, ring_size: int, expert_dtype: ExpertDtype):
@@ -241,14 +354,19 @@ def pack_group(gate_up: torch.Tensor, down: torch.Tensor, *, ring_size: int, exp
     if tuple(down.shape) != (experts, hidden, intermediate) or down.dtype != torch.bfloat16:
         raise ValueError(f"down must be BF16 [{experts}, {hidden}, {intermediate}], got {tuple(down.shape)}")
     w01_map, w2_map = bf4_pack.ring_shard_maps(hidden, intermediate, ring_size)
+    tiles_per_txn = layout_tiles_per_txn(expert_dtype, ring_size, hidden_size=hidden, intermediate_size=intermediate)
     gate_up_t = gate_up.transpose(1, 2).unsqueeze(0).contiguous()
     gate, up = torch.split(gate_up_t, intermediate, dim=-1)
-    prepared_w01 = prepare_w0_w1_tensor_for_moe_compute(gate, up, 1, experts, hidden, intermediate, w01_map)
+    prepared_w01 = prepare_w0_w1_tensor_for_moe_compute(
+        gate, up, 1, experts, hidden, intermediate, w01_map, tiles_per_txn=tiles_per_txn
+    )
     del gate_up_t, gate, up
     down_t = down.transpose(1, 2).unsqueeze(0).contiguous()
-    prepared_w2 = prepare_w2_tensor_for_moe_compute(down_t, 1, experts, intermediate, hidden, w2_map, w01_map)
+    prepared_w2 = prepare_w2_tensor_for_moe_compute(
+        down_t, 1, experts, intermediate, hidden, w2_map, w01_map, tiles_per_txn=tiles_per_txn
+    )
     del down_t
-    shapes = slot_shapes(ring_size=ring_size)
+    shapes = slot_shapes(ring_size=ring_size, expert_dtype=expert_dtype)
     packed = {}
     for name, prepared in (("w0_w1", prepared_w01), ("w2", prepared_w2)):
         if tuple(prepared.shape) != shapes[name] or prepared.dtype != torch.bfloat16:
@@ -264,7 +382,7 @@ def validate_tensorbin(path: Path, *, name: str, ring_size: int, expert_dtype: E
         header_size = int.from_bytes(stream.read(TENSORBIN_PREFIX_BYTES), "little")
         size = os.fstat(stream.fileno()).st_size
     data_offset = TENSORBIN_PREFIX_BYTES + header_size
-    expected = shards * shard_bytes(slot_shapes(ring_size=ring_size)[name], expert_dtype)
+    expected = shards * shard_bytes(slot_shapes(ring_size=ring_size, expert_dtype=expert_dtype)[name], expert_dtype)
     if header_size <= 0 or header_size > (1 << 20) or data_offset % TENSORBIN_DATA_ALIGNMENT:
         raise RuntimeError(f"{path}: tensorbin header size {header_size} is invalid or misaligned")
     if size - data_offset != expected:
@@ -275,7 +393,7 @@ def validate_tensorbin(path: Path, *, name: str, ring_size: int, expert_dtype: E
 def write_tensorbin(path: Path, host_shards: list, *, name: str, ring_size: int, expert_dtype: ExpertDtype) -> int:
     """Write the group shards of tensor ``name`` as one tensorbin (atomically); return its data offset."""
 
-    expected_shape = slot_shapes(ring_size=ring_size)[name]
+    expected_shape = slot_shapes(ring_size=ring_size, expert_dtype=expert_dtype)[name]
     for shard in host_shards:
         if (
             tuple(shard.shape) != expected_shape
@@ -305,7 +423,8 @@ def write_tensorbin(path: Path, host_shards: list, *, name: str, ring_size: int,
 
 @dataclass(frozen=True)
 class ModelExpertCacheIdentity:
-    """What the cache's bytes depend on: model, checkpoint, routed shape, dtype, converter sources, ring size."""
+    """What the cache's bytes depend on: model, checkpoint, routed shape, dtype, the packed layout's DRAM transaction
+    (``tiles_per_txn``: a cache of one layout never loads for another), converter sources, ring size."""
 
     model: str
     checkpoint_revision: str
@@ -319,6 +438,7 @@ class ModelExpertCacheIdentity:
     experts_per_group: int
     hidden_size: int
     intermediate_size: int
+    tiles_per_txn: int
     layout: str = "TILE"
     format: str = CACHE_FORMAT
     format_version: int = CACHE_FORMAT_VERSION
@@ -328,6 +448,8 @@ class ModelExpertCacheIdentity:
             raise ValueError(f"Blackhole ring size must be one of {BLACKHOLE_RING_SIZES}, got {self.ring_size!r}")
         if self.expert_dtype not in EXPERT_DTYPES:
             raise ValueError(f"expert dtype must be one of {sorted(EXPERT_DTYPES)}, got {self.expert_dtype!r}")
+        if type(self.tiles_per_txn) is not int or self.tiles_per_txn <= 0:
+            raise ValueError(f"tiles_per_txn must be a positive int, got {self.tiles_per_txn!r}")
         sources = self.converter_sources
         if not sources or [s[0] for s in sources] != sorted({s[0] for s in sources}):
             raise ValueError("the converter sources must be sorted, distinct (path, sha256) pairs")
@@ -350,6 +472,7 @@ class ModelExpertCacheIdentity:
             experts_per_group=GROUP_EXPERTS,
             hidden_size=HIDDEN_SIZE,
             intermediate_size=INTERMEDIATE_SIZE,
+            tiles_per_txn=layout_tiles_per_txn(expert_dtype, ring_size),
         )
 
     def is_current(self) -> bool:
@@ -403,6 +526,12 @@ class ModelExpertCache:
             raise ValueError(f"cache identity is for {identity.model!r}, the active model is {DIMS.manifest.key!r}")
         self.identity = identity
         self.expert_dtype = EXPERT_DTYPES[identity.expert_dtype]
+        layout = layout_tiles_per_txn(self.expert_dtype, identity.ring_size)
+        if identity.tiles_per_txn != layout:
+            raise ValueError(
+                f"cache identity packs {identity.tiles_per_txn}-tile transactions, this runtime's {identity.expert_dtype} "
+                f"layout on the {identity.ring_size}-bank ring is {layout}"
+            )
         self.shards = identity.groups
         self.root = Path(root).resolve() / CACHE_DIRECTORY / identity.key
         self._records: dict[tuple[str, int], ModelExpertRecord] = {}
@@ -411,7 +540,7 @@ class ModelExpertCache:
         self._identity_checked = False
 
     def shard_shapes(self) -> dict[str, tuple[int, ...]]:
-        return slot_shapes(ring_size=self.identity.ring_size)
+        return slot_shapes(ring_size=self.identity.ring_size, expert_dtype=self.expert_dtype)
 
     def shard_bytes(self) -> dict[str, int]:
         return {name: shard_bytes(shape, self.expert_dtype) for name, shape in self.shard_shapes().items()}
@@ -684,7 +813,9 @@ def slot_device_shards(tp_size: int, slot: int, experts: int = GROUP_EXPERTS) ->
     return tuple(device * slots + slot for device in range(tp_size))
 
 
-def weight_memory_configs(mesh_device, experts: int = GROUP_EXPERTS):
+def weight_memory_configs(mesh_device, expert_dtype: ExpertDtype, experts: int = GROUP_EXPERTS):
+    from models.demos.blackhole.qwen38_flash_next.ttnn.bf4 import live_ring_size
+
     return ttnn.experimental.get_weight_mem_configs(
         mesh_device,
         num_layers=1,
@@ -692,6 +823,7 @@ def weight_memory_configs(mesh_device, experts: int = GROUP_EXPERTS):
         hidden_size=HIDDEN_SIZE,
         intermediate_size=INTERMEDIATE_SIZE,
         has_bias=False,
+        **layout_kwargs(expert_dtype, live_ring_size(mesh_device)),
     )
 
 
@@ -702,8 +834,8 @@ def allocate_slots(mesh_device, mesh_contract, expert_dtype: ExpertDtype, *, exp
     from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import TensorPlacement
 
     tp_size = int(mesh_device.shape[1])
-    shapes = slot_shapes(ring_size=live_ring_size(mesh_device), experts=experts)
-    configs = weight_memory_configs(mesh_device, experts)
+    shapes = slot_shapes(ring_size=live_ring_size(mesh_device), expert_dtype=expert_dtype, experts=experts)
+    configs = weight_memory_configs(mesh_device, expert_dtype, experts)
     slots: dict[str, list[Any]] = {"w0_w1": [], "w2": []}
     try:
         for _slot in range(slots_per_device(tp_size, experts)):

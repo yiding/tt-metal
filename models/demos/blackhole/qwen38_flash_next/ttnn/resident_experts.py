@@ -256,7 +256,7 @@ class Qwen38ResidentExperts(hybrid.Qwen38HybridExperts):
                 f"{DIMS.manifest.display_name}: the all-resident experts serve TP{RESIDENT_TP_SIZES}, not TP{TP_SIZE}"
             )
         refuse_offload()
-        model_experts.require_op_support(cache.expert_dtype, TP_SIZE)
+        model_experts.require_op_support(cache.expert_dtype, TP_SIZE, ring_size=cache.identity.ring_size)
         self.cache = cache
         self.mesh_device = mesh_device
         self.mesh_contract = mesh_contract
@@ -438,7 +438,10 @@ def resident_expert_backend(builder) -> tuple[None, Qwen38ResidentExperts]:
 
     from models.demos.blackhole.qwen38_flash_next.ttnn.bf4 import live_ring_size
 
-    cache = model_experts.model_expert_cache(builder.cache_roots.routed_bf4.parent, live_ring_size(builder.mesh_device))
+    ring_size = live_ring_size(builder.mesh_device)
+    # before the cache lookup: a build that cannot read this dtype's layout is refused by name, not as a missing cache
+    model_experts.require_op_support(model_experts.expert_dtype_from_env(), TP_SIZE, ring_size=ring_size)
+    cache = model_experts.model_expert_cache(builder.cache_roots.routed_bf4.parent, ring_size)
     missing = cache.missing_layers()
     if missing:
         raise RuntimeError(

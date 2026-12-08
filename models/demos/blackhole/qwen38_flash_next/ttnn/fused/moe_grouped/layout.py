@@ -4,8 +4,9 @@
 """Where the grouped GEMM's cores find their expert weights in moe_compute's BF4 ring layout (no device).
 
 One expert is ``RING`` bank runs per tensor (``bf4_pack`` / moe_compute's packer): at the first model W0/W1 400 tiles
-and W2 200 tiles per run on the 8-bank Blackhole layout; at the second (hidden 2048, intermediate 512) 280 and 168
-tiles, each run ending in zero pad tiles (moe_compute's K padding) that no group reads. The packer's own tile map
+and W2 200 tiles per run on the 8-bank Blackhole layout; at the second (hidden 2048, intermediate 512, the padding-free
+16-tile layout of ``model_experts.layout_tiles_per_txn``) 256 and 128 tiles. Runs of a padded layout end in zero pad
+tiles (moe_compute's K padding) that no group reads. The packer's own tile map
 (``bf4.expert_tile_luts`` at the first model, the same walk at the model's expert shape otherwise) gives every stored
 tile's (matrix, k tile, n tile); from it this module reads back the stored groups:
 
@@ -51,12 +52,16 @@ def _packed_luts(ring: int) -> dict:
 
     from models.demos.blackhole.qwen38_flash_next.ttnn import bf4_pack
     from models.demos.blackhole.qwen38_flash_next.ttnn.model_experts import (
+        EXPERT_DTYPES,
+        layout_tiles_per_txn,
         prepare_w0_w1_tensor_for_moe_compute,
         prepare_w2_tensor_for_moe_compute,
     )
 
     hidden, inter = DIMS.hidden_size, DIMS.expert_intermediate_size
     w01_map, w2_map = bf4_pack.ring_shard_maps(hidden, inter, ring)
+    # the BF4 cache's layout (model_experts.layout_tiles_per_txn: padding-free 16-tile transactions at 2048 / 512)
+    txn = layout_tiles_per_txn(EXPERT_DTYPES["bf4"], ring, hidden_size=hidden, intermediate_size=inter)
 
     def coded(rows: int, cols: int, matrix: int):
         kt = torch.arange(rows // TILE).repeat_interleave(TILE).view(rows, 1)
@@ -65,9 +70,11 @@ def _packed_luts(ring: int) -> dict:
 
     packed = {
         "w0_w1": prepare_w0_w1_tensor_for_moe_compute(
-            coded(hidden, inter, GATE), coded(hidden, inter, UP), 1, 1, hidden, inter, w01_map
+            coded(hidden, inter, GATE), coded(hidden, inter, UP), 1, 1, hidden, inter, w01_map, tiles_per_txn=txn
         ),
-        "w2": prepare_w2_tensor_for_moe_compute(coded(inter, hidden, DOWN), 1, 1, inter, hidden, w2_map, w01_map),
+        "w2": prepare_w2_tensor_for_moe_compute(
+            coded(inter, hidden, DOWN), 1, 1, inter, hidden, w2_map, w01_map, tiles_per_txn=txn
+        ),
     }
     luts = {}
     for name, tensor in packed.items():

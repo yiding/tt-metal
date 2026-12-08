@@ -3,8 +3,9 @@
 
 """No-device contracts of the dims-parameterized routed-expert cache (``ttnn/model_experts.py``) and the all-resident
 experts (``ttnn/resident_experts.py``): packed shapes and bytes per dtype (equal to ``bf4_pack``'s at the reference
-dims), the cache identity (model and dtype keyed, the reference converter's sources outside it), the dtype option and
-its ``moe_compute`` fidelity, the experts-per-call cap, the all-resident plan and its refused switches.
+dims), the cache identity (model, dtype and layout keyed, the reference converter's sources outside it), the dtype option and
+its ``moe_compute`` arguments, the padding-free bf4 layout and the op-capability guard, the experts-per-call cap, the
+all-resident plan and its refused switches.
 
 With ``TT_METAL_SIMULATOR`` set (ttnn's host block-float encoders need a MetalContext; the simulator gives one without
 the cards), one synthetic 128-expert group at the 2048 / 512 expert shape is packed and written in both dtypes and
@@ -29,7 +30,7 @@ SMALL = {"hidden_size": 2048, "intermediate_size": 512}  # the second model's ro
 
 @pytest.mark.parametrize("ring_size", [7, 8])
 def test_reference_shape_packs_exactly_as_bf4_pack(ring_size):
-    shapes = model_experts.slot_shapes(ring_size=ring_size, hidden_size=2560, intermediate_size=640)
+    shapes = model_experts.slot_shapes(ring_size=ring_size, expert_dtype=BF4, hidden_size=2560, intermediate_size=640)
     assert shapes == bf4_pack.group_shard_shapes(ring_size=ring_size)
     assert {name: model_experts.shard_bytes(shape, BF4) for name, shape in shapes.items()} == (
         bf4_pack.group_shard_bytes(ring_size=ring_size)
@@ -37,16 +38,34 @@ def test_reference_shape_packs_exactly_as_bf4_pack(ring_size):
 
 
 def test_small_expert_shapes_and_bytes_per_dtype():
-    shapes = model_experts.slot_shapes(ring_size=8, **SMALL)
-    assert shapes == {"w0_w1": (8, 1, 128, 1, 2240, 128), "w2": (8, 1, 128, 2, 672, 128)}
-    assert model_experts.slot_shapes(ring_size=7, **SMALL) == {
-        "w0_w1": (7, 1, 128, 12, 224, 128),
-        "w2": (7, 1, 128, 3, 672, 128),
-    }
-    # bf4 576 B / bf8 1088 B per tile; the packer pads K to whole 14-tile blocks (70 rows of tiles for 64)
-    assert sum(model_experts.shard_bytes(shape, BF4) for shape in shapes.values()) == 264_241_152
-    assert sum(model_experts.shard_bytes(shape, BF8) for shape in shapes.values()) == 499_122_176
+    # bf4 on the 8-bank ring: 16-tile transactions, blocks of 8 K rows, no padding (gate/up K 64, down K 16):
+    # W0/W1 one bank piece of 8 blocks x 256 rows per expert, W2 2 a2a iterations x 16 K tiles
+    bf4 = model_experts.slot_shapes(ring_size=8, expert_dtype=BF4, **SMALL)
+    assert bf4 == {"w0_w1": (8, 1, 128, 8, 256, 128), "w2": (8, 1, 128, 2, 512, 128)}
+    # bf8 (16 bf8 tiles exceed a 16 KB packet) keeps the op's 14-tile shape rule: K padded to whole blocks of 7 rows
+    # (70 rows of tiles for 64, 21 for 16)
+    bf8 = model_experts.slot_shapes(ring_size=8, expert_dtype=BF8, **SMALL)
+    assert bf8 == {"w0_w1": (8, 1, 128, 1, 2240, 128), "w2": (8, 1, 128, 2, 672, 128)}
+    for dtype in (BF4, BF8):  # the 7-bank ring keeps the shape rule
+        assert model_experts.slot_shapes(ring_size=7, expert_dtype=dtype, **SMALL) == {
+            "w0_w1": (7, 1, 128, 12, 224, 128),
+            "w2": (7, 1, 128, 3, 672, 128),
+        }
+    # bf4 576 B / bf8 1088 B per tile: bf4 is 64 x (2 x 16) + 16 x 64 = 3,072 tiles per expert, 14.3 % under the
+    # padded 3,584 (264,241,152 B per group)
+    assert sum(model_experts.shard_bytes(shape, BF4) for shape in bf4.values()) == 226_492_416
+    assert sum(model_experts.shard_bytes(shape, BF8) for shape in bf8.values()) == 499_122_176
     assert (BF4.tile_bytes, BF8.tile_bytes) == (576, 1088)
+
+
+def test_layout_transaction_per_dtype_and_ring():
+    small = {"hidden_size": 2048, "intermediate_size": 512}
+    assert model_experts.layout_tiles_per_txn(BF4, 8, **small) == model_experts.PADDING_FREE_TILES_PER_TXN == 16
+    assert model_experts.layout_tiles_per_txn(BF8, 8, **small) == 14  # 16 x 1088 B > 16 KB
+    assert model_experts.layout_tiles_per_txn(BF4, 7, **small) == 14
+    assert model_experts.shape_tiles_per_txn(8, **small) == 14
+    # the reference expert keeps its padding-free 20-tile shape rule
+    assert model_experts.layout_tiles_per_txn(BF4, 8, hidden_size=2560, intermediate_size=640) == 20
 
 
 def test_dtype_option_and_fidelity(monkeypatch):
@@ -60,14 +79,28 @@ def test_dtype_option_and_fidelity(monkeypatch):
         assert model_experts.expert_dtype_from_env({model_experts.EXPERT_DTYPE_ENV: "BF8"}) is BF8
     import ttnn
 
-    assert model_experts.moe_compute_kwargs(BF4) == {}
-    assert model_experts.moe_compute_kwargs(BF8) == {"math_fidelity": ttnn.MathFidelity.HiFi2}
+    # the call names the layout's transaction where it is not the op's shape rule (bf4 at 2048 / 512 on 8 banks)
+    padding_free = model_experts.layout_tiles_per_txn(BF4, 8) != model_experts.shape_tiles_per_txn(8)
+    assert padding_free == (not DIMS.manifest.reference_dims and (DIMS.hidden_size, DIMS.expert_intermediate_size) == (2048, 512))
+    bf4_kwargs = {"weight_tiles_per_txn": 16} if padding_free else {}
+    assert model_experts.moe_compute_kwargs(BF4, ring_size=8) == bf4_kwargs
+    assert model_experts.moe_compute_kwargs(BF4, ring_size=7) == {}
+    assert model_experts.moe_compute_kwargs(BF8, ring_size=8) == {"math_fidelity": ttnn.MathFidelity.HiFi2}
 
     class Slot:
-        def __init__(self, dtype):
+        def __init__(self, dtype, ring_size=8):
             self.dtype = dtype
+            self.shape = (ring_size, 1, 128, 1, 256, 128)
 
-    assert moe_module.routed_fidelity_kwargs(Slot(ttnn.bfloat4_b)) == {}
+    assert moe_module.routed_fidelity_kwargs(Slot(ttnn.bfloat4_b)) == ({} if DIMS.manifest.reference_dims else bf4_kwargs)
+    assert moe_module.routed_fidelity_kwargs(Slot(ttnn.bfloat4_b, ring_size=7)) == {}
+    # the MoE layer's expected slot memory configs follow the run's dtype layout (as the cache's slots do)
+    for name, kwargs in (("bf4", bf4_kwargs), ("bf8", {})):
+        monkeypatch.setenv(model_experts.EXPERT_DTYPE_ENV, name)
+        if DIMS.manifest.reference_dims and name == "bf8":
+            continue
+        assert moe_module._memory_config_layout_kwargs(8) == kwargs
+        assert moe_module._memory_config_layout_kwargs(7) == {}
     # the reference dims take BFLOAT4_B only (the dtype check refuses BFLOAT8_B there): their call stays unchanged
     bf8_kwargs = {} if DIMS.manifest.reference_dims else {"math_fidelity": ttnn.MathFidelity.HiFi2}
     assert moe_module.routed_fidelity_kwargs(Slot(ttnn.bfloat8_b)) == bf8_kwargs
@@ -75,18 +108,64 @@ def test_dtype_option_and_fidelity(monkeypatch):
     assert (ttnn.bfloat8_b in moe_module.ROUTED_EXPERT_DTYPES) == (not DIMS.manifest.reference_dims)
 
 
-def test_bf8_refused_at_the_reference_dims_and_tp4():
+ALL_OP_CAPABILITIES = frozenset({model_experts.OP_CAPABILITY_BF8, model_experts.OP_CAPABILITY_TILES_PER_TXN})
+
+
+def test_bf8_refused_at_the_reference_dims_and_tp4(monkeypatch):
+    monkeypatch.setattr(model_experts, "moe_compute_capabilities", lambda: ALL_OP_CAPABILITIES)
     for tp in (1, 2, 4):
-        model_experts.require_op_support(BF4, tp)
+        model_experts.require_op_support(BF4, tp, ring_size=8)
     if DIMS.manifest.reference_dims:
         for tp in (1, 2, 4):
             with pytest.raises(UnsupportedModelDims, match="cache only"):  # allow-pytest.raises: loud refusal
-                model_experts.require_op_support(BF8, tp)
+                model_experts.require_op_support(BF8, tp, ring_size=8)
     else:
-        model_experts.require_op_support(BF8, 1)
-        model_experts.require_op_support(BF8, 2)
+        model_experts.require_op_support(BF8, 1, ring_size=8)
+        model_experts.require_op_support(BF8, 2, ring_size=8)
         with pytest.raises(UnsupportedModelDims, match="TP4"):  # allow-pytest.raises: loud refusal
-            model_experts.require_op_support(BF8, 4)
+            model_experts.require_op_support(BF8, 4, ring_size=8)
+
+
+@pytest.mark.parametrize(
+    "available",
+    [frozenset(), frozenset({model_experts.OP_CAPABILITY_BF8}), ALL_OP_CAPABILITIES],
+    ids=["first-form", "bf8-only", "all"],
+)
+def test_op_capability_guard(monkeypatch, available):
+    """A tt-metal build whose moe_compute lacks what the dtype or the packed layout needs is refused by name (an older
+    build reads both without an error and computes garbage)."""
+
+    monkeypatch.setattr(model_experts, "moe_compute_capabilities", lambda: available)
+    cases = ((BF4, 8), (BF4, 7), (BF8, 8), (BF8, 7))
+    for expert_dtype, ring_size in cases:
+        needed = model_experts.required_op_capabilities(expert_dtype, ring_size)
+        if DIMS.manifest.reference_dims:
+            assert needed == ()
+            if expert_dtype is BF8:
+                continue  # refused as a dtype (test above)
+        elif expert_dtype is BF8:
+            assert needed == (model_experts.OP_CAPABILITY_BF8,)
+        else:
+            padding_free = model_experts.layout_tiles_per_txn(BF4, ring_size) == 16
+            assert needed == ((model_experts.OP_CAPABILITY_TILES_PER_TXN,) if padding_free else ())
+        if set(needed) <= available:
+            model_experts.require_op_support(expert_dtype, 2, ring_size=ring_size)
+        else:
+            with pytest.raises(model_experts.MoEComputeBuildError, match="lacks"):  # allow-pytest.raises: loud refusal
+                model_experts.require_op_support(expert_dtype, 2, ring_size=ring_size)
+
+
+def test_op_capabilities_of_the_loaded_build():
+    """This revision's moe_compute reports both capabilities; a build without the query reports none (refused wherever
+    the model needs one)."""
+
+    import ttnn
+
+    query = getattr(ttnn.experimental, "moe_compute_capabilities", None)
+    if query is None:
+        assert model_experts.moe_compute_capabilities() == frozenset()
+        pytest.skip(f"the loaded ttnn ({ttnn.__file__}) predates moe_compute_capabilities")
+    assert model_experts.moe_compute_capabilities() == ALL_OP_CAPABILITIES
 
 
 def test_identity_keyed_by_model_and_dtype_outside_the_reference_converter():
@@ -103,6 +182,13 @@ def test_identity_keyed_by_model_and_dtype_outside_the_reference_converter():
     assert any(path.endswith("bfloat8.cpp") for path in sources)
     other = dict(four.__dict__, model="another-model")
     assert model_experts.ModelExpertCacheIdentity(**other).key != four.key
+    # the layout's transaction is part of the key: a cache of one layout never loads for another
+    assert four.tiles_per_txn == model_experts.layout_tiles_per_txn(BF4, 8)
+    assert eight.tiles_per_txn == model_experts.layout_tiles_per_txn(BF8, 8)
+    relaid = model_experts.ModelExpertCacheIdentity(**dict(four.__dict__, tiles_per_txn=four.tiles_per_txn + 2))
+    assert relaid.key != four.key
+    with pytest.raises(ValueError, match="transactions"):  # allow-pytest.raises: identity contract
+        model_experts.ModelExpertCache("/nonexistent", relaid)
     with pytest.raises(ValueError):  # allow-pytest.raises: identity contract
         model_experts.ModelExpertCacheIdentity(**dict(four.__dict__, expert_dtype="bf2"))
     with pytest.raises(ValueError):  # allow-pytest.raises: identity contract
@@ -175,12 +261,13 @@ def test_all_resident_plan_places_every_layer_or_refuses():
 @pytest.mark.skipif(DIMS.manifest.reference_dims, reason="the all-resident budget is the second model's (TP2)")
 def test_card_budget_per_dtype_at_tp2():
     assert resident_experts.moe_layers() == 41
-    assert resident_experts.expert_bytes_per_card(BF4) == 41 * 264_241_152
+    assert resident_experts.expert_bytes_per_card(BF4) == 41 * 226_492_416  # padding-free 16-tile layout
     assert resident_experts.expert_bytes_per_card(BF8) == 41 * 499_122_176
     assert resident_experts.sequence_bytes(32768) == 32768 * 11_968 + resident_experts.GDN_STATE_BYTES
     assert round(resident_experts.GDN_STATE_BYTES / 1e6, 1) == 32.4
-    # bf4: four 262k sequences do not fit with the 4 GiB workspace (0.2 GB over); bf8: one 262k sequence does
-    assert resident_experts.card_budget("bf4", 262144, 4).fits is False
+    # bf4 (padding-free): four 262k sequences fit with the 4 GiB workspace (the 14-tile layout was 0.2 GB over);
+    # bf8: one 262k sequence does
+    assert resident_experts.card_budget("bf4", 262144, 4).fits
     assert resident_experts.card_budget("bf4", 131072, 4).fits
     assert resident_experts.card_budget("bf8", 262144, 1).fits
     assert resident_experts.card_budget("bf8", 131072, 2).fits is False
@@ -197,13 +284,15 @@ def test_small_group_packs_to_the_documented_layout(tmp_path, monkeypatch, dtype
     monkeypatch.setattr(model_experts, "HIDDEN_SIZE", 2048)
     monkeypatch.setattr(model_experts, "INTERMEDIATE_SIZE", 512)
     monkeypatch.setattr(
-        model_experts, "slot_shapes", lambda *, ring_size, experts=128: _small_shapes(ring_size, experts)
+        model_experts,
+        "slot_shapes",
+        lambda *, ring_size, expert_dtype, experts=128: _small_shapes(ring_size, experts, expert_dtype),
     )
     generator = torch.Generator().manual_seed(7)
     gate_up = (torch.randn((128, 1024, 2048), generator=generator) * 0.02).to(torch.bfloat16)
     down = (torch.randn((128, 2048, 512), generator=generator) * 0.02).to(torch.bfloat16)
     packed = model_experts.pack_group(gate_up, down, ring_size=8, expert_dtype=expert_dtype)
-    shapes = _small_shapes(8, 128)
+    shapes = _small_shapes(8, 128, expert_dtype)
     for name, tensor in packed.items():
         assert tuple(tensor.shape) == shapes[name] and tensor.dtype == expert_dtype.dtype
     # the stored values are the packer's BF16 tensor rounded to the dtype: zero padding stays zero, bf8 is within
@@ -213,7 +302,10 @@ def test_small_group_packs_to_the_documented_layout(tmp_path, monkeypatch, dtype
     w01_map, _ = bf4_pack.ring_shard_maps(2048, 512, 8)
     gate_up_t = gate_up.transpose(1, 2).unsqueeze(0).contiguous()
     gate, up = torch.split(gate_up_t, 512, dim=-1)
-    prepared = prepare_w0_w1_tensor_for_moe_compute(gate, up, 1, 128, 2048, 512, w01_map).float()
+    txn = model_experts.layout_tiles_per_txn(expert_dtype, 8, **SMALL)
+    prepared = prepare_w0_w1_tensor_for_moe_compute(gate, up, 1, 128, 2048, 512, w01_map, tiles_per_txn=txn).float()
+    if dtype_name == "bf4":  # padding-free: no stored zero is a pad tile
+        assert txn == 16 and tuple(prepared.shape) == shapes["w0_w1"]
     stored = ttnn.to_torch(packed["w0_w1"]).float()
     assert torch.equal(stored[prepared == 0], prepared[prepared == 0])
     error = (stored - prepared).abs().max().item()
@@ -236,6 +328,6 @@ def test_small_group_packs_to_the_documented_layout(tmp_path, monkeypatch, dtype
     assert not ttnn.to_torch(loaded[0]).float().any()
 
 
-def _small_shapes(ring_size, experts):
-    dims = model_experts.packed_block_dims(ring_size=ring_size, **SMALL)
+def _small_shapes(ring_size, experts, expert_dtype):
+    dims = model_experts.packed_block_dims(ring_size=ring_size, expert_dtype=expert_dtype, **SMALL)
     return {name: (ring_size, 1, experts, *dims[name], 128) for name in model_experts.TENSOR_NAMES}

@@ -22,6 +22,7 @@ import os
 import warnings
 from dataclasses import dataclass
 from enum import Enum
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
@@ -95,15 +96,34 @@ ROUTED_EXPERT_DTYPES = (ttnn.bfloat4_b,) if DIMS.manifest.reference_dims else (t
 
 
 def routed_fidelity_kwargs(packed_w0_w1) -> dict[str, Any]:
-    """``moe_compute``'s fidelity argument for the slot's dtype: none for BFLOAT4_B (the op's LoFi default, the
-    reference call unchanged), HiFi2 for BFLOAT8_B."""
+    """``moe_compute``'s arguments for the slot's dtype and packed layout (``model_experts.moe_compute_kwargs``):
+    HiFi2 for BFLOAT8_B (none for BFLOAT4_B: the op's LoFi default), and the layout's ``weight_tiles_per_txn`` where it
+    is not the op's shape rule (BFLOAT4_B at the second model's expert shape). The reference call is unchanged."""
 
     if DIMS.manifest.reference_dims:
         return {}  # BFLOAT4_B only: the reference call unchanged
-    bf8 = getattr(ttnn, "bfloat8_b", None)  # absent from the no-device tests' stand-in ttnn
-    if bf8 is not None and getattr(packed_w0_w1, "dtype", None) == bf8:
-        return {"math_fidelity": ttnn.MathFidelity.HiFi2}
-    return {}
+    return dict(_slot_call_kwargs(getattr(packed_w0_w1, "dtype", None), _shape(packed_w0_w1)[0]))
+
+
+@lru_cache(maxsize=None)
+def _slot_call_kwargs(dtype, ring_size: int) -> tuple[tuple[str, Any], ...]:
+    from models.demos.blackhole.qwen38_flash_next.ttnn import model_experts
+
+    for expert_dtype in model_experts.EXPERT_DTYPES.values():
+        if getattr(ttnn, expert_dtype.ttnn_dtype, None) == dtype:  # bfloat8_b is absent from the tests' stand-in ttnn
+            return tuple(model_experts.moe_compute_kwargs(expert_dtype, ring_size=ring_size).items())
+    return ()
+
+
+def _memory_config_layout_kwargs(ring_size: int) -> dict[str, Any]:
+    """``get_weight_mem_configs``'s layout argument for the run's expert dtype (``QWEN38_EXPERT_DTYPE``): the slots this
+    layer is handed are packed in that dtype's layout (``model_experts.layout_kwargs``). None at the reference dims."""
+
+    if DIMS.manifest.reference_dims:
+        return {}
+    from models.demos.blackhole.qwen38_flash_next.ttnn import model_experts
+
+    return model_experts.layout_kwargs(model_experts.expert_dtype_from_env(), ring_size)
 
 
 # A group call's mapping value for the experts it does not hold: never a device's linearized coordinate.
@@ -1127,6 +1147,9 @@ class Qwen38TTNNMoE:
                         )
                         mesh_contract.validate_tensor(self.group_mappings[-1], placement=TensorPlacement.REPLICATED)
                     self.call_mappings[width] = self.group_mappings[first:]
+            # the slots' packed layout (model_experts.layout_kwargs: the padding-free transaction of BFLOAT4_B at the
+            # second model's expert shape; nothing at the reference dims, whose call is unchanged)
+            layout_kwargs = _memory_config_layout_kwargs(effective_matmul_ring_size(mesh_device))
             self.call_memory_configs = {
                 width: ttnn.experimental.get_weight_mem_configs(
                     mesh_device,
@@ -1135,6 +1158,7 @@ class Qwen38TTNNMoE:
                     hidden_size=HIDDEN_SIZE,
                     intermediate_size=INTERMEDIATE_SIZE,
                     has_bias=False,
+                    **layout_kwargs,
                 )
                 for width in CALL_WIDTHS
             }

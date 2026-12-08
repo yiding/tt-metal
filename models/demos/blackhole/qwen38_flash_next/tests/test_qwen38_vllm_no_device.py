@@ -422,19 +422,83 @@ def test_no_device_kv_budget_and_allocation(monkeypatch) -> None:
 
 
 def test_no_device_paged_pool_cap_from_the_measurement() -> None:
-    """Q3a: the first model keeps D2's 384k TP2 cap; a model at other dims caps at its dtype's two default contexts,
-    held to the measured free bytes beside the 262,144 build's pool."""
+    """Q3a: the first model keeps D2's 384k TP2 cap; a model at other dims caps at its dtype's default contexts,
+    held to the measured free bytes beside the 262,144 build's pool. Q6: one context per sequence for 1..4 sequences."""
 
     if DIMS.manifest.reference_dims:
         assert vllm_adapter.paged_pool_cap_tp2() == vllm_adapter.PAGED_POOL_TOKENS_TP2 == 384_000
-    # the second model's QSA row (10 QSA layers x (1,024 + 64) bytes): bf4 2 x 262,144, bf8 2 x 131,072
-    assert vllm_adapter.measured_pool_cap("bf4", 10_880) == 2 * 262_144
-    assert vllm_adapter.measured_pool_cap("bf8", 10_880) == 2 * 131_072
-    # the measurement holds the cap: a row that leaves too little beside the 262,144 pool caps below two contexts
+        assert all(vllm_adapter.paged_pool_cap_tp2(seqs=seqs) == 384_000 for seqs in (1, 2, 3, 4))
+    # the second model's QSA row with its MTP layer (11 QSA layers x (1,024 + 64) bytes)
+    row = 11 * 1_088
+    # seqs 2 (the default): Q3a's caps, bf4 2 x 262,144, bf8 2 x 131,072
+    assert vllm_adapter.measured_pool_cap("bf4", row) == 2 * 262_144
+    assert vllm_adapter.measured_pool_cap("bf8", row) == 2 * 131_072
+    # Q6: seqs 1 is one 262,144 context at either dtype; 3 and 4 are one dtype context per sequence
+    assert vllm_adapter.measured_pool_cap("bf4", row, 1) == vllm_adapter.measured_pool_cap("bf8", row, 1) == 262_144
+    assert vllm_adapter.measured_pool_cap("bf4", row, 3) == 3 * 262_144
+    assert vllm_adapter.measured_pool_cap("bf4", row, 4) == 4 * 262_144
+    assert vllm_adapter.measured_pool_cap("bf8", row, 3) == 3 * 131_072
+    assert vllm_adapter.measured_pool_cap("bf8", row, 4) == 4 * 131_072
+    for seqs in (0, 5):
+        with pytest.raises(vllm_adapter.Qwen38VLLMError, match="1..4 sequences"):
+            vllm_adapter.measured_pool_cap("bf4", row, seqs)
+    # the measurement holds the cap: a row that leaves too little beside the 262,144 pool caps below the contexts
     tight = vllm_adapter.measured_pool_cap("bf4", 1 << 20)
     assert 262_144 < tight < 2 * 262_144
     spare = 17_841_000_000 - (4 << 30)
     assert tight == 262_144 + spare // (1 << 20)
+    assert vllm_adapter.measured_pool_cap("bf4", 1 << 20, 4) == tight
+    # the bf8 measurement holds 4 x 131,072 (609,322 tokens beside the build's pool)
+    assert 262_144 + (8_450_000_000 - (4 << 30)) // row > 4 * 131_072
+
+
+def _pool_blocks(tokens: int, seqs: int, block: int = 2_048, k: int = 4) -> int:
+    """vLLM's pool blocks of a launch (``tools/m4/vllm_batch_ref.serve_pool_pages``): the plugin's tokens with the MTP
+    lookahead, plus one block per sequence."""
+
+    return -(-(tokens + (k + 1) * seqs + block * seqs) // block)
+
+
+def _q3a_pool_cap(expert_dtype: str) -> int:
+    """Q3a's TP2 cap of the second model (q38fn/main 25076c4b), whatever the sequence count: 2 x the dtype's seqs-2
+    context, held at Q3a's 10,880-byte row."""
+
+    wanted = 2 * {"bf4": 262_144, "bf8": 131_072}[expert_dtype]
+    held = 262_144 + ({"bf4": 17_841_000_000, "bf8": 8_450_000_000}[expert_dtype] - (4 << 30)) // 10_880
+    return min(wanted, held)
+
+
+@pytest.mark.parametrize("expert_dtype", ["bf4", "bf8"])
+def test_no_device_paged_pool_tokens_at_seqs_1_2_are_q3a_s(monkeypatch, expert_dtype) -> None:
+    """Q6: the second model's pool tokens (so its block counts) at seqs 1 / 2 equal Q3a's for every context, and seqs
+    3 / 4 hold one context per sequence (bf4 4 x 262,080 at the launcher's default)."""
+
+    monkeypatch.delenv(vllm_adapter.POOL_TOKENS_ENV, raising=False)
+    monkeypatch.setenv("QWEN38_EXPERT_DTYPE", expert_dtype)
+    second = SimpleNamespace(manifest=SimpleNamespace(reference_dims=False), mtp_layers=1)
+    monkeypatch.setattr(vllm_adapter, "DIMS", second)
+    monkeypatch.setattr(vllm_adapter, "LAYER_PATTERN", ("linear_attention",) * 3 * 10 + ("full_attention",) * 10)
+    monkeypatch.setattr(vllm_adapter, "LANES_IMAGE_BYTES_PER_DEVICE_SLOPE", 10_880)
+    monkeypatch.setattr(vllm_adapter, "TP_SIZE", 2)
+    from models.demos.blackhole.qwen38_flash_next.ttnn import model_experts
+
+    monkeypatch.setattr(model_experts, "DIMS", second)
+    assert vllm_adapter.paged_pool_bytes_per_token() == 11_968
+    old_cap = _q3a_pool_cap(expert_dtype)
+    for context in (4_096, 32_704, 131_008, 131_072, 262_080, 262_144, 300_000, 524_288, 1_048_576):
+        for seqs in (1, 2):
+            old = max(min(context * seqs, old_cap), context)
+            assert vllm_adapter.paged_pool_tokens(context, seqs) == old, (context, seqs)
+            assert _pool_blocks(vllm_adapter.paged_pool_tokens(context, seqs), seqs) == _pool_blocks(old, seqs)
+    default = 262_080 if expert_dtype == "bf4" else 131_008
+    for seqs in (3, 4):
+        assert vllm_adapter.paged_pool_tokens(default, seqs) == seqs * default
+    # the served pools (the logged blocks): bf4 262,080 x 1 / 2 -> 129 / 258 (measured), x 4 -> 516; bf8 131,008 x 2
+    # -> 130 (measured)
+    if expert_dtype == "bf4":
+        assert [_pool_blocks(vllm_adapter.paged_pool_tokens(262_080, s), s) for s in (1, 2, 4)] == [129, 258, 516]
+    else:
+        assert _pool_blocks(vllm_adapter.paged_pool_tokens(131_008, 2), 2) == 130
 
 
 def test_no_device_paged_pool_geometry_from_the_launch(monkeypatch) -> None:

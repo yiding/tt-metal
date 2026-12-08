@@ -326,35 +326,52 @@ def launch_command_queues() -> int | None:
 PAGED_POOL_TOKENS_TP2 = 384_000
 POOL_TOKENS_ENV = "QWEN38_QSA_POOL_TOKENS"
 # Q3a: a model at other dims caps the TP2 pool from its own measurement instead of D2's: one dtype-default context per
-# sequence for two sequences (bf4 2 x 262,144; bf8 2 x 131,072), held to what the free bytes per card measured during
-# decode of the 262,144 one-sequence build (Q2b) keep beside that build's own pool, after the dtype's workspace.
-POOL_SEQS2_CONTEXT_BY_EXPERT_DTYPE = {"bf4": 262_144, "bf8": 131_072}
+# sequence, held to what the free bytes per card measured during decode of the 262,144 one-sequence build (Q2b) keep
+# beside that build's own pool, after the dtype's workspace. Q6: for 1..POOL_MAX_SEQS sequences (the MTP lanes); the
+# dtype-default context is 262,144 at bf4, and at bf8 262,144 for one sequence, 131,072 for two or more. At seqs 1 / 2
+# the cap is Q3a's (bf4 2 x 262,144 at seqs 2; bf8 262,144), so the pools at seqs 1 / 2 are unchanged.
+POOL_CONTEXT_BY_EXPERT_DTYPE = {"bf4": (262_144, 262_144), "bf8": (262_144, 131_072)}  # (one sequence, two or more)
+POOL_MAX_SEQS = 4
 POOL_FREE_BYTES_AT_262K_BY_EXPERT_DTYPE = {"bf4": 17_841_000_000, "bf8": 8_450_000_000}  # per card, TP2, seqs 1
 POOL_WORKSPACE_BYTES_BY_EXPERT_DTYPE = {"bf4": 4 << 30, "bf8": 4 << 30}  # the launcher's dtype default workspace
 POOL_MEASURED_CONTEXT = 262_144
 
 
 def paged_pool_bytes_per_token() -> int:
-    """The paged pool's bytes per token per device: every QSA layer's K/V row and its compressed index row."""
+    """The paged pool's bytes per token per device: every QSA layer's K/V row and its compressed index row, the MTP
+    layers' QSA included (the chain's paged pools hold them too, ``qsa_paged.Qwen38QSAPagedChain``). Q6: the second
+    model's 10 backbone QSA layers + 1 MTP layer x 1,088 B = 11,968 (Q3a counted the backbone only: 10,880)."""
 
-    return LANES_IMAGE_BYTES_PER_DEVICE_SLOPE
+    qsa_layers = LAYER_PATTERN.count("full_attention")
+    return LANES_IMAGE_BYTES_PER_DEVICE_SLOPE // qsa_layers * (qsa_layers + DIMS.mtp_layers)
 
 
-def paged_pool_cap_tp2(expert_dtype: str | None = None) -> int:
-    """The TP2 pool cap: D2's 384k on the first model; elsewhere the dtype's two default contexts, held to the measured
-    free bytes (see :data:`POOL_SEQS2_CONTEXT_BY_EXPERT_DTYPE`)."""
+def pool_context(expert_dtype: str, seqs: int) -> int:
+    """The dtype-default context per sequence the measured cap allows (see :data:`POOL_CONTEXT_BY_EXPERT_DTYPE`)."""
+
+    one, more = POOL_CONTEXT_BY_EXPERT_DTYPE[expert_dtype]
+    return one if int(seqs) <= 1 else more
+
+
+def paged_pool_cap_tp2(expert_dtype: str | None = None, seqs: int = 2) -> int:
+    """The TP2 pool cap: D2's 384k on the first model; elsewhere ``seqs`` dtype-default contexts, held to the
+    measured free bytes (see :data:`POOL_CONTEXT_BY_EXPERT_DTYPE`)."""
 
     if DIMS.manifest.reference_dims:
         return PAGED_POOL_TOKENS_TP2
     from models.demos.blackhole.qwen38_flash_next.ttnn.model_experts import expert_dtype_from_env
 
-    return measured_pool_cap(expert_dtype or expert_dtype_from_env().name, paged_pool_bytes_per_token())
+    return measured_pool_cap(expert_dtype or expert_dtype_from_env().name, paged_pool_bytes_per_token(), seqs)
 
 
-def measured_pool_cap(expert_dtype: str, bytes_per_token: int) -> int:
-    """Two dtype-default contexts, held to the measured free bytes beside the 262,144 build's own pool."""
+def measured_pool_cap(expert_dtype: str, bytes_per_token: int, seqs: int = 2) -> int:
+    """``seqs`` (1..POOL_MAX_SEQS) dtype-default contexts, held to the measured free bytes beside the 262,144 build's
+    own pool."""
 
-    wanted = 2 * POOL_SEQS2_CONTEXT_BY_EXPERT_DTYPE[expert_dtype]
+    seqs = int(seqs)
+    if not 1 <= seqs <= POOL_MAX_SEQS:
+        raise Qwen38VLLMError(f"the measured pool cap serves 1..{POOL_MAX_SEQS} sequences, got {seqs}")
+    wanted = seqs * pool_context(expert_dtype, seqs)
     spare = POOL_FREE_BYTES_AT_262K_BY_EXPERT_DTYPE[expert_dtype] - POOL_WORKSPACE_BYTES_BY_EXPERT_DTYPE[expert_dtype]
     held = POOL_MEASURED_CONTEXT + max(spare, 0) // int(bytes_per_token)
     return min(wanted, held)
@@ -371,7 +388,7 @@ def paged_pool_tokens(max_model_len: int, seqs: int) -> int:
     else:
         tokens = context * max(int(seqs), 1)
         if TP_SIZE == 2:
-            tokens = min(tokens, paged_pool_cap_tp2())
+            tokens = min(tokens, paged_pool_cap_tp2(seqs=max(int(seqs), 1)))
     return max(tokens, context)
 
 

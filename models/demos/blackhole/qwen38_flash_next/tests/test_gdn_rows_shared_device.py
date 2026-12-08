@@ -1,10 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
-"""The B=2 batch's shared GDN rows body (``Qwen38TTNNGDN.forward_rows_shared``: one gather, one in-projection, one
+"""The batch's shared GDN rows body (``Qwen38TTNNGDN.forward_rows_shared``: one gather, one in-projection, one
 out-projection and one reduce-scatter over the lane-major tile, each lane's verify-rows fold on its own B=1 state)
 against each lane's own ``forward_rows(..., full_tile=True)`` on the same inputs and states, with checkpoint layer 0:
 the output rows, every prefix state, the landed q|k|v, then the commit's recurrent state and FIR history, bitwise.
+Q6: at 2, 3 and 4 lanes (the MTP batch serves 2..4), with G4's one q/k lanes launch (TP2 default) and with G2's
+per-lane scans (``QWEN38_GDN_ROWS_LANES_QK=0``).
 
 Run:  QWEN38_FUSED_DEVICE_TEST=1 QWEN38_TP=2 pytest models/demos/blackhole/qwen38_flash_next/tests/test_gdn_rows_shared_device.py
 """
@@ -32,19 +34,18 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.gdn import Qwen38TTNNGDN, Qwe
 
 pytestmark = pytest.mark.skipif(os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires a held mesh")
 
-LANES = 2
-ACCEPTED = (3, 1)  # drafts accepted per lane
+ACCEPTED = (3, 1, 2, 1)  # drafts accepted per lane (lanes 0 .. 3)
 
 
-def _inputs(rows: int, seed: int):
+def _inputs(rows: int, seed: int, lanes: int):
     generator = torch.Generator().manual_seed(seed)
     hidden = torch.zeros(1, 1, 32, HIDDEN_SIZE)
-    hidden[:, :, : LANES * rows] = torch.randn(1, 1, LANES * rows, HIDDEN_SIZE, generator=generator)
-    state_shape = (LANES, gdn_module.VALUE_HEADS, gdn_module.HEAD_DIM, gdn_module.HEAD_DIM)
+    hidden[:, :, : lanes * rows] = torch.randn(1, 1, lanes * rows, HIDDEN_SIZE, generator=generator)
+    state_shape = (lanes, gdn_module.VALUE_HEADS, gdn_module.HEAD_DIM, gdn_module.HEAD_DIM)
     recurrent = torch.randn(state_shape, generator=generator) * 0.05
-    history = torch.zeros(LANES, 1, 1, 32, gdn_module.QKV_WIDTH)
+    history = torch.zeros(lanes, 1, 1, 32, gdn_module.QKV_WIDTH)
     history[:, :, :, : gdn_module.CONV_HISTORY_ROWS] = torch.randn(
-        LANES, 1, 1, gdn_module.CONV_HISTORY_ROWS, gdn_module.QKV_WIDTH, generator=generator
+        lanes, 1, 1, gdn_module.CONV_HISTORY_ROWS, gdn_module.QKV_WIDTH, generator=generator
     )
     return hidden.to(torch.bfloat16), recurrent, (history * 0.5).to(torch.bfloat16)
 
@@ -52,8 +53,8 @@ def _inputs(rows: int, seed: int):
 class _Layer:
     """Layer 0 with one B=1 state and rows state per lane (the batch's per-lane states)."""
 
-    def __init__(self, harness, rows: int) -> None:
-        self.harness, self.mesh, self.rows = harness, harness.mesh_device, rows
+    def __init__(self, harness, rows: int, lanes: int) -> None:
+        self.harness, self.mesh, self.rows, self.lanes_count = harness, harness.mesh_device, rows, lanes
         self.weights = Qwen38TTNNGDNWeights.from_checkpoint(
             harness.checkpoint,
             self.mesh,
@@ -65,9 +66,9 @@ class _Layer:
         self.module = Qwen38TTNNGDN(self.mesh, harness.contract, self.weights, collective_topology=harness.topology)
         self.constants = self.module.allocate_rows_constants(rows)
         self.lanes = [
-            (self.module.allocate_state(), self.module.allocate_rows_state(self.constants)) for _ in range(LANES)
+            (self.module.allocate_state(), self.module.allocate_rows_state(self.constants)) for _ in range(lanes)
         ]
-        self.moves = mtp_batch.Qwen38TTNNBatchMoves.build(self.mesh, harness.contract, lanes=LANES, rows=rows)
+        self.moves = mtp_batch.Qwen38TTNNBatchMoves.build(self.mesh, harness.contract, lanes=lanes, rows=rows)
         self.batch = SimpleNamespace(
             compute_config=ttnn.WormholeComputeKernelConfig(
                 math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=False
@@ -133,8 +134,11 @@ class _Layer:
         ttnn.deallocate(tile)
         ttnn.deallocate(output)
         for shard in shards:
-            assert torch.count_nonzero(shard[:, :, LANES * self.rows :]) == 0, "rows past the lanes are not zero"
-        outputs = [[shard[:, :, u * self.rows : (u + 1) * self.rows] for shard in shards] for u in range(LANES)]
+            past = shard[:, :, self.lanes_count * self.rows :]
+            assert torch.count_nonzero(past) == 0, "rows past the lanes are not zero"
+        outputs = [
+            [shard[:, :, u * self.rows : (u + 1) * self.rows] for shard in shards] for u in range(self.lanes_count)
+        ]
         return outputs, self.snapshot(), self.commit()
 
 
@@ -147,13 +151,16 @@ def _equal(got, want, label):
 @pytest.mark.timeout(1800)
 @pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
 @pytest.mark.parametrize("device_params", [DEVICE_PARAMS], indirect=True)
+@pytest.mark.parametrize("lanes_qk", ["1", "0"], ids=["g4-qk-lanes", "g2-per-lane"])
+@pytest.mark.parametrize("lanes", [2, 3, 4])
 @pytest.mark.parametrize("rows", [5, 2])
-def test_gdn_rows_shared_is_the_lanes_alone(tp_harness, rows):
-    layer = _Layer(tp_harness, rows)
-    hidden, recurrent, history = _inputs(rows, 5200 + rows)
+def test_gdn_rows_shared_is_the_lanes_alone(tp_harness, monkeypatch, rows, lanes, lanes_qk):
+    monkeypatch.setenv(fused.gdn_rows_scan.LANES_QK_ENV, lanes_qk)
+    layer = _Layer(tp_harness, rows, lanes)
+    hidden, recurrent, history = _inputs(rows, 5200 + rows + 100 * (lanes - 2), lanes)
     want = layer.per_lane(hidden, recurrent, history)
     got = layer.shared(hidden, recurrent, history)
-    for u in range(LANES):
+    for u in range(lanes):
         _equal(got[0][u], want[0][u], f"lane {u}: output rows")
         _equal(got[1][u][0], want[1][u][0], f"lane {u}: prefix states")
         _equal(got[1][u][1], want[1][u][1], f"lane {u}: landed qkv")

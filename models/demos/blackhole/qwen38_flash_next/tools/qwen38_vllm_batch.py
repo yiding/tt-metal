@@ -36,7 +36,8 @@ writes are per lane and position-driven. The position row is then written with m
 (:meth:`Qwen38LaneDevice.write_positions`; the residue check of ``reset`` does not apply).
 
 **The paged pool (M4 W14b).** Under QWEN38_QSA_PAGED (default on; TP1 / TP2) the lanes have no KV of their own: their
-QSA caches are the chain's pools (vLLM's KV pool, sized ``max_model_len x max_num_seqs`` capped by D2's 384k), read
+QSA caches are the chain's pools (vLLM's KV pool, sized ``max_model_len x max_num_seqs``, capped at TP2 by D2's 384k
+or by the second model's own cap), read
 through the lanes' page table whose row u is lane u's request's vLLM block ids.  A prefill runs on the chain with the
 row's block ids (the chain's table), so the admission is the lane's table row plus the device copy of the fixed-size
 state (no host round trip, no KV copy).  Each decode syncs every live lane's row from vLLM's block table (a request's

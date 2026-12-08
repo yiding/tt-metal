@@ -73,7 +73,8 @@
 # at --max-num-seqs 2 or more: 131008), the checkpoint's tokenizer-compat tokenizer (reasoning_effort xhigh / high / low;
 # chat_template_kwargs {"enable_thinking": false} for off), --tool-call-parser qwen3_coder --enable-auto-tool-choice, the
 # expert cache off (QWEN38_EXPERT_CACHE=0: every expert layer is resident). MTP is the same speculative config as above.
-# The paged pool's TP2 cap is the model's own (tools/qwen38_vllm.py paged_pool_cap_tp2).
+# The paged pool's TP2 cap is the model's own (tools/qwen38_vllm.py paged_pool_cap_tp2): one dtype context per
+# sequence for --max-num-seqs 1-4.
 
 set -euo pipefail
 
@@ -175,7 +176,7 @@ if [[ "$mode" != offline ]]; then
     done
 fi
 # The second model (Q3a): the expert dtype (QWEN38_EXPERT_DTYPE*, bf4 default, or bf8) and its accepted defaults: bf4
-# the 262144 build at 1-2 sequences; bf8 the 262144 build at one sequence, the 131072 build (131008) at two or more.
+# the 262144 build at 1-4 sequences (Q6: the MTP lanes at --max-num-seqs 3-4 too); bf8 the 262144 build at one sequence, the 131072 build (131008) at two or more.
 # Every expert layer is resident at TP2, so nothing streams: no expert cache (validated for the first model only), no
 # drafter head copy (D39, likewise), and no pinned-cache default beyond the host-swap connector's entries.
 second_args=()

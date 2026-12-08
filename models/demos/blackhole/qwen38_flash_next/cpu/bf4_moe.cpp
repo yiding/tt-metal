@@ -328,6 +328,23 @@ std::atomic<int> g_w2_merge_pairs{DEFAULT_W2_MERGE_PAIRS};
 // Most rows per register-blocked pass of a section (see run_section_rows). Tunable via q38_set_row_block; 3 is the
 // original decode-only blocking (all 4 tiles of a tile row at once).
 std::atomic<int> g_row_block{MAX_ROW_BLOCK};
+// DM1 fine units: calls with at most this many distinct (missed) experts, in the auto unit order, split each section
+// by output tiles into parts (0 = never: the pre-DM1 schedule). Few-expert decode calls are latency-bound on the
+// longest unit (a 320-tile pair section, then a 200-tile merged down unit); smaller units let more threads share an
+// expert. DM1 kbench (real B=1 cuts, 24 threads): 1 missed expert ~64 -> ~42 us, 2: ~66 -> ~60; from 3 on the call is
+// bandwidth-bound and the split rows (half tile rows) stream slower (+0-8 %), hence the bound 2. Bitwise the same: every output tile's accumulation chain and reduction order is unchanged. Tunable via
+// q38_set_fine_units; QWEN38_CPU_MOE_FINE_UNITS=0 (cpu/moe.py) turns it off.
+constexpr int DEFAULT_FINE_MAX_EXPERTS = 2;
+std::atomic<int> g_fine_max_experts{DEFAULT_FINE_MAX_EXPERTS};
+// parts per gate/up pair section (1 / 2 / 4; half sections take 2 when this is >= 2) and per down column group
+// (0 = merged per ring core as without fine units, 1 = one unit per column group, 2 / 4 = split by output tiles).
+// DM1 kbench at 1-2 missed experts: 2 / 1 best (4 / x and x / 2 or 4 within ~2 us, merged down units +5-9 us).
+constexpr int DEFAULT_FINE_W01_PARTS = 2;
+constexpr int DEFAULT_FINE_W2_PARTS = 1;
+std::atomic<int> g_fine_w01_parts{DEFAULT_FINE_W01_PARTS};
+std::atomic<int> g_fine_w2_parts{DEFAULT_FINE_W2_PARTS};
+// a fine unit: bit 7 set, part in bits 5-6, section in bits 0-4 (the expert slot stays in bits 8+)
+constexpr uint32_t FINE_UNIT = 0x80;
 
 inline void prefetch_tile_row(const Section& s, const uint8_t* base, int t) {
     const uint8_t* p = base + s.block_off[t / BLOCK_TILE_ROWS] + (t % BLOCK_TILE_ROWS) * TILE_ROW_BYTES;
@@ -410,6 +427,98 @@ void run_section_rows(const Section& s, const uint8_t* base, const XT* const* x,
         const int chunks = (left + block - 1) / block;
         const int n = (left + chunks - 1) / chunks;
         run_rows<XT>(s, base, x + done, out + done, n);
+        done += n;
+    }
+}
+
+// DM1 (fine units): tiles t0, t0 + step, ... (nt of them) of one section, one tile per pass over a block (JT = 1), NR
+// rows. Each accumulator gets exactly run_section's FMA chain (tile_part's order is independent of JT and NR) and
+// the same block-by-block total, so the outputs are bitwise run_section's. pattern 4: the tiles' own output columns;
+// pattern 2: one output slot (t0 = slot, nt = 2, step = 2: total[slot] + total[slot + 2], as run_section adds them).
+template <int NR, typename XT>
+void run_section_tiles(const Section& s, const uint8_t* base, const XT* const* x, float* const* out, int t0, int nt,
+                       int step) {
+    const __m512i ctrl = nibble_ctrl();
+    const __m512 lut = _mm512_load_ps(kCodeLut);
+    alignas(64) __m512 total[4][2][NR];
+    const int pf = g_prefetch_rows.load(std::memory_order_relaxed);
+    auto prefetch = [&](int t) {
+        const uint8_t* p = base + s.block_off[t / BLOCK_TILE_ROWS] + (t % BLOCK_TILE_ROWS) * TILE_ROW_BYTES;
+        for (int i = 0; i < nt; ++i) {
+            const uint8_t* q = p + (t0 + i * step) * TILE_BYTES;
+            for (int o = 0; o < TILE_BYTES; o += 64) _mm_prefetch(reinterpret_cast<const char*>(q + o), _MM_HINT_T0);
+        }
+    };
+    for (int t = 0; t < pf && t < s.ntile_rows; ++t) prefetch(t);
+    for (int b = 0; b < s.nblocks; ++b) {
+        const uint8_t* bp = base + s.block_off[b];
+        const TileRow* rows = s.rows + b * BLOCK_TILE_ROWS;
+        for (int i = 0; i < nt; ++i) {
+            const int j = t0 + i * step;
+            __m512 acc[1][2][NR];
+            for (int h = 0; h < 2; ++h)
+                for (int r = 0; r < NR; ++r) acc[0][h][r] = _mm512_setzero_ps();
+            for (int r = 0; r < BLOCK_TILE_ROWS; ++r) {
+                if (i == 0 && pf > 0 && b * BLOCK_TILE_ROWS + r + pf < s.ntile_rows)
+                    prefetch(b * BLOCK_TILE_ROWS + r + pf);
+                tile_part<1, NR, XT>(bp + r * TILE_ROW_BYTES, x, rows[r].ka, rows[r].kb, j, acc, ctrl, lut);
+            }
+            for (int h = 0; h < 2; ++h)
+                for (int r = 0; r < NR; ++r)
+                    total[j][h][r] = b == 0 ? acc[0][h][r] : _mm512_add_ps(total[j][h][r], acc[0][h][r]);
+        }
+    }
+    if (s.pattern == 4) {
+        for (int r = 0; r < NR; ++r)
+            for (int i = 0; i < nt; ++i) {
+                const int j = t0 + i * step;
+                for (int h = 0; h < 2; ++h) _mm512_storeu_ps(out[r] + s.out_col[j] + 16 * h, total[j][h][r]);
+            }
+    } else {
+        for (int r = 0; r < NR; ++r)
+            for (int h = 0; h < 2; ++h)
+                _mm512_storeu_ps(out[r] + s.out_col[t0] + 16 * h, _mm512_add_ps(total[t0][h][r], total[t0 + 2][h][r]));
+    }
+}
+
+// One part of a section, all nr rows (passes of at most the row block, split as run_section_rows splits them; a row's
+// bits do not depend on the split). parts: the section's part count (pattern 4: 4 / parts contiguous tiles per part;
+// pattern 2: 2 parts, one output slot each).
+template <typename XT>
+void run_section_part(const Section& s, const uint8_t* base, const XT* const* x, float* const* out, int nr, int part,
+                      int parts) {
+    int t0, nt, step;
+    if (s.pattern == 4) {
+        nt = 4 / parts;
+        t0 = part * nt;
+        step = 1;
+    } else {
+        t0 = part;
+        nt = 2;
+        step = 2;
+    }
+    const int block = std::clamp(g_row_block.load(std::memory_order_relaxed), 1, MAX_ROW_BLOCK);
+    int done = 0;
+    while (done < nr) {
+        const int left = nr - done;
+        const int chunks = (left + block - 1) / block;
+        const int n = (left + chunks - 1) / chunks;
+        const XT* const* xs = x + done;
+        float* const* os = out + done;
+        switch (n) {
+            case 1: run_section_tiles<1, XT>(s, base, xs, os, t0, nt, step); break;
+            case 2: run_section_tiles<2, XT>(s, base, xs, os, t0, nt, step); break;
+            case 3: run_section_tiles<3, XT>(s, base, xs, os, t0, nt, step); break;
+            case 4: run_section_tiles<4, XT>(s, base, xs, os, t0, nt, step); break;
+            case 5: run_section_tiles<5, XT>(s, base, xs, os, t0, nt, step); break;
+            case 6: run_section_tiles<6, XT>(s, base, xs, os, t0, nt, step); break;
+            case 7: run_section_tiles<7, XT>(s, base, xs, os, t0, nt, step); break;
+            case 8: run_section_tiles<8, XT>(s, base, xs, os, t0, nt, step); break;
+            case 9: run_section_tiles<9, XT>(s, base, xs, os, t0, nt, step); break;
+            case 10: run_section_tiles<10, XT>(s, base, xs, os, t0, nt, step); break;
+            case 11: run_section_tiles<11, XT>(s, base, xs, os, t0, nt, step); break;
+            default: run_section_tiles<12, XT>(s, base, xs, os, t0, nt, step); break;
+        }
         done += n;
     }
 }
@@ -668,7 +777,14 @@ struct Engine {
     uint32_t units1[MAX_PAIRS * W01_SECTIONS];
     uint32_t units2[MAX_PAIRS * W2_SECTIONS];
     uint32_t units_tmp[MAX_PAIRS * W2_SECTIONS];
+    // fine unit lists (calls of at most MAX_FINE_EXPERTS experts): 8 x 4 + 4 x 2 gate/up, 16 x 4 + 8 x 2 down per expert
+    static constexpr int MAX_FINE_EXPERTS = 64;
+    uint32_t fine1[MAX_FINE_EXPERTS * 40];
+    uint32_t fine2[MAX_FINE_EXPERTS * 80];
+    const uint32_t* list1_units = units1;
+    const uint32_t* list2_units = units2;
     int n1 = 0, n2 = 0;
+    int fine_w01 = 1, fine_w2 = 0;  // this call's part counts (fine_w01 1: no fine units)
     WorkList list1, list2;
     alignas(64) std::atomic<int> remaining{0};  // output column groups not yet reduced into out
     PaddedCounter cnt1[MAX_PAIRS];
@@ -714,7 +830,7 @@ struct Engine {
     template <typename XT>
     void phase1_unit(uint32_t unit) {
         const int u = int(unit >> 8);
-        const int sec = int(unit & 0xff);
+        const int sec = int(unit & (FINE_UNIT - 1));
         const int e = expert_id[u];
         const int g = e / GROUP_EXPERTS, l = e % GROUP_EXPERTS;
         const uint8_t* base = layer->w01[g] + uint64_t(l) * W01_EXPERT_RUN;
@@ -725,8 +841,13 @@ struct Engine {
             x[i] = static_cast<const XT*>(hidden) + size_t(pair_row[p0 + i]) * hidden_stride;
             o[i] = gu + size_t(p0 + i) * 2 * INTER;
         }
-        run_section_rows<XT>(layer->tab->w01[sec], base, x, o, nr);
-        // cnt1 starts at W01_SECTIONS + 1: the last section brings it to 1, computes h, then releases it with 0
+        if (unit & FINE_UNIT) {
+            const Section& s = layer->tab->w01[sec & 0x1f];
+            run_section_part<XT>(s, base, x, o, nr, int((unit >> 5) & 3), s.pattern == 4 ? fine_w01 : 2);
+        } else {
+            run_section_rows<XT>(layer->tab->w01[sec], base, x, o, nr);
+        }
+        // cnt1 starts at the expert's unit count + 1: the last unit brings it to 1, computes h, then releases it with 0
         if (cnt1[u].v.fetch_sub(1, std::memory_order_acq_rel) == 2) {
             for (int i = 0; i < nr; ++i) swiglu_row(gu + size_t(p0 + i) * 2 * INTER, hbuf + size_t(p0 + i) * INTER);
             cnt1[u].v.store(0, std::memory_order_release);
@@ -737,7 +858,7 @@ struct Engine {
     // (sec = W2_SECTIONS + core: the core's whole 115,200-byte run, read front to back).
     void phase2_unit(uint32_t unit) {
         const int u = int(unit >> 8);
-        const int sec = int(unit & 0xff);
+        const int sec = int(unit & (FINE_UNIT - 1));
         const int e = expert_id[u];
         const int g = e / GROUP_EXPERTS, l = e % GROUP_EXPERTS;
         const uint8_t* base = layer->w2[g] + uint64_t(l) * W2_EXPERT_RUN;
@@ -749,6 +870,16 @@ struct Engine {
         for (int i = 0; i < nr; ++i) {
             x[i] = hbuf + size_t(p0 + i) * INTER;
             o[i] = ybuf + size_t(p0 + i) * HIDDEN;
+        }
+        if (unit & FINE_UNIT) {
+            const int sc = sec & 0x1f;
+            const Section& s = layer->tab->w2[sc];
+            run_section_part<float>(s, base, x, o, nr, int((unit >> 5) & 3), s.pattern == 4 ? fine_w2 : 2);
+            if (cnt2[sc].v.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                reduce_group(sc);
+                remaining.fetch_sub(1, std::memory_order_acq_rel);
+            }
+            return;
         }
         const int s0 = sec < W2_SECTIONS ? sec : (sec - W2_SECTIONS) * 3;
         const int s1 = sec < W2_SECTIONS ? sec + 1 : s0 + 3;
@@ -782,12 +913,12 @@ struct Engine {
         for (int i; (i = list1.claim(ways, count)) >= 0;)
             for (int j = i; j < i + count; ++j) {
                 if (hidden_dtype == DT_BF16)
-                    phase1_unit<uint16_t>(units1[j]);
+                    phase1_unit<uint16_t>(list1_units[j]);
                 else
-                    phase1_unit<float>(units1[j]);
+                    phase1_unit<float>(list1_units[j]);
             }
         for (int i; (i = list2.claim(ways, count)) >= 0;)
-            for (int j = i; j < i + count; ++j) phase2_unit(units2[j]);
+            for (int j = i; j < i + count; ++j) phase2_unit(list2_units[j]);
     }
 
     void wait_complete() {
@@ -914,6 +1045,49 @@ struct Engine {
             acc += c;
         }
         for (int u = 0; u < U; ++u) order[bucket[MAX_PAIRS - expert_nr[u]]++] = u;
+
+        // DM1: few experts -> fine units (expert-major, experts by pair count desc)
+        const int fine_max = std::min(g_fine_max_experts.load(std::memory_order_relaxed), int(MAX_FINE_EXPERTS));
+        const int w01p = g_fine_w01_parts.load(std::memory_order_relaxed);
+        if (U <= fine_max && w01p > 1 && g_order_mode.load(std::memory_order_relaxed) == -1) {
+            fine_w01 = w01p;
+            fine_w2 = g_fine_w2_parts.load(std::memory_order_relaxed);
+            n1 = 0;
+            n2 = 0;
+            for (int i = 0; i < U; ++i) {
+                const uint32_t u = uint32_t(order[i]) << 8;
+                for (int sec = 0; sec < W01_SECTIONS; ++sec) {
+                    const int parts = sec < RING ? fine_w01 : 2;
+                    for (int p = 0; p < parts; ++p) fine1[n1++] = u | FINE_UNIT | uint32_t(p << 5) | uint32_t(sec);
+                }
+                if (fine_w2 == 0) {
+                    for (int c = 0; c < RING; ++c) fine2[n2++] = u | uint32_t(W2_SECTIONS + c);
+                } else {
+                    for (int sec = 0; sec < W2_SECTIONS; ++sec) {
+                        if (fine_w2 == 1) {
+                            fine2[n2++] = u | uint32_t(sec);
+                            continue;
+                        }
+                        const int parts = tables().w2[sec].pattern == 4 ? fine_w2 : 2;
+                        for (int p = 0; p < parts; ++p) fine2[n2++] = u | FINE_UNIT | uint32_t(p << 5) | uint32_t(sec);
+                    }
+                }
+            }
+            const int per1 = n1 / U;
+            for (int u = 0; u < U; ++u) cnt1[u].v.store(per1 + 1, std::memory_order_relaxed);
+            for (int s = 0; s < W2_SECTIONS; ++s) {
+                const int parts = fine_w2 < 2 ? 1 : (tables().w2[s].pattern == 4 ? fine_w2 : 2);
+                cnt2[s].v.store(U * parts, std::memory_order_relaxed);
+            }
+            remaining.store(W2_SECTIONS, std::memory_order_relaxed);
+            list1_units = fine1;
+            list2_units = fine2;
+            list2.publish(uint32_t(n2));
+            list1.publish(uint32_t(n1));
+            return 0;
+        }
+        list1_units = units1;
+        list2_units = units2;
 
         auto cost = [](int tiles, int nr) { return tiles * (3 + nr); };
         n1 = 0;
@@ -1251,6 +1425,13 @@ void q38_set_w2_merge(int min_pairs) { g_w2_merge_pairs.store(std::max(0, min_pa
 void q38_set_caller_idle_rows(int rows) { g_caller_idle_rows.store(std::max(0, rows)); }
 int q38_caller_idle_rows() { return g_caller_idle_rows.load(); }
 int q38_default_caller_idle_rows() { return DEFAULT_CALLER_IDLE_ROWS; }
+// DM1: max_experts 0 = no fine units; w01_parts 1 / 2 / 4; w2_parts 0 (merged) / 1 / 2 / 4. Bitwise either way.
+void q38_set_fine_units(int max_experts, int w01_parts, int w2_parts) {
+    g_fine_max_experts.store(std::max(0, max_experts));
+    g_fine_w01_parts.store(w01_parts == 2 || w01_parts == 4 ? w01_parts : 1);
+    g_fine_w2_parts.store(w2_parts == 1 || w2_parts == 2 || w2_parts == 4 ? w2_parts : 0);
+}
+int q38_default_fine_units() { return DEFAULT_FINE_MAX_EXPERTS; }
 void q38_set_row_block(int rows) { g_row_block.store(std::clamp(rows, 1, MAX_ROW_BLOCK)); }
 int q38_max_rows() { return MAX_ROWS; }
 int q38_default_w2_merge() { return DEFAULT_W2_MERGE_PAIRS; }

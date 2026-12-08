@@ -35,6 +35,9 @@ NUM_EXPERTS = 512
 DEFAULT_CALLER_IDLE_ROWS = 10  # bf4_moe.cpp: calls of <= 10 rows run on the workers only (D13: 2; D43: 10, MTP verify)
 CALLER_IDLE_ROWS_ENV = "QWEN38_CPU_MOE_CALLER_IDLE_ROWS"  # override (0 = the caller always works)
 DEFAULT_W2_MERGE = 1  # bf4_moe.cpp DEFAULT_W2_MERGE_PAIRS: merged down units for every call (D11)
+DEFAULT_FINE_UNITS = 2  # bf4_moe.cpp DEFAULT_FINE_MAX_EXPERTS: DM1 fine units for calls of <= 2 distinct experts
+DEFAULT_FINE_W01_PARTS, DEFAULT_FINE_W2_PARTS = 2, 1  # bf4_moe.cpp: gate/up sections in halves, down per column group
+FINE_UNITS_ENV = "QWEN38_CPU_MOE_FINE_UNITS"  # 0 = off (the pre-DM1 schedule); bitwise the same either way
 MAX_ROWS = 128  # rows per kernel call (bf4_moe.cpp MAX_ROWS); routed() splits larger R into such calls
 
 _DT_F32, _DT_BF16, _DT_I16, _DT_I32, _DT_I64, _DT_U16 = range(6)
@@ -45,6 +48,18 @@ if hasattr(torch, "uint16"):
     _INDEX_DTYPES[torch.uint16] = _DT_U16
 
 _LIB = None
+
+
+def fine_units_from_env() -> bool:
+    """DM1: fine kernel units for few-expert calls (default on); ``QWEN38_CPU_MOE_FINE_UNITS=0`` keeps the pre-DM1
+    schedule. Same bits either way; read once, when the library is first loaded."""
+
+    value = os.environ.get(FINE_UNITS_ENV, "").strip().lower()
+    if value in ("", "1", "on", "true", "yes"):
+        return True
+    if value in ("0", "off", "false", "no"):
+        return False
+    raise ValueError(f"{FINE_UNITS_ENV} must be 0 or 1, got {value!r}")
 
 
 def _lib() -> ctypes.CDLL:
@@ -94,6 +109,12 @@ def _lib() -> ctypes.CDLL:
         lib.q38_set_order.argtypes = [i]
         lib.q38_set_row_block.argtypes = [i]
         lib.q38_set_w2_merge.argtypes = [i]
+        lib.q38_set_fine_units.argtypes = [i, i, i]
+        lib.q38_default_fine_units.restype = i
+        if lib.q38_default_fine_units() != DEFAULT_FINE_UNITS:
+            raise RuntimeError(f"bf4_moe DEFAULT_FINE_MAX_EXPERTS {lib.q38_default_fine_units()} != {DEFAULT_FINE_UNITS}")
+        if not fine_units_from_env():
+            lib.q38_set_fine_units(0, 1, 0)
         lib.q38_max_rows.restype = i
         lib.q38_group_bytes.argtypes = [i]
         lib.q38_group_bytes.restype = u64
@@ -349,6 +370,15 @@ class Qwen38CpuMoE:
         never). Process-wide. Results are bitwise independent of it."""
 
         self._lib.q38_set_w2_merge(int(min_pairs))
+
+    def set_fine_units(
+        self, max_experts: int, w01_parts: int = DEFAULT_FINE_W01_PARTS, w2_parts: int = DEFAULT_FINE_W2_PARTS
+    ) -> None:
+        """DM1 fine units (process-wide, like set_w2_merge): calls of at most ``max_experts`` distinct experts (0 =
+        never) split gate/up sections into ``w01_parts`` (1 / 2 / 4) and down column groups into ``w2_parts`` (0 merged
+        per ring core / 1 / 2 / 4). Bitwise the same whatever the setting."""
+
+        self._lib.q38_set_fine_units(int(max_experts), int(w01_parts), int(w2_parts))
 
     def set_order(self, mode: int) -> None:
         """Work unit order: -1 auto (default: 2 for calls with >= 64 (expert, row) pairs, else 0), 0 largest first,

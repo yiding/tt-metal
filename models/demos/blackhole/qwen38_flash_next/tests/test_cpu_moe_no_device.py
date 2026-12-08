@@ -657,3 +657,121 @@ def test_real_pair_cache_is_bitwise_the_group_cache():
         assert torch.equal(group_out, pair_out)
     with pytest.raises(cache_format.CacheFormatError):  # allow-pytest.raises: layout refusal
         Qwen38CpuMoE(roots["pairs"], layers=(0,), threads=1, populate=False, layout="groups")
+
+
+# -- DM1: fine kernel units ------------------------------------------------------------------------------------------
+
+# (max_experts, w01_parts, w2_parts): off (the pre-DM1 schedule) first, then the default and every other part mix
+_FINE_DEFAULT = (moe_module.DEFAULT_FINE_UNITS, moe_module.DEFAULT_FINE_W01_PARTS, moe_module.DEFAULT_FINE_W2_PARTS)
+_FINE_SETTINGS = ((0, 1, 0), _FINE_DEFAULT, (64, 2, 1), (64, 4, 2), (64, 4, 4), (64, 4, 1), (64, 4, 0), (64, 2, 2), (64, 2, 0))
+
+
+def _fine_outputs(cpu, layer, cases, *, packed=False):
+    """Every case under every fine-unit setting; restores the default after."""
+
+    outs = []
+    try:
+        for setting in _FINE_SETTINGS:
+            cpu.set_fine_units(*setting)
+            row = []
+            for x, idx, sc, cached in cases:
+                cpu.set_layer_mask(layer, cached)
+                row.append(cpu.routed(layer, x, idx, sc))
+            outs.append(row)
+    finally:
+        cpu.set_fine_units(*_FINE_DEFAULT)
+        cpu.set_layer_mask(layer, None)
+    return outs
+
+
+def _missed_cases(generator, layer_fill, rows_list, misses_list, dtype=torch.bfloat16):
+    """Calls whose distinct missed experts number exactly m (the rest of the routed experts masked as cached)."""
+
+    cases = []
+    for rows in rows_list:
+        for m in misses_list:
+            idx, sc = _routing(generator, rows, shared=min(5, 10))
+            if layer_fill is not None:
+                layer_fill(idx)
+            routed = idx.flatten().unique()
+            m_eff = min(m, routed.numel())
+            missed = routed[torch.randperm(routed.numel(), generator=generator)[:m_eff]]
+            cached = [int(e) for e in routed.tolist() if e not in set(missed.tolist())]
+            cases.append((torch.randn(rows, 2560, generator=generator).to(dtype), idx, sc, cached))
+    return cases
+
+
+@pytest.mark.parametrize("threads", [1, 8, 24])
+def test_fine_units_are_bitwise_the_coarse_schedule(synthetic, threads):
+    """DM1: fine units (gate/up and down sections split by output tiles) give the pre-DM1 bits: missed experts 1..16
+    and 40 (the fine path and the coarse path past the bound), rows 1..16 and 32 / 128, bf16 and fp32 hidden."""
+
+    generator = torch.Generator().manual_seed(4100 + threads)
+    rows_list = list(range(1, 17)) if threads == 24 else [1, 2, 5, 10, 16]
+    cases = _missed_cases(generator, synthetic.fill, rows_list, [1, 2, 3, 5, 8, 9, 16])
+    cases += _missed_cases(generator, synthetic.fill, [5, 32, 128], [40, 64, 200], dtype=torch.float32)
+    idx, sc = _skewed_routing(generator, 128)
+    synthetic.fill(idx)
+    cases.append((torch.randn(128, 2560, generator=generator), idx, sc, []))  # prefill chunk, nothing cached
+    with Qwen38CpuMoE.from_pointers([synthetic.pointers()], threads=threads) as cpu:
+        outs = _fine_outputs(cpu, 0, cases)
+    for setting, row in zip(_FINE_SETTINGS[1:], outs[1:]):
+        for i, (a, b) in enumerate(zip(outs[0], row)):
+            assert torch.isfinite(a).all()
+            assert torch.equal(a, b), (setting, i, cases[i][0].shape[0])
+
+
+def test_fine_units_packed_and_idle_caller_bitwise(synthetic):
+    """The served entry (routed_packed, idle caller, async) with fine units equals the off switch's bits."""
+
+    generator = torch.Generator().manual_seed(4242)
+    cases = _missed_cases(generator, synthetic.fill, [1, 5, 10], [1, 3, 6])
+    with Qwen38CpuMoE.from_pointers([synthetic.pointers()], threads=12) as cpu:
+        results = []
+        try:
+            for setting in (_FINE_SETTINGS[0], _FINE_SETTINGS[1]):
+                cpu.set_fine_units(*setting)
+                row = []
+                for x, idx, sc, cached in cases:
+                    cpu.set_layer_mask(0, cached)
+                    bits = _readback(x, idx, sc, torch.Generator().manual_seed(7))
+                    for idle in (0, 128):
+                        cpu.set_caller_idle_rows(idle)
+                        out = torch.full((x.shape[0], 2560), float("nan"))
+                        row.append(cpu.routed_packed(0, bits, out, during=lambda: None).clone())
+                    cpu.set_caller_idle_rows(moe_module.DEFAULT_CALLER_IDLE_ROWS)
+                results.append(row)
+        finally:
+            cpu.set_fine_units(*_FINE_DEFAULT)
+            cpu.set_caller_idle_rows(moe_module.DEFAULT_CALLER_IDLE_ROWS)
+            cpu.set_layer_mask(0, None)
+    for a, b in zip(*results):
+        assert torch.equal(a, b)
+
+
+def test_fine_units_switch(monkeypatch):
+    monkeypatch.delenv(moe_module.FINE_UNITS_ENV, raising=False)
+    assert moe_module.fine_units_from_env() is True
+    for value, want in (("1", True), ("on", True), ("0", False), ("off", False)):
+        monkeypatch.setenv(moe_module.FINE_UNITS_ENV, value)
+        assert moe_module.fine_units_from_env() is want
+    monkeypatch.setenv(moe_module.FINE_UNITS_ENV, "maybe")
+    with pytest.raises(ValueError):
+        moe_module.fine_units_from_env()
+
+
+def test_real_fine_units_are_bitwise_the_coarse_schedule():
+    """DM1 on the model's real caches, both file layouts (pair: TP1 / TP2's default; group): a backbone layer and the
+    MTP layer, missed experts 1..16, decode / verify / B=2 rows."""
+
+    roots = _real_cache_roots()
+    for layout, root in roots.items():
+        with Qwen38CpuMoE(root, layers=(0, 48), threads=24, populate=False, layout=layout) as cpu:
+            for layer in (0, 48):
+                generator = torch.Generator().manual_seed(4800 + layer)
+                cases = _missed_cases(generator, None, [1, 2, 5, 10], list(range(1, 17)))
+                outs = _fine_outputs(cpu, layer, cases)
+                for setting, row in zip(_FINE_SETTINGS[1:], outs[1:]):
+                    for i, (a, b) in enumerate(zip(outs[0], row)):
+                        assert torch.isfinite(a).all()
+                        assert torch.equal(a, b), (layout, layer, setting, i)

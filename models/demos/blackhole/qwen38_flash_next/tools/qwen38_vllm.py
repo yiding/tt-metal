@@ -332,7 +332,9 @@ POOL_TOKENS_ENV = "QWEN38_QSA_POOL_TOKENS"
 # the cap is Q3a's (bf4 2 x 262,144 at seqs 2; bf8 262,144), so the pools at seqs 1 / 2 are unchanged.
 POOL_CONTEXT_BY_EXPERT_DTYPE = {"bf4": (262_144, 262_144), "bf8": (262_144, 131_072)}  # (one sequence, two or more)
 POOL_MAX_SEQS = 4
-POOL_FREE_BYTES_AT_262K_BY_EXPERT_DTYPE = {"bf4": 17_841_000_000, "bf8": 8_450_000_000}  # per card, TP2, seqs 1
+# bf4: 19.466 GB re-measured on the padding-free expert layout (Q6b, model_device_eval at 262,144 on main f5079486;
+# Q2b measured 17.841 on the K-padded layout); bf8: Q2b's.
+POOL_FREE_BYTES_AT_262K_BY_EXPERT_DTYPE = {"bf4": 19_466_000_000, "bf8": 8_450_000_000}  # per card, TP2, seqs 1
 POOL_WORKSPACE_BYTES_BY_EXPERT_DTYPE = {"bf4": 4 << 30, "bf8": 4 << 30}  # the launcher's dtype default workspace
 POOL_MEASURED_CONTEXT = 262_144
 

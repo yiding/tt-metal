@@ -445,7 +445,7 @@ def test_no_device_paged_pool_cap_from_the_measurement() -> None:
     # the measurement holds the cap: a row that leaves too little beside the 262,144 pool caps below the contexts
     tight = vllm_adapter.measured_pool_cap("bf4", 1 << 20)
     assert 262_144 < tight < 2 * 262_144
-    spare = 17_841_000_000 - (4 << 30)
+    spare = 19_466_000_000 - (4 << 30)
     assert tight == 262_144 + spare // (1 << 20)
     assert vllm_adapter.measured_pool_cap("bf4", 1 << 20, 4) == tight
     # the bf8 measurement holds 4 x 131,072 (609,322 tokens beside the build's pool)

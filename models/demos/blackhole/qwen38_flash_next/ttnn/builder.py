@@ -1504,6 +1504,7 @@ class Qwen38TTNNBuilder:
             self.mesh_contract,
             weights,
             collective_topology=self.collective_topology,
+            tt_ccl=self.tt_ccl,  # dm2: the fused form's partial gather (unused by the chain)
         )
 
     def build_target_components(self) -> Qwen38TTNNTargetComponents:

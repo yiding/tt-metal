@@ -50,7 +50,7 @@ void kernel_main() {
 
     // the up projection of slot i's branch: K in order into one fp32 dest tile, packed bf16
     auto project = [&]() {
-        reconfig_data_format(c_lr, c_w);
+        reconfig_data_format(c_w, c_lr);  // srcA = in1 (the weight), srcB = in0 (SrcOrder::Reverse)
         matmul_block_init(c_lr, c_w, 0, 1, 1, 1);
         weight.wait_front(k_tiles);
         tile_regs_acquire();

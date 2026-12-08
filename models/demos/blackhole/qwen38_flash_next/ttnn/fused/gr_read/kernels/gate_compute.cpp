@@ -60,7 +60,7 @@ void kernel_main() {
     // intermediate CB and reload through SrcA (the DRAM-sharded up matmul's path).
     {
         if (g > 0) {
-            reconfig_data_format(c_lr, c_w);
+            reconfig_data_format(c_w, c_lr);  // srcA = in1 (the weight), srcB = in0 (SrcOrder::Reverse)
             pack_reconfig_data_format(c_interm);
             matmul_block_init(c_lr, c_w, 0, 1, 1, 1);
         }

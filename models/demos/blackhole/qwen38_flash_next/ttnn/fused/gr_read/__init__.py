@@ -100,7 +100,8 @@ NONE_CB = 0xFF
 DOWN_SPILL, UP_SPILL = 8, 6
 # The low-rank stage's device sum: off TP4 fast_reduce_nc's current exact fp32 path (kernels/lowrank_compute.cpp,
 # GR_EXACT_FP32_SUM); TP4 keeps the validated program (no define, no UnpackToDest).
-LOWRANK_SUM = {} if TP_SIZE == 4 else {"defines": [("GR_EXACT_FP32_SUM", "1")], "unpack_to_dest_fp32": (0,)}
+EXACT_SUM = {"defines": [("GR_EXACT_FP32_SUM", "1")], "unpack_to_dest_fp32": (0,)}
+LOWRANK_SUM = {} if TP_SIZE == 4 else EXACT_SUM
 # Weight tiles per reader batch (one NoC barrier per batch): TP4's validated 8 (down) and 12 (up); off TP4 the twice /
 # four times longer weight columns are read in wider batches (more reads in flight per core), the same bytes.
 DOWN_WEIGHT_BATCH = 8 if TP_SIZE == 4 else 32
@@ -383,6 +384,18 @@ def _mcast_reader(cores, streams, runtime, *, recv_cb, recv_tiles, senders, zero
     )
 
 
+def _weight_format(weight) -> tuple:
+    """dm2: a weight's CB data format, tile bytes and its matmul's math fidelity, as the chain's linears run it
+    (decode_matmul: HiFi4 for BF16, HiFi2 for BFP8, LoFi for BFP4). The GR weights are BF16 (HiFi4, as validated);
+    the final mixer reuses these programs on its dense-dtype weights."""
+
+    dtype = weight.dtype
+    fidelity = {BF16: "HiFi4", ttnn.bfloat8_b: "HiFi2", ttnn.bfloat4_b: "LoFi"}.get(dtype)
+    if fidelity is None:
+        raise ValueError(f"GR read weight dtype {dtype} is not BF16 / BFP8 / BFP4")
+    return dtype, fp.TILE_BYTES[dtype], getattr(ttnn.MathFidelity, fidelity)
+
+
 def normalize_down(residual, gathered_stats, norm_scale, down_inject, *, down_spill: int = DOWN_SPILL):
     """Stages 2a+2b as one program: the four norm cores multicast the normalized row into the matmul cores' (one per
     partial tile: twelve at the first model) (and write it for stage 3) while those cores prefetch their weight column. ``down_spill``: the chain's down
@@ -391,7 +404,8 @@ def normalize_down(residual, gathered_stats, norm_scale, down_inject, *, down_sp
     rows = residual_rows(residual)
     _expect(gathered_stats, (1, BRANCHES, rows, TILE * STATS_TILES), BF16, "GR gathered stats")
     _expect(norm_scale, (1, BRANCHES, TILE, LOCAL_HIDDEN), FP32, "GR norm_scale rows")
-    _expect(down_inject, (1, 1, FLAT_WIDTH, PARTIAL_WIDTH), BF16, "GR down_inject")
+    w_dtype, w_bytes, w_fidelity = _weight_format(down_inject)
+    _expect(down_inject, (1, 1, FLAT_WIDTH, PARTIAL_WIDTH), w_dtype, "GR down_inject")
     mesh = residual.device()
     normalized = fp.allocate((1, 1, rows, FLAT_WIDTH), BF16, ttnn.TILE_LAYOUT, mesh)
     partial = fp.allocate((1, 1, rows, PARTIAL_WIDTH), FP32, ttnn.TILE_LAYOUT, mesh)
@@ -411,7 +425,7 @@ def normalize_down(residual, gathered_stats, norm_scale, down_inject, *, down_sp
         fp.cb_descriptor(7, BF16, TILE_BF16, NORM_TILES, p_set),
         fp.cb_descriptor(16, BF16, TILE_BF16, NORM_TILES, p_set),
         fp.cb_descriptor(8, BF16, TILE_BF16, FLAT_TILES, all_set),
-        fp.cb_descriptor(9, BF16, TILE_BF16, DOWN_WEIGHT_CB_TILES, w_set),
+        fp.cb_descriptor(9, w_dtype, w_bytes, DOWN_WEIGHT_CB_TILES, w_set),
         fp.cb_descriptor(10, FP32, TILE_FP32, 1, w_set),
         fp.cb_descriptor(17, FP32, TILE_FP32, 1, w_set),
     ]
@@ -460,7 +474,9 @@ def normalize_down(residual, gathered_stats, norm_scale, down_inject, *, down_sp
         raise ValueError(
             f"GR down spill {down_spill} must be a multiple of the 8-tile weight push dividing {FLAT_TILES}"
         )
-    down = fp.compute_kernel(DOWN, w_set, [FLAT_TILES, 8, 8, 9, 17, down_spill, 10], fp32_dest=True)
+    down = fp.compute_kernel(
+        DOWN, w_set, [FLAT_TILES, 8, 8, 9, 17, down_spill, 10], fidelity=w_fidelity, fp32_dest=True
+    )
     writer = _writer(w_set, [(partial, 17)], [(core, [(1, w, 1, 1)]) for w, core in enumerate(workers)])
     meta = fp.program_meta(
         NAME,
@@ -487,11 +503,22 @@ def low_rank_gate(gathered_partials, normalized, up, *, up_spill: int = UP_SPILL
     same per-tile LLK sequences: bitwise the program above)."""
 
     shape = tuple(gathered_partials.shape)
-    if len(shape) != 4 or shape[:2] != (TP_SIZE, 1) or shape[3] != PARTIAL_WIDTH or gathered_partials.dtype != FP32:
-        raise ValueError(f"GR gathered partials must be fp32 [4, 1, rows, {PARTIAL_WIDTH}], got {shape}")
+    if (
+        len(shape) != 4
+        or shape[0] not in (TP_SIZE, 1)
+        or shape[1] != 1
+        or shape[3] != PARTIAL_WIDTH
+        or gathered_partials.dtype != FP32
+    ):
+        raise ValueError(f"GR gathered partials must be fp32 [{TP_SIZE} or 1, 1, rows, {PARTIAL_WIDTH}], got {shape}")
+    # parts: the partials summed here; 1 = an already reduced row (dm2's final mixer feeds the chain's all-reduce),
+    # copied exactly (the fp32 add path) before the one BF16 rounding.
+    parts = shape[0]
+    lowrank_sum = LOWRANK_SUM if parts == TP_SIZE else EXACT_SUM
     rows = shape[2]
     _expect(normalized, (1, 1, rows, FLAT_WIDTH), BF16, "GR normalized row")
-    _expect(up, (1, 1, PARTIAL_WIDTH, FLAT_WIDTH), BF16, "GR up")
+    w_dtype, w_bytes, w_fidelity = _weight_format(up)
+    _expect(up, (1, 1, PARTIAL_WIDTH, FLAT_WIDTH), w_dtype, "GR up")
     mesh = gathered_partials.device()
     block = fp.allocate((1, 1, rows, LOCAL_HIDDEN), BF16, ttnn.TILE_LAYOUT, mesh)
     injection = fp.allocate((1, 1, rows, BRANCHES), BF16, ttnn.TILE_LAYOUT, mesh)
@@ -513,13 +540,13 @@ def low_rank_gate(gathered_partials, normalized, up, *, up_spill: int = UP_SPILL
     w_set, p_set, all_set = _core_set(workers), _core_set(producers), _core_set(workers + producers)
     plain_set, inject_set = _core_set(plain), _core_set(inject)
     cbs = [
-        fp.cb_descriptor(0, FP32, TILE_FP32, t * TP_SIZE, p_set),
+        fp.cb_descriptor(0, FP32, TILE_FP32, t * parts, p_set),
         fp.cb_descriptor(1, FP32, TILE_FP32, 1, p_set),
         fp.cb_descriptor(2, BF16, TILE_BF16, t, p_set),
         fp.cb_descriptor(16, BF16, TILE_BF16, t, p_set),
         fp.cb_descriptor(17, BF16, TILE_BF16, 1, inject_set),
         fp.cb_descriptor(8, BF16, TILE_BF16, PARTIAL_TILES, all_set),
-        fp.cb_descriptor(9, BF16, TILE_BF16, BRANCHES * PARTIAL_TILES * GATE_TILES_PER_CORE, w_set),
+        fp.cb_descriptor(9, w_dtype, w_bytes, BRANCHES * PARTIAL_TILES * GATE_TILES_PER_CORE, w_set),
         fp.cb_descriptor(10, BF16, TILE_BF16, BRANCHES * GATE_TILES_PER_CORE, w_set),
         fp.cb_descriptor(11, BF16, TILE_BF16, 1, w_set),
         fp.cb_descriptor(12, BF16, TILE_BF16, BRANCHES, w_set),
@@ -533,17 +560,17 @@ def low_rank_gate(gathered_partials, normalized, up, *, up_spill: int = UP_SPILL
         [(gathered_partials, 0)],
         [(CONST_ZERO, 1)],
         [
-            (core, ([_stream(gathered_partials, t, TP_SIZE, c * t, PARTIAL_TILES, 1, TP_SIZE)], [0]))
+            (core, ([_stream(gathered_partials, t, parts, c * t, PARTIAL_TILES, 1, parts)], [0]))
             for c, core in enumerate(producers)
         ],
     )
     computes = [
-        fp.compute_kernel(LOWRANK, plain_set, [t, TP_SIZE, t, 16, 17], fp32_dest=True, **LOWRANK_SUM),
-        fp.compute_kernel(LOWRANK, inject_set, [t, TP_SIZE, inject_local, 16, 17], fp32_dest=True, **LOWRANK_SUM),
+        fp.compute_kernel(LOWRANK, plain_set, [t, parts, t, 16, 17], fp32_dest=True, **lowrank_sum),
+        fp.compute_kernel(LOWRANK, inject_set, [t, parts, inject_local, 16, 17], fp32_dest=True, **lowrank_sum),
     ]
     if GATE_PIPE:
         senders = _hub_writers(mesh, producers, inject_core, rects, injection)
-        gate_kernels = _gate_pipe_kernels(w_set, workers, normalized, up, block, n_tiles)
+        gate_kernels = _gate_pipe_kernels(w_set, workers, normalized, up, block, n_tiles, w_fidelity)
         semaphores = [fp.semaphore_descriptor(i, all_set) for i in (ROW_FLAG, HUB_SEM, GATE_HALF_SEM)]
     else:
         senders = [
@@ -564,7 +591,7 @@ def low_rank_gate(gathered_partials, normalized, up, *, up_spill: int = UP_SPILL
                 extra=(injection, 17),
             ),
         ]
-        gate_kernels = _gate_kernels(w_set, workers, normalized, up, block, n_tiles, up_spill)
+        gate_kernels = _gate_kernels(w_set, workers, normalized, up, block, n_tiles, up_spill, w_fidelity)
         semaphores = [fp.semaphore_descriptor(0, all_set)]
     meta = fp.program_meta(
         NAME,
@@ -626,7 +653,7 @@ def _hub_writers(mesh, producers, inject_core, rects, injection):
     return kernels
 
 
-def _gate_kernels(w_set, workers, normalized, up, block, n_tiles, up_spill):
+def _gate_kernels(w_set, workers, normalized, up, block, n_tiles, up_spill, fidelity=ttnn.MathFidelity.HiFi4):
     """low_rank_gate's gate cores as validated: the whole weight prefetched in one batch, then the four branches."""
 
     g = GATE_TILES_PER_CORE  # core j's hidden tiles j * g .. j * g + g - 1 (one at TP4 / TP2)
@@ -654,6 +681,7 @@ def _gate_kernels(w_set, workers, normalized, up, block, n_tiles, up_spill):
         GATE,
         w_set,
         [PARTIAL_TILES, BRANCHES, 8, 9, 10, 11, 12, 13, 14, 18, up_spill, 15],
+        fidelity=fidelity,  # only the up matmul multiplies on the FPU (sigmoid / product SFPU, branch sum FPU add)
         fp32_dest=True,
         unpack_to_dest_fp32=(10, 12, 13),
         defines=GATE_DEFINES,
@@ -662,7 +690,7 @@ def _gate_kernels(w_set, workers, normalized, up, block, n_tiles, up_spill):
     return [receiver, gate_k, writer]
 
 
-def _gate_pipe_kernels(w_set, workers, normalized, up, block, n_tiles):
+def _gate_pipe_kernels(w_set, workers, normalized, up, block, n_tiles, fidelity=ttnn.MathFidelity.HiFi4):
     """The pipelined gate cores (``GATE_PIPE``): per-branch weight pushes in a per-core rotated branch order, each
     column's K split over the two RISCs' NoCs (``GATE_K_SPLIT``), the low-rank row received on the writer RISC."""
 
@@ -690,6 +718,7 @@ def _gate_pipe_kernels(w_set, workers, normalized, up, block, n_tiles):
         w_set,
         [PARTIAL_TILES, BRANCHES, 8, 9, 10, 11, 12, 13, 14, 18, 15],
         [(core, [j % GATE_ROTATIONS]) for j, core in enumerate(workers)],
+        fidelity=fidelity,  # only the up matmul multiplies on the FPU
         fp32_dest=True,
         unpack_to_dest_fp32=(10, 12, 13),
     )

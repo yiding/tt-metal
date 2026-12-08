@@ -305,7 +305,26 @@ def _rectangle(mesh, width: int, height: int, *, rows_above: int):
     return consumers, producers, (xs[0], ys[0], xs[-1], ys[-1])
 
 
+CORE_MERGE_ENV = "QWEN38_GR_CORE_MERGE"
+
+
+def core_merge_from_env() -> bool:
+    """dg10: gr_read's and gr_recip_last's kernel, CB and semaphore core sets as few rectangles (default);
+    ``QWEN38_GR_CORE_MERGE=0`` keeps one CoreRange per core. Same cores, args and programs either way (bitwise); only
+    the launch's dispatch differs (~6 us per layer trace segment at B=1)."""
+
+    value = os.environ.get(CORE_MERGE_ENV, "").strip().lower()
+    if value in ("", "1", "on", "true", "yes"):
+        return True
+    if value in ("0", "off", "false", "no"):
+        return False
+    raise ValueError(f"{CORE_MERGE_ENV} must be 0 or 1, got {value!r}")
+
+
 def _core_set(cores) -> ttnn.CoreRangeSet:
+    cores = list(cores)
+    if core_merge_from_env():
+        return fp.cells_to_ranges(cores)
     return ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cores])
 
 

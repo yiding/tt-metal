@@ -83,8 +83,10 @@ struct JobCost {
 JobCost job_cost(const MoEExpertRowsShape& shape, const ExpertRowsPlan& plan, uint32_t num_shards, tt::ARCH arch) {
     const uint32_t hidden_tiles = shape.hidden_tiles(), intermediate_tiles = shape.intermediate_tiles();
     const uint32_t w0_w1_k_rows = hidden_tiles + shape.bias_rows(), w2_k_rows = intermediate_tiles + shape.bias_rows();
-    const auto layouts = shard_layouts(hidden_tiles, intermediate_tiles, shape.has_bias, num_shards);
-    const PreparedLayout prepared = prepared_layout(hidden_tiles, intermediate_tiles, shape.has_bias, num_shards);
+    const auto layouts =
+        shard_layouts(hidden_tiles, intermediate_tiles, shape.has_bias, num_shards, shape.weight_tiles_per_txn);
+    const PreparedLayout prepared =
+        prepared_layout(hidden_tiles, intermediate_tiles, shape.has_bias, num_shards, shape.weight_tiles_per_txn);
     JobCost per_job;
     // tiles each bank (shard) streams for one job: group 0's W0/W1 runs split at the bank pieces, W2 in its own bank
     std::vector<double> bank_tiles(num_shards, 0.0);
@@ -274,6 +276,8 @@ MoEExpertRowsShape expert_rows_shape(
     shape.mapping_page_bytes = aligned_page(tensor_args.tilize_expert_mapping_tensor);
     shape.has_bias = args.has_bias;
     shape.weight_format = moe_weight_format(tensor_args.matmul_w0_w1_tensor);
+    shape.weight_tiles_per_txn = moe_weight_tiles_per_txn(
+        shape.hidden_tiles(), shape.intermediate_tiles(), args.has_bias, args.bh_ring_size, args.weight_tiles_per_txn);
     return shape;
 }
 

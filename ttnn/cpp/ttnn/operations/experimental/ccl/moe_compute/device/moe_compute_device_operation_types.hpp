@@ -74,6 +74,11 @@ struct MoEComputeParams {
     // the double buffer), for callers that read only the combine output. The ring path writes them either way.
     bool placement_outputs = true;
 
+    // The weights' DRAM transaction in tiles when the caller packed them with another transaction than the shape's
+    // (moe_ring::tiles_per_txn_for_shape): nullopt is the shape's. Only kPaddingFreeTilesPerTxn is taken
+    // (moe_weight_txn_request_refusal); ttnn::prim::moe_compute stores the shape's own value as nullopt.
+    std::optional<uint32_t> weight_tiles_per_txn;
+
     // Same value as combine_params->axis (single source of truth when combine_params is set).
     // ComputeOnly path returns nullopt; Full-path call-sites must unwrap with .value().
     std::optional<uint32_t> cluster_axis() const {
@@ -83,7 +88,7 @@ struct MoEComputeParams {
     auto attributes() const {
         using ttsl::reflection::Attribute;
         std::vector<std::tuple<std::string, Attribute>> attrs;
-        attrs.reserve(15);
+        attrs.reserve(16);
         attrs.emplace_back("layer_id", layer_id);
         attrs.emplace_back("output_height_shard_dim", output_height_shard_dim);
         attrs.emplace_back("intermediate_size", intermediate_size);
@@ -99,6 +104,7 @@ struct MoEComputeParams {
         attrs.emplace_back("math_fidelity", static_cast<uint32_t>(math_fidelity));
         attrs.emplace_back("fp32_dest_acc_en", fp32_dest_acc_en);
         attrs.emplace_back("placement_outputs", placement_outputs);
+        attrs.emplace_back("weight_tiles_per_txn", weight_tiles_per_txn);
         return attrs;
     }
 };

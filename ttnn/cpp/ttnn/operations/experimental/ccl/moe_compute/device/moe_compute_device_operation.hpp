@@ -31,15 +31,42 @@ std::optional<std::string> moe_weight_dtype_refusal(const ttnn::Tensor& w0_w1, c
 tt::DataFormat moe_weight_format(const ttnn::Tensor& weights);
 uint32_t moe_weight_tile_bytes(const ttnn::Tensor& weights);
 
-// The shape's weight transaction (moe_ring::tiles_per_txn_for_shape, which does not depend on the dtype, so the
-// prepared layout does not either) must fit one NoC packet at the weights' tile size: BFLOAT8_B is refused at the
-// 20-tile shape (20 x 1088 B > 16 KB). Both paths read that layout. The reason, or nullopt.
+// The padding-free weight transaction a caller may pack and ask for (weight_tiles_per_txn) where the shape's
+// transaction pads K: 16 tiles, blocks of 8 K rows (gate/up K 64 = 8 x 8 and down K 16 = 2 x 8 at hidden 2048 /
+// intermediate 512, where the shape's 14 tiles pad 64 -> 70 and 16 -> 21). 9,216 B in BFLOAT4_B; 16 BFLOAT8_B tiles
+// (17,408 B) do not fit a 16 KB NoC packet (moe_weight_txn_refusal).
+constexpr uint32_t kPaddingFreeTilesPerTxn = 16;
+
+// The weights' DRAM transaction of a call in tiles: the caller's (weight_tiles_per_txn) or the shape's
+// (moe_ring::tiles_per_txn_for_shape). Both paths read the prepared layout of this transaction.
+uint32_t moe_weight_tiles_per_txn(
+    uint32_t hidden_tiles,
+    uint32_t intermediate_tiles,
+    bool has_bias,
+    uint32_t num_cores,
+    std::optional<uint32_t> weight_tiles_per_txn);
+
+// Whether a caller's weight_tiles_per_txn is taken, independent of the dtype: nullopt or the shape's own value, or
+// kPaddingFreeTilesPerTxn without bias on an 8-core ring over a shape that takes the default transaction and keeps
+// whole 4-wide W2 a2a iterations (the half-width last iteration is a 20-tile layout's only). The reason, or nullopt.
+std::optional<std::string> moe_weight_txn_request_refusal(
+    uint32_t hidden_tiles,
+    uint32_t intermediate_tiles,
+    bool has_bias,
+    uint32_t num_cores,
+    std::optional<uint32_t> weight_tiles_per_txn);
+
+// The call's weight transaction (moe_weight_tiles_per_txn; the shape's does not depend on the dtype, so the prepared
+// layout does not either) must fit one NoC packet at the weights' tile size: BFLOAT8_B is refused at the 20-tile shape
+// (20 x 1088 B > 16 KB) and with kPaddingFreeTilesPerTxn (16 x 1088 B). Both paths read that layout. The reason, or
+// nullopt.
 std::optional<std::string> moe_weight_txn_refusal(
     uint32_t hidden_tiles,
     uint32_t intermediate_tiles,
     bool has_bias,
     uint32_t num_cores,
-    tt::DataFormat weight_format);
+    tt::DataFormat weight_format,
+    std::optional<uint32_t> weight_tiles_per_txn = std::nullopt);
 
 struct MoEComputeDeviceOperation {
     using operation_attributes_t = MoEComputeParams;
@@ -90,7 +117,8 @@ std::vector<Tensor> moe_compute(
     const std::optional<float>& activation_limit = std::nullopt,
     tt::tt_metal::MathFidelity math_fidelity = tt::tt_metal::MathFidelity::LoFi,
     bool fp32_dest_acc_en = false,
-    bool placement_outputs = true);
+    bool placement_outputs = true,
+    const std::optional<uint32_t>& weight_tiles_per_txn = std::nullopt);
 
 using ttnn::experimental::prim::get_moe_combine_cores;
 using ttnn::experimental::prim::get_moe_tilize_drain_core;

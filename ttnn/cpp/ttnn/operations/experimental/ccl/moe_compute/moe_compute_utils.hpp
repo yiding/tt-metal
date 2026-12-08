@@ -61,7 +61,8 @@ WeightMemoryConfigs get_weight_mem_configs(
     uint32_t experts_per_device,
     uint32_t hidden_size,
     uint32_t intermediate_size,
-    bool has_bias = false);
+    bool has_bias = false,
+    std::optional<uint32_t> weight_tiles_per_txn = std::nullopt);
 
 // Append per-device shared experts after routed experts along the experts dim.
 //

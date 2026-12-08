@@ -334,6 +334,7 @@ ttsl::hash::hash_t MoEComputePlaceDeviceOperation::compute_program_hash(
     keyed.activation_limit = std::nullopt;
     keyed.math_fidelity = tt::tt_metal::MathFidelity::LoFi;
     keyed.fp32_dest_acc_en = false;
+    keyed.weight_tiles_per_txn = std::nullopt;  // the placement program does not read the weights
     return ttsl::hash::hash_objects_with_default_seed(keyed, tensor_args);
 }
 

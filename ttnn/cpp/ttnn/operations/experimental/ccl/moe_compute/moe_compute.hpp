@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <string>
 #include <vector>
 
 #include <tt-metalium/base_types.hpp>
@@ -40,7 +41,15 @@ std::vector<ttnn::Tensor> moe_compute(
     const std::optional<float>& activation_limit = std::nullopt,
     tt::tt_metal::MathFidelity math_fidelity = tt::tt_metal::MathFidelity::LoFi,
     bool fp32_dest_acc_en = false,
-    bool placement_outputs = true);
+    bool placement_outputs = true,
+    const std::optional<uint32_t>& weight_tiles_per_txn = std::nullopt);
+
+// What this build's moe_compute takes beyond its first form, for callers that must refuse a build without it (a packed
+// layout or weight dtype an older build would misread):
+//   "expert_weights_bfloat8_b": BFLOAT8_B expert weights (W0/W1 and W2 of one dtype, BFLOAT4_B or BFLOAT8_B)
+//   "weight_tiles_per_txn":     the weight_tiles_per_txn argument (and get_weight_mem_configs'), the padding-free
+//                               16-tile layout (kPaddingFreeTilesPerTxn)
+std::vector<std::string> moe_compute_capabilities();
 
 std::vector<ttnn::CoreCoord> get_moe_combine_cores(
     ttnn::MeshDevice* mesh_device,

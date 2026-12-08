@@ -418,11 +418,11 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
     // The weights' format (BFP4 or BFP8, validate_call): the weight CB's format and tile size, from which dm0 and dm1
     // take their tile bytes.
     const tt::DataFormat weight_format = moe_weight_format(matmul_w0_w1_tensor);
-    // Per-shape DRAM transaction size of both weight streams (moe_ring::tiles_per_txn_for_shape: 14 tiles, or 20
-    // for the 2560/640 expert on the 8-bank ring, BFP4 only: moe_weight_txn_refusal), passed to the kernels as the
-    // "tiles_per_txn" compile arg.
-    const uint32_t weight_tiles_per_txn =
-        moe_ring::tiles_per_txn_for_shape(hidden_tiles, intermediate_tiles, args.has_bias, matmul_num_cores);
+    // DRAM transaction size of both weight streams (moe_weight_tiles_per_txn: the shape's, 14 tiles or 20 for the
+    // 2560/640 expert on the 8-bank ring, BFP4 only; or the caller's padding-free 16: moe_weight_txn_refusal), passed
+    // to the kernels as the "tiles_per_txn" compile arg.
+    const uint32_t weight_tiles_per_txn = moe_weight_tiles_per_txn(
+        hidden_tiles, intermediate_tiles, args.has_bias, matmul_num_cores, args.weight_tiles_per_txn);
     const uint32_t weight_tiles_per_block = moe_ring::W0_W1_TXNS_PER_BLOCK * weight_tiles_per_txn;
 
     const uint32_t tilize_bounding_box_num_cores = tilize_bounding_box.size();

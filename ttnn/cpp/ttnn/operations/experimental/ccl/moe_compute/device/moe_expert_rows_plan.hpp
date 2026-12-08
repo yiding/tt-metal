@@ -70,7 +70,9 @@ struct PreparedLayout {
     GroupRun w2_groups{0, false};
 };
 
-PreparedLayout prepared_layout(uint32_t hidden_tiles, uint32_t intermediate_tiles, bool has_bias, uint32_t num_shards);
+// tiles_per_txn: the layout's DRAM transaction (MoEExpertRowsShape::weight_tiles_per_txn).
+PreparedLayout prepared_layout(
+    uint32_t hidden_tiles, uint32_t intermediate_tiles, bool has_bias, uint32_t num_shards, uint32_t tiles_per_txn);
 
 // moe_compute's prepared layout of one ring position
 struct ShardLayout {
@@ -83,7 +85,7 @@ struct ShardLayout {
 };
 
 std::vector<ShardLayout> shard_layouts(
-    uint32_t hidden_tiles, uint32_t intermediate_tiles, bool has_bias, uint32_t num_shards);
+    uint32_t hidden_tiles, uint32_t intermediate_tiles, bool has_bias, uint32_t num_shards, uint32_t tiles_per_txn);
 
 // Byte offsets of the expert rows reader's routing scratch (cb_routing). [table, jobs) is the routing table block the
 // root core writes to DRAM for the placement program. With replicated routing every core reads every token's routing

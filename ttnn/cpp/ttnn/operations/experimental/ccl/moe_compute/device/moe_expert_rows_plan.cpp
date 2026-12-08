@@ -453,9 +453,8 @@ struct Planner {
 
 }  // namespace
 
-PreparedLayout prepared_layout(uint32_t hidden_tiles, uint32_t intermediate_tiles, bool has_bias, uint32_t num_shards) {
-    const uint32_t tiles_per_txn =
-        moe_ring::tiles_per_txn_for_shape(hidden_tiles, intermediate_tiles, has_bias, num_shards);
+PreparedLayout prepared_layout(
+    uint32_t hidden_tiles, uint32_t intermediate_tiles, bool has_bias, uint32_t num_shards, uint32_t tiles_per_txn) {
     const uint32_t block = moe_ring::W0_W1_TXNS_PER_BLOCK * tiles_per_txn;
     const uint32_t bias_rows = has_bias ? 1 : 0;
     const uint32_t w0_w1_k_rows = hidden_tiles + bias_rows, w2_k_rows = intermediate_tiles + bias_rows;
@@ -474,9 +473,7 @@ PreparedLayout prepared_layout(uint32_t hidden_tiles, uint32_t intermediate_tile
 }
 
 std::vector<ShardLayout> shard_layouts(
-    uint32_t hidden_tiles, uint32_t intermediate_tiles, bool has_bias, uint32_t num_shards) {
-    const uint32_t tiles_per_txn =
-        moe_ring::tiles_per_txn_for_shape(hidden_tiles, intermediate_tiles, has_bias, num_shards);
+    uint32_t hidden_tiles, uint32_t intermediate_tiles, bool has_bias, uint32_t num_shards, uint32_t tiles_per_txn) {
     const uint32_t w0_w1_k_rows = hidden_tiles + (has_bias ? 1 : 0);
     const uint32_t column_blocks = tt::div_up(w0_w1_k_rows, moe_ring::block_tiles_h(tiles_per_txn));
     const uint32_t half_column_blocks = tt::div_up(w0_w1_k_rows, moe_ring::half_block_tiles_h(tiles_per_txn));
@@ -520,8 +517,13 @@ PlanOrRefusal plan_expert_rows(
         return std::string("zero row tiles per job");
     }
     // the prepared layout's transaction at the weights' tile size (both paths read the same layout)
-    if (auto refusal =
-            moe_weight_txn_refusal(hidden_tiles, intermediate_tiles, shape.has_bias, num_shards, shape.weight_format)) {
+    if (auto refusal = moe_weight_txn_refusal(
+            hidden_tiles,
+            intermediate_tiles,
+            shape.has_bias,
+            num_shards,
+            shape.weight_format,
+            shape.weight_tiles_per_txn)) {
         return *refusal;
     }
     const CoreCoord grid = mesh_device->compute_with_storage_grid_size();
@@ -543,8 +545,10 @@ PlanOrRefusal plan_expert_rows(
             weight_tile_bytes,
             kGroupTiles);
     }
-    const auto layouts = shard_layouts(hidden_tiles, intermediate_tiles, shape.has_bias, num_shards);
-    const PreparedLayout prepared = prepared_layout(hidden_tiles, intermediate_tiles, shape.has_bias, num_shards);
+    const auto layouts =
+        shard_layouts(hidden_tiles, intermediate_tiles, shape.has_bias, num_shards, shape.weight_tiles_per_txn);
+    const PreparedLayout prepared =
+        prepared_layout(hidden_tiles, intermediate_tiles, shape.has_bias, num_shards, shape.weight_tiles_per_txn);
     uint32_t most_groups = 0;
     for (uint32_t position = 0; position < num_shards; ++position) {
         const ShardLayout& shard = layouts[position];

@@ -225,8 +225,10 @@ tt::tt_metal::ProgramDescriptor build_expert_rows_program_descriptor(
     const ttnn::Tensor& table_tensor = tensor_return_value[1];
 
     const uint32_t weight_tile_bytes = shape.weight_tile_bytes();
-    const PreparedLayout layout = prepared_layout(hidden_tiles, intermediate_tiles, shape.has_bias, num_shards);
-    const auto shards = shard_layouts(hidden_tiles, intermediate_tiles, shape.has_bias, num_shards);
+    const PreparedLayout layout =
+        prepared_layout(hidden_tiles, intermediate_tiles, shape.has_bias, num_shards, shape.weight_tiles_per_txn);
+    const auto shards =
+        shard_layouts(hidden_tiles, intermediate_tiles, shape.has_bias, num_shards, shape.weight_tiles_per_txn);
     const uint32_t w0_w1_tiles = prepared_tiles_per_expert(tensor_args.w0_w1_tensor.logical_shape());
     const uint32_t w2_tiles = prepared_tiles_per_expert(tensor_args.w2_tensor.logical_shape());
     TT_FATAL(
@@ -558,8 +560,8 @@ void MoEExpertRowsFactory::override_runtime_arguments(
     // Buffer addresses are bindings. The layer's weight addresses are offsets that layer_id moves.
     const auto& shape = args.shape;
     const uint32_t num_shards = shard_banks_of(tensor_args.w0_w1_tensor).size();
-    const PreparedLayout layout =
-        prepared_layout(shape.hidden_tiles(), shape.intermediate_tiles(), shape.has_bias, num_shards);
+    const PreparedLayout layout = prepared_layout(
+        shape.hidden_tiles(), shape.intermediate_tiles(), shape.has_bias, num_shards, shape.weight_tiles_per_txn);
     const auto layer_weights = layer_weight_args(args, tensor_args, layout);
     auto& reader_args_by_core = tt::tt_metal::GetRuntimeArgs(program, kRowsReaderKernelIdx);
     for (auto& reader_args_column : reader_args_by_core) {

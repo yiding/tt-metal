@@ -35,6 +35,7 @@
 #include "ttnn/tensor/tensor.hpp"
 
 #include "device/kernels/moe_ring_common.h"
+#include "device/moe_compute_device_operation.hpp"
 
 namespace ttnn::experimental {
 
@@ -456,7 +457,8 @@ WeightMemoryConfigs get_weight_mem_configs(
     uint32_t experts_per_device,
     uint32_t hidden_size,
     uint32_t intermediate_size,
-    bool has_bias) {
+    bool has_bias,
+    std::optional<uint32_t> weight_tiles_per_txn) {
     TT_FATAL(
         hidden_size % TILE_SIZE == 0, "hidden_size ({}) must be divisible by TILE_SIZE ({})", hidden_size, TILE_SIZE);
     TT_FATAL(
@@ -476,8 +478,13 @@ WeightMemoryConfigs get_weight_mem_configs(
     const uint32_t num_cores = static_cast<uint32_t>(w0_w1_shard_map.size());
     const uint32_t num_banks = shard_maps.dram_core_range_set.num_cores();
 
-    // Per-shape DRAM transaction size (both streams) and the stored rows of one block.
-    const uint32_t tiles_per_txn = ::moe_ring::tiles_per_txn_for_shape(Ht, Nt_w0_w1, has_bias, num_cores);
+    // DRAM transaction size (both streams): the shape's, or the caller's padding-free one (the layout the weights were
+    // packed with, which moe_compute must be called with too); and the stored rows of one block.
+    const auto txn_refusal = ttnn::experimental::prim::moe_weight_txn_request_refusal(
+        Ht, Nt_w0_w1, has_bias, num_cores, weight_tiles_per_txn);
+    TT_FATAL(!txn_refusal.has_value(), "get_weight_mem_configs: {}", txn_refusal.value_or(""));
+    const uint32_t tiles_per_txn =
+        ttnn::experimental::prim::moe_weight_tiles_per_txn(Ht, Nt_w0_w1, has_bias, num_cores, weight_tiles_per_txn);
     const uint32_t block_rows = ::moe_ring::block_tiles_h(tiles_per_txn) * TILE_SIZE;
 
     // Compact W0/W1 layout (prepare_w0_w1_tensor_for_moe_compute): every bank holds the same whole blocks

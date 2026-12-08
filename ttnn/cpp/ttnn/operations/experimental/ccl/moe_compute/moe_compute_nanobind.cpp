@@ -131,6 +131,15 @@ void bind_moe_compute(nb::module_& mod) {
           that read only the combine output; it saves the placement work on every call.
           The ring path writes them either way. Part of the program cache key.
 
+        - ``weight_tiles_per_txn`` (optional, default ``None``: the shape's): the DRAM
+          transaction in tiles the weights were packed with (``tiles_per_txn`` of the
+          packers, and the same value to ``get_weight_mem_configs``). The shape's
+          transaction is 14 tiles (20 at hidden 2560 / intermediate 640 on an 8-bank ring);
+          16, the padding-free layout where 14 pads K (e.g. hidden 2048 / intermediate 512),
+          is taken without bias on an 8-bank Blackhole ring, in BFLOAT4_B only (16 BFLOAT8_B
+          tiles exceed one 16 KB NoC packet). Weights packed with another transaction than the
+          call's are refused by their page count. See ``moe_compute_capabilities``.
+
         - ``compute_only`` (default ``False``): When ``True``, run only the expert
           matmuls and skip the A2A combine. The op then returns **5** tensors (the
           matmul output is the final output, slot 4) instead of 6, and all combine-path
@@ -283,7 +292,22 @@ void bind_moe_compute(nb::module_& mod) {
         nb::arg("activation_limit") = nb::none(),
         nb::arg("math_fidelity") = tt::tt_metal::MathFidelity::LoFi,
         nb::arg("fp32_dest_acc_en") = false,
-        nb::arg("placement_outputs") = true);
+        nb::arg("placement_outputs") = true,
+        nb::arg("weight_tiles_per_txn") = nb::none());
+
+    ttnn::bind_function<"moe_compute_capabilities", "ttnn.experimental.">(
+        mod,
+        R"doc(
+        What this build's ``moe_compute`` takes beyond its first form, as a list of names, so that a caller can refuse
+        a build that would misread its weights instead of computing garbage:
+
+        - ``"expert_weights_bfloat8_b"``: BFLOAT8_B expert weights (W0/W1 and W2 of one dtype, BFLOAT4_B or BFLOAT8_B).
+        - ``"weight_tiles_per_txn"``: the ``weight_tiles_per_txn`` argument of ``moe_compute`` and
+          ``get_weight_mem_configs`` (the padding-free 16-tile layout).
+
+        A build without this function has neither.
+        )doc",
+        &ttnn::experimental::moe_compute_capabilities);
 }
 
 void bind_get_moe_combine_cores(nb::module_& mod) {
@@ -401,6 +425,11 @@ void bind_moe_compute_utils(nb::module_& mod) {
         When ``has_bias`` is true, padded K (for W0/W1) and N (for W2) grow by
         one tile and are re-aligned to a multiple of ``BLOCK_TILES_H`` tiles.
 
+        ``weight_tiles_per_txn`` (optional): the DRAM transaction the weights were packed
+        with when it is not the shape's (``tiles_per_txn`` of the packers); only 16, the
+        padding-free layout, is taken (no bias, an 8-bank ring, a 14-tile shape). Pass the
+        same value to ``moe_compute``.
+
         Returns an object with ``w0_w1`` and ``w2`` ``MemoryConfig`` attributes.
         )doc",
         &ttnn::experimental::get_weight_mem_configs,
@@ -410,7 +439,8 @@ void bind_moe_compute_utils(nb::module_& mod) {
         nb::arg("experts_per_device"),
         nb::arg("hidden_size"),
         nb::arg("intermediate_size"),
-        nb::arg("has_bias") = false);
+        nb::arg("has_bias") = false,
+        nb::arg("weight_tiles_per_txn") = nb::none());
 
     ttnn::bind_function<"add_shared_expert_weights", "ttnn.experimental.">(
         mod,

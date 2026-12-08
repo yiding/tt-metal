@@ -67,14 +67,64 @@ tt::DataFormat moe_weight_format(const ttnn::Tensor& weights) {
 
 uint32_t moe_weight_tile_bytes(const ttnn::Tensor& weights) { return tt::tile_size(moe_weight_format(weights)); }
 
+uint32_t moe_weight_tiles_per_txn(
+    uint32_t hidden_tiles,
+    uint32_t intermediate_tiles,
+    bool has_bias,
+    uint32_t num_cores,
+    std::optional<uint32_t> weight_tiles_per_txn) {
+    return weight_tiles_per_txn.value_or(
+        moe_ring::tiles_per_txn_for_shape(hidden_tiles, intermediate_tiles, has_bias, num_cores));
+}
+
+std::optional<std::string> moe_weight_txn_request_refusal(
+    uint32_t hidden_tiles,
+    uint32_t intermediate_tiles,
+    bool has_bias,
+    uint32_t num_cores,
+    std::optional<uint32_t> weight_tiles_per_txn) {
+    const uint32_t shape_txn = moe_ring::tiles_per_txn_for_shape(hidden_tiles, intermediate_tiles, has_bias, num_cores);
+    if (!weight_tiles_per_txn.has_value() || *weight_tiles_per_txn == shape_txn) {
+        return std::nullopt;
+    }
+    const uint32_t requested = *weight_tiles_per_txn;
+    if (requested != kPaddingFreeTilesPerTxn) {
+        return fmt::format(
+            "weight_tiles_per_txn={} is not taken: the weights' transaction is the shape's ({} tiles) or {} tiles",
+            requested,
+            shape_txn,
+            kPaddingFreeTilesPerTxn);
+    }
+    if (has_bias || num_cores != 8 || shape_txn != moe_ring::DEFAULT_TILES_PER_TXN) {
+        return fmt::format(
+            "weight_tiles_per_txn={} is taken without bias on an 8-core ring over a {}-tile shape, got has_bias={}, "
+            "{} ring cores, the shape's transaction {} tiles",
+            requested,
+            moe_ring::DEFAULT_TILES_PER_TXN,
+            has_bias,
+            num_cores,
+            shape_txn);
+    }
+    if (moe_ring::w2_last_a2a_iter_half(hidden_tiles, num_cores, requested)) {
+        return fmt::format(
+            "weight_tiles_per_txn={} at hidden size {} tiles on {} ring cores would end W2 in a half-width a2a "
+            "iteration, which only the 20-tile layout has",
+            requested,
+            hidden_tiles,
+            num_cores);
+    }
+    return std::nullopt;
+}
+
 std::optional<std::string> moe_weight_txn_refusal(
     uint32_t hidden_tiles,
     uint32_t intermediate_tiles,
     bool has_bias,
     uint32_t num_cores,
-    tt::DataFormat weight_format) {
+    tt::DataFormat weight_format,
+    std::optional<uint32_t> weight_tiles_per_txn) {
     const uint32_t tiles_per_txn =
-        moe_ring::tiles_per_txn_for_shape(hidden_tiles, intermediate_tiles, has_bias, num_cores);
+        moe_weight_tiles_per_txn(hidden_tiles, intermediate_tiles, has_bias, num_cores, weight_tiles_per_txn);
     const uint32_t weight_tile_bytes = tt::tile_size(weight_format);
     const uint32_t burst = tt::tt_metal::hal::get_noc_max_burst_size_bytes();
     if (tiles_per_txn * weight_tile_bytes > burst) {
@@ -106,7 +156,8 @@ void MoEComputeDeviceOperation::validate_on_program_cache_miss(
             args.intermediate_size / tile_w,
             args.has_bias,
             args.bh_ring_size,
-            moe_weight_format(tensor_args.matmul_w0_w1_tensor));
+            moe_weight_format(tensor_args.matmul_w0_w1_tensor),
+            args.weight_tiles_per_txn);
         TT_FATAL(!txn_refusal.has_value(), "moe_compute: {}", txn_refusal.value_or(""));
     }
 
@@ -155,6 +206,16 @@ void MoEComputeDeviceOperation::validate_call(const operation_attributes_t& args
         rank_of(tensor_args.tilize_expert_mapping_tensor));
     const auto weight_refusal = moe_weight_dtype_refusal(tensor_args.matmul_w0_w1_tensor, tensor_args.matmul_w2_tensor);
     TT_FATAL(!weight_refusal.has_value(), "moe_compute: {}", weight_refusal.value_or(""));
+    {
+        constexpr uint32_t tile_w = tt::constants::TILE_WIDTH;
+        const auto request_refusal = moe_weight_txn_request_refusal(
+            tensor_args.tilize_input_tensor.logical_shape()[-1] / tile_w,
+            args.intermediate_size / tile_w,
+            args.has_bias,
+            args.bh_ring_size,
+            args.weight_tiles_per_txn);
+        TT_FATAL(!request_refusal.has_value(), "moe_compute: {}", request_refusal.value_or(""));
+    }
     TT_FATAL(
         rank_of(tensor_args.matmul_w0_w1_tensor) == 6,
         "matmul_w0_w1_tensor must be rank 6 ([num_cores, L, E, groups_per_core, K, 4*TILE_SIZE]); got rank {}",
@@ -171,11 +232,12 @@ void MoEComputeDeviceOperation::validate_call(const operation_attributes_t& args
     // transaction size.
     if (args.has_bias) {
         constexpr uint32_t tile_h = tt::constants::TILE_HEIGHT;
-        const uint32_t tiles_per_txn = moe_ring::tiles_per_txn_for_shape(
+        const uint32_t tiles_per_txn = moe_weight_tiles_per_txn(
             tensor_args.tilize_input_tensor.logical_shape()[-1] / tile_h,
             args.intermediate_size / tile_h,
             true,
-            args.bh_ring_size);
+            args.bh_ring_size,
+            args.weight_tiles_per_txn);
         const uint32_t w0w1_rows_per_block = moe_ring::block_tiles_h(tiles_per_txn) * tile_h;
         const uint32_t w2_rows_per_block = moe_ring::block_tiles_h(tiles_per_txn) * tile_h;
 
@@ -644,7 +706,8 @@ std::vector<ttnn::Tensor> moe_compute(
     const std::optional<float>& activation_limit,
     const tt::tt_metal::MathFidelity math_fidelity,
     const bool fp32_dest_acc_en,
-    const bool placement_outputs) {
+    const bool placement_outputs,
+    const std::optional<uint32_t>& weight_tiles_per_txn) {
     using OperationType = ttnn::experimental::prim::MoEComputeDeviceOperation;
     TT_FATAL(
         placement_outputs || !compute_only,
@@ -847,7 +910,15 @@ std::vector<ttnn::Tensor> moe_compute(
         .activation_limit = activation_limit,
         .math_fidelity = math_fidelity,
         .fp32_dest_acc_en = fp32_dest_acc_en,
-        .placement_outputs = placement_outputs};
+        .placement_outputs = placement_outputs,
+        // the shape's own transaction is stored as nullopt, so naming it gives the call (and its program keys)
+        // without the argument
+        .weight_tiles_per_txn =
+            weight_tiles_per_txn.has_value() &&
+                    *weight_tiles_per_txn != moe_ring::tiles_per_txn_for_shape(
+                                                 hidden_tiles, intermediate_size / 32, has_bias, ring_n)
+                ? weight_tiles_per_txn
+                : std::nullopt};
     const OperationType::tensor_args_t tensor_args{
         .tilize_input_tensor = tilize_input_tensor,
         .tilize_expert_indices_tensor = tilize_expert_indices_tensor,

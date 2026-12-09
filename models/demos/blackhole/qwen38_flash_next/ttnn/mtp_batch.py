@@ -536,6 +536,32 @@ def _gdn_layer_shared(batch, layer, attention_input, lane_states, moves, inputs,
     )
 
 
+def _qsa_layer_shared(batch, layer, attention_input, lane_states, moves, inputs, paged_view, qsa_chunk_constants):
+    """DQ1: the QSA layer's lanes around one gather, one set of projections, one out-projection and one reduce-scatter
+    on the batch tile (``Qwen38TTNNQSA.forward_verify_shared``), each lane's tails on its own B=1 state under its
+    paged view; every lane's commit of the previous pass runs first. Returns the lane-major attention output tile, or
+    None where the shared body does not serve (nothing has run then)."""
+
+    lanes = [
+        (generic_state.attention, layer_verify.attention, lane_inputs.rope, lane_inputs.qsa_verify, chunk_constants)
+        for (generic_state, layer_verify), lane_inputs, chunk_constants in zip(lane_states, inputs, qsa_chunk_constants)
+    ]
+    if not layer.attention.verify_shared_admits(lanes):
+        return None
+    for lane, (_generic_state, layer_verify), lane_inputs in zip(batch.lanes, lane_states, inputs):
+        if lane_inputs.selectors is not None:
+            with paged_view(lane.view):
+                layer.attention.commit_verify(layer_verify.attention, lane_inputs.selectors)
+    l1 = ttnn.L1_MEMORY_CONFIG
+    return layer.attention.forward_verify_shared(
+        attention_input,
+        lanes,
+        extract=lambda source, u: _move(batch, moves.extract[batch.lanes[u].index], source, l1),
+        merge=lambda tiles: _merge(batch, moves, tiles),
+        lane_context=lambda u: paged_view(batch.lanes[u].view),
+    )
+
+
 def _forward_layer_batch(
     batch: Qwen38TTNNMTPBatchState,
     layer,
@@ -586,6 +612,10 @@ def _forward_layer_batch(
     attention_hidden = None
     if isinstance(layer.attention, Qwen38TTNNGDN):
         attention_hidden = _gdn_layer_shared(batch, layer, attention_input, lane_states, moves, inputs, paged_view)
+    else:
+        attention_hidden = _qsa_layer_shared(
+            batch, layer, attention_input, lane_states, moves, inputs, paged_view, qsa_chunk_constants
+        )
     outputs = []
     for lane, (generic_state, layer_verify), lane_inputs, chunk_constants in zip(
         batch.lanes, lane_states, inputs, qsa_chunk_constants

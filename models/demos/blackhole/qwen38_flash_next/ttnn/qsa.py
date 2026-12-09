@@ -25,7 +25,7 @@ import math
 import os
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 import torch
 from loguru import logger
@@ -396,6 +396,14 @@ QSA_LIVE_ROWS = TP_SIZE == 2 and os.environ.get("QWEN38_QSA_LIVE_ROWS", "1") != 
 # rows (no query slice before the live sparse_sdpa) and program 5 reads the R-row attention, zero-filling the tile rows
 # past it (no pad after it). Bitwise: the same bytes reach every op. QWEN38_QSA_LIVE_VIEWS=0: slice / pad.
 QSA_LIVE_VIEWS = TP_SIZE == 2 and os.environ.get("QWEN38_QSA_LIVE_VIEWS", "1") != "0"
+# DQ1 ([[2026-12-09 - q38fn qsa lanes batching]]): a batch pass's QSA layer runs its lanes around one hidden gather, one
+# set of the five projections, one out-projection and one reduce-scatter on the lane-major batch tile
+# (Qwen38TTNNQSA.forward_verify_shared); each lane's tails stay its own. QWEN38_QSA_LANES_SHARED=0: the per-lane body.
+QSA_LANES_SHARED_ENV = "QWEN38_QSA_LANES_SHARED"
+
+
+def qsa_lanes_shared_from_env(environ: Mapping[str, str] | None = None) -> bool:
+    return (os.environ if environ is None else environ).get(QSA_LANES_SHARED_ENV, "1").strip() != "0"
 
 
 def live_neg_mask_applies(rows: int) -> bool:
@@ -7478,6 +7486,8 @@ class Qwen38TTNNQSA:
         live_rows: int | None = None,
         kv_end: int | None = None,
         prefill_qg=None,
+        gated_memory_config=None,
+        qg_owned: bool = True,
     ):
         # q = [zeros | Q at its group's K columns] per local head over the rows, untilized, the zero heads appended
         # (_sparse_query) -- unless a fused tail built it (``sparse_query``: the verify rows' main tail, 32 heads, or
@@ -7517,8 +7527,13 @@ class Qwen38TTNNQSA:
             # the verify tile under program 5 (qsa_rows_post_attention): the qg shard came instead of the chain's
             # gate.  The program serves the row-tile form it admits; any other form takes the chain's gate from it.
             if self._post_attention_rows is not None and self._post_attention_rows_admits(sparse_output, qg_ws):
-                local_flat = self._post_attention_rows(sparse_output, qg_ws, memory_config=self.out_act_memory_config)
-                _deallocate(sparse_output, qg_ws)
+                # DQ1's shared lanes body lands the gated rows in DRAM (merged before one out-projection) and owns qg
+                local_flat = self._post_attention_rows(
+                    sparse_output, qg_ws, memory_config=gated_memory_config or self.out_act_memory_config
+                )
+                _deallocate(sparse_output)
+                if qg_owned:
+                    _deallocate(qg_ws)
                 _retag_tensor(local_flat, reference=state.packed_kv_cache, shard_dim=3)
                 self.mesh_contract.validate_tensor(local_flat, placement=TensorPlacement.HEAD_SHARDED, shard_dim=3)
                 _require_shape(local_flat, (1, 1, rows, LOCAL_QUERY_WIDTH), "fused gated QSA attention rows")
@@ -8287,25 +8302,18 @@ class Qwen38TTNNQSA:
         state,
         verify_state: Qwen38TTNNQSAVerifyState,
         verify: Qwen38TTNNQSAVerifyInputs,
+        projections=None,
     ):
         """The two index linears on the gathered tile, then the fused index tail of the verify rows (ttnn/fused/qsa_rows
         index_tail_rows) in place of :meth:`_index_query_tail` and :meth:`_write_compressed_index_verify`: the rotated
-        index queries ``[1, H, 32, 128]``, ``verify_state.raw_rows`` and the compressed rows of blocks P // 4 (+ 1)."""
+        index queries ``[1, H, 32, 128]``, ``verify_state.raw_rows`` and the compressed rows of blocks P // 4 (+ 1).
+        ``projections`` (DQ1, the shared lanes body): this lane's ``(index_q, raw_key)`` rows in place of the linears
+        (the caller's; ``full_hidden`` is the placement reference only)."""
 
-        index_q_ws = ttnn.linear(
-            full_hidden,
-            self.weights.index_q,
-            memory_config=ttnn.L1_WIDTH_SHARDED_MEMORY_CONFIG,
-            program_config=self.index_q_program_config,
-            compute_kernel_config=self.projection_compute_config,
-        )
-        raw_key_ws = ttnn.linear(
-            full_hidden,
-            self.weights.index_k,
-            memory_config=ttnn.L1_WIDTH_SHARDED_MEMORY_CONFIG,
-            program_config=self.index_program_config,
-            compute_kernel_config=self.projection_compute_config,
-        )
+        if projections is None:
+            index_q_ws, raw_key_ws = self._index_projections_rows(full_hidden)
+        else:
+            index_q_ws, raw_key_ws = projections
         rotated = self._index_tail_rows(
             index_q_ws,
             raw_key_ws,
@@ -8324,21 +8332,35 @@ class Qwen38TTNNQSA:
             eps=self.rms_norm_eps,
             **_paged_kwargs(state),
         )
-        _deallocate(index_q_ws, raw_key_ws)
+        if projections is None:
+            _deallocate(index_q_ws, raw_key_ws)
         _require_shape(rotated, (1, INDEX_QUERY_HEADS_PER_DEVICE, CHUNK_ROWS, INDEX_HEAD_DIM), "fused verify index query")
         _retag_tensor(rotated, reference=full_hidden, shard_dim=1)
         self.mesh_contract.validate_tensor(rotated, placement=TensorPlacement.HEAD_SHARDED, shard_dim=1)
         return rotated
 
-    def _main_tail_rows_step(self, full_hidden, cos, sin, state, verify: Qwen38TTNNQSAVerifyInputs, constants):
-        """The three main linears on the gathered tile, then the fused main tail of the verify rows
-        (ttnn/fused/qsa_rows main_tail_rows) in place of the chain: the decode program's norm / RoPE / head-split /
-        query kernels on the tile's 32 rows and the KV write of rows P .. P + R - 1 (P and R read on the core). The
-        gate keeps the chain's head slices of qg, which are faster here than the decode post-attention program, unless
-        program 5 (``qsa_rows_post_attention``) is on: then the qg shard itself is returned for it. Returns the sparse
-        query ``[1,32,32,512]`` ROW_MAJOR and the gate ``[1,6,32,256]`` TILE (or the qg shard)."""
+    def _index_projections_rows(self, full_hidden):
+        """The index query and raw key linears on the gathered 32-row tile (L1 width-sharded outputs)."""
 
-        rows = constants.rows
+        index_q_ws = ttnn.linear(
+            full_hidden,
+            self.weights.index_q,
+            memory_config=ttnn.L1_WIDTH_SHARDED_MEMORY_CONFIG,
+            program_config=self.index_q_program_config,
+            compute_kernel_config=self.projection_compute_config,
+        )
+        raw_key_ws = ttnn.linear(
+            full_hidden,
+            self.weights.index_k,
+            memory_config=ttnn.L1_WIDTH_SHARDED_MEMORY_CONFIG,
+            program_config=self.index_program_config,
+            compute_kernel_config=self.projection_compute_config,
+        )
+        return index_q_ws, raw_key_ws
+
+    def _main_projections_rows(self, full_hidden):
+        """The query-gate, key and value linears on the gathered 32-row tile (L1 width-sharded outputs)."""
+
         qg_ws = ttnn.linear(
             full_hidden,
             self.weights.qg,
@@ -8360,6 +8382,21 @@ class Qwen38TTNNQSA:
             program_config=self.kv_program_config,
             compute_kernel_config=self.projection_compute_config,
         )
+        return qg_ws, k_ws, v_ws
+
+    def _main_tail_rows_step(
+        self, full_hidden, cos, sin, state, verify: Qwen38TTNNQSAVerifyInputs, constants, projections=None
+    ):
+        """The three main linears on the gathered tile, then the fused main tail of the verify rows
+        (ttnn/fused/qsa_rows main_tail_rows) in place of the chain: the decode program's norm / RoPE / head-split /
+        query kernels on the tile's 32 rows and the KV write of rows P .. P + R - 1 (P and R read on the core). The
+        gate keeps the chain's head slices of qg, which are faster here than the decode post-attention program, unless
+        program 5 (``qsa_rows_post_attention``) is on: then the qg shard itself is returned for it. Returns the sparse
+        query ``[1,32,32,512]`` ROW_MAJOR and the gate ``[1,6,32,256]`` TILE (or the qg shard)."""
+
+        rows = constants.rows
+        # DQ1 (the shared lanes body): this lane's (qg, k, v) rows from the caller, which owns them all
+        qg_ws, k_ws, v_ws = self._main_projections_rows(full_hidden) if projections is None else projections
         # D40 D: the query's R live rows only, where the live rows' key-split sparse_sdpa takes them
         live = (
             QSA_LIVE_VIEWS
@@ -8383,7 +8420,8 @@ class Qwen38TTNNQSA:
             **_paged_kwargs(state),
             query_rows=query_rows,
         )
-        _deallocate(k_ws, v_ws)
+        if projections is None:
+            _deallocate(k_ws, v_ws)
         _require_shape(sparse_query, (1, 32, query_rows, 2 * HEAD_DIM), "fused padded sparse QSA query rows")
         _retag_tensor(sparse_query, reference=state.packed_kv_cache, shard_dim=1)
         if self._post_attention_rows is not None:
@@ -8601,6 +8639,117 @@ class Qwen38TTNNQSA:
             )
         _deallocate(sparse_indices)
         output = self._project_output_rows(local_attention, full_hidden, constants)
+        _deallocate(full_hidden)
+        return output
+
+    def verify_shared_admits(self, lanes) -> bool:
+        """Whether :meth:`forward_verify_shared` serves ``lanes`` (``(state, verify_state, rope, verify, constants)``
+        each): two or more lanes of one live row count R, every lane on the fused index tail, the fused rows main tail
+        and program 5 (the TP2 verify form), and ``QWEN38_QSA_LANES_SHARED`` on (the default)."""
+
+        if len(lanes) < 2 or not qsa_lanes_shared_from_env() or not TP_COLLECTIVES:
+            return False
+        if self._index_tail_rows is None or self._post_attention_rows is None or not ROWS_MAIN_TAIL_FUSED:
+            return False
+        rows = lanes[0][3].rows
+        for state, _verify_state, _rope, verify, constants in lanes:
+            if verify.rows != rows or verify.position is None or constants.rows != CHUNK_ROWS:
+                return False
+            if not self.verify_rows_main_tail(verify.rows, state):
+                return False
+        return len(lanes) * rows <= CHUNK_ROWS
+
+    def forward_verify_shared(self, hidden_tile, lanes, *, extract, merge, lane_context):
+        """Every lane's :meth:`forward_verify_generic` with one hidden gather, one set of the five projections, one
+        out-projection and one reduce-scatter on the lane-major batch tile (DQ1), where :meth:`verify_shared_admits`
+        holds.
+
+        ``hidden_tile`` is the lane-major ``[1,1,32,640]`` tile (row ``u*R + j`` = lane u's row j, rows past ``B*R``
+        zero); ``lanes`` the lanes' ``(state, verify_state, rope, verify, constants)``; ``extract(source, u)`` and
+        ``merge(tiles)`` the caller's exact 0/1 row moves (lane u's rows to rows ``0 .. R-1`` of a tile of their own,
+        rows past R zero, and the lanes' rows back lane-major); ``lane_context(u)`` the context each lane's tail runs
+        in (its paged view). The projections and the out-projection are row-independent programs on the same 32-row
+        tile as a lane's B=1 pass, the gather and the reduce-scatter move or sum each row on its own, and each lane's
+        tails read its own rows at rows ``0 .. R-1`` of its own tiles as at B=1, so each lane's rows of the result are
+        bitwise its B=1 pass's. Returns the lane-major ``[1,1,32,640]`` output tile (a new buffer the caller frees)."""
+
+        if not self.verify_shared_admits(lanes):
+            raise ValueError("the shared QSA verify body needs two or more lanes on the TP2 fused verify form")
+        for state, verify_state, rope, verify, constants in lanes:
+            self._validate_generic_state(state)
+            self._validate_verify_state(verify_state)
+            self._validate_rope_rows(rope.cos, rope.sin, CHUNK_ROWS, "QSA verify RoPE")
+            self._validate_rope_rows(rope.block_start_cos, rope.block_start_sin, CHUNK_ROWS, "QSA verify block-start RoPE")
+            self._validate_verify_inputs(verify)
+            if self._generic_paged(state) and not verify.paged:
+                raise ValueError("a paged QSA state needs verify inputs derived with its page table")
+            if constants.allocated_compressed_blocks != self.allocated_compressed_blocks:
+                raise ValueError(
+                    f"QSA chunk constants were built for {constants.allocated_compressed_blocks} blocks, "
+                    f"the layer has {self.allocated_compressed_blocks}"
+                )
+        constants = lanes[0][4]
+        full_hidden = self._all_gather_hidden_rows(hidden_tile, constants)
+        # the five projections once; the lanes' moves read them interleaved (the shards are the linears' outputs)
+        shared = []
+        for ws in (*self._index_projections_rows(full_hidden), *self._main_projections_rows(full_hidden)):
+            shared.append(ttnn.to_memory_config(ws, ttnn.L1_MEMORY_CONFIG))
+            _deallocate(ws)
+        outputs = []
+        try:
+            for u, (state, verify_state, rope, verify, lane_constants) in enumerate(lanes):
+                with lane_context(u):
+                    index_q, raw_key, qg, k, v = (extract(source, u) for source in shared)
+                    index_query = self._index_tail_rows_step(
+                        full_hidden,
+                        rope.cos,
+                        rope.sin,
+                        rope.block_start_cos,
+                        rope.block_start_sin,
+                        state,
+                        verify_state,
+                        verify,
+                        projections=(index_q, raw_key),
+                    )
+                    _deallocate(index_q, raw_key)
+                    live_mask = (
+                        verify.live_neg_mask
+                        if verify.live_neg_mask is not None
+                        and self._rows_fused is not None
+                        and self._selection_row_fused is not None
+                        and TP_COLLECTIVES
+                        and verify.chunk.indexer_neg_mask is not None
+                        and self._topk_row_splits(verify.rows, verify=True) is not None
+                        and sdpa_key_splits(verify.rows, self._sdpa_role(verify.rows)) is not None
+                        else None
+                    )
+                    masked_scores = self._score_blocks_chunk(index_query, state, verify.chunk, live_mask=live_mask)
+                    _deallocate(index_query)
+                    sparse_indices = self._materialize_rows_chunk(
+                        masked_scores, verify.chunk, lane_constants, live_rows=verify.rows, state=state
+                    )
+                    sparse_query, gate, qg_ws = self._main_tail_rows_step(
+                        full_hidden, rope.cos, rope.sin, state, verify, lane_constants, projections=(qg, k, v)
+                    )
+                    _deallocate(k, v)
+                    local_attention = self._sparse_value_attention_rows(
+                        None,
+                        gate,
+                        sparse_indices,
+                        state,
+                        lane_constants,
+                        sparse_query=sparse_query,
+                        qg_ws=qg_ws,
+                        live_rows=verify.rows,
+                        gated_memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                    )
+                    _deallocate(sparse_indices)
+                    outputs.append(local_attention)
+        finally:
+            _deallocate(*shared)
+        merged = merge(outputs)  # the gated rows' placement (the merge keeps its tiles' topology)
+        _deallocate(*outputs)
+        output = self._project_output_rows(merged, full_hidden, constants)
         _deallocate(full_hidden)
         return output
 

@@ -2868,9 +2868,11 @@ def forward_commit(
     state: Qwen38TTNNTextModelGenericState,
     *,
     observer: Callable[[str], Any] | None = None,
+    gdn_committed: bool = False,
 ):
     """The commits of one pass as their own body: every layer's PLE / GDN / QSA commit of the previous pass's
-    accepted prefix, then the MTP alignment layer's raw-history commit.
+    accepted prefix, then the MTP alignment layer's raw-history commit. ``gdn_committed`` (dg11: the batch's
+    :func:`commit_gdn_lanes` already ran this lane's GDN commits) skips the GDN layers' commits.
 
     Lets a pass run ``draft -> commit -> forward_verify(catch_up=False)`` so the commit replay overlaps the host's PLE
     lookup. No host tensor, no position change.
@@ -2893,12 +2895,13 @@ def forward_commit(
                 layer.ple.commit_rows(layer_verify.ple, selectors)
                 generic_state.ple.token_context = None
             if isinstance(layer.attention, Qwen38TTNNGDN):
-                layer.attention.commit_rows(
-                    generic_state.attention,
-                    layer_verify.attention,
-                    selectors,
-                    step_committed_rows=layer_verify.gdn_step_anchor,
-                )
+                if not gdn_committed:
+                    layer.attention.commit_rows(
+                        generic_state.attention,
+                        layer_verify.attention,
+                        selectors,
+                        step_committed_rows=layer_verify.gdn_step_anchor,
+                    )
             else:
                 layer.attention.commit_verify(layer_verify.attention, selectors)
             processed_layers += 1
@@ -2909,6 +2912,39 @@ def forward_commit(
         selectors.deallocate()
     except BaseException as error:
         model._mark_poisoned("forward_commit", processed_layers, error)
+
+
+def commit_gdn_lanes(model: Qwen38TTNNTextModel, lanes) -> bool:
+    """dg11: every GDN layer's commit of two or more lanes (``lanes``: each lane's ``(verify, state)``), one program
+    per layer for all lanes (``Qwen38TTNNGDN.commit_rows_batch``). All or nothing: returns False with nothing run
+    unless every GDN layer serves it for every lane; then each lane's ``forward_commit`` runs with
+    ``gdn_committed=True``. Each lane's GDN states are bitwise its own ``forward_commit``'s (the lanes' states are
+    disjoint and the GDN commits are independent of the layers' other commits)."""
+
+    if len(lanes) < 2 or model.poisoned:
+        return False
+    for verify, _ in lanes:
+        _validate_verify_state(model, verify)
+    plan = []
+    for index, layer in enumerate(model.layers):
+        if not isinstance(layer.attention, Qwen38TTNNGDN):
+            continue
+        entries = [
+            (state.layers[index].attention, verify.layers[index].attention, verify.accepted, verify.layers[index].gdn_step_anchor)
+            for verify, state in lanes
+        ]
+        if not layer.attention.commit_rows_batch_admits(entries):
+            return False
+        plan.append((layer, entries))
+    processed_layers = 0
+    try:
+        for layer, entries in plan:
+            if not layer.attention.commit_rows_batch(entries):
+                raise RuntimeError(f"the batched GDN commit stopped serving layer {layer.layer_index}")
+            processed_layers += 1
+    except BaseException as error:
+        model._mark_poisoned("commit_gdn_lanes", processed_layers, error)
+    return True
 
 
 def capture_commit(

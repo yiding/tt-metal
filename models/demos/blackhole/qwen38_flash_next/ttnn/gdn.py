@@ -3861,6 +3861,49 @@ class Qwen38TTNNGDN:
         self._advance_history_rows(rows_state, selectors)
         state.validate()
 
+    def commit_rows_batch(self, lanes) -> bool:
+        """dg11: :meth:`commit_rows` of two or more lanes in one program (``gdn_rows_scan.run_commit_lanes``: every
+        lane's pick and FIR history select), where each lane's commit is the fold's pick.
+
+        ``lanes`` holds each lane's ``(state, rows_state, accepted, step_committed_rows)`` (its B=1 states, its fp32
+        ``[1,1,1,1]`` accept count, its anchor flag). Returns False with nothing run where the batched form does not
+        serve (fewer than two lanes, ``QWEN38_GDN_LANES_BATCH=0``, a lane off the fold or on a step anchor, unlike
+        layouts): the caller then commits each lane with :meth:`commit_rows`. Each lane's state and history are
+        bitwise its own :meth:`commit_rows`."""
+
+        if not self.commit_rows_batch_admits(lanes):
+            return False
+        scan_module = fused.gdn_rows_scan
+        tensors = [
+            (accepted, scan_module.buffers_of(rows_state).prefix, state.recurrent, rows_state.history, rows_state.qkv)
+            for state, rows_state, accepted, _ in lanes
+        ]
+        scan_module.run_commit_lanes(*(list(column) for column in zip(*tensors)))
+        for state, _, _, _ in lanes:
+            state.validate()
+        return True
+
+    def commit_rows_batch_admits(self, lanes) -> bool:
+        """Whether :meth:`commit_rows_batch` serves ``lanes`` (see there)."""
+
+        scan_module = fused.gdn_rows_scan
+        if len(lanes) < 2 or len(lanes) > scan_module.MAX_COMMIT_LANES or not scan_module.lanes_batch_from_env():
+            return False
+        rows = None
+        for state, rows_state, accepted, anchor in lanes:
+            self._validate_state(state)
+            lane_rows = self._validate_rows_state(rows_state)
+            if anchor or accepted is None or rows_state.constants.tile_rows != CHUNK_SIZE:
+                return False
+            if scan_module.admitted_buffers(rows_state, state) is None or lane_rows != (rows or lane_rows):
+                return False
+            rows = lane_rows
+        tensors = [
+            (accepted, scan_module.buffers_of(rows_state).prefix, state.recurrent, rows_state.history, rows_state.qkv)
+            for state, rows_state, accepted, _ in lanes
+        ]
+        return scan_module.admits_commit_lanes(*zip(*tensors))
+
     def commit_rows_full(self, state: Qwen38TTNNGDNState, rows_state: Qwen38TTNNGDNRowsState, final_state) -> None:
         """Commit every row of the last ``forward_rows`` pass (the long chunk: no accept scalar, no re-run).
 

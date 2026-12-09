@@ -509,8 +509,15 @@ def _gdn_layer_shared(batch, layer, attention_input, lane_states, moves, inputs,
     lanes = [(generic_state.attention, layer_verify.attention) for generic_state, layer_verify in lane_states]
     if not layer.attention.rows_shared_admits(lanes):
         return None
+    # dg11: the lanes' commits as one program where it serves
+    commits = [
+        (generic_state.attention, layer_verify.attention, getattr(lane_inputs.selectors, "accepted", None), layer_verify.gdn_step_anchor)
+        for (generic_state, layer_verify), lane_inputs in zip(lane_states, inputs)
+        if lane_inputs.selectors is not None
+    ]
+    batched = layer.attention.commit_rows_batch(commits)
     for lane, (generic_state, layer_verify), lane_inputs in zip(batch.lanes, lane_states, inputs):
-        if lane_inputs.selectors is not None:
+        if lane_inputs.selectors is not None and not batched:
             with paged_view(lane.view):
                 layer.attention.commit_rows(
                     generic_state.attention,
@@ -1186,9 +1193,11 @@ def forward_commit_batch(model, batch: Qwen38TTNNMTPBatchState, *, paged_view) -
     """Every lane's B=1 commit body (``mtp_v2.forward_commit``) in one body."""
 
     _validate(model, batch)
+    # dg11: every lane's GDN commits as one program per layer where it serves (else each lane's own, below)
+    gdn_committed = mtp_v2.commit_gdn_lanes(model, [(lane.verify, lane.state) for lane in batch.lanes])
     for lane in batch.lanes:
         with paged_view(lane.view):
-            mtp_v2.forward_commit(model, lane.verify, lane.state)
+            mtp_v2.forward_commit(model, lane.verify, lane.state, gdn_committed=gdn_committed)
 
 
 # --------------------------------------------------------------------------- the draft

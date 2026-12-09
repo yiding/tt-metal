@@ -44,6 +44,8 @@ READER = fp.kernel_source(NAME, "reader.cpp")
 WRITER = fp.kernel_source(NAME, "writer.cpp")
 COMPUTE = fp.kernel_source(NAME, "compute.cpp")
 PICK = fp.kernel_source(NAME, "pick.cpp")
+# dg11: B lanes' commits (pick + FIR history select) in one data-movement program
+COMMIT_LANES = fp.kernel_source(NAME, "commit_lanes.cpp")
 # the lanes form (one (value head, lane) item per core, the whole head per core, compute.cpp shared)
 READER_LANES = fp.kernel_source(NAME, "reader_lanes.cpp")
 WRITER_LANES = fp.kernel_source(NAME, "writer_lanes.cpp")
@@ -617,6 +619,84 @@ def run_pick(accepted, prefix, recurrent):
     )
     fp.run_program([accepted, prefix, recurrent], fp.program_descriptor([kernel], cbs), meta=meta)
     return recurrent
+
+
+MAX_COMMIT_LANES = 4
+
+
+def _commit_lanes_problem(accepted, prefixes, recurrents, histories, qkvs) -> str | None:
+    lanes = len(accepted)
+    if not (lanes == len(prefixes) == len(recurrents) == len(histories) == len(qkvs)) or not 1 <= lanes <= MAX_COMMIT_LANES:
+        return f"{NAME} lanes commit takes 1..{MAX_COMMIT_LANES} lanes' accepts, prefixes, states, histories, qkv"
+    rows = int(prefixes[0].shape[0])
+    if not 1 <= rows <= TILE:
+        return f"{NAME} lanes commit: {rows} prefix slots"
+    shapes = (
+        (accepted, (1, 1, 1, 1), FP32, "accept count"),
+        (prefixes, (rows, HEADS, HEAD_DIM, HEAD_DIM), FP32, "prefix states"),
+        (recurrents, (1, HEADS, HEAD_DIM, HEAD_DIM), FP32, "state"),
+        (histories, (1, 1, TILE, QKV_WIDTH), BF16, "history"),
+        (qkvs, (1, 1, TILE, QKV_WIDTH), BF16, "qkv rows"),
+    )
+    for tensors, shape, dtype, label in shapes:
+        for u, tensor in enumerate(tensors):
+            if tuple(tensor.shape) != shape or tensor.dtype != dtype:
+                return f"{NAME} lanes commit: lane {u}'s {label} must be {list(shape)} {dtype}, got {tensor.shape} {tensor.dtype}"
+            tiled = tensor.layout == ttnn.TILE_LAYOUT or tensors is accepted  # the accept count: one fp32 page
+            if not tiled or fp.accessor_args(tensor) != fp.accessor_args(tensors[0]):
+                return f"{NAME} lanes commit: lane {u}'s {label} differs from lane 0's layout"
+    return None
+
+
+def admits_commit_lanes(accepted, prefixes, recurrents, histories, qkvs) -> bool:
+    """Whether :func:`run_commit_lanes` takes these lanes' tensors (shapes, dtypes, tile layout, lane 0's layouts)."""
+
+    return _commit_lanes_problem(accepted, prefixes, recurrents, histories, qkvs) is None
+
+
+def run_commit_lanes(accepted, prefixes, recurrents, histories, qkvs):
+    """dg11: B lanes' commits under the fold in one data-movement program. Lane u (its own B=1 tensors) gets
+    ``recurrents[u] = prefixes[u][accepted[u]]`` (``run_pick``) and ``histories[u]`` rows 0..2 = window rows
+    ``accepted[u] + 1 ..`` of ``[histories[u] rows 0..2 | qkvs[u]]``, rows 3..31 zero (gdn.py's
+    ``_advance_history_rows``: the concat and the exact 0/1 select matmul). ``accepted[u]`` is lane u's fp32
+    ``[1, 1, 1, 1]`` device accept count. Every lane's tensors must share lane 0's layouts."""
+
+    problem = _commit_lanes_problem(accepted, prefixes, recurrents, histories, qkvs)
+    if problem is not None:
+        raise ValueError(problem)
+    lanes, rows = len(accepted), int(prefixes[0].shape[0])
+    mesh = prefixes[0].device()
+    qkv_tiles = QKV_WIDTH // TILE
+    items = []
+    for u in range(lanes):
+        items += [(u << 24) | index for index in range(HEADS * HT)]  # pick items (head * 4 + col)
+        items += [(1 << 31) | (u << 24) | col for col in range(qkv_tiles)]  # history items
+    work = fp.split_work(len(items), mesh)
+    cores = fp.core_rectangle(work, mesh)
+    cta = [rows]
+    for tensor in (accepted[0], prefixes[0], recurrents[0], histories[0], qkvs[0]):
+        cta.extend(fp.accessor_args(tensor))
+    lane_args = []
+    for u in range(lanes):
+        lane_args += [t.buffer_address() for t in (accepted[u], prefixes[u], recurrents[u], histories[u], qkvs[u])]
+    cbs = [
+        fp.cb_descriptor(0, FP32, fp.TILE_BYTES[FP32], 1, cores),
+        fp.cb_descriptor(1, FP32, fp.TILE_BYTES[FP32], 2 * HT, cores),
+    ]
+    kernel = fp.reader_kernel(
+        COMMIT_LANES,
+        cores,
+        cta,
+        [(w.core, [*lane_args, w.count, *items[w.start : w.start + w.count]]) for w in work],
+        named={"value_heads": HEADS, "lanes": lanes},
+    )
+    meta = fp.program_meta(
+        NAME,
+        "commit_lanes",
+        outputs=(*((r, 1) for r in recurrents), *((h, 3) for h in histories)),  # written in place
+    )
+    io = [*accepted, *prefixes, *qkvs, *recurrents, *histories]
+    fp.run_program(io, fp.program_descriptor([kernel], cbs), meta=meta)
 
 
 # ------------------------------------------------------------------------------------------ the lanes form

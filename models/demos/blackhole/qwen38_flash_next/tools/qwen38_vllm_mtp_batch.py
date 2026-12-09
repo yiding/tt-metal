@@ -1612,7 +1612,7 @@ class Qwen38MTPBatchForCausalLM(Qwen38ForCausalLM):
             self.early = Counter()
         ext = getattr(self.lanes, "ext", None)
         families = getattr(ext, "family_passes", None)
-        if families:  # Design A: cumulative batch passes per subset family (and the q source B row moves)
+        if families and getattr(ext, "lanes", 0) >= 3:  # Design A: cumulative batch passes per lane set, q row moves
             logger.info(
                 "qwen38 MTP batch family passes (cumulative): %s, q moves %d",
                 {",".join(map(str, key)): count for key, count in sorted(families.items())},

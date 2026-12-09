@@ -1986,7 +1986,10 @@ def attach_streamed_prefill(
 
         streamer = Qwen38ResidentPrefillStreamer(owner)
     else:
-        streamer = Qwen38BF4PrefillStreamer(
+        # PU1b: cq1 uploads non-blocking unless QWEN38_STREAM_UPLOAD_ASYNC=0 (ttnn/stream_upload.py)
+        from models.demos.blackhole.qwen38_flash_next.ttnn.stream_upload import async_upload_streamer
+
+        streamer = async_upload_streamer(Qwen38BF4PrefillStreamer)(
             owner.cache, builder.mesh_device, builder.mesh_contract, resident=owner, upload_cq=upload_cq
         )
     # the chain's chunk traces pipeline when the chain open planned a split (chain.chunk_pipeline, U20)

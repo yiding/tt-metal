@@ -50,6 +50,7 @@ bash "$MODEL/tools/qwen38_vllm_serve.sh" --tp 2 serve --served-model-name q38fn 
 | `QWEN38_VLLM_INTERLEAVE_TOKENS` (T) | 8192 | chunk size: vLLM's `--long-prefill-token-threshold` |
 | `QWEN38_VLLM_INTERLEAVE_DECODE_STEPS` (M) | 1 | decode steps of the running requests after each chunk |
 | `QWEN38_STREAMED_IMAGES` | on | image prompts from the streamed cutoff (at TP2 672 rows, 448 with the chunk pipeline off) up take the streamed prefill and interleave; `0`: the chunk driver for every image prompt, prefilled whole in its last chunk |
+| `QWEN38_STREAM_UPLOAD_ASYNC` | on | the streamed prefill's expert uploads (command queue 1) return once enqueued, so the host enqueues the next layer during the transfer (needs a ttnn whose `copy_host_to_device_tensor` takes `blocking=`; an older one keeps blocking uploads and says so once in the log); `0`: blocking uploads, as before PU1b. Output unchanged either way. |
 | live T / M | | with `VLLM_SERVER_DEV_MODE=1`: `curl -X POST :PORT/collective_rpc -d '{"method": "tt_decode_interleave", "kwargs": {"long_prefill_token_threshold": "4096", "decode_steps": "2"}}'` |
 | `host_gib` (in `--kv-transfer-config`) | 32 | host RAM for the swap's entries. It is reserved (allocated and pinned) at start-up. A block takes 53.5 MB of host RAM at TP2 (both cards), and a state 119 MB. |
 | `--speculative-config` MTP 4 | off | MTP drafting, see the README. At seqs 2 the lanes speculate together; logprobs requests speculate too. |

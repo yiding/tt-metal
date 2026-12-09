@@ -68,6 +68,13 @@ plus the host-swap connector's `host_gib`, at most half the host RAM (`tools/qwe
 it with `--explain` to see the derivation, and export its output for a bench run outside the launchers). An explicit
 value in the environment wins.
 
+The uploads on command queue 1 are non-blocking (PU1b, `QWEN38_STREAM_UPLOAD_ASYNC`, default on): the host enqueues
+the writes and the events around them and goes on enqueuing the next layer while the device pulls the pinned pages.
+The events alone order the device, as with blocking writes: cq1 waits for the slot set's previous layer (two
+offloaded layers back) before writing it, and cq0 waits for the event after the writes before the layer's MoE. The
+streamer holds the writes' host tensors until a cq1 fence at the group's end (also at the next group's start and at
+close, which surfaces a failed transfer). `0` restores the blocking writes, where the host waited ~22 ms per layer.
+
 | launch (TP2) | offloaded layers (measured) | default |
 |---|---|---|
 | 32k build | 16; 18 at 2 sequences; MTP 4: 18, 21 at 2 sequences | 24 GiB; 27; MTP 4: 27, 31 |

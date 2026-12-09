@@ -34,6 +34,10 @@ constexpr uint32_t rows = get_compile_time_arg_val(0);
 constexpr uint32_t block_tiles = get_compile_time_arg_val(1);
 constexpr uint32_t role = get_named_compile_time_arg_val("role");
 constexpr uint32_t lanes = get_named_compile_time_arg_val("lanes");
+// dg11 (named `early_q`, value cores, B > 1 only): the q rows are pushed as soon as they land, polled inside the gate
+// fills, so row 0's q.S no longer waits for every lane's B x R gate tiles (2 x 4 KiB RISC fills per tile row)
+constexpr uint32_t early_q = get_named_compile_time_arg_val("early_q");
+static_assert(early_q == 0 || lanes > 1, "the early q push is the lanes launch's");
 constexpr uint32_t cb_lanehist = 32;  // G4: lanes 1.. B-1's history tiles of the conv tile in flight
 static_assert(lanes >= 1 && lanes <= 4 && lanes * rows <= 32, "B <= 4 lanes x rows in one tile");
 constexpr uint32_t value_heads = get_named_compile_time_arg_val("value_heads");
@@ -392,6 +396,7 @@ void kernel_main() {
         CircularBuffer(cb_state).push_back(lanes * block_state_tiles);
         CircularBuffer(cb_mask).push_back(lanes * rows);
     }
+    bool q_pushed = false;
     {
         GZONE("rd-gates");
         const uint32_t gate_column = head % tile_columns;
@@ -403,6 +408,7 @@ void kernel_main() {
         const uint32_t decay_l1 = CircularBuffer(cb_decay).get_write_ptr();
         Semaphore<> k_landed(k_sem);
         bool k_pushed = false;
+        Semaphore<> q_early(q_sem);
         for (uint32_t r = 0; r < lanes * rows; ++r) {  // tile rows (lane-major)
             const uint32_t element = fused_rows::face_element(r, gate_column);
             fill_tile_words(decay_l1 + r * fp32_tile_bytes, gates[fp32_tile_bytes / 4 + element]);
@@ -413,6 +419,15 @@ void kernel_main() {
                 // the k rows / columns land behind row 0's gates (row 0's decay runs meanwhile)
                 CircularBuffer(cb_krow).reserve_back(head_tiles);
                 CircularBuffer(cb_kcol).reserve_back(head_tiles);
+            }
+            if constexpr (early_q) {
+                if (r == 0) {
+                    CircularBuffer(cb_qrow).reserve_back(head_tiles);
+                }
+                if (!q_pushed && q_early.value() >= 1) {
+                    CircularBuffer(cb_qrow).push_back(head_tiles);
+                    q_pushed = true;
+                }
             }
             if (!k_pushed && k_landed.value() >= 1) {
                 CircularBuffer(cb_krow).push_back(head_tiles);
@@ -431,9 +446,13 @@ void kernel_main() {
     {
         GZONE("rd-q");
         Semaphore<> q_landed(q_sem);
-        CircularBuffer(cb_qrow).reserve_back(head_tiles);
-        q_landed.wait_min(1);
-        CircularBuffer(cb_qrow).push_back(head_tiles);
+        if constexpr (!early_q) {
+            CircularBuffer(cb_qrow).reserve_back(head_tiles);
+        }
+        if (!q_pushed) {
+            q_landed.wait_min(1);
+            CircularBuffer(cb_qrow).push_back(head_tiles);
+        }
         q_landed.set(0);
     }
 }

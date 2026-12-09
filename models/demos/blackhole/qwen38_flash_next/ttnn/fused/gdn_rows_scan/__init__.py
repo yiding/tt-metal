@@ -470,6 +470,9 @@ def run_qk_lanes(projected, histories, taps, constants, norm, recurrents, prefix
     qk_cores = [ttnn.CoreCoord(*cell) for cell, _, _ in plan.qk]
 
     merge = qk_merge_from_env()
+    # dg11: with B > 1 lanes the value cores' reader pushes the q rows as soon as they land (inside the B x R gate
+    # fills) instead of after them; B = 1 keeps G3's order (QWEN38_GDN_LANES_BATCH=0: G4's order at every B)
+    early_q = lanes > 1 and lanes_batch_from_env()
 
     def core_set(cores):
         # dg9: merged into rectangles (the same cores) unless QWEN38_GDN_ROWS_SCAN_QK_MERGE=0 (one range per core)
@@ -516,7 +519,7 @@ def run_qk_lanes(projected, histories, taps, constants, norm, recurrents, prefix
                 reader_cta,
                 [(core, [*reader_addrs, *unit, *lane_reader_addrs]) for core, unit in per_core],
                 defines=defines,
-                named={**_geometry_named(), "role": role, "lanes": lanes},
+                named={**_geometry_named(), "role": role, "lanes": lanes, "early_q": int(early_q)},
             )
         )
         kernels.append(
@@ -1009,6 +1012,20 @@ def admits_shared(lanes) -> bool:
         elif rows_state.constants.rows != rows:
             return False
     return True
+
+
+LANES_BATCH_ENV = "QWEN38_GDN_LANES_BATCH"
+
+
+def lanes_batch_from_env(environ=None) -> bool:
+    """``QWEN38_GDN_LANES_BATCH=0`` turns dg11 off: the q/k lanes launch's reader pushes the q rows after every
+    lane's gate fills (G4's order) and the batch commit runs each lane's pick and history select (B=1's ops);
+    default on. B=1 passes are the same programs either way."""
+
+    value = (os.environ if environ is None else environ).get(LANES_BATCH_ENV, "1")
+    if value in ("0", "1"):
+        return value == "1"
+    raise ValueError(f"{LANES_BATCH_ENV} must be 0 or 1, got {value!r}")
 
 
 LANES_QK_ENV = "QWEN38_GDN_ROWS_LANES_QK"

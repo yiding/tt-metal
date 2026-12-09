@@ -8014,8 +8014,9 @@ class Qwen38TTNNQSA:
 
     def _validate_verify_inputs(self, verify: Qwen38TTNNQSAVerifyInputs) -> None:
         self._validate_chunk_inputs(verify.chunk, completed_blocks=1 if verify.single_row else VERIFY_COMPLETED_BLOCKS)
-        if verify.single_row != (verify.kv_block_start_next is None) or verify.single_row != (
-            verify.stage_b_select is None
+        # (the fused-tail forms of mtp_draft_derive / mtp_verify_derive carry no staging inputs: no select either way)
+        if verify.single_row != (verify.kv_block_start_next is None) or (
+            verify.kv_read_indices is not None and verify.single_row != (verify.stage_b_select is None)
         ):
             raise RuntimeError(
                 f"QSA verify inputs single_row={verify.single_row} must omit exactly the next-block index and select, "

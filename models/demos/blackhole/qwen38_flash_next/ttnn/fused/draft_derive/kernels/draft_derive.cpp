@@ -10,18 +10,25 @@
 //   the live mask row (row 0 of the mask), the pool select tile pair (row Q % 4 of the verify pool-select stack, from
 //   a resident table of the four relayouts), and the four RoPE row tiles: row j of cos / sin = table row Q - S + j, row
 //   i of the block-start tiles = table row (Q & ~3) - S + (i < block_count ? 4 i : 0).
+// DQ1 verify form (named arg verify_form = 1, lab note "2026-12-09 - q38fn qsa lanes batching"): a SET is one verify pass
+// of R live rows at P (step 0); the mask / keep / fill rows are clamped, row j at Q_j = P + min(j, R - 1) (the verify
+// templates' clamp; R = 1 is the draft's), the top-k bound is the last row's, the live mask has R rows, and two more
+// scalars are written: (P & ~31) + 32 (kv_block_start_next) and (P >> 2) + 1 (the second block index). The position
+// itself is not written (the verify inputs reference the lane's own scalar).
 // Integer and copy work only (bitwise the chain). The mask / keep / fill rows are assembled as in derive_lanes.cpp
 // (NoC-read templates cut at the 64-byte DRAM read grain, boundary lanes stored by the RISC); each core builds them once
 // and writes them to its range of the set's 32 rows. Per-core roles: bit 0 the scalars, the live mask row and the pool
 // select; bit 1 + k the RoPE tile k (cos, sin, block-start cos, block-start sin).
 // Named compile-time args: blocks, slots, block_topk, ring_mask, kv_block_start_mask, lane_block_mask, all_ones,
-// rope_dim, block_count, pool_width, cb_stage, mask_chunk_limit, stage_capacity. Compile-time args: TensorAccessorArgs of the 20
-// tensors below (set 0's; every set's tensor of a kind has the same layout), chained from 0. Runtime args: 0 the lane's
+// rope_dim, block_count, pool_width, cb_stage, mask_chunk_limit, stage_capacity, verify_form, cache_write_rows.
+// Compile-time args: TensorAccessorArgs of the 20 tensors below (set 0's; every set's tensor of a kind has the same
+// layout), chained from 0, then (verify_form) the two verify scalars'. Runtime args: 0 the lane's
 // position P, 1 its rotary shift S, 2 bf16 templates [zeros | mask], 3 uint32 templates [zeros | ones], 4 cos table,
 // 5 sin table, 6 pool-select tiles [4 x (32 x 64)], 7 out Q, 8 out kv_block_start, 9 out block_index_i32, 10 out
 // topk_valid_length, 11 out indexer_neg_mask [32 rows], 12 out live mask [1 row], 13 out row_keep_bits, 14 out
 // row_fill, 15 out pool_select, 16 out cos, 17 out sin, 18 out block-start cos, 19 out block-start sin (buffer
-// addresses), 20 step s, 21 first row, 22 end row, 23 roles.
+// addresses), 20 out kv_block_start_next, 21 out second block index (verify form; else unused), 22 step s, 23 first
+// row, 24 end row, 25 roles, 26 clamp rows R (row j's position is Q + min(j, R - 1)), 27 live mask rows.
 
 #include <cstdint>
 
@@ -45,6 +52,8 @@ constexpr uint32_t pool_width = get_named_compile_time_arg_val("pool_width");
 constexpr uint32_t cb_stage = get_named_compile_time_arg_val("cb_stage");
 constexpr uint32_t mask_chunk_limit = get_named_compile_time_arg_val("mask_chunk_limit");
 constexpr uint32_t stage_capacity = get_named_compile_time_arg_val("stage_capacity");
+constexpr uint32_t verify_form = get_named_compile_time_arg_val("verify_form");
+constexpr uint32_t cache_write_rows = get_named_compile_time_arg_val("cache_write_rows");
 
 constexpr uint32_t dram_read_grain = 64;
 constexpr uint32_t bf16_tile_bytes = 2048;
@@ -72,8 +81,8 @@ constexpr uint32_t stage_fill = stage_keep + u32_row_stage;
 constexpr uint32_t stage_rope_rows = stage_fill + u32_row_stage;      // 32 table rows
 constexpr uint32_t stage_rope_tile = stage_rope_rows + rows * rope_row_bytes;  // the assembled row tiles
 constexpr uint32_t stage_pool = stage_rope_tile + rope_tile_bytes;            // the pool-select tile pair
-constexpr uint32_t stage_scalars = stage_pool + pool_tiles_per_set * bf16_tile_bytes;              // P, S, then the four outputs (64 B each)
-constexpr uint32_t stage_bytes = stage_scalars + 6 * 64;
+constexpr uint32_t stage_scalars = stage_pool + pool_tiles_per_set * bf16_tile_bytes;  // P, S, then the six outputs (64 B each)
+constexpr uint32_t stage_bytes = stage_scalars + 8 * 64;
 static_assert(stage_bytes <= stage_capacity, "CB cb_stage cannot hold the staging layout");
 
 FORCE_INLINE uint32_t mask_chunk_size(uint32_t chunk) {
@@ -127,6 +136,18 @@ FORCE_INLINE void rope_tile(
     noc.async_write_barrier();  // the row and tile staging are reused by the next table
 }
 
+// The templates a row group starts from: the MASK half of the first mask chunk(s), the keep row's zeros and the fill
+// row's ones (their bulk overlays follow once the group's position is known). Reads only; the caller barriers.
+template <typename Bf16, typename U32>
+FORCE_INLINE void stage_templates(DataflowBuffer& stage, const Bf16& bf16_templates, const U32& u32_templates) {
+    for (uint32_t chunk = 0; chunk < mask_buffers; ++chunk) {
+        const uint32_t start = chunk * mask_chunk_bytes;
+        read_bytes(bf16_templates, stage, mask_chunk_size(chunk), 0, bf16_row_bytes + start, mask_buffer(chunk));
+    }
+    read_bytes(u32_templates, stage, u32_row_bytes, 0, 0, stage_keep);
+    read_bytes(u32_templates, stage, u32_row_bytes, 0, u32_row_bytes, stage_fill);
+}
+
 void kernel_main() {
     constexpr auto position_args = TensorAccessorArgs<0>();
     constexpr auto shift_args = TensorAccessorArgs<position_args.next_compile_time_args_offset()>();
@@ -156,7 +177,7 @@ void kernel_main() {
     const auto cos_table = TensorAccessor(cos_table_args, get_arg_val<uint32_t>(4));
     const auto sin_table = TensorAccessor(sin_table_args, get_arg_val<uint32_t>(5));
     const auto pool_tiles = TensorAccessor(pool_tiles_args, get_arg_val<uint32_t>(6));
-    const auto q_out = TensorAccessor(q_args, get_arg_val<uint32_t>(7));
+    [[maybe_unused]] const auto q_out = TensorAccessor(q_args, get_arg_val<uint32_t>(7));
     const auto kv_block_start_out = TensorAccessor(kv_block_start_args, get_arg_val<uint32_t>(8));
     const auto block_index_out = TensorAccessor(block_index_args, get_arg_val<uint32_t>(9));
     const auto topk_out = TensorAccessor(topk_args, get_arg_val<uint32_t>(10));
@@ -169,10 +190,12 @@ void kernel_main() {
     const auto sin_out = TensorAccessor(sin_args, get_arg_val<uint32_t>(17));
     const auto bs_cos_out = TensorAccessor(bs_cos_args, get_arg_val<uint32_t>(18));
     const auto bs_sin_out = TensorAccessor(bs_sin_args, get_arg_val<uint32_t>(19));
-    const uint32_t step = get_arg_val<uint32_t>(20);
-    const uint32_t row_begin = get_arg_val<uint32_t>(21);
-    const uint32_t row_end = get_arg_val<uint32_t>(22);
-    const uint32_t roles = get_arg_val<uint32_t>(23);
+    const uint32_t step = get_arg_val<uint32_t>(22);
+    const uint32_t row_begin = get_arg_val<uint32_t>(23);
+    const uint32_t row_end = get_arg_val<uint32_t>(24);
+    const uint32_t roles = get_arg_val<uint32_t>(25);
+    const uint32_t clamp_rows = get_arg_val<uint32_t>(26);
+    const uint32_t live_rows = get_arg_val<uint32_t>(27);
     const bool leader = roles & 1u;
 
     const Noc noc;
@@ -183,27 +206,15 @@ void kernel_main() {
     CoreLocalMem<volatile uint16_t> halves(base);
 
     {
-        // P, S and the MASK half of the first mask chunk(s) in one batch of reads
+        // P, S and the first row group's templates in one batch of reads
         read_bytes(position_in, stage, dram_read_grain, 0, 0, stage_scalars);
         read_bytes(shift_in, stage, dram_read_grain, 0, 0, stage_scalars + 64);
-        for (uint32_t chunk = 0; chunk < mask_buffers; ++chunk) {
-            const uint32_t start = chunk * mask_chunk_bytes;
-            read_bytes(bf16_templates, stage, mask_chunk_size(chunk), 0, bf16_row_bytes + start, mask_buffer(chunk));
-        }
-        // the keep row's zeros and the fill row's ones (their bulk overlays follow once the scalars are known)
-        read_bytes(u32_templates, stage, u32_row_bytes, 0, 0, stage_keep);
-        read_bytes(u32_templates, stage, u32_row_bytes, 0, u32_row_bytes, stage_fill);
+        stage_templates(stage, bf16_templates, u32_templates);
         noc.async_read_barrier();
     }
 
     const uint32_t position = words[stage_scalars / 4] + step;  // Q = P + s
     const uint32_t shift = words[stage_scalars / 4 + 16];
-    const uint32_t context = position + 1;
-    const uint32_t complete_blocks = context >> 2;
-    const uint32_t selected = complete_blocks < block_topk ? complete_blocks : block_topk;
-    const uint32_t low = selected << 2;
-    const uint32_t high = low + (context & ring_mask);
-    const uint32_t tail_shift = (complete_blocks - selected) << 2;
     const uint32_t block_start = position & lane_block_mask;
 
     // the RoPE tiles first (their table reads overlap the row work below)
@@ -222,75 +233,111 @@ void kernel_main() {
     }
 
     if (leader) {
-        // the pool-select tile pair of Q % 4 and the four scalars
+        // the pool-select tile pair of Q % 4 and the scalars; the top-k bound is the last live row's (Q + R - 1)
         const uint32_t pool_first = (position & ring_mask) * pool_tiles_per_set;
         for (uint32_t t = 0; t < pool_tiles_per_set; ++t) {
             read_bytes(pool_tiles, stage, bf16_tile_bytes, pool_first + t, 0, stage_pool + t * bf16_tile_bytes);
         }
-        const uint32_t topk_raised = complete_blocks > block_topk ? complete_blocks : block_topk;
+        const uint32_t last_complete = (position + clamp_rows) >> 2;
+        const uint32_t topk_raised = last_complete > block_topk ? last_complete : block_topk;
         words[stage_scalars / 4 + 32] = position;
         words[stage_scalars / 4 + 48] = position & kv_block_start_mask;
         words[stage_scalars / 4 + 64] = position >> 2;
         words[stage_scalars / 4 + 80] = topk_raised < blocks ? topk_raised : blocks;
-        write_bytes(stage, q_out, 4, stage_scalars + 128, 0, 0);
+        if constexpr (!verify_form) {
+            write_bytes(stage, q_out, 4, stage_scalars + 128, 0, 0);
+        }
         write_bytes(stage, kv_block_start_out, 4, stage_scalars + 192, 0, 0);
         write_bytes(stage, block_index_out, 4, stage_scalars + 256, 0, 0);
         write_bytes(stage, topk_out, 4, stage_scalars + 320, 0, 0);
+        if constexpr (verify_form) {
+            constexpr auto next_start_args = TensorAccessorArgs<bs_sin_args.next_compile_time_args_offset()>();
+            constexpr auto next_index_args = TensorAccessorArgs<next_start_args.next_compile_time_args_offset()>();
+            const auto next_start_out = TensorAccessor(next_start_args, get_arg_val<uint32_t>(20));
+            const auto next_index_out = TensorAccessor(next_index_args, get_arg_val<uint32_t>(21));
+            words[stage_scalars / 4 + 96] = (position & kv_block_start_mask) + cache_write_rows;
+            words[stage_scalars / 4 + 112] = (position >> 2) + 1;
+            write_bytes(stage, next_start_out, 4, stage_scalars + 384, 0, 0);
+            write_bytes(stage, next_index_out, 4, stage_scalars + 448, 0, 0);
+        }
         noc.async_read_barrier();
         for (uint32_t t = 0; t < pool_tiles_per_set; ++t) {
             write_bytes(stage, pool_out, bf16_tile_bytes, stage_pool + t * bf16_tile_bytes, t, 0);
         }
     }
 
-    // indexer_neg_mask rows: MASK everywhere, +0.0 below complete_blocks (as derive_lanes.cpp), chunk by chunk, each
-    // chunk to every row of this core's range (and the leader's to the live row)
-    const uint32_t zero_bytes = complete_blocks * 2;
-    for (uint32_t chunk = 0; chunk < mask_chunks; ++chunk) {
-        const uint32_t start = chunk * mask_chunk_bytes, bytes = mask_chunk_size(chunk), buffer = mask_buffer(chunk);
-        if (chunk >= mask_buffers) {  // this buffer's previous chunk is out before it is staged again
+    // This core's rows in groups of one position: row j < R - 1 its own (Q + j), the rows from R - 1 on one group.
+    uint32_t row = row_begin;
+    while (row < row_end) {
+        const uint32_t clamp_row = clamp_rows - 1;
+        const uint32_t group_end = row < clamp_row ? row + 1 : row_end;
+        const uint32_t q = position + (row < clamp_row ? row : clamp_row);
+        if (row != row_begin) {
+            // the previous group's rows are out of the staging before its templates are staged again
             noc.async_write_barrier();
-            read_bytes(bf16_templates, stage, bytes, 0, bf16_row_bytes + start, buffer);
+            stage_templates(stage, bf16_templates, u32_templates);
             noc.async_read_barrier();
         }
-        const uint32_t zero_end = zero_bytes <= start ? 0 : (zero_bytes - start < bytes ? zero_bytes - start : bytes);
-        const uint32_t bulk = zero_end & ~(dram_read_grain - 1);
-        read_bytes(bf16_templates, stage, bulk, 0, start, buffer);
-        noc.async_read_barrier();
-        for (uint32_t k = bulk / 2; k < zero_end / 2; ++k) {
-            halves[buffer / 2 + k] = 0;
-        }
-        for (uint32_t row = row_begin; row < row_end; ++row) {
-            write_bytes(stage, mask_out, bytes, buffer, row, start);
-        }
-        if (leader) {
-            write_bytes(stage, live_mask_out, bytes, buffer, 0, start);
-        }
-    }
+        const uint32_t context = q + 1;
+        const uint32_t complete_blocks = context >> 2;
+        const uint32_t selected = complete_blocks < block_topk ? complete_blocks : block_topk;
+        const uint32_t low = selected << 2;
+        const uint32_t high = low + (context & ring_mask);
+        const uint32_t tail_shift = (complete_blocks - selected) << 2;
+        const uint32_t live_end = group_end < live_rows ? group_end : live_rows;
 
-    // row_keep_bits: zeros, all_ones below low
-    {
-        const uint32_t bulk = (low * 4) & ~(dram_read_grain - 1);
-        read_bytes(u32_templates, stage, bulk, 0, u32_row_bytes, stage_keep);
-        noc.async_read_barrier();
-        for (uint32_t k = bulk / 4; k < low; ++k) {
-            words[stage_keep / 4 + k] = all_ones;
+        // indexer_neg_mask rows: MASK everywhere, +0.0 below complete_blocks (as derive_lanes.cpp), chunk by chunk,
+        // each chunk to every row of the group (and the group's live rows to the live mask)
+        const uint32_t zero_bytes = complete_blocks * 2;
+        for (uint32_t chunk = 0; chunk < mask_chunks; ++chunk) {
+            const uint32_t start = chunk * mask_chunk_bytes, bytes = mask_chunk_size(chunk), buffer = mask_buffer(chunk);
+            if (chunk >= mask_buffers) {  // this buffer's previous chunk is out before it is staged again
+                noc.async_write_barrier();
+                read_bytes(bf16_templates, stage, bytes, 0, bf16_row_bytes + start, buffer);
+                noc.async_read_barrier();
+            }
+            const uint32_t zero_end =
+                zero_bytes <= start ? 0 : (zero_bytes - start < bytes ? zero_bytes - start : bytes);
+            const uint32_t bulk = zero_end & ~(dram_read_grain - 1);
+            read_bytes(bf16_templates, stage, bulk, 0, start, buffer);
+            noc.async_read_barrier();
+            for (uint32_t k = bulk / 2; k < zero_end / 2; ++k) {
+                halves[buffer / 2 + k] = 0;
+            }
+            for (uint32_t r = row; r < group_end; ++r) {
+                write_bytes(stage, mask_out, bytes, buffer, r, start);
+            }
+            for (uint32_t r = row; r < live_end; ++r) {
+                write_bytes(stage, live_mask_out, bytes, buffer, r, start);
+            }
         }
-    }
-    // row_fill: all_ones from high, slot + tail_shift on [low, high), zeros below low
-    {
-        const uint32_t bulk = (high * 4) & ~(dram_read_grain - 1);
-        read_bytes(u32_templates, stage, bulk, 0, 0, stage_fill);
-        noc.async_read_barrier();
-        for (uint32_t k = bulk / 4; k < high; ++k) {
-            words[stage_fill / 4 + k] = 0;
+
+        // row_keep_bits: zeros, all_ones below low
+        {
+            const uint32_t bulk = (low * 4) & ~(dram_read_grain - 1);
+            read_bytes(u32_templates, stage, bulk, 0, u32_row_bytes, stage_keep);
+            noc.async_read_barrier();
+            for (uint32_t k = bulk / 4; k < low; ++k) {
+                words[stage_keep / 4 + k] = all_ones;
+            }
         }
-        for (uint32_t k = low; k < high; ++k) {
-            words[stage_fill / 4 + k] = k + tail_shift;
+        // row_fill: all_ones from high, slot + tail_shift on [low, high), zeros below low
+        {
+            const uint32_t bulk = (high * 4) & ~(dram_read_grain - 1);
+            read_bytes(u32_templates, stage, bulk, 0, 0, stage_fill);
+            noc.async_read_barrier();
+            for (uint32_t k = bulk / 4; k < high; ++k) {
+                words[stage_fill / 4 + k] = 0;
+            }
+            for (uint32_t k = low; k < high; ++k) {
+                words[stage_fill / 4 + k] = k + tail_shift;
+            }
         }
-    }
-    for (uint32_t row = row_begin; row < row_end; ++row) {
-        write_bytes(stage, keep_out, u32_row_bytes, stage_keep, row, 0);
-        write_bytes(stage, fill_out, u32_row_bytes, stage_fill, row, 0);
+        for (uint32_t r = row; r < group_end; ++r) {
+            write_bytes(stage, keep_out, u32_row_bytes, stage_keep, r, 0);
+            write_bytes(stage, fill_out, u32_row_bytes, stage_fill, r, 0);
+        }
+        row = group_end;
     }
     noc.async_write_barrier();
     stage.push_back(1);

@@ -12,6 +12,11 @@ program at the start of the pass writes every row's set: ``Q``, ``Q & ~31``, ``Q
 mask / keep / fill rows, the live mask row, the pool select (a resident table of the four ``Q % 4`` relayouts) and the
 four RoPE row tiles. Integer and copy work only: bitwise the chain (``tests/test_d44_draft_derive_device.py``).
 
+DQ1 ([[2026-12-09 - q38fn qsa lanes batching]]): the same program in its verify form (:func:`verify_derive`) derives
+a verify pass's inputs for every lane at once: one set per lane at its P with the R-row clamp of the verify templates
+(row j at ``P + min(j, R - 1)``), the R-row live mask, the last row's top-k bound and the two verify scalars
+``(P & ~31) + 32`` and ``(P >> 2) + 1``, in place of ``mtp_v2._split_prologue``'s ~85 small ops per lane.
+
 Not produced: the chain-only staging inputs (``kv_read_indices``, ``stage_keep``, ``stage_a_select``), which only the
 op-chain KV write reads; the draft takes this program only where its QSA layer runs the fused rows main tail
 (``Qwen38TTNNQSA.verify_rows_main_tail``).
@@ -35,7 +40,7 @@ KERNEL = fp.kernel_source("draft_derive", "draft_derive.cpp")
 CB_STAGE = 0
 ROLE_LEADER = 1
 ROLE_TABLES = (2, 4, 8, 16)  # cos, sin, block-start cos, block-start sin
-# the output kinds in the kernel's argument order (7 .. 19)
+# the output kinds in the kernel's argument order (7 .. 19, then the verify form's 20, 21)
 OUTPUTS = (
     "position",
     "kv_block_start",
@@ -51,6 +56,9 @@ OUTPUTS = (
     "block_start_cos",
     "block_start_sin",
 )
+VERIFY_EXTRA = ("kv_block_start_next", "block_index_next")
+# the verify form writes no position (its inputs reference the lane's own scalar)
+VERIFY_OUTPUTS = tuple(name for name in OUTPUTS if name != "position") + VERIFY_EXTRA
 _POOL_TILES: dict[tuple, Any] = {}
 _ZERO_SHIFT: dict[int, Any] = {}
 
@@ -69,7 +77,7 @@ def _contracts():
 
 def stage_bytes(blocks: int) -> int:
     """draft_derive.cpp's staging layout: mask buffers, the keep and fill rows, 32 RoPE table rows, the RoPE and pool
-    tile pairs, six 64-byte scalar slots."""
+    tile pairs, eight 64-byte scalar slots."""
 
     qsa = _qsa()
     u32_row = (qsa.SPARSE_INDEX_CAPACITY * 4 + 63) & ~63
@@ -78,7 +86,7 @@ def stage_bytes(blocks: int) -> int:
         + 2 * u32_row
         + TILE * ROPE_DIM * 2
         + 2 * (ROPE_DIM // TILE) * 2048
-        + 6 * 64
+        + 8 * 64
     )
 
 
@@ -129,8 +137,9 @@ def zero_shift(mesh):
     return _ZERO_SHIFT[id(mesh)]
 
 
-def set_outputs(mesh, blocks: int) -> dict:
-    """One set's fresh output tensors in the chain's shapes, dtypes and layouts."""
+def set_spec(blocks: int, *, verify_rows: int | None = None, live: bool = True) -> dict:
+    """One set's output ``{name: (shape, dtype, layout)}`` in the chain's forms: the draft's, or (``verify_rows`` R)
+    the verify form's (R live mask rows unless ``live`` is False, the two verify scalars, no position)."""
 
     qsa = _qsa()
     slots = qsa.SPARSE_INDEX_CAPACITY
@@ -150,6 +159,22 @@ def set_outputs(mesh, blocks: int) -> dict:
         "block_start_cos": ((1, 1, TILE, ROPE_DIM), ttnn.bfloat16, tile),
         "block_start_sin": ((1, 1, TILE, ROPE_DIM), ttnn.bfloat16, tile),
     }
+    if verify_rows is None:
+        return spec
+    del spec["position"]
+    if live:
+        spec["live_neg_mask"] = ((1, 1, verify_rows, blocks), ttnn.bfloat16, rm)
+    else:
+        del spec["live_neg_mask"]
+    spec["kv_block_start_next"] = ((1, 1, 1, 1), ttnn.uint32, rm)
+    spec["block_index_next"] = ((1,), ttnn.int32, rm)
+    return spec
+
+
+def set_outputs(mesh, blocks: int, *, verify_rows: int | None = None, live: bool = True) -> dict:
+    """One set's fresh output tensors in the chain's shapes, dtypes and layouts (:func:`set_spec`)."""
+
+    spec = set_spec(blocks, verify_rows=verify_rows, live=live)
     return {name: fp.allocate(shape, dtype, layout, mesh, ttnn.DRAM_MEMORY_CONFIG) for name, (shape, dtype, layout) in spec.items()}
 
 
@@ -195,6 +220,45 @@ def draft_derive(
 
     ``positions`` are the lanes' uint32 ``[1,1,1,1]`` device positions, ``shifts`` their rotary shifts (None: 0)."""
 
+    return _derive(positions, shifts, cos_table, sin_table, steps=steps, blocks=blocks, verify_rows=verify_rows)
+
+
+def verify_derive(
+    positions: Sequence[Any],
+    shifts: Sequence[Any | None],
+    cos_table,
+    sin_table,
+    *,
+    blocks: int,
+    rows: int,
+    live: bool,
+    into: Sequence[dict | None] | None = None,
+) -> list[dict]:
+    """DQ1: every lane's verify-pass position inputs, ``out[lane]`` the dict ``VERIFY_OUTPUTS`` at the lane's P with
+    ``rows`` (R) live rows (``live``: with the R-row live mask; else none is written). ``into[lane]`` (or None) is a
+    dict of that lane's preallocated outputs of the same forms (a split's prologue slot): the program writes there
+    instead of fresh tensors."""
+
+    if isinstance(rows, bool) or type(rows) is not int or not 1 <= rows <= TILE:
+        raise ValueError(f"the verify derive takes 1..{TILE} live rows, got {rows!r}")
+    outs = _derive(
+        positions,
+        shifts,
+        cos_table,
+        sin_table,
+        steps=1,
+        blocks=blocks,
+        verify_rows=rows,
+        verify_form=True,
+        live=live,
+        into=into,
+    )
+    return [lane_outs[0] for lane_outs in outs]
+
+
+def _derive(
+    positions, shifts, cos_table, sin_table, *, steps, blocks, verify_rows, verify_form=False, live=True, into=None
+) -> list[list[dict]]:
     qsa, contracts = _qsa(), _contracts()
     if not positions or len(shifts) != len(positions):
         raise ValueError("mtp_draft_derive needs one rotary shift (or None) per lane position")
@@ -212,7 +276,20 @@ def draft_derive(
     bf16_tpl, u32_tpl, _ = pd.prepare(mesh, blocks)
     pool = pool_select_tiles(mesh, verify_rows, blocks)
     sets = [(lane, step) for lane in range(len(positions)) for step in range(steps)]
-    outs = [set_outputs(mesh, blocks) for _ in sets]
+    form_rows = verify_rows if verify_form else None
+    if into is not None and (not verify_form or len(into) != len(positions)):
+        raise ValueError("preallocated outputs serve the verify form, one entry (or None) per lane")
+    outs = []
+    for lane, _step in sets:
+        given = None if into is None else into[lane]
+        if given is None:
+            outs.append(set_outputs(mesh, blocks, verify_rows=form_rows, live=live))
+            continue
+        for name, (shape, dtype, layout) in set_spec(blocks, verify_rows=form_rows, live=live).items():
+            t = given.get(name)
+            if t is None or tuple(t.shape) != shape or t.dtype != dtype or t.layout != layout:
+                raise ValueError(f"mtp verify derive: the preallocated {name} is not {dtype} {layout} {list(shape)}")
+        outs.append(dict(given))
     grid = mesh.compute_with_storage_grid_size()
     per_set = cores_per_set(len(sets), grid)
     plan = core_plan(len(sets), per_set)
@@ -226,7 +303,11 @@ def draft_derive(
         ranges.append(ttnn.CoreRange(ttnn.CoreCoord(0, full_rows), ttnn.CoreCoord(rest - 1, full_rows)))
     grid_set = ttnn.CoreRangeSet(ranges)
     # set 0's tensors give each kind's accessor args; every set's tensor of a kind has the same layout
-    kinds = [positions[0], shifts[0], bf16_tpl, u32_tpl, cos_table, sin_table, pool] + [outs[0][n] for n in OUTPUTS]
+    # the verify form's position kind is the lane position's (an accessor never used: no position is written)
+    out_kinds = [outs[0][n] if n in outs[0] else positions[0] for n in OUTPUTS]
+    if verify_form:
+        out_kinds += [outs[0][n] for n in VERIFY_EXTRA]
+    kinds = [positions[0], shifts[0], bf16_tpl, u32_tpl, cos_table, sin_table, pool] + out_kinds
     compile_args = [a for t in kinds for a in fp.accessor_args(t)]
     for lane in range(len(positions)):
         if fp.accessor_args(positions[lane]) != fp.accessor_args(positions[0]) or fp.accessor_args(
@@ -244,8 +325,12 @@ def draft_derive(
             cos_table.buffer_address(),
             sin_table.buffer_address(),
             pool.buffer_address(),
-        ] + [outs[g][n].buffer_address() for n in OUTPUTS]
-        runtime.append((core, addresses + [step, first, end, roles]))
+        ] + [0 if n not in outs[g] else outs[g][n].buffer_address() for n in OUTPUTS]
+        addresses += [outs[g][n].buffer_address() for n in VERIFY_EXTRA] if verify_form else [0, 0]
+        # the clamp and the live rows: R for a verify set (no live rows without its live mask); the draft's one row
+        clamp = verify_rows if verify_form else 1
+        live_rows = clamp if "live_neg_mask" in outs[g] else 0
+        runtime.append((core, addresses + [step, first, end, roles, clamp, live_rows]))
     pages = pd.stage_pages(stage_bytes(blocks))
     capacity = pd.check_stage("draft_derive", stage_bytes(blocks), pages)
     cbs = [fp.cb_descriptor(CB_STAGE, ttnn.bfloat16, pd.STAGE_PAGE_BYTES, pages, grid_set)]
@@ -263,11 +348,14 @@ def draft_derive(
         "cb_stage": CB_STAGE,
         "mask_chunk_limit": pd.MASK_CHUNK_BYTES,
         "stage_capacity": capacity,
+        "verify_form": int(verify_form),
+        "cache_write_rows": qsa.CACHE_WRITE_ROWS,
     }
     reader = fp.reader_kernel(KERNEL, grid_set, compile_args, runtime, named=named)
     inputs = [*positions, *shifts, bf16_tpl, u32_tpl, cos_table, sin_table, pool]
     written = [t for o in outs for t in o.values()]
-    meta = fp.program_meta(NAME, f"sets{len(sets)}", outputs=tuple((t, None) for t in written))
+    form = f"verify{verify_rows}_" if verify_form else ""
+    meta = fp.program_meta(NAME, f"{form}sets{len(sets)}", outputs=tuple((t, None) for t in written))
     fp.run_program(_unique(inputs) + written, fp.program_descriptor([reader], cbs=cbs), meta=meta)
     return [[outs[lane * steps + step] for step in range(steps)] for lane in range(len(positions))]
 
@@ -332,6 +420,71 @@ def row_inputs(outs: dict, verify_constants, *, paged: bool) -> DraftRowInputs:
     return DraftRowInputs(outs["position"], rope, inputs)
 
 
+def verify_inputs(outs: dict, verify_constants, *, position, paged: bool) -> tuple[Any, Any]:
+    """Wrap one lane's verify-form tensors as ``(rope, qsa_verify)`` as ``mtp_v2._split_prologue`` returns them: the
+    chunk inputs of ``derive_qsa_chunk_inputs`` on the clamped templates (both block indices), the verify inputs of
+    ``derive_qsa_verify_inputs`` without the chain-only staging inputs (None), ``position`` the lane's own scalar (a
+    reference, as the chain's)."""
+
+    from models.demos.blackhole.qwen38_flash_next.ttnn.model import Qwen38TTNNRoPEInputs
+
+    qsa = _qsa()
+    chunk = qsa.Qwen38TTNNQSAChunkInputs(
+        rows=qsa.CHUNK_ROWS,
+        kv_block_start=outs["kv_block_start"],
+        block_index_i32=(outs["block_index_i32"], outs["block_index_next"]),
+        indexer_neg_mask=outs["indexer_neg_mask"],
+        row_keep_bits=outs["row_keep_bits"],
+        row_fill=outs["row_fill"],
+        topk_valid_length=outs["topk_valid_length"],
+    )
+    inputs = qsa.Qwen38TTNNQSAVerifyInputs(
+        chunk=chunk,
+        kv_block_start_next=outs["kv_block_start_next"],
+        kv_read_indices=None,
+        kv_read_row=None,
+        stage_keep=None,
+        stage_a_select=None,
+        stage_b_select=None,
+        pool_select=outs["pool_select"],
+        single_row=False,
+        position=position,
+        rows_u32=verify_constants.rows_u32,
+        rows=verify_constants.rows,
+        paged=paged,
+        live_neg_mask=outs.get("live_neg_mask"),
+    )
+    rope = Qwen38TTNNRoPEInputs(None, outs["cos"], outs["sin"], outs["block_start_cos"], outs["block_start_sin"])
+    return rope, inputs
+
+
+def verify_outputs_of(rope, qsa_verify) -> dict | None:
+    """The verify-form output dict that :func:`verify_inputs` wrapped (a prologue slot's tensors, for ``into``), or None
+    when ``qsa_verify`` is not of the verify form (the chain's: it carries the staging inputs)."""
+
+    if qsa_verify.kv_read_indices is not None or qsa_verify.single_row or len(qsa_verify.chunk.block_index_i32) != 2:
+        return None
+    chunk = qsa_verify.chunk
+    outs = {
+        "kv_block_start": chunk.kv_block_start,
+        "block_index_i32": chunk.block_index_i32[0],
+        "block_index_next": chunk.block_index_i32[1],
+        "topk_valid_length": chunk.topk_valid_length,
+        "indexer_neg_mask": chunk.indexer_neg_mask,
+        "row_keep_bits": chunk.row_keep_bits,
+        "row_fill": chunk.row_fill,
+        "pool_select": qsa_verify.pool_select,
+        "kv_block_start_next": qsa_verify.kv_block_start_next,
+        "cos": rope.cos,
+        "sin": rope.sin,
+        "block_start_cos": rope.block_start_cos,
+        "block_start_sin": rope.block_start_sin,
+    }
+    if qsa_verify.live_neg_mask is not None:
+        outs["live_neg_mask"] = qsa_verify.live_neg_mask
+    return outs
+
+
 def _switch_only(*_args, **_kwargs):
     raise RuntimeError("mtp_draft_derive is called by the MTP draft directly, never dispatched")
 
@@ -342,6 +495,22 @@ register(
         replaces="the MTP draft rows' per-row position chain (the position adds and index rows, rows_chunk's four RoPE "
         "lookups, position_derive_lanes, the single-row chunk scalars and derive_qsa_verify_inputs' masks, one-hot "
         "matmul and pool-select relayout): one program per draft pass for every lane and row",
+        tolerance=BITWISE,
+        fused=_switch_only,
+        composed=_switch_only,
+    )
+)
+
+
+VERIFY_NAME = "mtp_verify_derive"  # DQ1's kill switch: QWEN38_FUSED_OFF=mtp_verify_derive
+
+register(
+    FusedKernel(
+        name=VERIFY_NAME,
+        replaces="the verify pass's per-lane position chain (mtp_v2._split_prologue: the RoPE index adds and rows_chunk's "
+        "four lookups, derive_qsa_chunk_inputs' mask / keep / fill chains on the clamped templates, the block scalars, "
+        "the pool-select one-hot matmul and relayout, the live-mask slice; ~85 programs a lane): the mtp_draft_derive "
+        "program in its verify form, one program per pass for every lane",
         tolerance=BITWISE,
         fused=_switch_only,
         composed=_switch_only,

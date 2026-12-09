@@ -363,7 +363,7 @@ SECOND_MODEL_PROCESS = textwrap.dedent("""
         "qsa_rows_post_attention", "qsa_rows_index_tail", "greedy_tail", "candidate_row", "position_derive",
         "gr_read", "gr_write", "sampler_tail", "sampler_greedy_from_row", "mtp_sampler_merge",
         "mtp_lm_head_chunks", "mtp_tail_row_a", "mtp_final_post_2d", "mtp_tail_reuse_inputs", "mtp_draft_derive",
-        "mtp_accept", "mtp_mixer_ds",
+        "mtp_verify_derive", "mtp_accept", "mtp_mixer_ds",
     }
     proven |= {"gdn_step", "gdn_rows_scan", "gdn_rows_wrap", "gr_recip_last"}  # Q4a, off the chain (against the oracle)
     assert {name: set(tps) for name, tps in registry.TP_ADMITTED.items()} == {name: {2} for name in proven}

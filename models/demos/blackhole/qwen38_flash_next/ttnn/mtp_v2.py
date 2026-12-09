@@ -1581,20 +1581,23 @@ def forward_verify(
 
     try:
         selectors = gdn_module.build_rows_selectors(verify.accepted, verify.rows_constants) if catch_up else None
-        index_row = state.position.index_row()
-        # The RoPE rows read the table at the rows' positions less the sequence's rotary shift (0 for text).
-        rope_index_row = state.position.rope_index_row(index_row)
-        index_rows = ttnn.add(rope_index_row, chunk_constants.arange32_lanes, memory_config=dram)
-        block_start_row = state.position.rope_block_start_index_row(index_row)
-        block_start_rows = ttnn.add(block_start_row, chunk_constants.block_start_lanes, memory_config=dram)
-        rope = model.rope_table.rows_chunk(index_rows, block_start_rows)
-        _deallocate(index_row, rope_index_row, index_rows, block_start_row, block_start_rows)
-        qsa_verify = qsa_module.derive_qsa_verify_inputs(
-            state.position.scalar,
-            model.qsa_position_constants,
-            verify.qsa_verify_constants,
-            **qsa_paged.derive_kwargs(getattr(model, "paged_chain", None)),
-        )
+        if verify_derive_pass(model, verify, state):  # DQ1: the one-program form
+            ((rope, qsa_verify),) = verify_derive_lanes(model, [(verify, state, _chain_paged(model))])
+        else:
+            index_row = state.position.index_row()
+            # The RoPE rows read the table at the rows' positions less the sequence's rotary shift (0 for text).
+            rope_index_row = state.position.rope_index_row(index_row)
+            index_rows = ttnn.add(rope_index_row, chunk_constants.arange32_lanes, memory_config=dram)
+            block_start_row = state.position.rope_block_start_index_row(index_row)
+            block_start_rows = ttnn.add(block_start_row, chunk_constants.block_start_lanes, memory_config=dram)
+            rope = model.rope_table.rows_chunk(index_rows, block_start_rows)
+            _deallocate(index_row, rope_index_row, index_rows, block_start_row, block_start_rows)
+            qsa_verify = qsa_module.derive_qsa_verify_inputs(
+                state.position.scalar,
+                model.qsa_position_constants,
+                verify.qsa_verify_constants,
+                **qsa_paged.derive_kwargs(getattr(model, "paged_chain", None)),
+            )
         residual = _embed_rows(model, verify.token_row)
         stage("prologue")
         for layer_index in range(BACKBONE_LAYERS):
@@ -1790,6 +1793,9 @@ def _split_prologue(model: Qwen38TTNNTextModel, verify: Qwen38TTNNVerifyState, s
     dram = ttnn.DRAM_MEMORY_CONFIG
     chunk_constants = verify.qsa_chunk_constants
     selectors = gdn_module.build_rows_selectors(verify.accepted, verify.rows_constants) if catch_up else None
+    if verify_derive_pass(model, verify, state):  # DQ1: the one-program form
+        ((rope, qsa_verify),) = verify_derive_lanes(model, [(verify, state, _chain_paged(model))])
+        return selectors, rope, qsa_verify
     index_row = state.position.index_row()
     # The RoPE rows read the table at the rows' positions less the sequence's rotary shift (0 for text).
     rope_index_row = state.position.rope_index_row(index_row)
@@ -1805,6 +1811,111 @@ def _split_prologue(model: Qwen38TTNNTextModel, verify: Qwen38TTNNVerifyState, s
         **qsa_paged.derive_kwargs(getattr(model, "paged_chain", None)),
     )
     return selectors, rope, qsa_verify
+
+
+VERIFY_DERIVE_PASS = "mtp_verify_derive"  # DQ1's kill switch: QWEN38_FUSED_OFF=mtp_verify_derive
+
+
+def _chain_paged(model) -> bool:
+    return getattr(model, "paged_chain", None) is not None
+
+
+def verify_derive_pass(model, verify, state, environ: Mapping[str, str] | None = None) -> bool:
+    """DQ1 ([[2026-12-09 - q38fn qsa lanes batching]]): whether a verify pass derives its position inputs (RoPE rows,
+    QSA verify inputs) with one ``mtp_verify_derive`` program for every lane (default on at TP2). The program leaves
+    out the op-chain KV write's staging inputs, so every QSA layer the inputs reach (the 48 layers' and the alignment
+    layer's) must run the fused rows main tail and the fused index tail at the pass's R rows."""
+
+    from models.demos.blackhole.qwen38_flash_next.ttnn.fused import registry
+
+    env = os.environ if environ is None else environ
+    if not registry.enabled(VERIFY_DERIVE_PASS, env):
+        return False
+    rows = verify.qsa_verify_constants.rows
+    layers = [(layer, state.layers[index].attention) for index, layer in enumerate(model.layers[:BACKBONE_LAYERS])]
+    alignment = getattr(verify, "alignment", None)
+    if alignment is not None:
+        layers.append((alignment.layer, alignment.generic_state.attention))
+    for layer, layer_state in layers:
+        attention = layer.attention
+        if isinstance(attention, Qwen38TTNNGDN):
+            continue
+        if getattr(attention, "_index_tail_rows", None) is None or not attention.verify_rows_main_tail(rows, layer_state):
+            return False
+    return True
+
+
+def verify_derive_lanes(model, lanes, *, into=None) -> list[tuple[Any, Any]]:
+    """DQ1: every lane's ``(rope, qsa_verify)`` for ``lanes`` ``[(verify, state, paged), ...]`` (one R) from one
+    ``mtp_verify_derive`` program; bitwise :func:`_split_prologue`'s chain (without its op-chain staging inputs).
+    ``into`` (per lane a dict of preallocated outputs or None): the lanes' prologue slots."""
+
+    from models.demos.blackhole.qwen38_flash_next.ttnn.fused import draft_derive as fused_derive
+
+    rows = lanes[0][0].qsa_verify_constants.rows
+    if any(verify.qsa_verify_constants.rows != rows for verify, _, _ in lanes):
+        raise ValueError("the lanes' verify derive takes one live row count R")
+    outs = fused_derive.verify_derive(
+        [state.position.scalar for _, state, _ in lanes],
+        [state.position.shift for _, state, _ in lanes],
+        model.rope_table.cos_table,
+        model.rope_table.sin_table,
+        blocks=model.qsa_position_constants.allocated_compressed_blocks,
+        rows=rows,
+        live=qsa_module.live_neg_mask_applies(rows),
+        into=into,
+    )
+    result = []
+    for (verify, state, paged), lane_outs in zip(lanes, outs):
+        for tensor in lane_outs.values():
+            model.mesh_contract.validate_tensor(tensor, placement=TensorPlacement.REPLICATED)
+        result.append(
+            fused_derive.verify_inputs(lane_outs, verify.qsa_verify_constants, position=state.position.scalar, paged=paged)
+        )
+    return result
+
+
+def verify_derive_prologues(model, lanes, *, catch_up: bool, slots: bool) -> list[tuple[Any, Any, Any, bool]]:
+    """DQ1: each lane's ``(selectors, rope, qsa_verify, owned)`` for ``lanes`` ``[(verify, state, paged), ...]`` from
+    one program. ``slots`` (a split head): a lane whose split holds a ready prologue slot of this form gets its inputs
+    written straight into the slot (``owned`` False, the slot landed: no landing copies)."""
+
+    from models.demos.blackhole.qwen38_flash_next.ttnn.fused import draft_derive as fused_derive
+
+    held, into = [], []
+    for verify, _state, _paged in lanes:
+        slot = getattr(getattr(verify, "split", None), "prologue_slot", None) if slots else None
+        outs = None
+        if slot is not None and slot.ready:
+            outs = fused_derive.verify_outputs_of(slot.rope, slot.qsa_verify)
+        held.append(None if outs is None else slot)
+        into.append(outs)
+    derived = verify_derive_lanes(model, lanes, into=into if any(o is not None for o in into) else None)
+    result = []
+    for (verify, _state, _paged), slot, (rope, qsa_verify) in zip(lanes, held, derived):
+        selectors = gdn_module.build_rows_selectors(verify.accepted, verify.rows_constants) if catch_up else None
+        if slot is None:
+            result.append((selectors, rope, qsa_verify, True))
+        else:  # the wrappers above name the slot's own tensors
+            slot.landed = True
+            result.append((selectors, slot.rope, slot.qsa_verify, False))
+    return result
+
+
+def _head_prologue(model, verify, state, *, catch_up: bool):
+    """A split head's ``(selectors, rope, qsa_verify, owned)``: DQ1's program into the split's prologue slot when it
+    serves, else :func:`_split_prologue` and the landing copies (D37 item 7a)."""
+
+    if verify_derive_pass(model, verify, state):
+        ((selectors, rope, qsa_verify, owned),) = verify_derive_prologues(
+            model, [(verify, state, _chain_paged(model))], catch_up=catch_up, slots=True
+        )
+        if not owned:
+            return selectors, rope, qsa_verify, owned
+    else:
+        selectors, rope, qsa_verify = _split_prologue(model, verify, state, catch_up=catch_up)
+    _land_head_prologue(verify, rope, qsa_verify)
+    return selectors, rope, qsa_verify, True
 
 
 def tail_reuse_inputs_enabled(environ: Mapping[str, str] | None = None) -> bool:
@@ -1990,8 +2101,8 @@ def forward_verify_head(
         # D37 item 7a: an eager head (the warm, before any capture) allocates the slot first, so the landing copies
         # compile there; a capture fills it before capturing (a no-op here then)
         fill_prologue_slot(model, verify, state)
-        selectors, rope, qsa_verify = _split_prologue(model, verify, state, catch_up=catch_up)
-        _land_head_prologue(verify, rope, qsa_verify)  # D37 item 7a: the tail's inputs, before any layer reads them
+        # D37 item 7a: the tail's inputs, before any layer reads them (DQ1: derived straight into the slot)
+        selectors, rope, qsa_verify, owned = _head_prologue(model, verify, state, catch_up=catch_up)
         residual = _embed_rows(model, verify.token_row)
         stage("prologue")
         for layer_index in range(BACKBONE_LAYERS):
@@ -2028,8 +2139,9 @@ def forward_verify_head(
             raise RuntimeError(f"verify head readback must be FP32 [1,1,1,{width}], got {tensor_metadata(readback)}")
         _deallocate(flat, argmax_lanes)
         accept.deallocate()
-        qsa_verify.deallocate()
-        rope.deallocate()
+        if owned:
+            qsa_verify.deallocate()
+            rope.deallocate()
         if selectors is not None:
             selectors.deallocate()
         if roots_into is not None:

@@ -74,6 +74,7 @@ DEFAULT_ON: frozenset[str] = frozenset(
         "mtp_tail_row_a",
         "mtp_final_post_2d",
         "mtp_draft_derive",
+        "mtp_verify_derive",
         "shared_expert",
         "moe_dense",
         "host_routed_pack",
@@ -233,6 +234,9 @@ TP_ADMITTED["mtp_final_post_2d"] = frozenset({1, 2, 4})
 # chain (tests/test_d44_draft_derive_device.py); TP2 only: the draft takes it where its QSA layer runs the fused rows
 # main tail at one row (TP1 keeps the op-chain KV write, which reads the staging inputs the program leaves out).
 TP_ADMITTED["mtp_draft_derive"] = frozenset({2})
+# DQ1: the verify pass's position inputs (every lane) as the same program's verify form, bitwise the per-lane chain
+# (tests/test_dq1_verify_derive_device.py); TP2 only, as D44: the fused rows main tail's form (no staging inputs).
+TP_ADMITTED["mtp_verify_derive"] = frozenset({2})
 # ple: local hidden 2560/TP (PLE_BRANCH_TILES conv geometry), body and injected forms over 4 positions, conv state rows.
 TP_ADMITTED["ple"] = frozenset({1, 2, 4})
 # position_derive: TP-free (replicated position rows).
@@ -345,6 +349,7 @@ TP_ADMITTED_BY_MODEL[QWEN4_35B_A3B.key] = {
     "mtp_final_post_2d": frozenset({2}),
     "mtp_tail_reuse_inputs": frozenset({2}),
     "mtp_draft_derive": frozenset({2}),
+    "mtp_verify_derive": frozenset({2}),
     "mtp_accept": frozenset({2}),
     "mtp_mixer_ds": frozenset({2}),
     # Off the chain (served outputs change, as at the first model, where all three serve by default): the GDN decode

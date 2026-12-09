@@ -677,7 +677,15 @@ def _validate(model, batch: Qwen38TTNNMTPBatchState) -> None:
         raise RuntimeError("the text model is poisoned")
 
 
-def _prologues(model, batch, paged_view, *, catch_up: bool) -> list[_LaneInputs]:
+def _prologues(model, batch, paged_view, *, catch_up: bool, slots: bool = False) -> list[_LaneInputs]:
+    lead = batch.lanes[0]
+    if mtp_v2.verify_derive_pass(model, lead.verify, lead.state):  # DQ1: every lane's inputs from one program
+        lanes = []
+        for lane in batch.lanes:
+            with paged_view(lane.view):
+                lanes.append((lane.verify, lane.state, mtp_v2._chain_paged(model)))
+        derived = mtp_v2.verify_derive_prologues(model, lanes, catch_up=catch_up, slots=slots)
+        return [_LaneInputs(rope, qsa_verify, selectors, owned) for selectors, rope, qsa_verify, owned in derived]
     inputs = []
     for lane in batch.lanes:
         with paged_view(lane.view):
@@ -1001,11 +1009,13 @@ def forward_verify_head_batch(
             observer(f"verify_head_batch:{name}")
 
     try:
-        inputs = _prologues(model, batch, paged_view, catch_up=False)
-        for lane, lane_inputs in zip(batch.lanes, inputs):  # D37 item 7a: the tail's inputs, before the layers
+        for lane in batch.lanes:  # D37 item 7a: the tail's inputs, before the layers
             with paged_view(lane.view):  # an eager head (the warm) allocates the slot: the copies compile there
                 mtp_v2.fill_prologue_slot(model, lane.verify, lane.state)
-            mtp_v2._land_head_prologue(lane.verify, lane_inputs.rope, lane_inputs.qsa_verify)
+        inputs = _prologues(model, batch, paged_view, catch_up=False, slots=True)  # DQ1: into the slots
+        for lane, lane_inputs in zip(batch.lanes, inputs):
+            if lane_inputs.owned:
+                mtp_v2._land_head_prologue(lane.verify, lane_inputs.rope, lane_inputs.qsa_verify)
         residual = _backbone(model, batch, inputs, paged_view, stage)
         hidden = model.final_mixer.rows(residual, flat_views=True)
         retained: list[Any] = []

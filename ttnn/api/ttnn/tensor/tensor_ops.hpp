@@ -32,7 +32,10 @@ Tensor create_device_tensor(
     tt::tt_metal::distributed::MeshDevice* mesh_device,
     std::optional<tt::tt_metal::TensorTopology> tensor_topology = std::nullopt);
 
-void copy_to_device(const Tensor& host_tensor, Tensor& device_tensor, std::optional<QueueId> cq_id = std::nullopt);
+// blocking: see tt::tt_metal::distributed::MeshCommandQueue::enqueue_write_tensor. With false, a pinned-path write
+// returns once enqueued and the caller keeps host_tensor's memory alive and unmodified until the queue has passed it.
+void copy_to_device(
+    const Tensor& host_tensor, Tensor& device_tensor, std::optional<QueueId> cq_id = std::nullopt, bool blocking = true);
 
 void copy_to_device(
     tt::tt_metal::distributed::MeshCommandQueue& queue,

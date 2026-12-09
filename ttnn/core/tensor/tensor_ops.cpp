@@ -180,14 +180,14 @@ Tensor to_layout(const Tensor& input_tensor, Layout target_layout) {
 
 namespace ttnn {
 
-void copy_to_device(const Tensor& host_tensor, Tensor& device_tensor, std::optional<QueueId> cq_id) {
+void copy_to_device(const Tensor& host_tensor, Tensor& device_tensor, std::optional<QueueId> cq_id, bool blocking) {
     GraphTracker::instance().track_function_start("tt::tt_metal::copy_to_device", host_tensor, device_tensor, cq_id);
     auto& cq = device_tensor.device()->mesh_command_queue(raw_optional(cq_id));
     if (is_uniform_write(host_tensor.host_tensor(), *device_tensor.device())) {
-        cq.enqueue_write_tensor(host_tensor.host_tensor(), device_tensor.device_storage().get_mesh_tensor());
+        cq.enqueue_write_tensor(host_tensor.host_tensor(), device_tensor.device_storage().get_mesh_tensor(), blocking);
     } else {
         auto coords = tt::tt_metal::non_uniform_data_movement::enqueue_write_tensor(
-            cq, host_tensor.host_tensor(), device_tensor.device_storage().get_mesh_tensor());
+            cq, host_tensor.host_tensor(), device_tensor.device_storage().get_mesh_tensor(), blocking);
         device_tensor.device_storage() = DeviceStorage(device_tensor.device_storage(), std::move(coords));
     }
     device_tensor = ttnn::set_tensor_id(device_tensor);

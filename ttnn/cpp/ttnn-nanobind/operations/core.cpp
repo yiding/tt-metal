@@ -327,12 +327,15 @@ void py_module(nb::module_& mod) {
 
     mod.def(
         "copy_host_to_device_tensor",
-        [](const ttnn::Tensor& host_tensor, ttnn::Tensor& device_tensor, const std::optional<QueueId>& cq_id) {
-            copy_to_device(host_tensor, device_tensor, cq_id);
-        },
+        [](const ttnn::Tensor& host_tensor,
+           ttnn::Tensor& device_tensor,
+           const std::optional<QueueId>& cq_id,
+           bool blocking) { copy_to_device(host_tensor, device_tensor, cq_id, blocking); },
         nb::arg("host_tensor"),
         nb::arg("device_tensor"),
         nb::arg("cq_id") = nb::none(),
+        nb::kw_only(),
+        nb::arg("blocking") = true,
         nb::call_guard<nb::gil_scoped_release>(),
         R"doc(
         Copies a tensor from host to device.
@@ -341,6 +344,13 @@ void py_module(nb::module_& mod) {
             host_tensor (ttnn.Tensor): the tensor to be copied from host to device.
             device_tensor (ttnn.Tensor): the tensor to be copied to.
             cq_id (ttnn.QueueId, optional): The queue id to use. Defaults to `None`.
+
+        Keyword Args:
+            blocking (bool, optional): Defaults to `True`. Only affects writes that take the pinned-memory path (large
+                writes on systems that support pinning; smaller writes are always non-blocking). With `False` the call
+                returns once the transfer is enqueued and the device reads the host memory asynchronously, in queue
+                order. The caller must keep `host_tensor` alive and unmodified until the queue has passed the write
+                (an event recorded on the same queue after the copy has completed, or a synchronize).
 
         Note:
             This operations supports tensors according to the following data types and layout:

@@ -117,7 +117,17 @@ public:
     tt::tt_metal::MeshTensor enqueue_write_tensor(const tt::tt_metal::HostTensor& host_tensor);
     tt::tt_metal::MeshTensor enqueue_write_tensor(
         const tt::tt_metal::HostTensor& host_tensor, const tt::tt_metal::MemoryConfig& memory_config);
-    void enqueue_write_tensor(const tt::tt_metal::HostTensor& host_tensor, tt::tt_metal::MeshTensor& device_tensor);
+    // Writes host_tensor into the already allocated device_tensor.
+    //
+    // blocking only affects writes that take the pinned-memory path (large writes on systems that support pinning):
+    // with blocking = true (the default) the call returns after the transfer has completed. With blocking = false it
+    // returns once the transfer is enqueued; the device reads the host memory asynchronously, in queue order.
+    // The caller must then keep the host tensor's memory alive and unmodified until this queue has passed the write
+    // (e.g. a later event recorded on this queue has completed, or finish()). The pin itself is held by the pinned
+    // memory cache and is only released after the device has read the pages; the host memory is not kept alive by
+    // this call. Writes that do not take the pinned path are non-blocking as before, whatever the value of blocking.
+    void enqueue_write_tensor(
+        const tt::tt_metal::HostTensor& host_tensor, tt::tt_metal::MeshTensor& device_tensor, bool blocking = true);
 
     virtual MeshEvent enqueue_record_event(
         ttsl::Span<const SubDeviceId> sub_device_ids = {},

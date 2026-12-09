@@ -289,7 +289,7 @@ void h2d_as_replicate_tensor_on_1x1_mesh(
 }  // namespace
 
 std::vector<distributed::MeshCoordinate> enqueue_write_tensor(
-    distributed::MeshCommandQueue& cq, const HostTensor& host_tensor, MeshTensor& device_tensor) {
+    distributed::MeshCommandQueue& cq, const HostTensor& host_tensor, MeshTensor& device_tensor, bool blocking) {
     TT_FATAL(host_tensor.logical_shape() == device_tensor.logical_shape(), "Host tensor has different shape");
     TT_FATAL(host_tensor.dtype() == device_tensor.dtype(), "Host tensor has different dtype");
     TT_FATAL(
@@ -343,7 +343,7 @@ std::vector<distributed::MeshCoordinate> enqueue_write_tensor(
             transfers.push_back(std::move(xfer));
         }
         if (any_pinned) {
-            cq.enqueue_write_shards(mesh_buffer, transfers, /*blocking=*/true);
+            cq.enqueue_write_shards(mesh_buffer, transfers, blocking);
         } else {
             cq.enqueue_write(mesh_buffer, distributed_host_buffer, /*blocking=*/false);
         }

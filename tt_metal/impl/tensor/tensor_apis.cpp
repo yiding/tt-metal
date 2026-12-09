@@ -150,7 +150,8 @@ void distributed::MeshCommandQueue::enqueue_read_tensor(
     update_tensor_topology(host_tensor, get_tensor_topology(device_tensor));
 }
 
-void distributed::MeshCommandQueue::enqueue_write_tensor(const HostTensor& host_tensor, MeshTensor& device_tensor) {
+void distributed::MeshCommandQueue::enqueue_write_tensor(
+    const HostTensor& host_tensor, MeshTensor& device_tensor, bool blocking) {
     TT_FATAL(
         is_uniform_write(host_tensor, device_tensor.device()),
         "Incompatible shape between source host tensor and target MeshDevice. For non-uniform transfers, use the "
@@ -194,7 +195,9 @@ void distributed::MeshCommandQueue::enqueue_write_tensor(const HostTensor& host_
             transfers.push_back(std::move(xfer));
         }
         if (any_pinned) {
-            enqueue_write_shards(mesh_buffer, transfers, /*blocking=*/true);
+            // Non-blocking: enqueue_write_shards attaches a barrier event to each pin, so the pinned memory cache
+            // does not unpin the pages before the device has read them.
+            enqueue_write_shards(mesh_buffer, transfers, blocking);
         } else {
             enqueue_write(mesh_buffer, distributed_host_buffer, /*blocking=*/false);
         }

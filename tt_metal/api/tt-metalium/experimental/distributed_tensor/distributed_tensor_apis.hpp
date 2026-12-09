@@ -173,9 +173,11 @@ std::pair<MeshTensor, std::vector<distributed::MeshCoordinate>> enqueue_write_te
  *   returned.
  * - Otherwise, only populated host shards are written; those coordinates are returned;
  *   **device_tensor** is rebuilt with the host topology and the existing device memory config.
+ * - **blocking** has the meaning of `MeshCommandQueue::enqueue_write_tensor`'s: it only affects pinned-path writes;
+ *   with false the caller keeps **host_tensor**'s memory alive and unmodified until **cq** has passed the write.
  */
 std::vector<distributed::MeshCoordinate> enqueue_write_tensor(
-    distributed::MeshCommandQueue& cq, const HostTensor& host_tensor, MeshTensor& device_tensor);
+    distributed::MeshCommandQueue& cq, const HostTensor& host_tensor, MeshTensor& device_tensor, bool blocking = true);
 
 }  // namespace non_uniform_data_movement
 

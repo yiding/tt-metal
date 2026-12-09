@@ -821,8 +821,22 @@ class Qwen38ChainMTPLanes:
                 for moe in family.batch.moe_instances():
                     moe.prepare_host_routed()
                 for index in key:  # each family warms on freshly imported lanes, as the all-lane batch does
-                    self._copy_into(self.items[index], position=0)
-                family.warm = mtp_batch.warm_batch(model, family.batch, paged_view=self._paged_view, sampling=sampling)
+                    lane = self.items[index]
+                    self._copy_into(lane, position=0)
+                    if lane.view is not None:
+                        # Its own block (1 + lane: no request is live at warm, every prefill rewrites its rows): the
+                        # all-lane batch's warm shares the null block, which holds only because its lanes' histories
+                        # are the same; a family's lanes have warmed in different families, and their passes would
+                        # write different rows into one shared block
+                        lane.view.write((1 + index,))
+                try:
+                    family.warm = mtp_batch.warm_batch(
+                        model, family.batch, paged_view=self._paged_view, sampling=sampling
+                    )
+                finally:
+                    for index in key:
+                        if self.items[index].view is not None:
+                            self.items[index].view.write(())
                 if not family.warm["equal"]:
                     if os.environ.get("QWEN38_MTP_BATCH_WARM_STRICT", "0") == "1":
                         raise Qwen38ChainMTPLanesError(f"batch family {key} differs from the lanes' B=1 passes: {family.warm}")
@@ -895,6 +909,7 @@ class Qwen38ChainMTPLanes:
                     "trace_bytes_per_device": family.trace_bytes_per_bank * banks,
                     "capture_ms": round(sum(family.capture_ms.values()), 1),
                     "warm_equal": bool(family.warm and family.warm["equal"]),
+                    "warm_b1_tokens": [row[1] for row in (family.warm or {}).get("b1", [])],
                 }
                 for key, family in self.families.items()
             },

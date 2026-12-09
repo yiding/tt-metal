@@ -248,7 +248,11 @@ def main() -> None:
                         claimed.extend([lane_ids] + ([ref_ids] if ref_ids is not lane_ids else []))
                     first, prefill_s = prefill(prompt, request, lane_ids)
                     sequence.release()
-                    owner = lanes.admit(lane, sequence, request=request, block_ids=lane_ids)
+                    lanes.free_lane = lambda chosen=lane: chosen  # --subset: slot u decodes in lane u
+                    try:
+                        owner = lanes.admit(lane, sequence, request=request, block_ids=lane_ids)
+                    finally:
+                        del lanes.free_lane
                     # the B=1 reference: the same request again on the chain's own MTP (prompt-end snapshot; paged:
                     # the prompt's pages rebound onto the reference's blocks)
                     ref_request = None if mode == "greedy" else sampling_step.Qwen38SamplingRequest(params(seed))
@@ -342,7 +346,7 @@ def main() -> None:
                         equal=got == want, first_diff=first_diff, got_head=got[:8], want_head=want[:8],
                         passes=len(passes), tokens_per_pass=round(args.tokens / len(passes), 3),
                         ms_per_pass=round(1e3 * sum(p[1] for p in passes) / len(passes), 3))  # fmt: skip
-                    lanes.release(lane)
+                    lanes.release(s["owner"].slot)
                 if paged:
                     for ids in claimed:
                         allocator.release(ids)

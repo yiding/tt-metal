@@ -406,6 +406,16 @@ def qsa_lanes_shared_from_env(environ: Mapping[str, str] | None = None) -> bool:
     return (os.environ if environ is None else environ).get(QSA_LANES_SHARED_ENV, "1").strip() != "0"
 
 
+# DQ2 ([[2026-12-09 - q38fn qsa tails batching]]): inside the shared body, the lanes' sparse_sdpa runs as one call over
+# their B*R rows (one KV pool, pool-row indices, each row's B=1 key-split count) and program 5 gates the lane-major
+# attention with the shared qg tile. QWEN38_QSA_LANES_SDPA=0: per-lane sdpa and gate (DQ1's body).
+QSA_LANES_SDPA_ENV = "QWEN38_QSA_LANES_SDPA"
+
+
+def qsa_lanes_sdpa_from_env(environ: Mapping[str, str] | None = None) -> bool:
+    return (os.environ if environ is None else environ).get(QSA_LANES_SDPA_ENV, "1").strip() != "0"
+
+
 def live_neg_mask_applies(rows: int) -> bool:
     """Whether a verify pass of ``rows`` live rows cuts its R-row block mask (``live_neg_mask``; D40 step A)."""
 
@@ -5124,6 +5134,7 @@ class Qwen38TTNNQSA:
         kv_end: int | None = None,
         state=None,
         pad_to: int | None = 0,
+        split_rows: int | None = None,
     ):
         """sparse_sdpa of the padded query over the packed cache rows the indices name; its ``[1, heads, rows,
         LOCAL_KV_WIDTH]`` ROW_MAJOR output holds every local group's V columns. Consumes ``sparse_query``.
@@ -5161,7 +5172,11 @@ class Qwen38TTNNQSA:
             if not live_indices_in:
                 _deallocate(indices_live)
             return self._pad_live_output(live_output, pad_to)
-        key_splits = sdpa_key_splits(rows, role)
+        # DQ2 (``split_rows``): the lanes' merged call keeps each lane's own R-row key-split count, so every row's
+        # reduction is its B=1 call's
+        key_splits = sdpa_key_splits(rows if split_rows is None else split_rows, role)
+        if split_rows is not None and key_splits is None:
+            raise ValueError(f"the lanes' merged sparse_sdpa needs the key split of {split_rows} rows")
         stage_kwargs = {}
         if key_splits is None:
             stage_kb = SDPA_L1_STAGE_KB_H16 if _shape(sparse_query)[1] == SPARSE_HALF_TILE_HEADS else None
@@ -8659,6 +8674,67 @@ class Qwen38TTNNQSA:
                 return False
         return len(lanes) * rows <= CHUNK_ROWS
 
+    def _lanes_sdpa_admits(self, lanes) -> bool:
+        """Whether the shared body's lanes take one merged sparse_sdpa and gate (DQ2): the switch on, program 5 and the
+        live views on, every lane paged on one KV pool (pool-row indices into one tensor), and the lanes' R-row call on
+        the key-split program (no L1 staging window, whose placement is per lane)."""
+
+        if not qsa_lanes_sdpa_from_env() or self._post_attention_rows is None or not QSA_LIVE_VIEWS:
+            return False
+        rows = lanes[0][3].rows
+        if sdpa_key_splits(rows, self._sdpa_role(rows)) is None:
+            return False
+        pools = set()
+        for state, _verify_state, _rope, _verify, _constants in lanes:
+            if not _qsa_state_paged(state):
+                return False
+            pools.add(state.packed_kv_cache.buffer_address())
+        return len(pools) == 1
+
+    def _live_rows_of(self, sparse_query, sparse_indices, rows: int):
+        """A lane's R live query rows ``[1, 32, R, 512]`` and pool-row indices ``[1, 1, R, capacity]`` (consumes
+        both inputs; the fused main tail and the live selection already give R rows, otherwise the tile is cut)."""
+
+        dram = ttnn.DRAM_MEMORY_CONFIG
+        if _shape(sparse_query)[2] != rows:
+            cut = ttnn.slice(sparse_query, (0, 0, 0, 0), (1, _shape(sparse_query)[1], rows, KV_ROW_WIDTH), memory_config=dram)
+            _deallocate(sparse_query)
+            sparse_query = cut
+        if _shape(sparse_indices)[2] != rows:
+            cut = ttnn.slice(sparse_indices, (0, 0, 0, 0), (1, 1, rows, SPARSE_INDEX_CAPACITY), memory_config=dram)
+            _deallocate(sparse_indices)
+            sparse_indices = cut
+        return sparse_query, sparse_indices
+
+    def _lanes_sdpa_gate(self, lane_rows, qg_tile, lanes):
+        """One sparse_sdpa over the lanes' B*R live rows (the queries and the pool-row indices concatenated
+        lane-major; each row keeps its lane's R-row key-split count, so its reduction is the B=1 call's) and program 5
+        on the lane-major attention with the shared qg tile (row u*R + j = lane u's row j, the rows past B*R zero).
+        Returns the lane-major gated ``[1, 1, 32, LOCAL_QUERY_WIDTH]`` tile; consumes ``lane_rows``."""
+
+        rows = lanes[0][3].rows
+        state = lanes[0][0]
+        dram = ttnn.DRAM_MEMORY_CONFIG
+        queries = ttnn.concat([q for q, _ in lane_rows], dim=2, memory_config=dram)
+        indices = ttnn.concat([i for _, i in lane_rows], dim=2, memory_config=dram)
+        queries.update_tensor_topology(lane_rows[0][0].tensor_topology())
+        indices.update_tensor_topology(lane_rows[0][1].tensor_topology())
+        for query_rows, index_rows in lane_rows:
+            _deallocate(query_rows, index_rows)
+        lane_rows.clear()
+        attention = self._sparse_sdpa(
+            queries, state.packed_kv_cache, indices, role=self._sdpa_role(rows), pad_to=None, split_rows=rows
+        )
+        _deallocate(indices)
+        if not self._post_attention_rows_admits(attention, qg_tile):
+            raise RuntimeError(f"program 5 refuses the lanes' merged attention {tensor_metadata(attention)}")
+        gated = self._post_attention_rows(attention, qg_tile, memory_config=dram)
+        _deallocate(attention)
+        _retag_tensor(gated, reference=state.packed_kv_cache, shard_dim=3)
+        self.mesh_contract.validate_tensor(gated, placement=TensorPlacement.HEAD_SHARDED, shard_dim=3)
+        _require_shape(gated, (1, 1, CHUNK_ROWS, LOCAL_QUERY_WIDTH), "the lanes' gated QSA attention rows")
+        return gated
+
     def forward_verify_shared(self, hidden_tile, lanes, *, extract, merge, lane_context):
         """Every lane's :meth:`forward_verify_generic` with one hidden gather, one set of the five projections, one
         out-projection and one reduce-scatter on the lane-major batch tile (DQ1), where :meth:`verify_shared_admits`
@@ -8689,6 +8765,7 @@ class Qwen38TTNNQSA:
                     f"the layer has {self.allocated_compressed_blocks}"
                 )
         constants = lanes[0][4]
+        merged_sdpa = self._lanes_sdpa_admits(lanes)
         full_hidden = self._all_gather_hidden_rows(hidden_tile, constants)
         # the five projections once; the lanes' moves read them interleaved (the shards are the linears' outputs)
         shared = []
@@ -8732,6 +8809,11 @@ class Qwen38TTNNQSA:
                         full_hidden, rope.cos, rope.sin, state, verify, lane_constants, projections=(qg, k, v)
                     )
                     _deallocate(k, v)
+                    if merged_sdpa:
+                        # DQ2: the lane's live query rows and pool-row indices for the one merged sparse_sdpa
+                        _deallocate(qg_ws, gate)
+                        outputs.append(self._live_rows_of(sparse_query, sparse_indices, verify.rows))
+                        continue
                     local_attention = self._sparse_value_attention_rows(
                         None,
                         gate,
@@ -8745,10 +8827,17 @@ class Qwen38TTNNQSA:
                     )
                     _deallocate(sparse_indices)
                     outputs.append(local_attention)
+            if merged_sdpa:
+                merged = self._lanes_sdpa_gate(outputs, shared[2], lanes)
+                outputs = []
         finally:
             _deallocate(*shared)
-        merged = merge(outputs)  # the gated rows' placement (the merge keeps its tiles' topology)
-        _deallocate(*outputs)
+            if merged_sdpa:
+                for query_rows, index_rows in outputs:
+                    _deallocate(query_rows, index_rows)
+        if not merged_sdpa:
+            merged = merge(outputs)  # the gated rows' placement (the merge keeps its tiles' topology)
+            _deallocate(*outputs)
         output = self._project_output_rows(merged, full_hidden, constants)
         _deallocate(full_hidden)
         return output

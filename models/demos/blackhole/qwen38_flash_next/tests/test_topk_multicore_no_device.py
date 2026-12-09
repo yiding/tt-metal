@@ -95,10 +95,13 @@ def test_no_device_decode_verify_draft_sites_pass_the_split(site, splits) -> Non
 
 
 def test_no_device_only_the_verify_passes_live_rows_and_other_sites_are_unsplit() -> None:
-    (verify_call,) = _calls(Qwen38TTNNQSA.forward_verify_generic, "_materialize_rows_chunk")
-    assert [ast.unparse(k.value) for k in verify_call.keywords if k.arg == "live_rows"] == ["verify.rows"]
+    # the verify passes: the B=1 body and (DQ1) the shared batch body, whose lanes each run the B=1 verify tails
+    verify_bodies = ("forward_verify_generic", "forward_verify_shared")
+    for name in verify_bodies:
+        (verify_call,) = _calls(getattr(Qwen38TTNNQSA, name), "_materialize_rows_chunk")
+        assert [ast.unparse(k.value) for k in verify_call.keywords if k.arg == "live_rows"] == ["verify.rows"], name
     for name, member in inspect.getmembers(Qwen38TTNNQSA, inspect.isfunction):
-        if name == "forward_verify_generic":
+        if name in verify_bodies:
             continue
         for call in _calls(member, "_materialize_rows_chunk"):
             assert not any(k.arg == "live_rows" for k in call.keywords), name

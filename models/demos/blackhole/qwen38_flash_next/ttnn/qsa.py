@@ -7527,7 +7527,7 @@ class Qwen38TTNNQSA:
             # the verify tile under program 5 (qsa_rows_post_attention): the qg shard came instead of the chain's
             # gate.  The program serves the row-tile form it admits; any other form takes the chain's gate from it.
             if self._post_attention_rows is not None and self._post_attention_rows_admits(sparse_output, qg_ws):
-                # DQ1's shared lanes body lands the gated rows in DRAM (merged before one out-projection) and owns qg
+                # DQ1's shared verify body lands the gated rows in DRAM (merged before one out-projection), owns qg
                 local_flat = self._post_attention_rows(
                     sparse_output, qg_ws, memory_config=gated_memory_config or self.out_act_memory_config
                 )

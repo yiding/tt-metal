@@ -33,6 +33,16 @@ batch pass.
 
 The lanes run one after another (a lane step is the active lanes' B=1 passes); the shared verify head, which batches
 the lanes' verify rows through one MoE / LM-head pass, is a later step (the design note).
+
+**Batch families** (``2026-12-09 - q4a3b dynamic batch policy``, Design A; ``QWEN38_LANES_SUBSET_FAMILIES``, default
+on, B >= 3 only): beside the batch over every lane, one batch (state, traces, head roots) per lane subset of size 2 ..
+B - 1, so a batch pass replays the family of exactly its live lanes instead of parking the other lanes as riders on the
+null block (a rider costs a live lane's per-lane work). A lane pass is bitwise its B=1 pass in any family (each
+family's warm checks it). The families are allocated after the expert placement, in the spare it leaves, and refused
+(logged; the riders' all-lane batch serves) when they would take the spare below ``FAMILY_MIN_SPARE_BYTES``. The one
+state a batch pass leaves for the next is a lane's sampled drafts' q rows in its batch's wide row (D26 q source B,
+read by the next device-decided pass): before a pass in another family, or a lane's own B=1 pass (its accept program
+reads the all-lane batch's wide row), the rows are moved there (:meth:`Qwen38ChainMTPLanes._move_q_rows`, exact).
 """
 
 from __future__ import annotations
@@ -43,7 +53,9 @@ import os
 import contextlib
 import gc
 import time
+from collections import Counter
 from dataclasses import dataclass, field, replace
+from itertools import combinations
 from typing import Any, Callable, Sequence
 
 import torch
@@ -108,6 +120,51 @@ def mtp_batch_from_env(default: bool = True) -> bool:
 
 class Qwen38ChainMTPLanesError(RuntimeError):
     pass
+
+
+# Design A (lab note 2026-12-09 - q4a3b dynamic batch policy): a batch family per live lane subset (module docstring)
+SUBSET_FAMILIES_ENV = "QWEN38_LANES_SUBSET_FAMILIES"  # 1 (default): the families at B >= 3; 0: the riders' batch only
+# The families' trace estimate per lane slot per device (a family of s lanes: s slots); measured at q4a3b TP2 B=4:
+# the all-lane batch's traces 6.68 MB per bank, 13.35 MB per device per lane
+FAMILY_TRACE_MIB_PER_LANE_ENV = "QWEN38_LANES_FAMILY_TRACE_MIB_PER_LANE"
+FAMILY_TRACE_BYTES_PER_LANE = 16 << 20
+FAMILY_MIN_SPARE_BYTES = 500_000_000  # the families never take the spare (beyond the workspace) below this (Q6's bar)
+
+
+def subset_families_from_env(default: bool = True) -> bool:
+    value = os.environ.get(SUBSET_FAMILIES_ENV)
+    if value is None or value == "":
+        return default
+    if value not in ("0", "1"):
+        raise ValueError(f"{SUBSET_FAMILIES_ENV} must be 0 or 1, got {value!r}")
+    return value == "1"
+
+
+def family_trace_bytes_per_lane() -> int:
+    value = os.environ.get(FAMILY_TRACE_MIB_PER_LANE_ENV, "")
+    return int(value) << 20 if value else FAMILY_TRACE_BYTES_PER_LANE
+
+
+def family_keys(lanes: int) -> list[tuple[int, ...]]:
+    """The subset families of ``lanes`` lanes: every lane subset of size 2 .. lanes - 1 (the all-lane batch is the
+    batch itself), in size then lexicographic order."""
+
+    return [key for size in range(2, lanes) for key in combinations(range(lanes), size)]
+
+
+@dataclass
+class Qwen38MTPBatchFamily:
+    """One subset family: its lanes (ascending lane indices; lane ``lanes[u]`` takes the batch's rows of lane u), its
+    batch state, traces and head roots, and its measurements."""
+
+    lanes: tuple[int, ...]
+    batch: Any
+    traces: Any = None
+    head_roots: Any = None
+    capture_ms: dict[str, float] = field(default_factory=dict)
+    warm: dict[str, Any] | None = None
+    state_bytes_per_bank: int = 0
+    trace_bytes_per_bank: int = 0
 
 
 def lane_trace_reserve_bytes_per_device(forms: Sequence[str], tp_size: int | None = None) -> int:
@@ -207,6 +264,9 @@ class Qwen38MTPLane:
     capture_ms: dict[str, float] = field(default_factory=dict)
     owned: bool = False  # a request was imported and not released (a batch pass never rides an owned lane along)
     head_roots: Any = None  # D15: the split head's roots buffer, allocated before any capture (the fix on)
+    # Design A: the batch (lane tuple; the all-lane batch's is every lane) whose wide row holds the lane's last batch
+    # drafts' q rows (D26 q source B), None when its last drafts were not a batch pass's
+    qb_home: tuple[int, ...] | None = None
 
 
 @dataclass
@@ -267,7 +327,7 @@ class Qwen38MTPLaneChain:
     pool every pass-loop entry runs with the lane's view of the pools as the model's (``paged_view_of``)."""
 
     mtp_enter = _in_lane_view(Qwen38TracedChain.mtp_enter)
-    mtp_step = _in_lane_view(Qwen38TracedChain.mtp_step)
+    _mtp_step = _in_lane_view(Qwen38TracedChain.mtp_step)
     mtp_leave = _in_lane_view(Qwen38TracedChain.mtp_leave)
     mtp_pass_fits = Qwen38TracedChain.mtp_pass_fits
     mtp_spec_device_accept = Qwen38TracedChain.mtp_spec_device_accept
@@ -290,6 +350,20 @@ class Qwen38MTPLaneChain:
         self.half: Qwen38MTPHalfPass | None = None
         # A batch pass's decision reads this lane's verify rows of the batch head's logits (``Qwen38ChainMTPLanes``)
         self.full_logits_rows: Callable[[], torch.Tensor] | None = None
+        self.owner: Any = None  # the lanes extension (Design A: the q rows' home before the lane's own pass)
+
+    def _home_q_source(self) -> None:
+        owner = self.owner
+        if owner is not None:
+            owner.home_q_source(self.lane.index)
+
+    def mtp_step(self, *args: Any, **kwargs: Any) -> Any:
+        """The lane's own B=1 pass (``Qwen38TracedChain.mtp_step`` in the lane's view); Design A: a q source B the
+        lane's last batch pass left in a subset family's wide row moves to the all-lane batch's first, where the lane's
+        accept program reads it."""
+
+        self._home_q_source()
+        return self._mtp_step(*args, **kwargs)
 
     def mtp_read_full_logits_rows(self) -> torch.Tensor:
         if self.full_logits_rows is not None:
@@ -314,6 +388,7 @@ class Qwen38MTPLaneChain:
         loop, mtp = self.mtp.chain, self.mtp
         if loop is None or not loop.records:
             raise Qwen38ChatChainError("a restart pass needs a pass loop with a completed pass")
+        self._home_q_source()
         loop._require_room()
         tokens = [int(token) for token in tokens]
         segments: dict[str, int] = {}
@@ -481,6 +556,13 @@ class Qwen38ChainMTPLanes:
         self.prelaunched_batch: dict[str, Any] | None = None  # D42: a batch pass launched up to its first cut
         self.draft_fix = lane_draft_fix_from_env() if draft_fix is None else bool(draft_fix)  # D15
         self.batch_head_roots: Any = None  # D15: the batch head's roots buffer (the fix on)
+        # Design A: the subset families (B >= 3 only: at B = 2 the all-lane batch is every subset)
+        self.subset_families = self.batch_enabled and lanes >= 3 and subset_families_from_env()
+        self.families: dict[tuple[int, ...], Qwen38MTPBatchFamily] = {}
+        self.family_passes: Counter = Counter()  # batch passes per lane tuple (the all-lane batch's too)
+        self.family_report: dict[str, Any] = {}
+        self.q_moves = 0  # Design A: q source B rows moved between batches' wide rows
+        self._head_family: Qwen38MTPBatchFamily | None = None  # the batch of the last batch head (logits verify)
         self.clock_ns = clock_ns
         self.chain = None
         self.mesh = None
@@ -574,6 +656,7 @@ class Qwen38ChainMTPLanes:
                 raise Qwen38ChainMTPLanesError(f"lane {index} holds {len(lane_tensors)} tensors, the chain {len(chain_pairs)}")
             lane.copies = list(zip(chain_pairs, lane_tensors))
             lane.chain = Qwen38MTPLaneChain(chain, lane)
+            lane.chain.owner = self
             self.items.append(lane)
         ttnn.synchronize_device(mesh)
         self.dram["lanes_allocated_bytes_per_bank"] = _dram_allocated_per_bank(mesh) - before
@@ -656,10 +739,15 @@ class Qwen38ChainMTPLanes:
                 self.batch_enabled = False
                 self.dram["batch"] = False
                 self.dram["batch_warm_fallback"] = True
+        if self.batch is not None and self.subset_families:
+            self._warm_families(chain)
+        elif self.lanes >= 3:
+            self.family_report = {"enabled": False, "reason": "off" if not self.subset_families else "no batch"}
         if self.draft_fix:
             # D15: the roots copy's program (a zero buffer into each roots buffer) compiles here: the captures may not
             # miss
-            for roots in [lane.head_roots for lane in self.items] + [self.batch_head_roots]:
+            family_roots = [family.head_roots for family in self.families.values()]
+            for roots in [lane.head_roots for lane in self.items] + [self.batch_head_roots] + family_roots:
                 if roots is not None:
                     source = mtp_v2.allocate_head_roots(self.model, label="roots warm source")
                     mtp_v2.land_roots(source, roots)
@@ -671,6 +759,153 @@ class Qwen38ChainMTPLanes:
             self.model.paged_chain.copy_blocks([(qsa_pages.ZERO_SOURCE, qsa_paged.NULL_BLOCK)])
         ttnn.synchronize_device(self.mesh)
         self.timing["warm_s"] = (self.clock_ns() - started) / 1e9
+
+    # ------------------------------------------------------------------ Design A: the subset families
+
+    def _warm_families(self, chain) -> None:
+        """Allocate and warm every subset family (after the all-lane batch's warm, before any capture), each checked
+        bitwise against the lanes' B=1 passes as the all-lane batch is. Refused (logged, nothing kept) when the
+        families' states and estimated traces would take the spare beyond the workspace and the placement's trace
+        reserve below ``FAMILY_MIN_SPARE_BYTES``, or when a family's warm differs."""
+
+        started = self.clock_ns()
+        model, mesh = self.model, self.mesh
+        keys = family_keys(self.lanes)
+        slots = sum(len(key) for key in keys)
+        free, banks, _largest = hybrid_module.dram_free_bytes_per_device(mesh)
+        residency = getattr(chain, "expert_residency", None) or {}
+        workspace = int(residency.get("workspace_bytes_per_device") or 0)
+        reserve = int(residency.get("trace_bytes_per_device") or 0)
+        state_estimate = int(self.dram.get("batch_allocated_bytes_per_bank", 0)) * banks * slots // self.lanes
+        trace_estimate = family_trace_bytes_per_lane() * slots
+        spare_after = free - workspace - reserve - state_estimate - trace_estimate
+        report: dict[str, Any] = {
+            "families": len(keys),
+            "lane_slots": slots,
+            "free_bytes_per_device_at_warm": free,
+            "workspace_bytes_per_device": workspace,
+            "trace_reserve_bytes_per_device": reserve,
+            "state_estimate_bytes_per_device": state_estimate,
+            "trace_estimate_bytes_per_device": trace_estimate,
+            "spare_estimate_after_bytes_per_device": spare_after,
+            "min_spare_bytes_per_device": FAMILY_MIN_SPARE_BYTES,
+        }
+        if spare_after < FAMILY_MIN_SPARE_BYTES:
+            self._refuse_families(
+                report,
+                f"the {len(keys)} subset families need ~{(state_estimate + trace_estimate) / 1e9:.3f} GB per device, "
+                f"which would leave {spare_after / 1e9:.3f} GB beyond the workspace and trace reserve (floor "
+                f"{FAMILY_MIN_SPARE_BYTES / 1e9:.1f} GB); the pool and the expert placement are kept, batch passes keep "
+                "the all-lane batch with riders",
+            )
+            return
+        sampling = getattr(chain, "sampling", None)
+        sampled = self.batch.sampled
+        try:
+            for key in keys:
+                before = _dram_allocated_per_bank(mesh)
+                members = [self.items[index] for index in key]
+                batch = mtp_batch.allocate_batch_state(
+                    model,
+                    [(lane.state, lane.mtp.verify, lane.mtp.draft, lane.view) for lane in members],
+                    sampled=sampled,
+                    paged_view=self._paged_view,
+                )
+                family = Qwen38MTPBatchFamily(lanes=key, batch=batch)
+                self.families[key] = family
+                if self.draft_fix and sampled:
+                    family.head_roots = mtp_v2.allocate_head_roots(model, label=f"batch {key} verify head roots")
+                ttnn.synchronize_device(mesh)
+                family.state_bytes_per_bank = _dram_allocated_per_bank(mesh) - before
+            for key, family in self.families.items():
+                for moe in family.batch.moe_instances():
+                    moe.prepare_host_routed()
+                for index in key:  # each family warms on freshly imported lanes, as the all-lane batch does
+                    self._copy_into(self.items[index], position=0)
+                family.warm = mtp_batch.warm_batch(model, family.batch, paged_view=self._paged_view, sampling=sampling)
+                if not family.warm["equal"]:
+                    if os.environ.get("QWEN38_MTP_BATCH_WARM_STRICT", "0") == "1":
+                        raise Qwen38ChainMTPLanesError(f"batch family {key} differs from the lanes' B=1 passes: {family.warm}")
+                    self._refuse_families(
+                        report, f"batch family {key} differs from the lanes' B=1 passes (warm {family.warm})"
+                    )
+                    return
+        except BaseException:
+            self._release_families()
+            raise
+        for lane in self.items:  # the warms' scratch states out (as after the all-lane batch's warm)
+            self._copy_into(lane, position=0)
+        ttnn.synchronize_device(mesh)
+        state_bytes = sum(family.state_bytes_per_bank for family in self.families.values())
+        report.update(
+            enabled=True,
+            state_bytes_per_bank=state_bytes,
+            state_bytes_per_device=state_bytes * banks,
+            warm_s=round((self.clock_ns() - started) / 1e9, 3),
+        )
+        self.family_report = report
+        self.timing["families_warm_s"] = report["warm_s"]
+
+    def _refuse_families(self, report: dict[str, Any], reason: str) -> None:
+        self._release_families()
+        self.subset_families = False
+        self.family_report = dict(report, enabled=False, reason=reason)
+        logger.error("MTP lanes: subset batch families refused: %s", reason)
+        print(json.dumps({"event": "mtp_lanes_subset_families", **self.family_report}, default=str), flush=True)
+
+    def _release_families(self) -> None:
+        mesh = self.mesh
+        for family in self.families.values():
+            if family.traces is not None:
+                for handle in family.traces.handles():
+                    handle.trace.release(mesh)
+                for output in family.traces.outputs():
+                    if output.active:
+                        output.release_tensors()
+                family.traces = None
+            if family.head_roots is not None and family.head_roots.is_allocated():
+                ttnn.deallocate(family.head_roots)
+            family.head_roots = None
+            if family.batch is not None:
+                mtp_batch.release_batch_state(family.batch)
+                family.batch = None
+        self.families = {}
+
+    def _capture_families(self, chain, recorder, resident_owner) -> None:
+        started = self.clock_ns()
+        mesh = self.mesh
+        for key, family in self.families.items():
+            before = _dram_allocated_per_bank(mesh)
+            self._capture_batch(chain, recorder, resident_owner, family=family)
+            ttnn.synchronize_device(mesh)
+            family.trace_bytes_per_bank = _dram_allocated_per_bank(mesh) - before
+        free, banks, largest = hybrid_module.dram_free_bytes_per_device(mesh)
+        report = self.family_report
+        traces = sum(family.trace_bytes_per_bank for family in self.families.values())
+        report.update(
+            trace_bytes_per_bank=traces,
+            trace_bytes_per_device=traces * banks,
+            total_bytes_per_device=(traces + report.get("state_bytes_per_bank", 0)) * banks,
+            capture_s=round((self.clock_ns() - started) / 1e9, 3),
+            free_bytes_per_device_after_family_captures=free,
+            largest_contiguous_bytes_per_bank_after_family_captures=largest,
+            per_family={
+                "+".join(str(index) for index in key): {
+                    "state_bytes_per_device": family.state_bytes_per_bank * banks,
+                    "trace_bytes_per_device": family.trace_bytes_per_bank * banks,
+                    "capture_ms": round(sum(family.capture_ms.values()), 1),
+                    "warm_equal": bool(family.warm and family.warm["equal"]),
+                }
+                for key, family in self.families.items()
+            },
+        )
+        self.timing["families_capture_s"] = report["capture_s"]
+        self.dram["families"] = {
+            key: report[key]
+            for key in ("state_bytes_per_device", "trace_bytes_per_device", "total_bytes_per_device")
+            if key in report
+        }
+        print(json.dumps({"event": "mtp_lanes_subset_families", **report}, default=str), flush=True)
 
     def capture(self, chain, recorder, resident_owner) -> None:
         started = self.clock_ns()
@@ -685,6 +920,8 @@ class Qwen38ChainMTPLanes:
             self._capture_batch(chain, recorder, resident_owner)
             ttnn.synchronize_device(self.mesh)
             self.dram["batch_trace_bytes_per_bank"] = _dram_allocated_per_bank(self.mesh) - before_batch
+            if self.families:
+                self._capture_families(chain, recorder, resident_owner)
         self.timing["capture_s"] = (self.clock_ns() - started) / 1e9
         if CLOBBER_CHECK:
             addresses = {}
@@ -802,10 +1039,13 @@ class Qwen38ChainMTPLanes:
                 )
                 target.split_traces = replace(target.split_traces, verify_accept=verify_accept)
 
-    def _capture_batch(self, chain, recorder, resident_owner) -> None:
-        """The batch bodies (``mtp_batch.capture_batch``) as segmented traces, as the lanes' own."""
+    def _capture_batch(self, chain, recorder, resident_owner, *, family: Qwen38MTPBatchFamily | None = None) -> None:
+        """The batch bodies (``mtp_batch.capture_batch``) as segmented traces, as the lanes' own: the all-lane batch's,
+        or (Design A) ``family``'s."""
 
-        batch, replayer = self.batch, chain.segment_replayer
+        batch = self.batch if family is None else family.batch
+        capture_ms = self.batch_capture_ms if family is None else family.capture_ms
+        replayer = chain.segment_replayer
         acknowledge_corruptible(batch.pass_row)
         if batch.candidates is not None:
             acknowledge_corruptible(batch.candidates)
@@ -819,7 +1059,7 @@ class Qwen38ChainMTPLanes:
             begun = self.clock_ns()
             with resident_owner.segmented(recorder):
                 trace, output = capture()
-            self.batch_capture_ms[name] = (self.clock_ns() - begun) / 1e6
+            capture_ms[name] = (self.clock_ns() - begun) / 1e6
             for cut in trace.cuts:
                 if cut.readback is not None:
                     acknowledge_corruptible(cut.readback)
@@ -832,7 +1072,7 @@ class Qwen38ChainMTPLanes:
             guard=guard,
             recorder=recorder,
             wrap=wrap,
-            head_roots=self.batch_head_roots,
+            head_roots=self.batch_head_roots if family is None else family.head_roots,
         )
         for output in traces.outputs():
             if isinstance(output, mtp_batch.Qwen38TTNNBatchHeadOutput):
@@ -841,7 +1081,10 @@ class Qwen38ChainMTPLanes:
             else:
                 for lane_output in output.lanes:
                     acknowledge_corruptible(lane_output.readback)
-        self.batch_traces = traces
+        if family is None:
+            self.batch_traces = traces
+        else:
+            family.traces = traces
 
     def trace_ids(self) -> list[int]:
         ids: list[int] = []
@@ -849,11 +1092,14 @@ class Qwen38ChainMTPLanes:
             for trace_id in lane.mtp.captured_trace_ids():
                 if trace_id not in ids:
                     ids.append(trace_id)
-        if self.batch_traces is not None:
-            for handle in self.batch_traces.handles():
-                for trace_id in getattr(handle, "trace_ids", (handle,)):
-                    if trace_id not in ids:
-                        ids.append(trace_id)
+        handles = [] if self.batch_traces is None else list(self.batch_traces.handles())
+        for family in self.families.values():
+            if family.traces is not None:
+                handles.extend(family.traces.handles())
+        for handle in handles:
+            for trace_id in getattr(handle, "trace_ids", (handle,)):
+                if trace_id not in ids:
+                    ids.append(trace_id)
         return ids
 
     def close(self) -> None:
@@ -862,6 +1108,7 @@ class Qwen38ChainMTPLanes:
             return
         ttnn.synchronize_device(mesh)
         model = self.model
+        self._release_families()
         if self.batch_traces is not None:
             for handle in self.batch_traces.handles():
                 handle.trace.release(mesh)
@@ -967,6 +1214,7 @@ class Qwen38ChainMTPLanes:
             raise Qwen38ChainMTPLanesError("block ids for a flat lane")
         self._copy_into(lane, position=position, rope_shift=rope_shift)
         lane.owned = True
+        lane.qb_home = None
         ttnn.synchronize_device(self.mesh)
         timing["copy_ms"] = round((self.clock_ns() - started) / 1e6, 3)
         return timing
@@ -990,6 +1238,96 @@ class Qwen38ChainMTPLanes:
         return lane.view.write(ids)
 
     # ------------------------------------------------------------------ the batch pass (stage 2)
+
+    def _family_for(self, live: Any) -> Qwen38MTPBatchFamily | None:
+        """Design A: the captured subset family of exactly the lanes ``live``, or None: the all-lane batch (its other
+        lanes ride along, parked)."""
+
+        families = getattr(self, "families", None)
+        if not families:
+            return None
+        family = families.get(tuple(sorted(int(index) for index in live)))
+        return family if family is not None and family.traces is not None else None
+
+    def _family_parts(self, family: Qwen38MTPBatchFamily | None) -> tuple[tuple[int, ...], Any, Any]:
+        """``(lanes, batch state, traces)`` of ``family`` (None: the all-lane batch)."""
+
+        if family is None:
+            return tuple(range(len(self.items))), self.batch, self.batch_traces
+        return family.lanes, family.batch, family.traces
+
+    def _count_pass(self, lanes: tuple[int, ...]) -> None:
+        passes = getattr(self, "family_passes", None)
+        if passes is not None:
+            passes[lanes] += 1
+
+    def _wide_values(self, tensor) -> torch.Tensor:
+        """A batch wide row's values (fp32), the same on every device (the batch bodies write it replicated)."""
+
+        shards = [ttnn.to_torch(shard).reshape(-1).to(torch.float32) for shard in ttnn.get_device_tensors(tensor)]
+        for shard in shards[1:]:
+            if shard.shape != shards[0].shape or not torch.equal(shard.view(torch.int32), shards[0].view(torch.int32)):
+                raise Qwen38ChainMTPLanesError("a batch wide row differs between devices: its q rows cannot move")
+        return shards[0]
+
+    def _move_q_rows(self, index: int, target: tuple[int, ...]) -> None:
+        """Design A: lane ``index``'s q source B rows (its segment of the wide row of the batch ``lane.qb_home``) into
+        its segment of batch ``target``'s wide row (a host copy of fp32 values: exact); the target's other segments
+        are kept."""
+
+        lane = self.items[index]
+        full = tuple(range(len(self.items)))
+        source = lane.qb_home
+
+        def batch_of(key):
+            return self.batch if key == full else self.families[key].batch
+
+        source_batch, target_batch = batch_of(source), batch_of(target)
+        width = target_batch.wide_width
+        if source_batch.wide_width != width:
+            raise Qwen38ChainMTPLanesError(f"wide rows of {source} and {target} have different segment widths")
+        values = self._wide_values(source_batch.wide_row)
+        row = self._wide_values(target_batch.wide_row).clone()
+        u, v = source.index(index), target.index(index)
+        row[v * width : (v + 1) * width] = values[u * width : (u + 1) * width]
+        mesh = self.mesh
+        mapper = mtp_v2.replicate_tensor_2d_mesh_mapper(mesh) if mesh.get_num_devices() > 1 else None
+        ttnn.copy_host_to_device_tensor(
+            ttnn.from_torch(row.reshape(1, 1, 1, -1), dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=mapper),
+            target_batch.wide_row,
+        )
+        lane.qb_home = target
+        self.q_moves += 1
+
+    def _needs_q_move(self, index: int, target: tuple[int, ...]) -> bool:
+        lane = self.items[index]
+        home = getattr(lane, "qb_home", None)
+        loop = lane.mtp.chain
+        return (
+            home is not None
+            and home != target
+            and loop is not None
+            and getattr(loop, "q_source", None) == spec_accept_module.MODE_SPEC_B
+        )
+
+    def _place_q_sources(self, live: Sequence[int], lanes: tuple[int, ...], batch: Any) -> None:
+        """Design A: before a batch pass of ``lanes``, every live lane's q source B rows into that batch's wide row."""
+
+        if not getattr(self, "families", None) or getattr(batch, "wide_row", None) is None:
+            return
+        for index in live:
+            if self._needs_q_move(index, lanes):
+                self._move_q_rows(index, lanes)
+
+    def home_q_source(self, index: int) -> None:
+        """Design A: before lane ``index``'s own B=1 pass, its q source B rows into the all-lane batch's wide row (its
+        accept program's q source B)."""
+
+        if not getattr(self, "families", None) or self.batch is None or self.batch.wide_row is None:
+            return
+        full = tuple(range(len(self.items)))
+        if self._needs_q_move(index, full):
+            self._move_q_rows(index, full)
 
     def batch_ready(self, live: Sequence[int]) -> bool:
         """Whether one batch pass serves the lanes ``live``: two or more, each in verify mode after a completed pass
@@ -1081,10 +1419,14 @@ class Qwen38ChainMTPLanes:
         """:meth:`run_batch` up to and including its first launch (the verify, or the head); ``prefix`` (D42) launches
         it only up to its first host-routed cut (``early_pass.launch_prefix``)."""
 
-        batch, traces, chain, model = self.batch, self.batch_traces, self.chain, self.model
+        family = self._family_for(live)
+        members, batch, traces = self._family_parts(family)
+        chain, model = self.chain, self.model
         loops = {index: self.items[index].mtp.chain for index in live}
         split = any(loop.traces.split for loop in loops.values())
-        self._park_riders(loops)
+        if family is None:
+            self._park_riders(loops)
+        self._place_q_sources(live, members, batch)
         tokens: dict[int, tuple[int, ...]] = {}
         for index, loop in loops.items():
             loop._require_room()
@@ -1102,7 +1444,7 @@ class Qwen38ChainMTPLanes:
         clock = self.clock_ns
         state = {
             "live": live, "loops": loops, "split": split, "device": device, "tokens": tokens, "plans": plans,
-            "timing": timing, "pending": None, "elapsed": 0,
+            "timing": timing, "pending": None, "elapsed": 0, "family": family,
         }
 
         def timed(name: str, action: Callable[[], Any]) -> Any:
@@ -1126,7 +1468,8 @@ class Qwen38ChainMTPLanes:
             if not split:
                 first_launch("verify_enqueue", traces.verify)
             elif device:
-                for index, lane in enumerate(self.items):
+                for index in members:
+                    lane = self.items[index]
                     loop = loops.get(index)
                     if loop is not None and loop.traces.split:
                         plan = timed(
@@ -1147,7 +1490,9 @@ class Qwen38ChainMTPLanes:
     def _batch_finish(self, state: dict[str, Any]) -> dict[int, Any]:
         """:meth:`run_batch` from its first launch on (a prelaunched launch's cut serviced and the launch completed)."""
 
-        batch, traces, chain, model = self.batch, self.batch_traces, self.chain, self.model
+        family = state.get("family")
+        members, batch, traces = self._family_parts(family)
+        chain, model = self.chain, self.model
         loops, split, device = state["loops"], state["split"], state["device"]
         tokens, plans, timing = state["tokens"], state["plans"], state["timing"]
         decisions: dict[int, Any] = {}
@@ -1176,10 +1521,11 @@ class Qwen38ChainMTPLanes:
                 timed("draft_enqueue", lambda: launch(draft))
             else:
                 heads = timed("head_readback", lambda: mtp_batch.read_batch_head(traces.head_output, batch))
-                for index, lane in enumerate(self.items):
-                    head = heads[index]
+                for u, index in enumerate(members):
+                    lane = self.items[index]
+                    head = heads[u]
                     if index in loops:
-                        rows = slice(index * batch.rows, (index + 1) * batch.rows)
+                        rows = slice(u * batch.rows, (u + 1) * batch.rows)
                         lane.chain.full_logits_rows = lambda rows=rows: chain.sampling.read_full_logits_rows(
                             traces.head_output.logits
                         )[rows]
@@ -1214,7 +1560,7 @@ class Qwen38ChainMTPLanes:
             mtp_v2.SAMPLED_HEAD_PASSES["batch_passes"] += int(chosen)
         records: dict[int, Any] = {}
         for index, loop in loops.items():
-            readback, next_tokens, *draw_rows = rows[index]
+            readback, next_tokens, *draw_rows = rows[members.index(index)]
             segments = {f"batch_{name}": value for name, value in timing.items()}
             if index in plans and not loop.traces.split:
                 plans.pop(index)  # a greedy (fused-form) lane of a device-decided batch: the head's verdict, copied
@@ -1229,7 +1575,9 @@ class Qwen38ChainMTPLanes:
                 q_source=spec_accept_module.MODE_SPEC_B,
             )
             records[index] = self.items[index].mtp.record(record)
+            self.items[index].qb_home = members  # Design A: where this pass landed the lane's next drafts' q rows
         self.batch_passes += 1
+        self._count_pass(members)
         return records
 
     # ------------------------------------------------------------------ the batch half pass (W35: logits verifies)
@@ -1255,9 +1603,13 @@ class Qwen38ChainMTPLanes:
         live = sorted(set(int(index) for index in live))
         if not self.batch_head_ready(live):
             raise Qwen38ChainMTPLanesError(f"lanes {live} are not ready for a batch head")
-        batch, traces, chain, model = self.batch, self.batch_traces, self.chain, self.model
+        family = self._family_for(live)
+        members, batch, traces = self._family_parts(family)
+        chain, model = self.chain, self.model
         loops = {index: self.items[index].mtp.chain for index in live}
-        self._park_riders(loops)
+        if family is None:
+            self._park_riders(loops)
+        self._head_family = family
         tokens: dict[int, tuple[int, ...]] = {}
         for index, loop in loops.items():
             loop._require_room()
@@ -1289,13 +1641,14 @@ class Qwen38ChainMTPLanes:
         timing["batch_head"] = clock() - started
         halves: dict[int, Qwen38MTPHalfPass] = {}
         for index in live:
-            rows = None if full is None else full[index * batch.rows : (index + 1) * batch.rows].clone()
+            u = members.index(index)
+            rows = None if full is None else full[u * batch.rows : (u + 1) * batch.rows].clone()
             half = Qwen38MTPHalfPass(
                 loops[index].position, tokens[index][0], None if rows is None else rows[0].reshape(-1).clone(),
-                tokens[index], rows, heads[index], batch=True,
+                tokens[index], rows, heads[u], batch=True,
             )  # fmt: skip
             self.items[index].chain.half = halves[index] = half
-        self.pending_batch = {"live": live, "tokens": tokens, "heads": heads, "timing": timing}
+        self.pending_batch = {"live": live, "tokens": tokens, "heads": heads, "timing": timing, "family": family}
         return halves
 
     def complete_batch(
@@ -1312,7 +1665,9 @@ class Qwen38ChainMTPLanes:
         pending, self.pending_batch = self.pending_batch, None
         if pending is None:
             raise Qwen38ChainMTPLanesError("no batch half pass is pending")
-        batch, traces, chain, model = self.batch, self.batch_traces, self.chain, self.model
+        family = pending.get("family")
+        members, batch, traces = self._family_parts(family)
+        chain, model = self.chain, self.model
         live, tokens, heads, timing = pending["live"], pending["tokens"], pending["heads"], pending["timing"]
         decided = {int(index): (int(a), int(x)) for index, (a, x) in dict(decisions).items()}
         unknown = set(decided) - set(live)
@@ -1324,9 +1679,10 @@ class Qwen38ChainMTPLanes:
         try:
             with chain.loop_guard():
                 launch = chain._enqueue
-                for index, lane in enumerate(self.items):
+                for u, index in enumerate(members):
+                    lane = self.items[index]
                     half = lane.chain.half
-                    head = heads[index]
+                    head = heads[u]
                     if index in decided:
                         if half is None or not half.batch:
                             raise Qwen38ChainMTPLanesError(f"lane {index} holds no batch half pass")
@@ -1358,11 +1714,12 @@ class Qwen38ChainMTPLanes:
         records: dict[int, Any] = {}
         for index, decision in written.items():
             loop = self.items[index].mtp.chain
-            readback, next_tokens = rows[index]
+            readback, next_tokens = rows[members.index(index)]
             segments = {f"batch_{name}": value for name, value in timing.items()}
             record = loop.complete_pass(list(tokens[index]), segments, readback, next_tokens, decision)
             records[index] = self.items[index].mtp.record(record)
         self.batch_passes += 1
+        self._count_pass(members)
         return records
 
     def read_head_logits(self, *, cq_id: int = 1) -> torch.Tensor:
@@ -1371,7 +1728,7 @@ class Qwen38ChainMTPLanes:
         retained tensor until the next head). The values are those of ``read_full_logits_rows`` (the all-gather):
         ``check_head_logits`` compares the two once."""
 
-        logits = self.batch_traces.head_output.logits
+        logits = self._family_parts(getattr(self, "_head_family", None))[2].head_output.logits
         shards = ttnn.get_device_tensors(logits.tensor)
         ranges = tuple(tuple(int(v) for v in r) for r in logits.vocab_ranges)
         if len(shards) != len(ranges):
@@ -1391,7 +1748,8 @@ class Qwen38ChainMTPLanes:
         any difference. Runs on the main queue while the device is idle."""
 
         direct = self.read_head_logits(cq_id=0)
-        gathered = self.chain.sampling.read_full_logits_rows(self.batch_traces.head_output.logits).to(torch.float32)
+        traces = self._family_parts(getattr(self, "_head_family", None))[2]
+        gathered = self.chain.sampling.read_full_logits_rows(traces.head_output.logits).to(torch.float32)
         if direct.shape != gathered.shape or not torch.equal(direct, gathered):
             raise Qwen38ChainMTPLanesError(
                 f"the shard read of the head logits {tuple(direct.shape)} differs from the gather "
@@ -1407,6 +1765,7 @@ class Qwen38ChainMTPLanes:
         lane.mtp.step_written = False
         lane.chain.half = None  # a pending batch head completes without it (the head's decision: a rider)
         lane.owned = False
+        lane.qb_home = None
         if lane.view is not None:
             lane.view.write(())  # its blocks go back to their owner: nothing of the lane reads them
         position = getattr(lane.state, "position", None)

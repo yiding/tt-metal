@@ -1610,6 +1610,14 @@ class Qwen38MTPBatchForCausalLM(Qwen38ForCausalLM):
         if self.early:
             logger.info("qwen38 early next pass (lanes): %s", dict(sorted(self.early.items())))
             self.early = Counter()
+        ext = getattr(self.lanes, "ext", None)
+        families = getattr(ext, "family_passes", None)
+        if families:  # Design A: cumulative batch passes per subset family (and the q source B row moves)
+            logger.info(
+                "qwen38 MTP batch family passes (cumulative): %s, q moves %d",
+                {",".join(map(str, key)): count for key, count in sorted(families.items())},
+                int(getattr(ext, "q_moves", 0)),
+            )  # fmt: skip
         if owner is not None:
             summary = owner.timing.summary()
             summary.update(

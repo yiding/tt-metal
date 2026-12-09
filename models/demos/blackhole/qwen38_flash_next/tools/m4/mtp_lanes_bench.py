@@ -39,6 +39,7 @@ import json
 import os
 import sys
 import time
+from collections import Counter
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -105,6 +106,9 @@ def main() -> None:
     parser.add_argument("--modes", default="greedy,sampled")
     parser.add_argument("--ref-blocks", choices=("separate", "shared"), default="separate")
     parser.add_argument("--pool-pages", type=int, default=0)
+    # Design A (lab note 2026-12-09 - q4a3b dynamic batch policy): run only these lanes of each group together (e.g.
+    # "1,3"; repeatable; default: every lane), so a batch pass of exactly that lane set (its subset family) serves them
+    parser.add_argument("--subset", action="append", default=None)
     args = parser.parse_args()
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -127,6 +131,10 @@ def main() -> None:
     prompt_set = json.loads(Path(args.prompts).read_text())
     prompts = {p["label"]: p["prompt_token_ids"] for p in prompt_set["prompts"]}
     groups = [[prompt_of(spec, prompts) for spec in pair.split(",")] for pair in args.pair]
+    subsets = [tuple(sorted(int(v) for v in item.split(","))) for item in (args.subset or [])] or [tuple(range(args.lanes))]
+    for subset in subsets:
+        if not subset or len(set(subset)) != len(subset) or not set(subset) <= set(range(args.lanes)):
+            raise SystemExit(f"--subset {subset}: lanes of 0 .. {args.lanes - 1}, each once")
     for group, spec in zip(groups, args.pair):
         if len(group) != args.lanes:
             raise SystemExit(f"pair {spec!r} names {len(group)} prompts for {args.lanes} lanes")
@@ -198,6 +206,7 @@ def main() -> None:
             "forms": ext.forms, "chain_mtp_trace_dram_bytes_per_bank": dict(chain.mtp.trace_dram_bytes_per_bank),
             "lane_capture_ms": [lane.capture_ms for lane in ext.items], "paged": ext.paged,
             "batch": ext.batch_enabled, "batch_capture_ms": ext.batch_capture_ms,
+            "families": getattr(ext, "family_report", None),
         }  # fmt: skip
         model = chain.built_target.model
         if paged:
@@ -221,11 +230,15 @@ def main() -> None:
 
         for index, (group, spec) in enumerate(zip(groups, args.pair)):
             entry: dict[str, Any] = {"spec": spec, "prompt_tokens": [len(p) for p in group], "modes": {}}
-            for mode in args.modes.split(","):
-                result: dict[str, Any] = {"load": os.getloadavg(), "lanes": []}
+            for mode, subset in [(m, u) for m in args.modes.split(",") for u in subsets]:
+                result: dict[str, Any] = {"load": os.getloadavg(), "lanes": [], "subset": list(subset)}
+                family_before = Counter(getattr(ext, "family_passes", {}))
+                moves_before = getattr(ext, "q_moves", 0)
                 starts = []
                 claimed: list[list[int]] = []
                 for lane, prompt in enumerate(group):
+                    if lane not in subset:
+                        continue
                     seed = args.seed + 101 * index + lane
                     request = None if mode == "greedy" else sampling_step.Qwen38SamplingRequest(params(seed))
                     lane_ids = ref_ids = None
@@ -320,11 +333,12 @@ def main() -> None:
                 result["host_phases_per_pass"] = {
                     k: round(v, 3) for k, v in counters.per(sum(len(s["passes"]) for s in state)).items()
                 }
-                for lane, s in enumerate(state):
-                    got, want = s["tokens"][: args.tokens], result["lanes"][lane]["ref"]
+                for position, s in enumerate(state):
+                    lane = s["owner"].lane
+                    got, want = s["tokens"][: args.tokens], result["lanes"][position]["ref"]
                     first_diff = next((i for i, (a, b) in enumerate(zip(got, want)) if a != b), None)
                     passes = s["passes"]
-                    result["lanes"][lane].update(
+                    result["lanes"][position].update(
                         equal=got == want, first_diff=first_diff, got_head=got[:8], want_head=want[:8],
                         passes=len(passes), tokens_per_pass=round(args.tokens / len(passes), 3),
                         ms_per_pass=round(1e3 * sum(p[1] for p in passes) / len(passes), 3))  # fmt: skip
@@ -332,13 +346,17 @@ def main() -> None:
                 if paged:
                     for ids in claimed:
                         allocator.release(ids)
+                families = Counter(getattr(ext, "family_passes", {}))
+                families.subtract(family_before)
+                result["family_passes"] = {",".join(map(str, k)): v for k, v in sorted(families.items()) if v}
+                result["q_moves"] = getattr(ext, "q_moves", 0) - moves_before
                 result.update(
-                    seconds=round(seconds, 3), aggregate_tps=round(args.lanes * args.tokens / seconds, 3),
+                    seconds=round(seconds, 3), aggregate_tps=round(len(subset) * args.tokens / seconds, 3),
                     batch_steps=batch_steps, lane_steps=len(steps), ms_per_lane_step=round(1e3 * sum(steps) / len(steps), 3),
                     load_end=os.getloadavg())  # fmt: skip
                 for lane_result in result["lanes"]:
                     lane_result.pop("ref")
-                entry["modes"][mode] = result
+                entry["modes"][mode if subset == tuple(range(args.lanes)) else f"{mode}@{','.join(map(str, subset))}"] = result
                 log("gate", pair=spec, mode=mode, **{k: v for k, v in result.items()})
                 save()
             report["pairs"].append(entry)

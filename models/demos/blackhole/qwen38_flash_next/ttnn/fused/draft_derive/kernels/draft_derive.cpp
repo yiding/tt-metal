@@ -251,7 +251,10 @@ void kernel_main() {
         write_bytes(stage, block_index_out, 4, stage_scalars + 256, 0, 0);
         write_bytes(stage, topk_out, 4, stage_scalars + 320, 0, 0);
         if constexpr (verify_form) {
-            constexpr auto next_start_args = TensorAccessorArgs<bs_sin_args.next_compile_time_args_offset()>();
+            // (a discarded constexpr branch outside a template is still instantiated: the draft form, which has no
+            // verify accessors, reads offset 0 here, never used)
+            constexpr auto next_start_args =
+                TensorAccessorArgs<verify_form ? bs_sin_args.next_compile_time_args_offset() : 0>();
             constexpr auto next_index_args = TensorAccessorArgs<next_start_args.next_compile_time_args_offset()>();
             const auto next_start_out = TensorAccessor(next_start_args, get_arg_val<uint32_t>(20));
             const auto next_index_out = TensorAccessor(next_index_args, get_arg_val<uint32_t>(21));

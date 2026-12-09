@@ -56,13 +56,29 @@ def _expect(tensor, shape, dtype, layout, label: str) -> None:
 
 
 def _check_inputs(
-    index_q_ws, raw_key_ws, position, pool_select, history, raw_rows, cos, sin, block_cos, block_sin, cache, blocks
+    index_q_ws,
+    raw_key_ws,
+    position,
+    pool_select,
+    history,
+    raw_rows,
+    cos,
+    sin,
+    block_cos,
+    block_sin,
+    cache,
+    blocks,
+    index_q_first: int = 0,
+    index_k_first: int = 0,
 ):
     heads = LOCAL_INDEX_HEADS
-    for tensor, width, label in ((index_q_ws, heads * INDEX_HEAD_DIM, "index query"), (raw_key_ws, INDEX_HEAD_DIM, "raw key")):
+    for tensor, first, width, label in (
+        (index_q_ws, index_q_first, heads * INDEX_HEAD_DIM, "index query"),
+        (raw_key_ws, index_k_first, INDEX_HEAD_DIM, "raw key"),
+    ):
         if fp.rows_of(tensor) != fp.TILE:
             raise ValueError(f"{label} must be the 32-row tile, got {tuple(tensor.shape)}")
-        qsa_block._window(tensor, 0, width, label)
+        qsa_block._window(tensor, first, width, label)
     _expect(position, (1, 1, 1, 1), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, "position")
     _expect(pool_select, (1, 1, fp.TILE, RAW_WINDOW_ROWS), BF16, ttnn.TILE_LAYOUT, "pool select")
     for tensor, label in ((history, "raw history"), (raw_rows, "raw rows")):
@@ -97,6 +113,8 @@ def index_tail_rows(
     eps: float = qsa_block.EPS,
     page_table=None,
     page_size: int = 0,
+    index_q_first: int = 0,
+    index_k_first: int = 0,
 ):
     """The verify tile's index tail; returns the rotated index queries ``[1, LOCAL_INDEX_HEADS, 32, 128]`` bf16 TILE.
 
@@ -105,7 +123,8 @@ def index_tail_rows(
     P // 4 + 1 (row 1) over the raw window [``history`` | this pass's raw keys]; ``raw_rows`` takes the raw keys. The
     tables are [1, 1, 32, 64] (row j at P + j; block-start row b at block P // 4 + b). ``compressed_cache`` takes rows
     b < ``blocks`` of the pooled, normed and rotated keys at P // 4 + b: flat [1, 1, H, 128] or (``page_table`` /
-    ``page_size``) the index pool [blocks, 1, page_size / 4, 128] through table row 0."""
+    ``page_size``) the index pool [blocks, 1, page_size / 4, 128] through table row 0. ``index_q_first`` /
+    ``index_k_first`` (DQ2): the windows' first tiles when the inputs are a stacked projection tile (0: their own)."""
 
     _check_inputs(
         index_q_ws,
@@ -120,6 +139,8 @@ def index_tail_rows(
         block_sin,
         compressed_cache,
         blocks,
+        index_q_first,
+        index_k_first,
     )
     for label, weight in (("index_q_norm", index_q_norm), ("index_k_norm", index_k_norm)):
         _expect(weight, (1, 1, 1, INDEX_HEAD_DIM), BF16, ttnn.TILE_LAYOUT, label)
@@ -171,8 +192,8 @@ def index_tail_rows(
                         index_q_norm.buffer_address(),
                         index_k_norm.buffer_address(),
                         raw_rows.buffer_address(),
-                        INDEX_TILES * u,
-                        0,
+                        index_q_first + INDEX_TILES * u,
+                        index_k_first,
                         do_key[u],
                         do_query[u],
                     ],

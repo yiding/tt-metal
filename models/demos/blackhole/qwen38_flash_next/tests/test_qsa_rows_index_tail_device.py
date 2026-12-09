@@ -7,8 +7,9 @@ The chain (``index_tail_rows_composed``: ttnn/qsa.py's index query tail and ``_w
 fused program run on the same projection tiles, raw history, pool select (``emulate_qsa_verify_inputs``) and caches:
 the rotated index queries, ``raw_rows`` and the whole compressed cache (flat) or index pool (paged, a reversed block map
 with block 0 null) must be equal. P % 4 in 0..3 at R = 5 (one or two blocks complete), compressed rows at a tile / page
-boundary (P // 4 % 32 = 31), and the draft's single row (one block); the fused form also replayed from a trace. Data
-movement plus the tail's compute, so the file runs on the simulator."""
+boundary (P // 4 % 32 = 31), and the draft's single row (one block); the fused form also replayed from a trace. DQ2:
+``stacked`` hands the fused form one interleaved tile [pad | index_q | raw_key] with the windows' first tiles (the
+shared lanes body's stacked projections). Data movement plus the tail's compute, so the file runs on the simulator."""
 
 import os
 
@@ -54,7 +55,10 @@ def _rope_rows(mesh, rng):
 @pytest.mark.parametrize("device_params", [TRACED], indirect=True)
 @pytest.mark.parametrize("position, rows", CASES)
 @pytest.mark.parametrize("page_size", [0, 128, 2048], ids=["flat", "paged128", "paged2048"])
-def test_index_tail_rows(mesh_device, position, rows, page_size):
+@pytest.mark.parametrize("stacked", [False, True], ids=["own", "stacked"])
+def test_index_tail_rows(mesh_device, position, rows, page_size, stacked):
+    if stacked and (page_size != 2048 or position not in (6001, 7551)):
+        pytest.skip("the stacked windows: two cases on the served page size")
     mesh, rng = mesh_device, torch.Generator().manual_seed(5050 + position + 7 * rows + page_size)
     single_row = rows == 1
     blocks = 1 if single_row else 2
@@ -114,12 +118,22 @@ def test_index_tail_rows(mesh_device, position, rows, page_size):
         assert not torch.equal(want[2][0], cache_host), "the chain wrote no compressed row"
 
         cache, raw_rows = fresh()
+        fused_q, fused_k, firsts = index_q_ws, raw_key_ws, {}
+        if stacked:
+            parts = [
+                upload(mesh, torch.randn(1, 1, 32, 32, generator=rng).to(torch.bfloat16), BF16, memory_config=ttnn.L1_MEMORY_CONFIG),
+                ttnn.to_memory_config(index_q_ws, ttnn.L1_MEMORY_CONFIG),
+                ttnn.to_memory_config(raw_key_ws, ttnn.L1_MEMORY_CONFIG),
+            ]
+            fused_q = fused_k = ttnn.concat(parts, dim=3, memory_config=ttnn.L1_MEMORY_CONFIG)
+            owned += [*parts, fused_q]
+            firsts = {"index_q_first": 1, "index_k_first": 1 + qb.LOCAL_INDEX_HEADS * qb.INDEX_HEAD_DIM // 32}
 
         def run():
             return (
                 qr.index_tail_rows(
-                    index_q_ws,
-                    raw_key_ws,
+                    fused_q,
+                    fused_k,
                     pos,
                     pool_select,
                     history,
@@ -129,6 +143,7 @@ def test_index_tail_rows(mesh_device, position, rows, page_size):
                     cache,
                     blocks=blocks,
                     **page_kwargs,
+                    **firsts,
                 ),
             )
 

@@ -193,6 +193,28 @@ def test_main_tail_rows(mesh_device, position, rows, page_size):
             assert_tensors_equal(got, want[:, :, :rows], f"R-row sparse query, device {device}")
         for device, (got, want) in enumerate(zip(download_shards(pool_again), want_pool, strict=True)):
             assert_tensors_equal(got.reshape(-1, qb.KV_WIDTH), want, f"KV pool (query_rows), device {device}")
+        # DQ2 B: the three windows of one interleaved stacked tile [pad | qg | k | v] (the shared lanes body's stack)
+        if page_size == 2048:
+            parts = [
+                upload(mesh, torch.randn(1, 1, 32, 64, generator=rng).to(torch.bfloat16), BF16, memory_config=ttnn.L1_MEMORY_CONFIG),
+                *(ttnn.to_memory_config(p, ttnn.L1_MEMORY_CONFIG) for p in projections),
+            ]
+            stack = ttnn.concat(parts, dim=3, memory_config=ttnn.L1_MEMORY_CONFIG)
+            owned += [*parts, stack]
+            qg_first = 2
+            k_first = qg_first + qb.QG_WIDTH // 32
+            v_first = k_first + qb.V_WIDTH // 32
+            pool_stacked = upload(mesh, pool_host.reshape(1, 1, -1, qb.KV_WIDTH), BF16, layout=RM)
+            owned.append(pool_stacked)
+            got_stacked = qr.main_tail_rows(
+                stack, stack, stack, pos, *norms, *ropes, pool_stacked, rows=count, single_row=single_row,
+                page_table=table, page_size=page_size, query_rows=rows, qg_first=qg_first, k_first=k_first, v_first=v_first,
+            )
+            owned.append(got_stacked)
+            for device, (got, want) in enumerate(zip(download_shards(got_stacked), want_query, strict=True)):
+                assert_tensors_equal(got, want[:, :, :rows], f"stacked R-row sparse query, device {device}")
+            for device, (got, want) in enumerate(zip(download_shards(pool_stacked), want_pool, strict=True)):
+                assert_tensors_equal(got.reshape(-1, qb.KV_WIDTH), want, f"KV pool (stacked), device {device}")
     finally:
         _free(owned)
 

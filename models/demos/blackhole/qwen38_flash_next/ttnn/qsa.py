@@ -416,6 +416,16 @@ def qsa_lanes_sdpa_from_env(environ: Mapping[str, str] | None = None) -> bool:
     return (os.environ if environ is None else environ).get(QSA_LANES_SDPA_ENV, "1").strip() != "0"
 
 
+# DQ2 item B: the shared body's five projections stacked into one tile once per layer, so each lane takes one row move
+# (its rows of all five) instead of five, and the fused tails read their windows of it (the PROJECTION_FIRST_TILE
+# offsets, as the TP4 merged projection's). Rides on the merged sparse_sdpa body (the gate reads the stack's qg window).
+QSA_LANES_STACK_ENV = "QWEN38_QSA_LANES_STACK"
+
+
+def qsa_lanes_stack_from_env(environ: Mapping[str, str] | None = None) -> bool:
+    return (os.environ if environ is None else environ).get(QSA_LANES_STACK_ENV, "1").strip() != "0"
+
+
 def live_neg_mask_applies(rows: int) -> bool:
     """Whether a verify pass of ``rows`` live rows cuts its R-row block mask (``live_neg_mask``; D40 step A)."""
 
@@ -8318,6 +8328,7 @@ class Qwen38TTNNQSA:
         verify_state: Qwen38TTNNQSAVerifyState,
         verify: Qwen38TTNNQSAVerifyInputs,
         projections=None,
+        firsts=(0, 0),
     ):
         """The two index linears on the gathered tile, then the fused index tail of the verify rows (ttnn/fused/qsa_rows
         index_tail_rows) in place of :meth:`_index_query_tail` and :meth:`_write_compressed_index_verify`: the rotated
@@ -8346,6 +8357,7 @@ class Qwen38TTNNQSA:
             blocks=len(verify.chunk.block_index_i32),
             eps=self.rms_norm_eps,
             **_paged_kwargs(state),
+            **({} if firsts == (0, 0) else {"index_q_first": firsts[0], "index_k_first": firsts[1]}),
         )
         if projections is None:
             _deallocate(index_q_ws, raw_key_ws)
@@ -8400,7 +8412,7 @@ class Qwen38TTNNQSA:
         return qg_ws, k_ws, v_ws
 
     def _main_tail_rows_step(
-        self, full_hidden, cos, sin, state, verify: Qwen38TTNNQSAVerifyInputs, constants, projections=None
+        self, full_hidden, cos, sin, state, verify: Qwen38TTNNQSAVerifyInputs, constants, projections=None, firsts=(0, 0, 0)
     ):
         """The three main linears on the gathered tile, then the fused main tail of the verify rows
         (ttnn/fused/qsa_rows main_tail_rows) in place of the chain: the decode program's norm / RoPE / head-split /
@@ -8434,6 +8446,7 @@ class Qwen38TTNNQSA:
             eps=self.rms_norm_eps,
             **_paged_kwargs(state),
             query_rows=query_rows,
+            **({} if firsts == (0, 0, 0) else dict(zip(("qg_first", "k_first", "v_first"), firsts))),
         )
         if projections is None:
             _deallocate(k_ws, v_ws)
@@ -8706,7 +8719,7 @@ class Qwen38TTNNQSA:
             sparse_indices = cut
         return sparse_query, sparse_indices
 
-    def _lanes_sdpa_gate(self, lane_rows, qg_tile, lanes):
+    def _lanes_sdpa_gate(self, lane_rows, qg_tile, lanes, qg_first: int = 0):
         """One sparse_sdpa over the lanes' B*R live rows (the queries and the pool-row indices concatenated
         lane-major; each row keeps its lane's R-row key-split count, so its reduction is the B=1 call's) and program 5
         on the lane-major attention with the shared qg tile (row u*R + j = lane u's row j, the rows past B*R zero).
@@ -8726,9 +8739,9 @@ class Qwen38TTNNQSA:
             queries, state.packed_kv_cache, indices, role=self._sdpa_role(rows), pad_to=None, split_rows=rows
         )
         _deallocate(indices)
-        if not self._post_attention_rows_admits(attention, qg_tile):
+        if not self._post_attention_rows_admits(attention, qg_tile, qg_first):
             raise RuntimeError(f"program 5 refuses the lanes' merged attention {tensor_metadata(attention)}")
-        gated = self._post_attention_rows(attention, qg_tile, memory_config=dram)
+        gated = self._post_attention_rows(attention, qg_tile, memory_config=dram, qg_first=qg_first)
         _deallocate(attention)
         _retag_tensor(gated, reference=state.packed_kv_cache, shard_dim=3)
         self.mesh_contract.validate_tensor(gated, placement=TensorPlacement.HEAD_SHARDED, shard_dim=3)
@@ -8766,17 +8779,31 @@ class Qwen38TTNNQSA:
                 )
         constants = lanes[0][4]
         merged_sdpa = self._lanes_sdpa_admits(lanes)
+        stacked = merged_sdpa and qsa_lanes_stack_from_env()
         full_hidden = self._all_gather_hidden_rows(hidden_tile, constants)
         # the five projections once; the lanes' moves read them interleaved (the shards are the linears' outputs)
         shared = []
         for ws in (*self._index_projections_rows(full_hidden), *self._main_projections_rows(full_hidden)):
             shared.append(ttnn.to_memory_config(ws, ttnn.L1_MEMORY_CONFIG))
             _deallocate(ws)
+        firsts = {name: 0 for name, _ in PROJECTION_COLUMNS}
+        if stacked:
+            # DQ2 B: [index_q | index_k | qg | k | v] in PROJECTION_COLUMNS order, one move per lane
+            stack = ttnn.concat(shared, dim=3, memory_config=ttnn.L1_MEMORY_CONFIG)
+            stack.update_tensor_topology(shared[2].tensor_topology())
+            _deallocate(*shared)
+            _require_shape(stack, (1, 1, CHUNK_ROWS, PROJECTIONS_WIDTH), "the stacked QSA projections")
+            shared = [stack]
+            firsts = dict(PROJECTION_FIRST_TILE)
+        qg_shared = shared[-1] if stacked else shared[2]
         outputs = []
         try:
             for u, (state, verify_state, rope, verify, lane_constants) in enumerate(lanes):
                 with lane_context(u):
-                    index_q, raw_key, qg, k, v = (extract(source, u) for source in shared)
+                    if stacked:
+                        index_q = raw_key = qg = k = v = extract(shared[0], u)
+                    else:
+                        index_q, raw_key, qg, k, v = (extract(source, u) for source in shared)
                     index_query = self._index_tail_rows_step(
                         full_hidden,
                         rope.cos,
@@ -8787,8 +8814,10 @@ class Qwen38TTNNQSA:
                         verify_state,
                         verify,
                         projections=(index_q, raw_key),
+                        firsts=(firsts["index_q"], firsts["index_k"]),
                     )
-                    _deallocate(index_q, raw_key)
+                    if not stacked:
+                        _deallocate(index_q, raw_key)
                     live_mask = (
                         verify.live_neg_mask
                         if verify.live_neg_mask is not None
@@ -8806,12 +8835,20 @@ class Qwen38TTNNQSA:
                         masked_scores, verify.chunk, lane_constants, live_rows=verify.rows, state=state
                     )
                     sparse_query, gate, qg_ws = self._main_tail_rows_step(
-                        full_hidden, rope.cos, rope.sin, state, verify, lane_constants, projections=(qg, k, v)
+                        full_hidden,
+                        rope.cos,
+                        rope.sin,
+                        state,
+                        verify,
+                        lane_constants,
+                        projections=(qg, k, v),
+                        firsts=(firsts["qg"], firsts["k"], firsts["v"]),
                     )
-                    _deallocate(k, v)
+                    _deallocate(k, v)  # the lane's stacked rows too (the gate reads the shared tile)
                     if merged_sdpa:
                         # DQ2: the lane's live query rows and pool-row indices for the one merged sparse_sdpa
-                        _deallocate(qg_ws, gate)
+                        if not stacked:
+                            _deallocate(qg_ws, gate)
                         outputs.append(self._live_rows_of(sparse_query, sparse_indices, verify.rows))
                         continue
                     local_attention = self._sparse_value_attention_rows(
@@ -8828,7 +8865,7 @@ class Qwen38TTNNQSA:
                     _deallocate(sparse_indices)
                     outputs.append(local_attention)
             if merged_sdpa:
-                merged = self._lanes_sdpa_gate(outputs, shared[2], lanes)
+                merged = self._lanes_sdpa_gate(outputs, qg_shared, lanes, qg_first=firsts["qg"])
                 outputs = []
         finally:
             _deallocate(*shared)

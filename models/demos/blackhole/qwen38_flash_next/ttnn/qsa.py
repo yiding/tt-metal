@@ -8719,6 +8719,17 @@ class Qwen38TTNNQSA:
             sparse_indices = cut
         return sparse_query, sparse_indices
 
+    def _lanes_per_sdpa_call(self, rows: int) -> int:
+        """How many lanes of ``rows`` rows one merged sparse_sdpa takes with each row at its R-row key-split count (the
+        op lowers the splits to ``cores // call rows`` past that, which would change every row's reduction)."""
+
+        grid = self.mesh_device.compute_with_storage_grid_size()
+        cores = int(grid.x) * int(grid.y)
+        per_call = cores // (rows * sdpa_key_splits(rows, self._sdpa_role(rows)))
+        if per_call < 1:
+            raise ValueError(f"one lane's {rows} rows do not fit the {cores}-core grid at their key split")
+        return per_call
+
     def _lanes_sdpa_gate(self, lane_rows, qg_tile, lanes, qg_first: int = 0):
         """One sparse_sdpa over the lanes' B*R live rows (the queries and the pool-row indices concatenated
         lane-major; each row keeps its lane's R-row key-split count, so its reduction is the B=1 call's) and program 5
@@ -8728,17 +8739,36 @@ class Qwen38TTNNQSA:
         rows = lanes[0][3].rows
         state = lanes[0][0]
         dram = ttnn.DRAM_MEMORY_CONFIG
-        queries = ttnn.concat([q for q, _ in lane_rows], dim=2, memory_config=dram)
-        indices = ttnn.concat([i for _, i in lane_rows], dim=2, memory_config=dram)
-        queries.update_tensor_topology(lane_rows[0][0].tensor_topology())
-        indices.update_tensor_topology(lane_rows[0][1].tensor_topology())
-        for query_rows, index_rows in lane_rows:
-            _deallocate(query_rows, index_rows)
+        # the op caps a call's key splits at cores // rows: each call takes only as many lanes as keep every row's
+        # R-row split count on the grid (TP2 110 cores: two R = 5 verify lanes at 8 splits, every R = 1 draft lane)
+        per_call = self._lanes_per_sdpa_call(rows)
+        parts = []
+        for first in range(0, len(lane_rows), per_call):
+            group = lane_rows[first : first + per_call]
+            if len(group) == 1:
+                queries, indices = group[0]
+            else:
+                queries = ttnn.concat([q for q, _ in group], dim=2, memory_config=dram)
+                indices = ttnn.concat([i for _, i in group], dim=2, memory_config=dram)
+                queries.update_tensor_topology(group[0][0].tensor_topology())
+                indices.update_tensor_topology(group[0][1].tensor_topology())
+                for query_rows, index_rows in group:
+                    _deallocate(query_rows, index_rows)
+            for slot in range(first, first + len(group)):
+                lane_rows[slot] = None
+            parts.append(
+                self._sparse_sdpa(
+                    queries, state.packed_kv_cache, indices, role=self._sdpa_role(rows), pad_to=None, split_rows=rows
+                )
+            )
+            _deallocate(indices)
         lane_rows.clear()
-        attention = self._sparse_sdpa(
-            queries, state.packed_kv_cache, indices, role=self._sdpa_role(rows), pad_to=None, split_rows=rows
-        )
-        _deallocate(indices)
+        if len(parts) == 1:
+            attention = parts[0]
+        else:
+            attention = ttnn.concat(parts, dim=2, memory_config=dram)
+            attention.update_tensor_topology(parts[0].tensor_topology())
+            _deallocate(*parts)
         if not self._post_attention_rows_admits(attention, qg_tile, qg_first):
             raise RuntimeError(f"program 5 refuses the lanes' merged attention {tensor_metadata(attention)}")
         gated = self._post_attention_rows(attention, qg_tile, memory_config=dram, qg_first=qg_first)
@@ -8870,8 +8900,9 @@ class Qwen38TTNNQSA:
         finally:
             _deallocate(*shared)
             if merged_sdpa:
-                for query_rows, index_rows in outputs:
-                    _deallocate(query_rows, index_rows)
+                for pair in outputs:
+                    if pair is not None:
+                        _deallocate(*pair)
         if not merged_sdpa:
             merged = merge(outputs)  # the gated rows' placement (the merge keeps its tiles' topology)
             _deallocate(*outputs)

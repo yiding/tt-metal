@@ -1050,6 +1050,7 @@ def fake_allocator(monkeypatch):
     import ttnn
 
     fake = FakeAllocator()
+    monkeypatch.setenv(segments.UNTRACKED_SCOPE_BLOCKS_ENV, "1")  # the full (blocks) check unless a test says otherwise
     monkeypatch.setattr(segments.ttnn, "get_memory_view", fake.get_memory_view)
     monkeypatch.setattr(
         segments.ttnn, "BufferType", SimpleNamespace(**{name: name for name in segments.SNAPSHOT_BUFFER_TYPES})
@@ -1092,6 +1093,46 @@ def test_untracked_scope_pushes_the_tracker_scope_and_checks_nothing_survives(fa
             fake_allocator.blocks["DRAM"].add((1, 1))
             raise KeyError("body")
     assert fake_allocator.scopes == []
+
+
+def test_untracked_scope_default_bytes_check_catches_a_leak(fake_allocator, monkeypatch) -> None:
+    """The default check (no ``QWEN38_UNTRACKED_SCOPE_BLOCKS``) compares the allocated bytes per bank only: a buffer
+    left alive is caught; a same-size swap is the case only the blocks check catches."""
+
+    monkeypatch.delenv(segments.UNTRACKED_SCOPE_BLOCKS_ENV)
+    scope = segments.Qwen38UntrackedEagerScope("mesh", label="streamed prefill")
+    assert scope.summary()["check"] == "bytes"
+    with scope:
+        fake_allocator.blocks["DRAM"].add((8192, 1024))
+        fake_allocator.blocks["DRAM"].discard((8192, 1024))
+    assert scope.summary()["checks"] == 1
+
+    for kind in segments.SNAPSHOT_BUFFER_TYPES:
+        leaky = segments.Qwen38UntrackedEagerScope("mesh", label="leaky")
+        with pytest.raises(segments.Qwen38SegmentError, match=f"{kind}: \\+2048 B"):  # allow-pytest.raises: contract
+            with leaky:
+                fake_allocator.blocks[kind].add((65536, 2048))
+        assert fake_allocator.scopes == []
+        fake_allocator.blocks[kind].discard((65536, 2048))
+
+    swapped = segments.Qwen38UntrackedEagerScope("mesh", label="swapped")
+    with swapped:
+        fake_allocator.blocks["DRAM"] = {(12288, 4096)}  # same bytes, another block: not seen by the bytes check
+    full = segments.Qwen38UntrackedEagerScope("mesh", label="swapped", blocks=True)
+    assert full.summary()["check"] == "blocks"
+    with pytest.raises(segments.Qwen38SegmentError, match=r"1 block\(s\) allocated"):  # allow-pytest.raises: contract
+        with full:
+            fake_allocator.blocks["DRAM"] = {(0, 4096)}
+
+
+def test_untracked_scope_blocks_env(monkeypatch) -> None:
+    monkeypatch.delenv(segments.UNTRACKED_SCOPE_BLOCKS_ENV, raising=False)
+    assert segments.untracked_scope_blocks_from_env() is False
+    monkeypatch.setenv(segments.UNTRACKED_SCOPE_BLOCKS_ENV, "1")
+    assert segments.untracked_scope_blocks_from_env() is True
+    monkeypatch.setenv(segments.UNTRACKED_SCOPE_BLOCKS_ENV, "maybe")
+    with pytest.raises(ValueError):  # allow-pytest.raises: env contract
+        segments.untracked_scope_blocks_from_env()
 
 
 def test_untracked_scope_refuses_every_replay(fake_allocator, fake_ttnn) -> None:

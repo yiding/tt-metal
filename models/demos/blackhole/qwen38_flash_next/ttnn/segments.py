@@ -947,7 +947,21 @@ class Qwen38SegmentedReplay:
 # (``corruptible_allocation_scope``) -- :class:`Qwen38UntrackedEagerScope` does, and checks that contract.
 
 STREAMED_PREFILL_TRACKED_ENV = "QWEN38_STREAMED_PREFILL_TRACKED"
+UNTRACKED_SCOPE_BLOCKS_ENV = "QWEN38_UNTRACKED_SCOPE_BLOCKS"
 SNAPSHOT_BUFFER_TYPES = ("DRAM", "L1", "L1_SMALL")
+
+
+def untracked_scope_blocks_from_env() -> bool:
+    """``QWEN38_UNTRACKED_SCOPE_BLOCKS=1``: the untracked eager scope also compares the allocated block tables (the
+    debug check).  Default: the allocated bytes per bank only -- the block tables cost a Python walk of every
+    allocated block twice per streamed prefill (TS2: ~22 ms at seqs 1, ~50 ms at seqs 4)."""
+
+    value = os.environ.get(UNTRACKED_SCOPE_BLOCKS_ENV, "").strip().lower()
+    if value in ("", "0", "false", "no", "off"):
+        return False
+    if value in ("1", "true", "yes", "on"):
+        return True
+    raise ValueError(f"{UNTRACKED_SCOPE_BLOCKS_ENV} must be 0 or 1, got {value!r}")
 
 
 def streamed_prefill_tracked_from_env() -> bool:
@@ -1016,10 +1030,14 @@ class Qwen38UntrackedEagerScope:
 
     * while active, ``ttnn._ttnn_execute_trace`` (every replay: the raw ones, ``ttnn.execute_trace``'s and
       :class:`Qwen38SegmentReplayer`'s) raises :class:`Qwen38SegmentError` instead of replaying;
-    * at exit (the body did not raise): the allocated bytes per bank and the allocated blocks ``(address, size)`` of
-      DRAM, L1 and L1 small equal the entry snapshot's, else :class:`Qwen38SegmentError`.
+    * at exit (the body did not raise): the allocated bytes per bank of DRAM, L1 and L1 small equal the entry
+      snapshot's, else :class:`Qwen38SegmentError`.  Any allocation the body leaves alive adds bytes, so a leak is
+      caught unless the body also frees pre-existing buffers of exactly the same bytes per bank of that buffer type
+      (e.g. a persistent tensor replaced by a same-size one at another address).  ``blocks=True`` (or
+      ``QWEN38_UNTRACKED_SCOPE_BLOCKS=1``) also compares the allocated blocks ``(address, size)``, which catches that
+      too; it walks every allocated block twice (O(blocks) Python), so it is the debug check, not the default.
 
-    ``enabled=False`` is a pass-through (no snapshot, no scope).  ``stats``: the live unsafe ids at entry (a non-zero
+    ``blocks``: None reads ``QWEN38_UNTRACKED_SCOPE_BLOCKS``.  ``enabled=False`` is a pass-through (no snapshot, no scope).  ``stats``: the live unsafe ids at entry (a non-zero
     count keeps every deallocation's O(traces) erase, scope or not), the checks and their host time.
 
     ``allowed_trace_ids`` (W25): traces the body may replay -- the streamed prefill's slab bodies
@@ -1034,8 +1052,10 @@ class Qwen38UntrackedEagerScope:
         enabled: bool = True,
         clock_ns: Callable[[], int] = time.perf_counter_ns,
         allowed_trace_ids: Sequence[Any] = (),
+        blocks: bool | None = None,
     ) -> None:
         self.mesh_device = mesh_device
+        self.blocks = untracked_scope_blocks_from_env() if blocks is None else bool(blocks)
         self.allowed_trace_ids = frozenset(allowed_trace_ids)
         self.label = label
         self.enabled = bool(enabled)
@@ -1049,6 +1069,7 @@ class Qwen38UntrackedEagerScope:
             "live_unsafe_ids_at_entry": None,
             "checks": 0,
             "check_ms": 0.0,
+            "check": "blocks" if self.blocks else "bytes",
         }
 
     # the tracker's thread-local scope stack (a no-op without TT_METAL_TRACE_ALLOC_TRACKING=1)
@@ -1077,10 +1098,10 @@ class Qwen38UntrackedEagerScope:
         )
 
     def check(self, where: str) -> None:
-        """Raise unless the allocations (bytes and blocks) equal the entry snapshot's."""
+        """Raise unless the allocations (bytes per bank; with ``blocks`` the blocks too) equal the entry snapshot's."""
 
         started = self.clock_ns()
-        differences = allocation_differences(self.entry, allocation_snapshot(self.mesh_device, blocks=True))
+        differences = allocation_differences(self.entry, allocation_snapshot(self.mesh_device, blocks=self.blocks))
         self.stats["checks"] += 1
         self.stats["check_ms"] += (self.clock_ns() - started) / 1e6
         if differences:
@@ -1096,7 +1117,7 @@ class Qwen38UntrackedEagerScope:
             raise Qwen38SegmentError(f"untracked eager scope {self.label!r} entered twice")
         started = self.clock_ns()
         self.stats["live_unsafe_ids_at_entry"] = _live_unsafe_ids()
-        self.entry = allocation_snapshot(self.mesh_device, blocks=True)
+        self.entry = allocation_snapshot(self.mesh_device, blocks=self.blocks)
         self.stats["check_ms"] += (self.clock_ns() - started) / 1e6
         self._push()
         self._replay, ttnn._ttnn_execute_trace = ttnn._ttnn_execute_trace, self._refuse_replay
@@ -1126,6 +1147,7 @@ __all__ = [
     "RESUME",
     "SNAPSHOT_BUFFER_TYPES",
     "STREAMED_PREFILL_TRACKED_ENV",
+    "UNTRACKED_SCOPE_BLOCKS_ENV",
     "Qwen38SegmentCounters",
     "Qwen38HostRoutedStaging",
     "Qwen38SegmentCut",
@@ -1140,4 +1162,5 @@ __all__ = [
     "host_cut_staging_from_env",
     "STAGING_PARTS",
     "streamed_prefill_tracked_from_env",
+    "untracked_scope_blocks_from_env",
 ]

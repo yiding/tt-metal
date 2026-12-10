@@ -71,6 +71,8 @@ RESIDUAL_LOCAL_SHAPE = (1, 1, RESIDUAL_BRANCHES, LOCAL_HIDDEN_SIZE)
 # notes "q38fn numerics" and "q38fn fused dense"); False is the old broadcast, kept for A/B runs
 # (``tools/qwen38_numerics.py``).
 PER_BRANCH_NORM_GAMMA = True
+# BP1: the MTP batch pass runs the lanes' PLE rows as one pass (``inject_rows_batch``); 0 = each lane its own rows pass
+BATCH_ROWS_ENV = "QWEN38_PLE_BATCH_ROWS"
 
 
 def _shape(tensor) -> tuple[int, ...]:
@@ -1803,6 +1805,135 @@ class Qwen38TTNNPLE:
         if landed is not None and _tensor_key(landed) != _tensor_key(rows_state.history):
             raise RuntimeError("PLE rows history select did not land in its persistent buffer")
         _deallocate(acc, terms[-1])
+
+    # ------------------------------------------------------------------ batch rows path (MTP batch pass, BP1)
+    # The MTP batch pass's B lanes, each with its own B=1 rows state (``Qwen38TTNNPLERowsState``, shared with the lane's
+    # B=1 traces) and its own prepared rows: one pass over the lanes' B*R lane-major rows instead of B rows passes.
+    # Every op of the rows path is per token (the token-major ``[1,rows,4,640]`` form holds one token per tile row
+    # block; the projection's rows sit in one 32-row matmul tile at R and at B*R rows), except the dilated FIR, which
+    # reads each lane's own history: it runs on the lanes' windows stacked on the batch dim (``[B, 9 + R, 4, 640]``,
+    # the lane rows path's tap slices). So lane u's rows meet the B=1 ops on the same values: its delta, its
+    # normalized rows (landed in its own rows state for its commit) and its injected rows are bitwise its inject_rows.
+
+    def inject_rows_batch_admits(self, prepared: Sequence[Any], rows_states: Sequence[Any]) -> bool:
+        """Whether :meth:`inject_rows_batch` serves these lanes: two or more lanes of one row count, B*R <= 32,
+        each with a live prepared rows input and its own rows state, and ``QWEN38_PLE_BATCH_ROWS`` on (the default)."""
+
+        if os.environ.get(BATCH_ROWS_ENV, "1").strip().lower() in ("0", "false", "off", "no"):
+            return False
+        lanes = len(rows_states)
+        if lanes < 2 or len(prepared) != lanes:
+            return False
+        rows = rows_states[0].rows
+        if lanes * rows > ttnn.TILE_SIZE:
+            return False
+        if len({_tensor_key(state.history) for state in rows_states}) != lanes:
+            return False
+        for state, rows_input in zip(rows_states, prepared):
+            if not isinstance(state, Qwen38TTNNPLERowsState) or state.rows != rows:
+                return False
+            if not isinstance(rows_input, Qwen38TTNNPLERowsPreparedInput) or not rows_input.active:
+                return False
+        return True
+
+    def inject_rows_batch(self, residual_rows, prepared: Sequence[Any], rows_states: Sequence[Any]):
+        """:meth:`inject_rows` of B lanes in one pass: ``residual_rows`` is the lanes' branch-major lane-major rows
+        ``[1,4,B*R,640]`` (row ``u*R + j`` = lane u's row j; consumed), ``prepared[u]`` / ``rows_states[u]`` lane u's
+        own prepared rows and rows state. Returns ``residual + delta`` ``[1,4,B*R,640]`` (a new buffer); each lane's
+        conv input rows land in its own ``normalized`` (the histories are not advanced: see :meth:`commit_rows`)."""
+
+        if not self.inject_rows_batch_admits(prepared, rows_states):
+            raise ValueError("the PLE batch rows pass needs two or more lanes of one row count on their own rows states")
+        lanes, rows = len(rows_states), rows_states[0].rows
+        total = lanes * rows
+        dram = ttnn.DRAM_MEMORY_CONFIG
+        expected = (1, RESIDUAL_BRANCHES, total, LOCAL_HIDDEN_SIZE)
+        if _shape(residual_rows) != expected or residual_rows.dtype != ttnn.bfloat16:
+            raise ValueError(
+                f"batch rows residual must be BF16 TILE {expected}, got {_shape(residual_rows)} {residual_rows.dtype}"
+            )
+        self.mesh_contract.validate_tensor(residual_rows, placement=TensorPlacement.HIDDEN_SHARDED, shard_dim=3)
+        for state, rows_input in zip(rows_states, prepared):
+            state.validate()
+            self._validate_prepared_rows(rows_input.embedding_rows, rows, label="prepared PLE batch lane rows")
+        token_rows = ttnn.permute(residual_rows, (0, 2, 1, 3), memory_config=dram)
+        # The lanes' host rows, lane-major (row-major pages: a copy), then the rows path's one tilize.
+        embedding_rows = ttnn.concat([rows_input.embedding_rows for rows_input in prepared], dim=2, memory_config=dram)
+        embedding_rows.update_tensor_topology(prepared[0].embedding_rows.tensor_topology())
+        embedding_tile = ttnn.to_layout(embedding_rows, ttnn.TILE_LAYOUT, memory_config=dram)
+        embedding_tile.update_tensor_topology(prepared[0].embedding_rows.tensor_topology())
+        _deallocate(embedding_rows)
+        self.mesh_contract.validate_tensor(embedding_tile, placement=TensorPlacement.HIDDEN_SHARDED, shard_dim=3)
+        if _shape(embedding_tile) != (1, 1, total, LOCAL_HIDDEN_SIZE) or embedding_tile.layout != ttnn.TILE_LAYOUT:
+            raise RuntimeError(f"PLE batch rows tilize produced {embedding_tile.layout} {_shape(embedding_tile)}")
+        key, value = self._project_rows(embedding_tile, total)
+        gated = self._gate_rows(key, token_rows, value, total)
+        _deallocate(key, token_rows)
+        normalized = self._distributed_group_norm_rows(gated, self.weights.norm_conv, total)
+        # Lane u's conv input rows into its own rows state (its window below and its commit read them).
+        for u, state in enumerate(rows_states):
+            landed = ttnn.slice(
+                normalized,
+                (0, u * rows, 0, 0),
+                (1, (u + 1) * rows, RESIDUAL_BRANCHES, LOCAL_HIDDEN_SIZE),
+                output_tensor=state.normalized,
+            )
+            if landed is not None and _tensor_key(landed) != _tensor_key(state.normalized):
+                raise RuntimeError(f"PLE batch lane {u} normalized rows did not land in its rows state")
+        _deallocate(normalized)
+        convolution = self._convolve_rows_batch(rows_states)
+        delta_rows = ttnn.add(gated, convolution, memory_config=dram)
+        _deallocate(gated, convolution)
+        self._validate_rows_residual(delta_rows, total, label="PLE batch rows residual delta")
+        delta = ttnn.permute(delta_rows, (0, 2, 1, 3), memory_config=dram)
+        _deallocate(delta_rows)
+        if _shape(delta) != expected:
+            raise RuntimeError(f"PLE batch rows delta has shape {_shape(delta)}, expected {expected}")
+        injected = ttnn.add(residual_rows, delta, memory_config=dram)
+        _deallocate(residual_rows, delta)
+        if _shape(injected) != expected:
+            raise RuntimeError(f"PLE-injected batch rows have shape {_shape(injected)}, expected {expected}")
+        self.mesh_contract.validate_tensor(injected, placement=TensorPlacement.HIDDEN_SHARDED, shard_dim=3)
+        return injected
+
+    def _convolve_rows_batch(self, rows_states: Sequence[Any]):
+        """Every lane's ``_convolve_rows`` at once: the windows ``[history_u | normalized_u]`` stacked on the batch dim
+        ``[B, 9 + R, 4, 640]``, tap t reading window rows ``3t .. 3t + R - 1`` of every lane (one slice), the same
+        tap arithmetic; returns the lane-major ``[1, B*R, 4, 640]`` convolution rows (a view of a new buffer)."""
+
+        lanes, rows = len(rows_states), rows_states[0].rows
+        width = CONV_STATE_LENGTH + rows
+        dram = ttnn.DRAM_MEMORY_CONFIG
+        parts = [tensor for state in rows_states for tensor in (state.history, state.normalized)]
+        stacked = ttnn.concat(parts, dim=1, memory_config=dram)
+        if _shape(stacked) != (1, lanes * width, RESIDUAL_BRANCHES, LOCAL_HIDDEN_SIZE):
+            raise RuntimeError(f"PLE batch rows conv windows have shape {_shape(stacked)}")
+        # whole token tiles in the same order: [1, B*(9+R), 4, 640] -> [B, 9+R, 4, 640] is the same pages (a view)
+        window = ttnn.experimental.view(stacked, (lanes, width, RESIDUAL_BRANCHES, LOCAL_HIDDEN_SIZE))
+        window.update_tensor_topology(stacked.tensor_topology())
+        pieces = [
+            ttnn.slice(
+                window,
+                (0, tap * CONV_DILATION, 0, 0),
+                (lanes, tap * CONV_DILATION + rows, RESIDUAL_BRANCHES, LOCAL_HIDDEN_SIZE),
+                memory_config=ttnn.L1_MEMORY_CONFIG,
+            )
+            for tap in range(CONV_KERNEL_SIZE)
+        ]
+        _deallocate(stacked)
+        convolution = ttnn.multiply(pieces[0], self.weights.conv_taps[0], memory_config=ttnn.L1_MEMORY_CONFIG)
+        for piece, tap in zip(pieces[1:], self.weights.conv_taps[1:]):
+            previous = convolution
+            convolution = ttnn.mac(piece, tap, previous)
+            if _tensor_key(convolution) != _tensor_key(previous):
+                _deallocate(previous)
+        _deallocate(*pieces)
+        convolution = ttnn.silu(convolution, memory_config=dram)
+        if _shape(convolution) != (lanes, rows, RESIDUAL_BRANCHES, LOCAL_HIDDEN_SIZE):
+            raise RuntimeError(f"PLE batch rows convolution has shape {_shape(convolution)}")
+        rows_conv = ttnn.experimental.view(convolution, (1, lanes * rows, RESIDUAL_BRANCHES, LOCAL_HIDDEN_SIZE))
+        rows_conv.update_tensor_topology(convolution.tensor_topology())
+        return rows_conv
 
     # ------------------------------------------------------------------ lane rows path (MTP lanes verify)
     # B lanes of R rows in one 32-row tile, lane-major (row u*R + j = lane u's row j). Projection, gate and norm run

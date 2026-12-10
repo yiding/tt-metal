@@ -562,6 +562,28 @@ def _qsa_layer_shared(batch, layer, attention_input, lane_states, moves, inputs,
     )
 
 
+def _ple_layer_shared(batch, layer, residual, lane_states, inputs, ple_rows, paged_view):
+    """BP1: the PLE layer's injection as one pass over the lanes' rows (``Qwen38TTNNPLE.inject_rows_batch``) instead of
+    each lane's B=1 rows pass on its own extracted tile: every lane's commit of the previous pass first (as the
+    per-lane loop), then rows ``0 .. B*R-1`` of the batch tile in, the injected rows out with rows ``B*R ..`` zero
+    (the merge's zeros). Each lane's rows and states are bitwise its own pass's. Returns ``(residual view, owner)``:
+    the padded tile is a view of the owner (free the owner); the input tile is consumed."""
+
+    total = batch.total_rows
+    for lane, (generic_state, layer_verify), lane_inputs in zip(batch.lanes, lane_states, inputs):
+        if lane_inputs.selectors is not None:
+            with paged_view(lane.view):
+                layer.ple.commit_rows(layer_verify.ple, lane_inputs.selectors)
+        generic_state.ple.token_context = None
+    head = ttnn.slice(
+        residual, (0, 0, 0, 0), (1, RESIDUAL_BRANCHES, total, LOCAL_HIDDEN_SIZE), memory_config=ttnn.DRAM_MEMORY_CONFIG
+    )
+    head.update_tensor_topology(residual.tensor_topology())
+    _deallocate(residual)
+    injected = layer.ple.inject_rows_batch(head, ple_rows, [layer_verify.ple for _, layer_verify in lane_states])
+    return _pad_rows(injected, total, label="PLE-injected batch rows"), injected
+
+
 def _forward_layer_batch(
     batch: Qwen38TTNNMTPBatchState,
     layer,
@@ -583,7 +605,12 @@ def _forward_layer_batch(
     dram = ttnn.DRAM_MEMORY_CONFIG
     if _shape(residual) != RESIDUAL_ROWS_SHAPE or residual.dtype != ttnn.bfloat16:
         raise RuntimeError(f"batch residual rows must be BF16 {RESIDUAL_ROWS_SHAPE}, got {tensor_metadata(residual)}")
-    if layer.ple is not None:
+    residual_owner = None
+    if layer.ple is not None and ple_rows is not None and layer.ple.inject_rows_batch_admits(
+        ple_rows, [layer_verify.ple for _, layer_verify in lane_states]
+    ):
+        residual, residual_owner = _ple_layer_shared(batch, layer, residual, lane_states, inputs, ple_rows, paged_view)
+    elif layer.ple is not None:
         if ple_rows is None:
             raise ValueError("the PLE layer's batch pass needs every lane's prepared persistent PLE rows")
         tiles, owners = [], []
@@ -606,7 +633,7 @@ def _forward_layer_batch(
         _deallocate(*owners)  # the pads are views of these
     elif ple_rows is not None:
         raise ValueError("prepared PLE rows were supplied outside checkpoint layer 1")
-    residual_owner = residual
+    residual_owner = residual if residual_owner is None else residual_owner  # BP1: the padded view's owner
 
     attention_input, attention_gr_state = layer.attention_gr.read_rows(residual, flat_views=True)
     attention_hidden = None

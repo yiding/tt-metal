@@ -15,17 +15,27 @@
 #include "api/compute/eltwise_binary.h"
 #include "api/compute/eltwise_binary_sfpu.h"
 #include "api/compute/tile_move_copy.h"
+#include "api/compute/cb_api.h"
 
 void kernel_main() {
+    compute_kernel_hw_startup(0, 1, 3);  // cb_in, cb_zero, cb_sum
+#ifdef SCORE_MERGE_LIVE
+    // the live form: this core's item count from the reader's mailbox (CB 5), one row chunk per item
+    constexpr uint32_t cb_count = 5;
+    CircularBuffer(cb_count).wait_front(1);
+    const uint32_t rows = read_tile_value(cb_count, 0, 0);
+    CircularBuffer(cb_count).pop_front(1);
+    constexpr uint32_t chunks = 1;
+#else
     const uint32_t rows = get_arg_val<uint32_t>(0);
     const uint32_t chunks = get_arg_val<uint32_t>(1);
+#endif
 #ifdef SCORE_MERGE_DEVICES
     constexpr uint32_t devices = SCORE_MERGE_DEVICES;
 #else
     constexpr uint32_t devices = 4;
 #endif
     constexpr uint32_t cb_in = 0, cb_zero = 1, cb_mask = 2, cb_sum = 3, cb_out = 16;
-    compute_kernel_hw_startup(cb_in, cb_zero, cb_sum);
     CircularBuffer(cb_zero).wait_front(1);
     for (uint32_t r = 0; r < rows * chunks;
          ++r) {  // the reader streams the core's chunks one after another, rows within a chunk

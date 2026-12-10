@@ -67,6 +67,134 @@ def score_blocks_rows(score_rows, mask, *, cluster_axis: int):
     return masked
 
 
+# QW1: the live score width. Program 1's chain (the indexer output's R-row slice, the page reshape, the all-gather and
+# the merge) is sized by the allocated block row (65,536 columns at a 262k launch) while the bounded top-k reads only
+# the columns below its device search bound. The live form writes the bound's ceil(bound / 1024) pages of each row
+# page-major (score_pages_rows), gathers only that prefix (all_gather's device-side valid_pages_tensor, a core
+# change) and merges only those pages (qsa_block.score_merge_live). Every column below the bound is bitwise the full
+# chain's; the columns past the live pages are left unwritten and only the bounded top-k reads the result.
+# ``QWEN38_QSA_LIVE_SCORE_WIDTH=0`` keeps the allocated-width chain (the off switch).
+LIVE_SCORE_WIDTH_ENV = "QWEN38_QSA_LIVE_SCORE_WIDTH"
+SCORE_PAGES = fp.kernel_source(NAME, "score_pages.cpp")
+SCORE_PAGES_MAX_CORES = 64
+
+
+def live_score_width_enabled() -> bool:
+    """The switch (default on) and a build whose ``all_gather`` takes ``valid_pages_tensor`` (else the full chain)."""
+
+    import os
+
+    return os.environ.get(LIVE_SCORE_WIDTH_ENV, "1") != "0" and live_gather_supported()
+
+
+_LIVE_GATHER_SUPPORTED = None
+
+
+def live_gather_supported() -> bool:
+    """Whether this ttnn's ``all_gather`` binding has the device-side length (its signature line names it)."""
+
+    global _LIVE_GATHER_SUPPORTED
+    if _LIVE_GATHER_SUPPORTED is None:
+        _LIVE_GATHER_SUPPORTED = "valid_pages_tensor" in (getattr(ttnn.all_gather, "__doc__", "") or "")
+    return _LIVE_GATHER_SUPPORTED
+
+
+def score_pages_rows(local_scores, rows: int, bound, width: int | None = None):
+    """Program 1a: the first ``rows`` local score rows' live 1024-column pages, page-major, and their count.
+
+    ``local_scores`` is the indexer's ``[1, 1, >= rows, >= W]`` bf16 ROW_MAJOR (the chain's rows are ``blocks + 32``
+    wide: the window tile), of which the first ``width`` = W columns (default: all) are paged; ``bound`` the block
+    top-k's device search bound (uint32 ``[1, 1, 1, 1]``). Returns ``(paged, count)``: ``paged`` ``[1, 1, rows * P, 1024]`` with row r's chunk
+    c at page ``c * rows + r`` for the live chunks ``c < ceil(bound / 1024)`` (all P for a bound of 0 or past W; the
+    pages past them unwritten), and ``count`` the uint32 ``[1, 1, 1, 1]`` live page count (the all-gather's
+    ``valid_pages_tensor``). Replaces the slice of the R rows and the page reshape."""
+
+    shape = tuple(local_scores.shape)
+    width = shape[3] if width is None else int(width)
+    if (
+        len(shape) != 4
+        or shape[:2] != (1, 1)
+        or not 1 <= rows <= min(shape[2], ttnn.TILE_SIZE)
+        or width % PAGE
+        or not PAGE <= width <= shape[3]
+        or local_scores.dtype != ttnn.bfloat16
+        or local_scores.layout != ttnn.ROW_MAJOR_LAYOUT
+    ):
+        raise ValueError(
+            f"score_pages_rows takes ROW_MAJOR bf16 [1, 1, >= {rows}, >= W] local scores and a width W = k * {PAGE}, "
+            f"got {local_scores.layout} {shape}, W = {width}"
+        )
+    if tuple(bound.shape) != (1, 1, 1, 1) or bound.dtype != ttnn.uint32:
+        raise ValueError(f"the bound must be a uint32 [1, 1, 1, 1], got {bound.dtype} {tuple(bound.shape)}")
+    pages = width // PAGE
+    mesh = local_scores.device()
+    paged = fp.allocate((1, 1, rows * pages, PAGE), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, mesh)
+    count = fp.allocate((1, 1, 1, 1), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, mesh)
+    grid = mesh.compute_with_storage_grid_size()
+    cores_n = min(rows * pages, SCORE_PAGES_MAX_CORES, grid.x * grid.y)
+    work = fp.split_work(cores_n, mesh)
+    cores = fp.core_rectangle(work, mesh)
+    kernel = fp.reader_kernel(
+        SCORE_PAGES,
+        cores,
+        [*fp.accessor_args(local_scores), *fp.accessor_args(paged), *fp.accessor_args(bound), *fp.accessor_args(count)],
+        [
+            (
+                w.core,
+                [
+                    local_scores.buffer_address(),
+                    paged.buffer_address(),
+                    bound.buffer_address(),
+                    count.buffer_address(),
+                    rows,
+                    pages,
+                    i,
+                    cores_n,
+                ],
+            )
+            for i, w in enumerate(work)
+        ],
+    )
+    cbs = [fp.cb_descriptor(0, ttnn.bfloat16, 192 + 2 * qsa_block.TILE_BF16, 1, cores)]
+    fp.run_program([local_scores, bound, paged, count], fp.program_descriptor([kernel], cbs=cbs))
+    return paged, count
+
+
+def score_blocks_rows_live(local_scores, mask, bound, *, cluster_axis: int):
+    """Program 1, live form (QW1): the masked block scores ``[1, 1, R, W]`` of the first R = ``mask.shape[2]`` local
+    score rows, bitwise :func:`score_blocks_rows` on the R-row slice for every column below the live pages'
+    ``ceil(bound / 1024) * 1024`` (the columns past them unwritten; only the bounded top-k reads the result).
+
+    score_pages_rows, the all-gather of the live page prefix (device-side length), qsa_block.score_merge_live."""
+
+    qsa_block.require_geometry(NAME, DEVICES in (2, 4), "one device has no score pages to merge")
+    rows = int(mask.shape[2])
+    width = int(mask.shape[3])
+    if tuple(mask.shape)[:2] != (1, 1) or width > int(local_scores.shape[3]):
+        raise ValueError(
+            f"the mask must be [1, 1, R, W], W at most the scores' width {int(local_scores.shape[3])}, "
+            f"got {tuple(mask.shape)}"
+        )
+    paged, count = score_pages_rows(local_scores, rows, bound, width)
+    gathered = ttnn.all_gather(
+        paged,
+        dim=2,
+        cluster_axis=cluster_axis,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        valid_pages_tensor=count,
+    )
+    ttnn.deallocate(paged)
+    ttnn.deallocate(count)
+    pages = width // PAGE
+    if tuple(gathered.shape) != (1, 1, DEVICES * rows * pages, PAGE):
+        raise RuntimeError(
+            f"gathered score pages have shape {tuple(gathered.shape)}, expected [1, 1, {DEVICES * rows * pages}, {PAGE}]"
+        )
+    masked = qsa_block.score_merge_live(gathered, mask, bound, rows)
+    ttnn.deallocate(gathered)
+    return masked
+
+
 def score_blocks_rows_composed(score_rows, mask, *, cluster_axis: int, topology=None):
     """The unfused op chain: the TP sum over the devices (ttnn/qsa.py ``_sum_over_tp``: TP4 ``ttnn.all_reduce``, TP2
     the all-gather and add of ``_sum_pair_by_gather``), then the mask add."""
@@ -291,6 +419,9 @@ __all__ = [
     "main_tail_rows_composed",
     "score_blocks_rows",
     "score_blocks_rows_composed",
+    "score_blocks_rows_live",
+    "score_pages_rows",
+    "live_score_width_enabled",
     "selection_rows",
     "selection_rows_composed",
 ]

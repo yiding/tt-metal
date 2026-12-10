@@ -7044,6 +7044,18 @@ class Qwen38TTNNQSA:
             raise RuntimeError(f"masked QSA chunk block scores must be BF16 ROW_MAJOR, got {tensor_metadata(masked)}")
         return masked
 
+    def _live_score_width(self, chunk) -> bool:
+        """QW1's live-width score chain (qsa_rows.score_blocks_rows_live): TP2, the switch on with a build whose
+        all_gather takes a device-side length, and a bounded top-k (its bound is the only reader's limit)."""
+
+        return (
+            TP_SIZE == 2
+            and TOPK_BOUND
+            and chunk.topk_valid_length is not None
+            and hasattr(self._rows_fused, "score_blocks_rows_live")
+            and self._rows_fused.live_score_width_enabled()
+        )
+
     def _score_blocks_live(self, index_query, state, chunk, live_mask):
         """:meth:`_score_blocks_chunk` on the 32-row verify tile with only its first R score rows gathered and merged
         (qsa_rows program 1 at R rows, ``live_mask`` the pass's R-row block mask): ``[1, 1, R, blocks]``."""
@@ -7062,6 +7074,16 @@ class Qwen38TTNNQSA:
             **_indexer_bound(chunk.topk_valid_length),
             **_paged_indexer_kwargs(state, blocks),
         )
+        if self._live_score_width(chunk):
+            # QW1: only the live pages below the top-k's device bound are copied, gathered and merged
+            masked = self._rows_fused.score_blocks_rows_live(
+                local_scores, live_mask, chunk.topk_valid_length, cluster_axis=TP_AXIS
+            )
+            _deallocate(local_scores)
+            _retag_tensor(masked, reference=state.compressed_index_cache, shard_dim=None)
+            self.mesh_contract.validate_tensor(masked, placement=TensorPlacement.REPLICATED)
+            _require_shape(masked, (1, 1, live_rows, blocks), "masked QSA live block scores")
+            return masked
         score_rows = ttnn.slice(local_scores, (0, 0, 0, 0), (1, 1, live_rows, blocks), memory_config=dram)
         _deallocate(local_scores)
         self.mesh_contract.mark_local_partial(

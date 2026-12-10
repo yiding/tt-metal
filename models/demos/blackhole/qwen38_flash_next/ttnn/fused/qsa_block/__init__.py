@@ -1566,6 +1566,77 @@ def score_merge(gathered, mask):
     return fp.run_program([gathered, mask, out], fp.program_descriptor([reader, compute, writer], cbs=cbs))
 
 
+SCORE_MERGE_LIVE = {role: fp.kernel_source(NAME, f"score_merge_live_{role}.cpp") for role in ("reader", "writer")}
+SCORE_MERGE_LIVE_DEFINES = SCORE_MERGE_DEFINES + [("SCORE_MERGE_LIVE", "1")]
+SCORE_MERGE_LIVE_MAX_CORES = 110  # the TP2 grid; one (chunk, row) item per core up to it
+
+
+def score_merge_live(gathered, mask, bound, rows: int):
+    """The masked block scores ``[1, 1, rows, W]`` bf16 ROW_MAJOR from the live pages of ``qsa_rows.score_pages_rows``
+    after the length-bounded all-gather (QW1): the same per-element sums as :func:`score_merge`, on the chunks below
+    ``L = ceil(bound / 1024)`` only (``bound`` the block top-k's device search bound, uint32 ``[1, 1, 1, 1]``; a bound
+    of 0 or past W merges every chunk). Chunks past them are left unwritten: the bounded top-k never reads them.
+
+    ``gathered`` is ``[1, 1, DEVICES * rows * P, 1024]`` with device d's row r chunk c at page
+    ``d * rows * P + c * rows + r`` (P = W / 1024); ``mask`` is ``[1, 1, >= rows, W]``. The (chunk, row) items are dealt
+    over the cores at run time; placement does not change the bits (elementwise)."""
+
+    require_geometry("qsa_score_merge", DEVICES in (2, 4), "one device has no score pages to merge")
+    shape, mshape = tuple(gathered.shape), tuple(mask.shape)
+    if (
+        len(mshape) != 4
+        or mshape[:2] != (1, 1)
+        or mshape[3] % SCORE_CHUNK
+        or mask.dtype != BF16
+        or mask.layout != ttnn.ROW_MAJOR_LAYOUT
+    ):
+        raise ValueError(f"mask must be ROW_MAJOR bf16 [1, 1, >= rows, k * {SCORE_CHUNK}], got {mask.layout} {mshape}")
+    width = mshape[3]
+    pages = width // SCORE_CHUNK
+    if (
+        shape != (1, 1, DEVICES * rows * pages, SCORE_CHUNK)
+        or gathered.dtype != BF16
+        or gathered.layout != ttnn.ROW_MAJOR_LAYOUT
+    ):
+        raise ValueError(
+            f"gathered live score pages must be ROW_MAJOR bf16 [1, 1, {DEVICES * rows * pages}, {SCORE_CHUNK}], "
+            f"got {gathered.layout} {shape}"
+        )
+    if not 1 <= rows <= ttnn.TILE_SIZE or mshape[2] < rows:
+        raise ValueError(f"the live merge takes 1..32 rows and a mask of as many, got {rows} rows, mask {mshape}")
+    if tuple(bound.shape) != (1, 1, 1, 1) or bound.dtype != ttnn.uint32:
+        raise ValueError(f"the bound must be a uint32 [1, 1, 1, 1], got {bound.dtype} {tuple(bound.shape)}")
+    mesh = gathered.device()
+    out = fp.allocate((1, 1, rows, width), BF16, ttnn.ROW_MAJOR_LAYOUT, mesh)
+    grid = mesh.compute_with_storage_grid_size()
+    count = min(rows * pages, SCORE_MERGE_LIVE_MAX_CORES, grid.x * grid.y)
+    work = fp.split_work(count, mesh)
+    cores = fp.core_rectangle(work, mesh)
+    cbs = [fp.cb_descriptor(cb, BF16, TILE_BF16, n * 2, cores) for cb, n in ((0, DEVICES), (1, 1), (2, 1), (3, 1), (16, 1))]
+    cbs += [fp.cb_descriptor(cb, ttnn.uint32, size, 1, cores) for cb, size in ((4, 128), (5, 64), (6, 64))]
+    reader = fp.reader_kernel(
+        SCORE_MERGE_LIVE["reader"],
+        cores,
+        [*fp.accessor_args(gathered), *fp.accessor_args(mask), *fp.accessor_args(bound)],
+        [
+            (w.core, [gathered.buffer_address(), mask.buffer_address(), bound.buffer_address(), rows, pages, i, count])
+            for i, w in enumerate(work)
+        ],
+        SCORE_MERGE_LIVE_DEFINES,
+    )
+    compute = fp.compute_kernel(
+        SCORE_MERGE["compute"], cores, [], [(w.core, []) for w in work], SCORE_MERGE_LIVE_DEFINES, fp32_dest=False
+    )
+    writer = fp.writer_kernel(
+        SCORE_MERGE_LIVE["writer"],
+        cores,
+        fp.accessor_args(out),
+        [(w.core, [out.buffer_address(), rows, i, count]) for i, w in enumerate(work)],
+        SCORE_MERGE_LIVE_DEFINES,
+    )
+    return fp.run_program([gathered, mask, bound, out], fp.program_descriptor([reader, compute, writer], cbs=cbs))
+
+
 def score_merge_work(width: int, grid) -> list[fp.CoreWork]:
     """The merge's ``width // SCORE_CHUNK`` chunks over the compute grid in ``fp.split_work``'s order.
 

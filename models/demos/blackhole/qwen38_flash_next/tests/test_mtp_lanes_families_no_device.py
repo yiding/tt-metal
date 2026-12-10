@@ -319,3 +319,204 @@ def test_no_device_families_are_refused_when_the_spare_would_drop_below_the_floo
     report = ext.family_report
     assert report["enabled"] is False and "leave" in report["reason"] and report["lane_slots"] == 24
     assert '"event": "mtp_lanes_subset_families"' in capsys.readouterr().out
+
+
+# --------------------------------------------------------------------------- SU3: the reused B=1 references
+
+
+def _warm_lanes(monkeypatch, *, lanes: int = 4, mode: str | None = None, warm_equal=lambda key: True, refs=None):
+    """A paged 4-lane extension with every device step recorded: the canonical resets (imports, zero fills, table
+    writes, seeds), the B=1 reference computations and each family's ``warm_batch`` call with its references."""
+
+    if mode is None:
+        monkeypatch.delenv(lanes_module.FAMILY_B1_ENV, raising=False)
+    else:
+        monkeypatch.setenv(lanes_module.FAMILY_B1_ENV, mode)
+    monkeypatch.delenv("QWEN38_MTP_BATCH_WARM_STRICT", raising=False)
+    events: list[tuple] = []
+    ext = lanes_module.Qwen38ChainMTPLanes(lanes, batch=True, draft_fix=False)
+    ext.mesh = SimpleNamespace()
+    ext.paged = True
+    ext.dram["batch_allocated_bytes_per_bank"] = 0
+
+    class _View:
+        def __init__(self, index):
+            self.index = index
+
+        def write(self, ids):
+            events.append(("table", self.index, tuple(ids)))
+
+    views = [_View(index) for index in range(lanes)]
+    ext.items = [
+        lanes_module.Qwen38MTPLane(index=index, state=f"s{index}", mtp=SimpleNamespace(verify=f"v{index}", draft=f"d{index}"), view=views[index])
+        for index in range(lanes)
+    ]  # fmt: skip
+    batch_lane = lambda index: SimpleNamespace(index=index, state=f"s{index}", verify=f"v{index}", draft=f"d{index}", view=views[index])
+    ext.batch = SimpleNamespace(sampled=True, rows=K + 1, lanes=[batch_lane(index) for index in range(lanes)])
+    ext.model = SimpleNamespace(paged_chain=SimpleNamespace(copy_blocks=lambda pairs: events.append(("zero", tuple(pairs)))))
+    monkeypatch.setattr(ext, "_copy_into", lambda lane, *, position: events.append(("import", lane.index, position)))
+    monkeypatch.setattr(
+        mtp_v2, "seed_verify_state_inplace", lambda model, state, verify, *, position: events.append(("seed", verify, position))
+    )
+    monkeypatch.setattr(lanes_module.hybrid_module, "dram_free_bytes_per_device", lambda mesh: (100 << 30, 8, 0))
+    monkeypatch.setattr(lanes_module, "_dram_allocated_per_bank", lambda mesh: 0)
+    monkeypatch.setattr(lanes_module.ttnn, "synchronize_device", lambda mesh: None)
+
+    def allocate(model, members, **kwargs):
+        lanes_of = [batch_lane(int(verify[1:])) for _state, verify, _draft, _view in members]
+        return SimpleNamespace(sampled=True, rows=K + 1, lanes=lanes_of, moe_instances=lambda: [])
+
+    monkeypatch.setattr(mtp_batch, "allocate_batch_state", allocate)
+    monkeypatch.setattr(mtp_batch, "release_batch_state", lambda batch: events.append(("release",)))
+    # a lane's reference names the lane (and, from ``refs``, the call number: a reference that moves between calls)
+    calls = Counter()
+
+    def b1_references(model, lanes_, *, rows, sampled, paged_view, restart):
+        out_passes, out_heads = [], []
+        for lane in lanes_:
+            restart()
+            calls[lane.index] += 1
+            token = (refs or (lambda index, call: 1885))(lane.index, calls[lane.index])
+            events.append(("b1", lane.index))
+            out_passes.append([1, token, 2, [3] * rows, [token] * rows])
+            out_heads.append(mtp_v2.Qwen38TTNNVerifyHeadReadback(1, token, (token,) * rows, torch.zeros(rows, 4)))
+        return out_passes, out_heads
+
+    monkeypatch.setattr(mtp_batch, "b1_references", b1_references)
+    monkeypatch.setattr(mtp_batch, "restart_lane", lambda model, lane: events.append(("restart", lane.index)))
+    warms: dict = {}
+
+    def warm_batch(model, batch, *, paged_view, sampling=None, references=None):
+        key = tuple(lane.index for lane in batch.lanes)
+        warms[key] = references
+        events.append(("warm", key))
+        return {"equal": warm_equal(key), "b1": [] if references is None else references[0]}
+
+    monkeypatch.setattr(mtp_batch, "warm_batch", warm_batch)
+    return ext, events, warms, calls
+
+
+def test_no_device_family_b1_switch_values(monkeypatch) -> None:
+    env = lanes_module.FAMILY_B1_ENV
+    monkeypatch.delenv(env, raising=False)
+    assert lanes_module.family_b1_from_env() == "reuse"
+    for value, expected in (("", "reuse"), ("1", "reuse"), ("check", "check"), ("0", "recompute")):
+        monkeypatch.setenv(env, value)
+        assert lanes_module.family_b1_from_env() == expected
+    monkeypatch.setenv(env, "2")
+    with pytest.raises(ValueError):
+        lanes_module.family_b1_from_env()
+
+
+def test_no_device_families_reuse_one_reference_per_lane_on_the_canonical_state(monkeypatch) -> None:
+    ext, events, warms, calls = _warm_lanes(monkeypatch)
+    ext._warm_families(SimpleNamespace(expert_residency={}, sampling=None))
+    assert ext.family_report["enabled"] is True and len(ext.families) == 10
+    assert ext.family_report["b1"]["mode"] == "reuse" and ext.family_report["b1"]["reference_tokens"] == [1885] * 4
+    assert dict(calls) == {0: 1, 1: 1, 2: 1, 3: 1}  # one B=1 reference per lane, not one per family slot (24)
+    for key, references in warms.items():  # every family compares against its members' references, in its order
+        passes, heads = references
+        assert len(passes) == len(heads) == len(key) and all(row[1] == 1885 for row in passes)
+    # every warm (the references' and each family's) starts on the canonical state of exactly its lanes: imported at
+    # P 0, their own blocks zero-filled, the table that block, the verify state seeded
+    starts = [i for i, event in enumerate(events) if event[0] in ("b1", "warm")]
+    firsts = [i for i in starts if events[i][0] == "warm" or i == 0 or events[i - 1][0] != "b1"]
+    for start in firsts:
+        key = events[start][1] if events[start][0] == "warm" else (events[start][1],)
+        if events[start][0] == "b1":
+            start -= 1  # its restart
+        prefix = events[max(0, start - 3 * len(key) - 1) : start]
+        assert [e for e in prefix if e[0] == "import"] == [("import", index, 0) for index in key]
+        assert ("zero", tuple((qsa_paged_zero(), 1 + index) for index in key)) in prefix
+        assert [e for e in prefix if e[0] == "table"] == [("table", index, (1 + index,)) for index in key]
+        assert [e for e in prefix if e[0] == "seed"] == [("seed", f"v{index}", 0) for index in key]
+    # the blocks zero-filled again at the end and every lane imported
+    tail = events[-5:]
+    assert tail[0] == ("zero", tuple((qsa_paged_zero(), 1 + index) for index in range(4)))
+    assert tail[1:] == [("import", index, 0) for index in range(4)]
+
+
+def qsa_paged_zero() -> int:
+    return lanes_module.qsa_paged.ZERO_FILL
+
+
+def test_no_device_a_family_that_differs_from_the_reused_references_refuses_every_family(monkeypatch) -> None:
+    ext, events, warms, calls = _warm_lanes(monkeypatch, warm_equal=lambda key: key != (1, 3))
+    ext._warm_families(SimpleNamespace(expert_residency={}, sampling=None))
+    assert ext.families == {} and ext.subset_families is False
+    assert ext.family_report["enabled"] is False and "(1, 3)" in ext.family_report["reason"]
+    monkeypatch.setenv("QWEN38_MTP_BATCH_WARM_STRICT", "1")
+    ext, events, warms, calls = _warm_lanes(monkeypatch, warm_equal=lambda key: key != (1, 3))
+    monkeypatch.setenv("QWEN38_MTP_BATCH_WARM_STRICT", "1")
+    with pytest.raises(lanes_module.Qwen38ChainMTPLanesError):
+        ext._warm_families(SimpleNamespace(expert_residency={}, sampling=None))
+
+
+def test_no_device_check_mode_refuses_when_a_lanes_reference_moves_between_families(monkeypatch) -> None:
+    # lane 2's third computation (its second family) differs: the canonical state would not be one
+    ext, events, warms, calls = _warm_lanes(
+        monkeypatch, mode="check", refs=lambda index, call: 14 if (index, call) == (2, 3) else 1885
+    )
+    ext._warm_families(SimpleNamespace(expert_residency={}, sampling=None))
+    assert ext.families == {} and ext.family_report["enabled"] is False
+    b1 = ext.family_report["b1"]
+    assert b1["check_equal"] is False and b1["check"]["0+2"]["equal"] == [True, True]
+    assert b1["check"]["1+2"] == {"equal": [True, False], "tokens": [1885, 14]}
+    assert len(b1["check"]) == 10  # every family checked before the verdict
+    # unchanged references: check mode keeps the families, each family recomputed its members' references
+    ext, events, warms, calls = _warm_lanes(monkeypatch, mode="check")
+    ext._warm_families(SimpleNamespace(expert_residency={}, sampling=None))
+    assert ext.family_report["enabled"] is True and "check_equal" not in ext.family_report["b1"]
+    assert dict(calls) == {index: 1 + 6 for index in range(4)}  # once + one per family it is in (6 of the 10)
+
+
+def test_no_device_recompute_mode_and_flat_lanes_keep_the_per_family_references(monkeypatch) -> None:
+    ext, events, warms, calls = _warm_lanes(monkeypatch, mode="0")
+    ext._warm_families(SimpleNamespace(expert_residency={}, sampling=None))
+    assert ext.family_report["enabled"] is True and ext.family_report["b1"] == {"mode": "recompute"}
+    assert all(references is None for references in warms.values()) and not calls
+    assert not [e for e in events if e[0] in ("zero", "seed")]
+    ext, events, warms, calls = _warm_lanes(monkeypatch)
+    ext.paged = False
+    for lane in ext.items:
+        lane.view = None
+    ext._warm_families(SimpleNamespace(expert_residency={}, sampling=None))
+    assert ext.family_report["b1"] == {"mode": "recompute"} and all(r is None for r in warms.values())
+
+
+@pytest.mark.parametrize("differs", [False, True])
+def test_no_device_warm_batch_with_given_references_runs_no_b1_pass_and_still_compares(monkeypatch, differs) -> None:
+    """``warm_batch(references=...)``: no B=1 pass (the references were computed on the same canonical state), the
+    batch pass rows compared against them all the same: one differing reference makes the warm unequal."""
+
+    import contextlib
+
+    reset = lambda *args: None
+    lanes = [
+        SimpleNamespace(verify=f"v{u}", draft=f"d{u}", view=u, state=SimpleNamespace(position=SimpleNamespace(read=lambda: 0, reset=reset)))
+        for u in range(3)
+    ]  # fmt: skip
+    batch = SimpleNamespace(rows=K + 1, sampled=False, lanes=lanes)
+    released = SimpleNamespace(release_tensors=lambda: None)
+    readback = lambda token: SimpleNamespace(accepted=1, next_token=token, first_draft=6, argmaxes=list(range(K + 1)))
+    rows = [(readback(1885), [1] * (K + 1)) for _ in lanes]
+    b1_calls: list = []
+    monkeypatch.setattr(mtp_v2, "write_verify_inputs", lambda *args: None)
+    monkeypatch.setattr(mtp_v2, "forward_verify", lambda *args, **kwargs: b1_calls.append(1))
+    monkeypatch.setattr(mtp_batch, "forward_verify_batch", lambda *args, **kwargs: released)
+    monkeypatch.setattr(mtp_batch, "forward_draft_batch", lambda *args, **kwargs: None)
+    monkeypatch.setattr(mtp_batch, "read_batch_pass_rows", lambda batch_: rows)
+    monkeypatch.setattr(mtp_batch, "forward_commit_batch", lambda *args, **kwargs: None)
+    monkeypatch.setattr(mtp_batch, "spec_accept_batch_ready", lambda batch_: False)
+    monkeypatch.setattr(mtp_batch.ttnn, "synchronize_device", lambda mesh: None)
+    model = SimpleNamespace(mesh_device=None)
+    references = [mtp_batch._pass_summary(readback(1885), [1] * (K + 1), K + 1) for _ in lanes]
+    if differs:
+        references[1] = mtp_batch._pass_summary(readback(14), [1] * (K + 1), K + 1)
+    report = mtp_batch.warm_batch(
+        model, batch, paged_view=lambda view: contextlib.nullcontext(), references=(references, [])
+    )
+    assert b1_calls == [] and report["b1_reused"] is True and report["b1"] == references
+    assert report["fused_equal"] == [True, not differs, True] and report["equal"] is (not differs)
+    with pytest.raises(mtp_batch.Qwen38MTPBatchError):  # a reference per lane (and a head reference when sampled)
+        mtp_batch.warm_batch(model, batch, paged_view=lambda view: contextlib.nullcontext(), references=(references[:2], []))

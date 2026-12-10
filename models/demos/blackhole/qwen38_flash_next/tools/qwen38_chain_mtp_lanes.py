@@ -140,6 +140,25 @@ def subset_families_from_env(default: bool = True) -> bool:
     return value == "1"
 
 
+# SU3 (lab note 2026-12-10 - vllm startup su3): the families' B=1 references. "1" (default): every member lane is reset
+# to one canonical state before each family's warm (imported at P 0, its own block 1 + lane zero-filled, its verify
+# state seeded from the imported state) and its B=1 references are computed once on that state and reused by every
+# family it is in; "check": the same, and each family also recomputes its members' references and requires them
+# bitwise equal to the reused ones (a check knob, ~9 s more); "0": each family recomputes its references on the
+# lanes as the earlier warms left them (no reset; before SU3). Flat lanes always take "0".
+FAMILY_B1_ENV = "QWEN38_LANES_FAMILY_B1"
+FAMILY_B1_MODES = {"1": "reuse", "check": "check", "0": "recompute"}
+
+
+def family_b1_from_env() -> str:
+    value = os.environ.get(FAMILY_B1_ENV, "")
+    if value == "":
+        return "reuse"
+    if value not in FAMILY_B1_MODES:
+        raise ValueError(f"{FAMILY_B1_ENV} must be one of {sorted(FAMILY_B1_MODES)}, got {value!r}")
+    return FAMILY_B1_MODES[value]
+
+
 def family_trace_bytes_per_lane() -> int:
     value = os.environ.get(FAMILY_TRACE_MIB_PER_LANE_ENV, "")
     return int(value) << 20 if value else FAMILY_TRACE_BYTES_PER_LANE
@@ -801,6 +820,11 @@ class Qwen38ChainMTPLanes:
             return
         sampling = getattr(chain, "sampling", None)
         sampled = self.batch.sampled
+        b1_mode = family_b1_from_env()
+        if b1_mode != "recompute" and not (self.paged and all(lane.view is not None for lane in self.items)):
+            b1_mode = "recompute"  # flat lanes: no block to reset (SU3 covers the paged lanes only)
+        b1_report: dict[str, Any] = {"mode": b1_mode}
+        reuse = False
         try:
             for key in keys:
                 before = _dram_allocated_per_bank(mesh)
@@ -817,48 +841,139 @@ class Qwen38ChainMTPLanes:
                     family.head_roots = mtp_v2.allocate_head_roots(model, label=f"batch {key} verify head roots")
                 ttnn.synchronize_device(mesh)
                 family.state_bytes_per_bank = _dram_allocated_per_bank(mesh) - before
+            reuse = b1_mode != "recompute"
+            cached: dict[int, tuple[list[Any], Any]] = {}
+            if reuse:
+                # SU3: each lane's B=1 references once, on its canonical state (the all-lane batch's lane order)
+                begun = self.clock_ns()
+                for index, batch_lane in enumerate(self.batch.lanes):
+                    self._canonical_lanes((index,))
+                    try:
+                        passes, heads = mtp_batch.b1_references(
+                            model,
+                            [batch_lane],
+                            rows=self.batch.rows,
+                            sampled=sampled,
+                            paged_view=self._paged_view,
+                            restart=lambda batch_lane=batch_lane: mtp_batch.restart_lane(model, batch_lane),
+                        )
+                    finally:
+                        self._release_family_blocks((index,))
+                    cached[index] = (passes[0], heads[0] if sampled else None)
+                b1_report["reference_s"] = round((self.clock_ns() - begun) / 1e9, 3)
+                b1_report["reference_tokens"] = [cached[index][0][1] for index in range(self.lanes)]
             for key, family in self.families.items():
                 for moe in family.batch.moe_instances():
                     moe.prepare_host_routed()
-                for index in key:  # each family warms on freshly imported lanes, as the all-lane batch does
-                    lane = self.items[index]
-                    self._copy_into(lane, position=0)
-                    if lane.view is not None:
-                        # Its own block (1 + lane: no request is live at warm, every prefill rewrites its rows): the
-                        # all-lane batch's warm shares the null block, which holds only because its lanes' histories
-                        # are the same; a family's lanes have warmed in different families, and their passes would
-                        # write different rows into one shared block
-                        lane.view.write((1 + index,))
+                if reuse:
+                    self._canonical_lanes(key)
+                    if b1_mode == "check":
+                        # the experiment: every member's references again, on the family's canonical state
+                        try:
+                            passes, heads = mtp_batch.b1_references(
+                                model,
+                                family.batch.lanes,
+                                rows=family.batch.rows,
+                                sampled=sampled,
+                                paged_view=self._paged_view,
+                                restart=lambda batch=family.batch: [
+                                    mtp_batch.restart_lane(model, lane) for lane in batch.lanes
+                                ],
+                            )
+                        finally:
+                            self._release_family_blocks(key)
+                        agree = [
+                            passes[u] == cached[index][0]
+                            and (not sampled or mtp_batch.head_reference_equal(heads[u], cached[index][1]))
+                            for u, index in enumerate(key)
+                        ]
+                        b1_report.setdefault("check", {})["+".join(map(str, key))] = {
+                            "equal": agree,
+                            "tokens": [row[1] for row in passes],
+                        }
+                        if not all(agree):
+                            b1_report["check_equal"] = False
+                        self._canonical_lanes(key)  # the batch passes start from the canonical state again
+                    references = (
+                        [cached[index][0] for index in key],
+                        [cached[index][1] for index in key] if sampled else [],
+                    )
+                else:
+                    references = None
+                    for index in key:  # each family warms on freshly imported lanes, as the all-lane batch does
+                        lane = self.items[index]
+                        self._copy_into(lane, position=0)
+                        if lane.view is not None:
+                            # Its own block (1 + lane: no request is live at warm, every prefill rewrites its rows):
+                            # the all-lane batch's warm shares the null block, which holds only because its lanes'
+                            # histories are the same; a family's lanes have warmed in different families, and their
+                            # passes would write different rows into one shared block
+                            lane.view.write((1 + index,))
                 try:
                     family.warm = mtp_batch.warm_batch(
-                        model, family.batch, paged_view=self._paged_view, sampling=sampling
+                        model, family.batch, paged_view=self._paged_view, sampling=sampling, references=references
                     )
                 finally:
-                    for index in key:
-                        if self.items[index].view is not None:
-                            self.items[index].view.write(())
+                    self._release_family_blocks(key)
                 if not family.warm["equal"]:
                     if os.environ.get("QWEN38_MTP_BATCH_WARM_STRICT", "0") == "1":
                         raise Qwen38ChainMTPLanesError(f"batch family {key} differs from the lanes' B=1 passes: {family.warm}")
                     self._refuse_families(
-                        report, f"batch family {key} differs from the lanes' B=1 passes (warm {family.warm})"
+                        dict(report, b1=b1_report),
+                        f"batch family {key} differs from the lanes' B=1 passes (warm {family.warm})",
                     )
                     return
+            if b1_report.get("check_equal") is False:
+                # the experiment's verdict after every family (the whole table in the log): a reference that differs
+                # between families means the canonical state is not one, so the reuse would not be sound
+                if os.environ.get("QWEN38_MTP_BATCH_WARM_STRICT", "0") == "1":
+                    raise Qwen38ChainMTPLanesError(f"the families' B=1 references differ between families: {b1_report}")
+                self._refuse_families(
+                    dict(report, b1=b1_report), "the families' B=1 references differ between families (check mode)"
+                )
+                return
         except BaseException:
             self._release_families()
             raise
+        if reuse and self.paged:
+            # the families' blocks zero-filled again (nothing reads them before a prefill rewrites them; a fixed state)
+            self.model.paged_chain.copy_blocks([(qsa_paged.ZERO_FILL, 1 + index) for index in range(self.lanes)])
         for lane in self.items:  # the warms' scratch states out (as after the all-lane batch's warm)
             self._copy_into(lane, position=0)
         ttnn.synchronize_device(mesh)
         state_bytes = sum(family.state_bytes_per_bank for family in self.families.values())
         report.update(
             enabled=True,
+            b1=b1_report,
             state_bytes_per_bank=state_bytes,
             state_bytes_per_device=state_bytes * banks,
             warm_s=round((self.clock_ns() - started) / 1e9, 3),
         )
         self.family_report = report
         self.timing["families_warm_s"] = report["warm_s"]
+
+    def _canonical_lanes(self, key: Sequence[int]) -> None:
+        """SU3: lanes ``key`` (paged) to the families' canonical warm state: imported at P 0, each one's own block
+        1 + lane zero-filled (every pool, KV and index), its table that block, and its verify state seeded from the
+        imported state (:func:`mtp_v2.seed_verify_state_inplace`: GDN FIR and QSA raw histories, PLE rows, the accept
+        count), as a mode switch leaves it. The B=1 references are a function of this state alone. Measured (a3b s4,
+        check mode): without the seed a lane's reference moves with the families it warmed in (1885 then 14), with
+        it every reference of every family is bitwise one; the zero fill alone does not fix it, it fixes the
+        block's contents."""
+
+        for index in key:
+            self._copy_into(self.items[index], position=0)
+        self.model.paged_chain.copy_blocks([(qsa_paged.ZERO_FILL, 1 + index) for index in key])
+        for index in key:
+            lane = self.items[index]
+            lane.view.write((1 + index,))
+            with paged_view_of(self.model, lane.view):
+                mtp_v2.seed_verify_state_inplace(self.model, lane.state, lane.mtp.verify, position=0)
+
+    def _release_family_blocks(self, key: Sequence[int]) -> None:
+        for index in key:
+            if self.items[index].view is not None:
+                self.items[index].view.write(())
 
     def _refuse_families(self, report: dict[str, Any], reason: str) -> None:
         self._release_families()

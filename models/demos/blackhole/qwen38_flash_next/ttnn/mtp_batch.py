@@ -1417,7 +1417,67 @@ def forward_draft_batch(
 # --------------------------------------------------------------------------- the eager warm
 
 
-def warm_batch(model, batch: Qwen38TTNNMTPBatchState, *, paged_view, sampling: Any = None) -> dict[str, Any]:
+def _pass_summary(readback, lane_tokens, rows: int) -> list[Any]:
+    """One lane's pass row as the warm compares it: accept count, next token, first draft, the ``rows`` argmaxes and
+    the token lanes."""
+
+    return [readback.accepted, readback.next_token, readback.first_draft, list(readback.argmaxes[:rows]), list(lane_tokens)]
+
+
+def head_reference_equal(own, reference) -> bool:
+    """Two verify head readbacks bitwise equal (accept count, next token, argmaxes, the candidate rows' bits)."""
+
+    return (
+        own.accepted == reference.accepted
+        and own.next_token == reference.next_token
+        and tuple(own.argmaxes) == tuple(reference.argmaxes)
+        and bool(torch.equal(own.candidate_rows.view(torch.int32), reference.candidate_rows.view(torch.int32)))
+    )
+
+
+def b1_references(
+    model, lanes: Sequence[Any], *, rows: int, sampled: bool, paged_view, restart: Callable[[], None]
+) -> tuple[list[list[Any]], list[Any]]:
+    """The warm's B=1 references of ``lanes`` (batch lanes: ``state``, ``verify``, ``draft``, ``view``), lane by
+    lane: after ``restart()`` (the lanes' positions and verify inputs) the B=1 fused verify + draft, whose pass row is
+    the reference, and (``sampled``) after another ``restart()`` the B=1 verify head. Returns the pass row summaries
+    and the head readbacks (empty unless ``sampled``)."""
+
+    mesh = model.mesh_device
+    references, head_references = [], []
+    for lane in lanes:
+        restart()
+        with paged_view(lane.view):
+            output = mtp_v2.forward_verify(model, lane.verify, lane.state, catch_up=False)
+            mtp_v2.forward_draft(model, lane.verify, lane.draft, lane.state, output)
+        ttnn.synchronize_device(mesh)
+        references.append(_pass_summary(*mtp_v2.read_pass_row(lane.verify, lane.draft), rows))
+        output.release_tensors()
+        if sampled:
+            restart()
+            with paged_view(lane.view):
+                head = mtp_v2.forward_verify_head(model, lane.verify, lane.state, catch_up=False)
+            ttnn.synchronize_device(mesh)
+            head_references.append(mtp_v2.read_verify_head(head, rows=rows))
+            head.release_tensors()
+    return references, head_references
+
+
+def restart_lane(model, lane, *, position: int = 0, tokens: Sequence[int] | None = None) -> None:
+    """One lane's warm restart: its position back to ``position`` (no rotary shift) and the warm's verify tokens."""
+
+    lane.state.position.reset(int(position), 0)
+    mtp_v2.write_verify_inputs(model, lane.verify, list(WARM_TOKENS[: lane.verify.rows] if tokens is None else tokens))
+
+
+def warm_batch(
+    model,
+    batch: Qwen38TTNNMTPBatchState,
+    *,
+    paged_view,
+    sampling: Any = None,
+    references: tuple[Sequence[Any], Sequence[Any]] | None = None,
+) -> dict[str, Any]:
     """Every batch body eagerly once (program-cache misses allowed: the captures that follow may not miss), checked
     against the lanes' B=1 forms on the same states: per lane the B=1 fused verify + draft (its pass row is the
     reference), then the batch fused verify + draft (each lane's pass row must equal its reference), (sampled) the
@@ -1425,7 +1485,11 @@ def warm_batch(model, batch: Qwen38TTNNMTPBatchState, *, paged_view, sampling: A
     logits rows of its block), the greedy decisions, the tail and the draft (pass rows again equal to the references),
     and last the batch commit (scratch: nothing reads it). The lanes are imported states at P 0, each pass restarts
     from there; their states are scratch afterwards (every admission imports). Returns the comparison report;
-    ``report["equal"]`` is False on any mismatch (the caller decides whether that is fatal)."""
+    ``report["equal"]`` is False on any mismatch (the caller decides whether that is fatal).
+
+    ``references`` (SU3): the lanes' B=1 references (:func:`b1_references`' pair, in the batch's lane order) computed
+    earlier on the very state the lanes hold now (the subset families' canonical lane state); the B=1 passes are then
+    not rerun here, every batch pass is still compared against them."""
 
     rows = batch.rows
     tokens = list(WARM_TOKENS[:rows])
@@ -1439,25 +1503,21 @@ def warm_batch(model, batch: Qwen38TTNNMTPBatchState, *, paged_view, sampling: A
             mtp_v2.write_verify_inputs(model, lane.verify, tokens)
 
     def summary(readback, lane_tokens) -> list[Any]:
-        return [readback.accepted, readback.next_token, readback.first_draft, list(readback.argmaxes[:rows]), list(lane_tokens)]
+        return _pass_summary(readback, lane_tokens, rows)
 
     # the B=1 references
-    references, head_references = [], []
-    for lane in batch.lanes:
-        restart()
-        with paged_view(lane.view):
-            output = mtp_v2.forward_verify(model, lane.verify, lane.state, catch_up=False)
-            mtp_v2.forward_draft(model, lane.verify, lane.draft, lane.state, output)
-        ttnn.synchronize_device(mesh)
-        references.append(summary(*mtp_v2.read_pass_row(lane.verify, lane.draft)))
-        output.release_tensors()
-        if batch.sampled:
-            restart()
-            with paged_view(lane.view):
-                head = mtp_v2.forward_verify_head(model, lane.verify, lane.state, catch_up=False)
-            ttnn.synchronize_device(mesh)
-            head_references.append(mtp_v2.read_verify_head(head, rows=rows))
-            head.release_tensors()
+    if references is None:
+        references, head_references = b1_references(
+            model, batch.lanes, rows=rows, sampled=batch.sampled, paged_view=paged_view, restart=restart
+        )
+    else:
+        references, head_references = list(references[0]), list(references[1])
+        if len(references) != len(batch.lanes) or len(head_references) != (len(batch.lanes) if batch.sampled else 0):
+            raise Qwen38MTPBatchError(
+                f"{len(references)} pass references and {len(head_references)} head references for "
+                f"{len(batch.lanes)} lanes (sampled {batch.sampled})"
+            )
+        report["b1_reused"] = True
     report["b1"] = references
 
     restart()
@@ -1474,14 +1534,7 @@ def warm_batch(model, batch: Qwen38TTNNMTPBatchState, *, paged_view, sampling: A
         head = forward_verify_head_batch(model, batch, paged_view=paged_view)
         ttnn.synchronize_device(mesh)
         heads = read_batch_head(head, batch)
-        head_equal = []
-        for lane_head, reference in zip(heads, head_references):
-            head_equal.append(
-                lane_head.accepted == reference.accepted
-                and lane_head.next_token == reference.next_token
-                and tuple(lane_head.argmaxes) == tuple(reference.argmaxes)
-                and bool(torch.equal(lane_head.candidate_rows.view(torch.int32), reference.candidate_rows.view(torch.int32)))
-            )
+        head_equal = [head_reference_equal(lane_head, reference) for lane_head, reference in zip(heads, head_references)]
         report["head_equal"] = head_equal
         report["equal"] &= all(head_equal)
         if sampling is not None:

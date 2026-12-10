@@ -649,20 +649,22 @@ class ExpertStager:
 # ---------------------------------------------------------------- the device-side cache
 
 
-def upload_slot_tensors(mesh_device, cache, layer: int, per_card: Sequence[Sequence[int]], width: int):
-    """``(w0_w1, w2)`` weight slots of ``width`` experts per card for flat MoE layer ``layer``, slot ``j`` of card
-    ``d`` holding ``per_card[d][j]`` (the rest zero), uploaded whole from the pair cache (the warm start)."""
+FILL_THREADS = 8  # SU2: warm fill gather threads (preadv of the bank runs; each writes its own byte ranges)
+
+
+def gather_slot_hosts(mesh_device, cache, layer: int, per_card: Sequence[Sequence[int]], width: int, *, pool=None):
+    """The warm fill's host tensors ``{"w0_w1", "w2"}``: per name one ``(1, TP)`` mesh host tensor of a ``width``-expert
+    weight slot per card, slot ``j`` of card ``d`` holding ``per_card[d][j]``'s bank runs (read from the pair cache with
+    ``preadv``, on ``pool`` when given), the rest zero. Each job writes its own byte ranges, so the bytes do not depend
+    on the thread order (SU2: the same bytes as the per-slice copies into ``from_torch(zeros)`` it replaces)."""
 
     import ttnn
 
     from models.demos.blackhole.qwen38_flash_next.ttnn.bf4 import (
-        _host_tensor_bytes,
-        _readonly_bytes,
-        _stamp_expert_sharded,
+        _writable_bytes,
         expert_byte_runs,
         expert_run_bytes,
         expert_slot_shapes,
-        expert_weight_memory_configs,
         live_ring_size,
         moe_layer_key,
     )
@@ -673,33 +675,90 @@ def upload_slot_tensors(mesh_device, cache, layer: int, per_card: Sequence[Seque
     namespace, index = moe_layer_key(layer)
     record = cache.verify_layer(namespace, index)
     shapes = expert_slot_shapes(ring_size=ring, experts=width)
+    for d in range(tp_size):
+        if len(per_card[d]) > width:
+            raise ValueError(f"layer {layer} card {d}: {len(per_card[d])} experts for {width} slots")
+        for expert in per_card[d]:
+            if home_card(expert, tp_size) != d:
+                raise ValueError(f"expert {expert} is not homed on card {d}")
+    def read(job) -> None:
+        fd, view, bank, run, bank_spans = job
+        for local, (start, size) in enumerate(bank_spans):
+            at = (bank * width + local) * run
+            if os.preadv(fd, [view[at : at + size]], start) != size:
+                raise OSError(f"expert cache warm fill: short read of layer {layer} bank {bank} slot {local}")
+        # the free slots stay zero whatever the allocator gave
+        free = (bank * width + len(bank_spans)) * run
+        view[free : (bank + 1) * width * run] = bytes((bank + 1) * width * run - free)
+
+    hosts, fds, pending = {}, [], []
+    try:
+        for name in ("w0_w1", "w2"):
+            # value-initialised (zero) shards, one per mesh coordinate, no BF4 conversion of a zero tensor; the next
+            # name's allocation runs while the pool reads this one's runs
+            host = ttnn.allocate_tensor_on_host(
+                ttnn.Shape(list(shapes[name])), ttnn.bfloat4_b, ttnn.TILE_LAYOUT, mesh_device
+            )
+            hosts[name] = host
+            run = runs[name]
+            fd = os.open(cache.tensor_path(namespace, index, name), os.O_RDONLY)
+            fds.append(fd)
+            offset = int(record.files[name]["data_offset"])
+            jobs = []
+            for d in range(tp_size):
+                view = _writable_bytes(np.from_dlpack(host.host_buffer().get_shard(ttnn.MeshCoordinate(0, d))))
+                if view.numel() != ring * width * run:
+                    raise RuntimeError(f"warm fill host tensor {name}: {view.numel()} bytes, expected {ring * width * run}")
+                spans = [
+                    expert_byte_runs(
+                        int(expert), ring_size=ring, data_offset=offset, name=name, shard_experts=cache.shard_experts
+                    )
+                    for expert in per_card[d]
+                ]
+                for bank in range(ring):
+                    jobs.append((fd, memoryview(view.numpy()), bank, run, [s[bank] for s in spans]))
+            if pool is None:
+                for job in jobs:
+                    read(job)
+            else:
+                pending += [pool.submit(read, job) for job in jobs]
+        for future in pending:
+            future.result()
+    finally:
+        for future in pending:
+            future.cancel()
+        for future in pending:
+            if not future.cancelled():
+                future.exception()  # wait: no read may outlive its file descriptor
+        for fd in fds:
+            os.close(fd)
+    return hosts
+
+
+def upload_slot_tensors(mesh_device, cache, layer: int, per_card: Sequence[Sequence[int]], width: int, *, pool=None):
+    """``(w0_w1, w2)`` weight slots of ``width`` experts per card for flat MoE layer ``layer``, slot ``j`` of card
+    ``d`` holding ``per_card[d][j]`` (the rest zero), uploaded whole from the pair cache (the warm start). The host
+    bytes come from :func:`gather_slot_hosts` (on ``pool`` when given)."""
+
+    import ttnn
+
+    from models.demos.blackhole.qwen38_flash_next.ttnn.bf4 import (
+        _stamp_expert_sharded,
+        expert_slot_shapes,
+        expert_weight_memory_configs,
+        live_ring_size,
+    )
+
+    shapes = expert_slot_shapes(ring_size=live_ring_size(mesh_device), experts=width)
     configs = expert_weight_memory_configs(mesh_device, width)
+    hosts = gather_slot_hosts(mesh_device, cache, layer, per_card, width, pool=pool)
     out = []
     for name, config in (("w0_w1", configs.w0_w1), ("w2", configs.w2)):
-        source = _readonly_bytes(cache._mmap(namespace, index, name))
-        offset = int(record.files[name]["data_offset"])
-        run = runs[name]
-        hosts = []
-        for d in range(tp_size):
-            host = ttnn.from_torch(torch.zeros(shapes[name], dtype=torch.bfloat16), dtype=ttnn.bfloat4_b, layout=ttnn.TILE_LAYOUT)
-            target = _host_tensor_bytes(host)
-            if len(per_card[d]) > width:
-                raise ValueError(f"layer {layer} card {d}: {len(per_card[d])} experts for {width} slots")
-            for local, expert in enumerate(per_card[d]):
-                if home_card(expert, tp_size) != d:
-                    raise ValueError(f"expert {expert} is not homed on card {d}")
-                spans = expert_byte_runs(
-                    int(expert), ring_size=ring, data_offset=offset, name=name, shard_experts=cache.shard_experts
-                )
-                for bank, (start, size) in enumerate(spans):
-                    at = (bank * width + local) * run
-                    target[at : at + size] = source[start : start + size]
-            hosts.append(host)
         device_tensor = ttnn.allocate_tensor_on_device(
             ttnn.Shape(list(shapes[name])), ttnn.bfloat4_b, ttnn.TILE_LAYOUT, mesh_device, config
         )
         _stamp_expert_sharded(device_tensor, mesh_device)
-        ttnn.copy_host_to_device_tensor(ttnn.from_host_shards(hosts, ttnn.MeshShape(1, tp_size)), device_tensor)
+        ttnn.copy_host_to_device_tensor(hosts[name], device_tensor)
         _stamp_expert_sharded(device_tensor, mesh_device)
         out.append(device_tensor)
     return tuple(out)
@@ -805,6 +864,9 @@ class Qwen38ExpertCache:
         self.slots: dict[int, Any] = {}
         self._owned: list[Any] = [self.table]
         self.debug: dict[int, Any] = {}
+        from concurrent.futures import ThreadPoolExecutor
+
+        fill_pool = ThreadPoolExecutor(FILL_THREADS, thread_name_prefix="q38-expert-fill")
         for layer in self.layers:
             state = self.policy.layers[layer]
             per_card = [[-1] * 0 for _ in range(self.tp_size)]
@@ -814,7 +876,7 @@ class Qwen38ExpertCache:
                 if used != row[: len(used)]:
                     raise RuntimeError("the warm contents must fill the first slots")
                 per_card[d] = used
-            w0_w1, w2 = upload_slot_tensors(mesh_device, cache, layer, per_card, config.slots)
+            w0_w1, w2 = upload_slot_tensors(mesh_device, cache, layer, per_card, config.slots, pool=fill_pool)
             mapping = ttnn.from_torch(
                 expert_cache_mapping(virtual, self.tp_size),
                 device=mesh_device,
@@ -856,6 +918,7 @@ class Qwen38ExpertCache:
                 table=self.table,
                 debug=debug,
             )
+        fill_pool.shutdown()
         self._masks: dict[int, frozenset] = {}
         for layer in self.layers:
             self._set_mask(layer)

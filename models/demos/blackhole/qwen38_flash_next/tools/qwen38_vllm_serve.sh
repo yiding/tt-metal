@@ -152,6 +152,42 @@ QWEN38_MODEL="${QWEN38_MODEL:-$checkpoint_model}"
 second_model=0
 [[ "$QWEN38_MODEL" == qwen4-35b-a3b ]] && second_model=1
 
+# SU2: vLLM's get_tokenizer parses the tokenizer directory's config.json (config_format hf) before it loads the tokenizer;
+# the compatibility tokenizer's directory has none, so the parse fails, vLLM's with_retry sleeps 2 s and retries, and the
+# error is dropped: 2 s in the API server and 2 s in EngineCore (after the chain open) per launch. The view is a
+# directory of symlinks to the tokenizer's files plus a config.json whose model_type transformers knows but maps to no
+# tokenizer class (qwen3_5_moe_text), so AutoTokenizer still takes the tokenizer_config.json class (TokenizersBackend,
+# vLLM's CachedTokenizersBackend, as without a config), and a transformers_version >= 5 that skips the Mistral regex
+# check a config.json otherwise triggers. Same class, attributes, encode, decode and chat template
+# (validation/su2: tokcheck.py, tokattrs.py). A directory with its own config.json, a missing one, or a view that
+# cannot be written (no change, the 2 s stay) is used as is. QWEN38_TOKENIZER_VIEW=0 turns the view off.
+COMPAT_TOKENIZER_CONFIG='{"model_type": "qwen3_5_moe_text", "transformers_version": "5.16.1"}'
+compat_tokenizer_view() {
+    local src="$1" root key view tmp f
+    if [[ "${QWEN38_TOKENIZER_VIEW:-1}" == 0 || ! -d "$src" || -e "$src/config.json" ]]; then
+        printf '%s' "$src"
+        return
+    fi
+    src="$(realpath "$src")"
+    root="${QWEN38_CACHE_ROOT:-/data/models/qwen38-cache}/tokenizer-views"
+    key="$({ printf '%s\n%s\n' "$src" "$COMPAT_TOKENIZER_CONFIG"; ls -1A "$src"; } | sha256sum | cut -c1-16)"
+    view="$root/$(basename "$(dirname "$src")")-$key"
+    if [[ ! -e "$view/config.json" ]]; then
+        if ! mkdir -p "$root" 2>/dev/null || ! tmp="$(mktemp -d "$root/.view.XXXXXX" 2>/dev/null)"; then
+            printf '%s' "$src"
+            return
+        fi
+        for f in "$src"/* "$src"/.[!.]*; do
+            [[ -e "$f" ]] && ln -s "$f" "$tmp/$(basename "$f")"
+        done
+        printf '%s\n' "$COMPAT_TOKENIZER_CONFIG" >"$tmp/config.json"
+        chmod 755 "$tmp"
+        # atomic: a concurrent launch that renamed its view first wins, this one's copy goes
+        mv -T "$tmp" "$view" 2>/dev/null || rm -rf "$tmp"
+    fi
+    if [[ -e "$view/config.json" ]]; then printf '%s' "$view"; else printf '%s' "$src"; fi
+}
+
 MAX_MODEL_LEN=32704
 ((second_model)) && MAX_MODEL_LEN=262080 # Q2b's accepted default: the 262144 build at either expert dtype
 MAX_MODEL_LEN="${QWEN38_VLLM_MAX_MODEL_LEN:-$MAX_MODEL_LEN}" # the 2x262k launch: 262080 (step budgets follow it)
@@ -196,8 +232,10 @@ if ((second_model)); then
         *) export TT_MODEL_CLASS_OVERRIDES="${TT_MODEL_CLASS_OVERRIDES:+$TT_MODEL_CLASS_OVERRIDES,}$second_class" ;;
     esac
     # the checkpoint's compatibility tokenizer (its chat template: reasoning_effort xhigh / high / low, and
-    # enable_thinking false for off) and its tool calls (<tool_call><function=...>: vLLM's qwen3_coder parser)
-    second_args=(--tokenizer "$QWEN38_CHECKPOINT/tokenizer-compat" --tool-call-parser qwen3_coder
+    # enable_thinking false for off) and its tool calls (<tool_call><function=...>: vLLM's qwen3_coder parser), through
+    # a config view (compat_tokenizer_view)
+    compat_tokenizer="$(compat_tokenizer_view "$QWEN38_CHECKPOINT/tokenizer-compat")"
+    second_args=(--tokenizer "$compat_tokenizer" --tool-call-parser qwen3_coder
         --enable-auto-tool-choice)
 fi
 # The pinned cache (M4 W39): the streamed prefill re-uploads every offloaded MoE layer per prompt from pinned BF4
@@ -290,7 +328,7 @@ if [[ "$interleave" == 1 ]]; then
     fi
 fi
 tokenizer_kwargs=""
-((second_model)) && tokenizer_kwargs=", \"tokenizer\": \"$QWEN38_CHECKPOINT/tokenizer-compat\""
+((second_model)) && tokenizer_kwargs=", \"tokenizer\": \"$compat_tokenizer\""
 export QWEN38_VLLM_LLM_KWARGS="{\"max_model_len\": $MAX_MODEL_LEN, \"max_num_seqs\": 1, $prefix_kwargs$block_kwargs$interleave_kwargs$tokenizer_kwargs, \"additional_config\": $TT_CONFIG}"
 serve=(vllm serve "$QWEN38_CHECKPOINT" --max-model-len "$MAX_MODEL_LEN" --max-num-seqs 1 "${prefix_args[@]}"
     "${block_args[@]}" "${interleave_args[@]}" --reasoning-parser qwen3 "${second_args[@]}" --additional-config "$TT_CONFIG")

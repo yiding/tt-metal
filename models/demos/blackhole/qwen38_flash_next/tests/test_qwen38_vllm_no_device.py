@@ -1357,3 +1357,21 @@ def test_no_device_the_serve_script_takes_the_model_and_its_defaults_from_the_ch
     # an explicit length wins over the bf8 two-sequence default
     _, serve = launch(second, "--max-num-seqs", "2", "--max-model-len", "65472", QWEN38_EXPERT_DTYPE="bf8")
     assert "--max-model-len 65472" in serve
+
+    # SU2: a compatibility tokenizer directory without a config.json goes through a view (its files as symlinks plus a
+    # config.json that keeps the tokenizer_config.json class), so vLLM's config parse does not fail and retry
+    compat = tmp_path / second / "tokenizer-compat"
+    compat.mkdir()
+    for name in ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja"):
+        (compat / name).write_text(name)
+    views = tmp_path / "cache-root"
+    _, serve = launch(second, QWEN38_CACHE_ROOT=str(views))
+    view = Path(serve.split("--tokenizer ", 1)[1].split(" ", 1)[0])
+    assert view.parent == views / "tokenizer-views" and view.name.startswith(f"{second}-")
+    assert sorted(p.name for p in view.iterdir()) == ["chat_template.jinja", "config.json", "tokenizer.json", "tokenizer_config.json"]
+    assert all((view / n).resolve() == compat.resolve() / n for n in ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja"))
+    config = json.loads((view / "config.json").read_text())
+    assert config == {"model_type": "qwen3_5_moe_text", "transformers_version": "5.16.1"}
+    assert launch(second, QWEN38_CACHE_ROOT=str(views))[1] == serve  # reused
+    _, serve = launch(second, QWEN38_CACHE_ROOT=str(views), QWEN38_TOKENIZER_VIEW="0")
+    assert f"--tokenizer {compat}" in serve

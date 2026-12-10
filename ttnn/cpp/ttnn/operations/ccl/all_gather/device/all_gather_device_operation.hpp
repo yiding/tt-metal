@@ -52,6 +52,7 @@ Tensor all_gather(
     const std::optional<MemoryConfig>& memory_config,
     std::optional<uint32_t> cluster_axis,
     const std::optional<tt::tt_metal::SubDeviceId>& subdevice_id = std::nullopt,
-    const std::optional<CoreRangeSet>& sub_core_grid = std::nullopt);
+    const std::optional<CoreRangeSet>& sub_core_grid = std::nullopt,
+    const std::optional<ttnn::Tensor>& valid_pages_tensor = std::nullopt);
 
 }  // namespace ttnn::prim

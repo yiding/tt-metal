@@ -96,6 +96,10 @@ struct AllGatherParams {
 struct AllGatherInputs {
     Tensor input_tensor;
     std::optional<Tensor> persistent_output_tensor;
+    // Optional device-side length: a 1-element UINT32 interleaved tensor holding the number of leading input pages
+    // (in the input buffer's page order) each device contributes. The kernels read it at run time, so one captured
+    // trace serves every length; output pages of the pages past it are left unwritten. Multicast factory only.
+    std::optional<Tensor> valid_pages_tensor;
 };
 
 }  // namespace ttnn::operations::ccl

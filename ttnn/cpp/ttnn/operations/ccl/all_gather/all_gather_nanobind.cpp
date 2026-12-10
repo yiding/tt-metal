@@ -32,7 +32,8 @@ using AllGatherFn = ttnn::Tensor (*)(
     std::optional<uint32_t>,
     std::optional<uint32_t>,
     std::optional<uint32_t>,
-    bool);
+    bool,
+    const std::optional<ttnn::Tensor>&);
 
 void bind_all_gather(nb::module_& mod) {
     const auto* doc = R"doc(
@@ -54,6 +55,7 @@ void bind_all_gather(nb::module_& mod) {
             num_workers_per_link (int, optional): Deprecated and ignored; retained for backward compatibility. Will be removed in a future release.
             num_buffers_per_channel (int, optional): Deprecated and ignored; retained for backward compatibility. Will be removed in a future release.
             use_l1_small_for_semaphores (bool, optional): Deprecated and ignored; retained for backward compatibility. Will be removed in a future release.
+            valid_pages_tensor (ttnn.Tensor, optional): Device-side length: a 1-element UINT32 interleaved tensor on the same mesh holding the number of leading input pages (in the input buffer's page order: rows of a ROW_MAJOR tensor, tiles of a TILE one) each device contributes. The kernels read it when they run, so a captured trace can be replayed with a different length written into the tensor. Only those pages are gathered, into the positions a full gather gives them; the output pages of the input pages past the length are left unwritten. A value above the input's page count gathers every page. Needs interleaved input and output and the native (non-composite) multicast algorithm. Defaults to None (every page).
 
         Returns:
             ttnn.Tensor: The gathered tensor, with output_shape = input_shape for all the unspecified dimensions, and output_shape[dim] = input_shape[dim] * num_devices, where num_devices is the number of devices along the `cluster_axis` if specified, else the total number of devices in the mesh.
@@ -91,7 +93,8 @@ void bind_all_gather(nb::module_& mod) {
         nb::arg("chunks_per_sync") = nb::none(),
         nb::arg("num_workers_per_link") = nb::none(),
         nb::arg("num_buffers_per_channel") = nb::none(),
-        nb::arg("use_l1_small_for_semaphores") = false);
+        nb::arg("use_l1_small_for_semaphores") = false,
+        nb::arg("valid_pages_tensor") = nb::none());
 }
 
 }  // namespace ttnn::operations::ccl

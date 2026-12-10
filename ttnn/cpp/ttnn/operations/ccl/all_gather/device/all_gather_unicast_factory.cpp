@@ -57,6 +57,9 @@ tt::tt_metal::ProgramDescriptor build_unicast_descriptor_at(
     ////////////////////////////////////////////////////////////////
 
     TT_FATAL(!operation_attributes.is_true_2d(), "all_gather unicast algorithm does not support true 2D topologies");
+    TT_FATAL(
+        !tensor_args.valid_pages_tensor.has_value(),
+        "all_gather unicast algorithm does not support valid_pages_tensor (the multicast one does)");
 
     const uint32_t axis = operation_attributes.get_1d_axis();
     const auto topology = operation_attributes.axis_topology[axis];

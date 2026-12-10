@@ -212,3 +212,44 @@ private:
     uint8_t chunk_count;     // accumulated chunks not yet sent in a packet
     uint32_t start_l1_addr;  // start address of the accumulated contiguous chunks
 };
+
+// Device-side length (valid_pages_tensor, the ALL_GATHER_VALID_PAGES build): this worker's slice of the first
+// `valid_pages` input pages (clamped to the input's page count), split over the workers as the host splits the whole
+// input, and its first output coordinates by the host's formulas (all_gather_multicast_factory.cpp, "Runtime args").
+// The reader and the writer of a core derive it from the same value, so their CB traffic agrees.
+struct ValidPagesSlice {
+    uint32_t input_page_start;
+    uint32_t input_page_end;
+    uint32_t output_page_id_start;
+    uint32_t output_chunk_in_stripe_start;
+    uint32_t output_page_byte_offset_start;
+    uint32_t num_output_chunks;
+};
+
+template <
+    uint32_t output_chunks_per_stripe,
+    uint32_t output_chunks_per_page,
+    uint32_t output_chunk_size,
+    uint32_t split_factor,
+    uint32_t stripe_distance_chunks,
+    uint32_t num_workers,
+    uint32_t num_input_pages>
+inline ValidPagesSlice valid_pages_slice(uint32_t valid_pages, uint32_t worker, uint32_t device_idx) {
+    static_assert(num_workers > 0, "no workers");
+    const uint32_t live = valid_pages < num_input_pages ? valid_pages : num_input_pages;
+    const uint32_t per = live / num_workers;
+    const uint32_t rem = live % num_workers;
+    const uint32_t start = worker * per + (worker < rem ? worker : rem);
+    const uint32_t end = (worker + 1) * per + (worker + 1 < rem ? worker + 1 : rem);
+    const uint32_t local_start = start * split_factor;
+    const uint32_t s_start = (local_start / output_chunks_per_stripe) * stripe_distance_chunks +
+                             device_idx * output_chunks_per_stripe + local_start % output_chunks_per_stripe;
+    return {
+        .input_page_start = start,
+        .input_page_end = end,
+        .output_page_id_start = s_start / output_chunks_per_page,
+        .output_chunk_in_stripe_start = local_start % output_chunks_per_stripe,
+        .output_page_byte_offset_start = (s_start % output_chunks_per_page) * output_chunk_size,
+        .num_output_chunks = (end - start) * split_factor,
+    };
+}

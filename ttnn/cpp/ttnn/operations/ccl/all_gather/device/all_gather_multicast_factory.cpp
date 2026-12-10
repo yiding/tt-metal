@@ -4,7 +4,11 @@
 
 #include "all_gather_multicast_factory.hpp"
 
+#include <algorithm>
+
 #include <tt-metalium/distributed.hpp>
+#include <tt-metalium/hal.hpp>
+#include <tt-metalium/math.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
 #include <tt-metalium/program_descriptors.hpp>
 #include <tt-metalium/tensor_accessor_args.hpp>
@@ -320,6 +324,39 @@ tt::tt_metal::ProgramDescriptor build_multicast_descriptor_at(
         }}},
     });
 
+    // Optional device-side length (valid_pages_tensor): the reader reads the page count once and hands it to the
+    // writer through a one-page mailbox CB; both then re-derive this worker's slice of the live pages (the same split
+    // and output coordinates the host computes below for the full count). The completion handshake is unchanged: it
+    // counts sender workers, each of which signals after its (possibly empty) slice.
+    const bool has_valid_pages = tensor_args.valid_pages_tensor.has_value();
+    const uint32_t cb_len_id = tt::CB::c_in1;
+    // The read lands at the first len_align-aligned address of the mailbox page (len_align = the larger of the DRAM
+    // and L1 alignments), so the page holds one alignment of slack plus the tensor's aligned page.
+    const uint32_t len_align = std::max(tt::tt_metal::hal::get_dram_alignment(), tt::tt_metal::hal::get_l1_alignment());
+    uint32_t len_page_size = 0;
+    if (has_valid_pages) {
+        len_page_size =
+            len_align + tt::align(tensor_args.valid_pages_tensor->mesh_buffer().aligned_page_size(), len_align);
+        desc.cbs.push_back(tt::tt_metal::CBDescriptor{
+            .total_size = len_page_size,
+            .core_ranges = worker_core_range,
+            .format_descriptors = {{tt::tt_metal::CBFormatDescriptor{
+                .buffer_index = static_cast<uint8_t>(cb_len_id),
+                .data_format = tt::DataFormat::UInt32,
+                .page_size = len_page_size,
+            }}},
+        });
+    }
+    // Appended after the tensor-accessor args when has_valid_pages (the kernels' ALL_GATHER_VALID_PAGES block).
+    const std::vector<uint32_t> valid_pages_compile_args = {
+        cb_len_id,               // mailbox CB (reader -> writer)
+        len_align,               // the mailbox word's alignment inside the CB page
+        split_factor,            // output chunks per input page
+        stripe_distance_chunks,  // chunks per output row (all devices' stripes)
+        min_num_links,           // workers the live pages are split over
+        num_input_pages,         // the input's page count (the length is clamped to it)
+    };
+
     // KERNEL CREATION
     // Reader (covers forward directions E-line + S-rect)
     std::vector<uint32_t> reader_compile_args = {
@@ -338,6 +375,11 @@ tt::tt_metal::ProgramDescriptor build_multicast_descriptor_at(
     };
     tt::tt_metal::TensorAccessorArgs(input_tensor.buffer()).append_to(reader_compile_args);
     tt::tt_metal::TensorAccessorArgs(output_tensor.buffer()).append_to(reader_compile_args);
+    if (has_valid_pages) {
+        reader_compile_args.insert(
+            reader_compile_args.end(), valid_pages_compile_args.begin(), valid_pages_compile_args.end());
+        tt::tt_metal::TensorAccessorArgs(tensor_args.valid_pages_tensor->buffer()).append_to(reader_compile_args);
+    }
 
     // Writer (covers backward directions W-line + N-rect)
     std::vector<uint32_t> writer_compile_args = {
@@ -353,12 +395,21 @@ tt::tt_metal::ProgramDescriptor build_multicast_descriptor_at(
         do_init_barrier,                 // do_init_barrier
     };
     tt::tt_metal::TensorAccessorArgs(output_tensor.buffer()).append_to(writer_compile_args);
+    if (has_valid_pages) {
+        writer_compile_args.insert(
+            writer_compile_args.end(), valid_pages_compile_args.begin(), valid_pages_compile_args.end());
+    }
+    tt::tt_metal::KernelDescriptor::Defines valid_pages_defines;
+    if (has_valid_pages) {
+        valid_pages_defines.emplace_back("ALL_GATHER_VALID_PAGES", "1");
+    }
 
     tt::tt_metal::KernelDescriptor reader_kernel_desc;
     reader_kernel_desc.kernel_source = "ttnn/cpp/ttnn/operations/ccl/all_gather/device/kernels/multicast_reader.cpp";
     reader_kernel_desc.source_type = tt::tt_metal::KernelDescriptor::SourceType::FILE_PATH;
     reader_kernel_desc.core_ranges = worker_core_range;
     reader_kernel_desc.compile_time_args = std::move(reader_compile_args);
+    reader_kernel_desc.defines = valid_pages_defines;
     reader_kernel_desc.config = tt::tt_metal::ReaderConfigDescriptor{};
     desc.kernels.push_back(std::move(reader_kernel_desc));
 
@@ -368,6 +419,7 @@ tt::tt_metal::ProgramDescriptor build_multicast_descriptor_at(
     writer_kernel_desc.source_type = tt::tt_metal::KernelDescriptor::SourceType::FILE_PATH;
     writer_kernel_desc.core_ranges = worker_core_range;
     writer_kernel_desc.compile_time_args = std::move(writer_compile_args);
+    writer_kernel_desc.defines = valid_pages_defines;
     writer_kernel_desc.config = tt::tt_metal::WriterConfigDescriptor{};
     desc.kernels.push_back(std::move(writer_kernel_desc));
 
@@ -415,8 +467,13 @@ tt::tt_metal::ProgramDescriptor build_multicast_descriptor_at(
         // Slots 0 and 1 are tensor addresses. They are placeholders here so the fabric helper
         // can append routing words onto a uint32 vector; emplace replaces them with Buffer*.
         std::vector<uint32_t> reader_rt_args = {
-            0u,                             // input tensor address (Buffer* binding)
-            0u,                             // output tensor address (Buffer* binding)
+            0u,  // input tensor address (Buffer* binding)
+            0u,  // output tensor address (Buffer* binding)
+        };
+        if (has_valid_pages) {
+            reader_rt_args.push_back(0u);  // valid_pages tensor address (Buffer* binding)
+        }
+        reader_rt_args.insert(reader_rt_args.end(), {
             input_tile_id_start,            // input_page_id_start
             input_tile_id_end,              // input_page_id_end
             output_page_id_start,           // output page start
@@ -442,7 +499,10 @@ tt::tt_metal::ProgramDescriptor build_multicast_descriptor_at(
             e_dir,                              // rect_e_dir
             w_dir,                              // rect_w_dir
             s_dir,                              // rect_spine_dir
-        };
+        });
+        if (has_valid_pages) {
+            reader_rt_args.push_back(link);  // this worker's index among the min_num_links workers
+        }
         // Reader forward connection info: E-line (axis 1) then S-rect (axis 0).
         std::vector<tt::tt_fabric::FabricNodeId> reader_dst_nodes;
         if (e_hops > 0 && e_coord.has_value()) {
@@ -463,8 +523,16 @@ tt::tt_metal::ProgramDescriptor build_multicast_descriptor_at(
                 reader_rt_args,
                 fabric_is_2d ? tt::tt_fabric::FabricApiType::Mesh : tt::tt_fabric::FabricApiType::Linear);
         }
-        emplace_runtime_args_with_leading_buffers(
-            desc.kernels[reader_kernel_id], core, {input_tensor.buffer(), output_tensor.buffer()}, reader_rt_args);
+        if (has_valid_pages) {
+            emplace_runtime_args_with_leading_buffers(
+                desc.kernels[reader_kernel_id],
+                core,
+                {input_tensor.buffer(), output_tensor.buffer(), tensor_args.valid_pages_tensor->buffer()},
+                reader_rt_args);
+        } else {
+            emplace_runtime_args_with_leading_buffers(
+                desc.kernels[reader_kernel_id], core, {input_tensor.buffer(), output_tensor.buffer()}, reader_rt_args);
+        }
 
         std::vector<uint32_t> writer_rt_args = {
             0u,                             // output tensor address (Buffer* binding)
@@ -491,6 +559,9 @@ tt::tt_metal::ProgramDescriptor build_multicast_descriptor_at(
             w_dir,                              // rect_w_dir
             n_dir,                              // rect_spine_dir
         };
+        if (has_valid_pages) {
+            writer_rt_args.push_back(link);  // this worker's index among the min_num_links workers
+        }
         // Writer backward connections: W-line (axis 1) then N-rect (axis 0).
         std::vector<tt::tt_fabric::FabricNodeId> writer_dst_nodes;
         if (w_hops > 0 && w_coord.has_value()) {

@@ -38,6 +38,17 @@ void kernel_main() {
     constexpr bool do_init_barrier = get_compile_time_arg_val(11) != 0;
     constexpr auto input_tensor_args = TensorAccessorArgs<12>();
     constexpr auto output_tensor_args = TensorAccessorArgs<input_tensor_args.next_compile_time_args_offset()>();
+#ifdef ALL_GATHER_VALID_PAGES
+    // the device-side length block (all_gather_multicast_factory.cpp: valid_pages_compile_args + its accessor)
+    constexpr uint32_t vp_base = output_tensor_args.next_compile_time_args_offset();
+    constexpr uint32_t cb_len_id = get_compile_time_arg_val(vp_base);
+    constexpr uint32_t len_align = get_compile_time_arg_val(vp_base + 1);
+    constexpr uint32_t split_factor = get_compile_time_arg_val(vp_base + 2);
+    constexpr uint32_t stripe_distance_chunks = get_compile_time_arg_val(vp_base + 3);
+    constexpr uint32_t num_workers = get_compile_time_arg_val(vp_base + 4);
+    constexpr uint32_t num_input_pages = get_compile_time_arg_val(vp_base + 5);
+    constexpr auto valid_pages_args = TensorAccessorArgs<vp_base + 6>();
+#endif
 
     constexpr bool enable_fabric = (num_connections > 0);
     constexpr uint32_t output_page_size = output_chunks_per_page * output_chunk_size;
@@ -50,13 +61,16 @@ void kernel_main() {
     size_t arg_idx = 0;
     const address_t input_tensor_address = get_arg_val<address_t>(arg_idx++);
     const address_t output_tensor_address = get_arg_val<address_t>(arg_idx++);
-    const uint32_t input_page_id_start = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t input_page_id_end = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t output_page_id_start = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t output_chunk_in_stripe_start = get_arg_val<uint32_t>(arg_idx++);
+#ifdef ALL_GATHER_VALID_PAGES
+    const address_t valid_pages_address = get_arg_val<address_t>(arg_idx++);
+#endif
+    uint32_t input_page_id_start = get_arg_val<uint32_t>(arg_idx++);
+    uint32_t input_page_id_end = get_arg_val<uint32_t>(arg_idx++);
+    uint32_t output_page_id_start = get_arg_val<uint32_t>(arg_idx++);
+    uint32_t output_chunk_in_stripe_start = get_arg_val<uint32_t>(arg_idx++);
     const uint32_t output_page_byte_offset = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t output_page_byte_offset_start = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t num_output_chunks = get_arg_val<uint32_t>(arg_idx++);
+    uint32_t output_page_byte_offset_start = get_arg_val<uint32_t>(arg_idx++);
+    uint32_t num_output_chunks = get_arg_val<uint32_t>(arg_idx++);
     const uint32_t device_idx = get_arg_val<uint32_t>(arg_idx++);
     const address_t barrier_sem = get_arg_val<uint32_t>(arg_idx++);
     const address_t done_sem = get_arg_val<uint32_t>(arg_idx++);
@@ -75,6 +89,9 @@ void kernel_main() {
     const uint8_t rect_e_dir = get_arg_val<uint32_t>(arg_idx++);
     const uint8_t rect_w_dir = get_arg_val<uint32_t>(arg_idx++);
     const uint8_t rect_spine_dir = get_arg_val<uint32_t>(arg_idx++);
+#ifdef ALL_GATHER_VALID_PAGES
+    const uint32_t worker_idx = get_arg_val<uint32_t>(arg_idx++);
+#endif
     size_t arg_for_fab = arg_idx;
 
     auto input_tensor_accessor = TensorAccessor(input_tensor_args, input_tensor_address);
@@ -82,6 +99,41 @@ void kernel_main() {
 
     Noc noc;
     CircularBuffer cb(cb0_id);
+
+#ifdef ALL_GATHER_VALID_PAGES
+    {
+        // Read the page count (page 0 of the 1-element tensor; the host may rewrite it between trace replays), hand
+        // it to the writer through the mailbox, and clamp this worker's slice to the live pages.
+        CircularBuffer len_cb(cb_len_id);
+        len_cb.reserve_back(1);
+        const uint32_t scratch = (len_cb.get_write_ptr() + len_align - 1) & ~(len_align - 1);
+        const auto valid_pages_accessor = TensorAccessor(valid_pages_args, valid_pages_address);
+        noc.async_read(
+            valid_pages_accessor,
+            CoreLocalMem<uint32_t>(scratch),
+            valid_pages_accessor.get_aligned_page_size(),
+            {.page_id = 0},
+            {});
+        noc.async_read_barrier();
+        invalidate_l1_cache();
+        const uint32_t valid_pages = CoreLocalMem<volatile uint32_t>(scratch)[0];
+        len_cb.push_back(1);
+        const auto slice = valid_pages_slice<
+            output_chunks_per_stripe,
+            output_chunks_per_page,
+            output_chunk_size,
+            split_factor,
+            stripe_distance_chunks,
+            num_workers,
+            num_input_pages>(valid_pages, worker_idx, device_idx);
+        input_page_id_start = slice.input_page_start;
+        input_page_id_end = slice.input_page_end;
+        output_page_id_start = slice.output_page_id_start;
+        output_chunk_in_stripe_start = slice.output_chunk_in_stripe_start;
+        output_page_byte_offset_start = slice.output_page_byte_offset_start;
+        num_output_chunks = slice.num_output_chunks;
+    }
+#endif
 
     ///////////////////////////////////////////////////
     // FABRIC INIT

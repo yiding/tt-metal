@@ -85,6 +85,29 @@ void AllGatherDeviceOperation::validate_on_program_cache_miss(
             output_shape);
     }
 
+    // Constraints on the optional device-side length
+    if (tensor_args.valid_pages_tensor.has_value()) {
+        const auto& valid_pages = tensor_args.valid_pages_tensor.value();
+        TT_FATAL(
+            valid_pages.storage_type() == StorageType::DEVICE && valid_pages.is_allocated(),
+            "all_gather valid_pages_tensor must be allocated on device");
+        TT_FATAL(
+            valid_pages.device() == input_tensor.device(),
+            "all_gather valid_pages_tensor must be on the input tensor's device");
+        TT_FATAL(valid_pages.dtype() == DataType::UINT32, "all_gather valid_pages_tensor must be UINT32");
+        TT_FATAL(
+            valid_pages.logical_shape().volume() == 1,
+            "all_gather valid_pages_tensor must hold exactly 1 element, got shape {}",
+            valid_pages.logical_shape());
+        TT_FATAL(
+            !valid_pages.memory_config().is_sharded(), "all_gather valid_pages_tensor must be interleaved (DRAM or L1)");
+        TT_FATAL(
+            !input_tensor.memory_config().is_sharded() && !args.output_spec.memory_config().is_sharded() &&
+                !(tensor_args.persistent_output_tensor.has_value() &&
+                  tensor_args.persistent_output_tensor->memory_config().is_sharded()),
+            "all_gather valid_pages_tensor needs interleaved input and output tensors");
+    }
+
     // NOTE: implementation-specific constraints (row-major page alignment, tile
     // padding on the gather dim, input/output page-size ratios, concat vs multi-shard,
     // etc.) are not checked here. use_composite_all_gather() checks those and routes
@@ -269,6 +292,17 @@ AllGatherDeviceOperation::program_factory_t AllGatherDeviceOperation::select_pro
         }
     }
 
+    if (tensor_args.valid_pages_tensor.has_value()) {
+        // The device-side length is implemented by the multicast kernels only (their completion handshake counts
+        // senders, not pages, so a clamped page range needs no change to it). The heuristic above is a perf choice;
+        // the limitations that force unicast cannot be met.
+        TT_FATAL(
+            !(tt::tt_fabric::is_2d_fabric_config(args.fabric_config) && !args.is_true_2d() &&
+              !args.axis_is_straight[args.get_1d_axis()]) &&
+                args.fabric_config != tt::tt_fabric::FabricConfig::FABRIC_1D_NEIGHBOR_EXCHANGE,
+            "all_gather valid_pages_tensor needs the multicast algorithm, which this fabric topology does not allow");
+        return program_factory_t{AllGatherMulticastFactory{}};
+    }
     return use_unicast ? program_factory_t{AllGatherUnicastFactory{}} : program_factory_t{AllGatherMulticastFactory{}};
 }
 
@@ -297,7 +331,8 @@ std::tuple<AllGatherParams, AllGatherInputs> all_gather_build_operation_args(
     const std::optional<MemoryConfig>& memory_config,
     std::optional<uint32_t> cluster_axis,
     const std::optional<tt::tt_metal::SubDeviceId>& subdevice_id,
-    const std::optional<CoreRangeSet>& sub_core_grid) {
+    const std::optional<CoreRangeSet>& sub_core_grid,
+    const std::optional<ttnn::Tensor>& valid_pages_tensor) {
     // Query the machine and Fabric setup info.
     // This info is also effectively part of CCL args and hence should be in the program-cache hash,
     // so we include it in AllGatherParams.
@@ -353,7 +388,10 @@ std::tuple<AllGatherParams, AllGatherInputs> all_gather_build_operation_args(
             packet_size,
             subdevice_id,
             sub_core_grid},
-        AllGatherInputs{.input_tensor = input_tensor, .persistent_output_tensor = persistent_output_tensor}};
+        AllGatherInputs{
+            .input_tensor = input_tensor,
+            .persistent_output_tensor = persistent_output_tensor,
+            .valid_pages_tensor = valid_pages_tensor}};
 }
 
 }  // namespace ttnn::operations::ccl
@@ -367,9 +405,17 @@ Tensor all_gather(
     const std::optional<MemoryConfig>& memory_config,
     std::optional<uint32_t> cluster_axis,
     const std::optional<tt::tt_metal::SubDeviceId>& subdevice_id,
-    const std::optional<CoreRangeSet>& sub_core_grid) {
+    const std::optional<CoreRangeSet>& sub_core_grid,
+    const std::optional<ttnn::Tensor>& valid_pages_tensor) {
     auto [params, inputs] = ttnn::operations::ccl::all_gather_build_operation_args(
-        input_tensor, persistent_output_tensor, dim, memory_config, cluster_axis, subdevice_id, sub_core_grid);
+        input_tensor,
+        persistent_output_tensor,
+        dim,
+        memory_config,
+        cluster_axis,
+        subdevice_id,
+        sub_core_grid,
+        valid_pages_tensor);
     return ttnn::device_operation::launch<ttnn::operations::ccl::AllGatherDeviceOperation>(params, inputs);
 }
 

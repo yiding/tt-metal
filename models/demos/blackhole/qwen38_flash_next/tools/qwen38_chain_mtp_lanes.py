@@ -364,6 +364,10 @@ class Qwen38MTPLaneChain:
     mtp_enter = _in_lane_view(Qwen38TracedChain.mtp_enter)
     _mtp_step = _in_lane_view(Qwen38TracedChain.mtp_step)
     mtp_leave = _in_lane_view(Qwen38TracedChain.mtp_leave)
+    # SL1 F2: the D42 early next pass of the lane's own B=1 pass (a single live lane, through the lane driver)
+    mtp_prelaunch_refusal = _in_lane_view(Qwen38TracedChain.mtp_prelaunch_refusal)
+    _mtp_prelaunch = _in_lane_view(Qwen38TracedChain.mtp_prelaunch)
+    mtp_prelaunched = Qwen38TracedChain.mtp_prelaunched
     mtp_pass_fits = Qwen38TracedChain.mtp_pass_fits
     mtp_spec_device_accept = Qwen38TracedChain.mtp_spec_device_accept
     _replay = Qwen38TracedChain._replay
@@ -399,6 +403,13 @@ class Qwen38MTPLaneChain:
 
         self._home_q_source()
         return self._mtp_step(*args, **kwargs)
+
+    def mtp_prelaunch(self) -> None:
+        """SL1 F2: the lane's next B=1 pass's first part now (``Qwen38TracedChain.mtp_prelaunch`` in the lane's view),
+        after the q source move :meth:`mtp_step` makes first (its resume then moves nothing)."""
+
+        self._home_q_source()
+        self._mtp_prelaunch()
 
     def mtp_read_full_logits_rows(self) -> torch.Tensor:
         if self.full_logits_rows is not None:

@@ -52,6 +52,18 @@ def early_next_pass_from_env(environ: Any = os.environ, *, tp: int | None = None
     return tp_default_flag_from_env(EARLY_NEXT_PASS_ENV, environ, tp=tp)
 
 
+# SL1 F2 (``2026-12-11 - lanes switch traces and single-lane early pass``): the lanes adapter's early next pass when a
+# single lane is live (its own B=1 pass, through the lane driver), beside the batch pass's. Needs
+# QWEN38_EARLY_NEXT_PASS.
+LANE_EARLY_NEXT_PASS_ENV = "QWEN38_LANE_EARLY_NEXT_PASS"
+
+
+def lane_early_next_pass_from_env(environ: Any = os.environ, *, tp: int | None = None) -> bool:
+    """``QWEN38_LANE_EARLY_NEXT_PASS``: unset = on at TP2 only; ``1`` on, ``0`` off."""
+
+    return tp_default_flag_from_env(LANE_EARLY_NEXT_PASS_ENV, environ, tp=tp)
+
+
 @dataclass
 class Qwen38PendingCut:
     """A launch stopped at its first host-routed cut: ``next_index`` is the segment after it (after the shared

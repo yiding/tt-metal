@@ -149,6 +149,12 @@ class FakeMTPLanes:
         self.head_rows: dict = {}
         self.gatherless_heads = 0  # D14
         self.under_tails = 0
+        # LP1: ``families_layout`` True lays a batch head of fewer than every lane out as a Design A subset family's
+        # does (its live lanes' rows only, in lane order); False: every lane's rows (the all-lane batch, riders zero)
+        self.families_layout = False
+        self.members: tuple[int, ...] = tuple(range(lanes))
+        self.members_seen: list[tuple[int, ...]] = []
+        self.last_full = None
 
     def batch_ready(self, live: list[int]) -> bool:
         assert len(live) >= 2
@@ -193,13 +199,23 @@ class FakeMTPLanes:
             self.gatherless_heads += 1
         return halves
 
+    def head_members(self) -> tuple[int, ...]:
+        """LP1: the lanes of the last ``under_tail`` rows, in row order (``Qwen38ChainMTPLanes.head_members``)."""
+
+        return self.members
+
     def complete_batch(self, decisions: dict, *, under_tail=None) -> dict:
         live, self.pending_batch = self.pending_batch, None
         assert live is not None and set(decisions) <= set(live)
         if under_tail is not None:  # D14: the head's rows of every lane (a rider's: zeros), under the tail
-            full = torch.zeros((self.lanes * (K + 1), VOCAB_SIZE), dtype=torch.float32)
+            subset = self.families_layout and len(live) < self.lanes
+            self.members = tuple(sorted(live)) if subset else tuple(range(self.lanes))
+            self.members_seen.append(self.members)
+            full = torch.zeros((len(self.members) * (K + 1), VOCAB_SIZE), dtype=torch.float32)
             for index, rows in self.head_rows.items():
-                full[index * (K + 1) : (index + 1) * (K + 1)] = rows
+                u = self.members.index(index)
+                full[u * (K + 1) : (u + 1) * (K + 1)] = rows
+            self.last_full = full
             under_tail(full)
             self.under_tails += 1
         records = {}

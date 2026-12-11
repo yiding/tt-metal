@@ -1861,7 +1861,8 @@ class Qwen38ChainMTPLanes:
         completed from its row (``Qwen38TTNNMTPChain.complete_pass``). Returns the pass records of the decided lanes.
 
         ``under_tail`` (D14) is called with the head's fp32 ``[B * R, VOCAB]`` logits rows (:meth:`read_head_logits`,
-        on the second queue) after the tail and the draft are enqueued, so its host work runs under them."""
+        on the second queue) after the tail and the draft are enqueued, so its host work runs under them; the rows
+        are :meth:`head_members`' lanes' in that order."""
 
         pending, self.pending_batch = self.pending_batch, None
         if pending is None:
@@ -1943,6 +1944,13 @@ class Qwen38ChainMTPLanes:
         if [ranges[i][0] for i in order] != [0] + [ranges[i][1] for i in order[:-1]]:
             raise Qwen38ChainMTPLanesError(f"vocabulary ranges {ranges} are not contiguous")
         return torch.cat([parts[i] for i in order], dim=1).to(torch.float32)
+
+    def head_members(self) -> tuple[int, ...]:
+        """LP1: the lanes of :meth:`read_head_logits`' rows, in row order (each lane's ``R`` rows in turn): the last
+        batch head's family's lanes, or every lane for the all-lane batch (riders included). A subset family's rows
+        are its lanes' only, so a lane's rows sit at its position here, not at its lane index."""
+
+        return tuple(int(index) for index in self._family_parts(getattr(self, "_head_family", None))[0])
 
     def check_head_logits(self) -> None:
         """D14: :meth:`read_head_logits` against ``read_full_logits_rows`` of the same head (bitwise), once; raises on

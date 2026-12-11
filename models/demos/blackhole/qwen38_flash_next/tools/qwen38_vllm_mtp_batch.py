@@ -1474,9 +1474,18 @@ class Qwen38MTPBatchForCausalLM(Qwen38ForCausalLM):
 
         def under_tail(full: torch.Tensor) -> None:
             begun = time.perf_counter()
+            # LP1: the rows are the head's members' in member order (a subset family's lanes only), not by lane index
+            members = tuple(self.lanes.ext.head_members())
+            if tuple(full.shape[:1]) != (len(members) * rows_per_lane,):
+                raise Qwen38VLLMError(
+                    f"head logits rows {tuple(full.shape)} for members {members} at {rows_per_lane} rows each"
+                )
             for row in live:
                 lane = owners[row].lane
-                answer(row, full[lane * rows_per_lane : (lane + 1) * rows_per_lane])
+                if lane not in members:
+                    raise Qwen38VLLMError(f"lane {lane} is not in the batch head's members {members}")
+                u = members.index(lane)
+                answer(row, full[u * rows_per_lane : (u + 1) * rows_per_lane])
             self.counters["logprob_under_tail_ms"] += 1e3 * (time.perf_counter() - begun)
 
         runs = self.lanes.complete_batch(decisions, under_tail=under_tail)

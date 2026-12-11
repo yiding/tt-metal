@@ -68,11 +68,13 @@ from models.demos.blackhole.qwen38_flash_next.tools.qwen38_chat_session import (
     Qwen38ChainMTP,
     Qwen38ChatChainError,
     Qwen38TracedChain,
+    mtp_switch_traces_from_env,
 )
 from models.demos.blackhole.qwen38_flash_next.ttnn import hybrid as hybrid_module
 from models.demos.blackhole.qwen38_flash_next.ttnn import mtp_batch
 from models.demos.blackhole.qwen38_flash_next.ttnn import mtp_v2
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import mtp_spec_accept as spec_accept_module
+from models.demos.blackhole.qwen38_flash_next.ttnn import qsa as qsa_module
 from models.demos.blackhole.qwen38_flash_next.ttnn import qsa_paged
 from models.demos.blackhole.qwen38_flash_next.ttnn import early_pass
 from models.demos.blackhole.qwen38_flash_next.ttnn import segments as segments_module
@@ -96,6 +98,20 @@ LANES_TRACE_RESERVE_ENV = "QWEN38_MTP_LANES_TRACE_RESERVE_MIB"  # override of th
 # overwritten roots). Default on since D15b (user's call); 0 is main's old capture for A/B (it differs from 1 only
 # in the drafts after an overwritten head, so partitions, later logits and sampled streams move; greedy ids equal).
 LANE_DRAFT_FIX_ENV = "QWEN38_MTP_LANE_DRAFT_FIX"
+# SL1 F1 (``2026-12-11 - lanes switch traces and single-lane early pass``): each lane captures U18's mode switches
+# (seed / store per ring residue, on the lane's buffers), so a lane's pass loop enters and leaves by replaying them
+# instead of the eager ``enter_verify_mode`` / ``leave_verify_mode`` (bitwise: the same programs on the same buffers).
+# Unset: on at TP2 (QWEN38_EARLY_NEXT_PASS's style), and only where the chain captures its own (QWEN38_MTP_SWITCH_TRACES).
+# The lanes' trace reserve is unchanged: it is ~1.75x the measured lane traces, and the switches add ~1.5 MB per bank
+# per lane.
+LANE_SWITCH_TRACES_ENV = "QWEN38_LANE_SWITCH_TRACES"
+
+
+def lane_switch_traces_from_env(environ: Any = os.environ, *, tp: int | None = None) -> bool:
+    """``QWEN38_LANE_SWITCH_TRACES``: unset = on at TP2 only; ``1`` on, ``0`` off; off whenever the chain's own switch
+    traces are (``QWEN38_MTP_SWITCH_TRACES=0``)."""
+
+    return early_pass.tp_default_flag_from_env(LANE_SWITCH_TRACES_ENV, environ, tp=tp) and mtp_switch_traces_from_env()
 
 
 def lane_draft_fix_from_env(default: bool = True) -> bool:
@@ -525,7 +541,10 @@ class Qwen38MTPLaneChain:
         actual = self.state.position.read()
         if actual != position:
             raise Qwen38ChatChainError(f"lane position {actual}, the half pass says {position}")
-        mtp_v2.enter_verify_mode(model, self.state, mtp.verify, position=position, ple_context=ple_context)
+        switches = mtp.switch_traces
+        # SL1 F1: the lane's captured seed of P's ring residue (enqueued; the half pass's head follows on the same queue)
+        seed = {} if switches is None else {"seed": lambda residue: self._enqueue(switches.seed[residue])}
+        mtp_v2.enter_verify_mode(model, self.state, mtp.verify, position=position, ple_context=ple_context, **seed)
         if decide is not None or sampled:
             traces, verify_output, head_output = mtp.split_traces, mtp.split_verify_output, mtp.head_output
             decision = decide if decide is not None else mtp_v2.decide_greedy
@@ -560,6 +579,7 @@ class Qwen38ChainMTPLanes:
         batch: bool | None = None,
         clock_ns: Callable[[], int] = time.perf_counter_ns,
         draft_fix: bool | None = None,
+        switch_traces: bool | None = None,
     ) -> None:
         if isinstance(lanes, bool) or type(lanes) is not int or not 1 <= lanes <= MAX_MTP_LANES:
             raise ValueError(f"the chain's MTP lanes take 1..{MAX_MTP_LANES} lanes (D7), got {lanes!r}")
@@ -574,6 +594,8 @@ class Qwen38ChainMTPLanes:
         self.pending_batch: dict[str, Any] | None = None  # W35: a batch head awaiting vLLM's decisions
         self.prelaunched_batch: dict[str, Any] | None = None  # D42: a batch pass launched up to its first cut
         self.draft_fix = lane_draft_fix_from_env() if draft_fix is None else bool(draft_fix)  # D15
+        # SL1 F1: each lane's captured mode switches (``QWEN38_LANE_SWITCH_TRACES``)
+        self.switch_traces = lane_switch_traces_from_env() if switch_traces is None else bool(switch_traces)
         self.batch_head_roots: Any = None  # D15: the batch head's roots buffer (the fix on)
         # Design A: the subset families (B >= 3 only: at B = 2 the all-lane batch is every subset)
         self.subset_families = self.batch_enabled and lanes >= 3 and subset_families_from_env()
@@ -695,6 +717,7 @@ class Qwen38ChainMTPLanes:
         self.dram["lane_image_bytes_per_device"] = model.generic_lane_layout(chain.state).image_bytes_per_device()
         self.dram["paged"] = self.paged
         self.dram["draft_fix"] = self.draft_fix
+        self.dram["switch_traces"] = self.switch_traces
         self.timing["allocate_s"] = (self.clock_ns() - started) / 1e9
 
     def _layout_tensors(self, state, bundle: Qwen38ChainMTP) -> list[Any]:
@@ -1168,6 +1191,40 @@ class Qwen38ChainMTPLanes:
                     lambda: mtp_v2.capture_spec_accept(model, verify, head_output, **common, **q_b),
                 )
                 target.split_traces = replace(target.split_traces, verify_accept=verify_accept)
+        if self.switch_traces:
+            self._capture_lane_switches(lane, replayer, guard, recorder)
+
+    def _capture_lane_switches(self, lane: Qwen38MTPLane, replayer, guard, recorder) -> None:
+        """SL1 F1: the chain's U18 mode-switch capture (``capture_mode_switches``) on the lane's buffers, in the lane's
+        view (the hand-off inputs read the lane's page table). Their programs are the chain's (compiled by its warm's
+        switches at every residue on the same specs): the capture may not miss."""
+
+        model, target = self.model, lane.mtp
+        before = _dram_allocated_per_bank(self.mesh)
+        begun = self.clock_ns()
+        switch_inputs = qsa_module.Qwen38TTNNQSAHandoffInputs.allocate(
+            self.mesh, qsa_paged.handoff_table(getattr(model, "paged_chain", None))
+        )
+        for tensor in switch_inputs.tensors():
+            acknowledge_corruptible(tensor)
+        try:
+            switches = mtp_v2.capture_mode_switches(
+                model, lane.state, target.verify, guard=guard, cq_id=0, recorder=recorder, handoff_inputs=switch_inputs
+            )
+        except BaseException:
+            switch_inputs.deallocate()
+            raise
+        for trace in switches.ids():
+            if trace.cuts:
+                raise Qwen38ChainMTPLanesError(f"lane {lane.index} mode switch capture {trace.label} cut {len(trace.cuts)} times")
+        target.switch_traces = mtp_v2.Qwen38TTNNModeSwitchTraces(
+            seed=tuple(segments_module.Qwen38SegmentedReplay(trace, replayer) for trace in switches.seed),
+            store=tuple(segments_module.Qwen38SegmentedReplay(trace, replayer) for trace in switches.store),
+            handoff_inputs=switch_inputs,
+        )
+        lane.capture_ms["mode_switches"] = (self.clock_ns() - begun) / 1e6
+        ttnn.synchronize_device(self.mesh)
+        self.dram.setdefault("lane_switch_trace_bytes_per_bank", []).append(_dram_allocated_per_bank(self.mesh) - before)
 
     def _capture_batch(self, chain, recorder, resident_owner, *, family: Qwen38MTPBatchFamily | None = None) -> None:
         """The batch bodies (``mtp_batch.capture_batch``) as segmented traces, as the lanes' own: the all-lane batch's,
@@ -1253,8 +1310,11 @@ class Qwen38ChainMTPLanes:
             target = lane.mtp
             target.chain = None
             for handle in target.segmented_handles():
-                handle.trace.release(mesh)
+                handle.trace.release(mesh)  # SL1 F1: the switch traces' too (segmented_handles names them)
             target.traces = target.split_traces = None
+            switches, target.switch_traces = target.switch_traces, None
+            if switches is not None:
+                switches.handoff_inputs.deallocate()
             for name in ("verify_output", "split_verify_output", "split_verify_output_sampled_head", "head_output"):
                 output = getattr(target, name)
                 if output is not None and getattr(output, "active", True):

@@ -33,17 +33,23 @@ EARLY_NEXT_PASS_ENV = "QWEN38_EARLY_NEXT_PASS"
 EARLY_NEXT_PASS_TP = (2,)  # default on where it was gated (TP2); "1" turns it on at any width, "0" off
 
 
-def early_next_pass_from_env(environ: Any = os.environ, *, tp: int | None = None) -> bool:
-    """``QWEN38_EARLY_NEXT_PASS``: unset = on at TP2 only; ``1`` on, ``0`` off."""
+def tp_default_flag_from_env(name: str, environ: Any = os.environ, *, tp: int | None = None) -> bool:
+    """A switch in ``QWEN38_EARLY_NEXT_PASS``'s style: unset = on at TP2 only; ``1`` on, ``0`` off."""
 
-    value = environ.get(EARLY_NEXT_PASS_ENV, "").strip().lower()
+    value = environ.get(name, "").strip().lower()
     if value in ("", "default"):
         return (TP_SIZE if tp is None else tp) in EARLY_NEXT_PASS_TP
     if value in ("1", "true", "yes", "on"):
         return True
     if value in ("0", "false", "no", "off"):
         return False
-    raise ValueError(f"{EARLY_NEXT_PASS_ENV} must be 0 or 1, got {value!r}")
+    raise ValueError(f"{name} must be 0 or 1, got {value!r}")
+
+
+def early_next_pass_from_env(environ: Any = os.environ, *, tp: int | None = None) -> bool:
+    """``QWEN38_EARLY_NEXT_PASS``: unset = on at TP2 only; ``1`` on, ``0`` off."""
+
+    return tp_default_flag_from_env(EARLY_NEXT_PASS_ENV, environ, tp=tp)
 
 
 @dataclass

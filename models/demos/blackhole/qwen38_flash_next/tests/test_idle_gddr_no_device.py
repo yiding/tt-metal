@@ -573,3 +573,103 @@ def test_adapter_passes_the_fence_on_a_mesh_no_device(monkeypatch) -> None:
     adapter.__dict__.update(idle_clock_armable=True, idle_clock_mesh=None)
     adapter._arm_idle_clock()
     assert seen["fence"] is None  # no mesh: stage 2 refuses (controller_from_env)
+
+
+# -- the retention checksum (debug hook) --------------------------------------------------------------------------------
+
+
+def test_checksum_finds_compares_and_rotates_no_device(tmp_path, monkeypatch) -> None:
+    import torch
+
+    from models.demos.blackhole.qwen38_flash_next.tools import device_idle_checksum as ck
+
+    class FakeTensor:
+        def __init__(self, n, device=True):
+            self.data = torch.arange(n, dtype=torch.int32)
+            self.device_storage = device
+
+        def storage_type(self):
+            return "StorageType.DEVICE" if self.device_storage else "StorageType.HOST"
+
+        def is_allocated(self):
+            return True
+
+        def logical_volume(self):
+            return self.data.numel()
+
+        def element_size(self):
+            return 4
+
+        def devices(self):
+            return [0, 1]
+
+    fake_ttnn = types.SimpleNamespace(
+        Tensor=FakeTensor, get_device_tensors=lambda t: [t, t], to_torch=lambda t: t.data.clone()
+    )
+    monkeypatch.setitem(sys.modules, "ttnn", fake_ttnn)
+    holder_type = type("Holder", (), {"__module__": "models.fake"})
+    root = holder_type()
+    root.weights = [FakeTensor(1024) for _ in range(3)]
+    root.kv_pages = {"layer0": FakeTensor(512)}
+    root.expert_cache = holder_type()
+    root.expert_cache.slots = (FakeTensor(256),)
+    root.host_only = FakeTensor(64, device=False)
+    root.foreign = types.SimpleNamespace(hidden=FakeTensor(8))  # not a model object: not walked
+    found = ck.find_device_tensors(root, fake_ttnn)
+    assert [path for path, _ in found] == [
+        "root.expert_cache.slots[0]",
+        "root.kv_pages['layer0']",
+        "root.weights[0]",
+        "root.weights[1]",
+        "root.weights[2]",
+    ]
+    control = tmp_path / "mode"
+    check = ck.IdleChecksum(root, str(control), budget_mb=4096 / 2**20)  # 4 KiB per category
+    check.before()  # no control file: nothing
+    assert check.pending is None
+    control.write_text("full")
+    check.before()
+    check.after()
+    assert (check.checks, check.full_checks, check.tensors, check.mismatches) == (1, 1, 5, 0)
+    control.write_text("sample")
+    check.before()
+    assert {path for path, _, _ in check.pending} == {
+        "root.expert_cache.slots[0]", "root.kv_pages['layer0']", "root.weights[0]"
+    }
+    root.weights[0].data[7] ^= 1  # a bit flip while "asleep"
+    check.after()
+    assert check.mismatches == 1 and check.mismatch_names == ["root.weights[0]"]
+    check.before()  # rotates to the next weight
+    assert "root.weights[1]" in {path for path, _, _ in check.pending}
+    check.after()
+    assert check.mismatches == 1
+    check.max_unpacked = 1024  # 4 KiB weights unpack past the cap: skipped and counted
+    control.write_text("full")
+    check.before()
+    assert len(check.pending) == 2 and check.skipped_bytes == 3 * 4096
+
+
+def test_after_wake_hook_runs_disarmed_before_the_step_no_device() -> None:
+    log: list[str] = []
+    cards = PhyCards(log)
+    wire = FakeWire(log)
+    clock = FakeClock()
+    calls = []
+
+    def hook() -> None:
+        assert not wire.armed
+        log.append("hook")
+        if calls:
+            raise RuntimeError("hook failed")
+        calls.append(1)
+
+    ctl = idle_clock.IdleClockController(
+        cards, 2.0, clock=clock, poll_s=0.01, fence=lambda: log.append("fence"), tripwire=wire, after_wake=hook
+    )
+    for _ in range(2):
+        clock.now += 5
+        assert ctl.poll_once()
+        with ctl.step():
+            log.append("body")
+        assert log[-5:] == WAKE_ORDER + ["hook", "body"]
+    assert ctl.errors == 1 and ctl.faulted is None  # a failing debug hook is counted, never blocks the step

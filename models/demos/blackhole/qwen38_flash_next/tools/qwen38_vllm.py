@@ -1913,7 +1913,7 @@ def idle_clock_armable(mesh_device: Any) -> bool:
     return type(mesh_device).__module__.startswith("ttnn")
 
 
-def idle_gddr_fence(mesh_device: Any) -> None:
+def idle_gddr_fence(mesh_device: Any, checksum: Any = None) -> None:
     """PW3 stage 2 fence: every command queue of the mesh finished (enqueued programs, reads, writes and the PU1b
     non-blocking uploads, which go through the queues). Runs on the controller thread with the tripwire armed (the
     controller's own allowance), so no other thread can enqueue after it."""
@@ -1921,6 +1921,8 @@ def idle_gddr_fence(mesh_device: Any) -> None:
     import ttnn
 
     ttnn.synchronize_device(mesh_device)
+    if checksum is not None:  # debug (QWEN38_IDLE_CHECKSUM): the retention baseline, after the fence
+        checksum.before()
 
 
 def installed_device_tripwire() -> Any:
@@ -2072,9 +2074,15 @@ class Qwen38ForCausalLM:
             return
         self.idle_clock_armable = False
         mesh = self.__dict__.get("idle_clock_mesh")
+        checksum = None
+        if mesh is not None and device_idle_clock.gddr_from_env():
+            from models.demos.blackhole.qwen38_flash_next.tools import device_idle_checksum
+
+            checksum = device_idle_checksum.checksum_from_env(self)
         controller = device_idle_clock.controller_from_env(
-            fence=None if mesh is None else partial(idle_gddr_fence, mesh),
+            fence=None if mesh is None else partial(idle_gddr_fence, mesh, checksum),
             tripwire_factory=installed_device_tripwire,
+            after_wake=None if checksum is None else checksum.after,
         )
         if controller is None:
             return

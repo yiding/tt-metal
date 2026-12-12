@@ -228,6 +228,7 @@ class IdleClockController:
         fence: Callable[[], None] | None = None,
         tripwire: Any = None,
         arm_timeout_s: float = 0.5,
+        after_wake: Callable[[], None] | None = None,
     ) -> None:
         if idle_after_s <= 0:
             raise IdleClockError(f"idle_after_s must be > 0, got {idle_after_s}")
@@ -238,6 +239,7 @@ class IdleClockController:
         self.fence = fence
         self.tripwire = tripwire
         self.arm_timeout_s = arm_timeout_s
+        self.after_wake = after_wake  # stage 2 debug (the retention checksum): runs after the wake, before the step
         self.phy_down = False  # the PHY may be down: set before the down message is sent, cleared after a good up
         self.faulted: str | None = None
         self.cards = cards
@@ -407,6 +409,12 @@ class IdleClockController:
                 raise
             self.tripwire.disarm()
             self.events.append("disarm")
+            if self.after_wake is not None:
+                try:
+                    self.after_wake()
+                except Exception:  # a debug hook: logged and counted, never blocks the step
+                    self.errors += 1
+                    logger.exception("idle clock: the after-wake hook failed")
         else:
             self.cards.busy()  # raises before the step runs if a card does not acknowledge
         spent = time.perf_counter() - started
@@ -557,6 +565,7 @@ def controller_from_env(
     cards_factory: Callable[[], ClockCards] = KmdClockCards,
     fence: Callable[[], None] | None = None,
     tripwire_factory: Callable[[], Any] | None = None,
+    after_wake: Callable[[], None] | None = None,
 ) -> IdleClockController | None:
     """The controller ``QWEN38_IDLE_CLOCK_S`` / ``QWEN38_IDLE_GDDR`` ask for (None when off), not started. Stage 2 also
     needs the caller's fence and tripwire, and no debug service (``gddr_refusal``); without them it runs stage 1."""
@@ -576,4 +585,4 @@ def controller_from_env(
     if not gddr:
         return IdleClockController(cards_factory(), idle_after_s)
     tripwire = tripwire_factory()
-    return IdleClockController(cards_factory(), idle_after_s, fence=fence, tripwire=tripwire)
+    return IdleClockController(cards_factory(), idle_after_s, fence=fence, tripwire=tripwire, after_wake=after_wake)

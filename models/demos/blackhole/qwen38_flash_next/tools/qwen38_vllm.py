@@ -51,6 +51,8 @@ device or reads ``sys.argv`` at import. Configuration comes from the environment
 
 from __future__ import annotations
 
+import atexit
+import functools
 import logging
 import os
 import time
@@ -65,6 +67,7 @@ import torch
 from models.demos.blackhole.qwen38_flash_next import vision_splice
 from models.demos.blackhole.qwen38_flash_next.chat import TOKENIZER_SIZE, VOCAB_SIZE
 from models.demos.blackhole.qwen38_flash_next.config import DIMS, LAYER_PATTERN
+from models.demos.blackhole.qwen38_flash_next.tools import device_idle_clock
 from models.demos.blackhole.qwen38_flash_next.tools import qwen38_sampling as sampling_step
 from models.demos.blackhole.qwen38_flash_next.tools import qwen38_vllm_prefix as vllm_prefix
 from models.demos.blackhole.qwen38_flash_next.tools import qwen38_vllm_vision as vllm_vision
@@ -1886,6 +1889,74 @@ def _first(values: Any, name: str) -> int:
     return int(values[0])
 
 
+# PW2: the idle AI clock (device_idle_clock). Every model entry point the plugin calls runs inside the controller's step
+# mark (a wake first when the cards were idled); the subclasses' overrides are marked by __init_subclass__.
+IDLE_CLOCK_ENTRY_POINTS = (
+    "prefill_forward",
+    "decode_forward",
+    "propose_draft_tokens",
+    "release_request",
+    "zero_kv_cache_blocks",
+    "warmup_model_prefill",
+    "warmup_model_decode",
+)
+
+
+def idle_clock_armable(mesh_device: Any) -> bool:
+    """The controller runs only on a real mesh (the no-device suites pass stand-ins) and never under the simulator."""
+
+    if os.environ.get("TT_METAL_SIMULATOR"):
+        return False
+    return type(mesh_device).__module__.startswith("ttnn")
+
+
+def _idle_clock_marked(method: Callable[..., Any]) -> Callable[..., Any]:
+    if getattr(method, "_idle_clock_marked", False):
+        return method
+    name = method.__name__
+
+    @functools.wraps(method)
+    def marked(self: Any, *args: Any, **kwargs: Any) -> Any:
+        controller = self.__dict__.get("idle_clock")
+        outermost = self.__dict__.get("_idle_clock_depth", 0) == 0
+        self._idle_clock_depth = self.__dict__.get("_idle_clock_depth", 0) + 1
+        try:
+            if controller is None:
+                result = method(self, *args, **kwargs)
+            else:
+                controller.enter()
+                try:
+                    result = method(self, *args, **kwargs)
+                finally:
+                    controller.exit()
+        finally:
+            self._idle_clock_depth -= 1
+        if outermost:
+            if name == "warmup_model_decode":
+                self._arm_idle_clock()
+            elif name == "release_request" and controller is not None:
+                controller.log_if_changed()
+        return result
+
+    marked._idle_clock_marked = True  # type: ignore[attr-defined]
+    return marked
+
+
+def _idle_clock_stops_first(method: Callable[..., Any]) -> Callable[..., Any]:
+    """Shutdown: the controller stops (the cards awake, the thread joined) before the outermost release runs."""
+
+    if getattr(method, "_idle_clock_marked", False):
+        return method
+
+    @functools.wraps(method)
+    def stopping(self: Any, *args: Any, **kwargs: Any) -> Any:
+        self._stop_idle_clock()
+        return method(self, *args, **kwargs)
+
+    stopping._idle_clock_marked = True  # type: ignore[attr-defined]
+    return stopping
+
+
 class Qwen38ForCausalLM:
     """The vLLM adapter: one resident sequence on the traced chain (module docstring)."""
 
@@ -1956,6 +2027,36 @@ class Qwen38ForCausalLM:
         # The host vision tower (lazy: nothing loads before the first image); None: image input is off.
         self.vision_encoder = vision_encoder
         self.kv_swap = None  # M4 W19: the host swap (attach_kv_swap), on a KV connector launch
+        # PW2: the idle clock, armed after the decode warm-up on a real mesh (initialize_vllm_model sets armable)
+        self.idle_clock: device_idle_clock.IdleClockController | None = None
+        self.idle_clock_armable = False
+        self._idle_clock_depth = 0
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        for name in IDLE_CLOCK_ENTRY_POINTS:
+            if name in cls.__dict__:
+                setattr(cls, name, _idle_clock_marked(cls.__dict__[name]))
+        if "release_persistent_capture" in cls.__dict__:
+            setattr(cls, "release_persistent_capture", _idle_clock_stops_first(cls.__dict__["release_persistent_capture"]))
+
+    def _arm_idle_clock(self) -> None:
+        """Start the idle controller once the server is warm (QWEN38_IDLE_CLOCK_S; 0: off). Idempotent."""
+
+        if not self.idle_clock_armable or self.idle_clock is not None or self.closed:
+            return
+        self.idle_clock_armable = False
+        controller = device_idle_clock.controller_from_env()
+        if controller is None:
+            return
+        self.idle_clock = controller
+        atexit.register(controller.stop)
+        controller.start()
+
+    def _stop_idle_clock(self) -> None:
+        controller, self.idle_clock = self.idle_clock, None
+        if controller is not None:
+            controller.stop()
 
     # -- vLLM's text-generation protocol: inspected by the registry, never called on the TT path ----------------------
 
@@ -2158,6 +2259,7 @@ class Qwen38ForCausalLM:
             vision_encoder=vision_encoder,
             **({} if lanes is None else {"lanes": lanes}),
         )
+        model.idle_clock_armable = idle_clock_armable(mesh_device)
         if swap_devices:
             from models.demos.blackhole.qwen38_flash_next.tools.qwen38_vllm_swap import Qwen38VLLMSwap
 
@@ -2589,6 +2691,11 @@ class Qwen38ForCausalLM:
         if self.closed or getattr(self.sequence.chain, "closed", False):
             raise Qwen38ChatChainError("the chain is closed")
 
+
+for _name in IDLE_CLOCK_ENTRY_POINTS:  # the base class's own entry points (subclasses: __init_subclass__)
+    if _name in Qwen38ForCausalLM.__dict__:
+        setattr(Qwen38ForCausalLM, _name, _idle_clock_marked(Qwen38ForCausalLM.__dict__[_name]))
+Qwen38ForCausalLM.release_persistent_capture = _idle_clock_stops_first(Qwen38ForCausalLM.release_persistent_capture)
 
 # Images (VS5): vLLM's Qwen3-VL processor with this port's caps; a no-op without vLLM (the no-device suites).
 vllm_vision.register_multimodal(Qwen38ForCausalLM)

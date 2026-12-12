@@ -3016,7 +3016,7 @@ class Qwen38TracedChain:
                 chain_mtp.long_chunk_extension = mtp_v2.Qwen38TTNNMTPChunkExtension.allocate(
                     model, verify, long_chunk_state, base=chain_mtp.chunk_extension, slab_rows=slab_rows
                 )
-                if eager and slab_states and hybrid_module.mtp_whole_slab_from_env():
+                if eager and slab_states:
                     # The streamed prefill's whole-slab MTP form: the MTP layer's chunk state at each slab form's
                     # rows (a few MB: QSA kept rows, a slab MoE instance on the slab state's combine buffer); its
                     # transients fit the slab working set the backbone layers before it already use.
@@ -3515,7 +3515,7 @@ class Qwen38TracedChain:
             set_misses_allowed(False)
             chain.misses_forbidden = True
             # the overlap reads the readbacks on the second queue (the streamed prefill's upload queue: idle in decode)
-            read_cq = streamed_prefill_cq if streamed_prefill_cq and hybrid_module.decode_overlap_from_env() else None
+            read_cq = streamed_prefill_cq if streamed_prefill_cq else None
             recorder = segments_module.Qwen38SegmentRecorder(
                 mesh, cq_id=0, overlap=read_cq is not None, clock_ns=clock_ns
             )

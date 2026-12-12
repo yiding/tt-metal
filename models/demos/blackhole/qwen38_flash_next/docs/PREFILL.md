@@ -141,8 +141,7 @@ call.
 With `--mtp` the MTP layer's rows run inside the slab body as ROWS / 128 slices of the 128-row form, so its KV rows
 land where the 128-row chunks would write them. On the two-card (TP1 / TP2) chain's layer-major streamed prefill the
 MTP layer runs after layer 47 over the whole slab in one pass instead (its chunk state at each slab form's rows, on
-the slab state's token row and combine buffer; bitwise the slices' KV and index rows up to the prompt end);
-`QWEN38_MTP_WHOLE_SLAB=0` restores the slices.
+the slab state's token row and combine buffer; bitwise the slices' KV and index rows up to the prompt end).
 
 At start, before any slab state:
 

@@ -12,8 +12,8 @@ overrides it: a count (the lowest-numbered layers), ``all``, ``none``, or an exp
 
 With MTP drafting (U6) the MTP layer's MoE (flat MoE layer 48, ``bf4.moe_layer_number("mtp", 0)``) joins the map: it
 runs ``k`` times per pass (the alignment rows and the ``k - 1`` draft rows) besides every decode step and prefill
-chunk, so it takes the first resident slot of the budget (``QWEN38_RESIDENT_MTP_EXPERTS=0`` offloads it to the CPU);
-the backbone layers fill the rest. The backbone override above names backbone layers only.
+chunk, so it takes the first resident slot of the budget (it is offloaded to the CPU only when not even one layer
+fits); the backbone layers fill the rest. The backbone override above names backbone layers only.
 
 ``Qwen38HybridExperts`` is the builder's ``expert_backend`` at TP1 / TP2 and the layers' shared ``expert_streamer``
 (``layer(index, namespace=)``, the EP4 streamers' contract). TP4 keeps its EP4 BF4 cache (the validated release path).
@@ -45,9 +45,8 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import TP_SIZE, Qwe
 from models.demos.blackhole.qwen38_flash_next.ttnn.moe import Qwen38HostRoutedExperts
 
 BACKBONE_MOE_LAYERS = DIMS.layers
-# U6 (MTP): the MTP layer's flat MoE number (backbone 0..47, MTP 48) and its residency switch.
+# U6 (MTP): the MTP layer's flat MoE number (backbone 0..47, MTP 48).
 MTP_MOE_LAYER = BACKBONE_MOE_LAYERS
-RESIDENT_MTP_ENV = "QWEN38_RESIDENT_MTP_EXPERTS"
 EXPERT_GROUPS = DIMS.expert_groups
 EXPERT_GROUP_EXPERTS = EXPERT_GROUP_SIZE
 # One 128-expert group's BF4 bytes per device on an 8-bank die (first model: w0_w1 235,929,600 + w2 117,964,800 =
@@ -61,9 +60,6 @@ CPU_THREADS_ENV = "QWEN38_CPU_MOE_THREADS"
 DECODE_ENV = "QWEN38_HYBRID_DECODE"
 DECODE_MODES = ("traced", "eager")
 TRACE_RESERVE_ENV = "QWEN38_HYBRID_TRACE_RESERVE_MIB"
-# The traced decode's overlap of each offloaded layer's shared expert with the host's read and routed sum (needs a
-# second command queue for the reads): "1" (default) or "0".
-DECODE_OVERLAP_ENV = "QWEN38_HYBRID_DECODE_OVERLAP"
 # The traced decode chain's 32- and 128-row prefill chunks as segmented traces too (the short prompts' pass-major
 # prefill, below the streamed prefill's threshold): "1" (default) or "0" (eager chunk bodies).
 CHUNK_TRACES_ENV = "QWEN38_HYBRID_CHUNK_TRACES"
@@ -202,13 +198,13 @@ def plan_residency(
     tp_size: int = TP_SIZE,
     layers: int = BACKBONE_MOE_LAYERS,
     mtp: bool = False,
-    mtp_resident: bool | None = None,
+    mtp_resident: bool = True,
 ) -> Qwen38ExpertResidencyPlan:
     """The lowest-numbered layers that fit ``free - state still to allocate - decode traces - workspace - 2 streaming
     slots``, or the override (refused when it does not fit the free DRAM less the workspace and the traces).
 
     ``mtp`` (U6): the MTP layer (flat 48) joins the map and takes the budget's first slot unless ``mtp_resident`` is
-    False (default: ``QWEN38_RESIDENT_MTP_EXPERTS``, else resident); it is offloaded when not even one layer fits."""
+    False (default: resident); it is offloaded when not even one layer fits."""
 
     if workspace_bytes_per_device is None:
         workspace_bytes_per_device = workspace_bytes_from_env()
@@ -217,8 +213,6 @@ def plan_residency(
     kept = unallocated_state_bytes_per_device + trace_bytes_per_device + workspace_bytes_per_device
     budget = max(0, free_bytes_per_device - kept - slots)
     budget_layers = min(layers + int(mtp), budget // layer_bytes)
-    if mtp_resident is None:
-        mtp_resident = mtp_resident_from_env()
     mtp_resident = bool(mtp and mtp_resident and budget_layers >= 1)
     if override is None:
         resident = tuple(range(min(layers, budget_layers - int(mtp_resident))))
@@ -235,7 +229,7 @@ def plan_residency(
                 f"{len(resident) * layer_bytes} B per device, {hard_limit} B are free beyond the workspace "
                 f"({free_bytes_per_device} free, {unallocated_state_bytes_per_device} state to allocate, "
                 f"{trace_bytes_per_device} decode traces, {workspace_bytes_per_device} workspace)"
-                + (" with the MTP layer resident (QWEN38_RESIDENT_MTP_EXPERTS=0 offloads it)" if mtp_part else "")
+                + (" with the MTP layer resident" if mtp_part else "")
             )
     offloaded = tuple(layer for layer in range(layers) if layer not in resident)
     return Qwen38ExpertResidencyPlan(
@@ -254,18 +248,6 @@ def plan_residency(
     )
 
 
-def mtp_resident_from_env() -> bool:
-    """``QWEN38_RESIDENT_MTP_EXPERTS``: ``0`` offloads the MTP layer's MoE to the CPU; unset or ``1`` keeps it resident
-    when the budget holds a layer."""
-
-    value = os.environ.get(RESIDENT_MTP_ENV)
-    if value is None or not value.strip():
-        return True
-    if value.strip() not in {"0", "1"}:
-        raise ValueError(f"{RESIDENT_MTP_ENV} must be 0 or 1, got {value!r}")
-    return value.strip() == "1"
-
-
 def decode_traced_from_env() -> bool:
     """``QWEN38_HYBRID_DECODE``: ``traced`` (default) or ``eager``."""
 
@@ -273,28 +255,6 @@ def decode_traced_from_env() -> bool:
     if value not in DECODE_MODES:
         raise ValueError(f"{DECODE_ENV} must be one of {DECODE_MODES}, got {value!r}")
     return value == "traced"
-
-
-def decode_overlap_from_env() -> bool:
-    """``QWEN38_HYBRID_DECODE_OVERLAP``: ``1`` (default) or ``0``."""
-
-    value = (os.environ.get(DECODE_OVERLAP_ENV) or "1").strip()
-    if value not in ("0", "1"):
-        raise ValueError(f"{DECODE_OVERLAP_ENV} must be 0 or 1, got {value!r}")
-    return value == "1"
-
-
-# The streamed prefill's MTP rows of a slab in one pass of the MTP layer (the 128-row twin's whole-slab form,
-# mtp_v2.Qwen38TTNNMTPChunkExtension.allocate_slab_layer_states, allocated by the chat chain beside the slab states):
-# "1" (default) or "0" (the slab form's 128-row slices, U6's form).
-MTP_WHOLE_SLAB_ENV = "QWEN38_MTP_WHOLE_SLAB"
-
-
-def mtp_whole_slab_from_env() -> bool:
-    value = os.environ.get(MTP_WHOLE_SLAB_ENV, "1").strip()
-    if value not in ("0", "1"):
-        raise ValueError(f"{MTP_WHOLE_SLAB_ENV} must be 0 or 1, got {value!r}")
-    return value == "1"
 
 
 def chunk_traces_from_env() -> bool:
@@ -799,8 +759,6 @@ def streamer_mesh_contract(streamer) -> Qwen38MeshContract:
 
 __all__ = [
     "MTP_MOE_LAYER",
-    "RESIDENT_MTP_ENV",
-    "mtp_resident_from_env",
     "mtp_trace_reserve_bytes_per_device",
     "DECODE_ENV",
     "CHUNK_TRACE_RESERVE_BYTES_PER_DEVICE",
@@ -818,7 +776,6 @@ __all__ = [
     "Qwen38HybridExperts",
     "Qwen38HybridRoutedCPU",
     "chunk_traces_from_env",
-    "decode_overlap_from_env",
     "decode_traced_from_env",
     "dram_free_bytes_per_device",
     "expert_layer_bytes_per_device",

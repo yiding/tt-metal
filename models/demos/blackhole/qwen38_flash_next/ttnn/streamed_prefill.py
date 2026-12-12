@@ -34,7 +34,7 @@ layer 47: per pass, its rows on that pass's layer-47 residual rows with the toke
 rule: the prompt shifted by one, then ``following_token``; the padded tail pads them), the 32-row extension for the
 32-row passes, the 128-row twin for the 128-row passes and, for a slab, the twin's whole-slab form (one pass of the
 MTP layer over the slab on the slab state's buffers, U10; bitwise the slices up to the prompt end) when the chain
-allocated it (``QWEN38_MTP_WHOLE_SLAB``, default on), else its slab form (128-row slices).  Its MoE
+allocated it (the eager chain with slab states), else its slab form (128-row slices).  Its MoE
 (flat MoE layer 48) is resident or streamed like any other layer; the hand-off includes the MTP layer's.
 
 Entry point for the session (TP != 4): :class:`Qwen38StreamedPrefill` -- the chunked driver's constructor and ``run``

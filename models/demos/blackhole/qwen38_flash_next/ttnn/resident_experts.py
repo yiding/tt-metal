@@ -47,8 +47,6 @@ def offload_requests(environ=None) -> tuple[str, ...]:
     layers = (environ.get(hybrid.RESIDENT_LAYERS_ENV) or "").strip().lower()
     if layers and layers != "all":
         found.append(f"{hybrid.RESIDENT_LAYERS_ENV}={layers}")
-    if (environ.get(hybrid.RESIDENT_MTP_ENV) or "").strip() == "0":
-        found.append(f"{hybrid.RESIDENT_MTP_ENV}=0")
     cache = _expert_cache_requested(environ)
     if cache is not None:
         found.append(cache)

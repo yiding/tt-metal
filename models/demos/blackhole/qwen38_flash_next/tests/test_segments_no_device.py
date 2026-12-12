@@ -902,7 +902,7 @@ def test_residency_budget_keeps_the_decode_trace_reserve(monkeypatch) -> None:
     monkeypatch.delenv(hybrid.DECODE_ENV, raising=False)
     monkeypatch.delenv(hybrid.TRACE_RESERVE_ENV, raising=False)
     monkeypatch.delenv(hybrid.CHUNK_TRACES_ENV, raising=False)
-    assert hybrid.decode_traced_from_env() and hybrid.chunk_traces_from_env() and hybrid.decode_overlap_from_env()
+    assert hybrid.decode_traced_from_env() and hybrid.chunk_traces_from_env()
     decode, chunks = hybrid.DECODE_TRACE_RESERVE_BYTES_PER_DEVICE[2], hybrid.CHUNK_TRACE_RESERVE_BYTES_PER_DEVICE[2]
     assert hybrid.trace_reserve_bytes_per_device(2) == decode + chunks and decode > 0 and chunks > 0
     assert hybrid.trace_reserve_bytes_per_device(2, chunks=False) == decode

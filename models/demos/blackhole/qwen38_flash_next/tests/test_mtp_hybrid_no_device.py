@@ -73,16 +73,6 @@ def test_a_backbone_override_keeps_the_mtp_layer_and_counts_it_against_the_hard_
         )
 
 
-def test_the_mtp_residency_switch(monkeypatch) -> None:
-    monkeypatch.delenv(hybrid.RESIDENT_MTP_ENV, raising=False)
-    assert hybrid.mtp_resident_from_env() is True
-    monkeypatch.setenv(hybrid.RESIDENT_MTP_ENV, "0")
-    assert hybrid.mtp_resident_from_env() is False
-    monkeypatch.setenv(hybrid.RESIDENT_MTP_ENV, "yes")
-    with pytest.raises(ValueError):
-        hybrid.mtp_resident_from_env()
-
-
 class _ResidentSet:
     def __init__(self) -> None:
         self.entered: list[tuple[str, int]] = []

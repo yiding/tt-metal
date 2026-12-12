@@ -4,7 +4,7 @@
 """The MTP layer's rows of a streamed-prefill slab, whole-slab form vs 128-row slices, on hardware (U10).
 
 Opens the chat chain as the TP1 / TP2 server does with MTP (``--mtp 4``, sampling with the split verify, streamed
-prefill with its slab forms, segmented decode traces). With ``QWEN38_MTP_WHOLE_SLAB=1`` (default) the chain holds the
+prefill with its slab forms, segmented decode traces). The chain holds the
 128-row twin's whole-slab MTP states; this tool switches a prompt between the two forms on the same chain by hiding
 them (``slices``: the U6 form, 128-row slices; ``whole``: one pass of the MTP layer per slab).
 

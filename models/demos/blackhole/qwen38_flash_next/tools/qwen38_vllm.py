@@ -1913,6 +1913,26 @@ def idle_clock_armable(mesh_device: Any) -> bool:
     return type(mesh_device).__module__.startswith("ttnn")
 
 
+def idle_gddr_fence(mesh_device: Any) -> None:
+    """PW3 stage 2 fence: every command queue of the mesh finished (enqueued programs, reads, writes and the PU1b
+    non-blocking uploads, which go through the queues). Runs on the controller thread with the tripwire armed (the
+    controller's own allowance), so no other thread can enqueue after it."""
+
+    import ttnn
+
+    ttnn.synchronize_device(mesh_device)
+
+
+def installed_device_tripwire() -> Any:
+    import ttnn
+
+    from models.demos.blackhole.qwen38_flash_next.tools.device_tripwire import DeviceTripwire
+
+    tripwire = DeviceTripwire()
+    tripwire.install(ttnn)
+    return tripwire
+
+
 def _idle_clock_marked(method: Callable[..., Any]) -> Callable[..., Any]:
     if getattr(method, "_idle_clock_marked", False):
         return method
@@ -2034,6 +2054,7 @@ class Qwen38ForCausalLM:
         # PW2: the idle clock, armed after the decode warm-up on a real mesh (initialize_vllm_model sets armable)
         self.idle_clock: device_idle_clock.IdleClockController | None = None
         self.idle_clock_armable = False
+        self.idle_clock_mesh: Any = None
         self._idle_clock_depth = 0
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
@@ -2050,7 +2071,11 @@ class Qwen38ForCausalLM:
         if not self.idle_clock_armable or self.idle_clock is not None or self.closed:
             return
         self.idle_clock_armable = False
-        controller = device_idle_clock.controller_from_env()
+        mesh = self.__dict__.get("idle_clock_mesh")
+        controller = device_idle_clock.controller_from_env(
+            fence=None if mesh is None else partial(idle_gddr_fence, mesh),
+            tripwire_factory=installed_device_tripwire,
+        )
         if controller is None:
             return
         self.idle_clock = controller
@@ -2264,6 +2289,7 @@ class Qwen38ForCausalLM:
             **({} if lanes is None else {"lanes": lanes}),
         )
         model.idle_clock_armable = idle_clock_armable(mesh_device)
+        model.idle_clock_mesh = mesh_device  # PW3: the stage 2 fence synchronizes every command queue of this mesh
         if swap_devices:
             from models.demos.blackhole.qwen38_flash_next.tools.qwen38_vllm_swap import Qwen38VLLMSwap
 

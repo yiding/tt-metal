@@ -213,7 +213,8 @@ def test_kmd_cards_send_only_clock_messages_no_device() -> None:
     for message in (0x33, 0x21, 0x35):  # forced clock, power setting, anything else: refused before any ioctl
         with pytest.raises(idle_clock.IdleClockError):
             cards._send(-1, message)
-    assert set(idle_clock._ALLOWED_MESSAGES) == {0x52, 0x54}
+    # PW3 added the two exact GDDR PHY words (test_idle_gddr_no_device checks their bits)
+    assert set(idle_clock._ALLOWED_MESSAGES) == {0x52, 0x54, 0x221, 0x20221}
 
 
 # -- the adapter hooks -----------------------------------------------------------------------------------------------
@@ -270,7 +271,7 @@ def scripted(monkeypatch, armable: bool = True):
     log: list[str] = []
     made: list[idle_clock.IdleClockController] = []
 
-    def from_env():
+    def from_env(**kwargs):  # PW3: the adapter also passes the stage 2 fence and tripwire factory
         ctl = idle_clock.IdleClockController(FakeCards(log), 2.0, clock=FakeClock(), poll_s=60.0)
         made.append(ctl)
         return ctl

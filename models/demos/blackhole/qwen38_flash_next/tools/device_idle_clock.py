@@ -19,10 +19,27 @@ A device enqueue therefore never follows an idle without a wake in between. Work
 device while idled (expert uploads, PLE, vision) still runs, at the 800 MHz floor.
 
 Switch: ``QWEN38_IDLE_CLOCK_S`` (seconds of no model call before idling; default 30, 0 turns the controller off).
+
+Stage 2 (PW3, ``QWEN38_IDLE_GDDR=1``, default off; needs the idle clock on): the GDDR PHY is powered down too while
+idled. No device DRAM access may happen while the PHY is down (an access may hang the cards until a host-side PCIe
+reset), so the guarantee is structural:
+
+- idle, under the controller lock with no step inside: the :mod:`device_tripwire` is armed (from then on every ttnn
+  call in the process that could reach a device raises, except the controller's own), the fence runs (the adapter's:
+  ``ttnn.synchronize_device`` on every command queue of the mesh), the clock goes to long idle (0x54), then the PHY
+  goes down (``POWER_SETTING`` with the validity count covering AICLK and MRISC-PHY only, AICLK left at 0: never the
+  Tensix bit);
+- wake, in the step path before the step runs: PHY up (the acknowledgement must come back with status 0 and within
+  :data:`PHY_UP_MAX_S`), clock busy (0x52), the tripwire disarmed; any failure faults the controller: the step raises
+  and every later step raises too (the cards' memory state is unknown; nothing is retried).
+
+``POWER_SETTING`` acknowledges 0 even when the memory firmware did not take the message (the firmware handler ignores
+the MRISC result), so a slow acknowledgement (the firmware's busy wait on the memory RISC) counts as a failure.
 """
 
 from __future__ import annotations
 
+import collections
 import contextlib
 import fcntl
 import glob
@@ -46,11 +63,47 @@ _SMC_ARGSZ = struct.calcsize(_SMC_STRUCT)
 # tt-system-firmware include/tenstorrent/smc_msg.h (v19.17.1)
 AICLK_GO_BUSY = 0x52
 AICLK_GO_LONG_IDLE = 0x54
-_ALLOWED_MESSAGES = (AICLK_GO_BUSY, AICLK_GO_LONG_IDLE)
+# POWER_SETTING (0x21): word0 = 0x21 | (valid count << 8) | (flags << 16); the firmware applies the domains whose index is
+# below the count, in bh_power.h order AICLK (0), MRISC PHY (1), TENSIX (2), L2CPU (3). Count 2 with AICLK 0 (the
+# driver's own aggregate already has the AICLK bit clear): the PHY bit only changes. The two exact words are the only
+# POWER_SETTING words this module can send.
+POWER_SETTING = 0x21
+GDDR_PHY_DOWN = POWER_SETTING | (2 << 8)  # 0x00000221: MRISC PHY off, AICLK flag 0
+GDDR_PHY_UP = POWER_SETTING | (2 << 8) | (0b10 << 16)  # 0x00020221: MRISC PHY on, AICLK flag 0
+_ALLOWED_MESSAGES = (AICLK_GO_BUSY, AICLK_GO_LONG_IDLE, GDDR_PHY_DOWN, GDDR_PHY_UP)
+IDLE_GDDR_ENV = "QWEN38_IDLE_GDDR"
+PHY_UP_MAX_S = 0.5  # slower than this: the firmware may have dropped the message (module docstring)
+PHY_TIMEOUT_S = 3.0
+# debug services whose threads may read device memory on their own: stage 2 refuses to run with them on
+_DEBUG_ENV_PREFIXES = ("TT_METAL_WATCHER", "TT_METAL_DPRINT", "TT_METAL_DEVICE_PROFILER", "TT_METAL_PROFILER")
 
 
 class IdleClockError(RuntimeError):
     pass
+
+
+def gddr_from_env(environ: Any = None) -> bool:
+    """``QWEN38_IDLE_GDDR``: 1 asks for stage 2 (default 0)."""
+
+    raw = (os.environ if environ is None else environ).get(IDLE_GDDR_ENV, "").strip()
+    if raw in ("", "0"):
+        return False
+    if raw == "1":
+        return True
+    raise IdleClockError(f"{IDLE_GDDR_ENV} must be 0 or 1, got {raw!r}")
+
+
+def gddr_refusal(environ: Any = None) -> str | None:
+    """Why stage 2 cannot run in this process (None: it can): a debug service whose own thread may read device memory
+    while the PHY is down (inspector RPC server, watcher, device print, device profiler)."""
+
+    environ = os.environ if environ is None else environ
+    if environ.get("TT_METAL_INSPECTOR_RPC", "").strip() != "0":
+        return "TT_METAL_INSPECTOR_RPC is not 0 (the inspector RPC server thread)"
+    for name, value in environ.items():
+        if name.startswith(_DEBUG_ENV_PREFIXES) and value.strip() not in ("", "0"):
+            return f"{name} is set"
+    return None
 
 
 def idle_after_from_env(environ: Any = None) -> float:
@@ -76,6 +129,12 @@ class ClockCards(Protocol):
     def close(self) -> None: ...
 
 
+class PhyCards(ClockCards, Protocol):
+    def phy_down(self) -> Any: ...
+
+    def phy_up(self) -> Any: ...
+
+
 class KmdClockCards:
     """Every ``/dev/tenstorrent/N`` node, opened non-exclusive and power-neutral; sends the two clock messages through
     the driver and waits for each card's reply (status 0) before returning."""
@@ -95,9 +154,10 @@ class KmdClockCards:
             self.close()
             raise
 
-    def _send(self, fd: int, message: int) -> int:
+    def _send(self, fd: int, message: int, timeout_s: float | None = None) -> int:
         if message not in _ALLOWED_MESSAGES:
-            raise IdleClockError(f"message {message:#x} is not a clock-only message")
+            raise IdleClockError(f"message {message:#x} is not an allowed clock / PHY message")
+        timeout_s = self.timeout_s if timeout_s is None else timeout_s
         words = [message] + [0] * 7
         fcntl.ioctl(fd, _IOC_SMC_MSG, bytearray(struct.pack(_SMC_STRUCT, _SMC_ARGSZ, _SMC_POST, 0, 0, *words)), True)
         started = time.monotonic()
@@ -106,8 +166,8 @@ class KmdClockCards:
             try:
                 fcntl.ioctl(fd, _IOC_SMC_MSG, reply, True)
             except BlockingIOError:
-                if time.monotonic() - started > self.timeout_s:
-                    raise IdleClockError(f"no firmware reply to {message:#x} in {self.timeout_s} s") from None
+                if time.monotonic() - started > timeout_s:
+                    raise IdleClockError(f"no firmware reply to {message:#x} in {timeout_s} s") from None
                 time.sleep(0.0001)
                 continue
             return struct.unpack(_SMC_STRUCT, reply)[4] & 0xFF
@@ -122,6 +182,27 @@ class KmdClockCards:
 
     def idle(self) -> None:
         self._all(AICLK_GO_LONG_IDLE)
+
+    def _phy(self, message: int) -> list[float]:
+        """One PHY word to every card, one after the other; each reply must be status 0 within the slow limit."""
+
+        elapsed = []
+        for fd, path in zip(self.fds, self.paths):
+            started = time.monotonic()
+            status = self._send(fd, message, PHY_TIMEOUT_S)
+            spent = time.monotonic() - started
+            elapsed.append(spent)
+            if status:
+                raise IdleClockError(f"PHY message {message:#x}: firmware status {status} on {path}")
+            if spent > PHY_UP_MAX_S:
+                raise IdleClockError(f"PHY message {message:#x}: reply after {1e3 * spent:.0f} ms on {path}")
+        return elapsed
+
+    def phy_down(self) -> list[float]:
+        return self._phy(GDDR_PHY_DOWN)
+
+    def phy_up(self) -> list[float]:
+        return self._phy(GDDR_PHY_UP)
 
     def close(self) -> None:
         fds, self.fds = self.fds, []
@@ -144,9 +225,21 @@ class IdleClockController:
         *,
         clock: Callable[[], float] = time.monotonic,
         poll_s: float | None = None,
+        fence: Callable[[], None] | None = None,
+        tripwire: Any = None,
+        arm_timeout_s: float = 0.5,
     ) -> None:
         if idle_after_s <= 0:
             raise IdleClockError(f"idle_after_s must be > 0, got {idle_after_s}")
+        if (fence is None) != (tripwire is None):
+            raise IdleClockError("stage 2 needs both the fence and the tripwire")
+        # stage 2 (GDDR PHY down while idled): on with a fence and a tripwire (module docstring)
+        self.gddr = fence is not None
+        self.fence = fence
+        self.tripwire = tripwire
+        self.arm_timeout_s = arm_timeout_s
+        self.phy_down = False  # the PHY may be down: set before the down message is sent, cleared after a good up
+        self.faulted: str | None = None
         self.cards = cards
         self.idle_after_s = float(idle_after_s)
         self.clock = clock
@@ -173,6 +266,14 @@ class IdleClockController:
         self.mark_s = 0.0  # entry + exit bookkeeping, wakes excluded
         self.errors = 0
         self.logged = (0, 0)
+        self.phy_downs = 0
+        self.phy_ups = 0
+        self.phy_up_s = 0.0
+        self.phy_up_max_s = 0.0
+        self.fence_s = 0.0
+        self.fence_max_s = 0.0
+        self.arm_skips = 0  # idles skipped because a thread stayed inside a ttnn call (retried at the next poll)
+        self.events: collections.deque[str] = collections.deque(maxlen=256)  # device-facing actions, in order
 
     # -- lifecycle ----------------------------------------------------------------------------------------------------
 
@@ -183,7 +284,11 @@ class IdleClockController:
             self.last_activity = self.clock()
             self.thread = threading.Thread(target=self._run, name="idle-clock", daemon=True)
             self.thread.start()
-        logger.info("idle clock: on, long idle after %.1f s with no model call", self.idle_after_s)
+        logger.info(
+            "idle clock: on, long idle after %.1f s with no model call%s",
+            self.idle_after_s,
+            "; stage 2: GDDR PHY down while idled" if self.gddr else "",
+        )
 
     def stop(self) -> None:
         """Stop the thread and park the cards at long idle, then close the driver handles. Idempotent.
@@ -204,6 +309,14 @@ class IdleClockController:
             if self.stopped:
                 return
             self.stopped = True
+            if self.gddr and self.phy_down and self.faulted is None:
+                # the PHY comes back up at stop, so whatever runs after (UMD's close, the chain close) finds memory up
+                try:
+                    self._phy_up_locked()
+                except Exception:
+                    logger.critical("idle clock: PHY up at stop failed; device calls stay refused", exc_info=True)
+            if self.gddr and self.faulted is None and not self.phy_down:
+                self.tripwire.uninstall()
             if not self.idled:
                 try:
                     self.cards.idle()
@@ -237,7 +350,13 @@ class IdleClockController:
             self.lock_wait_s += wait
             self.lock_wait_max_s = max(self.lock_wait_max_s, wait)
             self.marks += 1
-            if self.idled and not self.stopped:
+            if self.faulted is not None:
+                raise IdleClockError(f"idle clock faulted ({self.faulted}); no device work until the cards are checked")
+            if self.gddr and self.phy_down:  # stopped included: the step must not run with memory down
+                started = time.perf_counter()
+                self._wake_locked()
+                woke = time.perf_counter() - started
+            elif self.idled and not self.stopped:
                 started = time.perf_counter()
                 self._wake_locked()
                 woke = time.perf_counter() - started
@@ -256,9 +375,40 @@ class IdleClockController:
 
     # -- the idle side ------------------------------------------------------------------------------------------------
 
+    def _fault(self, why: str) -> None:
+        self.faulted = why
+        self.errors += 1
+        logger.critical("idle clock: FAULT: %s; every later step raises, device calls stay refused", why)
+
+    def _phy_up_locked(self) -> None:
+        started = time.perf_counter()
+        try:
+            self.events.append("phy_up")
+            self.cards.phy_up()
+        except Exception as error:
+            self._fault(f"PHY up failed: {error}")
+            raise IdleClockError(f"PHY up failed: {error}") from error
+        spent = time.perf_counter() - started
+        self.phy_down = False
+        self.phy_ups += 1
+        self.phy_up_s += spent
+        self.phy_up_max_s = max(self.phy_up_max_s, spent)
+
     def _wake_locked(self) -> None:
         started = time.perf_counter()
-        self.cards.busy()  # raises before the step runs if a card does not acknowledge
+        if self.gddr:
+            if self.phy_down:
+                self._phy_up_locked()  # memory first; raises (faulted) before anything else
+            try:
+                self.events.append("busy")
+                self.cards.busy()
+            except Exception as error:
+                self._fault(f"go busy after the PHY wake failed: {error}")
+                raise
+            self.tripwire.disarm()
+            self.events.append("disarm")
+        else:
+            self.cards.busy()  # raises before the step runs if a card does not acknowledge
         spent = time.perf_counter() - started
         self.idled = False
         self.wakes += 1
@@ -276,6 +426,8 @@ class IdleClockController:
                 return False
             if self.clock() - self.last_activity < self.idle_after_s:
                 return False
+            if self.gddr:
+                return self._idle_gddr_locked()
             started = time.perf_counter()
             try:
                 self.cards.idle()
@@ -295,6 +447,57 @@ class IdleClockController:
             self.idles += 1
             self.idled_since = self.clock()
             return True
+
+    def _idle_gddr_locked(self) -> bool:
+        """Stage 2 idle (lock held, no step inside): arm, fence, long idle, PHY down. Any failure before the PHY
+        message leaves the PHY up and the cards awake (disarmed; retried at the next poll)."""
+
+        if self.faulted is not None:
+            return False
+        started = time.perf_counter()
+        self.events.append("arm")
+        if not self.tripwire.arm(self.arm_timeout_s):
+            self.arm_skips += 1
+            self.events.append("arm_skip")
+            logger.warning("idle clock: a thread stayed inside a ttnn call; idle skipped")
+            return False
+        try:
+            fenced = time.perf_counter()
+            self.events.append("fence")
+            with self.tripwire.allowed():
+                self.fence()
+            spent = time.perf_counter() - fenced
+            self.fence_s += spent
+            self.fence_max_s = max(self.fence_max_s, spent)
+            self.events.append("idle")
+            self.cards.idle()
+        except Exception:
+            # the PHY is untouched (up): the cards are counted idled so the next step sends go busy
+            self.tripwire.disarm()
+            self.errors += 1
+            self.idled = True
+            self.idled_since = self.clock()
+            logger.exception("idle clock: fence or long idle failed; the PHY stays up")
+            return False
+        self.idled = True
+        self.idles += 1
+        self.idled_since = self.clock()
+        self.tripwire.release_arming_thread()  # from here this thread is checked like any other
+        self.phy_down = True  # before the message: a failed or partial send still needs the up before any step
+        self.events.append("phy_down")
+        try:
+            self.cards.phy_down()
+        except Exception:
+            self.errors += 1
+            logger.exception("idle clock: PHY down failed; the next step sends PHY up first")
+            return True
+        self.phy_downs += 1
+        spent = time.perf_counter() - started
+        self.idle_s += spent
+        self.idle_max_s = max(self.idle_max_s, spent)
+        if spent > 0.05:
+            logger.warning("idle clock: stage 2 idle took %.1f ms", 1e3 * spent)
+        return True
 
     def _run(self) -> None:
         while not self.stop_event.wait(self.poll_s):
@@ -323,6 +526,21 @@ class IdleClockController:
             "mark_us_mean": round(1e6 * self.mark_s / marks, 3),
             "lock_wait_us_mean": round(1e6 * self.lock_wait_s / marks, 3),
             "lock_wait_ms_max": round(1e3 * self.lock_wait_max_s, 3),
+            **(
+                {
+                    "gddr": True,
+                    "faulted": self.faulted,
+                    "phy_downs": self.phy_downs,
+                    "phy_ups": self.phy_ups,
+                    "phy_up_ms_mean": round(1e3 * self.phy_up_s / max(self.phy_ups, 1), 3),
+                    "phy_up_ms_max": round(1e3 * self.phy_up_max_s, 3),
+                    "fence_ms_max": round(1e3 * self.fence_max_s, 3),
+                    "arm_skips": self.arm_skips,
+                    **self.tripwire.summary(),
+                }
+                if self.gddr
+                else {}
+            ),
         }
 
     def log_if_changed(self) -> None:
@@ -335,12 +553,27 @@ class IdleClockController:
 
 
 def controller_from_env(
-    environ: Any = None, cards_factory: Callable[[], ClockCards] = KmdClockCards
+    environ: Any = None,
+    cards_factory: Callable[[], ClockCards] = KmdClockCards,
+    fence: Callable[[], None] | None = None,
+    tripwire_factory: Callable[[], Any] | None = None,
 ) -> IdleClockController | None:
-    """The controller ``QWEN38_IDLE_CLOCK_S`` asks for (None when off), not started."""
+    """The controller ``QWEN38_IDLE_CLOCK_S`` / ``QWEN38_IDLE_GDDR`` ask for (None when off), not started. Stage 2 also
+    needs the caller's fence and tripwire, and no debug service (``gddr_refusal``); without them it runs stage 1."""
 
     idle_after_s = idle_after_from_env(environ)
+    gddr = gddr_from_env(environ)
     if idle_after_s == 0:
-        logger.info("idle clock: off (%s=0)", IDLE_CLOCK_ENV)
+        logger.info("idle clock: off (%s=0)%s", IDLE_CLOCK_ENV, f"; {IDLE_GDDR_ENV}=1 ignored" if gddr else "")
         return None
-    return IdleClockController(cards_factory(), idle_after_s)
+    if gddr:
+        refusal = gddr_refusal(environ)
+        if refusal is None and (fence is None or tripwire_factory is None):
+            refusal = "no fence / tripwire on this path"
+        if refusal is not None:
+            logger.warning("idle clock: stage 2 (%s=1) refused: %s; stage 1 only", IDLE_GDDR_ENV, refusal)
+            gddr = False
+    if not gddr:
+        return IdleClockController(cards_factory(), idle_after_s)
+    tripwire = tripwire_factory()
+    return IdleClockController(cards_factory(), idle_after_s, fence=fence, tripwire=tripwire)

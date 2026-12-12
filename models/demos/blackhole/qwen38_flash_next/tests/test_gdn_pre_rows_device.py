@@ -92,10 +92,6 @@ def test_gdn_pre_fused_bitwise(mesh_device, projected_rows, tile_rows, row_base,
             b_cores = os.environ.get("QWEN38_GDN_PRE_TEST_B_CORES") if mode == "fused" else None
             _run(mode, projected, history, taps, constants, outputs, rows=rows, row_base=row_base, tile_rows=tile_rows,
                  group_b_cores=int(b_cores) if b_cores else None)
-            if os.environ.get("QWEN38_GDN_PRE_DEFINES_DEV"):  # dev ablations: outputs are garbage, timing only
-                ttnn.synchronize_device(mesh_device)
-                results[mode] = None
-                continue
             results[mode] = [download_replica(t) for t in outputs]
             if os.environ.get("QWEN38_GDN_PRE_TIMING") == "1":
                 # QWEN38_GDN_PRE_B_CORES="20,30": also time these group B core counts (a work-split sweep)
@@ -116,8 +112,6 @@ def test_gdn_pre_fused_bitwise(mesh_device, projected_rows, tile_rows, row_base,
                         f"launch, {elapsed * 1e3 * 2048 / tile_rows:.3f} ms per 2048 rows",
                         flush=True,
                     )
-        if results["fused"] is None:
-            return
         for label, chain, fused in zip(LABELS, results["chain"], results["fused"]):
             assert chain.shape == fused.shape, label
             same = torch.equal(chain.contiguous().view(torch.int16 if chain.dtype == torch.bfloat16 else torch.int32),

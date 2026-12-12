@@ -14,7 +14,6 @@ because its outputs select experts and blocks; call sites ask for it with ``exac
 from __future__ import annotations
 
 import math
-import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
@@ -335,9 +334,9 @@ def slab_linear_l1_bytes(config, *, activation_tile_bytes: int, weight_tile_byte
 # ``tuned_row_group_config`` minimises padded per-core M x (0.6 + 0.3 / M block + 2.6 / K block) (T11's fit of the TP2
 # GDN in-projection's times) over M blocks of 2..8 tiles and the K blocks (divisors of K, at most the linear's cap)
 # whose per-core CB estimate fits ``SLAB_L1_BUDGET_BYTES``; grid columns and every N field stay the config's.
-# QWEN38_DENSE_PROJ_TUNED=0 keeps main's configs for every row-group linear (QWEN38_GDN_PROJ_TUNED=0: the GDN's only).
-DENSE_PROJ_TUNED_ENV = "QWEN38_DENSE_PROJ_TUNED"
-ROW_GROUP_TUNED = os.environ.get(DENSE_PROJ_TUNED_ENV, "1") != "0"
+# ROW_GROUP_TUNED = False (a module attribute, for tests) keeps main's configs for every row-group linear
+# (gdn.ROW_GROUP_PROJECTION_TUNED = False: the GDN's only).
+ROW_GROUP_TUNED = True
 ROW_GROUP_M_BLOCKS = range(2, 9)
 
 

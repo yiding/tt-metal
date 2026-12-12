@@ -677,7 +677,7 @@ def test_qk_form_kernels_share_the_cb_indices_and_the_compute_kernel():
         assert 'get_named_compile_time_arg_val("role")' in (KERNELS / source).read_text()
 
 
-def test_qk_form_builder_and_the_switch(monkeypatch):
+def test_qk_form_builder_and_the_default():
     # run_qk is the q/k lanes form at one lane (G4)
     assert "return run_qk_lanes(projected, [history], taps, constants, norm, [recurrent], [prefix], out, plan)" in (
         inspect.getsource(module.run_qk)
@@ -688,14 +688,8 @@ def test_qk_form_builder_and_the_switch(monkeypatch):
     assert "for sem in (0, QK_K_SEM, QK_Q_SEM)" in source and '"verify_rows" if lanes == 1' in source
     assert "outputs=((out, 3), *((p, 1) for p in prefixes))" in source
     run_source = inspect.getsource(module.run)
-    assert "qk_from_env() if qk is None else qk" in run_source and "return run_qk(" in run_source
-    monkeypatch.delenv(module.QK_ENV, raising=False)
-    assert module.qk_from_env() is True
-    monkeypatch.setenv(module.QK_ENV, "0")
-    assert module.qk_from_env() is False
-    monkeypatch.setenv(module.QK_ENV, "maybe")
-    with pytest.raises(ValueError):
-        module.qk_from_env()
+    assert "if qk and split == SPLIT" in run_source and "return run_qk(" in run_source
+    assert inspect.signature(module.run).parameters["qk"].default is True
 
 
 @pytest.mark.parametrize("heads, qk_heads, per_head", [(24, 8, 1), (16, 8, 2), (12, 4, 2)])

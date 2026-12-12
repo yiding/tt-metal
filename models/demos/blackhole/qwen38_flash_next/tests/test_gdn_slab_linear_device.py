@@ -2,9 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """The slab in-projection's column blocks (``gdn._slab_linear``, TP1 / TP2) sliced straight from the resident
-DRAM-width-sharded weight (W33, ``SLAB_LINEAR_SLICE_SHARDED``) against the blocks of its interleaved copy (the chain
-before W33), bitwise, in the projection's dtypes and both bank layouts (one and two readers per bank); then the whole
-``_slab_linear`` both ways on a 2048-row activation.
+DRAM-width-sharded weight (W33) against the blocks of its interleaved copy (the chain before W33), bitwise, in the
+projection's dtypes and both bank layouts (one and two readers per bank); then the whole ``_slab_linear`` on a
+2048-row activation against the same block linears on the interleaved copy's blocks.
 
 Run (hardware, under /data/tools/tt-hw):
     QWEN38_TP=2 QWEN38_FUSED_DEVICE_TEST=1 pytest models/demos/blackhole/qwen38_flash_next/tests/test_gdn_slab_linear_device.py
@@ -70,7 +70,6 @@ def test_slab_linear_blocks_from_the_sharded_weight(mesh_device, dtype, readers)
             assert_tensors_equal(a, b, f"TP{TP_SIZE} {dtype} readers {readers} block {start}:{end} device {device}")
         ttnn.deallocate(chain)
         ttnn.deallocate(direct)
-    ttnn.deallocate(interleaved)
 
     if dtype == ttnn.bfloat8_b and readers == 1:
         rows = 2048
@@ -90,13 +89,24 @@ def test_slab_linear_blocks_from_the_sharded_weight(mesh_device, dtype, readers)
             fp32_dest_acc_en=True,
             packer_l1_acc=False,
         )
-        outputs = {}
-        for sliced in (False, True):
-            gdn.SLAB_LINEAR_SLICE_SHARDED = sliced
-            outputs[sliced] = gdn._slab_linear(dense, activation, weight, rows, K, N, compute_kernel_config=config)
-        gdn.SLAB_LINEAR_SLICE_SHARDED = True
-        for device, (a, b) in enumerate(zip(_bits(outputs[True]), _bits(outputs[False]))):
+        got = gdn._slab_linear(dense, activation, weight, rows, K, N, compute_kernel_config=config)
+        parts = []
+        for start, end in blocks:
+            block = ttnn.slice(interleaved, (0, 0, 0, start), (1, 1, K, end), memory_config=dram)
+            parts.append(
+                ttnn.linear(
+                    activation,
+                    block,
+                    memory_config=dram,
+                    program_config=dense.program_config(rows, K, end - start),
+                    compute_kernel_config=config,
+                )
+            )
+            ttnn.deallocate(block)
+        want = ttnn.concat(parts, dim=3, memory_config=dram)
+        for device, (a, b) in enumerate(zip(_bits(got), _bits(want))):
             assert_tensors_equal(a, b, f"TP{TP_SIZE} slab linear device {device}")
-        for tensor in (*outputs.values(), activation):
+        for tensor in (got, want, *parts, activation):
             ttnn.deallocate(tensor)
+    ttnn.deallocate(interleaved)
     ttnn.deallocate(weight)

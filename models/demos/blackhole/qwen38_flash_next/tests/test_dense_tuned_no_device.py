@@ -3,7 +3,7 @@
 
 """T13 without a device: ``prefill_dense.tuned_row_group_config`` (the row-group linears' K / M blocks) changes only
 ``in0_block_w``, the M block and the per-core M of a row group's config, fits the slab L1 budget, never ranks worse than
-main's config, and is off for a slab's rows and under ``QWEN38_DENSE_PROJ_TUNED=0``; the modules' call sites take it.
+main's config, and is off for a slab's rows and with ``ROW_GROUP_TUNED`` off; the modules' call sites take it.
 The bitwise argument (fp32 DEST, no packer L1 acc: exact K-block reloads) is checked on the device by
 validation/dense-t13 probes; here the compute configs the call sites run are checked for those two flags."""
 
@@ -92,13 +92,9 @@ def test_tuned_is_off_for_slabs_and_by_switch(monkeypatch) -> None:
     )
 
 
-def test_switch_env_name() -> None:
-    assert pd.DENSE_PROJ_TUNED_ENV == "QWEN38_DENSE_PROJ_TUNED"
-
-
 @pytest.mark.parametrize("rows", range(2176, 16385, 128))
 def test_gdn_projections_take_the_shared_rule(monkeypatch, rows) -> None:
-    """GDN's T11 configs are the shared helper's at caps 20 / 32 (and main's config with QWEN38_GDN_PROJ_TUNED=0)."""
+    """GDN's T11 configs are the shared helper's at caps 20 / 32 (and main's config with ROW_GROUP_PROJECTION_TUNED off)."""
 
     monkeypatch.setattr(pd, "ROW_GROUP_TUNED", True)
     monkeypatch.setattr(gdn, "ROW_GROUP_PROJECTION_TUNED", True)

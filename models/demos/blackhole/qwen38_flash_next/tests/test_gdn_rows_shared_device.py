@@ -6,7 +6,7 @@ out-projection and one reduce-scatter over the lane-major tile, each lane's veri
 against each lane's own ``forward_rows(..., full_tile=True)`` on the same inputs and states, with checkpoint layer 0:
 the output rows, every prefix state, the landed q|k|v, then the commit's recurrent state and FIR history, bitwise.
 Q6: at 2, 3 and 4 lanes (the MTP batch serves 2..4), with G4's one q/k lanes launch (TP2 default) and with G2's
-per-lane scans (``QWEN38_GDN_ROWS_LANES_QK=0``).
+per-lane scans (the shared body's fallback when ``gdn_rows_scan.shared_qk_plan`` gives no placement).
 
 Run:  QWEN38_FUSED_DEVICE_TEST=1 QWEN38_TP=2 pytest models/demos/blackhole/qwen38_flash_next/tests/test_gdn_rows_shared_device.py
 """
@@ -155,7 +155,8 @@ def _equal(got, want, label):
 @pytest.mark.parametrize("lanes", [2, 3, 4])
 @pytest.mark.parametrize("rows", [5, 2])
 def test_gdn_rows_shared_is_the_lanes_alone(tp_harness, monkeypatch, rows, lanes, lanes_qk):
-    monkeypatch.setenv(fused.gdn_rows_scan.LANES_QK_ENV, lanes_qk)
+    if lanes_qk == "0":
+        monkeypatch.setattr(fused.gdn_rows_scan, "shared_qk_plan", lambda mesh, lanes, rows: None)
     layer = _Layer(tp_harness, rows, lanes)
     hidden, recurrent, history = _inputs(rows, 5200 + rows + 100 * (lanes - 2), lanes)
     want = layer.per_lane(hidden, recurrent, history)

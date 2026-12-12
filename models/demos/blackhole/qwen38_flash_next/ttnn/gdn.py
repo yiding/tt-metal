@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import functools
 import math
-import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -292,16 +291,16 @@ def rows_scratch_memory_config(tile_rows: int):
 # block outputs concatenated.
 SLAB_LINEAR_MAX_COLUMNS = 4160
 # The column blocks are sliced from the resident sharded weight itself (W33; tests/test_gdn_slab_linear_device.py: the
-# blocks and the projection bitwise the interleaved copy's); QWEN38_SLAB_LINEAR_COPY=1 restores the copy.
-SLAB_LINEAR_SLICE_SHARDED = os.environ.get("QWEN38_SLAB_LINEAR_COPY") != "1"
+# blocks and the projection bitwise the interleaved copy's).
 
 
 # T11: the row-group in/out-projection configs, now ``prefill_dense.tuned_row_group_config`` (T13: shared by every
 # row-group linear; the bitwise argument and the cost model are there) with K-block caps 20 (in) / 32 (out). TP2 16384
-# rows: in-projection 4.84 -> 3.66 ms, out-projection 1.92 -> 1.41 ms. QWEN38_GDN_PROJ_TUNED=0 keeps main's configs
-# for the GDN only, QWEN38_DENSE_PROJ_TUNED=0 for every row-group linear.
+# rows: in-projection 4.84 -> 3.66 ms, out-projection 1.92 -> 1.41 ms. ROW_GROUP_PROJECTION_TUNED = False (a module
+# attribute, for tests) keeps main's configs for the GDN only, prefill_dense.ROW_GROUP_TUNED = False for every
+# row-group linear.
 ROW_GROUP_PROJECTION_K_CAP = {"in": 20, "out": 32}
-ROW_GROUP_PROJECTION_TUNED = os.environ.get("QWEN38_GDN_PROJ_TUNED", "1") != "0"
+ROW_GROUP_PROJECTION_TUNED = True
 
 
 def tuned_row_group_config(mesh_device, config, rows: int, k: int, *, which: str, weight_dtype):
@@ -345,26 +344,21 @@ def _slab_linear(prefill_dense, activation, weight, rows: int, k: int, n: int, *
     dram = ttnn.DRAM_MEMORY_CONFIG
     # W33: each column block sliced from the resident DRAM-sharded weight straight into an interleaved block (the same
     # tiles as slicing an interleaved copy, without the whole-weight copy per call)
-    weight_interleaved = weight if SLAB_LINEAR_SLICE_SHARDED else ttnn.to_memory_config(weight, dram)
     outputs = []
-    try:
-        for start, end in blocks:
-            block = ttnn.slice(weight_interleaved, (0, 0, 0, start), (1, 1, k, end), memory_config=dram)
-            try:
-                outputs.append(
-                    ttnn.linear(
-                        activation,
-                        block,
-                        memory_config=dram,
-                        program_config=prefill_dense.program_config(rows, k, end - start),
-                        compute_kernel_config=compute_kernel_config,
-                    )
+    for start, end in blocks:
+        block = ttnn.slice(weight, (0, 0, 0, start), (1, 1, k, end), memory_config=dram)
+        try:
+            outputs.append(
+                ttnn.linear(
+                    activation,
+                    block,
+                    memory_config=dram,
+                    program_config=prefill_dense.program_config(rows, k, end - start),
+                    compute_kernel_config=compute_kernel_config,
                 )
-            finally:
-                _deallocate(block)
-    finally:
-        if weight_interleaved is not weight:
-            _deallocate(weight_interleaved)
+            )
+        finally:
+            _deallocate(block)
     output = ttnn.concat(outputs, dim=3, memory_config=dram)
     _deallocate(*outputs)
     return output
@@ -3619,9 +3613,9 @@ class Qwen38TTNNGDN:
 
     def rows_shared_admits(self, lanes) -> bool:
         """Whether :meth:`forward_rows_shared` serves the lanes' ``(state, rows_state)``: two or more lanes, each on the
-        verify-rows fold with one row count, and ``QWEN38_GDN_ROWS_SHARED`` on (the default)."""
+        verify-rows fold with one row count."""
 
-        if len(lanes) < 2 or not fused.gdn_rows_scan.shared_from_env():
+        if len(lanes) < 2:
             return False
         for state, rows_state in lanes:
             self._validate_state(state)

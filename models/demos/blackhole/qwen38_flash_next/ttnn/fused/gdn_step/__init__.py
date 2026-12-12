@@ -100,20 +100,8 @@ QK_GATHER_SEM = 1  # the q/k-core form's split read-out gather (its semaphore 0 
 # arrivals counted on semaphores 2 / 3
 SHARE_V_SEM, SHARE_Z_SEM = 2, 3
 CB_VOWN, CB_ZOWN = 29, 31
-SHARE_ENV = "QWEN38_GDN_STEP_SHARE"
 # the classic program's named args for the q/k form's gather / sharing (unused there)
 NO_SHARE = {"gather_sem": 0, "share": 1, "share_v_sem": 0, "share_z_sem": 0}
-
-
-def share_from_env() -> bool:
-    """``QWEN38_GDN_STEP_SHARE=0`` keeps every lane's value core convolving and gating all its v / z tiles; default on."""
-
-    value = os.environ.get(SHARE_ENV, "").strip().lower()
-    if value in ("", "1", "on", "true", "yes"):
-        return True
-    if value in ("0", "off", "false", "no"):
-        return False
-    raise ValueError(f"{SHARE_ENV} must be 0 or 1, got {value!r}")
 QK_FP32_COPY_CBS = (*FP32_COPY_CBS, CB_SIGZ)
 
 
@@ -162,20 +150,6 @@ def split_from_env() -> int | None:
     return int(value)
 
 
-QK_ENV = "QWEN38_GDN_STEP_QK"
-
-
-def qk_cores_from_env() -> bool:
-    """``QWEN38_GDN_STEP_QK=0`` keeps every item's q/k work on its own core (the pre-W36 program); default on."""
-
-    value = os.environ.get(QK_ENV, "").strip().lower()
-    if value in ("", "1", "on", "true", "yes"):
-        return True
-    if value in ("0", "off", "false", "no"):
-        return False
-    raise ValueError(f"{QK_ENV} must be 0 or 1, got {value!r}")
-
-
 def qk_cores_fit(rows: int, heads: int, qk_heads: int, cores: int) -> bool:
     """The q/k-core form (W36) places one core per (lane, value head) and one per (qk head, q or k) (D4: one q/k core
     serves every lane, its tile holding all lanes' rows)."""
@@ -211,7 +185,7 @@ def run(
     out,
     *,
     split: int | None = None,
-    qk: bool | None = None,
+    qk: bool = True,
     qk_split: int | None = None,
 ):
     """The program on explicit tensors (local shapes, one tile row), for the H value heads of ``recurrent`` (the
@@ -226,7 +200,7 @@ def run(
     whole, the state update, read-out and gated output of its columns, and the parts gather the read-out tiles for the
     gated norm's statistic. Every output tile's arithmetic is the S = 1 program's (bitwise).
 
-    ``qk`` (W36; default ``QWEN38_GDN_STEP_QK``, on): with no split asked for and when it fits the grid
+    ``qk`` (W36; default on; ``False`` keeps every item's q/k work on its own core): with no split asked for and when it fits the grid
     (:func:`qk_cores_fit`), the q/k-core form: each qk head's q and k conv + l2 norm run once, on two cores of their
     own (D4: once for all lanes, whose rows share the tile), and are sent to the cores of its value heads (3 per qk head
     and lane), which keep the v conv, the gates, the state update and the gated norm. Each value's arithmetic is the
@@ -259,14 +233,12 @@ def run(
     grid = mesh.compute_with_storage_grid_size()
     if split is None:
         split = split_from_env()
-    if split is None and qk is None:
-        qk = qk_cores_from_env()
     if split is None and qk and qk_cores_fit(rows, heads, geometry.qk_heads, grid.x * grid.y):
         if qk_split is None:
             qk_split = choose_qk_split(rows, heads, geometry.qk_heads, grid.x * grid.y)
         if qk_split not in (1, 2) or rows * heads * qk_split + 2 * geometry.qk_heads > grid.x * grid.y:
             raise ValueError(f"gdn_step q/k-core split {qk_split} at {rows} rows on a {grid.x}x{grid.y} grid")
-        share = rows if qk_split == 1 and rows > 1 and share_from_env() else 1
+        share = rows if qk_split == 1 and rows > 1 else 1
         _run_qk(geometry, rows, projected, older, newest, taps, constants, norm, recurrent, out, qk_split, share)
         return out
     if split is None:

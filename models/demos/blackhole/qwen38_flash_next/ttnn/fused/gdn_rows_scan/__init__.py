@@ -91,7 +91,6 @@ QK_K_SEM, QK_Q_SEM = 1, 2
 # G4: the q/k lanes form (B lanes' rows lane-major in one launch, each lane's own state, history and prefix tensors)
 MAX_QK_LANES = 4
 CB_LANEHIST = 32  # lanes 1 .. B-1's history tiles of the conv tile in flight (reader_qk.cpp)
-QK_ENV = "QWEN38_GDN_ROWS_SCAN_QK"
 QK_MERGE_ENV = "QWEN38_GDN_ROWS_SCAN_QK_MERGE"
 
 
@@ -159,7 +158,7 @@ def _geometry_named() -> dict[str, int]:
 
 
 def run(
-    projected, history, taps, constants, norm, recurrent, prefix, out, *, split: int | None = None, qk: bool | None = None
+    projected, history, taps, constants, norm, recurrent, prefix, out, *, split: int | None = None, qk: bool = True
 ):
     """The scan program on explicit tensors (local shapes).
 
@@ -168,8 +167,9 @@ def run(
     ``recurrent`` [1,12,128,128] fp32 (read only); ``prefix`` [rows,12,128,128] fp32 (slot a = the state after a + 1
     rows); ``out`` [1,1,32,1536] bf16 (rows >= rows exact zeros). ``split`` overrides ``SPLIT``.
 
-    ``qk`` (G3; default ``QWEN38_GDN_ROWS_SCAN_QK``, on): with the column-block split at TP2, the q/k-core form
-    (:func:`run_qk`) where its placement fits the grid; bitwise this program."""
+    ``qk`` (G3; default on): with the column-block split at TP2, the q/k-core form (:func:`run_qk`) where its
+    placement fits the grid; bitwise this program. ``qk=False`` keeps the single form (every core convolves and
+    normalizes its q and k)."""
 
     rows = int(prefix.shape[0])
     split = default_split(projected.device()) if split is None else int(split)
@@ -190,7 +190,7 @@ def run(
     if len(taps) != 4:
         raise ValueError(f"{NAME} takes four conv taps")
     mesh = projected.device()
-    if (qk_from_env() if qk is None else qk) and split == SPLIT and gdn_step.GEOMETRY.tp == 2:
+    if qk and split == SPLIT and gdn_step.GEOMETRY.tp == 2:
         plan = qk_plan(mesh)
         if plan is not None:
             return run_qk(projected, history, taps, constants, norm, recurrent, prefix, out, plan)
@@ -290,18 +290,6 @@ def run(
 
 
 # ------------------------------------------------------------------------------------ G3: the q/k-core form
-
-
-def qk_from_env() -> bool:
-    """``QWEN38_GDN_ROWS_SCAN_QK=0`` keeps the single form (every core convolves and normalizes its q and k); default
-    on."""
-
-    value = os.environ.get(QK_ENV, "").strip().lower()
-    if value in ("", "1", "on", "true", "yes"):
-        return True
-    if value in ("0", "off", "false", "no"):
-        return False
-    raise ValueError(f"{QK_ENV} must be 0 or 1, got {value!r}")
 
 
 def qk_merge_from_env() -> bool:
@@ -1064,19 +1052,6 @@ def rows_body_scan(gdn, full_hidden, rows_state, state, *, full_tile: bool = Fal
     return gdn._rows_output_tile(output, rows_state, full_tile=full_tile), None
 
 
-SHARED_ENV = "QWEN38_GDN_ROWS_SHARED"
-
-
-def shared_from_env(environ=None) -> bool:
-    """``QWEN38_GDN_ROWS_SHARED=0`` keeps the B=2 batch's per-lane GDN rows bodies (a gather, an in-projection, an
-    out-projection and a reduce-scatter per lane); default on (G2: one of each over the lane-major tile)."""
-
-    value = (os.environ if environ is None else environ).get(SHARED_ENV, "1")
-    if value in ("0", "1"):
-        return value == "1"
-    raise ValueError(f"{SHARED_ENV} must be 0 or 1, got {value!r}")
-
-
 def admits_shared(lanes) -> bool:
     """Whether every lane's ``(state, rows_state)`` runs the fold on the 32-row verify tile with one row count: the
     shared body's contract (each lane's scan as its B=1 forward pass would run it)."""
@@ -1108,24 +1083,11 @@ def lanes_batch_from_env(environ=None) -> bool:
     raise ValueError(f"{LANES_BATCH_ENV} must be 0 or 1, got {value!r}")
 
 
-LANES_QK_ENV = "QWEN38_GDN_ROWS_LANES_QK"
-
-
-def lanes_qk_from_env(environ=None) -> bool:
-    """``QWEN38_GDN_ROWS_LANES_QK=0`` keeps G2's per-lane scans in the shared body (each lane's rows extracted, the
-    gated tiles merged); default on (G4: one q/k lanes launch on the lane-major projection)."""
-
-    value = (os.environ if environ is None else environ).get(LANES_QK_ENV, "1")
-    if value in ("0", "1"):
-        return value == "1"
-    raise ValueError(f"{LANES_QK_ENV} must be 0 or 1, got {value!r}")
-
-
 def shared_qk_plan(mesh, lanes: int, rows: int):
     """The q/k-core placement when the shared body runs the lanes in one q/k launch (G4): the q/k form serves (TP2,
-    the column-block split, the placement fits), the lanes fit one tile and ``QWEN38_GDN_ROWS_LANES_QK`` is on."""
+    the column-block split, the placement fits) and the lanes fit one tile. None: G2's per-lane scans."""
 
-    if not lanes_qk_from_env() or not qk_from_env() or gdn_step.GEOMETRY.tp != 2:
+    if gdn_step.GEOMETRY.tp != 2:
         return None
     if not 2 <= lanes <= MAX_QK_LANES or lanes * rows > TILE or default_split(mesh) != SPLIT:
         return None

@@ -1946,7 +1946,8 @@ def _idle_clock_marked(method: Callable[..., Any]) -> Callable[..., Any]:
 
 
 def _idle_clock_stops_first(method: Callable[..., Any]) -> Callable[..., Any]:
-    """Shutdown: the controller stops (the cards awake, the thread joined) before the outermost release runs."""
+    """Shutdown: the controller stops (the thread joined, the cards parked at long idle) before the outermost release
+    runs."""
 
     if getattr(method, "_idle_clock_marked", False):
         return method

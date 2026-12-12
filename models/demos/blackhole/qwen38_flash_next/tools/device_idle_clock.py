@@ -186,8 +186,13 @@ class IdleClockController:
         logger.info("idle clock: on, long idle after %.1f s with no model call", self.idle_after_s)
 
     def stop(self) -> None:
-        """Stop the thread and leave the cards awake (UMD's close only resets and unpins a card whose clock is not at
-        the floor), then close the driver handles. Idempotent."""
+        """Stop the thread and park the cards at long idle, then close the driver handles. Idempotent.
+
+        Parked, not woken: vLLM's shutdown force-kills the engine process right after its teardown starts, so UMD's
+        close (which sends long idle itself) almost never runs, and a card left at "go busy" stays at the maximum clock
+        after the process is gone (~10 W per card, closed). If UMD's close does run, it sees the floor and skips its own
+        long idle, RISC reset and unpin; the driver's last close soft-resets and gates the Tensix cores and drops the
+        pins anyway. Whatever runs after this (the chain close) runs at the floor clock."""
 
         if self.stopped:
             return
@@ -199,12 +204,15 @@ class IdleClockController:
             if self.stopped:
                 return
             self.stopped = True
-            if self.idled:
+            if not self.idled:
                 try:
-                    self._wake_locked()
+                    self.cards.idle()
+                    self.idles += 1
+                    self.idled = True
+                    self.idled_since = self.clock()
                 except Exception:
                     self.errors += 1
-                    logger.exception("idle clock: the wake at stop failed")
+                    logger.exception("idle clock: the long idle at stop failed")
             with contextlib.suppress(Exception):
                 self.cards.close()
         logger.info("idle clock: off; %s", self.summary())

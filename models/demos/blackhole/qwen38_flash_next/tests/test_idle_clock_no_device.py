@@ -2,7 +2,7 @@
 
 Covers the state machine (idle only after N s with no step, never during one; a step after an idle wakes the cards
 before its body), the lock (a step arriving while the idle message is in flight waits for it, then wakes), shutdown
-(the thread joined, the cards left awake, the handles closed), a failed wake (the step body never runs), the switch,
+(the thread joined, the cards parked at long idle, the handles closed), a failed wake (the step body never runs), the switch,
 and the adapter: every entry point of every serving class marked, the controller armed only after the decode warm-up
 on a real mesh, stopped before the shutdown release.
 """
@@ -133,7 +133,7 @@ def test_step_arriving_mid_idle_waits_then_wakes_no_device() -> None:
     assert ctl.summary()["lock_wait_ms_max"] >= 40.0
 
 
-def test_daemon_thread_idles_and_stop_wakes_no_device() -> None:
+def test_daemon_thread_idles_and_stop_keeps_the_cards_idle_no_device() -> None:
     log: list[str] = []
     ctl, cards, clock = controller(log, after=0.05)
     ctl.clock = time.monotonic
@@ -145,20 +145,20 @@ def test_daemon_thread_idles_and_stop_wakes_no_device() -> None:
     thread = ctl.thread
     ctl.stop()
     assert not thread.is_alive()
-    assert log == ["idle", "busy"] and not ctl.idled and cards.closed
+    assert log == ["idle"] and ctl.idled and cards.closed  # already idled: nothing sent
     ctl.stop()  # idempotent
     with ctl.step():  # after stop: no message, no thread
         log.append("body")
-    assert log == ["idle", "busy", "body"]
+    assert log == ["idle", "body"]
     assert not ctl.poll_once()
 
 
-def test_stop_while_awake_sends_nothing_no_device() -> None:
+def test_stop_while_awake_parks_the_cards_no_device() -> None:
     log: list[str] = []
     ctl, cards, clock = controller(log)
     ctl.start()
-    ctl.stop()
-    assert log == [] and cards.closed
+    ctl.stop()  # a force-kill after the teardown starts leaves them there (vLLM's shutdown), not at the busy clock
+    assert log == ["idle"] and cards.closed and ctl.summary()["idles"] == 1
 
 
 def test_failed_wake_keeps_the_body_from_running_no_device() -> None:
@@ -300,7 +300,7 @@ def test_adapter_arms_after_warmup_and_wakes_before_steps_no_device(monkeypatch)
     ctl.clock.now += 5
     assert ctl.poll_once()
     adapter.release_persistent_capture()
-    assert log[-3:] == ["idle", "busy", "shutdown armed=False"]  # stopped (awake) before the release body
+    assert log[-2:] == ["idle", "shutdown armed=False"]  # stopped (parked, no wake) before the release body
     assert adapter.idle_clock is None and not ctl.thread.is_alive() and ctl.cards.closed
 
 

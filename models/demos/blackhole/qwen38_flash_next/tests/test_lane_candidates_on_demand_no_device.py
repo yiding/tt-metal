@@ -3,7 +3,7 @@
 """D5: the lane step's sampling candidate row as an on-demand tail segment (``Qwen38ChainLanes.replay``).
 
 The lane trace is captured as body + greedy epilogue | pause | candidate row; a step without a sampled lane stops at
-the pause, a sampled step runs on to the end. With the switch off the candidate row is in the body's last segment."""
+the pause, a sampled step runs on to the end."""
 
 from types import SimpleNamespace
 
@@ -55,14 +55,6 @@ def test_a_replay_that_stops_elsewhere_is_refused():
         lanes_with(4, 5, [4, 4]).replay(0, candidates=True)
     with pytest.raises(cl.Qwen38ChainLanesError, match="stopped at segment"):
         lanes_with(None, 5, [3]).replay(0)
-
-
-def test_switch():
-    assert cl.candidates_on_demand({}) is True
-    assert cl.candidates_on_demand({cl.CANDIDATES_ON_DEMAND_ENV: "0"}) is False
-    assert cl.candidates_on_demand({cl.CANDIDATES_ON_DEMAND_ENV: "1"}) is True
-    with pytest.raises(ValueError):
-        cl.candidates_on_demand({cl.CANDIDATES_ON_DEMAND_ENV: "yes"})
 
 
 def test_epilogue_is_the_tokens_then_the_candidate_row():

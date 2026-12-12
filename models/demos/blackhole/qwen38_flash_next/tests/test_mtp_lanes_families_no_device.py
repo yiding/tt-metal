@@ -334,7 +334,9 @@ def _warm_lanes(monkeypatch, *, lanes: int = 4, mode: str | None = None, warm_eq
         monkeypatch.setenv(lanes_module.FAMILY_B1_ENV, mode)
     monkeypatch.delenv("QWEN38_MTP_BATCH_WARM_STRICT", raising=False)
     events: list[tuple] = []
-    ext = lanes_module.Qwen38ChainMTPLanes(lanes, batch=True, draft_fix=False)
+    ext = lanes_module.Qwen38ChainMTPLanes(lanes, batch=True)
+    # the D15 roots buffers are a device allocation: none in this host-only model
+    monkeypatch.setattr(mtp_v2, "allocate_head_roots", lambda model, *, label: None)
     ext.mesh = SimpleNamespace()
     ext.paged = True
     ext.dram["batch_allocated_bytes_per_bank"] = 0

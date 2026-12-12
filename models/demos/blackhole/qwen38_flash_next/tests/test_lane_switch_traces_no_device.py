@@ -5,8 +5,7 @@
 captures U18's mode switches (seed / store per ring residue) on its own buffers, so a lane's pass loop enters by
 replaying them instead of the eager ``enter_verify_mode``.
 
-* ``QWEN38_LANE_SWITCH_TRACES``: unset = on at TP2 only (``QWEN38_EARLY_NEXT_PASS``'s style); ``1`` / ``0``; off
-  whenever the chain's own switch traces are (``QWEN38_MTP_SWITCH_TRACES=0``);
+* ``QWEN38_LANE_SWITCH_TRACES``: unset = on at TP2 only (``QWEN38_EARLY_NEXT_PASS``'s style); ``1`` / ``0``;
 * the lanes' trace reserve does not change with it (the residency lists stay as they are);
 * the lane chain's pass-loop entries (``mtp_enter`` and the half pass's ``_open_loop``) enqueue the lane's captured
   seed of ``P % 4``, and its leave the captured store with the lane's hand-off inputs; without captured switches both
@@ -29,7 +28,6 @@ from models.demos.blackhole.qwen38_flash_next.ttnn import mtp_v2
 def test_no_device_lane_switch_traces_env(monkeypatch) -> None:
     env = chain_lanes.LANE_SWITCH_TRACES_ENV
     assert env == "QWEN38_LANE_SWITCH_TRACES"
-    monkeypatch.delenv(chat_session.MTP_SWITCH_TRACES_ENV, raising=False)
     assert chain_lanes.lane_switch_traces_from_env({}, tp=2) is True
     assert chain_lanes.lane_switch_traces_from_env({}, tp=1) is False
     assert chain_lanes.lane_switch_traces_from_env({}, tp=4) is False
@@ -38,8 +36,6 @@ def test_no_device_lane_switch_traces_env(monkeypatch) -> None:
     assert chain_lanes.lane_switch_traces_from_env({env: "off"}, tp=2) is False
     with pytest.raises(ValueError, match=env):
         chain_lanes.lane_switch_traces_from_env({env: "2"}, tp=2)
-    monkeypatch.setenv(chat_session.MTP_SWITCH_TRACES_ENV, "0")  # the chain's own switches eager: the lanes' too
-    assert chain_lanes.lane_switch_traces_from_env({env: "1"}, tp=2) is False
 
 
 def test_no_device_lane_switch_traces_keep_the_reserve(monkeypatch) -> None:

@@ -58,18 +58,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.lanes import Qwen38LaneHostPo
 LANE_TRACE_RESERVE_MIB = {1: 224, 2: 128, 4: 0}
 # D5: the lane step's sampling candidate row (``lm_head.sampling_candidates``, the per-shard ttnn.topk: ~0.5 ms of a
 # B=2 step) is captured as the trace's last segment behind a pause, so a step with no sampled lane stops before it.
-# The same programs on the same buffers when a lane samples (bitwise either way). ``QWEN38_LANE_CANDIDATES_ON_DEMAND=0``
-# captures it inside the body's last segment and runs it every step (main's form).
-CANDIDATES_ON_DEMAND_ENV = "QWEN38_LANE_CANDIDATES_ON_DEMAND"
-
-
-def candidates_on_demand(environ=None) -> bool:
-    import os
-
-    value = ((os.environ if environ is None else environ).get(CANDIDATES_ON_DEMAND_ENV) or "1").strip()
-    if value not in ("0", "1"):
-        raise ValueError(f"{CANDIDATES_ON_DEMAND_ENV} must be 0 or 1, got {value!r}")
-    return value == "1"
+# The same programs on the same buffers when a lane samples.
 WARM_TOKEN_IDS = resident_decode.SEQUENTIAL_TRACE_WARM_EMBEDDING_TOKEN_IDS
 
 
@@ -101,7 +90,6 @@ class Qwen38ChainLanes:
         self.paged = False  # set at allocate: the chain's QSA caches are the paged pools
         self.ring = 0  # the GDN ring residue the next replay binds (begin: the lanes' shared residue)
         self.lane_pager = self.import_pager = self.pool = None
-        self.on_demand = candidates_on_demand()  # D5: the candidate row runs only on steps with a sampled lane
         self.clock_ns = clock_ns
         self.chain = None
         self.state = None
@@ -242,11 +230,10 @@ class Qwen38ChainLanes:
                     residue=residue,
                     recorder=recorder,
                     guard=lambda label: resident_decode.forbid_trace_body_host_io_and_sync(phase=f"chat {label}"),
-                    epilogue=self._epilogue_tokens if self.on_demand else self._epilogue,
-                    tail=self._candidate_tail if self.on_demand else None,
+                    epilogue=self._epilogue_tokens,
+                    tail=self._candidate_tail,  # D5: the candidate row runs only on steps with a sampled lane
                 )
-                if self.on_demand:
-                    capture.epilogue = (*capture.epilogue, capture.tail)  # (candidates, token_row, row) as before
+                capture.epilogue = (*capture.epilogue, capture.tail)  # (candidates, token_row, row)
                 self.captures.append(capture)
                 if capture.guard_attempts:
                     raise Qwen38ChainLanesError(f"lane capture residue {residue} attempted host I/O: {capture}")

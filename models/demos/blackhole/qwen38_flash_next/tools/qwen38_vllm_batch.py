@@ -54,8 +54,8 @@ chain's table and position set; the session's committed ids and PLE context foll
 (a new prompt, or the next chunk of an interleaved one) or a step serves several rows, the request goes back to its
 lane (the admission's import).  The request's sampler state moves with it: the device policy is written to the chain's
 sampler, and the same uniform stream draws one value per device-sampled step on either side.  Not while a prompt is
-under way on the chain (W18's chunks): the lone request then stays in its lane.  ``QWEN38_LONE_CHAIN=0`` keeps every
-request in its lane; the flat lanes always do (their KV would have to move).
+under way on the chain (W18's chunks): the lone request then stays in its lane.  The flat lanes keep every request in
+its lane (their KV would have to move).
 
 Refused for B > 1 (at the frontend through :func:`install_request_guard`, and again at prefill): presence and
 frequency penalties, images, and a device-routed sampled row the device sampler cannot serve (temperature above its
@@ -110,18 +110,6 @@ RING = 4  # the GDN conv ring (gdn.CONV_KERNEL_SIZE): one lane trace per residue
 # An idle lane's position keeps advancing with every replay; it is parked back at 0 before it can run off its slab.
 IDLE_POSITION_MARGIN = 64
 BATCH_PENALTIES = ("presence_penalty", "frequency_penalty")
-# M4 D3: a request decoding alone runs the chain's 1-row trace instead of the B-row lane step (paged lanes only)
-LONE_CHAIN_ENV = "QWEN38_LONE_CHAIN"
-
-
-def lone_chain_from_env(environ: Any = None) -> bool:
-    """``QWEN38_LONE_CHAIN`` (default 1): a lone decoding request moves to the chain's 1-row trace."""
-
-    from models.demos.blackhole.qwen38_flash_next.tools.qwen38_vllm import _flag
-
-    return _flag(os.environ if environ is None else environ, LONE_CHAIN_ENV, True)
-
-
 # -- launch and admission rules ----------------------------------------------------------------------------------------
 
 
@@ -913,11 +901,11 @@ class Qwen38BatchForCausalLM(Qwen38ForCausalLM):
     B plain lanes (module docstring)."""
 
     def __init__(
-        self, sequence: Any, *, lanes: Any = None, lane_device: Any = None, lone_chain: bool | None = None, **kwargs: Any
+        self, sequence: Any, *, lanes: Any = None, lane_device: Any = None, lone_chain: bool = True, **kwargs: Any
     ) -> None:
         super().__init__(sequence, **kwargs)
-        # M4 D3: a lone decoding request runs the chain's 1-row trace (paged lanes; QWEN38_LONE_CHAIN)
-        self.lone_chain = lone_chain_from_env() if lone_chain is None else bool(lone_chain)
+        # M4 D3: a lone decoding request runs the chain's 1-row trace instead of the B-row lane step (paged lanes only)
+        self.lone_chain = bool(lone_chain)
         self._chain_policy_key: tuple | None = None  # (owner, request) the chain's device sampler policy was written for
         # M4 W18: no presence penalty here, so a chunk may run its plan's alignment steps before the request begins
         sequence.defer_alignment = False

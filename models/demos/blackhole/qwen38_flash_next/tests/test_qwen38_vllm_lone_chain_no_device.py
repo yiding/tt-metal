@@ -76,14 +76,6 @@ def kinds(device, kind):
     return [entry for entry in device.log if entry[0] == kind]
 
 
-def test_no_device_lone_chain_switch_from_env() -> None:
-    assert batch.lone_chain_from_env({}) is True
-    assert batch.lone_chain_from_env({batch.LONE_CHAIN_ENV: "0"}) is False
-    assert batch.lone_chain_from_env({batch.LONE_CHAIN_ENV: "1"}) is True
-    with pytest.raises(vllm_adapter.Qwen38VLLMError, match=batch.LONE_CHAIN_ENV):
-        batch.lone_chain_from_env({batch.LONE_CHAIN_ENV: "yes"})
-
-
 def test_no_device_a_lone_request_decodes_on_the_chain_without_a_lane_replay() -> None:
     adapter, chain, device, runner, pools = make_lone()
     ids = prompt(120, 1)  # crosses a page as it decodes: the chain's table grows

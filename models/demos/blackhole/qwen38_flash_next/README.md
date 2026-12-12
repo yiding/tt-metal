@@ -156,12 +156,9 @@ optional. With MTP on:
   9 ms a pass less at B=2; `QWEN38_VLLM_MTP_ARGMAX_LOGPROBS=0` turns it off). Grammars and token filters stay refused
   with MTP at `--max-num-seqs` > 1.
   A step that runs every lane's split head before the tails (a lane's first verify after an admission, in the
-  `logits` path or the logprobs fallback) overwrites a later lane's head roots with an earlier lane's trace scratch
-  (they were allocated inside the head's capture): that lane drafts from garbage once, and the MTP layer keeps a+1
-  garbage rows. Tokens are unaffected (the target model's state is not touched). `QWEN38_MTP_LANE_DRAFT_FIX=1`
-  (the default since D15b) allocates the roots before any capture (D15, `2026-11-28 - q38fn d15 mtp lane draft`);
-  `0` keeps the old capture for A/B (it changes drafts after an overwritten head, so logprob values and sampled
-  streams differ from `1`; greedy tokens are equal).
+  `logits` path or the logprobs fallback) would overwrite a later lane's head roots with an earlier lane's trace
+  scratch if they were allocated inside the head's capture, so the lanes allocate them before any capture (D15,
+  `2026-11-28 - q38fn d15 mtp lane draft`).
 
 The OpenAI endpoints are vLLM's (`/v1/completions`, `/v1/chat/completions`); `--reasoning-parser qwen3` is set.
 

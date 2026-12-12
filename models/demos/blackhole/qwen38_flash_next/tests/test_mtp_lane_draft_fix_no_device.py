@@ -1,11 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
-"""D15 (lab note ``2026-11-28 - q38fn d15 mtp lane draft``), without a device: the lane draft fix's switch and the
-roots buffer plumbing.
+"""D15 (lab note ``2026-11-28 - q38fn d15 mtp lane draft``), without a device: the lane draft fix's roots buffer
+plumbing (the fix is always on for sampled lanes; the old capture, roots allocated inside the head's capture, is gone).
 
-* ``QWEN38_MTP_LANE_DRAFT_FIX`` is on by default (D15b; unset or empty), 0 is the old capture (the split heads'
-  roots allocated inside the capture), anything else is refused; the lanes' ``draft_fix`` argument overrides the environment;
 * the split head (B=1 and batch) and its capture take a ``roots_into`` / ``head_roots`` buffer, None by default (the
   head's own allocation, unchanged);
 * ``land_roots`` copies the roots into the persistent buffer, returns that buffer and frees the head's own roots; a
@@ -22,26 +20,6 @@ import pytest
 from models.demos.blackhole.qwen38_flash_next.tools import qwen38_chain_mtp_lanes as chain_lanes
 from models.demos.blackhole.qwen38_flash_next.ttnn import mtp_batch
 from models.demos.blackhole.qwen38_flash_next.ttnn import mtp_v2
-
-
-def test_no_device_lane_draft_fix_switch(monkeypatch) -> None:
-    monkeypatch.delenv(chain_lanes.LANE_DRAFT_FIX_ENV, raising=False)
-    assert chain_lanes.lane_draft_fix_from_env() is True
-    assert chain_lanes.Qwen38ChainMTPLanes(2).draft_fix is True
-    assert chain_lanes.Qwen38ChainMTPLanes(2, draft_fix=False).draft_fix is False
-    monkeypatch.setenv(chain_lanes.LANE_DRAFT_FIX_ENV, "")
-    assert chain_lanes.lane_draft_fix_from_env() is True
-    monkeypatch.setenv(chain_lanes.LANE_DRAFT_FIX_ENV, "1")
-    assert chain_lanes.lane_draft_fix_from_env() is True
-    assert chain_lanes.Qwen38ChainMTPLanes(2).draft_fix is True
-    assert chain_lanes.Qwen38ChainMTPLanes(2, draft_fix=False).draft_fix is False
-    monkeypatch.setenv(chain_lanes.LANE_DRAFT_FIX_ENV, "0")
-    assert chain_lanes.lane_draft_fix_from_env() is False
-    assert chain_lanes.Qwen38ChainMTPLanes(2).draft_fix is False
-    assert chain_lanes.Qwen38ChainMTPLanes(2, draft_fix=True).draft_fix is True
-    monkeypatch.setenv(chain_lanes.LANE_DRAFT_FIX_ENV, "on")
-    with pytest.raises(ValueError):
-        chain_lanes.lane_draft_fix_from_env()
 
 
 def test_no_device_head_roots_parameters_default_to_main() -> None:

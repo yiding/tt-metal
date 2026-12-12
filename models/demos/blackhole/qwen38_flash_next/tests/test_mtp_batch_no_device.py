@@ -2,13 +2,14 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """M4 W20 stage 2 (lab note ``2026-11-22 - q38fn mtp batched verify``), without a device: the batch tile's row
-moves and the batching knob.
+moves and the lanes' trace reserve.
 
 * ``extract_matrix`` / ``merge_matrix`` are exact 0/1 selections: extracting every lane's rows from a lane-major batch
   tile and merging them back is the identity on the lanes' rows and zero past ``B*R`` (also in bf16 with fp32
   accumulation, the device's matmul form), each output row picks exactly one input value;
 * ``batch_rows`` refuses lanes that do not fit one 32-row tile (B=4 at k=4 fits: 20 rows; B=7 does not);
-* ``QWEN38_MTP_BATCH`` selects stage 2 (default) or stage 1's lane-by-lane passes.
+* stage 2 (``batch=True``, the default) and stage 1 (``batch=False``, the warm failure's lane-by-lane passes) size
+  their trace reserves from the measured traces.
 """
 
 from __future__ import annotations
@@ -50,18 +51,6 @@ def test_no_device_mtp_batch_rows_fit_one_tile() -> None:
     with pytest.raises(mtp_batch.Qwen38MTPBatchError):
         mtp_batch.batch_rows(7, ROWS)
     assert mtp_batch.MAX_BATCH_LANES * ROWS <= 32
-
-
-def test_no_device_mtp_batch_knob(monkeypatch) -> None:
-    monkeypatch.delenv(chain_lanes.MTP_BATCH_ENV, raising=False)
-    assert chain_lanes.mtp_batch_from_env() is True
-    monkeypatch.setenv(chain_lanes.MTP_BATCH_ENV, "0")
-    assert chain_lanes.mtp_batch_from_env() is False
-    monkeypatch.setenv(chain_lanes.MTP_BATCH_ENV, "1")
-    assert chain_lanes.mtp_batch_from_env() is True
-    monkeypatch.setenv(chain_lanes.MTP_BATCH_ENV, "yes")
-    with pytest.raises(Exception):
-        chain_lanes.mtp_batch_from_env()
 
 
 def test_no_device_mtp_batch_trace_reserve(monkeypatch) -> None:

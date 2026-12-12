@@ -68,7 +68,6 @@ from models.demos.blackhole.qwen38_flash_next.tools.qwen38_chat_session import (
     Qwen38ChainMTP,
     Qwen38ChatChainError,
     Qwen38TracedChain,
-    mtp_switch_traces_from_env,
 )
 from models.demos.blackhole.qwen38_flash_next.ttnn import hybrid as hybrid_module
 from models.demos.blackhole.qwen38_flash_next.ttnn import mtp_batch
@@ -82,56 +81,32 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.embedding import ZERO_EMBEDDI
 from models.demos.blackhole.qwen38_flash_next.ttnn.lanes import Qwen38LaneLayout
 
 MAX_MTP_LANES = 4  # D7: B=2 first, up to 4
-# Stage 2 (``ttnn/mtp_batch``): the lanes' passes batched into one pass when every lane takes one (1: on; 0: stage 1's
-# lanes one after another). A lone lane's passes stay its B=1 traces either way.
+# Stage 2 (``ttnn/mtp_batch``): the lanes' passes batched into one pass when every lane takes one (stage 1's lanes one
+# after another serve when the batch warm fails, or with ``batch=False``). A lone lane's passes stay its B=1 traces.
 logger = logging.getLogger("qwen38.mtp_lanes")
 
-MTP_BATCH_ENV = "QWEN38_MTP_BATCH"
 # Stage 2's trace reserve per lane as fractions of the B=1 table's forms: the lane's own traces, its share of the batch's
 LANE_TRACE_RESERVE_SHARE = (13, 20)  # 0.65: TP2 67.6 MiB per lane (measured 59.6)
 BATCH_TRACE_RESERVE_SHARE = (1, 2)  # 0.5: TP2 52 MiB per lane (measured 45.2 at B=2)
 LANES_TRACE_RESERVE_ENV = "QWEN38_MTP_LANES_TRACE_RESERVE_MIB"  # override of the lanes' trace reserve (experiments)
-# D15: the split heads' roots (the tail's input) in buffers allocated before any capture (1), or allocated inside the
-# head's capture (0, main's): there they share addresses with intermediates of traces captured earlier (another
-# lane's, the chain's), so a replay of one of those between a head and its tail overwrites the tail's roots (another
-# lane's head in a logits verify that ran its heads first: the MTP layer's rows and the next drafts come out of
-# overwritten roots). Default on since D15b (user's call); 0 is main's old capture for A/B (it differs from 1 only
-# in the drafts after an overwritten head, so partitions, later logits and sampled streams move; greedy ids equal).
-LANE_DRAFT_FIX_ENV = "QWEN38_MTP_LANE_DRAFT_FIX"
+# D15: the lanes' split heads' roots (the tail's input) live in buffers allocated before any capture. Allocated inside
+# the head's capture they would share addresses with intermediates of traces captured earlier (another lane's, the
+# chain's), so a replay of one of those between a head and its tail would overwrite the tail's roots (another lane's
+# head in a logits verify that ran its heads first: the MTP layer's rows and the next drafts would come out of
+# overwritten roots).
 # SL1 F1 (``2026-12-11 - lanes switch traces and single-lane early pass``): each lane captures U18's mode switches
 # (seed / store per ring residue, on the lane's buffers), so a lane's pass loop enters and leaves by replaying them
 # instead of the eager ``enter_verify_mode`` / ``leave_verify_mode`` (bitwise: the same programs on the same buffers).
-# Unset: on at TP2 (QWEN38_EARLY_NEXT_PASS's style), and only where the chain captures its own (QWEN38_MTP_SWITCH_TRACES).
+# Unset: on at TP2 (QWEN38_EARLY_NEXT_PASS's style).
 # The lanes' trace reserve is unchanged: it is ~1.75x the measured lane traces, and the switches add ~1.5 MB per bank
 # per lane.
 LANE_SWITCH_TRACES_ENV = "QWEN38_LANE_SWITCH_TRACES"
 
 
 def lane_switch_traces_from_env(environ: Any = os.environ, *, tp: int | None = None) -> bool:
-    """``QWEN38_LANE_SWITCH_TRACES``: unset = on at TP2 only; ``1`` on, ``0`` off; off whenever the chain's own switch
-    traces are (``QWEN38_MTP_SWITCH_TRACES=0``)."""
+    """``QWEN38_LANE_SWITCH_TRACES``: unset = on at TP2 only; ``1`` on, ``0`` off."""
 
-    return early_pass.tp_default_flag_from_env(LANE_SWITCH_TRACES_ENV, environ, tp=tp) and mtp_switch_traces_from_env()
-
-
-def lane_draft_fix_from_env(default: bool = True) -> bool:
-    value = os.environ.get(LANE_DRAFT_FIX_ENV)
-    if value is None or value == "":
-        return default
-    if value not in ("0", "1"):
-        raise ValueError(f"{LANE_DRAFT_FIX_ENV} must be 0 or 1, got {value!r}")
-    return value == "1"
-
-
-def mtp_batch_from_env(default: bool = True) -> bool:
-    import os
-
-    value = os.environ.get(MTP_BATCH_ENV)
-    if value is None or value == "":
-        return default
-    if value not in ("0", "1"):
-        raise ValueError(f"{MTP_BATCH_ENV} must be 0 or 1, got {value!r}")
-    return value == "1"
+    return early_pass.tp_default_flag_from_env(LANE_SWITCH_TRACES_ENV, environ, tp=tp)
 
 
 class Qwen38ChainMTPLanesError(RuntimeError):
@@ -298,7 +273,7 @@ class Qwen38MTPLane:
     view: Any = None  # paged: the lane's view of the chain's pools (``lane_paged_view``), None for flat caches
     capture_ms: dict[str, float] = field(default_factory=dict)
     owned: bool = False  # a request was imported and not released (a batch pass never rides an owned lane along)
-    head_roots: Any = None  # D15: the split head's roots buffer, allocated before any capture (the fix on)
+    head_roots: Any = None  # D15: the split head's roots buffer, allocated before any capture (sampled)
     # Design A: the batch (lane tuple; the all-lane batch's is every lane) whose wide row holds the lane's last batch
     # drafts' q rows (D26 q source B), None when its last drafts were not a batch pass's
     qb_home: tuple[int, ...] | None = None
@@ -587,16 +562,15 @@ class Qwen38ChainMTPLanes:
         self,
         lanes: int,
         *,
-        batch: bool | None = None,
+        batch: bool = True,
         clock_ns: Callable[[], int] = time.perf_counter_ns,
-        draft_fix: bool | None = None,
         switch_traces: bool | None = None,
     ) -> None:
         if isinstance(lanes, bool) or type(lanes) is not int or not 1 <= lanes <= MAX_MTP_LANES:
             raise ValueError(f"the chain's MTP lanes take 1..{MAX_MTP_LANES} lanes (D7), got {lanes!r}")
         self.lanes = lanes
         # stage 2: the batched pass over every lane (``ttnn/mtp_batch``), beside the lanes' own B=1 traces
-        self.batch_enabled = (mtp_batch_from_env() if batch is None else bool(batch)) and lanes >= 2
+        self.batch_enabled = bool(batch) and lanes >= 2
         self.batch: mtp_batch.Qwen38TTNNMTPBatchState | None = None
         self.batch_traces: mtp_batch.Qwen38TTNNMTPBatchTraces | None = None
         self.batch_capture_ms: dict[str, float] = {}
@@ -604,10 +578,9 @@ class Qwen38ChainMTPLanes:
         self.batch_sampled_head_passes = 0  # D39: batch passes that replayed the sampled-draft twins
         self.pending_batch: dict[str, Any] | None = None  # W35: a batch head awaiting vLLM's decisions
         self.prelaunched_batch: dict[str, Any] | None = None  # D42: a batch pass launched up to its first cut
-        self.draft_fix = lane_draft_fix_from_env() if draft_fix is None else bool(draft_fix)  # D15
         # SL1 F1: each lane's captured mode switches (``QWEN38_LANE_SWITCH_TRACES``)
         self.switch_traces = lane_switch_traces_from_env() if switch_traces is None else bool(switch_traces)
-        self.batch_head_roots: Any = None  # D15: the batch head's roots buffer (the fix on)
+        self.batch_head_roots: Any = None  # D15: the batch head's roots buffer (sampled)
         # Design A: the subset families (B >= 3 only: at B = 2 the all-lane batch is every subset)
         self.subset_families = self.batch_enabled and lanes >= 3 and subset_families_from_env()
         self.families: dict[tuple[int, ...], Qwen38MTPBatchFamily] = {}
@@ -701,7 +674,7 @@ class Qwen38ChainMTPLanes:
                 ple_early=mtp.ple_early,
             )
             lane = Qwen38MTPLane(index=index, state=state, mtp=bundle, view=view)
-            if self.draft_fix and mtp.sampled:
+            if mtp.sampled:
                 lane.head_roots = mtp_v2.allocate_head_roots(model, label=f"lane {index} verify head roots")
             lane_tensors = self._layout_tensors(state, bundle)
             if len(lane_tensors) != len(chain_pairs):
@@ -721,13 +694,12 @@ class Qwen38ChainMTPLanes:
                 paged_view=self._paged_view,
             )
             ttnn.synchronize_device(mesh)
-            if self.draft_fix and mtp.sampled:
+            if mtp.sampled:
                 self.batch_head_roots = mtp_v2.allocate_head_roots(model, label="batch verify head roots")
             self.dram["batch_allocated_bytes_per_bank"] = _dram_allocated_per_bank(mesh) - before_batch
         self.dram["batch"] = self.batch_enabled
         self.dram["lane_image_bytes_per_device"] = model.generic_lane_layout(chain.state).image_bytes_per_device()
         self.dram["paged"] = self.paged
-        self.dram["draft_fix"] = self.draft_fix
         self.dram["switch_traces"] = self.switch_traces
         self.timing["allocate_s"] = (self.clock_ns() - started) / 1e9
 
@@ -796,14 +768,12 @@ class Qwen38ChainMTPLanes:
             self._warm_families(chain)
         elif self.lanes >= 3:
             self.family_report = {"enabled": False, "reason": "off" if not self.subset_families else "no batch"}
-        if self.draft_fix:
-            # D15: the roots copy's program (a zero buffer into each roots buffer) compiles here: the captures may not
-            # miss
-            family_roots = [family.head_roots for family in self.families.values()]
-            for roots in [lane.head_roots for lane in self.items] + [self.batch_head_roots] + family_roots:
-                if roots is not None:
-                    source = mtp_v2.allocate_head_roots(self.model, label="roots warm source")
-                    mtp_v2.land_roots(source, roots)
+        # D15: the roots copy's program (a zero buffer into each roots buffer) compiles here: the captures may not miss
+        family_roots = [family.head_roots for family in self.families.values()]
+        for roots in [lane.head_roots for lane in self.items] + [self.batch_head_roots] + family_roots:
+            if roots is not None:
+                source = mtp_v2.allocate_head_roots(self.model, label="roots warm source")
+                mtp_v2.land_roots(source, roots)
         if self.paged:
             # the pools' block copy (vLLM's prefix rebind, the bench's forks) compiles here (W14b): a zero fill of the
             # null block, which nothing reads as data
@@ -871,7 +841,7 @@ class Qwen38ChainMTPLanes:
                 )
                 family = Qwen38MTPBatchFamily(lanes=key, batch=batch)
                 self.families[key] = family
-                if self.draft_fix and sampled:
+                if sampled:
                     family.head_roots = mtp_v2.allocate_head_roots(model, label=f"batch {key} verify head roots")
                 ttnn.synchronize_device(mesh)
                 family.state_bytes_per_bank = _dram_allocated_per_bank(mesh) - before

@@ -296,7 +296,7 @@ class PagedRequests(Requests):
 
 def make_paged(lanes: int = 2, *, lone_chain: bool = False, spread: bool = False, adapter_class=None):
     """The paged fake. ``lone_chain`` (M4 D3) off by default: these tests check the lanes' own table mechanics on a
-    lone request too (the lane path is still every multi-row step's, and QWEN38_LONE_CHAIN=0's)."""
+    lone request too (the lane path is still every multi-row step's, and a lone_chain=False adapter's)."""
 
     chain = FakeChain(spread=spread)
     session = Qwen38ChatSession(chain, None, prefill_mode="chunked")

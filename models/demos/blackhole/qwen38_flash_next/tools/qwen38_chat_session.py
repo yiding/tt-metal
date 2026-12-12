@@ -169,25 +169,6 @@ MTP_DRAFTS = (3, 4, 5)
 MTP_GDN_ANCHORS = ("off", "layer0")
 MTP_GDN_ANCHOR_LAYERS = {"off": (), "layer0": (0,)}
 MTP_BOOTSTRAP_DRAFT_TOKEN = 0
-# U18: the traced hybrid chain captures the MTP mode switches (seed / store per ring residue) and the prompt-end
-# snapshot's copies; "0" keeps them eager.
-MTP_SWITCH_TRACES_ENV = "QWEN38_MTP_SWITCH_TRACES"
-SNAPSHOT_TRACE_ENV = "QWEN38_SNAPSHOT_TRACE"
-
-
-def _flag_from_env(name: str) -> bool:
-    value = os.environ.get(name, "1").strip().lower()
-    if value not in ("0", "1", "on", "off", "true", "false"):
-        raise ValueError(f"{name} must be 0 or 1, got {value!r}")
-    return value in ("1", "on", "true")
-
-
-def mtp_switch_traces_from_env() -> bool:
-    return _flag_from_env(MTP_SWITCH_TRACES_ENV)
-
-
-def snapshot_trace_from_env() -> bool:
-    return _flag_from_env(SNAPSHOT_TRACE_ENV)
 MTP_EXPECTED_CACHE_LOADS = resident_decode.EXPECTED_CACHE_LOADS + 1
 # Verify forms a chain captures per (mtp_sampled, mtp_device_accept). The server's pre-mesh refusal and the open's
 # gate both read this table.
@@ -3631,20 +3612,19 @@ class Qwen38TracedChain:
                 marker("before-chat-segmented-mtp-captures")
                 capture_segmented_mtp(chain_mtp, recorder)
                 marker(f"after-chat-segmented-mtp-captures-dram-per-bank-{chain_mtp.trace_dram_bytes_per_bank}")
-            if snapshot_trace_from_env():
-                # U18: the prompt-end snapshot's copies (compiled by the snapshot warm round trip) as one trace
-                synchronize()
-                before_snapshot = dram_allocated_per_bank()
-                with recorder.capture("snapshot copies") as snapshot_trace:  # copies into persistent buffers only
-                    with resident_decode.forbid_trace_body_host_io_and_sync(phase="chat snapshot copies"):
-                        model.snapshot_copies(snapshot)
-                if snapshot_trace.cuts:
-                    raise Qwen38ChatChainError(f"snapshot copies capture cut {len(snapshot_trace.cuts)} times")
-                chain.snapshot_copies_trace = segments_module.Qwen38SegmentedReplay(
-                    snapshot_trace, chain.segment_replayer
-                )
-                synchronize()
-                chain.snapshot_trace_dram_bytes_per_bank = dram_allocated_per_bank() - before_snapshot
+            # U18: the prompt-end snapshot's copies (compiled by the snapshot warm round trip) as one trace
+            synchronize()
+            before_snapshot = dram_allocated_per_bank()
+            with recorder.capture("snapshot copies") as snapshot_trace:  # copies into persistent buffers only
+                with resident_decode.forbid_trace_body_host_io_and_sync(phase="chat snapshot copies"):
+                    model.snapshot_copies(snapshot)
+            if snapshot_trace.cuts:
+                raise Qwen38ChatChainError(f"snapshot copies capture cut {len(snapshot_trace.cuts)} times")
+            chain.snapshot_copies_trace = segments_module.Qwen38SegmentedReplay(
+                snapshot_trace, chain.segment_replayer
+            )
+            synchronize()
+            chain.snapshot_trace_dram_bytes_per_bank = dram_allocated_per_bank() - before_snapshot
             layout = chain.segment_captures[0].trace
             marker(
                 f"after-chat-segmented-captures-segments-{layout.segments}-cuts-{layout.host_routed_cuts}-"
@@ -3901,29 +3881,28 @@ class Qwen38TracedChain:
                 target.sampled_verify_output = sampled_verify_output
                 acknowledge_corruptible(sampled_verify_output.readback)
                 sizes["mtp_sampled_traces"] = dram() - after_split
-            if mtp_switch_traces_from_env():
-                # U18: the mode switches, per ring residue (their programs were compiled by the warm's switches at
-                # every residue); the hand-off inputs are host-written before every store replay.
-                before_switches = dram()
-                switch_inputs = qsa_module.Qwen38TTNNQSAHandoffInputs.allocate(
-                    mesh, qsa_paged.handoff_table(model.paged_chain)
-                )
-                for tensor in switch_inputs.tensors():
-                    acknowledge_corruptible(tensor)
-                started_ns = clock_ns()
-                switches = mtp_v2.capture_mode_switches(
-                    model, state, verify, guard=guard, cq_id=0, recorder=recorder, handoff_inputs=switch_inputs
-                )
-                target.capture_ms["mode_switches"] = (clock_ns() - started_ns) / 1e6
-                for trace in switches.ids():
-                    if trace.cuts:
-                        raise Qwen38ChatChainError(f"mode switch capture {trace.label} cut {len(trace.cuts)} times")
-                target.switch_traces = mtp_v2.Qwen38TTNNModeSwitchTraces(
-                    seed=tuple(segments_module.Qwen38SegmentedReplay(trace, replayer) for trace in switches.seed),
-                    store=tuple(segments_module.Qwen38SegmentedReplay(trace, replayer) for trace in switches.store),
-                    handoff_inputs=switch_inputs,
-                )
-                sizes["mtp_switch_traces"] = dram() - before_switches
+            # U18: the mode switches, per ring residue (their programs were compiled by the warm's switches at
+            # every residue); the hand-off inputs are host-written before every store replay.
+            before_switches = dram()
+            switch_inputs = qsa_module.Qwen38TTNNQSAHandoffInputs.allocate(
+                mesh, qsa_paged.handoff_table(model.paged_chain)
+            )
+            for tensor in switch_inputs.tensors():
+                acknowledge_corruptible(tensor)
+            started_ns = clock_ns()
+            switches = mtp_v2.capture_mode_switches(
+                model, state, verify, guard=guard, cq_id=0, recorder=recorder, handoff_inputs=switch_inputs
+            )
+            target.capture_ms["mode_switches"] = (clock_ns() - started_ns) / 1e6
+            for trace in switches.ids():
+                if trace.cuts:
+                    raise Qwen38ChatChainError(f"mode switch capture {trace.label} cut {len(trace.cuts)} times")
+            target.switch_traces = mtp_v2.Qwen38TTNNModeSwitchTraces(
+                seed=tuple(segments_module.Qwen38SegmentedReplay(trace, replayer) for trace in switches.seed),
+                store=tuple(segments_module.Qwen38SegmentedReplay(trace, replayer) for trace in switches.store),
+                handoff_inputs=switch_inputs,
+            )
+            sizes["mtp_switch_traces"] = dram() - before_switches
             sizes["mtp_traces"] = dram() - baseline
             target.trace_dram_bytes_per_bank = sizes
             target.dram_bytes_per_bank["traces"] = sizes["mtp_traces"]

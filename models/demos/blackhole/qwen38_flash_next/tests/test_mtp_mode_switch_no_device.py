@@ -355,7 +355,7 @@ def test_the_traced_chain_routes_its_switches_through_the_captured_handles(monke
 def test_the_traced_hybrid_open_captures_the_switches_and_the_snapshot_before_its_checks() -> None:
     """Source order of ``Qwen38TracedChain.open``: the mode switches are captured with the MTP bodies (their hand-off
     inputs allocated first and acknowledged), the snapshot copies after them; both before the program-cache and the
-    allocation checks; each can be switched off."""
+    allocation checks."""
 
     from models.demos.blackhole.qwen38_flash_next.tools import qwen38_chat_session as session_module
 
@@ -365,7 +365,6 @@ def test_the_traced_hybrid_open_captures_the_switches_and_the_snapshot_before_it
     snapshot = segmented.index("model.snapshot_copies(snapshot)")
     checks = segmented.index("program_cache_count(mesh)")
     assert bodies < snapshot < checks < segmented.index("verify_before_replay")
-    assert "if snapshot_trace_from_env():" in segmented
     mtp_bodies = source[source.index("def capture_segmented_mtp") :]
     allocate = mtp_bodies.index("Qwen38TTNNQSAHandoffInputs.allocate(")  # (mesh, the paged chain's table)
     assert (
@@ -373,22 +372,6 @@ def test_the_traced_hybrid_open_captures_the_switches_and_the_snapshot_before_it
         < mtp_bodies.index("acknowledge_corruptible(tensor)", allocate)
         < mtp_bodies.index("mtp_v2.capture_mode_switches(")
     )
-    assert "if mtp_switch_traces_from_env():" in mtp_bodies
-
-
-@pytest.mark.parametrize("value, expected", (("1", True), ("0", False), ("off", False), ("on", True)))
-def test_the_switch_and_snapshot_traces_flags(monkeypatch, value: str, expected: bool) -> None:
-    from models.demos.blackhole.qwen38_flash_next.tools import qwen38_chat_session as session_module
-
-    monkeypatch.setenv(session_module.MTP_SWITCH_TRACES_ENV, value)
-    monkeypatch.setenv(session_module.SNAPSHOT_TRACE_ENV, value)
-    assert session_module.mtp_switch_traces_from_env() is expected
-    assert session_module.snapshot_trace_from_env() is expected
-    monkeypatch.delenv(session_module.MTP_SWITCH_TRACES_ENV)
-    assert session_module.mtp_switch_traces_from_env() is True
-    monkeypatch.setenv(session_module.SNAPSHOT_TRACE_ENV, "maybe")
-    with pytest.raises(ValueError):  # allow-pytest.raises: contract
-        session_module.snapshot_trace_from_env()
 
 
 def test_a_captured_snapshot_skips_the_eager_copies_and_records_the_position(monkeypatch) -> None:

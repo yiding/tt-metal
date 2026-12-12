@@ -414,8 +414,15 @@ def test_tripwire_hooks_every_listed_entry_point_no_device(wire) -> None:
     for cls_name, methods in (("Tensor", tw.TENSOR_DEVICE_METHODS), ("MeshDevice", tw.MESH_DEVICE_METHODS)):
         for name in methods:
             assert f"ttnn.{cls_name}.{name}" in names, (cls_name, name)
-    for cls in (decorators.FastOperation, decorators.Operation):
+    classes = (decorators.FastOperation, decorators.Operation)
+    originals = [cls.__dict__["__call__"] for cls in classes]
+    # PW4b: the operation hooks are installed only while armed; the busy path runs the original __call__
+    assert all(getattr(original, "_device_tripwire", None) is None for original in originals)
+    assert wire.arm(1.0)
+    for cls in classes:
         assert getattr(cls.__dict__["__call__"], "_device_tripwire", None) is not None
+    wire.disarm()
+    assert [cls.__dict__["__call__"] for cls in classes] == originals
     assert len(ttnn.query_registered_operations()) > 400
 
 
@@ -549,6 +556,127 @@ def test_tripwire_arm_waits_for_a_call_in_flight_no_device() -> None:
     runner.start()
     runner.join()
     assert isinstance(results[0], tw.DeviceTripwireError)
+
+
+def test_tripwire_operation_hooks_round_trip_no_device(wire) -> None:
+    wire, ttnn, _ = wire
+    from ttnn import decorators
+
+    classes = (decorators.FastOperation, decorators.Operation)
+    originals = [cls.__dict__["__call__"] for cls in classes]
+    native = ttnn.synchronize_device
+    assert getattr(native, "_device_tripwire", None) is not None  # the pybind entry points stay installed
+    for _ in range(3):
+        assert wire.arm(1.0)
+        hooks = [cls.__dict__["__call__"] for cls in classes]
+        assert all(hook._device_tripwire is original for hook, original in zip(hooks, originals))
+        wire.disarm()
+        assert all(cls.__dict__["__call__"] is original for cls, original in zip(classes, originals))
+        assert ttnn.synchronize_device is native
+    assert wire.summary()["tripwire_op_installs"] == 3
+    assert wire.arm(1.0)
+    wire.uninstall()  # armed: everything back, operations and pybind entry points
+    assert all(cls.__dict__["__call__"] is original for cls, original in zip(classes, originals))
+    assert getattr(ttnn.synchronize_device, "_device_tripwire", None) is None and not wire.armed
+
+
+def test_tripwire_operation_held_before_install_hits_the_hook_no_device(wire) -> None:
+    wire, ttnn, _ = wire
+    add = ttnn.add  # fetched (and its call site warmed) before the hooks exist
+
+    def site(op):
+        return op(Dev())
+
+    for _ in range(2000):  # past the specializing interpreter's warm-up: the CALL site is specialized
+        with pytest.raises(Exception) as caught:
+            site(add)
+        assert not isinstance(caught.value, tw.DeviceTripwireError)
+    assert wire.arm(1.0)
+    wire.release_arming_thread()
+    with pytest.raises(tw.DeviceTripwireError):
+        site(add)
+    with pytest.raises(tw.DeviceTripwireError):
+        add(Dev())
+    wire.disarm()
+    with pytest.raises(Exception) as caught:
+        site(add)
+    assert not isinstance(caught.value, tw.DeviceTripwireError)
+
+
+class _FakeOperation:
+    inside = threading.Event()
+    release = threading.Event()
+
+    def __init__(self, park: bool) -> None:
+        self.park = park
+        self.python_fully_qualified_name = "fake.op"
+
+    def __call__(self, *args):
+        if self.park:
+            type(self).inside.set()
+            assert type(self).release.wait(5.0)
+        return "ran"
+
+
+def test_tripwire_waits_for_a_thread_inside_an_original_operation_no_device() -> None:
+    wire = tw.DeviceTripwire(lambda value: isinstance(value, Dev))
+    original = _FakeOperation.__dict__["__call__"]
+    wire.add_operation_classes("test", {"_FakeOperation": _FakeOperation})
+    _FakeOperation.inside.clear()
+    _FakeOperation.release.clear()
+    parked = _FakeOperation(park=True)
+    results = []
+    thread = threading.Thread(target=lambda: results.append(parked(Dev())))  # inside the original, unhooked
+    thread.start()
+    try:
+        assert _FakeOperation.inside.wait(5.0)
+        assert not wire.arm(0.05) and not wire.armed  # its frame is on the stack: no arm
+        assert _FakeOperation.__dict__["__call__"] is original  # a failed arm removes the hooks again
+        held = _FakeOperation(park=False)  # an op object fetched while no hook was installed
+        started = time.monotonic()
+        threading.Timer(0.1, _FakeOperation.release.set).start()
+        assert wire.arm(5.0)  # returns once the parked call has returned
+        assert time.monotonic() - started >= 0.09
+        thread.join(5.0)
+        assert results == ["ran"]
+        errors = []
+        other = threading.Thread(target=lambda: errors.append(_call_capture(held)))
+        other.start()
+        other.join()
+        assert isinstance(errors[0], tw.DeviceTripwireError)
+        wire.disarm()
+        assert _FakeOperation.__dict__["__call__"] is original
+        assert held(Dev()) == "ran"
+    finally:
+        _FakeOperation.release.set()
+        thread.join(5.0)
+        wire.uninstall()
+        assert _FakeOperation.__dict__["__call__"] is original
+
+
+def test_tripwire_count_mode_no_device(monkeypatch) -> None:
+    assert not tw.count_from_env({}) and tw.count_from_env({"QWEN38_TRIPWIRE_COUNT": "1"})
+    with pytest.raises(ValueError):
+        tw.count_from_env({"QWEN38_TRIPWIRE_COUNT": "yes"})
+    wire = tw.DeviceTripwire(lambda value: isinstance(value, Dev), count=True)
+    original = _FakeOperation.__dict__["__call__"]
+    wire.add_operation_classes("test", {"_FakeOperation": _FakeOperation})
+    wire.installed = True  # the operation part only (install() would hook the real ttnn)
+    wire.install_ops()
+    try:
+        op = _FakeOperation(park=False)
+        native = wire._wrap("native", lambda *a: "n", method=False)
+        for _ in range(3):
+            op(1)
+        native(2)
+        assert wire.arm(1.0)
+        wire.disarm()
+        assert _FakeOperation.__dict__["__call__"] is not original  # count mode: the hooks stay
+        assert wire.take_counts() == {"test._FakeOperation.__call__": 3, "fake.op": 3, "native": 1}
+        assert wire.take_counts() == {}
+    finally:
+        wire.uninstall()
+    assert _FakeOperation.__dict__["__call__"] is original
 
 
 def _call_capture(fn):

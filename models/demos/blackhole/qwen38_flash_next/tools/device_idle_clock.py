@@ -26,13 +26,14 @@ read device memory on its own is on: the inspector RPC server (``TT_METAL_INSPEC
 launcher sets it to 0 unless set), the watcher, device print or the device profiler. No device DRAM access may happen while the PHY is down (an access may hang the cards until a host-side PCIe
 reset), so the guarantee is structural:
 
-- idle, under the controller lock with no step inside: the :mod:`device_tripwire` is armed (from then on every ttnn
-  call in the process that could reach a device raises, except the controller's own), the fence runs (the adapter's:
+- idle, under the controller lock with no step inside: the :mod:`device_tripwire` is armed (its operation
+  ``__call__`` hooks are installed now and removed at the wake, so the busy path runs none of them; from then on every
+  ttnn call in the process that could reach a device raises, except the controller's own), the fence runs (the adapter's:
   ``ttnn.synchronize_device`` on every command queue of the mesh), the clock goes to long idle (0x54), then the PHY
   goes down (``POWER_SETTING`` with the validity count covering AICLK and MRISC-PHY only, AICLK left at 0: never the
   Tensix bit);
 - wake, in the step path before the step runs: PHY up (the acknowledgement must come back with status 0 and within
-  :data:`PHY_UP_MAX_S`), clock busy (0x52), the tripwire disarmed; any failure faults the controller: the step raises
+  :data:`PHY_UP_MAX_S`), clock busy (0x52), the tripwire disarmed (operation hooks removed); any failure faults the controller: the step raises
   and every later step raises too (the cards' memory state is unknown; nothing is retried).
 
 The firmware replies to ``POWER_SETTING`` only after every memory RISC has finished the PHY message (``mrisc_message``
@@ -51,6 +52,7 @@ import collections
 import contextlib
 import fcntl
 import glob
+import json
 import logging
 import os
 import struct
@@ -381,7 +383,12 @@ class IdleClockController:
         with self.lock:
             self.depth -= 1
             self.last_activity = self.clock()
+            outermost = self.depth == 0
         self.mark_s += time.perf_counter() - started
+        if outermost and self.tripwire is not None and getattr(self.tripwire, "count", False):
+            # debug (QWEN38_TRIPWIRE_COUNT=1): the hooked calls since the last model call ended, this one included
+            counts = self.tripwire.take_counts()
+            logger.info("device tripwire counts: %s", json.dumps(counts, sort_keys=True))
 
     # -- the idle side ------------------------------------------------------------------------------------------------
 

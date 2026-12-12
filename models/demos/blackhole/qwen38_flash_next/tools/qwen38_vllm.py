@@ -1928,9 +1928,9 @@ def idle_gddr_fence(mesh_device: Any, checksum: Any = None) -> None:
 def installed_device_tripwire() -> Any:
     import ttnn
 
-    from models.demos.blackhole.qwen38_flash_next.tools.device_tripwire import DeviceTripwire
+    from models.demos.blackhole.qwen38_flash_next.tools.device_tripwire import DeviceTripwire, count_from_env
 
-    tripwire = DeviceTripwire()
+    tripwire = DeviceTripwire(count=count_from_env())
     tripwire.install(ttnn)
     return tripwire
 

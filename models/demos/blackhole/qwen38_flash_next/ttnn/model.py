@@ -3535,7 +3535,7 @@ class Qwen38TTNNTextModel:
                 qsa_lanes = qsa_module.derive_qsa_lane_inputs(
                     state.position.row, self.qsa_position_constants, state.qsa_chunk_constants, state.qsa_lane_constants
                 )
-            if qsa_module.LANES_AS_DECODE and qsa_module.TOPK_BOUND:
+            if qsa_module.LANES_AS_DECODE:
                 # each lane's own search bound (qsa.LANES_AS_DECODE), derived in the trace from its position entry
                 qsa_lanes = _dataclass_replace(
                     qsa_lanes,

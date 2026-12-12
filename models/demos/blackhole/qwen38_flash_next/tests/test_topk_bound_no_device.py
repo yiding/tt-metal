@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
-"""The position-bounded block top-k (``qsa.TOPK_BOUND``, M4 W3) without a device.
+"""The position-bounded block top-k (M4 W3) without a device.
 
 The bound's exactness rests on two facts: (a) per form, the bound covers every block a row of the call can keep
 (``topk_bound_value`` of the call's largest position: at least that row's complete blocks and BLOCK_TOPK, at most
@@ -11,14 +11,13 @@ on the device by ``test_topk_bound_device.py`` (the W2 check, ``tools/m4/topk_bo
 Here: (a) on the emulated inputs of every form (decode, 32 / 128-row chunks, slab score blocks, verify rows,
 lanes, lane verify rows), selection parity through a tie-preserving top-k model on each form's real masks, the
 device derivations against their emulation on the integer fake, and that every allocation-sized top-k in the
-QSA layer passes its bound (and none does with ``QWEN38_TOPK_BOUND=0``).
+QSA layer passes its bound.
 """
 
 from __future__ import annotations
 
 import ast
 import inspect
-import os
 import textwrap
 
 import pytest
@@ -239,38 +238,16 @@ def test_every_allocation_sized_topk_passes_its_bound() -> None:
     for name, calls in sites.items():
         (call,) = calls
         spreads = [ast.unparse(k.value) for k in call.keywords if k.arg is None]
-        # the slab's score blocks also spread the segmented-body switch (T12, QWEN38_TOPK_FUSED_LONG_ROWS)
-        extra = ["_topk_long_rows()"] if name == "_sparse_indices_slab" else []
-        assert spreads == [f"_topk_bound({BOUNDED_SITES[name]})", *extra], (name, spreads)
+        assert spreads == [f"_topk_bound({BOUNDED_SITES[name]})"], (name, spreads)
+        # the slab's score blocks also take the segmented body (T12)
+        fused = [ast.unparse(k.value) for k in call.keywords if k.arg == "fused_long_rows"]
+        assert fused == (["True"] if name == "_sparse_indices_slab" else []), (name, fused)
 
 
-@pytest.mark.parametrize(
-    "value,expected", [(None, True), ("1", True), ("", True), ("yes", True), ("0", False)], ids=lambda v: repr(v)
-)
-def test_the_fused_long_rows_switch_is_on_unless_zero(value, expected) -> None:
-    # default on (T12 flip); QWEN38_TOPK_FUSED_LONG_ROWS=0 turns it off
-    assert qsa_module._fused_long_rows_from_env(value) is expected
-
-
-def test_the_fused_long_rows_switch_is_on_by_default(monkeypatch) -> None:
-    monkeypatch.delenv("QWEN38_TOPK_FUSED_LONG_ROWS", raising=False)
-    assert qsa_module._fused_long_rows_from_env(os.environ.get("QWEN38_TOPK_FUSED_LONG_ROWS")) is True
-
-
-def test_the_fused_long_rows_switch_states(monkeypatch) -> None:
-    # off: the slab call carries no new keyword, so it is the pre-T12 call (Classic past 32 chunks, bitwise old main)
-    monkeypatch.setattr(qsa_module, "TOPK_FUSED_LONG_ROWS", False)
-    assert qsa_module._topk_long_rows() == {}
-    monkeypatch.setattr(qsa_module, "TOPK_FUSED_LONG_ROWS", True)
-    assert qsa_module._topk_long_rows() == {"fused_long_rows": True}
-
-
-def test_the_off_switch_searches_the_whole_row(monkeypatch) -> None:
+def test_a_missing_bound_searches_the_whole_row() -> None:
     bound = object()
     assert qsa_module._topk_bound(bound) == {"valid_length_tensor": bound}
     assert qsa_module._topk_bound(None) == {}
-    monkeypatch.setattr(qsa_module, "TOPK_BOUND", False)
-    assert qsa_module._topk_bound(bound) == {}
 
 
 def test_the_fake_op_refuses_a_bound_that_cuts_an_unmasked_column() -> None:

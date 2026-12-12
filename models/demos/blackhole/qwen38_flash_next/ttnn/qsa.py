@@ -131,24 +131,20 @@ BLOCK_TOPK = TOKEN_BUDGET // COMPRESS_RATIO
 # the trace from the position, so one capture serves every position). The blocks past a row's position carry
 # INDEXER_MASK_VALUE and rank below every valid (ReLU, >= 0) score, and the selection keeps only the first
 # ``min(complete_blocks, BLOCK_TOPK)`` slots of each row, so the kept slots and their order are unchanged (bitwise,
-# ties included: tests/test_topk_bound_device.py). ``QWEN38_TOPK_BOUND=0`` searches the whole row (the A/B off switch).
-TOPK_BOUND = os.environ.get("QWEN38_TOPK_BOUND", "1") != "0"
+# ties included: tests/test_topk_bound_device.py). Always on.
 # Position-bounded indexer (M4 W5; [[2026-11-21 - q38fn indexer len]]): every indexer_score_dsa call whose block top-k is
-# bounded (TOPK_BOUND) passes the same device scalar as ``kv_len_tensor``, so the indexer scores (and writes) only the
+# bounded passes the same device scalar as ``kv_len_tensor``, so the indexer scores (and writes) only the
 # first ceil32(bound) columns, with those bands dealt over the whole core grid, instead of the whole allocated row. The
 # columns past the bound are left unwritten (stale): sound because the only reader of the score row past the merge is
-# the bounded top-k, which stops at the bound; the scores below it are bitwise the full call's. Needs TOPK_BOUND (an
-# unbounded top-k would read the stale columns). ``QWEN38_INDEXER_BOUND=0`` scores the whole row (the A/B off switch).
-INDEXER_BOUND = os.environ.get("QWEN38_INDEXER_BOUND", "1") != "0"
+# the bounded top-k, which stops at the bound; the scores below it are bitwise the full call's (an unbounded top-k
+# would read the stale columns). Always on.
 # Position-bounded slab selection (W24; [[2026-11-23 - q38fn prefill traces]]): the streamed prefill's slab scores,
 # their TP sum (all-gather), the causal block masks and the block top-k run over the first ``score_blocks`` columns of
 # the compressed block row -- the smallest multiple of ``QWEN38_SLAB_SCORE_GRANULE`` blocks (default 4096 = 16k tokens)
 # holding the slab's last-row top-k bound (:func:`slab_score_blocks`) -- instead of the allocated row, and each score
-# tile's indexer call is bounded on device by its score block's top-k bound (``kv_len_tensor``, as INDEXER_BOUND does
-# for the chunk forms). Bitwise: the block top-k reads only the columns below its bound (at most the width), its order
-# does not depend on the row width (W3), and every column below the bound is computed as before. Needs TOPK_BOUND.
-# ``QWEN38_SLAB_SCORE_BOUND=0`` keeps the allocated width (the A/B off switch).
-SLAB_SCORE_BOUND = os.environ.get("QWEN38_SLAB_SCORE_BOUND", "1") != "0"
+# tile's indexer call is bounded on device by its score block's top-k bound (``kv_len_tensor``, as the bounded indexer
+# does for the chunk forms). Bitwise: the block top-k reads only the columns below its bound (at most the width), its
+# order does not depend on the row width (W3), and every column below the bound is computed as before. Always on.
 SLAB_SCORE_GRANULE_ENV = "QWEN38_SLAB_SCORE_GRANULE"
 DEFAULT_SLAB_SCORE_GRANULE = 4096
 # Key-split sparse_sdpa (M4 W7; [[2026-11-21 - q38fn sdpa split]]): every sparse_sdpa call passes num_key_splits, so a
@@ -204,24 +200,7 @@ TOPK_MULTICORE_ROLES = {
 # score are kept, and the order of tied blocks, follow the segmented rule instead of Classic's merge network. Rows of
 # at most 32 chunks (the 32k build, slabs below ~64k) are unchanged. Needs a build with the op parameter (core-op
 # commit on ``q38fn/topk-stream-op``). Default ON (user-approved after gate v2, [[2026-11-26 - q38fn nb gate recal]]:
-# oracle sets bitwise, depth 64k-160k KL vs the Classic order 0.0099, inside the benign controls' range);
-# ``QWEN38_TOPK_FUSED_LONG_ROWS=0`` restores the Classic body (bitwise the pre-T12 main).
-
-
-def _fused_long_rows_from_env(value: str | None) -> bool:
-    """The switch's value: on unless set to ``0``."""
-
-    return value != "0"
-
-
-TOPK_FUSED_LONG_ROWS = _fused_long_rows_from_env(os.environ.get("QWEN38_TOPK_FUSED_LONG_ROWS"))
-
-
-def _topk_long_rows() -> dict[str, Any]:
-    """The slab block top-k's ``fused_long_rows`` keyword (only when the switch is on; off passes nothing, so the
-    call is the pre-T12 one)."""
-
-    return {"fused_long_rows": True} if TOPK_FUSED_LONG_ROWS else {}
+# oracle sets bitwise, depth 64k-160k KL vs the Classic order 0.0099, inside the benign controls' range).
 
 
 # The plain batched lanes as B 1-row decode steps (M4 W14a, [[2026-11-22 - q38fn lanes tp2]]): each lane's row is
@@ -233,8 +212,8 @@ def _topk_long_rows() -> dict[str, Any]:
 #   are the 1-row decode step's (32 / 16; the ops cap them at grid / rows);
 # * the per-lane indexer form by default (the wide form scores every lane's whole allocated row, unbounded).
 # Default on at TP1 / TP2; TP4's lanes keep their measured form (the largest lane's bound, the multi-row counts, the
-# wide indexer) unless ``QWEN38_LANES_AS_DECODE=1``; ``=0`` switches it off everywhere.
-LANES_AS_DECODE = os.environ.get("QWEN38_LANES_AS_DECODE", "1" if TP_SIZE != 4 else "0") != "0"
+# wide indexer). Tests may flip the module attribute.
+LANES_AS_DECODE = TP_SIZE != 4
 
 
 def topk_row_splits(rows: int, role: str) -> int | None:
@@ -257,23 +236,20 @@ def topk_row_splits(rows: int, role: str) -> int | None:
 # the same region). Bitwise: only where the bytes come from changes. The window ends at ``kv_valid_rows``: the slab's
 # exclusive end P + rows (a paged cache: the pool rows of the request's pages, the physical span holding most of them),
 # a host hint the op does not hash (a stale one only costs speed); without one the window is staged only when the
-# whole cache fits. ``QWEN38_SDPA_L1_STAGE=0`` is the off switch.
-SDPA_L1_STAGE = os.environ.get("QWEN38_SDPA_L1_STAGE", "1") != "0"
+# whole cache fits.
 SDPA_L1_STAGE_KB = int(os.environ.get("QWEN38_SDPA_L1_STAGE_KB", "1024"))
 SDPA_L1_STAGE_MIN_ROWS = int(os.environ.get("QWEN38_SDPA_L1_STAGE_MIN_ROWS", "128"))
 
 # The one-core-per-row sparse_sdpa calls (prefill chunks / slabs, unsplit verify rows; T6,
 # [[2026-11-26 - q38fn t6 sparse sdpa]]), both bitwise:
 #  - ``qk_start_dim = LOCAL_KV_WIDTH``: every query head is zero over the packed row's V columns, so the QK product skips
-#    them (``QWEN38_SDPA_QK_START=0`` off);
+#    them;
 #  - with at most 16 local heads (TP2 / TP4), the query is padded to 16 heads instead of 32 and the op runs on 16x32
-#    tiles, half the per-key-chunk compute (``QWEN38_SDPA_HALF_TILE=0`` off). The output then has 16 heads.
+#    tiles, half the per-key-chunk compute. The output then has 16 heads.
 # Key-split calls (decode, draft, split verify) keep the 32-head query and the full product.
 # The 16-head program's smaller query / state CBs leave room for a larger staging window:
 # ``QWEN38_SDPA_L1_STAGE_KB_H16`` per core (default 1152 KB: 126,720 rows on 110 cores; the op fits up to ~1270 KB, but
 # the model keeps L1 buffers near the top of L1, W40b saw one at 1,481,920 B, which caps the CBs' end ~1184 KB).
-SDPA_QK_START = os.environ.get("QWEN38_SDPA_QK_START", "1") != "0"
-SDPA_HALF_TILE = os.environ.get("QWEN38_SDPA_HALF_TILE", "1") != "0"
 SPARSE_HALF_TILE_HEADS = 16
 SDPA_L1_STAGE_KB_H16 = int(os.environ.get("QWEN38_SDPA_L1_STAGE_KB_H16", "1152"))
 
@@ -282,7 +258,7 @@ def sparse_query_heads(one_core_per_row: bool) -> int:
     """sparse_sdpa's padded query head count: 16 (16x32 tiles) for a one-core-per-row call when the local heads fit,
     else ``SPARSE_QUERY_HEADS``."""
 
-    if SDPA_HALF_TILE and one_core_per_row and QUERY_HEADS_PER_DEVICE <= SPARSE_HALF_TILE_HEADS:
+    if one_core_per_row and QUERY_HEADS_PER_DEVICE <= SPARSE_HALF_TILE_HEADS:
         return SPARSE_HALF_TILE_HEADS
     return SPARSE_QUERY_HEADS
 
@@ -306,7 +282,7 @@ def sdpa_l1_stage_window(
 
     stage_kb = SDPA_L1_STAGE_KB if stage_kb is None else int(stage_kb)
     min_rows = SDPA_L1_STAGE_MIN_ROWS if min_rows is None else int(min_rows)
-    if not SDPA_L1_STAGE or stage_kb <= 0 or rows < min_rows:
+    if stage_kb <= 0 or rows < min_rows:
         return None, None
     capacity = (stage_kb * 1024 // int(row_bytes)) * int(num_cores)
     if capacity <= 0:
@@ -1320,7 +1296,7 @@ class Qwen38TTNNQSAPositionInputs:
     row_keep_bits: Any
     row_fill: Any
     # UINT32 ROW_MAJOR [1,1,1,1] min(max(complete_blocks, BLOCK_TOPK), blocks): the block top-k's device-side search
-    # bound (TOPK_BOUND, topk_large_indices valid_length_tensor); None searches the whole allocated row.
+    # bound (topk_large_indices valid_length_tensor); None searches the whole allocated row.
     topk_valid_length: Any = None
 
     def deallocate(self) -> None:
@@ -1438,7 +1414,7 @@ def derive_qsa_position_inputs(
 
 
 def topk_bound_value(last_position: int, blocks: int) -> int:
-    """Host image of the block top-k's search bound (:data:`TOPK_BOUND`) for rows up to position ``last_position``:
+    """Host image of the block top-k's search bound for rows up to position ``last_position``:
     ``min(max((last_position + 1) >> 2, BLOCK_TOPK), blocks)``, the columns that hold every block a row can keep."""
 
     return min(max((int(last_position) + 1) >> 2, BLOCK_TOPK), int(blocks))
@@ -1456,12 +1432,10 @@ def slab_score_granule_from_env() -> int:
 
 
 def slab_score_blocks(position: int, rows: int, blocks: int, *, granule: int | None = None) -> int:
-    """The score width (compressed blocks) of a ``rows``-row slab at ``position`` (SLAB_SCORE_BOUND): its last row's
+    """The score width (compressed blocks) of a ``rows``-row slab at ``position``: its last row's
     top-k bound (:func:`topk_bound_value`, the largest bound of its score blocks) rounded up to ``granule`` blocks and
-    capped at ``blocks`` (the allocated row; also the result when the bound is off)."""
+    capped at ``blocks`` (the allocated row)."""
 
-    if not (SLAB_SCORE_BOUND and TOPK_BOUND):
-        return int(blocks)
     granule = slab_score_granule_from_env() if granule is None else int(granule)
     bound = topk_bound_value(int(position) + int(rows) - 1, blocks)
     return min(int(blocks), -(-bound // granule) * granule)
@@ -1473,8 +1447,6 @@ def slab_score_widths(blocks: int, *, granule: int | None = None) -> tuple[int, 
     and the gather at that width) may not compile after the decode captures."""
 
     blocks = int(blocks)
-    if not (SLAB_SCORE_BOUND and TOPK_BOUND):
-        return (blocks,)
     granule = slab_score_granule_from_env() if granule is None else int(granule)
     first = -(-min(BLOCK_TOPK, blocks) // granule) * granule
     return tuple(sorted({min(blocks, width) for width in range(first, blocks + granule, granule)}))
@@ -1556,16 +1528,16 @@ def _lane_bound(lanes, lane: int):
 
 def _indexer_bound(bound) -> dict[str, Any]:
     """indexer_score_dsa's keywords for the block top-k's device search bound (``kv_len_tensor``, a K row count): empty
-    (the whole allocated row is scored) when INDEXER_BOUND or TOPK_BOUND is off, or there is no bound."""
+    (the whole allocated row is scored) when there is no bound."""
 
-    return {"kv_len_tensor": bound} if INDEXER_BOUND and TOPK_BOUND and bound is not None else {}
+    return {"kv_len_tensor": bound} if bound is not None else {}
 
 
 def _topk_bound(bound) -> dict[str, Any]:
     """The block top-k's keywords for a device search bound (``valid_length_tensor``); empty (the whole row is
-    searched) when TOPK_BOUND is off or there is no bound."""
+    searched) when there is no bound."""
 
-    return {"valid_length_tensor": bound} if TOPK_BOUND and bound is not None else {}
+    return {"valid_length_tensor": bound} if bound is not None else {}
 
 
 def emulate_qsa_position_inputs(position: int, *, allocated_compressed_blocks: int) -> dict[str, torch.Tensor]:
@@ -1724,7 +1696,7 @@ class Qwen38HoistedMaskAdmission:
     reason: str
 
     def admits(self, blocks: int) -> bool:
-        """The same decision for a narrower score width (SLAB_SCORE_BOUND): the masks of ``blocks`` columns within the
+        """The same decision for a narrower score width (:func:`slab_score_blocks`): the masks of ``blocks`` columns within the
         cap and, when the free DRAM was given, beside the slab's working set."""
 
         if blocks == self.blocks:
@@ -1969,12 +1941,12 @@ class Qwen38TTNNQSAChunkInputs:
     # The slab when its hoist is admitted: the causal block mask of every SLAB_SCORE_BLOCK_ROWS-row score block, BF16
     # ROW_MAJOR ``[1,1,512,blocks]``, derived once from ``complete_blocks_col`` and read by every QSA layer.
     block_masks: tuple[Any, ...] = ()
-    # The block top-k's device search bound (TOPK_BOUND), UINT32 ROW_MAJOR ``[1,1,1,1]``: topk_bound_value of the last
+    # The block top-k's device search bound, UINT32 ROW_MAJOR ``[1,1,1,1]``: topk_bound_value of the last
     # template row (``topk_valid_length``), or for the slab one per SLAB_SCORE_BLOCK_ROWS-row score block
     # (``topk_valid_lengths``, the last row of each block). None / () search the whole allocated row.
     topk_valid_length: Any = None
     topk_valid_lengths: tuple[Any, ...] = ()
-    # The slab's score width (SLAB_SCORE_BOUND, host int): its scores, masks and top-k cover the first ``score_blocks``
+    # The slab's score width (host int): its scores, masks and top-k cover the first ``score_blocks``
     # compressed blocks (:func:`slab_score_blocks`); None covers the allocated row. ``score_arange_row`` is the
     # constants' ``arange_blocks_row`` cut to that width (UINT32 TILE ``[1,1,1,score_blocks]``; None at full width).
     score_blocks: int | None = None
@@ -2715,7 +2687,7 @@ class Qwen38TTNNQSALaneInputs:
     row_fill: Any
     kv_block_start: Any
     kv_row_hit: Any
-    # The block top-k's device search bound (TOPK_BOUND), UINT32 ROW_MAJOR [1,1,1,1]: topk_bound_value of the
+    # The block top-k's device search bound, UINT32 ROW_MAJOR [1,1,1,1]: topk_bound_value of the
     # largest lane position (pad lanes repeat lane 0's), one bound for all 32 rows; None searches the whole row.
     topk_valid_length: Any = None
     # LANES_AS_DECODE: lane u's own bound (topk_bound_value of P_u), one UINT32 [1,1,1,1] per lane; () uses the above.
@@ -3678,7 +3650,7 @@ class Qwen38TTNNQSALaneVerifyInputs:
     stage_b_select: Any  # None in the single-row form
     pool_select: Any
     single_row: bool = False
-    # The block top-k's device search bound (TOPK_BOUND): topk_bound_value of the largest row position, one bound for
+    # The block top-k's device search bound: topk_bound_value of the largest row position, one bound for
     # every row of the pass; None searches the whole row.
     topk_valid_length: Any = None
 
@@ -5191,8 +5163,7 @@ class Qwen38TTNNQSA:
         if key_splits is None:
             stage_kb = SDPA_L1_STAGE_KB_H16 if _shape(sparse_query)[1] == SPARSE_HALF_TILE_HEADS else None
             stage_kwargs = self._sdpa_l1_stage_kwargs(rows, packed_kv_cache, kv_end, state, stage_kb=stage_kb)
-            if SDPA_QK_START:
-                stage_kwargs["qk_start_dim"] = LOCAL_KV_WIDTH
+            stage_kwargs["qk_start_dim"] = LOCAL_KV_WIDTH
         sparse_output = ttnn.transformer.sparse_sdpa(
             sparse_query,
             packed_kv_cache,
@@ -5227,8 +5198,6 @@ class Qwen38TTNNQSA:
         """sparse_sdpa's ``kv_l1_stage_rows`` / ``kv_valid_rows`` keywords of a one-core-per-row call (empty: unstaged;
         ``stage_kb``: the per-core window, default ``SDPA_L1_STAGE_KB``)."""
 
-        if not SDPA_L1_STAGE:
-            return {}
         grid = self.mesh_device.compute_with_storage_grid_size()
         paged = state is not None and _qsa_state_paged(state)
         stage_rows, valid_rows = sdpa_l1_stage_window(
@@ -7050,7 +7019,6 @@ class Qwen38TTNNQSA:
 
         return (
             TP_SIZE == 2
-            and TOPK_BOUND
             and chunk.topk_valid_length is not None
             and hasattr(self._rows_fused, "score_blocks_rows_live")
             and self._rows_fused.live_score_width_enabled()
@@ -7109,7 +7077,7 @@ class Qwen38TTNNQSA:
         The masks are the ones ``chunk.block_masks`` carries (derived once per slab, bitwise these) or, when the hoist
         is not admitted, derived per layer below.
 
-        With a score width (``chunk.score_blocks``, SLAB_SCORE_BOUND) everything above runs on the row's first
+        With a score width (``chunk.score_blocks``) everything above runs on the row's first
         ``score_blocks`` columns: the indexer's logical k is the first ``score_blocks`` compressed rows plus the window
         tile (a paged state's table rows; a flat cache's leading rows, cut once per call), and each score tile's
         indexer call stops at its score block's top-k bound on device (``kv_len_tensor``); the columns past the bound
@@ -7148,8 +7116,8 @@ class Qwen38TTNNQSA:
         for start in range(0, rows, SLAB_SCORE_BLOCK_ROWS):
             # the score block's own search bound (its last row's complete blocks)
             bound = chunk.topk_valid_lengths[start // SLAB_SCORE_BLOCK_ROWS] if chunk.topk_valid_lengths else None
-            # the indexer stops at the same bound (SLAB_SCORE_BOUND)
-            index_bound = _indexer_bound(bound) if SLAB_SCORE_BOUND else {}
+            # the indexer stops at the same bound
+            index_bound = _indexer_bound(bound)
             score_block = getattr(self, "_slab_score_block_fused", None)
             if slab_score is not None and score_block is not None:
                 paged = (
@@ -7251,7 +7219,7 @@ class Qwen38TTNNQSA:
                 _deallocate(scores, *(() if hoisted else (mask,)))
                 _require_shape(masked, (1, 1, SLAB_SCORE_BLOCK_ROWS, blocks), "masked QSA slab block scores")
             block_ids_parts.append(
-                ttnn.experimental.topk_large_indices(masked, k=BLOCK_TOPK, **_topk_bound(bound), **_topk_long_rows())
+                ttnn.experimental.topk_large_indices(masked, k=BLOCK_TOPK, **_topk_bound(bound), fused_long_rows=True)
             )
             _deallocate(masked)
         if index_cache is not state.compressed_index_cache:

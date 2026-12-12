@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
-"""The position-bounded block top-k (``qsa.TOPK_BOUND``) on the process's mesh (``MESH_SHAPE``).
+"""The position-bounded block top-k (``qsa._topk_bound``) on the process's mesh (``MESH_SHAPE``).
 
 1. Selection parity, op level: ``topk_large_indices(row, k=512, valid_length_tensor=bound)`` keeps the same slots in
    the same order as the served whole-row call, over the slots the selection row keeps (the first ``min(n_r, 512)`` of

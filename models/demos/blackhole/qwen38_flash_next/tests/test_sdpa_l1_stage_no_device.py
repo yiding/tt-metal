@@ -4,7 +4,6 @@
 """The prefill sparse_sdpa's L1 KV staging window (W40, qsa.sdpa_l1_stage_window): which calls stage, how many rows,
 and where the window ends (flat caches by the logical end, paged pools by the request's pool rows)."""
 
-from models.demos.blackhole.qwen38_flash_next.ttnn import qsa as qsa_module
 from models.demos.blackhole.qwen38_flash_next.ttnn.qsa import sdpa_l1_stage_window
 
 ROW = 1024  # the TP2 cache row: 512 bf16
@@ -50,8 +49,3 @@ def test_l1_stage_paged_no_device():
     assert _window(2048, 1 << 20, valid_end=2 * page - 7, page_row=row, page_size=page) == (cap, 42 * page)
     # a paged pool without an end is not staged (its tail is not the request's)
     assert _window(2048, 4096, valid_end=None, page_row=row, page_size=page) == (None, None)
-
-
-def test_l1_stage_off_switch_no_device(monkeypatch):
-    monkeypatch.setattr(qsa_module, "SDPA_L1_STAGE", False)
-    assert _window(2048, 262144, valid_end=32768) == (None, None)

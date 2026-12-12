@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """The prefill sparse_sdpa's query head count (T6, qsa.sparse_query_heads): 16 heads (16x32 tiles) for a one-core-per-row
-call when the local heads fit, else the 32-head query; the off switch; its staging window."""
+call when the local heads fit, else the 32-head query; its staging window."""
 
 from models.demos.blackhole.qwen38_flash_next.ttnn import qsa as qsa_module
 from models.demos.blackhole.qwen38_flash_next.ttnn.qsa import (
@@ -19,11 +19,6 @@ def test_sparse_query_heads_no_device():
     # a key-split call keeps the 32-head query
     assert sparse_query_heads(False) == SPARSE_QUERY_HEADS
     assert QUERY_HEADS_PER_DEVICE <= sparse_query_heads(True)
-
-
-def test_sparse_query_heads_off_switch_no_device(monkeypatch):
-    monkeypatch.setattr(qsa_module, "SDPA_HALF_TILE", False)
-    assert sparse_query_heads(True) == SPARSE_QUERY_HEADS
 
 
 def test_half_tile_stage_window_no_device():

@@ -405,12 +405,10 @@ def test_chunk_inputs_after_advancing_the_device_position_are_the_emulation(
     assert inputs.kv_block_start.alive and inputs.row_fill.alive
 
 
-def test_slab_score_blocks_cover_the_last_row_bound_and_stay_in_the_warmed_widths(monkeypatch) -> None:
+def test_slab_score_blocks_cover_the_last_row_bound_and_stay_in_the_warmed_widths() -> None:
     """W24: a slab's score width holds its last row's top-k bound (every column the selection reads), is a granule
     bucket capped at the allocated row, and is one of ``slab_score_widths`` (the widths the chain warms at open)."""
 
-    monkeypatch.setattr(qsa_module, "SLAB_SCORE_BOUND", True)
-    monkeypatch.setattr(qsa_module, "TOPK_BOUND", True)
     for blocks in (8192, 65536, 6144):
         widths = qsa_module.slab_score_widths(blocks, granule=4096)
         assert widths[-1] == blocks and list(widths) == sorted(set(widths))
@@ -421,6 +419,3 @@ def test_slab_score_blocks_cover_the_last_row_bound_and_stay_in_the_warmed_width
                 assert bound <= width <= blocks
                 assert width == blocks or width % 4096 == 0
                 assert width in widths
-    monkeypatch.setattr(qsa_module, "SLAB_SCORE_BOUND", False)
-    assert qsa_module.slab_score_widths(65536) == (65536,)
-    assert qsa_module.slab_score_blocks(0, 2048, 65536) == 65536

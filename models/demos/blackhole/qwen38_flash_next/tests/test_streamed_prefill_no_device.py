@@ -770,8 +770,6 @@ def test_runner_slab_score_widths_follow_the_position_and_the_open_override(monk
             widths.append((chunk, score_blocks)) or SimpleNamespace(deallocate=lambda: None)
         ),
     )
-    monkeypatch.setattr(streamed_module.qsa_module, "SLAB_SCORE_BOUND", True)
-    monkeypatch.setattr(streamed_module.qsa_module, "TOPK_BOUND", True)
     chain = SimpleNamespace(
         built_target=SimpleNamespace(model=model), mesh="mesh", state=SimpleNamespace(layers=[None] * LAYERS),
         chunk_state=short, long_chunk_state=long, slab_state=slab,

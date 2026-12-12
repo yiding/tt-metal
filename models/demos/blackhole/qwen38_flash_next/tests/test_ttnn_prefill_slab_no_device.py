@@ -637,8 +637,8 @@ def _qsa_fake_ttnn(monkeypatch, blocks: int):
         return _AliasingTensor(shape, "concat", tensors[0].dtype, tensors[0].layout)
 
     def topk_large_indices(masked, k, valid_length_tensor=None, fused_long_rows=False):
-        # T12: the slab block top-k passes the segmented-body switch (QWEN38_TOPK_FUSED_LONG_ROWS, default on)
-        assert fused_long_rows is True or fused_long_rows is False, fused_long_rows
+        # T12: the slab block top-k always passes the segmented body
+        assert fused_long_rows is True, fused_long_rows
         if valid_length_tensor is not None:
             live(valid_length_tensor)
             bounds.append(valid_length_tensor)
@@ -732,8 +732,7 @@ def test_qsa_slab_selection_never_frees_its_block_ids_before_use(monkeypatch, ro
     assert len(fake.parts) == rows // block_rows, [part.name for part in fake.parts]
     for tensor in (*inputs.values(), *masks, *topk_bounds):
         assert all(tensor is not gone for gone in fake.freed), tensor.name
-    expected_bounds = list(topk_bounds) if qsa_module.TOPK_BOUND else []
-    assert [b.name for b in fake.bounds] == [b.name for b in expected_bounds], [b.name for b in fake.bounds]
+    assert [b.name for b in fake.bounds] == [b.name for b in topk_bounds], [b.name for b in fake.bounds]
     for part in fake.parts:
         times = sum(part is gone for gone in fake.freed)
         assert times == 1, (part.name, times)
@@ -746,10 +745,9 @@ def test_qsa_slab_selection_never_frees_its_block_ids_before_use(monkeypatch, ro
     else:
         assert cache is not inputs["cache"] and cache.shape == (1, 1, width + CHUNK_ROWS, qsa_module.INDEX_HEAD_DIM)
         assert sum(cache is gone for gone in fake.freed) == 1
-    bounded = qsa_module.SLAB_SCORE_BOUND and qsa_module.INDEXER_BOUND and qsa_module.TOPK_BOUND
     for call, (_, kwargs) in enumerate(fake.indexer_calls):
         assert kwargs["chunk_start_idx"] == width
-        expected = topk_bounds[call * qsa_module.CHUNK_ROWS // block_rows] if bounded else None
+        expected = topk_bounds[call * qsa_module.CHUNK_ROWS // block_rows]
         assert kwargs.get("kv_len_tensor") is expected
 
 

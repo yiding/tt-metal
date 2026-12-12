@@ -107,7 +107,7 @@ def test_live_rows_against_32_rows(mesh_device, rows, position, page_size):
             splits = qsa.topk_row_splits(rows, "verify")
             bound = upload(mesh, torch.tensor([[[[min(max(position // 4 + rows, qsa.BLOCK_TOPK), BLOCKS)]]]]), U32, layout=RM)
             owned.append(bound)
-            top_kw = {"valid_length_tensor": bound} if qsa.TOPK_BOUND else {}
+            top_kw = {"valid_length_tensor": bound}
             scores32_live = ttnn.slice(masked32, (0, 0, 0, 0), (1, 1, rows, BLOCKS), memory_config=DRAM)
             ids_from32 = ttnn.experimental.topk_large_indices(scores32_live, k=qsa.BLOCK_TOPK, num_row_splits=splits, **top_kw)
             ids_live = ttnn.experimental.topk_large_indices(masked_live, k=qsa.BLOCK_TOPK, num_row_splits=splits, **top_kw)

@@ -516,7 +516,7 @@ def test_tp_prefill_then_generic_decode_matches_the_oracle(fake, plan: str) -> N
 
 
 def test_tp_slab_score_width_is_bitwise_the_allocated_row(fake) -> None:
-    """W24: a slab's selection on the first ``score_blocks`` columns (SLAB_SCORE_BOUND: narrowed scores, masks and
+    """W24: a slab's selection on the first ``score_blocks`` columns (narrowed scores, masks and
     top-k, the indexer bounded by its score block's top-k bound) gives the allocated row's outputs and caches bitwise."""
 
     passes, width = [(512, 0), (512, 512)], BLOCKS // 2

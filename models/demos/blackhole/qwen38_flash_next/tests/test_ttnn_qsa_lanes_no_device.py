@@ -208,8 +208,6 @@ def _indexer_written(scores: torch.Tensor, position: int) -> torch.Tensor:
     it are unwritten in the reference (NaN in the fake), while the lane forms write up to their own (wider) bound.
     The selection over them is still compared in full through ``sparse_indices``."""
 
-    if not (qsa_module.INDEXER_BOUND and qsa_module.TOPK_BOUND):
-        return scores
     blocks = scores.shape[-1]
     bound = qsa_module.topk_bound_value(position, blocks)
     return scores[..., : min(max(-(-bound // 32) * 32, 32), blocks)]

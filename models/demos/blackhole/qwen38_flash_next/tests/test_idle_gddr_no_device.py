@@ -615,6 +615,13 @@ def test_checksum_finds_compares_and_rotates_no_device(tmp_path, monkeypatch) ->
     root.expert_cache.slots = (FakeTensor(256),)
     root.host_only = FakeTensor(64, device=False)
     root.foreign = types.SimpleNamespace(hidden=FakeTensor(8))  # not a model object: not walked
+    import functools
+
+    partial_held = FakeTensor(128)
+    root.hook = functools.partial(print, partial_held)  # held by a partial: walked
+    found = ck.find_device_tensors(root, fake_ttnn)
+    assert any(tensor is partial_held for _, tensor in found)
+    del root.hook
     found = ck.find_device_tensors(root, fake_ttnn)
     assert [path for path, _ in found] == [
         "root.expert_cache.slots[0]",

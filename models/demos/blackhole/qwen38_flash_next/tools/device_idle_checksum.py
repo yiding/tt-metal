@@ -17,6 +17,8 @@ from __future__ import annotations
 import logging
 import os
 import time
+import functools
+import types
 import zlib
 from typing import Any
 
@@ -27,7 +29,7 @@ logger = logging.getLogger("vllm.qwen38_flash_next.idle_clock")
 CHECKSUM_ENV = "QWEN38_IDLE_CHECKSUM"
 CHECKSUM_MB_ENV = "QWEN38_IDLE_CHECKSUM_MB"
 _MAX_OBJECTS = 400_000
-_MAX_DEPTH = 14
+_MAX_DEPTH = 32
 
 
 def _category(path: str) -> str:
@@ -58,7 +60,25 @@ def find_device_tensors(root: Any, ttnn: Any) -> list[tuple[str, Any]]:
             except Exception:
                 pass
             continue
-        if isinstance(value, (str, bytes, int, float, bool, type(None))) or callable(value) and not hasattr(value, "__dict__"):
+        if isinstance(value, (str, bytes, int, float, bool, type(None))):
+            continue
+        if isinstance(value, functools.partial):
+            stack.append((f"{path}.func", value.func, depth + 1))
+            for index, item in enumerate(value.args):
+                stack.append((f"{path}.args[{index}]", item, depth + 1))
+            for key, item in value.keywords.items():
+                stack.append((f"{path}.kw[{key}]", item, depth + 1))
+            continue
+        if isinstance(value, types.MethodType):
+            stack.append((f"{path}.__self__", value.__self__, depth + 1))
+            continue
+        if isinstance(value, types.FunctionType):
+            if (value.__module__ or "").startswith("models."):
+                for index, cell in enumerate(value.__closure__ or ()):
+                    try:
+                        stack.append((f"{path}.<cell{index}>", cell.cell_contents, depth + 1))
+                    except ValueError:  # an empty cell
+                        pass
             continue
         if isinstance(value, dict):
             for key, item in list(value.items()):
@@ -105,6 +125,7 @@ class IdleChecksum:
         self.max_unpacked = int(max_mb * 2**20)
         self.skipped_bytes = 0
         self.read_errors = 0
+        self.found_by_category: dict[str, int] = {}
         self.cursor = {"kv": 0, "expert": 0, "other": 0}
         self.pending: list[tuple[str, Any, list[int]]] | None = None
         self.mode = ""
@@ -173,6 +194,10 @@ class IdleChecksum:
         tensors = find_device_tensors(self.root, self.ttnn)
         self.found_tensors = len(tensors)
         self.found_bytes = sum(_nbytes(tensor) for _, tensor in tensors)
+        self.found_by_category = {}
+        for path, tensor in tensors:
+            category = _category(path)
+            self.found_by_category[category] = self.found_by_category.get(category, 0) + _nbytes(tensor)
         self.pending = []
         for path, tensor in self._select(tensors):
             try:
@@ -235,6 +260,7 @@ class IdleChecksum:
             "checksum_found_tensors": self.found_tensors,
             "checksum_found_gib": round(self.found_bytes / 2**30, 2),
             "checksum_skipped_gib": round(self.skipped_bytes / 2**30, 2),
+            "checksum_found_gib_by_category": {k: round(v / 2**30, 2) for k, v in self.found_by_category.items()},
             "checksum_read_errors": self.read_errors,
             "checksum_before_ms_max": round(1e3 * self.before_max_s, 1),
             "checksum_after_ms_max": round(1e3 * self.after_max_s, 1),

@@ -79,7 +79,7 @@ per card per pass.
   `0,1,2,7,10,13`: fewer fully resident layers leave DRAM for the slots) and `QWEN38_EXPERT_CACHE_SETS` (the warm start,
   `ttnn/expert_cache_warm.json`, the C1 hot-set ranking), keeping any of them you set. It prints
   `INFO qwen38: expert cache on (...)`.
-- **Off.** `QWEN38_EXPERT_CACHE=0` (or `off`, `false`, `no`): no gate exports, the resident layers and pinned cache
+- **Off.** `QWEN38_EXPERT_CACHE=0` (or `off`, `none`; any case): no gate exports, the resident layers and pinned cache
   size are those of the launch without the cache, and the tokens are bitwise those of that launch.
 - **Other launches** (TP1, `--max-model-len` above 32768, seqs 3-4): off, with one line
   `INFO qwen38: expert cache off for this launch (...)`. An explicit `QWEN38_EXPERT_CACHE=1` there prints a `WARNING`

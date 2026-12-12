@@ -264,7 +264,7 @@ def test_stager_matches_the_c1_builder(mesh_device, cq_id, copier):
         routed_expert_cache,
     )
     from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import Qwen38MeshContract
-    from models.demos.blackhole.qwen38_flash_next.ttnn.hybrid import build_expert_cache_slot
+    from models.demos.blackhole.qwen38_flash_next.tests.helpers.expert_cache_reference import build_expert_cache_slot
 
     ring = live_ring_size(mesh_device)
     cache = routed_expert_cache(CACHE_ROOT / "caches", TP_SIZE, ring)

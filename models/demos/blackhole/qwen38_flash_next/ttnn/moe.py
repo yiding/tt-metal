@@ -456,7 +456,7 @@ class Qwen38HostRoutedExperts:
     # reads neither after the reduce-scatter, and another chunk's segments run at that cut (no L1 tensor may live
     # across it). The add's shard mark then takes the persistent replicated ``host_routed_pad`` as its reference.
     release_before_resume: bool = False
-    # M5 C1 (expert cache prototype, ``QWEN38_EXPERT_CACHE_PROTO``): a :class:`Qwen38ExpertCacheSlot` of this layer's
+    # M5 C1 / C2 (the expert cache): a :class:`Qwen38ExpertCacheSlot` of this layer's
     # hot experts on the device. The device computes their (row, k) entries (one ``moe_compute`` call on the slot, in
     # the segment after the cut, so it overlaps the host's read and CPU call) and adds them to the shared partial before
     # the all-reduce; the CPU MoE's mask drops them, so the host's sum holds the missed experts only.

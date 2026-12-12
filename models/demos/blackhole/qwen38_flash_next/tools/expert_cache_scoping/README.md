@@ -1,7 +1,5 @@
 Expert-cache scoping tools (D33; scratch, not for main as is). Copies of `/data/q38fn-ws/validation/d33/` scripts.
 
-- `capture_sitecustomize.py`: capture hook (a `sitecustomize` overlay on PLUGIN_SRC/PYTHONPATH, env `Q38_D33_OUT`):
-  per host-routed MoE call the routing ids, per verify pass the accepted counts / lanes, placement and DRAM samples.
 - `q.sh` capture queue (RESIDENT=0 + forced chunk driver; production-placement validation), `d33_client.py` sampled
   serve client, `prep_workload.py` / `prep_long.py` workload builder.
 - `parse.py` -> passes / requests; `sim.py` offline cache simulator (static / seeded / LRU / LFU / admission, EP2

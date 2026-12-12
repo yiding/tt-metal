@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """D32: ``fused/greedy_tail.candidate_rows`` (``rows_scan`` + ``rows_merge``, the split verify's candidate rows under
-``QWEN38_MTP_FUSED_CANDIDATES=1``) on the device.
+``fused_candidates``, the default) on the device.
 
 Bitwise against the host model: per row the top 32 in (value desc, id asc) order, values the bf16 widened to fp32, ids
 rebased by the vocab-start tile. Against the ``ttnn.topk`` chain (``Qwen38TTNNLMHead.sampling_candidates``'s per-shard

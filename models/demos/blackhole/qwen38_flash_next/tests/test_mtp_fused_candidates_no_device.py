@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
-"""D32 without a device: ``QWEN38_MTP_FUSED_CANDIDATES`` (default on since D34), the split's candidate-row dispatch, the
+"""D32 without a device: the split's ``fused_candidates`` (default on since D34), the split's candidate-row dispatch, the
 greedy_tail candidate rows' geometry (groups, staging) and the kernels' selection rule (a host model of rows_scan +
 rows_merge against the canonical top 32), and the argument that every consumer is blind to the order inside a tie
 group."""
@@ -21,33 +21,12 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.fused import greedy_tail
 K = greedy_tail.CANDIDATES
 
 
-def test_no_device_switch_defaults_on(expect_error) -> None:
-    # D34: unset / empty is on (the default), 1 on, 0 off, anything else an error (the D31 switches' parse)
-    env = mtp_v2.FUSED_CANDIDATES_ENV
-    assert env == "QWEN38_MTP_FUSED_CANDIDATES"
-    assert mtp_v2.fused_candidates_from_env({}) is True
-    assert mtp_v2.fused_candidates_from_env({env: ""}) is True
-    assert mtp_v2.fused_candidates_from_env({env: " "}) is True
-    assert mtp_v2.fused_candidates_from_env({env: "0"}) is False
-    assert mtp_v2.fused_candidates_from_env({env: " 0 "}) is False
-    assert mtp_v2.fused_candidates_from_env({env: "1"}) is True
-    assert mtp_v2.fused_candidates_from_env({env: " 1 "}) is True
-    for bad in ("on", "true", "2", "yes", "off"):
-        with expect_error(ValueError, match=env):
-            mtp_v2.fused_candidates_from_env({env: bad})
-
-
 def test_no_device_default_follows_the_candidate_row_kernel() -> None:
-    # D34: the default needs the candidate_row fused kernel; QWEN38_FUSED_OFF naming it turns the default off, while an
-    # explicit 1 stays on (the split's allocate then refuses it)
-    env = mtp_v2.FUSED_CANDIDATES_ENV
+    # D34: on wherever the candidate_row fused kernel is; QWEN38_FUSED_OFF naming it turns it off (the topk chain)
     for tp in ("1", "2", "4"):
         assert mtp_v2.fused_candidates_resolved({"QWEN38_TP": tp}) is True
-        assert mtp_v2.fused_candidates_resolved({"QWEN38_TP": tp, env: "0"}) is False
     off = {"QWEN38_TP": "2", "QWEN38_FUSED_OFF": greedy_tail.CANDIDATE_ROW}
     assert mtp_v2.fused_candidates_resolved(off) is False
-    assert mtp_v2.fused_candidates_resolved({**off, env: ""}) is False
-    assert mtp_v2.fused_candidates_resolved({**off, env: "1"}) is True
 
 
 def test_no_device_split_dispatch(monkeypatch) -> None:

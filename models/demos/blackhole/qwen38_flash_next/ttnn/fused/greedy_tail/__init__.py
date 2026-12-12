@@ -711,7 +711,7 @@ def candidate_rows(logits, *, vocab_start, memory_config=ttnn.DRAM_MEMORY_CONFIG
 
 
 def sampling_candidates_rows_fused(lm_head, logits, constants, *, into=None):
-    """D32 (``QWEN38_MTP_FUSED_CANDIDATES``): ``Qwen38TTNNLMHead.sampling_candidates`` for 1..32 rows from
+    """D32 (the split's ``fused_candidates``): ``Qwen38TTNNLMHead.sampling_candidates`` for 1..32 rows from
     :func:`candidate_rows` and the chain's one all_gather, copied into ``into`` (``constants.readback_row`` by
     default); returns the gathered replicated rows ``[1,1,rows,SAMPLING_CANDIDATE_ROW_SHAPE[3]]``."""
 

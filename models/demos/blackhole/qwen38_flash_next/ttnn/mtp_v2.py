@@ -386,7 +386,7 @@ class Qwen38TTNNVerifySplit:
     # decision buffers above, ``statistics`` and the draft sampler's uniforms / q_index); None: the host decides every
     # split pass
     spec_control: Any = None
-    # D32 (QWEN38_MTP_FUSED_CANDIDATES, default on since D34, =0 off): the candidate rows from the greedy_tail scan,
+    # D32 (default on since D34; QWEN38_FUSED_OFF=candidate_row off): the candidate rows from the greedy_tail scan,
     # not ttnn.topk
     fused_candidates: bool = False
     # D37 item 2 (QWEN38_FUSED_OFF=sampler_greedy_from_row turns it off; needs the draft sampler and fused_candidates):
@@ -421,7 +421,7 @@ class Qwen38TTNNVerifySplit:
 
             if not fused_kernels.enabled(fused_greedy_tail.CANDIDATE_ROW):
                 raise ValueError(
-                    f"{FUSED_CANDIDATES_ENV}=1 needs the greedy_tail scan's candidate row (QWEN38_FUSED_OFF names it)"
+                    "fused_candidates needs the greedy_tail scan's candidate row (QWEN38_FUSED_OFF names it)"
                 )
         if spec_control and draft_sampler is None:
             raise ValueError("the device speculative accept (D26) needs the split's draft sampler (D21)")
@@ -795,7 +795,7 @@ def allocate_verify_state(
     ``candidates_constants`` adds the split verify's buffers (:class:`Qwen38TTNNVerifySplit`); with them and the
     alignment rows, ``draft_sampling`` (None: ``QWEN38_MTP_SAMPLED_DRAFTS``) adds the D21 device draft sampler, and with
     it ``spec_accept`` (None: ``QWEN38_MTP_SPEC_DEVICE_ACCEPT``) the D26 device accept's control row;
-    ``fused_candidates`` (None: ``QWEN38_MTP_FUSED_CANDIDATES`` through :func:`fused_candidates_resolved`) builds the
+    ``fused_candidates`` (None: :func:`fused_candidates_resolved`, the ``candidate_row`` fused kernel) builds the
     split's candidate rows from the scan (D32).
     """
 
@@ -2406,36 +2406,16 @@ def spec_device_accept_from_env(environ: Mapping[str, str] | None = None) -> boo
     return raw != "0"
 
 
-FUSED_CANDIDATES_ENV = "QWEN38_MTP_FUSED_CANDIDATES"
-
-
-def fused_candidates_from_env(environ: Mapping[str, str] | None = None) -> bool:
-    """``QWEN38_MTP_FUSED_CANDIDATES`` (D32): 1 / unset / empty (the default since D34) builds the split verify's
-    candidate rows (head, tail, draft) from the ``greedy_tail`` scan's per-core candidate lists instead of
-    ``ttnn.topk``; 0 keeps the topk chain, bitwise the pre-D32 forms. Any other value is an error (as
-    ``QWEN38_MTP_SPEC_DEVICE_ACCEPT``). The scan gives the chain's values lane for lane and the ids in (value desc, id
-    asc) order; ttnn.topk leaves a tie group's ids unordered, and at a tie across a shard's 32nd place the scan keeps
-    the lowest ids. Every consumer orders a row by (value desc, id asc) first (``device_sampler_reference``,
-    ``mtp_accept.row_kept_set``, the host's ``_candidate_scores``). The default follows the ``candidate_row`` fused
-    kernel: with ``QWEN38_FUSED_OFF`` naming it, unset / empty is off (:func:`fused_candidates_resolved`); an explicit 1
-    then refuses the split."""
-
-    env = os.environ if environ is None else environ
-    raw = env.get(FUSED_CANDIDATES_ENV, "1").strip()
-    if raw not in ("0", "1", ""):
-        raise ValueError(f"{FUSED_CANDIDATES_ENV} must be 0 or 1, got {raw!r}")
-    return raw != "0"
-
-
 def fused_candidates_resolved(environ: Mapping[str, str] | None = None) -> bool:
-    """The split's ``fused_candidates`` from the environment (D34): :func:`fused_candidates_from_env`, except that the
-    default (unset / empty) is off while ``QWEN38_FUSED_OFF`` disables the ``candidate_row`` kernel the rows need."""
+    """The split's ``fused_candidates`` (D32; the default since D34): the split verify's candidate rows (head, tail,
+    draft) from the ``greedy_tail`` scan's per-core candidate lists instead of ``ttnn.topk``, wherever the
+    ``candidate_row`` fused kernel the rows need is enabled (``QWEN38_FUSED_OFF`` naming it keeps the topk chain). The
+    scan gives the chain's values lane for lane and the ids in (value desc, id asc) order; ttnn.topk leaves a tie
+    group's ids unordered, and at a tie across a shard's 32nd place the scan keeps the lowest ids. Every consumer orders
+    a row by (value desc, id asc) first (``device_sampler_reference``, ``mtp_accept.row_kept_set``, the host's
+    ``_candidate_scores``)."""
 
     env = os.environ if environ is None else environ
-    if not fused_candidates_from_env(env):
-        return False
-    if env.get(FUSED_CANDIDATES_ENV, "").strip() == "1":
-        return True
     from models.demos.blackhole.qwen38_flash_next.ttnn import fused as fused_kernels
     from models.demos.blackhole.qwen38_flash_next.ttnn.fused import greedy_tail as fused_greedy_tail
 
@@ -3104,19 +3084,11 @@ class Qwen38TTNNDraftState:
     zero_row: Any = None
 
 
-DRAFT_DERIVE_ENV = "QWEN38_MTP_DRAFT_DERIVE_FUSED"
-
-
-def draft_derive_fused(model, environ: Mapping[str, str] | None = None) -> bool:
+def draft_derive_fused(model) -> bool:
     """D19 ([[2026-11-28 - q38fn d19 mtp draft tt]]): whether the draft rows take
-    ``qsa.derive_qsa_single_row_chunk`` (bitwise the chain; default on where the model runs the fused position derive,
-    ``QWEN38_MTP_DRAFT_DERIVE_FUSED=0`` keeps the chain)."""
+    ``qsa.derive_qsa_single_row_chunk`` (bitwise the chain): wherever the model runs the fused position derive."""
 
-    env = os.environ if environ is None else environ
-    raw = env.get(DRAFT_DERIVE_ENV, "1").strip()
-    if raw not in ("0", "1"):
-        raise ValueError(f"{DRAFT_DERIVE_ENV} must be 0 or 1, got {raw!r}")
-    return raw == "1" and getattr(model, "_position_derive", None) is not None
+    return getattr(model, "_position_derive", None) is not None
 
 
 def _validate_draft_state(model: Qwen38TTNNTextModel, verify: Qwen38TTNNVerifyState, draft: Qwen38TTNNDraftState):
@@ -5251,8 +5223,6 @@ def capture_mode_switches(
 
 
 __all__ = [
-    "FUSED_CANDIDATES_ENV",
-    "fused_candidates_from_env",
     "fused_candidates_resolved",
     "split_candidate_rows",
     "accept_rows",

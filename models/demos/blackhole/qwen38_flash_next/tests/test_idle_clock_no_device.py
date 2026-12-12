@@ -322,3 +322,31 @@ def test_armable_only_on_a_real_mesh_outside_the_simulator_no_device(monkeypatch
     assert vllm_adapter.idle_clock_armable(FakeMesh())
     monkeypatch.setenv("TT_METAL_SIMULATOR", "/data/config/libttsim_bh.so")
     assert not vllm_adapter.idle_clock_armable(FakeMesh())
+
+
+def test_host_swap_calls_are_marked_no_device(monkeypatch) -> None:
+    adapter, log, made = scripted(monkeypatch)
+
+    class FakeSwap:
+        def pump(self, *, reused=(), needed=(), idle=False) -> int:
+            log.append(f"pump idle={idle}")
+            return 1
+
+        def describe(self) -> dict:
+            return {}
+
+    class Holder:
+        swap = None
+
+    adapter.sequence = Holder()
+    swap = FakeSwap()
+    adapter.attach_kv_swap(swap)
+    assert swap.pump(idle=True) == 1  # before arming: a plain call
+    adapter.warmup_model_decode()
+    ctl = adapter.idle_clock
+    ctl.clock.now += 5
+    assert ctl.poll_once()
+    assert swap.pump(idle=True) == 1  # the connector's idle pump wakes the cards first
+    assert log[-3:] == ["idle", "busy", "pump idle=True"] and ctl.wakes == 1
+    assert not getattr(swap.describe, "__wrapped__", None)  # host-only calls stay unwrapped
+    adapter.release_persistent_capture()

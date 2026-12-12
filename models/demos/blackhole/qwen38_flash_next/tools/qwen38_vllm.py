@@ -1901,6 +1901,9 @@ IDLE_CLOCK_ENTRY_POINTS = (
     "warmup_model_decode",
 )
 
+# the host-swap backend's calls the plugin's KV connector makes itself (qwen38_vllm_swap.Qwen38VLLMSwap)
+IDLE_CLOCK_SWAP_CALLS = ("save_request_state", "save_blocks", "pump", "free", "stage", "wait")
+
 
 def idle_clock_armable(mesh_device: Any) -> bool:
     """The controller runs only on a real mesh (the no-device suites pass stand-ins) and never under the simulator."""
@@ -2271,6 +2274,27 @@ class Qwen38ForCausalLM:
 
         self.kv_swap = swap
         self.sequence.swap = swap
+        self._mark_swap_calls(swap)
+
+    def _mark_swap_calls(self, swap: Any) -> None:
+        """PW2: the plugin's host-swap connector calls the backend directly (block gathers and loads outside the
+        entry points, e.g. ``pump(idle=True)`` with no forward): those calls are idle-clock steps too."""
+
+        for name in IDLE_CLOCK_SWAP_CALLS:
+            method = getattr(swap, name, None)
+            if callable(method):
+                setattr(swap, name, self._idle_clock_call(method))
+
+    def _idle_clock_call(self, method: Callable[..., Any]) -> Callable[..., Any]:
+        @functools.wraps(method)
+        def marked(*args: Any, **kwargs: Any) -> Any:
+            controller = self.__dict__.get("idle_clock")
+            if controller is None:
+                return method(*args, **kwargs)
+            with controller.step():
+                return method(*args, **kwargs)
+
+        return marked
 
     @property
     def paged_chain(self) -> Any:

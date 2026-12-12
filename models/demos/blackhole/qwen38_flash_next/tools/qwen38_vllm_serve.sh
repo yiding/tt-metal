@@ -37,7 +37,9 @@
 #   TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES* (the build's offloaded expert layers + 2, tools/qwen38_pinned_cache.sh:
 #   TP2 --max-model-len 32704 24 GiB, 262080 31 GiB, 262080 x --max-num-seqs 2 35 GiB, +1 layer with MTP; TP1 68 GiB;
 #   + host_gib with the TT host-swap KV connector; at most half the host RAM), TT_METAL_CACHE* ($QWEN38_CACHE_ROOT/jit-cache),
-#   OMP_NUM_THREADS* (4), PYTHONNOUSERSITE=1. The adapter's own switches (QWEN38_STREAM_MIN_ROWS, QWEN38_CACHE_ROOT,
+#   OMP_NUM_THREADS* (4), PYTHONNOUSERSITE=1, TT_METAL_INSPECTOR_RPC* (0: the idle GDDR powerdown below refuses to run
+#   with the inspector RPC server on; set 1 to keep the server for tt-triage, and stage 2 then stays off with a
+#   warning). The adapter's own switches (QWEN38_STREAM_MIN_ROWS, QWEN38_CACHE_ROOT,
 #   QWEN38_VLLM_* ...) pass through from the environment unchanged.
 #
 # Images (VS5): the host vision tower runs in the EngineCore: QWEN38_VLLM_VISION_DEVICE auto (default: CUDA when torch
@@ -54,6 +56,12 @@
 # QWEN38_QSA_PAGED=0), --reasoning-parser qwen3 (serve only) and
 # --additional-config '{"tt": {"num_command_queues": 2, "l1_small_size": 24576, "trace_region_size": 0,
 # "sample_on_device_mode": "all"}}'. Two command queues are required: the adapter refuses any other count.
+#
+# Idle power (PW2, PW3): after QWEN38_IDLE_CLOCK_S* seconds (default 30) with no model call the cards go to the long-idle
+# AI clock and their GDDR PHY powers down (QWEN38_IDLE_GDDR*, default 1; 0 keeps the clock idle only;
+# QWEN38_IDLE_CLOCK_S=0 turns both off); the next request wakes them first (about 4 ms). While the server sits idle
+# nothing else may touch the cards' memory: no second UMD process, tt-smi, tt-triage or memory-reading tool against the
+# held cards (the card lock enforces this for scripted runs; a person running one by hand is outside it).
 #
 # MTP speculative decoding (M3 tasks V7, V9) is vLLM's own argument, passed through like any other:
 #     serve --speculative-config '{"method": "mtp", "num_speculative_tokens": 4}'
@@ -130,6 +138,7 @@ export TT_METAL_TRACE_ALLOC_TRACKING=1
 export TT_METAL_CACHE="${TT_METAL_CACHE:-${QWEN38_CACHE_ROOT:-/data/models/qwen38-cache}/jit-cache}"
 export QWEN38_TTNN_CHECKOUT="${QWEN38_TTNN_CHECKOUT:-$TT_METAL_HOME}"
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}"
+export TT_METAL_INSPECTOR_RPC="${TT_METAL_INSPECTOR_RPC:-0}" # stage 2 of the idle controller refuses with it on
 export PYTHONNOUSERSITE=1
 export VLLM_WORKER_MULTIPROC_METHOD=spawn
 export EXTRA_MODELS_DIR="$MODEL_DIR/vllm_bundle"

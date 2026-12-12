@@ -122,6 +122,15 @@ cache-off launch exactly (resident layers and pinned cache size included). Every
 runs without it and says so in one info line; asking for it there (`QWEN38_EXPERT_CACHE=1`) falls back to off with
 a warning. [docs/VLLM.md](docs/VLLM.md#decode-expert-cache) has the knobs and the log lines.
 
+Idle power: a vLLM server with no request for `QWEN38_IDLE_CLOCK_S` seconds (default 30) puts both cards at the
+long-idle AI clock and powers their GDDR PHY down (self-refresh; about 150 to 97 W per card on a p150a), and wakes
+them before the next request touches the device (about 4 ms more time to first token). `QWEN38_IDLE_GDDR=0` keeps the
+clock part only, `QWEN38_IDLE_CLOCK_S=0` turns both off. The PHY powerdown needs `TT_METAL_INSPECTOR_RPC=0`, which
+the serve launcher sets unless you set it (with the inspector RPC server on, for tt-triage, it stays off and says so).
+While a server sits idle nothing else may touch the cards' memory (a second UMD process, tt-smi, tt-triage): an
+access with the PHY down may hang the cards until a host PCIe reset. Every device call inside the server is fenced and
+guarded; tools outside it are not.
+
 Two conversations of up to 262k each (TP2, `--max-num-seqs 2`, `--max-model-len 262080`, the TT host-swap KV
 connector, optional MTP 4): [docs/VLLM.md](docs/VLLM.md) has the launch, the knobs, the measured numbers and the
 known limits.

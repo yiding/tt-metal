@@ -292,7 +292,8 @@ def test_failed_phy_up_at_stop_keeps_the_wire_armed_no_device() -> None:
 
 
 def test_switch_and_refusals_no_device() -> None:
-    assert not idle_clock.gddr_from_env({}) and not idle_clock.gddr_from_env({"QWEN38_IDLE_GDDR": "0"})
+    assert idle_clock.gddr_from_env({})  # PW4: on by default
+    assert not idle_clock.gddr_from_env({"QWEN38_IDLE_GDDR": "0"})
     assert idle_clock.gddr_from_env({"QWEN38_IDLE_GDDR": "1"})
     with pytest.raises(idle_clock.IdleClockError):
         idle_clock.gddr_from_env({"QWEN38_IDLE_GDDR": "yes"})
@@ -323,7 +324,16 @@ def test_switch_and_refusals_no_device() -> None:
         assert ctl is not None and not ctl.gddr and ctl.tripwire is None
     assert len(made) == 1  # a refused stage 2 installs no tripwire
     assert idle_clock.controller_from_env({**ok, "QWEN38_IDLE_CLOCK_S": "0"}, cards, fence=lambda: None) is None
-    assert not idle_clock.controller_from_env({}, cards).gddr  # default: stage 1
+    assert not idle_clock.controller_from_env({}, cards).gddr  # the default asks, but no fence on this path: stage 1
+    made.clear()
+    default = idle_clock.controller_from_env(
+        {"TT_METAL_INSPECTOR_RPC": "0"}, cards, fence=lambda: None, tripwire_factory=factory
+    )
+    assert default.gddr and default.idle_after_s == 30.0 and len(made) == 1  # unset QWEN38_IDLE_GDDR: stage 2 on
+    off = idle_clock.controller_from_env(
+        {"TT_METAL_INSPECTOR_RPC": "0", "QWEN38_IDLE_GDDR": "0"}, cards, fence=lambda: None, tripwire_factory=factory
+    )
+    assert not off.gddr and len(made) == 1  # 0: stage 1 only, no tripwire
     with pytest.raises(idle_clock.IdleClockError):
         idle_clock.IdleClockController(PhyCards(log), 2.0, fence=lambda: None)  # a fence without a tripwire
 

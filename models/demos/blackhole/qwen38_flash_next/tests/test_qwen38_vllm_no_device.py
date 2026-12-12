@@ -1292,6 +1292,15 @@ def test_no_device_the_run_wrapper_environment_per_tp(tp) -> None:
         assert "TT_MESH_GRAPH_DESC_PATH" not in lines  # the 1x1 mesh takes no two-card descriptor
     kwargs = json.loads(lines["QWEN38_VLLM_LLM_KWARGS"])
     assert kwargs["additional_config"]["tt"]["num_command_queues"] == 2 and kwargs["max_model_len"] == 32704
+    assert lines["TT_METAL_INSPECTOR_RPC"] == "0"  # PW4: the idle GDDR powerdown needs the inspector RPC server off
+    kept = subprocess.run(
+        ["bash", str(WRAPPER), "--tp", str(tp), "env"],
+        env={**environ, "TT_METAL_INSPECTOR_RPC": "1"},
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    assert "TT_METAL_INSPECTOR_RPC=1" in kept.splitlines()  # an explicit setting wins (stage 2 then refuses)
     assert subprocess.run(["bash", str(WRAPPER), "--tp", "4", "env"], env=environ, capture_output=True).returncode == 2
 
 

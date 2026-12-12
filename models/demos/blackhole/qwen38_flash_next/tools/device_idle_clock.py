@@ -9,8 +9,8 @@ the clock at the maximum (about 19 W per card more than long idle; [[2026-12-12 
 The messages go through the kernel driver only (tt-kmd >= 2.12, ``TENSTORRENT_IOCTL_SMC_MSG`` on the driver's own ARC
 queue): no UMD, no TLB mappings. Each card node is opened ``O_RDWR | O_APPEND``, which makes the fd non-exclusive and
 power-neutral (it adds nothing to the driver's power aggregation and its close changes no power state), so it coexists
-with the serving process's own UMD handle. Only the two clock messages are sent: never a forced clock, and never the
-Tensix / GDDR PHY / L2CPU power bits.
+with the serving process's own UMD handle. Only the two clock messages and stage 2's two GDDR PHY words are sent:
+never a forced clock, and never the Tensix / L2CPU power bits.
 
 ``IdleClockController`` is the state machine: every model entry point runs inside :meth:`IdleClockController.step`,
 which, under one lock, wakes the cards synchronously (waiting for each card's acknowledgement) if they were idled and
@@ -20,8 +20,10 @@ device while idled (expert uploads, PLE, vision) still runs, at the 800 MHz floo
 
 Switch: ``QWEN38_IDLE_CLOCK_S`` (seconds of no model call before idling; default 30, 0 turns the controller off).
 
-Stage 2 (PW3, ``QWEN38_IDLE_GDDR=1``, default off; needs the idle clock on): the GDDR PHY is powered down too while
-idled. No device DRAM access may happen while the PHY is down (an access may hang the cards until a host-side PCIe
+Stage 2 (PW3; on by default since PW4 wherever the idle clock is on; ``QWEN38_IDLE_GDDR=0`` keeps stage 1 only): the
+GDDR PHY is powered down too while idled. Stage 2 refuses (stage 1 only, one warning) while a debug service that may
+read device memory on its own is on: the inspector RPC server (``TT_METAL_INSPECTOR_RPC`` must be 0; the vLLM serve
+launcher sets it to 0 unless set), the watcher, device print or the device profiler. No device DRAM access may happen while the PHY is down (an access may hang the cards until a host-side PCIe
 reset), so the guarantee is structural:
 
 - idle, under the controller lock with no step inside: the :mod:`device_tripwire` is armed (from then on every ttnn
@@ -33,8 +35,14 @@ reset), so the guarantee is structural:
   :data:`PHY_UP_MAX_S`), clock busy (0x52), the tripwire disarmed; any failure faults the controller: the step raises
   and every later step raises too (the cards' memory state is unknown; nothing is retried).
 
-``POWER_SETTING`` acknowledges 0 even when the memory firmware did not take the message (the firmware handler ignores
-the MRISC result), so a slow acknowledgement (the firmware's busy wait on the memory RISC) counts as a failure.
+The firmware replies to ``POWER_SETTING`` only after every memory RISC has finished the PHY message (``mrisc_message``
+waits for each one, up to 1 s), but its handler drops the result and always replies status 0 (v19.17.1
+``bh_power.c`` ``power_setting_msg_handler``), so a timed-out wake would still read as success: an acknowledgement
+slower than :data:`PHY_UP_MAX_S` (normal: 3-4 ms) counts as a failure.
+
+Rule while a server sits idle: nothing else may touch the cards' memory (another UMD process, tt-smi, tt-triage or any
+tool that reads device memory against a held card). ``/data/tools/tt-hw`` enforces this for agents (one card process
+at a time); a person running such a tool by hand against a serving card is outside it.
 """
 
 from __future__ import annotations
@@ -83,12 +91,12 @@ class IdleClockError(RuntimeError):
 
 
 def gddr_from_env(environ: Any = None) -> bool:
-    """``QWEN38_IDLE_GDDR``: 1 asks for stage 2 (default 0)."""
+    """``QWEN38_IDLE_GDDR``: stage 2 asked for (default 1; 0: stage 1 only)."""
 
     raw = (os.environ if environ is None else environ).get(IDLE_GDDR_ENV, "").strip()
-    if raw in ("", "0"):
+    if raw == "0":
         return False
-    if raw == "1":
+    if raw in ("", "1"):
         return True
     raise IdleClockError(f"{IDLE_GDDR_ENV} must be 0 or 1, got {raw!r}")
 
@@ -573,14 +581,18 @@ def controller_from_env(
     idle_after_s = idle_after_from_env(environ)
     gddr = gddr_from_env(environ)
     if idle_after_s == 0:
-        logger.info("idle clock: off (%s=0)%s", IDLE_CLOCK_ENV, f"; {IDLE_GDDR_ENV}=1 ignored" if gddr else "")
+        logger.info("idle clock: off (%s=0; stage 2 off with it)", IDLE_CLOCK_ENV)
         return None
     if gddr:
         refusal = gddr_refusal(environ)
         if refusal is None and (fence is None or tripwire_factory is None):
             refusal = "no fence / tripwire on this path"
         if refusal is not None:
-            logger.warning("idle clock: stage 2 (%s=1) refused: %s; stage 1 only", IDLE_GDDR_ENV, refusal)
+            logger.warning(
+                "idle clock: stage 2 (GDDR PHY down while idle) refused: %s; stage 1 only (%s=0 silences this)",
+                refusal,
+                IDLE_GDDR_ENV,
+            )
             gddr = False
     if not gddr:
         return IdleClockController(cards_factory(), idle_after_s)

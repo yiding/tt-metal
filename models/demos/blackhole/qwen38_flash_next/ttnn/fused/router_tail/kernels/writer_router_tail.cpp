@@ -6,6 +6,8 @@
 // indices (the untilize + uint16 typecast of the composed chain).  The scores tile is [token, k]; the index tile
 // is the sort's transposed [k, token] uint32 tile.  Rows are staged at a 64-byte pitch before the NoC write.
 // Runtime arg 4 (token_mask) names the rows this core writes.
+// Named arg logits_sharded = 1: the second half of the logits comes from the router linear's bf16 L1 width shard by
+// NoC address (runtime args 6.. = tiles per shard, then the NoC x, y of each shard's core), as the reader reads it.
 
 #include <cstdint>
 
@@ -31,6 +33,7 @@ void kernel_main() {
     constexpr uint32_t cb_scores = get_named_compile_time_arg_val("cb_scores");
     constexpr uint32_t cb_stage = get_named_compile_time_arg_val("cb_stage");
     constexpr uint32_t top_k = get_named_compile_time_arg_val("top_k");
+    constexpr uint32_t logits_sharded = get_named_compile_time_arg_val("logits_sharded");
     constexpr uint32_t row_bytes = top_k * 2;
     constexpr uint32_t stage_pitch = 64;
 
@@ -52,10 +55,25 @@ void kernel_main() {
         DataflowBuffer in0(cb_in0);
         DataflowBuffer in_half(cb_in_half);
         const uint32_t tile_bytes = in0.get_entry_size();
-        for (uint32_t w = Wt / 2; w < Wt; ++w) {
-            noc.async_read(logits, in0, tile_bytes, {.page_id = tile_row * Wt + w}, {.offset_bytes = w * tile_bytes});
+        if constexpr (logits_sharded) {
+            const uint32_t tiles_per_shard = get_arg_val<uint32_t>(6);
+            const uint32_t dst = in0.get_write_ptr();
+            for (uint32_t w = Wt / 2; w < Wt; ++w) {
+                const uint32_t shard = w / tiles_per_shard;
+                const uint64_t src = get_noc_addr(
+                    get_arg_val<uint32_t>(7 + 2 * shard),
+                    get_arg_val<uint32_t>(8 + 2 * shard),
+                    logits_addr + (w - shard * tiles_per_shard) * tile_bytes);
+                noc_async_read(src, dst + w * tile_bytes, tile_bytes);
+            }
+            noc_async_read_barrier();
+        } else {
+            for (uint32_t w = Wt / 2; w < Wt; ++w) {
+                noc.async_read(
+                    logits, in0, tile_bytes, {.page_id = tile_row * Wt + w}, {.offset_bytes = w * tile_bytes});
+            }
+            noc.async_read_barrier();
         }
-        noc.async_read_barrier();
         in_half.reserve_back(1);
         in_half.push_back(1);
     }

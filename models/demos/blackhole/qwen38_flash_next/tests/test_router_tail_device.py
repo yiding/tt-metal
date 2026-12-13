@@ -103,3 +103,115 @@ def test_router_tail_current_llk_and_reuse(mesh_device, rows, logit_values):
             )
         for tensor in (logits, *outputs, *expected):
             ttnn.deallocate(tensor)
+
+
+@pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
+@pytest.mark.parametrize("device_params", [{**DEVICE_PARAMS, "trace_region_size": 2_000_000}], indirect=True)
+@pytest.mark.parametrize("rows", [1, 2, 5, 10, 32])
+def test_router_tail_reads_the_router_shard(mesh_device, rows):
+    """No fp32 drain: the tail on the router linear's bf16 L1 width shard (read by NoC address) is bitwise the tail on
+    the drained fp32 DRAM logits and the composed chain, eagerly and on trace replay with fresh router outputs."""
+
+    from models.demos.blackhole.qwen38_flash_next.config import DIMS
+    from models.demos.blackhole.qwen38_flash_next.ttnn import grids
+    from models.demos.blackhole.qwen38_flash_next.ttnn.decode_matmul import (
+        dram_sharded_matmul_configs,
+        dram_sharded_weight_memory_config,
+    )
+
+    hidden_size, experts = DIMS.hidden_size, router_tail.EXPERTS
+    activation_config, program_config = dram_sharded_matmul_configs(
+        mesh_device, hidden_size, experts, num_cores=grids.MOE_STORAGE_CORES
+    )
+    compute_config = ttnn.init_device_compute_kernel_config(
+        mesh_device.arch(),
+        math_fidelity=ttnn.MathFidelity.HiFi4,
+        math_approx_mode=False,
+        fp32_dest_acc_en=True,
+        packer_l1_acc=False,
+    )
+    replicate = ttnn.ReplicateTensorToMesh(mesh_device)
+    generator = torch.Generator().manual_seed(2026121300 + rows)
+    # few distinct logit values: many exact bf16 ties inside the top-k and at its boundary
+    weight_t = (torch.randint(-1, 2, (hidden_size, experts), generator=generator).float() * 2.0**-5).to(torch.bfloat16)
+    weight_t[:, experts // 2 :] = weight_t[:, : experts // 2]  # every logit twice: exact ties in every row's top-k
+    weight = ttnn.from_torch(
+        weight_t.reshape(1, 1, hidden_size, experts),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=mesh_device,
+        memory_config=dram_sharded_weight_memory_config(mesh_device, hidden_size, experts),
+        mesh_mapper=replicate,
+    )
+
+    def hidden_of(seed):
+        values = torch.randint(-1, 2, (1, 1, rows, hidden_size), generator=torch.Generator().manual_seed(seed))
+        dram = ttnn.from_torch(
+            values.to(torch.bfloat16),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=mesh_device,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=replicate,
+        )
+        sharded = ttnn.to_memory_config(dram, activation_config)
+        ttnn.deallocate(dram)
+        return sharded
+
+    def router(hidden):
+        return ttnn.linear(
+            hidden,
+            weight,
+            memory_config=ttnn.L1_WIDTH_SHARDED_MEMORY_CONFIG,
+            program_config=program_config,
+            compute_kernel_config=compute_config,
+        )
+
+    def references(logits_ws):
+        drained = ttnn.to_memory_config(logits_ws, ttnn.DRAM_MEMORY_CONFIG, dtype=ttnn.float32)
+        fused = [download_replica(t) for t in router_tail.router_tail(drained)]
+        composed = [download_replica(t) for t in router_tail.router_tail_composed(drained)]
+        ttnn.deallocate(drained)
+        for a, b in zip(fused, composed):
+            assert torch.equal(a, b)
+        return fused, drained_ties(logits_ws)
+
+    def drained_ties(logits_ws):
+        values = download_replica(logits_ws).float().reshape(rows, experts)
+        top = values.sort(dim=-1, descending=True).values[:, : router_tail.TOP_K + 1]
+        return int((top[:, 1:] == top[:, :-1]).any(dim=-1).sum())
+
+    hidden = hidden_of(1)
+    logits_ws = router(hidden)
+    assert logits_ws.memory_config().buffer_type == ttnn.BufferType.L1
+    assert router_tail.logits_shards(logits_ws) is not None
+    expected, tied_rows = references(logits_ws)
+    assert tied_rows > 0, "the inputs must exercise exact ties"
+    outputs = router_tail.router_tail(logits_ws)
+    for got, reference in zip(outputs, expected):
+        assert torch.equal(download_replica(got), reference)
+    # bf16 logits through the accessor (DRAM): the index tiles are read at their own 4 KB page size
+    bf16_dram = ttnn.to_memory_config(logits_ws, ttnn.DRAM_MEMORY_CONFIG)
+    for got, reference in zip(router_tail.router_tail(bf16_dram), expected):
+        assert torch.equal(download_replica(got), reference)
+    ttnn.deallocate(bf16_dram)
+
+    # trace: the router linear and the tail on its shard, replayed on a fresh hidden row
+    ttnn.deallocate(logits_ws)
+    trace_id = ttnn.begin_trace_capture(mesh_device, cq_id=0)
+    try:
+        traced_ws = router(hidden)
+        router_tail.router_tail_into(traced_ws, *outputs)
+    finally:
+        ttnn.end_trace_capture(mesh_device, trace_id, cq_id=0)
+    try:
+        for seed in (2, 3):
+            fresh = hidden_of(seed)
+            ttnn.copy(fresh, hidden)
+            ttnn.deallocate(fresh)
+            ttnn.execute_trace(mesh_device, trace_id, cq_id=0, blocking=True)
+            expected, _ = references(traced_ws)
+            for got, reference in zip(outputs, expected):
+                assert torch.equal(download_replica(got), reference)
+    finally:
+        ttnn.release_trace(mesh_device, trace_id)

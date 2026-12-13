@@ -147,6 +147,33 @@ def lane_cores(rectangle: "ttnn.CoreRange", count: int) -> list["ttnn.CoreCoord"
     return [ttnn.CoreCoord(rectangle.start.x + i, rectangle.start.y) for i in range(count)]
 
 
+def logits_shards(logits) -> tuple[int, list[int]] | None:
+    """``(tiles_per_shard, [x0, y0, x1, y1, ...])`` when ``logits`` is the router linear's L1 width shard: the NoC
+    coordinates of each shard's core in tile order (every shard at the buffer address); None for DRAM logits.
+
+    The kernels read this shard by NoC address instead of through a TensorAccessor (which misreads its upper tiles)
+    and so replace the fp32 drain: a bf16 logit unpacks exactly as its widened fp32 copy."""
+
+    config = logits.memory_config()
+    if config.buffer_type != ttnn.BufferType.L1:
+        return None
+    if config.memory_layout != ttnn.TensorMemoryLayout.WIDTH_SHARDED or config.shard_spec is None:
+        raise ValueError(f"router tail L1 logits must be width sharded, got {config}")
+    spec = config.shard_spec
+    height, width = (int(v) for v in spec.shape)
+    if height != fp.TILE or width % fp.TILE:
+        raise ValueError(f"router tail L1 logits shards must be one tile row of whole tiles, got {[height, width]}")
+    tiles_per_shard = width // fp.TILE
+    shards = -(-WIDTH_TILES // tiles_per_shard)
+    cores = ttnn.corerange_to_cores(spec.grid, row_wise=spec.orientation == ttnn.ShardOrientation.ROW_MAJOR)
+    if len(cores) < shards:
+        raise ValueError(f"router tail L1 logits: {shards} shards of {tiles_per_shard} tiles on {len(cores)} cores")
+    from .. import gr_read  # the logical -> NoC map (a probe program, memoized per mesh)
+
+    noc = gr_read.noc_map(logits.device())
+    return tiles_per_shard, [value for core in cores[:shards] for value in noc[(core.x, core.y)]]
+
+
 def program_parts(
     logits, index_template, scores, indices, *, rows: int, top_k: int, rectangle=None, sem_base: int = 0
 ) -> tuple[list, list, list]:
@@ -159,10 +186,13 @@ def program_parts(
         rectangle = placement.free_rectangle(logits.device(), *RECTANGLE)
     cores = lane_cores(rectangle, len(plan))
     grid = ttnn.CoreRangeSet([ttnn.CoreRange(cores[0], cores[-1])])
+    shards = logits_shards(logits)
+    shard_args = [] if shards is None else [shards[0], *shards[1]]
     named = [(name, index) for name, index, _dtype, _pages in CBS] + [
         ("Wt", WIDTH_TILES),
         ("top_k", top_k),
         ("stage_pages", STAGE_PAGES),
+        ("logits_sharded", int(shards is not None)),
     ]
     cbs = [
         fp.cb_descriptor(
@@ -203,14 +233,22 @@ def program_parts(
     reader = kernel(
         KERNELS["reader"],
         fp.accessor_args(logits) + fp.accessor_args(index_template),
-        per_core(lambda t, r, _p, m: [logits.buffer_address(), index_template.buffer_address(), t, r, m]),
+        per_core(lambda t, r, _p, m: [logits.buffer_address(), index_template.buffer_address(), t, r, m, *shard_args]),
         ttnn.ReaderConfigDescriptor(),
     )
     writer = kernel(
         KERNELS["writer"],
         fp.accessor_args(scores) + fp.accessor_args(indices) + fp.accessor_args(logits),
         per_core(
-            lambda t, r, _p, m: [scores.buffer_address(), indices.buffer_address(), t, r, m, logits.buffer_address()]
+            lambda t, r, _p, m: [
+                scores.buffer_address(),
+                indices.buffer_address(),
+                t,
+                r,
+                m,
+                logits.buffer_address(),
+                *shard_args,
+            ]
         ),
         ttnn.WriterConfigDescriptor(),
     )

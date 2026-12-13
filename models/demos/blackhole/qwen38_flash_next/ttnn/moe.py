@@ -1963,8 +1963,8 @@ class Qwen38TTNNMoE:
             program_config=self.router_program_config,
             compute_kernel_config=self.compute_config,
         )
-        logits = ttnn.to_memory_config(logits_ws, ttnn.DRAM_MEMORY_CONFIG, dtype=ttnn.float32)  # the proven drain
-        _deallocate(logits_ws)
+        # no fp32 drain: the top-k reads the router's bf16 L1 width shard by NoC address (fused/router_tail)
+        logits = logits_ws
         phase_observer("after-router-logits")
         phase_observer("before-shared-partial")
         gate_up_scalar_ws = ttnn.linear(
@@ -2035,12 +2035,13 @@ class Qwen38TTNNMoE:
             raise RuntimeError("moe_compute scores are not RM BF16 on the exact L1 drain-core shard")
 
     def _route_into_shards(self, logits_ws, phase_observer) -> Qwen38TTNNRouting:
-        """The fused tail on the drained fp32 logits, writing its rows into the drain-core shards moe_compute reads.
+        """The fused tail on the router's bf16 L1 width shard, writing its rows into the drain-core shards moe_compute
+        reads.
 
-        Uses the chain's own drain: the TensorAccessor misreads the router's bf16 L1 width shard on the upper tiles."""
+        No fp32 drain: the tail reads the shard by NoC address (a TensorAccessor misreads its upper tiles), and a bf16
+        logit unpacks exactly as the drain's widened fp32 copy of it."""
 
-        logits = ttnn.to_memory_config(logits_ws, ttnn.DRAM_MEMORY_CONFIG, dtype=ttnn.float32)
-        _deallocate(logits_ws)
+        logits = logits_ws
         phase_observer("after-router-logits")
         phase_observer("before-router-topk")
         routing_shape = ttnn.Shape(list(self.row_contract.moe_routing))

@@ -6,6 +6,9 @@
 // index tiles (row k of tile w holds w*32+k), and the chain's two in-place transforms (the top-k padding zero fill and
 // the sums' column-0 broadcast), each signalled to compute through a one-entry token CB.
 // Runtime arg 4 (token_mask) names the rows this core produces.
+// Named arg logits_sharded = 1: the logits are the router linear's bf16 L1 width shard, read by NoC address (runtime args
+// 5.. = tiles per shard, then the NoC x, y of each shard's core; every shard sits at logits_addr). The softmax unpacks
+// a bf16 value exactly as the fp32 drain's widened copy of it, so the values are the drained form's.
 
 #include <cstdint>
 
@@ -39,6 +42,7 @@ void kernel_main() {
     constexpr uint32_t cb_sums_ready = get_named_compile_time_arg_val("cb_sums_ready");
     constexpr uint32_t Wt = get_named_compile_time_arg_val("Wt");
     constexpr uint32_t top_k = get_named_compile_time_arg_val("top_k");
+    constexpr uint32_t logits_sharded = get_named_compile_time_arg_val("logits_sharded");
 
     constexpr auto logits_args = TensorAccessorArgs<0, 0>();
     constexpr auto index_args = TensorAccessorArgs<
@@ -56,8 +60,22 @@ void kernel_main() {
         // other NoC and signals cb_in_half
         const uint32_t tile_bytes = in0.get_entry_size();
         in0.reserve_back(Wt);
-        for (uint32_t w = 0; w < Wt / 2; ++w) {
-            noc.async_read(logits, in0, tile_bytes, {.page_id = tile_row * Wt + w}, {.offset_bytes = w * tile_bytes});
+        if constexpr (logits_sharded) {
+            const uint32_t tiles_per_shard = get_arg_val<uint32_t>(5);
+            const uint32_t dst = in0.get_write_ptr();
+            for (uint32_t w = 0; w < Wt / 2; ++w) {
+                const uint32_t shard = w / tiles_per_shard;
+                const uint64_t src = get_noc_addr(
+                    get_arg_val<uint32_t>(6 + 2 * shard),
+                    get_arg_val<uint32_t>(7 + 2 * shard),
+                    logits_addr + (w - shard * tiles_per_shard) * tile_bytes);
+                noc_async_read(src, dst + w * tile_bytes, tile_bytes);  // on this RISC's NoC: the barrier below
+            }
+        } else {
+            for (uint32_t w = 0; w < Wt / 2; ++w) {
+                noc.async_read(
+                    logits, in0, tile_bytes, {.page_id = tile_row * Wt + w}, {.offset_bytes = w * tile_bytes});
+            }
         }
 
         // softmax reader: MAX and SUM scalers (1.0 in row 0 of every face); reduce reader: the SUM scaler 1.0
@@ -80,9 +98,11 @@ void kernel_main() {
         }
         in0.push_back(Wt);
 
+        // the uint32 index tiles' own page size (4 KB): bf16 logits tiles are half that
+        const uint32_t index_bytes = index.get_entry_size();
         index.reserve_back(Wt);
         for (uint32_t w = 0; w < Wt; ++w) {
-            noc.async_read(index_template, index, tile_bytes, {.page_id = w}, {.offset_bytes = w * tile_bytes});
+            noc.async_read(index_template, index, index_bytes, {.page_id = w}, {.offset_bytes = w * index_bytes});
         }
         noc.async_read_barrier();
         index.push_back(Wt);

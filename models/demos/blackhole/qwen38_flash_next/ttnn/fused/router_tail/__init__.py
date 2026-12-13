@@ -45,6 +45,15 @@ STAGE_PAGES = 4  # 8 KB of bf16 tile pages for the writer's two 2 KB row stages 
 # runs the softmax-first chain and its kernels as before. Read when a program (or a chain) is built: an A/B attribute.
 TOPK_FIRST_MODELS = frozenset({"qwen38-flash-next"})
 TOPK_FIRST = ACTIVE_MANIFEST.key in TOPK_FIRST_MODELS
+# Per model: the router linear packs its fp32 dest as fp32 logits instead of bf16 (the same bf16 weights and
+# activation), so the top-k ranks the fp32 sums: the bf16 rounding's exact ties (about 3 in 10 rows at the k-th
+# boundary) are gone, and so is the tie-break rule's say in the routing. Every consumer reads the fp32 values as they
+# read a widened bf16 logit: this program from the fp32 L1 width shard (the same NoC reads, 4 KB tiles), the long
+# chunk's drain, the slab's and the row groups' chains. With TOPK_FIRST the tree sorts the raw fp32 logits (copied into
+# DST bit for bit); the softmax-first chain unpacks them to SrcA for its FPU max and subtract (TF32: 10 mantissa bits).
+# Default off for every model; off, nothing changes. Read when an MoE instance is built: an A/B attribute.
+FP32_LOGITS_MODELS: frozenset[str] = frozenset()
+FP32_LOGITS = ACTIVE_MANIFEST.key in FP32_LOGITS_MODELS
 KERNELS = {name: fp.kernel_source(NAME, f"{name}_router_tail.cpp") for name in ("reader", "compute", "writer")}
 SOFTMAX_FIRST_KERNELS = {
     name: fp.kernel_source(NAME, f"{name}_router_tail_softmax_first.cpp") for name in ("reader", "compute", "writer")
@@ -216,7 +225,8 @@ def logits_shards(logits) -> tuple[int, list[int]] | None:
     coordinates of each shard's core in tile order (every shard at the buffer address); None for DRAM logits.
 
     The kernels read this shard by NoC address instead of through a TensorAccessor (which misreads its upper tiles)
-    and so replace the fp32 drain: a bf16 logit unpacks exactly as its widened fp32 copy."""
+    and so replace the fp32 drain: a bf16 logit unpacks exactly as its widened fp32 copy. An fp32 shard
+    (``FP32_LOGITS``) is read the same way, in 4 KB tiles."""
 
     config = logits.memory_config()
     if config.buffer_type != ttnn.BufferType.L1:
@@ -464,8 +474,8 @@ def router_tail_program(
 def router_tail(logits, *, top_k: int = TOP_K, compute_kernel_config=None, memory_config=ttnn.DRAM_MEMORY_CONFIG):
     """``(scores, indices)`` ROW_MAJOR bf16 / uint16 ``[1, 1, rows, top_k]``; the chain's compute config is pinned.
 
-    ``logits`` may be the fp32 tiles or the router linear's bf16 L1 shard: a bf16 value is exact in the 19-bit source
-    registers the softmax unpacks fp32 into."""
+    ``logits`` may be the fp32 tiles or the router linear's L1 shard, bf16 or (``FP32_LOGITS``) fp32: a bf16 value is
+    exact in the 19-bit source registers the softmax unpacks fp32 into; the tree copies either into DST exactly."""
 
     rows = _rows_of(logits)
     mesh = logits.device()

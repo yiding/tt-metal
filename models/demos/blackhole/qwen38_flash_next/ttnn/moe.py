@@ -24,7 +24,8 @@ from dataclasses import dataclass
 from enum import Enum
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from types import MappingProxyType
+from typing import Any, Callable, Mapping, Sequence
 
 import torch
 from loguru import logger
@@ -913,6 +914,10 @@ class Qwen38TTNNMoE:
     # The prefill slab's dense linears (ttnn/prefill_dense) for the shared expert; the router and every decode linear
     # never read it.
     prefill_dense: Qwen38TTNNPrefillDense | None = None
+    # fp32 router logits (fused/router_tail.FP32_LOGITS, set per instance at build); the bare instances of the
+    # no-device tests keep the bf16 router. ``_router_out``: the router linears' extra keyword arguments (read only).
+    router_fp32_logits = False
+    _router_out: Mapping[str, Any] = MappingProxyType({})
 
     def __init__(
         self,
@@ -980,6 +985,11 @@ class Qwen38TTNNMoE:
         # chain under QWEN38_FUSED_OFF=router_tail; the long chunk and the slab keep their inline chain. The fused MoE
         # kernels serve only at the TP widths they are proven at (FUSED_MOE_TP_SIZES); elsewhere the composed chains.
         self._route_tail = fused.resolve("router_tail") if self.row_contract.row_tiles == 1 else None
+        # fused/router_tail.FP32_LOGITS (per model, default off): the router linears output fp32 logits; every top-k
+        # consumer below reads them as it reads the bf16 ones. Off, the linears take no dtype argument (unchanged).
+        self.router_fp32_logits = fused.router_tail.FP32_LOGITS
+        if self.router_fp32_logits:
+            self._router_out = MappingProxyType({"dtype": ttnn.float32})
         if self._route_tail is not None and not moe_fused_admitted("router_tail"):
             self._route_tail = fused.kernel("router_tail").composed
         if self._route_tail is fused.kernel("router_tail").fused:
@@ -1343,6 +1353,7 @@ class Qwen38TTNNMoE:
                 memory_config=ttnn.L1_WIDTH_SHARDED_MEMORY_CONFIG,
                 program_config=self.router_program_config,
                 compute_kernel_config=self.compute_config,
+                **self._router_out,
             )
             if self.routing_in_l1:
                 return self._route_into_shards(logits_ws, phase_observer)
@@ -1978,8 +1989,10 @@ class Qwen38TTNNMoE:
             memory_config=l1_ws,
             program_config=self.router_program_config,
             compute_kernel_config=self.compute_config,
+            **self._router_out,
         )
-        # no fp32 drain: the top-k reads the router's bf16 L1 width shard by NoC address (fused/router_tail)
+        # no fp32 drain: the top-k reads the router's L1 width shard (bf16, or fp32 with router_fp32_logits) by NoC
+        # address (fused/router_tail)
         logits = logits_ws
         phase_observer("after-router-logits")
         phase_observer("before-shared-partial")
@@ -2113,8 +2126,8 @@ class Qwen38TTNNMoE:
 
     def _slab_router_logits(self, full_hidden, rows: int | None = None):
         """The slab's router logits: one 2D-multicast matmul over every row (bf16 out, as the decode linear), widened
-        to fp32 for the softmax exactly as the drain of the L1 shard widens them. ``rows``: a row group's (default the
-        instance's)."""
+        to fp32 for the softmax exactly as the drain of the L1 shard widens them (``router_fp32_logits``: fp32 out of
+        the matmul, no widening). ``rows``: a row group's (default the instance's)."""
 
         # EXACT: the logits pick the ten experts, so the router never takes the prefill dense wide grid
         # (decode_matmul's config, the module's HiFi4 + fp32 config, the per-slab weight copy).
@@ -2123,7 +2136,10 @@ class Qwen38TTNNMoE:
             self.weights.router,
             self._slab_program_config(HIDDEN_SIZE, ROUTED_EXPERTS, exact=True, rows=rows),
             compute_kernel_config=self.compute_config,
+            **self._router_out,
         )
+        if self.router_fp32_logits:
+            return router_bf16  # the linear's fp32 output already (fused/router_tail.FP32_LOGITS): no widening
         widened = ttnn.typecast(router_bf16, ttnn.float32, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         _deallocate(router_bf16)
         return widened
@@ -2150,6 +2166,7 @@ class Qwen38TTNNMoE:
                 k,
                 k_cap=ROW_GROUP_ROUTER_K_CAP if exact else ROW_GROUP_K_CAP,
                 weight_dtype=self.weights.router.dtype if exact else self.weights.shared_dtype,
+                out_dtype=self._router_out.get("dtype") if exact else None,  # fp32 router logits: 4 KB output tiles
             )
         return configs[key]
 

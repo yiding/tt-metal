@@ -28,7 +28,6 @@ import torch
 
 import ttnn
 from models.demos.blackhole.qwen38_flash_next.tests.helpers.tp_harness import DEVICE_PARAMS, HIDDEN_SIZE
-from models.demos.blackhole.qwen38_flash_next.tests.test_draft_lm_head_device import _cache_identity
 from models.demos.blackhole.qwen38_flash_next.tests.test_greedy_tail_tp_device import _model_io
 from models.demos.blackhole.qwen38_flash_next.ttnn import mtp_v2
 from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import MESH_SHAPE, replicate_tensor_2d_mesh_mapper
@@ -43,6 +42,32 @@ pytestmark = pytest.mark.skipif(
     os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1" or not os.environ.get("QWEN38_CHECKPOINT"),
     reason="requires a held mesh and QWEN38_CHECKPOINT",
 )
+
+
+def _cache_identity(harness):
+    """The model-I/O cache identity of the checkpoint and this runtime (the LM-head chunk caches' key)."""
+
+    from pathlib import Path
+
+    from models.demos.blackhole.qwen38_flash_next.checkpoint import CHECKPOINT_FILE_MANIFEST_SHA256
+    from models.demos.blackhole.qwen38_flash_next.config import CONFIG_SHA256
+    from models.demos.blackhole.qwen38_flash_next.tools.runtime_admission import sha256_of
+    from models.demos.blackhole.qwen38_flash_next.ttnn.embedding import (
+        PINNED_CHECKPOINT_REVISION,
+        PINNED_TENSOR_MANIFEST_SHA256,
+        Qwen38IOCacheIdentity,
+    )
+
+    return Qwen38IOCacheIdentity(
+        checkpoint_revision=PINNED_CHECKPOINT_REVISION,
+        checkpoint_config_sha256=CONFIG_SHA256,
+        checkpoint_file_manifest_sha256=CHECKPOINT_FILE_MANIFEST_SHA256,
+        checkpoint_hash_manifest_sha256=PINNED_TENSOR_MANIFEST_SHA256,
+        tt_metal_revision=harness.tt_metal_sha,
+        ttnn_runtime_sha256=sha256_of(Path(ttnn._ttnn.__file__)),
+        mesh_shape=MESH_SHAPE,
+        physical_ids=harness.contract.physical_ids,
+    )
 
 
 def _first(tensor) -> torch.Tensor:

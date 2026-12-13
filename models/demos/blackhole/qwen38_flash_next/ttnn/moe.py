@@ -1377,12 +1377,40 @@ class Qwen38TTNNMoE:
             self.mesh_contract.validate_tensor(indices_rm, placement=TensorPlacement.REPLICATED)
             phase_observer("after-router-topk")
             return Qwen38TTNNRouting(scores_rm, indices_rm, None)
-        # the top-k of the raw logits, then the softmax over the k winners (fused/router_tail.topk_softmax_chain: the
-        # router tail's composed chain, so the long chunk and the slab route as the one-tile form does)
-        normalized_fp32, indices = fused.router_tail.topk_softmax_chain(
-            logits, top_k=TOP_K, compute_kernel_config=self.compute_config, memory_config=ttnn.L1_MEMORY_CONFIG
-        )
-        _deallocate(logits)
+        if fused.router_tail.TOPK_FIRST:
+            # the top-k of the raw logits, then the softmax over the k winners (fused/router_tail.topk_softmax_chain:
+            # the router tail's composed chain, so the long chunk and the slab route as the one-tile form does)
+            normalized_fp32, indices = fused.router_tail.topk_softmax_chain(
+                logits, top_k=TOP_K, compute_kernel_config=self.compute_config, memory_config=ttnn.L1_MEMORY_CONFIG
+            )
+            _deallocate(logits)
+        else:
+            probabilities = ttnn.softmax(
+                logits,
+                dim=-1,
+                numeric_stable=True,
+                memory_config=ttnn.L1_MEMORY_CONFIG,
+                compute_kernel_config=self.compute_config,
+            )
+            _deallocate(logits)
+            scores, indices = ttnn.topk(
+                probabilities,
+                k=TOP_K,
+                dim=-1,
+                largest=True,
+                sorted=True,
+                memory_config=ttnn.L1_MEMORY_CONFIG,
+            )
+            _deallocate(probabilities)
+            denominator = ttnn.sum(
+                scores,
+                dim=-1,
+                keepdim=True,
+                memory_config=ttnn.L1_MEMORY_CONFIG,
+                compute_kernel_config=self.compute_config,
+            )
+            normalized_fp32 = ttnn.div(scores, denominator, memory_config=ttnn.L1_MEMORY_CONFIG)
+            _deallocate(scores, denominator)
         normalized = ttnn.typecast(normalized_fp32, ttnn.bfloat16, memory_config=ttnn.L1_MEMORY_CONFIG)
         _deallocate(normalized_fp32)
         dram = ttnn.DRAM_MEMORY_CONFIG
@@ -2612,18 +2640,31 @@ class Qwen38TTNNMoE:
     def _route_rows(self, full_hidden, rows: int) -> "Qwen38TTNNRowGroupRouting":
         """The slab router's chain (``_route``'s slab branch) over a row group's rows, up to the bf16 normalized scores
         and the indices in TILE layout (each slab's ROW_MAJOR routing is converted from its rows by the routed stage).
-        The fp32 tensors stay in DRAM: the per-row arithmetic is the slab's (the top-k of the raw logits, then the
-        softmax over the k winners)."""
+        The fp32 tensors stay in DRAM: the per-row arithmetic is the slab's (``router_tail.TOPK_FIRST``: the top-k of
+        the raw logits, then the softmax over the k winners; otherwise 16 MB of softmax at 8192 rows, then the top-k)."""
 
         dram = ttnn.DRAM_MEMORY_CONFIG
         logits = self._slab_router_logits(full_hidden, rows)
         self.mesh_contract.validate_tensor(logits, placement=TensorPlacement.REPLICATED)
         if _shape(logits) != (1, 1, rows, ROUTED_EXPERTS) or logits.dtype != ttnn.float32:
             raise RuntimeError(f"row-group router produced {_shape(logits)} {logits.dtype}")
-        normalized_fp32, indices = fused.router_tail.topk_softmax_chain(
-            logits, top_k=TOP_K, compute_kernel_config=self.compute_config, memory_config=dram
-        )
-        _deallocate(logits)
+        if fused.router_tail.TOPK_FIRST:
+            normalized_fp32, indices = fused.router_tail.topk_softmax_chain(
+                logits, top_k=TOP_K, compute_kernel_config=self.compute_config, memory_config=dram
+            )
+            _deallocate(logits)
+        else:
+            probabilities = ttnn.softmax(
+                logits, dim=-1, numeric_stable=True, memory_config=dram, compute_kernel_config=self.compute_config
+            )
+            _deallocate(logits)
+            scores, indices = ttnn.topk(probabilities, k=TOP_K, dim=-1, largest=True, sorted=True, memory_config=dram)
+            _deallocate(probabilities)
+            denominator = ttnn.sum(
+                scores, dim=-1, keepdim=True, memory_config=dram, compute_kernel_config=self.compute_config
+            )
+            normalized_fp32 = ttnn.div(scores, denominator, memory_config=dram)
+            _deallocate(scores, denominator)
         normalized = ttnn.typecast(normalized_fp32, ttnn.bfloat16, memory_config=dram)
         _deallocate(normalized_fp32)
         return Qwen38TTNNRowGroupRouting(normalized, indices, rows)

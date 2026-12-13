@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import re
 
+import pytest
+
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import program as fp
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import router_tail as rt
 
@@ -161,11 +163,13 @@ def test_live_exp_is_the_llk_precise_loop_with_a_vector_guard():
     assert "int iterations = 8" in exp_api  # 8 vectors per face
 
 
-def test_column_division_and_typecast_are_the_api_calls_on_faces_0_and_2():
-    # kernels/compute_router_tail.cpp's div_binary_tile_cols / typecast_fp32_to_fp16b_cols must be the SFPU calls of
-    # div_binary_tile and typecast_tile<Float32, Float16_b> with VectorMode::C in place of VectorMode::RC, and C must
-    # be faces 0 and 2 (the quotient's columns 0..15, which hold every k < top_k the writer reads).
-    kernel = _code((fp.REPO_ROOT / fp.kernel_source(rt.NAME, "compute_router_tail.cpp")).read_text())
+@pytest.mark.parametrize("source", ["compute_router_tail.cpp", "compute_router_tail_softmax_first.cpp"])
+def test_column_division_and_typecast_are_the_api_calls_on_faces_0_and_2(source):
+    # kernels/compute_router_tail.cpp's (and the softmax-first form's) div_binary_tile_cols /
+    # typecast_fp32_to_fp16b_cols must be the SFPU calls of div_binary_tile and typecast_tile<Float32, Float16_b> with
+    # VectorMode::C in place of VectorMode::RC, and C must be faces 0 and 2 (the quotient's columns 0..15, which hold
+    # every k < top_k the writer reads).
+    kernel = _code((fp.REPO_ROOT / fp.kernel_source(rt.NAME, source)).read_text())
     binary = (fp.REPO_ROOT / "tt_metal/hw/inc/api/compute/eltwise_binary_sfpu.h").read_text()
     body = binary[binary.index("ALWI void div_binary_tile(") :]
     body = body[body.index("#else") + len("#else") : body.index("#endif")]

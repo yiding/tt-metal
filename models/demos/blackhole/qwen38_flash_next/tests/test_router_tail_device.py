@@ -230,6 +230,7 @@ def test_router_tail_tree_topk_and_k_softmax(mesh_device, rows, leaves, monkeypa
     logits to bf16 rounding; with one leaf the indices are those of the softmax -> top-k chain (softmax is monotonic, so
     the sort makes the same comparisons and keeps the tie order)."""
 
+    monkeypatch.setattr(router_tail, "TOPK_FIRST", True)  # the tree form at the active model's dims
     monkeypatch.setattr(router_tail, "LEAVES", leaves)
     experts, k = router_tail.EXPERTS, router_tail.TOP_K
     for seed in (1, 2, 3):

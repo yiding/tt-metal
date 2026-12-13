@@ -4,7 +4,10 @@
 """``router_tail``: the MoE router tail as one program.  fp32 logits ``[1, 1, rows, 512]`` (TILE, DRAM) -> ROW_MAJOR
 bf16 scores and uint16 indices ``[1, 1, rows, top_k]`` (DRAM); the chain ``topk(k, largest, sorted) of the raw logits ->
 v - v[:, :1] -> exp -> sum -> div -> typecast(bf16) -> to_layout(ROW_MAJOR) x2 -> typecast(uint16)``
-(``topk_softmax_chain``, as ``Qwen38TTNNMoE._route`` issues it): the softmax runs over the k winners only.
+(``topk_softmax_chain``, as ``Qwen38TTNNMoE._route`` issues it): the softmax runs over the k winners only. That is
+the form of the models in ``TOPK_FIRST_MODELS``; every other model keeps the softmax-first chain ``softmax(numeric_stable)
+-> topk(k, largest, sorted) -> sum -> div -> ...`` (``kernels/*_router_tail_softmax_first.cpp``, one lane core per sort
+pass, no tree), unchanged.
 
 ``rows`` 1..32, one tile. The compute kernel issues each replaced op's instruction sequence on CBs of that op's data
 format and unpack mode, so the values and the top-k tie order are the chain's (BITWISE). Against the reference's
@@ -30,13 +33,22 @@ from .. import placement
 from .. import program as fp
 from ..registry import BITWISE, FusedKernel, GateSpec, register
 from models.demos.blackhole.qwen38_flash_next.config import DIMS
+from models.demos.blackhole.qwen38_flash_next.manifests import ACTIVE_MANIFEST
 
 NAME = "router_tail"
 EXPERTS = DIMS.num_experts
 WIDTH_TILES = EXPERTS // fp.TILE
 TOP_K = DIMS.top_k
 STAGE_PAGES = 4  # 8 KB of bf16 tile pages for the writer's two 2 KB row stages plus alignment
+# Per model: the top-k of the raw logits, then the softmax over the k winners, with the tree top-k (TK1 stage 2:
+# gated on the first model only; the second model's routing is chaotic under the rounding change). Every other model
+# runs the softmax-first chain and its kernels as before. Read when a program (or a chain) is built: an A/B attribute.
+TOPK_FIRST_MODELS = frozenset({"qwen38-flash-next"})
+TOPK_FIRST = ACTIVE_MANIFEST.key in TOPK_FIRST_MODELS
 KERNELS = {name: fp.kernel_source(NAME, f"{name}_router_tail.cpp") for name in ("reader", "compute", "writer")}
+SOFTMAX_FIRST_KERNELS = {
+    name: fp.kernel_source(NAME, f"{name}_router_tail_softmax_first.cpp") for name in ("reader", "compute", "writer")
+}
 LANES_HEADER = fp.kernel_source(NAME, "topk_lanes.h")
 EXP_LIVE_HEADER = fp.kernel_source(NAME, "exp_live.h")
 # The rectangle the top-k asks placement.free_rectangle for; the lane form takes its first row, so the top-k lands on
@@ -85,6 +97,9 @@ TOKEN_CBS = ("cb_probs_ready", "cb_sums_ready", "cb_in_half")
 TOKEN_PAGE_BYTES = 32
 UNPACK_TO_DEST_FP32 = ("cb_probs", "cb_vals_t", "cb_vals", "cb_pad_div", "cb_sums", "cb_kvals", "cb_kmax", "cb_leaf_v")
 CB_INDEX = {name: index for name, index, _dtype, _pages in CBS}
+# The softmax-first form's CBs and unpack modes: CBS up to cb_in_half, the first five fp32 unpack CBs.
+SOFTMAX_FIRST_CBS = CBS[: CB_INDEX["cb_in_half"] + 1]
+SOFTMAX_FIRST_UNPACK_TO_DEST_FP32 = UNPACK_TO_DEST_FP32[:5]
 READER_ARGS = ("logits_addr", "index_addr", "tile_row", "rows_in_tile", "token_mask")
 COMPUTE_ARGS = ("pass_mask", "token_mask")
 WRITER_ARGS = ("scores_addr", "indices_addr", "tile_row", "rows_in_tile", "token_mask", "logits_addr")
@@ -145,7 +160,8 @@ def router_tail_prepare(mesh):
         _INDEX_TEMPLATES[key] = ttnn.from_torch(
             template, dtype=ttnn.uint32, layout=ttnn.TILE_LAYOUT, device=mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG
         )
-        tree_positions(mesh)
+        if TOPK_FIRST:
+            tree_positions(mesh)
     return _INDEX_TEMPLATES[key]
 
 
@@ -227,8 +243,20 @@ def program_parts(
 ) -> tuple[list, list, list]:
     """``(kernels, cbs, semaphores)`` of the top-k program on the lane cores of ``rectangle``, for a hosting program.
 
-    The standalone program is ``fp.program_descriptor(*program_parts(...))``; ``sem_base`` is the id of the tree's one
-    semaphore (the leaves' count on each merge core)."""
+    The standalone program is ``fp.program_descriptor(*program_parts(...))``. ``TOPK_FIRST``: the tree form, and
+    ``sem_base`` is the id of its one semaphore (the leaves' count on each merge core); otherwise the softmax-first
+    form on the rectangle's first row (``sem_base`` unused)."""
+
+    form = _program_parts_topk_first if TOPK_FIRST else _program_parts_softmax_first
+    return form(
+        logits, index_template, scores, indices, rows=rows, top_k=top_k, rectangle=rectangle, sem_base=sem_base
+    )
+
+
+def _program_parts_topk_first(
+    logits, index_template, scores, indices, *, rows: int, top_k: int, rectangle=None, sem_base: int = 0
+) -> tuple[list, list, list]:
+    """The tree form of ``program_parts``."""
 
     plan = _core_plan(rows)
     if rectangle is None:
@@ -343,6 +371,87 @@ def program_parts(
     return [reader, writer, compute], cbs, [fp.semaphore_descriptor(sem_base, grid)]
 
 
+def _program_parts_softmax_first(
+    logits, index_template, scores, indices, *, rows: int, top_k: int, rectangle=None, sem_base: int = 0
+) -> tuple[list, list, list]:
+    """The softmax-first form of ``program_parts``: one lane core per sort pass; ``sem_base`` is unused."""
+
+    plan = _core_plan(rows)
+    if rectangle is None:
+        rectangle = placement.free_rectangle(logits.device(), *RECTANGLE)
+    cores = lane_cores(rectangle, len(plan))
+    grid = ttnn.CoreRangeSet([ttnn.CoreRange(cores[0], cores[-1])])
+    shards = logits_shards(logits)
+    shard_args = [] if shards is None else [shards[0], *shards[1]]
+    named = [(name, index) for name, index, _dtype, _pages in SOFTMAX_FIRST_CBS] + [
+        ("Wt", WIDTH_TILES),
+        ("top_k", top_k),
+        ("stage_pages", STAGE_PAGES),
+        ("logits_sharded", int(shards is not None)),
+    ]
+    cbs = [
+        fp.cb_descriptor(
+            index,
+            logits.dtype if name == "cb_in0" else dtype,
+            TOKEN_PAGE_BYTES if name in TOKEN_CBS else fp.TILE_BYTES[logits.dtype if name == "cb_in0" else dtype],
+            pages,
+            grid,
+        )
+        for name, index, dtype, pages in SOFTMAX_FIRST_CBS
+    ]
+
+    def per_core(args_of):
+        return [
+            (core, args_of(tile_row, min(fp.TILE, rows - tile_row * fp.TILE), pass_mask, token_mask))
+            for core, (tile_row, pass_mask, token_mask) in zip(cores, plan)
+        ]
+
+    compute_config = ttnn.ComputeConfigDescriptor(
+        math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True, dst_full_sync_en=False
+    )
+    modes = [ttnn.UnpackToDestMode.Default] * 64  # one per circular buffer of the runtime (64)
+    for name in SOFTMAX_FIRST_UNPACK_TO_DEST_FP32:
+        modes[CB_INDEX[name]] = ttnn.UnpackToDestMode.UnpackToDestFp32
+    compute_config.unpack_to_dest_mode = modes
+
+    def kernel(source, compile_time_args, runtime_args, config):
+        return ttnn.KernelDescriptor(
+            kernel_source=source,
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=grid,
+            compile_time_args=[int(a) for a in compile_time_args],
+            named_compile_time_args=named,
+            runtime_args=runtime_args,
+            config=config,
+        )
+
+    reader = kernel(
+        SOFTMAX_FIRST_KERNELS["reader"],
+        fp.accessor_args(logits) + fp.accessor_args(index_template),
+        per_core(lambda t, r, _p, m: [logits.buffer_address(), index_template.buffer_address(), t, r, m, *shard_args]),
+        ttnn.ReaderConfigDescriptor(),
+    )
+    writer = kernel(
+        SOFTMAX_FIRST_KERNELS["writer"],
+        fp.accessor_args(scores) + fp.accessor_args(indices) + fp.accessor_args(logits),
+        per_core(
+            lambda t, r, _p, m: [
+                scores.buffer_address(),
+                indices.buffer_address(),
+                t,
+                r,
+                m,
+                logits.buffer_address(),
+                *shard_args,
+            ]
+        ),
+        ttnn.WriterConfigDescriptor(),
+    )
+    compute = kernel(SOFTMAX_FIRST_KERNELS["compute"], [], per_core(lambda _t, _r, p, m: [p, m]), compute_config)
+    del sem_base  # no program-local semaphores in this form
+    return [reader, writer, compute], cbs, []
+
+
 def router_tail_program(
     logits, index_template, scores, indices, *, rows: int, top_k: int, rectangle=None
 ) -> "ttnn.ProgramDescriptor":
@@ -451,18 +560,29 @@ def topk_softmax_chain(
 def router_tail_composed(
     logits, *, top_k: int = TOP_K, compute_kernel_config=None, memory_config=ttnn.DRAM_MEMORY_CONFIG
 ):
-    """The composed chain, op for op as ``Qwen38TTNNMoE._route`` issues it for one row tile."""
+    """The composed chain, op for op as ``Qwen38TTNNMoE._route`` issues it for one row tile (per ``TOPK_FIRST``)."""
 
     _rows_of(logits)
     compute_config = _compute_kernel_config(logits) if compute_kernel_config is None else compute_kernel_config
     l1 = ttnn.L1_MEMORY_CONFIG
-    normalized_fp32, indices = topk_softmax_chain(
-        logits,
-        top_k=top_k,
-        compute_kernel_config=compute_config,
-        memory_config=l1,
-        positions=tree_positions(logits.device()),
-    )
+    if TOPK_FIRST:
+        normalized_fp32, indices = topk_softmax_chain(
+            logits,
+            top_k=top_k,
+            compute_kernel_config=compute_config,
+            memory_config=l1,
+            positions=tree_positions(logits.device()),
+        )
+    else:
+        probabilities = ttnn.softmax(
+            logits, dim=-1, numeric_stable=True, memory_config=l1, compute_kernel_config=compute_config
+        )
+        scores, indices = ttnn.topk(probabilities, k=top_k, dim=-1, largest=True, sorted=True, memory_config=l1)
+        ttnn.deallocate(probabilities)
+        denominator = ttnn.sum(scores, dim=-1, keepdim=True, memory_config=l1, compute_kernel_config=compute_config)
+        normalized_fp32 = ttnn.div(scores, denominator, memory_config=l1)
+        ttnn.deallocate(scores)
+        ttnn.deallocate(denominator)
     normalized = ttnn.typecast(normalized_fp32, ttnn.bfloat16, memory_config=l1)
     ttnn.deallocate(normalized_fp32)
     scores_rm = ttnn.to_layout(normalized, ttnn.ROW_MAJOR_LAYOUT, memory_config=memory_config)

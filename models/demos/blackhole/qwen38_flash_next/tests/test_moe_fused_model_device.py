@@ -30,6 +30,7 @@ from models.demos.blackhole.qwen38_flash_next.tests.helpers.tp_harness import DE
 from models.demos.blackhole.qwen38_flash_next.ttnn import moe as moe_module
 from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import MESH_SHAPE, TP_SIZE
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import registry
+from models.demos.blackhole.qwen38_flash_next.ttnn.fused import router_tail as fused_router_tail
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1",
@@ -84,7 +85,12 @@ def _shards(tensor):
 @pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
 @pytest.mark.parametrize("device_params", [{**DEVICE_PARAMS, "trace_region_size": 4_000_000}], indirect=True)
 @pytest.mark.parametrize("rows", [1, 5, 32])
-def test_moe_fused_model_against_chain(tp_harness, monkeypatch, rows):
+@pytest.mark.parametrize("router_logits", ["bf16", "fp32"])
+def test_moe_fused_model_against_chain(tp_harness, monkeypatch, rows, router_logits):
+    """``router_logits`` fp32: ``fused/router_tail.FP32_LOGITS`` on for both builds (the router linears' fp32 output,
+    every top-k on it: the composed drain and chain against the fused tail on the fp32 shard and moe_dense)."""
+
+    monkeypatch.setattr(fused_router_tail, "FP32_LOGITS", router_logits == "fp32")
     with monkeypatch.context() as patch:
         _admit(patch, MOE_KERNELS)  # the weights load with the concatenated shared weight
         builder, layer = tp_harness.build_layer(LAYER_INDEX)
@@ -95,6 +101,7 @@ def test_moe_fused_model_against_chain(tp_harness, monkeypatch, rows):
     with builder.expert_streamer.layer(LAYER_INDEX) as (packed_w0_w1, packed_w2):
         composed, composed_flags = _build(layer, builder, rows, monkeypatch, ())
         assert not any(composed_flags.values()), composed_flags
+        assert composed.router_fp32_logits is (router_logits == "fp32")
         want = composed.forward(hidden, packed_w0_w1, packed_w2)
         ttnn.synchronize_device(builder.mesh_device)
         reference = _shards(want.hidden_sharded)
@@ -137,7 +144,7 @@ def test_moe_fused_model_against_chain(tp_harness, monkeypatch, rows):
                 finally:
                     ttnn.release_trace(builder.mesh_device, trace)
                     ttnn.deallocate(traced.hidden_sharded)
-            logger.info(f"TP{TP_SIZE} MoE fused {case} ({flags}) rows {rows}: bitwise the chain, eager and traced")
+            logger.info(f"TP{TP_SIZE} MoE fused {case} ({flags}) rows {rows} {router_logits} router logits: bitwise the chain, eager and traced")
             fused_moe.release_owned_buffers()
         ttnn.deallocate(want.hidden_sharded)
         composed.release_owned_buffers()

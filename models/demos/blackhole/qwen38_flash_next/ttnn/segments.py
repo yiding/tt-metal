@@ -297,56 +297,12 @@ HOST_CUT_STAGING_ENV = "QWEN38_HOST_CUT_STAGING"
 
 STAGING_PARTS = frozenset({"read", "image"})
 
-HOST_CUT_PACKED_ENV = "QWEN38_HOST_CUT_PACKED"
+# D11: a host-routed cut hands the readback's bits straight to the CPU MoE (``Qwen38CpuMoE.routed_packed``) instead of
+# unpacking them first; both give the same bits.
 # D13: the packed path is for decode-size cuts only. Read in place, a prefill-size readback (2048 rows) is slower than
 # the unpack path (TTFT at 2000 tokens +30-40 ms in the tool, +185 ms in serve); decode, lanes and MTP verify cuts
 # (<= 2 x 5 rows) are well under this limit. Both paths give the same bits.
 HOST_CUT_PACKED_MAX_ROWS = 32
-
-
-def host_cut_packed_from_env() -> bool:
-    """``QWEN38_HOST_CUT_PACKED`` (default 1): a host-routed cut hands the readback's bits straight to the CPU MoE
-    (``Qwen38CpuMoE.routed_packed``) instead of unpacking them first. 0 is the A/B switch; both give the same bits."""
-
-    value = os.environ.get(HOST_CUT_PACKED_ENV, "").strip().lower()
-    if value in ("", "1", "true", "yes", "on"):
-        return True
-    if value in ("0", "false", "no", "off"):
-        return False
-    raise ValueError(f"{HOST_CUT_PACKED_ENV} must be 0 or 1, got {value!r}")
-
-
-HOST_CUT_WARM_WRITE_ENV = "QWEN38_HOST_CUT_WARM_WRITE"
-
-
-def host_cut_warm_write_from_env() -> bool:
-    """``QWEN38_HOST_CUT_WARM_WRITE`` (default 1): while the CPU MoE workers compute an idle-caller call, the cut
-    rewrites ``routed_input`` with the staged image (the previous sum) so the real write after the call runs warm. 0 is
-    the A/B switch; the device adds the same sum either way."""
-
-    value = os.environ.get(HOST_CUT_WARM_WRITE_ENV, "").strip().lower()
-    if value in ("", "1", "true", "yes", "on"):
-        return True
-    if value in ("0", "false", "no", "off"):
-        return False
-    raise ValueError(f"{HOST_CUT_WARM_WRITE_ENV} must be 0 or 1, got {value!r}")
-
-
-HOST_CUT_DEFER_ENV = "QWEN38_HOST_CUT_DEFER"
-
-
-def host_cut_defer_from_env() -> bool:
-    """``QWEN38_HOST_CUT_DEFER`` (default 1, D43): a host-routed cut's bookkeeping that nothing on the device waits for
-    (the expert cache's observation of the routed ids, its ``routed_done``; a tool's per-call record) runs right after
-    the next segment is enqueued (:meth:`Qwen38SegmentReplayer.defer`), under the device's work, instead of between the
-    readback and the write. 0 is the A/B switch; the device reads the same bytes either way."""
-
-    value = os.environ.get(HOST_CUT_DEFER_ENV, "").strip().lower()
-    if value in ("", "1", "true", "yes", "on"):
-        return True
-    if value in ("0", "false", "no", "off"):
-        return False
-    raise ValueError(f"{HOST_CUT_DEFER_ENV} must be 0 or 1, got {value!r}")
 
 
 CUT_TRACE_ENV = "QWEN38_CUT_TRACE"
@@ -685,12 +641,7 @@ class Qwen38SegmentReplayer:
         self.staging = Qwen38HostRoutedStaging() if parts else None
         self.staged_read = "read" in parts
         self.staged_image = "image" in parts
-        # D11: cuts whose routed callable has ``packed`` (the CPU MoE) skip the readback's unpack
-        self.packed = host_cut_packed_from_env()
-        # D13: warm the write path while the CPU MoE computes (``_warm_write``)
-        self.warm_write = host_cut_warm_write_from_env()
         # D43: the cuts' deferred bookkeeping (``defer``), run once the next segment is enqueued
-        self.defer_bookkeeping = host_cut_defer_from_env()
         self._deferred: list[Callable[[], None]] = []
         # D13: per-cut host timestamps (``QWEN38_CUT_TRACE=1`` or a tool sets a list): see ``CUT_TRACE_FIELDS``
         self.cut_trace: list[list[int]] | None = [] if cut_trace_from_env() else None
@@ -739,16 +690,13 @@ class Qwen38SegmentReplayer:
             self.flush_deferred()
         return cursor
 
-    def defer(self, work: Callable[[], None]) -> bool:
-        """D43: queue a cut's host bookkeeping that nothing on the device waits for; it runs right after the next segment
-        is enqueued (the device runs that segment meanwhile), before any later readback is read, and at the latest when
-        the replay returns. ``work`` may read the cut's readback view: the next read into it comes after the flush.
-        Returns False (nothing queued: the caller runs ``work`` itself) with ``QWEN38_HOST_CUT_DEFER=0``."""
+    def defer(self, work: Callable[[], None]) -> None:
+        """D43: queue a cut's host bookkeeping that nothing on the device waits for (the expert cache's observation of
+        the routed ids, its ``routed_done``; a tool's per-call record); it runs right after the next segment is enqueued
+        (the device runs that segment meanwhile), before any later readback is read, and at the latest when the replay
+        returns. ``work`` may read the cut's readback view: the next read into it comes after the flush."""
 
-        if not self.defer_bookkeeping:
-            return False
         self._deferred.append(work)
-        return True
 
     def flush_deferred(self) -> None:
         """Run the deferred bookkeeping, in the order it was queued."""
@@ -879,10 +827,11 @@ class Qwen38SegmentReplayer:
         out = self._routed_out.get(cut.rows)
         if out is None:
             out = self._routed_out[cut.rows] = torch.empty((cut.rows, moe.HIDDEN_SIZE), dtype=torch.float32)
-        packed = getattr(cut.routed, "packed", None) if self.packed and cut.rows <= HOST_CUT_PACKED_MAX_ROWS else None
+        packed = getattr(cut.routed, "packed", None) if cut.rows <= HOST_CUT_PACKED_MAX_ROWS else None
         if packed is not None and host.element_size() == 2 and host.is_contiguous():
-            # D11: the CPU MoE reads the readback's bits in place (no unpack): the same bits as below
-            during = self._warm_write(cut) if self.warm_write else None
+            # D11: the CPU MoE reads the readback's bits in place (no unpack): the same bits as below; D13: warm the
+            # write path while it computes
+            during = self._warm_write(cut)
             if during is None:
                 routed = packed(cut.layer, host, cut.rows, out)
             else:
@@ -946,7 +895,6 @@ class Qwen38SegmentedReplay:
 # raw afterwards.  An eager body that frees everything it allocates before any replay can skip the accounting
 # (``corruptible_allocation_scope``) -- :class:`Qwen38UntrackedEagerScope` does, and checks that contract.
 
-STREAMED_PREFILL_TRACKED_ENV = "QWEN38_STREAMED_PREFILL_TRACKED"
 UNTRACKED_SCOPE_BLOCKS_ENV = "QWEN38_UNTRACKED_SCOPE_BLOCKS"
 SNAPSHOT_BUFFER_TYPES = ("DRAM", "L1", "L1_SMALL")
 
@@ -962,18 +910,6 @@ def untracked_scope_blocks_from_env() -> bool:
     if value in ("1", "true", "yes", "on"):
         return True
     raise ValueError(f"{UNTRACKED_SCOPE_BLOCKS_ENV} must be 0 or 1, got {value!r}")
-
-
-def streamed_prefill_tracked_from_env() -> bool:
-    """``QWEN38_STREAMED_PREFILL_TRACKED=1``: the traced chain's streamed prefill keeps the tracker's per-buffer
-    accounting (the A/B and debug switch).  Default: it runs in a :class:`Qwen38UntrackedEagerScope`."""
-
-    value = os.environ.get(STREAMED_PREFILL_TRACKED_ENV, "").strip().lower()
-    if value in ("", "0", "false", "no", "off"):
-        return False
-    if value in ("1", "true", "yes", "on"):
-        return True
-    raise ValueError(f"{STREAMED_PREFILL_TRACKED_ENV} must be 0 or 1, got {value!r}")
 
 
 def allocation_snapshot(mesh_device, *, blocks: bool = True) -> dict[str, tuple[int, frozenset | None]]:
@@ -1146,7 +1082,6 @@ __all__ = [
     "PAUSE",
     "RESUME",
     "SNAPSHOT_BUFFER_TYPES",
-    "STREAMED_PREFILL_TRACKED_ENV",
     "UNTRACKED_SCOPE_BLOCKS_ENV",
     "Qwen38SegmentCounters",
     "Qwen38HostRoutedStaging",
@@ -1161,6 +1096,5 @@ __all__ = [
     "allocation_snapshot",
     "host_cut_staging_from_env",
     "STAGING_PARTS",
-    "streamed_prefill_tracked_from_env",
     "untracked_scope_blocks_from_env",
 ]

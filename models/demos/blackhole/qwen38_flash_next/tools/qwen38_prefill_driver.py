@@ -206,7 +206,7 @@ class Qwen38ChunkPrefill:
         self.mtp = mtp
         self.long_mtp = long_mtp
         # U20: run the chunks through the chunk pipeline when every chunk handle of the plan is a pipelined one
-        # (``QWEN38_CHUNK_PIPELINE=0`` at chain open captures plain handles; this flag turns it off per driver).
+        # (a chain open that plans no split captures plain handles; this flag turns it off per driver).
         self.pipeline = True
 
     def _handle(self, kind: str) -> Any:

@@ -292,7 +292,6 @@ class Qwen38SlabTraces:
         arena_bytes_per_device: int | None = None,
         headroom_bytes_per_device: int | None = None,
         clock_ns: Callable[[], int] = time.perf_counter_ns,
-        sample: bool = False,
     ) -> "Qwen38SlabTraces":
         """Capture every (layer in ``layers``, slab form of ``rows``) body (defaults: :func:`traced_layers`, every
         form of ``slab_state``) and every padded (layer in ``padded_layers``, form of ``padded_rows``) body (defaults:
@@ -300,8 +299,7 @@ class Qwen38SlabTraces:
         padded body of its first padded layer: that layer's state is advanced, so the caller resets the chain's state
         after the capture. ``keys`` is the streamed prefill's MoE key order (backbone, then the MTP layer when
         drafting): it fixes the offloaded layers' pinned slot sets. The program cache must already hold every
-        program of the bodies (the open's streamed warm); misses are forbidden while capturing. ``sample`` records the
-        arena's highest allocated byte seen at each deallocation inside the captures (a lower bound of its use)."""
+        program of the bodies (the open's streamed warm); misses are forbidden while capturing."""
 
         from models.demos.blackhole.qwen38_flash_next.ttnn.streamed_prefill import _slab_forms
 
@@ -356,7 +354,7 @@ class Qwen38SlabTraces:
             plan = [(form, layers, "full") for form in forms]
             plan += [(form, padded_layers, "padded") for form in padded_forms if padded_layers]
             plan += [(form, start_layers, "start") for form in start_forms if start_layers]
-            traces._capture_all(plan, arena_bytes, headroom_bytes, sentinel_pair, sample=sample)
+            traces._capture_all(plan, arena_bytes, headroom_bytes, sentinel_pair)
             for tensor in sentinel_pair:
                 ttnn.deallocate(tensor)
         except BaseException:
@@ -410,7 +408,7 @@ class Qwen38SlabTraces:
             ttnn.Shape([1, 1, 32, 32]), ttnn.bfloat16, ttnn.TILE_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG
         )
 
-    def _capture_all(self, plan, arena_bytes, headroom_bytes, sentinel_pair, *, sample: bool) -> None:
+    def _capture_all(self, plan, arena_bytes, headroom_bytes, sentinel_pair) -> None:
         """``plan``: ``(form, layers, kind)`` triples (kind ``full`` / ``padded`` / ``start``), captured in order."""
 
         mesh = self.mesh
@@ -446,14 +444,6 @@ class Qwen38SlabTraces:
         self.arena = (base, base + arena)
         view = ttnn.get_memory_view(mesh, ttnn.BufferType.DRAM)
         allocated_before = int(view.total_bytes_allocated_per_bank)
-        highest = [0]
-        original_deallocate = ttnn.deallocate
-
-        def sampling_deallocate(*args, **kwargs):
-            blocks = [block for block in dram_allocated_blocks(mesh) if base <= block[0] < base + arena]
-            highest[0] = max([highest[0]] + [start + length - base for start, length in blocks])
-            return original_deallocate(*args, **kwargs)
-
         set_misses = getattr(mesh, "set_program_cache_misses_allowed", None)
         layer_objects = self.model.layers
         try:
@@ -467,14 +457,11 @@ class Qwen38SlabTraces:
                     key = (layer.namespace.value, layer.layer_index)
                     original = layer.expert_streamer
                     layer.expert_streamer = _PinnedExperts(self.streamer, self.slot_sets)
-                    if sample:
-                        ttnn.deallocate = sampling_deallocate
                     trace_id = ttnn.begin_trace_capture(mesh, cq_id=0)
                     try:
                         self._body(index, form, padding, start=kind == "start")
                     finally:
                         ttnn.end_trace_capture(mesh, trace_id, cq_id=0)
-                        ttnn.deallocate = original_deallocate
                         layer.expert_streamer = original
                     target = {"full": self.bodies, "padded": self.padded_bodies, "start": self.start_bodies}[kind]
                     target[(index, count)] = _Body(index, count, trace_id, self.slot_sets.get(key), kind == "start")
@@ -531,7 +518,6 @@ class Qwen38SlabTraces:
                 "headroom_bytes_per_bank": headroom,
                 "trace_bytes_per_bank": trace_bytes_per_bank,
                 "arena": [base, base + arena],
-                "arena_sampled_peak_bytes_per_bank": highest[0] if sample else None,
             }
         )
 

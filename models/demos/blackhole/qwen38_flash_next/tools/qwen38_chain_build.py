@@ -17,8 +17,7 @@ through this module; neither argparse nor the ``tt-hw`` lock proof lives here.
   served; ``command_queues`` None (the server) or 2 (vLLM, where the plugin opened the mesh) are accepted, anything
   else is refused with the launch fix. TP4 keeps its derivation (two queues with the MTP early read, else one).
 * :func:`prepare_chain_cpu`, :func:`open_chain_mesh`, :func:`adopt_mesh`, :func:`build_chain` and
-  :func:`check_chain` are the device-side steps. The chunk pipeline (``QWEN38_CHUNK_PIPELINE``) and the other
-  environment switches the chain reads at open are untouched: they stay environment switches read by
+  :func:`check_chain` are the device-side steps. The environment switches the chain reads at open are untouched: they stay environment switches read by
   ``Qwen38TracedChain.open``.
 """
 
@@ -68,11 +67,11 @@ class Qwen38ChainConfig:
 
     ``long_chunks`` and ``prefill_slab`` are the TP4 chain's chunk forms (the hybrid TP1 / TP2 chain always runs the
     128-row chunks and takes its slab forms from ``hybrid_slab_rows``). ``streamed_prefill`` / ``hybrid_slab_rows``
-    ``None`` read the environment (``QWEN38_STREAMED_PREFILL``, ``QWEN38_HYBRID_SLAB_ROWS``) as the server always has.
+    ``None`` take the default (``streamed_prefill_wanted``) and the environment (``QWEN38_HYBRID_SLAB_ROWS``).
     ``lanes`` marks the TP4 lane server (its MTP pass loop runs the one-queue form). ``stream_min_rows`` is the TP1 /
     TP2 streamed prefill's cutoff (prompts of fewer rows take the chunk driver; 0: always stream); ``None`` reads
-    ``QWEN38_STREAM_MIN_ROWS`` (validated by :func:`chain_plan`), else the default for the chunk pipeline (1024 on,
-    512 off: ``ttnn/streamed_prefill.resolve_stream_min_rows``, docs/PREFILL.md).
+    ``QWEN38_STREAM_MIN_ROWS`` (validated by :func:`chain_plan`), else the default for the chunk pipeline (TP1 / TP2
+    1024 / 672 on, 512 / 448 off: ``ttnn/streamed_prefill.resolve_stream_min_rows``, docs/PREFILL.md).
     """
 
     checkpoint: Path

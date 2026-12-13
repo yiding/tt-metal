@@ -351,7 +351,7 @@ def test_the_mtp_verify_rows_keep_the_composed_qsa_main_tail_at_tp1() -> None:
 
 
 def test_the_mtp_trace_reserve_adds_one_term_per_verify_form(monkeypatch) -> None:
-    for name in (hybrid.DECODE_ENV, hybrid.TRACE_RESERVE_ENV, hybrid.CHUNK_TRACES_ENV):
+    for name in (hybrid.DECODE_ENV, hybrid.TRACE_RESERVE_ENV):
         monkeypatch.delenv(name, raising=False)
     for tp in (1, 2):
         table = hybrid.MTP_TRACE_RESERVE_BYTES_PER_DEVICE[tp]
@@ -448,7 +448,7 @@ def test_the_mtp_trace_reserve_covers_the_measured_traces_and_sets_the_residency
     placed, MTP on vs off: on 234f3a4f TP2 29 backbone + the MTP layer with all three verify forms (30 + 48 with the
     server's two) vs 31, the MTP layer on the CPU 31; TP1 9 + 48 vs 11, on the CPU 10."""
 
-    for name in (hybrid.DECODE_ENV, hybrid.TRACE_RESERVE_ENV, hybrid.CHUNK_TRACES_ENV):
+    for name in (hybrid.DECODE_ENV, hybrid.TRACE_RESERVE_ENV):
         monkeypatch.delenv(name, raising=False)
     table = hybrid.MTP_TRACE_RESERVE_BYTES_PER_DEVICE[tp]
     banks = 8

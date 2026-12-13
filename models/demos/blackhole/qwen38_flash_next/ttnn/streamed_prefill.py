@@ -1645,7 +1645,7 @@ class Qwen38StreamedPrefill:
 # ~0.3 s at TP2 (15 layers x 21.6 ms) and ~1.5 s at TP1 (36 x 42 ms) of host-blocking writes per prompt, more than
 # the CPU's routed experts cost on a short prompt.  Measured (eager, slab forms 2048 + 512): 300 rows CPU 2.4 / 2.8 s
 # vs streamed 3.0 / 4.4 s (TP2 / TP1); 600 rows CPU 3.9 / 5.8 s vs streamed 1.8 / 3.5 s.
-# ``STREAM_MIN_ROWS`` is the cutoff with the chunk pipeline off (QWEN38_CHUNK_PIPELINE=0): the chunk driver loses to
+# ``STREAM_MIN_ROWS`` is the cutoff with the chunk pipeline off (no split planned at chain open): the chunk driver loses to
 # streaming from ~1000 rows there (U20: chunk 2.21 s vs streamed 1.91 s at 1000, TP2).
 # Q4c (TP2, both models, after the traced padded slab bodies; lab note "2026-12-06 - q4a3b q4c short prompt prefill"):
 # the bench's cutoff sweep (MTP 4 chain, TTFT s, chunk / streamed, load 1-5) crosses at ~430-440 rows on both the
@@ -1715,7 +1715,7 @@ def resolve_stream_min_rows(
     """The one place the streamed cutoff is decided (the runner, the chat server, the chain build): ``min_rows`` when
     given (a caller's explicit value: CLI flag, chain config, a bench's forced runner), else ``QWEN38_STREAM_MIN_ROWS``,
     else the default for ``tp`` (default this process's TP) -- ``STREAM_MIN_ROWS_PIPELINED`` when the chunk driver
-    pipelines (``pipelined``; None: ``QWEN38_CHUNK_PIPELINE``), else ``STREAM_MIN_ROWS``."""
+    pipelines (``pipelined``; None: on), else ``STREAM_MIN_ROWS``."""
 
     if min_rows is not None:
         return Qwen38StreamCutoff(parse_stream_min_rows(min_rows, name="min_rows"), "argument")
@@ -1723,9 +1723,7 @@ def resolve_stream_min_rows(
     if from_env is not None:
         return Qwen38StreamCutoff(from_env, f"env {STREAM_MIN_ROWS_ENV}")
     if pipelined is None:
-        from models.demos.blackhole.qwen38_flash_next.ttnn.chunk_pipeline import chunk_pipeline_from_env
-
-        pipelined = chunk_pipeline_from_env()
+        pipelined = True
     tp = TP_SIZE if tp is None else tp
     table = STREAM_MIN_ROWS_PIPELINED if pipelined else STREAM_MIN_ROWS
     return Qwen38StreamCutoff(table.get(tp, 0), f"default (chunk pipeline {'on' if pipelined else 'off'})")
@@ -1810,7 +1808,7 @@ def streamed_prefill_runner(
     own experts: the offloaded layers' routed experts on the CPU), as does every prompt with feature rows (image pads:
     the streamed body refuses ``features``; VS4); ``min_rows`` None takes
     :func:`resolve_stream_min_rows` (``QWEN38_STREAM_MIN_ROWS``, else ``STREAM_MIN_ROWS_PIPELINED[TP]`` when the chunk
-    driver pipelines -- ``pipelined``, None: ``QWEN38_CHUNK_PIPELINE`` -- else ``STREAM_MIN_ROWS[TP]``); the decision
+    driver pipelines -- ``pipelined``, None: on -- else ``STREAM_MIN_ROWS[TP]``); the decision
     is on ``runner.cutoff`` (rows and source).  The last
     streamed run's statistics are on ``runner.last_stats`` and on the result (``result.streamed``).
 

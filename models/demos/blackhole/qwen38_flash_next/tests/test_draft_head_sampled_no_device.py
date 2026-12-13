@@ -555,7 +555,7 @@ def test_no_device_batch_pass_picks_the_twins_by_every_lanes_policy(monkeypatch,
 
 
 def test_no_device_trace_reserve_adds_the_twins_with_the_split_form(monkeypatch) -> None:
-    for name in (hybrid.DECODE_ENV, hybrid.TRACE_RESERVE_ENV, hybrid.CHUNK_TRACES_ENV):
+    for name in (hybrid.DECODE_ENV, hybrid.TRACE_RESERVE_ENV):
         monkeypatch.delenv(name, raising=False)
     for tp in (1, 2, 4):
         table = hybrid.MTP_TRACE_RESERVE_BYTES_PER_DEVICE[tp]

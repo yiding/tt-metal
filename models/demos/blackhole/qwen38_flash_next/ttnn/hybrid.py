@@ -61,8 +61,9 @@ DECODE_ENV = "QWEN38_HYBRID_DECODE"
 DECODE_MODES = ("traced", "eager")
 TRACE_RESERVE_ENV = "QWEN38_HYBRID_TRACE_RESERVE_MIB"
 # The traced decode chain's 32- and 128-row prefill chunks as segmented traces too (the short prompts' pass-major
-# prefill, below the streamed prefill's threshold): "1" (default) or "0" (eager chunk bodies).
-CHUNK_TRACES_ENV = "QWEN38_HYBRID_CHUNK_TRACES"
+# prefill, below the streamed prefill's threshold). On; a tool may set the module attribute False before the chain
+# opens (eager chunk bodies on the chat session's chunk driver).
+CHUNK_TRACES = True
 # DRAM per device kept free beyond the persistent allocations for the eager bodies' transients (decode, the 32- and
 # 128-row chunks); see the lab note for the measured headroom.
 DEFAULT_WORKSPACE_BYTES_PER_DEVICE = 2 << 30
@@ -80,7 +81,7 @@ CPU_MAX_ROWS = 128
 # TP2 (17 offloaded layers) 166 MB = 158 MiB, TP1 (37) 207 MB = 198 MiB (before it: 220 / 263 MB). Rounded up; every
 # MiB here is taken from the expert budget, which at TP2 keeps 32 resident layers by only ~50 MB.
 DECODE_TRACE_RESERVE_BYTES_PER_DEVICE = {1: 224 << 20, 2: 192 << 20, 4: 0}
-# The 32- and 128-row chunk bodies' segmented traces (QWEN38_HYBRID_CHUNK_TRACES), on top: measured with the fused
+# The 32- and 128-row chunk bodies' segmented traces (CHUNK_TRACES), on top: measured with the fused
 # GDN TP2 148 MB = 141 MiB, TP1 171 MB = 163 MiB (before it: 160 / 182 MB).
 CHUNK_TRACE_RESERVE_BYTES_PER_DEVICE = {1: 192 << 20, 2: 160 << 20, 4: 0}
 # U6 (MTP): with ``--mtp k`` the segmented traces grow by the MTP pass loop's bodies, per verify form captured (``fused``:
@@ -257,15 +258,6 @@ def decode_traced_from_env() -> bool:
     return value == "traced"
 
 
-def chunk_traces_from_env() -> bool:
-    """``QWEN38_HYBRID_CHUNK_TRACES``: ``1`` (default) or ``0``."""
-
-    value = (os.environ.get(CHUNK_TRACES_ENV) or "1").strip()
-    if value not in ("0", "1"):
-        raise ValueError(f"{CHUNK_TRACES_ENV} must be 0 or 1, got {value!r}")
-    return value == "1"
-
-
 def mtp_trace_reserve_bytes_per_device(
     tp_size: int = TP_SIZE, *, forms: tuple[str, ...] = (), sampled_head: bool = False
 ) -> int:
@@ -294,7 +286,7 @@ def trace_reserve_bytes_per_device(
 ) -> int:
     """DRAM per device the segmented traces take after the placement (trace buffers, the readbacks, the retained HEAD
     handoffs): ``QWEN38_HYBRID_TRACE_RESERVE_MIB`` when set, else the measured composed-chain size at this TP (fused
-    kernels only shrink it) of the decode traces and, with ``chunks`` (default: ``QWEN38_HYBRID_CHUNK_TRACES``), the
+    kernels only shrink it) of the decode traces and, with ``chunks`` (default: ``CHUNK_TRACES``), the
     32- / 128-row chunk traces, plus with ``mtp_forms`` (U6: ``--mtp k``) the MTP pass loop's bodies
     (:func:`mtp_trace_reserve_bytes_per_device`); 0 for the eager decode."""
 
@@ -309,7 +301,7 @@ def trace_reserve_bytes_per_device(
             raise ValueError(f"{TRACE_RESERVE_ENV} must be non-negative, got {value!r}")
         return int(mib * (1 << 20))
     if chunks is None:
-        chunks = chunk_traces_from_env()
+        chunks = CHUNK_TRACES
     chunk_bytes = CHUNK_TRACE_RESERVE_BYTES_PER_DEVICE[tp_size] if chunks else 0
     mtp_bytes = mtp_trace_reserve_bytes_per_device(tp_size, forms=mtp_forms, sampled_head=mtp_sampled_head)
     return DECODE_TRACE_RESERVE_BYTES_PER_DEVICE[tp_size] + chunk_bytes + mtp_bytes
@@ -444,9 +436,7 @@ class Qwen38HybridHostRouted:
             # D43: the observation and routed_done are bookkeeping nothing on the device waits for: the replayer runs
             # them once the next segment is enqueued (``Qwen38SegmentReplayer.defer``), not on the cut's critical path
             result = packed_host_routed(routed, layer, bits, rows, out, during=during)
-            if defer(lambda: self._observe_done(cache, layer, bits, rows)):
-                return result
-            self._observe_done(cache, layer, bits, rows)
+            defer(lambda: self._observe_done(cache, layer, bits, rows))
             return result
         if observe:
             # M5 C2: the pass's routed ids (original ids: the readback precedes the device's remap) feed the policy
@@ -591,9 +581,9 @@ class Qwen38HybridExperts:
 
         if self.expert_cache is not None and self.expert_cache.boundary not in replayer.pass_hooks:
             replayer.pass_hooks.append(self.expert_cache.boundary)
-        # D43: the cuts' cache bookkeeping runs after the next segment's enqueue (QWEN38_HOST_CUT_DEFER, default on)
-        # (0: None, so the cut runs exactly the pre-D43 order: observe, kernel, routed_done)
-        self._defer = getattr(replayer, "defer", None) if getattr(replayer, "defer_bookkeeping", False) else None
+        # D43: the cuts' cache bookkeeping runs after the next segment's enqueue (a replayer without ``defer``: None, so
+        # the cut runs the pre-D43 order: observe, kernel, routed_done)
+        self._defer = getattr(replayer, "defer", None)
         tail_hooks = getattr(replayer, "tail_hooks", None)
         if self.expert_cache is not None and tail_hooks is not None and self.expert_cache.pass_tail not in tail_hooks:
             # M5 C6: the pass tail's staging write goes on the replayer's read queue (None: one queue, the boundary
@@ -775,7 +765,6 @@ __all__ = [
     "Qwen38ExpertResidencyPlan",
     "Qwen38HybridExperts",
     "Qwen38HybridRoutedCPU",
-    "chunk_traces_from_env",
     "decode_traced_from_env",
     "dram_free_bytes_per_device",
     "expert_layer_bytes_per_device",

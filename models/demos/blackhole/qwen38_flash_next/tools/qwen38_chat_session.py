@@ -91,9 +91,8 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.model import GENERIC_HEAD_LAY
 # Device positions must stay below allocated_context (RoPE lookup, KV write). CONTEXT_LIMIT is the default build's;
 # a session derives its own from the chain's allocated context.
 # TP1 / TP2: the layer-major streamed prefill (ttnn/streamed_prefill.py, task T6) serves the eager chain's chunked
-# prefill when the module is present, unless QWEN38_STREAMED_PREFILL=0 (then the eager chunk driver with the offloaded
-# layers' routed experts on the CPU serves it).
-STREAMED_PREFILL_VARIABLE = "QWEN38_STREAMED_PREFILL"
+# prefill when the module is present (a chain built with ``streamed_prefill=False`` keeps the eager chunk driver with
+# the offloaded layers' routed experts on the CPU).
 STREAMED_PREFILL_MODULE = "models.demos.blackhole.qwen38_flash_next.ttnn.streamed_prefill"
 # W25: how the chain's open compiles the slab selection's other score widths (W24's position-bounded slab selection):
 # ``targeted`` (default: the width-dependent programs only, streamed_prefill.warm_slab_score_widths) or ``full`` (W24:
@@ -133,7 +132,7 @@ def streamed_prefill_wanted() -> bool:
     """Whether a TP1 / TP2 chain attaches the streamed prefill (the server opens its mesh with a second command queue
     for the uploads then)."""
 
-    if TP_SIZE == 4 or os.environ.get(STREAMED_PREFILL_VARIABLE, "1") == "0":
+    if TP_SIZE == 4:
         return False
     return importlib.util.find_spec(STREAMED_PREFILL_MODULE) is not None
 
@@ -2178,8 +2177,8 @@ class Qwen38TracedChain:
     prefill_runner: Callable[..., Qwen38PrefillResult] | None = None
     streamed_warm: dict | None = None  # the streamed prefill's warm pass at open (rows, seconds, forms)
     # The streamed prefill on a chain with traces runs in an untracked eager scope (``untracked_prefill_scope``);
-    # True keeps the trace allocation tracker's per-buffer accounting (QWEN38_STREAMED_PREFILL_TRACKED=1).
-    streamed_prefill_tracked: bool = field(default_factory=segments_module.streamed_prefill_tracked_from_env)
+    # True keeps the trace allocation tracker's per-buffer accounting (tools: an A/B, or a warm round that compiles).
+    streamed_prefill_tracked: bool = False
     last_prefill_scope: dict | None = None  # the last untracked prefill's scope summary (checks, live unsafe ids)
     # The hybrid chain's segmented decode traces (ttnn/segments.py): one segmented capture per GDN ring residue (HEAD |
     # pause | TAIL, cut at every offloaded layer's host-routed MoE), replayed by ``segment_replayer`` which services the
@@ -3092,7 +3091,7 @@ class Qwen38TracedChain:
                 # the segmented decode traces are captured after the placement: their DRAM is kept here
                 trace_bytes_per_device=hybrid_module.trace_reserve_bytes_per_device(
                     traced=segmented_decode,
-                    chunks=chunked_prefill and hybrid_module.chunk_traces_from_env(),
+                    chunks=chunked_prefill and hybrid_module.CHUNK_TRACES,
                     # U6: the MTP pass loop's segmented bodies per verify form, and the MTP rows in the others
                     mtp_forms=() if mtp is None else mtp_verify_forms(mtp_sampled, mtp_device_accept),
                     mtp_sampled_head=mtp_sampled_head,
@@ -3101,10 +3100,9 @@ class Qwen38TracedChain:
             )
             synchronize()
             chain.expert_residency = resident_owner.summary()
-            if segmented_decode and chunked_prefill and hybrid_module.chunk_traces_from_env():
+            if segmented_decode and chunked_prefill and hybrid_module.CHUNK_TRACES:
                 # U20: the chunk traces' pipelined form (ttnn/chunk_pipeline.py), from the residency's offloaded layers
-                if chunk_pipeline_module.chunk_pipeline_from_env():
-                    chunk_split = chunk_pipeline_module.plan_chunk_pipeline_split(resident_owner.plan.offloaded)
+                chunk_split = chunk_pipeline_module.plan_chunk_pipeline_split(resident_owner.plan.offloaded)
                 chain.chunk_pipeline = None if chunk_split is None else asdict(chunk_split)
             print(
                 json.dumps({"utc": utc_now(), "event": "hybrid_expert_residency", **chain.expert_residency}),
@@ -3544,7 +3542,7 @@ class Qwen38TracedChain:
                 lanes.capture(chain, recorder, resident_owner)
                 synchronize()
                 marker("after-chat-segmented-lane-captures")
-            if chunked_prefill and hybrid_module.chunk_traces_from_env():
+            if chunked_prefill and hybrid_module.CHUNK_TRACES:
                 # The 32- and 128-row chunk bodies (the short prompts' pass-major prefill) as segmented traces too,
                 # after the decode captures on the same generic state, as the traced chain's chunk traces.
                 marker("before-chat-segmented-chunk-captures")
@@ -4044,7 +4042,6 @@ class Qwen38TracedChain:
                             padded_rows=trace_rows,
                             start_rows=trace_rows,
                             clock_ns=clock_ns,
-                            sample=os.environ.get("QWEN38_SLAB_TRACE_SAMPLE", "") == "1",
                         )
                     except slab_traces_module.Qwen38SlabTraceError as error:
                         if slab_traces_module.slab_traces_env_set():

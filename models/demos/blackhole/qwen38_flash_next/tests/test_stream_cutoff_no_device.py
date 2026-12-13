@@ -18,7 +18,6 @@ from models.demos.blackhole.qwen38_flash_next.tools import qwen38_chain_build as
 from models.demos.blackhole.qwen38_flash_next.tools import qwen38_chat_server as server
 from models.demos.blackhole.qwen38_flash_next.tools import qwen38_chat_session as session_module
 from models.demos.blackhole.qwen38_flash_next.ttnn import bf4 as bf4_module
-from models.demos.blackhole.qwen38_flash_next.ttnn import chunk_pipeline
 from models.demos.blackhole.qwen38_flash_next.ttnn import streamed_prefill as streamed_module
 
 ENV = streamed_module.STREAM_MIN_ROWS_ENV
@@ -27,7 +26,6 @@ ENV = streamed_module.STREAM_MIN_ROWS_ENV
 @pytest.fixture
 def clean_env(monkeypatch):
     monkeypatch.delenv(ENV, raising=False)
-    monkeypatch.delenv(chunk_pipeline.CHUNK_PIPELINE_ENV, raising=False)
     return monkeypatch
 
 
@@ -74,16 +72,10 @@ def test_the_default_follows_tp_and_the_chunk_pipeline(clean_env, tp, on, off) -
     assert (cutoff.rows, cutoff.source) == (off, "default (chunk pipeline off)")
 
 
-def test_the_pipeline_off_fallback_reads_the_pipeline_switch(clean_env) -> None:
-    # pipelined None: QWEN38_CHUNK_PIPELINE decides (default on)
-    assert streamed_module.resolve_stream_min_rows(tp=1).rows == 1024
-    assert streamed_module.resolve_stream_min_rows(tp=2).rows == 672
-    clean_env.setenv(chunk_pipeline.CHUNK_PIPELINE_ENV, "0")
+def test_an_unknown_pipeline_takes_the_pipelined_default(clean_env) -> None:
+    # pipelined None: the chunk pipeline is on
     cutoff = streamed_module.resolve_stream_min_rows(tp=1)
-    assert (cutoff.rows, cutoff.source) == (512, "default (chunk pipeline off)")
-    assert streamed_module.resolve_stream_min_rows(tp=2).rows == 448
-    clean_env.setenv(chunk_pipeline.CHUNK_PIPELINE_ENV, "1")
-    assert streamed_module.resolve_stream_min_rows(tp=1).rows == 1024
+    assert (cutoff.rows, cutoff.source) == (1024, "default (chunk pipeline on)")
     assert streamed_module.resolve_stream_min_rows(tp=2).rows == 672
 
 
@@ -115,7 +107,7 @@ def test_the_runner_takes_the_resolved_cutoff(clean_env) -> None:
 
 @pytest.mark.parametrize("chunk_split", [{"split_layer": 32}, None])
 def test_attach_takes_the_chains_pipeline_and_logs_the_cutoff(clean_env, chunk_split) -> None:
-    """The chain open's split (``chain.chunk_pipeline``) decides the default, not only the switch: a chain whose
+    """The chain open's split (``chain.chunk_pipeline``) decides the default: a chain whose
     chunk traces did not pipeline keeps the pipeline-off cutoff (TP1 1024 / 512, TP2 672 / 448 since Q4c).  The
     effective cutoff and its source are logged."""
 

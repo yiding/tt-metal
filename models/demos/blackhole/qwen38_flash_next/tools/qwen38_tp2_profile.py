@@ -422,8 +422,10 @@ class RoutedByRows:
             # D13: only a copy of the ids in the cut; the distinct count is folded in at summary time (as ``record``)
             self.record(int(rows), elapsed, bits.reshape(int(rows), -1)[:, HIDDEN_SIZE + TOP_K : HIDDEN_SIZE + 2 * TOP_K])
 
-        if self.defer is None or not self.defer(record):
+        if self.defer is None:
             record()
+        else:
+            self.defer(record)
         return result
 
     def summary(self, expert_bytes: int) -> dict[str, Any]:

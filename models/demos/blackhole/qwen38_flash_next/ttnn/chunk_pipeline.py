@@ -36,8 +36,8 @@ chunk-trace DRAM, which the TP2 residency budget does not have):
   clones); the MTP extension's token rows (read only by the MTP layer, at the end of the tail) are written right
   before that chunk's tail starts.
 
-``QWEN38_CHUNK_PIPELINE=0`` captures the chunk traces exactly as before (no pauses, no clones, no regions) and the
-driver runs chunk by chunk.
+A chain whose open plans no split (:func:`plan_chunk_pipeline_split` None: nothing offloaded, or layer 0 is) captures
+plain chunk traces (no pauses, no clones, no regions) and the driver runs chunk by chunk.
 """
 
 from __future__ import annotations
@@ -59,7 +59,6 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.segments import (
     Qwen38SegmentedTrace,
 )
 
-CHUNK_PIPELINE_ENV = "QWEN38_CHUNK_PIPELINE"
 # The tail region's size per device (MiB): every chunk trace's tail transients and the readbacks (the tail tensors that
 # outlive their capture) are captured inside it.
 TAIL_REGION_ENV = "QWEN38_CHUNK_PIPELINE_TAIL_MIB"
@@ -81,17 +80,6 @@ SPLIT_PAUSE = "pipeline split"
 HEAD_PAUSE_PREFIX = "pipeline head"
 # A filler's page (bytes): a power of two dividing the free block, at most this.
 FILLER_PAGE_BYTES = 1 << 20
-
-
-def chunk_pipeline_from_env() -> bool:
-    """``QWEN38_CHUNK_PIPELINE``: ``0`` turns the chunk pipeline off (today's chunk traces and driver); default on."""
-
-    value = os.environ.get(CHUNK_PIPELINE_ENV, "").strip().lower()
-    if value in ("", "1", "true", "yes", "on"):
-        return True
-    if value in ("0", "false", "no", "off"):
-        return False
-    raise ValueError(f"{CHUNK_PIPELINE_ENV} must be 0 or 1, got {value!r}")
 
 
 def _mib_from_env(name: str, default: int) -> int:
@@ -640,7 +628,6 @@ def pipelined(handle: Any) -> bool:
 
 
 __all__ = [
-    "CHUNK_PIPELINE_ENV",
     "DEFAULT_GAP_BYTES_PER_DEVICE",
     "DEFAULT_TAIL_REGION_BYTES_PER_DEVICE",
     "GAP_ENV",
@@ -654,7 +641,6 @@ __all__ = [
     "Qwen38PipelinedChunkReplay",
     "allocate_filler",
     "chunk_recorder",
-    "chunk_pipeline_from_env",
     "dram_free_blocks",
     "filler_page_bytes",
     "gap_bytes_per_device_from_env",

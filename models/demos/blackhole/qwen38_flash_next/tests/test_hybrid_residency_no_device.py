@@ -144,9 +144,9 @@ def test_hybrid_host_routed_callable_looks_up_the_owner_routed() -> None:
 
 @pytest.mark.parametrize("defer_on", [True, False])
 def test_hybrid_host_routed_defers_the_cache_bookkeeping(defer_on) -> None:
-    """D43: with the replayer's ``defer`` attached (QWEN38_HOST_CUT_DEFER on), the packed call runs the kernel first
-    and queues the cache's observe + routed_done (the readback's ids); off (None), the pre-D43 order: observe, kernel,
-    routed_done. The output is the same either way."""
+    """D43: with the replayer's ``defer`` attached, the packed call runs the kernel first and queues the cache's
+    observe + routed_done (the readback's ids); a replayer without ``defer`` (None), the pre-D43 order: observe,
+    kernel, routed_done. The output is the same either way."""
 
     log = []
 
@@ -167,8 +167,9 @@ def test_hybrid_host_routed_defers_the_cache_bookkeeping(defer_on) -> None:
     owner.routed = hybrid.Qwen38HybridRoutedCPU(cpu)
     owner.expert_cache = Cache()
     queued = []
-    replayer = SimpleNamespace(defer=lambda work: queued.append(work) or True, defer_bookkeeping=defer_on,
-                               pass_hooks=[], tail_hooks=None)
+    replayer = SimpleNamespace(pass_hooks=[], tail_hooks=None)
+    if defer_on:
+        replayer.defer = queued.append
     owner.expert_cache = None  # attach without registering hooks
     hybrid.Qwen38HybridExperts.attach_replayer(owner, replayer)
     owner.expert_cache = Cache()

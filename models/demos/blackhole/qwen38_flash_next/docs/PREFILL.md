@@ -22,7 +22,7 @@ On the two-card (TP1 / TP2) chain only some layers' routed experts live in devic
 paths, decided by its row count past the alignment steps:
 
 - fewer than the **streamed cutoff**: the chunk driver (the forms above, pass-major). The offloaded layers' routed
-  experts run on the host CPU; with the chunk pipeline (`QWEN38_CHUNK_PIPELINE`, default on) the device runs the next
+  experts run on the host CPU; with the chunk pipeline (`ttnn/chunk_pipeline.py`) the device runs the next
   chunk's resident layers while the CPU works. Its cost grows with the prompt and with the host CPU's expert speed.
 - the cutoff or more: the layer-major streamed prefill (`ttnn/streamed_prefill.py`). Every offloaded layer's experts
   are uploaded to the device once per prompt and all passes run on the device. Its cost is a fixed upload time per
@@ -36,8 +36,9 @@ different row grouping), as for a text prompt near the cutoff.
 
 | chain | default cutoff (rows) |
 |---|---|
-| TP1 / TP2, chunk pipeline on (default) | 1024 |
-| TP1 / TP2, `QWEN38_CHUNK_PIPELINE=0` | 512 |
+| TP1, chunk pipeline on (default) | 1024 |
+| TP2, chunk pipeline on (default) | 672 |
+| TP1 / TP2, no chunk pipeline split planned at chain open (nothing offloaded, or layer 0 is) | 512 / 448 |
 | TP4 | 0 (no streamed prefill; the experts are all resident) |
 
 Override it without code edits, first match wins:

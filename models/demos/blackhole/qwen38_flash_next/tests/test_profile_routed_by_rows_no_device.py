@@ -55,7 +55,7 @@ def test_routed_by_rows_packed_defers_its_record(monkeypatch):
 
     monkeypatch.setattr(hybrid, "packed_host_routed", lambda inner, layer, bits, rows, out, during=None: out)
     queued = []
-    wrapper = RoutedByRows(_inner, defer=lambda work: queued.append(work) or True)
+    wrapper = RoutedByRows(_inner, defer=queued.append)
     width = tool.HIDDEN_SIZE + 2 * tool.TOP_K
     bits = torch.zeros((2, width), dtype=torch.int16)
     bits[:, tool.HIDDEN_SIZE + tool.TOP_K :] = torch.arange(2 * tool.TOP_K, dtype=torch.int16).reshape(2, -1)
@@ -64,6 +64,6 @@ def test_routed_by_rows_packed_defers_its_record(monkeypatch):
     queued.pop()()
     assert len(wrapper.pending) == 1
     assert wrapper.summary(1000)["2"]["distinct_experts_per_call"] == 2 * tool.TOP_K
-    inline = RoutedByRows(_inner, defer=lambda work: False)  # QWEN38_HOST_CUT_DEFER=0: the record runs in the call
+    inline = RoutedByRows(_inner)  # no replayer ``defer``: the record runs in the call
     inline.packed(40, bits, 2, torch.empty(2, 4))
     assert len(inline.pending) == 1

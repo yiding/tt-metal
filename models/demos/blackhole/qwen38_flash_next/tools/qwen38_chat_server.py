@@ -2187,8 +2187,8 @@ def _parser() -> argparse.ArgumentParser:
         default=None,
         metavar="ROWS",
         help="TP1 / TP2: prompts of ROWS or more rows run the layer-major streamed prefill, shorter ones the chunk "
-        "driver (0: always stream); default QWEN38_STREAM_MIN_ROWS, else 1024 with the chunk pipeline on and 512 "
-        "with it off. A host whose CPU runs the routed experts slower than the reference host wants a lower value "
+        "driver (0: always stream); default QWEN38_STREAM_MIN_ROWS, else (TP1 / TP2) 1024 / 672 with the chunk "
+        "pipeline and 512 / 448 without. A host whose CPU runs the routed experts slower than the reference host wants a lower value "
         "(docs/PREFILL.md: choosing the streamed cutoff)",
     )
     parser.add_argument(

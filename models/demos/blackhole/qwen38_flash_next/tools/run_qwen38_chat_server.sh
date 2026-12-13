@@ -59,8 +59,8 @@
 #   QWEN38_DENSE_WEIGHT_DTYPE=bf8|bf16|bf4 (environment; default bf8): the resident dense matmul
 #                           weights' dtype (ttnn/decode_matmul.py); the launcher passes it through and prints it
 #   QWEN38_STREAM_MIN_ROWS=N (environment; TP1 / TP2): prompts of N or more rows run the streamed prefill, shorter
-#                           ones the chunk driver (0: always stream; default 1024 with the chunk pipeline, 512
-#                           without); lower it on a host with a slower CPU (docs/PREFILL.md); printed when set
+#                           ones the chunk driver (0: always stream; default TP1 / TP2 1024 / 672 with the chunk
+#                           pipeline, 512 / 448 without); lower it on a host with a slower CPU (docs/PREFILL.md); printed when set
 #
 # The checkout this script lives in must be built (build_metal.sh, create_venv.sh); the server admits only a ttnn
 # imported from it and records the checkout's commit, tree and extension digest as the runtime identity; a tree without

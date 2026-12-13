@@ -298,14 +298,13 @@ def test_replayer_cut_trace_records_every_span(fake_ttnn, monkeypatch) -> None:
     assert summary["1"]["cuts"] == 2 and {"read", "write", "handoff", "cut", "image"} <= set(summary["1"])
 
 
-@pytest.mark.parametrize("packed_env", ["", "0", "big"])
-def test_replayer_hands_the_readback_bits_to_a_packed_routed_callable(fake_ttnn, monkeypatch, packed_env) -> None:
-    """D11: a cut whose routed callable has ``packed`` gets the readback's bits (no unpack) unless
-    ``QWEN38_HOST_CUT_PACKED=0`` or the cut has more than ``HOST_CUT_PACKED_MAX_ROWS`` rows ("big": a prefill-size
-    cut, where reading the readback in place is slower); either way the routed sum written is the same."""
+@pytest.mark.parametrize("size", ["small", "big"])
+def test_replayer_hands_the_readback_bits_to_a_packed_routed_callable(fake_ttnn, monkeypatch, size) -> None:
+    """D11: a cut whose routed callable has ``packed`` gets the readback's bits (no unpack) unless the cut has more
+    than ``HOST_CUT_PACKED_MAX_ROWS`` rows ("big": a prefill-size cut, where reading the readback in place is slower);
+    either way the routed sum written is the same."""
 
-    big = packed_env == "big"
-    monkeypatch.setenv(segments.HOST_CUT_PACKED_ENV, "" if big else packed_env)
+    big = size == "big"
     if big:
         monkeypatch.setattr(segments, "HOST_CUT_PACKED_MAX_ROWS", 1)
     seen = []
@@ -330,23 +329,13 @@ def test_replayer_hands_the_readback_bits_to_a_packed_routed_callable(fake_ttnn,
         hidden, torch.full((2, TOP_K), 0.25), torch.arange(2 * TOP_K).reshape(2, TOP_K) + 300
     )
     replayer = segments.Qwen38SegmentReplayer(object())
-    assert replayer.packed == (packed_env != "0")
     replayer.run(trace)
-    if packed_env in ("0", "big"):
+    if big:
         assert seen == [("call", 6)]
     else:
         assert seen == [("packed", 6, torch.uint16, (1, 1, 2, HOST_ROUTED_READBACK_WIDTH))]
     expected = hidden.float() * 6 + torch.tensor([[300.0], [310.0]]) + 0.25
     assert torch.equal(trace.cuts[0].routed_input.written.reshape(2, HIDDEN_SIZE), expected.to(torch.bfloat16))
-
-
-def test_host_cut_packed_env(monkeypatch) -> None:
-    for value, packed in (("", True), ("1", True), ("on", True), ("0", False), ("off", False)):
-        monkeypatch.setenv(segments.HOST_CUT_PACKED_ENV, value)
-        assert segments.host_cut_packed_from_env() is packed
-    monkeypatch.setenv(segments.HOST_CUT_PACKED_ENV, "maybe")
-    with pytest.raises(ValueError):  # allow-pytest.raises: contract
-        segments.host_cut_packed_from_env()
 
 
 @pytest.mark.parametrize("read_cq", [1, 0])
@@ -482,14 +471,12 @@ def test_host_routed_staging_image_equals_the_host_routed_image(staged_shards, r
     assert staged_shards == [rows, rows]
 
 
-@pytest.mark.parametrize("warm_env", ["", "0"])
-def test_replayer_warms_the_write_while_the_cpu_moe_computes(fake_ttnn, staged_shards, monkeypatch, warm_env) -> None:
+def test_replayer_warms_the_write_while_the_cpu_moe_computes(fake_ttnn, staged_shards, monkeypatch) -> None:
     """D13: once a cut's staged image exists, the packed call gets a ``during`` that rewrites ``routed_input`` with the
     staged image (the previous sum) on the replay queue; the real write follows, so the device's last write of the
-    input is always the new sum. ``QWEN38_HOST_CUT_WARM_WRITE=0``: no ``during``."""
+    input is always the new sum."""
 
     monkeypatch.setenv(segments.HOST_CUT_STAGING_ENV, "image")
-    monkeypatch.setenv(segments.HOST_CUT_WARM_WRITE_ENV, warm_env)
     events = fake_ttnn.events
     images = []
 
@@ -518,7 +505,7 @@ def test_replayer_warms_the_write_while_the_cpu_moe_computes(fake_ttnn, staged_s
     with recorder.capture("decode") as trace:
         recorder.host_routed_cut(moe, Qwen38HostRoutedExperts(7, Routed()), readback)
     replayer = segments.Qwen38SegmentReplayer(object(), cq_id=0)
-    assert replayer.warm_write == (warm_env != "0") and replayer.staged_image and not replayer.staged_read
+    assert replayer.staged_image and not replayer.staged_read
     sums = []
     for token in range(3):
         hidden = torch.full((1, HIDDEN_SIZE), float(token + 1)).to(torch.bfloat16)
@@ -527,7 +514,7 @@ def test_replayer_warms_the_write_while_the_cpu_moe_computes(fake_ttnn, staged_s
         replayer.run(trace)
         sums.append(_reference_tile_image(hidden.float() * 2, 2))
         cut_events = [e[0] for e in events if e[0] in ("kernel start", "kernel end", "write")]
-        warm = warm_env != "0" and token > 0
+        warm = token > 0
         assert cut_events == (["kernel start", "write", "kernel end", "write"] if warm else ["kernel start", "kernel end", "write"])
         # the last write of the input carries this token's sum; the warm one the previous token's
         assert torch.equal(images[-1], torch.cat(sums[-1]))
@@ -901,12 +888,11 @@ def test_residency_budget_keeps_the_decode_trace_reserve(monkeypatch) -> None:
         )
     monkeypatch.delenv(hybrid.DECODE_ENV, raising=False)
     monkeypatch.delenv(hybrid.TRACE_RESERVE_ENV, raising=False)
-    monkeypatch.delenv(hybrid.CHUNK_TRACES_ENV, raising=False)
-    assert hybrid.decode_traced_from_env() and hybrid.chunk_traces_from_env()
+    assert hybrid.decode_traced_from_env() and hybrid.CHUNK_TRACES
     decode, chunks = hybrid.DECODE_TRACE_RESERVE_BYTES_PER_DEVICE[2], hybrid.CHUNK_TRACE_RESERVE_BYTES_PER_DEVICE[2]
     assert hybrid.trace_reserve_bytes_per_device(2) == decode + chunks and decode > 0 and chunks > 0
     assert hybrid.trace_reserve_bytes_per_device(2, chunks=False) == decode
-    monkeypatch.setenv(hybrid.CHUNK_TRACES_ENV, "0")
+    monkeypatch.setattr(hybrid, "CHUNK_TRACES", False)
     assert hybrid.trace_reserve_bytes_per_device(2) == decode
     monkeypatch.setenv(hybrid.TRACE_RESERVE_ENV, "64")
     assert hybrid.trace_reserve_bytes_per_device(1) == 64 << 20
@@ -934,7 +920,7 @@ def test_trace_reserves_cover_the_measured_traces_and_keep_the_residency(
 
     from models.demos.blackhole.qwen38_flash_next.ttnn import hybrid
 
-    for name in (hybrid.DECODE_ENV, hybrid.TRACE_RESERVE_ENV, hybrid.CHUNK_TRACES_ENV):
+    for name in (hybrid.DECODE_ENV, hybrid.TRACE_RESERVE_ENV):
         monkeypatch.delenv(name, raising=False)
     assert hybrid.DECODE_TRACE_RESERVE_BYTES_PER_DEVICE[tp] >= measured_decode
     assert hybrid.CHUNK_TRACE_RESERVE_BYTES_PER_DEVICE[tp] >= measured_chunks
@@ -1174,16 +1160,6 @@ def test_disabled_untracked_scope_is_a_pass_through(fake_allocator, fake_ttnn) -
     assert fake_allocator.views == 0 and ("execute", 3) in fake_ttnn.events
 
 
-def test_streamed_prefill_tracked_env(monkeypatch) -> None:
-    monkeypatch.delenv(segments.STREAMED_PREFILL_TRACKED_ENV, raising=False)
-    assert segments.streamed_prefill_tracked_from_env() is False
-    monkeypatch.setenv(segments.STREAMED_PREFILL_TRACKED_ENV, "1")
-    assert segments.streamed_prefill_tracked_from_env() is True
-    monkeypatch.setenv(segments.STREAMED_PREFILL_TRACKED_ENV, "maybe")
-    with pytest.raises(ValueError):  # allow-pytest.raises: env contract
-        segments.streamed_prefill_tracked_from_env()
-
-
 def test_chain_runs_only_the_streamed_path_untracked(fake_allocator, monkeypatch) -> None:
     """The chain's ``prefill_runner`` call: untracked when the prompt takes the streamed path (``min_rows`` rows past
     the alignment steps) on a chain with traces, the alignment steps' forced steps run before the scope (tracked) and
@@ -1228,7 +1204,7 @@ def test_chain_runs_only_the_streamed_path_untracked(fake_allocator, monkeypatch
     steps.clear()
     chain.chunk_prefill(tokens[:300], start_position=3, ple_context=0, forced_step=forced_step)  # the short path
     assert calls[-1][1:] == (3, 0, []) and len(steps) == 29 and chain.last_prefill_scope is None
-    chain.streamed_prefill_tracked = True  # QWEN38_STREAMED_PREFILL_TRACKED=1
+    chain.streamed_prefill_tracked = True  # a tool's tracked run
     chain.chunk_prefill(tokens, start_position=0, ple_context=0, forced_step=forced_step)
     assert calls[-1][1:] == (0, 0, []) and chain.last_prefill_scope is None
     chain.streamed_prefill_tracked = False
@@ -1263,16 +1239,12 @@ def test_host_cut_staging_env_selects_the_staged_parts(monkeypatch) -> None:
         segments.host_cut_staging_from_env()
 
 
-@pytest.mark.parametrize("defer_env", ["", "0"])
-def test_replayer_runs_deferred_cut_bookkeeping_after_the_next_enqueue(fake_ttnn, monkeypatch, defer_env) -> None:
+def test_replayer_runs_deferred_cut_bookkeeping_after_the_next_enqueue(fake_ttnn) -> None:
     """D43: a packed call's ``defer``-ed bookkeeping runs right after the next segment is enqueued, before the next
-    cut's read, and the last cut's before ``run`` returns; ``QWEN38_HOST_CUT_DEFER=0``: ``defer`` returns False (the
-    caller runs it inline, before the write). The writes are the same either way."""
+    cut's read, and the last cut's before ``run`` returns."""
 
-    monkeypatch.setenv(segments.HOST_CUT_DEFER_ENV, defer_env)
     events = fake_ttnn.events
     replayer = segments.Qwen38SegmentReplayer(object())
-    assert replayer.defer_bookkeeping == (defer_env != "0")
 
     class Routed:
         def __call__(self, layer, hidden, indices, scores, out=None):
@@ -1284,8 +1256,7 @@ def test_replayer_runs_deferred_cut_bookkeeping_after_the_next_enqueue(fake_ttnn
             def work() -> None:  # reads the readback view, as the expert cache's observation does
                 events.append(("bookkeeping", layer, int(bits.reshape(-1)[0])))
 
-            if not replayer.defer(work):
-                work()
+            replayer.defer(work)
             return out.copy_(hidden.float() * layer)
 
     recorder = segments.Qwen38SegmentRecorder(mesh_device=object())
@@ -1302,37 +1273,22 @@ def test_replayer_runs_deferred_cut_bookkeeping_after_the_next_enqueue(fake_ttnn
     first = int(fake_ttnn.readbacks[id(readbacks[5])].reshape(-1)[0])
     assert [e for e in events if e[0] == "bookkeeping"] == [("bookkeeping", 5, first), ("bookkeeping", 6, first * 0 + int(fake_ttnn.readbacks[id(readbacks[6])].reshape(-1)[0]))]
     t = trace.trace_ids
-    if defer_env == "0":
-        assert order == [("execute", t[0]), ("read", "rb5[0]"), ("bookkeeping", 5), ("write", "routed_input[5]"),
-                         ("execute", t[1]), ("read", "rb6[0]"), ("bookkeeping", 6), ("write", "routed_input[6]"),
-                         ("execute", t[2])]
-    else:
-        assert order == [("execute", t[0]), ("read", "rb5[0]"), ("write", "routed_input[5]"),
-                         ("execute", t[1]), ("bookkeeping", 5), ("read", "rb6[0]"), ("write", "routed_input[6]"),
-                         ("execute", t[2]), ("bookkeeping", 6)]
+    assert order == [("execute", t[0]), ("read", "rb5[0]"), ("write", "routed_input[5]"),
+                     ("execute", t[1]), ("bookkeeping", 5), ("read", "rb6[0]"), ("write", "routed_input[6]"),
+                     ("execute", t[2]), ("bookkeeping", 6)]
     assert not replayer._deferred
     for layer in (5, 6):
         assert torch.equal(trace.cuts[layer - 5].routed_input.written.reshape(1, HIDDEN_SIZE),
                            (hidden[layer].float() * layer).to(torch.bfloat16))
 
 
-def test_replayer_flushes_deferred_work_outside_a_replay(fake_ttnn, monkeypatch) -> None:
+def test_replayer_flushes_deferred_work_outside_a_replay(fake_ttnn) -> None:
     """D43: a cut serviced outside ``run`` (depth 0) flushes its own deferred work before returning; a cut's service
     flushes anything still queued before its read; ``flush_deferred`` runs work queued by work, in order."""
 
-    monkeypatch.setenv(segments.HOST_CUT_DEFER_ENV, "1")
     replayer = segments.Qwen38SegmentReplayer(object())
     log = []
-    assert replayer.defer(lambda: (log.append(1), replayer.defer(lambda: log.append(3))))
-    assert replayer.defer(lambda: log.append(2))
+    replayer.defer(lambda: (log.append(1), replayer.defer(lambda: log.append(3))))
+    replayer.defer(lambda: log.append(2))
     replayer.flush_deferred()
     assert log == [1, 2, 3] and not replayer._deferred
-
-
-def test_host_cut_defer_env(monkeypatch) -> None:
-    for value, on in (("", True), ("1", True), ("on", True), ("0", False), ("off", False)):
-        monkeypatch.setenv(segments.HOST_CUT_DEFER_ENV, value)
-        assert segments.host_cut_defer_from_env() is on
-    monkeypatch.setenv(segments.HOST_CUT_DEFER_ENV, "maybe")
-    with pytest.raises(ValueError):  # allow-pytest.raises: contract
-        segments.host_cut_defer_from_env()

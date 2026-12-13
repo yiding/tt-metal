@@ -72,21 +72,7 @@ def test_split_validation(expect_error, split, pauses, cuts) -> None:
         chunk_pipeline.Qwen38ChunkPipelineSplit(split, pauses, cuts)
 
 
-@pytest.mark.parametrize(
-    "value, expected", ((None, True), ("", True), ("1", True), ("on", True), ("0", False), ("off", False))
-)
-def test_switch(monkeypatch, value, expected) -> None:
-    if value is None:
-        monkeypatch.delenv(chunk_pipeline.CHUNK_PIPELINE_ENV, raising=False)
-    else:
-        monkeypatch.setenv(chunk_pipeline.CHUNK_PIPELINE_ENV, value)
-    assert chunk_pipeline.chunk_pipeline_from_env() is expected
-
-
-def test_switch_refuses_other_values_and_reads_the_tail_size(monkeypatch, expect_error) -> None:
-    monkeypatch.setenv(chunk_pipeline.CHUNK_PIPELINE_ENV, "2")
-    with expect_error(ValueError):
-        chunk_pipeline.chunk_pipeline_from_env()
+def test_the_tail_size_env(monkeypatch, expect_error) -> None:
     monkeypatch.delenv(chunk_pipeline.TAIL_REGION_ENV, raising=False)
     assert chunk_pipeline.tail_region_bytes_per_device_from_env() == chunk_pipeline.DEFAULT_TAIL_REGION_BYTES_PER_DEVICE
     monkeypatch.setenv(chunk_pipeline.TAIL_REGION_ENV, "256")

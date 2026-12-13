@@ -1,7 +1,7 @@
 """Real QSA block-score rows for the multi-core top-k check (M4 W11, [[2026-11-22 - q38fn topk multicore]]).
 
 ``capture`` (TP2 hardware): runs ``long_accuracy_gate run`` with the prefill chunk traces off
-(``QWEN38_HYBRID_CHUNK_TRACES=0``, so the chunked prefill's QSA calls are eager) and wraps
+(``hybrid.CHUNK_TRACES = False``, so the chunked prefill's QSA calls are eager) and wraps
 ``ttnn.experimental.topk_large_indices``: every ``--every``-th call over >= 32 rows saves ``--rows-per-call`` of its
 masked score rows (device 0's replica, bf16) with the call's search bound. Decode runs as traces and is not seen;
 the prefill rows are the same kind of row (one query position's masked block scores).
@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import sys
 from pathlib import Path
 
@@ -34,8 +33,10 @@ def cmd_capture(argv: list[str]) -> None:
     parser.add_argument("--rows-per-call", type=int, default=2)
     parser.add_argument("--max-rows", type=int, default=4000)
     args, gate_args = parser.parse_known_args(argv)
-    os.environ["QWEN38_HYBRID_CHUNK_TRACES"] = "0"
     import ttnn
+    from models.demos.blackhole.qwen38_flash_next.ttnn import hybrid
+
+    hybrid.CHUNK_TRACES = False
 
     original = ttnn.experimental.topk_large_indices
     saved: dict[str, list] = {"rows": [], "bounds": [], "call": []}

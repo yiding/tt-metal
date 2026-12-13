@@ -52,9 +52,7 @@ def _verify_trace(fake_ttnn, *, overlap: bool, defers: list | None = None):
     def routed(layer, hidden, indices, scores, out=None):
         fake_ttnn.events.append(("routed", layer))
         if defers:
-            work = partial(fake_ttnn.events.append, ("bookkeeping", layer))
-            if not defers[-1](work):
-                work()
+            defers[-1](partial(fake_ttnn.events.append, ("bookkeeping", layer)))
         out.zero_()
         return out
 
@@ -80,17 +78,15 @@ def _replayer(fake_ttnn, read_cq: int, hooks: list):
     return replayer, woken
 
 
-@pytest.mark.parametrize("defer", [False, True])
 @pytest.mark.parametrize("overlap", [False, True])
 @pytest.mark.parametrize("read_cq", [0, 1])
-def test_prefix_and_resume_put_the_runs_events_on_the_device(fake_ttnn, overlap, read_cq, defer) -> None:
+def test_prefix_and_resume_put_the_runs_events_on_the_device(fake_ttnn, overlap, read_cq) -> None:
     defers: list = []
     trace = _verify_trace(fake_ttnn, overlap=overlap, defers=defers)
 
     fake_ttnn.events.clear()
     hooks: list = []
     replayer, woken = _replayer(fake_ttnn, read_cq, hooks)
-    replayer.defer_bookkeeping = defer
     defers.append(replayer.defer)
     assert replayer.run(trace) == trace.segments
     assert sum(event[0] == "bookkeeping" for event in fake_ttnn.events) == 2
@@ -101,7 +97,6 @@ def test_prefix_and_resume_put_the_runs_events_on_the_device(fake_ttnn, overlap,
     fake_ttnn.events.clear()
     hooks = []
     replayer, woken = _replayer(fake_ttnn, read_cq, hooks)
-    replayer.defer_bookkeeping = defer
     defers.append(replayer.defer)
     handle = segments.Qwen38SegmentedReplay(trace, replayer)
     pending = early_pass.launch_prefix(handle, lambda _: pytest.fail("a segmented launch goes through the replayer"))

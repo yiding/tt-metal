@@ -60,9 +60,8 @@ GEMM_CBS = (
     ("cb_inter", 3, ttnn.bfloat16, BF16_TILE, 2 * INTER_TILES),
     ("cb_ctl", 4, U32, SCHED_PAGE_BYTES, 1),
     ("cb_wctl", 5, U32, SCHED_PAGE_BYTES, 1),
-    ("cb_stage", 6, U32, fp.TILE * OUT_TILES * 64, 1),
-    ("cb_xstage", 7, U32, 2 * fp.TILE * (HIDDEN_TILES // COLUMN_CORES) * 64 + 64 * 128, 1),
-    # T10 x_tilize: the gathered ROW_MAJOR x piece (two row tiles) and its tiles from the compute
+    ("cb_xstage", 7, U32, 64 * 128, 1),  # the reader's ring of 64 sorted_tokens pages
+    # T10: the gathered ROW_MAJOR x piece (two row tiles) and its tiles from the compute
     ("cb_xrm", 8, ttnn.bfloat16, BF16_TILE, 2 * (HIDDEN_TILES // COLUMN_CORES)),
     ("cb_xt", 18, ttnn.bfloat16, BF16_TILE, 2 * (HIDDEN_TILES // COLUMN_CORES)),
     # ... and the whole token rows a core gathers (rows c, c + 10, ... of two row tiles)
@@ -297,16 +296,9 @@ def grouped_gemm_program(
         ("hidden", HIDDEN),
         ("activation_function", SILU),
         ("activation_limit_bits", 0),
-        # debug timing ablation bits (0 in use): 1 x gather, 2 row writes, 4 gate/up matmuls, 8 down matmuls,
-        # 16 weight loads, 32 inter exchange
-        ("ablate", int(os.environ.get("MG_ABLATE", "0"))),
         # debug: per-phase wall-clock laps of the reader / writer, DPRINTed at the end (needs TT_METAL_DPRINT_CORES)
         ("timing", int(os.environ.get("MG_TIMING", "0"))),
         ("weight_chunk", int(os.environ.get("MG_WCHUNK", "96"))),  # BF4 tiles of weight reads issued per row tile
-        # T10 (debug switches, 1 in use): t10 = the packer untilizes the down output (pack_untilize_dest; 0: the
-        # writer RISC), x_tilize = the unpacker tilizes the gathered x piece (tilize_block; 0: the reader RISC)
-        ("t10", int(os.environ.get("MG_T10", "1"))),
-        ("x_tilize", int(os.environ.get("MG_XTILIZE", "1"))),
     ]
     reader_args, writer_args, compute_args = [], [], []
     for n in range(columns):
@@ -402,7 +394,7 @@ def _env_key() -> tuple:
     """The debug switches the programs read from the environment (named compile-time args)."""
 
     get = os.environ.get
-    return get("MG_ABLATE", "0"), get("MG_TIMING", "0"), get("MG_WCHUNK", "96"), get("MG_T10", "1"), get("MG_XTILIZE", "1")
+    return get("MG_TIMING", "0"), get("MG_WCHUNK", "96")
 
 
 # ---------------------------------------------------------------- combine (moe_slab_reduce's chain over sorted rows)

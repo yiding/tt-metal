@@ -6,8 +6,8 @@
 // - the intermediate exchange: this core's activated tiles (cb_act, one per intermediate column it owns) into every
 //   column core's cb_inter at the column's tile (cb_inter holds the row tile's intermediate_tiles columns in order).
 //   Counters as the reader's x: inter_free (a core's cb_inter slot for t is reserved), inter_landed;
-// - the expert rows of row tile t - 1: the compute's out_tiles bf16 tiles (this core's down groups, in plan order)
-//   untilized on this RISC (an exact byte copy) and written to the expert-sorted ROW_MAJOR output, real rows only.
+// - the expert rows of row tile t - 1: the compute's ROW_MAJOR rows of this core's out_tiles columns (its down groups,
+//   in plan order) written to the expert-sorted ROW_MAJOR output, real rows only.
 
 #include <cstdint>
 
@@ -20,7 +20,6 @@ constexpr uint32_t cb_act = get_named_compile_time_arg_val("cb_act");
 constexpr uint32_t cb_inter = get_named_compile_time_arg_val("cb_inter");
 constexpr uint32_t cb_out = get_named_compile_time_arg_val("cb_out");
 constexpr uint32_t cb_wctl = get_named_compile_time_arg_val("cb_wctl");
-constexpr uint32_t cb_stage = get_named_compile_time_arg_val("cb_stage");
 constexpr uint32_t column_cores = get_named_compile_time_arg_val("column_cores");
 constexpr uint32_t intermediate_tiles = get_named_compile_time_arg_val("intermediate_tiles");
 constexpr uint32_t act_tiles = get_named_compile_time_arg_val("act_tiles");  // activated tiles of this core
@@ -29,7 +28,6 @@ constexpr uint32_t hidden = get_named_compile_time_arg_val("hidden");
 constexpr uint32_t sched_page_bytes = get_named_compile_time_arg_val("sched_page_bytes");
 constexpr uint32_t sem_free_id = get_named_compile_time_arg_val("sem_inter_free");
 constexpr uint32_t sem_landed_id = get_named_compile_time_arg_val("sem_inter_landed");
-constexpr uint32_t ablate = get_named_compile_time_arg_val("ablate");
 constexpr uint32_t tile_bytes = 2048;
 constexpr uint32_t row_bytes = hidden * 2;
 constexpr uint32_t stage_row_bytes = out_tiles * 64;  // one row of this core's output tiles
@@ -67,32 +65,8 @@ struct Column {
     }
 };
 
-// Row r of the out_tiles tiles at `tiles_l1` (bf16, 4 faces of 16 x 16) -> one staged row of out_tiles * 32 values.
-FORCE_INLINE void untilize_row(uint32_t tiles_l1, uint32_t r, uint32_t row_l1) {
-    const uint32_t face = r < 16 ? 0 : 2;
-    const uint32_t face_row = r & 15;
-    volatile tt_l1_ptr uint32_t* dst = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(row_l1);
-    for (uint32_t tile = 0; tile < out_tiles; ++tile) {
-        const uint32_t base = tiles_l1 + tile * tile_bytes + face * 512 + face_row * 32;
-        const uint32_t* left = reinterpret_cast<const uint32_t*>(base);
-        const uint32_t* right = reinterpret_cast<const uint32_t*>(base + 512);
-        uint32_t v[16];
-#pragma GCC unroll 8
-        for (uint32_t w = 0; w < 8; ++w) {
-            v[w] = left[w];
-            v[8 + w] = right[w];
-        }
-#pragma GCC unroll 16
-        for (uint32_t w = 0; w < 16; ++w) {
-            dst[w] = v[w];
-        }
-        dst += 16;
-    }
-}
-
-// T10 (named arg `t10`): the compute packs the down output ROW_MAJOR (pack_untilize_dest): cb_out holds the row
-// tile's 32 rows of this core's out_tiles columns (row r at r * stage_row_bytes), written as they are.
-constexpr uint32_t t10 = get_named_compile_time_arg_val("t10");
+// T10: the compute packs the down output ROW_MAJOR (pack_untilize_dest): cb_out holds the row tile's 32 rows of this
+// core's out_tiles columns (row r at r * stage_row_bytes), written as they are.
 
 }  // namespace
 
@@ -135,8 +109,6 @@ void kernel_main() {
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_free_id));
     volatile tt_l1_ptr uint32_t* inter_landed =
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_landed_id));
-    cb_reserve_back(cb_stage, 1);
-    const uint32_t stage_l1 = get_write_ptr(cb_stage);
     Laps laps;
     // the output side walks the jobs one row tile behind
     uint32_t out_job = 0, out_tile_in_job = 0;
@@ -150,15 +122,8 @@ void kernel_main() {
         cb_wait_front(cb_out, out_tiles);
         laps.lap(6);
         const uint32_t tiles_l1 = get_read_ptr(cb_out);
-        if constexpr (t10 == 0) {
-            invalidate_l1_cache();  // the packer wrote the tiles; the untilize reads them through the RISC's cache
-        }
-        for (uint32_t r = 0; r < real && !(ablate & 2); ++r) {
-            uint32_t row_l1 = tiles_l1 + r * stage_row_bytes;  // t10: cb_out is ROW_MAJOR already
-            if constexpr (t10 == 0) {
-                row_l1 = stage_l1 + r * stage_row_bytes;
-                untilize_row(tiles_l1, r, row_l1);
-            }
+        for (uint32_t r = 0; r < real; ++r) {
+            const uint32_t row_l1 = tiles_l1 + r * stage_row_bytes;  // cb_out is ROW_MAJOR already
             uint32_t offset = 0;
             for (uint32_t g = 0; g < groups; ++g) {
                 const uint32_t tiles = get_arg_val<uint32_t>(groups_arg + 2 * g);
@@ -190,7 +155,7 @@ void kernel_main() {
             const uint32_t act_l1 = get_read_ptr(cb_act);
             noc_semaphore_wait_min(inter_free, column_cores * (t + 1));
             laps.lap(3);
-            for (uint32_t i = 0; i < act_tiles && !(ablate & 32); ++i) {
+            for (uint32_t i = 0; i < act_tiles; ++i) {
                 const uint32_t dst = slot_l1 + act_columns[i] * tile_bytes;
                 noc_async_write_multicast_loopback_src(
                     act_l1 + i * tile_bytes, column.multicast(dst), tile_bytes, column_cores);

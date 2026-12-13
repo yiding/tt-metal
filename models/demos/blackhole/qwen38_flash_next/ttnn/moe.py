@@ -34,7 +34,6 @@ from ttnn.operations.ccl import MoEActivationFunction
 import ttnn
 from models.demos.blackhole.qwen38_flash_next.checkpoint import INDEX_SHA256, Qwen38Checkpoint
 from models.demos.blackhole.qwen38_flash_next.config import DIMS, Qwen38Placement
-from models.demos.blackhole.qwen38_flash_next.manifests import require_reference_dims
 from models.demos.blackhole.qwen38_flash_next.ttnn import grids
 from models.demos.blackhole.qwen38_flash_next.tt.moe import Qwen38MoEWeights
 from models.demos.blackhole.qwen38_flash_next.ttnn import fused
@@ -177,20 +176,7 @@ SUPPORTED_ROWS = (
 # moe_compute accumulates in fp32 DEST (``fp32_dest_acc_en=True``; math fidelity stays the op's default LoFi): the
 # user's decision (a) (notes: 2026-11-18 - q38fn numerics, "fp32 DEST in moe_compute"). The bf16 DEST call held the
 # gate/up (K = 2560) and down (K = 640) partial sums in bf16: 6 % per-expert error, 0.9 % with fp32 DEST, the same
-# plan, circular buffers and time. ``QWEN38_MOE_FP32_DEST=0`` restores the bf16 DEST call; read once per process.
-MOE_FP32_DEST_ENV = "QWEN38_MOE_FP32_DEST"
-
-
-def moe_fp32_dest_from_env(environ=None) -> bool:
-    """``QWEN38_MOE_FP32_DEST``: ``1`` (default) or ``0``."""
-
-    value = ((os.environ if environ is None else environ).get(MOE_FP32_DEST_ENV) or "1").strip()
-    if value not in ("0", "1"):
-        raise ValueError(f"{MOE_FP32_DEST_ENV} must be 0 or 1, got {value!r}")
-    return value == "1"
-
-
-MOE_FP32_DEST = moe_fp32_dest_from_env()
+# plan, circular buffers and time.
 # moe_compute's ring program processes the tokens of one expert in 32-token chunks and admits at most
 # TOKEN_SIZE x num_data_parallel_cores x output_height_shard_dim tokens per call; num_data_parallel_cores is
 # the largest d <= 4 dividing both the hidden tile count (80) and the live DRAM bank count (the matmul ring).
@@ -842,21 +828,11 @@ def register_routed_rows(name: str, fn: Callable[..., Any]) -> None:
     _ROUTED_ROWS[name] = fn
 
 
-SHARED_ROWS_ENV = "QWEN38_MOE_SHARED_ROWS"
+def shared_rows_fused() -> bool:
+    """T10: the row group's shared-expert eltwise glue as one program (``fused/moe_grouped/shared.py``, bitwise).
+    Only at the reference dims (the program is not proven at another model's): elsewhere the op chain."""
 
-
-def shared_rows_fused(environ=None) -> bool:
-    """T10: the row group's shared-expert eltwise glue as one program (``fused/moe_grouped/shared.py``, bitwise);
-    ``QWEN38_MOE_SHARED_ROWS=0`` keeps the op chain. Only at the reference dims (the program is not proven at
-    another model's): elsewhere the op chain, and an explicit ``1`` raises."""
-
-    environ = os.environ if environ is None else environ
-    value = environ.get(SHARED_ROWS_ENV)
-    if not DIMS.manifest.reference_dims:
-        if value is not None and value.strip() == "1":
-            require_reference_dims("ttnn/fused/moe_grouped/shared.py (QWEN38_MOE_SHARED_ROWS=1)")
-        return False
-    return (value or "1").strip() != "0"
+    return bool(DIMS.manifest.reference_dims)
 
 
 def add_gated_shared(moe, routed_partial, shared, full_hidden):
@@ -1568,7 +1544,7 @@ class Qwen38TTNNMoE:
             activation_type=MoEActivationFunction.SILU,
             compute_only=False,
             num_shared_experts_per_device=0,
-            fp32_dest_acc_en=MOE_FP32_DEST,
+            fp32_dest_acc_en=True,
             **routed_fidelity_kwargs(packed_w0_w1),
             # only the combine output (slot 5) is read: the expert rows path skips writing slots 0-4
             placement_outputs=False,

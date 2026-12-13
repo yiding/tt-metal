@@ -317,6 +317,20 @@ void kernel_main() {
 
     constexpr bool spill = num_blocks_inner_dim > 1;
 
+    // IN1_WAIT_GROUPS (DRAM-sharded factory only): the in1 reader hands each K block over in this many
+    // equal groups of whole K rows instead of one push. The first output subblock of a block then waits
+    // for each group just before its first K row, so the math of a block overlaps the arrival of its
+    // later rows; only the last group's rows remain after the last weight byte lands. Only the UNPACK
+    // thread's wait points move: the matmul / pack sequence, and so every output bit, is unchanged.
+#ifdef IN1_WAIT_GROUPS
+    constexpr uint32_t in1_wait_groups = IN1_WAIT_GROUPS;
+#else
+    constexpr uint32_t in1_wait_groups = 1;
+#endif
+    static_assert(in0_block_w % in1_wait_groups == 0, "in1 wait groups must hold whole K rows");
+    constexpr uint32_t in1_rows_per_group = in0_block_w / in1_wait_groups;
+    constexpr uint32_t in1_group_tiles = in1_block_num_tiles / in1_wait_groups;
+
     compute_kernel_hw_startup<SrcOrder::Reverse>(in0_dfb_id, in1_dfb_id, mm_partials_dfb_id);
     matmul_block_init(in0_dfb_id, in1_dfb_id, in1_transpose_tile, out_subblock_w, out_subblock_h, in0_block_w);
     for (uint32_t b = 0; b < batch; b++) {
@@ -416,7 +430,9 @@ void kernel_main() {
 #endif
 
                     in0_dfb.wait_front(in0_block_num_tiles);
-                    in1_dfb.wait_front(in1_block_num_tiles);
+                    if constexpr (in1_wait_groups == 1) {
+                        in1_dfb.wait_front(in1_block_num_tiles);
+                    }
 
                     uint32_t in0_index_subblock_offset = 0;
                     for (uint32_t in0_subblock = 0; in0_subblock < in0_num_subblocks; in0_subblock++) {
@@ -454,6 +470,14 @@ void kernel_main() {
                             uint32_t in1_index = in1_index_subblock_offset;  // offset into in1 block
                             // inner dim that we accumulate is the inner dim of in0/in1, which is in0_block_w
                             for (uint32_t inner_dim_idx = 0; inner_dim_idx < in0_block_w; ++inner_dim_idx) {
+                                if constexpr (in1_wait_groups > 1) {
+                                    // Later subblocks of the block find every group already waited for.
+                                    if (in0_subblock == 0 && in1_subblock == 0 &&
+                                        inner_dim_idx % in1_rows_per_group == 0) {
+                                        in1_dfb.wait_front(
+                                            (inner_dim_idx / in1_rows_per_group + 1) * in1_group_tiles);
+                                    }
+                                }
                                 // matmul outer product of (out_subblock_h x out_subblock_w) tiles that fill dst
                                 // accumulation is done by iterating matmul_block across inner dim
                                 // in0_block_w is passed as innder dim (kt) to matmul_block, internally used to stride

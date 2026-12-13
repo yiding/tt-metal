@@ -124,6 +124,28 @@ void kernel_main() {
     }
 #else
     constexpr uint32_t total_num_blocks_in_buffer = get_arg(args::in1_buffer_blocks);
+    // IN1_WAIT_GROUPS: each block is read and pushed in this many equal groups of whole K rows, one
+    // transaction id per (buffer slot, group), so compute can start a block's math on its first rows
+    // (see the compute kernel). 1: one transaction id per slot and one push per block.
+#ifdef IN1_WAIT_GROUPS
+    constexpr uint32_t in1_wait_groups = IN1_WAIT_GROUPS;
+#else
+    constexpr uint32_t in1_wait_groups = 1;
+#endif
+    static_assert(total_num_blocks_in_buffer * in1_wait_groups <= NOC_MAX_TRANSACTION_ID, "in1 read groups exceed the NoC transaction ids");
+    static_assert(in1_block_num_tiles % in1_wait_groups == 0, "in1 read groups must split the block evenly");
+    constexpr uint32_t in1_group_num_tiles = in1_block_num_tiles / in1_wait_groups;
+    // Transaction id of group g of the block in buffer slot `slot` (1-based): ids 1 .. slots * groups.
+    auto group_trid = [](uint32_t slot, uint32_t g) -> uint8_t {
+        return static_cast<uint8_t>((slot - 1) * in1_wait_groups + g + 1);
+    };
+    // Wait for each group of the block in `slot` and hand it to compute as soon as it lands.
+    auto push_block_groups = [&](uint32_t slot) {
+        for (uint32_t g = 0; g < in1_wait_groups; ++g) {
+            noc.async_read_barrier<NocOptions::TXN_ID>({.trid = group_trid(slot, g)});
+            dfb_in1.push_back(in1_group_num_tiles);
+        }
+    };
     uint32_t curr_block_trid = 1;
     uint32_t block_trid_to_wait = 1;
 
@@ -138,7 +160,9 @@ void kernel_main() {
     l1_write_addr_in1 = l1_write_addr_in1_start;
     for (uint32_t block = 0; block < num_blocks; ++block) {
 #ifdef SPLIT_DRAM_BANK
+        static_assert(k_rows_per_block % in1_wait_groups == 0, "in1 read groups must hold whole K rows");
         for (uint32_t row = 0; row < k_rows_per_block; ++row) {
+            const uint8_t row_trid = group_trid(curr_block_trid, row / (k_rows_per_block / in1_wait_groups));
             const uint32_t source_tile =
                 (block * k_rows_per_block + row) * bank_row_stride_tiles + shard_column_offset_tiles;
             const uint32_t read_size = tiles_per_k_row * in1_tile_size_bytes;
@@ -152,10 +176,11 @@ void kernel_main() {
                 read_size,
                 {.bank_id = dram_bank_id, .offset_bytes = read_offset},
                 {},
-                NocOptVals{.vc = vc, .trid = curr_block_trid});
+                NocOptVals{.vc = vc, .trid = row_trid});
             l1_write_addr_in1 += read_size;
         }
 #else
+        static_assert(in1_num_pages % in1_wait_groups == 0, "in1 read groups must hold whole pages");
         for (uint32_t h = 0; h < in1_num_pages; ++h) {
             noc.async_read<NocOptions::TXN_ID, NOC_MAX_BURST_SIZE>(
                 dram_bank,
@@ -163,15 +188,14 @@ void kernel_main() {
                 in1_page_size,
                 {.bank_id = dram_bank_id, .offset_bytes = l1_read_addr_in1},
                 {},
-                NocOptVals{.vc = vc, .trid = curr_block_trid});
+                NocOptVals{.vc = vc, .trid = group_trid(curr_block_trid, h / (in1_num_pages / in1_wait_groups))});
             l1_read_addr_in1 += in1_page_size;
             l1_write_addr_in1 += in1_page_size;
         }
 #endif
 
         if (block > 0) {
-            noc.async_read_barrier<NocOptions::TXN_ID>({.trid = static_cast<uint8_t>(block_trid_to_wait)});
-            dfb_in1.push_back(in1_block_num_tiles);
+            push_block_groups(block_trid_to_wait);
             // wait for next block trid
             block_trid_to_wait = block_trid_to_wait == total_num_blocks_in_buffer ? 1 : (block_trid_to_wait + 1);
             // reserve for next block
@@ -190,8 +214,7 @@ void kernel_main() {
     // The next read's tag setup fences each earlier block's submission. The last
     // block has no successor, so explicitly fence it before sampling its count.
     noc_async_read_set_trid(0, noc.get_noc_id());
-    noc.async_read_barrier<NocOptions::TXN_ID>({.trid = static_cast<uint8_t>(block_trid_to_wait)});
-    dfb_in1.push_back(in1_block_num_tiles);
+    push_block_groups(block_trid_to_wait);
 #endif
 
 #ifdef FUSE_BIAS

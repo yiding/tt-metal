@@ -421,6 +421,29 @@ static ttnn::device_operation::ProgramArtifacts create_program_dram_sharded_spec
     if (workers_per_bank > 1) {
         mm_kernel_in1_sender_writer_defines["SPLIT_DRAM_BANK"] = "1";
     }
+    // Hand each in1 K block from the reader to compute in groups of whole K rows (one NoC transaction id
+    // per buffer slot and group), so the math of a block overlaps the arrival of its later rows and only
+    // the last group's math is left after the last weight read. Synchronization only: the matmul and pack
+    // sequence is unchanged, so the output is bitwise the one-push program's. The largest group count
+    // that splits the K rows (and, with one reader per bank, the block's DRAM pages) evenly and fits the
+    // 15 transaction ids over the buffer's slots; WH/BH only (Quasar keeps one push per block).
+    {
+        const uint32_t in1_slots = in1_num_entries / in1_block_tiles;
+        uint32_t in1_wait_groups = 1;
+        if (!is_quasar) {
+            constexpr uint32_t max_trids = 15;
+            for (uint32_t g = std::min<uint32_t>(in0_block_w, max_trids / in1_slots); g > 1; --g) {
+                if (in0_block_w % g == 0 && (workers_per_bank > 1 || in1_buffer_num_pages % g == 0)) {
+                    in1_wait_groups = g;
+                    break;
+                }
+            }
+        }
+        if (in1_wait_groups > 1) {
+            mm_kernel_in1_sender_writer_defines["IN1_WAIT_GROUPS"] = std::to_string(in1_wait_groups);
+            mm_kernel_defines["IN1_WAIT_GROUPS"] = std::to_string(in1_wait_groups);
+        }
+    }
     if (fused_activation.has_value()) {
         if (fused_activation.value().op_type == UnaryOpType::RELU) {
             mm_kernel_defines["PACK_RELU"] = "1";

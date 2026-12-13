@@ -2,13 +2,15 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Router tail, compute: one 32-row tile of fp32 logits -> the top-10 renormalized bf16 scores ([token, k] tile) and
-// their uint32 indices ([k, token] tile).  Each phase issues the instruction sequence of the ttnn op it replaces,
-// on CBs of the same data format and unpack mode, so the arithmetic (and the top-k tie order) is the chain's:
-//   softmax.cpp (numeric stable, no mask, fp32 dest, exp/recip precise)      -> cb_probs
-//   topk.cpp single-core insertion sort, Wt=16, one output tile, unstable   -> cb_vals_t / cb_idx_t (transposed)
-//   transpose_and_pack of the values: done by the reader (a 32-bit data move) -> cb_vals + cb_pad_div ([token, k])
-//   reduce.cpp SUM REDUCE_ROW, accurate fp32 SFPU path, on cb_vals (zero padded by the reader) -> cb_sums
+// Router tail, compute: one 32-row tile of logits -> the top-10 renormalized bf16 scores ([token, k] tile) and their
+// uint32 indices ([k, token] tile).  Each phase issues the instruction sequence of the ttnn op it replaces (the chain of
+// router_tail.topk_softmax_chain), on CBs of the same data format and unpack mode, so the arithmetic (and the top-k tie
+// order) is the chain's:
+//   the raw logits copied into cb_probs (fp32; a bf16 logit is exact)                       -> cb_probs
+//   topk.cpp single-core insertion sort, Wt=16, one output tile, unstable                 -> cb_vals_t / cb_idx_t
+//   the reader: the sorted values as the [token, k] tile (cb_kvals, columns >= k -1e30) and its column 0 (cb_kmax)
+//   binary_ng SFPU SUB (v - v[0]) then the precise exp                                     -> cb_vals + cb_pad_div
+//   reduce.cpp SUM REDUCE_ROW, accurate fp32 SFPU path, on cb_vals                         -> cb_sums
 //   eltwise_binary_sfpu.cpp DIV (in0 * recip(in1)) then typecast fp32->bf16, faces 0/2 only -> cb_scores
 // The index tiles arrive pre-transposed and are copied into DST: the same DST content the kernel's transpose produces.
 // On a core with one live token the reader also transposes that token's row of each probabilities tile, which is
@@ -90,6 +92,11 @@ ALWI void typecast_fp32_to_fp16b_cols(uint32_t idst) {
 void kernel_main() {
     const uint32_t pass_mask = get_arg_val<uint32_t>(0);
     const uint32_t token_mask = get_arg_val<uint32_t>(1);
+    // the tree: this core sorts leaf_tiles logits tiles (one quarter of the row); the merge core (merge_inputs > 0)
+    // then inserts the other leaves' sorted top-32 tiles (cb_leaf_v / cb_leaf_i) and runs the tail; a leaf core
+    // (leaf_only) hands its top 32 to the merge core through cb_vals_t / cb_idx_t (its writer) and stops
+    const uint32_t merge_inputs = get_arg_val<uint32_t>(2);
+    const uint32_t leaf_only = get_arg_val<uint32_t>(3);
     const uint32_t live_pairs = exp_live_pairs(token_mask);
     constexpr uint32_t cb_in0 = get_named_compile_time_arg_val("cb_in0");
     constexpr uint32_t cb_max_scaler = get_named_compile_time_arg_val("cb_max_scaler");
@@ -109,9 +116,13 @@ void kernel_main() {
     constexpr uint32_t cb_sums_ready = get_named_compile_time_arg_val("cb_sums_ready");
     constexpr uint32_t cb_scores = get_named_compile_time_arg_val("cb_scores");
     constexpr uint32_t Wt = get_named_compile_time_arg_val("Wt");
-    constexpr uint32_t ndst = 4;  // softmax block size under fp32 dest
-    static_assert(Wt % ndst == 0, "the softmax blocks must tile the row");
-    constexpr uint32_t topk_tiles = Wt;
+    constexpr uint32_t leaf_tiles = get_named_compile_time_arg_val("leaf_tiles");
+    constexpr uint32_t cb_leaf_v = get_named_compile_time_arg_val("cb_leaf_v");
+    constexpr uint32_t cb_leaf_i = get_named_compile_time_arg_val("cb_leaf_i");
+    constexpr uint32_t ndst = leaf_tiles < 4 ? leaf_tiles : 4;  // copy block size under fp32 dest
+    static_assert(leaf_tiles % ndst == 0, "the copy blocks must tile the leaf");
+    static_assert(leaf_tiles >= 2, "a leaf sorts at least two tiles (its top 32 must come out of a sort)");
+    constexpr uint32_t topk_tiles = leaf_tiles;
 
     DataflowBuffer in0(cb_in0);
     DataflowBuffer max_scaler(cb_max_scaler);
@@ -122,75 +133,21 @@ void kernel_main() {
     DataflowBuffer probs(cb_probs);
 
     {
-        // ---- softmax.cpp: NUMERIC_STABLE, no mask, EXP_APPROX 0 ----
-        compute_kernel_hw_startup(cb_in0, cb_max_scaler, cb_exps);
+        // ---- the raw logits into cb_probs (fp32): the top-k sorts the logits themselves (softmax is monotonic, so the
+        // same comparisons pick the same experts); the softmax runs over the k winners only, after the sort ----
+        compute_kernel_hw_startup(cb_in0, cb_probs);
         max_scaler.wait_front(1);
         sum_scaler.wait_front(1);
-        reconfig_data_format(cb_in0, cb_in0);
-        pack_reconfig_data_format(cb_exps);
         copy_init(cb_in0);
-
-        compute_kernel_lib::reduce<
-            PoolType::MAX,
-            ReduceDim::REDUCE_ROW,
-            cb_in0,
-            cb_max_scaler,
-            cb_max,
-            compute_kernel_lib::ReduceInputPolicy::WaitUpfrontNoPop,
-            compute_kernel_lib::ReduceDataFormatReconfigMode::INPUT>(
-            compute_kernel_lib::ReduceInputBlockShape::row(Wt));
-
-        exp_tile_init<false>();
-        reconfig_data_format_srcb(cb_max);
-        maxv.wait_front(1);
-        sub_bcast_cols_init(cb_in0, cb_max);
-        for (uint32_t wt = 0; wt < Wt; wt += ndst) {
-            tile_regs_acquire();
-            for (uint32_t wt8 = 0; wt8 < ndst; wt8++) {
-                sub_tiles_bcast_cols(cb_in0, cb_max, wt + wt8, 0, wt8);
-            }
-            exps.reserve_back(ndst);
-            for (uint32_t wt8 = 0; wt8 < ndst; wt8++) {
-                exp_tile_live(wt8, live_pairs);  // the full precise exp's instructions, on the live vector pairs only
-            }
-            tile_regs_commit();
-            tile_regs_wait();
-            for (uint32_t wt8 = 0; wt8 < ndst; wt8++) {
-                pack_tile(wt8, cb_exps);
-            }
-            tile_regs_release();
-            exps.push_back(ndst);
-        }
-        in0.pop_front(Wt);
-        maxv.pop_front(1);
-        exps.wait_front(Wt);
-
-        compute_kernel_lib::reduce<
-            PoolType::SUM,
-            ReduceDim::REDUCE_ROW,
-            cb_exps,
-            cb_sum_scaler,
-            cb_recip,
-            compute_kernel_lib::ReduceInputPolicy::WaitUpfrontNoPop>(
-            compute_kernel_lib::ReduceInputBlockShape::row(Wt),
-            compute_kernel_lib::ReduceInputMemoryLayout::contiguous(),
-            compute_kernel_lib::NoAccumulation{},
-            [](uint32_t) {
-                qwen38_recip_tile_init();
-                qwen38_recip_tile(0);
-            });
-
-        recips.wait_front(1);
-        reconfig_data_format(cb_exps, cb_recip);
         pack_reconfig_data_format(cb_probs);
-        mul_bcast_cols_init(cb_exps, cb_recip);
-        for (uint32_t wt = 0; wt < Wt; wt += ndst) {
+        in0.wait_front(leaf_tiles);
+        for (uint32_t wt = 0; wt < leaf_tiles; wt += ndst) {
             tile_regs_acquire();
-            probs.reserve_back(ndst);
             for (uint32_t wt8 = 0; wt8 < ndst; wt8++) {
-                mul_tiles_bcast<BroadcastType::COL>(cb_exps, cb_recip, wt + wt8, 0, wt8);
+                copy_tile(cb_in0, wt + wt8, wt8);
             }
             tile_regs_commit();
+            probs.reserve_back(ndst);
             tile_regs_wait();
             for (uint32_t wt8 = 0; wt8 < ndst; wt8++) {
                 pack_tile(wt8, cb_probs);
@@ -198,8 +155,7 @@ void kernel_main() {
             tile_regs_release();
             probs.push_back(ndst);
         }
-        recips.pop_front(1);
-        exps.pop_front(Wt);
+        in0.pop_front(leaf_tiles);
         max_scaler.pop_front(1);
         sum_scaler.pop_front(1);
     }
@@ -220,8 +176,8 @@ void kernel_main() {
         copy_init(cb_probs);  // one datacopy init for both 32-bit unpack-to-dest CBs; the loads switch the format only
         reconfig_data_format_srca(cb_probs, cb_index);
     }
-    probs.wait_front(Wt);
-    index.wait_front(Wt);
+    probs.wait_front(leaf_tiles);
+    index.wait_front(leaf_tiles);
     {
         tile_regs_acquire();
         for (uint32_t w = 0; w < topk_tiles; ++w) {
@@ -238,13 +194,32 @@ void kernel_main() {
                 topk_local_sort_lanes<false>(0, 0 /* largest */, 5 /* end_phase */, pass_mask);
             }
         }
+        if (merge_inputs != 0) {
+            // the merge: the other leaves' top-32 tiles, packed from their DST 0 / 2, land in DST 1 / 3 bit for bit
+            // (32-bit unpack to dest) and go through the same insertion step, leaf by leaf
+            DataflowBuffer leaf_v(cb_leaf_v);
+            DataflowBuffer leaf_i(cb_leaf_i);
+            leaf_v.wait_front(merge_inputs);
+            leaf_i.wait_front(merge_inputs);
+            for (uint32_t l = 0; l < merge_inputs; ++l) {
+                reconfig_data_format_srca(cb_leaf_v);
+                copy_init(cb_leaf_v);
+                copy_tile(cb_leaf_v, l, 1);
+                reconfig_data_format_srca(cb_leaf_v, cb_leaf_i);
+                copy_init(cb_leaf_i);
+                copy_tile(cb_leaf_i, l, 3);
+                topk_local_sort_lanes<false>(0, 0 /* largest */, 5 /* end_phase */, pass_mask);
+            }
+            leaf_v.pop_front(merge_inputs);
+            leaf_i.pop_front(merge_inputs);
+        }
         tile_regs_commit();
     }
-    probs.pop_front(Wt);
+    probs.pop_front(leaf_tiles);
     if (reader_transpose) {
-        probs_ready.pop_front(Wt);
+        probs_ready.pop_front(leaf_tiles);
     }
-    index.pop_front(Wt);
+    index.pop_front(leaf_tiles);
     vals_t.reserve_back(1);
     idx_t.reserve_back(1);
     tile_regs_wait();
@@ -255,10 +230,52 @@ void kernel_main() {
     tile_regs_release();
     vals_t.push_back(1);
     idx_t.push_back(1);
+    if (leaf_only) {
+        return;  // the writer sends this leaf's top 32 to the merge core
+    }
 
-    // transpose_and_pack(result_prep_val -> output_val) and the padding fill: the reader writes the [token, k] tile of
-    // the rows this core produces from cb_vals_t (cb_vals: zero padded, the sum's input; cb_pad_div: the division's)
+    // transpose_and_pack(result_prep_val -> output_val): the reader writes the [token, k] tile of the rows this core
+    // produces from cb_vals_t into cb_kvals, padded with -1e30
     DataflowBuffer pad_div(cb_pad_div);
+
+    {
+        // ---- the softmax over the k winners, as the composed chain's ops issue it: e = exp(v - v[0]) (binary_ng's
+        // SFPU subtract of the fp32 [token, k] values tile and its column 0 broadcast, both written by the reader;
+        // the values' columns >= top_k are -1e30, so their e is 0), then the precise exp; into the sum's input
+        // (cb_vals) and the division's numerator (cb_pad_div) ----
+        constexpr uint32_t cb_kvals = get_named_compile_time_arg_val("cb_kvals");
+        constexpr uint32_t cb_kmax = get_named_compile_time_arg_val("cb_kmax");
+        DataflowBuffer kvals(cb_kvals);
+        DataflowBuffer kmax(cb_kmax);
+        DataflowBuffer vals(cb_vals);
+        compute_kernel_hw_startup(cb_kvals, cb_pad_div);
+        kvals.wait_front(1);
+        kmax.wait_front(1);
+        tile_regs_acquire();
+        reconfig_data_format_srca(cb_kvals);
+        copy_init(cb_kvals);
+        copy_tile(cb_kvals, 0, 0);
+        reconfig_data_format_srca(cb_kvals, cb_kmax);
+        copy_init(cb_kmax);
+        copy_tile(cb_kmax, 0, 1);
+        sub_binary_tile_init();
+        sub_binary_tile(0, 1, 0);
+        exp_tile_init<false>();
+        exp_tile_live(0, live_pairs);
+        tile_regs_commit();
+        pad_div.reserve_back(1);
+        vals.reserve_back(1);
+        tile_regs_wait();
+        pack_reconfig_data_format(cb_pad_div);
+        pack_tile(0, cb_pad_div);
+        pack_reconfig_data_format(cb_vals);
+        pack_tile(0, cb_vals);
+        tile_regs_release();
+        pad_div.push_back(1);
+        vals.push_back(1);
+        kvals.pop_front(1);
+        kmax.pop_front(1);
+    }
 
     {
         // ---- reduce.cpp: SUM REDUCE_ROW, Ht 1, Wt 1, NC 1, enable_fp32_sfpu 1 (ttnn.sum on fp32 with fp32 dest) ----

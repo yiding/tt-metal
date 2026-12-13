@@ -2,11 +2,14 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """``router_tail``: the MoE router tail as one program.  fp32 logits ``[1, 1, rows, 512]`` (TILE, DRAM) -> ROW_MAJOR
-bf16 scores and uint16 indices ``[1, 1, rows, top_k]`` (DRAM); the chain ``softmax(numeric_stable) -> topk(k, largest,
-sorted) -> sum -> div -> typecast(bf16) -> to_layout(ROW_MAJOR) x2 -> typecast(uint16)`` of ``Qwen38TTNNMoE._route``.
+bf16 scores and uint16 indices ``[1, 1, rows, top_k]`` (DRAM); the chain ``topk(k, largest, sorted) of the raw logits ->
+v - v[:, :1] -> exp -> sum -> div -> typecast(bf16) -> to_layout(ROW_MAJOR) x2 -> typecast(uint16)``
+(``topk_softmax_chain``, as ``Qwen38TTNNMoE._route`` issues it): the softmax runs over the k winners only.
 
 ``rows`` 1..32, one tile. The compute kernel issues each replaced op's instruction sequence on CBs of that op's data
-format and unpack mode, so the values and the top-k tie order are the chain's (BITWISE). The top-k LLK sorts a tile's
+format and unpack mode, so the values and the top-k tie order are the chain's (BITWISE). Against the reference's
+softmax -> top-k -> renormalize (``norm_topk_prob``) only the rounding differs: softmax is monotonic, so the sort makes
+the same comparisons and keeps the same tie order (TK1 stage 2, statistically gated). The top-k LLK sorts a tile's
 32 token columns in four independent passes of eight tokens (``kernels/topk_lanes.h``); there is one core per pass
 that holds a live token, and each core runs only its pass of every sort and writes only its tokens.
 
@@ -39,6 +42,11 @@ EXP_LIVE_HEADER = fp.kernel_source(NAME, "exp_live.h")
 # The rectangle the top-k asks placement.free_rectangle for; the lane form takes its first row, so the top-k lands on
 # the same cores standalone and hosted by the MoE dense composite.
 RECTANGLE = (4, 5)
+# The tree top-k: LEAVES cores per sort pass (one column of the rectangle), each sorting WIDTH_TILES / LEAVES logits
+# tiles to its top 32; the column's first core (leaf 0) also merges the other leaves' top-32 tiles. Read when a program
+# (or the composed chain) is built: 1 is the serial insertion chain on one core (an A/B attribute, not a setting).
+LEAVES = 4
+MAX_LEAVES = 4
 PASSES = 4  # the LLK local sort's (face, col) passes; pass p = bit p of the compute kernel's pass_mask
 # The eight token rows each sort pass covers: pass (face, col) = rows of face `face` with row parity `col`; from a
 # device measurement. The four sets partition the tile; a change here moves rows between cores, not the arithmetic.
@@ -68,10 +76,14 @@ CBS = (
     ("cb_scores", 16, ttnn.bfloat16, 1),
     ("cb_stage", 17, ttnn.bfloat16, STAGE_PAGES),  # writer staging: 2 x 32 rows x 64 B, 64-B aligned inside
     ("cb_in_half", 18, ttnn.uint16, 1),  # token: the writer read the second half of the logits tiles into cb_in0
+    ("cb_kvals", 19, ttnn.float32, 1),  # [token, k] sorted logits, padded with -1e30 (reader) -> the k-wide softmax
+    ("cb_kmax", 20, ttnn.float32, 1),  # [token, k]: each row's largest logit in every column (reader)
+    ("cb_leaf_v", 21, ttnn.float32, MAX_LEAVES - 1),  # merge core: the other leaves' sorted top-32 values (DST layout)
+    ("cb_leaf_i", 22, ttnn.uint32, MAX_LEAVES - 1),  # merge core: their indices
 )
 TOKEN_CBS = ("cb_probs_ready", "cb_sums_ready", "cb_in_half")
 TOKEN_PAGE_BYTES = 32
-UNPACK_TO_DEST_FP32 = ("cb_probs", "cb_vals_t", "cb_vals", "cb_pad_div", "cb_sums")
+UNPACK_TO_DEST_FP32 = ("cb_probs", "cb_vals_t", "cb_vals", "cb_pad_div", "cb_sums", "cb_kvals", "cb_kmax", "cb_leaf_v")
 CB_INDEX = {name: index for name, index, _dtype, _pages in CBS}
 READER_ARGS = ("logits_addr", "index_addr", "tile_row", "rows_in_tile", "token_mask")
 COMPUTE_ARGS = ("pass_mask", "token_mask")
@@ -99,6 +111,24 @@ def _rows_of(logits) -> int:
 
 
 _INDEX_TEMPLATES: dict[int, object] = {}
+_POSITIONS: dict[int, object] = {}
+
+
+def tree_positions(mesh):
+    """``[1, 1, 32, EXPERTS]`` uint32 TILE (DRAM): every row ``0 .. EXPERTS - 1``, the composed tree's leaf labels
+    (``ttnn.topk``'s ``indices_tensor``); allocated with the index template (before any trace capture)."""
+
+    key = id(mesh)
+    if key not in _POSITIONS:
+        positions = torch.arange(EXPERTS, dtype=torch.int32).reshape(1, 1, 1, EXPERTS).expand(1, 1, fp.TILE, EXPERTS)
+        _POSITIONS[key] = ttnn.from_torch(
+            positions.contiguous(),
+            dtype=ttnn.uint32,
+            layout=ttnn.TILE_LAYOUT,
+            device=mesh,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+    return _POSITIONS[key]
 
 
 def router_tail_prepare(mesh):
@@ -115,6 +145,7 @@ def router_tail_prepare(mesh):
         _INDEX_TEMPLATES[key] = ttnn.from_torch(
             template, dtype=ttnn.uint32, layout=ttnn.TILE_LAYOUT, device=mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG
         )
+        tree_positions(mesh)
     return _INDEX_TEMPLATES[key]
 
 
@@ -139,12 +170,29 @@ def _core_plan(rows: int) -> list[tuple[int, int, int]]:
 
 
 def lane_cores(rectangle: "ttnn.CoreRange", count: int) -> list["ttnn.CoreCoord"]:
-    """The ``count`` lane cores of the form: the first ``count`` cores of the rectangle's first row."""
+    """The ``count`` lane cores of the form: the first ``count`` cores of the rectangle's first row (each lane's merge
+    core; its leaves are the ``LEAVES`` cores of that column, see ``tree_cores``)."""
 
     width = rectangle.end.x - rectangle.start.x + 1
     if not 1 <= count <= width:
         raise ValueError(f"router tail needs {count} lane cores, the rectangle is {width} wide")
     return [ttnn.CoreCoord(rectangle.start.x + i, rectangle.start.y) for i in range(count)]
+
+
+def tree_cores(rectangle: "ttnn.CoreRange", count: int) -> list[list["ttnn.CoreCoord"]]:
+    """Per lane, its ``LEAVES`` cores top to bottom (leaf 0, the merge core, first): the lane's column."""
+
+    leaves = _leaves()
+    height = rectangle.end.y - rectangle.start.y + 1
+    if height < leaves:
+        raise ValueError(f"router tail tree needs {leaves} rows, the rectangle is {height} tall")
+    return [[ttnn.CoreCoord(c.x, c.y + l) for l in range(leaves)] for c in lane_cores(rectangle, count)]
+
+
+def _leaves() -> int:
+    if LEAVES not in (1, 2, 4) or LEAVES > MAX_LEAVES or WIDTH_TILES // LEAVES < 2:
+        raise ValueError(f"router tail LEAVES must be 1, 2 or 4 with >= 2 tiles per leaf, got {LEAVES}")
+    return LEAVES
 
 
 def logits_shards(logits) -> tuple[int, list[int]] | None:
@@ -179,20 +227,27 @@ def program_parts(
 ) -> tuple[list, list, list]:
     """``(kernels, cbs, semaphores)`` of the top-k program on the lane cores of ``rectangle``, for a hosting program.
 
-    The standalone program is ``fp.program_descriptor(*program_parts(...))``; ``sem_base`` is unused (no semaphores)."""
+    The standalone program is ``fp.program_descriptor(*program_parts(...))``; ``sem_base`` is the id of the tree's one
+    semaphore (the leaves' count on each merge core)."""
 
     plan = _core_plan(rows)
     if rectangle is None:
         rectangle = placement.free_rectangle(logits.device(), *RECTANGLE)
-    cores = lane_cores(rectangle, len(plan))
-    grid = ttnn.CoreRangeSet([ttnn.CoreRange(cores[0], cores[-1])])
+    columns = tree_cores(rectangle, len(plan))
+    first, last = columns[0][0], columns[-1][-1]
+    grid = ttnn.CoreRangeSet([ttnn.CoreRange(first, last)])
     shards = logits_shards(logits)
     shard_args = [] if shards is None else [shards[0], *shards[1]]
+    from .. import gr_read  # the logical -> NoC map (memoized per mesh)
+
+    noc = gr_read.noc_map(logits.device())
     named = [(name, index) for name, index, _dtype, _pages in CBS] + [
         ("Wt", WIDTH_TILES),
         ("top_k", top_k),
         ("stage_pages", STAGE_PAGES),
         ("logits_sharded", int(shards is not None)),
+        ("leaf_tiles", WIDTH_TILES // _leaves()),
+        ("sem_id", sem_base),
     ]
     cbs = [
         fp.cb_descriptor(
@@ -204,12 +259,12 @@ def program_parts(
         )
         for name, index, dtype, pages in CBS
     ]
-
-    def per_core(args_of):
-        return [
-            (core, args_of(tile_row, min(fp.TILE, rows - tile_row * fp.TILE), pass_mask, token_mask))
-            for core, (tile_row, pass_mask, token_mask) in zip(cores, plan)
-        ]
+    # (core, tile_row, rows_in_tile, pass_mask, token_mask, leaf, merge core)
+    cores = [
+        (core, tile_row, min(fp.TILE, rows - tile_row * fp.TILE), pass_mask, token_mask, leaf, column[0])
+        for column, (tile_row, pass_mask, token_mask) in zip(columns, plan)
+        for leaf, core in enumerate(column)
+    ]
 
     compute_config = ttnn.ComputeConfigDescriptor(
         math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True, dst_full_sync_en=False
@@ -217,6 +272,8 @@ def program_parts(
     modes = [ttnn.UnpackToDestMode.Default] * 64  # one per circular buffer of the runtime (64)
     for name in UNPACK_TO_DEST_FP32:
         modes[CB_INDEX[name]] = ttnn.UnpackToDestMode.UnpackToDestFp32
+    if logits.dtype == ttnn.float32:  # fp32 logits copy into DST bit for bit (bf16 ones are exact through SrcA)
+        modes[CB_INDEX["cb_in0"]] = ttnn.UnpackToDestMode.UnpackToDestFp32
     compute_config.unpack_to_dest_mode = modes
 
     def kernel(source, compile_time_args, runtime_args, config):
@@ -230,31 +287,60 @@ def program_parts(
             config=config,
         )
 
+    merge_inputs = _leaves() - 1
+    leaf_tiles = WIDTH_TILES // _leaves()
     reader = kernel(
         KERNELS["reader"],
         fp.accessor_args(logits) + fp.accessor_args(index_template),
-        per_core(lambda t, r, _p, m: [logits.buffer_address(), index_template.buffer_address(), t, r, m, *shard_args]),
+        [
+            (
+                core,
+                [
+                    logits.buffer_address(),
+                    index_template.buffer_address(),
+                    t,
+                    r,
+                    m,
+                    leaf * leaf_tiles,
+                    leaf,
+                    merge_inputs if leaf == 0 else 0,
+                    *shard_args,
+                ],
+            )
+            for core, t, r, _p, m, leaf, _merge in cores
+        ],
         ttnn.ReaderConfigDescriptor(),
     )
     writer = kernel(
         KERNELS["writer"],
         fp.accessor_args(scores) + fp.accessor_args(indices) + fp.accessor_args(logits),
-        per_core(
-            lambda t, r, _p, m: [
-                scores.buffer_address(),
-                indices.buffer_address(),
-                t,
-                r,
-                m,
-                logits.buffer_address(),
-                *shard_args,
-            ]
-        ),
+        [
+            (
+                core,
+                [
+                    scores.buffer_address(),
+                    indices.buffer_address(),
+                    t,
+                    r,
+                    m,
+                    logits.buffer_address(),
+                    leaf * leaf_tiles,
+                    leaf,
+                    *noc[(merge.x, merge.y)],
+                    *shard_args,
+                ],
+            )
+            for core, t, r, _p, m, leaf, merge in cores
+        ],
         ttnn.WriterConfigDescriptor(),
     )
-    compute = kernel(KERNELS["compute"], [], per_core(lambda _t, _r, p, m: [p, m]), compute_config)
-    del sem_base  # no program-local semaphores in this form
-    return [reader, writer, compute], cbs, []
+    compute = kernel(
+        KERNELS["compute"],
+        [],
+        [(core, [p, m, merge_inputs if leaf == 0 else 0, int(leaf != 0)]) for core, _t, _r, p, m, leaf, _merge in cores],
+        compute_config,
+    )
+    return [reader, writer, compute], cbs, [fp.semaphore_descriptor(sem_base, grid)]
 
 
 def router_tail_program(
@@ -304,6 +390,64 @@ def router_tail_into(logits, scores, indices, *, top_k: int = TOP_K):
     return scores, indices
 
 
+def topk_softmax_chain(
+    logits, *, top_k: int, compute_kernel_config, memory_config=ttnn.L1_MEMORY_CONFIG, positions=None
+):
+    """``(normalized_fp32, indices)`` TILE: the top-k of the raw ``logits``, then the softmax over the k winners.
+
+    ``topk(logits) -> v - v[:, :1] (binary_ng, fp32 SFPU) -> exp (precise) -> sum -> div``. Both models resolve
+    ``norm_topk_prob=True``, so this is the reference's softmax -> top-k -> renormalize with other rounding: softmax is
+    monotonic, so the sort makes the comparisons of the probabilities' sort, and the 512-wide exp and denominator are
+    gone. With ``positions`` (``tree_positions``; rows <= 32) the top-k is the fused kernel's tree: ``LEAVES`` top-32
+    sorts of a quarter of the experts each (labelled from ``positions``), then the top-k of their concatenation in leaf
+    order (labelled with the leaves' indices), which is the insertion order of the fused merge. Without it (the long
+    chunk and the slab) one top-k over the whole row."""
+
+    rows = int(logits.shape[-2])
+    if positions is None or _leaves() == 1:
+        values, indices = ttnn.topk(logits, k=top_k, dim=-1, largest=True, sorted=True, memory_config=memory_config)
+    else:
+        width = EXPERTS // _leaves()
+        leaf_values, leaf_indices = [], []
+        for leaf in range(_leaves()):
+            begin, end = [0, 0, 0, leaf * width], [1, 1, rows, (leaf + 1) * width]
+            part = ttnn.slice(logits, begin, end, memory_config=memory_config)
+            labels = ttnn.slice(positions, [0, 0, 0, leaf * width], [1, 1, rows, (leaf + 1) * width], memory_config=memory_config)
+            v, i = ttnn.topk(
+                part, k=fp.TILE, dim=-1, largest=True, sorted=True, memory_config=memory_config, indices_tensor=labels
+            )
+            ttnn.deallocate(part)
+            ttnn.deallocate(labels)
+            leaf_values.append(v)
+            leaf_indices.append(i)
+        merged_values = ttnn.concat(leaf_values, dim=-1, memory_config=memory_config)
+        merged_indices = ttnn.concat(leaf_indices, dim=-1, memory_config=memory_config)
+        for tensor in (*leaf_values, *leaf_indices):
+            ttnn.deallocate(tensor)
+        values, indices = ttnn.topk(
+            merged_values,
+            k=top_k,
+            dim=-1,
+            largest=True,
+            sorted=True,
+            memory_config=memory_config,
+            indices_tensor=merged_indices,
+        )
+        ttnn.deallocate(merged_values)
+        ttnn.deallocate(merged_indices)
+    top = ttnn.slice(values, [0, 0, 0, 0], [1, 1, rows, 1], memory_config=memory_config)
+    shifted = ttnn.subtract(values, top, memory_config=memory_config)
+    ttnn.deallocate(values)
+    ttnn.deallocate(top)
+    exps = ttnn.exp(shifted, fast_and_approximate_mode=False, memory_config=memory_config)
+    ttnn.deallocate(shifted)
+    denominator = ttnn.sum(exps, dim=-1, keepdim=True, memory_config=memory_config, compute_kernel_config=compute_kernel_config)
+    normalized_fp32 = ttnn.div(exps, denominator, memory_config=memory_config)
+    ttnn.deallocate(exps)
+    ttnn.deallocate(denominator)
+    return normalized_fp32, indices
+
+
 def router_tail_composed(
     logits, *, top_k: int = TOP_K, compute_kernel_config=None, memory_config=ttnn.DRAM_MEMORY_CONFIG
 ):
@@ -312,15 +456,13 @@ def router_tail_composed(
     _rows_of(logits)
     compute_config = _compute_kernel_config(logits) if compute_kernel_config is None else compute_kernel_config
     l1 = ttnn.L1_MEMORY_CONFIG
-    probabilities = ttnn.softmax(
-        logits, dim=-1, numeric_stable=True, memory_config=l1, compute_kernel_config=compute_config
+    normalized_fp32, indices = topk_softmax_chain(
+        logits,
+        top_k=top_k,
+        compute_kernel_config=compute_config,
+        memory_config=l1,
+        positions=tree_positions(logits.device()),
     )
-    scores, indices = ttnn.topk(probabilities, k=top_k, dim=-1, largest=True, sorted=True, memory_config=l1)
-    ttnn.deallocate(probabilities)
-    denominator = ttnn.sum(scores, dim=-1, keepdim=True, memory_config=l1, compute_kernel_config=compute_config)
-    normalized_fp32 = ttnn.div(scores, denominator, memory_config=l1)
-    ttnn.deallocate(scores)
-    ttnn.deallocate(denominator)
     normalized = ttnn.typecast(normalized_fp32, ttnn.bfloat16, memory_config=l1)
     ttnn.deallocate(normalized_fp32)
     scores_rm = ttnn.to_layout(normalized, ttnn.ROW_MAJOR_LAYOUT, memory_config=memory_config)
@@ -365,7 +507,7 @@ def _gate_reference(oracle, positions, layer):
 register(
     FusedKernel(
         name=NAME,
-        replaces="softmax, topk, fill padding, sum, div, typecast bf16, to_layout x2, typecast uint16 (the 12-program router tail per layer)",
+        replaces="topk, slice, subtract, exp, fill padding, sum, div, typecast bf16, to_layout x2, typecast uint16 (the router tail per layer)",
         tolerance=BITWISE,
         fused=router_tail,
         composed=router_tail_composed,

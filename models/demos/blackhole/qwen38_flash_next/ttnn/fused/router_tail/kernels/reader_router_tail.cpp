@@ -26,6 +26,11 @@ void kernel_main() {
     const uint32_t rows_in_tile = get_arg_val<uint32_t>(3);
     const uint32_t token_mask =
         get_arg_val<uint32_t>(4);  // bit r: this core produces row r (all ones: one core per tile)
+    // the tree (see compute_router_tail.cpp): this core's logits tiles [first_tile, first_tile + leaf_tiles); leaf 0 is
+    // the merge core and waits for merge_inputs leaves' top-32 tiles (semaphore sem_id) before the tail
+    const uint32_t first_tile = get_arg_val<uint32_t>(5);
+    const uint32_t leaf = get_arg_val<uint32_t>(6);
+    const uint32_t merge_inputs = get_arg_val<uint32_t>(7);
 
     constexpr uint32_t cb_in0 = get_named_compile_time_arg_val("cb_in0");
     constexpr uint32_t cb_max_scaler = get_named_compile_time_arg_val("cb_max_scaler");
@@ -36,13 +41,18 @@ void kernel_main() {
     constexpr uint32_t cb_probs = get_named_compile_time_arg_val("cb_probs");
     constexpr uint32_t cb_probs_ready = get_named_compile_time_arg_val("cb_probs_ready");
     constexpr uint32_t cb_vals_t = get_named_compile_time_arg_val("cb_vals_t");
-    constexpr uint32_t cb_vals = get_named_compile_time_arg_val("cb_vals");
-    constexpr uint32_t cb_pad_div = get_named_compile_time_arg_val("cb_pad_div");
+    constexpr uint32_t cb_kvals = get_named_compile_time_arg_val("cb_kvals");
+    constexpr uint32_t cb_kmax = get_named_compile_time_arg_val("cb_kmax");
     constexpr uint32_t cb_sums = get_named_compile_time_arg_val("cb_sums");
     constexpr uint32_t cb_sums_ready = get_named_compile_time_arg_val("cb_sums_ready");
     constexpr uint32_t Wt = get_named_compile_time_arg_val("Wt");
     constexpr uint32_t top_k = get_named_compile_time_arg_val("top_k");
     constexpr uint32_t logits_sharded = get_named_compile_time_arg_val("logits_sharded");
+    constexpr uint32_t leaf_tiles = get_named_compile_time_arg_val("leaf_tiles");
+    constexpr uint32_t half_tiles = leaf_tiles / 2;  // the writer reads the rest
+    constexpr uint32_t sem_id = get_named_compile_time_arg_val("sem_id");
+    constexpr uint32_t cb_leaf_v = get_named_compile_time_arg_val("cb_leaf_v");
+    constexpr uint32_t cb_leaf_i = get_named_compile_time_arg_val("cb_leaf_i");
 
     constexpr auto logits_args = TensorAccessorArgs<0, 0>();
     constexpr auto index_args = TensorAccessorArgs<
@@ -59,22 +69,27 @@ void kernel_main() {
         // the first half of the logits tiles on this NoC; the writer reads the second half into the same pages on the
         // other NoC and signals cb_in_half
         const uint32_t tile_bytes = in0.get_entry_size();
-        in0.reserve_back(Wt);
+        in0.reserve_back(leaf_tiles);
         if constexpr (logits_sharded) {
-            const uint32_t tiles_per_shard = get_arg_val<uint32_t>(5);
+            const uint32_t tiles_per_shard = get_arg_val<uint32_t>(8);
             const uint32_t dst = in0.get_write_ptr();
-            for (uint32_t w = 0; w < Wt / 2; ++w) {
+            for (uint32_t j = 0; j < half_tiles; ++j) {
+                const uint32_t w = first_tile + j;
                 const uint32_t shard = w / tiles_per_shard;
                 const uint64_t src = get_noc_addr(
-                    get_arg_val<uint32_t>(6 + 2 * shard),
-                    get_arg_val<uint32_t>(7 + 2 * shard),
+                    get_arg_val<uint32_t>(9 + 2 * shard),
+                    get_arg_val<uint32_t>(10 + 2 * shard),
                     logits_addr + (w - shard * tiles_per_shard) * tile_bytes);
-                noc_async_read(src, dst + w * tile_bytes, tile_bytes);  // on this RISC's NoC: the barrier below
+                noc_async_read(src, dst + j * tile_bytes, tile_bytes);  // on this RISC's NoC: the barrier below
             }
         } else {
-            for (uint32_t w = 0; w < Wt / 2; ++w) {
+            for (uint32_t j = 0; j < half_tiles; ++j) {
                 noc.async_read(
-                    logits, in0, tile_bytes, {.page_id = tile_row * Wt + w}, {.offset_bytes = w * tile_bytes});
+                    logits,
+                    in0,
+                    tile_bytes,
+                    {.page_id = tile_row * Wt + first_tile + j},
+                    {.offset_bytes = j * tile_bytes});
             }
         }
 
@@ -96,16 +111,17 @@ void kernel_main() {
             in_half.wait_front(1);
             in_half.pop_front(1);
         }
-        in0.push_back(Wt);
+        in0.push_back(leaf_tiles);
 
         // the uint32 index tiles' own page size (4 KB): bf16 logits tiles are half that
         const uint32_t index_bytes = index.get_entry_size();
-        index.reserve_back(Wt);
-        for (uint32_t w = 0; w < Wt; ++w) {
-            noc.async_read(index_template, index, index_bytes, {.page_id = w}, {.offset_bytes = w * index_bytes});
+        index.reserve_back(leaf_tiles);
+        for (uint32_t j = 0; j < leaf_tiles; ++j) {
+            noc.async_read(
+                index_template, index, index_bytes, {.page_id = first_tile + j}, {.offset_bytes = j * index_bytes});
         }
         noc.async_read_barrier();
-        index.push_back(Wt);
+        index.push_back(leaf_tiles);
     }
 
     // The live token rows of a tile, in the order of token_mask's bits (at most 32).
@@ -121,8 +137,8 @@ void kernel_main() {
         return ((r >> 4) * 2 + (c >> 4)) * 256 + (r & 15) * 16 + (c & 15);
     };
 
-    DataflowBuffer pad_div(cb_pad_div);
-    pad_div.reserve_back(1);  // this core produces the division's tile; until then its page is the transpose scratch
+    DataflowBuffer kvals(cb_kvals);
+    kvals.reserve_back(1);  // this core produces the [token, k] values tile; until then its page is the transpose scratch
     if (live_count == 1) {
         // topk.cpp's transpose of each probabilities tile, for the live token row only, in place: row t of tile w
         // becomes column t (32-bit moves, the bits the 32-bit DST transpose lands). The other columns are tokens
@@ -133,8 +149,8 @@ void kernel_main() {
         const uint32_t tile_bytes = probs.get_entry_size();
         const uint32_t base =
             probs.get_read_ptr();  // this core never pops cb_probs: page w is at base + w * tile_bytes
-        uint32_t* const scratch = reinterpret_cast<uint32_t*>(pad_div.get_write_ptr());
-        for (uint32_t w = 0; w < Wt; ++w) {
+        uint32_t* const scratch = reinterpret_cast<uint32_t*>(kvals.get_write_ptr());
+        for (uint32_t w = 0; w < leaf_tiles; ++w) {
             probs.wait_front(w + 1);
             asm volatile("" ::: "memory");  // the tile's words are read after the wait
             uint32_t* const tile = reinterpret_cast<uint32_t*>(base + w * tile_bytes);
@@ -161,30 +177,50 @@ void kernel_main() {
         }
     }
 
-    // transpose_and_pack(result_prep_val -> output_val) and fill_implicit_tile_padding(scores, 0): the sorted [k,
-    // token] values tile as the [token, k] tile, for the rows this core writes only (the row sum and the division are
-    // row-local and the writer reads only these rows); cb_vals zero padded (the sum's input), cb_pad_div the division's
+    if (leaf != 0) {
+        return;  // a leaf: its writer sends the sorted top 32 to the merge core
+    }
+    if (merge_inputs != 0) {
+        // the other leaves wrote their top-32 tiles into this core's cb_leaf_v / cb_leaf_i pages (the CBs sit at
+        // one address on every core of the tree) and then incremented the semaphore
+        volatile tt_l1_ptr uint32_t* const sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_id));
+        noc_semaphore_wait(sem, merge_inputs);
+        noc_semaphore_set(sem, 0);
+        DataflowBuffer leaf_v(cb_leaf_v);
+        DataflowBuffer leaf_i(cb_leaf_i);
+        leaf_v.reserve_back(merge_inputs);
+        leaf_i.reserve_back(merge_inputs);
+        leaf_v.push_back(merge_inputs);
+        leaf_i.push_back(merge_inputs);
+    }
+
+    // transpose_and_pack(result_prep_val -> output_val): the sorted [k, token] logits tile as the [token, k] tile, for
+    // the rows this core writes only, columns >= top_k padded with -1e30 (exp -> 0 in the compute's softmax over the
+    // k winners; every stage after is row-local and the writer reads only these rows)
     {
         DataflowBuffer vals_t(cb_vals_t);
-        DataflowBuffer vals(cb_vals);
         vals_t.wait_front(1);
-        vals.reserve_back(1);
         const CoreLocalMem<volatile uint32_t> sorted(vals_t.get_read_ptr());
-        const CoreLocalMem<volatile uint32_t> sum_in(vals.get_write_ptr());
-        const CoreLocalMem<volatile uint32_t> div_in(pad_div.get_write_ptr());
+        DataflowBuffer kmax(cb_kmax);
+        kmax.reserve_back(1);
+        const CoreLocalMem<volatile uint32_t> kv(kvals.get_write_ptr());
+        const CoreLocalMem<volatile uint32_t> km(kmax.get_write_ptr());
+        constexpr uint32_t pad = 0xF149F2CAu;  // -1e30f
         for (uint32_t i = 0; i < live_count; ++i) {
             const uint32_t t = live[i];
+            const uint32_t top = sorted[at(0, t)];  // the row's largest logit (the sort is descending)
             for (uint32_t k = 0; k < top_k; ++k) {
-                const uint32_t value = sorted[at(k, t)];
-                sum_in[at(t, k)] = value;
-                div_in[at(t, k)] = value;
+                kv[at(t, k)] = sorted[at(k, t)];
             }
             for (uint32_t c = top_k; c < 32; ++c) {
-                sum_in[at(t, c)] = 0u;
+                kv[at(t, c)] = pad;
+            }
+            for (uint32_t c = 0; c < 32; ++c) {
+                km[at(t, c)] = top;
             }
         }
-        vals.push_back(1);
-        pad_div.push_back(1);
+        kvals.push_back(1);
+        kmax.push_back(1);
         vals_t.pop_front(1);
     }
 

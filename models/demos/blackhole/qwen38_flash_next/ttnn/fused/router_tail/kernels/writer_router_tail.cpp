@@ -25,6 +25,12 @@ void kernel_main() {
     const uint32_t token_mask =
         get_arg_val<uint32_t>(4);  // bit r: this core writes row r (all ones: one core per tile)
     const uint32_t logits_addr = get_arg_val<uint32_t>(5);
+    // the tree (see compute_router_tail.cpp): this core's logits tiles start at first_tile; a leaf (leaf != 0) sends
+    // its sorted top 32 into the merge core's (merge_x, merge_y) cb_leaf_v / cb_leaf_i page leaf - 1
+    const uint32_t first_tile = get_arg_val<uint32_t>(6);
+    const uint32_t leaf = get_arg_val<uint32_t>(7);
+    const uint32_t merge_x = get_arg_val<uint32_t>(8);
+    const uint32_t merge_y = get_arg_val<uint32_t>(9);
 
     constexpr uint32_t cb_in0 = get_named_compile_time_arg_val("cb_in0");
     constexpr uint32_t cb_in_half = get_named_compile_time_arg_val("cb_in_half");
@@ -34,6 +40,12 @@ void kernel_main() {
     constexpr uint32_t cb_stage = get_named_compile_time_arg_val("cb_stage");
     constexpr uint32_t top_k = get_named_compile_time_arg_val("top_k");
     constexpr uint32_t logits_sharded = get_named_compile_time_arg_val("logits_sharded");
+    constexpr uint32_t leaf_tiles = get_named_compile_time_arg_val("leaf_tiles");
+    constexpr uint32_t half_tiles = leaf_tiles / 2;
+    constexpr uint32_t sem_id = get_named_compile_time_arg_val("sem_id");
+    constexpr uint32_t cb_vals_t = get_named_compile_time_arg_val("cb_vals_t");
+    constexpr uint32_t cb_leaf_v = get_named_compile_time_arg_val("cb_leaf_v");
+    constexpr uint32_t cb_leaf_i = get_named_compile_time_arg_val("cb_leaf_i");
     constexpr uint32_t row_bytes = top_k * 2;
     constexpr uint32_t stage_pitch = 64;
 
@@ -56,26 +68,52 @@ void kernel_main() {
         DataflowBuffer in_half(cb_in_half);
         const uint32_t tile_bytes = in0.get_entry_size();
         if constexpr (logits_sharded) {
-            const uint32_t tiles_per_shard = get_arg_val<uint32_t>(6);
+            const uint32_t tiles_per_shard = get_arg_val<uint32_t>(10);
             const uint32_t dst = in0.get_write_ptr();
-            for (uint32_t w = Wt / 2; w < Wt; ++w) {
+            for (uint32_t j = half_tiles; j < leaf_tiles; ++j) {
+                const uint32_t w = first_tile + j;
                 const uint32_t shard = w / tiles_per_shard;
                 const uint64_t src = get_noc_addr(
-                    get_arg_val<uint32_t>(7 + 2 * shard),
-                    get_arg_val<uint32_t>(8 + 2 * shard),
+                    get_arg_val<uint32_t>(11 + 2 * shard),
+                    get_arg_val<uint32_t>(12 + 2 * shard),
                     logits_addr + (w - shard * tiles_per_shard) * tile_bytes);
-                noc_async_read(src, dst + w * tile_bytes, tile_bytes);
+                noc_async_read(src, dst + j * tile_bytes, tile_bytes);
             }
             noc_async_read_barrier();
         } else {
-            for (uint32_t w = Wt / 2; w < Wt; ++w) {
+            for (uint32_t j = half_tiles; j < leaf_tiles; ++j) {
                 noc.async_read(
-                    logits, in0, tile_bytes, {.page_id = tile_row * Wt + w}, {.offset_bytes = w * tile_bytes});
+                    logits,
+                    in0,
+                    tile_bytes,
+                    {.page_id = tile_row * Wt + first_tile + j},
+                    {.offset_bytes = j * tile_bytes});
             }
             noc.async_read_barrier();
         }
         in_half.reserve_back(1);
         in_half.push_back(1);
+    }
+    if (leaf != 0) {
+        // a leaf: its sorted top 32 (DST 0 / 2 as packed) into the merge core's leaf pages, then the semaphore
+        DataflowBuffer vals_tile(cb_vals_t);
+        DataflowBuffer idx_tile(cb_idx_t);
+        DataflowBuffer leaf_v(cb_leaf_v);
+        DataflowBuffer leaf_i(cb_leaf_i);
+        const uint32_t v_bytes = leaf_v.get_entry_size();
+        const uint32_t i_bytes = leaf_i.get_entry_size();
+        const uint32_t v_dst = leaf_v.get_write_ptr() + (leaf - 1) * v_bytes;  // this core's (never used) pages: the
+        const uint32_t i_dst = leaf_i.get_write_ptr() + (leaf - 1) * i_bytes;  // merge core's CBs sit at one address
+        vals_tile.wait_front(1);
+        idx_tile.wait_front(1);
+        noc_async_write(vals_tile.get_read_ptr(), get_noc_addr(merge_x, merge_y, v_dst), v_bytes);
+        noc_async_write(idx_tile.get_read_ptr(), get_noc_addr(merge_x, merge_y, i_dst), i_bytes);
+        noc_async_write_barrier();
+        noc_semaphore_inc(get_noc_addr(merge_x, merge_y, get_semaphore(sem_id)), 1);
+        noc_async_atomic_barrier();
+        vals_tile.pop_front(1);
+        idx_tile.pop_front(1);
+        return;
     }
     DataflowBuffer index_tile(cb_idx_t);
     DataflowBuffer score_tile(cb_scores);

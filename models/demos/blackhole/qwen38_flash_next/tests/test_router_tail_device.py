@@ -215,3 +215,52 @@ def test_router_tail_reads_the_router_shard(mesh_device, rows):
                 assert torch.equal(download_replica(got), reference)
     finally:
         ttnn.release_trace(mesh_device, trace_id)
+
+
+@pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
+@pytest.mark.parametrize("device_params", [{**DEVICE_PARAMS, "trace_region_size": 2_000_000}], indirect=True)
+@pytest.mark.parametrize("rows", [1, 2, 5, 10, 16])
+@pytest.mark.parametrize("leaves", [1, 4])
+def test_router_tail_tree_topk_and_k_softmax(mesh_device, rows, leaves, monkeypatch):
+    """The tree top-k (``leaves`` 4: four leaf sorts per lane and the merge; 1: the serial chain) over the raw logits and
+    the softmax over the k winners, with tie groups inside the top k, across the k boundary and scattered.
+
+    Bitwise the composed chain (``topk_softmax_chain`` with the same tree); the selected logits are exactly torch's
+    top-k values in order (ties may pick other equal-valued experts); the scores are the k-wide softmax of the selected
+    logits to bf16 rounding; with one leaf the indices are those of the softmax -> top-k chain (softmax is monotonic, so
+    the sort makes the same comparisons and keeps the tie order)."""
+
+    monkeypatch.setattr(router_tail, "LEAVES", leaves)
+    experts, k = router_tail.EXPERTS, router_tail.TOP_K
+    for seed in (1, 2, 3):
+        generator = torch.Generator().manual_seed(seed)
+        values = (torch.randn((1, 1, rows, experts), generator=generator) * 2).to(torch.bfloat16).float()
+        values[..., 5:9] = values[..., 5:9].max().item() + 0.5  # an interior tie group (top 4)
+        tie = [experts // 5, 2 * experts // 5, 3 * experts // 5]
+        values[..., tie] = values[..., tie[2] : tie[2] + 1].clone()  # a scattered tie
+        boundary = torch.topk(values, k + 1, dim=-1).values[..., k - 1 : k]
+        values[..., [experts - 1, experts // 2 + 3]] = boundary  # ties at the k-th value
+        logits = ttnn.from_torch(
+            values,
+            dtype=ttnn.float32,
+            layout=ttnn.TILE_LAYOUT,
+            device=mesh_device,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
+        )
+        fused = [download_replica(t) for t in router_tail.router_tail(logits)]
+        composed = [download_replica(t) for t in router_tail.router_tail_composed(logits)]
+        for got, reference in zip(fused, composed):
+            assert torch.equal(got, reference)
+        scores, indices = fused[0].reshape(rows, k), fused[1].long().reshape(rows, k)
+        flat = values.reshape(rows, experts)
+        selected = flat.gather(-1, indices)
+        assert torch.equal(selected, torch.topk(flat, k, dim=-1).values)
+        assert all(len(set(row.tolist())) == k for row in indices)
+        expected = torch.softmax(selected.double(), dim=-1)
+        assert ((scores.double() - expected).abs() / expected).max().item() <= 2.0**-8
+        if leaves == 1:
+            probabilities = ttnn.softmax(logits, dim=-1, numeric_stable=True)
+            chain = download_replica(ttnn.topk(probabilities, k=k, dim=-1, largest=True, sorted=True)[1])
+            assert torch.equal(indices, chain.long().reshape(rows, k))
+        ttnn.deallocate(logits)

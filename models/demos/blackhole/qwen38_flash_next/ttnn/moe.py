@@ -1015,7 +1015,14 @@ class Qwen38TTNNMoE:
             and moe_fused_admitted("moe_dense")
             and fused.resolve("moe_dense") is fused.kernel("moe_dense").fused
         )
-        if self.moe_dense_fused:
+        # The host-routed (expert cache) layers' fused shared expert: its eltwise and down linear as one program (the
+        # composite's G2 + G3, moe_dense.shared_down) wherever the composite is admitted and placed.
+        self.shared_down_fused = (
+            self.shared_expert_fused
+            and moe_fused_admitted("moe_dense")
+            and fused.resolve("moe_dense") is fused.kernel("moe_dense").fused
+        )
+        if self.moe_dense_fused or self.shared_down_fused:
             try:
                 fused.moe_dense.plan_for(mesh_device)  # the core placement and the NoC map, before any trace capture
             except RuntimeError as error:
@@ -1023,6 +1030,7 @@ class Qwen38TTNNMoE:
                 # NoC differently, keeps the four programs (a production default never raises on such a mesh)
                 warnings.warn(f"MoE dense composite not placed on this mesh; the four programs serve: {error}")
                 self.moe_dense_fused = False
+                self.shared_down_fused = False
         self.synchronization_policy = synchronization_policy
         self.expert_mapping = None
         self.local_combine_output = None
@@ -2433,6 +2441,7 @@ class Qwen38TTNNMoE:
                 down_program_config=self.shared_down_program_config,
                 intermediate_memory_config=self.shared_intermediate_memory_config,
                 compute_kernel_config=self.shared_compute_config,
+                partial_memory_config=self.hidden_act_memory_config if self.shared_down_fused else None,
             )
             self.mesh_contract.mark_local_partial(
                 partial, replicated_reference=full_hidden, expected_shape=self.row_contract.full_hidden

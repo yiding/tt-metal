@@ -138,10 +138,14 @@ def shared_expert(
     down_program_config,
     intermediate_memory_config,
     compute_kernel_config,
+    partial_memory_config=None,
     **_composed_only,
 ):
     """``(partial, sigmoid)``: the down linear's ungated ``[1, 1, rows, 2560]`` bf16 L1 width shard and the
-    ``[1, 1, 32, 32]`` bf16 TILE whose row ``r`` holds ``sigmoid(scalar_r)`` in every column (DRAM)."""
+    ``[1, 1, 32, 32]`` bf16 TILE whose row ``r`` holds ``sigmoid(scalar_r)`` in every column (DRAM).
+
+    With ``partial_memory_config`` (the down linear's output shard) the eltwise program and the down linear run as
+    one program (``moe_dense.shared_down``: the MoE dense composite's G2 + G3, bitwise the two)."""
 
     _require_tp4()
 
@@ -158,6 +162,19 @@ def shared_expert(
         raise RuntimeError(
             f"concatenated shared linear produced {list(gate_up_scalar_ws.shape)}, expected [1, 1, {rows}, {CAT_WIDTH}]"
         )
+    if partial_memory_config is not None:
+        from ..moe_dense import shared_down
+
+        try:
+            return shared_down(
+                gate_up_scalar_ws,
+                down,
+                reference=hidden,
+                compute_kernel_config=compute_kernel_config,
+                partial_memory_config=partial_memory_config,
+            )
+        finally:
+            ttnn.deallocate(gate_up_scalar_ws)
     intermediate = fp.allocate(
         (1, 1, rows, LOCAL_INTERMEDIATE), BF16, ttnn.TILE_LAYOUT, mesh, intermediate_memory_config
     )

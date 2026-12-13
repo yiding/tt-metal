@@ -159,27 +159,10 @@ def _fidelity_of(compute_kernel_config):
     return fidelity
 
 
-def moe_dense_program(
-    *,
-    logits,
-    index_template,
-    scores,
-    indices,
-    gate_up_scalar_ws,
-    sigmoid,
-    down,
-    partial,
-    full_hidden,
-    sparse_rows,
-    rows: int,
-    top_k: int,
-    plan: DensePlan,
-    fidelity,
-) -> "ttnn.ProgramDescriptor":
-    # G1: the top-k on the rectangle's lane cores
-    topk_kernels, topk_cbs, topk_semaphores = rt.program_parts(
-        logits, index_template, scores, indices, rows=rows, top_k=top_k, rectangle=plan.topk, sem_base=0
-    )
+def shared_groups(gate_up_scalar_ws, sigmoid, down, partial, *, plan: DensePlan, fidelity) -> tuple[list, list, list]:
+    """``(kernels, cbs, semaphores)`` of G2 + G3: the shared eltwise on the five storage cores multicasting its
+    intermediate tiles into the down workers, and the down linear on ``plan``'s workers into ``partial``."""
+
     # G2: the shared eltwise on the storage cores, multicasting the intermediate into G3's in0 CB
     storage = [ttnn.CoreCoord(c, 0) for c in range(se.STORAGE_CORES)]
     storage_set = ttnn.CoreRangeSet([ttnn.CoreRange(storage[0], storage[-1])])
@@ -254,6 +237,38 @@ def moe_dense_program(
         [(partial, CB_OUT)],
         [(core, [(N_PER_WORKER, w * N_PER_WORKER, 1, 1)]) for w, core in enumerate(workers)],
     )
+    return (
+        [eltwise_reader, eltwise_compute, eltwise_writer, down_reader, down_compute, down_writer],
+        [*eltwise_cbs, in0_cb, *down_cbs],
+        [fp.semaphore_descriptor(SEM_DOWN, all_set)],
+    )
+
+
+def moe_dense_program(
+    *,
+    logits,
+    index_template,
+    scores,
+    indices,
+    gate_up_scalar_ws,
+    sigmoid,
+    down,
+    partial,
+    full_hidden,
+    sparse_rows,
+    rows: int,
+    top_k: int,
+    plan: DensePlan,
+    fidelity,
+) -> "ttnn.ProgramDescriptor":
+    # G1: the top-k on the rectangle's lane cores
+    topk_kernels, topk_cbs, topk_semaphores = rt.program_parts(
+        logits, index_template, scores, indices, rows=rows, top_k=top_k, rectangle=plan.topk, sem_base=0
+    )
+    # G2 + G3: the shared eltwise on the storage cores, multicasting the intermediate into the down linear's workers
+    shared_kernels, shared_cbs, shared_semaphores = shared_groups(
+        gate_up_scalar_ws, sigmoid, down, partial, plan=plan, fidelity=fidelity
+    )
     # G4: the routed dispatch untilize
     untilize_cores = plan.untilize_cores()
     untilize_set = ttnn.CoreRangeSet([plan.untilize])
@@ -279,17 +294,12 @@ def moe_dense_program(
     return fp.program_descriptor(
         [
             *topk_kernels,
-            eltwise_reader,
-            eltwise_compute,
-            eltwise_writer,
-            down_reader,
-            down_compute,
-            down_writer,
+            *shared_kernels,
             untilize_reader,
             untilize_writer,
         ],
-        cbs=[*topk_cbs, *eltwise_cbs, in0_cb, *down_cbs, untilize_cb],
-        semaphores=[*topk_semaphores, fp.semaphore_descriptor(SEM_DOWN, all_set)],
+        cbs=[*topk_cbs, *shared_cbs, untilize_cb],
+        semaphores=[*topk_semaphores, *shared_semaphores],
     )
 
 
@@ -379,6 +389,38 @@ def moe_dense(
     for tensor in (scores, indices, partial, sigmoid, sparse_rows):
         fp.stamp_topology(tensor, full_hidden)
     return scores, indices, partial, sigmoid, sparse_rows
+
+
+def shared_down(gate_up_scalar_ws, down, *, reference, compute_kernel_config, partial_memory_config):
+    """The shared expert's eltwise program and its down linear as ONE program (the composite's G2 + G3 alone): the
+    form the host-routed (expert cache) layers run after the cut, where the top-k has already run.
+
+    Returns ``(partial, sigmoid)`` as ``shared_expert`` returns them: the ungated partial in ``partial_memory_config``
+    (the down linear's five-core width shard) and the sigmoid tile, with ``reference``'s (the gathered hidden's)
+    replicated topology. BITWISE: the composite's own G2 and G3."""
+
+    _require_tp4()
+    rows = fp.rows_of(gate_up_scalar_ws)
+    if tuple(int(v) for v in gate_up_scalar_ws.shape) != (1, 1, rows, se.CAT_WIDTH) or gate_up_scalar_ws.dtype != BF16:
+        raise ValueError(
+            f"shared_down takes the [gate | up | scalar] linear's bf16 [1, 1, rows, {se.CAT_WIDTH}] shard, got "
+            f"{list(gate_up_scalar_ws.shape)}"
+        )
+    mesh = gate_up_scalar_ws.device()
+    plan = plan_for(mesh)
+    partial = fp.allocate((1, 1, rows, HIDDEN), BF16, ttnn.TILE_LAYOUT, mesh, partial_memory_config)
+    sigmoid = fp.allocate((1, 1, fp.TILE, fp.TILE), BF16, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG)
+    kernels, cbs, semaphores = shared_groups(
+        gate_up_scalar_ws, sigmoid, down, partial, plan=plan, fidelity=_fidelity_of(compute_kernel_config)
+    )
+    fp.run_program(
+        [gate_up_scalar_ws, down, partial, sigmoid],
+        fp.program_descriptor(kernels, cbs=cbs, semaphores=semaphores),
+        meta=fp.program_meta(NAME, "shared_down", outputs=((partial, None), (sigmoid, None))),
+    )
+    for tensor in (partial, sigmoid):
+        fp.stamp_topology(tensor, reference)
+    return partial, sigmoid
 
 
 def moe_dense_composed(

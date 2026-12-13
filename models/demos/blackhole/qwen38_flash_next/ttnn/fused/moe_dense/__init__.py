@@ -59,6 +59,9 @@ UNTILIZE_SHAPE = (4, 2)
 # cores), so it spills and reloads its fp32 partial after every K tile.
 DOWN_SPILL = 1 if se.DEVICES == 4 else 0  # off TP4: no spill (the chain reloads its fp32 partials exactly)
 DOWN_BLK = 1
+# The G3 weight reader's tiles per NoC barrier: one output tile's K row (reader-only; compute keeps DOWN_BLK, so the
+# bits are unchanged). One tile per barrier made the stream round-trip bound once nothing covered it (shared_down).
+DOWN_READ_BATCH = K_TILES
 DOWN = fp.kernel_source(NAME, "down_compute.cpp")
 # Circular buffers of G3 (indices free of G2's 0-4 / 16-17 on the storage cores, which also declare CB_IN0 as the
 # multicast source view); G1 and G4 keep their own tables on their own cores.
@@ -217,7 +220,7 @@ def shared_groups(gate_up_scalar_ws, sigmoid, down, partial, *, plan: DensePlan,
         worker_set,
         [(down, CB_IN1)],
         [
-            (core, [gr_read._stream(down, N_PER_WORKER, K_TILES, w * N_PER_WORKER, N_TILES, 1, DOWN_BLK)])
+            (core, [gr_read._stream(down, N_PER_WORKER, K_TILES, w * N_PER_WORKER, N_TILES, 1, DOWN_READ_BATCH)])
             for w, core in enumerate(workers)
         ],  # outer x inner = DOWN_STREAM_TILES tiles: the CB_IN1 capacity
         recv_cb=CB_IN0,

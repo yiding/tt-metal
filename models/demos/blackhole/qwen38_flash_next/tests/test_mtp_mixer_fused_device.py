@@ -145,7 +145,7 @@ def _synthetic_mixer(mesh, monkeypatch, projection_dtype, seed):
         projection_dtype=projection_dtype,
     )
     contract = Qwen38MeshContract(tuple(int(i) for i in mesh.get_device_ids()))
-    monkeypatch.setenv(M.MTP_MIXER_FAST_ENV, "1")
+    monkeypatch.setattr(M, "MIXER_FAST", True)
     mixer = M.Qwen38TTNNMTPInput(mesh, contract, weights)
     return M, mixer
 
@@ -175,10 +175,6 @@ def test_mtp_mixer_fused(mesh_device, monkeypatch, rows):
     w = mixer.weights
     gamma = MX.build_gamma(w.embedding_norm_scale, w.hidden_norm_scale, M._tp.all_gather)
     fidelity = mixer.projection_compute_config.math_fidelity
-    if os.environ.get("D45_DEBUG") == "1":
-        gh = ttnn.to_torch(ttnn.get_device_tensors(gamma)[0]).reshape(5, HIDDEN)
-        es = ttnn.to_torch(ttnn.get_device_tensors(M._tp.all_gather(w.embedding_norm_scale, dim=3))[0]).reshape(HIDDEN)
-        print("gamma", gh[0, :4], es[:4], gh[0, 1280:1284], es[1280:1284], "equal", torch.equal(gh[0], es))
     gen = torch.Generator().manual_seed(4520 + rows)
     for trial, scale in enumerate((0.02, 1.0, 9.0)):
         emb = _up(mesh, torch.randn(1, 1, rows, HIDDEN, generator=gen) * 0.05)
@@ -214,19 +210,6 @@ def _check_stages_1row(M, mixer, emb, hid, debug, trial):
         n = ttnn.to_torch(ttnn.get_device_tensors(norm_dbg)[d]).reshape(5, 32, HIDDEN)
         e_ref = ttnn.to_torch(ttnn.get_device_tensors(full_e)[d]).reshape(1, HIDDEN)
         h_ref = ttnn.to_torch(ttnn.get_device_tensors(full_rows)[d]).reshape(4, HIDDEN)
-        if os.environ.get("D45_DEBUG") == "1":
-            print("norm e got", n[0, 0, :6], n[0, 0, 1280:1286], "\nwant", e_ref[0, :6], e_ref[0, 1280:1286])
-            print("norm h got", n[1, 0, :6], "want", h_ref[0, :6])
-            g = n[0, 0].float()
-            cands = {"e": e_ref[0].float(), "e_swapped": torch.cat([e_ref[0, 1280:], e_ref[0, :1280]]).float()}
-            for b in range(4):
-                cands[f"h{b}"] = h_ref[b].float()
-            for name, c in cands.items():
-                for lo in (0, 1280):
-                    a, bb = g[lo:lo + 1280], c[lo:lo + 1280]
-                    print("corr", name, lo, float(torch.corrcoef(torch.stack([a, bb]))[0, 1]))
-            pp = ttnn.to_torch(ttnn.get_device_tensors(proj_dbg)[d]).reshape(5, 32, MX.LOCAL_HIDDEN)
-            print("proj e got", pp[0, 0, :6], "want", ttnn.to_torch(ttnn.get_device_tensors(proj_e)[d]).reshape(-1)[:6])
         assert_tensors_equal(_bits16(n[0, :1]), _bits16(e_ref), f"normalised embedding trial {trial} device {d}")
         for b in range(4):
             assert_tensors_equal(_bits16(n[1 + b, :1]), _bits16(h_ref[b : b + 1]), f"normalised branch {b} trial {trial} device {d}")

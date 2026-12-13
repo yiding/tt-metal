@@ -1425,8 +1425,8 @@ class Qwen38TTNNBuilder:
         return model_io
 
     def _attach_drafter_heads(self, model_io: Qwen38TTNNModelIO, weights: Qwen38TTNNModelIOWeights) -> None:
-        """D36 (``draft_lm_head_plan``): a drafter-only LM head copy and the measurement-only shadow head; nothing
-        when the switches are unset (the drafter shares ``model_io.lm_head``)."""
+        """D36 (``draft_lm_head_plan``): a drafter-only LM head copy; nothing when the switches are unset (the drafter
+        shares ``model_io.lm_head``)."""
 
         from models.demos.blackhole.qwen38_flash_next.ttnn.mtp_draft_sampling import sampled_drafts_from_env
 
@@ -1471,19 +1471,15 @@ class Qwen38TTNNBuilder:
             model_io.draft_lm_head = head(
                 weights.lm_head_dtype if plan.dtype is None else plan.dtype, plan.fidelity
             )
-        if plan.shadow_dtype is not None or plan.shadow_fidelity is not None:
-            model_io.shadow_lm_head = head(
-                weights.lm_head_dtype if plan.shadow_dtype is None else plan.shadow_dtype, plan.shadow_fidelity
-            )
-        if model_io.draft_lm_head is not model_io.lm_head or model_io.shadow_lm_head is not None:
+        if model_io.draft_lm_head is not model_io.lm_head:
             from loguru import logger
 
             def describe(h):
                 return None if h is None else f"{dense_dtype_tag(h.weights.lm_head_dtype)}/{h.math_fidelity}"
 
             logger.info(
-                f"qwen38 drafter LM head: verify {describe(model_io.lm_head)}, drafter "
-                f"{describe(model_io.draft_lm_head)}, shadow {describe(model_io.shadow_lm_head)}"
+                f"qwen38 drafter LM head: verify {describe(model_io.lm_head)}, "
+                f"drafter {describe(model_io.draft_lm_head)}"
             )
 
     def _build_final_mixer(self, *, namespace: Namespace) -> Qwen38TTNNFinalMixer:
@@ -1581,18 +1577,6 @@ class Qwen38TTNNBuilder:
                 layers=components.layers,
                 final_mixer=components.final_mixer,
             )
-            if components.model_io.shadow_lm_head is not None:
-                from models.demos.blackhole.qwen38_flash_next.ttnn.mtp_draft_head_shadow import (
-                    Qwen38TTNNDraftHeadShadow,
-                )
-
-                # D36 measurement only: the drafter's head calls recorded beside the shadow head's
-                model.draft_head_shadow = Qwen38TTNNDraftHeadShadow(
-                    self.mesh_device,
-                    self.mesh_contract,
-                    components.model_io.draft_lm_head,
-                    components.model_io.shadow_lm_head,
-                )
             result = Qwen38TTNNBuiltTarget(model=model, components=components)
             self._built_target = True
             return result

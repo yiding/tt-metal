@@ -408,23 +408,19 @@ def default_dense_weight_plan(environ: Mapping[str, str] | None = None) -> Dense
 # the launchers set bf4 on the validated launches (tools/qwen38_pinned_cache.sh qwen38_draft_lm_head_gate), and
 # ``bf8`` (or ``off``) is the kill switch.
 # ``QWEN38_MTP_DRAFT_LM_HEAD_FIDELITY`` (LoFi / HiFi2 / HiFi3 / HiFi4) overrides the dtype's DENSE_MATH_FIDELITY_NAMES
-# entry. ``QWEN38_MTP_DRAFT_LM_HEAD_SHADOW`` (a dtype; measurement only) builds a third head that the drafter also
-# runs on the same rows, its candidate rows recorded beside the drafter's (``mtp_draft_head_shadow``).
+# entry.
 DRAFT_LM_HEAD_DTYPE_ENV = "QWEN38_MTP_DRAFT_LM_HEAD_DTYPE"
 DRAFT_LM_HEAD_FIDELITY_ENV = "QWEN38_MTP_DRAFT_LM_HEAD_FIDELITY"
-DRAFT_LM_HEAD_SHADOW_ENV = "QWEN38_MTP_DRAFT_LM_HEAD_SHADOW"
 MATH_FIDELITY_NAMES = ("LoFi", "HiFi2", "HiFi3", "HiFi4")
 DRAFT_LM_HEAD_SHARED_VALUES = ("", "off", "0", "none", "shared")  # the drafter shares the verify head
 
 
 @dataclass(frozen=True)
 class DraftLMHeadPlan:
-    """The drafter's head (``dtype`` None: share the verify head) and the measurement-only shadow head."""
+    """The drafter's head (``dtype`` None: share the verify head)."""
 
     dtype: Any = None
     fidelity: str | None = None
-    shadow_dtype: Any = None
-    shadow_fidelity: str | None = None
 
 
 def _parse_fidelity(raw: str, *, source: str) -> str | None:
@@ -438,8 +434,7 @@ def _parse_fidelity(raw: str, *, source: str) -> str | None:
 
 
 def draft_lm_head_plan(environ: Mapping[str, str] | None = None) -> DraftLMHeadPlan:
-    """``QWEN38_MTP_DRAFT_LM_HEAD_{DTYPE,FIDELITY,SHADOW,SHADOW_FIDELITY}``; all unset: the drafter shares the verify
-    head and no shadow runs (the default)."""
+    """``QWEN38_MTP_DRAFT_LM_HEAD_{DTYPE,FIDELITY}``; both unset: the drafter shares the verify head (the default)."""
 
     env = os.environ if environ is None else environ
 
@@ -452,10 +447,6 @@ def draft_lm_head_plan(environ: Mapping[str, str] | None = None) -> DraftLMHeadP
     return DraftLMHeadPlan(
         dtype=dtype_of(DRAFT_LM_HEAD_DTYPE_ENV),
         fidelity=_parse_fidelity(env.get(DRAFT_LM_HEAD_FIDELITY_ENV, ""), source=DRAFT_LM_HEAD_FIDELITY_ENV),
-        shadow_dtype=dtype_of(DRAFT_LM_HEAD_SHADOW_ENV),
-        shadow_fidelity=_parse_fidelity(
-            env.get(DRAFT_LM_HEAD_SHADOW_ENV + "_FIDELITY", ""), source=DRAFT_LM_HEAD_SHADOW_ENV + "_FIDELITY"
-        ),
     )
 
 

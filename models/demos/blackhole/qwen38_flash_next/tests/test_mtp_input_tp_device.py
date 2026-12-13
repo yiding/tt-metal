@@ -3,7 +3,7 @@
 
 """The MTP input mixer (``ttnn/mtp.py`` ``Qwen38TTNNMTPInput``) on the ``1 x QWEN38_TP`` mesh against the CPU contract
 ``reference.mtp_input_fusion`` on the real checkpoint: the 1-row ``__call__`` and the 32-row rows form, in the form the
-process serves (the fused programs where admitted, else the chain) and in the chain (``QWEN38_MTP_MIXER_FAST=0``).
+process serves (the fused programs where admitted, else the chain) and in the chain (``mtp.MIXER_FAST`` False).
 At any model dims (the widths come from ``config.DIMS``).
 
     QWEN38_FUSED_DEVICE_TEST=1 QWEN38_CHECKPOINT=... pytest tests/test_mtp_input_tp_device.py
@@ -58,7 +58,7 @@ def _mixer(mesh, monkeypatch, checkpoint, *, chain: bool):
         cache_directory=None,
         projection_dtype=dtype,
     )
-    monkeypatch.setenv(M.MTP_MIXER_FAST_ENV, "0" if chain else "1")
+    monkeypatch.setattr(M, "MIXER_FAST", not chain)
     return M.Qwen38TTNNMTPInput(mesh, contract, weights)
 
 

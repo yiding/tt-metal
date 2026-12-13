@@ -16,18 +16,10 @@ def test_unset_shares_the_verify_head():
     assert draft_lm_head_plan({}) == DraftLMHeadPlan()
 
 
-def test_dtype_fidelity_and_shadow():
-    plan = draft_lm_head_plan(
-        {
-            "QWEN38_MTP_DRAFT_LM_HEAD_DTYPE": "bf4",
-            "QWEN38_MTP_DRAFT_LM_HEAD_FIDELITY": "hifi2",
-            "QWEN38_MTP_DRAFT_LM_HEAD_SHADOW": "BF8",
-        }
-    )
+def test_dtype_and_fidelity():
+    plan = draft_lm_head_plan({"QWEN38_MTP_DRAFT_LM_HEAD_DTYPE": "bf4", "QWEN38_MTP_DRAFT_LM_HEAD_FIDELITY": "hifi2"})
     assert plan.dtype == ttnn.bfloat4_b
     assert plan.fidelity == "HiFi2"
-    assert plan.shadow_dtype == ttnn.bfloat8_b
-    assert plan.shadow_fidelity is None
 
 
 @pytest.mark.parametrize(
@@ -35,7 +27,6 @@ def test_dtype_fidelity_and_shadow():
     [
         {"QWEN38_MTP_DRAFT_LM_HEAD_DTYPE": "fp8"},
         {"QWEN38_MTP_DRAFT_LM_HEAD_FIDELITY": "HiFi5"},
-        {"QWEN38_MTP_DRAFT_LM_HEAD_SHADOW": "int4"},
     ],
 )
 def test_bad_values_are_refused(env):

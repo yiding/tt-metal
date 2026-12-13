@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
-"""D19: the MTP input mixer's fast forms (``QWEN38_MTP_MIXER_FAST``, default on) against the chain (``=0``): the 1-row
+"""D19: the MTP input mixer's fast forms (``mtp.MIXER_FAST``, default on) against the chain (False): the 1-row
 ``__call__`` and the rows form at 32 and 128 rows, bitwise on every device, with the production dense dtype of the fc
 weights (``default_dense_weight_plan``) and bf16. ``D19_TIMING=1`` prints traced times.
 
@@ -56,9 +56,9 @@ def _weights(mesh, projection_dtype):
 def _mixers(mesh, monkeypatch, projection_dtype):
     contract = Qwen38MeshContract(tuple(int(i) for i in mesh.get_device_ids()))
     weights = _weights(mesh, projection_dtype)
-    monkeypatch.setenv(M.MTP_MIXER_FAST_ENV, "0")
+    monkeypatch.setattr(M, "MIXER_FAST", False)
     chain = M.Qwen38TTNNMTPInput(mesh, contract, weights)
-    monkeypatch.setenv(M.MTP_MIXER_FAST_ENV, "1")
+    monkeypatch.setattr(M, "MIXER_FAST", True)
     monkeypatch.setenv("QWEN38_FUSED_OFF", "mtp_mixer_ds,mtp_mixer")
     fast = M.Qwen38TTNNMTPInput(mesh, contract, weights)
     monkeypatch.setenv("QWEN38_FUSED_OFF", "mtp_mixer")

@@ -1,13 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
-"""D19 ([[2026-11-28 - q38fn d19 mtp draft tt]]): the MTP input mixer's fast forms (``QWEN38_MTP_MIXER_FAST``) on the
-torch fake: the 1-row form and the rows form equal the chain's, at every TP; the switch parses strictly; the fast
+"""D19 ([[2026-11-28 - q38fn d19 mtp draft tt]]): the MTP input mixer's fast forms (``mtp.MIXER_FAST``) on the
+torch fake: the 1-row form and the rows form equal the chain's, at every TP; fast is the default; the fast
 form's scale chunks are released with the mixer. The device bitwise proof is ``test_mtp_input_fast_device.py``."""
 
 from types import SimpleNamespace
 
-import pytest
 import torch
 
 from models.demos.blackhole.qwen38_flash_next.ttnn import mtp as mtp_module
@@ -55,11 +54,8 @@ def test_the_fast_mixer_forms_equal_the_chain(verify_fake) -> None:
     assert torch.equal(got, want)
 
 
-def test_the_fast_mixer_switch_parses_strictly_and_releases_its_chunks(verify_fake) -> None:
-    assert mtp_module.mtp_mixer_fast({}) is True
-    assert mtp_module.mtp_mixer_fast({mtp_module.MTP_MIXER_FAST_ENV: "0"}) is False
-    with pytest.raises(ValueError, match="QWEN38_MTP_MIXER_FAST"):
-        mtp_module.mtp_mixer_fast({mtp_module.MTP_MIXER_FAST_ENV: "yes"})
+def test_the_fast_mixer_is_the_default_and_releases_its_chunks(verify_fake) -> None:
+    assert mtp_module.MIXER_FAST is True
     fast = _mixer(True)
     released = []
     fast.weights.deallocate = lambda: released.append("weights")

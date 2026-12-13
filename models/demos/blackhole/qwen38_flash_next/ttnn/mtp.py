@@ -69,16 +69,9 @@ MTP_INPUT_CACHE_FORMAT_VERSION = 1
 # _device.py). Every rms_norm_post_all_gather runs on the 2D core grid (each core its slice of the row's tiles, the same
 # recip and per-tile math: bitwise); the hidden scale is cut into its chunks once at construction; the 1-row form keeps
 # its norm temporaries in L1 and projects the four branches as four rows of one tile ([1,1,4,H] x fc_hidden, one
-# M-tile, bitwise the [1,4,1,H] batch form). QWEN38_MTP_MIXER_FAST=0 keeps the chain.
-MTP_MIXER_FAST_ENV = "QWEN38_MTP_MIXER_FAST"
-
-
-def mtp_mixer_fast(environ: Mapping[str, str] | None = None) -> bool:
-    env = os.environ if environ is None else environ
-    raw = env.get(MTP_MIXER_FAST_ENV, "1").strip()
-    if raw not in ("0", "1"):
-        raise ValueError(f"{MTP_MIXER_FAST_ENV} must be 0 or 1, got {raw!r}")
-    return raw == "1"
+# M-tile, bitwise the [1,4,1,H] batch form). Mixers built while MIXER_FAST is False (tests set the attribute) keep the
+# op chain.
+MIXER_FAST = True
 
 # D37 item 1a: the mixer fc's activation storage cores (2560 / 8 = 10 K tiles each; TP_DECODE_PROGRAMS (2560, 1280, 8))
 DS_CORES = 8
@@ -529,7 +522,7 @@ class Qwen38TTNNMTPInput:
             fp32_dest_acc_en=True,
             packer_l1_acc=False,
         )
-        self.fast = mtp_mixer_fast()
+        self.fast = MIXER_FAST
         self._hidden_scale_chunks: list[Any] = []
         if self.fast:
             self._precut_hidden_scale()

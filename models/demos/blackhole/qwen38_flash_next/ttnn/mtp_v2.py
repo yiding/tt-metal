@@ -1375,14 +1375,13 @@ def _resolve_rows(
     sentinel_tail,
     retain: list | None = None,
     lm_head=None,
-    shadow_tail: bool = False,
 ):
     """Final-mixer output rows -> the ``rows`` real rows -> LM head -> the FP32 ROW_MAJOR ``[1,1,1,32]`` row of
     per-row global greedy ids (lanes past ``rows`` hold ``ZERO_EMBEDDING_TOKEN``).
 
     The head runs on the real rows alone, bitwise the 32-row forms' first rows. ``retain`` (a list) receives the
     sharded logits instead of their release (the split verify's head keeps them). ``lm_head`` (default the verify head):
-    the drafter's calls pass :func:`drafter_lm_head`; ``shadow_tail`` records the alignment rows for the D36 shadow.
+    the drafter's calls pass :func:`drafter_lm_head`.
     """
 
     if lm_head is None:
@@ -1394,9 +1393,6 @@ def _resolve_rows(
         head_rows = ttnn.slice(hidden_rows, (0, 0, 0, 0), (1, 1, rows, LOCAL_HIDDEN_SIZE), memory_config=dram)
         head_rows.update_tensor_topology(hidden_rows.tensor_topology())
     logits = lm_head(head_rows)
-    shadow = getattr(model, "draft_head_shadow", None) if shadow_tail else None
-    if shadow is not None:
-        shadow.record_tail(head_rows, logits, rows=rows)
     candidates = lm_head.greedy_candidates(logits, values_by_gather=True)
     if retain is None:
         _deallocate(logits.tensor)
@@ -1481,7 +1477,6 @@ def _forward_alignment(
         sentinel_tail=constants.sentinel_tail,
         retain=retained,
         lm_head=drafter_lm_head(model),
-        shadow_tail=True,
     )
     _deallocate(hidden)
     first_draft = ttnn.gather(lanes, 3, accept.accepted_index, memory_config=dram)
@@ -3402,7 +3397,6 @@ def forward_draft(
     alignment = verify.alignment
     qsa = alignment.layer.attention
     lm_head = drafter_lm_head(model)
-    shadow = getattr(model, "draft_head_shadow", None)
     constants = verify.accept_constants
     chunk_constants = verify.qsa_chunk_constants
     dram = ttnn.DRAM_MEMORY_CONFIG
@@ -3466,8 +3460,6 @@ def forward_draft(
                 )
             hidden = alignment.final_mixer(residual_row)
             logits = lm_head.logit_chunks(hidden) if chunked else lm_head(hidden)  # D37 item 3a: chunks for the scans
-            if shadow is not None and not chunked:
-                shadow.record_draft(row, hidden, logits)
             if draft_sampler is not None and verify.split.greedy_from_row:
                 # D37 item 2: no greedy chain; the draw takes the greedy id from its candidate row
                 _deallocate(hidden)
@@ -4149,9 +4141,6 @@ class Qwen38TTNNMTPChain:
         self.records.append(record)
         self.position += readback.accepted + 1
         self.next_token, self.first_draft = readback.next_token, readback.first_draft
-        shadow = getattr(self.model, "draft_head_shadow", None)
-        if shadow is not None:
-            shadow.after_pass(self, record)  # D36 measurement only
         self._early_rows = early_rows  # the next step's rows 0-1 (None: it looks every row up)
         return record
 

@@ -2234,7 +2234,5 @@ class Qwen38TTNNModelIO:
         )
         # D36: the MTP drafter's head calls (the verify tail's alignment head and the draft rows) go through
         # draft_lm_head: the verify head's own module unless the builder attached a drafter-only copy
-        # (QWEN38_MTP_DRAFT_LM_HEAD_DTYPE); shadow_lm_head is the measurement-only second head
-        # (QWEN38_MTP_DRAFT_LM_HEAD_SHADOW), never on a served path.
+        # (QWEN38_MTP_DRAFT_LM_HEAD_DTYPE).
         self.draft_lm_head = self.lm_head
-        self.shadow_lm_head = None

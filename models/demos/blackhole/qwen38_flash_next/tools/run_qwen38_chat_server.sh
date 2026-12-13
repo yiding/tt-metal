@@ -14,7 +14,7 @@
 #                           descriptor); text prefill and single-stream decode (--mtp drafts on the segmented
 #                           traces, or the eager pass loop with QWEN38_HYBRID_DECODE=eager; no --lanes or images)
 #   --profile p150-x2-tp1   one p150 (UMD's first card: KMD node 1 on the q38fn box): TP1 on the 1x1 mesh, no fabric;
-#                           same scope as tp2
+#                           same scope as tp2; both listen on 127.0.0.1 unless --host names an address
 #                           (both export QWEN38_TP; QWEN38_TTNN_CHECKOUT names the checkout whose build provides ttnn
 #                           when it is not this one, e.g. a jj workspace of the model sharing one tt-metal build)
 #   --devices A,B,C,D       run p150-line on these four KMD device nodes (four chips of a larger host); a container
@@ -81,7 +81,7 @@ readonly DEVICE_ROOT=/dev/tenstorrent
 die() { printf 'run_qwen38_chat_server: %s\n' "$*" >&2; exit 2; }
 usage() { sed -n '2,67p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 
-profile= instance=0 devices= checkpoint= cache_root= allocated_context=32768 mtp=default port=8000 host=0.0.0.0 long_chunks=
+profile= instance=0 devices= checkpoint= cache_root= allocated_context=32768 mtp=default port=8000 host= long_chunks=
 prefill_slab= stream_min_rows=
 acceptance= acceptance_prompts= require_json_96= acceptance_only= prepare_only= bf4_stage_limit=
 serve_seconds= python= validate_only= prefill_mode=chunked sampling=1 stall_seconds=300 lanes= lanes_stall_budget=
@@ -169,16 +169,18 @@ case "$profile" in
         descriptor="$HERE/qb2_p300_1x4_line_mesh_graph_descriptor.textproto" ;;
     p150-x2-tp2)
         [[ "$instance" == 0 && -z "$devices" ]] || die "--instance and --devices do not apply to --profile p150-x2-tp2"
-        hardware_profile=p150-x2-tp2 visible_devices=0,1 tp=2
+        hardware_profile=p150-x2-tp2 visible_devices=0,1 tp=2 default_host=127.0.0.1
         descriptor="$HERE/p150_x2_400g_1x2_line_mesh_graph_descriptor.textproto" ;;
     p150-x2-tp1)
         [[ "$instance" == 0 && -z "$devices" ]] || die "--instance and --devices do not apply to --profile p150-x2-tp1"
         # one card shown to the process (UMD's index 0), no descriptor: the 1x2 one cannot embed into one chip, and an
         # inherited one is unset below
-        hardware_profile=p150-x2-tp1 visible_devices=0 tp=1 descriptor= ;;
+        hardware_profile=p150-x2-tp1 visible_devices=0 tp=1 descriptor= default_host=127.0.0.1 ;;
     *) die "--profile must be tt-quietbox, p150-line, qb2, p150-x2-tp2 or p150-x2-tp1" ;;
 esac
 tp=${tp:-4}
+# the p150-x2 profiles do not serve the LAN (the server refuses a non-loopback --host there); the others keep 0.0.0.0
+host=${host:-${default_host:-0.0.0.0}}
 
 # -- the checkout identity the server admits (printed here, proven there) -----------------------------------------
 if [[ -e "$TTNN_ROOT/.git" ]]; then

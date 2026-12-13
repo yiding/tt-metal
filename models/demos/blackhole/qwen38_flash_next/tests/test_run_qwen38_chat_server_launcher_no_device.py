@@ -145,6 +145,26 @@ def test_mtp_is_on_by_default_at_tp1_and_tp2_and_off_on_four_devices(tmp_path, s
     assert "--no-mtp" in help_text and "default 4 on p150-x2-tp2 / p150-x2-tp1" in help_text, help_text
 
 
+def test_the_p150_x2_profiles_listen_on_loopback_unless_told_otherwise(tmp_path, stub_python) -> None:
+    """The two-card profiles do not serve the LAN (the server refuses a non-loopback --host on them), so the launcher
+    defaults them to 127.0.0.1; an explicit --host still reaches the server, and the four-device profiles keep 0.0.0.0."""
+
+    base = ("--checkpoint", str(tmp_path / "checkpoint"), "--cache-root", str(tmp_path / "cache"))
+    base += ("--python", str(stub_python), "--validate-only")
+
+    def server_host(*args: str) -> str:
+        run = run_launcher(tmp_path, *base, *args)
+        assert run.returncode == 0, run.stderr
+        server_args = [line[len("arg=") :] for line in run.stdout.splitlines()[1:]]
+        return server_args[server_args.index("--host") + 1]
+
+    for profile in ("p150-x2-tp2", "p150-x2-tp1"):
+        assert server_host("--profile", profile) == "127.0.0.1"
+        assert server_host("--profile", profile, "--host", "::1") == "::1"
+    assert server_host("--profile", "p150-line") == "0.0.0.0"
+    assert "both listen on 127.0.0.1 unless --host" in run_launcher(tmp_path, "--help").stderr
+
+
 def test_lanes_and_their_stall_budget_reach_the_server(tmp_path, stub_python) -> None:
     common = ("--profile", "p150-line", "--checkpoint", str(tmp_path / "checkpoint"), "--cache-root", str(tmp_path))
     common += ("--python", str(stub_python), "--mtp", "4", "--no-sampling", "--validate-only")

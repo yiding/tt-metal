@@ -569,9 +569,8 @@ class Qwen38MTPForCausalLM(Qwen38ForCausalLM):
             self.model_capabilities = {**self.model_capabilities, "supports_early_next_pass": True}
         # The MTP chain has no device sampler (the base then declares 0), yet its sampled rows are the server's: the
         # host loop on the candidate row, the passes decided on the host (module docstring). top_k in [1, 32] routes
-        # them here; QWEN38_VLLM_DEVICE_SAMPLER=0 keeps every sampled row on vLLM's host sampler instead.
-        if self.settings is None or self.settings.device_sampler:
-            self.model_capabilities["max_device_top_k"] = MAX_TOP_K
+        # them here.
+        self.model_capabilities["max_device_top_k"] = MAX_TOP_K
         if sequence.prefix_store is not None:
             # D9: vLLM's mamba "align" scheduler splits a prompt even within the step budget (it stops a chunk at a
             # shared-prefix junction whose GDN state it has not cached, to cache it there), and the MTP layer's row of
@@ -836,7 +835,7 @@ class Qwen38MTPForCausalLM(Qwen38ForCausalLM):
 
         warmed = self.warmed
         super().warmup_model_decode(**kwargs)
-        if warmed or (self.settings is not None and not self.settings.warmup_smoke):
+        if warmed:
             return
         from models.demos.blackhole.qwen38_flash_next.tools.qwen38_vllm import WARMUP_PROMPT_TOKEN_IDS
 

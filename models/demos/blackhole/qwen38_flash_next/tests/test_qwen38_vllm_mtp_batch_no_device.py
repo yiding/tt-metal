@@ -877,17 +877,14 @@ def test_no_device_mtp_lanes_argmax_logprobs_alone_and_cut() -> None:
     assert done_a == done_l and rows_a == rows_l and "logprobs" in steps_a
 
 
-def test_no_device_mtp_lanes_argmax_logprobs_capability_switch(monkeypatch) -> None:
+def test_no_device_mtp_lanes_argmax_logprobs_capability() -> None:
     adapter, _, _ = make_adapter(2)
     assert adapter.model_capabilities.get("spec_argmax_logprobs") is True
-    monkeypatch.setenv("QWEN38_VLLM_MTP_ARGMAX_LOGPROBS", "0")
-    adapter, _, _ = make_adapter(2)
-    assert not adapter.model_capabilities.get("spec_argmax_logprobs")
-    with pytest.raises(vllm_adapter.Qwen38VLLMError, match="spec_logprobs"):
+    with pytest.raises(vllm_adapter.Qwen38VLLMError, match="spec_logprobs"):  # ids verifies only
         adapter.decode_forward(
             tokens=torch.zeros((2, K + 1), dtype=torch.int32),
             start_pos=torch.zeros((2, K + 1), dtype=torch.int32),
             num_valid_drafts=torch.zeros(2, dtype=torch.int32),
-            spec_mode="argmax_ids",
+            spec_mode="logits",
             spec_logprobs=1,
         )

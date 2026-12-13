@@ -1402,8 +1402,6 @@ class Qwen38BatchForCausalLM(Qwen38ForCausalLM):
         if self.warmed:
             return
         super().warmup_model_decode(max_batch_size=1)
-        if self.settings is not None and not self.settings.warmup_smoke:
-            return
         started = time.perf_counter()
         lanes, sequence = self.lanes, self.sequence
         prompt = [1000 + (index * 7919) % 50000 for index in range(41)]

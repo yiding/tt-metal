@@ -24,9 +24,8 @@ generic, verify and draft states and its own captured B=1 pass-loop traces.
   vLLM does for spec decode); ``propose_draft_tokens`` then runs each lane's tail with that verdict (``count - 1``
   drafts accepted, then the committed token: the split decision written, the tail and the split draft) and offers
   the new drafts at once. A logprobs request therefore speculates like any other; its tokens are the verify form's.
-* **id verifies with logprobs** (D14, default on; ``QWEN38_VLLM_MTP_ARGMAX_LOGPROBS=0``: off, every logprobs step
-  the ``logits`` verify above): the class declares ``spec_argmax_logprobs``, so a step whose rows are all greedy and
-  need the logits only for logprobs stays an ``argmax_ids`` verify with ``spec_logprobs`` (the step's
+* **id verifies with logprobs** (D14): the class declares ``spec_argmax_logprobs``, so a step whose rows are all
+  greedy and need the logits only for logprobs stays an ``argmax_ids`` verify with ``spec_logprobs`` (the step's
   ``max_num_logprobs``). The lanes run the batch head, write the head's own greedy decisions (the decisions vLLM's
   greedy walk takes on the same rows) and enqueue the tail and the draft at once; under them the host reads the
   head's logits rows on the second queue and computes every verify column's logprobs with vLLM's own
@@ -65,7 +64,6 @@ prefill returns each row's rope delta; a decode checks vLLM's per-row deltas aga
 from __future__ import annotations
 
 import logging
-import os
 import time
 from collections import Counter
 from dataclasses import dataclass, field
@@ -115,8 +113,6 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.early_pass import (
 from models.demos.blackhole.qwen38_flash_next.ttnn import mtp_v2
 
 logger = logging.getLogger("vllm.qwen38_flash_next.mtp_batch")
-
-MTP_ROWS_DUMP_ENV = "QWEN38_D15_MTP_ROWS_DUMP"  # D15 diagnostic: a directory for the MTP layer's KV rows at release
 
 BOOTSTRAP_DRAFT_TOKEN = 0  # the chat session's MTP_BOOTSTRAP_DRAFT_TOKEN: a restart pass's placeholder drafts
 
@@ -856,8 +852,7 @@ class Qwen38MTPBatchForCausalLM(Qwen38ForCausalLM):
         if self.early_next_pass:
             self.model_capabilities = {**self.model_capabilities, "supports_early_next_pass": True}
         # Sampled rows (top_k in [1, 32]) are the server's host loop and the host-decided split verify, as at B=1.
-        if self.settings is None or self.settings.device_sampler:
-            self.model_capabilities["max_device_top_k"] = MAX_TOP_K
+        self.model_capabilities["max_device_top_k"] = MAX_TOP_K
         self.counters = {
             "host_steps": 0,
             "ordinary_steps": 0,
@@ -870,9 +865,8 @@ class Qwen38MTPBatchForCausalLM(Qwen38ForCausalLM):
             "logprob_argmax_mismatch": 0,  # columns whose device argmax differs from the host's (must stay 0)
             "logprob_under_tail_ms": 0.0,
         }
-        # D14: answer the logprobs of an all-greedy verify with its ids (default on)
-        if os.environ.get("QWEN38_VLLM_MTP_ARGMAX_LOGPROBS", "1") != "0":
-            self.model_capabilities["spec_argmax_logprobs"] = True
+        # D14: answer the logprobs of an all-greedy verify with its ids
+        self.model_capabilities["spec_argmax_logprobs"] = True
         self.head_logits_checked = False
         # Paged: the request the chain last prefilled (its lane owner) and its blocks; the chain's prefix may be
         # reused while that request lives, or after it while no lane has been handed one of its blocks (W14b's rule).
@@ -1689,8 +1683,6 @@ class Qwen38MTPBatchForCausalLM(Qwen38ForCausalLM):
         if self.warmed:
             return
         super().warmup_model_decode(max_batch_size=1)
-        if self.settings is not None and not self.settings.warmup_smoke:
-            return
         from models.demos.blackhole.qwen38_flash_next.tools.qwen38_vllm import WARMUP_PROMPT_TOKEN_IDS
 
         started = time.perf_counter()
@@ -1730,9 +1722,6 @@ class Qwen38MTPBatchForCausalLM(Qwen38ForCausalLM):
         logger.info("qwen38 MTP lanes warmup: %.2f s", time.perf_counter() - started)
 
     def release_request(self, slot: int) -> None:
-        dump = os.environ.get(MTP_ROWS_DUMP_ENV)
-        if dump:
-            self._dump_mtp_rows(int(slot), dump)
         owner = self.lanes.release(int(slot))  # D42: drains a prelaunched batch pass first
         if self.early:
             logger.info("qwen38 early next pass (lanes): %s", dict(sorted(self.early.items())))
@@ -1766,35 +1755,6 @@ class Qwen38MTPBatchForCausalLM(Qwen38ForCausalLM):
             twins = mtp_v2.sampled_head_counts()  # D39: cumulative sampled-draft head passes (only once any ran)
             if any(twins.values()):
                 logger.info("qwen38 MTP sampled-draft head passes (cumulative): %s", twins)
-
-    def _dump_mtp_rows(self, slot: int, out_dir: str) -> None:
-        """D15 diagnostic: the MTP layer's paged KV rows around the request's first decode position (its prompt end),
-        read from the pool through the lane's blocks, saved to ``out_dir`` (a debugging aid: a whole-pool readback)."""
-
-        from pathlib import Path
-
-        import ttnn
-
-        owner = self.lanes.owner_of(slot)
-        if owner is None or not self.paged:
-            return
-        lane = self.lanes.ext.lane(owner.lane)
-        kv = lane.mtp.verify.alignment.generic_state.attention.packed_kv_cache
-        blocks = self.lanes.ext.lane_blocks(owner.lane)
-        page = self.lanes.paging.page_size
-        start = int(owner.prompt_tokens)
-        positions = list(range(max(0, start - 4), start + 12))
-        pool_rows = [blocks[p // page] * page + p % page for p in positions if p // page < len(blocks)]
-        shards = [ttnn.to_torch(shard) for shard in ttnn.get_device_tensors(kv)]
-        rows = torch.stack([shard.reshape(-1, shard.shape[-1])[pool_rows] for shard in shards])
-        path = Path(out_dir) / f"mtp_rows_slot{slot}_lane{owner.lane}_p{start}_{time.time_ns()}.pt"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        torch.save(
-            {"slot": slot, "lane": owner.lane, "prompt_tokens": start, "positions": positions, "rows": rows,
-             "committed": list(owner.driver.session.committed[:start + 16])},
-            path,
-        )  # fmt: skip
-        logger.info("qwen38 D15 MTP rows of slot %d (lane %d, P %d) -> %s", slot, owner.lane, start, path)
 
     def release_persistent_capture(self) -> None:
         if self.closed:

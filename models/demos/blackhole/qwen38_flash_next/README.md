@@ -153,8 +153,7 @@ optional. With MTP on:
   (logprobs or not) instead takes the device's own greedy decisions and answers the logprobs alongside the ids: the
   tail and draft run at once, and under them the host reads the head's logits and computes the committed columns'
   logprobs with vLLM's sampler (`spec_argmax_logprobs`; tokens and logprobs bitwise those of the `logits` path, about
-  9 ms a pass less at B=2; `QWEN38_VLLM_MTP_ARGMAX_LOGPROBS=0` turns it off). Grammars and token filters stay refused
-  with MTP at `--max-num-seqs` > 1.
+  9 ms a pass less at B=2). Grammars and token filters stay refused with MTP at `--max-num-seqs` > 1.
   A step that runs every lane's split head before the tails (a lane's first verify after an admission, in the
   `logits` path or the logprobs fallback) would overwrite a later lane's head roots with an earlier lane's trace
   scratch if they were allocated inside the head's capture, so the lanes allocate them before any capture (D15,

@@ -1010,28 +1010,22 @@ def test_no_device_settings_from_the_environment(tmp_path) -> None:
     assert settings.allocated_context == 32768
     assert settings.cache_label == f"c32768-p150-x2-tp{TP_SIZE}"
     assert settings.cache_root == Path(vllm_adapter.DEFAULT_CACHE_ROOT)
-    assert (settings.verify_route, settings.prefix_reuse, settings.device_sampler, settings.warmup_smoke) == (
-        True,
-        True,
-        True,
-        True,
-    )
+    assert settings.verify_route is True
     assert not hasattr(settings, "command_queues")  # V5: two queues, no override
     environ = {
         vllm_adapter.CACHE_ROOT_VARIABLE: "/caches",
         vllm_adapter.VERIFY_ROUTE_VARIABLE: "0",
-        vllm_adapter.PREFIX_REUSE_VARIABLE: "0",
         vllm_adapter.HARDWARE_PROFILE_VARIABLE: "p150-x2-tp1",
     }
     other = vllm_adapter.Qwen38VLLMSettings.from_env(config, 40000, environ=environ)
     assert other.allocated_context == 65536 and other.cache_label == "c65536-p150-x2-tp1"
-    assert (other.verify_route, other.prefix_reuse) == (False, False)
+    assert other.verify_route is False
 
 
 @pytest.mark.parametrize(
     "environ, message",
     [
-        ({vllm_adapter.PREFIX_REUSE_VARIABLE: "yes"}, "0 or 1"),
+        ({vllm_adapter.VERIFY_ROUTE_VARIABLE: "yes"}, "0 or 1"),
         ({vllm_adapter.CHECKPOINT_VARIABLE: "/nonexistent/checkpoint"}, "local directory"),
     ],
 )

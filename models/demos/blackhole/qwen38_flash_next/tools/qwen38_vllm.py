@@ -109,9 +109,6 @@ DEFAULT_CACHE_ROOT = "/data/models/qwen38-cache"
 CACHE_LABEL_VARIABLE = "QWEN38_CACHE_LABEL"  # default c<allocated context>-<hardware profile>, the server's caches
 HARDWARE_PROFILE_VARIABLE = "QWEN38_HARDWARE_PROFILE"  # default p150-x2-tp<TP>
 VERIFY_ROUTE_VARIABLE = "QWEN38_VLLM_VERIFY_ROUTE"  # 1 (default): the mesh's physical order must be the profile route
-PREFIX_REUSE_VARIABLE = "QWEN38_VLLM_PREFIX_REUSE"  # 1 (default): meet a continuation from the device state
-DEVICE_SAMPLER_VARIABLE = "QWEN38_VLLM_DEVICE_SAMPLER"  # 1 (default): the chain's device sampler (the server's form)
-WARMUP_SMOKE_VARIABLE = "QWEN38_VLLM_WARMUP_SMOKE"  # 1 (default): one short prefill + decode at warmup
 # U21: the streamed prefill's cutoff (rows; 0: always stream), the chat server's knob; default 1024 / 512 (pipeline off)
 STREAM_MIN_ROWS_VARIABLE = "QWEN38_STREAM_MIN_ROWS"
 # The plugin option that opens the mesh with two command queues (plugin bookmark q38fn/cq2, 6779c741):
@@ -218,9 +215,6 @@ class Qwen38VLLMSettings:
     hardware_profile: str
     allocated_context: int
     verify_route: bool
-    prefix_reuse: bool
-    device_sampler: bool
-    warmup_smoke: bool
     stream_min_rows: int | None = None  # None: the chain's default (QWEN38_STREAM_MIN_ROWS unset)
 
     @classmethod
@@ -252,9 +246,6 @@ class Qwen38VLLMSettings:
             hardware_profile=profile,
             allocated_context=allocated_context,
             verify_route=_flag(environ, VERIFY_ROUTE_VARIABLE, True),
-            prefix_reuse=_flag(environ, PREFIX_REUSE_VARIABLE, True),
-            device_sampler=_flag(environ, DEVICE_SAMPLER_VARIABLE, True),
-            warmup_smoke=_flag(environ, WARMUP_SMOKE_VARIABLE, True),
             stream_min_rows=stream_min_rows if stream_min_rows != "" else None,
         )
 
@@ -270,7 +261,7 @@ class Qwen38VLLMSettings:
             allocated_context=self.allocated_context,
             prefill_mode="chunked",
             sampling=True,
-            device_sampler=self.device_sampler and mtp is None,
+            device_sampler=mtp is None,
             mtp=mtp,
             command_queues=command_queues,
             stream_min_rows=self.stream_min_rows,
@@ -2042,7 +2033,7 @@ class Qwen38ForCausalLM:
         self.mesh_record = dict(mesh_record or {})
         self.model_capabilities = dict(type(self).model_capabilities)
         if getattr(getattr(sequence.chain, "sampling", None), "sampler", None) is None:
-            # no device sampler on this chain (QWEN38_VLLM_DEVICE_SAMPLER=0): sampled rows stay on the host
+            # no device sampler on this chain (an MTP chain; its adapter routes them): sampled rows stay on the host
             self.model_capabilities["max_device_top_k"] = 0
         if sampling_step.device_penalties_from_env():
             self.model_capabilities["device_penalties"] = list(DEVICE_PENALTIES)
@@ -2281,7 +2272,6 @@ class Qwen38ForCausalLM:
         )
         sequence = Qwen38VLLMSequence(
             session,
-            prefix_reuse=settings.prefix_reuse,
             prefix_store=prefix_stores[0] if prefix_stores else None,
             pool_exclusive=lanes is None,
         )
@@ -2713,8 +2703,6 @@ class Qwen38ForCausalLM:
         if self.warmed:
             return
         self.warmed = True
-        if self.settings is not None and not self.settings.warmup_smoke:
-            return
         started = time.perf_counter()
         sequence = self.sequence
         residue = sequence.prefill(WARMUP_PROMPT_TOKEN_IDS)

@@ -180,24 +180,17 @@ def write_fused(module, block_output, state):
     return output
 
 
-ROWS_ENV = "QWEN38_GR_WRITE_ROWS"
-
-
-def rows_form_enabled(environ=None) -> bool:
-    """The rows form (more than one tile row) serves unless ``QWEN38_GR_WRITE_ROWS=0`` (then those keep the chain)."""
-
-    environ = os.environ if environ is None else environ
-    return environ.get(ROWS_ENV, "1") != "0"
+ROWS_FORM = True  # the rows form (more than one tile row) serves; False keeps those on the chain (tests flip it)
 
 
 def write_rows_fused(module, block_rows, state):
     """``Qwen38TTNNGatedResidual.write_rows`` on the fused program: one tile row, or whole tile rows (the 128-row chunk
-    and the prefill slabs) unless ``QWEN38_GR_WRITE_ROWS=0``; anything else keeps the chain."""
+    and the prefill slabs) while ``ROWS_FORM`` holds; anything else keeps the chain."""
 
     from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import TensorPlacement
 
     rows = int(state.residual.shape[2])
-    if rows > fp.TILE and (rows % fp.TILE or not module.__dict__.setdefault("_gr_write_rows", rows_form_enabled())):
+    if rows > fp.TILE and (rows % fp.TILE or not ROWS_FORM):
         return type(module).write_rows(module, block_rows, state)
     module.mesh_contract.validate_tensor(state.injection, placement=TensorPlacement.REPLICATED)
     output = gr_write(block_rows, state.residual, state.injection)

@@ -55,7 +55,6 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.gdn import (
 from models.demos.blackhole.qwen38_flash_next.ttnn.gr import (
     Qwen38TTNNGatedResidual,
     block_rows_shape,
-    fused_write_read,
     residual_rows_shape,
 )
 from models.demos.blackhole.qwen38_flash_next.ttnn.moe import (
@@ -904,12 +903,7 @@ class Qwen38TTNNDecoderLayer:
         self._validate_block(attention_hidden, label="attention output")
 
         observe("before-attention-gr-write")
-        # D4: the write and the MLP read's front as one program where it serves (gr.fused_write_read)
-        pair = fused_write_read(self.attention_gr, self.mlp_gr, attention_hidden, attention_gr_state)
-        if pair is None:
-            residual = self.attention_gr.write(attention_hidden, attention_gr_state)
-        else:
-            residual, mlp_input, mlp_gr_state = pair
+        residual = self.attention_gr.write(attention_hidden, attention_gr_state)
         observe("after-attention-gr-write")
         _deallocate_unique(
             attention_hidden,
@@ -919,8 +913,7 @@ class Qwen38TTNNDecoderLayer:
         self._validate_residual(residual, label="post-attention residual")
 
         observe("before-mlp-gr-read")
-        if pair is None:
-            mlp_input, mlp_gr_state = self.mlp_gr.read(residual)
+        mlp_input, mlp_gr_state = self.mlp_gr.read(residual)
         observe("after-mlp-gr-read")
         self._validate_block(mlp_input, label="MLP GR read")
 
@@ -2040,12 +2033,7 @@ class Qwen38TTNNDecoderLayer:
         _deallocate_unique(attention_input)
         self._validate_rows(attention_hidden, block_shape, label="lane attention output")
 
-        # D4: the write and the MLP read's front as one program where it serves (gr.fused_write_read)
-        pair = fused_write_read(self.attention_gr, self.mlp_gr, attention_hidden, attention_gr_state)
-        if pair is None:
-            residual = self.attention_gr.write_rows(attention_hidden, attention_gr_state)
-        else:
-            residual, mlp_input, mlp_gr_state = pair
+        residual = self.attention_gr.write_rows(attention_hidden, attention_gr_state)
         _deallocate_unique(
             None if persistent_hidden else attention_hidden,
             attention_gr_state.residual,
@@ -2053,8 +2041,7 @@ class Qwen38TTNNDecoderLayer:
         )
         self._validate_rows(residual, residual_shape, label="lane post-attention residual rows")
 
-        if pair is None:
-            mlp_input, mlp_gr_state = self.mlp_gr.read_rows(residual, flat_views=True)
+        mlp_input, mlp_gr_state = self.mlp_gr.read_rows(residual, flat_views=True)
         self._validate_rows(mlp_input, block_shape, label="lane MLP GR read")
         with self.expert_streamer.layer(self.layer_index, namespace=self.namespace.value) as packed_experts:
             if not isinstance(packed_experts, tuple) or len(packed_experts) != 2:

@@ -68,24 +68,10 @@ SPLIT_WIDTH, SPLIT_HEIGHT = gr_read.DOWN_COLUMNS, 2
 CB_REMOTE = 15  # the fold worker's landing CB for the other branches' scaled partials (fp32, branches - 1)
 PROD_READY = 7  # program-local semaphore on the fold workers: the other branches' products landed
 RESIDUAL_BATCH = 8  # residual tiles per read barrier on the norm cores
-# D4 gr_write_front: the previous GR's write (ttnn/fused/gr_write's reader and compute, verbatim) on write cores of the
-# same program, each unit's new residual tile NoC-written into its branch's norm core (CB 0) as well as to DRAM.
-WRITE_LAND_WRITER = fp.kernel_source(NAME, "write_land_writer.cpp")
-WRITE_LAND_READER = fp.kernel_source(NAME, "write_land_reader.cpp")  # gr_write's staged reader, reads batched
-KERNELS.update({"write_land_writer": WRITE_LAND_WRITER, "write_land_reader": WRITE_LAND_READER})
-# logical x0, y0, width, height: one core per local hidden column (5 x 8 = 40 at the first model, 4 x 8 at the second),
-# clear of the front (x < SPLIT_WIDTH <= 6, row 8, the transports at x 6 / 7 of row 0)
-WRITE_CORES = (6, 1, gr_read.HIDDEN_TILES // 8, 8)
-if SPLIT and (SPLIT_WIDTH * SPLIT_HEIGHT != gr_read.PARTIAL_TILES or gr_read.HIDDEN_TILES % 8 or SPLIT_WIDTH > 6):
+if SPLIT and SPLIT_WIDTH * SPLIT_HEIGHT != gr_read.PARTIAL_TILES:
     raise ValueError(
-        f"gr_recip_last layout: {gr_read.PARTIAL_TILES} partial tiles on {SPLIT_WIDTH} x {SPLIT_HEIGHT} workers a "
-        f"branch, {gr_read.HIDDEN_TILES} local hidden tiles on 8-row write columns"
+        f"gr_recip_last layout: {gr_read.PARTIAL_TILES} partial tiles on {SPLIT_WIDTH} x {SPLIT_HEIGHT} workers a branch"
     )
-WRITE_UNITS_PER_CORE = 4  # one hidden column, all four branches (gr_write's unit order)
-RESIDUAL_LANDED = 8  # program semaphore on the norm cores: the new residual tiles landed (one per tile)
-# the write cores' CBs: gr_write's (named compile-time args, so its kernels run unchanged) above the front's indices
-WRITE_CBS = {"cb_block": 24, "cb_res": 25, "cb_coef": 26, "cb_upd": 27, "cb_out": 28}
-WRITE_CB_INJECTION = 29
 
 
 def _mcast_reader2(cores, streams, runtime, *, recv, recv2, zero_cb=gr_read.NONE_CB):
@@ -140,128 +126,6 @@ def stats_recip_down_gather(residual, norm_scale, down_inject, *, links: int | N
     )
     fp.run_program([residual, norm_scale, down_inject, gathered_stats, normalized, gathered], program, meta=meta)
     return gathered_stats, normalized, gathered
-
-
-def write_stats_recip_down_gather(
-    block_output, old_residual, injection, new_residual, norm_scale, down_inject, *, links=None
-):
-    """D4 gr_write_front: the previous GR's write ``new_residual = old_residual + bf16(block_output * injection)``
-    (``ttnn/fused/gr_write``'s kernels, bitwise its program) and the front on ``new_residual`` as ONE program (TP2's
-    split front only): the write cores hand each new residual tile to its norm core over the NoC as they write it to
-    ``new_residual`` (pre-allocated, DRAM). Returns ``(gathered_stats, normalized', gathered_partials)``."""
-
-    from .. import gr_write as gw
-
-    if not SPLIT:
-        raise RuntimeError("gr_write_front runs on TP2's split front only")
-    rows = gw.rows_of(block_output, old_residual, injection)
-    if rows > fp.TILE:
-        raise ValueError(f"gr_write_front takes one tile row, got {rows} rows")
-    gw._expect(new_residual, tuple(int(v) for v in old_residual.shape), "new residual")
-    gr_read._expect(
-        norm_scale, (1, gr_read.BRANCHES, fp.TILE, gr_read.LOCAL_HIDDEN), gr_read.FP32, "GR norm_scale rows"
-    )
-    gr_read._expect(down_inject, (1, 1, gr_read.FLAT_WIDTH, gr_read.PARTIAL_WIDTH), gr_read.BF16, "GR down_inject")
-    mesh = new_residual.device()
-    transports = gr_fold.TRANSPORT["partials"]
-    links = min(len(transports), gr_fold.line(mesh).links) if links is None else links
-    gathered_stats = fp.allocate((1, gr_read.BRANCHES, rows, fp.TILE * TP_SIZE), gr_read.BF16, ttnn.TILE_LAYOUT, mesh)
-    normalized = fp.allocate(
-        (1, 1, rows, gr_read.FLAT_WIDTH), gr_read.BF16, ttnn.TILE_LAYOUT, mesh, gr_read.gate_input_memory("normalized")
-    )
-    gathered = fp.allocate(
-        (TP_SIZE, 1, rows, gr_read.PARTIAL_WIDTH),
-        gr_read.FP32,
-        ttnn.TILE_LAYOUT,
-        mesh,
-        gr_read.gate_input_memory("partials"),
-    )
-    program = _split_program(
-        new_residual,
-        norm_scale,
-        down_inject,
-        gathered_stats,
-        normalized,
-        gathered,
-        links,
-        write=(block_output, old_residual, injection, new_residual),
-    )
-    meta = fp.program_meta(
-        NAME,
-        "write_stats_recip_down_gather",
-        outputs=((new_residual, old_residual), (gathered_stats, None), (normalized, 3), (gathered, None)),
-    )
-    io = [block_output, old_residual, injection, norm_scale, down_inject, new_residual, gathered_stats, normalized]
-    fp.run_program([*io, gathered], program, meta=meta)
-    return gathered_stats, normalized, gathered
-
-
-WRITE_FRONT_ENV = "QWEN38_GR_WRITE_FRONT"
-
-
-def write_front_enabled(environ=None) -> bool:
-    """``QWEN38_GR_WRITE_FRONT=1`` runs the write and the read's front as one program at TP2 (default off: two).
-
-    Off by default because it is not faster: bitwise the two programs, but on TP2 p150 x2 the one program takes
-    ~35 us against gr_write 8.5 + the front 23-24.5 (D4 profile, lab note "q38fn d4 gr gdn step"). The write runs on
-    the 40 cores the front leaves free (4 units each, against gr_write's 110 cores) with its DRAM reads behind the
-    front's weight streams, and the front's critical path (stats gather, recip, down, partials gather) barely shortens
-    without the residual read."""
-
-    import os
-
-    value = (os.environ if environ is None else environ).get(WRITE_FRONT_ENV, "0").strip().lower()
-    if value in ("1", "on", "true", "yes", ""):
-        return True
-    if value in ("0", "off", "false", "no"):
-        return False
-    raise ValueError(f"{WRITE_FRONT_ENV} must be 0 or 1, got {value!r}")
-
-
-def write_read_admits(write_module, read_module, block_output, state) -> bool:
-    """Whether :func:`gr_write_read` serves this write + read pair: TP2's split front, the switch on, the write
-    module on ``gr_write`` and the read module on this front, and one tile row of residual."""
-
-    if not (SPLIT and write_front_enabled()):
-        return False
-    from .. import gr_write as gw
-
-    if getattr(write_module, "_write_fused", None) is not gw.gr_write:
-        return False
-    if getattr(read_module, "_read_fused", None) is not gr_read_recip_last:
-        return False
-    residual = state.residual
-    shape, padded = tuple(residual.shape), tuple(residual.padded_shape)
-    return len(shape) == 4 and 1 <= shape[2] <= fp.TILE and padded[2] == fp.TILE and fp.is_row_tile(block_output)
-
-
-def gr_write_read(write_module, read_module, block_output, state):
-    """``write_module.write(block_output, state)`` then ``read_module.read`` of the written residual, the write and
-    the read's front as one program (:func:`write_stats_recip_down_gather`), then ``low_rank_gate``. Returns
-    ``(residual, block_input, read_state)``, bitwise the two calls'."""
-
-    from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import TensorPlacement
-
-    write_module.mesh_contract.validate_tensor(state.injection, placement=TensorPlacement.REPLICATED)
-    write_module.mesh_contract.validate_tensor(state.residual, placement=TensorPlacement.HIDDEN_SHARDED, shard_dim=3)
-    residual = fp.allocate(
-        tuple(int(v) for v in state.residual.shape),
-        ttnn.bfloat16,
-        ttnn.TILE_LAYOUT,
-        state.residual.device(),
-        ttnn.DRAM_MEMORY_CONFIG,
-    )
-    residual.update_tensor_topology(state.residual.tensor_topology())
-
-    def front(_residual, gamma_rows, down_inject):
-        gathered_stats, normalized, gathered_partials = write_stats_recip_down_gather(
-            block_output, state.residual, state.injection, residual, gamma_rows, down_inject
-        )
-        ttnn.deallocate(gathered_stats)
-        return normalized, gathered_partials
-
-    block_input, read_state = gr_read.gr_read_fused(read_module, residual, read_front=front)
-    return residual, block_input, read_state
 
 
 def _program(residual, norm_scale, down_inject, gathered_stats, normalized, gathered, links):
@@ -481,80 +345,7 @@ def _range_set(x0, y0, x1, y1) -> ttnn.CoreRangeSet:
     return ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(x0, y0), ttnn.CoreCoord(x1, y1))])
 
 
-def _write_cores(mesh, units: int):
-    """The gr_write_front write cores (``WRITE_CORES``), one per ``WRITE_UNITS_PER_CORE`` units, x-major."""
-
-    x0, y0, width, height = WRITE_CORES
-    grid = mesh.compute_with_storage_grid_size()
-    if grid.x < x0 + width or grid.y < y0 + height or width * height * WRITE_UNITS_PER_CORE != units:
-        raise RuntimeError(f"compute grid {grid.x}x{grid.y} cannot hold gr_write_front's {units} write units")
-    return [ttnn.CoreCoord(x, y) for x in range(x0, x0 + width) for y in range(y0, y0 + height)]
-
-
-def _write_kernels(mesh, write, producers):
-    """The write cores' three kernels: ``write_land_reader.cpp`` (gr_write's staged reader with every unit's reads
-    behind one barrier), gr_write's compute (named CB ids remapped to ``WRITE_CBS``) and ``write_land_writer.cpp``
-    (every unit's writes behind one barrier); returns (cores, core set, kernels, cbs)."""
-
-    from .. import gr_write as gw
-
-    block_output, old_residual, injection, new_residual = write
-    units = gw.UNITS
-    cores = _write_cores(mesh, units)
-    core_set = gr_read._core_set(cores)
-    noc = gr_read.noc_map(mesh)
-    norm_xy = [v for c in producers for v in noc[(c.x, c.y)]]
-    named = dict(WRITE_CBS, hidden_tiles=gw.HIDDEN_TILES, branches=gw.BRANCHES)
-    tile_bytes = fp.TILE_BYTES[ttnn.bfloat16]
-    # every unit's pages at once: the reader issues all its reads behind one barrier, the writer all its writes
-    pages = WRITE_UNITS_PER_CORE
-    cbs = [fp.cb_descriptor(index, ttnn.bfloat16, tile_bytes, pages, core_set) for index in WRITE_CBS.values()]
-    cbs.append(fp.cb_descriptor(WRITE_CB_INJECTION, ttnn.bfloat16, tile_bytes, 1, core_set))
-    work = [(core, w * WRITE_UNITS_PER_CORE) for w, core in enumerate(cores)]
-    reader = fp.reader_kernel(
-        WRITE_LAND_READER,
-        core_set,
-        fp.accessor_args(block_output) + fp.accessor_args(old_residual) + fp.accessor_args(injection),
-        [
-            (
-                core,
-                [
-                    block_output.buffer_address(),
-                    old_residual.buffer_address(),
-                    injection.buffer_address(),
-                    first,
-                    WRITE_UNITS_PER_CORE,
-                ],
-            )
-            for core, first in work
-        ],
-        named=dict(named, cb_injection=WRITE_CB_INJECTION),
-    )
-    compute = fp.compute_kernel(
-        gw.KERNELS["compute"],
-        core_set,
-        [],
-        [(core, [WRITE_UNITS_PER_CORE]) for core, _ in work],
-        named=dict(named),
-        fp32_dest=False,
-    )
-    writer = fp.writer_kernel(
-        WRITE_LAND_WRITER,
-        core_set,
-        fp.accessor_args(new_residual),
-        [(core, [new_residual.buffer_address(), first, WRITE_UNITS_PER_CORE, *norm_xy]) for core, first in work],
-        named={
-            "cb_out": WRITE_CBS["cb_out"],
-            "cb_land": 0,
-            "hidden_tiles": gw.HIDDEN_TILES,
-            "branches": gw.BRANCHES,
-            "land_semaphore": RESIDUAL_LANDED,
-        },
-    )
-    return cores, core_set, [reader, compute, writer], cbs
-
-
-def _split_program(residual, norm_scale, down_inject, gathered_stats, normalized, gathered, links, write=None):
+def _split_program(residual, norm_scale, down_inject, gathered_stats, normalized, gathered, links):
     """TP2's layout: the down projection split by branch over 4 x 12 workers (one per branch and output column tile:
     a quarter of the K rows, the weight column and the matmul each), the branch-0 worker of a column folding the four
     scaled partials in branch order; the norm cores read the residual and gamma on their BRISC's NoC (the workers'
@@ -563,11 +354,7 @@ def _split_program(residual, norm_scale, down_inject, gathered_stats, normalized
     The arithmetic is the 12-worker program's tile for tile, so the outputs are bitwise equal: each branch's dest
     tile accumulates the same K tiles in the same order, the scale and the fold are the same LLK calls on the same
     fp32 tiles, and u = x * gamma/4 broadcasts gamma's row 0 over rows that are equal (mul_tiles_bcast_rows). Only
-    the placement and the transfers change.
-
-    ``write`` (D4, gr_write_front): ``(block_output, old_residual, injection, new_residual)``, the previous GR's write
-    on write cores of this program (``_write_kernels``); ``residual`` is then the new residual, which the norm cores
-    receive from the write cores instead of reading it."""
+    the placement and the transfers change."""
 
     mesh = residual.device()
     transports = gr_fold.TRANSPORT["partials"][:links]
@@ -588,15 +375,6 @@ def _split_program(residual, norm_scale, down_inject, gathered_stats, normalized
     pw_set = w_set.merge(p_set)
     ps_set = gr_read._core_set(producers + list(transports))
     ft_set = f_set.merge(gr_read._core_set(list(transports)))
-    if write is not None:
-        write_cores, write_set, write_kernels, write_cbs = _write_kernels(mesh, write, producers)
-        if any(c in transports or c in producers for c in write_cores) or any(
-            c in ws for ws in branch_workers for c in write_cores
-        ):
-            raise RuntimeError("gr_write_front's write cores overlap the front's cores")
-        land_set = p_set.merge(write_set)  # CB 0 / RESIDUAL_LANDED: one address on the norm and write cores
-    else:
-        write_kernels, write_cbs, land_set = [], [], p_set
     T_BF16, T_FP32 = gr_read.TILE_BF16, gr_read.TILE_FP32
     BF16, FP32 = gr_read.BF16, gr_read.FP32
     # Addresses in list order (one per CB over its cores, above every CB already placed on any of them): first the
@@ -607,7 +385,7 @@ def _split_program(residual, norm_scale, down_inject, gathered_stats, normalized
         (gr_fold.PARTIALS_SCRATCH_CB, FP32, T_FP32, PT, ft_set),
         (CB_IN0, BF16, T_BF16, HT, pw_set),  # the branch's u row lands here
         (CB_RECIP_W, FP32, T_FP32, 1, pw_set),  # the branch's recip tile lands here
-        (0, BF16, T_BF16, HT, land_set),  # gr_write_front: the write cores' tiles land here
+        (0, BF16, T_BF16, HT, p_set),
         (1, BF16, T_BF16, ST, p_set),
         (2, BF16, T_BF16, 1, p_set),
         (3, BF16, T_BF16, 1, p_set),
@@ -628,7 +406,7 @@ def _split_program(residual, norm_scale, down_inject, gathered_stats, normalized
         (CB_ZERO, FP32, T_FP32, 1, f_set),
         (CB_OUT, FP32, T_FP32, 1, f_set),
     ]
-    cbs = [fp.cb_descriptor(*spec) for spec in cb_specs] + write_cbs
+    cbs = [fp.cb_descriptor(*spec) for spec in cb_specs]
     # the norm core's reader: the constants, then the gathered stats once the stats transport and the core's own
     # writer signalled (the gate: links + 1); the residual and gamma come through the core's writer (norm_writer.cpp)
     reader = gr_read._reader(
@@ -727,7 +505,6 @@ def _split_program(residual, norm_scale, down_inject, gathered_stats, normalized
             + [gr_fold.FRONT_STATS_READY, 0, 4]
             + accessors,
             runtime,
-            defines=[("GR_RESIDUAL_LANDS", str(RESIDUAL_LANDED))] if write is not None else (),
         )
         # the fold workers' writer: the partial tile into transport core (t % links)'s partials scratch slot t // links
         # and the device's own page 12 * rank + t
@@ -754,7 +531,6 @@ def _split_program(residual, norm_scale, down_inject, gathered_stats, normalized
             branch_compute(s_set, False),
             writer,
             senders,
-            *write_kernels,
         ]
 
     semaphores = (
@@ -766,7 +542,6 @@ def _split_program(residual, norm_scale, down_inject, gathered_stats, normalized
             fp.semaphore_descriptor(RECIP_READY, pw_set),
             fp.semaphore_descriptor(PROD_READY, w_set),
         ]
-        + ([fp.semaphore_descriptor(RESIDUAL_LANDED, land_set)] if write is not None else [])
     )
     phases = [
         gr_fold.Transport(

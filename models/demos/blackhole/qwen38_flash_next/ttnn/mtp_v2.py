@@ -26,7 +26,6 @@ from ttnn.tools.trace_allocation_tracker import corruptible_allocation_scope
 
 import ttnn
 from models.demos.blackhole.qwen38_flash_next import vision_splice
-from models.demos.blackhole.qwen38_flash_next.ttnn.gr import fused_write_read
 from models.demos.blackhole.qwen38_flash_next.ttnn import gdn as gdn_module
 from models.demos.blackhole.qwen38_flash_next.ttnn import qsa as qsa_module
 from models.demos.blackhole.qwen38_flash_next.ttnn import qsa_paged
@@ -1238,17 +1237,11 @@ def _forward_layer_verify(
     if _shape(attention_hidden) != BLOCK_ROWS_SHAPE:
         raise RuntimeError(f"verify attention output has shape {_shape(attention_hidden)}, expected {BLOCK_ROWS_SHAPE}")
 
-    # D4: the write and the MLP read's front as one program where it serves (gr.fused_write_read)
-    pair = fused_write_read(layer.attention_gr, layer.mlp_gr, attention_hidden, attention_gr_state)
-    if pair is None:
-        residual = layer.attention_gr.write_rows(attention_hidden, attention_gr_state)
-    else:
-        residual, mlp_input, mlp_gr_state = pair
+    residual = layer.attention_gr.write_rows(attention_hidden, attention_gr_state)
     # residual_owner owns the buffer the GR state's residual reads (the PLE layer's pad result is a view of it).
     _deallocate(attention_owner, residual_owner, attention_gr_state.injection)
 
-    if pair is None:
-        mlp_input, mlp_gr_state = layer.mlp_gr.read_rows(residual, flat_views=True)
+    mlp_input, mlp_gr_state = layer.mlp_gr.read_rows(residual, flat_views=True)
     if layer_verify.moe_input is None:
         moe_input = mlp_input
     else:

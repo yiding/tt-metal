@@ -186,8 +186,6 @@ FIRST_MODEL_GRIDS = {
     tp: {
         **_FIRST_GRIDS,
         "ttnn.fused.ple:CONV_LANES_BLOCKS": blocks,
-        # the write-front cores (TP2's; 5 x 8 = the literal they replaced)
-        **({"ttnn.fused.gr_recip_last:WRITE_CORES": "tuple(6, 1, 5, 8)"} if tp == 2 else {}),
     }
     for tp, blocks in (
         (1, "tuple(1, 2, 4, 5, 10, 20, 8, 16)"),
@@ -216,7 +214,6 @@ SECOND_MODEL_GRIDS_TP2 = {
     "ttnn.fused.gr_read:LOW_RANK_CORES": "5",
     "ttnn.fused.gr_read:GATE_COLUMNS": "4",
     "ttnn.fused.gr_recip_last:SPLIT_WIDTH": "5",
-    "ttnn.fused.gr_recip_last:WRITE_CORES": "tuple(6, 1, 4, 8)",
     "ttnn.fused.moe_grouped:COLUMN_CORES": "8",
     "ttnn.fused.moe_grouped:W01_CORE_TILES": "256",
     "ttnn.fused.moe_grouped:W2_CORE_TILES": "128",

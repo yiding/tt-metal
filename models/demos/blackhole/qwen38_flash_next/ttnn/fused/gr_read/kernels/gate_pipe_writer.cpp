@@ -7,7 +7,7 @@
 // reads K tiles [k_split, k_tiles) of every weight column on this RISC's NoC straight into the weight CB's pages (the
 // CB holds all the columns, so the pages are known before the reader reserves them) and raises the local semaphore
 // `half_sem` per column; it pushes the row as soon as it lands, between the reads.  Then writes the core's block tile.
-// Compile-time args: 0 receive cb, 1 receive tiles, 2 flag semaphore id, 3 block cb, 4 weight cb, 5 k_tiles,
+// Compile-time args: 0 receive cb, 1 receive tiles, 2 flag semaphore id, 3 block cb, 4 weight cb, 5 k_tiles (GATE_K_TILES),
 //   6 branches, 7 k_split, 8 half semaphore id, 9.. two TensorAccessorArgs sets (block, up).
 // Runtime args: 0 block addr, 1 block page, 2 up addr, 3 up first page, 4 up K stride, 5 up branch stride, 6 rot.
 

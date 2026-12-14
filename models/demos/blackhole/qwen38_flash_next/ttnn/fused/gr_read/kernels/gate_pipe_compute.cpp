@@ -12,7 +12,8 @@
 // 2 normalized (bf16, branches, branch order), 3 zero (bf16, 1), 4 up (bf16), 5 gate (bf16), 6 gated (bf16, branches,
 // slot order), 16 block (bf16, 1).  Compile-time args: 0 k_tiles, 1 branches, 2-9 the cbs (low rank, weight,
 // normalized, zero, up, gate, gated, block), 10 the fp32 cb gate_compute.cpp starts the packer on (its spill cb; unused
-// here).  Runtime args: 0 rot.
+// here), 11 w_k_tiles: the weight's K tiles per column (<= k_tiles: the low-rank row's tiles past them meet zero weight
+// rows, skipped; see GATE_K_TILES).  Runtime args: 0 rot.
 
 #include <cstdint>
 
@@ -39,6 +40,8 @@ void kernel_main() {
     constexpr uint32_t c_gated = get_compile_time_arg_val(8);
     constexpr uint32_t c_out = get_compile_time_arg_val(9);
     constexpr uint32_t c_interm = get_compile_time_arg_val(10);
+    constexpr uint32_t w_k_tiles = get_compile_time_arg_val(11);
+    static_assert(w_k_tiles >= 1 && w_k_tiles <= k_tiles, "the weight's K tiles are a prefix of the low-rank row");
     const uint32_t rot = get_arg_val<uint32_t>(0);
 
     compute_kernel_hw_startup<SrcOrder::Reverse>(c_lr, c_w, c_interm);
@@ -55,9 +58,9 @@ void kernel_main() {
     auto project = [&]() {
         reconfig_data_format(c_w, c_lr);  // srcA = in1 (the weight), srcB = in0 (SrcOrder::Reverse)
         matmul_block_init(c_lr, c_w, 0, 1, 1, 1);
-        weight.wait_front(k_tiles);
+        weight.wait_front(w_k_tiles);
         tile_regs_acquire();
-        for (uint32_t kt = 0; kt < k_tiles; ++kt) {
+        for (uint32_t kt = 0; kt < w_k_tiles; ++kt) {
             matmul_block(c_lr, c_w, kt, kt, 0, 0, 1, 1, 1);
         }
         tile_regs_commit();
@@ -67,7 +70,7 @@ void kernel_main() {
         pack_tile(0, c_up);
         tile_regs_release();
         up.push_back(1);
-        weight.pop_front(k_tiles);
+        weight.pop_front(w_k_tiles);
     };
     // its bf16-dest sigmoid
     auto gate_of = [&]() {

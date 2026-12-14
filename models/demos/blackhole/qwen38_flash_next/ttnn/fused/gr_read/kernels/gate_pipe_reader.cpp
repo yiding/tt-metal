@@ -9,7 +9,7 @@
 // same CB pages, gate_pipe_writer.cpp), raising the local semaphore `half_sem` per column; the push waits for it.
 // Also generates the zero tile and reads the core's normalized tiles (one per branch, branch order) after the first
 // column.
-// Compile-time args: 0 normalized cb, 1 weight cb, 2 k_tiles, 3 branches, 4 zero cb, 5 k_split, 6 half semaphore id,
+// Compile-time args: 0 normalized cb, 1 weight cb, 2 k_tiles (the column's nonzero K tiles: GATE_K_TILES), 3 branches, 4 zero cb, 5 k_split, 6 half semaphore id,
 //   7.. two TensorAccessorArgs sets (normalized, up).
 // Runtime args: 0 normalized addr, 1 normalized first page, 2 normalized branch stride, 3 up addr, 4 up first page,
 //   5 up K stride (pages per weight row), 6 up branch stride, 7 rot.

@@ -121,9 +121,17 @@ GATE_PIPE = TP_SIZE == 2
 # The pipelined gate core j takes the branches in the order (i + j % GATE_ROTATIONS) % 4, so the cores' concurrent
 # reads spread over the up weight's DRAM banks (branch b's columns: banks 2b, 2b + 1 at TP2).
 GATE_ROTATIONS = 4
+# The pipelined gate cores' up K: the up weight's rows >= RANK are zero (ttnn/gr.py's ``up_pad``: the injection tile and
+# the zero tile of the partial row multiply nothing), so the gate cores read and multiply only K tiles [0, RANK / TILE)
+# (10 at the first model, 8 at the second); a skipped tile's products are +-0, which leave the fp32 dest sum's value
+# unchanged (bitwise the validated program's full-K sum, checked by the pipe test). The low-rank row CB keeps its
+# PARTIAL_TILES pages (the hub multicasts the whole row).
+if RANK % TILE:
+    raise ValueError(f"GR residual rank {RANK} is not a whole number of tiles")
+GATE_K_TILES = RANK // TILE
 # The pipelined gate cores' weight columns split over both NoCs: the reader RISC reads K tiles [0, GATE_K_SPLIT) of
-# each column, the writer RISC the rest (PARTIAL_TILES: the reader reads everything).
-GATE_K_SPLIT = PARTIAL_TILES // 2
+# each column, the writer RISC the rest (GATE_K_TILES: the reader reads everything).
+GATE_K_SPLIT = GATE_K_TILES // 2
 GATE_HALF_SEM = 3
 # The pipelined program's one-tile producers gather their tiles on the hub producer (semaphore HUB_SEM), which
 # multicasts the row and sets ROW_FLAG on the gate cores.
@@ -704,7 +712,7 @@ def _gate_pipe_kernels(w_set, workers, normalized, up, block, n_tiles, fidelity=
     reader = fp.reader_kernel(
         GATE_PIPE_READER,
         w_set,
-        [10, 9, PARTIAL_TILES, BRANCHES, 11, GATE_K_SPLIT, GATE_HALF_SEM]
+        [10, 9, GATE_K_TILES, BRANCHES, 11, GATE_K_SPLIT, GATE_HALF_SEM]
         + fp.accessor_args(normalized)
         + fp.accessor_args(up),
         [(core, [normalized.buffer_address(), j, HIDDEN_TILES, *stream_args(j)]) for j, core in enumerate(workers)],
@@ -712,7 +720,7 @@ def _gate_pipe_kernels(w_set, workers, normalized, up, block, n_tiles, fidelity=
     writer = fp.writer_kernel(
         GATE_PIPE_WRITER,
         w_set,
-        [8, PARTIAL_TILES, ROW_FLAG, 18, 9, PARTIAL_TILES, BRANCHES, GATE_K_SPLIT, GATE_HALF_SEM]
+        [8, PARTIAL_TILES, ROW_FLAG, 18, 9, GATE_K_TILES, BRANCHES, GATE_K_SPLIT, GATE_HALF_SEM]
         + fp.accessor_args(block)
         + fp.accessor_args(up),
         [(core, [block.buffer_address(), j, *stream_args(j)]) for j, core in enumerate(workers)],
@@ -720,7 +728,7 @@ def _gate_pipe_kernels(w_set, workers, normalized, up, block, n_tiles, fidelity=
     compute = fp.compute_kernel(
         GATE_PIPE_COMPUTE,
         w_set,
-        [PARTIAL_TILES, BRANCHES, 8, 9, 10, 11, 12, 13, 14, 18, 15],
+        [PARTIAL_TILES, BRANCHES, 8, 9, 10, 11, 12, 13, 14, 18, 15, GATE_K_TILES],
         [(core, [j % GATE_ROTATIONS]) for j, core in enumerate(workers)],
         fidelity=fidelity,  # only the up matmul multiplies on the FPU
         fp32_dest=True,

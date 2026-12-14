@@ -322,6 +322,8 @@ def test_gated_residual_chain_matches_the_oracle_at_this_width(chain_fake) -> No
     module.collective_topology, module.compute_config = "linear", "compute"
     module.down_inject_act_memory_config = module.up_act_memory_config = chain_fake.DRAM_MEMORY_CONFIG
     module.down_inject_program_config, module.up_program_config = "down", "up"
+    # the interleaved down_inject (TP2) takes the slab's 2D-multicast config
+    module.prefill_dense = SimpleNamespace(program_config=lambda rows, k, n: "down")
     module.norm_scale_flat = chain_fake.experimental.view(weights.norm_scale, (1, 1, 1, flat))
     reference = Qwen38GatedResidual(source)
 

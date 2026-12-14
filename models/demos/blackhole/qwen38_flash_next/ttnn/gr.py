@@ -74,6 +74,13 @@ PARTIAL_WIDTH = RESIDUAL_RANK + 2 * 32
 # rule's pick was slower there (validation/dense-t13 sweep: 4096 rows 1.12x).
 ROW_GROUP_K_CAP = 32
 PARTIAL_REDUCTION_SHAPE = (1, 1, 1, PARTIAL_WIDTH)
+# TP2: down_inject is DRAM interleaved (all eight banks; the fused decode programs read it through a TensorAccessor),
+# not width-sharded: the decode front's weight stream spreads over every bank (GM2), and a [5120, 384] weight is not
+# padded to the sharded layout's 16-tile width. The chain's down+inject linears (read(), the 32- and 128-row chunks,
+# the slab) then run the slab's interleaved 2D-multicast config (prefill_dense.program_config): every output tile the
+# same K tiles in order in the fp32 dest at HiFi4, with exact fp32 partial reloads, as the DRAM-sharded program's.
+# TP4 / TP1 keep the sharded weight and its decode program.
+DOWN_INJECT_INTERLEAVED = TP_SIZE == 2
 PARTIAL_REDUCTION_PADDED_SHAPE = (1, 1, 32, PARTIAL_WIDTH)
 # The prefill chunk's 32-row forms.  With 32 tokens the flat (branch, local hidden) row of token j
 # spans the four branch tile row-blocks, so the two zero-copy views of the 1-row read become real
@@ -359,13 +366,16 @@ class Qwen38TTNNGatedResidualWeights:
             hidden_output_mapper,
             ttnn.DRAM_MEMORY_CONFIG,
         )
-        # The matmul weights are DRAM width-sharded for the decode program.
+        # The matmul weights are DRAM width-sharded for the decode program (down_inject: interleaved at TP2, see
+        # DOWN_INJECT_INTERLEAVED; its own cache name: a tensorbin loads in the layout it was written in).
         down_inject = upload(
             prepared["down_inject"],
-            "down_inject_w384_dram_sharded",
+            "down_inject_interleaved" if DOWN_INJECT_INTERLEAVED else "down_inject_w384_dram_sharded",
             ttnn.bfloat16,
             hidden_input_mapper,
-            dram_sharded_weight_memory_config(mesh_device, FLAT_LOCAL_WIDTH, PARTIAL_WIDTH),
+            ttnn.DRAM_MEMORY_CONFIG
+            if DOWN_INJECT_INTERLEAVED
+            else dram_sharded_weight_memory_config(mesh_device, FLAT_LOCAL_WIDTH, PARTIAL_WIDTH),
         )
         up = upload(
             prepared["up"],
@@ -404,9 +414,8 @@ class Qwen38TTNNGatedResidualWeights:
                     f"GR {name} must be TILE {expected_dtype} with local shape {expected_shape}; "
                     f"got {tensor.layout} {tensor.dtype} {_shape(tensor)}"
                 )
-            if (name in MATMUL_WEIGHTS) != (
-                tensor.memory_config().memory_layout == ttnn.TensorMemoryLayout.WIDTH_SHARDED
-            ):
+            sharded = name in MATMUL_WEIGHTS and not (name == "down_inject" and DOWN_INJECT_INTERLEAVED)
+            if sharded != (tensor.memory_config().memory_layout == ttnn.TensorMemoryLayout.WIDTH_SHARDED):
                 raise RuntimeError(f"GR {name} has memory layout {tensor.memory_config().memory_layout}")
             mesh_contract.validate_tensor(tensor, placement=TensorPlacement.HIDDEN_SHARDED, shard_dim=shard_dim)
         mesh_contract.validate_tensor(self.replicated_anchor, placement=TensorPlacement.REPLICATED)
@@ -460,9 +469,13 @@ class Qwen38TTNNGatedResidual:
         # Decode matmul configs.  The flat normalized row splits its K=2560
         # over five cores (eight-tile K blocks); the twelve-tile low-rank row
         # splits over two cores (one six-tile K block) for the wide up weight.
-        self.down_inject_act_memory_config, self.down_inject_program_config = dram_sharded_matmul_configs(
-            mesh_device, FLAT_LOCAL_WIDTH, PARTIAL_WIDTH, num_cores=grids.FLAT_STORAGE_CORES  # 5: first model
-        )
+        if DOWN_INJECT_INTERLEAVED:
+            # the interleaved weight: the activation stays in DRAM, the linear takes the slab's config per row tiles
+            self.down_inject_act_memory_config, self.down_inject_program_config = ttnn.DRAM_MEMORY_CONFIG, None
+        else:
+            self.down_inject_act_memory_config, self.down_inject_program_config = dram_sharded_matmul_configs(
+                mesh_device, FLAT_LOCAL_WIDTH, PARTIAL_WIDTH, num_cores=grids.FLAT_STORAGE_CORES  # 5: first model
+            )
         self.up_act_memory_config, self.up_program_config = dram_sharded_matmul_configs(
             mesh_device, PARTIAL_WIDTH, FLAT_LOCAL_WIDTH, num_cores=2
         )
@@ -649,6 +662,34 @@ class Qwen38TTNNGatedResidual:
             )
         return normalized_ws
 
+    def _down_inject_linear(self, normalized, tile_rows: int):
+        """The down+inject linear of one tile row (``tile_rows`` = 32) or of the 128-row chunk (interleaved weight
+        only) into an fp32 DRAM partial: the DRAM-sharded decode program on the sharded weight, the slab's 2D-multicast
+        config on the interleaved one (``DOWN_INJECT_INTERLEAVED``)."""
+
+        if DOWN_INJECT_INTERLEAVED:
+            return ttnn.linear(
+                normalized,
+                self.weights.down_inject,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                program_config=self.prefill_dense.program_config(tile_rows, FLAT_LOCAL_WIDTH, PARTIAL_WIDTH),
+                dtype=ttnn.float32,
+                compute_kernel_config=self.compute_config,
+            )
+        if tile_rows != CHUNK_ROWS:
+            raise ValueError(f"the DRAM-sharded down+inject program takes one tile row, got {tile_rows} rows")
+        partial_ws = ttnn.linear(
+            normalized,
+            self.weights.down_inject,
+            memory_config=ttnn.L1_WIDTH_SHARDED_MEMORY_CONFIG,
+            program_config=self.down_inject_program_config,
+            dtype=ttnn.float32,
+            compute_kernel_config=self.compute_config,
+        )
+        partial = ttnn.to_memory_config(partial_ws, ttnn.DRAM_MEMORY_CONFIG)
+        _deallocate(partial_ws)
+        return partial
+
     def read(self, residual) -> tuple[Any, Qwen38TTNNGatedResidualState]:
         """Read the H-wide block input and retain the exact write state (the composed chain; see __init__)."""
 
@@ -661,17 +702,8 @@ class Qwen38TTNNGatedResidual:
         # Every coordinate owns its hidden/K slice of all four branches: one
         # K=2560 matmul sums the branches, then the collective sums the
         # distinct hidden-slice contributions across TP4.
-        partial_ws = ttnn.linear(
-            normalized_ws,
-            self.weights.down_inject,
-            memory_config=ttnn.L1_WIDTH_SHARDED_MEMORY_CONFIG,
-            program_config=self.down_inject_program_config,
-            # Do not round the K-partials to BF16 before the TP sum.
-            dtype=ttnn.float32,
-            compute_kernel_config=self.compute_config,
-        )
-        partial = ttnn.to_memory_config(partial_ws, ttnn.DRAM_MEMORY_CONFIG)
-        _deallocate(partial_ws)
+        # Do not round the K-partials to BF16 before the TP sum (fp32 out).
+        partial = self._down_inject_linear(normalized_ws, CHUNK_ROWS)
         if _shape(partial) != PARTIAL_REDUCTION_SHAPE:
             raise RuntimeError(f"GR fused down+injection projection has unexpected shape {_shape(partial)}")
         reduced = self._all_reduce_partial(partial, PARTIAL_REDUCTION_SHAPE)
@@ -889,25 +921,18 @@ class Qwen38TTNNGatedResidual:
         if self.collective_topology != ttnn.Topology.Linear or self.tt_ccl is None:
             raise RuntimeError("GR rows partial reduction requires the Linear topology and the TT-CCL manager")
 
+        # the interleaved weight takes the 128-row chunk in one call (its rows' tiles are the 32-row calls' tiles)
         normalized_tiles = (
             [normalized_ws]
-            if rows <= CHUNK_ROWS
+            if rows <= CHUNK_ROWS or (DOWN_INJECT_INTERLEAVED and not slab)
             else []
             if slab
             else dram_sharded_row_tiles(normalized_ws, self.down_inject_act_memory_config)
         )
-        partial_tiles = []
-        for normalized_tile in normalized_tiles:
-            partial_ws = ttnn.linear(
-                normalized_tile,
-                self.weights.down_inject,
-                memory_config=ttnn.L1_WIDTH_SHARDED_MEMORY_CONFIG,
-                program_config=self.down_inject_program_config,
-                dtype=ttnn.float32,
-                compute_kernel_config=self.compute_config,
-            )
-            partial_tiles.append(ttnn.to_memory_config(partial_ws, dram))
-            _deallocate(partial_ws)
+        partial_tiles = [
+            self._down_inject_linear(normalized_tile, tile_rows if DOWN_INJECT_INTERLEAVED else CHUNK_ROWS)
+            for normalized_tile in normalized_tiles
+        ]
         partial_rows_shape = (1, 1, rows, PARTIAL_WIDTH)
         partial_rows_padded = (1, 1, tile_rows, PARTIAL_WIDTH)
         if slab:
@@ -924,6 +949,8 @@ class Qwen38TTNNGatedResidual:
             )
         elif rows <= CHUNK_ROWS:
             partial = partial_tiles[0]
+        elif DOWN_INJECT_INTERLEAVED:
+            partial = partial_tiles[0]  # the one 128-row call (normalized_ws stays: the gate multiply reads it)
         else:
             # The four FP32 tile partials stacked on the rows: one gather and one reduce for the 128 rows (the
             # same four device terms per element, summed in the same device order).

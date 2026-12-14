@@ -102,6 +102,8 @@ def test_read_rows_and_write_rows_equal_the_one_row_calls_row_for_row(
     module.compute_config = "compute"
     module.down_inject_act_memory_config = gr_fake.DRAM_MEMORY_CONFIG
     module.down_inject_program_config = "down"
+    # the interleaved down_inject (TP2) takes the slab's 2D-multicast config per row tiles
+    module.prefill_dense = SimpleNamespace(program_config=lambda rows, k, n: "down")
     module.up_act_memory_config = gr_fake.DRAM_MEMORY_CONFIG
     module.up_program_config = "up"
     module.norm_scale_flat = gr_fake.experimental.view(weights.norm_scale, (1, 1, 1, width))
@@ -163,7 +165,10 @@ def test_gr_bodies_keep_their_op_walks_and_touch_no_host() -> None:
     read_calls = function_calls(Qwen38TTNNGatedResidual.read_rows)
     assert read_calls.count("ttnn.permute") == 2 and read_calls.count("ttnn.experimental.view") == 2
     assert read_calls.count("ttnn.reshape") == 5  # stats, flat rows, token-major rows, the two row restores
-    assert read_calls.count("ttnn.linear") == 2 and read_calls.count("ttnn.experimental.fast_reduce_nc") == 2
+    # the down+inject linear sits in _down_inject_linear (the DRAM-sharded and the interleaved form), the up in the body
+    assert read_calls.count("ttnn.linear") == 1 and read_calls.count("ttnn.experimental.fast_reduce_nc") == 2
+    assert read_calls.count("self._down_inject_linear") == 1
+    assert function_calls(Qwen38TTNNGatedResidual._down_inject_linear).count("ttnn.linear") == 2
     # the TP-axis collectives go through the module's TPCollectives (the identity at TP1)
     assert read_calls.count("_tp.all_gather_async") == 1 and read_calls.count("_tp.all_gather") == 2
     assert "ttnn.all_reduce" not in read_calls and "ttnn.all_gather" not in read_calls

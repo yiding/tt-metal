@@ -702,12 +702,35 @@ def prefill_matmul_program_config(mesh_device, rows: int, k: int, n: int):
     )
 
 
+def is_dram_interleaved(tensor) -> bool:
+    """``tensor`` lives DRAM interleaved: its memory config equals ``ttnn.DRAM_MEMORY_CONFIG`` or has the interleaved
+    layout in a DRAM buffer (the no-device fakes' configs carry neither attribute: not interleaved)."""
+
+    config = tensor.memory_config()
+    if config == ttnn.DRAM_MEMORY_CONFIG:
+        return True
+    layout, buffer = getattr(config, "memory_layout", None), getattr(config, "buffer_type", None)
+    if layout is None or buffer is None:
+        return False
+    return layout == ttnn.TensorMemoryLayout.INTERLEAVED and buffer == ttnn.BufferType.DRAM
+
+
+def interleaved_weight(weight):
+    """``(weight in DRAM interleaved, owned)``: a resident interleaved weight itself (``owned`` False: never released;
+    ``ttnn.to_memory_config`` would hand back the same tensor), else an interleaved copy the caller releases."""
+
+    if is_dram_interleaved(weight):
+        return weight, False
+    return ttnn.to_memory_config(weight, ttnn.DRAM_MEMORY_CONFIG), True
+
+
 def prefill_linear(activation, weight, program_config, *, compute_kernel_config, dtype=None):
-    """One prefill-slab linear on an interleaved copy of the resident DRAM-width-sharded ``weight``, released after.
+    """One prefill-slab linear on an interleaved copy of the resident DRAM-width-sharded ``weight``, released after
+    (a resident interleaved weight is read in place: no copy).
 
     The 2D-multicast program admits a sharded in1 but reads it wrong, hence the copy."""
 
-    weight_interleaved = ttnn.to_memory_config(weight, ttnn.DRAM_MEMORY_CONFIG)
+    weight_interleaved, owned = interleaved_weight(weight)
     try:
         return ttnn.linear(
             activation,
@@ -718,7 +741,8 @@ def prefill_linear(activation, weight, program_config, *, compute_kernel_config,
             dtype=dtype,
         )
     finally:
-        ttnn.deallocate(weight_interleaved)
+        if owned:
+            ttnn.deallocate(weight_interleaved)
 
 
 def dram_sharded_row_tiles(rows, activation_memory_config) -> list:

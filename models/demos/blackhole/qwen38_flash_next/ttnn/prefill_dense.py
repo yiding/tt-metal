@@ -540,7 +540,7 @@ class Qwen38TTNNPrefillDense:
                 dtype=dtype,
             )
         dram = ttnn.DRAM_MEMORY_CONFIG
-        weight_interleaved = ttnn.to_memory_config(weight, dram)
+        weight_interleaved, owned = decode_matmul.interleaved_weight(weight)
         parts = []
         try:
             for start in range(0, rows, block):
@@ -558,7 +558,8 @@ class Qwen38TTNNPrefillDense:
                 ttnn.deallocate(part)
             result = ttnn.concat(parts, dim=2, memory_config=dram)
         finally:
-            ttnn.deallocate(weight_interleaved)
+            if owned:
+                ttnn.deallocate(weight_interleaved)
             for part in parts:
                 ttnn.deallocate(part)
         result.update_tensor_topology(activation.tensor_topology())

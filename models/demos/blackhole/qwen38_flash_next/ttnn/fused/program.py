@@ -546,6 +546,24 @@ def tensor_key(tensor) -> tuple:
     )
 
 
+LIVE_ROWS_DEFINE = "GR_LIVE_ROWS"
+LIVE_ROWS_MAX = 16  # VectorMode::R: faces 0 and 1 (tile rows 0..15) in one row-limited SFPU call
+
+
+def live_rows_defines(tensor) -> tuple:
+    """``((GR_LIVE_ROWS, R),)`` when ``tensor`` is one tile row holding R <= 16 valid rows, else ``()``.
+
+    R is the tensor's logical row count (``shape[-2]``: the verify head's 5 / 10 rows, a3b's seqs-4 rows): the GR
+    kernels then run their SFPU ops over tile rows [0, R) only (``kernels/gr_live_rows.h``, the callers' exact template
+    arguments: rows [0, R) bitwise the full-tile op, the padding rows left as the op's input). Above 16 rows (one call
+    cannot cover rows 16..R-1 alone) and for whole tile rows the define is off: the full-tile op."""
+
+    rows, padded = int(tensor.shape[-2]), int(tensor.padded_shape[-2])
+    if padded == TILE and 1 <= rows <= LIVE_ROWS_MAX:
+        return ((LIVE_ROWS_DEFINE, str(rows)),)
+    return ()
+
+
 def launch(key: tuple, build, tensors: Sequence, scalars: Sequence = (), *, io: Sequence | None = None, meta=None):
     """Run ``build(*tensors, *scalars)``'s program from the plan cached under ``key``.
 

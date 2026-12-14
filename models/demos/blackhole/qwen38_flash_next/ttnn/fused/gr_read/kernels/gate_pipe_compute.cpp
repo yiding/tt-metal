@@ -23,6 +23,9 @@
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/compute_kernel_api.h"
 #include "api/dataflow/dataflow_buffer.h"
+#ifdef GR_LIVE_ROWS
+#include "../../kernels/gr_live_rows.h"
+#endif
 
 void kernel_main() {
     constexpr uint32_t k_tiles = get_compile_time_arg_val(0);
@@ -75,7 +78,11 @@ void kernel_main() {
         sigmoid_tile_init<false>();
         tile_regs_acquire();
         copy_tile(c_up, 0, 0);
+#ifdef GR_LIVE_ROWS
+        gr_rows::sigmoid<GR_LIVE_ROWS, false>(0);
+#else
         sigmoid_tile<VectorMode::RC, false, false>(0);
+#endif
         tile_regs_commit();
         gate.reserve_back(1);
         tile_regs_wait();
@@ -101,7 +108,11 @@ void kernel_main() {
         reconfig_data_format_srca(c_nws, c_gate);
         copy_init(c_gate);
         copy_tile(c_gate, 0, 1);
+#ifdef GR_LIVE_ROWS
+        gr_rows::mul<GR_LIVE_ROWS, false>(0, 1, 0);
+#else
         mul_binary_tile<false>(0, 1, 0);
+#endif
         tile_regs_commit();
         tile_regs_wait();
         pack_tile(0, c_gated);

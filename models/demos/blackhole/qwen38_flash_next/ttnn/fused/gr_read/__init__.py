@@ -564,13 +564,17 @@ def low_rank_gate(gathered_partials, normalized, up, *, up_spill: int = UP_SPILL
             for c, core in enumerate(producers)
         ],
     )
+    # The SFPU ops over the valid rows only (one tile row of <= 16 rows: the verify head); the define changes only
+    # tile rows nothing reads (the block / injection padding rows).
+    live_rows = fp.live_rows_defines(gathered_partials)
+    lowrank_args = dict(lowrank_sum, defines=[*lowrank_sum.get("defines", ()), *live_rows])
     computes = [
-        fp.compute_kernel(LOWRANK, plain_set, [t, parts, t, 16, 17], fp32_dest=True, **lowrank_sum),
-        fp.compute_kernel(LOWRANK, inject_set, [t, parts, inject_local, 16, 17], fp32_dest=True, **lowrank_sum),
+        fp.compute_kernel(LOWRANK, plain_set, [t, parts, t, 16, 17], fp32_dest=True, **lowrank_args),
+        fp.compute_kernel(LOWRANK, inject_set, [t, parts, inject_local, 16, 17], fp32_dest=True, **lowrank_args),
     ]
     if GATE_PIPE:
         senders = _hub_writers(mesh, producers, inject_core, rects, injection)
-        gate_kernels = _gate_pipe_kernels(w_set, workers, normalized, up, block, n_tiles, w_fidelity)
+        gate_kernels = _gate_pipe_kernels(w_set, workers, normalized, up, block, n_tiles, w_fidelity, live_rows)
         semaphores = [fp.semaphore_descriptor(i, all_set) for i in (ROW_FLAG, HUB_SEM, GATE_HALF_SEM)]
     else:
         senders = [
@@ -690,7 +694,7 @@ def _gate_kernels(w_set, workers, normalized, up, block, n_tiles, up_spill, fide
     return [receiver, gate_k, writer]
 
 
-def _gate_pipe_kernels(w_set, workers, normalized, up, block, n_tiles, fidelity=ttnn.MathFidelity.HiFi4):
+def _gate_pipe_kernels(w_set, workers, normalized, up, block, n_tiles, fidelity=ttnn.MathFidelity.HiFi4, live_rows=()):
     """The pipelined gate cores (``GATE_PIPE``): per-branch weight pushes in a per-core rotated branch order, each
     column's K split over the two RISCs' NoCs (``GATE_K_SPLIT``), the low-rank row received on the writer RISC."""
 
@@ -721,6 +725,7 @@ def _gate_pipe_kernels(w_set, workers, normalized, up, block, n_tiles, fidelity=
         fidelity=fidelity,  # only the up matmul multiplies on the FPU
         fp32_dest=True,
         unpack_to_dest_fp32=(10, 12, 13),
+        defines=live_rows,
     )
     return [reader, compute, writer]
 

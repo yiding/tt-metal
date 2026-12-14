@@ -132,7 +132,13 @@ def gr_write_program(block_output, residual, injection, output, *, cores: int) -
         named=named,
     )
     compute = fp.compute_kernel(
-        KERNELS["compute"], grid, [], [(w.core, [w.count]) for w in work], named=NAMED, fp32_dest=False
+        KERNELS["compute"],
+        grid,
+        [],
+        [(w.core, [w.count]) for w in work],
+        named=NAMED,
+        fp32_dest=False,
+        defines=fp.live_rows_defines(residual),  # the update multiply over the valid rows (one tile row, <= 16)
     )
     return fp.program_descriptor([reader, writer, compute], cbs=cbs)
 

@@ -22,6 +22,9 @@
 #include "api/compute/eltwise_binary_sfpu.h"
 #endif
 #include "api/dataflow/dataflow_buffer.h"
+#ifdef GR_LIVE_ROWS
+#include "../../kernels/gr_live_rows.h"
+#endif
 
 void kernel_main() {
     constexpr uint32_t low_rank_tiles = get_compile_time_arg_val(0);
@@ -85,7 +88,11 @@ void kernel_main() {
         for (uint32_t t = 0; t < low_rank_tiles; ++t) {
             tile_regs_acquire();
             copy_tile(c_q, t, 0);
+#ifdef GR_LIVE_ROWS
+            gr_rows::silu<GR_LIVE_ROWS, false>(0);
+#else
             silu_tile<false>(0);
+#endif
             tile_regs_commit();
             lr.reserve_back(1);
             tile_regs_wait();
@@ -98,7 +105,11 @@ void kernel_main() {
             tile_regs_acquire();
             copy_tile(c_q, inject, 0);
             sigmoid_tile_init<false>();
+#ifdef GR_LIVE_ROWS
+            gr_rows::sigmoid<GR_LIVE_ROWS, false>(0);
+#else
             sigmoid_tile<VectorMode::RC, false, false>(0);
+#endif
             binop_with_scalar_tile_init();
             mul_unary_tile<true>(0, 0x40000000u);
             tile_regs_commit();

@@ -17,6 +17,9 @@
 #include "api/compute/bcast.h"
 #include "api/compute/eltwise_binary.h"
 #include "api/compute/eltwise_binary_sfpu.h"
+#ifdef GR_LIVE_ROWS
+#include "../../kernels/gr_live_rows.h"
+#endif
 
 using namespace ckernel;
 
@@ -42,7 +45,11 @@ void kernel_main() {
         reconfig_data_format_srca(cb_coef);
         unary_bcast_init<BroadcastType::COL>(cb_coef);
         unary_bcast<BroadcastType::COL>(cb_coef, 0, dst_coef);
+#ifdef GR_LIVE_ROWS
+        gr_rows::mul<GR_LIVE_ROWS, DST_ACCUM_MODE>(dst_upd, dst_coef, dst_upd);
+#else
         mul_binary_tile(dst_upd, dst_coef, dst_upd);
+#endif
         tile_regs_commit();
         tile_regs_wait();
         pack_tile(dst_upd, cb_upd);

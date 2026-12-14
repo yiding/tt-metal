@@ -24,6 +24,39 @@
 #include "api/dataflow/dataflow_buffer.h"
 #ifdef GR_LIVE_ROWS
 #include "../../kernels/gr_live_rows.h"
+#ifdef GR_EXACT_FP32_SUM
+// The device sum and the fp32 -> bf16 typecast over rows [0, R) only (faces 0 and 1, VectorMode::R, the full-tile
+// calls' exact template arguments: rows [0, R) bitwise those calls). The padding rows keep device 0's fp32 partial
+// (packed to bf16 by the packer): zero wherever the partials' padding rows are zero (the hinted passes).
+namespace gr_lowrank_rows {
+template <uint32_t R>
+ALWI void add(uint32_t idst0, uint32_t idst1, uint32_t odst) {
+    static_assert(R >= 1 && R <= 16, "row-limited SFPU covers faces 0 and 1 only");
+    MATH((SFPU_BINARY_CALL(
+        DST_SYNC_MODE,
+        DST_ACCUM_MODE,
+        calculate_sfpu_binary,
+        (APPROX, ckernel::BinaryOp::ADD, gr_rows::iterations<R>, DST_ACCUM_MODE, ckernel::DstRoundingMode::Default),
+        idst0,
+        idst1,
+        odst,
+        ckernel::VectorMode::R)));
+}
+
+template <uint32_t R>
+ALWI void typecast_fp32_bf16(uint32_t idst) {
+    static_assert(R >= 1 && R <= 16, "row-limited SFPU covers faces 0 and 1 only");
+    MATH(SFPU_UNARY_CALL(
+        DST_SYNC_MODE,
+        DST_ACCUM_MODE,
+        calculate_typecast_fp32_to_fp16b,
+        (APPROX, gr_rows::iterations<R>),
+        idst,
+        ckernel::VectorMode::R));
+}
+}  // namespace gr_lowrank_rows
+#define GR_LOWRANK_ROWS 1
+#endif
 #endif
 
 void kernel_main() {
@@ -56,7 +89,11 @@ void kernel_main() {
             copy_tile(c_pg, t * devices, 0);
             for (uint32_t d = 1; d < devices; ++d) {
                 copy_tile(c_pg, t * devices + d, 1);
+#ifdef GR_LOWRANK_ROWS
+                gr_lowrank_rows::add<GR_LIVE_ROWS>(0, 1, 0);
+#else
                 add_binary_tile(0, 1, 0);
+#endif
             }
 #else
             add_init(c_pg, c_zero, true);
@@ -67,7 +104,11 @@ void kernel_main() {
             }
 #endif
             typecast_tile_init<fp32, bf16>();
+#ifdef GR_LOWRANK_ROWS
+            gr_lowrank_rows::typecast_fp32_bf16<GR_LIVE_ROWS>(0);
+#else
             typecast_tile<fp32, bf16>(0);
+#endif
             tile_regs_commit();
             staged.reserve_back(1);
             tile_regs_wait();

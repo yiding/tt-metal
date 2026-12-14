@@ -522,6 +522,7 @@ class Qwen38TTNNFinalMixer:
             self.weights.norm_scale_rows,
             self.weights.gr_down,
             down_spill=gr_read.FLAT_TILES,
+            relay=gr_read.FINAL_MIXER_RELAY and gr_read.relay_supported(residual_rows.device()),
         )
         _deallocate(gathered_stats)
         self.mesh_contract.mark_local_partial(

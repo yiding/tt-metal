@@ -89,6 +89,8 @@ GATE_PIPE_READER = fp.kernel_source(NAME, "gate_pipe_reader.cpp")
 GATE_PIPE_WRITER = fp.kernel_source(NAME, "gate_pipe_writer.cpp")
 GATE_PIPE_COMPUTE = fp.kernel_source(NAME, "gate_pipe_compute.cpp")
 LOWRANK_HUB_WRITER = fp.kernel_source(NAME, "lowrank_hub_writer.cpp")
+DOWN_RELAY = fp.kernel_source(NAME, "down_relay_compute.cpp")
+DOWN_RELAY_WRITER = fp.kernel_source(NAME, "down_relay_writer.cpp")
 _NOC_MAPS: dict[int, dict[tuple[int, int], tuple[int, int]]] = {}
 NONE_CB = 0xFF
 # The chain's DRAM-sharded linears spill the fp32 partial to a CB between K blocks (8 tiles for down+inject, 6 for up
@@ -109,6 +111,18 @@ UP_WEIGHT_BATCH = PARTIAL_TILES if TP_SIZE == 4 else BRANCHES * PARTIAL_TILES
 # The down workers' weight-column CB: the whole column (TP4 / TP2), two batches at TP1 (a 320-tile column next to the
 # 320-tile normalized row overflows L1).
 DOWN_WEIGHT_CB_TILES = FLAT_TILES if TP_SIZE != 1 else 2 * DOWN_WEIGHT_BATCH
+# normalize_down's relayed down matmul (``relay``, the final mixer at TP2): the K rows split by branch over BRANCHES
+# rectangles of the down layout (rows 2b, 2b + 1; the norm cores on row 2 * BRANCHES), norm core b multicasting its
+# normalized tiles into rectangle b only. Column t's worker in rectangle b multiplies K quarter b by its quarter of the
+# weight column and hands the fp32 partial to the column's worker in rectangle b + 1, which loads it into its dest
+# exactly (UnpackToDest) and keeps accumulating (down_relay_compute.cpp, down_relay_writer.cpp); rectangle
+# BRANCHES - 1 writes the partial. The dest accumulates the same K tiles in the same order as the one-rectangle
+# program with no spill: bitwise. Each core reads a quarter of a column (the 12-reader column streams were the
+# program's critical path, MT1) and each rectangle receives a quarter of the row.
+RELAY_CB, RELAY_SEM, RELAY_WEIGHT_BATCH = 11, 1, 8
+# The final mixer's normalize_down relays where supported; QWEN38_FINAL_MIXER_RELAY=0 keeps the one-rectangle program
+# (the same outputs).
+FINAL_MIXER_RELAY = os.environ.get("QWEN38_FINAL_MIXER_RELAY", "1") != "0"
 GATE_DEFINES = () if GATE_TILES_PER_CORE == 1 else (("GR_GATE_TILES", str(GATE_TILES_PER_CORE)),)
 GATE_READER_DEFINES = () if GATE_TILES_PER_CORE == 1 else (("GR_STREAM_REPEAT", "1"),)
 CONST_SCALER, CONST_COL_SCALAR, CONST_ZERO = 1, 2, 3
@@ -404,10 +418,46 @@ def _weight_format(weight) -> tuple:
     return dtype, fp.TILE_BYTES[dtype], getattr(ttnn.MathFidelity, fidelity)
 
 
-def normalize_down(residual, gathered_stats, norm_scale, down_inject, *, down_spill: int = DOWN_SPILL):
+def relay_supported(mesh) -> bool:
+    """normalize_down's ``relay``: TP2, one norm core per branch (a branch's tiles are one K quarter), whole weight
+    pushes per quarter and room for BRANCHES rectangles plus the norm row."""
+
+    grid = mesh.compute_with_storage_grid_size()
+    return (
+        TP_SIZE == 2
+        and NORM_SPLIT == 1
+        and FLAT_TILES == BRANCHES * HIDDEN_TILES
+        and HIDDEN_TILES % RELAY_WEIGHT_BATCH == 0
+        and int(grid.y) >= 2 * BRANCHES + 1
+        and int(grid.x) >= max(DOWN_COLUMNS, BRANCHES)
+    )
+
+
+def _relay_rectangles(mesh):
+    """Rectangle b = logical [0, DOWN_COLUMNS) x [2b, 2b + 2) (column tile t = x-major index t), the norm cores on row
+    2 * BRANCHES. Returns (workers per rectangle, norm cores, NoC rectangle per rectangle)."""
+
+    noc = noc_map(mesh)
+    workers, rects = [], []
+    for b in range(BRANCHES):
+        cores = [ttnn.CoreCoord(x, 2 * b + y) for x in range(DOWN_COLUMNS) for y in range(2)]
+        xs = sorted({noc[(c.x, c.y)][0] for c in cores})
+        ys = sorted({noc[(c.x, c.y)][1] for c in cores})
+        if xs != list(range(xs[0], xs[0] + DOWN_COLUMNS)) or ys != list(range(ys[0], ys[0] + 2)):
+            raise RuntimeError(f"relay rectangle {b} is not a contiguous NoC rectangle: x {xs} y {ys}")
+        workers.append(cores)
+        rects.append((xs[0], ys[0], xs[-1], ys[-1]))
+    producers = [ttnn.CoreCoord(b, 2 * BRANCHES) for b in range(BRANCHES)]
+    return workers, producers, rects
+
+
+def normalize_down(
+    residual, gathered_stats, norm_scale, down_inject, *, down_spill: int = DOWN_SPILL, relay: bool = False
+):
     """Stages 2a+2b as one program: the four norm cores multicast the normalized row into the matmul cores' (one per
     partial tile: twelve at the first model) (and write it for stage 3) while those cores prefetch their weight column. ``down_spill``: the chain's down
-    linear's in0_block_w."""
+    linear's in0_block_w. ``relay`` (where ``relay_supported``; no spill): the K quarters on BRANCHES rectangles, the
+    partial relayed through them (RELAY_CB; bitwise the one-rectangle program at ``down_spill`` = FLAT_TILES)."""
 
     rows = residual_rows(residual)
     _expect(gathered_stats, (1, BRANCHES, rows, TILE * STATS_TILES), BF16, "GR gathered stats")
@@ -418,6 +468,10 @@ def normalize_down(residual, gathered_stats, norm_scale, down_inject, *, down_sp
     normalized = fp.allocate((1, 1, rows, FLAT_WIDTH), BF16, ttnn.TILE_LAYOUT, mesh)
     partial = fp.allocate((1, 1, rows, PARTIAL_WIDTH), FP32, ttnn.TILE_LAYOUT, mesh)
     n_tiles = _tiles_wide(down_inject)
+    if relay:
+        if not relay_supported(mesh) or down_spill != FLAT_TILES:
+            raise ValueError("normalize_down: the relay needs TP2's layout and no spill (down_spill = FLAT_TILES)")
+        return _normalize_down_relay(residual, gathered_stats, norm_scale, down_inject, normalized, partial, n_tiles)
     workers, producers, rect = _rectangle(mesh, DOWN_COLUMNS, 2, rows_above=BRANCHES * NORM_SPLIT)
     # norm core p normalizes branch p // NORM_SPLIT, its tiles [h * NORM_TILES, (h + 1) * NORM_TILES), h = p % NORM_SPLIT
     first_tile = [(p // NORM_SPLIT) * HIDDEN_TILES + (p % NORM_SPLIT) * NORM_TILES for p in range(len(producers))]
@@ -495,6 +549,122 @@ def normalize_down(residual, gathered_stats, norm_scale, down_inject, *, down_sp
         [residual, gathered_stats, norm_scale, down_inject, normalized, partial],
         fp.program_descriptor(
             [reader, norm, sender, receiver, down, writer], cbs=cbs, semaphores=[fp.semaphore_descriptor(0, all_set)]
+        ),
+        meta=meta,
+    )
+    return normalized, partial
+
+
+def _normalize_down_relay(residual, gathered_stats, norm_scale, down_inject, normalized, partial, n_tiles):
+    """normalize_down's relay layout (see RELAY_CB): the norm cores' kernels as the one-rectangle program, each
+    multicasting into its own rectangle; the workers' reader is mcast_reader.cpp on a K quarter."""
+
+    w_dtype, w_bytes, w_fidelity = _weight_format(down_inject)
+    mesh = residual.device()
+    workers, producers, rects = _relay_rectangles(mesh)
+    HT = HIDDEN_TILES
+    all_workers = [c for ws in workers for c in ws]
+    w_set, p_set = _core_set(all_workers), _core_set(producers)
+    first_set, later_set = _core_set(workers[0]), _core_set([c for ws in workers[1:] for c in ws])
+    all_set = _core_set(all_workers + producers)
+    noc = noc_map(mesh)
+    cbs = [
+        fp.cb_descriptor(0, BF16, TILE_BF16, NORM_TILES, p_set),
+        fp.cb_descriptor(1, BF16, TILE_BF16, STATS_TILES, p_set),
+        fp.cb_descriptor(2, BF16, TILE_BF16, 1, p_set),
+        fp.cb_descriptor(3, BF16, TILE_BF16, 1, p_set),
+        fp.cb_descriptor(4, FP32, TILE_FP32, NORM_TILES, p_set),
+        fp.cb_descriptor(5, FP32, TILE_FP32, 1, p_set),
+        fp.cb_descriptor(6, FP32, TILE_FP32, 1, p_set),
+        fp.cb_descriptor(7, BF16, TILE_BF16, NORM_TILES, p_set),
+        fp.cb_descriptor(16, BF16, TILE_BF16, NORM_TILES, p_set),
+        fp.cb_descriptor(8, BF16, TILE_BF16, HT, all_set),  # a rectangle's K quarter of the row lands here
+        fp.cb_descriptor(9, w_dtype, w_bytes, HT, w_set),
+        fp.cb_descriptor(RELAY_CB, FP32, TILE_FP32, 1, w_set),
+        fp.cb_descriptor(17, FP32, TILE_FP32, 1, w_set),
+    ]
+    # norm core b normalizes branch b = K quarter b (NORM_SPLIT = 1), all of it
+    reader = _reader(
+        p_set,
+        [(gathered_stats, 1), (residual, 0), (norm_scale, 4)],
+        [(CONST_SCALER, 2), (CONST_COL_SCALAR, 3)],
+        [
+            (
+                core,
+                (
+                    [
+                        _stream(gathered_stats, 1, STATS_TILES, b * STATS_TILES, 1, 0, STATS_TILES),
+                        _stream(residual, 1, NORM_TILES, b * HT, 1, 0, 4),
+                        _stream(norm_scale, 1, NORM_TILES, b * HT, 1, 0, 4),
+                    ],
+                    [AVG_SCALER_BITS, _bits(EPS)],
+                ),
+            )
+            for b, core in enumerate(producers)
+        ],
+    )
+    norm = fp.compute_kernel(NORM, p_set, [NORM_TILES, STATS_TILES, 4, 16], fp32_dest=True, unpack_to_dest_fp32=(4, 7))
+    sender = _mcast_writer(
+        p_set,
+        [(core, (0, rects[b], (b * HT, 1), (0, 0, 1, 1))) for b, core in enumerate(producers)],
+        src_cb=16,
+        dst_cb=8,
+        tiles=NORM_TILES,
+        tiles_tensor=normalized,
+    )
+    receiver = _mcast_reader(
+        w_set,
+        [(down_inject, 9)],
+        [
+            (core, [_stream(down_inject, 1, HT, t + b * HT * n_tiles, n_tiles, 0, RELAY_WEIGHT_BATCH)])
+            for b, ws in enumerate(workers)
+            for t, core in enumerate(ws)
+        ],
+        recv_cb=8,
+        recv_tiles=HT,
+        senders=1,
+    )
+    compute = [
+        fp.compute_kernel(
+            DOWN_RELAY, first_set, [HT, RELAY_WEIGHT_BATCH, 8, 9, 17, NONE_CB], fidelity=w_fidelity, fp32_dest=True
+        ),
+        fp.compute_kernel(
+            DOWN_RELAY,
+            later_set,
+            [HT, RELAY_WEIGHT_BATCH, 8, 9, 17, RELAY_CB],
+            fidelity=w_fidelity,
+            fp32_dest=True,
+            unpack_to_dest_fp32=(RELAY_CB,),
+        ),
+    ]
+    writers = []
+    for cores, receives, last in (
+        (workers[0], 0, 0),
+        ([c for ws in workers[1:-1] for c in ws], 1, 0),
+        (workers[-1], 1, 1),
+    ):
+        if not cores:
+            continue
+        runtime = []
+        for core in cores:
+            b, t = next((b, ws.index(core)) for b, ws in enumerate(workers) if core in ws)
+            nxt = noc[(workers[b + 1][t].x, workers[b + 1][t].y)] if not last else (0, 0)
+            runtime.append((core, [*nxt, partial.buffer_address(), t]))
+        writers.append(
+            fp.writer_kernel(
+                DOWN_RELAY_WRITER,
+                _core_set(cores),
+                [17, RELAY_CB, receives, last, RELAY_SEM] + fp.accessor_args(partial),
+                runtime,
+            )
+        )
+    meta = fp.program_meta(NAME, "normalize_down", outputs=((normalized, 3),))
+    fp.run_program(
+        [residual, gathered_stats, norm_scale, down_inject, normalized, partial],
+        fp.program_descriptor(
+            [reader, norm, sender, receiver, *compute, *writers],
+            cbs=cbs,
+            semaphores=[fp.semaphore_descriptor(0, all_set), fp.semaphore_descriptor(RELAY_SEM, w_set)],
         ),
         meta=meta,
     )

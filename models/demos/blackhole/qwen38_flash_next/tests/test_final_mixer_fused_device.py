@@ -209,3 +209,57 @@ def test_final_mixer_fused_bitwise(tp_harness, tmp_path, monkeypatch, namespace,
         chain.weights.deallocate()
         fused.weights.deallocate()
     print(f"\n{namespace} {weights_kind}: {total} bitwise comparisons")
+
+
+
+@pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
+@pytest.mark.parametrize("device_params", [DEVICE_PARAMS], indirect=True)
+def test_normalize_down_relay_bitwise(tp_harness, tmp_path, monkeypatch):
+    """normalize_down's relayed down matmul (``relay``: the K quarters on four rectangles, the fp32 partial reloaded
+    exactly from one to the next) against the one-rectangle program without spill: the normalized row and the fp32
+    partial, every word of every row, on every device; the production dense dtype and BF16, random weights, 1 / 5 /
+    32 rows."""
+
+    from models.demos.blackhole.qwen38_flash_next.ttnn.fused import gr_read
+
+    harness = tp_harness
+    if not gr_read.relay_supported(harness.mesh_device):
+        pytest.skip("normalize_down's relay is not supported on this mesh / TP")
+    checked = 0
+    for i, dtype in enumerate(_dtypes()):
+        _, fused = _pair(
+            harness, "backbone", dtype, tmp_path / f"relay-{i}", synthetic_seed=8300 + i, monkeypatch=monkeypatch
+        )
+        gen = torch.Generator().manual_seed(8310 + i)
+        for rows in (1, 5, 32):
+            x = harness.upload_sharded(
+                (torch.randn((1, BRANCHES, rows, HIDDEN_SIZE), generator=gen) * 2.0).to(torch.bfloat16)
+            )
+            stats = gr_read.stats(x)
+            gathered = ttnn.all_gather(stats, dim=3, cluster_axis=1, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            outs = [
+                gr_read.normalize_down(
+                    x,
+                    gathered,
+                    fused.weights.norm_scale_rows,
+                    fused.weights.gr_down,
+                    down_spill=gr_read.FLAT_TILES,
+                    relay=relay,
+                )
+                for relay in (False, True)
+            ]
+            (want_n, want_p), (got_n, got_p) = outs
+            for d, (wn, gn, wp, gp) in enumerate(
+                zip(*(ttnn.get_device_tensors(t) for t in (want_n, got_n, want_p, got_p)))
+            ):
+                a, b = ttnn.to_torch(wn)[..., :rows, :], ttnn.to_torch(gn)[..., :rows, :]
+                assert torch.equal(_bits(a), _bits(b)), f"{dtype} rows {rows} device {d}: normalized row differs"
+                a, b = ttnn.to_torch(wp)[..., :rows, :], ttnn.to_torch(gp)[..., :rows, :]
+                assert torch.equal(
+                    a.float().contiguous().view(torch.int32), b.float().contiguous().view(torch.int32)
+                ), f"{dtype} rows {rows} device {d}: fp32 partial differs, max {float((a - b).abs().max()):.3e}"
+                checked += 1
+            for t in (x, stats, gathered, want_n, want_p, got_n, got_p):
+                ttnn.deallocate(t)
+        fused.weights.deallocate()
+    print(f"\nnormalize_down relay: {checked} bitwise device comparisons")

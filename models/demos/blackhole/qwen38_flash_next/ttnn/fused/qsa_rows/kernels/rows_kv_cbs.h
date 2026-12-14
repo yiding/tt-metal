@@ -20,19 +20,29 @@ constexpr uint32_t row_count_offset_bytes = 64;
 // reader's 64-byte page-table window sits at +128.
 constexpr uint32_t table_window_offset_bytes = 128;
 
-// Row `tile_row` of the 16 pack tiles ([v tiles 0..7 | k tiles 8..15], TILE layout: two 16-column faces per row) as
-// the 1 KB row-major cache row [v (256) | k (256)] at `row_l1`; -0 -> +0, as a one-hot placement in fp32 accumulate
-// leaves a placed element.
-inline void pack_row_to_rm(uint32_t pack_l1, uint32_t tile_row, uint32_t row_l1) {
-    for (uint32_t c = 0; c < main_tail::pack_tiles; ++c) {
+// Row `tile_row` of pack tiles [first, last) ([v tiles 0..7 | k tiles 8..15], TILE layout: two 16-column faces per
+// row) as columns [32 first, 32 last) of the 1 KB row-major cache row [v (256) | k (256)] at `row_l1`; -0 -> +0, as a
+// one-hot placement in fp32 accumulate leaves a placed element. Word copies (two bf16 per word, each -0 half cleared):
+// the same bytes as an element copy; plain loads (the caller invalidated the L1 cache after the tiles landed), volatile
+// stores (the writer's NoC reads the row).
+inline void pack_row_to_rm(uint32_t pack_l1, uint32_t tile_row, uint32_t row_l1, uint32_t first = 0,
+                           uint32_t last = main_tail::pack_tiles) {
+    for (uint32_t c = first; c < last; ++c) {
         for (uint32_t half = 0; half < 2; ++half) {
-            const CoreLocalMem<const volatile uint16_t> src_chunk(
+            const uint32_t* src = reinterpret_cast<const uint32_t*>(
                 pack_l1 + c * tile_rows::tile_bytes + tile_rows::chunk_offset(tile_row, half));
-            const CoreLocalMem<volatile uint16_t> dst_chunk(
+            volatile uint32_t* dst = reinterpret_cast<volatile uint32_t*>(
                 row_l1 + c * 2 * tile_rows::half_row_bytes + half * tile_rows::half_row_bytes);
-            for (uint32_t k = 0; k < 16; ++k) {
-                const uint16_t value = src_chunk[k];
-                dst_chunk[k] = value == 0x8000 ? 0 : value;
+#pragma GCC unroll 8
+            for (uint32_t k = 0; k < tile_rows::half_row_bytes / 4; ++k) {
+                uint32_t w = src[k];
+                if ((w & 0xFFFFu) == 0x8000u) {
+                    w &= 0xFFFF0000u;
+                }
+                if ((w >> 16) == 0x8000u) {
+                    w &= 0x0000FFFFu;
+                }
+                dst[k] = w;
             }
         }
     }

@@ -4,11 +4,13 @@
 """qsa_rows program 2, ``main_tail_rows``: the verify tile's main tail as one program.
 
 The decode ``qsa_block.main_tail`` program with its KV stage replaced (``qsa_block.KVStage``); the norm, RoPE and
-query kernels are per tile row, so they run unchanged on the tile's 32 rows. The KV core reads the current block back,
-scatters row j < R of the packed tiles into slot (P + j) & 31 of that block or of the next block's zero rows, zeroes
-the current block's rows past them, and writes both blocks, the same rows the op chain rewrites. A placed -0 is
-canonicalized to +0 as in the chain; a kept -0 in the resident block stays -0 here where the chain reads +0
-(numerically inert). Rows past R are stale and never read for the KV write.
+query kernels are per tile row, so they run unchanged on the tile's 32 rows. The KV core packs row j < R of the tiles
+into a row-major row (the value halves while the key cores still run) and writes it at cache row P + j (the current
+block, or the next one), and a zero row at every other row of the current block from P % 32 on and of the next block:
+the bytes the op chain leaves in both blocks. The current block's rows below P % 32 are not written (QS1: the earlier
+form read them back and rewrote the same bytes). A placed -0 is canonicalized to +0 as in the chain; a kept -0 in the
+resident block stays -0 here where the chain reads +0 (numerically inert). Rows past R are stale and never read for the
+KV write.
 """
 
 from __future__ import annotations

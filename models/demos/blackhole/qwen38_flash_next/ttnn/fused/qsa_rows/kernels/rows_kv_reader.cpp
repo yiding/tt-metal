@@ -3,11 +3,12 @@
 //
 // main_tail_rows, the KV core's reader (one core): the packed KV write on the 32-row tile at R real rows. The value
 // tiles (8) come from the v projection window, the key's rotated (8, 9) and normalized tiles (10..15) from the key
-// cores (into cb_pack, each hand-off counted on its semaphore). The current cache block (32 row-major rows at P & ~31,
-// P = first_position) is read back, row j < R in that block replaces row (P + j) & 31 with the packed row [v_j | k_j]
-// (-0 -> +0), its rows past P % 32 + R - 1 are zeroed, and the 32 rows go to the writer (cb_block); then, unless
-// single_row, the next block: 32 zero rows with the rows crossing the block edge at their slots (cb_next). Rows past R
-// are never read; R is read from a uint32 [1, 1, 1, 1] page and clamped to 32.
+// cores (into cb_pack, each hand-off counted on its semaphore). Row j < R becomes the packed row-major row [v_j | k_j]
+// (-0 -> +0) in page j of cb_block (the value halves while the key cores still run); page 0 of cb_next is one zero
+// row. The writer puts row j at cache row P + j (P = first_position; the current block, or unless single_row the next)
+// and the zero row at the blocks' other rows from P % 32 on (QS1: the rows below P % 32 are not read back and
+// rewritten, they keep their bytes; the cache ends as the read-back form left it). Rows past R are never read; R is
+// read from a uint32 [1, 1, 1, 1] page and clamped to 32.
 // Compile-time args: TensorAccessorArgs cache, v, position, rows.  Runtime args: 0 cache, 1 v, 2 position, 3 rows
 // addresses, 4 first tile of the value in v, 5 single_row.
 // PAGED (compile-time define, D40): + TensorAccessorArgs page table; runtime args 6 table address, 7 shift, 8 page
@@ -77,6 +78,7 @@ void kernel_main() {
         }
         noc.async_read_barrier();
         invalidate_l1_cache();
+        asm volatile("" ::: "memory");  // the plain loads below stay after the landed tiles
     }
     const uint32_t first_position = kv_pos[0];
     const uint32_t rows_read = kv_pos[row_count_offset_bytes / sizeof(uint32_t)];
@@ -97,50 +99,26 @@ void kernel_main() {
     kv_pos[2] = next_row;
     CircularBuffer(cb_kv_pos).push_back(1);
 
-    // the current block, read back
+    // one zero row for the writer (the blocks' rows past the placed ones), handed over at once
+    CircularBuffer(cb_next).reserve_back(1);
+    tile_rows::fill_words(CircularBuffer(cb_next).get_write_ptr(), query_row_bytes / 4, 0u);
+    CircularBuffer(cb_next).push_back(1);
+    // this pass's rows, row j in page j: the value halves now, the key halves once the key cores hand them over
     CircularBuffer(cb_block).reserve_back(block_pages);
     const uint32_t block_l1 = CircularBuffer(cb_block).get_write_ptr();
-    {
-        for (uint32_t k = 0; k < tile_rows::rows_per_tile; ++k) {
-            noc.async_read(
-                cache,
-                CircularBuffer(cb_block),
-                query_row_bytes,
-                {.page_id = block_row + k, .offset_bytes = 0},
-                {.offset_bytes = k * query_row_bytes});
-        }
-        noc.async_read_barrier();
-        invalidate_l1_cache();
+    for (uint32_t j = 0; j < rows; ++j) {
+        pack_row_to_rm(pack_l1, j, block_l1 + j * query_row_bytes, 0, head_tiles);
     }
     {
         key_rotated_handoff.wait_min(1);
         key_normalized_handoff.wait_min(1);
         invalidate_l1_cache();
+        asm volatile("" ::: "memory");  // pack_row_to_rm's plain loads of the key tiles stay after the hand-off
     }
-    // this pass's rows into the current block; the crossing rows into the next block's zero rows
-    CircularBuffer(cb_next).reserve_back(block_pages);
-    const uint32_t next_l1 = CircularBuffer(cb_next).get_write_ptr();
-    if (!single_row) {
-        tile_rows::fill_words(next_l1, block_pages * query_row_bytes / 4, 0u);
-    }
-    {
-        for (uint32_t j = 0; j < rows; ++j) {
-            const uint32_t position = first_position + j;
-            const uint32_t slot = position & 31u;
-            if ((position & ~31u) == block) {
-                pack_row_to_rm(pack_l1, j, block_l1 + slot * query_row_bytes);
-            } else if (!single_row) {
-                pack_row_to_rm(pack_l1, j, next_l1 + slot * query_row_bytes);
-            }
-        }
-        // keep the block's rows below P % 32, place rows P % 32 .. P % 32 + R - 1, and zero the rows past them (+0, as
-        // 0 * x + 0 in the op chain; no sparse row names them before a later pass rewrites them)
-        for (uint32_t slot = (first_position & 31u) + rows; slot < tile_rows::rows_per_tile; ++slot) {
-            tile_rows::fill_words(block_l1 + slot * query_row_bytes, query_row_bytes / 4, 0u);
-        }
+    for (uint32_t j = 0; j < rows; ++j) {
+        pack_row_to_rm(pack_l1, j, block_l1 + j * query_row_bytes, head_tiles, pack_tiles);
     }
     CircularBuffer(cb_block).push_back(block_pages);
-    CircularBuffer(cb_next).push_back(block_pages);
     key_rotated_handoff.set(0);
     key_normalized_handoff.set(0);
 }

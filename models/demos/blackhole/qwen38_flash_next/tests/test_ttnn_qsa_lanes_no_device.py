@@ -477,7 +477,8 @@ def test_lane_body_is_the_decode_walk_on_the_lane_layout_and_the_other_bodies_ar
     body = inspect.getsource(Qwen38TTNNQSA.forward_decode_lanes)
     order = (
         "self._all_gather_hidden_rows(hidden_rows, constants)",
-        "self._index_projection_rows(full_hidden, None, cos, sin, constants)",
+        # QS1: then_main holds the main projections' windows of the TP2 merged linear for the pass's next call
+        "self._index_projection_rows(full_hidden, None, cos, sin, constants, then_main=True)",
         "self._write_compressed_index_lanes(state, raw_key, block_start_cos, block_start_sin, lanes, lane_constants)",
         "self._score_blocks_lanes(index_query, state, lanes, lane_constants)",
         # M4 W14b: the state rides along (a paged lane state translates its rows through the lanes' table)

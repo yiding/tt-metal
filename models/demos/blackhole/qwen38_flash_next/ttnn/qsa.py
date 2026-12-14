@@ -60,6 +60,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.decode_matmul import (
     dram_sharded_matmul_configs,
     dram_sharded_row_tiles,
     dram_sharded_weight_memory_config,
+    is_dram_interleaved,
     prefill_linear,
     prefill_matmul_program_config,
     validate_decode_dram_workers,
@@ -343,6 +344,13 @@ PROJECTION_FIRST_TILE = {
 # fused/registry.py TP_ADMITTED. The merged projection weight (the fused tails' one-linear form) is built at TP4 only:
 # at TP2/TP1 the tails read the separate linears' shards.
 FUSED_TP_ADMITTED = TP_SIZE == 4
+# TP2 (QS1): the merged weight is the only resident copy of the five projections (from_checkpoint builds no separate
+# weights: ~+0 DRAM). The decode programs run it as one linear (bitwise the five: each output tile sums its K tiles in
+# the one-reader order whatever the other columns; measured -25 us per call q38, -23 us a3b) and every other path reads
+# column windows of its output (decode chains, prefill chunks / slabs / row groups: one merged linear, then whole-tile
+# column slices, the same bits). A container built with the separate weights (the dev tests' random ones) keeps them.
+MERGED_ONLY_TP = TP_SIZE == 2
+PROJECTION_WIDTH = dict(PROJECTION_COLUMNS)
 # The chunk row counts the qsa_rows chunk programs serve (measured, trace replay at TP2/TP1: see the U3 lab note).
 # Program 1 (score merge): TP4 its validated 32-row tile; TP2 also the 128-row chunk, whose rows the merge splits over
 # cores (32 rows -20 us, 128 rows -53 us against the chain); TP1 has no merge.  Program 3 (selection): TP4's 32-row tile
@@ -988,21 +996,26 @@ class Qwen38TTNNQSAWeights:
         # Projection weights are DRAM width-sharded for the decode matmul program, under tensorbin names no interleaved
         # cache uses.
         blocks = qsa_device_weight_blocks(qg, k, v, out, index_qk)
-        qg_tt = upload(
+        separate = not MERGED_ONLY_TP
+
+        def upload_separate(*args, **kwargs):
+            return upload(*args, **kwargs) if separate else None
+
+        qg_tt = upload_separate(
             blocks["qg"][0],
             "qg_dram_sharded",
             output_mapper,
             dram_sharded_weight_memory_config(mesh_device, HIDDEN_SIZE, 2 * LOCAL_QUERY_WIDTH),
             dtype=weight_dtype,
         )
-        k_tt = upload(
+        k_tt = upload_separate(
             blocks["k"][0],
             "k_pair_grouped_dram_sharded",
             output_mapper,
             dram_sharded_weight_memory_config(mesh_device, HIDDEN_SIZE, LOCAL_KV_WIDTH),
             dtype=weight_dtype,
         )
-        v_tt = upload(
+        v_tt = upload_separate(
             blocks["v"][0],
             "v_pair_grouped_dram_sharded",
             output_mapper,
@@ -1019,14 +1032,14 @@ class Qwen38TTNNQSAWeights:
 
         index_q = index_qk[: INDEX_QUERY_HEADS * INDEX_HEAD_DIM]
         index_k = index_qk[INDEX_QUERY_HEADS * INDEX_HEAD_DIM :]
-        index_q_tt = upload(
+        index_q_tt = upload_separate(
             blocks["index_q"][0],
             "index_q_dram_sharded",
             output_mapper,
             dram_sharded_weight_memory_config(mesh_device, HIDDEN_SIZE, INDEX_QUERY_HEADS_PER_DEVICE * INDEX_HEAD_DIM),
             dtype=weight_dtype,
         )
-        index_k_tt = upload(
+        index_k_tt = upload_separate(
             blocks["index_k"][0],
             "index_k_dram_sharded",
             replicate_mapper,
@@ -1034,7 +1047,7 @@ class Qwen38TTNNQSAWeights:
             dtype=weight_dtype,
         )
         # The served fused path's one-linear form of the five projections above: the same device blocks side by side.
-        # Only the TP4 fused tails read it; at TP2/TP1 it is not built (the chains run the five linears).
+        # TP4 keeps both forms; TP2 (MERGED_ONLY_TP) builds this one only; TP1 the separate ones only.
         projections_tt = (
             upload(
                 _merged_projections(qg, k, v, index_q, index_k),
@@ -1043,7 +1056,7 @@ class Qwen38TTNNQSAWeights:
                 dram_sharded_weight_memory_config(mesh_device, HIDDEN_SIZE, PROJECTIONS_WIDTH),
                 dtype=weight_dtype,
             )
-            if FUSED_TP_ADMITTED
+            if FUSED_TP_ADMITTED or MERGED_ONLY_TP
             else None
         )
 
@@ -1057,14 +1070,16 @@ class Qwen38TTNNQSAWeights:
         index_q_norm_tt = norm(index_q_norm, "index_q_norm_offset")
         index_k_norm_tt = norm(index_k_norm, "index_k_norm_offset")
 
-        mesh_contract.validate_tensor(qg_tt, placement=TensorPlacement.HEAD_SHARDED, shard_dim=3)
-        mesh_contract.validate_tensor(k_tt, placement=TensorPlacement.KV_PAIR_GROUPED, shard_dim=3)
-        mesh_contract.validate_tensor(v_tt, placement=TensorPlacement.KV_PAIR_GROUPED, shard_dim=3)
+        if separate:
+            mesh_contract.validate_tensor(qg_tt, placement=TensorPlacement.HEAD_SHARDED, shard_dim=3)
+            mesh_contract.validate_tensor(k_tt, placement=TensorPlacement.KV_PAIR_GROUPED, shard_dim=3)
+            mesh_contract.validate_tensor(v_tt, placement=TensorPlacement.KV_PAIR_GROUPED, shard_dim=3)
+            mesh_contract.validate_tensor(index_q_tt, placement=TensorPlacement.HEAD_SHARDED, shard_dim=3)
+            mesh_contract.validate_tensor(index_k_tt, placement=TensorPlacement.REPLICATED)
         mesh_contract.validate_tensor(out_tt, placement=TensorPlacement.HEAD_SHARDED, shard_dim=2)
-        mesh_contract.validate_tensor(index_q_tt, placement=TensorPlacement.HEAD_SHARDED, shard_dim=3)
         if projections_tt is not None:
             mesh_contract.validate_tensor(projections_tt, placement=TensorPlacement.HEAD_SHARDED, shard_dim=3)
-        for value in (index_k_tt, q_norm_tt, k_norm_tt, index_q_norm_tt, index_k_norm_tt):
+        for value in (q_norm_tt, k_norm_tt, index_q_norm_tt, index_k_norm_tt):
             mesh_contract.validate_tensor(value, placement=TensorPlacement.REPLICATED)
         result = cls(
             source_kind=source_kind,
@@ -1140,6 +1155,11 @@ class Qwen38TTNNQSAWeights:
                     (1, 1, HIDDEN_SIZE, PROJECTIONS_WIDTH),
                 ),
             )
+        if self.merged_only:
+            if self.projections is None:
+                raise RuntimeError("a QSA container without the separate projection weights needs the merged one")
+            # only the out projection and the merged weight are resident (MERGED_ONLY_TP)
+            expected = tuple(entry for entry in expected if entry[0] in ("out", "projections"))
         for name, tensor, placement, shard_dim, shape in expected:
             mesh_contract.validate_tensor(tensor, placement=placement, shard_dim=shard_dim)
             _require_shape(tensor, shape, f"QSA {name} weight")
@@ -1152,12 +1172,20 @@ class Qwen38TTNNQSAWeights:
             ("index_q_norm", self.index_q_norm, INDEX_HEAD_DIM),
             ("index_k_norm", self.index_k_norm, INDEX_HEAD_DIM),
         ):
+            if tensor is None and name == "index_k" and self.merged_only:
+                continue
             mesh_contract.validate_tensor(tensor, placement=TensorPlacement.REPLICATED)
             expected_shape = (1, 1, HIDDEN_SIZE, width) if name == "index_k" else (1, 1, 1, width)
             _require_shape(tensor, expected_shape, f"QSA {name} weight")
             expected_dtype = self.weight_dtype if name == "index_k" else ttnn.bfloat16  # index_k is a matmul weight
             if tensor.dtype != expected_dtype:
                 raise RuntimeError(f"QSA {name} weight must be {expected_dtype}, got {tensor.dtype}")
+
+    @property
+    def merged_only(self) -> bool:
+        """The five projections live only in ``projections`` (TP2 from the checkpoint, MERGED_ONLY_TP)."""
+
+        return self.qg is None
 
     def deallocate(self) -> None:
         """Release all resident weights owned by this container."""
@@ -4159,9 +4187,10 @@ class Qwen38TTNNQSA:
         # projections); the TP2/TP1 widths run one reader.
         qg_workers = workers if (HIDDEN_SIZE, 2 * LOCAL_QUERY_WIDTH) in TWO_WORKER_PROJECTIONS else 1
         out_workers = workers if (LOCAL_QUERY_WIDTH, HIDDEN_SIZE) in TWO_WORKER_PROJECTIONS else 1
-        validate_dram_sharded_weight(
-            weights.qg, mesh_device, HIDDEN_SIZE, 2 * LOCAL_QUERY_WIDTH, num_workers_per_dram_bank=qg_workers
-        )
+        if not weights.merged_only:
+            validate_dram_sharded_weight(
+                weights.qg, mesh_device, HIDDEN_SIZE, 2 * LOCAL_QUERY_WIDTH, num_workers_per_dram_bank=qg_workers
+            )
         validate_dram_sharded_weight(
             weights.out, mesh_device, LOCAL_QUERY_WIDTH, HIDDEN_SIZE, num_workers_per_dram_bank=out_workers
         )
@@ -4177,7 +4206,8 @@ class Qwen38TTNNQSA:
             mesh_device, HIDDEN_SIZE, INDEX_QUERY_HEADS_PER_DEVICE * INDEX_HEAD_DIM, num_cores=8
         )
         # the served fused path's merged projection (_project_merged): one reader per bank whatever the builder's
-        # count (3840 columns are not in the two-reader table), 15 output tiles per storage core, no padding
+        # count (3840 columns are not in the two-reader table), 15 output tiles per storage core, no padding (TP4);
+        # TP2: the program table's entry for its width (decode_matmul), the one-reader bank layout
         if weights.projections is not None:
             validate_dram_sharded_weight(
                 weights.projections, mesh_device, HIDDEN_SIZE, PROJECTIONS_WIDTH, num_workers_per_dram_bank=1
@@ -4271,8 +4301,9 @@ class Qwen38TTNNQSA:
         # The served path's one linear for the five projections (_project_merged): both fused tails read their column
         # windows of its shard, so it needs both on and the merged weight resident (a container built without it, the
         # dev microtests' random weights, runs the separate linears).  The lanes run the separate linears.
-        self.merged_projections = (
-            self._index_tail_fused is not None and self._main_tail_fused is not None and weights.projections is not None
+        # TP2 from the checkpoint (MERGED_ONLY_TP): the merged weight is the only one, so every path reads it
+        self.merged_projections = weights.projections is not None and (
+            weights.merged_only or (self._index_tail_fused is not None and self._main_tail_fused is not None)
         )
         switches = (
             self._index_tail_fused,
@@ -5254,23 +5285,26 @@ class Qwen38TTNNQSA:
         return full_hidden
 
     def _index_projection(self, full_hidden, cos, sin):
-        index_q_ws = ttnn.linear(
-            full_hidden,
-            self.weights.index_q,
-            memory_config=ttnn.L1_WIDTH_SHARDED_MEMORY_CONFIG,
-            program_config=self.index_q_program_config,
-            compute_kernel_config=self.projection_compute_config,
-        )
-        raw_key_ws = ttnn.linear(
-            full_hidden,
-            self.weights.index_k,
-            memory_config=ttnn.L1_WIDTH_SHARDED_MEMORY_CONFIG,
-            program_config=self.index_program_config,
-            compute_kernel_config=self.projection_compute_config,
-        )
-        index_q = ttnn.to_memory_config(index_q_ws, ttnn.DRAM_MEMORY_CONFIG)
-        raw_key = ttnn.to_memory_config(raw_key_ws, ttnn.DRAM_MEMORY_CONFIG)
-        _deallocate(index_q_ws, raw_key_ws)
+        if self.weights.merged_only:
+            index_q, raw_key = self._decode_projections(full_hidden, ("index_q", "index_k"))
+        else:
+            index_q_ws = ttnn.linear(
+                full_hidden,
+                self.weights.index_q,
+                memory_config=ttnn.L1_WIDTH_SHARDED_MEMORY_CONFIG,
+                program_config=self.index_q_program_config,
+                compute_kernel_config=self.projection_compute_config,
+            )
+            raw_key_ws = ttnn.linear(
+                full_hidden,
+                self.weights.index_k,
+                memory_config=ttnn.L1_WIDTH_SHARDED_MEMORY_CONFIG,
+                program_config=self.index_program_config,
+                compute_kernel_config=self.projection_compute_config,
+            )
+            index_q = ttnn.to_memory_config(index_q_ws, ttnn.DRAM_MEMORY_CONFIG)
+            raw_key = ttnn.to_memory_config(raw_key_ws, ttnn.DRAM_MEMORY_CONFIG)
+            _deallocate(index_q_ws, raw_key_ws)
         self.mesh_contract.validate_tensor(index_q, placement=TensorPlacement.HEAD_SHARDED, shard_dim=3)
         self.mesh_contract.validate_tensor(raw_key, placement=TensorPlacement.REPLICATED)
         _require_shape(index_q, (1, 1, 1, INDEX_QUERY_HEADS_PER_DEVICE * INDEX_HEAD_DIM), "local index query")
@@ -5340,31 +5374,34 @@ class Qwen38TTNNQSA:
         return None, 0, state.compressed_blocks + 1
 
     def _main_projection(self, full_hidden, cos, sin):
-        qg_ws = ttnn.linear(
-            full_hidden,
-            self.weights.qg,
-            memory_config=ttnn.L1_WIDTH_SHARDED_MEMORY_CONFIG,
-            program_config=self.qg_program_config,
-            compute_kernel_config=self.projection_compute_config,
-        )
-        k_ws = ttnn.linear(
-            full_hidden,
-            self.weights.k_pair_grouped,
-            memory_config=ttnn.L1_WIDTH_SHARDED_MEMORY_CONFIG,
-            program_config=self.kv_program_config,
-            compute_kernel_config=self.projection_compute_config,
-        )
-        v_ws = ttnn.linear(
-            full_hidden,
-            self.weights.v_pair_grouped,
-            memory_config=ttnn.L1_WIDTH_SHARDED_MEMORY_CONFIG,
-            program_config=self.kv_program_config,
-            compute_kernel_config=self.projection_compute_config,
-        )
-        qg = ttnn.to_memory_config(qg_ws, ttnn.DRAM_MEMORY_CONFIG)
-        k = ttnn.to_memory_config(k_ws, ttnn.DRAM_MEMORY_CONFIG)
-        v = ttnn.to_memory_config(v_ws, ttnn.DRAM_MEMORY_CONFIG)
-        _deallocate(qg_ws, k_ws, v_ws)
+        if self.weights.merged_only:
+            qg, k, v = self._decode_projections(full_hidden, ("qg", "k", "v"))
+        else:
+            qg_ws = ttnn.linear(
+                full_hidden,
+                self.weights.qg,
+                memory_config=ttnn.L1_WIDTH_SHARDED_MEMORY_CONFIG,
+                program_config=self.qg_program_config,
+                compute_kernel_config=self.projection_compute_config,
+            )
+            k_ws = ttnn.linear(
+                full_hidden,
+                self.weights.k_pair_grouped,
+                memory_config=ttnn.L1_WIDTH_SHARDED_MEMORY_CONFIG,
+                program_config=self.kv_program_config,
+                compute_kernel_config=self.projection_compute_config,
+            )
+            v_ws = ttnn.linear(
+                full_hidden,
+                self.weights.v_pair_grouped,
+                memory_config=ttnn.L1_WIDTH_SHARDED_MEMORY_CONFIG,
+                program_config=self.kv_program_config,
+                compute_kernel_config=self.projection_compute_config,
+            )
+            qg = ttnn.to_memory_config(qg_ws, ttnn.DRAM_MEMORY_CONFIG)
+            k = ttnn.to_memory_config(k_ws, ttnn.DRAM_MEMORY_CONFIG)
+            v = ttnn.to_memory_config(v_ws, ttnn.DRAM_MEMORY_CONFIG)
+            _deallocate(qg_ws, k_ws, v_ws)
         self.mesh_contract.validate_tensor(qg, placement=TensorPlacement.HEAD_SHARDED, shard_dim=3)
         self.mesh_contract.validate_tensor(k, placement=TensorPlacement.KV_PAIR_GROUPED, shard_dim=3)
         self.mesh_contract.validate_tensor(v, placement=TensorPlacement.KV_PAIR_GROUPED, shard_dim=3)
@@ -5956,6 +5993,9 @@ class Qwen38TTNNQSA:
         windows of that shard. ``rows`` is the row tile's valid rows: 1 for the decode step, B for the lanes.
         """
 
+        owned_merged = None
+        if projections is None and self.weights.merged_only:
+            projections = owned_merged = self._project_merged(full_hidden)
         if projections is None:
             index_q_ws = ttnn.linear(
                 full_hidden,
@@ -5991,6 +6031,7 @@ class Qwen38TTNNQSA:
             index_k_first=index_k_first,
             **_paged_kwargs(state),
         )
+        _deallocate(owned_merged)
         if projections is None:
             _deallocate(index_q_ws, raw_key_ws)
         _require_shape(rotated, (1, INDEX_QUERY_HEADS_PER_DEVICE, rows, INDEX_HEAD_DIM), "fused local index query")
@@ -6114,6 +6155,9 @@ class Qwen38TTNNQSA:
         lane state's flat cache (lane u's block lands at ``u * lane_rows + (P_u & ~31)``; 0 for the 1-row cache).
         """
 
+        if projections is None and self.weights.merged_only:
+            # the returned qg shard would be the merged one, whose qg window only the caller can pass on
+            raise ValueError("a merged-only QSA container's fused main tail needs the caller's merged shard")
         if projections is None:
             qg_ws = ttnn.linear(
                 full_hidden,
@@ -6451,6 +6495,8 @@ class Qwen38TTNNQSA:
         else:
             sparse_indices = self._materialize_row_generic(masked_scores, position, state)
 
+        if self._main_tail_fused is None:
+            _deallocate(merged)  # the index tail's only (the chain below runs its own projections)
         if self._main_tail_fused is not None:
             sparse_query, qg_ws = self._main_tail_step(full_hidden, cos, sin, state, position, projections=merged)
             local_attention = self._sparse_value_attention_fused(
@@ -6753,6 +6799,99 @@ class Qwen38TTNNQSA:
         _deallocate(*parts)
         return projected
 
+    # name -> (separate weight attribute, its decode program config attribute, the slab's exact grid)
+    _PROJECTION_LINEARS = {
+        "index_q": ("index_q", "index_q_program_config", True),
+        "index_k": ("index_k", "index_program_config", True),
+        "qg": ("qg", "qg_program_config", False),
+        "k": ("k_pair_grouped", "kv_program_config", False),
+        "v": ("v_pair_grouped", "kv_program_config", False),
+    }
+    # the windows' mesh placement: index_k is replicated, the others shard dim 3 (k / v pair-grouped)
+    _PROJECTION_SHARD_DIM = {"index_q": 3, "index_k": None, "qg": 3, "k": 3, "v": 3}
+
+    def _merged_windows(self, merged, names, rows: int, reference):
+        """Whole-tile column windows ``names`` of a merged projection output (any memory) as DRAM interleaved
+        ``[1, 1, rows, width]`` tensors: tile copies, the same bits as the separate linears' outputs (MERGED_ONLY_TP).
+        The caller keeps ``merged``."""
+
+        dram = ttnn.DRAM_MEMORY_CONFIG
+        source = merged if is_dram_interleaved(merged) else ttnn.to_memory_config(merged, dram)
+        windows = []
+        for name in names:
+            first = PROJECTION_FIRST_TILE[name] * ttnn.TILE_SIZE
+            end = first + PROJECTION_WIDTH[name]
+            window = ttnn.slice(source, (0, 0, 0, first), (1, 1, rows, end), memory_config=dram)
+            _retag_tensor(window, reference=reference, shard_dim=self._PROJECTION_SHARD_DIM[name])
+            windows.append(window)
+        if source is not merged:
+            _deallocate(source)
+        return windows
+
+    def _decode_projections(self, full_hidden, names):
+        """The named projections of the decode chain's gathered rows as DRAM interleaved tensors from the merged weight
+        (MERGED_ONLY_TP): one linear (:meth:`_project_merged`), then its windows."""
+
+        merged = self._project_merged(full_hidden)
+        windows = self._merged_windows(merged, names, _shape(full_hidden)[2], full_hidden)
+        _deallocate(merged)
+        return windows
+
+    def _projection_rows(self, full_hidden, names, hidden_tiles=None, *, one_call: bool = False, keep=()):
+        """The named projections over the chunk / slab rows (DRAM interleaved, in order).  Separate weights: their own
+        linears (:meth:`_linear_rows`, or :meth:`_linear_rows_one_call` for a row group).  Merged only
+        (MERGED_ONLY_TP): one linear on the merged weight, then whole-tile column windows (the same bits: each output
+        tile sums its K tiles in the same order whatever the columns); ``keep`` names further windows of that linear
+        held for the pass's next projection call on the same rows (:meth:`_take_projection_rows`), so a pass runs the
+        merged linear once."""
+
+        if not self.weights.merged_only:
+            outputs = []
+            for name in names:
+                attribute, config, exact = self._PROJECTION_LINEARS[name]
+                weight = getattr(self.weights, attribute)
+                if one_call:
+                    outputs.append(self._linear_rows_one_call(full_hidden, weight, exact=exact))
+                else:
+                    program_config = getattr(self, config)
+                    outputs.append(self._linear_rows(full_hidden, weight, program_config, hidden_tiles, exact=exact))
+            return outputs
+        held = self._take_projection_rows(full_hidden, names)
+        if held is not None:
+            return held
+        weight = self.weights.projections
+        if one_call:
+            merged = self._linear_rows_one_call(full_hidden, weight, exact=False)
+        else:
+            merged = self._linear_rows(full_hidden, weight, self.proj_program_config, hidden_tiles, exact=False)
+        windows = self._merged_windows(merged, (*names, *keep), _shape(full_hidden)[2], full_hidden)
+        _deallocate(merged)
+        if keep:
+            self._held_projection_rows = (_tensor_key(full_hidden), dict(zip(keep, windows[len(names) :])))
+        return windows[: len(names)]
+
+    def _take_projection_rows(self, full_hidden, names):
+        """The windows ``names`` a previous :meth:`_projection_rows` call on these rows held (None: none held); the
+        held windows not asked for are released."""
+
+        held = self.__dict__.pop("_held_projection_rows", None)
+        if held is None:
+            return None
+        key, windows = held
+        if key != _tensor_key(full_hidden) or not all(name in windows for name in names):
+            _deallocate(*windows.values())
+            return None
+        taken = [windows.pop(name) for name in names]
+        _deallocate(*windows.values())
+        return taken
+
+    def _main_rows_keep(self, rows: int) -> tuple[str, ...]:
+        """The windows the pass's main projections take after its index projections: qg, and K / V unless the slab's
+        resident [k | v] linear serves them."""
+
+        resident_kv = is_slab_rows(rows) and LOCAL_KV_HEADS == 1 and self.prefill_dense.resident("kv") is not None
+        return ("qg",) if resident_kv else ("qg", "k", "v")
+
     def _linear_rows(self, full_hidden, weight, program_config, hidden_tiles, *, exact: bool):
         """A DRAM-sharded decode linear over the chunk rows: one call on the gathered shard at 32 rows, one
         call per row tile (``hidden_tiles``, from :meth:`_hidden_row_tiles`) at 128 rows, the outputs
@@ -6799,13 +6938,14 @@ class Qwen38TTNNQSA:
         _deallocate(*projected_tiles)
         return projected
 
-    def _index_projection_rows(self, full_hidden, hidden_tiles, cos, sin, constants: Qwen38TTNNQSAChunkConstants):
+    def _index_projection_rows(
+        self, full_hidden, hidden_tiles, cos, sin, constants: Qwen38TTNNQSAChunkConstants, *, then_main: bool = False
+    ):
+        """``then_main``: the pass's main projections follow on these rows (merged only: their windows are held)."""
+
         rows = constants.rows
-        index_q = self._linear_rows(
-            full_hidden, self.weights.index_q, self.index_q_program_config, hidden_tiles, exact=True
-        )
-        raw_key = self._linear_rows(
-            full_hidden, self.weights.index_k, self.index_program_config, hidden_tiles, exact=True
+        index_q, raw_key = self._projection_rows(
+            full_hidden, ("index_q", "index_k"), hidden_tiles, keep=self._main_rows_keep(rows) if then_main else ()
         )
         self.mesh_contract.validate_tensor(index_q, placement=TensorPlacement.HEAD_SHARDED, shard_dim=3)
         self.mesh_contract.validate_tensor(raw_key, placement=TensorPlacement.REPLICATED)
@@ -7376,17 +7516,12 @@ class Qwen38TTNNQSA:
         reads its columns there), no gate head slices."""
 
         rows = constants.rows
-        qg = self._linear_rows(full_hidden, self.weights.qg, self.qg_program_config, hidden_tiles, exact=False)
         # the resident [k | v] sibling (prefill_dense) holds one K/V head per device: TP1's two heads run the two linears
         if is_slab_rows(rows) and LOCAL_KV_HEADS == 1 and self.prefill_dense.resident("kv") is not None:
+            (qg,) = self._projection_rows(full_hidden, ("qg",), hidden_tiles)
             k, v = self._fused_kv_rows(full_hidden, rows)
         else:
-            k = self._linear_rows(
-                full_hidden, self.weights.k_pair_grouped, self.kv_program_config, hidden_tiles, exact=False
-            )
-            v = self._linear_rows(
-                full_hidden, self.weights.v_pair_grouped, self.kv_program_config, hidden_tiles, exact=False
-            )
+            qg, k, v = self._projection_rows(full_hidden, ("qg", "k", "v"), hidden_tiles)
         self.mesh_contract.validate_tensor(qg, placement=TensorPlacement.HEAD_SHARDED, shard_dim=3)
         self.mesh_contract.validate_tensor(k, placement=TensorPlacement.KV_PAIR_GROUPED, shard_dim=3)
         self.mesh_contract.validate_tensor(v, placement=TensorPlacement.KV_PAIR_GROUPED, shard_dim=3)
@@ -7503,6 +7638,7 @@ class Qwen38TTNNQSA:
         prefill_qg=None,
         gated_memory_config=None,
         qg_owned: bool = True,
+        qg_first: int = 0,
     ):
         # q = [zeros | Q at its group's K columns] per local head over the rows, untilized, the zero heads appended
         # (_sparse_query) -- unless a fused tail built it (``sparse_query``: the verify rows' main tail, 32 heads, or
@@ -7534,17 +7670,23 @@ class Qwen38TTNNQSA:
             pad_to=None if live_view else rows,
         )
         if _shape(sparse_output)[2] != rows and not (
-            self._post_attention_rows is not None and self._post_attention_rows_admits(sparse_output, qg_ws)
+            self._post_attention_rows is not None and self._post_attention_rows_admits(sparse_output, qg_ws, qg_first)
         ):
             # program 5 refuses the live rows: the chain's tile
             sparse_output = self._pad_live_output(sparse_output, rows)
         if qg_ws is not None:
             # the verify tile under program 5 (qsa_rows_post_attention): the qg shard came instead of the chain's
             # gate.  The program serves the row-tile form it admits; any other form takes the chain's gate from it.
-            if self._post_attention_rows is not None and self._post_attention_rows_admits(sparse_output, qg_ws):
+            admitted = self._post_attention_rows is not None and self._post_attention_rows_admits(
+                sparse_output, qg_ws, qg_first
+            )
+            if admitted:
                 # DQ1's shared verify body lands the gated rows in DRAM (merged before one out-projection), owns qg
                 local_flat = self._post_attention_rows(
-                    sparse_output, qg_ws, memory_config=gated_memory_config or self.out_act_memory_config
+                    sparse_output,
+                    qg_ws,
+                    memory_config=gated_memory_config or self.out_act_memory_config,
+                    qg_first=qg_first,
                 )
                 _deallocate(sparse_output)
                 if qg_owned:
@@ -7553,7 +7695,7 @@ class Qwen38TTNNQSA:
                 self.mesh_contract.validate_tensor(local_flat, placement=TensorPlacement.HEAD_SHARDED, shard_dim=3)
                 _require_shape(local_flat, (1, 1, rows, LOCAL_QUERY_WIDTH), "fused gated QSA attention rows")
                 return local_flat
-            gate = self._gate_from_qg(qg_ws, rows, state.packed_kv_cache)
+            gate = self._gate_from_qg(qg_ws, rows, state.packed_kv_cache, qg_first=qg_first)
         if prefill_qg is not None:
             gate_rows = self._prefill_gate
             if gate_rows is not None and gate_rows.gate_admits(sparse_output, prefill_qg, rows):
@@ -7667,9 +7809,7 @@ class Qwen38TTNNQSA:
             _retag_tensor(full_hidden, reference=attention_input, shard_dim=None)
         _require_shape(full_hidden, (1, 1, rows, HIDDEN_SIZE), "QSA row-group hidden rows all-gather")
         self.mesh_contract.validate_tensor(full_hidden, placement=TensorPlacement.REPLICATED)
-        index_q = self._linear_rows_one_call(full_hidden, self.weights.index_q, exact=True)
-        raw_key = self._linear_rows_one_call(full_hidden, self.weights.index_k, exact=True)
-        qg = self._linear_rows_one_call(full_hidden, self.weights.qg, exact=False)
+        index_q, raw_key, qg = self._projection_rows(full_hidden, ("index_q", "index_k", "qg"), one_call=True)
         kv = self.prefill_dense.fused_linear(
             full_hidden, "kv", rows, compute_kernel_config=self.projection_compute_config, k_cap=ROW_GROUP_KV_K_CAP
         )
@@ -7853,7 +7993,7 @@ class Qwen38TTNNQSA:
         lands in the KV cache here. -> (sparse query, qg rows)."""
 
         rows = constants.rows
-        qg = self._linear_rows_one_call(full_hidden, self.weights.qg, exact=False)
+        (qg,) = self._projection_rows(full_hidden, ("qg",), one_call=True)
         kv = self.prefill_dense.fused_linear(
             full_hidden, "kv", rows, compute_kernel_config=self.projection_compute_config
         )
@@ -7914,7 +8054,9 @@ class Qwen38TTNNQSA:
 
         full_hidden = self._all_gather_hidden_rows(hidden_rows, constants)
         hidden_tiles = self._hidden_row_tiles(full_hidden, constants)
-        index_query, raw_key = self._index_projection_rows(full_hidden, hidden_tiles, cos, sin, constants)
+        index_query, raw_key = self._index_projection_rows(
+            full_hidden, hidden_tiles, cos, sin, constants, then_main=True
+        )
         self._write_compressed_index_chunk(
             state, chunk_state, raw_key, block_start_cos, block_start_sin, chunk, constants
         )
@@ -8326,6 +8468,12 @@ class Qwen38TTNNQSA:
         ``projections`` (DQ1, the shared lanes body): this lane's ``(index_q, raw_key)`` rows in place of the linears
         (the caller's; ``full_hidden`` is the placement reference only)."""
 
+        owned_merged = None
+        if projections is None and self.weights.merged_only:
+            # a merged-only container (MERGED_ONLY_TP): this step's own merged linear, read through its windows
+            owned_merged = self._project_merged(full_hidden)
+            projections = (owned_merged, owned_merged)
+            firsts = (PROJECTION_FIRST_TILE["index_q"], PROJECTION_FIRST_TILE["index_k"])
         if projections is None:
             index_q_ws, raw_key_ws = self._index_projections_rows(full_hidden)
         else:
@@ -8349,6 +8497,7 @@ class Qwen38TTNNQSA:
             **_paged_kwargs(state),
             **({} if firsts == (0, 0) else {"index_q_first": firsts[0], "index_k_first": firsts[1]}),
         )
+        _deallocate(owned_merged)
         if projections is None:
             _deallocate(index_q_ws, raw_key_ws)
         _require_shape(rotated, (1, INDEX_QUERY_HEADS_PER_DEVICE, CHUNK_ROWS, INDEX_HEAD_DIM), "fused verify index query")
@@ -8358,6 +8507,9 @@ class Qwen38TTNNQSA:
 
     def _index_projections_rows(self, full_hidden):
         """The index query and raw key linears on the gathered 32-row tile (L1 width-sharded outputs)."""
+
+        if self.weights.merged_only:
+            raise ValueError("a merged-only QSA container has no separate projection weights (see _project_merged)")
 
         index_q_ws = ttnn.linear(
             full_hidden,
@@ -8377,6 +8529,9 @@ class Qwen38TTNNQSA:
 
     def _main_projections_rows(self, full_hidden):
         """The query-gate, key and value linears on the gathered 32-row tile (L1 width-sharded outputs)."""
+
+        if self.weights.merged_only:
+            raise ValueError("a merged-only QSA container has no separate projection weights (see _project_merged)")
 
         qg_ws = ttnn.linear(
             full_hidden,
@@ -8412,6 +8567,9 @@ class Qwen38TTNNQSA:
         query ``[1,32,32,512]`` ROW_MAJOR and the gate ``[1,6,32,256]`` TILE (or the qg shard)."""
 
         rows = constants.rows
+        if projections is None and self.weights.merged_only:
+            # the returned qg shard would be the merged one, whose qg window only the caller can pass on
+            raise ValueError("a merged-only QSA container's fused rows main tail needs the caller's merged shard")
         # DQ1 (the shared lanes body): this lane's (qg, k, v) rows from the caller, which owns them all
         qg_ws, k_ws, v_ws = self._main_projections_rows(full_hidden) if projections is None else projections
         # D40 D: the query's R live rows only, where the live rows' key-split sparse_sdpa takes them
@@ -8446,21 +8604,22 @@ class Qwen38TTNNQSA:
             # program 5 (qsa_rows_post_attention) reads the gate straight from the qg shard after sparse_sdpa: the
             # shard travels as its own argument (never as the chain's gate), so only the verify tile can take it
             return sparse_query, None, qg_ws
-        gate = self._gate_from_qg(qg_ws, rows, full_hidden)
+        gate = self._gate_from_qg(qg_ws, rows, full_hidden, qg_first=firsts[0])
         return sparse_query, gate, None
 
-    def _gate_from_qg(self, qg_ws, rows: int, reference):
+    def _gate_from_qg(self, qg_ws, rows: int, reference, *, qg_first: int = 0):
         """The chain's gate ``[1, 6, rows, 256]`` from the qg projection's L1 shard: head h's second 256 columns of its
         512, the interleaved copy first (as ``_linear_rows`` makes), the six slices concatenated on the head dim;
         ``reference`` carries the mesh placement the gate is retagged with (the gathered hidden or the KV cache)."""
 
         qg = ttnn.to_memory_config(qg_ws, ttnn.DRAM_MEMORY_CONFIG)
         _deallocate(qg_ws)
+        offset = qg_first * ttnn.TILE_SIZE  # the qg window of a merged shard (0: the qg shard itself)
         gate_heads = [
             ttnn.slice(
                 qg,
-                (0, 0, 0, head * 2 * HEAD_DIM + HEAD_DIM),
-                (1, 1, rows, (head + 1) * 2 * HEAD_DIM),
+                (0, 0, 0, offset + head * 2 * HEAD_DIM + HEAD_DIM),
+                (1, 1, rows, offset + (head + 1) * 2 * HEAD_DIM),
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
             )
             for head in range(QUERY_HEADS_PER_DEVICE)
@@ -8601,11 +8760,26 @@ class Qwen38TTNNQSA:
             )
 
         full_hidden = self._all_gather_hidden_rows(hidden_rows, constants)
+        main_fused = (
+            self.verify_rows_main_tail(verify.rows, state) and verify.position is not None and ROWS_MAIN_TAIL_FUSED
+        )
+        # MERGED_ONLY_TP: the five projections as one linear whose windows both fused tails and program 5 read
+        merged = self._project_merged(full_hidden) if self.weights.merged_only and main_fused else None
+        index_firsts = (PROJECTION_FIRST_TILE["index_q"], PROJECTION_FIRST_TILE["index_k"])
         # The verify rows are one 32-row tile: the gathered shard is every linear's input (no row tiles).
         if self._index_tail_rows is not None and verify.position is not None:
             # qsa_rows program 6 (D40 C): the index query tail and the compressed-index write as one program
             index_query = self._index_tail_rows_step(
-                full_hidden, cos, sin, block_start_cos, block_start_sin, state, verify_state, verify
+                full_hidden,
+                cos,
+                sin,
+                block_start_cos,
+                block_start_sin,
+                state,
+                verify_state,
+                verify,
+                projections=None if merged is None else (merged, merged),
+                firsts=(0, 0) if merged is None else index_firsts,
             )
         else:
             index_query, raw_key = self._index_projection_rows(full_hidden, None, cos, sin, constants)
@@ -8632,8 +8806,24 @@ class Qwen38TTNNQSA:
         # main_tail_rows writes the flat cache or (D40, TP2) the paged pool through table row 0; its sparse query has
         # 32 heads, which only the live rows' key-split sdpa takes at TP2 (a one-core-per-row call wants 16)
         # (verify_rows_main_tail checks ROWS_MAIN_TAIL_FUSED too; kept here so the switch stays visible at the branch)
-        if self.verify_rows_main_tail(verify.rows, state) and verify.position is not None and ROWS_MAIN_TAIL_FUSED:
-            sparse_query, gate, qg_ws = self._main_tail_rows_step(full_hidden, cos, sin, state, verify, constants)
+        if main_fused:
+            if merged is None:
+                sparse_query, gate, qg_ws = self._main_tail_rows_step(full_hidden, cos, sin, state, verify, constants)
+                qg_first = 0
+            else:
+                qg_first = PROJECTION_FIRST_TILE["qg"]
+                sparse_query, gate, qg_ws = self._main_tail_rows_step(
+                    full_hidden,
+                    cos,
+                    sin,
+                    state,
+                    verify,
+                    constants,
+                    projections=(merged, merged, merged),
+                    firsts=(qg_first, PROJECTION_FIRST_TILE["k"], PROJECTION_FIRST_TILE["v"]),
+                )
+                if qg_ws is None:  # the chain's gate was cut from the merged shard (_gate_from_qg released it)
+                    qg_first = 0
             local_attention = self._sparse_value_attention_rows(
                 None,
                 gate,
@@ -8643,6 +8833,7 @@ class Qwen38TTNNQSA:
                 sparse_query=sparse_query,
                 qg_ws=qg_ws,
                 live_rows=verify.rows,
+                qg_first=qg_first,
             )
         else:
             if verify.kv_read_indices is None:
@@ -8803,11 +8994,27 @@ class Qwen38TTNNQSA:
         full_hidden = self._all_gather_hidden_rows(hidden_tile, constants)
         # the five projections once; the lanes' moves read them interleaved (the shards are the linears' outputs)
         shared = []
-        for ws in (*self._index_projections_rows(full_hidden), *self._main_projections_rows(full_hidden)):
-            shared.append(ttnn.to_memory_config(ws, ttnn.L1_MEMORY_CONFIG))
-            _deallocate(ws)
         firsts = {name: 0 for name, _ in PROJECTION_COLUMNS}
-        if stacked:
+        if self.weights.merged_only:
+            # MERGED_ONLY_TP: one linear; its interleaved copy is DQ2's stack (the same columns in the same order)
+            merged_ws = self._project_merged(full_hidden)
+            if stacked:
+                stack = ttnn.to_memory_config(merged_ws, ttnn.L1_MEMORY_CONFIG)
+                _require_shape(stack, (1, 1, CHUNK_ROWS, PROJECTIONS_WIDTH), "the stacked QSA projections")
+                shared = [stack]
+                firsts = dict(PROJECTION_FIRST_TILE)
+            else:
+                names = [name for name, _ in PROJECTION_COLUMNS]
+                windows = self._merged_windows(merged_ws, names, CHUNK_ROWS, full_hidden)
+                for window in windows:
+                    shared.append(ttnn.to_memory_config(window, ttnn.L1_MEMORY_CONFIG))
+                    _deallocate(window)
+            _deallocate(merged_ws)
+        else:
+            for ws in (*self._index_projections_rows(full_hidden), *self._main_projections_rows(full_hidden)):
+                shared.append(ttnn.to_memory_config(ws, ttnn.L1_MEMORY_CONFIG))
+                _deallocate(ws)
+        if stacked and not self.weights.merged_only:
             # DQ2 B: [index_q | index_k | qg | k | v] in PROJECTION_COLUMNS order, one move per lane
             stack = ttnn.concat(shared, dim=3, memory_config=ttnn.L1_MEMORY_CONFIG)
             stack.update_tensor_topology(shared[2].tensor_topology())
@@ -9527,7 +9734,7 @@ class Qwen38TTNNQSA:
             )
 
         full_hidden = self._all_gather_hidden_rows(hidden_rows, constants)
-        index_query, raw_key = self._index_projection_rows(full_hidden, None, cos, sin, constants)
+        index_query, raw_key = self._index_projection_rows(full_hidden, None, cos, sin, constants, then_main=True)
         self._write_compressed_index_lanes(state, raw_key, block_start_cos, block_start_sin, lanes, lane_constants)
         masked_scores = self._score_blocks_lanes(index_query, state, lanes, lane_constants)
         _deallocate(index_query)
@@ -9843,7 +10050,7 @@ class Qwen38TTNNQSA:
             raise ValueError("QSA lane constants were built for another context")
 
         full_hidden = self._all_gather_hidden_rows(hidden_rows, constants)
-        index_query, raw_key = self._index_projection_rows(full_hidden, None, cos, sin, constants)
+        index_query, raw_key = self._index_projection_rows(full_hidden, None, cos, sin, constants, then_main=True)
         self._write_compressed_index_lanes_verify(
             state, verify_state, raw_key, block_start_cos, block_start_sin, inputs, lane_constants, lane_verify
         )
@@ -10029,8 +10236,17 @@ class Qwen38TTNNQSA:
             self._lane_rows_view(table, count) for table in (cos, sin, block_start_cos, block_start_sin)
         )
         full_hidden = self._all_gather_hidden_lanes_fused(hidden_lanes, count)
+        merged = self._project_merged(full_hidden) if self.weights.merged_only else None
         index_query = self._index_tail_step(
-            full_hidden, cos_lanes, sin_lanes, block_cos_lanes, block_sin_lanes, state, lanes, rows=count
+            full_hidden,
+            cos_lanes,
+            sin_lanes,
+            block_cos_lanes,
+            block_sin_lanes,
+            state,
+            lanes,
+            projections=merged,
+            rows=count,
         )
         masked_scores = self._score_blocks_lanes_fused(index_query, state, lanes, lane_constants)
         _deallocate(index_query)
@@ -10043,10 +10259,23 @@ class Qwen38TTNNQSA:
             state=state if state.paged is not None else None,
         )
         sparse_query, qg_ws = self._main_tail_step(
-            full_hidden, cos_lanes, sin_lanes, state, lanes, rows=count, lane_rows=self.allocated_context
+            full_hidden,
+            cos_lanes,
+            sin_lanes,
+            state,
+            lanes,
+            projections=merged,
+            rows=count,
+            lane_rows=self.allocated_context,
         )
         local_attention = self._sparse_value_attention_fused(
-            sparse_query, qg_ws, sparse_indices, state, rows=count, lanes=True
+            sparse_query,
+            qg_ws,
+            sparse_indices,
+            state,
+            qg_first=0 if merged is None else PROJECTION_FIRST_TILE["qg"],
+            rows=count,
+            lanes=True,
         )
         _deallocate(sparse_indices)
         output = self._project_output_fused(local_attention, full_hidden, rows=count)

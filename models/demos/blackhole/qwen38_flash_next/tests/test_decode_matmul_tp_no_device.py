@@ -83,6 +83,7 @@ CALL_SITES = {
         "final mixer down": (5120, 320, 5),
         "final mixer up": (320, 5120, 2),
         "mtp input fc (D37)": (2560, 1280, 8),
+        "qsa merged [index_q | index_k | qg | k | v] (QS1)": (2560, 7040, 8),
     },
     1: {
         "gdn in": (2560, 16512, 8),
@@ -285,6 +286,8 @@ def test_default_runs_the_ordered_pipeline_on_tp2_large_projections() -> None:
         (2560, 8256, 8): dm.TPDecodeProgram(3, 4, pipeline=True, rotate_k_blocks=False),
         (3072, 2560, 16): dm.TPDecodeProgram(2, 2, pipeline=True, rotate_k_blocks=False),
         (2560, 6144, 8): dm.TPDecodeProgram(3, 4, pipeline=True, rotate_k_blocks=False),
+        # QS1: the merged QSA projection (qsa.MERGED_ONLY_TP), the only TP2 weight of the five K = hidden projections
+        (2560, 7040, 8): dm.TPDecodeProgram(2, 2, pipeline=True, rotate_k_blocks=False),
     }
     assert set(dm.TP_DECODE_ORDERED_PIPELINE_PROGRAMS) <= set(CALL_SITES[2].values())
     with pytest.raises(ValueError, match="multi-core pipeline only"):

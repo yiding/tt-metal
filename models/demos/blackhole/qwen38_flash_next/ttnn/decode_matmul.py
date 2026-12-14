@@ -116,6 +116,10 @@ TP_DECODE_PROGRAMS: dict[tuple[int, int, int], TPDecodeProgram] = {
     # MTP input mixer fc_embedding / fc_hidden (D37, 6-tile banks: TP_DECODE_LAYOUT_CHANGES; mtp.py builds the DS copy
     # only under its mtp_mixer_ds switch): 39.45 (the interleaved linear) / 24.2 (one reader) -> 13.65 us
     (2560, 1280, 8): TPDecodeProgram(2, 10),
+    # QSA merged [index_q | index_k | qg | k | v] (QS1, qsa.MERGED_ONLY_TP): the single-reader base of its ordered
+    # pipeline entry, served only under QWEN38_DECODE_TP_PROGRAMS=single (two readers of 14 tiles keep the in1 buffer
+    # within 640 KiB at bf16; untimed; one reader at K block 10, over budget, is 87.7 us). Bitwise by construction.
+    (2560, 7040, 8): TPDecodeProgram(2, 5),
     # TP1 and TP2
     (2560, 128, 8): TPDecodeProgram(1, 40),  # QSA index k: 13.7 -> 7.4 us
     (2560, 512, 5): TPDecodeProgram(2, 16),  # router (BF16): 13.7 -> 12.3 us
@@ -169,6 +173,10 @@ TP_DECODE_ORDERED_PIPELINE_PROGRAMS: dict[tuple[int, int, int], TPDecodeProgram]
     (2560, 8256, 8): TPDecodeProgram(3, 4, pipeline=True, rotate_k_blocks=False),  # GDN in: 77.9 -> 53.7 us
     (3072, 2560, 16): TPDecodeProgram(2, 2, pipeline=True, rotate_k_blocks=False),  # GDN out, QSA out: 31.0 -> 22.7 us
     (2560, 6144, 8): TPDecodeProgram(3, 4, pipeline=True, rotate_k_blocks=False),  # QSA q-gate: 51.9 -> 39.6 us
+    # QS1 (2026-12-14): the merged QSA projection [index_q | index_k | qg | k | v] (qsa.MERGED_ONLY_TP), one p150 by
+    # trace replay: 193.0 us on the rules' single reader, 44.3 us here (p2 K block 2; p3k2 45.7, p2k4 46.8) against
+    # 69.6 us for the five separate linears; bitwise their columns (every p2 / p3 x K block 2-8, r1 x K block 1-10)
+    (2560, 7040, 8): TPDecodeProgram(2, 2, pipeline=True, rotate_k_blocks=False),
 }
 # The TP2 decode programs of the models after the first, by manifest key (the first model's are the tables above, which
 # never serve another model's shapes). Each entry keeps the one-reader weight layout (no TP_DECODE_LAYOUT_CHANGES) and

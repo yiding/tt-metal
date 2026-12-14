@@ -347,7 +347,8 @@ def test_the_mtp_verify_rows_keep_the_composed_qsa_main_tail_at_tp1() -> None:
         value for value in vars(qsa).values() if inspect.isclass(value) and hasattr(value, "forward_verify_generic")
     )
     source = inspect.getsource(owner.forward_verify_generic)
-    assert "verify.position is not None and ROWS_MAIN_TAIL_FUSED:" in source
+    # QS1: the predicate is taken before the projections (the TP2 merged linear serves both fused tails), then branched
+    assert "verify.position is not None and ROWS_MAIN_TAIL_FUSED\n" in source and "if main_fused:" in source
 
 
 def test_the_mtp_trace_reserve_adds_one_term_per_verify_form(monkeypatch) -> None:

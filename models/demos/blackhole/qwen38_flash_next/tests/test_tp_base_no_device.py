@@ -192,11 +192,15 @@ def test_decode_matmul_programs_at_this_width(monkeypatch) -> None:
     monkeypatch.setattr(decode_matmul_module.ttnn, "create_sharded_memory_config", lambda *a, **k: "sharded")
     mesh = _fake_mesh()
     # the LM-head chunks keep the pipeline at every width; the TP2 QSA merged projection (2560 x 7040 on 8 storage
-    # cores) never takes it
+    # cores) takes the ordered (unrotated, bitwise) pipeline since QS1 (qsa.MERGED_ONLY_TP; the TP1 / TP2 tables key by
+    # shape and TP1 has no such call site); TP4 keeps its rules
     decode_matmul_module.dram_sharded_matmul_configs(mesh, 2560, 7040, num_cores=40)
     assert captured[-1].get("use_multicore_pipeline") is True
     decode_matmul_module.dram_sharded_matmul_configs(mesh, 2560, 7040, num_cores=8)
-    assert "use_multicore_pipeline" not in captured[-1]
+    if TP_SIZE != 4:
+        assert captured[-1].get("use_multicore_pipeline") is True and captured[-1].get("rotate_k_blocks") is False
+    else:
+        assert "use_multicore_pipeline" not in captured[-1]
     # GR up (K = 384 over two cores, N = 4 x the local hidden): the in1 buffer stays under the TP1/TP2 budget
     decode_matmul_module.dram_sharded_matmul_configs(mesh, 384, 4 * LOCAL, num_cores=2)
     width = captured[-1]["in0_block_w"]

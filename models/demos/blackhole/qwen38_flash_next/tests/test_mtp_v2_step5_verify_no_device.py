@@ -581,6 +581,8 @@ def test_qsa_verify_methods_are_the_chunk_ops_plus_two_block_writes_without_host
         "_validate_verify_inputs",
         "_generic_paged",  # M4 W16b: a paged state needs paged verify inputs
         "_all_gather_hidden_rows",
+        # QS1: at TP2 (qsa.MERGED_ONLY_TP) one merged linear whose column windows both fused tails and program 5 read
+        "_project_merged",
         # D40 C: qsa_rows program 6 (the index tail) where admitted, the chain's index tail as the fallback branch
         "_index_tail_rows_step",
         "_index_projection_rows",
@@ -595,6 +597,7 @@ def test_qsa_verify_methods_are_the_chunk_ops_plus_two_block_writes_without_host
         # where the live rows' key-split sdpa serves (its 32-head query); TP4 keeps the flat state only (D44: that
         # predicate is the public verify_rows_main_tail, which the MTP draft also asks; pinned below)
         "_main_tail_rows_step",
+        "_main_tail_rows_step",  # QS1: the merged-only form (the projections and their first tiles passed)
         "_sparse_value_attention_rows",
         "_main_projection_rows",
         "_write_packed_kv_verify",

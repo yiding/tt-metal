@@ -527,6 +527,10 @@ class Qwen38TTNNGatedResidual:
                 fused_kernels.gr_fold.line_semaphores(mesh_device)
             self._read_fused = fused_kernels.kernel(name).fused
             self.read = functools.partial(self._read_fused, self)
+            if fused_kernels.gr_read.gather_enabled():
+                # gr_gather (TP2): the decode reads' low_rank_gate also fills the mixers' hidden all-gather on the
+                # line_gather transport, whose global semaphores must exist before any trace capture
+                fused_kernels.line_gather.semaphores(mesh_device)
         # gr_slab (a default at TP1 / TP2): the slab read's norm and gate stretches (read_rows);
         # QWEN38_FUSED_OFF=gr_slab keeps the chain.
         self._slab_read = fused_kernels.gr_slab if fused_kernels.enabled("gr_slab") else None

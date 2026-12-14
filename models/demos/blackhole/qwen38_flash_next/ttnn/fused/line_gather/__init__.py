@@ -101,19 +101,24 @@ def transport_kernels(
     consumers=(),
     consumer_sem: int = CONSUMER_SEM_NONE,
     connections=None,
+    scratch_packets: int = SCRATCH_PACKETS,
+    geometry_override=None,
 ):
     """The reader and sender kernel descriptors of the transport cores (``cores[i]`` on link i) for device ``rank``
-    and the scratch CB descriptor; ``connections[i]`` (``mesh_program``) ends sender i's runtime args."""
+    and the scratch CB descriptor; ``connections[i]`` (``mesh_program``) ends sender i's runtime args.
+    ``scratch_packets``: the scratch CB's packets (a decode row's few packets need less than the default).
+    ``geometry_override``: ``geometry``'s tuple for a local tensor laid out other than the gathered rows (the decode
+    gather in gr_read's low_rank_gate: one block row staged as one row tile per transport core)."""
 
-    row_tiles, width, inner, outer_stride, rank_stride = geometry(dim, local)
+    row_tiles, width, inner, outer_stride, rank_stride = geometry_override or geometry(dim, local)
     group = width if group is None else group
     if group % ppt or width % group:
         raise ValueError(f"line_gather: group {group} must be whole {ppt}-tile packets and divide the width {width}")
     # a batch is one contiguous span of the scratch CB, so both batches divide it (no wrap inside a batch)
-    if not 1 <= batch <= 5 or SCRATCH_PACKETS % batch:
-        raise ValueError(f"line_gather: batch {batch} must be 1..5 and divide {SCRATCH_PACKETS} packets")
-    if read_batch < 1 or SCRATCH_PACKETS % read_batch or SCRATCH_PACKETS < 2 * read_batch:
-        raise ValueError(f"line_gather: read batch {read_batch} must divide half of {SCRATCH_PACKETS} packets")
+    if not 1 <= batch <= 5 or scratch_packets % batch:
+        raise ValueError(f"line_gather: batch {batch} must be 1..5 and divide {scratch_packets} packets")
+    if read_batch < 1 or scratch_packets % read_batch or scratch_packets < 2 * read_batch:
+        raise ValueError(f"line_gather: read batch {read_batch} must divide half of {scratch_packets} packets")
     ranges = split(row_tiles, len(cores))
     named = dict(
         batch=batch, read_batch=read_batch, cb=SCRATCH_CB, ppt=ppt, width=width, group=group, inner=inner,
@@ -138,7 +143,7 @@ def transport_kernels(
         for c, (first, count), extra in zip(cores, ranges, connections or [[]] * len(cores))
     ]
     tile_bytes = fp.TILE_BYTES[local.dtype]
-    cb = fp.cb_descriptor(SCRATCH_CB, local.dtype, tile_bytes, SCRATCH_PACKETS * ppt, cs)
+    cb = fp.cb_descriptor(SCRATCH_CB, local.dtype, tile_bytes, scratch_packets * ppt, cs)
     return reader, senders, cb
 
 

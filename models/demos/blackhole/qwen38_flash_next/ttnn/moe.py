@@ -1313,6 +1313,14 @@ class Qwen38TTNNMoE:
             self._poisoned_device_owners.append(owner)
             retained_ids.add(id(owner))
 
+    def fused_gather_memory_config(self, rows: int):
+        """Where this module's gather of its ``rows`` input rows lands (one tile only): the fused GR read's
+        ``gather_into`` fills it there (``_all_gather_hidden`` takes it)."""
+
+        if TP_SIZE == 1 or self.row_contract.row_tiles != 1 or rows != self.row_contract.hidden_sharded[2]:
+            return None
+        return self.hidden_gather_memory_config
+
     def _all_gather_hidden(self, hidden_sharded):
         if _shape(hidden_sharded) != self.row_contract.hidden_sharded:
             raise ValueError(
@@ -1332,12 +1340,15 @@ class Qwen38TTNNMoE:
                 full_hidden = ttnn.clone(hidden_sharded, memory_config=self.hidden_gather_memory_config)
             fused.program.stamp_topology(full_hidden, hidden_sharded)
         else:
-            full_hidden = ttnn.all_gather(
-                hidden_sharded,
-                dim=3,
-                cluster_axis=EP_AXIS,
-                memory_config=self.hidden_gather_memory_config,
-            )
+            # the fused GR read that produced these rows may have gathered them already (fused/gr_read gather_into)
+            full_hidden = fused.gr_read.take_gathered(hidden_sharded, self.hidden_gather_memory_config)
+            if full_hidden is None:
+                full_hidden = ttnn.all_gather(
+                    hidden_sharded,
+                    dim=3,
+                    cluster_axis=EP_AXIS,
+                    memory_config=self.hidden_gather_memory_config,
+                )
         self.mesh_contract.validate_tensor(full_hidden, placement=TensorPlacement.REPLICATED)
         if _shape(full_hidden) != self.row_contract.full_hidden:
             raise RuntimeError(

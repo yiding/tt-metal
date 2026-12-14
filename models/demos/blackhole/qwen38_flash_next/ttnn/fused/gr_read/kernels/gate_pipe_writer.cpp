@@ -10,6 +10,12 @@
 // Compile-time args: 0 receive cb, 1 receive tiles, 2 flag semaphore id, 3 block cb, 4 weight cb, 5 k_tiles (GATE_K_TILES),
 //   6 branches, 7 k_split, 8 half semaphore id, 9.. two TensorAccessorArgs sets (block, up).
 // Runtime args: 0 block addr, 1 block page, 2 up addr, 3 up first page, 4 up K stride, 5 up branch stride, 6 rot.
+// GR_LG_READY_SEM (the block's all-gather riding in the program, fused/line_gather): the tile is first written to page
+// `block page` of the transports' L1 staging row and to page `gathered page` of the gathered tensor (this rank's slot),
+// then that semaphore (a program semaphore of the transport cores: re-initialised at every launch) is raised on each
+// listed transport core, then the block tile goes to its own tensor. Compile-time args after the two sets:
+// TensorAccessorArgs of the staging and the gathered tensor. Runtime args 7 transport cores N, 8.. their NoC (x, y),
+// then staging addr, gathered addr, gathered page.
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
@@ -73,8 +79,28 @@ void kernel_main() {
         const auto block = TensorAccessor(block_args, get_arg_val<uint32_t>(0));
         DataflowBuffer out(block_cb);
         out.wait_front(1);
+#ifdef GR_LG_READY_SEM
+        {
+            constexpr auto staging_args = TensorAccessorArgs<up_args.next_compile_time_args_offset()>();
+            constexpr auto gathered_args = TensorAccessorArgs<staging_args.next_compile_time_args_offset()>();
+            const uint32_t transports = get_arg_val<uint32_t>(7);
+            const uint32_t a = 8 + 2 * transports;
+            const auto staging = TensorAccessor(staging_args, get_arg_val<uint32_t>(a));
+            const auto gathered = TensorAccessor(gathered_args, get_arg_val<uint32_t>(a + 1));
+            noc.async_write(out, staging, get_tile_size(block_cb), {}, {.page_id = get_arg_val<uint32_t>(1)});
+            noc.async_write(out, gathered, get_tile_size(block_cb), {}, {.page_id = get_arg_val<uint32_t>(a + 2)});
+            noc.async_write_barrier();  // the staged tile landed before the transport may read it
+            Semaphore<> ready(GR_LG_READY_SEM);
+            for (uint32_t k = 0; k < transports; ++k) {
+                ready.up(noc, get_arg_val<uint32_t>(8 + 2 * k), get_arg_val<uint32_t>(9 + 2 * k), 1);
+            }
+        }
+#endif
         noc.async_write(out, block, get_tile_size(block_cb), {}, {.page_id = get_arg_val<uint32_t>(1)});
         noc.async_write_barrier();
         out.pop_front(1);
     }
+#ifdef GR_LG_READY_SEM
+    noc.async_atomic_barrier();  // the semaphore increments left before the program ends
+#endif
 }

@@ -35,6 +35,7 @@ from ttnn.tools.trace_allocation_tracker import corruptible_allocation_scope
 import ttnn
 from models.demos.blackhole.qwen38_flash_next.ttnn import mtp_v2
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import mtp_spec_accept as spec_accept_module
+from models.demos.blackhole.qwen38_flash_next.ttnn.fused import gr_read as fused_gr_read
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import program as fused_program
 from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import CHUNK_ROWS, TensorPlacement, tensor_metadata
 from models.demos.blackhole.qwen38_flash_next.ttnn.embedding import TOKEN_ROW_SHAPE, ZERO_EMBEDDING_TOKEN
@@ -499,6 +500,20 @@ class _LaneInputs:
             self.selectors.deallocate()
 
 
+def _shared_admits(layer, lane_states, inputs, qsa_chunk_constants) -> bool:
+    """Whether the layer's lanes run the shared attention body (``_gdn_layer_shared`` / ``_qsa_layer_shared``: one
+    gather of the batch tile) rather than the per-lane loop."""
+
+    if isinstance(layer.attention, Qwen38TTNNGDN):
+        lanes = [(generic_state.attention, layer_verify.attention) for generic_state, layer_verify in lane_states]
+        return bool(layer.attention.rows_shared_admits(lanes))
+    lanes = [
+        (generic_state.attention, layer_verify.attention, lane_inputs.rope, lane_inputs.qsa_verify, chunk_constants)
+        for (generic_state, layer_verify), lane_inputs, chunk_constants in zip(lane_states, inputs, qsa_chunk_constants)
+    ]
+    return bool(layer.attention.verify_shared_admits(lanes))
+
+
 def _gdn_layer_shared(batch, layer, attention_input, lane_states, moves, inputs, paged_view):
     """G2: the GDN layer's lanes around one gather, one in-projection, one out-projection and one reduce-scatter on the
     batch tile (``Qwen38TTNNGDN.forward_rows_shared``), each lane's scan and commit on its own B=1 state. Every
@@ -635,7 +650,10 @@ def _forward_layer_batch(
         raise ValueError("prepared PLE rows were supplied outside checkpoint layer 1")
     residual_owner = residual if residual_owner is None else residual_owner  # BP1: the padded view's owner
 
-    with fused_program.live_rows_hint(moe.rows):  # the tile's live rows (GR SFPU ops skip the padding)
+    # the read also fills the shared body's hidden all-gather (fused/gr_read gather_into); the per-lane fallback
+    # gathers each lane's extracted rows, so it asks for none
+    consumer = layer.attention if _shared_admits(layer, lane_states, inputs, qsa_chunk_constants) else None
+    with fused_program.live_rows_hint(moe.rows), fused_gr_read.gather_into(consumer):
         attention_input, attention_gr_state = layer.attention_gr.read_rows(residual, flat_views=True)
     attention_hidden = None
     if isinstance(layer.attention, Qwen38TTNNGDN):
@@ -692,7 +710,9 @@ def _forward_layer_batch(
         residual = layer.attention_gr.write_rows(attention_hidden, attention_gr_state)
     _deallocate(attention_hidden, residual_owner, attention_gr_state.injection)
 
-    with fused_program.live_rows_hint(moe.rows):  # the tile's live rows (GR SFPU ops skip the padding)
+    # the read also fills the MoE's hidden all-gather of its input rows (as the verify layer's: rekey_gathered)
+    gather_rows = None if moe.moe_input is None else int(moe.moe_input.shape[2])
+    with fused_program.live_rows_hint(moe.rows), fused_gr_read.gather_into(moe.moe, gather_rows):
         mlp_input, mlp_gr_state = layer.mlp_gr.read_rows(residual, flat_views=True)
     if moe.moe_input is None:
         moe_input = mlp_input
@@ -704,6 +724,7 @@ def _forward_layer_batch(
             raise RuntimeError("batch MoE input slice did not land in its persistent buffer")
         moe_input = moe.moe_input
         moe_input.update_tensor_topology(mlp_input.tensor_topology())
+        fused_gr_read.rekey_gathered(mlp_input, moe_input)
     with layer.expert_streamer.layer(layer.layer_index, namespace=layer.namespace.value) as packed_experts:
         if not isinstance(packed_experts, tuple) or len(packed_experts) != 2:
             raise RuntimeError("BF4 streamer must yield exactly (packed_w0_w1, packed_w2)")

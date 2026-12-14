@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import os
 import struct
+from contextlib import contextmanager
 
 import ttnn
 
@@ -671,14 +672,20 @@ def _normalize_down_relay(residual, gathered_stats, norm_scale, down_inject, nor
     return normalized, partial
 
 
-def low_rank_gate(gathered_partials, normalized, up, *, up_spill: int = UP_SPILL):
+def low_rank_gate(gathered_partials, normalized, up, *, up_spill: int = UP_SPILL, gather=None):
     """Stages 3a+3b as one program: the four row cores multicast the low-rank row into the gate cores' CB (one per
     local hidden tile: twenty at TP4) while those cores prefetch their weight columns and normalized tiles; the
     injection tile comes from row core 3. ``up_spill``: the chain's up linear's in0_block_w.
 
     ``GATE_PIPE`` (TP2): ``PARTIAL_TILES`` one-tile row cores (twelve at the first model) gather their tiles on a hub that multicasts the row once, and the
     gate cores stream their weight one branch column at a time over both NoCs, computing each branch as it lands (the
-    same per-tile LLK sequences: bitwise the program above)."""
+    same per-tile LLK sequences: bitwise the program above).
+
+    ``gather`` (``GATE_PIPE`` only): a pre-allocated ``[1, 1, rows, H]`` bf16 tile tensor in the memory config the
+    consumer reads, which the program also fills with the block's all-gather over the fabric (``fused/line_gather``:
+    two transport cores, ``GATHER_TRANSPORTS``). Every tile is copied unchanged, so it is bitwise the consumer's
+    ``ttnn.all_gather`` (padding rows included). Each gate core writes its block tile to the transport's L1 staging row
+    and to this rank's slot of ``gather``, then raises the transport's ready semaphore."""
 
     shape = tuple(gathered_partials.shape)
     if (
@@ -689,17 +696,78 @@ def low_rank_gate(gathered_partials, normalized, up, *, up_spill: int = UP_SPILL
         or gathered_partials.dtype != FP32
     ):
         raise ValueError(f"GR gathered partials must be fp32 [{TP_SIZE} or 1, 1, rows, {PARTIAL_WIDTH}], got {shape}")
-    # parts: the partials summed here; 1 = an already reduced row (dm2's final mixer feeds the chain's all-reduce),
-    # copied exactly (the fp32 add path) before the one BF16 rounding.
-    parts = shape[0]
-    lowrank_sum = LOWRANK_SUM if parts == TP_SIZE else EXACT_SUM
     rows = shape[2]
     _expect(normalized, (1, 1, rows, FLAT_WIDTH), BF16, "GR normalized row")
-    w_dtype, w_bytes, w_fidelity = _weight_format(up)
+    w_dtype, _w_bytes, _w_fidelity = _weight_format(up)
     _expect(up, (1, 1, PARTIAL_WIDTH, FLAT_WIDTH), w_dtype, "GR up")
     mesh = gathered_partials.device()
     block = fp.allocate((1, 1, rows, LOCAL_HIDDEN), BF16, ttnn.TILE_LAYOUT, mesh)
     injection = fp.allocate((1, 1, rows, BRANCHES), BF16, ttnn.TILE_LAYOUT, mesh)
+    meta = fp.program_meta(
+        NAME,
+        "low_rank_gate",
+        outputs=((block, 3), (injection, None)),
+    )
+    io = (gathered_partials, normalized, up, block, injection)
+    if gather is None:
+        kernels, cbs, semaphores = _low_rank_gate_program(*io, up_spill=up_spill)
+        fp.run_program(io, fp.program_descriptor(kernels, cbs=cbs, semaphores=semaphores), meta=meta)
+        return block, injection
+    if not GATE_PIPE or TP_SIZE != 2:
+        raise ValueError("low_rank_gate gathers the block only in the pipelined TP2 form")
+    from .. import line_gather
+
+    # the gathered tensor holds the block's tile row whole: its logical rows may be fewer than the block's (a consumer
+    # that gathers a copy of the block's first rows, rekey_gathered), the tile is the same
+    g_rows = int(gather.shape[2])
+    _expect(gather, (1, 1, g_rows, HIDDEN), BF16, "gathered block")
+    if not 1 <= g_rows <= rows or int(gather.padded_shape[-2]) != TILE or int(block.padded_shape[-2]) != TILE:
+        raise ValueError(f"low_rank_gate gathers one row tile of at most {rows} rows, got {g_rows} of {rows}")
+    staging = _gather_staging(mesh)
+    tensors = (*io, gather, staging)
+
+    def build(rank, connections, *args):
+        stage, out = args[6], args[5]
+        signal = (_transport_xy(mesh), stage, out, rank)
+        kernels, cbs, semaphores = _low_rank_gate_program(*args[:5], up_spill=up_spill, signal=signal)
+        reader_t, senders_t, scratch = line_gather.transport_kernels(
+            mesh, rank, list(GATHER_TRANSPORTS), stage, out, dim=3, ppt=line_gather.PPT_BF16,
+            sync_every=GATHER_SYNC_EVERY, local_copy=False, connections=connections,
+            producers=GATHER_TILES_PER_LINK, geometry_override=_gather_geometry(),
+            batch=GATHER_BATCH, read_batch=GATHER_READ_BATCH, scratch_packets=GATHER_SCRATCH_PACKETS,
+        )
+        return fp.program_descriptor(
+            kernels + [reader_t, *senders_t],
+            cbs=cbs + [scratch],
+            semaphores=semaphores + line_gather.ready_semaphores(list(GATHER_TRANSPORTS), 1),
+        )
+
+    # launch_mesh caches the per-rank descriptors under the key: everything build reads but the addresses (the
+    # live-rows hint changes the compute defines).
+    key = (
+        "gr_read.low_rank_gate_gather",
+        up_spill,
+        fp.live_rows_defines(gathered_partials),
+        *(fp.tensor_key(x) for x in tensors),
+    )
+    line_gather.launch_mesh(key, build, tensors)
+    ttnn.deallocate(staging)
+    fp.restamp_outputs(meta.outputs, io)
+    fp.stamp_topology(gather, injection)  # replicated, as the consumer's all_gather leaves it
+    gather_counts["gathered"] += 1
+    return block, injection
+
+
+def _low_rank_gate_program(gathered_partials, normalized, up, block, injection, *, up_spill, signal=None):
+    """low_rank_gate's kernels, CBs and semaphores (a function of the tensors' layouts; addresses only as runtime
+    args). ``signal``: the gathering form's ``(transport NoC xy, staging, gathered, rank)``."""
+
+    mesh = gathered_partials.device()
+    parts = int(gathered_partials.shape[0])
+    # parts: the partials summed here; 1 = an already reduced row (dm2's final mixer feeds the chain's all-reduce),
+    # copied exactly (the fp32 add path) before the one BF16 rounding.
+    lowrank_sum = LOWRANK_SUM if parts == TP_SIZE else EXACT_SUM
+    w_dtype, w_bytes, w_fidelity = _weight_format(up)
     n_tiles = _tiles_wide(up)
     if GATE_PIPE:
         if GATE_TILES_PER_CORE != 1 or up_spill != PARTIAL_TILES:
@@ -752,7 +820,9 @@ def low_rank_gate(gathered_partials, normalized, up, *, up_spill: int = UP_SPILL
     ]
     if GATE_PIPE:
         senders = _hub_writers(mesh, producers, inject_core, rects, injection)
-        gate_kernels = _gate_pipe_kernels(w_set, workers, normalized, up, block, n_tiles, w_fidelity, live_rows)
+        gate_kernels = _gate_pipe_kernels(
+            w_set, workers, normalized, up, block, n_tiles, w_fidelity, live_rows, signal=signal
+        )
         semaphores = [fp.semaphore_descriptor(i, all_set) for i in (ROW_FLAG, HUB_SEM, GATE_HALF_SEM)]
     else:
         senders = [
@@ -775,21 +845,9 @@ def low_rank_gate(gathered_partials, normalized, up, *, up_spill: int = UP_SPILL
         ]
         gate_kernels = _gate_kernels(w_set, workers, normalized, up, block, n_tiles, up_spill, w_fidelity)
         semaphores = [fp.semaphore_descriptor(0, all_set)]
-    meta = fp.program_meta(
-        NAME,
-        "low_rank_gate",
-        outputs=((block, 3), (injection, None)),
-    )
-    fp.run_program(
-        [gathered_partials, normalized, up, block, injection],
-        fp.program_descriptor(
-            [reader, *computes, *senders, *gate_kernels],
-            cbs=cbs,
-            semaphores=semaphores,
-        ),
-        meta=meta,
-    )
-    return block, injection
+    if signal is not None and not GATE_PIPE:
+        raise ValueError("the gathering low_rank_gate is the pipelined form only")
+    return [reader, *computes, *senders, *gate_kernels], cbs, semaphores
 
 
 def _gate_pipe_cores(mesh):
@@ -872,9 +930,14 @@ def _gate_kernels(w_set, workers, normalized, up, block, n_tiles, up_spill, fide
     return [receiver, gate_k, writer]
 
 
-def _gate_pipe_kernels(w_set, workers, normalized, up, block, n_tiles, fidelity=ttnn.MathFidelity.HiFi4, live_rows=()):
+def _gate_pipe_kernels(
+    w_set, workers, normalized, up, block, n_tiles, fidelity=ttnn.MathFidelity.HiFi4, live_rows=(), *, signal=None
+):
     """The pipelined gate cores (``GATE_PIPE``): per-branch weight pushes in a per-core rotated branch order, each
-    column's K split over the two RISCs' NoCs (``GATE_K_SPLIT``), the low-rank row received on the writer RISC."""
+    column's K split over the two RISCs' NoCs (``GATE_K_SPLIT``), the low-rank row received on the writer RISC.
+
+    ``signal`` (the gathering form): ``(transport NoC xy list, staging, gathered, rank)``; gate core j stages its tile
+    for transport j // GATHER_TILES_PER_LINK (``gate_pipe_writer.cpp``, GR_LG_READY_SEM)."""
 
     def stream_args(j):
         return [up.buffer_address(), j, n_tiles, HIDDEN_TILES, j % GATE_ROTATIONS]
@@ -892,8 +955,10 @@ def _gate_pipe_kernels(w_set, workers, normalized, up, block, n_tiles, fidelity=
         w_set,
         [8, PARTIAL_TILES, ROW_FLAG, 18, 9, GATE_K_TILES, BRANCHES, GATE_K_SPLIT, GATE_HALF_SEM]
         + fp.accessor_args(block)
-        + fp.accessor_args(up),
-        [(core, [block.buffer_address(), j, *stream_args(j)]) for j, core in enumerate(workers)],
+        + fp.accessor_args(up)
+        + (fp.accessor_args(signal[1]) + fp.accessor_args(signal[2]) if signal else []),
+        [(core, [block.buffer_address(), j, *stream_args(j)] + _signal_args(signal, j)) for j, core in enumerate(workers)],
+        defines=[(GATHER_READY_DEFINE, str(_lg_ready_sem()))] if signal else (),
     )
     compute = fp.compute_kernel(
         GATE_PIPE_COMPUTE,
@@ -908,6 +973,67 @@ def _gate_pipe_kernels(w_set, workers, normalized, up, block, n_tiles, fidelity=
     return [reader, compute, writer]
 
 
+def _signal_args(signal, j) -> list:
+    """Gate core j's gathering runtime args: one transport (its NoC x, y), the staging and gathered addresses and the
+    gathered page of its tile (this rank's slot of the dim-3 gather)."""
+
+    if not signal:
+        return []
+    xy, staging, gathered, rank = signal
+    link = j // GATHER_TILES_PER_LINK
+    return [1, *xy[2 * link : 2 * link + 2], staging.buffer_address(), gathered.buffer_address(), rank * HIDDEN_TILES + j]
+
+
+def _lg_ready_sem() -> int:
+    from .. import line_gather
+
+    return line_gather.READY_SEM
+
+
+# The block's all-gather in low_rank_gate (``gather``; registry name GATHER_NAME): two transport cores (one per fabric
+# link) clear of the pipelined program's gate cores (logical x 0..GATE_COLUMNS-1, y 0..7) and producers (the next two
+# columns, y 0..5); each link carries half the block's tiles (20 at the first model: ten two-tile packets).
+GATHER_NAME = "gr_gather"
+GATHER_READY_DEFINE = "GR_LG_READY_SEM"
+GATHER_TRANSPORTS = (ttnn.CoreCoord(7, 0), ttnn.CoreCoord(8, 0))
+GATHER_TILES_PER_LINK = HIDDEN_TILES // len(GATHER_TRANSPORTS)
+GATHER_SYNC_EVERY = 10
+GATHER_BATCH = 5
+GATHER_READ_BATCH = 5
+GATHER_SCRATCH_PACKETS = 10
+if TP_SIZE == 2 and (HIDDEN_TILES % (2 * len(GATHER_TRANSPORTS)) or GATE_COLUMNS + 2 > GATHER_TRANSPORTS[0].x):
+    raise ValueError(f"gr_read gather layout: {HIDDEN_TILES} local tiles over {len(GATHER_TRANSPORTS)} links")
+gather_counts = {"requested": 0, "gathered": 0, "taken": 0, "dropped": 0}
+
+
+def _transport_xy(mesh) -> list[int]:
+    xy = []
+    for c in GATHER_TRANSPORTS:
+        noc = mesh.worker_core_from_logical_core(c)
+        xy += [int(noc.x), int(noc.y)]
+    return xy
+
+
+def _gather_staging(mesh):
+    """The transports' L1 staging row: one row tile of GATHER_TILES_PER_LINK tiles per transport core (height
+    sharded), so staged page j is block tile j."""
+
+    links = len(GATHER_TRANSPORTS)
+    memory = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(_core_set(GATHER_TRANSPORTS), [TILE, LOCAL_HIDDEN // links], ttnn.ShardOrientation.ROW_MAJOR),
+    )
+    return fp.allocate((1, 1, links * TILE, LOCAL_HIDDEN // links), BF16, ttnn.TILE_LAYOUT, mesh, memory)
+
+
+def _gather_geometry() -> tuple[int, int, int, int, int]:
+    """line_gather's geometry of the staging row: staged tile t = link * GATHER_TILES_PER_LINK + c is block tile t, so
+    it lands on gathered page rank * HIDDEN_TILES + t (the dim-3 gather of one row tile)."""
+
+    return (len(GATHER_TRANSPORTS), GATHER_TILES_PER_LINK, HIDDEN_TILES, 2 * HIDDEN_TILES, HIDDEN_TILES)
+
+
 def chain_spills(module) -> tuple[int, int]:
     """The K-block spills of the down+inject and up stages: TP4's validated ``(DOWN_SPILL, UP_SPILL)`` (the module's
     linears' ``in0_block_w``); off TP4 none (the whole K in one block: the chain's exact fp32 partial reload)."""
@@ -920,6 +1046,116 @@ def chain_spills(module) -> tuple[int, int]:
             )
         return spills
     return FLAT_TILES, PARTIAL_TILES
+
+
+# ---------------------------------------------------------------- the consumer's hidden all-gather in the read
+#
+# A decode / verify / draft / lanes mixer starts with the TP all-gather of the block its GR read just produced. Inside
+# ``gather_into(consumer)`` the next fused read's low_rank_gate also fills that gather (``gather=``, in the consumer's
+# memory config) and keeps it under the block's buffer address; the consumer's gather helper takes it
+# (``take_gathered``) instead of running ``ttnn.all_gather``. A consumer that does not take it (a fallback path) runs
+# its own gather: bitwise either way. ``rekey_gathered`` moves an entry to a tensor the caller copied the block's rows
+# into (the MoE verify / draft input slice).
+
+_request = None  # (consumer, rows) of the innermost gather_into, taken by the next fused read
+_gathered: dict = {}  # block buffer address -> (key tensor, gathered tensor)
+_gather_on = None
+
+
+def gather_enabled() -> bool:
+    """The registry's GATHER_NAME switch (default on at TP2; ``QWEN38_FUSED_OFF=gr_gather`` keeps the consumers'
+    all-gathers), resolved once per process like the other fused kernels."""
+
+    global _gather_on
+    if _gather_on is None:
+        from ..registry import enabled
+
+        _gather_on = bool(GATE_PIPE and TP_SIZE == 2 and enabled(GATHER_NAME))
+    return _gather_on
+
+
+@contextmanager
+def gather_into(consumer, rows: int | None = None):
+    """Inside: the next fused GR read also gathers its block for ``consumer`` (a GDN / QSA / MoE module with
+    ``fused_gather_memory_config(rows)``; None: no request) as ``rows`` rows (default: the block's)."""
+
+    global _request
+    saved = _request
+    _request = (consumer, rows) if consumer is not None and gather_enabled() else None
+    try:
+        yield
+    finally:
+        _request = saved
+
+
+def _take_request(residual, block_rows: int):
+    """The gathered tensor the current request asks for (allocated in the consumer's memory config), else None."""
+
+    global _request
+    request, _request = _request, None
+    if request is None:
+        return None
+    consumer, rows = request
+    rows = block_rows if rows is None else rows
+    memory_config = consumer.fused_gather_memory_config(rows)
+    if memory_config is None:
+        return None
+    gather_counts["requested"] += 1
+    return fp.allocate((1, 1, rows, HIDDEN), BF16, ttnn.TILE_LAYOUT, residual.device(), memory_config)
+
+
+def _drop_stale() -> None:
+    for address, (key, full) in list(_gathered.items()):
+        if not key.is_allocated() or key.buffer_address() != address:
+            del _gathered[address]
+            if full.is_allocated():
+                ttnn.deallocate(full)
+            gather_counts["dropped"] += 1
+
+
+def _put_gathered(key, full) -> None:
+    _drop_stale()
+    address = key.buffer_address()
+    old = _gathered.pop(address, None)
+    if old is not None and old[1].is_allocated():
+        ttnn.deallocate(old[1])
+        gather_counts["dropped"] += 1
+    _gathered[address] = (key, full)
+
+
+def rekey_gathered(block, copy) -> None:
+    """The gathered tensor of ``block`` now serves ``copy`` (the caller copied the block's rows into it unchanged)."""
+
+    entry = _gathered.pop(block.buffer_address(), None) if block.is_allocated() else None
+    if entry is not None:
+        _put_gathered(copy, entry[1])
+
+
+def take_gathered(hidden, memory_config):
+    """The ``[1, 1, rows, H]`` all-gather of ``hidden`` (a block a fused read gathered, or a view of it), replicated
+    and the caller's to free, when it is in ``memory_config`` with ``hidden``'s rows; else None (the caller runs its
+    own all-gather). A mismatched entry is freed."""
+
+    if not _gathered or not hidden.is_allocated():
+        return None
+    entry = _gathered.pop(hidden.buffer_address(), None)
+    if entry is None:
+        return None
+    key, full = entry
+    shape = tuple(hidden.shape)
+    if (
+        not key.is_allocated()
+        or key.buffer_address() != hidden.buffer_address()
+        or full.memory_config() != memory_config
+        or tuple(full.shape) != (*shape[:-1], HIDDEN)
+        or tuple(full.padded_shape) != (*tuple(hidden.padded_shape)[:-1], HIDDEN)
+    ):
+        if full.is_allocated():
+            ttnn.deallocate(full)
+        gather_counts["dropped"] += 1
+        return None
+    gather_counts["taken"] += 1
+    return full
 
 
 def gr_read_fused(module, residual, *, read_front=None):
@@ -974,7 +1210,10 @@ def gr_read_fused(module, residual, *, read_front=None):
                 num_buffers_per_channel=2,
             )
             ttnn.deallocate(partial)
-    block, injection = low_rank_gate(gathered_partials, normalized, module.weights.up, up_spill=up_spill)
+    full = _take_request(residual, rows)
+    block, injection = low_rank_gate(gathered_partials, normalized, module.weights.up, up_spill=up_spill, gather=full)
+    if full is not None:
+        _put_gathered(block, full)
     ttnn.deallocate(gathered_partials)
     ttnn.deallocate(normalized)
     module.mesh_contract.validate_tensor(block, placement=TensorPlacement.HIDDEN_SHARDED, shard_dim=3)
@@ -998,5 +1237,33 @@ register(
         fused=gr_read_fused,
         composed=gr_read_composed,
         gate=None,  # needs the TP4 collectives; checked by the single-chip four-slice replica and the model gate
+    )
+)
+
+
+def _gather_composed(gathered_partials, normalized, up, gather, *, up_spill: int = UP_SPILL):
+    """The chain the gathering low_rank_gate replaces: low_rank_gate, then the consumer's TP all-gather of the block
+    into ``gather``'s memory config."""
+
+    block, injection = low_rank_gate(gathered_partials, normalized, up, up_spill=up_spill)
+    full = ttnn.all_gather(block, dim=3, cluster_axis=TP_AXIS, memory_config=gather.memory_config())
+    return block, injection, full
+
+
+def _gather_fused(gathered_partials, normalized, up, gather, *, up_spill: int = UP_SPILL):
+    block, injection = low_rank_gate(gathered_partials, normalized, up, up_spill=up_spill, gather=gather)
+    return block, injection, gather
+
+
+register(
+    FusedKernel(
+        name=GATHER_NAME,
+        replaces="the decode / verify / draft / lanes mixers' ttnn.all_gather of the block a fused GR read just "
+        "produced (GDN, QSA and MoE: 96 per q38 pass), filled inside the read's pipelined low_rank_gate over the "
+        "fabric (fused/line_gather transport on two cores; gather_into / take_gathered)",
+        tolerance=BITWISE,
+        fused=_gather_fused,
+        composed=_gather_composed,
+        gate=None,  # needs the TP2 line; tests/test_gr_gather_device.py
     )
 )

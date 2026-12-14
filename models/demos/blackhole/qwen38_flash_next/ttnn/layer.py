@@ -27,6 +27,7 @@ import torch
 import ttnn
 from models.demos.blackhole.qwen38_flash_next.config import DIMS
 from models.demos.blackhole.qwen38_flash_next.ttnn import fused as fused_kernels
+from models.demos.blackhole.qwen38_flash_next.ttnn.fused import gr_read as fused_gr_read
 from models.demos.blackhole.qwen38_flash_next.ttnn import qsa as qsa_module
 from models.demos.blackhole.qwen38_flash_next.ttnn.bf4 import Qwen38BF4Streamer
 from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import (
@@ -913,7 +914,8 @@ class Qwen38TTNNDecoderLayer:
         self._validate_residual(residual, label="post-attention residual")
 
         observe("before-mlp-gr-read")
-        mlp_input, mlp_gr_state = self.mlp_gr.read(residual)
+        with fused_gr_read.gather_into(self.mlp):  # the read also fills the MoE's hidden all-gather
+            mlp_input, mlp_gr_state = self.mlp_gr.read(residual)
         observe("after-mlp-gr-read")
         self._validate_block(mlp_input, label="MLP GR read")
 
@@ -991,7 +993,8 @@ class Qwen38TTNNDecoderLayer:
         observe("after-ple")
 
         observe("before-attention-gr-read")
-        attention_input, attention_gr_state = self.attention_gr.read(residual)
+        with fused_gr_read.gather_into(self.attention):  # the read also fills the mixer's hidden all-gather
+            attention_input, attention_gr_state = self.attention_gr.read(residual)
         observe("after-attention-gr-read")
         self._validate_block(attention_input, label="attention GR read")
         if isinstance(self.attention, Qwen38TTNNGDN):
@@ -1069,7 +1072,8 @@ class Qwen38TTNNDecoderLayer:
         observe("after-ple")
 
         observe("before-attention-gr-read")
-        attention_input, attention_gr_state = self.attention_gr.read(residual)
+        with fused_gr_read.gather_into(self.attention):  # the read also fills the mixer's hidden all-gather
+            attention_input, attention_gr_state = self.attention_gr.read(residual)
         observe("after-attention-gr-read")
         self._validate_block(attention_input, label="attention GR read")
         if isinstance(self.attention, Qwen38TTNNGDN):
@@ -1983,7 +1987,8 @@ class Qwen38TTNNDecoderLayer:
             residual = residual_lanes
         self._validate_rows(residual, residual_shape, label="lane PLE-injected residual rows")
 
-        attention_input, attention_gr_state = self.attention_gr.read_rows(residual, flat_views=True)
+        with fused_gr_read.gather_into(self.attention):  # the read also fills the mixer's hidden all-gather
+            attention_input, attention_gr_state = self.attention_gr.read_rows(residual, flat_views=True)
         self._validate_rows(attention_input, block_shape, label="lane attention GR read")
         if isinstance(self.attention, Qwen38TTNNGDN):
             result = self.attention.forward_decode_lanes(attention_input, state.attention)
@@ -2041,7 +2046,8 @@ class Qwen38TTNNDecoderLayer:
         )
         self._validate_rows(residual, residual_shape, label="lane post-attention residual rows")
 
-        mlp_input, mlp_gr_state = self.mlp_gr.read_rows(residual, flat_views=True)
+        with fused_gr_read.gather_into(state.moe):  # the read also fills the MoE's hidden all-gather
+            mlp_input, mlp_gr_state = self.mlp_gr.read_rows(residual, flat_views=True)
         self._validate_rows(mlp_input, block_shape, label="lane MLP GR read")
         with self.expert_streamer.layer(self.layer_index, namespace=self.namespace.value) as packed_experts:
             if not isinstance(packed_experts, tuple) or len(packed_experts) != 2:

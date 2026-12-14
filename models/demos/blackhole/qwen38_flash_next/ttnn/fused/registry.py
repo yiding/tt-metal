@@ -40,6 +40,7 @@ DEFAULT_ON: frozenset[str] = frozenset(
         "gr_rows",
         "gr_slab",
         "line_gather",
+        "gr_gather",
         "gr_write",
         "greedy_tail",
         "moe_post",
@@ -119,6 +120,11 @@ TP_ADMITTED["gdn_body"] = frozenset({2})
 # unchanged) at TP2 (tests/test_gr_rows_device.py; notes: 2026-11-26 - q38fn t7 ccl overlap). TP2 only: the transport
 # is a two-device line.
 TP_ADMITTED["line_gather"] = frozenset({2})
+# AG1 (decode CCL fold, D8's build-out): every decode / verify / draft / lanes mixer's hidden all-gather of the block a
+# fused GR read just produced, filled inside that read's pipelined low_rank_gate (fused/gr_read gather_into /
+# take_gathered; the line_gather transport on two cores), bitwise the consumer's ttnn.all_gather (tiles copied
+# unchanged, padding rows included) at TP2 (tests/test_gr_gather_device.py; notes: 2026-12-14 - q38fn ag1 fused gather).
+TP_ADMITTED["gr_gather"] = frozenset({2})
 
 # ---- U3 (QSA): the qsa_block / qsa_rows programs at the TP2 / TP1 geometry (fused/qsa_block: 12 / 24 local heads,
 # 1 / 2 local K/V heads, 2 / 4 index heads). Proof: tests/test_qsa_block_device.py (each program bitwise against its
@@ -303,6 +309,9 @@ TP_ADMITTED_BY_MODEL[QWEN4_35B_A3B.key] = {
     # fused gather bitwise ttnn.all_gather (tests/test_gr_rows_device.py).
     "gr_rows": frozenset({2}),
     "line_gather": frozenset({2}),
+    # gr_gather (AG1): the decode mixers' hidden all-gather inside the GR read's low_rank_gate (32 local tiles: 16 per
+    # link), bitwise ttnn.all_gather (tests/test_gr_gather_device.py).
+    "gr_gather": frozenset({2}),
     # ple_slab: the slab PLE gate / conv / inject at the 2048-wide embedding (tests/test_ple_slab_device.py, 6 cases on
     # the p150 pair; the 2-chip simulator's first case bitwise, the rest at ~15 min per step still running).
     "ple_slab": frozenset({2}),

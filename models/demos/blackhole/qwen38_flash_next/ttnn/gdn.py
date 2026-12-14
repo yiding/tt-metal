@@ -244,6 +244,16 @@ def _require_shape(tensor, expected: tuple[int, ...], *, label: str) -> None:
 REDUCE_SCATTER_OPTIONS = {"use_l1_small_for_semaphores": True} if TP_SIZE > 1 else {}
 
 
+
+def _tp_gather_hidden(hidden, memory_config):
+    """The TP all-gather of block rows into ``memory_config``, or the one the fused GR read that produced them already
+    filled (fused/gr_read gather_into / take_gathered: bitwise the same tensor)."""
+
+    full_hidden = fused.gr_read.take_gathered(hidden, memory_config)
+    if full_hidden is None:
+        full_hidden = ttnn.all_gather(hidden, dim=3, cluster_axis=TP_AXIS, memory_config=memory_config)
+    return full_hidden
+
 def _local_gather(hidden_sharded, *, memory_config):
     """TP1's all-gather of the hidden-sharded rows: the one device already holds the whole hidden, so it is moved into
     the gather's output layout (a new buffer the caller owns, as the collective's output is) and tagged replicated.
@@ -2134,6 +2144,12 @@ class Qwen38TTNNGDN:
         if state.batch_size != 1:
             raise ValueError(f"the 1-row GDN decode body admits a batch-1 state, got batch {state.batch_size}")
 
+    def fused_gather_memory_config(self, rows: int):
+        """Where this module's decode / verify / lanes gather of ``rows`` block rows (one tile) lands: the fused GR
+        read's ``gather_into`` fills it there (``_tp_gather_hidden`` takes it)."""
+
+        return self.in_proj_act_memory_config if TP_SIZE != 1 and 1 <= rows <= CHUNK_SIZE else None
+
     def _all_gather_hidden(self, hidden_sharded):
         _require_shape(hidden_sharded, (1, 1, 1, HIDDEN_SIZE_PER_DEVICE), label="GDN decode input")
         self.mesh_contract.validate_tensor(hidden_sharded, placement=TensorPlacement.HIDDEN_SHARDED, shard_dim=3)
@@ -2142,12 +2158,7 @@ class Qwen38TTNNGDN:
         if TP_SIZE == 1:
             full_hidden = _local_gather(hidden_sharded, memory_config=self.in_proj_act_memory_config)
         else:
-            full_hidden = ttnn.all_gather(
-                hidden_sharded,
-                dim=3,
-                cluster_axis=TP_AXIS,
-                memory_config=self.in_proj_act_memory_config,
-            )
+            full_hidden = _tp_gather_hidden(hidden_sharded, self.in_proj_act_memory_config)
         self.mesh_contract.validate_tensor(full_hidden, placement=TensorPlacement.REPLICATED)
         _require_shape(full_hidden, (1, 1, 1, HIDDEN_SIZE), label="GDN gathered hidden")
         return full_hidden
@@ -2502,12 +2513,7 @@ class Qwen38TTNNGDN:
         if TP_SIZE == 1:
             full_hidden = _local_gather(hidden_lanes, memory_config=self.in_proj_act_memory_config)
         else:
-            full_hidden = ttnn.all_gather(
-                hidden_lanes,
-                dim=3,
-                cluster_axis=TP_AXIS,
-                memory_config=self.in_proj_act_memory_config,
-            )
+            full_hidden = _tp_gather_hidden(hidden_lanes, self.in_proj_act_memory_config)
         self.mesh_contract.validate_tensor(full_hidden, placement=TensorPlacement.REPLICATED)
         _require_shape(full_hidden, (1, 1, lanes, HIDDEN_SIZE), label="GDN lanes gathered hidden")
         return full_hidden
@@ -2872,7 +2878,7 @@ class Qwen38TTNNGDN:
         if TP_SIZE == 1:
             full_hidden = _local_gather(padded, memory_config=gathered_memory_config)
         else:
-            full_hidden = ttnn.all_gather(padded, dim=3, cluster_axis=TP_AXIS, memory_config=gathered_memory_config)
+            full_hidden = _tp_gather_hidden(padded, gathered_memory_config)
         self.mesh_contract.validate_tensor(full_hidden, placement=TensorPlacement.REPLICATED)
         _require_shape(full_hidden, (1, 1, tile_rows, HIDDEN_SIZE), label="GDN rows gathered hidden")
         return full_hidden

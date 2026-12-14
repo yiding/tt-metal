@@ -354,6 +354,7 @@ SECOND_MODEL_PROCESS = textwrap.dedent("""
         "moe_slab_reduce", "gr_slab", "gdn_slab_rows", "gdn_body", "qsa_slab", "qsa_slab_score", "qsa_score_block",
         "gr_rows", "line_gather", "ple_slab",
     }
+    proven |= {"gr_gather"}  # AG1 (decode gather in the GR read)
     proven |= {  # Q4a (decode)
         "router_tail", "shared_expert", "moe_post", "moe_dense", "qsa_index_tail", "qsa_main_tail",
         "qsa_post_attention", "qsa_widen_partial", "qsa_selection_row", "qsa_score_merge", "qsa_rows",

@@ -49,6 +49,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.embedding import (
 )
 from models.demos.blackhole.qwen38_flash_next.ttnn.final_mixer import Qwen38TTNNFinalMixer
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import mtp_accept as mtp_accept_module
+from models.demos.blackhole.qwen38_flash_next.ttnn.fused import gr_read as fused_gr_read
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import program as fused_program
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import mtp_spec_accept as spec_accept_module
 from models.demos.blackhole.qwen38_flash_next.ttnn.gdn import Qwen38TTNNGDN, Qwen38TTNNGDNRowsState
@@ -1204,7 +1205,8 @@ def _forward_layer_verify(
             raise ValueError("prepared PLE rows were supplied outside checkpoint layer 1")
         residual_owner = residual
 
-    with fused_program.live_rows_hint(layer_verify.rows):  # the tile's live rows (GR SFPU ops skip the padding)
+    # the read also fills the mixer's hidden all-gather (fused/gr_read gather_into; the mixer takes it)
+    with fused_program.live_rows_hint(layer_verify.rows), fused_gr_read.gather_into(layer.attention):
         attention_input, attention_gr_state = layer.attention_gr.read_rows(residual, flat_views=True)
     if isinstance(layer.attention, Qwen38TTNNGDN):
         if selectors is not None:
@@ -1244,7 +1246,10 @@ def _forward_layer_verify(
     # residual_owner owns the buffer the GR state's residual reads (the PLE layer's pad result is a view of it).
     _deallocate(attention_owner, residual_owner, attention_gr_state.injection)
 
-    with fused_program.live_rows_hint(layer_verify.rows):  # the tile's live rows (GR SFPU ops skip the padding)
+    # the read also fills the MoE's hidden all-gather of its input rows (the slice below copies the block's first
+    # moe_rows rows unchanged; the gathered tile's padding rows are the block's, see rekey_gathered)
+    gather_rows = None if layer_verify.moe_input is None else int(layer_verify.moe_input.shape[2])
+    with fused_program.live_rows_hint(layer_verify.rows), fused_gr_read.gather_into(layer_verify.moe, gather_rows):
         mlp_input, mlp_gr_state = layer.mlp_gr.read_rows(residual, flat_views=True)
     if layer_verify.moe_input is None:
         moe_input = mlp_input
@@ -1257,6 +1262,7 @@ def _forward_layer_verify(
             raise RuntimeError("verify MoE input slice did not land in its persistent buffer")
         moe_input = layer_verify.moe_input
         moe_input.update_tensor_topology(mlp_input.tensor_topology())
+        fused_gr_read.rekey_gathered(mlp_input, moe_input)
     with layer.expert_streamer.layer(layer.layer_index, namespace=layer.namespace.value) as packed_experts:
         if not isinstance(packed_experts, tuple) or len(packed_experts) != 2:
             raise RuntimeError("BF4 streamer must yield exactly (packed_w0_w1, packed_w2)")

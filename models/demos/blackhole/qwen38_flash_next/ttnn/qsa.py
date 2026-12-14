@@ -637,6 +637,12 @@ def _gather_hidden(hidden_sharded, memory_config):
     state and are copied there (a new tensor: the caller releases it, the input stays the caller's)."""
 
     if TP_COLLECTIVES:
+        # the fused GR read that produced these rows may have gathered them already (fused/gr_read gather_into)
+        from models.demos.blackhole.qwen38_flash_next.ttnn.fused import gr_read as fused_gr_read
+
+        full_hidden = fused_gr_read.take_gathered(hidden_sharded, memory_config)
+        if full_hidden is not None:
+            return full_hidden
         return ttnn.all_gather(hidden_sharded, dim=3, cluster_axis=TP_AXIS, memory_config=memory_config)
     if memory_config == ttnn.DRAM_MEMORY_CONFIG:
         full_hidden = ttnn.clone(hidden_sharded, memory_config=memory_config)
@@ -5272,6 +5278,12 @@ class Qwen38TTNNQSA:
         local = ttnn.concat(groups, dim=1, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         _deallocate(*groups)
         return local
+
+    def fused_gather_memory_config(self, rows: int):
+        """Where this module's decode / verify / lanes gather of ``rows`` block rows (one tile) lands: the fused GR
+        read's ``gather_into`` fills it there (``_gather_hidden`` takes it)."""
+
+        return self.hidden_act_memory_config if TP_COLLECTIVES and 1 <= rows <= CHUNK_ROWS else None
 
     def _all_gather_hidden(self, hidden_sharded):
         _require_shape(hidden_sharded, (1, 1, 1, LOCAL_HIDDEN_SIZE), "QSA hidden input")

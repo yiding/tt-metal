@@ -104,6 +104,8 @@ def test_read_rows_and_write_rows_equal_the_one_row_calls_row_for_row(
     module.down_inject_program_config = "down"
     # the interleaved down_inject (TP2) takes the slab's 2D-multicast config per row tiles
     module.prefill_dense = SimpleNamespace(program_config=lambda rows, k, n: "down")
+    # and one tile row its 1D config (down_inject_row_tile_program_config, built once from the device grid)
+    module._row_tile_config = "down"
     module.up_act_memory_config = gr_fake.DRAM_MEMORY_CONFIG
     module.up_program_config = "up"
     module.norm_scale_flat = gr_fake.experimental.view(weights.norm_scale, (1, 1, 1, width))

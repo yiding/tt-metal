@@ -6,7 +6,8 @@
 form), bitwise, at the process model's dims (``QWEN38_MODEL``; the TP2 local shapes K = 4 H / 2, N = PARTIAL_WIDTH):
 
 - 1..32 rows (one tile row): the sharded program on the activation in its L1 width-sharded layout against one
-  interleaved call (config rows 32);
+  interleaved call on the slab config (rows 32) and one on the row-tile config the chain runs there
+  (``gr.down_inject_row_tile_program_config``: 1D, one column tile a core, K blocks up to 40 tiles);
 - 33..128 rows: the sharded program per 32-row tile (main's 128-row chunk form: row tiles sliced and moved into the
   activation shard, the fp32 partials concatenated) against one interleaved call over every row (config rows =
   the padded rows).
@@ -107,26 +108,30 @@ def test_down_inject_interleaved_config_bitwise_the_dram_sharded_program(mesh_de
                     ttnn.deallocate(out_ws)
                 owned += parts
                 want = [torch.cat(chunks, dim=2) for chunks in zip(*(_shards(part) for part in parts))]
-                # the interleaved weight: one call over every row
+                # the interleaved weight: one call over every row (one tile row: the slab and the row-tile configs)
                 tile_rows = math.ceil(rows / TILE) * TILE
-                got_tensor = ttnn.linear(
-                    activation,
-                    interleaved_weight,
-                    memory_config=dram,
-                    program_config=dense.program_config(tile_rows, k, n),
-                    dtype=ttnn.float32,
-                    compute_kernel_config=compute,
-                )
-                owned.append(got_tensor)
-                got = _shards(got_tensor)
-                for device, (a, b) in enumerate(zip(got, want, strict=True)):
-                    assert a.shape == b.shape == (1, 1, rows, n), (a.shape, b.shape)
-                    assert a.dtype == b.dtype == torch.float32
-                    assert torch.equal(a, b), (
-                        f"rows {rows} device {device}: {int((a != b).sum())} of {a.numel()} differ, "
-                        f"max |diff| {float((a - b).abs().max())}"
+                configs = {"slab": dense.program_config(tile_rows, k, n)}
+                if tile_rows == TILE:
+                    configs["row_tile"] = gr.down_inject_row_tile_program_config(mesh_device, k, n)
+                for label, config in configs.items():
+                    got_tensor = ttnn.linear(
+                        activation,
+                        interleaved_weight,
+                        memory_config=dram,
+                        program_config=config,
+                        dtype=ttnn.float32,
+                        compute_kernel_config=compute,
                     )
-                    assert torch.count_nonzero(a[..., : gr.RESIDUAL_RANK]) > 0  # not vacuous
+                    owned.append(got_tensor)
+                    got = _shards(got_tensor)
+                    for device, (a, b) in enumerate(zip(got, want, strict=True)):
+                        assert a.shape == b.shape == (1, 1, rows, n), (a.shape, b.shape)
+                        assert a.dtype == b.dtype == torch.float32
+                        assert torch.equal(a, b), (
+                            f"{label} rows {rows} device {device}: {int((a != b).sum())} of {a.numel()} differ, "
+                            f"max |diff| {float((a - b).abs().max())}"
+                        )
+                        assert torch.count_nonzero(a[..., : gr.RESIDUAL_RANK]) > 0  # not vacuous
             finally:
                 for tensor in owned:
                     ttnn.deallocate(tensor)

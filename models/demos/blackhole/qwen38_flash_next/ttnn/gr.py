@@ -81,6 +81,12 @@ PARTIAL_REDUCTION_SHAPE = (1, 1, 1, PARTIAL_WIDTH)
 # same K tiles in order in the fp32 dest at HiFi4, with exact fp32 partial reloads, as the DRAM-sharded program's.
 # TP4 / TP1 keep the sharded weight and its decode program.
 DOWN_INJECT_INTERLEAVED = TP_SIZE == 2
+# SM1: the interleaved weight's one-tile-row call (the 32-row chunk, the composed 1-row read) runs a 1D in0-multicast
+# config with one output column tile per core (PARTIAL_WIDTH / 32 cores: 12 / 10) and the K block up to 40 tiles,
+# instead of the slab's 2D config on 6 / 5 cores with 8-tile K blocks: the weight streams over twice the cores in
+# larger reads (bench, traced: 26.1 -> 17.0 us a call at the first model, 21.4 -> 13.9 at the second). Every output
+# tile is still its K tiles in order in the fp32 dest at HiFi4 with exact fp32 partial reloads: bitwise.
+DOWN_INJECT_ROW_TILE_K_BLOCK_CAP = 40
 PARTIAL_REDUCTION_PADDED_SHAPE = (1, 1, 32, PARTIAL_WIDTH)
 # The prefill chunk's 32-row forms.  With 32 tokens the flat (branch, local hidden) row of token j
 # spans the four branch tile row-blocks, so the two zero-copy views of the 1-row read become real
@@ -280,6 +286,29 @@ def _prepare_host_weights(source: Qwen38GatedResidualWeights) -> dict[str, torch
         if tuple(value.shape) != expected[name]:
             raise RuntimeError(f"prepared GR {name} has shape {tuple(value.shape)}, expected {expected[name]}")
     return prepared
+
+
+def down_inject_row_tile_program_config(mesh_device, k: int, n: int):
+    """One tile row of ``[32, k] x [k, n]`` on the interleaved weight: a 1D in0-multicast config, one output column
+    tile per core (n / 32 cores), the K block the largest divisor of the K tiles up to DOWN_INJECT_ROW_TILE_K_BLOCK_CAP
+    (see DOWN_INJECT_ROW_TILE_K_BLOCK_CAP)."""
+
+    grid = mesh_device.compute_with_storage_grid_size()
+    n_tiles, k_tiles = n // 32, k // 32
+    if n % 32 or k % 32 or n_tiles > int(grid.x) * int(grid.y):
+        raise ValueError(f"the down+inject row-tile config needs whole tiles on the grid, got k={k} n={n}")
+    width = min(n_tiles, int(grid.x))
+    return ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
+        compute_with_storage_grid_size=(width, -(-n_tiles // width)),
+        in0_block_w=next(w for w in range(min(k_tiles, DOWN_INJECT_ROW_TILE_K_BLOCK_CAP), 0, -1) if k_tiles % w == 0),
+        out_subblock_h=1,
+        out_subblock_w=1,
+        per_core_M=1,
+        per_core_N=1,
+        fuse_batch=True,
+        fused_activation=None,
+        mcast_in0=True,
+    )
 
 
 @dataclass(frozen=True)
@@ -662,17 +691,32 @@ class Qwen38TTNNGatedResidual:
             )
         return normalized_ws
 
+    def _down_inject_row_tile_config(self):
+        """The interleaved down+inject linear's one-tile-row config (DOWN_INJECT_ROW_TILE_K_BLOCK_CAP), built once."""
+
+        config = getattr(self, "_row_tile_config", None)
+        if config is None:
+            config = self._row_tile_config = down_inject_row_tile_program_config(
+                self.mesh_device, FLAT_LOCAL_WIDTH, PARTIAL_WIDTH
+            )
+        return config
+
     def _down_inject_linear(self, normalized, tile_rows: int):
         """The down+inject linear of one tile row (``tile_rows`` = 32) or of the 128-row chunk (interleaved weight
         only) into an fp32 DRAM partial: the DRAM-sharded decode program on the sharded weight, the slab's 2D-multicast
         config on the interleaved one (``DOWN_INJECT_INTERLEAVED``)."""
 
         if DOWN_INJECT_INTERLEAVED:
+            program_config = (
+                self._down_inject_row_tile_config()
+                if tile_rows == CHUNK_ROWS
+                else self.prefill_dense.program_config(tile_rows, FLAT_LOCAL_WIDTH, PARTIAL_WIDTH)
+            )
             return ttnn.linear(
                 normalized,
                 self.weights.down_inject,
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                program_config=self.prefill_dense.program_config(tile_rows, FLAT_LOCAL_WIDTH, PARTIAL_WIDTH),
+                program_config=program_config,
                 dtype=ttnn.float32,
                 compute_kernel_config=self.compute_config,
             )

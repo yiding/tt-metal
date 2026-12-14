@@ -16,8 +16,12 @@
 // scalars are written: (P & ~31) + 32 (kv_block_start_next) and (P >> 2) + 1 (the second block index). The position
 // itself is not written (the verify inputs reference the lane's own scalar).
 // Integer and copy work only (bitwise the chain). The mask / keep / fill rows are assembled as in derive_lanes.cpp
-// (NoC-read templates cut at the 64-byte DRAM read grain, boundary lanes stored by the RISC); each core builds them once
-// and writes them to its range of the set's 32 rows. Per-core roles: bit 0 the scalars, the live mask row and the pool
+// (bulk regions cut at the 64-byte grain, boundary lanes stored by the RISC); each core builds them once and writes
+// them to its range of the set's 32 rows. MT1: the bulk regions come from L1, not from the templates in DRAM: every
+// core reads 64 bytes of the MASK and ones templates once, doubles them into pristine MASK / ones regions by local
+// NoC copies, and builds each row from those (and local NoC zero fills), restoring only the bytes the previous row
+// changed. (The templates are one DRAM page each, so the per-chunk template reads of every core in every set all
+// queued on one bank: ~13 MB per draft pass at a 262144-token allocation.) The bytes written are unchanged. Per-core roles: bit 0 the scalars, the live mask row and the pool
 // select; bit 1 + k the RoPE tile k (cos, sin, block-start cos, block-start sin).
 // Named compile-time args: blocks, slots, block_topk, ring_mask, kv_block_start_mask, lane_block_mask, all_ones,
 // rope_dim, block_count, pool_width, cb_stage, mask_chunk_limit, stage_capacity, verify_form, cache_write_rows.
@@ -82,7 +86,9 @@ constexpr uint32_t stage_rope_rows = stage_fill + u32_row_stage;      // 32 tabl
 constexpr uint32_t stage_rope_tile = stage_rope_rows + rows * rope_row_bytes;  // the assembled row tiles
 constexpr uint32_t stage_pool = stage_rope_tile + rope_tile_bytes;            // the pool-select tile pair
 constexpr uint32_t stage_scalars = stage_pool + pool_tiles_per_set * bf16_tile_bytes;  // P, S, then the six outputs (64 B each)
-constexpr uint32_t stage_bytes = stage_scalars + 8 * 64;
+constexpr uint32_t stage_pristine_mask = stage_scalars + 8 * 64;               // MASK on a whole chunk (MT1)
+constexpr uint32_t stage_pristine_ones = stage_pristine_mask + mask_chunk_bytes;  // all_ones on a whole u32 row
+constexpr uint32_t stage_bytes = stage_pristine_ones + u32_row_stage;
 static_assert(stage_bytes <= stage_capacity, "CB cb_stage cannot hold the staging layout");
 
 FORCE_INLINE uint32_t mask_chunk_size(uint32_t chunk) {
@@ -136,16 +142,22 @@ FORCE_INLINE void rope_tile(
     noc.async_write_barrier();  // the row and tile staging are reused by the next table
 }
 
-// The templates a row group starts from: the MASK half of the first mask chunk(s), the keep row's zeros and the fill
-// row's ones (their bulk overlays follow once the group's position is known). Reads only; the caller barriers.
-template <typename Bf16, typename U32>
-FORCE_INLINE void stage_templates(DataflowBuffer& stage, const Bf16& bf16_templates, const U32& u32_templates) {
-    for (uint32_t chunk = 0; chunk < mask_buffers; ++chunk) {
-        const uint32_t start = chunk * mask_chunk_bytes;
-        read_bytes(bf16_templates, stage, mask_chunk_size(chunk), 0, bf16_row_bytes + start, mask_buffer(chunk));
+FORCE_INLINE uint32_t round_grain(uint32_t bytes) { return (bytes + dram_read_grain - 1) & ~(dram_read_grain - 1); }
+
+// A local L1 copy [src, src + bytes) -> [dst, ...) (stage offsets, 16-byte aligned) by a NoC loopback read; the caller
+// barriers.
+FORCE_INLINE void local_copy(uint32_t base, uint32_t src, uint32_t dst, uint32_t bytes) {
+    if (bytes) {
+        noc_async_read(get_noc_addr(base + src), base + dst, bytes);
     }
-    read_bytes(u32_templates, stage, u32_row_bytes, 0, 0, stage_keep);
-    read_bytes(u32_templates, stage, u32_row_bytes, 0, u32_row_bytes, stage_fill);
+}
+
+// Fill [region, region + bytes) by doubling its first 64 bytes (already staged) with local copies.
+FORCE_INLINE void double_fill(uint32_t base, uint32_t region, uint32_t bytes) {
+    for (uint32_t have = dram_read_grain; have < bytes; have *= 2) {
+        local_copy(base, region, region + have, bytes - have < have ? bytes - have : have);
+        noc_async_read_barrier();
+    }
 }
 
 void kernel_main() {
@@ -209,9 +221,25 @@ void kernel_main() {
         // P, S and the first row group's templates in one batch of reads
         read_bytes(position_in, stage, dram_read_grain, 0, 0, stage_scalars);
         read_bytes(shift_in, stage, dram_read_grain, 0, 0, stage_scalars + 64);
-        stage_templates(stage, bf16_templates, u32_templates);
+        // the grains the rows are built from: 64 bytes of MASK (bf16 templates' second half) and of all_ones (the
+        // uint32 templates' second half), doubled into whole pristine regions below
+        read_bytes(bf16_templates, stage, dram_read_grain, 0, bf16_row_bytes, stage_pristine_mask);
+        read_bytes(u32_templates, stage, dram_read_grain, 0, u32_row_bytes, stage_pristine_ones);
         noc.async_read_barrier();
     }
+    double_fill(base, stage_pristine_mask, mask_chunk_bytes);
+    double_fill(base, stage_pristine_ones, u32_row_stage);
+    // the starting rows: the mask buffers all MASK, the keep row zeros, the fill row all_ones (the templates' first
+    // states); `*_dirty` tracks the bytes from 0 that may differ from that state since (64-byte rounded)
+    for (uint32_t b = 0; b < mask_buffers; ++b) {
+        local_copy(base, stage_pristine_mask, mask_buffer(b), mask_chunk_bytes);
+    }
+    local_copy(base, stage_pristine_ones, stage_fill, u32_row_stage);
+    noc.async_write_zeros(stage, u32_row_stage, {.offset_bytes = stage_keep});
+    noc.write_zeros_l1_barrier();
+    noc_async_read_barrier();
+    uint32_t mask_dirty[2] = {0, 0};
+    uint32_t keep_dirty = 0, fill_dirty = 0;
 
     const uint32_t position = words[stage_scalars / 4] + step;  // Q = P + s
     const uint32_t shift = words[stage_scalars / 4 + 16];
@@ -276,10 +304,8 @@ void kernel_main() {
         const uint32_t group_end = row < clamp_row ? row + 1 : row_end;
         const uint32_t q = position + (row < clamp_row ? row : clamp_row);
         if (row != row_begin) {
-            // the previous group's rows are out of the staging before its templates are staged again
+            // the previous group's rows are out of the staging before it is rebuilt
             noc.async_write_barrier();
-            stage_templates(stage, bf16_templates, u32_templates);
-            noc.async_read_barrier();
         }
         const uint32_t context = q + 1;
         const uint32_t complete_blocks = context >> 2;
@@ -294,19 +320,24 @@ void kernel_main() {
         const uint32_t zero_bytes = complete_blocks * 2;
         for (uint32_t chunk = 0; chunk < mask_chunks; ++chunk) {
             const uint32_t start = chunk * mask_chunk_bytes, bytes = mask_chunk_size(chunk), buffer = mask_buffer(chunk);
-            if (chunk >= mask_buffers) {  // this buffer's previous chunk is out before it is staged again
+            if (chunk >= mask_buffers) {  // this buffer's previous chunk is out before it is rebuilt
                 noc.async_write_barrier();
-                read_bytes(bf16_templates, stage, bytes, 0, bf16_row_bytes + start, buffer);
-                noc.async_read_barrier();
             }
             const uint32_t zero_end =
                 zero_bytes <= start ? 0 : (zero_bytes - start < bytes ? zero_bytes - start : bytes);
             const uint32_t bulk = zero_end & ~(dram_read_grain - 1);
-            read_bytes(bf16_templates, stage, bulk, 0, start, buffer);
-            noc.async_read_barrier();
+            // MASK back on [bulk, dirty), zeros on [0, bulk), the boundary lanes by the RISC
+            uint32_t& dirty = mask_dirty[(chunk & 1) & (mask_buffers - 1)];
+            if (dirty > bulk) {
+                local_copy(base, stage_pristine_mask + bulk, buffer + bulk, dirty - bulk);
+            }
+            noc.async_write_zeros(stage, bulk, {.offset_bytes = buffer});
+            noc.write_zeros_l1_barrier();
+            noc_async_read_barrier();
             for (uint32_t k = bulk / 2; k < zero_end / 2; ++k) {
                 halves[buffer / 2 + k] = 0;
             }
+            dirty = round_grain(zero_end);
             for (uint32_t r = row; r < group_end; ++r) {
                 write_bytes(stage, mask_out, bytes, buffer, r, start);
             }
@@ -315,26 +346,35 @@ void kernel_main() {
             }
         }
 
-        // row_keep_bits: zeros, all_ones below low
+        // row_keep_bits: zeros, all_ones below low (zeros back on [bulk, dirty))
         {
             const uint32_t bulk = (low * 4) & ~(dram_read_grain - 1);
-            read_bytes(u32_templates, stage, bulk, 0, u32_row_bytes, stage_keep);
-            noc.async_read_barrier();
+            local_copy(base, stage_pristine_ones, stage_keep, bulk);
+            noc.async_write_zeros(stage, keep_dirty > bulk ? keep_dirty - bulk : 0, {.offset_bytes = stage_keep + bulk});
+            noc.write_zeros_l1_barrier();
+            noc_async_read_barrier();
             for (uint32_t k = bulk / 4; k < low; ++k) {
                 words[stage_keep / 4 + k] = all_ones;
             }
+            keep_dirty = round_grain(low * 4);
         }
-        // row_fill: all_ones from high, slot + tail_shift on [low, high), zeros below low
+        // row_fill: all_ones from high, slot + tail_shift on [low, high), zeros below low (all_ones back on
+        // [bulk, dirty))
         {
             const uint32_t bulk = (high * 4) & ~(dram_read_grain - 1);
-            read_bytes(u32_templates, stage, bulk, 0, 0, stage_fill);
-            noc.async_read_barrier();
+            if (fill_dirty > bulk) {
+                local_copy(base, stage_pristine_ones + bulk, stage_fill + bulk, fill_dirty - bulk);
+            }
+            noc.async_write_zeros(stage, bulk, {.offset_bytes = stage_fill});
+            noc.write_zeros_l1_barrier();
+            noc_async_read_barrier();
             for (uint32_t k = bulk / 4; k < high; ++k) {
                 words[stage_fill / 4 + k] = 0;
             }
             for (uint32_t k = low; k < high; ++k) {
                 words[stage_fill / 4 + k] = k + tail_shift;
             }
+            fill_dirty = round_grain(high * 4);
         }
         for (uint32_t r = row; r < group_end; ++r) {
             write_bytes(stage, keep_out, u32_row_bytes, stage_keep, r, 0);

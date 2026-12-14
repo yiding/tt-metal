@@ -77,7 +77,8 @@ def _contracts():
 
 def stage_bytes(blocks: int) -> int:
     """draft_derive.cpp's staging layout: mask buffers, the keep and fill rows, 32 RoPE table rows, the RoPE and pool
-    tile pairs, eight 64-byte scalar slots."""
+    tile pairs, eight 64-byte scalar slots, then (MT1) the pristine MASK chunk and all_ones row the rows are built
+    from."""
 
     qsa = _qsa()
     u32_row = (qsa.SPARSE_INDEX_CAPACITY * 4 + 63) & ~63
@@ -87,6 +88,8 @@ def stage_bytes(blocks: int) -> int:
         + TILE * ROPE_DIM * 2
         + 2 * (ROPE_DIM // TILE) * 2048
         + 8 * 64
+        + min(2 * blocks, pd.MASK_CHUNK_BYTES)
+        + u32_row
     )
 
 

@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
-"""fp32 router logits (``fused/router_tail.FP32_LOGITS``, per model, default off): off, every router linear is called
+"""fp32 router logits (``fused/router_tail.FP32_LOGITS``, per model: the second model only): off, every router linear is called
 exactly as before (no dtype argument) and the slab widens its bf16 logits; on, every router linear outputs fp32 and the
 slab's widening typecast is gone. The device side (the fp32 router linear and every top-k on its output) is
 ``test_router_tail_device.test_router_tail_on_fp32_router_logits`` and ``test_moe_fused_model_device``."""
@@ -15,13 +15,18 @@ from types import SimpleNamespace
 
 import pytest
 
+from models.demos.blackhole.qwen38_flash_next.manifests import ACTIVE_MANIFEST
 from models.demos.blackhole.qwen38_flash_next.ttnn import moe as moe_module
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import router_tail
 
 
-def test_fp32_router_logits_default_off_for_every_model() -> None:
-    assert router_tail.FP32_LOGITS_MODELS == frozenset()
-    assert router_tail.FP32_LOGITS is False
+def test_fp32_router_logits_per_model_defaults() -> None:
+    # on for the second model only, and only with the tree form (the softmax-first chain ranks TF32 values)
+    assert router_tail.FP32_LOGITS_MODELS == frozenset({"qwen4-35b-a3b"})
+    assert router_tail.FP32_LOGITS_MODELS <= router_tail.TOPK_FIRST_MODELS
+    assert router_tail.TOPK_FIRST_MODELS == frozenset({"qwen38-flash-next", "qwen4-35b-a3b"})
+    assert router_tail.FP32_LOGITS is (ACTIVE_MANIFEST.key in router_tail.FP32_LOGITS_MODELS)
+    assert router_tail.TOPK_FIRST is (ACTIVE_MANIFEST.key in router_tail.TOPK_FIRST_MODELS)
     bare = object.__new__(moe_module.Qwen38TTNNMoE)  # the no-device tests' bare instances: the bf16 router
     assert bare.router_fp32_logits is False and dict(bare._router_out) == {}
 

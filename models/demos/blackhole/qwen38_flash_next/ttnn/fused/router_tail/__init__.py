@@ -40,10 +40,11 @@ EXPERTS = DIMS.num_experts
 WIDTH_TILES = EXPERTS // fp.TILE
 TOP_K = DIMS.top_k
 STAGE_PAGES = 4  # 8 KB of bf16 tile pages for the writer's two 2 KB row stages plus alignment
-# Per model: the top-k of the raw logits, then the softmax over the k winners, with the tree top-k (TK1 stage 2:
-# gated on the first model only; the second model's routing is chaotic under the rounding change). Every other model
-# runs the softmax-first chain and its kernels as before. Read when a program (or a chain) is built: an A/B attribute.
-TOPK_FIRST_MODELS = frozenset({"qwen38-flash-next"})
+# Per model: the top-k of the raw logits, then the softmax over the k winners, with the tree top-k (TK1 stage 2). The
+# second model takes it together with FP32_LOGITS (FR1: on its bf16 logits alone the tree's tie rule moved its
+# routing; on fp32 logits its KL to the fp32 reference drops 22%). Every other model runs the softmax-first chain and
+# its kernels as before. Read when a program (or a chain) is built: an A/B attribute.
+TOPK_FIRST_MODELS = frozenset({"qwen38-flash-next", "qwen4-35b-a3b"})
 TOPK_FIRST = ACTIVE_MANIFEST.key in TOPK_FIRST_MODELS
 # Per model: the router linear packs its fp32 dest as fp32 logits instead of bf16 (the same bf16 weights and
 # activation), so the top-k ranks the fp32 sums: the bf16 rounding's exact ties (about 3 in 10 rows at the k-th
@@ -51,8 +52,9 @@ TOPK_FIRST = ACTIVE_MANIFEST.key in TOPK_FIRST_MODELS
 # read a widened bf16 logit: this program from the fp32 L1 width shard (the same NoC reads, 4 KB tiles), the long
 # chunk's drain, the slab's and the row groups' chains. With TOPK_FIRST the tree sorts the raw fp32 logits (copied into
 # DST bit for bit); the softmax-first chain unpacks them to SrcA for its FPU max and subtract (TF32: 10 mantissa bits).
-# Default off for every model; off, nothing changes. Read when an MoE instance is built: an A/B attribute.
-FP32_LOGITS_MODELS: frozenset[str] = frozenset()
+# On for the second model (with TOPK_FIRST: the softmax-first chain would rank TF32 values); off, nothing changes.
+# Read when an MoE instance is built: an A/B attribute.
+FP32_LOGITS_MODELS: frozenset[str] = frozenset({"qwen4-35b-a3b"})
 FP32_LOGITS = ACTIVE_MANIFEST.key in FP32_LOGITS_MODELS
 KERNELS = {name: fp.kernel_source(NAME, f"{name}_router_tail.cpp") for name in ("reader", "compute", "writer")}
 SOFTMAX_FIRST_KERNELS = {

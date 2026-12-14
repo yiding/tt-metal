@@ -985,7 +985,7 @@ class Qwen38TTNNMoE:
         # chain under QWEN38_FUSED_OFF=router_tail; the long chunk and the slab keep their inline chain. The fused MoE
         # kernels serve only at the TP widths they are proven at (FUSED_MOE_TP_SIZES); elsewhere the composed chains.
         self._route_tail = fused.resolve("router_tail") if self.row_contract.row_tiles == 1 else None
-        # fused/router_tail.FP32_LOGITS (per model, default off): the router linears output fp32 logits; every top-k
+        # fused/router_tail.FP32_LOGITS (per model): the router linears output fp32 logits; every top-k
         # consumer below reads them as it reads the bf16 ones. Off, the linears take no dtype argument (unchanged).
         self.router_fp32_logits = fused.router_tail.FP32_LOGITS
         if self.router_fp32_logits:

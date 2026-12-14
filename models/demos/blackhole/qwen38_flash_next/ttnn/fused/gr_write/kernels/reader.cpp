@@ -16,6 +16,10 @@
 // row * hidden_tiles + column, the residual page (branch * row_tiles + row) * hidden_tiles + column and the injection
 // page the row. The staged injection tile is re-read whenever a core's run crosses into the next tile row, and the
 // coefficient pages are re-copied from it, so every unit sees the bytes the one-row program's read would give it.
+// Injection reads: faces 0 and 2 only (columns 0..15 of rows 0..15 and 16..31: the branches' columns, `branches` <= 16),
+// two 512-byte reads instead of the 2 KB page. Faces 1 and 3 (columns 16..31) of the injection pages are left as the CB's
+// L1 held them: the compute's column broadcast (unary_bcast<COL>) reads column 0 of every row only, so no output value
+// reads them; every row of column 0 (padding rows included) holds the bytes of the whole-page read.
 
 #include <cstdint>
 
@@ -25,6 +29,16 @@
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/core_local_mem.h"
 #include "api/tensor/noc_traits.h"
+
+// a bf16 32x32 tile's faces 0 and 2 (16x16 each, 512 bytes): byte offsets 0 and 1024
+constexpr uint32_t face_bytes = 512;
+constexpr uint32_t face2_offset = 1024;
+
+template <typename Src, typename Dst>
+FORCE_INLINE void read_faces_0_2(const Noc& noc, const Src& src, const Dst& dst, uint32_t page) {
+    noc.async_read(src, dst, face_bytes, {.page_id = page, .offset_bytes = 0}, {.offset_bytes = 0});
+    noc.async_read(src, dst, face_bytes, {.page_id = page, .offset_bytes = face2_offset}, {.offset_bytes = face2_offset});
+}
 
 void kernel_main() {
     const uint32_t block_addr = get_arg_val<uint32_t>(0);
@@ -38,6 +52,7 @@ void kernel_main() {
     constexpr uint32_t cb_coef = get_named_compile_time_arg_val("cb_coef");
     constexpr uint32_t hidden_tiles = get_named_compile_time_arg_val("hidden_tiles");
     constexpr uint32_t branches = get_named_compile_time_arg_val("branches");
+    static_assert(branches <= 16, "the branch columns sit in faces 0 and 2");
     constexpr auto block_args = TensorAccessorArgs<0>();
     constexpr auto residual_args = TensorAccessorArgs<block_args.next_compile_time_args_offset()>();
     constexpr auto injection_args = TensorAccessorArgs<residual_args.next_compile_time_args_offset()>();
@@ -58,14 +73,9 @@ void kernel_main() {
     staged_tile.reserve_back(1);  // scratch for the whole program: never pushed
     const uint32_t staged_addr = staged_tile.get_write_ptr();
 #ifdef GR_WRITE_ROWS
-    noc.async_read(
-        injection,
-        staged_tile,
-        tile_bytes,
-        {.page_id = first_unit / (branches * hidden_tiles)},
-        {.offset_bytes = 0});
+    read_faces_0_2(noc, injection, staged_tile, first_unit / (branches * hidden_tiles));
 #else
-    noc.async_read(injection, staged_tile, tile_bytes, {.page_id = 0}, {.offset_bytes = 0});
+    read_faces_0_2(noc, injection, staged_tile, 0);
 #endif
     noc.async_read_barrier();
     const CoreLocalMem<volatile uint16_t> source_words(staged_addr);
@@ -82,7 +92,7 @@ void kernel_main() {
         const uint32_t branch = (u % row_units) % branches;
         const uint32_t column = (u % row_units) / branches;
         if (row != staged_row) {
-            noc.async_read(injection, staged_tile, tile_bytes, {.page_id = row}, {.offset_bytes = 0});
+            read_faces_0_2(noc, injection, staged_tile, row);
             noc.async_read_barrier();
             staged_row = row;
             row_first_unit = u;
@@ -112,7 +122,7 @@ void kernel_main() {
                 {});
         }
 #else
-        noc.async_read(injection, injection_tile, tile_bytes, {.page_id = 0}, {.offset_bytes = 0});
+        read_faces_0_2(noc, injection, injection_tile, 0);
 #endif
         noc.async_read_barrier();
         // bf16 tile element (r, c) is 16-bit word (r >> 4) * 512 + (c >> 4) * 256 + (r & 15) * 16 + (c & 15)

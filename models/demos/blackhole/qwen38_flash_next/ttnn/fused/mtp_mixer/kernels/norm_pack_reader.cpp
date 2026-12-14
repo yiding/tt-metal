@@ -7,7 +7,8 @@
 // mode 1 (the hidden group) gathers row r of branch b's tile into row b * 8 + r of the K tile's packed tile.  The
 // statistics tiles are replicated the same way (row b * 8 + r = token row r: the hidden RMS is one per token over all
 // four branches), so the post's per-row reduce, rsqrt and column-broadcast product give each packed row exactly the
-// unpacked row's values.  Rows are moved by RISC copies in L1 (32 B per bf16 face row, 64 B per fp32 face row);
+// unpacked row's values.  Rows are moved by local NoC copies in L1, one per branch and face half (R contiguous face rows of 32 B bf16 / 64 B
+// fp32);
 // the destination CB pages are zeroed once, and the copies always land on the same rows, so the padding stays zero.
 // Compile-time args: 0 x cb, 1 stats cb, 2 gamma cb, 3 scaler cb, 4 eps cb, 5 reduce_factor, 6 stats tiles, 7 batch,
 //   8 raw cb (scratch: the unpacked tiles as read), 9 live rows R, 10 mode, 11 local tiles per device, 12 staging pages
@@ -44,19 +45,16 @@ constexpr uint32_t x_pages = get_compile_time_arg_val(14);
 constexpr uint32_t BRANCHES = 4, SLOT = 8;
 static_assert(live_rows >= 1 && live_rows <= SLOT, "packed rows take 1..8 live rows");
 
-// Copy tile row `sq` of the tile at `src` to row `dq` of the tile at `dst`: a 32 x 32 tile of four 16 x 16 faces, row q
-// in faces (q / 16) * 2 + {0, 1}, `row_bytes` per face row (32 bf16, 64 fp32).
+// Copy token rows [0, R) of the tile at `src` to rows [b * 8, b * 8 + R) of the tile at `dst`: a 32 x 32 tile of four
+// 16 x 16 faces, row q in faces (q / 16) * 2 + {0, 1} at (q % 16) * row_bytes. The R rows are contiguous in each face
+// on both sides (a slot of 8 never crosses a face), so each face half is one local NoC copy of R * row_bytes.
 template <uint32_t row_bytes>
-FORCE_INLINE void copy_row(uint32_t dst, uint32_t dq, uint32_t src, uint32_t sq) {
+FORCE_INLINE void copy_rows(uint32_t dst, uint32_t b, uint32_t src) {
     constexpr uint32_t face = 16 * row_bytes;
+    const uint32_t dq = b * SLOT;
     for (uint32_t h = 0; h < 2; ++h) {
-        volatile tt_l1_ptr uint32_t* d =
-            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dst + ((dq >> 4) * 2 + h) * face + (dq & 15) * row_bytes);
-        volatile tt_l1_ptr uint32_t* s =
-            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(src + ((sq >> 4) * 2 + h) * face + (sq & 15) * row_bytes);
-        for (uint32_t w = 0; w < row_bytes / 4; ++w) {
-            d[w] = s[w];
-        }
+        noc_async_read(
+            get_noc_addr(src + h * face), dst + ((dq >> 4) * 2 + h) * face + (dq & 15) * row_bytes, live_rows * row_bytes);
     }
 }
 
@@ -108,11 +106,10 @@ void kernel_main() {
         const uint32_t dst = stats.get_write_ptr();
         for (uint32_t s = 0; s < stats_tiles; ++s) {
             for (uint32_t b = 0; b < BRANCHES; ++b) {
-                for (uint32_t r = 0; r < live_rows; ++r) {
-                    copy_row<64>(dst + s * stats_bytes, b * SLOT + r, raw_base + s * stats_bytes, r);
-                }
+                copy_rows<64>(dst + s * stats_bytes, b, raw_base + s * stats_bytes);
             }
         }
+        noc.async_read_barrier();
         stats.push_back(stats_tiles);
     }
     DataflowBuffer g(cb_gamma);
@@ -135,11 +132,10 @@ void kernel_main() {
         for (uint32_t t = 0; t < n; ++t) {
             for (uint32_t b = 0; b < BRANCHES; ++b) {
                 const uint32_t src = raw_base + (t * raw_per_tile + (mode == 0 ? 0 : b)) * x_bytes;
-                for (uint32_t r = 0; r < live_rows; ++r) {
-                    copy_row<32>(xw + t * x_bytes, b * SLOT + r, src, r);
-                }
+                copy_rows<32>(xw + t * x_bytes, b, src);
             }
         }
+        noc.async_read_barrier();
         x.push_back(n);
         g.push_back(n);
     }

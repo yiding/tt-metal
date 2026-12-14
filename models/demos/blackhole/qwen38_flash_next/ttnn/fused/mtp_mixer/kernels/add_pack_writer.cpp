@@ -3,7 +3,7 @@
 //
 // mtp_mixer P2 add core writer, packed rows form (MT1): each output column's packed tile (row b * 8 + r = branch b's
 // token row r) is unpacked into the four branch tiles of the [1, branches, rows, N] output (row r of tile
-// b * stride + first + c) by RISC row copies into scratch tiles whose other rows stay zero (zeroed once; the copies
+// b * stride + first + c) by local NoC row copies into scratch tiles whose other rows stay zero (zeroed once; the copies
 // always land on rows [0, R)), then written as whole tiles.
 // Compile-time args: 0 out cb (one packed tile per column), 1 columns, 2 branches, 3 stride, 4 scratch cb (branches
 //   pages), 5 live rows R, 6.. TensorAccessorArgs of the output.
@@ -25,16 +25,12 @@ constexpr uint32_t live_rows = get_compile_time_arg_val(5);
 constexpr uint32_t SLOT = 8;
 static_assert(live_rows >= 1 && live_rows <= SLOT && branches * SLOT <= 32, "packed rows take 1..8 live rows");
 
-// bf16 tile row q: faces (q / 16) * 2 + {0, 1}, 32 B per face row
-FORCE_INLINE void copy_row(uint32_t dst, uint32_t dq, uint32_t src, uint32_t sq) {
+// Rows [b * 8, b * 8 + R) of the packed tile are contiguous in each face half (a slot of 8 never crosses a 16-row
+// face), as are rows [0, R) of the branch tile: one local NoC copy of R * 32 B per branch and face half.
+FORCE_INLINE void copy_rows(uint32_t dst, uint32_t src, uint32_t b) {
+    const uint32_t sq = b * SLOT;
     for (uint32_t h = 0; h < 2; ++h) {
-        volatile tt_l1_ptr uint32_t* d =
-            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dst + ((dq >> 4) * 2 + h) * 512 + (dq & 15) * 32);
-        volatile tt_l1_ptr uint32_t* s =
-            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(src + ((sq >> 4) * 2 + h) * 512 + (sq & 15) * 32);
-        for (uint32_t w = 0; w < 8; ++w) {
-            d[w] = s[w];
-        }
+        noc_async_read(get_noc_addr(src + ((sq >> 4) * 2 + h) * 512 + (sq & 15) * 32), dst + h * 512, live_rows * 32);
     }
 }
 
@@ -54,10 +50,9 @@ void kernel_main() {
         out.wait_front(1);
         const uint32_t src = out.get_read_ptr();
         for (uint32_t b = 0; b < branches; ++b) {
-            for (uint32_t r = 0; r < live_rows; ++r) {
-                copy_row(base + b * tile_bytes, r, src, b * SLOT + r);
-            }
+            copy_rows(base + b * tile_bytes, src, b);
         }
+        noc.async_read_barrier();
         out.pop_front(1);
         for (uint32_t b = 0; b < branches; ++b) {
             noc.async_write(scratch, output, tile_bytes, {.offset_bytes = b * tile_bytes}, {.page_id = b * stride + first + c});

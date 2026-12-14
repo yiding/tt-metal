@@ -826,7 +826,7 @@ def _forward_alignment_batch(
     shifted_tile = ttnn.to_layout(tokens_row, ttnn.TILE_LAYOUT, memory_config=dram)
     embedding_rows = model.model_io.embedding.embed_device_token_rows(shifted_tile)
     _deallocate(shifted_tile)
-    mixed = alignment.input_mixer.rows(embedding_rows, roots)
+    mixed = alignment.input_mixer.rows(embedding_rows, roots, live_rows=batch.total_rows)
     _deallocate(embedding_rows)
     residual = _forward_layer_batch(
         batch,
@@ -1336,7 +1336,7 @@ def forward_draft_batch(
             _deallocate(tokens_row)
             embedding_rows = model.model_io.embedding.embed_device_token_rows(token_tile)
             _deallocate(token_tile)
-            mixed = alignment.input_mixer.rows(embedding_rows, residual)
+            mixed = alignment.input_mixer.rows(embedding_rows, residual, live_rows=len(lanes))
             _deallocate(embedding_rows, residual)
             stage(f"row-{row}:embed-mixer")
             residual = _forward_layer_batch(

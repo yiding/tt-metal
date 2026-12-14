@@ -1542,7 +1542,7 @@ def test_lane_draft_body_moves_ids_by_copy_and_orders_history_rows_and_assembly(
         "qsa.commit_verify_lanes(draft.qsa_state, draft.advance_selectors)",
         "single_row=True,",
         "embed_device_token_rows(token_tile)",
-        "alignment.input_mixer.rows(embedding_rows, roots)",
+        "alignment.input_mixer.rows(embedding_rows, roots, live_rows=lanes)",
         "_forward_layer_verify_lanes(alignment.layer, mixed, draft.layer_state, draft,",
         "alignment.final_mixer.rows(residual, flat_views=True)",
         "_resolve_rows(model, hidden, rows=lanes, sentinel_tail=draft.sentinel_tail)",

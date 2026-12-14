@@ -1445,7 +1445,7 @@ def _forward_alignment(
     _deallocate(shifted)
     embedding_rows = model.model_io.embedding.embed_device_token_rows(shifted_tile)
     _deallocate(shifted_tile)
-    mixed = alignment.input_mixer.rows(embedding_rows, roots)
+    mixed = alignment.input_mixer.rows(embedding_rows, roots, live_rows=verify.rows)
     _deallocate(embedding_rows)
     residual = _forward_layer_verify(
         alignment.layer,

@@ -11,6 +11,10 @@ the D19 fast form (``QWEN38_FUSED_OFF=mtp_mixer_ds``) and the chain, the same in
 D45: the fused mixer programs (``mtp_mixer``, default on at TP2; fused/mtp_mixer) against the chain in the 1-row form and
 the 32-row form (every row of the tile; the 128-row form keeps the op sequence).
 
+MT1: P2's packed rows form (``mtp_mixer_packed``, default on with ``mtp_mixer``): the 1-row form (R = 1) and the 32-row
+form with ``live_rows`` R <= 8 against the chain on the live rows, the padding rows exact zeros; R = 10 keeps the
+unpacked P2 (every row); ``QWEN38_FUSED_OFF=mtp_mixer_packed`` gives the unpacked P2 at every R.
+
     QWEN38_FUSED_DEVICE_TEST=1 QWEN38_CHECKPOINT=... pytest tests/test_mtp_input_fast_device.py
 """
 
@@ -68,6 +72,7 @@ def _mixers(mesh, monkeypatch, projection_dtype):
     if M.TP_SIZE == 2:
         fused = M.Qwen38TTNNMTPInput(mesh, contract, weights)  # D45: default on at TP2
         assert fused._fused_gamma is not None and fused._fused_split == 1
+        assert fused._fused_gamma_packed is not None  # MT1: default on with mtp_mixer
     assert not chain.fast and fast.fast and fast._ds is None and fast._fused_gamma is None and ds._fused_gamma is None
     return chain, fast, ds, fused
 
@@ -81,6 +86,21 @@ def _up(mesh, host):
 def _equal(got, want, label):
     for d, (g, w) in enumerate(zip(ttnn.get_device_tensors(got), ttnn.get_device_tensors(want))):
         assert_tensors_equal(ttnn.to_torch(g), ttnn.to_torch(w), f"{label} device {d}")
+
+
+def _check_live_rows(fused, emb, hid, want):
+    """MT1: the rows form with ``live_rows``: rows [0, R) bitwise the chain; R <= 8 (packed P2) zero padding rows."""
+
+    for live in (1, 5, 8, 10):
+        got = fused.rows(emb, hid, live_rows=live)
+        for d, (g, w) in enumerate(zip(ttnn.get_device_tensors(got), ttnn.get_device_tensors(want))):
+            g, w = ttnn.to_torch(g), ttnn.to_torch(w)
+            assert_tensors_equal(g[..., :live, :], w[..., :live, :], f"MT1 live rows {live} device {d}")
+            if live <= 8:
+                assert not g[..., live:, :].any(), f"MT1 packed padding rows nonzero (live {live} device {d})"
+            else:
+                assert_tensors_equal(g, w, f"MT1 unpacked rows (live {live}) device {d}")
+        ttnn.deallocate(got)
 
 
 def _traced_us(mesh, fn, reps=8):
@@ -130,6 +150,8 @@ def test_mtp_input_fast_bitwise(mesh_device, monkeypatch, dtype_index):
         _equal(ds.rows(emb, hid), want, f"D37 DS rows {rows}")
         if fused is not None:
             _equal(fused.rows(emb, hid), want, f"D45 fused rows {rows}")
+            if rows == 32:
+                _check_live_rows(fused, emb, hid, want)
     if os.environ.get("D19_TIMING") == "1":
         emb = _up(mesh, torch.randn(1, 1, 1, M.HIDDEN_SIZE, generator=gen) * 0.05)
         hid = _up(mesh, torch.randn(1, 4, 1, M.HIDDEN_SIZE, generator=gen))

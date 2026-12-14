@@ -139,10 +139,11 @@ def test_fused_kernels_serve_only_where_admitted() -> None:
     # block (TP2, where row groups run), and T9's prefill QSA glue programs (TP2), and D37's DRAM-sharded MTP mixer fc
     # (a TP2 decode program), and D40 C's verify index tail (TP2), and D44's draft derive (TP2, the fused rows main tail),
     # and D45's fused MTP input mixer (a TP2 decode program; TP1 / TP4 keep the D19 fast forms / DS chain), and DQ1's
-    # verify derive (TP2, as D44's)
+    # verify derive (TP2, as D44's), and MT1's packed rows P2 (a form of D45's programs)
     tp4_excluded = frozenset(
         {
             "mtp_mixer",
+            "mtp_mixer_packed",
             "mtp_mixer_ds",
             "mtp_draft_derive",
             "mtp_verify_derive",

@@ -7,6 +7,9 @@
 // tiles (the same per-tile ops; the statistics and so the reciprocal are the group's), so the results are bitwise.
 // CBs: 0 x (bf16), 1 stats (fp32, stats_tiles), 2 scaler (bf16), 3 eps (bf16), 4 gamma (fp32), 5 var (fp32),
 // 6 recip (fp32), 7 x_normed (fp32), 16 out (bf16).
+// MTP_PK_ELTWISE (the packed rows form's hidden group, MT1): * gamma as an eltwise product with a packed gamma tile
+// whose rows hold each branch's gamma row (row b * 8 + r = gamma_b); the FPU product of each row equals the row-broadcast
+// product bitwise (checked on device: validation/mt1, 256 tiles x 4 branches, bf16 and fp32 packs).
 // Compile-time args: 0 stats_tiles, 1 blk (the reader's batch; the last block may be shorter).  Runtime arg 0: count.
 
 #include <cstdint>
@@ -88,13 +91,21 @@ void kernel_main() {
         // * gamma
         reconfig_data_format(c_normed, c_gamma);
         pack_reconfig_data_format(c_out);
+#ifdef MTP_PK_ELTWISE
+        binary_tiles_init<true, EltwiseBinaryType::ELWMUL>(c_normed, c_gamma, false);
+#else
         mul_bcast_rows_init(c_normed, c_gamma);
+#endif
         normed.wait_front(n);
         gamma.wait_front(n);
         out.reserve_back(n);
         ACQ();
         for (uint32_t i = 0; i < n; ++i) {
+#ifdef MTP_PK_ELTWISE
+            mul_tiles(c_normed, c_gamma, i, i, i);
+#else
             mul_tiles_bcast_rows(c_normed, c_gamma, i, i, i);
+#endif
             pack_tile(i, c_out);
         }
         REL();

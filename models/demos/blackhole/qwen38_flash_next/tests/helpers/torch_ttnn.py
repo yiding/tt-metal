@@ -1670,11 +1670,17 @@ class DraftWorld:
 
         return sharded(cat_shards(self.embed(token_row))[:, :, :1])
 
-    def mix(self, embedding_rows: FakeTensor, residual_rows: FakeTensor) -> FakeTensor:
+    def mix(self, embedding_rows: FakeTensor, residual_rows: FakeTensor, live_rows: int | None = None) -> FakeTensor:
         rows = embedding_rows.shape[2]
         assert embedding_rows.shape == (1, 1, rows, DRAFT_WIDTH) and residual_rows.shape == (1, 4, rows, DRAFT_WIDTH)
         embedding = cat_shards(embedding_rows).float().repeat(1, 4, 1, 1)
-        return sharded((cat_shards(residual_rows).float() + embedding).to(torch.bfloat16))
+        mixed = cat_shards(residual_rows).float() + embedding
+        if live_rows is not None:
+            # MT1: the mixer's packed rows form (<= 8 live rows) returns zero padding rows; the callers never read them
+            assert 1 <= live_rows <= rows, (live_rows, rows)
+            if live_rows <= 8:
+                mixed[:, :, live_rows:] = 0
+        return sharded(mixed.to(torch.bfloat16))
 
     def layer(self, residual: FakeTensor) -> FakeTensor:
         rows = cat_shards(residual).float()

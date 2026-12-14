@@ -1369,7 +1369,7 @@ def _forward_alignment_lanes(
     shifted_tile = ttnn.to_layout(argmax_row, ttnn.TILE_LAYOUT, memory_config=dram)
     embedding_rows = model.model_io.embedding.embed_device_token_rows(shifted_tile)
     _deallocate(shifted_tile)
-    mixed = alignment.input_mixer.rows(embedding_rows, roots)
+    mixed = alignment.input_mixer.rows(embedding_rows, roots, live_rows=verify.lanes * verify.rows)
     _deallocate(embedding_rows)
     residual = _forward_layer_verify_lanes(
         alignment.layer,
@@ -2001,7 +2001,7 @@ def forward_draft_lanes(
             _deallocate(token_tile)
             if token_lanes_row is first_tokens:
                 _deallocate(first_tokens)
-            mixed = alignment.input_mixer.rows(embedding_rows, roots)
+            mixed = alignment.input_mixer.rows(embedding_rows, roots, live_rows=lanes)
             _deallocate(embedding_rows)
             if owned_roots is not None:
                 _deallocate(owned_roots)

@@ -223,6 +223,40 @@ def _check_stages_1row(M, mixer, emb, hid, debug, trial):
 
 @pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
 @pytest.mark.parametrize("device_params", [DEVICE_PARAMS], indirect=True)
+@pytest.mark.parametrize("rows, live", [(1, 1), (32, 1), (32, 5), (32, 8)])
+def test_mtp_mixer_packed(mesh_device, monkeypatch, rows, live):
+    """MT1: P2's packed rows form (the branches' rows in one tile) against the unpacked P2, the same P1 and gathered
+    staging: rows [0, live) bitwise on every device, the padding rows of a 32-row tile exact zeros."""
+
+    mesh = mesh_device
+    from models.demos.blackhole.qwen38_flash_next.ttnn.decode_matmul import default_dense_weight_plan
+
+    M, mixer = _synthetic_mixer(mesh, monkeypatch, default_dense_weight_plan().dtype("mtp"), 4550 + rows + live)
+    w = mixer.weights
+    gamma = MX.build_gamma(w.embedding_norm_scale, w.hidden_norm_scale, M._tp.all_gather)
+    packed_gamma = MX.build_packed_gamma(gamma)
+    fidelity = mixer.projection_compute_config.math_fidelity
+    gen = torch.Generator().manual_seed(4560 + rows + live)
+    for trial, scale in enumerate((0.02, 1.0, 9.0)):
+        emb = _up(mesh, torch.randn(1, 1, rows, HIDDEN, generator=gen) * 0.05)
+        hid = _up(mesh, torch.randn(1, 4, rows, HIDDEN, generator=gen) * scale)
+        staging = MX.p1(emb, hid)
+        gathered = M._tp.all_gather(staging, dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        want = MX.p2(gathered, gamma, w.fc_embedding, w.fc_hidden, rows, fidelity=fidelity)
+        got = MX.p2(
+            gathered, gamma, w.fc_embedding, w.fc_hidden, rows, fidelity=fidelity, gamma_packed=packed_gamma,
+            live_rows=live,
+        )
+        _equal_shards(got, want, f"packed live {live} trial {trial}", rows=live)
+        if rows == 32:
+            for d, g in enumerate(ttnn.get_device_tensors(got)):
+                assert not ttnn.to_torch(g)[..., live:, :].any(), f"packed padding rows trial {trial} device {d}"
+        for t in (staging, gathered, want, got):
+            ttnn.deallocate(t)
+
+
+@pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
+@pytest.mark.parametrize("device_params", [DEVICE_PARAMS], indirect=True)
 @pytest.mark.parametrize("rows", [1, 32])
 @pytest.mark.parametrize("split", [2, 4])
 def test_mtp_mixer_fast_mode(mesh_device, monkeypatch, rows, split):

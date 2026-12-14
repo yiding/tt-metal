@@ -184,6 +184,8 @@ MM_WRITER = fp.kernel_source(NAME, "mm_writer.cpp")
 ADD_READER = fp.kernel_source(NAME, "add_reader.cpp")
 ADD_COMPUTE = fp.kernel_source(NAME, "add_compute.cpp")
 ADD_WRITER = fp.kernel_source(NAME, "add_writer.cpp")
+NORM_PACK_READER = fp.kernel_source(NAME, "norm_pack_reader.cpp")
+ADD_PACK_WRITER = fp.kernel_source(NAME, "add_pack_writer.cpp")
 
 K_TILES = HIDDEN // TILE  # 80: the fc's K (the full 2560) in tiles
 N_TILES = LOCAL_TILES  # 40 local output column tiles per device
@@ -449,12 +451,210 @@ def build_p2(gathered, gamma, fc_embedding, fc_hidden, output, *, fidelity, debu
     return fp.program_descriptor(kernels, cbs=cbs, semaphores=semaphores)
 
 
-def p2(gathered, gamma, fc_embedding, fc_hidden, rows: int, *, fidelity, debug=None, split: int = 1):
-    """Run P2: the mixer output ``[1, 4, rows, 1280]`` bf16 (hidden-sharded) from the gathered staging tensor."""
+# ---------------------------------------------------------------- P2, packed rows form (MT1)
+# With R <= PACK_SLOT live token rows (the draft's 1-row form, the verify tail's R = 5, a 2-lane batch draft) the four
+# branches' rows share one tile: row b * PACK_SLOT + r = branch b's row r.  The hidden fc then runs M = 1 tile instead
+# of BRANCHES, and the norm cores multicast K_TILES hidden tiles instead of BRANCHES * K_TILES (the multicast into the
+# matmul rectangles is P2's critical path: ~11-24 GB/s into 40 cores, validation/mt1).  The embedding's row r is
+# replicated into the four slots, so its fc output already lines up with the packed hidden rows for the add.  Every op
+# is per row (the post's row reduce, rsqrt, the column-broadcast reciprocal, the matmul's rows, the add), and the
+# hidden gamma becomes an eltwise product with a packed gamma tile (``build_packed_gamma``), which equals the row
+# broadcast bitwise; so each live row is bitwise the unpacked program's.  The output's padding rows [R, 32) are zero.
+PACK_SLOT = 8
+PACK_OUT_BATCH = 64  # the norm writer's multicast block: a core's whole slice in one multicast (>= any core's count)
+CB_RAW, CB_ADD_SCRATCH = 8, 17
+
+
+def packed_rows(rows: int, live_rows: int | None, split: int = 1) -> int | None:
+    """The packed form's live rows R for a call (``rows`` 1 or 32, ``live_rows`` the caller's live-row count of a
+    32-row tile), or None for the unpacked program."""
+
+    if split != 1:
+        return None
+    r = 1 if rows == 1 else live_rows
+    if r is None or not 1 <= r <= PACK_SLOT or BRANCHES * PACK_SLOT != TILE:
+        return None
+    return r
+
+
+def packed_norm_jobs(norm_cores: int) -> list[tuple[str, int, int]]:
+    """(group, first K tile, count) per norm core: the embedding's K_TILES replicated tiles on half the cores, the
+    hidden's K_TILES packed tiles on the rest."""
+
+    e_cores = norm_cores // 2
+    jobs = [("e", start, n) for start, n in _split(K_TILES, e_cores) if n]
+    jobs += [("r", start, n) for start, n in _split(K_TILES, norm_cores - e_cores) if n]
+    return jobs
+
+
+def build_packed_gamma(gamma):
+    """The hidden gamma as packed tiles, ``[1, 1, 32, 2560]`` fp32 (replicated): row b * PACK_SLOT + r = branch b's
+    gamma row, for every r < PACK_SLOT.  Init only (a host copy of the replicated ``[1, 5, 1, 2560]`` gamma)."""
+
+    import torch
+
+    host = ttnn.to_torch(ttnn.get_device_tensors(gamma)[0]).float().reshape(1 + BRANCHES, -1)[:, :HIDDEN]
+    packed = host[1:].repeat_interleave(PACK_SLOT, dim=0).reshape(1, 1, BRANCHES * PACK_SLOT, HIDDEN)
+    mesh = gamma.device()
+    out = ttnn.from_torch(
+        packed,
+        dtype=FP32,
+        layout=ttnn.TILE_LAYOUT,
+        device=mesh,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+    )
+    out.update_tensor_topology(gamma.tensor_topology())
+    return out
+
+
+def build_p2_packed(gathered, gamma, gamma_packed, fc_embedding, fc_hidden, output, *, fidelity, live_rows: int):
+    """P2's packed rows program (``live_rows`` R <= PACK_SLOT); same grid layout as :func:`build_p2`."""
+
+    mesh = gathered.device()
+    E_MM_X, H_MM_X, ADD_X, norm_columns = layout(mesh)
+    norm_coords = [ttnn.CoreCoord(x, y) for x in norm_columns for y in range(GRID_ROWS)]
+    jobs = packed_norm_jobs(len(norm_coords))
+    norm_coords = norm_coords[: len(jobs)]
+    if max(n for _, _, n in jobs) > PACK_OUT_BATCH:
+        raise RuntimeError(f"mtp_mixer packed P2: a norm core takes more than {PACK_OUT_BATCH} tiles")
+    e_norm = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c, j in zip(norm_coords, jobs) if j[0] == "e"])
+    r_norm = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c, j in zip(norm_coords, jobs) if j[0] == "r"])
+    all_norm = _union(e_norm, r_norm)
+    e_mm, h_mm, adders = _rect(E_MM_X, MM_WIDTH), _rect(H_MM_X, MM_WIDTH), _rect(ADD_X, ADD_WIDTH)
+    everything = _union(all_norm, e_mm, h_mm, adders)
+    out_pages = max(n for _, _, n in jobs)
+    cbs = [
+        fp.cb_descriptor(0, BF16, TILE_BF16, 2 * NORM_BATCH, all_norm),
+        fp.cb_descriptor(1, FP32, TILE_FP32, len(r_stats()), all_norm),
+        fp.cb_descriptor(2, BF16, TILE_BF16, 1, all_norm),
+        fp.cb_descriptor(3, BF16, TILE_BF16, 1, all_norm),
+        fp.cb_descriptor(4, FP32, TILE_FP32, 2 * NORM_BATCH, all_norm),
+        fp.cb_descriptor(5, FP32, TILE_FP32, 1, all_norm),
+        fp.cb_descriptor(6, FP32, TILE_FP32, 1, all_norm),
+        fp.cb_descriptor(7, FP32, TILE_FP32, 2 * NORM_BATCH, all_norm),
+        fp.cb_descriptor(CB_RAW, BF16, TILE_BF16, BRANCHES * NORM_BATCH, all_norm),
+        fp.cb_descriptor(16, BF16, TILE_BF16, out_pages, all_norm),
+        # the multicast landing blocks: one address over the producers and the rectangle (K_TILES tiles each now)
+        fp.cb_descriptor(CB_ACT, BF16, TILE_BF16, K_TILES, _union(all_norm, e_mm, h_mm)),
+        fp.cb_descriptor(1, fc_embedding.dtype, fp.TILE_BYTES[fc_embedding.dtype], K_TILES, _union(e_mm, h_mm)),
+        fp.cb_descriptor(16, BF16, TILE_BF16, 1, _union(e_mm, h_mm)),
+        fp.cb_descriptor(CB_H, BF16, TILE_BF16, ADD_COLUMNS, _union(h_mm, adders)),
+        fp.cb_descriptor(CB_E, BF16, TILE_BF16, ADD_COLUMNS, _union(e_mm, adders)),
+        fp.cb_descriptor(16, BF16, TILE_BF16, ADD_COLUMNS, adders),
+        fp.cb_descriptor(CB_ADD_SCRATCH, BF16, TILE_BF16, BRANCHES, adders),
+    ]
+    semaphores = [fp.semaphore_descriptor(s, everything, 0) for s in (SEM_E, SEM_H, SEM_ADD)]
+    kernels = []
+    eps_bits = _bits(EPS)
+    for group, cores, stats, factor, stage, mode, g_tensor, g_base in (
+        ("e", e_norm, e_stats(), E_REDUCE_FACTOR, EMBED_STAGE, 0, gamma, 0),
+        ("r", r_norm, r_stats(), R_REDUCE_FACTOR, RESIDUAL_STAGE, 1, gamma_packed, 0),
+    ):
+        mine = [(c, j) for c, j in zip(norm_coords, jobs) if j[0] == group]
+        rect = _noc_rect(mesh, E_MM_X if group == "e" else H_MM_X, 4)
+        kernels.append(
+            fp.reader_kernel(
+                NORM_PACK_READER,
+                cores,
+                [
+                    0, 1, 4, 2, 3, factor, len(stats), NORM_BATCH, CB_RAW, live_rows, mode, LOCAL_TILES,
+                    stage_tiles(), stage, 2 * NORM_BATCH, *fp.accessor_args(gathered), *fp.accessor_args(g_tensor),
+                ],
+                [
+                    (c, [gathered.buffer_address(), g_tensor.buffer_address(), eps_bits, k, n, g_base + k, *stats])
+                    for c, (_, k, n) in mine
+                ],
+            )
+        )
+        kernels.append(
+            fp.compute_kernel(
+                NORM_COMPUTE,
+                cores,
+                [len(stats), NORM_BATCH],
+                [(c, [n]) for c, (_, _, n) in mine],
+                defines=(("MTP_PK_ELTWISE", "1"),) if mode == 1 else (),
+                fidelity=ttnn.MathFidelity.HiFi4,
+                fp32_dest=True,
+            )
+        )
+        kernels.append(
+            fp.writer_kernel(
+                NORM_WRITER,
+                cores,
+                [16, CB_ACT, SEM_E if group == "e" else SEM_H, PACK_OUT_BATCH, 0, *fp.accessor_args(output)],
+                [(c, [n, k, *rect, output.buffer_address(), 0]) for c, (_, k, n) in mine],
+            )
+        )
+    e_senders = sum(1 for j in jobs if j[0] == "e")
+    r_senders = len(jobs) - e_senders
+    for which, rect_x, weight, senders, sem, add_cb in (
+        ("e", E_MM_X, fc_embedding, e_senders, SEM_E, CB_E),
+        ("h", H_MM_X, fc_hidden, r_senders, SEM_H, CB_H),
+    ):
+        cores = _rect(rect_x, 4)
+        columns = [(ttnn.CoreCoord(rect_x + n // RECT_ROWS, n % RECT_ROWS), n) for n in range(N_TILES)]
+        kernels.append(
+            fp.reader_kernel(
+                MM_READER,
+                cores,
+                [1, CB_ACT, K_TILES, sem, senders, K_TILES, WEIGHT_BATCH, N_TILES, *fp.accessor_args(weight)],
+                [(c, [weight.buffer_address(), n]) for c, n in columns],
+            )
+        )
+        kernels.append(fp.compute_kernel(MM_COMPUTE, cores, [K_TILES, 1, WEIGHT_BATCH], fidelity=fidelity, fp32_dest=True))
+        runtime = []
+        for c, n in columns:
+            a = n // ADD_COLUMNS
+            ax, ay = _noc(mesh, ADD_X + a // RECT_ROWS, a % RECT_ROWS)
+            runtime.append((c, [ax, ay, n % ADD_COLUMNS, output.buffer_address(), 0, N_TILES]))
+        kernels.append(
+            fp.writer_kernel(MM_WRITER, cores, [16, add_cb, SEM_ADD, 1, 0, *fp.accessor_args(output)], runtime)
+        )
+    kernels.append(fp.reader_kernel(ADD_READER, adders, [CB_H, CB_E, ADD_COLUMNS, ADD_COLUMNS, SEM_ADD, 2 * ADD_COLUMNS], []))
+    kernels.append(fp.compute_kernel(ADD_COMPUTE, adders, [ADD_COLUMNS, 1], fp32_dest=False))
+    kernels.append(
+        fp.writer_kernel(
+            ADD_PACK_WRITER,
+            adders,
+            [16, ADD_COLUMNS, BRANCHES, N_TILES, CB_ADD_SCRATCH, live_rows, *fp.accessor_args(output)],
+            [
+                (ttnn.CoreCoord(ADD_X + a // RECT_ROWS, a % RECT_ROWS), [output.buffer_address(), a * ADD_COLUMNS])
+                for a in range(N_TILES // ADD_COLUMNS)
+            ],
+        )
+    )
+    return fp.program_descriptor(kernels, cbs=cbs, semaphores=semaphores)
+
+
+def p2(
+    gathered,
+    gamma,
+    fc_embedding,
+    fc_hidden,
+    rows: int,
+    *,
+    fidelity,
+    debug=None,
+    split: int = 1,
+    gamma_packed=None,
+    live_rows: int | None = None,
+):
+    """Run P2: the mixer output ``[1, 4, rows, 1280]`` bf16 (hidden-sharded) from the gathered staging tensor.  With
+    ``gamma_packed`` (:func:`build_packed_gamma`) and at most PACK_SLOT live rows (``rows`` 1, or ``live_rows``) the
+    packed rows program runs (MT1); the debug views keep the unpacked program."""
 
     mesh = gathered.device()
     output = fp.allocate((1, BRANCHES, rows, LOCAL_HIDDEN), BF16, ttnn.TILE_LAYOUT, mesh)
     meta = fp.program_meta(NAME, "p2", outputs=((output, 3),))
+    packed = packed_rows(rows, live_rows, split) if gamma_packed is not None and debug is None else None
+    if packed is not None:
+        tensors = (gathered, gamma, gamma_packed, fc_embedding, fc_hidden, output)
+        key = ("mtp_mixer.p2_packed", packed, str(fidelity), *(fp.tensor_key(t) for t in tensors))
+        build = lambda g, ga, gp, fe, fh, o: build_p2_packed(  # noqa: E731
+            g, ga, gp, fe, fh, o, fidelity=fidelity, live_rows=packed
+        )
+        return fp.launch(key, build, tensors, meta=meta)
     if debug is not None:
         descriptor = build_p2(gathered, gamma, fc_embedding, fc_hidden, output, fidelity=fidelity, debug=debug, split=split)
         return fp.run_program([gathered, gamma, fc_embedding, fc_hidden, *debug, output], descriptor, meta=meta)
@@ -489,7 +689,20 @@ def build_gamma(embedding_norm_scale, hidden_norm_scale, all_gather):
     return gamma
 
 
-def mix(embedding, residual, gamma, fc_embedding, fc_hidden, *, fidelity, all_gather, debug=None, split: int = 1):
+def mix(
+    embedding,
+    residual,
+    gamma,
+    fc_embedding,
+    fc_hidden,
+    *,
+    fidelity,
+    all_gather,
+    debug=None,
+    split: int = 1,
+    gamma_packed=None,
+    live_rows: int | None = None,
+):
     """The mixer output ``[1, 4, R, 1280]`` (R = 1 or 32): P1, the staging all-gather, P2.  ``split`` 1 is bitwise the
     chain; > 1 is the fast mode (each RMS group's statistics as ``split`` partial sums)."""
 
@@ -497,7 +710,18 @@ def mix(embedding, residual, gamma, fc_embedding, fc_hidden, *, fidelity, all_ga
     staging = p1(embedding, residual, split=split)
     gathered = all_gather(staging, dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG)
     ttnn.deallocate(staging)
-    output = p2(gathered, gamma, fc_embedding, fc_hidden, rows, fidelity=fidelity, debug=debug, split=split)
+    output = p2(
+        gathered,
+        gamma,
+        fc_embedding,
+        fc_hidden,
+        rows,
+        fidelity=fidelity,
+        debug=debug,
+        split=split,
+        gamma_packed=gamma_packed,
+        live_rows=live_rows,
+    )
     ttnn.deallocate(gathered)
     return output
 
@@ -535,4 +759,18 @@ register(
     )
 )
 
-__all__ = ["NAME", "STAGE_TILES", "STATS_STAGE", "build_gamma", "build_p1", "build_p2", "FAST_NAME", "FAST_SPLIT", "input_rows", "mix", "norm_jobs", "p1", "p2"]
+__all__ = ["NAME", "STAGE_TILES", "STATS_STAGE", "build_gamma", "build_p1", "build_p2", "FAST_NAME", "FAST_SPLIT", "input_rows", "mix", "norm_jobs", "p1", "p2", "PACK_SLOT", "build_packed_gamma", "build_p2_packed", "packed_norm_jobs", "packed_rows", "PACKED_NAME"]
+PACKED_NAME = "mtp_mixer_packed"
+register(
+    FusedKernel(
+        name=PACKED_NAME,
+        replaces=(
+            "mtp_mixer P2's four branch tiles per hidden K tile when at most PACK_SLOT token rows are live (the 1-row "
+            "draft step, the verify tail's rows, the 2-lane batch draft): the branches' rows packed into one tile, the "
+            "hidden fc at M = 1 (bitwise the unpacked P2 on the live rows; padding rows zero); needs mtp_mixer"
+        ),
+        tolerance=BITWISE,
+        fused=mix,
+        composed=_composed,
+    )
+)

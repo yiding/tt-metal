@@ -349,7 +349,7 @@ SECOND_MODEL_PROCESS = textwrap.dedent("""
     names = sorted(registry.kernels())
     assert names, "no fused kernel registered"
     # Only the kernels proven at these shapes serve, at TP2 only; every other kernel is refused at every width.
-    proven = {"qsa_prefill_gate", "qsa_prefill_qk_tail", "qsa_prefill_row_group", "mtp_mixer", "mtp_mixer_fast", "ple"}
+    proven = {"qsa_prefill_gate", "qsa_prefill_qk_tail", "qsa_prefill_row_group", "mtp_mixer", "mtp_mixer_fast", "mtp_mixer_packed", "ple"}
     proven |= {  # Q3b (prefill)
         "moe_slab_reduce", "gr_slab", "gdn_slab_rows", "gdn_body", "qsa_slab", "qsa_slab_score", "qsa_score_block",
         "gr_rows", "line_gather", "ple_slab",

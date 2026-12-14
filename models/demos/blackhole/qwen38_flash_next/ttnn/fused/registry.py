@@ -68,6 +68,7 @@ DEFAULT_ON: frozenset[str] = frozenset(
         "candidate_row",
         "mtp_mixer_ds",
         "mtp_mixer",
+        "mtp_mixer_packed",
         "mtp_tail_reuse_inputs",
         "mtp_lm_head_chunks",
         "mtp_sampler_merge",
@@ -215,6 +216,9 @@ TP_ADMITTED["mtp_mixer_ds"] = frozenset({2})
 # 1-row and 32-row forms (tests/test_mtp_mixer_fused_device.py, tests/test_mtp_input_fast_device.py); TP2's layout only.
 TP_ADMITTED["mtp_mixer"] = frozenset({2})
 TP_ADMITTED["mtp_mixer_fast"] = frozenset({2})  # D45's fast mode (ULP; opt-in)
+# MT1: P2's packed rows form (<= 8 live token rows: the four branches' rows in one tile, the hidden fc at M = 1),
+# bitwise the unpacked P2 on the live rows, padding rows zero (tests/test_mtp_mixer_fused_device.py); needs mtp_mixer.
+TP_ADMITTED["mtp_mixer_packed"] = frozenset({2})
 # D37 item 7a: the split tail reads the head's RoPE rows / QSA verify inputs (ttnn.copy into pre-capture buffers): no
 # kernel, TP-free (replicated position inputs); the tail's inputs are the head's bytes at the same P.
 TP_ADMITTED["mtp_tail_reuse_inputs"] = frozenset({1, 2, 4})
@@ -272,6 +276,7 @@ TP_ADMITTED_BY_MODEL[QWEN4_35B_A3B.key] = {
     # and the fast mode's splits).
     "mtp_mixer": frozenset({2}),
     "mtp_mixer_fast": frozenset({2}),
+    "mtp_mixer_packed": frozenset({2}),
     # ple: the lanes conv block from the local tiles (tests/test_ple_fused_tp_device.py, body, injected and lanes).
     "ple": frozenset({2}),
     # Q3b (prefill): the layer-major prefill's fused programs, each bitwise its composed chain at the second model's

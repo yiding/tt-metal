@@ -490,6 +490,9 @@ class Qwen38TTNNMTPInput:
     # D45 (QWEN38_FUSED_OFF=mtp_mixer keeps the op sequence): the fused programs' replicated [1,5,1,2560] fp32 gamma;
     # None: the op sequence serves
     _fused_gamma: Any = None
+    # MT1: the hidden gamma as packed tiles (fused/mtp_mixer build_packed_gamma) for P2's packed rows form (<= 8 live
+    # token rows: the four branches' rows share one tile); None keeps the unpacked P2 (QWEN38_FUSED_OFF=mtp_mixer_packed)
+    _fused_gamma_packed: Any = None
     _fused_split: int = 1  # D45: 1 bitwise; QWEN38_FUSED=mtp_mixer_fast: mtp_mixer.FAST_SPLIT partial statistics
 
     def __init__(
@@ -541,6 +544,8 @@ class Qwen38TTNNMTPInput:
             from models.demos.blackhole.qwen38_flash_next.ttnn import fused
 
             self._fused_split = mtp_mixer.FAST_SPLIT if fused.enabled(mtp_mixer.FAST_NAME) else 1
+            if self._fused_split == 1 and fused.enabled(mtp_mixer.PACKED_NAME):
+                self._fused_gamma_packed = mtp_mixer.build_packed_gamma(self._fused_gamma)
         elif self.fast and mtp_mixer_ds_enabled() and tp_decode_program(
             mesh_device, HIDDEN_SIZE, LOCAL_HIDDEN_SIZE, DS_CORES
         ):
@@ -613,6 +618,9 @@ class Qwen38TTNNMTPInput:
         if self._fused_gamma is not None:
             chunks.append(self._fused_gamma)
             self._fused_gamma = None
+        if self._fused_gamma_packed is not None:
+            chunks.append(self._fused_gamma_packed)
+            self._fused_gamma_packed = None
         if self._ds is not None:
             chunks += [self._ds.fc_embedding, self._ds.fc_hidden]
             self._ds = None
@@ -813,8 +821,10 @@ class Qwen38TTNNMTPInput:
             _cleanup_after_failure([gathered], label=f"invalid MTP {label} all-gather", primary=error)
         return gathered
 
-    def _call_fused(self, input_embedding, hidden_residual, residual_shape):
-        """D45: the 1-row / 32-row form as the fused programs (bitwise the op sequence; fused/mtp_mixer)."""
+    def _call_fused(self, input_embedding, hidden_residual, residual_shape, live_rows=None):
+        """D45: the 1-row / 32-row form as the fused programs (bitwise the op sequence; fused/mtp_mixer).  MT1: with
+        ``live_rows`` (the 32-row form's live token rows, the rest padding) at most 8, P2 runs its packed rows form:
+        rows [0, live_rows) are bitwise the same, the padding rows of the output are zero."""
 
         from models.demos.blackhole.qwen38_flash_next.ttnn.fused import mtp_mixer
 
@@ -827,6 +837,8 @@ class Qwen38TTNNMTPInput:
             fidelity=self.projection_compute_config.math_fidelity,
             all_gather=_tp.all_gather,
             split=self._fused_split,
+            gamma_packed=self._fused_gamma_packed,
+            live_rows=live_rows,
         )
         output.update_tensor_topology(hidden_residual.tensor_topology())
         self._validate_input(output, label="fused output", shape=residual_shape)
@@ -989,11 +1001,13 @@ class Qwen38TTNNMTPInput:
             _cleanup_after_failure([output], label="MTP input fusion output", primary=error)
         return output
 
-    def rows(self, input_embedding_rows, hidden_residual_rows):
+    def rows(self, input_embedding_rows, hidden_residual_rows, live_rows=None):
         """Chunked :meth:`__call__` over 32 or 128 token rows (:data:`CHUNK_ROW_COUNTS`) or a slab's rows.
 
         ``input_embedding_rows`` ``[1,1,rows,640]`` and branch-major ``hidden_residual_rows`` ``[1,4,rows,640]`` give
         ``[1,4,rows,640]``. Row j depends only on row j, so every row matches the 32-row form bitwise.
+        ``live_rows`` (optional): rows [live_rows, 32) of a 32-row call are padding the caller never reads; the fused
+        form may then return them as zeros (MT1 packed rows).
         """
 
         if self.weights.released:
@@ -1010,7 +1024,7 @@ class Qwen38TTNNMTPInput:
         self._validate_input(input_embedding_rows, label="embedding rows", shape=embedding_shape)
         self._validate_input(hidden_residual_rows, label="hidden residual rows", shape=residual_shape)
         if self._fused_gamma is not None and rows == ttnn.TILE_SIZE:
-            return self._call_fused(input_embedding_rows, hidden_residual_rows, residual_shape)
+            return self._call_fused(input_embedding_rows, hidden_residual_rows, residual_shape, live_rows=live_rows)
         dram = ttnn.DRAM_MEMORY_CONFIG
 
         normalized_embedding = self._normalize(

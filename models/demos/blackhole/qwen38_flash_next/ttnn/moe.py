@@ -497,6 +497,19 @@ def expert_cache_remap_routing(routing, cache):
     return Qwen38TTNNRouting(scores=routing.scores, indices=indices, tiles=tiles), owned
 
 
+def expert_cache_fused_routing(routing, cache, remapped):
+    """OM2: :func:`expert_cache_remap_routing`'s routing when the readback program already wrote the remapped indices
+    (``remapped``, owned by the caller); the assert mode's debug copy is still written by its own remap."""
+
+    from models.demos.blackhole.qwen38_flash_next.ttnn.fused import expert_cache as kernels
+
+    if routing.tiles is not None:
+        raise ValueError("the fused cache routing serves one row tile (no per-tile routing)")
+    if cache.debug is not None and kernels.remap_rows_of(routing.indices) <= int(cache.debug.shape[-2]):
+        kernels.remap(routing.indices, cache.table, cache.layer, out=cache.debug)
+    return Qwen38TTNNRouting(scores=routing.scores, indices=remapped, tiles=None)
+
+
 def expert_cache_owner_rows(cached: Sequence[int], tp_size: int = TP_SIZE) -> torch.Tensor:
     """M5 C1: ``[TP, 512]`` uint16 owner rows for ``moe_post``: row ``d`` marks the cached experts of device ``d``."""
 
@@ -2748,6 +2761,29 @@ class Qwen38TTNNMoE:
         self.prepare_host_routed()
         return self._host_routed_pack(self, full_hidden, routing)
 
+    def _cache_glue_fused(self, host_routed, full_hidden, routing) -> bool:
+        """OM2: a cached layer (M5 C2's remap table, the fused post form) whose readback is the fused program on one
+        row tile: :meth:`_host_routed_readback_for_cache` serves its remap and untilize."""
+
+        if host_routed is None or host_routed.cache is None:
+            return False
+        cache = host_routed.cache
+        if cache.table is None or cache.owner is None or not self.moe_post_fused or routing.tiles is not None:
+            return False
+        if self._host_routed_pack is None:
+            self._host_routed_pack = fused.resolve_admitted("host_routed_pack")
+        step = self._host_routed_pack
+        # the readback's own dispatch: the fused program where it admits the tensors (else the chain, no fusion here)
+        return isinstance(step, fused.AdmittedStep) and bool(step.admits(self, full_hidden, routing))
+
+    def _host_routed_readback_for_cache(self, full_hidden, routing: Qwen38TTNNRouting, cache):
+        """OM2: :meth:`_host_routed_readback` (the fused program) for a cached layer, returning
+        ``(readback, hidden rows, remapped indices)``: the cache's ``moe_compute`` reads the untilized hidden and the
+        indices remapped through ``cache.table`` (``expert_cache_remap_routing``'s bits) from the same two programs."""
+
+        self.prepare_host_routed()
+        return fused.host_routed_pack.pack_for_cache(self, full_hidden, routing, cache.table, cache.layer)
+
     def _host_routed_readback_composed(self, full_hidden, routing: Qwen38TTNNRouting):
         """The readback as the ttnn chain: to_layout + bitcast of the hidden, the routing rows moved to DRAM (the
         scores bit-cast), a four-way concat with the zero pad."""
@@ -2850,6 +2886,8 @@ class Qwen38TTNNMoE:
             "output": None,
             "host_readback": None,
             "cache_partial": None,
+            "cache_rows": None,
+            "cache_indices": None,
         }
 
         def release(name: str) -> None:
@@ -2910,13 +2948,25 @@ class Qwen38TTNNMoE:
             raise_deferred_phase_error()
 
             routed_host = None
+            # OM2: a cached layer's readback program also writes the remapped indices, and its untilized hidden is the
+            # cache's moe_compute rows (no separate remap and untilize programs; the same bits)
+            cache_glue = self._cache_glue_fused(host_routed, temporaries["full_hidden"], routing)
+
+            def readback():
+                if not cache_glue:
+                    return self._host_routed_readback(temporaries["full_hidden"], routing)
+                packed, temporaries["cache_rows"], temporaries["cache_indices"] = self._host_routed_readback_for_cache(
+                    temporaries["full_hidden"], routing, host_routed.cache
+                )
+                return packed
+
             if host_routed is not None and host_routed.cut is not None:
                 # a segmented capture: the readback first and the segment ends there (the readback kept at its
                 # captured address for the host's read between the replays); the shared expert, its gate and the
                 # reduce-scatter follow, so a replay runs them while the host computes the routed sum, which it
                 # writes into host_routed_input before the segment that adds it (``resume`` cuts right before the add)
                 observe("before-routed-dispatch")
-                temporaries["host_readback"] = self._host_routed_readback(temporaries["full_hidden"], routing)
+                temporaries["host_readback"] = readback()
                 observe("after-routed-dispatch")
                 observe("before-moe-compute-launch")
                 host_routed.cut(self, host_routed, temporaries["host_readback"])
@@ -2945,7 +2995,12 @@ class Qwen38TTNNMoE:
                 # The fused post form (moe_post with the cache's owner rows) returns shared (gated) + cached hits.
                 cache = host_routed.cache
                 cache_routing, remapped = routing, []
-                if cache.table is not None:
+                if cache_glue and routed_host is None:
+                    # the readback ahead of the cached experts (the host still reads it after them, as before)
+                    temporaries["host_readback"] = readback()
+                if cache_glue:
+                    cache_routing = expert_cache_fused_routing(routing, cache, temporaries["cache_indices"])
+                elif cache.table is not None:
                     # M5 C2: the routing in virtual ids (the readback above kept the original ids for the host)
                     cache_routing, remapped = expert_cache_remap_routing(routing, cache)
                 if self.moe_post_fused and cache.owner is not None:
@@ -2956,9 +3011,10 @@ class Qwen38TTNNMoE:
                         cache.w2,
                         temporaries["shared_partial"],
                         phase_observer=_ignore_phase,
+                        sparse_rows=temporaries["cache_rows"],
                         cache=cache,
                     )
-                    release("shared_partial")
+                    release_many("shared_partial", "cache_rows", "cache_indices")
                 else:
                     temporaries["cache_partial"] = self._routed_partial(
                         temporaries["full_hidden"], cache_routing, cache.w0_w1, cache.w2, phase_observer=None, cache=cache
@@ -2968,7 +3024,8 @@ class Qwen38TTNNMoE:
                 if routed_host is None:
                     # one device->host read of the gathered hidden and the routing, the host's routed sum
                     observe("before-routed-dispatch")
-                    temporaries["host_readback"] = self._host_routed_readback(temporaries["full_hidden"], routing)
+                    if temporaries["host_readback"] is None:
+                        temporaries["host_readback"] = self._host_routed_readback(temporaries["full_hidden"], routing)
                     observe("after-routed-dispatch")
                     observe("before-moe-compute-launch")
                     routed_host = self._host_routed_sum(temporaries["host_readback"], host_routed)
@@ -3152,6 +3209,8 @@ class Qwen38TTNNMoE:
             for name in (
                 "host_readback",
                 "cache_partial",
+                "cache_rows",
+                "cache_indices",
                 "output",
                 "local_sum",
                 "routed_partial",

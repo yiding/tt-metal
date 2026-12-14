@@ -25,7 +25,7 @@ KERNEL = fp.kernel_source(NAME, "pack_rows.cpp")
 HIDDEN = DIMS.hidden_size
 TOP_K = DIMS.top_k
 WIDTH = HIDDEN + 32
-STAGE_BYTES = 8192  # the packed row (5184 B) + two 128-B routing scratch pages
+STAGE_BYTES = 8192  # the packed row (5184 B) + 64 + three 128-B routing scratch pages + the 1 KB remap table row
 
 
 def admits(full_hidden, scores, indices) -> bool:
@@ -49,9 +49,12 @@ def admits(full_hidden, scores, indices) -> bool:
     )
 
 
-def pack(hidden_rm, scores, indices):
+def pack(hidden_rm, scores, indices, remap=None):
     """The packed readback ``[1, 1, rows, 2592]`` UINT16 ROW_MAJOR DRAM (replicated) from the untilized hidden
-    ``[1, 1, rows, 2560]`` bf16 ROW_MAJOR and the routing rows."""
+    ``[1, 1, rows, 2560]`` bf16 ROW_MAJOR and the routing rows.
+
+    ``remap`` = ``(table, layer, remapped)`` (the expert cache's layers): the program also writes ``remapped`` (a tensor
+    of ``indices``' spec) = ``fused.expert_cache.remap(indices, table, layer)``'s bits from the index rows it reads."""
 
     rows = int(hidden_rm.shape[-2])
     if hidden_rm.layout != ttnn.ROW_MAJOR_LAYOUT or int(hidden_rm.shape[-1]) != HIDDEN or not 1 <= rows <= fp.TILE:
@@ -63,18 +66,59 @@ def pack(hidden_rm, scores, indices):
     work = fp.split_work(rows, mesh)
     cores = fp.core_set(work)
     compile_args = [HIDDEN // fp.TILE]
-    for tensor in (hidden_rm, scores, indices, out):
+    io = [hidden_rm, scores, indices, out]
+    for tensor in io:
         compile_args.extend(fp.accessor_args(tensor))
-    addresses = [t.buffer_address() for t in (hidden_rm, scores, indices, out)]
-    kernel = fp.reader_kernel(KERNEL, cores, compile_args, [(w.core, [*addresses, w.start, w.count]) for w in work])
+    addresses = [t.buffer_address() for t in io]
+    defines = ()
+    outputs = [(out, None)]
+    if remap is not None:
+        table, layer, remapped = remap
+        if tuple(remapped.shape) != tuple(indices.shape) or remapped.dtype != ttnn.uint16:
+            raise ValueError(f"host_routed_pack: the remapped indices must be {tuple(indices.shape)} uint16")
+        for tensor in (table, remapped):
+            compile_args.extend(fp.accessor_args(tensor))
+        io = [hidden_rm, scores, indices, table, out, remapped]
+        defines = (("PACK_REMAP", "1"),)
+        outputs.append((remapped, None))
+        tail = [table.buffer_address(), remapped.buffer_address(), int(layer)]
+    else:
+        tail = []
+    kernel = fp.reader_kernel(
+        KERNEL, cores, compile_args, [(w.core, [*addresses, w.start, w.count, *tail]) for w in work], defines=defines
+    )
     stage = ttnn.CBDescriptor(
         total_size=STAGE_BYTES,
         core_ranges=cores,
         format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=0, data_format=ttnn.uint16, page_size=STAGE_BYTES)],
     )
-    meta = fp.program_meta(NAME, "rows", outputs=((out, None),))
-    fp.run_program([hidden_rm, scores, indices, out], fp.program_descriptor([kernel], [stage]), meta=meta)
+    meta = fp.program_meta(NAME, "rows" if remap is None else "rows-remap", outputs=tuple(outputs))
+    fp.run_program(io, fp.program_descriptor([kernel], [stage]), meta=meta)
     return out
+
+
+def pack_for_cache(moe, full_hidden, routing, table, layer: int):
+    """OM2 (the expert cache's layers): the fused readback plus what the cached experts' ``moe_compute`` reads, from
+    the same two programs: returns ``(packed, hidden_rm, remapped)`` -- the readback, the untilized hidden (the
+    ``to_layout`` the cache's ``moe_compute`` would run again on the same input: the same bits) and the indices
+    remapped through ``table``'s row ``layer`` (``fused.expert_cache.remap``'s bits). The caller owns ``hidden_rm``
+    and ``remapped``."""
+
+    from .. import expert_cache
+
+    expert_cache.remap_rows_of(routing.indices)
+    hidden_rm = ttnn.to_layout(full_hidden, ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    remapped = None
+    try:
+        indices = routing.indices
+        remapped = fp.allocate(tuple(indices.shape), ttnn.uint16, ttnn.ROW_MAJOR_LAYOUT, indices.device(), indices.memory_config())
+        packed = pack(hidden_rm, routing.scores, indices, remap=(table, layer, remapped))
+    except BaseException:
+        for tensor in (hidden_rm, remapped):
+            if tensor is not None:
+                ttnn.deallocate(tensor)
+        raise
+    return packed, hidden_rm, remapped
 
 
 def _composed(moe, full_hidden, routing):

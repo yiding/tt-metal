@@ -135,3 +135,75 @@ def test_host_routed_pack_equals_the_chain(mesh_device, rows, hidden_memory):
     finally:
         for tensor in owned:
             ttnn.deallocate(tensor)
+
+
+@pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
+@pytest.mark.parametrize("device_params", [PACK_DEVICE_PARAMS], indirect=True)
+@pytest.mark.parametrize("rows", [1, 2, 5, 10, 32])
+def test_host_routed_pack_for_cache_equals_the_three_programs(mesh_device, rows):
+    """OM2: ``pack_for_cache`` (the readback that also writes the remapped indices and keeps its untilized hidden)
+    against the readback program, ``to_layout`` and ``fused.expert_cache.remap``, bit for bit."""
+
+    from models.demos.blackhole.qwen38_flash_next.ttnn.fused import expert_cache as kernels
+
+    rng = torch.Generator().manual_seed(5032 + rows)
+    hidden_bits = _hidden_bits(rows, rng)
+    scores_host = torch.rand(rows, hrp.TOP_K, generator=rng).to(torch.bfloat16)
+    indices_host = torch.randint(0, 512, (rows, hrp.TOP_K), generator=rng, dtype=torch.int32)
+    table_host = torch.randint(0, 65536, (48, 512), generator=rng, dtype=torch.int32)
+    layer = 37
+    hidden_config, _ = dram_sharded_matmul_configs(mesh_device, hrp.HIDDEN, 512, num_cores=5)
+    drain = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(1, 1), ttnn.CoreCoord(1, 1))})
+    routing_config = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(drain, [rows, hrp.TOP_K], ttnn.ShardOrientation.ROW_MAJOR),
+    )
+    owned = [
+        ttnn.to_device(
+            ttnn.from_torch(
+                hidden_bits.view(torch.bfloat16).reshape(1, 1, rows, hrp.HIDDEN),
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                mesh_mapper=(
+                    None if mesh_device.get_num_devices() == 1 else replicate_tensor_2d_mesh_mapper(mesh_device)
+                ),
+            ),
+            mesh_device,
+            memory_config=hidden_config,
+        ),
+        upload(mesh_device, scores_host.reshape(1, rows, hrp.TOP_K), ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT,
+               memory_config=routing_config),
+        upload(mesh_device, indices_host.reshape(1, rows, hrp.TOP_K), ttnn.uint16, layout=ttnn.ROW_MAJOR_LAYOUT,
+               memory_config=routing_config),
+        upload(mesh_device, table_host, ttnn.uint16, layout=ttnn.ROW_MAJOR_LAYOUT),
+    ]
+    full_hidden, scores, indices, table = owned
+    routing = SimpleNamespace(scores=scores, indices=indices, tiles=None)
+    moe = SimpleNamespace(rows=rows, prepare_host_routed=lambda: None)
+    entry = fused.kernel(hrp.NAME)
+    try:
+        packed_ref = entry.fused(moe, full_hidden, routing)
+        owned.append(packed_ref)
+        rows_ref = ttnn.to_layout(full_hidden, ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        owned.append(rows_ref)
+        remapped_ref = kernels.remap(indices, table, layer)
+        owned.append(remapped_ref)
+        packed, hidden_rm, remapped = hrp.pack_for_cache(moe, full_hidden, routing, table, layer)
+        owned.extend((packed, hidden_rm, remapped))
+        assert remapped.memory_config() == indices.memory_config()
+
+        def bits(tensor):
+            return download_replica(tensor).to(torch.int32) & 0xFFFF
+
+        assert_tensors_equal(bits(packed), bits(packed_ref), f"pack_for_cache readback, rows {rows}")
+        assert_tensors_equal(
+            download_replica(hidden_rm).view(torch.int16), download_replica(rows_ref).view(torch.int16),
+            f"pack_for_cache hidden rows, rows {rows}",
+        )
+        assert_tensors_equal(bits(remapped), bits(remapped_ref), f"pack_for_cache remapped indices, rows {rows}")
+        expected = table_host[layer][indices_host.long() & 511].reshape(bits(remapped).shape)
+        assert torch.equal(bits(remapped), expected)
+    finally:
+        for tensor in owned:
+            ttnn.deallocate(tensor)

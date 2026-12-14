@@ -7,7 +7,11 @@ two cores). Every tile is copied unchanged, so the gathered tensor is compared b
 (``to_torch_with_padded_shape``), against ``ttnn.all_gather`` of the plain program's block, on the layer-0 attention
 and MLP weights over the two-device line:
 
-- logical rows 1, 4, 5, 10, 20 and 32, and the verify form (32 rows under the live-rows hint R = 5 / 10);
+- logical rows 1, 4, 5, 10, 20 and 32, and the hinted forms (32 rows under the live-rows hint R = 5 / 10 / 16, one
+  row under hint 1);
+- under the hint: the valid-rows form (only the live rows travel, the peer slot's padding written as zeros; the
+  residual's rows past R zero, as the model's hinted passes) and the whole-tile form (QWEN38_GR_GATHER_ROWS=0, the
+  residual's rows past R random); without it whole tiles in both;
 - into each consumer layout: the GDN / QSA eight-core activation shard, the MoE storage shard, DRAM;
 - the block and injection bitwise the plain program's;
 - traced: several gathering reads in one trace, replayed ``QWEN38_AG_REPLAYS`` times (default 3; the stress run takes
@@ -53,7 +57,7 @@ pytestmark = [
 PROFILER_ANALYSIS = "DEVICE KERNEL DURATION [ns]"
 REPLAYS = int(os.environ.get("QWEN38_AG_REPLAYS") or "3")
 # (logical rows, live-rows hint or None)
-CASES = ((1, None), (4, None), (5, None), (10, None), (20, None), (32, None), (32, 5), (32, 10))
+CASES = ((1, None), (4, None), (5, None), (10, None), (20, None), (32, None), (32, 5), (32, 10), (32, 16), (1, 1))
 if os.environ.get("QWEN38_AG_CASES"):  # e.g. "1,32:5" (the simulator's subset)
     CASES = tuple(
         (int(c.split(":")[0]), int(c.split(":")[1]) if ":" in c else None)
@@ -118,7 +122,13 @@ def _residual(harness, seed: int, rows: int, live: int | None = None):
 @pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
 @pytest.mark.parametrize("device_params", [{**DEVICE_PARAMS, "trace_region_size": 8_000_000}], indirect=True)
 @pytest.mark.parametrize("block", ["attn", "mlp"])
-def test_gathering_low_rank_gate_bitwise_all_gather(tp_harness, block):
+@pytest.mark.parametrize("form", ["rows", "tiles"])
+def test_gathering_low_rank_gate_bitwise_all_gather(tp_harness, block, form, monkeypatch):
+    """``rows``: the served valid-rows form (under the hint, at most 16 live rows: only those travel; the residual's
+    rows past the hint zero, as the model's hinted passes); ``tiles`` (QWEN38_GR_GATHER_ROWS=0): whole tiles, the
+    residual's rows past the hint left random (the padding copied as it is)."""
+
+    monkeypatch.setattr(fused.gr_read, "GATHER_ROWS", form == "rows")
     harness = tp_harness
     mesh = harness.mesh_device
     module, _ = _module(harness, block)
@@ -131,7 +141,7 @@ def test_gathering_low_rank_gate_bitwise_all_gather(tp_harness, block):
     layouts = _layouts()
 
     for index, (rows, live) in enumerate(CASES):
-        residual = _residual(harness, 7700 + index, rows)
+        residual = _residual(harness, 7700 + index, rows, live if form == "rows" else None)
         owned = [residual]
         try:
             with _hint(live):
@@ -161,7 +171,7 @@ def test_gathering_low_rank_gate_bitwise_all_gather(tp_harness, block):
 @pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
 @pytest.mark.parametrize("device_params", [{**DEVICE_PARAMS, "trace_region_size": 8_000_000}], indirect=True)
 @pytest.mark.parametrize("block", ["attn", "mlp"])
-@pytest.mark.parametrize("rows,live", [(1, None), (32, 5), (4, None)])
+@pytest.mark.parametrize("rows,live", [(1, None), (32, 5), (4, None), (1, 1)])
 def test_gathering_low_rank_gate_trace_replays(tp_harness, block, rows, live):
     """TRACE_READS gathering reads in one trace (alternating layouts), replayed REPLAYS times; between replays the
     inputs are rewritten from a pool of four eager inputs and every replay's outputs equal that input's eager ones."""
@@ -180,7 +190,7 @@ def test_gathering_low_rank_gate_trace_replays(tp_harness, block, rows, live):
         with _hint(live):
             pool = []  # (normalized, gathered partials) per input, and the eager outputs per read
             for p in range(4):
-                residual = _residual(harness, 7800 + p, rows)
+                residual = _residual(harness, 7800 + p, rows, live)
                 normalized, gathered = _front(module, residual)
                 ttnn.deallocate(residual)
                 owned += [normalized, gathered]

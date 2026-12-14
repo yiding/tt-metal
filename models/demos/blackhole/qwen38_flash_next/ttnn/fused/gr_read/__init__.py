@@ -685,7 +685,10 @@ def low_rank_gate(gathered_partials, normalized, up, *, up_spill: int = UP_SPILL
     consumer reads, which the program also fills with the block's all-gather over the fabric (``fused/line_gather``:
     two transport cores, ``GATHER_TRANSPORTS``). Every tile is copied unchanged, so it is bitwise the consumer's
     ``ttnn.all_gather`` (padding rows included). Each gate core writes its block tile to the transport's L1 staging row
-    and to this rank's slot of ``gather``, then raises the transport's ready semaphore."""
+    and to this rank's slot of ``gather``, then raises the transport's ready semaphore. At most 16 live rows (the
+    live-rows hint on, ``GATHER_ROWS``): the valid-rows form, only the live rows of each tile travel (packed in the
+    transport's staging region, ``line_gather.rows_transport_kernels``) and the peer slot's rows past them are written
+    as zeros (all_gather's bytes while the block's padding rows are zero, as in the hinted passes: GATHER_ROWS)."""
 
     shape = tuple(gathered_partials.shape)
     if (
@@ -723,31 +726,39 @@ def low_rank_gate(gathered_partials, normalized, up, *, up_spill: int = UP_SPILL
     _expect(gather, (1, 1, g_rows, HIDDEN), BF16, "gathered block")
     if not 1 <= g_rows <= rows or int(gather.padded_shape[-2]) != TILE or int(block.padded_shape[-2]) != TILE:
         raise ValueError(f"low_rank_gate gathers one row tile of at most {rows} rows, got {g_rows} of {rows}")
-    staging = _gather_staging(mesh)
+    # The valid-rows form (one tile row of R <= 16 live rows under the live-rows hint): only the live rows travel, the
+    # peer slot's padding rows are written as zeros (the block's rows [R, 32) are zero there: see GATHER_ROWS).
+    live = fp.live_rows_defines(gathered_partials)
+    packed = int(live[0][1]) if live and GATHER_ROWS and fp._live_rows_hint is not None else 0
+    staging = _gather_staging(mesh, packed)
     tensors = (*io, gather, staging)
 
     def build(rank, connections, *args):
         stage, out = args[6], args[5]
-        signal = (_transport_xy(mesh), stage, out, rank)
+        signal = (_transport_xy(mesh), stage, out, rank, packed)
         kernels, cbs, semaphores = _low_rank_gate_program(*args[:5], up_spill=up_spill, signal=signal)
+        semaphores = semaphores + line_gather.ready_semaphores(list(GATHER_TRANSPORTS), 1)
+        if packed:
+            senders_t = line_gather.rows_transport_kernels(
+                mesh, rank, list(GATHER_TRANSPORTS), stage, out, rows=packed, tiles=GATHER_TILES_PER_LINK,
+                hidden_tiles=HIDDEN_TILES, producers=GATHER_TILES_PER_LINK, connections=connections,
+            )
+            return fp.program_descriptor(kernels + senders_t, cbs=cbs, semaphores=semaphores)
         reader_t, senders_t, scratch = line_gather.transport_kernels(
             mesh, rank, list(GATHER_TRANSPORTS), stage, out, dim=3, ppt=line_gather.PPT_BF16,
             sync_every=GATHER_SYNC_EVERY, local_copy=False, connections=connections,
             producers=GATHER_TILES_PER_LINK, geometry_override=_gather_geometry(),
             batch=GATHER_BATCH, read_batch=GATHER_READ_BATCH, scratch_packets=GATHER_SCRATCH_PACKETS,
         )
-        return fp.program_descriptor(
-            kernels + [reader_t, *senders_t],
-            cbs=cbs + [scratch],
-            semaphores=semaphores + line_gather.ready_semaphores(list(GATHER_TRANSPORTS), 1),
-        )
+        return fp.program_descriptor(kernels + [reader_t, *senders_t], cbs=cbs + [scratch], semaphores=semaphores)
 
     # launch_mesh caches the per-rank descriptors under the key: everything build reads but the addresses (the
     # live-rows hint changes the compute defines).
     key = (
         "gr_read.low_rank_gate_gather",
         up_spill,
-        fp.live_rows_defines(gathered_partials),
+        live,
+        packed,
         *(fp.tensor_key(x) for x in tensors),
     )
     line_gather.launch_mesh(key, build, tensors)
@@ -958,7 +969,11 @@ def _gate_pipe_kernels(
         + fp.accessor_args(up)
         + (fp.accessor_args(signal[1]) + fp.accessor_args(signal[2]) if signal else []),
         [(core, [block.buffer_address(), j, *stream_args(j)] + _signal_args(signal, j)) for j, core in enumerate(workers)],
-        defines=[(GATHER_READY_DEFINE, str(_lg_ready_sem()))] if signal else (),
+        defines=(
+            [(GATHER_READY_DEFINE, str(_lg_ready_sem()))] + ([(GATHER_ROWS_DEFINE, str(signal[4]))] if signal[4] else [])
+            if signal
+            else ()
+        ),
     )
     compute = fp.compute_kernel(
         GATE_PIPE_COMPUTE,
@@ -979,9 +994,14 @@ def _signal_args(signal, j) -> list:
 
     if not signal:
         return []
-    xy, staging, gathered, rank = signal
+    xy, staging, gathered, rank, packed = signal
     link = j // GATHER_TILES_PER_LINK
-    return [1, *xy[2 * link : 2 * link + 2], staging.buffer_address(), gathered.buffer_address(), rank * HIDDEN_TILES + j]
+    # the rows form: this tile's packed rows (face 0's R rows, face 1's at a 64-byte aligned offset: rows_send.cpp)
+    offset = (j % GATHER_TILES_PER_LINK) * 2 * ((packed * 32 + 63) // 64 * 64)
+    return [
+        1, *xy[2 * link : 2 * link + 2], staging.buffer_address(), gathered.buffer_address(), rank * HIDDEN_TILES + j,
+        offset,
+    ]
 
 
 def _lg_ready_sem() -> int:
@@ -995,6 +1015,16 @@ def _lg_ready_sem() -> int:
 # columns, y 0..5); each link carries half the block's tiles (20 at the first model: ten two-tile packets).
 GATHER_NAME = "gr_gather"
 GATHER_READY_DEFINE = "GR_LG_READY_SEM"
+GATHER_ROWS_DEFINE = "GR_LG_PACKED_ROWS"
+# The valid-rows form: under the live-rows hint (fused/program.live_rows_hint: the MTP verify / batch passes, one tile
+# row of R <= 16 live rows) only the R live rows of each block tile travel (line_gather rows_send.cpp) and the peer
+# slot's rows [R, 32) are written as zeros. That is all_gather's tensor byte for byte only while the block's rows
+# [R, 32) are zero: those passes' residual rows past R are zero and the GR read maps zero rows to zero block rows
+# (checked per form and site after trace replays by the in-model check, notes: 2026-12-14 - q38fn ag1 fused gather).
+# Without the hint (a tensor of R < 32 logical rows: the plain decode / draft step's one row) the tile's padding rows
+# hold whatever the producers left (nonzero in the served decode), so whole tiles travel, the padding copied as it is.
+# QWEN38_GR_GATHER_ROWS=0 sends whole tiles everywhere.
+GATHER_ROWS = os.environ.get("QWEN38_GR_GATHER_ROWS", "1") != "0"
 GATHER_TRANSPORTS = (ttnn.CoreCoord(7, 0), ttnn.CoreCoord(8, 0))
 GATHER_TILES_PER_LINK = HIDDEN_TILES // len(GATHER_TRANSPORTS)
 GATHER_SYNC_EVERY = 10
@@ -1014,17 +1044,23 @@ def _transport_xy(mesh) -> list[int]:
     return xy
 
 
-def _gather_staging(mesh):
-    """The transports' L1 staging row: one row tile of GATHER_TILES_PER_LINK tiles per transport core (height
-    sharded), so staged page j is block tile j."""
+def _gather_staging(mesh, packed: int = 0):
+    """The transports' L1 staging (height sharded, one shard per transport core at the same address): one row tile of
+    GATHER_TILES_PER_LINK tiles per core, so staged page j is block tile j; in the rows form (``packed`` rows) the
+    core's packed outgoing rows, the peer's landing rows and a zero tile (line_gather.rows_staging_bytes)."""
+
+    from .. import line_gather
 
     links = len(GATHER_TRANSPORTS)
+    width = LOCAL_HIDDEN // links
+    if packed:
+        width = line_gather.rows_staging_bytes(GATHER_TILES_PER_LINK)[2] // TILE_BF16 * TILE
     memory = ttnn.MemoryConfig(
         ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
         ttnn.BufferType.L1,
-        ttnn.ShardSpec(_core_set(GATHER_TRANSPORTS), [TILE, LOCAL_HIDDEN // links], ttnn.ShardOrientation.ROW_MAJOR),
+        ttnn.ShardSpec(_core_set(GATHER_TRANSPORTS), [TILE, width], ttnn.ShardOrientation.ROW_MAJOR),
     )
-    return fp.allocate((1, 1, links * TILE, LOCAL_HIDDEN // links), BF16, ttnn.TILE_LAYOUT, mesh, memory)
+    return fp.allocate((1, 1, links * TILE, width), BF16, ttnn.TILE_LAYOUT, mesh, memory)
 
 
 def _gather_geometry() -> tuple[int, int, int, int, int]:

@@ -15,7 +15,9 @@
 // then that semaphore (a program semaphore of the transport cores: re-initialised at every launch) is raised on each
 // listed transport core, then the block tile goes to its own tensor. Compile-time args after the two sets:
 // TensorAccessorArgs of the staging and the gathered tensor. Runtime args 7 transport cores N, 8.. their NoC (x, y),
-// then staging addr, gathered addr, gathered page.
+// then staging addr, gathered addr, gathered page, packed byte offset. GR_LG_PACKED_ROWS = R (the valid-rows form): the
+// staged write is the tile's live rows only, packed at that byte offset of the (single) transport core's staging
+// region (line_gather/kernels/rows_send.cpp).
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
@@ -87,7 +89,21 @@ void kernel_main() {
             const uint32_t a = 8 + 2 * transports;
             const auto staging = TensorAccessor(staging_args, get_arg_val<uint32_t>(a));
             const auto gathered = TensorAccessor(gathered_args, get_arg_val<uint32_t>(a + 1));
+#ifdef GR_LG_PACKED_ROWS
+            // the live rows only (line_gather rows_send.cpp): face 0's and face 1's rows [0, R), packed at the given
+            // byte offset of the transport core's staging region (this tile's rows [R, 32) are zero)
+            {
+                constexpr uint32_t row_bytes = 32 * GR_LG_PACKED_ROWS;
+                constexpr uint32_t face_stride = (row_bytes + 63) / 64 * 64;  // rows_send.cpp's packed layout
+                const uint64_t dst =
+                    get_noc_addr(get_arg_val<uint32_t>(8), get_arg_val<uint32_t>(9), get_arg_val<uint32_t>(a) + get_arg_val<uint32_t>(a + 3));
+                const uint32_t src = out.get_read_ptr();
+                noc_async_write(src, dst, row_bytes);
+                noc_async_write(src + 512, dst + face_stride, row_bytes);
+            }
+#else
             noc.async_write(out, staging, get_tile_size(block_cb), {}, {.page_id = get_arg_val<uint32_t>(1)});
+#endif
             noc.async_write(out, gathered, get_tile_size(block_cb), {}, {.page_id = get_arg_val<uint32_t>(a + 2)});
             noc.async_write_barrier();  // the staged tile landed before the transport may read it
             Semaphore<> ready(GR_LG_READY_SEM);

@@ -25,6 +25,7 @@ NAME = "line_gather"
 TP_SIZE = tp_size_from_env()
 READ = fp.kernel_source(NAME, "stream_read.cpp")
 SEND = fp.kernel_source(NAME, "stream_send.cpp")
+ROWS_SEND = fp.kernel_source(NAME, "rows_send.cpp")
 LINKS = 2  # transport cores per program: one per fabric link of the TP2 line (one worker sender channel each)
 PPT_BF16 = 2  # bf16 tiles per packet (the 4352-byte payload holds two 2 KB tiles)
 SYNC_EVERY = 8  # packets per data-semaphore increment
@@ -147,6 +148,43 @@ def transport_kernels(
     return reader, senders, cb
 
 
+ROWS_MAX = 16  # the rows form's live rows lie in faces 0 and 1
+ROWS_TILE_BYTES = 2048  # bf16
+
+
+def rows_staging_bytes(tiles: int) -> tuple[int, int, int]:
+    """The rows form's staging region per transport core: (landing offset, zero offset, total bytes) -- the packed
+    outgoing rows at 0 (at most 16 rows: 1 KB a tile), the peer's at the landing offset, a zero tile after."""
+
+    half = tiles * ROWS_TILE_BYTES // 2
+    return half, 2 * half, 2 * half + ROWS_TILE_BYTES
+
+
+def rows_transport_kernels(mesh, rank: int, cores, staging, out, *, rows: int, tiles: int, hidden_tiles: int,
+                           producers: int, connections=None):
+    """The rows form of a producer-fed decode gather (``kernels/rows_send.cpp``, one BRISC kernel per transport core
+    ``cores[i]`` on link i): each producer packs its tile's ``rows`` live rows into the core's staging region (a
+    height-sharded L1 tensor, the same address on every core); the core sends them to the peer and unpacks the
+    peer's into the peer rank's slot of ``out`` (``tiles`` tiles per link), zeroing that slot's padding rows. The
+    producers guarantee their tiles' rows [rows, 32) are zero (``out``'s padding is then all_gather's)."""
+
+    if not 1 <= rows <= ROWS_MAX:
+        raise ValueError(f"line_gather rows form: 1..{ROWS_MAX} live rows, got {rows}")
+    if out.dtype != ttnn.bfloat16 or fp.TILE_BYTES[out.dtype] != ROWS_TILE_BYTES:
+        raise ValueError("line_gather rows form gathers bf16 tiles")
+    landing, zero, _ = rows_staging_bytes(tiles)
+    sems = semaphores(mesh)
+    return [
+        fp.writer_kernel(
+            ROWS_SEND, ttnn.CoreRangeSet([ttnn.CoreRange(c, c)]),
+            [tiles, rows, READY_SEM, producers, hidden_tiles] + fp.accessor_args(out),
+            [(c, [out.buffer_address(), staging.buffer_address(), rank, i, sems.barrier, sems.data, landing, zero]
+              + list(extra))],
+        )
+        for i, (c, extra) in enumerate(zip(cores, connections or [[]] * len(cores)))
+    ]
+
+
 def gather(
     local, out, *, dim: int, links: int = LINKS, ppt: int = 2, sync_every: int = SYNC_EVERY, cores=None, group=None,
     batch: int = BATCH, read_batch: int = READ_BATCH,
@@ -196,7 +234,7 @@ def _transport_cores(descriptor) -> list:
 
     cores = []
     for kernel in descriptor.kernels:
-        if kernel.kernel_source.endswith("line_gather/kernels/stream_send.cpp"):
+        if kernel.kernel_source.endswith(("line_gather/kernels/stream_send.cpp", "line_gather/kernels/rows_send.cpp")):
             for r in kernel.core_ranges.ranges():
                 cores.append(ttnn.CoreCoord(int(r.start.x), int(r.start.y)))
     return cores

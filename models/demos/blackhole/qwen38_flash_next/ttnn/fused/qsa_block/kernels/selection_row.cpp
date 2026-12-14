@@ -71,7 +71,6 @@ void kernel_main() {
     const CoreLocalMem<volatile uint32_t> out_l1(scratch_l1 + 256 + 1024 + 128 + 2 * 1152);
 #ifdef PAGED
     const uint32_t pt_l1_addr = (scratch_l1 + 256 + 1024 + 128 + 3 * 1152 + 63) & ~63u;
-    const CoreLocalMem<volatile uint32_t> pt_l1(pt_l1_addr);
 #endif
 
     if (offset_rows == 1) {
@@ -101,15 +100,38 @@ void kernel_main() {
 #endif
         noc.async_read_barrier();
         invalidate_l1_cache();
-        for (uint32_t i = 0; i < columns; ++i) {
-            const uint32_t column = first_column + i;
-            const uint32_t value = column < expanded_columns ? (ids_l1[i >> 2] << 2) + offsets_l1[i]
-                                                             : sentinel_l1[column - expanded_columns];
+        asm volatile("" ::: "memory");  // the plain loads below stay after the landed rows
+        // plain (cached) loads of the landed rows, volatile word stores of the output row (the NoC write reads it)
+        const uint32_t* ids_w = reinterpret_cast<const uint32_t*>(scratch_l1);
+        const uint32_t* offsets_w = reinterpret_cast<const uint32_t*>(scratch_l1 + 256);
+        const uint32_t* sentinel_w = reinterpret_cast<const uint32_t*>(scratch_l1 + 256 + 1024);
+        const uint32_t* keep_w = reinterpret_cast<const uint32_t*>(scratch_l1 + 256 + 1024 + 128);
+        const uint32_t* fill_w = reinterpret_cast<const uint32_t*>(scratch_l1 + 256 + 1024 + 128 + 1152);
+        volatile uint32_t* out_w = reinterpret_cast<volatile uint32_t*>(scratch_l1 + 256 + 1024 + 128 + 2 * 1152);
 #ifdef PAGED
-            const uint32_t logical = (value & keep_l1[i]) | fill_l1[i];
-            out_l1[i] = logical == 0xFFFFFFFFu ? logical : pt_l1[logical >> shift] * bs + (logical & (bs - 1));
+        const uint32_t* pt_w = reinterpret_cast<const uint32_t*>(pt_l1_addr);
+#endif
+        constexpr uint32_t expanded = slice_columns;  // every slice starts below expanded_columns; the last adds the sentinel
+        for (uint32_t q = 0; q < expanded / 4; ++q) {
+            const uint32_t base = ids_w[q] << 2;
+#pragma GCC unroll 4
+            for (uint32_t u = 0; u < 4; ++u) {
+                const uint32_t i = 4 * q + u;
+#ifdef PAGED
+                const uint32_t logical = ((base + offsets_w[i]) & keep_w[i]) | fill_w[i];
+                out_w[i] = logical == 0xFFFFFFFFu ? logical : pt_w[logical >> shift] * bs + (logical & (bs - 1));
 #else
-            out_l1[i] = (value & keep_l1[i]) | fill_l1[i];
+                out_w[i] = ((base + offsets_w[i]) & keep_w[i]) | fill_w[i];
+#endif
+            }
+        }
+        for (uint32_t i = expanded; i < columns; ++i) {
+            const uint32_t value = sentinel_w[i - expanded];
+#ifdef PAGED
+            const uint32_t logical = (value & keep_w[i]) | fill_w[i];
+            out_w[i] = logical == 0xFFFFFFFFu ? logical : pt_w[logical >> shift] * bs + (logical & (bs - 1));
+#else
+            out_w[i] = (value & keep_w[i]) | fill_w[i];
 #endif
         }
         noc.async_write(out_l1, out, columns * 4, {}, {.page_id = r, .offset_bytes = first_column * 4});

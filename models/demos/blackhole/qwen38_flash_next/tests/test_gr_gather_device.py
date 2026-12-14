@@ -19,7 +19,8 @@ and MLP weights over the two-device line:
 - the request / take wiring (``gather_into`` / ``take_gathered`` / ``rekey_gathered``) on the served read.
 
 ``QWEN38_GR_PROFILE=1`` (with ``TT_METAL_DEVICE_PROFILER=1``) logs the per-call device time (first program start to
-last program end, the slower chip) of the gathering program vs low_rank_gate + ttnn.all_gather at rows 1, 5, 10, 20.
+last program end, the slower chip; 8 calls in a trace, 3 replays, median) of the gathering program vs low_rank_gate +
+ttnn.all_gather at rows 1, 5, 10, 20, whole tiles and (R <= 16, under the hint) the valid-rows form.
 
 Run (hardware, under /data/tools/tt-hw):
     QWEN38_TP=2 QWEN38_FUSED_DEVICE_TEST=1 QWEN38_CHECKPOINT=/data/models/Qwen3.8-Flash-Next \\
@@ -312,34 +313,56 @@ def test_gather_request_take(tp_harness):
                 ttnn.deallocate(tensor)
 
 
-def _call_us(mesh, run, programs: int, calls: int = 12) -> float:
-    """Median per-call device time (us): the call's first program start to its last program end, the slower chip."""
+def _traced_call_us(mesh, run, programs: int, calls: int = 8, replays: int = 3) -> float:
+    """Median per-call device time (us) of ``calls`` calls captured in one trace and replayed ``replays`` times: each
+    call's first program start to its last program end, the slower chip. ``run`` returns the tensors it allocated."""
 
-    ttnn.synchronize_device(mesh)
-    ttnn.ReadDeviceProfiler(mesh)
-    seen = {
-        (int(chip), int(p.program_execution_uid.runtime_id))
-        for chip, entries in (ttnn.get_latest_programs_perf_data() or {}).items()
-        for p in entries
-    }
-    for _ in range(calls):
-        for tensor in run():
-            ttnn.deallocate(tensor)
-    ttnn.synchronize_device(mesh)
-    ttnn.ReadDeviceProfiler(mesh)
-    per_call = [0.0] * calls
-    for chip, entries in (ttnn.get_latest_programs_perf_data() or {}).items():
-        spans = sorted(
-            (int(r.start_timestamp), int(r.start_timestamp) + int(r.duration))
-            for p in entries
-            if (r := p.program_analyses_results.get(PROFILER_ANALYSIS)) is not None
-            and (int(chip), int(p.program_execution_uid.runtime_id)) not in seen
-        )
-        assert len(spans) == calls * programs, f"chip {chip}: {len(spans)} programs for {calls} x {programs}"
-        for c in range(calls):
-            group = spans[c * programs : (c + 1) * programs]
-            per_call[c] = max(per_call[c], max(e for _, e in group) - group[0][0])
-    return sorted(per_call)[calls // 2] / 1e3
+    for tensor in run():  # eager: compile, plans, program cache
+        ttnn.deallocate(tensor)
+    trace = ttnn.begin_trace_capture(mesh, cq_id=0)
+    try:
+        outputs = [run() for _ in range(calls)]
+    finally:
+        ttnn.end_trace_capture(mesh, trace, cq_id=0)
+    seen = set()
+
+    def drain():
+        ttnn.synchronize_device(mesh)
+        ttnn.ReadDeviceProfiler(mesh)
+        fresh = {}
+        for chip, entries in (ttnn.get_latest_programs_perf_data() or {}).items():
+            for p in entries:
+                r = p.program_analyses_results.get(PROFILER_ANALYSIS)
+                if r is None:
+                    continue
+                key = (int(chip), int(p.program_execution_uid.runtime_id), int(r.start_timestamp))
+                if key not in seen:
+                    seen.add(key)
+                    fresh.setdefault(int(chip), []).append((int(r.start_timestamp), int(r.start_timestamp) + int(r.duration)))
+        return fresh
+
+    drain()
+    per_call = []
+    try:
+        for _ in range(replays):
+            ttnn.execute_trace(mesh, trace, cq_id=0, blocking=True)
+            fresh = drain()
+            assert fresh, "no device profiler data: run with TT_METAL_DEVICE_PROFILER=1"
+            spans = [0.0] * calls
+            for chip, entries in fresh.items():
+                entries.sort()
+                assert len(entries) == calls * programs, f"chip {chip}: {len(entries)} programs for {calls} x {programs}"
+                for c in range(calls):
+                    group = entries[c * programs : (c + 1) * programs]
+                    spans[c] = max(spans[c], max(e for _, e in group) - group[0][0])
+            per_call += spans
+    finally:
+        ttnn.release_trace(mesh, trace)
+        for tensors in outputs:
+            for tensor in tensors:
+                if tensor.is_allocated():
+                    ttnn.deallocate(tensor)
+    return sorted(per_call)[len(per_call) // 2] / 1e3
 
 
 @pytest.mark.timeout(1800)
@@ -358,26 +381,32 @@ def test_gathering_low_rank_gate_micro(tp_harness, block):
     _, up_spill = lrg.chain_spills(module)
     layout = _layouts()["act8"]
     for index, rows in enumerate((1, 5, 10, 20)):
-        residual = _residual(harness, 7950 + index, rows)
-        normalized, gathered = _front(module, residual)
+        # the whole-tile form (no hint: the plain decode step's rows) and, at R <= 16, the valid-rows form (hint R:
+        # the MTP verify / batch passes; the residual's rows past R zero)
+        for hint in (None, rows) if rows <= 16 else (None,):
+            residual = _residual(harness, 7950 + index, rows, hint)
+            with _hint(hint):
+                normalized, gathered = _front(module, residual)
 
-        def fold():
-            full = fused.program.allocate((1, 1, rows, HIDDEN_SIZE), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh, layout)
-            return [*lrg.low_rank_gate(gathered, normalized, up, up_spill=up_spill, gather=full), full]
+                def fold():
+                    full = fused.program.allocate((1, 1, rows, HIDDEN_SIZE), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh,
+                                                  layout)
+                    return [*lrg.low_rank_gate(gathered, normalized, up, up_spill=up_spill, gather=full), full]
 
-        def plain():
-            pair = lrg.low_rank_gate(gathered, normalized, up, up_spill=up_spill)
-            return [*pair, ttnn.all_gather(pair[0], dim=3, cluster_axis=1, memory_config=layout)]
+                def plain():
+                    pair = lrg.low_rank_gate(gathered, normalized, up, up_spill=up_spill)
+                    return [*pair, ttnn.all_gather(pair[0], dim=3, cluster_axis=1, memory_config=layout)]
 
-        def gate_only():
-            return list(lrg.low_rank_gate(gathered, normalized, up, up_spill=up_spill))
+                def gate_only():
+                    return list(lrg.low_rank_gate(gathered, normalized, up, up_spill=up_spill))
 
-        fold_us = _call_us(mesh, fold, 1)
-        plain_us = _call_us(mesh, plain, 2)
-        gate_us = _call_us(mesh, gate_only, 1)
-        logger.info(
-            f"AG1 micro GR {block} R={rows}: gathering low_rank_gate {fold_us:.2f} us, low_rank_gate + all_gather "
-            f"{plain_us:.2f} us (low_rank_gate alone {gate_us:.2f} us)"
-        )
-        for tensor in (residual, normalized, gathered):
-            ttnn.deallocate(tensor)
+                fold_us = _traced_call_us(mesh, fold, 1)
+                plain_us = _traced_call_us(mesh, plain, 2)
+                gate_us = _traced_call_us(mesh, gate_only, 1)
+            form = "rows" if hint is not None and lrg.GATHER_ROWS else "tiles"
+            logger.info(
+                f"AG1 micro GR {block} R={rows} {form}: gathering low_rank_gate {fold_us:.2f} us, low_rank_gate + "
+                f"all_gather {plain_us:.2f} us (low_rank_gate alone {gate_us:.2f} us)"
+            )
+            for tensor in (residual, normalized, gathered):
+                ttnn.deallocate(tensor)

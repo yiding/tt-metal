@@ -187,19 +187,52 @@ FORCE_INLINE void read_routing_inputs(
             {.page_id = source_mapping_row(range.first_source + source)},
             {});
     }
-    for (uint32_t token = range.first; token < range.end; ++token) {
+    // The tokens' pages land at index_page_bytes each. When a tensor's pages of this range lie back to back on one core
+    // (the drain core's one-core L1 shard: its page pitch is the aligned page, index_page_bytes) they come in one read
+    // of the same bytes instead of a read per page: every core of the program reads them, and one read per token page
+    // made that core's L1 a hot spot.
+    const uint32_t range_tokens = range.end - range.first;
+    if (range_tokens == 0) {
+        noc.async_read_barrier();
+        return;
+    }
+    const uint64_t range_bytes = uint64_t(range_tokens - 1) * index_page_bytes;
+    const bool indices_contiguous =
+        indices.get_noc_addr(range.end - 1) == indices.get_noc_addr(range.first) + range_bytes;
+    const bool scores_contiguous = scores.get_noc_addr(range.end - 1) == scores.get_noc_addr(range.first) + range_bytes;
+    if (indices_contiguous) {
         noc.async_read(
             indices,
-            CoreLocalMem<uint32_t>(routing + routing_token_ids + (token - range.first) * index_page_bytes),
-            index_page_bytes,
-            {.page_id = token},
+            CoreLocalMem<uint32_t>(routing + routing_token_ids),
+            range_tokens * index_page_bytes,
+            {.page_id = range.first},
             {});
+    }
+    if (scores_contiguous) {
         noc.async_read(
             scores,
-            CoreLocalMem<uint32_t>(routing + routing_token_scores + (token - range.first) * index_page_bytes),
-            index_page_bytes,
-            {.page_id = token},
+            CoreLocalMem<uint32_t>(routing + routing_token_scores),
+            range_tokens * index_page_bytes,
+            {.page_id = range.first},
             {});
+    }
+    for (uint32_t token = range.first; token < range.end; ++token) {
+        if (!indices_contiguous) {
+            noc.async_read(
+                indices,
+                CoreLocalMem<uint32_t>(routing + routing_token_ids + (token - range.first) * index_page_bytes),
+                index_page_bytes,
+                {.page_id = token},
+                {});
+        }
+        if (!scores_contiguous) {
+            noc.async_read(
+                scores,
+                CoreLocalMem<uint32_t>(routing + routing_token_scores + (token - range.first) * index_page_bytes),
+                index_page_bytes,
+                {.page_id = token},
+                {});
+        }
     }
     noc.async_read_barrier();
 }
@@ -250,29 +283,22 @@ FORCE_INLINE void collect_local_entries(uint32_t routing, const EntryArea& area,
 
 // Replicated routing: the same entries as map_to_local_experts + collect_local_entries for the tokens of `range`, with
 // each id's local expert counted from the device's own mapping row instead of mapping all global experts first. The
-// local expert of a global expert is the number of earlier experts the own row maps to this device: counted once per
-// block of block_experts experts, up to the block of the last local id only, then within each local id's block.
+// local expert of a global expert is the number of earlier experts the own row maps to this device: counted in one pass
+// over the own row up to the last local id, block_experts at a time; a block holding a local id is walked pair by pair
+// and notes each local id's count as it passes it, any other block is only counted.
 constexpr uint32_t block_experts = 32;
 constexpr uint32_t block_words = block_experts / 2;
 constexpr uint32_t mapping_blocks = expert_rows::div_up(global_experts, block_experts);
 
-// this device's experts among the first `experts` of the own row (u16 pairs, the last one possibly half used)
-FORCE_INLINE uint32_t count_own_experts(const tt_l1_ptr uint32_t* words, uint32_t experts, uint32_t device_pair) {
+// this device's experts in one block of the own row (block_words u16 pairs)
+FORCE_INLINE uint32_t count_own_block(const tt_l1_ptr uint32_t* words, uint32_t device_pair) {
     uint32_t count = 0;
-    const uint32_t pairs = experts / 2;
-    uint32_t pair = 0;
-    for (; pair + 4 <= pairs; pair += 4) {
+#pragma GCC unroll 4
+    for (uint32_t pair = 0; pair < block_words; pair += 4) {
         const uint32_t w0 = words[pair] ^ device_pair, w1 = words[pair + 1] ^ device_pair;
         const uint32_t w2 = words[pair + 2] ^ device_pair, w3 = words[pair + 3] ^ device_pair;
         count += ((w0 & 0xFFFFu) == 0) + ((w0 >> 16) == 0) + ((w1 & 0xFFFFu) == 0) + ((w1 >> 16) == 0) +
                  ((w2 & 0xFFFFu) == 0) + ((w2 >> 16) == 0) + ((w3 & 0xFFFFu) == 0) + ((w3 >> 16) == 0);
-    }
-    for (; pair < pairs; ++pair) {
-        const uint32_t w = words[pair] ^ device_pair;
-        count += ((w & 0xFFFFu) == 0) + ((w >> 16) == 0);
-    }
-    if (experts % 2) {
-        count += ((words[pair] ^ device_pair) & 0xFFFFu) == 0;
     }
     return count;
 }
@@ -308,23 +334,47 @@ FORCE_INLINE void collect_entries_direct(
             ++entry_count;
         }
     }
-    uint16_t block_first[mapping_blocks];
+    // Each entry id's local expert (the own experts before it) in one pass over the own row up to the last id: the
+    // wanted ids' ranks are written in place of their own-row entries (this RISC alone reads the row, and only here).
     if (entry_count) {
-        uint32_t count = 0;
-        // the last local id's block needs only the count before it
-        for (uint32_t block = 0; block < last_id / block_experts; ++block) {
-            block_first[block] = count;
-            count += count_own_experts(own_words + block * block_words, block_experts, device_pair);
+        uint32_t wanted[mapping_blocks];
+        for (uint32_t block = 0; block < mapping_blocks; ++block) {
+            wanted[block] = 0;
         }
-        block_first[last_id / block_experts] = count;
+        for (uint32_t entry = 0; entry < entry_count; ++entry) {
+            const uint32_t id = area.expert[entry];
+            wanted[id / block_experts] |= 1u << (id % block_experts);
+        }
+        tt_l1_ptr uint16_t* rank = reinterpret_cast<tt_l1_ptr uint16_t*>(routing + routing_own_mapping);
+        uint32_t count = 0;
+        const uint32_t last_block = last_id / block_experts;
+        for (uint32_t block = 0; block <= last_block; ++block) {
+            const uint32_t block_wanted = wanted[block];
+            if (block_wanted == 0) {
+                count += count_own_block(own_words + block * block_words, device_pair);  // no local id here
+                continue;
+            }
+            // the last block only up to the last id: no count past it is needed
+            const uint32_t first_pair = block * block_words;
+            const uint32_t end_pair = block == last_block ? last_id / 2 + 1 : first_pair + block_words;
+            for (uint32_t pair = first_pair; pair < end_pair; ++pair) {
+                const uint32_t w = own_words[pair] ^ device_pair;
+                const uint32_t low_own = (w & 0xFFFFu) == 0, high_own = (w >> 16) == 0;
+                const uint32_t pair_wanted = (block_wanted >> ((pair - first_pair) * 2)) & 3u;
+                if (pair_wanted & 1u) {
+                    rank[2 * pair] = count;
+                }
+                if (pair_wanted & 2u) {
+                    rank[2 * pair + 1] = count + low_own;
+                }
+                count += low_own + high_own;
+            }
+        }
     }
     // global id -> local expert; entries past local_experts are dropped as collect_local_entries drops them
     uint32_t kept = 0;
     for (uint32_t entry = 0; entry < entry_count; ++entry) {
-        const uint32_t id = area.expert[entry];
-        const uint32_t block = id / block_experts;
-        const uint32_t expert = block_first[block] +
-                                count_own_experts(own_words + block * block_words, id % block_experts, device_pair);
+        const uint32_t expert = own[area.expert[entry]];
         if (expert < local_experts) {
             area.expert[kept] = expert;
             area.token[kept] = area.token[entry];

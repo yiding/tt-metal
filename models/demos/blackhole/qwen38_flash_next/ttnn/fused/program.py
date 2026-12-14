@@ -17,6 +17,7 @@ with ``program_meta`` and ``run_program`` stamps them after the launch.
 from __future__ import annotations
 
 import os
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, Sequence
@@ -548,17 +549,39 @@ def tensor_key(tensor) -> tuple:
 
 LIVE_ROWS_DEFINE = "GR_LIVE_ROWS"
 LIVE_ROWS_MAX = 16  # VectorMode::R: faces 0 and 1 (tile rows 0..15) in one row-limited SFPU call
+# The live-row count of the calls inside ``live_rows_hint`` (None outside): the MTP verify and batch passes run their
+# GR reads and writes on the padded 32-row tile (logical 32 rows), of which only the pass's R rows are live.
+_live_rows_hint: int | None = None
+
+
+@contextmanager
+def live_rows_hint(rows: int):
+    """Inside, :func:`live_rows_defines` takes at most ``rows`` live rows of a one-tile-row tensor (the verify pass's
+    fixed per-trace R): the GR kernels' SFPU ops then skip the tile's padding rows [R, 32), which hold rows no live row
+    reads (the verify tile's rows past R). Nests by replacing; restored on exit."""
+
+    global _live_rows_hint
+    if not isinstance(rows, int) or isinstance(rows, bool) or not 1 <= rows <= TILE:
+        raise ValueError(f"live rows hint must be 1..{TILE}, got {rows!r}")
+    saved, _live_rows_hint = _live_rows_hint, rows
+    try:
+        yield
+    finally:
+        _live_rows_hint = saved
 
 
 def live_rows_defines(tensor) -> tuple:
-    """``((GR_LIVE_ROWS, R),)`` when ``tensor`` is one tile row holding R <= 16 valid rows, else ``()``.
+    """``((GR_LIVE_ROWS, R),)`` when ``tensor`` is one tile row holding R <= 16 live rows, else ``()``.
 
-    R is the tensor's logical row count (``shape[-2]``: the verify head's 5 / 10 rows, a3b's seqs-4 rows): the GR
-    kernels then run their SFPU ops over tile rows [0, R) only (``kernels/gr_live_rows.h``, the callers' exact template
-    arguments: rows [0, R) bitwise the full-tile op, the padding rows left as the op's input). Above 16 rows (one call
-    cannot cover rows 16..R-1 alone) and for whole tile rows the define is off: the full-tile op."""
+    R is the tensor's logical row count (``shape[-2]``: a draft's 1 row, a lanes tile's rows), or inside
+    :func:`live_rows_hint` the smaller of that and the hint (the MTP verify / batch passes: logical 32 rows, R live).
+    The GR kernels then run their SFPU ops over tile rows [0, R) only (``kernels/gr_live_rows.h``, the callers' exact
+    template arguments: rows [0, R) bitwise the full-tile op, the padding rows left as the op's input). Above 16 rows
+    (one call cannot cover rows 16..R-1 alone) and for whole tile rows the define is off: the full-tile op."""
 
     rows, padded = int(tensor.shape[-2]), int(tensor.padded_shape[-2])
+    if _live_rows_hint is not None:
+        rows = min(rows, _live_rows_hint)
     if padded == TILE and 1 <= rows <= LIVE_ROWS_MAX:
         return ((LIVE_ROWS_DEFINE, str(rows)),)
     return ()

@@ -35,6 +35,7 @@ from ttnn.tools.trace_allocation_tracker import corruptible_allocation_scope
 import ttnn
 from models.demos.blackhole.qwen38_flash_next.ttnn import mtp_v2
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import mtp_spec_accept as spec_accept_module
+from models.demos.blackhole.qwen38_flash_next.ttnn.fused import program as fused_program
 from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import CHUNK_ROWS, TensorPlacement, tensor_metadata
 from models.demos.blackhole.qwen38_flash_next.ttnn.embedding import TOKEN_ROW_SHAPE, ZERO_EMBEDDING_TOKEN
 from models.demos.blackhole.qwen38_flash_next.ttnn.gdn import Qwen38TTNNGDN
@@ -634,7 +635,8 @@ def _forward_layer_batch(
         raise ValueError("prepared PLE rows were supplied outside checkpoint layer 1")
     residual_owner = residual if residual_owner is None else residual_owner  # BP1: the padded view's owner
 
-    attention_input, attention_gr_state = layer.attention_gr.read_rows(residual, flat_views=True)
+    with fused_program.live_rows_hint(moe.rows):  # the tile's live rows (GR SFPU ops skip the padding)
+        attention_input, attention_gr_state = layer.attention_gr.read_rows(residual, flat_views=True)
     attention_hidden = None
     if isinstance(layer.attention, Qwen38TTNNGDN):
         attention_hidden = _gdn_layer_shared(batch, layer, attention_input, lane_states, moves, inputs, paged_view)
@@ -686,10 +688,12 @@ def _forward_layer_batch(
         attention_hidden = _merge(batch, moves, outputs)
         _deallocate(*outputs)
 
-    residual = layer.attention_gr.write_rows(attention_hidden, attention_gr_state)
+    with fused_program.live_rows_hint(moe.rows):  # the tile's live rows (GR SFPU ops skip the padding)
+        residual = layer.attention_gr.write_rows(attention_hidden, attention_gr_state)
     _deallocate(attention_hidden, residual_owner, attention_gr_state.injection)
 
-    mlp_input, mlp_gr_state = layer.mlp_gr.read_rows(residual, flat_views=True)
+    with fused_program.live_rows_hint(moe.rows):  # the tile's live rows (GR SFPU ops skip the padding)
+        mlp_input, mlp_gr_state = layer.mlp_gr.read_rows(residual, flat_views=True)
     if moe.moe_input is None:
         moe_input = mlp_input
     else:
@@ -710,7 +714,8 @@ def _forward_layer_batch(
         moe_hidden = _pad_rows(moe_hidden, moe.rows, label="batch MoE output rows")
     if _shape(moe_hidden) != BLOCK_ROWS_SHAPE:
         raise RuntimeError(f"batch MoE output has shape {_shape(moe_hidden)}, expected {BLOCK_ROWS_SHAPE}")
-    residual = layer.mlp_gr.write_rows(moe_hidden, mlp_gr_state)
+    with fused_program.live_rows_hint(moe.rows):  # the tile's live rows (GR SFPU ops skip the padding)
+        residual = layer.mlp_gr.write_rows(moe_hidden, mlp_gr_state)
     _deallocate(mlp_result.hidden_sharded, mlp_gr_state.residual, mlp_gr_state.injection)
     if _shape(residual) != RESIDUAL_ROWS_SHAPE:
         raise RuntimeError(f"batch layer output has shape {_shape(residual)}, expected {RESIDUAL_ROWS_SHAPE}")

@@ -49,6 +49,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.embedding import (
 )
 from models.demos.blackhole.qwen38_flash_next.ttnn.final_mixer import Qwen38TTNNFinalMixer
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import mtp_accept as mtp_accept_module
+from models.demos.blackhole.qwen38_flash_next.ttnn.fused import program as fused_program
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import mtp_spec_accept as spec_accept_module
 from models.demos.blackhole.qwen38_flash_next.ttnn.gdn import Qwen38TTNNGDN, Qwen38TTNNGDNRowsState
 from models.demos.blackhole.qwen38_flash_next.ttnn.layer import (
@@ -1203,7 +1204,8 @@ def _forward_layer_verify(
             raise ValueError("prepared PLE rows were supplied outside checkpoint layer 1")
         residual_owner = residual
 
-    attention_input, attention_gr_state = layer.attention_gr.read_rows(residual, flat_views=True)
+    with fused_program.live_rows_hint(layer_verify.rows):  # the tile's live rows (GR SFPU ops skip the padding)
+        attention_input, attention_gr_state = layer.attention_gr.read_rows(residual, flat_views=True)
     if isinstance(layer.attention, Qwen38TTNNGDN):
         if selectors is not None:
             layer.attention.commit_rows(
@@ -1237,11 +1239,13 @@ def _forward_layer_verify(
     if _shape(attention_hidden) != BLOCK_ROWS_SHAPE:
         raise RuntimeError(f"verify attention output has shape {_shape(attention_hidden)}, expected {BLOCK_ROWS_SHAPE}")
 
-    residual = layer.attention_gr.write_rows(attention_hidden, attention_gr_state)
+    with fused_program.live_rows_hint(layer_verify.rows):  # the tile's live rows (GR SFPU ops skip the padding)
+        residual = layer.attention_gr.write_rows(attention_hidden, attention_gr_state)
     # residual_owner owns the buffer the GR state's residual reads (the PLE layer's pad result is a view of it).
     _deallocate(attention_owner, residual_owner, attention_gr_state.injection)
 
-    mlp_input, mlp_gr_state = layer.mlp_gr.read_rows(residual, flat_views=True)
+    with fused_program.live_rows_hint(layer_verify.rows):  # the tile's live rows (GR SFPU ops skip the padding)
+        mlp_input, mlp_gr_state = layer.mlp_gr.read_rows(residual, flat_views=True)
     if layer_verify.moe_input is None:
         moe_input = mlp_input
     else:
@@ -1263,7 +1267,8 @@ def _forward_layer_verify(
         moe_hidden = _pad_rows(moe_hidden, layer_verify.moe.rows, label="verify MoE output rows")
     if _shape(moe_hidden) != BLOCK_ROWS_SHAPE:
         raise RuntimeError(f"verify MoE output has shape {_shape(moe_hidden)}, expected {BLOCK_ROWS_SHAPE}")
-    residual = layer.mlp_gr.write_rows(moe_hidden, mlp_gr_state)
+    with fused_program.live_rows_hint(layer_verify.rows):  # the tile's live rows (GR SFPU ops skip the padding)
+        residual = layer.mlp_gr.write_rows(moe_hidden, mlp_gr_state)
     _deallocate(mlp_result.hidden_sharded, mlp_gr_state.residual, mlp_gr_state.injection)
     if _shape(residual) != RESIDUAL_ROWS_SHAPE:
         raise RuntimeError(f"verify layer output has shape {_shape(residual)}, expected {RESIDUAL_ROWS_SHAPE}")

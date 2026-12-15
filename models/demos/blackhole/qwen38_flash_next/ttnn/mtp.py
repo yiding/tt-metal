@@ -1116,15 +1116,23 @@ class Qwen38TTNNMTPInput:
         return output
 
     def _project_rows(self, gathered, weight, *, rows: int):
-        """``ttnn.linear`` of ``[1,B,rows,2560]`` rows by ``weight``, one call per 32-row tile.
+        """``ttnn.linear`` of ``[1,B,rows,2560]`` rows by ``weight``: one call on the ``[1,1,B*rows,2560]`` view.
 
-        A 128-row linear would pick another matmul program and K order; per tile every row keeps the 32-row result."""
+        Bitwise the 32-row form per tile (PR1): the projection runs HiFi2 (bf8 weights) with fp32 Dest accumulation and
+        no packer L1 accumulation, so every output tile sums its K tiles in order in fp32 whatever M / N split the
+        auto-picked matmul program takes; rows are independent. Measured equal (``torch.equal``) to the former per-tile
+        calls at 256 and 2048 rows on the TP2 mesh, and 11.2 ms less device time per 2048-row slab
+        ([[2026-12-15 - q38fn pr1 mtp prefill input fusion probe]]).
+
+        Rows > 32 reach it from the prefill only: the 128-row chunk twin (``mtp_v2`` ``forward_chunk_rows``) and the
+        whole-slab form (``mtp_v2.forward_slab``), for both models built on this mixer (``builder``). The decode rows
+        forms (verify / lanes / batch) pass one 32-row token tile and take the fused 32-row form in :meth:`rows`."""
 
         dram = ttnn.DRAM_MEMORY_CONFIG
 
-        def project(tile):
+        def project(tensor):
             return ttnn.linear(
-                tile,
+                tensor,
                 weight,
                 memory_config=dram,
                 dtype=ttnn.bfloat16,
@@ -1134,19 +1142,15 @@ class Qwen38TTNNMTPInput:
         if rows == ttnn.TILE_SIZE:
             return project(gathered)
         shape = _shape(gathered)
-        projected = []
-        for tile in range(rows // ttnn.TILE_SIZE):
-            rows_tile = ttnn.slice(
-                gathered,
-                (0, 0, tile * ttnn.TILE_SIZE, 0),
-                (shape[0], shape[1], (tile + 1) * ttnn.TILE_SIZE, shape[3]),
-                memory_config=dram,
-            )
-            projected.append(project(rows_tile))
-            ttnn.deallocate(rows_tile)
-        output = ttnn.concat(projected, dim=2, memory_config=dram)
-        for tile in projected:
-            ttnn.deallocate(tile)
+        flat = ttnn.reshape(gathered, (1, 1, shape[0] * shape[1] * shape[2], shape[3]))
+        try:
+            projected = project(flat)
+        finally:
+            if not same_buffer(flat, gathered):  # never free a view's source
+                ttnn.deallocate(flat)
+        output = ttnn.reshape(projected, (shape[0], shape[1], shape[2], _shape(projected)[3]))
+        if not same_buffer(output, projected):
+            ttnn.deallocate(projected)
         return output
 
 

@@ -138,7 +138,7 @@ def _build(fake, monkeypatch, world: DraftWorld, *, drafts: int, position: int, 
     layer = SimpleNamespace(
         namespace=Qwen38TTNNLayerNamespace.MTP, layer_index=0, attention=qsa, ple=None, mlp=mlp, mesh_contract=contract
     )
-    alignment_layer_state = mtp_v2.Qwen38TTNNVerifyLayerState(layer.namespace, 0, rows, alignment_qsa, None, mlp, None)
+    alignment_layer_state = mtp_v2.Qwen38TTNNVerifyLayerState(layer.namespace, 0, rows, alignment_qsa, None, mlp)
     residual = sharded(bf16_randn(1, 4, 1, DRAFT_WIDTH * TP))
     alignment = mtp_v2.Qwen38TTNNVerifyAlignment(
         layer,
@@ -227,7 +227,8 @@ def test_forward_draft_matches_eager_rows_and_assembles_the_host_images(fake, mo
     model, verify, state = _build(fake, monkeypatch, world, drafts=drafts, position=position, accepted=accepted)
     draft = mtp_v2.allocate_draft_state(model, verify)
     assert draft.qsa_constants.rows == 1 and draft.layer_state.moe is verify.alignment.layer.mlp
-    assert draft.layer_state.moe_input.shape == (1, 1, 1, DRAFT_WIDTH) and draft.advance_selectors.rows == drafts + 1
+    # the draft row's MoE input is a view of its block (mtp_v2._moe_rows_view): no persistent input buffer
+    assert not hasattr(draft.layer_state, "moe_input") and draft.advance_selectors.rows == drafts + 1
     next_token, first_draft = 17, 41
     readback = mtp_v2.Qwen38TTNNVerifyOutput(
         fp32_lanes([float(accepted), next_token, first_draft] + list(range(32)), width=mtp_v2.READBACK_WIDTH)

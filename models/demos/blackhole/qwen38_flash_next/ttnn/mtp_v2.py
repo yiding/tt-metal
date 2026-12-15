@@ -183,6 +183,41 @@ def _pad_rows(tensor, rows: int, *, label: str):
     return padded
 
 
+def _moe_rows_view(block, rows: int, *, label: str):
+    """The block's first ``rows`` rows as the MoE input: a view of ``block`` (the same buffer; logical ``rows`` rows,
+    tile-padded to 32), not a copy.  Only under the live-rows hint (the verify / draft / batch passes): their block's
+    rows ``rows .. 31`` are zero there, so the view is byte-identical to the slice into a zeroed ``rows``-row buffer it
+    replaces (the fused read's gather stays keyed by the same address).  Never deallocate the view."""
+
+    if _shape(block) != (1, 1, CHUNK_ROWS, LOCAL_HIDDEN_SIZE) or tuple(block.padded_shape)[2] != CHUNK_ROWS:
+        raise RuntimeError(f"{label} block must be one tile row [1,1,32,H], got {tensor_metadata(block)}")
+    if not 1 <= rows < CHUNK_ROWS:
+        raise ValueError(f"{label} view must take 1..{CHUNK_ROWS - 1} rows, got {rows}")
+    view = ttnn.reshape(
+        block, ttnn.Shape([1, 1, rows, LOCAL_HIDDEN_SIZE]), ttnn.Shape([1, 1, CHUNK_ROWS, LOCAL_HIDDEN_SIZE])
+    )
+    if view.buffer_address() != block.buffer_address():
+        raise RuntimeError(f"{label} view is not a view of its block")
+    view.update_tensor_topology(block.tensor_topology())
+    return view
+
+
+def _block_rows_view(tensor, rows: int, *, label: str):
+    """The MoE's ``rows``-row output as the 32-row tile: a view of ``tensor`` (same buffer), in place of the pad
+    (``_pad_rows``) that zeroed its rows ``rows .. 31``.  Only under the live-rows hint: the MoE leaves those rows zero
+    over its view input's zero padding rows (``_moe_rows_view``), so the view is byte-identical to the pad.  Never
+    deallocate the view."""
+
+    if _shape(tensor) != (1, 1, rows, LOCAL_HIDDEN_SIZE) or tuple(tensor.padded_shape)[2] != CHUNK_ROWS:
+        raise RuntimeError(f"{label} must be one tile row of {rows} rows, got {tensor_metadata(tensor)}")
+    full = ttnn.Shape([1, 1, CHUNK_ROWS, LOCAL_HIDDEN_SIZE])
+    view = ttnn.reshape(tensor, full, full)
+    if view.buffer_address() != tensor.buffer_address():
+        raise RuntimeError(f"{label} view is not a view of the MoE output")
+    view.update_tensor_topology(tensor.tensor_topology())
+    return view
+
+
 # --------------------------------------------------------------------------- device accept
 
 
@@ -334,8 +369,8 @@ def select_residual_row(residual_rows, accepted_tile, constants: Qwen38TTNNAccep
 @dataclass(frozen=True)
 class Qwen38TTNNVerifyLayerState:
     """One layer's verify buffers: the GDN rows state or the QSA verify state, the PLE rows state (layer 1), and
-    the MoE instance at the verify state's MoE row count (``moe_input`` is its persistent input slice; None when
-    the instance takes the whole 32-row tile).  ``gdn_step_anchor`` (GDN layers only): the layer's commits run
+    the MoE instance at the verify state's MoE row count (its input is a view of the block's first rows,
+    ``_moe_rows_view``).  ``gdn_step_anchor`` (GDN layers only): the layer's commits run
     the committed rows through the 1-row FP32 step recurrence instead of the chunk kernel (the state re-anchor,
     ``Qwen38TTNNGDN.commit_rows(step_committed_rows=True)``)."""
 
@@ -345,7 +380,6 @@ class Qwen38TTNNVerifyLayerState:
     attention: Any
     ple: Qwen38TTNNPLERowsState | None
     moe: Qwen38TTNNMoE
-    moe_input: Any | None
     gdn_step_anchor: bool = False
 
 
@@ -608,7 +642,6 @@ def _allocate_layer_verify_state(
     )
     ple = None
     moe = None
-    moe_input = None
     try:
         ple = None if layer.ple is None else layer.ple.allocate_rows_state(rows)
         moe = Qwen38TTNNMoE(
@@ -621,20 +654,9 @@ def _allocate_layer_verify_state(
             synchronization_policy=layer.mlp.synchronization_policy,
             admitted_rows=SUPPORTED_ROWS if moe_rows in SUPPORTED_ROWS else (moe_rows,),
         )
-        if moe_rows != CHUNK_ROWS:
-            moe_input = _allocate_hidden_sharded_zeros(
-                layer.mlp.mesh_device,
-                layer.mlp.mesh_contract,
-                (1, 1, moe_rows, LOCAL_HIDDEN_SIZE),
-                label=f"layer {layer.layer_index} verify MoE input",
-            )
-        return Qwen38TTNNVerifyLayerState(
-            layer.namespace, layer.layer_index, rows, attention, ple, moe, moe_input, gdn_step_anchor
-        )
+        return Qwen38TTNNVerifyLayerState(layer.namespace, layer.layer_index, rows, attention, ple, moe, gdn_step_anchor)
     except BaseException as error:
         actions: list[tuple[str, Callable[[], Any]]] = []
-        if moe_input is not None:
-            actions.append(("verify MoE input", lambda: _deallocate(moe_input)))
         if moe is not None:
             actions.append(("verify MoE buffers", moe.release_owned_buffers))
         if ple is not None:
@@ -653,8 +675,6 @@ def _release_layer_attention(layer: Qwen38TTNNDecoderLayer, attention) -> None:
 
 def _release_layer_verify_state(layer: Qwen38TTNNDecoderLayer, state: Qwen38TTNNVerifyLayerState) -> None:
     actions: list[tuple[str, Callable[[], Any]]] = [("verify MoE buffers", state.moe.release_owned_buffers)]
-    if state.moe_input is not None:
-        actions.append(("verify MoE input", lambda: _deallocate(state.moe_input)))
     if state.ple is not None:
         actions.append(("PLE rows state", state.ple.deallocate))
     actions.append(("verify attention state", lambda: _release_layer_attention(layer, state.attention)))
@@ -682,8 +702,6 @@ def _validate_layer_verify_state(
         raise ValueError(
             f"verify MoE must be a rows-{moe_rows} instance over this layer's weights, got rows-{state.moe.rows}"
         )
-    if (state.moe_input is None) != (state.moe.rows == CHUNK_ROWS):
-        raise ValueError("verify MoE input slice must be present exactly when the MoE takes fewer than 32 rows")
     if state.gdn_step_anchor is not gdn_step_anchor:
         raise ValueError(
             f"layer {layer.layer_index} verify state gdn_step_anchor is {state.gdn_step_anchor}, expected {gdn_step_anchor}"
@@ -1246,31 +1264,24 @@ def _forward_layer_verify(
     # residual_owner owns the buffer the GR state's residual reads (the PLE layer's pad result is a view of it).
     _deallocate(attention_owner, residual_owner, attention_gr_state.injection)
 
-    # the read also fills the MoE's hidden all-gather of its input rows (the slice below copies the block's first
-    # moe_rows rows unchanged; the gathered tile's padding rows are the block's, see rekey_gathered)
-    gather_rows = None if layer_verify.moe_input is None else int(layer_verify.moe_input.shape[2])
+    # the read also fills the MoE's hidden all-gather of its input rows (the MoE input is a view of the block's first
+    # moe_rows rows at the block's address, so the gathered entry serves it as it is)
+    moe_rows = layer_verify.moe.rows
+    gather_rows = None if moe_rows == CHUNK_ROWS else moe_rows
     with fused_program.live_rows_hint(layer_verify.rows), fused_gr_read.gather_into(layer_verify.moe, gather_rows):
         mlp_input, mlp_gr_state = layer.mlp_gr.read_rows(residual, flat_views=True)
-    if layer_verify.moe_input is None:
+    if moe_rows == CHUNK_ROWS:
         moe_input = mlp_input
-    else:
-        moe_rows = layer_verify.moe.rows
-        landed = ttnn.slice(
-            mlp_input, (0, 0, 0, 0), (1, 1, moe_rows, LOCAL_HIDDEN_SIZE), output_tensor=layer_verify.moe_input
-        )
-        if landed is not None and _tensor_key(landed) != _tensor_key(layer_verify.moe_input):
-            raise RuntimeError("verify MoE input slice did not land in its persistent buffer")
-        moe_input = layer_verify.moe_input
-        moe_input.update_tensor_topology(mlp_input.tensor_topology())
-        fused_gr_read.rekey_gathered(mlp_input, moe_input)
+    else:  # under the live-rows hint the block's rows [moe_rows, 32) are zero: the view is the old slice bitwise
+        moe_input = _moe_rows_view(mlp_input, moe_rows, label="verify MoE input rows")
     with layer.expert_streamer.layer(layer.layer_index, namespace=layer.namespace.value) as packed_experts:
         if not isinstance(packed_experts, tuple) or len(packed_experts) != 2:
             raise RuntimeError("BF4 streamer must yield exactly (packed_w0_w1, packed_w2)")
         mlp_result = layer_verify.moe.forward(moe_input, packed_experts[0], packed_experts[1])
     _deallocate(mlp_input)
     moe_hidden = mlp_result.hidden_sharded
-    if layer_verify.moe_input is not None:
-        moe_hidden = _pad_rows(moe_hidden, layer_verify.moe.rows, label="verify MoE output rows")
+    if moe_rows != CHUNK_ROWS:  # its padding rows are zero over the view input's: the view is the old pad bitwise
+        moe_hidden = _block_rows_view(moe_hidden, moe_rows, label="verify MoE output rows")
     if _shape(moe_hidden) != BLOCK_ROWS_SHAPE:
         raise RuntimeError(f"verify MoE output has shape {_shape(moe_hidden)}, expected {BLOCK_ROWS_SHAPE}")
     with fused_program.live_rows_hint(layer_verify.rows):  # the tile's live rows (GR SFPU ops skip the padding)
@@ -3129,13 +3140,7 @@ def allocate_draft_state(model: Qwen38TTNNTextModel, verify: Qwen38TTNNVerifySta
             mesh_device, mesh_contract, verify.qsa_chunk_constants, rows=1
         )
         actions.append(("draft QSA constants", qsa_constants.deallocate))
-        moe_input = _allocate_hidden_sharded_zeros(
-            mesh_device, mesh_contract, (1, 1, 1, LOCAL_HIDDEN_SIZE), label="draft MoE input"
-        )
-        actions.append(("draft MoE input", lambda: _deallocate(moe_input)))
-        layer_state = Qwen38TTNNVerifyLayerState(
-            layer.namespace, layer.layer_index, 1, qsa_state, None, layer.mlp, moe_input
-        )
+        layer_state = Qwen38TTNNVerifyLayerState(layer.namespace, layer.layer_index, 1, qsa_state, None, layer.mlp)
         zero_accept = _upload_replicated(
             mesh_device,
             mesh_contract,
@@ -3203,7 +3208,6 @@ def release_draft_state(model: Qwen38TTNNTextModel, verify: Qwen38TTNNVerifyStat
             ("draft sentinel rest", lambda: _deallocate(draft.sentinel_rest)),
             ("draft advance selectors", draft.advance_selectors.deallocate),
             ("draft zero accept", lambda: _deallocate(draft.zero_accept)),
-            ("draft MoE input", lambda: _deallocate(draft.layer_state.moe_input)),
             ("draft QSA constants", draft.qsa_constants.deallocate),
             ("draft QSA state", lambda: layer.attention.release_verify_state(draft.qsa_state)),
         ],

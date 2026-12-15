@@ -57,10 +57,11 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.mtp_v2 import (
     RESIDUAL_ROWS_SHAPE,
     Qwen38TTNNAcceptResult,
     Qwen38TTNNVerifyOutput,
-    _allocate_hidden_sharded_zeros,
+    _block_rows_view,
     _deallocate,
     _land,
     _lane,
+    _moe_rows_view,
     _pad_rows,
     _resolve_rows,
     _run_cleanup,
@@ -184,10 +185,10 @@ class Qwen38TTNNBatchLane:
 
 @dataclass(frozen=True)
 class Qwen38TTNNBatchLayer:
-    """A layer's batched MoE: the instance of ``rows`` rows and its persistent input slice."""
+    """A layer's batched MoE: the instance of ``rows`` rows (its input is a view of the tile's first rows,
+    ``mtp_v2._moe_rows_view``)."""
 
     moe: Qwen38TTNNMoE
-    moe_input: Any
     rows: int
 
 
@@ -245,7 +246,7 @@ class Qwen38TTNNMTPBatchState:
         return (self.sampler_rows, self.draft_rows, self.wide_row)
 
 
-def _make_batch_moe(layer, rows: int, *, label: str) -> Qwen38TTNNBatchLayer:
+def _make_batch_moe(layer, rows: int) -> Qwen38TTNNBatchLayer:
     mlp = layer.mlp
     moe = Qwen38TTNNMoE(
         mlp.mesh_device,
@@ -257,16 +258,7 @@ def _make_batch_moe(layer, rows: int, *, label: str) -> Qwen38TTNNBatchLayer:
         synchronization_policy=mlp.synchronization_policy,
         admitted_rows=SUPPORTED_ROWS if rows in SUPPORTED_ROWS else (rows,),
     )
-    try:
-        moe_input = None
-        if rows != CHUNK_ROWS:
-            moe_input = _allocate_hidden_sharded_zeros(
-                mlp.mesh_device, mlp.mesh_contract, (1, 1, rows, LOCAL_HIDDEN_SIZE), label=label
-            )
-        return Qwen38TTNNBatchLayer(moe, moe_input, rows)
-    except BaseException:
-        moe.release_owned_buffers()
-        raise
+    return Qwen38TTNNBatchLayer(moe, rows)
 
 
 def allocate_batch_state(
@@ -305,12 +297,12 @@ def allocate_batch_state(
             batch_lanes.append(Qwen38TTNNBatchLane(index, state, verify, draft, view, arange_col))
         layers = []
         for layer in model.layers[:BACKBONE_LAYERS]:
-            made = _make_batch_moe(layer, total, label=f"layer {layer.layer_index} batch MoE input")
+            made = _make_batch_moe(layer, total)
             actions.append((f"layer {layer.layer_index} batch MoE", lambda m=made: _release_batch_moe(m)))
             layers.append(made)
-        alignment_moe = _make_batch_moe(alignment_layer, total, label="alignment batch MoE input")
+        alignment_moe = _make_batch_moe(alignment_layer, total)
         actions.append(("alignment batch MoE", lambda: _release_batch_moe(alignment_moe)))
-        draft_moe = _make_batch_moe(alignment_layer, len(lanes), label="draft batch MoE input")
+        draft_moe = _make_batch_moe(alignment_layer, len(lanes))
         actions.append(("draft batch MoE", lambda: _release_batch_moe(draft_moe)))
         verify_moves = Qwen38TTNNBatchMoves.build(mesh_device, mesh_contract, lanes=len(lanes), rows=rows)
         actions.append(("verify moves", verify_moves.deallocate))
@@ -403,8 +395,6 @@ def allocate_batch_state(
 
 
 def _release_batch_moe(layer: Qwen38TTNNBatchLayer) -> None:
-    if layer.moe_input is not None:
-        _deallocate(layer.moe_input)
     layer.moe.release_owned_buffers()
 
 
@@ -710,29 +700,23 @@ def _forward_layer_batch(
         residual = layer.attention_gr.write_rows(attention_hidden, attention_gr_state)
     _deallocate(attention_hidden, residual_owner, attention_gr_state.injection)
 
-    # the read also fills the MoE's hidden all-gather of its input rows (as the verify layer's: rekey_gathered)
-    gather_rows = None if moe.moe_input is None else int(moe.moe_input.shape[2])
+    # the read also fills the MoE's hidden all-gather of its input rows (as the verify layer's: the MoE input is a
+    # view at the block's address)
+    gather_rows = None if moe.rows == CHUNK_ROWS else moe.rows
     with fused_program.live_rows_hint(moe.rows), fused_gr_read.gather_into(moe.moe, gather_rows):
         mlp_input, mlp_gr_state = layer.mlp_gr.read_rows(residual, flat_views=True)
-    if moe.moe_input is None:
+    if moe.rows == CHUNK_ROWS:
         moe_input = mlp_input
-    else:
-        landed = ttnn.slice(
-            mlp_input, (0, 0, 0, 0), (1, 1, moe.rows, LOCAL_HIDDEN_SIZE), output_tensor=moe.moe_input
-        )
-        if landed is not None and _tensor_key(landed) != _tensor_key(moe.moe_input):
-            raise RuntimeError("batch MoE input slice did not land in its persistent buffer")
-        moe_input = moe.moe_input
-        moe_input.update_tensor_topology(mlp_input.tensor_topology())
-        fused_gr_read.rekey_gathered(mlp_input, moe_input)
+    else:  # under the live-rows hint the tile's rows [moe.rows, 32) are zero: the view is the old slice bitwise
+        moe_input = _moe_rows_view(mlp_input, moe.rows, label="batch MoE input rows")
     with layer.expert_streamer.layer(layer.layer_index, namespace=layer.namespace.value) as packed_experts:
         if not isinstance(packed_experts, tuple) or len(packed_experts) != 2:
             raise RuntimeError("BF4 streamer must yield exactly (packed_w0_w1, packed_w2)")
         mlp_result = moe.moe.forward(moe_input, packed_experts[0], packed_experts[1])
     _deallocate(mlp_input)
     moe_hidden = mlp_result.hidden_sharded
-    if moe.moe_input is not None:
-        moe_hidden = _pad_rows(moe_hidden, moe.rows, label="batch MoE output rows")
+    if moe.rows != CHUNK_ROWS:  # its padding rows are zero over the view input's: the view is the old pad bitwise
+        moe_hidden = _block_rows_view(moe_hidden, moe.rows, label="batch MoE output rows")
     if _shape(moe_hidden) != BLOCK_ROWS_SHAPE:
         raise RuntimeError(f"batch MoE output has shape {_shape(moe_hidden)}, expected {BLOCK_ROWS_SHAPE}")
     with fused_program.live_rows_hint(moe.rows):  # the tile's live rows (GR SFPU ops skip the padding)

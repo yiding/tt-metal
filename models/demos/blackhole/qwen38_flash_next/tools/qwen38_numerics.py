@@ -992,7 +992,9 @@ FIX_SETS = {
 }
 
 
-_DEFAULT_PASS_COSTS: dict[int, Any] = {}
+# id(runner) -> (runner, its pass costs at the first fix set): the entry holds its runner (``is`` on lookup), so a
+# later runner at a freed runner's id never gets the old one's costs.
+_DEFAULT_PASS_COSTS: dict[int, tuple[Any, Any]] = {}
 
 
 def apply_fix_set(name: str, chain=None) -> None:
@@ -1009,7 +1011,10 @@ def apply_fix_set(name: str, chain=None) -> None:
     if pad is not None:
         if runner is None or not hasattr(runner, "pass_costs"):
             raise SystemExit(f"fix set {name} needs the streamed prefill (--streamed)")
-        default = _DEFAULT_PASS_COSTS.setdefault(id(runner), runner.pass_costs)
+        entry = _DEFAULT_PASS_COSTS.get(id(runner))
+        if entry is None or entry[0] is not runner:
+            entry = _DEFAULT_PASS_COSTS[id(runner)] = (runner, runner.pass_costs)
+        default = entry[1]
         if pad and default is None:
             raise SystemExit("the chain's streamed prefill has no pass costs (padding disabled at open)")
         runner.pass_costs = default if pad else None

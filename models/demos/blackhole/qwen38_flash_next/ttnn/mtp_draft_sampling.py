@@ -293,14 +293,22 @@ def _upload(mesh_device, host: torch.Tensor, dtype, layout=ttnn.ROW_MAJOR_LAYOUT
 
 # One sampler history (sampler_tail's per-row presence bits, an L1 shard on core (0, 0)) per mesh, shared by every
 # draft sampler: draft sampling takes no presence penalty, so nothing reads the bits the kernel sets.
+# ``id(mesh) -> [mesh, history, count]``: the entry holds its mesh, so the mesh's id is not reused while the entry
+# lives, and it is returned only to that mesh object (``is``), as fused/'s ``MeshCache``. A bare ``id(mesh)`` key
+# would hand a later mesh at a freed mesh's id (a test process opens one per test; a sampler left unreleased keeps
+# the count up) the old device's L1 history, which the new device never reserved.
 _SHARED_HISTORY: dict[int, list[Any]] = {}
+
+
+def _history_entry(mesh_device) -> list[Any] | None:
+    entry = _SHARED_HISTORY.get(id(mesh_device))
+    return entry if entry is not None and entry[0] is mesh_device else None
 
 
 def _acquire_history(mesh_device):
     from models.demos.blackhole.qwen38_flash_next.ttnn.fused import sampler_tail
 
-    key = id(mesh_device)
-    entry = _SHARED_HISTORY.get(key)
+    entry = _history_entry(mesh_device)
     if entry is None:
         history = _upload(
             mesh_device,
@@ -308,20 +316,19 @@ def _acquire_history(mesh_device):
             ttnn.uint32,
             memory_config=sampler_tail.Qwen38TTNNSamplerTailConstants.history_memory_config(1),
         )
-        entry = _SHARED_HISTORY[key] = [history, 0]
-    entry[1] += 1
-    return entry[0]
+        entry = _SHARED_HISTORY[id(mesh_device)] = [mesh_device, history, 0]
+    entry[2] += 1
+    return entry[1]
 
 
 def _release_history(mesh_device) -> None:
-    key = id(mesh_device)
-    entry = _SHARED_HISTORY.get(key)
+    entry = _history_entry(mesh_device)
     if entry is None:
         return
-    entry[1] -= 1
-    if entry[1] <= 0:
-        ttnn.deallocate(entry[0])
-        del _SHARED_HISTORY[key]
+    entry[2] -= 1
+    if entry[2] <= 0:
+        ttnn.deallocate(entry[1])
+        del _SHARED_HISTORY[id(mesh_device)]
 
 
 @dataclass

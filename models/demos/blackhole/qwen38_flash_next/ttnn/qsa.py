@@ -4352,6 +4352,9 @@ class Qwen38TTNNQSA:
     # Per-token rows shared by every layer of one mesh: the natural-order
     # sparse row and the template masks depend only on host ints, so the first
     # layer at a position builds them and the other eleven reuse the tensor.
+    # Keyed by ``(id(mesh), *key)``; each entry holds its mesh (``_SharedRow.mesh_device``), so the id is not reused
+    # while the entry lives, and an entry is used only by the mesh object that stored it (``is``, as fused/'s
+    # ``MeshCache``).
     _shared_rows: dict[tuple, _SharedRow] = {}
 
     def _shared_row(self, key: tuple, build):
@@ -4359,7 +4362,7 @@ class Qwen38TTNNQSA:
 
         full_key = (id(self.mesh_device), *key)
         entry = self._shared_rows.get(full_key)
-        if entry is None:
+        if entry is None or entry.mesh_device is not self.mesh_device:
             entry = self._shared_rows[full_key] = _SharedRow(self.mesh_device, build(), retained=False)
         if self._trace_input_retention_active and not entry.retained:
             entry.retained = True
@@ -4372,7 +4375,9 @@ class Qwen38TTNNQSA:
         """Release this mesh's eager rows beyond the ``keep`` most recent; retained rows stay."""
 
         eager = [
-            key for key, entry in self._shared_rows.items() if key[0] == id(self.mesh_device) and not entry.retained
+            key
+            for key, entry in self._shared_rows.items()
+            if key[0] == id(self.mesh_device) and entry.mesh_device is self.mesh_device and not entry.retained
         ]
         for key in eager[: max(0, len(eager) - keep)]:
             ttnn.deallocate(self._shared_rows.pop(key).tensor)

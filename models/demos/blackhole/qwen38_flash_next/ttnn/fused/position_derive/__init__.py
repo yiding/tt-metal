@@ -83,7 +83,7 @@ LANES_RUNTIME_ARGS = (
 )
 LANES_QSA_OUTPUTS = LANES_RUNTIME_ARGS[7:12] + ("topk_valid_length",)  # the fused QSA lane body's position inputs
 LANES_OUTPUT_ARGS = LANES_RUNTIME_ARGS[7:18] + ("topk_valid_length",)
-_TEMPLATES: dict[tuple[int, int], tuple] = {}
+_TEMPLATES = fp.MeshCache()
 
 
 def mask_staging_bytes(blocks: int) -> int:
@@ -159,8 +159,8 @@ def prepare(mesh, blocks: int):
 
     import torch
 
-    key = (id(mesh), blocks)
-    if key not in _TEMPLATES:
+    cached = _TEMPLATES.get(mesh, blocks)
+    if cached is None:
         qsa = _qsa()
         slots = qsa.SPARSE_INDEX_CAPACITY
         bf16_row = torch.cat([torch.zeros(blocks), torch.full((blocks,), qsa.INDEXER_MASK_VALUE)]).to(torch.bfloat16)
@@ -172,12 +172,13 @@ def prepare(mesh, blocks: int):
         upload = lambda host, dtype, layout: ttnn.from_torch(
             host, dtype=dtype, layout=layout, device=mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG
         )
-        _TEMPLATES[key] = (
+        value = (
             upload(bf16_row.reshape(1, 1, 1, 2 * blocks), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT),
             upload(u32_row.reshape(1, 1, 1, 2 * slots), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT),
             upload(tiles.reshape(1, 1, TILE, 2 * TILE), ttnn.bfloat16, ttnn.TILE_LAYOUT),
         )
-    return _TEMPLATES[key]
+        cached = _TEMPLATES.put(mesh, value, blocks)
+    return cached
 
 
 def _expect(tensor, shape, dtype, layout, label):
@@ -404,7 +405,7 @@ def derive_lanes_composed(model, state):
     )
 
 
-_COMPOSED_CONSTANTS: dict[tuple[int, int], tuple] = {}
+_COMPOSED_CONSTANTS = fp.MeshCache()
 
 
 def composed_constants(mesh, blocks: int):
@@ -414,8 +415,8 @@ def composed_constants(mesh, blocks: int):
 
     import torch
 
-    key = (id(mesh), blocks)
-    if key not in _COMPOSED_CONSTANTS:
+    cached = _COMPOSED_CONSTANTS.get(mesh, blocks)
+    if cached is None:
         qsa, contracts = _qsa(), _contracts()
         dram = ttnn.DRAM_MEMORY_CONFIG
 
@@ -423,7 +424,7 @@ def composed_constants(mesh, blocks: int):
             return ttnn.from_torch(host, dtype=ttnn.uint32, layout=layout, device=mesh, memory_config=dram)
 
         slots = qsa.SPARSE_INDEX_CAPACITY
-        _COMPOSED_CONSTANTS[key] = (
+        value = (
             u32(torch.ones(1, 1, 1, TILE, dtype=torch.int64)),
             u32(torch.full((1, 1, 1, TILE), contracts.BLOCK_START_LANE_MASK, dtype=torch.int64)),
             SimpleNamespace(
@@ -435,7 +436,8 @@ def composed_constants(mesh, blocks: int):
                 high27_mask=u32(torch.full((1, 1, 1, 1), qsa.KV_BLOCK_START_MASK, dtype=torch.int64)),
             ),
         )
-    return _COMPOSED_CONSTANTS[key]
+        cached = _COMPOSED_CONSTANTS.put(mesh, value, blocks)
+    return cached
 
 
 def position_derive_composed(

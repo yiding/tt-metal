@@ -69,7 +69,7 @@ CB_IN0, CB_IN1, CB_INTERM, CB_OUT = 8, 9, 10, 11
 UNTILIZE_CB = 0  # the stock interleaved reader and writer_rows.cpp pin cb 0
 TOPK_SEMAPHORES = 5  # ids reserved for G1 (the multi-core top-k's one semaphore, its fallback's four more)
 SEM_DOWN = TOPK_SEMAPHORES
-_PLANS: dict[int, "DensePlan"] = {}
+_PLANS = fp.MeshCache()  # DensePlan per mesh
 
 
 @dataclass(frozen=True)
@@ -118,8 +118,8 @@ def plan_for(mesh) -> DensePlan:
     The top-k's rectangle first (the same call the standalone top-k makes), then the down workers as the first free
     shape of ``DOWN_SHAPES`` that is a contiguous NoC rectangle, then the untilize cores."""
 
-    key = id(mesh)
-    if key not in _PLANS:
+    cached = _PLANS.get(mesh)
+    if cached is None:
         topk = placement.free_rectangle(mesh, *rt.RECTANGLE)
         avoid = set(placement.rectangle_cores(placement.range_rect(topk)))
         noc = gr_read.noc_map(mesh)
@@ -136,8 +136,9 @@ def plan_for(mesh) -> DensePlan:
             raise RuntimeError(f"no NoC-contiguous free rectangle of {DOWN_WORKERS} cores for the down linear")
         avoid |= set(placement.rectangle_cores(placement.range_rect(workers)))
         untilize = placement.free_rectangle(mesh, *UNTILIZE_SHAPE, avoid=avoid)
-        _PLANS[key] = DensePlan(topk, workers, _noc_rectangle(noc, placement.range_rect(workers)), untilize)
-    return _PLANS[key]
+        value = DensePlan(topk, workers, _noc_rectangle(noc, placement.range_rect(workers)), untilize)
+        cached = _PLANS.put(mesh, value)
+    return cached
 
 
 def _fidelity_of(compute_kernel_config):

@@ -279,7 +279,7 @@ def norm_jobs(norm_cores: int, split: int = 1) -> list[tuple[str, int, int, int,
     return jobs
 
 
-_LAYOUTS: dict = {}
+_LAYOUTS = fp.MeshCache()
 
 
 def layout(mesh) -> tuple[int, int, int, list[int]]:
@@ -287,8 +287,8 @@ def layout(mesh) -> tuple[int, int, int, list[int]]:
     contiguous (multicast targets; Blackhole's worker columns jump over the DRAM columns), the add columns next, every
     other column normalises."""
 
-    key = id(mesh)
-    if key not in _LAYOUTS:
+    cached = _LAYOUTS.get(mesh)
+    if cached is None:
         grid = mesh.compute_with_storage_grid_size()
         if grid.y != GRID_ROWS:
             raise RuntimeError(f"mtp_mixer P2 wants a {GRID_ROWS}-row grid, got {grid.x}x{grid.y}")
@@ -309,8 +309,8 @@ def layout(mesh) -> tuple[int, int, int, list[int]]:
         add_x = free[0]
         if free[1] != add_x + 1:
             raise RuntimeError(f"mtp_mixer P2: add columns {free[:2]} are not adjacent")
-        _LAYOUTS[key] = (rects[0], rects[1], add_x, free[ADD_WIDTH:])
-    return _LAYOUTS[key]
+        cached = _LAYOUTS.put(mesh, (rects[0], rects[1], add_x, free[ADD_WIDTH:]))
+    return cached
 
 
 def _noc(mesh, x: int, y: int) -> tuple[int, int]:

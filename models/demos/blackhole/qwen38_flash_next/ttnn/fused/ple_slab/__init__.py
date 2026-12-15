@@ -52,7 +52,7 @@ KERNELS = {
     name: fp.kernel_source(NAME, f"{name}.cpp")
     for name in ("gate_reader", "gate_compute", "gate_writer", "conv_reader", "conv_compute", "conv_writer")
 }
-_SCALE: dict[int, object] = {}
+_SCALE = fp.MeshCache()
 
 
 def _expect(tensor, shape, dtype, label):
@@ -71,16 +71,17 @@ def slab_rows(tensor) -> int:
 def _scale_tile(mesh):
     """The fp32 tile filled with 2560^-0.5 (binary_ng's scalar operand), replicated, once per mesh."""
 
-    key = id(mesh)
-    if key not in _SCALE:
-        _SCALE[key] = ttnn.from_torch(
+    cached = _SCALE.get(mesh)
+    if cached is None:
+        value = ttnn.from_torch(
             torch.full((1, 1, fp.TILE, fp.TILE), GATE_SCALE, dtype=torch.float32),
             dtype=FP32,
             layout=ttnn.TILE_LAYOUT,
             device=mesh,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
-    return _SCALE[key]
+        cached = _SCALE.put(mesh, value)
+    return cached
 
 
 def gate(key_global, query_global, value):

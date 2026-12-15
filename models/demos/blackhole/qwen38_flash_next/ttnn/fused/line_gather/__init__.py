@@ -36,7 +36,7 @@ SCRATCH_PACKETS = 32  # packets of scratch per transport core (at least two read
 READY_SEM = 4  # first of the per-group ready semaphore ids on the transport cores (the producers raise group g's)
 MAX_GROUPS = 12  # ids READY_SEM .. 15; the fabric connection takes two of the free ids below
 CONSUMER_SEM_NONE = 0
-_SEMAPHORES: dict = {}
+_SEMAPHORES = fp.MeshCache()
 
 
 class GatherSemaphores:
@@ -50,10 +50,8 @@ class GatherSemaphores:
 
 
 def semaphores(mesh) -> GatherSemaphores:
-    key = id(mesh)
-    if key not in _SEMAPHORES:
-        _SEMAPHORES[key] = GatherSemaphores(mesh)
-    return _SEMAPHORES[key]
+    cached = _SEMAPHORES.get(mesh)
+    return cached if cached is not None else _SEMAPHORES.put(mesh, GatherSemaphores(mesh))
 
 
 def core_set(cores) -> ttnn.CoreRangeSet:
@@ -217,7 +215,7 @@ def gather(
 # ``setup_fabric_connection`` adds are taken once from a real build of that rank (they depend on the cores and the
 # program's own semaphores only, never on an address).
 
-_MESH_PLANS: dict = {}
+_MESH_PLANS = fp.MeshCache()
 mesh_plan_stats = {"built": 0, "hits": 0}
 
 
@@ -251,8 +249,7 @@ def launch_mesh(key: tuple, build, tensors, *, io=None):
     ranks = line(mesh).ranks()
     mode = fp.plans_mode()
     mesh_program = ttnn.MeshProgramDescriptor()
-    full_key = (id(mesh), *key)
-    plans = _MESH_PLANS.get(full_key) if mode != "off" else None
+    plans = _MESH_PLANS.get(mesh, *key) if mode != "off" else None
     if plans is None:
         plans = []
         for rank, _ in enumerate(ranks):
@@ -273,7 +270,7 @@ def launch_mesh(key: tuple, build, tensors, *, io=None):
         if mode != "off":
             if len(_MESH_PLANS) >= fp.PLANS_MAX:
                 _MESH_PLANS.clear()
-            _MESH_PLANS[full_key] = plans
+            _MESH_PLANS.put(mesh, plans, *key)
             mesh_plan_stats["built"] += 1
     else:
         mesh_plan_stats["hits"] += 1

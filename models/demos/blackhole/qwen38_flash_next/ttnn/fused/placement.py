@@ -15,6 +15,7 @@ from typing import Callable, Iterable
 import ttnn
 from models.demos.blackhole.qwen38_flash_next.config import DIMS
 from models.demos.blackhole.qwen38_flash_next.ttnn import grids
+from models.demos.blackhole.qwen38_flash_next.ttnn.fused.program import MeshCache
 
 Core = tuple[int, int]
 Rect = tuple[int, int, int, int]  # x0, y0, x1, y1 inclusive
@@ -22,7 +23,7 @@ Rect = tuple[int, int, int, int]  # x0, y0, x1, y1 inclusive
 # the decode linears' activation shard (grids.MOE_STORAGE_CORES: (0..4, 0) for the first model)
 STORAGE_CORES: tuple[Core, ...] = tuple((x, 0) for x in range(grids.MOE_STORAGE_CORES))
 HIDDEN = DIMS.hidden_size
-_RESERVED: dict[int, frozenset[Core]] = {}
+_RESERVED = MeshCache()  # frozenset[Core] per mesh
 
 
 def rectangle_cores(rect: Rect) -> list[Core]:
@@ -80,8 +81,8 @@ def drain_core(mesh) -> ttnn.CoreCoord:
 def reserved_cores(mesh) -> frozenset[Core]:
     """The reserved cores of every device in the mesh; memoized per mesh, so call before a trace capture."""
 
-    key = id(mesh)
-    if key not in _RESERVED:
+    cached = _RESERVED.get(mesh)
+    if cached is None:
         from ..decode_matmul import mesh_dram_bank_worker_signatures
 
         cores: set[Core] = set(STORAGE_CORES)
@@ -89,8 +90,8 @@ def reserved_cores(mesh) -> frozenset[Core]:
             cores.update(signature)
         drain = drain_core(mesh)
         cores.add((int(drain.x), int(drain.y)))
-        _RESERVED[key] = frozenset(cores)
-    return _RESERVED[key]
+        cached = _RESERVED.put(mesh, frozenset(cores))
+    return cached
 
 
 def free_rectangle(

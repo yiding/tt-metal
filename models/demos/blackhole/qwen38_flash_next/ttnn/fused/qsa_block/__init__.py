@@ -254,16 +254,16 @@ _INDEX_TAIL_CBS = (
 CB_RINGC, CB_RINGW = 12, 13
 CB_POS_R, CB_POS_W, CB_POSCR, CB_POSCW, POS_PAGE = 32, 33, 34, 35, 128
 POSC_BYTES = 128 + fp.ROWS_MAX * TILE_BF16  # read_positions scratch: the block-start row + one hit tile per lane
-_NOC_COORDS: dict[int, dict[tuple[int, int], tuple[int, int]]] = {}
+_NOC_COORDS = fp.MeshCache()
 
 
 def noc_coords(mesh, cores) -> dict[tuple[int, int], tuple[int, int]]:
     """Logical core -> NoC-0 (x, y), read once per mesh by the probe kernel; every device of the mesh must agree."""
 
-    key = id(mesh)
     wanted = {(c.x, c.y) for c in cores}
-    if key in _NOC_COORDS and wanted <= set(_NOC_COORDS[key]):
-        return _NOC_COORDS[key]
+    cached = _NOC_COORDS.get(mesh)
+    if cached is not None and wanted <= set(cached):
+        return cached
     grid = mesh.compute_with_storage_grid_size()
     probed = [ttnn.CoreCoord(x, y) for x in range(grid.x) for y in range(grid.y)]
     out = fp.allocate((1, 1, fp.TILE, fp.TILE * len(probed)), ttnn.uint32, ttnn.TILE_LAYOUT, mesh)
@@ -283,8 +283,8 @@ def noc_coords(mesh, cores) -> dict[tuple[int, int], tuple[int, int]]:
         if not (words[:, :2] == per_device[0][:, :2]).all():
             raise RuntimeError("the devices of the mesh disagree on their logical-to-NoC map")
     words = per_device[0]
-    _NOC_COORDS[key] = {(c.x, c.y): (int(words[i, 0]), int(words[i, 1])) for i, c in enumerate(probed)}
-    return _NOC_COORDS[key]
+    value = {(c.x, c.y): (int(words[i, 0]), int(words[i, 1])) for i, c in enumerate(probed)}
+    return _NOC_COORDS.put(mesh, value)
 
 
 def _lane_cores(rows: int, first_row: int, row_stride: int = 1) -> list:
@@ -1029,24 +1029,25 @@ def main_tail(
     return fp.run_program(io, fp.program_descriptor(kernels, cbs=cbs, semaphores=semaphores))
 
 
-_ZERO_HALVES: dict[int, object] = {}
+_ZERO_HALVES = fp.MeshCache()
 
 
 def _zero_value_half(mesh):
     """One local K/V group's zero head-dim block [1, GROUP_HEADS, 1, 256] (the module's ``zero_value_half``)."""
 
-    key = id(mesh)
-    if key not in _ZERO_HALVES:
+    cached = _ZERO_HALVES.get(mesh)
+    if cached is None:
         import torch
 
-        _ZERO_HALVES[key] = ttnn.from_torch(
+        value = ttnn.from_torch(
             torch.zeros(1, GROUP_HEADS, 1, HEAD_DIM, dtype=torch.bfloat16),
             dtype=BF16,
             layout=ttnn.TILE_LAYOUT,
             device=mesh,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
-    return _ZERO_HALVES[key]
+        cached = _ZERO_HALVES.put(mesh, value)
+    return cached
 
 
 def _split_heads_composed(flat, heads: int, width: int, rows: int):

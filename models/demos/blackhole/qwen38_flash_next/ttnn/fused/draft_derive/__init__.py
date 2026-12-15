@@ -59,8 +59,8 @@ OUTPUTS = (
 VERIFY_EXTRA = ("kv_block_start_next", "block_index_next")
 # the verify form writes no position (its inputs reference the lane's own scalar)
 VERIFY_OUTPUTS = tuple(name for name in OUTPUTS if name != "position") + VERIFY_EXTRA
-_POOL_TILES: dict[tuple, Any] = {}
-_ZERO_SHIFT: dict[int, Any] = {}
+_POOL_TILES = fp.MeshCache()
+_ZERO_SHIFT = fp.MeshCache()
 
 
 def _qsa():
@@ -110,9 +110,9 @@ def pool_select_tiles(mesh, rows: int, blocks: int):
 
     import torch
 
-    key = (id(mesh), rows, blocks)
-    if key not in _POOL_TILES:
-        _POOL_TILES[key] = ttnn.from_torch(
+    cached = _POOL_TILES.get(mesh, rows, blocks)
+    if cached is None:
+        value = ttnn.from_torch(
             pool_select_host(rows, blocks).to(torch.bfloat16),
             dtype=ttnn.bfloat16,
             layout=ttnn.TILE_LAYOUT,
@@ -120,7 +120,8 @@ def pool_select_tiles(mesh, rows: int, blocks: int):
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
             mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
         )
-    return _POOL_TILES[key]
+        cached = _POOL_TILES.put(mesh, value, rows, blocks)
+    return cached
 
 
 def zero_shift(mesh):
@@ -128,8 +129,9 @@ def zero_shift(mesh):
 
     import torch
 
-    if id(mesh) not in _ZERO_SHIFT:
-        _ZERO_SHIFT[id(mesh)] = ttnn.from_torch(
+    cached = _ZERO_SHIFT.get(mesh)
+    if cached is None:
+        value = ttnn.from_torch(
             torch.zeros((1, 1, 1, 1), dtype=torch.int64).to(torch.uint32),
             dtype=ttnn.uint32,
             layout=ttnn.ROW_MAJOR_LAYOUT,
@@ -137,7 +139,8 @@ def zero_shift(mesh):
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
             mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
         )
-    return _ZERO_SHIFT[id(mesh)]
+        cached = _ZERO_SHIFT.put(mesh, value)
+    return cached
 
 
 def set_spec(blocks: int, *, verify_rows: int | None = None, live: bool = True) -> dict:

@@ -53,8 +53,8 @@ FRONT_STATS_CBS = (
     22,
     23,
 )  # the stats phase's scaler (fp32), x^2 (fp32), stats tile (bf16), transport scratch (bf16)
-_SEMAPHORES: dict[int, "LineSemaphores"] = {}
-_LINES: dict[int, "Line"] = {}
+_SEMAPHORES = fp.MeshCache()  # LineSemaphores per mesh
+_LINES = fp.MeshCache()  # Line per mesh
 
 
 class LineSemaphores:
@@ -78,10 +78,8 @@ class LineSemaphores:
 
 
 def line_semaphores(mesh) -> LineSemaphores:
-    key = id(mesh)
-    if key not in _SEMAPHORES:
-        _SEMAPHORES[key] = LineSemaphores(mesh)
-    return _SEMAPHORES[key]
+    cached = _SEMAPHORES.get(mesh)
+    return cached if cached is not None else _SEMAPHORES.put(mesh, LineSemaphores(mesh))
 
 
 def neighbour_histogram(devices: int) -> Counter:
@@ -138,10 +136,8 @@ class Line:
 
 
 def line(mesh) -> Line:
-    key = id(mesh)
-    if key not in _LINES:
-        _LINES[key] = Line(mesh)
-    return _LINES[key]
+    cached = _LINES.get(mesh)
+    return cached if cached is not None else _LINES.put(mesh, Line(mesh))
 
 
 @dataclass(frozen=True)

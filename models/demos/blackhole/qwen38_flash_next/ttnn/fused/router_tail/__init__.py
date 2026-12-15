@@ -136,25 +136,26 @@ def _rows_of(logits) -> int:
     return rows
 
 
-_INDEX_TEMPLATES: dict[int, object] = {}
-_POSITIONS: dict[int, object] = {}
+_INDEX_TEMPLATES = fp.MeshCache()
+_POSITIONS = fp.MeshCache()
 
 
 def tree_positions(mesh):
     """``[1, 1, 32, EXPERTS]`` uint32 TILE (DRAM): every row ``0 .. EXPERTS - 1``, the composed tree's leaf labels
     (``ttnn.topk``'s ``indices_tensor``); allocated with the index template (before any trace capture)."""
 
-    key = id(mesh)
-    if key not in _POSITIONS:
+    cached = _POSITIONS.get(mesh)
+    if cached is None:
         positions = torch.arange(EXPERTS, dtype=torch.int32).reshape(1, 1, 1, EXPERTS).expand(1, 1, fp.TILE, EXPERTS)
-        _POSITIONS[key] = ttnn.from_torch(
+        value = ttnn.from_torch(
             positions.contiguous(),
             dtype=ttnn.uint32,
             layout=ttnn.TILE_LAYOUT,
             device=mesh,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
-    return _POSITIONS[key]
+        cached = _POSITIONS.put(mesh, value)
+    return cached
 
 
 def router_tail_prepare(mesh):
@@ -162,18 +163,19 @@ def router_tail_prepare(mesh):
 
     One uint32 TILE tensor ``[1, 1, 32, 512]`` in DRAM, allocated once per mesh (call before trace capture)."""
 
-    key = id(mesh)
-    if key not in _INDEX_TEMPLATES:
+    cached = _INDEX_TEMPLATES.get(mesh)
+    if cached is None:
         placement.free_rectangle(mesh, *RECTANGLE)  # the placement's device reads, memoized before any capture
         k = torch.arange(fp.TILE, dtype=torch.int32).reshape(fp.TILE, 1)
         tile_base = (torch.arange(EXPERTS, dtype=torch.int32) // fp.TILE * fp.TILE).reshape(1, EXPERTS)
         template = (tile_base + k).reshape(1, 1, fp.TILE, EXPERTS)
-        _INDEX_TEMPLATES[key] = ttnn.from_torch(
+        value = ttnn.from_torch(
             template, dtype=ttnn.uint32, layout=ttnn.TILE_LAYOUT, device=mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG
         )
+        cached = _INDEX_TEMPLATES.put(mesh, value)
         if TOPK_FIRST:
             tree_positions(mesh)
-    return _INDEX_TEMPLATES[key]
+    return cached
 
 
 def lanes_plan(rows: int, pass_tokens=None) -> list[tuple[int, int]]:

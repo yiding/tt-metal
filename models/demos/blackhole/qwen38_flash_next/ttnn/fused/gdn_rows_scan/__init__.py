@@ -409,18 +409,21 @@ def qk_placement(noc, grid_x: int, grid_y: int, heads: int, qk_heads: int, split
     return None
 
 
-_QK_PLANS: dict = {}
+_QK_PLANS = fp.MeshCache()
+_UNSET = object()
 
 
 def qk_plan(mesh):
     """The process geometry's q/k-core placement on ``mesh`` (cached per mesh, as the NoC map), or None when it does not fit."""
 
     grid = mesh.compute_with_storage_grid_size()
-    key = (id(mesh), HEADS, gdn_step.QK_HEADS)
-    if key not in _QK_PLANS:
+    key = (HEADS, gdn_step.QK_HEADS)
+    cached = _QK_PLANS.get(mesh, *key, default=_UNSET)  # a cached None: the placement does not fit
+    if cached is _UNSET:
         noc = {cell: tuple(xy) for cell, xy in gr_read.noc_map(mesh).items()}
-        _QK_PLANS[key] = qk_placement(noc, grid.x, grid.y, HEADS, gdn_step.QK_HEADS, SPLIT)
-    return _QK_PLANS[key]
+        value = qk_placement(noc, grid.x, grid.y, HEADS, gdn_step.QK_HEADS, SPLIT)
+        cached = _QK_PLANS.put(mesh, value, *key)
+    return cached
 
 
 def run_qk(projected, history, taps, constants, norm, recurrent, prefix, out, plan):

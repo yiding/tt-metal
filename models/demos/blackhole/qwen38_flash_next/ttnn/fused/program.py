@@ -396,7 +396,45 @@ def run_program(io_tensors: Sequence, descriptor, *, meta: FusedProgramMeta | No
 PLANS_ENV = "QWEN38_FUSED_PLANS"  # on (default) | off (build every launch, the uncached path) | check
 PLANS_MAX = 4096
 plan_stats = {"built": 0, "hits": 0, "checked": 0}
-_PLANS: dict = {}
+
+
+class MeshCache:
+    """A per-mesh cache: values stored under a mesh (and optional extra key parts), each entry holding its mesh.
+
+    Keyed by ``id(mesh)``, but an entry is returned only to the mesh object that stored it (``is``), and holding the
+    mesh keeps its id from being reused while the entry lives (ProgramPlan's rule). A bare ``id(mesh)`` key is not
+    enough: once a mesh is freed (a test process opens one per test) a new mesh can get the same id and would be
+    handed the old mesh's values: device tensors, placements or global semaphores whose L1 the new device never
+    reserved."""
+
+    def __init__(self) -> None:
+        self._entries: dict[tuple, tuple] = {}
+
+    def get(self, mesh, *key, default=None):
+        """The value ``mesh`` stored under ``key``, or ``default``."""
+
+        entry = self._entries.get((id(mesh), *key))
+        return entry[1] if entry is not None and entry[0] is mesh else default
+
+    def put(self, mesh, value, *key):
+        """Store ``value`` for ``mesh`` under ``key`` (replacing any entry under the same id) and return it."""
+
+        self._entries[(id(mesh), *key)] = (mesh, value)
+        return value
+
+    def keys(self) -> list[tuple]:
+        """The stored ``(id(mesh), *key)`` keys (diagnostics)."""
+
+        return list(self._entries)
+
+    def clear(self) -> None:
+        self._entries.clear()
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+
+_PLANS = MeshCache()
 _recording: dict | None = None
 
 
@@ -500,7 +538,7 @@ class ProgramPlan:
         if type(template) is not _Template:
             raise TypeError(f"a plan build must return fp.program_descriptor(...), got {type(template).__name__}")
         self.kernels, self.cbs, self.semaphores = template.kernels, template.cbs, template.semaphores
-        self.mesh = mesh  # pins the mesh while its plans live (the key holds its id)
+        self.mesh = mesh  # pins the mesh while its plans live (MeshCache holds it too)
         groups: dict[int, list] = {}
         for kernel in self.kernels:
             entry = recorded.pop(id(kernel), None)
@@ -593,7 +631,7 @@ def launch(key: tuple, build, tensors: Sequence, scalars: Sequence = (), *, io: 
     ``build`` is the program builder (it returns ``fp.program_descriptor(...)``): it may read anything of ``tensors``
     but their addresses, and use ``scalars`` only as runtime-arg words (the plan build passes Slots for both).
     ``key`` must hold everything else the build reads: the caller's name, the integers it branches on and
-    :func:`tensor_key` of every tensor (the mesh's id is added). ``io`` is generic_op's tensor list (default
+    :func:`tensor_key` of every tensor (cached per mesh, :class:`MeshCache`). ``io`` is generic_op's tensor list (default
     ``tensors``); ``meta`` as :func:`run_program`'s."""
 
     io = tensors if io is None else io
@@ -601,12 +639,11 @@ def launch(key: tuple, build, tensors: Sequence, scalars: Sequence = (), *, io: 
     if mode == "off":
         return run_program(io, build(*tensors, *scalars), meta=meta)
     mesh = tensors[0].device()
-    key = (id(mesh), *key)
-    plan = _PLANS.get(key)
+    plan = _PLANS.get(mesh, *key)
     if plan is None:
         if len(_PLANS) >= PLANS_MAX:
             _PLANS.clear()
-        plan = _PLANS[key] = ProgramPlan(build, tensors, len(scalars), mesh=mesh)
+        plan = _PLANS.put(mesh, ProgramPlan(build, tensors, len(scalars), mesh=mesh), *key)
         plan_stats["built"] += 1
     else:
         plan_stats["hits"] += 1
@@ -616,7 +653,7 @@ def launch(key: tuple, build, tensors: Sequence, scalars: Sequence = (), *, io: 
     if mode == "check":
         expected = describe(build(*tensors, *scalars))
         if describe(descriptor) != expected:
-            raise RuntimeError(f"fused plan {key[1:2]}: the cached descriptor differs from a fresh build")
+            raise RuntimeError(f"fused plan {key[:1]}: the cached descriptor differs from a fresh build")
         plan_stats["checked"] += 1
     return run_program(io, descriptor, meta=meta)
 

@@ -51,7 +51,7 @@ MAC_FORM = 0  # 0: the SFPU mac(row, tap, acc) = row * tap + acc; 1: the FPU row
 GATE_COMPUTE = fp.kernel_source(NAME, "gate_compute.cpp")
 GATE_READER = fp.kernel_source(NAME, "gate_reader.cpp")
 GATE_WRITER = fp.kernel_source(NAME, "gate_writer.cpp")
-_CONSTANTS: dict[int, tuple] = {}
+_CONSTANTS = fp.MeshCache()
 
 
 def per_branch_gamma() -> bool:
@@ -84,11 +84,11 @@ def constants(mesh):
     """Per mesh, uploaded once: the fp32 tile filled with 2560^-0.5 (binary_ng's scalar operand) and the bf16 zero
     tile (the repeat's padding rows)."""
 
-    key = id(mesh)
-    if key not in _CONSTANTS:
+    cached = _CONSTANTS.get(mesh)
+    if cached is None:
         scale = torch.full((1, 1, fp.TILE, fp.TILE), GATE_SCALE, dtype=torch.float32)
         zero = torch.zeros(1, 1, fp.TILE, fp.TILE)
-        _CONSTANTS[key] = (
+        value = (
             ttnn.from_torch(
                 scale, dtype=FP32, layout=ttnn.TILE_LAYOUT, device=mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG
             ),
@@ -96,7 +96,8 @@ def constants(mesh):
                 zero, dtype=BF16, layout=ttnn.TILE_LAYOUT, device=mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG
             ),
         )
-    return _CONSTANTS[key]
+        cached = _CONSTANTS.put(mesh, value)
+    return cached
 
 
 def _expect(tensor, shape, dtype, label):

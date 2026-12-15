@@ -73,7 +73,7 @@ MERGE_ARGS = (
     "row_addr",
 )
 RESOLVE_ARGS = ("gathered_addr", "tie_break_addr", "vocab_starts_addr", "zero_tile_addr", "token_row_addr", "into_addr")
-_ZERO_TILES: dict[int, tuple] = {}
+_ZERO_TILES = fp.MeshCache()
 
 
 def _tp_all_gather(tensor, *, dim: int, memory_config):
@@ -95,16 +95,17 @@ def prepare(mesh):
 
     import torch
 
-    key = id(mesh)
-    if key not in _ZERO_TILES:
+    cached = _ZERO_TILES.get(mesh)
+    if cached is None:
         zeros = torch.zeros(1, 1, TILE, TILE)
-        _ZERO_TILES[key] = tuple(
+        value = tuple(
             ttnn.from_torch(
                 zeros, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG
             )
             for dtype in (ttnn.bfloat16, ttnn.float32)
         )
-    return _ZERO_TILES[key]
+        cached = _ZERO_TILES.put(mesh, value)
+    return cached
 
 
 def _one_core(mesh):

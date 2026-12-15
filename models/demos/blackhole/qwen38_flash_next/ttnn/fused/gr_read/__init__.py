@@ -92,7 +92,7 @@ GATE_PIPE_COMPUTE = fp.kernel_source(NAME, "gate_pipe_compute.cpp")
 LOWRANK_HUB_WRITER = fp.kernel_source(NAME, "lowrank_hub_writer.cpp")
 DOWN_RELAY = fp.kernel_source(NAME, "down_relay_compute.cpp")
 DOWN_RELAY_WRITER = fp.kernel_source(NAME, "down_relay_writer.cpp")
-_NOC_MAPS: dict[int, dict[tuple[int, int], tuple[int, int]]] = {}
+_NOC_MAPS = fp.MeshCache()  # logical -> NoC-0 map per mesh
 NONE_CB = 0xFF
 # The chain's DRAM-sharded linears spill the fp32 partial to a CB between K blocks (8 tiles for down+inject, 6 for up
 # at TP4: the linears' in0_block_w) and reload it through SrcA, which rounds it; the kernels reproduce that to stay
@@ -285,8 +285,8 @@ def noc_map(mesh) -> dict[tuple[int, int], tuple[int, int]]:
 
     Every device runs the probe; the maps must agree."""
 
-    key = id(mesh)
-    if key not in _NOC_MAPS:
+    cached = _NOC_MAPS.get(mesh)
+    if cached is None:
         grid = mesh.compute_with_storage_grid_size()
         cores = [ttnn.CoreCoord(x, y) for x in range(grid.x) for y in range(grid.y)]
         out = fp.allocate((1, 1, TILE, TILE * len(cores)), ttnn.uint32, ttnn.TILE_LAYOUT, mesh)
@@ -307,8 +307,8 @@ def noc_map(mesh) -> dict[tuple[int, int], tuple[int, int]]:
         ttnn.deallocate(out)
         if any(m != maps[0] for m in maps[1:]):
             raise NocMapMismatch(f"logical-to-NoC maps differ across the {len(maps)} devices of the mesh")
-        _NOC_MAPS[key] = maps[0]
-    return _NOC_MAPS[key]
+        cached = _NOC_MAPS.put(mesh, maps[0])
+    return cached
 
 
 def _rectangle(mesh, width: int, height: int, *, rows_above: int):

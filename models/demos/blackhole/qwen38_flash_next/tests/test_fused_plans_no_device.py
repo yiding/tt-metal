@@ -399,3 +399,31 @@ def test_plans_mode_no_device(monkeypatch):
     monkeypatch.setenv(fp.PLANS_ENV, "bogus")
     with pytest.raises(ValueError):
         fp.plans_mode()
+
+
+def test_mesh_cache_is_per_mesh_object_no_device():
+    """``fp.MeshCache``: a value is returned only to the mesh object that stored it, even when another mesh's entry
+    sits under its ``id()`` (a freed mesh's id reused by a later one); the entry holds its mesh."""
+
+    import gc
+    import weakref
+
+    cache = fp.MeshCache()
+    first, second = FakeMesh(), FakeMesh()
+    assert cache.get(first) is None and cache.get(first, 3, default="unset") == "unset"
+    assert cache.put(first, "a") == "a" and cache.put(first, "b", 3) == "b"
+    assert cache.get(first) == "a" and cache.get(first, 3) == "b" and cache.get(second) is None
+    cache._entries[(id(second),)] = (first, "stale")  # another mesh's entry under this mesh's id
+    assert cache.get(second) is None
+    assert cache.put(second, "c") == "c" and cache.get(second) == "c"
+
+    held = FakeMesh()
+    ref = weakref.ref(held)
+    cache.put(held, "d")
+    del held
+    gc.collect()
+    assert ref() is not None, "the entry must keep its mesh (and so its id) alive"
+    assert len(cache) == 4
+    cache.clear()
+    gc.collect()
+    assert ref() is None and len(cache) == 0

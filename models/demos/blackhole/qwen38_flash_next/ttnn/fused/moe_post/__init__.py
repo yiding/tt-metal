@@ -257,23 +257,25 @@ def moe_post_composed(pages, scores, indices, owner, shared, *, sigmoid=None, me
     return out
 
 
-_ONES_ROWS: dict[int, object] = {}
+_ONES_ROWS = fp.MeshCache()
 
 
 def _chain_mapping(owner):
     """``1 - owner`` as the chain's ``[1, 512]`` uint16 mapping row, computed on device (no host read, so it can run
     inside a trace capture)."""
 
-    key = id(owner.device())
-    if key not in _ONES_ROWS:
-        _ONES_ROWS[key] = ttnn.from_torch(
+    mesh = owner.device()
+    ones = _ONES_ROWS.get(mesh)
+    if ones is None:
+        value = ttnn.from_torch(
             torch.ones(1, EXPERTS, dtype=torch.int16),
             dtype=U16,
             layout=ttnn.ROW_MAJOR_LAYOUT,
-            device=owner.device(),
+            device=mesh,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
-    return ttnn.subtract(_ONES_ROWS[key], owner, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        ones = _ONES_ROWS.put(mesh, value)
+    return ttnn.subtract(ones, owner, memory_config=ttnn.DRAM_MEMORY_CONFIG)
 
 
 def local_sum_rows(result) -> torch.Tensor:

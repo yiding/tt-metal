@@ -444,11 +444,15 @@ std::vector<DramBankReaderAssignment> get_dram_bank_reader_assignments(
                     // This factory shares one logical reader placement across the mesh, as it
                     // already does for primary readers. Use a representative chip for the hop
                     // heuristic; bank addressing still uses each executing chip's allocator table.
+                    // Score the hops the weight data travels. A read response flows from the bank, which sits next
+                    // to the primary reader, to the candidate, so measure primary -> candidate on the reader's NOC.
+                    // (candidate -> primary is the request direction: on a torus NOC it picks the core just
+                    // upstream of the primary, whose responses then wrap around the whole column or row.)
                     const uint32_t cost = tt::tt_metal::experimental::Device::get_worker_noc_hop_distance(
                         &device,
                         tt::tt_metal::distributed::MeshCoordinate::zero_coordinate(device.shape().dims()),
-                        candidate,
                         primary_workers[bank],
+                        candidate,
                         noc);
                     // Equal-cost candidates use the same endpoint and hop count. Keep the first candidate in ascending
                     // x/y scan order so that the assignment is deterministic without adding a second routing objective.

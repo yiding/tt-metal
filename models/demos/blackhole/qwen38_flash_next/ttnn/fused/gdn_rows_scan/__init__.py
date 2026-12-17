@@ -92,6 +92,10 @@ QK_K_SEM, QK_Q_SEM = 1, 2
 MAX_QK_LANES = 4
 CB_LANEHIST = 32  # lanes 1 .. B-1's history tiles of the conv tile in flight (reader_qk.cpp)
 QK_MERGE_ENV = "QWEN38_GDN_ROWS_SCAN_QK_MERGE"
+# dg12: the q/k form's state hand-off (CB_SNEWC / CB_OUTS) holds three states: the compute hands each new state over
+# as soon as it is packed (compute.cpp `early_handoff`), and a third slot lets the next update run while a slow
+# core's writer still drains the state two rows back (2 slots: +1.1 us per call, 4-5 slots: no further gain)
+QK_HANDOFF_SLOTS = 3
 
 
 def cb_table(rows: int, vbt: int, *, lanes: int = 1) -> tuple[tuple[int, object, int], ...]:
@@ -556,7 +560,7 @@ def run_qk_lanes(projected, histories, taps, constants, norm, recurrents, prefix
         cbs.append(fp.cb_descriptor(CB_LANEHIST, BF16, fp.TILE_BYTES[BF16], (lanes - 1) * HT, every))
     cbs.append(
         ttnn.CBDescriptor(
-            total_size=2 * HT * vbt * fp.TILE_BYTES[FP32],
+            total_size=QK_HANDOFF_SLOTS * HT * vbt * fp.TILE_BYTES[FP32],
             core_ranges=every,
             format_descriptors=[
                 ttnn.CBFormatDescriptor(buffer_index=CB_SNEWC, data_format=FP32, page_size=fp.TILE_BYTES[FP32]),

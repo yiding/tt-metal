@@ -56,6 +56,9 @@ constexpr uint32_t tile_rows = get_named_compile_time_arg_val("tile_rows");
 // transpose, for its writer to send). Each tile's LLK sequence is role 0's (bitwise).
 constexpr uint32_t role = get_named_compile_time_arg_val("role");
 constexpr uint32_t cb_sigz = 28;  // role 1: sigmoid(z) of the own columns (fp32, as cb_sig)
+// dg12 (role 1): each row's new state goes to the writer (cb_outs) as soon as the update has packed it, not when the
+// next row's decay has read it back, so the prefix drain starts ~2 us earlier and no longer waits behind the o row
+constexpr bool early_handoff = role == 1;
 // G4 (named `lanes`, role 1): the value core runs the recurrence of B lanes whose rows sit lane-major in the verify
 // tile (lane u's row r is tile row u * rows + r) one lane after another, each from its own state; the conv, the gates,
 // sigmoid(z) and the gated norm run once over every lane's rows (they are row-wise). 1 elsewhere.
@@ -316,7 +319,7 @@ ALWI void recurrence(uint32_t row, bool first) {
     CircularBuffer(cb_sdec).push_back(block_state_tiles);
     CircularBuffer(cb_sdecc).push_back(block_state_tiles);
     CircularBuffer(src).pop_front(block_state_tiles);
-    if (!first) {
+    if (!early_handoff && !first) {
         // the state after `row` rows, to the writer (same bytes as cb_snewc's front)
         CircularBuffer(cb_outs).push_back(block_state_tiles);
     }
@@ -415,6 +418,11 @@ ALWI void recurrence(uint32_t row, bool first) {
     }
     CircularBuffer(cb_snew).push_back(block_state_tiles);
     CircularBuffer(cb_snewc).push_back(block_state_tiles);
+    if constexpr (early_handoff) {
+        // dg12: the new state to the writer at once (same bytes as cb_snewc's back; the next row's decay only reads
+        // them, and the writer's pop frees the slot for the update two rows on, as before)
+        CircularBuffer(cb_outs).push_back(block_state_tiles);
+    }
     CircularBuffer(cb_sdec).pop_front(block_state_tiles);
     CircularBuffer(cb_sdecc).pop_front(block_state_tiles);
     CircularBuffer(cb_deltab).pop_front(block_tiles);
@@ -746,7 +754,9 @@ ALWI void value_core(uint32_t block) {
             GZONE("e-last");
             CircularBuffer(cb_snewc).wait_front(block_state_tiles);
             CircularBuffer(cb_snewc).pop_front(block_state_tiles);
-            CircularBuffer(cb_outs).push_back(block_state_tiles);
+            if constexpr (!early_handoff) {
+                CircularBuffer(cb_outs).push_back(block_state_tiles);
+            }
         }
     }
     CircularBuffer(cb_scaler).wait_front(2);  // the writer's mean scaler
@@ -825,7 +835,9 @@ void kernel_main() {
         GZONE("e-last");
         CircularBuffer(cb_snewc).wait_front(block_state_tiles);
         CircularBuffer(cb_snewc).pop_front(block_state_tiles);
-        CircularBuffer(cb_outs).push_back(block_state_tiles);
+        if constexpr (!early_handoff) {
+            CircularBuffer(cb_outs).push_back(block_state_tiles);
+        }
         }
 #if defined(GDN_ZONES)
         {

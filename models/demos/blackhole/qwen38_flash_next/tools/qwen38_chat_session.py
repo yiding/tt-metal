@@ -3329,6 +3329,9 @@ class Qwen38TracedChain:
             # the chunks; 2: the split drafts drop their greedy chain); compile it without a model pass (no state
             # changes: the expert cache, the KV pages and the position stay main's)
             mtp_v2.warm_fused_chunk_programs(model, chain_mtp.verify)
+            # HT2: the fused verify's rows greedy chain is no longer a split-form program (the split head takes its
+            # greedy ids from the candidate rows); compile it without a model pass
+            mtp_v2.warm_verify_chain_programs(model, chain_mtp.verify)
             # D39: the sampled-draft twins' programs (the drafter-only head's 1-row forms), also without a model pass
             mtp_v2.warm_sampled_head_programs(model, chain_mtp.verify)
             synchronize()
@@ -3801,7 +3804,7 @@ class Qwen38TracedChain:
                     split_verify_output.readback,
                     head_output.readback,
                     head_output.roots,
-                    head_output.logits.tensor,
+                    *mtp_v2.logit_buffers(head_output.logits),
                 ):
                     acknowledge_corruptible(tensor)
                 if mtp_v2.sampled_head_twins_wanted(model, draft_sampler):
@@ -4292,7 +4295,7 @@ class Qwen38TracedChain:
                     split_verify_output.readback,
                     head_output.readback,
                     head_output.roots,
-                    head_output.logits.tensor,
+                    *mtp_v2.logit_buffers(head_output.logits),
                 ):
                     acknowledge_corruptible(tensor)
                 if mtp_v2.spec_accept_ready(target.verify):

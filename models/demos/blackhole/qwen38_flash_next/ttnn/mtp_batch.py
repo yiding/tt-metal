@@ -1044,7 +1044,7 @@ class Qwen38TTNNBatchHeadOutput:
     active: bool = True
 
     def release_tensors(self) -> None:
-        _deallocate(self.readback, self.roots, self.logits.tensor)
+        _deallocate(self.readback, self.roots, *mtp_v2.logit_buffers(self.logits))
         self.active = False
 
 
@@ -1078,16 +1078,22 @@ def forward_verify_head_batch(
                 mtp_v2._land_head_prologue(lane.verify, lane_inputs.rope, lane_inputs.qsa_verify)
         residual = _backbone(model, batch, inputs, paged_view, stage)
         hidden = model.final_mixer.rows(residual, flat_views=True)
-        retained: list[Any] = []
-        argmax_row = _resolve_rows(
-            model, hidden, rows=batch.total_rows, sentinel_tail=batch.sentinel_tail, retain=retained
-        )
-        _deallocate(hidden)
-        (logits,) = retained
-        stage("head")
-        candidates = mtp_v2.split_candidate_rows(
-            model.model_io.lm_head, logits, batch.lanes[0].verify.split, into=batch.candidates
-        )
+        split = batch.lanes[0].verify.split
+        if split.head_greedy_from_rows:  # HT2: the argmaxes from the candidate rows, no rows greedy chain
+            argmax_row, logits, candidates = mtp_v2.split_head_rows(
+                model, hidden, rows=batch.total_rows, split=split, into=batch.candidates
+            )
+            _deallocate(hidden)
+            stage("head")
+        else:
+            retained: list[Any] = []
+            argmax_row = _resolve_rows(
+                model, hidden, rows=batch.total_rows, sentinel_tail=batch.sentinel_tail, retain=retained
+            )
+            _deallocate(hidden)
+            (logits,) = retained
+            stage("head")
+            candidates = mtp_v2.split_candidate_rows(model.model_io.lm_head, logits, split, into=batch.candidates)
         rows, width = batch.rows, CANDIDATE_LANES_PER_ROW
         pieces = []
         for lane, own in zip(batch.lanes, _lane_argmaxes(batch, argmax_row)):

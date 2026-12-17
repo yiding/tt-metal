@@ -18,6 +18,8 @@ gathers go through ``contracts.TPCollectives`` (TP1: no collective).
 
 from __future__ import annotations
 
+import struct
+
 import ttnn
 
 from models.demos.blackhole.qwen38_flash_next.config import tp_size_from_env
@@ -29,9 +31,11 @@ NAME = "greedy_tail"
 TP_SIZE = tp_size_from_env()  # the process's TP width (registry.TP_ADMITTED says where the kernel serves)
 CANDIDATE_ROW = "candidate_row"  # the sampling server's per-shard top-k row, folded into the scan and the merge
 CANDIDATES = 32  # = embedding.SAMPLING_CANDIDATES_PER_DEVICE, the sampler's candidates per device
+HEAD_GREEDY_FROM_ROWS = "mtp_head_greedy_from_rows"  # HT2: the split verify head's greedy ids from its candidate rows
 TILE = fp.TILE
 KERNELS = {
-    name: fp.kernel_source(NAME, f"{name}.cpp") for name in ("scan", "merge", "resolve", "rows_scan", "rows_merge")
+    name: fp.kernel_source(NAME, f"{name}.cpp")
+    for name in ("scan", "merge", "resolve", "rows_scan", "rows_merge", "rows_greedy")
 }
 CB_STAGE = 0
 SCAN_CORES = 40 * 4 // TP_SIZE  # the one-row scan's cores (40 at TP4; capped by the compute grid)
@@ -778,6 +782,74 @@ def resolve_greedy_on_device_fused(lm_head, candidates, *, into=None):
     return token_row
 
 
+def rows_greedy(candidate_rows, tie_break, *, sentinel: int, memory_config=ttnn.DRAM_MEMORY_CONFIG):
+    """HT2: the per-row global greedy ids from the gathered canonical candidate rows (fp32 ROW_MAJOR
+    ``[1,1,rows,devices * 2 * CANDIDATES]``, each device's list [values | global ids] in (value desc, id asc) order with
+    -0.0 as +0.0: :func:`candidate_rows` and its all_gather) as the fp32 ROW_MAJOR token row ``[1,1,1,32]``: lane r =
+    row r's id, lanes past ``rows`` = ``sentinel``. One data-movement program on one core (``rows_greedy.cpp``).
+
+    Each device's lane 0 is its local argmax with the lowest id (ttnn.argmax's first maximum, -0.0 == +0.0), so the
+    owner rule (value - ``tie_break[d]``, the first maximum in owner order: ``resolve_greedy_rows_on_device``) gives
+    the rows greedy chain's ids bitwise (sampler_tail's ``greedy_from_row`` argument, D37 item 2), and the sentinel
+    lanes are the chain's concat with the sentinel tail."""
+
+    shape = tuple(int(v) for v in candidate_rows.shape)
+    devices = int(tie_break.shape[3])
+    if (
+        candidate_rows.dtype != ttnn.float32
+        or candidate_rows.layout != ttnn.ROW_MAJOR_LAYOUT
+        or len(shape) != 4
+        or shape[:2] != (1, 1)
+        or not 1 <= shape[2] <= TILE
+        or shape[3] != devices * 2 * CANDIDATES
+    ):
+        raise ValueError(
+            f"rows_greedy takes the gathered fp32 ROW_MAJOR candidate rows [1,1,1..32,{devices * 2 * CANDIDATES}], "
+            f"got {candidate_rows.dtype} {candidate_rows.layout} {shape}"
+        )
+    if tie_break.dtype != ttnn.float32 or tie_break.layout != ttnn.ROW_MAJOR_LAYOUT:
+        raise ValueError(f"rows_greedy's owner tie-break must be fp32 ROW_MAJOR, got {tie_break.dtype} {tie_break.layout}")
+    rows = shape[2]
+    mesh = candidate_rows.device()
+    lanes = fp.allocate((1, 1, 1, TILE), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT, mesh, memory_config)
+    core, one = _one_core(mesh)
+    tensors = [candidate_rows, tie_break, lanes]
+    kernel = fp.reader_kernel(
+        KERNELS["rows_greedy"],
+        one,
+        [a for t in tensors for a in fp.accessor_args(t)],
+        [(core, [t.buffer_address() for t in tensors])],
+        named={
+            "cb_stage": CB_STAGE,
+            "rows": rows,
+            "devices": devices,
+            "sentinel_bits": struct.unpack("<I", struct.pack("<f", float(sentinel)))[0],
+        },
+    )
+    stage_bytes = TILE * 4 + 64 + rows * devices * 2 * CANDIDATES * 4
+    fp.run_program(
+        tensors,
+        fp.program_descriptor([kernel], cbs=[fp.cb_descriptor(CB_STAGE, ttnn.float32, stage_bytes, 1, one)]),
+    )
+    lanes.update_tensor_topology(candidate_rows.tensor_topology())  # replicated, as the chain's token lanes
+    return lanes
+
+
+def head_greedy_from_rows_enabled(environ=None) -> bool:
+    """HT2: whether a split verify head with canonical candidate rows takes its greedy ids from them
+    (``QWEN38_FUSED_OFF`` naming ``mtp_head_greedy_from_rows`` keeps the rows greedy chain)."""
+
+    import os
+
+    from .. import registry
+
+    return registry.enabled(HEAD_GREEDY_FROM_ROWS, os.environ if environ is None else environ)
+
+
+def _rows_greedy_chain(*_args, **_kwargs):
+    raise RuntimeError("mtp_head_greedy_from_rows is resolved once where a split is built, never dispatched")
+
+
 def greedy_candidates_chain(lm_head, logits, *, values_by_gather: bool = False):
     return type(lm_head).greedy_candidates(lm_head, logits, values_by_gather=values_by_gather)
 
@@ -805,5 +877,18 @@ register(
         # values bitwise; ids the chain's up to ties (ttnn.topk leaves equal values unordered: a tie group inside the
         # row names the same ids in any order, the boundary group may name others) — tests/test_greedy_tail_tp_device
         gate=None,
+    )
+)
+register(
+    FusedKernel(
+        name=HEAD_GREEDY_FROM_ROWS,
+        replaces="the split verify head's rows greedy chain (the concat of the LM head's chunks, to_layout, argmax, the "
+        "value gather, resolve_greedy_rows_on_device's gathers / tie-break / argmax / rebase / gather / transpose and "
+        "the sentinel concat): the greedy ids from the head's canonical candidate rows (rows_greedy, one program), "
+        "the retained logits kept as the LM head's chunks",
+        tolerance=BITWISE,
+        fused=_rows_greedy_chain,
+        composed=_rows_greedy_chain,
+        gate=None,  # tests/test_ht2_head_greedy_from_rows_device.py against the rows greedy chain over planted ties
     )
 )

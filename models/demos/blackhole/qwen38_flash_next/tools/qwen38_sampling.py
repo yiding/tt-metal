@@ -526,6 +526,14 @@ class Qwen38SamplingChainExtension:
         return reports
 
     def _gather(self, logits: Qwen38ShardedLogits) -> torch.Tensor:
+        chunks = getattr(logits.tensor, "tensors", None)
+        if chunks is not None:  # HT2: the split head keeps the LM head's column chunks; their concat, eagerly
+            whole = ttnn.concat(list(chunks), dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            self.lm_head._mark_vocab_shard(whole, rows=int(logits.global_shape[2]))
+            try:
+                return self._gather(dataclasses.replace(logits, tensor=whole))
+            finally:
+                ttnn.deallocate(whole)
         gathered = self.lm_head.gather_full_logits(logits)
         try:
             host = ttnn.to_torch(ttnn.get_device_tensors(gathered)[0])

@@ -364,6 +364,7 @@ SECOND_MODEL_PROCESS = textwrap.dedent("""
         "mtp_verify_derive", "mtp_accept", "mtp_mixer_ds",
     }
     proven |= {"gdn_step", "gdn_rows_scan", "gdn_rows_wrap", "gr_recip_last"}  # Q4a, off the chain (against the oracle)
+    proven |= {"mtp_head_greedy_from_rows"}  # HT2 (tests/test_ht2_head_greedy_from_rows_device.py)
     assert {name: set(tps) for name, tps in registry.TP_ADMITTED.items()} == {name: {2} for name in proven}
     refused = [name for name in names if name not in proven]
     for tp in (1, 2, 4):

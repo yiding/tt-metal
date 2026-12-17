@@ -215,6 +215,9 @@ TP_ADMITTED["sampler_tail"] = frozenset({1, 2, 4})
 # D37 item 2: sampler_tail's greedy flag from the candidate row (owner tie-break of resolve.cpp over 32 x TP lanes),
 # bitwise the greedy chain's id on canonical rows (tests/test_d37_greedy_from_row_device.py).
 TP_ADMITTED["sampler_greedy_from_row"] = frozenset({1, 2, 4})
+# HT2: the split verify head's greedy ids from its canonical candidate rows (greedy_tail rows_greedy: resolve.cpp's owner
+# rule over the gathered lists' lane 0), bitwise the rows greedy chain (tests/test_ht2_head_greedy_from_rows_device.py).
+TP_ADMITTED["mtp_head_greedy_from_rows"] = frozenset({1, 2, 4})
 # D37 item 1a: the MTP input mixer's fc on the TP2 DRAM-sharded program (TP_DECODE_PROGRAMS (2560, 1280, 8)), bitwise
 # the interleaved linear (tests/test_mtp_input_fast_device.py); TP1 / TP4 keep the interleaved linears.
 TP_ADMITTED["mtp_mixer_ds"] = frozenset({2})
@@ -357,6 +360,7 @@ TP_ADMITTED_BY_MODEL[QWEN4_35B_A3B.key] = {
     # admission turns QWEN38_MTP_SAMPLED_DRAFTS' default on here (mtp_draft_sampling.sampled_drafts_from_env).
     "sampler_tail": frozenset({2}),
     "sampler_greedy_from_row": frozenset({2}),
+    "mtp_head_greedy_from_rows": frozenset({2}),
     "mtp_sampler_merge": frozenset({2}),
     "mtp_lm_head_chunks": frozenset({2}),
     "mtp_tail_row_a": frozenset({2}),

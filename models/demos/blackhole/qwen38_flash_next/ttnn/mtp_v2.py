@@ -427,6 +427,10 @@ class Qwen38TTNNVerifySplit:
     # D37 item 2 (QWEN38_FUSED_OFF=sampler_greedy_from_row turns it off; needs the draft sampler and fused_candidates):
     # the split traces run no greedy chain; every draw's greedy id comes from its canonical candidate row
     greedy_from_row: bool = False
+    # HT2 (QWEN38_FUSED_OFF=mtp_head_greedy_from_rows turns it off; needs fused_candidates): the split head runs no rows
+    # greedy chain; its argmaxes come from its canonical candidate rows (greedy_tail.rows_greedy), its retained logits
+    # are the LM head's chunks (D37 item 3a's form, when mtp_lm_head_chunks is on)
+    head_greedy_from_rows: bool = False
     # D37 item 7a (QWEN38_FUSED_OFF=mtp_tail_reuse_inputs turns it off): the head's position inputs for the tail
     # (:class:`Qwen38TTNNSplitPrologueSlot`, filled before the head's capture); None: the tail derives its own
     prologue_slot: Any = None
@@ -444,6 +448,7 @@ class Qwen38TTNNVerifySplit:
         fused_candidates: bool = False,
         greedy_from_row: bool | None = None,
         reuse_prologue: bool | None = None,
+        head_greedy_from_rows: bool | None = None,
     ) -> "Qwen38TTNNVerifySplit":
         candidates_constants.validate(mesh_contract)
         if greedy_from_row is None:
@@ -458,6 +463,10 @@ class Qwen38TTNNVerifySplit:
                 raise ValueError(
                     "fused_candidates needs the greedy_tail scan's candidate row (QWEN38_FUSED_OFF names it)"
                 )
+        if head_greedy_from_rows is None:
+            head_greedy_from_rows = head_greedy_from_rows_resolved(fused_candidates=fused_candidates)
+        elif head_greedy_from_rows and not fused_candidates:
+            raise ValueError("the head's greedy ids from its candidate rows (HT2) need fused_candidates")
         if spec_control and draft_sampler is None:
             raise ValueError("the device speculative accept (D26) needs the split's draft sampler (D21)")
         if draft_sampler is not None:  # D37 item 8: its rows are canonical exactly when they are the scan's
@@ -508,6 +517,7 @@ class Qwen38TTNNVerifySplit:
                 ),
                 fused_candidates=bool(fused_candidates),
                 greedy_from_row=bool(greedy_from_row),
+                head_greedy_from_rows=bool(head_greedy_from_rows),
                 prologue_slot=(
                     Qwen38TTNNSplitPrologueSlot()
                     if (tail_reuse_inputs_enabled() if reuse_prologue is None else reuse_prologue)
@@ -1760,7 +1770,7 @@ class Qwen38TTNNVerifyHeadOutput:
     def release_tensors(self) -> None:
         if not self.active:
             raise RuntimeError("verify head tensors were already released")
-        _deallocate(self.readback, self.roots, self.logits.tensor)
+        _deallocate(self.readback, self.roots, *logit_buffers(self.logits))
         self.active = False
 
 
@@ -2130,16 +2140,24 @@ def forward_verify_head(
             processed_layers += 1
             stage(f"layer-{layer_index}")
         hidden = model.final_mixer.rows(residual, flat_views=True)
-        retained: list[Any] = []
-        argmax_lanes = _resolve_rows(
-            model, hidden, rows=verify.rows, sentinel_tail=verify.accept_constants.sentinel_tail, retain=retained
-        )
-        _deallocate(hidden)
-        (logits,) = retained
-        stage("head")
+        if split.head_greedy_from_rows:  # HT2: the argmaxes from the candidate rows, no rows greedy chain
+            argmax_lanes, logits, candidates = split_head_rows(
+                model, hidden, rows=verify.rows, split=split, into=split.candidates_readback
+            )
+            _deallocate(hidden)
+            stage("head")
+        else:
+            retained: list[Any] = []
+            argmax_lanes = _resolve_rows(
+                model, hidden, rows=verify.rows, sentinel_tail=verify.accept_constants.sentinel_tail, retain=retained
+            )
+            _deallocate(hidden)
+            (logits,) = retained
+            stage("head")
         accept = accept_rows(argmax_lanes, verify.draft_lanes, verify.accept_constants)
         stage("accept")
-        candidates = split_candidate_rows(model.model_io.lm_head, logits, split, into=split.candidates_readback)
+        if not split.head_greedy_from_rows:
+            candidates = split_candidate_rows(model.model_io.lm_head, logits, split, into=split.candidates_readback)
         flat = ttnn.reshape(candidates, (1, 1, 1, verify.rows * CANDIDATE_LANES_PER_ROW))
         if not same_buffer(flat, candidates):  # never free a view's source
             _deallocate(candidates)
@@ -2458,6 +2476,59 @@ def greedy_from_row_resolved(
     return fused_sampler_tail.greedy_from_row_enabled(environ)
 
 
+def head_greedy_from_rows_resolved(*, fused_candidates: bool, environ: Mapping[str, str] | None = None) -> bool:
+    """HT2: whether a split's verify head takes its greedy ids from its candidate rows (no rows greedy chain). Only
+    canonical rows qualify (``fused_candidates``, as D37 item 2); ``QWEN38_FUSED_OFF`` naming
+    ``mtp_head_greedy_from_rows`` keeps the chain."""
+
+    if not fused_candidates:
+        return False
+    from models.demos.blackhole.qwen38_flash_next.ttnn.fused import greedy_tail as fused_greedy_tail
+
+    return fused_greedy_tail.head_greedy_from_rows_enabled(environ)
+
+
+def split_head_rows(model: Qwen38TTNNTextModel, hidden_rows, *, rows: int, split, into):
+    """HT2: the split verify head's LM head, candidate rows and greedy ids without the rows greedy chain.
+
+    The ``rows`` real rows' sharded logits on the verify head (the LM head's chunks under ``mtp_lm_head_chunks``, else
+    the concat), their canonical candidate rows (:func:`split_candidate_rows`, landed in ``into``) and from those the
+    FP32 ROW_MAJOR ``[1,1,1,32]`` row of per-row global greedy ids, lanes past ``rows`` = ``ZERO_EMBEDDING_TOKEN``
+    (``greedy_tail.rows_greedy``): bitwise :func:`_resolve_rows`' lanes. Returns ``(lanes, logits, candidates)``;
+    ``logits`` stay allocated (release with :func:`release_logits`), ``candidates`` is the gathered rows tensor."""
+
+    from models.demos.blackhole.qwen38_flash_next.ttnn.fused import greedy_tail as fused_greedy_tail
+
+    if not split.head_greedy_from_rows:
+        raise ValueError("split_head_rows needs a split with head_greedy_from_rows")
+    lm_head = model.model_io.lm_head
+    dram = ttnn.DRAM_MEMORY_CONFIG
+    if rows == CHUNK_ROWS:
+        head_rows = hidden_rows
+    else:
+        head_rows = ttnn.slice(hidden_rows, (0, 0, 0, 0), (1, 1, rows, LOCAL_HIDDEN_SIZE), memory_config=dram)
+        head_rows.update_tensor_topology(hidden_rows.tensor_topology())
+    logits = drafter_logits(lm_head, head_rows, chunks=logit_chunks_enabled())
+    if rows != CHUNK_ROWS:
+        _deallocate(head_rows)
+    candidates = split_candidate_rows(lm_head, logits, split, into=into)
+    lanes = fused_greedy_tail.rows_greedy(
+        candidates, lm_head.weights.token_row.owner_tie_break, sentinel=ZERO_EMBEDDING_TOKEN
+    )
+    if _shape(lanes) != TOKEN_ROW_SHAPE or lanes.dtype != ttnn.float32 or lanes.layout != ttnn.ROW_MAJOR_LAYOUT:
+        raise RuntimeError(f"resolved verify lanes must be FP32 ROW_MAJOR {TOKEN_ROW_SHAPE}, got {tensor_metadata(lanes)}")
+    return lanes, logits, candidates
+
+
+def logit_buffers(logits) -> tuple[Any, ...]:
+    """The device tensors of sharded logits: the tensor, or each of its chunks (:class:`LogitChunks`)."""
+
+    from models.demos.blackhole.qwen38_flash_next.ttnn.fused.greedy_tail import LogitChunks
+
+    tensor = logits.tensor
+    return tuple(tensor.tensors) if isinstance(tensor, LogitChunks) else (tensor,)
+
+
 def head_logits_rows(model: Qwen38TTNNTextModel, hidden_rows, *, rows: int, chunks: bool | None = None):
     """D37 item 2: :func:`_resolve_rows`' LM head without its greedy chain: the ``rows`` real rows' sharded logits,
     read only by the candidate rows' scan; with ``chunks`` (item 3a; None: ``logit_chunks_enabled``) the LM head's
@@ -2546,6 +2617,24 @@ def warm_fused_chunk_programs(model, verify) -> bool:
     _deallocate(resolved)
     lane = _lane(resolved_lanes, 0)
     _deallocate(resolved_lanes, lane)
+    return True
+
+
+def warm_verify_chain_programs(model, verify) -> bool:
+    """HT2: compile the fused verify's rows greedy chain (:func:`_resolve_rows` at the verify rows: the LM head's concat,
+    to_layout, argmax, the gather, the resolve and the sentinel concat) without a model pass, when the split head no
+    longer runs it (``split.head_greedy_from_rows``): a sampled chain's warm runs the split forms only, whose head
+    compiled these programs for the fused verify's capture on main. Final mixer rows on a zero roots buffer, then the
+    chain; no MoE layer runs (the expert cache, the KV pages and the position stay main's). Before any capture, misses
+    allowed. Returns whether it ran."""
+
+    split = getattr(verify, "split", None)
+    if not bool(getattr(split, "head_greedy_from_rows", False)):
+        return False
+    roots = allocate_head_roots(model, label="verify chain warm rows")
+    hidden = model.final_mixer.rows(roots, flat_views=True)
+    lanes = _resolve_rows(model, hidden, rows=verify.rows, sentinel_tail=verify.accept_constants.sentinel_tail)
+    _deallocate(hidden, lanes, roots)
     return True
 
 
@@ -5237,6 +5326,7 @@ __all__ = [
     "warm_fused_chunk_programs",
     "sampled_head_forms_supported",
     "warm_sampled_head_programs",
+    "warm_verify_chain_programs",
     "logit_chunks_enabled",
     "release_logits",
     "fill_prologue_slot",

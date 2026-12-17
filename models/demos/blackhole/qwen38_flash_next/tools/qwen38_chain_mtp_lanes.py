@@ -1064,7 +1064,7 @@ class Qwen38ChainMTPLanes:
                 if head is not None:
                     addresses[lane.index] = {
                         "roots": int(head.roots.buffer_address()),
-                        "logits": int(head.logits.tensor.buffer_address()),
+                        "logits": [int(t.buffer_address()) for t in mtp_v2.logit_buffers(head.logits)],
                         "head_readback": int(head.readback.buffer_address()),
                         "split_readback": int(lane.mtp.split_verify_output.readback.buffer_address()),
                     }
@@ -1138,7 +1138,12 @@ class Qwen38ChainMTPLanes:
                 verify_first=None, draft=split_draft, commit=commit, verify_head=verify_head, verify_tail=verify_tail
             )
             target.split_verify_output, target.head_output = split_output, head_output
-            for tensor in (split_output.readback, head_output.readback, head_output.roots, head_output.logits.tensor):
+            for tensor in (
+                split_output.readback,
+                head_output.readback,
+                head_output.roots,
+                *mtp_v2.logit_buffers(head_output.logits),
+            ):
                 acknowledge_corruptible(tensor)
             if mtp_v2.sampled_head_twins_wanted(model, draft_sampler):
                 # D39: the tail and its draft again on the drafter-only head (the lane's sampled-draft passes)
@@ -1244,7 +1249,7 @@ class Qwen38ChainMTPLanes:
         )
         for output in traces.outputs():
             if isinstance(output, mtp_batch.Qwen38TTNNBatchHeadOutput):
-                for tensor in (output.readback, output.roots, output.logits.tensor):
+                for tensor in (output.readback, output.roots, *mtp_v2.logit_buffers(output.logits)):
                     acknowledge_corruptible(tensor)
             else:
                 for lane_output in output.lanes:
@@ -1901,15 +1906,17 @@ class Qwen38ChainMTPLanes:
         ``check_head_logits`` compares the two once."""
 
         logits = self._family_parts(getattr(self, "_head_family", None))[2].head_output.logits
-        shards = ttnn.get_device_tensors(logits.tensor)
+        # HT2: the head's logits may be the LM head's column chunks: each device's shard is its chunks side by side
+        per_chunk = [ttnn.get_device_tensors(tensor) for tensor in mtp_v2.logit_buffers(logits)]
         ranges = tuple(tuple(int(v) for v in r) for r in logits.vocab_ranges)
-        if len(shards) != len(ranges):
-            raise Qwen38ChainMTPLanesError(f"{len(shards)} logits shards for vocabulary ranges {ranges}")
+        if any(len(shards) != len(ranges) for shards in per_chunk):
+            raise Qwen38ChainMTPLanesError(f"{[len(s) for s in per_chunk]} logits shards for vocabulary ranges {ranges}")
         rows = int(logits.global_shape[2])
         parts = []
-        for shard, (start, end) in zip(shards, ranges):
-            part = ttnn.to_torch(shard, cq_id=cq_id)
-            parts.append(part.reshape(-1, part.shape[-1])[:rows, : end - start])
+        for device, (start, end) in enumerate(ranges):
+            pieces = [ttnn.to_torch(shards[device], cq_id=cq_id) for shards in per_chunk]
+            part = torch.cat([piece.reshape(-1, piece.shape[-1]) for piece in pieces], dim=1)
+            parts.append(part[:rows, : end - start])
         order = sorted(range(len(ranges)), key=lambda i: ranges[i][0])
         if [ranges[i][0] for i in order] != [0] + [ranges[i][1] for i in order[:-1]]:
             raise Qwen38ChainMTPLanesError(f"vocabulary ranges {ranges} are not contiguous")

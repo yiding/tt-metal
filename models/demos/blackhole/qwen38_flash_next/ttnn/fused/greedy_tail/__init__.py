@@ -19,6 +19,7 @@ gathers go through ``contracts.TPCollectives`` (TP1: no collective).
 from __future__ import annotations
 
 import struct
+import zlib
 
 import ttnn
 
@@ -633,56 +634,65 @@ def rows_merge_stage_pages(groups: int, candidates: int = CANDIDATES) -> int:
     return -(-((((groups * 8 * candidates) + 63) & ~63) + 64 + 8 * candidates) // 2048)
 
 
-def candidate_rows(logits, *, vocab_start, memory_config=ttnn.DRAM_MEMORY_CONFIG, candidates: int = CANDIDATES):
-    """D32: each valid row's shard candidate row, fp32 ROW_MAJOR ``[1,1,rows,2 * candidates]`` = [values | global ids]
-    (the chain's per-shard pack before its all_gather) from two data-movement programs: ``rows_scan`` keeps each (row,
-    tile group) item's top ``candidates`` (two items per core, one on each data-movement RISC) and ``rows_merge`` (one
-    core per row) merges a row's groups. Values are the
-    chain's lane for lane; ids in (value desc, id asc) order, a tie across the ``candidates``-th place keeping the lowest
-    ids (the one-row candidate row's rule)."""
+def key_runtime_arg_counts(descriptor, runtime_args) -> None:
+    """Put rows_scan's per-core runtime-arg counts into ``descriptor``'s program cache key (``custom_program_hash``).
 
-    rows = _rows_of(logits)
-    source, sources, segmented = _scan_source(logits)
-    if not 1 <= rows <= TILE:
-        raise ValueError(f"candidate rows take 1..{TILE} rows (one row tile), got {rows}")
-    if candidates != CANDIDATES:
-        raise ValueError(f"candidates is {CANDIDATES}, got {candidates}")
-    mesh = logits.device()
+    generic_op's program hash counts the cores with runtime args but not each core's arg count, and a cache hit
+    requires every core's count to equal the cached program's (``validate_cached_runtime_arg_counts``, a TT_FATAL
+    "Runtime args size mismatch"). rows_scan's segmented form has 6 + 1 + 3 n args per core (n = the chunks its tile
+    range spans), so two row counts with the same items, cores and stage pages (rows 1 / 2 at TP2 on 130 cores, 2 / 4
+    at TP4) hashed equal with different counts. The key is the structural hash combined with every kernel's counts in
+    core order; the kernels' compile-time args are unchanged, so no extra JIT builds. ``runtime_args``: per kernel, its
+    (core, args) list."""
+
+    if not isinstance(descriptor, ttnn.ProgramDescriptor):  # a plan's template (fp.ProgramPlan) keys itself
+        return
+    layout = zlib.crc32(
+        struct.pack(f"<{sum(len(k) for k in runtime_args)}I", *(len(a) for k in runtime_args for _c, a in k))
+    )
+    base = ttnn.compute_program_descriptor_hash(descriptor)
+    descriptor.custom_program_hash = (base ^ (layout * 0x9E3779B97F4A7C15)) & 0xFFFFFFFFFFFFFFFF
+
+
+def rows_scan_program(logits, lists, mesh, *, rows: int, candidates: int = CANDIDATES):
+    """rows_scan's ProgramDescriptor for :func:`candidate_rows` (``lists`` the [1,1,rows*groups,2*candidates] output)."""
+
+    source, _sources, segmented = _scan_source(logits)
     tiles = int(logits.shape[3]) // TILE
     grid = mesh.compute_with_storage_grid_size()
     groups = rows_scan_groups(rows, tiles, grid.x * grid.y)
     ranges = _even_ranges(tiles, groups)  # (first tile, count) per group, in id order
     items = rows * groups
     cores = fp.split_work(-(-items // ROWS_SCAN_RISCS), mesh, cores=-(-items // ROWS_SCAN_RISCS))
-    lists = fp.allocate((1, 1, items, 2 * candidates), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT, mesh, memory_config)
     pages = rows_scan_stage_pages(max(count for _, count in ranges))
-    kernels, cbs = [], []
+    kernels, cbs, layout = [], [], []
     for risc, make in enumerate((fp.reader_kernel, fp.writer_kernel)):
         # item i runs on core i // 2, the reader RISC for even i and the writer RISC for odd i, each with its own CB
         mine = [(i, cores[i // ROWS_SCAN_RISCS]) for i in range(risc, items, ROWS_SCAN_RISCS)]
         if not mine:
             continue
         risc_grid = fp.core_set(core for _, core in mine)
+        runtime_args = [
+            (
+                core.core,
+                [
+                    source.buffer_address(),
+                    lists.buffer_address(),
+                    ranges[i % groups][0],
+                    ranges[i % groups][1],
+                    i // groups,
+                    i,
+                ]
+                + (logits.segments(*ranges[i % groups]) if segmented else []),
+            )
+            for i, core in mine
+        ]
         kernels.append(
             make(
                 KERNELS["rows_scan"],
                 risc_grid,
                 [a for t in (source, lists) for a in fp.accessor_args(t)],
-                [
-                    (
-                        core.core,
-                        [
-                            source.buffer_address(),
-                            lists.buffer_address(),
-                            ranges[i % groups][0],
-                            ranges[i % groups][1],
-                            i // groups,
-                            i,
-                        ]
-                        + (logits.segments(*ranges[i % groups]) if segmented else []),
-                    )
-                    for i, core in mine
-                ],
+                runtime_args,
                 named={
                     "cb_stage": CB_STAGE + risc,
                     "lanes_per_tile": TILE,
@@ -692,7 +702,33 @@ def candidate_rows(logits, *, vocab_start, memory_config=ttnn.DRAM_MEMORY_CONFIG
             )
         )
         cbs.append(fp.cb_descriptor(CB_STAGE + risc, ttnn.bfloat16, 2048, pages, risc_grid))
-    fp.run_program([*sources, lists], fp.program_descriptor(kernels, cbs=cbs))
+        layout.append(runtime_args)
+    descriptor = fp.program_descriptor(kernels, cbs=cbs)
+    key_runtime_arg_counts(descriptor, layout)
+    return descriptor
+
+
+def candidate_rows(logits, *, vocab_start, memory_config=ttnn.DRAM_MEMORY_CONFIG, candidates: int = CANDIDATES):
+    """D32: each valid row's shard candidate row, fp32 ROW_MAJOR ``[1,1,rows,2 * candidates]`` = [values | global ids]
+    (the chain's per-shard pack before its all_gather) from two data-movement programs: ``rows_scan`` keeps each (row,
+    tile group) item's top ``candidates`` (two items per core, one on each data-movement RISC) and ``rows_merge`` (one
+    core per row) merges a row's groups. Values are the
+    chain's lane for lane; ids in (value desc, id asc) order, a tie across the ``candidates``-th place keeping the lowest
+    ids (the one-row candidate row's rule)."""
+
+    rows = _rows_of(logits)
+    sources = _scan_source(logits)[1]
+    if not 1 <= rows <= TILE:
+        raise ValueError(f"candidate rows take 1..{TILE} rows (one row tile), got {rows}")
+    if candidates != CANDIDATES:
+        raise ValueError(f"candidates is {CANDIDATES}, got {candidates}")
+    mesh = logits.device()
+    tiles = int(logits.shape[3]) // TILE
+    grid = mesh.compute_with_storage_grid_size()
+    groups = rows_scan_groups(rows, tiles, grid.x * grid.y)
+    lists = fp.allocate((1, 1, rows * groups, 2 * candidates), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT, mesh, memory_config)
+    descriptor = rows_scan_program(logits, lists, mesh, rows=rows, candidates=candidates)
+    fp.run_program([*sources, lists], descriptor)
     out = fp.allocate((1, 1, rows, 2 * candidates), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT, mesh, memory_config)
     row_cores = fp.split_work(rows, mesh, cores=rows)
     merge_grid = fp.core_rectangle(row_cores, mesh)
@@ -808,7 +844,9 @@ def rows_greedy(candidate_rows, tie_break, *, sentinel: int, memory_config=ttnn.
             f"got {candidate_rows.dtype} {candidate_rows.layout} {shape}"
         )
     if tie_break.dtype != ttnn.float32 or tie_break.layout != ttnn.ROW_MAJOR_LAYOUT:
-        raise ValueError(f"rows_greedy's owner tie-break must be fp32 ROW_MAJOR, got {tie_break.dtype} {tie_break.layout}")
+        raise ValueError(
+            f"rows_greedy's owner tie-break must be fp32 ROW_MAJOR, got {tie_break.dtype} {tie_break.layout}"
+        )
     rows = shape[2]
     mesh = candidate_rows.device()
     lanes = fp.allocate((1, 1, 1, TILE), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT, mesh, memory_config)

@@ -219,6 +219,10 @@ TP_ADMITTED["sampler_greedy_from_row"] = frozenset({1, 2, 4})
 # HT2: the split verify head's greedy ids from its canonical candidate rows (greedy_tail rows_greedy: resolve.cpp's owner
 # rule over the gathered lists' lane 0), bitwise the rows greedy chain (tests/test_ht2_head_greedy_from_rows_device.py).
 TP_ADMITTED["mtp_head_greedy_from_rows"] = frozenset({1, 2, 4})
+# HT3: the 1..4-row LM head as one program (lm_head_topk: the chunk linears' multi-core pipeline with running per-item
+# maxima / top 32; greedy_tail's merges under GT_ID_TIES), bitwise the chunk linears and their scans
+# (tests/test_ht3_fused_head_device.py, 16 random chunks in the served layout, bf8 / bf4, planted ties). TP4 not run.
+TP_ADMITTED["lm_head_topk"] = frozenset({2})
 # D37 item 1a: the MTP input mixer's fc on the TP2 DRAM-sharded program (TP_DECODE_PROGRAMS (2560, 1280, 8)), bitwise
 # the interleaved linear (tests/test_mtp_input_fast_device.py); TP1 / TP4 keep the interleaved linears.
 TP_ADMITTED["mtp_mixer_ds"] = frozenset({2})

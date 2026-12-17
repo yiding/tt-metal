@@ -36,6 +36,13 @@ static_assert(candidates > 0, "GT_CANDIDATE_ROW needs candidates > 0");
 #else
 static_assert(candidates == 0, "candidates > 0 needs GT_CANDIDATE_ROW");
 #endif
+// GT_ID_TIES (HT3's fused LM head, whose items interleave id ranges): equal keys go to the lowest id, not the first
+// item
+#ifdef GT_ID_TIES
+constexpr bool id_ties = true;
+#else
+constexpr bool id_ties = false;
+#endif
 constexpr uint32_t bf16_tile_bytes = 2048;
 constexpr uint32_t pairs_bytes = ((16 * cores) + 63) & ~63u;
 constexpr uint32_t packed_row_bytes = packed_lanes * 4;
@@ -80,10 +87,11 @@ void kernel_main() {
         for (uint32_t c = 0; c < cores; ++c) {
             const uint32_t bits = words[stage_pairs / 4 + 4 * c];
             const uint32_t key = key_of(bits);
-            if (c == 0 || key > best_key) {
+            const uint32_t id = words[stage_pairs / 4 + 4 * c + 1];
+            if (c == 0 || key > best_key || (id_ties && key == best_key && id < best_id)) {
                 best_key = key;
                 best_bits = bits;
-                best_id = words[stage_pairs / 4 + 4 * c + 1];
+                best_id = id;
             }
         }
         tile[0] = best_bits >> 16;  // lane (0, 0) of the value tile
@@ -118,10 +126,11 @@ void kernel_main() {
             for (uint32_t c = 0; c < cores; ++c) {
                 const uint32_t bits = words[row_words + 4 * c];
                 const uint32_t key = key_of(bits);
-                if (c == 0 || key > best_key) {
+                const uint32_t id = words[row_words + 4 * c + 1];
+                if (c == 0 || key > best_key || (id_ties && key == best_key && id < best_id)) {
                     best_key = key;
                     best_bits = bits;
-                    best_id = words[row_words + 4 * c + 1];
+                    best_id = id;
                 }
             }
             // lane (r, 0) of the value tile: face (r >> 4) * 2, row r & 15 (16-bit word (r >> 4) * 512 + (r & 15) * 16)

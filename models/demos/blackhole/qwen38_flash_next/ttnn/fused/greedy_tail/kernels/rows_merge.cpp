@@ -70,8 +70,16 @@ void kernel_main() {
     // order, a group's entries in its list order), one pop per output entry.
     uint32_t next_entry[groups], head_key[groups], heap[groups];
     uint32_t size = 0;
+    // GT_ID_TIES (HT3's fused LM head, whose groups interleave id ranges): equal keys by the head's id, not the group
     auto before = [&](uint32_t a, uint32_t b) {
+#ifdef GT_ID_TIES
+        return head_key[a] > head_key[b] ||
+               (head_key[a] == head_key[b] &&
+                list_words[a * 2 * candidates + candidates + next_entry[a]] <
+                    list_words[b * 2 * candidates + candidates + next_entry[b]]);
+#else
         return head_key[a] > head_key[b] || (head_key[a] == head_key[b] && a < b);
+#endif
     };
     auto sift_down = [&](uint32_t at) {
         while (true) {

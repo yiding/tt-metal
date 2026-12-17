@@ -105,6 +105,7 @@ IO_CACHE_LOCK_TIMEOUT_SECONDS = 60.0
 # 5 * 8192 + 3 * 7040 = 62080 pads the fewest tiles of any such split. A TP2 / TP1 shard is two / four TP4 shards wide
 # and repeats that plan (16 / 32 chunks), so every chunk keeps the qualified TP4 program.
 LM_HEAD_CHUNK_COLUMNS = ((8192,) * 5 + (7040,) * 3) * (4 // TP_SIZE)
+FUSED_HEAD_MAX_ROWS = 4  # HT3 stage 1: lm_head_topk serves the one-row and batch draft heads
 TILE_SIZE = 32
 
 # A "token row" is a replicated FP32 TILE [1,1,1,32] holding one global token id
@@ -1775,6 +1776,14 @@ class Qwen38TTNNLMHead:
             raise RuntimeError(
                 "candidate_row folds into greedy_tail's scan: QWEN38_FUSED_OFF=greedy_tail must take it off too"
             )
+        # HT3 (lm_head_topk, BITWISE): logit_chunks of 1..4 rows is one program whose items keep running row maxima /
+        # top 32 (greedy_tail's merges read those); None: the chunk linears (off, or a head the port does not cover)
+        self.fused_head_geometry = None
+        self.fused_head_fidelity = getattr(ttnn.MathFidelity, self.math_fidelity)
+        if self.greedy_tail_fused and fused_kernels.enabled("lm_head_topk"):
+            from models.demos.blackhole.qwen38_flash_next.ttnn.fused import lm_head_topk
+
+            self.fused_head_geometry = lm_head_topk.supported(weights.lm_head_chunks, self.chunk_program_configs)
 
     def _mark_vocab_shard(self, tensor, *, rows: int, width: int = LOCAL_VOCAB_SIZE) -> None:
         expected = (1, 1, rows, width)
@@ -1804,13 +1813,26 @@ class Qwen38TTNNLMHead:
             global_shape=(1, 1, rows, VOCAB_SIZE),
         )
 
-    def logit_chunks(self, hidden_shard) -> Qwen38ShardedLogits:
+    def logit_chunks(self, hidden_shard, *, fused: bool = True, lists: bool = True) -> Qwen38ShardedLogits:
         """D37 item 3a: :meth:`__call__` without the concat: ``tensor`` is a ``greedy_tail.LogitChunks`` of the chunk
         linears' DRAM outputs (each stamped vocab-sharded). Only the greedy_tail scans (``scan``, ``rows_scan``) read
         it; release it with ``release_logits``."""
 
         from models.demos.blackhole.qwen38_flash_next.ttnn.fused.greedy_tail import LogitChunks
 
+        from models.demos.blackhole.qwen38_flash_next.ttnn.fused import lm_head_topk
+
+        # HT3 (``fused``: the drafter's reads; ``lists``: a candidate-row reader may follow): the fused head
+        # (lm_head_topk.FusedHeadLogits), which runs when a greedy_tail merge asks for its form
+        if fused and lm_head_topk.serves(self.fused_head_geometry, _shape(hidden_shard)[2], lists=lists):
+            from models.demos.blackhole.qwen38_flash_next.ttnn.fused.lm_head_topk import FusedHeadLogits
+
+            hidden_ws, rows = self._chunk_input(hidden_shard)
+            return Qwen38ShardedLogits(
+                tensor=FusedHeadLogits(self, hidden_ws, rows, LOCAL_VOCAB_SIZE),
+                vocab_ranges=self.weights.vocab_ranges,
+                global_shape=(1, 1, rows, VOCAB_SIZE),
+            )
         outputs, rows = self._chunk_outputs(hidden_shard)
         for tensor, width in zip(outputs, self.weights.lm_head_chunk_sizes):
             self._mark_vocab_shard(tensor, rows=rows, width=width)
@@ -1819,6 +1841,24 @@ class Qwen38TTNNLMHead:
             vocab_ranges=self.weights.vocab_ranges,
             global_shape=(1, 1, rows, VOCAB_SIZE),
         )
+
+    def _chunk_input(self, hidden_shard) -> tuple[Any, int]:
+        """HT3: the chunk linears' input (:meth:`_chunk_outputs`' gather and its L1 width shard) and ``rows``."""
+
+        shape = _shape(hidden_shard)
+        if len(shape) != 4 or shape[:2] != (1, 1) or shape[2] <= 0 or shape[3] != LOCAL_HIDDEN_SIZE:
+            raise ValueError(f"LM-head input must be global-B1 [1,1,rows,{LOCAL_HIDDEN_SIZE}], got {shape}")
+        if hidden_shard.dtype != ttnn.bfloat16 or hidden_shard.layout != ttnn.TILE_LAYOUT:
+            raise ValueError("LM-head input must be TILE BF16")
+        self.mesh_contract.validate_tensor(hidden_shard, placement=TensorPlacement.HIDDEN_SHARDED, shard_dim=3)
+        rows = shape[2]
+        full_hidden = _tp.all_gather(hidden_shard, dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        self.mesh_contract.validate_tensor(full_hidden, placement=TensorPlacement.REPLICATED)
+        if _shape(full_hidden) != (1, 1, rows, HIDDEN_SIZE):
+            raise RuntimeError(f"LM-head hidden gather has shape {_shape(full_hidden)}, expected [1,1,{rows},2560]")
+        hidden_ws = ttnn.to_memory_config(full_hidden, self.hidden_act_memory_config)
+        _deallocate(full_hidden)
+        return hidden_ws, rows
 
     def _chunk_outputs(self, hidden_shard) -> tuple[list[Any], int]:
         """The chunk linears' DRAM interleaved outputs ``[1,1,rows,width_c]`` in column order, and ``rows``."""
@@ -1871,6 +1911,8 @@ class Qwen38TTNNLMHead:
         # D37 item 3a: a LogitChunks tensor (``logit_chunks``) holds the shard's column chunks
         from models.demos.blackhole.qwen38_flash_next.ttnn.fused.greedy_tail import LogitChunks
 
+        if getattr(logits.tensor, "fused_head_form", False):
+            return rows  # HT3: the fused head's form holds no logits tensor
         chunked = isinstance(logits.tensor, LogitChunks)
         for tensor in logits.tensor.tensors if chunked else (logits.tensor,):
             self.mesh_contract.validate_tensor(tensor, placement=TensorPlacement.VOCAB_SHARDED, shard_dim=3)

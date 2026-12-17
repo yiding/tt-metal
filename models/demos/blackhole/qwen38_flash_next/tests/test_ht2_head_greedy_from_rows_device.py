@@ -156,11 +156,11 @@ def test_split_head_rows_match_main(tp_harness, tmp_path):
                 host = torch.randn((1, 1, mtp_v2.CHUNK_ROWS, HIDDEN_SIZE), generator=generator).to(torch.bfloat16)
                 host[0, 0, 1] = host[0, 0, 0]
                 hidden = harness.upload_sharded(host)
-                # main's split head: the rows greedy chain with the logits retained, then the candidate rows
+                # main's split head: the rows greedy chain with the logits retained, then the candidate rows (the
+                # verify head's call: model_io.lm_head, no explicit lm_head; an explicit one is the drafter's, which
+                # HT3's lm_head_topk serves without logits)
                 retained = []
-                main_lanes = mtp_v2._resolve_rows(
-                    model, hidden, rows=rows, sentinel_tail=sentinel_tail, retain=retained, lm_head=head
-                )
+                main_lanes = mtp_v2._resolve_rows(model, hidden, rows=rows, sentinel_tail=sentinel_tail, retain=retained)
                 (main_logits,) = retained
                 main_rows = mtp_v2.split_candidate_rows(head, main_logits, main_split, into=into_main)
                 # HT2

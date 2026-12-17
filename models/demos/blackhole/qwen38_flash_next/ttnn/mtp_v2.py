@@ -50,6 +50,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.embedding import (
 from models.demos.blackhole.qwen38_flash_next.ttnn.final_mixer import Qwen38TTNNFinalMixer
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import mtp_accept as mtp_accept_module
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import gr_read as fused_gr_read
+from models.demos.blackhole.qwen38_flash_next.ttnn.fused import lm_head_topk
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import program as fused_program
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import mtp_spec_accept as spec_accept_module
 from models.demos.blackhole.qwen38_flash_next.ttnn.gdn import Qwen38TTNNGDN, Qwen38TTNNGDNRowsState
@@ -1409,6 +1410,7 @@ def _resolve_rows(
     the drafter's calls pass :func:`drafter_lm_head`.
     """
 
+    drafter = lm_head is not None  # HT3: only the drafter's heads (explicit lm_head) take the fused head
     if lm_head is None:
         lm_head = model.model_io.lm_head
     dram = ttnn.DRAM_MEMORY_CONFIG
@@ -1417,10 +1419,17 @@ def _resolve_rows(
     else:
         head_rows = ttnn.slice(hidden_rows, (0, 0, 0, 0), (1, 1, rows, LOCAL_HIDDEN_SIZE), memory_config=dram)
         head_rows.update_tensor_topology(hidden_rows.tensor_topology())
-    logits = lm_head(head_rows)
+    # HT3: with lm_head_topk on, the drafter's 1..4-row heads run the fused head (its pairs feed greedy_candidates'
+    # merge; retained logits are read for candidate rows next, so the head runs its lists form, which writes both)
+    fused_head = drafter and lm_head_topk.serves(
+        getattr(lm_head, "fused_head_geometry", None), rows, lists=retain is not None
+    )
+    logits = lm_head.logit_chunks(head_rows, lists=retain is not None) if fused_head else lm_head(head_rows)
+    if fused_head and retain is not None:
+        logits.tensor.prefer_lists = True
     candidates = lm_head.greedy_candidates(logits, values_by_gather=True)
     if retain is None:
-        _deallocate(logits.tensor)
+        release_logits(logits)
     else:
         retain.append(logits)
     lanes = lm_head.resolve_greedy_rows_on_device(candidates)
@@ -2508,7 +2517,7 @@ def split_head_rows(model: Qwen38TTNNTextModel, hidden_rows, *, rows: int, split
     else:
         head_rows = ttnn.slice(hidden_rows, (0, 0, 0, 0), (1, 1, rows, LOCAL_HIDDEN_SIZE), memory_config=dram)
         head_rows.update_tensor_topology(hidden_rows.tensor_topology())
-    logits = drafter_logits(lm_head, head_rows, chunks=logit_chunks_enabled())
+    logits = drafter_logits(lm_head, head_rows, chunks=logit_chunks_enabled(), fused=False)  # its host fallback reads them
     if rows != CHUNK_ROWS:
         _deallocate(head_rows)
     candidates = split_candidate_rows(lm_head, logits, split, into=into)
@@ -2526,6 +2535,8 @@ def logit_buffers(logits) -> tuple[Any, ...]:
     from models.demos.blackhole.qwen38_flash_next.ttnn.fused.greedy_tail import LogitChunks
 
     tensor = logits.tensor
+    if getattr(tensor, "fused_head_form", False):  # HT3: lm_head_topk's live forms and its input
+        return tensor.buffers()
     return tuple(tensor.tensors) if isinstance(tensor, LogitChunks) else (tensor,)
 
 
@@ -2555,12 +2566,13 @@ def logit_chunks_enabled(environ: Mapping[str, str] | None = None) -> bool:
     return drafter_switches.switch_on(drafter_switches.MTP_LM_HEAD_CHUNKS, environ)
 
 
-def drafter_logits(lm_head, hidden, *, chunks: bool):
+def drafter_logits(lm_head, hidden, *, chunks: bool, fused: bool = True):
     """The LM head's sharded logits of ``hidden``; with ``chunks`` (D37 item 3a) its column chunks unconcatenated
-    (``Qwen38TTNNLMHead.logit_chunks``), for callers whose every reader is a greedy_tail scan."""
+    (``Qwen38TTNNLMHead.logit_chunks``), for callers whose every reader is a greedy_tail scan. ``fused`` (HT3): the
+    drafter's reads may take lm_head_topk's form (no logits); the verify head's split keeps the chunks."""
 
     if chunks and hasattr(lm_head, "logit_chunks"):
-        return lm_head.logit_chunks(hidden)
+        return lm_head.logit_chunks(hidden, fused=fused)
     return lm_head(hidden)
 
 
@@ -2670,6 +2682,9 @@ def release_logits(logits) -> None:
     from models.demos.blackhole.qwen38_flash_next.ttnn.fused.greedy_tail import LogitChunks
 
     tensor = logits.tensor
+    if getattr(tensor, "fused_head_form", False):  # HT3: the fused head's forms and its input
+        tensor.release()
+        return
     _deallocate(*(tensor.tensors if isinstance(tensor, LogitChunks) else (tensor,)))
 
 

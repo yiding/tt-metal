@@ -173,6 +173,13 @@ class LogitChunks:
         return out
 
 
+def _fused_head(logits):
+    """The HT3 fused LM head form (``lm_head_topk.FusedHeadLogits``) of ``logits``, or None."""
+
+    head = getattr(logits, "fused_head_form", None)
+    return logits if head is not None else None
+
+
 def _scan_source(logits):
     """``(accessor tensor, io tensors, segmented)`` of a logits tensor or :class:`LogitChunks`."""
 
@@ -241,72 +248,84 @@ def greedy_candidates(
     mesh = logits.device()
     tiles = int(logits.shape[3]) // TILE
     zero_bf16, _zero_fp32 = prepare(mesh)
-    grid = mesh.compute_with_storage_grid_size()
-    split = rows > 1 and lane_split()
-    if split:
-        # (row, tile group) items in linear core order: core r * G + g takes row r, tile group g
-        groups = max(1, min(LANE_SPLIT_CORES // rows, tiles, grid.x * grid.y // rows))
-        ranges = fp.split_work(tiles, mesh, cores=groups)
-        cores = fp.split_work(rows * len(ranges), mesh, cores=rows * len(ranges))
-        work = [
-            fp.CoreWork(core=c.core, start=ranges[i % len(ranges)].start, count=ranges[i % len(ranges)].count)
-            for i, c in enumerate(cores)
-        ]
-        item_row = [i // len(ranges) for i in range(len(work))]
-        item_group = [i % len(ranges) for i in range(len(work))]
-        pairs_per_row = len(ranges)
+    head = _fused_head(logits)
+    if head is not None:
+        # HT3: the fused head's per-item row maxima (its items interleave id ranges: merge's id tie-break)
+        if candidates:
+            raise ValueError("the fused LM head's greedy pairs carry no candidate row")
+        pairs = head.pairs()
+        pairs_per_row = head.items
+        defines = [("GT_ID_TIES", "1")]
     else:
-        work = fp.split_work(tiles, mesh, cores=min(SCAN_CORES, tiles, grid.x * grid.y))
-        item_row = [0] * len(work)
-        item_group = list(range(len(work)))
-        pairs_per_row = len(work)
-    grid = fp.core_rectangle(work, mesh)
-    pairs_lanes = -(-4 * pairs_per_row // 16) * 16  # 16 bytes per pair, the row padded to the 64-byte DRAM read grain
-    pairs = fp.allocate((1, 1, rows, pairs_lanes), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT, mesh, memory_config)
-    lists = row = None
-    if candidates:
-        lists = fp.allocate((1, 1, len(work), 2 * candidates), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT, mesh, memory_config)
-        row = fp.allocate((1, 1, 1, 2 * candidates), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT, mesh, memory_config)
-    source, sources, segmented = _scan_source(logits)
-    scan_tensors = [source, pairs] + ([lists] if candidates else [])
-    defines = [("GT_CANDIDATE_ROW", "1")] if candidates else []  # the kernels' list / row branches (see scan.cpp)
-    scan = fp.reader_kernel(
-        KERNELS["scan"],
-        grid,
-        [a for t in scan_tensors for a in fp.accessor_args(t)],
-        [
-            (
-                w.core,
-                [source.buffer_address(), pairs.buffer_address(), w.start, w.count, item_group[i]]
-                + ([lists.buffer_address()] if candidates else [0])
-                + ([item_row[i]] if split else [0] if segmented else [])
-                + (logits.segments(w.start, w.count) if segmented else []),
+        grid = mesh.compute_with_storage_grid_size()
+        split = rows > 1 and lane_split()
+        if split:
+            # (row, tile group) items in linear core order: core r * G + g takes row r, tile group g
+            groups = max(1, min(LANE_SPLIT_CORES // rows, tiles, grid.x * grid.y // rows))
+            ranges = fp.split_work(tiles, mesh, cores=groups)
+            cores = fp.split_work(rows * len(ranges), mesh, cores=rows * len(ranges))
+            work = [
+                fp.CoreWork(core=c.core, start=ranges[i % len(ranges)].start, count=ranges[i % len(ranges)].count)
+                for i, c in enumerate(cores)
+            ]
+            item_row = [i // len(ranges) for i in range(len(work))]
+            item_group = [i % len(ranges) for i in range(len(work))]
+            pairs_per_row = len(ranges)
+        else:
+            work = fp.split_work(tiles, mesh, cores=min(SCAN_CORES, tiles, grid.x * grid.y))
+            item_row = [0] * len(work)
+            item_group = list(range(len(work)))
+            pairs_per_row = len(work)
+        grid = fp.core_rectangle(work, mesh)
+        # 16 bytes per pair, the row padded to the 64-byte DRAM read grain
+        pairs_lanes = -(-4 * pairs_per_row // 16) * 16
+        pairs = fp.allocate((1, 1, rows, pairs_lanes), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT, mesh, memory_config)
+        lists = row = None
+        if candidates:
+            lists = fp.allocate(
+                (1, 1, len(work), 2 * candidates), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT, mesh, memory_config
             )
-            for i, w in enumerate(work)
-        ],
-        defines=defines,
-        named={
-            "cb_stage": CB_STAGE,
-            "lanes_per_tile": TILE,
-            "rows": rows,
-            "candidates": candidates,
-            "lane_split": int(split),
-            "segmented": int(segmented),
-        },
-    )
-    scan_tensors = sources + scan_tensors[1:]
-    if rows == 1:
-        scan_pages = scan_stage_pages(max(w.count for w in work), candidates)
-    elif split:
-        scan_pages = -(
-            -(128 * max(w.count for w in work) + 16) // 2048
-        )  # 128 bytes per tile (its two grains) + the pair
-    else:
-        scan_pages = max(w.count for w in work) + 1  # one 2 KB slot per tile + the pairs
-    fp.run_program(
-        scan_tensors,
-        fp.program_descriptor([scan], cbs=[fp.cb_descriptor(CB_STAGE, ttnn.bfloat16, 2048, scan_pages, grid)]),
-    )
+            row = fp.allocate((1, 1, 1, 2 * candidates), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT, mesh, memory_config)
+        source, sources, segmented = _scan_source(logits)
+        scan_tensors = [source, pairs] + ([lists] if candidates else [])
+        defines = [("GT_CANDIDATE_ROW", "1")] if candidates else []  # the kernels' list / row branches (see scan.cpp)
+        scan = fp.reader_kernel(
+            KERNELS["scan"],
+            grid,
+            [a for t in scan_tensors for a in fp.accessor_args(t)],
+            [
+                (
+                    w.core,
+                    [source.buffer_address(), pairs.buffer_address(), w.start, w.count, item_group[i]]
+                    + ([lists.buffer_address()] if candidates else [0])
+                    + ([item_row[i]] if split else [0] if segmented else [])
+                    + (logits.segments(w.start, w.count) if segmented else []),
+                )
+                for i, w in enumerate(work)
+            ],
+            defines=defines,
+            named={
+                "cb_stage": CB_STAGE,
+                "lanes_per_tile": TILE,
+                "rows": rows,
+                "candidates": candidates,
+                "lane_split": int(split),
+                "segmented": int(segmented),
+            },
+        )
+        scan_tensors = sources + scan_tensors[1:]
+        if rows == 1:
+            scan_pages = scan_stage_pages(max(w.count for w in work), candidates)
+        elif split:
+            scan_pages = -(
+                -(128 * max(w.count for w in work) + 16) // 2048
+            )  # 128 bytes per tile (its two grains) + the pair
+        else:
+            scan_pages = max(w.count for w in work) + 1  # one 2 KB slot per tile + the pairs
+        fp.run_program(
+            scan_tensors,
+            fp.program_descriptor([scan], cbs=[fp.cb_descriptor(CB_STAGE, ttnn.bfloat16, 2048, scan_pages, grid)]),
+        )
     values = fp.allocate((1, 1, rows, 1), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh, memory_config)
     indices = fp.allocate((1, 1, rows), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, mesh, memory_config)
     packed = fp.allocate((1, 1, rows, packed_lanes), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT, mesh, memory_config)
@@ -338,7 +357,8 @@ def greedy_candidates(
             ],
         ),
     )
-    ttnn.deallocate(pairs)
+    if head is None:
+        ttnn.deallocate(pairs)
     if candidates:
         ttnn.deallocate(lists)
     for tensor in (values, indices, packed) + ((row,) if candidates else ()):
@@ -542,8 +562,11 @@ def greedy_candidates_fused(lm_head, logits, *, values_by_gather: bool = False, 
 
     embedding = _embedding()
     rows = lm_head._validate_logits(logits)
-    if rows != 1:
+    fused_head = _fused_head(logits.tensor) is not None  # HT3: 1..4 rows, the head's pairs (merge's rows form)
+    if rows != 1 and not fused_head:
         return type(lm_head).greedy_candidates(lm_head, logits, values_by_gather=values_by_gather)
+    if fused_head and candidate_row is not None:
+        raise ValueError("the fused LM head's greedy form carries no candidate row")
     # the 64-byte packed row: an 8-byte row would be padded to the 64-byte alignment and take all_gather's slower
     # composite path
     if candidate_row is None:
@@ -556,7 +579,7 @@ def greedy_candidates_fused(lm_head, logits, *, values_by_gather: bool = False, 
             candidates=CANDIDATES,
             vocab_start=candidate_row.shard_vocab_start,
         )
-    marked = [(indices, (1, 1, rows)), (values, (1, 1, rows, 1)), (packed, (1, 1, 1, PACKED_LANES_ROWS))]
+    marked = [(indices, (1, 1, rows)), (values, (1, 1, rows, 1)), (packed, (1, 1, rows, PACKED_LANES_ROWS))]
     if row is not None:
         marked.append((row, (1, 1, 1, 2 * CANDIDATES)))
     for tensor, shape in marked:
@@ -717,18 +740,33 @@ def candidate_rows(logits, *, vocab_start, memory_config=ttnn.DRAM_MEMORY_CONFIG
     ids (the one-row candidate row's rule)."""
 
     rows = _rows_of(logits)
-    sources = _scan_source(logits)[1]
     if not 1 <= rows <= TILE:
         raise ValueError(f"candidate rows take 1..{TILE} rows (one row tile), got {rows}")
     if candidates != CANDIDATES:
         raise ValueError(f"candidates is {CANDIDATES}, got {candidates}")
     mesh = logits.device()
+    head = _fused_head(logits)
+    if head is not None:
+        # HT3: the fused head's per-item top-32 lists (interleaved id ranges: rows_merge's id tie-break)
+        return _merge_rows(head.lists(), head.items, rows, vocab_start, memory_config, logits, id_ties=True)
+    sources = _scan_source(logits)[1]
     tiles = int(logits.shape[3]) // TILE
     grid = mesh.compute_with_storage_grid_size()
     groups = rows_scan_groups(rows, tiles, grid.x * grid.y)
     lists = fp.allocate((1, 1, rows * groups, 2 * candidates), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT, mesh, memory_config)
     descriptor = rows_scan_program(logits, lists, mesh, rows=rows, candidates=candidates)
     fp.run_program([*sources, lists], descriptor)
+    out = _merge_rows(lists, groups, rows, vocab_start, memory_config, logits)
+    ttnn.deallocate(lists)
+    return out
+
+
+def _merge_rows(lists, groups, rows, vocab_start, memory_config, logits, *, id_ties: bool = False):
+    """rows_merge (one core per row) of ``groups`` lists per row into the shard's candidate rows; ``id_ties``: equal
+    values by the lowest id (the fused head's items interleave id ranges) instead of the group order."""
+
+    candidates = CANDIDATES
+    mesh = lists.device()
     out = fp.allocate((1, 1, rows, 2 * candidates), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT, mesh, memory_config)
     row_cores = fp.split_work(rows, mesh, cores=rows)
     merge_grid = fp.core_rectangle(row_cores, mesh)
@@ -738,6 +776,7 @@ def candidate_rows(logits, *, vocab_start, memory_config=ttnn.DRAM_MEMORY_CONFIG
         merge_grid,
         [a for t in tensors for a in fp.accessor_args(t)],
         [(c.core, [t.buffer_address() for t in tensors] + [r]) for r, c in enumerate(row_cores)],
+        defines=[("GT_ID_TIES", "1")] if id_ties else [],
         named={"cb_stage": CB_STAGE, "groups": groups, "candidates": candidates},
     )
     fp.run_program(
@@ -746,7 +785,6 @@ def candidate_rows(logits, *, vocab_start, memory_config=ttnn.DRAM_MEMORY_CONFIG
             [merge], cbs=[fp.cb_descriptor(CB_STAGE, ttnn.bfloat16, 2048, rows_merge_stage_pages(groups), merge_grid)]
         ),
     )
-    ttnn.deallocate(lists)
     out.update_tensor_topology(logits.tensor_topology())  # local partials, as the chain's per-shard pack
     return out
 

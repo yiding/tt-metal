@@ -68,6 +68,7 @@ from . import gr_rows  # after gr_slab: its composed references run gr_slab's pr
 from . import qsa_prefill  # T9: the TP2 prefill QSA glue programs
 from . import drafter_switches  # D37: the drafter's op-sequence kill switches
 from . import draft_derive  # D44: after position_derive (its templates and staging helpers)
+from . import lm_head_topk  # HT3: the fused LM head (greedy_tail's merges read its forms)
 
 __all__ = [
     "ALL",

@@ -32,11 +32,13 @@ from models.demos.blackhole.qwen38_flash_next.tests.test_greedy_tail_tp_device i
 from models.demos.blackhole.qwen38_flash_next.ttnn import mtp_v2
 from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import MESH_SHAPE, replicate_tensor_2d_mesh_mapper
 from models.demos.blackhole.qwen38_flash_next.ttnn.embedding import (
+    FUSED_HEAD_MAX_ROWS,
     Qwen38IOCache,
     Qwen38TTNNLMHead,
     Qwen38TTNNModelIOWeights,
 )
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import greedy_tail
+from models.demos.blackhole.qwen38_flash_next.ttnn.fused.lm_head_topk import FusedHeadLogits
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1" or not os.environ.get("QWEN38_CHECKPOINT"),
@@ -95,7 +97,9 @@ def _host_logits(tensor) -> torch.Tensor:
 
 def _release(*items):
     for item in items:
-        if isinstance(item, greedy_tail.LogitChunks):
+        if getattr(item, "fused_head_form", False):  # HT3: lm_head_topk's form (its outputs and its input copy)
+            item.release()
+        elif isinstance(item, greedy_tail.LogitChunks):
             for tensor in item.tensors:
                 ttnn.deallocate(tensor)
         elif item is not None:
@@ -144,12 +148,15 @@ def test_sampled_draft_head_reads_the_bf4_chunks(tp_harness, tmp_path):
                 assert head is draft_head
                 whole = mtp_v2.drafter_logits(head, hidden, chunks=False).tensor
                 parts = mtp_v2.drafter_logits(head, hidden, chunks=True).tensor
-            assert isinstance(parts, greedy_tail.LogitChunks)
+            # HT3: with lm_head_topk on, 1..4 rows take the fused head (no logits: the scans' forms only)
+            fused = getattr(draft_head, "fused_head_geometry", None) is not None and rows <= FUSED_HEAD_MAX_ROWS
+            assert isinstance(parts, FusedHeadLogits if fused else greedy_tail.LogitChunks), (rows, type(parts))
             reference = verify_head(hidden).tensor
             if rows == 1:
-                kwargs = dict(
-                    packed_lanes=greedy_tail.PACKED_LANES_ROWS, candidates=greedy_tail.CANDIDATES, vocab_start=vocab_start
-                )
+                # (the fused head's greedy form carries no candidate row; its candidate rows are checked below)
+                kwargs = dict(packed_lanes=greedy_tail.PACKED_LANES_ROWS)
+                if not fused:
+                    kwargs.update(candidates=greedy_tail.CANDIDATES, vocab_start=vocab_start)
                 want = greedy_tail.greedy_candidates(whole, **kwargs)
                 got = greedy_tail.greedy_candidates(parts, **kwargs)
                 for name, a, b in zip(("values", "indices", "packed", "row"), got, want):

@@ -43,6 +43,41 @@ def tp_size_from_env(environ=os.environ) -> int:
     return value
 
 
+# Kernel-config ring (GL1, 2026-12-17). Each trace's programs get their runtime args, CB configs and kernel binaries
+# placed in a per-core L1 ring by tt-metal's trace allocator (SimpleTraceAllocator), which starts empty in every trace
+# (every segment of a segmented trace). With the default 69 KiB ring, a 26-43 KiB binary (rows_scan 43, sparse_sdpa
+# 43, moe_compute 26) often cannot be placed without overwriting a program launched one or two before it, so the
+# dispatcher stalls until that program ends and then writes the binary: 2-7 us launch gaps, ~0.2 ms per B=1 pass.
+# Giving the ring 64 KiB more L1 (worker_l1_size smaller by as much) removes every such stall in the logged traces.
+# Placement only: the same programs, arguments and binaries. QWEN38_KERNEL_CONFIG_EXTRA_KIB (default 64; 0 = the
+# tt-metal default, no worker_l1_size passed). The launcher (tools/qwen38_vllm_serve.sh) passes the same value.
+KERNEL_CONFIG_EXTRA_ENV = "QWEN38_KERNEL_CONFIG_EXTRA_KIB"
+KERNEL_CONFIG_EXTRA_KIB_DEFAULT = 64
+# Blackhole Tensix default worker_l1_size: MEM_L1_SIZE (1536 KiB) - DEFAULT_UNRESERVED base (MEM_MAP_END 41,888 +
+# the 69 KiB default ring, 64-byte aligned = 112,576).
+BH_DEFAULT_WORKER_L1_SIZE = 1_460_288
+
+
+def kernel_config_extra_kib(environ=os.environ) -> int:
+    """``QWEN38_KERNEL_CONFIG_EXTRA_KIB`` (0-512; default 64): extra kernel-config ring L1, in KiB."""
+
+    raw = environ.get(KERNEL_CONFIG_EXTRA_ENV, str(KERNEL_CONFIG_EXTRA_KIB_DEFAULT))
+    try:
+        value = int(raw)
+    except ValueError:
+        raise ValueError(f"{KERNEL_CONFIG_EXTRA_ENV} must be an integer 0-512, got {raw!r}") from None
+    if not 0 <= value <= 512:
+        raise ValueError(f"{KERNEL_CONFIG_EXTRA_ENV} must be 0-512, got {value}")
+    return value
+
+
+def mesh_open_l1_params(environ=os.environ) -> dict[str, int]:
+    """The ``open_mesh_device`` keyword for the kernel-config ring: ``{"worker_l1_size": N}``, or ``{}`` at 0."""
+
+    extra = kernel_config_extra_kib(environ)
+    return {"worker_l1_size": BH_DEFAULT_WORKER_L1_SIZE - extra * 1024} if extra else {}
+
+
 _COUNT_WORDS = {1: "one", 2: "two", 4: "four"}
 
 # The active model's (``QWEN38_MODEL``, see ``manifests.py``) config identity and layer schedule; for the first model

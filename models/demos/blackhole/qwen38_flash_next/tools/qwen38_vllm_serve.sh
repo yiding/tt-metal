@@ -55,7 +55,8 @@
 # --max-num-batched-tokens 32704), --block-size 2048 (the paged QSA pools' page; not with
 # QWEN38_QSA_PAGED=0), --reasoning-parser qwen3 (serve only) and
 # --additional-config '{"tt": {"num_command_queues": 2, "l1_small_size": 24576, "trace_region_size": 0,
-# "sample_on_device_mode": "all"}}'. Two command queues are required: the adapter refuses any other count.
+# "sample_on_device_mode": "all", "worker_l1_size": 1394752}}' (worker_l1_size: QWEN38_KERNEL_CONFIG_EXTRA_KIB*, below).
+# Two command queues are required: the adapter refuses any other count.
 #
 # Idle power (PW2, PW3): after QWEN38_IDLE_CLOCK_S* seconds (default 30) with no model call the cards go to the long-idle
 # AI clock and their GDDR PHY powers down (QWEN38_IDLE_GDDR*, default 1; 0 keeps the clock idle only;
@@ -281,7 +282,19 @@ if [[ -z "${TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES:-}" ]]; then
     fi
 fi
 [[ -n "${TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES:-}" ]] && export TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES
-TT_CONFIG='{"tt": {"num_command_queues": 2, "l1_small_size": 24576, "trace_region_size": 0, "sample_on_device_mode": "all"}}'
+# Kernel-config ring (GL1): QWEN38_KERNEL_CONFIG_EXTRA_KIB* (default 64) KiB more per-core L1 for the trace allocator's
+# ring of runtime args and kernel binaries, as worker_l1_size = the Blackhole default (1,460,288) minus that; 0 passes
+# no worker_l1_size (the tt-metal default ring). config.mesh_open_l1_params is the same rule for the eager tools.
+kc_extra="${QWEN38_KERNEL_CONFIG_EXTRA_KIB:-64}"
+if [[ ! "$kc_extra" =~ ^[0-9]{1,3}$ ]] || ((10#$kc_extra > 512)); then
+    echo "QWEN38_KERNEL_CONFIG_EXTRA_KIB must be an integer 0-512, got '$kc_extra'" >&2
+    exit 2
+fi
+kc_extra=$((10#$kc_extra))
+export QWEN38_KERNEL_CONFIG_EXTRA_KIB="$kc_extra"
+l1_kwargs=""
+((kc_extra > 0)) && l1_kwargs=", \"worker_l1_size\": $((1460288 - kc_extra * 1024))"
+TT_CONFIG='{"tt": {"num_command_queues": 2, "l1_small_size": 24576, "trace_region_size": 0, "sample_on_device_mode": "all"'"$l1_kwargs"'}}'
 # The paged QSA pools (QWEN38_QSA_PAGED, default on) take vLLM's block ids as pool blocks: vLLM's default block size
 # (16) is below the pool's minimum page (128), so the launch sets the pool's page size (QWEN38_QSA_PAGE_SIZE*, 2048).
 # The flat caches (QWEN38_QSA_PAGED=0) keep vLLM's default.

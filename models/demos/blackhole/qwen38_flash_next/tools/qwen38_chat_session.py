@@ -34,7 +34,12 @@ from models.demos.blackhole.qwen38_flash_next.chat import (
     VOCAB_SIZE,
     Qwen38ChatFormatError,
 )
-from models.demos.blackhole.qwen38_flash_next.config import DIMS, LAYER_PATTERN
+from models.demos.blackhole.qwen38_flash_next.config import (
+    DIMS,
+    LAYER_PATTERN,
+    kernel_config_extra_kib,
+    mesh_open_l1_params,
+)
 from models.demos.blackhole.qwen38_flash_next.tools import hardware_profiles, physical_route
 from models.demos.blackhole.qwen38_flash_next.tools import qwen38_chat_protocol as protocol
 from models.demos.blackhole.qwen38_flash_next.tools import qwen38_sampling as sampling_step
@@ -1912,6 +1917,7 @@ def open_partition_b_mesh(
             l1_small_size=24576,
             trace_region_size=0,
             **({"num_command_queues": command_queues} if command_queues != 1 else {}),
+            **mesh_open_l1_params(),
         )
         if tuple(int(value) for value in mesh.shape) != MESH_SHAPE:
             mesh.reshape(ttnn.MeshShape(*MESH_SHAPE))
@@ -1936,6 +1942,7 @@ def open_partition_b_mesh(
         "ring_walk_agrees": derivation.get("ring_walk_agrees"),
         "cluster_descriptor": derivation["cluster_descriptor"],
         "fabric_config": FABRIC_CONFIG_NAME,
+        "kernel_config_extra_kib": kernel_config_extra_kib(),
         "collective_topology": "Linear",
         "live_mapping": live_mapping,
         "preopen_runner_lock_proof": lock_proof,

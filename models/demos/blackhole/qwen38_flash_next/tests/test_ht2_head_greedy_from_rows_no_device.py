@@ -22,17 +22,18 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.fused import greedy_tail, reg
 NAME = greedy_tail.HEAD_GREEDY_FROM_ROWS
 
 
-def test_no_device_switch_is_registered_bitwise() -> None:
+def test_no_device_switch_is_registered_bitwise_default_on() -> None:
     assert NAME == "mtp_head_greedy_from_rows"
     assert registry.kernel(NAME).tolerance == registry.BITWISE
+    assert NAME in registry.DEFAULT_ON
     for tp in ("1", "2", "4"):
-        assert registry.enabled(NAME, {"QWEN38_TP": tp, "QWEN38_FUSED": NAME})
+        assert registry.enabled(NAME, {"QWEN38_TP": tp})
         assert not registry.enabled(NAME, {"QWEN38_TP": tp, "QWEN38_FUSED_OFF": NAME})
         assert not registry.enabled(NAME, {"QWEN38_TP": tp, "QWEN38_FUSED_OFF": "all"})
 
 
 def test_no_device_split_resolution() -> None:
-    on = {"QWEN38_TP": "2", "QWEN38_FUSED": NAME}
+    on = {"QWEN38_TP": "2"}
     off = {"QWEN38_TP": "2", "QWEN38_FUSED_OFF": NAME}
     assert mtp_v2.head_greedy_from_rows_resolved(fused_candidates=True, environ=on) is True
     assert mtp_v2.head_greedy_from_rows_resolved(fused_candidates=True, environ=off) is False

@@ -66,6 +66,7 @@ DEFAULT_ON: frozenset[str] = frozenset(
         "router_tail",
         "sampler_tail",
         "sampler_greedy_from_row",
+        "mtp_head_greedy_from_rows",
         "candidate_row",
         "mtp_mixer_ds",
         "mtp_mixer",

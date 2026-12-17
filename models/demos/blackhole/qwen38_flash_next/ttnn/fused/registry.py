@@ -81,6 +81,7 @@ DEFAULT_ON: frozenset[str] = frozenset(
         "shared_expert",
         "moe_dense",
         "host_routed_pack",
+        "lm_head_topk",
     }
 )
 

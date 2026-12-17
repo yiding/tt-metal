@@ -140,7 +140,7 @@ def test_fused_kernels_serve_only_where_admitted() -> None:
     # (a TP2 decode program), and D40 C's verify index tail (TP2), and D44's draft derive (TP2, the fused rows main tail),
     # and D45's fused MTP input mixer (a TP2 decode program; TP1 / TP4 keep the D19 fast forms / DS chain), and DQ1's
     # verify derive (TP2, as D44's), and MT1's packed rows P2 (a form of D45's programs), and AG1's decode gather in
-    # the GR read (a TP2 fabric transport)
+    # the GR read (a TP2 fabric transport), and HT3's fused draft LM head (TP2, proven on the served TP2 chunks)
     tp4_excluded = frozenset(
         {
             "mtp_mixer",
@@ -163,6 +163,7 @@ def test_fused_kernels_serve_only_where_admitted() -> None:
             "qsa_prefill_gate",
             "qsa_prefill_qk_tail",
             "qsa_prefill_row_group",
+            "lm_head_topk",
         }
     )
     assert frozenset(name for name in fused.default_names() if 4 not in fused.registry.tp_admitted(name)) == tp4_excluded

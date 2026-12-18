@@ -181,7 +181,11 @@ class NC95:
                     w_decay=self._dense(a + "w_decay", kind="small"),  # bf16 in serving (N=24/72 < MXFP8 minimum)
                     w_beta=self._dense(a + "w_beta", kind="small"),
                     conv=torch.cat(
-                        [self._vec(a + "q_conv1d.weight"), self._vec(a + "k_conv1d.weight"), self._vec(a + "v_conv1d.weight")]
+                        [
+                            self._vec(a + "q_conv1d.weight"),
+                            self._vec(a + "k_conv1d.weight"),
+                            self._vec(a + "v_conv1d.weight"),
+                        ]
                     ),  # [3072+9216+4608, 4]
                     A=torch.exp(self._vec(a + "decay.A_log")),
                     dt_bias=self._vec(a + "decay.dt_bias"),
@@ -205,7 +209,9 @@ class NC95:
         self.readout = torch.sigmoid(self._vec("wide_residual_readout.read_logit"))
         self.final_norm = self._vec("norm.weight")
         w = self.ck.get("output.weight")
-        self.head = nx.bfp_round(w.float().t().contiguous(), 7).t().contiguous() if self.p.lm_head == "bfp8" else w.float()
+        self.head = (
+            nx.bfp_round(w.float().t().contiguous(), 7).t().contiguous() if self.p.lm_head == "bfp8" else w.float()
+        )
 
     def _load_mtp(self):
         m = {"norm_e": self._vec("mtp_norm_e.weight"), "norm_h": self._vec("mtp_norm_h.weight")}
@@ -431,7 +437,9 @@ class NC95:
         # badly on a busy host); contributions are summed in expert-id order, so the result does not depend on
         # scheduling.
         if self._pool is None:  # torch's thread count is per thread: workers run single-threaded ops
-            self._pool = ThreadPoolExecutor(max_workers=torch.get_num_threads(), initializer=torch.set_num_threads, initargs=(1,))
+            self._pool = ThreadPoolExecutor(
+                max_workers=torch.get_num_threads(), initializer=torch.set_num_threads, initargs=(1,)
+            )
         parts = list(self._pool.map(one, torch.unique(ids).tolist()))
         for rows, contrib in parts:
             acc.index_add_(0, rows, contrib)
@@ -509,7 +517,9 @@ class NC95:
         return self.r(rms_norm(y + resid, m["norm"]))
 
     def head_argmax(self, h, chunk=256):
-        return torch.cat([F.linear(h[i : i + chunk].float(), self.head).argmax(-1) for i in range(0, h.shape[0], chunk)])
+        return torch.cat(
+            [F.linear(h[i : i + chunk].float(), self.head).argmax(-1) for i in range(0, h.shape[0], chunk)]
+        )
 
     def mtp_step(self, next_tokens, hidden, st):
         """One drafter pass over a chunk with the drafter's own KV cache (bf16 KV; fp8_kv_cache is false for MTP).

@@ -43,9 +43,13 @@ def bfp_round(x: torch.Tensor, mbits: int) -> torch.Tensor:
 
 
 def pow2_ceil_scale(amax: torch.Tensor, fmax: float = 448.0) -> torch.Tensor:
-    """Power-of-two scale >= amax/fmax (UE8M0 'round up'); 0 for an all-zero block."""
+    """Power-of-two scale >= amax/fmax (UE8M0 'round up'); 0 for an all-zero block.
+
+    As the reference's bit trick `(bits(scale) + 0x7FFFFF) & 0x7F800000` (indexer.py `_ue8m0_scale_from_amax`), a
+    denormal scale rounds up to 2^-126, so 1/scale stays finite (no 0 * inf = NaN on tiny blocks)."""
     sc = amax.float() / fmax
-    out = torch.exp2(torch.ceil(torch.log2(torch.where(sc > 0, sc, torch.ones_like(sc)))))
+    e = torch.ceil(torch.log2(torch.where(sc > 0, sc, torch.ones_like(sc)))).clamp_min(-126.0)
+    out = torch.exp2(e)
     return torch.where(sc > 0, out, torch.zeros_like(out))
 
 

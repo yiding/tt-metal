@@ -37,7 +37,12 @@ def main():
     ck = Checkpoint()
     out = []
     mats = []
-    for n in ("layers.5.experts.77.w1", "layers.66.experts.300.w2", "layers.30.experts.5.w1", "mtp_layers.0.experts.9.w2"):
+    for n in (
+        "layers.5.experts.77.w1",
+        "layers.66.experts.300.w2",
+        "layers.30.experts.5.w1",
+        "mtp_layers.0.experts.9.w2",
+    ):
         W = nx.mxfp4_dequant(ck.get(n + ".weight"), ck.get(n + ".weight_scale"))
         mats.append((n + " in1=W^T (blocks along N)", W.t().contiguous()))
         mats.append((n + " W (blocks along K)", W))

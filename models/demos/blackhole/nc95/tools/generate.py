@@ -26,7 +26,14 @@ import torch  # noqa: E402
 import torch.nn.functional as F  # noqa: E402
 
 from models.demos.blackhole.nc95.reference.model import NC95, Precision, chain_acceptance  # noqa: E402
-from models.demos.blackhole.nc95.tools.common import EOS, chat_tokens, cpu_seconds, decode, load_avg, rss_gb  # noqa: E402
+from models.demos.blackhole.nc95.tools.common import (
+    EOS,
+    chat_tokens,
+    cpu_seconds,
+    decode,
+    load_avg,
+    rss_gb,
+)  # noqa: E402
 
 
 def main():
@@ -48,7 +55,9 @@ def main():
     items = []
     for p in prompts:
         ids = chat_tokens(p["user"], p.get("effort"), p.get("system"))
-        items.append({"id": p["id"], "prompt_len": len(ids), "prompt": ids, "gen": [], "dec_top": [], "st": m.new_state()})
+        items.append(
+            {"id": p["id"], "prompt_len": len(ids), "prompt": ids, "gen": [], "dec_top": [], "st": m.new_state()}
+        )
 
     # batched prefill of all prompts
     c0, w0 = cpu_seconds(), time.time()
@@ -105,7 +114,12 @@ def main():
         c0, w0 = cpu_seconds(), time.time()
         hs = m.forward_multi([(s, m.new_state()) for s in seqs])
         tf_tok = sum(len(s) for s in seqs)
-        log["teacher_forced"] = {"tokens": tf_tok, "wall_s": time.time() - w0, "cpu_s": cpu_seconds() - c0, "load": load_avg()}
+        log["teacher_forced"] = {
+            "tokens": tf_tok,
+            "wall_s": time.time() - w0,
+            "cpu_s": cpu_seconds() - c0,
+            "load": load_avg(),
+        }
         print(json.dumps(log["teacher_forced"]), flush=True)
         for it, h, s in zip(items, hs, seqs):
             P = it["prompt_len"]

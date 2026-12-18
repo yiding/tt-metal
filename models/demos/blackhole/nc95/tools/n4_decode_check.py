@@ -51,12 +51,16 @@ def main():
         decs = {mode: Decoder(m, st, use_trace=(mode == "trace")) for mode in a.modes if mode in ("eager", "trace")}
         decs.update({mode: SpecDecoder(m, st, use_trace=(mode == "spec")) for mode in a.modes if mode.startswith("spec")})
         for mode in a.modes:
+            for other in decs.values():  # one decoder's traces at a time (as in serving)
+                other.release()
             m.reset_state(st)
             P = len(prompt)
             if mode.startswith("spec"):
                 d = decs[mode]
                 tok, g_last = m.prefill(prompt, st, mtp=True)
+                print("spec prefill done", tok, flush=True)
                 drafts = d.start(g_last, P)
+                print("spec start done", drafts, flush=True)
                 gen, ms, acc = [tok], [], []
                 while len(gen) < a.steps + 1:
                     t0 = time.time()
@@ -85,6 +89,10 @@ def main():
             print(mode, gen, [round(x, 1) for x in ms], flush=True)
         for mode, d in decs.items():
             out["runs"][mode]["capture_s"] = {str(k): v for k, v in d.capture_s.items()}
+            out["runs"][mode]["trace_mb"] = {str(k): v for k, v in d.trace_mb.items()}
+            if hasattr(d, "stats"):
+                out["runs"][mode]["unit_ms_median"] = {k: float(torch.tensor(v[1:]).median()) for k, v in d.stats.items()
+                                                       if k.endswith("_ms") and len(v) > 1}
         ref = out["runs"][a.modes[0]]["gen"]
         out["same"] = {mode: r["gen"] == ref for mode, r in out["runs"].items()}
         print("same", out["same"], flush=True)

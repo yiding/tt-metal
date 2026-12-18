@@ -127,6 +127,8 @@ def main():
     ap.add_argument("--max-ctx", type=int, default=4096)
     ap.add_argument("--replays", type=int, default=2)
     ap.add_argument("--rows", type=int, default=1)
+    ap.add_argument("--prefill", type=int, default=0, help="profile a labelled eager prefill of this many tokens instead")
+    ap.add_argument("--prefill-id", default="ctx8k")
     a = ap.parse_args()
     import ttnn
 
@@ -139,6 +141,32 @@ def main():
     try:
         m = NC95Device(mesh, max_ctx=a.max_ctx, load_mtp=False)
         st = m.new_state(mtp=False)
+        if a.prefill:
+            ptoks = next(p for p in json.load(open(a.prompts)) if p["id"] == a.prefill_id)["tokens"][: a.prefill]
+            m.prefill(ptoks, st)  # compile
+            m.reset_state(st)
+            read_programs(mesh)  # drop
+            tb = time.time()
+            m.prefill(ptoks, st)
+            ttnn.synchronize_device(mesh)
+            out["prefill_wall_s"] = time.time() - tb
+            read_programs(mesh)  # drop
+            m.reset_state(st)
+            with Labeler() as lab:
+                lab.active = True
+                m.prefill(ptoks, st)
+                lab.active = False
+                rows_p = read_programs(mesh)
+            out["prefill"] = summarize(rows_p, lab)
+            o = out["prefill"]
+            print("prefill", a.prefill, "wall_s", out["prefill_wall_s"],
+                  json.dumps({k: o[k] for k in ("programs", "kernel_ms", "span_ms", "gaps_ms")}), flush=True)
+            for k in ("component", "site", "op"):
+                for row in o[k][:20]:
+                    print("  ", k, row, flush=True)
+            out["load_end"] = load_avg()
+            json.dump(out, open(a.out, "w"), indent=1)
+            return
         dec = Decoder(m, st, rows=a.rows)
         t0, _ = m.prefill(toks, st)
         read_programs(mesh)  # drop

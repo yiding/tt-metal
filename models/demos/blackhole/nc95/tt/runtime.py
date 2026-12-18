@@ -164,3 +164,11 @@ def dram_view(mesh) -> dict:
         "free_gb": nb * int(v.total_bytes_free_per_bank) / 1e9,
         "largest_free_gb": nb * int(v.largest_contiguous_bytes_free_per_bank) / 1e9,
     }
+
+
+def trace_mb(mesh) -> float:
+    """Trace region in use per card (MB)."""
+    import ttnn
+
+    v = ttnn.get_memory_view(mesh, ttnn.BufferType.TRACE)
+    return int(v.num_banks) * int(v.total_bytes_allocated_per_bank) / 1e6

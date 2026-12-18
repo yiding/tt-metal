@@ -24,8 +24,10 @@ import ttnn
 
 from models.demos.blackhole.nc95.tt.dsa import DevPos, ceil32
 from models.demos.blackhole.nc95.tt.ops import DRAM
+from models.demos.blackhole.nc95.tt.runtime import trace_mb
 
 MIN_BUCKET = int(os.environ.get("NC95_MIN_BUCKET", "256"))
+DEBUG = os.environ.get("NC95_DEBUG") == "1"
 
 
 def bucket(nkeys: int, smax: int) -> int:
@@ -80,6 +82,7 @@ class Decoder:
         self.vocab_ar = m.vocab_ar
         self.traces = {}  # Sp -> (trace id, out pair)
         self.capture_s = {}
+        self.trace_mb = {}  # trace region in use after each capture (MB per card)
 
     def _run(self, Sp):
         dp = self.inp.devpos(self.key_ar, Sp)
@@ -100,12 +103,15 @@ class Decoder:
         else:
             pair, h = self._run(Sp)  # the real step, eager (compiles the bucket's programs)
             out = m.pick_top1(ttnn.to_torch(ttnn.get_device_tensors(pair)[0]).float())
+            for old in [b for b in self.traces if b < Sp]:  # context only grows: keep the current bucket's trace
+                ttnn.release_trace(m.mesh, self.traces.pop(old)[0])
             t0 = time.time()
             tid = ttnn.begin_trace_capture(m.mesh, cq_id=0)
             tpair, _ = self._run(Sp)
             ttnn.end_trace_capture(m.mesh, tid, cq_id=0)
             self.traces[Sp] = (tid, tpair)
             self.capture_s[Sp] = time.time() - t0
+            self.trace_mb[Sp] = trace_mb(m.mesh)
             return out
         return m.pick_top1(ttnn.to_torch(ttnn.get_device_tensors(pair)[0]).float())
 
@@ -160,6 +166,8 @@ class SpecDecoder:
         self.key_ar = m.key_arange(self.smax)
         self.traces = {}
         self.capture_s = {}
+        self.trace_mb = {}
+        self.warm = False  # no capture before every unit kind has run eagerly once (see _exec)
         self.stats = {"steps": 0, "accepted": [], "verify_ms": [], "commit_ms": [], "draft_ms": [], "chain_ms": []}
 
     # ------------------------------------------------------------------------------------------- traced units
@@ -180,28 +188,38 @@ class SpecDecoder:
         ttnn.copy(g, self.Hc)
         return self.m.head_top1(g, self.m.vocab_ar)
 
-    def _commit_all(self, a):
+    def _commit_all(self, a, full=False):
         for s in self.gdp:
-            self._commit(s, a)
+            self._commit(s, a, full)
         return None
 
     def _exec(self, key, fn):
         """Run unit `fn` (traced per key after its first, eager, run); returns its output pair (device) or None."""
-        if not self.use_trace:
+        if not self.use_trace or not self.warm:
+            if DEBUG:
+                print("spec eager", key, flush=True)
             return fn()
         if key in self.traces:
             tid, out = self.traces[key]
             ttnn.execute_trace(self.m.mesh, tid, cq_id=0, blocking=False)
             return out
+        if DEBUG:
+            print("spec eager+capture", key, flush=True)
         out = fn()  # the real run, eager
         if out is not None:
             out_host = ttnn.to_torch(ttnn.get_device_tensors(out)[0]).float()
+        sp = key[1] if key[0] != "commit" else 0
+        for old in [k for k in self.traces if k[0] != "commit" and k[1] < sp]:  # keep the current bucket's traces
+            ttnn.release_trace(self.m.mesh, self.traces.pop(old)[0])
         t0 = time.time()
         tid = ttnn.begin_trace_capture(self.m.mesh, cq_id=0)
         tout = fn()
         ttnn.end_trace_capture(self.m.mesh, tid, cq_id=0)
         self.traces[key] = (tid, tout)
         self.capture_s[str(key)] = time.time() - t0
+        self.trace_mb[str(key)] = trace_mb(self.m.mesh)
+        if DEBUG:
+            print("spec trace region MB", key, self.trace_mb[str(key)], flush=True)
         return _Host(out_host) if out is not None else None
 
     def _tokens(self, out):
@@ -238,7 +256,13 @@ class SpecDecoder:
         while a < k and drafts[a] == tgt[a]:
             a += 1
         t1 = time.time()
-        if a < k:
+        if not self.warm and self.use_trace:
+            # warm-up step (eager): run every commit variant once, then the real one (full: also for a == k), so
+            # no program of any unit first runs (allocating its cached resources) after a trace was captured
+            for b in range(k):
+                self._commit_all(b, full=True)
+            self._commit_all(a, full=True)
+        elif a < k:
             self._exec(("commit", a), lambda: self._commit_all(a))
         t2 = time.time()
         oh = torch.zeros(1, 1, self.R, 1)
@@ -249,6 +273,7 @@ class SpecDecoder:
         t3 = time.time()
         nxt = [d1] + self._chain_from(p + a + 1, d1)
         t4 = time.time()
+        self.warm = True
         s = self.stats
         s["steps"] += 1
         s["accepted"].append(a)

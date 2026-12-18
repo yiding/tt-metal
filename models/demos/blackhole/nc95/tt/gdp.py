@@ -90,10 +90,11 @@ class GDPLayer:
         st["hist"] = z((1, 1, rows + 3, self.C))
 
     @staticmethod
-    def commit(st, a):
-        """After a verify with a+1 accepted rows: state = snapshot a, conv window = inputs of rows a-2..a."""
+    def commit(st, a, full=False):
+        """After a verify with a+1 accepted rows: state = snapshot a, conv window = inputs of rows a-2..a.
+        All rows accepted leaves the verify's state as is, unless `full` (then it is restored like any other a)."""
         rows = len(st["snap"])
-        if a == rows - 1:
+        if a == rows - 1 and not full:
             return  # the verify already left the all-accepted state
         ttnn.copy(st["snap"][a], st["S"])
         C = int(tuple(st["hist"].shape)[-1])

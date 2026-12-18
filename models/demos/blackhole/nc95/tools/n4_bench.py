@@ -9,7 +9,7 @@ Per prompt and mode: segmented prefill (timed), then greedy decode to max_new to
 Steady-state numbers exclude the steps that ran eagerly to capture a new trace (first step per key bucket).
 Also records the tokens (first divergence from the oracle for the corpus prompts; off vs on identity).
 
-    /data/tools/tt-hw -n nc95-bench /data/q38fn-ws/validation/hwguard.sh 3600 \
+    /data/tools/tt-hw -n nc95-bench /data/q38fn-ws/validation/paged/hwguard.sh 3600 \
         python models/demos/blackhole/nc95/tools/n4_bench.py --prompts .../bench_prompts.json --out bench.json
 """
 

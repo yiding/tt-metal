@@ -61,6 +61,8 @@ def main():
     ap.add_argument("--arm", default="device_tp2")
     ap.add_argument("--threads", type=int, default=16)
     ap.add_argument("--mtp", action="store_true")
+    ap.add_argument("--link", nargs="*", default=[], help="name=run_dir: extra arms to link into runs/ (e.g. the N3 device)")
+    ap.add_argument("--pair", nargs="*", default=["dev_bf4", "dev_bf8"], help="arms to pair the new arm against")
     a = ap.parse_args()
     torch.set_num_threads(a.threads)
     t0 = time.time()
@@ -71,6 +73,11 @@ def main():
     for arm in ("oracle", "dev_bf4", "dev_bf8", "serving"):
         src, dst = os.path.join(N1, "runs", arm), os.path.join(a.dir, "runs", arm)
         if os.path.exists(src) and not os.path.exists(dst):
+            os.symlink(src, dst)
+    for spec in a.link:
+        name, src = spec.split("=", 1)
+        dst = os.path.join(a.dir, "runs", name)
+        if not os.path.exists(dst):
             os.symlink(src, dst)
     corpus = json.load(open(os.path.join(N1, "corpus.json")))
     head = Checkpoint().f32("output.weight")
@@ -119,7 +126,7 @@ def main():
            "load_start": dlog["load_start"], "load_end": dlog["load_end"], "analysis_wall_s": time.time() - t0,
            "analysis_load_end": load_avg()}
     json.dump(log, open(os.path.join(od, "log.json"), "w"), indent=1)
-    out = {"device_vs_dev_bf4": paired(a.dir, corpus, a.arm, "dev_bf4"), "device_vs_dev_bf8": paired(a.dir, corpus, a.arm, "dev_bf8")}
+    out = {f"{a.arm}_vs_{b}": paired(a.dir, corpus, a.arm, b) for b in a.pair}
     json.dump(out, open(os.path.join(a.dir, f"paired_{a.arm}.json"), "w"), indent=1)
     for k, v in out.items():
         print(k, json.dumps({kk: vv for kk, vv in v.items() if not kk.startswith("per_seq")}))

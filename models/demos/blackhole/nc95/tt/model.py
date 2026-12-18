@@ -41,6 +41,7 @@ class NC95Device:
                  expert_ck: str = "hifi4", cache: str | None = None, load_head: bool | None = None):
         """blocks: subset of block indices to build (None = all); used by the per-block tests."""
         t0 = time.time()
+        self.decoders = []  # traced decoders on this model (tt/decode.py); see release_traces
         self.mesh = mesh
         self.ops = ops = Ops(mesh)
         self.tp = ops.tp
@@ -180,6 +181,7 @@ class NC95Device:
         tokens = [int(t) for t in tokens]
         P = len(tokens)
         assert st["pos"] == 0 and seg % 32 == 0
+        self.release_traces()  # prefill runs programs for new shapes: no captured trace may be alive (decode.py)
         t0 = g_last = None
         for a in range(0, P, seg):
             b = min(P, a + seg)
@@ -194,6 +196,11 @@ class NC95Device:
                     g_last = ttnn.slice(g, [0, 0, b - a - 1, 0], [1, 1, b - a, self.d.dim])
             ttnn.deallocate(h)
         return t0, g_last
+
+    def release_traces(self):
+        """Release every captured decode trace (decoders recapture after their next eager step)."""
+        for d in self.decoders:
+            d.release()
 
     def forward_x(self, x, st, pos, trace=None):
         """Blocks + final read on embedded rows x fp32 [1, 1, T, D] at pos (int or DevPos); does not touch st["pos"]."""

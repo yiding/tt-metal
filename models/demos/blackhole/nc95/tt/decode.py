@@ -10,8 +10,12 @@ those buffers: the causal mask (arange <= position), the KV write rows (`paged_u
 GDP states are updated in place. Rows (`rows`) is a parameter: 1 for plain decode, k+1 for a speculative verify.
 
 Trace safety: every buffer a trace reads or writes across replays (model state, inputs, constants) is allocated
-before the first capture, and a trace's own outputs are consumed before another trace runs. The first step in a new
-bucket runs eagerly (compiling its programs; that is the real step), then the bucket is captured for later steps.
+before the first capture, and a trace's own outputs are consumed before another trace runs. A program's first run
+allocates its cached resources (e.g. the all-gather's global semaphores); if that happens while a captured trace is
+alive, they can land in the trace's freed intermediates and its next replay corrupts them (card hangs, N4). So no
+eager work runs while a trace that will replay again is alive: prefill releases all traces
+(`NC95Device.release_traces`), and a new key bucket releases all traces, runs its first step eagerly (the real step,
+compiling the bucket's programs) and captures afterwards. Only the current bucket's traces are ever resident.
 """
 
 from __future__ import annotations
@@ -82,6 +86,7 @@ class Decoder:
         self.vocab_ar = m.vocab_ar
         self.traces = {}  # Sp -> (trace id, out pair)
         self.capture_s = {}
+        m.decoders.append(self)
         self.trace_mb = {}  # trace region in use after each capture (MB per card)
 
     def _run(self, Sp):
@@ -101,10 +106,9 @@ class Decoder:
             tid, pair = self.traces[Sp]
             ttnn.execute_trace(m.mesh, tid, cq_id=0, blocking=False)
         else:
+            m.release_traces()  # before any eager run (module docstring)
             pair, h = self._run(Sp)  # the real step, eager (compiles the bucket's programs)
             out = m.pick_top1(ttnn.to_torch(ttnn.get_device_tensors(pair)[0]).float())
-            for old in [b for b in self.traces if b < Sp]:  # context only grows: keep the current bucket's trace
-                ttnn.release_trace(m.mesh, self.traces.pop(old)[0])
             t0 = time.time()
             tid = ttnn.begin_trace_capture(m.mesh, cq_id=0)
             tpair, _ = self._run(Sp)
@@ -167,7 +171,9 @@ class SpecDecoder:
         self.traces = {}
         self.capture_s = {}
         self.trace_mb = {}
-        self.warm = False  # no capture before every unit kind has run eagerly once (see _exec)
+        self.warm = False  # False: this step runs eagerly (new bucket / after a release); captures start next step
+        self.cur = None  # the key bucket the resident traces belong to
+        m.decoders.append(self)  # no capture before every unit kind has run eagerly once (see _exec)
         self.stats = {"steps": 0, "accepted": [], "verify_ms": [], "commit_ms": [], "draft_ms": [], "chain_ms": []}
 
     # ------------------------------------------------------------------------------------------- traced units
@@ -199,6 +205,7 @@ class SpecDecoder:
             if DEBUG:
                 print("spec eager", key, flush=True)
             return fn()
+        assert key[0] == "commit" or key[1] == self.cur, (key, self.cur)
         if key in self.traces:
             tid, out = self.traces[key]
             ttnn.execute_trace(self.m.mesh, tid, cq_id=0, blocking=False)
@@ -208,9 +215,6 @@ class SpecDecoder:
         out = fn()  # the real run, eager
         if out is not None:
             out_host = ttnn.to_torch(ttnn.get_device_tensors(out)[0]).float()
-        sp = key[1] if key[0] != "commit" else 0
-        for old in [k for k in self.traces if k[0] != "commit" and k[1] < sp]:  # keep the current bucket's traces
-            ttnn.release_trace(self.m.mesh, self.traces.pop(old)[0])
         t0 = time.time()
         tid = ttnn.begin_trace_capture(self.m.mesh, cq_id=0)
         tout = fn()
@@ -227,10 +231,18 @@ class SpecDecoder:
         return self.m.pick_top1(h)
 
     # ------------------------------------------------------------------------------------------- host loop
+    def _enter(self, Sp):
+        """Every unit of a step uses the step's key bucket Sp = bucket(p + k + 1). A new bucket releases all traces
+        and runs the step eagerly (warm-up); captures start with the next step."""
+        if Sp != self.cur:
+            self.m.release_traces()
+            self.cur = Sp
+
     def start(self, g_last, P):
         """After `NC95Device.prefill(..., mtp=True)` of P tokens: g_last = the drafter output of row P-1. Returns
         the first drafts (draft 1 from g_last, then the chain at P, P+1..)."""
         m = self.m
+        self._enter(bucket(P + self.R, self.smax))
         ttnn.copy(g_last, self.Hc)
         d = [int(m.pick_top1(ttnn.to_torch(ttnn.get_device_tensors(m.head_top1(g_last, m.vocab_ar))[0]).float())[0])]
         return d + self._chain_from(P, d[0])
@@ -240,7 +252,8 @@ class SpecDecoder:
         m, out, tok = self.m, [], d1
         for j in range(self.k - 1):
             self.cin.set(m.emb[torch.tensor([tok])].float(), p0 + j)
-            tok = int(self._tokens(self._exec(("chain", bucket(p0 + j + 1, self.smax)), lambda Sp=bucket(p0 + j + 1, self.smax): self._chain(Sp)))[0])
+            Sp = self.cur
+            tok = int(self._tokens(self._exec(("chain", Sp), lambda: self._chain(Sp)))[0])
             out.append(tok)
         return out
 
@@ -251,6 +264,7 @@ class SpecDecoder:
         rows = [t0] + list(drafts)
         self.vin.set(m.emb[torch.tensor(rows)].float(), p)
         Sp = bucket(p + self.R, self.smax)
+        self._enter(Sp)
         tgt = self._tokens(self._exec(("verify", Sp), lambda: self._verify(Sp))).tolist()
         a = 0
         while a < k and drafts[a] == tgt[a]:
@@ -287,6 +301,8 @@ class SpecDecoder:
         for tid, _ in self.traces.values():
             ttnn.release_trace(self.m.mesh, tid)
         self.traces.clear()
+        self.warm = False
+        self.cur = None
 
 
 class _Host:

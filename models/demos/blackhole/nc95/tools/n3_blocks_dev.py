@@ -58,7 +58,7 @@ def main():
         for phase, pos in (("prefill", 0), ("decode", len(ref["tokens"]) - 1)):
             for bi in blocks:
                 r = ref[phase][bi]
-                S = [R.upload(mesh, r["S_in"][:, s].reshape(1, 1, -1, 3072)) for s in range(3)]
+                S = R.upload(mesh, r["S_in"].reshape(-1, 3, 3072).permute(1, 0, 2).reshape(1, 3, -1, 3072))
                 tr = {}
                 tb = time.time()
                 m.block(bi, S, st, pos, trace=tr)

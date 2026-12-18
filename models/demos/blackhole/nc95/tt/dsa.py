@@ -80,7 +80,18 @@ class DSALayer:
         return q, k, v, qi, ki, wts
 
     def write_cache(self, st, pos, k, v, ki):
+        """pos: int (prefill chunk at a tile-aligned start, or one row via update_cache) or DevPos (rows at the
+        device-side positions, one paged_update_cache per row; trace-safe)."""
         T = int(tuple(k.shape)[-2])
+        if isinstance(pos, DevPos):
+            for name, x in (("k", k), ("v", v), ("ik", ki)):
+                w = int(tuple(x.shape)[-1])
+                for r in range(T):
+                    xr = x if T == 1 else ttnn.slice(x, [0, 0, r, 0], [1, 1, r + 1, w])
+                    xs = ttnn.to_memory_config(xr, _row_shard(w))
+                    ttnn.experimental.paged_update_cache(st[name], xs, update_idxs_tensor=pos.i32[r])
+                    ttnn.deallocate(xs)
+            return
         for name, x in (("k", k), ("v", v), ("ik", ki)):
             if T == 1:
                 ttnn.update_cache(st[name], x, pos)
@@ -89,20 +100,20 @@ class DSALayer:
                 ttnn.fill_cache(st[name], x, 0, update_idx=pos)
 
     # ------------------------------------------------------------------------------------------------ attention
-    def attend(self, q, qi, wts, st, qpos0, nkeys, masks):
-        """One query chunk: q [1, 1, c, Hq*256], qi [1, 1, c, 512], wts [1, 1, c, 4]; queries at positions
-        qpos0..qpos0+c-1 attend causally over cache rows < nkeys. masks: MaskCache. Returns bf16 [1, 1, c, Hq*256]."""
+    def attend(self, q, qi, wts, st, Sp, mask, use_index):
+        """One query chunk: q [1, 1, c, Hq*256], qi [1, 1, c, 512], wts [1, 1, c, 4]; keys = cache rows < Sp (a
+        multiple of 32), mask [1, 1, c, Sp] fp32 0 / -inf (causal incl. padding). use_index: some row may have more
+        than topk causal keys (rows with fewer keep all: their topk-th largest is -inf). Returns bf16 [1, 1, c, Hq*256]."""
         ops = self.ops
         c = int(tuple(q.shape)[-2])
-        Sp = ceil32(nkeys)
-        K = ttnn.slice(st["k"], [0, 0, 0, 0], [1, 1, Sp, self.hd])
-        V = ttnn.slice(st["v"], [0, 0, 0, 0], [1, 1, Sp, self.hd])
+        full = Sp == int(tuple(st["k"].shape)[-2])
+        K = st["k"] if full else ttnn.slice(st["k"], [0, 0, 0, 0], [1, 1, Sp, self.hd])
+        V = st["v"] if full else ttnn.slice(st["v"], [0, 0, 0, 0], [1, 1, Sp, self.hd])
         qh = ttnn.permute(ttnn.reshape(q, (1, c, self.Hq, self.hd)), (0, 2, 1, 3))  # [1, Hq, c, 256]
         sc = ttnn.matmul(qh, K, transpose_b=True, dtype=ttnn.float32, memory_config=DRAM, compute_kernel_config=ops.mm_ck)
         sc = ttnn.multiply(sc, self.hd**-0.5)
-        mask = masks.causal(qpos0, c, Sp)  # [1, 1, c, Sp] fp32 0 / -inf
-        if qpos0 + c > self.topk:  # some row has more than topk causal keys: indexer selection
-            IK = ttnn.slice(st["ik"], [0, 0, 0, 0], [1, 1, Sp, self.ihd])
+        if use_index:  # indexer selection
+            IK = st["ik"] if full else ttnn.slice(st["ik"], [0, 0, 0, 0], [1, 1, Sp, self.ihd])
             qih = ttnn.permute(ttnn.reshape(qi, (1, c, self.ih, self.ihd)), (0, 2, 1, 3))  # [1, 4, c, 128]
             isc = ttnn.matmul(qih, IK, transpose_b=True, dtype=ttnn.float32, memory_config=DRAM, compute_kernel_config=ops.mm_ck)
             wh = ttnn.reshape(ttnn.permute(ttnn.reshape(wts, (1, c, self.ih, 1)), (0, 2, 1, 3)), (1, self.ih, c, 1))
@@ -122,19 +133,44 @@ class DSALayer:
         return ops.bf16(o)
 
     def __call__(self, x, st, pos, masks, chunk=128):
-        """x bf16 [1, 1, T, 3072] at positions pos..pos+T-1 (cache rows < pos already written)."""
+        """x bf16 [1, 1, T, 3072] at positions pos..pos+T-1 (cache rows < pos already written). pos: int (host masks
+        from `masks`) or DevPos (device positions + mask; all T rows in one chunk)."""
         ops = self.ops
         T = int(tuple(x.shape)[-2])
         q, k, v, qi, ki, wts = self.project(x)
         self.write_cache(st, pos, k, v, ki)
-        outs = []
-        for c0 in range(0, T, chunk):
-            c1 = min(T, c0 + chunk)
-            sl = lambda t: t if (c0 == 0 and c1 == T) else ttnn.slice(t, [0, 0, c0, 0], [1, 1, c1, int(tuple(t.shape)[-1])])  # noqa: E731
-            outs.append(self.attend(sl(q), sl(qi), sl(wts), st, pos + c0, pos + c1, masks))
-        o = outs[0] if len(outs) == 1 else ttnn.concat(outs, dim=2)
+        if isinstance(pos, DevPos):
+            o = self.attend(q, qi, wts, st, pos.Sp, pos.mask, pos.Sp > self.topk)
+        else:
+            outs = []
+            for c0 in range(0, T, chunk):
+                c1 = min(T, c0 + chunk)
+                sl = lambda t: t if (c0 == 0 and c1 == T) else ttnn.slice(t, [0, 0, c0, 0], [1, 1, c1, int(tuple(t.shape)[-1])])  # noqa: E731
+                Sp = ceil32(pos + c1)
+                outs.append(self.attend(sl(q), sl(qi), sl(wts), st, Sp, masks.causal(pos + c0, c1 - c0, Sp), pos + c1 > self.topk))
+            o = outs[0] if len(outs) == 1 else ttnn.concat(outs, dim=2)
         out = ops.linear(o, self.wo, dtype=ttnn.float32)
         return ops.all_reduce(out)
+
+
+_SHARDS = {}
+
+
+def _row_shard(w):
+    """One-tile-row height shard on one core: paged_update_cache's input layout."""
+    if w not in _SHARDS:
+        _SHARDS[w] = ttnn.create_sharded_memory_config((32, w), ttnn.CoreGrid(y=1, x=1), ttnn.ShardStrategy.HEIGHT,
+                                                       ttnn.ShardOrientation.ROW_MAJOR, use_height_and_width_as_shard_shape=True)
+    return _SHARDS[w]
+
+
+class DevPos:
+    """Device-side positions of T consecutive query rows (decode / verify; trace-safe): i32 = T int32 [1] tensors
+    (row r's cache index), mask [1, 1, T, Sp] fp32 (0 where key <= the row's position, -inf elsewhere), Sp = the key
+    bucket (multiple of 32; keys >= Sp are not read)."""
+
+    def __init__(self, i32, mask, Sp):
+        self.i32, self.mask, self.Sp = i32, mask, Sp
 
 
 class MaskCache:

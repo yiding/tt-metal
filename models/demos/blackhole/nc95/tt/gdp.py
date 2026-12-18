@@ -12,10 +12,15 @@ Per-token operands are laid out so one leading-dim slice yields each of them: q 
 
 from __future__ import annotations
 
+import os
+
 import torch
 import ttnn
 
 from models.demos.blackhole.nc95.tt.ops import DRAM, Ops
+
+PREFILL_CHUNKED = os.environ.get("NC95_GDP_CHUNKED", "0") == "1"  # prefill through chunk_gated_delta_rule (N4 step 3)
+PREFILL_SPAN = int(os.environ.get("NC95_GDP_SPAN", "2048"))  # tokens per chunk-op call (6144 interleaved rows)
 
 
 class GDPLayer:
@@ -67,8 +72,35 @@ class GDPLayer:
         )
         return {"S": z((1, self.H, self.dv, self.dk)), "conv": [z((1, 1, 1, self.C)) for _ in range(3)]}
 
+    @staticmethod
+    def reset_state(st):
+        """Zero the persistent state buffers in place (their addresses stay valid for captured traces)."""
+        for t in [st["S"]] + st["conv"]:
+            ttnn.multiply(t, 0.0, output_tensor=t)
+
     # ------------------------------------------------------------------------------------------------ forward
-    def __call__(self, x, st):
+    def alloc_verify(self, st, rows):
+        """Snapshot buffers for a `rows`-row speculative verify: S after each row and the conv input history."""
+        mesh = self.ops.mesh
+        z = lambda shape: ttnn.from_torch(  # noqa: E731
+            torch.zeros(shape), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=mesh,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh), memory_config=DRAM,
+        )
+        st["snap"] = [z((1, self.H, self.dv, self.dk)) for _ in range(rows)]
+        st["hist"] = z((1, 1, rows + 3, self.C))
+
+    @staticmethod
+    def commit(st, a):
+        """After a verify with a+1 accepted rows: state = snapshot a, conv window = inputs of rows a-2..a."""
+        rows = len(st["snap"])
+        if a == rows - 1:
+            return  # the verify already left the all-accepted state
+        ttnn.copy(st["snap"][a], st["S"])
+        C = int(tuple(st["hist"].shape)[-1])
+        for j in range(3):
+            ttnn.copy(ttnn.slice(st["hist"], [0, 0, a + 1 + j, 0], [1, 1, a + 2 + j, C]), st["conv"][j])
+
+    def __call__(self, x, st, verify=False):
         """x: bf16 [1, 1, T, 3072] (normed mixer read). Returns the fp32 all-reduced output [1, 1, T, 3072]."""
         ops = self.ops
         T = int(tuple(x.shape)[-2])
@@ -80,20 +112,26 @@ class GDPLayer:
         ttnn.deallocate(P)
 
         # causal depthwise conv (k=4) with the carried last-3 inputs, then silu
+        # state buffers are persistent (trace-safe): new values are copied into them
         s0, s1, s2 = st["conv"]
         if T == 1:
             y = ttnn.multiply(s0, self.taps[0])
             y = ttnn.add(y, ttnn.multiply(s1, self.taps[1]))
             y = ttnn.add(y, ttnn.multiply(s2, self.taps[2]))
             y = ttnn.add(y, ttnn.multiply(qkv, self.taps[3]))
-            st["conv"] = [s1, s2, qkv]
+            ttnn.copy(s1, s0)
+            ttnn.copy(s2, s1)
+            ttnn.copy(qkv, s2)
         else:
             xc = ttnn.concat([s0, s1, s2, qkv], dim=2)  # [1, 1, 3 + T, C]
+            if verify:
+                ttnn.copy(xc, st["hist"])
             y = None
             for j in range(4):
                 term = ttnn.multiply(ttnn.slice(xc, [0, 0, j, 0], [1, 1, j + T, C]), self.taps[j])
                 y = term if y is None else ttnn.add(y, term)
-            st["conv"] = [ttnn.slice(xc, [0, 0, T + j, 0], [1, 1, T + j + 1, C]) for j in range(3)]
+            for j in range(3):
+                ttnn.copy(ttnn.slice(xc, [0, 0, T + j, 0], [1, 1, T + j + 1, C]), st["conv"][j])
             ttnn.deallocate(xc)
         y = ttnn.silu(y)
 
@@ -102,11 +140,20 @@ class GDPLayer:
         beta_all = ttnn.sigmoid(ttnn.slice(db, [0, 0, 0, H], [1, 1, T, H + H * nh]))  # (t, h, i)
         S = st["S"]
         outs = []
-        for c0 in range(0, T, self.CHUNK):
-            c1 = min(T, c0 + self.CHUNK)
-            S, o = self._recur(S, y, eg_all, beta_all, c0, c1)
-            outs.append(o)
-        st["S"] = S
+        if T > 1 and PREFILL_CHUNKED and not verify:
+            logg_all = ttnn.multiply(ttnn.softplus(ttnn.add(ttnn.slice(db, [0, 0, 0, 0], [1, 1, T, H]), self.dt_bias)), self.negA)
+            Sk = ttnn.permute(S, (0, 1, 3, 2))  # [1, H, dk, dv]: the op's [B, HV, K, V]
+            for c0 in range(0, T, PREFILL_SPAN):
+                c1 = min(T, c0 + PREFILL_SPAN)
+                Sk, o = self._chunked(Sk, y, logg_all, beta_all, c0, c1)
+                outs.append(o)
+            S = ttnn.permute(Sk, (0, 1, 3, 2))
+        else:
+            for c0 in range(0, T, self.CHUNK):
+                c1 = min(T, c0 + self.CHUNK)
+                S, o = self._recur(S, y, eg_all, beta_all, c0, c1, st["snap"] if verify else None)
+                outs.append(o)
+        ttnn.copy(S, st["S"])
         o = outs[0] if len(outs) == 1 else ttnn.concat(outs, dim=2)  # [1, 1, T*H, dv]
 
         # RMSNormGated (group dv, silu gate, norm after gating), then wo (row parallel) + all-reduce
@@ -118,7 +165,37 @@ class GDPLayer:
 
     CHUNK = 128  # tokens per per-token-layout chunk (the [3c, H, 1, 128] tile-padded layouts are 32x their data)
 
-    def _recur(self, S, y, eg_all, beta_all, c0, c1):
+    def _chunked(self, Sk, y, logg_all, beta_all, c0, c1):
+        """Tokens c0..c1-1 through `ttnn.transformer.chunk_gated_delta_rule` on the interleaved sequence of 3n
+        householder steps: row 3t+i has key k_ti, value v_ti, beta_ti, log-gate log(eg_t) at i = 0 and 0 otherwise,
+        query q_t at i = 2 and 0 otherwise; the output of row 3t+2 is o_t. The op casts q/k/v to bf16 and runs its
+        chunk algebra in fp32 accumulation (the per-token recurrence keeps them fp32): not bitwise to the recurrence.
+        Sk: state [1, H, dk, dv] fp32. Returns (Sk, o [1, 1, n*H, dv] fp32)."""
+        ops = self.ops
+        H, dk, dv, nh, C = self.H, self.dk, self.dv, self.nh, self.C
+        n = c1 - c0
+        q = ops.l2norm(ttnn.reshape(ttnn.slice(y, [0, 0, c0, 0], [1, 1, c1, self.nq]), (1, 1, n * H, dk)))
+        q = ttnn.reshape(ttnn.multiply(q, dk**-0.5), (n, 1, H, dk))
+        z = ttnn.multiply(q, 0.0)
+        q = ttnn.reshape(ttnn.concat([z, z, q], dim=1), (1, nh * n, H, dk))
+        k = ops.l2norm(ttnn.reshape(ttnn.slice(y, [0, 0, c0, self.nq], [1, 1, c1, self.nq + self.nk]), (1, 1, n * H * nh, dk)))
+        k = ttnn.reshape(ttnn.permute(ttnn.reshape(k, (n, H, nh, dk)), (0, 2, 1, 3)), (1, nh * n, H, dk))
+        v = ttnn.slice(y, [0, 0, c0, self.nq + self.nk], [1, 1, c1, C])
+        v = ttnn.reshape(ttnn.permute(ttnn.reshape(v, (n, H, nh, dv)), (0, 2, 1, 3)), (1, nh * n, H, dv))
+        g = ttnn.reshape(ttnn.slice(logg_all, [0, 0, c0, 0], [1, 1, c1, H]), (1, n, 1, H))
+        gz = ttnn.multiply(g, 0.0)
+        g = ttnn.reshape(ttnn.concat([g, gz, gz], dim=2), (1, nh * n, H))
+        beta = ttnn.reshape(ttnn.slice(beta_all, [0, 0, c0, 0], [1, 1, c1, H * nh]), (1, n, H, nh))
+        beta = ttnn.reshape(ttnn.permute(beta, (0, 1, 3, 2)), (1, nh * n, H))
+        o, Sk = ttnn.transformer.chunk_gated_delta_rule(
+            q, k, v, g, beta, scale=1.0, initial_state=Sk, output_final_state=True, chunk_size=32)
+        # o: [1, 3n, H, dv] fp32 row-major; keep rows 3t+2
+        o = ttnn.reshape(o, (n, nh, H * dv))
+        o = ttnn.slice(o, [0, nh - 1, 0], [n, nh, H * dv])
+        o = ttnn.to_layout(ttnn.reshape(o, (1, 1, n * H, dv)), ttnn.TILE_LAYOUT)
+        return Sk, ops.f32(o)
+
+    def _recur(self, S, y, eg_all, beta_all, c0, c1, snap=None):
         """Recurrence over tokens c0..c1-1 of the conv output y [1, 1, T, C]. Returns (S, o [1, 1, n*H, dv])."""
         ops = self.ops
         H, dk, dv, nh, C = self.H, self.dk, self.dv, self.nh, self.C
@@ -152,6 +229,8 @@ class GDPLayer:
                 u = ttnn.multiply(ttnn.subtract(vt, sk), bt)
                 S = ttnn.add(S, ttnn.multiply(u, kt))
             outs.append(ops.sum_last(ttnn.multiply(S, qt)))  # [1, H, dv, 1]
+            if snap is not None:
+                ttnn.copy(S, snap[c0 + t])
         o = outs[0] if n == 1 else _concat0(outs)  # [n, H, dv, 1]
         return S, ttnn.reshape(o, (1, 1, n * H, dv))
 

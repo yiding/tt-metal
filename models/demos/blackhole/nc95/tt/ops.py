@@ -98,16 +98,23 @@ class Ops:
         return ttnn.multiply(r, r)
 
     # ------------------------------------------------------------------------------------------- wide residual
-    def read(self, S, factors, norm_w):
+    # The 3 residual streams are one fp32 tensor [1, 3, T, D]; the per-block static read/retain/write factors are
+    # device vectors [1, 3, 1, 1] (built once), so a read is 2 ops + the norm and a write is 3 ops.
+    def factors(self, f):
+        import torch
+
+        return ttnn.from_torch(
+            torch.tensor([float(v) for v in f], dtype=torch.float32).view(1, -1, 1, 1), dtype=ttnn.float32,
+            layout=ttnn.TILE_LAYOUT, device=self.mesh, mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh), memory_config=DRAM,
+        )
+
+    def read(self, S, f, norm_w):
         """bf16( rms( bf16( sum_s f_s * S_s ) ) ): the bf16 reference's rounding points; streams fp32."""
-        mix = ttnn.multiply(S[0], float(factors[0]))
-        for s, f in zip(S[1:], factors[1:]):
-            mix = ttnn.add(mix, ttnn.multiply(s, float(f)))
+        mix = ttnn.sum(ttnn.multiply(S, f), dim=1, keepdim=True)
         mix = self.f32(self.bf16(mix))
         return self.bf16(self.rms(mix, norm_w))
 
     @staticmethod
-    def write(S, conn, y):
+    def write(S, ret, w, y):
         """S_s * ret_s + y * write_s per stream (fp32; the streams are not rounded to bf16)."""
-        y = Ops.f32(y)
-        return [ttnn.add(ttnn.multiply(s, float(r)), ttnn.multiply(y, float(w))) for s, r, w in zip(S, conn["ret"], conn["write"])]
+        return ttnn.add(ttnn.multiply(S, ret), ttnn.multiply(Ops.f32(y), w))

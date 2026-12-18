@@ -21,7 +21,7 @@ from models.demos.blackhole.nc95 import config as C
 from models.demos.blackhole.nc95.reference.checkpoint import Checkpoint
 from models.demos.blackhole.nc95.tt import runtime as R
 from models.demos.blackhole.nc95.tt import weights as Wt
-from models.demos.blackhole.nc95.tt.dsa import DSALayer, MaskCache
+from models.demos.blackhole.nc95.tt.dsa import DevPos, DSALayer, MaskCache
 from models.demos.blackhole.nc95.tt.gdp import GDPLayer
 from models.demos.blackhole.nc95.tt.moe import DenseFFN, MoELayer
 from models.demos.blackhole.nc95.tt.ops import DRAM, Ops
@@ -38,7 +38,7 @@ def _conn(ck, prefix, max_forget):
 
 class NC95Device:
     def __init__(self, mesh, max_ctx: int = 8192, blocks: list[int] | None = None, load_mtp: bool = True,
-                 expert_ck: str = "hifi4", cache: str | None = None):
+                 expert_ck: str = "hifi4", cache: str | None = None, load_head: bool | None = None):
         """blocks: subset of block indices to build (None = all); used by the per-block tests."""
         t0 = time.time()
         self.mesh = mesh
@@ -59,7 +59,7 @@ class NC95Device:
                 names += [f"L{mi}.moe" + s for s in (".gate", ".down", ".up", ".sw1", ".sw2", ".w1", ".w2")]
             elif b["ffn"] == "dense":
                 names += [f"L{b['ffn_idx']}.ffn" + s for s in (".w1", ".w2")]
-        if blocks is None:
+        if blocks is None if load_head is None else load_head:
             names.append("head")
         if load_mtp:
             names += ["mtp.linear"] + [f"mtp.dsa{s}" for s in (".wqkv", ".iwq", ".iwp", ".wo")] + \
@@ -73,7 +73,7 @@ class NC95Device:
             mi = b["mixer_idx"]
             pre = f"layers.{mi}."
             L = {"kind": b["mixer"], "ffn": b["ffn"], "attn_norm": self._vec(pre + "attention_norm.weight"),
-                 "conn_a": _conn(ck, pre + "attention_connection", mf)}
+                 "conn_a": self._fac(_conn(ck, pre + "attention_connection", mf))}
             if b["mixer"] == "gdp":
                 L["mixer"] = GDPLayer(ops, W, f"L{mi}.gdp", ck, pre + "attention.", d)
             else:
@@ -81,16 +81,17 @@ class NC95Device:
             if b["ffn"] == "dense":
                 fp = f"layers.{b['ffn_idx']}."
                 L["ffn_norm"] = self._vec(fp + "ffn_norm.weight")
-                L["conn_f"] = _conn(ck, fp + "ffn_connection", mf)
+                L["conn_f"] = self._fac(_conn(ck, fp + "ffn_connection", mf))
                 L["ffn_mod"] = DenseFFN(ops, W, f"L{b['ffn_idx']}.ffn", d)
             elif b["ffn"] == "moe":
                 L["ffn_norm"] = self._vec(pre + "ffn_norm.weight")
-                L["conn_f"] = _conn(ck, pre + "ffn_connection", mf)
-                L["short_read"] = torch.sigmoid(ck.f32(pre + "shortcut_moe_reader.read_logit")).tolist()
+                L["conn_f"] = self._fac(_conn(ck, pre + "ffn_connection", mf))
+                L["short_read"] = ops.factors(torch.sigmoid(ck.f32(pre + "shortcut_moe_reader.read_logit")).tolist())
                 L["short_norm"] = self._vec(pre + "shortcut_moe_pre_norm.weight")
                 L["ffn_mod"] = MoELayer(ops, W, f"L{mi}.moe", ck, pre, d, expert_ck)
             self.layers[bi] = L
-        self.readout = torch.sigmoid(ck.f32("wide_residual_readout.read_logit")).tolist()
+        self.readout = ops.factors(torch.sigmoid(ck.f32("wide_residual_readout.read_logit")).tolist())
+        self.ones3 = ops.factors([1.0, 1.0, 1.0])
         self.final_norm = self._vec("norm.weight")
         self.emb = ck.get("tok_embeddings.weight")
         self.mtp = None
@@ -104,7 +105,12 @@ class NC95Device:
                 "moe": MoELayer(ops, W, "mtp.moe", ck, p, d, expert_ck),
             }
         self.masks = MaskCache(mesh)
+        self.vocab_ar = self.vocab_arange() if "head" in W else None
+        self._key_ar = {}
         self.load_s = time.time() - t0
+
+    def _fac(self, conn):
+        return {k: self.ops.factors(v) for k, v in conn.items()}
 
     def _vec(self, name):
         return ttnn.from_torch(
@@ -119,6 +125,13 @@ class NC95Device:
             st["mtp"] = self.mtp["dsa"].new_state()
         return st
 
+    def reset_state(self, st):
+        """Reuse `st` for a new sequence: zero the GDP states in place (KV rows past the position are masked)."""
+        for bi, L in self.layers.items():
+            if L["kind"] == "gdp":
+                GDPLayer.reset_state(st["layers"][bi])
+        st["pos"] = 0
+
     def embed(self, tokens):
         x = self.emb[torch.as_tensor(tokens, dtype=torch.long).reshape(-1)].float()
         return ttnn.from_torch(
@@ -128,22 +141,24 @@ class NC95Device:
 
     # ------------------------------------------------------------------------------------------------ blocks
     def block(self, bi, S, st, pos, trace=None):
+        """S: streams fp32 [1, 3, T, D]; pos: int (host masks) or DevPos."""
         ops, L = self.ops, self.layers[bi]
         xm = ops.read(S, L["conn_a"]["read"], L["attn_norm"])
         xs = ops.read(S, L["short_read"], L["short_norm"]) if L["ffn"] == "moe" else None
         if L["kind"] == "gdp":
-            y = L["mixer"](xm, st["layers"][bi])
+            y = L["mixer"](xm, st["layers"][bi], verify=isinstance(pos, DevPos) and "snap" in st["layers"][bi]
+                           and int(tuple(xm.shape)[-2]) > 1)
         else:
             y = L["mixer"](xm, st["layers"][bi], pos, self.masks)
         if trace is not None:
             trace[(bi, "mixer")] = y
-        S = ops.write(S, L["conn_a"], y)
+        S = ops.write(S, L["conn_a"]["ret"], L["conn_a"]["write"], y)
         if L["ffn"] != "none":
             xf = ops.read(S, L["conn_f"]["read"], L["ffn_norm"])
             y = L["ffn_mod"](xf) if L["ffn"] == "dense" else L["ffn_mod"](xs, xf)
             if trace is not None:
                 trace[(bi, "ffn")] = y
-            S = ops.write(S, L["conn_f"], y)
+            S = ops.write(S, L["conn_f"]["ret"], L["conn_f"]["write"], y)
         return S
 
     def forward(self, tokens, st, trace=None):
@@ -153,14 +168,78 @@ class NC95Device:
         T = tokens.numel()
         pos = st["pos"]
         assert pos + T <= self.max_ctx, (pos, T, self.max_ctx)
-        x = self.embed(tokens)
-        S = [x, x, x]
-        for bi in sorted(self.layers):
-            S = self.block(bi, S, st, pos, trace)
-        h = self.ops.read(S, self.readout, self.final_norm)
+        h = self.forward_x(self.embed(tokens), st, pos, trace)
         st["pos"] = pos + T
         self.masks.clear()
         return h
+
+    def prefill(self, tokens, st, seg: int = 2048, mtp: bool = False):
+        """Prefill `tokens` from position 0 in segments of `seg` rows (tile-aligned starts; bounds the activation
+        workspace). Returns (greedy next token, drafter output hidden of the last row or None). With mtp the
+        drafter KV rows 0..P-1 are written too (row j: token j+1, target hidden j)."""
+        tokens = [int(t) for t in tokens]
+        P = len(tokens)
+        assert st["pos"] == 0 and seg % 32 == 0
+        t0 = g_last = None
+        for a in range(0, P, seg):
+            b = min(P, a + seg)
+            h = self.forward(tokens[a:b], st)
+            if b == P:
+                hl = ttnn.slice(h, [0, 0, b - a - 1, 0], [1, 1, b - a, self.d.dim])
+                t0 = int(self.pick_top1(R.card_tensors(self.head_top1(hl, self.vocab_ar))[0])[0])
+            if mtp:
+                nxt = tokens[a + 1 : b + 1] if b < P else tokens[a + 1 : P] + [t0]
+                g = self.mtp_step(nxt, h, st, a)
+                if b == P:
+                    g_last = ttnn.slice(g, [0, 0, b - a - 1, 0], [1, 1, b - a, self.d.dim])
+            ttnn.deallocate(h)
+        return t0, g_last
+
+    def forward_x(self, x, st, pos, trace=None):
+        """Blocks + final read on embedded rows x fp32 [1, 1, T, D] at pos (int or DevPos); does not touch st["pos"]."""
+        S = ttnn.multiply(x, self.ones3)  # [1, 3, T, D]
+        for bi in sorted(self.layers):
+            S = self.block(bi, S, st, pos, trace)
+        return self.ops.read(S, self.readout, self.final_norm)
+
+    def head_top1(self, h, vocab_ar):
+        """Greedy head on the device: per card [max logit, global argmax] of its vocab half, all-gathered:
+        fp32 [tp, 1, T, 2] (card c's pair in row c; host picks the larger max, the lower card on ties).
+        vocab_ar: fp32 [1, 1, 1, V] global vocab index, sharded on the last dim like the head."""
+        lg = self.ops.linear(h, self.W["head"], dtype=ttnn.float32)  # [1, 1, T, V/tp]
+        mx = ttnn.max(lg, dim=-1, keepdim=True)
+        idx = ttnn.min(ttnn.where(ttnn.eq(lg, mx), vocab_ar, 1e9), dim=-1, keepdim=True)
+        ttnn.deallocate(lg)
+        pair = ttnn.concat([mx, idx], dim=-1)
+        if self.tp == 1:
+            return pair
+        return self.ops.cc.all_gather(pair, dim=0, memory_config=DRAM)
+
+    def vocab_arange(self):
+        V = self.d.vocab
+        return ttnn.from_torch(
+            torch.arange(V, dtype=torch.float32).view(1, 1, 1, V), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT,
+            device=self.mesh, mesh_mapper=ttnn.ShardTensorToMesh(self.mesh, dim=3) if self.tp > 1 else None,
+            memory_config=DRAM,
+        )
+
+    def key_arange(self, smax):
+        """fp32 [1, 1, 1, smax] key positions (shared by every Decoder of this model; allocate before tracing)."""
+        if smax not in self._key_ar:
+            self._key_ar[smax] = ttnn.from_torch(
+                torch.arange(smax, dtype=torch.float32).view(1, 1, 1, smax), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT,
+                device=self.mesh, mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh), memory_config=DRAM)
+        return self._key_ar[smax]
+
+    @staticmethod
+    def pick_top1(pair_host):
+        """pair_host: torch [tp, 1, T, 2] -> token ids [T] (first maximum over the full vocabulary)."""
+        p = pair_host.reshape(pair_host.shape[0], -1, 2)
+        best = p[0].clone()
+        for c in range(1, p.shape[0]):
+            take = p[c, :, 0] > best[:, 0]
+            best[take] = p[c][take]
+        return best[:, 1].long()
 
     def logits(self, h, rows: slice | None = None, chunk: int = 256):
         """fp32 logits [T, vocab] on the host (vocab split across the cards, concatenated)."""
@@ -181,8 +260,14 @@ class NC95Device:
     def mtp_step(self, next_tokens, hidden, st, pos):
         """One drafter pass: (token t+1, target hidden at t) at drafter position `pos`. Writes the drafter KV row(s)
         at pos.. and returns the drafter output hidden bf16 [1, 1, T, 3072]."""
+        out = self.mtp_x(self.embed(next_tokens), hidden, st, pos)
+        self.masks.clear()
+        return out
+
+    def mtp_x(self, e, hidden, st, pos):
+        """mtp_step on embedded rows e fp32 [1, 1, T, D]; pos int or DevPos."""
         ops, m = self.ops, self.mtp
-        e = ops.bf16(ops.rms(self.embed(next_tokens), m["norm_e"]))
+        e = ops.bf16(ops.rms(e, m["norm_e"]))
         hh = ops.bf16(ops.rms(hidden, m["norm_h"]))
         x = ops.linear(ttnn.concat([e, hh], dim=-1), self.W["mtp.linear"], dtype=ttnn.float32)
         a = ops.bf16(ops.rms(x, m["attn_norm"]))
@@ -191,6 +276,4 @@ class NC95Device:
         resid = ttnn.add(att, x)
         f = ops.bf16(ops.rms(resid, m["ffn_norm"]))
         y = m["moe"](short, f)
-        out = ops.bf16(ops.rms(ttnn.add(y, resid), m["norm"]))
-        self.masks.clear()
-        return out
+        return ops.bf16(ops.rms(ttnn.add(y, resid), m["norm"]))

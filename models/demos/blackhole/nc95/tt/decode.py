@@ -1,0 +1,269 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""nc95 traced decode (N4): one trace per DSA key bucket replays a whole target step.
+
+Per step the host writes the embedded input rows and the row positions into persistent device buffers
+(`copy_host_to_device_tensor`), replays the trace of the step's key bucket, and reads back the greedy pair
+[max logit, argmax] per card (`NC95Device.head_top1`). Everything position dependent is computed on the device from
+those buffers: the causal mask (arange <= position), the KV write rows (`paged_update_cache` with int32 indices);
+GDP states are updated in place. Rows (`rows`) is a parameter: 1 for plain decode, k+1 for a speculative verify.
+
+Trace safety: every buffer a trace reads or writes across replays (model state, inputs, constants) is allocated
+before the first capture, and a trace's own outputs are consumed before another trace runs. The first step in a new
+bucket runs eagerly (compiling its programs; that is the real step), then the bucket is captured for later steps.
+"""
+
+from __future__ import annotations
+
+import os
+import time
+
+import torch
+import ttnn
+
+from models.demos.blackhole.nc95.tt.dsa import DevPos, ceil32
+from models.demos.blackhole.nc95.tt.ops import DRAM
+
+MIN_BUCKET = int(os.environ.get("NC95_MIN_BUCKET", "256"))
+
+
+def bucket(nkeys: int, smax: int) -> int:
+    b = MIN_BUCKET
+    while b < nkeys:
+        b *= 2
+    return min(b, smax)
+
+
+class StepInputs:
+    """Persistent device inputs of a `rows`-row step: embedded rows x fp32 [1, 1, rows, D], row positions
+    pos_f fp32 [1, 1, rows, 1] and pos_i (rows x int32 [1])."""
+
+    def __init__(self, m, rows: int):
+        mesh, rep = m.mesh, ttnn.ReplicateTensorToMesh(m.mesh)
+        self.m, self.rows = m, rows
+        self.x = ttnn.from_torch(torch.zeros(1, 1, rows, m.d.dim), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT,
+                                 device=mesh, mesh_mapper=rep, memory_config=DRAM)
+        self.pos_f = ttnn.from_torch(torch.zeros(1, 1, rows, 1), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT,
+                                     device=mesh, mesh_mapper=rep, memory_config=DRAM)
+        self.pos_i = [ttnn.from_torch(torch.zeros(1, dtype=torch.int32), dtype=ttnn.int32, device=mesh, mesh_mapper=rep)
+                      for _ in range(rows)]
+        self._rep = rep
+
+    def set(self, x_rows: torch.Tensor | None, pos0: int):
+        """x_rows: torch [rows, D] (fp32 embedded rows) or None (x written on the device); positions pos0.."""
+        rep = self._rep
+        if x_rows is not None:
+            ttnn.copy_host_to_device_tensor(ttnn.from_torch(x_rows.float().reshape(1, 1, self.rows, -1).contiguous(),
+                                                            dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=rep), self.x)
+        p = torch.arange(pos0, pos0 + self.rows, dtype=torch.float32).view(1, 1, self.rows, 1)
+        ttnn.copy_host_to_device_tensor(ttnn.from_torch(p, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=rep), self.pos_f)
+        for r in range(self.rows):
+            ttnn.copy_host_to_device_tensor(ttnn.from_torch(torch.tensor([pos0 + r], dtype=torch.int32), dtype=ttnn.int32,
+                                                            mesh_mapper=rep), self.pos_i[r])
+
+    def devpos(self, key_ar, Sp: int) -> DevPos:
+        ar = key_ar if Sp == int(tuple(key_ar.shape)[-1]) else ttnn.slice(key_ar, [0, 0, 0, 0], [1, 1, 1, Sp])
+        mask = ttnn.where(ttnn.le(ar, self.pos_f), 0.0, float("-inf"))  # [1, 1, rows, Sp]
+        return DevPos(self.pos_i, mask, Sp)
+
+
+class Decoder:
+    """Greedy target decode for one sequence state `st` (B=1; per-sequence state + inputs, so B lanes would be
+    separate StepInputs/states). use_trace=False runs the same ops eagerly (reference for the traced path)."""
+
+    def __init__(self, m, st, rows: int = 1, use_trace: bool = True):
+        self.m, self.st, self.rows, self.use_trace = m, st, rows, use_trace
+        self.smax = int(tuple(next(iter(_dsa_states(m, st)))["k"].shape)[-2])
+        self.inp = StepInputs(m, rows)
+        self.key_ar = m.key_arange(self.smax)
+        self.vocab_ar = m.vocab_ar
+        self.traces = {}  # Sp -> (trace id, out pair)
+        self.capture_s = {}
+
+    def _run(self, Sp):
+        dp = self.inp.devpos(self.key_ar, Sp)
+        h = self.m.forward_x(self.inp.x, self.st, dp)
+        return self.m.head_top1(h, self.vocab_ar), h
+
+    def step(self, tokens, pos0: int):
+        """Run the target on `rows` tokens at positions pos0..; returns the greedy token ids (torch [rows]).
+        The state's KV rows pos0.. and GDP states advance (callers own st['pos'])."""
+        m = self.m
+        self.inp.set(m.emb[torch.as_tensor(tokens, dtype=torch.long).reshape(-1)].float(), pos0)
+        Sp = bucket(pos0 + self.rows, self.smax)
+        if not self.use_trace:
+            pair, h = self._run(Sp)
+        elif Sp in self.traces:
+            tid, pair = self.traces[Sp]
+            ttnn.execute_trace(m.mesh, tid, cq_id=0, blocking=False)
+        else:
+            pair, h = self._run(Sp)  # the real step, eager (compiles the bucket's programs)
+            out = m.pick_top1(ttnn.to_torch(ttnn.get_device_tensors(pair)[0]).float())
+            t0 = time.time()
+            tid = ttnn.begin_trace_capture(m.mesh, cq_id=0)
+            tpair, _ = self._run(Sp)
+            ttnn.end_trace_capture(m.mesh, tid, cq_id=0)
+            self.traces[Sp] = (tid, tpair)
+            self.capture_s[Sp] = time.time() - t0
+            return out
+        return m.pick_top1(ttnn.to_torch(ttnn.get_device_tensors(pair)[0]).float())
+
+    def release(self):
+        for tid, _ in self.traces.values():
+            ttnn.release_trace(self.m.mesh, tid)
+        self.traces.clear()
+
+
+def _dsa_states(m, st):
+    for bi, L in m.layers.items():
+        if L["kind"] == "dsa":
+            yield st["layers"][bi]
+
+
+class SpecDecoder:
+    """Greedy speculative decode with the MTP drafter (depth k): every step is a handful of trace replays.
+
+    Step at position p with the last emitted token t0 and drafts d1..dk (all traced, per key bucket):
+      verify   target rows [t0, d1..dk] at p..p+k (GDP snapshots per row), greedy pairs -> host: accepted a;
+      commit   (a < k) GDP state <- snapshot a, conv window <- inputs of rows a-2..a (one trace per a);
+      draft    drafter rows (target argmax r, target hidden r) at p..p+k (permanent drafter KV rows up to p+a),
+               output row a (one-hot from the host) -> draft 1 and the chain hidden;
+      chain    k-1 single-row drafter passes at p+a+1.. (rows overwritten by the next step).
+    Emits a+1 tokens per step. The target KV rows past p+a are stale until the next verify overwrites them (masked).
+    """
+
+    def __init__(self, m, st, depth: int = 3, use_trace: bool = True):
+        from models.demos.blackhole.nc95.tt.gdp import GDPLayer
+
+        self.m, self.st, self.k, self.use_trace = m, st, depth, use_trace
+        R = depth + 1
+        self.R = R
+        self.gdp = [st["layers"][bi] for bi, L in m.layers.items() if L["kind"] == "gdp"]
+        for bi, L in m.layers.items():
+            if L["kind"] == "gdp":
+                L["mixer"].alloc_verify(st["layers"][bi], R)
+        self._commit = GDPLayer.commit
+        self.smax = int(tuple(st["mtp"]["k"].shape)[-2])
+        self.vin, self.din, self.cin = StepInputs(m, R), StepInputs(m, R), StepInputs(m, 1)
+        rep = ttnn.ReplicateTensorToMesh(m.mesh)
+
+        def z(shape, dt):
+            return ttnn.from_torch(torch.zeros(shape), dtype=dt, layout=ttnn.TILE_LAYOUT, device=m.mesh, mesh_mapper=rep,
+                                   memory_config=DRAM)
+
+        D = m.d.dim
+        self.Hv = z((1, 1, R, D), ttnn.bfloat16)
+        self.Hc = z((1, 1, 1, D), ttnn.bfloat16)
+        self.onehot = z((1, 1, R, 1), ttnn.float32)
+        self._rep = rep
+        self.key_ar = m.key_arange(self.smax)
+        self.traces = {}
+        self.capture_s = {}
+        self.stats = {"steps": 0, "accepted": [], "verify_ms": [], "commit_ms": [], "draft_ms": [], "chain_ms": []}
+
+    # ------------------------------------------------------------------------------------------- traced units
+    def _verify(self, Sp):
+        h = self.m.forward_x(self.vin.x, self.st, self.vin.devpos(self.key_ar, Sp))
+        ttnn.copy(h, self.Hv)
+        return self.m.head_top1(h, self.m.vocab_ar)
+
+    def _draft(self, Sp):
+        g = self.m.mtp_x(self.din.x, self.Hv, self.st, self.din.devpos(self.key_ar, Sp))  # [1, 1, R, D] bf16
+        sel = ttnn.sum(ttnn.multiply(ttnn.typecast(g, ttnn.float32), self.onehot), dim=2, keepdim=True)  # row a (one nonzero term: exact)
+        sel = ttnn.typecast(sel, ttnn.bfloat16)
+        ttnn.copy(sel, self.Hc)
+        return self.m.head_top1(sel, self.m.vocab_ar)
+
+    def _chain(self, Sp):
+        g = self.m.mtp_x(self.cin.x, self.Hc, self.st, self.cin.devpos(self.key_ar, Sp))
+        ttnn.copy(g, self.Hc)
+        return self.m.head_top1(g, self.m.vocab_ar)
+
+    def _commit_all(self, a):
+        for s in self.gdp:
+            self._commit(s, a)
+        return None
+
+    def _exec(self, key, fn):
+        """Run unit `fn` (traced per key after its first, eager, run); returns its output pair (device) or None."""
+        if not self.use_trace:
+            return fn()
+        if key in self.traces:
+            tid, out = self.traces[key]
+            ttnn.execute_trace(self.m.mesh, tid, cq_id=0, blocking=False)
+            return out
+        out = fn()  # the real run, eager
+        if out is not None:
+            out_host = ttnn.to_torch(ttnn.get_device_tensors(out)[0]).float()
+        t0 = time.time()
+        tid = ttnn.begin_trace_capture(self.m.mesh, cq_id=0)
+        tout = fn()
+        ttnn.end_trace_capture(self.m.mesh, tid, cq_id=0)
+        self.traces[key] = (tid, tout)
+        self.capture_s[str(key)] = time.time() - t0
+        return _Host(out_host) if out is not None else None
+
+    def _tokens(self, out):
+        h = out.t if isinstance(out, _Host) else ttnn.to_torch(ttnn.get_device_tensors(out)[0]).float()
+        return self.m.pick_top1(h)
+
+    # ------------------------------------------------------------------------------------------- host loop
+    def start(self, g_last, P):
+        """After `NC95Device.prefill(..., mtp=True)` of P tokens: g_last = the drafter output of row P-1. Returns
+        the first drafts (draft 1 from g_last, then the chain at P, P+1..)."""
+        m = self.m
+        ttnn.copy(g_last, self.Hc)
+        d = [int(m.pick_top1(ttnn.to_torch(ttnn.get_device_tensors(m.head_top1(g_last, m.vocab_ar))[0]).float())[0])]
+        return d + self._chain_from(P, d[0])
+
+    def _chain_from(self, p0, d1):
+        """k-1 chain passes at p0, p0+1.. from draft d1 (Hc holds the hidden of the row before)."""
+        m, out, tok = self.m, [], d1
+        for j in range(self.k - 1):
+            self.cin.set(m.emb[torch.tensor([tok])].float(), p0 + j)
+            tok = int(self._tokens(self._exec(("chain", bucket(p0 + j + 1, self.smax)), lambda Sp=bucket(p0 + j + 1, self.smax): self._chain(Sp)))[0])
+            out.append(tok)
+        return out
+
+    def step(self, t0, drafts, p):
+        """One speculative step; returns (emitted tokens, next drafts)."""
+        m, k = self.m, self.k
+        ts = time.time()
+        rows = [t0] + list(drafts)
+        self.vin.set(m.emb[torch.tensor(rows)].float(), p)
+        Sp = bucket(p + self.R, self.smax)
+        tgt = self._tokens(self._exec(("verify", Sp), lambda: self._verify(Sp))).tolist()
+        a = 0
+        while a < k and drafts[a] == tgt[a]:
+            a += 1
+        t1 = time.time()
+        if a < k:
+            self._exec(("commit", a), lambda: self._commit_all(a))
+        t2 = time.time()
+        oh = torch.zeros(1, 1, self.R, 1)
+        oh[0, 0, a, 0] = 1.0
+        ttnn.copy_host_to_device_tensor(ttnn.from_torch(oh, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self._rep), self.onehot)
+        self.din.set(m.emb[torch.tensor(tgt)].float(), p)
+        d1 = int(self._tokens(self._exec(("draft", Sp), lambda: self._draft(Sp)))[0])
+        t3 = time.time()
+        nxt = [d1] + self._chain_from(p + a + 1, d1)
+        t4 = time.time()
+        s = self.stats
+        s["steps"] += 1
+        s["accepted"].append(a)
+        s["verify_ms"].append(1e3 * (t1 - ts))
+        s["commit_ms"].append(1e3 * (t2 - t1))
+        s["draft_ms"].append(1e3 * (t3 - t2))
+        s["chain_ms"].append(1e3 * (t4 - t3))
+        return tgt[: a + 1], nxt
+
+    def release(self):
+        for tid, _ in self.traces.values():
+            ttnn.release_trace(self.m.mesh, tid)
+        self.traces.clear()
+
+
+class _Host:
+    def __init__(self, t):
+        self.t = t

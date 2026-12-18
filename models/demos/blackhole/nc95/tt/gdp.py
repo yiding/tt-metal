@@ -17,10 +17,15 @@ import os
 import torch
 import ttnn
 
+from models.demos.blackhole.nc95.tt.fused import gdp_step
 from models.demos.blackhole.nc95.tt.ops import DRAM, Ops
 
 PREFILL_CHUNKED = os.environ.get("NC95_GDP_CHUNKED", "1") == "1"  # prefill through chunk_gated_delta_rule (N4 step 3)
 PREFILL_SPAN = int(os.environ.get("NC95_GDP_SPAN", "2048"))  # tokens per chunk-op call (6144 interleaved rows)
+# N5a: decode / verify rows (1..8) through the fused GDP step program (tt/fused/gdp_step); "0" = the composed chain.
+# The fused state layout is S^T [1, H, 128, 64] and a bf16 conv window [1, 1, 3, C]; prefill keeps the composed ops
+# on that layout.
+FUSED = os.environ.get("NC95_GDP_FUSED", "0") == "1"
 
 
 class GDPLayer:
@@ -62,42 +67,77 @@ class GDPLayer:
         self.dt_bias = sh(per_card(lambda c: dt[c * H : (c + 1) * H]).reshape(tp, 1, 1, H))
         onw = ck.f32(prefix + "o_norm.weight")
         self.o_norm = sh(per_card(lambda c: onw[c * H * dv : (c + 1) * H * dv]).reshape(tp, 1, 1, H * dv))
+        self.fused = FUSED
+        self._fused_consts = None
+        self._taps_host = taps  # [tp, 4, 1, 1, C] fp32 (bf16-exact), for the fused constants
+        self._gc_host = (-A, dt)
+
+    def fused_consts(self):
+        """bf16 taps (4 x [1, 1, 1, C]) and the gate constants tile pair [1, 1, 32, 64] fp32 (dt_bias | -A at the
+        decay columns, rows replicated), built on first use."""
+        if self._fused_consts is None:
+            mesh, tp, H = self.ops.mesh, self.ops.tp, self.H
+            negA, dt = self._gc_host
+
+            def sh(x, dtype):
+                return ttnn.from_torch(
+                    x.contiguous(), dtype=dtype, layout=ttnn.TILE_LAYOUT, device=mesh,
+                    mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=0) if tp > 1 else None, memory_config=DRAM,
+                )
+
+            taps = [sh(self._taps_host[:, j].reshape(tp, 1, 1, self.C).to(torch.bfloat16), ttnn.bfloat16) for j in range(4)]
+            gc = torch.zeros(tp, 1, 32, 64)
+            for c in range(tp):
+                gc[c, 0, :, :H] = dt[c * H : (c + 1) * H]
+                gc[c, 0, :, 32 : 32 + H] = negA[c * H : (c + 1) * H]
+            self._fused_consts = (taps, sh(gc, ttnn.float32))
+        return self._fused_consts
 
     # ------------------------------------------------------------------------------------------------ state
-    def new_state(self):
-        mesh = self.ops.mesh
-        z = lambda shape: ttnn.from_torch(  # noqa: E731
-            torch.zeros(shape), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=mesh,
-            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh), memory_config=DRAM,
+    def _zeros(self, shape, dtype=ttnn.float32):
+        return ttnn.from_torch(
+            torch.zeros(shape), dtype=dtype, layout=ttnn.TILE_LAYOUT, device=self.ops.mesh,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(self.ops.mesh), memory_config=DRAM,
         )
-        return {"S": z((1, self.H, self.dv, self.dk)), "conv": [z((1, 1, 1, self.C)) for _ in range(3)]}
+
+    def new_state(self, fused=None):
+        fused = self.fused if fused is None else fused
+        if fused:  # S^T and the bf16 conv window (tt/fused/gdp_step)
+            return {"fused": True, "S": self._zeros((1, self.H, self.dk, self.dv)),
+                    "win": self._zeros((1, 1, 3, self.C), ttnn.bfloat16)}
+        return {"S": self._zeros((1, self.H, self.dv, self.dk)), "conv": [self._zeros((1, 1, 1, self.C)) for _ in range(3)]}
 
     @staticmethod
     def reset_state(st):
         """Zero the persistent state buffers in place (their addresses stay valid for captured traces)."""
-        for t in [st["S"]] + st["conv"]:
+        for t in [st["S"]] + (st["conv"] if "conv" in st else [st["win"]]):
             ttnn.multiply(t, 0.0, output_tensor=t)
 
     # ------------------------------------------------------------------------------------------------ forward
     def alloc_verify(self, st, rows):
         """Snapshot buffers for a `rows`-row speculative verify: S after each row and the conv input history."""
-        mesh = self.ops.mesh
-        z = lambda shape: ttnn.from_torch(  # noqa: E731
-            torch.zeros(shape), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=mesh,
-            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh), memory_config=DRAM,
-        )
-        st["snap"] = [z((1, self.H, self.dv, self.dk)) for _ in range(rows)]
-        st["hist"] = z((1, 1, rows + 3, self.C))
+        if st.get("fused"):
+            st["snap"] = self._zeros((rows, self.H, self.dk, self.dv))
+            st["hist"] = self._zeros((1, 1, rows + 3, self.C), ttnn.bfloat16)
+            return
+        st["snap"] = [self._zeros((1, self.H, self.dv, self.dk)) for _ in range(rows)]
+        st["hist"] = self._zeros((1, 1, rows + 3, self.C))
 
     @staticmethod
     def commit(st, a, full=False):
         """After a verify with a+1 accepted rows: state = snapshot a, conv window = inputs of rows a-2..a.
         All rows accepted leaves the verify's state as is, unless `full` (then it is restored like any other a)."""
-        rows = len(st["snap"])
+        fused = st.get("fused", False)
+        rows = int(tuple(st["snap"].shape)[0]) if fused else len(st["snap"])
         if a == rows - 1 and not full:
             return  # the verify already left the all-accepted state
-        ttnn.copy(st["snap"][a], st["S"])
         C = int(tuple(st["hist"].shape)[-1])
+        if fused:
+            sh = list(tuple(st["S"].shape))
+            ttnn.copy(ttnn.slice(st["snap"], [a, 0, 0, 0], [a + 1] + sh[1:]), st["S"])
+            ttnn.copy(ttnn.slice(st["hist"], [0, 0, a + 1, 0], [1, 1, a + 4, C]), st["win"])
+            return
+        ttnn.copy(st["snap"][a], st["S"])
         for j in range(3):
             ttnn.copy(ttnn.slice(st["hist"], [0, 0, a + 1 + j, 0], [1, 1, a + 2 + j, C]), st["conv"][j])
 
@@ -105,17 +145,45 @@ class GDPLayer:
         """x: bf16 [1, 1, T, 3072] (normed mixer read). Returns the fp32 all-reduced output [1, 1, T, 3072]."""
         ops = self.ops
         T = int(tuple(x.shape)[-2])
-        H, dk, dv, nh, C = self.H, self.dk, self.dv, self.nh, self.C
         P = ops.linear(x, self.wqkvz)  # bf16 [1, 1, T, C + H*dv]
-        db = ops.f32(ops.linear(x, self.wdb))  # [1, 1, T, 64]: decay(H) | beta(3H) | pad
+        db = ops.linear(x, self.wdb)  # bf16 [1, 1, T, 64]: decay(H) | beta(3H) | pad
+        on = self.mix(P, db, st, verify, chunked)
+        out = ops.linear(on, self.wo, dtype=ttnn.float32)
+        ttnn.deallocate(on)
+        return ops.all_reduce(out)
+
+    def mix(self, P, db, st, verify=False, chunked=True):
+        """The mixer between the projections and wo: P bf16 [1, 1, T, C + H*dv], db bf16 [1, 1, T, 64] -> the gated
+        RMS norm [1, 1, T, H*dv] (fp32 composed, bf16 fused; wo's input is cast to bf16 either way). Consumes P, db."""
+        ops = self.ops
+        T = int(tuple(P.shape)[-2])
+        H, dk, dv, nh, C = self.H, self.dk, self.dv, self.nh, self.C
+        fused = st.get("fused", False)
+        if fused and (T == 1 or (not chunked and T <= gdp_step.MAX_ROWS)):
+            taps, gc = self.fused_consts()
+            on = gdp_step.run(P, db, st["win"], taps, gc, self.o_norm, st["S"], heads=H, rows=T,
+                              snap=st["snap"] if verify else None, hist=st["hist"] if verify else None)
+            ttnn.deallocate(P)
+            ttnn.deallocate(db)
+            return on
+        db = ops.f32(db)
         qkv = ops.f32(ttnn.slice(P, [0, 0, 0, 0], [1, 1, T, C]))
         z = ops.f32(ttnn.slice(P, [0, 0, 0, C], [1, 1, T, C + H * dv]))
         ttnn.deallocate(P)
 
         # causal depthwise conv (k=4) with the carried last-3 inputs, then silu
         # state buffers are persistent (trace-safe): new values are copied into them
-        s0, s1, s2 = st["conv"]
-        if T == 1:
+        if fused:  # composed prefill on the fused layout: bf16 window in, bf16 window out
+            assert not verify
+            xc = ttnn.concat([ops.f32(st["win"]), qkv], dim=2)  # [1, 1, 3 + T, C]
+            y = None
+            for j in range(4):
+                term = ttnn.multiply(ttnn.slice(xc, [0, 0, j, 0], [1, 1, j + T, C]), self.taps[j])
+                y = term if y is None else ttnn.add(y, term)
+            ttnn.copy(ops.bf16(ttnn.slice(xc, [0, 0, T, 0], [1, 1, T + 3, C])), st["win"])
+            ttnn.deallocate(xc)
+        elif T == 1:
+            s0, s1, s2 = st["conv"]
             y = ttnn.multiply(s0, self.taps[0])
             y = ttnn.add(y, ttnn.multiply(s1, self.taps[1]))
             y = ttnn.add(y, ttnn.multiply(s2, self.taps[2]))
@@ -124,6 +192,7 @@ class GDPLayer:
             ttnn.copy(s2, s1)
             ttnn.copy(qkv, s2)
         else:
+            s0, s1, s2 = st["conv"]
             xc = ttnn.concat([s0, s1, s2, qkv], dim=2)  # [1, 1, 3 + T, C]
             if verify:
                 ttnn.copy(xc, st["hist"])
@@ -143,26 +212,28 @@ class GDPLayer:
         outs = []
         if T > 1 and PREFILL_CHUNKED and chunked and not verify:
             logg_all = ttnn.multiply(ttnn.softplus(ttnn.add(ttnn.slice(db, [0, 0, 0, 0], [1, 1, T, H]), self.dt_bias)), self.negA)
-            Sk = ttnn.permute(S, (0, 1, 3, 2))  # [1, H, dk, dv]: the op's [B, HV, K, V]
+            Sk = S if fused else ttnn.permute(S, (0, 1, 3, 2))  # [1, H, dk, dv]: the op's [B, HV, K, V]
             for c0 in range(0, T, PREFILL_SPAN):
                 c1 = min(T, c0 + PREFILL_SPAN)
                 Sk, o = self._chunked(Sk, y, logg_all, beta_all, c0, c1)
                 outs.append(o)
-            S = ttnn.permute(Sk, (0, 1, 3, 2))
+            S = Sk if fused else ttnn.permute(Sk, (0, 1, 3, 2))
         else:
+            if fused:
+                S = ttnn.permute(S, (0, 1, 3, 2))
             for c0 in range(0, T, self.CHUNK):
                 c1 = min(T, c0 + self.CHUNK)
                 S, o = self._recur(S, y, eg_all, beta_all, c0, c1, st["snap"] if verify else None)
                 outs.append(o)
+            if fused:
+                S = ttnn.permute(S, (0, 1, 3, 2))
         ttnn.copy(S, st["S"])
         o = outs[0] if len(outs) == 1 else ttnn.concat(outs, dim=2)  # [1, 1, T*H, dv]
 
         # RMSNormGated (group dv, silu gate, norm after gating), then wo (row parallel) + all-reduce
         gz = ttnn.multiply(o, ttnn.silu(ttnn.reshape(z, (1, 1, T * H, dv))))
         on = ttnn.reshape(ops.rms(gz, None), (1, 1, T, H * dv))
-        on = ttnn.multiply(on, self.o_norm)
-        out = ops.linear(on, self.wo, dtype=ttnn.float32)
-        return ops.all_reduce(out)
+        return ttnn.multiply(on, self.o_norm)
 
     CHUNK = 128  # tokens per per-token-layout chunk (the [3c, H, 1, 128] tile-padded layouts are 32x their data)
 

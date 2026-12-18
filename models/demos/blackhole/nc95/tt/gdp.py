@@ -19,7 +19,7 @@ import ttnn
 
 from models.demos.blackhole.nc95.tt.ops import DRAM, Ops
 
-PREFILL_CHUNKED = os.environ.get("NC95_GDP_CHUNKED", "0") == "1"  # prefill through chunk_gated_delta_rule (N4 step 3)
+PREFILL_CHUNKED = os.environ.get("NC95_GDP_CHUNKED", "1") == "1"  # prefill through chunk_gated_delta_rule (N4 step 3)
 PREFILL_SPAN = int(os.environ.get("NC95_GDP_SPAN", "2048"))  # tokens per chunk-op call (6144 interleaved rows)
 
 

@@ -21,12 +21,16 @@ import torch
 import ttnn
 
 from models.demos.blackhole.nc95.tt.ops import DRAM, Ops
+from models.demos.blackhole.nc95.tt.runtime import card_tensors
 
 SMALL_ROWS = int(os.environ.get("NC95_MOE_SMALL_ROWS", "0"))
 INDEXED_ROWS = int(os.environ.get("NC95_MOE_INDEXED_ROWS", "32"))  # calls with fewer rows: indexed (gather) sparse_matmul
 EXPERT_CHUNK = int(os.environ.get("NC95_EXPERT_CHUNK", "64"))  # rows per sparse_matmul pair: [1, 256, 64, 4096] intermediate = 134 MB bf16 (268 MB fp32) per card
 
 
+GROUPED_ROWS = int(os.environ.get("NC95_MOE_GROUPED_ROWS", "1"))  # non-indexed calls with at least this many rows (0 = never): expert-grouped
+GROUP_M = int(os.environ.get("NC95_MOE_GROUP_M", "32"))  # rows per expert bucket in the grouped path
+GROUP_BW = tuple(int(x) for x in os.environ.get("NC95_MOE_GROUP_BW", "8,8").split(","))  # grouped in0_block_w (w1, w2)
 IDX_BW = tuple(int(x) for x in os.environ.get("NC95_MOE_IDX_BW", "24,32").split(","))  # indexed in0_block_w (w1, w2)
 
 
@@ -187,14 +191,105 @@ class MoELayer:
         o = ttnn.reshape(o, (1, c, k, L))
         return ttnn.reshape(ttnn.sum(o, dim=2, keepdim=True, compute_kernel_config=ops.ck["hifi4"]), (1, 1, c, L))
 
+    def group_plan(self, ids, T):
+        """Host bucket plan of the grouped path. ids: global top-k ids, long [T, k]. Per card: the card's (row, rank)
+        slots sorted by local expert into buckets of GROUP_M rows (one expert each). Returns (NB, gather [tp, NB*M]
+        token row per bucket row (pad: row 0), bucket expert [tp, NB] (pad: expert 0), combine [tp, T*k] bucket row of
+        slot t*k+j (NB*M = zero row when the expert is on the other card))."""
+        k, E, M, tp = self.k, self.E, GROUP_M, self.ops.tp
+        plans = []
+        for c in range(tp):
+            loc = ids - c * E
+            ok = (loc >= 0) & (loc < E)
+            flat = torch.nonzero(ok.reshape(-1)).squeeze(1)  # slot ids t*k+j, local experts only
+            e = loc.reshape(-1)[flat]
+            order = torch.argsort(e, stable=True)
+            flat, e = flat[order], e[order]
+            cnt = torch.bincount(e, minlength=E)
+            nb = (cnt + M - 1) // M
+            bstart = torch.cumsum(nb, 0) - nb  # first bucket of each expert
+            first = torch.cumsum(cnt, 0) - cnt  # first sorted slot of each expert
+            rank = torch.arange(len(e)) - first[e]
+            row = bstart[e] * M + rank
+            plans.append((int(nb.sum()), flat, e, row, nb))
+        NB = max(16, -(-max(p[0] for p in plans) // 16) * 16)
+        gather = torch.zeros(tp, NB * M, dtype=torch.int32)
+        bexp = torch.zeros(tp, NB, dtype=torch.int32)
+        comb = torch.full((tp, T * k), NB * M, dtype=torch.int32)
+        for c, (n, flat, e, row, nb) in enumerate(plans):
+            gather[c, row] = (flat // k).int()
+            bexp[c, :n] = torch.repeat_interleave(torch.arange(E), nb).int()
+            comb[c, flat] = row.int()
+        return NB, gather, bexp, comb
+
+    def experts_grouped(self, lat, routing, idx):
+        """Many rows (prefill): the card's routed (row, rank) slots are grouped by expert on the host (from the top-k
+        ids) into buckets of GROUP_M rows; the bucket rows are gathered (`ttnn.embedding`), both expert matmuls run in
+        sparse_matmul indexed mode over the NB buckets (each reads its expert once), and every slot's output row is
+        gathered back (fp32 as bf16 hi + lo halves) and weighted-summed over the k ranks. lat bf16 [1, 1, T, 768],
+        routing fp32 [1, 1, T, 512], idx [1, 1, T, k]. Returns fp32 [1, 1, T, 768] (this card's experts)."""
+        ops, mesh = self.ops, self.ops.mesh
+        T = int(tuple(lat.shape)[-2])
+        k, H, L, M, tp = self.k, self.d.expert_hidden, self.d.latent, GROUP_M, ops.tp
+        ids = card_tensors(idx)[0].reshape(-1)[: T * k].reshape(T, k).long()
+        NB, gather, bexp, comb = self.group_plan(ids, T)
+        shard = ttnn.ShardTensorToMesh(mesh, dim=0) if tp > 1 else None
+        up = lambda t, dt, lay: ttnn.from_torch(t, dtype=dt, layout=lay, device=mesh, mesh_mapper=shard)
+        g_idx = up(gather, ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
+        # sparse_matmul indexed mode takes at most E (the card's expert count) ids per call
+        chunks = [(b0, min(NB, b0 + self.E)) for b0 in range(0, NB, self.E)]
+        b_idx = [up(bexp[:, b0:b1].reshape(tp, 1, 1, b1 - b0).contiguous(), ttnn.uint16, ttnn.ROW_MAJOR_LAYOUT)
+                 for b0, b1 in chunks]
+        c_idx = up(comb, ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
+        key = ("grp", M, GROUP_BW)
+        if key not in self.cfg:
+            self.cfg[key] = (_sparse_cfg(M, H, GROUP_BW[0]), _sparse_cfg(M, L, GROUP_BW[1]))
+        c1, c2 = self.cfg[key]
+        lat_rm = ttnn.to_layout(ttnn.reshape(lat, (T, L)), ttnn.ROW_MAJOR_LAYOUT)
+        a = ttnn.embedding(g_idx, lat_rm, layout=ttnn.TILE_LAYOUT, memory_config=DRAM)  # [1, NB*M, 768]
+        a = ttnn.reshape(a, (1, NB, M, L))
+        outs = []
+        for (b0, b1), bi in zip(chunks, b_idx):
+            ac = a if len(chunks) == 1 else ttnn.slice(a, [0, b0, 0, 0], [1, b1, M, L])
+            h = ttnn.sparse_matmul(ac, self.w1, sparsity=self._spd, indices=bi, is_input_a_sparse=True,
+                                   is_input_b_sparse=True, program_config=c1, compute_kernel_config=self.eck,
+                                   dtype=ttnn.bfloat16, memory_config=DRAM)
+            h = ttnn.reshape(h, (1, b1 - b0, M, H))
+            h = ops.bf16(Ops.relu2(h, self.d.relu2_clamp))
+            o = ttnn.sparse_matmul(h, self.w2, sparsity=self._spd, indices=bi, is_input_a_sparse=True,
+                                   is_input_b_sparse=True, program_config=c2, compute_kernel_config=self.eck,
+                                   dtype=ttnn.float32, memory_config=DRAM)
+            ttnn.deallocate(h)
+            outs.append(ttnn.reshape(o, ((b1 - b0) * M, L)))
+        o = outs[0] if len(outs) == 1 else ttnn.concat(outs, dim=0)
+        o = ttnn.concat([o, ttnn.zeros((32, L), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=mesh)], dim=0)
+        hi = ttnn.typecast(o, ttnn.bfloat16)
+        lo = ttnn.typecast(ttnn.subtract(o, ttnn.typecast(hi, ttnn.float32)), ttnn.bfloat16)
+        ttnn.deallocate(o)
+        g = None
+        for part in (hi, lo):
+            v = ttnn.typecast(ttnn.embedding(c_idx, ttnn.to_layout(part, ttnn.ROW_MAJOR_LAYOUT), layout=ttnn.TILE_LAYOUT,
+                                             memory_config=DRAM), ttnn.float32)  # [1, T*k, 768]
+            g = v if g is None else ttnn.add(g, v)
+        gid = ttnn.reshape(ttnn.typecast(idx, ttnn.float32), (1, 1, T * k, 1))
+        w = ops.sum_last(ttnn.multiply(ttnn.eq(self.ar_all, gid), ttnn.repeat_interleave(routing, k, dim=2)))  # [1, 1, T*k, 1]
+        o = ttnn.multiply(ttnn.reshape(g, (1, 1, T * k, L)), w)
+        o = ttnn.reshape(o, (1, T, k, L))
+        return ttnn.reshape(ttnn.sum(o, dim=2, keepdim=True, compute_kernel_config=ops.ck["hifi4"]), (1, 1, T, L))
+
     def __call__(self, xs, xf, return_routing=False):
         """xs: shortcut read, xf: ffn read (bf16 [1, 1, T, 3072]). Returns fp32 [1, 1, T, 3072] (all-reduced)."""
         ops = self.ops
         T = int(tuple(xs.shape)[-2])
-        if T < INDEXED_ROWS:
+        if T < INDEXED_ROWS and T * self.k <= self.E:  # indexed mode: at most E ids per call
             routing, idx = self.route(xs, want_idx=True)
             lat = ops.linear(xs, self.down)
             acc = ops.all_reduce(self.experts_indexed(lat, routing, idx))
+            return self._tail(acc, xf, routing, return_routing)
+        if GROUPED_ROWS and T >= GROUPED_ROWS:
+            routing, idx = self.route(xs, want_idx=True)
+            lat = ops.linear(xs, self.down)
+            acc = ops.all_reduce(self.experts_grouped(lat, routing, idx))
             return self._tail(acc, xf, routing, return_routing)
         routing = self.route(xs)
         rl = ops.partition(routing, dim=-1)  # [1, 1, T, E_local]

@@ -110,7 +110,16 @@ class Ops:
 
     def read(self, S, f, norm_w):
         """bf16( rms( bf16( sum_s f_s * S_s ) ) ): the bf16 reference's rounding points; streams fp32."""
-        mix = ttnn.sum(ttnn.multiply(S, f), dim=1, keepdim=True)
+        sh = tuple(S.shape)
+        if sh[2] >= 32:
+            # prefill: ttnn.sum over dim 1 of [1, 3, T, D] costs ~0.75 ms at T=1024 (pprof2); explicit fp32 adds in
+            # stream order instead (same terms, not bitwise to the reduction)
+            mix = None
+            for s_ in range(sh[1]):
+                t = ttnn.multiply(ttnn.slice(S, [0, s_, 0, 0], [1, s_ + 1, sh[2], sh[3]]), ttnn.slice(f, [0, s_, 0, 0], [1, s_ + 1, 1, 1]))
+                mix = t if mix is None else ttnn.add(mix, t)
+        else:
+            mix = ttnn.sum(ttnn.multiply(S, f), dim=1, keepdim=True)
         mix = self.f32(self.bf16(mix))
         return self.bf16(self.rms(mix, norm_w))
 

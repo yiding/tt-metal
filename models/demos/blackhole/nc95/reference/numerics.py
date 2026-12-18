@@ -9,8 +9,10 @@
   from `qscale_weight`; dynamic activation scales are 2^ceil(log2(amax/448)) (wide_residual.py
   `_rms_norm_store`, indexer.py `_ue8m0_scale_from_amax`).
 - bfp8_b / bfp4_b (Blackhole block float, host packer semantics): 16-element blocks along the tensor's last
-  dim, shared exponent = floor(log2(max|x|)) of the block, sign-magnitude mantissa of 7 / 3 bits, round to
-  nearest (ties away from zero), saturating. Verified bit-equal to ttnn's host packer in tools/n1_xcheck.py.
+  dim, shared exponent = floor(log2(max|x|)) of the block, sign-magnitude mantissa of 7 / 3 bits (incl. the
+  hidden bit), round to nearest with ties to even, saturating at the max mantissa (tt_metal
+  impl/data_format/blockfloat_common.cpp convert_u32_to_bfp). Verified bit-equal to ttnn.from_torch /
+  to_torch in tools/n1_xcheck.py (run under the simulator).
 """
 
 import torch
@@ -36,7 +38,7 @@ def bfp_round(x: torch.Tensor, mbits: int) -> torch.Tensor:
     a = s.abs().amax(-1, keepdim=True)
     e = torch.floor(torch.log2(torch.where(a > 0, a, torch.ones_like(a))))
     step = torch.exp2(e - (mbits - 1))
-    m = torch.clamp(torch.floor(s.abs() / step + 0.5), 0, 2**mbits - 1)
+    m = torch.clamp(torch.round(s.abs() / step), 0, 2**mbits - 1)  # torch.round = half to even
     return (torch.sign(s) * m * step).reshape(shape)
 
 

@@ -26,7 +26,9 @@ Block structure (model.py MistralLarge5DecoderLayer.forward / input_reads, wide_
     h = RMSNorm_final( sum_s sigmoid(readout[s]) * S[:, s] );   logits = h @ output.T (fp32)
 """
 
+import threading
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
 import torch
@@ -104,6 +106,8 @@ class NC95:
         self._load_trunk()
         self.mtp = None
         self.ecache, self.ecache_cap = OrderedDict(), 0
+        self._elock = threading.Lock()
+        self._pool = None  # expert worker pool, created on first MoE call (size = torch threads at that time)
         self.sel_log = None  # optional list: (max valid keys, selected, causal) per pruned query chunk
         if load_mtp:
             self._load_mtp()
@@ -233,15 +237,17 @@ class NC95:
         Optional LRU (`self.ecache_cap` entries, 25 MB each) for decode, where hot experts repeat."""
         key = (prefix, e)
         if self.ecache_cap:
-            hit = self.ecache.get(key)
-            if hit is not None:
-                self.ecache.move_to_end(key)
-                return hit
+            with self._elock:
+                hit = self.ecache.get(key)
+                if hit is not None:
+                    self.ecache.move_to_end(key)
+                    return hit
         out = self._expert(prefix, e)
         if self.ecache_cap:
-            self.ecache[key] = out
-            while len(self.ecache) > self.ecache_cap:
-                self.ecache.popitem(last=False)
+            with self._elock:
+                self.ecache[key] = out
+                while len(self.ecache) > self.ecache_cap:
+                    self.ecache.popitem(last=False)
         return out
 
     def _expert(self, prefix, e):
@@ -298,6 +304,10 @@ class NC95:
         beta = torch.sigmoid(beta_logit.view(R, GDP_H, NH))  # fp32 (gdp._gates)
         o = torch.empty(R, GDP_H, GDP_DV)
         t0 = 0
+        # The per-token loop is many tiny ops: run it single-threaded (OpenMP fan-out per op collapses on a busy
+        # host, ~3.5 ms/op at load 110 vs ~20 us single-threaded). Same math, threads only split independent rows.
+        nthr = torch.get_num_threads()
+        torch.set_num_threads(1)
         for T, st in zip(lens, sts):
             S = st["S"]
             for t in range(t0, t0 + T):
@@ -309,6 +319,7 @@ class NC95:
                 o[t] = torch.einsum("hvk,hk->hv", S, q[t])  # read with q after the last householder
             st["S"] = S
             t0 += T
+        torch.set_num_threads(nthr)
         o = self.r(o)
         # RMSNormGated(norm_before_gate=False, group 64, silu): norm(o * silu(z)) * w, per head
         gz = (o * F.silu(z).view(R, GDP_H, GDP_DV)).float()
@@ -404,7 +415,8 @@ class NC95:
         lat = self.lin(x_short, M["down"])  # bf16 GEMM in serving (latent projections have no qscale)
         T = lat.shape[0]
         acc = torch.zeros(T, LATENT)
-        for e in torch.unique(ids).tolist():
+
+        def one(e):
             rows, slot = (ids == e).nonzero(as_tuple=True)
             W1, W2 = self.expert(M["expert_prefix"], e)
             xi = lat[rows]
@@ -413,7 +425,16 @@ class NC95:
             h = self.r(clamped_relu2(self.r(F.linear(xi, W1))))
             if self.p.act_fp8:
                 h = nx.mxfp8_act(h)
-            acc.index_add_(0, rows, wts[rows, slot].unsqueeze(1) * F.linear(h, W2))
+            return rows, wts[rows, slot].unsqueeze(1) * F.linear(h, W2)
+
+        # Experts run in parallel worker threads with single-threaded torch ops (dequant + small GEMMs fan out
+        # badly on a busy host); contributions are summed in expert-id order, so the result does not depend on
+        # scheduling.
+        if self._pool is None:  # torch's thread count is per thread: workers run single-threaded ops
+            self._pool = ThreadPoolExecutor(max_workers=torch.get_num_threads(), initializer=torch.set_num_threads, initargs=(1,))
+        parts = list(self._pool.map(one, torch.unique(ids).tolist()))
+        for rows, contrib in parts:
+            acc.index_add_(0, rows, contrib)
         if stats is not None:
             stats.append(ids)
         routed = self.lin(self.r(rms_norm(self.r(acc), M["lnorm"])), M["up"])

@@ -31,6 +31,7 @@ EXPERT_CHUNK = int(os.environ.get("NC95_EXPERT_CHUNK", "64"))  # rows per sparse
 GROUPED_ROWS = int(os.environ.get("NC95_MOE_GROUPED_ROWS", "1"))  # non-indexed calls with at least this many rows (0 = never): expert-grouped
 GROUP_M = int(os.environ.get("NC95_MOE_GROUP_M", "32"))  # rows per expert bucket in the grouped path
 GROUP_BW = tuple(int(x) for x in os.environ.get("NC95_MOE_GROUP_BW", "8,8").split(","))  # grouped in0_block_w (w1, w2)
+IDX_FLAT = os.environ.get("NC95_MOE_IDX_FLAT", "0") == "1"  # indexed path: elementwise on [1, 1, S, *] views
 IDX_BW = tuple(int(x) for x in os.environ.get("NC95_MOE_IDX_BW", "24,32").split(","))  # indexed in0_block_w (w1, w2)
 
 
@@ -171,7 +172,9 @@ class MoELayer:
         ids = ttnn.to_layout(ttnn.typecast(ttnn.reshape(ids, (1, 1, 1, S)), ttnn.uint16), ttnn.ROW_MAJOR_LAYOUT)
         rrep = routing if c == 1 else ttnn.repeat_interleave(routing, k, dim=2)  # [1, 1, S, 512]
         w = ops.sum_last(ttnn.multiply(ttnn.eq(self.ar_all, gid), rrep))  # routing weight of the slot's expert
-        w = ttnn.reshape(ttnn.multiply(w, valid), (1, S, 1, 1))
+        w = ttnn.multiply(w, valid)  # [1, 1, S, 1]
+        if not IDX_FLAT:
+            w = ttnn.reshape(w, (1, S, 1, 1))
         if c == 1:
             a = ttnn.repeat(ttnn.reshape(lat, (1, 1, 1, L)), (1, S, 1, 1))
         else:
@@ -179,13 +182,19 @@ class MoELayer:
         sp = self._spd
         h = ttnn.sparse_matmul(a, self.w1, sparsity=sp, indices=ids, is_input_a_sparse=True, is_input_b_sparse=True,
                                program_config=c1, compute_kernel_config=self.eck, dtype=ttnn.bfloat16, memory_config=DRAM)
-        h = ttnn.reshape(h, (1, S, 1, H))
-        h = self.ops.bf16(Ops.relu2(h, self.d.relu2_clamp))
+        if IDX_FLAT:  # elementwise on [1, 1, S, H] (each slot's row is not padded to a 32-row tile)
+            h = ttnn.reshape(self.ops.bf16(Ops.relu2(ttnn.reshape(h, (1, 1, S, H)), self.d.relu2_clamp)), (1, S, 1, H))
+        else:
+            h = ttnn.reshape(h, (1, S, 1, H))
+            h = self.ops.bf16(Ops.relu2(h, self.d.relu2_clamp))
         o = ttnn.sparse_matmul(h, self.w2, sparsity=sp, indices=ids, is_input_a_sparse=True, is_input_b_sparse=True,
                                program_config=c2, compute_kernel_config=self.eck, dtype=ttnn.float32, memory_config=DRAM)
         ttnn.deallocate(h)
-        o = ttnn.multiply(ttnn.reshape(o, (1, S, 1, L)), w)
-        o = ttnn.reshape(o, (1, 1, S, L))
+        if IDX_FLAT:
+            o = ttnn.multiply(ttnn.reshape(o, (1, 1, S, L)), w)
+        else:
+            o = ttnn.multiply(ttnn.reshape(o, (1, S, 1, L)), w)
+            o = ttnn.reshape(o, (1, 1, S, L))
         if c == 1:
             return ttnn.sum(o, dim=2, keepdim=True, compute_kernel_config=ops.ck["hifi4"])
         o = ttnn.reshape(o, (1, c, k, L))

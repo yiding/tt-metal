@@ -147,8 +147,9 @@ class NC95Device:
         xm = ops.read(S, L["conn_a"]["read"], L["attn_norm"])
         xs = ops.read(S, L["short_read"], L["short_norm"]) if L["ffn"] == "moe" else None
         if L["kind"] == "gdp":
-            y = L["mixer"](xm, st["layers"][bi], verify=isinstance(pos, DevPos) and "snap" in st["layers"][bi]
-                           and int(tuple(xm.shape)[-2]) > 1)
+            dev = isinstance(pos, DevPos)  # traced multi-row steps keep the per-token recurrence (no chunked op)
+            y = L["mixer"](xm, st["layers"][bi], verify=dev and "snap" in st["layers"][bi] and int(tuple(xm.shape)[-2]) > 1,
+                           chunked=not dev)
         else:
             y = L["mixer"](xm, st["layers"][bi], pos, self.masks)
         if trace is not None:

@@ -101,7 +101,7 @@ class GDPLayer:
         for j in range(3):
             ttnn.copy(ttnn.slice(st["hist"], [0, 0, a + 1 + j, 0], [1, 1, a + 2 + j, C]), st["conv"][j])
 
-    def __call__(self, x, st, verify=False):
+    def __call__(self, x, st, verify=False, chunked=True):
         """x: bf16 [1, 1, T, 3072] (normed mixer read). Returns the fp32 all-reduced output [1, 1, T, 3072]."""
         ops = self.ops
         T = int(tuple(x.shape)[-2])
@@ -141,7 +141,7 @@ class GDPLayer:
         beta_all = ttnn.sigmoid(ttnn.slice(db, [0, 0, 0, H], [1, 1, T, H + H * nh]))  # (t, h, i)
         S = st["S"]
         outs = []
-        if T > 1 and PREFILL_CHUNKED and not verify:
+        if T > 1 and PREFILL_CHUNKED and chunked and not verify:
             logg_all = ttnn.multiply(ttnn.softplus(ttnn.add(ttnn.slice(db, [0, 0, 0, 0], [1, 1, T, H]), self.dt_bias)), self.negA)
             Sk = ttnn.permute(S, (0, 1, 3, 2))  # [1, H, dk, dv]: the op's [B, HV, K, V]
             for c0 in range(0, T, PREFILL_SPAN):

@@ -15,6 +15,8 @@ Rows with <= 2048 causal keys keep all of them (the 2048th largest is -inf), whi
 
 from __future__ import annotations
 
+import os
+
 import torch
 import ttnn
 
@@ -146,11 +148,23 @@ class DSALayer:
             for c0 in range(0, T, chunk):
                 c1 = min(T, c0 + chunk)
                 sl = lambda t: t if (c0 == 0 and c1 == T) else ttnn.slice(t, [0, 0, c0, 0], [1, 1, c1, int(tuple(t.shape)[-1])])  # noqa: E731
-                Sp = ceil32(pos + c1)
+                Sp = prefill_keys(pos + c1, int(tuple(st["k"].shape)[-2]))
                 outs.append(self.attend(sl(q), sl(qi), sl(wts), st, Sp, masks.causal(pos + c0, c1 - c0, Sp), pos + c1 > self.topk))
             o = outs[0] if len(outs) == 1 else ttnn.concat(outs, dim=2)
         out = ops.linear(o, self.wo, dtype=ttnn.float32)
         return ops.all_reduce(out)
+
+
+PREFILL_KEY_STEP = int(os.environ.get("NC95_PREFILL_KEY_STEP", "2048"))
+
+
+def prefill_keys(nkeys: int, smax: int) -> int:
+    """Key width of a prefill chunk: up to PREFILL_KEY_STEP keys the tile-padded count; beyond, a multiple of
+    PREFILL_KEY_STEP (capped at the cache), so a long prompt compiles a few attention shapes instead of one per
+    128-row chunk (32k: 16 instead of 256). The extra keys are masked."""
+    if nkeys <= PREFILL_KEY_STEP:
+        return ceil32(nkeys)
+    return min(smax, -(-nkeys // PREFILL_KEY_STEP) * PREFILL_KEY_STEP)
 
 
 _SHARDS = {}

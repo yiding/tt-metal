@@ -36,8 +36,8 @@ def _gate(tp, context, seqs, env):
 
 
 def test_launch_support_unvalidated():
-    assert ec.launch_support(2, 262080, 2, unvalidated=False) is not None
-    assert ec.launch_support(2, 262080, 2, unvalidated=True) is None
+    assert ec.launch_support(2, 262080, 4, unvalidated=False) is not None
+    assert ec.launch_support(2, 262080, 4, unvalidated=True) is None
     assert ec.launch_support(2, 32704, 4, unvalidated=True) is None
     # never the TP
     assert "TP1" in ec.launch_support(1, 32704, 1, unvalidated=True)
@@ -47,18 +47,18 @@ def test_launch_support_unvalidated():
 
 def test_launcher_gate_unvalidated():
     trial = {"QWEN38_EXPERT_CACHE": "85", "QWEN38_RESIDENT_EXPERT_LAYERS": FIT2_RESIDENT, ec.UNVALIDATED_ENV: "1"}
-    cache, why, resident, warm, err = _gate("2", "262080", "2", trial)
+    cache, why, resident, warm, err = _gate("2", "262080", "4", trial)  # FIT3: seqs 2 is validated now
     assert (cache, why, resident) == ("85", "", FIT2_RESIDENT)
     assert Path(warm).resolve() == Path(ec.WARM_FILE).resolve()
     assert err.count("WARNING") == 1 and "outside the validated launches" in err
     # without the opt-in: the fallback as before (resident list dropped)
     plain = {k: v for k, v in trial.items() if k != ec.UNVALIDATED_ENV}
-    cache, why, resident, _, err = _gate("2", "262080", "2", plain)
-    assert cache == "off" and "--max-model-len 262080" in why and resident == ""
+    cache, why, resident, _, err = _gate("2", "262080", "4", plain)
+    assert cache == "off" and "--max-num-seqs 4" in why and resident == ""
     # the opt-in needs an explicit request and a resident list
-    cache, why, resident, _, _ = _gate("2", "262080", "2", {ec.UNVALIDATED_ENV: "1"})
+    cache, why, resident, _, _ = _gate("2", "262080", "4", {ec.UNVALIDATED_ENV: "1"})
     assert (cache, why) == ("", "")  # the default: off with an info line, nothing exported
-    cache, why, *_ = _gate("2", "262080", "2", {"QWEN38_EXPERT_CACHE": "85", ec.UNVALIDATED_ENV: "1"})
+    cache, why, *_ = _gate("2", "262080", "4", {"QWEN38_EXPERT_CACHE": "85", ec.UNVALIDATED_ENV: "1"})
     assert cache == "off" and "needs QWEN38_RESIDENT_EXPERT_LAYERS" in why
     # never past the TP
     cache, why, *_ = _gate("1", "32704", "1", trial)
@@ -117,3 +117,92 @@ def test_plan_budget_form_reserves_cache_slots():
     # a cache_layers subset: only those count
     sub = hybrid.plan_residency(cache_bytes_per_layer=85 * expert, cache_layers=(40, 41), **kw)
     assert sub.expert_cache_layers == (40, 41) and len(sub.resident) == 21  # 20 backbone + MTP
+
+
+# -- FIT3: the long seqs-2 layout by default ----------------------------------------------------------------------
+
+
+def test_launcher_long_seqs2_default():
+    for context in ("65536", "131072", "262080"):
+        cache, why, resident, warm, err = _gate("2", context, "2", {})
+        assert (cache, why, resident) == (str(ec.LONG_SLOTS), "", ec.LONG_RESIDENT)
+        assert Path(warm).resolve() == Path(ec.WARM_FILE).resolve()
+        assert err.count("\n") == 1 and err.startswith("INFO qwen38: expert cache on (the default with TP2")
+        assert "the long seqs-2 layout: 85 slots" in err and "WARNING" not in err
+        # on / 1 take the long layout's K; an explicit K and list are kept
+        for on in ("1", "on"):
+            assert _gate("2", context, "2", {"QWEN38_EXPERT_CACHE": on})[:3] == ("85", "", ec.LONG_RESIDENT)
+        assert _gate("2", context, "2", {"QWEN38_EXPERT_CACHE": "64"})[:3] == ("64", "", ec.LONG_RESIDENT)
+        assert _gate("2", context, "2", {"QWEN38_RESIDENT_EXPERT_LAYERS": "0-9"})[:3] == ("85", "", "0-9")
+        # off restores the cache-off launch exactly
+        assert _gate("2", context, "2", {"QWEN38_EXPERT_CACHE": "0"}) == ("0", "", "", "", "")
+        assert ec.launch_support(2, int(context), 2, unvalidated=False) is None
+    # seqs 1 and 4 above 32768: off by default with an info line, no warning
+    for seqs in ("1", "4"):
+        cache, why, resident, warm, err = _gate("2", "262080", seqs, {})
+        assert (cache, why, resident, warm) == ("", "", "", "") and "WARNING" not in err
+        assert err.startswith("INFO qwen38: expert cache off for this launch")
+
+
+def _auto(tp, context, seqs, env):
+    base = {k: v for k, v in os.environ.items() if k not in (*NAMES, ec.UNVALIDATED_ENV, ec.AUTO_ENV)}
+    done = subprocess.run(
+        ["bash", "-c", f'source "{SCRIPT}"; qwen38_expert_cache_gate {tp} {context} {seqs} 2>/dev/null; '
+                       f'printf "%s" "${{{ec.AUTO_ENV}:-}}"'],
+        capture_output=True, text=True, check=True, env={**base, **env},
+    )
+    return done.stdout
+
+
+def test_launcher_auto_marks_the_launchers_own_layout():
+    assert _auto("2", "262080", "2", {}) == "budget"
+    assert _auto("2", "32704", "2", {}) == "free" and _auto("2", "32704", "1", {}) == "free"
+    assert _auto("2", "262080", "2", {"QWEN38_RESIDENT_EXPERT_LAYERS": "0-9"}) == ""  # the user's own list
+    assert _auto("2", "262080", "2", {"QWEN38_EXPERT_CACHE": "0", ec.AUTO_ENV: "budget"}) == ""  # stale: dropped
+    assert _auto("2", "262080", "1", {ec.AUTO_ENV: "budget"}) == ""
+
+
+class _Mesh:
+    shape = (1, 2)
+
+
+def _owner(monkeypatch, free):
+    monkeypatch.setattr(hybrid, "TP_SIZE", 2)  # the TP2 numbers whatever the suite's TP
+    owner = object.__new__(hybrid.Qwen38HybridExperts)
+    owner.mesh_device = _Mesh()
+    owner.serve_mtp = True
+    placed = []
+    monkeypatch.setattr(hybrid, "dram_free_bytes_per_device", lambda mesh: (free, 8, free // 8))
+    monkeypatch.setattr(owner, "place", lambda plan: placed.append(plan) or plan, raising=False)
+    return owner, placed
+
+
+@pytest.mark.parametrize("auto", ["budget", "free", ""])
+def test_misfit_launcher_layout_falls_back(monkeypatch, auto, caplog):
+    for name in (*NAMES, ec.UNVALIDATED_ENV, ec.AUTO_ENV):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("QWEN38_EXPERT_CACHE", "85")
+    monkeypatch.setenv("QWEN38_RESIDENT_EXPERT_LAYERS", FIT2_RESIDENT)
+    if auto:
+        monkeypatch.setenv(ec.AUTO_ENV, auto)
+    kw = dict(workspace_bytes_per_device=4 << 30, trace_bytes_per_device=745_747_250)
+    # the CX1 numbers: fits
+    owner, placed = _owner(monkeypatch, 22_037_860_352)
+    plan = owner.place_from_budget(**kw)
+    assert owner._layout_misfit is None and plan.expert_cache_bytes_per_device == 41 * 85 * 2_764_800
+    # 0.5 GB less: over the expert budget, within the free DRAM less workspace and traces
+    owner, placed = _owner(monkeypatch, 22_037_860_352 - 500_000_000)
+    plan = owner.place_from_budget(**kw)
+    if auto == "budget":
+        assert owner._layout_misfit is not None and "exceed the expert budget" in owner._layout_misfit
+        assert plan.source == "budget" and plan.expert_cache_bytes_per_device == 0 and len(plan.resident) == 21
+    else:
+        assert owner._layout_misfit is None and plan.expert_cache_bytes_per_device > 0
+    # 2 GB less: over the free DRAM too
+    owner, placed = _owner(monkeypatch, 22_037_860_352 - 2_000_000_000)
+    if auto:
+        plan = owner.place_from_budget(**kw)
+        assert owner._layout_misfit is not None and plan.source == "budget" and plan.expert_cache_bytes_per_device == 0
+    else:
+        with pytest.raises(RuntimeError, match="expert cache's slots"):
+            owner.place_from_budget(**kw)

@@ -269,15 +269,17 @@ def test_reset_mode_applies_at_the_prompts_first_prefill_chunk():
 
 
 def test_launch_support_allowlist():
-    """M5 C4: the cache is validated on TP2, --max-model-len <= 32768, 1-2 sequences; anything else gets a reason
-    (unknown context / seqs are not checked: the chain knows only its TP)."""
+    """M5 C4: the cache is validated on TP2, --max-model-len <= 32768, 1-2 sequences; FIT3: and above that at 2
+    sequences (the long layout); anything else gets a reason (unknown context / seqs are not checked: the chain knows
+    only its TP; a long context with unknown seqs is refused)."""
 
-    for tp, context, seqs in ((2, 32704, 1), (2, 32768, 2), (2, None, None)):
-        assert ec.launch_support(tp, context, seqs) is None
+    for tp, context, seqs in ((2, 32704, 1), (2, 32768, 2), (2, None, None), (2, 65536, 2), (2, 262080, 2)):
+        assert ec.launch_support(tp, context, seqs, unvalidated=False) is None
     for args, part in (((1,), "TP1"), ((1, 32704, 1), "TP1"), ((4, None, None), "TP4"),
-                       ((2, 262080, 1), "--max-model-len 262080"), ((2, 65536, 2), "--max-model-len 65536"),
+                       ((2, 262080, 1), "--max-model-len 262080"), ((2, 65536, None), "--max-model-len 65536"),
+                       ((2, 262080, 4), "--max-num-seqs 4"),
                        ((2, 32704, 3), "--max-num-seqs 3"), ((2, 32704, 0), "--max-num-seqs 0")):
-        why = ec.launch_support(*args)
+        why = ec.launch_support(*args, unvalidated=False)
         assert why is not None and f"with {part} " in why and why.startswith("QWEN38_EXPERT_CACHE is not supported")
 
 

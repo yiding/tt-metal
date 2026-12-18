@@ -149,6 +149,20 @@ UNVALIDATED_ENV = "QWEN38_EXPERT_CACHE_UNVALIDATED"
 SUPPORTED_TP = 2
 SUPPORTED_MAX_CONTEXT = 32768
 SUPPORTED_MAX_SEQS = 2
+# FIT3: the long seqs-2 launch (TP2, --max-num-seqs 2, --max-model-len above SUPPORTED_MAX_CONTEXT: the 384k pool) is
+# validated too, with its own layout: LONG_SLOTS slots per card per cached layer and LONG_RESIDENT (+ the MTP layer)
+# resident, the other 41 backbone layers cached (FIT2 / FIT3 gates). The launcher applies it by default and sets
+# AUTO_ENV; seqs 1 and 3+ above 32768 stay off.
+SUPPORTED_LONG_SEQS = 2
+LONG_SLOTS = 85
+LONG_RESIDENT = "0,1,2,6,7,10,13"
+# Set by the launcher when it chose the layout itself (its default): "budget" for the long seqs-2 layout (its resident
+# layers plus the cache's slots must fit the expert budget), "free" for the 32k layouts (the override rule: free DRAM
+# less the workspace and the traces). A launcher layout that does not fit falls back to the cache-off build with one
+# warning (hybrid.Qwen38HybridExperts.place_from_budget) instead of failing at start. Unset: an explicit layout, refused
+# as before when it does not fit.
+AUTO_ENV = "QWEN38_EXPERT_CACHE_AUTO"
+AUTO_RULES = ("budget", "free")
 # The defaults the launchers apply in a validated launch (tools/qwen38_pinned_cache.sh, QWEN38_EXPERT_CACHE_RESIDENT_*
 # and QWEN38_EXPERT_CACHE_WARM_FILE; a no-device test keeps them equal): the cache build's resident MoE layers per
 # --max-num-seqs (M5 C2) and the warm start (M5 C1 hot sets, the ranking; also the chain's default with the cache on).
@@ -185,15 +199,16 @@ def launch_support(
         why = f"TP{int(tp)}"
     elif unvalidated:
         return None
-    elif context is not None and int(context) > SUPPORTED_MAX_CONTEXT:
-        why = f"--max-model-len {int(context)}"
     elif seqs is not None and not 1 <= int(seqs) <= SUPPORTED_MAX_SEQS:
         why = f"--max-num-seqs {int(seqs)}"
+    elif context is not None and int(context) > SUPPORTED_MAX_CONTEXT and (seqs is None or int(seqs) != SUPPORTED_LONG_SEQS):
+        why = f"--max-model-len {int(context)}" + ("" if seqs is None else f" at --max-num-seqs {int(seqs)}")
     else:
         return None
     return (
         f"{CACHE_ENV} is not supported with {why} (validated: TP{SUPPORTED_TP}, --max-model-len <= "
-        f"{SUPPORTED_MAX_CONTEXT}, --max-num-seqs 1-{SUPPORTED_MAX_SEQS}); the expert cache is off for this launch"
+        f"{SUPPORTED_MAX_CONTEXT} at --max-num-seqs 1-{SUPPORTED_MAX_SEQS}, or above it at --max-num-seqs "
+        f"{SUPPORTED_LONG_SEQS}); the expert cache is off for this launch"
     )
 
 

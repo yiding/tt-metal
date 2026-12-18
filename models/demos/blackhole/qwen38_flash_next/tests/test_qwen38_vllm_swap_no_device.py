@@ -439,13 +439,20 @@ def _wrapper_pinned(tp: int, *args: str, **variables: str) -> int:
         (2, ("--kv-transfer-config", '{"kv_connector":"OtherConnector"}'), {"QWEN38_EXPERT_CACHE": "0"}, 24),
         (2, ("--kv-transfer-config", HOST_SWAP % ""), {"TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES": str(5 << 30)}, 5),
         (2, ("--max-model-len", "262080"), {}, 31),  # the 262k build: 21 offloaded
-        (2, ("--max-model-len=262080", "--max-num-seqs", "2"), {}, 35),  # the 2 x 262k serve: 24 offloaded
-        (2, ("--max-model-len", "262080", "--max-num-seqs", "2", "--kv-transfer-config", HOST_SWAP % ""), {}, 35 + 32),
+        # the 2 x 262k serve: 24 offloaded with the cache off; FIT3: the cache's long seqs-2 layout by default,
+        # 48 - 7 resident = 41 streamed + 2
+        (2, ("--max-model-len=262080", "--max-num-seqs", "2"), {"QWEN38_EXPERT_CACHE": "0"}, 35),
+        (2, ("--max-model-len", "262080", "--max-num-seqs", "2", "--kv-transfer-config", HOST_SWAP % ""),
+         {"QWEN38_EXPERT_CACHE": "0"}, 35 + 32),
+        (2, ("--max-model-len=262080", "--max-num-seqs", "2"), {}, 57),
+        (2, ("--max-model-len", "262080", "--max-num-seqs", "2", "--kv-transfer-config", HOST_SWAP % ""), {}, 57 + 32),
         (2, ("--speculative-config", '{"method": "mtp", "num_speculative_tokens": 4}'), {"QWEN38_EXPERT_CACHE": "0"}, 27),  # MTP: 18 offloaded
         (2, ("--speculative-config", '{"method": "mtp", "num_speculative_tokens": 4}'), {}, 51),  # the default: cache on
-        # the M4 launch: 2 x 262k, MTP 4, host swap: 28 offloaded + 2, + host_gib 32
+        # the M4 launch: 2 x 262k, MTP 4, host swap: 28 offloaded + 2, + host_gib 32 (cache off; FIT3 default: 41 + 2)
         (2, ("--max-model-len", "262080", "--max-num-seqs", "2", "--kv-transfer-config", HOST_SWAP % "",
-             "--speculative-config", '{"method": "mtp", "num_speculative_tokens": 4}'), {}, 40 + 32),
+             "--speculative-config", '{"method": "mtp", "num_speculative_tokens": 4}'), {"QWEN38_EXPERT_CACHE": "0"}, 40 + 32),
+        (2, ("--max-model-len", "262080", "--max-num-seqs", "2", "--kv-transfer-config", HOST_SWAP % "",
+             "--speculative-config", '{"method": "mtp", "num_speculative_tokens": 4}'), {}, 57 + 32),
         (2, (), {"QWEN38_VLLM_MAX_MODEL_LEN": "262080"}, 31),
     ],
 )
@@ -553,8 +560,9 @@ def test_the_expert_cache_launch_decision_no_device() -> None:
     from models.demos.blackhole.qwen38_flash_next.ttnn import expert_cache as ec
 
     warm_file = str(Path(ec.WARM_FILE).resolve())
-    unsupported = (("1", "32704", "1", "TP1"), ("2", "262080", "1", "--max-model-len 262080"),
-                   ("2", "262080", "2", "--max-model-len 262080"), ("2", "32704", "4", "--max-num-seqs 4"),
+    # FIT3: 262080 at seqs 2 is validated now (the long layout, test_expert_cache_unvalidated_no_device.py)
+    unsupported = (("1", "32704", "1", "TP1"), ("2", "262080", "1", "--max-model-len 262080 at --max-num-seqs 1"),
+                   ("2", "262080", "4", "--max-num-seqs 4"), ("2", "32704", "4", "--max-num-seqs 4"),
                    ("4", "32704", "1", "TP4"))
     for seqs in ("1", "2"):
         for context in ("32704", "32768"):

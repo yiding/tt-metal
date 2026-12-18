@@ -11,7 +11,8 @@
 #   qwen38_draft_lm_head_gate TP CONTEXT SEQS MTP (sourced): the MTP drafter's sampled-draft bf4 LM head (D39), on by
 #       default in a validated launch, off elsewhere; QWEN38_MTP_DRAFT_LM_HEAD_DTYPE=bf8 turns it off
 #   qwen38_expert_cache_gate TP CONTEXT SEQS (sourced, before the pinned default): the expert cache's launch decision --
-#       on by default in a validated launch (with the per-seqs resident list and the repo warm set), off elsewhere;
+#       on by default in a validated launch (with the per-seqs resident list, or the long seqs-2 layout above 32768, and
+#       the repo warm set), off elsewhere;
 #       QWEN38_EXPERT_CACHE=0 turns it off; an explicit request in an unsupported launch falls back to off (one warning)
 #
 # The streamed prefill re-uploads every offloaded MoE layer per prompt from the BF4 cache's mmapped pages
@@ -71,12 +72,19 @@ qwen38_expert_cache_streamed() {  # -> the streamed layers of an expert-cache bu
 }
 
 # The M5 expert cache (ttnn/expert_cache.py) is on by default where it is validated (M5 C4, default since C5): TP2, a
-# launch length up to the 32k build (--max-model-len <= 32768), 1-2 sequences. Elsewhere it does not fit the DRAM the
+# launch length up to the 32k build (--max-model-len <= 32768), 1-2 sequences; and (FIT3) TP2 above 32768 at 2 sequences
+# with the long layout below. Elsewhere it does not fit the DRAM the
 # build plans for (C4 gate 5: TP1 and the 262k launch failed at start), so it stays off there. The chain checks the
 # same allowlist (ttnn/expert_cache.py launch_support, SUPPORTED_*) and the same defaults (DEFAULT_RESIDENT, WARM_FILE).
 QWEN38_EXPERT_CACHE_TP=2
 QWEN38_EXPERT_CACHE_MAX_CONTEXT=32768
 QWEN38_EXPERT_CACHE_MAX_SEQS=2
+# FIT3: the long seqs-2 launch (--max-num-seqs 2 above 32768: the 384k pool) is validated with its own layout -- 85 slots
+# per card per cached layer, the resident list below (+ the MTP layer), the other 41 backbone layers cached
+# (expert_cache.py SUPPORTED_LONG_SEQS / LONG_SLOTS / LONG_RESIDENT). Seqs 1 and 3+ above 32768 stay off.
+QWEN38_EXPERT_CACHE_LONG_SEQS=2
+QWEN38_EXPERT_CACHE_LONG_SLOTS=85
+QWEN38_EXPERT_CACHE_RESIDENT_LONG="0,1,2,6,7,10,13"
 # The cache build's resident MoE layers per --max-num-seqs (M5 C2; the cache's slots take the DRAM of the rest)
 QWEN38_EXPERT_CACHE_RESIDENT_1="0,1,2,6,7,8,10,11,13,18,22,26"
 QWEN38_EXPERT_CACHE_RESIDENT_2="0,1,2,7,10,13"
@@ -97,18 +105,27 @@ qwen38_expert_cache_gate() {  # TP CONTEXT SEQS: the cache's launch decision (so
     # on / 1 / K slots (explicit): the same defaults where unset in a validated launch; elsewhere one warning and the
     #   fallback to off (QWEN38_EXPERT_CACHE=off, QWEN38_EXPERT_CACHE_FALLBACK=<reason> for the chain's startup
     #   summary; a resident list set with it is dropped, as a cache build's list can exceed what TP1 holds).
-    local tp=$1 context=$2 seqs=${3:-1} why= explicit=1 resident
-    unset QWEN38_EXPERT_CACHE_FALLBACK  # only this launch's own reason reaches the chain
+    # FIT3: the long seqs-2 launch takes its own layout (QWEN38_EXPERT_CACHE=85 for the default and for on / 1, the long
+    #   resident list) and QWEN38_EXPERT_CACHE_AUTO=budget when the launcher chose the resident list (=free for the 32k
+    #   lists): the chain then falls back to the cache-off build with one warning if that layout does not fit.
+    local tp=$1 context=$2 seqs=${3:-1} why= explicit=1 resident long=0
+    unset QWEN38_EXPERT_CACHE_FALLBACK QWEN38_EXPERT_CACHE_AUTO  # only this launch's own decision reaches the chain
     [[ -z "${QWEN38_EXPERT_CACHE:-}" ]] && explicit=0
     ((explicit)) && ! qwen38_expert_cache_on && return 0
     if [[ "$tp" != "$QWEN38_EXPERT_CACHE_TP" ]]; then
         why="TP${tp}"
-    elif ! [[ "$context" =~ ^[0-9]+$ ]] || ((context > QWEN38_EXPERT_CACHE_MAX_CONTEXT)); then
-        why="--max-model-len ${context}"
     elif ! [[ "$seqs" =~ ^[0-9]+$ ]] || ((seqs < 1 || seqs > QWEN38_EXPERT_CACHE_MAX_SEQS)); then
         why="--max-num-seqs ${seqs}"
+    elif ! [[ "$context" =~ ^[0-9]+$ ]]; then
+        why="--max-model-len ${context}"
+    elif ((context > QWEN38_EXPERT_CACHE_MAX_CONTEXT)); then
+        if ((seqs == QWEN38_EXPERT_CACHE_LONG_SEQS)); then
+            long=1
+        else
+            why="--max-model-len ${context} at --max-num-seqs ${seqs}"
+        fi
     fi
-    local validated="TP${QWEN38_EXPERT_CACHE_TP}, --max-model-len <= ${QWEN38_EXPERT_CACHE_MAX_CONTEXT}, --max-num-seqs 1-${QWEN38_EXPERT_CACHE_MAX_SEQS}"
+    local validated="TP${QWEN38_EXPERT_CACHE_TP}, --max-model-len <= ${QWEN38_EXPERT_CACHE_MAX_CONTEXT} at --max-num-seqs 1-${QWEN38_EXPERT_CACHE_MAX_SEQS}, or above it at --max-num-seqs ${QWEN38_EXPERT_CACHE_LONG_SEQS}"
     # FIT2 trial opt-in: QWEN38_EXPERT_CACHE_UNVALIDATED=1 with an explicit cache request and an explicit resident list
     # lets a TP2 launch through the context / seqs limits (one warning; the chain's ttnn/expert_cache.py launch_support
     # reads the same variable). Without the resident list it falls back as below: no per-seqs default exists there.
@@ -136,13 +153,24 @@ qwen38_expert_cache_gate() {  # TP CONTEXT SEQS: the cache's launch decision (so
         export QWEN38_EXPERT_CACHE=off QWEN38_EXPERT_CACHE_FALLBACK
         return 0
     fi
-    ((explicit)) || export QWEN38_EXPERT_CACHE=1
+    if ((long)); then
+        # the long layout's slot count: the default and a plain on / 1 (128 slots would not fit beside the 384k pool)
+        local asked=${QWEN38_EXPERT_CACHE:-}
+        asked=${asked,,}
+        [[ -z "$asked" || "$asked" == 1 || "$asked" == on ]] && export QWEN38_EXPERT_CACHE=$QWEN38_EXPERT_CACHE_LONG_SLOTS
+    else
+        ((explicit)) || export QWEN38_EXPERT_CACHE=1
+    fi
     if [[ -z "${QWEN38_RESIDENT_EXPERT_LAYERS:-}" ]]; then
-        resident="QWEN38_EXPERT_CACHE_RESIDENT_${seqs}"
-        export QWEN38_RESIDENT_EXPERT_LAYERS="${!resident}"
+        if ((long)); then
+            export QWEN38_RESIDENT_EXPERT_LAYERS="$QWEN38_EXPERT_CACHE_RESIDENT_LONG" QWEN38_EXPERT_CACHE_AUTO=budget
+        else
+            resident="QWEN38_EXPERT_CACHE_RESIDENT_${seqs}"
+            export QWEN38_RESIDENT_EXPERT_LAYERS="${!resident}" QWEN38_EXPERT_CACHE_AUTO=free
+        fi
     fi
     [[ -n "${QWEN38_EXPERT_CACHE_SETS:-}" ]] || export QWEN38_EXPERT_CACHE_SETS="$QWEN38_EXPERT_CACHE_WARM_FILE"
-    echo "INFO qwen38: expert cache on ($([[ $explicit == 1 ]] && echo "QWEN38_EXPERT_CACHE=${QWEN38_EXPERT_CACHE}" || echo "the default with ${validated}"); resident MoE layers ${QWEN38_RESIDENT_EXPERT_LAYERS}; QWEN38_EXPERT_CACHE=0 turns it off)" >&2
+    echo "INFO qwen38: expert cache on ($([[ $explicit == 1 ]] && echo "QWEN38_EXPERT_CACHE=${QWEN38_EXPERT_CACHE}" || echo "the default with ${validated}")$( ((long)) && echo ", the long seqs-${seqs} layout: ${QWEN38_EXPERT_CACHE} slots per card per cached layer"); resident MoE layers ${QWEN38_RESIDENT_EXPERT_LAYERS}; QWEN38_EXPERT_CACHE=0 turns it off)" >&2
 }
 
 # D39: the MTP drafter's bf4 LM head copy (QWEN38_MTP_DRAFT_LM_HEAD_DTYPE, ttnn/decode_matmul.py), read only by the

@@ -77,11 +77,18 @@ per card per pass.
   `0,1,2,7,10,13`: fewer fully resident layers leave DRAM for the slots) and `QWEN38_EXPERT_CACHE_SETS` (the warm start,
   `ttnn/expert_cache_warm.json`, the C1 hot-set ranking), keeping any of them you set. It prints
   `INFO qwen38: expert cache on (...)`.
+- **The long seqs-2 launch** (FIT3): TP2 with `--max-num-seqs 2` and `--max-model-len` above 32768 (the 384k pool)
+  takes its own layout by default: `QWEN38_EXPERT_CACHE=85` (also for a plain `1` / `on`), resident MoE layers
+  `0,1,2,6,7,10,13` (+ the MTP layer), the other 41 backbone layers cached, the same warm start. The residency plan
+  counts the cache's slots with the resident layers; if the launcher's layout does not fit the expert budget
+  (`QWEN38_EXPERT_CACHE_AUTO`, set by the launcher) the launch falls back to the cache-off build with one warning.
 - **Off.** `QWEN38_EXPERT_CACHE=0` (or `off`, `none`; any case): no gate exports, the resident layers and pinned cache
   size are those of the launch without the cache, and the tokens are bitwise those of that launch.
-- **Other launches** (TP1, `--max-model-len` above 32768, seqs 3-4): off, with one line
+- **Other launches** (TP1, `--max-model-len` above 32768 at seqs 1, seqs 3-4): off, with one line
   `INFO qwen38: expert cache off for this launch (...)`. An explicit `QWEN38_EXPERT_CACHE=1` there prints a `WARNING`
-  and falls back to off (the chain's startup summary names the reason).
+  and falls back to off (the chain's startup summary names the reason). Trials: `QWEN38_EXPERT_CACHE_UNVALIDATED=1`
+  with an explicit `QWEN38_EXPERT_CACHE=K` and `QWEN38_RESIDENT_EXPERT_LAYERS` lets a TP2 launch past the context and
+  seqs limits (one warning).
 - **Cost and gain** (TP2 32k, sampled mix, C4): decode +7.6% (seqs 1) and +12.7% (seqs 2); time to first token
   +0.12-0.45 s from 512 to 8k tokens, +0.08 s from 17.5k. Not bitwise the cache-off launch: an expert on the device
   and on the CPU round differently. Measured KL to the reference and IFBench are equal within noise.

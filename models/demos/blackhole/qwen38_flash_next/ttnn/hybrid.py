@@ -586,6 +586,10 @@ class Qwen38HybridExperts:
         # M5 C4: the launcher's fallback (an unsupported launch: the cache is off, the reason kept), or the chain's
         # own check of what it knows (the TP) when the launcher let the cache through
         self.expert_cache_fallback = os.environ.get(EXPERT_CACHE_FALLBACK_ENV) or None
+        # FIT3: place_from_budget found the launcher's layout does not fit (the plan is already the cache-off one)
+        layout_misfit = getattr(self, "_layout_misfit", None)
+        if layout_misfit is not None:
+            self.expert_cache_fallback, dynamic = layout_misfit, None
         if dynamic is not None:
             from models.demos.blackhole.qwen38_flash_next.ttnn.expert_cache import launch_support
 
@@ -655,20 +659,54 @@ class Qwen38HybridExperts:
             from models.demos.blackhole.qwen38_flash_next.ttnn.expert_cache import experts_per_card, launch_support
 
             tp = int(self.mesh_device.shape[1])
-            if launch_support(tp) is None:
+            if launch_support(tp) is None and tp == TP_SIZE:  # the plan's layer bytes are TP_SIZE's
                 cache_bytes_per_layer = dynamic.slots * (expert_layer_bytes_per_device(tp) // experts_per_card(tp))
                 cache_layers = dynamic.layers
-        plan = plan_residency(
+        common = dict(
             free_bytes_per_device=free,
             unallocated_state_bytes_per_device=unallocated_state_bytes_per_device,
             workspace_bytes_per_device=workspace_bytes_per_device,
             trace_bytes_per_device=trace_bytes_per_device,
-            override=parse_resident_override(override_text),
-            override_source=override_text,
             mtp=self.serve_mtp,
-            cache_bytes_per_layer=cache_bytes_per_layer,
-            cache_layers=cache_layers,
+            tp_size=TP_SIZE,  # the default argument's value, read at call time
         )
+        # FIT3: a layout the launcher chose (QWEN38_EXPERT_CACHE_AUTO) that does not fit falls back to the cache-off
+        # build (the budget residency, as the launcher's fallback) with one warning, instead of failing at start
+        from models.demos.blackhole.qwen38_flash_next.ttnn.expert_cache import AUTO_ENV, AUTO_RULES
+
+        auto = (os.environ.get(AUTO_ENV) or "").strip().lower() if cache_bytes_per_layer else ""
+        if auto and auto not in AUTO_RULES:
+            raise ValueError(f"{AUTO_ENV} must be one of {AUTO_RULES}, got {auto!r}")
+        self._layout_misfit = None
+        misfit = None
+        try:
+            plan = plan_residency(
+                **common,
+                override=parse_resident_override(override_text),
+                override_source=override_text,
+                cache_bytes_per_layer=cache_bytes_per_layer,
+                cache_layers=cache_layers,
+            )
+        except RuntimeError as error:
+            if not auto:
+                raise
+            misfit = str(error)
+        else:
+            spare = plan.summary().get("expert_budget_spare_bytes_per_device")
+            if auto == "budget" and spare is not None and spare < 0:
+                misfit = (
+                    f"{RESIDENT_LAYERS_ENV}={override_text!r}: the resident layers and the expert cache's slots "
+                    f"exceed the expert budget ({plan.expert_budget_bytes_per_device} B per device) by {-spare} B"
+                )
+        if misfit is not None:
+            from loguru import logger
+
+            self._layout_misfit = (
+                f"the launcher's expert cache layout does not fit this launch's DRAM ({misfit}); the expert cache is "
+                "off for this launch (the build plans the residency)"
+            )
+            logger.warning(f"qwen38: {self._layout_misfit}")
+            plan = plan_residency(**common)
         return self.place(plan)
 
     def summary(self) -> dict[str, Any]:

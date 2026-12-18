@@ -50,8 +50,12 @@ class Ops:
         if self.tp == 1:
             return x
         g = self.cc.all_gather(x, dim=0, memory_config=DRAM)
-        out = ttnn.sum(g, dim=0, keepdim=True, compute_kernel_config=self.ck["hifi4"])
+        shape = list(tuple(g.shape))
+        parts = [ttnn.slice(g, [c] + [0] * (len(shape) - 1), [c + 1] + shape[1:]) for c in range(self.tp)]
         ttnn.deallocate(g)
+        out = parts[0]
+        for p in parts[1:]:  # elementwise fp32 add (exact); ttnn.sum over dim 0 tile-pads the reduced dim 32x
+            out = ttnn.add(out, p)
         return out
 
     def partition(self, x, dim=-1):

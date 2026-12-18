@@ -15,13 +15,14 @@ up) is replicated after its own latent all-reduce, so it enters the final sum as
 from __future__ import annotations
 
 import math
+import os
 
 import torch
 import ttnn
 
 from models.demos.blackhole.nc95.tt.ops import DRAM, Ops
 
-EXPERT_CHUNK = 64  # rows per sparse_matmul pair: [1, 256, 64, 4096] intermediate = 134 MB bf16 (268 MB fp32) per card
+EXPERT_CHUNK = int(os.environ.get("NC95_EXPERT_CHUNK", "64"))  # rows per sparse_matmul pair: [1, 256, 64, 4096] intermediate = 134 MB bf16 (268 MB fp32) per card
 
 
 def _sparse_cfg(m, n):

@@ -1,0 +1,109 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Composed ttnn building blocks for nc95 (no fused kernels, no core-op changes).
+
+Precision rules (measured on the simulator, see the N3 note):
+- fp32 elementwise ops and `ttnn.sum` are exact fp32 (SFPU); fp32 `ttnn.matmul` is TF32-limited (1.5e-3 relative),
+  so fp32 state math is done with multiply + sum, never matmul;
+- `ttnn.rms_norm` loses ~1e-2 absolute even on fp32 input: norms are composed (sum of squares, rsqrt, multiply);
+- `ttnn.reduce_scatter` (hence the composed all-reduce) sums fp32 at ~bf16 precision: the TP all-reduce here is an
+  exact fp32 all-gather on a new leading dim + a local fp32 sum;
+- fp32 -> bf16 `typecast` rounds to nearest even, like the oracle's bf16 rounding points.
+Residual streams and every reduction stay fp32; matmul inputs are bf16 (as the bf16 reference rounds them).
+"""
+
+from __future__ import annotations
+
+import ttnn
+
+from models.demos.blackhole.nc95.tt import runtime as R
+
+DRAM = ttnn.DRAM_MEMORY_CONFIG
+
+
+class Ops:
+    def __init__(self, mesh):
+        self.mesh = mesh
+        self.tp = R.tp()
+        self.cc = R.collectives()
+        self.ck = R.compute_configs(mesh)
+        self.mm_ck = self.ck["hifi4"]
+
+    # ------------------------------------------------------------------------------------------- dtype
+    @staticmethod
+    def bf16(x):
+        return x if x.dtype == ttnn.bfloat16 else ttnn.typecast(x, ttnn.bfloat16)
+
+    @staticmethod
+    def f32(x):
+        return x if x.dtype == ttnn.float32 else ttnn.typecast(x, ttnn.float32)
+
+    # ------------------------------------------------------------------------------------------- linear
+    def linear(self, x, w, dtype=ttnn.bfloat16, ck=None):
+        return ttnn.matmul(self.bf16(x), w, dtype=dtype, memory_config=DRAM, compute_kernel_config=ck or self.mm_ck)
+
+    # ------------------------------------------------------------------------------------------- collectives
+    def all_reduce(self, x):
+        """Exact fp32 sum over the TP cards of a [1, 1, T, N] partial (all-gather on dim 0 + local sum)."""
+        x = self.f32(x)
+        if self.tp == 1:
+            return x
+        g = self.cc.all_gather(x, dim=0, memory_config=DRAM)
+        out = ttnn.sum(g, dim=0, keepdim=True, compute_kernel_config=self.ck["hifi4"])
+        ttnn.deallocate(g)
+        return out
+
+    def partition(self, x, dim=-1):
+        if self.tp == 1:
+            return x
+        return self.cc.mesh_partition(x, dim=dim if dim >= 0 else len(tuple(x.shape)) + dim, memory_config=DRAM)
+
+    # ------------------------------------------------------------------------------------------- norms
+    def sum_last(self, x):
+        return ttnn.sum(x, dim=-1, keepdim=True, compute_kernel_config=self.ck["hifi4"])
+
+    def rms(self, x, w, eps=1e-5):
+        """x * rsqrt(mean(x^2) + eps) * w in fp32 (w: fp32 [1, 1, 1, D] or None)."""
+        x = self.f32(x)
+        n = int(tuple(x.shape)[-1])
+        ss = self.sum_last(ttnn.multiply(x, x))
+        rs = ttnn.rsqrt(ttnn.add(ttnn.multiply(ss, 1.0 / n), eps))
+        y = ttnn.multiply(x, rs)
+        return ttnn.multiply(y, w) if w is not None else y
+
+    def layer_norm(self, x, w, b, eps):
+        x = self.f32(x)
+        n = int(tuple(x.shape)[-1])
+        mu = ttnn.multiply(self.sum_last(x), 1.0 / n)
+        xc = ttnn.subtract(x, mu)
+        var = ttnn.multiply(self.sum_last(ttnn.multiply(xc, xc)), 1.0 / n)
+        y = ttnn.multiply(xc, ttnn.rsqrt(ttnn.add(var, eps)))
+        return ttnn.add(ttnn.multiply(y, w), b)
+
+    def l2norm(self, x, eps=1e-6):
+        return ttnn.multiply(x, ttnn.rsqrt(ttnn.add(self.sum_last(ttnn.multiply(x, x)), eps)))
+
+    # ------------------------------------------------------------------------------------------- activations
+    @staticmethod
+    def relu2(x, clamp=16.0):
+        """relu(16 tanh(x / 16))^2 in fp32."""
+        x = Ops.f32(x)
+        t = ttnn.tanh(ttnn.multiply(x, 1.0 / clamp))
+        r = ttnn.relu(ttnn.multiply(t, clamp))
+        return ttnn.multiply(r, r)
+
+    # ------------------------------------------------------------------------------------------- wide residual
+    def read(self, S, factors, norm_w):
+        """bf16( rms( bf16( sum_s f_s * S_s ) ) ): the bf16 reference's rounding points; streams fp32."""
+        mix = ttnn.multiply(S[0], float(factors[0]))
+        for s, f in zip(S[1:], factors[1:]):
+            mix = ttnn.add(mix, ttnn.multiply(s, float(f)))
+        mix = self.f32(self.bf16(mix))
+        return self.bf16(self.rms(mix, norm_w))
+
+    @staticmethod
+    def write(S, conn, y):
+        """S_s * ret_s + y * write_s per stream (fp32; the streams are not rounded to bf16)."""
+        y = Ops.f32(y)
+        return [ttnn.add(ttnn.multiply(s, float(r)), ttnn.multiply(y, float(w))) for s, r, w in zip(S, conn["ret"], conn["write"])]

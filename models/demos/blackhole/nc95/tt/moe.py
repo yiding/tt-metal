@@ -40,7 +40,7 @@ def _sparse_cfg(m, n):
     per_n = n_tiles // best
     return ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
         compute_with_storage_grid_size=ttnn.CoreCoord(bx, by), in0_block_w=1, out_subblock_h=1, out_subblock_w=1,
-        out_block_h=1, out_block_w=per_n, per_core_M=max(32, m) // 32, per_core_N=per_n, fuse_batch=False,
+        out_block_h=1, out_block_w=per_n, per_core_M=(max(32, m) + 31) // 32, per_core_N=per_n, fuse_batch=False,
         fused_activation=None, mcast_in0=True,
     )
 

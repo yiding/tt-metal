@@ -7,7 +7,9 @@ Prefill tokens[:start] once per arm, then step through tokens[start:] in device-
 tokens (eager: the same programs as the traced decode / verify; rows 4 = the verify form with all drafts accepted),
 and score every stepped position online against the oracle (final normed hidden from the N1 corpus oracle_h or
 tools/n5b_oracle_h.py, fp32 LM head): KL(oracle || device) over the full vocabulary, top-1 agreement with the
-oracle's argmax, teacher log-prob. Arms: `composed` (NC95_DSA_SELECT off: the N4 sort path) and `select` (N5b).
+oracle's argmax, teacher log-prob. Arms: `composed` (NC95_DSA_SELECT off: the N4 sort path), `select` (N5b) and
+the diagnostic `exactsel` (the N5b gather + attention on the exact fp64 top-2048 of the device's own indexer inputs,
+computed on the host: separates the selection change from the attention-form change).
 
     run_py.sh n5b_tf_decode --seq long --start 2048 --rows 1 --out tfd_long_r1.json
 """
@@ -65,8 +67,34 @@ def main():
         smax = int(tuple(next(st["layers"][bi] for bi, L in m.layers.items() if L["kind"] == "dsa")["k"].shape)[-2])
         inp = StepInputs(m, a.rows)
         key_ar = m.key_arange(smax)
+        from models.demos.blackhole.nc95.tt.fused import dsa_select as DS
+
+        orig_topk, orig_sel = DS.topk, DSA.DSALayer.attend_selected
+
+        def exact_sel(self, q, qi, wts, st, dp):
+            c, Sp = int(tuple(q.shape)[-2]), dp.Sp
+            host = lambda t: R.card_tensors(t)[0].float()  # noqa: E731
+            pos = host(dp.pos_f).reshape(-1)[:c].long()
+            qh = host(self.ops.bf16(qi)).reshape(c, self.ih, self.ihd).double()
+            wh = host(self.ops.f32(wts)).reshape(c, -1)[:, : self.ih].double()
+            ik = host(st["ik"]).reshape(-1, self.ihd)[:Sp].double()
+            ex = (torch.relu(torch.einsum("chd,sd->chs", qh, ik)) * wh[:, :, None]).sum(1)
+            idx = torch.full((c, self.topk), 0xFFFFFFFF, dtype=torch.int64)
+            for r in range(c):
+                n = int(pos[r]) + 1
+                order = torch.sort(ex[r, :n], descending=True, stable=True).indices[: self.topk]
+                idx[r, : order.numel()] = order
+            ti = ttnn.from_torch(idx.view(1, 1, c, self.topk), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh,
+                                 mesh_mapper=ttnn.ReplicateTensorToMesh(mesh), memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            DS.topk = lambda scores, bound: ti  # noqa: E731
+            try:
+                return orig_sel(self, q, qi, wts, st, dp)
+            finally:
+                DS.topk = orig_topk
+
         for arm in a.arms:
-            DSA.SELECT = arm == "select"
+            DSA.SELECT = arm in ("select", "exactsel")
+            DSA.DSALayer.attend_selected = exact_sel if arm == "exactsel" else orig_sel
             m.reset_state(st)
             tb = time.time()
             m.prefill(toks[: a.start], st)

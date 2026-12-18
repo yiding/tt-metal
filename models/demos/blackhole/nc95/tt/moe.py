@@ -31,7 +31,7 @@ EXPERT_CHUNK = int(os.environ.get("NC95_EXPERT_CHUNK", "64"))  # rows per sparse
 GROUPED_ROWS = int(os.environ.get("NC95_MOE_GROUPED_ROWS", "1"))  # non-indexed calls with at least this many rows (0 = never): expert-grouped
 GROUP_M = int(os.environ.get("NC95_MOE_GROUP_M", "32"))  # rows per expert bucket in the grouped path
 GROUP_BW = tuple(int(x) for x in os.environ.get("NC95_MOE_GROUP_BW", "8,8").split(","))  # grouped in0_block_w (w1, w2)
-IDX_FLAT = os.environ.get("NC95_MOE_IDX_FLAT", "0") == "1"  # indexed path: elementwise on [1, 1, S, *] views
+IDX_FLAT = os.environ.get("NC95_MOE_IDX_FLAT", "1") == "1"  # indexed path: elementwise on [1, 1, S, *] views (bitwise, p8_flat)
 IDX_BW = tuple(int(x) for x in os.environ.get("NC95_MOE_IDX_BW", "24,32").split(","))  # indexed in0_block_w (w1, w2)
 
 

@@ -142,6 +142,10 @@ class ExpertCacheConfig:
 # (tools/qwen38_pinned_cache.sh qwen38_expert_cache_gate, the same limits) turn it off and say why in
 # FALLBACK_ENV; the chain checks again what it knows (the TP) and records the reason in its startup summary.
 FALLBACK_ENV = "QWEN38_EXPERT_CACHE_FALLBACK"
+# FIT2 (trial launches outside the validated set): 1 lets an explicit QWEN38_EXPERT_CACHE with an explicit
+# QWEN38_RESIDENT_EXPERT_LAYERS through the context / seqs limits at TP2 (the launcher warns once; the placement counts
+# the cache's slots in the expert budget, hybrid.plan_residency). Unset (the default): the limits below, unchanged.
+UNVALIDATED_ENV = "QWEN38_EXPERT_CACHE_UNVALIDATED"
 SUPPORTED_TP = 2
 SUPPORTED_MAX_CONTEXT = 32768
 SUPPORTED_MAX_SEQS = 2
@@ -153,9 +157,21 @@ WARM_FILE = str(Path(__file__).with_name("expert_cache_warm.json"))
 LAYER_LOG_EVERY = 4  # periodic counter lines between the cumulative per-layer hit lines
 
 
-def launch_support(tp: int, context: int | None = None, seqs: int | None = None) -> str | None:
+def unvalidated_from_env(environ=None) -> bool:
+    """``QWEN38_EXPERT_CACHE_UNVALIDATED=1``: the trial opt-in past the context / seqs limits (TP2 only)."""
+
+    import os
+
+    environ = os.environ if environ is None else environ
+    return (environ.get(UNVALIDATED_ENV) or "").strip() == "1"
+
+
+def launch_support(
+    tp: int, context: int | None = None, seqs: int | None = None, *, unvalidated: bool | None = None
+) -> str | None:
     """None when the cache is validated for this launch, else the reason it falls back to off (``None`` arguments:
-    unknown, not checked)."""
+    unknown, not checked). ``unvalidated`` (default: ``QWEN38_EXPERT_CACHE_UNVALIDATED``) lifts the context and seqs
+    limits at TP2, never the TP or the model."""
 
     if not DIMS.manifest.reference_dims:
         # validated (sizes, warm set, resident layers) for the first model only
@@ -163,8 +179,12 @@ def launch_support(tp: int, context: int | None = None, seqs: int | None = None)
             f"{CACHE_ENV} is validated for the first model only, not {DIMS.manifest.display_name}; "
             "the expert cache is off"
         )
+    if unvalidated is None:
+        unvalidated = unvalidated_from_env()
     if int(tp) != SUPPORTED_TP:
         why = f"TP{int(tp)}"
+    elif unvalidated:
+        return None
     elif context is not None and int(context) > SUPPORTED_MAX_CONTEXT:
         why = f"--max-model-len {int(context)}"
     elif seqs is not None and not 1 <= int(seqs) <= SUPPORTED_MAX_SEQS:

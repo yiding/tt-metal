@@ -172,11 +172,25 @@ class Qwen38ExpertResidencyPlan:
     budget_layers: int  # what the budget alone admits
     trace_bytes_per_device: int = 0  # kept for the segmented decode traces (captured after the placement)
     mtp_layer: str = "none"  # U6: the MTP layer's MoE "resident" / "offloaded" / "none" (no MTP drafting)
+    # M5 dynamic cache (FIT2): the cached layers' slot bytes per device, counted with the resident layers (0: cache off)
+    expert_cache_layers: tuple[int, ...] = ()
+    expert_cache_bytes_per_device: int = 0
 
     def summary(self) -> dict[str, Any]:
         data = asdict(self)
         data["resident_count"] = len(self.resident)
         data["offloaded_count"] = len(self.offloaded)
+        if self.expert_cache_bytes_per_device:
+            data["expert_cache_layer_count"] = len(self.expert_cache_layers)
+            # the budget left after the resident layers and the cache's slots (negative: over the budget, into the
+            # streaming slots' room)
+            data["expert_budget_spare_bytes_per_device"] = (
+                self.expert_budget_bytes_per_device
+                - len(self.resident) * self.expert_layer_bytes_per_device
+                - self.expert_cache_bytes_per_device
+            )
+        else:  # the cache off: the summary as before
+            del data["expert_cache_layers"], data["expert_cache_bytes_per_device"]
         return data
 
 
@@ -200,12 +214,20 @@ def plan_residency(
     layers: int = BACKBONE_MOE_LAYERS,
     mtp: bool = False,
     mtp_resident: bool = True,
+    cache_bytes_per_layer: int = 0,
+    cache_layers: tuple[int, ...] | None = None,
 ) -> Qwen38ExpertResidencyPlan:
     """The lowest-numbered layers that fit ``free - state still to allocate - decode traces - workspace - 2 streaming
     slots``, or the override (refused when it does not fit the free DRAM less the workspace and the traces).
 
     ``mtp`` (U6): the MTP layer (flat 48) joins the map and takes the budget's first slot unless ``mtp_resident`` is
-    False (default: resident); it is offloaded when not even one layer fits."""
+    False (default: resident); it is offloaded when not even one layer fits.
+
+    ``cache_bytes_per_layer`` (M5 dynamic cache on: its slots per card x one expert's bytes per device) counts the
+    cached layers' slots in the same sums: the offloaded backbone layers (or those of ``cache_layers``) each take that
+    many bytes. The budget form keeps the resident prefix whose layers plus the cached layers' slots fit the budget;
+    the override is refused when its resident layers plus the slots exceed the free DRAM less the workspace and the
+    traces (the resident-only rule above). 0 (the cache off): the plan as before, byte for byte."""
 
     if workspace_bytes_per_device is None:
         workspace_bytes_per_device = workspace_bytes_from_env()
@@ -215,22 +237,42 @@ def plan_residency(
     budget = max(0, free_bytes_per_device - kept - slots)
     budget_layers = min(layers + int(mtp), budget // layer_bytes)
     mtp_resident = bool(mtp and mtp_resident and budget_layers >= 1)
+    cache_bytes_per_layer = max(0, int(cache_bytes_per_layer))
+
+    def cached_of(resident_layers) -> tuple[int, ...]:
+        if not cache_bytes_per_layer:
+            return ()
+        pool = range(layers) if cache_layers is None else sorted(set(cache_layers))
+        return tuple(l for l in pool if 0 <= l < layers and l not in resident_layers)
+
     if override is None:
-        resident = tuple(range(min(layers, budget_layers - int(mtp_resident))))
+        count = min(layers, budget_layers - int(mtp_resident))
+        while count > 0 and (count + int(mtp_resident)) * layer_bytes + len(
+            cached_of(range(count))
+        ) * cache_bytes_per_layer > budget:
+            count -= 1
+        resident = tuple(range(max(0, count)))
         source = "budget"
     else:
         resident = tuple(override)
         source = f"override:{override_source}"
     mtp_part = (MTP_MOE_LAYER,) if mtp_resident else ()
+    cached = cached_of(resident)
+    cache_bytes = len(cached) * cache_bytes_per_layer
     if override is not None:
         hard_limit = free_bytes_per_device - kept
-        if (len(resident) + len(mtp_part)) * layer_bytes > hard_limit:
+        if (len(resident) + len(mtp_part)) * layer_bytes + cache_bytes > hard_limit:
             raise RuntimeError(
                 f"{RESIDENT_LAYERS_ENV}={override_source!r}: {len(resident)} resident layers need "
                 f"{len(resident) * layer_bytes} B per device, {hard_limit} B are free beyond the workspace "
                 f"({free_bytes_per_device} free, {unallocated_state_bytes_per_device} state to allocate, "
                 f"{trace_bytes_per_device} decode traces, {workspace_bytes_per_device} workspace)"
                 + (" with the MTP layer resident" if mtp_part else "")
+                + (
+                    f" and the expert cache's slots of {len(cached)} cached layers ({cache_bytes} B)"
+                    if cache_bytes
+                    else ""
+                )
             )
     offloaded = tuple(layer for layer in range(layers) if layer not in resident)
     return Qwen38ExpertResidencyPlan(
@@ -246,6 +288,8 @@ def plan_residency(
         expert_layer_bytes_per_device=layer_bytes,
         budget_layers=budget_layers,
         mtp_layer="none" if not mtp else "resident" if mtp_resident else "offloaded",
+        expert_cache_layers=cached,
+        expert_cache_bytes_per_device=cache_bytes,
     )
 
 
@@ -603,6 +647,17 @@ class Qwen38HybridExperts:
 
         override_text = os.environ.get(RESIDENT_LAYERS_ENV)
         free, _banks, _contiguous = dram_free_bytes_per_device(self.mesh_device)
+        # FIT2: the dynamic cache's slots count in the budget with the resident layers (the cache on and let through
+        # by the chain's own check, as place() decides)
+        cache_bytes_per_layer, cache_layers = 0, None
+        dynamic = expert_cache_config_from_env()
+        if dynamic is not None:
+            from models.demos.blackhole.qwen38_flash_next.ttnn.expert_cache import experts_per_card, launch_support
+
+            tp = int(self.mesh_device.shape[1])
+            if launch_support(tp) is None:
+                cache_bytes_per_layer = dynamic.slots * (expert_layer_bytes_per_device(tp) // experts_per_card(tp))
+                cache_layers = dynamic.layers
         plan = plan_residency(
             free_bytes_per_device=free,
             unallocated_state_bytes_per_device=unallocated_state_bytes_per_device,
@@ -611,6 +666,8 @@ class Qwen38HybridExperts:
             override=parse_resident_override(override_text),
             override_source=override_text,
             mtp=self.serve_mtp,
+            cache_bytes_per_layer=cache_bytes_per_layer,
+            cache_layers=cache_layers,
         )
         return self.place(plan)
 

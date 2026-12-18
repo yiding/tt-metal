@@ -109,6 +109,17 @@ qwen38_expert_cache_gate() {  # TP CONTEXT SEQS: the cache's launch decision (so
         why="--max-num-seqs ${seqs}"
     fi
     local validated="TP${QWEN38_EXPERT_CACHE_TP}, --max-model-len <= ${QWEN38_EXPERT_CACHE_MAX_CONTEXT}, --max-num-seqs 1-${QWEN38_EXPERT_CACHE_MAX_SEQS}"
+    # FIT2 trial opt-in: QWEN38_EXPERT_CACHE_UNVALIDATED=1 with an explicit cache request and an explicit resident list
+    # lets a TP2 launch through the context / seqs limits (one warning; the chain's ttnn/expert_cache.py launch_support
+    # reads the same variable). Without the resident list it falls back as below: no per-seqs default exists there.
+    if [[ -n "$why" && "$why" != TP* && "${QWEN38_EXPERT_CACHE_UNVALIDATED:-}" == 1 ]] && ((explicit)); then
+        if [[ -n "${QWEN38_RESIDENT_EXPERT_LAYERS:-}" ]]; then
+            [[ -n "${QWEN38_EXPERT_CACHE_SETS:-}" ]] || export QWEN38_EXPERT_CACHE_SETS="$QWEN38_EXPERT_CACHE_WARM_FILE"
+            echo "WARNING qwen38: expert cache on outside the validated launches (${why}; validated: ${validated}) by QWEN38_EXPERT_CACHE_UNVALIDATED=1: QWEN38_EXPERT_CACHE=${QWEN38_EXPERT_CACHE}, resident MoE layers ${QWEN38_RESIDENT_EXPERT_LAYERS}" >&2
+            return 0
+        fi
+        why+="; QWEN38_EXPERT_CACHE_UNVALIDATED=1 needs QWEN38_RESIDENT_EXPERT_LAYERS"
+    fi
     if [[ -n "$why" ]]; then
         if ((!explicit)); then
             echo "INFO qwen38: expert cache off for this launch (${why}; it is on by default only with ${validated})" >&2

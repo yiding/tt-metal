@@ -1,0 +1,111 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""nc95 DSA indexer selection for decode / verify rows (N5b): fused score, top-k, gather.
+
+    scores, bound = score(qi, wts, ik_cache, pos_f, Sp)        # one program
+    idx = ttnn.experimental.topk_large_indices(scores, k=2048, valid_length_tensor=bound, num_row_splits=...)
+    kg, vg, mask = gather(idx, k_cache, v_cache)               # one program (K on one RISC, V on the other)
+
+`score`: for every key below the live bound B = min(Sp, max(2048, ceil32(max row position + 1))) the fp32 indexer
+score sum_h relu(q_h . k_s) * w_h (q k^T on the matrix engine with bf16 inputs into fp32 Dest at HiFi4, relu, weights
+and the head sum on the SFPU in fp32), written bf16 (round to nearest even) row-major [1, 1, R, Sp]; keys past a
+row's position are -inf. B is also written as the uint32 top-k search length. Work follows B, not the bucket Sp.
+
+`gather`: the selected K / V rows into dense [1, R, 2048, 256] bf16 tiles and the additive mask [1, R, 1, 2048] fp32
+(-inf where the top-k returned its sentinel: rows with fewer than 2048 causal keys).
+
+Selection rule: the 2048 largest bf16-rounded scores of the row's causal keys (topk_large_indices); among keys whose
+bf16 scores tie at the 2048th value, the kept subset is the op's fixed merge order (deterministic per program; not
+the lowest index).
+"""
+
+from __future__ import annotations
+
+import ttnn
+
+from models.demos.blackhole.nc95.tt import fused as F
+
+NAME = "dsa_select"
+TOPK = 2048
+KB = 4  # key tiles per compute batch
+MIN_TILES = 4  # key tiles per active core at least
+ROWS_MAX = 16
+CB_Q, CB_K, CB_W, CB_RAW, CB_S, CB_META_C, CB_META_W, CB_SCRATCH, CB_STAGE = range(9)
+CB_G = 0
+_DEBUG = []  # tests: [("SCORE_DEBUG", "1" raw head 0 | "2" w tile 0 | "3" relu(raw0) w0)]
+
+
+def score(qi, wts, ik, pos_f, Sp: int, cores: int | None = None):
+    """qi bf16 TILE [1, 1, R, 512]; wts fp32 TILE [1, 1, R, 4] (scaled head weights); ik bf16 TILE [1, 1, Smax, 128];
+    pos_f fp32 TILE [1, 1, R, 1] (row positions); Sp: key bucket (multiple of 32, >= 2048, <= Smax).
+    Returns (scores bf16 ROW_MAJOR [1, 1, R, Sp], bound uint32 ROW_MAJOR [1, 1, 1, 1])."""
+    mesh = qi.device()
+    R = int(tuple(qi.shape)[-2])
+    assert 1 <= R <= ROWS_MAX and Sp % 32 == 0 and Sp >= TOPK, (R, Sp)
+    assert tuple(qi.shape)[-1] == 512 and tuple(ik.shape)[-1] == 128 and int(tuple(ik.shape)[-2]) >= Sp
+    f32out = ("SCORE_F32OUT", "1") in _DEBUG
+    out = F.allocate((1, 1, R, Sp), ttnn.float32 if f32out else ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, mesh)
+    bound = F.allocate((1, 1, 1, 1), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, mesh)
+    work = F.grid_cores(mesh, cores)
+    crs = F.core_ranges(work, mesh)
+    n = len(work)
+    named_r = {"rows": R, "sp_tiles": Sp // 32, "kb": KB, "topk": TOPK, "min_tiles": MIN_TILES}
+    rd = F.reader(F.kernel_source(NAME, "score_reader.cpp"), crs,
+                  F.accessor_args(qi) + F.accessor_args(ik) + F.accessor_args(wts) + F.accessor_args(pos_f),
+                  [(w.core, [qi.buffer_address(), ik.buffer_address(), wts.buffer_address(), pos_f.buffer_address(),
+                             w.index, n]) for w in work], named=named_r)
+    wr = F.writer(F.kernel_source(NAME, "score_writer.cpp"), crs, F.accessor_args(out) + F.accessor_args(bound),
+                  [(w.core, [out.buffer_address(), bound.buffer_address(), w.index]) for w in work],
+                  named={"rows": R, "kb": KB}, defines=_DEBUG)
+    cp = F.compute(F.kernel_source(NAME, "score_compute.cpp"), crs, named={"kb": KB}, fp32_dest=True, defines=_DEBUG,
+                   unpack_to_dest_fp32=(CB_RAW, CB_W), full_sync=True)
+    bf, f32, u32 = ttnn.bfloat16, ttnn.float32, ttnn.uint32
+    cbs = [
+        F.cb(CB_Q, bf, 2048, 16, crs),
+        F.cb(CB_K, bf, 2048, 2 * KB * 4, crs),
+        F.cb(CB_W, f32, 4096, 4, crs),
+        F.cb(CB_RAW, f32, 4096, KB * 4, crs),
+        F.cb(CB_S, f32, 4096, 2 * KB, crs),
+        F.cb(CB_META_C, u32, 64, 1, crs),
+        F.cb(CB_META_W, u32, 128, 1, crs),
+        F.cb(CB_SCRATCH, u32, 2048, 1, crs),
+        F.cb(CB_STAGE, bf, ROWS_MAX * KB * 128 + 64, 1, crs),
+    ]
+    F.run([qi, ik, wts, pos_f, out, bound], F.program([rd, cp, wr], cbs))
+    return out, bound
+
+
+def gather(idx, k_cache, v_cache, cores: int | None = None):
+    """idx uint32 ROW_MAJOR [1, 1, R, 2048]; k/v caches bf16 TILE [1, 1, Smax, 256]. Returns (kg, vg bf16 TILE
+    [1, R, 2048, 256], mask fp32 TILE [1, R, 1, 2048])."""
+    mesh = idx.device()
+    R = int(tuple(idx.shape)[-2])
+    hd = int(tuple(k_cache.shape)[-1])
+    assert tuple(idx.shape)[-1] == TOPK and hd == 256 and int(tuple(v_cache.shape)[-1]) == 256
+    kg = F.allocate((1, R, TOPK, hd), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh)
+    vg = F.allocate((1, R, TOPK, hd), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh)
+    mask = F.allocate((1, R, 1, TOPK), ttnn.float32, ttnn.TILE_LAYOUT, mesh)
+    units = R * (TOPK // 32)
+    work = F.grid_cores(mesh, min(units, cores or 10**9))
+    crs = F.core_ranges(work, mesh)
+    n = len(work)
+    ct = F.accessor_args(idx)
+    src = F.kernel_source(NAME, "gather.cpp")
+    common = {"rows": R, "cb_g": CB_G}
+    kr = F.writer(src, crs, ct + F.accessor_args(k_cache) + F.accessor_args(kg) + F.accessor_args(mask),
+                  [(w.core, [idx.buffer_address(), k_cache.buffer_address(), kg.buffer_address(), mask.buffer_address(),
+                             w.index, n, units]) for w in work], named={**common, "write_mask": 1})
+    vr = F.reader(src, crs, ct + F.accessor_args(v_cache) + F.accessor_args(vg) + F.accessor_args(mask),
+                  [(w.core, [idx.buffer_address(), v_cache.buffer_address(), vg.buffer_address(), mask.buffer_address(),
+                             w.index, n, units]) for w in work], named={**common, "write_mask": 0, "cb_g": CB_G + 1})
+    gbytes = 8 * 2048 + 4 * 16 * 64 + 128 + 4096 + 64
+    cbs = [F.cb(CB_G, ttnn.uint32, gbytes, 1, crs), F.cb(CB_G + 1, ttnn.uint32, gbytes, 1, crs)]
+    F.run([idx, k_cache, v_cache, kg, vg, mask], F.program([kr, vr], cbs))
+    return kg, vg, mask
+
+
+def topk(scores, bound):
+    R = int(tuple(scores.shape)[-2])
+    return ttnn.experimental.topk_large_indices(scores, k=TOPK, valid_length_tensor=bound,
+                                                num_row_splits=32 if R == 1 else max(2, 64 // R))

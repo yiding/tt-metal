@@ -152,6 +152,22 @@ void kernel_main() {
             noc_async_read(P.get_noc_addr((tb0 + b) * pw + col_of(g)), cur + g * bt, bt);
         }
         noc_async_read_barrier();
+        if (b == b_last && live_last < 32) {
+            // the span's padding tokens (rows >= live_last of the last row tile: whatever the projection left there,
+            // non-finite values included) <- 0: the 0/1 slot and interleave matmuls multiply every input row (0 x NaN
+            // is NaN), so they must not see garbage. NoC copies from a 1 KB zero line in the scratch tile.
+            zero_words(scr, 1024 / 4);
+            for (uint32_t g = 0; g < conv_tiles; ++g) {
+                zero_rows_from<2>(cur + g * bt, live_last, scr);
+            }
+            if (h == 0) {
+                const uint32_t d1 = get_write_ptr(cb_db);
+                for (uint32_t k = 0; k < 2; ++k) {
+                    zero_rows_from<2>(d1 + k * bt, live_last, scr);
+                }
+            }
+            noc_async_read_barrier();
+        }
         if (b == b_last) {  // next window: ext row l = n - 3 - 32 b + j (l < 0: the previous tile / the window)
             for (uint32_t g = 0; g < conv_tiles; ++g) {
                 zero_words(scr, bt / 4);

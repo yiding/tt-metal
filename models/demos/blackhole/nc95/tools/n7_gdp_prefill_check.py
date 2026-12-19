@@ -60,6 +60,8 @@ def main():
     ap.add_argument("--no-composed", action="store_true")
     ap.add_argument("--v2", action="store_true", help="pre rows v2 (N9 #3): check pre2, compare it to pre, fused arm on v2")
     ap.add_argument("--time", type=int, default=0, help="with --v2: warm per-call ms of pre v1 and v2 (N calls)")
+    ap.add_argument("--pad-garbage", action="store_true",
+                    help="P / db tile padding rows (tokens >= T) filled with nan / inf / 3e38 (must not be read; N12)")
     ap.add_argument("--out")
     a = ap.parse_args()
     mesh = R.open_mesh(1)
@@ -81,6 +83,18 @@ def main():
 
     def host(x):
         return ttnn.to_torch(x).float()
+
+    def dev_rows(x, dtype):
+        """x [T, w] as [1, 1, T, w]; with --pad-garbage its tile padding rows hold non-finite / huge values"""
+        T_, w = x.shape
+        Tp = -(-T_ // 32) * 32
+        if not a.pad_garbage or Tp == T_:
+            return dev(x.reshape(1, 1, T_, w), dtype)
+        junk = torch.tensor([float("nan"), float("inf"), float("-inf"), 3.0e38, -3.0e38])
+        full = junk[torch.arange(Tp * w) % len(junk)].reshape(Tp, w)
+        full[:T_] = x.float()
+        t = dev(full.to(x.dtype).reshape(1, 1, Tp, w), dtype)
+        return ttnn.reshape(t, ttnn.Shape([1, 1, T_, w]), ttnn.Shape([1, 1, Tp, w]))
 
     taps_h = rnd(4, C, scale=0.4).bfloat16()
     dt = rnd(H, scale=0.5).bfloat16().float()
@@ -117,7 +131,7 @@ def main():
             n0 = min(T, a.span)
             q_d, k_d, v_d, g_d, b_d = gdp_prefill.flat_inputs(mesh, H, n0)
             wo_d = dev(torch.zeros(1, 1, 3, C), ttnn.bfloat16)
-            pre_ins = (dev(P_h.reshape(1, 1, T, -1), ttnn.bfloat16), dev(db_h.reshape(1, 1, T, 64), ttnn.bfloat16),
+            pre_ins = (dev_rows(P_h, ttnn.bfloat16), dev_rows(db_h, ttnn.bfloat16),
                        dev(win_h.reshape(1, 1, 3, C), ttnn.bfloat16), taps, gc_d)
             t0 = time.time()
             (gdp_prefill.pre2 if a.v2 else gdp_prefill.pre)(*pre_ins, wo_d, q_d, k_d, v_d, g_d, b_d, heads=H, tb0=0, n=n0)
@@ -158,7 +172,7 @@ def main():
                 st = {"fused": True, "S": dev(S_h.reshape(1, H, dk, dv), ttnn.float32),
                       "win": dev(win_h.reshape(1, 1, 3, C), ttnn.bfloat16)}
                 t0 = time.time()
-                on = L.mix(dev(P_h.reshape(1, 1, T, -1), ttnn.bfloat16), dev(db_h.reshape(1, 1, T, 64), ttnn.bfloat16),
+                on = L.mix(dev_rows(P_h, ttnn.bfloat16), dev_rows(db_h, ttnn.bfloat16),
                            st, verify=False, chunked=True)
                 ttnn.synchronize_device(mesh)
                 s = time.time() - t0

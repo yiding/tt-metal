@@ -149,8 +149,11 @@ class GDPLayer:
         """x: bf16 [1, 1, T, 3072] (normed mixer read). Returns the fp32 all-reduced output [1, 1, T, 3072]."""
         ops = self.ops
         T = int(tuple(x.shape)[-2])
-        P = ops.linear(x, self.wqkvz)  # bf16 [1, 1, T, C + H*dv]
-        db = ops.linear(x, self.wdb)  # bf16 [1, 1, T, 64]: decay(H) | beta(3H) | pad
+        xs = ops.ds_shard(x, self.wqkvz, self.wdb)  # one activation shard for both DRAM-sharded linears (or None)
+        P = ops.linear(x, self.wqkvz, xs=xs)  # bf16 [1, 1, T, C + H*dv]
+        db = ops.linear(x, self.wdb, xs=xs)  # bf16 [1, 1, T, 64]: decay(H) | beta(3H) | pad
+        if xs is not None:
+            ttnn.deallocate(xs)
         on = self.mix(P, db, st, verify, chunked)
         out = ops.linear(on, self.wo, dtype=ttnn.float32)
         ttnn.deallocate(on)

@@ -88,7 +88,8 @@ class DSALayer:
         ops = self.ops
         T = int(tuple(x.shape)[-2])
         nq = self.Hq * self.hd
-        P = ops.linear(x, self.wqkv)  # [1, 1, T, nq + 256 + 256 + 128]
+        xs = ops.ds_shard(x, self.wqkv, self.iwp)  # one activation shard for both DRAM-sharded linears (or None)
+        P = ops.linear(x, self.wqkv, xs=xs)  # [1, 1, T, nq + 256 + 256 + 128]
         q = ttnn.slice(P, [0, 0, 0, 0], [1, 1, T, nq])
         k = ttnn.slice(P, [0, 0, 0, nq], [1, 1, T, nq + self.hd])
         v = ttnn.slice(P, [0, 0, 0, nq + self.hd], [1, 1, T, nq + 2 * self.hd])
@@ -96,7 +97,9 @@ class DSALayer:
         ttnn.deallocate(P)
         qi = ops.linear(ops.layer_norm(x, self.iq_w, self.iq_b, self.idx_eps), self.iwq)
         ki = ops.bf16(ops.layer_norm(ikr, self.ik_w, self.ik_b, self.idx_eps))
-        w = ops.f32(ops.linear(x, self.iwp))
+        w = ops.f32(ops.linear(x, self.iwp, xs=xs))
+        if xs is not None:
+            ttnn.deallocate(xs)
         wts = ttnn.multiply(ttnn.slice(w, [0, 0, 0, 0], [1, 1, T, self.ih]), self.w_scale)
         return q, k, v, qi, ki, wts
 

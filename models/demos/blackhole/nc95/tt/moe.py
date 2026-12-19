@@ -126,7 +126,7 @@ class MoELayer:
         """Dense routing weights [1, 1, T, 512] fp32 (zeros off the top-10); with want_idx also the top-10 expert ids
         (topk indices, [1, 1, T, 10])."""
         ops = self.ops
-        logits = ttnn.matmul(ops.bf16(xs), self.gate, dtype=ttnn.float32, memory_config=DRAM, compute_kernel_config=ops.ck["hifi4"])
+        logits = ops.linear(xs, self.gate, dtype=ttnn.float32, ck=ops.ck["hifi4"], xs=getattr(self, "_xsh", None))
         scores = ttnn.sigmoid(logits)
         keys = ttnn.add(scores, self.bias)
         vals, idx = ttnn.topk(keys, self.k, dim=-1, largest=True, sorted=True)
@@ -141,7 +141,7 @@ class MoELayer:
         """route() + experts_indexed's slot glue in one program (indexed calls, <= 16 rows): (dense weights, local
         expert ids uint16 [1, 1, 1, k*T], slot weights fp32 [1, 1, k*T, 1])."""
         ops = self.ops
-        logits = ttnn.matmul(ops.bf16(xs), self.gate, dtype=ttnn.float32, memory_config=DRAM, compute_kernel_config=ops.ck["hifi4"])
+        logits = ops.linear(xs, self.gate, dtype=ttnn.float32, ck=ops.ck["hifi4"], xs=getattr(self, "_xsh", None))
         return self._route_fused.run(logits, self.bias_rep, self.card_off_u, k=self.k, e_local=self.E, scale=self.scale)
 
     def experts(self, lat, rl):
@@ -382,8 +382,14 @@ class MoELayer:
         T = int(tuple(xs.shape)[-2])
         if T < INDEXED_ROWS and T * self.k <= self.E:  # indexed mode: at most E ids per call
             if ROUTE_FUSED and T <= 16:
-                routing, ids, w = self.route_slots(xs)
-                lat = ops.linear(xs, self.down)
+                self._xsh = ops.ds_shard(xs, self.gate, self.down)  # one activation shard for gate and down (or None)
+                try:
+                    routing, ids, w = self.route_slots(xs)
+                    lat = ops.linear(xs, self.down, xs=self._xsh)
+                finally:
+                    if self._xsh is not None:
+                        ttnn.deallocate(self._xsh)
+                    self._xsh = None
                 acc = ops.all_reduce(self.experts_slots(lat, ids, w))
                 return self._tail(acc, xf, routing, return_routing, parts)
             routing, idx = self.route(xs, want_idx=True)

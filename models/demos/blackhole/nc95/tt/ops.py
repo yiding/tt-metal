@@ -29,6 +29,9 @@ class Ops:
         self.cc = R.collectives()
         self.ck = R.compute_configs(mesh)
         self.mm_ck = self.ck["hifi4"]
+        from models.demos.blackhole.nc95.tt import dsmm
+
+        self.ds = dsmm.Registry()  # weights relaid DRAM-sharded at model load (N8 item 2)
 
     # ------------------------------------------------------------------------------------------- dtype
     @staticmethod
@@ -40,8 +43,29 @@ class Ops:
         return x if x.dtype == ttnn.float32 else ttnn.typecast(x, ttnn.float32)
 
     # ------------------------------------------------------------------------------------------- linear
-    def linear(self, x, w, dtype=ttnn.bfloat16, ck=None):
-        return ttnn.matmul(self.bf16(x), w, dtype=dtype, memory_config=DRAM, compute_kernel_config=ck or self.mm_ck)
+    def linear(self, x, w, dtype=ttnn.bfloat16, ck=None, xs=None):
+        """x @ w. A weight relaid DRAM-sharded (tt/dsmm.py) runs the DRAM-sharded program for T <= 32 rows (xs: x
+        already in its activation shard, from ds_shard) and an interleaved copy of the weight for longer inputs."""
+        plan = self.ds.plan(w)
+        if plan is None:
+            return ttnn.matmul(self.bf16(x), w, dtype=dtype, memory_config=DRAM, compute_kernel_config=ck or self.mm_ck)
+        from models.demos.blackhole.nc95.tt import dsmm
+
+        if int(tuple(x.shape)[-2]) <= 32:
+            return dsmm.linear(self.bf16(x), w, plan, dtype=dtype, ck=ck or self.mm_ck, xs=xs)
+        return dsmm.prefill_linear(self.bf16(x), w, dtype=dtype, ck=ck or self.mm_ck)
+
+    def ds_shard(self, x, *ws):
+        """x in the activation shard every one of ws (DRAM-sharded weights of the same K) reads, or None (one of them
+        is interleaved, the plans' shards differ, or T > 32). The caller passes it as xs= and deallocates it."""
+        plans = [self.ds.plan(w) for w in ws]
+        if any(p is None for p in plans) or int(tuple(x.shape)[-2]) > 32:
+            return None
+        if len({(p.k, p.cores) for p in plans}) != 1:
+            return None
+        from models.demos.blackhole.nc95.tt import dsmm
+
+        return dsmm.shard_x(self.bf16(x), plans[0])
 
     # ------------------------------------------------------------------------------------------- collectives
     def all_reduce(self, x, parts=False):

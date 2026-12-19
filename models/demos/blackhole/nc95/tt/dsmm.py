@@ -1,0 +1,173 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""nc95 DRAM-sharded decode linears (N8 item 2).
+
+A decode linear ([T <= 32 rows] x [K, N] weight) streams its weight from DRAM at ~120-370 GB/s with the interleaved
+auto program; tt-metal's DRAM-sharded program (weight width-sharded over the 8 DRAM banks, each bank's shard read by
+the worker cores next to it) reaches ~300-470 GB/s. This module keeps the nc95 weights in that layout (relaid on the
+device at load: the weight cache keeps its interleaved host tensors, so its key and every other model's cache are
+unchanged) and runs:
+
+    x (DRAM interleaved) -> L1 width shard over `cores` -> DRAM-sharded matmul -> L1 width-sharded out -> DRAM
+
+Rows > 32 (prefill) multiply an interleaved copy of the weight, released after (the 2D-multicast program admits a
+sharded in1 but reads it wrong; q38fn decode_matmul.prefill_linear does the same).
+
+Variants: "r<R>w<W>" = single-pass program, R readers per DRAM bank, K block W tiles; "p<C>k<KB>" = the multi-core
+pipeline (use_multicore_pipeline) on C cores per bank, K block KB.
+"""
+
+from __future__ import annotations
+
+import math
+import os
+import re
+from dataclasses import dataclass
+
+import ttnn
+
+TILE = 32
+BANKS = 8
+DRAM = ttnn.DRAM_MEMORY_CONFIG
+
+
+@dataclass(frozen=True)
+class Plan:
+    k: int
+    n: int
+    cores: int  # activation (and output) width-shard cores
+    variant: str
+
+    @property
+    def readers(self) -> int:
+        m = re.fullmatch(r"r(\d+)w(\d+)|p(\d+)k(\d+)", self.variant)
+        assert m, self.variant
+        return int(m.group(1) or m.group(3))
+
+    @property
+    def pipeline(self) -> bool:
+        return self.variant.startswith("p")
+
+    @property
+    def bank_tiles(self) -> int:
+        n_tiles = math.ceil(self.n / TILE)
+        r = 1 if self.pipeline else self.readers
+        return math.ceil(n_tiles / (BANKS * r)) * r
+
+    def weight_memory_config(self):
+        grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(BANKS - 1, 0))})
+        spec = ttnn.ShardSpec(grid, (self.k, self.bank_tiles * TILE), ttnn.ShardOrientation.ROW_MAJOR)
+        return ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.DRAM, spec)
+
+    def activation_memory_config(self):
+        c = self.cores
+        grid = ttnn.CoreGrid(x=c, y=1) if c <= 8 else ttnn.CoreGrid(x=8, y=c // 8)
+        assert c <= 8 or c % 8 == 0, c
+        assert self.k % (TILE * c) == 0, (self.k, c)
+        return ttnn.create_sharded_memory_config((TILE, self.k // c), grid, ttnn.ShardStrategy.WIDTH,
+                                                 ttnn.ShardOrientation.ROW_MAJOR, use_height_and_width_as_shard_shape=True)
+
+    def program_config(self):
+        m = re.fullmatch(r"r(\d+)w(\d+)|p(\d+)k(\d+)", self.variant)
+        per_core_n = math.ceil(self.n / (TILE * self.cores))
+        if m.group(1):
+            r, w = int(m.group(1)), int(m.group(2))
+            extra = {} if r == 1 else {"num_workers_per_dram_bank": r}
+        else:
+            r, w = int(m.group(3)), int(m.group(4))
+            extra = {"num_workers_per_dram_bank": r, "use_multicore_pipeline": True}
+        return ttnn.MatmulMultiCoreReuseMultiCastDRAMShardedProgramConfig(
+            in0_block_w=w, per_core_M=1, per_core_N=per_core_n, fused_activation=None, **extra)
+
+
+# Per-card decode linears of a TP2 step, (K, N, weight dtype) -> (activation cores, variant), from the N8 HiFi4
+# bench (tools/n8_ds_bench.py). NC95_DS_LINEAR=0 keeps every weight interleaved (the N6c/N7 path).
+ENABLED = os.environ.get("NC95_DS_LINEAR", "1") != "0"
+PLANS: dict[tuple[int, int, str], Plan] = {}
+
+
+def set_plans(rows):
+    PLANS.clear()
+    for k, n, dt, cores, variant in rows:
+        PLANS[(k, n, dt)] = Plan(k, n, cores, variant)
+
+
+set_plans([
+    # placeholders (the q38fn-bench HiFi2 winners, single-pass where that bench chose the pipeline); replaced by the
+    # N8 HiFi4 bench's choices
+    (3072, 9216, "bf8", 8, "r3w12"),   # gdp qkvz
+    (3072, 64, "bf16", 8, "r1w12"),    # gdp decay|beta
+    (768, 3072, "bf8", 8, "r3w3"),     # gdp wo
+    (3072, 2688, "bf8", 8, "r2w12"),   # dsa qkv
+    (3072, 512, "bf8", 8, "r1w12"),    # dsa indexer q
+    (3072, 32, "bf16", 8, "r1w12"),    # dsa indexer weights
+    (2048, 3072, "bf8", 8, "r3w8"),    # dsa wo, moe shared w2
+    (3072, 512, "bf16", 8, "r2w12"),   # moe gate
+    (3072, 768, "bf8", 8, "r2w12"),    # moe down
+    (768, 3072, "bf8", 8, "r3w3"),     # moe up (= gdp wo)
+    (3072, 2048, "bf8", 8, "r2w12"),   # moe shared w1
+    (3072, 6144, "bf8", 8, "r3w6"),    # dense ffn w1
+    (6144, 3072, "bf8", 16, "r3w12"),  # dense ffn w2, mtp linear
+])
+
+
+def dtype_tag(dtype) -> str:
+    return {ttnn.bfloat8_b: "bf8", ttnn.bfloat16: "bf16", ttnn.bfloat4_b: "bf4", ttnn.float32: "fp32"}[dtype]
+
+
+class Registry:
+    """id(weight) -> (weight, Plan) for the weights relaid by `relayout` (the weight is kept alive with its plan)."""
+
+    def __init__(self):
+        self.by_id: dict[int, tuple[object, Plan]] = {}
+
+    def relayout(self, W: dict, names) -> list[str]:
+        """Move W[name] (DRAM interleaved, [.., K, N]) to its plan's DRAM width-sharded layout, in place in W."""
+        done = []
+        for name in names:
+            w = W[name]
+            k, n = (int(s) for s in tuple(w.shape)[-2:])
+            plan = PLANS.get((k, n, dtype_tag(w.dtype)))
+            if plan is None:
+                continue
+            ws = ttnn.to_memory_config(w, plan.weight_memory_config())
+            ttnn.deallocate(w)
+            W[name] = ws
+            self.by_id[id(ws)] = (ws, plan)
+            done.append(name)
+        return done
+
+    def plan(self, w):
+        e = self.by_id.get(id(w))
+        return e[1] if e is not None and e[0] is w else None
+
+
+def shard_x(x, plan: Plan):
+    return ttnn.to_memory_config(x, plan.activation_memory_config())
+
+
+def linear(x, w, plan: Plan, *, dtype, ck, xs=None):
+    """x bf16 [1, 1, T, K] DRAM interleaved (T <= 32) -> [1, 1, T, N] DRAM interleaved. xs: x already in the plan's
+    activation shard (shared by two linears of the same input)."""
+    own = xs is None
+    if own:
+        xs = shard_x(x, plan)
+    y = ttnn.matmul(xs, w, program_config=plan.program_config(), memory_config=ttnn.L1_WIDTH_SHARDED_MEMORY_CONFIG,
+                    dtype=dtype, compute_kernel_config=ck)
+    if own:
+        ttnn.deallocate(xs)
+    out = ttnn.to_memory_config(y, DRAM)
+    ttnn.deallocate(y)
+    if int(tuple(out.shape)[-1]) != plan.n:
+        T = int(tuple(out.shape)[-2])
+        out = ttnn.slice(out, [0, 0, 0, 0], [1, 1, T, plan.n])
+    return out
+
+
+def prefill_linear(x, w, *, dtype, ck):
+    wi = ttnn.to_memory_config(w, DRAM)
+    try:
+        return ttnn.matmul(x, wi, dtype=dtype, memory_config=DRAM, compute_kernel_config=ck)
+    finally:
+        ttnn.deallocate(wi)

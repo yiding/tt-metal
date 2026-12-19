@@ -20,6 +20,7 @@ import ttnn
 
 from models.demos.blackhole.nc95 import config as C
 from models.demos.blackhole.nc95.reference.checkpoint import Checkpoint
+from models.demos.blackhole.nc95.tt import dsmm
 from models.demos.blackhole.nc95.tt import runtime as R
 from models.demos.blackhole.nc95.tt import weights as Wt
 from models.demos.blackhole.nc95.tt.dsa import DevPos, DSALayer, MaskCache
@@ -79,6 +80,10 @@ class NC95Device:
             names += ["mtp.linear"] + [f"mtp.dsa{s}" for s in (".wqkv", ".iwq", ".iwp", ".wo")] + \
                 [f"mtp.moe{s}" for s in (".gate", ".down", ".up", ".sw1", ".sw2", ".w1", ".w2")]
         self.W = W = Wt.load(mesh, self.tp, names, cache)
+        if dsmm.ENABLED:  # N8 item 2: the dense decode linears' weights DRAM-sharded (device relayout, cache unchanged)
+            dense = (".wqkvz", ".wdb", ".wo", ".wqkv", ".iwq", ".iwp", ".gate", ".down", ".up", ".sw1", ".sw2")
+            ops.ds.relayout(W, [n for n in names if n.endswith(dense) or (".ffn." in n and n.endswith((".w1", ".w2")))
+                                or n == "mtp.linear"])
         self.layers = {}
         mf = d.max_forget
         for bi, b in enumerate(d.blocks):

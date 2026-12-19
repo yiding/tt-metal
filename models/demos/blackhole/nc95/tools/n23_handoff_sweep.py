@@ -69,7 +69,7 @@ def main():
                 if L["kind"] == "gdp":
                     g[bi] = (host(ls["S"]), host(ls["win"]) if "win" in ls else torch.cat([host(c) for c in ls["conv"]], -2))
                 elif L["kind"] == "dsa":
-                    kv[bi] = {k: host(ttnn.slice(ls[k], [0, 0, P - 8, 0], [1, 1, P, int(ls[k].shape[-1])])).reshape(8, -1)
+                    kv[bi] = {k: host(ttnn.slice(ls[k], [0, 0, P - 8, 0], [1, 1, P + 8, int(ls[k].shape[-1])])).reshape(16, -1)
                               for k in ("k", "v", "ik")}
             return g, kv
 
@@ -88,14 +88,17 @@ def main():
                 (sa, wa), (sb, wb) = A[0][bi], B[0][bi]
                 gd[bi] = {"S_max": float((sa - sb).abs().max()), "S_rel": float((sa - sb).norm() / max(sa.norm(), 1e-30)),
                           "win_max": float((wa - wb).abs().max()), "win_rel": float((wa - wb).norm() / max(wa.norm(), 1e-30))}
-            kd = {}
+            kd, pad = {}, {}
             for bi in A[1]:
-                kd[bi] = {k: [round(float(x), 4) for x in (A[1][bi][k] - B[1][bi][k]).abs().max(-1).values] for k in ("k", "v", "ik")}
+                kd[bi] = {k: [round(float(x), 4) for x in (A[1][bi][k][:8] - B[1][bi][k][:8]).abs().max(-1).values] for k in ("k", "v", "ik")}
+                pad[bi] = {k: [round(float(x), 4) for x in A[1][bi][k][8:].abs().max(-1).values] for k in ("k", "v", "ik")}
             worst = max(gd.values(), key=lambda x: x["S_rel"]) if gd else {}
             return {"gdp_S_rel_max": max(x["S_rel"] for x in gd.values()), "gdp_win_rel_max": max(x["win_rel"] for x in gd.values()),
                     "gdp_S_rel_first": next(iter(gd.values()))["S_rel"], "gdp": gd, "kv_rows_maxdiff": kd,
                     "kv_last_row_max": max(max(v[k][-1] for k in v) for v in kd.values()),
-                    "kv_prev_rows_max": max(max(max(v[k][:-1]) for k in v) for v in kd.values()), "worst_gdp": worst}
+                    "kv_prev_rows_max": max(max(max(v[k][:-1]) for k in v) for v in kd.values()), "worst_gdp": worst,
+                    "pad_rows_absmax_after_prefill": pad,  # rows P..P+7 of K / V / index keys after prefill(src[:P])
+                    "pad_absmax": max(max(max(v[k]) for k in v) for v in pad.values())}
 
         for sname, src in srcs.items():
           for P in Ps:
@@ -122,7 +125,8 @@ def main():
             out["rows"].append(r)
             print(json.dumps({k: v for k, v in r.items() if k != "state"} |
                              ({"state": {k: v for k, v in r["state"].items() if k in ("gdp_S_rel_max", "gdp_win_rel_max",
-                                                                                     "kv_last_row_max", "kv_prev_rows_max")}}
+                                                                                     "kv_last_row_max", "kv_prev_rows_max",
+                                                                                     "pad_absmax")}}
                               if a.state else {})), flush=True)
     finally:
         R.close_mesh(mesh)

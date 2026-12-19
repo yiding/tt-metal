@@ -19,6 +19,7 @@
 #include "api/dataflow/dataflow_api.h"
 
 #include "gemm_cbs.h"
+#include "gemm_wread.h"
 
 using namespace nc95_moe_grouped;
 
@@ -90,7 +91,6 @@ void kernel_main() {
         const uint32_t first = words[2 + 3 * j + 1];
         const uint32_t n = words[2 + 3 * j + 2];
         const uint32_t tiles = (n + 31) / 32;
-        const uint32_t w_base = e * expert_tiles;
         for (uint32_t s0 = 0; s0 < tiles; s0 += rmax) {
             const uint32_t rc = tiles - s0 < rmax ? tiles - s0 : rmax;
             for (uint32_t r = 0; r < rc; ++r) {
@@ -115,15 +115,7 @@ void kernel_main() {
                 const uint32_t b1 = (i1 + rot) % (hidden_tiles / nb1);
                 cb_reserve_back(cb_w1, latent_tiles * nb1);
                 announce();
-                uint32_t dst = get_write_ptr(cb_w1);
-                for (uint32_t kt = 0; kt < k1_own; ++kt) {
-                    const uint32_t src = w_base + kt * hidden_tiles + b1 * nb1;
-                    for (uint32_t q = 0; q < nb1; ++q, dst += w_tile_bytes) {
-                        if constexpr (probe != 1) {
-                            noc_async_read(w1.get_noc_addr(src + q), dst, w_tile_bytes);
-                        }
-                    }
-                }
+                read_w1_block(w1, w1_addr, e, b1, 0, k1_own, get_write_ptr(cb_w1), w_tile_bytes);
                 noc_async_read_barrier();
                 await_writer_half();
                 cb_push_back(cb_w1, latent_tiles * nb1);
@@ -161,15 +153,7 @@ void kernel_main() {
                 const uint32_t b2 = (i2 + rot) % (latent_tiles / nb2);
                 cb_reserve_back(cb_w2, hidden_tiles * nb2);
                 announce();
-                uint32_t dst = get_write_ptr(cb_w2);
-                for (uint32_t kt = 0; kt < k2_own; ++kt) {
-                    const uint32_t src = w_base + kt * latent_tiles + b2 * nb2;
-                    for (uint32_t q = 0; q < nb2; ++q, dst += w_tile_bytes) {
-                        if constexpr (probe != 1) {
-                            noc_async_read(w2.get_noc_addr(src + q), dst, w_tile_bytes);
-                        }
-                    }
-                }
+                read_w2_block(w2, w2_addr, e, b2, 0, k2_own, get_write_ptr(cb_w2), w_tile_bytes);
                 noc_async_read_barrier();
                 await_writer_half();
                 cb_push_back(cb_w2, hidden_tiles * nb2);

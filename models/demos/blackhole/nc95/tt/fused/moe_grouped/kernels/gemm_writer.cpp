@@ -14,6 +14,7 @@
 #include "api/dataflow/dataflow_api.h"
 
 #include "gemm_cbs.h"
+#include "gemm_wread.h"
 
 using namespace nc95_moe_grouped;
 
@@ -103,7 +104,7 @@ void kernel_main() {
     Drain pend;
 
     for (uint32_t j = 0; j < jobs; ++j) {
-        const uint32_t w_base = words[2 + 3 * j] * expert_tiles;
+        const uint32_t e = words[2 + 3 * j];
         const uint32_t first = words[2 + 3 * j + 1];
         const uint32_t n = words[2 + 3 * j + 2];
         const uint32_t tiles = (n + 31) / 32;
@@ -113,16 +114,9 @@ void kernel_main() {
                 for (uint32_t i1 = 0; i1 < hidden_tiles / nb1; ++i1) {
                     const uint32_t b1 = (i1 + rot) % (hidden_tiles / nb1);
                     noc_semaphore_wait_min(go, ++blocks);
-                    uint32_t dst = w1_base + w1_slot * w1_block_bytes + k1_from * nb1 * w_tile_bytes;
+                    const uint32_t dst = w1_base + w1_slot * w1_block_bytes + k1_from * nb1 * w_tile_bytes;
                     w1_slot ^= 1;
-                    for (uint32_t kt = k1_from; kt < latent_tiles; ++kt) {
-                        const uint32_t src = w_base + kt * hidden_tiles + b1 * nb1;
-                        for (uint32_t q = 0; q < nb1; ++q, dst += w_tile_bytes) {
-                            if constexpr (probe != 1) {
-                                noc_async_read(w1.get_noc_addr(src + q), dst, w_tile_bytes);
-                            }
-                        }
-                    }
+                    read_w1_block(w1, w1_addr, e, b1, k1_from, latent_tiles, dst, w_tile_bytes);
                     noc_async_read_barrier();
                     *done = blocks;
                     if (pend.pending) {
@@ -143,14 +137,7 @@ void kernel_main() {
                     dst = get_write_ptr(cb_w2);
                 }
                 dst += k2_from * nb2 * w_tile_bytes;
-                for (uint32_t kt = k2_from; kt < hidden_tiles; ++kt) {
-                    const uint32_t src = w_base + kt * latent_tiles + b2 * nb2;
-                    for (uint32_t q = 0; q < nb2; ++q, dst += w_tile_bytes) {
-                        if constexpr (probe != 1) {
-                            noc_async_read(w2.get_noc_addr(src + q), dst, w_tile_bytes);
-                        }
-                    }
-                }
+                read_w2_block(w2, w2_addr, e, b2, k2_from, hidden_tiles, dst, w_tile_bytes);
                 noc_async_read_barrier();
                 if constexpr (wnoc == 2) {
                     *done = blocks;

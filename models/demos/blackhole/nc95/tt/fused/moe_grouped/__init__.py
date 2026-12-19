@@ -211,7 +211,17 @@ def gemm(lat_rm, d: Dispatch, rl, w1, w2, out_sorted, *, pass_index: int, clamp:
     rot = (lambda i: i) if ROT else (lambda i: 0)  # noqa: E731
     work = F.grid_cores(mesh, geo.columns)
     crs = F.core_ranges(work, mesh)
-    named = {"latent_tiles": LATENT_TILES, "hidden_tiles": HIDDEN_TILES, "nb1": NB1, "nb2": NB2, "rmax": RMAX,
+    from models.demos.blackhole.nc95.tt.fused import xlayout as XL
+
+    banked = isinstance(w1, XL.Banked)
+    w2_ks = 1
+    if banked:  # N16: the experts_idx banked units (w1 one column; w2 column x k part)
+        assert isinstance(w2, XL.Banked) and (w1.layout.BW, w1.layout.KS, w1.layout.order) == (1, 1, 0)
+        assert (w2.layout.BW, w2.layout.order) == (1, 0), w2.layout
+        w2_ks = w2.layout.KS
+        w1, w2 = w1.t, w2.t
+    named = {"banked": int(banked), "w2_ks": w2_ks,
+             "latent_tiles": LATENT_TILES, "hidden_tiles": HIDDEN_TILES, "nb1": NB1, "nb2": NB2, "rmax": RMAX,
              "probe": PROBE, "sched_page_bytes": SCHED_PAGE_BYTES, "rl_width_tiles": -(-geo.local_experts // 32),
              "w_tile_bytes": BF4_TILE, "wnoc": WNOC, "wsplit8": WSPLIT8, "inv_clamp_bits": _f32_bits(1.0 / clamp), "clamp_bits": _f32_bits(clamp)}
     ins = (lat_rm, d.schedule, d.sorted_tokens, rl, w1, w2)

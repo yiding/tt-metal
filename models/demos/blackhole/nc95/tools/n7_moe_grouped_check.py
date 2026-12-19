@@ -36,6 +36,7 @@ def main():
     ap.add_argument("--wnoc", nargs="*", default=[], help="N12 #2: also run weight-read modes 'wnoc[:wsplit8]' "
                     "(MG.WNOC / MG.WSPLIT8) and compare them bitwise to the first run")
     ap.add_argument("--skip-composed", action="store_true", help="only the fused runs (and the --wnoc compares)")
+    ap.add_argument("--banked", nargs="*", default=[], help="N16: nb1,nb2[,wnoc] configs on the banked expert layout (bitwise vs the interleaved default)")
     ap.add_argument("--out", default="")
     a = ap.parse_args()
     import ttnn
@@ -156,6 +157,21 @@ def main():
         if not res["rerun_equal"]:
             bad = ((again - dev_out).abs().max(1).values > 0).nonzero().flatten().tolist()
             res["rerun_bad_rows"] = bad[:40]
+        if a.banked:
+            from models.demos.blackhole.nc95.tt.fused import experts_idx as XI
+            from models.demos.blackhole.nc95.tt.fused import xlayout as XL
+
+            b1 = XL.Banked(*XL.relayout(d_w1, 1, 1, 0))
+            b2 = XL.Banked(*XL.relayout(d_w2, 1, XI.Q, 0))
+            nb0 = (MG.NB1, MG.NB2, MG.WNOC)
+            for cfg in a.banked:
+                v = [int(x) for x in cfg.split(",")]
+                MG.NB1, MG.NB2 = v[0], v[1]
+                MG.WNOC = v[2] if len(v) > 2 else nb0[2]
+                for name, (u1, u2) in (("banked", (b1, b2)), ("interleaved", (d_w1, d_w2))):
+                    ob = ttnn.to_torch(MG.routed(d_lat, d_idx, d_rl, d_owner, u1, u2, clamp=16.0)).float().view(T, -1)
+                    res[f"{name}_{cfg}_equal"] = bool(torch.equal(ob, dev_out))
+            MG.NB1, MG.NB2, MG.WNOC = nb0
         # (b) CPU mirror of the arithmetic (torch fp32 matmuls; the device's fp32 accumulation is not IEEE, info only)
         ref = torch.zeros(T, MG.LATENT, dtype=torch.float64)
         for e in range(E):

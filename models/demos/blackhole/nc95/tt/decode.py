@@ -277,6 +277,7 @@ class SpecDecoder:
         self.trace_mb = {}
         self.warm = False  # False: this step runs eagerly (new bucket / after a release); captures start next step
         self.cur = None  # the key bucket the resident traces belong to
+        self._s_ran = False  # N23: the sampled units have run (eagerly) since the last release
         m.decoders.append(self)  # no capture before every unit kind has run eagerly once (see _exec)
         self.stats = {"steps": 0, "accepted": [], "verify_ms": [], "commit_ms": [], "draft_ms": [], "chain_ms": []}
 
@@ -392,8 +393,9 @@ class SpecDecoder:
             ctl.set_drafts([drafts])
             sc.invalidate()
         Sp = bucket(p + R, self.smax)
-        if self.use_trace and (("step_s" if emb else "verify_s"), Sp) not in self.traces:
-            m.release_traces()  # new sampled units: their first (eager) runs happen with no trace alive
+        if self.use_trace and not self._s_ran and (("step_s" if emb else "verify_s"), Sp) not in self.traces:
+            m.release_traces()  # new sampled units: their first (eager) runs happen with no trace alive (once: the
+            # release clears warm, so releasing on every uncaptured step would keep the units eager forever)
         self._enter(Sp)
         if emb:
             self._exec(("step_s", Sp), lambda: self._step_units_s(Sp))
@@ -421,6 +423,7 @@ class SpecDecoder:
             self._dev_next = (int(tgt[a]), tuple(nxt))
         self._dev_kind = "s"
         self.warm = True
+        self._s_ran = True
         s = self.stats
         s["steps"] += 1
         s["accepted"].append(a)
@@ -509,6 +512,8 @@ class SpecDecoder:
             return self._step_sampled(t0, drafts, p, params)
         if self.dev and self._dev_kind == "s":  # the device's drafts are a sampled step's: rewrite them
             self._dev_next, self._dev_kind = None, "g"
+            if self.use_trace and self.traces:  # the sampled traces stay alive: no greedy first (eager) run under them
+                self.m.release_traces()
         if self.dev:
             return self._step_emb(t0, drafts, p) if self.emb is not None else self._step_dev(t0, drafts, p)
         m, k = self.m, self.k
@@ -626,6 +631,7 @@ class SpecDecoder:
         self.traces.clear()
         self.warm = False
         self.cur = None
+        self._s_ran = False  # N23: the sampled units have run (eagerly) since the last release
 
 
 class _Host:

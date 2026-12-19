@@ -109,6 +109,7 @@ class _Traced:
     def _setup(self, m):
         self.traces, self.capture_s, self.trace_mb = {}, {}, {}
         self.warm, self.cur = False, None
+        self._s_ran = False
         m.decoders.append(self)
 
     def _enter(self, key):
@@ -149,6 +150,7 @@ class _Traced:
         self.traces.clear()
         self.warm = False
         self.cur = None
+        self._s_ran = False  # N23: the sampled units have run (eagerly) since the last release
 
 
 class LaneDecoder(_Traced):
@@ -182,6 +184,8 @@ class LaneDecoder(_Traced):
         self.inp.set(m.emb[torch.as_tensor(tokens, dtype=torch.long).reshape(-1)].float(), pos)
         Sps = tuple(bucket(p + 1, self.smax) for p in pos)
         if not sampled:
+            if self.use_trace and self._s_ran and ("step", Sps) not in self.traces:
+                self.m.release_traces()  # sampled traces alive: no greedy first (eager) run under them
             self._enter(Sps)
             out = self._exec(("step", Sps), lambda: self._run(Sps))
             self.warm = True
@@ -190,11 +194,12 @@ class LaneDecoder(_Traced):
 
         assert all(p is None or p.greedy or p.device_ok for p in params), params
         _set_params(self.samp, params)
-        if self.use_trace and ("step_s", Sps) not in self.traces:
-            self.m.release_traces()
+        if self.use_trace and not self._s_ran and ("step_s", Sps) not in self.traces:
+            self.m.release_traces()  # once (release clears warm; see decode.SpecDecoder._step_sampled)
         self._enter(Sps)
         out = self._exec(("step_s", Sps), lambda: self._run_s(Sps))
         self.warm = True
+        self._s_ran = True
         h = out.t if isinstance(out, _Host) else ttnn.to_torch(ttnn.get_device_tensors(out)[0]).float()
         tp = h.shape[0] // 2
         h = h.reshape(2 * tp, 1, -1, 16)
@@ -381,8 +386,8 @@ class LaneSpecDecoder(_Traced):
             ctl.set_drafts(drafts)
             sc.invalidate()
         Sps = tuple(bucket(p + R, self.smax) for p in ps)
-        if self.use_trace and (("step_s" if emb else "verify_s"), Sps) not in self.traces:
-            m.release_traces()
+        if self.use_trace and not self._s_ran and (("step_s" if emb else "verify_s"), Sps) not in self.traces:
+            m.release_traces()  # once (release clears warm; see decode.SpecDecoder._step_sampled)
         self._enter(Sps)
         if emb:
             self._exec(("step_s", Sps), lambda: self._step_units_s(Sps))
@@ -411,6 +416,7 @@ class LaneSpecDecoder(_Traced):
             self._dev_next = self._dev_next + (tuple(int(ps[l]) + acc[l] + 1 for l in range(B)),)
         self._dev_kind = "s"
         self.warm = True
+        self._s_ran = True
         s = self.stats
         s["steps"] += 1
         s["accepted"].append(acc)
@@ -523,6 +529,8 @@ class LaneSpecDecoder(_Traced):
             return self._step_sampled(t0s, drafts, ps, [GREEDY if p is None else p for p in params])
         if self.dev and self._dev_kind == "s":
             self._dev_next, self._dev_kind = None, "g"
+            if self.use_trace and self.traces:  # the sampled traces stay alive: no greedy first (eager) run under them
+                self.m.release_traces()
         if self.dev:
             return self._step_emb(t0s, drafts, ps) if self.emb is not None else self._step_dev(t0s, drafts, ps)
         m, k, B, R = self.m, self.k, self.B, self.R

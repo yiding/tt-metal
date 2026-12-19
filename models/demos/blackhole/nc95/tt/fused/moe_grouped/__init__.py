@@ -44,6 +44,9 @@ BF4_TILE = 576
 NB1 = int(os.environ.get("NC95_MG_NB1", "4"))
 NB2 = int(os.environ.get("NC95_MG_NB2", "2"))
 RMAX = int(os.environ.get("NC95_MG_RMAX", "2"))
+# N9: GEMM jobs of at most RMAX row tiles (dispatch_map named arg job_tiles), so a hot expert's rows spread over the
+# columns instead of running on one core; 0 = one job per expert (q38fn's deal)
+SPLIT = os.environ.get("NC95_MG_SPLIT", "0") != "0"
 PROBE = 0  # timing probe (tools/n9_moe_gemm_bench.py): 1 = no weight reads, 2 = no GEMM math, 3 = no relu^2
 FIDELITY = {"hifi4": ttnn.MathFidelity.HiFi4, "hifi3": ttnn.MathFidelity.HiFi3, "hifi2": ttnn.MathFidelity.HiFi2}[
     os.environ.get("NC95_MG_FIDELITY", "hifi4")]
@@ -174,9 +177,13 @@ def dispatch(idx, owner, geo: Geometry) -> Dispatch:
         3 * le * 64, geo.cores * 64, _hist_page_bytes(geo), geo.list_page_bytes, *(le * 4,) * 5, (met + 2) * 4,
         _expert_page_bytes(geo), geo.chunk * MAP_WORDS * 4, SCHED_PAGE_BYTES, 64, met * 128,
         geo.rows * 4 + geo.cores * 128 + 64))
+    job_tiles = RMAX if SPLIT else 0
+    max_pieces = geo.cap_tiles + le if job_tiles else 1
+    scratch += 4 * pad(max_pieces * 4) + pad((geo.columns + 1) * 4)
     named = {"cb_scratch": 0, "local_experts": le, "chunk": geo.chunk, "cores": geo.cores, "rows": geo.rows,
              "list_page_bytes": geo.list_page_bytes, "cap_tiles": geo.cap_tiles, "max_passes": geo.max_passes,
-             "columns": geo.columns, "sched_words": SCHED_WORDS, "map_words": MAP_WORDS, "timing": 0}
+             "columns": geo.columns, "sched_words": SCHED_WORDS, "map_words": MAP_WORDS, "timing": 0,
+             "job_tiles": job_tiles}
     io = (hist, expert_pages, lists, out.row_map, out.sorted_tokens, out.schedule, out.passes)
     rd = F.reader(F.kernel_source(NAME, "dispatch_map.cpp"), cores, [v for t in io for v in F.accessor_args(t)],
                   [(w.core, [t.buffer_address() for t in io] + [w.index]) for w in work], named=named)

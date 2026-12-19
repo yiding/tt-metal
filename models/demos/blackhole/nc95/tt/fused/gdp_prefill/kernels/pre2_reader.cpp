@@ -126,7 +126,7 @@ void kernel_main() {
 
     cb_reserve_back(cb_rscr, 1);
     const uint32_t scr = get_write_ptr(cb_rscr);
-    uint32_t prev_l1 = 0;      // the previous row tile's tiles (in cb_p, still held by compute) or cb_prev
+    uint32_t prev_l1 = 0;      // the previous row tile's tiles (cb_p / cb_p2, still held by compute) or cb_prev
     bool prev_is_window = false;
     for (uint32_t b = b0; b < b1; ++b) {
         if (h == 0) {
@@ -145,8 +145,9 @@ void kernel_main() {
                 noc_async_read(b == 0 ? W.get_noc_addr(col) : P.get_noc_addr((tb0 + b - 1) * pw + col), prev_l1 + g * bt, bt);
             }
         }
-        cb_reserve_back(cb_p, conv_tiles);
-        const uint32_t cur = get_write_ptr(cb_p);
+        const uint32_t cb_cur = ((b - b0) & 1) ? cb_p2 : cb_p;
+        cb_reserve_back(cb_cur, conv_tiles);
+        const uint32_t cur = get_write_ptr(cb_cur);
         for (uint32_t g = 0; g < conv_tiles; ++g) {
             noc_async_read(P.get_noc_addr((tb0 + b) * pw + col_of(g)), cur + g * bt, bt);
         }
@@ -172,7 +173,7 @@ void kernel_main() {
         if (b == b0) {
             cb_push_back(cb_prev, conv_tiles);
         }
-        cb_push_back(cb_p, conv_tiles);
+        cb_push_back(cb_cur, conv_tiles);
         prev_l1 = cur;
         prev_is_window = false;
     }

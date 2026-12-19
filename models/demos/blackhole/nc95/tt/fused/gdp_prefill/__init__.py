@@ -95,7 +95,7 @@ def pre(P, db, win, taps, gc, win_out, q, k, v, g, beta, *, heads: int, tb0: int
 
 
 PRE2_CBS = (  # kernels/cbs.h gdp_pre2
-    (0, BF16, BT, 44),  # cb_p
+    (0, BF16, BT, 22),  # cb_p
     (1, BF16, BT, 6),  # cb_slot
     (2, BF16, BT, 88),  # cb_tap
     (3, BF16, BT, 2),  # cb_db
@@ -107,6 +107,7 @@ PRE2_CBS = (  # kernels/cbs.h gdp_pre2
     (9, BF16, BT, 27),  # cb_mat
     (10, BF16, BT, 30),  # cb_out
     (11, FP32, FT, 6),  # cb_wscr
+    (12, BF16, BT, 22),  # cb_p2
 )
 
 

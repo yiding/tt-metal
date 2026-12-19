@@ -72,7 +72,16 @@ def main():
                                     device=mesh)
             d_rl = ttnn.from_torch(rl.view(1, 1, T, E), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=mesh)
             geo = MG.geometry(T, local_experts=E, columns=cols)
-            d = MG.dispatch(d_idx, d_owner, geo)
+            disp = {}
+
+            def get_d(split):
+                if split not in disp:
+                    MG.SPLIT = bool(split)
+                    disp[split] = MG.dispatch(d_idx, d_owner, geo)
+                    MG.SPLIT = False
+                return disp[split]
+
+            d = get_d(0)
             lat_rm = ttnn.to_layout(d_lat, ttnn.ROW_MAJOR_LAYOUT)
             per_e = torch.bincount(idx[m], minlength=E)
             tiles = int((-(-per_e // 32)).sum())
@@ -81,8 +90,9 @@ def main():
             print(info, flush=True)
             ref = None
             for c in a.configs:
-                nb1, nb2, rmax, fid, probe = c.split(",")
+                nb1, nb2, rmax, fid, probe, *sp = c.split(",")
                 MG.NB1, MG.NB2, MG.RMAX, MG.PROBE = int(nb1), int(nb2), int(rmax), int(probe)
+                d = get_d(int(sp[0]) * int(rmax) if sp else 0)
                 MG.FIDELITY = {"hifi4": ttnn.MathFidelity.HiFi4, "hifi3": ttnn.MathFidelity.HiFi3,
                                "hifi2": ttnn.MathFidelity.HiFi2}[fid]
                 out = F_alloc(MG, geo, mesh)
@@ -98,7 +108,7 @@ def main():
                 if int(probe) == 0:
                     o = ttnn.to_torch(out).view(-1, MG.LATENT)
                     live = torch.zeros(o.shape[0], dtype=torch.bool)
-                    sched = (ttnn.to_torch(d.schedule).to(torch.int64) & 0xFFFFFFFF).view(cols, -1)
+                    sched = (ttnn.to_torch(get_d(0).schedule).to(torch.int64) & 0xFFFFFFFF).view(cols, -1)
                     for col in range(cols):
                         nj = int(sched[col, 0])
                         for j in range(nj):
@@ -117,7 +127,8 @@ def main():
                 ttnn.deallocate(out)
             MG.NB1, MG.NB2, MG.RMAX, MG.PROBE = 4, 2, 2, 0
             if a.routed:
-                nb1, nb2, rmax, fid, probe = a.configs[0].split(",")
+                nb1, nb2, rmax, fid, probe, *sp = a.configs[0].split(",")
+                MG.SPLIT = bool(sp and int(sp[0]))
                 MG.NB1, MG.NB2, MG.RMAX = int(nb1), int(nb2), int(rmax)
                 MG.routed(d_lat, d_idx, d_rl, d_owner, w1, w2, clamp=16.0)
                 ttnn.synchronize_device(mesh)
@@ -128,10 +139,14 @@ def main():
                     ttnn.synchronize_device(mesh)
                     ts.append((time.perf_counter() - tb) * 1e3)
                     ttnn.deallocate(o)
+                MG.SPLIT = False
                 r = dict(info, config="routed:" + a.configs[0], ms=sorted(ts), ms_min=min(ts))
                 print(json.dumps(r), flush=True)
                 res["runs"].append(r)
-            for t in (lat_rm, d.row_map, d.sorted_tokens, d.schedule, d.passes, d_lat, d_idx, d_rl):
+            for dd in disp.values():
+                for t in (dd.row_map, dd.sorted_tokens, dd.schedule, dd.passes):
+                    ttnn.deallocate(t)
+            for t in (lat_rm, d_lat, d_idx, d_rl):
                 ttnn.deallocate(t)
     finally:
         if a.out:

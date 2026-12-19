@@ -94,19 +94,11 @@ void kernel_main() {
             gates();
         }
         const bool first = b == b0;
-        uint32_t prev_cb, prev_base, cur_base;
-        if (first) {
-            cb_wait_front(cb_prev, conv_tiles);
-            cb_wait_front(cb_p, conv_tiles);
-            prev_cb = cb_prev;
-            prev_base = 0;
-            cur_base = 0;
-        } else {
-            cb_wait_front(cb_p, 2 * conv_tiles);
-            prev_cb = cb_p;
-            prev_base = 0;
-            cur_base = conv_tiles;
-        }
+        const bool odd = (b - b0) & 1;
+        const uint32_t cur_cb = odd ? cb_p2 : cb_p;
+        const uint32_t prev_cb = first ? cb_prev : (odd ? cb_p : cb_p2);
+        cb_wait_front(prev_cb, conv_tiles);
+        cb_wait_front(cur_cb, conv_tiles);
         const uint32_t mprev = b == 0 ? mat_sw : mat_sp;
 
         cb_reserve_back(cb_y, conv_tiles);
@@ -116,8 +108,8 @@ void kernel_main() {
             for (uint32_t j = 0; j < 3; ++j) {
                 const uint32_t s = 3 - j;
                 tile_regs_acquire();
-                mm(cb_mat, mat_sc + s - 1, cb_p, cur_base + g);
-                mm(cb_mat, mprev + s - 1, prev_cb, prev_base + g);
+                mm(cb_mat, mat_sc + s - 1, cur_cb, g);
+                mm(cb_mat, mprev + s - 1, prev_cb, g);
                 tile_regs_commit();
                 tile_regs_wait();
                 pack_tile(0, cb_slot);
@@ -131,9 +123,9 @@ void kernel_main() {
             for (uint32_t j = 0; j < 3; ++j) {
                 mul_tiles_bcast_rows(cb_slot, cb_tap, j, 4 * g + j, 0);
             }
-            reconfig_data_format(cb_p, cb_tap);
-            mul_bcast_rows_init(cb_p, cb_tap);
-            mul_tiles_bcast_rows(cb_p, cb_tap, cur_base + g, 4 * g + 3, 0);
+            reconfig_data_format(cur_cb, cb_tap);
+            mul_bcast_rows_init(cur_cb, cb_tap);
+            mul_tiles_bcast_rows(cur_cb, cb_tap, g, 4 * g + 3, 0);
             silu_tile_init();
             silu_tile(0);
             typecast_tile_init<0, 5>();
@@ -146,11 +138,7 @@ void kernel_main() {
             cb_pop_front(cb_slot, 3);
         }
         cb_push_back(cb_y, conv_tiles);
-        if (first) {
-            cb_pop_front(cb_prev, conv_tiles);
-        } else {
-            cb_pop_front(cb_p, conv_tiles);  // the previous row tile; the current one stays for b + 1
-        }
+        cb_pop_front(prev_cb, conv_tiles);  // the previous row tile; the current one stays for b + 1
 
         // interleave into the 3T layout: per m, q 4 | k 4 | v 2 tiles
         cb_wait_front(cb_y, conv_tiles);
@@ -191,6 +179,6 @@ void kernel_main() {
         cb_pop_front(cb_y, conv_tiles);
     }
     if (b1 > b0) {
-        cb_pop_front(cb_p, conv_tiles);
+        cb_pop_front(((b1 - 1 - b0) & 1) ? cb_p2 : cb_p, conv_tiles);
     }
 }

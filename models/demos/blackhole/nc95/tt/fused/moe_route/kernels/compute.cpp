@@ -36,6 +36,11 @@ using namespace mroute;
 namespace {
 constexpr uint32_t T = get_compile_time_arg_val(0);
 constexpr uint32_t ET = get_compile_time_arg_val(1);
+#ifdef ROUTE_EH
+constexpr bool split = ROUTE_EH < ET;  // N18: keys also to the reader's half of the top-k scan
+#else
+constexpr bool split = false;
+#endif
 
 ALWI void copy_in(uint32_t cb, uint32_t tile, uint32_t dst) {
     reconfig_data_format_srca(cb);
@@ -52,6 +57,9 @@ void kernel_main() {
     CircularBuffer(cb_sc).reserve_back(ET);
     CircularBuffer(cb_keys).reserve_back(ET);
     CircularBuffer(cb_keys2).reserve_back(ET);
+    if constexpr (split) {
+        CircularBuffer(cb_keys3).reserve_back(ET);
+    }
     for (uint32_t i = 0; i < ET; ++i) {
         tile_regs_acquire();
         copy_in(cb_lg, i, 0);
@@ -66,7 +74,13 @@ void kernel_main() {
         pack_tile(0, cb_sc);
         pack_tile(1, cb_keys);
         pack_tile(1, cb_keys2);
+        if constexpr (split) {
+            pack_tile(1, cb_keys3);
+        }
         tile_regs_release();
+    }
+    if constexpr (split) {
+        CircularBuffer(cb_keys3).push_back(ET);
     }
     CircularBuffer(cb_sc).push_back(ET);
     CircularBuffer(cb_keys).push_back(ET);

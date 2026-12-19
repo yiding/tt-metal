@@ -15,6 +15,7 @@
 #include "api/core_local_mem.h"
 #include "../../kernels/gdp_dm.h"
 #include "cbs.h"
+#include "topk_scan.h"
 
 using namespace mroute;
 
@@ -30,7 +31,12 @@ static_assert(T <= 16, "rows inside the top faces");
 // word offset of (row, col) in a 32 x 32 tile, row < 16
 constexpr uint32_t top_word(uint32_t row, uint32_t col) { return (col >> 4) * 256 + row * 16 + (col & 15); }
 
-inline uint32_t sortable(uint32_t b) { return (b & 0x80000000u) ? ~b : (b | 0x80000000u); }
+// N18: the scan of expert tiles [EH, ET) runs on the reader (its sorted lists arrive in cb_rtop) and is merged here
+// per row, ties to this half (the lower ids): the same top-k and order as one scan. EH = ET: one scan here.
+#ifndef ROUTE_EH
+#define ROUTE_EH ET
+#endif
+constexpr uint32_t EH = ROUTE_EH;
 }  // namespace
 
 void kernel_main() {
@@ -57,31 +63,28 @@ void kernel_main() {
     CircularBuffer(cb_keys).wait_front(ET);
     {
         const uint32_t* keys = reinterpret_cast<const uint32_t*>(CircularBuffer(cb_keys).get_read_ptr());
-        for (uint32_t t = 0; t < T; ++t) {
-            uint32_t* tk = top_key[t];
-            uint32_t* ti = top_id[t];
-            uint32_t n = 0;
-            uint32_t thr = 0;  // admit anything until k are held
-            for (uint32_t i = 0; i < ET; ++i) {
-                for (uint32_t f = 0; f < 2; ++f) {
-                    const uint32_t* row = keys + i * 1024 + f * 256 + t * 16;
-                    for (uint32_t c = 0; c < 16; ++c) {
-                        const uint32_t v = sortable(row[c]);
-                        if (v <= thr && n == KK) {
-                            continue;
-                        }
-                        uint32_t p = n < KK ? n++ : KK - 1;
-                        while (p > 0 && tk[p - 1] < v) {
-                            tk[p] = tk[p - 1];
-                            ti[p] = ti[p - 1];
-                            --p;
-                        }
-                        tk[p] = v;
-                        ti[p] = i * 32 + f * 16 + c;
-                        thr = tk[KK - 1];
+        if constexpr (EH < ET) {
+            uint32_t a_key[T][KK], a_id[T][KK];
+            topk_scan<T, KK>(keys, 0, EH, &a_key[0][0], &a_id[0][0]);
+            CircularBuffer(cb_rtop).wait_front(1);
+            const uint32_t* rb = reinterpret_cast<const uint32_t*>(CircularBuffer(cb_rtop).get_read_ptr());
+            for (uint32_t t = 0; t < T; ++t) {
+                const uint32_t* bk = rb + t * KK;
+                const uint32_t* bi = rb + T * KK + t * KK;
+                uint32_t ia = 0, ib = 0;
+                for (uint32_t j = 0; j < KK; ++j) {
+                    if (a_key[t][ia] >= bk[ib]) {  // ties: the lower ids (this half) first
+                        top_key[t][j] = a_key[t][ia];
+                        top_id[t][j] = a_id[t][ia++];
+                    } else {
+                        top_key[t][j] = bk[ib];
+                        top_id[t][j] = bi[ib++];
                     }
                 }
             }
+            CircularBuffer(cb_rtop).pop_front(1);
+        } else {
+            topk_scan<T, KK>(keys, 0, ET, &top_key[0][0], &top_id[0][0]);
         }
         // the k-th key of each row on every column of its row (the compute masks keys - thr >= 0: an exact sign)
         CircularBuffer(cb_mask).reserve_back(1);

@@ -22,5 +22,7 @@ constexpr uint32_t cb_ws = 11;    // fp32 [ST] (writer scratch): slot weights, c
 constexpr uint32_t cb_off = 12;   // raw [1] (writer scratch): this card's first expert id (uint32 word 0)
 constexpr uint32_t cb_keys2 = 13;  // fp32 [ET] copy: the compute's own keys
 constexpr uint32_t cb_wu = 14;    // fp32 [ET] copy: scores * mask
+constexpr uint32_t cb_keys3 = 15;  // fp32 [ET]: the keys for the reader's half of the top-k scan (N18 split)
+constexpr uint32_t cb_rtop = 16;   // raw [1]: the reader's per-row top-k keys (T*KK words) then ids (T*KK words)
 constexpr uint32_t fp32_tile_bytes = 4096;
 }  // namespace mroute

@@ -67,25 +67,52 @@ def cores_for(mesh, n):
     return [ttnn.CoreCoord(i % grid.x, i // grid.x) for i in range(n)]
 
 
-def cb_table(K, N, reads, y_dtype, NS=3, YP=1):
+def cb_table(K, N, reads, y_dtype, NS=3, YP=1, SP=1, Z=False):
     G = (N + 3) // 4
     R = max(reads, 1)
     return (
-        (0, FP32, NS * K), (1, y_dtype, YP * K), (2, FP32, R * K), (3, FP32, 1), (4, FP32, R * G), (5, FP32, 3 * K),
+        (0, FP32, NS * SP * K), (1, y_dtype, YP * K), (2, FP32, R * K), (3, FP32, 1), (4, FP32, R * G), (5, FP32, 3 * K),
         (6, FP32, R * K), (7, FP32, K), (8, FP32, R), (9, FP32, 1), (10, FP32, 1), (11, FP32, 1), (12, BF16, R * K),
-    )
+    ) + (((13, FP32, K),) if Z else ())
+
+
+class ZParts:
+    """A block output as the gathered TP partials g [tp, 1, rows, D] fp32 plus a replicated term z [1, 1, rows, D]
+    fp32 that every card adds as zs * z before the all-reduce (MoE tail: part_c + routed / tp; N18): y = sum_c (g_c +
+    zs * z), each card's add and the card-order sum as in the composed ops. resid.run takes it as y (rows <= MAX_ROWS)."""
+
+    def __init__(self, g, z, zs):
+        self.g, self.z, self.zs = g, z, float(zs)
+
+    def resolve(self):
+        """the composed y (the gathered parts with zs * z added to each): for consumers other than resid.run"""
+        tp = int(tuple(self.g.shape)[0])
+        h = ttnn.multiply(self.z, self.zs)
+        sh = list(tuple(self.g.shape))
+        ps = [ttnn.add(ttnn.slice(self.g, [c, 0, 0, 0], [c + 1] + sh[1:]), h) for c in range(tp)]
+        return ps[0] if tp == 1 else ttnn.concat(ps, dim=0)
 
 
 def run(S, *, y=None, ret=None, wr=None, reads=(), cores: int | None = None):
     """Returns (S' or None, [outputs of the reads]). reads: [(f[3] host floats, norm_w replicated fp32 [1,1,32,D])].
-    More than MAX_ROWS rows (prefill): the rows form (run_rows)."""
+    y: [1|tp, 1, rows, D] or ZParts. A one-stream S (reads only) may be gathered partials [tp, 1, rows, D] (summed in
+    card order first; N18). More than MAX_ROWS rows (prefill): the rows form (run_rows)."""
     mesh = S.device()
     sh = tuple(S.padded_shape)
     rows = int(tuple(S.shape)[-2])
+    z = None
+    if isinstance(y, ZParts):
+        if rows > MAX_ROWS:
+            y = y.resolve()
+        else:
+            y, z, zs = y.g, y.z, y.zs
     if rows > MAX_ROWS:
+        assert sh[0] == 1, "rows form: no S parts"
         return run_rows(S, y=y, ret=ret, wr=wr, reads=reads, cores=cores)
     NS = sh[1]
+    SP = sh[0]
     assert NS in (1, 3) and sh[2] == 32 and rows <= MAX_ROWS, sh
+    assert SP == 1 or NS == 1 and y is None, "S parts: a one-stream read"
     assert NS == 3 or y is None, "one stream: reads only"
     D = sh[3]
     DT = D // 32
@@ -103,13 +130,16 @@ def run(S, *, y=None, ret=None, wr=None, reads=(), cores: int | None = None):
     assert not write or tuple(y.shape)[1:] == (1, rows, D), (tuple(y.shape), rows, D)
     y_t = y if write else S
     nws = [r[1] for r in reads] + [S] * (2 - nr)
+    if z is not None:
+        assert tuple(z.padded_shape) == (1, 1, 32, D) and z.dtype == FP32, (tuple(z.padded_shape), z.dtype)
+    z_t = z if z is not None else S
     Sn = fp.allocate(list(tuple(S.shape)), FP32, ttnn.TILE_LAYOUT, mesh) if write else None
     outs = [fp.allocate([1, 1, rows, D], BF16, ttnn.TILE_LAYOUT, mesh) for _ in range(nr)]
     out_t = outs + [Sn if write else S] * (2 - nr)
     sn_t = Sn if write else S
 
     r_cta = [K, N, int(write), nr, DT, fp.TILE_BYTES[y_dtype]]
-    for t in (S, y_t, *nws):
+    for t in (S, y_t, *nws, z_t):
         r_cta += fp.accessor_args(t)
     w_cta = [K, N, int(write), nr, DT]
     for t in (sn_t, *out_t):
@@ -122,19 +152,23 @@ def run(S, *, y=None, ret=None, wr=None, reads=(), cores: int | None = None):
     r_rt, w_rt = [], []
     for i, c in enumerate(cs):
         r_rt.append((c, [S.buffer_address(), y_t.buffer_address(), nws[0].buffer_address(), nws[1].buffer_address(),
-                         i * K, 0, 1]))
+                         i * K, 0, 1, z_t.buffer_address()]))
         w_rt.append((c, [sn_t.buffer_address(), out_t[0].buffer_address(), out_t[1].buffer_address(), i * K, i, 0, 1,
                          *nocs]))
     defs = [("RESID_NS", str(NS)), ("RESID_YP", str(YP)), ("RESID_ROWS", str(rows))]  # N17: row-invariant sums
+    if SP > 1:
+        defs.append(("RESID_SP", str(SP)))
+    if z is not None:
+        defs += [("RESID_Z", "1"), ("RESID_ZS", f"{f32bits(zs):#x}u")]
     reader = fp.reader_kernel(READER, crs, r_cta, r_rt, defines=defs)
     writer = fp.writer_kernel(WRITER, crs, w_cta, w_rt)
-    copy = [0, 2, 4, 5, 6, 7, 11] + ([1] if y_dtype == FP32 else [])
+    copy = [0, 2, 4, 5, 6, 7, 11] + ([1] if y_dtype == FP32 else []) + ([13] if z is not None else [])
     compute = fp.compute_kernel(COMPUTE, crs, [K, N, int(write), nr, DT], [(c, c_rt) for c in cs], defs, fp32_dest=True,
                                 unpack_to_dest_fp32=tuple(copy))
-    cbs = [fp.cb_descriptor(i, dt, fp.TILE_BYTES[dt], n, crs) for i, dt, n in cb_table(K, N, nr, y_dtype, NS, YP)]
+    cbs = [fp.cb_descriptor(i, dt, fp.TILE_BYTES[dt], n, crs) for i, dt, n in cb_table(K, N, nr, y_dtype, NS, YP, SP, z is not None)]
     sems = [fp.semaphore_descriptor(0, crs), fp.semaphore_descriptor(1, crs)]
     desc = fp.program_descriptor([reader, writer, compute], cbs, sems)
-    io = [S] + ([y] if write else []) + [r[1] for r in reads] + ([Sn] if write else []) + outs
+    io = [S] + ([y] if write else []) + ([z] if z is not None else []) + [r[1] for r in reads] + ([Sn] if write else []) + outs
     fp.run_program(io, desc)
     for t in ([Sn] if write else []) + outs:
         t.update_tensor_topology(S.tensor_topology())
@@ -143,7 +177,8 @@ def run(S, *, y=None, ret=None, wr=None, reads=(), cores: int | None = None):
 
 def norm(x, nw_rep, cores: int | None = None):
     """bf16(rms(bf16(x)) * w) of an fp32 [1, 1, rows, D] (Ops.rms after an Ops.bf16 round trip, then Ops.bf16): the
-    one-stream read. nw_rep: `replicate_rows` of the weight."""
+    one-stream read. nw_rep: `replicate_rows` of the weight. x may be the gathered TP partials [tp, 1, rows, D] (rows <=
+    MAX_ROWS): x = x_0 + x_1 + ... first, ops.all_reduce's sum (N18)."""
     return run(x, reads=[((1.0,), nw_rep)], cores=cores)[1][0]
 
 

@@ -21,6 +21,7 @@ constexpr uint32_t cb_rh = 9;    // fp32 [1]: rsqrt statistic (column 0) hi
 constexpr uint32_t cb_rl = 10;   // fp32 [1]: lo
 constexpr uint32_t cb_rsf = 11;  // fp32 [1] copy: rsqrt statistic broadcast over the columns
 constexpr uint32_t cb_out = 12;  // bf16 [R*K]: normed reads
+constexpr uint32_t cb_z = 13;    // fp32 [K] copy: the replicated term added to every y part (N18 MoE routed fold)
 constexpr uint32_t max_reads = 2;
 constexpr uint32_t fp32_tile_bytes = 4096, bf16_tile_bytes = 2048, face_bytes_fp32 = 1024;
 }  // namespace resid

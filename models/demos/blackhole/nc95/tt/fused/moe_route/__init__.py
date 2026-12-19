@@ -15,6 +15,7 @@ uint32 row-major [1, 1, 1, 8] per device (`card_offsets`). Returns (w, ids uint1
 
 from __future__ import annotations
 
+import os
 import struct
 
 import torch
@@ -26,6 +27,9 @@ KDIR = "models/demos/blackhole/nc95/tt/fused/moe_route/kernels"
 READER, COMPUTE, WRITER = (f"{KDIR}/{n}.cpp" for n in ("reader", "compute", "writer"))
 FP32, U32 = ttnn.float32, ttnn.uint32
 MAX_ROWS = 16
+# N18: the top-k scan split between the writer (expert tiles [0, EH)) and the reader ([EH, ET)), merged on the writer
+# (bitwise the same top-k); SPLIT = the reader's share in tiles (0 = one scan on the writer, as before)
+SPLIT = int(os.environ.get("NC95_ROUTE_SPLIT", "8"))
 
 
 def f32bits(v: float) -> int:
@@ -58,22 +62,27 @@ def run(logits, bias_rep, card_off, *, k: int, e_local: int, scale: float):
     w = fp.allocate([1, 1, T, EA], FP32, ttnn.TILE_LAYOUT, mesh)
     ids = fp.allocate([1, 1, 1, S], ttnn.uint16, ttnn.ROW_MAJOR_LAYOUT, mesh)
     ws = fp.allocate([1, 1, S, 1], FP32, ttnn.TILE_LAYOUT, mesh)
+    sp = min(SPLIT, ET - 1) if SPLIT > 0 else 0
+    defs = [("ROUTE_EH", str(ET - sp)), ("ROUTE_T", str(T)), ("ROUTE_K", str(k))] if sp else []
     core = ttnn.CoreCoord(0, 0)
     crs = ttnn.CoreRangeSet([ttnn.CoreRange(core, core)])
     reader = fp.reader_kernel(READER, crs, [ET] + fp.accessor_args(logits) + fp.accessor_args(bias_rep),
-                              [(core, [logits.buffer_address(), bias_rep.buffer_address()])])
+                              [(core, [logits.buffer_address(), bias_rep.buffer_address()])], defines=defs)
     ids_bytes = (2 * S + 31) // 32 * 32
     w_cta = [T, ET, e_local, k, ids_bytes, WST]
     for t in (w, ids, ws, card_off):
         w_cta += fp.accessor_args(t)
     writer = fp.writer_kernel(WRITER, crs, w_cta, [(core, [w.buffer_address(), ids.buffer_address(),
-                                                          ws.buffer_address(), card_off.buffer_address()])])
-    compute = fp.compute_kernel(COMPUTE, crs, [T, ET], [(core, [f32bits(scale)])], fp32_dest=True,
+                                                          ws.buffer_address(), card_off.buffer_address()])],
+                              defines=defs)
+    compute = fp.compute_kernel(COMPUTE, crs, [T, ET], [(core, [f32bits(scale)])], defs, fp32_dest=True,
                                 unpack_to_dest_fp32=(0, 1, 2, 4, 9, 13, 14))
     tb = fp.TILE_BYTES[FP32]
     cbs = [fp.cb_descriptor(i, FP32, tb, n, crs) for i, n in
            ((0, ET), (1, ET), (2, ET), (3, ET), (4, 1), (5, ET), (6, 1), (7, 1), (8, 1), (9, 1), (11, WST), (13, ET), (14, ET))]
     cbs += [fp.cb_descriptor(10, U32, tb, 1, crs), fp.cb_descriptor(12, U32, tb, 1, crs)]
+    if sp:
+        cbs += [fp.cb_descriptor(15, FP32, tb, ET, crs), fp.cb_descriptor(16, U32, tb, 1, crs)]
     fp.run_program([logits, bias_rep, card_off, w, ids, ws], fp.program_descriptor([reader, writer, compute], cbs))
     for t in (w, ids, ws):
         t.update_tensor_topology(logits.tensor_topology())

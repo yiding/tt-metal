@@ -1,13 +1,15 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 //
-// nc95 fused MoE router tail, reader: the logits and bias tiles, the ones tile.
+// nc95 fused MoE router tail, reader: the logits and bias tiles, the ones tile; then (N18 split, ROUTE_EH < ET) the
+// top-k scan of expert tiles [EH, ET) of every row, its sorted lists to the writer (cb_rtop).
 // Compile-time args: 0 ET (expert tiles); TensorAccessorArgs of logits, bias. Runtime args: their addresses.
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/circular_buffer.h"
 #include "api/core_local_mem.h"
 #include "cbs.h"
+#include "topk_scan.h"
 
 using namespace mroute;
 
@@ -35,4 +37,17 @@ void kernel_main() {
     noc_async_read_barrier();
     CircularBuffer(cb_lg).push_back(ET);
     CircularBuffer(cb_bias).push_back(ET);
+#if defined(ROUTE_EH)
+    constexpr uint32_t EH = ROUTE_EH, T = ROUTE_T, KK = ROUTE_K;
+    if constexpr (EH < ET) {
+        CircularBuffer(cb_keys3).wait_front(ET);
+        CircularBuffer(cb_rtop).reserve_back(1);
+        uint32_t* rb = reinterpret_cast<uint32_t*>(CircularBuffer(cb_rtop).get_write_ptr());
+        topk_scan<T, KK>(reinterpret_cast<const uint32_t*>(CircularBuffer(cb_keys3).get_read_ptr()), EH, ET, rb,
+                         rb + T * KK);
+        asm volatile("" ::: "memory");
+        CircularBuffer(cb_rtop).push_back(1);
+        CircularBuffer(cb_keys3).pop_front(ET);
+    }
+#endif
 }

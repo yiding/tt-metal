@@ -51,9 +51,24 @@ constexpr uint32_t YP = RESID_YP;
 #ifndef RESID_ROWS
 #define RESID_ROWS 16
 #endif
-constexpr uint32_t ROWS = RESID_ROWS;  // live rows (N17: the row sums are row-position invariant for rows > 4)  // y = y_0 + y_1 + ... (ops.all_reduce's local sum, same order; fp32 exact add)
-static_assert(YP == 1 || do_write, "y parts");  // streams: 3 (the residual) or 1 (a plain norm; reads only)
+constexpr uint32_t ROWS = RESID_ROWS;  // live rows (N17: the row sums are row-position invariant for rows > 4)
+#ifndef RESID_SP
+#define RESID_SP 1
+#endif
+constexpr uint32_t SP = RESID_SP;  // one-stream reads of gathered partials: x = x_0 + x_1 + ... (N18; ops.all_reduce's order)
+#ifndef RESID_Z
+#define RESID_Z 0
+#endif
+constexpr bool has_z = RESID_Z != 0;  // y = sum_p (y_p + zs * z) (N18: MoE tail part_c + routed / tp, folded)
+// y = y_0 + y_1 + ... (ops.all_reduce's local sum, same order; fp32 exact add)
+static_assert(YP == 1 || do_write, "y parts");
+static_assert(SP == 1 || NS == 1, "S parts: one stream only");
+static_assert(!has_z || do_write, "z: a write");  // streams: 3 (the residual) or 1 (a plain norm; reads only)
 static_assert(NS == 3 || (NS == 1 && !do_write), "streams");
+#ifndef RESID_ZS
+#define RESID_ZS 0x3F000000u
+#endif
+constexpr uint32_t zs_bits = RESID_ZS;  // z's factor (1 / tp)
 constexpr uint32_t eps_bits = 0x3727C5AC;  // 1e-5f (ops.rms)
 static_assert(reads <= max_reads && K * 3 <= 64, "geometry");
 
@@ -98,10 +113,13 @@ void kernel_main() {
         for (uint32_t s = 0; s < NS; ++s) fr[r][s] = get_arg_val<uint32_t>(a++);
 
     compute_kernel_hw_startup(cb_s, cb_s, cb_sn);
-    CircularBuffer(cb_s).wait_front(NS * K);
+    CircularBuffer(cb_s).wait_front(NS * SP * K);
     uint32_t src = cb_s;
     if constexpr (do_write) {
         CircularBuffer(cb_y).wait_front(YP * K);
+        if constexpr (has_z) {
+            CircularBuffer(cb_z).wait_front(K);
+        }
         CircularBuffer(cb_sn).reserve_back(3 * K);
         pack_reconfig_data_format(cb_sn);
         for (uint32_t s = 0; s < 3; ++s) {
@@ -109,11 +127,29 @@ void kernel_main() {
                 tile_regs_acquire();
                 copy_in(cb_s, s * K + k, 0);
                 copy_in(cb_y, k, 1);
-                for (uint32_t p = 1; p < YP; ++p) {
-                    copy_tile(cb_y, p * K + k, 2);
+                if constexpr (has_z) {
+                    // y_p + zs * z per part (ttnn.multiply then ttnn.add on each card), then the parts in order
+                    copy_in(cb_z, k, 2);
+                    binop_with_scalar_tile_init();
+                    mul_unary_tile(2, zs_bits);
                     add_binary_tile_init();
                     add_binary_tile(1, 2, 1);
+                    reconfig_data_format_srca(cb_y);
                     copy_init(cb_y);
+                    for (uint32_t p = 1; p < YP; ++p) {
+                        copy_tile(cb_y, p * K + k, 3);
+                        add_binary_tile_init();
+                        add_binary_tile(3, 2, 3);
+                        add_binary_tile(1, 3, 1);
+                        copy_init(cb_y);
+                    }
+                } else {
+                    for (uint32_t p = 1; p < YP; ++p) {
+                        copy_tile(cb_y, p * K + k, 2);
+                        add_binary_tile_init();
+                        add_binary_tile(1, 2, 1);
+                        copy_init(cb_y);
+                    }
                 }
                 binop_with_scalar_tile_init();
                 mul_unary_tile(0, ret[s]);
@@ -128,6 +164,9 @@ void kernel_main() {
         }
         CircularBuffer(cb_sn).push_back(3 * K);
         CircularBuffer(cb_y).pop_front(YP * K);
+        if constexpr (has_z) {
+            CircularBuffer(cb_z).pop_front(K);
+        }
         CircularBuffer(cb_sn).wait_front(3 * K);
         src = cb_sn;
     }
@@ -151,6 +190,12 @@ void kernel_main() {
                 add_binary_tile(0, 2, 0);
             } else {
                 copy_in(src, k, 0);
+                for (uint32_t p = 1; p < SP; ++p) {
+                    copy_tile(src, p * K + k, 1);
+                    add_binary_tile_init();
+                    add_binary_tile(0, 1, 0);
+                    copy_init(src);
+                }
                 binop_with_scalar_tile_init();
                 mul_unary_tile(0, fr[r][0]);
             }
@@ -257,7 +302,7 @@ void kernel_main() {
     CircularBuffer(cb_mix).pop_front(reads * K);
     CircularBuffer(cb_nw).pop_front(reads * K);
     CircularBuffer(cb_one).pop_front(1);
-    CircularBuffer(cb_s).pop_front(NS * K);
+    CircularBuffer(cb_s).pop_front(NS * SP * K);
     if constexpr (do_write) {
         CircularBuffer(cb_sn).pop_front(3 * K);
     }

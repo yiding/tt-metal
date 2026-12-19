@@ -56,6 +56,10 @@ EXPERTS_FUSED = os.environ.get("NC95_MOE_EXPERTS_FUSED", "1") != "0"
 # read the interleaved layout): indexed calls of 9..16 rows run experts_idx in 8-row pieces (rows are independent),
 # indexed calls of 17..25 rows take the fused grouped path. 0 = interleaved (as before).
 BANKED = os.environ.get("NC95_XBANKED", "1") != "0"
+# N18: the MoE all-reduce adds folded into the neighbouring fused programs (same fp32 add order, bitwise): the latent
+# all-reduce's card sum into the latent norm (resid.norm of the gathered parts), and the tail's part_c + routed / tp
+# into the residual write (resid.ZParts). 0 = slice + add / multiply + add programs as before.
+AR_FOLD = os.environ.get("NC95_MOE_AR_FOLD", "1") != "0"
 
 
 def _relu2_bf16(ops, x, clamp):
@@ -426,7 +430,8 @@ class MoELayer:
                     if self._xsh is not None:
                         ttnn.deallocate(self._xsh)
                     self._xsh = None
-                acc = ops.all_reduce(self.experts_slots(lat, ids, w))
+                fold = AR_FOLD and SMALL_FUSED and ops.tp > 1  # the latent norm sums the gathered parts
+                acc = ops.all_reduce(self.experts_slots(lat, ids, w), parts=fold)
                 return self._tail(acc, xf, routing, return_routing, parts)
             routing, idx = self.route(xs, want_idx=True)
             lat = ops.linear(xs, self.down)
@@ -454,16 +459,22 @@ class MoELayer:
 
     def _tail(self, acc, xf, routing, return_routing, parts=False):
         ops = self.ops
-        if SMALL_FUSED and int(tuple(acc.shape)[-2]) <= FUSED_ROWS:
+        T = int(tuple(acc.shape)[-2])
+        if SMALL_FUSED and T <= FUSED_ROWS:
             from models.demos.blackhole.nc95.tt.fused import resid
 
-            routed = ops.linear(resid.norm(acc, self.lnorm_rep), self.up, dtype=ttnn.float32)  # bf16(rms(bf16(acc)))
+            # bf16(rms(bf16(acc))); acc may be the gathered parts [tp, 1, T, 768] (summed in card order inside)
+            routed = ops.linear(resid.norm(acc, self.lnorm_rep), self.up, dtype=ttnn.float32)
         else:
             acc = ops.f32(ops.bf16(acc))  # reference rounding point r(acc) before the latent norm
             routed = ops.linear(ops.rms(acc, self.lnorm), self.up, dtype=ttnn.float32)  # replicated
         sh = _relu2_bf16(ops, ops.linear(xf, self.sw1), self.d.relu2_clamp)
         part = ops.linear(sh, self.sw2, dtype=ttnn.float32)
-        if ops.tp > 1:
+        if ops.tp > 1 and parts and AR_FOLD and T <= FUSED_ROWS:
+            from models.demos.blackhole.nc95.tt.fused import resid
+
+            out = resid.ZParts(ops.all_reduce(part, parts=True), routed, 1.0 / ops.tp)  # summed in the residual write
+        elif ops.tp > 1:
             part = ttnn.add(part, ttnn.multiply(routed, 1.0 / ops.tp))
             out = ops.all_reduce(part, parts=parts)
         else:

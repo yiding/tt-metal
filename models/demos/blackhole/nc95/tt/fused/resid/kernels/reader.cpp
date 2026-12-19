@@ -4,8 +4,8 @@
 // nc95 fused residual-stream program, reader: this core's K hidden tiles of the 3 streams, of the written block output
 // (a write) and of each read's norm weight (rows replicated); the ones tile; then, per read, waits until all N cores
 // have delivered their partial (semaphore r) and hands the gathered tiles to compute.
-// Compile-time args: 0 K, 1 N, 2 write, 3 reads, 4 D tiles, 5 y page bytes; TensorAccessorArgs of S, y, nw0, nw1.
-// Runtime args: addresses of S, y, nw0, nw1; first hidden tile k0; semaphore ids of reads 0, 1.
+// Compile-time args: 0 K, 1 N, 2 write, 3 reads, 4 D tiles, 5 y page bytes; TensorAccessorArgs of S, y, nw0, nw1, z.
+// Runtime args: addresses of S, y, nw0, nw1; first hidden tile k0; semaphore ids of reads 0, 1; address of z.
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/circular_buffer.h"
@@ -30,6 +30,14 @@ constexpr uint32_t NS = RESID_NS;
 #define RESID_YP 1
 #endif
 constexpr uint32_t YP = RESID_YP;  // y parts: the TP cards' gathered partials [YP, 1, rows, D] (summed in order)
+#ifndef RESID_SP
+#define RESID_SP 1
+#endif
+constexpr uint32_t SP = RESID_SP;  // S parts (one stream only): gathered partials [SP, 1, rows, D] summed in order (N18)
+#ifndef RESID_Z
+#define RESID_Z 0
+#endif
+constexpr bool has_z = RESID_Z != 0;  // a write's replicated term z [1, 1, rows, D] fp32 (N18)
 }  // namespace
 
 void kernel_main() {
@@ -40,6 +48,8 @@ void kernel_main() {
     a += 2;
     const uint32_t k0 = get_arg_val<uint32_t>(a++);
     const uint32_t sem[2] = {get_arg_val<uint32_t>(a), get_arg_val<uint32_t>(a + 1)};
+    a += 2;
+    const uint32_t z_addr = get_arg_val<uint32_t>(a++);
 
     constexpr auto s_args = TensorAccessorArgs<6>();
     constexpr auto y_args = TensorAccessorArgs<s_args.next_compile_time_args_offset()>();
@@ -49,10 +59,12 @@ void kernel_main() {
     const auto Y = TensorAccessor(y_args, y_addr);
     const auto NW0 = TensorAccessor(n0_args, nw_addr[0]);
     const auto NW1 = TensorAccessor(n1_args, nw_addr[1]);
+    constexpr auto z_args = TensorAccessorArgs<n1_args.next_compile_time_args_offset()>();
+    const auto Z = TensorAccessor(z_args, z_addr);
 
-    CircularBuffer(cb_s).reserve_back(NS * K);
+    CircularBuffer(cb_s).reserve_back(NS * SP * K);
     const uint32_t ls = CircularBuffer(cb_s).get_write_ptr();
-    for (uint32_t s = 0; s < NS; ++s) {
+    for (uint32_t s = 0; s < NS * SP; ++s) {
         for (uint32_t k = 0; k < K; ++k) {
             noc_async_read(S.get_noc_addr(s * DT + k0 + k), ls + (s * K + k) * fp32_tile_bytes, fp32_tile_bytes);
         }
@@ -63,6 +75,13 @@ void kernel_main() {
         for (uint32_t p = 0; p < YP; ++p) {
             for (uint32_t k = 0; k < K; ++k) {
                 noc_async_read(Y.get_noc_addr(p * DT + k0 + k), ly + (p * K + k) * y_bytes, y_bytes);
+            }
+        }
+        if constexpr (has_z) {
+            CircularBuffer(cb_z).reserve_back(K);
+            const uint32_t lz = CircularBuffer(cb_z).get_write_ptr();
+            for (uint32_t k = 0; k < K; ++k) {
+                noc_async_read(Z.get_noc_addr(k0 + k), lz + k * fp32_tile_bytes, fp32_tile_bytes);
             }
         }
     }
@@ -83,9 +102,12 @@ void kernel_main() {
         CircularBuffer(cb_one).push_back(1);
     }
     noc_async_read_barrier();
-    CircularBuffer(cb_s).push_back(NS * K);
+    CircularBuffer(cb_s).push_back(NS * SP * K);
     if constexpr (do_write) {
         CircularBuffer(cb_y).push_back(YP * K);
+        if constexpr (has_z) {
+            CircularBuffer(cb_z).push_back(K);
+        }
     }
     if constexpr (reads > 0) {
         CircularBuffer(cb_nw).push_back(reads * K);

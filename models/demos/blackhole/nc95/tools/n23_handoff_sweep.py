@@ -40,6 +40,7 @@ def main():
     ap.add_argument("--state", action="store_true")
     ap.add_argument("--ps", type=int, nargs="*", default=None, help="explicit P list (overrides --p0/--p1/--extra)")
     ap.add_argument("--residues", type=int, nargs="*", default=None, help="keep only P with P %% 32 in these")
+    ap.add_argument("--save-rows", help="torch file: {(src, P): {'dec', 'pre', 'toks'}} for the CPU comparison")
     ap.add_argument("--leak", type=int, default=0, help="only: prefill(src[:P]) for this many distinct P (L1_SMALL check)")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
@@ -118,6 +119,7 @@ def main():
             out["leak_ok"] = a.leak
             return
 
+        saved = {}
         for sname, src in srcs.items():
           for P in Ps:
             if P + 1 > len(src):
@@ -142,6 +144,8 @@ def main():
             r = {"src": sname, "P": P, "P_mod32": P % 32, "mask": mask_info, "kl_pre_dec": float((lp.exp() * (lp - ld)).sum()),
                  "tv_filtered": 0.5 * float((law(p) - law(d)).abs().sum()), "max_abs": float((p - d).abs().max()),
                  "rms": float((p - d).pow(2).mean().sqrt()), "argmax_same": int(p.argmax()) == int(d.argmax())}
+            if a.save_rows:
+                saved[(sname, P)] = {"dec": d.float(), "pre": p.float(), "toks": src[: P + 1]}
             if a.state:
                 r["state"] = state_cmp(src, P)
             out["rows"].append(r)
@@ -150,6 +154,8 @@ def main():
                                                                                      "kv_last_row_max", "kv_prev_rows_max",
                                                                                      "pad_absmax", "pad_absmax_m1_decode")}}
                               if a.state else {})), flush=True)
+        if a.save_rows:
+            torch.save(saved, a.save_rows)
     finally:
         R.close_mesh(mesh)
     out["wall_s"], out["load_end"] = time.time() - t_all, load_avg()

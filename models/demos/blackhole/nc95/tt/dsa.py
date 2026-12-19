@@ -37,6 +37,8 @@ SELECT = os.environ.get("NC95_DSA_SELECT", "1") != "0"
 # composed chain of `attend_selected`) instead of sparse_sdpa (whose running max / sum / output are bf16 CBs: ~2% rel
 # output error on the simulator vs fp32, against ~0.2% for one bf16 rounding).
 PREFILL_SELECT = int(os.environ.get("NC95_DSA_PREFILL_SELECT", "1"))
+# N11: decode / verify cache writes (DevPos rows) as one fused program for k, v and ik (tt/fused/kv_write; exact)
+KV_WRITE_FUSED = os.environ.get("NC95_KV_WRITE_FUSED", "1") != "0"
 PREFILL_GATHER_ROWS = int(os.environ.get("NC95_DSA_PREFILL_GATHER_ROWS", "64"))  # rows per gather (2 MB of K+V per row)
 PREFILL_SCORE_MB = int(os.environ.get("NC95_DSA_PREFILL_SCORE_MB", "128"))  # bf16 score block bound (rows x keys x 2)
 PREFILL_TOPK_SPLITS = int(os.environ.get("NC95_DSA_PREFILL_TOPK_SPLITS", "0"))  # topk num_row_splits (0 = off)
@@ -107,6 +109,11 @@ class DSALayer:
         """pos: int (prefill chunk at a tile-aligned start, or one row via update_cache) or DevPos (rows at the
         device-side positions, one paged_update_cache per row; trace-safe)."""
         T = int(tuple(k.shape)[-2])
+        if isinstance(pos, DevPos) and KV_WRITE_FUSED:
+            from models.demos.blackhole.nc95.tt.fused import kv_write
+
+            kv_write.run([(k, st["k"]), (v, st["v"]), (ki, st["ik"])], pos.i32[0])
+            return
         if isinstance(pos, DevPos):
             for name, x in (("k", k), ("v", v), ("ik", ki)):
                 w = int(tuple(x.shape)[-1])

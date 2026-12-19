@@ -33,6 +33,8 @@ from models.demos.blackhole.nc95.tt.runtime import trace_mb
 MIN_BUCKET = int(os.environ.get("NC95_MIN_BUCKET", "256"))
 DEBUG = os.environ.get("NC95_DEBUG") == "1"
 # N11: speculative draft depth (verify rows = depth + 1); N10 model: depth 2 beats 3 at the current per-row verify cost
+# N11: the commit of all GDP states as one fused program (tt/fused/gdp_commit; exact)
+COMMIT_FUSED = os.environ.get("NC95_COMMIT_FUSED", "1") != "0"
 SPEC_DEPTH = int(os.environ.get("NC95_SPEC_DEPTH", "3"))
 
 
@@ -198,6 +200,12 @@ class SpecDecoder:
         return self.m.head_top1(g, self.m.vocab_ar)
 
     def _commit_all(self, a, full=False):
+        if COMMIT_FUSED and all(s.get("fused") for s in self.gdp):
+            if a < self.R - 1 or full:  # all rows accepted: the verify already left that state
+                from models.demos.blackhole.nc95.tt.fused import gdp_commit
+
+                gdp_commit.run(self.gdp, a)
+            return None
         for s in self.gdp:
             self._commit(s, a, full)
         return None

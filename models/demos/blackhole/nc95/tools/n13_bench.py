@@ -40,6 +40,7 @@ def summarize(results, log):
             "paired_tok_s": sum(x["emitted"] for x in pr) / (sum(x["ms"] for x in pr) / 1e3) if pr else None,
             "mean_accepted": sum(x["emitted"] - 1 for x in st) / max(1, len(st)),
             "gen": s["gen"],
+            "emitted": [x["emitted"] for x in st],  # per step (N22: acceptance identity)
         }
     pb = [r for r in log if r["mode"] == "B" and not r["eager"]]
     p1 = [r for r in log if r["mode"] == "1" and not r["eager"]]

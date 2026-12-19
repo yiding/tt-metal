@@ -37,6 +37,7 @@ from models.demos.blackhole.nc95.tt.decode import (
     COMMIT_FUSED,
     DEBUG,
     SPEC_DEPTH,
+    SPEC_DEV,
     Decoder,
     SpecDecoder,
     _Host,
@@ -68,8 +69,7 @@ class LaneInputs:
         """x_rows: torch [B*R, D] fp32 embedded rows (lane-major) or None; pos0s: lane l's rows at pos0s[l].."""
         rep, R = self._rep, self.rows
         if x_rows is not None:
-            ttnn.copy_host_to_device_tensor(ttnn.from_torch(x_rows.float().reshape(1, 1, self.B * R, -1).contiguous(),
-                                                            dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=rep), self.x)
+            self.set_x(x_rows)
         for l, p0 in enumerate(pos0s):
             p = torch.arange(p0, p0 + R, dtype=torch.float32).view(1, 1, R, 1)
             ttnn.copy_host_to_device_tensor(ttnn.from_torch(p, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=rep),
@@ -77,6 +77,11 @@ class LaneInputs:
             for r in range(R):
                 ttnn.copy_host_to_device_tensor(ttnn.from_torch(torch.tensor([p0 + r], dtype=torch.int32), dtype=ttnn.int32,
                                                                 mesh_mapper=rep), self.pos_i[l][r])
+
+    def set_x(self, x_rows: torch.Tensor):
+        ttnn.copy_host_to_device_tensor(ttnn.from_torch(x_rows.float().reshape(1, 1, self.B * self.rows, -1).contiguous(),
+                                                        dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self._rep),
+                                        self.x)
 
     def lanepos(self, key_ar, Sps) -> LanePos:
         dps = []
@@ -196,10 +201,31 @@ class LaneSpecDecoder(_Traced):
         self.onehot = [z((1, 1, B * R, 1), ttnn.float32) for _ in range(B)]  # lane l: 1 at row l*R + a_l
         self._rep = rep
         self.key_ar = m.key_arange(self.smax)
+        self.dev = SPEC_DEV and COMMIT_FUSED and all(s.get("fused") for g in self.gdp for s in g)
+        self.ctl, self._dev_next = None, None
+        if self.dev:  # N22 device accept (tt/decode.SPEC_DEV)
+            from models.demos.blackhole.nc95.tt.fused.spec_ctl import Ctl
+
+            self.din.pos_f, self.din.pos_i = self.vin.pos_f, self.vin.pos_i  # draft rows at the verify positions
+            self.ctl = Ctl(m.mesh, B, R, depth, [self.vin.pos_i[l][0] for l in range(B)], self.onehot, self.cin.pos_f,
+                           [self.cin.pos_i[l][0] for l in range(B)])
         self._setup(m)
         self.stats = {"steps": 0, "accepted": [], "verify_ms": [], "commit_ms": [], "draft_ms": [], "chain_ms": []}
 
     # ------------------------------------------------------------------------------------------- traced units
+    def _verify_dev(self, Sps):
+        from models.demos.blackhole.nc95.tt.fused import gdp_commit
+
+        self.ctl.accept(self._verify(Sps))
+        for l in range(self.B):  # one program per lane (a lane's states fill most of the grid)
+            gdp_commit.run(self.gdp[l], [l] * len(self.gdp[l]), abuf=self.ctl.abuf)
+
+    def _draft_dev(self, Sps):
+        self.ctl.pick(self._draft(Sps), bump=False)
+
+    def _chain_dev(self, Sps):
+        self.ctl.pick(self._chain(Sps), bump=True)
+
     def _verify(self, Sps):
         h = self.m.forward_x(self.vin.x, self.states, self.vin.lanepos(self.key_ar, Sps))
         ttnn.copy(h, self.Hv)
@@ -248,9 +274,55 @@ class LaneSpecDecoder(_Traced):
                 outs[l].append(toks[l])
         return outs
 
+    def _step_dev(self, t0s, drafts, ps):
+        """step() with the device accept (N22, as SpecDecoder._step_dev per lane)."""
+        m, k, B, R, ctl = self.m, self.k, self.B, self.R, self.ctl
+        ts = time.time()
+        drafts = [[int(d) for d in dl] for dl in drafts]
+        rows = []
+        for l in range(B):
+            rows += [int(t0s[l])] + drafts[l]
+        self.vin.set(m.emb[torch.tensor(rows)].float(), ps)
+        if self._dev_next != (tuple(int(t) for t in t0s), tuple(tuple(d) for d in drafts)):
+            ctl.set_drafts(drafts)
+        Sps = tuple(bucket(p + R, self.smax) for p in ps)
+        self._enter(Sps)
+        self._exec(("verify", Sps), lambda: self._verify_dev(Sps))
+        rec = ctl.read()
+        tg, acc = ctl.tgt(rec), ctl.acc(rec)
+        for l in range(B):
+            ah = 0
+            while ah < k and drafts[l][ah] == tg[l][ah]:
+                ah += 1
+            assert acc[l] == ah, ("spec_ctl accept", l, acc, ah, tg, drafts)
+        t1 = time.time()
+        self.din.set_x(m.emb[torch.tensor([t for l in range(B) for t in tg[l]])].float())
+        self._exec(("draft", Sps), lambda: self._draft_dev(Sps))
+        nxt = ctl.picked(ctl.read(), 1)
+        t2 = time.time()
+        for j in range(k - 1):
+            self.cin.set_x(m.emb[torch.tensor([nxt[l][-1] for l in range(B)])].float())
+            self._exec(("chain", Sps), lambda: self._chain_dev(Sps))
+            pk = ctl.picked(ctl.read(), j + 2)
+            for l in range(B):
+                nxt[l].append(pk[l][j + 1])
+        t3 = time.time()
+        self.warm = True
+        self._dev_next = (tuple(int(tg[l][acc[l]]) for l in range(B)), tuple(tuple(d) for d in nxt))
+        s = self.stats
+        s["steps"] += 1
+        s["accepted"].append(acc)
+        s["verify_ms"].append(1e3 * (t1 - ts))
+        s["commit_ms"].append(0.0)
+        s["draft_ms"].append(1e3 * (t2 - t1))
+        s["chain_ms"].append(1e3 * (t3 - t2))
+        return [tg[l][: acc[l] + 1] for l in range(B)], nxt
+
     def step(self, t0s, drafts, ps):
         """One speculative step of every lane: t0s[l] the last emitted token, drafts[l] its k drafts, ps[l] its
         position. Returns (emitted tokens per lane, next drafts per lane)."""
+        if self.dev:
+            return self._step_dev(t0s, drafts, ps)
         m, k, B, R = self.m, self.k, self.B, self.R
         ts = time.time()
         rows = []

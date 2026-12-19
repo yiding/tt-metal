@@ -37,6 +37,11 @@ COMMIT_FUSED = os.environ.get("NC95_COMMIT_FUSED", "1") != "0"
 # N11: speculative draft depth (verify rows = depth + 1). Default 2 (N11 bench: +5.1% geomean steady-state tok/s vs 3,
 # -0.9..+12.7% per prompt); revisit as the per-row verify cost falls (depth 3 wins once a verify row is cheap).
 SPEC_DEPTH = int(os.environ.get("NC95_SPEC_DEPTH", "2"))
+# N22: device-side accept. The verify trace also picks the target tokens, counts the accepted drafts, commits the GDP
+# states from that device row and writes the draft one-hot and the chain positions (tt/fused/spec_ctl); the draft and
+# chain traces record their tokens on the device. The host reads one record per unit and writes only embedded rows.
+# "0" = the host accept (one-hot / position writes, commit trace per accepted row).
+SPEC_DEV = os.environ.get("NC95_SPEC_DEV", "1") != "0"
 
 
 def bucket(nkeys: int, smax: int) -> int:
@@ -61,17 +66,29 @@ class StepInputs:
                       for _ in range(rows)]
         self._rep = rep
 
-    def set(self, x_rows: torch.Tensor | None, pos0: int):
-        """x_rows: torch [rows, D] (fp32 embedded rows) or None (x written on the device); positions pos0.."""
+    def set(self, x_rows: torch.Tensor | None, pos0: int | None):
+        """x_rows: torch [rows, D] (fp32 embedded rows) or None (x written on the device); positions pos0.. (None:
+        positions unchanged)"""
         rep = self._rep
         if x_rows is not None:
-            ttnn.copy_host_to_device_tensor(ttnn.from_torch(x_rows.float().reshape(1, 1, self.rows, -1).contiguous(),
-                                                            dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=rep), self.x)
+            self.set_x(x_rows)
+        if pos0 is None:
+            return
         p = torch.arange(pos0, pos0 + self.rows, dtype=torch.float32).view(1, 1, self.rows, 1)
         ttnn.copy_host_to_device_tensor(ttnn.from_torch(p, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=rep), self.pos_f)
         for r in range(self.rows):
             ttnn.copy_host_to_device_tensor(ttnn.from_torch(torch.tensor([pos0 + r], dtype=torch.int32), dtype=ttnn.int32,
                                                             mesh_mapper=rep), self.pos_i[r])
+
+    def set_x(self, x_rows: torch.Tensor):
+        ttnn.copy_host_to_device_tensor(ttnn.from_torch(x_rows.float().reshape(1, 1, self.rows, -1).contiguous(),
+                                                        dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self._rep),
+                                        self.x)
+
+    def share_pos(self, other: "StepInputs"):
+        """use `other`'s position tensors (the draft rows sit at the verify's positions)"""
+        assert other.rows == self.rows
+        self.pos_f, self.pos_i = other.pos_f, other.pos_i
 
     def devpos(self, key_ar, Sp: int) -> DevPos:
         ar = key_ar if Sp == int(tuple(key_ar.shape)[-1]) else ttnn.slice(key_ar, [0, 0, 0, 0], [1, 1, 1, Sp])
@@ -174,6 +191,13 @@ class SpecDecoder:
         self.onehot = z((1, 1, R, 1), ttnn.float32)
         self._rep = rep
         self.key_ar = m.key_arange(self.smax)
+        self.dev = SPEC_DEV and COMMIT_FUSED and all(s.get("fused") for s in self.gdp)
+        self.ctl, self._dev_next = None, None
+        if self.dev:  # N22 device accept (module SPEC_DEV)
+            from models.demos.blackhole.nc95.tt.fused.spec_ctl import Ctl
+
+            self.din.share_pos(self.vin)
+            self.ctl = Ctl(m.mesh, 1, R, depth, [self.vin.pos_i[0]], [self.onehot], [self.cin.pos_f], [self.cin.pos_i[0]])
         self.traces = {}
         self.capture_s = {}
         self.trace_mb = {}
@@ -199,6 +223,19 @@ class SpecDecoder:
         g = self.m.mtp_x(self.cin.x, self.Hc, self.st, self.cin.devpos(self.key_ar, Sp))
         ttnn.copy(g, self.Hc)
         return self.m.head_top1(g, self.m.vocab_ar)
+
+    # N22 device-accept units: no output tensor; the host reads ctl.rec
+    def _verify_dev(self, Sp):
+        from models.demos.blackhole.nc95.tt.fused import gdp_commit
+
+        self.ctl.accept(self._verify(Sp))
+        gdp_commit.run(self.gdp, [0] * len(self.gdp), abuf=self.ctl.abuf)
+
+    def _draft_dev(self, Sp):
+        self.ctl.pick(self._draft(Sp), bump=False)
+
+    def _chain_dev(self, Sp):
+        self.ctl.pick(self._chain(Sp), bump=True)
 
     def _commit_all(self, a, full=False):
         if COMMIT_FUSED and all(s.get("fused") for s in self.gdp):
@@ -265,12 +302,15 @@ class SpecDecoder:
         for j in range(self.k - 1):
             self.cin.set(m.emb[torch.tensor([tok])].float(), p0 + j)
             Sp = self.cur
-            tok = int(self._tokens(self._exec(("chain", Sp), lambda: self._chain(Sp)))[0])
+            key = ("chain_h" if self.dev else "chain", Sp)  # (start(); the device-accept chain unit is "chain")
+            tok = int(self._tokens(self._exec(key, lambda: self._chain(Sp)))[0])
             out.append(tok)
         return out
 
     def step(self, t0, drafts, p):
         """One speculative step; returns (emitted tokens, next drafts)."""
+        if self.dev:
+            return self._step_dev(t0, drafts, p)
         m, k = self.m, self.k
         ts = time.time()
         rows = [t0] + list(drafts)
@@ -307,6 +347,47 @@ class SpecDecoder:
         s["commit_ms"].append(1e3 * (t2 - t1))
         s["draft_ms"].append(1e3 * (t3 - t2))
         s["chain_ms"].append(1e3 * (t4 - t3))
+        return tgt[: a + 1], nxt
+
+    def _step_dev(self, t0, drafts, p):
+        """step() with the device accept (N22): verify (+ accept + commit), draft and chain units; one record read
+        after each, the host writes only the embedded rows."""
+        m, k, R, ctl = self.m, self.k, self.R, self.ctl
+        ts = time.time()
+        drafts = [int(d) for d in drafts]
+        self.vin.set(m.emb[torch.tensor([t0] + drafts)].float(), p)
+        if self._dev_next != (int(t0), tuple(drafts)):  # the device's drafts are not this step's (start / other decoder)
+            ctl.set_drafts([drafts])
+        Sp = bucket(p + R, self.smax)
+        self._enter(Sp)
+        self._exec(("verify", Sp), lambda: self._verify_dev(Sp))
+        rec = ctl.read()
+        tgt, a = ctl.tgt(rec)[0], ctl.acc(rec)[0]
+        ah = 0
+        while ah < k and drafts[ah] == tgt[ah]:
+            ah += 1
+        assert a == ah, ("spec_ctl accept", a, ah, tgt, drafts)
+        t1 = time.time()
+        self.din.set_x(m.emb[torch.tensor(tgt)].float())
+        self._exec(("draft", Sp), lambda: self._draft_dev(Sp))
+        tok = int(ctl.picked(ctl.read(), 1)[0][0])
+        nxt = [tok]
+        t2 = time.time()
+        for j in range(k - 1):
+            self.cin.set_x(m.emb[torch.tensor([tok])].float())
+            self._exec(("chain", Sp), lambda: self._chain_dev(Sp))
+            tok = int(ctl.picked(ctl.read(), j + 2)[0][j + 1])
+            nxt.append(tok)
+        t3 = time.time()
+        self.warm = True
+        self._dev_next = (int(tgt[a]), tuple(nxt))
+        s = self.stats
+        s["steps"] += 1
+        s["accepted"].append(a)
+        s["verify_ms"].append(1e3 * (t1 - ts))
+        s["commit_ms"].append(0.0)
+        s["draft_ms"].append(1e3 * (t2 - t1))
+        s["chain_ms"].append(1e3 * (t3 - t2))
         return tgt[: a + 1], nxt
 
     def release(self):

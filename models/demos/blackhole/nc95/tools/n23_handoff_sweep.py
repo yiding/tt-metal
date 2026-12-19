@@ -38,6 +38,9 @@ def main():
     ap.add_argument("--step", type=int, default=1)
     ap.add_argument("--extra", type=int, nargs="*", default=[2100, 2500, 3001, 3555], help="more P (select path > 2048)")
     ap.add_argument("--state", action="store_true")
+    ap.add_argument("--ps", type=int, nargs="*", default=None, help="explicit P list (overrides --p0/--p1/--extra)")
+    ap.add_argument("--residues", type=int, nargs="*", default=None, help="keep only P with P %% 32 in these")
+    ap.add_argument("--leak", type=int, default=0, help="only: prefill(src[:P]) for this many distinct P (L1_SMALL check)")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     srcs = {}
@@ -45,7 +48,10 @@ def main():
         kind, cid = sname.split(":")
         path = "/data/q38fn-ws/validation/nc95-n22/bench_prompts.json" if kind == "bench" else "/data/q38fn-ws/validation/nc95-n0/n1/corpus.json"
         srcs[sname] = [int(t) for t in {c["id"]: c for c in json.load(open(path))}[cid]["tokens"]]
-    Ps = list(range(a.p0, a.p1 + 1, a.step)) + list(a.extra)
+    Ps = list(range(a.p0, a.p1 + 1, a.step))
+    if a.residues is not None:
+        Ps = [P for P in Ps if P % 32 in a.residues]
+    Ps = (Ps + list(a.extra)) if a.ps is None else list(a.ps)
     out = {"args": vars(a), "load_start": load_avg(), "rows": []}
     mesh = R.open_mesh(2)
     import ttnn
@@ -88,17 +94,29 @@ def main():
                 (sa, wa), (sb, wb) = A[0][bi], B[0][bi]
                 gd[bi] = {"S_max": float((sa - sb).abs().max()), "S_rel": float((sa - sb).norm() / max(sa.norm(), 1e-30)),
                           "win_max": float((wa - wb).abs().max()), "win_rel": float((wa - wb).norm() / max(wa.norm(), 1e-30))}
-            kd, pad = {}, {}
+            kd, pad, padb = {}, {}, {}
             for bi in A[1]:
                 kd[bi] = {k: [round(float(x), 4) for x in (A[1][bi][k][:8] - B[1][bi][k][:8]).abs().max(-1).values] for k in ("k", "v", "ik")}
                 pad[bi] = {k: [round(float(x), 4) for x in A[1][bi][k][8:].abs().max(-1).values] for k in ("k", "v", "ik")}
+                padb[bi] = {k: [round(float(x), 4) for x in B[1][bi][k][8:].abs().max(-1).values] for k in ("k", "v", "ik")}
             worst = max(gd.values(), key=lambda x: x["S_rel"]) if gd else {}
             return {"gdp_S_rel_max": max(x["S_rel"] for x in gd.values()), "gdp_win_rel_max": max(x["win_rel"] for x in gd.values()),
                     "gdp_S_rel_first": next(iter(gd.values()))["S_rel"], "gdp": gd, "kv_rows_maxdiff": kd,
                     "kv_last_row_max": max(max(v[k][-1] for k in v) for v in kd.values()),
                     "kv_prev_rows_max": max(max(max(v[k][:-1]) for k in v) for v in kd.values()), "worst_gdp": worst,
                     "pad_rows_absmax_after_prefill": pad,  # rows P..P+7 of K / V / index keys after prefill(src[:P])
-                    "pad_absmax": max(max(max(v[k]) for k in v) for v in pad.values())}
+                    "pad_rows_absmax_after_prefill_m1_decode": padb,  # the same rows after prefill(src[:P-1]) + decode
+                    "pad_absmax": max(max(max(v[k]) for k in v) for v in pad.values()),
+                    "pad_absmax_m1_decode": max(max(max(v[k]) for k in v) for v in padb.values())}
+
+        if a.leak:
+            src = next(iter(srcs.values()))
+            for i, P in enumerate(range(a.p0, a.p0 + a.leak)):
+                m.reset_state(st)
+                m.prefill(src[:P], st, mtp=False)
+                print(json.dumps({"leak_prefill": i + 1, "P": P}), flush=True)
+            out["leak_ok"] = a.leak
+            return
 
         for sname, src in srcs.items():
           for P in Ps:
@@ -107,7 +125,11 @@ def main():
             m.reset_state(st)
             m.prefill(src[:P], st, mtp=False)
             od.inp.set(m.emb[torch.tensor([src[P]])].float(), P)
-            o, _ = od._run(bucket(P + 1, od.smax), "h")
+            Sp = bucket(P + 1, od.smax)
+            mk = host(od.inp.devpos(od.key_ar, Sp).mask).reshape(-1)[:Sp]
+            mask_info = {"Sp": Sp, "valid_keys": int((mk == 0).sum()), "last_valid": int((mk == 0).nonzero().max()),
+                         "nonfinite_other": int((~torch.isfinite(mk)).sum())}
+            o, _ = od._run(Sp, "h")
             d = R.to_host(o, mesh, dim=-1).reshape(-1).double()
             ttnn.deallocate(o)
             m.reset_state(st)
@@ -117,7 +139,7 @@ def main():
                     p = m.logits(ttnn.slice(h, [0, 0, P - c0, 0], [1, 1, P - c0 + 1, m.d.dim])).reshape(-1).double()
                 ttnn.deallocate(h)
             lp, ld = p.log_softmax(-1), d.log_softmax(-1)
-            r = {"src": sname, "P": P, "P_mod32": P % 32, "kl_pre_dec": float((lp.exp() * (lp - ld)).sum()),
+            r = {"src": sname, "P": P, "P_mod32": P % 32, "mask": mask_info, "kl_pre_dec": float((lp.exp() * (lp - ld)).sum()),
                  "tv_filtered": 0.5 * float((law(p) - law(d)).abs().sum()), "max_abs": float((p - d).abs().max()),
                  "rms": float((p - d).pow(2).mean().sqrt()), "argmax_same": int(p.argmax()) == int(d.argmax())}
             if a.state:
@@ -126,7 +148,7 @@ def main():
             print(json.dumps({k: v for k, v in r.items() if k != "state"} |
                              ({"state": {k: v for k, v in r["state"].items() if k in ("gdp_S_rel_max", "gdp_win_rel_max",
                                                                                      "kv_last_row_max", "kv_prev_rows_max",
-                                                                                     "pad_absmax")}}
+                                                                                     "pad_absmax", "pad_absmax_m1_decode")}}
                               if a.state else {})), flush=True)
     finally:
         R.close_mesh(mesh)

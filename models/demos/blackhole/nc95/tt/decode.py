@@ -32,6 +32,8 @@ from models.demos.blackhole.nc95.tt.runtime import trace_mb
 
 MIN_BUCKET = int(os.environ.get("NC95_MIN_BUCKET", "256"))
 DEBUG = os.environ.get("NC95_DEBUG") == "1"
+# N11: speculative draft depth (verify rows = depth + 1); N10 model: depth 2 beats 3 at the current per-row verify cost
+SPEC_DEPTH = int(os.environ.get("NC95_SPEC_DEPTH", "3"))
 
 
 def bucket(nkeys: int, smax: int) -> int:
@@ -143,9 +145,10 @@ class SpecDecoder:
     Emits a+1 tokens per step. The target KV rows past p+a are stale until the next verify overwrites them (masked).
     """
 
-    def __init__(self, m, st, depth: int = 3, use_trace: bool = True):
+    def __init__(self, m, st, depth: int | None = None, use_trace: bool = True):
         from models.demos.blackhole.nc95.tt.gdp import GDPLayer
 
+        depth = SPEC_DEPTH if depth is None else depth
         self.m, self.st, self.k, self.use_trace = m, st, depth, use_trace
         R = depth + 1
         self.R = R

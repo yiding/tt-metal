@@ -21,7 +21,7 @@ constexpr uint32_t R = get_compile_time_arg_val(3);
 constexpr uint32_t K = get_compile_time_arg_val(4);
 constexpr uint32_t batch = get_compile_time_arg_val(5);
 constexpr uint32_t V = MODE == 0 ? T : 2 * B;
-constexpr uint32_t cb_lg = 0, cb_rd = 4;
+constexpr uint32_t cb_lg = 0, cb_rd = 5;  // (cb 4 is the writer's scratch)
 constexpr uint32_t row_bytes = 64, face_bytes = 1024, page = V * 2 * row_bytes;
 }  // namespace
 

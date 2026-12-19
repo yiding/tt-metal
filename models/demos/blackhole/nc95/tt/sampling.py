@@ -314,28 +314,36 @@ def accept_test(u32: int, Wp_d: int, Sp: int, Wq_d: int | None, Sq: int | None) 
 
 
 def spec_mirror(Wps: list[np.ndarray], Wqs: list[np.ndarray | None], drafts: list[int], seed: int, p: int, tp: int,
-                cores: int):
-    """the device speculative step of one lane on full-vocabulary weights: verify rows r = 0..k (row r decides the
-    token at position p + r + 1), draft laws Wqs[r] for drafts[r] (None: point mass). Returns (emitted, a)."""
+                cores: int, lane: int = 0):
+    """the device speculative step of lane `lane` on full-vocabulary weights: verify rows r = 0..k (row r decides the
+    token at position p + r + 1; tile row lane*R + r), draft laws Wqs[r] for drafts[r] (None: point mass). Returns
+    (emitted, a)."""
     k = len(drafts)
+    base = lane * (k + 1)
     a = 0
     while a < k:
         d = drafts[a]
         Sp = int(Wps[a].sum())
         q = Wqs[a]
-        ok = accept_test(hash32(seed, p + a + 1, tag(DOM_ACC, a)), int(Wps[a][d]), Sp,
+        ok = accept_test(hash32(seed, p + a + 1, tag(DOM_ACC, base + a)), int(Wps[a][d]), Sp,
                          None if q is None else int(q[d]), None if q is None else int(q.sum()))
         if not ok:
             break
         a += 1
     if a == k:
-        t, _, _ = sample_mirror(Wps[k], seed, p + k + 1, k, tp, cores, "tgt")
+        t, _, _ = sample_mirror(Wps[k], seed, p + k + 1, base + k, tp, cores, "tgt")
     else:
         Sp = int(Wps[a].sum())
         q = Wqs[a]
         Rw = residual_weights(Wps[a], q, Sp, 0 if q is None else int(q.sum()), drafts[a])
         if Rw.sum() == 0:  # quantization corner: the target draw of the row
-            t, _, _ = sample_mirror(Wps[a], seed, p + a + 1, a, tp, cores, "tgt")
+            t, _, _ = sample_mirror(Wps[a], seed, p + a + 1, base + a, tp, cores, "tgt")
         else:
-            t, _, _ = sample_mirror(Rw, seed, p + a + 1, 0, tp, cores, "res")
+            t, _, _ = sample_mirror(Rw, seed, p + a + 1, lane, tp, cores, "res")
     return list(drafts[:a]) + [t], a
+
+
+def draft_mirror(Wq: np.ndarray, seed: int, tok_pos: int, lane: int, tp: int, cores: int):
+    """a draft draw of lane `lane` deciding the token at tok_pos (the step's p + a + 2 + n): (token, S, W(token))"""
+    t, Sc, _ = sample_mirror(Wq, seed, tok_pos, lane, tp, cores, "drf")
+    return t, sum(Sc), int(Wq[t])

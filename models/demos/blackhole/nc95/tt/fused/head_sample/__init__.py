@@ -66,7 +66,8 @@ def _run(mode, lg, pair, sp, drafts, vocab_ar, pos, *, T, B, R, K, domk=0, posm=
     writer = fp.writer_kernel(WRITER, crs, ct + fp.accessor_args(out) + fp.accessor_args(qct), w_rt)
     O8 = 8 * O * 4
     cbs = [fp.cb_descriptor(0, FP32, V * 128, maxng, crs), fp.cb_descriptor(1, FP32, O8, N, crs),
-           fp.cb_descriptor(2, FP32, 4096, 1, crs), fp.cb_descriptor(4, FP32, 1280 + 2 * tp * 1024, 1, crs)]
+           fp.cb_descriptor(2, FP32, 4096, 1, crs), fp.cb_descriptor(4, FP32, 1280 + 2 * tp * 1024, 1, crs),
+           fp.cb_descriptor(5, FP32, 128, 1, crs)]
     io = [lg, pair, sp, drafts, vocab_ar, *pos, out]
     for t in (qc, abuf, qbuf, stats):
         if t is not None:

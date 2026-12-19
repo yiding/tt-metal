@@ -50,6 +50,12 @@ FUSED_ROWS = 16
 # calls with <= 8 rows: the indexed experts (sparse_matmul pair + relu2 + slot sum) as one program that reads only the
 # valid on-card slots' experts (tt/fused/experts_idx, N6c); 0 = the composed chain above
 EXPERTS_FUSED = os.environ.get("NC95_MOE_EXPERTS_FUSED", "1") != "0"
+# N16: routed expert weights relaid at load into the banked layout (tt/fused/xlayout: w1 one-column units, w2 (column,
+# k quarter) units, each one contiguous run in one DRAM bank) that experts_idx and moe_grouped read with one NoC read
+# per unit; the interleaved cache tensors are freed. Needs both fused expert paths (the composed sparse_matmul paths
+# read the interleaved layout): indexed calls of 9..16 rows run experts_idx in 8-row pieces (rows are independent),
+# indexed calls of 17..25 rows take the fused grouped path. 0 = interleaved (as before).
+BANKED = os.environ.get("NC95_XBANKED", "1") != "0"
 
 
 def _relu2_bf16(ops, x, clamp):
@@ -121,6 +127,16 @@ class MoELayer:
             from models.demos.blackhole.nc95.tt.fused import resid
 
             self.lnorm_rep = resid.replicate_rows(ck.f32(prefix + "routed_expert_norm.weight"), mesh)
+        self.banked = BANKED and EXPERTS_FUSED and FUSED_GROUPED and ROUTE_FUSED
+        if self.banked:
+            from models.demos.blackhole.nc95.tt.fused import experts_idx, xlayout
+
+            b1 = xlayout.Banked(*xlayout.relayout(self.w1, 1, 1, 0))
+            b2 = xlayout.Banked(*xlayout.relayout(self.w2, 1, experts_idx.Q, 0))
+            ttnn.deallocate(self.w1)
+            ttnn.deallocate(self.w2)
+            self.w1 = W[name + ".w1"] = b1
+            self.w2 = W[name + ".w2"] = b2
 
     def route(self, xs, want_idx=False):
         """Dense routing weights [1, 1, T, 512] fp32 (zeros off the top-10); with want_idx also the top-10 expert ids
@@ -146,6 +162,7 @@ class MoELayer:
 
     def experts(self, lat, rl):
         """lat bf16 [1, 1, c, 768], rl fp32 [1, 1, c, E_local] -> fp32 [1, 1, c, 768] (this card's experts)."""
+        assert not self.banked, "composed experts read the interleaved layout (NC95_XBANKED=0)"
         c = int(tuple(lat.shape)[-2])
         if c < SMALL_ROWS:
             return self.experts_small(lat, rl)
@@ -228,6 +245,22 @@ class MoELayer:
             from models.demos.blackhole.nc95.tt.fused import experts_idx
 
             return experts_idx.run(lat, ids, w, self.w1, self.w2, k, self.d.relu2_clamp)
+        if self.banked:  # 9..16 rows: experts_idx on 8-row pieces (each row only reads its own k slots)
+            from models.demos.blackhole.nc95.tt.fused import experts_idx
+
+            outs = []
+            for r0 in range(0, c, 8):
+                r1 = min(c, r0 + 8)
+                lp = ttnn.slice(lat, [0, 0, r0, 0], [1, 1, r1, L])
+                ip = ttnn.slice(ids, [0, 0, 0, r0 * k], [1, 1, 1, r1 * k])
+                wp = ttnn.slice(w, [0, 0, r0 * k, 0], [1, 1, r1 * k, 1])
+                outs.append(experts_idx.run(lp, ip, wp, self.w1, self.w2, k, self.d.relu2_clamp))
+                for t in (lp, ip, wp):
+                    ttnn.deallocate(t)
+            out = ttnn.concat(outs, dim=2)
+            for t in outs:
+                ttnn.deallocate(t)
+            return out
         if SMALL_FUSED and c <= FUSED_ROWS:
             from models.demos.blackhole.nc95.tt.fused import relu2, slot_sum
 
@@ -380,7 +413,10 @@ class MoELayer:
         """xs: shortcut read, xf: ffn read (bf16 [1, 1, T, 3072]). Returns fp32 [1, 1, T, 3072] (all-reduced)."""
         ops = self.ops
         T = int(tuple(xs.shape)[-2])
-        if T < INDEXED_ROWS and T * self.k <= self.E:  # indexed mode: at most E ids per call
+        indexed = T < INDEXED_ROWS and T * self.k <= self.E
+        if self.banked and T > 16:
+            indexed = False  # the banked layout has no composed indexed path: the fused grouped one
+        if indexed:  # indexed mode: at most E ids per call
             if ROUTE_FUSED and T <= 16:
                 self._xsh = ops.ds_shard(xs, self.gate, self.down)  # one activation shard for gate and down (or None)
                 try:

@@ -46,7 +46,7 @@ def main():
     w2 = ttnn.from_torch(w2h, dtype=ttnn.bfloat4_b, **kw)
     w1q, w2q = ttnn.to_torch(w1).double(), ttnn.to_torch(w2).double()
     d = types.SimpleNamespace(expert_hidden=H, latent=L, relu2_clamp=clamp)
-    fake = types.SimpleNamespace(ops=ops, d=d, k=k, cfg={}, w1=w1, w2=w2, eck=ops.ck["hifi4"],
+    fake = types.SimpleNamespace(ops=ops, d=d, k=k, cfg={}, w1=w1, w2=w2, eck=ops.ck["hifi4"], banked=False,
                                  _spd=ttnn.from_torch(torch.ones(1, 1, 1, E, dtype=torch.bfloat16), dtype=ttnn.bfloat16,
                                                       layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh))
     res = []
@@ -55,6 +55,7 @@ def main():
 
         w1b = XL.Banked(*XL.relayout(w1, 1, 1, 0))
         w2b = XL.Banked(*XL.relayout(w2, 1, experts_idx.Q, 0))
+        fake_b = types.SimpleNamespace(**{**vars(fake), "w1": w1b, "w2": w2b, "banked": True, "cfg": {}})
 
     def dirty_l1():
         """fill the free L1 with NaN and free it again: CB space a kernel does not write then holds NaN (N12)"""
@@ -103,7 +104,10 @@ def main():
                 ids = ttnn.from_torch(ids_h.view(1, 1, 1, S).to(torch.int32), dtype=ttnn.uint16,
                                       layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG)
                 ws = ttnn.from_torch(ws_h.view(1, 1, S, 1), dtype=ttnn.float32, **kw)
-                f = lambda: experts_idx.run(lat, ids, ws, w1, w2, k, clamp)  # noqa: E731
+                if T > experts_idx.MAX_ROWS:  # N16: rows > 8 only through the banked layer path (8-row pieces)
+                    f = lambda: M.MoELayer.experts_slots(fake_b, lat, ids, ws)  # noqa: E731
+                else:
+                    f = lambda: experts_idx.run(lat, ids, ws, w1, w2, k, clamp)  # noqa: E731
 
                 def c():
                     M.EXPERTS_FUSED = False  # the composed chain
@@ -134,7 +138,7 @@ def main():
                       "err_composed_rel": float((xc - ref).abs().max()) / scale,
                       "ref_max": scale, "out_pad_zero": bool((fpad == 0).all())}
                 if a.banked:
-                    fb = lambda: experts_idx.run(lat, ids, ws, w1b, w2b, k, clamp)  # noqa: E731
+                    fb = lambda: M.MoELayer.experts_slots(fake_b, lat, ids, ws)  # noqa: E731
                     dirty_l1()
                     xb = ttnn.to_torch(fb()).double().reshape(T, L)
                     r_["banked_bitwise"] = bool(torch.equal(xb, xf))

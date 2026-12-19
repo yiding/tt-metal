@@ -39,6 +39,9 @@ RESID_FOLD = os.environ.get("NC95_RESID_FOLD", "1") != "0"
 # greedy head: [max logit, global argmax] per card as one program (tt/fused/head_argmax, N6c item 3; exact); 0 = max,
 # eq, where, min, concat
 HEAD_ARGMAX_FUSED = os.environ.get("NC95_HEAD_ARGMAX_FUSED", "1") != "0"
+# N11 item 3: the MTP drafter's RMS norms as fused one-stream reads (tt/fused/resid; decode / draft rows <= 16)
+MTP_NORM_FUSED = os.environ.get("NC95_MTP_NORM_FUSED", "1") != "0"
+MTP_NORM_MAX_ROWS = resid.MAX_ROWS  # (mtp_x's composed path has a local named resid)
 
 
 def _conn(ck, prefix, max_forget):
@@ -132,6 +135,11 @@ class NC95Device:
                 "dsa": DSALayer(ops, W, "mtp.dsa", ck, p + "attention.", d, max_ctx),
                 "moe": MoELayer(ops, W, "mtp.moe", ck, p, d, expert_ck),
             }
+            if MTP_NORM_FUSED:  # N11: the norm weights replicated on the 32 rows of a tile row (tt/fused/resid)
+                for k, name in (("norm_e", "mtp_norm_e.weight"), ("norm_h", "mtp_norm_h.weight"), ("norm", "mtp_norm.weight"),
+                                ("attn_norm", p + "attention_norm.weight"), ("short_norm", p + "shortcut_moe_pre_norm.weight"),
+                                ("ffn_norm", p + "ffn_norm.weight")):
+                    self.mtp[k + "_r"] = self._vec_r(name)
         self.masks = MaskCache(mesh)
         self.vocab_ar = self.vocab_arange() if "head" in W else None
         self._key_ar = {}
@@ -352,6 +360,8 @@ class NC95Device:
     def mtp_x(self, e, hidden, st, pos):
         """mtp_step on embedded rows e fp32 [1, 1, T, D]; pos int or DevPos."""
         ops, m = self.ops, self.mtp
+        if MTP_NORM_FUSED and int(tuple(e.shape)[-2]) <= MTP_NORM_MAX_ROWS:
+            return self._mtp_x_fused(e, hidden, st, pos)
         e = ops.bf16(ops.rms(e, m["norm_e"]))
         hh = ops.bf16(ops.rms(hidden, m["norm_h"]))
         x = ops.linear(ttnn.concat([e, hh], dim=-1), self.W["mtp.linear"], dtype=ttnn.float32)
@@ -362,3 +372,18 @@ class NC95Device:
         f = ops.bf16(ops.rms(resid, m["ffn_norm"]))
         y = m["moe"](short, f)
         return ops.bf16(ops.rms(ttnn.add(y, resid), m["norm"]))
+
+    def _mtp_x_fused(self, e, hidden, st, pos):
+        """mtp_x with every RMS norm as the fused one-stream read (tt/fused/resid.norm: bf16(rms(bf16(x)) * w)); the
+        attention and shortcut norms of x share one program. N11 item 3 (not bitwise: x is rounded to bf16 before
+        its statistic, as the residual reads of the target)."""
+        ops, m = self.ops, self.mtp
+        e = resid.norm(ops.f32(e), m["norm_e_r"])
+        hh = resid.norm(ops.f32(hidden), m["norm_h_r"])
+        x = ops.linear(ttnn.concat([e, hh], dim=-1), self.W["mtp.linear"], dtype=ttnn.float32)
+        _, (a, short) = resid.run(x, reads=[((1.0,), m["attn_norm_r"]), ((1.0,), m["short_norm_r"])])
+        att = m["dsa"](a, st["mtp"], pos, self.masks)
+        res = ttnn.add(att, x)
+        f = resid.norm(res, m["ffn_norm_r"])
+        y = m["moe"](short, f)
+        return resid.norm(ttnn.add(y, res), m["norm_r"])

@@ -38,6 +38,8 @@ SELECT = os.environ.get("NC95_DSA_SELECT", "1") != "0"
 # output error on the simulator vs fp32, against ~0.2% for one bf16 rounding).
 PREFILL_SELECT = int(os.environ.get("NC95_DSA_PREFILL_SELECT", "1"))
 # N11: decode / verify cache writes (DevPos rows) as one fused program for k, v and ik (tt/fused/kv_write; exact)
+# N11 item 3: the indexer's q-input / k LayerNorms of decode / verify rows (<= 16) as one fused program each
+LN_FUSED = os.environ.get("NC95_LN_FUSED", "1") != "0"
 KV_WRITE_FUSED = os.environ.get("NC95_KV_WRITE_FUSED", "1") != "0"
 PREFILL_GATHER_ROWS = int(os.environ.get("NC95_DSA_PREFILL_GATHER_ROWS", "64"))  # rows per gather (2 MB of K+V per row)
 PREFILL_SCORE_MB = int(os.environ.get("NC95_DSA_PREFILL_SCORE_MB", "128"))  # bf16 score block bound (rows x keys x 2)
@@ -70,6 +72,11 @@ class DSALayer:
         self.iq_w, self.iq_b = rep(ck.f32(a + "q_input_norm.weight")), rep(ck.f32(a + "q_input_norm.bias"))
         self.ik_w, self.ik_b = rep(ck.f32(a + "k_norm.weight")), rep(ck.f32(a + "k_norm.bias"))
         self.idx_eps = d.idx_eps
+        if LN_FUSED:  # N11 item 3: the weights / biases replicated on the 32 rows of a tile row (tt/fused/ln)
+            from models.demos.blackhole.nc95.tt.fused import resid
+
+            self.iq_wr, self.iq_br = (resid.replicate_rows(ck.f32(a + n), mesh) for n in ("q_input_norm.weight", "q_input_norm.bias"))
+            self.ik_wr, self.ik_br = (resid.replicate_rows(ck.f32(a + n), mesh) for n in ("k_norm.weight", "k_norm.bias"))
         self.w_scale = d.idx_head_dim**-0.5 * d.idx_heads**-0.5
 
     def new_state(self):
@@ -97,8 +104,14 @@ class DSALayer:
         v = ttnn.slice(P, [0, 0, 0, nq + self.hd], [1, 1, T, nq + 2 * self.hd])
         ikr = ttnn.slice(P, [0, 0, 0, nq + 2 * self.hd], [1, 1, T, nq + 2 * self.hd + self.ihd])
         ttnn.deallocate(P)
-        qi = ops.linear(ops.layer_norm(x, self.iq_w, self.iq_b, self.idx_eps), self.iwq)
-        ki = ops.bf16(ops.layer_norm(ikr, self.ik_w, self.ik_b, self.idx_eps))
+        if LN_FUSED and T <= 16:
+            from models.demos.blackhole.nc95.tt.fused import ln
+
+            qi = ops.linear(ln.run(x, self.iq_wr, self.iq_br, self.idx_eps), self.iwq)
+            ki = ln.run(ikr, self.ik_wr, self.ik_br, self.idx_eps)
+        else:
+            qi = ops.linear(ops.layer_norm(x, self.iq_w, self.iq_b, self.idx_eps), self.iwq)
+            ki = ops.bf16(ops.layer_norm(ikr, self.ik_w, self.ik_b, self.idx_eps))
         w = ops.f32(ops.linear(x, self.iwp, xs=xs))
         if xs is not None:
             ttnn.deallocate(xs)

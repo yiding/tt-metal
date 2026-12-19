@@ -3,10 +3,13 @@
 //
 // nc95 dsa_score writer. Turns each fp32 score tile (rows 0..R-1 = query rows, 32 keys) into bf16 row-major runs of
 // the score tensor [1, 1, R, Sp] (round to nearest even; -inf for a key past the row's position), one NoC write per
-// row per batch. Core 0 also writes the top-k search bound (uint32 [1, 1, 1, 1]). Columns >= bound are not written
-// (the top-k never reads them).
-// Compile-time args: TensorAccessorArgs out, bound. Named: rows, kb. Runtime args: 0 out, 1 bound addresses,
-// 2 core index.
+// row per batch. Core 0 also writes the top-k search length (uint32 [1, 1, 1, 1]).
+// w_tiles = 0 (live bound): the search length is the reader's live bound B; columns >= B are not written.
+// w_tiles > 0 (fixed width, N6b): the score tensor is w_tiles * 32 wide, the search length is that fixed width (the
+// same for a decode row and the same row inside a verify, so the top-k orders tied keys the same way), and every core
+// fills its share of the columns [B, width) of every row with -inf.
+// Compile-time args: TensorAccessorArgs out, bound. Named: rows, kb, w_tiles. Runtime args: 0 out, 1 bound
+// addresses, 2 core index, 3 cores.
 
 #include <cstdint>
 
@@ -18,6 +21,8 @@ using namespace dsa_select;
 namespace {
 constexpr uint32_t rows = get_named_compile_time_arg_val("rows");
 constexpr uint32_t kb = get_named_compile_time_arg_val("kb");
+constexpr uint32_t w_tiles = get_named_compile_time_arg_val("w_tiles");
+constexpr uint32_t stage_bytes = rows_max * kb * 128;  // the staging buffer (excluding the bound word)
 
 inline uint32_t bf16_rne(uint32_t u) { return (u + 0x7FFFu + ((u >> 16) & 1u)) >> 16; }
 }  // namespace
@@ -26,6 +31,7 @@ void kernel_main() {
     const uint32_t out_addr = get_arg_val<uint32_t>(0);
     const uint32_t bound_addr = get_arg_val<uint32_t>(1);
     const uint32_t core = get_arg_val<uint32_t>(2);
+    const uint32_t ncores = get_arg_val<uint32_t>(3);
     constexpr auto out_args = TensorAccessorArgs<0>();
     constexpr auto bound_args = TensorAccessorArgs<out_args.next_compile_time_args_offset()>();
     const auto out = TensorAccessor(out_args, out_addr);
@@ -44,7 +50,7 @@ void kernel_main() {
     const uint32_t stage = get_write_ptr(cb_stage);  // rows x kb x 64 B (128 B fp32 debug), then the bound word
     if (core == 0) {
         volatile tt_l1_ptr uint32_t* bw = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(stage + rows * kb * 128);
-        bw[0] = bound;
+        bw[0] = w_tiles ? w_tiles * 32 : bound;
         noc_async_write(stage + rows * kb * 128, bnd.get_noc_addr(0), 4);
     }
     for (uint32_t b0 = 0; b0 < nc; b0 += kb) {
@@ -90,4 +96,25 @@ void kernel_main() {
         cb_pop_front(cb_s, kb);
     }
     noc_async_write_barrier();
+    if constexpr (w_tiles > 0) {
+        // -inf fill of the columns [bound, width): this core's contiguous share of the tiles, every row
+        const uint32_t t0 = bound / 32, nt = w_tiles - t0;
+        const uint32_t per = (nt + ncores - 1) / ncores;
+        const uint32_t a = t0 + core * per < w_tiles ? t0 + core * per : w_tiles;
+        const uint32_t b = a + per < w_tiles ? a + per : w_tiles;
+        if (a < b) {
+            volatile tt_l1_ptr uint32_t* f = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(stage);
+            for (uint32_t i = 0; i < stage_bytes / 4; ++i) {
+                f[i] = neg_inf_bf16 | (neg_inf_bf16 << 16);
+            }
+            constexpr uint32_t chunk_tiles = stage_bytes / 64;
+            for (uint32_t r = 0; r < rows; ++r) {
+                for (uint32_t t = a; t < b; t += chunk_tiles) {
+                    const uint32_t k = b - t < chunk_tiles ? b - t : chunk_tiles;
+                    noc_async_write(stage, out.get_noc_addr(r, t * 64), k * 64);
+                }
+            }
+            noc_async_write_barrier();
+        }
+    }
 }

@@ -60,7 +60,9 @@ def main():
                 pos_f = torch.tensor(pos, dtype=torch.float32).view(1, 1, Rr, 1)
                 sc_d, bnd_d = DS.score(up(qi.view(1, 1, Rr, 512), ttnn.bfloat16), up(wts.view(1, 1, Rr, 4), ttnn.float32),
                                        ik_d, up(pos_f, ttnn.float32), Sp, cores=a.cores)
-                sc = ttnn.to_torch(ttnn.get_device_tensors(sc_d)[0]).float().view(Rr, Sp)
+                scw = ttnn.to_torch(ttnn.get_device_tensors(sc_d)[0]).float().view(Rr, -1)
+                Wd = scw.shape[-1]
+                sc = scw[:, :Sp]
                 bnd = int(ttnn.to_torch(ttnn.get_device_tensors(bnd_d)[0]).view(-1)[0])
                 ref = ref_scores(qi, wts, ik, pos, Sp)
                 # the composed device chain (dsa.py attend's indexer ops) on the same inputs
@@ -72,13 +74,16 @@ def main():
                 isc = ttnn.sum(ttnn.multiply(ttnn.relu(isc), wh), dim=1, keepdim=True, compute_kernel_config=ck)
                 comp = ttnn.to_torch(ttnn.get_device_tensors(isc)[0]).float().view(Rr, Sp)
                 comp = torch.where(torch.isinf(ref), ref, comp)
-                bound = min(Sp, max(2048, (max(pos) + 1 + 31) // 32 * 32))
+                q = DS.BOUND_Q
+                live_b = min(Sp, max(2048, (max(pos) + q) // q * q))
+                bound = Wd if DS.FIXED_W else live_b
                 ref_b = ref.bfloat16().float()
-                live = (torch.arange(Sp).view(1, Sp) < bound).expand(Rr, Sp)
+                live = (torch.arange(Sp).view(1, Sp) < live_b).expand(Rr, Sp)
+                fill_ok = bool(torch.isneginf(scw[:, live_b:]).all()) if Wd > live_b else True
                 eq = (sc[live] == ref_b[live]) | (torch.isinf(sc[live]) & torch.isinf(ref_b[live]))
                 fin = torch.isfinite(ref[live])
                 err = (sc[live][fin] - ref[live][fin]).abs().max().item()
-                item = {"Sp": Sp, "rows": Rr, "pos": pos, "bound": bnd, "bound_ref": bound,
+                item = {"Sp": Sp, "rows": Rr, "pos": pos, "bound": bnd, "bound_ref": bound, "width": Wd, "fill_ok": fill_ok,
                         "bf16_equal_frac": eq.float().mean().item(), "max_abs_vs_fp32": err,
                         "ninf_ok": bool(torch.equal(torch.isinf(sc[live]), torch.isinf(ref[live]))),
                         "bf16_equal_composed_frac": ((sc[live] == comp.bfloat16().float()[live]) | torch.isinf(sc[live])).float().mean().item(),

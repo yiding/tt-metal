@@ -8,7 +8,10 @@
 // Feeds the compute: the 16 index-query tiles (faces 0-1 = rows 0..15 read, faces 2-3 zero), the four fp32 per-head
 // weight tiles built from the [1, 1, R, 4] fp32 weight tile, then batches of kb key tiles x 4 dim tiles of the index
 // cache [1, 1, Smax, 128] bf16 TILE.
-// Compile-time args: TensorAccessorArgs q, ik, w, pos. Named: rows, sp_tiles, kb, topk, min_tiles.
+// bound_q (a power of two >= 32) is the rounding quantum of B: 2048 makes B a whole number of the top-k's 2048-key
+// chunks, so a decode row and the same row inside a verify (whose B covers 3 more rows) get the same B except when a
+// 2048 boundary falls between them; topk_large_indices orders tied keys differently for different search lengths.
+// Compile-time args: TensorAccessorArgs q, ik, w, pos. Named: rows, sp_tiles, kb, topk, min_tiles, bound_q.
 // Runtime args: 0 q, 1 ik, 2 w, 3 pos addresses, 4 core index, 5 cores.
 
 #include <cstdint>
@@ -24,6 +27,8 @@ constexpr uint32_t sp_tiles = get_named_compile_time_arg_val("sp_tiles");
 constexpr uint32_t kb = get_named_compile_time_arg_val("kb");
 constexpr uint32_t topk = get_named_compile_time_arg_val("topk");
 constexpr uint32_t min_tiles = get_named_compile_time_arg_val("min_tiles");
+constexpr uint32_t bound_q = get_named_compile_time_arg_val("bound_q");
+static_assert(bound_q >= 32 && (bound_q & (bound_q - 1)) == 0, "bound_q: a power of two >= 32");
 
 // fp32 bits of a non-negative integer-valued float (< 2^24) -> the integer
 inline uint32_t f2u(uint32_t b) {
@@ -74,7 +79,7 @@ void kernel_main() {
         p[r] = f2u(pw[r * 16]);
         pmax = p[r] > pmax ? p[r] : pmax;
     }
-    uint32_t bound = (pmax + 1 + 31) & ~31u;
+    uint32_t bound = (pmax + 1 + bound_q - 1) & ~(bound_q - 1);
     bound = bound < topk ? topk : bound;
     bound = bound > sp_tiles * 32 ? sp_tiles * 32 : bound;
     const uint32_t nt = bound / 32;

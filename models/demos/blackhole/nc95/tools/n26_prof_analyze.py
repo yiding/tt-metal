@@ -11,6 +11,7 @@ host gaps), idle attributed to the category of the program after the gap, per pr
 
 import argparse
 import bisect
+import re
 import gzip
 import json
 from collections import defaultdict
@@ -18,7 +19,7 @@ from collections import defaultdict
 
 def category(op, stack, layers, bi):
     """(class, part) for one program. stack: nc95 frames innermost first, 'module:qualname' joined by '>'."""
-    fr = stack.split(">") if stack else []
+    fr = re.split(r">(?=\w+:)", stack) if stack else []  # qualnames may hold '<locals>' / '<lambda>'
     quals = [f.split(":", 1)[1] for f in fr]
     mods = [f.split(":", 1)[0] for f in fr]
     has = lambda s: any(s in q for q in quals)  # noqa: E731
@@ -73,6 +74,8 @@ def analyze(prefix, detail=False):
            "wall_s_labelled": s["wall_s_labelled"], "load": [s["load_start"], s["load_end"]], "chips": {}}
     for chip in sorted({r[0] for r in rows}):
         rs = sorted((r for r in rows if r[0] == chip), key=lambda r: r[3])
+        # start / end are device clock cycles: cycles per ns from the programs' own (end - start) / duration
+        ghz = sum(r[4] - r[3] for r in rs) / max(1, sum(r[2] for r in rs))
         cat = defaultdict(float)
         part = defaultdict(lambda: [0.0, 0])
         per_layer = defaultdict(float)
@@ -95,16 +98,16 @@ def analyze(prefix, detail=False):
                 per_lc[(layers[str(bi)] if str(bi) in layers else "?", c)] += ms
             seg_ms[seg] += ms
             if hi is not None and r[3] > hi:
-                g = (r[3] - hi) / 1e6
+                g = (r[3] - hi) / ghz / 1e6
                 idle += g
                 idle_by[c] += g
                 if g > 0.2:
                     big_gaps.append((g, c, p, bi, seg))
             hi = r[4] if hi is None else max(hi, r[4])
-        span = (hi - rs[0][3]) / 1e6
+        span = (hi - rs[0][3]) / ghz / 1e6
         tot = sum(cat.values())
         res["chips"][chip] = {
-            "programs": len(rs), "kernel_ms": tot, "span_ms": span, "idle_ms": idle,
+            "programs": len(rs), "clock_ghz": ghz, "kernel_ms": tot, "span_ms": span, "idle_ms": idle,
             "category": sorted(([k, v, 100 * v / span] for k, v in cat.items()), key=lambda x: -x[1]),
             "idle_before": sorted(([k, v] for k, v in idle_by.items()), key=lambda x: -x[1]),
             "parts": sorted(([k[0], k[1], v[0], v[1]] for k, v in part.items()), key=lambda x: -x[2])[: 200 if detail else 60],
@@ -125,7 +128,7 @@ def main():
     res = analyze(a.prefix, a.detail)
     print(f"P {res['P']} wall unlabelled {res['wall_s_profiled_unlabelled']:.3f} s labelled {res['wall_s_labelled']:.3f} s load {res['load']}")
     for chip, c in res["chips"].items():
-        print(f"chip {chip}: programs {c['programs']} kernel {c['kernel_ms']:.1f} ms span {c['span_ms']:.1f} idle {c['idle_ms']:.1f}")
+        print(f"chip {chip}: clock {c['clock_ghz']:.3f} GHz programs {c['programs']} kernel {c['kernel_ms']:.1f} ms span {c['span_ms']:.1f} idle {c['idle_ms']:.1f}")
         for k, v, pct in c["category"]:
             print(f"   {k:14s} {v:9.1f} ms {pct:5.1f}%")
         print("   idle before:", [(k, round(v, 1)) for k, v in c["idle_before"][:8]])

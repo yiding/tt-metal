@@ -53,7 +53,7 @@ ROT = os.environ.get("NC95_MG_ROT", "1") != "0"
 # N12 #2: weight reads on NoC1 too (gemm_cbs.h wnoc): 0 = the reader reads every weight tile (NoC0), 1 = the writer
 # reads the w2 blocks (NoC1), 2 = every w1 / w2 block split by K between the reader and the writer (the writer's share
 # NC95_MG_WSPLIT8 / 8 of the K rows); bitwise in every mode (same tiles, same CB layout)
-WNOC = int(os.environ.get("NC95_MG_WNOC", "0"))
+WNOC = int(os.environ.get("NC95_MG_WNOC", "2"))
 WSPLIT8 = int(os.environ.get("NC95_MG_WSPLIT8", "4"))
 PROBE = 0  # timing probe (tools/n9_moe_gemm_bench.py): 1 = no weight reads, 2 = no GEMM math, 3 = no relu^2
 FIDELITY = {"hifi4": ttnn.MathFidelity.HiFi4, "hifi3": ttnn.MathFidelity.HiFi3, "hifi2": ttnn.MathFidelity.HiFi2}[

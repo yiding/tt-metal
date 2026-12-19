@@ -92,7 +92,13 @@ def test_counts(counts: Counter, p: torch.Tensor, n_null=400, rng=None):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", required=True)
-    ap.add_argument("--contexts", nargs="*", default=["bench:math", "corpus:long:200"])
+    ap.add_argument("--contexts", nargs="*", default=[],
+                    help="fixed contexts 'bench:<id>[:<n>]' / 'corpus:<id>:<n>' (in addition to --auto)")
+    ap.add_argument("--auto", nargs="*", default=["flat", "mid"],
+                    help="contexts picked from --auto-src by the law of the row after the context's greedy t0 (t0 = "
+                         "the source's next token): flat = most kept tokens, mid = entropy closest to --mid-bits")
+    ap.add_argument("--auto-src", default="corpus:long:2048")
+    ap.add_argument("--mid-bits", type=float, default=2.5)
     ap.add_argument("--arms", nargs="*", default=["off", "d2", "d3", "l2d3"])
     ap.add_argument("--trials", type=int, default=800)
     ap.add_argument("--first-n", type=int, default=3000)
@@ -107,7 +113,8 @@ def main():
     ap.add_argument("--trace-mb", type=int, default=384)
     a = ap.parse_args()
     ctxs = contexts(a.contexts)
-    max_ctx = a.max_ctx or (max(len(t) for _, t in ctxs) + 64 + 1023) // 1024 * 1024
+    src = contexts([a.auto_src])[0][1] if a.auto else []
+    max_ctx = a.max_ctx or (max([len(t) for _, t in ctxs] + [len(src)]) + 64 + 1023) // 1024 * 1024
     lanes = 2 if any(x.startswith("l2") for x in a.arms) else 1
 
     def prm(seed):
@@ -145,6 +152,34 @@ def main():
                     ls = s["layers"][bi]
                     ts += [ls["S"]] + list(ls["conv"] if "conv" in ls else [ls["win"]])
             return ts
+
+        if a.auto:  # one forward over the source; per row: greedy token, kept count and entropy under the law
+            m.reset_state(st)
+            h = m.forward(src, st)
+            T = len(src)
+            am, kept, ent = [], [], []
+            for c0 in range(0, T, 128):
+                lg = m.logits(ttnn.slice(h, [0, 0, c0, 0], [1, 1, min(T, c0 + 128), m.d.dim])).double()
+                for row in lg:
+                    pr = S.exact_probs(row, prm(0))
+                    nz = pr[pr > 0]
+                    am.append(int(row.argmax()))
+                    kept.append(int(nz.numel()))
+                    ent.append(float(-(nz * torch.log2(nz)).sum()))
+            ttnn.deallocate(h)
+            # context = src[:i+1] (P = i+1); its greedy t0 = am[i] must be src[i+1], so x1's law is row i+1
+            ok_i = [i for i in range(16, T - 2) if am[i] == src[i + 1]]
+            pick = {}
+            for kind in a.auto:
+                if kind == "flat":
+                    i = max(ok_i, key=lambda j: (kept[j + 1], ent[j + 1]))
+                else:
+                    i = min(ok_i, key=lambda j: abs(ent[j + 1] - a.mid_bits))
+                pick[kind] = {"P": i + 1, "x0_kept": kept[i], "x0_entropy_bits": ent[i], "x1_kept": kept[i + 1],
+                              "x1_entropy_bits": ent[i + 1]}
+                ctxs.append((f"auto:{kind}@{i + 1}", [int(t) for t in src[: i + 1]]))
+            out["auto"] = pick
+            print("auto", json.dumps(pick), flush=True)
 
         for cname, toks in ctxs:
             P = len(toks)

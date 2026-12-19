@@ -26,7 +26,7 @@ KDIR = "models/demos/blackhole/nc95/tt/fused/resid/kernels"
 READER, COMPUTE, WRITER, PROBE = (f"{KDIR}/{n}.cpp" for n in ("reader", "compute", "writer", "noc_probe"))
 BF16, FP32 = ttnn.bfloat16, ttnn.float32
 MAX_ROWS = 16
-CORES = int(os.environ.get("NC95_RESID_CORES", "24"))
+CORES = int(os.environ.get("NC95_RESID_CORES", "32"))  # card: 32 fastest of 12/24/32/48/96 (N6a)
 _NOC = {}
 
 
@@ -86,7 +86,7 @@ def run(S, *, y=None, ret=None, wr=None, reads=(), cores: int | None = None):
     assert NS == 3 or y is None, "one stream: reads only"
     D = sh[3]
     DT = D // 32
-    N = cores or CORES
+    N = cores or max(n for n in range(1, min(CORES, DT) + 1) if DT % n == 0)  # D = 768: 24
     assert DT % N == 0, (DT, N)
     K = DT // N
     write = y is not None

@@ -69,10 +69,10 @@ def run(logits, bias_rep, card_off, *, k: int, e_local: int, scale: float):
     writer = fp.writer_kernel(WRITER, crs, w_cta, [(core, [w.buffer_address(), ids.buffer_address(),
                                                           ws.buffer_address(), card_off.buffer_address()])])
     compute = fp.compute_kernel(COMPUTE, crs, [T, ET], [(core, [f32bits(scale)])], fp32_dest=True,
-                                unpack_to_dest_fp32=(0, 1, 2, 4, 9))
+                                unpack_to_dest_fp32=(0, 1, 2, 4, 9, 13, 14))
     tb = fp.TILE_BYTES[FP32]
     cbs = [fp.cb_descriptor(i, FP32, tb, n, crs) for i, n in
-           ((0, ET), (1, ET), (2, ET), (3, ET), (4, ET), (5, ET), (6, 1), (7, 1), (8, 1), (9, 1), (11, WST))]
+           ((0, ET), (1, ET), (2, ET), (3, ET), (4, 1), (5, ET), (6, 1), (7, 1), (8, 1), (9, 1), (11, WST), (13, ET), (14, ET))]
     cbs += [fp.cb_descriptor(10, U32, tb, 1, crs), fp.cb_descriptor(12, U32, tb, 1, crs)]
     fp.run_program([logits, bias_rep, card_off, w, ids, ws], fp.program_descriptor([reader, writer, compute], cbs))
     for t in (w, ids, ws):

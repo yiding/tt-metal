@@ -3,7 +3,8 @@
 //
 // nc95 fused MoE router tail, compute (rows 0..T-1 of one tile row; fp32 SFPU throughout):
 //   scores = sigmoid(logits); keys = scores + bias            -> keys to the writer (top-k on the RISC-V)
-//   w = scores * mask; w = w * (1 / sum_row(w)); w = w * scale    (mask from the writer: keys >= the 10th key)
+//   w = scores * mask; w = w * (1 / sum_row(w)) * scale   mask = gez(keys - thr): keys >= the 10th key (the writer's
+//   thr tile; the sign of an fp32 difference is exact), keys recomputed from the kept scores and bias
 // The chain's ops (MoELayer.route) in its order; the row sum is the SFPU reduce (order differs from ttnn.sum), and
 // 1 / sum is broadcast over the columns as hi + lo bcast_cols products (~2^-20).
 // Compile-time args: 0 T, 1 ET. Runtime args: scale (float bits).
@@ -22,6 +23,7 @@
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/eltwise_unary/recip.h"
 #include "api/compute/eltwise_unary/binop_with_scalar.h"
+#include "api/compute/eltwise_unary/comp.h"
 #include "../../kernels/gdp_rows.h"
 #include "../../kernels/gdp_split.h"
 #include "cbs.h"
@@ -47,6 +49,7 @@ void kernel_main() {
     CircularBuffer(cb_bias).wait_front(ET);
     CircularBuffer(cb_sc).reserve_back(ET);
     CircularBuffer(cb_keys).reserve_back(ET);
+    CircularBuffer(cb_keys2).reserve_back(ET);
     for (uint32_t i = 0; i < ET; ++i) {
         tile_regs_acquire();
         copy_in(cb_lg, i, 0);
@@ -60,29 +63,53 @@ void kernel_main() {
         pack_reconfig_data_format(cb_sc);
         pack_tile(0, cb_sc);
         pack_tile(1, cb_keys);
+        pack_tile(1, cb_keys2);
         tile_regs_release();
     }
     CircularBuffer(cb_sc).push_back(ET);
     CircularBuffer(cb_keys).push_back(ET);
+    CircularBuffer(cb_keys2).push_back(ET);
     CircularBuffer(cb_lg).pop_front(ET);
     CircularBuffer(cb_bias).pop_front(ET);
 
     // 1 / sum_row(scores * mask), broadcast
-    CircularBuffer(cb_mask).wait_front(ET);
+    // wu = scores * mask, mask = gez(keys - thr) (exact sign of the fp32 difference)
+    CircularBuffer(cb_mask).wait_front(1);
     CircularBuffer(cb_sc).wait_front(ET);
+    CircularBuffer(cb_keys2).wait_front(ET);
+    CircularBuffer(cb_wu).reserve_back(ET);
+    for (uint32_t i = 0; i < ET; ++i) {
+        tile_regs_acquire();
+        copy_in(cb_sc, i, 0);
+        copy_in(cb_keys2, i, 1);
+        copy_in(cb_mask, 0, 2);
+        sub_binary_tile_init();
+        gdp_rows::sub<T>(1, 2, 1);
+        gez_tile_init();
+        gez_tile(1);
+        mul_binary_tile_init();
+        gdp_rows::mul<T>(0, 1, 0);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_reconfig_data_format(cb_wu);
+        pack_tile(0, cb_wu);
+        tile_regs_release();
+    }
+    CircularBuffer(cb_wu).push_back(ET);
+    CircularBuffer(cb_mask).pop_front(1);
+    CircularBuffer(cb_sc).pop_front(ET);
+    CircularBuffer(cb_keys2).pop_front(ET);
+
+    CircularBuffer(cb_wu).wait_front(ET);
     CircularBuffer(cb_rh).reserve_back(1);
     CircularBuffer(cb_rl).reserve_back(1);
     tile_regs_acquire();
-    for (uint32_t i = 0; i < ET; ++i) {
-        const uint32_t d = i == 0 ? 0 : 1;
-        copy_in(cb_sc, i, d);
-        copy_in(cb_mask, i, 2);
-        mul_binary_tile_init();
-        gdp_rows::mul<T>(d, 2, d);
-        if (i > 0) {
-            add_binary_tile_init();
-            gdp_rows::add<T>(0, 1, 0);
-        }
+    copy_in(cb_wu, 0, 0);
+    for (uint32_t i = 1; i < ET; ++i) {
+        copy_tile(cb_wu, i, 1);
+        add_binary_tile_init();
+        gdp_rows::add<T>(0, 1, 0);
+        copy_init(cb_wu);
     }
     sfpu_reduce_init<PoolType::SUM, DataFormat::Float32>();
     sfpu_reduce<PoolType::SUM, DataFormat::Float32, ReduceDim::REDUCE_ROW>(0);
@@ -121,10 +148,7 @@ void kernel_main() {
     CircularBuffer(cb_w).reserve_back(ET);
     for (uint32_t i = 0; i < ET; ++i) {
         tile_regs_acquire();
-        copy_in(cb_sc, i, 0);
-        copy_in(cb_mask, i, 1);
-        mul_binary_tile_init();
-        gdp_rows::mul<T>(0, 1, 0);
+        copy_in(cb_wu, i, 0);
         copy_in(cb_rsf, 0, 1);
         mul_binary_tile_init();
         gdp_rows::mul<T>(0, 1, 0);
@@ -139,6 +163,5 @@ void kernel_main() {
     CircularBuffer(cb_w).push_back(ET);
     CircularBuffer(cb_rsf).pop_front(1);
     CircularBuffer(cb_one).pop_front(1);
-    CircularBuffer(cb_mask).pop_front(ET);
-    CircularBuffer(cb_sc).pop_front(ET);
+    CircularBuffer(cb_wu).pop_front(ET);
 }

@@ -19,7 +19,8 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.fused import program as fp
 KDIR = "models/demos/blackhole/nc95/tt/fused/relu2/kernels"
 READER, COMPUTE, WRITER = (f"{KDIR}/{n}.cpp" for n in ("reader", "compute", "writer"))
 BF16 = ttnn.bfloat16
-CORES = int(os.environ.get("NC95_RELU2_CORES", "32"))
+CORES = int(os.environ.get("NC95_RELU2_CORES", "64"))  # plain (card: 64 ~ 128 > 32)
+GATHER_CORES = int(os.environ.get("NC95_RELU2_GATHER_CORES", "128"))  # gather: the 64 B reads spread (card: 128 > 64 > 32)
 
 
 def f32bits(v: float) -> int:
@@ -41,7 +42,7 @@ def run(x, clamp: float, *, gather: bool = False, cores: int | None = None):
         CT = SR
     out = fp.allocate(list(tuple(x.shape)), BF16, ttnn.TILE_LAYOUT, mesh)
     grid = mesh.compute_with_storage_grid_size()
-    N = min(cores or CORES, NT, grid.x * grid.y)
+    N = min(cores or (GATHER_CORES if gather else CORES), NT, grid.x * grid.y)
     per, extra = divmod(NT, N)
     work, c0 = [], 0
     for i in range(N):

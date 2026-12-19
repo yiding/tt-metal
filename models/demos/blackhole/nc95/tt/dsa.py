@@ -163,7 +163,7 @@ class DSALayer:
             ttnn.deallocate(t)
         return ops.bf16(ttnn.reshape(o, (1, 1, c, self.Hq * self.hd)))
 
-    def __call__(self, x, st, pos, masks, chunk=128):
+    def __call__(self, x, st, pos, masks, chunk=128, parts=False):
         """x bf16 [1, 1, T, 3072] at positions pos..pos+T-1 (cache rows < pos already written). pos: int (host masks
         from `masks`) or DevPos (device positions + mask; all T rows in one chunk)."""
         ops = self.ops
@@ -183,7 +183,7 @@ class DSALayer:
                 outs.append(self.attend(sl(q), sl(qi), sl(wts), st, Sp, masks.causal(pos + c0, c1 - c0, Sp), pos + c1 > self.topk))
             o = outs[0] if len(outs) == 1 else ttnn.concat(outs, dim=2)
         out = ops.linear(o, self.wo, dtype=ttnn.float32)
-        return ops.all_reduce(out)
+        return ops.all_reduce(out, parts=parts)
 
 
 PREFILL_KEY_STEP = int(os.environ.get("NC95_PREFILL_KEY_STEP", "2048"))

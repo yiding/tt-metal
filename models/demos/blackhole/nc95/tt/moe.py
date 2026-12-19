@@ -342,7 +342,7 @@ class MoELayer:
         o = ttnn.reshape(o, (1, T, k, L))
         return ttnn.reshape(ttnn.sum(o, dim=2, keepdim=True, compute_kernel_config=ops.ck["hifi4"]), (1, 1, T, L))
 
-    def __call__(self, xs, xf, return_routing=False):
+    def __call__(self, xs, xf, return_routing=False, parts=False):
         """xs: shortcut read, xf: ffn read (bf16 [1, 1, T, 3072]). Returns fp32 [1, 1, T, 3072] (all-reduced)."""
         ops = self.ops
         T = int(tuple(xs.shape)[-2])
@@ -351,16 +351,16 @@ class MoELayer:
                 routing, ids, w = self.route_slots(xs)
                 lat = ops.linear(xs, self.down)
                 acc = ops.all_reduce(self.experts_slots(lat, ids, w))
-                return self._tail(acc, xf, routing, return_routing)
+                return self._tail(acc, xf, routing, return_routing, parts)
             routing, idx = self.route(xs, want_idx=True)
             lat = ops.linear(xs, self.down)
             acc = ops.all_reduce(self.experts_indexed(lat, routing, idx))
-            return self._tail(acc, xf, routing, return_routing)
+            return self._tail(acc, xf, routing, return_routing, parts)
         if GROUPED_ROWS and T >= GROUPED_ROWS:
             routing, idx = self.route(xs, want_idx=True)
             lat = ops.linear(xs, self.down)
             acc = ops.all_reduce(self.experts_grouped(lat, routing, idx))
-            return self._tail(acc, xf, routing, return_routing)
+            return self._tail(acc, xf, routing, return_routing, parts)
         routing = self.route(xs)
         rl = ops.partition(routing, dim=-1)  # [1, 1, T, E_local]
         lat = ops.linear(xs, self.down)  # bf16 [1, 1, T, 768]
@@ -374,9 +374,9 @@ class MoELayer:
                                           ttnn.slice(rl, [0, 0, c0, 0], [1, 1, c1, self.E])))
         acc = parts[0] if len(parts) == 1 else ttnn.concat(parts, dim=2)
         acc = ops.all_reduce(acc)  # [1, 1, T, 768] fp32, all experts
-        return self._tail(acc, xf, routing, return_routing)
+        return self._tail(acc, xf, routing, return_routing, parts)
 
-    def _tail(self, acc, xf, routing, return_routing):
+    def _tail(self, acc, xf, routing, return_routing, parts=False):
         ops = self.ops
         if SMALL_FUSED and int(tuple(acc.shape)[-2]) <= FUSED_ROWS:
             from models.demos.blackhole.nc95.tt.fused import resid
@@ -389,7 +389,7 @@ class MoELayer:
         part = ops.linear(sh, self.sw2, dtype=ttnn.float32)
         if ops.tp > 1:
             part = ttnn.add(part, ttnn.multiply(routed, 1.0 / ops.tp))
-            out = ops.all_reduce(part)
+            out = ops.all_reduce(part, parts=parts)
         else:
             out = ttnn.add(part, routed)
         return (out, routing) if return_routing else out
@@ -400,7 +400,7 @@ class DenseFFN:
         self.ops, self.d = ops, d
         self.w1, self.w2 = W[name + ".w1"], W[name + ".w2"]
 
-    def __call__(self, xf):
+    def __call__(self, xf, parts=False):
         ops = self.ops
         h = _relu2_bf16(ops, ops.linear(xf, self.w1), self.d.relu2_clamp)
-        return ops.all_reduce(ops.linear(h, self.w2, dtype=ttnn.float32))
+        return ops.all_reduce(ops.linear(h, self.w2, dtype=ttnn.float32), parts=parts)

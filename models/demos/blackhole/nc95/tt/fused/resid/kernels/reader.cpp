@@ -26,6 +26,10 @@ constexpr uint32_t G = (N + 3) / 4;
 #define RESID_NS 3
 #endif
 constexpr uint32_t NS = RESID_NS;
+#ifndef RESID_YP
+#define RESID_YP 1
+#endif
+constexpr uint32_t YP = RESID_YP;  // y parts: the TP cards' gathered partials [YP, 1, rows, D] (summed in order)
 }  // namespace
 
 void kernel_main() {
@@ -54,10 +58,12 @@ void kernel_main() {
         }
     }
     if constexpr (do_write) {
-        CircularBuffer(cb_y).reserve_back(K);
+        CircularBuffer(cb_y).reserve_back(YP * K);
         const uint32_t ly = CircularBuffer(cb_y).get_write_ptr();
-        for (uint32_t k = 0; k < K; ++k) {
-            noc_async_read(Y.get_noc_addr(k0 + k), ly + k * y_bytes, y_bytes);
+        for (uint32_t p = 0; p < YP; ++p) {
+            for (uint32_t k = 0; k < K; ++k) {
+                noc_async_read(Y.get_noc_addr(p * DT + k0 + k), ly + (p * K + k) * y_bytes, y_bytes);
+            }
         }
     }
     if constexpr (reads > 0) {
@@ -79,7 +85,7 @@ void kernel_main() {
     noc_async_read_barrier();
     CircularBuffer(cb_s).push_back(NS * K);
     if constexpr (do_write) {
-        CircularBuffer(cb_y).push_back(K);
+        CircularBuffer(cb_y).push_back(YP * K);
     }
     if constexpr (reads > 0) {
         CircularBuffer(cb_nw).push_back(reads * K);

@@ -44,12 +44,16 @@ class Ops:
         return ttnn.matmul(self.bf16(x), w, dtype=dtype, memory_config=DRAM, compute_kernel_config=ck or self.mm_ck)
 
     # ------------------------------------------------------------------------------------------- collectives
-    def all_reduce(self, x):
-        """Exact fp32 sum over the TP cards of a [1, 1, T, N] partial (all-gather on dim 0 + local sum)."""
+    def all_reduce(self, x, parts=False):
+        """Exact fp32 sum over the TP cards of a [1, 1, T, N] partial (all-gather on dim 0 + local sum). parts=True
+        stops after the all-gather: [tp, 1, T, N] for a consumer that sums the parts itself in card order (the fused
+        residual write, N6a)."""
         x = self.f32(x)
         if self.tp == 1:
             return x
         g = self.cc.all_gather(x, dim=0, memory_config=DRAM)
+        if parts:
+            return g
         shape = list(tuple(g.shape))
         parts = [ttnn.slice(g, [c] + [0] * (len(shape) - 1), [c + 1] + shape[1:]) for c in range(self.tp)]
         ttnn.deallocate(g)

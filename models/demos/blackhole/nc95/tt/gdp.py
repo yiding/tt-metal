@@ -142,7 +142,7 @@ class GDPLayer:
         for j in range(3):
             ttnn.copy(ttnn.slice(st["hist"], [0, 0, a + 1 + j, 0], [1, 1, a + 2 + j, C]), st["conv"][j])
 
-    def __call__(self, x, st, verify=False, chunked=True):
+    def __call__(self, x, st, verify=False, chunked=True, parts=False):
         """x: bf16 [1, 1, T, 3072] (normed mixer read). Returns the fp32 all-reduced output [1, 1, T, 3072]."""
         ops = self.ops
         T = int(tuple(x.shape)[-2])
@@ -151,7 +151,7 @@ class GDPLayer:
         on = self.mix(P, db, st, verify, chunked)
         out = ops.linear(on, self.wo, dtype=ttnn.float32)
         ttnn.deallocate(on)
-        return ops.all_reduce(out)
+        return ops.all_reduce(out, parts=parts)
 
     def mix(self, P, db, st, verify=False, chunked=True):
         """The mixer between the projections and wo: P bf16 [1, 1, T, C + H*dv], db bf16 [1, 1, T, 64] -> the gated

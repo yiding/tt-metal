@@ -32,6 +32,9 @@ from models.demos.blackhole.nc95.tt.ops import DRAM, Ops
 # N6a: decode / verify rows (<= 16) run each block's stream write and the reads that follow it as one fused program
 # (tt/fused/resid); "0" = the composed ops.write / ops.read chain.
 RESID_FUSED = os.environ.get("NC95_RESID_FUSED", "1") != "0"
+# fused forward: the block outputs stay as the all-gathered TP partials and the fused write sums them (the all-reduce's
+# slices + adds folded in; same order, bitwise; N6a item 4); off when a trace records the block outputs
+RESID_FOLD = os.environ.get("NC95_RESID_FOLD", "1") != "0"
 
 
 def _conn(ck, prefix, max_forget):
@@ -246,6 +249,7 @@ class NC95Device:
         """forward_x's blocks with each stream write fused with the reads after it (tt/fused/resid); the same math as
         block() + ops.read up to the RMS statistic's summation order."""
         order = sorted(self.layers)
+        pp = RESID_FOLD and trace is None  # block outputs as the gathered TP partials (summed inside the write)
         _, outs = resid.run(S, reads=self._reads_of(order[0]))
         for n, bi in enumerate(order):
             L = self.layers[bi]
@@ -254,15 +258,15 @@ class NC95Device:
             if L["kind"] == "gdp":
                 dev = isinstance(pos, DevPos)
                 y = L["mixer"](xm, st["layers"][bi], verify=dev and "snap" in st["layers"][bi] and int(tuple(xm.shape)[-2]) > 1,
-                               chunked=not dev)
+                               chunked=not dev, parts=pp)
             else:
-                y = L["mixer"](xm, st["layers"][bi], pos, self.masks)
+                y = L["mixer"](xm, st["layers"][bi], pos, self.masks, parts=pp)
             if trace is not None:
                 trace[(bi, "mixer")] = y
             cr = L["conn_a_h"]
             if L["ffn"] != "none":
                 S, (xf,) = resid.run(S, y=y, ret=cr["ret"], wr=cr["write"], reads=[(L["conn_f_h"]["read"], L["ffn_norm_r"])])
-                y = L["ffn_mod"](xf) if L["ffn"] == "dense" else L["ffn_mod"](xs, xf)
+                y = L["ffn_mod"](xf, parts=pp) if L["ffn"] == "dense" else L["ffn_mod"](xs, xf, parts=pp)
                 if trace is not None:
                     trace[(bi, "ffn")] = y
                 cr = L["conn_f_h"]

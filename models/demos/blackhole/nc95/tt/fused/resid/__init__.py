@@ -7,7 +7,7 @@
     read r: bf16( rms( bf16( sum_s f_s S'_s ) ) * norm_w_r )               (ops.read; 0..2 reads)
 
 S fp32 [1, 3, rows, D] with rows <= 16 (one tile row: decode / verify rows 1..8, B=2 included); y fp32 or bf16
-[1, 1, rows, D]; norm weights fp32 [1, 1, 32, D] with the weight replicated on every row (`replicate_rows`). The
+[1, 1, rows, D] or the all-gathered TP partials [tp, 1, rows, D] (summed in card order: ops.all_reduce's sum); norm weights fp32 [1, 1, 32, D] with the weight replicated on every row (`replicate_rows`). The
 scalars (ret, w, f) are host floats (the model's static connection factors). N cores split the hidden; the RMS
 statistic sums every core's partial (exchanged through L1 with semaphores), in core order on every core.
 """
@@ -67,11 +67,11 @@ def cores_for(mesh, n):
     return [ttnn.CoreCoord(i % grid.x, i // grid.x) for i in range(n)]
 
 
-def cb_table(K, N, reads, y_dtype, NS=3):
+def cb_table(K, N, reads, y_dtype, NS=3, YP=1):
     G = (N + 3) // 4
     R = max(reads, 1)
     return (
-        (0, FP32, NS * K), (1, y_dtype, K), (2, FP32, R * K), (3, FP32, 1), (4, FP32, R * G), (5, FP32, 3 * K),
+        (0, FP32, NS * K), (1, y_dtype, YP * K), (2, FP32, R * K), (3, FP32, 1), (4, FP32, R * G), (5, FP32, 3 * K),
         (6, FP32, R * K), (7, FP32, K), (8, FP32, R), (9, FP32, 1), (10, FP32, 1), (11, FP32, 1), (12, BF16, R * K),
     )
 
@@ -96,6 +96,8 @@ def run(S, *, y=None, ret=None, wr=None, reads=(), cores: int | None = None):
     crs = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cs])
     noc = noc_coords(mesh)
     y_dtype = y.dtype if write else FP32
+    YP = int(tuple(y.shape)[0]) if write else 1  # gathered TP partials (ops.all_gather_parts): summed in order
+    assert not write or tuple(y.shape)[1:] == (1, rows, D), (tuple(y.shape), rows, D)
     y_t = y if write else S
     nws = [r[1] for r in reads] + [S] * (2 - nr)
     Sn = fp.allocate(list(tuple(S.shape)), FP32, ttnn.TILE_LAYOUT, mesh) if write else None
@@ -120,13 +122,13 @@ def run(S, *, y=None, ret=None, wr=None, reads=(), cores: int | None = None):
                          i * K, 0, 1]))
         w_rt.append((c, [sn_t.buffer_address(), out_t[0].buffer_address(), out_t[1].buffer_address(), i * K, i, 0, 1,
                          *nocs]))
-    defs = [("RESID_NS", str(NS))]
+    defs = [("RESID_NS", str(NS)), ("RESID_YP", str(YP))]
     reader = fp.reader_kernel(READER, crs, r_cta, r_rt, defines=defs)
     writer = fp.writer_kernel(WRITER, crs, w_cta, w_rt)
     copy = [0, 2, 4, 5, 6, 7, 11] + ([1] if y_dtype == FP32 else [])
     compute = fp.compute_kernel(COMPUTE, crs, [K, N, int(write), nr, DT], [(c, c_rt) for c in cs], defs, fp32_dest=True,
                                 unpack_to_dest_fp32=tuple(copy))
-    cbs = [fp.cb_descriptor(i, dt, fp.TILE_BYTES[dt], n, crs) for i, dt, n in cb_table(K, N, nr, y_dtype, NS)]
+    cbs = [fp.cb_descriptor(i, dt, fp.TILE_BYTES[dt], n, crs) for i, dt, n in cb_table(K, N, nr, y_dtype, NS, YP)]
     sems = [fp.semaphore_descriptor(0, crs), fp.semaphore_descriptor(1, crs)]
     desc = fp.program_descriptor([reader, writer, compute], cbs, sems)
     io = [S] + ([y] if write else []) + [r[1] for r in reads] + ([Sn] if write else []) + outs

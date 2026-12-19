@@ -32,8 +32,10 @@ BF16, FP32, BF4, U32 = ttnn.bfloat16, ttnn.float32, ttnn.bfloat4_b, ttnn.uint32
 Q = int(os.environ.get("NC95_XIDX_Q", "4"))  # k quarters of the second product (B cores = LT * Q)
 NA_COLS = int(os.environ.get("NC95_XIDX_NA", "2"))  # hidden columns per A core
 MAX_ROWS = 8
-# N11 item 2 probe: math fidelity of both expert matmuls (HiFi4 = the indexed sparse_matmul pair's)
-FIDELITY = os.environ.get("NC95_XIDX_FIDELITY", "HiFi4")
+# N11 item 2: math fidelity of both expert matmuls. HiFi3 is bitwise HiFi4 here (bf4 weights fit the high srcA bits;
+# the third phase covers the bf16 activations' low bits) and ~1% faster; HiFi2 / LoFi are not exact (err 1% vs 0.13%)
+# and only ~1.3% faster: the kernel is not math-bound (N11 card probe).
+FIDELITY = os.environ.get("NC95_XIDX_FIDELITY", "HiFi3")
 W1_SLOTS = int(os.environ.get("NC95_XIDX_W1_SLOTS", "4"))  # cb_w1 depth in slots (w1 column reads ahead of compute)
 W2_SLOTS = int(os.environ.get("NC95_XIDX_W2_SLOTS", "6"))  # cb_w2 depth in slots (w2 reads run ahead of h)
 

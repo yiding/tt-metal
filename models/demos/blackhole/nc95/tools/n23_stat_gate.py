@@ -111,6 +111,9 @@ def main():
     ap.add_argument("--blocks", type=int, nargs="*", default=None, help="block subset (simulator smoke)")
     ap.add_argument("--max-ctx", type=int, default=0)
     ap.add_argument("--trace-mb", type=int, default=384)
+    ap.add_argument("--oracle", choices=["decode", "prefill"], default="decode",
+                    help="oracle logits for positions 1-3: an eager one-row decode step after the context's prefill "
+                         "(the arms' own numerics) or a prefill of the whole sequence (both are recorded)")
     a = ap.parse_args()
     ctxs = contexts(a.contexts)
     src = contexts([a.auto_src])[0][1] if a.auto else []
@@ -125,7 +128,7 @@ def main():
     mesh = R.open_mesh(2, trace_region_size=a.trace_mb << 20)
     import ttnn
 
-    from models.demos.blackhole.nc95.tt.decode import Decoder, SpecDecoder
+    from models.demos.blackhole.nc95.tt.decode import Decoder, SpecDecoder, bucket
     from models.demos.blackhole.nc95.tt.lanes import LaneDriver
     from models.demos.blackhole.nc95.tt.model import NC95Device
 
@@ -144,6 +147,30 @@ def main():
             hl = ttnn.slice(h, [0, 0, P - 1, 0], [1, 1, P, m.d.dim])
             lg = m.logits(hl).reshape(-1).double()
             return h, hl, lg
+
+        od = Decoder(m, st, use_trace=False)  # eager one-row steps: the decode-path oracle
+
+        def dec_logits(toks, seq):
+            """logits after decoding seq (t0, x1, ..) one row at a time on top of the prefill of toks"""
+            m.release_traces()
+            m.reset_state(st)
+            m.prefill(toks, st, mtp=False)
+            P = len(toks)
+            for j, t in enumerate(seq):
+                od.inp.set(m.emb[torch.tensor([t])].float(), P + j)
+                o, _ = od._run(bucket(P + j + 1, od.smax), "h")
+                if j < len(seq) - 1:
+                    ttnn.deallocate(o)
+            lg = R.to_host(o, m.mesh, dim=-1).reshape(-1).double()
+            ttnn.deallocate(o)
+            return lg
+
+        def oracle(toks, seq):
+            """(gate law, the other law, TV between them)"""
+            pd = S.exact_probs(dec_logits(toks, seq), prm(0))
+            pp = S.exact_probs(last_logits(toks + list(seq))[2], prm(0))
+            g, o = (pd, pp) if a.oracle == "decode" else (pp, pd)
+            return g, o, 0.5 * float((pd - pp).abs().sum())
 
         def gdp_tensors(s):
             ts = []
@@ -210,8 +237,8 @@ def main():
             m.reset_state(st)
             t0, _ = m.prefill(toks, st, mtp=False)
             res["t0"] = t0
-            _, _, lg1 = last_logits(toks + [t0])
-            p1 = S.exact_probs(lg1, prm(0))
+            p1, _, tv1 = oracle(toks, [t0])
+            res["oracle_tv_decode_vs_prefill"] = {"pos1": tv1}
             # ---------------------------------------------------------------- arms
             samples = {}
             for arm in a.arms:
@@ -286,7 +313,7 @@ def main():
                         ttnn.deallocate(b)
                 if drv is not None:
                     drv.release()
-                    for d in drv.one + [drv.multi]:
+                    for d in [*drv.one, drv.multi]:
                         m.decoders.remove(d)
                 else:
                     dec.release()
@@ -297,9 +324,12 @@ def main():
             c1 = Counter(x[0] for x in allx).most_common(a.cond)
             oracle2 = {}
             for x1, _ in c1:
-                oracle2[x1] = S.exact_probs(last_logits(toks + [t0, x1])[2], prm(0))
+                oracle2[x1], _, tv = oracle(toks, [t0, x1])
+                res["oracle_tv_decode_vs_prefill"][f"pos2|{x1}"] = tv
             c12 = Counter(x[:2] for x in allx).most_common(1)[0][0]
-            oracle3 = S.exact_probs(last_logits(toks + [t0, *c12])[2], prm(0))
+            oracle3, _, tv = oracle(toks, [t0, *c12])
+            res["oracle_tv_decode_vs_prefill"]["pos3"] = tv
+            print(cname, "oracle_tv_decode_vs_prefill", json.dumps(res["oracle_tv_decode_vs_prefill"]), flush=True)
             res["cond_x1"], res["cond_x12"] = [x for x, _ in c1], list(c12)
             for arm, xs in samples.items():
                 r = test_counts(Counter(x[0] for x in xs), p1, rng=rng)

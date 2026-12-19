@@ -1,0 +1,84 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// nc95 fused residual-stream program, writer: the new streams (a write); per read, face 0 of this core's partial row
+// sums to slot `me` of every core's gather CB (+ that core's semaphore r), then the normed output tiles.
+// Compile-time args: 0 K, 1 N, 2 write, 3 reads, 4 D tiles; TensorAccessorArgs of S', out0, out1.
+// Runtime args: addresses of S', out0, out1; first hidden tile k0; my index; semaphore ids of reads 0, 1; then per
+// core of the N: NoC 0 x, y, NoC 1 x, y (the pair of this kernel's NoC is used).
+
+#include "api/dataflow/dataflow_api.h"
+#include "api/dataflow/circular_buffer.h"
+#include "cbs.h"
+
+using namespace resid;
+
+namespace {
+constexpr uint32_t K = get_compile_time_arg_val(0);
+constexpr uint32_t N = get_compile_time_arg_val(1);
+constexpr bool do_write = get_compile_time_arg_val(2) != 0;
+constexpr uint32_t reads = get_compile_time_arg_val(3);
+constexpr uint32_t DT = get_compile_time_arg_val(4);
+constexpr uint32_t G = (N + 3) / 4;
+}  // namespace
+
+void kernel_main() {
+    uint32_t a = 0;
+    const uint32_t sn_addr = get_arg_val<uint32_t>(a++);
+    const uint32_t out_addr[2] = {get_arg_val<uint32_t>(a), get_arg_val<uint32_t>(a + 1)};
+    a += 2;
+    const uint32_t k0 = get_arg_val<uint32_t>(a++);
+    const uint32_t me = get_arg_val<uint32_t>(a++);
+    const uint32_t sem[2] = {get_arg_val<uint32_t>(a), get_arg_val<uint32_t>(a + 1)};
+    a += 2;
+    const uint32_t noc_base = a;
+
+    constexpr auto sn_args = TensorAccessorArgs<5>();
+    constexpr auto o0_args = TensorAccessorArgs<sn_args.next_compile_time_args_offset()>();
+    constexpr auto o1_args = TensorAccessorArgs<o0_args.next_compile_time_args_offset()>();
+    const auto SN = TensorAccessor(sn_args, sn_addr);
+    const auto O0 = TensorAccessor(o0_args, out_addr[0]);
+    const auto O1 = TensorAccessor(o1_args, out_addr[1]);
+
+    // the gather CB's base is the same L1 address on every core (same program, same CB layout)
+    const uint32_t gat_base = CircularBuffer(cb_gat).get_write_ptr();
+    const uint32_t slot = (me / 4) * fp32_tile_bytes + (me % 4) * face_bytes_fp32;
+    for (uint32_t r = 0; r < reads; ++r) {
+        CircularBuffer(cb_part).wait_front(1);
+        const uint32_t src = CircularBuffer(cb_part).get_read_ptr();
+        const uint32_t dst = gat_base + r * G * fp32_tile_bytes + slot;
+        for (uint32_t j = 0; j < N; ++j) {
+            const uint32_t x = get_arg_val<uint32_t>(noc_base + 4 * j + 2 * noc_index),
+                           y = get_arg_val<uint32_t>(noc_base + 4 * j + 2 * noc_index + 1);
+            noc_async_write(src, get_noc_addr(x, y, dst), face_bytes_fp32);
+        }
+        noc_async_write_barrier();
+        for (uint32_t j = 0; j < N; ++j) {
+            const uint32_t x = get_arg_val<uint32_t>(noc_base + 4 * j + 2 * noc_index),
+                           y = get_arg_val<uint32_t>(noc_base + 4 * j + 2 * noc_index + 1);
+            noc_semaphore_inc(get_noc_addr(x, y, get_semaphore(sem[r])), 1);
+        }
+        CircularBuffer(cb_part).pop_front(1);
+    }
+    if constexpr (do_write) {
+        CircularBuffer(cb_sn).wait_front(3 * K);
+        const uint32_t l = CircularBuffer(cb_sn).get_read_ptr();
+        for (uint32_t s = 0; s < 3; ++s) {
+            for (uint32_t k = 0; k < K; ++k) {
+                noc_async_write(l + (s * K + k) * fp32_tile_bytes, SN.get_noc_addr(s * DT + k0 + k), fp32_tile_bytes);
+            }
+        }
+    }
+    for (uint32_t r = 0; r < reads; ++r) {
+        CircularBuffer(cb_out).wait_front(K);
+        const uint32_t l = CircularBuffer(cb_out).get_read_ptr();
+        for (uint32_t k = 0; k < K; ++k) {
+            const uint64_t d = r == 0 ? O0.get_noc_addr(k0 + k) : O1.get_noc_addr(k0 + k);
+            noc_async_write(l + k * bf16_tile_bytes, d, bf16_tile_bytes);
+        }
+        noc_async_write_barrier();
+        CircularBuffer(cb_out).pop_front(K);
+    }
+    noc_async_write_barrier();
+    noc_async_atomic_barrier();
+}

@@ -12,6 +12,7 @@ Embeddings stay on the host (bf16 rows, uploaded per call). Streams are fp32 dev
 
 from __future__ import annotations
 
+import os
 import time
 
 import torch
@@ -22,9 +23,15 @@ from models.demos.blackhole.nc95.reference.checkpoint import Checkpoint
 from models.demos.blackhole.nc95.tt import runtime as R
 from models.demos.blackhole.nc95.tt import weights as Wt
 from models.demos.blackhole.nc95.tt.dsa import DevPos, DSALayer, MaskCache
+from models.demos.blackhole.nc95.tt.fused import resid
 from models.demos.blackhole.nc95.tt.gdp import GDPLayer
 from models.demos.blackhole.nc95.tt.moe import DenseFFN, MoELayer
 from models.demos.blackhole.nc95.tt.ops import DRAM, Ops
+
+
+# N6a: decode / verify rows (<= 16) run each block's stream write and the reads that follow it as one fused program
+# (tt/fused/resid); "0" = the composed ops.write / ops.read chain.
+RESID_FUSED = os.environ.get("NC95_RESID_FUSED", "1") != "0"
 
 
 def _conn(ck, prefix, max_forget):
@@ -73,8 +80,9 @@ class NC95Device:
                 continue
             mi = b["mixer_idx"]
             pre = f"layers.{mi}."
+            ca = _conn(ck, pre + "attention_connection", mf)
             L = {"kind": b["mixer"], "ffn": b["ffn"], "attn_norm": self._vec(pre + "attention_norm.weight"),
-                 "conn_a": self._fac(_conn(ck, pre + "attention_connection", mf))}
+                 "conn_a": self._fac(ca), "conn_a_h": ca, "attn_norm_r": self._vec_r(pre + "attention_norm.weight")}
             if b["mixer"] == "gdp":
                 L["mixer"] = GDPLayer(ops, W, f"L{mi}.gdp", ck, pre + "attention.", d)
             else:
@@ -82,18 +90,26 @@ class NC95Device:
             if b["ffn"] == "dense":
                 fp = f"layers.{b['ffn_idx']}."
                 L["ffn_norm"] = self._vec(fp + "ffn_norm.weight")
-                L["conn_f"] = self._fac(_conn(ck, fp + "ffn_connection", mf))
+                L["ffn_norm_r"] = self._vec_r(fp + "ffn_norm.weight")
+                L["conn_f_h"] = _conn(ck, fp + "ffn_connection", mf)
+                L["conn_f"] = self._fac(L["conn_f_h"])
                 L["ffn_mod"] = DenseFFN(ops, W, f"L{b['ffn_idx']}.ffn", d)
             elif b["ffn"] == "moe":
                 L["ffn_norm"] = self._vec(pre + "ffn_norm.weight")
-                L["conn_f"] = self._fac(_conn(ck, pre + "ffn_connection", mf))
-                L["short_read"] = ops.factors(torch.sigmoid(ck.f32(pre + "shortcut_moe_reader.read_logit")).tolist())
+                L["ffn_norm_r"] = self._vec_r(pre + "ffn_norm.weight")
+                L["conn_f_h"] = _conn(ck, pre + "ffn_connection", mf)
+                L["conn_f"] = self._fac(L["conn_f_h"])
+                L["short_read_h"] = torch.sigmoid(ck.f32(pre + "shortcut_moe_reader.read_logit")).tolist()
+                L["short_read"] = ops.factors(L["short_read_h"])
                 L["short_norm"] = self._vec(pre + "shortcut_moe_pre_norm.weight")
+                L["short_norm_r"] = self._vec_r(pre + "shortcut_moe_pre_norm.weight")
                 L["ffn_mod"] = MoELayer(ops, W, f"L{mi}.moe", ck, pre, d, expert_ck)
             self.layers[bi] = L
-        self.readout = ops.factors(torch.sigmoid(ck.f32("wide_residual_readout.read_logit")).tolist())
+        self.readout_h = torch.sigmoid(ck.f32("wide_residual_readout.read_logit")).tolist()
+        self.readout = ops.factors(self.readout_h)
         self.ones3 = ops.factors([1.0, 1.0, 1.0])
         self.final_norm = self._vec("norm.weight")
+        self.final_norm_r = self._vec_r("norm.weight")
         self.emb = ck.get("tok_embeddings.weight")
         self.mtp = None
         if load_mtp:
@@ -109,6 +125,10 @@ class NC95Device:
         self.vocab_ar = self.vocab_arange() if "head" in W else None
         self._key_ar = {}
         self.load_s = time.time() - t0
+
+    def _vec_r(self, name):
+        """the norm weight replicated on the 32 rows of its tile row (tt/fused/resid)"""
+        return resid.replicate_rows(self.ck.f32(name), self.mesh)
 
     def _fac(self, conn):
         return {k: self.ops.factors(v) for k, v in conn.items()}
@@ -206,9 +226,49 @@ class NC95Device:
     def forward_x(self, x, st, pos, trace=None):
         """Blocks + final read on embedded rows x fp32 [1, 1, T, D] at pos (int or DevPos); does not touch st["pos"]."""
         S = ttnn.multiply(x, self.ones3)  # [1, 3, T, D]
+        if RESID_FUSED and int(tuple(x.shape)[-2]) <= resid.MAX_ROWS and len(self.layers) == len(self.d.blocks):
+            return self._forward_fused_resid(S, st, pos, trace)
         for bi in sorted(self.layers):
             S = self.block(bi, S, st, pos, trace)
         return self.ops.read(S, self.readout, self.final_norm)
+
+    def _reads_of(self, bi):
+        """the fused-resid reads that start block bi (None: the final readout)"""
+        if bi is None:
+            return [(self.readout_h, self.final_norm_r)]
+        L = self.layers[bi]
+        rd = [(L["conn_a_h"]["read"], L["attn_norm_r"])]
+        if L["ffn"] == "moe":
+            rd.append((L["short_read_h"], L["short_norm_r"]))
+        return rd
+
+    def _forward_fused_resid(self, S, st, pos, trace=None):
+        """forward_x's blocks with each stream write fused with the reads after it (tt/fused/resid); the same math as
+        block() + ops.read up to the RMS statistic's summation order."""
+        order = sorted(self.layers)
+        _, outs = resid.run(S, reads=self._reads_of(order[0]))
+        for n, bi in enumerate(order):
+            L = self.layers[bi]
+            xm = outs[0]
+            xs = outs[1] if L["ffn"] == "moe" else None
+            if L["kind"] == "gdp":
+                dev = isinstance(pos, DevPos)
+                y = L["mixer"](xm, st["layers"][bi], verify=dev and "snap" in st["layers"][bi] and int(tuple(xm.shape)[-2]) > 1,
+                               chunked=not dev)
+            else:
+                y = L["mixer"](xm, st["layers"][bi], pos, self.masks)
+            if trace is not None:
+                trace[(bi, "mixer")] = y
+            cr = L["conn_a_h"]
+            if L["ffn"] != "none":
+                S, (xf,) = resid.run(S, y=y, ret=cr["ret"], wr=cr["write"], reads=[(L["conn_f_h"]["read"], L["ffn_norm_r"])])
+                y = L["ffn_mod"](xf) if L["ffn"] == "dense" else L["ffn_mod"](xs, xf)
+                if trace is not None:
+                    trace[(bi, "ffn")] = y
+                cr = L["conn_f_h"]
+            S, outs = resid.run(S, y=y, ret=cr["ret"], wr=cr["write"],
+                                reads=self._reads_of(order[n + 1] if n + 1 < len(order) else None))
+        return outs[0]
 
     def head_top1(self, h, vocab_ar):
         """Greedy head on the device: per card [max logit, global argmax] of its vocab half, all-gathered:

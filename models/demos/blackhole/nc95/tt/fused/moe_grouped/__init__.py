@@ -44,7 +44,7 @@ BF4_TILE = 576
 NB1 = int(os.environ.get("NC95_MG_NB1", "4"))
 NB2 = int(os.environ.get("NC95_MG_NB2", "2"))
 RMAX = int(os.environ.get("NC95_MG_RMAX", "2"))
-PROBE = 0  # timing probe (tools/n9_moe_gemm_bench.py): 1 = no weight reads, 2 = no GEMM math
+PROBE = 0  # timing probe (tools/n9_moe_gemm_bench.py): 1 = no weight reads, 2 = no GEMM math, 3 = no relu^2
 FIDELITY = {"hifi4": ttnn.MathFidelity.HiFi4, "hifi3": ttnn.MathFidelity.HiFi3, "hifi2": ttnn.MathFidelity.HiFi2}[
     os.environ.get("NC95_MG_FIDELITY", "hifi4")]
 MAX_JOBS = 256

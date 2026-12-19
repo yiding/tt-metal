@@ -45,8 +45,14 @@ def main():
         w2h = (torch.randn(1, blk, MG.HIDDEN, MG.LATENT, generator=g) * 0.05).bfloat16()
         d1 = ttnn.from_torch(w1h, dtype=ttnn.bfloat4_b, layout=ttnn.TILE_LAYOUT, device=mesh)
         d2 = ttnn.from_torch(w2h, dtype=ttnn.bfloat4_b, layout=ttnn.TILE_LAYOUT, device=mesh)
-        w1 = ttnn.concat([d1] * (E // blk), dim=1) if E > blk else d1
-        w2 = ttnn.concat([d2] * (E // blk), dim=1) if E > blk else d2
+        try:
+            w1 = ttnn.concat([d1] * (E // blk), dim=1) if E > blk else d1
+            w2 = ttnn.concat([d2] * (E // blk), dim=1) if E > blk else d2
+        except Exception as ex:  # noqa: BLE001 (fallback: host repeat + upload)
+            print("device concat failed, host repeat:", ex, flush=True)
+            rep = lambda h: h.repeat(1, E // blk, 1, 1)  # noqa: E731
+            w1 = ttnn.from_torch(rep(w1h), dtype=ttnn.bfloat4_b, layout=ttnn.TILE_LAYOUT, device=mesh)
+            w2 = ttnn.from_torch(rep(w2h), dtype=ttnn.bfloat4_b, layout=ttnn.TILE_LAYOUT, device=mesh)
         res["upload_s"] = time.time() - t0
         print(f"weights {tuple(w1.shape)} {tuple(w2.shape)} {res['upload_s']:.1f}s", flush=True)
         owner = torch.zeros(1, 512, dtype=torch.int32)

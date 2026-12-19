@@ -107,7 +107,9 @@ FORCE_INLINE void gate_block(uint32_t b1, uint32_t r) {
     for (uint32_t i = 0; i < nb1; ++i) {
         copy_tile(cb_hpre, i, i);
     }
-    activation(nb1);
+    if constexpr (probe != 3) {
+        activation(nb1);
+    }
     tile_regs_commit();
     tile_regs_wait();
     for (uint32_t i = 0; i < nb1; ++i) {

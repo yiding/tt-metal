@@ -59,6 +59,7 @@ def main():
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--no-composed", action="store_true")
     ap.add_argument("--v2", action="store_true", help="pre rows v2 (N9 #3): check pre2, compare it to pre, fused arm on v2")
+    ap.add_argument("--time", type=int, default=0, help="with --v2: warm per-call ms of pre v1 and v2 (N calls)")
     ap.add_argument("--out")
     a = ap.parse_args()
     mesh = R.open_mesh(1)
@@ -128,6 +129,16 @@ def main():
                 gdp_prefill.pre(*pre_ins, wo1, *v1, heads=H, tb0=0, n=n0)
                 for name, x2, x1 in zip(("q", "k", "v", "g", "beta", "win"), (q_d, k_d, v_d, g_d, b_d, wo_d), (*v1, wo1)):
                     r[f"v2_{name}_bitwise"] = bool(torch.equal(host(x2), host(x1)))
+                if a.time:  # warm per-call wall (device sync each call), v1 then v2
+                    for nm, fn, outs in (("v1", gdp_prefill.pre, (wo1, *v1)),
+                                         ("v2", gdp_prefill.pre2, (wo_d, q_d, k_d, v_d, g_d, b_d))):
+                        ts = []
+                        for _ in range(a.time):
+                            tb = time.perf_counter()
+                            fn(*pre_ins, *outs, heads=H, tb0=0, n=n0)
+                            ttnn.synchronize_device(mesh)
+                            ts.append(round((time.perf_counter() - tb) * 1e3, 3))
+                        r[f"pre_{nm}_ms"] = sorted(ts)
             fr = flat_reference(P_h, db_h, win_h, taps_h, dt, negA, H, n0)
             R3 = fr[0].shape[0]
             for name, got_d, ref in zip(("q", "k", "v", "g", "beta"), (q_d, k_d, v_d, g_d, b_d), fr):

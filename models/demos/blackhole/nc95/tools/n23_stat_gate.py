@@ -167,10 +167,16 @@ def main():
 
         def oracle(toks, seq):
             """(gate law, the other law, TV between them)"""
-            pd = S.exact_probs(dec_logits(toks, seq), prm(0))
-            pp = S.exact_probs(last_logits(toks + list(seq))[2], prm(0))
+            ld, lp = dec_logits(toks, seq), last_logits(toks + list(seq))[2]
+            pd, pp = S.exact_probs(ld, prm(0)), S.exact_probs(lp, prm(0))
             g, o = (pd, pp) if a.oracle == "decode" else (pp, pd)
-            return g, o, 0.5 * float((pd - pp).abs().sum())
+            qd, qp = torch.log_softmax(ld, -1), torch.log_softmax(lp, -1)  # the raw rows (T = 1, no filter)
+            cmp = {"tv_filtered": 0.5 * float((pd - pp).abs().sum()),
+                   "kl_raw_dec_pre": float((qd.exp() * (qd - qp)).sum()), "kl_raw_pre_dec": float((qp.exp() * (qp - qd)).sum()),
+                   "kept_dec": int((pd > 0).sum()), "kept_pre": int((pp > 0).sum()),
+                   "argmax_same": int(ld.argmax()) == int(lp.argmax()), "max_abs_logit_diff": float((ld - lp).abs().max()),
+                   "rms_logit_diff": float((ld - lp).pow(2).mean().sqrt())}
+            return g, o, cmp
 
         def gdp_tensors(s):
             ts = []
@@ -238,7 +244,9 @@ def main():
             t0, _ = m.prefill(toks, st, mtp=False)
             res["t0"] = t0
             p1, _, tv1 = oracle(toks, [t0])
-            res["oracle_tv_decode_vs_prefill"] = {"pos1": tv1}
+            _, _, tv0 = oracle(toks[:-1], [toks[-1]])  # position 0 (the first token's row) as well
+            res["oracle_decode_vs_prefill"] = {"pos0": tv0, "pos1": tv1}
+            print(cname, "oracle_decode_vs_prefill", json.dumps(res["oracle_decode_vs_prefill"]), flush=True)
             # ---------------------------------------------------------------- arms
             samples = {}
             for arm in a.arms:
@@ -325,11 +333,11 @@ def main():
             oracle2 = {}
             for x1, _ in c1:
                 oracle2[x1], _, tv = oracle(toks, [t0, x1])
-                res["oracle_tv_decode_vs_prefill"][f"pos2|{x1}"] = tv
+                res["oracle_decode_vs_prefill"][f"pos2|{x1}"] = tv
             c12 = Counter(x[:2] for x in allx).most_common(1)[0][0]
             oracle3, _, tv = oracle(toks, [t0, *c12])
-            res["oracle_tv_decode_vs_prefill"]["pos3"] = tv
-            print(cname, "oracle_tv_decode_vs_prefill", json.dumps(res["oracle_tv_decode_vs_prefill"]), flush=True)
+            res["oracle_decode_vs_prefill"]["pos3"] = tv
+            print(cname, "oracle_decode_vs_prefill", json.dumps(res["oracle_decode_vs_prefill"]), flush=True)
             res["cond_x1"], res["cond_x12"] = [x for x, _ in c1], list(c12)
             for arm, xs in samples.items():
                 r = test_counts(Counter(x[0] for x in xs), p1, rng=rng)

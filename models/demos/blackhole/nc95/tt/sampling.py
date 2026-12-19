@@ -289,6 +289,13 @@ def sample_mirror(W_full: np.ndarray, seed: int, pos: int, row: int, tp: int, co
     return T[merge_cards(S, seed, pos, row, dcard)], S, T
 
 
+def host_pick(st_host: torch.Tensor, row: int, seed: int, pos: int, dom_card: int) -> int:
+    """the card merge on the host: st_host = the gathered head_sample rows (fp32 [tp, 1, O, 16]); returns the token"""
+    h = st_host.reshape(st_host.shape[0], -1, 16).double()
+    Sc = [int(h[c, row, 2]) + (int(h[c, row, 3]) << 24) for c in range(h.shape[0])]
+    return int(h[merge_cards(Sc, seed, pos, row, dom_card), row, 1])
+
+
 def bitlen(x: int) -> int:
     return int(x).bit_length()
 

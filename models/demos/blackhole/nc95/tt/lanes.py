@@ -40,6 +40,8 @@ from models.demos.blackhole.nc95.tt.decode import (
     SPEC_DEV,
     SPEC_EMB,
     Decoder,
+    _samp_buffers,
+    _set_params,
     SpecDecoder,
     _Host,
     bucket,
@@ -157,21 +159,48 @@ class LaneDecoder(_Traced):
         self.smax = _smax(states[0])
         self.inp = LaneInputs(m, self.B, 1)
         self.key_ar = m.key_arange(self.smax)
+        self.samp = _samp_buffers(m)  # N23 (allocated before any capture)
         self._setup(m)
 
     def _run(self, Sps):
         h = self.m.forward_x(self.inp.x, self.states, self.inp.lanepos(self.key_ar, Sps))
         return self.m.head_top1(h, self.m.vocab_ar)
 
-    def step(self, tokens, pos):
-        """tokens[l] at position pos[l] for every lane; returns the B greedy next tokens (list)."""
+    def _run_s(self, Sps):
+        """N23: both outputs: the greedy pairs (greedy lanes) and the gathered head_sample rows (sampled lanes)"""
+        h = self.m.forward_x(self.inp.x, self.states, self.inp.lanepos(self.key_ar, Sps))
+        lg, pair, st = self.m.sample_rows(h, self.samp["sp"], self.samp["dr"], [self.inp.pos_i[l][0] for l in range(self.B)],
+                                          self.B, 1, 1)
+        ttnn.deallocate(lg)
+        return ttnn.concat([ttnn.pad(pair, [(0, 0), (0, 0), (0, 0), (0, 14)], 0.0), st], dim=0)
+
+    def step(self, tokens, pos, params=None):
+        """tokens[l] at position pos[l] for every lane; returns the B next tokens (list): greedy, or (N23) sampled for
+        the lanes whose params[l] is a non-greedy sampling.SamplingParams (device params only)."""
         m = self.m
+        sampled = params is not None and any(p is not None and not p.greedy for p in params)
         self.inp.set(m.emb[torch.as_tensor(tokens, dtype=torch.long).reshape(-1)].float(), pos)
         Sps = tuple(bucket(p + 1, self.smax) for p in pos)
+        if not sampled:
+            self._enter(Sps)
+            out = self._exec(("step", Sps), lambda: self._run(Sps))
+            self.warm = True
+            return self._tokens(out).tolist()
+        from models.demos.blackhole.nc95.tt import sampling as SM
+
+        assert all(p is None or p.greedy or p.device_ok for p in params), params
+        _set_params(self.samp, params)
+        if self.use_trace and ("step_s", Sps) not in self.traces:
+            self.m.release_traces()
         self._enter(Sps)
-        out = self._exec(("step", Sps), lambda: self._run(Sps))
+        out = self._exec(("step_s", Sps), lambda: self._run_s(Sps))
         self.warm = True
-        return self._tokens(out).tolist()
+        h = out.t if isinstance(out, _Host) else ttnn.to_torch(ttnn.get_device_tensors(out)[0]).float()
+        tp = h.shape[0] // 2
+        h = h.reshape(2 * tp, 1, -1, 16)
+        greedy = self.m.pick_top1(h[:tp, :, :, :2]).tolist()
+        return [greedy[l] if (params[l] is None or params[l].greedy) else
+                SM.host_pick(h[tp:], l, params[l].seed, pos[l] + 1, SM.DOM_TGT) for l in range(self.B)]
 
 
 class LaneSpecDecoder(_Traced):
@@ -213,6 +242,10 @@ class LaneSpecDecoder(_Traced):
             vp = dict(vpos_f=self.vin.pos_f, vpos_i=self.vin.pos_i) if SPEC_EMB else {}
             self.ctl = Ctl(m.mesh, B, R, depth, [self.vin.pos_i[l][0] for l in range(B)], self.onehot, self.cin.pos_f,
                            [self.cin.pos_i[l][0] for l in range(B)], **vp)
+            from models.demos.blackhole.nc95.tt.fused.samp_ctl import SampCtl
+
+            self.sctl = SampCtl(self.ctl, m.d.vocab, m.tp)  # N23 (allocated before any capture)
+        self._dev_kind = "g"
         self._setup(m)
         self.stats = {"steps": 0, "accepted": [], "verify_ms": [], "commit_ms": [], "draft_ms": [], "chain_ms": []}
 
@@ -276,6 +309,116 @@ class LaneSpecDecoder(_Traced):
         for kk in ("commit_ms", "draft_ms", "chain_ms"):
             s[kk].append(0.0)
         return [tg[l][: acc[l] + 1] for l in range(B)], [[int(t) for t in d] for d in nxt]
+
+    # N23 sampled units (tt/decode.SpecDecoder's, per lane)
+    def _verify_s(self, Sps):
+        from models.demos.blackhole.nc95.tt.fused import gdp_commit, head_sample
+
+        m, ctl, sc, B = self.m, self.ctl, self.sctl, self.B
+        h = m.forward_x(self.vin.x, self.states, self.vin.lanepos(self.key_ar, Sps))
+        ttnn.copy(h, self.Hv)
+        pos = [self.vin.pos_i[l][0] for l in range(B)]
+        lg, pair, st = m.sample_rows(h, sc.sp, ctl.drafts, pos, B, self.R, self.k, probe=True)
+        ctl.accept(pair)
+        sc.accept(st)
+        res = head_sample.residual(lg, pair, sc.sp, ctl.drafts, m.vocab_ar, pos, B=B, R=self.R, K=self.k, qc=sc.qcache,
+                                   abuf=ctl.abuf, qbuf=sc.qbuf, stats=st)
+        sc.final(st, m.gather0(res))
+        ttnn.deallocate(lg)
+        for l in range(B):
+            gdp_commit.run(self.gdp[l], [l] * len(self.gdp[l]), abuf=ctl.abuf)
+        return pair
+
+    def _pick_s(self, hrows, bump):
+        m, ctl, sc = self.m, self.ctl, self.sctl
+        lg, pair, st = m.sample_rows(hrows, sc.sp, ctl.drafts, [self.cin.pos_i[l][0] for l in range(self.B)], self.B, 1,
+                                     self.k, draft=True, qc=sc.qcache)
+        ttnn.deallocate(lg)
+        ctl.pick(pair, bump=bump)
+        sc.pick(st, pair)
+        return pair
+
+    def _draft_s(self, Sps):
+        g = self.m.mtp_x(self.din.x, self.Hv, self.states, self.din.lanepos(self.key_ar, Sps))
+        g32 = ttnn.typecast(g, ttnn.float32)
+        sels = [ttnn.sum(ttnn.multiply(g32, oh), dim=2, keepdim=True) for oh in self.onehot]
+        sel = ttnn.typecast(sels[0] if self.B == 1 else ttnn.concat(sels, dim=2), ttnn.bfloat16)
+        ttnn.copy(sel, self.Hc)
+        return self._pick_s(sel, False)
+
+    def _chain_s(self, Sps):
+        g = self.m.mtp_x(self.cin.x, self.Hc, self.states, self.cin.lanepos(self.key_ar, Sps))
+        ttnn.copy(g, self.Hc)
+        return self._pick_s(g, True)
+
+    def _step_units_s(self, Sps):
+        ctl, emb = self.ctl, self.emb
+        self._verify_s(Sps)
+        emb.lookup(ctl.idx_d, self.din.x)
+        pair = self._draft_s(Sps)
+        for _ in range(self.k - 1):
+            emb.lookup(ctl.idx_c, self.cin.x)
+            self._chain_s(Sps)
+        emb.lookup(ctl.idx_v, self.vin.x)
+        ctl.advance(pair)
+
+    def _step_sampled(self, t0s, drafts, ps, params):
+        m, k, B, R, ctl, sc = self.m, self.k, self.B, self.R, self.ctl, self.sctl
+        ts = time.time()
+        sc.set_params(params)
+        drafts = [[int(d) for d in dl] for dl in drafts]
+        emb = self.emb is not None
+        key = (tuple(int(t) for t in t0s), tuple(tuple(d) for d in drafts))
+        if emb:
+            key = key + (tuple(int(p) for p in ps),)
+        fresh = self._dev_next != key or self._dev_kind != "s"
+        rows = []
+        for l in range(B):
+            rows += [int(t0s[l])] + drafts[l]
+        if fresh or not emb:
+            self.vin.set(m.emb[torch.tensor(rows)].float(), ps)
+        if fresh:
+            ctl.set_drafts(drafts)
+            sc.invalidate()
+        Sps = tuple(bucket(p + R, self.smax) for p in ps)
+        if self.use_trace and (("step_s" if emb else "verify_s"), Sps) not in self.traces:
+            m.release_traces()
+        self._enter(Sps)
+        if emb:
+            self._exec(("step_s", Sps), lambda: self._step_units_s(Sps))
+            rec = ctl.read()
+            tg, acc, nxt = ctl.tgt(rec), ctl.acc(rec), ctl.picked(rec, k)
+            t1 = t2 = t3 = time.time()
+        else:
+            self._exec(("verify_s", Sps), lambda: self._verify_s(Sps))
+            rec = ctl.read()
+            tg, acc = ctl.tgt(rec), ctl.acc(rec)
+            t1 = time.time()
+            self.din.set_x(m.emb[torch.tensor([t for l in range(B) for t in tg[l]])].float())
+            self._exec(("draft_s", Sps), lambda: self._draft_s(Sps))
+            nxt = ctl.picked(ctl.read(), 1)
+            t2 = time.time()
+            for j in range(k - 1):
+                self.cin.set_x(m.emb[torch.tensor([nxt[l][-1] for l in range(B)])].float())
+                self._exec(("chain_s", Sps), lambda: self._chain_s(Sps))
+                pk = ctl.picked(ctl.read(), j + 2)
+                for l in range(B):
+                    nxt[l].append(pk[l][j + 1])
+            t3 = time.time()
+        nxt = [[int(t) for t in d] for d in nxt]
+        self._dev_next = (tuple(int(tg[l][acc[l]]) for l in range(B)), tuple(tuple(d) for d in nxt))
+        if emb:
+            self._dev_next = self._dev_next + (tuple(int(ps[l]) + acc[l] + 1 for l in range(B)),)
+        self._dev_kind = "s"
+        self.warm = True
+        s = self.stats
+        s["steps"] += 1
+        s["accepted"].append(acc)
+        s["verify_ms"].append(1e3 * (t1 - ts))
+        s["commit_ms"].append(0.0)
+        s["draft_ms"].append(1e3 * (t2 - t1))
+        s["chain_ms"].append(1e3 * (t3 - t2))
+        return [tg[l][: acc[l] + 1] for l in range(B)], nxt
 
     def _verify(self, Sps):
         h = self.m.forward_x(self.vin.x, self.states, self.vin.lanepos(self.key_ar, Sps))
@@ -369,9 +512,17 @@ class LaneSpecDecoder(_Traced):
         s["chain_ms"].append(1e3 * (t3 - t2))
         return [tg[l][: acc[l] + 1] for l in range(B)], nxt
 
-    def step(self, t0s, drafts, ps):
+    def step(self, t0s, drafts, ps, params=None):
         """One speculative step of every lane: t0s[l] the last emitted token, drafts[l] its k drafts, ps[l] its
-        position. Returns (emitted tokens per lane, next drafts per lane)."""
+        position. Returns (emitted tokens per lane, next drafts per lane). params (N23): per-lane
+        sampling.SamplingParams (None / greedy for a greedy lane); any sampled lane -> the sampled step."""
+        if params is not None and any(p is not None and not p.greedy for p in params):
+            assert self.dev and all(p is None or p.greedy or p.device_ok for p in params), params
+            from models.demos.blackhole.nc95.tt.sampling import GREEDY
+
+            return self._step_sampled(t0s, drafts, ps, [GREEDY if p is None else p for p in params])
+        if self.dev and self._dev_kind == "s":
+            self._dev_next, self._dev_kind = None, "g"
         if self.dev:
             return self._step_emb(t0s, drafts, ps) if self.emb is not None else self._step_dev(t0s, drafts, ps)
         m, k, B, R = self.m, self.k, self.B, self.R
@@ -458,9 +609,10 @@ class LaneDriver:
         if getattr(self.multi, "_dev_next", None) is not None:
             self.multi._dev_next = None  # a new sequence on a lane: the lanes decoder's device inputs are stale
         tb = time.time()
-        t0, g_last = m.prefill(toks, st, seg=self.seg, mtp=self.spec)
+        params = req.get("params")  # N23: sampling.SamplingParams (None = greedy)
+        t0, g_last = m.prefill(toks, st, seg=self.seg, mtp=self.spec, params=params)
         seq = {"id": req["id"], "lane": lane, "P": P, "gen": [t0], "max_new": req["max_new"], "drafts": None,
-               "prefill_s": time.time() - tb, "steps": []}
+               "prefill_s": time.time() - tb, "steps": [], "params": params}
         if self.spec:
             seq["drafts"] = self.one[lane].start(g_last, P)
         return seq
@@ -488,13 +640,15 @@ class LaneDriver:
             if len(act) == self.B:
                 seqs = [lanes[l] for l in act]
                 ps = [s["P"] + len(s["gen"]) - 1 for s in seqs]
+                pv = [s.get("params") for s in seqs]
+                pv = pv if any(p is not None for p in pv) else None
                 if self.spec:
-                    em, nd = self.multi.step([s["gen"][-1] for s in seqs], [s["drafts"] for s in seqs], ps)
+                    em, nd = self.multi.step([s["gen"][-1] for s in seqs], [s["drafts"] for s in seqs], ps, params=pv)
                     for s, e, d in zip(seqs, em, nd):
                         s["drafts"] = d
                         self._emit(s, e)
                 else:
-                    em = self.multi.step([s["gen"][-1] for s in seqs], ps)
+                    em = self.multi.step([s["gen"][-1] for s in seqs], ps, params=pv)
                     for s, t in zip(seqs, em):
                         self._emit(s, [t])
                     em = [[t] for t in em]
@@ -504,9 +658,9 @@ class LaneDriver:
                 s = lanes[l]
                 p = s["P"] + len(s["gen"]) - 1
                 if self.spec:
-                    e, s["drafts"] = self.one[l].step(s["gen"][-1], s["drafts"], p)
+                    e, s["drafts"] = self.one[l].step(s["gen"][-1], s["drafts"], p, params=s.get("params"))
                 else:
-                    e = [int(self.one[l].step([s["gen"][-1]], p)[0])]
+                    e = [int(self.one[l].step([s["gen"][-1]], p, params=s.get("params"))[0])]
                 self._emit(s, e)
                 em = [e]
                 rec = {"mode": "1", "lanes": act, "ms": 1e3 * (time.time() - ts)}

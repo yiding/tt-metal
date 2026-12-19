@@ -249,9 +249,10 @@ class NC95Device:
         self.masks.clear()
         return h
 
-    def prefill(self, tokens, st, seg: int = 2048, mtp: bool = False):
+    def prefill(self, tokens, st, seg: int = 2048, mtp: bool = False, params=None):
         """Prefill `tokens` from position 0 in segments of `seg` rows (tile-aligned starts; bounds the activation
-        workspace). Returns (greedy next token, drafter output hidden of the last row or None). With mtp the
+        workspace). Returns (next token: greedy, or sampled under `params` (N23), drafter output hidden of the last
+        row or None). With mtp the
         drafter KV rows 0..P-1 are written too (row j: token j+1, target hidden j)."""
         tokens = [int(t) for t in tokens]
         P = len(tokens)
@@ -263,7 +264,10 @@ class NC95Device:
             h = self.forward(tokens[a:b], st)
             if b == P:
                 hl = ttnn.slice(h, [0, 0, b - a - 1, 0], [1, 1, b - a, self.d.dim])
-                t0 = int(self.pick_top1(R.card_tensors(self.head_top1(hl, self.vocab_ar))[0])[0])
+                if params is None or params.greedy:
+                    t0 = int(self.pick_top1(R.card_tensors(self.head_top1(hl, self.vocab_ar))[0])[0])
+                else:  # N23: the first token sampled under `params`
+                    t0 = self.sample_first(hl, params, P)
             if mtp:
                 nxt = tokens[a + 1 : b + 1] if b < P else tokens[a + 1 : P] + [t0]
                 g = self.mtp_step(nxt, h, st, a)
@@ -343,6 +347,69 @@ class NC95Device:
         if self.tp == 1:
             return pair
         return self.ops.cc.all_gather(pair, dim=0, memory_config=DRAM)
+
+    # ------------------------------------------------------------------------------------------------ sampling (N23)
+    def head_pair(self, h):
+        """the LM head logits fp32 [1, 1, T, V/tp] (kept for the sampler) and the gathered greedy pairs [tp, 1, T, 2]
+        (head_top1's, same programs)"""
+        lg = self.ops.linear(h, self.W["head"], dtype=ttnn.float32)
+        if HEAD_ARGMAX_FUSED and int(tuple(lg.shape)[-2]) <= 16:
+            from models.demos.blackhole.nc95.tt.fused import head_argmax
+
+            pair = head_argmax.run(lg, self.vocab_ar)
+        else:
+            mx = ttnn.max(lg, dim=-1, keepdim=True)
+            idx = ttnn.min(ttnn.where(ttnn.eq(lg, mx), self.vocab_ar, 1e9), dim=-1, keepdim=True)
+            pair = ttnn.concat([mx, idx], dim=-1)
+        return lg, self.gather0(pair)
+
+    def gather0(self, t):
+        return t if self.tp == 1 else self.ops.cc.all_gather(t, dim=0, memory_config=DRAM)
+
+    def sample_rows(self, h, sp, drafts, pos, B, R, K, draft=False, probe=False, qc=None):
+        """head + head_sample.rows: (lg, gathered pairs, gathered sample rows [tp, 1, T, 16])"""
+        from models.demos.blackhole.nc95.tt.fused import head_sample
+
+        lg, pair = self.head_pair(h)
+        st = head_sample.rows(lg, pair, sp, drafts, self.vocab_ar, pos, B=B, R=R, K=K, draft=draft, probe=probe, qc=qc)
+        return lg, pair, self.gather0(st)
+
+    def samp_host(self):
+        """small device buffers for eager host-merged draws (the prefill's first token); allocated on first use, which
+        is in prefill (no trace alive)"""
+        if getattr(self, "_samp_host", None) is None:
+            rep = ttnn.ReplicateTensorToMesh(self.mesh)
+
+            def u32(n):
+                return ttnn.from_torch(torch.zeros(1, 1, 1, n, dtype=torch.int32), dtype=ttnn.uint32,
+                                       layout=ttnn.ROW_MAJOR_LAYOUT, device=self.mesh, mesh_mapper=rep, memory_config=DRAM)
+
+            pos = ttnn.from_torch(torch.zeros(1, dtype=torch.int32), dtype=ttnn.int32, device=self.mesh, mesh_mapper=rep)
+            self._samp_host = {"sp": u32(64), "dr": u32(32), "pos": pos, "params": None}
+        return self._samp_host
+
+    def sample_first(self, hl, params, P):
+        """the prefill's first token under `params` (the token at position P; draw keyed by P, as a plain decode
+        step at P - 1 would be)"""
+        from models.demos.blackhole.nc95.tt import sampling as SM
+        from models.demos.blackhole.nc95.tt.fused.samp_ctl import words_tensor
+
+        rep = ttnn.ReplicateTensorToMesh(self.mesh)
+        sh = self.samp_host()
+        if not params.device_ok:
+            lg = self.ops.linear(hl, self.W["head"], dtype=ttnn.float32)
+            out = SM.host_sample(R.to_host(lg, self.mesh, dim=-1).reshape(-1), params, P)
+            ttnn.deallocate(lg)
+            return out
+        if sh["params"] != params:
+            ttnn.copy_host_to_device_tensor(ttnn.from_torch(words_tensor(params.words(), 64), dtype=ttnn.uint32,
+                                                            layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=rep), sh["sp"])
+            sh["params"] = params
+        ttnn.copy_host_to_device_tensor(ttnn.from_torch(torch.tensor([P - 1], dtype=torch.int32), dtype=ttnn.int32,
+                                                        mesh_mapper=rep), sh["pos"])
+        lg, _, st = self.sample_rows(hl, sh["sp"], sh["dr"], [sh["pos"]], 1, 1, 1)
+        ttnn.deallocate(lg)
+        return SM.host_pick(ttnn.to_torch(ttnn.get_device_tensors(st)[0]).float(), 0, params.seed, P, SM.DOM_TGT)
 
     def vocab_arange(self):
         V = self.d.vocab

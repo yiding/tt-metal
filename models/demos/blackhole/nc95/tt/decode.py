@@ -57,6 +57,34 @@ def dev_embedding(m):
     return m.emb_dev
 
 
+def _samp_buffers(m):
+    """N23 per-decoder sampling inputs of the plain decoders: lane params sp (uint32 [64]) and an unused draft list"""
+    rep = ttnn.ReplicateTensorToMesh(m.mesh)
+
+    def u32(n):
+        return ttnn.from_torch(torch.zeros(1, 1, 1, n, dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT,
+                               device=m.mesh, mesh_mapper=rep, memory_config=DRAM)
+
+    return {"sp": u32(64), "dr": u32(32), "params": None, "mesh": m.mesh}
+
+
+def _set_params(samp, params):
+    """write the lane params (a list per lane, or one) to samp["sp"] when they changed"""
+    from models.demos.blackhole.nc95.tt.fused.samp_ctl import words_tensor
+    from models.demos.blackhole.nc95.tt.sampling import GREEDY
+
+    ps = list(params) if isinstance(params, (list, tuple)) else [params]
+    ps = [GREEDY if p is None else p for p in ps]
+    if samp["params"] == ps:
+        return
+    words = []
+    for p in ps:
+        words += p.words()
+    ttnn.copy_host_to_device_tensor(ttnn.from_torch(words_tensor(words, 64), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT,
+                                                    mesh_mapper=ttnn.ReplicateTensorToMesh(samp["mesh"])), samp["sp"])
+    samp["params"] = ps
+
+
 def bucket(nkeys: int, smax: int) -> int:
     b = MIN_BUCKET
     while b < nkeys:
@@ -119,40 +147,66 @@ class Decoder:
         self.inp = StepInputs(m, rows)
         self.key_ar = m.key_arange(self.smax)
         self.vocab_ar = m.vocab_ar
-        self.traces = {}  # Sp -> (trace id, out pair)
+        self.traces = {}  # Sp (greedy) or (Sp, "s" sampled / "h" host-sampled logits) -> (trace id, out)
         self.capture_s = {}
         m.decoders.append(self)
         self.trace_mb = {}  # trace region in use after each capture (MB per card)
+        self.samp = _samp_buffers(m) if rows == 1 else None  # N23 (allocated before any capture)
 
-    def _run(self, Sp):
+    def _run(self, Sp, kind="g"):
         dp = self.inp.devpos(self.key_ar, Sp)
         h = self.m.forward_x(self.inp.x, self.st, dp)
+        if kind == "s":  # N23 device draw: the gathered head_sample rows
+            lg, _, st = self.m.sample_rows(h, self.samp["sp"], self.samp["dr"], [self.inp.pos_i[0]], 1, 1, 1)
+            ttnn.deallocate(lg)
+            return st, h
+        if kind == "h":  # N23 host fallback (top_p < 1 / top_k): the logits
+            return self.m.ops.linear(h, self.m.W["head"], dtype=ttnn.float32), h
         return self.m.head_top1(h, self.vocab_ar), h
 
-    def step(self, tokens, pos0: int):
-        """Run the target on `rows` tokens at positions pos0..; returns the greedy token ids (torch [rows]).
+    def _token(self, out, kind, params, pos0):
+        from models.demos.blackhole.nc95.tt import sampling as SM
+
+        if kind == "g":
+            return self.m.pick_top1(ttnn.to_torch(ttnn.get_device_tensors(out)[0]).float())
+        if kind == "s":
+            t = SM.host_pick(ttnn.to_torch(ttnn.get_device_tensors(out)[0]).float(), 0, params.seed, pos0 + 1, SM.DOM_TGT)
+        else:
+            from models.demos.blackhole.nc95.tt import runtime as R
+
+            t = SM.host_sample(R.to_host(out, self.m.mesh, dim=-1).reshape(-1), params, pos0 + 1)
+        return torch.tensor([t])
+
+    def step(self, tokens, pos0: int, params=None):
+        """Run the target on `rows` tokens at positions pos0..; returns the greedy token ids (torch [rows]), or (N23,
+        rows 1, params a sampling.SamplingParams not greedy) the sampled next token (torch [1]).
         The state's KV rows pos0.. and GDP states advance (callers own st['pos'])."""
         m = self.m
+        kind = "g" if params is None or params.greedy else ("s" if params.device_ok else "h")
+        if kind == "s":
+            assert self.samp is not None, "sampled decode needs rows == 1"
+            _set_params(self.samp, params)
         self.inp.set(m.emb[torch.as_tensor(tokens, dtype=torch.long).reshape(-1)].float(), pos0)
         Sp = bucket(pos0 + self.rows, self.smax)
+        key = Sp if kind == "g" else (Sp, kind)
         if not self.use_trace:
-            pair, h = self._run(Sp)
-        elif Sp in self.traces:
-            tid, pair = self.traces[Sp]
+            pair, h = self._run(Sp, kind)
+        elif key in self.traces:
+            tid, pair = self.traces[key]
             ttnn.execute_trace(m.mesh, tid, cq_id=0, blocking=False)
         else:
             m.release_traces()  # before any eager run (module docstring)
-            pair, h = self._run(Sp)  # the real step, eager (compiles the bucket's programs)
-            out = m.pick_top1(ttnn.to_torch(ttnn.get_device_tensors(pair)[0]).float())
+            pair, h = self._run(Sp, kind)  # the real step, eager (compiles the bucket's programs)
+            out = self._token(pair, kind, params, pos0)
             t0 = time.time()
             tid = ttnn.begin_trace_capture(m.mesh, cq_id=0)
-            tpair, _ = self._run(Sp)
+            tpair, _ = self._run(Sp, kind)
             ttnn.end_trace_capture(m.mesh, tid, cq_id=0)
-            self.traces[Sp] = (tid, tpair)
-            self.capture_s[Sp] = time.time() - t0
-            self.trace_mb[Sp] = trace_mb(m.mesh)
+            self.traces[key] = (tid, tpair)
+            self.capture_s[key] = time.time() - t0
+            self.trace_mb[key] = trace_mb(m.mesh)
             return out
-        return m.pick_top1(ttnn.to_torch(ttnn.get_device_tensors(pair)[0]).float())
+        return self._token(pair, kind, params, pos0)
 
     def release(self):
         for tid, _ in self.traces.values():
@@ -206,6 +260,7 @@ class SpecDecoder:
         self.key_ar = m.key_arange(self.smax)
         self.dev = SPEC_DEV and COMMIT_FUSED and all(s.get("fused") for s in self.gdp)
         self.ctl, self._dev_next, self.emb = None, None, None
+        self._dev_kind = "g"  # N23: which kind of step left the device inputs ("g" greedy / "s" sampled)
         if self.dev:  # N22 device accept (module SPEC_DEV)
             from models.demos.blackhole.nc95.tt.fused.spec_ctl import Ctl
 
@@ -214,6 +269,9 @@ class SpecDecoder:
             vp = dict(vpos_f=[self.vin.pos_f], vpos_i=[self.vin.pos_i]) if SPEC_EMB else {}
             self.ctl = Ctl(m.mesh, 1, R, depth, [self.vin.pos_i[0]], [self.onehot], [self.cin.pos_f], [self.cin.pos_i[0]],
                            **vp)
+            from models.demos.blackhole.nc95.tt.fused.samp_ctl import SampCtl
+
+            self.sctl = SampCtl(self.ctl, m.d.vocab, m.tp)  # N23 sampled accept (allocated before any capture)
         self.traces = {}
         self.capture_s = {}
         self.trace_mb = {}
@@ -265,6 +323,112 @@ class SpecDecoder:
             ctl.pick(self._chain(Sp), bump=True)
         emb.lookup(ctl.idx_v, self.vin.x)
         ctl.advance(pair)
+
+    # N23 sampled units (device accept only): the draw, the rejection accept and the drafts' laws on the device
+    def _verify_s(self, Sp):
+        from models.demos.blackhole.nc95.tt.fused import gdp_commit, head_sample
+
+        m, ctl, sc = self.m, self.ctl, self.sctl
+        h = m.forward_x(self.vin.x, self.st, self.vin.devpos(self.key_ar, Sp))
+        ttnn.copy(h, self.Hv)
+        pos = [self.vin.pos_i[0]]
+        lg, pair, st = m.sample_rows(h, sc.sp, ctl.drafts, pos, 1, self.R, self.k, probe=True)
+        ctl.accept(pair)
+        sc.accept(st)
+        res = head_sample.residual(lg, pair, sc.sp, ctl.drafts, m.vocab_ar, pos, B=1, R=self.R, K=self.k, qc=sc.qcache,
+                                   abuf=ctl.abuf, qbuf=sc.qbuf, stats=st)
+        sc.final(st, m.gather0(res))
+        ttnn.deallocate(lg)
+        gdp_commit.run(self.gdp, [0] * len(self.gdp), abuf=ctl.abuf)
+        return pair
+
+    def _pick_s(self, hrow, bump):
+        m, ctl, sc = self.m, self.ctl, self.sctl
+        lg, pair, st = m.sample_rows(hrow, sc.sp, ctl.drafts, [self.cin.pos_i[0]], 1, 1, self.k, draft=True, qc=sc.qcache)
+        ttnn.deallocate(lg)
+        ctl.pick(pair, bump=bump)
+        sc.pick(st, pair)
+        return pair
+
+    def _draft_s(self, Sp):
+        g = self.m.mtp_x(self.din.x, self.Hv, self.st, self.din.devpos(self.key_ar, Sp))
+        sel = ttnn.sum(ttnn.multiply(ttnn.typecast(g, ttnn.float32), self.onehot), dim=2, keepdim=True)
+        sel = ttnn.typecast(sel, ttnn.bfloat16)
+        ttnn.copy(sel, self.Hc)
+        return self._pick_s(sel, False)
+
+    def _chain_s(self, Sp):
+        g = self.m.mtp_x(self.cin.x, self.Hc, self.st, self.cin.devpos(self.key_ar, Sp))
+        ttnn.copy(g, self.Hc)
+        return self._pick_s(g, True)
+
+    def _step_units_s(self, Sp):
+        ctl, emb = self.ctl, self.emb
+        self._verify_s(Sp)
+        emb.lookup(ctl.idx_d, self.din.x)
+        pair = self._draft_s(Sp)
+        for _ in range(self.k - 1):
+            emb.lookup(ctl.idx_c, self.cin.x)
+            self._chain_s(Sp)
+        emb.lookup(ctl.idx_v, self.vin.x)
+        ctl.advance(pair)
+
+    def _step_sampled(self, t0, drafts, p, params):
+        """step() under sampling params (N23): device accept path, sampled units; one record read per unit (stage 1)
+        or per step (stage 2, NC95_SPEC_EMB)."""
+        m, k, R, ctl, sc = self.m, self.k, self.R, self.ctl, self.sctl
+        ts = time.time()
+        sc.set_params([params])
+        drafts = [int(d) for d in drafts]
+        emb = self.emb is not None
+        nxt_key = (int(t0), tuple(drafts), int(p)) if emb else (int(t0), tuple(drafts))
+        fresh = self._dev_next != nxt_key or self._dev_kind != "s"
+        if emb:
+            if fresh:
+                self.vin.set(m.emb[torch.tensor([t0] + drafts)].float(), p)
+        else:
+            self.vin.set(m.emb[torch.tensor([t0] + drafts)].float(), p)
+        if fresh:  # the device's drafts are not this step's draws: point-mass accept for them
+            ctl.set_drafts([drafts])
+            sc.invalidate()
+        Sp = bucket(p + R, self.smax)
+        if self.use_trace and (("step_s" if emb else "verify_s"), Sp) not in self.traces:
+            m.release_traces()  # new sampled units: their first (eager) runs happen with no trace alive
+        self._enter(Sp)
+        if emb:
+            self._exec(("step_s", Sp), lambda: self._step_units_s(Sp))
+            rec = ctl.read()
+            tgt, a = ctl.tgt(rec)[0], ctl.acc(rec)[0]
+            nxt = [int(t) for t in ctl.picked(rec, k)[0]]
+            t1 = t2 = t3 = time.time()
+            self._dev_next = (int(tgt[a]), tuple(nxt), int(p) + a + 1)
+        else:
+            self._exec(("verify_s", Sp), lambda: self._verify_s(Sp))
+            rec = ctl.read()
+            tgt, a = ctl.tgt(rec)[0], ctl.acc(rec)[0]
+            t1 = time.time()
+            self.din.set_x(m.emb[torch.tensor(tgt)].float())
+            self._exec(("draft_s", Sp), lambda: self._draft_s(Sp))
+            tok = int(ctl.picked(ctl.read(), 1)[0][0])
+            nxt = [tok]
+            t2 = time.time()
+            for j in range(k - 1):
+                self.cin.set_x(m.emb[torch.tensor([tok])].float())
+                self._exec(("chain_s", Sp), lambda: self._chain_s(Sp))
+                tok = int(ctl.picked(ctl.read(), j + 2)[0][j + 1])
+                nxt.append(tok)
+            t3 = time.time()
+            self._dev_next = (int(tgt[a]), tuple(nxt))
+        self._dev_kind = "s"
+        self.warm = True
+        s = self.stats
+        s["steps"] += 1
+        s["accepted"].append(a)
+        s["verify_ms"].append(1e3 * (t1 - ts))
+        s["commit_ms"].append(0.0)
+        s["draft_ms"].append(1e3 * (t2 - t1))
+        s["chain_ms"].append(1e3 * (t3 - t2))
+        return tgt[: a + 1], nxt
 
     def _commit_all(self, a, full=False):
         if COMMIT_FUSED and all(s.get("fused") for s in self.gdp):
@@ -337,8 +501,14 @@ class SpecDecoder:
             out.append(tok)
         return out
 
-    def step(self, t0, drafts, p):
-        """One speculative step; returns (emitted tokens, next drafts)."""
+    def step(self, t0, drafts, p, params=None):
+        """One speculative step; returns (emitted tokens, next drafts). params (N23): sampling.SamplingParams; not
+        greedy -> the sampled step (rejection sampling on the device; device accept path and device params only)."""
+        if params is not None and not params.greedy:
+            assert self.dev and params.device_ok, ("sampled speculative decode needs NC95_SPEC_DEV and device params", params)
+            return self._step_sampled(t0, drafts, p, params)
+        if self.dev and self._dev_kind == "s":  # the device's drafts are a sampled step's: rewrite them
+            self._dev_next, self._dev_kind = None, "g"
         if self.dev:
             return self._step_emb(t0, drafts, p) if self.emb is not None else self._step_dev(t0, drafts, p)
         m, k = self.m, self.k

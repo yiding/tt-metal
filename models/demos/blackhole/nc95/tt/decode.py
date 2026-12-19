@@ -42,9 +42,10 @@ SPEC_DEPTH = int(os.environ.get("NC95_SPEC_DEPTH", "2"))
 # chain traces record their tokens on the device. The host reads one record per unit and writes only embedded rows.
 # "0" = the host accept (one-hot / position writes, commit trace per accepted row).
 SPEC_DEV = os.environ.get("NC95_SPEC_DEV", "1") != "0"
-# N22 stage 2 (opt-in: +0.8 GB / card): tok_embeddings on the device (tt/fused/spec_ctl.DevEmbedding), so a whole
-# speculative step (verify, accept, commit, draft, chain, next verify inputs) is ONE trace and one record read.
-SPEC_EMB = os.environ.get("NC95_SPEC_EMB", "0") == "1"
+# N22 stage 2 (default on, user 2026-12-19; +0.8 GB / card): tok_embeddings on the device
+# (tt/fused/spec_ctl.DevEmbedding), so a whole speculative step (verify, accept, commit, draft, chain, next verify
+# inputs) is ONE trace and one record read. "0" = the stage-1 units (host embeds the draft / chain rows).
+SPEC_EMB = os.environ.get("NC95_SPEC_EMB", "1") != "0"
 
 
 def dev_embedding(m):

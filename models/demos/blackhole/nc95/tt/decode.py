@@ -32,10 +32,11 @@ from models.demos.blackhole.nc95.tt.runtime import trace_mb
 
 MIN_BUCKET = int(os.environ.get("NC95_MIN_BUCKET", "256"))
 DEBUG = os.environ.get("NC95_DEBUG") == "1"
-# N11: speculative draft depth (verify rows = depth + 1); N10 model: depth 2 beats 3 at the current per-row verify cost
 # N11: the commit of all GDP states as one fused program (tt/fused/gdp_commit; exact)
 COMMIT_FUSED = os.environ.get("NC95_COMMIT_FUSED", "1") != "0"
-SPEC_DEPTH = int(os.environ.get("NC95_SPEC_DEPTH", "3"))
+# N11: speculative draft depth (verify rows = depth + 1). Default 2 (N11 bench: +5.1% geomean steady-state tok/s vs 3,
+# -0.9..+12.7% per prompt); revisit as the per-row verify cost falls (depth 3 wins once a verify row is cheap).
+SPEC_DEPTH = int(os.environ.get("NC95_SPEC_DEPTH", "2"))
 
 
 def bucket(nkeys: int, smax: int) -> int:

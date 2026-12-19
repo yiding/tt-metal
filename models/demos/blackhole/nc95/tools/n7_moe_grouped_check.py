@@ -163,7 +163,8 @@ def main():
 
             b1 = XL.Banked(*XL.relayout(d_w1, 1, 1, 0))
             b2 = XL.Banked(*XL.relayout(d_w2, 1, XI.Q, 0))
-            nb0 = (MG.NB1, MG.NB2, MG.WNOC)
+            nb0, bc0 = (MG.NB1, MG.NB2, MG.WNOC), MG.BANKED_CFG
+            MG.BANKED_CFG = None  # the sweep's (nb1, nb2, wnoc) on both layouts
             for cfg in a.banked:
                 v = [int(x) for x in cfg.split(",")]
                 MG.NB1, MG.NB2 = v[0], v[1]
@@ -172,6 +173,7 @@ def main():
                     ob = ttnn.to_torch(MG.routed(d_lat, d_idx, d_rl, d_owner, u1, u2, clamp=16.0)).float().view(T, -1)
                     res[f"{name}_{cfg}_equal"] = bool(torch.equal(ob, dev_out))
             MG.NB1, MG.NB2, MG.WNOC = nb0
+            MG.BANKED_CFG = bc0
         # (b) CPU mirror of the arithmetic (torch fp32 matmuls; the device's fp32 accumulation is not IEEE, info only)
         ref = torch.zeros(T, MG.LATENT, dtype=torch.float64)
         for e in range(E):

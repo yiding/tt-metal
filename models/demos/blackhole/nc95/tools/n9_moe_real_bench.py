@@ -45,6 +45,7 @@ def main():
     from models.demos.blackhole.nc95.tt.fused import moe_grouped as MG
     from models.demos.blackhole.nc95.tt.model import NC95Device
 
+    MG.BANKED_CFG = None  # N16: the configs below set NB1 / NB2 / WNOC on the banked layout too
     fid = {"hifi4": ttnn.MathFidelity.HiFi4, "hifi3": ttnn.MathFidelity.HiFi3, "hifi2": ttnn.MathFidelity.HiFi2}
     try:
         m = NC95Device(mesh, max_ctx=a.max_ctx, load_mtp=False)

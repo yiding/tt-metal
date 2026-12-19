@@ -55,6 +55,10 @@ ROT = os.environ.get("NC95_MG_ROT", "1") != "0"
 # NC95_MG_WSPLIT8 / 8 of the K rows); bitwise in every mode (same tiles, same CB layout)
 WNOC = int(os.environ.get("NC95_MG_WNOC", "2"))
 WSPLIT8 = int(os.environ.get("NC95_MG_WSPLIT8", "4"))
+# N16: (nb1, nb2, wnoc) on the banked expert layout (tt/fused/xlayout): nb 1 blocks read whole bank runs; wnoc 0 because
+# banked nb 1 wnoc 2 hangs now and then on the cards (call 7 of ctx8k, ~1 in 40 runs; under investigation).
+# None = NB1 / NB2 / WNOC (tools that sweep them).
+BANKED_CFG = tuple(int(v) for v in os.environ.get("NC95_MG_BANKED_CFG", "1,1,0").split(","))
 PROBE = 0  # timing probe (tools/n9_moe_gemm_bench.py): 1 = no weight reads, 2 = no GEMM math, 3 = no relu^2
 FIDELITY = {"hifi4": ttnn.MathFidelity.HiFi4, "hifi3": ttnn.MathFidelity.HiFi3, "hifi2": ttnn.MathFidelity.HiFi2}[
     os.environ.get("NC95_MG_FIDELITY", "hifi3")]
@@ -220,10 +224,11 @@ def gemm(lat_rm, d: Dispatch, rl, w1, w2, out_sorted, *, pass_index: int, clamp:
         assert (w2.layout.BW, w2.layout.order) == (1, 0), w2.layout
         w2_ks = w2.layout.KS
         w1, w2 = w1.t, w2.t
+    nb1, nb2, wnoc = BANKED_CFG if banked and BANKED_CFG else (NB1, NB2, WNOC)
     named = {"banked": int(banked), "w2_ks": w2_ks,
-             "latent_tiles": LATENT_TILES, "hidden_tiles": HIDDEN_TILES, "nb1": NB1, "nb2": NB2, "rmax": RMAX,
+             "latent_tiles": LATENT_TILES, "hidden_tiles": HIDDEN_TILES, "nb1": nb1, "nb2": nb2, "rmax": RMAX,
              "probe": PROBE, "sched_page_bytes": SCHED_PAGE_BYTES, "rl_width_tiles": -(-geo.local_experts // 32),
-             "w_tile_bytes": BF4_TILE, "wnoc": WNOC, "wsplit8": WSPLIT8, "inv_clamp_bits": _f32_bits(1.0 / clamp), "clamp_bits": _f32_bits(clamp)}
+             "w_tile_bytes": BF4_TILE, "wnoc": wnoc, "wsplit8": WSPLIT8, "inv_clamp_bits": _f32_bits(1.0 / clamp), "clamp_bits": _f32_bits(clamp)}
     ins = (lat_rm, d.schedule, d.sorted_tokens, rl, w1, w2)
     rd = F.reader(F.kernel_source(NAME, "gemm_reader.cpp"), crs, [v for t in ins for v in F.accessor_args(t)],
                   [(w.core, [t.buffer_address() for t in ins] + [pass_index * geo.columns + w.index,
@@ -241,17 +246,17 @@ def gemm(lat_rm, d: Dispatch, rl, w1, w2, out_sorted, *, pass_index: int, clamp:
     cbs = [
         F.cb(0, bf, 2048, LATENT_TILES, crs),  # cb_xrm
         F.cb(1, bf, 2048, RMAX * LATENT_TILES, crs),  # cb_x
-        F.cb(2, ttnn.bfloat4_b, BF4_TILE, 2 * LATENT_TILES * NB1, crs),  # cb_w1
-        F.cb(3, ttnn.bfloat4_b, BF4_TILE, 2 * HIDDEN_TILES * NB2, crs),  # cb_w2
-        F.cb(4, bf, 2048, 2 * NB1, crs),  # cb_hpre
+        F.cb(2, ttnn.bfloat4_b, BF4_TILE, 2 * LATENT_TILES * nb1, crs),  # cb_w1
+        F.cb(3, ttnn.bfloat4_b, BF4_TILE, 2 * HIDDEN_TILES * nb2, crs),  # cb_w2
+        F.cb(4, bf, 2048, 2 * nb1, crs),  # cb_hpre
         F.cb(5, bf, 2048, RMAX * HIDDEN_TILES, crs),  # cb_h
         F.cb(6, f32, 4096, RMAX, crs),  # cb_wt
-        F.cb(7, f32, 4096, 2 * NB2, crs),  # cb_out
+        F.cb(7, f32, 4096, 2 * nb2, crs),  # cb_out
         F.cb(8, U32, SCHED_PAGE_BYTES, 1, crs),  # cb_ctl
         F.cb(9, U32, RMAX * 128 + 32 * 64, 1, crs),  # cb_rscr
         F.cb(10, U32, SCHED_PAGE_BYTES, 1, crs),  # cb_wctl
     ]
-    sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=crs, initial_value=0) for i in (0, 1)] if WNOC == 2 else []
+    sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=crs, initial_value=0) for i in (0, 1)] if wnoc == 2 else []
     F.run(list(ins) + [out_sorted], F.program([rd, cp, wr], cbs, sems))
 
 

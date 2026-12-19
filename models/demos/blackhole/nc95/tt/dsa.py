@@ -141,6 +141,12 @@ class DSALayer:
                 ttnn.update_cache(st[name], x, pos)
             else:
                 assert pos % 32 == 0, f"prefill chunks start tile-aligned (pos {pos})"
+                if T % 32 and PAD_ZERO:
+                    # N25: fill_cache writes whole tiles, so cache rows pos+T..(next tile) get the projections of the
+                    # input's tile padding rows; this chunk's attention reads them as masked keys / values, and a
+                    # non-finite one passes the mask (0 * NaN). Zero them (exact for real rows: they only ever met
+                    # those rows as masked terms).
+                    ttnn.fill_implicit_tile_padding(x, 0.0)
                 ttnn.fill_cache(st[name], x, 0, update_idx=pos)
 
     # ------------------------------------------------------------------------------------------------ attention
@@ -372,6 +378,8 @@ class DSALayer:
         return ops.all_reduce(out, parts=parts)
 
 
+# N25: zero the tile padding rows of a prefill chunk's k / v / index keys before the whole-tile cache fill
+PAD_ZERO = os.environ.get("NC95_DSA_PAD_ZERO", "1") != "0"
 PREFILL_KEY_STEP = int(os.environ.get("NC95_PREFILL_KEY_STEP", "2048"))
 
 

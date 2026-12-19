@@ -40,6 +40,9 @@ ROUTE_FUSED = os.environ.get("NC95_MOE_ROUTE_FUSED", "1") != "0"
 # (tt/fused/relu2, slot_sum, resid.norm; N6a item 3); 0 = the composed ops
 SMALL_FUSED = os.environ.get("NC95_MOE_SMALL_FUSED", "1") != "0"
 FUSED_ROWS = 16
+# calls with <= 8 rows: the indexed experts (sparse_matmul pair + relu2 + slot sum) as one program that reads only the
+# valid on-card slots' experts (tt/fused/experts_idx, N6c); 0 = the composed chain above
+EXPERTS_FUSED = os.environ.get("NC95_MOE_EXPERTS_FUSED", "1") != "0"
 
 
 def _relu2_bf16(ops, x, clamp):
@@ -214,6 +217,10 @@ class MoELayer:
         if key not in self.cfg:
             self.cfg[key] = (_sparse_cfg(1, H, IDX_BW[0]), _sparse_cfg(1, L, IDX_BW[1]))
         c1, c2 = self.cfg[key]
+        if EXPERTS_FUSED and c <= 8:
+            from models.demos.blackhole.nc95.tt.fused import experts_idx
+
+            return experts_idx.run(lat, ids, w, self.w1, self.w2, k, self.d.relu2_clamp)
         if SMALL_FUSED and c <= FUSED_ROWS:
             from models.demos.blackhole.nc95.tt.fused import relu2, slot_sum
 

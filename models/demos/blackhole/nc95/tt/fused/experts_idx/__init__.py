@@ -1,0 +1,97 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""nc95 indexed experts (N6c): MoELayer.experts_slots as one program that reads only this card's routed experts.
+
+    h_s = bf16(lat[t(s)] @ w1[e_s]); h_s = bf16(relu(16 tanh(h_s / 16))^2)        (bitwise the composed chain's h)
+    acc[t] = sum_j ws[s] * (h_s @ w2[e_s]),  s = t*k + j, valid slots only (ws != 0)
+
+The composed indexed sparse_matmul runs every slot, off-card slots as local expert 0 with weight 0 (10 experts' weights
+per call); here a slot with weight 0 reads nothing. Cores: A = HT / nA cores own nA hidden columns each (w1, relu^2), and
+send each relu^2'd compact column (row s = slot s) to the LT cores of its k quarter; B = LT * Q cores own (output column
+m, k quarter q) (w2 over KQ = HT / Q k tiles); the q > 0 cores send their weighted partial to the q = 0 core of m,
+which sums the quarters in order and writes the output. The A cores are B cores 0..NA-1.
+
+lat bf16 [1, 1, T, L] (T <= 8), ids uint16 row-major [1, 1, 1, S], ws fp32 [1, 1, S, 1] (moe_route), w1 bfp4
+[1, E, L, H], w2 bfp4 [1, E, H, L] (interleaved tiles). Returns fp32 [1, 1, T, L] (this card's experts).
+"""
+
+from __future__ import annotations
+
+import os
+import struct
+
+import ttnn
+
+from models.demos.blackhole.nc95.tt.fused import resid
+from models.demos.blackhole.qwen38_flash_next.ttnn.fused import program as fp
+
+KDIR = "models/demos/blackhole/nc95/tt/fused/experts_idx/kernels"
+READER, COMPUTE, WRITER = (f"{KDIR}/{n}.cpp" for n in ("reader", "compute", "writer"))
+BF16, FP32, BF4, U32 = ttnn.bfloat16, ttnn.float32, ttnn.bfloat4_b, ttnn.uint32
+Q = int(os.environ.get("NC95_XIDX_Q", "4"))  # k quarters of the second product (B cores = LT * Q)
+NA_COLS = int(os.environ.get("NC95_XIDX_NA", "2"))  # hidden columns per A core
+MAX_ROWS = 8
+
+
+def f32bits(v: float) -> int:
+    return struct.unpack("<I", struct.pack("<f", float(v)))[0]
+
+
+def run(lat, ids, ws, w1, w2, k: int, clamp: float, q_split: int | None = None, na_cols: int | None = None):
+    mesh = lat.device()
+    T = int(tuple(lat.shape)[-2])
+    L = int(tuple(lat.shape)[-1])
+    H = int(tuple(w1.shape)[-1])
+    assert T <= MAX_ROWS and tuple(w2.shape)[-2:] == (H, L), (T, tuple(w1.shape), tuple(w2.shape))
+    LT, HT = L // 32, H // 32
+    Qs = q_split or Q
+    nA = na_cols or NA_COLS
+    assert HT % Qs == 0 and HT % nA == 0 and (HT // Qs) % nA == 0
+    KQ = HT // Qs
+    NA, NB = HT // nA, LT * Qs
+    N = max(NA, NB)
+    S = T * k
+    CT = (S + 31) // 32
+    WST = (S + 31) // 32
+    cs = resid.cores_for(mesh, N)
+    noc = resid.noc_coords(mesh)
+    out = fp.allocate([1, 1, T, L], FP32, ttnn.TILE_LAYOUT, mesh)
+    crs = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cs])
+    ids_bytes = (2 * S + 63) // 64 * 64
+    lat_face = (T + 1) // 2 * 64
+    r_cta = [T, k, LT, HT, KQ, Qs, CT, WST, ids_bytes, lat_face]
+    for t in (lat, w1, w2, ids, ws):
+        r_cta += fp.accessor_args(t)
+    w_cta = [T, k, LT, KQ, Qs, CT] + fp.accessor_args(out)
+    c_cta = [T, k, LT, KQ, Qs, CT, f32bits(clamp), f32bits(1.0 / clamp)]
+    r_rt, w_rt, c_rt = [], [], []
+    for i, c in enumerate(cs):
+        is_a = int(i < NA)
+        n0 = i * nA if is_a else 0
+        is_b = i < NB
+        q, m = (i // LT, i % LT) if is_b else (0, 0)
+        assert is_b, "every core is a B core (NA <= NB)"
+        r_rt.append((c, [lat.buffer_address(), w1.buffer_address(), w2.buffer_address(), ids.buffer_address(),
+                         ws.buffer_address(), is_a, n0, nA if is_a else 0, m, q, 0, 1]))
+        owner = cs[m]
+        wa = [out.buffer_address(), is_a, n0, nA if is_a else 0, m, q, 0, 1, *noc[(owner.x, owner.y)]]
+        qa = n0 // KQ
+        for d in range(LT):
+            dc = cs[qa * LT + d]
+            wa += noc[(dc.x, dc.y)]
+        w_rt.append((c, wa))
+        c_rt.append((c, [is_a, nA if is_a else 0, q]))
+    assert NA <= NB
+    reader = fp.reader_kernel(READER, crs, r_cta, r_rt)
+    writer = fp.writer_kernel(WRITER, crs, w_cta, w_rt)
+    compute = fp.compute_kernel(COMPUTE, crs, c_cta, c_rt, fp32_dest=True, unpack_to_dest_fp32=(8, 9, 11))
+    tb = fp.TILE_BYTES
+    table = ((0, BF16, LT), (1, BF4, 2 * LT), (2, BF16, 2), (3, BF16, 2 * CT), (4, BF16, 2 * CT), (5, BF16, KQ * CT),
+             (6, BF4, 2 * KQ), (7, FP32, 2), (8, FP32, k), (9, FP32, k), (10, FP32, 1), (11, FP32, max(Qs - 1, 1)),
+             (12, FP32, 1), (13, U32, 1), (14, U32, 1), (15, FP32, WST))
+    cbs = [fp.cb_descriptor(i, dt, tb[dt], n, crs) for i, dt, n in table]
+    sems = [fp.semaphore_descriptor(0, crs), fp.semaphore_descriptor(1, crs)]
+    fp.run_program([lat, w1, w2, ids, ws, out], fp.program_descriptor([reader, writer, compute], cbs, sems))
+    out.update_tensor_topology(lat.tensor_topology())
+    return out

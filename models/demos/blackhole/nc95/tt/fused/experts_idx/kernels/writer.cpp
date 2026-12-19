@@ -1,0 +1,131 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// nc95 indexed experts, writer.
+//   A role: per hidden column, row t(s) of each valid slot's h tile -> row s%32 of compact tile s/32; the relu^2'd
+//           compact column -> k slot (n % KQ) of cb_h on the LT B cores of quarter n / KQ (+ their sem_h).
+//   B role: row s%32 of each valid slot's partial o -> row t of P_j (j = s % KK, t = s / KK; rows of slots off this
+//           card zero); then the weighted partial to the owner's cb_rcv slot q-1 (+ sem_p), or (owner) the output.
+// Compile-time args: 0 T, 1 KK, 2 LT, 3 KQ, 4 Q, 5 CT; TensorAccessorArgs of the output.
+// Runtime args: out address; is_a, n0, nA; m, q; sem_h, sem_p; owner NoC (4); then LT destination NoCs (4 each):
+// NoC 0 x, y, NoC 1 x, y (this kernel's NoC pair is used).
+
+#include "api/dataflow/dataflow_api.h"
+#include "api/dataflow/circular_buffer.h"
+#include "api/core_local_mem.h"
+#include "cbs.h"
+
+using namespace xidx;
+
+namespace {
+constexpr uint32_t T = get_compile_time_arg_val(0);
+constexpr uint32_t KK = get_compile_time_arg_val(1);
+constexpr uint32_t LT = get_compile_time_arg_val(2);
+constexpr uint32_t KQ = get_compile_time_arg_val(3);
+constexpr uint32_t Q = get_compile_time_arg_val(4);
+constexpr uint32_t CT = get_compile_time_arg_val(5);
+}  // namespace
+
+void kernel_main() {
+    uint32_t a = 0;
+    const uint32_t out_addr = get_arg_val<uint32_t>(a++);
+    const uint32_t is_a = get_arg_val<uint32_t>(a++);
+    const uint32_t n0 = get_arg_val<uint32_t>(a++);
+    const uint32_t nA = get_arg_val<uint32_t>(a++);
+    const uint32_t m = get_arg_val<uint32_t>(a++);
+    const uint32_t q = get_arg_val<uint32_t>(a++);
+    const uint32_t sem_h = get_arg_val<uint32_t>(a++);
+    const uint32_t sem_p = get_arg_val<uint32_t>(a++);
+    const uint32_t owner_x = get_arg_val<uint32_t>(a + 2 * noc_index), owner_y = get_arg_val<uint32_t>(a + 2 * noc_index + 1);
+    a += 4;
+    const uint32_t dst_base = a;
+    constexpr auto out_args = TensorAccessorArgs<6>();
+    const auto OUT = TensorAccessor(out_args, out_addr);
+
+    CircularBuffer(cb_ctl).wait_front(1);
+    CoreLocalMem<volatile uint32_t> ctl(CircularBuffer(cb_ctl).get_read_ptr());
+    const uint32_t nv = ctl[0];
+
+    const uint32_t h_base = CircularBuffer(cb_h).get_write_ptr();  // the same L1 address on every core
+    if (is_a) {
+        for (uint32_t c = 0; c < nA; ++c) {
+            const uint32_t n = n0 + c;
+            CircularBuffer(cb_hc).reserve_back(CT);
+            CoreLocalMem<volatile uint32_t> hc(CircularBuffer(cb_hc).get_write_ptr());
+            for (uint32_t v = 0; v < nv; ++v) {
+                const uint32_t s = ctl[1 + v];
+                CircularBuffer(cb_hs).wait_front(1);
+                CoreLocalMem<volatile uint32_t> hs(CircularBuffer(cb_hs).get_read_ptr());
+                for (uint32_t f = 0; f < 2; ++f) {  // bf16 row: 8 words per face column
+                    const uint32_t src = row_elem(s / KK, f) / 2;
+                    const uint32_t dst = (s >> 5) * (bf16_tile_bytes / 4) + row_elem(s & 31, f) / 2;
+                    for (uint32_t w = 0; w < 8; ++w) {
+                        hc[dst + w] = hs[src + w];
+                    }
+                }
+                CircularBuffer(cb_hs).pop_front(1);
+            }
+            CircularBuffer(cb_hc).push_back(CT);
+
+            CircularBuffer(cb_hr).wait_front(CT);
+            const uint32_t src = CircularBuffer(cb_hr).get_read_ptr();
+            const uint32_t dst = h_base + (n % KQ) * CT * bf16_tile_bytes;
+            for (uint32_t d = 0; d < LT; ++d) {
+                const uint32_t x = get_arg_val<uint32_t>(dst_base + 4 * d + 2 * noc_index),
+                               y = get_arg_val<uint32_t>(dst_base + 4 * d + 2 * noc_index + 1);
+                noc_async_write(src, get_noc_addr(x, y, dst), CT * bf16_tile_bytes);
+            }
+            noc_async_write_barrier();
+            for (uint32_t d = 0; d < LT; ++d) {
+                const uint32_t x = get_arg_val<uint32_t>(dst_base + 4 * d + 2 * noc_index),
+                               y = get_arg_val<uint32_t>(dst_base + 4 * d + 2 * noc_index + 1);
+                noc_semaphore_inc(get_noc_addr(x, y, get_semaphore(sem_h)), 1);
+            }
+            CircularBuffer(cb_hr).pop_front(CT);
+        }
+    }
+
+    // B role: P_j rows t < T (zero off this card), then each valid slot's partial row
+    CircularBuffer(cb_p).reserve_back(KK);
+    CoreLocalMem<volatile uint32_t> p(CircularBuffer(cb_p).get_write_ptr());
+    for (uint32_t j = 0; j < KK; ++j) {
+        for (uint32_t t = 0; t < T; ++t) {
+            for (uint32_t f = 0; f < 2; ++f) {
+                const uint32_t o = j * 1024 + row_elem(t, f);
+                for (uint32_t c = 0; c < 16; ++c) {
+                    p[o + c] = 0;
+                }
+            }
+        }
+    }
+    for (uint32_t v = 0; v < nv; ++v) {
+        const uint32_t s = ctl[1 + v];
+        CircularBuffer(cb_os).wait_front(1);
+        CoreLocalMem<volatile uint32_t> os(CircularBuffer(cb_os).get_read_ptr());
+        for (uint32_t f = 0; f < 2; ++f) {
+            const uint32_t src = row_elem(s & 31, f);
+            const uint32_t dst = (s % KK) * 1024 + row_elem(s / KK, f);
+            for (uint32_t w = 0; w < 16; ++w) {
+                p[dst + w] = os[src + w];
+            }
+        }
+        CircularBuffer(cb_os).pop_front(1);
+    }
+    CircularBuffer(cb_p).push_back(KK);
+
+    if (q == 0) {
+        CircularBuffer(cb_out).wait_front(1);
+        noc_async_write(CircularBuffer(cb_out).get_read_ptr(), OUT.get_noc_addr(m), fp32_tile_bytes);
+        noc_async_write_barrier();
+        CircularBuffer(cb_out).pop_front(1);
+    } else {
+        CircularBuffer(cb_part).wait_front(1);
+        const uint32_t dst = CircularBuffer(cb_rcv).get_write_ptr() + (q - 1) * fp32_tile_bytes;
+        noc_async_write(CircularBuffer(cb_part).get_read_ptr(), get_noc_addr(owner_x, owner_y, dst), fp32_tile_bytes);
+        noc_async_write_barrier();
+        noc_semaphore_inc(get_noc_addr(owner_x, owner_y, get_semaphore(sem_p)), 1);
+        noc_async_atomic_barrier();
+        CircularBuffer(cb_part).pop_front(1);
+    }
+    noc_async_atomic_barrier();
+}

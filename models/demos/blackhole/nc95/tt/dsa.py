@@ -250,6 +250,10 @@ class DSALayer:
         """sparse_sdpa operands: the packed [V | K] row-major copy of cache rows < W [1, 1, W, 512] and the query
         [0 | q_h] padded to 16 heads, row-major [1, 16, Tp, 512]."""
         Hq, hd = self.Hq, self.hd
+        if GLUE and q.dtype == ttnn.bfloat16 and st["k"].dtype == ttnn.bfloat16 and Hq <= SPARSE_HEADS:
+            from models.demos.blackhole.nc95.tt.fused import dsa_glue
+
+            return dsa_glue.kv_pack(st["k"], st["v"], W), dsa_glue.q_pack(q, Hq)
         sl = lambda t: ttnn.slice(t, [0, 0, 0, 0], [1, 1, W, hd]) if int(tuple(t.shape)[-2]) != W else t  # noqa: E731
         kv = ttnn.to_layout(ttnn.concat([sl(st["v"]), sl(st["k"])], dim=-1), ttnn.ROW_MAJOR_LAYOUT)
         qh = ttnn.permute(ttnn.reshape(q, (1, Tp, Hq, hd)), (0, 2, 1, 3))  # [1, Hq, Tp, 256]
@@ -314,6 +318,12 @@ class DSALayer:
                      "kv_valid_rows": kv_end}
         rb = max(32, min(Tp, (PREFILL_SCORE_MB << 20) // (2 * W) // 32 * 32))
         outs = []
+        glue_out = None
+        if GLUE and PREFILL_SELECT != 3 and qh.layout == ttnn.ROW_MAJOR_LAYOUT and q.dtype == ttnn.bfloat16:
+            from models.demos.blackhole.nc95.tt import fused as F
+            from models.demos.blackhole.nc95.tt.fused import dsa_glue
+
+            glue_out = F.allocate((1, 1, Tp, Hq * hd), ttnn.bfloat16, ttnn.TILE_LAYOUT, ops.mesh)
         for r0 in range(0, Tp, rb):
             r1 = min(Tp, r0 + rb)
             n = r1 - r0
@@ -335,11 +345,20 @@ class DSALayer:
                                              scale=hd**-0.5, k_chunk_size=32, compute_kernel_config=sck,
                                              qk_start_dim=hd, **stage)  # [1, 16, n, 256] RM
             ttnn.deallocate(idx)
+            if glue_out is not None:  # N26: heads < Hq of the row-major o straight into the TILE output rows r0..
+                dsa_glue.o_unpack(o, glue_out, r0, Hq)
+                ttnn.deallocate(o)
+                continue
             if Hq < SPARSE_HEADS:
                 o = ttnn.slice(o, [0, 0, 0, 0], [1, Hq, n, hd])
             outs.append(o)
         if kv is not None:
             ttnn.deallocate(kv)
+        if glue_out is not None:
+            ttnn.deallocate(qh)
+            glue_out.update_tensor_topology(q.tensor_topology())
+            o = glue_out if Tp == T else ttnn.slice(glue_out, [0, 0, 0, 0], [1, 1, T, Hq * hd])
+            return o if o.dtype == ttnn.bfloat16 else ops.bf16(o)
         o = outs[0] if len(outs) == 1 else ttnn.concat(outs, dim=2)
         if PREFILL_SELECT == 3:  # [1, 1, Tp, Hq*256] already
             return ops.bf16(o if Tp == T else ttnn.slice(o, [0, 0, 0, 0], [1, 1, T, Hq * hd]))
@@ -380,6 +399,9 @@ class DSALayer:
 
 # N25: zero the tile padding rows of a prefill chunk's k / v / index keys before the whole-tile cache fill
 PAD_ZERO = os.environ.get("NC95_DSA_PAD_ZERO", "1") != "0"
+# N26: the prefill select path's layout glue around sparse_sdpa as single programs (tt/fused/dsa_glue: q pack, kv pack,
+# o unpack; exact copies, bitwise); 0 = the composed reshape / permute / concat / pad / to_layout chains
+GLUE = os.environ.get("NC95_DSA_GLUE", "1") != "0"
 PREFILL_KEY_STEP = int(os.environ.get("NC95_PREFILL_KEY_STEP", "2048"))
 
 

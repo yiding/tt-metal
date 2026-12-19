@@ -22,7 +22,8 @@ def main():
     ap.add_argument("--heads", type=int, default=12)
     ap.add_argument("--calls", type=int, default=32, help="calls per trace")
     ap.add_argument("--reps", type=int, default=10)
-    ap.add_argument("--arms", nargs="*", default=["fused", "composed", "clone"])
+    ap.add_argument("--arms", nargs="*", default=["fused", "composed", "clone"],
+                    help="fused, fused_nov (rows > 1 without snapshot / history writes), composed, clone")
     ap.add_argument("--out")
     a = ap.parse_args()
     mesh = R.open_mesh(1, trace_region_size=64 << 20)
@@ -70,11 +71,12 @@ def main():
             S_h = rnd(H, dk, dv, scale=0.05)
             win_h = rnd(3, C).bfloat16()
             for arm in a.arms:
-                if arm == "fused":
+                if arm in ("fused", "fused_nov"):  # N16 item 3: fused_nov = the same rows without snapshots / history
                     S_d = dev(S_h.reshape(1, H, dk, dv), ttnn.float32)
                     win_d = dev(win_h.reshape(1, 1, 3, C), ttnn.bfloat16)
-                    snap = dev(torch.zeros(rows, H, dk, dv), ttnn.float32) if verify else None
-                    hist = dev(torch.zeros(1, 1, rows + 3, C), ttnn.bfloat16) if verify else None
+                    vf = verify and arm == "fused"
+                    snap = dev(torch.zeros(rows, H, dk, dv), ttnn.float32) if vf else None
+                    hist = dev(torch.zeros(1, 1, rows + 3, C), ttnn.bfloat16) if vf else None
                     out = gdp_step.run(P_d, db_d, win_d, taps, gc_d, onw_d, S_d, heads=H, rows=rows, snap=snap, hist=hist)
 
                     def call():

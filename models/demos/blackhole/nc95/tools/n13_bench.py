@@ -67,9 +67,12 @@ def main():
     ap.add_argument("--max-new", type=int, default=0, help="0 = the prompt's max_new")
     ap.add_argument("--max-ctx", type=int, default=0, help="0 = longest prompt + max_new, rounded up to 1024")
     ap.add_argument("--trace-mb", type=int, default=384)
+    ap.add_argument("--depths", type=int, nargs="*", default=[],
+                    help="MTP on at these draft depths (modes on_d<k>), in addition to --modes; default depth = SPEC_DEPTH")
     ap.add_argument("--b1-gen", help="B=1 bench JSON (n4_bench) of the same commit: token identity per prompt/mode")
     a = ap.parse_args()
     P = {p["id"]: p for p in json.load(open(a.prompts))}
+    modes = list(a.modes) + [f"on_d{k}" for k in a.depths]
     reqs = [{"id": i, "tokens": P[i]["tokens"], "max_new": a.max_new or P[i]["max_new"]} for i in a.order]
     need = max(len(r["tokens"]) + r["max_new"] + 8 for r in reqs)
     max_ctx = a.max_ctx or (need + 1023) // 1024 * 1024
@@ -80,13 +83,14 @@ def main():
     from models.demos.blackhole.nc95.tt.model import NC95Device
 
     try:
-        m = NC95Device(mesh, max_ctx=max_ctx, lanes=2, load_mtp="on" in a.modes)
+        m = NC95Device(mesh, max_ctx=max_ctx, lanes=2, load_mtp=any(x.startswith("on") for x in modes))
         out["model_load_s"] = m.load_s
-        states = [m.new_state(mtp="on" in a.modes) for _ in range(2)]
-        drv = {mode: LaneDriver(m, spec=(mode == "on"), states=states) for mode in a.modes}
+        states = [m.new_state(mtp=any(x.startswith("on") for x in modes)) for _ in range(2)]
+        drv = {mode: LaneDriver(m, spec=mode.startswith("on"), states=states,
+                                depth=int(mode[4:]) if mode.startswith("on_d") else None) for mode in modes}
         out["dram_after_alloc"] = R.dram_view(mesh)
         print("loaded", m.load_s, out["dram_after_alloc"], flush=True)
-        for mode in a.modes:
+        for mode in modes:
             d = drv[mode]
             d.log = []
             lb = load_avg()

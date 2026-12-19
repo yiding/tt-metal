@@ -116,6 +116,9 @@ def main():
                          "(the arms' own numerics) or a prefill of the whole sequence (both are recorded)")
     ap.add_argument("--compare-only", action="store_true",
                     help="only the decode-vs-prefill reference comparison (positions 0, 1, 2 | top x1, 3 | top x1 x2)")
+    ap.add_argument("--save-rows", help="--compare-only: save the decode / prefill logit rows (torch file) for the CPU "
+                                         "oracle comparison (tools/n23_ref_rows.py)")
+    ap.add_argument("--pure-max", type=int, default=400, help="--save-rows: pure-decode rows for contexts up to this length")
     a = ap.parse_args()
     ctxs = contexts(a.contexts)
     src = contexts([a.auto_src])[0][1] if a.auto else []
@@ -167,9 +170,30 @@ def main():
             ttnn.deallocate(o)
             return lg
 
+        saved_rows = {}
+
+        def pure_rows(toks, seq, split=32):
+            """eager one-row decode of toks[split:] + seq on top of a prefill of toks[:split] (no long-prefill handoff):
+            the logit rows after toks[-1] and after each seq token (positions 0..len(seq))"""
+            m.release_traces()
+            m.reset_state(st)
+            m.prefill(toks[:split], st, mtp=False)
+            rest = list(toks[split:]) + list(seq)
+            rows = []
+            for j, t in enumerate(rest):
+                od.inp.set(m.emb[torch.tensor([t])].float(), split + j)
+                o, _ = od._run(bucket(split + j + 1, od.smax), "h")
+                if j >= len(toks) - split - 1:
+                    rows.append(R.to_host(o, m.mesh, dim=-1).reshape(-1).float())
+                ttnn.deallocate(o)
+            return rows
+
         def oracle(toks, seq):
-            """(gate law, the other law, TV between them)"""
+            """(gate law, the other law, comparison)"""
             ld, lp = dec_logits(toks, seq), last_logits(toks + list(seq))[2]
+            if a.save_rows:
+                saved_rows.setdefault("rows", []).append({"toks": list(toks), "seq": list(seq), "dec": ld.float(),
+                                                         "pre": lp.float(), "bucket": bucket(len(toks) + len(seq), od.smax)})
             pd, pp = S.exact_probs(ld, prm(0)), S.exact_probs(lp, prm(0))
             g, o = (pd, pp) if a.oracle == "decode" else (pp, pd)
             qd, qp = torch.log_softmax(ld, -1), torch.log_softmax(lp, -1)  # the raw rows (T = 1, no filter)
@@ -228,6 +252,12 @@ def main():
                     pg, _, cmp[f"pos{j}"] = oracle(toks, seq)
                     seq = seq + [int(pg.argmax())]
                 res["oracle_decode_vs_prefill"], res["seq"] = cmp, seq
+                if a.save_rows:
+                    saved_rows.setdefault("ctx", {})[cname] = {"toks": toks, "seq": seq}
+                    if len(toks) <= a.pure_max:
+                        tp0 = time.time()
+                        saved_rows["ctx"][cname]["pure"] = pure_rows(toks, seq[:3])
+                        print(cname, "pure decode rows", time.time() - tp0, flush=True)
                 out["contexts"][cname] = res
                 print(cname, "oracle_decode_vs_prefill", json.dumps(cmp), flush=True)
                 continue
@@ -374,6 +404,8 @@ def main():
             out["contexts"][cname] = res
     finally:
         R.close_mesh(mesh)
+    if a.save_rows:
+        torch.save(saved_rows, a.save_rows)
     thr = 0.01 / max(1, 2 * len(tests))  # two p-values per test
     fails = [(c, n) for c, n, r in tests if min(r["p_chi2"], r["p_tv"]) < thr]
     mirror_bad = sum(r.get("first", {}).get("mirror_mismatch", 0) for r in out["contexts"].values())

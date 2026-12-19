@@ -10,7 +10,9 @@
 // delta is exactly 0: the state update k^T delta contracts over all 32 tile rows, and a 0-mask times a non-finite
 // padding value would be NaN.
 // Compile-time args: 0 rows, 1 dbt, 2 heads; TensorAccessorArgs of P, window, tap0..3, db, gc, o_norm, state.
-// Runtime args: addresses of P, window, tap0..3, db, gc, o_norm, state; head; q, k, v, z first column tiles of the head.
+// Runtime args: addresses of P, window, tap0..3, db, gc, o_norm, state; head; q, k, v, z first column tiles of the head;
+// row0 (N13 lanes mode: this core's lane reads P / db rows row0..row0+rows-1, moved to rows 0..rows-1 in L1 before any
+// use; 0 = B=1, no move).
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/circular_buffer.h"
@@ -25,6 +27,7 @@ constexpr uint32_t rows = get_compile_time_arg_val(0);
 constexpr uint32_t dbt = get_compile_time_arg_val(1);
 constexpr uint32_t heads = get_compile_time_arg_val(2);
 static_assert(rows + 3 <= face_rows, "X3 inside the top faces");
+// lanes mode: row0 + rows <= 16 (the lanes' rows inside the top faces; checked on the host)
 }  // namespace
 
 void kernel_main() {
@@ -44,6 +47,7 @@ void kernel_main() {
     const uint32_t k0 = get_arg_val<uint32_t>(a++);
     const uint32_t v0 = get_arg_val<uint32_t>(a++);
     const uint32_t z0 = get_arg_val<uint32_t>(a++);
+    const uint32_t row0 = get_arg_val<uint32_t>(a++);
 
     constexpr auto p_args = TensorAccessorArgs<3>();
     constexpr auto win_args = TensorAccessorArgs<p_args.next_compile_time_args_offset()>();
@@ -139,6 +143,20 @@ void kernel_main() {
     fill_words(zero_l1, 2 * bf16_face_bytes / 4, 0);
 
     noc_async_read_barrier();
+    if (row0 != 0) {  // lanes mode: this lane's rows to the top of the db / P / z tiles (rows never overlap: row0 >= rows)
+        const uint32_t dl = CircularBuffer(cb_db).get_write_ptr();
+        for (uint32_t k = 0; k < dbt; ++k) {
+            copy_rows_top_bf16(dl + k * bf16_tile_bytes, 0, dl + k * bf16_tile_bytes, row0, rows);
+        }
+        for (uint32_t g = 0; g < conv_tiles; ++g) {
+            copy_rows_top_bf16(p_l1 + g * bf16_tile_bytes, 0, p_l1 + g * bf16_tile_bytes, row0, rows);
+        }
+        const uint32_t zl = CircularBuffer(cb_z).get_write_ptr();
+        for (uint32_t j = 0; j < dv_tiles; ++j) {
+            copy_rows_top_bf16(zl + j * bf16_tile_bytes, 0, zl + j * bf16_tile_bytes, row0, rows);
+        }
+        noc_async_read_barrier();
+    }
     CircularBuffer(cb_db).push_back(dbt);
     CircularBuffer(cb_gc).push_back(2);
 

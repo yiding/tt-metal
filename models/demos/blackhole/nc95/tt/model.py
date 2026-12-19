@@ -47,6 +47,31 @@ RESID_PREFILL = os.environ.get("NC95_RESID_PREFILL", "1") != "0"
 # drafter's prefill pass stays composed)
 MTP_NORM_FUSED = os.environ.get("NC95_MTP_NORM_FUSED", "1") != "0"
 MTP_NORM_MAX_ROWS = resid.MAX_ROWS  # (mtp_x's composed path has a local named resid)
+# N13: concurrent sequences (lanes). Default 1; 2 = two sequences decoded together (tt/lanes.py), each at most
+# LANE_MAX_CTX context. Per-lane state is a list of B new_state() dicts; forward_x / mtp_x take such a list with a
+# lanes position (tt/lanes.LanePos) and run every row-wise op on all B x rows rows, the mixers per lane.
+LANES = int(os.environ.get("NC95_LANES", "1"))
+LANE_MAX_CTX = 131072
+
+
+def lane_layer(st, bi):
+    """the block-bi mixer state of `st`: one dict (B=1) or the list of every lane's (st = list of lane states)"""
+    return [s["layers"][bi] for s in st] if isinstance(st, list) else st["layers"][bi]
+
+
+def lane_mtp(st):
+    return [s["mtp"] for s in st] if isinstance(st, list) else st["mtp"]
+
+
+def _has_snap(ls):
+    return "snap" in (ls[0] if isinstance(ls, list) else ls)
+
+
+def _lane_rows(pos, x):
+    """rows per lane of x (all rows at B=1)"""
+    T = int(tuple(x.shape)[-2])
+    lanes = getattr(pos, "lanes", None)
+    return T // len(lanes) if lanes else T
 
 
 def _conn(ck, prefix, max_forget):
@@ -60,9 +85,14 @@ def _conn(ck, prefix, max_forget):
 
 class NC95Device:
     def __init__(self, mesh, max_ctx: int = 8192, blocks: list[int] | None = None, load_mtp: bool = True,
-                 expert_ck: str = "hifi4", cache: str | None = None, load_head: bool | None = None):
-        """blocks: subset of block indices to build (None = all); used by the per-block tests."""
+                 expert_ck: str = "hifi4", cache: str | None = None, load_head: bool | None = None,
+                 lanes: int | None = None):
+        """blocks: subset of block indices to build (None = all); used by the per-block tests. lanes: concurrent
+        sequences (None = NC95_LANES, default 1); above 1 each lane's context is at most LANE_MAX_CTX (131072)."""
         t0 = time.time()
+        self.lanes = LANES if lanes is None else int(lanes)
+        if self.lanes > 1 and max_ctx > LANE_MAX_CTX:
+            raise ValueError(f"nc95: {self.lanes} lanes allow at most {LANE_MAX_CTX} context per lane (asked {max_ctx})")
         self.decoders = []  # traced decoders on this model (tt/decode.py); see release_traces
         self.mesh = mesh
         self.ops = ops = Ops(mesh)
@@ -190,12 +220,12 @@ class NC95Device:
         ops, L = self.ops, self.layers[bi]
         xm = ops.read(S, L["conn_a"]["read"], L["attn_norm"])
         xs = ops.read(S, L["short_read"], L["short_norm"]) if L["ffn"] == "moe" else None
+        ls = lane_layer(st, bi)
         if L["kind"] == "gdp":
-            dev = isinstance(pos, DevPos)  # traced multi-row steps keep the per-token recurrence (no chunked op)
-            y = L["mixer"](xm, st["layers"][bi], verify=dev and "snap" in st["layers"][bi] and int(tuple(xm.shape)[-2]) > 1,
-                           chunked=not dev)
+            dev = not isinstance(pos, int)  # DevPos / LanePos: traced multi-row steps keep the per-token recurrence
+            y = L["mixer"](xm, ls, verify=dev and _has_snap(ls) and _lane_rows(pos, xm) > 1, chunked=not dev)
         else:
-            y = L["mixer"](xm, st["layers"][bi], pos, self.masks)
+            y = L["mixer"](xm, ls, pos, self.masks)
         if trace is not None:
             trace[(bi, "mixer")] = y
         S = ops.write(S, L["conn_a"]["ret"], L["conn_a"]["write"], y)
@@ -277,12 +307,12 @@ class NC95Device:
             L = self.layers[bi]
             xm = outs[0]
             xs = outs[1] if L["ffn"] == "moe" else None
+            ls = lane_layer(st, bi)
             if L["kind"] == "gdp":
-                dev = isinstance(pos, DevPos)
-                y = L["mixer"](xm, st["layers"][bi], verify=dev and "snap" in st["layers"][bi] and int(tuple(xm.shape)[-2]) > 1,
-                               chunked=not dev, parts=pp)
+                dev = not isinstance(pos, int)
+                y = L["mixer"](xm, ls, verify=dev and _has_snap(ls) and _lane_rows(pos, xm) > 1, chunked=not dev, parts=pp)
             else:
-                y = L["mixer"](xm, st["layers"][bi], pos, self.masks, parts=pp)
+                y = L["mixer"](xm, ls, pos, self.masks, parts=pp)
             if trace is not None:
                 trace[(bi, "mixer")] = y
             cr = L["conn_a_h"]
@@ -373,7 +403,7 @@ class NC95Device:
         x = ops.linear(ttnn.concat([e, hh], dim=-1), self.W["mtp.linear"], dtype=ttnn.float32)
         a = ops.bf16(ops.rms(x, m["attn_norm"]))
         short = ops.bf16(ops.rms(x, m["short_norm"]))
-        att = m["dsa"](a, st["mtp"], pos, self.masks)
+        att = m["dsa"](a, lane_mtp(st), pos, self.masks)
         resid = ttnn.add(att, x)
         f = ops.bf16(ops.rms(resid, m["ffn_norm"]))
         y = m["moe"](short, f)
@@ -388,7 +418,7 @@ class NC95Device:
         hh = resid.norm(ops.f32(hidden), m["norm_h_r"])
         x = ops.linear(ttnn.concat([e, hh], dim=-1), self.W["mtp.linear"], dtype=ttnn.float32)
         _, (a, short) = resid.run(x, reads=[((1.0,), m["attn_norm_r"]), ((1.0,), m["short_norm_r"])])
-        att = m["dsa"](a, st["mtp"], pos, self.masks)
+        att = m["dsa"](a, lane_mtp(st), pos, self.masks)
         res = ttnn.add(att, x)
         f = resid.norm(res, m["ffn_norm_r"])
         y = m["moe"](short, f)

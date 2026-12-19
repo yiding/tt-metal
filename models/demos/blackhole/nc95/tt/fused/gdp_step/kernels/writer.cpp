@@ -5,7 +5,9 @@
 // 0..2) and, for a verify, the history (X3 whole: rows 0..rows+2 = the conv inputs of window and rows); the state after
 // each row (verify: snapshot row t; the last row: the state); the gated-norm output tiles.
 // Compile-time args: 0 rows, 1 heads, 2 verify; TensorAccessorArgs of window, state, snap, hist, out.
-// Runtime args: addresses of window, state, snap, hist, out; head; q, k, v first column tiles of the head.
+// Runtime args: addresses of window, state, snap, hist, out; head; q, k, v first column tiles of the head; row0 (N13
+// lanes mode: the output rows 0..rows-1 go to rows row0.. of the shared output tile, written as row bytes at the same
+// in-tile offset in L1 and DRAM; 0 = B=1, whole tiles).
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/circular_buffer.h"
@@ -32,6 +34,7 @@ void kernel_main() {
     const uint32_t q0 = get_arg_val<uint32_t>(a++);
     const uint32_t k0 = get_arg_val<uint32_t>(a++);
     const uint32_t v0 = get_arg_val<uint32_t>(a++);
+    const uint32_t row0 = get_arg_val<uint32_t>(a++);
 
     constexpr auto win_args = TensorAccessorArgs<3>();
     constexpr auto s_args = TensorAccessorArgs<win_args.next_compile_time_args_offset()>();
@@ -86,8 +89,22 @@ void kernel_main() {
 
     CircularBuffer(cb_out).wait_front(dv_tiles);
     const uint32_t ol = CircularBuffer(cb_out).get_read_ptr();
-    for (uint32_t j = 0; j < dv_tiles; ++j) {
-        noc_async_write(ol + j * bf16_tile_bytes, O.get_noc_addr(head * dv_tiles + j), bf16_tile_bytes);
+    if (row0 == 0) {
+        for (uint32_t j = 0; j < dv_tiles; ++j) {
+            noc_async_write(ol + j * bf16_tile_bytes, O.get_noc_addr(head * dv_tiles + j), bf16_tile_bytes);
+        }
+    } else {  // lanes mode: rows 0..rows-1 -> rows row0.. (L1 move first, so source and destination share the offset)
+        for (uint32_t j = 0; j < dv_tiles; ++j) {
+            copy_rows_top_bf16(ol + j * bf16_tile_bytes, row0, ol + j * bf16_tile_bytes, 0, rows);
+        }
+        noc_async_read_barrier();
+        for (uint32_t j = 0; j < dv_tiles; ++j) {
+            for (uint32_t f = 0; f < 2; ++f) {
+                const uint32_t off = f * bf16_face_bytes + row0 * bf16_row_bytes;
+                noc_async_write(ol + j * bf16_tile_bytes + off, O.get_noc_addr(head * dv_tiles + j, off),
+                                rows * bf16_row_bytes);
+            }
+        }
     }
     noc_async_write_barrier();
     CircularBuffer(cb_out).pop_front(dv_tiles);

@@ -146,7 +146,8 @@ class GDPLayer:
             ttnn.copy(ttnn.slice(st["hist"], [0, 0, a + 1 + j, 0], [1, 1, a + 2 + j, C]), st["conv"][j])
 
     def __call__(self, x, st, verify=False, chunked=True, parts=False):
-        """x: bf16 [1, 1, T, 3072] (normed mixer read). Returns the fp32 all-reduced output [1, 1, T, 3072]."""
+        """x: bf16 [1, 1, T, 3072] (normed mixer read). Returns the fp32 all-reduced output [1, 1, T, 3072].
+        st: the layer's state, or (N13 lanes) the list of every lane's state (x rows lane-major)."""
         ops = self.ops
         T = int(tuple(x.shape)[-2])
         xs = ops.ds_shard(x, self.wqkvz, self.wdb)  # one activation shard for both DRAM-sharded linears (or None)
@@ -165,6 +166,15 @@ class GDPLayer:
         ops = self.ops
         T = int(tuple(P.shape)[-2])
         H, dk, dv, nh, C = self.H, self.dk, self.dv, self.nh, self.C
+        if isinstance(st, list):  # N13 lanes: B lane states, rows lane-major (B x T/B), the fused step's lanes mode
+            assert all(s.get("fused") for s in st) and T % len(st) == 0, "GDP lanes: fused states only"
+            taps, gc = self.fused_consts()
+            on = gdp_step.run(P, db, [s["win"] for s in st], taps, gc, self.o_norm, [s["S"] for s in st], heads=H,
+                              rows=T // len(st), snap=[s["snap"] for s in st] if verify else None,
+                              hist=[s["hist"] for s in st] if verify else None)
+            ttnn.deallocate(P)
+            ttnn.deallocate(db)
+            return on
         fused = st.get("fused", False)
         if fused and (T == 1 or (not chunked and T <= gdp_step.MAX_ROWS)):
             taps, gc = self.fused_consts()

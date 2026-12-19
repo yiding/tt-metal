@@ -82,49 +82,68 @@ def cores_for(heads: int):
     return [ttnn.CoreCoord(h % 8, h // 8) for h in range(heads)]
 
 
+def _lanes(x):
+    return list(x) if isinstance(x, (list, tuple)) else [x]
+
+
 def run(P, db, win, taps, gc, o_norm, S, *, heads: int, rows: int, snap=None, hist=None, out=None):
-    """One fused GDP step over `rows` rows; returns out. `snap` and `hist` together make it a verify."""
+    """One fused GDP step over `rows` rows; returns out. `snap` and `hist` together make it a verify.
+
+    N13 lanes mode: win, S (and snap, hist) given as lists of B per-lane states; P / db then hold B x rows rows
+    (lane-major: lane l = rows l*rows..), lane l's heads run on their own cores (B x heads cores) against lane l's
+    state and write output rows l*rows.. . Per lane the arithmetic is the B=1 program's on the same rows (bitwise)."""
     mesh = P.device()
-    assert 1 <= rows <= MAX_ROWS
+    wins, Ss = _lanes(win), _lanes(S)
+    B = len(wins)
+    assert 1 <= rows <= MAX_ROWS and len(Ss) == B
+    assert B == 1 or B * rows <= 16, (B, rows)  # lanes' rows inside the top faces (reader / writer row moves)
     verify = snap is not None
     assert (hist is not None) == verify
+    snaps, hists = (_lanes(snap), _lanes(hist)) if verify else (Ss, wins)
+    assert len(snaps) == B and len(hists) == B
     H, dk, dv, nh = heads, 128, 64, 3
     nq, nk, nv = H * dk, H * nh * dk, H * nh * dv
     C = nq + nk + nv
     dbt = int(tuple(db.padded_shape)[-1]) // 32
+    assert int(tuple(P.shape)[-2]) == B * rows, (P.shape, B, rows)
     if out is None:
-        out = fp.allocate([1, 1, rows, H * dv], BF16, ttnn.TILE_LAYOUT, mesh)
-    cores = cores_for(H)
+        out = fp.allocate([1, 1, B * rows, H * dv], BF16, ttnn.TILE_LAYOUT, mesh)
+    cores = cores_for(B * H)
     crs = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cores])
 
     def cols(h):
         return h * 4, nq // 32 + h * 12, (nq + nk) // 32 + h * 6, C // 32 + h * 2
 
-    snap_t = snap if verify else S
-    hist_t = hist if verify else win
     r_cta = [rows, dbt, H]
-    for t in (P, win, *taps, db, gc, o_norm, S):
+    for t in (P, wins[0], *taps, db, gc, o_norm, Ss[0]):
         r_cta += fp.accessor_args(t)
-    r_addr = [P.buffer_address(), win.buffer_address(), *(t.buffer_address() for t in taps), db.buffer_address(),
-              gc.buffer_address(), o_norm.buffer_address(), S.buffer_address()]
     w_cta = [rows, H, int(verify)]
-    for t in (win, S, snap_t, hist_t, out):
+    for t in (wins[0], Ss[0], snaps[0], hists[0], out):
         w_cta += fp.accessor_args(t)
-    w_addr = [win.buffer_address(), S.buffer_address(), snap_t.buffer_address(), hist_t.buffer_address(),
-              out.buffer_address()]
+
+    def r_addr(l):
+        return [P.buffer_address(), wins[l].buffer_address(), *(t.buffer_address() for t in taps), db.buffer_address(),
+                gc.buffer_address(), o_norm.buffer_address(), Ss[l].buffer_address()]
+
+    def w_addr(l):
+        return [wins[l].buffer_address(), Ss[l].buffer_address(), snaps[l].buffer_address(), hists[l].buffer_address(),
+                out.buffer_address()]
+
+    lh = [(i // H, i % H) for i in range(B * H)]  # core i: (lane, head)
     defines = [("INP_FLOAT32", "1")]
     if os.environ.get("NC95_GDP_SPLIT_MASK"):
         defines.append(("GDP_SPLIT_MASK", os.environ["NC95_GDP_SPLIT_MASK"]))
     if os.environ.get("NC95_GDP_DEBUG") == "1":
         defines.append(("GDP_DEBUG", "1"))
-    reader = fp.reader_kernel(READER, crs, r_cta, [(c, [*r_addr, h, *cols(h)]) for h, c in enumerate(cores)], defines)
-    writer = fp.writer_kernel(WRITER, crs, w_cta, [(c, [*w_addr, h, *cols(h)[:3]]) for h, c in enumerate(cores)],
+    reader = fp.reader_kernel(READER, crs, r_cta, [(c, [*r_addr(l), h, *cols(h), l * rows]) for (l, h), c in zip(lh, cores)],
                               defines)
-    compute = fp.compute_kernel(COMPUTE, crs, [rows, dbt, H], [(c, [h]) for h, c in enumerate(cores)], defines=defines,
+    writer = fp.writer_kernel(WRITER, crs, w_cta,
+                              [(c, [*w_addr(l), h, *cols(h)[:3], l * rows]) for (l, h), c in zip(lh, cores)], defines)
+    compute = fp.compute_kernel(COMPUTE, crs, [rows, dbt, H], [(c, [h]) for (l, h), c in zip(lh, cores)], defines=defines,
                                 fp32_dest=True, unpack_to_dest_fp32=FP32_COPY_CBS)
     cbs = [fp.cb_descriptor(i, dt, fp.TILE_BYTES[dt], n, crs) for i, dt, n in cb_table(rows, dbt)]
     desc = fp.program_descriptor([reader, writer, compute], cbs)
-    io = [P, db, win, *taps, gc, o_norm, S] + ([snap, hist] if verify else []) + [out]
+    io = [P, db, *wins, *taps, gc, o_norm, *Ss] + ([*snaps, *hists] if verify else []) + [out]
     fp.run_program(io, desc)
     out.update_tensor_topology(P.tensor_topology())
     return out

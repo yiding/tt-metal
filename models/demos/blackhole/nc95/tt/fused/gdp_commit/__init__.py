@@ -6,7 +6,8 @@
 Chunks of S tiles and of window column tiles are spread one per core. Exact (a copy).
 
 states: the fused GDP states (dicts with S [1, H, dk, dv] fp32, snap [R, H, dk, dv] fp32, win [1, 1, 3, C] bf16,
-hist [1, 1, R+3, C] bf16, all TILE DRAM); a: the accepted row (0 <= a < R).
+hist [1, 1, R+3, C] bf16, all TILE DRAM); a: the accepted row (0 <= a < R), or (N13 lanes) a list with one accepted
+row per state (each lane's states commit their own row in the same program).
 """
 
 from __future__ import annotations
@@ -34,7 +35,9 @@ def _tiles(t, elem):
 def run(states, a: int):
     mesh = states[0]["S"].device()
     work = []
-    for st in states:
+    aa = list(a) if isinstance(a, (list, tuple)) else [a] * len(states)
+    assert len(aa) == len(states)
+    for st, a in zip(states, aa):
         assert st.get("fused"), "gdp_commit: fused GDP states only"
         S, snap, win, hist = st["S"], st["snap"], st["win"], st["hist"]
         R = int(tuple(snap.shape)[0])
@@ -44,20 +47,20 @@ def run(states, a: int):
             assert t.memory_config().buffer_type == ttnn.BufferType.DRAM and not t.is_sharded(), t.memory_config()
         nS = _tiles(S, 4)
         assert _tiles(snap, 4) == R * nS
-        work.append((0, snap.buffer_address(), S.buffer_address(), 0, nS, nS))
+        work.append((0, snap.buffer_address(), S.buffer_address(), 0, nS, nS, a))
         Ct = int(tuple(win.padded_shape)[-1]) // 32
         assert int(tuple(win.padded_shape)[-2]) == 32 and int(tuple(hist.padded_shape)[-2]) == 32
         per, extra = divmod(Ct, WIN_SPLIT)
         f = 0
         for i in range(WIN_SPLIT):
             n = per + (1 if i < extra else 0)
-            work.append((1, hist.buffer_address(), win.buffer_address(), f, n, nS))
+            work.append((1, hist.buffer_address(), win.buffer_address(), f, n, nS, a))
             f += n
     grid = mesh.compute_with_storage_grid_size()
     assert len(work) <= grid.x * grid.y, (len(work), grid)
     cs = resid.cores_for(mesh, len(work))
     crs = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cs])
-    rt = [(c, [kind, src, dst, first, count, a, nS]) for c, (kind, src, dst, first, count, nS) in zip(cs, work)]
+    rt = [(c, [kind, src, dst, first, count, a, nS]) for c, (kind, src, dst, first, count, nS, a) in zip(cs, work)]
     k = fp.reader_kernel(COPY, crs, [], rt)
     cbs = [fp.cb_descriptor(0, ttnn.float32, 4096, 4, crs)]
     io = []

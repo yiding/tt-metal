@@ -6,7 +6,8 @@
 // the input tile and the (one or two) cache tiles, move the 32-byte face rows, write the cache tiles back. A pure
 // copy (bitwise the per-row paged_update_cache). One core per (tensor, column tile).
 // Compile-time args: 0 T.
-// Runtime args: input address, cache address, position address, column tile j, Wt (column tiles of the tensor).
+// Runtime args: input address, cache address, position address, column tile j, Wt (column tiles of the tensor), row0
+// (N13 lanes: the rows are input rows row0..row0+T-1; 0 = B=1).
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/circular_buffer.h"
@@ -25,6 +26,7 @@ void kernel_main() {
     const uint32_t pos_addr = get_arg_val<uint32_t>(2);
     const uint32_t j = get_arg_val<uint32_t>(3);
     const uint32_t Wt = get_arg_val<uint32_t>(4);
+    const uint32_t row0 = get_arg_val<uint32_t>(5);
     const InterleavedAddrGen<true> IN = {.bank_base_address = in_addr, .page_size = tile_bytes};
     const InterleavedAddrGen<true> CA = {.bank_base_address = cache_addr, .page_size = tile_bytes};
     const InterleavedAddrGen<true> PO = {.bank_base_address = pos_addr, .page_size = 4};
@@ -46,7 +48,7 @@ void kernel_main() {
         const uint32_t dst_tile = l1 + (1 + (rr >> 5)) * tile_bytes;
         const uint32_t dr = rr & 31;
         for (uint32_t h = 0; h < 2; ++h) {
-            volatile tt_l1_ptr uint32_t* s = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(l1 + row_offset(t, h));
+            volatile tt_l1_ptr uint32_t* s = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(l1 + row_offset(row0 + t, h));
             volatile tt_l1_ptr uint32_t* d = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dst_tile + row_offset(dr, h));
             for (uint32_t w = 0; w < row_bytes / 4; ++w) {
                 d[w] = s[w];

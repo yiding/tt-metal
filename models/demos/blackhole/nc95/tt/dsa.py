@@ -199,6 +199,34 @@ class DSALayer:
             ttnn.deallocate(t)
         return ops.bf16(ttnn.reshape(o, (1, 1, c, self.Hq * self.hd)))
 
+    def lanes_attend(self, q, k, v, qi, ki, wts, sts, lp):
+        """N13 lanes: rows lane-major (lane l = rows l*R..l*R+R-1); sts = the lanes' cache states, lp = LanePos (one
+        DevPos of R rows per lane, each with its own key bucket). Lane l's rows go to its own caches at its own position
+        (one kv_write program for all lanes) and attend over its own cache with the B=1 chain on its row slice, so every
+        lane computes exactly its B=1 rows. Returns bf16 [1, 1, B*R, Hq*256]."""
+        B, R = len(lp.lanes), lp.rows
+        if KV_WRITE_FUSED:
+            from models.demos.blackhole.nc95.tt.fused import kv_write
+
+            kv_write.run_lanes([([(k, s["k"]), (v, s["v"]), (ki, s["ik"])], dp.i32[0], l * R)
+                                for l, (s, dp) in enumerate(zip(sts, lp.lanes))], R)
+        else:
+            for l, (s, dp) in enumerate(zip(sts, lp.lanes)):
+                for name, x in (("k", k), ("v", v), ("ik", ki)):
+                    w = int(tuple(x.shape)[-1])
+                    for r in range(R):
+                        xs = ttnn.to_memory_config(ttnn.slice(x, [0, 0, l * R + r, 0], [1, 1, l * R + r + 1, w]), _row_shard(w))
+                        ttnn.experimental.paged_update_cache(s[name], xs, update_idxs_tensor=dp.i32[r])
+                        ttnn.deallocate(xs)
+        outs = []
+        for l, (s, dp) in enumerate(zip(sts, lp.lanes)):
+            sl = lambda t: ttnn.slice(t, [0, 0, l * R, 0], [1, 1, (l + 1) * R, int(tuple(t.shape)[-1])])  # noqa: E731
+            if SELECT and dp.Sp > self.topk and dp.pos_f is not None:
+                outs.append(self.attend_selected(sl(q), sl(qi), sl(wts), s, dp))
+            else:
+                outs.append(self.attend(sl(q), sl(qi), sl(wts), s, dp.Sp, dp.mask, dp.Sp > self.topk))
+        return outs[0] if B == 1 else ttnn.concat(outs, dim=2)
+
     _pf_cks = None
 
     def _prefill_cks(self):
@@ -321,6 +349,10 @@ class DSALayer:
         ops = self.ops
         T = int(tuple(x.shape)[-2])
         q, k, v, qi, ki, wts = self.project(x)
+        if isinstance(pos, LanePos):  # N13 lanes: one projection for every lane's rows, cache write + attention per lane
+            o = self.lanes_attend(q, k, v, qi, ki, wts, st, pos)
+            out = ops.linear(o, self.wo, dtype=ttnn.float32)
+            return ops.all_reduce(out, parts=parts)
         self.write_cache(st, pos, k, v, ki)
         if isinstance(pos, DevPos) and SELECT and pos.Sp > self.topk and pos.pos_f is not None:
             o = self.attend_selected(q, qi, wts, st, pos)
@@ -370,6 +402,14 @@ class DevPos:
 
     def __init__(self, i32, mask, Sp, pos_f=None):
         self.i32, self.mask, self.Sp, self.pos_f = i32, mask, Sp, pos_f
+
+
+class LanePos:
+    """N13: the positions of a lanes step: lanes = one DevPos of `rows` consecutive rows per lane (each lane at its own
+    position and key bucket); the step's input rows are lane-major (lane l = rows l*rows..)."""
+
+    def __init__(self, lanes, rows):
+        self.lanes, self.rows = list(lanes), rows
 
 
 class MaskCache:

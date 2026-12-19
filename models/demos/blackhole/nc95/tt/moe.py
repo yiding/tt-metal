@@ -62,12 +62,23 @@ BANKED = os.environ.get("NC95_XBANKED", "1") != "0"
 AR_FOLD = os.environ.get("NC95_MOE_AR_FOLD", "1") != "0"
 
 
+# N26 item 2: prefill rows (> 16) of the shared expert / dense FFN relu^2 through the fused program too (rows mode:
+# the same per-element SFPU sequence, bitwise); 0 = the composed ops for prefill
+RELU2_ROWS = os.environ.get("NC95_RELU2_ROWS", "1") != "0"
+
+
 def _relu2_bf16(ops, x, clamp):
     """Ops.bf16(Ops.relu2(x, clamp)) of a bf16 linear output."""
-    if SMALL_FUSED and x.dtype == ttnn.bfloat16 and int(tuple(x.shape)[-2]) <= FUSED_ROWS:
-        from models.demos.blackhole.nc95.tt.fused import relu2
+    if x.dtype == ttnn.bfloat16 and x.layout == ttnn.TILE_LAYOUT:
+        rows = int(tuple(x.shape)[-2])
+        if SMALL_FUSED and rows <= FUSED_ROWS:
+            from models.demos.blackhole.nc95.tt.fused import relu2
 
-        return relu2.run(x, clamp)
+            return relu2.run(x, clamp)
+        if RELU2_ROWS and rows > FUSED_ROWS and all(v == 1 for v in tuple(x.shape)[:-2]):
+            from models.demos.blackhole.nc95.tt.fused import relu2
+
+            return relu2.run_rows(x, clamp)
     return ops.bf16(Ops.relu2(x, clamp))
 
 

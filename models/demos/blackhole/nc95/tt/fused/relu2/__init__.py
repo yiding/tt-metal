@@ -18,8 +18,11 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.fused import program as fp
 
 KDIR = "models/demos/blackhole/nc95/tt/fused/relu2/kernels"
 READER, COMPUTE, WRITER = (f"{KDIR}/{n}.cpp" for n in ("reader", "compute", "writer"))
+ROWS_READER, ROWS_WRITER = (f"{KDIR}/{n}.cpp" for n in ("rows_reader", "rows_writer"))
 BF16 = ttnn.bfloat16
 CORES = int(os.environ.get("NC95_RELU2_CORES", "64"))  # plain (card: 64 ~ 128 > 32)
+ROWS_CORES = int(os.environ.get("NC95_RELU2_ROWS_CORES", "110"))  # N26 rows mode (prefill)
+ROWS_RB = int(os.environ.get("NC95_RELU2_ROWS_RB", "4"))  # row tiles per rows-mode unit
 GATHER_CORES = int(os.environ.get("NC95_RELU2_GATHER_CORES", "128"))  # gather: the 64 B reads spread (card: 128 > 64 > 32)
 
 
@@ -62,6 +65,43 @@ def run(x, clamp: float, *, gather: bool = False, cores: int | None = None):
     allc = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c, _, _ in work])
     tb = fp.TILE_BYTES[BF16]
     cbs = [fp.cb_descriptor(0, BF16, tb, 2 * CT, allc), fp.cb_descriptor(16, BF16, tb, 2 * CT, allc)]
+    fp.run_program([x, out], fp.program_descriptor(kernels, cbs))
+    out.update_tensor_topology(x.tensor_topology())
+    return out
+
+
+def run_rows(x, clamp: float, *, cores: int | None = None, rb: int | None = None):
+    """N26: the plain mode's math for prefill rows: bf16 TILE [1, 1, T, H] (any T), work units of `rb` row tiles of
+    one column dealt contiguously over the cores (the plain mode keeps a whole column of row tiles in L1)."""
+    mesh = x.device()
+    assert x.dtype == BF16 and x.layout == ttnn.TILE_LAYOUT
+    sh = tuple(x.padded_shape)
+    assert all(v == 1 for v in sh[:-2]), sh
+    SR, NT = sh[-2] // 32, sh[-1] // 32
+    RB = max(1, min(rb or ROWS_RB, SR))
+    NB = -(-SR // RB)
+    units = NT * NB
+    out = fp.allocate(list(tuple(x.shape)), BF16, ttnn.TILE_LAYOUT, mesh)
+    grid = mesh.compute_with_storage_grid_size()
+    N = min(cores or ROWS_CORES, units, grid.x * grid.y)
+    per, extra = divmod(units, N)
+    work, u0 = [], 0
+    for i in range(N):
+        nu = per + (1 if i < extra else 0)
+        work.append((ttnn.CoreCoord(i % grid.x, i // grid.x), u0, nu))
+        u0 += nu
+    cta = [SR, NT, RB]
+    kernels, groups = [], {}
+    for core, a, nu in work:
+        groups.setdefault(nu, []).append((core, a))
+    for nu, cs in groups.items():
+        crs = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c, _ in cs])
+        kernels.append(fp.reader_kernel(ROWS_READER, crs, cta + fp.accessor_args(x), [(c, [x.buffer_address(), a, nu]) for c, a in cs]))
+        kernels.append(fp.writer_kernel(ROWS_WRITER, crs, cta + fp.accessor_args(out), [(c, [out.buffer_address(), a, nu]) for c, a in cs]))
+        kernels.append(fp.compute_kernel(COMPUTE, crs, [nu * RB, f32bits(clamp), f32bits(1.0 / clamp)], fp32_dest=True))
+    allc = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c, _, _ in work])
+    tb = fp.TILE_BYTES[BF16]
+    cbs = [fp.cb_descriptor(0, BF16, tb, 2 * RB, allc), fp.cb_descriptor(16, BF16, tb, 2 * RB, allc)]
     fp.run_program([x, out], fp.program_descriptor(kernels, cbs))
     out.update_tensor_topology(x.tensor_topology())
     return out

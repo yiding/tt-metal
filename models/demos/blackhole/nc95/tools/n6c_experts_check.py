@@ -22,7 +22,11 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--rows", type=int, nargs="*", default=[1, 4, 8])
     ap.add_argument("--experts", type=int, default=8)
-    ap.add_argument("--valid", nargs="*", default=["half", "all", "none"], help="slot validity patterns")
+    ap.add_argument("--valid", nargs="*", default=["half", "all", "none"],
+                    help="slot validity patterns; N20: route<P> = each row k distinct experts of a pool of P (rows share "
+                         "experts, as verify rows do), about half of them on this card")
+    ap.add_argument("--dedup", type=int, default=0, help="N20: also the per-slot program (dedup 0), bitwise vs dedup 1")
+    ap.add_argument("--save", help="N20: save every case's fused output (torch.save) for a bitwise check vs another tree")
     ap.add_argument("--time", type=int, default=0)
     ap.add_argument("--banked", type=int, default=0, help="N16: also the banked expert layout (bitwise vs interleaved)")
     ap.add_argument("--no-composed", action="store_true", help="skip the composed chain (card timing of the fused arms)")
@@ -49,7 +53,10 @@ def main():
     fake = types.SimpleNamespace(ops=ops, d=d, k=k, cfg={}, w1=w1, w2=w2, eck=ops.ck["hifi4"], banked=False,
                                  _spd=ttnn.from_torch(torch.ones(1, 1, 1, E, dtype=torch.bfloat16), dtype=ttnn.bfloat16,
                                                       layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh))
-    res = []
+    res, saved = [], {}
+    import inspect
+
+    has_dedup = "dedup" in inspect.signature(experts_idx.run).parameters
     if a.banked:
         from models.demos.blackhole.nc95.tt.fused import xlayout as XL
 
@@ -92,7 +99,13 @@ def main():
                 lat_h = torch.randn(1, 1, T, L, generator=g)
                 ids_h = torch.randint(0, E, (S,), generator=g)
                 ws_h = torch.rand(S, generator=g) + 0.05
-                if pat == "half":
+                if pat.startswith("route"):
+                    pool = int(pat[5:])
+                    ids_h = torch.stack([torch.randperm(pool, generator=g)[:k] for _ in range(T)]).reshape(S)
+                    oncard = torch.rand(pool, generator=g) < 0.5
+                    off = ~oncard[ids_h]
+                    ids_h = ids_h % E
+                elif pat == "half":
                     off = torch.rand(S, generator=g) < 0.5
                 elif pat == "none":
                     off = torch.ones(S, dtype=torch.bool)
@@ -131,7 +144,8 @@ def main():
                     h = (torch.relu(clamp * torch.tanh(h / clamp)) ** 2).float().bfloat16().double()
                     ref[t] += float(ws_h[s]) * (h @ w2q[0, e])
                 scale = float(ref.abs().max()) or 1.0
-                r_ = {"rows": T, "valid": pat, "nv": int((~off).sum()),
+                saved[f"{T}_{pat}"] = xf.clone()
+                r_ = {"rows": T, "valid": pat, "nv": int((~off).sum()), "nu": len(set(ids_h[~off].tolist())),
                       "equal_frac": float((xf == xc).double().mean()),
                       "maxdiff_vs_composed": float((xf - xc).abs().max()),
                       "err_fused_rel": float((xf - ref).abs().max()) / scale,
@@ -142,8 +156,21 @@ def main():
                     dirty_l1()
                     xb = ttnn.to_torch(fb()).double().reshape(T, L)
                     r_["banked_bitwise"] = bool(torch.equal(xb, xf))
+                if a.dedup and has_dedup:
+                    f0 = lambda: experts_idx.run(lat, ids, ws, w1, w2, k, clamp, dedup=0)  # noqa: E731
+                    dirty_l1()
+                    x0 = ttnn.to_torch(f0()).double().reshape(T, L)
+                    r_["dedup_bitwise"] = bool(torch.equal(x0, xf))
+                    if a.banked:
+                        f0b = lambda: experts_idx.run(lat, ids, ws, w1b, w2b, k, clamp, dedup=0)  # noqa: E731
+                        dirty_l1()
+                        r_["banked_dedup_bitwise"] = bool(torch.equal(ttnn.to_torch(f0b()).double().reshape(T, L), xb))
                 if a.time:
                     r_["fused_us"] = timed(f)
+                    if a.dedup and has_dedup:
+                        r_["fused_nodedup_us"] = timed(f0)
+                        if a.banked:
+                            r_["banked_nodedup_us"] = timed(f0b)
                     if a.banked:
                         r_["banked_us"] = timed(fb)
                     if not a.no_composed:
@@ -154,6 +181,8 @@ def main():
         R.close_mesh(mesh)
     if a.out:
         json.dump(res, open(a.out, "w"), indent=1)
+    if a.save:
+        torch.save(saved, a.save)
 
 
 if __name__ == "__main__":

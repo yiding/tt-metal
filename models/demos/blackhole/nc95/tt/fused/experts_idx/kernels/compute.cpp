@@ -2,10 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // nc95 indexed experts, compute (HiFi4, fp32 DST: the indexed sparse_matmul pair's fidelity and accumulation).
-//   A role: per hidden column and valid slot: h = lat @ w1[e] over the LT k tiles (one DST accumulation), packed bf16
+//   A role: per hidden column and expert group (N20): h = lat @ w1[e] over the LT k tiles (one DST accumulation), packed bf16
 //           (the sparse_matmul output rounding); the compact column -> relu(16 tanh(h/16))^2 -> RNE bf16 (Ops.relu2 +
 //           Ops.bf16 on the bf16 h, as the composed chain).
-//   B role: per valid slot: o_q = h @ w2[e] over this core's KQ k tiles (fp32); then sum_j P_j * W_j (rows < T, fp32
+//   B role: per expert group and compact h tile of its slots: o_q = h @ w2[e] over this core's KQ k tiles (fp32); then sum_j P_j * W_j (rows < T, fp32
 //           SFPU) -> the quarter's weighted partial; the owner adds the other quarters' partials in quarter order.
 // Not bitwise against the composed experts: the second product sums its k quarters as weighted partials.
 // Compile-time args: 0 T, 1 KK, 2 LT, 3 KQ, 4 Q, 5 CT, 6 clamp bits, 7 1/clamp bits. Runtime args: is_a, nA, q.
@@ -55,11 +55,12 @@ void kernel_main() {
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_lat, cb_w1, cb_hs);
     CircularBuffer(cb_ctl).wait_front(1);
     const uint32_t nv = read_tile_value(cb_ctl, 0, 0);
+    const uint32_t nu = read_tile_value(cb_ctl, 0, 1);  // N20: expert groups (cb_ctl layout: reader.cpp)
 
     if (is_a) {
         CircularBuffer(cb_lat).wait_front(LT);
         for (uint32_t c = 0; c < nA; ++c) {
-            for (uint32_t v = 0; v < nv; ++v) {
+            for (uint32_t v = 0; v < nu; ++v) {  // one h tile per group: row t = lat row t @ w1[e]
                 CircularBuffer(cb_w1).wait_front(LT);
                 CircularBuffer(cb_hs).reserve_back(1);
                 tile_regs_acquire();
@@ -107,22 +108,30 @@ void kernel_main() {
 
     // B role
     CircularBuffer(cb_h).wait_front(KQ * CT);
-    for (uint32_t v = 0; v < nv; ++v) {
-        const uint32_t s = read_tile_value(cb_ctl, 0, 1 + v);
+    // per group: its w2 quarter once; one o tile per compact h tile its slots fall in (slots ascending in a group)
+    for (uint32_t u = 0; u < nu; ++u) {
+        const uint32_t i1 = read_tile_value(cb_ctl, 0, 2 + nv + u + 1);
+        uint32_t i = read_tile_value(cb_ctl, 0, 2 + nv + u);
         CircularBuffer(cb_w2).wait_front(KQ);
-        CircularBuffer(cb_os).reserve_back(1);
-        tile_regs_acquire();
-        reconfig_data_format<SrcOrder::Reverse>(cb_h, cb_w2);
-        matmul_init(cb_h, cb_w2);
-        for (uint32_t kk = 0; kk < KQ; ++kk) {
-            matmul_tiles(cb_h, cb_w2, kk * CT + (s >> 5), kk, 0);
+        while (i < i1) {
+            const uint32_t g = read_tile_value(cb_ctl, 0, 2 + i) >> 5;
+            while (i < i1 && (read_tile_value(cb_ctl, 0, 2 + i) >> 5) == g) {
+                ++i;
+            }
+            CircularBuffer(cb_os).reserve_back(1);
+            tile_regs_acquire();
+            reconfig_data_format<SrcOrder::Reverse>(cb_h, cb_w2);
+            matmul_init(cb_h, cb_w2);
+            for (uint32_t kk = 0; kk < KQ; ++kk) {
+                matmul_tiles(cb_h, cb_w2, kk * CT + g, kk, 0);
+            }
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_reconfig_data_format(cb_os);
+            pack_tile(0, cb_os);
+            tile_regs_release();
+            CircularBuffer(cb_os).push_back(1);
         }
-        tile_regs_commit();
-        tile_regs_wait();
-        pack_reconfig_data_format(cb_os);
-        pack_tile(0, cb_os);
-        tile_regs_release();
-        CircularBuffer(cb_os).push_back(1);
         CircularBuffer(cb_w2).pop_front(KQ);
     }
     CircularBuffer(cb_w).wait_front(KK);

@@ -7,7 +7,7 @@
     acc[t] = sum_j ws[s] * (h_s @ w2[e_s]),  s = t*k + j, valid slots only (ws != 0)
 
 The composed indexed sparse_matmul runs every slot, off-card slots as local expert 0 with weight 0 (10 experts' weights
-per call); here a slot with weight 0 reads nothing. Cores: A = HT / nA cores own nA hidden columns each (w1, relu^2), and
+per call); here a slot with weight 0 reads nothing, and (N20) the slots of one expert share one weight read. Cores: A = HT / nA cores own nA hidden columns each (w1, relu^2), and
 send each relu^2'd compact column (row s = slot s) to the LT cores of its k quarter; B = LT * Q cores own (output column
 m, k quarter q) (w2 over KQ = HT / Q k tiles); the q > 0 cores send their weighted partial to the q = 0 core of m,
 which sums the quarters in order and writes the output. The A cores are B cores 0..NA-1.
@@ -39,6 +39,9 @@ MAX_ROWS = 8
 FIDELITY = os.environ.get("NC95_XIDX_FIDELITY", "HiFi3")
 W1_SLOTS = int(os.environ.get("NC95_XIDX_W1_SLOTS", "4"))  # cb_w1 depth in slots (w1 column reads ahead of compute)
 W2_SLOTS = int(os.environ.get("NC95_XIDX_W2_SLOTS", "6"))  # cb_w2 depth in slots (w2 reads run ahead of h)
+# N20: verify-row expert dedup: the valid slots of one call that route to the same expert share one w1 / w2 read (and
+# one h / o tile matmul; each slot keeps its own row, so bitwise the per-slot program). 0: one read per slot.
+DEDUP = int(os.environ.get("NC95_XIDX_DEDUP", "1"))
 
 
 def f32bits(v: float) -> int:
@@ -46,7 +49,7 @@ def f32bits(v: float) -> int:
 
 
 def run(lat, ids, ws, w1, w2, k: int, clamp: float, q_split: int | None = None, na_cols: int | None = None,
-        fidelity: str | None = None):
+        fidelity: str | None = None, dedup: int | None = None):
     from models.demos.blackhole.nc95.tt.fused import xlayout as XL
 
     banked = isinstance(w1, XL.Banked)
@@ -98,7 +101,8 @@ def run(lat, ids, ws, w1, w2, k: int, clamp: float, q_split: int | None = None, 
         w_rt.append((c, wa))
         c_rt.append((c, [is_a, nA if is_a else 0, q]))
     assert NA <= NB
-    reader = fp.reader_kernel(READER, crs, r_cta, r_rt, named=[("banked", int(banked))])
+    reader = fp.reader_kernel(READER, crs, r_cta, r_rt, named=[("banked", int(banked)),
+                                                              ("dedup", int(DEDUP if dedup is None else dedup))])
     writer = fp.writer_kernel(WRITER, crs, w_cta, w_rt)
     fid = getattr(ttnn.MathFidelity, fidelity or FIDELITY)
     compute = fp.compute_kernel(COMPUTE, crs, c_cta, c_rt, fp32_dest=True, unpack_to_dest_fp32=(8, 9, 11), fidelity=fid)

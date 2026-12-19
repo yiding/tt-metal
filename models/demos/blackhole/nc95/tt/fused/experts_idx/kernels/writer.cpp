@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // nc95 indexed experts, writer.
-//   A role: per hidden column, row t(s) of each valid slot's h tile -> row s%32 of compact tile s/32; the relu^2'd
+//   A role: per hidden column, row t(s) of each valid slot's h tile (one h tile per expert group, N20) -> row s%32 of compact tile s/32; the relu^2'd
 //           compact column -> k slot (n % KQ) of cb_h on the LT B cores of quarter n / KQ (+ their sem_h).
 //   B role: waits for this core's k quarter of the compact h (cb_h, sem_h); row s%32 of each valid slot's partial o -> row t of P_j (j = s % KK, t = s / KK; rows of slots off this
 //           card zero); then the weighted partial to the owner's cb_rcv slot q-1 (+ sem_p), or (owner) the output.
@@ -60,6 +60,7 @@ void kernel_main() {
     CircularBuffer(cb_ctl).wait_front(1);
     CoreLocalMem<volatile uint32_t> ctl(CircularBuffer(cb_ctl).get_read_ptr());
     const uint32_t nv = ctl[0];
+    const uint32_t nu = ctl[1];  // N20: expert groups (cb_ctl layout: reader.cpp)
 
     const uint32_t h_base = CircularBuffer(cb_h).get_write_ptr();  // the same L1 address on every core
     if (is_a) {
@@ -67,15 +68,17 @@ void kernel_main() {
             const uint32_t n = n0 + c;
             CircularBuffer(cb_hc).reserve_back(CT);
             CoreLocalMem<volatile uint32_t> hc(CircularBuffer(cb_hc).get_write_ptr());
-            for (uint32_t v = 0; v < nv; ++v) {
-                const uint32_t s = ctl[1 + v];
+            for (uint32_t u = 0; u < nu; ++u) {  // the group's h tile: row t(s) of each of its slots
                 CircularBuffer(cb_hs).wait_front(1);
                 CoreLocalMem<volatile uint32_t> hs(CircularBuffer(cb_hs).get_read_ptr());
-                for (uint32_t f = 0; f < 2; ++f) {  // bf16 row: 8 words per face column
-                    const uint32_t src = row_elem(s / KK, f) / 2;
-                    const uint32_t dst = (s >> 5) * (bf16_tile_bytes / 4) + row_elem(s & 31, f) / 2;
-                    for (uint32_t w = 0; w < 8; ++w) {
-                        hc[dst + w] = hs[src + w];
+                for (uint32_t i = ctl[2 + nv + u]; i < ctl[2 + nv + u + 1]; ++i) {
+                    const uint32_t s = ctl[2 + i];
+                    for (uint32_t f = 0; f < 2; ++f) {  // bf16 row: 8 words per face column
+                        const uint32_t src = row_elem(s / KK, f) / 2;
+                        const uint32_t dst = (s >> 5) * (bf16_tile_bytes / 4) + row_elem(s & 31, f) / 2;
+                        for (uint32_t w = 0; w < 8; ++w) {
+                            hc[dst + w] = hs[src + w];
+                        }
                     }
                 }
                 CircularBuffer(cb_hs).pop_front(1);
@@ -121,18 +124,25 @@ void kernel_main() {
             }
         }
     }
-    for (uint32_t v = 0; v < nv; ++v) {
-        const uint32_t s = ctl[1 + v];
-        CircularBuffer(cb_os).wait_front(1);
-        CoreLocalMem<volatile uint32_t> os(CircularBuffer(cb_os).get_read_ptr());
-        for (uint32_t f = 0; f < 2; ++f) {
-            const uint32_t src = row_elem(s & 31, f);
-            const uint32_t dst = (s % KK) * 1024 + row_elem(s / KK, f);
-            for (uint32_t w = 0; w < 16; ++w) {
-                p[dst + w] = os[src + w];
+    for (uint32_t u = 0; u < nu; ++u) {  // per group and compact tile of its slots (the compute's o tile order)
+        const uint32_t i1 = ctl[2 + nv + u + 1];
+        uint32_t i = ctl[2 + nv + u];
+        while (i < i1) {
+            const uint32_t g = ctl[2 + i] >> 5;
+            CircularBuffer(cb_os).wait_front(1);
+            CoreLocalMem<volatile uint32_t> os(CircularBuffer(cb_os).get_read_ptr());
+            for (; i < i1 && (ctl[2 + i] >> 5) == g; ++i) {
+                const uint32_t s = ctl[2 + i];
+                for (uint32_t f = 0; f < 2; ++f) {
+                    const uint32_t src = row_elem(s & 31, f);
+                    const uint32_t dst = (s % KK) * 1024 + row_elem(s / KK, f);
+                    for (uint32_t w = 0; w < 16; ++w) {
+                        p[dst + w] = os[src + w];
+                    }
+                }
             }
+            CircularBuffer(cb_os).pop_front(1);
         }
-        CircularBuffer(cb_os).pop_front(1);
     }
     CircularBuffer(cb_p).push_back(KK);
 

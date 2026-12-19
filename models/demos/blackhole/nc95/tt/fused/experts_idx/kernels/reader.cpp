@@ -2,9 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // nc95 indexed experts, reader. Slot list: valid slots = nonzero slot weight (the route's weights are > 0 on this
-// card, 0 off it); their local expert ids from the ids page. Then:
-//   A role (hidden columns n0..n0+nA-1): the latent rows, then per column and valid slot its 24 w1 tiles
-//   B role (output column m, k quarter q): per valid slot its KQ w2 tiles (not waiting for h: the writer receives
+// card, 0 off it); their local expert ids from the ids page, grouped by expert (N20: one group per distinct expert;
+// cb_ctl = nv, nu, the valid slots in group order, the nu + 1 group starts). Then, per group (its expert's weights):
+//   A role (hidden columns n0..n0+nA-1): the latent rows, then per column and group its 24 w1 tiles
+//   B role (output column m, k quarter q): per group its KQ w2 tiles (not waiting for h: the writer receives
 //           it); the owner (q = 0) then waits for the other quarters' partials.
 // Compile-time args: 0 T, 1 KK, 2 LT, 3 HT, 4 KQ, 5 Q, 6 CT, 7 WST, 8 ids bytes, 9 lat face bytes;
 // TensorAccessorArgs of lat, w1, w2, ids, ws.
@@ -33,7 +34,11 @@ constexpr uint32_t S = T * KK;
 // N16: banked expert layout (tt/fused/xlayout): w1 units = one column (BW 1, KS 1), w2 units = (column m, k quarter q)
 // (BW 1, KS Q), K-major: a (column, slot) w1 read and a (slot) w2 read are one contiguous run in one bank
 constexpr uint32_t banked = get_named_compile_time_arg_val("banked");
+// N20: verify-row expert dedup: the valid slots of one expert share one w1 / w2 read (dedup 0: one group per slot)
+constexpr uint32_t dedup = get_named_compile_time_arg_val("dedup");
+constexpr uint32_t map_offset = 512;  // cb_meta bytes: ids (<= 256 B) | expert -> group map (uint8, 3584 experts)
 static_assert(S <= max_slots && T <= 16, "slots");
+static_assert(ids_bytes <= map_offset, "ids page");
 }  // namespace
 
 void kernel_main() {
@@ -74,18 +79,56 @@ void kernel_main() {
     noc_async_read_barrier();
     CoreLocalMem<volatile uint16_t> ids(meta);
     CoreLocalMem<volatile uint32_t> wsr(wsl);
-    uint32_t el[max_slots];
-    uint32_t nv = 0;
-    CircularBuffer(cb_ctl).reserve_back(1);
-    CoreLocalMem<volatile uint32_t> ctl(CircularBuffer(cb_ctl).get_write_ptr());
+    // N20: group the valid slots by expert (first-appearance order, slots ascending within a group): each group's
+    // weights are read once. ge[g] = group g's local expert; gi[v] = valid slot v's group. The expert -> group map
+    // lives in cb_meta past the ids (uint8, not initialized: an entry counts only if it points back at its expert).
+    uint16_t ge[max_slots];
+    uint8_t gi[max_slots];
+    uint8_t vs[max_slots];
+    uint8_t cnt[max_slots + 1];
+    CoreLocalMem<volatile uint8_t> gmap(meta + map_offset);
+    uint32_t nv = 0, nu = 0;
     for (uint32_t s = 0; s < S; ++s) {
         if (wsr[(s >> 5) * 1024 + row_elem(s & 31, 0)] != 0) {
-            el[nv] = ids[s];
-            ctl[1 + nv] = s;
+            const uint32_t e = ids[s];
+            uint32_t g = nu;
+            if constexpr (dedup) {
+                const uint32_t c = gmap[e];
+                if (c < nu && ge[c] == e) {
+                    g = c;
+                }
+            }
+            if (g == nu) {
+                ge[nu] = e;
+                cnt[nu] = 0;
+                if constexpr (dedup) {
+                    gmap[e] = nu;
+                }
+                ++nu;
+            }
+            ++cnt[g];
+            gi[nv] = g;
+            vs[nv] = s;
             ++nv;
         }
     }
+    CircularBuffer(cb_ctl).reserve_back(1);
+    CoreLocalMem<volatile uint32_t> ctl(CircularBuffer(cb_ctl).get_write_ptr());
     ctl[0] = nv;
+    ctl[1] = nu;
+    {  // group starts (ctl[2 + nv + g], g = 0..nu), then the slots in group order (ctl[2 + i])
+        uint32_t o = 0;
+        for (uint32_t g = 0; g < nu; ++g) {
+            const uint32_t c = cnt[g];
+            ctl[2 + nv + g] = o;
+            cnt[g] = o;
+            o += c;
+        }
+        ctl[2 + nv + nu] = o;
+        for (uint32_t v = 0; v < nv; ++v) {
+            ctl[2 + cnt[gi[v]]++] = vs[v];
+        }
+    }
     CircularBuffer(cb_ctl).push_back(1);
 
     // W_j: row t = ws[t*KK + j] on every column (rows >= T unused)
@@ -119,14 +162,14 @@ void kernel_main() {
         CircularBuffer(cb_lat).push_back(LT);
         for (uint32_t c = 0; c < nA; ++c) {
             const uint32_t n = n0 + c;
-            for (uint32_t v = 0; v < nv; ++v) {
+            for (uint32_t v = 0; v < nu; ++v) {
                 CircularBuffer(cb_w1).reserve_back(LT);
                 const uint32_t wl = CircularBuffer(cb_w1).get_write_ptr();
                 if constexpr (banked) {
-                    const auto u = xlayout::unit_of<LT, HT, 1, 1>(el[v], n, 0, bfp4_tile_bytes);
+                    const auto u = xlayout::unit_of<LT, HT, 1, 1>(ge[v], n, 0, bfp4_tile_bytes);
                     noc_async_read(get_noc_addr_from_bank_id<true>(u.bank, w1_addr + u.offset), wl, LT * bfp4_tile_bytes);
                 } else {
-                    const uint32_t base = el[v] * LT;
+                    const uint32_t base = ge[v] * LT;
                     for (uint32_t k = 0; k < LT; ++k) {
                         noc_async_read(W1.get_noc_addr((base + k) * HT + n), wl + k * bfp4_tile_bytes, bfp4_tile_bytes);
                     }
@@ -138,14 +181,14 @@ void kernel_main() {
     }
 
     // B role (the writer receives the compact h; the w2 reads run ahead of it, up to cb_w2's depth)
-    for (uint32_t v = 0; v < nv; ++v) {
+    for (uint32_t v = 0; v < nu; ++v) {
         CircularBuffer(cb_w2).reserve_back(KQ);
         const uint32_t wl = CircularBuffer(cb_w2).get_write_ptr();
         if constexpr (banked) {
-            const auto u = xlayout::unit_of<HT, LT, 1, Q>(el[v], m, q, bfp4_tile_bytes);
+            const auto u = xlayout::unit_of<HT, LT, 1, Q>(ge[v], m, q, bfp4_tile_bytes);
             noc_async_read(get_noc_addr_from_bank_id<true>(u.bank, w2_addr + u.offset), wl, KQ * bfp4_tile_bytes);
         } else {
-            const uint32_t base = el[v] * HT + q * KQ;
+            const uint32_t base = ge[v] * HT + q * KQ;
             for (uint32_t kk = 0; kk < KQ; ++kk) {
                 noc_async_read(W2.get_noc_addr((base + kk) * LT + m), wl + kk * bfp4_tile_bytes, bfp4_tile_bytes);
             }

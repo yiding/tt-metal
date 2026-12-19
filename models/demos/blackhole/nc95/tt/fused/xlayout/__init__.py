@@ -62,6 +62,24 @@ class Layout:
         return bank, off + local * TB
 
 
+@dataclass
+class Banked:
+    """A relaid expert matrix: the bank buffer tensor and its Layout (shape [1, E, KT*32, NT*32] of the source)."""
+
+    t: object
+    layout: Layout
+
+    @property
+    def shape(self):
+        return (1, self.layout.E, self.layout.KT * 32, self.layout.NT * 32)
+
+    def buffer_address(self):
+        return self.t.buffer_address()
+
+    def device(self):
+        return self.t.device()
+
+
 def bank_buffer(layout: Layout, mesh):
     """DRAM WIDTH_SHARDED bfp4_b tensor with bank_units * unit_tiles tiles per bank (one 32-row shard per bank)."""
     per_bank = layout.bank_units * layout.unit_tiles

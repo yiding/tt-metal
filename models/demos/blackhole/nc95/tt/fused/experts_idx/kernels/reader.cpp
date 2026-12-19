@@ -14,6 +14,7 @@
 #include "api/dataflow/circular_buffer.h"
 #include "api/core_local_mem.h"
 #include "cbs.h"
+#include "../../xlayout/kernels/xlayout.h"
 
 using namespace xidx;
 
@@ -29,6 +30,9 @@ constexpr uint32_t WST = get_compile_time_arg_val(7);
 constexpr uint32_t ids_bytes = get_compile_time_arg_val(8);
 constexpr uint32_t lat_face_bytes = get_compile_time_arg_val(9);
 constexpr uint32_t S = T * KK;
+// N16: banked expert layout (tt/fused/xlayout): w1 units = one column (BW 1, KS 1), w2 units = (column m, k quarter q)
+// (BW 1, KS Q), K-major: a (column, slot) w1 read and a (slot) w2 read are one contiguous run in one bank
+constexpr uint32_t banked = get_named_compile_time_arg_val("banked");
 static_assert(S <= max_slots && T <= 16, "slots");
 }  // namespace
 
@@ -118,9 +122,14 @@ void kernel_main() {
             for (uint32_t v = 0; v < nv; ++v) {
                 CircularBuffer(cb_w1).reserve_back(LT);
                 const uint32_t wl = CircularBuffer(cb_w1).get_write_ptr();
-                const uint32_t base = el[v] * LT;
-                for (uint32_t k = 0; k < LT; ++k) {
-                    noc_async_read(W1.get_noc_addr((base + k) * HT + n), wl + k * bfp4_tile_bytes, bfp4_tile_bytes);
+                if constexpr (banked) {
+                    const auto u = xlayout::unit_of<LT, HT, 1, 1>(el[v], n, 0, bfp4_tile_bytes);
+                    noc_async_read(get_noc_addr_from_bank_id<true>(u.bank, w1_addr + u.offset), wl, LT * bfp4_tile_bytes);
+                } else {
+                    const uint32_t base = el[v] * LT;
+                    for (uint32_t k = 0; k < LT; ++k) {
+                        noc_async_read(W1.get_noc_addr((base + k) * HT + n), wl + k * bfp4_tile_bytes, bfp4_tile_bytes);
+                    }
                 }
                 noc_async_read_barrier();
                 CircularBuffer(cb_w1).push_back(LT);
@@ -132,9 +141,14 @@ void kernel_main() {
     for (uint32_t v = 0; v < nv; ++v) {
         CircularBuffer(cb_w2).reserve_back(KQ);
         const uint32_t wl = CircularBuffer(cb_w2).get_write_ptr();
-        const uint32_t base = el[v] * HT + q * KQ;
-        for (uint32_t kk = 0; kk < KQ; ++kk) {
-            noc_async_read(W2.get_noc_addr((base + kk) * LT + m), wl + kk * bfp4_tile_bytes, bfp4_tile_bytes);
+        if constexpr (banked) {
+            const auto u = xlayout::unit_of<HT, LT, 1, Q>(el[v], m, q, bfp4_tile_bytes);
+            noc_async_read(get_noc_addr_from_bank_id<true>(u.bank, w2_addr + u.offset), wl, KQ * bfp4_tile_bytes);
+        } else {
+            const uint32_t base = el[v] * HT + q * KQ;
+            for (uint32_t kk = 0; kk < KQ; ++kk) {
+                noc_async_read(W2.get_noc_addr((base + kk) * LT + m), wl + kk * bfp4_tile_bytes, bfp4_tile_bytes);
+            }
         }
         noc_async_read_barrier();
         CircularBuffer(cb_w2).push_back(KQ);

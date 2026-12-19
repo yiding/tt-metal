@@ -47,6 +47,12 @@ def f32bits(v: float) -> int:
 
 def run(lat, ids, ws, w1, w2, k: int, clamp: float, q_split: int | None = None, na_cols: int | None = None,
         fidelity: str | None = None):
+    from models.demos.blackhole.nc95.tt.fused import xlayout as XL
+
+    banked = isinstance(w1, XL.Banked)
+    if banked:  # N16: banked expert layout, w1 one-column units, w2 (column, k quarter) units
+        assert isinstance(w2, XL.Banked) and (w1.layout.BW, w1.layout.KS, w1.layout.order) == (1, 1, 0)
+        assert (w2.layout.BW, w2.layout.order) == (1, 0) and w2.layout.KS == (q_split or Q), (w2.layout, q_split, Q)
     mesh = lat.device()
     T = int(tuple(lat.shape)[-2])
     L = int(tuple(lat.shape)[-1])
@@ -69,7 +75,8 @@ def run(lat, ids, ws, w1, w2, k: int, clamp: float, q_split: int | None = None, 
     ids_bytes = (2 * S + 63) // 64 * 64
     lat_face = (T + 1) // 2 * 64
     r_cta = [T, k, LT, HT, KQ, Qs, CT, WST, ids_bytes, lat_face]
-    for t in (lat, w1, w2, ids, ws):
+    w1t, w2t = (w1.t, w2.t) if banked else (w1, w2)
+    for t in (lat, w1t, w2t, ids, ws):
         r_cta += fp.accessor_args(t)
     w_cta = [T, k, LT, KQ, Qs, CT] + fp.accessor_args(out)
     c_cta = [T, k, LT, KQ, Qs, CT, f32bits(clamp), f32bits(1.0 / clamp)]
@@ -91,7 +98,7 @@ def run(lat, ids, ws, w1, w2, k: int, clamp: float, q_split: int | None = None, 
         w_rt.append((c, wa))
         c_rt.append((c, [is_a, nA if is_a else 0, q]))
     assert NA <= NB
-    reader = fp.reader_kernel(READER, crs, r_cta, r_rt)
+    reader = fp.reader_kernel(READER, crs, r_cta, r_rt, named=[("banked", int(banked))])
     writer = fp.writer_kernel(WRITER, crs, w_cta, w_rt)
     fid = getattr(ttnn.MathFidelity, fidelity or FIDELITY)
     compute = fp.compute_kernel(COMPUTE, crs, c_cta, c_rt, fp32_dest=True, unpack_to_dest_fp32=(8, 9, 11), fidelity=fid)
@@ -101,6 +108,6 @@ def run(lat, ids, ws, w1, w2, k: int, clamp: float, q_split: int | None = None, 
              (12, FP32, 1), (13, U32, 1), (14, U32, 1), (15, FP32, WST), (16, BF16, 1))
     cbs = [fp.cb_descriptor(i, dt, tb[dt], n, crs) for i, dt, n in table]
     sems = [fp.semaphore_descriptor(0, crs), fp.semaphore_descriptor(1, crs)]
-    fp.run_program([lat, w1, w2, ids, ws, out], fp.program_descriptor([reader, writer, compute], cbs, sems))
+    fp.run_program([lat, w1t, w2t, ids, ws, out], fp.program_descriptor([reader, writer, compute], cbs, sems))
     out.update_tensor_topology(lat.tensor_topology())
     return out

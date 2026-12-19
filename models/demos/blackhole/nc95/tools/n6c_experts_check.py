@@ -24,6 +24,8 @@ def main():
     ap.add_argument("--experts", type=int, default=8)
     ap.add_argument("--valid", nargs="*", default=["half", "all", "none"], help="slot validity patterns")
     ap.add_argument("--time", type=int, default=0)
+    ap.add_argument("--banked", type=int, default=0, help="N16: also the banked expert layout (bitwise vs interleaved)")
+    ap.add_argument("--no-composed", action="store_true", help="skip the composed chain (card timing of the fused arms)")
     ap.add_argument("--out")
     a = ap.parse_args()
     mesh = R.open_mesh(1, trace_region_size=(64 << 20) if a.time else 0)
@@ -48,6 +50,11 @@ def main():
                                  _spd=ttnn.from_torch(torch.ones(1, 1, 1, E, dtype=torch.bfloat16), dtype=ttnn.bfloat16,
                                                       layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh))
     res = []
+    if a.banked:
+        from models.demos.blackhole.nc95.tt.fused import xlayout as XL
+
+        w1b = XL.Banked(*XL.relayout(w1, 1, 1, 0))
+        w2b = XL.Banked(*XL.relayout(w2, 1, experts_idx.Q, 0))
 
     def dirty_l1():
         """fill the free L1 with NaN and free it again: CB space a kernel does not write then holds NaN (N12)"""
@@ -108,7 +115,7 @@ def main():
                 fo = f()
                 xf = ttnn.to_torch(fo).double().reshape(T, L)
                 fpad = ttnn.get_device_tensors(fo)[0].cpu().to_torch_with_padded_shape().float()[..., T:, :]
-                xc = ttnn.to_torch(c()).double().reshape(T, L)
+                xc = xf if a.no_composed else ttnn.to_torch(c()).double().reshape(T, L)
                 # fp64 reference on the bf16 h the device chain rounds to
                 latq = ttnn.to_torch(lat).double().reshape(T, L)
                 ref = torch.zeros(T, L, dtype=torch.float64)
@@ -126,9 +133,17 @@ def main():
                       "err_fused_rel": float((xf - ref).abs().max()) / scale,
                       "err_composed_rel": float((xc - ref).abs().max()) / scale,
                       "ref_max": scale, "out_pad_zero": bool((fpad == 0).all())}
+                if a.banked:
+                    fb = lambda: experts_idx.run(lat, ids, ws, w1b, w2b, k, clamp)  # noqa: E731
+                    dirty_l1()
+                    xb = ttnn.to_torch(fb()).double().reshape(T, L)
+                    r_["banked_bitwise"] = bool(torch.equal(xb, xf))
                 if a.time:
                     r_["fused_us"] = timed(f)
-                    r_["composed_us"] = timed(c)
+                    if a.banked:
+                        r_["banked_us"] = timed(fb)
+                    if not a.no_composed:
+                        r_["composed_us"] = timed(c)
                 print(json.dumps(r_), flush=True)
                 res.append(r_)
     finally:

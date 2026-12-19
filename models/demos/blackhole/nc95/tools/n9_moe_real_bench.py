@@ -31,6 +31,7 @@ def main():
     ap.add_argument("--stride", type=int, default=7)
     ap.add_argument("--configs", nargs="+", default=["4,2,2,hifi4,0"])
     ap.add_argument("--reps", type=int, default=3)
+    ap.add_argument("--calls", type=int, nargs="*", help="capture only these routed calls (default: every stride-th)")
     ap.add_argument("--max-ctx", type=int, default=33792)
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
@@ -53,7 +54,7 @@ def main():
         count = [0]
 
         def hook(lat, idx, rl, owner, w1, w2, **kw):
-            if count[0] % a.stride == 0:
+            if (count[0] in a.calls) if a.calls else (count[0] % a.stride == 0):
                 cap.append(dict(n=count[0], lat=ttnn.clone(lat), idx=ttnn.clone(idx), rl=ttnn.clone(rl), owner=owner,
                                 w1=w1, w2=w2, clamp=kw["clamp"]))
             count[0] += 1

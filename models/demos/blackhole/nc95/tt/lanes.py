@@ -38,10 +38,12 @@ from models.demos.blackhole.nc95.tt.decode import (
     DEBUG,
     SPEC_DEPTH,
     SPEC_DEV,
+    SPEC_EMB,
     Decoder,
     SpecDecoder,
     _Host,
     bucket,
+    dev_embedding,
 )
 from models.demos.blackhole.nc95.tt.dsa import DevPos, LanePos
 from models.demos.blackhole.nc95.tt.ops import DRAM
@@ -202,13 +204,15 @@ class LaneSpecDecoder(_Traced):
         self._rep = rep
         self.key_ar = m.key_arange(self.smax)
         self.dev = SPEC_DEV and COMMIT_FUSED and all(s.get("fused") for g in self.gdp for s in g)
-        self.ctl, self._dev_next = None, None
+        self.ctl, self._dev_next, self.emb = None, None, None
         if self.dev:  # N22 device accept (tt/decode.SPEC_DEV)
             from models.demos.blackhole.nc95.tt.fused.spec_ctl import Ctl
 
             self.din.pos_f, self.din.pos_i = self.vin.pos_f, self.vin.pos_i  # draft rows at the verify positions
+            self.emb = dev_embedding(m) if SPEC_EMB else None
+            vp = dict(vpos_f=self.vin.pos_f, vpos_i=self.vin.pos_i) if SPEC_EMB else {}
             self.ctl = Ctl(m.mesh, B, R, depth, [self.vin.pos_i[l][0] for l in range(B)], self.onehot, self.cin.pos_f,
-                           [self.cin.pos_i[l][0] for l in range(B)])
+                           [self.cin.pos_i[l][0] for l in range(B)], **vp)
         self._setup(m)
         self.stats = {"steps": 0, "accepted": [], "verify_ms": [], "commit_ms": [], "draft_ms": [], "chain_ms": []}
 
@@ -225,6 +229,53 @@ class LaneSpecDecoder(_Traced):
 
     def _chain_dev(self, Sps):
         self.ctl.pick(self._chain(Sps), bump=True)
+
+    def _step_units(self, Sps):
+        """(stage 2) the whole step as one unit (tt/decode.SpecDecoder._step_units per lane)"""
+        ctl, emb = self.ctl, self.emb
+        self._verify_dev(Sps)
+        emb.lookup(ctl.idx_d, self.din.x)
+        pair = self._draft(Sps)
+        ctl.pick(pair, bump=False)
+        for _ in range(self.k - 1):
+            emb.lookup(ctl.idx_c, self.cin.x)
+            ctl.pick(self._chain(Sps), bump=True)
+        emb.lookup(ctl.idx_v, self.vin.x)
+        ctl.advance(pair)
+
+    def _step_emb(self, t0s, drafts, ps):
+        """(stage 2) step() as one trace replay and one record read (tt/decode.SpecDecoder._step_emb per lane)."""
+        m, k, B, R, ctl = self.m, self.k, self.B, self.R, self.ctl
+        ts = time.time()
+        drafts = [[int(d) for d in dl] for dl in drafts]
+        key = (tuple(int(t) for t in t0s), tuple(tuple(d) for d in drafts), tuple(int(p) for p in ps))
+        if self._dev_next != key:
+            rows = []
+            for l in range(B):
+                rows += [int(t0s[l])] + drafts[l]
+            self.vin.set(m.emb[torch.tensor(rows)].float(), ps)
+            ctl.set_drafts(drafts)
+        Sps = tuple(bucket(p + R, self.smax) for p in ps)
+        self._enter(Sps)
+        self._exec(("step", Sps), lambda: self._step_units(Sps))
+        rec = ctl.read()
+        tg, acc, nxt = ctl.tgt(rec), ctl.acc(rec), ctl.picked(rec, k)
+        for l in range(B):
+            ah = 0
+            while ah < k and drafts[l][ah] == tg[l][ah]:
+                ah += 1
+            assert acc[l] == ah, ("spec_ctl accept", l, acc, ah, tg, drafts)
+        t1 = time.time()
+        self.warm = True
+        self._dev_next = (tuple(int(tg[l][acc[l]]) for l in range(B)), tuple(tuple(int(t) for t in d) for d in nxt),
+                          tuple(int(ps[l]) + acc[l] + 1 for l in range(B)))
+        s = self.stats
+        s["steps"] += 1
+        s["accepted"].append(acc)
+        s["verify_ms"].append(1e3 * (t1 - ts))
+        for kk in ("commit_ms", "draft_ms", "chain_ms"):
+            s[kk].append(0.0)
+        return [tg[l][: acc[l] + 1] for l in range(B)], [[int(t) for t in d] for d in nxt]
 
     def _verify(self, Sps):
         h = self.m.forward_x(self.vin.x, self.states, self.vin.lanepos(self.key_ar, Sps))
@@ -322,7 +373,7 @@ class LaneSpecDecoder(_Traced):
         """One speculative step of every lane: t0s[l] the last emitted token, drafts[l] its k drafts, ps[l] its
         position. Returns (emitted tokens per lane, next drafts per lane)."""
         if self.dev:
-            return self._step_dev(t0s, drafts, ps)
+            return self._step_emb(t0s, drafts, ps) if self.emb is not None else self._step_dev(t0s, drafts, ps)
         m, k, B, R = self.m, self.k, self.B, self.R
         ts = time.time()
         rows = []
@@ -404,6 +455,8 @@ class LaneDriver:
         P = len(toks)
         assert P + req["max_new"] + 8 <= self.smax, (P, req["max_new"], self.smax)
         m.reset_state(st)
+        if getattr(self.multi, "_dev_next", None) is not None:
+            self.multi._dev_next = None  # a new sequence on a lane: the lanes decoder's device inputs are stale
         tb = time.time()
         t0, g_last = m.prefill(toks, st, seg=self.seg, mtp=self.spec)
         seq = {"id": req["id"], "lane": lane, "P": P, "gen": [t0], "max_new": req["max_new"], "drafts": None,

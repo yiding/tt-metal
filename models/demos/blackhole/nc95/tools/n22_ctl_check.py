@@ -113,6 +113,68 @@ def main():
                 bad += not ok
                 res["accept"].append({"B": B, "k": k, "case": case, "acc": acc_ref, "ok": bool(ok)})
                 print("accept", B, k, case, acc_ref, "OK" if ok else "MISMATCH", flush=True)
+    # stage 2 (emb): idx buffers + advance, and the device embedding lookup (tp 1 here)
+    from models.demos.blackhole.nc95.tt.fused.spec_ctl import DevEmbedding
+
+    class _M:
+        pass
+
+    fm = _M()
+    fm.mesh, fm.tp, fm.ops = mesh, 1, None
+    fm.emb = torch.randn(4096, 256, generator=g).bfloat16()
+    de = DevEmbedding(fm)
+    for B in a.lanes:
+        for k in a.depths:
+            Rr = k + 1
+            i32 = lambda: dev(torch.zeros(1, dtype=torch.int32), ttnn.int32, ttnn.ROW_MAJOR_LAYOUT)  # noqa: E731
+            vpos_i = [[i32() for _ in range(Rr)] for _ in range(B)]
+            vpos_f = [dev(torch.zeros(1, 1, Rr, 1)) for _ in range(B)]
+            oh = [dev(torch.zeros(1, 1, B * Rr, 1)) for _ in range(B)]
+            cf = [dev(torch.zeros(1, 1, 1, 1)) for _ in range(B)]
+            ci = [i32() for _ in range(B)]
+            ctl = Ctl(mesh, B, Rr, k, [v[0] for v in vpos_i], oh, cf, ci, vpos_f=vpos_f, vpos_i=vpos_i)
+            for case in range(max(2, a.cases // 2)):
+                vals = torch.tensor([0.0, -0.0, 1.5, -2.0])
+                pair = torch.zeros(a.tp, 1, B * Rr, 2)
+                pair[..., 0] = vals[torch.randint(0, len(vals), (a.tp, 1, B * Rr), generator=g)]
+                pair[..., 1] = torch.randint(0, 4096, (a.tp, 1, B * Rr), generator=g).float()
+                tgt = NC95Device.pick_top1(pair).view(B, Rr)
+                drafts = [tgt[l, :k].tolist() if (case + l) % 2 == 0 else [(int(tgt[l, 0]) + 1) % 4096] + tgt[l, 1:k].tolist()
+                          for l in range(B)]
+                acc = [k if (case + l) % 2 == 0 else 0 for l in range(B)]
+                ps = [int(torch.randint(0, 200000, (1,), generator=g)) for _ in range(B)]
+                for l in range(B):
+                    put(vpos_i[l][0], torch.tensor([ps[l]], dtype=torch.int32), ttnn.int32, ttnn.ROW_MAJOR_LAYOUT)
+                ctl.set_drafts(drafts)
+                ctl.accept(dev(pair))
+                ok = host(ctl.idx_d).reshape(-1).tolist() == tgt.reshape(-1).tolist()
+                picks = []
+                for n in range(k):
+                    pp = torch.zeros(a.tp, 1, B, 2)
+                    pp[..., 0] = vals[torch.randint(0, len(vals), (a.tp, 1, B), generator=g)]
+                    pp[..., 1] = torch.randint(0, 4096, (a.tp, 1, B), generator=g).float()
+                    picks.append(NC95Device.pick_top1(pp).tolist())
+                    pd = dev(pp)
+                    ctl.pick(pd, bump=n > 0)
+                    ok &= host(ctl.idx_c).reshape(-1).tolist() == picks[-1]
+                    x = dev(torch.zeros(1, 1, B, 256))
+                    de.lookup(ctl.idx_c, x)
+                    ok &= torch.equal(host(x).float().reshape(B, 256), fm.emb[torch.tensor(picks[-1])].float())
+                ctl.advance(pd)
+                iv_ref = []
+                for l in range(B):
+                    iv_ref += [int(tgt[l, acc[l]])] + [picks[n][l] for n in range(k)]
+                ok &= host(ctl.idx_v).reshape(-1).tolist() == iv_ref
+                xv = dev(torch.zeros(1, 1, B * Rr, 256))
+                de.lookup(ctl.idx_v, xv)
+                ok &= torch.equal(host(xv).float().reshape(B * Rr, 256), fm.emb[torch.tensor(iv_ref)].float())
+                for l in range(B):
+                    q = ps[l] + acc[l] + 1
+                    ok &= host(vpos_f[l]).float().reshape(-1).tolist() == [float(q + r) for r in range(Rr)]
+                    ok &= [int(host(t).reshape(-1)[0]) for t in vpos_i[l]] == [q + r for r in range(Rr)]
+                bad += not ok
+                res["accept"].append({"emb": True, "B": B, "k": k, "case": case, "acc": acc, "ok": bool(ok)})
+                print("emb", B, k, case, acc, "OK" if ok else "MISMATCH", flush=True)
     # gdp_commit: device row vs host row
     H, dk, dv, C = a.commit_heads, 128, 64, 640
     for k in a.depths:

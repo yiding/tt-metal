@@ -42,6 +42,18 @@ SPEC_DEPTH = int(os.environ.get("NC95_SPEC_DEPTH", "2"))
 # chain traces record their tokens on the device. The host reads one record per unit and writes only embedded rows.
 # "0" = the host accept (one-hot / position writes, commit trace per accepted row).
 SPEC_DEV = os.environ.get("NC95_SPEC_DEV", "1") != "0"
+# N22 stage 2 (opt-in: +0.8 GB / card): tok_embeddings on the device (tt/fused/spec_ctl.DevEmbedding), so a whole
+# speculative step (verify, accept, commit, draft, chain, next verify inputs) is ONE trace and one record read.
+SPEC_EMB = os.environ.get("NC95_SPEC_EMB", "0") == "1"
+
+
+def dev_embedding(m):
+    """the model's device embedding table (allocated once, before any capture)"""
+    if getattr(m, "emb_dev", None) is None:
+        from models.demos.blackhole.nc95.tt.fused.spec_ctl import DevEmbedding
+
+        m.emb_dev = DevEmbedding(m)
+    return m.emb_dev
 
 
 def bucket(nkeys: int, smax: int) -> int:
@@ -192,12 +204,15 @@ class SpecDecoder:
         self._rep = rep
         self.key_ar = m.key_arange(self.smax)
         self.dev = SPEC_DEV and COMMIT_FUSED and all(s.get("fused") for s in self.gdp)
-        self.ctl, self._dev_next = None, None
+        self.ctl, self._dev_next, self.emb = None, None, None
         if self.dev:  # N22 device accept (module SPEC_DEV)
             from models.demos.blackhole.nc95.tt.fused.spec_ctl import Ctl
 
             self.din.share_pos(self.vin)
-            self.ctl = Ctl(m.mesh, 1, R, depth, [self.vin.pos_i[0]], [self.onehot], [self.cin.pos_f], [self.cin.pos_i[0]])
+            self.emb = dev_embedding(m) if SPEC_EMB else None
+            vp = dict(vpos_f=[self.vin.pos_f], vpos_i=[self.vin.pos_i]) if SPEC_EMB else {}
+            self.ctl = Ctl(m.mesh, 1, R, depth, [self.vin.pos_i[0]], [self.onehot], [self.cin.pos_f], [self.cin.pos_i[0]],
+                           **vp)
         self.traces = {}
         self.capture_s = {}
         self.trace_mb = {}
@@ -236,6 +251,19 @@ class SpecDecoder:
 
     def _chain_dev(self, Sp):
         self.ctl.pick(self._chain(Sp), bump=True)
+
+    def _step_units(self, Sp):
+        """(stage 2) the whole step as one unit: verify + accept + commit, draft, chain, next verify inputs"""
+        ctl, emb = self.ctl, self.emb
+        self._verify_dev(Sp)
+        emb.lookup(ctl.idx_d, self.din.x)
+        pair = self._draft(Sp)
+        ctl.pick(pair, bump=False)
+        for _ in range(self.k - 1):
+            emb.lookup(ctl.idx_c, self.cin.x)
+            ctl.pick(self._chain(Sp), bump=True)
+        emb.lookup(ctl.idx_v, self.vin.x)
+        ctl.advance(pair)
 
     def _commit_all(self, a, full=False):
         if COMMIT_FUSED and all(s.get("fused") for s in self.gdp):
@@ -291,6 +319,7 @@ class SpecDecoder:
         """After `NC95Device.prefill(..., mtp=True)` of P tokens: g_last = the drafter output of row P-1. Returns
         the first drafts (draft 1 from g_last, then the chain at P, P+1..)."""
         m = self.m
+        self._dev_next = None
         self._enter(bucket(P + self.R, self.smax))
         ttnn.copy(g_last, self.Hc)
         d = [int(m.pick_top1(ttnn.to_torch(ttnn.get_device_tensors(m.head_top1(g_last, m.vocab_ar))[0]).float())[0])]
@@ -310,7 +339,7 @@ class SpecDecoder:
     def step(self, t0, drafts, p):
         """One speculative step; returns (emitted tokens, next drafts)."""
         if self.dev:
-            return self._step_dev(t0, drafts, p)
+            return self._step_emb(t0, drafts, p) if self.emb is not None else self._step_dev(t0, drafts, p)
         m, k = self.m, self.k
         ts = time.time()
         rows = [t0] + list(drafts)
@@ -347,6 +376,36 @@ class SpecDecoder:
         s["commit_ms"].append(1e3 * (t2 - t1))
         s["draft_ms"].append(1e3 * (t3 - t2))
         s["chain_ms"].append(1e3 * (t4 - t3))
+        return tgt[: a + 1], nxt
+
+    def _step_emb(self, t0, drafts, p):
+        """(stage 2) step() as one trace replay and one record read; the host writes inputs only when the device's
+        next-step inputs are not this step's (start, another decoder on the state)."""
+        m, k, R, ctl = self.m, self.k, self.R, self.ctl
+        ts = time.time()
+        drafts = [int(d) for d in drafts]
+        if self._dev_next != (int(t0), tuple(drafts), int(p)):
+            self.vin.set(m.emb[torch.tensor([t0] + drafts)].float(), p)
+            ctl.set_drafts([drafts])
+        Sp = bucket(p + R, self.smax)
+        self._enter(Sp)
+        self._exec(("step", Sp), lambda: self._step_units(Sp))
+        rec = ctl.read()
+        tgt, a = ctl.tgt(rec)[0], ctl.acc(rec)[0]
+        nxt = [int(t) for t in ctl.picked(rec, k)[0]]
+        ah = 0
+        while ah < k and drafts[ah] == tgt[ah]:
+            ah += 1
+        assert a == ah, ("spec_ctl accept", a, ah, tgt, drafts)
+        t1 = time.time()
+        self.warm = True
+        self._dev_next = (int(tgt[a]), tuple(nxt), int(p) + a + 1)
+        s = self.stats
+        s["steps"] += 1
+        s["accepted"].append(a)
+        s["verify_ms"].append(1e3 * (t1 - ts))
+        for key in ("commit_ms", "draft_ms", "chain_ms"):
+            s[key].append(0.0)
         return tgt[: a + 1], nxt
 
     def _step_dev(self, t0, drafts, p):

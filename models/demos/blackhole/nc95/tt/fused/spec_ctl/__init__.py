@@ -13,6 +13,11 @@ Device buffers (`Ctl`, allocated once per decoder, before any capture):
   abuf   uint32 [1, 32]: a_l at word l (gdp_commit's device row);
   rec    uint32 [1, 64]: tgt at words l*R + r, a_l at 32 + l, picked drafts at 48 + l*k + n (the host's one read).
 Exact: the pick is NC95Device.pick_top1 (larger maximum, lower card on ties, -0 == +0).
+
+Stage 2 (emb: the device embedding, `DevEmbedding`): the programs also write the token ids of the step's embedding
+lookups (idx_d: the draft rows = tgt; idx_c: the next chain row; idx_v: the next verify rows [tgt[a], d1..dk]) and
+advance() writes the next verify positions, so a whole speculative step is one trace and the next step's inputs are
+already on the device.
 """
 
 from __future__ import annotations
@@ -39,13 +44,20 @@ class Ctl:
     p_i[l]: lane l's verify row-0 int32 position tensor; onehot[l]: lane l's one-hot fp32 tile tensor;
     cpos_f[l] / cpos_i[l]: lane l's chain position tensors (fp32 tile [1, 1, 1, 1], int32 [1])."""
 
-    def __init__(self, mesh, lanes, R, k, p_i, onehot, cpos_f, cpos_i):
+    def __init__(self, mesh, lanes, R, k, p_i, onehot, cpos_f, cpos_i, vpos_f=None, vpos_i=None):
+        """vpos_f[l] / vpos_i[l] (stage 2): lane l's verify position tensors (fp32 tile [*, R, 1], R int32 [1]);
+        given = the embedding mode (idx buffers, advance())."""
         assert lanes * R <= 32 and lanes * k <= 16 and lanes <= 2, (lanes, R, k)
         self.mesh, self.B, self.R, self.k = mesh, lanes, R, k
         self.drafts, self.abuf, self.rec = _u32(mesh, 32), _u32(mesh, 32), _u32(mesh, REC_WORDS)
         self.p_i, self.onehot, self.cpos_f, self.cpos_i = list(p_i), list(onehot), list(cpos_f), list(cpos_i)
         self._rep = ttnn.ReplicateTensorToMesh(mesh)
         self.core = resid.cores_for(mesh, 1)[0]
+        self.emb = vpos_f is not None
+        if self.emb:
+            self.vpos_f, self.vpos_i = list(vpos_f), [list(v) for v in vpos_i]
+            assert all(len(v) == R for v in self.vpos_i)
+            self.idx_d, self.idx_c, self.idx_v = _u32(mesh, lanes * R), _u32(mesh, lanes), _u32(mesh, lanes * R)
 
     def set_drafts(self, drafts):
         """drafts[l]: lane l's k drafts (host -> device; the pick counter reset)."""
@@ -78,10 +90,21 @@ class Ctl:
         for l in range(self.B):
             rt += [self.p_i[l].buffer_address(), self.onehot[l].buffer_address(), self.cpos_f[l].buffer_address(),
                    self.cpos_i[l].buffer_address()]
-        k = fp.reader_kernel(CTL, crs, [self.B, self.R, self.k, tp], [(self.core, rt)])
-        cbs = [fp.cb_descriptor(0, ttnn.float32, 8192, 1, crs)]
         io = [pair, *self.p_i, self.drafts, self.rec, self.abuf, *self.onehot, *self.cpos_f, *self.cpos_i]
+        if self.emb:
+            rt += [self.idx_d.buffer_address(), self.idx_c.buffer_address(), self.idx_v.buffer_address()]
+            for l in range(self.B):
+                rt += [self.vpos_f[l].buffer_address()] + [t.buffer_address() for t in self.vpos_i[l]]
+            io += [self.idx_d, self.idx_c, self.idx_v, *self.vpos_f, *[t for v in self.vpos_i for t in v]]
+        k = fp.reader_kernel(CTL, crs, [self.B, self.R, self.k, tp, int(self.emb)], [(self.core, rt)])
+        cbs = [fp.cb_descriptor(0, ttnn.float32, 8192, 1, crs)]
         fp.run_program(io, fp.program_descriptor([k], cbs))
+
+    def advance(self, pair):
+        """(stage 2) the next verify positions p_l + a_l + 1 + r. pair: any [tp, 1, *, 2] tensor (not read; keeps
+        the program's io / tp the same as accept's)."""
+        assert self.emb
+        self._run(2, pair)
 
     def accept(self, pair):
         """pair: the all-gathered verify head pairs fp32 [tp, 1, B*R, 2]."""
@@ -92,3 +115,28 @@ class Ctl:
         """pair: the draft / chain head pairs fp32 [tp, 1, B, 2]."""
         assert int(tuple(pair.shape)[-2]) == self.B, pair.shape
         self._run(1, pair, int(bump))
+
+
+class DevEmbedding:
+    """(stage 2, NC95_SPEC_EMB) tok_embeddings on the device: bf16 ROW_MAJOR [V, D / tp] per card (the D columns
+    split over the cards, 0.8 GB / card at tp 2); lookup(idx, x) writes the fp32 embedded rows of the uint32 ids idx
+    [1, 1, 1, n] into x fp32 [1, 1, n, D] (embedding, typecast, all-gather on D: exact, bf16 -> fp32)."""
+
+    def __init__(self, m):
+        self.m, mesh = m, m.mesh
+        self.tp = m.tp
+        V, D = tuple(m.emb.shape)
+        self.D = D
+        mapper = ttnn.ShardTensorToMesh(mesh, dim=1) if self.tp > 1 else ttnn.ReplicateTensorToMesh(mesh)
+        self.w = ttnn.from_torch(m.emb.to(torch.bfloat16).contiguous(), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT,
+                                 device=mesh, mesh_mapper=mapper, memory_config=DRAM)
+
+    def lookup(self, idx, x):
+        n = int(tuple(idx.shape)[-1])
+        e = ttnn.embedding(ttnn.reshape(idx, [1, n]), self.w, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16,
+                           memory_config=DRAM)
+        e = ttnn.typecast(ttnn.reshape(e, [1, 1, n, self.D // self.tp]), ttnn.float32)
+        if self.tp > 1:
+            e = self.m.ops.cc.all_gather(e, dim=3, memory_config=DRAM)
+        ttnn.copy(e, x)
+        ttnn.deallocate(e)

@@ -17,11 +17,14 @@ import os
 import torch
 import ttnn
 
-from models.demos.blackhole.nc95.tt.fused import gdp_step
+from models.demos.blackhole.nc95.tt.fused import gdp_prefill, gdp_step
 from models.demos.blackhole.nc95.tt.ops import DRAM, Ops
 
 PREFILL_CHUNKED = os.environ.get("NC95_GDP_CHUNKED", "1") == "1"  # prefill through chunk_gated_delta_rule (N4 step 3)
 PREFILL_SPAN = int(os.environ.get("NC95_GDP_SPAN", "2048"))  # tokens per chunk-op call (6144 interleaved rows)
+# N7 #3: fused-state prefill through the pre / post row programs around the chunk op (tt/fused/gdp_prefill); default on
+# since N7 (0 = the composed fused-state prefill)
+PREFILL_FUSED = os.environ.get("NC95_GDP_PREFILL_FUSED", "1") == "1"
 # N5a: decode / verify rows (1..8) through the fused GDP step program (tt/fused/gdp_step), default on since N5c;
 # NC95_GDP_FUSED=0 = the composed chain.
 # The fused state layout is S^T [1, H, 128, 64] and a bf16 conv window [1, 1, 3, C]; prefill keeps the composed ops
@@ -164,6 +167,13 @@ class GDPLayer:
             taps, gc = self.fused_consts()
             on = gdp_step.run(P, db, st["win"], taps, gc, self.o_norm, st["S"], heads=H, rows=T,
                               snap=st["snap"] if verify else None, hist=st["hist"] if verify else None)
+            ttnn.deallocate(P)
+            ttnn.deallocate(db)
+            return on
+        if (fused and PREFILL_FUSED and PREFILL_CHUNKED and chunked and not verify and PREFILL_SPAN % 32 == 0
+                and gdp_prefill.supported(H, db)):
+            taps, gc = self.fused_consts()
+            on = gdp_prefill.run(P, db, st["win"], taps, gc, self.o_norm, st["S"], heads=H, span=PREFILL_SPAN)
             ttnn.deallocate(P)
             ttnn.deallocate(db)
             return on

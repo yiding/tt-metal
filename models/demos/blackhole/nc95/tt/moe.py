@@ -32,6 +32,13 @@ GROUPED_ROWS = int(os.environ.get("NC95_MOE_GROUPED_ROWS", "1"))  # non-indexed 
 GROUP_M = int(os.environ.get("NC95_MOE_GROUP_M", "32"))  # rows per expert bucket in the grouped path
 GROUP_BW = tuple(int(x) for x in os.environ.get("NC95_MOE_GROUP_BW", "8,8").split(","))  # grouped in0_block_w (w1, w2)
 IDX_FLAT = os.environ.get("NC95_MOE_IDX_FLAT", "1") == "1"  # indexed path: elementwise on [1, 1, S, *] views (bitwise, p8_flat)
+# N7: the grouped (prefill) expert matmuls' fidelity; bfp4_b weights have 3 mantissa bits, so HiFi3's phases already
+# cover the products: HiFi3 = HiFi4 bit for bit on the simulator (tools/n7_sparse_fid_probe.py). Default stays hifi4 until
+# the card check.
+GROUP_CK = os.environ.get("NC95_MOE_GROUP_CK", "hifi4")
+# N7 #2: the grouped (prefill) path as the fused moe_grouped kernels (device dispatch, fused gate/relu^2/down GEMM,
+# fp32 combine; tt/fused/moe_grouped). 0 = the composed experts_grouped below. Default on since N7.
+FUSED_GROUPED = os.environ.get("NC95_MOE_FUSED", "1") == "1"
 IDX_BW = tuple(int(x) for x in os.environ.get("NC95_MOE_IDX_BW", "24,32").split(","))  # indexed in0_block_w (w1, w2)
 # indexed calls (<= 16 rows): the router tail (sigmoid .. renorm x scale) and the slot glue (ids, slot weights) as one
 # program (tt/fused/moe_route, N6a); 0 = the composed ops
@@ -301,6 +308,8 @@ class MoELayer:
         gathered back (fp32 as bf16 hi + lo halves) and weighted-summed over the k ranks. lat bf16 [1, 1, T, 768],
         routing fp32 [1, 1, T, 512], idx [1, 1, T, k]. Returns fp32 [1, 1, T, 768] (this card's experts)."""
         ops, mesh = self.ops, self.ops.mesh
+        if FUSED_GROUPED:
+            return self.experts_fused(lat, routing, idx)
         T = int(tuple(lat.shape)[-2])
         k, H, L, M, tp = self.k, self.d.expert_hidden, self.d.latent, GROUP_M, ops.tp
         ids = card_tensors(idx)[0].reshape(-1)[: T * k].reshape(T, k).long()
@@ -317,6 +326,7 @@ class MoELayer:
         if key not in self.cfg:
             self.cfg[key] = (_sparse_cfg(M, H, GROUP_BW[0]), _sparse_cfg(M, L, GROUP_BW[1]))
         c1, c2 = self.cfg[key]
+        gck = ops.ck[GROUP_CK]
         lat_rm = ttnn.to_layout(ttnn.reshape(lat, (T, L)), ttnn.ROW_MAJOR_LAYOUT)
         a = ttnn.embedding(g_idx, lat_rm, layout=ttnn.TILE_LAYOUT, memory_config=DRAM)  # [1, NB*M, 768]
         a = ttnn.reshape(a, (1, NB, M, L))
@@ -324,12 +334,12 @@ class MoELayer:
         for (b0, b1), bi in zip(chunks, b_idx):
             ac = a if len(chunks) == 1 else ttnn.slice(a, [0, b0, 0, 0], [1, b1, M, L])
             h = ttnn.sparse_matmul(ac, self.w1, sparsity=self._spd, indices=bi, is_input_a_sparse=True,
-                                   is_input_b_sparse=True, program_config=c1, compute_kernel_config=self.eck,
+                                   is_input_b_sparse=True, program_config=c1, compute_kernel_config=gck,
                                    dtype=ttnn.bfloat16, memory_config=DRAM)
             h = ttnn.reshape(h, (1, b1 - b0, M, H))
             h = ops.bf16(Ops.relu2(h, self.d.relu2_clamp))
             o = ttnn.sparse_matmul(h, self.w2, sparsity=self._spd, indices=bi, is_input_a_sparse=True,
-                                   is_input_b_sparse=True, program_config=c2, compute_kernel_config=self.eck,
+                                   is_input_b_sparse=True, program_config=c2, compute_kernel_config=gck,
                                    dtype=ttnn.float32, memory_config=DRAM)
             ttnn.deallocate(h)
             outs.append(ttnn.reshape(o, ((b1 - b0) * M, L)))
@@ -348,6 +358,23 @@ class MoELayer:
         o = ttnn.multiply(ttnn.reshape(g, (1, 1, T * k, L)), w)
         o = ttnn.reshape(o, (1, T, k, L))
         return ttnn.reshape(ttnn.sum(o, dim=2, keepdim=True, compute_kernel_config=ops.ck["hifi4"]), (1, 1, T, L))
+
+    def experts_fused(self, lat, routing, idx):
+        """experts_grouped as the fused moe_grouped kernels (N7 #2): no host sync on the top-k ids. Same inputs and
+        output (fp32 [1, 1, T, 768], this card's experts)."""
+        from models.demos.blackhole.nc95.tt.fused import moe_grouped as MG
+
+        ops = self.ops
+        owner = getattr(self, "_mg_owner", None)
+        if owner is None:  # uint16 [1, 512] per card: 1 on the card's experts
+            own = torch.zeros(ops.tp, self.d.n_experts, dtype=torch.int32)
+            for c in range(ops.tp):
+                own[c, c * self.E : (c + 1) * self.E] = 1
+            owner = ttnn.from_torch(own, dtype=ttnn.uint16, layout=ttnn.ROW_MAJOR_LAYOUT, device=ops.mesh,
+                                    mesh_mapper=ttnn.ShardTensorToMesh(ops.mesh, dim=0) if ops.tp > 1 else None)
+            self._mg_owner = owner
+        rl = ops.partition(routing, dim=-1)  # [1, 1, T, E_local] fp32
+        return MG.routed(lat, idx, rl, owner, self.w1, self.w2, clamp=self.d.relu2_clamp)
 
     def __call__(self, xs, xf, return_routing=False, parts=False):
         """xs: shortcut read, xf: ffn read (bf16 [1, 1, T, 3072]). Returns fp32 [1, 1, T, 3072] (all-reduced)."""
@@ -371,15 +398,15 @@ class MoELayer:
         routing = self.route(xs)
         rl = ops.partition(routing, dim=-1)  # [1, 1, T, E_local]
         lat = ops.linear(xs, self.down)  # bf16 [1, 1, T, 768]
-        parts = []
+        chunks = []
         for c0 in range(0, T, EXPERT_CHUNK):
             c1 = min(T, c0 + EXPERT_CHUNK)
             if c0 == 0 and c1 == T:
-                parts.append(self.experts(lat, rl))
+                chunks.append(self.experts(lat, rl))
             else:
-                parts.append(self.experts(ttnn.slice(lat, [0, 0, c0, 0], [1, 1, c1, self.d.latent]),
+                chunks.append(self.experts(ttnn.slice(lat, [0, 0, c0, 0], [1, 1, c1, self.d.latent]),
                                           ttnn.slice(rl, [0, 0, c0, 0], [1, 1, c1, self.E])))
-        acc = parts[0] if len(parts) == 1 else ttnn.concat(parts, dim=2)
+        acc = chunks[0] if len(chunks) == 1 else ttnn.concat(chunks, dim=2)
         acc = ops.all_reduce(acc)  # [1, 1, T, 768] fp32, all experts
         return self._tail(acc, xf, routing, return_routing, parts)
 

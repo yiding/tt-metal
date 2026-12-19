@@ -38,6 +38,9 @@ RESID_FOLD = os.environ.get("NC95_RESID_FOLD", "1") != "0"
 # greedy head: [max logit, global argmax] per card as one program (tt/fused/head_argmax, N6c item 3; exact); 0 = max,
 # eq, where, min, concat
 HEAD_ARGMAX_FUSED = os.environ.get("NC95_HEAD_ARGMAX_FUSED", "1") != "0"
+# N9: prefill rows (> 16) through the fused residual-stream program too (tt/fused/resid run_rows: one core per row
+# tile, the TP all-reduce adds folded into the write); "0" = the composed ops.write / ops.read chain for prefill
+RESID_PREFILL = os.environ.get("NC95_RESID_PREFILL", "0") != "0"
 
 
 def _conn(ck, prefix, max_forget):
@@ -232,7 +235,8 @@ class NC95Device:
     def forward_x(self, x, st, pos, trace=None):
         """Blocks + final read on embedded rows x fp32 [1, 1, T, D] at pos (int or DevPos); does not touch st["pos"]."""
         S = ttnn.multiply(x, self.ones3)  # [1, 3, T, D]
-        if RESID_FUSED and int(tuple(x.shape)[-2]) <= resid.MAX_ROWS and len(self.layers) == len(self.d.blocks):
+        rows = int(tuple(x.shape)[-2])
+        if RESID_FUSED and (rows <= resid.MAX_ROWS or RESID_PREFILL) and len(self.layers) == len(self.d.blocks):
             return self._forward_fused_resid(S, st, pos, trace)
         for bi in sorted(self.layers):
             S = self.block(bi, S, st, pos, trace)

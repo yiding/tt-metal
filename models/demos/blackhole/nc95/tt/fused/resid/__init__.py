@@ -77,10 +77,13 @@ def cb_table(K, N, reads, y_dtype, NS=3, YP=1):
 
 
 def run(S, *, y=None, ret=None, wr=None, reads=(), cores: int | None = None):
-    """Returns (S' or None, [outputs of the reads]). reads: [(f[3] host floats, norm_w replicated fp32 [1,1,32,D])]."""
+    """Returns (S' or None, [outputs of the reads]). reads: [(f[3] host floats, norm_w replicated fp32 [1,1,32,D])].
+    More than MAX_ROWS rows (prefill): the rows form (run_rows)."""
     mesh = S.device()
     sh = tuple(S.padded_shape)
     rows = int(tuple(S.shape)[-2])
+    if rows > MAX_ROWS:
+        return run_rows(S, y=y, ret=ret, wr=wr, reads=reads, cores=cores)
     NS = sh[1]
     assert NS in (1, 3) and sh[2] == 32 and rows <= MAX_ROWS, sh
     assert NS == 3 or y is None, "one stream: reads only"
@@ -142,3 +145,90 @@ def norm(x, nw_rep, cores: int | None = None):
     """bf16(rms(bf16(x)) * w) of an fp32 [1, 1, rows, D] (Ops.rms after an Ops.bf16 round trip, then Ops.bf16): the
     one-stream read. nw_rep: `replicate_rows` of the weight."""
     return run(x, reads=[((1.0,), nw_rep)], cores=cores)[1][0]
+
+
+# ------------------------------------------------------------------------------------------------ prefill rows (N9)
+# One core per row tile (all D columns): no cross-core statistic. Column chunks of ROWS_KC tiles stream through; the
+# bf16 mixes of the row tile stay in L1 for the second (normalize) pass; norm weights are bf16 (exact: the checkpoint's
+# norm weights are bf16 values), rows replicated, resident per core.
+ROWS_KC = int(os.environ.get("NC95_RESID_ROWS_KC", "4"))
+_BF16_NW = {}
+
+
+def _nw_bf16(nw_rep):
+    """bf16 copy of a replicated fp32 norm weight (cached per source tensor; the source is kept alive with it)."""
+    key = id(nw_rep)
+    hit = _BF16_NW.get(key)
+    if hit is None or hit[0] is not nw_rep:
+        w = ttnn.to_torch(ttnn.get_device_tensors(nw_rep)[0]).float()
+        assert torch.equal(w.bfloat16().float(), w), "rows form: norm weights must be bf16 values"
+        hit = (nw_rep, ttnn.typecast(nw_rep, BF16))
+        _BF16_NW[key] = hit
+    return hit[1]
+
+
+def rows_cb_table(NS, YP, KC, DT, R, y_dtype):
+    yb = fp.TILE_BYTES[y_dtype]
+    Rm = max(R, 1)
+    return (
+        (0, FP32, 4096, 2 * NS * KC), (1, y_dtype, yb, 2 * YP * KC), (2, BF16, 2048, Rm * DT), (3, FP32, 4096, 1),
+        (4, FP32, 4096, 3 * KC), (5, FP32, 4096, 3 * KC), (6, BF16, 2048, Rm * DT), (7, FP32, 4096, KC),
+        (8, FP32, 4096, 2), (9, FP32, 4096, 1), (10, FP32, 4096, 1), (11, FP32, 4096, 1), (12, BF16, 2048, 2 * KC),
+        (13, FP32, 4096, 2),
+    )
+
+
+ROWS_COPY_CBS = (0, 4, 5, 7, 8, 11, 13)
+
+
+def run_rows(S, *, y=None, ret=None, wr=None, reads=(), cores: int | None = None):
+    """The rows form of `run` (any row count; one core per row tile). Same arguments and results."""
+    from models.demos.blackhole.nc95.tt import fused as F
+
+    mesh = S.device()
+    sh = tuple(S.padded_shape)
+    NS, Tp, D = sh[1], sh[2], sh[3]
+    assert NS in (1, 3) and Tp % 32 == 0 and D % 32 == 0
+    assert NS == 3 or y is None, "one stream: reads only"
+    RT, DT = Tp // 32, D // 32
+    KC = ROWS_KC
+    assert DT % KC == 0, (DT, KC)
+    write = y is not None
+    nr = len(reads)
+    assert (write or nr > 0) and nr <= 2
+    y_dtype = y.dtype if write else FP32
+    YP = int(tuple(y.shape)[0]) if write else 1
+    if write:
+        assert tuple(y.padded_shape)[1:] == (1, Tp, D), (tuple(y.padded_shape), Tp, D)
+    work = F.grid_cores(mesh, min(RT, cores or RT))
+    crs = F.core_ranges(work, mesh)
+    nc = len(work)
+    nws = [_nw_bf16(r[1]) for r in reads]
+    nw_t = nws + [S] * (2 - nr)
+    Sn = F.allocate(list(tuple(S.shape)), FP32, ttnn.TILE_LAYOUT, mesh) if write else None
+    outs = [F.allocate(list(tuple(S.shape)[:1]) + [1] + list(tuple(S.shape)[2:]), BF16, ttnn.TILE_LAYOUT, mesh)
+            for _ in range(nr)]
+    y_t = y if write else S
+    sn_t = Sn if write else S
+    out_t = outs + [sn_t] * (2 - nr)
+    named = {"ns": NS, "yp": YP, "kc": KC, "dt": DT, "rt": RT, "write": int(write), "reads": nr,
+             "y_bytes": fp.TILE_BYTES[y_dtype], "inv_d_bits": f32bits(1.0 / D)}
+    r_in = (S, y_t, *nw_t)
+    rd = F.reader(F.kernel_source("resid", "rows_reader.cpp"), crs, [v for t in r_in for v in F.accessor_args(t)],
+                  [(w.core, [t.buffer_address() for t in r_in] + [w.index, nc]) for w in work], named=named)
+    w_out = (sn_t, *out_t)
+    wt = F.writer(F.kernel_source("resid", "rows_writer.cpp"), crs, [v for t in w_out for v in F.accessor_args(t)],
+                  [(w.core, [t.buffer_address() for t in w_out] + [w.index, nc]) for w in work], named=named)
+    c_rt = [f32bits(v) for v in (list(ret) if write else [0.0] * 3) + (list(wr) if write else [0.0] * 3)]
+    for f, _ in reads:
+        assert len(f) == NS
+        c_rt += [f32bits(v) for v in f]
+    copy = ROWS_COPY_CBS + ((1,) if y_dtype == FP32 else ())
+    cp = F.compute(F.kernel_source("resid", "rows_compute.cpp"), crs, rt_args=[(w.core, [w.index, nc] + c_rt) for w in work],
+                   named=named, fp32_dest=True, unpack_to_dest_fp32=copy)
+    cbs = [F.cb(i, dt, pb, n, crs) for i, dt, pb, n in rows_cb_table(NS, YP, KC, DT, nr, y_dtype)]
+    io = [S] + ([y] if write else []) + nws + ([Sn] if write else []) + outs
+    F.run(io, F.program([rd, cp, wt], cbs))
+    for t in ([Sn] if write else []) + outs:
+        t.update_tensor_topology(S.tensor_topology())
+    return Sn, outs

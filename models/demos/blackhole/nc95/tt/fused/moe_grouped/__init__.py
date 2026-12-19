@@ -46,13 +46,13 @@ NB2 = int(os.environ.get("NC95_MG_NB2", "2"))
 RMAX = int(os.environ.get("NC95_MG_RMAX", "2"))
 # N9: GEMM jobs of at most RMAX row tiles (dispatch_map named arg job_tiles), so a hot expert's rows spread over the
 # columns instead of running on one core; 0 = one job per expert (q38fn's deal)
-SPLIT = os.environ.get("NC95_MG_SPLIT", "0") != "0"
+SPLIT = os.environ.get("NC95_MG_SPLIT", "1") != "0"
 # N9: per-core rotation of the GEMM's weight block order (core = column index), so cores in the same phase read
 # different DRAM banks (every expert starts at bank 0; a w1 block touches 4 banks, a w2 block 2); bitwise either way
-ROT = os.environ.get("NC95_MG_ROT", "0") != "0"
+ROT = os.environ.get("NC95_MG_ROT", "1") != "0"
 PROBE = 0  # timing probe (tools/n9_moe_gemm_bench.py): 1 = no weight reads, 2 = no GEMM math, 3 = no relu^2
 FIDELITY = {"hifi4": ttnn.MathFidelity.HiFi4, "hifi3": ttnn.MathFidelity.HiFi3, "hifi2": ttnn.MathFidelity.HiFi2}[
-    os.environ.get("NC95_MG_FIDELITY", "hifi4")]
+    os.environ.get("NC95_MG_FIDELITY", "hifi3")]
 MAX_JOBS = 256
 SCHED_WORDS = 784  # 2 + 3 * MAX_JOBS, rounded to a 64-byte page (q38fn's layout)
 SCHED_PAGE_BYTES = SCHED_WORDS * 4

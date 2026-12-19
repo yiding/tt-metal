@@ -24,7 +24,7 @@ import ttnn
 from models.demos.blackhole.nc95.tt import fused as F
 
 NAME = "gdp_prefill"
-PRE_V2 = os.environ.get("NC95_GDP_PRE_V2", "0") == "1"  # N9 #3: the pre rows v2 program (pre2)
+PRE_V2 = os.environ.get("NC95_GDP_PRE_V2", "1") != "0"  # N9 #3: the pre rows v2 program (pre2)
 BF16, FP32, U32 = ttnn.bfloat16, ttnn.float32, ttnn.uint32
 DK, DV, NH = 128, 64, 3
 BT, FT = 2048, 4096

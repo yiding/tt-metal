@@ -117,11 +117,16 @@ def main():
                 d = next((j for j in range(n) if g["off"][j] != g["on"][j]), None)
                 out.setdefault("off_vs_on_first_div", {})[p["id"]] = d
         out["dram_end"] = R.dram_view(mesh)
+        tm = [v for d in (dec, spec) if d for v in d.trace_mb.values()]
+        out["trace_mb_peak"] = max(tm) if tm else None
+        out["trace_region_mb"] = a.trace_mb
         if dec:
             out["capture_s_off"] = {str(k): v for k, v in dec.capture_s.items()}
+            out["trace_mb_off"] = {str(k): v for k, v in dec.trace_mb.items()}  # region in use after each capture
             dec.release()
         if spec:
             out["capture_s_on"] = spec.capture_s
+            out["trace_mb_on"] = dict(spec.trace_mb)
             out["spec_stats"] = {k: v for k, v in spec.stats.items() if k != "accepted"}
             spec.release()
     finally:

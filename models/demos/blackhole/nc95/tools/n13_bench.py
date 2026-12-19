@@ -102,7 +102,10 @@ def main():
             wall = time.time() - t0
             agg, seqs = summarize(res, d.log)
             agg.update({"wall_s": wall, "load_start": lb, "load_end": load_avg()})
-            out["modes"][mode] = {"agg": agg, "seqs": seqs, "trace_mb": d.multi.trace_mb}
+            out["modes"][mode] = {"agg": agg, "seqs": seqs, "trace_mb": d.multi.trace_mb,
+                                  "trace_mb_peak": max([v for x in [d.multi] + list(d.one) for v in x.trace_mb.values()],
+                                                       default=None),
+                                  "trace_region_mb": a.trace_mb}
             print(mode, json.dumps(agg), flush=True)
             for k, v in seqs.items():
                 print(" ", mode, k, json.dumps({x: y for x, y in v.items() if x != "gen"}), flush=True)

@@ -38,7 +38,13 @@ void kernel_main() {
         noc_async_read(WS.get_noc_addr(i), raw + i * tile_bytes, tile_bytes);
     }
     noc_async_read_barrier();
+    // N21: zero padding. Rows >= T (and the lower faces) of the P / W tiles are never written below; left as L1
+    // leftovers they made the output padding rows garbage (often non-finite), which reached consumers that mix rows
+    // (0 * NaN). Both CBs are zeroed once: rows < T are overwritten every column, the rest stays 0, so the output
+    // padding rows are exactly 0.
+    gdp_dm::fill_words(CircularBuffer(cb_p).get_write_ptr(), 2 * KK * tile_bytes / 4, 0);
     CircularBuffer(cb_w).reserve_back(KK);
+    gdp_dm::fill_words(CircularBuffer(cb_w).get_write_ptr(), KK * tile_bytes / 4, 0);
     {
         CoreLocalMem<volatile uint32_t> r(raw);
         CoreLocalMem<volatile uint32_t> w(CircularBuffer(cb_w).get_write_ptr());

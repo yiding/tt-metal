@@ -27,6 +27,7 @@ def main():
     ap.add_argument("--experts", type=int, default=32)
     ap.add_argument("--k", type=int, default=10)
     ap.add_argument("--dirty", action="store_true")
+    ap.add_argument("--dirty-dram-gb", type=float, default=0.0, help="also fill (and free) this much DRAM with NaN")
     ap.add_argument("--paths", nargs="*", default=["small", "flat", "pieces"])
     ap.add_argument("--seed", type=int, default=21)
     ap.add_argument("--out")
@@ -64,6 +65,10 @@ def main():
                                       device=mesh, memory_config=ttnn.L1_MEMORY_CONFIG))
             except Exception:
                 rows_ //= 2
+        n = int(a.dirty_dram_gb * (1 << 30) / (1024 * 1024 * 4))
+        for _ in range(n):
+            held.append(ttnn.full([1, 1, 1024, 1024], float("nan"), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT,
+                                  device=mesh, memory_config=DR))
         ttnn.synchronize_device(mesh)
         for t in held:
             ttnn.deallocate(t)

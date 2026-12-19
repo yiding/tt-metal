@@ -46,13 +46,22 @@ def main():
                 ws = torch.rand(1, 1, S, 1, generator=g)
                 ot = ttnn.from_torch(o, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=mesh, memory_config=DR)
                 wt = ttnn.from_torch(ws, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=mesh, memory_config=DR)
-                acc = ttnn.to_torch(slot_sum.run(ot, wt, a.k)).float().reshape(T, a.L)
+                held = [ttnn.full([1, 1, 1024, 1024], float("nan"), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT,
+                                  device=mesh, memory_config=ttnn.L1_MEMORY_CONFIG) for _ in range(8)]
+                ttnn.synchronize_device(mesh)
+                for t_ in held:
+                    ttnn.deallocate(t_)
+                accd = slot_sum.run(ot, wt, a.k)
+                pad = ttnn.get_device_tensors(accd)[0].cpu().to_torch_with_padded_shape().float()
+                acc = ttnn.to_torch(accd).float().reshape(T, a.L)
                 p = (o.reshape(T, a.k, a.L) * ws.reshape(T, a.k, 1))
                 ref = p[:, 0]
                 for j in range(1, a.k):
                     ref = ref + p[:, j]
                 d = (acc - ref).abs()
                 r["slot_sum"] = {"eq": bool(torch.equal(acc, ref)), "max_abs": float(d.max()),
+                                 "pad_zero": bool((pad[..., T:, :] == 0).all()),
+                                 "pad_nonfinite": int((~torch.isfinite(pad[..., T:, :])).sum()),
                                  "bad_rows": [t for t in range(T) if float(d[t].max()) > 1e-4]}
             if "relu2" in a.parts:
                 h = (torch.randn(1, S, 1, a.H, generator=g) * 4).bfloat16()

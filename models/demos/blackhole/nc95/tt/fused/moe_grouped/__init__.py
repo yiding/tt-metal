@@ -47,6 +47,9 @@ RMAX = int(os.environ.get("NC95_MG_RMAX", "2"))
 # N9: GEMM jobs of at most RMAX row tiles (dispatch_map named arg job_tiles), so a hot expert's rows spread over the
 # columns instead of running on one core; 0 = one job per expert (q38fn's deal)
 SPLIT = os.environ.get("NC95_MG_SPLIT", "0") != "0"
+# N9: per-core rotation of the GEMM's weight block order (core = column index), so cores in the same phase read
+# different DRAM banks (every expert starts at bank 0; a w1 block touches 4 banks, a w2 block 2); bitwise either way
+ROT = os.environ.get("NC95_MG_ROT", "0") != "0"
 PROBE = 0  # timing probe (tools/n9_moe_gemm_bench.py): 1 = no weight reads, 2 = no GEMM math, 3 = no relu^2
 FIDELITY = {"hifi4": ttnn.MathFidelity.HiFi4, "hifi3": ttnn.MathFidelity.HiFi3, "hifi2": ttnn.MathFidelity.HiFi2}[
     os.environ.get("NC95_MG_FIDELITY", "hifi4")]
@@ -200,6 +203,7 @@ def gemm(lat_rm, d: Dispatch, rl, w1, w2, out_sorted, *, pass_index: int, clamp:
     """Pass ``pass_index``'s expert rows into ``out_sorted`` (ROW_MAJOR fp32 [cap_rows, 768], weighted)."""
     mesh = lat_rm.device()
     geo = d.geo
+    rot = (lambda i: i) if ROT else (lambda i: 0)  # noqa: E731
     work = F.grid_cores(mesh, geo.columns)
     crs = F.core_ranges(work, mesh)
     named = {"latent_tiles": LATENT_TILES, "hidden_tiles": HIDDEN_TILES, "nb1": NB1, "nb2": NB2, "rmax": RMAX,
@@ -208,14 +212,15 @@ def gemm(lat_rm, d: Dispatch, rl, w1, w2, out_sorted, *, pass_index: int, clamp:
     ins = (lat_rm, d.schedule, d.sorted_tokens, rl, w1, w2)
     rd = F.reader(F.kernel_source(NAME, "gemm_reader.cpp"), crs, [v for t in ins for v in F.accessor_args(t)],
                   [(w.core, [t.buffer_address() for t in ins] + [pass_index * geo.columns + w.index,
-                                                                  pass_index * geo.cap_tiles]) for w in work],
+                                                                  pass_index * geo.cap_tiles, rot(w.index)])
+                   for w in work],
                   named=named)
     wr = F.writer(F.kernel_source(NAME, "gemm_writer.cpp"), crs,
                   F.accessor_args(out_sorted) + F.accessor_args(d.schedule),
                   [(w.core, [out_sorted.buffer_address(), d.schedule.buffer_address(),
-                             pass_index * geo.columns + w.index]) for w in work], named=named)
-    cp = F.compute(F.kernel_source(NAME, "gemm_compute.cpp"), crs, named=named, fidelity=FIDELITY, fp32_dest=True,
-                   unpack_to_dest_fp32=(6,))
+                             pass_index * geo.columns + w.index, rot(w.index)]) for w in work], named=named)
+    cp = F.compute(F.kernel_source(NAME, "gemm_compute.cpp"), crs, rt_args=[(w.core, [rot(w.index)]) for w in work],
+                   named=named, fidelity=FIDELITY, fp32_dest=True, unpack_to_dest_fp32=(6,))
     bf, f32 = ttnn.bfloat16, ttnn.float32
     cbs = [
         F.cb(0, bf, 2048, LATENT_TILES, crs),  # cb_xrm

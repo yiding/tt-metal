@@ -3,7 +3,7 @@
 
 """N9 #2 bench on real routing (card, TP2): one prefill of a bench prompt with the fused MoE path, every `--stride`-th
 moe_grouped.routed call captured (its latents, top-k ids, routing weights and the layer's own expert weights), then
-per captured call the grouped GEMM (moe_grouped.gemm, pass 0) timed per knob config ``nb1,nb2,rmax,fidelity,probe``
+per captured call the grouped GEMM (moe_grouped.gemm, pass 0) timed per knob config ``nb1,nb2,rmax,fidelity,probe[,split[,rot]]``
 (as tools/n9_moe_gemm_bench.py) and the whole routed() call at the first config, wall per call with a mesh sync.
 Non-probe configs' sorted rows are checked bitwise against the first config. Per call also the routing shape on each
 card (owned pairs, row tiles, the largest expert).
@@ -100,6 +100,7 @@ def main():
                 MG.SPLIT = bool(sp and int(sp[0]))
                 d = get_d((int(rmax), MG.SPLIT))
                 MG.SPLIT = False
+                MG.ROT = len(sp) > 1 and sp[1] == "1"
                 out = ttnn.zeros((1, 1, geo.cap_rows, MG.LATENT), dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT,
                                  device=mesh)  # zeroed: pad rows are never written
                 MG.gemm(lat_rm, d, c["rl"], c["w1"], c["w2"], out, pass_index=0, clamp=c["clamp"])
@@ -119,11 +120,12 @@ def main():
                         cr["bitwise_vs_first"] = bool(torch.equal(o, ref))
                 r["configs"].append(cr)
                 ttnn.deallocate(out)
-            MG.NB1, MG.NB2, MG.RMAX, MG.PROBE = 4, 2, 2, 0
+            MG.NB1, MG.NB2, MG.RMAX, MG.PROBE, MG.ROT = 4, 2, 2, 0, False
             MG.FIDELITY = fid["hifi4"]
             nb1, nb2, rmax, fd, _, *sp = a.configs[0].split(",")
             MG.NB1, MG.NB2, MG.RMAX, MG.FIDELITY = int(nb1), int(nb2), int(rmax), fid[fd]
             MG.SPLIT = bool(sp and int(sp[0]))
+            MG.ROT = len(sp) > 1 and sp[1] == "1"
             ts = []
             for k in range(a.reps + 1):
                 tb = time.perf_counter()
@@ -133,7 +135,7 @@ def main():
                     ts.append(round((time.perf_counter() - tb) * 1e3, 3))
                 ttnn.deallocate(o)
             r["routed_ms"] = sorted(ts)
-            MG.NB1, MG.NB2, MG.RMAX, MG.FIDELITY, MG.SPLIT = 4, 2, 2, fid["hifi4"], False
+            MG.NB1, MG.NB2, MG.RMAX, MG.FIDELITY, MG.SPLIT, MG.ROT = 4, 2, 2, fid["hifi4"], False, False
             print(json.dumps(r), flush=True)
             res["calls"].append(r)
             for dd in disp.values():

@@ -3,7 +3,7 @@
 
 """N9 #2 bench (card): the fused moe_grouped GEMM (tt/fused/moe_grouped.gemm) per call at a model-sized row group
 (256 local bfp4_b experts, uniform random top-10 over 512 experts, so ~5 owned slots per token), over knob configs
-``nb1,nb2,rmax,fidelity,probe`` (probe 1: no weight reads, probe 2: no GEMM math; timing only). Each non-probe config's
+``nb1,nb2,rmax,fidelity,probe[,split[,rot]]`` (probe 1: no weight reads, probe 2: no GEMM math; timing only). Each non-probe config's
 sorted rows are compared bit for bit against the first config's. Wall time per call with a device sync, after one
 warm-up (compile) call.
 
@@ -93,6 +93,7 @@ def main():
                 nb1, nb2, rmax, fid, probe, *sp = c.split(",")
                 MG.NB1, MG.NB2, MG.RMAX, MG.PROBE = int(nb1), int(nb2), int(rmax), int(probe)
                 d = get_d(int(sp[0]) * int(rmax) if sp else 0)
+                MG.ROT = len(sp) > 1 and sp[1] == "1"
                 MG.FIDELITY = {"hifi4": ttnn.MathFidelity.HiFi4, "hifi3": ttnn.MathFidelity.HiFi3,
                                "hifi2": ttnn.MathFidelity.HiFi2}[fid]
                 out = F_alloc(MG, geo, mesh)
@@ -125,10 +126,11 @@ def main():
                 print(json.dumps(r), flush=True)
                 res["runs"].append(r)
                 ttnn.deallocate(out)
-            MG.NB1, MG.NB2, MG.RMAX, MG.PROBE = 4, 2, 2, 0
+            MG.NB1, MG.NB2, MG.RMAX, MG.PROBE, MG.ROT = 4, 2, 2, 0, False
             if a.routed:
                 nb1, nb2, rmax, fid, probe, *sp = a.configs[0].split(",")
                 MG.SPLIT = bool(sp and int(sp[0]))
+                MG.ROT = len(sp) > 1 and sp[1] == "1"
                 MG.NB1, MG.NB2, MG.RMAX = int(nb1), int(nb2), int(rmax)
                 MG.routed(d_lat, d_idx, d_rl, d_owner, w1, w2, clamp=16.0)
                 ttnn.synchronize_device(mesh)
@@ -139,7 +141,7 @@ def main():
                     ttnn.synchronize_device(mesh)
                     ts.append((time.perf_counter() - tb) * 1e3)
                     ttnn.deallocate(o)
-                MG.SPLIT = False
+                MG.SPLIT = MG.ROT = False
                 r = dict(info, config="routed:" + a.configs[0], ms=sorted(ts), ms_min=min(ts))
                 print(json.dumps(r), flush=True)
                 res["runs"].append(r)

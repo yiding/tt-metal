@@ -151,6 +151,7 @@ FORCE_INLINE void down_block(uint32_t r) {
 }  // namespace
 
 void kernel_main() {
+    const uint32_t rot = get_arg_val<uint32_t>(0);  // the reader's block order rotation
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_x, cb_w1, cb_hpre);
     cb_wait_front(cb_ctl, 1);
     const uint32_t jobs = read_tile_value(cb_ctl, 0, 0);
@@ -175,7 +176,8 @@ void kernel_main() {
             cb_push_back(cb_x, rmax * latent_tiles);
             cb_wait_front(cb_x, rmax * latent_tiles);
             cb_reserve_back(cb_h, rmax * hidden_tiles);
-            for (uint32_t b1 = 0; b1 < hidden_tiles / nb1; ++b1) {
+            for (uint32_t i1 = 0; i1 < hidden_tiles / nb1; ++i1) {
+                const uint32_t b1 = (i1 + rot) % (hidden_tiles / nb1);
                 cb_wait_front(cb_w1, latent_tiles * nb1);
                 for (uint32_t r = 0; r < rc; ++r) {
                     gate_block(b1, r);

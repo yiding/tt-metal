@@ -114,6 +114,8 @@ def main():
     ap.add_argument("--oracle", choices=["decode", "prefill"], default="decode",
                     help="oracle logits for positions 1-3: an eager one-row decode step after the context's prefill "
                          "(the arms' own numerics) or a prefill of the whole sequence (both are recorded)")
+    ap.add_argument("--compare-only", action="store_true",
+                    help="only the decode-vs-prefill reference comparison (positions 0, 1, 2 | top x1, 3 | top x1 x2)")
     a = ap.parse_args()
     ctxs = contexts(a.contexts)
     src = contexts([a.auto_src])[0][1] if a.auto else []
@@ -217,6 +219,18 @@ def main():
         for cname, toks in ctxs:
             P = len(toks)
             res = {"P": P}
+            if a.compare_only:
+                m.reset_state(st)
+                t0, _ = m.prefill(toks, st, mtp=False)
+                cmp, seq = {}, [t0]
+                _, _, cmp["pos0"] = oracle(toks[:-1], [toks[-1]])
+                for j in (1, 2, 3):
+                    pg, _, cmp[f"pos{j}"] = oracle(toks, seq)
+                    seq = seq + [int(pg.argmax())]
+                res["oracle_decode_vs_prefill"], res["seq"] = cmp, seq
+                out["contexts"][cname] = res
+                print(cname, "oracle_decode_vs_prefill", json.dumps(cmp), flush=True)
+                continue
             # ---------------------------------------------------------------- first token (sampler only)
             h, hl, lg = last_logits(toks)
             p0 = S.exact_probs(lg, prm(0))
@@ -362,7 +376,7 @@ def main():
         R.close_mesh(mesh)
     thr = 0.01 / max(1, 2 * len(tests))  # two p-values per test
     fails = [(c, n) for c, n, r in tests if min(r["p_chi2"], r["p_tv"]) < thr]
-    mirror_bad = sum(r["first"]["mirror_mismatch"] for r in out["contexts"].values())
+    mirror_bad = sum(r.get("first", {}).get("mirror_mismatch", 0) for r in out["contexts"].values())
     nondet = [(c, arm) for c, r in out["contexts"].items() for arm, v in r.get("arms", {}).items()
               if not v["restore_deterministic"]]
     out["gate"] = {"tests": len(tests), "p_threshold": thr, "fails": fails, "mirror_mismatch": mirror_bad,

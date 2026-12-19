@@ -25,7 +25,7 @@ def main():
                     help="NC95_DSA_PREFILL_SELECT value, suffix m = fused moe_grouped (NC95_MOE_FUSED), g = fused GDP prefill glue, r = fused resid prefill rows, 2 = GDP pre v2, s = moe_grouped split jobs, h = moe_grouped HiFi3, n = moe_grouped weight reads split over NoC0 / NoC1 (NC95_MG_WNOC 2; else 0) "
                          "(NC95_GDP_PREFILL_FUSED), e.g. 0 0m 3m 3mg")
     ap.add_argument("--reps", type=int, default=2)
-    ap.add_argument("--seg", type=int, default=2048)
+    ap.add_argument("--seg", type=int, default=None, help="prefill segment rows (default: model PREFILL_SEG)")
     ap.add_argument("--mtp", action="store_true", help="also write the drafter rows (bench 'on' mode)")
     ap.add_argument("--max-ctx", type=int, default=33792)
     ap.add_argument("--out", required=True)
@@ -47,6 +47,7 @@ def main():
         m = NC95Device(mesh, max_ctx=a.max_ctx, load_mtp=a.mtp)
         st = m.new_state(mtp=a.mtp)
         out["model_load_s"] = time.time() - tl
+        out["prefill_seg"] = a.seg or MODEL.PREFILL_SEG
         for arm in a.arms:
             flags = arm.lstrip("0123456789")
             DSA.PREFILL_SELECT = int(arm[: len(arm) - len(flags)])

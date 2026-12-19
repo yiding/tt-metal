@@ -43,6 +43,9 @@ HEAD_ARGMAX_FUSED = os.environ.get("NC95_HEAD_ARGMAX_FUSED", "1") != "0"
 # (tt/fused/resid run_rows: one core per row tile, the TP all-reduce adds folded into the write); "0" = the composed
 # ops.write / ops.read chain for prefill
 RESID_PREFILL = os.environ.get("NC95_RESID_PREFILL", "1") != "0"
+# N26: prefill segment rows (prefill() / LaneDriver default; bounds the activation workspace). Longer segments amortize
+# the per-call weight reads (routed experts, linears' interleaved copies) over more rows.
+PREFILL_SEG = int(os.environ.get("NC95_PREFILL_SEG", "2048"))
 # N11 item 3: the MTP drafter's RMS norms as fused one-stream reads (tt/fused/resid; decode / draft rows <= 16; the
 # drafter's prefill pass stays composed)
 MTP_NORM_FUSED = os.environ.get("NC95_MTP_NORM_FUSED", "1") != "0"
@@ -249,13 +252,14 @@ class NC95Device:
         self.masks.clear()
         return h
 
-    def prefill(self, tokens, st, seg: int = 2048, mtp: bool = False, params=None):
-        """Prefill `tokens` from position 0 in segments of `seg` rows (tile-aligned starts; bounds the activation
-        workspace). Returns (next token: greedy, or sampled under `params` (N23), drafter output hidden of the last
+    def prefill(self, tokens, st, seg: int | None = None, mtp: bool = False, params=None):
+        """Prefill `tokens` from position 0 in segments of `seg` rows (default PREFILL_SEG; tile-aligned starts; bounds
+        the activation workspace). Returns (next token: greedy, or sampled under `params` (N23), drafter output hidden of the last
         row or None). With mtp the
         drafter KV rows 0..P-1 are written too (row j: token j+1, target hidden j)."""
         tokens = [int(t) for t in tokens]
         P = len(tokens)
+        seg = seg or PREFILL_SEG
         assert st["pos"] == 0 and seg % 32 == 0
         self.release_traces()  # prefill runs programs for new shapes: no captured trace may be alive (decode.py)
         t0 = g_last = None

@@ -24,6 +24,8 @@ def main():
     ap.add_argument("--ctx", type=int, default=262144)
     ap.add_argument("--prompt-len", type=int, default=2112)
     ap.add_argument("--steps", type=int, default=12)
+    ap.add_argument("--prompts", default=CORPUS, help="N26: prompt source json [{id, tokens}] (default the N1 corpus)")
+    ap.add_argument("--id", default="long")
     ap.add_argument("--trace-mb", type=int, default=R.TRACE_MB)
     a = ap.parse_args()
     t0 = time.time()
@@ -40,7 +42,8 @@ def main():
         spec, dec = SpecDecoder(m, st), Decoder(m, st)
         out["dram_state"] = R.dram_view(mesh)
         print(json.dumps(out), flush=True)
-        toks = next(c for c in json.load(open(CORPUS)) if c["id"] == "long")["tokens"][: a.prompt_len]
+        src = next(c for c in json.load(open(a.prompts)) if c["id"] == a.id)["tokens"]
+        toks = src[: a.prompt_len]
         P = len(toks)
         tb = time.time()
         t0_, g_last = m.prefill(toks, st, mtp=True)
@@ -64,7 +67,7 @@ def main():
         out["dec_trace_mb"] = {str(k): v for k, v in dec.trace_mb.items()}
         out["dram_dec"] = R.dram_view(mesh)
         dec.release()
-        out["ref_next"] = next(c for c in json.load(open(CORPUS)) if c["id"] == "long")["tokens"][P : P + 6]
+        out["ref_next"] = src[P : P + 6]
     finally:
         R.close_mesh(mesh)
     out["wall_s"] = time.time() - t0

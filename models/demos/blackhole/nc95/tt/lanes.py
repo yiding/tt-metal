@@ -591,7 +591,7 @@ class LaneDriver:
     Each result: id, lane, gen (first token from the prefill, then the decode tokens, EOS included), prefill_s, and
     the per-step log (mode "B" / "1", lanes in the step, emitted per lane, wall ms)."""
 
-    def __init__(self, m, spec: bool = True, depth: int | None = None, use_trace: bool = True, seg: int = 2048,
+    def __init__(self, m, spec: bool = True, depth: int | None = None, use_trace: bool = True, seg: int | None = None,
                  states=None):
         """states: the lane states to use (e.g. shared by a plain and a spec driver; allocated before any capture)."""
         self.m, self.spec, self.seg, self.use_trace = m, spec, seg, use_trace

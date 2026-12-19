@@ -192,6 +192,8 @@ def main():
         states = [m.new_state(mtp=True) for _ in range(a.batch)]
         with Labeler(kinds) as lab:
             # ------------------------------------------------------------ plain sampled 1-row step (reference)
+            spec = SpecDecoder(m, states[0], depth=a.depth) if a.batch == 1 else None  # allocated first (snapshots,
+            # device embedding table, sampled buffers) as the serving path does; a 262k plain prefill before it fragments DRAM
             if a.plain and a.batch == 1:
                 st = states[0]
                 tb = time.time()
@@ -237,7 +239,6 @@ def main():
             if a.batch == 1:
                 st = states[0]
                 m.reset_state(st)
-                spec = SpecDecoder(m, st, depth=a.depth)
                 tb = time.time()
                 t0, g_last = m.prefill(toks, st, seg=a.seg, mtp=True, params=prm(0))
                 out["prefill_s"] = time.time() - tb
@@ -255,7 +256,7 @@ def main():
 
                 drv = LaneDriver(m, spec=True, depth=a.depth, states=states, seg=a.seg)
                 tb = time.time()
-                seqs = [drv._admit(l, {"id": f"lane{l}", "tokens": toks, "max_new": 1 << 30, "params": prm(l)})
+                seqs = [drv._admit(l, {"id": f"lane{l}", "tokens": toks, "max_new": max_ctx - P - 16, "params": prm(l)})
                         for l in range(2)]
                 out["prefill_s"] = time.time() - tb
                 dec = drv.multi

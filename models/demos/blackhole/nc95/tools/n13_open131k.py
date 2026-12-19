@@ -25,7 +25,7 @@ def main():
     ap.add_argument("--ctx", type=int, default=131072)
     ap.add_argument("--len0", type=int, default=120000)
     ap.add_argument("--steps", type=int, default=24)
-    ap.add_argument("--trace-mb", type=int, default=384)
+    ap.add_argument("--trace-mb", type=int, default=R.TRACE_MB)
     a = ap.parse_args()
     t_all = time.time()
     P = {p["id"]: p for p in json.load(open(a.prompts))}

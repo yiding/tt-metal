@@ -36,7 +36,7 @@ def main():
     ap.add_argument("--tf-arms", nargs="*", default=["b1again", "lanes1", "b2", "b2same"])
     ap.add_argument("--max-new", type=int, default=160)
     ap.add_argument("--max-ctx", type=int, default=8192)
-    ap.add_argument("--trace-mb", type=int, default=384)
+    ap.add_argument("--trace-mb", type=int, default=R.TRACE_MB)
     a = ap.parse_args()
     P = {p["id"]: p for p in json.load(open(a.prompts))}
     reqs = [P[i] for i in a.pair]

@@ -65,6 +65,12 @@ def collectives():
     return contracts.TPCollectives()
 
 
+# N22: trace region per card for traced decode (MB). Measured peaks (resident traces of one key bucket): B=1 spec 10.3,
+# B=2 spec 11.9, 2 x 131k 13.6, 262k 12.1 (depth 2 and 3, device-embedding step included); 64 leaves ~4.7x headroom
+# (sampling traces will add some). Was 256 (B=1 tools) / 384 (B=2 tools).
+TRACE_MB = int(os.environ.get("NC95_TRACE_MB", "64"))
+
+
 def open_mesh(tp_size: int, l1_small_size: int = 24576, trace_region_size: int = 0):
     mode = require_sim_or_card()
     require_kernel_root()

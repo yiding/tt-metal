@@ -35,7 +35,7 @@ def main():
     ap.add_argument("--replays", type=int, default=3)
     a = ap.parse_args()
     toks = next(c for c in json.load(open(CORPUS)) if c["id"] == "long")["tokens"][: a.prompt_len]
-    mesh = R.open_mesh(2, trace_region_size=128 << 20)
+    mesh = R.open_mesh(2, trace_region_size=R.TRACE_MB << 20)
     import ttnn
 
     from models.demos.blackhole.nc95.tt.decode import StepInputs, bucket

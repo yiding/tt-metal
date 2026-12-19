@@ -24,7 +24,7 @@ def main():
     ap.add_argument("--ctx", type=int, default=262144)
     ap.add_argument("--prompt-len", type=int, default=2112)
     ap.add_argument("--steps", type=int, default=12)
-    ap.add_argument("--trace-mb", type=int, default=256)
+    ap.add_argument("--trace-mb", type=int, default=R.TRACE_MB)
     a = ap.parse_args()
     t0 = time.time()
     out = {"args": vars(a), "load_start": load_avg()}

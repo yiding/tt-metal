@@ -145,7 +145,7 @@ def main():
     toks = next(p for p in json.load(open(a.prompts)) if p["id"] == a.id)["tokens"][: a.plen]
     P = len(toks)
     out = {"args": vars(a), "load_start": load_avg(), "prompt_len": P}
-    mesh = R.open_mesh(2, trace_region_size=256 << 20)
+    mesh = R.open_mesh(2, trace_region_size=R.TRACE_MB << 20)
     from models.demos.blackhole.nc95.tt.model import NC95Device
 
     prof = a.mode == "prof"

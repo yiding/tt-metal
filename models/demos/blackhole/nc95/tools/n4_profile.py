@@ -136,7 +136,7 @@ def main():
 
     toks = next(p for p in json.load(open(a.prompts)) if p["id"] == a.id)["tokens"]
     out = {"args": vars(a), "load_start": load_avg()}
-    mesh = R.open_mesh(2, trace_region_size=256 << 20)
+    mesh = R.open_mesh(2, trace_region_size=R.TRACE_MB << 20)
     from models.demos.blackhole.nc95.tt.decode import Decoder, bucket
     from models.demos.blackhole.nc95.tt.model import NC95Device
 

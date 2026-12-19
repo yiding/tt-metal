@@ -33,7 +33,7 @@ def main():
     ap.add_argument("--steps", type=int, default=4)
     ap.add_argument("--max-ctx", type=int, default=4096)
     ap.add_argument("--modes", nargs="*", default=["host", "eager", "trace"])
-    ap.add_argument("--trace-mb", type=int, default=256)
+    ap.add_argument("--trace-mb", type=int, default=R.TRACE_MB)
     a = ap.parse_args()
     toks = next(c for c in json.load(open(CORPUS)) if c["id"] == a.seq)["tokens"]
     prompt = toks[: a.prompt_len]

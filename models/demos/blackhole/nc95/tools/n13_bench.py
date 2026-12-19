@@ -69,7 +69,7 @@ def main():
     ap.add_argument("--modes", nargs="*", default=["off", "on"])
     ap.add_argument("--max-new", type=int, default=0, help="0 = the prompt's max_new")
     ap.add_argument("--max-ctx", type=int, default=0, help="0 = longest prompt + max_new, rounded up to 1024")
-    ap.add_argument("--trace-mb", type=int, default=384)
+    ap.add_argument("--trace-mb", type=int, default=R.TRACE_MB)
     ap.add_argument("--depths", type=int, nargs="*", default=[],
                     help="MTP on at these draft depths (modes on_d<k>), in addition to --modes; default depth = SPEC_DEPTH")
     ap.add_argument("--b1-gen", help="B=1 bench JSON (n4_bench) of the same commit: token identity per prompt/mode")

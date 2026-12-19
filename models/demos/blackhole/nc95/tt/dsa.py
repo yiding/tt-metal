@@ -31,11 +31,12 @@ NEG = float("-inf")
 SELECT = os.environ.get("NC95_DSA_SELECT", "1") != "0"
 # N7: prefill rows (host int positions) through indexer_score_dsa + topk_large_indices + sparse_sdpa (core ops) when
 # some row of the call has more than topk causal keys (`prefill_select`); 0 = the composed masked-dense chunks.
+# Default 1 since N7 (card gates 12-19: N1-corpus TF vs N4 s6 KL ratio 1.016 [0.994, 1.040]).
 # NC95_DSA_PREFILL_SELECT=2 also routes calls whose rows all have <= topk keys through it (A/B of the attention core);
 # =3: the same selection, attention in the decode form (N5b dsa_select.gather of each row's 2048 K / V rows + the fp32
 # composed chain of `attend_selected`) instead of sparse_sdpa (whose running max / sum / output are bf16 CBs: ~2% rel
 # output error on the simulator vs fp32, against ~0.2% for one bf16 rounding).
-PREFILL_SELECT = int(os.environ.get("NC95_DSA_PREFILL_SELECT", "0"))
+PREFILL_SELECT = int(os.environ.get("NC95_DSA_PREFILL_SELECT", "1"))
 PREFILL_GATHER_ROWS = int(os.environ.get("NC95_DSA_PREFILL_GATHER_ROWS", "64"))  # rows per gather (2 MB of K+V per row)
 PREFILL_SCORE_MB = int(os.environ.get("NC95_DSA_PREFILL_SCORE_MB", "128"))  # bf16 score block bound (rows x keys x 2)
 PREFILL_TOPK_SPLITS = int(os.environ.get("NC95_DSA_PREFILL_TOPK_SPLITS", "0"))  # topk num_row_splits (0 = off)

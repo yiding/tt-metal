@@ -37,8 +37,8 @@ IDX_FLAT = os.environ.get("NC95_MOE_IDX_FLAT", "1") == "1"  # indexed path: elem
 # the card check.
 GROUP_CK = os.environ.get("NC95_MOE_GROUP_CK", "hifi4")
 # N7 #2: the grouped (prefill) path as the fused moe_grouped kernels (device dispatch, fused gate/relu^2/down GEMM,
-# fp32 combine; tt/fused/moe_grouped). 0 = the composed experts_grouped below.
-FUSED_GROUPED = os.environ.get("NC95_MOE_FUSED", "0") == "1"
+# fp32 combine; tt/fused/moe_grouped). 0 = the composed experts_grouped below. Default on since N7.
+FUSED_GROUPED = os.environ.get("NC95_MOE_FUSED", "1") == "1"
 IDX_BW = tuple(int(x) for x in os.environ.get("NC95_MOE_IDX_BW", "24,32").split(","))  # indexed in0_block_w (w1, w2)
 
 

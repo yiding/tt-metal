@@ -22,8 +22,9 @@ from models.demos.blackhole.nc95.tt.ops import DRAM, Ops
 
 PREFILL_CHUNKED = os.environ.get("NC95_GDP_CHUNKED", "1") == "1"  # prefill through chunk_gated_delta_rule (N4 step 3)
 PREFILL_SPAN = int(os.environ.get("NC95_GDP_SPAN", "2048"))  # tokens per chunk-op call (6144 interleaved rows)
-# N7 #3: fused-state prefill through the pre / post row programs around the chunk op (tt/fused/gdp_prefill); default off
-PREFILL_FUSED = os.environ.get("NC95_GDP_PREFILL_FUSED", "0") == "1"
+# N7 #3: fused-state prefill through the pre / post row programs around the chunk op (tt/fused/gdp_prefill); default on
+# since N7 (0 = the composed fused-state prefill)
+PREFILL_FUSED = os.environ.get("NC95_GDP_PREFILL_FUSED", "1") == "1"
 # N5a: decode / verify rows (1..8) through the fused GDP step program (tt/fused/gdp_step), default on since N5c;
 # NC95_GDP_FUSED=0 = the composed chain.
 # The fused state layout is S^T [1, H, 128, 64] and a bf16 conv window [1, 1, 3, C]; prefill keeps the composed ops

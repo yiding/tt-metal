@@ -59,11 +59,17 @@ def main():
                  "tokens": {s["id"]: len(s["gen"]) for s in res},
                  "paired_steps": sum(x["mode"] == "B" for x in d.log),
                  "paired_ms_steady": [round(x["ms"], 1) for x in d.log if x["mode"] == "B" and not x["eager"]][:8],
-                 "trace_mb": d.multi.trace_mb, "dram": R.dram_view(mesh)}
+                 "trace_mb": d.multi.trace_mb, "dram": R.dram_view(mesh), "gen": {s["id"]: s["gen"] for s in res}}
             out[mode] = r
-            print(mode, json.dumps(r), flush=True)
+            print(mode, json.dumps({k: v for k, v in r.items() if k != "gen"}), flush=True)
             m.release_traces()
         out["dram_end"] = R.dram_view(mesh)
+        # N24: greedy spec on vs off per lane (same tokens unless a pass crosses a key bucket)
+        out["on_vs_off_first_div"] = {}
+        for sid in out["on"]["gen"]:
+            g1, g0 = out["on"]["gen"][sid], out["off"]["gen"][sid]
+            out["on_vs_off_first_div"][sid] = next((i for i, (x, y) in enumerate(zip(g1, g0)) if x != y), None)
+        print("on_vs_off_first_div", out["on_vs_off_first_div"], flush=True)
     finally:
         R.close_mesh(mesh)
     out["wall_s"] = time.time() - t_all

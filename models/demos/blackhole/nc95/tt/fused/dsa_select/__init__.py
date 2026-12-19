@@ -4,7 +4,7 @@
 """nc95 DSA indexer selection for decode / verify rows (N5b): fused score, top-k, gather.
 
     scores, bound = score(qi, wts, ik_cache, pos_f, Sp)        # one program
-    idx = ttnn.experimental.topk_large_indices(scores, k=2048, valid_length_tensor=bound, num_row_splits=...)
+    idx = ttnn.experimental.topk_large_indices(scores, k=2048, valid_length_tensor=bound, num_row_splits=topk_splits(R))
     kg, vg, mask = gather(idx, k_cache, v_cache)               # one program (K on one RISC, V on the other)
 
 `score`: for every key below the live bound B = min(Sp, max(2048, ceil_Q(max row position + 1))), Q = BOUND_Q the fp32 indexer
@@ -40,6 +40,10 @@ BOUND_Q = int(os.environ.get("NC95_DSA_BOUND_Q", "32"))
 # the same order of tied keys (the order changes the attention's summation order). 0 = the live bound (N5b).
 FIXED_W = os.environ.get("NC95_DSA_FIXED_W", "1") != "0"
 ROWS_MAX = 16
+# N24: top-k splits for every R <= SPLIT_ROWS (topk_splits). 24: the most that R = 4 still gets on the grid (4 x 32
+# is capped by cores / rows); rows of <= 24 chunks (W <= 49152) keep the old R = 1 tree, <= 21 the old R = 3 tree.
+SPLITS = int(os.environ.get("NC95_DSA_TOPK_SPLITS", "24"))
+SPLIT_ROWS = 4
 CB_Q, CB_K, CB_W, CB_RAW, CB_S, CB_META_C, CB_META_W, CB_SCRATCH, CB_STAGE = range(9)
 CB_G = 0
 _DEBUG = []  # tests: [("SCORE_DEBUG", "1" raw head 0 | "2" w tile 0 | "3" relu(raw0) w0)]
@@ -116,7 +120,19 @@ def gather(idx, k_cache, v_cache, cores: int | None = None):
     return kg, vg, mask
 
 
+def topk_splits(R: int) -> int:
+    """num_row_splits of an R-row call. The op splits each row over min(request, 64, cores / R, W / 2048 chunks)
+    cores and returns tied scores in the order of that split tree, so a row's selection order (the attention's
+    summation order) depends on the effective split count (n24_topk_splits: the order groups are exactly the
+    effective counts). N24: one request for every R <= SPLIT_ROWS (verify rows at depth <= 3; B=2 lanes call per
+    lane), so a committed position's top-k order does not depend on the verify row count (was 32 at R = 1, 21 at
+    R = 3, 16 at R = 4: depth 3 left decode above 16 chunks, W > 32768, depth 2 above 21). Needs SPLIT_ROWS x SPLITS
+    cores. 0 = the old per-R rule."""
+    if SPLITS and R <= SPLIT_ROWS:
+        return SPLITS
+    return 32 if R == 1 else max(2, 64 // R)
+
+
 def topk(scores, bound):
     R = int(tuple(scores.shape)[-2])
-    return ttnn.experimental.topk_large_indices(scores, k=TOPK, valid_length_tensor=bound,
-                                                num_row_splits=32 if R == 1 else max(2, 64 // R))
+    return ttnn.experimental.topk_large_indices(scores, k=TOPK, valid_length_tensor=bound, num_row_splits=topk_splits(R))

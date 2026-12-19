@@ -58,6 +58,7 @@ def main():
     ap.add_argument("--heads", type=int, default=12)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--no-composed", action="store_true")
+    ap.add_argument("--v2", action="store_true", help="pre rows v2 (N9 #3): check pre2, compare it to pre, fused arm on v2")
     ap.add_argument("--out")
     a = ap.parse_args()
     mesh = R.open_mesh(1)
@@ -115,12 +116,18 @@ def main():
             n0 = min(T, a.span)
             q_d, k_d, v_d, g_d, b_d = gdp_prefill.flat_inputs(mesh, H, n0)
             wo_d = dev(torch.zeros(1, 1, 3, C), ttnn.bfloat16)
+            pre_ins = (dev(P_h.reshape(1, 1, T, -1), ttnn.bfloat16), dev(db_h.reshape(1, 1, T, 64), ttnn.bfloat16),
+                       dev(win_h.reshape(1, 1, 3, C), ttnn.bfloat16), taps, gc_d)
             t0 = time.time()
-            gdp_prefill.pre(dev(P_h.reshape(1, 1, T, -1), ttnn.bfloat16), dev(db_h.reshape(1, 1, T, 64), ttnn.bfloat16),
-                            dev(win_h.reshape(1, 1, 3, C), ttnn.bfloat16), taps, gc_d, wo_d, q_d, k_d, v_d, g_d, b_d,
-                            heads=H, tb0=0, n=n0)
+            (gdp_prefill.pre2 if a.v2 else gdp_prefill.pre)(*pre_ins, wo_d, q_d, k_d, v_d, g_d, b_d, heads=H, tb0=0, n=n0)
             ttnn.synchronize_device(mesh)
             r["pre_s"] = round(time.time() - t0, 2)
+            if a.v2:  # v2 against v1 on the same inputs (bitwise expected)
+                v1 = gdp_prefill.flat_inputs(mesh, H, n0)
+                wo1 = dev(torch.zeros(1, 1, 3, C), ttnn.bfloat16)
+                gdp_prefill.pre(*pre_ins, wo1, *v1, heads=H, tb0=0, n=n0)
+                for name, x2, x1 in zip(("q", "k", "v", "g", "beta", "win"), (q_d, k_d, v_d, g_d, b_d, wo_d), (*v1, wo1)):
+                    r[f"v2_{name}_bitwise"] = bool(torch.equal(host(x2), host(x1)))
             fr = flat_reference(P_h, db_h, win_h, taps_h, dt, negA, H, n0)
             R3 = fr[0].shape[0]
             for name, got_d, ref in zip(("q", "k", "v", "g", "beta"), (q_d, k_d, v_d, g_d, b_d), fr):
@@ -136,6 +143,7 @@ def main():
 
             def arm(fused):
                 G.PREFILL_FUSED = fused
+                gdp_prefill.PRE_V2 = a.v2
                 st = {"fused": True, "S": dev(S_h.reshape(1, H, dk, dv), ttnn.float32),
                       "win": dev(win_h.reshape(1, 1, 3, C), ttnn.bfloat16)}
                 t0 = time.time()

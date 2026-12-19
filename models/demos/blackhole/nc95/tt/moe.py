@@ -36,6 +36,9 @@ IDX_FLAT = os.environ.get("NC95_MOE_IDX_FLAT", "1") == "1"  # indexed path: elem
 # cover the products: HiFi3 = HiFi4 bit for bit on the simulator (tools/n7_sparse_fid_probe.py). Default stays hifi4 until
 # the card check.
 GROUP_CK = os.environ.get("NC95_MOE_GROUP_CK", "hifi4")
+# N7 #2: the grouped (prefill) path as the fused moe_grouped kernels (device dispatch, fused gate/relu^2/down GEMM,
+# fp32 combine; tt/fused/moe_grouped). 0 = the composed experts_grouped below.
+FUSED_GROUPED = os.environ.get("NC95_MOE_FUSED", "0") == "1"
 IDX_BW = tuple(int(x) for x in os.environ.get("NC95_MOE_IDX_BW", "24,32").split(","))  # indexed in0_block_w (w1, w2)
 
 
@@ -242,6 +245,8 @@ class MoELayer:
         gathered back (fp32 as bf16 hi + lo halves) and weighted-summed over the k ranks. lat bf16 [1, 1, T, 768],
         routing fp32 [1, 1, T, 512], idx [1, 1, T, k]. Returns fp32 [1, 1, T, 768] (this card's experts)."""
         ops, mesh = self.ops, self.ops.mesh
+        if FUSED_GROUPED:
+            return self.experts_fused(lat, routing, idx)
         T = int(tuple(lat.shape)[-2])
         k, H, L, M, tp = self.k, self.d.expert_hidden, self.d.latent, GROUP_M, ops.tp
         ids = card_tensors(idx)[0].reshape(-1)[: T * k].reshape(T, k).long()
@@ -290,6 +295,23 @@ class MoELayer:
         o = ttnn.multiply(ttnn.reshape(g, (1, 1, T * k, L)), w)
         o = ttnn.reshape(o, (1, T, k, L))
         return ttnn.reshape(ttnn.sum(o, dim=2, keepdim=True, compute_kernel_config=ops.ck["hifi4"]), (1, 1, T, L))
+
+    def experts_fused(self, lat, routing, idx):
+        """experts_grouped as the fused moe_grouped kernels (N7 #2): no host sync on the top-k ids. Same inputs and
+        output (fp32 [1, 1, T, 768], this card's experts)."""
+        from models.demos.blackhole.nc95.tt.fused import moe_grouped as MG
+
+        ops = self.ops
+        owner = getattr(self, "_mg_owner", None)
+        if owner is None:  # uint16 [1, 512] per card: 1 on the card's experts
+            own = torch.zeros(ops.tp, self.d.n_experts, dtype=torch.int32)
+            for c in range(ops.tp):
+                own[c, c * self.E : (c + 1) * self.E] = 1
+            owner = ttnn.from_torch(own, dtype=ttnn.uint16, layout=ttnn.ROW_MAJOR_LAYOUT, device=ops.mesh,
+                                    mesh_mapper=ttnn.ShardTensorToMesh(ops.mesh, dim=0) if ops.tp > 1 else None)
+            self._mg_owner = owner
+        rl = ops.partition(routing, dim=-1)  # [1, 1, T, E_local] fp32
+        return MG.routed(lat, idx, rl, owner, self.w1, self.w2, clamp=self.d.relu2_clamp)
 
     def __call__(self, xs, xf, return_routing=False):
         """xs: shortcut read, xf: ffn read (bf16 [1, 1, T, 3072]). Returns fp32 [1, 1, T, 3072] (all-reduced)."""

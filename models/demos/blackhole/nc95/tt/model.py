@@ -35,6 +35,9 @@ RESID_FUSED = os.environ.get("NC95_RESID_FUSED", "1") != "0"
 # fused forward: the block outputs stay as the all-gathered TP partials and the fused write sums them (the all-reduce's
 # slices + adds folded in; same order, bitwise; N6a item 4); off when a trace records the block outputs
 RESID_FOLD = os.environ.get("NC95_RESID_FOLD", "1") != "0"
+# greedy head: [max logit, global argmax] per card as one program (tt/fused/head_argmax, N6c item 3; exact); 0 = max,
+# eq, where, min, concat
+HEAD_ARGMAX_FUSED = os.environ.get("NC95_HEAD_ARGMAX_FUSED", "1") != "0"
 
 
 def _conn(ck, prefix, max_forget):
@@ -279,10 +282,15 @@ class NC95Device:
         fp32 [tp, 1, T, 2] (card c's pair in row c; host picks the larger max, the lower card on ties).
         vocab_ar: fp32 [1, 1, 1, V] global vocab index, sharded on the last dim like the head."""
         lg = self.ops.linear(h, self.W["head"], dtype=ttnn.float32)  # [1, 1, T, V/tp]
-        mx = ttnn.max(lg, dim=-1, keepdim=True)
-        idx = ttnn.min(ttnn.where(ttnn.eq(lg, mx), vocab_ar, 1e9), dim=-1, keepdim=True)
+        if HEAD_ARGMAX_FUSED and int(tuple(lg.shape)[-2]) <= 16:
+            from models.demos.blackhole.nc95.tt.fused import head_argmax
+
+            pair = head_argmax.run(lg, vocab_ar)
+        else:
+            mx = ttnn.max(lg, dim=-1, keepdim=True)
+            idx = ttnn.min(ttnn.where(ttnn.eq(lg, mx), vocab_ar, 1e9), dim=-1, keepdim=True)
+            pair = ttnn.concat([mx, idx], dim=-1)
         ttnn.deallocate(lg)
-        pair = ttnn.concat([mx, idx], dim=-1)
         if self.tp == 1:
             return pair
         return self.ops.cc.all_gather(pair, dim=0, memory_config=DRAM)

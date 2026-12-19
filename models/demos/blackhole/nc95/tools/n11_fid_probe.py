@@ -1,0 +1,119 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""N11 item 2 probe: tt/fused/experts_idx at lower math fidelity (HiFi3 / HiFi2 / LoFi) vs HiFi4 on random bf4
+experts (the n6c_experts_check setup): bitwise share vs HiFi4, max difference, error vs the fp64 reference, and traced
+time per fidelity.
+
+    python models/demos/blackhole/nc95/tools/n11_fid_probe.py --time 32
+"""
+
+import argparse
+import json
+import time
+import types
+
+import torch
+
+from models.demos.blackhole.nc95.tt import runtime as R
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--rows", type=int, nargs="*", default=[1, 4, 8])
+    ap.add_argument("--experts", type=int, default=8)
+    ap.add_argument("--valid", nargs="*", default=["half", "all", "none"], help="slot validity patterns")
+    ap.add_argument("--time", type=int, default=0)
+    ap.add_argument("--fid", nargs="*", default=["HiFi4", "HiFi3", "HiFi2", "LoFi"])
+    ap.add_argument("--out")
+    a = ap.parse_args()
+    mesh = R.open_mesh(1, trace_region_size=(64 << 20) if a.time else 0)
+    import ttnn
+
+    from models.demos.blackhole.nc95.tt import moe as M
+    from models.demos.blackhole.nc95.tt.fused import experts_idx
+    from models.demos.blackhole.nc95.tt.ops import Ops
+
+    ops = Ops(mesh)
+    g = torch.Generator().manual_seed(3)
+    k, H, L, clamp = 10, 4096, 768, 16.0
+    E = max(a.experts, k * max(a.rows))  # sparse_matmul indexed mode needs slots <= experts
+    w1h = torch.randn(1, E, L, H, generator=g) * 0.05
+    w2h = torch.randn(1, E, H, L, generator=g) * 0.02
+    kw = dict(layout=ttnn.TILE_LAYOUT, device=mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    w1 = ttnn.from_torch(w1h, dtype=ttnn.bfloat4_b, **kw)
+    w2 = ttnn.from_torch(w2h, dtype=ttnn.bfloat4_b, **kw)
+    w1q, w2q = ttnn.to_torch(w1).double(), ttnn.to_torch(w2).double()
+    d = types.SimpleNamespace(expert_hidden=H, latent=L, relu2_clamp=clamp)
+    fake = types.SimpleNamespace(ops=ops, d=d, k=k, cfg={}, w1=w1, w2=w2, eck=ops.ck["hifi4"],
+                                 _spd=ttnn.from_torch(torch.ones(1, 1, 1, E, dtype=torch.bfloat16), dtype=ttnn.bfloat16,
+                                                      layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh))
+    res = []
+
+    def timed(fn):
+        fn()
+        ttnn.synchronize_device(mesh)
+        tid = ttnn.begin_trace_capture(mesh, cq_id=0)
+        for _ in range(a.time):
+            fn()
+        ttnn.end_trace_capture(mesh, tid, cq_id=0)
+        ttnn.execute_trace(mesh, tid, cq_id=0, blocking=True)
+        t0 = time.perf_counter()
+        for _ in range(5):
+            ttnn.execute_trace(mesh, tid, cq_id=0, blocking=False)
+        ttnn.synchronize_device(mesh)
+        ttnn.release_trace(mesh, tid)
+        return round((time.perf_counter() - t0) / (5 * a.time) * 1e6, 1)
+
+    try:
+        for T in a.rows:
+            S = k * T
+            for pat in a.valid:
+                lat_h = torch.randn(1, 1, T, L, generator=g)
+                ids_h = torch.randint(0, E, (S,), generator=g)
+                ws_h = torch.rand(S, generator=g) + 0.05
+                if pat == "half":
+                    off = torch.rand(S, generator=g) < 0.5
+                elif pat == "none":
+                    off = torch.ones(S, dtype=torch.bool)
+                else:
+                    off = torch.zeros(S, dtype=torch.bool)
+                ids_h[off] = 0
+                ws_h[off] = 0
+                lat = ttnn.from_torch(lat_h, dtype=ttnn.bfloat16, **kw)
+                ids = ttnn.from_torch(ids_h.view(1, 1, 1, S).to(torch.int32), dtype=ttnn.uint16,
+                                      layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+                ws = ttnn.from_torch(ws_h.view(1, 1, S, 1), dtype=ttnn.float32, **kw)
+                # fp64 reference on the bf16 h the device chain rounds to
+                latq = ttnn.to_torch(lat).double().reshape(T, L)
+                ref = torch.zeros(T, L, dtype=torch.float64)
+                for s in range(S):
+                    if off[s]:
+                        continue
+                    t, e = s // k, int(ids_h[s])
+                    h = (latq[t] @ w1q[0, e]).float().bfloat16().double()
+                    h = (torch.relu(clamp * torch.tanh(h / clamp)) ** 2).float().bfloat16().double()
+                    ref[t] += float(ws_h[s]) * (h @ w2q[0, e])
+                scale = float(ref.abs().max()) or 1.0
+                r_ = {"rows": T, "valid": pat, "nv": int((~off).sum()), "ref_max": scale}
+                base = None
+                for fid in a.fid:
+                    f = lambda: experts_idx.run(lat, ids, ws, w1, w2, k, clamp, fidelity=fid)  # noqa: E731
+                    xf = ttnn.to_torch(f()).double().reshape(T, L)
+                    if base is None:
+                        base = xf
+                    r_[fid] = {"equal_frac_vs_first": float((xf == base).double().mean()),
+                               "maxdiff_vs_first": float((xf - base).abs().max()),
+                               "err_rel": float((xf - ref).abs().max()) / scale}
+                    if a.time:
+                        r_[fid]["us"] = timed(f)
+                print(json.dumps(r_), flush=True)
+                res.append(r_)
+    finally:
+        R.close_mesh(mesh)
+    if a.out:
+        json.dump(res, open(a.out, "w"), indent=1)
+
+
+if __name__ == "__main__":
+    main()

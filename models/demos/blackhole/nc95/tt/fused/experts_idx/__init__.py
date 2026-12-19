@@ -32,6 +32,8 @@ BF16, FP32, BF4, U32 = ttnn.bfloat16, ttnn.float32, ttnn.bfloat4_b, ttnn.uint32
 Q = int(os.environ.get("NC95_XIDX_Q", "4"))  # k quarters of the second product (B cores = LT * Q)
 NA_COLS = int(os.environ.get("NC95_XIDX_NA", "2"))  # hidden columns per A core
 MAX_ROWS = 8
+# N11 item 2 probe: math fidelity of both expert matmuls (HiFi4 = the indexed sparse_matmul pair's)
+FIDELITY = os.environ.get("NC95_XIDX_FIDELITY", "HiFi4")
 W1_SLOTS = int(os.environ.get("NC95_XIDX_W1_SLOTS", "4"))  # cb_w1 depth in slots (w1 column reads ahead of compute)
 W2_SLOTS = int(os.environ.get("NC95_XIDX_W2_SLOTS", "6"))  # cb_w2 depth in slots (w2 reads run ahead of h)
 
@@ -40,7 +42,8 @@ def f32bits(v: float) -> int:
     return struct.unpack("<I", struct.pack("<f", float(v)))[0]
 
 
-def run(lat, ids, ws, w1, w2, k: int, clamp: float, q_split: int | None = None, na_cols: int | None = None):
+def run(lat, ids, ws, w1, w2, k: int, clamp: float, q_split: int | None = None, na_cols: int | None = None,
+        fidelity: str | None = None):
     mesh = lat.device()
     T = int(tuple(lat.shape)[-2])
     L = int(tuple(lat.shape)[-1])
@@ -87,7 +90,8 @@ def run(lat, ids, ws, w1, w2, k: int, clamp: float, q_split: int | None = None, 
     assert NA <= NB
     reader = fp.reader_kernel(READER, crs, r_cta, r_rt)
     writer = fp.writer_kernel(WRITER, crs, w_cta, w_rt)
-    compute = fp.compute_kernel(COMPUTE, crs, c_cta, c_rt, fp32_dest=True, unpack_to_dest_fp32=(8, 9, 11))
+    fid = getattr(ttnn.MathFidelity, fidelity or FIDELITY)
+    compute = fp.compute_kernel(COMPUTE, crs, c_cta, c_rt, fp32_dest=True, unpack_to_dest_fp32=(8, 9, 11), fidelity=fid)
     tb = fp.TILE_BYTES
     table = ((0, BF16, LT), (1, BF4, W1_SLOTS * LT), (2, BF16, 2), (3, BF16, 2 * CT), (4, BF16, 2 * CT), (5, BF16, KQ * CT),
              (6, BF4, W2_SLOTS * KQ), (7, FP32, 2), (8, FP32, k), (9, FP32, k), (10, FP32, 1), (11, FP32, max(Qs - 1, 1)),

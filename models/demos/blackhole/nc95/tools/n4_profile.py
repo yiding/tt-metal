@@ -71,7 +71,8 @@ def _label():
         f = f.f_back
     if not frames:
         return "other", "other", layer
-    site = f"{frames[0][0]}.{frames[0][1]}"
+    sf = next((fr for fr in frames if fr[0] != "fused"), frames[0])  # the caller of the fused helper layer
+    site = f"{sf[0]}.{sf[1]}"
     comp = site
     for mod, fun in reversed(frames):
         if mod not in DRIVERS:
@@ -101,12 +102,12 @@ def read_programs(mesh):
 
 def summarize(rows, lab, chip=0):
     rows = sorted((r for r in rows if r["chip"] == chip), key=lambda r: r["start"])
-    agg = {k: defaultdict(lambda: [0, 0]) for k in ("component", "site", "op")}
+    agg = {k: defaultdict(lambda: [0, 0]) for k in ("component", "site", "op", "component_site_op")}
     prev, gaps = None, 0
     for r in rows:
         rec = lab.find(r["base_id"])
         op, comp, site = (rec[1], rec[2], rec[3]) if rec else ("?", "?", "?")
-        for k, v in (("component", comp), ("site", site), ("op", op)):
+        for k, v in (("component", comp), ("site", site), ("op", op), ("component_site_op", f"{comp}|{site}|{op}")):
             agg[k][v][0] += r["kernel_ns"]
             agg[k][v][1] += 1
         if prev is not None:
@@ -116,7 +117,7 @@ def summarize(rows, lab, chip=0):
     tot = sum(r["kernel_ns"] for r in rows)
     out = {"programs": len(rows), "kernel_ms": tot / 1e6, "span_ms": span / 1e6, "gaps_ms": gaps / 1e6}
     for k, d in agg.items():
-        out[k] = sorted(([n, v[0] / 1e6, v[1]] for n, v in d.items()), key=lambda x: -x[1])[:40]
+        out[k] = sorted(([n, v[0] / 1e6, v[1]] for n, v in d.items()), key=lambda x: -x[1])[: 120 if k == "component_site_op" else 40]
     return out
 
 

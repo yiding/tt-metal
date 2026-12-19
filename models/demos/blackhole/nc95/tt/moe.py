@@ -32,6 +32,10 @@ GROUPED_ROWS = int(os.environ.get("NC95_MOE_GROUPED_ROWS", "1"))  # non-indexed 
 GROUP_M = int(os.environ.get("NC95_MOE_GROUP_M", "32"))  # rows per expert bucket in the grouped path
 GROUP_BW = tuple(int(x) for x in os.environ.get("NC95_MOE_GROUP_BW", "8,8").split(","))  # grouped in0_block_w (w1, w2)
 IDX_FLAT = os.environ.get("NC95_MOE_IDX_FLAT", "1") == "1"  # indexed path: elementwise on [1, 1, S, *] views (bitwise, p8_flat)
+# N7: the grouped (prefill) expert matmuls' fidelity; bfp4_b weights have 3 mantissa bits, so HiFi3's phases already
+# cover the products: HiFi3 = HiFi4 bit for bit on the simulator (tools/n7_sparse_fid_probe.py). Default stays hifi4 until
+# the card check.
+GROUP_CK = os.environ.get("NC95_MOE_GROUP_CK", "hifi4")
 IDX_BW = tuple(int(x) for x in os.environ.get("NC95_MOE_IDX_BW", "24,32").split(","))  # indexed in0_block_w (w1, w2)
 
 
@@ -254,6 +258,7 @@ class MoELayer:
         if key not in self.cfg:
             self.cfg[key] = (_sparse_cfg(M, H, GROUP_BW[0]), _sparse_cfg(M, L, GROUP_BW[1]))
         c1, c2 = self.cfg[key]
+        gck = ops.ck[GROUP_CK]
         lat_rm = ttnn.to_layout(ttnn.reshape(lat, (T, L)), ttnn.ROW_MAJOR_LAYOUT)
         a = ttnn.embedding(g_idx, lat_rm, layout=ttnn.TILE_LAYOUT, memory_config=DRAM)  # [1, NB*M, 768]
         a = ttnn.reshape(a, (1, NB, M, L))
@@ -261,12 +266,12 @@ class MoELayer:
         for (b0, b1), bi in zip(chunks, b_idx):
             ac = a if len(chunks) == 1 else ttnn.slice(a, [0, b0, 0, 0], [1, b1, M, L])
             h = ttnn.sparse_matmul(ac, self.w1, sparsity=self._spd, indices=bi, is_input_a_sparse=True,
-                                   is_input_b_sparse=True, program_config=c1, compute_kernel_config=self.eck,
+                                   is_input_b_sparse=True, program_config=c1, compute_kernel_config=gck,
                                    dtype=ttnn.bfloat16, memory_config=DRAM)
             h = ttnn.reshape(h, (1, b1 - b0, M, H))
             h = ops.bf16(Ops.relu2(h, self.d.relu2_clamp))
             o = ttnn.sparse_matmul(h, self.w2, sparsity=self._spd, indices=bi, is_input_a_sparse=True,
-                                   is_input_b_sparse=True, program_config=c2, compute_kernel_config=self.eck,
+                                   is_input_b_sparse=True, program_config=c2, compute_kernel_config=gck,
                                    dtype=ttnn.float32, memory_config=DRAM)
             ttnn.deallocate(h)
             outs.append(ttnn.reshape(o, ((b1 - b0) * M, L)))

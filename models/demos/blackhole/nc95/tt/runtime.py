@@ -106,6 +106,7 @@ def compute_configs(mesh):
 
     return {
         "hifi4": ck(ttnn.MathFidelity.HiFi4),
+        "hifi3": ck(ttnn.MathFidelity.HiFi3),  # N7: bf16 x bfp4_b products equal HiFi4's bit for bit (simulator)
         "hifi2": ck(ttnn.MathFidelity.HiFi2),
         "lofi": ck(ttnn.MathFidelity.LoFi),
     }

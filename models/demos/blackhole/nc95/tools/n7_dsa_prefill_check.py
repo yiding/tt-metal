@@ -65,6 +65,13 @@ def cpu_attend_sets(q, K, V, sets, hq, hd):
     return out
 
 
+def u32(t):
+    """uint32 device tensor -> int64 torch (no float round trip: 0xFFFFFFFF is not an fp32 value)."""
+    import ttnn
+
+    return ttnn.to_torch(ttnn.get_device_tensors(t)[0]).to(torch.int64) & 0xFFFFFFFF
+
+
 def pcc(a, b):
     a, b = a.flatten().double(), b.flatten().double()
     return float(torch.corrcoef(torch.stack([a, b]))[0, 1])
@@ -77,6 +84,7 @@ def main():
     ap.add_argument("--hq", type=int, default=8)
     ap.add_argument("--cases", nargs="+", default=["512:64"], help="pos:T")
     ap.add_argument("--no-composed", action="store_true")
+    ap.add_argument("--mode", type=int, default=1, help="NC95_DSA_PREFILL_SELECT form: 1 sparse_sdpa, 3 gather + fp32")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     mesh = R.open_mesh(1)
@@ -85,8 +93,16 @@ def main():
     from models.demos.blackhole.nc95.tt import dsa as D
     from models.demos.blackhole.nc95.tt.ops import Ops
 
-    if mesh.nc95_mode == "sim":
-        ttnn.experimental.topk_large_indices = host_topk(ttnn, mesh)
+    base_topk = host_topk(ttnn, mesh) if mesh.nc95_mode == "sim" else ttnn.experimental.topk_large_indices
+    recorded = []
+
+    def rec_topk(*args, **kw):  # keep the model's own selections (rows of every call, in order)
+        out = base_topk(*args, **kw)
+        recorded.append(u32(out))
+        return out
+
+    ttnn.experimental.topk_large_indices = rec_topk
+    D.PREFILL_SELECT = a.mode
     hd, S = 256, a.smax
     lay = D.DSALayer.__new__(D.DSALayer)
     lay.ops, lay.Hq, lay.hd, lay.ihd, lay.ih, lay.topk = Ops(mesh), a.hq, hd, 128, 4, a.topk
@@ -107,26 +123,34 @@ def main():
             wts_b = wts.bfloat16().float()  # the select path feeds the indexer bf16 weights
             qd, qid, wd = up(q.view(1, 1, T, -1)), up(qi.view(1, 1, T, -1)), up(wts.view(1, 1, T, 4), ttnn.float32)
             t0 = time.time()
+            recorded.clear()
             o_sel = R.to_host(lay.prefill_select(qd, qid, wd, st, pos), mesh).view(T, -1)
+            model_idx = torch.cat([x.reshape(-1, a.topk) for x in recorded])[:T]
+            model_sets = [set(int(i) for i in r.tolist() if 0 <= i < S) for r in model_idx]
             t_sel = time.time() - t0
             ref, sets = cpu_ref(q, qi, wts, K, V, IK, pos, a.topk, a.hq, hd)
             ref_b, sets_b = cpu_ref(q, qi, wts_b, K, V, IK, pos, a.topk, a.hq, hd)
             # device selection sets (same ops as prefill_select)
             Tp = D.ceil32(T)
             W = max(a.topk, D.prefill_keys(pos + Tp, S))
-            qib = ttnn.permute(ttnn.reshape(qid, (1, T, 4, 128)), (0, 2, 1, 3))
+            qip = torch.zeros(Tp, 512, dtype=torch.bfloat16)
+            qip[:T] = qi
+            wp = torch.zeros(Tp, 4)
+            wp[:T] = wts
+            qib = up(qip.view(1, Tp, 4, 128).permute(0, 2, 1, 3).contiguous())
             sc = ttnn.experimental.indexer_score_dsa(qib, ttnn.slice(st["ik"], [0, 0, 0, 0], [1, 1, W, 128]),
-                                                     Ops.bf16(wd), chunk_start_idx=pos,
+                                                     up(wp.view(1, 1, Tp, 4)), chunk_start_idx=pos,
                                                      compute_kernel_config=lay._prefill_cks()[0], seq_shard_axes=[0])
-            sc_h = R.to_host(sc, mesh).view(T, W)
-            idx = R.to_host(ttnn.experimental.topk_large_indices(sc, k=a.topk), mesh).view(T, a.topk).long()
-            idx = idx & 0xFFFFFFFF
+            sc_h = R.to_host(sc, mesh).view(Tp, W)[:T]
+            idx = u32(ttnn.experimental.topk_large_indices(sc, k=a.topk)).view(Tp, a.topk)[:T]
             dev_sets = [set(int(i) for i in r.tolist() if 0 <= i < S) for r in idx]
             ov = [len(d & s) for d, s in zip(dev_sets, sets)]
             ov_b = [len(d & s) for d, s in zip(dev_sets, sets_b)]
             want = [min(a.topk, pos + t + 1) for t in range(T)]
-            ref_d = cpu_attend_sets(q, K, V, dev_sets, a.hq, hd)
+            ref_d = cpu_attend_sets(q, K, V, model_sets, a.hq, hd)  # the attention numerics alone
             rel_d = ((o_sel - ref_d).norm() / ref_d.norm()).item()
+            rows_rel = ((o_sel - ref_d).norm(dim=-1) / ref_d.norm(dim=-1)).tolist()
+            head_rel = ((o_sel - ref_d).view(T, a.hq, hd).norm(dim=-1) / ref_d.view(T, a.hq, hd).norm(dim=-1)).mean(0).tolist()
             # indexer score error vs fp32 (finite, causal)
             fin = torch.isfinite(sc_h)
             isc_ref = torch.stack([(torch.einsum("hd,sd->hs", qi[t].float().view(4, 128), IK[:W].float()).relu()
@@ -137,7 +161,8 @@ def main():
             r = {"pos": pos, "T": T, "W": W, "select_s": round(t_sel, 1), "pcc_sel_ref": pcc(o_sel, ref),
                  "pcc_sel_refb": pcc(o_sel, ref_b), "maxabs_sel_refb": (o_sel - ref_b).abs().max().item(),
                  "pcc_sel_refdevsets": pcc(o_sel, ref_d), "rel_sel_refdevsets": rel_d,
-                 "maxabs_sel_refdevsets": (o_sel - ref_d).abs().max().item(), "sizes_ok": all(len(d) == w for d, w in zip(dev_sets, want)),
+                 "maxabs_sel_refdevsets": (o_sel - ref_d).abs().max().item(),
+                 "rows_rel": [round(x, 4) for x in rows_rel], "head_rel": [round(x, 4) for x in head_rel], "sizes_ok": all(len(d) == w for d, w in zip(dev_sets, want)),
                  "overlap_mean": sum(ov) / T, "overlap_min": min(ov), "overlap_b_mean": sum(ov_b) / T,
                  "overlap_b_min": min(ov_b), "want_min": min(want), "score_maxabs": serr, "score_med_rel": srel,
                  "score_causal_ok": causal_ok}

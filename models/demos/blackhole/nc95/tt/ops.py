@@ -15,11 +15,44 @@ Residual streams and every reduction stay fp32; matmul inputs are bf16 (as the b
 
 from __future__ import annotations
 
+import os
+
 import ttnn
 
 from models.demos.blackhole.nc95.tt import runtime as R
 
 DRAM = ttnn.DRAM_MEMORY_CONFIG
+
+
+# N27: ttnn.all_gather allocates two global semaphores (L1_SMALL, every worker core) per program-cache entry, i.e. per
+# distinct input shape, and holds them while the entry lives. Prefill chunk tails of every length would add a set per
+# length and CCL call site until L1_SMALL is full (N23: OOM after ~95 distinct prompt lengths). Calls with more than
+# CCL_ROW_FREE rows are therefore gathered with their rows zero-padded to a bucket (powers of two from 32 to 256, then
+# multiples of 256) and sliced back: bitwise the same rows, a bounded set of gather shapes (~11 row buckets per call
+# site for chunks up to 2048 rows). Decode / verify rows (<= 16) are gathered unpadded. "0" = unpadded (the N23 leak).
+CCL_ROW_BUCKETS = os.environ.get("NC95_CCL_ROW_BUCKETS", "1") != "0"
+CCL_ROW_FREE = 16
+
+
+def ccl_rows(T: int) -> int:
+    """the row bucket of a T-row gather (T itself up to CCL_ROW_FREE)"""
+    if T <= CCL_ROW_FREE or not CCL_ROW_BUCKETS:
+        return T
+    if T <= 256:
+        b = 32
+        while b < T:
+            b *= 2
+        return b
+    return (T + 255) // 256 * 256
+
+
+def pad_rows(x, Tp: int):
+    """x [..., T, N] TILE zero-padded to Tp rows. The rows T..Tp-1 are zeros, not x's tile-padding contents: x's
+    implicit tile padding is zeroed first (in place; a pad that stays within x's last tile row returns x's buffer)."""
+    shape = list(tuple(x.shape))
+    if shape[-2] % 32:
+        ttnn.fill_implicit_tile_padding(x, 0.0)
+    return ttnn.pad(x, [(0, 0)] * (len(shape) - 2) + [(0, Tp - shape[-2]), (0, 0)], 0.0)
 
 
 class Ops:
@@ -75,10 +108,25 @@ class Ops:
         x = self.f32(x)
         if self.tp == 1:
             return x
-        g = self.cc.all_gather(x, dim=0, memory_config=DRAM)
-        if parts:
-            return g
+        shape = list(tuple(x.shape))
+        T = shape[-2]
+        Tp = ccl_rows(T)
+        if Tp != T:  # N27: gather a bounded set of shapes (module CCL_ROW_BUCKETS)
+            xp = pad_rows(x, Tp)
+            g = self.cc.all_gather(xp, dim=0, memory_config=DRAM)
+            if xp.buffer_address() != x.buffer_address():
+                ttnn.deallocate(xp)
+        else:
+            g = self.cc.all_gather(x, dim=0, memory_config=DRAM)
         shape = list(tuple(g.shape))
+        if Tp != T:
+            shape[-2] = T
+        if parts:
+            if Tp == T:
+                return g
+            gs = ttnn.slice(g, [0] * len(shape), shape)
+            ttnn.deallocate(g)
+            return gs
         parts = [ttnn.slice(g, [c] + [0] * (len(shape) - 1), [c + 1] + shape[1:]) for c in range(self.tp)]
         ttnn.deallocate(g)
         out = parts[0]

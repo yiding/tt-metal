@@ -71,7 +71,7 @@ class StepInputs:
     def devpos(self, key_ar, Sp: int) -> DevPos:
         ar = key_ar if Sp == int(tuple(key_ar.shape)[-1]) else ttnn.slice(key_ar, [0, 0, 0, 0], [1, 1, 1, Sp])
         mask = ttnn.where(ttnn.le(ar, self.pos_f), 0.0, float("-inf"))  # [1, 1, rows, Sp]
-        return DevPos(self.pos_i, mask, Sp)
+        return DevPos(self.pos_i, mask, Sp, self.pos_f)
 
 
 class Decoder:

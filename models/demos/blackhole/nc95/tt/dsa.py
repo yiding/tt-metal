@@ -11,6 +11,11 @@ Attention per query chunk (<= 128 rows; keys padded to a multiple of 32 and mask
     the indexer top-2048: score_i = sum_h relu(qi_h . ik) * w_h (fp32), threshold = the 2048th largest causal score
     (`ttnn.sort`, exact fp32), keep keys >= threshold (ties at the threshold may keep a few more than 2048).
 Rows with <= 2048 causal keys keep all of them (the 2048th largest is -inf), which is the reference's dense case.
+
+Decode / verify rows (DevPos) with a key bucket Sp > 2048 take the N5b selection path by default (`NC95_DSA_SELECT`,
+1 = on, 0 = the composed sort path above): `dsa_select.score` (fused indexer score, bf16 rows, live-position bound),
+`topk_large_indices` (the 2048 indices), `dsa_select.gather` (the selected K / V rows + sentinel mask), then the same
+fp32 attention chain over the 2048 gathered keys of each row (`attend_selected`).
 """
 
 from __future__ import annotations
@@ -23,6 +28,7 @@ import ttnn
 from models.demos.blackhole.nc95.tt.ops import DRAM, Ops
 
 NEG = float("-inf")
+SELECT = os.environ.get("NC95_DSA_SELECT", "1") != "0"
 
 
 def ceil32(n):
@@ -134,6 +140,29 @@ class DSALayer:
         o = ttnn.reshape(ttnn.permute(o, (0, 2, 1, 3)), (1, 1, c, self.Hq * self.hd))
         return ops.bf16(o)
 
+    def attend_selected(self, q, qi, wts, st, dp):
+        """Decode / verify rows (DevPos, Sp > 2048): fused indexer score + top-k + gather, then softmax attention over
+        each row's 2048 selected keys (fp32 scores and output as `attend`; the key order is the top-k's, so only the
+        accumulation order differs from the masked dense form). Rows with fewer causal keys keep all of them (the
+        top-k's -inf sentinels are masked)."""
+        from models.demos.blackhole.nc95.tt.fused import dsa_select as DS
+
+        ops = self.ops
+        c = int(tuple(q.shape)[-2])
+        scores, bound = DS.score(ops.bf16(qi), ops.f32(wts), st["ik"], dp.pos_f, dp.Sp)
+        idx = DS.topk(scores, bound)
+        ttnn.deallocate(scores)
+        kg, vg, kmask = DS.gather(idx, st["k"], st["v"])
+        ttnn.deallocate(idx)
+        qb = ttnn.reshape(q, (1, c, self.Hq, self.hd))  # [1, R, Hq, 256]
+        sc = ttnn.matmul(qb, kg, transpose_b=True, dtype=ttnn.float32, memory_config=DRAM, compute_kernel_config=ops.mm_ck)
+        sc = ttnn.add(ttnn.multiply(sc, self.hd**-0.5), kmask)  # [1, R, Hq, 2048]
+        p = ttnn.softmax(sc, dim=-1, numeric_stable=True, compute_kernel_config=ops.ck["hifi4"])
+        o = ttnn.matmul(p, vg, dtype=ttnn.float32, memory_config=DRAM, compute_kernel_config=ops.mm_ck)  # [1, R, Hq, 256]
+        for t in (kg, vg, kmask):
+            ttnn.deallocate(t)
+        return ops.bf16(ttnn.reshape(o, (1, 1, c, self.Hq * self.hd)))
+
     def __call__(self, x, st, pos, masks, chunk=128):
         """x bf16 [1, 1, T, 3072] at positions pos..pos+T-1 (cache rows < pos already written). pos: int (host masks
         from `masks`) or DevPos (device positions + mask; all T rows in one chunk)."""
@@ -141,7 +170,9 @@ class DSALayer:
         T = int(tuple(x.shape)[-2])
         q, k, v, qi, ki, wts = self.project(x)
         self.write_cache(st, pos, k, v, ki)
-        if isinstance(pos, DevPos):
+        if isinstance(pos, DevPos) and SELECT and pos.Sp > self.topk and pos.pos_f is not None:
+            o = self.attend_selected(q, qi, wts, st, pos)
+        elif isinstance(pos, DevPos):
             o = self.attend(q, qi, wts, st, pos.Sp, pos.mask, pos.Sp > self.topk)
         else:
             outs = []
@@ -181,10 +212,10 @@ def _row_shard(w):
 class DevPos:
     """Device-side positions of T consecutive query rows (decode / verify; trace-safe): i32 = T int32 [1] tensors
     (row r's cache index), mask [1, 1, T, Sp] fp32 (0 where key <= the row's position, -inf elsewhere), Sp = the key
-    bucket (multiple of 32; keys >= Sp are not read)."""
+    bucket (multiple of 32; keys >= Sp are not read), pos_f = the row positions fp32 [1, 1, T, 1] (or None)."""
 
-    def __init__(self, i32, mask, Sp):
-        self.i32, self.mask, self.Sp = i32, mask, Sp
+    def __init__(self, i32, mask, Sp, pos_f=None):
+        self.i32, self.mask, self.Sp, self.pos_f = i32, mask, Sp, pos_f
 
 
 class MaskCache:

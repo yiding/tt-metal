@@ -3,7 +3,7 @@
 
 """N9 #2 bench on real routing (card, TP2): one prefill of a bench prompt with the fused MoE path, every `--stride`-th
 moe_grouped.routed call captured (its latents, top-k ids, routing weights and the layer's own expert weights), then
-per captured call the grouped GEMM (moe_grouped.gemm, pass 0) timed per knob config ``nb1,nb2,rmax,fidelity,probe[,split[,rot]]``
+per captured call the grouped GEMM (moe_grouped.gemm, pass 0) timed per knob config ``nb1,nb2,rmax,fidelity,probe[,split[,rot[,wnoc[,wsplit8]]]]]``
 (as tools/n9_moe_gemm_bench.py) and the whole routed() call at the first config, wall per call with a mesh sync.
 Non-probe configs' sorted rows are checked bitwise against the first config. Per call also the routing shape on each
 card (owned pairs, row tiles, the largest expert).
@@ -101,6 +101,8 @@ def main():
                 d = get_d((int(rmax), MG.SPLIT))
                 MG.SPLIT = False
                 MG.ROT = len(sp) > 1 and sp[1] == "1"
+                MG.WNOC = int(sp[2]) if len(sp) > 2 else 0  # N12 #2: weight reads on NoC1
+                MG.WSPLIT8 = int(sp[3]) if len(sp) > 3 else 4
                 out = ttnn.zeros((1, 1, geo.cap_rows, MG.LATENT), dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT,
                                  device=mesh)  # zeroed: pad rows are never written
                 MG.gemm(lat_rm, d, c["rl"], c["w1"], c["w2"], out, pass_index=0, clamp=c["clamp"])
@@ -126,6 +128,8 @@ def main():
             MG.NB1, MG.NB2, MG.RMAX, MG.FIDELITY = int(nb1), int(nb2), int(rmax), fid[fd]
             MG.SPLIT = bool(sp and int(sp[0]))
             MG.ROT = len(sp) > 1 and sp[1] == "1"
+            MG.WNOC = int(sp[2]) if len(sp) > 2 else 0
+            MG.WSPLIT8 = int(sp[3]) if len(sp) > 3 else 4
             ts = []
             for k in range(a.reps + 1):
                 tb = time.perf_counter()
@@ -136,6 +140,7 @@ def main():
                 ttnn.deallocate(o)
             r["routed_ms"] = sorted(ts)
             MG.NB1, MG.NB2, MG.RMAX, MG.FIDELITY, MG.SPLIT, MG.ROT = 4, 2, 2, fid["hifi4"], False, False
+            MG.WNOC, MG.WSPLIT8 = 0, 4
             print(json.dumps(r), flush=True)
             res["calls"].append(r)
             for dd in disp.values():

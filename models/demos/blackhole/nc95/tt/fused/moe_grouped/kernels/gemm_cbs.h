@@ -29,7 +29,16 @@ constexpr uint32_t rmax = get_named_compile_time_arg_val("rmax");
 // timing probe (bench only; 0 in the model): 1 = the reader skips the weight reads, 2 = the compute skips the math,
 // 3 = the compute skips the activation (SFPU)
 constexpr uint32_t probe = get_named_compile_time_arg_val("probe");
+// N12 #2: which RISC issues the weight reads (the writer's reads go out on NoC1): 0 = the reader (NoC0) reads every
+// w1 / w2 tile; 1 = the writer produces cb_w2 (whole w2 blocks on NoC1); 2 = every w1 and w2 block is split by K: the
+// reader reads rows kt < K - K * wsplit8 / 8 on NoC0, the writer the rest on NoC1 (semaphore 0 = blocks reserved by
+// the reader, semaphore 1 = blocks whose writer half has landed; the reader pushes once both halves are in)
+constexpr uint32_t wnoc = get_named_compile_time_arg_val("wnoc");
+constexpr uint32_t wsplit8 = get_named_compile_time_arg_val("wsplit8");
+constexpr uint32_t sem_go = 0;
+constexpr uint32_t sem_done = 1;
 constexpr uint32_t no_token = 0xFFFFFFFFu;
 static_assert(hidden_tiles % nb1 == 0 && latent_tiles % nb2 == 0, "whole blocks");
+static_assert(wnoc <= 2 && wsplit8 <= 8, "weight read mode");
 static_assert(nb1 <= 4 && nb2 + 1 <= 4, "half-sync fp32 Dest holds 4 tiles");
 }  // namespace nc95_moe_grouped

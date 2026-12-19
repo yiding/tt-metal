@@ -50,6 +50,11 @@ SPLIT = os.environ.get("NC95_MG_SPLIT", "1") != "0"
 # N9: per-core rotation of the GEMM's weight block order (core = column index), so cores in the same phase read
 # different DRAM banks (every expert starts at bank 0; a w1 block touches 4 banks, a w2 block 2); bitwise either way
 ROT = os.environ.get("NC95_MG_ROT", "1") != "0"
+# N12 #2: weight reads on NoC1 too (gemm_cbs.h wnoc): 0 = the reader reads every weight tile (NoC0), 1 = the writer
+# reads the w2 blocks (NoC1), 2 = every w1 / w2 block split by K between the reader and the writer (the writer's share
+# NC95_MG_WSPLIT8 / 8 of the K rows); bitwise in every mode (same tiles, same CB layout)
+WNOC = int(os.environ.get("NC95_MG_WNOC", "0"))
+WSPLIT8 = int(os.environ.get("NC95_MG_WSPLIT8", "4"))
 PROBE = 0  # timing probe (tools/n9_moe_gemm_bench.py): 1 = no weight reads, 2 = no GEMM math, 3 = no relu^2
 FIDELITY = {"hifi4": ttnn.MathFidelity.HiFi4, "hifi3": ttnn.MathFidelity.HiFi3, "hifi2": ttnn.MathFidelity.HiFi2}[
     os.environ.get("NC95_MG_FIDELITY", "hifi3")]
@@ -208,7 +213,7 @@ def gemm(lat_rm, d: Dispatch, rl, w1, w2, out_sorted, *, pass_index: int, clamp:
     crs = F.core_ranges(work, mesh)
     named = {"latent_tiles": LATENT_TILES, "hidden_tiles": HIDDEN_TILES, "nb1": NB1, "nb2": NB2, "rmax": RMAX,
              "probe": PROBE, "sched_page_bytes": SCHED_PAGE_BYTES, "rl_width_tiles": -(-geo.local_experts // 32),
-             "w_tile_bytes": BF4_TILE, "inv_clamp_bits": _f32_bits(1.0 / clamp), "clamp_bits": _f32_bits(clamp)}
+             "w_tile_bytes": BF4_TILE, "wnoc": WNOC, "wsplit8": WSPLIT8, "inv_clamp_bits": _f32_bits(1.0 / clamp), "clamp_bits": _f32_bits(clamp)}
     ins = (lat_rm, d.schedule, d.sorted_tokens, rl, w1, w2)
     rd = F.reader(F.kernel_source(NAME, "gemm_reader.cpp"), crs, [v for t in ins for v in F.accessor_args(t)],
                   [(w.core, [t.buffer_address() for t in ins] + [pass_index * geo.columns + w.index,
@@ -216,9 +221,10 @@ def gemm(lat_rm, d: Dispatch, rl, w1, w2, out_sorted, *, pass_index: int, clamp:
                    for w in work],
                   named=named)
     wr = F.writer(F.kernel_source(NAME, "gemm_writer.cpp"), crs,
-                  F.accessor_args(out_sorted) + F.accessor_args(d.schedule),
+                  F.accessor_args(out_sorted) + F.accessor_args(d.schedule) + F.accessor_args(w1) + F.accessor_args(w2),
                   [(w.core, [out_sorted.buffer_address(), d.schedule.buffer_address(),
-                             pass_index * geo.columns + w.index, rot(w.index)]) for w in work], named=named)
+                             pass_index * geo.columns + w.index, rot(w.index), w1.buffer_address(),
+                             w2.buffer_address()]) for w in work], named=named)
     cp = F.compute(F.kernel_source(NAME, "gemm_compute.cpp"), crs, rt_args=[(w.core, [rot(w.index)]) for w in work],
                    named=named, fidelity=FIDELITY, fp32_dest=True, unpack_to_dest_fp32=(6,))
     bf, f32 = ttnn.bfloat16, ttnn.float32
@@ -235,7 +241,8 @@ def gemm(lat_rm, d: Dispatch, rl, w1, w2, out_sorted, *, pass_index: int, clamp:
         F.cb(9, U32, RMAX * 128 + 32 * 64, 1, crs),  # cb_rscr
         F.cb(10, U32, SCHED_PAGE_BYTES, 1, crs),  # cb_wctl
     ]
-    F.run(list(ins) + [out_sorted], F.program([rd, cp, wr], cbs))
+    sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=crs, initial_value=0) for i in (0, 1)] if WNOC == 2 else []
+    F.run(list(ins) + [out_sorted], F.program([rd, cp, wr], cbs, sems))
 
 
 # ---------------------------------------------------------------- combine

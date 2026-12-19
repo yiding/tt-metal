@@ -33,6 +33,9 @@ def main():
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--wscale", type=float, default=0.05)
     ap.add_argument("--columns", type=int, default=0)
+    ap.add_argument("--wnoc", nargs="*", default=[], help="N12 #2: also run weight-read modes 'wnoc[:wsplit8]' "
+                    "(MG.WNOC / MG.WSPLIT8) and compare them bitwise to the first run")
+    ap.add_argument("--skip-composed", action="store_true", help="only the fused runs (and the --wnoc compares)")
     ap.add_argument("--out", default="")
     a = ap.parse_args()
     import ttnn
@@ -103,6 +106,23 @@ def main():
         }
         res["passes_used"] = int((u(d.passes).reshape(-1, 16)[:, 1] > 0).sum())
         print("dispatch", res["dispatch"], "passes used", res["passes_used"], flush=True)
+        for m in a.wnoc:
+            mode, _, sp = m.partition(":")
+            was = (MG.WNOC, MG.WSPLIT8)
+            MG.WNOC, MG.WSPLIT8 = int(mode), int(sp or MG.WSPLIT8)
+            t1 = time.time()
+            o2 = ttnn.to_torch(MG.routed(d_lat, d_idx, d_rl, d_owner, d_w1, d_w2, clamp=16.0,
+                                         columns=a.columns or None)).float().view(T, -1)
+            MG.WNOC, MG.WSPLIT8 = was
+            res.setdefault("wnoc", {})[m] = {"bitwise": bool(torch.equal(o2, dev_out)),
+                                             "max_abs": float((o2 - dev_out).abs().max()), "s": time.time() - t1}
+            print("wnoc", m, res["wnoc"][m], flush=True)
+        if a.skip_composed:
+            print(json.dumps(res, indent=1), flush=True)
+            if a.out:
+                with open(a.out, "w") as f:
+                    json.dump(res, f, indent=1)
+            return
         # (a) the composed grouped path itself (MoELayer.experts_grouped on a stub layer, tp 1): dense routing over
         # 512 experts with this card's columns = rl
         from types import SimpleNamespace

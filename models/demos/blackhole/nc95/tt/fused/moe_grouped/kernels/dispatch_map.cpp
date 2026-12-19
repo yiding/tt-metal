@@ -17,6 +17,10 @@
 //   first row tile, rows); the active experts dealt longest first, ties by expert, to the least loaded column, cost
 //   row tiles + 3; each column's jobs in expert order: host_dispatch's deal);
 // - core 0: the pass table (page k: first row, end row of pass k; both 0 for an empty pass).
+// nc95 N9 (named arg `job_tiles`, 0 = the q38fn deal above, unchanged): each active expert's row tiles cut into jobs
+// of at most `job_tiles` row tiles (one GEMM sub-job each), so a hot expert's rows spread over many columns; the jobs
+// dealt longest first (the full ones, then the remainders by size), ties by (expert, piece), to the least loaded
+// column (cost row tiles + 3); each column's jobs in deal order.
 
 #include <cstdint>
 
@@ -36,6 +40,8 @@ constexpr uint32_t columns = get_named_compile_time_arg_val("columns");
 constexpr uint32_t sched_words = get_named_compile_time_arg_val("sched_words");
 constexpr uint32_t map_words = get_named_compile_time_arg_val("map_words");
 constexpr uint32_t job_cost = 3;
+constexpr uint32_t job_tiles = get_named_compile_time_arg_val("job_tiles");
+constexpr uint32_t max_pieces = job_tiles ? cap_tiles + local_experts : 1;  // >= sum ceil(tiles_e / job_tiles)
 constexpr uint32_t hist_page_bytes = local_experts * 8 + 64;
 constexpr uint32_t expert_page_bytes = ((2 * cores + 1) * 4 + 63) & ~63u;
 constexpr uint32_t max_expert_tiles = (rows + 31) / 32;  // an expert has at most one pair per token
@@ -118,6 +124,11 @@ void kernel_main() {
     uint32_t* table = reinterpret_cast<uint32_t*>(carve(64));
     uint32_t* tokens = reinterpret_cast<uint32_t*>(carve(max_expert_tiles * 128));
     const uint32_t runs_l1 = carve(rows * 4 + cores * 128 + 64);  // one expert's list runs (64-byte windows)
+    uint32_t* piece_e = reinterpret_cast<uint32_t*>(carve(max_pieces * 4));    // job_tiles > 0: (expert, piece)
+    uint32_t* piece_k = reinterpret_cast<uint32_t*>(carve(max_pieces * 4));
+    uint32_t* piece_col = reinterpret_cast<uint32_t*>(carve(max_pieces * 4));
+    uint32_t* col_order = reinterpret_cast<uint32_t*>(carve(max_pieces * 4));  // pieces by column
+    uint32_t* col_start = reinterpret_cast<uint32_t*>(carve((columns + 1) * 4));
 
     for (uint32_t j = 0; j < cores; ++j) {
         noc_async_read(hist_in.get_noc_addr(j, local_experts * 8), totals_l1 + j * 64, 64);
@@ -270,7 +281,78 @@ void kernel_main() {
         laps.lap(4);
 
         // ---- the pass's schedule ----
-        if (pass % cores == me) {
+        if constexpr (job_tiles != 0) {
+            if (pass % cores == me) {
+                // pieces: all full pieces (expert ascending, piece ascending), then the remainders by size descending
+                uint32_t np = 0;
+                for (uint32_t e = 0; e < local_experts; ++e) {
+                    const uint32_t full = tiles_of(count[e]) / job_tiles;
+                    for (uint32_t k = 0; k < full; ++k, ++np) {
+                        piece_e[np] = e;
+                        piece_k[np] = k;
+                    }
+                }
+                for (uint32_t rem = job_tiles - 1; rem >= 1; --rem) {
+                    for (uint32_t e = 0; e < local_experts; ++e) {
+                        if (count[e] != 0 && tiles_of(count[e]) % job_tiles == rem) {
+                            piece_e[np] = e;
+                            piece_k[np] = tiles_of(count[e]) / job_tiles;
+                            ++np;
+                        }
+                    }
+                }
+                uint32_t load[columns];
+                for (uint32_t c = 0; c <= columns; ++c) {
+                    col_start[c] = 0;
+                }
+                for (uint32_t c = 0; c < columns; ++c) {
+                    load[c] = 0;
+                }
+                for (uint32_t i = 0; i < np; ++i) {
+                    uint32_t best = 0;
+                    for (uint32_t c = 1; c < columns; ++c) {
+                        if (load[c] < load[best]) {
+                            best = c;
+                        }
+                    }
+                    piece_col[i] = best;
+                    const uint32_t t = tiles_of(count[piece_e[i]]) - piece_k[i] * job_tiles;
+                    load[best] += (t < job_tiles ? t : job_tiles) + job_cost;
+                    ++col_start[best + 1];
+                }
+                for (uint32_t c = 0; c < columns; ++c) {
+                    col_start[c + 1] += col_start[c];
+                }
+                for (uint32_t c = 0; c < columns; ++c) {
+                    load[c] = col_start[c];  // reused as the fill cursor
+                }
+                for (uint32_t i = 0; i < np; ++i) {
+                    col_order[load[piece_col[i]]++] = i;
+                }
+                for (uint32_t c = 0; c < columns; ++c) {
+                    for (uint32_t w = 0; w < sched_words; ++w) {
+                        page[w] = 0;
+                    }
+                    uint32_t jobs = 0, row_tiles = 0;
+                    for (uint32_t j = col_start[c]; j < col_start[c + 1]; ++j) {
+                        const uint32_t i = col_order[j], e = piece_e[i], k0 = piece_k[i] * job_tiles;
+                        const uint32_t rows_left = count[e] - k0 * 32;
+                        const uint32_t n = rows_left < job_tiles * 32 ? rows_left : job_tiles * 32;
+                        page[2 + 3 * jobs] = e;
+                        page[3 + 3 * jobs] = first[e] + k0;
+                        page[4 + 3 * jobs] = n;
+                        ++jobs;
+                        row_tiles += tiles_of(n);
+                    }
+                    page[0] = jobs;
+                    page[1] = row_tiles;
+                    l1_fence();
+                    noc_async_write(
+                        reinterpret_cast<uint32_t>(page), sched_out.get_noc_addr(pass * columns + c), sched_words * 4);
+                    noc_async_write_barrier();
+                }
+            }
+        } else if (pass % cores == me) {
             // active experts by (row tiles descending, expert ascending): a counting sort on the row tiles
             for (uint32_t v = 0; v <= max_expert_tiles + 1; ++v) {
                 bucket[v] = 0;

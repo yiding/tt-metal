@@ -22,6 +22,7 @@ void kernel_main() {
     const uint32_t out_addr = get_arg_val<uint32_t>(0);
     const uint32_t sched_addr = get_arg_val<uint32_t>(1);
     const uint32_t sched_page = get_arg_val<uint32_t>(2);
+    const uint32_t rot = get_arg_val<uint32_t>(3);  // the reader's block order rotation
 
     constexpr auto out_args = TensorAccessorArgs<0>();
     constexpr auto sched_args = TensorAccessorArgs<out_args.next_compile_time_args_offset()>();
@@ -41,7 +42,8 @@ void kernel_main() {
         const uint32_t tiles = (n + 31) / 32;
         for (uint32_t s0 = 0; s0 < tiles; s0 += rmax) {
             const uint32_t rc = tiles - s0 < rmax ? tiles - s0 : rmax;
-            for (uint32_t b2 = 0; b2 < latent_tiles / nb2; ++b2) {
+            for (uint32_t i2 = 0; i2 < latent_tiles / nb2; ++i2) {
+                const uint32_t b2 = (i2 + rot) % (latent_tiles / nb2);
                 for (uint32_t r = 0; r < rc; ++r) {
                     cb_wait_front(cb_out, nb2);
                     const uint32_t src = get_read_ptr(cb_out);

@@ -17,11 +17,14 @@ beta = g = 0, so the state passes them unchanged. Kernels: kernels/*.cpp (CB ind
 
 from __future__ import annotations
 
+import os
+
 import ttnn
 
 from models.demos.blackhole.nc95.tt import fused as F
 
 NAME = "gdp_prefill"
+PRE_V2 = os.environ.get("NC95_GDP_PRE_V2", "1") != "0"  # N9 #3: the pre rows v2 program (pre2)
 BF16, FP32, U32 = ttnn.bfloat16, ttnn.float32, ttnn.uint32
 DK, DV, NH = 128, 64, 3
 BT, FT = 2048, 4096
@@ -91,6 +94,49 @@ def pre(P, db, win, taps, gc, win_out, q, k, v, g, beta, *, heads: int, tb0: int
     F.run([P, db, win, *taps, gc, win_out, q, k, v, g, beta], F.program([rd, cp, wr], _cbs(PRE_CBS, crs)))
 
 
+PRE2_CBS = (  # kernels/cbs.h gdp_pre2
+    (0, BF16, BT, 22),  # cb_p
+    (1, BF16, BT, 6),  # cb_slot
+    (2, BF16, BT, 88),  # cb_tap
+    (3, BF16, BT, 2),  # cb_db
+    (4, FP32, FT, 2),  # cb_gc (copy)
+    (5, BF16, BT, 22),  # cb_y
+    (6, FP32, FT, 3),  # cb_gates
+    (7, BF16, BT, 22),  # cb_prev
+    (8, BF16, BT, 1),  # cb_rscr
+    (9, BF16, BT, 27),  # cb_mat
+    (10, BF16, BT, 30),  # cb_out
+    (11, FP32, FT, 6),  # cb_wscr
+    (12, BF16, BT, 22),  # cb_p2
+)
+
+
+def pre2(P, db, win, taps, gc, win_out, q, k, v, g, beta, *, heads: int, tb0: int, n: int):
+    """pre v2 (N9 #3): one head per core, contiguous row-tile runs; row shifts and the 3T interleave as 0/1 matmuls."""
+    mesh = P.device()
+    H = heads
+    nq_t, nk_t = H * DK // 32, H * NH * DK // 32
+    pw = int(tuple(P.padded_shape)[-1]) // 32
+    NB = -(-n // 32)
+    grid = mesh.compute_with_storage_grid_size()
+    Gh = max(1, min(grid.x * grid.y // H, NB))  # cores per head
+    work, crs = _work(mesh, H * Gh)
+    runs = [(w.index // Gh, (w.index % Gh) * NB // Gh, (w.index % Gh + 1) * NB // Gh) for w in work]
+    named = {"heads": H, "nq_t": nq_t, "nk_t": nk_t, "pw": pw}
+    r_in = (P, win, *taps, db, gc, win_out)
+    rd = F.reader(F.kernel_source(NAME, "pre2_reader.cpp"), crs, [x for t in r_in for x in F.accessor_args(t)],
+                  [(w.core, [t.buffer_address() for t in r_in] + [h, b0, b1, tb0, n]) for w, (h, b0, b1) in zip(work, runs)],
+                  named=named)
+    w_out = (q, k, v, g, beta)
+    wr = F.writer(F.kernel_source(NAME, "pre2_writer.cpp"), crs, [x for t in w_out for x in F.accessor_args(t)],
+                  [(w.core, [t.buffer_address() for t in w_out] + [h, b0, b1, n]) for w, (h, b0, b1) in zip(work, runs)],
+                  named=named)
+    cp = F.compute(F.kernel_source(NAME, "pre2_compute.cpp"), crs,
+                   rt_args=[(w.core, [h, b0, b1, n]) for w, (h, b0, b1) in zip(work, runs)],
+                   named={"heads": H}, fp32_dest=True, unpack_to_dest_fp32=PRE_COPY_CBS)
+    F.run([P, db, win, *taps, gc, win_out, q, k, v, g, beta], F.program([rd, cp, wr], _cbs(PRE2_CBS, crs)))
+
+
 def post(o, P, o_norm, out, *, heads: int, tb0: int, n: int, C: int):
     mesh = P.device()
     H = heads
@@ -136,7 +182,7 @@ def run(P, db, win, taps, gc, o_norm, S, *, heads: int, span: int, out=None):
     for c0 in range(0, T, span):
         n = min(T, c0 + span) - c0
         q, k, v, g, beta = flat_inputs(mesh, H, n)
-        pre(P, db, win, taps, gc, win_out, q, k, v, g, beta, heads=H, tb0=c0 // 32, n=n)
+        (pre2 if PRE_V2 else pre)(P, db, win, taps, gc, win_out, q, k, v, g, beta, heads=H, tb0=c0 // 32, n=n)
         ttnn.copy(win_out, win)
         o, Sn = ttnn.transformer.chunk_gated_delta_rule(
             q, k, v, g, beta, scale=DK**-0.5, initial_state=Sk, output_final_state=True, chunk_size=32,

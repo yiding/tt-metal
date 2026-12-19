@@ -10,6 +10,7 @@
 //   - the routing weight tiles: rl[token, expert] (this card's routing columns, fp32 TILE) of each sorted row, spread
 //     over the row of a fp32 tile (0 for pad rows);
 //   - the w2 blocks: tiles (kt, b2 * nb2 + j), K-major.
+// Blocks go in rotated order b = (i + rot) % blocks (runtime arg rot; the compute and the writer follow it).
 
 #include <cstdint>
 
@@ -37,6 +38,7 @@ void kernel_main() {
     const uint32_t w2_addr = get_arg_val<uint32_t>(a++);
     const uint32_t sched_page = get_arg_val<uint32_t>(a++);
     const uint32_t token_page0 = get_arg_val<uint32_t>(a++);
+    const uint32_t rot = get_arg_val<uint32_t>(a++);  // block order rotation (spreads the cores over the DRAM banks)
 
     constexpr auto lat_args = TensorAccessorArgs<0>();
     constexpr auto sched_args = TensorAccessorArgs<lat_args.next_compile_time_args_offset()>();
@@ -90,13 +92,16 @@ void kernel_main() {
                 cb_push_back(cb_xrm, latent_tiles);
             }
             // w1 blocks
-            for (uint32_t b1 = 0; b1 < hidden_tiles / nb1; ++b1) {
+            for (uint32_t i1 = 0; i1 < hidden_tiles / nb1; ++i1) {
+                const uint32_t b1 = (i1 + rot) % (hidden_tiles / nb1);
                 cb_reserve_back(cb_w1, latent_tiles * nb1);
                 uint32_t dst = get_write_ptr(cb_w1);
                 for (uint32_t kt = 0; kt < latent_tiles; ++kt) {
                     const uint32_t src = w_base + kt * hidden_tiles + b1 * nb1;
                     for (uint32_t q = 0; q < nb1; ++q, dst += w_tile_bytes) {
-                        noc_async_read(w1.get_noc_addr(src + q), dst, w_tile_bytes);
+                        if constexpr (probe != 1) {
+                            noc_async_read(w1.get_noc_addr(src + q), dst, w_tile_bytes);
+                        }
                     }
                 }
                 noc_async_read_barrier();
@@ -131,13 +136,16 @@ void kernel_main() {
             }
             cb_push_back(cb_wt, rmax);
             // w2 blocks
-            for (uint32_t b2 = 0; b2 < latent_tiles / nb2; ++b2) {
+            for (uint32_t i2 = 0; i2 < latent_tiles / nb2; ++i2) {
+                const uint32_t b2 = (i2 + rot) % (latent_tiles / nb2);
                 cb_reserve_back(cb_w2, hidden_tiles * nb2);
                 uint32_t dst = get_write_ptr(cb_w2);
                 for (uint32_t kt = 0; kt < hidden_tiles; ++kt) {
                     const uint32_t src = w_base + kt * latent_tiles + b2 * nb2;
                     for (uint32_t q = 0; q < nb2; ++q, dst += w_tile_bytes) {
-                        noc_async_read(w2.get_noc_addr(src + q), dst, w_tile_bytes);
+                        if constexpr (probe != 1) {
+                            noc_async_read(w2.get_noc_addr(src + q), dst, w_tile_bytes);
+                        }
                     }
                 }
                 noc_async_read_barrier();

@@ -105,6 +105,7 @@ def main():
                 MG.WSPLIT8 = int(sp[3]) if len(sp) > 3 else 4
                 out = ttnn.zeros((1, 1, geo.cap_rows, MG.LATENT), dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT,
                                  device=mesh)  # zeroed: pad rows are never written
+                print(f"call {c['n']} config {cfg}", flush=True)  # N16: a hang names its config
                 MG.gemm(lat_rm, d, c["rl"], c["w1"], c["w2"], out, pass_index=0, clamp=c["clamp"])
                 ttnn.synchronize_device(mesh)
                 ts = []

@@ -41,6 +41,8 @@ def summarize(results, log):
             "mean_accepted": sum(x["emitted"] - 1 for x in st) / max(1, len(st)),
             "gen": s["gen"],
             "emitted": [x["emitted"] for x in st],  # per step (N22: acceptance identity)
+            "step_ms": [round(x["ms"], 3) for x in st],  # per step wall (N22: paired step comparisons)
+            "step_mode": ["e" + x["mode"] if x["eager"] else x["mode"] for x in st],
         }
     pb = [r for r in log if r["mode"] == "B" and not r["eager"]]
     p1 = [r for r in log if r["mode"] == "1" and not r["eager"]]

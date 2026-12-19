@@ -42,26 +42,64 @@ def cmp(ref, x):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--rows", required=True)
+    ap.add_argument("--rows", help="rows.pt of n23_stat_gate --save-rows (omit with --cmp: only compute --refs)")
+    ap.add_argument("--cmp", help="a --compare-only JSON (contexts + seq) to compute the references from")
+    ap.add_argument("--refs", required=True, help="reference rows cache (torch file): loaded if present, else written")
     ap.add_argument("--out", required=True)
     ap.add_argument("--arms", nargs="*", default=["oracle", "dev_bf4"])
     ap.add_argument("--threads", type=int, default=32)
     a = ap.parse_args()
     torch.set_num_threads(a.threads)
-    sv = torch.load(a.rows)
-    by_key = {(tuple(r["toks"]), tuple(r["seq"])): r for r in sv["rows"]}
     out = {"load_start": load_avg(), "arms": {}}
     t_all = time.time()
-    for arm in a.arms:
-        m = NC95(prec=ARMS[arm] if arm in ARMS else Precision())
+    if os.path.exists(a.refs):
+        R = torch.load(a.refs)
+    else:
+        if a.cmp:
+            cj = json.load(open(a.cmp))
+            src = None
+            ctx = {}
+            for cname, r in cj["contexts"].items():
+                if cname.startswith("auto:"):
+                    if src is None:
+                        corpus = {c["id"]: c for c in json.load(open("/data/q38fn-ws/validation/nc95-n0/n1/corpus.json"))}
+                        src = corpus["long"]["tokens"]
+                    toks = src[: r["P"]]
+                else:
+                    kind, cid, *n = cname.split(":")
+                    if kind == "bench":
+                        toks = {p["id"]: p for p in json.load(open("/data/q38fn-ws/validation/nc95-n22/bench_prompts.json"))}[cid]["tokens"]
+                    else:
+                        toks = {c["id"]: c for c in json.load(open("/data/q38fn-ws/validation/nc95-n0/n1/corpus.json"))}[cid]["tokens"]
+                    toks = toks[: int(n[0])] if n else toks
+                assert len(toks) == r["P"], (cname, len(toks), r["P"])
+                ctx[cname] = {"toks": [int(t) for t in toks], "seq": r["seq"]}
+        else:
+            ctx = torch.load(a.rows)["ctx"]
+        R = {"ctx": {k: {"toks": v["toks"], "seq": v["seq"]} for k, v in ctx.items()}, "arms": {}}
+        for arm in a.arms:
+            m = NC95(prec=ARMS[arm] if arm in ARMS else Precision())
+            R["arms"][arm] = {}
+            for cname, c in ctx.items():
+                toks, seq = list(c["toks"]), list(c["seq"])
+                t0 = time.time()
+                lg = m.forward(toks + seq[:3], m.new_state())  # [T, V] logits
+                P = len(toks)
+                R["arms"][arm][cname] = [lg[P - 1 + j].clone() for j in range(4)]  # position j: after token P-1+j
+                print("ref", arm, cname, P, time.time() - t0, load_avg(), flush=True)
+            del m
+        torch.save(R, a.refs)
+    if not a.rows:
+        return
+    sv = torch.load(a.rows)
+    by_key = {(tuple(r["toks"]), tuple(r["seq"])): r for r in sv["rows"]}
+    for arm in R["arms"]:
         res = {}
         for cname, c in sv["ctx"].items():
             toks, seq = list(c["toks"]), list(c["seq"])
-            full = toks + seq[:3]
             t0 = time.time()
-            lg = m.forward(full, m.new_state())  # [T, V] logits
             P = len(toks)
-            refs = [lg[P - 1 + j] for j in range(4)]  # position j: the row after full[P - 1 + j]
+            refs = R["arms"][arm][cname]
             keys = [(tuple(toks[:-1]), (toks[-1],))] + [(tuple(toks), tuple(seq[:j])) for j in (1, 2, 3)]
             rr = {"P": P, "t_cpu": time.time() - t0}
             for j in range(4):
@@ -76,7 +114,6 @@ def main():
                                                          for k, v in e.items()}), flush=True)
             res[cname] = rr
         out["arms"][arm] = res
-        del m
     out["wall_s"], out["load_end"] = time.time() - t_all, load_avg()
     json.dump(out, open(a.out, "w"), indent=1)
 

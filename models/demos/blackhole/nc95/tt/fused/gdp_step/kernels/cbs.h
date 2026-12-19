@@ -51,6 +51,7 @@ constexpr uint32_t cb_outs = 36;    // fp32 [16]: state after each row
 constexpr uint32_t cb_out = 37;     // bf16 [2]: gated-norm output
 // writer internal
 constexpr uint32_t cb_wscr = 38;    // bf16 [22]: new window tiles
+constexpr uint32_t cb_rx = 39;      // bf16 [2] (N13 lanes mode only): the other lanes' output rows (lane-0 cores)
 
 constexpr uint32_t conv_tiles = 22, q_tiles = 4, k_tiles = 12, v_tiles = 6, head_tiles = 4, dv_tiles = 2;
 constexpr uint32_t state_tiles = head_tiles * dv_tiles;  // 8: S^T (dk rows, dv columns), tile (kt, vt) at kt*2 + vt

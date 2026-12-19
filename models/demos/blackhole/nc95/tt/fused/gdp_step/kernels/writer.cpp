@@ -5,9 +5,11 @@
 // 0..2) and, for a verify, the history (X3 whole: rows 0..rows+2 = the conv inputs of window and rows); the state after
 // each row (verify: snapshot row t; the last row: the state); the gated-norm output tiles.
 // Compile-time args: 0 rows, 1 heads, 2 verify; TensorAccessorArgs of window, state, snap, hist, out.
-// Runtime args: addresses of window, state, snap, hist, out; head; q, k, v first column tiles of the head; row0 (N13
-// lanes mode: the output rows 0..rows-1 go to rows row0.. of the shared output tile, written as row bytes at the same
-// in-tile offset in L1 and DRAM; 0 = B=1, whole tiles).
+// Runtime args: addresses of window, state, snap, hist, out; head; q, k, v first column tiles of the head; then (N13
+// lanes mode) row0, lanes, and the NoC-0 / NoC-1 x, y of the head's lane-0 core. Lanes mode: the output rows of lane l > 0 go into
+// the lane-0 core's cb_rx at rows row0.. (L1 to L1), then its semaphore 0 + 1; the lane-0 core waits for lanes - 1,
+// moves the received rows into its output tiles and writes whole tiles (no partial DRAM tile writes, which race in the
+// DRAM controller's read-modify-write). lanes == 1 (B=1): whole tiles, no CB / semaphore.
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/circular_buffer.h"
@@ -35,6 +37,10 @@ void kernel_main() {
     const uint32_t k0 = get_arg_val<uint32_t>(a++);
     const uint32_t v0 = get_arg_val<uint32_t>(a++);
     const uint32_t row0 = get_arg_val<uint32_t>(a++);
+    const uint32_t lanes = get_arg_val<uint32_t>(a++);
+    const uint32_t dest_x = get_arg_val<uint32_t>(a + 2 * noc_index);  // (noc0 x, y, noc1 x, y) of the lane-0 core
+    const uint32_t dest_y = get_arg_val<uint32_t>(a + 2 * noc_index + 1);
+    a += 4;
 
     constexpr auto win_args = TensorAccessorArgs<3>();
     constexpr auto s_args = TensorAccessorArgs<win_args.next_compile_time_args_offset()>();
@@ -89,21 +95,32 @@ void kernel_main() {
 
     CircularBuffer(cb_out).wait_front(dv_tiles);
     const uint32_t ol = CircularBuffer(cb_out).get_read_ptr();
-    if (row0 == 0) {
-        for (uint32_t j = 0; j < dv_tiles; ++j) {
-            noc_async_write(ol + j * bf16_tile_bytes, O.get_noc_addr(head * dv_tiles + j), bf16_tile_bytes);
-        }
-    } else {  // lanes mode: rows 0..rows-1 -> rows row0.. (L1 move first, so source and destination share the offset)
-        for (uint32_t j = 0; j < dv_tiles; ++j) {
-            copy_rows_top_bf16(ol + j * bf16_tile_bytes, row0, ol + j * bf16_tile_bytes, 0, rows);
-        }
-        noc_async_read_barrier();
+    if (lanes > 1 && row0 != 0) {  // lanes mode, lane > 0: rows 0..rows-1 -> the lane-0 core's cb_rx rows row0..
+        const uint32_t rx = CircularBuffer(cb_rx).get_write_ptr();  // same address on every core
         for (uint32_t j = 0; j < dv_tiles; ++j) {
             for (uint32_t f = 0; f < 2; ++f) {
-                const uint32_t off = f * bf16_face_bytes + row0 * bf16_row_bytes;
-                noc_async_write(ol + j * bf16_tile_bytes + off, O.get_noc_addr(head * dv_tiles + j, off),
+                const uint32_t off = f * bf16_face_bytes;
+                noc_async_write(ol + j * bf16_tile_bytes + off,
+                                get_noc_addr(dest_x, dest_y, rx + j * bf16_tile_bytes + off + row0 * bf16_row_bytes),
                                 rows * bf16_row_bytes);
             }
+        }
+        noc_async_write_barrier();
+        noc_semaphore_inc(get_noc_addr(dest_x, dest_y, get_semaphore(0)), 1);
+        noc_async_atomic_barrier();
+    } else {
+        if (lanes > 1) {  // lanes mode, lane 0: the other lanes' rows from cb_rx into the output tiles
+            volatile tt_l1_ptr uint32_t* sp = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(0));
+            noc_semaphore_wait(sp, lanes - 1);
+            noc_semaphore_set(sp, 0);
+            const uint32_t rx = CircularBuffer(cb_rx).get_write_ptr();
+            for (uint32_t j = 0; j < dv_tiles; ++j) {
+                copy_rows_top_bf16(ol + j * bf16_tile_bytes, rows, rx + j * bf16_tile_bytes, rows, (lanes - 1) * rows);
+            }
+            noc_async_read_barrier();
+        }
+        for (uint32_t j = 0; j < dv_tiles; ++j) {
+            noc_async_write(ol + j * bf16_tile_bytes, O.get_noc_addr(head * dv_tiles + j), bf16_tile_bytes);
         }
     }
     noc_async_write_barrier();

@@ -137,12 +137,24 @@ def run(P, db, win, taps, gc, o_norm, S, *, heads: int, rows: int, snap=None, hi
         defines.append(("GDP_DEBUG", "1"))
     reader = fp.reader_kernel(READER, crs, r_cta, [(c, [*r_addr(l), h, *cols(h), l * rows]) for (l, h), c in zip(lh, cores)],
                               defines)
+    if B > 1:
+        from models.demos.blackhole.nc95.tt.fused import resid
+
+        noc = resid.noc_coords(mesh)
+        dest = [noc[(cores[h].x, cores[h].y)] for h in range(H)]  # each head's lane-0 core
+    else:
+        dest = [(0, 0, 0, 0)] * H
     writer = fp.writer_kernel(WRITER, crs, w_cta,
-                              [(c, [*w_addr(l), h, *cols(h)[:3], l * rows]) for (l, h), c in zip(lh, cores)], defines)
+                              [(c, [*w_addr(l), h, *cols(h)[:3], l * rows, B, *dest[h]]) for (l, h), c in zip(lh, cores)],
+                              defines)
     compute = fp.compute_kernel(COMPUTE, crs, [rows, dbt, H], [(c, [h]) for (l, h), c in zip(lh, cores)], defines=defines,
                                 fp32_dest=True, unpack_to_dest_fp32=FP32_COPY_CBS)
     cbs = [fp.cb_descriptor(i, dt, fp.TILE_BYTES[dt], n, crs) for i, dt, n in cb_table(rows, dbt)]
-    desc = fp.program_descriptor([reader, writer, compute], cbs)
+    sems = []
+    if B > 1:  # lanes mode: the lane-0 cores' receive buffer for the other lanes' output rows + its arrival count
+        cbs.append(fp.cb_descriptor(39, BF16, fp.TILE_BYTES[BF16], 2, crs))
+        sems.append(fp.semaphore_descriptor(0, crs))
+    desc = fp.program_descriptor([reader, writer, compute], cbs, sems)
     io = [P, db, *wins, *taps, gc, o_norm, *Ss] + ([*snaps, *hists] if verify else []) + [out]
     fp.run_program(io, desc)
     out.update_tensor_topology(P.tensor_topology())

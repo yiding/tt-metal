@@ -24,6 +24,7 @@
 #include "api/compute/eltwise_unary/binop_with_scalar.h"
 #include "../../kernels/gdp_split.h"
 #include "../../resid/kernels/resid_sfpu.h"
+#include "../../kernels/row_sum.h"
 #include "cbs.h"
 
 using namespace ckernel;
@@ -33,6 +34,10 @@ namespace {
 constexpr uint32_t K = get_compile_time_arg_val(0);
 constexpr uint32_t N = get_compile_time_arg_val(1);
 constexpr uint32_t G = (N + 3) / 4;
+#ifndef LN_ROWS
+#define LN_ROWS 16
+#endif
+constexpr uint32_t ROWS = LN_ROWS;  // live rows (N17: the row sums are row-position invariant for rows > 4)
 
 ALWI void copy_in(uint32_t cb, uint32_t tile, uint32_t dst) {
     reconfig_data_format_srca(cb);
@@ -71,8 +76,7 @@ ALWI void partial(uint32_t cb) {
         add_binary_tile(0, 1, 0);
         copy_init(cb);
     }
-    sfpu_reduce_init<PoolType::SUM, DataFormat::Float32>();
-    sfpu_reduce<PoolType::SUM, DataFormat::Float32, ReduceDim::REDUCE_ROW>(0);
+    row_sum<ROWS, 2>(0);  // row-position invariant (N17; DST 2 scratch)
     tile_regs_commit();
     tile_regs_wait();
     pack_reconfig_data_format(cb_part);

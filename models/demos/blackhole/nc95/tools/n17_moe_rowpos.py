@@ -94,8 +94,8 @@ def main():
             return st
 
         for bi in a.layers:
-            moe = m.layers[bi]["ffn_mod"]
-            if not hasattr(moe, "route_slots"):
+            moe = m.layers.get(bi, {}).get("ffn_mod")
+            if moe is None or not hasattr(moe, "route_slots"):
                 print("layer", bi, "is not MoE", flush=True)
                 continue
             for Rr in a.rows:

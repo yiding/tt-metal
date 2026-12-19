@@ -5,7 +5,8 @@
 //   scores = sigmoid(logits); keys = scores + bias            -> keys to the writer (top-k on the RISC-V)
 //   w = scores * mask; w = w * (1 / sum_row(w)) * scale   mask = gez(keys - thr): keys >= the 10th key (the writer's
 //   thr tile; the sign of an fp32 difference is exact), keys recomputed from the kept scores and bias
-// The chain's ops (MoELayer.route) in its order; the row sum is the SFPU reduce (order differs from ttnn.sum), and
+// The chain's ops (MoELayer.route) in its order; the row sum is the SFPU reduce (order differs from ttnn.sum; each row
+// in the order of tile rows 0..3 whatever its position, kernels/row_sum.h), and
 // 1 / sum is broadcast over the columns as hi + lo bcast_cols products (~2^-20).
 // Compile-time args: 0 T, 1 ET. Runtime args: scale (float bits).
 
@@ -26,6 +27,7 @@
 #include "api/compute/eltwise_unary/comp.h"
 #include "../../kernels/gdp_rows.h"
 #include "../../kernels/gdp_split.h"
+#include "../../kernels/row_sum.h"
 #include "cbs.h"
 
 using namespace ckernel;
@@ -111,8 +113,7 @@ void kernel_main() {
         gdp_rows::add<T>(0, 1, 0);
         copy_init(cb_wu);
     }
-    sfpu_reduce_init<PoolType::SUM, DataFormat::Float32>();
-    sfpu_reduce<PoolType::SUM, DataFormat::Float32, ReduceDim::REDUCE_ROW>(0);
+    row_sum<T, 3>(0);  // row-position invariant (N17; DST 3 scratch)
     recip_tile_init();
     recip_tile(0);
     gdp_split_tile_init();

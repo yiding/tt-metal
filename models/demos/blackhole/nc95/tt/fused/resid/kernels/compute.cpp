@@ -27,6 +27,7 @@
 #include "api/compute/eltwise_unary/binop_with_scalar.h"
 #include "../../kernels/gdp_split.h"
 #include "resid_sfpu.h"
+#include "../../kernels/row_sum.h"
 #include "cbs.h"
 
 using namespace ckernel;
@@ -46,7 +47,11 @@ constexpr uint32_t NS = RESID_NS;
 #ifndef RESID_YP
 #define RESID_YP 1
 #endif
-constexpr uint32_t YP = RESID_YP;  // y = y_0 + y_1 + ... (ops.all_reduce's local sum, same order; fp32 exact add)
+constexpr uint32_t YP = RESID_YP;
+#ifndef RESID_ROWS
+#define RESID_ROWS 16
+#endif
+constexpr uint32_t ROWS = RESID_ROWS;  // live rows (N17: the row sums are row-position invariant for rows > 4)  // y = y_0 + y_1 + ... (ops.all_reduce's local sum, same order; fp32 exact add)
 static_assert(YP == 1 || do_write, "y parts");  // streams: 3 (the residual) or 1 (a plain norm; reads only)
 static_assert(NS == 3 || (NS == 1 && !do_write), "streams");
 constexpr uint32_t eps_bits = 0x3727C5AC;  // 1e-5f (ops.rms)
@@ -173,8 +178,7 @@ void kernel_main() {
             add_binary_tile(0, 1, 0);
             copy_init(cb_sq);
         }
-        sfpu_reduce_init<PoolType::SUM, DataFormat::Float32>();
-        sfpu_reduce<PoolType::SUM, DataFormat::Float32, ReduceDim::REDUCE_ROW>(0);
+        row_sum<ROWS, 2>(0);  // row-position invariant (N17; DST 2 scratch)
         tile_regs_commit();
         tile_regs_wait();
         pack_reconfig_data_format(cb_part);

@@ -125,7 +125,7 @@ def run(S, *, y=None, ret=None, wr=None, reads=(), cores: int | None = None):
                          i * K, 0, 1]))
         w_rt.append((c, [sn_t.buffer_address(), out_t[0].buffer_address(), out_t[1].buffer_address(), i * K, i, 0, 1,
                          *nocs]))
-    defs = [("RESID_NS", str(NS)), ("RESID_YP", str(YP))]
+    defs = [("RESID_NS", str(NS)), ("RESID_YP", str(YP)), ("RESID_ROWS", str(rows))]  # N17: row-invariant sums
     reader = fp.reader_kernel(READER, crs, r_cta, r_rt, defines=defs)
     writer = fp.writer_kernel(WRITER, crs, w_cta, w_rt)
     copy = [0, 2, 4, 5, 6, 7, 11] + ([1] if y_dtype == FP32 else [])

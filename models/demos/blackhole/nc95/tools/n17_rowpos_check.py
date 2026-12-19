@@ -26,6 +26,9 @@ def main():
     ap.add_argument("--rows", type=int, nargs="*", default=[3])
     ap.add_argument("--experts", type=int, default=16, help="local experts of the card (global 0..E-1 + one other card)")
     ap.add_argument("--parts", nargs="*", default=["route", "experts", "norm"])
+    ap.add_argument("--same", type=int, nargs="*", default=[],
+                    help="also: one row's data repeated on all of T rows (T in this list) through moe_route, resid.norm "
+                         "and ln; every output row must equal row 0 (the row sum's position invariance)")
     ap.add_argument("--pad-garbage", action="store_true")
     ap.add_argument("--no-dirty", action="store_true", help="skip the NaN L1 fill before each call")
     ap.add_argument("--seed", type=int, default=7)
@@ -34,7 +37,7 @@ def main():
     mesh = R.open_mesh(1)
     import ttnn
 
-    from models.demos.blackhole.nc95.tt.fused import experts_idx, moe_route, resid
+    from models.demos.blackhole.nc95.tt.fused import experts_idx, ln, moe_route, resid
 
     g = torch.Generator().manual_seed(a.seed)
     k, H, L, clamp, EA = 10, 4096, 768, 16.0, 512
@@ -132,6 +135,24 @@ def main():
                 r["norm"] = {"eq": bool(torch.equal(na, nb[..., Rr:, :])),
                              "rows_eq": [bool(torch.equal(na[..., i, :], nb[..., Rr + i, :])) for i in range(Rr)]}
                 print("norm", Rr, r["norm"], flush=True)
+            res["runs"].append(r)
+        for T in a.same:
+            r = {"same_rows": T}
+            lg = torch.randn(1, EA, generator=g)
+            lg[:, :E] += 1.0
+            wd, _, ws = moe_route.run(dev(lg.expand(T, EA).contiguous(), ttnn.float32), bias, off, k=k, e_local=E, scale=2.5)
+            wh = host(wd).reshape(T, EA)
+            r["route_w"] = [bool(torch.equal(wh[i], wh[0])) for i in range(T)]
+            x = (torch.randn(1, L, generator=g) * torch.exp(torch.randn(1, L, generator=g))).expand(T, L).contiguous()
+            nh = host(resid.norm(dev(x, ttnn.float32), nw)).reshape(T, L)
+            r["norm"] = [bool(torch.equal(nh[i], nh[0])) for i in range(T)]
+            D2 = 1024
+            lw = resid.replicate_rows(1 + 0.1 * torch.randn(D2, generator=g), mesh)
+            lb = resid.replicate_rows(0.1 * torch.randn(D2, generator=g), mesh)
+            xl = (torch.randn(1, D2, generator=g) * torch.exp(torch.randn(1, D2, generator=g))).expand(T, D2).contiguous()
+            lh = host(ln.run(dev(xl, ttnn.float32), lw, lb, 1e-6)).reshape(T, D2)
+            r["ln"] = [bool(torch.equal(lh[i], lh[0])) for i in range(T)]
+            print("same", T, r, flush=True)
             res["runs"].append(r)
     finally:
         R.close_mesh(mesh)

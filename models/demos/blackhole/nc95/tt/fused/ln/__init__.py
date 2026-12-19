@@ -55,7 +55,8 @@ def run(x, w_rep, b_rep, eps: float, cores: int | None = None):
     reader = fp.reader_kernel(READER, crs, r_cta, r_rt)
     writer = fp.writer_kernel(WRITER, crs, w_cta, w_rt)
     copy = [2, 4, 6, 7, 11, 13, 14, 15, 16] + ([0] if x.dtype == FP32 else [])
-    compute = fp.compute_kernel(COMPUTE, crs, [K, N], c_rt, fp32_dest=True, unpack_to_dest_fp32=tuple(copy))
+    compute = fp.compute_kernel(COMPUTE, crs, [K, N], c_rt, [("LN_ROWS", str(rows))], fp32_dest=True,  # N17: row-invariant sums
+                                unpack_to_dest_fp32=tuple(copy))
     table = ((0, x.dtype, K), (2, FP32, 2 * K), (3, FP32, 1), (4, FP32, 2 * G), (6, FP32, K), (7, FP32, K), (8, FP32, 2),
              (9, FP32, 1), (10, FP32, 1), (11, FP32, 1), (12, BF16, K), (13, FP32, 1), (14, FP32, 1), (15, FP32, 1),
              (16, FP32, 1))

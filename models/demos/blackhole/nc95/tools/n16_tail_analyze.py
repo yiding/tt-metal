@@ -35,6 +35,7 @@ def main():
     head = Checkpoint().f32("output.weight")
     rows = []  # per cut: [kl_a, top1_a, kl_b, top1_b, n, bitwise rows]
     by_r = {}
+    meta = []
     for c in corpus:
         ca, cb = (torch.load(os.path.join(d, f"{c['id']}.pt")) for d in (a.a, a.b))
         h_ref = torch.load(os.path.join(N1, "oracle_h", f"{c['id']}.pt"))
@@ -49,6 +50,7 @@ def main():
                 v += [float((ref.exp() * (ref - lp)).sum(-1).double().sum()), float((lp.argmax(-1) == ra).double().sum())]
             same = int((x["logits"] == y["logits"]).all(-1).sum())
             rows.append(v + [r, same])
+            meta.append((c["id"], p, r, rows[-1]))
             by_r.setdefault(r, []).append(rows[-1])
     t = torch.tensor(rows, dtype=torch.float64)
     g = torch.Generator().manual_seed(0)
@@ -62,8 +64,12 @@ def main():
         "top1_a": float(t[:, 1].sum() / n), "top1_b": float(t[:, 3].sum() / n),
         "kl_ratio": float(t[:, 0].sum() / t[:, 2].sum()), "kl_ratio_ci95": q(s[:, 0] / s[:, 2]),
         "top1_diff": float((t[:, 1].sum() - t[:, 3].sum()) / n), "top1_diff_ci95": q((s[:, 1] - s[:, 3]) / s[:, 4]),
-        "by_tail": {r: {"cuts": len(v), "bitwise_rows": int(sum(x[5] for x in v)), "rows": int(sum(x[4] for x in v))}
+        "by_tail": {r: {"cuts": len(v), "bitwise_rows": int(sum(x[5] for x in v)), "rows": int(sum(x[4] for x in v)),
+                        "kl_a": sum(x[0] for x in v) / sum(x[4] for x in v), "kl_b": sum(x[2] for x in v) / sum(x[4] for x in v),
+                        "top1_a": sum(x[1] for x in v) / sum(x[4] for x in v), "top1_b": sum(x[3] for x in v) / sum(x[4] for x in v)}
                     for r, v in sorted(by_r.items())},
+        "worst_b": sorted(({"id": i, "pre": p, "r": r, "kl_a": x[0] / x[4], "kl_b": x[2] / x[4]} for i, p, r, x in meta),
+                          key=lambda z: -z["kl_b"])[:8],
     }
     print(json.dumps(out, indent=1))
     if a.out:

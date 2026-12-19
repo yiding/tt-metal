@@ -94,21 +94,21 @@ def set_plans(rows):
 
 
 set_plans([
-    # placeholders (the q38fn-bench HiFi2 winners, single-pass where that bench chose the pipeline); replaced by the
-    # N8 HiFi4 bench's choices
-    (3072, 9216, "bf8", 8, "r3w12"),   # gdp qkvz
-    (3072, 64, "bf16", 8, "r1w12"),    # gdp decay|beta
-    (768, 3072, "bf8", 8, "r3w3"),     # gdp wo
-    (3072, 2688, "bf8", 8, "r2w12"),   # dsa qkv
-    (3072, 512, "bf8", 8, "r1w12"),    # dsa indexer q
-    (3072, 32, "bf16", 8, "r1w12"),    # dsa indexer weights
-    (2048, 3072, "bf8", 8, "r3w8"),    # dsa wo, moe shared w2
-    (3072, 512, "bf16", 8, "r2w12"),   # moe gate
-    (3072, 768, "bf8", 8, "r2w12"),    # moe down
-    (768, 3072, "bf8", 8, "r3w3"),     # moe up (= gdp wo)
-    (3072, 2048, "bf8", 8, "r2w12"),   # moe shared w1
-    (3072, 6144, "bf8", 8, "r3w6"),    # dense ffn w1
-    (6144, 3072, "bf8", 16, "r3w12"),  # dense ffn w2, mtp linear
+    # N8 HiFi4 card bench (validation/nc95-n8/ds_r1.json, ds_r4.json; full chain incl. the shard/unshard copies):
+    # the fastest single-pass variant unless the pipeline is > 2 us faster (bf16 outputs of single-pass programs
+    # are bitwise the interleaved program's on most shapes; the pipeline re-associates K)
+    (3072, 9216, "bf8", 8, "r3w6"),    # gdp qkvz       82.3 -> 75.1 us (p3k4 72.6, not bitwise)
+    (3072, 64, "bf16", 8, "r1w12"),    # gdp decay|beta 37.3 -> 12.3 (bitwise; p3k4 8.9 is not)
+    (768, 3072, "bf8", 8, "r3w12"),    # gdp wo, moe up 21.1 -> 13.2
+    (3072, 2688, "bf8", 8, "r3w12"),   # dsa qkv        63.6 -> 29.8 (bitwise)
+    (3072, 512, "bf8", 8, "r2w12"),    # dsa indexer q  43.2 -> 13.6 (bitwise)
+    (3072, 32, "bf16", 8, "r1w12"),    # dsa indexer w  26.5 -> 12.3 (bitwise)
+    (2048, 3072, "bf8", 8, "r3w8"),    # dsa wo, moe sw2 48.5 -> 23.5
+    (3072, 512, "bf16", 8, "r2w12"),   # moe gate       43.8 -> 13.8
+    (3072, 768, "bf8", 8, "r3w12"),    # moe down       43.3 -> 14.3 (bitwise)
+    (3072, 2048, "bf8", 8, "p3k4"),    # moe shared w1  55.7 -> 24.7 (r2w12 27.6)
+    (3072, 6144, "bf8", 8, "r3w6"),    # dense ffn w1   70.8 -> 52.8 (bitwise)
+    (6144, 3072, "bf8", 16, "r3w12"),  # dense ffn w2, mtp linear 136.1 -> 52.2
 ])
 
 

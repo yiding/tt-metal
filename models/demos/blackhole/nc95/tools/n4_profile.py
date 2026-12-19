@@ -64,7 +64,8 @@ def _label():
     while f is not None:
         fn = f.f_code.co_filename
         if "/nc95/" in fn:
-            frames.append((Path(fn).stem, f.f_code.co_name))
+            pth = Path(fn)
+            frames.append((pth.parent.name if pth.stem == "__init__" else pth.stem, f.f_code.co_name))
             if f.f_code.co_name == "block" and layer < 0:
                 layer = int(f.f_locals.get("bi", -1))
         f = f.f_back

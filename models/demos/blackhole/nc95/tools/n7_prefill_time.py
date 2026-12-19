@@ -22,7 +22,8 @@ def main():
     ap.add_argument("--prompts", default=PROMPTS)
     ap.add_argument("--ids", nargs="+", default=["ctx1k", "ctx8k", "ctx32k"])
     ap.add_argument("--arms", nargs="+", default=["0", "1"],
-                    help="NC95_DSA_PREFILL_SELECT value, suffix m = fused moe_grouped (NC95_MOE_FUSED), e.g. 0 0m 3m")
+                    help="NC95_DSA_PREFILL_SELECT value, suffix m = fused moe_grouped (NC95_MOE_FUSED), g = fused GDP prefill glue "
+                         "(NC95_GDP_PREFILL_FUSED), e.g. 0 0m 3m 3mg")
     ap.add_argument("--reps", type=int, default=2)
     ap.add_argument("--seg", type=int, default=2048)
     ap.add_argument("--mtp", action="store_true", help="also write the drafter rows (bench 'on' mode)")
@@ -33,6 +34,7 @@ def main():
     out = {"args": vars(a), "load_start": load_avg(), "runs": []}
     mesh = R.open_mesh(2)
     from models.demos.blackhole.nc95.tt import dsa as DSA
+    from models.demos.blackhole.nc95.tt import gdp as GDP
     from models.demos.blackhole.nc95.tt import moe as MOE
     from models.demos.blackhole.nc95.tt.model import NC95Device
 
@@ -42,8 +44,10 @@ def main():
         st = m.new_state(mtp=a.mtp)
         out["model_load_s"] = time.time() - tl
         for arm in a.arms:
-            DSA.PREFILL_SELECT = int(arm.rstrip("m"))
-            MOE.FUSED_GROUPED = arm.endswith("m")
+            flags = arm.lstrip("0123456789")
+            DSA.PREFILL_SELECT = int(arm[: len(arm) - len(flags)])
+            MOE.FUSED_GROUPED = "m" in flags
+            GDP.PREFILL_FUSED = "g" in flags
             for pid in a.ids:
                 toks = prompts[pid]["tokens"]
                 for rep in range(a.reps):

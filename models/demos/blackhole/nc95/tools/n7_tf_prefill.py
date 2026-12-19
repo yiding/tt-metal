@@ -27,7 +27,7 @@ CORPUS = "/data/q38fn-ws/validation/nc95-n0/n1/corpus.json"
 ORACLE_H = "/data/q38fn-ws/validation/nc95-n0/n1/oracle_h"
 
 
-ARMS = {"composed": 0, "select": 1, "gather": 3}  # NC95_DSA_PREFILL_SELECT per arm; suffix _mg: fused moe_grouped
+ARMS = {"composed": 0, "select": 1, "gather": 3}  # NC95_DSA_PREFILL_SELECT per arm; suffixes _mg: fused moe_grouped, _gp: fused GDP prefill
 
 
 def paired(x, y, tx, ty, nb=64, iters=2000):
@@ -69,6 +69,7 @@ def main():
     import ttnn
 
     from models.demos.blackhole.nc95.tt import dsa as DSA
+    from models.demos.blackhole.nc95.tt import gdp as GDP
     from models.demos.blackhole.nc95.tt import moe as MOE
     from models.demos.blackhole.nc95.tt.model import NC95Device
 
@@ -76,8 +77,10 @@ def main():
         m = NC95Device(mesh, max_ctx=max_ctx, load_mtp=False)
         st = m.new_state(mtp=False)
         for arm in a.arms:
-            DSA.PREFILL_SELECT = ARMS[arm.removesuffix("_mg")]
-            MOE.FUSED_GROUPED = arm.endswith("_mg")
+            base, *sfx = arm.split("_")
+            DSA.PREFILL_SELECT = ARMS[base]
+            MOE.FUSED_GROUPED = "mg" in sfx
+            GDP.PREFILL_FUSED = "gp" in sfx
             m.reset_state(st)
             res = {"pos": [], "kl": [], "argmax": [], "ref_argmax": [], "teacher_lp": []}
             tb = time.time()

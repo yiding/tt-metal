@@ -67,6 +67,8 @@ def main():
     ap.add_argument("--dump", help="torch.save inputs and outputs of every call (diagnostics)")
     ap.add_argument("--beta-shift", type=float, default=0.0, help="added to the beta logits (diagnostics)")
     ap.add_argument("--decay-shift", type=float, default=0.0, help="added to the decay logits (diagnostics)")
+    ap.add_argument("--pad-garbage", action="store_true",
+                    help="P / db tile padding rows filled with nan / inf / 3e38 (the kernel must not read them; N12)")
     a = ap.parse_args()
     mesh = R.open_mesh(1)
     import ttnn
@@ -83,6 +85,21 @@ def main():
 
     def host(x):
         return ttnn.to_torch(x).float()
+
+    def dev_rows(x, dtype):
+        """x [rows, w] as [1, 1, rows, w]; with --pad-garbage its tile padding rows hold non-finite / huge values"""
+        rows_, w = x.shape
+        if not a.pad_garbage:
+            return dev(x.reshape(1, 1, rows_, w), dtype)
+        junk = torch.tensor([float("nan"), float("inf"), float("-inf"), 3.0e38, -3.0e38])
+        full = junk[torch.arange(32 * w) % len(junk)].reshape(32, w)
+        full[:rows_] = x.float()
+        t = dev(full.to(x.dtype).reshape(1, 1, 32, w), dtype)
+        return ttnn.reshape(t, ttnn.Shape([1, 1, rows_, w]), ttnn.Shape([1, 1, 32, w]))
+
+    def pad_rows(x, rows_):
+        """the tile padding rows of x (device) as host fp32"""
+        return ttnn.get_device_tensors(x)[0].cpu().to_torch_with_padded_shape().float()[..., rows_:, :]
 
     taps_h = rnd(4, C, scale=0.4).bfloat16()
     dt = rnd(H, scale=0.5).bfloat16().float()
@@ -125,8 +142,8 @@ def main():
                 db_h[:, :H] += a.decay_shift
                 db_h[:, H : H + nh * H] += a.beta_shift
                 db_h = db_h.bfloat16()
-                P_d = dev(P_h.reshape(1, 1, rows, -1), ttnn.bfloat16)
-                db_d = dev(db_h.reshape(1, 1, rows, 64), ttnn.bfloat16)
+                P_d = dev_rows(P_h, ttnn.bfloat16)
+                db_d = dev_rows(db_h, ttnn.bfloat16)
                 # composed arm first (from the same state)
                 cst = {"S": dev(S_h.transpose(1, 2).reshape(1, H, dv, dk), ttnn.float32),
                        "conv": [dev(win_h[j].float().reshape(1, 1, 1, C), ttnn.float32) for j in range(3)]}
@@ -154,7 +171,8 @@ def main():
                      "win_exact": bool(torch.equal(got_win, xc[rows : rows + 3])),
                      "c_s": round(tc, 2), "c_out_pcc": pcc(c_out, ref_out), "c_out_max": float((c_out - ref_out).abs().max()),
                      "c_S_rel": float((c_S - ref_S).norm() / ref_S.norm()), "fc_out_pcc": pcc(got_out, c_out),
-                     "fc_S_rel": float((got_S - c_S).norm() / ref_S.norm())}
+                     "fc_S_rel": float((got_S - c_S).norm() / ref_S.norm()),
+                     "out_pad_zero": bool((pad_rows(out_d, rows) == 0).all())}
                 if verify:
                     got_snap = host(snap_d).reshape(rows, H, dk, dv)
                     got_hist = host(hist_d).reshape(rows + 3, C)

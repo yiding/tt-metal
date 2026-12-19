@@ -23,6 +23,7 @@ constexpr uint32_t cb_out = 12;   // fp32 [1]: the output tile (owner)
 constexpr uint32_t cb_ctl = 13;   // uint32 [1]: word 0 = valid slot count nv, words 1.. = the valid slots
 constexpr uint32_t cb_meta = 14;  // raw [1]: the ids page (uint16 local expert per slot)
 constexpr uint32_t cb_wsraw = 15; // fp32 [WST]: the slot weights [S, 1] tiles
+constexpr uint32_t cb_zero = 16;  // raw 2 KB: zero bytes (the output padding rows' source, owner writer)
 constexpr uint32_t bf16_tile_bytes = 2048, fp32_tile_bytes = 4096, bfp4_tile_bytes = 576;
 constexpr uint32_t max_slots = 128;
 

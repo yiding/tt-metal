@@ -5,7 +5,10 @@
 // and per q|k|v column tile of the head: the projection tile, the conv window tile (bf16, rows 0..2 = the last three
 // conv inputs) and row 0 of the four taps. In L1 it assembles X3 = [window rows 0..2 | projection rows 0..rows-1] (to
 // the writer: verify history and the next window) and the three conv slots: slot j = the projection tile with rows
-// 0..rows-1 replaced by X3 rows j..j+rows-1 (rows >= `rows` stay finite projection rows; no output reads them).
+// 0..rows-1 replaced by X3 rows j..j+rows-1. The projection and z tiles' rows >= `rows` (tile padding: whatever the
+// producer left, non-finite values included) are zeroed first, so every row >= `rows` of the conv, the norms and
+// delta is exactly 0: the state update k^T delta contracts over all 32 tile rows, and a 0-mask times a non-finite
+// padding value would be NaN.
 // Compile-time args: 0 rows, 1 dbt, 2 heads; TensorAccessorArgs of P, window, tap0..3, db, gc, o_norm, state.
 // Runtime args: addresses of P, window, tap0..3, db, gc, o_norm, state; head; q, k, v, z first column tiles of the head.
 
@@ -131,9 +134,25 @@ void kernel_main() {
     }
     CircularBuffer(cb_mask).push_back(rows);
 
+    CircularBuffer(cb_zero).reserve_back(1);
+    const uint32_t zero_l1 = CircularBuffer(cb_zero).get_write_ptr();
+    fill_words(zero_l1, 2 * bf16_face_bytes / 4, 0);
+
     noc_async_read_barrier();
     CircularBuffer(cb_db).push_back(dbt);
     CircularBuffer(cb_gc).push_back(2);
+
+    // padding rows of the projection and z tiles <- 0 (before the slot copies read the projection tiles)
+    for (uint32_t g = 0; g < conv_tiles; ++g) {
+        zero_rows_from_bf16(p_l1 + g * bf16_tile_bytes, rows, zero_l1);
+    }
+    {
+        const uint32_t zl = CircularBuffer(cb_z).get_write_ptr();
+        for (uint32_t j = 0; j < dv_tiles; ++j) {
+            zero_rows_from_bf16(zl + j * bf16_tile_bytes, rows, zero_l1);
+        }
+    }
+    noc_async_read_barrier();
 
     // X3 rows 3.. <- projection rows; slot j <- projection tile (finite padding rows)
     for (uint32_t g = 0; g < conv_tiles; ++g) {

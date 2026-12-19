@@ -49,6 +49,7 @@ def cb_table(rows: int, dbt: int):
         (13, FP32, 6),  # V
         (14, FP32, 1),  # SQH
         (15, FP32, 1),  # SQL
+        (16, BF16, 1),  # ZERO
         (18, FP32, 1),  # RSF
         (19, FP32, 4),  # QH
         (20, FP32, 4),  # QL

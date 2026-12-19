@@ -49,6 +49,19 @@ def main():
                                                       layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh))
     res = []
 
+    def dirty_l1():
+        """fill the free L1 with NaN and free it again: CB space a kernel does not write then holds NaN (N12)"""
+        held, rows_ = [], 2048
+        while rows_ >= 32:
+            try:
+                held.append(ttnn.full([1, 1, rows_, 1024], float("nan"), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT,
+                                      device=mesh, memory_config=ttnn.L1_MEMORY_CONFIG))
+            except Exception:
+                rows_ //= 2
+        ttnn.synchronize_device(mesh)
+        for t in held:
+            ttnn.deallocate(t)
+
     def timed(fn):
         fn()
         ttnn.synchronize_device(mesh)
@@ -91,7 +104,10 @@ def main():
                         return M.MoELayer.experts_slots(fake, lat, ids, ws)
                     finally:
                         M.EXPERTS_FUSED = True
-                xf = ttnn.to_torch(f()).double().reshape(T, L)
+                dirty_l1()
+                fo = f()
+                xf = ttnn.to_torch(fo).double().reshape(T, L)
+                fpad = ttnn.get_device_tensors(fo)[0].cpu().to_torch_with_padded_shape().float()[..., T:, :]
                 xc = ttnn.to_torch(c()).double().reshape(T, L)
                 # fp64 reference on the bf16 h the device chain rounds to
                 latq = ttnn.to_torch(lat).double().reshape(T, L)
@@ -109,7 +125,7 @@ def main():
                       "maxdiff_vs_composed": float((xf - xc).abs().max()),
                       "err_fused_rel": float((xf - ref).abs().max()) / scale,
                       "err_composed_rel": float((xc - ref).abs().max()) / scale,
-                      "ref_max": scale}
+                      "ref_max": scale, "out_pad_zero": bool((fpad == 0).all())}
                 if a.time:
                     r_["fused_us"] = timed(f)
                     r_["composed_us"] = timed(c)

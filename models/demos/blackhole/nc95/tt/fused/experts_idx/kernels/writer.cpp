@@ -6,6 +6,8 @@
 //           compact column -> k slot (n % KQ) of cb_h on the LT B cores of quarter n / KQ (+ their sem_h).
 //   B role: waits for this core's k quarter of the compact h (cb_h, sem_h); row s%32 of each valid slot's partial o -> row t of P_j (j = s % KK, t = s / KK; rows of slots off this
 //           card zero); then the weighted partial to the owner's cb_rcv slot q-1 (+ sem_p), or (owner) the output.
+//   Output (owner, q = 0): rows 0..T-1 of the summed tile, and zeros in the tile's padding rows T..31 (the compute's
+//           padding rows are L1 leftovers of P_j / W_j, possibly non-finite; downstream kernels must not see them).
 // Compile-time args: 0 T, 1 KK, 2 LT, 3 KQ, 4 Q, 5 CT; TensorAccessorArgs of the output.
 // Runtime args: out address; is_a, n0, nA; m, q; sem_h, sem_p; owner NoC (4); then LT destination NoCs (4 each):
 // NoC 0 x, y, NoC 1 x, y (this kernel's NoC pair is used).
@@ -24,6 +26,8 @@ constexpr uint32_t LT = get_compile_time_arg_val(2);
 constexpr uint32_t KQ = get_compile_time_arg_val(3);
 constexpr uint32_t Q = get_compile_time_arg_val(4);
 constexpr uint32_t CT = get_compile_time_arg_val(5);
+constexpr uint32_t fp32_face_bytes = 1024, fp32_row_bytes = 64;
+static_assert(T >= 1 && T <= 16, "output rows inside the top faces");
 }  // namespace
 
 void kernel_main() {
@@ -41,6 +45,17 @@ void kernel_main() {
     const uint32_t dst_base = a;
     constexpr auto out_args = TensorAccessorArgs<6>();
     const auto OUT = TensorAccessor(out_args, out_addr);
+
+    // the owner's zero source for the output padding rows (filled while the experts run)
+    uint32_t zero_l1 = 0;
+    if (q == 0) {
+        CircularBuffer(cb_zero).reserve_back(1);
+        zero_l1 = CircularBuffer(cb_zero).get_write_ptr();
+        CoreLocalMem<volatile uint32_t> z(zero_l1);
+        for (uint32_t w = 0; w < 2 * fp32_face_bytes / 4; ++w) {
+            z[w] = 0;
+        }
+    }
 
     CircularBuffer(cb_ctl).wait_front(1);
     CoreLocalMem<volatile uint32_t> ctl(CircularBuffer(cb_ctl).get_read_ptr());
@@ -123,7 +138,15 @@ void kernel_main() {
 
     if (q == 0) {
         CircularBuffer(cb_out).wait_front(1);
-        noc_async_write(CircularBuffer(cb_out).get_read_ptr(), OUT.get_noc_addr(m), fp32_tile_bytes);
+        const uint32_t src = CircularBuffer(cb_out).get_read_ptr();
+        for (uint32_t f = 0; f < 2; ++f) {  // faces 0-1: rows 0..T-1 live, rows T..15 zero
+            noc_async_write(src + f * fp32_face_bytes, OUT.get_noc_addr(m, f * fp32_face_bytes), T * fp32_row_bytes);
+            if constexpr (T < 16) {
+                noc_async_write(zero_l1, OUT.get_noc_addr(m, f * fp32_face_bytes + T * fp32_row_bytes),
+                                (16 - T) * fp32_row_bytes);
+            }
+        }
+        noc_async_write(zero_l1, OUT.get_noc_addr(m, 2 * fp32_face_bytes), 2 * fp32_face_bytes);  // faces 2-3
         noc_async_write_barrier();
         CircularBuffer(cb_out).pop_front(1);
     } else {

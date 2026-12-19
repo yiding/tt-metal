@@ -19,6 +19,7 @@ constexpr uint32_t cb_w = 6;        // fp32 [2]: o_norm weight (row 0; bf16-exac
 constexpr uint32_t cb_state = 7;    // fp32 [8] copy: S^T [dk 4 x dv 2 tiles] at entry
 constexpr uint32_t cb_mask = 8;     // bf16 [rows]: one-hot row masks
 constexpr uint32_t cb_one = 9;      // fp32 [1]: 1.0 everywhere (broadcast operand)
+constexpr uint32_t cb_zero = 16;    // bf16 [1]: zero bytes (the padding-row source, reader-internal)
 // reader -> writer
 constexpr uint32_t cb_x3 = 10;      // bf16 [22]: [window rows 0..2 | new rows] per column tile
 // compute internal

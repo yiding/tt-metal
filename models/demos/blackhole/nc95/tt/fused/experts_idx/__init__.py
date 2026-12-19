@@ -13,7 +13,8 @@ m, k quarter q) (w2 over KQ = HT / Q k tiles); the q > 0 cores send their weight
 which sums the quarters in order and writes the output. The A cores are B cores 0..NA-1.
 
 lat bf16 [1, 1, T, L] (T <= 8), ids uint16 row-major [1, 1, 1, S], ws fp32 [1, 1, S, 1] (moe_route), w1 bfp4
-[1, E, L, H], w2 bfp4 [1, E, H, L] (interleaved tiles). Returns fp32 [1, 1, T, L] (this card's experts).
+[1, E, L, H], w2 bfp4 [1, E, H, L] (interleaved tiles). Returns fp32 [1, 1, T, L] (this card's experts; the tile's
+padding rows T..31 are written as zeros).
 """
 
 from __future__ import annotations
@@ -97,7 +98,7 @@ def run(lat, ids, ws, w1, w2, k: int, clamp: float, q_split: int | None = None, 
     tb = fp.TILE_BYTES
     table = ((0, BF16, LT), (1, BF4, W1_SLOTS * LT), (2, BF16, 2), (3, BF16, 2 * CT), (4, BF16, 2 * CT), (5, BF16, KQ * CT),
              (6, BF4, W2_SLOTS * KQ), (7, FP32, 2), (8, FP32, k), (9, FP32, k), (10, FP32, 1), (11, FP32, max(Qs - 1, 1)),
-             (12, FP32, 1), (13, U32, 1), (14, U32, 1), (15, FP32, WST))
+             (12, FP32, 1), (13, U32, 1), (14, U32, 1), (15, FP32, WST), (16, BF16, 1))
     cbs = [fp.cb_descriptor(i, dt, tb[dt], n, crs) for i, dt, n in table]
     sems = [fp.semaphore_descriptor(0, crs), fp.semaphore_descriptor(1, crs)]
     fp.run_program([lat, w1, w2, ids, ws, out], fp.program_descriptor([reader, writer, compute], cbs, sems))

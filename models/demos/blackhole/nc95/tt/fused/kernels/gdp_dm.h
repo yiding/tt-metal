@@ -52,4 +52,17 @@ inline void copy_rows_top_bf16(uint32_t dst, uint32_t d0, uint32_t src, uint32_t
     }
 }
 
+// zero tile rows [r0, 32) of the bf16 tile at `tile` (r0 <= 16): face rows r0..15 of faces 0-1 and faces 2-3 whole, as
+// L1 -> L1 NoC copies from `zeros` (>= 1 KB of zero bytes in this core's L1; asynchronous: a read barrier lands them).
+// Padding rows of an input tile are whatever the producer left there (L1 leftovers, non-finite values included), so
+// a kernel whose math mixes rows (a contraction over the tile rows, or a 0-mask multiply: NaN * 0 = NaN) zeroes them.
+inline void zero_rows_from_bf16(uint32_t tile, uint32_t r0, uint32_t zeros) {
+    if (r0 < face_rows) {
+        for (uint32_t f = 0; f < 2; ++f) {
+            local_copy(tile + f * bf16_face_bytes + r0 * bf16_row_bytes, zeros, (face_rows - r0) * bf16_row_bytes);
+        }
+    }
+    local_copy(tile + 2 * bf16_face_bytes, zeros, 2 * bf16_face_bytes);
+}
+
 }  // namespace gdp_dm

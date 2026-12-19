@@ -38,9 +38,10 @@ RESID_FOLD = os.environ.get("NC95_RESID_FOLD", "1") != "0"
 # greedy head: [max logit, global argmax] per card as one program (tt/fused/head_argmax, N6c item 3; exact); 0 = max,
 # eq, where, min, concat
 HEAD_ARGMAX_FUSED = os.environ.get("NC95_HEAD_ARGMAX_FUSED", "1") != "0"
-# N9: prefill rows (> 16) through the fused residual-stream program too (tt/fused/resid run_rows: one core per row
-# tile, the TP all-reduce adds folded into the write); "0" = the composed ops.write / ops.read chain for prefill
-RESID_PREFILL = os.environ.get("NC95_RESID_PREFILL", "0") != "0"
+# N9 (default on after the N1 TF gate): prefill rows (> 16) through the fused residual-stream program too
+# (tt/fused/resid run_rows: one core per row tile, the TP all-reduce adds folded into the write); "0" = the composed
+# ops.write / ops.read chain for prefill
+RESID_PREFILL = os.environ.get("NC95_RESID_PREFILL", "1") != "0"
 
 
 def _conn(ck, prefix, max_forget):

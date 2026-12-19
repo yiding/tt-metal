@@ -36,6 +36,19 @@ IDX_BW = tuple(int(x) for x in os.environ.get("NC95_MOE_IDX_BW", "24,32").split(
 # indexed calls (<= 16 rows): the router tail (sigmoid .. renorm x scale) and the slot glue (ids, slot weights) as one
 # program (tt/fused/moe_route, N6a); 0 = the composed ops
 ROUTE_FUSED = os.environ.get("NC95_MOE_ROUTE_FUSED", "1") != "0"
+# calls with <= 16 rows: clamped relu^2 (+ bf16), the indexed slot sum and the latent norm as single programs
+# (tt/fused/relu2, slot_sum, resid.norm; N6a item 3); 0 = the composed ops
+SMALL_FUSED = os.environ.get("NC95_MOE_SMALL_FUSED", "1") != "0"
+FUSED_ROWS = 16
+
+
+def _relu2_bf16(ops, x, clamp):
+    """Ops.bf16(Ops.relu2(x, clamp)) of a bf16 linear output."""
+    if SMALL_FUSED and x.dtype == ttnn.bfloat16 and int(tuple(x.shape)[-2]) <= FUSED_ROWS:
+        from models.demos.blackhole.nc95.tt.fused import relu2
+
+        return relu2.run(x, clamp)
+    return ops.bf16(Ops.relu2(x, clamp))
 
 
 def _sparse_cfg(m, n, in0_block_w=1):
@@ -94,6 +107,10 @@ class MoELayer:
             self._route_fused = moe_route
             self.bias_rep = moe_route.replicate_rows(ck.f32(prefix + "router_biases"), mesh)
             self.card_off_u = moe_route.card_offsets(mesh, tp, self.E)
+        if SMALL_FUSED:
+            from models.demos.blackhole.nc95.tt.fused import resid
+
+            self.lnorm_rep = resid.replicate_rows(ck.f32(prefix + "routed_expert_norm.weight"), mesh)
 
     def route(self, xs, want_idx=False):
         """Dense routing weights [1, 1, T, 512] fp32 (zeros off the top-10); with want_idx also the top-10 expert ids
@@ -197,6 +214,21 @@ class MoELayer:
         if key not in self.cfg:
             self.cfg[key] = (_sparse_cfg(1, H, IDX_BW[0]), _sparse_cfg(1, L, IDX_BW[1]))
         c1, c2 = self.cfg[key]
+        if SMALL_FUSED and c <= FUSED_ROWS:
+            from models.demos.blackhole.nc95.tt.fused import relu2, slot_sum
+
+            if c == 1:
+                a = ttnn.repeat(ttnn.reshape(lat, (1, 1, 1, L)), (1, S, 1, 1))
+            else:
+                a = ttnn.repeat_interleave(ttnn.reshape(lat, (1, c, 1, L)), k, dim=1)  # [1, S, 1, 768]
+            sp = self._spd
+            h = ttnn.sparse_matmul(a, self.w1, sparsity=sp, indices=ids, is_input_a_sparse=True, is_input_b_sparse=True,
+                                   program_config=c1, compute_kernel_config=self.eck, dtype=ttnn.bfloat16, memory_config=DRAM)
+            h = relu2.run(ttnn.reshape(h, (1, S, 1, H)), self.d.relu2_clamp, gather=True)
+            o = ttnn.sparse_matmul(h, self.w2, sparsity=sp, indices=ids, is_input_a_sparse=True, is_input_b_sparse=True,
+                                   program_config=c2, compute_kernel_config=self.eck, dtype=ttnn.float32, memory_config=DRAM)
+            ttnn.deallocate(h)
+            return slot_sum.run(ttnn.reshape(o, (1, S, 1, L)), w, k)
         if not IDX_FLAT:
             w = ttnn.reshape(w, (1, S, 1, 1))
         if c == 1:
@@ -346,9 +378,14 @@ class MoELayer:
 
     def _tail(self, acc, xf, routing, return_routing):
         ops = self.ops
-        acc = ops.f32(ops.bf16(acc))  # reference rounding point r(acc) before the latent norm
-        routed = ops.linear(ops.rms(acc, self.lnorm), self.up, dtype=ttnn.float32)  # replicated
-        sh = ops.bf16(Ops.relu2(ops.linear(xf, self.sw1), self.d.relu2_clamp))
+        if SMALL_FUSED and int(tuple(acc.shape)[-2]) <= FUSED_ROWS:
+            from models.demos.blackhole.nc95.tt.fused import resid
+
+            routed = ops.linear(resid.norm(acc, self.lnorm_rep), self.up, dtype=ttnn.float32)  # bf16(rms(bf16(acc)))
+        else:
+            acc = ops.f32(ops.bf16(acc))  # reference rounding point r(acc) before the latent norm
+            routed = ops.linear(ops.rms(acc, self.lnorm), self.up, dtype=ttnn.float32)  # replicated
+        sh = _relu2_bf16(ops, ops.linear(xf, self.sw1), self.d.relu2_clamp)
         part = ops.linear(sh, self.sw2, dtype=ttnn.float32)
         if ops.tp > 1:
             part = ttnn.add(part, ttnn.multiply(routed, 1.0 / ops.tp))
@@ -365,5 +402,5 @@ class DenseFFN:
 
     def __call__(self, xf):
         ops = self.ops
-        h = ops.bf16(Ops.relu2(ops.linear(xf, self.w1), self.d.relu2_clamp))
+        h = _relu2_bf16(ops, ops.linear(xf, self.w1), self.d.relu2_clamp)
         return ops.all_reduce(ops.linear(h, self.w2, dtype=ttnn.float32))

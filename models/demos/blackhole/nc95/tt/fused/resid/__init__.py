@@ -67,11 +67,11 @@ def cores_for(mesh, n):
     return [ttnn.CoreCoord(i % grid.x, i // grid.x) for i in range(n)]
 
 
-def cb_table(K, N, reads, y_dtype):
+def cb_table(K, N, reads, y_dtype, NS=3):
     G = (N + 3) // 4
     R = max(reads, 1)
     return (
-        (0, FP32, 3 * K), (1, y_dtype, K), (2, FP32, R * K), (3, FP32, 1), (4, FP32, R * G), (5, FP32, 3 * K),
+        (0, FP32, NS * K), (1, y_dtype, K), (2, FP32, R * K), (3, FP32, 1), (4, FP32, R * G), (5, FP32, 3 * K),
         (6, FP32, R * K), (7, FP32, K), (8, FP32, R), (9, FP32, 1), (10, FP32, 1), (11, FP32, 1), (12, BF16, R * K),
     )
 
@@ -81,7 +81,9 @@ def run(S, *, y=None, ret=None, wr=None, reads=(), cores: int | None = None):
     mesh = S.device()
     sh = tuple(S.padded_shape)
     rows = int(tuple(S.shape)[-2])
-    assert sh[1] == 3 and sh[2] == 32 and rows <= MAX_ROWS, sh
+    NS = sh[1]
+    assert NS in (1, 3) and sh[2] == 32 and rows <= MAX_ROWS, sh
+    assert NS == 3 or y is None, "one stream: reads only"
     D = sh[3]
     DT = D // 32
     N = cores or CORES
@@ -109,6 +111,7 @@ def run(S, *, y=None, ret=None, wr=None, reads=(), cores: int | None = None):
         w_cta += fp.accessor_args(t)
     c_rt = [f32bits(v) for v in (list(ret) if write else [0.0] * 3) + (list(wr) if write else [0.0] * 3)]
     for f, _ in reads:
+        assert len(f) == NS
         c_rt += [f32bits(v) for v in f]
     nocs = [v for c in cs for v in noc[(c.x, c.y)]]
     r_rt, w_rt = [], []
@@ -117,12 +120,13 @@ def run(S, *, y=None, ret=None, wr=None, reads=(), cores: int | None = None):
                          i * K, 0, 1]))
         w_rt.append((c, [sn_t.buffer_address(), out_t[0].buffer_address(), out_t[1].buffer_address(), i * K, i, 0, 1,
                          *nocs]))
-    reader = fp.reader_kernel(READER, crs, r_cta, r_rt)
+    defs = [("RESID_NS", str(NS))]
+    reader = fp.reader_kernel(READER, crs, r_cta, r_rt, defines=defs)
     writer = fp.writer_kernel(WRITER, crs, w_cta, w_rt)
     copy = [0, 2, 4, 5, 6, 7, 11] + ([1] if y_dtype == FP32 else [])
-    compute = fp.compute_kernel(COMPUTE, crs, [K, N, int(write), nr, DT], [(c, c_rt) for c in cs], fp32_dest=True,
+    compute = fp.compute_kernel(COMPUTE, crs, [K, N, int(write), nr, DT], [(c, c_rt) for c in cs], defs, fp32_dest=True,
                                 unpack_to_dest_fp32=tuple(copy))
-    cbs = [fp.cb_descriptor(i, dt, fp.TILE_BYTES[dt], n, crs) for i, dt, n in cb_table(K, N, nr, y_dtype)]
+    cbs = [fp.cb_descriptor(i, dt, fp.TILE_BYTES[dt], n, crs) for i, dt, n in cb_table(K, N, nr, y_dtype, NS)]
     sems = [fp.semaphore_descriptor(0, crs), fp.semaphore_descriptor(1, crs)]
     desc = fp.program_descriptor([reader, writer, compute], cbs, sems)
     io = [S] + ([y] if write else []) + [r[1] for r in reads] + ([Sn] if write else []) + outs
@@ -130,3 +134,9 @@ def run(S, *, y=None, ret=None, wr=None, reads=(), cores: int | None = None):
     for t in ([Sn] if write else []) + outs:
         t.update_tensor_topology(S.tensor_topology())
     return Sn, outs
+
+
+def norm(x, nw_rep, cores: int | None = None):
+    """bf16(rms(bf16(x)) * w) of an fp32 [1, 1, rows, D] (Ops.rms after an Ops.bf16 round trip, then Ops.bf16): the
+    one-stream read. nw_rep: `replicate_rows` of the weight."""
+    return run(x, reads=[((1.0,), nw_rep)], cores=cores)[1][0]

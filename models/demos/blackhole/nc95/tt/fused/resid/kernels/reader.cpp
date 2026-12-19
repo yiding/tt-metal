@@ -22,6 +22,10 @@ constexpr uint32_t reads = get_compile_time_arg_val(3);
 constexpr uint32_t DT = get_compile_time_arg_val(4);
 constexpr uint32_t y_bytes = get_compile_time_arg_val(5);
 constexpr uint32_t G = (N + 3) / 4;
+#ifndef RESID_NS
+#define RESID_NS 3
+#endif
+constexpr uint32_t NS = RESID_NS;
 }  // namespace
 
 void kernel_main() {
@@ -42,9 +46,9 @@ void kernel_main() {
     const auto NW0 = TensorAccessor(n0_args, nw_addr[0]);
     const auto NW1 = TensorAccessor(n1_args, nw_addr[1]);
 
-    CircularBuffer(cb_s).reserve_back(3 * K);
+    CircularBuffer(cb_s).reserve_back(NS * K);
     const uint32_t ls = CircularBuffer(cb_s).get_write_ptr();
-    for (uint32_t s = 0; s < 3; ++s) {
+    for (uint32_t s = 0; s < NS; ++s) {
         for (uint32_t k = 0; k < K; ++k) {
             noc_async_read(S.get_noc_addr(s * DT + k0 + k), ls + (s * K + k) * fp32_tile_bytes, fp32_tile_bytes);
         }
@@ -73,7 +77,7 @@ void kernel_main() {
         CircularBuffer(cb_one).push_back(1);
     }
     noc_async_read_barrier();
-    CircularBuffer(cb_s).push_back(3 * K);
+    CircularBuffer(cb_s).push_back(NS * K);
     if constexpr (do_write) {
         CircularBuffer(cb_y).push_back(K);
     }

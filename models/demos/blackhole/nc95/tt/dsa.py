@@ -29,6 +29,14 @@ from models.demos.blackhole.nc95.tt.ops import DRAM, Ops
 
 NEG = float("-inf")
 SELECT = os.environ.get("NC95_DSA_SELECT", "1") != "0"
+# N7: prefill rows (host int positions) through indexer_score_dsa + topk_large_indices + sparse_sdpa (core ops) when
+# some row of the call has more than topk causal keys (`prefill_select`); 0 = the composed masked-dense chunks.
+# NC95_DSA_PREFILL_SELECT=2 also routes calls whose rows all have <= topk keys through it (A/B of the attention core).
+PREFILL_SELECT = int(os.environ.get("NC95_DSA_PREFILL_SELECT", "0"))
+PREFILL_SCORE_MB = int(os.environ.get("NC95_DSA_PREFILL_SCORE_MB", "128"))  # bf16 score block bound (rows x keys x 2)
+PREFILL_TOPK_SPLITS = int(os.environ.get("NC95_DSA_PREFILL_TOPK_SPLITS", "0"))  # topk num_row_splits (0 = off)
+PREFILL_STAGE_KB = int(os.environ.get("NC95_DSA_PREFILL_STAGE_KB", "1152"))  # sparse_sdpa L1 KV staging per core (0 = off)
+SPARSE_HEADS = 16  # sparse_sdpa's 16-head (16x32 tile) program; the card's 8 heads are padded to 16
 
 
 def ceil32(n):
@@ -163,6 +171,83 @@ class DSALayer:
             ttnn.deallocate(t)
         return ops.bf16(ttnn.reshape(o, (1, 1, c, self.Hq * self.hd)))
 
+    _pf_cks = None
+
+    def _prefill_cks(self):
+        """(indexer, sparse_sdpa) compute configs: the indexer LLK takes bf16 DEST half-sync only (HiFi4 products);
+        sparse_sdpa runs HiFi4 with fp32 DEST (q38fn's prefill configs)."""
+        if DSALayer._pf_cks is None:
+            arch = self.ops.mesh.arch()
+            mk = lambda fp32: ttnn.init_device_compute_kernel_config(  # noqa: E731
+                arch, math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=fp32,
+                packer_l1_acc=False)
+            DSALayer._pf_cks = (mk(False), mk(True))
+        return DSALayer._pf_cks
+
+    def prefill_select(self, q, qi, wts, st, pos):
+        """Prefill rows pos..pos+T-1 (host positions; their K / V / IK rows already written) through core ops:
+        `indexer_score_dsa` (sum_h relu(qi_h . ik) w_h, bf16 out, -inf past each row's position),
+        `topk_large_indices` (the 2048 largest bf16 scores per row; -inf -> sentinel, so rows with <= 2048 causal keys
+        keep all of them) and `sparse_sdpa` over a packed [V | K] row-major copy of the cache rows (q = [0 | q_h],
+        qk_start_dim 256, the card's heads padded to 16). Replaces the masked-dense attention whose fp32 [Hq, c, Sp]
+        chains and `ttnn.sort` grow with the context. Same selection rule as decode's N5b path (bf16 top-2048), but the
+        scores come from the indexer LLK (bf16 DEST) instead of the fp32 score: ties / near-threshold keys may differ.
+        Returns bf16 [1, 1, T, Hq*256]."""
+        ops = self.ops
+        T = int(tuple(q.shape)[-2])
+        Tp = ceil32(T)
+        smax = int(tuple(st["k"].shape)[-2])
+        kv_end = pos + T
+        W = max(self.topk, prefill_keys(pos + Tp, smax))  # key slice width (bucketed: few compiled shapes)
+        assert W <= smax, (W, smax)
+        Hq, hd = self.Hq, self.hd
+        ick, sck = self._prefill_cks()
+        if Tp != T:
+            pad = lambda t: ttnn.pad(t, [(0, 0), (0, 0), (0, Tp - T), (0, 0)], 0.0)  # noqa: E731
+            q, qi, wts = pad(q), pad(qi), pad(wts)
+        sl = lambda t, w: t if int(tuple(t.shape)[-2]) == w else ttnn.slice(t, [0, 0, 0, 0], [1, 1, w, int(tuple(t.shape)[-1])])  # noqa: E731
+        IK = sl(st["ik"], W)
+        kv = ttnn.to_layout(ttnn.concat([sl(st["v"], W), sl(st["k"], W)], dim=-1), ttnn.ROW_MAJOR_LAYOUT)  # [1, 1, W, 512]
+        qh = ttnn.permute(ttnn.reshape(q, (1, Tp, Hq, hd)), (0, 2, 1, 3))  # [1, Hq, Tp, 256]
+        qh = ttnn.concat([ttnn.zeros_like(qh), qh], dim=-1)  # [0 | q]: the packed row's V columns are skipped
+        if Hq < SPARSE_HEADS:
+            qh = ttnn.pad(qh, [(0, 0), (0, SPARSE_HEADS - Hq), (0, 0), (0, 0)], 0.0)
+        qh = ttnn.to_layout(qh, ttnn.ROW_MAJOR_LAYOUT)  # [1, 16, Tp, 512]
+        stage = {}
+        if PREFILL_STAGE_KB > 0 and Tp >= 32:
+            g = ops.mesh.compute_with_storage_grid_size()
+            stage = {"kv_l1_stage_rows": (PREFILL_STAGE_KB * 1024 // (2 * 2 * hd)) * int(g.x) * int(g.y),
+                     "kv_valid_rows": kv_end}
+        rb = max(32, min(Tp, (PREFILL_SCORE_MB << 20) // (2 * W) // 32 * 32))
+        outs = []
+        for r0 in range(0, Tp, rb):
+            r1 = min(Tp, r0 + rb)
+            n = r1 - r0
+            qib = ttnn.slice(qi, [0, 0, r0, 0], [1, 1, r1, self.ih * self.ihd]) if (r0, r1) != (0, Tp) else qi
+            qib = ttnn.permute(ttnn.reshape(qib, (1, n, self.ih, self.ihd)), (0, 2, 1, 3))  # [1, 4, n, 128]
+            wb = ttnn.slice(wts, [0, 0, r0, 0], [1, 1, r1, self.ih]) if (r0, r1) != (0, Tp) else wts
+            sc = ttnn.experimental.indexer_score_dsa(qib, IK, ops.bf16(wb), chunk_start_idx=pos + r0,
+                                                     compute_kernel_config=ick, seq_shard_axes=[0])  # [1, 1, n, W]
+            vl = max(self.topk, ceil32(min(kv_end, pos + r1)))
+            kw = {"num_row_splits": PREFILL_TOPK_SPLITS} if PREFILL_TOPK_SPLITS > 1 else {}
+            idx = ttnn.experimental.topk_large_indices(sc, k=self.topk, valid_length=vl if vl < W else None, **kw)
+            ttnn.deallocate(sc)
+            qb = qh if (r0, r1) == (0, Tp) else ttnn.slice(qh, [0, 0, r0, 0], [1, SPARSE_HEADS, r1, 2 * hd])
+            o = ttnn.transformer.sparse_sdpa(qb, kv, idx, hd, kv_format=ttnn.transformer.SparseKVFormat.BF16,
+                                             scale=hd**-0.5, k_chunk_size=32, compute_kernel_config=sck,
+                                             qk_start_dim=hd, **stage)  # [1, 16, n, 256] RM
+            ttnn.deallocate(idx)
+            if Hq < SPARSE_HEADS:
+                o = ttnn.slice(o, [0, 0, 0, 0], [1, Hq, n, hd])
+            outs.append(o)
+        ttnn.deallocate(kv)
+        o = outs[0] if len(outs) == 1 else ttnn.concat(outs, dim=2)
+        o = ttnn.to_layout(o, ttnn.TILE_LAYOUT)  # [1, Hq, Tp, 256]
+        o = ttnn.reshape(ttnn.permute(o, (0, 2, 1, 3)), (1, 1, Tp, Hq * hd))
+        if Tp != T:
+            o = ttnn.slice(o, [0, 0, 0, 0], [1, 1, T, Hq * hd])
+        return ops.bf16(o)
+
     def __call__(self, x, st, pos, masks, chunk=128):
         """x bf16 [1, 1, T, 3072] at positions pos..pos+T-1 (cache rows < pos already written). pos: int (host masks
         from `masks`) or DevPos (device positions + mask; all T rows in one chunk)."""
@@ -174,6 +259,8 @@ class DSALayer:
             o = self.attend_selected(q, qi, wts, st, pos)
         elif isinstance(pos, DevPos):
             o = self.attend(q, qi, wts, st, pos.Sp, pos.mask, pos.Sp > self.topk)
+        elif PREFILL_SELECT and (pos + T > self.topk or PREFILL_SELECT >= 2) and int(tuple(st["k"].shape)[-2]) >= self.topk:
+            o = self.prefill_select(q, qi, wts, st, pos)
         else:
             outs = []
             for c0 in range(0, T, chunk):

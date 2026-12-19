@@ -33,6 +33,9 @@ GROUP_M = int(os.environ.get("NC95_MOE_GROUP_M", "32"))  # rows per expert bucke
 GROUP_BW = tuple(int(x) for x in os.environ.get("NC95_MOE_GROUP_BW", "8,8").split(","))  # grouped in0_block_w (w1, w2)
 IDX_FLAT = os.environ.get("NC95_MOE_IDX_FLAT", "1") == "1"  # indexed path: elementwise on [1, 1, S, *] views (bitwise, p8_flat)
 IDX_BW = tuple(int(x) for x in os.environ.get("NC95_MOE_IDX_BW", "24,32").split(","))  # indexed in0_block_w (w1, w2)
+# indexed calls (<= 16 rows): the router tail (sigmoid .. renorm x scale) and the slot glue (ids, slot weights) as one
+# program (tt/fused/moe_route, N6a); 0 = the composed ops
+ROUTE_FUSED = os.environ.get("NC95_MOE_ROUTE_FUSED", "1") != "0"
 
 
 def _sparse_cfg(m, n, in0_block_w=1):
@@ -85,6 +88,12 @@ class MoELayer:
         # indexed mode requires a sparsity operand but does not read it; allocated here (before any trace capture)
         self._spd = ttnn.from_torch(torch.ones(1, 1, 1, self.E, dtype=torch.bfloat16), dtype=ttnn.bfloat16,
                                     layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
+        if ROUTE_FUSED:
+            from models.demos.blackhole.nc95.tt.fused import moe_route
+
+            self._route_fused = moe_route
+            self.bias_rep = moe_route.replicate_rows(ck.f32(prefix + "router_biases"), mesh)
+            self.card_off_u = moe_route.card_offsets(mesh, tp, self.E)
 
     def route(self, xs, want_idx=False):
         """Dense routing weights [1, 1, T, 512] fp32 (zeros off the top-10); with want_idx also the top-10 expert ids
@@ -100,6 +109,13 @@ class MoELayer:
         w = ttnn.multiply(w, ttnn.reciprocal(ops.sum_last(w)))
         w = ttnn.multiply(w, self.scale)
         return (w, idx) if want_idx else w
+
+    def route_slots(self, xs):
+        """route() + experts_indexed's slot glue in one program (indexed calls, <= 16 rows): (dense weights, local
+        expert ids uint16 [1, 1, 1, k*T], slot weights fp32 [1, 1, k*T, 1])."""
+        ops = self.ops
+        logits = ttnn.matmul(ops.bf16(xs), self.gate, dtype=ttnn.float32, memory_config=DRAM, compute_kernel_config=ops.ck["hifi4"])
+        return self._route_fused.run(logits, self.bias_rep, self.card_off_u, k=self.k, e_local=self.E, scale=self.scale)
 
     def experts(self, lat, rl):
         """lat bf16 [1, 1, c, 768], rl fp32 [1, 1, c, E_local] -> fp32 [1, 1, c, 768] (this card's experts)."""
@@ -159,12 +175,8 @@ class MoELayer:
         Returns fp32 [1, 1, c, 768] (this card's experts). Same products as experts(); the expert sum is a slot sum."""
         ops = self.ops
         c = int(tuple(lat.shape)[-2])
-        k, E, H, L = self.k, self.E, self.d.expert_hidden, self.d.latent
+        k, E = self.k, self.E
         S = k * c
-        key = ("idx", c, IDX_BW)
-        if key not in self.cfg:
-            self.cfg[key] = (_sparse_cfg(1, H, IDX_BW[0]), _sparse_cfg(1, L, IDX_BW[1]))
-        c1, c2 = self.cfg[key]
         gid = ttnn.reshape(ttnn.typecast(idx, ttnn.float32), (1, 1, S, 1))  # global id per slot
         loc = ttnn.subtract(gid, self.card_off)
         valid = ttnn.multiply(ttnn.ge(loc, 0.0), ttnn.lt(loc, float(E)))
@@ -173,6 +185,18 @@ class MoELayer:
         rrep = routing if c == 1 else ttnn.repeat_interleave(routing, k, dim=2)  # [1, 1, S, 512]
         w = ops.sum_last(ttnn.multiply(ttnn.eq(self.ar_all, gid), rrep))  # routing weight of the slot's expert
         w = ttnn.multiply(w, valid)  # [1, 1, S, 1]
+        return self.experts_slots(lat, ids, w)
+
+    def experts_slots(self, lat, ids, w):
+        """experts_indexed after the slot glue: ids uint16 row-major [1, 1, 1, S] (local ids), w fp32 [1, 1, S, 1]."""
+        ops = self.ops
+        c = int(tuple(lat.shape)[-2])
+        k, H, L = self.k, self.d.expert_hidden, self.d.latent
+        S = k * c
+        key = ("idx", c, IDX_BW)
+        if key not in self.cfg:
+            self.cfg[key] = (_sparse_cfg(1, H, IDX_BW[0]), _sparse_cfg(1, L, IDX_BW[1]))
+        c1, c2 = self.cfg[key]
         if not IDX_FLAT:
             w = ttnn.reshape(w, (1, S, 1, 1))
         if c == 1:
@@ -291,6 +315,11 @@ class MoELayer:
         ops = self.ops
         T = int(tuple(xs.shape)[-2])
         if T < INDEXED_ROWS and T * self.k <= self.E:  # indexed mode: at most E ids per call
+            if ROUTE_FUSED and T <= 16:
+                routing, ids, w = self.route_slots(xs)
+                lat = ops.linear(xs, self.down)
+                acc = ops.all_reduce(self.experts_slots(lat, ids, w))
+                return self._tail(acc, xf, routing, return_routing)
             routing, idx = self.route(xs, want_idx=True)
             lat = ops.linear(xs, self.down)
             acc = ops.all_reduce(self.experts_indexed(lat, routing, idx))

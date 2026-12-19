@@ -4,7 +4,7 @@
 // nc95 indexed experts, writer.
 //   A role: per hidden column, row t(s) of each valid slot's h tile -> row s%32 of compact tile s/32; the relu^2'd
 //           compact column -> k slot (n % KQ) of cb_h on the LT B cores of quarter n / KQ (+ their sem_h).
-//   B role: row s%32 of each valid slot's partial o -> row t of P_j (j = s % KK, t = s / KK; rows of slots off this
+//   B role: waits for this core's k quarter of the compact h (cb_h, sem_h); row s%32 of each valid slot's partial o -> row t of P_j (j = s % KK, t = s / KK; rows of slots off this
 //           card zero); then the weighted partial to the owner's cb_rcv slot q-1 (+ sem_p), or (owner) the output.
 // Compile-time args: 0 T, 1 KK, 2 LT, 3 KQ, 4 Q, 5 CT; TensorAccessorArgs of the output.
 // Runtime args: out address; is_a, n0, nA; m, q; sem_h, sem_p; owner NoC (4); then LT destination NoCs (4 each):
@@ -85,7 +85,15 @@ void kernel_main() {
         }
     }
 
-    // B role: P_j rows t < T (zero off this card), then each valid slot's partial row
+    // B role: the KQ compact h columns of this core's quarter (the A cores' writes, one semaphore increment each)
+    CircularBuffer(cb_h).reserve_back(KQ * CT);
+    {
+        volatile tt_l1_ptr uint32_t* sp = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_h));
+        noc_semaphore_wait(sp, KQ);
+        noc_semaphore_set(sp, 0);
+    }
+    CircularBuffer(cb_h).push_back(KQ * CT);
+    // P_j rows t < T (zero off this card), then each valid slot's partial row
     CircularBuffer(cb_p).reserve_back(KK);
     CoreLocalMem<volatile uint32_t> p(CircularBuffer(cb_p).get_write_ptr());
     for (uint32_t j = 0; j < KK; ++j) {

@@ -4,12 +4,11 @@
 // nc95 indexed experts, reader. Slot list: valid slots = nonzero slot weight (the route's weights are > 0 on this
 // card, 0 off it); their local expert ids from the ids page. Then:
 //   A role (hidden columns n0..n0+nA-1): the latent rows, then per column and valid slot its 24 w1 tiles
-//   B role (output column m, k quarter q): waits for the KQ compact h columns of its quarter (written by the A cores,
-//           one semaphore increment each), then per valid slot its KQ w2 tiles; the owner (q = 0) also waits for the
-//           other quarters' partials.
+//   B role (output column m, k quarter q): per valid slot its KQ w2 tiles (not waiting for h: the writer receives
+//           it); the owner (q = 0) then waits for the other quarters' partials.
 // Compile-time args: 0 T, 1 KK, 2 LT, 3 HT, 4 KQ, 5 Q, 6 CT, 7 WST, 8 ids bytes, 9 lat face bytes;
 // TensorAccessorArgs of lat, w1, w2, ids, ws.
-// Runtime args: lat, w1, w2, ids, ws addresses; is_a, n0, nA; m, q; sem_h, sem_p.
+// Runtime args: lat, w1, w2, ids, ws addresses; is_a, n0, nA; m, q; sem_h (unused here), sem_p.
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/circular_buffer.h"
@@ -129,14 +128,7 @@ void kernel_main() {
         }
     }
 
-    // B role
-    CircularBuffer(cb_h).reserve_back(KQ * CT);
-    {
-        volatile tt_l1_ptr uint32_t* sp = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_h));
-        noc_semaphore_wait(sp, KQ);
-        noc_semaphore_set(sp, 0);
-    }
-    CircularBuffer(cb_h).push_back(KQ * CT);
+    // B role (the writer receives the compact h; the w2 reads run ahead of it, up to cb_w2's depth)
     for (uint32_t v = 0; v < nv; ++v) {
         CircularBuffer(cb_w2).reserve_back(KQ);
         const uint32_t wl = CircularBuffer(cb_w2).get_write_ptr();

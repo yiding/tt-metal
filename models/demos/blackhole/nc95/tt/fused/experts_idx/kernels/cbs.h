@@ -8,12 +8,12 @@
 
 namespace xidx {
 constexpr uint32_t cb_lat = 0;    // bf16 [LT]: the latent rows (rows 0..T-1 read; other rows unused)
-constexpr uint32_t cb_w1 = 1;     // bfp4 [2 LT]: one slot's w1 column (k = 0..LT-1)
+constexpr uint32_t cb_w1 = 1;     // bfp4 [W1_SLOTS LT]: per slot its w1 column (k = 0..LT-1)
 constexpr uint32_t cb_hs = 2;     // bf16 [2]: one slot's h tile (row t(s) used)
 constexpr uint32_t cb_hc = 3;     // bf16 [CT]: compact h column (row s%32 of tile s/32 = slot s), writer-built
 constexpr uint32_t cb_hr = 4;     // bf16 [CT]: relu^2 of the compact column (to the B cores)
 constexpr uint32_t cb_h = 5;      // bf16 [KQ CT]: this B core's k quarter of the compact h (written by the A cores)
-constexpr uint32_t cb_w2 = 6;     // bfp4 [2 KQ]: one slot's w2 column quarter
+constexpr uint32_t cb_w2 = 6;     // bfp4 [W2_SLOTS KQ]: per slot its w2 column quarter
 constexpr uint32_t cb_os = 7;     // fp32 [2]: one slot's partial o tile (row s%32 used)
 constexpr uint32_t cb_p = 8;      // fp32 [KK] copy: P_j row t = slot t*KK + j's partial o (0 off this card)
 constexpr uint32_t cb_w = 9;      // fp32 [KK] copy: W_j row t = ws[t*KK + j] on every column

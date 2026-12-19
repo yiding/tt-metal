@@ -32,6 +32,8 @@ BF16, FP32, BF4, U32 = ttnn.bfloat16, ttnn.float32, ttnn.bfloat4_b, ttnn.uint32
 Q = int(os.environ.get("NC95_XIDX_Q", "4"))  # k quarters of the second product (B cores = LT * Q)
 NA_COLS = int(os.environ.get("NC95_XIDX_NA", "2"))  # hidden columns per A core
 MAX_ROWS = 8
+W1_SLOTS = int(os.environ.get("NC95_XIDX_W1_SLOTS", "4"))  # cb_w1 depth in slots (w1 column reads ahead of compute)
+W2_SLOTS = int(os.environ.get("NC95_XIDX_W2_SLOTS", "6"))  # cb_w2 depth in slots (w2 reads run ahead of h)
 
 
 def f32bits(v: float) -> int:
@@ -87,8 +89,8 @@ def run(lat, ids, ws, w1, w2, k: int, clamp: float, q_split: int | None = None, 
     writer = fp.writer_kernel(WRITER, crs, w_cta, w_rt)
     compute = fp.compute_kernel(COMPUTE, crs, c_cta, c_rt, fp32_dest=True, unpack_to_dest_fp32=(8, 9, 11))
     tb = fp.TILE_BYTES
-    table = ((0, BF16, LT), (1, BF4, 2 * LT), (2, BF16, 2), (3, BF16, 2 * CT), (4, BF16, 2 * CT), (5, BF16, KQ * CT),
-             (6, BF4, 2 * KQ), (7, FP32, 2), (8, FP32, k), (9, FP32, k), (10, FP32, 1), (11, FP32, max(Qs - 1, 1)),
+    table = ((0, BF16, LT), (1, BF4, W1_SLOTS * LT), (2, BF16, 2), (3, BF16, 2 * CT), (4, BF16, 2 * CT), (5, BF16, KQ * CT),
+             (6, BF4, W2_SLOTS * KQ), (7, FP32, 2), (8, FP32, k), (9, FP32, k), (10, FP32, 1), (11, FP32, max(Qs - 1, 1)),
              (12, FP32, 1), (13, U32, 1), (14, U32, 1), (15, FP32, WST))
     cbs = [fp.cb_descriptor(i, dt, tb[dt], n, crs) for i, dt, n in table]
     sems = [fp.semaphore_descriptor(0, crs), fp.semaphore_descriptor(1, crs)]

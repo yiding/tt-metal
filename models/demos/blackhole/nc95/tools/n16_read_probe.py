@@ -14,6 +14,7 @@ with the data discarded. Patterns:
                layout ttnn.to_memory_config gives), R cores per bank next to it, each its 16/R columns: 24 runs of
                16/R tiles at a 16-tile stride per slot
   dsc_r<R>     the same bank split but each core's columns contiguous in the bank (24 x 16/R tiles in one run per slot)
+  ..._runs<N>  (dsc) the core's run as N consecutive reads (e.g. r8 runs2 = 13.8 KB reads: one column of 24 tiles)
   ..._split    half of the slots on the writer RISC (NoC1)
   ..._bar<B>   barrier every B columns (mode 0) / runs (mode 1) instead of the default
 
@@ -41,7 +42,8 @@ def main():
     ap.add_argument("--patterns", nargs="*", default=[
         "base", "cur", "cur_deep", "cur_split", "colmaj", "colmaj_deep",
         "ds_r1", "ds_r2", "ds_r4", "ds_r8", "ds_r2_split", "ds_r4_split",
-        "dsc_r1", "dsc_r2", "dsc_r4", "dsc_r8", "dsc_r4_split", "dsc_r8_split"])
+        "dsc_r1", "dsc_r2", "dsc_r4", "dsc_r8", "dsc_r4_split", "dsc_r8_split", "dsc_r8_runs2",
+        "dsc_r8_runs2_split", "dsc_r8_runs4", "dsc_r4_runs4"])
     ap.add_argument("--reps", type=int, default=20)
     ap.add_argument("--replays", type=int, default=5)
     ap.add_argument("--seed", type=int, default=0)
@@ -109,7 +111,8 @@ def main():
             if name == "ds":
                 named.update(mode=1, runs=LT, run_bytes=cols * BF4_TILE, stride_bytes=bank_cols * BF4_TILE)
             else:
-                named.update(mode=1, runs=1, run_bytes=LT * cols * BF4_TILE, stride_bytes=0)
+                nr = next((int(f[4:]) for f in flags if f.startswith("runs")), 1)  # the core's run in nr pieces
+                named.update(mode=1, runs=nr, run_bytes=LT * cols * BF4_TILE // nr, stride_bytes=LT * cols * BF4_TILE // nr)
             named["bar"] = bar or (named["runs"] if not deep else named["runs"] * slots)
             for b, cs in enumerate(bank_cores(rr)):
                 for j, c in enumerate(cs):

@@ -7,7 +7,7 @@
     idx = ttnn.experimental.topk_large_indices(scores, k=2048, valid_length_tensor=bound, num_row_splits=...)
     kg, vg, mask = gather(idx, k_cache, v_cache)               # one program (K on one RISC, V on the other)
 
-`score`: for every key below the live bound B = min(Sp, max(2048, ceil32(max row position + 1))) the fp32 indexer
+`score`: for every key below the live bound B = min(Sp, max(2048, ceil_Q(max row position + 1))), Q = BOUND_Q the fp32 indexer
 score sum_h relu(q_h . k_s) * w_h (q k^T on the matrix engine with bf16 inputs into fp32 Dest at HiFi4, relu, weights
 and the head sum on the SFPU in fp32), written bf16 (round to nearest even) row-major [1, 1, R, Sp]; keys past a
 row's position are -inf. B is also written as the uint32 top-k search length. Work follows B, not the bucket Sp.
@@ -22,6 +22,8 @@ the lowest index).
 
 from __future__ import annotations
 
+import os
+
 import ttnn
 
 from models.demos.blackhole.nc95.tt import fused as F
@@ -30,6 +32,13 @@ NAME = "dsa_select"
 TOPK = 2048
 KB = 4  # key tiles per compute batch
 MIN_TILES = 4  # key tiles per active core at least
+# Rounding quantum of the top-k search length B (N6b): 2048 = whole top-k chunks, so decode and verify rows see the same
+# B (and the same tie order) except across a 2048 boundary; 32 = the N5b rule (B = ceil32).
+BOUND_Q = int(os.environ.get("NC95_DSA_BOUND_Q", "32"))
+# Fixed top-k search width (N6b, default on): the score tensor is ceil2048(Sp) wide and the top-k searches all of it
+# (columns past the live bound are -inf), so a decode row and the same row in a verify get the same search length and
+# the same order of tied keys (the order changes the attention's summation order). 0 = the live bound (N5b).
+FIXED_W = os.environ.get("NC95_DSA_FIXED_W", "1") != "0"
 ROWS_MAX = 16
 CB_Q, CB_K, CB_W, CB_RAW, CB_S, CB_META_C, CB_META_W, CB_SCRATCH, CB_STAGE = range(9)
 CB_G = 0
@@ -39,25 +48,27 @@ _DEBUG = []  # tests: [("SCORE_DEBUG", "1" raw head 0 | "2" w tile 0 | "3" relu(
 def score(qi, wts, ik, pos_f, Sp: int, cores: int | None = None):
     """qi bf16 TILE [1, 1, R, 512]; wts fp32 TILE [1, 1, R, 4] (scaled head weights); ik bf16 TILE [1, 1, Smax, 128];
     pos_f fp32 TILE [1, 1, R, 1] (row positions); Sp: key bucket (multiple of 32, >= 2048, <= Smax).
-    Returns (scores bf16 ROW_MAJOR [1, 1, R, Sp], bound uint32 ROW_MAJOR [1, 1, 1, 1])."""
+    Returns (scores bf16 ROW_MAJOR [1, 1, R, W], search length uint32 ROW_MAJOR [1, 1, 1, 1]); W = ceil2048(Sp) and
+    the search length = W with FIXED_W (columns past the live bound -inf), else W = Sp and the live bound."""
     mesh = qi.device()
     R = int(tuple(qi.shape)[-2])
     assert 1 <= R <= ROWS_MAX and Sp % 32 == 0 and Sp >= TOPK, (R, Sp)
     assert tuple(qi.shape)[-1] == 512 and tuple(ik.shape)[-1] == 128 and int(tuple(ik.shape)[-2]) >= Sp
     f32out = ("SCORE_F32OUT", "1") in _DEBUG
-    out = F.allocate((1, 1, R, Sp), ttnn.float32 if f32out else ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, mesh)
+    W = -(-Sp // TOPK) * TOPK if FIXED_W and not f32out else Sp
+    out = F.allocate((1, 1, R, W), ttnn.float32 if f32out else ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, mesh)
     bound = F.allocate((1, 1, 1, 1), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, mesh)
     work = F.grid_cores(mesh, cores)
     crs = F.core_ranges(work, mesh)
     n = len(work)
-    named_r = {"rows": R, "sp_tiles": Sp // 32, "kb": KB, "topk": TOPK, "min_tiles": MIN_TILES}
+    named_r = {"rows": R, "sp_tiles": Sp // 32, "kb": KB, "topk": TOPK, "min_tiles": MIN_TILES, "bound_q": BOUND_Q}
     rd = F.reader(F.kernel_source(NAME, "score_reader.cpp"), crs,
                   F.accessor_args(qi) + F.accessor_args(ik) + F.accessor_args(wts) + F.accessor_args(pos_f),
                   [(w.core, [qi.buffer_address(), ik.buffer_address(), wts.buffer_address(), pos_f.buffer_address(),
                              w.index, n]) for w in work], named=named_r)
     wr = F.writer(F.kernel_source(NAME, "score_writer.cpp"), crs, F.accessor_args(out) + F.accessor_args(bound),
-                  [(w.core, [out.buffer_address(), bound.buffer_address(), w.index]) for w in work],
-                  named={"rows": R, "kb": KB}, defines=_DEBUG)
+                  [(w.core, [out.buffer_address(), bound.buffer_address(), w.index, n]) for w in work],
+                  named={"rows": R, "kb": KB, "w_tiles": W // 32 if FIXED_W and not f32out else 0}, defines=_DEBUG)
     cp = F.compute(F.kernel_source(NAME, "score_compute.cpp"), crs, named={"kb": KB}, fp32_dest=True, defines=_DEBUG,
                    unpack_to_dest_fp32=(CB_RAW, CB_W), full_sync=True)
     bf, f32, u32 = ttnn.bfloat16, ttnn.float32, ttnn.uint32

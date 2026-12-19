@@ -13,7 +13,7 @@ Inputs (per card, H heads, C = H*(128 + 3*128 + 3*64) conv channels):
   S      fp32 [1, H, 128, 64]         state S^T (dk rows, dv columns), updated in place
 Outputs: out bf16 [1, 1, rows, 64H] (the gated RMS norm, wo's input); with `snap` / `hist` (a verify): snap fp32
 [R >= rows, H, 128, 64] (state after each row) and hist bf16 [1, 1, R + 3, C] (rows 0..rows+2 = window | rows).
-One value head per core (compute.cpp has the math).
+One value head per core, or (N19, NC95_GDP_DVS=2, default) per two cores, one dv tile each (compute.cpp has the math).
 """
 
 from __future__ import annotations
@@ -28,25 +28,30 @@ KDIR = "models/demos/blackhole/nc95/tt/fused/gdp_step/kernels"
 READER, COMPUTE, WRITER = (f"{KDIR}/{n}.cpp" for n in ("reader", "compute", "writer"))
 BF16, FP32 = ttnn.bfloat16, ttnn.float32
 MAX_ROWS = 8
+# N19: each head's dv tiles over DVS cores (kernels/cbs.h Split; 1 = one core per head, 2 = one dv tile per core);
+# bitwise either way. GDP_DEBUG diagnostics need 1.
+DVS = int(os.environ.get("NC95_GDP_DVS", "2"))
 
 
-def cb_table(rows: int, dbt: int):
-    """(index, dtype, pages) of every CB (kernels/cbs.h)."""
+def cb_table(rows: int, dbt: int, dvs: int = 1):
+    """(index, dtype, pages) of every CB (kernels/cbs.h) for a dv split of dvs cores per head."""
+    dvl = 2 // dvs
+    ct, stl = 16 + 3 * dvl, 4 * dvl
     return (
-        (0, BF16, 22),  # P
-        (1, BF16, 66),  # SLOT
-        (2, BF16, 88),  # TAP
-        (3, BF16, 2),  # Z
+        (0, BF16, ct),  # P
+        (1, BF16, 3 * ct),  # SLOT
+        (2, BF16, 4 * ct),  # TAP
+        (3, BF16, dvl),  # Z
         (4, BF16, dbt),  # DB
         (5, FP32, 2),  # GC
-        (6, FP32, 2),  # W
-        (7, FP32, 8),  # STATE
+        (6, FP32, dvl),  # W
+        (7, FP32, stl),  # STATE
         (8, BF16, rows),  # MASK
         (9, FP32, 1),  # ONE
-        (10, BF16, 22),  # X3
+        (10, BF16, ct),  # X3
         (11, FP32, 4),  # QC
         (12, FP32, 12),  # KC
-        (13, FP32, 6),  # V
+        (13, FP32, 3 * dvl),  # V
         (14, FP32, 1),  # SQH
         (15, FP32, 1),  # SQL
         (16, BF16, 1),  # ZERO
@@ -58,20 +63,20 @@ def cb_table(rows: int, dbt: int):
         (23, FP32, 12),  # KTH
         (24, FP32, 12),  # KTL
         (25, FP32, 1 + dbt),  # GALL
-        (26, FP32, 8),  # SA
-        (27, FP32, 8),  # SB
-        (28, FP32, 8),  # SH
-        (29, FP32, 8),  # SL
-        (30, FP32, 2),  # VREAD
-        (31, FP32, 2),  # DH
-        (32, FP32, 2),  # DL
-        (33, FP32, 4),  # OACC
-        (34, FP32, 2),  # G
-        (35, FP32, 2),  # WF
-        (36, FP32, 16),  # OUTS
-        (37, BF16, 2),  # OUT
-        (38, BF16, 22),  # WSCR
-    )
+        (26, FP32, stl),  # SA
+        (27, FP32, stl),  # SB
+        (28, FP32, stl),  # SH
+        (29, FP32, stl),  # SL
+        (30, FP32, dvl),  # VREAD
+        (31, FP32, dvl),  # DH
+        (32, FP32, dvl),  # DL
+        (33, FP32, 2 * dvl),  # OACC
+        (34, FP32, 2),  # G (both halves' g tiles)
+        (35, FP32, dvl),  # WF
+        (36, FP32, 2 * stl),  # OUTS
+        (37, BF16, dvl),  # OUT
+        (38, BF16, ct),  # WSCR
+    ) + (((40, FP32, dvl),) if dvs == 2 else ())  # GX
 
 
 # CBs unpacked to DST as exact fp32 by copy_tile (never FPU operands)
@@ -108,16 +113,18 @@ def run(P, db, win, taps, gc, o_norm, S, *, heads: int, rows: int, snap=None, hi
     assert int(tuple(P.shape)[-2]) == B * rows, (P.shape, B, rows)
     if out is None:
         out = fp.allocate([1, 1, B * rows, H * dv], BF16, ttnn.TILE_LAYOUT, mesh)
-    cores = cores_for(B * H)
+    debug = os.environ.get("NC95_GDP_DEBUG") == "1"
+    dvs = 1 if debug else DVS
+    cores = cores_for(B * H * dvs)
     crs = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cores])
 
     def cols(h):
         return h * 4, nq // 32 + h * 12, (nq + nk) // 32 + h * 6, C // 32 + h * 2
 
-    r_cta = [rows, dbt, H]
+    r_cta = [rows, dbt, H, dvs]
     for t in (P, wins[0], *taps, db, gc, o_norm, Ss[0]):
         r_cta += fp.accessor_args(t)
-    w_cta = [rows, H, int(verify)]
+    w_cta = [rows, H, int(verify), dvs]
     for t in (wins[0], Ss[0], snaps[0], hists[0], out):
         w_cta += fp.accessor_args(t)
 
@@ -129,31 +136,39 @@ def run(P, db, win, taps, gc, o_norm, S, *, heads: int, rows: int, snap=None, hi
         return [wins[l].buffer_address(), Ss[l].buffer_address(), snaps[l].buffer_address(), hists[l].buffer_address(),
                 out.buffer_address()]
 
-    lh = [(i // H, i % H) for i in range(B * H)]  # core i: (lane, head)
+    # core i: (lane, head, dv half), i = (lane * H + head) * dvs + half
+    lhd = [(i // (H * dvs), (i // dvs) % H, i % dvs) for i in range(B * H * dvs)]
     defines = [("INP_FLOAT32", "1")]
     if os.environ.get("NC95_GDP_SPLIT_MASK"):
         defines.append(("GDP_SPLIT_MASK", os.environ["NC95_GDP_SPLIT_MASK"]))
-    if os.environ.get("NC95_GDP_DEBUG") == "1":
+    if debug:
         defines.append(("GDP_DEBUG", "1"))
-    reader = fp.reader_kernel(READER, crs, r_cta, [(c, [*r_addr(l), h, *cols(h), l * rows]) for (l, h), c in zip(lh, cores)],
-                              defines)
-    if B > 1:
+    reader = fp.reader_kernel(READER, crs, r_cta,
+                              [(c, [*r_addr(l), h, *cols(h), l * rows, d]) for (l, h, d), c in zip(lhd, cores)], defines)
+    noc = None
+    if B > 1 or dvs > 1:
         from models.demos.blackhole.nc95.tt.fused import resid
 
         noc = resid.noc_coords(mesh)
-        dest = [noc[(cores[h].x, cores[h].y)] for h in range(H)]  # each head's lane-0 core
-    else:
-        dest = [(0, 0, 0, 0)] * H
-    writer = fp.writer_kernel(WRITER, crs, w_cta,
-                              [(c, [*w_addr(l), h, *cols(h)[:3], l * rows, B, *dest[h]]) for (l, h), c in zip(lh, cores)],
-                              defines)
-    compute = fp.compute_kernel(COMPUTE, crs, [rows, dbt, H], [(c, [h]) for (l, h), c in zip(lh, cores)], defines=defines,
-                                fp32_dest=True, unpack_to_dest_fp32=FP32_COPY_CBS)
-    cbs = [fp.cb_descriptor(i, dt, fp.TILE_BYTES[dt], n, crs) for i, dt, n in cb_table(rows, dbt)]
+
+    def xy(l, h, d):  # (noc0 x, y, noc1 x, y) of core (lane, head, half)
+        c = cores[(l * H + h) * dvs + d]
+        return noc[(c.x, c.y)]
+
+    zero4 = (0, 0, 0, 0)
+    writer = fp.writer_kernel(
+        WRITER, crs, w_cta,
+        [(c, [*w_addr(l), h, *cols(h)[:3], l * rows, B, *(xy(0, h, d) if B > 1 else zero4), d,
+              *(xy(l, h, 1 - d) if dvs > 1 else zero4)]) for (l, h, d), c in zip(lhd, cores)],
+        defines)
+    compute = fp.compute_kernel(COMPUTE, crs, [rows, dbt, H, dvs], [(c, [h, d]) for (l, h, d), c in zip(lhd, cores)],
+                                defines=defines, fp32_dest=True, unpack_to_dest_fp32=FP32_COPY_CBS)
+    cbs = [fp.cb_descriptor(i, dt, fp.TILE_BYTES[dt], n, crs) for i, dt, n in cb_table(rows, dbt, dvs)]
     sems = []
     if B > 1:  # lanes mode: the lane-0 cores' receive buffer for the other lanes' output rows + its arrival count
-        cbs.append(fp.cb_descriptor(39, BF16, fp.TILE_BYTES[BF16], 2, crs))
-        sems.append(fp.semaphore_descriptor(0, crs))
+        cbs.append(fp.cb_descriptor(39, BF16, fp.TILE_BYTES[BF16], 2 // dvs, crs))
+    if B > 1 or dvs > 1:  # semaphore 0: lanes arrivals; semaphore 1: the dv halves' g hand-off
+        sems += [fp.semaphore_descriptor(i, crs) for i in (0, 1)]
     desc = fp.program_descriptor([reader, writer, compute], cbs, sems)
     io = [P, db, *wins, *taps, gc, o_norm, *Ss] + ([*snaps, *hists] if verify else []) + [out]
     fp.run_program(io, desc)

@@ -51,8 +51,32 @@ constexpr uint32_t cb_outs = 36;    // fp32 [16]: state after each row
 constexpr uint32_t cb_out = 37;     // bf16 [2]: gated-norm output
 // writer internal
 constexpr uint32_t cb_wscr = 38;    // bf16 [22]: new window tiles
-constexpr uint32_t cb_rx = 39;      // bf16 [2] (N13 lanes mode only): the other lanes' output rows (lane-0 cores)
+constexpr uint32_t cb_rx = 39;      // bf16 [dvl] (N13 lanes mode only): the other lanes' output rows (lane-0 cores)
+// compute -> writer (N19 dv split only)
+constexpr uint32_t cb_gx = 40;      // fp32 [dvl]: this core's g = o * silu(z) tile(s), handed to both cores' cb_g
 
 constexpr uint32_t conv_tiles = 22, q_tiles = 4, k_tiles = 12, v_tiles = 6, head_tiles = 4, dv_tiles = 2;
 constexpr uint32_t state_tiles = head_tiles * dv_tiles;  // 8: S^T (dk rows, dv columns), tile (kt, vt) at kt*2 + vt
+
+// N19 dv split (compile-time arg 3 of every kernel, `dvs` 1 or 2): a head's dv tiles over dvs cores, core half d owns
+// dv tiles d*dvl .. d*dvl+dvl-1. The delta rule is column-independent over dv (k S^T, delta and k^T delta per dv
+// column, the dk sums inside one core in the B=1 order), so each half computes its columns bitwise; only the gated
+// RMS norm needs both halves' g tiles (exchanged L1 to L1, summed in tile order 0, 1 on both cores).
+template <uint32_t dvs>
+struct Split {
+    static_assert(dvs == 1 || dvs == 2, "dv split 1 or 2");
+    static constexpr uint32_t dvl = dv_tiles / dvs;                     // dv tiles per core
+    static constexpr uint32_t vl = 3 * dvl;                             // v tiles per core (householder-major)
+    static constexpr uint32_t ct = q_tiles + k_tiles + vl;              // conv column tiles per core
+    static constexpr uint32_t stl = head_tiles * dvl;                   // state tiles per core: (kt, jl) at kt*dvl + jl
+    // global column tile of local conv tile g (q0, k0, v0: the head's first q / k / v tiles; d: the half)
+    static constexpr uint32_t col(uint32_t g, uint32_t q0, uint32_t k0, uint32_t v0, uint32_t d) {
+        return g < q_tiles ? q0 + g
+                           : (g < q_tiles + k_tiles ? k0 + g - q_tiles
+                                                    : v0 + ((g - q_tiles - k_tiles) / dvl) * dv_tiles + d * dvl +
+                                                          (g - q_tiles - k_tiles) % dvl);
+    }
+    // global state tile (within the head) of local state tile t
+    static constexpr uint32_t state_tile(uint32_t t, uint32_t d) { return (t / dvl) * dv_tiles + d * dvl + t % dvl; }
+};
 }  // namespace gdp

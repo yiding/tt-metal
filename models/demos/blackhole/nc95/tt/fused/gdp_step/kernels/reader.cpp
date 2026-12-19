@@ -9,10 +9,10 @@
 // producer left, non-finite values included) are zeroed first, so every row >= `rows` of the conv, the norms and
 // delta is exactly 0: the state update k^T delta contracts over all 32 tile rows, and a 0-mask times a non-finite
 // padding value would be NaN.
-// Compile-time args: 0 rows, 1 dbt, 2 heads; TensorAccessorArgs of P, window, tap0..3, db, gc, o_norm, state.
+// Compile-time args: 0 rows, 1 dbt, 2 heads, 3 dvs (N19 dv split, cbs.h Split); TensorAccessorArgs of P, window, tap0..3, db, gc, o_norm, state.
 // Runtime args: addresses of P, window, tap0..3, db, gc, o_norm, state; head; q, k, v, z first column tiles of the head;
 // row0 (N13 lanes mode: this core's lane reads P / db rows row0..row0+rows-1, moved to rows 0..rows-1 in L1 before any
-// use; 0 = B=1, no move).
+// use; 0 = B=1, no move); d (N19: the dv half; its v / z / o_norm / state tiles only).
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/circular_buffer.h"
@@ -26,6 +26,8 @@ namespace {
 constexpr uint32_t rows = get_compile_time_arg_val(0);
 constexpr uint32_t dbt = get_compile_time_arg_val(1);
 constexpr uint32_t heads = get_compile_time_arg_val(2);
+using SP = Split<get_compile_time_arg_val(3)>;  // N19 dv split
+constexpr uint32_t ct = SP::ct, dvl = SP::dvl, stl = SP::stl;
 static_assert(rows + 3 <= face_rows, "X3 inside the top faces");
 // lanes mode: row0 + rows <= 16 (the lanes' rows inside the top faces; checked on the host)
 }  // namespace
@@ -48,8 +50,9 @@ void kernel_main() {
     const uint32_t v0 = get_arg_val<uint32_t>(a++);
     const uint32_t z0 = get_arg_val<uint32_t>(a++);
     const uint32_t row0 = get_arg_val<uint32_t>(a++);
+    const uint32_t d = get_arg_val<uint32_t>(a++);  // dv half
 
-    constexpr auto p_args = TensorAccessorArgs<3>();
+    constexpr auto p_args = TensorAccessorArgs<4>();
     constexpr auto win_args = TensorAccessorArgs<p_args.next_compile_time_args_offset()>();
     constexpr auto t0_args = TensorAccessorArgs<win_args.next_compile_time_args_offset()>();
     constexpr auto t1_args = TensorAccessorArgs<t0_args.next_compile_time_args_offset()>();
@@ -84,19 +87,19 @@ void kernel_main() {
         }
     }
     // conv inputs of every column tile
-    CircularBuffer(cb_p).reserve_back(conv_tiles);
-    CircularBuffer(cb_x3).reserve_back(conv_tiles);
-    CircularBuffer(cb_tap).reserve_back(4 * conv_tiles);
-    CircularBuffer(cb_slot).reserve_back(3 * conv_tiles);
+    CircularBuffer(cb_p).reserve_back(ct);
+    CircularBuffer(cb_x3).reserve_back(ct);
+    CircularBuffer(cb_tap).reserve_back(4 * ct);
+    CircularBuffer(cb_slot).reserve_back(3 * ct);
     const uint32_t p_l1 = CircularBuffer(cb_p).get_write_ptr();
     const uint32_t x3_l1 = CircularBuffer(cb_x3).get_write_ptr();
     const uint32_t tap_l1 = CircularBuffer(cb_tap).get_write_ptr();
     const uint32_t slot_l1 = CircularBuffer(cb_slot).get_write_ptr();
-    uint32_t col[conv_tiles];
-    for (uint32_t g = 0; g < conv_tiles; ++g) {
-        col[g] = g < q_tiles ? q0 + g : (g < q_tiles + k_tiles ? k0 + g - q_tiles : v0 + g - q_tiles - k_tiles);
+    uint32_t col[ct];
+    for (uint32_t g = 0; g < ct; ++g) {
+        col[g] = SP::col(g, q0, k0, v0, d);
     }
-    for (uint32_t g = 0; g < conv_tiles; ++g) {
+    for (uint32_t g = 0; g < ct; ++g) {
         noc_async_read(P.get_noc_addr(col[g]), p_l1 + g * bf16_tile_bytes, bf16_tile_bytes);
         noc_async_read(W.get_noc_addr(col[g]), x3_l1 + g * bf16_tile_bytes, bf16_tile_bytes);
         const uint32_t tb = tap_l1 + 4 * g * bf16_tile_bytes;
@@ -108,21 +111,22 @@ void kernel_main() {
             noc_async_read(T3.get_noc_addr(col[g], off), tb + 3 * bf16_tile_bytes + off, 64);
         }
     }
-    CircularBuffer(cb_state).reserve_back(state_tiles);
+    CircularBuffer(cb_state).reserve_back(stl);
     {
         const uint32_t l1 = CircularBuffer(cb_state).get_write_ptr();
-        for (uint32_t t = 0; t < state_tiles; ++t) {
-            noc_async_read(S.get_noc_addr(head * state_tiles + t), l1 + t * fp32_tile_bytes, fp32_tile_bytes);
+        for (uint32_t t = 0; t < stl; ++t) {
+            noc_async_read(S.get_noc_addr(head * state_tiles + SP::state_tile(t, d)), l1 + t * fp32_tile_bytes,
+                           fp32_tile_bytes);
         }
     }
-    CircularBuffer(cb_z).reserve_back(dv_tiles);
-    CircularBuffer(cb_w).reserve_back(dv_tiles);
+    CircularBuffer(cb_z).reserve_back(dvl);
+    CircularBuffer(cb_w).reserve_back(dvl);
     {
         const uint32_t zl = CircularBuffer(cb_z).get_write_ptr();
         const uint32_t wl = CircularBuffer(cb_w).get_write_ptr();
-        for (uint32_t j = 0; j < dv_tiles; ++j) {
-            noc_async_read(P.get_noc_addr(z0 + j), zl + j * bf16_tile_bytes, bf16_tile_bytes);
-            noc_async_read(OW.get_noc_addr(head * dv_tiles + j), wl + j * fp32_tile_bytes, fp32_tile_bytes);
+        for (uint32_t j = 0; j < dvl; ++j) {
+            noc_async_read(P.get_noc_addr(z0 + d * dvl + j), zl + j * bf16_tile_bytes, bf16_tile_bytes);
+            noc_async_read(OW.get_noc_addr(head * dv_tiles + d * dvl + j), wl + j * fp32_tile_bytes, fp32_tile_bytes);
         }
     }
     // L1-built tiles meanwhile
@@ -148,11 +152,11 @@ void kernel_main() {
         for (uint32_t k = 0; k < dbt; ++k) {
             copy_rows_top_bf16(dl + k * bf16_tile_bytes, 0, dl + k * bf16_tile_bytes, row0, rows);
         }
-        for (uint32_t g = 0; g < conv_tiles; ++g) {
+        for (uint32_t g = 0; g < ct; ++g) {
             copy_rows_top_bf16(p_l1 + g * bf16_tile_bytes, 0, p_l1 + g * bf16_tile_bytes, row0, rows);
         }
         const uint32_t zl = CircularBuffer(cb_z).get_write_ptr();
-        for (uint32_t j = 0; j < dv_tiles; ++j) {
+        for (uint32_t j = 0; j < dvl; ++j) {
             copy_rows_top_bf16(zl + j * bf16_tile_bytes, 0, zl + j * bf16_tile_bytes, row0, rows);
         }
         noc_async_read_barrier();
@@ -161,19 +165,19 @@ void kernel_main() {
     CircularBuffer(cb_gc).push_back(2);
 
     // padding rows of the projection and z tiles <- 0 (before the slot copies read the projection tiles)
-    for (uint32_t g = 0; g < conv_tiles; ++g) {
+    for (uint32_t g = 0; g < ct; ++g) {
         zero_rows_from_bf16(p_l1 + g * bf16_tile_bytes, rows, zero_l1);
     }
     {
         const uint32_t zl = CircularBuffer(cb_z).get_write_ptr();
-        for (uint32_t j = 0; j < dv_tiles; ++j) {
+        for (uint32_t j = 0; j < dvl; ++j) {
             zero_rows_from_bf16(zl + j * bf16_tile_bytes, rows, zero_l1);
         }
     }
     noc_async_read_barrier();
 
     // X3 rows 3.. <- projection rows; slot j <- projection tile (finite padding rows)
-    for (uint32_t g = 0; g < conv_tiles; ++g) {
+    for (uint32_t g = 0; g < ct; ++g) {
         const uint32_t p = p_l1 + g * bf16_tile_bytes, x3 = x3_l1 + g * bf16_tile_bytes;
         copy_rows_top_bf16(x3, 3, p, 0, rows);
         for (uint32_t j = 0; j < 3; ++j) {
@@ -182,18 +186,18 @@ void kernel_main() {
     }
     noc_async_read_barrier();
     // slot j rows 0..rows-1 <- X3 rows j..j+rows-1
-    for (uint32_t g = 0; g < conv_tiles; ++g) {
+    for (uint32_t g = 0; g < ct; ++g) {
         const uint32_t x3 = x3_l1 + g * bf16_tile_bytes;
         for (uint32_t j = 0; j < 3; ++j) {
             copy_rows_top_bf16(slot_l1 + (3 * g + j) * bf16_tile_bytes, 0, x3, j, rows);
         }
     }
     noc_async_read_barrier();
-    CircularBuffer(cb_p).push_back(conv_tiles);
-    CircularBuffer(cb_slot).push_back(3 * conv_tiles);
-    CircularBuffer(cb_tap).push_back(4 * conv_tiles);
-    CircularBuffer(cb_x3).push_back(conv_tiles);
-    CircularBuffer(cb_state).push_back(state_tiles);
-    CircularBuffer(cb_z).push_back(dv_tiles);
-    CircularBuffer(cb_w).push_back(dv_tiles);
+    CircularBuffer(cb_p).push_back(ct);
+    CircularBuffer(cb_slot).push_back(3 * ct);
+    CircularBuffer(cb_tap).push_back(4 * ct);
+    CircularBuffer(cb_x3).push_back(ct);
+    CircularBuffer(cb_state).push_back(stl);
+    CircularBuffer(cb_z).push_back(dvl);
+    CircularBuffer(cb_w).push_back(dvl);
 }

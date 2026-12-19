@@ -12,7 +12,8 @@
 //   - the gated RMS norm of nc95 (norm after gating: o * silu(z), rms over dv, * o_norm), bf16 out (wo's input).
 // Per row t:  S^T *= eg_t;  for i in 0..2:  vread = k_ti S^T;  delta = ((v_ti - vread) * M_t) * beta_ti;
 //             S^T += k_ti^T delta;   o_t = (q_t S^T) * dk^-0.5, masked into the o rows.
-// Compile-time args: 0 rows, 1 dbt (db tiles), 2 heads (H per card). Runtime args: 0 head.
+// Compile-time args: 0 rows, 1 dbt (db tiles), 2 heads (H per card), 3 dvs (N19 dv split: this core computes dv
+// tiles d*dvl.. of the head; the gated norm's row statistic over both halves' g tiles). Runtime args: 0 head, 1 d.
 
 #include <cstdint>
 
@@ -43,6 +44,9 @@ namespace {
 constexpr uint32_t rows = get_compile_time_arg_val(0);
 constexpr uint32_t dbt = get_compile_time_arg_val(1);
 constexpr uint32_t heads = get_compile_time_arg_val(2);
+constexpr uint32_t dvs = get_compile_time_arg_val(3);  // N19 dv split (cbs.h Split)
+using SP = Split<dvs>;
+constexpr uint32_t ct = SP::ct, dvl = SP::dvl, stl = SP::stl, vl = SP::vl;
 constexpr uint32_t eps_l2_bits = 0x358637BD;    // 1e-6f (ops.l2norm)
 constexpr uint32_t eps_rms_bits = 0x3727C5AC;   // 1e-5f (ops.rms)
 constexpr uint32_t inv_dv_bits = 0x3C800000;    // 1/64
@@ -100,7 +104,7 @@ ALWI void gates() {
 // silu(sum_j slot_j * tap_j + P * tap_3) per column tile (taps broadcast from row 0; bf16 x bf16 products are exact
 // in the fp32 DST, accumulated in the composed chain's order)
 ALWI void conv() {
-    for (uint32_t g = 0; g < conv_tiles; ++g) {
+    for (uint32_t g = 0; g < ct; ++g) {
         CircularBuffer(cb_p).wait_front(g + 1);
         CircularBuffer(cb_slot).wait_front(3 * (g + 1));
         CircularBuffer(cb_tap).wait_front(4 * (g + 1));
@@ -124,9 +128,9 @@ ALWI void conv() {
         CircularBuffer(out).push_back(1);
         tile_regs_release();
     }
-    CircularBuffer(cb_p).pop_front(conv_tiles);
-    CircularBuffer(cb_slot).pop_front(3 * conv_tiles);
-    CircularBuffer(cb_tap).pop_front(4 * conv_tiles);
+    CircularBuffer(cb_p).pop_front(ct);
+    CircularBuffer(cb_slot).pop_front(3 * ct);
+    CircularBuffer(cb_tap).pop_front(4 * ct);
 }
 
 // rsqrt(sum_row(x * x) * scale + eps) over `n` tiles of the copy CB src from `base`, broadcast over the columns ->
@@ -234,14 +238,14 @@ ALWI void k_columns(uint32_t src, uint32_t out) {
 
 // state pass: src (copy CB) [* scalar] -> out (copy CB, unless 0xFFFF) and its hi / lo split (cb_sh, cb_sl)
 ALWI void state_pass(uint32_t src, bool scale, uint32_t scale_bits, uint32_t out, bool pop_src) {
-    CircularBuffer(src).wait_front(state_tiles);
-    CircularBuffer(cb_sh).reserve_back(state_tiles);
-    CircularBuffer(cb_sl).reserve_back(state_tiles);
+    CircularBuffer(src).wait_front(stl);
+    CircularBuffer(cb_sh).reserve_back(stl);
+    CircularBuffer(cb_sl).reserve_back(stl);
     if (scale) {
-        CircularBuffer(out).reserve_back(state_tiles);
+        CircularBuffer(out).reserve_back(stl);
     }
     pack_reconfig_data_format(cb_sh);
-    for (uint32_t t = 0; t < state_tiles; ++t) {
+    for (uint32_t t = 0; t < stl; ++t) {
         tile_regs_acquire();
         copy_in(src, t, 0);
         if (scale) {
@@ -260,24 +264,24 @@ ALWI void state_pass(uint32_t src, bool scale, uint32_t scale_bits, uint32_t out
         tile_regs_release();
     }
     if (scale) {
-        CircularBuffer(out).push_back(state_tiles);
+        CircularBuffer(out).push_back(stl);
     }
-    CircularBuffer(cb_sh).push_back(state_tiles);
-    CircularBuffer(cb_sl).push_back(state_tiles);
+    CircularBuffer(cb_sh).push_back(stl);
+    CircularBuffer(cb_sl).push_back(stl);
     if (pop_src) {
-        CircularBuffer(src).pop_front(state_tiles);
+        CircularBuffer(src).pop_front(stl);
     }
 }
 
-// DST j (j < dv_tiles) += a b over the head's dk tiles: a = in0 rows from tile a0 (hi / lo), b = the state (hi / lo)
+// DST j (j < dvl) += a b over the head's dk tiles: a = in0 rows from tile a0 (hi / lo), b = the state (hi / lo)
 ALWI void row_times_state(uint32_t ah, uint32_t al, uint32_t a0) {
     const uint32_t pairs[3][2] = {{ah, cb_sh}, {al, cb_sh}, {ah, cb_sl}};
     for (uint32_t p = 0; p < 3; ++p) {
         reconfig_data_format<SrcOrder::Reverse>(pairs[p][0], pairs[p][1]);
         matmul_init(pairs[p][0], pairs[p][1]);
-        for (uint32_t j = 0; j < dv_tiles; ++j) {
+        for (uint32_t j = 0; j < dvl; ++j) {
             for (uint32_t kt = 0; kt < head_tiles; ++kt) {
-                matmul_tiles(pairs[p][0], pairs[p][1], a0 + kt, kt * dv_tiles + j, j);
+                matmul_tiles(pairs[p][0], pairs[p][1], a0 + kt, kt * dvl + j, j);
             }
         }
     }
@@ -286,30 +290,30 @@ ALWI void row_times_state(uint32_t ah, uint32_t al, uint32_t a0) {
 // householder i of row t: state (in_c exact, cb_sh / cb_sl split) -> out_c, then its split; cb_outs too if asked
 ALWI void householder(uint32_t t, uint32_t i, uint32_t beta_bits, uint32_t in_c, uint32_t out_c, bool to_writer) {
     // vread = k_ti S^T (row t valid)
-    CircularBuffer(cb_sh).wait_front(state_tiles);
-    CircularBuffer(cb_sl).wait_front(state_tiles);
+    CircularBuffer(cb_sh).wait_front(stl);
+    CircularBuffer(cb_sl).wait_front(stl);
     pack_reconfig_data_format(cb_vread);
     tile_regs_acquire();
     row_times_state(cb_kh, cb_kl, i * head_tiles);
     tile_regs_commit();
     tile_regs_wait();
-    CircularBuffer(cb_vread).reserve_back(dv_tiles);
-    for (uint32_t j = 0; j < dv_tiles; ++j) {
+    CircularBuffer(cb_vread).reserve_back(dvl);
+    for (uint32_t j = 0; j < dvl; ++j) {
         pack_tile(j, cb_vread);
     }
-    CircularBuffer(cb_vread).push_back(dv_tiles);
+    CircularBuffer(cb_vread).push_back(dvl);
     tile_regs_release();
-    CircularBuffer(cb_sh).pop_front(state_tiles);
-    CircularBuffer(cb_sl).pop_front(state_tiles);
+    CircularBuffer(cb_sh).pop_front(stl);
+    CircularBuffer(cb_sl).pop_front(stl);
 
     // delta = ((v_ti - vread) * M_t) * beta_ti, split
-    CircularBuffer(cb_vread).wait_front(dv_tiles);
+    CircularBuffer(cb_vread).wait_front(dvl);
     pack_reconfig_data_format(cb_dh);
-    CircularBuffer(cb_dh).reserve_back(dv_tiles);
-    CircularBuffer(cb_dl).reserve_back(dv_tiles);
-    for (uint32_t j = 0; j < dv_tiles; ++j) {
+    CircularBuffer(cb_dh).reserve_back(dvl);
+    CircularBuffer(cb_dl).reserve_back(dvl);
+    for (uint32_t j = 0; j < dvl; ++j) {
         tile_regs_acquire();
-        copy_in(cb_v, i * dv_tiles + j, 0);
+        copy_in(cb_v, i * dvl + j, 0);
         copy_in(cb_vread, j, 1);
         sub_binary_tile_init();
         gdp_rows::sub<rows>(0, 1, 0);
@@ -326,18 +330,18 @@ ALWI void householder(uint32_t t, uint32_t i, uint32_t beta_bits, uint32_t in_c,
         pack_tile(2, cb_dl);
         tile_regs_release();
     }
-    CircularBuffer(cb_dh).push_back(dv_tiles);
-    CircularBuffer(cb_dl).push_back(dv_tiles);
-    CircularBuffer(cb_vread).pop_front(dv_tiles);
+    CircularBuffer(cb_dh).push_back(dvl);
+    CircularBuffer(cb_dl).push_back(dvl);
+    CircularBuffer(cb_vread).pop_front(dvl);
 
     // S^T += k_ti^T delta: the increment from an empty DST (kt_hi d_hi + kt_lo d_hi + kt_hi d_lo), then the exact
     // state added on the SFPU (an FPU matmul accumulating onto a copied DST value keeps only ~15 bits: n5a_fpu_probe)
-    CircularBuffer(cb_dh).wait_front(dv_tiles);
-    CircularBuffer(cb_dl).wait_front(dv_tiles);
-    CircularBuffer(in_c).wait_front(state_tiles);
-    CircularBuffer(out_c).reserve_back(state_tiles);
+    CircularBuffer(cb_dh).wait_front(dvl);
+    CircularBuffer(cb_dl).wait_front(dvl);
+    CircularBuffer(in_c).wait_front(stl);
+    CircularBuffer(out_c).reserve_back(stl);
     if (to_writer) {
-        CircularBuffer(cb_outs).reserve_back(state_tiles);
+        CircularBuffer(cb_outs).reserve_back(stl);
     }
     pack_reconfig_data_format(out_c);
     const uint32_t pairs[3][2] = {{cb_kth, cb_dh}, {cb_ktl, cb_dh}, {cb_kth, cb_dl}};
@@ -346,86 +350,93 @@ ALWI void householder(uint32_t t, uint32_t i, uint32_t beta_bits, uint32_t in_c,
         for (uint32_t p = 0; p < 3; ++p) {
             reconfig_data_format<SrcOrder::Reverse>(pairs[p][0], pairs[p][1]);
             matmul_init(pairs[p][0], pairs[p][1]);
-            for (uint32_t j = 0; j < dv_tiles; ++j) {
+            for (uint32_t j = 0; j < dvl; ++j) {
                 matmul_tiles(pairs[p][0], pairs[p][1], i * head_tiles + kt, j, j);
             }
         }
         reconfig_data_format_srca(in_c);
         copy_init(in_c);
-        for (uint32_t j = 0; j < dv_tiles; ++j) {
-            copy_tile(in_c, kt * dv_tiles + j, dv_tiles + j);
+        for (uint32_t j = 0; j < dvl; ++j) {
+            copy_tile(in_c, kt * dvl + j, dvl + j);
         }
         add_binary_tile_init();
-        for (uint32_t j = 0; j < dv_tiles; ++j) {
-            add_binary_tile(dv_tiles + j, j, j);
+        for (uint32_t j = 0; j < dvl; ++j) {
+            add_binary_tile(dvl + j, j, j);
         }
         tile_regs_commit();
         tile_regs_wait();
-        for (uint32_t j = 0; j < dv_tiles; ++j) {
+        for (uint32_t j = 0; j < dvl; ++j) {
             pack_tile(j, out_c);
         }
         if (to_writer) {
-            for (uint32_t j = 0; j < dv_tiles; ++j) {
+            for (uint32_t j = 0; j < dvl; ++j) {
                 pack_tile(j, cb_outs);
             }
         }
         tile_regs_release();
     }
-    CircularBuffer(out_c).push_back(state_tiles);
+    CircularBuffer(out_c).push_back(stl);
     if (to_writer) {
-        CircularBuffer(cb_outs).push_back(state_tiles);
+        CircularBuffer(cb_outs).push_back(stl);
     }
-    CircularBuffer(in_c).pop_front(state_tiles);
-    CircularBuffer(cb_dh).pop_front(dv_tiles);
-    CircularBuffer(cb_dl).pop_front(dv_tiles);
+    CircularBuffer(in_c).pop_front(stl);
+    CircularBuffer(cb_dh).pop_front(dvl);
+    CircularBuffer(cb_dl).pop_front(dvl);
     state_pass(out_c, false, 0, out_c, false);
 }
 
 // o_t = (q S^T) * scale masked to row t, added into the o rows (cb_oacc)
 ALWI void read_out(uint32_t t) {
-    CircularBuffer(cb_sh).wait_front(state_tiles);
-    CircularBuffer(cb_sl).wait_front(state_tiles);
+    CircularBuffer(cb_sh).wait_front(stl);
+    CircularBuffer(cb_sl).wait_front(stl);
     pack_reconfig_data_format(cb_oacc);
     tile_regs_acquire();
     row_times_state(cb_qh, cb_ql, 0);
     binop_with_scalar_tile_init();
-    mul_unary_tile(0, qk_scale_bits);
-    mul_unary_tile(1, qk_scale_bits);
+    for (uint32_t j = 0; j < dvl; ++j) {
+        mul_unary_tile(j, qk_scale_bits);
+    }
     copy_in(cb_mask, t, 2);
     mul_binary_tile_init();
-    mul_binary_tile(0, 2, 0);
-    mul_binary_tile(1, 2, 1);
+    for (uint32_t j = 0; j < dvl; ++j) {
+        mul_binary_tile(j, 2, j);
+    }
     if (t > 0) {
-        CircularBuffer(cb_oacc).wait_front(dv_tiles);
+        CircularBuffer(cb_oacc).wait_front(dvl);
         copy_in(cb_oacc, 0, 2);
-        copy_tile(cb_oacc, 1, 3);
+        for (uint32_t j = 1; j < dvl; ++j) {
+            copy_tile(cb_oacc, j, 2 + j);
+        }
         add_binary_tile_init();
-        gdp_rows::add<rows>(0, 2, 0);
-        gdp_rows::add<rows>(1, 3, 1);
+        for (uint32_t j = 0; j < dvl; ++j) {
+            gdp_rows::add<rows>(j, 2 + j, j);
+        }
     }
     tile_regs_commit();
     tile_regs_wait();
-    CircularBuffer(cb_oacc).reserve_back(dv_tiles);
-    for (uint32_t j = 0; j < dv_tiles; ++j) {
+    CircularBuffer(cb_oacc).reserve_back(dvl);
+    for (uint32_t j = 0; j < dvl; ++j) {
         pack_tile(j, cb_oacc);
     }
-    CircularBuffer(cb_oacc).push_back(dv_tiles);
+    CircularBuffer(cb_oacc).push_back(dvl);
     tile_regs_release();
     if (t > 0) {
-        CircularBuffer(cb_oacc).pop_front(dv_tiles);
+        CircularBuffer(cb_oacc).pop_front(dvl);
     }
-    CircularBuffer(cb_sh).pop_front(state_tiles);
-    CircularBuffer(cb_sl).pop_front(state_tiles);
+    CircularBuffer(cb_sh).pop_front(stl);
+    CircularBuffer(cb_sl).pop_front(stl);
 }
 
 // out = bf16((g * rsqrt(sum(g^2) / 64 + 1e-5)) * o_norm), g = o * silu(z)
-ALWI void gated_norm() {
-    CircularBuffer(cb_oacc).wait_front(dv_tiles);
-    CircularBuffer(cb_z).wait_front(dv_tiles);
-    CircularBuffer(cb_w).wait_front(dv_tiles);
-    pack_reconfig_data_format(cb_g);
-    CircularBuffer(cb_g).reserve_back(dv_tiles);
-    for (uint32_t j = 0; j < dv_tiles; ++j) {
+ALWI void gated_norm(uint32_t d) {
+    // dv split: this half's g tiles go to cb_gx; the writer hands them to both halves' cb_g (slots d*dvl..)
+    constexpr uint32_t g_cb = dvs == 1 ? cb_g : cb_gx;
+    CircularBuffer(cb_oacc).wait_front(dvl);
+    CircularBuffer(cb_z).wait_front(dvl);
+    CircularBuffer(cb_w).wait_front(dvl);
+    pack_reconfig_data_format(g_cb);
+    CircularBuffer(g_cb).reserve_back(dvl);
+    for (uint32_t j = 0; j < dvl; ++j) {
         tile_regs_acquire();
         copy_in(cb_z, j, 0);
         silu_tile_init();
@@ -435,17 +446,17 @@ ALWI void gated_norm() {
         mul_binary_tile(1, 0, 0);
         tile_regs_commit();
         tile_regs_wait();
-        pack_tile(0, cb_g);
+        pack_tile(0, g_cb);
         tile_regs_release();
     }
-    CircularBuffer(cb_g).push_back(dv_tiles);
-    CircularBuffer(cb_z).pop_front(dv_tiles);
-    CircularBuffer(cb_oacc).pop_front(dv_tiles);
+    CircularBuffer(g_cb).push_back(dvl);
+    CircularBuffer(cb_z).pop_front(dvl);
+    CircularBuffer(cb_oacc).pop_front(dvl);
 
     // o_norm over every row (1.0 * w, exact)
     pack_reconfig_data_format(cb_wf);
-    CircularBuffer(cb_wf).reserve_back(dv_tiles);
-    for (uint32_t j = 0; j < dv_tiles; ++j) {
+    CircularBuffer(cb_wf).reserve_back(dvl);
+    for (uint32_t j = 0; j < dvl; ++j) {
         tile_regs_acquire();
         reconfig_data_format(cb_one, cb_w);
         mul_bcast_rows_init(cb_one, cb_w);
@@ -455,19 +466,20 @@ ALWI void gated_norm() {
         pack_tile(0, cb_wf);
         tile_regs_release();
     }
-    CircularBuffer(cb_wf).push_back(dv_tiles);
-    CircularBuffer(cb_w).pop_front(dv_tiles);
+    CircularBuffer(cb_wf).push_back(dvl);
+    CircularBuffer(cb_w).pop_front(dvl);
 
+    // both halves' g tiles in dv order (dv split: assembled by the writers), the row statistic over all of them
     CircularBuffer(cb_g).wait_front(dv_tiles);
     row_stat(cb_g, 0, dv_tiles, true, eps_rms_bits);
 
     CircularBuffer(cb_rsf).wait_front(1);
-    CircularBuffer(cb_wf).wait_front(dv_tiles);
+    CircularBuffer(cb_wf).wait_front(dvl);
     pack_reconfig_data_format(cb_out);
-    CircularBuffer(cb_out).reserve_back(dv_tiles);
-    for (uint32_t j = 0; j < dv_tiles; ++j) {
+    CircularBuffer(cb_out).reserve_back(dvl);
+    for (uint32_t j = 0; j < dvl; ++j) {
         tile_regs_acquire();
-        copy_in(cb_g, j, 0);
+        copy_in(cb_g, d * dvl + j, 0);
         copy_in(cb_rsf, 0, 1);
         mul_binary_tile_init();
         mul_binary_tile(0, 1, 0);
@@ -479,15 +491,16 @@ ALWI void gated_norm() {
         pack_tile(0, cb_out);
         tile_regs_release();
     }
-    CircularBuffer(cb_out).push_back(dv_tiles);
+    CircularBuffer(cb_out).push_back(dvl);
     CircularBuffer(cb_rsf).pop_front(1);
-    CircularBuffer(cb_wf).pop_front(dv_tiles);
+    CircularBuffer(cb_wf).pop_front(dvl);
     CircularBuffer(cb_g).pop_front(dv_tiles);
 }
 }  // namespace
 
 void kernel_main() {
     const uint32_t head = get_arg_val<uint32_t>(0);
+    const uint32_t d = get_arg_val<uint32_t>(1);  // dv half
     compute_kernel_hw_startup(cb_slot, cb_tap, cb_qc);
     CircularBuffer(cb_one).wait_front(1);
 
@@ -504,7 +517,7 @@ void kernel_main() {
 
     CircularBuffer(cb_gall).wait_front(1 + dbt);
     CircularBuffer(cb_mask).wait_front(rows);
-    CircularBuffer(cb_v).wait_front(v_tiles);
+    CircularBuffer(cb_v).wait_front(vl);
     CircularBuffer(cb_qh).wait_front(q_tiles);
     CircularBuffer(cb_ql).wait_front(q_tiles);
     CircularBuffer(cb_kl).wait_front(k_tiles);
@@ -526,9 +539,10 @@ void kernel_main() {
         }
         read_out(t);
     }
-    CircularBuffer(cb_sb).wait_front(state_tiles);
-    CircularBuffer(cb_sb).pop_front(state_tiles);
+    CircularBuffer(cb_sb).wait_front(stl);
+    CircularBuffer(cb_sb).pop_front(stl);
 #ifdef GDP_DEBUG
+    static_assert(dvs == 1, "GDP_DEBUG diagnostics: no dv split");
     // diagnostics (rows 1): S <- [k_0 (hi + lo) 4 tiles | v_0 2 tiles | gall tiles 0, 1]
     CircularBuffer(cb_kh).wait_front(k_tiles);
     pack_reconfig_data_format(cb_outs);
@@ -553,11 +567,11 @@ void kernel_main() {
     CircularBuffer(cb_outs).push_back(state_tiles);
 #endif
 
-    gated_norm();
+    gated_norm(d);
 
     CircularBuffer(cb_gall).pop_front(1 + dbt);
     CircularBuffer(cb_mask).pop_front(rows);
-    CircularBuffer(cb_v).pop_front(v_tiles);
+    CircularBuffer(cb_v).pop_front(vl);
     CircularBuffer(cb_qh).pop_front(q_tiles);
     CircularBuffer(cb_ql).pop_front(q_tiles);
     CircularBuffer(cb_kh).pop_front(k_tiles);

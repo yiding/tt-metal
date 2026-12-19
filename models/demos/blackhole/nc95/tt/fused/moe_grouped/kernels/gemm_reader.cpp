@@ -96,7 +96,9 @@ void kernel_main() {
                 for (uint32_t kt = 0; kt < latent_tiles; ++kt) {
                     const uint32_t src = w_base + kt * hidden_tiles + b1 * nb1;
                     for (uint32_t q = 0; q < nb1; ++q, dst += w_tile_bytes) {
-                        noc_async_read(w1.get_noc_addr(src + q), dst, w_tile_bytes);
+                        if constexpr (probe != 1) {
+                            noc_async_read(w1.get_noc_addr(src + q), dst, w_tile_bytes);
+                        }
                     }
                 }
                 noc_async_read_barrier();
@@ -137,7 +139,9 @@ void kernel_main() {
                 for (uint32_t kt = 0; kt < hidden_tiles; ++kt) {
                     const uint32_t src = w_base + kt * latent_tiles + b2 * nb2;
                     for (uint32_t q = 0; q < nb2; ++q, dst += w_tile_bytes) {
-                        noc_async_read(w2.get_noc_addr(src + q), dst, w_tile_bytes);
+                        if constexpr (probe != 1) {
+                            noc_async_read(w2.get_noc_addr(src + q), dst, w_tile_bytes);
+                        }
                     }
                 }
                 noc_async_read_barrier();

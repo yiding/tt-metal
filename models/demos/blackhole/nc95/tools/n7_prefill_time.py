@@ -36,6 +36,7 @@ def main():
     from models.demos.blackhole.nc95.tt import dsa as DSA
     from models.demos.blackhole.nc95.tt import gdp as GDP
     from models.demos.blackhole.nc95.tt import model as MODEL
+    from models.demos.blackhole.nc95.tt.fused import gdp_prefill as GDPF
     from models.demos.blackhole.nc95.tt import moe as MOE
     from models.demos.blackhole.nc95.tt.model import NC95Device
 
@@ -50,6 +51,7 @@ def main():
             MOE.FUSED_GROUPED = "m" in flags
             GDP.PREFILL_FUSED = "g" in flags
             MODEL.RESID_PREFILL = "r" in flags
+            GDPF.PRE_V2 = "2" in flags
             for pid in a.ids:
                 toks = prompts[pid]["tokens"]
                 for rep in range(a.reps):

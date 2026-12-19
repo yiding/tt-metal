@@ -79,6 +79,9 @@ FORCE_INLINE void activation(uint32_t n) {
 }
 
 FORCE_INLINE void gate_block(uint32_t b1, uint32_t r) {
+    if constexpr (probe == 2) {
+        return;
+    }
     // x @ w1 block -> bf16 (packer) -> cb_hpre
     reconfig_data_format(cb_w1, cb_x);
     pack_reconfig_data_format(cb_hpre);
@@ -115,6 +118,11 @@ FORCE_INLINE void gate_block(uint32_t b1, uint32_t r) {
 }
 
 FORCE_INLINE void down_block(uint32_t r) {
+    if constexpr (probe == 2) {
+        cb_reserve_back(cb_out, nb2);
+        cb_push_back(cb_out, nb2);
+        return;
+    }
     reconfig_data_format(cb_w2, cb_h);
     pack_reconfig_data_format(cb_out);
     matmul_block_init(cb_h, cb_w2, 0, nb2, 1, 1);
@@ -155,7 +163,12 @@ void kernel_main() {
             const uint32_t rc = tiles - s0 < rmax ? tiles - s0 : rmax;
             cb_reserve_back(cb_x, rmax * latent_tiles);
             for (uint32_t r = 0; r < rc; ++r) {
-                tilize_row_tile(r);
+                if constexpr (probe == 2) {
+                    cb_wait_front(cb_xrm, latent_tiles);
+                    cb_pop_front(cb_xrm, latent_tiles);
+                } else {
+                    tilize_row_tile(r);
+                }
             }
             cb_push_back(cb_x, rmax * latent_tiles);
             cb_wait_front(cb_x, rmax * latent_tiles);

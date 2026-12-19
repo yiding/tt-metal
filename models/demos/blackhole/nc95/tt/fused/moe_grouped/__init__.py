@@ -44,6 +44,7 @@ BF4_TILE = 576
 NB1 = int(os.environ.get("NC95_MG_NB1", "4"))
 NB2 = int(os.environ.get("NC95_MG_NB2", "2"))
 RMAX = int(os.environ.get("NC95_MG_RMAX", "2"))
+PROBE = 0  # timing probe (tools/n9_moe_gemm_bench.py): 1 = no weight reads, 2 = no GEMM math
 FIDELITY = {"hifi4": ttnn.MathFidelity.HiFi4, "hifi3": ttnn.MathFidelity.HiFi3, "hifi2": ttnn.MathFidelity.HiFi2}[
     os.environ.get("NC95_MG_FIDELITY", "hifi4")]
 MAX_JOBS = 256
@@ -195,7 +196,7 @@ def gemm(lat_rm, d: Dispatch, rl, w1, w2, out_sorted, *, pass_index: int, clamp:
     work = F.grid_cores(mesh, geo.columns)
     crs = F.core_ranges(work, mesh)
     named = {"latent_tiles": LATENT_TILES, "hidden_tiles": HIDDEN_TILES, "nb1": NB1, "nb2": NB2, "rmax": RMAX,
-             "sched_page_bytes": SCHED_PAGE_BYTES, "rl_width_tiles": -(-geo.local_experts // 32),
+             "probe": PROBE, "sched_page_bytes": SCHED_PAGE_BYTES, "rl_width_tiles": -(-geo.local_experts // 32),
              "w_tile_bytes": BF4_TILE, "inv_clamp_bits": _f32_bits(1.0 / clamp), "clamp_bits": _f32_bits(clamp)}
     ins = (lat_rm, d.schedule, d.sorted_tokens, rl, w1, w2)
     rd = F.reader(F.kernel_source(NAME, "gemm_reader.cpp"), crs, [v for t in ins for v in F.accessor_args(t)],

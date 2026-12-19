@@ -26,6 +26,8 @@ constexpr uint32_t hidden_tiles = get_named_compile_time_arg_val("hidden_tiles")
 constexpr uint32_t nb1 = get_named_compile_time_arg_val("nb1");
 constexpr uint32_t nb2 = get_named_compile_time_arg_val("nb2");
 constexpr uint32_t rmax = get_named_compile_time_arg_val("rmax");
+// timing probe (bench only; 0 in the model): 1 = the reader skips the weight reads, 2 = the compute skips the math
+constexpr uint32_t probe = get_named_compile_time_arg_val("probe");
 constexpr uint32_t no_token = 0xFFFFFFFFu;
 static_assert(hidden_tiles % nb1 == 0 && latent_tiles % nb2 == 0, "whole blocks");
 static_assert(nb1 <= 4 && nb2 + 1 <= 4, "half-sync fp32 Dest holds 4 tiles");

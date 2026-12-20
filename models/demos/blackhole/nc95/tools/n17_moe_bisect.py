@@ -57,7 +57,7 @@ def main():
         return o_mr(logits, *args_, **kw_)
     o_route, o_slots, o_norm = MOE.MoELayer.route_slots, MOE.MoELayer.experts_slots, RS.norm
 
-    def h_route(self, xs):
+    def h_route(self, xs, dense=True):  # dense weights always (recorded)
         r_ = o_route(self, xs)
         rec["calls"].append({"xs": cards(xs), "logits": rec["logits"], "routing": cards(r_[0]), "ids": cards_raw(r_[1]), "ws": cards(r_[2])})
         return r_

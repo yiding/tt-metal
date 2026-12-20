@@ -172,12 +172,14 @@ class MoELayer:
         w = ttnn.multiply(w, self.scale)
         return (w, idx) if want_idx else w
 
-    def route_slots(self, xs):
+    def route_slots(self, xs, dense=True):
         """route() + experts_indexed's slot glue in one program (indexed calls, <= 16 rows): (dense weights, local
-        expert ids uint16 [1, 1, 1, k*T], slot weights fp32 [1, 1, k*T, 1])."""
+        expert ids uint16 [1, 1, 1, k*T], slot weights fp32 [1, 1, k*T, 1]). dense=False (N40): the dense weights
+        may be skipped (None); only return_routing reads them."""
         ops = self.ops
         logits = ops.linear(xs, self.gate, dtype=ttnn.float32, ck=ops.ck["hifi4"], xs=getattr(self, "_xsh", None))
-        return self._route_fused.run(logits, self.bias_rep, self.card_off_u, k=self.k, e_local=self.E, scale=self.scale)
+        return self._route_fused.run(logits, self.bias_rep, self.card_off_u, k=self.k, e_local=self.E, scale=self.scale,
+                                     dense=dense)
 
     def experts(self, lat, rl):
         """lat bf16 [1, 1, c, 768], rl fp32 [1, 1, c, E_local] -> fp32 [1, 1, c, 768] (this card's experts)."""
@@ -441,7 +443,7 @@ class MoELayer:
             if ROUTE_FUSED and T <= 16:
                 self._xsh = ops.ds_shard(xs, self.gate, self.down)  # one activation shard for gate and down (or None)
                 try:
-                    routing, ids, w = self.route_slots(xs)
+                    routing, ids, w = self.route_slots(xs, dense=return_routing)
                     lat = ops.linear(xs, self.down, xs=self._xsh)
                 finally:
                     if self._xsh is not None:

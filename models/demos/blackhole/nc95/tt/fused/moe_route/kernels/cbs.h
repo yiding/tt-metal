@@ -24,5 +24,12 @@ constexpr uint32_t cb_keys2 = 13;  // fp32 [ET] copy: the compute's own keys
 constexpr uint32_t cb_wu = 14;    // fp32 [ET] copy: scores * mask
 constexpr uint32_t cb_keys3 = 15;  // fp32 [ET]: the keys for the reader's half of the top-k scan (N18 split)
 constexpr uint32_t cb_rtop = 16;   // raw [1]: the reader's per-row top-k keys (T*KK words) then ids (T*KK words)
+// N40 multi-core form (mc_*.cpp): every core of the program holds these at one address
+constexpr uint32_t cb_wall = 17;   // fp32 [ET] (merge core): every core's wu rows 0..T-1 at its global tile positions
+constexpr uint32_t cb_lists = 18;  // raw [C] pages: core c's sorted local top-k (keys T*KK words, then ids T*KK words)
+constexpr uint32_t cb_thr = 19;    // raw [1]: the k-th key of each row (fp32 bits, T words) from the merge core
+constexpr uint32_t cb_g = 20;      // fp32 [1] (merge core): wu of the selected experts, row t column j = rank j of row t
+constexpr uint32_t cb_gw = 21;     // fp32 [1] (merge core): their weights (wu * 1/sum * scale), same positions
+constexpr uint32_t list_page_bytes = 2048;  // >= 16 rows x 10 x 2 words
 constexpr uint32_t fp32_tile_bytes = 4096;
 }  // namespace mroute

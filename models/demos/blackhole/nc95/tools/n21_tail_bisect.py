@@ -48,7 +48,7 @@ def main():
     rec, cur = [], {}
     o_rs, o_es, o_tail = M.MoELayer.route_slots, M.MoELayer.experts_slots, M.MoELayer._tail
 
-    def route_slots(self, xs):
+    def route_slots(self, xs, dense=True):  # dense weights always (compared below)
         out = o_rs(self, xs)
         T = int(tuple(xs.shape)[-2])
         if 9 <= T <= 16:

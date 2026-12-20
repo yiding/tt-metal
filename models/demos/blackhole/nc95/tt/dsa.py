@@ -150,10 +150,11 @@ class DSALayer:
                 ttnn.fill_cache(st[name], x, 0, update_idx=pos)
 
     # ------------------------------------------------------------------------------------------------ attention
-    def attend(self, q, qi, wts, st, Sp, mask, use_index):
+    def attend(self, q, qi, wts, st, Sp, mask, use_index, dev=False):
         """One query chunk: q [1, 1, c, Hq*256], qi [1, 1, c, 512], wts [1, 1, c, 4]; keys = cache rows < Sp (a
         multiple of 32), mask [1, 1, c, Sp] fp32 0 / -inf (causal incl. padding). use_index: some row may have more
-        than topk causal keys (rows with fewer keep all: their topk-th largest is -inf). Returns bf16 [1, 1, c, Hq*256]."""
+        than topk causal keys (rows with fewer keep all: their topk-th largest is -inf). dev: decode / verify rows (Sp a
+        key bucket): the PV matmul on one core per output tile (tt/attn_mm, N30 1b). Returns bf16 [1, 1, c, Hq*256]."""
         ops = self.ops
         c = int(tuple(q.shape)[-2])
         full = Sp == int(tuple(st["k"].shape)[-2])
@@ -178,7 +179,12 @@ class DSALayer:
         else:
             sc = ttnn.add(sc, mask)
         p = ttnn.softmax(sc, dim=-1, numeric_stable=True, compute_kernel_config=ops.ck["hifi4"])
-        o = ttnn.matmul(p, V, dtype=ttnn.float32, memory_config=DRAM, compute_kernel_config=ops.mm_ck)  # [1, Hq, c, 256]
+        if dev and Sp <= attn_mm_max_keys():
+            from models.demos.blackhole.nc95.tt import attn_mm
+
+            o = attn_mm.pv(p, V, ops.mm_ck)  # [1, Hq, c, 256], bitwise the default program
+        else:
+            o = ttnn.matmul(p, V, dtype=ttnn.float32, memory_config=DRAM, compute_kernel_config=ops.mm_ck)  # [1, Hq, c, 256]
         o = ttnn.reshape(ttnn.permute(o, (0, 2, 1, 3)), (1, 1, c, self.Hq * self.hd))
         return ops.bf16(o)
 
@@ -230,7 +236,7 @@ class DSALayer:
             if SELECT and dp.Sp > self.topk and dp.pos_f is not None:
                 outs.append(self.attend_selected(sl(q), sl(qi), sl(wts), s, dp))
             else:
-                outs.append(self.attend(sl(q), sl(qi), sl(wts), s, dp.Sp, dp.mask, dp.Sp > self.topk))
+                outs.append(self.attend(sl(q), sl(qi), sl(wts), s, dp.Sp, dp.mask, dp.Sp > self.topk, dev=True))
         return outs[0] if B == 1 else ttnn.concat(outs, dim=2)
 
     _pf_cks = None
@@ -382,7 +388,7 @@ class DSALayer:
         if isinstance(pos, DevPos) and SELECT and pos.Sp > self.topk and pos.pos_f is not None:
             o = self.attend_selected(q, qi, wts, st, pos)
         elif isinstance(pos, DevPos):
-            o = self.attend(q, qi, wts, st, pos.Sp, pos.mask, pos.Sp > self.topk)
+            o = self.attend(q, qi, wts, st, pos.Sp, pos.mask, pos.Sp > self.topk, dev=True)
         elif PREFILL_SELECT and (pos + T > self.topk or PREFILL_SELECT >= 2) and int(tuple(st["k"].shape)[-2]) >= self.topk:
             o = self.prefill_select(q, qi, wts, st, pos)
         else:
@@ -403,6 +409,11 @@ PAD_ZERO = os.environ.get("NC95_DSA_PAD_ZERO", "1") != "0"
 # o unpack; exact copies, bitwise); 0 = the composed reshape / permute / concat / pad / to_layout chains
 GLUE = os.environ.get("NC95_DSA_GLUE", "1") != "0"
 PREFILL_KEY_STEP = int(os.environ.get("NC95_PREFILL_KEY_STEP", "2048"))
+
+
+def attn_mm_max_keys() -> int:
+    """The dense PV's multi-core program is checked bitwise for key buckets 256..2048 (tools/n30_pv_config_check)."""
+    return 2048
 
 
 def prefill_keys(nkeys: int, smax: int) -> int:

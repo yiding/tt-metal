@@ -12,7 +12,11 @@
 // Compile-time args: 0 rows, 1 dbt, 2 heads, 3 dvs (N19 dv split, cbs.h Split); TensorAccessorArgs of P, window, tap0..3, db, gc, o_norm, state.
 // Runtime args: addresses of P, window, tap0..3, db, gc, o_norm, state; head; q, k, v, z first column tiles of the head;
 // row0 (N13 lanes mode: this core's lane reads P / db rows row0..row0+rows-1, moved to rows 0..rows-1 in L1 before any
-// use; 0 = B=1, no move); d (N19: the dv half; its v / z / o_norm / state tiles only).
+// use; 0 = B=1, no move); d (N19: the dv half; its v / z / o_norm / state tiles only); the NoC-0 / NoC-1 x, y of the
+// other dv half's core.
+// dv split: half 1's reader signals the half-0 core (semaphore 2) once its window reads have landed; half 0's writer
+// waits for it before writing the shared q / k window (and history) columns in place (N29: before, nothing ordered
+// half 1's window reads before half 0's in-place window writes).
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/circular_buffer.h"
@@ -26,7 +30,8 @@ namespace {
 constexpr uint32_t rows = get_compile_time_arg_val(0);
 constexpr uint32_t dbt = get_compile_time_arg_val(1);
 constexpr uint32_t heads = get_compile_time_arg_val(2);
-using SP = Split<get_compile_time_arg_val(3)>;  // N19 dv split
+constexpr uint32_t dvs = get_compile_time_arg_val(3);
+using SP = Split<dvs>;  // N19 dv split
 constexpr uint32_t ct = SP::ct, dvl = SP::dvl, stl = SP::stl;
 static_assert(rows + 3 <= face_rows, "X3 inside the top faces");
 // lanes mode: row0 + rows <= 16 (the lanes' rows inside the top faces; checked on the host)
@@ -51,6 +56,9 @@ void kernel_main() {
     const uint32_t z0 = get_arg_val<uint32_t>(a++);
     const uint32_t row0 = get_arg_val<uint32_t>(a++);
     const uint32_t d = get_arg_val<uint32_t>(a++);  // dv half
+    const uint32_t mate_x = get_arg_val<uint32_t>(a + 2 * noc_index);
+    const uint32_t mate_y = get_arg_val<uint32_t>(a + 2 * noc_index + 1);
+    a += 4;
 
     constexpr auto p_args = TensorAccessorArgs<4>();
     constexpr auto win_args = TensorAccessorArgs<p_args.next_compile_time_args_offset()>();
@@ -147,6 +155,11 @@ void kernel_main() {
     fill_words(zero_l1, 2 * bf16_face_bytes / 4, 0);
 
     noc_async_read_barrier();
+    if constexpr (dvs == 2) {  // window reads landed: half 0 may overwrite the shared q / k columns
+        if (d == 1) {
+            noc_semaphore_inc(get_noc_addr(mate_x, mate_y, get_semaphore(2)), 1);
+        }
+    }
     if (row0 != 0) {  // lanes mode: this lane's rows to the top of the db / P / z tiles (rows never overlap: row0 >= rows)
         const uint32_t dl = CircularBuffer(cb_db).get_write_ptr();
         for (uint32_t k = 0; k < dbt; ++k) {
@@ -200,4 +213,7 @@ void kernel_main() {
     CircularBuffer(cb_state).push_back(stl);
     CircularBuffer(cb_z).push_back(dvl);
     CircularBuffer(cb_w).push_back(dvl);
+    if constexpr (dvs == 2) {
+        noc_async_atomic_barrier();
+    }
 }

@@ -143,8 +143,6 @@ def run(P, db, win, taps, gc, o_norm, S, *, heads: int, rows: int, snap=None, hi
         defines.append(("GDP_SPLIT_MASK", os.environ["NC95_GDP_SPLIT_MASK"]))
     if debug:
         defines.append(("GDP_DEBUG", "1"))
-    reader = fp.reader_kernel(READER, crs, r_cta,
-                              [(c, [*r_addr(l), h, *cols(h), l * rows, d]) for (l, h, d), c in zip(lhd, cores)], defines)
     noc = None
     if B > 1 or dvs > 1:
         from models.demos.blackhole.nc95.tt.fused import resid
@@ -156,6 +154,8 @@ def run(P, db, win, taps, gc, o_norm, S, *, heads: int, rows: int, snap=None, hi
         return noc[(c.x, c.y)]
 
     zero4 = (0, 0, 0, 0)
+    reader = fp.reader_kernel(READER, crs, r_cta,
+                              [(c, [*r_addr(l), h, *cols(h), l * rows, d, *(xy(l, h, 1 - d) if dvs > 1 else zero4)]) for (l, h, d), c in zip(lhd, cores)], defines)
     writer = fp.writer_kernel(
         WRITER, crs, w_cta,
         [(c, [*w_addr(l), h, *cols(h)[:3], l * rows, B, *(xy(0, h, d) if B > 1 else zero4), d,
@@ -168,7 +168,7 @@ def run(P, db, win, taps, gc, o_norm, S, *, heads: int, rows: int, snap=None, hi
     if B > 1:  # lanes mode: the lane-0 cores' receive buffer for the other lanes' output rows + its arrival count
         cbs.append(fp.cb_descriptor(39, BF16, fp.TILE_BYTES[BF16], 2 // dvs, crs))
     if B > 1 or dvs > 1:  # semaphore 0: lanes arrivals; semaphore 1: the dv halves' g hand-off
-        sems += [fp.semaphore_descriptor(i, crs) for i in (0, 1)]
+        sems += [fp.semaphore_descriptor(i, crs) for i in (0, 1, 2)]  # 2: half 1's window reads landed
     desc = fp.program_descriptor([reader, writer, compute], cbs, sems)
     io = [P, db, *wins, *taps, gc, o_norm, *Ss] + ([*snaps, *hists] if verify else []) + [out]
     fp.run_program(io, desc)

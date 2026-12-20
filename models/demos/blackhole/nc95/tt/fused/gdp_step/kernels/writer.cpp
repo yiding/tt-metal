@@ -5,7 +5,8 @@
 // 0..2) and, for a verify, the history (X3 whole: rows 0..rows+2 = the conv inputs of window and rows); the state after
 // each row (verify: snapshot row t; the last row: the state); the gated-norm output tiles.
 // Compile-time args: 0 rows, 1 heads, 2 verify, 3 dvs (N19 dv split: this core's v columns / state / output tiles; half 0
-// also the q / k window columns; the g hand-off to the other half, semaphore 1); TensorAccessorArgs of window, state, snap, hist, out.
+// also the q / k window columns, after half 1's reader signals semaphore 2; the g hand-off to the other half,
+// semaphore 1); TensorAccessorArgs of window, state, snap, hist, out.
 // Runtime args: addresses of window, state, snap, hist, out; head; q, k, v first column tiles of the head; then (N13
 // lanes mode) row0, lanes, and the NoC-0 / NoC-1 x, y of the head's lane-0 core (same half); d and the NoC-0 / NoC-1
 // x, y of the other half's core (N19). Lanes mode: the output rows of lane l > 0 go into
@@ -78,6 +79,13 @@ void kernel_main() {
         copy_rows_top_bf16(scr_l1 + g * bf16_tile_bytes, 0, x3_l1 + g * bf16_tile_bytes, rows, 3);
     }
     noc_async_read_barrier();
+    if constexpr (dvs == 2) {  // half 1's reader has read the shared q / k window (history) columns
+        if (d == 0) {
+            volatile tt_l1_ptr uint32_t* sp2 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(2));
+            noc_semaphore_wait(sp2, 1);
+            noc_semaphore_set(sp2, 0);
+        }
+    }
     for (uint32_t g = g0; g < ct; ++g) {
         noc_async_write(scr_l1 + g * bf16_tile_bytes, W.get_noc_addr(col[g]), bf16_tile_bytes);
         if constexpr (verify) {

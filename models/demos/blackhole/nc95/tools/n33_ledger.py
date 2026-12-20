@@ -120,6 +120,47 @@ def ttnn_addr(t):
     return ttnn.get_device_tensors(t)[0].buffer_address()
 
 
+def frag_view(mesh, tag):
+    """DRAM layout of bank 0 from the allocator's block table (ttnn.dump_device_memory_state -> detailed CSV under
+    TT_METAL_LOGS_PATH/generated/reports): free blocks (largest first, with addresses), the end of the bottom-up
+    region (highest allocated end below the largest free block) and the start of the top-down region (lowest
+    allocated start above it; kernel binaries and other top-down buffers), and the allocated bytes on each side."""
+    import os
+
+    import ttnn
+
+    ttnn.dump_device_memory_state(mesh, prefix=f"n33_{tag}_")
+    path = os.path.join(os.environ.get("TT_METAL_LOGS_PATH", "."), "generated", "reports",
+                        f"n33_{tag}_detailed_memory_usage.csv")
+    lines = open(path).read().splitlines()
+    i = next(j for j, ln in enumerate(lines) if ln.strip().strip(",").startswith("DRAM"))
+    i = next(j for j in range(i, len(lines)) if lines[j].startswith("Block table:"))
+    blocks = []
+    for ln in lines[i + 2:]:
+        f = ln.split()
+        if len(f) != 6 or not f[0].isdigit():
+            break
+        blocks.append((int(f[1]), int(f[2]), f[5] == "yes"))
+    blocks.sort()
+    free = sorted((b for b in blocks if not b[2]), key=lambda b: -b[1])
+    if not free:
+        return {"blocks": len(blocks)}
+    big = free[0]
+    below = [b for b in blocks if b[2] and b[0] < big[0]]
+    above = [b for b in blocks if b[2] and b[0] > big[0]]
+    MB = 1e6
+    return {"blocks": len(blocks), "allocated_blocks": sum(b[2] for b in blocks), "free_blocks": len(free),
+            "free_mb_bank": round(sum(b[1] for b in free) / MB, 2),
+            "largest_free": [big[0], round(big[1] / MB, 2)],
+            "top_free": [[b[0], round(b[1] / MB, 2)] for b in free[:8]],
+            "bottom_region_end": max((b[0] + b[1] for b in below), default=0),
+            "bottom_alloc_mb_bank": round(sum(b[1] for b in below) / MB, 2),
+            "top_region_start": min((b[0] for b in above), default=None),
+            "top_alloc_mb_bank": round(sum(b[1] for b in above) / MB, 2),
+            "top_alloc_blocks": len(above),
+            "bank_size": max(b[0] + b[1] for b in blocks)}
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--ctx", type=int, default=262144)
@@ -151,7 +192,11 @@ def main():
         v = R.dram_view(mesh)
         led = ledger(roots)
         tot = sum(led.values())
-        rec = {"dram": v, "items_mb": led, "tensors_mb": round(tot, 1),
+        try:
+            fr = frag_view(mesh, name)
+        except Exception as e:  # noqa: BLE001
+            fr = {"error": str(e)[:200]}
+        rec = {"dram": v, "frag": fr, "items_mb": led, "tensors_mb": round(tot, 1),
                "untracked_mb": round(v["allocated_gb"] * 1e3 - tot, 1), "program_cache_entries": entries(),
                "t": round(time.time() - t0, 1)}
         out["stages"][name] = rec

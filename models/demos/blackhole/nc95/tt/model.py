@@ -66,7 +66,8 @@ PREFILL_SEG_FRAC = float(os.environ.get("NC95_PREFILL_SEG_FRAC", "0.6"))
 # "0" = never, "force" = every prefill (tests).
 EMB_EVICT = os.environ.get("NC95_EMB_EVICT", "1") != "0"
 EMB_EVICT_FORCE = os.environ.get("NC95_EMB_EVICT", "1") == "force"
-# test only: a per-card blocker (MB; -1 = the table's size) allocated while the table is released (forces a move)
+# test only: a per-card blocker (MB) allocated while the table is released; -1 = a table-sized blocker in the released
+# hole itself, so every evicting prefill moves the table
 EMB_EVICT_BLOCK_MB = int(os.environ.get("NC95_EMB_EVICT_BLOCK_MB", "0"))
 
 
@@ -355,15 +356,34 @@ class NC95Device:
         if EMB_EVICT_BLOCK_MB:  # test: a blocker in the hole forces the upload elsewhere
             from models.demos.blackhole.nc95.tt import fused as F
 
-            blk = (F.allocate((1, 1, emb.V, emb.D // emb.tp), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, self.mesh)
-                   if EMB_EVICT_BLOCK_MB < 0 else
-                   F.allocate((1, 1, EMB_EVICT_BLOCK_MB * 256, 1024), ttnn.float32, ttnn.TILE_LAYOUT, self.mesh))
+            if EMB_EVICT_BLOCK_MB < 0:  # table-sized blockers until one takes the released hole (first-fit fills
+                blk = []                # every lower hole of that size first); only that one is kept, so the upload
+                for _ in range(16):     # lands in another hole (lower ones free again): every evicting prefill moves
+                    blk.append(F.allocate((1, 1, emb.V, emb.D // emb.tp), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, self.mesh))
+                    if blk[-1].buffer_address() >= emb.released_addr:
+                        break
+                keep = blk[-1] if blk[-1].buffer_address() == emb.released_addr else None
+                for b in blk:
+                    if b is not keep:
+                        ttnn.deallocate(b)
+                blk = [keep] if keep is not None else []
+            else:
+                blk = [F.allocate((1, 1, EMB_EVICT_BLOCK_MB * 256, 1024), ttnn.float32, ttnn.TILE_LAYOUT, self.mesh)]
         try:
             return self._prefill_fixed(tokens, st, seg, mtp, params)
         finally:
-            emb.upload()
-            if blk is not None:
-                ttnn.deallocate(blk)
+            try:
+                emb.upload()
+            except RuntimeError:  # test blocker: no other table-sized hole, so the forced move is impossible
+                if not blk:
+                    raise
+                for b in blk:
+                    ttnn.deallocate(b)
+                blk = None
+                rec["blocker_dropped"] = True
+                emb.upload()
+            for b in blk or ():
+                ttnn.deallocate(b)
             rec.update({"upload_addr": emb.w.buffer_address(), "moved": emb.moved, "recaptured": emb.moved})
             if emb.moved:  # every trace captured against the old address must go (all decoders, lanes, buckets)
                 self.release_traces()

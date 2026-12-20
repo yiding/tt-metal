@@ -18,6 +18,7 @@ Per (form, rows T, card offset):
 
 import argparse
 import json
+import sys
 
 import torch
 
@@ -142,7 +143,8 @@ def main():
     if a.out:
         json.dump(res, open(a.out, "w"), indent=1)
     print(f"{sum(r['ok'] for r in res)}/{len(res)}", "PASS" if ok else "FAIL", flush=True)
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

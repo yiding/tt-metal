@@ -29,6 +29,7 @@ import ttnn
 from models.demos.blackhole.nc95.tt import dsa as _dsa
 from models.demos.blackhole.nc95.tt import grammar
 from models.demos.blackhole.nc95.tt import residency as RS
+from models.demos.blackhole.nc95.tt import segments as SG
 from models.demos.blackhole.nc95.tt.dsa import DevPos, ceil32
 from models.demos.blackhole.nc95.tt.ops import DRAM
 from models.demos.blackhole.nc95.tt.runtime import trace_mb
@@ -307,16 +308,15 @@ class Decoder:
         elif key in self.traces:
             tid, pair = self.traces[key]
             RS.replayed(self, key)
-            ttnn.execute_trace(m.mesh, tid, cq_id=0, blocking=False)
+            SG.tracer(m).replay(tid)
         else:
             m.release_traces()  # before any eager run (module docstring; skipped when resident, N52)
             pair, h = self._run(Sp, kind)  # the real step, eager (compiles the bucket's programs)
             out = self._token(pair, kind, params, pos0)
             t0 = time.time()
-            with RS.capturing(self, key) as cap:
-                cap.tid = tid = ttnn.begin_trace_capture(m.mesh, cq_id=0)
-                tpair, _ = self._run(Sp, kind)
-                ttnn.end_trace_capture(m.mesh, tid, cq_id=0)
+            with RS.capturing(self, key) as cap:  # N38 + N52: one handle per key (a SegmentedTrace with the cache on)
+                tid, (tpair, _) = SG.tracer(m).capture(lambda: self._run(Sp, kind), label=str(key),
+                                                       on_begin=lambda t: setattr(cap, "tid", t))
                 self.traces[key] = (tid, tpair)
             self.capture_s[key] = time.time() - t0
             self.trace_mb[key] = trace_mb(m.mesh)
@@ -325,14 +325,14 @@ class Decoder:
 
     def release(self):
         for tid, _ in self.traces.values():
-            ttnn.release_trace(self.m.mesh, tid)
+            SG.tracer(self.m).release(tid)
         self.traces.clear()
         RS.forget(self)
 
     def release_key(self, key):
         """N52 residency: release one key's trace (the region budget's LRU)"""
         tid, _ = self.traces.pop(key)
-        ttnn.release_trace(self.m.mesh, tid)
+        SG.tracer(self.m).release(tid)  # N38: a SegmentedTrace releases all its segments
         RS.forget(self, key)
 
 
@@ -573,7 +573,7 @@ class SpecDecoder:
         if key in self.traces:
             tid, out = self.traces[key]
             RS.replayed(self, key)
-            ttnn.execute_trace(self.m.mesh, tid, cq_id=0, blocking=False)
+            SG.tracer(self.m).replay(tid)
             return out
         if DEBUG:
             print("spec eager+capture", key, flush=True)
@@ -582,9 +582,7 @@ class SpecDecoder:
             out_host = ttnn.to_torch(ttnn.get_device_tensors(out)[0]).float()
         t0 = time.time()
         with RS.capturing(self, key) as cap:
-            cap.tid = tid = ttnn.begin_trace_capture(self.m.mesh, cq_id=0)
-            tout = fn()
-            ttnn.end_trace_capture(self.m.mesh, tid, cq_id=0)
+            tid, tout = SG.tracer(self.m).capture(fn, label=str(key), on_begin=lambda t: setattr(cap, "tid", t))
             self.traces[key] = (tid, tout)
         self.capture_s[str(key)] = time.time() - t0
         self.trace_mb[str(key)] = trace_mb(self.m.mesh)
@@ -712,7 +710,7 @@ class SpecDecoder:
 
     def release(self):
         for tid, _ in self.traces.values():
-            ttnn.release_trace(self.m.mesh, tid)
+            SG.tracer(self.m).release(tid)
         self.traces.clear()
         self.warm = False
         self.cur = None
@@ -722,7 +720,7 @@ class SpecDecoder:
     def release_key(self, key):
         """N52 residency: release one key's trace (the region budget's LRU); warm / cur / _s_ran stay"""
         tid, _ = self.traces.pop(key)
-        ttnn.release_trace(self.m.mesh, tid)
+        SG.tracer(self.m).release(tid)  # N38: a SegmentedTrace releases all its segments
         RS.forget(self, key)
 
 

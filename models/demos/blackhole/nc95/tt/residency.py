@@ -324,6 +324,8 @@ def _failed(m, dec, key, cap, err, need, others, used):
             ttnn.release_trace(m.mesh, cap.tid)
         except Exception as e2:  # noqa: BLE001
             logger.error("nc95 residency: release of the failed trace %s: %s", cap.tid, e2)
+    elif re.search(r"Creating trace buffers of size", str(err)):  # N38: a segmented capture (no cap.tid) ended and
+        leaked = True  # released its own segments; a placement failure of one of them still leaked its size
     dec.traces.pop(key, None)
     if leaked:  # tt-metal's message names the counter after the bump; else the key's estimate (a lower bound)
         mt = re.search(r"Creating trace buffers of size (\d+)B", str(err))

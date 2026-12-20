@@ -147,6 +147,8 @@ class MoELayer:
             from models.demos.blackhole.nc95.tt.fused import resid
 
             self.lnorm_rep = resid.replicate_rows(ck.f32(prefix + "routed_expert_norm.weight"), mesh)
+        # N38 expert cache (tt/cache_path.CachePath sets them on the cached layers; None: the cache off / resident)
+        self.cache, self.cache_row, self.cache_layer = None, None, None
         self.banked = BANKED and EXPERTS_FUSED and FUSED_GROUPED and ROUTE_FUSED
         if self.banked:
             from models.demos.blackhole.nc95.tt.fused import experts_idx, xlayout
@@ -451,6 +453,8 @@ class MoELayer:
         if self.banked and T > 16:
             indexed = False  # the banked layout has no composed indexed path: the fused grouped one
         if indexed:  # indexed mode: at most E ids per call
+            if self.cache is not None and ROUTE_FUSED and T <= 16:
+                return self._call_cached(xs, xf, return_routing, parts)
             if ROUTE_FUSED and T <= 16:
                 self._xsh = ops.ds_shard(xs, self.gate, self.down)  # one activation shard for gate and down (or None)
                 try:
@@ -487,7 +491,39 @@ class MoELayer:
         acc = ops.all_reduce(acc)  # [1, 1, T, 768] fp32, all experts
         return self._tail(acc, xf, routing, return_routing, parts)
 
-    def _tail(self, acc, xf, routing, return_routing, parts=False):
+    def _call_cached(self, xs, xf, return_routing, parts):
+        """N38: the indexed fused path of a cached layer (tt/cache_path): down before the route (the remapped route
+        records lat), the expert cut after it, the cached experts and the shared expert in the device window, the resume
+        cut, the host's miss sum (host_lat, in the experts output's layout: N39 rows or TILE) added before the latent
+        all-reduce. Same ops as the resident path but the add (probe: + 0.0) and the order (down / gate, shared before
+        routed: independent programs)."""
+        ops, cache = self.ops, self.cache
+        T = int(tuple(xs.shape)[-2])
+        self._xsh = ops.ds_shard(xs, self.gate, self.down)
+        try:
+            lat = ops.linear(xs, self.down, xs=self._xsh)
+            logits = ops.linear(xs, self.gate, dtype=ttnn.float32, ck=ops.ck["hifi4"], xs=self._xsh)
+            routing, ids, w = self._route_fused.run(logits, self.bias_rep, self.card_off_u, k=self.k, e_local=self.E,
+                                                    scale=self.scale, dense=return_routing,
+                                                    remap=cache.remap(self, T, lat))
+        finally:
+            if self._xsh is not None:
+                ttnn.deallocate(self._xsh)
+            self._xsh = None
+        cache.cut(self, T)
+        fold = AR_FOLD and SMALL_FUSED and ops.tp > 1  # the latent norm sums the gathered parts
+        rows = fold and ar_rows.admit(T, ops.tp)
+        acc = self.experts_slots(lat, ids, w, rows=rows)
+        zfold = self._zfold(parts, T)
+        part = self._shared(xf, zfold)
+        pg = ops.all_reduce(part, parts=True) if zfold else None
+        cache.resume(self, T)
+        acc = ttnn.add(acc, cache.host_lat(T, acc))  # N49 gathered parts: host_lat is too (cache_path)
+        routed = self._routed(ops.all_reduce(acc, parts=fold))
+        out = self._combine(part, routed, zfold, parts, pg)
+        return (out, routing) if return_routing else out
+
+    def _routed(self, acc):
         ops = self.ops
         T = int(tuple(acc.shape)[-2])
         if SMALL_FUSED and T <= FUSED_ROWS:
@@ -495,23 +531,41 @@ class MoELayer:
 
             # bf16(rms(bf16(acc))); acc may be the gathered parts [tp, 1, T, 768] (summed in card order inside)
             xn = resid.norm(acc, self.lnorm_rep, shard=ops.ds_cfg(self.up, T))  # N29: + up's activation shard
-            routed = ops.linear(ops.ds_out(xn, self.up), self.up, dtype=ttnn.float32)
-        else:
-            acc = ops.f32(ops.bf16(acc))  # reference rounding point r(acc) before the latent norm
-            routed = ops.linear(ops.rms(acc, self.lnorm), self.up, dtype=ttnn.float32)  # replicated
+            return ops.linear(ops.ds_out(xn, self.up), self.up, dtype=ttnn.float32)
+        acc = ops.f32(ops.bf16(acc))  # reference rounding point r(acc) before the latent norm
+        return ops.linear(ops.rms(acc, self.lnorm), self.up, dtype=ttnn.float32)  # replicated
+
+    def _zfold(self, parts, T):
+        """the shared expert's partial goes to the residual write as gathered parts (resid.ZParts)"""
+        return self.ops.tp > 1 and parts and AR_FOLD and T <= FUSED_ROWS
+
+    def _shared(self, xf, zfold):
+        ops = self.ops
         sh = _relu2_bf16(ops, ops.linear(xf, self.sw1), self.d.relu2_clamp, self.sw2)
-        zfold = ops.tp > 1 and parts and AR_FOLD and T <= FUSED_ROWS
-        part = ops.linear_ar(sh, self.sw2, parts=zfold)  # N39: row-major live rows when gathered for the residual write
+        return ops.linear_ar(sh, self.sw2, parts=zfold)  # N39: row-major live rows when gathered for the residual write
+
+    def _tail(self, acc, xf, routing, return_routing, parts=False):
+        T = int(tuple(acc.shape)[-2])
+        routed = self._routed(acc)
+        zfold = self._zfold(parts, T)
+        out = self._combine(self._shared(xf, zfold), routed, zfold, parts)
+        return (out, routing) if return_routing else out
+
+    def _combine(self, part, routed, zfold, parts, pg=None):
+        """pg: part's all-gathered parts when the caller already ran that all-reduce (the cached path's window)."""
+        ops = self.ops
         if zfold:
             from models.demos.blackhole.nc95.tt.fused import resid
 
-            out = resid.ZParts(ops.all_reduce(part, parts=True), routed, 1.0 / ops.tp)  # summed in the residual write
+            if pg is None:
+                pg = ops.all_reduce(part, parts=True)
+            out = resid.ZParts(pg, routed, 1.0 / ops.tp)  # summed in the residual write
         elif ops.tp > 1:
             part = ttnn.add(part, ttnn.multiply(routed, 1.0 / ops.tp))
             out = ops.all_reduce(part, parts=parts)
         else:
             out = ttnn.add(part, routed)
-        return (out, routing) if return_routing else out
+        return out
 
 
 class DenseFFN:

@@ -15,6 +15,7 @@ byte; and interleaved_from_image of it must give the source bytes back.
 
 import argparse
 import json
+import sys
 import tempfile
 from pathlib import Path
 
@@ -82,7 +83,8 @@ def main():
     if a.out:
         json.dump(res, open(a.out, "w"), indent=1)
     print("PASS" if ok else "FAIL", flush=True)
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

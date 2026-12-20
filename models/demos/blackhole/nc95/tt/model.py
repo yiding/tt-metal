@@ -21,6 +21,7 @@ import ttnn
 from models.demos.blackhole.nc95 import config as C
 from models.demos.blackhole.nc95.reference.checkpoint import Checkpoint
 from models.demos.blackhole.nc95.tt import dsmm
+from models.demos.blackhole.nc95.tt import expert_cache
 from models.demos.blackhole.nc95.tt import residency as RS
 from models.demos.blackhole.nc95.tt import runtime as R
 from models.demos.blackhole.nc95.tt import weights as Wt
@@ -313,6 +314,13 @@ class NC95Device:
         self.masks = MaskCache(mesh)
         self.vocab_ar = self.vocab_arange() if "head" in W else None
         self._key_ar = {}
+        # N38 expert cache (NC95_EXPERT_CACHE; off: None, the decoders' traces are plain ttnn traces)
+        self.cache_path = None
+        cfg = expert_cache.config_from_env()
+        if cfg is not None:
+            from models.demos.blackhole.nc95.tt.cache_path import CachePath
+
+            self.cache_path = CachePath(self, cfg)
         self.load_s = time.time() - t0
 
     def _vec_r(self, name):

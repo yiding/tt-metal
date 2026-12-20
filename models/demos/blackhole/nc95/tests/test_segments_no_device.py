@@ -1,0 +1,699 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""No-device gates of the N38 segmented traces (tt/segments.py) and the cached MoE cut (tt/cache_path.py, tt/moe.py).
+
+Ports of qwen38_flash_next/tests/test_segments_no_device.py (recorder layout, failure release, refusals, replay with
+cut service and pauses, overlapped read behind an event on cq 1 or one queue, D43 deferred bookkeeping, flush outside a
+replay) and of the M5 pass / tail hook gates, with the nc95 cut port in place of the q38fn host-routed readback; plus
+the nc95 parts: the Tracer's plain path is exactly the decoders' pre-N38 ttnn calls (the cache off), the decoders trace
+through it, the cached MoE call's op order and cuts, the eager cut service, the record format, the moe_route default
+build's arguments unchanged, the 2-CQ open only with the cache on. Imports ttnn; opens no device.
+"""
+
+from __future__ import annotations
+
+import itertools
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+import torch
+
+ttnn = pytest.importorskip("ttnn")
+
+from models.demos.blackhole.nc95.tt import expert_cache as EC  # noqa: E402
+from models.demos.blackhole.nc95.tt import segments as SG  # noqa: E402
+
+# -- a fake ttnn for the recorder / replayer --------------------------------------------------------------------------
+
+
+class FakeTraceTTNN:
+    """Trace capture, replay, events and plain trace calls logged to ``events``."""
+
+    def __init__(self) -> None:
+        self.events: list[tuple] = []
+        self._ids = itertools.count(100)
+        self.open: int | None = None
+        self.fail_begin_at: int | None = None
+
+    def begin_trace_capture(self, mesh, cq_id=0):
+        if self.open is not None:
+            raise AssertionError("nested trace capture")
+        trace_id = next(self._ids)
+        if self.fail_begin_at is not None and trace_id >= self.fail_begin_at:
+            raise RuntimeError("injected begin failure")
+        self.open = trace_id
+        self.events.append(("begin", trace_id, cq_id))
+        return trace_id
+
+    def end_trace_capture(self, mesh, trace_id, cq_id=0):
+        assert self.open == trace_id, (self.open, trace_id)
+        self.open = None
+        self.events.append(("end", trace_id, cq_id))
+
+    def release_trace(self, mesh, trace_id):
+        self.events.append(("release", trace_id))
+
+    def _ttnn_execute_trace(self, mesh, trace_id, cq_id=0, blocking=True):
+        assert blocking is False
+        self.events.append(("execute", trace_id))
+
+    def execute_trace(self, mesh, trace_id, cq_id=0, blocking=True):
+        self.events.append(("execute_trace", trace_id, cq_id, blocking))
+
+    def record_event(self, mesh, cq_id=0):
+        self.events.append(("record", cq_id))
+        return ("event", cq_id)
+
+    def wait_for_event(self, cq_id, event):
+        self.events.append(("wait", cq_id, event))
+
+
+@pytest.fixture
+def fake_ttnn(monkeypatch):
+    fake = FakeTraceTTNN()
+    for name in ("begin_trace_capture", "end_trace_capture", "release_trace", "_ttnn_execute_trace", "execute_trace",
+                 "record_event", "wait_for_event"):
+        monkeypatch.setattr(SG.ttnn, name, getattr(fake, name), raising=False)
+    return fake
+
+
+class FakePort:
+    """The cut port (tt/cache_path.CachePath's read / compute / write), logged to the fake's events."""
+
+    def __init__(self, events, compute=None):
+        self.events, self._compute = events, compute
+
+    def read(self, cut, cq_id):
+        self.events.append(("read", cut.layer, cq_id))
+        return torch.full((4,), cut.layer, dtype=torch.int32)
+
+    def compute(self, cut, host, replayer):
+        self.events.append(("routed", cut.layer))
+        return None if self._compute is None else self._compute(cut, host, replayer)
+
+    def write(self, cut, routed, cq_id):
+        self.events.append(("write", cut.layer, cq_id))
+
+
+# -- recorder ---------------------------------------------------------------------------------------------------------
+
+
+def test_recorder_cuts_and_pauses_lay_out_segments(fake_ttnn) -> None:
+    recorder = SG.SegmentRecorder(mesh_device=object())
+    port = FakePort(fake_ttnn.events)
+    with recorder.capture("decode") as trace:
+        recorder.expert_cut(port, 6, 1)
+        recorder.pause("head")
+        recorder.expert_cut(port, 9, 3)
+        recorder.expert_cut(port, 10, 3)
+    assert trace.trace_ids == [100, 101, 102, 103, 104]
+    assert [cut.kind for cut in trace.cuts] == [SG.EXPERT, SG.PAUSE, SG.EXPERT, SG.EXPERT]
+    assert trace.pause_cursors() == (2,) and trace.layers() == (6, 9, 10) and trace.expert_cuts == 3
+    cut = trace.cuts[2]
+    assert (cut.layer, cut.rows, cut.port) == (9, 3, port)
+    kinds = [event[0] for event in fake_ttnn.events]  # strictly alternating begin / end, one open capture at a time
+    assert kinds == ["begin", "end"] * 5 and all(event[2] == 0 for event in fake_ttnn.events)
+    assert not recorder.capturing
+    trace.release(object())
+    assert [e for e in fake_ttnn.events if e[0] == "release"] == [("release", t) for t in range(100, 105)]
+    trace.release(object())  # idempotent
+    assert len([e for e in fake_ttnn.events if e[0] == "release"]) == 5
+    assert trace.summary()["segments"] == 5 and not trace.overlapped
+
+
+def test_recorder_failure_releases_every_captured_segment(fake_ttnn) -> None:
+    recorder = SG.SegmentRecorder(mesh_device=object())
+    with pytest.raises(RuntimeError, match="body failed"):
+        with recorder.capture("decode"):
+            recorder.expert_cut(FakePort(fake_ttnn.events), 3, 1)
+            raise RuntimeError("body failed")
+    events = fake_ttnn.events
+    assert ("end", 101, 0) in events and ("release", 101) in events  # the open segment ended and released
+    assert ("release", 100) in events
+    assert fake_ttnn.open is None and not recorder.capturing
+
+
+def test_recorder_failure_at_a_cut_begin_releases_the_captured_segments(fake_ttnn) -> None:
+    recorder = SG.SegmentRecorder(mesh_device=object())
+    fake_ttnn.fail_begin_at = 101
+    with pytest.raises(RuntimeError, match="injected"):
+        with recorder.capture("decode"):
+            recorder.expert_cut(FakePort(fake_ttnn.events), 3, 1)
+    assert ("release", 100) in fake_ttnn.events and fake_ttnn.open is None and not recorder.capturing
+
+
+def test_recorder_refuses_cuts_outside_a_capture_and_nested_captures(fake_ttnn) -> None:
+    recorder = SG.SegmentRecorder(mesh_device=object())
+    with pytest.raises(SG.SegmentError, match="outside"):
+        recorder.pause("head")
+    with pytest.raises(SG.SegmentError, match="outside"):
+        recorder.expert_cut(FakePort([]), 1, 1)
+    with pytest.raises(SG.SegmentError, match="inside"):
+        with recorder.capture("outer"):
+            with recorder.capture("inner"):
+                pass
+    with pytest.raises(ValueError, match="kind"):
+        SG.SegmentCut("host-routed", "x")
+
+
+def test_cut_observer_sees_every_cut_before_its_segment_ends(fake_ttnn) -> None:
+    recorder = SG.SegmentRecorder(mesh_device=object(), overlap=True)
+    seen = []
+    recorder.cut_observer = lambda cut: seen.append((cut.kind, cut.layer, fake_ttnn.open))
+    with recorder.capture("decode"):
+        recorder.expert_cut(FakePort([]), 7, 1)
+        recorder.resume_cut(7, 1)
+    assert seen == [(SG.EXPERT, 7, 100), (SG.RESUME, 7, 101)]
+
+
+def test_validate_refuses_a_released_or_malformed_trace() -> None:
+    trace = SG.SegmentedTrace("t", trace_ids=[1, 2], cuts=[])
+    with pytest.raises(SG.SegmentError, match="2 segments for 0 cuts"):
+        trace.validate()
+    trace = SG.SegmentedTrace("t", trace_ids=[1], released=True)
+    with pytest.raises(SG.SegmentError, match="released"):
+        trace.validate()
+
+
+# -- replayer ---------------------------------------------------------------------------------------------------------
+
+
+def test_replayer_services_cuts_between_segments_and_returns_at_pauses(fake_ttnn) -> None:
+    recorder = SG.SegmentRecorder(mesh_device=object())
+    port = FakePort(fake_ttnn.events)
+    with recorder.capture("decode") as trace:
+        recorder.pause("head")
+        for layer in (6, 9):
+            recorder.expert_cut(port, layer, 1)
+    fake_ttnn.events.clear()
+    replayer = SG.SegmentReplayer(object())
+    assert replayer.run(trace) == trace.pause_cursors()[0] == 1
+    assert fake_ttnn.events == [("execute", 100)]
+    fake_ttnn.events.clear()
+    assert replayer.run(trace, 1) == trace.segments == 4
+    assert fake_ttnn.events == [
+        ("execute", 101), ("read", 6, 0), ("routed", 6), ("write", 6, 0),
+        ("execute", 102), ("read", 9, 0), ("routed", 9), ("write", 9, 0),
+        ("execute", 103),
+    ]
+    counters = replayer.counters
+    assert (counters.runs, counters.segments, counters.cuts) == (2, 4, 2)
+    assert counters.per(2)["cuts"] == 1.0 and counters.snapshot()["segments"] == 4
+    counters.reset()
+    assert counters.snapshot()["cuts"] == 0
+    with pytest.raises(SG.SegmentError, match="cursor"):
+        replayer.run(trace, 4)
+    with pytest.raises(SG.SegmentError, match="captured on cq"):
+        SG.SegmentReplayer(object(), cq_id=1).run(trace)
+    trace.release(object())
+    with pytest.raises(SG.SegmentError, match="released"):
+        replayer.run(trace)
+
+
+@pytest.mark.parametrize("read_cq", [1, 0])
+def test_overlapped_replay_reads_behind_an_event_while_the_window_runs(fake_ttnn, read_cq) -> None:
+    """Overlapped captures cut each cached layer twice; the replayer enqueues the window (cached experts + shared
+    expert) before the read (on cq 1 behind an event of the segment before the cut) and writes behind it."""
+
+    recorder = SG.SegmentRecorder(mesh_device=object(), overlap=True)
+    port = FakePort(fake_ttnn.events)
+    with recorder.capture("decode") as trace:
+        recorder.pause("head")
+        recorder.expert_cut(port, 6, 3)
+        recorder.resume_cut(6, 3)
+    assert [cut.kind for cut in trace.cuts] == [SG.PAUSE, SG.EXPERT, SG.RESUME]
+    assert trace.overlapped and trace.segments == 4
+    fake_ttnn.events.clear()
+    replayer = SG.SegmentReplayer(object(), read_cq_id=read_cq)
+    assert replayer.run(trace) == 1
+    assert replayer.run(trace, 1) == 4
+    if read_cq == 1:
+        between = [("record", 0), ("execute", 102), ("wait", 1, ("event", 0)), ("read", 6, 1)]
+    else:  # one queue: no event, the read waits for the window too
+        between = [("execute", 102), ("read", 6, 0)]
+    assert fake_ttnn.events == [("execute", 100), ("execute", 101), *between, ("routed", 6), ("write", 6, 0),
+                                ("execute", 103)]
+    # without overlap the recorder ignores resume: one cut per layer
+    plain = SG.SegmentRecorder(mesh_device=object())
+    with plain.capture("plain") as flat:
+        plain.expert_cut(port, 6, 3)
+        plain.resume_cut(6, 3)
+    assert [cut.kind for cut in flat.cuts] == [SG.EXPERT] and not flat.overlapped
+
+
+def test_replayer_refuses_a_resume_without_its_read(fake_ttnn) -> None:
+    trace = SG.SegmentedTrace("bad", trace_ids=[1, 2], cuts=[SG.SegmentCut(SG.RESUME, "r", layer=1, rows=1)])
+    with pytest.raises(SG.SegmentError, match="without its read"):
+        SG.SegmentReplayer(object()).run(trace)
+
+
+def test_replayer_runs_deferred_cut_bookkeeping_after_the_next_enqueue(fake_ttnn) -> None:
+    """D43: a cut's ``defer``-ed bookkeeping runs right after the next segment is enqueued, before the next cut's read,
+    and the last cut's before ``run`` returns."""
+
+    events = fake_ttnn.events
+
+    def compute(cut, host, replayer):
+        replayer.defer(lambda: events.append(("bookkeeping", cut.layer, int(host[0]))))
+        return None
+
+    recorder = SG.SegmentRecorder(mesh_device=object())
+    port = FakePort(events, compute)
+    with recorder.capture("decode") as trace:
+        for layer in (5, 6):
+            recorder.expert_cut(port, layer, 1)
+    events.clear()
+    replayer = SG.SegmentReplayer(object())
+    replayer.run(trace)
+    t = trace.trace_ids
+    order = [e[:2] for e in events if e[0] in ("execute", "read", "write", "bookkeeping")]
+    assert order == [("execute", t[0]), ("read", 5), ("write", 5),
+                     ("execute", t[1]), ("bookkeeping", 5), ("read", 6), ("write", 6),
+                     ("execute", t[2]), ("bookkeeping", 6)]
+    assert ("bookkeeping", 6, 6) in events and not replayer._deferred
+
+
+def test_replayer_flushes_deferred_work_outside_a_replay(fake_ttnn) -> None:
+    """D43: a cut serviced outside ``run`` (an eager cut) flushes its own deferred work before returning;
+    ``flush_deferred`` runs work queued by work, in order."""
+
+    replayer = SG.SegmentReplayer(object())
+    log = []
+    replayer.defer(lambda: (log.append(1), replayer.defer(lambda: log.append(3))))
+    replayer.defer(lambda: log.append(2))
+    replayer.flush_deferred()
+    assert log == [1, 2, 3] and not replayer._deferred
+    port = FakePort(fake_ttnn.events, lambda cut, host, rp: rp.defer(lambda: log.append("eager")))
+    replayer.service(SG.SegmentCut(SG.EXPERT, "eager", layer=4, rows=1, port=port), read_cq_id=0)
+    assert log[-1] == "eager" and not replayer._deferred
+
+
+def test_pass_hooks_run_before_a_first_segment_and_tail_hooks_only_outside_a_replay(fake_ttnn) -> None:
+    """M5 C2 / C6: pass hooks before a trace with expert cuts is replayed from segment 0 (not from a pause cursor, not
+    for a trace without cuts); tail hooks at ``pass_tail`` outside a replay only."""
+
+    recorder = SG.SegmentRecorder(mesh_device=object())
+    port = FakePort(fake_ttnn.events)
+    with recorder.capture("step") as trace:
+        recorder.pause("head")
+        recorder.expert_cut(port, 6, 1)
+    with recorder.capture("commit") as plain:
+        pass
+    replayer = SG.SegmentReplayer(object())
+    hooks, tails = [], []
+    replayer.pass_hooks.append(lambda t: hooks.append((t.label, len(fake_ttnn.events))))
+    replayer.tail_hooks.append(lambda: tails.append(replayer._depth))
+    fake_ttnn.events.clear()
+    replayer.run(trace)
+    replayer.run(trace, 1)
+    replayer.run(plain)
+    assert hooks == [("step", 0)]
+    replayer.pass_tail()
+    assert tails == [0]
+    replayer._depth = 1
+    replayer.pass_tail()
+    assert tails == [0]
+
+
+# -- the tracer (the decoders' trace calls) ---------------------------------------------------------------------------
+
+
+def test_plain_tracer_is_exactly_the_pre_n38_trace_calls(fake_ttnn) -> None:
+    """Cache off: capture = begin / fn / end on cq 0, replay = execute_trace(cq 0, blocking False), release =
+    release_trace: the decoders' calls before N38, nothing else."""
+
+    tr = SG.Tracer(object())
+    assert not tr.segmented
+    tid, out = tr.capture(lambda: (fake_ttnn.events.append(("body",)), "out")[1])
+    tr.replay(tid)
+    tr.release(tid)
+    assert out == "out" and tr.segments(tid) == 1
+    assert fake_ttnn.events == [("begin", 100, 0), ("body",), ("end", 100, 0), ("execute_trace", 100, 0, False),
+                                ("release", 100)]
+
+
+def test_segmented_tracer_captures_and_replays_every_segment(fake_ttnn) -> None:
+    recorder = SG.SegmentRecorder(mesh_device=object(), overlap=True)
+    replayer = SG.SegmentReplayer(object(), read_cq_id=1)
+    tr = SG.Tracer(object(), recorder, replayer)
+    port = FakePort(fake_ttnn.events)
+
+    def body():
+        for layer in (6, 7):
+            recorder.expert_cut(port, layer, 3)
+            recorder.resume_cut(layer, 3)
+        return "pair"
+
+    handle, out = tr.capture(body, label="step")
+    assert out == "pair" and tr.segments(handle) == 5 and handle.layers() == (6, 7)
+    fake_ttnn.events.clear()
+    tr.replay(handle)
+    assert [e for e in fake_ttnn.events if e[0] == "execute"] == [("execute", t) for t in handle.trace_ids]
+    assert [e for e in fake_ttnn.events if e[0] == "read"] == [("read", 6, 1), ("read", 7, 1)]
+    tr.release(handle)
+    assert handle.released
+    with pytest.raises(ValueError):
+        SG.Tracer(object(), recorder, None)
+    with recorder.capture("paused") as paused:
+        recorder.pause("p")
+    with pytest.raises(SG.SegmentError, match="pause"):
+        tr.replay(paused)
+
+
+def test_decoders_trace_through_the_model_tracer() -> None:
+    """decode.py / lanes.py capture, replay and release only through segments.tracer(m) (no direct ttnn trace calls)."""
+    import inspect
+
+    from models.demos.blackhole.nc95.tt import decode, lanes
+
+    for mod in (decode, lanes):
+        src = inspect.getsource(mod)
+        for call in ("begin_trace_capture", "end_trace_capture", "execute_trace", "release_trace("):
+            assert f"ttnn.{call}" not in src, (mod.__name__, call)
+        assert "SG.tracer(" in src
+    m = SimpleNamespace(mesh=object())
+    t = SG.tracer(m)
+    assert SG.tracer(m) is t and not t.segmented
+
+
+# -- the cached MoE call ----------------------------------------------------------------------------------------------
+
+
+class _Log(list):
+    def op(self, name, out=None):
+        self.append(name)
+        return out if out is not None else SimpleNamespace(name=name, shape=(1, 1, 3, 768))
+
+
+def _moe_with_fakes(monkeypatch, log, tp=2):
+    from models.demos.blackhole.nc95.tt import moe as MO
+
+    T = 3
+    x = SimpleNamespace(name="xs", shape=(1, 1, T, 3072))
+    ops = SimpleNamespace(
+        tp=tp, ck={"hifi4": "ck"},
+        ds_shard=lambda x, *ws: log.op("ds_shard"),
+        linear=lambda x, w, dtype=None, ck=None, xs=None: log.op(f"linear:{w}", SimpleNamespace(name=w, shape=(1, 1, T, 768))),
+        all_reduce=lambda x, parts=False: log.op(f"all_reduce:{x.name}:{parts}", SimpleNamespace(name=f"ar({x.name})", shape=(1, 1, T, 768))),
+        linear_ar=lambda x, w, parts=False: log.op(f"linear_ar:{w}:{parts}", SimpleNamespace(name=w, shape=(1, 1, T, 768))),
+        ds_cfg=lambda w, T: f"cfg({w})",
+        ds_out=lambda x, w: x,
+    )
+    moe = MO.MoELayer.__new__(MO.MoELayer)
+    moe.ops, moe.k, moe.E, moe.scale, moe.banked = ops, 10, 256, 3.16, True
+    moe.gate, moe.down, moe.up, moe.sw1, moe.sw2 = "gate", "down", "up", "sw1", "sw2"
+    moe.bias_rep, moe.card_off_u, moe.lnorm_rep = "bias", "off", "lnorm"
+    moe.d = SimpleNamespace(relu2_clamp=16.0)
+    moe._route_fused = SimpleNamespace(run=lambda logits, b, o, k, e_local, scale, dense=True, remap=None: (
+        log.op(f"route:{logits.name}:dense={dense}:remap={remap}"), "routing", "ids", "w")[1:])
+    moe.experts_slots = lambda lat, ids, w, rows=False: log.op(f"experts:{lat.name}:rows={rows}",
+                                                              SimpleNamespace(name="acc", shape=(1, 1, T, 768), rows=rows))
+    monkeypatch.setattr(MO.ar_rows, "is_rows", lambda t: getattr(t, "rows", False))
+    monkeypatch.setattr(MO.ttnn, "deallocate", lambda t: log.op("deallocate"))
+    monkeypatch.setattr(MO.ttnn, "add", lambda a, b: log.op(f"add:{a.name}+{b}", SimpleNamespace(name="acc+h", shape=a.shape)))
+    monkeypatch.setattr(MO, "_relu2_bf16", lambda ops, x, c, w_next=None: log.op(f"relu2:{w_next}",
+                                                                                   SimpleNamespace(name="sh", shape=x.shape)))
+    from models.demos.blackhole.nc95.tt.fused import resid
+
+    monkeypatch.setattr(resid, "norm", lambda acc, w, shard=None: log.op(f"norm:{acc.name}:{shard}",
+                                                                         SimpleNamespace(name="n", shape=acc.shape)))
+    monkeypatch.setattr(resid, "ZParts", lambda pg, routed, s: ("zparts", pg.name, routed.name))
+    cache = SimpleNamespace(
+        remap=lambda m, T, lat: f"remap({lat.name})",
+        cut=lambda m, T: log.op(f"cut:{T}"),
+        resume=lambda m, T: log.op(f"resume:{T}"),
+        host_lat=lambda T, acc: f"host_lat({acc.name},rows={acc.rows})",
+    )
+    moe.cache, moe.cache_row, moe.cache_layer = cache, 0, 6
+    return moe, x
+
+
+def test_cached_moe_call_cuts_after_the_route_and_adds_host_lat_before_the_latent_all_reduce(monkeypatch) -> None:
+    log = _Log()
+    moe, x = _moe_with_fakes(monkeypatch, log)
+    out = moe(x, SimpleNamespace(name="xf", shape=(1, 1, 3, 3072)), parts=True)
+    assert log == [
+        "ds_shard", "linear:down", "linear:gate", "route:gate:dense=False:remap=remap(down)", "deallocate",
+        "cut:3",                                                    # expert cut: the record is written
+        "experts:down:rows=True", "linear:sw1", "relu2:sw2", "linear_ar:sw2:True", "all_reduce:sw2:True",  # window
+        "resume:3",                                                 # resume cut: host_lat written
+        "add:acc+host_lat(acc,rows=True)", "all_reduce:acc+h:True", "norm:ar(acc+h):cfg(up)", "linear:up",
+    ]
+    assert out == ("zparts", "ar(sw2)", "up")
+
+
+@pytest.mark.parametrize("rows,parts_dim,gathered", [(False, 1, False), (True, 1, False), (True, 2, True)])
+def test_cache_path_host_lat_matches_the_experts_output_layout(monkeypatch, rows, parts_dim, gathered) -> None:
+    """host_lat is handed out only in the experts output's own form: TILE, rows (this card's part) or N49's gathered
+    parts [tp, 1, T, L]; a buffer of another form is an assertion, not a broadcast add."""
+    from models.demos.blackhole.nc95.tt import cache_path as CP
+    from models.demos.blackhole.nc95.tt.fused import ar_rows
+
+    monkeypatch.setattr(ar_rows, "is_rows", lambda t: t.rows)
+    path = object.__new__(CP.CachePath)
+    acc = SimpleNamespace(rows=rows, shape=(parts_dim, 1, 3, 768))
+    for b_rows, b_gathered in ((False, False), (True, False), (True, True)):
+        path.buffers = lambda T, b=SimpleNamespace(rows=b_rows, gathered=b_gathered, host_lat="h"): b
+        if (b_rows, b_gathered) == (rows, gathered):
+            assert path.host_lat(3, acc) == "h"
+        else:
+            with pytest.raises(AssertionError):
+                path.host_lat(3, acc)
+
+
+def test_gathered_form_follows_the_experts_idx_gather(monkeypatch) -> None:
+    from models.demos.blackhole.nc95.tt import cache_path as CP
+    from models.demos.blackhole.nc95.tt.fused import line_gather
+
+    monkeypatch.setattr(CP, "rows_form", lambda tp, T: True)
+    monkeypatch.setattr(line_gather, "admit", lambda T, tp: tp == 2 and T <= 6)
+    monkeypatch.setattr(line_gather, "XIDX", True)
+    assert CP.gathered_form(2, 3) and not CP.gathered_form(2, 8) and not CP.gathered_form(1, 3)
+    monkeypatch.setattr(line_gather, "XIDX", False)
+    assert not CP.gathered_form(2, 3)
+    monkeypatch.setattr(CP, "rows_form", lambda tp, T: False)
+    monkeypatch.setattr(line_gather, "XIDX", True)
+    assert not CP.gathered_form(2, 3)
+
+
+def test_resident_moe_call_is_unchanged_by_the_refactor(monkeypatch) -> None:
+    """cache None: route (gate) first, then down, experts, latent all-reduce, norm, up, then the shared expert and its
+    all-reduce in the residual write (the pre-N38 order)."""
+    log = _Log()
+    moe, x = _moe_with_fakes(monkeypatch, log)
+    moe.cache = None
+    moe.route_slots = lambda xs, dense=True: (log.op(f"route_slots:dense={dense}"), "routing", "ids", "w")[1:]
+    out = moe(x, SimpleNamespace(name="xf", shape=(1, 1, 3, 3072)), parts=True)
+    assert log == ["ds_shard", "route_slots:dense=False", "linear:down", "deallocate", "experts:down:rows=True",
+                   "all_reduce:acc:True", "norm:ar(acc):cfg(up)", "linear:up", "linear:sw1", "relu2:sw2",
+                   "linear_ar:sw2:True", "all_reduce:sw2:True"]
+    assert out == ("zparts", "ar(sw2)", "up")
+
+
+# -- the cache path's host parts --------------------------------------------------------------------------------------
+
+
+def test_record_words_and_unpack_roundtrip() -> None:
+    from models.demos.blackhole.nc95.tt.fused import moe_route
+
+    for T in (1, 2, 3, 6, 16):
+        S, L = T * 10, 768
+        n = moe_route.record_words(T, 10, L)
+        assert n % 8 == 0 and n >= 2 * S + T * L // 2 and n - (2 * S + T * L // 2) < 8
+        g = torch.Generator().manual_seed(T)
+        ids = torch.randint(0, 512, (T, 10), generator=g)
+        ws = torch.rand(T, 10, generator=g)
+        lat = torch.randn(T, L, generator=g).to(torch.bfloat16)
+        words = torch.zeros(n, dtype=torch.int32)
+        words[:S] = ids.reshape(-1).int()
+        words[S : 2 * S] = ws.reshape(-1).view(torch.int32)
+        words[2 * S : 2 * S + T * L // 2] = lat.reshape(-1).view(torch.int32)
+        gi, gw, gl = moe_route.unpack_record(words, T, 10, L)
+        assert torch.equal(gi, ids) and torch.equal(gw, ws) and torch.equal(gl.view(torch.int16), lat.view(torch.int16))
+
+
+def test_probe_table_rows_reproduce_the_default_route_ids() -> None:
+    """The probe table (identity contents) maps every card's experts to their local ids and the rest to NOT_CACHED,
+    so the remap build's ids / ws are the default build's (gid - off on the card, else 0)."""
+    cfg = EC.config_from_env({"NC95_EXPERT_CACHE": "on", "NC95_EXPERT_CACHE_PROBE": "1"})
+    table = EC.policy_from_config(cfg, 2).table()
+    assert table.shape == (2, 20, 512)
+    ids = np.arange(512)
+    for card in range(2):
+        r, w = EC.remap_reference(table[:, 3], card, ids, np.ones(512))
+        valid = (ids >= card * 256) & (ids < (card + 1) * 256)
+        assert np.array_equal(r, np.where(valid, ids - card * 256, 0)) and np.array_equal(w, valid.astype(np.float32))
+
+
+def test_eager_cut_is_serviced_at_once_and_a_captured_cut_splits(fake_ttnn, monkeypatch) -> None:
+    from models.demos.blackhole.nc95.tt import cache_path as CP
+
+    path = CP.CachePath.__new__(CP.CachePath)
+    path.recorder = SG.SegmentRecorder(object(), overlap=True)
+    path.replayer = SG.SegmentReplayer(object(), read_cq_id=1)
+    path.eager_cuts = 0
+    log = fake_ttnn.events
+    monkeypatch.setattr(path, "read", lambda cut, cq: (log.append(("read", cut.layer, cq)), torch.zeros(1))[1], raising=False)
+    monkeypatch.setattr(path, "compute", lambda cut, host, rp: log.append(("routed", cut.layer)), raising=False)
+    monkeypatch.setattr(path, "write", lambda cut, routed, cq: log.append(("write", cut.layer, cq)), raising=False)
+    moe = SimpleNamespace(cache_layer=9)
+    path.cut(moe, 1)
+    path.resume(moe, 1)  # eager: nothing
+    assert log == [("read", 9, 0), ("routed", 9), ("write", 9, 0)] and path.eager_cuts == 1
+    log.clear()
+    with path.recorder.capture("step") as trace:
+        path.cut(moe, 3)
+        path.resume(moe, 3)
+    assert [c.kind for c in trace.cuts] == [SG.EXPERT, SG.RESUME] and trace.cuts[0].port is path
+    assert not any(e[0] in ("read", "write") for e in log)
+
+
+def test_cache_path_refuses_buffers_first_allocated_inside_a_capture(fake_ttnn) -> None:
+    from models.demos.blackhole.nc95.tt import cache_path as CP
+
+    path = CP.CachePath.__new__(CP.CachePath)
+    path.recorder = SG.SegmentRecorder(object())
+    path.rows = {1: "buffers"}
+    with path.recorder.capture("step"):
+        assert path.buffers(1) == "buffers"
+        with pytest.raises(SG.SegmentError, match="before the capture"):
+            path.buffers(5)
+
+
+def test_cache_path_s2_is_probe_only() -> None:
+    from models.demos.blackhole.nc95.tt import cache_path as CP
+
+    cfg = EC.config_from_env({"NC95_EXPERT_CACHE": "on"})
+    with pytest.raises(NotImplementedError, match="probe"):
+        CP.CachePath(SimpleNamespace(tp=2, lanes=1), cfg)
+
+
+def test_mesh_opens_two_queues_only_with_the_cache_on(monkeypatch) -> None:
+    from models.demos.blackhole.nc95.tt import runtime as R
+
+    for name in (EC.CACHE_ENV, EC.PROBE_ENV):
+        monkeypatch.delenv(name, raising=False)
+    assert R.command_queues() == 1
+    monkeypatch.setenv(EC.CACHE_ENV, "off")
+    assert R.command_queues() == 1
+    monkeypatch.setenv(EC.CACHE_ENV, "on")
+    assert R.command_queues() == 2
+    # the open call: no num_command_queues argument with one queue (the pre-N38 call, N41's ring keyword included)
+    calls = []
+    monkeypatch.setenv("TT_METAL_SIMULATOR", "x")
+    monkeypatch.setattr(R, "require_kernel_root", lambda: None)
+    monkeypatch.setattr(R, "set_tp", lambda tp: None)
+    from models.demos.blackhole.qwen38_flash_next.ttnn import contracts
+
+    monkeypatch.setattr(contracts, "TP_SIZE", 2)
+    monkeypatch.setattr(ttnn, "set_fabric_config", lambda *a, **k: None)
+    monkeypatch.setattr(ttnn, "open_mesh_device", lambda **kw: (calls.append(kw), SimpleNamespace(enable_program_cache=lambda: None))[1])
+    for cqs, extra in ((1, {}), (2, {"num_command_queues": 2})):
+        calls.clear()
+        mesh = R.open_mesh(2, cqs=cqs)
+        base = {"mesh_shape", "l1_small_size", "trace_region_size", *R.mesh_open_l1_params()}  # N41's ring keyword
+        assert set(calls[0]) == base | set(extra) and mesh.nc95_cqs == cqs
+
+
+def _route_fakes(monkeypatch, got):
+    from models.demos.blackhole.nc95.tt.fused import moe_route as MR
+    from models.demos.blackhole.nc95.tt.fused import resid
+
+    class T_:
+        def __init__(self, name, shape, dtype=None):
+            self.name, self.shape, self.dtype = name, shape, dtype
+
+        def device(self):
+            return "mesh"
+
+        def buffer_address(self):
+            return hash(self.name) % 1000
+
+        def tensor_topology(self):
+            return None
+
+        def update_tensor_topology(self, t):
+            pass
+
+    fp = MR.fp
+    monkeypatch.setattr(fp, "allocate", lambda shape, dt, lay, mesh: T_(f"out{len(shape)}{shape[-1]}{shape[-2]}", shape))
+    monkeypatch.setattr(fp, "accessor_args", lambda t: [f"acc:{t.name}"])
+    monkeypatch.setattr(fp, "reader_kernel", lambda *a, **k: ("reader", a[2], k.get("defines")))
+    monkeypatch.setattr(fp, "writer_kernel", lambda src, crs, cta, rta, defines=(): ("writer", cta, rta, defines, src))
+    monkeypatch.setattr(fp, "compute_kernel", lambda *a, **k: ("compute", a[2], a[3], a[4] if len(a) > 4 else None))
+    monkeypatch.setattr(fp, "cb_descriptor", lambda i, dt, pb, n, crs: (i, pb, n))
+    monkeypatch.setattr(fp, "semaphore_descriptor", lambda i, crs: ("sem", i))
+    monkeypatch.setattr(fp, "program_descriptor", lambda ks, cbs, sems=None: (ks, cbs, sems))
+    monkeypatch.setattr(fp, "run_program", lambda io, desc: got.update(io=[t.name for t in io], desc=desc))
+    monkeypatch.setattr(MR.ttnn, "CoreCoord", lambda x, y: SimpleNamespace(x=x, y=y))
+    monkeypatch.setattr(MR.ttnn, "CoreRange", lambda a, b: (a.x, a.y))
+    monkeypatch.setattr(MR.ttnn, "CoreRangeSet", lambda rs: tuple(rs))
+    monkeypatch.setattr(resid, "cores_for", lambda mesh, n: [SimpleNamespace(x=i % 8, y=i // 8) for i in range(n)])
+    monkeypatch.setattr(resid, "noc_coords", lambda mesh: {(x, y): (x, y, 9 - x, 9 - y) for x in range(8) for y in range(8)})
+    return T_
+
+
+@pytest.mark.parametrize("cores,dense", [(1, True), (16, True), (16, False)])
+def test_moe_route_default_build_arguments_are_unchanged(monkeypatch, cores, dense) -> None:
+    """remap None: the program is the pre-N38 one (the single-core form's arguments pinned; the multi-core form's
+    taken as the reference); the remap build only appends to the writer (the table / record / lat accessors, their
+    runtime args, the ROUTE_REMAP / ROUTE_LT defines), the CBs (cb_tab 22, cb_lat 23, cb_rec 24) and the io; the
+    reader and the compute are unchanged."""
+    from models.demos.blackhole.nc95.tt.fused import moe_route as MR
+
+    got = {}
+    T_ = _route_fakes(monkeypatch, got)
+    lg, bias, off = T_("lg", (1, 1, 3, 512)), T_("bias", (1, 1, 32, 512)), T_("off", (1, 1, 1, 8))
+    MR.run(lg, bias, off, k=10, e_local=256, scale=3.16, cores=cores, dense=dense)
+    (reader, writer, compute), cbs, sems = got["desc"]
+    io = list(got["io"])
+    S, WST, ET = 30, 1, 16
+    if cores == 1:
+        sp = min(MR.SPLIT, ET - 1)
+        defs = [("ROUTE_EH", str(ET - sp)), ("ROUTE_T", "3"), ("ROUTE_K", "10")] if sp else []
+        w_cta = [3, ET, 256, 10, (2 * S + 31) // 32 * 32, WST] + [f"acc:{n}" for n in ("out45123", "out4301", "out4130", "off")]
+        assert writer[1] == w_cta and writer[3] == defs and len(writer[2][0][1]) == 4 and writer[4] == MR.WRITER
+        assert [c[0] for c in cbs] == [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 13, 14, 10, 12] + ([15, 16] if sp else [])
+        assert io == ["lg", "bias", "off", "out45123", "out4301", "out4130"]
+    else:
+        assert writer[4] == MR.MC_WRITER and len(writer[2]) == 16 and sems == [("sem", i) for i in (0, 1, 2)]
+        assert all(len(r[1]) == 5 + 4 * 16 for r in writer[2])
+        assert [c[0] for c in cbs] == [c[0] for c in MR.mc_cb_table(3, ET, 1, 16, WST, dense)]
+    lat = T_("lat", (1, 1, 3, 768), ttnn.bfloat16)
+    rec = T_("rec", (1, 1, 1, MR.record_words(3, 10, 768)))
+    MR.run(lg, bias, off, k=10, e_local=256, scale=3.16, cores=cores, dense=dense,
+           remap=MR.Remap(T_("tab", (1, 20, 512)), 4, rec, lat))
+    (reader2, writer2, compute2), cbs2, sems2 = got["desc"]
+    assert reader2 == reader and compute2 == compute and sems2 == sems and writer2[4] == writer[4]
+    n = len(writer[1])
+    assert writer2[1][:n] == writer[1] and writer2[1][n:] == ["acc:tab", "acc:rec", "acc:lat"]
+    extra = [hash("tab") % 1000, 4, hash("rec") % 1000, hash("lat") % 1000]
+    for (c1, r1), (c2, r2) in zip(writer[2], writer2[2]):  # every core: the default args, then the remap's
+        assert c1 == c2 and r2[: len(r1)] == r1 and r2[len(r1):] == extra
+    assert writer2[3] == list(writer[3]) + [("ROUTE_REMAP", "1"), ("ROUTE_LT", "24")]
+    assert cbs2[: len(cbs)] == cbs and [c[0] for c in cbs2[len(cbs):]] == [22, 23, 24]
+    assert got["io"] == io + ["tab", "lat", "rec"]
+
+
+def test_moe_route_remap_cbs_match_the_header_and_fit_l1() -> None:
+    """cb_tab / cb_lat / cb_rec in kernels/cbs.h are the indices the build uses, free in both forms' CB tables; the
+    CBs at 16 rows add ~50 KB per core (every core of the program holds every CB) on N40's ~240 KB: under 320 KB."""
+    import os
+    import re
+
+    from models.demos.blackhole.nc95.tt.fused import moe_route as MR
+
+    text = open(os.path.join(os.path.dirname(MR.__file__), "kernels", "cbs.h")).read()
+    h = {m.group(1): int(m.group(2)) for m in re.finditer(r"constexpr uint32_t (\w+) = (\d+);", text)}
+    T, k, L = 16, 10, 768
+    rec_bytes = (MR.record_words(T, k, L) * 4 + 31) // 32 * 32
+    r = MR.remap_cbs(L // 32, rec_bytes)
+    assert [i for i, _b, _n in r] == [h["cb_tab"], h["cb_lat"], h["cb_rec"]] == [22, 23, 24]
+    for dense in (False, True):
+        base = MR.mc_cb_table(T, 16, 1, 16, 5, dense)
+        assert not {i for i, *_ in base} & {i for i, *_ in r}
+        total = sum(b * n for _i, _d, b, n in base) + sum(b * n for _i, b, n in r)
+        assert total <= 320 * 1024, total
+    assert max(i for i, *_ in r) < 32  # NUM_CIRCULAR_BUFFERS (32 on Wormhole, 64 on Blackhole)

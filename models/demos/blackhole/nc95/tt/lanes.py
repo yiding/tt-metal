@@ -55,6 +55,7 @@ from models.demos.blackhole.nc95.tt.decode import (
     mask_needed,
     step_bucket,
 )
+from models.demos.blackhole.nc95.tt import segments as SG
 from models.demos.blackhole.nc95.tt.dsa import DevPos, DSALayer, LanePos
 from models.demos.blackhole.nc95.tt.ops import DRAM
 from models.demos.blackhole.nc95.tt.runtime import trace_mb
@@ -147,7 +148,7 @@ class _Traced:
         if key in self.traces:
             tid, out = self.traces[key]
             RS.replayed(self, key)
-            ttnn.execute_trace(self.m.mesh, tid, cq_id=0, blocking=False)
+            SG.tracer(self.m).replay(tid)
             return out
         if DEBUG:
             print("lanes eager+capture", key, flush=True)
@@ -156,9 +157,7 @@ class _Traced:
             out_host = ttnn.to_torch(ttnn.get_device_tensors(out)[0]).float()
         t0 = time.time()
         with RS.capturing(self, key) as cap:
-            cap.tid = tid = ttnn.begin_trace_capture(self.m.mesh, cq_id=0)
-            tout = fn()
-            ttnn.end_trace_capture(self.m.mesh, tid, cq_id=0)
+            tid, tout = SG.tracer(self.m).capture(fn, label=str(key), on_begin=lambda t: setattr(cap, "tid", t))
             self.traces[key] = (tid, tout)
         self.capture_s[str(key)] = time.time() - t0
         self.trace_mb[str(key)] = trace_mb(self.m.mesh)
@@ -170,7 +169,7 @@ class _Traced:
 
     def release(self):
         for tid, _ in self.traces.values():
-            ttnn.release_trace(self.m.mesh, tid)
+            SG.tracer(self.m).release(tid)
         self.traces.clear()
         self.warm = False
         self.cur = None
@@ -180,7 +179,7 @@ class _Traced:
     def release_key(self, key):
         """N52 residency: release one key's trace (the region budget's LRU); warm / cur / _s_ran stay"""
         tid, _ = self.traces.pop(key)
-        ttnn.release_trace(self.m.mesh, tid)
+        SG.tracer(self.m).release(tid)  # N38: a SegmentedTrace releases all its segments
         RS.forget(self, key)
 
 

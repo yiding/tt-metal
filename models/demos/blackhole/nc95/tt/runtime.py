@@ -105,7 +105,15 @@ def mesh_open_l1_params(environ=os.environ) -> dict:
     return {"worker_l1_size": BH_DEFAULT_WORKER_L1_SIZE - extra * 1024} if extra else {}
 
 
-def open_mesh(tp_size: int, l1_small_size: int = 24576, trace_region_size: int = 0):
+def command_queues() -> int:
+    """N38: 2 command queues when the expert cache is on (its cuts read the host record on cq 1 while cq 0 runs the
+    device window), else 1 (the mesh is opened exactly as before)."""
+    from models.demos.blackhole.nc95.tt import expert_cache
+
+    return 2 if expert_cache.config_from_env() is not None else 1
+
+
+def open_mesh(tp_size: int, l1_small_size: int = 24576, trace_region_size: int = 0, cqs: int | None = None):
     mode = require_sim_or_card()
     require_kernel_root()
     set_tp(tp_size)
@@ -114,10 +122,12 @@ def open_mesh(tp_size: int, l1_small_size: int = 24576, trace_region_size: int =
 
     assert contracts.TP_SIZE == tp_size
     ttnn.set_fabric_config(**contracts.FABRIC_CONFIG)
+    cqs = command_queues() if cqs is None else int(cqs)
+    extra = {"num_command_queues": cqs} if cqs != 1 else {}  # 1: the call as before N38
     try:
         mesh = ttnn.open_mesh_device(
             mesh_shape=ttnn.MeshShape(1, tp_size), l1_small_size=l1_small_size, trace_region_size=trace_region_size,
-            **mesh_open_l1_params(),
+            **mesh_open_l1_params(), **extra
         )
     except Exception:
         ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
@@ -125,6 +135,7 @@ def open_mesh(tp_size: int, l1_small_size: int = 24576, trace_region_size: int =
     mesh.enable_program_cache()
     mesh.nc95_mode = mode
     mesh.nc95_kernel_config_extra_kib = kernel_config_extra_kib()
+    mesh.nc95_cqs = cqs
     return mesh
 
 

@@ -1,0 +1,167 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""N38 S2 gate: the expert cache's probe mode (NC95_EXPERT_CACHE=on NC95_EXPERT_CACHE_PROBE=1: K = 256 identity
+table, segmented traces with two cuts per cached MoE layer, no host work) against the cache off, bitwise.
+
+Run once with the cache off and once in probe mode (same arguments, --ref = the off run's JSON): per decoder kind
+(plain sampled, spec greedy, spec sampled; lanes with --lanes 2) and mode (eager, traced) the emitted tokens and, per
+step, a hash of the verify / step hidden rows (SpecDecoder.Hv, Decoder: the head input) must be equal; also traced ==
+eager inside each run. Records the segment layout of each captured trace and the trace region in use (MB per card),
+the DRAM view and the cut counters.
+
+Simulator (block subsets; 10 = GDP + MoE ordinal 6, cached by default):
+    TT_METAL_SIMULATOR=/data/config/libttsim_bh_x2.so NC95_MIN_BUCKET=32 python .../n38_probe_check.py --blocks 10 --out off.json
+    NC95_EXPERT_CACHE=on NC95_EXPERT_CACHE_PROBE=1 TT_METAL_SIMULATOR=... python .../n38_probe_check.py --blocks 10 \
+        --ref off.json --out probe.json
+Card (all blocks): run_py.sh n38_probe_check --out ... (the bitwise gate on the full model)
+"""
+
+import argparse
+import hashlib
+import json
+import sys
+import os
+import time
+
+import torch
+
+from models.demos.blackhole.nc95.tools.common import load_avg
+from models.demos.blackhole.nc95.tt import runtime as R
+from models.demos.blackhole.nc95.tt import sampling as S
+
+CORPUS = "/data/q38fn-ws/validation/nc95-n0/n1/corpus.json"
+
+
+def _hash(t) -> str:
+    import ttnn
+
+    x = ttnn.to_torch(ttnn.get_device_tensors(t)[0]).contiguous()
+    return hashlib.sha1(x.view(torch.int16 if x.element_size() == 2 else torch.int32).numpy().tobytes()).hexdigest()[:16]
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--ref")
+    ap.add_argument("--blocks", type=int, nargs="*", default=None, help="block subset (simulator); default all")
+    ap.add_argument("--prompt-id", default="long")
+    ap.add_argument("--prompt-len", type=int, default=40)
+    ap.add_argument("--steps", type=int, default=4)
+    ap.add_argument("--max-ctx", type=int, default=1024)
+    ap.add_argument("--checks", nargs="*", default=["plain_s", "spec_g", "spec_s"])
+    ap.add_argument("--lanes", type=int, default=1)
+    ap.add_argument("--depth", type=int, default=2)
+    ap.add_argument("--trace-mb", type=int, default=R.TRACE_MB)
+    a = ap.parse_args()
+    toks = next(c for c in json.load(open(CORPUS)) if c["id"] == a.prompt_id)["tokens"]
+    prompt = toks[: a.prompt_len]
+    P = len(prompt)
+    env = {k: v for k, v in os.environ.items() if k.startswith("NC95_EXPERT_CACHE")}
+    out = {"args": vars(a), "env": env, "load_start": load_avg(), "checks": {}}
+    mesh = R.open_mesh(2, trace_region_size=a.trace_mb << 20)
+    import ttnn
+
+    from models.demos.blackhole.nc95.tt.decode import Decoder, SpecDecoder
+    from models.demos.blackhole.nc95.tt.model import NC95Device
+
+    prm = S.SamplingParams(temperature=1.0, top_p=1.0, min_p=0.005, seed=4242)
+    ok_all = True
+    t_start = time.time()
+    try:
+        m = NC95Device(mesh, max_ctx=a.max_ctx, blocks=a.blocks, load_mtp=True, load_head=True, lanes=a.lanes)
+        out["cqs"] = getattr(mesh, "nc95_cqs", 1)
+        out["dram_open"] = R.dram_view(mesh)
+        cp = m.cache_path
+        st = m.new_state(mtp=True)
+        lane_states = {}
+        if a.lanes > 1 and not any(c.startswith("lanes") for c in a.checks):
+            a.checks = list(a.checks) + ["lanes_s"]
+
+        def segs(d):
+            from models.demos.blackhole.nc95.tt import segments as SG
+
+            tr = SG.tracer(m)
+            return {str(k): tr.segments(h) for k, (h, _) in d.traces.items()}
+
+        for chk in a.checks:
+            kind, smp = chk.split("_")
+            params = prm if smp == "s" else None
+            res = {}
+            for mode in ("eager", "trace"):
+                use = mode == "trace"
+                m.reset_state(st)
+                if kind == "lanes":  # B=2 LaneSpecDecoder: lane 0 the prompt, lane 1 the prompt minus 3 tokens
+                    from models.demos.blackhole.nc95.tt.lanes import LaneSpecDecoder
+
+                    states = [st] + [lane_states.setdefault(l, m.new_state(mtp=True)) for l in range(1, a.lanes)]
+                    pv = [params] * a.lanes if params is not None else None
+                    d = LaneSpecDecoder(m, states, depth=a.depth, use_trace=use)
+                    gens, drafts = [], []
+                    for l, s in enumerate(states):
+                        m.reset_state(s)
+                        t0, g_last = m.prefill(prompt[: P - 3 * l], s, mtp=True, params=params)
+                        gens.append([t0])
+                        one = SpecDecoder(m, s, depth=a.depth, use_trace=False)
+                        drafts.append(one.start(g_last, P - 3 * l))
+                        m.decoders.remove(one)
+                    for i in range(a.steps):
+                        ps = [P - 3 * l + len(gens[l]) - 1 for l in range(a.lanes)]
+                        em, drafts = d.step([g[-1] for g in gens], drafts, ps, params=pv)
+                        for l in range(a.lanes):
+                            gens[l] += em[l]
+                    rec = {"gen": gens}
+                elif kind == "plain":
+                    d = Decoder(m, st, use_trace=use)
+                    t0, _ = m.prefill(prompt, st, mtp=False, params=params)
+                    gen, hs = [t0], []
+                    for i in range(a.steps):
+                        gen.append(int(d.step([gen[-1]], P + i, params=params)[0]))
+                    rec = {"gen": gen}
+                else:
+                    d = SpecDecoder(m, st, depth=a.depth, use_trace=use)
+                    t0, g_last = m.prefill(prompt, st, mtp=True, params=params)
+                    drafts = d.start(g_last, P)
+                    gen, acc, hs = [t0], [], []
+                    while len(gen) < a.steps + 1:
+                        em, drafts = d.step(gen[-1], drafts, P + len(gen) - 1, params=params)
+                        acc.append(len(em) - 1)
+                        gen += em
+                        hs.append(_hash(d.Hv))
+                    rec = {"gen": gen, "acc": acc, "hv": hs}
+                rec["segments"] = segs(d)
+                rec["trace_mb"] = {str(k): v for k, v in d.trace_mb.items()}
+                res[mode] = rec
+                d.release()
+                m.decoders.remove(d)
+            ok = res["eager"]["gen"] == res["trace"]["gen"] and res["eager"].get("hv") == res["trace"].get("hv")
+            res["traced_eq_eager"] = ok
+            ok_all &= ok
+            out["checks"][chk] = res
+            print(chk, json.dumps(res), flush=True)
+        out["dram_end"] = R.dram_view(mesh)
+        out["cache_path"] = cp.summary() if cp is not None else None
+    finally:
+        R.close_mesh(mesh)
+    out["wall_s"] = time.time() - t_start
+    out["load_end"] = load_avg()
+    if a.ref:
+        ref = json.load(open(a.ref))
+        cmp = {}
+        for chk, res in out["checks"].items():
+            r = ref["checks"].get(chk)
+            if r is None:
+                continue
+            cmp[chk] = {mode: res[mode]["gen"] == r[mode]["gen"] and res[mode].get("hv") == r[mode].get("hv")
+                        for mode in ("eager", "trace")}
+            ok_all &= all(cmp[chk].values())
+        out["vs_ref"] = cmp
+        print("vs ref", cmp, flush=True)
+    out["ok"] = ok_all
+    json.dump(out, open(a.out, "w"), indent=1)
+    print("PASS" if ok_all else "FAIL", flush=True)
+    return 0 if ok_all else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

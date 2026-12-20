@@ -30,6 +30,10 @@ constexpr uint32_t cb_lists = 18;  // raw [C] pages: core c's sorted local top-k
 constexpr uint32_t cb_thr = 19;    // raw [1]: the k-th key of each row (fp32 bits, T words) from the merge core
 constexpr uint32_t cb_g = 20;      // fp32 [1] (merge core): wu of the selected experts, row t column j = rank j of row t
 constexpr uint32_t cb_gw = 21;     // fp32 [1] (merge core): their weights (wu * 1/sum * scale), same positions
+// N38 ROUTE_REMAP (expert cache) build, writer scratch (single-core writer / multi-core merge core)
+constexpr uint32_t cb_tab = 22;    // raw [1]: this card's table row, uint16 [512]
+constexpr uint32_t cb_lat = 23;    // raw [LT] x 1 KB: rows 0..15 of each lat tile
+constexpr uint32_t cb_rec = 24;    // raw [1]: the host record
 constexpr uint32_t list_page_bytes = 2048;  // >= 16 rows x 10 x 2 words
 constexpr uint32_t fp32_tile_bytes = 4096;
 }  // namespace mroute

@@ -11,6 +11,11 @@
 logits fp32 [1, 1, T, E_all] (T <= 16), bias fp32 [1, 1, 32, E_all] rows replicated (`replicate_rows`), card offset
 uint32 row-major [1, 1, 1, 8] per device (`card_offsets`). Returns (w, ids uint16 row-major [1, 1, 1, S], ws fp32
 [1, 1, S, 1]).
+
+N38 expert cache (`remap=Remap(...)`, the ROUTE_REMAP build of either form; the default build is unchanged): ids are
+the slots of this card's table row (NOT_CACHED -> id 0, weight 0) and the writer (the merge core in the multi-core
+form) also fills the host record (`record_words`, `unpack_record`): the global ids, the slots' fp32 weights and the lat
+rows, for the cut's host read.
 """
 
 from __future__ import annotations
@@ -65,17 +70,68 @@ def mc_cores(et: int, cores: int | None = None) -> int:
     return c
 
 
-def run(logits, bias_rep, card_off, *, k: int, e_local: int, scale: float, dense: bool = True, cores: int | None = None):
+NOT_CACHED = 0xFFFF
+
+
+class Remap:
+    """ROUTE_REMAP inputs: table uint16 row-major [1, rows, 512] per card (`expert_cache.card_rows` stacked per cached
+    layer), its row for this layer, the persistent record (`record_words` uint32 row-major) and lat (bf16 TILE
+    [1, 1, T, L], the down projection, computed before the route)."""
+
+    __slots__ = ("table", "row", "record", "lat")
+
+    def __init__(self, table, row: int, record, lat):
+        self.table, self.row, self.record, self.lat = table, int(row), record, lat
+
+
+def record_words(T: int, k: int, latent: int) -> int:
+    """uint32 words of the host record for T rows (ids, weights, lat rows; padded to 32 bytes)."""
+    return (2 * T * k + T * latent // 2 + 7) // 8 * 8
+
+
+def unpack_record(words, T: int, k: int, latent: int):
+    """record words (torch int32 / uint32 view, >= record_words) -> (global ids int64 [T, k], weights fp32 [T, k],
+    lat bf16 [T, latent])."""
+    w = words.reshape(-1).view(torch.int32)
+    S = T * k
+    ids = w[:S].to(torch.int64).reshape(T, k)
+    ws = w[S : 2 * S].view(torch.float32).reshape(T, k)
+    lat = w[2 * S : 2 * S + T * latent // 2].view(torch.bfloat16).reshape(T, latent)
+    return ids, ws, lat
+
+
+def _remap_parts(remap, T: int, k: int, crs):
+    """The ROUTE_REMAP writer additions: (defines, extra compile-time args, extra runtime args, CBs, io)."""
+    LT = int(tuple(remap.lat.shape)[-1]) // 32
+    assert int(tuple(remap.lat.shape)[-2]) == T and remap.lat.dtype == ttnn.bfloat16, tuple(remap.lat.shape)
+    assert int(tuple(remap.record.shape)[-1]) >= record_words(T, k, LT * 32), (tuple(remap.record.shape), T)
+    cta = []
+    for t in (remap.table, remap.record, remap.lat):
+        cta += fp.accessor_args(t)
+    rta = [remap.table.buffer_address(), remap.row, remap.record.buffer_address(), remap.lat.buffer_address()]
+    rec_bytes = (record_words(T, k, LT * 32) * 4 + 31) // 32 * 32
+    cbs = [fp.cb_descriptor(i, U32, b, n, crs) for i, b, n in remap_cbs(LT, rec_bytes)]
+    return [("ROUTE_REMAP", "1"), ("ROUTE_LT", str(LT))], cta, rta, cbs, [remap.table, remap.lat, remap.record]
+
+
+def remap_cbs(LT: int, rec_bytes: int):
+    """(index, page bytes, pages) of the ROUTE_REMAP CBs (kernels/cbs.h cb_tab, cb_lat, cb_rec)."""
+    return [(22, 1024, 1), (23, 1024, LT), (24, rec_bytes, 1)]
+
+
+def run(logits, bias_rep, card_off, *, k: int, e_local: int, scale: float, dense: bool = True, cores: int | None = None,
+        remap: Remap | None = None):
     """dense=False: the dense weights are not computed (the returned w is None); ids and ws are unchanged. Only the
     multi-core form skips them."""
     EA = int(tuple(logits.shape)[-1])
     C = mc_cores(EA // 32, cores)
     if C > 1:
-        return run_mc(logits, bias_rep, card_off, k=k, e_local=e_local, scale=scale, dense=dense, C=C)
-    return run_single(logits, bias_rep, card_off, k=k, e_local=e_local, scale=scale)
+        return run_mc(logits, bias_rep, card_off, k=k, e_local=e_local, scale=scale, dense=dense, C=C, remap=remap)
+    return run_single(logits, bias_rep, card_off, k=k, e_local=e_local, scale=scale, remap=remap)
 
 
-def run_mc(logits, bias_rep, card_off, *, k: int, e_local: int, scale: float, dense: bool, C: int):
+def run_mc(logits, bias_rep, card_off, *, k: int, e_local: int, scale: float, dense: bool, C: int,
+           remap: Remap | None = None):
     from models.demos.blackhole.nc95.tt.fused import resid
 
     mesh = logits.device()
@@ -103,14 +159,20 @@ def run_mc(logits, bias_rep, card_off, *, k: int, e_local: int, scale: float, de
     for t in (wt, ids, ws, card_off):
         w_cta += fp.accessor_args(t)
     coords = [v for c in cs for v in noc[(c.x, c.y)]]
+    wdefs, r_rta, r_cbs, r_io = defs, [], [], []
+    if remap is not None:  # the merge core's extra args follow the NoC coordinates (runtime args 5 + 4C ..)
+        r_defs, r_cta, r_rta, r_cbs, r_io = _remap_parts(remap, T, k, crs)
+        wdefs = defs + r_defs
+        w_cta += r_cta
     writer = fp.writer_kernel(MC_WRITER, crs, w_cta,
                               [(c, [wt.buffer_address(), ids.buffer_address(), ws.buffer_address(),
-                                    card_off.buffer_address(), i] + coords) for i, c in enumerate(cs)], defines=defs)
+                                    card_off.buffer_address(), i] + coords + r_rta) for i, c in enumerate(cs)],
+                              defines=wdefs)
     compute = fp.compute_kernel(MC_COMPUTE, crs, [T, G, ET], [(c, [f32bits(scale), int(i == 0)]) for i, c in enumerate(cs)],
                                 defs, fp32_dest=True, unpack_to_dest_fp32=MC_UNPACK_FP32)
-    cbs = [fp.cb_descriptor(i, dt, b, n, crs) for i, dt, b, n in mc_cb_table(T, ET, G, C, WST, dense)]
+    cbs = [fp.cb_descriptor(i, dt, b, n, crs) for i, dt, b, n in mc_cb_table(T, ET, G, C, WST, dense)] + r_cbs
     sems = [fp.semaphore_descriptor(i, crs) for i in (0, 1, 2)]
-    io = [logits, bias_rep, card_off] + ([w] if dense else []) + [ids, ws]
+    io = [logits, bias_rep, card_off] + ([w] if dense else []) + [ids, ws] + r_io
     fp.run_program(io, fp.program_descriptor([reader, writer, compute], cbs, sems))
     for t in (w, ids, ws):
         if t is not None:
@@ -133,7 +195,7 @@ def mc_cb_table(T: int, ET: int, G: int, C: int, WST: int, dense: bool):
     return sorted(t)
 
 
-def run_single(logits, bias_rep, card_off, *, k: int, e_local: int, scale: float):
+def run_single(logits, bias_rep, card_off, *, k: int, e_local: int, scale: float, remap: Remap | None = None):
     mesh = logits.device()
     T = int(tuple(logits.shape)[-2])
     EA = int(tuple(logits.shape)[-1])
@@ -154,9 +216,14 @@ def run_single(logits, bias_rep, card_off, *, k: int, e_local: int, scale: float
     w_cta = [T, ET, e_local, k, ids_bytes, WST]
     for t in (w, ids, ws, card_off):
         w_cta += fp.accessor_args(t)
-    writer = fp.writer_kernel(WRITER, crs, w_cta, [(core, [w.buffer_address(), ids.buffer_address(),
-                                                          ws.buffer_address(), card_off.buffer_address()])],
-                              defines=defs)
+    w_rta = [w.buffer_address(), ids.buffer_address(), ws.buffer_address(), card_off.buffer_address()]
+    wdefs, r_cbs, r_io = defs, [], []
+    if remap is not None:
+        r_defs, r_cta, r_rta, r_cbs, r_io = _remap_parts(remap, T, k, crs)
+        wdefs = defs + r_defs
+        w_cta += r_cta
+        w_rta += r_rta
+    writer = fp.writer_kernel(WRITER, crs, w_cta, [(core, w_rta)], defines=wdefs)
     compute = fp.compute_kernel(COMPUTE, crs, [T, ET], [(core, [f32bits(scale)])], defs, fp32_dest=True,
                                 unpack_to_dest_fp32=(0, 1, 2, 4, 9, 13, 14))
     tb = fp.TILE_BYTES[FP32]
@@ -165,7 +232,8 @@ def run_single(logits, bias_rep, card_off, *, k: int, e_local: int, scale: float
     cbs += [fp.cb_descriptor(10, U32, tb, 1, crs), fp.cb_descriptor(12, U32, tb, 1, crs)]
     if sp:
         cbs += [fp.cb_descriptor(15, FP32, tb, ET, crs), fp.cb_descriptor(16, U32, tb, 1, crs)]
-    fp.run_program([logits, bias_rep, card_off, w, ids, ws], fp.program_descriptor([reader, writer, compute], cbs))
+    fp.run_program([logits, bias_rep, card_off, w, ids, ws] + r_io,
+                   fp.program_descriptor([reader, writer, compute], cbs + r_cbs))
     for t in (w, ids, ws):
         t.update_tensor_topology(logits.tensor_topology())
     return w, ids, ws

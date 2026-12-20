@@ -13,6 +13,15 @@
 // Compile-time args: 0 T, 1 G, 2 C, 3 E (local experts), 4 k, 5 ids write bytes, 6 ws tiles, 7 ET; TensorAccessorArgs
 // of w, ids, ws, card offset. Runtime args: w, ids, ws, offset addresses, core index c, then the NoC coordinates
 // (noc0 x, y, noc1 x, y) of core 0 .. C-1.
+//
+// ROUTE_REMAP (N38 expert cache; the default build above is unchanged): the merge core's slot glue maps a slot's global
+// expert through this card's table row (uint16 [512], NOT_CACHED = 0xFFFF -> id 0, weight 0) and also writes the host
+// record (uint32 row-major [1, 1, 1, RW]), as writer.cpp's ROUTE_REMAP:
+//   words [0, S) global ids, [S, 2S) fp32 weights (gw of the slot, every slot),
+//   [2S, 2S + T * LT * 16) lat bf16 row-major [T, 32 * LT] (two bf16 per word), the rest zero.
+// Extra compile-time args: TensorAccessorArgs of table, record, lat (after the card offset's). Extra runtime args (every
+// core, read by the merge core): 5 + 4C table address, table row (the layer's cached ordinal), record address, lat
+// address. ROUTE_LT = lat tiles.
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/circular_buffer.h"
@@ -103,6 +112,29 @@ void kernel_main() {
     CircularBuffer(cb_off).reserve_back(1);
     const uint32_t off_l1 = CircularBuffer(cb_off).get_write_ptr();
     noc_async_read(OFF.get_noc_addr(0), off_l1, 32);
+#if defined(ROUTE_REMAP)
+    constexpr uint32_t LT = ROUTE_LT;
+    constexpr uint32_t S = T * KK;
+    constexpr uint32_t rec_bytes = ((2 * S + T * LT * 16) * 4 + 31) / 32 * 32;
+    constexpr uint32_t ra = 5 + 4 * C;
+    const uint32_t tab_row = get_arg_val<uint32_t>(ra + 1);
+    constexpr auto tab_args = TensorAccessorArgs<off_args.next_compile_time_args_offset()>();
+    constexpr auto rec_args = TensorAccessorArgs<tab_args.next_compile_time_args_offset()>();
+    constexpr auto lat_args = TensorAccessorArgs<rec_args.next_compile_time_args_offset()>();
+    const auto TAB = TensorAccessor(tab_args, get_arg_val<uint32_t>(ra));
+    const auto REC = TensorAccessor(rec_args, get_arg_val<uint32_t>(ra + 2));
+    const auto LAT = TensorAccessor(lat_args, get_arg_val<uint32_t>(ra + 3));
+    CircularBuffer(cb_tab).reserve_back(1);
+    CircularBuffer(cb_lat).reserve_back(LT);
+    CircularBuffer(cb_rec).reserve_back(1);
+    const uint32_t tab_l1 = CircularBuffer(cb_tab).get_write_ptr();
+    const uint32_t lat_l1 = CircularBuffer(cb_lat).get_write_ptr();
+    const uint32_t rec_l1 = CircularBuffer(cb_rec).get_write_ptr();
+    noc_async_read(TAB.get_noc_addr(tab_row), tab_l1, 1024);  // 512 x uint16
+    for (uint32_t i = 0; i < LT; ++i) {  // rows 0..15 of each lat tile: faces 0 and 1 (the first 1 KB)
+        noc_async_read(LAT.get_noc_addr(i), lat_l1 + i * 1024, 1024);
+    }
+#endif
     CircularBuffer(cb_wall).reserve_back(ET);
 
     uint32_t top_id[T][KK];
@@ -147,6 +179,9 @@ void kernel_main() {
     const uint32_t ws_l1 = CircularBuffer(cb_ws).get_write_ptr();
     const uint32_t ids_l1 = CircularBuffer(cb_ids).get_write_ptr();
     gdp_dm::fill_words(ws_l1, WST * 1024, 0);
+#if defined(ROUTE_REMAP)
+    gdp_dm::fill_words(rec_l1, rec_bytes / 4, 0);
+#endif
 
     // every core's wu rows (this core's by a NoC write to itself), then the gathered tile of the selected experts
     send_wu(0);
@@ -176,20 +211,51 @@ void kernel_main() {
         CoreLocalMem<volatile uint32_t> gw(CircularBuffer(cb_gw).get_read_ptr());
         CoreLocalMem<volatile uint32_t> ws(ws_l1);
         CoreLocalMem<volatile uint16_t> ids(ids_l1);
+#if defined(ROUTE_REMAP)
+        CoreLocalMem<volatile uint16_t> tab(tab_l1);
+        CoreLocalMem<volatile uint32_t> rec(rec_l1);
+        CoreLocalMem<volatile uint32_t> lat(lat_l1);
+#endif
         for (uint32_t t = 0; t < T; ++t) {
             for (uint32_t j = 0; j < KK; ++j) {
                 const uint32_t s = t * KK + j;
                 const uint32_t gid = top_id[t][j];
+#if defined(ROUTE_REMAP)
+                const uint32_t wv = gw[top_word(t, j)];
+                const uint16_t slot = tab[gid];
+                const bool valid = slot != 0xFFFFu;
+                ids[s] = valid ? slot : 0;
+                ws[(s >> 5) * 1024 + gdp_dm::face_element(s & 31, 0)] = valid ? wv : 0u;
+                rec[s] = gid;
+                rec[S + s] = wv;
+#else
                 const bool valid = gid >= off && gid < off + E;
                 ids[s] = valid ? static_cast<uint16_t>(gid - off) : 0;
                 ws[(s >> 5) * 1024 + gdp_dm::face_element(s & 31, 0)] = valid ? gw[top_word(t, j)] : 0u;
+#endif
             }
         }
+#if defined(ROUTE_REMAP)
+        // lat rows: word (t, i, c) <- tile i, face c / 8, row t, word c % 8 (8 words = 16 bf16 of one face row)
+        for (uint32_t t = 0; t < T; ++t) {
+            for (uint32_t i = 0; i < LT; ++i) {
+                const uint32_t dst = 2 * S + (t * LT + i) * 16;
+                const uint32_t src = i * 256 + t * 8;
+                for (uint32_t c = 0; c < 8; ++c) {
+                    rec[dst + c] = lat[src + c];
+                    rec[dst + 8 + c] = lat[src + 128 + c];
+                }
+            }
+        }
+#endif
     }
     noc_async_write(ids_l1, IDS.get_noc_addr(0), ids_bytes);
     for (uint32_t i = 0; i < WST; ++i) {
         noc_async_write(ws_l1 + i * fp32_tile_bytes, WS.get_noc_addr(i), fp32_tile_bytes);
     }
+#if defined(ROUTE_REMAP)
+    noc_async_write(rec_l1, REC.get_noc_addr(0), rec_bytes);
+#endif
 #ifdef ROUTE_DENSE
     {
         const auto W = TensorAccessor(w_args, w_addr);

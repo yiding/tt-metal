@@ -44,9 +44,19 @@ def depth_of(arm):
     return None if arm == "off" else int(arm[1:])
 
 
+def seg_of(m, a):
+    """The prefill segment rows of this run: --seg, else the served one (the model rule, m.prefill_seg(): what
+    tt/serving.open_serving, model.prefill and LaneDriver use by default; memoized per model)."""
+    return a.seg or m.prefill_seg()
+
+
 def _serve(m, states, d, a):
-    """N32: one serving open per arm (its decoder set: warm + forbid misses); _unserve at the arm's end"""
-    return serve_open(m, states, [d], seg=a.seg)
+    """N32: one serving open per arm (its decoder set: warm + forbid misses); _unserve at the arm's end. The open, the
+    B=1 prefills and a LaneDriver's admits all use seg_of(m, a) (model.prefill asserts the served segment)."""
+    seg = seg_of(m, a)
+    if hasattr(d, "seg"):  # LaneDriver: its admits prefill with d.seg
+        d.seg = seg
+    return serve_open(m, states, [d], seg=seg)
 
 
 def _unserve(m):
@@ -71,7 +81,7 @@ def run_b1(m, st, prompts, arms, a, params_for):
                 m.reset_state(st)
                 it = {"id": p["id"], "arm": arm, "rep": rep, "seed": prm.seed, "prompt_len": P, "load_start": load_avg()}
                 tb = time.time()
-                t0, g_last = m.prefill(toks, st, seg=a.seg, mtp=k is not None, params=prm)
+                t0, g_last = m.prefill(toks, st, seg=seg_of(m, a), mtp=k is not None, params=prm)
                 it["prefill_s"] = time.time() - tb
                 gen, step_ms, eager, acc = [t0], [], [], []
                 drafts = d.start(g_last, P) if k is not None else None
@@ -157,7 +167,7 @@ def run_b2(m, states, arms, a, P, params_for):
     return res
 
 
-def main():
+def build_parser():
     ap = argparse.ArgumentParser()
     ap.add_argument("--prompts", required=True)
     ap.add_argument("--out", required=True)
@@ -174,9 +184,14 @@ def main():
     ap.add_argument("--ignore-eos", action="store_true")
     ap.add_argument("--max-new", type=int, default=0, help="0 = the prompt's max_new")
     ap.add_argument("--max-ctx", type=int, default=0, help="0 = longest prompt + max_new, rounded up to 1024")
-    ap.add_argument("--seg", type=int, default=2048)
+    ap.add_argument("--seg", type=int, default=None,
+                    help="prefill segment rows (default: the served segment, the model rule m.prefill_seg())")
     ap.add_argument("--trace-mb", type=int, default=R.TRACE_MB, help="trace region MB (default: the model default, NC95_TRACE_MB)")
-    a = ap.parse_args()
+    return ap
+
+
+def main():
+    a = build_parser().parse_args()
     P = {p["id"]: p for p in json.load(open(a.prompts))}
     prompts = [P[i] for i in a.order]
     need = max(len(p["tokens"]) + (a.max_new or p["max_new"]) + 8 for p in prompts)

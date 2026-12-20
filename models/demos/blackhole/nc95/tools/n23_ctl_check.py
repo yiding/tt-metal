@@ -181,7 +181,7 @@ def main():
                                 Wp = S.weights(S.f32_bits(vlog[l * Rr + aa].numpy()), mb, pv[l])
                                 q = None if pm else qinfo[(l, aa)][0]
                                 Rw = S.residual_weights(Wp, q, int(Wp.sum()), 0 if q is None else int(q.sum()), drafts[l][aa])
-                                dbg.append([S.card_draw(Rw[c * Vc:(c + 1) * Vc], pv[l].seed, ps[l] + aa + 1, l, c, cores,
+                                dbg.append([S.card_draw(Rw[c * Vc:(c + 1) * Vc], pv[l].seed, ps[l] + aa + 1, 0, c, cores,
                                                         S.DOM_RES_CORE, S.DOM_RES_CARD) for c in range(tp)])
                                 dbg.append(["Sp", int(Wp.sum()), "dev", [sth[c][l * Rr + aa][2:4] for c in range(tp)]])
                         qc_ok = [[bool(torch.equal(ttnn.to_torch(qcs[c]).reshape(32, Vc)[l * k + n], qrows[n][l, c * Vc:(c + 1) * Vc]))

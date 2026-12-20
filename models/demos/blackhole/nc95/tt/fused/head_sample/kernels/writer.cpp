@@ -10,9 +10,11 @@
 //   MODE 1 (residual): output row l: lane l's rejection row a = abuf[l] < K: R_t = max(0, Wp*A - Wq*B) >> sh with
 //     the target row (max = gathered pair row l*R + a, Sp = the gathered stats row l*R + a) and the draft row (max,
 //     Sq, valid = qbuf slot l*K + a; not valid = point mass on d = drafts[l*K + a]: R_t = Wp_t, t != d).
-// Per row each core draws its local column with U = floor(hash64(seed, pos, tag(DOM_*_CORE, row, card, core)) * S /
-// 2^64) (column order), core 0 picks a core (tag(DOM_*_CARD, row, card); the card merge itself is DOM_* in spec_ctl / host) and writes face 0 row o of the fp32 output:
+// Per row each core draws its local column with U = floor(hash64(seed, pos, tag(DOM_*_CORE, krow, card, core)) * S /
+// 2^64) (column order), core 0 picks a core (tag(DOM_*_CARD, krow, card); the card merge itself is DOM_* in spec_ctl / host) and writes face 0 row o of the fp32 output:
 // col 1 token (global), 2/3 S lo24 / hi, 4/5 W(token) lo24 / hi, 6/7 W(probe) lo24 / hi (integers as fp32).
+// N45: krow = the key row, the row within the lane (MODE 0: r = t % R; MODE 1: 0), never the lane (tt/sampling.py
+// key_row): a request draws the same on any lane and alone; lane 0's keys are the pre-N45 ones.
 // Compile-time: 0 MODE, 1 T, 2 B, 3 R, 4 K, 5 batch, 6 cores, 7 TP, 8 Vc, 9 DOMK (0 tgt / 1 drf), 10 POSM, 11 PROBE,
 //   12 QC; TensorAccessorArgs of out, qc.
 // Runtime: 0 out, 1 qc, 2 g0, 3 ng, 4 core index, 5-8 owner NoC (NoC 0 x, y, NoC 1 x, y), 9 sem, 10 sp, 11 pair,
@@ -57,7 +59,7 @@ inline uint64_t dram(uint32_t addr, uint32_t page_size) {
 struct OutRow {
     uint32_t on;          // sampled row
     samp::Row p, q;       // target row (both modes), draft row (MODE 1)
-    uint32_t s0, s1, pos, row;
+    uint32_t s0, s1, pos, row;  // row: the key row (N45: within the lane)
     uint32_t probe;       // local probe column or NONE
     uint32_t pm, d;       // MODE 1: point mass, local draft column (NONE: not on this card)
     uint64_t A, Bv;
@@ -174,7 +176,7 @@ void kernel_main() {
         const uint64_t dmax = static_cast<uint64_t>(sp[3]) | (static_cast<uint64_t>(sp[4]) << 32);
         const uint32_t p0 = w(sc + o_pos + l * 64)[0];
         if constexpr (MODE == 0) {
-            r.row = o;
+            r.row = rr;
             r.pos = p0 + (POSM == 0 ? rr + 1 : (n == 0 ? 1 : 2));
             if (r.on) {
                 r.p.set(pair_max(sc, o), sp[1], sp[2], dmax);
@@ -187,7 +189,7 @@ void kernel_main() {
             }
         } else {
             const uint32_t a = w(sc + o_ab)[l];
-            r.row = l;
+            r.row = 0;
             r.pos = p0 + a + 1;
             if (a >= K) {
                 r.on = 0;

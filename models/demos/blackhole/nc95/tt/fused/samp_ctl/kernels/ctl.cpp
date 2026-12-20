@@ -5,17 +5,19 @@
 // same unit (which did the greedy work for every lane) and overrides the sampled lanes (sp[l].mode != 0):
 //
 // mode 0 ACCEPT (after spec_ctl accept): per sampled lane, the rejection test of drafts d_1..d_K against the verify
-//   rows: accept d_{r+1} iff u32 * Wq * Sp < 2^32 * Wp * Sq (u32 = hash32(seed, p + r + 1, tag(ACC, l*R + r)); Wp, Sp
+//   rows: accept d_{r+1} iff u32 * Wq * Sp < 2^32 * Wp * Sq (u32 = hash32(seed, p + r + 1, tag(ACC, r)); Wp, Sp
 //   from the gathered verify stats row l*R + r; Wq, Sq from qbuf slot l*K + r, or the point mass when the slot is not
 //   valid); a_l = the accepted count. Writes abuf / record a_l, record rows l*R + r = d_{r+1} (r < a_l), the one-hot,
 //   the chain position p + a + 1 and (EMB) idx_d. The token of row a_l is written by FINAL.
 // mode 1 PICK (after spec_ctl pick): per sampled lane, the draft = the card pick of the gathered head_sample rows (row
-//   l; card c with probability S_c / sum S, tag(DRF, l), token position = chain position now + 1); drafts / record /
+//   l; card c with probability S_c / sum S, tag(DRF, 0), token position = chain position now + 1); drafts / record /
 //   (EMB) idx_c, idx_v as spec_ctl's pick, and qbuf slot l*K + n = [1, S lo, S hi, W(token), row max bits].
 // mode 2 FINAL (after the residual draw): per sampled lane, the token of row a_l: a_l == K the bonus draw (verify
-//   stats row l*R + K, tag(TGT, l*R + K), position p + K + 1); else the residual draw (rows l of res, tag(RES, l),
+//   stats row l*R + K, tag(TGT, K), position p + K + 1); else the residual draw (rows l of res, tag(RES, 0),
 //   p + a + 1), or (zero residual mass, a quantization corner) the row's target draw. Record row l*R + a, (EMB) idx_d
 //   row l*R + a and idx_v row l*R.
+// N45: draw keys carry the row within the lane (r / K / 0), never the lane (tt/sampling.py key_row): a request draws
+//   the same on any lane and alone (the B=1 decoder); lane 0's keys are the pre-N45 ones.
 // Compile-time: 0 B, 1 R, 2 K, 3 TP, 4 EMB. Runtime: 0 mode, 1 stats (ACCEPT / FINAL: verify stats; PICK: sample
 //   rows), 2 pair (PICK: the draft pairs), 3 res (FINAL), 4 sp, 5 qbuf, 6 drafts, 7 abuf, 8 rec, then per lane l at
 //   9 + 4l: p (int32), one-hot tile, chain pos tile, chain int32 position; EMB: idx_d, idx_c, idx_v.
@@ -145,7 +147,7 @@ void kernel_main() {
                 volatile tt_l1_ptr uint32_t* q = qb + (l * K + a) * 8;
                 const uint64_t Sq = q[0] ? (static_cast<uint64_t>(q[1]) | (static_cast<uint64_t>(q[2]) << 32)) : 0;
                 const uint32_t Wq = q[0] ? q[3] : 0;
-                const uint32_t u = samp::hash32(s0, s1, p + a + 1, samp::tag(samp::DOM_ACC, row, 0, 0));
+                const uint32_t u = samp::hash32(s0, s1, p + a + 1, samp::tag(samp::DOM_ACC, a, 0, 0));
                 if (!(Wp > 0 && samp::accept(u, Wp, Sp, Wq, Sq))) {
                     break;
                 }
@@ -170,7 +172,7 @@ void kernel_main() {
             const uint32_t n = dr[31] - 1;  // spec_ctl's pick already counted this pick
             const uint32_t cp = read_word(l1, get_arg_val<uint32_t>(12 + 4 * l));
             uint32_t wt = 0;
-            const uint32_t t = merge(l1 + o_st, l, s0, s1, cp + 1, samp::tag(samp::DOM_DRF, l, 0, 0), &wt);
+            const uint32_t t = merge(l1 + o_st, l, s0, s1, cp + 1, samp::tag(samp::DOM_DRF, 0, 0, 0), &wt);
             // the row max of the draft pair (the draft law's m)
             int32_t best = 0;
             uint32_t mb = 0;
@@ -203,11 +205,11 @@ void kernel_main() {
             const uint32_t a = ab[l];
             uint32_t t;
             if (a >= K) {
-                t = merge(l1 + o_st, l * R + K, s0, s1, p + K + 1, samp::tag(samp::DOM_TGT, l * R + K, 0, 0), nullptr);
+                t = merge(l1 + o_st, l * R + K, s0, s1, p + K + 1, samp::tag(samp::DOM_TGT, K, 0, 0), nullptr);
             } else if (isum(l1 + o_rs, l, 2) == 0) {
-                t = merge(l1 + o_st, l * R + a, s0, s1, p + a + 1, samp::tag(samp::DOM_TGT, l * R + a, 0, 0), nullptr);
+                t = merge(l1 + o_st, l * R + a, s0, s1, p + a + 1, samp::tag(samp::DOM_TGT, a, 0, 0), nullptr);
             } else {
-                t = merge(l1 + o_rs, l, s0, s1, p + a + 1, samp::tag(samp::DOM_RES, l, 0, 0), nullptr);
+                t = merge(l1 + o_rs, l, s0, s1, p + a + 1, samp::tag(samp::DOM_RES, 0, 0, 0), nullptr);
             }
             rc[l * R + a] = t;
             if constexpr (EMB) {

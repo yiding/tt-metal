@@ -129,7 +129,7 @@ def main():
                                 Wc = Wfull[t][c * Vc : (c + 1) * Vc]
                                 posk = p0[l] + ((1 if n_pick == 0 else 2) if draft else r + 1)
                                 dc, dcc, _ = S.DOMS["drf" if draft else "tgt"]
-                                s, tl = S.card_draw(Wc, p.seed, posk, t, c, cores, dc, dcc)
+                                s, tl = S.card_draw(Wc, p.seed, posk, S.key_row(t, Rr), c, cores, dc, dcc)
                                 d = drafts[l * K + r] if (not draft and r < K) else -1
                                 wpr = int(Wc[d - c * Vc]) if c * Vc <= d < (c + 1) * Vc else 0
                                 exp = (s, c * Vc + tl, int(Wc[tl]) if s else 0, wpr)
@@ -192,7 +192,7 @@ def main():
                             q = Wq[(l, aa)] if valid[l] else None
                             Rw = S.residual_weights(Wp, q, int(Wp.sum()), int(q.sum()) if q is not None else 0, drafts[l * K + aa])
                             Rc = Rw[c * Vc : (c + 1) * Vc]
-                            s, tl = S.card_draw(Rc, p.seed, p0[l] + aa + 1, l, c, cores, S.DOM_RES_CORE, S.DOM_RES_CARD)
+                            s, tl = S.card_draw(Rc, p.seed, p0[l] + aa + 1, 0, c, cores, S.DOM_RES_CORE, S.DOM_RES_CARD)
                             exp = (s, c * Vc + tl, int(Rc[tl]) if s else 0, 0)
                         exp_all.append(exp)
                         got_all.append(got[l])

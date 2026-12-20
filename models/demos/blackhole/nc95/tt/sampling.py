@@ -30,6 +30,11 @@ Both are the exact rejection rule on the integer laws, so the emitted tokens fol
 
 Random draws are keyed by the position of the token they decide (and a domain tag), not by a step counter: no draw that
 influenced an emitted token or a kept draft is ever reused (see the N23 note), and a seeded request is deterministic.
+N45: the key is (seed, token position, domain, key row, card, core) with key row = the row WITHIN the lane (verify row r
+for target / accept / bonus draws, 0 for plain decode, prefill, draft and residual draws), never the lane: a request's
+draws do not depend on which lane of a multi-lane decoder it runs on, nor on whether the other lane is busy (the B=1
+decoder draws exactly as lane 0 or lane 1 of the two-lane decoder). Lane 0's keys are the pre-N45 keys. Two concurrent
+requests with the same seed draw the same uniforms (as q38fn's per-request streams do).
 """
 
 from __future__ import annotations
@@ -58,8 +63,14 @@ M64 = (1 << 64) - 1
 
 
 def tag(dom: int, row: int = 0, card: int = 0, core: int = 0) -> int:
-    """hash tag word: domain (4 bits), row (8), card (4), core (16)"""
+    """hash tag word: domain (4 bits), key row (8; the row within the lane, see `key_row`), card (4), core (16)"""
     return ((dom & 0xF) << 28) | ((row & 0xFF) << 20) | ((card & 0xF) << 16) | (core & 0xFFFF)
+
+
+def key_row(t: int, R: int) -> int:
+    """N45: the draw-key row of row t of a lane-major [B * R] tile (lane t // R): the row within its lane. The lane is
+    never part of a key; lane 0's key rows (t < R) are the pre-N45 ones."""
+    return t % R
 
 
 # ---------------------------------------------------------------------------------------------------- parameters
@@ -289,11 +300,12 @@ def sample_mirror(W_full: np.ndarray, seed: int, pos: int, row: int, tp: int, co
     return T[merge_cards(S, seed, pos, row, dcard)], S, T
 
 
-def host_pick(st_host: torch.Tensor, row: int, seed: int, pos: int, dom_card: int) -> int:
-    """the card merge on the host: st_host = the gathered head_sample rows (fp32 [tp, 1, O, 16]); returns the token"""
+def host_pick(st_host: torch.Tensor, row: int, seed: int, pos: int, dom_card: int, krow: int = 0) -> int:
+    """the card merge on the host: st_host = the gathered head_sample rows (fp32 [tp, 1, O, 16]), `row` the tile row,
+    `krow` its key row (`key_row`: 0 for plain decode / prefill rows, whatever the lane); returns the token"""
     h = st_host.reshape(st_host.shape[0], -1, 16).double()
     Sc = [int(h[c, row, 2]) + (int(h[c, row, 3]) << 24) for c in range(h.shape[0])]
-    return int(h[merge_cards(Sc, seed, pos, row, dom_card), row, 1])
+    return int(h[merge_cards(Sc, seed, pos, krow, dom_card), row, 1])
 
 
 def bitlen(x: int) -> int:
@@ -323,34 +335,34 @@ def accept_test(u32: int, Wp_d: int, Sp: int, Wq_d: int | None, Sq: int | None) 
 def spec_mirror(Wps: list[np.ndarray], Wqs: list[np.ndarray | None], drafts: list[int], seed: int, p: int, tp: int,
                 cores: int, lane: int = 0):
     """the device speculative step of lane `lane` on full-vocabulary weights: verify rows r = 0..k (row r decides the
-    token at position p + r + 1; tile row lane*R + r), draft laws Wqs[r] for drafts[r] (None: point mass). Returns
-    (emitted, a)."""
+    token at position p + r + 1; tile row lane*R + r, key row r), draft laws Wqs[r] for drafts[r] (None: point mass).
+    Returns (emitted, a). N45: the lane only places the rows in the tile; no draw depends on it."""
     k = len(drafts)
-    base = lane * (k + 1)
     a = 0
     while a < k:
         d = drafts[a]
         Sp = int(Wps[a].sum())
         q = Wqs[a]
-        ok = accept_test(hash32(seed, p + a + 1, tag(DOM_ACC, base + a)), int(Wps[a][d]), Sp,
+        ok = accept_test(hash32(seed, p + a + 1, tag(DOM_ACC, a)), int(Wps[a][d]), Sp,
                          None if q is None else int(q[d]), None if q is None else int(q.sum()))
         if not ok:
             break
         a += 1
     if a == k:
-        t, _, _ = sample_mirror(Wps[k], seed, p + k + 1, base + k, tp, cores, "tgt")
+        t, _, _ = sample_mirror(Wps[k], seed, p + k + 1, k, tp, cores, "tgt")
     else:
         Sp = int(Wps[a].sum())
         q = Wqs[a]
         Rw = residual_weights(Wps[a], q, Sp, 0 if q is None else int(q.sum()), drafts[a])
         if Rw.sum() == 0:  # quantization corner: the target draw of the row
-            t, _, _ = sample_mirror(Wps[a], seed, p + a + 1, base + a, tp, cores, "tgt")
+            t, _, _ = sample_mirror(Wps[a], seed, p + a + 1, a, tp, cores, "tgt")
         else:
-            t, _, _ = sample_mirror(Rw, seed, p + a + 1, lane, tp, cores, "res")
+            t, _, _ = sample_mirror(Rw, seed, p + a + 1, 0, tp, cores, "res")
     return list(drafts[:a]) + [t], a
 
 
 def draft_mirror(Wq: np.ndarray, seed: int, tok_pos: int, lane: int, tp: int, cores: int):
-    """a draft draw of lane `lane` deciding the token at tok_pos (the step's p + a + 2 + n): (token, S, W(token))"""
-    t, Sc, _ = sample_mirror(Wq, seed, tok_pos, lane, tp, cores, "drf")
+    """a draft draw of lane `lane` deciding the token at tok_pos (the step's p + a + 2 + n): (token, S, W(token)); key
+    row 0 whatever the lane (N45)"""
+    t, Sc, _ = sample_mirror(Wq, seed, tok_pos, 0, tp, cores, "drf")
     return t, sum(Sc), int(Wq[t])

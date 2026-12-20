@@ -212,7 +212,7 @@ class LaneDecoder(_Traced):
         h = h.reshape(2 * tp, 1, -1, 16)
         greedy = self.m.pick_top1(h[:tp, :, :, :2]).tolist()
         return [greedy[l] if (params[l] is None or params[l].greedy) else
-                SM.host_pick(h[tp:], l, params[l].seed, pos[l] + 1, SM.DOM_TGT) for l in range(self.B)]
+                SM.host_pick(h[tp:], l, params[l].seed, pos[l] + 1, SM.DOM_TGT, krow=0) for l in range(self.B)]  # N45: no lane
 
 
 class LaneSpecDecoder(_Traced):

@@ -82,7 +82,11 @@ class Ops:
         already in its activation shard, from ds_shard) and an interleaved copy of the weight for longer inputs."""
         plan = self.ds.plan(w)
         if plan is None:
-            return ttnn.matmul(self.bf16(x), w, dtype=dtype, memory_config=DRAM, compute_kernel_config=ck or self.mm_ck)
+            from models.demos.blackhole.nc95.tt import mmcfg
+
+            xb = self.bf16(x)
+            pc = mmcfg.linear_config(xb, w) if int(tuple(x.shape)[-2]) > 32 else None  # N32: prefill rows, see mmcfg
+            return ttnn.matmul(xb, w, dtype=dtype, memory_config=DRAM, compute_kernel_config=ck or self.mm_ck, program_config=pc)
         from models.demos.blackhole.nc95.tt import dsmm
 
         if int(tuple(x.shape)[-2]) <= 32:

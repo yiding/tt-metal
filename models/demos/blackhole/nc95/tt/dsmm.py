@@ -178,6 +178,9 @@ def linear(x, w, plan: Plan, *, dtype, ck, xs=None):
 def prefill_linear(x, w, *, dtype, ck):
     wi = ttnn.to_memory_config(w, DRAM)
     try:
-        return ttnn.matmul(x, wi, dtype=dtype, memory_config=DRAM, compute_kernel_config=ck)
+        from models.demos.blackhole.nc95.tt import mmcfg
+
+        return ttnn.matmul(x, wi, dtype=dtype, memory_config=DRAM, compute_kernel_config=ck,
+                           program_config=mmcfg.linear_config(x, wi))  # N32: in0_block_w independent of the rows
     finally:
         ttnn.deallocate(wi)

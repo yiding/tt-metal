@@ -20,6 +20,7 @@ import os
 import ttnn
 
 from models.demos.blackhole.nc95.tt import runtime as R
+from models.demos.blackhole.nc95.tt.head import ChunkedHead
 
 DRAM = ttnn.DRAM_MEMORY_CONFIG
 
@@ -81,6 +82,9 @@ class Ops:
         """x @ w. A weight relaid DRAM-sharded (tt/dsmm.py) runs the DRAM-sharded program for T <= 32 rows (xs: x
         already in its activation shard, from ds_shard) and an interleaved copy of the weight for longer inputs.
         rows (N39, via linear_ar only): the DS output unsharded as row-major fp32 live rows (tt/fused/ar_rows)."""
+        if isinstance(w, ChunkedHead):  # N31: the column-chunked DRAM-sharded LM head (tt/head.py)
+            assert not rows
+            return w(self.bf16(x), dtype, ck or self.mm_ck)
         plan = self.ds.plan(w)
         if plan is None:
             assert not rows

@@ -5,9 +5,11 @@
 DRAM-sharded matmul (tt/dsmm plan: activation / output cores, single-pass r<R>w<W> or pipeline p<C>k<KB>) with its
 L1 width-sharded output copied to DRAM; vs the current interleaved ttnn.matmul. Per plan: bitwise / max difference of
 the assembled logits vs the current program (rows 1..4), and (cards) traced times of the chunk matmuls alone and with
-the copies. One device (one card's head). On the simulator use --no-time.
+the copies (to_memory_config per chunk, q38fn's form) and of the served head (tt/head.ChunkedHead: chunk matmuls +
+head_unshard per group of G chunks into one interleaved lg). One device (one card's head). On the simulator use
+--no-time. Plans: chunks:cores:variant[:G] (tt/head spec).
 
-    python models/demos/blackhole/nc95/tools/n31_head_bench.py --plans 16:8:r1w3 8:16:r3w2 --out head.json
+    python models/demos/blackhole/nc95/tools/n31_head_bench.py --plans 16:16:r2w2 16:16:r2w2:4 --rows 1 3 6 --out x.json
 """
 
 import argparse
@@ -24,17 +26,19 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", required=True)
     ap.add_argument("--rows", type=int, nargs="*", default=[1, 3])
-    ap.add_argument("--plans", nargs="*", default=["16:8:r1w3"], help="chunks:cores:variant")
+    ap.add_argument("--plans", nargs="*", default=["16:16:r2w2"], help="chunks:cores:variant[:G]")
     ap.add_argument("--n", type=int, default=131072)
     ap.add_argument("--reps", type=int, default=10)
     ap.add_argument("--replays", type=int, default=5)
     ap.add_argument("--no-time", action="store_true")
     ap.add_argument("--no-current-time", action="store_true")
+    ap.add_argument("--no-copies", action="store_true", help="skip the to_memory_config-copy arm")
     a = ap.parse_args()
     mesh = R.open_mesh(1, trace_region_size=64 << 20)
     import ttnn
 
     from models.demos.blackhole.nc95.tt import dsmm
+    from models.demos.blackhole.nc95.tt import head as H
 
     ck = R.compute_configs(mesh)["hifi4"]
     k, n = 3072, a.n
@@ -80,24 +84,18 @@ def main():
             print("ROW", json.dumps(row), flush=True)
             res["results"].append(row)
             for spec in a.plans:
-                C, c, v = spec.split(":")
-                C, c = int(C), int(c)
-                nc = n // C
-                plan = dsmm.Plan(k, nc, c, v)
-                row = {"rows": T, "plan": spec, "chunk_n": nc}
+                row = {"rows": T, "plan": spec}
                 try:
-                    if (C, c, v) not in chunk_w:
-                        for ws in chunk_w.values():
-                            for t in ws:
+                    if spec not in chunk_w:
+                        for hd in chunk_w.values():
+                            for t in hd.chunks:
                                 ttnn.deallocate(t)
                         chunk_w.clear()
-                        ws = []
-                        for i in range(C):
-                            wi = ttnn.slice(w, [0, 0, 0, i * nc], [1, 1, k, (i + 1) * nc])
-                            ws.append(ttnn.to_memory_config(wi, plan.weight_memory_config()))
-                            ttnn.deallocate(wi)
-                        chunk_w[(C, c, v)] = ws
-                    ws = chunk_w[(C, c, v)]
+                        wc = ttnn.clone(w, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+                        chunk_w[spec] = H.ChunkedHead(wc, spec)
+                    hd = chunk_w[spec]
+                    plan, ws = hd.plan, hd.chunks
+                    row["chunk_n"], row["chunks"], row["group"] = plan.n, hd.C, hd.G
 
                     def mm_only():
                         xs = dsmm.shard_x(x, plan)
@@ -119,15 +117,19 @@ def main():
                         ttnn.deallocate(xs)
                         return outs
 
-                    outs = with_copies()
-                    out = torch.cat([host(t, T)[:, :nc] for t in outs], dim=-1)
-                    for t in outs:
-                        ttnn.deallocate(t)
+                    def head():
+                        return [hd(x, ttnn.float32, ck)]
+
+                    o = head()[0]
+                    out = host(o, T)[:, :n]
+                    ttnn.deallocate(o)
                     row["bitwise_vs_current"] = bool(torch.equal(out, cur))
                     row["max_abs_vs_current"] = float((out - cur).abs().max())
                     row["argmax_same"] = bool(torch.equal(out.argmax(-1), cur.argmax(-1)))
                     row["us_mm"] = timed(mm_only)
-                    row["us_copies"] = timed(with_copies)
+                    if not a.no_copies:
+                        row["us_copies"] = timed(with_copies)
+                    row["us_head"] = timed(head)
                 except Exception as e:  # noqa: BLE001 - a refused program is a result
                     row["error"] = str(e).splitlines()[0][:300]
                 print("ROW", json.dumps(row), flush=True)

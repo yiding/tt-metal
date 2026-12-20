@@ -1,0 +1,115 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""nc95 column-chunked DRAM-sharded LM head (N31).
+
+The per-card head [3072, Vc] bf8 (428 MB at TP2) streams at ~352 GB/s with the interleaved ttnn.matmul (1.215 ms per
+call). A whole-head DRAM-sharded program does not fit L1 (N11), so the head is relaid at load into column chunks,
+each DRAM width-sharded over the 8 banks (same bytes up to the per-bank tile rounding), and a call is
+
+    x -> L1 width shard (once) -> per chunk: DRAM-sharded matmul (fp32, L1 width-sharded out)
+      -> per group of chunks: head_unshard (rows < T into the chunks' column slices of one interleaved lg)
+
+lg is the interleaved head's [1, 1, T, Vc] fp32 DRAM tensor, so every reader (head_argmax, head_sample rows /
+residual, host reads) is unchanged. BITWISE with the interleaved program when in0_block_w = 2 (its K blocking; the
+simulator, N31): fp32 dest + packer L1 accumulation in the same K order.
+
+T > 32 rows (tools: the teacher-forced logits) run the interleaved program on an interleaved copy of the whole head
+rebuilt from the chunks for the call (transient Vc x 3072 bf8 + chunk copies), so those logits stay those of the
+interleaved head at the same row count.
+
+NC95_HEAD_DS = "C:cores:variant[:G]" (C chunks at Vc = 131072, scaled with Vc; G chunks per unshard program) or "0"
+(the interleaved head).
+"""
+
+from __future__ import annotations
+
+import os
+
+import ttnn
+
+from models.demos.blackhole.nc95.tt import dsmm
+
+DEFAULT = "16:16:r2w2:1"
+SPEC = os.environ.get("NC95_HEAD_DS", DEFAULT)
+DRAM = ttnn.DRAM_MEMORY_CONFIG
+REF_VC = 131072
+
+
+def parse(spec: str, vc: int, k: int):
+    """(chunks, plan, group) of a spec for a head of vc columns, or None (off)"""
+    if spec in ("", "0", "off"):
+        return None
+    parts = spec.split(":")
+    C, cores, variant = int(parts[0]), int(parts[1]), parts[2]
+    G = int(parts[3]) if len(parts) > 3 else 1
+    C = max(1, C * vc // REF_VC)
+    assert vc % (C * 32) == 0, (vc, C)
+    return C, dsmm.Plan(k, vc // C, cores, variant), max(1, min(G, C))
+
+
+class ChunkedHead:
+    """the relaid head; call as head(x bf16 [1, 1, T, K], dtype=fp32, ck) -> lg [1, 1, T, Vc] DRAM interleaved"""
+
+    def __init__(self, w, spec: str = SPEC):
+        k, vc = (int(s) for s in tuple(w.shape)[-2:])
+        p = parse(spec, vc, k)
+        assert p is not None, spec
+        self.C, self.plan, self.G = p
+        self.k, self.vc, self.dtype = k, vc, w.dtype
+        self.spec = spec
+        nc = self.plan.n
+        self.chunks = []
+        for i in range(self.C):
+            wi = ttnn.slice(w, [0, 0, 0, i * nc], [1, 1, k, (i + 1) * nc])
+            self.chunks.append(ttnn.to_memory_config(wi, self.plan.weight_memory_config()))
+            ttnn.deallocate(wi)
+        ttnn.deallocate(w)
+
+    @property
+    def shape(self):
+        return ttnn.Shape([1, 1, self.k, self.vc])
+
+    def interleaved(self):
+        """the whole head interleaved (transient; the caller deallocates)"""
+        parts = [ttnn.to_memory_config(c, DRAM) for c in self.chunks]
+        w = ttnn.concat(parts, dim=-1, memory_config=DRAM)
+        for t in parts:
+            ttnn.deallocate(t)
+        return w
+
+    def __call__(self, x, dtype, ck):
+        T = int(tuple(x.shape)[-2])
+        if T > 32:
+            w = self.interleaved()
+            try:
+                return ttnn.matmul(x, w, dtype=dtype, memory_config=DRAM, compute_kernel_config=ck)
+            finally:
+                ttnn.deallocate(w)
+        from models.demos.blackhole.nc95.tt.fused import head_unshard
+
+        assert dtype == ttnn.float32, dtype
+        mesh = x.device()
+        lg = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, T, self.vc]), ttnn.float32, ttnn.TILE_LAYOUT, mesh, DRAM)
+        xs = dsmm.shard_x(x, self.plan)
+        pc = self.plan.program_config()
+        nt = self.plan.n // 32
+        for g0 in range(0, self.C, self.G):
+            ids = range(g0, min(self.C, g0 + self.G))
+            ys = [ttnn.matmul(xs, self.chunks[i], program_config=pc, memory_config=ttnn.L1_WIDTH_SHARDED_MEMORY_CONFIG,
+                              dtype=ttnn.float32, compute_kernel_config=ck) for i in ids]
+            if g0 == 0:
+                lg.update_tensor_topology(ys[0].tensor_topology())
+            head_unshard.run(ys, [i * nt for i in ids], lg)
+            for y in ys:
+                ttnn.deallocate(y)
+        ttnn.deallocate(xs)
+        return lg
+
+
+def relayout(W: dict, spec: str = SPEC) -> bool:
+    """W["head"] (DRAM interleaved bf8) -> ChunkedHead in place; False when the spec is off"""
+    if "head" not in W or parse(spec, int(tuple(W["head"].shape)[-1]), int(tuple(W["head"].shape)[-2])) is None:
+        return False
+    W["head"] = ChunkedHead(W["head"], spec)
+    return True

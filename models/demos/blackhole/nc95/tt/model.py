@@ -209,6 +209,9 @@ class NC95Device:
             dense = (".wqkvz", ".wdb", ".wo", ".wqkv", ".iwq", ".iwp", ".gate", ".down", ".up", ".sw1", ".sw2")
             ops.ds.relayout(W, [n for n in names if n.endswith(dense) or (".ffn." in n and n.endswith((".w1", ".w2")))
                                 or n == "mtp.linear"])
+        from models.demos.blackhole.nc95.tt import head as head_mod
+
+        self.head_ds = head_mod.relayout(W)  # N31: the LM head as DRAM-sharded column chunks (NC95_HEAD_DS)
         self.layers = {}
         mf = d.max_forget
         for bi, b in enumerate(d.blocks):

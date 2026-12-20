@@ -27,6 +27,8 @@ def unit_of(path, comp):
         return "other"
     fs, callee = path.split("|", 1)
     fs = fs.split("/")
+    if comp.startswith("head_sample") and fs[-1] == "_run" and len(fs) > 1:
+        fs, callee = fs[:-1], "model.sample_rows"  # head_sample's own _run (not Decoder._run): the head draw
     inner = fs[-1]
     if inner == "_run":
         return "phead" if "sample_rows" in callee or "head" in callee else "plain"
@@ -65,8 +67,15 @@ def layer_class(unit, layer, kind, site):
     return "-"
 
 
-def step_summary(progs, labels, chip):
-    rows = sorted((p for p in progs if p[0] == chip), key=lambda p: p[1])
+def clock_scale(progs):
+    """profiler start / end stamps are device cycles, kernel_ns is ns: cycles per ns from the data (BH AICLK ~1.35)"""
+    cyc = sum(p[2] - p[1] for p in progs)
+    ns = sum(p[3] for p in progs)
+    return cyc / ns if ns else 1.0
+
+
+def step_summary(progs, labels, chip, f=1.0):
+    rows = sorted(([p[0], p[1] / f, p[2] / f] + list(p[3:]) for p in progs if p[0] == chip), key=lambda p: p[1])
     if not rows:
         return None
     agg = {k: defaultdict(lambda: [0.0, 0]) for k in ("unit", "unit_class", "unit_site", "op", "class", "unit_op")}
@@ -117,7 +126,9 @@ def main():
         res = {"prompt_len": d["prompt_len"], "bucket": d.get("bucket"), "args": d["args"],
                "load": [d.get("load_start"), d.get("load_end")]}
         for chip in (0, 1):
-            steps = [step_summary(s["programs"], labels, chip) for s in d.get("spec", [])]
+            f = clock_scale([p for s in d.get("spec", []) for p in s["programs"]])
+            res["clock_ghz"] = f
+            steps = [step_summary(s["programs"], labels, chip, f) for s in d.get("spec", [])]
             steps = [s for s in steps if s]
             if not steps:
                 continue
@@ -128,7 +139,7 @@ def main():
             for k in ("unit", "unit_class", "unit_site", "op", "class", "unit_op"):
                 r[k] = merge(steps, k)
             if "plain" in d:
-                ps = step_summary(d["plain"]["programs"], labels, chip)
+                ps = step_summary(d["plain"]["programs"], labels, chip, f)
                 if ps:
                     r["plain"] = ps
             res[f"chip{chip}"] = r
@@ -136,7 +147,7 @@ def main():
         c0 = res.get("chip0")
         if not c0:
             continue
-        print(f"== {f}: P {res['prompt_len']} bucket {res['bucket']} load {res['load']} accepted {c0['accepted']}")
+        print(f"== {f}: clock {res.get('clock_ghz', 0):.3f} cycles/ns, P {res['prompt_len']} bucket {res['bucket']} load {res['load']} accepted {c0['accepted']}")
         print(f"   spec step: {c0['programs']} programs, kernel {c0['kernel_ms']:.2f} ms, span {c0['span_ms']:.2f}, "
               f"idle {c0['idle_ms']:.2f}; chip1 kernel {res.get('chip1', {}).get('kernel_ms', 0):.2f}")
         print("   unit ms: " + ", ".join(f"{n} {ms:.2f}" for n, ms, _ in c0["unit"]))

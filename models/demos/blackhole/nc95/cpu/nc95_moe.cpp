@@ -148,29 +148,31 @@ inline void tile_part(const uint8_t* rowp, const XT* const* x, int kt, int j0, _
 std::atomic<int> g_prefetch_rows{2};  // software prefetch distance in 4-tile runs (q38fn: 2)
 std::atomic<int> g_row_block{MAX_ROW_BLOCK};
 
-inline void prefetch_run(const uint8_t* p) {
-    for (int i = 0; i < 4 * TILE_BYTES; i += 64) _mm_prefetch(reinterpret_cast<const char*>(p + i), _MM_HINT_T0);
-}
-
-// One group: `nk` 4-tile runs (run t at p0 + t * stride, k tile kt0 + t), NR rows. total[j][h][r] = output tile j,
-// half h (16 columns), row r. Two-level summation: blocks of SUM_BLOCK k tiles accumulate from zero in registers and
-// are added to the total in block order.
-template <int JT, int NR, typename XT>
-void run_group(const uint8_t* p0, uint64_t stride, int nk, int kt0, const XT* const* x, __m512 (&total)[4][2][NR]) {
+// One span: `nk` runs of RW consecutive tiles (RW = 4 per column group spanned; run t at p0 + t * stride, k tile
+// kt0 + t), NR rows. total[j][h][r] = output tile j, half h (16 columns), row r. Two-level summation: blocks of
+// SUM_BLOCK k tiles accumulate from zero in registers (JT tiles per pass; passes after the first read the block from
+// L1/L2) and are added to the total in block order. Every accumulator's FMA chain and block order is independent of
+// RW, JT and NR, so the results are bitwise independent of how columns and rows are spanned and blocked.
+template <int RW, int JT, int NR, typename XT>
+void run_group(const uint8_t* p0, uint64_t stride, int nk, int kt0, const XT* const* x, __m512 (&total)[RW][2][NR]) {
     const __m512i ctrl = nibble_ctrl();
     const __m512 lut = _mm512_load_ps(kCodeLut);
     const int pf = g_prefetch_rows.load(std::memory_order_relaxed);
-    for (int t = 0; t < pf && t < nk; ++t) prefetch_run(p0 + t * stride);
+    auto prefetch = [&](int t) {
+        const uint8_t* p = p0 + t * stride;
+        for (int i = 0; i < RW * TILE_BYTES; i += 64) _mm_prefetch(reinterpret_cast<const char*>(p + i), _MM_HINT_T0);
+    };
+    for (int t = 0; t < pf && t < nk; ++t) prefetch(t);
     for (int b0 = 0; b0 < nk; b0 += SUM_BLOCK) {
         const int nb = std::min(SUM_BLOCK, nk - b0);
-        for (int j0 = 0; j0 < 4; j0 += JT) {
+        for (int j0 = 0; j0 < RW; j0 += JT) {
             __m512 acc[JT][2][NR];
             for (int j = 0; j < JT; ++j)
                 for (int h = 0; h < 2; ++h)
                     for (int r = 0; r < NR; ++r) acc[j][h][r] = _mm512_setzero_ps();
             for (int i = 0; i < nb; ++i) {
                 const int t = b0 + i;
-                if (j0 == 0 && pf > 0 && t + pf < nk) prefetch_run(p0 + (t + pf) * stride);
+                if (j0 == 0 && pf > 0 && t + pf < nk) prefetch(t + pf);
                 tile_part<JT, NR, XT>(p0 + t * stride, x, kt0 + t, j0, acc, ctrl, lut);
             }
             for (int j = 0; j < JT; ++j)
@@ -179,6 +181,12 @@ void run_group(const uint8_t* p0, uint64_t stride, int nk, int kt0, const XT* co
                         total[j0 + j][h][r] = b0 == 0 ? acc[j][h][r] : _mm512_add_ps(total[j0 + j][h][r], acc[j][h][r]);
         }
     }
+}
+
+// tiles per pass: NR = 1 up to 8 (16 accumulators), 2-3: 4, 4-6: 2, 7-12: 1 (q38fn's blocking for 4-tile runs)
+template <int RW, int NR>
+constexpr int jt_for() {
+    return NR <= 3 ? 4 : NR <= 6 ? 2 : 1;
 }
 
 // ---- activation: a = bf16(relu(16 tanh(bf16(v) / 16))^2) ------------------------------------------------------
@@ -385,13 +393,19 @@ struct alignas(64) PaddedCounter {
 // Calls with at most g_fine_max_experts distinct (missed) experts use the fine widths, others the coarse ones.
 // w1 width: groups per phase-1 unit (1 / 2 / 4 / 8: 55 / 111 / 221 / 442 KB); w2 width: column groups per phase-2
 // unit (1 / 2 / 3 / 6: 74 / 147 / 221 / 442 KB, 6 = the quarter's whole contiguous run). Bitwise the same for any
-// setting. Defaults from the N37 width sweep (see the lab note).
-constexpr int DEFAULT_FINE_MAX_EXPERTS = 4;
-constexpr int DEFAULT_FINE_W1 = 1, DEFAULT_FINE_W2 = 1;
-constexpr int DEFAULT_COARSE_W1 = 2, DEFAULT_COARSE_W2 = 2;
+// setting. Defaults from the N37 width sweep (12 threads, real routing, R = 1..12, M = 1..30): every setting is within
+// ~3 % except w1 8 at M <= 2 (+30 %); (2, 1) is best at M = 1, (4, 2) at M >= 2 (by 1-3 %).
+constexpr int DEFAULT_FINE_MAX_EXPERTS = 1;
+constexpr int DEFAULT_FINE_W1 = 2, DEFAULT_FINE_W2 = 1;
+constexpr int DEFAULT_COARSE_W1 = 4, DEFAULT_COARSE_W2 = 2;
 std::atomic<int> g_fine_max_experts{DEFAULT_FINE_MAX_EXPERTS};
 std::atomic<int> g_fine_w1{DEFAULT_FINE_W1}, g_fine_w2{DEFAULT_FINE_W2};
 std::atomic<int> g_coarse_w1{DEFAULT_COARSE_W1}, g_coarse_w2{DEFAULT_COARSE_W2};
+// Most column groups read as one contiguous run per k tile within a unit (w1: 1 / 2, w2: 1 / 2 / 3 / 6; only for
+// passes of <= 3 rows). Bitwise the same for any setting. N37: spans > 1 are 2-20 % slower at every M and R measured
+// (the contiguous wider runs do not pay for the extra passes over each block), so the default is 1 / 1.
+constexpr int DEFAULT_W1_SPAN = 1, DEFAULT_W2_SPAN = 1;
+std::atomic<int> g_w1_span{DEFAULT_W1_SPAN}, g_w2_span{DEFAULT_W2_SPAN};
 
 int valid_w1(int w) { return (w == 1 || w == 2 || w == 4 || w == 8) ? w : 1; }
 int valid_w2(int w) { return (w == 1 || w == 2 || w == 3 || w == 6) ? w : 1; }
@@ -483,30 +497,37 @@ struct Engine {
     }
 
     // ---- phase 1: (expert u, w1 groups g0 .. g0 + w1w - 1) -------------------------------------------------------
-    template <int JT, int NR, typename XT>
-    void w1_group_rows(const uint8_t* wb, int g, const XT* const* x, uint16_t* const* h) {
-        alignas(64) __m512 total[4][2][NR];
-        run_group<JT, NR, XT>(wb + uint64_t(g) * 4 * TILE_BYTES, W1_ROW, LT, 0, x, total);
+    // S groups (4S tiles) per span: one contiguous 4S-tile run per k tile.
+    template <int S, int NR, typename XT>
+    void w1_span_rows(const uint8_t* wb, int g, const XT* const* x, uint16_t* const* h) {
+        alignas(64) __m512 total[4 * S][2][NR];
+        run_group<4 * S, jt_for<4 * S, NR>(), NR, XT>(wb + uint64_t(g) * 4 * TILE_BYTES, W1_ROW, LT, 0, x, total);
         for (int r = 0; r < NR; ++r)
-            for (int j = 0; j < 4; ++j)
+            for (int j = 0; j < 4 * S; ++j)
                 for (int hh = 0; hh < 2; ++hh) store_bf16x16(h[r] + (g * 4 + j) * 32 + 16 * hh, act16(total[j][hh][r]));
     }
 
-    template <typename XT>
-    void w1_group(const uint8_t* wb, int g, const XT* const* x, uint16_t* const* h, int n) {
+    template <int S, typename XT>
+    void w1_span(const uint8_t* wb, int g, const XT* const* x, uint16_t* const* h, int n) {
         switch (n) {
-            case 1: w1_group_rows<4, 1, XT>(wb, g, x, h); break;
-            case 2: w1_group_rows<4, 2, XT>(wb, g, x, h); break;
-            case 3: w1_group_rows<4, 3, XT>(wb, g, x, h); break;
-            case 4: w1_group_rows<2, 4, XT>(wb, g, x, h); break;
-            case 5: w1_group_rows<2, 5, XT>(wb, g, x, h); break;
-            case 6: w1_group_rows<2, 6, XT>(wb, g, x, h); break;
-            case 7: w1_group_rows<1, 7, XT>(wb, g, x, h); break;
-            case 8: w1_group_rows<1, 8, XT>(wb, g, x, h); break;
-            case 9: w1_group_rows<1, 9, XT>(wb, g, x, h); break;
-            case 10: w1_group_rows<1, 10, XT>(wb, g, x, h); break;
-            case 11: w1_group_rows<1, 11, XT>(wb, g, x, h); break;
-            default: w1_group_rows<1, 12, XT>(wb, g, x, h); break;
+            case 1: w1_span_rows<S, 1, XT>(wb, g, x, h); break;
+            case 2: w1_span_rows<S, 2, XT>(wb, g, x, h); break;
+            case 3: w1_span_rows<S, 3, XT>(wb, g, x, h); break;
+            default: {  // more rows per pass: one group at a time (compute-bound, no span gain)
+                for (int s = 0; s < S; ++s) {
+                    switch (n) {
+                        case 4: w1_span_rows<1, 4, XT>(wb, g + s, x, h); break;
+                        case 5: w1_span_rows<1, 5, XT>(wb, g + s, x, h); break;
+                        case 6: w1_span_rows<1, 6, XT>(wb, g + s, x, h); break;
+                        case 7: w1_span_rows<1, 7, XT>(wb, g + s, x, h); break;
+                        case 8: w1_span_rows<1, 8, XT>(wb, g + s, x, h); break;
+                        case 9: w1_span_rows<1, 9, XT>(wb, g + s, x, h); break;
+                        case 10: w1_span_rows<1, 10, XT>(wb, g + s, x, h); break;
+                        case 11: w1_span_rows<1, 11, XT>(wb, g + s, x, h); break;
+                        default: w1_span_rows<1, 12, XT>(wb, g + s, x, h); break;
+                    }
+                }
+            }
         }
     }
 
@@ -524,13 +545,17 @@ struct Engine {
             h[i] = hbuf + size_t(p0 + i) * HID;
         }
         const int block = std::clamp(g_row_block.load(std::memory_order_relaxed), 1, MAX_ROW_BLOCK);
-        for (int g = g0; g < g0 + w1w; ++g) {
+        const int span = std::min(w1w, g_w1_span.load(std::memory_order_relaxed));
+        for (int g = g0; g < g0 + w1w; g += span) {
             int done = 0;
             while (done < nr) {
                 const int left = nr - done;
                 const int chunks = (left + block - 1) / block;
                 const int n = (left + chunks - 1) / chunks;
-                w1_group<XT>(wb, g, x + done, h + done, n);
+                if (span >= 2)
+                    w1_span<2, XT>(wb, g, x + done, h + done, n);
+                else
+                    w1_span<1, XT>(wb, g, x + done, h + done, n);
                 done += n;
             }
         }
@@ -538,30 +563,36 @@ struct Engine {
     }
 
     // ---- phase 2: (expert u, quarter q, column groups c0 .. c0 + w2w - 1) ----------------------------------------
-    template <int JT, int NR>
-    void w2_group_rows(const uint8_t* wb, int q, int c, const uint16_t* const* x, float* const* y) {
-        alignas(64) __m512 total[4][2][NR];
-        run_group<JT, NR, uint16_t>(wb + uint64_t(q) * KQ * W2_ROW + uint64_t(c) * 4 * TILE_BYTES, W2_ROW, KQ, q * KQ, x,
-                                    total);
+    template <int S, int NR>
+    void w2_span_rows(const uint8_t* wb, int q, int c, const uint16_t* const* x, float* const* y) {
+        alignas(64) __m512 total[4 * S][2][NR];
+        run_group<4 * S, jt_for<4 * S, NR>(), NR, uint16_t>(
+            wb + uint64_t(q) * KQ * W2_ROW + uint64_t(c) * 4 * TILE_BYTES, W2_ROW, KQ, q * KQ, x, total);
         for (int r = 0; r < NR; ++r)
-            for (int j = 0; j < 4; ++j)
+            for (int j = 0; j < 4 * S; ++j)
                 for (int hh = 0; hh < 2; ++hh) _mm512_storeu_ps(y[r] + (c * 4 + j) * 32 + 16 * hh, total[j][hh][r]);
     }
 
-    void w2_group(const uint8_t* wb, int q, int c, const uint16_t* const* x, float* const* y, int n) {
+    template <int S>
+    void w2_span(const uint8_t* wb, int q, int c, const uint16_t* const* x, float* const* y, int n) {
         switch (n) {
-            case 1: w2_group_rows<4, 1>(wb, q, c, x, y); break;
-            case 2: w2_group_rows<4, 2>(wb, q, c, x, y); break;
-            case 3: w2_group_rows<4, 3>(wb, q, c, x, y); break;
-            case 4: w2_group_rows<2, 4>(wb, q, c, x, y); break;
-            case 5: w2_group_rows<2, 5>(wb, q, c, x, y); break;
-            case 6: w2_group_rows<2, 6>(wb, q, c, x, y); break;
-            case 7: w2_group_rows<1, 7>(wb, q, c, x, y); break;
-            case 8: w2_group_rows<1, 8>(wb, q, c, x, y); break;
-            case 9: w2_group_rows<1, 9>(wb, q, c, x, y); break;
-            case 10: w2_group_rows<1, 10>(wb, q, c, x, y); break;
-            case 11: w2_group_rows<1, 11>(wb, q, c, x, y); break;
-            default: w2_group_rows<1, 12>(wb, q, c, x, y); break;
+            case 1: w2_span_rows<S, 1>(wb, q, c, x, y); break;
+            case 2: w2_span_rows<S, 2>(wb, q, c, x, y); break;
+            case 3: w2_span_rows<S, 3>(wb, q, c, x, y); break;
+            default:
+                for (int s = 0; s < S; ++s) {
+                    switch (n) {
+                        case 4: w2_span_rows<1, 4>(wb, q, c + s, x, y); break;
+                        case 5: w2_span_rows<1, 5>(wb, q, c + s, x, y); break;
+                        case 6: w2_span_rows<1, 6>(wb, q, c + s, x, y); break;
+                        case 7: w2_span_rows<1, 7>(wb, q, c + s, x, y); break;
+                        case 8: w2_span_rows<1, 8>(wb, q, c + s, x, y); break;
+                        case 9: w2_span_rows<1, 9>(wb, q, c + s, x, y); break;
+                        case 10: w2_span_rows<1, 10>(wb, q, c + s, x, y); break;
+                        case 11: w2_span_rows<1, 11>(wb, q, c + s, x, y); break;
+                        default: w2_span_rows<1, 12>(wb, q, c + s, x, y); break;
+                    }
+                }
         }
     }
 
@@ -581,19 +612,27 @@ struct Engine {
             y[i] = ybuf + (size_t(p0 + i) * QUARTERS + q) * LAT;
         }
         const int block = std::clamp(g_row_block.load(std::memory_order_relaxed), 1, MAX_ROW_BLOCK);
-        for (int c = c0; c < c0 + w2w; ++c) {
+        int span = std::min(w2w, g_w2_span.load(std::memory_order_relaxed));
+        while (w2w % span) --span;
+        for (int c = c0; c < c0 + w2w; c += span) {
             int done = 0;
             while (done < nr) {
                 const int left = nr - done;
                 const int chunks = (left + block - 1) / block;
                 const int n = (left + chunks - 1) / chunks;
-                w2_group(wb, q, c, x + done, y + done, n);
+                switch (span) {
+                    case 6: w2_span<6>(wb, q, c, x + done, y + done, n); break;
+                    case 3: w2_span<3>(wb, q, c, x + done, y + done, n); break;
+                    case 2: w2_span<2>(wb, q, c, x + done, y + done, n); break;
+                    default: w2_span<1>(wb, q, c, x + done, y + done, n); break;
+                }
                 done += n;
             }
-            if (cnt2[c].v.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                reduce_group(c);
-                remaining.fetch_sub(1, std::memory_order_acq_rel);
-            }
+            for (int cc = c; cc < c + span; ++cc)
+                if (cnt2[cc].v.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                    reduce_group(cc);
+                    remaining.fetch_sub(1, std::memory_order_acq_rel);
+                }
         }
     }
 
@@ -944,6 +983,10 @@ void nc95_default_units(int* out5) {
     out5[2] = DEFAULT_FINE_W2;
     out5[3] = DEFAULT_COARSE_W1;
     out5[4] = DEFAULT_COARSE_W2;
+}
+void nc95_set_spans(int w1_span, int w2_span) {
+    g_w1_span.store(std::clamp(w1_span, 1, 2));
+    g_w2_span.store(std::clamp(w2_span, 1, 6));
 }
 int nc95_max_rows() { return MAX_ROWS; }
 uint64_t nc95_expert_bytes() { return EXPERT_BYTES; }

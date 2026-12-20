@@ -80,6 +80,7 @@ def _lib() -> ctypes.CDLL:
         lib.nc95_set_row_block.argtypes = [i]
         lib.nc95_set_units.argtypes = [i, i, i, i, i]
         lib.nc95_default_units.argtypes = [vp]
+        lib.nc95_set_spans.argtypes = [i, i]
         lib.nc95_max_rows.restype = i
         lib.nc95_expert_bytes.restype = u64
         if lib.nc95_default_caller_idle_rows() != DEFAULT_CALLER_IDLE_ROWS:
@@ -302,6 +303,11 @@ class Nc95CpuMoE:
         use the fine widths. w1 width = 128-column groups per up unit (1/2/4/8), w2 width = output column groups per
         down quarter unit (1/2/3/6)."""
         self._lib.nc95_set_units(int(fine_max), int(fine_w1), int(fine_w2), int(coarse_w1), int(coarse_w2))
+
+    def set_spans(self, w1_span: int, w2_span: int) -> None:
+        """Most column groups read as one contiguous run per k tile inside a unit (w1 1/2, w2 1/2/3/6; defaults 1 / 1).
+        Process-wide; bitwise the same for any setting."""
+        self._lib.nc95_set_spans(int(w1_span), int(w2_span))
 
     def set_layer_mask(self, layer, experts: Iterable[int] | None) -> None:
         """q38fn M5 C1 layer mask: ``experts`` of ``layer`` are computed on the device; calls skip them."""

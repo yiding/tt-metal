@@ -244,6 +244,13 @@ def test_bitwise_across_threads_idle_caller_widths_blocking(syn):
                 e.set_row_block(rb)
                 assert all(torch.equal(a, b) for a, b in zip(base, _run(e, cases))), rb
             e.set_row_block(12)
+            for sp in ((1, 1), (2, 2), (1, 3), (2, 6)):
+                for cfg in ((0, 1, 1, 8, 6), (0, 1, 1, 2, 2), (512, 2, 3, 1, 1)):
+                    e.set_units(*cfg)
+                    e.set_spans(*sp)
+                    assert all(torch.equal(a, b) for a, b in zip(base, _run(e, cases))), (sp, cfg)
+            e.set_spans(1, 1)
+            e.set_units(*base_units)
             for pf in (0, 1, 4):
                 e.set_prefetch(pf)
                 assert all(torch.equal(a, b) for a, b in zip(base, _run(e, cases))), pf
@@ -254,6 +261,7 @@ def test_bitwise_across_threads_idle_caller_widths_blocking(syn):
             e.set_row_block(12)
             e.set_prefetch(2)
             e.set_caller_idle_rows(10)
+            e.set_spans(1, 1)
 
 
 def test_rows_are_independent_of_the_call(syn, eng):

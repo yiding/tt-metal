@@ -13,7 +13,9 @@ warmed, program-cache misses forbidden: a continuation shape outside the warm se
            continuation, vs the same after an eviction (C) and a host restore of the turn point: BITWISE; TTFT own /
            restore / cold of A2.
   fronts   the forbidden-miss loop: prefill src[:s], then continue to P, for starts with every front 0..31 at grid
-           and off-grid positions; 0 misses, program-cache entries and L1_SMALL flat; first token vs cold reported.
+           and off-grid positions; 0 misses, program-cache entries and L1_SMALL flat; a start on the seg grid must be
+           BITWISE the cold prefill (row by row); off-grid: first token and the first differing row tile reported
+           (prefill rows are not M-independent (N32 / N33), so front-padded passes are statistical).
 
     /data/tools/tt-hw -n nc95-n34-gate hwguard.sh 3600 python .../n34_card_gate.py --prompts P --max-ctx 262144 \\
         --scenarios hits conv fronts --grid 8192 32768 131072 --out g.json
@@ -62,9 +64,12 @@ def main():
         r = []
         for d in ttnn.get_device_tensors(t):
             x = ttnn.to_torch(d)
-            if rows is not None:
-                x = x[..., :rows, :]
-            r.append(hashlib.sha1(x.contiguous().view(torch.uint8).numpy().tobytes()).hexdigest()[:16])
+            if rows is not None:  # caches: one hash per 32-row tile row (a difference is located row-tile by row-tile)
+                x = x[..., :rows, :].reshape(-1, x.shape[-1])
+                r.append(tuple(hashlib.sha1(x[i : i + 32].contiguous().view(torch.uint8).numpy().tobytes()).hexdigest()[:12]
+                               for i in range(0, rows, 32)))
+            else:
+                r.append(hashlib.sha1(x.contiguous().view(torch.uint8).numpy().tobytes()).hexdigest()[:16])
         return r
 
     def l1s():
@@ -112,7 +117,19 @@ def main():
             return t0, g, d, time.time() - tb
 
         def diff(x, y):
-            return sorted(k for k in x if x[k] != y.get(k))
+            """differing keys; for caches the first differing row tile per card (N32 / N33: prefill rows are not
+            M-independent, so a continuation is bitwise only where it runs the cold pass's form)"""
+            out_ = []
+            for k in sorted(x):
+                if x[k] == y.get(k):
+                    continue
+                if k.startswith("dsa"):
+                    first = [next((i * 32 for i, (u, v) in enumerate(zip(cx, cy)) if u != v), None)
+                             for cx, cy in zip(x[k], y[k])]
+                    out_.append(f"{k}@row{first}")
+                else:
+                    out_.append(k)
+            return out_
 
         C = oth[:600]
         if "hits" in a.scenarios:
@@ -131,7 +148,7 @@ def main():
                     t0, g, d, s_hit = timed(c, B, prm)
                     got = state_hash(len(B), g, t0)
                     bad = diff(ref, got)
-                    rep_bad = [k for k, v in reps.items() if len(set(v)) != 1]
+                    rep_bad = [k for k, v in reps.items() if len(set(v)) != 1]  # card 0 vs card 1, every row tile
                     r = {"h": h, "P": len(B), "arm": arm, "mode": d.mode, "start": d.start, "drafter": d.drafter,
                          "bitwise": not bad, "diff": bad, "replicas_differ": rep_bad, "cold_s": round(s_cold, 3),
                          "hit_s": round(s_hit, 3), "transfers": [(w, n, round(s, 4)) for w, n, s in ops.T.timings],
@@ -198,11 +215,17 @@ def main():
                 h = st["h_last"]
                 m.mtp_row(st, s - 1, src[s], h, seg=seg)
                 tb = time.time()
-                t0, _ = m.prefill(src[:Pn], st, seg=seg, mtp=True)
+                t0, g = m.prefill(src[:Pn], st, seg=seg, mtp=True)
                 ttnn.synchronize_device(mesh)
                 s_c = time.time() - tb
-                t0c, _, _ = cold(src[:Pn])
-                r = {"start": s, "front": s % 32, "P": Pn, "t0_equal": t0 == t0c, "cont_s": round(s_c, 3),
+                hc = state_hash(Pn, g, t0)
+                t0c, gc, _ = cold(src[:Pn])
+                dd = diff(state_hash(Pn, gc, t0c), hc)  # row by row (first differing row tile per cache)
+                grid = s % seg == 0
+                if grid and dd:
+                    fail(f"fronts: grid start {s} not bitwise to cold: {dd[:6]}")
+                r = {"start": s, "front": s % 32, "P": Pn, "grid": grid, "t0_equal": t0 == t0c, "diff": dd[:12],
+                     "cont_s": round(s_c, 3),
                      "entries": int(mesh.num_program_cache_entries()), "l1_small": l1s()}
                 out["fronts"].append(r)
                 print("fronts", json.dumps(r), flush=True)

@@ -67,9 +67,15 @@ def main():
         if isinstance(x, list):
             r = [cmp(a_, b_, rows) for a_, b_ in zip(x, y)]
             return {"bitwise": all(v["bitwise"] for v in r), "maxdiff": max(v["maxdiff"] for v in r)}
+        first = None
         if rows is not None:
             x, y = x[rows[0] : rows[1]], y[rows[0] : rows[1]]
-        return {"bitwise": bool(torch.equal(x, y)), "maxdiff": float((x - y).abs().max()) if x.numel() else 0.0}
+            ne = (x != y).reshape(x.shape[0], -1).any(-1).nonzero()
+            first = rows[0] + int(ne[0]) if ne.numel() else None  # the first differing row (row by row vs cold)
+        r = {"bitwise": bool(torch.equal(x, y)), "maxdiff": float((x - y).abs().max()) if x.numel() else 0.0}
+        if first is not None:
+            r["first_row"] = first
+        return r
 
     ok_all = True
     t_start = time.time()

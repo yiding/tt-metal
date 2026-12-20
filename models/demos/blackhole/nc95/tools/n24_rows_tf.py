@@ -81,6 +81,7 @@ def main():
     ap.add_argument("--dsa-probe", action="store_true",
                     help="record the first DSA layer's select intermediates (scores, idx, kg, vg, mask, out) of every "
                          "pass and compare each arm's rows with arm 0's at the same positions")
+    ap.add_argument("--save-h", help="save each arm's final hidden rows (torch file) for cross-run bitwise compares")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     q = {p["id"]: p for p in json.load(open(a.prompts))}[a.id]
@@ -187,6 +188,8 @@ def main():
             print("arm", arm, f"{time.time() - t0:.1f} s", flush=True)
         base = a.arms[0]
         H0 = res[base]["H"]
+        if a.save_h:
+            torch.save({arm: res[arm]["H"] for arm in a.arms}, a.save_h)
         for arm in a.arms:
             Hx = res[arm]["H"]
             eq = (Hx.view(torch.int16) == H0.view(torch.int16)).all(-1)

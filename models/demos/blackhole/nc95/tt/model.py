@@ -383,7 +383,7 @@ class NC95Device:
                 ttnn.deallocate(hl)
             if mtp:
                 nxt = tokens[a + 1 : b + 1] if b < P else tokens[a + 1 : P] + [t0]
-                g = self.mtp_x(self.embed(nxt + [PAD_TOKEN] * (F - n)), h, st, pos)
+                g = self.mtp_x(self.embed(nxt + [PAD_TOKEN] * (F - n)), h, st, pos, own_e=True)
                 self.masks.clear()
                 if b == P:
                     g_last = row_pick.run(g, n - 1)
@@ -643,25 +643,46 @@ class NC95Device:
     def mtp_step(self, next_tokens, hidden, st, pos):
         """One drafter pass: (token t+1, target hidden at t) at drafter position `pos`. Writes the drafter KV row(s)
         at pos.. and returns the drafter output hidden bf16 [1, 1, T, 3072]."""
-        out = self.mtp_x(self.embed(next_tokens), hidden, st, pos)
+        out = self.mtp_x(self.embed(next_tokens), hidden, st, pos, own_e=True)
         self.masks.clear()
         return out
 
-    def mtp_x(self, e, hidden, st, pos):
-        """mtp_step on embedded rows e fp32 [1, 1, T, D]; pos int or DevPos."""
+    def mtp_x(self, e, hidden, st, pos, own_e=False):
+        """mtp_step on embedded rows e fp32 [1, 1, T, D]; pos int or DevPos. Prefill rows (N33, PREFILL_FREE): every
+        intermediate is deallocated at its last use (own_e: e is the caller's temporary, freed after its norm)."""
         ops, m = self.ops, self.mtp
-        if MTP_NORM_FUSED and int(tuple(e.shape)[-2]) <= MTP_NORM_MAX_ROWS:
+        rows = int(tuple(e.shape)[-2])
+        if MTP_NORM_FUSED and rows <= MTP_NORM_MAX_ROWS:
             return self._mtp_x_fused(e, hidden, st, pos)
-        e = ops.bf16(ops.rms(e, m["norm_e"]))
+        free = PREFILL_FREE and rows > MTP_NORM_MAX_ROWS
+
+        def drop(*ts):
+            if free:
+                for t in ts:
+                    ttnn.deallocate(t)
+
+        en = ops.bf16(ops.rms(e, m["norm_e"]))
+        if own_e:
+            drop(e)
         hh = ops.bf16(ops.rms(hidden, m["norm_h"]))
-        x = ops.linear(ttnn.concat([e, hh], dim=-1), self.W["mtp.linear"], dtype=ttnn.float32)
+        cat = ttnn.concat([en, hh], dim=-1)
+        drop(en, hh)
+        x = ops.linear(cat, self.W["mtp.linear"], dtype=ttnn.float32)
+        drop(cat)
         a = ops.bf16(ops.rms(x, m["attn_norm"]))
         short = ops.bf16(ops.rms(x, m["short_norm"]))
         att = m["dsa"](a, lane_mtp(st), pos, self.masks)
+        drop(a)
         resid = ttnn.add(att, x)
+        drop(att, x)
         f = ops.bf16(ops.rms(resid, m["ffn_norm"]))
         y = m["moe"](short, f, real=getattr(pos, "nreal", None))
-        return ops.bf16(ops.rms(ttnn.add(y, resid), m["norm"]))
+        drop(short, f)
+        z = ttnn.add(y, resid)
+        drop(y, resid)
+        out = ops.bf16(ops.rms(z, m["norm"]))
+        drop(z)
+        return out
 
     def _mtp_x_fused(self, e, hidden, st, pos):
         """mtp_x with every RMS norm as the fused one-stream read (tt/fused/resid.norm: bf16(rms(bf16(x)) * w)); the

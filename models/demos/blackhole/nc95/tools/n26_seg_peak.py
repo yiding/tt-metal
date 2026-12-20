@@ -147,8 +147,8 @@ def main():
                                 "depth": int(pos) + getattr(pos, "nreal", rows)})
             return r
 
-        def mtp_c(e, hidden, st_, pos):
-            r = mtp_x(e, hidden, st_, pos)
+        def mtp_c(e, hidden, st_, pos, own_e=False):
+            r = mtp_x(e, hidden, st_, pos, own_e=own_e)
             return end_capture("mtp", r) if open_g else r
 
         # the fixed-form prefill (model._prefill_fixed): embed -> forward_x per pass, embed -> mtp_x per drafter pass

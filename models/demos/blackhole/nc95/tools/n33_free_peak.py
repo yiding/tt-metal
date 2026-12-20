@@ -41,6 +41,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--blocks", type=int, nargs="+", default=[2, 3, 4])
     ap.add_argument("--rows", type=int, nargs="+", default=[8192])
+    ap.add_argument("--mtp", action="store_true", help="also capture the drafter's prefill pass (mtp_step)")
     ap.add_argument("--dispatch", choices=["no", "yes"], default="yes")
     ap.add_argument("--events", default="", help="also dump the DRAM buffer events (label, alloc/free, MB) here")
     ap.add_argument("--out", required=True)
@@ -55,14 +56,14 @@ def main():
 
     try:
         banks = int(ttnn.get_memory_view(mesh, ttnn.BufferType.DRAM).num_banks)
-        m = M.NC95Device(mesh, max_ctx=max(a.rows), blocks=a.blocks, load_mtp=False)
+        m = M.NC95Device(mesh, max_ctx=max(a.rows), blocks=a.blocks, load_mtp=a.mtp)
         # the fused-resid path needs every block of the plan built: narrow the plan to the subset
         m.d = dataclasses.replace(m.d, blocks=tuple(m.d.blocks[i] for i in sorted(a.blocks)))
         mode = G.RunMode.NO_DISPATCH if a.dispatch == "no" else G.RunMode.NORMAL
         for rows in a.rows:
             for free in (False, True):
                 M.PREFILL_FREE = free
-                st = m.new_state(mtp=False)
+                st = m.new_state(mtp=a.mtp)
                 before = R.dram_view(mesh)
                 G.begin_graph_capture(mode)
                 try:
@@ -77,6 +78,21 @@ def main():
                      "top": top, "free_gb_before": before["free_gb"]}
                 out["runs"].append(r)
                 print(json.dumps({k: r[k] for k in ("rows", "free", "peak_mb", "net_mb")}), flush=True)
+                if a.mtp:
+                    G.begin_graph_capture(mode)
+                    try:
+                        with Scopes():
+                            gm = m.mtp_step([1] * rows, h, st, 0)
+                    finally:
+                        g = G.end_graph_capture()
+                    pk, top, net = peak_of(g, banks, top=12)
+                    rm = {"rows": rows, "free": free, "kind": "mtp", "peak_mb": round(pk / 1e6, 1),
+                          "net_mb": round(net / 1e6, 1), "top": top}
+                    out["runs"].append(rm)
+                    if a.events:
+                        ev.append({"rows": rows, "free": free, "kind": "mtp", "events": events_of(g, banks)})
+                    print(json.dumps({k: rm[k] for k in ("kind", "rows", "free", "peak_mb", "net_mb")}), flush=True)
+                    del gm
                 del h, st
     finally:
         if a.events:

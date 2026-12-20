@@ -48,6 +48,12 @@ def parse(spec: str, vc: int, k: int):
     return C, dsmm.Plan(k, vc // C, cores, variant), max(1, min(G, C))
 
 
+def chunk_bounds(shape, i: int, nc: int):
+    """ttnn.slice begins / ends of column chunk i (width nc) of a weight of any rank (the model's head is [K, Vc])"""
+    shape = [int(d) for d in shape]
+    return [0] * len(shape[:-1]) + [i * nc], shape[:-1] + [(i + 1) * nc]
+
+
 class ChunkedHead:
     """the relaid head; call as head(x bf16 [1, 1, T, K], dtype=fp32, ck) -> lg [1, 1, T, Vc] DRAM interleaved"""
 
@@ -57,22 +63,26 @@ class ChunkedHead:
         assert p is not None, spec
         self.C, self.plan, self.G = p
         self.k, self.vc, self.dtype = k, vc, w.dtype
+        self.rank = len(tuple(w.shape))
         self.spec = spec
         nc = self.plan.n
         self.chunks = []
         for i in range(self.C):
-            wi = ttnn.slice(w, [0, 0, 0, i * nc], [1, 1, k, (i + 1) * nc])
+            b, e = chunk_bounds(tuple(w.shape), i, nc)
+            wi = ttnn.slice(w, b, e)
             self.chunks.append(ttnn.to_memory_config(wi, self.plan.weight_memory_config()))
             ttnn.deallocate(wi)
         ttnn.deallocate(w)
 
     @property
     def shape(self):
-        return ttnn.Shape([1, 1, self.k, self.vc])
+        return ttnn.Shape([1] * (self.rank - 2) + [self.k, self.vc])
 
     def interleaved(self):
         """the whole head interleaved (transient; the caller deallocates)"""
         parts = [ttnn.to_memory_config(c, DRAM) for c in self.chunks]
+        if len(parts) == 1:  # (concat of one tensor returns it)
+            return parts[0]
         w = ttnn.concat(parts, dim=-1, memory_config=DRAM)
         for t in parts:
             ttnn.deallocate(t)

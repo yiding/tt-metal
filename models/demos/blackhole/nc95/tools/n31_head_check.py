@@ -36,6 +36,7 @@ def main():
     ap.add_argument("--vc", type=int, default=131072)
     ap.add_argument("--no-consumers", action="store_true")
     ap.add_argument("--seed", type=int, default=3)
+    ap.add_argument("--rank", type=int, default=2, help="weight rank (2 = the model's W['head'] [K, Vc])")
     a = ap.parse_args()
     mesh = R.open_mesh(1)
     import ttnn
@@ -80,7 +81,7 @@ def main():
     params = [S.RECOMMENDED, S.SamplingParams(temperature=0.7, min_p=0.05, seed=12345678901234)]
     try:
         for spec in a.specs:
-            w = ttnn.from_torch(wt, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=mesh, memory_config=D)
+            w = ttnn.from_torch(wt.reshape(*([1] * (a.rank - 2)), k, vc), dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=mesh, memory_config=D)
             head = H.ChunkedHead(w, spec)
             for i, T in enumerate(a.rows):
                 B = a.lanes[i] if a.lanes else (2 if T % 2 == 0 and T > 1 else 1)

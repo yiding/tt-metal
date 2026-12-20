@@ -89,3 +89,9 @@ def test_ops_linear_dispatches_chunked_head(monkeypatch):
     monkeypatch.setattr(O.Ops, "bf16", staticmethod(lambda x: x))
     assert ops.linear("x", head, dtype="fp32") == "lg"
     assert calls == [("x", "fp32", "ck")]
+
+
+def test_chunk_bounds_any_rank():
+    # the model's W["head"] is rank 2 ([K, Vc]); the tools' heads are rank 4
+    assert H.chunk_bounds((3072, 131072), 2, 32768) == ([0, 65536], [3072, 98304])
+    assert H.chunk_bounds((1, 1, 3072, 131072), 0, 8192) == ([0, 0, 0, 0], [1, 1, 3072, 8192])

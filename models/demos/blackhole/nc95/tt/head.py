@@ -30,7 +30,7 @@ import ttnn
 
 from models.demos.blackhole.nc95.tt import dsmm
 
-DEFAULT = "16:16:r2w2:1"
+DEFAULT = "4:48:r3w2:4"  # N31 q1 card bench: 998 us vs 1220 interleaved, rows 1-6; +3.3 MB per-bank padding
 SPEC = os.environ.get("NC95_HEAD_DS", DEFAULT)
 DRAM = ttnn.DRAM_MEMORY_CONFIG
 REF_VC = 131072

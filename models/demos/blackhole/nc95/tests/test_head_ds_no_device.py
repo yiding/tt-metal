@@ -26,6 +26,8 @@ def test_parse_off_and_scale():
         assert H.parse(off, VC, K) is None
     C, plan, G = H.parse("16:16:r2w2", VC, K)
     assert (C, plan.n, plan.cores, plan.variant, G) == (16, 8192, 16, "r2w2", 1)
+    C, plan, G = H.parse(H.DEFAULT, VC, K)
+    assert (C, plan.n, plan.cores, plan.variant, G) == (4, 32768, 48, "r3w2", 4)
     C, plan, G = H.parse("16:16:r2w2:4", 2 * VC, K)  # TP1: same chunk width, twice the chunks
     assert (C, plan.n, G) == (32, 8192, 4)
     assert H.parse("4:48:r3w2:9", VC, K)[2] == 4  # group clamped to the chunks
@@ -61,7 +63,7 @@ def test_weight_padding():
         C, plan, _ = H.parse(spec, VC, K)
         pad[spec] = C * (8 * plan.bank_tiles - plan.n // 32) * (K // 32) * tile / 1e6
     assert pad["16:16:r2w2"] == pad["8:16:r2w2"] == 0
-    assert pad[":".join(H.DEFAULT.split(":")[:3])] == 0
+    assert pad[":".join(H.DEFAULT.split(":")[:3])] < 3.5  # the default 4:48:r3w2: 8 pad tiles per chunk (3.3 MB)
     assert pad["16:8:r3w2"] > 13 and pad["8:16:r3w2"] > 13 and pad["4:16:r3w2"] < 4
 
 

@@ -1,0 +1,225 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""N34 card gates for continuation prefill (stage A) and the prefix cache (B2), on the serving open (every program
+warmed, program-cache misses forbidden: a continuation shape outside the warm set throws).
+
+  hits     for each grid point h: A = src[:h + 300], C = an unrelated 600-token prompt, B = A[:h + 77] + 200 other
+           tokens. Reference: reset + cold prefill of B. Cache (strict_cold): A, C (A's points spilled to the host),
+           B (host mode at h). BITWISE: first token (greedy, and seeded device-sampled), drafter output, last hidden,
+           every DSA / MTP cache row < P_B per card, GDP states per card. Also: DSA cache replicas equal across the
+           cards (the store keeps one copy only if they are). TTFT of the hit vs the cold prefill, transfer timings.
+  conv     W19 a1 / b / a2: turn 1 (A1 + spec decode), turn 2 A2 = A1 + emitted + new tokens as the lane's own
+           continuation, vs the same after an eviction (C) and a host restore of the turn point: BITWISE; TTFT own /
+           restore / cold of A2.
+  fronts   the forbidden-miss loop: prefill src[:s], then continue to P, for starts with every front 0..31 at grid
+           and off-grid positions; 0 misses, program-cache entries and L1_SMALL flat; first token vs cold reported.
+
+    /data/tools/tt-hw -n nc95-n34-gate hwguard.sh 3600 python .../n34_card_gate.py --prompts P --max-ctx 262144 \\
+        --scenarios hits conv fronts --grid 8192 32768 131072 --out g.json
+"""
+
+import argparse
+import hashlib
+import json
+import random
+import time
+
+import torch
+
+from models.demos.blackhole.nc95.tools.common import load_avg, serve_open
+from models.demos.blackhole.nc95.tt import runtime as R
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--prompts", required=True)
+    ap.add_argument("--src", default="ctx262k")
+    ap.add_argument("--other", default="ctx8k_b")
+    ap.add_argument("--max-ctx", type=int, default=262144)
+    ap.add_argument("--seg", type=int, default=None)
+    ap.add_argument("--scenarios", nargs="*", default=["hits", "conv", "fronts"])
+    ap.add_argument("--grid", type=int, nargs="*", default=[8192, 32768, 131072])
+    ap.add_argument("--conv-len", type=int, default=5000)
+    ap.add_argument("--conv-steps", type=int, default=12)
+    ap.add_argument("--fronts-n", type=int, default=48)
+    ap.add_argument("--out", required=True)
+    a = ap.parse_args()
+    P = {p["id"]: p["tokens"] for p in json.load(open(a.prompts))}
+    src, oth = P[a.src], P[a.other]
+    out = {"args": vars(a), "load_start": load_avg(), "hits": [], "conv": [], "fronts": [], "ok": True}
+    t_all = time.time()
+    mesh = R.open_mesh(2)
+    import ttnn
+
+    from models.demos.blackhole.nc95.tt.decode import Decoder, SpecDecoder
+    from models.demos.blackhole.nc95.tt.model import NC95Device
+    from models.demos.blackhole.nc95.tt.prefix_cache import DeviceOps, PrefixCache
+    from models.demos.blackhole.nc95.tt.prefix_store import dsa_states, dsa_tensors, gdp_states, gdp_tensors
+    from models.demos.blackhole.nc95.tt.serving import DEV_PARAMS
+
+    def per_card(t, rows=None):
+        r = []
+        for d in ttnn.get_device_tensors(t):
+            x = ttnn.to_torch(d)
+            if rows is not None:
+                x = x[..., :rows, :]
+            r.append(hashlib.sha1(x.contiguous().view(torch.uint8).numpy().tobytes()).hexdigest()[:16])
+        return r
+
+    def l1s():
+        v = ttnn.get_memory_view(mesh, ttnn.BufferType.L1_SMALL)
+        return int(v.total_bytes_allocated_per_bank)
+
+    def fail(what):
+        out["ok"] = False
+        print("FAIL", what, flush=True)
+
+    try:
+        m = NC95Device(mesh, max_ctx=a.max_ctx)
+        st = m.new_state()
+        spec, dec = SpecDecoder(m, st), Decoder(m, st)
+        serve_open(m, [st], [spec, dec], seg=a.seg, out=out)
+        seg = a.seg or m.serving["seg"] if getattr(m, "serving", None) else a.seg or m.prefill_seg()
+        out["seg"] = seg
+        rows_max = m.cache_rows()
+
+        def state_hash(Pn, g, t0):
+            s = {"t0": t0, "g": per_card(g)[0], "h_last": per_card(st["h_last"])[0]}
+            for i, ls in enumerate(dsa_states(m, st)):
+                for nm, t in zip(("k", "v", "ik"), dsa_tensors(ls)):
+                    s[f"dsa{i}_{nm}"] = per_card(t, Pn)
+            for i, ls in enumerate(gdp_states(m, st)):
+                s[f"gdp{i}"] = [per_card(t) for t in gdp_tensors(ls)]
+            return s
+
+        def cold(prompt, params=None):
+            m.reset_state(st)
+            tb = time.time()
+            t0, g = m.prefill(prompt, st, seg=seg, mtp=True, params=params)
+            ttnn.synchronize_device(mesh)
+            return t0, g, time.time() - tb
+
+        def new_cache(strict):
+            ops = DeviceOps(m, [st], seg)
+            ops.on_change = lambda lane: setattr(spec, "_dev_next", None)
+            return ops, PrefixCache(ops, 1, seg, strict_cold=strict)
+
+        def timed(c, prompt, params=None):
+            tb = time.time()
+            t0, g, d = c.prefill(0, prompt, mtp=True, params=params)
+            ttnn.synchronize_device(mesh)
+            return t0, g, d, time.time() - tb
+
+        def diff(x, y):
+            return sorted(k for k in x if x[k] != y.get(k))
+
+        C = oth[:600]
+        if "hits" in a.scenarios:
+            for h in a.grid:
+                if h + 300 >= rows_max:
+                    continue
+                A, B = src[: h + 300], src[: h + 77] + oth[1000:1200]
+                for arm, prm in (("greedy", None), ("sampled", DEV_PARAMS)):
+                    t0r, gr, s_cold = cold(B, prm)
+                    ref = state_hash(len(B), gr, t0r)
+                    reps = {k: v for k, v in ref.items() if k.startswith("dsa")}
+                    ops, c = new_cache(True)
+                    m.reset_state(st)
+                    timed(c, A)
+                    timed(c, C)
+                    t0, g, d, s_hit = timed(c, B, prm)
+                    got = state_hash(len(B), g, t0)
+                    bad = diff(ref, got)
+                    rep_bad = [k for k, v in reps.items() if len(set(v)) != 1]
+                    r = {"h": h, "P": len(B), "arm": arm, "mode": d.mode, "start": d.start, "drafter": d.drafter,
+                         "bitwise": not bad, "diff": bad, "replicas_differ": rep_bad, "cold_s": round(s_cold, 3),
+                         "hit_s": round(s_hit, 3), "transfers": [(w, n, round(s, 4)) for w, n, s in ops.T.timings],
+                         "host_gb": round(c.store.used / 2**30, 3), "load": load_avg()}
+                    out["hits"].append(r)
+                    print("hits", json.dumps(r), flush=True)
+                    if bad or d.mode != "host" or d.start != h:
+                        fail(f"hit h={h} {arm}")
+        if "conv" in a.scenarios:
+            A1 = src[: a.conv_len]
+            new = oth[2000:2300]
+
+            def turn1(c):
+                t0, g, d, s1 = timed(c, A1)
+                gen, raw, v = [t0], [t0], None
+                drafts = spec.start(g, len(A1))
+                for _ in range(a.conv_steps):
+                    p = len(A1) + len(raw) - 1
+                    em, drafts = spec.step(raw[-1], drafts, p)
+                    raw += [int(t) for t in em]
+                    v = (p, len(em) - 1)
+                drop = min(2, v[1]) if v is not None else 0  # emitted < accepted (inside the last verify): the rollback
+                gen = raw[: len(raw) - drop]
+                c.end_turn(0, gen, raw, v)
+                return gen
+
+            ops, c = new_cache(False)
+            m.reset_state(st)
+            gen = turn1(c)
+            A2 = A1 + gen + new
+            t0o, go, do, s_own = timed(c, A2)
+            own = state_hash(len(A2), go, t0o)
+            ops2, c2 = new_cache(False)
+            m.reset_state(st)
+            gen2 = turn1(c2)
+            timed(c2, C)
+            t0x, gx, dx, s_rst = timed(c2, A2)
+            rst = state_hash(len(A2), gx, t0x)
+            t0c, gc, s_cold = cold(A2)
+            bad = diff(own, rst)
+            r = {"P1": len(A1), "P2": len(A2), "gen_equal": gen == gen2, "own": [do.mode, do.start, do.drafter],
+                 "restore": [dx.mode, dx.start, dx.drafter], "bitwise_restore_vs_own": not bad, "diff": bad,
+                 "t0_own_cold": [t0o, t0c], "own_s": round(s_own, 3), "restore_s": round(s_rst, 3),
+                 "cold_s": round(s_cold, 3), "rollbacks": c.stats["rollbacks"],
+                 "transfers": [(w, n, round(s, 4)) for w, n, s in ops2.T.timings], "load": load_avg()}
+            out["conv"].append(r)
+            print("conv", json.dumps(r), flush=True)
+            if bad or do.mode != "own" or dx.mode != "host" or gen != gen2:
+                fail("conv")
+        if "fronts" in a.scenarios:
+            rng = random.Random(0)
+            e0, l0 = int(mesh.num_program_cache_entries()), l1s()
+            out["fronts_start"] = {"entries": e0, "l1_small": l0}
+            cases = []
+            for i in range(a.fronts_n):
+                base = rng.choice([0, seg, 2 * seg, 32 * rng.randrange(1, 64)] + ([4 * seg] if 4 * seg < rows_max else []))
+                s = min(rows_max - 400, base + (i % 32))
+                cases.append((max(1, s), min(rows_max - 8, s + rng.choice([1, 31, 32, 33, 200, seg - 5, seg + 40]))))
+            for s, Pn in cases:
+                if Pn > len(src):
+                    continue
+                m.reset_state(st)
+                m.prefill(src[:s], st, seg=seg, mtp=True)
+                h = st["h_last"]
+                m.mtp_row(st, s - 1, src[s], h, seg=seg)
+                tb = time.time()
+                t0, _ = m.prefill(src[:Pn], st, seg=seg, mtp=True)
+                ttnn.synchronize_device(mesh)
+                s_c = time.time() - tb
+                t0c, _, _ = cold(src[:Pn])
+                r = {"start": s, "front": s % 32, "P": Pn, "t0_equal": t0 == t0c, "cont_s": round(s_c, 3),
+                     "entries": int(mesh.num_program_cache_entries()), "l1_small": l1s()}
+                out["fronts"].append(r)
+                print("fronts", json.dumps(r), flush=True)
+            out["fronts_end"] = {"entries": int(mesh.num_program_cache_entries()), "l1_small": l1s()}
+            if out["fronts_end"] != out["fronts_start"]:
+                fail("fronts: program cache / L1_SMALL changed")
+    except Exception as e:
+        out["error"] = repr(e)[:600]
+        out["ok"] = False
+        print("ERROR", out["error"], flush=True)
+    finally:
+        out["wall_s"] = round(time.time() - t_all, 1)
+        out["load_end"] = load_avg()
+        json.dump(out, open(a.out, "w"), indent=1)
+        R.close_mesh(mesh)
+    print("ALL OK" if out["ok"] else "FAIL", flush=True)
+
+
+if __name__ == "__main__":
+    main()

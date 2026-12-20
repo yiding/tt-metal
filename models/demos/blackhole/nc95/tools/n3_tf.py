@@ -29,6 +29,10 @@ def main():
     ap.add_argument("--max-ctx", type=int, default=4096)
     ap.add_argument("--seg", type=int, default=8192, help="N32: prefill pass rows of the fixed row forms")
     ap.add_argument("--dynamic", action="store_true", help="one dynamic-shape forward per sequence (the pre-N32 chain)")
+    ap.add_argument("--cont", nargs="*", type=float, default=[],
+                    help="N34: split each sequence at these fractions of its length (+ --cont-off): a prefill to the "
+                         "first cut, then continuation prefills (front rows) from each cut; the TF arm vs cold")
+    ap.add_argument("--cont-off", type=int, default=13, help="N34: rows added to each cut (off the tile grid)")
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
     corpus = json.load(open(CORPUS))
@@ -54,12 +58,17 @@ def main():
             tb = time.time()
             if not a.dynamic:  # N32: the serving passes (row forms, pad rows past the real ones; real rows scored)
                 lgs, hids = [], []
-                for a0, nr, F in M.plan_prefill(len(toks), a.seg, m.cache_rows()):
-                    h = m.forward_x(m.embed(toks[a0 : a0 + nr] + [M.PAD_TOKEN] * (F - nr)), st, m.pass_pos(a0, nr, F, a.seg))
-                    st["pos"] = a0 + nr
+                cuts = sorted({min(len(toks) - 1, max(1, int(len(toks) * fr) + a.cont_off)) for fr in a.cont})
+                bounds = [0, *cuts, len(toks)]
+                passes = [p for s0, e0 in zip(bounds, bounds[1:]) for p in M.plan_continue(e0, s0, a.seg, m.cache_rows())]
+                log.setdefault("cuts", {})[c["id"]] = cuts
+                for a0, f, nr, F in passes:
+                    rows = [M.PAD_TOKEN] * f + toks[a0 + f : a0 + f + nr] + [M.PAD_TOKEN] * (F - f - nr)
+                    h = m.forward_x(m.embed(rows), st, m.pass_pos(a0, f + nr, F, a.seg, f))
+                    st["pos"] = a0 + f + nr
                     m.masks.clear()
-                    lgs.append(m.logits(h)[:nr])
-                    hids.append(R.to_host(h, mesh).reshape(F, -1)[:nr])
+                    lgs.append(m.logits(h)[f : f + nr])
+                    hids.append(R.to_host(h, mesh).reshape(F, -1)[f : f + nr])
                     ttnn.deallocate(h)
                 ttnn.synchronize_device(mesh)
                 tf_s = time.time() - tb

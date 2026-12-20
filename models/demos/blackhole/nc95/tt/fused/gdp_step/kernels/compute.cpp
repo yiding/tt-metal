@@ -36,6 +36,7 @@
 #include "../../kernels/gdp_rows.h"
 #include "../../kernels/gdp_split.h"
 #include "cbs.h"
+#include "../../kernels/gdp_zone.h"  // DP12 measurement zones (off by default)
 
 using namespace ckernel;
 using namespace gdp;
@@ -290,6 +291,7 @@ ALWI void row_times_state(uint32_t ah, uint32_t al, uint32_t a0) {
 // householder i of row t: state (in_c exact, cb_sh / cb_sl split) -> out_c, then its split; cb_outs too if asked
 ALWI void householder(uint32_t t, uint32_t i, uint32_t beta_bits, uint32_t in_c, uint32_t out_c, bool to_writer) {
     // vread = k_ti S^T (row t valid)
+    GZB("g-vread")
     CircularBuffer(cb_sh).wait_front(stl);
     CircularBuffer(cb_sl).wait_front(stl);
     pack_reconfig_data_format(cb_vread);
@@ -305,8 +307,10 @@ ALWI void householder(uint32_t t, uint32_t i, uint32_t beta_bits, uint32_t in_c,
     tile_regs_release();
     CircularBuffer(cb_sh).pop_front(stl);
     CircularBuffer(cb_sl).pop_front(stl);
+    GZE
 
     // delta = ((v_ti - vread) * M_t) * beta_ti, split
+    GZB("g-delta")
     CircularBuffer(cb_vread).wait_front(dvl);
     pack_reconfig_data_format(cb_dh);
     CircularBuffer(cb_dh).reserve_back(dvl);
@@ -333,9 +337,11 @@ ALWI void householder(uint32_t t, uint32_t i, uint32_t beta_bits, uint32_t in_c,
     CircularBuffer(cb_dh).push_back(dvl);
     CircularBuffer(cb_dl).push_back(dvl);
     CircularBuffer(cb_vread).pop_front(dvl);
+    GZE
 
     // S^T += k_ti^T delta: the increment from an empty DST (kt_hi d_hi + kt_lo d_hi + kt_hi d_lo), then the exact
     // state added on the SFPU (an FPU matmul accumulating onto a copied DST value keeps only ~15 bits: n5a_fpu_probe)
+    GZB("g-upd")
     CircularBuffer(cb_dh).wait_front(dvl);
     CircularBuffer(cb_dl).wait_front(dvl);
     CircularBuffer(in_c).wait_front(stl);
@@ -382,11 +388,14 @@ ALWI void householder(uint32_t t, uint32_t i, uint32_t beta_bits, uint32_t in_c,
     CircularBuffer(in_c).pop_front(stl);
     CircularBuffer(cb_dh).pop_front(dvl);
     CircularBuffer(cb_dl).pop_front(dvl);
+    GZE
+    GZONE("g-hsplit")
     state_pass(out_c, false, 0, out_c, false);
 }
 
 // o_t = (q S^T) * scale masked to row t, added into the o rows (cb_oacc)
 ALWI void read_out(uint32_t t) {
+    GZONE("g-out")
     CircularBuffer(cb_sh).wait_front(stl);
     CircularBuffer(cb_sl).wait_front(stl);
     pack_reconfig_data_format(cb_oacc);
@@ -431,6 +440,7 @@ ALWI void read_out(uint32_t t) {
 ALWI void gated_norm(uint32_t d) {
     // dv split: this half's g tiles go to cb_gx; the writer hands them to both halves' cb_g (slots d*dvl..)
     constexpr uint32_t g_cb = dvs == 1 ? cb_g : cb_gx;
+    GZB("g-gn-g")
     CircularBuffer(cb_oacc).wait_front(dvl);
     CircularBuffer(cb_z).wait_front(dvl);
     CircularBuffer(cb_w).wait_front(dvl);
@@ -468,10 +478,16 @@ ALWI void gated_norm(uint32_t d) {
     }
     CircularBuffer(cb_wf).push_back(dvl);
     CircularBuffer(cb_w).pop_front(dvl);
+    GZE
 
     // both halves' g tiles in dv order (dv split: assembled by the writers), the row statistic over all of them
+    GZB("g-gn-wait")  // the other dv half's g tiles (N19 hand-off)
     CircularBuffer(cb_g).wait_front(dv_tiles);
+    GZE
+    GZB("g-gn-stat")
     row_stat(cb_g, 0, dv_tiles, true, eps_rms_bits);
+    GZE
+    GZONE("g-gn-out")
 
     CircularBuffer(cb_rsf).wait_front(1);
     CircularBuffer(cb_wf).wait_front(dvl);
@@ -501,19 +517,24 @@ ALWI void gated_norm(uint32_t d) {
 void kernel_main() {
     const uint32_t head = get_arg_val<uint32_t>(0);
     const uint32_t d = get_arg_val<uint32_t>(1);  // dv half
+    GZONE("g-all")
     compute_kernel_hw_startup(cb_slot, cb_tap, cb_qc);
     CircularBuffer(cb_one).wait_front(1);
 
-    gates();
-    conv();
+    GZB("g-gates") gates(); GZE
+    GZB("g-conv") conv(); GZE
+    GZB("g-l2")
     l2_norm(cb_qc, 0, cb_qh, cb_ql);
     for (uint32_t i = 0; i < 3; ++i) {
         l2_norm(cb_kc, i * head_tiles, cb_kh, cb_kl);
     }
+    GZE
     CircularBuffer(cb_qc).pop_front(q_tiles);
     CircularBuffer(cb_kc).pop_front(k_tiles);
+    GZB("g-kcol")
     k_columns(cb_kh, cb_kth);
     k_columns(cb_kl, cb_ktl);
+    GZE
 
     CircularBuffer(cb_gall).wait_front(1 + dbt);
     CircularBuffer(cb_mask).wait_front(rows);
@@ -526,7 +547,7 @@ void kernel_main() {
 
     for (uint32_t t = 0; t < rows; ++t) {
         const uint32_t eg_bits = read_tile_value(cb_gall, 0, elem(t, head));
-        state_pass(t == 0 ? cb_state : cb_sb, true, eg_bits, cb_sa, true);
+        GZB("g-decay") state_pass(t == 0 ? cb_state : cb_sb, true, eg_bits, cb_sa, true); GZE
         for (uint32_t i = 0; i < 3; ++i) {
             const uint32_t c = heads + 3 * head + i;
             const uint32_t beta_bits = read_tile_value(cb_gall, 1 + c / 32, elem(t, c % 32));
@@ -567,7 +588,7 @@ void kernel_main() {
     CircularBuffer(cb_outs).push_back(state_tiles);
 #endif
 
-    gated_norm(d);
+    GZB("g-gnorm") gated_norm(d); GZE
 
     CircularBuffer(cb_gall).pop_front(1 + dbt);
     CircularBuffer(cb_mask).pop_front(rows);

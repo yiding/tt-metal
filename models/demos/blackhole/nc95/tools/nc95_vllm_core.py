@@ -1,0 +1,811 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""nc95 under vLLM (N35, route V): the adapter's host-side logic. No ttnn here: the device work goes through a backend
+(`tools/nc95_vllm.py` NC95DeviceBackend on the cards; the no-device tests drive the same class with a fake one).
+
+The plugin's model interface (vllm-tt-plugin docs MODEL_INTERFACE / SPEC_DECODE_CONTRACT):
+  prefill_forward   whole prompt per row (prefix caching and chunked prefill are off); returns the first token (device
+                    sampling) or the last row's logits (vLLM's host sampler);
+  decode_forward    an ordinary [B, 1] decode or an argmax_ids verify [B, 1 + K] (K = NC95_SPEC_DEPTH);
+  propose_draft_tokens  after every commit (ordinary decodes included): the drafts of the next verify.
+
+The commit queue. The device drives each speculative lane exactly as tools/n23_bench does (prefill with the drafter,
+SpecDecoder.start, then step(t0, its own next drafts, p) ...), so a request's tokens are the bench's tokens. Per lane:
+  toks       every token the device emitted after the prompt (toks[0] = the prefill's first token);
+  committed  how many of them vLLM has committed (synced from every decode input and every propose block);
+  queue      toks[committed:], emitted by the device but not yet committed by vLLM;
+  nxt        the device's next k drafts (continuing toks[-1]).
+propose offers queue + nxt (first K). A verify of [u, d_1 .. d_n] is answered from the queue when the queue covers it
+(n < |queue|, or a draft that differs from the queue), else by one device step on (toks[-1], nxt) whose emitted tokens
+E are appended: the answer is the walk over queue + E against the drafts (the drafts equal queue + nxt, so the walk
+stops at the device's own rejection or bonus). vLLM commits at most n + 1 tokens; the device's surplus (accepted drafts
+past the offered ones) stays queued and is delivered by the next call. In steady state the queue is empty and a verify
+is one device step (as the bench); a queue appears after the first (ordinary) decode of a request and after a capped
+verify, and costs those tokens one step of delivery lag, never a device step.
+
+Stops. vLLM decides every stop (EOS, stop strings / ids, max_tokens) on the tokens it commits; nothing past a commit is
+ever returned to it except as the next answer. release_request frees the lane; its reuse record (N34) is the prompt +
+the tokens committed as of the last decode input (the scheduler's view: no device-ahead token, nothing past a stop),
+cut to the rows the device's KV holds.
+
+Lanes (B = --max-num-seqs, 1 or 2). A row's lane is chosen at its prefill (empty_slots); slot_remap moves slots.
+  spec   greedy or device-sampled requests (temperature >= 0.05, top_p 1, top_k off): the MTP decoders. Two live spec
+         lanes that need a step run one LaneSpecDecoder step (a lane whose queue already covers its verify rides along
+         unless its queue is >= R); one lane runs its own SpecDecoder (tt/lanes.LaneDriver's rule).
+  plain  everything else, one Decoder step per call: the model's own host fallback (top_p < 1, top_k), and requests vLLM
+         samples on the host (penalties, logprobs): the step returns the head's fp32 logits. v1 limitation: such a
+         request is slow, and at B = 2 it also turns every step of the other lane into an ordinary decode (the plugin's
+         rule 2), so that lane advances one committed token per step from its queue (one device step per queue
+         refill).
+min_p. vLLM 0.31 refuses a per-request min_p on a speculative launch, so the device-sampled rows take NC95_VLLM_MIN_P
+(default 0.005, the model card's recommendation) from :func:`min_p_source`, the only place that reads it.
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+import os
+import secrets
+import time
+from collections import Counter
+from dataclasses import dataclass, field
+from typing import Any, Mapping, Sequence
+
+import torch
+
+from models.demos.blackhole.nc95.tt.sampling import GREEDY, SamplingParams
+
+logger = logging.getLogger("nc95.vllm")
+
+EOS = 2
+PLACEHOLDER_TOKEN_ID = -1  # vllm_tt_plugin.spec_decode.PLACEHOLDER_TOKEN_ID
+VOCAB = 262144
+SPEC_METHOD = "mtp"
+ACCEPT_MODE = "argmax_ids"
+PREFILL_SEG = 8192  # fixed prefill chunk (user policy 2026-12-20: never shrink it)
+MAX_LANES = 2
+LANE_MAX_CTX = 131072  # tt/model.LANE_MAX_CTX
+MAX_CTX = 262144
+HEADROOM = 64  # device rows past vLLM's max_model_len: the queue (< 2R) + one step's R rows + slack
+MIN_P_ENV = "NC95_VLLM_MIN_P"
+DEFAULT_MIN_P = 0.005
+SEED_NONE = -1  # the plugin's SEED_NONE_SENTINEL
+MULTIMODAL_KWARGS = ("pixel_values", "image_grid_thw", "mm_inputs", "mm_kwargs", "multi_modal_kwargs", "images")
+
+# What the plugin reads off the class (the TT class in tools/nc95_vllm.py adds fabric_config).
+BASE_CAPABILITIES = {
+    "supports_chunked_prefill": False,  # the whole prompt per call (fixed 8192-row passes inside)
+    "supports_prefix_caching": False,  # N34: model-side reuse; vLLM's prefix cache stays off
+    "supports_async_decode": False,  # host tokens are authoritative on every step
+    "supports_sample_on_device": True,  # greedy and device-sampled rows return ids
+    # no "max_device_top_k": declaring it would send every sampled row with top_k unset to the host sampler; a top_k
+    # row instead reaches the model, which samples it with its own host fallback (exact law)
+    "supports_device_penalties": False,  # every penalty samples on vLLM's host sampler (plain lane, logits)
+    "supports_spec_decode": True,
+    "spec_requirements": ["device_propose", "hidden_feed", "checkpoint_mtp"],
+    "spec_hidden_handoff": ["on_device"],
+    # a device-sampled verify answers with the device's rejection-sampling decision (accepted drafts, then the
+    # residual / bonus draw), which the plugin's id walk commits exactly
+    "spec_ids_are_sampled": True,
+}
+
+
+class NC95VLLMError(ValueError):
+    """A call the adapter refuses (a contract the plugin broke or a launch this port does not serve)."""
+
+
+# ------------------------------------------------------------------------------------------------ launch settings
+def min_p_source(environ: Mapping[str, str] | None = None) -> float:
+    """The min_p of every row the model samples (device rows and the model's own host fallback): NC95_VLLM_MIN_P,
+    default 0.005. The only reader of the setting (the coordinator's option (b), a per-request value, replaces this
+    function's body)."""
+    environ = os.environ if environ is None else environ
+    raw = environ.get(MIN_P_ENV, "").strip()
+    if not raw:
+        return DEFAULT_MIN_P
+    try:
+        value = float(raw)
+    except ValueError as error:
+        raise NC95VLLMError(f"{MIN_P_ENV} must be a number in [0, 1), got {raw!r}") from error
+    if not (0.0 <= value < 1.0) or math.isnan(value):
+        raise NC95VLLMError(f"{MIN_P_ENV} must be in [0, 1), got {value}")
+    return value
+
+
+def spec_depth(environ: Mapping[str, str] | None = None) -> int:
+    """K: the drafter depth the decoders are built for (tt/decode.SPEC_DEPTH reads the same variable)."""
+    environ = os.environ if environ is None else environ
+    return int(environ.get("NC95_SPEC_DEPTH", "2"))
+
+
+def max_ctx_for(max_model_len: int, lanes: int) -> int:
+    """The model's per-lane cache rows for vLLM's max_model_len (HEADROOM rows past it, 32-aligned)."""
+    cap = LANE_MAX_CTX if lanes > 1 else MAX_CTX
+    ctx = (int(max_model_len) + HEADROOM + 31) // 32 * 32
+    if ctx > cap:
+        raise NC95VLLMError(
+            f"--max-model-len {max_model_len} needs {ctx} cache rows per lane; {lanes} lane(s) allow {cap} "
+            f"(max --max-model-len {cap - HEADROOM})"
+        )
+    return ctx
+
+
+def spec_plan_decision(method: str | None, max_num_seqs: int, requested_k: int, depth: int) -> dict:
+    """The plugin's config-time admission as a plain dict: {"reject": reason, "supported_k": ...} or {"k": depth}."""
+    if method != SPEC_METHOD:
+        return {"reject": f"nc95's drafter is the checkpoint's MTP layer: --speculative-config "
+                          f"'{{\"method\": \"mtp\", \"num_speculative_tokens\": {depth}}}', not method {method!r}"}
+    if not 1 <= int(max_num_seqs) <= MAX_LANES:
+        return {"reject": f"nc95 serves --max-num-seqs 1 or 2, got {max_num_seqs}"}
+    if int(requested_k) != depth:
+        return {"reject": f"the decoders are built for depth NC95_SPEC_DEPTH={depth}", "supported_k": (depth,)}
+    return {"k": depth}
+
+
+def hf_config_dict(params: Mapping[str, Any]) -> dict:
+    """The HF config.json the launcher writes next to the checkpoint (params.json is refused by vLLM's mistral-format
+    adapter: quantization qscheme_act BLOCK). model_type nemochonk (registered by the plugin), num_nextn_predict_layers
+    for vLLM's mtp SpeculativeConfig (mapped to deepseek_mtp; the drafter runs in the TT model)."""
+    mtp = params.get("mtp") or {}
+    return {
+        "model_type": "nemochonk",
+        "architectures": ["NemoChonkForCausalLM"],
+        "hidden_size": int(params["dim"]),
+        "num_hidden_layers": int(params["n_layers"]),
+        "num_attention_heads": int(params["n_heads"]),
+        "num_key_value_heads": int(params["n_kv_heads"]),
+        "head_dim": int(params["head_dim"]),
+        "intermediate_size": int(params.get("hidden_dim", 0)),
+        "vocab_size": int(params["vocab_size"]),
+        "max_position_embeddings": int(params["max_position_embeddings"]),
+        "num_nextn_predict_layers": int(mtp.get("n_layers", 1)) if isinstance(mtp, Mapping) else 1,
+        "rms_norm_eps": float(params.get("norm_eps", 1e-5)),
+        "rope_theta": float(params.get("rope_theta", 10000.0)),
+        "tie_word_embeddings": bool(params.get("tied_embeddings", False)),
+        "bos_token_id": 1,
+        "eos_token_id": EOS,
+        "torch_dtype": "bfloat16",
+    }
+
+
+# ------------------------------------------------------------------------------------------------ sampling rows
+def _cell(values: Any, row: int, default: Any) -> Any:
+    if values is None:
+        return default
+    if isinstance(values, torch.Tensor):
+        if values.dim() == 0:
+            return values.item()
+        return values.reshape(-1)[row].item()
+    if isinstance(values, (list, tuple)):
+        return values[row]
+    return values
+
+
+@dataclass(frozen=True)
+class RowSampling:
+    """How the model serves one row of one step: kind "greedy" | "device" (the device sampler) | "model_host" (the
+    model's own host fallback: top_p < 1, top_k, temperature < 0.05) | "vllm_host" (logits for vLLM's sampler)."""
+
+    kind: str
+    params: SamplingParams | None = None
+
+    @property
+    def speculates(self) -> bool:
+        return self.kind in ("greedy", "device")
+
+
+def row_seed(sampling_params: Any, row: int) -> int | None:
+    """The request's API seed (None: unseeded)."""
+    if sampling_params is None:
+        return None
+    seed = _cell(getattr(sampling_params, "seed", None), row, None)
+    if seed is None or int(seed) == SEED_NONE:
+        return None
+    return int(seed) & ((1 << 64) - 1)
+
+
+def row_sampling(sampling_params: Any, row: int, seed: int, min_p: float, vocab: int = VOCAB) -> RowSampling:
+    """The plugin's TTSamplingParams row -> how the model serves it. sampling_params None: a host-sampled step."""
+    if sampling_params is None:
+        return RowSampling("vllm_host")
+    penalties = (
+        float(_cell(getattr(sampling_params, "presence_penalty", 0.0), row, 0.0)),
+        float(_cell(getattr(sampling_params, "frequency_penalty", 0.0), row, 0.0)),
+        float(_cell(getattr(sampling_params, "repetition_penalty", 1.0), row, 1.0)),
+    )
+    if penalties != (0.0, 0.0, 1.0):
+        raise NC95VLLMError(f"row {row}: a device-routed row with penalties {penalties} (supports_device_penalties is "
+                            "False: the plugin's routing changed)")
+    logprobs = _cell(getattr(sampling_params, "enable_log_probs", None), row, False)
+    if logprobs:
+        raise NC95VLLMError(f"row {row}: a device-routed row asks for logprobs (the plugin's routing changed)")
+    temperature = float(_cell(sampling_params.temperature, row, 0.0))
+    top_k = int(_cell(sampling_params.top_k, row, 0))
+    top_p = float(_cell(sampling_params.top_p, row, 1.0))
+    if top_k <= 0 or top_k >= vocab:
+        top_k = 0
+    if temperature <= 0.0 or top_k == 1:
+        return RowSampling("greedy", GREEDY)
+    params = SamplingParams(temperature=temperature, top_p=top_p, min_p=min_p, top_k=top_k, seed=int(seed))
+    return RowSampling("device" if params.device_ok else "model_host", params)
+
+
+# ------------------------------------------------------------------------------------------------ the lane record
+@dataclass
+class LaneRequest:
+    """One request in one lane (module docstring: the commit queue)."""
+
+    lane: int
+    slot: int
+    prompt: list[int]
+    mode: str  # "spec" | "plain"
+    kind: str  # the admission row kind
+    params: SamplingParams | None
+    seed: int | None
+    toks: list[int] = field(default_factory=list)
+    committed: int = 0
+    input_committed: int = 0  # committed as of the last decode input (vLLM's scheduler: past its stop truncation)
+    nxt: list[int] | None = None
+    device_steps: int = 0
+    calls: int = 0
+    queued_answers: int = 0  # calls answered from the queue alone (no device step)
+    lagged_tokens: int = 0  # tokens committed one call after the device emitted them
+    emitted_at: dict = field(default_factory=dict)  # tok index -> call index the device emitted it in
+    pending_logits: Any = None  # (a plain lane on a host-sampled step) the logits of that step
+    started: float = field(default_factory=time.perf_counter)
+
+    @property
+    def P(self) -> int:
+        return len(self.prompt)
+
+    @property
+    def queue(self) -> list[int]:
+        return self.toks[self.committed :]
+
+    @property
+    def device_pos(self) -> int:
+        """the position of toks[-1] (the device's next step consumes it there; not yet in the KV)"""
+        return self.P + len(self.toks) - 1
+
+    def sync(self, token: int, position: int, scheduled: bool = False) -> None:
+        """vLLM committed `token` at `position`: a decode input (scheduled: the scheduler's view, after its stop
+        truncation) or a propose block entry (the runner's commit, before it)."""
+        idx = int(position) - self.P
+        if self.mode == "plain" and idx == len(self.toks):
+            self.toks.append(int(token))  # vLLM's host sampler drew it from the logits this lane returned
+        if not 0 <= idx < len(self.toks) or self.toks[idx] != int(token):
+            have = self.toks[idx] if 0 <= idx < len(self.toks) else None
+            raise NC95VLLMError(f"lane {self.lane}: vLLM committed token {token} at position {position}, the device "
+                                f"emitted {have} there (prompt {self.P}, {len(self.toks)} emitted)")
+        if idx + 1 < self.committed:
+            raise NC95VLLMError(f"lane {self.lane}: vLLM's commit moved back to position {position} "
+                                f"({self.committed} committed)")
+        self.committed = idx + 1
+        if scheduled:
+            self.input_committed = idx + 1
+
+    def proposal(self, k: int) -> list[int]:
+        if self.mode != "spec" or self.nxt is None:
+            return []
+        return (self.queue + list(self.nxt))[:k]
+
+    def needs_step(self, drafts: Sequence[int]) -> bool:
+        """whether answering a verify of `drafts` (n of them) needs the device: the queue does not cover it"""
+        q = self.queue
+        n = len(drafts)
+        for j in range(min(n, len(q))):
+            if int(drafts[j]) != q[j]:
+                return False  # the walk stops inside the queue
+        return n >= len(q)
+
+    def device_drafts(self, drafts: Sequence[int], k: int) -> list[int]:
+        """the drafts the device step verifies: its own (nxt) when vLLM's drafts past the queue are a prefix of them,
+        else vLLM's (point-mass accept on the device: still exact) completed from nxt"""
+        q = self.queue
+        tail = [int(d) for d in drafts[len(q) :]]
+        nxt = list(self.nxt or [])
+        return (tail + nxt[len(tail) :])[:k]  # == nxt when vLLM's drafts are the offered ones
+
+    def absorb(self, emitted: Sequence[int], nxt: Sequence[int] | None, call: int) -> None:
+        for t in emitted:
+            self.emitted_at[len(self.toks)] = call
+            self.toks.append(int(t))
+        self.nxt = None if nxt is None else [int(t) for t in nxt]
+        self.device_steps += 1
+
+    def answer(self, drafts: Sequence[int], call: int) -> list[int]:
+        """the verify answer over the queue: [accepted drafts .., the first differing token / bonus]"""
+        q = self.queue
+        out = []
+        for j in range(len(drafts) + 1):
+            if j >= len(q):
+                raise NC95VLLMError(f"lane {self.lane}: the queue {q} does not cover a verify of {list(drafts)}")
+            out.append(q[j])
+            if j == len(drafts) or int(drafts[j]) != q[j]:
+                break
+        for j in range(len(out)):
+            if self.emitted_at.get(self.committed + j, call) < call:
+                self.lagged_tokens += 1
+        return out
+
+    def reuse_record(self) -> list[int]:
+        """the token history whose KV the lane's state holds and vLLM delivered: prompt + the tokens committed as of
+        the last decode input (the last step's commit may still be cut by a stop the model does not see: a stop id,
+        a stop string, max_tokens; dropping it costs at most K + 1 reused rows), cut to the rows the KV holds
+        (toks[-1] is not in it yet)"""
+        out = list(self.toks[: self.input_committed])
+        hist = list(self.prompt) + out
+        return hist[: self.P + max(0, len(self.toks) - 1)]
+
+    def summary(self) -> dict:
+        return {"lane": self.lane, "mode": self.mode, "kind": self.kind, "prompt": self.P, "emitted": len(self.toks),
+                "committed": self.committed, "device_steps": self.device_steps, "calls": self.calls,
+                "queued_answers": self.queued_answers, "lagged_tokens": self.lagged_tokens,
+                "wall_s": round(time.perf_counter() - self.started, 3)}
+
+
+# ------------------------------------------------------------------------------------------------ helpers
+def _rows(values: Any, name: str, rows: int, width: int | None = None) -> list[list[int]]:
+    """[rows, width] (or [rows] / [rows * width]) -> list of rows"""
+    if values is None:
+        raise NC95VLLMError(f"{name} is missing")
+    t = torch.as_tensor(values)
+    if t.dim() <= 1:
+        t = t.reshape(rows, -1)
+    if t.shape[0] < rows:
+        raise NC95VLLMError(f"{name}: {tuple(t.shape)} has fewer than {rows} rows")
+    if width is not None and t.shape[1] < width:
+        raise NC95VLLMError(f"{name}: {tuple(t.shape)} is narrower than {width}")
+    return [[int(x) for x in t[r].tolist()] for r in range(rows)]
+
+
+def _vector(values: Any, name: str, rows: int) -> list[int]:
+    t = torch.as_tensor(values).reshape(-1)
+    if t.numel() < rows:
+        raise NC95VLLMError(f"{name}: {t.numel()} values for {rows} rows")
+    return [int(x) for x in t[:rows].tolist()]
+
+
+def one_hot_logits(token: int, vocab: int = VOCAB) -> torch.Tensor:
+    """a point mass for vLLM's host sampler: every temperature / top-k / top-p / penalty keeps `token` the only
+    finite logit"""
+    out = torch.full((vocab,), float("-inf"), dtype=torch.float32)
+    out[int(token)] = 0.0
+    return out
+
+
+def spec_types() -> Any:
+    from vllm_tt_plugin import spec_decode
+
+    return spec_decode
+
+
+# ------------------------------------------------------------------------------------------------ the adapter
+class NC95VLLMAdapter:
+    """The plugin-facing model (module docstring). `backend` runs the device work:
+
+        prefill(lane, prompt, params, spec, logits) -> (first token | None, logits | None, drafts | None)
+        spec_step({lane: (t0, drafts, position, params)}) -> {lane: (emitted, next drafts)}
+        plain_step(lane, t0, position, params) -> token (params) | fp32 logits [V] (params None)
+        release(lane); close()
+    """
+
+    model_capabilities = dict(BASE_CAPABILITIES)
+    decode_input_update_contract = 1
+
+    def __init__(self, backend: Any, *, lanes: int, depth: int, speculative: bool, max_model_len: int,
+                 min_p: float | None = None, vocab: int = VOCAB, vllm_config: Any = None, prefix: str = "") -> None:
+        # vllm_config / prefix: vLLM's registry admits a class only when __init__ takes vllm_config
+        if not 1 <= lanes <= MAX_LANES:
+            raise NC95VLLMError(f"nc95 serves 1 or 2 lanes, got {lanes}")
+        if lanes > 1 and not speculative:
+            raise NC95VLLMError("--max-num-seqs 2 needs the MTP speculative config (the B=2 path is the MTP lanes)")
+        self.backend = backend
+        self.n_lanes = lanes
+        self.k = depth
+        self.R = depth + 1
+        self.speculative = speculative
+        self.max_model_len = max_model_len
+        self.min_p = min_p_source() if min_p is None else min_p
+        self.vocab = vocab
+        self.model_capabilities = dict(type(self).model_capabilities)
+        self.slot_lane: list[int | None] = [None] * lanes
+        self.reqs: list[LaneRequest | None] = [None] * lanes
+        self.last_moves: dict | None = None
+        self.records: dict[int, list[int]] = {}  # lane -> the released request's reuse record (N34)
+        self.counters = Counter()
+        self.calls = 0
+        self.closed = False
+
+    # -- vLLM's text-generation protocol: inspected by the registry, never called on the TT path
+    def embed_input_ids(self, input_ids: Any) -> Any:
+        raise NotImplementedError("nc95 runs through the TT plugin's prefill_forward / decode_forward")
+
+    def forward(self, input_ids: Any, positions: Any, **kwargs: Any) -> Any:
+        raise NotImplementedError("nc95 runs through the TT plugin's prefill_forward / decode_forward")
+
+    def compute_logits(self, hidden_states: Any, **kwargs: Any) -> Any:
+        raise NotImplementedError("nc95 runs through the TT plugin's prefill_forward / decode_forward")
+
+    # -- config time
+    @classmethod
+    def get_max_tokens_all_users(cls, *, max_model_len: int | None = None, max_num_seqs: int | None = None,
+                                 **kwargs: Any) -> int:
+        """vLLM's block pool (unused: the model's caches serve): one context per sequence + the verify lookahead"""
+        seqs = max(int(max_num_seqs or 1), 1)
+        return int(max_model_len or 0) * seqs + (spec_depth() + 1) * seqs
+
+    @classmethod
+    def get_kv_cache_spec(cls, vllm_config: Any) -> None:
+        return None
+
+    @classmethod
+    def spec_plan(cls, vllm_config: Any, max_num_seqs: int, requested_k: int) -> Any:
+        types = spec_types()
+        method = getattr(getattr(vllm_config, "speculative_config", None), "method", None)
+        d = spec_plan_decision(None if method is None else str(method), max_num_seqs, requested_k, spec_depth())
+        if "reject" in d:
+            if "supported_k" in d:
+                return types.SpecReject(d["reject"], supported_k=d["supported_k"])
+            return types.SpecReject(d["reject"])
+        return types.SpecPlan(effective_k=d["k"], lanes_per_request=1, extra_bytes_per_seq=0, extra_bytes_per_token=0,
+                              accept_modes=(ACCEPT_MODE,), drafter_state="internal", supports_narrow_decode=True)
+
+    def allocate_kv_cache(self, kv_cache_shape: Any, dtype: Any, num_layers: int) -> list:
+        logger.info("nc95: vLLM KV cache %s %s x %s not allocated: the model's per-lane caches serve",
+                    tuple(kv_cache_shape), dtype, num_layers)
+        return []
+
+    def startup_summary(self) -> str:
+        return (f"nc95 vLLM: lanes {self.n_lanes}, MTP {'K=' + str(self.k) if self.speculative else 'off'}, "
+                f"max_model_len {self.max_model_len}, min_p {self.min_p} ({MIN_P_ENV}; applies to every row the model "
+                f"samples; vLLM refuses a per-request min_p on a speculative launch), prefill seg {PREFILL_SEG}. "
+                "v1 limitation: requests vLLM samples on the host (penalties, logprobs) and the model's host fallback "
+                "(top_p < 1, top_k) decode one token per step without MTP; at B=2 a host-sampled request also turns "
+                "the other lane's steps into ordinary decodes")
+
+    # -- lanes
+    def _lane(self, slot: int) -> LaneRequest:
+        if not 0 <= slot < self.n_lanes:
+            raise NC95VLLMError(f"slot {slot} outside the {self.n_lanes} lanes")
+        lane = self.slot_lane[slot]
+        if lane is None or self.reqs[lane] is None:
+            raise NC95VLLMError(f"slot {slot} has no request: no prefill admitted it")
+        return self.reqs[lane]
+
+    def _free_lane(self) -> int:
+        for lane, req in enumerate(self.reqs):
+            if req is None:
+                return lane
+        raise NC95VLLMError(f"no free lane ({self.n_lanes} busy)")
+
+    def apply_remap(self, remap: Sequence[int] | None) -> None:
+        if remap is None:
+            self.last_moves = {}
+            return
+        remap = [int(v) for v in remap][: self.n_lanes]
+        if sorted(remap) != list(range(self.n_lanes)):
+            raise NC95VLLMError(f"slot_remap must permute the {self.n_lanes} slots, got {remap}")
+        self.last_moves = {old: new for new, old in enumerate(remap) if old != new}
+        self.slot_lane = [self.slot_lane[old] for old in remap]
+        for slot, lane in enumerate(self.slot_lane):
+            if lane is not None and self.reqs[lane] is not None:
+                self.reqs[lane].slot = slot
+
+    def note_state_slots_moved(self, moves: dict) -> None:
+        moves = {int(o): int(n) for o, n in dict(moves).items()}
+        if self.last_moves is None or moves != self.last_moves:
+            raise NC95VLLMError(f"note_state_slots_moved {moves} is not the permutation the last decode applied "
+                                f"({self.last_moves})")
+        self.last_moves = None
+
+    # -- prefill
+    def prefill_forward(self, *, tokens: torch.Tensor, prompt_lens: Any, start_pos: Any = None, page_table: Any = None,
+                        kv_cache: Any = None, enable_trace: bool = False, empty_slots: Any = None,
+                        sampling_params: Any = None, **kwargs: Any) -> Any:
+        self._require_open()
+        for key in ("stage_inputs", "mamba_state", *MULTIMODAL_KWARGS):
+            if kwargs.get(key) is not None:
+                raise NC95VLLMError(f"prefill input {key!r} is not served (text only, no vLLM prefix caching)")
+        tokens = torch.as_tensor(tokens)
+        if tokens.dim() != 2 or not 1 <= tokens.shape[0] <= self.n_lanes:
+            raise NC95VLLMError(f"prefill tokens must be [rows <= {self.n_lanes}, T], got {tuple(tokens.shape)}")
+        rows = int(tokens.shape[0])
+        ends = _vector(prompt_lens, "prompt_lens", rows)
+        starts = [0] * rows if start_pos is None else _vector(start_pos, "start_pos", rows)
+        slots = list(range(rows)) if empty_slots is None else _vector(empty_slots, "empty_slots", rows)
+        if len(set(slots)) != rows:
+            raise NC95VLLMError(f"empty_slots {slots} must name {rows} distinct slots")
+        host = sampling_params is None
+        out = torch.zeros((rows, 1, self.vocab), dtype=torch.float32) if host else torch.zeros((rows, 1), dtype=torch.int32)
+        for r in range(rows):
+            if starts[r] != 0 or not 0 < ends[r] <= tokens.shape[1]:
+                raise NC95VLLMError(f"row {r}: prefill span [{starts[r]}, {ends[r]}) (the whole prompt from 0 only)")
+            slot = slots[r]
+            if not 0 <= slot < self.n_lanes:
+                raise NC95VLLMError(f"row {r}: slot {slot} outside the {self.n_lanes} lanes")
+            if self.slot_lane[slot] is not None:
+                raise NC95VLLMError(f"row {r}: slot {slot} still holds a request (no release_request)")
+            if ends[r] + 1 > self.max_model_len:
+                raise NC95VLLMError(f"row {r}: a {ends[r]}-token prompt leaves no room in max_model_len "
+                                    f"{self.max_model_len}")
+            prompt = [int(t) for t in tokens[r, : ends[r]].tolist()]
+            api_seed = row_seed(sampling_params, r)
+            seed = api_seed if api_seed is not None else secrets.randbits(63)
+            rs = row_sampling(sampling_params, r, seed, self.min_p, self.vocab)
+            mode = "spec" if self.speculative and rs.speculates else "plain"
+            lane = self._free_lane()
+            req = LaneRequest(lane=lane, slot=slot, prompt=prompt, mode=mode, kind=rs.kind, params=rs.params,
+                              seed=None if host else seed)
+            started = time.perf_counter()
+            t0, logits, nxt = self.backend.prefill(lane, prompt, rs.params, mode == "spec", host)
+            self.counters[f"prefill_{mode}_{rs.kind}"] += 1
+            if host:
+                if logits is None:
+                    raise NC95VLLMError("the backend returned no logits for a host-sampled prefill")
+                out[r, 0] = logits.reshape(-1)[: self.vocab]
+            else:
+                req.toks.append(int(t0))
+                req.emitted_at[0] = self.calls
+                out[r, 0] = int(t0)
+            req.nxt = None if nxt is None else [int(t) for t in nxt]
+            self.reqs[lane] = req
+            self.slot_lane[slot] = lane
+            logger.info("nc95 prefill: lane %d slot %d, %d tokens, %s (%s), %.3f s", lane, slot, len(prompt), mode,
+                        rs.kind, time.perf_counter() - started)
+        return out
+
+    # -- decode
+    def decode_forward(self, *, tokens: torch.Tensor, start_pos: Any, page_table: Any = None, kv_cache: Any = None,
+                       enable_trace: bool = False, read_from_device: bool = False, rope_deltas_all_users: Any = None,
+                       slot_remap: Any = None, reload_inputs: bool = True, reload_page_table: bool = False,
+                       reload_sampling_params: bool = False, reset_sampling_state: bool = False,
+                       sampling_params: Any = None, prompt_tokens: Any = None, output_tokens: Any = None,
+                       **kwargs: Any) -> Any:
+        self._require_open()
+        kwargs.pop("early_next_pass", None)  # the plugin's prelaunch gate (nothing to prelaunch here)
+        spec_mode = kwargs.pop("spec_mode", None)
+        num_valid = kwargs.pop("num_valid_drafts", None)
+        kwargs.pop("accepted_counts", None)  # the positions say the same (each row's input sits at its commit)
+        if "reset_batch" in kwargs:
+            raise TypeError("decode_input_update_contract 1: reset_batch is not accepted")
+        if kwargs.pop("spec_logprobs", None) is not None:
+            raise NC95VLLMError("spec_logprobs: logprobs are not answered by ids (spec_argmax_logprobs is undeclared)")
+        if kwargs.get("defer_device_sampling"):
+            raise NC95VLLMError("deferred (grammar) device sampling is not declared")
+        if not reload_inputs:
+            raise NC95VLLMError("host tokens are authoritative on this adapter: reload_inputs must be True")
+        if (spec_mode is None) != (num_valid is None):
+            raise NC95VLLMError("spec_mode and num_valid_drafts arrive together (the contract's verify call)")
+        if spec_mode is not None and spec_mode != ACCEPT_MODE:
+            raise NC95VLLMError(f"spec_mode {spec_mode!r}: this plan serves {ACCEPT_MODE!r} only")
+        if spec_mode is not None and sampling_params is None:
+            raise NC95VLLMError("an argmax_ids verify of a host-sampled step (the plugin certifies device-sampled rows)")
+        width = 1 if spec_mode is None else self.k + 1
+        tokens = torch.as_tensor(tokens)
+        if tokens.dim() != 2 or tokens.shape[1] != width or not 1 <= tokens.shape[0] <= self.n_lanes:
+            raise NC95VLLMError(f"decode tokens must be [rows <= {self.n_lanes}, {width}], got {tuple(tokens.shape)}")
+        rows = int(tokens.shape[0])
+        block = _rows(tokens, "tokens", rows, width)
+        positions = [p[0] for p in _rows(start_pos, "start_pos", rows)]
+        valid = [0] * rows if num_valid is None else _vector(num_valid, "num_valid_drafts", rows)
+        self.apply_remap(None if slot_remap is None else _vector(slot_remap, "slot_remap", self.n_lanes))
+        live = [r for r in range(rows) if positions[r] >= 0]
+        if not live:
+            raise NC95VLLMError("a decode with no live row")
+        self.calls += 1
+        call = self.calls
+        reqs: dict[int, LaneRequest] = {}
+        drafts: dict[int, list[int]] = {}
+        row_kind: dict[int, RowSampling] = {}
+        for r in live:
+            req = self._lane(r)
+            if not 0 <= valid[r] <= self.k:
+                raise NC95VLLMError(f"row {r}: num_valid_drafts {valid[r]} outside [0, {self.k}]")
+            req.sync(block[r][0], positions[r], scheduled=True)
+            req.calls += 1
+            reqs[r] = req
+            drafts[r] = block[r][1 : 1 + valid[r]]
+            if sampling_params is None:
+                row_kind[r] = RowSampling("vllm_host")
+            else:
+                if req.seed is None:  # admitted by a host-sampled prefill
+                    req.seed = row_seed(sampling_params, r)
+                    req.seed = secrets.randbits(63) if req.seed is None else req.seed
+                row_kind[r] = row_sampling(sampling_params, r, req.seed, self.min_p, self.vocab)
+            if req.mode == "spec" and row_kind[r].kind not in ("greedy", "device", "vllm_host"):
+                raise NC95VLLMError(f"row {r}: a speculating request's row became {row_kind[r].kind}")
+            if req.mode == "plain" and drafts[r]:
+                raise NC95VLLMError(f"row {r}: {len(drafts[r])} drafts for a plain lane (none was offered)")
+        named = {reqs[r].lane for r in live}
+        idle = [lane for lane, req in enumerate(self.reqs) if req is not None and lane not in named]
+        if idle:
+            raise NC95VLLMError(f"lanes {idle} hold running requests this decode does not name")
+        self._step_device(live, reqs, drafts, row_kind, call)
+        if spec_mode is not None:
+            argmax = torch.full((rows, width), PLACEHOLDER_TOKEN_ID, dtype=torch.int32)
+            for r in live:
+                ans = self._answer(reqs[r], drafts[r], call)
+                argmax[r, : len(ans)] = torch.tensor(ans, dtype=torch.int32)
+            self.counters["verify_calls"] += 1
+            return spec_types().VerifyOutput(spec_mode=ACCEPT_MODE, argmax_ids=argmax)
+        if sampling_params is not None:
+            out = torch.zeros((rows, 1), dtype=torch.int32)
+            for r in live:
+                out[r, 0] = self._answer(reqs[r], [], call)[0]
+            self.counters["ordinary_device_calls"] += 1
+            return out
+        out = torch.zeros((rows, 1, self.vocab), dtype=torch.float32)
+        for r in live:
+            req = reqs[r]
+            if req.mode == "plain":
+                out[r, 0] = req.pending_logits.reshape(-1)[: self.vocab]
+                req.pending_logits = None
+            else:
+                out[r, 0] = one_hot_logits(self._answer(req, [], call)[0], self.vocab)
+        self.counters["ordinary_host_calls"] += 1
+        return out
+
+    def _answer(self, req: LaneRequest, drafts: Sequence[int], call: int) -> list[int]:
+        if req.mode == "plain":
+            return [req.toks[-1]]  # the step's own token (one per call; ids only on a device-sampled step)
+        return req.answer(drafts, call)
+
+    def _step_device(self, live, reqs, drafts, row_kind, call) -> None:
+        """Run the device for every row whose answer the queue does not cover (module docstring: lanes)."""
+        spec_need = {}
+        for r in live:
+            req = reqs[r]
+            if req.mode == "spec":
+                if req.needs_step(drafts[r]):
+                    spec_need[r] = True
+                else:
+                    req.queued_answers += 1
+                    self.counters["queue_answers"] += 1
+        spec_rows = [r for r in live if reqs[r].mode == "spec"]
+        if spec_need and self.n_lanes > 1 and len(spec_rows) == self.n_lanes:
+            for r in spec_rows:  # ride along in the B-lane step while the queue stays short
+                if r not in spec_need and len(reqs[r].queue) < self.R:
+                    spec_need[r] = True
+                    self.counters["ride_along"] += 1
+        if spec_need:
+            steps = {}
+            for r in spec_need:
+                req = reqs[r]
+                if req.device_pos + self.R > self.max_model_len + HEADROOM:
+                    raise NC95VLLMError(f"lane {req.lane}: a step at {req.device_pos} passes the cache "
+                                        f"({self.max_model_len + HEADROOM} rows)")
+                params = row_kind[r].params if row_kind[r].kind != "vllm_host" else req.params
+                steps[req.lane] = (req.toks[-1], req.device_drafts(drafts[r], self.k), req.device_pos,
+                                   None if params is None or params.greedy else params)
+            res = self.backend.spec_step(steps)
+            self.counters[f"spec_steps_{len(steps)}"] += 1
+            for r in spec_need:
+                req = reqs[r]
+                emitted, nxt = res[req.lane]
+                req.absorb(emitted, nxt, call)
+        for r in live:
+            req = reqs[r]
+            if req.mode != "plain":
+                continue
+            if req.queue:
+                raise NC95VLLMError(f"lane {req.lane}: a plain lane with uncommitted tokens {req.queue}")
+            rk = row_kind[r]
+            if rk.kind == "vllm_host":
+                req.pending_logits = self.backend.plain_step(req.lane, req.toks[-1], req.device_pos, None)
+                req.device_steps += 1
+                self.counters["plain_logits_steps"] += 1
+            else:
+                tok = self.backend.plain_step(req.lane, req.toks[-1], req.device_pos, rk.params)
+                req.absorb([int(tok)], None, call)
+                self.counters["plain_id_steps"] += 1
+
+    # -- propose
+    def propose_draft_tokens(self, num_drafts: int, committed_tokens: Any, committed_positions: Any,
+                             accepted_counts: Any, hidden: Any = None) -> Any:
+        types = spec_types()
+        if int(num_drafts) != self.k:
+            raise NC95VLLMError(f"num_drafts {num_drafts}: the decoders draft {self.k}")
+        t = torch.as_tensor(committed_tokens)
+        rows = int(t.shape[0])
+        block = _rows(t, "committed_tokens", rows)
+        positions = _rows(committed_positions, "committed_positions", rows)
+        counts = _vector(accepted_counts, "accepted_counts", rows)
+        ids = torch.full((rows, self.k), PLACEHOLDER_TOKEN_ID, dtype=torch.int32)
+        offered = torch.zeros(rows, dtype=torch.int32)
+        for r in range(rows):
+            if positions[r][0] < 0 or r >= self.n_lanes or self.slot_lane[r] is None:
+                continue  # a padding row, or a request released since
+            req = self.reqs[self.slot_lane[r]]
+            if req is None:
+                continue
+            for j in range(max(0, counts[r])):
+                if positions[r][j] >= 0:
+                    req.sync(block[r][j], positions[r][j])
+            prop = req.proposal(self.k)
+            if prop:
+                ids[r, : len(prop)] = torch.tensor(prop, dtype=torch.int32)
+                offered[r] = len(prop)
+        return types.DraftOutput(draft_token_ids=ids, num_valid=offered)
+
+    # -- warmup and lifecycle
+    def warmup_model_prefill(self, **kwargs: Any) -> None:
+        """Nothing to compile: initialize_vllm_model opened the serving set (every program warmed, misses forbidden)."""
+        self._require_open()
+
+    def warmup_model_decode(self, **kwargs: Any) -> None:
+        self._require_open()
+
+    def release_request(self, slot: int) -> None:
+        slot = int(slot)
+        if not 0 <= slot < self.n_lanes:
+            raise NC95VLLMError(f"slot {slot} outside the {self.n_lanes} lanes")
+        lane = self.slot_lane[slot]
+        if lane is None:
+            return
+        req = self.reqs[lane]
+        self.slot_lane[slot] = None
+        self.reqs[lane] = None
+        if req is not None:
+            self.records[lane] = req.reuse_record()
+            self.backend.release(lane)
+            logger.info("nc95 request done: %s", req.summary())
+
+    def release_persistent_capture(self) -> None:
+        if self.closed:
+            return
+        self.closed = True
+        self.backend.close()
+
+    def _require_open(self) -> None:
+        if self.closed:
+            raise NC95VLLMError("the model is closed")
+
+
+
+# ------------------------------------------------------------------------------------------------ the launcher's view
+def write_view(checkpoint: str, root: str) -> str:
+    """A directory of symlinks to the checkpoint's files plus the HF config.json (hf_config_dict), keyed by the
+    checkpoint path and the config's content; built atomically, reused when present. Returns its path. params.json is
+    left out: vLLM's tokenizer loader parses the tokenizer directory's config with format auto, which prefers
+    params.json and fails on it (quantization qscheme_act BLOCK); the view is both the model and the tokenizer."""
+    import hashlib
+    import json
+    import tempfile
+
+    checkpoint = os.path.realpath(checkpoint)
+    with open(os.path.join(checkpoint, "params.json")) as f:
+        config = hf_config_dict(json.load(f))
+    text = json.dumps(config, indent=1, sort_keys=True) + "\n"
+    names = sorted(n for n in os.listdir(checkpoint) if n not in ("config.json", "params.json"))
+    key = hashlib.sha256("\n".join([checkpoint, text, *names]).encode()).hexdigest()[:16]
+    view = os.path.join(root, f"{os.path.basename(checkpoint)}-{key}")
+    if os.path.exists(os.path.join(view, "config.json")):
+        return view
+    os.makedirs(root, exist_ok=True)
+    tmp = tempfile.mkdtemp(dir=root, prefix=".view.")
+    for n in names:
+        os.symlink(os.path.join(checkpoint, n), os.path.join(tmp, n))
+    with open(os.path.join(tmp, "config.json"), "w") as f:
+        f.write(text)
+    os.chmod(tmp, 0o755)
+    try:
+        os.rename(tmp, view)
+    except OSError:  # another launcher won the race
+        import shutil
+
+        shutil.rmtree(tmp, ignore_errors=True)
+    return view
+
+
+if __name__ == "__main__":
+    import sys
+
+    if len(sys.argv) == 4 and sys.argv[1] == "view":
+        print(write_view(sys.argv[2], sys.argv[3]))
+    elif len(sys.argv) == 2 and sys.argv[1] == "min-p":
+        print(min_p_source())
+    else:
+        raise SystemExit("usage: nc95_vllm_core.py view CHECKPOINT ROOT | min-p")

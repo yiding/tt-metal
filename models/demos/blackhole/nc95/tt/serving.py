@@ -275,7 +275,8 @@ def open_serving(m, states, decoders=(), seg: int | None = None, sampled: bool =
     info["after"] = snap(m.mesh)
     b, e = info["before"], info["after"]
     info["programs"] = e["entries"] - b["entries"]
-    info["program_dram_mb"] = round((e["dram_bytes"] - b["dram_bytes"]) / 1e6, 2)
+    tbl = info.get("emb_table_gb", 0.0) * 1e9  # (the table was released before "before" and placed after the warm)
+    info["program_dram_mb"] = round((e["dram_bytes"] - b["dram_bytes"] - tbl) / 1e6, 2)
     info["program_l1_small_kb"] = round((e["l1_small_bytes"] - b["l1_small_bytes"]) / 1e3, 2)
     dv = R.dram_view(m.mesh)
     info["dram_free_gb"], info["dram_largest_free_gb"] = round(dv["free_gb"], 4), round(dv["largest_free_gb"], 4)

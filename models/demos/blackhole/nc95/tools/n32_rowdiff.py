@@ -71,7 +71,11 @@ def main():
             res = {}
             for mode in ("dyn", "fix"):
                 m.reset_state(st)
-                tr = {}
+                class _Host(dict):  # block outputs to the host as they are produced (device memory stays flat)
+                    def __setitem__(self, k, v, _L=L):
+                        super().__setitem__(k, host(v, _L))
+
+                tr = _Host()
                 if mode == "dyn":
                     pos, x, e = 0, m.embed(toks), m.embed(nxt)
                 else:
@@ -80,7 +84,7 @@ def main():
                     x, e = m.embed(toks + [M.PAD_TOKEN] * (F - L)), m.embed(nxt + [M.PAD_TOKEN] * (F - L))
                 h = m.forward_x(x, st, pos, trace=tr)
                 m.masks.clear()
-                stg = {f"{bi}.{k}": host(v, L) for (bi, k), v in sorted(tr.items())}
+                stg = {f"{bi:02d}.{'a' if k == 'mixer' else 'b'}.{k}": v for (bi, k), v in sorted(tr.items())}
                 stg["h"] = host(h, L)
                 for k, v in drafter(m, e, h, st, pos, L).items():
                     stg["mtp." + k] = v

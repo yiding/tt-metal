@@ -27,6 +27,7 @@ def main():
     ap.add_argument("--tp", type=int, default=2)
     ap.add_argument("--ids", nargs="*")
     ap.add_argument("--max-ctx", type=int, default=4096)
+    ap.add_argument("--seg", type=int, default=8192, help="N32 (NC95_FIXED=1): prefill pass rows of the fixed row forms")
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
     corpus = json.load(open(CORPUS))
@@ -37,7 +38,10 @@ def main():
     mesh = R.open_mesh(a.tp)
     import ttnn
 
+    from models.demos.blackhole.nc95.tt import model as M
     from models.demos.blackhole.nc95.tt.model import NC95Device
+
+    log["fixed"] = M.FIXED
 
     try:
         m = NC95Device(mesh, max_ctx=a.max_ctx, load_mtp=False)
@@ -47,11 +51,25 @@ def main():
             toks = c["tokens"]
             st = m.new_state(mtp=False)
             tb = time.time()
-            h = m.forward(toks, st)
-            ttnn.synchronize_device(mesh)
-            tf_s = time.time() - tb
-            lg = m.logits(h)[: len(toks) - 1]
-            hid = R.to_host(h, mesh).reshape(len(toks), -1)
+            if M.FIXED:  # N32: the serving passes (row forms, pad rows past the real ones; real rows scored)
+                lgs, hids = [], []
+                for a0, nr, F in M.plan_prefill(len(toks), a.seg, m.cache_rows()):
+                    h = m.forward_x(m.embed(toks[a0 : a0 + nr] + [M.PAD_TOKEN] * (F - nr)), st, m.pass_pos(a0, nr, F, a.seg))
+                    st["pos"] = a0 + nr
+                    m.masks.clear()
+                    lgs.append(m.logits(h)[:nr])
+                    hids.append(R.to_host(h, mesh).reshape(F, -1)[:nr])
+                    ttnn.deallocate(h)
+                ttnn.synchronize_device(mesh)
+                tf_s = time.time() - tb
+                lg = torch.cat(lgs)[: len(toks) - 1]
+                hid = torch.cat(hids)
+            else:
+                h = m.forward(toks, st)
+                ttnn.synchronize_device(mesh)
+                tf_s = time.time() - tb
+                lg = m.logits(h)[: len(toks) - 1]
+                hid = R.to_host(h, mesh).reshape(len(toks), -1)
             torch.save({"logits": lg, "h": hid}, os.path.join(a.out, f"{c['id']}.pt"))
             log["seqs"][c["id"]] = {"n": len(toks), "tf_s": tf_s, "tok_per_s": len(toks) / tf_s, "load": load_avg()}
             print(c["id"], json.dumps(log["seqs"][c["id"]]), flush=True)

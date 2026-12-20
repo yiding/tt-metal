@@ -115,26 +115,44 @@ def main():
         toks = next(c for c in json.load(open(a.prompts)) if c["id"] == a.id)["tokens"]
         toks = toks[: a.len] if a.len else toks
         segrecs = []
-        fwd, mtp_step = m.forward, m.mtp_step
+        embed, fwd_x, mtp_x = m.embed, m.forward_x, m.mtp_x
+        open_g = []  # N32: a pass's capture opens at its embedding (as the old forward / mtp_step hooks did)
 
-        def capture(kind, fn, *args, **kw):
-            G.begin_graph_capture(G.RunMode.NORMAL)
-            try:
-                r = fn(*args, **kw)
-            finally:
-                g = G.end_graph_capture()
+        def end_capture(kind, r):
+            g = G.end_graph_capture()
+            open_g.clear()
             pk, top, net = peak_of(g, banks)
             segrecs.append({"kind": kind, "peak_mb": round(pk / 1e6, 1), "net_mb": round(net / 1e6, 1), "top": top})
             return r
 
-        def fwd_c(tokens, st_, trace=None):
-            pos = st_["pos"]
-            r = capture("fwd", fwd, tokens, st_, trace)
-            segrecs[-1].update({"pos": pos, "rows": len(tokens), "depth": pos + len(tokens)})
+        def embed_c(tokens):
+            if not open_g:
+                G.begin_graph_capture(G.RunMode.NORMAL)
+                open_g.append(1)
+            return embed(tokens)
+
+        def fwd_c(x, st_, pos, trace=None, own_x=False):
+            try:
+                r = fwd_x(x, st_, pos, trace, own_x=own_x)
+            except BaseException:
+                if open_g:
+                    G.end_graph_capture()
+                    open_g.clear()
+                raise
+            if not open_g:
+                return r
+            rows = int(tuple(r.shape)[-2])
+            end_capture("fwd", r)
+            segrecs[-1].update({"pos": int(pos), "rows": rows, "real": getattr(pos, "nreal", rows),
+                                "depth": int(pos) + getattr(pos, "nreal", rows)})
             return r
 
-        m.forward = fwd_c
-        m.mtp_step = lambda *args, **kw: capture("mtp", mtp_step, *args, **kw)
+        def mtp_c(e, hidden, st_, pos):
+            r = mtp_x(e, hidden, st_, pos)
+            return end_capture("mtp", r) if open_g else r
+
+        # the fixed-form prefill (model._prefill_fixed): embed -> forward_x per pass, embed -> mtp_x per drafter pass
+        m.embed, m.forward_x, m.mtp_x = embed_c, fwd_c, mtp_c
         for seg in a.segs:
             m.reset_state(st)
             segrecs = []

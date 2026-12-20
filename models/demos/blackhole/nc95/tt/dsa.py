@@ -32,11 +32,14 @@ SELECT = os.environ.get("NC95_DSA_SELECT", "1") != "0"
 # N7: prefill rows (host int positions) through indexer_score_dsa + topk_large_indices + sparse_sdpa (core ops) when
 # some row of the call has more than topk causal keys (`prefill_select`); 0 = the composed masked-dense chunks.
 # Default 1 since N7 (card gates 12-19: N1-corpus TF vs N4 s6 KL ratio 1.016 [0.994, 1.040]).
-# NC95_DSA_PREFILL_SELECT=2 also routes calls whose rows all have <= topk keys through it (A/B of the attention core);
+# NC95_DSA_PREFILL_SELECT=2 (default since N33) also routes calls whose rows all have <= topk keys through it: every
+# prefill row takes the same attention path whatever its position or the pass it is in (seg 2048 vs 8192 bitwise, qD
+# d_segdiff_s2; N34 continuation chunks = cold prefill), and 8-22 ms faster than the dense first segment at 1k-32k
+# (qD d_t_*); =1: the composed masked-dense chunks while every row of the call has <= topk keys (debug);
 # =3: the same selection, attention in the decode form (N5b dsa_select.gather of each row's 2048 K / V rows + the fp32
 # composed chain of `attend_selected`) instead of sparse_sdpa (whose running max / sum / output are bf16 CBs: ~2% rel
 # output error on the simulator vs fp32, against ~0.2% for one bf16 rounding).
-PREFILL_SELECT = int(os.environ.get("NC95_DSA_PREFILL_SELECT", "1"))
+PREFILL_SELECT = int(os.environ.get("NC95_DSA_PREFILL_SELECT", "2"))
 # N11: decode / verify cache writes (DevPos rows) as one fused program for k, v and ik (tt/fused/kv_write; exact)
 # N11 item 3: the indexer's q-input / k LayerNorms of decode / verify rows (<= 16) as one fused program each
 LN_FUSED = os.environ.get("NC95_LN_FUSED", "1") != "0"

@@ -157,7 +157,10 @@ class DSALayer:
                     ttnn.experimental.paged_update_cache(st[name], xs, update_idxs_tensor=pos.i32[r])
                     ttnn.deallocate(xs)
             return
+        rmask = getattr(pos, "rowmask", None)  # N32: a fixed row form's pad rows -> zero cache rows (>= P stay 0)
         for name, x in (("k", k), ("v", v), ("ik", ki)):
+            if rmask is not None:
+                x = ttnn.multiply(x, rmask)  # x * 1.0 / 0.0: real rows exact
             if T == 1:
                 ttnn.update_cache(st[name], x, pos)
             else:
@@ -185,6 +188,7 @@ class DSALayer:
 
         T = int(tuple(k.shape)[-2])
         small = int(tuple(st["k"].shape)[-2])
+        rmask = getattr(pos, "rowmask", None)  # N32: a fixed row form's pad rows (see write_cache)
         if T == 1:
             ttnn.update_cache(st["ik"], ki, pos)
             if pos < small:
@@ -194,12 +198,17 @@ class DSALayer:
             assert pos % 32 == 0, f"prefill chunks start tile-aligned (pos {pos})"
             names = [("ik", ki)] + ([("k", k), ("v", v)] if pos < small else [])
             for name, x in names:
+                xm = ttnn.multiply(x, rmask) if rmask is not None else None  # N32: pad rows -> zero rows
+                x = x if xm is None else xm
                 if name != "ik" and pos + T > small:  # the rows below the small cache's end (whole tiles)
                     x = ttnn.slice(x, [0, 0, 0, 0], [1, 1, small - pos, self.hd])
                 if int(tuple(x.shape)[-2]) % 32 and PAD_ZERO:
                     ttnn.fill_implicit_tile_padding(x, 0.0)  # N25 (see write_cache)
                 ttnn.fill_cache(st[name], x, 0, update_idx=pos)
-        kv_write.chunk_rows(k, v, st["kvp"], pos, T)
+                if xm is not None:
+                    ttnn.deallocate(xm)
+        # N32: only a fixed form's real rows go to the packed cache (T is a runtime arg: one program per form)
+        kv_write.chunk_rows(k, v, st["kvp"], pos, T if rmask is None else getattr(pos, "real"))
 
     @staticmethod
     def smax(st) -> int:
@@ -373,8 +382,13 @@ class DSALayer:
         T = int(tuple(q.shape)[-2])
         Tp = ceil32(T)
         smax = self.smax(st)
-        kv_end = pos + T
-        W = max(self.topk, prefill_keys(pos + Tp, smax))  # key slice width (bucketed: few compiled shapes)
+        real = getattr(pos, "real", None)
+        kv_end = pos + (T if real is None else real)
+        gran = getattr(pos, "gran", None)
+        if gran:  # N32: fixed widths: the tail of a pass rounds up to the pass granule (only masked extra keys)
+            W = max(self.topk, min(smax, -(-(pos + Tp) // gran) * gran))
+        else:
+            W = max(self.topk, prefill_keys(pos + Tp, smax))  # key slice width (bucketed: few compiled shapes)
         assert W <= smax, (W, smax)
         Hq, hd = self.Hq, self.hd
         ick, sck = self._prefill_cks()
@@ -394,6 +408,9 @@ class DSALayer:
             if "kvp" in st:  # the op stages min(rows, kv length): cap at the old W-row copy's length -> the same program
                 stage["kv_l1_stage_rows"] = min(stage["kv_l1_stage_rows"], W)
         rb = max(32, min(Tp, (PREFILL_SCORE_MB << 20) // (2 * W) // 32 * 32))
+        if gran:  # N32: power-of-two row blocks (they divide the row forms: few block shapes per width)
+            rw = max(32, (PREFILL_SCORE_MB << 20) // (2 * W))
+            rb = min(Tp, 1 << (rw.bit_length() - 1))
         outs = []
         glue_out = None
         if GLUE and PREFILL_SELECT != 3 and qh.layout == ttnn.ROW_MAJOR_LAYOUT and q.dtype == ttnn.bfloat16:
@@ -505,6 +522,17 @@ def _row_shard(w):
         _SHARDS[w] = ttnn.create_sharded_memory_config((32, w), ttnn.CoreGrid(y=1, x=1), ttnn.ShardStrategy.HEIGHT,
                                                        ttnn.ShardOrientation.ROW_MAJOR, use_height_and_width_as_shard_shape=True)
     return _SHARDS[w]
+
+
+class PrefillPos(int):
+    """N32: the host position of a fixed-row-form prefill pass (an int: every int-position path is unchanged) with the
+    pass's real rows (`real`; rows past it are pad rows), the DSA key-width granule (`gran`) and the device row mask
+    [1, 1, T, 1] bf16 (1 on real rows; `rowmask`, None when every row is real)."""
+
+    def __new__(cls, pos, real, gran, rowmask=None):
+        o = super().__new__(cls, pos)
+        o.real, o.gran, o.rowmask = int(real), int(gran), rowmask
+        return o
 
 
 class DevPos:

@@ -145,9 +145,11 @@ class GDPLayer:
         for j in range(3):
             ttnn.copy(ttnn.slice(st["hist"], [0, 0, a + 1 + j, 0], [1, 1, a + 2 + j, C]), st["conv"][j])
 
-    def __call__(self, x, st, verify=False, chunked=True, parts=False):
+    def __call__(self, x, st, verify=False, chunked=True, parts=False, real=None):
         """x: bf16 [1, 1, T, 3072] (normed mixer read). Returns the fp32 all-reduced output [1, 1, T, 3072].
-        st: the layer's state, or (N13 lanes) the list of every lane's state (x rows lane-major)."""
+        st: the layer's state, or (N13 lanes) the list of every lane's state (x rows lane-major).
+        real (N32): prefill rows of a fixed row form, only the first `real` are tokens (the rest: identity state
+        updates, see gdp_prefill.run)."""
         ops = self.ops
         T = int(tuple(x.shape)[-2])
         xs = ops.ds_shard(x, self.wqkvz, self.wdb)  # one activation shard for both DRAM-sharded linears (or None)
@@ -155,12 +157,12 @@ class GDPLayer:
         db = ops.linear(x, self.wdb, xs=xs)  # bf16 [1, 1, T, 64]: decay(H) | beta(3H) | pad
         if xs is not None:
             ttnn.deallocate(xs)
-        on = self.mix(P, db, st, verify, chunked)
+        on = self.mix(P, db, st, verify, chunked, real=real)
         out = ops.linear(on, self.wo, dtype=ttnn.float32)
         ttnn.deallocate(on)
         return ops.all_reduce(out, parts=parts)
 
-    def mix(self, P, db, st, verify=False, chunked=True):
+    def mix(self, P, db, st, verify=False, chunked=True, real=None):
         """The mixer between the projections and wo: P bf16 [1, 1, T, C + H*dv], db bf16 [1, 1, T, 64] -> the gated
         RMS norm [1, 1, T, H*dv] (fp32 composed, bf16 fused; wo's input is cast to bf16 either way). Consumes P, db."""
         ops = self.ops
@@ -186,10 +188,11 @@ class GDPLayer:
         if (fused and PREFILL_FUSED and PREFILL_CHUNKED and chunked and not verify and PREFILL_SPAN % 32 == 0
                 and gdp_prefill.supported(H, db)):
             taps, gc = self.fused_consts()
-            on = gdp_prefill.run(P, db, st["win"], taps, gc, self.o_norm, st["S"], heads=H, span=PREFILL_SPAN)
+            on = gdp_prefill.run(P, db, st["win"], taps, gc, self.o_norm, st["S"], heads=H, span=PREFILL_SPAN, real=real)
             ttnn.deallocate(P)
             ttnn.deallocate(db)
             return on
+        assert real is None or real == T, "N32 fixed row forms need the fused GDP prefill (NC95_GDP_PREFILL_FUSED=1)"
         db = ops.f32(db)
         qkv = ops.f32(ttnn.slice(P, [0, 0, 0, 0], [1, 1, T, C]))
         z = ops.f32(ttnn.slice(P, [0, 0, 0, C], [1, 1, T, C + H * dv]))

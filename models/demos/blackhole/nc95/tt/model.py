@@ -23,7 +23,7 @@ from models.demos.blackhole.nc95.reference.checkpoint import Checkpoint
 from models.demos.blackhole.nc95.tt import dsmm
 from models.demos.blackhole.nc95.tt import runtime as R
 from models.demos.blackhole.nc95.tt import weights as Wt
-from models.demos.blackhole.nc95.tt.dsa import DevPos, DSALayer, MaskCache
+from models.demos.blackhole.nc95.tt.dsa import DevPos, DSALayer, MaskCache, PrefillPos
 from models.demos.blackhole.nc95.tt.fused import resid
 from models.demos.blackhole.nc95.tt.gdp import GDPLayer
 from models.demos.blackhole.nc95.tt.moe import DenseFFN, MoELayer
@@ -70,6 +70,44 @@ def prefill_need_mb(seg: int, max_ctx: int) -> float:
 
     score = min(PREFILL_SCORE_MB * 1.048576, 2e-6 * seg * max_ctx)
     return max(0.2111 * seg, 0.1597 * seg + 1.28e-3 * max_ctx + score)
+# N32: fixed-shape serving. Prefill passes run on a fixed set of row forms (the pass rows `seg` and the tail forms
+# below it, `prefill_forms`); a tail of n rows is padded to the smallest form >= n with pad tokens whose rows never
+# reach state (GDP identity updates, zero cache rows, no expert routes) and whose outputs are never read. The DSA key
+# width of a pass rounds up to the pass rows. So every prefill runs programs from a set fixed at open, and the serving
+# open (`open_serving`) warms them all and forbids program-cache misses. "0" = the dynamic shapes (A/B reference only).
+FIXED = os.environ.get("NC95_FIXED", "1") != "0"
+PAD_TOKEN = 0
+PREFILL_FORMS = tuple(int(v) for v in os.environ["NC95_PREFILL_FORMS"].split(",")) if os.environ.get(
+    "NC95_PREFILL_FORMS") else None
+
+
+def prefill_forms(pass_rows: int) -> tuple[int, ...]:
+    """The row forms of a prefill pass of `pass_rows` rows (ascending, the last = pass_rows): 64 .. 512 by powers of
+    two, 768, then steps of 512 (N32 cost table: pad cost avg ~36 ms, worst ~72 ms per prompt). NC95_PREFILL_FORMS
+    overrides the forms below pass_rows."""
+    assert pass_rows % 32 == 0
+    base = PREFILL_FORMS or (64, 128, 256, 512, 768) + tuple(range(1024, pass_rows, 512))
+    return tuple(sorted({f for f in base if 0 < f < pass_rows and f % 32 == 0} | {pass_rows}))
+
+
+def plan_prefill(P: int, pass_rows: int, room: int, forms: tuple[int, ...] | None = None) -> list[tuple[int, int, int]]:
+    """Passes (start, real rows, form rows) of a P-token prefill from 0: full passes of pass_rows, then the tail padded
+    to the smallest form; a pass never reaches past `room` (the cache rows): a tail that does is split greedily into
+    the largest forms that fit."""
+    forms = forms or prefill_forms(pass_rows)
+    out, a = [], 0
+    while a < P:
+        n = min(pass_rows, P - a)
+        fits = [f for f in forms if a + f <= room]
+        assert fits, (a, room, forms)
+        cover = [f for f in fits if f >= n]
+        F = cover[0] if cover else fits[-1]
+        n = min(n, F)
+        out.append((a, n, F))
+        a += n
+    return out
+
+
 # N11 item 3: the MTP drafter's RMS norms as fused one-stream reads (tt/fused/resid; decode / draft rows <= 16; the
 # drafter's prefill pass stays composed)
 MTP_NORM_FUSED = os.environ.get("NC95_MTP_NORM_FUSED", "1") != "0"
@@ -245,12 +283,13 @@ class NC95Device:
     def block(self, bi, S, st, pos, trace=None):
         """S: streams fp32 [1, 3, T, D]; pos: int (host masks) or DevPos."""
         ops, L = self.ops, self.layers[bi]
+        real = getattr(pos, "real", None)
         xm = ops.read(S, L["conn_a"]["read"], L["attn_norm"])
         xs = ops.read(S, L["short_read"], L["short_norm"]) if L["ffn"] == "moe" else None
         ls = lane_layer(st, bi)
         if L["kind"] == "gdp":
             dev = not isinstance(pos, int)  # DevPos / LanePos: traced multi-row steps keep the per-token recurrence
-            y = L["mixer"](xm, ls, verify=dev and _has_snap(ls) and _lane_rows(pos, xm) > 1, chunked=not dev)
+            y = L["mixer"](xm, ls, verify=dev and _has_snap(ls) and _lane_rows(pos, xm) > 1, chunked=not dev, real=real)
         else:
             y = L["mixer"](xm, ls, pos, self.masks)
         if trace is not None:
@@ -258,7 +297,7 @@ class NC95Device:
         S = ops.write(S, L["conn_a"]["ret"], L["conn_a"]["write"], y)
         if L["ffn"] != "none":
             xf = ops.read(S, L["conn_f"]["read"], L["ffn_norm"])
-            y = L["ffn_mod"](xf) if L["ffn"] == "dense" else L["ffn_mod"](xs, xf)
+            y = L["ffn_mod"](xf) if L["ffn"] == "dense" else L["ffn_mod"](xs, xf, real=real)
             if trace is not None:
                 trace[(bi, "ffn")] = y
             S = ops.write(S, L["conn_f"]["ret"], L["conn_f"]["write"], y)
@@ -286,6 +325,8 @@ class NC95Device:
         seg = seg or PREFILL_SEG or self.prefill_seg()
         assert st["pos"] == 0 and seg % 32 == 0
         self.release_traces()  # prefill runs programs for new shapes: no captured trace may be alive (decode.py)
+        if FIXED:
+            return self._prefill_fixed(tokens, st, seg, mtp, params)
         t0 = g_last = None
         for a in range(0, P, seg):
             b = min(P, a + seg)
@@ -301,6 +342,59 @@ class NC95Device:
                 g = self.mtp_step(nxt, h, st, a)
                 if b == P:
                     g_last = ttnn.slice(g, [0, 0, b - a - 1, 0], [1, 1, b - a, self.d.dim])
+            ttnn.deallocate(h)
+        return t0, g_last
+
+    # ------------------------------------------------------------------------------------------------ N32 fixed forms
+    def cache_rows(self) -> int:
+        return (self.max_ctx + 31) // 32 * 32
+
+    def row_mask(self, F: int, n: int):
+        """[1, 1, F, 1] bf16 device row mask (1 on rows < n), one persistent buffer per form (values written per pass:
+        no program); None when n == F."""
+        if n == F:
+            return None
+        masks = self.__dict__.setdefault("_rowmask", {})
+        if F not in masks:
+            masks[F] = ttnn.from_torch(torch.zeros(1, 1, F, 1), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
+                                       device=self.mesh, mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
+                                       memory_config=DRAM)
+        v = (torch.arange(F) < n).to(torch.float32).view(1, 1, F, 1)
+        ttnn.copy_host_to_device_tensor(ttnn.from_torch(v, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
+                                                        mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh)), masks[F])
+        return masks[F]
+
+    def pass_pos(self, a: int, n: int, F: int, gran: int) -> PrefillPos:
+        return PrefillPos(a, n, gran, self.row_mask(F, n))
+
+    def _prefill_fixed(self, tokens, st, seg, mtp, params):
+        """prefill() on the fixed row forms (module FIXED): passes from plan_prefill; pad rows carry PAD_TOKEN (target)
+        and PAD_TOKEN drafter inputs, never reach state and are never read; the first token and the drafter's last
+        hidden come from the last real row (tt/fused/row_pick: run-time row, one program per form)."""
+        from models.demos.blackhole.nc95.tt.fused import row_pick
+
+        P = len(tokens)
+        t0 = g_last = None
+        for a, n, F in plan_prefill(P, seg, self.cache_rows()):
+            b = a + n
+            pos = self.pass_pos(a, n, F, seg)
+            h = self.forward_x(self.embed(tokens[a:b] + [PAD_TOKEN] * (F - n)), st, pos, own_x=True)  # N33: x freed once fanned out
+            st["pos"] = b
+            self.masks.clear()
+            if b == P:
+                hl = row_pick.run(h, n - 1)
+                if params is None or params.greedy:
+                    t0 = int(self.pick_top1(R.card_tensors(self.head_top1(hl, self.vocab_ar))[0])[0])
+                else:  # N23: the first token sampled under `params` (keyed by P; pad rows never reach a draw)
+                    t0 = self.sample_first(hl, params, P)
+                ttnn.deallocate(hl)
+            if mtp:
+                nxt = tokens[a + 1 : b + 1] if b < P else tokens[a + 1 : P] + [t0]
+                g = self.mtp_x(self.embed(nxt + [PAD_TOKEN] * (F - n)), h, st, pos)
+                self.masks.clear()
+                if b == P:
+                    g_last = row_pick.run(g, n - 1)
+                ttnn.deallocate(g)
             ttnn.deallocate(h)
         return t0, g_last
 
@@ -371,6 +465,7 @@ class NC95Device:
 
         order = sorted(self.layers)
         pp = RESID_FOLD and trace is None  # block outputs as the gathered TP partials (summed inside the write)
+        real = getattr(pos, "real", None)  # N32: a fixed row form's real rows (PrefillPos)
         _, outs = resid.run(S, reads=self._reads_of(order[0]))
         for n, bi in enumerate(order):
             L = self.layers[bi]
@@ -379,7 +474,8 @@ class NC95Device:
             ls = lane_layer(st, bi)
             if L["kind"] == "gdp":
                 dev = not isinstance(pos, int)
-                y = L["mixer"](xm, ls, verify=dev and _has_snap(ls) and _lane_rows(pos, xm) > 1, chunked=not dev, parts=pp)
+                y = L["mixer"](xm, ls, verify=dev and _has_snap(ls) and _lane_rows(pos, xm) > 1, chunked=not dev, parts=pp,
+                               real=real)
             else:
                 y = L["mixer"](xm, ls, pos, self.masks, parts=pp)
             drop(xm)
@@ -388,7 +484,7 @@ class NC95Device:
             cr = L["conn_a_h"]
             if L["ffn"] != "none":
                 S, (xf,) = write(S, y=y, ret=cr["ret"], wr=cr["write"], reads=[(L["conn_f_h"]["read"], L["ffn_norm_r"])])
-                y = L["ffn_mod"](xf, parts=pp) if L["ffn"] == "dense" else L["ffn_mod"](xs, xf, parts=pp)
+                y = L["ffn_mod"](xf, parts=pp) if L["ffn"] == "dense" else L["ffn_mod"](xs, xf, parts=pp, real=real)
                 drop(xf, xs)
                 if trace is not None:
                     trace[(bi, "ffn")] = y
@@ -540,7 +636,7 @@ class NC95Device:
         att = m["dsa"](a, lane_mtp(st), pos, self.masks)
         resid = ttnn.add(att, x)
         f = ops.bf16(ops.rms(resid, m["ffn_norm"]))
-        y = m["moe"](short, f)
+        y = m["moe"](short, f, real=getattr(pos, "real", None))
         return ops.bf16(ops.rms(ttnn.add(y, resid), m["norm"]))
 
     def _mtp_x_fused(self, e, hidden, st, pos):

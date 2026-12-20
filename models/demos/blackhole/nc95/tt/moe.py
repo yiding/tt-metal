@@ -349,7 +349,7 @@ class MoELayer:
             comb[c, flat] = row.int()
         return NB, gather, bexp, comb
 
-    def experts_grouped(self, lat, routing, idx):
+    def experts_grouped(self, lat, routing, idx, real=None):
         """Many rows (prefill): the card's routed (row, rank) slots are grouped by expert on the host (from the top-k
         ids) into buckets of GROUP_M rows; the bucket rows are gathered (`ttnn.embedding`), both expert matmuls run in
         sparse_matmul indexed mode over the NB buckets (each reads its expert once), and every slot's output row is
@@ -357,7 +357,7 @@ class MoELayer:
         routing fp32 [1, 1, T, 512], idx [1, 1, T, k]. Returns fp32 [1, 1, T, 768] (this card's experts)."""
         ops, mesh = self.ops, self.ops.mesh
         if FUSED_GROUPED:
-            return self.experts_fused(lat, routing, idx)
+            return self.experts_fused(lat, routing, idx, real=real)
         T = int(tuple(lat.shape)[-2])
         k, H, L, M, tp = self.k, self.d.expert_hidden, self.d.latent, GROUP_M, ops.tp
         ids = card_tensors(idx)[0].reshape(-1)[: T * k].reshape(T, k).long()
@@ -407,7 +407,7 @@ class MoELayer:
         o = ttnn.reshape(o, (1, T, k, L))
         return ttnn.reshape(ttnn.sum(o, dim=2, keepdim=True, compute_kernel_config=ops.ck["hifi4"]), (1, 1, T, L))
 
-    def experts_fused(self, lat, routing, idx):
+    def experts_fused(self, lat, routing, idx, real=None):
         """experts_grouped as the fused moe_grouped kernels (N7 #2): no host sync on the top-k ids. Same inputs and
         output (fp32 [1, 1, T, 768], this card's experts)."""
         from models.demos.blackhole.nc95.tt.fused import moe_grouped as MG
@@ -422,10 +422,12 @@ class MoELayer:
                                     mesh_mapper=ttnn.ShardTensorToMesh(ops.mesh, dim=0) if ops.tp > 1 else None)
             self._mg_owner = owner
         rl = ops.partition(routing, dim=-1)  # [1, 1, T, E_local] fp32
-        return MG.routed(lat, idx, rl, owner, self.w1, self.w2, clamp=self.d.relu2_clamp)
+        return MG.routed(lat, idx, rl, owner, self.w1, self.w2, clamp=self.d.relu2_clamp, real=real)
 
-    def __call__(self, xs, xf, return_routing=False, parts=False):
-        """xs: shortcut read, xf: ffn read (bf16 [1, 1, T, 3072]). Returns fp32 [1, 1, T, 3072] (all-reduced)."""
+    def __call__(self, xs, xf, return_routing=False, parts=False, real=None):
+        """xs: shortcut read, xf: ffn read (bf16 [1, 1, T, 3072]). Returns fp32 [1, 1, T, 3072] (all-reduced).
+        real (N32): of a fixed row form's T rows only the first `real` are routed through the grouped experts (pad
+        rows: router and shared expert only; their routed part is 0)."""
         ops = self.ops
         T = int(tuple(xs.shape)[-2])
         indexed = T < INDEXED_ROWS and T * self.k <= self.E
@@ -451,7 +453,7 @@ class MoELayer:
         if GROUPED_ROWS and T >= GROUPED_ROWS:
             routing, idx = self.route(xs, want_idx=True)
             lat = ops.linear(xs, self.down)
-            acc = ops.all_reduce(self.experts_grouped(lat, routing, idx))
+            acc = ops.all_reduce(self.experts_grouped(lat, routing, idx, real=real))
             return self._tail(acc, xf, routing, return_routing, parts)
         routing = self.route(xs)
         rl = ops.partition(routing, dim=-1)  # [1, 1, T, E_local]

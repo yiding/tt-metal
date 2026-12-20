@@ -27,7 +27,7 @@ CORPUS = "/data/q38fn-ws/validation/nc95-n0/n1/corpus.json"
 ORACLE_H = "/data/q38fn-ws/validation/nc95-n0/n1/oracle_h"
 
 
-ARMS = {"composed": 0, "select": 1, "gather": 3}  # NC95_DSA_PREFILL_SELECT per arm; suffixes _mg: fused moe_grouped, _gp: fused GDP prefill, _rp: fused resid prefill rows, _p2: GDP pre rows v2, _sp: moe_grouped split jobs, _h3: moe_grouped HiFi3, _s<N>: prefill segment rows (N26)
+ARMS = {"composed": 0, "select": 1, "gather": 3}  # NC95_DSA_PREFILL_SELECT per arm; suffixes _mg: fused moe_grouped, _gp: fused GDP prefill, _rp: fused resid prefill rows, _p2: GDP pre rows v2, _sp: moe_grouped split jobs, _h3: moe_grouped HiFi3, _s<N>: prefill segment rows (N26), _fx: N32 fixed row forms (pad rows, PrefillPos; real rows scored)
 
 
 def paired(x, y, tx, ty, nb=64, iters=2000):
@@ -92,9 +92,18 @@ def main():
             m.reset_state(st)
             res = {"seg": seg, "pos": [], "kl": [], "argmax": [], "ref_argmax": [], "teacher_lp": []}
             tb = time.time()
-            for s0 in range(0, n - 1, seg):
-                s1 = min(n - 1, s0 + seg)  # positions s0..s1-1 predict tokens s0+1..s1
-                h = m.forward(toks[s0:s1], st)
+            fixed = "fx" in sfx
+            passes = MODEL.plan_prefill(n - 1, seg, m.cache_rows()) if fixed else \
+                [(s0, min(n - 1, s0 + seg) - s0, None) for s0 in range(0, n - 1, seg)]
+            res["passes"] = [list(p) for p in passes]
+            for s0, nr, F in passes:
+                s1 = s0 + nr  # positions s0..s1-1 predict tokens s0+1..s1
+                if fixed:  # N32: the serving prefill pass (form F, pad rows past nr)
+                    h = m.forward_x(m.embed(toks[s0:s1] + [MODEL.PAD_TOKEN] * (F - nr)), st, m.pass_pos(s0, nr, F, seg))
+                    st["pos"] = s1
+                    m.masks.clear()
+                else:
+                    h = m.forward(toks[s0:s1], st)
                 p0 = max(s0, a.start)
                 if p0 < s1:
                     hs = ttnn.slice(h, [0, 0, p0 - s0, 0], [1, 1, s1 - s0, m.d.dim])

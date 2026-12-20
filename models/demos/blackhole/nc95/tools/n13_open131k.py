@@ -60,6 +60,7 @@ def main():
                  "paired_steps": sum(x["mode"] == "B" for x in d.log),
                  "paired_ms_steady": [round(x["ms"], 1) for x in d.log if x["mode"] == "B" and not x["eager"]][:8],
                  "trace_mb": d.multi.trace_mb, "dram": R.dram_view(mesh), "gen": {s["id"]: s["gen"] for s in res}}
+            r["prefill_seg_info"] = getattr(m, "prefill_seg_info", {"seg": m.prefill_seg()})
             out[mode] = r
             print(mode, json.dumps({k: v for k, v in r.items() if k != "gen"}), flush=True)
             m.release_traces()

@@ -44,8 +44,28 @@ HEAD_ARGMAX_FUSED = os.environ.get("NC95_HEAD_ARGMAX_FUSED", "1") != "0"
 # ops.write / ops.read chain for prefill
 RESID_PREFILL = os.environ.get("NC95_RESID_PREFILL", "1") != "0"
 # N26: prefill segment rows (prefill() / LaneDriver default; bounds the activation workspace). Longer segments amortize
-# the per-call weight reads (routed experts, linears' interleaved copies) over more rows.
-PREFILL_SEG = int(os.environ.get("NC95_PREFILL_SEG", "2048"))
+# the per-call weight reads (routed experts, linears' interleaved copies) over more rows (8k prefill: 2048 -> 4096
+# -8.6%, -> 8192 -14%). Default: chosen once per model at its first prefill (state, decoders / lanes buffers and the
+# trace region exist by then) from the largest free DRAM block, against the worst-case prefill transient at max_ctx
+# (`prefill_need_mb`); NC95_PREFILL_SEG=<rows> fixes it.
+PREFILL_SEG = int(os.environ["NC95_PREFILL_SEG"]) if os.environ.get("NC95_PREFILL_SEG") else None
+PREFILL_SEG_MIN = 2048  # always allowed (the 262k / 2x131k configs' segment before N26)
+PREFILL_SEG_CHOICES = (8192, 4096)
+# fraction of the largest free block a segment's worst-case transient may take: the rest absorbs fragmentation (262k
+# seg 4096 died at an ~0.8 GB need with 1.09 GB free: 324 MB free but no 101 MB block) and the program-cache growth
+PREFILL_SEG_FRAC = float(os.environ.get("NC95_PREFILL_SEG_FRAC", "0.6"))
+
+
+def prefill_need_mb(seg: int, max_ctx: int) -> float:
+    """Worst-case prefill DRAM transient per card (MB) of a `seg`-row segment with up to `max_ctx` keys (N26 graph-capture
+    fit, tools/n26_seg_peak, ctx32k at seg 2048 / 4096 / 8192): the larger of the MoE tail peak of a row-unaligned
+    last segment (S + resid run_rows output + composed all_reduce staging, 0.211 MB/row) and the DSA select peak
+    (0.160 MB/row of row buffers + [V|K] pack 1 KB and indexer key slice 256 B per key + the score block, rows x
+    keys x bf16 up to PREFILL_SCORE_MB)."""
+    from models.demos.blackhole.nc95.tt.dsa import PREFILL_SCORE_MB
+
+    score = min(PREFILL_SCORE_MB * 1.048576, 2e-6 * seg * max_ctx)
+    return max(0.2111 * seg, 0.1597 * seg + 1.28e-3 * max_ctx + score)
 # N11 item 3: the MTP drafter's RMS norms as fused one-stream reads (tt/fused/resid; decode / draft rows <= 16; the
 # drafter's prefill pass stays composed)
 MTP_NORM_FUSED = os.environ.get("NC95_MTP_NORM_FUSED", "1") != "0"
@@ -259,7 +279,7 @@ class NC95Device:
         drafter KV rows 0..P-1 are written too (row j: token j+1, target hidden j)."""
         tokens = [int(t) for t in tokens]
         P = len(tokens)
-        seg = seg or PREFILL_SEG
+        seg = seg or PREFILL_SEG or self.prefill_seg()
         assert st["pos"] == 0 and seg % 32 == 0
         self.release_traces()  # prefill runs programs for new shapes: no captured trace may be alive (decode.py)
         t0 = g_last = None
@@ -279,6 +299,24 @@ class NC95Device:
                     g_last = ttnn.slice(g, [0, 0, b - a - 1, 0], [1, 1, b - a, self.d.dim])
             ttnn.deallocate(h)
         return t0, g_last
+
+    def prefill_seg(self) -> int:
+        """The default prefill segment rows: NC95_PREFILL_SEG, else chosen once (first call) as the largest of
+        PREFILL_SEG_CHOICES whose worst-case transient at max_ctx fits PREFILL_SEG_FRAC of the largest free DRAM block,
+        else PREFILL_SEG_MIN. Call it (or prefill) after the state, decoders and lanes buffers are allocated."""
+        if PREFILL_SEG:
+            return PREFILL_SEG
+        if getattr(self, "_prefill_seg", None) is None:
+            v = R.dram_view(self.mesh)
+            budget = PREFILL_SEG_FRAC * v["largest_free_gb"] * 1e3
+            seg = next((s for s in PREFILL_SEG_CHOICES if prefill_need_mb(s, self.max_ctx) <= budget), PREFILL_SEG_MIN)
+            self._prefill_seg = seg
+            self.prefill_seg_info = {"seg": seg, "max_ctx": self.max_ctx, "lanes": self.lanes, "free_gb": v["free_gb"],
+                                     "largest_free_gb": v["largest_free_gb"], "budget_mb": round(budget, 1),
+                                     "need_mb": {s: round(prefill_need_mb(s, self.max_ctx), 1)
+                                                 for s in (*PREFILL_SEG_CHOICES, PREFILL_SEG_MIN)}}
+            print(f"nc95: prefill segment {seg} rows ({self.prefill_seg_info})", flush=True)
+        return self._prefill_seg
 
     def release_traces(self):
         """Release every captured decode trace (decoders recapture after their next eager step)."""

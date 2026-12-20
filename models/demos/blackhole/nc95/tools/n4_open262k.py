@@ -48,6 +48,7 @@ def main():
         tb = time.time()
         t0_, g_last = m.prefill(toks, st, mtp=True)
         out["prefill_s"] = time.time() - tb
+        out["prefill_seg_info"] = getattr(m, "prefill_seg_info", {"seg": m.prefill_seg()})
         out["dram_prefill"] = R.dram_view(mesh)
         gen, drafts, acc = [t0_], spec.start(g_last, P), []
         for _ in range(a.steps):

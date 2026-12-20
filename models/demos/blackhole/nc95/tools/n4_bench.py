@@ -33,7 +33,7 @@ def main():
     ap.add_argument("--modes", nargs="*", default=["off", "on"])
     ap.add_argument("--max-new", type=int, default=0, help="0 = the prompt's max_new")
     ap.add_argument("--max-ctx", type=int, default=0, help="0 = longest prompt + max_new, rounded up to 1024")
-    ap.add_argument("--seg", type=int, default=None, help="prefill segment rows (default: model PREFILL_SEG)")
+    ap.add_argument("--seg", type=int, default=None, help="prefill segment rows (default: the model choice, NC95Device.prefill_seg)")
     ap.add_argument("--trace-mb", type=int, default=R.TRACE_MB)
     ap.add_argument("--no-trace", action="store_true")
     ap.add_argument("--tp", type=int, default=2)

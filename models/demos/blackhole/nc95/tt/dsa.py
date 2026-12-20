@@ -292,6 +292,12 @@ class DSALayer:
         scores, bound = DS.score(ops.bf16(qi), ops.f32(wts), st["ik"], dp.pos_f, dp.Sp)
         idx = DS.topk(scores, bound)
         ttnn.deallocate(scores)
+        if fused_attn_applies(st, c):  # N43: q_rows + sparse_sdpa (key splits) + o_rows (not bitwise the chain below)
+            from models.demos.blackhole.nc95.tt.fused import sparse_attend
+
+            o = sparse_attend.attend(ops.bf16(q), idx, st["kvp"], self.Hq)
+            ttnn.deallocate(idx)
+            return o
         kg, vg, kmask = DS.gather_packed(idx, st["kvp"]) if "kvp" in st else DS.gather(idx, st["k"], st["v"])
         ttnn.deallocate(idx)
         qb = ttnn.reshape(q, (1, c, self.Hq, self.hd))  # [1, R, Hq, 256]
@@ -527,6 +533,20 @@ PAD_ZERO = os.environ.get("NC95_DSA_PAD_ZERO", "1") != "0"
 # o unpack; exact copies, bitwise); 0 = the composed reshape / permute / concat / pad / to_layout chains
 GLUE = os.environ.get("NC95_DSA_GLUE", "1") != "0"
 PREFILL_KEY_STEP = int(os.environ.get("NC95_PREFILL_KEY_STEP", "2048"))
+
+
+# N43: decode / verify / draft / chain / lanes rows of the select path (Sp > 2048) through one sparse_sdpa call per DSA
+# layer (tt/fused/sparse_attend: q38fn's decode form, key splits fixed for every row count) instead of gather + the fp32
+# composed chain. NOT bitwise (approximate exp, bf16 score / state tiles: ~2% relative attention error vs fp64, the
+# chain ~0.25%). Opt-in until the accuracy gates are accepted: 1 = on, 0 = the chain (default).
+FUSED_ATTN = os.environ.get("NC95_DSA_FUSED_ATTN", "0") != "0"
+
+
+def fused_attn_applies(st, rows: int) -> bool:
+    """The fused form serves a select-path call of `rows` rows on the packed cache (rows <= sparse_attend.ROWS_MAX)."""
+    from models.demos.blackhole.nc95.tt.fused import sparse_attend
+
+    return FUSED_ATTN and "kvp" in st and rows <= sparse_attend.ROWS_MAX
 
 
 def attn_mm_max_keys() -> int:

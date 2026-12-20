@@ -4,7 +4,8 @@
 """N29 card check of the folded GDP commit across decoder switches (run once per NC95_COMMIT_FOLD arm, compare the
 outputs with --compare): per prompt, reset + prefill, `--spec` speculative steps (greedy, device accept), then
 `--plain` plain decode steps on the same state (spec -> plain: the pending commit is settled first), then the next
-prompt reuses the state (reset after spec + plain). Records the token stream, the accepted counts and a hash of every
+prompt reuses the state (reset after spec + plain). Runs under the N32 serving open (program-cache misses forbidden;
+NC95_SERVE_OPEN=0 skips it). Records the token stream, the accepted counts and a hash of every
 fused GDP state (S, window) at the end.
 
     python models/demos/blackhole/nc95/tools/n29_switch_check.py --prompts P.json --out fold1.json
@@ -17,7 +18,7 @@ import json
 
 import torch
 
-from models.demos.blackhole.nc95.tools.common import load_avg
+from models.demos.blackhole.nc95.tools.common import load_avg, serve_open
 from models.demos.blackhole.nc95.tt import runtime as R
 
 
@@ -69,6 +70,7 @@ def main():
         m = NC95Device(mesh, max_ctx=max_ctx, load_mtp=True)
         st = m.new_state(mtp=True)
         dec, spec = Decoder(m, st), SpecDecoder(m, st)
+        serve_open(m, [st], [dec, spec], out=out)  # N32: warm everything, forbid misses (the switch's settle included)
         out["spec_fold"] = spec.fold
         for p in prompts:
             toks = p["tokens"]

@@ -136,6 +136,7 @@ def main():
                     help="only the decode-vs-prefill reference comparison (positions 0, 1, 2 | top x1, 3 | top x1 x2)")
     ap.add_argument("--save-rows", help="--compare-only: save the decode / prefill logit rows (torch file) for the CPU "
                                          "oracle comparison (tools/n23_ref_rows.py)")
+    ap.add_argument("--dump-trials", action="store_true", help="save every trial's seeds and tokens per context / arm")
     ap.add_argument("--pure-max", type=int, default=400, help="--save-rows: pure-decode rows for contexts up to this length")
     a = ap.parse_args()
     ctxs = contexts(a.contexts)
@@ -373,6 +374,8 @@ def main():
                 for i in range(a.trials):
                     seeds = [int(rng.integers(1, 1 << 62)) for _ in ss]
                     got = trial(seeds)
+                    if a.dump_trials:
+                        out.setdefault("dump", {}).setdefault(cname, {}).setdefault(arm, []).append([seeds, got])
                     if i == 0:
                         det_seeds, det_first = seeds, got
                     xs += got

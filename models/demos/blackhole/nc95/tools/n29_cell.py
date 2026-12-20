@@ -36,6 +36,9 @@ def main():
     ap.add_argument("--min-p", type=float, default=0.005)
     ap.add_argument("--temperature", type=float, default=1.0)
     ap.add_argument("--seed", type=int, default=1001)
+    ap.add_argument("--seeds-from", help="n23_stat_gate --dump-trials output: replay its trial seeds for --seeds-ctx "
+                                         "(one seed per trial; single-lane arms) instead of drawing new ones")
+    ap.add_argument("--seeds-ctx", default="auto:mid@186")
     ap.add_argument("--out", required=True)
     ap.add_argument("--rows", required=True, help="torch file for the logits rows")
     a = ap.parse_args()
@@ -142,12 +145,22 @@ def main():
 
             dec = Decoder(m, st) if k is None else SpecDecoder(m, st, depth=k)
             ta = time.time()
-            seeds = [int(rng.integers(1, 1 << 62)) for _ in range(n_tr)]
+            if a.seeds_from:
+                dump = json.load(open(a.seeds_from))["dump"][a.seeds_ctx][arm]
+                seeds = [int(sv[0]) for sv, _ in dump]
+                out.setdefault("gate_x", {})[arm] = [list(g[0]) for _, g in dump]
+            else:
+                seeds = [int(rng.integers(1, 1 << 62)) for _ in range(n_tr)]
             res = run_arm(dec, seeds, True)
             det = run_arm(dec, seeds[:20], True)
             out["arms"][arm] = {"trials": res, "s_per_trial": (time.time() - ta) / (n_tr + 20),
                                 "restore_deterministic": [r["x"] for r in det] == [r["x"] for r in res[:20]] and
                                 [r["steps"] for r in det] == [r["steps"] for r in res[:20]]}
+            if a.seeds_from:
+                gx = out["gate_x"][arm]
+                diff = [i for i, (r, g) in enumerate(zip(res, gx)) if r["x"] != g]
+                out["arms"][arm]["match_gate"] = {"trials": len(gx), "differ": len(diff), "first_diffs": diff[:20]}
+                print(arm, "replay of the gate seeds: trials", len(gx), "differ", len(diff), diff[:20], flush=True)
             print(arm, "trials", n_tr, "det", out["arms"][arm]["restore_deterministic"],
                   "s/trial", round(out["arms"][arm]["s_per_trial"], 4), flush=True)
             dec.release()

@@ -13,6 +13,7 @@
 #include "api/dataflow/circular_buffer.h"
 #include "rows.h"
 #include "cbs.h"
+#include "span_end.h"
 
 using namespace gdp_pre2;
 using namespace gdp_rows_dm;
@@ -65,8 +66,11 @@ void kernel_main() {
     const auto DB = TensorAccessor(db_args, db_addr);
     const auto GC = TensorAccessor(gc_args, gc_addr);
     const auto WO = TensorAccessor(wo_args, wout_addr);
-    const uint32_t b_last = (n - 1) / 32;
-    const uint32_t live_last = n - 32 * b_last;
+    // N32: n may be below the run's row tiles (a fixed row form): tiles past the last real one are not read (the
+    // writer writes their zero outputs); n == 0 (a span of pad rows only) reads none and leaves win_out as it is
+    const uint32_t b_last = n ? (n - 1) / 32 : 0;
+    const uint32_t live_last = n ? n - 32 * b_last : 0;
+    const uint32_t b_end = clamp_end(b0, b1, n);
 
     auto col_of = [&](uint32_t g) -> uint32_t {
         return g < q_tiles ? h * q_tiles + g
@@ -128,7 +132,7 @@ void kernel_main() {
     const uint32_t scr = get_write_ptr(cb_rscr);
     uint32_t prev_l1 = 0;      // the previous row tile's tiles (cb_p / cb_p2, still held by compute) or cb_prev
     bool prev_is_window = false;
-    for (uint32_t b = b0; b < b1; ++b) {
+    for (uint32_t b = b0; b < b_end; ++b) {
         if (h == 0) {
             cb_reserve_back(cb_db, 2);
             const uint32_t d1 = get_write_ptr(cb_db);

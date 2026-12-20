@@ -10,6 +10,7 @@
 #include "api/dataflow/circular_buffer.h"
 #include "rows.h"
 #include "cbs.h"
+#include "span_end.h"
 
 using namespace gdp_pre2;
 using namespace gdp_rows_dm;
@@ -45,7 +46,10 @@ void kernel_main() {
     cb_reserve_back(cb_wscr, 6);
     const uint32_t gs = get_write_ptr(cb_wscr), bs = gs + 3 * ft;
 
-    for (uint32_t b = b0; b < b1; ++b) {
+    // N32: with a fixed row form n may end before b1 (or be 0): the compute stops at the last real row tile and the
+    // pad tiles' q / k / v / g / beta are written as zeros here (identity updates of the chunk op's state)
+    const uint32_t b_end = clamp_end(b0, b1, n);
+    for (uint32_t b = b0; b < b_end; ++b) {
         const uint32_t live = n - 32 * b < 32 ? n - 32 * b : 32;
         if (h == 0) {
             cb_wait_front(cb_gates, 3);
@@ -89,5 +93,25 @@ void kernel_main() {
         }
         noc_async_write_barrier();
         cb_pop_front(cb_out, 30);
+    }
+    if (b_end < b1) {
+        zero_words(gs, ft / 4);
+        for (uint32_t b = b_end; b < b1; ++b) {
+            for (uint32_t m = 0; m < 3; ++m) {
+                const uint32_t row = 3 * b + m;
+                if (h == 0) {
+                    noc_async_write(gs, G.get_noc_addr(row), ft);
+                    noc_async_write(gs, B.get_noc_addr(row), ft);
+                }
+                for (uint32_t c = 0; c < 4; ++c) {
+                    noc_async_write(gs, Q.get_noc_addr(row * heads * 4 + h * 4 + c), bt);
+                    noc_async_write(gs, K.get_noc_addr(row * heads * 4 + h * 4 + c), bt);
+                }
+                for (uint32_t c = 0; c < 2; ++c) {
+                    noc_async_write(gs, V.get_noc_addr(row * heads * 2 + h * 2 + c), bt);
+                }
+            }
+        }
+        noc_async_write_barrier();
     }
 }

@@ -111,8 +111,12 @@ PRE2_CBS = (  # kernels/cbs.h gdp_pre2
 )
 
 
-def pre2(P, db, win, taps, gc, win_out, q, k, v, g, beta, *, heads: int, tb0: int, n: int):
-    """pre v2 (N9 #3): one head per core, contiguous row-tile runs; row shifts and the 3T interleave as 0/1 matmuls."""
+def pre2(P, db, win, taps, gc, win_out, q, k, v, g, beta, *, heads: int, tb0: int, n: int, real: int | None = None):
+    """pre v2 (N9 #3): one head per core, contiguous row-tile runs; row shifts and the 3T interleave as 0/1 matmuls.
+    N32: `real` (<= n, default n) real tokens of the span's n rows, a run-time argument (one program per n): rows past
+    it get zero q / k / v / g / beta (identity updates); real 0 leaves win_out unwritten."""
+    real = n if real is None else real
+    assert 0 <= real <= n
     mesh = P.device()
     H = heads
     nq_t, nk_t = H * DK // 32, H * NH * DK // 32
@@ -125,14 +129,14 @@ def pre2(P, db, win, taps, gc, win_out, q, k, v, g, beta, *, heads: int, tb0: in
     named = {"heads": H, "nq_t": nq_t, "nk_t": nk_t, "pw": pw}
     r_in = (P, win, *taps, db, gc, win_out)
     rd = F.reader(F.kernel_source(NAME, "pre2_reader.cpp"), crs, [x for t in r_in for x in F.accessor_args(t)],
-                  [(w.core, [t.buffer_address() for t in r_in] + [h, b0, b1, tb0, n]) for w, (h, b0, b1) in zip(work, runs)],
+                  [(w.core, [t.buffer_address() for t in r_in] + [h, b0, b1, tb0, real]) for w, (h, b0, b1) in zip(work, runs)],
                   named=named)
     w_out = (q, k, v, g, beta)
     wr = F.writer(F.kernel_source(NAME, "pre2_writer.cpp"), crs, [x for t in w_out for x in F.accessor_args(t)],
-                  [(w.core, [t.buffer_address() for t in w_out] + [h, b0, b1, n]) for w, (h, b0, b1) in zip(work, runs)],
+                  [(w.core, [t.buffer_address() for t in w_out] + [h, b0, b1, real]) for w, (h, b0, b1) in zip(work, runs)],
                   named=named)
     cp = F.compute(F.kernel_source(NAME, "pre2_compute.cpp"), crs,
-                   rt_args=[(w.core, [h, b0, b1, n]) for w, (h, b0, b1) in zip(work, runs)],
+                   rt_args=[(w.core, [h, b0, b1, real]) for w, (h, b0, b1) in zip(work, runs)],
                    named={"heads": H}, fp32_dest=True, unpack_to_dest_fp32=PRE_COPY_CBS)
     F.run([P, db, win, *taps, gc, win_out, q, k, v, g, beta], F.program([rd, cp, wr], _cbs(PRE2_CBS, crs)))
 
@@ -167,10 +171,14 @@ def flat_inputs(mesh, heads: int, n: int):
             F.allocate([1, R, heads], FP32, ttnn.TILE_LAYOUT, mesh))
 
 
-def run(P, db, win, taps, gc, o_norm, S, *, heads: int, span: int, out=None):
+def run(P, db, win, taps, gc, o_norm, S, *, heads: int, span: int, out=None, real: int | None = None):
     """The whole prefill mixer of one GDP layer over P's T tokens in spans of `span` (a multiple of 32) tokens.
-    win (bf16 [1, 1, 3, C]) and S (fp32 [1, H, 128, 64]) are the fused state, updated in place. Returns out."""
+    win (bf16 [1, 1, 3, C]) and S (fp32 [1, H, 128, 64]) are the fused state, updated in place. Returns out.
+    N32: `real` (default T) = the real tokens of a fixed row form of T rows; the rest are pad rows with identity state
+    updates (zero q / k / v, beta = g = 0), the next conv window comes from the last real rows, and their out rows are
+    the gated norm of a zero o (0). The same programs serve every `real` (run-time argument)."""
     assert span % 32 == 0
+    assert real is None or PRE_V2, "fixed row forms need the pre v2 program"
     mesh = P.device()
     T = int(tuple(P.shape)[-2])
     H = heads
@@ -182,8 +190,13 @@ def run(P, db, win, taps, gc, o_norm, S, *, heads: int, span: int, out=None):
     for c0 in range(0, T, span):
         n = min(T, c0 + span) - c0
         q, k, v, g, beta = flat_inputs(mesh, H, n)
-        (pre2 if PRE_V2 else pre)(P, db, win, taps, gc, win_out, q, k, v, g, beta, heads=H, tb0=c0 // 32, n=n)
-        ttnn.copy(win_out, win)
+        if PRE_V2:
+            rs = None if real is None else max(0, min(n, real - c0))
+            pre2(P, db, win, taps, gc, win_out, q, k, v, g, beta, heads=H, tb0=c0 // 32, n=n, real=rs)
+        else:
+            pre(P, db, win, taps, gc, win_out, q, k, v, g, beta, heads=H, tb0=c0 // 32, n=n)
+        if real is None or c0 < real:
+            ttnn.copy(win_out, win)
         o, Sn = ttnn.transformer.chunk_gated_delta_rule(
             q, k, v, g, beta, scale=DK**-0.5, initial_state=Sk, output_final_state=True, chunk_size=32,
             output_head_major=True, num_key_heads=H)

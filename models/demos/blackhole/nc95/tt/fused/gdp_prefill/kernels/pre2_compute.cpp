@@ -24,6 +24,7 @@
 #include "api/compute/eltwise_unary/softplus.h"
 #include "api/compute/eltwise_unary/typecast.h"
 #include "cbs.h"
+#include "span_end.h"
 
 using namespace gdp_pre2;
 
@@ -80,8 +81,9 @@ void kernel_main() {
     const uint32_t b0 = get_arg_val<uint32_t>(1);
     const uint32_t b1 = get_arg_val<uint32_t>(2);
     const uint32_t n = get_arg_val<uint32_t>(3);
-    const uint32_t b_last = (n - 1) / 32;
+    const uint32_t b_last = n ? (n - 1) / 32 : 0;
     const bool masked_last = n - 32 * b_last < 32;
+    const uint32_t b_end = clamp_end(b0, b1, n);  // N32: pad tiles are the writer's zeros
 
     compute_kernel_hw_startup(cb_slot, cb_tap, cb_y);
     cb_wait_front(cb_mat, n_mat);
@@ -89,7 +91,7 @@ void kernel_main() {
     if (h == 0) {
         cb_wait_front(cb_gc, 2);
     }
-    for (uint32_t b = b0; b < b1; ++b) {
+    for (uint32_t b = b0; b < b_end; ++b) {
         if (h == 0) {
             gates();
         }
@@ -178,7 +180,7 @@ void kernel_main() {
         cb_push_back(cb_out, 30);
         cb_pop_front(cb_y, conv_tiles);
     }
-    if (b1 > b0) {
-        cb_pop_front(((b1 - 1 - b0) & 1) ? cb_p2 : cb_p, conv_tiles);
+    if (b_end > b0) {
+        cb_pop_front(((b_end - 1 - b0) & 1) ? cb_p2 : cb_p, conv_tiles);
     }
 }

@@ -132,7 +132,7 @@ def test_reuse_decisions():
     t1 = _tok(20000)
     # grid points of a cold prefill of t1: 8192 and 16384 (drafter rows written with t1[h])
     for h in X.grid_points(len(t1), seg, 262144):
-        idx.add(X.Point(X.chain_hash(t1, h), h, "grid", "host", drafter_token=t1[h]))
+        idx.add(X.Point(X.prefix_key(t1, h, seg), h, "grid", "host", drafter_token=t1[h]))
     # cold new prompt sharing 17000 tokens: restore at 16384, drafter row valid
     t2 = t1[:17000] + _tok(3000, 1)
     d = X.choose(t2, None, idx)
@@ -152,7 +152,7 @@ def test_reuse_decisions():
     d = X.choose(t5, lane, idx)
     assert (d.mode, d.start) == ("rollback", len(t1))
     # strict cold: own reuse still serves, host points of other kinds are skipped
-    idx.add(X.Point(X.chain_hash(t1, len(t1)), len(t1), "prompt", "host", drafter_token=t1[0]))
+    idx.add(X.Point(X.prefix_key(t1, len(t1), seg), len(t1), "prompt", "host", drafter_token=t1[0]))
     d = X.choose(t5, None, idx, strict_cold=True)
     assert (d.mode, d.start) == ("restore", 16384)
     d = X.choose(t5, None, idx)

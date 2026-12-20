@@ -115,11 +115,43 @@ def warm_keys(room: int, seg: int, smax: int, gran: int, forms=None, *, continua
 
 
 def chain_hash(tokens, upto: int, prev: bytes = b"", start: int = 0) -> bytes:
-    """blake2b chained over the tokens [start, upto) on top of `prev` (the hash of [0, start)); q38fn W19 keys its
-    host points the same way. Includes nothing about the token at `upto` (see Point)."""
+    """blake2b over the tokens [start, upto) on top of `prev`. Includes nothing about the token at `upto` (see Point).
+    Prefix keys are chained per grid block (ChainKeys / prefix_key), not one hash from 0."""
+    import numpy as np
+
     h = hashlib.blake2b(prev, digest_size=16)
-    h.update(b"".join(int(t).to_bytes(4, "little", signed=False) for t in tokens[start:upto]))
+    h.update(np.asarray(tokens[start:upto], dtype="<u4").tobytes())
     return h.digest()
+
+
+class ChainKeys:
+    """The canonical keys of a token list's prefixes (q38fn W19 chains its host points per block the same way):
+    key(0) = b"", key(h) = chain_hash(tokens[g:h] on top of key(g)) with g the grid point below h
+    (g = (h - 1) // seg * seg). Grid keys are cached, so the keys of every point of one prompt cost O(P) hashing."""
+
+    def __init__(self, tokens, seg: int):
+        self.tokens, self.seg = tokens, seg
+        self._grid = {0: b""}
+        self._top = 0
+
+    def grid(self, g: int) -> bytes:
+        assert g % self.seg == 0 and 0 <= g <= len(self.tokens), g
+        while self._top < g:
+            nxt = self._top + self.seg
+            self._grid[nxt] = chain_hash(self.tokens, nxt, self._grid[self._top], self._top)
+            self._top = nxt
+        return self._grid[g]
+
+    def key(self, h: int) -> bytes:
+        assert 0 <= h <= len(self.tokens), h
+        if h == 0:
+            return b""
+        g = (h - 1) // self.seg * self.seg
+        return chain_hash(self.tokens, h, self.grid(g), g)
+
+
+def prefix_key(tokens, h: int, seg: int) -> bytes:
+    return ChainKeys(tokens, seg).key(h)
 
 
 @dataclass
@@ -141,7 +173,8 @@ class Point:
 
 
 class PointIndex:
-    """Host-side index of restore points by (h, hash of [0, h)); longest-prefix lookup."""
+    """Host-side index of restore points by (h, prefix_key of [0, h)); longest-prefix lookup. (The B1 store,
+    tt/prefix_store.HostStore, has the same lookup with payloads, LRU and the byte budget.)"""
 
     def __init__(self, seg: int):
         self.seg = seg
@@ -158,12 +191,9 @@ class PointIndex:
     def lookup(self, tokens, *, max_h: int | None = None, kinds=("grid", "prompt", "turn")) -> Point | None:
         """the point with the largest h < len(tokens) (at least one token left to prefill) whose hash matches"""
         limit = len(tokens) - 1 if max_h is None else min(max_h, len(tokens) - 1)
-        hs = sorted({h for h, _ in self.points if h <= limit}, reverse=True)
-        cache = {}
-        for h in hs:
-            if h not in cache:
-                cache[h] = chain_hash(tokens, h)
-            p = self.points.get((h, cache[h]))
+        keys = ChainKeys(tokens, self.seg)
+        for h in sorted({h for h, _ in self.points if h <= limit}, reverse=True):
+            p = self.points.get((h, keys.key(h)))
             if p is not None and p.kind in kinds:
                 return p
         return None

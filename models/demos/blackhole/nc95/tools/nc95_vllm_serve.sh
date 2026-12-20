@@ -26,18 +26,22 @@
 #   the venv's editable plugin) on PYTHONPATH; EXTRA_MODELS_DIR (this model's vllm_bundle) and TT_MODEL_CLASS_OVERRIDES
 #   (NemoChonkForCausalLM); VLLM_WORKER_MULTIPROC_METHOD=spawn; QWEN38_TP=2; TT_VISIBLE_DEVICES=0,1;
 #   TT_MESH_GRAPH_DESC_PATH* (the 400G descriptor tt-hw exports); OMP_NUM_THREADS* (4); PYTHONNOUSERSITE=1;
-#   NC95_SPEC_DEPTH* (2: the speculative depth K; the plan refuses any other K); NC95_VLLM_MIN_P* (0.005).
+#   NC95_SPEC_DEPTH* (2: the speculative depth K; the plan refuses any other K).
 # The model path is a view of the checkpoint (NC95_VLLM_VIEW_ROOT*, /data/models/nc95-cache/vllm-view): its files as
-#   symlinks without params.json (vLLM's tokenizer loader would parse it and fail) plus a generated HF config.json.
+#   symlinks without params.json (vLLM's tokenizer loader would parse it and fail) plus a generated HF config.json and
+#   generation_config.json: the model card's recommended sampling, temperature 1.0 / top_p 1.0 / min_p 0.005, which
+#   vLLM applies to a request's unset fields (--generation-config auto; the server log's "Default vLLM sampling
+#   parameters have been overridden" line). NC95_VLLM_TEMPERATURE / NC95_VLLM_TOP_P / NC95_VLLM_MIN_P write other
+#   defaults into that file (a separate view per setting).
 # vLLM arguments: --config-format hf --tokenizer VIEW --tokenizer-mode mistral (tekken v15; reasoning_effort
 #   none..max reaches the chat template), --max-model-len (NC95_VLLM_MAX_MODEL_LEN*: 262080 at --max-num-seqs 1,
 #   131008 at 2), --max-num-seqs 1 (yours may set 2), --no-enable-prefix-caching (N34 reuses prefixes in the model),
 #   --speculative-config '{"method": "mtp", "num_speculative_tokens": K}' (NC95_VLLM_MTP=0: none, --max-num-seqs 1
-#   only), --reasoning-parser mistral, --tool-call-parser mistral --enable-auto-tool-choice, --host 127.0.0.1, and
+#   only), --generation-config auto (unless you pass one), --reasoning-parser mistral, --tool-call-parser mistral --enable-auto-tool-choice, --host 127.0.0.1, and
 #   --additional-config '{"tt": {"l1_small_size": 24576, "trace_region_size": 64 MiB, "sample_on_device_mode": "all"}}'.
 #
-# Sampling: greedy and temperature >= 0.05 with top_p 1 and no top_k sample on the device with MTP; min_p is the
-# launch's NC95_VLLM_MIN_P (vLLM refuses a per-request min_p on a speculative launch). v1 limitation: penalties and
+# Sampling: greedy and temperature >= 0.05 with top_p 1 and no top_k sample on the device with MTP, each request at its
+# own min_p (the model declares device_min_p; the plugin admits min_p with MTP on). v1 limitation: penalties and
 # logprobs (vLLM's host sampler) and top_p < 1 / top_k (the model's host fallback) decode one token per step without
 # MTP, and at --max-num-seqs 2 such a request turns the other request's steps into ordinary decodes too.
 
@@ -100,12 +104,12 @@ if [[ ! "$NC95_SPEC_DEPTH" =~ ^[1-7]$ ]]; then
     echo "nc95_vllm_serve.sh: NC95_SPEC_DEPTH must be 1-7, got '$NC95_SPEC_DEPTH'" >&2
     exit 2
 fi
-export NC95_VLLM_MIN_P="${NC95_VLLM_MIN_P:-0.005}"
 
 max_num_seqs=1
 user_max_model_len=""
 user_host=0
 user_spec=0
+user_gen=0
 if [[ "$mode" != offline ]]; then
     user_args=("$@")
     for ((i = 0; i < ${#user_args[@]}; i++)); do
@@ -116,6 +120,7 @@ if [[ "$mode" != offline ]]; then
             --max-model-len=*) user_max_model_len="${user_args[i]#*=}" ;;
             --host | --host=*) user_host=1 ;;
             --speculative-config | --speculative-config=*) user_spec=1 ;;
+            --generation-config | --generation-config=*) user_gen=1 ;;
         esac
     done
 fi
@@ -144,6 +149,7 @@ SPEC_CONFIG="{\"method\": \"mtp\", \"num_speculative_tokens\": $NC95_SPEC_DEPTH}
 cd "$REPO_ROOT"
 view_root="${NC95_VLLM_VIEW_ROOT:-/data/models/nc95-cache/vllm-view}"
 VIEW="$(python -m models.demos.blackhole.nc95.tools.nc95_vllm_core view "$NC95_CHECKPOINT" "$view_root")"
+DEFAULTS="$(python -m models.demos.blackhole.nc95.tools.nc95_vllm_core defaults)"
 export NC95_VLLM_MODEL="$VIEW"
 
 TT_CONFIG='{"tt": {"l1_small_size": 24576, "trace_region_size": 67108864, "sample_on_device_mode": "all"}}'
@@ -155,13 +161,16 @@ if [[ "$mtp" == 1 ]]; then
 fi
 host_args=(--host 127.0.0.1)
 ((user_host)) && host_args=()
+gen_args=(--generation-config auto)
+((user_gen)) && gen_args=()
 export NC95_VLLM_LLM_KWARGS="{\"config_format\": \"hf\", \"tokenizer\": \"$VIEW\", \"tokenizer_mode\": \"mistral\", \"max_model_len\": $MAX_MODEL_LEN, \"max_num_seqs\": 1, \"enable_prefix_caching\": false$spec_kwargs, \"additional_config\": $TT_CONFIG}"
 serve=(vllm serve "$VIEW" --config-format hf --tokenizer "$VIEW" --tokenizer-mode mistral
     --max-model-len "$MAX_MODEL_LEN" --max-num-seqs "$max_num_seqs" --no-enable-prefix-caching "${spec_args[@]}"
+    "${gen_args[@]}"
     --reasoning-parser mistral --tool-call-parser mistral --enable-auto-tool-choice "${host_args[@]}"
     --additional-config "$TT_CONFIG")
 
-summary="nc95 vLLM launch: max_num_seqs $max_num_seqs, max_model_len $MAX_MODEL_LEN, MTP $([[ $mtp == 1 ]] && echo "K=$NC95_SPEC_DEPTH" || echo off), min_p $NC95_VLLM_MIN_P (every model-sampled row; per-request min_p is refused by vLLM under speculation), prefill segment ${NC95_PREFILL_SEG:-the model rule (free DRAM at open; logged)}; v1 limitation: penalties / logprobs / top_p<1 / top_k requests decode without MTP, and at max_num_seqs 2 slow the other request's steps too"
+summary="nc95 vLLM launch: max_num_seqs $max_num_seqs, max_model_len $MAX_MODEL_LEN, MTP $([[ $mtp == 1 ]] && echo "K=$NC95_SPEC_DEPTH" || echo off), sampling defaults: $DEFAULTS (the view's generation_config.json; per-request values win, min_p included), prefill segment ${NC95_PREFILL_SEG:-the model rule (free DRAM at open; logged)}; v1 limitation: penalties / logprobs / top_p<1 / top_k requests decode without MTP, and at max_num_seqs 2 slow the other request's steps too"
 case "$mode" in
     env)
         echo "$summary"

@@ -39,9 +39,11 @@ class VerifyOutput:
     argmax_ids: torch.Tensor
 
 
-def tt_params(temperature, seed):
+def tt_params(temperature, seed, min_p):
+    """the plugin's TTMinPSamplingParams row (device_min_p)"""
     return SimpleNamespace(temperature=[temperature], top_k=[core.VOCAB], top_p=[1.0], presence_penalty=[0.0],
-                           frequency_penalty=[0.0], repetition_penalty=[1.0], seed=[seed], enable_log_probs=[False])
+                           frequency_penalty=[0.0], repetition_penalty=[1.0], seed=[seed], enable_log_probs=[False],
+                           min_p=[min_p])
 
 
 def serve_one(m, prompt, n_new, sp, k):
@@ -86,7 +88,8 @@ def serve_one(m, prompt, n_new, sp, k):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", required=True)
-    ap.add_argument("--blocks", type=int, nargs="*", default=[3], help="must include a DSA block (3: DSA + MoE)")
+    ap.add_argument("--blocks", type=int, nargs="*", default=[2, 3],
+                    help="must include a GDP block and a DSA block (2: GDP; 3: DSA + MoE)")
     ap.add_argument("--prompt-len", type=int, default=40)
     ap.add_argument("--new", type=int, default=7)
     ap.add_argument("--max-ctx", type=int, default=1024)
@@ -107,10 +110,12 @@ def main():
         m = NC95Device(mesh, max_ctx=a.max_ctx, blocks=a.blocks, load_mtp=True, load_head=True, lanes=1)
         be = NC95DeviceBackend(m, 1, a.depth, True, seg=None, open_serving=False)
         ad = core.NC95VLLMAdapter(be, lanes=1, depth=a.depth, speculative=True, max_model_len=a.max_ctx - core.HEADROOM)
-        for name, temp, seed in (("greedy", 0.0, -1), ("sampled", 1.0, 4242)):
-            got, kinds = serve_one(ad, prompt, a.new, tt_params(temp, seed), a.depth)
+        # sampled at the default min_p 0.005 and at a request's own min_p 0 (per-row min_p reaches the sampler)
+        for name, temp, seed, min_p in (("greedy", 0.0, -1, 0.005), ("sampled", 1.0, 4242, 0.005),
+                                        ("sampled_min_p0", 1.0, 4242, 0.0)):
+            got, kinds = serve_one(ad, prompt, a.new, tt_params(temp, seed, min_p), a.depth)
             # the bench's loop on the same decoder and state
-            prm = S.GREEDY if temp == 0 else S.SamplingParams(temperature=1.0, min_p=ad.min_p, seed=seed)
+            prm = S.GREEDY if temp == 0 else S.SamplingParams(temperature=1.0, min_p=min_p, seed=seed)
             st, d = be.states[0], be.one[0]
             m.reset_state(st)
             d._dev_next = None

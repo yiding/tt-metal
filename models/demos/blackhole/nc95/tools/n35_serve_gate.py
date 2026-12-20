@@ -8,14 +8,23 @@
            sampled gen (same draws: the device keys them by (seed, position)), streamed: decode tok/s per request;
   chat     sampled chat completions (reasoning_effort low / high), streamed: TTFT and inter-token gaps, reasoning split;
   ttft     ctx1k / ctx8k / ctx32k prompts, 2 output tokens, streamed: time to the first token (each twice);
-  pairs    (--concurrency 2) the prompts two at a time: per-request ids (greedy) and aggregate tok/s (sampled).
+  pairs    (--concurrency 2) the prompts two at a time: per-request ids (greedy) and aggregate tok/s (sampled), and
+           "mixed_min_p": each pair's first request at the defaults, the second at min_p 0, concurrently, ids vs refs;
+  defaults the server log's "Default vLLM sampling parameters have been overridden" line (--server-log) carries exactly
+           the view's generation_config.json: temperature 1.0, top_p 1.0, min_p 0.005;
+  minp     per prompt: a request with no sampling fields (seed only) = the seeded reference at temperature 1.0 /
+           top_p 1.0 / min_p 0.005; the same with min_p 0.005 sent explicitly is accepted (no 400 with MTP on) and
+           gives the same ids; min_p 0 sent explicitly = the min_p 0 reference (--ref-min-p0) and differs from the
+           default for some prompt (else the check reports it as inconclusive).
 
     python tools/n35_serve_gate.py --url http://127.0.0.1:8251 --prompts .../bench_prompts.json --out gate.json \
         [--ref ref_b1.json] [--concurrency 2]
 """
 
 import argparse
+import ast
 import json
+import re
 import threading
 import time
 import urllib.error
@@ -99,9 +108,15 @@ def stream_stats(ev, key):
     return out
 
 
-def completion(url, model, p, max_new, temperature, seed=None, stream=False):
-    body = {"model": model, "prompt": p["tokens"], "max_tokens": max_new, "temperature": temperature, "top_p": 1.0,
-            "return_token_ids": True}
+DEFAULTS = {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005}  # the view's generation_config.json (model card)
+
+
+def completion(url, model, p, max_new, temperature, seed=None, stream=False, fields=None):
+    """temperature None: no sampling fields at all (the server's defaults apply); fields: extra request fields"""
+    body = {"model": model, "prompt": p["tokens"], "max_tokens": max_new, "return_token_ids": True}
+    if temperature is not None:
+        body.update({"temperature": temperature, "top_p": 1.0})
+    body.update(fields or {})
     if seed is not None:
         body["seed"] = seed
     if stream:
@@ -120,13 +135,15 @@ def completion(url, model, p, max_new, temperature, seed=None, stream=False):
             "usage": r.get("usage")}
 
 
-def ref_gens(path, arm, greedy):
-    """{prompt id: gen} from an n23_bench JSON (B=1 items, else the B=2 seqs)"""
+def ref_gens(path, arm, greedy, min_p=None):
+    """{prompt id: gen} from an n23_bench / n35_refs JSON (B=1 items, else the B=2 seqs); min_p: the run's must match"""
     if not path:
         return {}
     d = json.load(open(path))
     if bool(d["args"].get("greedy")) != greedy:
-        return {}
+        raise SystemExit(f"{path}: greedy {d['args'].get('greedy')}, wanted {greedy}")
+    if min_p is not None and abs(float(d["args"].get("min_p", 0.005)) - min_p) > 1e-12:
+        raise SystemExit(f"{path}: min_p {d['args'].get('min_p')}, wanted {min_p}")
     if d.get("b1"):
         return {i["id"]: i["gen"] for i in d["b1"]["items"] if i["arm"] == arm and i["rep"] == 0}
     return {k: v["gen"] for k, v in d["b2"][arm]["seqs"].items()}
@@ -158,16 +175,19 @@ def main():
     ap.add_argument("--max-new", type=int, default=0, help="0 = the prompt's max_new")
     ap.add_argument("--seed", type=int, default=20261219)
     ap.add_argument("--ref-greedy", help="n23_bench --greedy JSON (same max_ctx / seg / prompts)")
-    ap.add_argument("--ref-sampled", help="n23_bench sampled JSON")
+    ap.add_argument("--ref-sampled", help="n23_bench sampled JSON (min_p 0.005)")
+    ap.add_argument("--ref-min-p0", help="n35_refs sampled JSON at min_p 0")
+    ap.add_argument("--server-log", help="the server's log (defaults check)")
     ap.add_argument("--arm", default="d2")
     ap.add_argument("--concurrency", type=int, default=1)
     ap.add_argument("--health-timeout", type=int, default=3600)
-    ap.add_argument("--checks", nargs="*", default=["greedy", "sampled", "chat", "ttft", "pairs"])
+    ap.add_argument("--checks", nargs="*", default=["defaults", "greedy", "sampled", "minp", "chat", "ttft", "pairs"])
     a = ap.parse_args()
     P = {p["id"]: p for p in json.load(open(a.prompts))}
     out = {"args": vars(a), "health_s": wait_health(a.url, a.health_timeout), "checks": {}}
     print("healthy after", round(out["health_s"], 1), "s", flush=True)
-    rg, rs = ref_gens(a.ref_greedy, a.arm, True), ref_gens(a.ref_sampled, a.arm, False)
+    rg, rs = ref_gens(a.ref_greedy, a.arm, True), ref_gens(a.ref_sampled, a.arm, False, DEFAULTS["min_p"])
+    r0 = ref_gens(a.ref_min_p0, a.arm, False, 0.0)
     n_of = {i: a.max_new or P[i]["max_new"] for i in P}
     ok_all = True
 
@@ -203,6 +223,48 @@ def main():
         out["checks"]["sampled"] = {"items": res, "decode_tok_s": tok / sec if sec else None}
         print("sampled decode tok/s", out["checks"]["sampled"]["decode_tok_s"], flush=True)
         save()
+    if "defaults" in a.checks:
+        line = None
+        if a.server_log:
+            with open(a.server_log, errors="replace") as f:
+                hits = [ln for ln in f if "sampling parameters have been overridden" in ln]
+            line = hits[-1].strip() if hits else None
+        got = None
+        if line:
+            m = re.search(r"`(\{[^`]*\})`", line)
+            got = ast.literal_eval(m.group(1)) if m else None
+        ok = got == DEFAULTS
+        out["checks"]["defaults"] = {"ok": ok, "line": line, "values": got, "want": DEFAULTS}
+        ok_all &= ok
+        print("defaults", out["checks"]["defaults"], flush=True)
+        save()
+    if "minp" in a.checks:
+        res, differs = {}, []
+        for i in a.ids:
+            sd = seed_for(a.seed, i, 0)
+            dflt = completion(a.url, a.model, P[i], n_of[i], None, seed=sd)  # no sampling fields: the defaults
+            expl = completion(a.url, a.model, P[i], n_of[i], 1.0, seed=sd, fields={"min_p": 0.005})
+            zero = completion(a.url, a.model, P[i], n_of[i], 1.0, seed=sd, fields={"min_p": 0.0})
+            r = {"default": {k: v for k, v in dflt.items() if k != "ids"},
+                 "explicit_0.005": {k: v for k, v in expl.items() if k != "ids"},
+                 "min_p_0": {k: v for k, v in zero.items() if k != "ids"}}
+            ok = not any("error" in x for x in (dflt, expl, zero))
+            if ok:
+                r["default_matches_ref"] = strip_eos(dflt["ids"]) == strip_eos(rs[i][: n_of[i]]) if i in rs else None
+                r["explicit_matches_default"] = strip_eos(expl["ids"]) == strip_eos(dflt["ids"])
+                r["min_p_0_matches_ref"] = strip_eos(zero["ids"]) == strip_eos(r0[i][: n_of[i]]) if i in r0 else None
+                r["min_p_0_differs"] = strip_eos(zero["ids"]) != strip_eos(dflt["ids"])
+                differs.append(r["min_p_0_differs"])
+                ok = (r["default_matches_ref"] is not False and r["explicit_matches_default"]
+                      and r["min_p_0_matches_ref"] is not False)
+            r["ok"] = ok
+            res[i] = r
+            ok_all &= ok
+            print("minp", i, r, flush=True)
+        out["checks"]["minp"] = {"items": res, "min_p_0_differs_somewhere": any(differs),
+                                 "verdict": "honoured" if any(differs) else "inconclusive (no prompt diverged)"}
+        print("minp", out["checks"]["minp"]["verdict"], flush=True)
+        save()
     if "chat" in a.checks:
         res = {}
         for effort in ("low", "high"):
@@ -216,7 +278,8 @@ def main():
                 ok_all = False
                 continue
             s = stream_stats(r["events"], "chat")
-            text = "".join((c["choices"][0].get("delta", {}).get("content") or "") for _, c in r["events"] if c.get("choices"))
+            text = "".join((c["choices"][0].get("delta", {}).get("content") or "")
+                           for _, c in r["events"] if c.get("choices"))
             reason = "".join((c["choices"][0].get("delta", {}).get("reasoning_content")
                               or c["choices"][0].get("delta", {}).get("reasoning") or "")
                              for _, c in r["events"] if c.get("choices"))
@@ -250,16 +313,25 @@ def main():
         res = {}
         ids = a.ids
         pairs = [ids[j : j + 2] for j in range(0, len(ids), 2)]
-        for kind, temp in (("greedy", 0.0), ("sampled", 1.0)):
+        for kind, temp in (("greedy", 0.0), ("sampled", 1.0), ("mixed_min_p", None)):
             agg_tok = agg_s = 0.0
             items = {}
             for pr in pairs:
-                fns = [lambda i=i: completion(a.url, a.model, P[i], n_of[i], temp,
-                                              seed=None if temp == 0 else seed_for(a.seed, i, 0), stream=True)
-                       for i in pr]
+                if kind == "mixed_min_p":  # first: the defaults (no sampling fields); second: min_p 0
+                    fns = [lambda i=i, j=j: completion(a.url, a.model, P[i], n_of[i], None if j == 0 else 1.0,
+                                                       seed=seed_for(a.seed, i, 0), stream=True,
+                                                       fields=None if j == 0 else {"min_p": 0.0})
+                           for j, i in enumerate(pr)]
+                else:
+                    fns = [lambda i=i: completion(a.url, a.model, P[i], n_of[i], temp,
+                                                  seed=None if temp == 0 else seed_for(a.seed, i, 0), stream=True)
+                           for i in pr]
                 rr, wall = run_parallel(fns)
-                for i, r in zip(pr, rr):
-                    ref = (rg if temp == 0 else rs).get(i)
+                for j, (i, r) in enumerate(zip(pr, rr)):
+                    if kind == "mixed_min_p":
+                        ref = (rs if j == 0 else r0).get(i)
+                    else:
+                        ref = (rg if temp == 0 else rs).get(i)
                     if "error" not in r and ref is not None:
                         r["ref_match"] = strip_eos(r["ids"]) == strip_eos(ref[: n_of[i]])
                     ok_all &= "error" not in r and r.get("ref_match", True)

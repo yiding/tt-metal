@@ -38,8 +38,11 @@ Lanes (B = --max-num-seqs, 1 or 2). A row's lane is chosen at its prefill (empty
          request is slow, and at B = 2 it also turns every step of the other lane into an ordinary decode (the plugin's
          rule 2), so that lane advances one committed token per step from its queue (one device step per queue
          refill).
-min_p. vLLM 0.31 refuses a per-request min_p on a speculative launch, so the device-sampled rows take NC95_VLLM_MIN_P
-(default 0.005, the model card's recommendation) from :func:`min_p_source`, the only place that reads it.
+Sampling defaults. The view's generation_config.json (write_view) carries the model card's recommendation, temperature
+1.0 / top_p 1.0 / min_p 0.005 (:func:`generation_defaults`; NC95_VLLM_TEMPERATURE / _TOP_P / _MIN_P write other
+defaults), and vLLM fills a request's unset fields from it (--generation-config auto); a request's own values win. min_p
+is per row: the class declares device_min_p, so the plugin admits it with MTP on and hands it over in the rows'
+TTMinPSamplingParams; the device sampler applies it per lane.
 """
 
 from __future__ import annotations
@@ -68,8 +71,9 @@ MAX_LANES = 2
 LANE_MAX_CTX = 131072  # tt/model.LANE_MAX_CTX
 MAX_CTX = 262144
 HEADROOM = 64  # device rows past vLLM's max_model_len: the queue (< 2R) + one step's R rows + slack
-MIN_P_ENV = "NC95_VLLM_MIN_P"
-DEFAULT_MIN_P = 0.005
+# the model card's recommended sampling (README): the view's generation_config.json defaults; env overrides per field
+GENERATION_DEFAULTS = {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005}
+GENERATION_ENV = {"temperature": "NC95_VLLM_TEMPERATURE", "top_p": "NC95_VLLM_TOP_P", "min_p": "NC95_VLLM_MIN_P"}
 SEED_NONE = -1  # the plugin's SEED_NONE_SENTINEL
 MULTIMODAL_KWARGS = ("pixel_values", "image_grid_thw", "mm_inputs", "mm_kwargs", "multi_modal_kwargs", "images")
 
@@ -79,6 +83,8 @@ BASE_CAPABILITIES = {
     "supports_prefix_caching": False,  # N34: model-side reuse; vLLM's prefix cache stays off
     "supports_async_decode": False,  # host tokens are authoritative on every step
     "supports_sample_on_device": True,  # greedy and device-sampled rows return ids
+    # the device sampler applies each row's min_p (TTMinPSamplingParams; plugin q38fn/nc95-plugin)
+    "device_min_p": True,
     # no "max_device_top_k": declaring it would send every sampled row with top_k unset to the host sampler; a top_k
     # row instead reaches the model, which samples it with its own host fallback (exact law)
     "supports_device_penalties": False,  # every penalty samples on vLLM's host sampler (plain lane, logits)
@@ -96,21 +102,24 @@ class NC95VLLMError(ValueError):
 
 
 # ------------------------------------------------------------------------------------------------ launch settings
-def min_p_source(environ: Mapping[str, str] | None = None) -> float:
-    """The min_p of every row the model samples (device rows and the model's own host fallback): NC95_VLLM_MIN_P,
-    default 0.005. The only reader of the setting (the coordinator's option (b), a per-request value, replaces this
-    function's body)."""
+def generation_defaults(environ: Mapping[str, str] | None = None) -> dict[str, float]:
+    """The sampling defaults written to the view's generation_config.json: GENERATION_DEFAULTS, each overridable by
+    its GENERATION_ENV variable (temperature >= 0, top_p in (0, 1], min_p in [0, 1))."""
     environ = os.environ if environ is None else environ
-    raw = environ.get(MIN_P_ENV, "").strip()
-    if not raw:
-        return DEFAULT_MIN_P
-    try:
-        value = float(raw)
-    except ValueError as error:
-        raise NC95VLLMError(f"{MIN_P_ENV} must be a number in [0, 1), got {raw!r}") from error
-    if not (0.0 <= value < 1.0) or math.isnan(value):
-        raise NC95VLLMError(f"{MIN_P_ENV} must be in [0, 1), got {value}")
-    return value
+    out = dict(GENERATION_DEFAULTS)
+    for name, env in GENERATION_ENV.items():
+        raw = environ.get(env, "").strip()
+        if not raw:
+            continue
+        try:
+            value = float(raw)
+        except ValueError as error:
+            raise NC95VLLMError(f"{env} must be a number, got {raw!r}") from error
+        ok = {"temperature": value >= 0.0, "top_p": 0.0 < value <= 1.0, "min_p": 0.0 <= value < 1.0}[name]
+        if not ok or math.isnan(value):
+            raise NC95VLLMError(f"{env} {value} is out of range for {name}")
+        out[name] = value
+    return out
 
 
 def spec_depth(environ: Mapping[str, str] | None = None) -> int:
@@ -205,8 +214,9 @@ def row_seed(sampling_params: Any, row: int) -> int | None:
     return int(seed) & ((1 << 64) - 1)
 
 
-def row_sampling(sampling_params: Any, row: int, seed: int, min_p: float, vocab: int = VOCAB) -> RowSampling:
-    """The plugin's TTSamplingParams row -> how the model serves it. sampling_params None: a host-sampled step."""
+def row_sampling(sampling_params: Any, row: int, seed: int, vocab: int = VOCAB) -> RowSampling:
+    """The plugin's TTMinPSamplingParams row -> how the model serves it (min_p per row: device_min_p).
+    sampling_params None: a host-sampled step."""
     if sampling_params is None:
         return RowSampling("vllm_host")
     penalties = (
@@ -223,6 +233,10 @@ def row_sampling(sampling_params: Any, row: int, seed: int, min_p: float, vocab:
     temperature = float(_cell(sampling_params.temperature, row, 0.0))
     top_k = int(_cell(sampling_params.top_k, row, 0))
     top_p = float(_cell(sampling_params.top_p, row, 1.0))
+    if not hasattr(sampling_params, "min_p"):
+        raise NC95VLLMError("device-routed rows without min_p: the class declares device_min_p, so the plugin must "
+                            "hand over TTMinPSamplingParams (plugin older than q38fn/nc95-plugin's min_p change?)")
+    min_p = float(_cell(sampling_params.min_p, row, 0.0))
     if top_k <= 0 or top_k >= vocab:
         top_k = 0
     if temperature <= 0.0 or top_k == 1:
@@ -395,7 +409,7 @@ class NC95VLLMAdapter:
     decode_input_update_contract = 1
 
     def __init__(self, backend: Any, *, lanes: int, depth: int, speculative: bool, max_model_len: int,
-                 min_p: float | None = None, vocab: int = VOCAB, vllm_config: Any = None, prefix: str = "") -> None:
+                 vocab: int = VOCAB, vllm_config: Any = None, prefix: str = "") -> None:
         # vllm_config / prefix: vLLM's registry admits a class only when __init__ takes vllm_config
         if not 1 <= lanes <= MAX_LANES:
             raise NC95VLLMError(f"nc95 serves 1 or 2 lanes, got {lanes}")
@@ -407,7 +421,6 @@ class NC95VLLMAdapter:
         self.R = depth + 1
         self.speculative = speculative
         self.max_model_len = max_model_len
-        self.min_p = min_p_source() if min_p is None else min_p
         self.vocab = vocab
         self.model_capabilities = dict(type(self).model_capabilities)
         self.slot_lane: list[int | None] = [None] * lanes
@@ -459,8 +472,8 @@ class NC95VLLMAdapter:
 
     def startup_summary(self) -> str:
         return (f"nc95 vLLM: lanes {self.n_lanes}, MTP {'K=' + str(self.k) if self.speculative else 'off'}, "
-                f"max_model_len {self.max_model_len}, min_p {self.min_p} ({MIN_P_ENV}; applies to every row the model "
-                f"samples; vLLM refuses a per-request min_p on a speculative launch), "
+                f"max_model_len {self.max_model_len}, sampling defaults {generation_defaults()} (the view's "
+                "generation_config.json; a request's own values win; min_p per request), "
                 f"prefill seg {getattr(self.backend, 'seg', None)}. "
                 "v1 limitation: requests vLLM samples on the host (penalties, logprobs) and the model's host fallback "
                 "(top_p < 1, top_k) decode one token per step without MTP; at B=2 a host-sampled request also turns "
@@ -534,7 +547,7 @@ class NC95VLLMAdapter:
             prompt = [int(t) for t in tokens[r, : ends[r]].tolist()]
             api_seed = row_seed(sampling_params, r)
             seed = api_seed if api_seed is not None else secrets.randbits(63)
-            rs = row_sampling(sampling_params, r, seed, self.min_p, self.vocab)
+            rs = row_sampling(sampling_params, r, seed, self.vocab)
             mode = "spec" if self.speculative and rs.speculates else "plain"
             lane = self._free_lane()
             req = LaneRequest(lane=lane, slot=slot, prompt=prompt, mode=mode, kind=rs.kind, params=rs.params,
@@ -614,7 +627,7 @@ class NC95VLLMAdapter:
                 if req.seed is None:  # admitted by a host-sampled prefill
                     req.seed = row_seed(sampling_params, r)
                     req.seed = secrets.randbits(63) if req.seed is None else req.seed
-                row_kind[r] = row_sampling(sampling_params, r, req.seed, self.min_p, self.vocab)
+                row_kind[r] = row_sampling(sampling_params, r, req.seed, self.vocab)
             if req.mode == "spec" and row_kind[r].kind not in ("greedy", "device", "vllm_host"):
                 raise NC95VLLMError(f"row {r}: a speculating request's row became {row_kind[r].kind}")
             if req.mode == "plain" and drafts[r]:
@@ -779,8 +792,11 @@ def write_view(checkpoint: str, root: str) -> str:
     with open(os.path.join(checkpoint, "params.json")) as f:
         config = hf_config_dict(json.load(f))
     text = json.dumps(config, indent=1, sort_keys=True) + "\n"
-    names = sorted(n for n in os.listdir(checkpoint) if n not in ("config.json", "params.json"))
-    key = hashlib.sha256("\n".join([checkpoint, text, *names]).encode()).hexdigest()[:16]
+    gen = json.dumps({"bos_token_id": config["bos_token_id"], "eos_token_id": config["eos_token_id"],
+                      **generation_defaults()}, indent=1, sort_keys=True) + "\n"
+    own = ("config.json", "params.json", "generation_config.json")
+    names = sorted(n for n in os.listdir(checkpoint) if n not in own)
+    key = hashlib.sha256("\n".join([checkpoint, text, gen, *names]).encode()).hexdigest()[:16]
     view = os.path.join(root, f"{os.path.basename(checkpoint)}-{key}")
     if os.path.exists(os.path.join(view, "config.json")):
         return view
@@ -790,6 +806,8 @@ def write_view(checkpoint: str, root: str) -> str:
         os.symlink(os.path.join(checkpoint, n), os.path.join(tmp, n))
     with open(os.path.join(tmp, "config.json"), "w") as f:
         f.write(text)
+    with open(os.path.join(tmp, "generation_config.json"), "w") as f:
+        f.write(gen)
     os.chmod(tmp, 0o755)
     try:
         os.rename(tmp, view)
@@ -805,7 +823,7 @@ if __name__ == "__main__":
 
     if len(sys.argv) == 4 and sys.argv[1] == "view":
         print(write_view(sys.argv[2], sys.argv[3]))
-    elif len(sys.argv) == 2 and sys.argv[1] == "min-p":
-        print(min_p_source())
+    elif len(sys.argv) == 2 and sys.argv[1] == "defaults":
+        print(" ".join(f"{k} {v}" for k, v in generation_defaults().items()))
     else:
-        raise SystemExit("usage: nc95_vllm_core.py view CHECKPOINT ROOT | min-p")
+        raise SystemExit("usage: nc95_vllm_core.py view CHECKPOINT ROOT | defaults")

@@ -90,6 +90,7 @@ class FakeDevice:
         self.log = []  # ("spec", lanes) / ("plain", lane) / ("prefill", lane)
         self.point_mass = 0  # steps whose drafts were not the device's own
         self.own = [None] * lanes
+        self.min_p = []  # (lane, min_p) of every device-sampled params seen
 
     def _next(self, lane, hist):
         return truth(hist, self.seed[lane], self.eos_every)
@@ -110,6 +111,8 @@ class FakeDevice:
 
     def prefill(self, lane, prompt, params, spec, logits):
         self.log.append(("prefill", lane))
+        if params is not None and not params.greedy:
+            self.min_p.append((lane, params.min_p))
         self.seed[lane] = self._seed(params)
         self.hist[lane] = list(prompt)
         t0 = self._next(lane, self.hist[lane])
@@ -131,6 +134,8 @@ class FakeDevice:
                 self.point_mass += 1
             if params is not None:
                 assert params.device_ok and self._seed(params) == self.seed[lane]
+                if not params.greedy:
+                    self.min_p.append((lane, params.min_p))
             em = []
             for j in range(self.k + 1):
                 t = self._next(lane, h + em)
@@ -173,6 +178,7 @@ class Req:
     top_p: float = 1.0
     top_k: int = 0
     seed: int | None = None
+    min_p: float = 0.005  # the view's generation_config.json default
     penalty: float = 0.0
     logprobs: bool = False
     stop_ids: tuple = ()
@@ -212,7 +218,7 @@ class FakeRunner:
                                top_p=col(lambda r: r.top_p), presence_penalty=col(lambda r: 0.0),
                                frequency_penalty=col(lambda r: 0.0), repetition_penalty=col(lambda r: 1.0),
                                seed=col(lambda r: -1 if r.seed is None else r.seed),
-                               enable_log_probs=col(lambda r: False))
+                               enable_log_probs=col(lambda r: False), min_p=col(lambda r: r.min_p))
 
     def _commit(self, slot, toks, propose_rows):
         req = self.slots[slot]
@@ -336,9 +342,9 @@ class FakeRunner:
         raise AssertionError("runner did not finish")
 
 
-def make(lanes=1, spec=True, eos_every=0, min_p=0.005, accept=0.7):
+def make(lanes=1, spec=True, eos_every=0, accept=0.7):
     dev = FakeDevice(lanes, eos_every=eos_every, accept=accept)
-    m = core.NC95VLLMAdapter(dev, lanes=lanes, depth=K, speculative=spec, max_model_len=4096, min_p=min_p, vocab=V)
+    m = core.NC95VLLMAdapter(dev, lanes=lanes, depth=K, speculative=spec, max_model_len=4096, vocab=V)
     return m, dev
 
 
@@ -362,34 +368,43 @@ def prompt(i, n=20):
 
 
 # ------------------------------------------------------------------------------------------------ settings
-def test_min_p_source(monkeypatch):
-    monkeypatch.delenv(core.MIN_P_ENV, raising=False)
-    assert core.min_p_source() == 0.005
-    assert core.min_p_source({core.MIN_P_ENV: "0.02"}) == 0.02
-    assert core.min_p_source({core.MIN_P_ENV: "0"}) == 0.0
-    for bad in ("1", "-0.1", "x", "nan"):
+def test_generation_defaults():
+    assert core.generation_defaults({}) == {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005}  # the model card's
+    env = core.GENERATION_ENV
+    assert core.generation_defaults({env["min_p"]: "0.02"})["min_p"] == 0.02
+    assert core.generation_defaults({env["min_p"]: "0", env["top_p"]: "0.95", env["temperature"]: "0.7"}) == {
+        "temperature": 0.7, "top_p": 0.95, "min_p": 0.0}
+    for name, bad in (("min_p", "1"), ("min_p", "-0.1"), ("min_p", "x"), ("min_p", "nan"), ("top_p", "0"),
+                      ("temperature", "-1")):
         with pytest.raises(core.NC95VLLMError):
-            core.min_p_source({core.MIN_P_ENV: bad})
+            core.generation_defaults({env[name]: bad})
 
 
 def test_row_sampling():
     def sp(**kw):
         base = dict(temperature=[1.0], top_k=[V], top_p=[1.0], presence_penalty=[0.0], frequency_penalty=[0.0],
-                    repetition_penalty=[1.0], seed=[-1], enable_log_probs=[False])
+                    repetition_penalty=[1.0], seed=[-1], enable_log_probs=[False], min_p=[0.005])
         base.update({k: [v] for k, v in kw.items()})
         return SimpleNamespace(**base)
 
-    r = core.row_sampling(sp(), 0, 7, 0.005, V)
+    r = core.row_sampling(sp(), 0, 7, V)
     assert r.kind == "device" and r.params.min_p == 0.005 and r.params.seed == 7 and r.params.top_k == 0 and r.speculates
-    assert core.row_sampling(sp(temperature=0.0), 0, 7, 0.005, V).params is GREEDY
-    assert core.row_sampling(sp(top_k=1, top_p=0.0), 0, 7, 0.005, V).kind == "greedy"
-    assert core.row_sampling(sp(top_p=0.9), 0, 7, 0.005, V).kind == "model_host"
-    assert core.row_sampling(sp(top_k=40), 0, 7, 0.005, V).kind == "model_host"
-    assert core.row_sampling(sp(temperature=0.01), 0, 7, 0.005, V).kind == "model_host"
-    assert core.row_sampling(None, 0, 7, 0.005, V).kind == "vllm_host"
+    assert core.row_sampling(sp(min_p=0.0), 0, 7, V).params.min_p == 0.0  # the request's own min_p, per row
+    assert core.row_sampling(sp(min_p=0.1), 0, 7, V).params.min_p == 0.1
+    assert core.row_sampling(sp(top_p=0.9, min_p=0.05), 0, 7, V).params.min_p == 0.05  # host fallback too
+    assert core.row_sampling(sp(temperature=0.0), 0, 7, V).params is GREEDY
+    assert core.row_sampling(sp(top_k=1, top_p=0.0), 0, 7, V).kind == "greedy"
+    assert core.row_sampling(sp(top_p=0.9), 0, 7, V).kind == "model_host"
+    assert core.row_sampling(sp(top_k=40), 0, 7, V).kind == "model_host"
+    assert core.row_sampling(sp(temperature=0.01), 0, 7, V).kind == "model_host"
+    assert core.row_sampling(None, 0, 7, V).kind == "vllm_host"
     for bad in (dict(presence_penalty=0.5), dict(repetition_penalty=1.1), dict(enable_log_probs=True)):
         with pytest.raises(core.NC95VLLMError):
-            core.row_sampling(sp(**bad), 0, 7, 0.005, V)
+            core.row_sampling(sp(**bad), 0, 7, V)
+    no_min_p = sp()
+    del no_min_p.min_p  # a plugin without device_min_p support: refused, not silently min_p 0
+    with pytest.raises(core.NC95VLLMError, match="min_p"):
+        core.row_sampling(no_min_p, 0, 7, V)
     assert core.row_seed(sp(seed=-1), 0) is None and core.row_seed(sp(seed=42), 0) == 42
 
 
@@ -419,7 +434,9 @@ def test_capabilities():
     assert caps["spec_requirements"] == ["device_propose", "hidden_feed", "checkpoint_mtp"]
 
 
-def test_hf_config_and_view(tmp_path):
+def test_hf_config_and_view(tmp_path, monkeypatch):
+    for env in core.GENERATION_ENV.values():
+        monkeypatch.delenv(env, raising=False)
     params = {"dim": 3072, "n_layers": 72, "head_dim": 256, "hidden_dim": 12288, "n_heads": 16, "n_kv_heads": 1,
               "vocab_size": 262144, "max_position_embeddings": 1048576, "norm_eps": 1e-5, "rope_theta": 10000.0,
               "tied_embeddings": False, "mtp": {"n_layers": 1, "depth": 3}}
@@ -434,7 +451,12 @@ def test_hf_config_and_view(tmp_path):
     assert json.load(open(os.path.join(v1, "config.json"))) == cfg
     assert os.path.islink(os.path.join(v1, "tekken.json"))
     assert not os.path.exists(os.path.join(v1, "params.json"))  # vLLM's tokenizer loader would parse it (and fail)
+    assert json.load(open(os.path.join(v1, "generation_config.json"))) == {
+        "bos_token_id": 1, "eos_token_id": 2, "temperature": 1.0, "top_p": 1.0, "min_p": 0.005}
     assert core.write_view(str(ck), str(tmp_path / "views")) == v1
+    monkeypatch.setenv(core.GENERATION_ENV["min_p"], "0.01")  # other defaults: another view
+    v2 = core.write_view(str(ck), str(tmp_path / "views"))
+    assert v2 != v1 and json.load(open(os.path.join(v2, "generation_config.json")))["min_p"] == 0.01
     real = "/data/models/NemoChonk-Nano-95B-A7B-Preview/params.json"
     if os.path.exists(real):
         c = core.hf_config_dict(json.load(open(real)))
@@ -621,6 +643,24 @@ def test_b2_two_spec_lanes_and_remap():
         assert out[r.rid] == expected(r), r.rid
     assert any(e == ("spec", (0, 1)) for e in dev.log)  # the B-lane step ran
     assert dev.point_mass == 0
+
+
+def test_b2_two_requests_with_different_min_p():
+    """per-request min_p: each lane's device params carry its own request's min_p on every step"""
+    m, dev = make(lanes=2)
+    runner = FakeRunner(m, 2)
+    reqs = [Req("a", prompt(1), max_tokens=40, temperature=1.0, seed=11, min_p=0.005),
+            Req("b", prompt(2), max_tokens=40, temperature=1.0, seed=13, min_p=0.0)]
+    for r in reqs:
+        runner.add(r)
+    out = runner.run()
+    for r in reqs:
+        assert out[r.rid] == expected(r), r.rid
+    assert any(e == ("spec", (0, 1)) for e in dev.log)  # both lanes in one device step
+    seen = {}
+    for lane, mp in dev.min_p:
+        seen.setdefault(lane, set()).add(mp)
+    assert seen == {0: {0.005}, 1: {0.0}}, seen
 
 
 def test_b2_slot_remap():

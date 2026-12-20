@@ -158,7 +158,7 @@ def main():
     ap.add_argument("--max-new", type=int, default=0, help="0 = the prompt's max_new")
     ap.add_argument("--max-ctx", type=int, default=0, help="0 = longest prompt + max_new, rounded up to 1024")
     ap.add_argument("--seg", type=int, default=2048)
-    ap.add_argument("--trace-mb", type=int, default=384)
+    ap.add_argument("--trace-mb", type=int, default=R.TRACE_MB, help="trace region MB (default: the model default, NC95_TRACE_MB)")
     a = ap.parse_args()
     P = {p["id"]: p for p in json.load(open(a.prompts))}
     prompts = [P[i] for i in a.order]

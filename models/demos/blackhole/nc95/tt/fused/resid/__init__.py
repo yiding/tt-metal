@@ -28,6 +28,9 @@ READER, COMPUTE, WRITER, PROBE = (f"{KDIR}/{n}.cpp" for n in ("reader", "compute
 BF16, FP32 = ttnn.bfloat16, ttnn.float32
 MAX_ROWS = 16
 CORES = int(os.environ.get("NC95_RESID_CORES", "32"))  # card: 32 fastest of 12/24/32/48/96 (N6a)
+# N41: the element-wise SFPU ops over the live rows only (kernels/live_rows.h; the decode / verify forms here and the
+# fused LayerNorm, tt/fused/ln). Live rows bitwise the whole-tile ops; tile padding rows keep their inputs. 0 = whole tiles.
+LIVE_ROWS = os.environ.get("NC95_RESID_LIVE_ROWS", "1") != "0"
 _NOC = {}
 
 
@@ -184,6 +187,8 @@ def run(S, *, y=None, ret=None, wr=None, reads=(), cores: int | None = None, sha
         w_rt.append((c, [sn_t.buffer_address(), out_t[0].buffer_address(), out_t[1].buffer_address(), i * K, i, 0, 1,
                          *nocs, *sh_rt]))
     defs = [("RESID_NS", str(NS)), ("RESID_YP", str(YP)), ("RESID_ROWS", str(rows))]  # N17: row-invariant sums
+    if LIVE_ROWS:
+        defs.append(("RESID_LIVE", "1"))  # N41 (rows <= MAX_ROWS = 16 here)
     if SP > 1:
         defs.append(("RESID_SP", str(SP)))
     if s_rm:

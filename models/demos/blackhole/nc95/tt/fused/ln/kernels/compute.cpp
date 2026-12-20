@@ -24,6 +24,7 @@
 #include "api/compute/eltwise_unary/binop_with_scalar.h"
 #include "../../kernels/gdp_split.h"
 #include "../../resid/kernels/resid_sfpu.h"
+#include "../../resid/kernels/live_rows.h"
 #include "../../kernels/row_sum.h"
 #include "cbs.h"
 
@@ -38,6 +39,12 @@ constexpr uint32_t G = (N + 3) / 4;
 #define LN_ROWS 16
 #endif
 constexpr uint32_t ROWS = LN_ROWS;  // live rows (N17: the row sums are row-position invariant for rows > 4)
+#ifndef LN_LIVE
+#define LN_LIVE 0
+#endif
+// N41: the element-wise SFPU ops of the squares, the partial sums and the normalize over rows [0, ROWS) only
+// (live_rows.h; bitwise there, the other rows keep their inputs: the output's padding = x's padding)
+constexpr bool LIVE = LN_LIVE != 0;
 
 ALWI void copy_in(uint32_t cb, uint32_t tile, uint32_t dst) {
     reconfig_data_format_srca(cb);
@@ -73,7 +80,7 @@ ALWI void partial(uint32_t cb) {
     for (uint32_t k = 1; k < K; ++k) {
         copy_tile(cb, k, 1);
         add_binary_tile_init();
-        add_binary_tile(0, 1, 0);
+        live_rows::add<LIVE, ROWS>(0, 1, 0);
         copy_init(cb);
     }
     row_sum<ROWS, 2>(0);  // row-position invariant (N17; DST 2 scratch)
@@ -135,7 +142,7 @@ void kernel_main() {
         tile_regs_acquire();
         copy_in(cb_x, k, 0);
         mul_binary_tile_init();
-        mul_binary_tile(0, 0, 1);
+        live_rows::mul<LIVE, ROWS>(0, 0, 1);
         tile_regs_commit();
         tile_regs_wait();
         pack_reconfig_data_format(cb_mix);
@@ -202,18 +209,18 @@ void kernel_main() {
         copy_in(cb_mix, k, 0);
         copy_in(cb_mub, 0, 1);
         sub_binary_tile_init();
-        sub_binary_tile(0, 1, 0);
+        live_rows::sub<LIVE, ROWS>(0, 1, 0);
         copy_in(cb_rsf, 0, 1);
         mul_binary_tile_init();
-        mul_binary_tile(0, 1, 0);
+        live_rows::mul<LIVE, ROWS>(0, 1, 0);
         copy_in(cb_nw, k, 1);
         mul_binary_tile_init();
-        mul_binary_tile(0, 1, 0);
+        live_rows::mul<LIVE, ROWS>(0, 1, 0);
         copy_in(cb_nw, K + k, 1);
         add_binary_tile_init();
-        add_binary_tile(0, 1, 0);
+        live_rows::add<LIVE, ROWS>(0, 1, 0);
         resid_rne_init();
-        resid_rne_tile(0);
+        live_rows::rne<LIVE, ROWS>(0);
         tile_regs_commit();
         tile_regs_wait();
         pack_reconfig_data_format(cb_out);

@@ -8,6 +8,10 @@
 // fp32 sums) to the writer, which sends face 0 to every core; the gathered partials are summed in core order on every
 // core (bitwise the same statistic everywhere). Scalars (ret, w, f) are fp32 runtime args applied with the exact SFPU
 // scalar multiply. The statistic is broadcast over the columns as hi + lo bcast_cols products (~2^-20).
+// RESID_LIVE (N41): the element-wise SFPU ops of the write, the mixes, the squares and the normalize run over rows
+// [0, RESID_ROWS) only (2 * ceil(rows / 4) SFPU iterations of faces 0-1, live_rows.h): those rows are bitwise the
+// whole-tile ops'; the other rows keep their inputs (S' padding = S padding, an output's padding = the first mixed
+// term's padding) and nothing computed on them reaches a live row (row sums, statistic and broadcasts are per row).
 // Compile-time args: 0 K (tiles per core), 1 N (cores), 2 write, 3 reads, 4 D tiles (whole hidden).
 // Runtime args: ret[3], w[3], f_r[3] for each read (float bits).
 
@@ -27,6 +31,7 @@
 #include "api/compute/eltwise_unary/binop_with_scalar.h"
 #include "../../kernels/gdp_split.h"
 #include "resid_sfpu.h"
+#include "live_rows.h"
 #include "../../kernels/row_sum.h"
 #include "cbs.h"
 
@@ -52,6 +57,15 @@ constexpr uint32_t YP = RESID_YP;
 #define RESID_ROWS 16
 #endif
 constexpr uint32_t ROWS = RESID_ROWS;  // live rows (N17: the row sums are row-position invariant for rows > 4)
+#ifndef RESID_LIVE
+#define RESID_LIVE 0
+#endif
+// N41: the element-wise SFPU ops (write, mixes, squares, normalize) over rows [0, ROWS) only (live_rows.h)
+constexpr bool LIVE = RESID_LIVE != 0;
+using live_rows::add;
+using live_rows::mul;
+using live_rows::mul_s;
+using live_rows::rne;
 #ifndef RESID_SP
 #define RESID_SP 1
 #endif
@@ -131,31 +145,31 @@ void kernel_main() {
                     // y_p + zs * z per part (ttnn.multiply then ttnn.add on each card), then the parts in order
                     copy_in(cb_z, k, 2);
                     binop_with_scalar_tile_init();
-                    mul_unary_tile(2, zs_bits);
+                    mul_s<LIVE, ROWS>(2, zs_bits);
                     add_binary_tile_init();
-                    add_binary_tile(1, 2, 1);
+                    add<LIVE, ROWS>(1, 2, 1);
                     reconfig_data_format_srca(cb_y);
                     copy_init(cb_y);
                     for (uint32_t p = 1; p < YP; ++p) {
                         copy_tile(cb_y, p * K + k, 3);
                         add_binary_tile_init();
-                        add_binary_tile(3, 2, 3);
-                        add_binary_tile(1, 3, 1);
+                        add<LIVE, ROWS>(3, 2, 3);
+                        add<LIVE, ROWS>(1, 3, 1);
                         copy_init(cb_y);
                     }
                 } else {
                     for (uint32_t p = 1; p < YP; ++p) {
                         copy_tile(cb_y, p * K + k, 2);
                         add_binary_tile_init();
-                        add_binary_tile(1, 2, 1);
+                        add<LIVE, ROWS>(1, 2, 1);
                         copy_init(cb_y);
                     }
                 }
                 binop_with_scalar_tile_init();
-                mul_unary_tile(0, ret[s]);
-                mul_unary_tile(1, wr[s]);
+                mul_s<LIVE, ROWS>(0, ret[s]);
+                mul_s<LIVE, ROWS>(1, wr[s]);
                 add_binary_tile_init();
-                add_binary_tile(0, 1, 0);
+                add<LIVE, ROWS>(0, 1, 0);
                 tile_regs_commit();
                 tile_regs_wait();
                 pack_tile(0, cb_sn);
@@ -182,27 +196,27 @@ void kernel_main() {
                 copy_in(src, K + k, 1);
                 copy_tile(src, 2 * K + k, 2);
                 binop_with_scalar_tile_init();
-                mul_unary_tile(0, fr[r][0]);
-                mul_unary_tile(1, fr[r][1]);
-                mul_unary_tile(2, fr[r][2]);
+                mul_s<LIVE, ROWS>(0, fr[r][0]);
+                mul_s<LIVE, ROWS>(1, fr[r][1]);
+                mul_s<LIVE, ROWS>(2, fr[r][2]);
                 add_binary_tile_init();
-                add_binary_tile(0, 1, 0);
-                add_binary_tile(0, 2, 0);
+                add<LIVE, ROWS>(0, 1, 0);
+                add<LIVE, ROWS>(0, 2, 0);
             } else {
                 copy_in(src, k, 0);
                 for (uint32_t p = 1; p < SP; ++p) {
                     copy_tile(src, p * K + k, 1);
                     add_binary_tile_init();
-                    add_binary_tile(0, 1, 0);
+                    add<LIVE, ROWS>(0, 1, 0);
                     copy_init(src);
                 }
                 binop_with_scalar_tile_init();
-                mul_unary_tile(0, fr[r][0]);
+                mul_s<LIVE, ROWS>(0, fr[r][0]);
             }
             resid_rne_init();
-            resid_rne_tile(0);
+            rne<LIVE, ROWS>(0);
             mul_binary_tile_init();
-            mul_binary_tile(0, 0, 1);
+            mul<LIVE, ROWS>(0, 0, 1);
             tile_regs_commit();
             tile_regs_wait();
             pack_reconfig_data_format(cb_mix);
@@ -220,7 +234,7 @@ void kernel_main() {
         for (uint32_t k = 1; k < K; ++k) {
             copy_tile(cb_sq, k, 1);
             add_binary_tile_init();
-            add_binary_tile(0, 1, 0);
+            add<LIVE, ROWS>(0, 1, 0);
             copy_init(cb_sq);
         }
         row_sum<ROWS, 2>(0);  // row-position invariant (N17; DST 2 scratch)
@@ -283,12 +297,12 @@ void kernel_main() {
             copy_in(cb_mix, r * K + k, 0);
             copy_in(cb_rsf, 0, 1);
             mul_binary_tile_init();
-            mul_binary_tile(0, 1, 0);
+            mul<LIVE, ROWS>(0, 1, 0);
             copy_in(cb_nw, r * K + k, 1);
             mul_binary_tile_init();
-            mul_binary_tile(0, 1, 0);
+            mul<LIVE, ROWS>(0, 1, 0);
             resid_rne_init();
-            resid_rne_tile(0);
+            rne<LIVE, ROWS>(0);
             tile_regs_commit();
             tile_regs_wait();
             pack_reconfig_data_format(cb_out);

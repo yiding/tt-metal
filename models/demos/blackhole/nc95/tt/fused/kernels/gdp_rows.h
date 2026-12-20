@@ -9,6 +9,7 @@
 
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/eltwise_binary_sfpu.h"
+#include "api/compute/eltwise_unary/binop_with_scalar.h"
 
 namespace gdp_rows {
 
@@ -60,6 +61,19 @@ ALWI void mul(uint32_t idst0, uint32_t idst1, uint32_t odst) {
         idst1,
         odst,
         mode<R>)));
+}
+
+// mul_unary_tile (binop_with_scalar MUL, the fp32 scalar's bits) over rows [0, R): N41 resid / ln live rows
+template <uint32_t R>
+ALWI void mul_scalar(uint32_t idst, uint32_t param_bits) {
+    MATH(SFPU_UNARY_CALL(
+        DST_SYNC_MODE,
+        DST_ACCUM_MODE,
+        calculate_binop_with_scalar,
+        (APPROX, ckernel::MUL_UNARY, iterations<R>, DST_ACCUM_MODE),
+        idst,
+        mode<R>,
+        param_bits));
 }
 
 }  // namespace gdp_rows

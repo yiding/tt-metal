@@ -47,6 +47,15 @@ ALWI void resid_rne_tile(uint32_t idst) {
     MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, resid_rne_bf16, (8), idst, ckernel::VectorMode::RC));
 }
 
+// the rounding over rows [0, R) only (2 * ceil(R / 4) iterations of faces 0 and 1, gdp_rows.h's rule; N41 live rows):
+// each element as resid_rne_tile, the other rows left as they are
+template <uint32_t R>
+ALWI void resid_rne_rows(uint32_t idst) {
+    static_assert(R >= 1 && R <= 16, "row-limited SFPU covers faces 0 and 1 only");
+    MATH(SFPU_UNARY_CALL(
+        DST_SYNC_MODE, DST_ACCUM_MODE, resid_rne_bf16, (2 * ((R + 3) / 4)), idst, ckernel::VectorMode::R));
+}
+
 template <int SRC, int F0, int NF>
 ALWI void resid_face_acc_tile(uint32_t idst) {
     MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, resid_face_acc, (SRC, F0, NF), idst, ckernel::VectorMode::RC_custom));

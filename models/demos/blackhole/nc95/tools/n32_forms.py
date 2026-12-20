@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """N32 stage B (card): fixed row forms, per form: program-cache entries and DRAM / L1_SMALL added by its first prefill
-(kernel binaries + CCL semaphores), and the steady prefill wall (cost table); then fixed vs dynamic (NC95_FIXED=0)
-prefills of the same lengths: next token and drafter last-row hash must be equal (real rows bitwise).
+(kernel binaries + CCL semaphores), and the steady prefill wall (cost table). (The fixed vs dynamic comparison of
+stage B ran at 85ca37b3, before the dynamic prefill was removed; --lengths now only records token / hash / wall.)
 
     run_py.sh nc95-n32 n32_forms --prompts .../bench_prompts.json --id ctx32k --max-ctx 33792 --seg 8192 \
         --lengths 1000,2047,5000 --out forms.json
@@ -68,8 +68,7 @@ def main():
         forms = parse(a.forms) if a.forms else list(M.prefill_forms(a.seg))
         mtp = not a.no_mtp
 
-        def run(L, fixed):
-            M.FIXED = fixed
+        def run(L):
             m.reset_state(st)
             t0 = time.time()
             tok, g = m.prefill(src[:L], st, seg=a.seg, mtp=mtp)
@@ -83,15 +82,15 @@ def main():
             return int(tok), gh, s
 
         # warm-up of everything form-independent (one short prompt), then per form: first run (deltas), steady reps
-        run(5, True)
+        run(5)
         base = snap()
         out["after_first"] = base
         for F in forms:
             L = F - 5 if F > 64 else 40
             s0 = snap()
-            tok, gh, s_first = run(L, True)
+            tok, gh, s_first = run(L)
             s1 = snap()
-            reps = [run(L, True)[2] for _ in range(a.reps)]
+            reps = [run(L)[2] for _ in range(a.reps)]
             s2 = snap()
             d_e = s1["entries"] - s0["entries"]
             d_dram = (s1["dram_pb"] - s0["dram_pb"]) * banks
@@ -103,17 +102,12 @@ def main():
             print(json.dumps(it), flush=True)
             json.dump(out, open(a.out, "w"), indent=1)
         out["after_forms"] = snap()
-        # fixed vs dynamic on the same lengths (bitwise expected)
-        lens = parse(a.lengths)
-        for L in lens:
-            f = run(L, True)
-            d = run(L, False)
-            it = {"L": L, "fixed": f[:2], "dynamic": d[:2], "same": f[:2] == d[:2], "fixed_s": round(f[2], 3),
-                  "dynamic_s": round(d[2], 3)}
+        for L in parse(a.lengths):
+            f = run(L)
+            it = {"L": L, "fixed": f[:2], "fixed_s": round(f[2], 3)}
             out["cmp"].append(it)
             print(json.dumps(it), flush=True)
             json.dump(out, open(a.out, "w"), indent=1)
-        out["cmp_same"] = sum(c["same"] for c in out["cmp"])
         out["end"] = snap()
     except Exception as e:
         out["error"] = repr(e)[:600]

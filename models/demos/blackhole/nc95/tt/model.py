@@ -74,8 +74,8 @@ def prefill_need_mb(seg: int, max_ctx: int) -> float:
 # below it, `prefill_forms`); a tail of n rows is padded to the smallest form >= n with pad tokens whose rows never
 # reach state (GDP identity updates, zero cache rows, no expert routes) and whose outputs are never read. The DSA key
 # width of a pass rounds up to the pass rows. So every prefill runs programs from a set fixed at open, and the serving
-# open (`open_serving`) warms them all and forbids program-cache misses. "0" = the dynamic shapes (A/B reference only).
-FIXED = os.environ.get("NC95_FIXED", "1") != "0"
+# open (`open_serving`) warms them all and forbids program-cache misses. (forward() keeps the dynamic shapes: the
+# teacher-forcing / oracle tools.)
 PAD_TOKEN = 0
 PREFILL_FORMS = tuple(int(v) for v in os.environ["NC95_PREFILL_FORMS"].split(",")) if os.environ.get(
     "NC95_PREFILL_FORMS") else None
@@ -336,25 +336,7 @@ class NC95Device:
         served = getattr(self, "serving", None)  # N32: open_serving warmed the passes of one segment size
         assert served is None or seg == served["seg"], ("prefill segment differs from the served one", seg, served["seg"])
         self.release_traces()  # prefill runs programs for new shapes: no captured trace may be alive (decode.py)
-        if FIXED:
-            return self._prefill_fixed(tokens, st, seg, mtp, params)
-        t0 = g_last = None
-        for a in range(0, P, seg):
-            b = min(P, a + seg)
-            h = self.forward(tokens[a:b], st)
-            if b == P:
-                hl = ttnn.slice(h, [0, 0, b - a - 1, 0], [1, 1, b - a, self.d.dim])
-                if params is None or params.greedy:
-                    t0 = int(self.pick_top1(R.card_tensors(self.head_top1(hl, self.vocab_ar))[0])[0])
-                else:  # N23: the first token sampled under `params`
-                    t0 = self.sample_first(hl, params, P)
-            if mtp:
-                nxt = tokens[a + 1 : b + 1] if b < P else tokens[a + 1 : P] + [t0]
-                g = self.mtp_step(nxt, h, st, a)
-                if b == P:
-                    g_last = ttnn.slice(g, [0, 0, b - a - 1, 0], [1, 1, b - a, self.d.dim])
-            ttnn.deallocate(h)
-        return t0, g_last
+        return self._prefill_fixed(tokens, st, seg, mtp, params)
 
     # ------------------------------------------------------------------------------------------------ N32 fixed forms
     def cache_rows(self) -> int:
@@ -379,7 +361,7 @@ class NC95Device:
         return PrefillPos(a, n, dsa_gran(seg), self.row_mask(F, n))
 
     def _prefill_fixed(self, tokens, st, seg, mtp, params):
-        """prefill() on the fixed row forms (module FIXED): passes from plan_prefill; pad rows carry PAD_TOKEN (target)
+        """prefill() on the fixed row forms: passes from plan_prefill; pad rows carry PAD_TOKEN (target)
         and PAD_TOKEN drafter inputs, never reach state and are never read; the first token and the drafter's last
         hidden come from the last real row (tt/fused/row_pick: run-time row, one program per form)."""
         from models.demos.blackhole.nc95.tt.fused import row_pick

@@ -7,7 +7,7 @@ output of the last row (bf16 bits) and the L1_SMALL bytes allocated per bank aft
 set per new gather shape before N27). Run once with NC95_CCL_ROW_BUCKETS=0 on a few lengths for the token/hash
 reference.
 
-N32: under the fixed forms (NC95_FIXED=1) the tool opens serving first (tt/serving.open_serving with a SpecDecoder and
+N32: the tool opens serving first (tt/serving.open_serving with a SpecDecoder and
 a plain Decoder on the state: every program warmed, misses forbidden), so a length that would compile throws; per
 length also the program-cache entries, the DRAM in use, and with --decode-steps a few spec / plain decode steps after
 the prefill; --params cycles greedy / device-sampled / host-fallback (top_p 0.9) per length.

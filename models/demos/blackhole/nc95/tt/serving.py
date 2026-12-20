@@ -7,7 +7,7 @@ misses until close (a miss throws: "program cache miss occurred, but cache misse
     m = NC95Device(mesh, max_ctx=...); states = [m.new_state() ...]; decoders = [SpecDecoder(m, st), Decoder(m, st)]
     info = open_serving(m, states, decoders)            # after every state / decoder / lane buffer is allocated
 
-What is warmed (module FIXED prefill: every pass is one of `prefill_forms(seg)`, pad rows never reach state):
+What is warmed (the fixed-form prefill: every pass is one of `prefill_forms(seg)`, pad rows never reach state):
   prefill  every row form at position 0 on the block cover (NC95Device.block_cover: one block per program signature),
            the drafter pass, the last-row picks, the greedy head, the device first-token draw, the host-fallback logits;
   DSA      every (form, key width) a pass can meet (widths round up to dsa_gran(seg)), on one target DSA layer and
@@ -253,7 +253,6 @@ def open_serving(m, states, decoders=(), seg: int | None = None, sampled: bool =
     (Decoder / SpecDecoder / LaneDecoder / LaneSpecDecoder / LaneDriver), reset the states, then (forbid) make any
     later program-cache miss an error. seg: the prefill pass rows (default m.prefill_seg(): call after every buffer
     is allocated). Returns the open record (times, program entries, DRAM / L1_SMALL use of the warmed programs)."""
-    assert M.FIXED, "open_serving needs the fixed row forms (NC95_FIXED=1)"
     t0 = time.time()
     states = list(states)
     seg = seg or m.prefill_seg()

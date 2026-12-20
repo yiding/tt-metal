@@ -27,7 +27,8 @@ def main():
     ap.add_argument("--tp", type=int, default=2)
     ap.add_argument("--ids", nargs="*")
     ap.add_argument("--max-ctx", type=int, default=4096)
-    ap.add_argument("--seg", type=int, default=8192, help="N32 (NC95_FIXED=1): prefill pass rows of the fixed row forms")
+    ap.add_argument("--seg", type=int, default=8192, help="N32: prefill pass rows of the fixed row forms")
+    ap.add_argument("--dynamic", action="store_true", help="one dynamic-shape forward per sequence (the pre-N32 chain)")
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
     corpus = json.load(open(CORPUS))
@@ -41,7 +42,7 @@ def main():
     from models.demos.blackhole.nc95.tt import model as M
     from models.demos.blackhole.nc95.tt.model import NC95Device
 
-    log["fixed"] = M.FIXED
+    log["fixed"] = not a.dynamic
 
     try:
         m = NC95Device(mesh, max_ctx=a.max_ctx, load_mtp=False)
@@ -51,7 +52,7 @@ def main():
             toks = c["tokens"]
             st = m.new_state(mtp=False)
             tb = time.time()
-            if M.FIXED:  # N32: the serving passes (row forms, pad rows past the real ones; real rows scored)
+            if not a.dynamic:  # N32: the serving passes (row forms, pad rows past the real ones; real rows scored)
                 lgs, hids = [], []
                 for a0, nr, F in M.plan_prefill(len(toks), a.seg, m.cache_rows()):
                     h = m.forward_x(m.embed(toks[a0 : a0 + nr] + [M.PAD_TOKEN] * (F - nr)), st, m.pass_pos(a0, nr, F, a.seg))

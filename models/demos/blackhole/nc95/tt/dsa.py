@@ -172,6 +172,8 @@ class DSALayer:
                     # those rows as masked terms).
                     ttnn.fill_implicit_tile_padding(x, 0.0)
                 ttnn.fill_cache(st[name], x, 0, update_idx=pos)
+            if rmask is not None:
+                ttnn.deallocate(x)  # N33 rule: the masked copy dies at its cache write
 
     def _write_pairs(self, st, k, v, ki):
         """kv_write pairs: the old layout's three tile caches, or (N30) the same three with small tile K / V (rows

@@ -34,11 +34,16 @@
 #   parameters have been overridden" line). NC95_VLLM_TEMPERATURE / NC95_VLLM_TOP_P / NC95_VLLM_MIN_P write other
 #   defaults into that file (a separate view per setting).
 # vLLM arguments: --config-format hf --tokenizer VIEW --tokenizer-mode mistral (tekken v15; reasoning_effort
-#   none..max reaches the chat template), --max-model-len (NC95_VLLM_MAX_MODEL_LEN*: 262080 at --max-num-seqs 1,
+#   low / high / max reaches the chat template; other values are a 400), --max-model-len (NC95_VLLM_MAX_MODEL_LEN*: 262080 at --max-num-seqs 1,
 #   131008 at 2), --max-num-seqs 1 (yours may set 2), --no-enable-prefix-caching (N34 reuses prefixes in the model),
 #   --speculative-config '{"method": "mtp", "num_speculative_tokens": K}' (NC95_VLLM_MTP=0: none, --max-num-seqs 1
 #   only), --generation-config auto (unless you pass one), --reasoning-parser mistral, --tool-call-parser mistral --enable-auto-tool-choice, --host 127.0.0.1, and
 #   --additional-config '{"tt": {"l1_small_size": 24576, "trace_region_size": 64 MiB, "sample_on_device_mode": "all"}}'.
+#
+# NC95_VLLM_MISTRAL_COMPAT=1 (default 0; vLLM change pending the user's approval): chat completions with vLLM 0.31.0 and
+#   mistral_common >= 1.13 fail (400 "get_lark_from_jinja() missing ... 'force_tool_names'"); this puts
+#   tools/vllm_compat (a sitecustomize defaulting force_tool_names to False, refusing any other vLLM) first on the
+#   server's PYTHONPATH and checks it before the launch. /v1/completions does not need it.
 #
 # Sampling: greedy and temperature >= 0.05 with top_p 1 and no top_k sample on the device with MTP, each request at its
 # own min_p (the model declares device_min_p; the plugin admits min_p with MTP on). v1 limitation: penalties and
@@ -150,6 +155,18 @@ cd "$REPO_ROOT"
 view_root="${NC95_VLLM_VIEW_ROOT:-/data/models/nc95-cache/vllm-view}"
 VIEW="$(python -m models.demos.blackhole.nc95.tools.nc95_vllm_core view "$NC95_CHECKPOINT" "$view_root")"
 DEFAULTS="$(python -m models.demos.blackhole.nc95.tools.nc95_vllm_core defaults)"
+compat_note="mistral_common grammar compat shim off (chat completions need NC95_VLLM_MISTRAL_COMPAT=1)"
+if [[ "${NC95_VLLM_MISTRAL_COMPAT:-0}" == 1 ]]; then
+    export PYTHONPATH="$TOOLS_DIR/vllm_compat:$PYTHONPATH"
+    # the sitecustomize installs it in this check too (exit 87 if it does not apply)
+    compat_note="$(python -c 'import nc95_mistral_compat as c; print(c.describe())')" || {
+        echo "nc95_vllm_serve.sh: the mistral compat shim refused this environment (NC95_VLLM_MISTRAL_COMPAT=1)" >&2
+        exit 2
+    }
+elif [[ "${NC95_VLLM_MISTRAL_COMPAT:-0}" != 0 ]]; then
+    echo "nc95_vllm_serve.sh: NC95_VLLM_MISTRAL_COMPAT must be 0 or 1" >&2
+    exit 2
+fi
 export NC95_VLLM_MODEL="$VIEW"
 
 TT_CONFIG='{"tt": {"l1_small_size": 24576, "trace_region_size": 67108864, "sample_on_device_mode": "all"}}'
@@ -170,7 +187,7 @@ serve=(vllm serve "$VIEW" --config-format hf --tokenizer "$VIEW" --tokenizer-mod
     --reasoning-parser mistral --tool-call-parser mistral --enable-auto-tool-choice "${host_args[@]}"
     --additional-config "$TT_CONFIG")
 
-summary="nc95 vLLM launch: max_num_seqs $max_num_seqs, max_model_len $MAX_MODEL_LEN, MTP $([[ $mtp == 1 ]] && echo "K=$NC95_SPEC_DEPTH" || echo off), sampling defaults: $DEFAULTS (the view's generation_config.json; per-request values win, min_p included), prefill segment ${NC95_PREFILL_SEG:-the model rule (free DRAM at open; logged)}; v1 limitation: penalties / logprobs / top_p<1 / top_k requests decode without MTP, and at max_num_seqs 2 slow the other request's steps too"
+summary="nc95 vLLM launch: max_num_seqs $max_num_seqs, max_model_len $MAX_MODEL_LEN, MTP $([[ $mtp == 1 ]] && echo "K=$NC95_SPEC_DEPTH" || echo off), sampling defaults: $DEFAULTS (the view's generation_config.json; per-request values win, min_p included), prefill segment ${NC95_PREFILL_SEG:-the model rule (free DRAM at open; logged)}; $compat_note; v1 limitation: penalties / logprobs / top_p<1 / top_k requests decode without MTP, and at max_num_seqs 2 slow the other request's steps too"
 case "$mode" in
     env)
         echo "$summary"

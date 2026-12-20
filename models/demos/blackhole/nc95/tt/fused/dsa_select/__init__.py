@@ -120,6 +120,34 @@ def gather(idx, k_cache, v_cache, cores: int | None = None):
     return kg, vg, mask
 
 
+
+def gather_packed(idx, kvp, cores: int | None = None):
+    """N30 gather v2: idx uint32 ROW_MAJOR [1, 1, R, 2048]; kvp the packed bf16 ROW_MAJOR cache [1, 1, Smax, 512]
+    ([V | K], one 1 KB page per key). One 1 KB read per selected key (the tile-layout `gather` needs 32 reads of 64 B),
+    the face-row pieces copied into the unit's 8 V and 8 K tiles on the RISC (an exact copy: the same kg / vg / mask as
+    `gather`; the hardware tilize is not one: it flushes denormals and -0 and turns NaN into inf). Both data-movement
+    RISCs of a core take units. Returns (kg, vg bf16 TILE [1, R, 2048, 256], mask fp32 TILE [1, R, 1, 2048])."""
+    mesh = idx.device()
+    R = int(tuple(idx.shape)[-2])
+    assert tuple(idx.shape)[-1] == TOPK and kvp.layout == ttnn.ROW_MAJOR_LAYOUT and tuple(kvp.shape)[-1] == 512
+    assert kvp.dtype == ttnn.bfloat16, kvp.dtype
+    kg = F.allocate((1, R, TOPK, 256), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh)
+    vg = F.allocate((1, R, TOPK, 256), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh)
+    mask = F.allocate((1, R, 1, TOPK), ttnn.float32, ttnn.TILE_LAYOUT, mesh)
+    units = R * (TOPK // 32)
+    work = F.grid_cores(mesh, min(-(-units // 2), cores or 10**9))
+    crs = F.core_ranges(work, mesh)
+    n = len(work)
+    ct = F.accessor_args(idx) + F.accessor_args(kvp) + F.accessor_args(kg) + F.accessor_args(vg) + F.accessor_args(mask)
+    src = F.kernel_source(NAME, "gather_rows.cpp")
+    addrs = [idx.buffer_address(), kvp.buffer_address(), kg.buffer_address(), vg.buffer_address(), mask.buffer_address()]
+    k0 = F.reader(src, crs, ct, [(w.core, addrs + [w.index, 2 * n, units]) for w in work], named={"cb_g": CB_G})
+    k1 = F.writer(src, crs, ct, [(w.core, addrs + [n + w.index, 2 * n, units]) for w in work], named={"cb_g": CB_G + 1})
+    gbytes = 2 * 32 * 1024 + 256 + 16 * 2048 + 4096 + 64
+    cbs = [F.cb(CB_G, ttnn.uint32, gbytes, 1, crs), F.cb(CB_G + 1, ttnn.uint32, gbytes, 1, crs)]
+    F.run([idx, kvp, kg, vg, mask], F.program([k0, k1], cbs))
+    return kg, vg, mask
+
 def topk_splits(R: int) -> int:
     """num_row_splits of an R-row call. The op splits each row over min(request, 64, cores / R, W / 2048 chunks)
     cores and returns tied scores in the order of that split tree, so a row's selection order (the attention's

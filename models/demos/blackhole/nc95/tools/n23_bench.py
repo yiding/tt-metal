@@ -28,7 +28,7 @@ import zlib
 
 import torch
 
-from models.demos.blackhole.nc95.tools.common import load_avg
+from models.demos.blackhole.nc95.tools.common import load_avg, serve_open
 from models.demos.blackhole.nc95.tools.n13_bench import DEFAULT_ORDER, summarize
 from models.demos.blackhole.nc95.tt import runtime as R
 from models.demos.blackhole.nc95.tt import sampling as S
@@ -44,13 +44,25 @@ def depth_of(arm):
     return None if arm == "off" else int(arm[1:])
 
 
+def _serve(m, states, d, a):
+    """N32: one serving open per arm (its decoder set: warm + forbid misses); _unserve at the arm's end"""
+    return serve_open(m, states, [d], seg=a.seg)
+
+
+def _unserve(m):
+    from models.demos.blackhole.nc95.tt.serving import close_serving
+
+    close_serving(m)
+
+
 def run_b1(m, st, prompts, arms, a, params_for):
     from models.demos.blackhole.nc95.tt.decode import Decoder, SpecDecoder
 
-    items = []
+    items, serving = [], {}
     for arm in arms:  # arm outermost: a SpecDecoder (re)allocates the state's verify snapshots for its depth
         k = depth_of(arm)
         d = Decoder(m, st) if k is None else SpecDecoder(m, st, depth=k)
+        sv = _serve(m, [st], d, a)
         for p in prompts:
             toks, n_new = p["tokens"], a.max_new or p["max_new"]
             P = len(toks)
@@ -92,6 +104,9 @@ def run_b1(m, st, prompts, arms, a, params_for):
         d.release()
         m.decoders.remove(d)
         m.release_traces()
+        _unserve(m)
+        if sv:
+            serving[arm] = sv
     agg = {}
     for arm in arms:
         its = [i for i in items if i["arm"] == arm and i.get("steady_s")]
@@ -105,7 +120,7 @@ def run_b1(m, st, prompts, arms, a, params_for):
                                          for i in items if i["arm"] == arm}}
         agg[arm]["tokens_per_step"] = 1 + agg[arm]["mean_accepted"]
         print("B1", arm, json.dumps({x: y for x, y in agg[arm].items() if x != "per_prompt_tok_s"}), flush=True)
-    return {"agg": agg, "items": items}
+    return {"agg": agg, "items": items, "serving": serving}
 
 
 def run_b2(m, states, arms, a, P, params_for):
@@ -115,6 +130,7 @@ def run_b2(m, states, arms, a, P, params_for):
     for arm in arms:
         k = depth_of(arm)
         d = LaneDriver(m, spec=k is not None, states=states, depth=k)
+        sv = _serve(m, states, d, a)
         d.log = []
         allseq = {}
         for rep in range(a.reps):
@@ -131,12 +147,13 @@ def run_b2(m, states, arms, a, P, params_for):
         agg["mean_accepted"] = sum(sum(r["emitted"]) - len(r["emitted"]) for r in d.log) / max(1, sum(len(r["emitted"]) for r in d.log))
         agg["tokens_per_step"] = 1 + agg["mean_accepted"]
         agg["reps"] = allseq["walls"]
-        res[arm] = {"agg": agg, "seqs": seqs, "trace_mb": d.multi.trace_mb}
+        res[arm] = {"agg": agg, "seqs": seqs, "trace_mb": d.multi.trace_mb, "serving": sv}
         print("B2", arm, json.dumps({x: y for x, y in agg.items() if x != "reps"}), flush=True)
         for sid, v in seqs.items():
             print("  B2", arm, sid, json.dumps({x: y for x, y in v.items() if x not in ("gen", "emitted")}), flush=True)
         d.release()
         m.release_traces()
+        _unserve(m)
     return res
 
 

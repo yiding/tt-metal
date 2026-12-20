@@ -19,7 +19,7 @@ import time
 
 import torch
 
-from models.demos.blackhole.nc95.tools.common import load_avg
+from models.demos.blackhole.nc95.tools.common import serve_open, load_avg
 from models.demos.blackhole.nc95.tt import runtime as R
 
 EOS = 2
@@ -57,6 +57,7 @@ def main():
         spec = SpecDecoder(m, st, use_trace=not a.no_trace) if "on" in a.modes else None
         out["dram_after_alloc"] = R.dram_view(mesh)
         print("loaded", m.load_s, out["dram_after_alloc"], flush=True)
+        serve_open(m, [st], [dec, spec], seg=a.seg, out=out)  # N32 (fixed forms): warm everything, forbid misses
         for p in prompts:
             toks, n_new = p["tokens"], a.max_new or p["max_new"]
             P = len(toks)

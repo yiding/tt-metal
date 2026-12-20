@@ -14,7 +14,7 @@ import argparse
 import json
 import time
 
-from models.demos.blackhole.nc95.tools.common import load_avg
+from models.demos.blackhole.nc95.tools.common import load_avg, serve_open
 from models.demos.blackhole.nc95.tt import runtime as R
 
 
@@ -43,6 +43,7 @@ def main():
         except ValueError as e:
             out["cap_check"] = f"refused: {e}"
         print("cap_check", out["cap_check"], flush=True)
+        t_open = time.time()
         m = NC95Device(mesh, max_ctx=a.ctx, lanes=2)
         out["model_load_s"] = m.load_s
         states = [m.new_state() for _ in range(2)]
@@ -50,6 +51,9 @@ def main():
         off = LaneDriver(m, spec=False, states=states)
         out["dram_after_alloc"] = R.dram_view(mesh)
         print("alloc", out["dram_after_alloc"], flush=True)
+        serve_open(m, states, [on, off], out=out)  # N32 (fixed forms): warm everything, forbid misses
+        out["open_s"] = time.time() - t_open
+        out["dram_served"] = R.dram_view(mesh)
         for mode, d in (("on", on), ("off", off)):
             d.log = []
             t0 = time.time()

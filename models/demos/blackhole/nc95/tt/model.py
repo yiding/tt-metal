@@ -90,6 +90,15 @@ def prefill_forms(pass_rows: int) -> tuple[int, ...]:
     return tuple(sorted({f for f in base if 0 < f < pass_rows and f % 32 == 0} | {pass_rows}))
 
 
+# N32: the DSA prefill key-width granule of a pass of `seg` rows (the width rounds a pass's key count up to it): at
+# least DSA_GRAN, so the 2048-row passes of the 262k / 2x131k configs compile 32 / 16 widths instead of 128 / 64
+DSA_GRAN = int(os.environ.get("NC95_DSA_GRAN", "8192"))
+
+
+def dsa_gran(seg: int) -> int:
+    return max(seg, DSA_GRAN)
+
+
 def plan_prefill(P: int, pass_rows: int, room: int, forms: tuple[int, ...] | None = None) -> list[tuple[int, int, int]]:
     """Passes (start, real rows, form rows) of a P-token prefill from 0: full passes of pass_rows, then the tail padded
     to the smallest form; a pass never reaches past `room` (the cache rows): a tail that does is split greedily into
@@ -324,6 +333,8 @@ class NC95Device:
         P = len(tokens)
         seg = seg or PREFILL_SEG or self.prefill_seg()
         assert st["pos"] == 0 and seg % 32 == 0
+        served = getattr(self, "serving", None)  # N32: open_serving warmed the passes of one segment size
+        assert served is None or seg == served["seg"], ("prefill segment differs from the served one", seg, served["seg"])
         self.release_traces()  # prefill runs programs for new shapes: no captured trace may be alive (decode.py)
         if FIXED:
             return self._prefill_fixed(tokens, st, seg, mtp, params)
@@ -364,8 +375,8 @@ class NC95Device:
                                                         mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh)), masks[F])
         return masks[F]
 
-    def pass_pos(self, a: int, n: int, F: int, gran: int) -> PrefillPos:
-        return PrefillPos(a, n, gran, self.row_mask(F, n))
+    def pass_pos(self, a: int, n: int, F: int, seg: int) -> PrefillPos:
+        return PrefillPos(a, n, dsa_gran(seg), self.row_mask(F, n))
 
     def _prefill_fixed(self, tokens, st, seg, mtp, params):
         """prefill() on the fixed row forms (module FIXED): passes from plan_prefill; pad rows carry PAD_TOKEN (target)
@@ -449,6 +460,15 @@ class NC95Device:
         """forward_x's blocks with each stream write fused with the reads after it (tt/fused/resid); the same math as
         block() + ops.read up to the RMS statistic's summation order. free (N33, prefill): S (the caller's fan-out
         included), the mixer / FFN inputs and the block outputs are deallocated at their last use."""
+        order = sorted(self.layers)
+        _, outs = resid.run(S, reads=self._reads_of(order[0]))
+        for n, bi in enumerate(order):
+            S, outs = self._fused_block(bi, S, outs, st, pos, order[n + 1] if n + 1 < len(order) else None, trace, free)
+        return outs[0]
+
+    def _fused_block(self, bi, S, outs, st, pos, nxt, trace=None, free=False):
+        """one block of _forward_fused_resid on its reads `outs`; returns (S, the reads of block `nxt`, None: the final
+        readout). free: N33's last-use deallocations (S when a write moves it, xm, xf / xs, the block outputs)."""
 
         def drop(*ts):
             if free:
@@ -463,35 +483,57 @@ class NC95Device:
             drop(kw.get("y"))
             return Sn, outs
 
-        order = sorted(self.layers)
         pp = RESID_FOLD and trace is None  # block outputs as the gathered TP partials (summed inside the write)
         real = getattr(pos, "real", None)  # N32: a fixed row form's real rows (PrefillPos)
-        _, outs = resid.run(S, reads=self._reads_of(order[0]))
-        for n, bi in enumerate(order):
-            L = self.layers[bi]
-            xm = outs[0]
-            xs = outs[1] if L["ffn"] == "moe" else None
-            ls = lane_layer(st, bi)
-            if L["kind"] == "gdp":
-                dev = not isinstance(pos, int)
-                y = L["mixer"](xm, ls, verify=dev and _has_snap(ls) and _lane_rows(pos, xm) > 1, chunked=not dev, parts=pp,
-                               real=real)
-            else:
-                y = L["mixer"](xm, ls, pos, self.masks, parts=pp)
-            drop(xm)
+        L = self.layers[bi]
+        xm = outs[0]
+        xs = outs[1] if L["ffn"] == "moe" else None
+        ls = lane_layer(st, bi)
+        if L["kind"] == "gdp":
+            dev = not isinstance(pos, int)
+            y = L["mixer"](xm, ls, verify=dev and _has_snap(ls) and _lane_rows(pos, xm) > 1, chunked=not dev, parts=pp,
+                           real=real)
+        else:
+            y = L["mixer"](xm, ls, pos, self.masks, parts=pp)
+        drop(xm)
+        if trace is not None:
+            trace[(bi, "mixer")] = y
+        cr = L["conn_a_h"]
+        if L["ffn"] != "none":
+            S, (xf,) = write(S, y=y, ret=cr["ret"], wr=cr["write"], reads=[(L["conn_f_h"]["read"], L["ffn_norm_r"])])
+            y = L["ffn_mod"](xf, parts=pp) if L["ffn"] == "dense" else L["ffn_mod"](xs, xf, parts=pp, real=real)
+            drop(xf, xs)
             if trace is not None:
-                trace[(bi, "mixer")] = y
-            cr = L["conn_a_h"]
-            if L["ffn"] != "none":
-                S, (xf,) = write(S, y=y, ret=cr["ret"], wr=cr["write"], reads=[(L["conn_f_h"]["read"], L["ffn_norm_r"])])
-                y = L["ffn_mod"](xf, parts=pp) if L["ffn"] == "dense" else L["ffn_mod"](xs, xf, parts=pp, real=real)
-                drop(xf, xs)
-                if trace is not None:
-                    trace[(bi, "ffn")] = y
-                cr = L["conn_f_h"]
-            S, outs = write(S, y=y, ret=cr["ret"], wr=cr["write"],
-                            reads=self._reads_of(order[n + 1] if n + 1 < len(order) else None))
-        return outs[0]
+                trace[(bi, "ffn")] = y
+            cr = L["conn_f_h"]
+        return write(S, y=y, ret=cr["ret"], wr=cr["write"], reads=self._reads_of(nxt))
+
+    def block_cover(self):
+        """N32 warm-up: one block per program signature of the fused forward (mixer, ffn, reads in, reads after):
+        [(bi, next bi)] in model order; runs the same programs as every block (the factors are runtime values)."""
+        order = sorted(self.layers)
+        seen = {}
+        for n, bi in enumerate(order):
+            nxt = order[n + 1] if n + 1 < len(order) else None
+            L = self.layers[bi]
+            sig = (L["kind"], L["ffn"], len(self._reads_of(bi)), len(self._reads_of(nxt)), nxt is None)
+            seen.setdefault(sig, (bi, nxt))
+        return sorted(seen.values())
+
+    def warm_forward(self, x, st, pos):
+        """forward_x's programs on the block cover only (N32 serving warm-up; state rows / values are junk: reset
+        after). Returns the readout of the last block (the final read's program, the shape of forward_x's)."""
+        S = ttnn.multiply(x, self.ones3)
+        rows = int(tuple(x.shape)[-2])
+        if not (RESID_FUSED and (rows <= resid.MAX_ROWS or RESID_PREFILL) and len(self.layers) == len(self.d.blocks)):
+            return self.forward_x(x, st, pos)
+        h = None
+        for bi, nxt in self.block_cover():
+            _, outs = resid.run(S, reads=self._reads_of(bi))
+            _, outs = self._fused_block(bi, S, outs, st, pos, nxt)  # (resid may write S in place: values are junk)
+            if nxt is None:
+                h = outs[0]
+        return h
 
     def head_top1(self, h, vocab_ar):
         """Greedy head on the device: per card [max logit, global argmax] of its vocab half, all-gathered:

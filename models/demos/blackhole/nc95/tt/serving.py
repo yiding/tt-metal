@@ -1,0 +1,267 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""nc95 fixed-shape serving open (N32): warm every program the serving paths can run, then forbid program-cache
+misses until close (a miss throws: "program cache miss occurred, but cache misses are forbidden").
+
+    m = NC95Device(mesh, max_ctx=...); states = [m.new_state() ...]; decoders = [SpecDecoder(m, st), Decoder(m, st)]
+    info = open_serving(m, states, decoders)            # after every state / decoder / lane buffer is allocated
+
+What is warmed (module FIXED prefill: every pass is one of `prefill_forms(seg)`, pad rows never reach state):
+  prefill  every row form at position 0 on the block cover (NC95Device.block_cover: one block per program signature),
+           the drafter pass, the last-row picks, the greedy head, the device first-token draw, the host-fallback logits;
+  DSA      every (form, key width) a pass can meet (widths round up to dsa_gran(seg)), on one target DSA layer and
+           the drafter's DSA layer (zero rows; the select path's programs only depend on (form, width));
+  decode   every key bucket of every given decoder (Decoder: greedy / device-sampled / host-fallback logits;
+           SpecDecoder: start, greedy and sampled steps; lane decoders: the same per lane-bucket tuple (Sp, .., Sp),
+           the lane programs factor per lane) and a LaneDriver's lone-lane B=1 decoders.
+Sampling parameters are device values (never in a program key); the host top_p / top_k fallback reads the head
+logits (the greedy head's linear) and draws on the host. Values written to the states are junk: every state is
+reset after the warm-up (KV rows past a sequence's position are masked / rewritten before they are read).
+"""
+
+from __future__ import annotations
+
+import os
+import time
+
+import torch
+import ttnn
+
+from models.demos.blackhole.nc95.tt import model as M
+from models.demos.blackhole.nc95.tt import runtime as R
+from models.demos.blackhole.nc95.tt.decode import MIN_BUCKET, Decoder, SpecDecoder, bucket
+from models.demos.blackhole.nc95.tt.dsa import PREFILL_SELECT, PrefillPos
+from models.demos.blackhole.nc95.tt.lanes import LaneDecoder, LaneDriver, LaneSpecDecoder
+from models.demos.blackhole.nc95.tt.sampling import RECOMMENDED, SamplingParams
+
+# 1 = warm the prefill forms on every block (forward_x) instead of the block cover (A/B of the cover)
+WARM_FULL = os.environ.get("NC95_WARM_FULL", "0") == "1"
+WARM_TOKEN = 13  # any token id: the warm-up's values are never read
+HOST_PARAMS = SamplingParams(temperature=1.0, top_p=0.9, seed=1)  # top_p < 1: the host fallback
+DEV_PARAMS = SamplingParams(temperature=RECOMMENDED.temperature, min_p=RECOMMENDED.min_p, seed=1)
+
+
+def buckets(smax: int, rows: int) -> list[int]:
+    """the key buckets bucket(p + rows, smax) of every position p in 0..smax-rows"""
+    out, b = [], MIN_BUCKET
+    while True:
+        out.append(min(b, smax))
+        if b >= smax:
+            break
+        b *= 2
+    return [s for s in out if s >= rows]
+
+
+def snap(mesh) -> dict:
+    """program-cache entries and the allocated DRAM / L1_SMALL bytes per card (banks x per bank)"""
+    ttnn.synchronize_device(mesh)
+    out = {"entries": int(mesh.num_program_cache_entries())}
+    for name, bt in (("dram", ttnn.BufferType.DRAM), ("l1_small", ttnn.BufferType.L1_SMALL)):
+        v = ttnn.get_memory_view(mesh, bt)
+        out[name + "_bytes"] = int(v.num_banks) * int(v.total_bytes_allocated_per_bank)
+    return out
+
+
+def _dsa_layer(m):
+    for bi, L in sorted(m.layers.items()):
+        if L["kind"] == "dsa":
+            return bi, L["mixer"]
+    return None, None
+
+
+def dsa_combos(m, st, seg: int) -> dict:
+    """{(form, key width): pass start} for every select-path pass any prefill on this model can run (plan_prefill
+    with full passes from 0 by seg; the greedy split of a tail that would pass the cache end)"""
+    bi, layer = _dsa_layer(m)
+    if layer is None:
+        return {}
+    smax = int(tuple(st["layers"][bi]["k"].shape)[-2])
+    room, forms, gran, topk = m.cache_rows(), M.prefill_forms(seg), M.dsa_gran(seg), layer.topk
+    passes = set()
+    for a in range(0, room, seg):
+        for F in forms:
+            if a + F <= room:
+                passes.add((a, F))
+    for a0 in range(max(0, room - 2 * seg) // seg * seg, room, seg):  # the tails split near the cache end
+        for n in range(1, min(seg, room - a0) + 1):
+            passes.update((a0 + a, F) for a, _, F in M.plan_prefill(n, seg, room - a0, forms))
+    out = {}
+    for a, F in sorted(passes):
+        if not (PREFILL_SELECT and (a + F > topk or PREFILL_SELECT >= 2) and smax >= topk):
+            continue  # the composed dense chunks (position 0 only): warmed by the form passes
+        W = max(topk, min(smax, -(-(a + F) // gran) * gran))
+        out.setdefault((F, W), a)
+    return out
+
+
+def warm_prefill(m, st, seg: int, info: dict):
+    """every row form at 0 (block cover + drafter + picks + heads), then every (form, width) of the DSA layers"""
+    from models.demos.blackhole.nc95.tt.fused import row_pick
+
+    mtp = "mtp" in st and m.mtp is not None
+    t0 = time.time()
+    forms = M.prefill_forms(seg)
+    for F in forms:
+        n = F - 1  # pad rows present: the row-mask programs
+        m.reset_state(st)
+        pos = m.pass_pos(0, n, F, seg)
+        x = m.embed([WARM_TOKEN] * F)
+        h = m.forward_x(x, st, pos) if WARM_FULL else m.warm_forward(x, st, pos)
+        m.masks.clear()
+        hl = row_pick.run(h, n - 1)
+        R.card_tensors(m.head_top1(hl, m.vocab_ar))
+        m.sample_first(hl, DEV_PARAMS, F)
+        m.sample_first(hl, HOST_PARAMS, F)
+        ttnn.deallocate(hl)
+        if mtp:
+            g = m.mtp_x(m.embed([WARM_TOKEN] * F), h, st, pos)
+            m.masks.clear()
+            ttnn.deallocate(row_pick.run(g, n - 1))
+            ttnn.deallocate(g)
+        ttnn.deallocate(h)
+    ttnn.synchronize_device(m.mesh)
+    info["forms"] = list(forms)
+    info["forms_s"] = round(time.time() - t0, 2)
+    t0 = time.time()
+    combos = dsa_combos(m, st, seg)
+    bi, layer = _dsa_layer(m)
+    pp = M.RESID_FOLD
+    for (F, W), a in sorted(combos.items()):
+        pos = PrefillPos(a, F, M.dsa_gran(seg))
+        x = ttnn.from_torch(torch.zeros(1, 1, F, m.d.dim), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=m.mesh,
+                            mesh_mapper=ttnn.ReplicateTensorToMesh(m.mesh), memory_config=M.DRAM)
+        ttnn.deallocate(layer(x, st["layers"][bi], pos, m.masks, parts=pp))
+        if mtp:
+            ttnn.deallocate(m.mtp["dsa"](x, st["mtp"], pos, m.masks))
+        m.masks.clear()
+        ttnn.deallocate(x)
+    ttnn.synchronize_device(m.mesh)
+    info["dsa_widths"] = sorted({W for _, W in combos})
+    info["dsa_combos"] = len(combos)
+    info["dsa_s"] = round(time.time() - t0, 2)
+
+
+class _Eager:
+    """a decoder's units run eagerly (no capture) while warming; its host-side step state is reset after"""
+
+    def __init__(self, d):
+        self.d = d
+
+    def __enter__(self):
+        self.old = self.d.use_trace
+        self.d.use_trace = False
+        return self.d
+
+    def __exit__(self, *exc):
+        d = self.d
+        d.use_trace = self.old
+        for k, v in (("_dev_next", None), ("_dev_kind", "g"), ("warm", False), ("cur", None), ("_s_ran", False)):
+            if hasattr(d, k):
+                setattr(d, k, v)
+        if getattr(d, "sctl", None) is not None:
+            d.sctl.invalidate()
+        if isinstance(getattr(d, "stats", None), dict) and "steps" in d.stats:
+            d.stats = {k: (0 if k == "steps" else []) for k in d.stats}
+        return False
+
+
+def _g0(m):
+    return ttnn.from_torch(torch.zeros(1, 1, 1, m.d.dim), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=m.mesh,
+                           mesh_mapper=ttnn.ReplicateTensorToMesh(m.mesh), memory_config=M.DRAM)
+
+
+def warm_decoder(m, d, sampled: bool = True) -> int:
+    """every key bucket of decoder `d` (eager units); returns the steps run"""
+    tok, n = WARM_TOKEN, 0
+    with _Eager(d):
+        if isinstance(d, SpecDecoder):
+            g0 = _g0(m)
+            for Sp in buckets(d.smax, d.R):
+                p = Sp - d.R
+                drafts = d.start(g0, p)
+                if not d.dev:  # host-accept path: every commit variant (SpecDecoder's own warm-up)
+                    for b in range(d.k):
+                        d._commit_all(b, full=True)
+                _, drafts = d.step(tok, drafts, p)
+                if sampled and d.dev:
+                    d.step(tok, drafts, p, params=DEV_PARAMS)
+                    d.step(tok, drafts, p)  # sampled -> greedy switch
+                n += 1
+        elif isinstance(d, Decoder):
+            for Sp in buckets(d.smax, d.rows):
+                p = Sp - d.rows
+                d.step([tok] * d.rows, p)
+                if sampled and d.samp is not None:
+                    d.step([tok], p, params=DEV_PARAMS)
+                    d.step([tok], p, params=HOST_PARAMS)
+                n += 1
+        elif isinstance(d, LaneSpecDecoder):
+            for Sp in buckets(d.smax, d.R):
+                ps = [Sp - d.R] * d.B
+                _, drafts = d.step([tok] * d.B, [[tok] * d.k for _ in range(d.B)], ps)
+                if sampled and d.dev:
+                    d.step([tok] * d.B, drafts, ps, params=[DEV_PARAMS] * d.B)
+                    d.step([tok] * d.B, drafts, ps)
+                n += 1
+        elif isinstance(d, LaneDecoder):
+            for Sp in buckets(d.smax, 1):
+                ps = [Sp - 1] * d.B
+                d.step([tok] * d.B, ps)
+                if sampled:
+                    d.step([tok] * d.B, ps, params=[DEV_PARAMS] * d.B)
+                n += 1
+        else:
+            raise TypeError(f"open_serving: unknown decoder {type(d).__name__}")
+    return n
+
+
+def open_serving(m, states, decoders=(), seg: int | None = None, sampled: bool = True, forbid: bool = True) -> dict:
+    """Warm every serving program of model `m` for `states` (the sequence states, all allocated) and `decoders`
+    (Decoder / SpecDecoder / LaneDecoder / LaneSpecDecoder / LaneDriver), reset the states, then (forbid) make any
+    later program-cache miss an error. seg: the prefill pass rows (default m.prefill_seg(): call after every buffer
+    is allocated). Returns the open record (times, program entries, DRAM / L1_SMALL use of the warmed programs)."""
+    assert M.FIXED, "open_serving needs the fixed row forms (NC95_FIXED=1)"
+    t0 = time.time()
+    states = list(states)
+    seg = seg or m.prefill_seg()
+    m.serve_seg = seg
+    m.release_traces()
+    for F in M.prefill_forms(seg):  # the per-form row masks and the host-draw buffers: allocated before any capture
+        m.row_mask(F, 0)
+    m.samp_host()
+    info = {"seg": seg, "max_ctx": m.max_ctx, "lanes": m.lanes, "before": snap(m.mesh)}
+    warm_prefill(m, states[0], seg, info)
+    info["after_prefill"] = snap(m.mesh)
+    t1 = time.time()
+    flat = []
+    for d in decoders:
+        if isinstance(d, LaneDriver):
+            flat += [d.one[0], d.multi]
+        else:
+            flat.append(d)
+    info["decode_steps"] = {type(d).__name__: warm_decoder(m, d, sampled) for d in flat}
+    info["decode_s"] = round(time.time() - t1, 2)
+    m.release_traces()
+    for st in states:
+        m.reset_state(st)
+    m.masks.clear()
+    info["after"] = snap(m.mesh)
+    b, e = info["before"], info["after"]
+    info["programs"] = e["entries"] - b["entries"]
+    info["program_dram_mb"] = round((e["dram_bytes"] - b["dram_bytes"]) / 1e6, 2)
+    info["program_l1_small_kb"] = round((e["l1_small_bytes"] - b["l1_small_bytes"]) / 1e3, 2)
+    info["dram_free_gb"] = round(R.dram_view(m.mesh)["free_gb"], 3)
+    if forbid:
+        m.mesh.set_program_cache_misses_allowed(False)
+    info["forbidden"] = bool(forbid)
+    info["open_s"] = round(time.time() - t0, 2)
+    m.serving = info
+    print("nc95: serving open", {k: v for k, v in info.items() if k not in ("before", "after", "after_prefill")}, flush=True)
+    return info
+
+
+def close_serving(m):
+    """allow misses again (tools that run other shapes / allocate other decoders after a served section)"""
+    m.mesh.set_program_cache_misses_allowed(True)
+    m.serving = None

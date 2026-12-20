@@ -12,7 +12,7 @@ import argparse
 import json
 import time
 
-from models.demos.blackhole.nc95.tools.common import load_avg
+from models.demos.blackhole.nc95.tools.common import load_avg, serve_open
 from models.demos.blackhole.nc95.tt import runtime as R
 
 CORPUS = "/data/q38fn-ws/validation/nc95-n0/n1/corpus.json"
@@ -41,6 +41,9 @@ def main():
         st = m.new_state(mtp=True)
         spec, dec = SpecDecoder(m, st), Decoder(m, st)
         out["dram_state"] = R.dram_view(mesh)
+        serve_open(m, [st], [spec, dec], out=out)  # N32 (fixed forms): warm everything, forbid misses
+        out["open_s"] = time.time() - t0
+        out["dram_served"] = R.dram_view(mesh)
         print(json.dumps(out), flush=True)
         src = next(c for c in json.load(open(a.prompts)) if c["id"] == a.id)["tokens"]
         toks = src[: a.prompt_len]

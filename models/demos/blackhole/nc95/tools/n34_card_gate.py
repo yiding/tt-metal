@@ -92,7 +92,7 @@ def main():
         def state_hash(Pn, g, t0):
             s = {"t0": t0, "g": per_card(g)[0], "h_last": per_card(st["h_last"])[0]}
             for i, ls in enumerate(dsa_states(m, st)):
-                for nm, t in zip(("k", "v", "ik"), dsa_tensors(ls)):
+                for nm, t in zip(("k", "v", "ik", "kvp"), dsa_tensors(ls)):
                     s[f"dsa{i}_{nm}"] = per_card(t, Pn)
             for i, ls in enumerate(gdp_states(m, st)):
                 s[f"gdp{i}"] = [per_card(t) for t in gdp_tensors(ls)]

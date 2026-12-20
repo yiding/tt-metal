@@ -35,6 +35,7 @@ def main():
     ap.add_argument("--seg", type=int, default=128)
     ap.add_argument("--max-ctx", type=int, default=512)
     ap.add_argument("--starts", type=int, nargs="*", default=[141, 133])
+    ap.add_argument("--skip-grid", action="store_true")
     a = ap.parse_args()
     toks = next(c for c in json.load(open(CORPUS)) if c["id"] == "long")["tokens"]
     prompt = toks[: a.prompt_len]
@@ -89,7 +90,7 @@ def main():
         cold["g"] = cards(gc)[0]
         out["cold_s"] = round(time.time() - t_start, 1)
         print("cold", t0c, out["cold_s"], flush=True)
-        for name, h in [("grid", seg)] + [(f"off{s}", s) for s in a.starts]:
+        for name, h in ([] if a.skip_grid else [("grid", seg)]) + [(f"off{s}", s) for s in a.starts]:
             t1 = time.time()
             m.reset_state(st)
             m.prefill(prompt[:h], st, seg=seg, mtp=True)

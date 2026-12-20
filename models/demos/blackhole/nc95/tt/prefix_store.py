@@ -238,7 +238,9 @@ def gdp_tensors(s) -> list:
 
 
 def dsa_tensors(s) -> list:
-    return [s["k"], s["v"], s["ik"]]
+    """the persistent cache tensors of one DSA state: K, V, IK, and (N30 KVP) the packed [V|K] cache, which holds the
+    rows the decode / select paths read (K / V are then only its small dense-prefill copy)"""
+    return [s["k"], s["v"], s["ik"]] + ([s["kvp"]] if "kvp" in s else [])
 
 
 def tensor_bytes(t) -> int:

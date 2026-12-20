@@ -372,13 +372,14 @@ class NC95Device:
         self.masks.clear()
         return h
 
-    def prefill(self, tokens, st, seg: int | None = None, mtp: bool = False, params=None):
+    def prefill(self, tokens, st, seg: int | None = None, mtp: bool = False, params=None, hook=None):
         """Prefill the prompt `tokens` (the whole sequence, history included) from the state's position st["pos"]
         (0: a cold prefill; N34: > 0, a continuation on a state that holds tokens[:st["pos"]]) in passes of `seg` rows
         (default PREFILL_SEG; plan_continue). Returns (next token: greedy, or sampled under `params` (N23), drafter output
         hidden of the last row or None). With mtp the drafter KV rows start..P-1 are written too (row j: token j+1,
         target hidden j); its row start-1 is the caller's (it holds token `start` if the state's last step wrote it with
-        that token, else `mtp_row` rewrites it). The target's final hidden of row P-1 is kept as st["h_last"]."""
+        that token, else `mtp_row` rewrites it). The target's final hidden of row P-1 is kept as st["h_last"].
+        hook(st, b) (N34: the prefix cache's grid points) runs after each pass (target and drafter) that ends at b < P."""
         tokens = [int(t) for t in tokens]
         P = len(tokens)
         seg = seg or PREFILL_SEG or self.prefill_seg()
@@ -387,7 +388,7 @@ class NC95Device:
         assert served is None or seg == served["seg"], ("prefill segment differs from the served one", seg, served["seg"])
         self.release_traces()  # prefill runs programs for new shapes: no captured trace may be alive (decode.py)
         if not self._prefill_evicts(P, seg):
-            return self._prefill_fixed(tokens, st, seg, mtp, params)
+            return self._prefill_fixed(tokens, st, seg, mtp, params, hook)
         emb, blk = self.emb_dev, None
         emb.release()
         rec = {"P": P, "release_addr": emb.released_addr}
@@ -408,7 +409,7 @@ class NC95Device:
             else:
                 blk = [F.allocate((1, 1, EMB_EVICT_BLOCK_MB * 256, 1024), ttnn.float32, ttnn.TILE_LAYOUT, self.mesh)]
         try:
-            return self._prefill_fixed(tokens, st, seg, mtp, params)
+            return self._prefill_fixed(tokens, st, seg, mtp, params, hook)
         finally:
             try:
                 emb.upload()
@@ -492,7 +493,7 @@ class NC95Device:
         """n: the pass's real end row (front rows included)"""
         return PrefillPos(a, n, dsa_gran(seg), self.row_mask(F, n, front), front)
 
-    def _prefill_fixed(self, tokens, st, seg, mtp, params):
+    def _prefill_fixed(self, tokens, st, seg, mtp, params, hook=None):
         """prefill() on the fixed row forms: passes from plan_prefill; pad rows carry PAD_TOKEN (target)
         and PAD_TOKEN drafter inputs, never reach state and are never read; the first token and the drafter's last
         hidden come from the last real row (tt/fused/row_pick: run-time row, one program per form)."""
@@ -525,6 +526,8 @@ class NC95Device:
                     g_last = row_pick.run(g, f + n - 1)
                 ttnn.deallocate(g)
             ttnn.deallocate(h)
+            if hook is not None and b < P:
+                hook(st, b)
         return t0, g_last
 
     def mtp_row(self, st, j: int, token: int, hidden, seg: int | None = None):

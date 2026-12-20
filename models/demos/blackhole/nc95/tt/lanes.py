@@ -631,8 +631,10 @@ class LaneDriver:
     the per-step log (mode "B" / "1", lanes in the step, emitted per lane, wall ms)."""
 
     def __init__(self, m, spec: bool = True, depth: int | None = None, use_trace: bool = True, seg: int | None = None,
-                 states=None):
-        """states: the lane states to use (e.g. shared by a plain and a spec driver; allocated before any capture)."""
+                 states=None, prefix_cache=None):
+        """states: the lane states to use (e.g. shared by a plain and a spec driver; allocated before any capture).
+        prefix_cache (N34): a tt/prefix_cache.PrefixCache over these states (DeviceOps); prefills then start from the
+        longest cached prefix and each finished generation is handed back (end_turn)."""
         self.m, self.spec, self.seg, self.use_trace = m, spec, seg, use_trace
         B = self.B = m.lanes
         assert B >= 2, "LaneDriver: NC95Device(lanes >= 2)"
@@ -652,20 +654,35 @@ class LaneDriver:
             self.multi = LaneDecoder(m, self.states, use_trace=use_trace)
         self.smax = _smax(self.states[0])
         self.log = []
+        self.cache = prefix_cache
+        if prefix_cache is not None and getattr(prefix_cache.ops, "on_change", 1) is None:
+            prefix_cache.ops.on_change = self._state_changed
+
+    def _state_changed(self, lane):
+        """a lane's state was rewritten outside the decoders: their device-side next-step inputs are stale"""
+        for d in (self.multi, self.one[lane]):
+            if getattr(d, "_dev_next", None) is not None:
+                d._dev_next = None
 
     def _admit(self, lane, req):
         m, st = self.m, self.states[lane]
         toks = [int(t) for t in req["tokens"]]
         P = len(toks)
         assert P + req["max_new"] + 8 <= self.smax, (P, req["max_new"], self.smax)
-        m.reset_state(st)
+        if self.cache is None:
+            m.reset_state(st)
         if getattr(self.multi, "_dev_next", None) is not None:
             self.multi._dev_next = None  # a new sequence on a lane: the lanes decoder's device inputs are stale
         tb = time.time()
         params = req.get("params")  # N23: sampling.SamplingParams (None = greedy)
-        t0, g_last = m.prefill(toks, st, seg=self.seg, mtp=self.spec, params=params)
+        dec = None
+        if self.cache is None:
+            t0, g_last = m.prefill(toks, st, seg=self.seg, mtp=self.spec, params=params)
+        else:
+            t0, g_last, dec = self.cache.prefill(lane, toks, mtp=self.spec, params=params)
         seq = {"id": req["id"], "lane": lane, "P": P, "gen": [t0], "max_new": req["max_new"], "drafts": None,
-               "prefill_s": time.time() - tb, "steps": [], "params": params}
+               "prefill_s": time.time() - tb, "steps": [], "params": params, "raw": [t0], "verify": None,
+               "prefix": None if dec is None else {"mode": dec.mode, "start": dec.start, "drafter": dec.drafter}}
         if self.spec:
             seq["drafts"] = self.one[lane].start(g_last, P)
         return seq
@@ -674,7 +691,11 @@ class LaneDriver:
     def _done(seq):
         return len(seq["gen"]) >= seq["max_new"] or seq["gen"][-1] == EOS
 
-    def _emit(self, seq, toks):
+    def _emit(self, seq, toks, p=None):
+        if "raw" in seq:  # N34: what the state holds (spec steps may overshoot EOS / max_new)
+            seq["raw"].extend(int(t) for t in toks)
+            if p is not None:
+                seq["verify"] = (p, len(toks) - 1)
         for t in toks:
             if self._done(seq):
                 break
@@ -697,9 +718,9 @@ class LaneDriver:
                 pv = pv if any(p is not None for p in pv) else None
                 if self.spec:
                     em, nd = self.multi.step([s["gen"][-1] for s in seqs], [s["drafts"] for s in seqs], ps, params=pv)
-                    for s, e, d in zip(seqs, em, nd):
+                    for s, e, d, p in zip(seqs, em, nd, ps):
                         s["drafts"] = d
-                        self._emit(s, e)
+                        self._emit(s, e, p)
                 else:
                     em = self.multi.step([s["gen"][-1] for s in seqs], ps, params=pv)
                     for s, t in zip(seqs, em):
@@ -712,9 +733,10 @@ class LaneDriver:
                 p = s["P"] + len(s["gen"]) - 1
                 if self.spec:
                     e, s["drafts"] = self.one[l].step(s["gen"][-1], s["drafts"], p, params=s.get("params"))
+                    self._emit(s, e, p)
                 else:
                     e = [int(self.one[l].step([s["gen"][-1]], p, params=s.get("params"))[0])]
-                self._emit(s, e)
+                    self._emit(s, e)
                 em = [e]
                 rec = {"mode": "1", "lanes": act, "ms": 1e3 * (time.time() - ts)}
             else:
@@ -728,6 +750,9 @@ class LaneDriver:
                 self.log.append(rec)
             for l in range(self.B):  # retire finished lanes
                 if lanes[l] is not None and self._done(lanes[l]):
+                    if self.cache is not None:
+                        s = lanes[l]
+                        self.cache.end_turn(l, s["gen"], s["raw"], s["verify"])
                     results.append(lanes[l])
                     lanes[l] = None
         return results

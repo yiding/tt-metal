@@ -1,0 +1,274 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""N34 B2: prefill from a cached prefix (q38fn W17b checkpoints + W19 host swap, ported to nc95's fixed-form plan;
+design and the q38fn differences in the note `2026-12-20 - nc95 n34 prefix cache scoping`).
+
+PrefixCache sits between a scheduler (tt/lanes.LaneDriver, or one state) and NC95Device.prefill. Per lane it knows the
+tokens the lane's state covers; per prompt it picks the longest usable start and makes the state hold it:
+
+  own    the lane's state covers a prefix of the prompt (a continuing conversation): continue at its position;
+  lane   a restore point the lane still holds the KV rows of: GDP state from the host (H2D), continue at its h;
+  host   a restore point whose KV rows are a host image: the lane's own points are spilled first (its KV image to the
+         host, once), then KV + GDP H2D, continue at h;
+  cold   nothing usable: the lane's points are spilled, the state is reset, prefill from 0.
+
+Restore points (tt/prefix.Point in the B1 HostStore, one LRU under a byte budget):
+  grid   h = k*seg reached by passes of the cold plan (a cold prefill, or a continuation from a grid point of the same
+         kind): the state is bitwise the cold prefill's, so a hit is too (target; the drafter row h-1 also when the
+         prompt's token h is the one it was written with, else that row is stale: acceptance only);
+  cont   h = k*seg reached by a continuation from off the grid: bitwise to that lane's own continuation only;
+  prompt h = P at the end of a prefill (state before decode; drafter row P-1 holds t0, the hidden is kept);
+  turn   h = the lane's position at the end of a generation (after the overshoot rollback).
+A stale drafter row (acceptance only) stays in the lane's history: points saved after it are not "grid".
+strict_cold: only grid points whose drafter row matches, no own continuation (every prefill bitwise to the cold one,
+drafter included; for gates).
+
+Spec-decode overshoot (q38fn W19 note): a step may accept tokens after EOS / max_new that the frontend never emits.
+end_turn rolls the GDP state back to the emitted ones with the last verify's snapshots (GDPLayer.commit(full=True));
+KV rows past the position are rewritten by the next prefill. Decoders never move st["pos"]; the cache tracks
+positions itself and sets st["pos"] before each prefill.
+
+The device side is an `ops` object (DeviceOps here; tests use a host fake with the same methods).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+from models.demos.blackhole.nc95.tt.prefix import ChainKeys, Point, lcp
+from models.demos.blackhole.nc95.tt.prefix_store import DEFAULT_BUDGET, Entry, HostStore, KVImage, Transfers, dsa_states, gdp_states
+
+KINDS = ("grid", "cont", "prompt", "turn")
+
+
+@dataclass
+class LaneState:
+    """tokens: [0, pos) the state covers, then the pending token at pos if known (the last emitted one, no KV row yet).
+    clean: every pass so far is a pass of the cold plan (grid points saved now are bitwise to cold).
+    verify: (p, a) of the last spec step (snapshots for rows p..p+a), None when the snapshots are stale."""
+
+    tokens: list
+    pos: int
+    clean: bool
+    verify: tuple | None = None
+
+
+@dataclass
+class Decision:
+    mode: str  # own / lane / host / cold
+    start: int
+    entry: Entry | None = None
+    drafter: str = "ok"  # ok / rewrite (row start-1 rewritten from the kept hidden) / stale (acceptance only)
+    clean: bool = True
+    info: dict = field(default_factory=dict)
+
+
+class PrefixCache:
+    def __init__(self, ops, lanes: int, seg: int, budget: int = DEFAULT_BUDGET, *, strict_cold: bool = False,
+                 spill: bool = True, grid_points: bool = True, prompt_points: bool = True, turn_points: bool = True):
+        self.ops, self.seg = ops, seg
+        self.store = HostStore(seg, budget)
+        self.lanes: list[LaneState | None] = [None] * lanes
+        self.strict_cold, self.spill = strict_cold, spill
+        self.save_grid, self.save_prompt, self.save_turn = grid_points, prompt_points, turn_points
+        self.stats = {"prefills": 0, "tokens": 0, "reused": 0, "modes": {}, "drafter": {}, "saved": {}, "spills": 0,
+                      "rollbacks": 0}
+
+    # ---------------------------------------------------------------------------------------------- decide
+    def decide(self, lane: int, tokens, mtp: bool = False) -> Decision:
+        P = len(tokens)
+        L = self.lanes[lane]
+        best = Decision("cold", 0)
+        if L is not None and not self.strict_cold:
+            c = lcp(L.tokens, tokens)
+            if c >= L.pos and L.pos < P:
+                ok = c > L.pos or not mtp
+                best = Decision("own", L.pos, drafter="ok" if ok else "stale", clean=L.clean and ok and L.pos % self.seg == 0)
+        kinds = ("grid",) if self.strict_cold else KINDS
+        e = self.store.lookup_entry(tokens, kinds=kinds, lane=lane)
+        while e is not None and self.strict_cold and mtp and e.point.drafter_token != tokens[e.point.h]:
+            e = self.store.lookup_entry(tokens, kinds=kinds, lane=lane, max_h=e.point.h - 1)  # drafter row bitwise too
+        if e is not None and e.point.h > best.start:
+            h = e.point.h
+            mode = "lane" if e.point.where == f"lane:{lane}" else "host"
+            dr = "ok" if e.point.drafter_token == tokens[h] else ("rewrite" if e.hidden is not None else "stale")
+            best = Decision(mode, h, e, drafter=dr, clean=e.point.kind == "grid" and (dr == "ok" or not mtp))
+        return best
+
+    # ---------------------------------------------------------------------------------------------- prefill
+    def prefill(self, lane: int, tokens, mtp: bool = False, params=None):
+        """Prefill `tokens` (the whole prompt) on `lane` from the best cached start. Returns (t0, g_last, Decision)."""
+        tokens = [int(t) for t in tokens]
+        P = len(tokens)
+        d = self.decide(lane, tokens, mtp)
+        ops, store = self.ops, self.store
+        if d.mode in ("host", "cold"):
+            if d.entry is not None:
+                d.entry.pins += 1  # the spill below must not evict it
+            try:
+                self._release_lane(lane)
+                if d.mode == "host":
+                    ops.restore_kv(lane, d.entry.kv)
+                    ops.restore_gdp(lane, d.entry.gdp)
+                else:
+                    ops.reset(lane)
+            finally:
+                if d.entry is not None:
+                    d.entry.pins -= 1
+        elif d.mode == "lane":
+            ops.restore_gdp(lane, d.entry.gdp)
+        self._drop_lane_above(lane, d.start)
+        ops.set_pos(lane, d.start)
+        if mtp and d.start > 0 and d.drafter == "rewrite":
+            ops.mtp_row(lane, d.start - 1, tokens[d.start], d.entry.hidden)
+        keys = ChainKeys(tokens, self.seg)
+        hook = None
+        if self.save_grid:
+            kind = "grid" if d.clean else "cont"
+
+            def hook(b):
+                if b % self.seg == 0:
+                    self._save(lane, keys, b, kind, tokens[b] if mtp else None)
+
+        t0, g = ops.prefill(lane, tokens, mtp, params, hook)
+        self.lanes[lane] = LaneState(tokens + [t0], P, d.clean, None)
+        if self.save_prompt:
+            self._save(lane, keys, P, "prompt", t0 if mtp else None, hidden=True)
+        s = self.stats
+        s["prefills"] += 1
+        s["tokens"] += P
+        s["reused"] += d.start
+        s["modes"][d.mode] = s["modes"].get(d.mode, 0) + 1
+        if mtp and d.start > 0:
+            s["drafter"][d.drafter] = s["drafter"].get(d.drafter, 0) + 1
+        return t0, g, d
+
+    def end_turn(self, lane: int, emitted, raw=None, verify=None):
+        """A generation on `lane` ended. emitted: the tokens the frontend got (t0 first); raw: every token the decode
+        accepted (emitted is a prefix of it; default emitted); verify: (p, a) of the last spec step (its snapshots
+        cover rows p..p+a). The state covers [0, P + len(raw) - 1) with raw[-1] pending; with overshoot it is rolled
+        back to cover prompt + emitted (needs `verify`; else the lane's own continuation is dropped)."""
+        L = self.lanes[lane]
+        assert L is not None and L.pos + 1 == len(L.tokens), "end_turn without a prefill on the lane"
+        raw = list(emitted) if raw is None else list(raw)
+        emitted = [int(t) for t in emitted]
+        assert raw[: len(emitted)] == emitted and raw[0] == L.tokens[-1], (raw[:4], emitted[:4], L.tokens[-1])
+        prompt = L.tokens[:-1]
+        pos = len(prompt) + len(raw) - 1
+        toks = prompt + [int(t) for t in raw]
+        if len(raw) > len(emitted):  # overshoot: keep prompt + emitted
+            c = len(prompt) + len(emitted)
+            if verify is not None and verify[0] + 1 <= c <= verify[0] + verify[1] + 1:
+                self.ops.rollback(lane, c - 1 - verify[0])
+                self.stats["rollbacks"] += 1
+                self._drop_lane_above(lane, c)
+                pos, toks = c, prompt + emitted
+            else:  # no snapshot for it: the lane is not continued (its points up to P stay)
+                self._drop_lane_above(lane, len(prompt))
+                self.lanes[lane] = None
+                return
+        self.lanes[lane] = LaneState(toks, pos, L.clean and pos == len(prompt) and pos % self.seg == 0, verify)
+        if self.save_turn and pos > len(prompt):
+            pend = toks[pos] if len(toks) > pos else None
+            self._save(lane, ChainKeys(toks, self.seg), pos, "turn", pend)
+
+    def forget(self, lane: int):
+        """the lane's state is changed by someone else (e.g. a prefill without the cache): drop what it holds"""
+        self.store.drop_lane(lane)
+        self.lanes[lane] = None
+
+    # ---------------------------------------------------------------------------------------------- internals
+    def _save(self, lane, keys: ChainKeys, h: int, kind: str, drafter_token, hidden: bool = False):
+        k = keys.key(h)
+        if (h, k) in self.store.entries:
+            return
+        gdp, nb = self.ops.save_gdp(lane)
+        hid = None
+        if hidden:
+            hid, hb = self.ops.hidden(lane)
+            nb += hb
+        ok = self.store.put(Point(k, h, kind, f"lane:{lane}", drafter_token, bytes_host=nb), gdp, nb, hidden=hid)
+        if ok:
+            self.stats["saved"][kind] = self.stats["saved"].get(kind, 0) + 1
+
+    def _drop_lane_above(self, lane: int, h: int):
+        """KV rows >= h of the lane are about to be rewritten: its points past h go"""
+        st = self.store
+        for k in [k for k, e in st.entries.items() if e.point.where == f"lane:{lane}" and e.point.h > h]:
+            assert st.entries[k].pins == 0
+            st._drop(k)
+
+    def _release_lane(self, lane: int):
+        """the lane takes another history: spill its points (one KV image) or drop them"""
+        L, st = self.lanes[lane], self.store
+        mine = st.lane_points(lane)
+        if mine and self.spill and L is not None:
+            rows = max(e.point.h for e in mine)
+            kv = self.ops.save_kv(lane, rows)
+            if st.spill_lane(lane, kv):
+                self.stats["spills"] += 1
+        else:
+            st.drop_lane(lane)
+        self.lanes[lane] = None
+
+
+# ------------------------------------------------------------------------------------------------------ device ops
+
+
+class DeviceOps:
+    """PrefixCache's device side for NC95Device lane states (tt/prefix_store.Transfers: whole tensors, blocking)."""
+
+    def __init__(self, m, states, seg: int, transfers: Transfers | None = None):
+        self.m, self.states, self.seg = m, list(states), seg
+        self.T = transfers or Transfers(m.mesh)
+        self.on_change = None  # callback(lane): a decoder's device-side inputs for the lane are stale
+
+    def _changed(self, lane):
+        if self.on_change is not None:
+            self.on_change(lane)
+
+    def save_gdp(self, lane):
+        return self.T.save_gdp(gdp_states(self.m, self.states[lane]))
+
+    def restore_gdp(self, lane, host):
+        self.T.restore_gdp(host, gdp_states(self.m, self.states[lane]))
+        self._changed(lane)
+
+    def save_kv(self, lane, rows) -> KVImage:
+        return self.T.save_kv(dsa_states(self.m, self.states[lane]), rows)
+
+    def restore_kv(self, lane, image: KVImage):
+        self.T.restore_kv(image, dsa_states(self.m, self.states[lane]))
+        self._changed(lane)
+
+    def reset(self, lane):
+        self.m.reset_state(self.states[lane])
+        self._changed(lane)
+
+    def set_pos(self, lane, pos):
+        self.states[lane]["pos"] = int(pos)
+
+    def hidden(self, lane):
+        import ttnn
+
+        t = ttnn.to_torch(ttnn.get_device_tensors(self.states[lane]["h_last"])[0]).float().reshape(-1).clone()
+        return t, t.numel() * 4
+
+    def mtp_row(self, lane, j, token, hidden):
+        import ttnn
+
+        g = self.m.mtp_row(self.states[lane], j, token, hidden, seg=self.seg)
+        ttnn.deallocate(g)
+
+    def rollback(self, lane, a):
+        from models.demos.blackhole.nc95.tt.gdp import GDPLayer
+
+        for s in gdp_states(self.m, self.states[lane]):
+            GDPLayer.commit(s, a, full=True)
+        self._changed(lane)
+
+    def prefill(self, lane, tokens, mtp, params, hook):
+        self._changed(lane)
+        h = None if hook is None else (lambda st, b: hook(b))
+        return self.m.prefill(tokens, self.states[lane], seg=self.seg, mtp=mtp, params=params, hook=h)

@@ -41,10 +41,11 @@
 #   --additional-config '{"tt": {"l1_small_size": 24576, "trace_region_size": 64 MiB, "sample_on_device_mode": "all",
 #   "worker_l1_size": 1394752}}' (worker_l1_size: NC95_KERNEL_CONFIG_EXTRA_KIB*, default 64; 0 leaves it out).
 #
-# NC95_VLLM_MISTRAL_COMPAT=1 (default 0; vLLM change pending the user's approval): chat completions with vLLM 0.31.0 and
-#   mistral_common >= 1.13 fail (400 "get_lark_from_jinja() missing ... 'force_tool_names'"); this puts
-#   tools/vllm_compat (a sitecustomize defaulting force_tool_names to False, refusing any other vLLM) first on the
-#   server's PYTHONPATH and checks it before the launch. /v1/completions does not need it.
+# NC95_VLLM_MISTRAL_COMPAT* (1: default, approved by the user 2026-12-20; 0: off): chat completions with vLLM 0.31.0
+#   and mistral_common >= 1.13 fail without it (400 "get_lark_from_jinja() missing ... 'force_tool_names'"); 1 puts
+#   tools/vllm_compat (a sitecustomize defaulting force_tool_names to False, refusing any other vLLM or signature: exit
+#   87) first on the server's PYTHONPATH and checks it before the launch (a refusal stops the launch, exit 2).
+#   /v1/completions does not need it. The launch line says whether it is on.
 #
 # NC95_VLLM_PREFIX_CACHE* (1: default; 0; strict) prefix reuse in the model (N34's tt/prefix_cache.PrefixCache, N35
 #   stage 5): 1 continues a lane's own conversation or restores a saved point (on the lane, or spilled to the host
@@ -167,15 +168,16 @@ case "$NC95_VLLM_PREFIX_CACHE" in
     0|1|strict) ;;
     *) echo "nc95_vllm_serve.sh: NC95_VLLM_PREFIX_CACHE must be 0, 1 or strict" >&2; exit 2 ;;
 esac
-compat_note="mistral_common grammar compat shim off (chat completions need NC95_VLLM_MISTRAL_COMPAT=1)"
-if [[ "${NC95_VLLM_MISTRAL_COMPAT:-0}" == 1 ]]; then
+export NC95_VLLM_MISTRAL_COMPAT="${NC95_VLLM_MISTRAL_COMPAT:-1}"
+compat_note="mistral_common grammar compat shim off (NC95_VLLM_MISTRAL_COMPAT=0: chat completions fail with vLLM 0.31.0 + mistral_common >= 1.13)"
+if [[ "$NC95_VLLM_MISTRAL_COMPAT" == 1 ]]; then
     export PYTHONPATH="$TOOLS_DIR/vllm_compat:$PYTHONPATH"
     # the sitecustomize installs it in this check too (exit 87 if it does not apply)
     compat_note="$(python -c 'import nc95_mistral_compat as c; print(c.describe())')" || {
         echo "nc95_vllm_serve.sh: the mistral compat shim refused this environment (NC95_VLLM_MISTRAL_COMPAT=1)" >&2
         exit 2
     }
-elif [[ "${NC95_VLLM_MISTRAL_COMPAT:-0}" != 0 ]]; then
+elif [[ "$NC95_VLLM_MISTRAL_COMPAT" != 0 ]]; then
     echo "nc95_vllm_serve.sh: NC95_VLLM_MISTRAL_COMPAT must be 0 or 1" >&2
     exit 2
 fi

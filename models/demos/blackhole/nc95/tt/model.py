@@ -59,6 +59,15 @@ PREFILL_SEG_CHOICES = (8192, 4096)
 # fraction of the largest free block a segment's worst-case transient may take: the rest absorbs fragmentation (262k
 # seg 4096 died at an ~0.8 GB need with 1.09 GB free: 324 MB free but no 101 MB block) and the program-cache growth
 PREFILL_SEG_FRAC = float(os.environ.get("NC95_PREFILL_SEG_FRAC", "0.6"))
+# N33: release the device embedding table (N22 stage 2, ~0.8 GB / card) during a prefill whose own worst-case need is
+# over the budget with the table resident, when releasing it gives a larger budget (open_serving places the table
+# under the top free block, so its hole merges); uploaded again from the pinned host copy after the prefill (~18 ms).
+# Decode traces are released before every prefill; a moved upload releases them again and checks none survives.
+# "0" = never, "force" = every prefill (tests).
+EMB_EVICT = os.environ.get("NC95_EMB_EVICT", "1") != "0"
+EMB_EVICT_FORCE = os.environ.get("NC95_EMB_EVICT", "1") == "force"
+# test only: a per-card blocker (MB; -1 = the table's size) allocated while the table is released (forces a move)
+EMB_EVICT_BLOCK_MB = int(os.environ.get("NC95_EMB_EVICT_BLOCK_MB", "0"))
 
 
 def prefill_need_mb(seg: int, max_ctx: int) -> float:
@@ -169,6 +178,7 @@ class NC95Device:
         if self.lanes > 1 and max_ctx > LANE_MAX_CTX:
             raise ValueError(f"nc95: {self.lanes} lanes allow at most {LANE_MAX_CTX} context per lane (asked {max_ctx})")
         self.decoders = []  # traced decoders on this model (tt/decode.py); see release_traces
+        self.evict_log = []  # N33: embedding release / upload records around prefills (addresses, moved, recaptured)
         self.mesh = mesh
         self.ops = ops = Ops(mesh)
         self.tp = ops.tp
@@ -337,7 +347,61 @@ class NC95Device:
         served = getattr(self, "serving", None)  # N32: open_serving warmed the passes of one segment size
         assert served is None or seg == served["seg"], ("prefill segment differs from the served one", seg, served["seg"])
         self.release_traces()  # prefill runs programs for new shapes: no captured trace may be alive (decode.py)
-        return self._prefill_fixed(tokens, st, seg, mtp, params)
+        if not self._prefill_evicts(P, seg):
+            return self._prefill_fixed(tokens, st, seg, mtp, params)
+        emb, blk = self.emb_dev, None
+        emb.release()
+        rec = {"P": P, "release_addr": emb.released_addr}
+        if EMB_EVICT_BLOCK_MB:  # test: a blocker in the hole forces the upload elsewhere
+            from models.demos.blackhole.nc95.tt import fused as F
+
+            blk = (F.allocate((1, 1, emb.V, emb.D // emb.tp), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, self.mesh)
+                   if EMB_EVICT_BLOCK_MB < 0 else
+                   F.allocate((1, 1, EMB_EVICT_BLOCK_MB * 256, 1024), ttnn.float32, ttnn.TILE_LAYOUT, self.mesh))
+        try:
+            return self._prefill_fixed(tokens, st, seg, mtp, params)
+        finally:
+            emb.upload()
+            if blk is not None:
+                ttnn.deallocate(blk)
+            rec.update({"upload_addr": emb.w.buffer_address(), "moved": emb.moved, "recaptured": emb.moved})
+            if emb.moved:  # every trace captured against the old address must go (all decoders, lanes, buckets)
+                self.release_traces()
+                held = [type(d).__name__ for d in self.decoders if getattr(d, "traces", None)]
+                if held:
+                    raise RuntimeError(f"nc95: embedding table moved but traces survive release: {held}")
+            self.evict_log.append(rec)
+            print(f"nc95: embedding evict {rec}", flush=True)
+
+    def _prefill_evicts(self, P: int, seg: int) -> bool:
+        """(N33) release the device table for this prefill iff the prompt's own worst-case need (rows min(P, seg),
+        P keys) is over the resident budget and releasing raises the budget (both from _budgets)."""
+        emb = getattr(self, "emb_dev", None)
+        if not EMB_EVICT or emb is None or not emb.resident:
+            return False
+        if EMB_EVICT_FORCE:
+            return True
+        rb, eb = self._budgets()
+        return eb > rb and prefill_need_mb(min(P, seg), P) > rb
+
+    def _budgets(self):
+        """(N33) (resident, released) prefill budgets in MB: PREFILL_SEG_FRAC x the largest free DRAM block with the
+        device table resident / released. Set by serving.open_serving at the end of the open; else measured once here
+        (release, look, upload; call after every buffer is allocated)."""
+        if getattr(self, "_budget_mb", None) is None:
+            v = R.dram_view(self.mesh)
+            rb = eb = PREFILL_SEG_FRAC * v["largest_free_gb"] * 1e3
+            emb = getattr(self, "emb_dev", None)
+            if emb is not None and emb.resident:
+                emb.release()
+                try:
+                    eb = PREFILL_SEG_FRAC * R.dram_view(self.mesh)["largest_free_gb"] * 1e3
+                finally:
+                    emb.upload()
+                    if emb.moved:
+                        self.release_traces()
+            self._budget_mb = (rb, eb)
+        return self._budget_mb
 
     # ------------------------------------------------------------------------------------------------ N32 fixed forms
     def cache_rows(self) -> int:

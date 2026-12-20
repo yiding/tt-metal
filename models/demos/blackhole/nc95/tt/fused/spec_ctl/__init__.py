@@ -134,22 +134,37 @@ class DevEmbedding:
         self.m, mesh = m, m.mesh
         self.tp = m.tp
         V, D = tuple(m.emb.shape)
-        self.D = D
+        self.V, self.D = V, D
+        mapper = ttnn.ShardTensorToMesh(mesh, dim=1) if self.tp > 1 else ttnn.ReplicateTensorToMesh(mesh)
+        # N33: the host copy (per-card shards) is kept for release / upload; the first copy pins it (> 32 MB writes)
+        self.host = ttnn.from_torch(m.emb.to(torch.bfloat16).contiguous(), dtype=ttnn.bfloat16,
+                                    layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=mapper)
         self.w = None
+        self.released_addr = None  # the address the table had at its last release (None: not released since)
+        self.moved = False  # the last upload landed elsewhere than the last release's address
         self.upload()
 
+    @property
+    def resident(self) -> bool:
+        return self.w is not None
+
     def upload(self):
-        """(re)allocate and write the table (N32 open_serving places it after the warm-up; N33 may evict it)"""
+        """(re)allocate the table and copy it from the pinned host copy (bitwise the same table; N32 open_serving
+        places it after the warm-up, N33 evicts it during long prefills). Sets `moved` when it lands at another
+        address than at the last release: every trace captured against the old address is then stale."""
         if self.w is None:
-            mesh = self.m.mesh
-            mapper = ttnn.ShardTensorToMesh(mesh, dim=1) if self.tp > 1 else ttnn.ReplicateTensorToMesh(mesh)
-            self.w = ttnn.from_torch(self.m.emb.to(torch.bfloat16).contiguous(), dtype=ttnn.bfloat16,
-                                     layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh, mesh_mapper=mapper, memory_config=DRAM)
+            w = ttnn.allocate_tensor_on_device(ttnn.Shape([self.V, self.D // self.tp]), ttnn.bfloat16,
+                                               ttnn.ROW_MAJOR_LAYOUT, self.m.mesh, DRAM)
+            ttnn.copy_host_to_device_tensor(self.host, w)
+            self.w = w
+            self.moved = self.released_addr is not None and w.buffer_address() != self.released_addr
+            self.released_addr = None
         return self.w
 
     def release(self):
-        """free the table's DRAM (no trace using it may run until upload())"""
+        """free the table's DRAM (no trace using it may run until upload()); keeps the address for `moved`"""
         if self.w is not None:
+            self.released_addr = self.w.buffer_address()
             ttnn.deallocate(self.w)
             self.w = None
 

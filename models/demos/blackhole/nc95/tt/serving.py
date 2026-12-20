@@ -299,7 +299,13 @@ def open_serving(m, states, decoders=(), seg: int | None = None, sampled: bool =
         emb.release()
         v1 = R.dram_view(m.mesh)
         emb.upload()
+        if emb.moved:  # (N33) the decode warm's traces read the old address
+            m.release_traces()
+        info["emb_moved_end"] = emb.moved
         info["emb_merges_top_end"] = abs((v1["largest_free_gb"] - dv["largest_free_gb"]) - info["emb_table_gb"]) < 1e-3
+        # N33: the prefill budgets with the table resident / released (model._prefill_evicts)
+        m._budget_mb = (M.PREFILL_SEG_FRAC * dv["largest_free_gb"] * 1e3, M.PREFILL_SEG_FRAC * v1["largest_free_gb"] * 1e3)
+        info["budget_mb"] = [round(x, 1) for x in m._budget_mb]
     if forbid:
         m.mesh.set_program_cache_misses_allowed(False)
     info["forbidden"] = bool(forbid)

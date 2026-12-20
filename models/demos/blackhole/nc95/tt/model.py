@@ -44,12 +44,16 @@ HEAD_ARGMAX_FUSED = os.environ.get("NC95_HEAD_ARGMAX_FUSED", "1") != "0"
 # (tt/fused/resid run_rows: one core per row tile, the TP all-reduce adds folded into the write); "0" = the composed
 # ops.write / ops.read chain for prefill
 RESID_PREFILL = os.environ.get("NC95_RESID_PREFILL", "1") != "0"
-# N26: prefill segment rows (prefill() / LaneDriver default; bounds the activation workspace). Longer segments amortize
-# the per-call weight reads (routed experts, linears' interleaved copies) over more rows (8k prefill: 2048 -> 4096
-# -8.6%, -> 8192 -14%). Default: chosen once per model at its first prefill (state, decoders / lanes buffers and the
-# trace region exist by then) from the largest free DRAM block, against the worst-case prefill transient at max_ctx
-# (`prefill_need_mb`); NC95_PREFILL_SEG=<rows> fixes it.
-PREFILL_SEG = int(os.environ["NC95_PREFILL_SEG"]) if os.environ.get("NC95_PREFILL_SEG") else None
+# N26 / N33: prefill segment rows (prefill() / LaneDriver default; bounds the activation workspace). Longer segments
+# amortize the per-call weight reads (routed experts, linears' interleaved copies) over more rows (8k prefill: 2048 ->
+# 4096 -8.6%, -> 8192 -14%). N33: fixed at PREFILL_SEG_FIXED (8192) in every config (fixed-shapes policy); the serving
+# open checks that its worst-case transient fits PREFILL_SEG_FRAC of the largest free block (with the device embedding
+# released if that is larger) and fails loudly otherwise. Overrides: NC95_PREFILL_SEG=<rows> fixes another size;
+# NC95_PREFILL_SEG=auto = the N26 free-DRAM choice (largest of PREFILL_SEG_CHOICES that fits, else PREFILL_SEG_MIN).
+PREFILL_SEG_FIXED = 8192
+_SEG_ENV = os.environ.get("NC95_PREFILL_SEG", "")
+PREFILL_SEG_AUTO = _SEG_ENV == "auto"
+PREFILL_SEG = int(_SEG_ENV) if _SEG_ENV and not PREFILL_SEG_AUTO else (None if PREFILL_SEG_AUTO else PREFILL_SEG_FIXED)
 PREFILL_SEG_MIN = 2048
 # N33: prefill (rows > resid.MAX_ROWS, no trace dict) frees its dead activations at their last use: the embedded rows
 # after the stream fan-out, each replaced residual stream S, the mixer / FFN inputs, and each block output y after its
@@ -71,16 +75,13 @@ EMB_EVICT_FORCE = os.environ.get("NC95_EMB_EVICT", "1") == "force"
 EMB_EVICT_BLOCK_MB = int(os.environ.get("NC95_EMB_EVICT_BLOCK_MB", "0"))
 
 
-def prefill_need_mb(seg: int, max_ctx: int) -> float:
-    """Worst-case prefill DRAM transient per card (MB) of a `seg`-row segment with up to `max_ctx` keys (N26 graph-capture
-    fit, tools/n26_seg_peak, ctx32k at seg 2048 / 4096 / 8192): the larger of the MoE tail peak of a row-unaligned
-    last segment (S + resid run_rows output + composed all_reduce staging, 0.211 MB/row) and the DSA select peak
-    (0.160 MB/row of row buffers + [V|K] pack 1 KB and indexer key slice 256 B per key + the score block, rows x
-    keys x bf16 up to PREFILL_SCORE_MB)."""
-    from models.demos.blackhole.nc95.tt.dsa import PREFILL_SCORE_MB
-
-    score = min(PREFILL_SCORE_MB * 1.048576, 2e-6 * seg * max_ctx)
-    return max(0.2111 * seg, 0.1597 * seg + 1.28e-3 * max_ctx + score)
+def prefill_need_mb(seg: int, max_ctx: int = 0) -> float:
+    """Worst-case prefill DRAM transient per card (MB) of a `seg`-row pass (N33 recalibration, n26_seg_peak graph
+    capture after the prefill frees, the drafter frees, N32's fixed forms and option 3's 2048-row select sub-segments:
+    seg 8192 peaks 1037-1048 MB at pass 0 (incl. the first prefill's persistents), 952-954 MB at every depth to 262k,
+    drafter 920 MB): 0.128 MB per row, no key-count term (the select's score blocks and sub-segments are bounded).
+    max_ctx is kept for callers; it no longer matters."""
+    return 0.128 * seg
 # N32: fixed-shape serving. Prefill passes run on a fixed set of row forms (the pass rows `seg` and the tail forms
 # below it, `prefill_forms`); a tail of n rows is padded to the smallest form >= n with pad tokens whose rows never
 # reach state (GDP identity updates, zero cache rows, no expert routes) and whose outputs are never read. The DSA key
@@ -477,12 +478,13 @@ class NC95Device:
         return t0, g_last
 
     def prefill_seg(self) -> int:
-        """The default prefill segment rows: NC95_PREFILL_SEG, else chosen once (first call) as the largest of
+        """The default prefill segment rows: PREFILL_SEG (8192, or NC95_PREFILL_SEG=<rows>); with NC95_PREFILL_SEG=auto
+        chosen once (first call) as the largest of
         PREFILL_SEG_CHOICES whose worst-case transient at max_ctx fits PREFILL_SEG_FRAC of the largest free DRAM block,
         else PREFILL_SEG_MIN. Call it (or prefill) after the state, decoders and lanes buffers are allocated."""
         if PREFILL_SEG:
             return PREFILL_SEG
-        if getattr(self, "_prefill_seg", None) is None:
+        if getattr(self, "_prefill_seg", None) is None:  # NC95_PREFILL_SEG=auto
             v = R.dram_view(self.mesh)
             budget = PREFILL_SEG_FRAC * v["largest_free_gb"] * 1e3
             seg = next((s for s in PREFILL_SEG_CHOICES if prefill_need_mb(s, self.max_ctx) <= budget), PREFILL_SEG_MIN)

@@ -248,6 +248,28 @@ def place_embedding(m, info: dict | None = None):
     info["emb_merges_top"] = abs((v1["largest_free_gb"] - v0["largest_free_gb"]) - tb) < 1e-3
 
 
+def prefill_margin(m, seg: int, info: dict, released: dict | None) -> None:
+    """(N33) the fixed segment's fit is proven by the open itself (the form-`seg` warm runs the pass's peak with the
+    device embedding released; an OOM there fails the open, see warm_prefill); recorded here: the margin of the
+    estimated peak (model.prefill_need_mb) under the free DRAM with the table released / resident. Measured at the
+    open, before the first served cycle's one-time ~17 MB per card (2x131k qD soak: ~109 small non-tensor blocks per
+    bank, most likely program binaries in the top-down region plus small runtime buffers; the layout is static
+    after it)."""
+    need = M.prefill_need_mb(min(seg, m.cache_rows()))
+    dv = R.dram_view(m.mesh)
+    rel = released or dv
+    info["fit"] = {"seg": seg, "need_mb": round(need, 1),
+                   "free_released_mb": round(rel["free_gb"] * 1e3, 1),
+                   "largest_released_mb": round(rel["largest_free_gb"] * 1e3, 1),
+                   "margin_released_mb": round(rel["free_gb"] * 1e3 - need, 1),
+                   "free_resident_mb": round(dv["free_gb"] * 1e3, 1),
+                   "largest_resident_mb": round(dv["largest_free_gb"] * 1e3, 1)}
+    f = info["fit"]
+    print(f"nc95: prefill fit seg {seg}: need ~{f['need_mb']} MB, free with the table released {f['free_released_mb']} MB "
+          f"(largest {f['largest_released_mb']}), margin {f['margin_released_mb']} MB; table resident: free "
+          f"{f['free_resident_mb']} (largest {f['largest_resident_mb']})", flush=True)
+
+
 def open_serving(m, states, decoders=(), seg: int | None = None, sampled: bool = True, forbid: bool = True) -> dict:
     """Warm every serving program of model `m` for `states` (the sequence states, all allocated) and `decoders`
     (Decoder / SpecDecoder / LaneDecoder / LaneSpecDecoder / LaneDriver), reset the states, then (forbid) make any
@@ -269,7 +291,14 @@ def open_serving(m, states, decoders=(), seg: int | None = None, sampled: bool =
     if emb is not None:
         emb.release()
     info = {"seg": seg, "max_ctx": m.max_ctx, "lanes": m.lanes, "before": snap(m.mesh)}
-    warm_prefill(m, states[0], seg, info)
+    try:  # N33: the form-seg warm with the table released is the fit proof of the fixed segment
+        warm_prefill(m, states[0], seg, info)
+    except RuntimeError as e:
+        if "Out of Memory" not in str(e):
+            raise
+        raise RuntimeError(f"nc95: prefill segment {seg} does not fit at max_ctx {m.max_ctx} x {m.lanes} lane(s): the "
+                           f"serving warm ran out of DRAM with the embedding table released ({snap(m.mesh)}). "
+                           "Override: NC95_PREFILL_SEG=<rows> / auto") from e
     info["after_prefill"] = snap(m.mesh)
     info["dram_after_prefill_warm"] = R.dram_view(m.mesh)
     if emb is not None:
@@ -306,6 +335,7 @@ def open_serving(m, states, decoders=(), seg: int | None = None, sampled: bool =
         # N33: the prefill budgets with the table resident / released (model._prefill_evicts)
         m._budget_mb = (M.PREFILL_SEG_FRAC * dv["largest_free_gb"] * 1e3, M.PREFILL_SEG_FRAC * v1["largest_free_gb"] * 1e3)
         info["budget_mb"] = [round(x, 1) for x in m._budget_mb]
+    prefill_margin(m, seg, info, v1 if emb is not None else None)
     if forbid:
         m.mesh.set_program_cache_misses_allowed(False)
     info["forbidden"] = bool(forbid)

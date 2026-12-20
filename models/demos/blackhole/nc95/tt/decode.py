@@ -92,6 +92,17 @@ def bucket(nkeys: int, smax: int) -> int:
     return min(b, smax)
 
 
+
+def _commit_fold():
+    from models.demos.blackhole.nc95.tt import gdp
+
+    return gdp.COMMIT_FOLD
+
+
+def gdp_states(m, st):
+    """the fused GDP layer states of model state st"""
+    return [st["layers"][bi] for bi, L in m.layers.items() if L["kind"] == "gdp" and st["layers"][bi].get("fused")]
+
 class StepInputs:
     """Persistent device inputs of a `rows`-row step: embedded rows x fp32 [1, 1, rows, D], row positions
     pos_f fp32 [1, 1, rows, 1] and pos_i (rows x int32 [1])."""
@@ -198,6 +209,9 @@ class Decoder:
         """Run the target on `rows` tokens at positions pos0..; returns the greedy token ids (torch [rows]), or (N23,
         rows 1, params a sampling.SamplingParams not greedy) the sampled next token (torch [1]).
         The state's KV rows pos0.. and GDP states advance (callers own st['pos'])."""
+        from models.demos.blackhole.nc95.tt import gdp
+
+        gdp.settle(gdp_states(self.m, self.st))  # N29: a speculative decoder's pending commit first
         m = self.m
         kind = "g" if params is None or params.greedy else ("s" if params.device_ok else "h")
         if kind == "s":
@@ -276,6 +290,7 @@ class SpecDecoder:
         self._rep = rep
         self.key_ar = m.key_arange(self.smax)
         self.dev = SPEC_DEV and COMMIT_FUSED and all(s.get("fused") for s in self.gdp)
+        self.fold = self.dev and _commit_fold()  # N29: the commit folded into the next verify (tt/gdp.py)
         self.ctl, self._dev_next, self.emb = None, None, None
         self._dev_kind = "g"  # N23: which kind of step left the device inputs ("g" greedy / "s" sampled)
         if self.dev:  # N22 device accept (module SPEC_DEV)
@@ -299,8 +314,17 @@ class SpecDecoder:
         self.stats = {"steps": 0, "accepted": [], "verify_ms": [], "commit_ms": [], "draft_ms": [], "chain_ms": []}
 
     # ------------------------------------------------------------------------------------------- traced units
+    def _fold(self):
+        """N29: the folding context of this decoder's verify (device accept + COMMIT_FOLD), or a no-op"""
+        import contextlib
+
+        from models.demos.blackhole.nc95.tt import gdp
+
+        return gdp.folding(self.ctl, [self.gdp]) if self.fold else contextlib.nullcontext()
+
     def _verify(self, Sp):
-        h = self.m.forward_x(self.vin.x, self.st, self.vin.devpos(self.key_ar, Sp))
+        with self._fold():
+            h = self.m.forward_x(self.vin.x, self.st, self.vin.devpos(self.key_ar, Sp))
         ttnn.copy(h, self.Hv)
         return self.m.head_top1(h, self.m.vocab_ar)
 
@@ -321,7 +345,8 @@ class SpecDecoder:
         from models.demos.blackhole.nc95.tt.fused import gdp_commit
 
         self.ctl.accept(self._verify(Sp))
-        gdp_commit.run(self.gdp, [0] * len(self.gdp), abuf=self.ctl.abuf)
+        if not self.fold:  # N29: else the next verify folds it in
+            gdp_commit.run(self.gdp, [0] * len(self.gdp), abuf=self.ctl.abuf)
 
     def _draft_dev(self, Sp):
         self.ctl.pick(self._draft(Sp), bump=False)
@@ -347,7 +372,8 @@ class SpecDecoder:
         from models.demos.blackhole.nc95.tt.fused import gdp_commit, head_sample
 
         m, ctl, sc = self.m, self.ctl, self.sctl
-        h = m.forward_x(self.vin.x, self.st, self.vin.devpos(self.key_ar, Sp))
+        with self._fold():
+            h = m.forward_x(self.vin.x, self.st, self.vin.devpos(self.key_ar, Sp))
         ttnn.copy(h, self.Hv)
         pos = [self.vin.pos_i[0]]
         lg, pair, st = m.sample_rows(h, sc.sp, ctl.drafts, pos, 1, self.R, self.k, probe=True)
@@ -357,7 +383,8 @@ class SpecDecoder:
                                    abuf=ctl.abuf, qbuf=sc.qbuf, stats=st)
         sc.final(st, m.gather0(res))
         ttnn.deallocate(lg)
-        gdp_commit.run(self.gdp, [0] * len(self.gdp), abuf=ctl.abuf)
+        if not self.fold:
+            gdp_commit.run(self.gdp, [0] * len(self.gdp), abuf=ctl.abuf)
         return pair
 
     def _pick_s(self, hrow, bump):
@@ -522,6 +549,16 @@ class SpecDecoder:
         return out
 
     def step(self, t0, drafts, p, params=None):
+        """N29: the GDP states settled (pending commits of other decoders materialized) around _step"""
+        from models.demos.blackhole.nc95.tt import gdp
+
+        gdp.settle(self.gdp, keep=self.ctl if self.fold else None)
+        out = self._step(t0, drafts, p, params)
+        if self.fold:
+            gdp.mark_pending(self.ctl, [self.gdp])
+        return out
+
+    def _step(self, t0, drafts, p, params=None):
         """One speculative step; returns (emitted tokens, next drafts). params (N23): sampling.SamplingParams; not
         greedy -> the sampled step (rejection sampling on the device; device accept path and device params only)."""
         if params is not None and not params.greedy:

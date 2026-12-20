@@ -91,12 +91,21 @@ def _lanes(x):
     return list(x) if isinstance(x, (list, tuple)) else [x]
 
 
-def run(P, db, win, taps, gc, o_norm, S, *, heads: int, rows: int, snap=None, hist=None, out=None):
+def run(P, db, win, taps, gc, o_norm, S, *, heads: int, rows: int, snap=None, hist=None, out=None, shard=None,
+        fold=None):
     """One fused GDP step over `rows` rows; returns out. `snap` and `hist` together make it a verify.
 
     N13 lanes mode: win, S (and snap, hist) given as lists of B per-lane states; P / db then hold B x rows rows
     (lane-major: lane l = rows l*rows..), lane l's heads run on their own cores (B x heads cores) against lane l's
-    state and write output rows l*rows.. . Per lane the arithmetic is the B=1 program's on the same rows (bitwise)."""
+    state and write output rows l*rows.. . Per lane the arithmetic is the B=1 program's on the same rows (bitwise).
+
+    shard (N29): an L1 width-sharded memory config (wo's DRAM-sharded activation layout): the output tiles are also
+    written there; returns (out, shard tensor).
+
+    fold (N29, verify only): (abuf, words): the commit of the previous verify folded into this one. Lane l's accepted
+    row is abuf word words[l] (tt/fused/spec_ctl); when it is < rows - 1 the state is read from snapshot a and the
+    window from history rows a+1..a+3 (what gdp_commit would have written first; the history is the previous verify's,
+    same rows). Exact."""
     mesh = P.device()
     wins, Ss = _lanes(win), _lanes(S)
     B = len(wins)
@@ -105,6 +114,10 @@ def run(P, db, win, taps, gc, o_norm, S, *, heads: int, rows: int, snap=None, hi
     verify = snap is not None
     assert (hist is not None) == verify
     snaps, hists = (_lanes(snap), _lanes(hist)) if verify else (Ss, wins)
+    if fold is not None:
+        assert verify and len(fold[1]) == B, (verify, fold)
+        for sn, hi in zip(snaps, hists):
+            assert int(tuple(sn.shape)[0]) == rows and int(tuple(hi.shape)[-2]) == rows + 3, (sn.shape, hi.shape, rows)
     assert len(snaps) == B and len(hists) == B
     H, dk, dv, nh = heads, 128, 64, 3
     nq, nk, nv = H * dk, H * nh * dk, H * nh * dv
@@ -113,6 +126,18 @@ def run(P, db, win, taps, gc, o_norm, S, *, heads: int, rows: int, snap=None, hi
     assert int(tuple(P.shape)[-2]) == B * rows, (P.shape, B, rows)
     if out is None:
         out = fp.allocate([1, 1, B * rows, H * dv], BF16, ttnn.TILE_LAYOUT, mesh)
+    sh_rt, sht = [0, 1, 0], None
+    if shard is not None:
+        from models.demos.blackhole.nc95.tt.fused import resid as _r
+
+        spec = shard.shard_spec
+        sw = int(spec.shape[1])
+        assert shard.memory_layout == ttnn.TensorMemoryLayout.WIDTH_SHARDED and int(spec.shape[0]) == 32 and sw % 32 == 0
+        scs = [c for rg in spec.grid.ranges() for c in _r._range_cores(rg)]
+        assert len(scs) * sw == H * 64, (len(scs), sw, H)
+        sht = fp.allocate([1, 1, B * rows, H * 64], BF16, ttnn.TILE_LAYOUT, mesh, shard)
+        nmap = _r.noc_coords(mesh)
+        sh_rt = [sht.buffer_address(), sw // 32, len(scs)] + [v for c in scs for v in nmap[(c.x, c.y)]]
     debug = os.environ.get("NC95_GDP_DEBUG") == "1"
     dvs = 1 if debug else DVS
     cores = cores_for(B * H * dvs)
@@ -122,11 +147,13 @@ def run(P, db, win, taps, gc, o_norm, S, *, heads: int, rows: int, snap=None, hi
         return h * 4, nq // 32 + h * 12, (nq + nk) // 32 + h * 6, C // 32 + h * 2
 
     r_cta = [rows, dbt, H, dvs]
-    for t in (P, wins[0], *taps, db, gc, o_norm, Ss[0]):
+    for t in (P, wins[0], *taps, db, gc, o_norm, Ss[0], snaps[0], hists[0]):
         r_cta += fp.accessor_args(t)
+    r_cta.append(int(fold is not None))
     w_cta = [rows, H, int(verify), dvs]
     for t in (wins[0], Ss[0], snaps[0], hists[0], out):
         w_cta += fp.accessor_args(t)
+    w_cta.append(sh_rt[2])  # N29: the shard core count (the runtime-arg count differs: its own program)
 
     def r_addr(l):
         return [P.buffer_address(), wins[l].buffer_address(), *(t.buffer_address() for t in taps), db.buffer_address(),
@@ -154,12 +181,18 @@ def run(P, db, win, taps, gc, o_norm, S, *, heads: int, rows: int, snap=None, hi
         return noc[(c.x, c.y)]
 
     zero4 = (0, 0, 0, 0)
+
+    def fold_rt(l, h, d):  # N29: abuf, word, R, snap, hist; the other half's core
+        f = [fold[0].buffer_address(), int(fold[1][l]), rows] if fold is not None else [0, 0, 0]
+        return f + [snaps[l].buffer_address(), hists[l].buffer_address(), *(xy(l, h, 1 - d) if dvs > 1 else zero4)]
+
     reader = fp.reader_kernel(READER, crs, r_cta,
-                              [(c, [*r_addr(l), h, *cols(h), l * rows, d, *(xy(l, h, 1 - d) if dvs > 1 else zero4)]) for (l, h, d), c in zip(lhd, cores)], defines)
+                              [(c, [*r_addr(l), h, *cols(h), l * rows, d, *fold_rt(l, h, d)]) for (l, h, d), c in zip(lhd, cores)],
+                              defines)
     writer = fp.writer_kernel(
         WRITER, crs, w_cta,
         [(c, [*w_addr(l), h, *cols(h)[:3], l * rows, B, *(xy(0, h, d) if B > 1 else zero4), d,
-              *(xy(l, h, 1 - d) if dvs > 1 else zero4)]) for (l, h, d), c in zip(lhd, cores)],
+              *(xy(l, h, 1 - d) if dvs > 1 else zero4), *sh_rt]) for (l, h, d), c in zip(lhd, cores)],
         defines)
     compute = fp.compute_kernel(COMPUTE, crs, [rows, dbt, H, dvs], [(c, [h, d]) for (l, h, d), c in zip(lhd, cores)],
                                 defines=defines, fp32_dest=True, unpack_to_dest_fp32=FP32_COPY_CBS)
@@ -168,9 +201,12 @@ def run(P, db, win, taps, gc, o_norm, S, *, heads: int, rows: int, snap=None, hi
     if B > 1:  # lanes mode: the lane-0 cores' receive buffer for the other lanes' output rows + its arrival count
         cbs.append(fp.cb_descriptor(39, BF16, fp.TILE_BYTES[BF16], 2 // dvs, crs))
     if B > 1 or dvs > 1:  # semaphore 0: lanes arrivals; semaphore 1: the dv halves' g hand-off
-        sems += [fp.semaphore_descriptor(i, crs) for i in (0, 1, 2)]  # 2: half 1's window reads landed
+        sems += [fp.semaphore_descriptor(i, crs) for i in (0, 1, 2)]  # 2 (N29): half 1's window reads landed
     desc = fp.program_descriptor([reader, writer, compute], cbs, sems)
-    io = [P, db, *wins, *taps, gc, o_norm, *Ss] + ([*snaps, *hists] if verify else []) + [out]
+    io = [P, db, *wins, *taps, gc, o_norm, *Ss] + ([*snaps, *hists] if verify else []) + ([fold[0]] if fold is not None else []) + [out] + ([sht] if sht is not None else [])
     fp.run_program(io, desc)
     out.update_tensor_topology(P.tensor_topology())
+    if sht is not None:
+        sht.update_tensor_topology(P.tensor_topology())
+        return out, sht
     return out

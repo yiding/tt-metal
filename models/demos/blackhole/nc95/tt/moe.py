@@ -67,13 +67,17 @@ AR_FOLD = os.environ.get("NC95_MOE_AR_FOLD", "1") != "0"
 RELU2_ROWS = os.environ.get("NC95_RELU2_ROWS", "1") != "0"
 
 
-def _relu2_bf16(ops, x, clamp):
-    """Ops.bf16(Ops.relu2(x, clamp)) of a bf16 linear output."""
+def _relu2_bf16(ops, x, clamp, w_next=None):
+    """Ops.bf16(Ops.relu2(x, clamp)) of a bf16 linear output. w_next (N29): the DS weight the result feeds: its
+    activation shard is written by the relu2 program too (attached to the output, ops.ds_attach)."""
     if x.dtype == ttnn.bfloat16 and x.layout == ttnn.TILE_LAYOUT:
         rows = int(tuple(x.shape)[-2])
         if SMALL_FUSED and rows <= FUSED_ROWS:
             from models.demos.blackhole.nc95.tt.fused import relu2
 
+            cfg = ops.ds_cfg(w_next, rows) if w_next is not None else None
+            if cfg is not None and all(v == 1 for v in tuple(x.padded_shape)[:-2]) and tuple(x.padded_shape)[-2] == 32:
+                return ops.ds_out(relu2.run(x, clamp, shard=cfg), w_next)
             return relu2.run(x, clamp)
         if RELU2_ROWS and rows > FUSED_ROWS and all(v == 1 for v in tuple(x.shape)[:-2]):
             from models.demos.blackhole.nc95.tt.fused import relu2
@@ -477,11 +481,12 @@ class MoELayer:
             from models.demos.blackhole.nc95.tt.fused import resid
 
             # bf16(rms(bf16(acc))); acc may be the gathered parts [tp, 1, T, 768] (summed in card order inside)
-            routed = ops.linear(resid.norm(acc, self.lnorm_rep), self.up, dtype=ttnn.float32)
+            xn = resid.norm(acc, self.lnorm_rep, shard=ops.ds_cfg(self.up, T))  # N29: + up's activation shard
+            routed = ops.linear(ops.ds_out(xn, self.up), self.up, dtype=ttnn.float32)
         else:
             acc = ops.f32(ops.bf16(acc))  # reference rounding point r(acc) before the latent norm
             routed = ops.linear(ops.rms(acc, self.lnorm), self.up, dtype=ttnn.float32)  # replicated
-        sh = _relu2_bf16(ops, ops.linear(xf, self.sw1), self.d.relu2_clamp)
+        sh = _relu2_bf16(ops, ops.linear(xf, self.sw1), self.d.relu2_clamp, self.sw2)
         part = ops.linear(sh, self.sw2, dtype=ttnn.float32)
         if ops.tp > 1 and parts and AR_FOLD and T <= FUSED_ROWS:
             from models.demos.blackhole.nc95.tt.fused import resid
@@ -502,5 +507,5 @@ class DenseFFN:
 
     def __call__(self, xf, parts=False):
         ops = self.ops
-        h = _relu2_bf16(ops, ops.linear(xf, self.w1), self.d.relu2_clamp)
+        h = _relu2_bf16(ops, ops.linear(xf, self.w1), self.d.relu2_clamp, self.w2)
         return ops.all_reduce(ops.linear(h, self.w2, dtype=ttnn.float32), parts=parts)

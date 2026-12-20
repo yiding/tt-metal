@@ -5,7 +5,9 @@
 // partial row sums to slot `me` of every core's gather CB (+ that core's semaphore p), then the normed output tiles.
 // Compile-time args: 0 K, 1 N; TensorAccessorArgs of out.
 // Runtime args: out address; first hidden tile k0; my index; semaphore ids 0, 1; then per core of the N: NoC 0 x, y,
-// NoC 1 x, y (the pair of this kernel's NoC is used).
+// NoC 1 x, y (the pair of this kernel's NoC is used); then (N29) the activation width-shard copy address (0: none),
+// tiles per shard core, shard core count and per shard core NoC 0 x, y, NoC 1 x, y: hidden tile t also goes to slot
+// t % TPC of shard core t / TPC.
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/circular_buffer.h"
@@ -51,6 +53,16 @@ void kernel_main() {
     const uint32_t l = CircularBuffer(cb_out).get_read_ptr();
     for (uint32_t k = 0; k < K; ++k) {
         noc_async_write(l + k * bf16_tile_bytes, O.get_noc_addr(k0 + k), bf16_tile_bytes);
+    }
+    constexpr uint32_t sb = noc_base + 4 * N;
+    const uint32_t sh_addr = get_arg_val<uint32_t>(sb), tpc = get_arg_val<uint32_t>(sb + 1);
+    if (sh_addr != 0) {
+        for (uint32_t k = 0; k < K; ++k) {
+            const uint32_t t = k0 + k, c = t / tpc;
+            const uint32_t x = get_arg_val<uint32_t>(sb + 3 + 4 * c + 2 * noc_index),
+                           y = get_arg_val<uint32_t>(sb + 3 + 4 * c + 2 * noc_index + 1);
+            noc_async_write(l + k * bf16_tile_bytes, get_noc_addr(x, y, sh_addr + (t % tpc) * bf16_tile_bytes), bf16_tile_bytes);
+        }
     }
     noc_async_write_barrier();
     CircularBuffer(cb_out).pop_front(K);

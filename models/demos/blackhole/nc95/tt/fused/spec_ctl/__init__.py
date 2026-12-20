@@ -10,7 +10,7 @@ draft as one-core programs, so they run inside the step's traces.
 
 Device buffers (`Ctl`, allocated once per decoder, before any capture):
   drafts uint32 [1, 32]: lane l's draft j at word l*k + j (the accept's input; picks write them), word 31 = pick count;
-  abuf   uint32 [1, 32]: a_l at word l (gdp_commit's device row);
+  abuf   uint32 [1, 32]: a_l at word l (gdp_commit's device row; N29: the next verify's folded commit, R - 1 = none);
   rec    uint32 [1, 64]: tgt at words l*R + r, a_l at 32 + l, picked drafts at 48 + l*k + n (the host's one read).
 Exact: the pick is NC95Device.pick_top1 (larger maximum, lower card on ties, -0 == +0).
 
@@ -50,14 +50,22 @@ class Ctl:
         assert lanes * R <= 32 and lanes * k <= 16 and lanes <= 2, (lanes, R, k)
         self.mesh, self.B, self.R, self.k = mesh, lanes, R, k
         self.drafts, self.abuf, self.rec = _u32(mesh, 32), _u32(mesh, 32), _u32(mesh, REC_WORDS)
+        self.fold_pend = {}  # N29 (tt/gdp.py): the states whose commit (row a in abuf) a later verify folds in
         self.p_i, self.onehot, self.cpos_f, self.cpos_i = list(p_i), list(onehot), list(cpos_f), list(cpos_i)
         self._rep = ttnn.ReplicateTensorToMesh(mesh)
         self.core = resid.cores_for(mesh, 1)[0]
+        self.reset_abuf()  # N29: nothing pending before the first accept (the folding verify reads it)
         self.emb = vpos_f is not None
         if self.emb:
             self.vpos_f, self.vpos_i = list(vpos_f), [list(v) for v in vpos_i]
             assert all(len(v) == R for v in self.vpos_i)
             self.idx_d, self.idx_c, self.idx_v = _u32(mesh, lanes * R), _u32(mesh, lanes), _u32(mesh, lanes * R)
+
+    def reset_abuf(self):
+        """N29: every abuf word <- R - 1 (all rows accepted: no commit pending; host -> device)"""
+        v = torch.full((1, 1, 1, 32), self.R - 1, dtype=torch.int32)
+        ttnn.copy_host_to_device_tensor(ttnn.from_torch(v, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT,
+                                                        mesh_mapper=self._rep), self.abuf)
 
     def set_drafts(self, drafts):
         """drafts[l]: lane l's k drafts (host -> device; the pick counter reset)."""

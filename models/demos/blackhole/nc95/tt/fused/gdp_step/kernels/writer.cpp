@@ -5,7 +5,7 @@
 // 0..2) and, for a verify, the history (X3 whole: rows 0..rows+2 = the conv inputs of window and rows); the state after
 // each row (verify: snapshot row t; the last row: the state); the gated-norm output tiles.
 // Compile-time args: 0 rows, 1 heads, 2 verify, 3 dvs (N19 dv split: this core's v columns / state / output tiles; half 0
-// also the q / k window columns, after half 1's reader signals semaphore 2; the g hand-off to the other half,
+// also the q / k window columns, after half 1's reader signals semaphore 2 (N29); the g hand-off to the other half,
 // semaphore 1); TensorAccessorArgs of window, state, snap, hist, out.
 // Runtime args: addresses of window, state, snap, hist, out; head; q, k, v first column tiles of the head; then (N13
 // lanes mode) row0, lanes, and the NoC-0 / NoC-1 x, y of the head's lane-0 core (same half); d and the NoC-0 / NoC-1
@@ -51,6 +51,12 @@ void kernel_main() {
     const uint32_t mate_x = get_arg_val<uint32_t>(a + 2 * noc_index);
     const uint32_t mate_y = get_arg_val<uint32_t>(a + 2 * noc_index + 1);
     a += 4;
+    // N29: the output tiles also go to an L1 activation width-shard (wo's DRAM-sharded matmul input; 0 = none):
+    // address, tiles per shard core, shard core count, then per shard core NoC 0 x, y, NoC 1 x, y
+    const uint32_t sh_addr = get_arg_val<uint32_t>(a++);
+    const uint32_t sh_tpc = get_arg_val<uint32_t>(a++);
+    a++;  // shard core count
+    const uint32_t sh_base = a;
 
     constexpr auto win_args = TensorAccessorArgs<4>();
     constexpr auto s_args = TensorAccessorArgs<win_args.next_compile_time_args_offset()>();
@@ -79,7 +85,7 @@ void kernel_main() {
         copy_rows_top_bf16(scr_l1 + g * bf16_tile_bytes, 0, x3_l1 + g * bf16_tile_bytes, rows, 3);
     }
     noc_async_read_barrier();
-    if constexpr (dvs == 2) {  // half 1's reader has read the shared q / k window (history) columns
+    if constexpr (dvs == 2) {  // N29: half 1's reader has read the shared q / k window (history) columns
         if (d == 0) {
             volatile tt_l1_ptr uint32_t* sp2 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(2));
             noc_semaphore_wait(sp2, 1);
@@ -160,7 +166,15 @@ void kernel_main() {
             noc_async_read_barrier();
         }
         for (uint32_t j = 0; j < dvl; ++j) {
-            noc_async_write(ol + j * bf16_tile_bytes, O.get_noc_addr(head * dv_tiles + d * dvl + j), bf16_tile_bytes);
+            const uint32_t t = head * dv_tiles + d * dvl + j;
+            noc_async_write(ol + j * bf16_tile_bytes, O.get_noc_addr(t), bf16_tile_bytes);
+            if (sh_addr != 0) {
+                const uint32_t c = t / sh_tpc;
+                const uint32_t x = get_arg_val<uint32_t>(sh_base + 4 * c + 2 * noc_index),
+                               y = get_arg_val<uint32_t>(sh_base + 4 * c + 2 * noc_index + 1);
+                noc_async_write(ol + j * bf16_tile_bytes, get_noc_addr(x, y, sh_addr + (t % sh_tpc) * bf16_tile_bytes),
+                                bf16_tile_bytes);
+            }
         }
     }
     noc_async_write_barrier();

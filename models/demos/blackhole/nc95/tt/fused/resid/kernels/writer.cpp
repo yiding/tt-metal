@@ -3,9 +3,12 @@
 //
 // nc95 fused residual-stream program, writer: the new streams (a write); per read, face 0 of this core's partial row
 // sums to slot `me` of every core's gather CB (+ that core's semaphore r), then the normed output tiles.
-// Compile-time args: 0 K, 1 N, 2 write, 3 reads, 4 D tiles; TensorAccessorArgs of S', out0, out1.
+// Compile-time args: 0 K, 1 N, 2 write, 3 reads, 4 D tiles, 5 shard mask (N29: bit r = read r's tiles also go to an
+// L1 width-shard, the DRAM-sharded matmul's activation layout), 6 tiles per shard core; TensorAccessorArgs of S', out0,
+// out1.
 // Runtime args: addresses of S', out0, out1; first hidden tile k0; my index; semaphore ids of reads 0, 1; then per
-// core of the N: NoC 0 x, y, NoC 1 x, y (the pair of this kernel's NoC is used).
+// core of the N: NoC 0 x, y, NoC 1 x, y (the pair of this kernel's NoC is used); then (N29) the shard buffers' L1
+// addresses of reads 0, 1, the shard core count SC and per shard core NoC 0 x, y, NoC 1 x, y.
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/circular_buffer.h"
@@ -19,6 +22,8 @@ constexpr uint32_t N = get_compile_time_arg_val(1);
 constexpr bool do_write = get_compile_time_arg_val(2) != 0;
 constexpr uint32_t reads = get_compile_time_arg_val(3);
 constexpr uint32_t DT = get_compile_time_arg_val(4);
+constexpr uint32_t shard_mask = get_compile_time_arg_val(5);
+constexpr uint32_t TPC = get_compile_time_arg_val(6);
 constexpr uint32_t G = (N + 3) / 4;
 }  // namespace
 
@@ -33,7 +38,7 @@ void kernel_main() {
     a += 2;
     const uint32_t noc_base = a;
 
-    constexpr auto sn_args = TensorAccessorArgs<5>();
+    constexpr auto sn_args = TensorAccessorArgs<7>();
     constexpr auto o0_args = TensorAccessorArgs<sn_args.next_compile_time_args_offset()>();
     constexpr auto o1_args = TensorAccessorArgs<o0_args.next_compile_time_args_offset()>();
     const auto SN = TensorAccessor(sn_args, sn_addr);
@@ -75,6 +80,16 @@ void kernel_main() {
         for (uint32_t k = 0; k < K; ++k) {
             const uint64_t d = r == 0 ? O0.get_noc_addr(k0 + k) : O1.get_noc_addr(k0 + k);
             noc_async_write(l + k * bf16_tile_bytes, d, bf16_tile_bytes);
+            if (shard_mask & (1u << r)) {  // N29: tile k0+k of the shard: core (k0+k) / TPC, slot (k0+k) % TPC
+                const uint32_t t = k0 + k, c = t / TPC;
+                const uint32_t sb = noc_base + 4 * N;
+                const uint32_t x = get_arg_val<uint32_t>(sb + 3 + 4 * c + 2 * noc_index),
+                               y = get_arg_val<uint32_t>(sb + 3 + 4 * c + 2 * noc_index + 1);
+                noc_async_write(
+                    l + k * bf16_tile_bytes,
+                    get_noc_addr(x, y, get_arg_val<uint32_t>(sb + r) + (t % TPC) * bf16_tile_bytes),
+                    bf16_tile_bytes);
+            }
         }
         noc_async_write_barrier();
         CircularBuffer(cb_out).pop_front(K);

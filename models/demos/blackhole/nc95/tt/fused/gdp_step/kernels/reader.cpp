@@ -12,11 +12,14 @@
 // Compile-time args: 0 rows, 1 dbt, 2 heads, 3 dvs (N19 dv split, cbs.h Split); TensorAccessorArgs of P, window, tap0..3, db, gc, o_norm, state.
 // Runtime args: addresses of P, window, tap0..3, db, gc, o_norm, state; head; q, k, v, z first column tiles of the head;
 // row0 (N13 lanes mode: this core's lane reads P / db rows row0..row0+rows-1, moved to rows 0..rows-1 in L1 before any
-// use; 0 = B=1, no move); d (N19: the dv half; its v / z / o_norm / state tiles only); the NoC-0 / NoC-1 x, y of the
-// other dv half's core.
-// dv split: half 1's reader signals the half-0 core (semaphore 2) once its window reads have landed; half 0's writer
-// waits for it before writing the shared q / k window (and history) columns in place (N29: before, nothing ordered
-// half 1's window reads before half 0's in-place window writes).
+// use; 0 = B=1, no move); d (N19: the dv half; its v / z / o_norm / state tiles only); then (N29) abuf address, abuf
+// word, R, snap address, hist address and the NoC-0 / NoC-1 x, y of the other dv half's core.
+// N29 commit fold (compile-time arg after the accessors; TensorAccessorArgs of snap and hist before it): the previous
+// verify's accepted row a = abuf word (uint32 [1, 32], tt/fused/spec_ctl); a + 1 < R: the commit gdp_commit would have
+// made is folded into this step's inputs: the state is read from snapshot a and window rows 0..2 from history rows
+// a+1..a+3 (the window tile's other rows kept), exactly the state / window the commit writes.
+// dv split: half 1's reader signals the half-0 core (semaphore 2) once its window / history reads have landed; half 0's
+// writer waits for it before writing the shared q / k window (and history) columns in place.
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/circular_buffer.h"
@@ -56,6 +59,11 @@ void kernel_main() {
     const uint32_t z0 = get_arg_val<uint32_t>(a++);
     const uint32_t row0 = get_arg_val<uint32_t>(a++);
     const uint32_t d = get_arg_val<uint32_t>(a++);  // dv half
+    const uint32_t ab_addr = get_arg_val<uint32_t>(a++);
+    const uint32_t ab_word = get_arg_val<uint32_t>(a++);
+    const uint32_t R = get_arg_val<uint32_t>(a++);
+    const uint32_t sn_addr = get_arg_val<uint32_t>(a++);
+    const uint32_t hi_addr = get_arg_val<uint32_t>(a++);
     const uint32_t mate_x = get_arg_val<uint32_t>(a + 2 * noc_index);
     const uint32_t mate_y = get_arg_val<uint32_t>(a + 2 * noc_index + 1);
     a += 4;
@@ -70,6 +78,9 @@ void kernel_main() {
     constexpr auto gc_args = TensorAccessorArgs<db_args.next_compile_time_args_offset()>();
     constexpr auto w_args = TensorAccessorArgs<gc_args.next_compile_time_args_offset()>();
     constexpr auto s_args = TensorAccessorArgs<w_args.next_compile_time_args_offset()>();
+    constexpr auto sn_args = TensorAccessorArgs<s_args.next_compile_time_args_offset()>();
+    constexpr auto hi_args = TensorAccessorArgs<sn_args.next_compile_time_args_offset()>();
+    constexpr bool fold = get_compile_time_arg_val(hi_args.next_compile_time_args_offset()) != 0;
     const auto P = TensorAccessor(p_args, p_addr);
     const auto W = TensorAccessor(win_args, win_addr);
     const auto T0 = TensorAccessor(t0_args, tap_addr[0]);
@@ -80,6 +91,21 @@ void kernel_main() {
     const auto GC = TensorAccessor(gc_args, gc_addr);
     const auto OW = TensorAccessor(w_args, w_addr);
     const auto S = TensorAccessor(s_args, s_addr);
+    const auto SN = TensorAccessor(sn_args, sn_addr);
+    const auto HI = TensorAccessor(hi_args, hi_addr);
+
+    // N29 commit fold: the previous verify's accepted row
+    uint32_t fa = 0;
+    bool redirect = false;
+    if constexpr (fold) {
+        CircularBuffer(cb_one).reserve_back(1);
+        const uint32_t l1 = CircularBuffer(cb_one).get_write_ptr();
+        const InterleavedAddrGen<true> AB = {.bank_base_address = ab_addr, .page_size = 128};
+        noc_async_read(AB.get_noc_addr(0), l1, 128);
+        noc_async_read_barrier();
+        fa = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(l1)[ab_word];
+        redirect = fa + 1 < R;
+    }
 
     // gates first (the compute starts with them)
     CircularBuffer(cb_db).reserve_back(dbt);
@@ -110,6 +136,9 @@ void kernel_main() {
     for (uint32_t g = 0; g < ct; ++g) {
         noc_async_read(P.get_noc_addr(col[g]), p_l1 + g * bf16_tile_bytes, bf16_tile_bytes);
         noc_async_read(W.get_noc_addr(col[g]), x3_l1 + g * bf16_tile_bytes, bf16_tile_bytes);
+        if (redirect) {  // the history tile to slot 3g (free until the slot copies below)
+            noc_async_read(HI.get_noc_addr(col[g]), slot_l1 + 3 * g * bf16_tile_bytes, bf16_tile_bytes);
+        }
         const uint32_t tb = tap_l1 + 4 * g * bf16_tile_bytes;
         for (uint32_t f = 0; f < 2; ++f) {  // row 0 (and 1) of each face column: 64 B
             const uint32_t off = f * bf16_face_bytes;
@@ -123,8 +152,9 @@ void kernel_main() {
     {
         const uint32_t l1 = CircularBuffer(cb_state).get_write_ptr();
         for (uint32_t t = 0; t < stl; ++t) {
-            noc_async_read(S.get_noc_addr(head * state_tiles + SP::state_tile(t, d)), l1 + t * fp32_tile_bytes,
-                           fp32_tile_bytes);
+            const uint32_t gp = head * state_tiles + SP::state_tile(t, d);
+            noc_async_read(redirect ? SN.get_noc_addr((fa * heads) * state_tiles + gp) : S.get_noc_addr(gp),
+                           l1 + t * fp32_tile_bytes, fp32_tile_bytes);
         }
     }
     CircularBuffer(cb_z).reserve_back(dvl);
@@ -155,10 +185,16 @@ void kernel_main() {
     fill_words(zero_l1, 2 * bf16_face_bytes / 4, 0);
 
     noc_async_read_barrier();
-    if constexpr (dvs == 2) {  // window reads landed: half 0 may overwrite the shared q / k columns
+    if constexpr (dvs == 2) {  // window / history reads landed: half 0 may overwrite the shared q / k columns
         if (d == 1) {
             noc_semaphore_inc(get_noc_addr(mate_x, mate_y, get_semaphore(2)), 1);
         }
+    }
+    if (redirect) {  // window rows 0..2 <- history rows a+1..a+3
+        for (uint32_t g = 0; g < ct; ++g) {
+            copy_rows_top_bf16(x3_l1 + g * bf16_tile_bytes, 0, slot_l1 + 3 * g * bf16_tile_bytes, fa + 1, 3);
+        }
+        noc_async_read_barrier();
     }
     if (row0 != 0) {  // lanes mode: this lane's rows to the top of the db / P / z tiles (rows never overlap: row0 >= rows)
         const uint32_t dl = CircularBuffer(cb_db).get_write_ptr();

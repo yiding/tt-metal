@@ -35,6 +35,7 @@ from models.demos.blackhole.nc95.tt.ops import DRAM, Ops
 RESID_FUSED = os.environ.get("NC95_RESID_FUSED", "1") != "0"
 # fused forward: the block outputs stay as the all-gathered TP partials and the fused write sums them (the all-reduce's
 # slices + adds folded in; same order, bitwise; N6a item 4); off when a trace records the block outputs
+DS_ACT_CORES = 8  # N29: the activation shard cores of every K = dim DRAM-sharded linear (tt/dsmm PLANS)
 RESID_FOLD = os.environ.get("NC95_RESID_FOLD", "1") != "0"
 # greedy head: [max logit, global argmax] per card as one program (tt/fused/head_argmax, N6c item 3; exact); 0 = max,
 # eq, where, min, concat
@@ -443,12 +444,36 @@ class NC95Device:
         block() + ops.read up to the RMS statistic's summation order. free (N33, prefill): S (the caller's fan-out
         included), the mixer / FFN inputs and the block outputs are deallocated at their last use."""
         order = sorted(self.layers)
-        _, outs = resid.run(S, reads=self._reads_of(order[0]))
-        for n, bi in enumerate(order):
-            S, outs = self._fused_block(bi, S, outs, st, pos, order[n + 1] if n + 1 < len(order) else None, trace, free)
-        return outs[0]
+        xcfg = self._ds_xcfg(S)
+        try:
+            _, outs = resid.run(S, reads=self._reads_of(order[0]), shards=self._ds_sh(xcfg, order[0]))
+            outs = self._ds_att(outs)
+            for n, bi in enumerate(order):
+                S, outs = self._fused_block(bi, S, outs, st, pos, order[n + 1] if n + 1 < len(order) else None, trace,
+                                            free, xcfg)
+            return outs[0]
+        finally:
+            self.ops.ds_drop()
 
-    def _fused_block(self, bi, S, outs, st, pos, nxt, trace=None, free=False):
+    def _ds_xcfg(self, S):
+        """N29: the activation shard config the fused-resid reads feeding DRAM-sharded linears also write (None: off,
+        or > resid.MAX_ROWS rows)"""
+        rows = int(tuple(S.shape)[-2])
+        if dsmm.ENABLED and dsmm.PRODUCER_SHARD and rows <= resid.MAX_ROWS and self.d.dim % (32 * DS_ACT_CORES) == 0:
+            return dsmm.act_config(self.d.dim, DS_ACT_CORES)
+        return None
+
+    def _ds_sh(self, xcfg, bi):
+        """the shards for the reads that start block bi (the final readout feeds the interleaved head: none)"""
+        if xcfg is None or bi is None:
+            return None
+        return [xcfg] * len(self._reads_of(bi))
+
+    def _ds_att(self, outs):
+        """resid reads (dram, shard) -> dram with the shard attached (ops.ds_take hands it to the DS linear)"""
+        return [self.ops.ds_attach(o[0], o[1], self.d.dim, DS_ACT_CORES) if isinstance(o, tuple) else o for o in outs]
+
+    def _fused_block(self, bi, S, outs, st, pos, nxt, trace=None, free=False, xcfg=None):
         """one block of _forward_fused_resid on its reads `outs`; returns (S, the reads of block `nxt`, None: the final
         readout). free: N33's last-use deallocations (S when a write moves it, xm, xf / xs, the block outputs)."""
 
@@ -463,7 +488,7 @@ class NC95Device:
             if free and Sn.buffer_address() != S.buffer_address():
                 ttnn.deallocate(S)
             drop(kw.get("y"))
-            return Sn, outs
+            return Sn, self._ds_att(outs)
 
         pp = RESID_FOLD and trace is None  # block outputs as the gathered TP partials (summed inside the write)
         real = getattr(pos, "nreal", None)  # N32: a fixed row form's real rows (PrefillPos)
@@ -482,13 +507,15 @@ class NC95Device:
             trace[(bi, "mixer")] = y
         cr = L["conn_a_h"]
         if L["ffn"] != "none":
-            S, (xf,) = write(S, y=y, ret=cr["ret"], wr=cr["write"], reads=[(L["conn_f_h"]["read"], L["ffn_norm_r"])])
+            sh = self._ds_sh(xcfg, bi)
+            S, (xf,) = write(S, y=y, ret=cr["ret"], wr=cr["write"], reads=[(L["conn_f_h"]["read"], L["ffn_norm_r"])],
+                             shards=sh and sh[:1])
             y = L["ffn_mod"](xf, parts=pp) if L["ffn"] == "dense" else L["ffn_mod"](xs, xf, parts=pp, real=real)
             drop(xf, xs)
             if trace is not None:
                 trace[(bi, "ffn")] = y
             cr = L["conn_f_h"]
-        return write(S, y=y, ret=cr["ret"], wr=cr["write"], reads=self._reads_of(nxt))
+        return write(S, y=y, ret=cr["ret"], wr=cr["write"], reads=self._reads_of(nxt), shards=self._ds_sh(xcfg, nxt))
 
     def block_cover(self):
         """N32 warm-up: one block per program signature of the fused forward (mixer, ffn, reads in, reads after):
@@ -510,11 +537,16 @@ class NC95Device:
         if not (RESID_FUSED and (rows <= resid.MAX_ROWS or RESID_PREFILL) and len(self.layers) == len(self.d.blocks)):
             return self.forward_x(x, st, pos)
         h = None
-        for bi, nxt in self.block_cover():
-            _, outs = resid.run(S, reads=self._reads_of(bi))
-            _, outs = self._fused_block(bi, S, outs, st, pos, nxt)  # (resid may write S in place: values are junk)
-            if nxt is None:
-                h = outs[0]
+        xcfg = self._ds_xcfg(S)  # N29: the same shard-writing program variants as forward_x
+        try:
+            for bi, nxt in self.block_cover():
+                _, outs = resid.run(S, reads=self._reads_of(bi), shards=self._ds_sh(xcfg, bi))
+                outs = self._ds_att(outs)
+                _, outs = self._fused_block(bi, S, outs, st, pos, nxt, xcfg=xcfg)  # (resid may write S in place)
+                if nxt is None:
+                    h = outs[0]
+        finally:
+            self.ops.ds_drop()
         return h
 
     def head_top1(self, h, vocab_ar):

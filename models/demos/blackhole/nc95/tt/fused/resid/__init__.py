@@ -93,8 +93,11 @@ class ZParts:
         return ps[0] if tp == 1 else ttnn.concat(ps, dim=0)
 
 
-def run(S, *, y=None, ret=None, wr=None, reads=(), cores: int | None = None):
-    """Returns (S' or None, [outputs of the reads]). reads: [(f[3] host floats, norm_w replicated fp32 [1,1,32,D])].
+def run(S, *, y=None, ret=None, wr=None, reads=(), cores: int | None = None, shards=None):
+    """Returns (S' or None, [outputs of the reads]).
+    shards (N29, decode rows only): per read None or an L1 width-sharded memory config (the DRAM-sharded matmul's
+    activation layout, tt/dsmm Plan.activation_memory_config): that read's tiles are also written there; the outputs
+    are then (dram, shard) pairs for those reads. reads: [(f[3] host floats, norm_w replicated fp32 [1,1,32,D])].
     y: [1|tp, 1, rows, D] or ZParts. A one-stream S (reads only) may be gathered partials [tp, 1, rows, D] (summed in
     card order first; N18). More than MAX_ROWS rows (prefill): the rows form (run_rows)."""
     mesh = S.device()
@@ -107,6 +110,7 @@ def run(S, *, y=None, ret=None, wr=None, reads=(), cores: int | None = None):
         else:
             y, z, zs = y.g, y.z, y.zs
     if rows > MAX_ROWS:
+        assert not shards or not any(shards), "rows form: no shards"
         assert sh[0] == 1, "rows form: no S parts"
         return run_rows(S, y=y, ret=ret, wr=wr, reads=reads, cores=cores)
     NS = sh[1]
@@ -138,10 +142,27 @@ def run(S, *, y=None, ret=None, wr=None, reads=(), cores: int | None = None):
     out_t = outs + [Sn if write else S] * (2 - nr)
     sn_t = Sn if write else S
 
+    shards = list(shards or []) + [None] * (nr - len(shards or []))
+    sh_t, mask, tpc, sh_cores = [None, None], 0, 1, []
+    for r, mc in enumerate(shards[:nr]):
+        if mc is None:
+            continue
+        spec = mc.shard_spec
+        sw = int(spec.shape[1])
+        assert mc.memory_layout == ttnn.TensorMemoryLayout.WIDTH_SHARDED and int(spec.shape[0]) == 32 and sw % 32 == 0, mc
+        cs_r = [c for rg in spec.grid.ranges() for c in _range_cores(rg)]
+        assert len(cs_r) * sw == D, (len(cs_r), sw, D)
+        assert not sh_cores or (cs_r == sh_cores and sw // 32 == tpc), "shards of one program share the grid"
+        sh_cores, tpc = cs_r, sw // 32
+        sh_t[r] = fp.allocate([1, 1, rows, D], BF16, ttnn.TILE_LAYOUT, mesh, mc)
+        mask |= 1 << r
+    sh_rt = [t.buffer_address() if t is not None else 0 for t in sh_t] + [len(sh_cores)]
+    sh_rt += [v for c in sh_cores for v in noc[(c.x, c.y)]]
+
     r_cta = [K, N, int(write), nr, DT, fp.TILE_BYTES[y_dtype]]
     for t in (S, y_t, *nws, z_t):
         r_cta += fp.accessor_args(t)
-    w_cta = [K, N, int(write), nr, DT]
+    w_cta = [K, N, int(write), nr, DT, mask, tpc]
     for t in (sn_t, *out_t):
         w_cta += fp.accessor_args(t)
     c_rt = [f32bits(v) for v in (list(ret) if write else [0.0] * 3) + (list(wr) if write else [0.0] * 3)]
@@ -154,7 +175,7 @@ def run(S, *, y=None, ret=None, wr=None, reads=(), cores: int | None = None):
         r_rt.append((c, [S.buffer_address(), y_t.buffer_address(), nws[0].buffer_address(), nws[1].buffer_address(),
                          i * K, 0, 1, z_t.buffer_address()]))
         w_rt.append((c, [sn_t.buffer_address(), out_t[0].buffer_address(), out_t[1].buffer_address(), i * K, i, 0, 1,
-                         *nocs]))
+                         *nocs, *sh_rt]))
     defs = [("RESID_NS", str(NS)), ("RESID_YP", str(YP)), ("RESID_ROWS", str(rows))]  # N17: row-invariant sums
     if SP > 1:
         defs.append(("RESID_SP", str(SP)))
@@ -168,18 +189,25 @@ def run(S, *, y=None, ret=None, wr=None, reads=(), cores: int | None = None):
     cbs = [fp.cb_descriptor(i, dt, fp.TILE_BYTES[dt], n, crs) for i, dt, n in cb_table(K, N, nr, y_dtype, NS, YP, SP, z is not None)]
     sems = [fp.semaphore_descriptor(0, crs), fp.semaphore_descriptor(1, crs)]
     desc = fp.program_descriptor([reader, writer, compute], cbs, sems)
-    io = [S] + ([y] if write else []) + ([z] if z is not None else []) + [r[1] for r in reads] + ([Sn] if write else []) + outs
+    shs = [t for t in sh_t if t is not None]
+    io = [S] + ([y] if write else []) + ([z] if z is not None else []) + [r[1] for r in reads] + ([Sn] if write else []) + outs + shs
     fp.run_program(io, desc)
-    for t in ([Sn] if write else []) + outs:
+    for t in ([Sn] if write else []) + outs + shs:
         t.update_tensor_topology(S.tensor_topology())
-    return Sn, outs
+    return Sn, [o if sh_t[r] is None else (o, sh_t[r]) for r, o in enumerate(outs)]
 
 
-def norm(x, nw_rep, cores: int | None = None):
+def _range_cores(rg):
+    """the cores of a CoreRange, row-major (the ROW_MAJOR shard orientation's order)"""
+    a, b = rg.start, rg.end
+    return [ttnn.CoreCoord(x, y) for y in range(a.y, b.y + 1) for x in range(a.x, b.x + 1)]
+
+
+def norm(x, nw_rep, cores: int | None = None, shard=None):
     """bf16(rms(bf16(x)) * w) of an fp32 [1, 1, rows, D] (Ops.rms after an Ops.bf16 round trip, then Ops.bf16): the
     one-stream read. nw_rep: `replicate_rows` of the weight. x may be the gathered TP partials [tp, 1, rows, D] (rows <=
     MAX_ROWS): x = x_0 + x_1 + ... first, ops.all_reduce's sum (N18)."""
-    return run(x, reads=[((1.0,), nw_rep)], cores=cores)[1][0]
+    return run(x, reads=[((1.0,), nw_rep)], cores=cores, shards=[shard])[1][0]
 
 
 # ------------------------------------------------------------------------------------------------ prefill rows (N9)

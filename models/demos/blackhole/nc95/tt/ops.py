@@ -64,7 +64,8 @@ class Ops:
         self.mm_ck = self.ck["hifi4"]
         from models.demos.blackhole.nc95.tt import dsmm
 
-        self.ds = dsmm.Registry()  # weights relaid DRAM-sharded at model load (N8 item 2)
+        self.ds = dsmm.Registry()
+        self._ds_att = {}  # N29 producer-written activation shards (ds_attach)
 
     # ------------------------------------------------------------------------------------------- dtype
     @staticmethod
@@ -85,6 +86,13 @@ class Ops:
         from models.demos.blackhole.nc95.tt import dsmm
 
         if int(tuple(x.shape)[-2]) <= 32:
+            if xs is None:  # N29: x's activation shard written by its producer (ds_attach): use it once, then free
+                own = self.ds_take(x, plan)
+                if own is not None:
+                    try:
+                        return dsmm.linear(x, w, plan, dtype=dtype, ck=ck or self.mm_ck, xs=own)
+                    finally:
+                        ttnn.deallocate(own)
             return dsmm.linear(self.bf16(x), w, plan, dtype=dtype, ck=ck or self.mm_ck, xs=xs)
         return dsmm.prefill_linear(self.bf16(x), w, dtype=dtype, ck=ck or self.mm_ck)
 
@@ -96,9 +104,49 @@ class Ops:
             return None
         if len({(p.k, p.cores) for p in plans}) != 1:
             return None
+        own = self.ds_take(x, plans[0])
+        if own is not None:
+            return own
         from models.demos.blackhole.nc95.tt import dsmm
 
         return dsmm.shard_x(self.bf16(x), plans[0])
+
+    # N29: activation shards written by the producer of x (tt/fused/resid shards=), so the DS linears of x skip
+    # shard_x (a to_memory_config program per linear input). Keyed by id(x) with x kept alive in the entry.
+    def ds_attach(self, x, xs, k: int, cores: int):
+        self._ds_att[id(x)] = (x, xs, k, cores)
+        return x
+
+    def ds_take(self, x, plan):
+        """the attached shard of x for plan (removed from the table; the caller frees it), or None"""
+        e = self._ds_att.get(id(x))
+        if e is None or e[0] is not x or (e[2], e[3]) != (plan.k, plan.cores) or x.dtype != ttnn.bfloat16:
+            return None
+        del self._ds_att[id(x)]
+        return e[1]
+
+    def ds_cfg(self, w, rows: int):
+        """the activation shard config of DS weight w for a producer to write (None: interleaved weight, > 16 rows, or
+        NC95_DS_PRODUCER_SHARD=0)"""
+        from models.demos.blackhole.nc95.tt import dsmm
+
+        plan = self.ds.plan(w)
+        if plan is None or not dsmm.PRODUCER_SHARD or rows > 16:
+            return None
+        return dsmm.act_config(plan.k, plan.cores)
+
+    def ds_out(self, o, w):
+        """a producer's (dram, shard) result -> dram with the shard attached for w's plan; anything else unchanged"""
+        if isinstance(o, tuple):
+            plan = self.ds.plan(w)
+            return self.ds_attach(o[0], o[1], plan.k, plan.cores)
+        return o
+
+    def ds_drop(self):
+        """free every attached shard nobody took (end of a forward)"""
+        for _, xs, _, _ in self._ds_att.values():
+            ttnn.deallocate(xs)
+        self._ds_att.clear()
 
     # ------------------------------------------------------------------------------------------- collectives
     def all_reduce(self, x, parts=False):

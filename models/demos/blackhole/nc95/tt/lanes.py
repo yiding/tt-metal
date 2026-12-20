@@ -35,6 +35,7 @@ import ttnn
 
 from models.demos.blackhole.nc95.tt.decode import (
     COMMIT_FUSED,
+    _commit_fold,
     DEBUG,
     SPEC_DEPTH,
     SPEC_DEV,
@@ -179,6 +180,10 @@ class LaneDecoder(_Traced):
     def step(self, tokens, pos, params=None):
         """tokens[l] at position pos[l] for every lane; returns the B next tokens (list): greedy, or (N23) sampled for
         the lanes whose params[l] is a non-greedy sampling.SamplingParams (device params only)."""
+        from models.demos.blackhole.nc95.tt import gdp
+        from models.demos.blackhole.nc95.tt.decode import gdp_states
+
+        gdp.settle([s for st in self.states for s in gdp_states(self.m, st)])  # N29: pending commits first
         m = self.m
         sampled = params is not None and any(p is not None and not p.greedy for p in params)
         self.inp.set(m.emb[torch.as_tensor(tokens, dtype=torch.long).reshape(-1)].float(), pos)
@@ -238,6 +243,7 @@ class LaneSpecDecoder(_Traced):
         self._rep = rep
         self.key_ar = m.key_arange(self.smax)
         self.dev = SPEC_DEV and COMMIT_FUSED and all(s.get("fused") for g in self.gdp for s in g)
+        self.fold = self.dev and _commit_fold()  # N29: the commit folded into the next verify (tt/gdp.py)
         self.ctl, self._dev_next, self.emb = None, None, None
         if self.dev:  # N22 device accept (tt/decode.SPEC_DEV)
             from models.demos.blackhole.nc95.tt.fused.spec_ctl import Ctl
@@ -259,7 +265,7 @@ class LaneSpecDecoder(_Traced):
         from models.demos.blackhole.nc95.tt.fused import gdp_commit
 
         self.ctl.accept(self._verify(Sps))
-        for l in range(self.B):  # one program per lane (a lane's states fill most of the grid)
+        for l in range(self.B if not self.fold else 0):  # one program per lane (a lane's states fill most of the grid)
             gdp_commit.run(self.gdp[l], [l] * len(self.gdp[l]), abuf=self.ctl.abuf)
 
     def _draft_dev(self, Sps):
@@ -320,7 +326,8 @@ class LaneSpecDecoder(_Traced):
         from models.demos.blackhole.nc95.tt.fused import gdp_commit, head_sample
 
         m, ctl, sc, B = self.m, self.ctl, self.sctl, self.B
-        h = m.forward_x(self.vin.x, self.states, self.vin.lanepos(self.key_ar, Sps))
+        with self._fold():
+            h = m.forward_x(self.vin.x, self.states, self.vin.lanepos(self.key_ar, Sps))
         ttnn.copy(h, self.Hv)
         pos = [self.vin.pos_i[l][0] for l in range(B)]
         lg, pair, st = m.sample_rows(h, sc.sp, ctl.drafts, pos, B, self.R, self.k, probe=True)
@@ -330,7 +337,7 @@ class LaneSpecDecoder(_Traced):
                                    abuf=ctl.abuf, qbuf=sc.qbuf, stats=st)
         sc.final(st, m.gather0(res))
         ttnn.deallocate(lg)
-        for l in range(B):
+        for l in range(B if not self.fold else 0):  # N29 fold: the next verify folds it in
             gdp_commit.run(self.gdp[l], [l] * len(self.gdp[l]), abuf=ctl.abuf)
         return pair
 
@@ -426,8 +433,17 @@ class LaneSpecDecoder(_Traced):
         s["chain_ms"].append(1e3 * (t3 - t2))
         return [tg[l][: acc[l] + 1] for l in range(B)], nxt
 
+    def _fold(self):
+        """N29: the folding context of this decoder's verify (device accept + COMMIT_FOLD), or a no-op"""
+        import contextlib
+
+        from models.demos.blackhole.nc95.tt import gdp
+
+        return gdp.folding(self.ctl, self.gdp) if self.fold else contextlib.nullcontext()
+
     def _verify(self, Sps):
-        h = self.m.forward_x(self.vin.x, self.states, self.vin.lanepos(self.key_ar, Sps))
+        with self._fold():
+            h = self.m.forward_x(self.vin.x, self.states, self.vin.lanepos(self.key_ar, Sps))
         ttnn.copy(h, self.Hv)
         return self.m.head_top1(h, self.m.vocab_ar)
 
@@ -519,6 +535,16 @@ class LaneSpecDecoder(_Traced):
         return [tg[l][: acc[l] + 1] for l in range(B)], nxt
 
     def step(self, t0s, drafts, ps, params=None):
+        """N29: the GDP states settled (pending commits of other decoders materialized) around _step"""
+        from models.demos.blackhole.nc95.tt import gdp
+
+        gdp.settle([s for g in self.gdp for s in g], keep=self.ctl if self.fold else None)
+        out = self._step(t0s, drafts, ps, params)
+        if self.fold:
+            gdp.mark_pending(self.ctl, self.gdp)
+        return out
+
+    def _step(self, t0s, drafts, ps, params=None):
         """One speculative step of every lane: t0s[l] the last emitted token, drafts[l] its k drafts, ps[l] its
         position. Returns (emitted tokens per lane, next drafts per lane). params (N23): per-lane
         sampling.SamplingParams (None / greedy for a greedy lane); any sampled lane -> the sampled step."""

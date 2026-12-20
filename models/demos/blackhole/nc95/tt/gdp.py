@@ -30,6 +30,68 @@ PREFILL_FUSED = os.environ.get("NC95_GDP_PREFILL_FUSED", "1") == "1"
 # The fused state layout is S^T [1, H, 128, 64] and a bf16 conv window [1, 1, 3, C]; prefill keeps the composed ops
 # on that layout.
 FUSED = os.environ.get("NC95_GDP_FUSED", "1") != "0"
+# N29: the device-accept speculative decoders fold the GDP commit (state <- snapshot a, window <- history rows) into the
+# next verify's fused step (tt/fused/gdp_step fold=) instead of a gdp_commit program per step. A state whose commit is
+# still pending carries st["pend"] = the decoder's spec_ctl.Ctl; every other user of the state settles it first
+# (settle(): the gdp_commit program, then the Ctl's row buffer reset to "nothing pending"). "0" = the commit program.
+COMMIT_FOLD = os.environ.get("NC95_COMMIT_FOLD", "1") != "0"
+_FOLDING = {}  # id(state) -> (abuf, word) while a decoder runs (or captures) its verify
+
+
+class folding:
+    """with folding(ctl, lanes): the fused verify steps of lane l's GDP states (lanes[l]: a list of states) read the
+    pending commit of word l of ctl.abuf."""
+
+    def __init__(self, ctl, lanes):
+        self.items = {id(s): (ctl.abuf, l) for l, sts in enumerate(lanes) for s in sts}
+
+    def __enter__(self):
+        assert not _FOLDING, "nested folding"
+        _FOLDING.update(self.items)
+
+    def __exit__(self, *exc):
+        _FOLDING.clear()
+
+
+def mark_pending(ctl, lanes):
+    """after a device-accept verify of ctl: lane l's states hold their uncommitted verify result (row a in abuf)"""
+    pend = ctl.__dict__.setdefault("fold_pend", {})
+    for l, sts in enumerate(lanes):
+        for s in sts:
+            s["pend"] = ctl
+            pend[id(s)] = (s, l)
+
+
+def settle(states, keep=None):
+    """materialize the pending folded commits of `states` (except those of Ctl `keep`): per Ctl, the gdp_commit
+    program over all its pending states (per word), then its row buffer reset to "nothing pending" (R - 1)."""
+    ctls = {}
+    for s in states:
+        c = s.get("pend")
+        if c is not None and c is not keep:
+            ctls[id(c)] = c
+    for c in ctls.values():
+        from models.demos.blackhole.nc95.tt.fused import gdp_commit
+
+        pend = c.__dict__.get("fold_pend", {})
+        words = sorted({w for _, w in pend.values()})
+        for w in words:  # one program per lane (a lane's states fill most of the grid)
+            sts = [s for s, ww in pend.values() if ww == w]
+            gdp_commit.run(sts, [w] * len(sts), abuf=c.abuf)
+        c.reset_abuf()
+        for s, _ in pend.values():
+            s["pend"] = None
+        pend.clear()
+
+
+def _fold_of(states):
+    """the fold= argument of a fused verify over `states` (lanes), or None"""
+    f = [_FOLDING.get(id(s)) for s in states]
+    if f[0] is None:
+        assert all(x is None for x in f), "folding: some lanes only"
+        return None
+    assert all(x is not None and x[0] is f[0][0] for x in f), "folding: one abuf"
+    return f[0][0], [x[1] for x in f]
 
 
 class GDPLayer:
@@ -114,6 +176,7 @@ class GDPLayer:
     @staticmethod
     def reset_state(st):
         """Zero the persistent state buffers in place (their addresses stay valid for captured traces)."""
+        settle([st])  # N29: a pending folded commit is materialized first (its Ctl's other states keep theirs)
         for t in [st["S"]] + (st["conv"] if "conv" in st else [st["win"]]):
             ttnn.multiply(t, 0.0, output_tensor=t)
 
@@ -157,34 +220,40 @@ class GDPLayer:
         db = ops.linear(x, self.wdb, xs=xs)  # bf16 [1, 1, T, 64]: decay(H) | beta(3H) | pad
         if xs is not None:
             ttnn.deallocate(xs)
-        on = self.mix(P, db, st, verify, chunked, real=real)
+        on = self.mix(P, db, st, verify, chunked, real=real, wo_shard=True)
         out = ops.linear(on, self.wo, dtype=ttnn.float32)
         ttnn.deallocate(on)
         return ops.all_reduce(out, parts=parts)
 
-    def mix(self, P, db, st, verify=False, chunked=True, real=None):
+    def mix(self, P, db, st, verify=False, chunked=True, real=None, wo_shard=False):
         """The mixer between the projections and wo: P bf16 [1, 1, T, C + H*dv], db bf16 [1, 1, T, 64] -> the gated
         RMS norm [1, 1, T, H*dv] (fp32 composed, bf16 fused; wo's input is cast to bf16 either way). Consumes P, db."""
         ops = self.ops
         T = int(tuple(P.shape)[-2])
         H, dk, dv, nh, C = self.H, self.dk, self.dv, self.nh, self.C
+        for s in st if isinstance(st, list) else [st]:  # N29: an unsettled pending commit is only a folding verify's
+            assert s.get("pend") is None or (verify and _FOLDING.get(id(s), (None,))[0] is s["pend"].abuf), \
+                "N29: GDP state with a pending folded commit used without settle()"
         if isinstance(st, list):  # N13 lanes: B lane states, rows lane-major (B x T/B), the fused step's lanes mode
             assert all(s.get("fused") for s in st) and T % len(st) == 0, "GDP lanes: fused states only"
             taps, gc = self.fused_consts()
             on = gdp_step.run(P, db, [s["win"] for s in st], taps, gc, self.o_norm, [s["S"] for s in st], heads=H,
                               rows=T // len(st), snap=[s["snap"] for s in st] if verify else None,
-                              hist=[s["hist"] for s in st] if verify else None)
+                              hist=[s["hist"] for s in st] if verify else None, shard=ops.ds_cfg(self.wo, T) if wo_shard else None,
+                              fold=_fold_of(st) if verify else None)
             ttnn.deallocate(P)
             ttnn.deallocate(db)
-            return on
+            return ops.ds_out(on, self.wo)
         fused = st.get("fused", False)
         if fused and (T == 1 or (not chunked and T <= gdp_step.MAX_ROWS)):
             taps, gc = self.fused_consts()
             on = gdp_step.run(P, db, st["win"], taps, gc, self.o_norm, st["S"], heads=H, rows=T,
-                              snap=st["snap"] if verify else None, hist=st["hist"] if verify else None)
+                              snap=st["snap"] if verify else None, hist=st["hist"] if verify else None,
+                              shard=ops.ds_cfg(self.wo, T) if wo_shard else None, fold=_fold_of([st]) if verify else None)
             ttnn.deallocate(P)
             ttnn.deallocate(db)
-            return on
+            return ops.ds_out(on, self.wo)
+        assert id(st) not in _FOLDING, "N29 fold: a folding verify off the fused step"
         if (fused and PREFILL_FUSED and PREFILL_CHUNKED and chunked and not verify and PREFILL_SPAN % 32 == 0
                 and gdp_prefill.supported(H, db)):
             taps, gc = self.fused_consts()

@@ -143,6 +143,16 @@ class Registry:
         return e[1] if e is not None and e[0] is w else None
 
 
+def act_config(k: int, cores: int):
+    """the activation (L1 width-shard) memory config of every plan with this K and core count"""
+    return Plan(k, TILE, cores, "r1w1").activation_memory_config()
+
+
+# N29: producers (tt/fused/resid) write a linear input straight into its activation shard (NC95_DS_PRODUCER_SHARD=0:
+# the shard_x copy per input, as before)
+PRODUCER_SHARD = os.environ.get("NC95_DS_PRODUCER_SHARD", "1") != "0"
+
+
 def shard_x(x, plan: Plan):
     return ttnn.to_memory_config(x, plan.activation_memory_config())
 

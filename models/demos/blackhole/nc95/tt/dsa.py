@@ -124,7 +124,8 @@ class DSALayer:
         if LN_FUSED and T <= 16:
             from models.demos.blackhole.nc95.tt.fused import ln
 
-            qi = ops.linear(ln.run(x, self.iq_wr, self.iq_br, self.idx_eps), self.iwq)
+            qi = ops.linear(ops.ds_out(ln.run(x, self.iq_wr, self.iq_br, self.idx_eps, shard=ops.ds_cfg(self.iwq, T)), self.iwq),
+                           self.iwq)
             ki = ln.run(ikr, self.ik_wr, self.ik_br, self.idx_eps)
         else:
             qi = ops.linear(ops.layer_norm(x, self.iq_w, self.iq_b, self.idx_eps), self.iwq)

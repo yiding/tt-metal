@@ -30,7 +30,9 @@ def f32bits(v: float) -> int:
     return struct.unpack("<I", struct.pack("<f", float(v)))[0]
 
 
-def run(x, clamp: float, *, gather: bool = False, cores: int | None = None):
+def run(x, clamp: float, *, gather: bool = False, cores: int | None = None, shard=None):
+    """shard (N29, plain mode, one tile row): an L1 width-sharded memory config (a DRAM-sharded matmul's activation
+    layout): the output tiles are also written there; returns (out, shard tensor)."""
     mesh = x.device()
     assert x.dtype == BF16 and x.layout == ttnn.TILE_LAYOUT
     sh = tuple(x.padded_shape)
@@ -44,6 +46,19 @@ def run(x, clamp: float, *, gather: bool = False, cores: int | None = None):
         SR = sh[-2] // 32
         CT = SR
     out = fp.allocate(list(tuple(x.shape)), BF16, ttnn.TILE_LAYOUT, mesh)
+    sh_rt, sht = [0, 1, 0], None
+    if shard is not None:
+        from models.demos.blackhole.nc95.tt.fused import resid
+
+        assert not gather and SR == 1, "shard: plain mode, one tile row"
+        spec = shard.shard_spec
+        sw = int(spec.shape[1])
+        assert shard.memory_layout == ttnn.TensorMemoryLayout.WIDTH_SHARDED and int(spec.shape[0]) == 32 and sw % 32 == 0
+        scs = [c for rg in spec.grid.ranges() for c in resid._range_cores(rg)]
+        assert len(scs) * sw == sh[-1], (len(scs), sw, sh)
+        sht = fp.allocate(list(tuple(x.shape)), BF16, ttnn.TILE_LAYOUT, mesh, shard)
+        noc = resid.noc_coords(mesh)
+        sh_rt = [sht.buffer_address(), sw // 32, len(scs)] + [v for c in scs for v in noc[(c.x, c.y)]]
     grid = mesh.compute_with_storage_grid_size()
     N = min(cores or (GATHER_CORES if gather else CORES), NT, grid.x * grid.y)
     per, extra = divmod(NT, N)
@@ -60,13 +75,16 @@ def run(x, clamp: float, *, gather: bool = False, cores: int | None = None):
     for nc, cs in groups.items():
         crs = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c, _ in cs])
         kernels.append(fp.reader_kernel(READER, crs, cta + fp.accessor_args(x), [(c, [x.buffer_address(), a, nc]) for c, a in cs]))
-        kernels.append(fp.writer_kernel(WRITER, crs, cta + fp.accessor_args(out), [(c, [out.buffer_address(), a, nc]) for c, a in cs]))
+        kernels.append(fp.writer_kernel(WRITER, crs, cta + fp.accessor_args(out) + [sh_rt[2]], [(c, [out.buffer_address(), a, nc, *sh_rt]) for c, a in cs]))
         kernels.append(fp.compute_kernel(COMPUTE, crs, [nc * CT, f32bits(clamp), f32bits(1.0 / clamp)], fp32_dest=True))
     allc = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c, _, _ in work])
     tb = fp.TILE_BYTES[BF16]
     cbs = [fp.cb_descriptor(0, BF16, tb, 2 * CT, allc), fp.cb_descriptor(16, BF16, tb, 2 * CT, allc)]
-    fp.run_program([x, out], fp.program_descriptor(kernels, cbs))
+    fp.run_program([x, out] + ([sht] if sht is not None else []), fp.program_descriptor(kernels, cbs))
     out.update_tensor_topology(x.tensor_topology())
+    if sht is not None:
+        sht.update_tensor_topology(x.tensor_topology())
+        return out, sht
     return out
 
 

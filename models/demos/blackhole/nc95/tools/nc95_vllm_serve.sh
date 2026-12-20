@@ -46,6 +46,12 @@
 #   tools/vllm_compat (a sitecustomize defaulting force_tool_names to False, refusing any other vLLM) first on the
 #   server's PYTHONPATH and checks it before the launch. /v1/completions does not need it.
 #
+# NC95_VLLM_PREFIX_CACHE* (1: default; 0; strict) prefix reuse in the model (N34's tt/prefix_cache.PrefixCache, N35
+#   stage 5): 1 continues a lane's own conversation or restores a saved point (on the lane, or spilled to the host
+#   store: NC95_VLLM_PREFIX_BUDGET_GB*, default 32), statistical vs a cold prefill off the 8192 grid; strict reuses
+#   grid points only (every prefill bitwise to cold); 0 prefills every prompt cold. The server log's prefill line
+#   names the start ("prefix {mode, start, drafter}").
+#
 # Sampling: greedy and temperature >= 0.05 with top_p 1 and no top_k sample on the device with MTP, each request at its
 # own min_p (the model declares device_min_p; the plugin admits min_p with MTP on). v1 limitation: penalties and
 # logprobs (vLLM's host sampler) and top_p < 1 / top_k (the model's host fallback) decode one token per step without
@@ -156,6 +162,11 @@ cd "$REPO_ROOT"
 view_root="${NC95_VLLM_VIEW_ROOT:-/data/models/nc95-cache/vllm-view}"
 VIEW="$(python -m models.demos.blackhole.nc95.tools.nc95_vllm_core view "$NC95_CHECKPOINT" "$view_root")"
 DEFAULTS="$(python -m models.demos.blackhole.nc95.tools.nc95_vllm_core defaults)"
+export NC95_VLLM_PREFIX_CACHE="${NC95_VLLM_PREFIX_CACHE:-1}"
+case "$NC95_VLLM_PREFIX_CACHE" in
+    0|1|strict) ;;
+    *) echo "nc95_vllm_serve.sh: NC95_VLLM_PREFIX_CACHE must be 0, 1 or strict" >&2; exit 2 ;;
+esac
 compat_note="mistral_common grammar compat shim off (chat completions need NC95_VLLM_MISTRAL_COMPAT=1)"
 if [[ "${NC95_VLLM_MISTRAL_COMPAT:-0}" == 1 ]]; then
     export PYTHONPATH="$TOOLS_DIR/vllm_compat:$PYTHONPATH"
@@ -204,7 +215,7 @@ serve=(vllm serve "$VIEW" --config-format hf --tokenizer "$VIEW" --tokenizer-mod
     --reasoning-parser mistral --tool-call-parser mistral --enable-auto-tool-choice "${host_args[@]}"
     --additional-config "$TT_CONFIG")
 
-summary="nc95 vLLM launch: max_num_seqs $max_num_seqs, max_model_len $MAX_MODEL_LEN, MTP $([[ $mtp == 1 ]] && echo "K=$NC95_SPEC_DEPTH" || echo off), sampling defaults: $DEFAULTS (the view's generation_config.json; per-request values win, min_p included), prefill segment ${NC95_PREFILL_SEG:-the model rule (free DRAM at open; logged)}, $l1_note; $compat_note; v1 limitation: penalties / logprobs / top_p<1 / top_k requests decode without MTP, and at max_num_seqs 2 slow the other request's steps too"
+summary="nc95 vLLM launch: max_num_seqs $max_num_seqs, max_model_len $MAX_MODEL_LEN, MTP $([[ $mtp == 1 ]] && echo "K=$NC95_SPEC_DEPTH" || echo off), sampling defaults: $DEFAULTS (the view's generation_config.json; per-request values win, min_p included), prefill segment ${NC95_PREFILL_SEG:-the model rule (free DRAM at open; logged)}, $l1_note, prefix cache $NC95_VLLM_PREFIX_CACHE (model-side; vLLM's off); $compat_note; v1 limitation: penalties / logprobs / top_p<1 / top_k requests decode without MTP, and at max_num_seqs 2 slow the other request's steps too"
 case "$mode" in
     env)
         echo "$summary"

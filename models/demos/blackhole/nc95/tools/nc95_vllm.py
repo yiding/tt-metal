@@ -56,6 +56,37 @@ def host_logits():
         SM.host_sample = real
 
 
+PREFIX_CACHE_ENV = "NC95_VLLM_PREFIX_CACHE"  # 1 (default) / 0 / strict
+PREFIX_BUDGET_ENV = "NC95_VLLM_PREFIX_BUDGET_GB"  # host store budget (default tt/prefix_store.DEFAULT_BUDGET)
+
+
+def prefix_cache_mode(env=None) -> str:
+    """NC95_VLLM_PREFIX_CACHE: "on" (1, default: N34's own / restore / spilled reuse), "strict" (grid points with a
+    matching drafter row only: every prefill bitwise to cold) or "off" (0: every prefill cold, the stage 4 path)"""
+    env = os.environ if env is None else env
+    v = str(env.get(PREFIX_CACHE_ENV, "1")).strip().lower()
+    modes = {"1": "on", "on": "on", "0": "off", "off": "off", "strict": "strict"}
+    if v not in modes:
+        raise core.NC95VLLMError(f"{PREFIX_CACHE_ENV}={v!r}: use 1, 0 or strict")
+    if modes[v] != "off":
+        from models.demos.blackhole.nc95.tt import serving
+
+        if not serving.CONTINUE:
+            raise core.NC95VLLMError(f"{PREFIX_CACHE_ENV}={v}: needs the continuation warm (NC95_PREFILL_CONTINUE=1)")
+    return modes[v]
+
+
+def make_cache(ops, lanes, seg, mode, cls=None, env=None):
+    """the PrefixCache over `ops` for a prefix_cache_mode() mode"""
+    env = os.environ if env is None else env
+    if cls is None:
+        from models.demos.blackhole.nc95.tt.prefix_cache import PrefixCache as cls
+    kw = {}
+    if env.get(PREFIX_BUDGET_ENV):
+        kw["budget"] = int(float(env[PREFIX_BUDGET_ENV]) * (1 << 30))
+    return cls(ops, lanes, seg, strict_cold=mode == "strict", **kw)
+
+
 class NC95DeviceBackend:
     """The device side of NC95VLLMAdapter (tools/nc95_vllm_core.py) on one NC95Device."""
 
@@ -81,20 +112,44 @@ class NC95DeviceBackend:
         # whose worst-case transient fits the free DRAM after the states and decoders), as the n35_refs references
         self.seg = self.serving["seg"] if self.serving is not None else (seg or m.prefill_seg())
         self.seg_info = getattr(m, "prefill_seg_info", None)
-        self.stats = {"spec_b1": 0, "spec_multi": 0, "plain": 0, "prefill": 0}
+        self.stats = {"spec_b1": 0, "spec_multi": 0, "plain": 0, "prefill": 0, "hand_back": {}, "hand_back_errors": 0}
+        self.cache, self.cache_mode, self.last_prefix = None, prefix_cache_mode(), None
+        if self.cache_mode != "off":
+            from models.demos.blackhole.nc95.tt.prefix_cache import DeviceOps, PrefixCache
+
+            ops = DeviceOps(m, self.states, self.seg)
+            self.cache = make_cache(ops, lanes, self.seg, self.cache_mode, PrefixCache)
+            ops.on_change = self._state_changed
+
+    def _state_changed(self, lane):
+        """a lane's state was rewritten outside the decoders (cache restore / reset / rollback / prefill): their
+        device-side next-step inputs for it are stale (tt/lanes.LaneDriver._state_changed)"""
+        for d in ((self.one or [None])[lane], self.multi, self.plain[lane]):
+            if getattr(d, "_dev_next", None) is not None:
+                d._dev_next = None
+
+    def choose_lane(self, prompt, free, spec):
+        return core.choose_lane(self.cache, prompt, free, self.spec)  # the prefill's mtp (below)
+
+    def _prefill(self, lane, prompt, spec, params):
+        if self.cache is None:
+            self.m.reset_state(self.states[lane])
+            self._state_changed(lane)
+            self.last_prefix = None
+            return self.m.prefill(prompt, self.states[lane], seg=self.seg, mtp=spec, params=params)
+        # mtp: the server's, not the request's: the drafter rows of every saved point and of the lane stay whole
+        t0, g_last, d = self.cache.prefill(lane, prompt, mtp=self.spec, params=params)
+        self.last_prefix = {"mode": d.mode, "start": d.start, "drafter": d.drafter}
+        return t0, g_last
 
     def prefill(self, lane, prompt, params, spec, logits):
-        m, st = self.m, self.states[lane]
-        m.reset_state(st)
-        for d in ((self.one or [None])[lane], self.multi):
-            if d is not None:
-                d._dev_next = None  # a new sequence on the lane: no decoder's device inputs continue it
+        self._state_changed(lane)  # a new sequence on the lane: no decoder's device inputs continue it
         self.stats["prefill"] += 1
         if logits:
             with host_logits() as got:
-                m.prefill(prompt, st, seg=self.seg, mtp=spec, params=self.logits_params)
+                self._prefill(lane, prompt, spec, self.logits_params)
             return None, got[-1], None
-        t0, g_last = m.prefill(prompt, st, seg=self.seg, mtp=spec, params=params)
+        t0, g_last = self._prefill(lane, prompt, spec, params)
         nxt = self.one[lane].start(g_last, len(prompt)) if spec else None
         return int(t0), None, nxt
 
@@ -123,12 +178,34 @@ class NC95DeviceBackend:
             return got[-1]
         return int(d.step([t0], p, params=params)[0])
 
-    def release(self, lane):
-        pass  # the state stays for N34's reuse (stage 5); the next prefill on the lane resets it
+    def release(self, lane, emitted=(), raw=(), verify=None, ahead=False, plain=False, delivered=None):
+        """the lane's turn back to the prefix cache (core.hand_back); the state stays for the next prefill. A plain
+        request on an MTP server is not continued: its decode steps wrote no drafter rows."""
+        if self.cache is None:
+            return
+        try:
+            what = core.hand_back(self.cache, lane, emitted, raw, verify, ahead, keep=not (self.spec and plain),
+                                  delivered=delivered)
+        except Exception as e:  # a bookkeeping mismatch must not take the server down: the lane is not reused
+            self.cache.forget(lane)
+            self.stats["hand_back_errors"] += 1
+            what = "error"
+            logger.error("nc95 prefix cache: lane %d hand-back failed (%s: %s); its points are dropped", lane,
+                         type(e).__name__, e)
+        self.stats["hand_back"][what] = self.stats["hand_back"].get(what, 0) + 1
+
+    def cache_summary(self):
+        if self.cache is None:
+            return "prefix cache off"
+        c = self.cache.stats
+        return (f"prefix cache {self.cache_mode}: {c['prefills']} prefills, {c['reused']}/{c['tokens']} tokens reused, "
+                f"modes {c['modes']}, drafter {c['drafter']}, saved {c['saved']}, spills {c['spills']}, "
+                f"rollbacks {c['rollbacks']}, hand-back {self.stats['hand_back']}")
 
     def close(self):
         from models.demos.blackhole.nc95.tt.serving import close_serving
 
+        logger.info("nc95: %s", self.cache_summary())
         self.m.release_traces()
         if self.serving is not None:
             close_serving(self.m)
@@ -194,6 +271,8 @@ class NC95ForCausalLM(core.NC95VLLMAdapter):
         model = cls(backend, lanes=lanes, depth=depth, speculative=spec, max_model_len=int(max_seq_len))
         model.serving = backend.serving
         logger.info("nc95: prefill segment %s rows (%s)", backend.seg, backend.seg_info)
+        logger.info("nc95: prefix cache %s (%s; vLLM's own prefix caching stays off)", backend.cache_mode,
+                    "off" if backend.cache is None else f"host budget {backend.cache.store.budget / (1 << 30):.1f} GiB")
         logger.info("%s; serving open: %s programs, %.1f s; up in %.1f s", model.startup_summary(),
                     (backend.serving or {}).get("programs"), (backend.serving or {}).get("open_s", 0.0),
                     time.perf_counter() - started)

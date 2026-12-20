@@ -25,9 +25,21 @@ is one device step (as the bench); a queue appears after the first (ordinary) de
 verify, and costs those tokens one step of delivery lag, never a device step.
 
 Stops. vLLM decides every stop (EOS, stop strings / ids, max_tokens) on the tokens it commits; nothing past a commit is
-ever returned to it except as the next answer. release_request frees the lane; its reuse record (N34) is the prompt +
-the tokens committed as of the last decode input (the scheduler's view: no device-ahead token, nothing past a stop),
-cut to the rows the device's KV holds.
+ever returned to it except as the next answer. release_request frees the lane and hands the turn back to the prefix
+cache (below).
+
+Prefix reuse (N35 stage 5 over N34's tt/prefix_cache.PrefixCache; vLLM's own prefix caching stays off, so every
+prefill_forward carries the whole prompt). The backend prefills through the cache, which starts from the longest usable
+cached prefix: the lane's own history (a continuing conversation: no transfer), a restore point of the lane (GDP H2D)
+or one spilled to the host (KV + GDP H2D), else cold. A new request takes the free lane with the longest such start
+(:func:`choose_lane`). At release the lane's turn goes back to the cache (:func:`hand_back` -> PrefixCache.end_turn):
+  emitted  toks[:input_committed], what vLLM delivered as of the last decode input (nothing past a stop);
+  raw      toks, what the device's state holds (KV rows up to the position of toks[-1], which is pending);
+  verify   (p, a) of the lane's last speculative step: its GDP snapshots roll the state back to prompt + emitted when
+           raw runs past it (spec overshoot or tokens vLLM never took); they reach back to the step's base row only,
+           so a stop inside the commit queue before that row (the device ran a step ahead of vLLM) loses the lane's
+           continuation (its points up to the prompt stay), as does a plain request on an MTP server (its steps write
+           no drafter rows) or a host-sampled step past vLLM's last draw.
 
 Lanes (B = --max-num-seqs, 1 or 2). A row's lane is chosen at its prefill (empty_slots); slot_remap moves slots.
   spec   greedy or device-sampled requests (temperature >= 0.05, top_p 1, top_k off): the MTP decoders. Two live spec
@@ -245,6 +257,55 @@ def row_sampling(sampling_params: Any, row: int, seed: int, vocab: int = VOCAB) 
     return RowSampling("device" if params.device_ok else "model_host", params)
 
 
+# ------------------------------------------------------------------------------------------------ prefix reuse (N34)
+def choose_lane(cache: Any, prompt: Sequence[int], free: Sequence[int], mtp: bool) -> int:
+    """the free lane whose cached start for `prompt` is the longest (PrefixCache.decide; ties: the first free)"""
+    if cache is None:
+        return free[0]
+    prompt = [int(t) for t in prompt]
+    return max(free, key=lambda lane: (cache.decide(lane, prompt, mtp).start, -lane))
+
+
+def hand_back(cache: Any, lane: int, emitted: Sequence[int], raw: Sequence[int], verify: tuple | None,
+              ahead: bool, keep: bool = True, delivered: Sequence[int] | None = None) -> str:
+    """A finished request's turn to the cache (PrefixCache.end_turn; terms in the module docstring). keep False: the
+    lane's state past the prompt is not reusable (plain steps on an MTP server write no drafter rows), so only the
+    points up to the prompt stay. Returns what was done: "none" (no lane record) / "prefill" (no token came back: the
+    prefill's own record stands) / "end_turn" (the lane continues prompt + emitted) / "dropped" (not kept, or ahead) /
+    "lost" (raw ran past emitted further than the last step's snapshots reach: the lane's points up to the prompt
+    stay)."""
+    L = cache.lanes[lane]
+    if L is None:
+        return "none"
+    emitted, raw = [int(t) for t in emitted], [int(t) for t in raw]
+    if not raw:
+        return "prefill"  # the state covers the prompt, its first token pending: what prefill recorded
+    if raw[0] != L.tokens[-1]:
+        L.tokens[-1] = raw[0]  # vLLM drew the first token from the prefill's logits (host-sampled), not the argmax
+    if ahead or not keep:
+        # ahead: a host-sampled step wrote raw[-1]'s row and moved on (an extra token no snapshot undoes); not keep:
+        # drafter rows missing. Either way end_turn sees an overshoot without a snapshot and drops the continuation.
+        cache.end_turn(lane, emitted, raw + [raw[-1]], None)
+        return "dropped"
+    if len(raw) == len(emitted) + 1:
+        emitted = raw  # raw[-1] is pending (no KV row): the state is prompt + emitted already, nothing to roll back
+    elif verify is not None and len(raw) > len(emitted):
+        P, p = L.pos, verify[0]
+        if P + len(emitted) < p + 1 and delivered:
+            # the snapshots reach back to the step's base row p only: keep rows up to p (the least they reach) when
+            # vLLM's last commit took them (the runner's commit, cut after the first EOS). A stop the model does not
+            # see (stop string or id, max_tokens) may have cut it shorter: the next prompt then misses the lane's
+            # history (its prompt point stays), as without this.
+            hi = [int(t) for t in delivered]
+            if EOS in hi:
+                hi = hi[: hi.index(EOS) + 1]
+            n = p + 1 - P
+            if n <= len(hi) and raw[:n] == hi[:n]:
+                emitted = raw[:n]
+    cache.end_turn(lane, emitted, raw, verify)
+    return "end_turn" if cache.lanes[lane] is not None else "lost"
+
+
 # ------------------------------------------------------------------------------------------------ the lane record
 @dataclass
 class LaneRequest:
@@ -267,6 +328,8 @@ class LaneRequest:
     lagged_tokens: int = 0  # tokens committed one call after the device emitted them
     emitted_at: dict = field(default_factory=dict)  # tok index -> call index the device emitted it in
     pending_logits: Any = None  # (a plain lane on a host-sampled step) the logits of that step
+    verify: tuple | None = None  # (p, a) of the last speculative step (its GDP snapshots: N34 end_turn rollback)
+    host_step_open: bool = False  # a host-sampled step ran past toks[-1]; vLLM's draw has not come back (sync)
     started: float = field(default_factory=time.perf_counter)
 
     @property
@@ -288,6 +351,7 @@ class LaneRequest:
         idx = int(position) - self.P
         if self.mode == "plain" and idx == len(self.toks):
             self.toks.append(int(token))  # vLLM's host sampler drew it from the logits this lane returned
+            self.host_step_open = False
         if not 0 <= idx < len(self.toks) or self.toks[idx] != int(token):
             have = self.toks[idx] if 0 <= idx < len(self.toks) else None
             raise NC95VLLMError(f"lane {self.lane}: vLLM committed token {token} at position {position}, the device "
@@ -300,9 +364,12 @@ class LaneRequest:
             self.input_committed = idx + 1
 
     def proposal(self, k: int) -> list[int]:
+        """the drafts offered to vLLM: the queue, then the device's own; none past an EOS (vLLM stops there, and a
+        verify past it would step the device beyond the rows its snapshots can roll back to: N34 end_turn)"""
         if self.mode != "spec" or self.nxt is None:
             return []
-        return (self.queue + list(self.nxt))[:k]
+        prop = (self.queue + list(self.nxt))[:k]
+        return prop[: prop.index(EOS) + 1] if EOS in prop else prop
 
     def needs_step(self, drafts: Sequence[int]) -> bool:
         """whether answering a verify of `drafts` (n of them) needs the device: the queue does not cover it"""
@@ -494,6 +561,17 @@ class NC95VLLMAdapter:
                 return lane
         raise NC95VLLMError(f"no free lane ({self.n_lanes} busy)")
 
+    def _choose_lane(self, prompt: Sequence[int], spec: bool) -> int:
+        """the free lane to admit `prompt` on: the backend's choice (the longest cached start), else the first free"""
+        free = [lane for lane, req in enumerate(self.reqs) if req is None]
+        if not free:
+            raise NC95VLLMError(f"no free lane ({self.n_lanes} busy)")
+        pick = getattr(self.backend, "choose_lane", None)
+        lane = free[0] if pick is None else int(pick(prompt, free, spec))
+        if lane not in free:
+            raise NC95VLLMError(f"the backend chose lane {lane}, not a free one ({free})")
+        return lane
+
     def apply_remap(self, remap: Sequence[int] | None) -> None:
         if remap is None:
             self.last_moves = {}
@@ -549,7 +627,7 @@ class NC95VLLMAdapter:
             seed = api_seed if api_seed is not None else secrets.randbits(63)
             rs = row_sampling(sampling_params, r, seed, self.vocab)
             mode = "spec" if self.speculative and rs.speculates else "plain"
-            lane = self._free_lane()
+            lane = self._choose_lane(prompt, mode == "spec")
             req = LaneRequest(lane=lane, slot=slot, prompt=prompt, mode=mode, kind=rs.kind, params=rs.params,
                               seed=None if host else seed)
             started = time.perf_counter()
@@ -567,8 +645,9 @@ class NC95VLLMAdapter:
             self.reqs[lane] = req
             self.slot_lane[slot] = lane
             # the API seed: a seeded request's device draws are keyed by its tile row, i.e. by this lane too
-            logger.info("nc95 prefill: lane %d slot %d, %d tokens, %s (%s), seed %s, %.3f s", lane, slot, len(prompt),
-                        mode, rs.kind, api_seed, time.perf_counter() - started)
+            logger.info("nc95 prefill: lane %d slot %d, %d tokens, %s (%s), seed %s, %.3f s, prefix %s", lane, slot,
+                        len(prompt), mode, rs.kind, api_seed, time.perf_counter() - started,
+                        getattr(self.backend, "last_prefix", None))
         return out
 
     # -- decode
@@ -680,8 +759,9 @@ class NC95VLLMAdapter:
                     self.counters["queue_answers"] += 1
         spec_rows = [r for r in live if reqs[r].mode == "spec"]
         if spec_need and self.n_lanes > 1 and len(spec_rows) == self.n_lanes:
-            for r in spec_rows:  # ride along in the B-lane step while the queue stays short
-                if r not in spec_need and len(reqs[r].queue) < self.R:
+            for r in spec_rows:  # ride along in the B-lane step while the queue stays short and holds no EOS
+                # (vLLM stops there; a step past it would leave the rows the lane's snapshots can roll back to)
+                if r not in spec_need and len(reqs[r].queue) < self.R and EOS not in reqs[r].queue:
                     spec_need[r] = True
                     self.counters["ride_along"] += 1
         if spec_need:
@@ -699,6 +779,7 @@ class NC95VLLMAdapter:
             for r in spec_need:
                 req = reqs[r]
                 emitted, nxt = res[req.lane]
+                req.verify = (req.device_pos, len(emitted) - 1)  # the step at p verified rows p .. p + a
                 req.absorb(emitted, nxt, call)
         for r in live:
             req = reqs[r]
@@ -709,10 +790,13 @@ class NC95VLLMAdapter:
             rk = row_kind[r]
             if rk.kind == "vllm_host":
                 req.pending_logits = self.backend.plain_step(req.lane, req.toks[-1], req.device_pos, None)
+                req.host_step_open = True
+                req.verify = None
                 req.device_steps += 1
                 self.counters["plain_logits_steps"] += 1
             else:
                 tok = self.backend.plain_step(req.lane, req.toks[-1], req.device_pos, rk.params)
+                req.verify = None
                 req.absorb([int(tok)], None, call)
                 self.counters["plain_id_steps"] += 1
 
@@ -764,7 +848,9 @@ class NC95VLLMAdapter:
         self.reqs[lane] = None
         if req is not None:
             self.records[lane] = req.reuse_record()
-            self.backend.release(lane)
+            self.backend.release(lane, emitted=list(req.toks[: req.input_committed]), raw=list(req.toks),
+                                 verify=req.verify, ahead=req.host_step_open, plain=req.mode == "plain",
+                                 delivered=list(req.toks[: req.committed]))
             logger.info("nc95 request done: %s", req.summary())
 
     def release_persistent_capture(self) -> None:

@@ -161,8 +161,9 @@ class FakeDevice:
         h.append(t)
         return t
 
-    def release(self, lane):
+    def release(self, lane, emitted=None, raw=None, verify=None, ahead=False, plain=False, delivered=None):
         self.log.append(("release", lane))
+        self.handed = getattr(self, "handed", []) + [(lane, emitted, raw, verify, ahead, plain)]
 
     def close(self):
         self.log.append(("close",))

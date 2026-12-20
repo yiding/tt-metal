@@ -121,10 +121,12 @@ def gather(idx, k_cache, v_cache, cores: int | None = None):
 
 
 
-# N30 A/B of gather_packed (default "copy", unchanged): "split" = the two RISCs of a core take the same units, V half
-# + mask on one and K half on the other (512 B reads, 8-tile copies; twice the cores); "tilize" = the hardware tilize
-# in a compute kernel (not a copy: denormals / -0 flushed, NaN -> inf; measured only).
-GATHER_MODE = os.environ.get("NC95_N30_GATHER", "copy")
+# gather_packed variant (N30): "split" (default since the R=1 follow-up) = the two RISCs of a core take the same units,
+# V half + mask on one and K half on the other (512 B reads, 8-tile copies; twice the cores: R=1 64 cores, 8k profile
+# 97.6 -> 56.0 us/call vs "copy"; R=3 110 cores, 113.1 -> 111.3); "copy" = both RISCs whole rows on different units
+# (stage 1); "tilize" = the hardware tilize in a compute kernel (not a copy: denormals / -0 flushed, NaN -> inf;
+# measured only). All three give the same kg / vg / mask on real caches; split and copy are copies (bitwise always).
+GATHER_MODE = os.environ.get("NC95_N30_GATHER", "split")
 
 
 def gather_packed(idx, kvp, cores: int | None = None, mode: str | None = None):
@@ -132,7 +134,7 @@ def gather_packed(idx, kvp, cores: int | None = None, mode: str | None = None):
     ([V | K], one 1 KB page per key). One 1 KB read per selected key (the tile-layout `gather` needs 32 reads of 64 B),
     the face-row pieces copied into the unit's 8 V and 8 K tiles on the RISC (an exact copy: the same kg / vg / mask as
     `gather`; the hardware tilize is not one: it flushes denormals and -0 and turns NaN into inf). Both data-movement
-    RISCs of a core take units. Returns (kg, vg bf16 TILE [1, R, 2048, 256], mask fp32 TILE [1, R, 1, 2048]).
+    RISCs of a core take units (split: the same units, V / K halves). Returns (kg, vg bf16 TILE [1, R, 2048, 256], mask fp32 TILE [1, R, 1, 2048]).
     `mode` (default GATHER_MODE): "copy", "split" or "tilize" (see GATHER_MODE)."""
     mode = mode or GATHER_MODE
     mesh = idx.device()

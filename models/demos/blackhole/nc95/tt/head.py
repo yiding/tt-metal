@@ -38,7 +38,7 @@ REF_VC = 131072
 
 def parse(spec: str, vc: int, k: int):
     """(chunks, plan, group) of a spec for a head of vc columns, or None (off)"""
-    if spec in ("", "0", "off"):
+    if not enabled(spec):
         return None
     parts = spec.split(":")
     C, cores, variant = int(parts[0]), int(parts[1]), parts[2]
@@ -115,6 +115,10 @@ class ChunkedHead:
                 ttnn.deallocate(y)
         ttnn.deallocate(xs)
         return lg
+
+
+def enabled(spec: str = SPEC) -> bool:
+    return spec not in ("", "0", "off")
 
 
 def relayout(W: dict, spec: str = SPEC) -> bool:

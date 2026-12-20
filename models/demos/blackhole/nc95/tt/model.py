@@ -204,14 +204,20 @@ class NC95Device:
         if load_mtp:
             names += ["mtp.linear"] + [f"mtp.dsa{s}" for s in (".wqkv", ".iwq", ".iwp", ".wo")] + \
                 [f"mtp.moe{s}" for s in (".gate", ".down", ".up", ".sw1", ".sw2", ".w1", ".w2")]
-        self.W = W = Wt.load(mesh, self.tp, names, cache)
+        from models.demos.blackhole.nc95.tt import head as head_mod
+
+        # N31: the head is loaded and relaid first (chunks above it, then the interleaved head freed), so the other
+        # weights fill its old place: relaid last it leaves a ~428 MB hole below the free block (q2b: 262k largest
+        # free block 0.940 -> 0.748 GB, B=2 prefill segment 8192 -> 4096)
+        head_first = "head" in names and head_mod.enabled()
+        W = Wt.load(mesh, self.tp, ["head"], cache) if head_first else {}
+        self.head_ds = head_mod.relayout(W) if head_first else False
+        W.update(Wt.load(mesh, self.tp, [n for n in names if not (head_first and n == "head")], cache))
+        self.W = W
         if dsmm.ENABLED:  # N8 item 2: the dense decode linears' weights DRAM-sharded (device relayout, cache unchanged)
             dense = (".wqkvz", ".wdb", ".wo", ".wqkv", ".iwq", ".iwp", ".gate", ".down", ".up", ".sw1", ".sw2")
             ops.ds.relayout(W, [n for n in names if n.endswith(dense) or (".ffn." in n and n.endswith((".w1", ".w2")))
                                 or n == "mtp.linear"])
-        from models.demos.blackhole.nc95.tt import head as head_mod
-
-        self.head_ds = head_mod.relayout(W)  # N31: the LM head as DRAM-sharded column chunks (NC95_HEAD_DS)
         self.layers = {}
         mf = d.max_forget
         for bi, b in enumerate(d.blocks):

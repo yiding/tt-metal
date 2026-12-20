@@ -208,7 +208,7 @@ class DSALayer:
                 if xm is not None:
                     ttnn.deallocate(xm)
         # N32: only a fixed form's real rows go to the packed cache (T is a runtime arg: one program per form)
-        kv_write.chunk_rows(k, v, st["kvp"], pos, T if rmask is None else getattr(pos, "real"))
+        kv_write.chunk_rows(k, v, st["kvp"], pos, T if rmask is None else pos.nreal)
 
     @staticmethod
     def smax(st) -> int:
@@ -382,7 +382,7 @@ class DSALayer:
         T = int(tuple(q.shape)[-2])
         Tp = ceil32(T)
         smax = self.smax(st)
-        real = getattr(pos, "real", None)
+        real = getattr(pos, "nreal", None)
         kv_end = pos + (T if real is None else real)
         gran = getattr(pos, "gran", None)
         if gran:  # N32: fixed widths: the tail of a pass rounds up to the pass granule (only masked extra keys)
@@ -526,12 +526,12 @@ def _row_shard(w):
 
 class PrefillPos(int):
     """N32: the host position of a fixed-row-form prefill pass (an int: every int-position path is unchanged) with the
-    pass's real rows (`real`; rows past it are pad rows), the DSA key-width granule (`gran`) and the device row mask
+    pass's real rows (`nreal`; rows past it are pad rows), the DSA key-width granule (`gran`) and the device row mask
     [1, 1, T, 1] bf16 (1 on real rows; `rowmask`, None when every row is real)."""
 
     def __new__(cls, pos, real, gran, rowmask=None):
         o = super().__new__(cls, pos)
-        o.real, o.gran, o.rowmask = int(real), int(gran), rowmask
+        o.nreal, o.gran, o.rowmask = int(real), int(gran), rowmask  # (not "real": int.real is the value)
         return o
 
 

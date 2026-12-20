@@ -292,7 +292,7 @@ class NC95Device:
     def block(self, bi, S, st, pos, trace=None):
         """S: streams fp32 [1, 3, T, D]; pos: int (host masks) or DevPos."""
         ops, L = self.ops, self.layers[bi]
-        real = getattr(pos, "real", None)
+        real = getattr(pos, "nreal", None)
         xm = ops.read(S, L["conn_a"]["read"], L["attn_norm"])
         xs = ops.read(S, L["short_read"], L["short_norm"]) if L["ffn"] == "moe" else None
         ls = lane_layer(st, bi)
@@ -484,7 +484,7 @@ class NC95Device:
             return Sn, outs
 
         pp = RESID_FOLD and trace is None  # block outputs as the gathered TP partials (summed inside the write)
-        real = getattr(pos, "real", None)  # N32: a fixed row form's real rows (PrefillPos)
+        real = getattr(pos, "nreal", None)  # N32: a fixed row form's real rows (PrefillPos)
         L = self.layers[bi]
         xm = outs[0]
         xs = outs[1] if L["ffn"] == "moe" else None
@@ -678,7 +678,7 @@ class NC95Device:
         att = m["dsa"](a, lane_mtp(st), pos, self.masks)
         resid = ttnn.add(att, x)
         f = ops.bf16(ops.rms(resid, m["ffn_norm"]))
-        y = m["moe"](short, f, real=getattr(pos, "real", None))
+        y = m["moe"](short, f, real=getattr(pos, "nreal", None))
         return ops.bf16(ops.rms(ttnn.add(y, resid), m["norm"]))
 
     def _mtp_x_fused(self, e, hidden, st, pos):

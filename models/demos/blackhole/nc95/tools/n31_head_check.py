@@ -42,6 +42,7 @@ def main():
     import ttnn
 
     from models.demos.blackhole.nc95.tt import head as H
+    from models.demos.blackhole.nc95.tt import mmcfg
     from models.demos.blackhole.nc95.tt.fused import head_argmax, head_sample
 
     D = ttnn.DRAM_MEMORY_CONFIG
@@ -88,7 +89,8 @@ def main():
                 Rr = T // B
                 row = {"spec": spec, "rows": T, "B": B}
                 x = dev((torch.randn(1, 1, T, k, generator=g) * 1.0).to(torch.bfloat16), ttnn.bfloat16)
-                ref = ttnn.matmul(x, w_ref, dtype=ttnn.float32, memory_config=D, compute_kernel_config=ck)
+                pc = mmcfg.linear_config(x, w_ref) if T > 32 else None  # as Ops.linear's interleaved path
+                ref = ttnn.matmul(x, w_ref, dtype=ttnn.float32, memory_config=D, compute_kernel_config=ck, program_config=pc)
                 junk_addr = poison(T)
                 got = head(x, ttnn.float32, ck)
                 row["poison_under_lg"] = got.buffer_address() == junk_addr

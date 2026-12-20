@@ -9,8 +9,8 @@ A2 = A + [t0_A] + more (the conversation's next prompt).
           host), then B (host mode: KV + GDP H2D at the grid point h, then the cold passes after h): first token, last
           hidden, drafter output, every cache row < P_B and the GDP states BITWISE (strict_cold, drafter row matches)
   own     A, then A2 (own continuation of the lane at P_A: front rows, the pending t0 is the drafter row's token)
-  restore A, C, then A2 (host mode: the prompt point P_A, KV + GDP H2D): BITWISE the own continuation (q38fn W19's
-          a1 / b / a2: evict + restore == keep)
+  restore A, C, B, then A2 (host mode: the prompt point P_A, KV + GDP H2D): BITWISE the own continuation (q38fn
+          W19's a1 / b / a2: evict + restore == keep). One cache runs A, C, B, A2 (7 prefills in all: the sim is slow)
 
     TT_METAL_SIMULATOR=/data/config/libttsim_bh_x2.so python .../n34_cache_sim.py --out f.json
 """
@@ -91,35 +91,38 @@ def main():
             t0, g = m.prefill(P, st, seg=seg, mtp=True)
             return t0, snap(m, st, len(P), g)
 
-        def cached(strict, *prompts):
-            ops = DeviceOps(m, [st], seg)
-            c = PrefixCache(ops, 1, seg, strict_cold=strict)
-            m.reset_state(st)
-            dec = []
-            for P in prompts:
-                t0, g, d = c.prefill(0, P, mtp=True)
-                dec.append({"mode": d.mode, "start": d.start, "drafter": d.drafter})
-            res = (t0, snap(m, st, len(prompts[-1]), g))
-            return res, dec, ops.T.timings
-
         t1 = time.time()
         ref_b = cold(B)
-        hit, dec, tm = cached(True, A, C, B)
-        out["hit_decisions"], out["hit_timings"] = dec, tm
-        assert dec[-1]["mode"] == "host" and dec[-1]["start"] == a.h, dec
+        # one cache (not strict: B's point is a grid point either way): A, C (A spilled), B (hit), A2 (restore)
+        ops = DeviceOps(m, [st], seg)
+        c = PrefixCache(ops, 1, seg)
+        m.reset_state(st)
+        dec = []
+
+        def run(P):
+            t0, g, d = c.prefill(0, P, mtp=True)
+            dec.append({"P": len(P), "mode": d.mode, "start": d.start, "drafter": d.drafter, "clean": d.clean})
+            return t0, g
+
+        t0a, _ = run(A)
+        run(C)
+        t0b, gb = run(B)
+        hit = (t0b, snap(m, st, len(B), gb))
+        assert dec[-1]["mode"] == "host" and dec[-1]["start"] == a.h and dec[-1]["clean"], dec
         ok_all &= compare("hit_vs_cold", ref_b, hit)
-        t0a = cold(A)[0]
         A2 = A + [t0a] + toks[3000:3020]
-        own, dec_o, _ = cached(False, A, A2)
-        assert dec_o[-1]["mode"] == "own" and dec_o[-1]["start"] == a.pa and dec_o[-1]["drafter"] == "ok", dec_o
-        rst, dec_r, _ = cached(False, A, C, A2)
-        assert dec_r[-1]["mode"] == "host" and dec_r[-1]["start"] == a.pa, dec_r
-        out["own_decisions"], out["restore_decisions"] = dec_o, dec_r
+        t0x, gx = run(A2)
+        rst = (t0x, snap(m, st, len(A2), gx))
+        assert dec[-1]["mode"] == "host" and dec[-1]["start"] == a.pa and dec[-1]["drafter"] == "ok", dec
+        out["decisions"], out["timings"] = dec, ops.T.timings
+        ops2 = DeviceOps(m, [st], seg)
+        c2 = PrefixCache(ops2, 1, seg)
+        m.reset_state(st)
+        c2.prefill(0, A, mtp=True)
+        t0o, go, do = c2.prefill(0, A2, mtp=True)
+        assert do.mode == "own" and do.start == a.pa and do.drafter == "ok", do
+        own = (t0o, snap(m, st, len(A2), go))
         ok_all &= compare("restore_vs_own", own, rst)
-        ref_a2 = cold(A2)
-        r = {"t0": [ref_a2[0], own[0]], **{k: cmp(ref_a2[1][k], own[1][k]) for k in own[1]}}
-        out["checks"]["own_vs_cold_info"] = r  # informational: an off-grid continuation (front rows) vs cold
-        print("own_vs_cold_info", json.dumps(r), flush=True)
         out["sim_s"] = round(time.time() - t1, 1)
     finally:
         out["ok"] = ok_all

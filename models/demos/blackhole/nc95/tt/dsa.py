@@ -97,10 +97,15 @@ class DSALayer:
         if not KVP:
             return {"k": z(self.hd), "v": z(self.hd), "ik": z(self.ihd)}
         small = min(self.max_ctx, self.topk)
-        return {"kvp": ttnn.from_torch(torch.zeros(1, 1, self.max_ctx, 2 * self.hd), dtype=ttnn.bfloat16,
-                                       layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh,
-                                       mesh_mapper=ttnn.ReplicateTensorToMesh(mesh), memory_config=DRAM),
-                "k": z(self.hd, small), "v": z(self.hd, small), "ik": z(self.ihd)}
+        # kvp: allocated in place, then zeroed by a host write into it. from_torch(..., device=) of a row-major
+        # tensor stages it through a device buffer of the same size that is freed afterwards, which left a hole of
+        # the cache's size below each kvp (262k: -0.37 GB largest free block after state).
+        kvp = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, self.max_ctx, 2 * self.hd]), ttnn.bfloat16,
+                                             ttnn.ROW_MAJOR_LAYOUT, mesh, DRAM)
+        host = ttnn.from_torch(torch.zeros(1, 1, self.max_ctx, 2 * self.hd), dtype=ttnn.bfloat16,
+                               layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
+        ttnn.copy_host_to_device_tensor(host, kvp)
+        return {"kvp": kvp, "k": z(self.hd, small), "v": z(self.hd, small), "ik": z(self.ihd)}
 
     # ------------------------------------------------------------------------------------------------ projections
     def project(self, x):

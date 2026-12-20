@@ -10,10 +10,11 @@
   ttft     ctx1k / ctx8k / ctx32k prompts, 2 output tokens, streamed: time to the first token (each twice);
   pairs    (--concurrency 2) the prompts two at a time: per-request ids (greedy) and aggregate tok/s (sampled), and
            "mixed_min_p": each pair's first request at the defaults, the second at min_p 0, concurrently, ids vs refs;
-           every sampled request must equal its lane-0 reference (B=2 sampled references are lane 0; n35_refs
-           --lane-swap gives every prompt a lane-0 run); --lane1-schedule-dependent (nc95 before N45, whose lane-1
-           draws follow the partner's timing: ref_gens) compares only the lane-0 member of a pair (lanes from the
-           --server-log prefill lines by seed) and requires the lane-1 member to complete.
+           strict (default; nc95 with N45 + N45b): every request, on either lane, must equal the prompt's
+           reference, and the reference files' runs of a prompt (queue run, n35_refs --lane-swap on both lanes)
+           must agree; --lane1-schedule-dependent (fallback, nc95 before N45, whose lane-1 draws follow the
+           partner's timing: ref_gens) uses lane-0 references, compares only the lane-0 member of a pair (lanes from
+           the --server-log prefill lines by seed) and requires the lane-1 member to complete.
   defaults the server log's "Default vLLM sampling parameters have been overridden" line (--server-log) carries exactly
            the view's generation_config.json: temperature 1.0, top_p 1.0, min_p 0.005;
   minp     per prompt: a request with no sampling fields (seed only) = the seeded reference at temperature 1.0 /
@@ -140,12 +141,14 @@ def completion(url, model, p, max_new, temperature, seed=None, stream=False, fie
             "usage": r.get("usage")}
 
 
-def ref_gens(path, arm, greedy, min_p=None):
+def ref_gens(path, arm, greedy, min_p=None, lane_free=True):
     """{prompt id: {label: gen}} from an n23_bench / n35_refs JSON: B=1 items ({"b1": gen}); B=2 greedy: the seqs (any
-    lane: argmax draws nothing); B=2 sampled: lane 0 only ({"lane0": gen}, the queue run's lane-0 seqs and n35_refs
-    --lane-swap's lane-0 runs, which must agree). A lane-1 request's draws are not a function of the request alone: the
-    lanes decoder keys them by row = lane while the other lane is busy, a lone lane runs the B=1 decoder (row 0), so
-    they follow the partner's timing; lane 0 is row 0 either way, as is any request served alone.
+    lane: argmax draws nothing); B=2 sampled: one reference per prompt ({"b2": gen}; fallback {"lane0": gen}).
+    lane_free (default; nc95 with N45 + N45b: draws keyed per request, draft laws kept across decoder switches): every
+    run of a prompt in the file -- the queue run on either lane and n35_refs --lane-swap's runs on both lanes -- must
+    agree, else the file itself shows schedule-dependent draws (SystemExit).
+    not lane_free (the fallback, nc95 before N45): lane 0 only (the queue run's lane-0 seqs and the swap's lane-0 runs,
+    which must agree); a lane-1 request's draws followed the partner's timing.
     min_p: the run's must match."""
     if not path:
         return {}
@@ -159,12 +162,21 @@ def ref_gens(path, arm, greedy, min_p=None):
     b2 = d["b2"][arm]
     if greedy:
         return {k: {f"lane{v['lane']}": v["gen"]} for k, v in b2["seqs"].items()}
-    out = {k: {"lane0": v["gen"]} for k, v in b2["seqs"].items() if v["lane"] == 0}
+    runs = {}  # prompt id -> [(where, gen)]
+    for k, v in b2["seqs"].items():
+        if lane_free or v["lane"] == 0:
+            runs.setdefault(k, []).append((f"queue lane {v['lane']}", v["gen"]))
     for k, lanes in (b2.get("by_lane") or {}).items():
-        if "0" in lanes:
-            prev = out.setdefault(k, {}).setdefault("lane0", lanes["0"])
-            if list(prev) != list(lanes["0"]):
-                raise SystemExit(f"{path}: {k} lane 0: the queue run and the lane-swap run differ")
+        for lane, gen in sorted(lanes.items()):
+            if lane_free or lane == "0":
+                runs.setdefault(k, []).append((f"swap lane {lane}", gen))
+    out = {}
+    for k, rr in runs.items():
+        (w0, g0), rest = rr[0], rr[1:]
+        for w, g in rest:
+            if list(g) != list(g0):
+                raise SystemExit(f"{path}: {k}: the {w0} and {w} runs differ (schedule-dependent draws)")
+        out[k] = {"b2" if lane_free else "lane0": g0}
     return out
 
 
@@ -223,9 +235,10 @@ def main():
     ap.add_argument("--max-new", type=int, default=0, help="0 = the prompt's max_new")
     ap.add_argument("--seed", type=int, default=20261219)
     ap.add_argument("--lane1-schedule-dependent", action="store_true",
-                    help="sampled pairs: do not compare a lane-1 member (its lane from --server-log), for a model "
-                         "whose lane-1 draws follow the partner's timing (nc95 before N45); default: every request "
-                         "must equal the lane-0 reference (lane- and schedule-independent draws)")
+                    help="fallback only (nc95 before N45 / N45b, or NC95_SHARED_LAWS=0): sampled references are the "
+                         "lane-0 runs, and a pair's lane-1 member (its lane from --server-log) is not compared. "
+                         "Default (strict): every run of a prompt in the reference files agrees, and every request, "
+                         "either lane, alone or paired, MTP on, equals it")
     ap.add_argument("--ref-greedy", help="n23_bench --greedy JSON (same max_ctx / seg / prompts)")
     ap.add_argument("--ref-sampled", help="n23_bench sampled JSON (min_p 0.005)")
     ap.add_argument("--ref-min-p0", help="n35_refs sampled JSON at min_p 0")
@@ -238,8 +251,10 @@ def main():
     P = {p["id"]: p for p in json.load(open(a.prompts))}
     out = {"args": vars(a), "health_s": wait_health(a.url, a.health_timeout), "checks": {}}
     print("healthy after", round(out["health_s"], 1), "s", flush=True)
-    rg, rs = ref_gens(a.ref_greedy, a.arm, True), ref_gens(a.ref_sampled, a.arm, False, DEFAULTS["min_p"])
-    r0 = ref_gens(a.ref_min_p0, a.arm, False, 0.0)
+    free = not a.lane1_schedule_dependent
+    rg = ref_gens(a.ref_greedy, a.arm, True)
+    rs = ref_gens(a.ref_sampled, a.arm, False, DEFAULTS["min_p"], lane_free=free)
+    r0 = ref_gens(a.ref_min_p0, a.arm, False, 0.0, lane_free=free)
     n_of = {i: a.max_new or P[i]["max_new"] for i in P}
     ok_all = True
 

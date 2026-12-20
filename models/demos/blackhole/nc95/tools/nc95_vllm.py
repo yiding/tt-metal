@@ -99,8 +99,19 @@ class NC95DeviceBackend:
         # top_p < 1: the host fallback kind ("h"), whose logits host_logits() captures
         self.logits_params = SamplingParams(temperature=1.0, top_p=0.5, seed=0)
         self.states = [m.new_state(mtp=spec) for _ in range(lanes)]
-        self.one = [SpecDecoder(m, st, depth=depth) for st in self.states] if spec else None
-        self.multi = LaneSpecDecoder(m, self.states, depth=depth) if spec and lanes > 1 else None
+        # N45b: with two lanes, the lanes decoder and each lane's B=1 decoder share one lane-major draft-law store, so
+        # a request's draft laws survive a switch between them (tt/lanes.LaneDriver's rule, NC95_SHARED_LAWS=0: off)
+        self.laws = None
+        if spec and lanes > 1:
+            from models.demos.blackhole.nc95.tt import lanes as LN
+
+            if LN.SHARED_LAWS:
+                from models.demos.blackhole.nc95.tt.fused.samp_ctl import SharedLaws
+
+                self.laws = SharedLaws(m.mesh, m.d.vocab, m.tp, lanes, depth)
+        self.one = ([SpecDecoder(m, st, depth=depth, laws=self.laws, lane=i) for i, st in enumerate(self.states)]
+                    if spec else None)
+        self.multi = LaneSpecDecoder(m, self.states, depth=depth, laws=self.laws) if spec and lanes > 1 else None
         self.plain = [Decoder(m, st) for st in self.states]
         self.serving = None
         if open_serving:
@@ -271,6 +282,8 @@ class NC95ForCausalLM(core.NC95VLLMAdapter):
         model = cls(backend, lanes=lanes, depth=depth, speculative=spec, max_model_len=int(max_seq_len))
         model.serving = backend.serving
         logger.info("nc95: prefill segment %s rows (%s)", backend.seg, backend.seg_info)
+        logger.info("nc95: draft laws %s", "shared across the lanes' decoders (N45b)" if backend.laws is not None
+                    else ("per decoder" if lanes > 1 and spec else "n/a (one lane or MTP off)"))
         logger.info("nc95: prefix cache %s (%s; vLLM's own prefix caching stays off)", backend.cache_mode,
                     "off" if backend.cache is None else f"host budget {backend.cache.store.budget / (1 << 30):.1f} GiB")
         logger.info("%s; serving open: %s programs, %.1f s; up in %.1f s", model.startup_summary(),

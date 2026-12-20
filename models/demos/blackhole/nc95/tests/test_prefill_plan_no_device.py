@@ -28,17 +28,23 @@ from models.demos.blackhole.nc95.tt import model as M  # noqa: E402
 from models.demos.blackhole.nc95.tt import serving as S  # noqa: E402
 
 TOPK = 2048
-CONFIGS = [(ctx, seg) for ctx in (4096, 4100, 5000, 9216, 33792, 131072, 262144) for seg in (8192, 2048)]
+CONFIGS = [(ctx, seg, kvp) for ctx in (4096, 4100, 5000, 9216, 33792, 131072, 262144) for seg in (8192, 2048)
+           for kvp in (True, False)]
 
 
 class FakeModel:
     """the planner-facing surface of NC95Device: max_ctx, cache_rows, one DSA layer (topk) with its cache rows"""
 
-    def __init__(self, max_ctx: int):
+    def __init__(self, max_ctx: int, kvp: bool = True):
         self.max_ctx = max_ctx
-        self.layers = {3: {"kind": "dsa", "mixer": SimpleNamespace(topk=TOPK)}}
-        # tt/dsa.DSALayer.new_state: K / V / IK caches of max_ctx rows
-        self.state = {"layers": {3: {"k": SimpleNamespace(shape=(1, 1, max_ctx, 256))}}}
+        self.layers = {3: {"kind": "dsa", "mixer": SimpleNamespace(topk=TOPK, smax=DSA.DSALayer.smax)}}
+        # tt/dsa.DSALayer.new_state: with the packed cache (N30, NC95_DSA_KVP=1) the K / V tile caches have
+        # min(max_ctx, topk) rows and the index-key cache (and kvp) max_ctx; without it all three have max_ctx rows.
+        # The cache length is the index-key cache's (DSALayer.smax).
+        small = min(max_ctx, TOPK) if kvp else max_ctx
+        self.state = {"layers": {3: {"k": SimpleNamespace(shape=(1, 1, small, 256)),
+                                     "v": SimpleNamespace(shape=(1, 1, small, 256)),
+                                     "ik": SimpleNamespace(shape=(1, 1, max_ctx, 128))}}}
 
     def cache_rows(self) -> int:
         return M.NC95Device.cache_rows(self)
@@ -59,9 +65,9 @@ def lengths(max_ctx: int, seg: int, sample: int = 300) -> list[int]:
     return sorted(lo | hi | mid)
 
 
-@pytest.mark.parametrize("max_ctx,seg", CONFIGS)
-def test_plans_cover_tile_fit_and_are_warmed(max_ctx: int, seg: int) -> None:
-    m = FakeModel(max_ctx)
+@pytest.mark.parametrize("max_ctx,seg,kvp", CONFIGS)
+def test_plans_cover_tile_fit_and_are_warmed(max_ctx: int, seg: int, kvp: bool) -> None:
+    m = FakeModel(max_ctx, kvp)
     room = m.cache_rows()
     smax = max_ctx
     gran = M.dsa_gran(seg)
@@ -85,9 +91,9 @@ def test_plans_cover_tile_fit_and_are_warmed(max_ctx: int, seg: int) -> None:
         assert pos == P, (P, plan)
 
 
-@pytest.mark.parametrize("max_ctx,seg", CONFIGS)
-def test_the_warm_never_runs_past_the_cache(max_ctx: int, seg: int) -> None:
-    m = FakeModel(max_ctx)
+@pytest.mark.parametrize("max_ctx,seg,kvp", CONFIGS)
+def test_the_warm_never_runs_past_the_cache(max_ctx: int, seg: int, kvp: bool) -> None:
+    m = FakeModel(max_ctx, kvp)
     room = m.cache_rows()
     # warm_prefill: every serve form at position 0
     assert all(F <= room for F in S.serve_forms(m, seg))
@@ -97,10 +103,10 @@ def test_the_warm_never_runs_past_the_cache(max_ctx: int, seg: int) -> None:
         assert W == dsa_width(a, F, max_ctx, M.dsa_gran(seg)), (F, W, a)
 
 
-@pytest.mark.parametrize("max_ctx,seg", CONFIGS)
-def test_serve_sets_hold_only_reachable_passes(max_ctx: int, seg: int) -> None:
+@pytest.mark.parametrize("max_ctx,seg,kvp", CONFIGS)
+def test_serve_sets_hold_only_reachable_passes(max_ctx: int, seg: int, kvp: bool) -> None:
     """no warmed pass is one no prompt runs (the warm set is the plan's, not a superset that could overhang)"""
-    m = FakeModel(max_ctx)
+    m = FakeModel(max_ctx, kvp)
     room = m.cache_rows()
     for a, F in S.serve_passes(m, seg):
         assert a % 32 == 0 and a + F <= room

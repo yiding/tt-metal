@@ -96,7 +96,7 @@ def dsa_combos(m, st, seg: int) -> dict:
     bi, layer = _dsa_layer(m)
     if layer is None:
         return {}
-    smax = int(tuple(st["layers"][bi]["k"].shape)[-2])
+    smax = layer.smax(st["layers"][bi])  # the index-key cache length (N30: K / V tile caches may be shorter)
     gran, topk = M.dsa_gran(seg), layer.topk
     out = {}
     for a, F in sorted(serve_passes(m, seg)):

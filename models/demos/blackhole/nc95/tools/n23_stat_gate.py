@@ -81,12 +81,30 @@ def test_counts(counts: Counter, p: torch.Tensor, n_null=400, rng=None):
     p_chi = float(sst.chi2.sf(chi, dof))
     tv = 0.5 * (float(np.abs(obs / N - pn[sup]).sum()) + outside / N)
     rng = rng or np.random.default_rng(0)
-    null = np.array([0.5 * np.abs(rng.multinomial(N, pn[sup] / pn[sup].sum()) / N - pn[sup]).sum() for _ in range(n_null)])
+    draws = [rng.multinomial(N, pn[sup] / pn[sup].sum()) for _ in range(n_null)]
+    null = np.array([0.5 * np.abs(d / N - pn[sup]).sum() for d in draws])
+
+    def pooled_chi(o):  # the same pooled statistic as `chi` for a null draw (no outside draws under the null)
+        ob = list(o[big]) + ([o[~big].sum()] if (~big).any() else [])
+        eb = list(exp[big]) + ([exp[~big].sum()] if (~big).any() else [])
+        ob, eb = np.array(ob, dtype=np.float64), np.array(eb)
+        return float(((ob - eb) ** 2 / eb).sum())
+
+    # diagnostics only (pass rule unchanged): the exact null of the pooled statistic by Monte Carlo (same draws as
+    # the TV null), the raw cells (every big cell, plus each small cell that was drawn) and the pooled cells
+    chi_null = np.array([pooled_chi(d) for d in draws])
+    order = np.argsort(-exp)
+    cells = [[int(sup[i]), int(obs[i]), float(exp[i])] for i in order if big[i] or obs[i] > 0]
+    small = {"cells": int((~big).sum()), "obs": int(obs[~big].sum()), "exp": float(exp[~big].sum())}
+    pooled = [[float(o), float(e), float((o - e) ** 2 / e)] for o, e in zip(o_b, e_b)]
     top = int(sup[np.argmax(pn[sup])])
     return {"n": N, "support": int(len(sup)), "outside": outside, "chi2": chi, "dof": dof, "p_chi2": p_chi, "tv": tv,
             "tv_null_mean": float(null.mean()), "tv_null_q95": float(np.quantile(null, 0.95)),
             "p_tv": float((1 + (null >= tv).sum()) / (1 + n_null)),
-            "top": {"token": top, "p": float(pn[top]), "freq": counts.get(top, 0) / N}}
+            "top": {"token": top, "p": float(pn[top]), "freq": counts.get(top, 0) / N},
+            "p_chi2_mc": float((1 + (chi_null >= chi).sum()) / (1 + n_null)),
+            "chi2_null_mean": float(chi_null.mean()), "chi2_null_q99": float(np.quantile(chi_null, 0.99)),
+            "cells": cells, "small_pool": small, "pooled": pooled}
 
 
 def main():

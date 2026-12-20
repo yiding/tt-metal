@@ -36,6 +36,35 @@ FUSED = os.environ.get("NC95_GDP_FUSED", "1") != "0"
 # (settle(): the gdp_commit program, then the Ctl's row buffer reset to "nothing pending"). "0" = the commit program.
 COMMIT_FOLD = os.environ.get("NC95_COMMIT_FOLD", "1") != "0"
 _FOLDING = {}  # id(state) -> (abuf, word) while a decoder runs (or captures) its verify
+_INSIDE = [0]  # > 0: GDP-internal code (mix, commit, reset, settle) may touch a pending state's S / win
+
+
+class _inside:
+    def __enter__(self):
+        _INSIDE[0] += 1
+
+    def __exit__(self, *exc):
+        _INSIDE[0] -= 1
+
+
+class GDPState(dict):
+    """A fused or composed GDP layer state (GDPLayer.new_state). N29 guard: while a folded commit is pending
+    (st["pend"] set by a device-accept speculative decoder), S and the window hold the verify's last-row state, not the
+    committed one, and the next folding verify will overwrite them from the snapshot. Reading or writing them outside
+    the GDP code (st["S"], st["win"], st.get(...)) raises then: call settle(states) first."""
+
+    def _check(self, k):
+        if k in ("S", "win", "conv") and not _INSIDE[0] and dict.get(self, "pend") is not None:
+            raise RuntimeError(f"GDP state {k!r} accessed with a pending folded commit (N29): call "
+                               "models.demos.blackhole.nc95.tt.gdp.settle(states) first")
+
+    def __getitem__(self, k):
+        self._check(k)
+        return dict.__getitem__(self, k)
+
+    def get(self, k, default=None):
+        self._check(k)
+        return dict.get(self, k, default)
 
 
 class folding:
@@ -67,7 +96,7 @@ def settle(states, keep=None):
     program over all its pending states (per word), then its row buffer reset to "nothing pending" (R - 1)."""
     ctls = {}
     for s in states:
-        c = s.get("pend")
+        c = dict.get(s, "pend")
         if c is not None and c is not keep:
             ctls[id(c)] = c
     for c in ctls.values():
@@ -77,7 +106,8 @@ def settle(states, keep=None):
         words = sorted({w for _, w in pend.values()})
         for w in words:  # one program per lane (a lane's states fill most of the grid)
             sts = [s for s, ww in pend.values() if ww == w]
-            gdp_commit.run(sts, [w] * len(sts), abuf=c.abuf)
+            with _inside():
+                gdp_commit.run(sts, [w] * len(sts), abuf=c.abuf)
         c.reset_abuf()
         for s, _ in pend.values():
             s["pend"] = None
@@ -95,6 +125,15 @@ def _fold_of(states):
 
 
 class GDPLayer:
+    """Gated delta-product mixer.
+
+    State rule (N29, the folded commit): after a device-accept speculative step (tt/decode.SpecDecoder,
+    tt/lanes.LaneSpecDecoder with NC95_COMMIT_FOLD) a fused state's commit is pending: st["pend"] is the decoder's
+    spec_ctl.Ctl, S / win hold the verify's last-row result, and the decoder's next verify takes the state from
+    snapshot a and the window from history rows a+1..a+3 (a = the Ctl's abuf word). Anything else that reads or writes
+    S / win (another decoder, a plain step, a reset, a save / restore or copy of the state, prefill into it) must call
+    settle(states) first. Decoder steps and reset_state do; GDPState raises on direct S / win access while pending."""
+
     def __init__(self, ops: Ops, W: dict, name: str, ck, prefix: str, d):
         """W: device matrices (wqkvz, wdb, wo); ck: Checkpoint for the vectors; prefix 'layers.<i>.attention.'."""
         self.ops, self.d = ops, d
@@ -169,9 +208,9 @@ class GDPLayer:
     def new_state(self, fused=None):
         fused = self.fused if fused is None else fused
         if fused:  # S^T and the bf16 conv window (tt/fused/gdp_step)
-            return {"fused": True, "S": self._zeros((1, self.H, self.dk, self.dv)),
-                    "win": self._zeros((1, 1, 3, self.C), ttnn.bfloat16)}
-        return {"S": self._zeros((1, self.H, self.dv, self.dk)), "conv": [self._zeros((1, 1, 1, self.C)) for _ in range(3)]}
+            return GDPState(fused=True, S=self._zeros((1, self.H, self.dk, self.dv)),
+                            win=self._zeros((1, 1, 3, self.C), ttnn.bfloat16))
+        return GDPState(S=self._zeros((1, self.H, self.dv, self.dk)), conv=[self._zeros((1, 1, 1, self.C)) for _ in range(3)])
 
     @staticmethod
     def reset_state(st):
@@ -194,6 +233,12 @@ class GDPLayer:
     def commit(st, a, full=False):
         """After a verify with a+1 accepted rows: state = snapshot a, conv window = inputs of rows a-2..a.
         All rows accepted leaves the verify's state as is, unless `full` (then it is restored like any other a)."""
+        assert dict.get(st, "pend") is None, "N29: host commit of a state with a pending folded commit"
+        with _inside():
+            GDPLayer._commit(st, a, full)
+
+    @staticmethod
+    def _commit(st, a, full):
         fused = st.get("fused", False)
         rows = int(tuple(st["snap"].shape)[0]) if fused else len(st["snap"])
         if a == rows - 1 and not full:
@@ -228,11 +273,15 @@ class GDPLayer:
     def mix(self, P, db, st, verify=False, chunked=True, real=None, wo_shard=False):
         """The mixer between the projections and wo: P bf16 [1, 1, T, C + H*dv], db bf16 [1, 1, T, 64] -> the gated
         RMS norm [1, 1, T, H*dv] (fp32 composed, bf16 fused; wo's input is cast to bf16 either way). Consumes P, db."""
+        with _inside():
+            return self._mix(P, db, st, verify, chunked, wo_shard, real)
+
+    def _mix(self, P, db, st, verify, chunked, wo_shard, real=None):
         ops = self.ops
         T = int(tuple(P.shape)[-2])
         H, dk, dv, nh, C = self.H, self.dk, self.dv, self.nh, self.C
         for s in st if isinstance(st, list) else [st]:  # N29: an unsettled pending commit is only a folding verify's
-            assert s.get("pend") is None or (verify and _FOLDING.get(id(s), (None,))[0] is s["pend"].abuf), \
+            assert dict.get(s, "pend") is None or (verify and _FOLDING.get(id(s), (None,))[0] is s["pend"].abuf), \
                 "N29: GDP state with a pending folded commit used without settle()"
         if isinstance(st, list):  # N13 lanes: B lane states, rows lane-major (B x T/B), the fused step's lanes mode
             assert all(s.get("fused") for s in st) and T % len(st) == 0, "GDP lanes: fused states only"

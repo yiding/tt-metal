@@ -226,17 +226,22 @@ class DSALayer:
         key bucket): the PV matmul on one core per output tile (tt/attn_mm, N30 1b). Returns bf16 [1, 1, c, Hq*256]."""
         ops = self.ops
         c = int(tuple(q.shape)[-2])
-        assert Sp <= int(tuple(st["k"].shape)[-2]), ("dense attention past the K / V tile caches", Sp, tuple(st["k"].shape))
-        full = Sp == int(tuple(st["k"].shape)[-2])
-        K = st["k"] if full else ttnn.slice(st["k"], [0, 0, 0, 0], [1, 1, Sp, self.hd])
-        V = st["v"] if full else ttnn.slice(st["v"], [0, 0, 0, 0], [1, 1, Sp, self.hd])
+        small = int(tuple(st["k"].shape)[-2])
+        assert Sp <= small + (0 if dev else PV_TAIL), ("dense attention past the K / V tile caches", Sp, small)
+        full = Sp == small
+        K, V = (st[n] if full else _key_rows(st[n], Sp) for n in ("k", "v"))
         qh = ttnn.permute(ttnn.reshape(q, (1, c, self.Hq, self.hd)), (0, 2, 1, 3))  # [1, Hq, c, 256]
-        sc = ttnn.matmul(qh, K, transpose_b=True, dtype=ttnn.float32, memory_config=DRAM, compute_kernel_config=ops.mm_ck)
+        from models.demos.blackhole.nc95.tt import mmcfg
+
+        # N32: prefill chunks pin the K association (mmcfg): scores w 2 at every key width / row count, PV w 1
+        sc = ttnn.matmul(qh, K, transpose_b=True, dtype=ttnn.float32, memory_config=DRAM, compute_kernel_config=ops.mm_ck,
+                         program_config=None if dev else mmcfg.score_config(qh, Sp))
         sc = ttnn.multiply(sc, self.hd**-0.5)
         if use_index:  # indexer selection
-            IK = st["ik"] if full else ttnn.slice(st["ik"], [0, 0, 0, 0], [1, 1, Sp, self.ihd])
+            IK = st["ik"] if Sp == int(tuple(st["ik"].shape)[-2]) else _key_rows(st["ik"], Sp)
             qih = ttnn.permute(ttnn.reshape(qi, (1, c, self.ih, self.ihd)), (0, 2, 1, 3))  # [1, 4, c, 128]
-            isc = ttnn.matmul(qih, IK, transpose_b=True, dtype=ttnn.float32, memory_config=DRAM, compute_kernel_config=ops.mm_ck)
+            isc = ttnn.matmul(qih, IK, transpose_b=True, dtype=ttnn.float32, memory_config=DRAM, compute_kernel_config=ops.mm_ck,
+                              program_config=None if dev else mmcfg.score_config(qih, Sp))
             wh = ttnn.reshape(ttnn.permute(ttnn.reshape(wts, (1, c, self.ih, 1)), (0, 2, 1, 3)), (1, self.ih, c, 1))
             isc = ttnn.sum(ttnn.multiply(ttnn.relu(isc), wh), dim=1, keepdim=True, compute_kernel_config=ops.ck["hifi4"])
             isc = ttnn.add(isc, mask)  # [1, 1, c, Sp], -inf outside the causal keys
@@ -254,7 +259,8 @@ class DSALayer:
 
             o = attn_mm.pv(p, V, ops.mm_ck)  # [1, Hq, c, 256], bitwise the default program
         else:
-            o = ttnn.matmul(p, V, dtype=ttnn.float32, memory_config=DRAM, compute_kernel_config=ops.mm_ck)  # [1, Hq, c, 256]
+            o = ttnn.matmul(p, V, dtype=ttnn.float32, memory_config=DRAM, compute_kernel_config=ops.mm_ck,
+                            program_config=None if dev else mmcfg.pv_config(p, V))  # [1, Hq, c, 256]
         o = ttnn.reshape(ttnn.permute(o, (0, 2, 1, 3)), (1, 1, c, self.Hq * self.hd))
         return ops.bf16(o)
 
@@ -487,7 +493,8 @@ class DSALayer:
             for c0 in range(0, T, chunk):
                 c1 = min(T, c0 + chunk)
                 sl = lambda t: t if (c0 == 0 and c1 == T) else ttnn.slice(t, [0, 0, c0, 0], [1, 1, c1, int(tuple(t.shape)[-1])])  # noqa: E731
-                Sp = prefill_keys(pos + c1, self.smax(st))
+                # N32: one masked key tile past the chunk's keys (dense_keys), so every row's last PV block is zero
+                Sp = dense_keys(pos + c1, self.smax(st))
                 outs.append(self.attend(sl(q), sl(qi), sl(wts), st, Sp, masks.causal(pos + c0, c1 - c0, Sp), pos + c1 > self.topk))
             o = outs[0] if len(outs) == 1 else ttnn.concat(outs, dim=2)
         out = ops.linear(o, self.wo, dtype=ttnn.float32)
@@ -505,6 +512,32 @@ PREFILL_KEY_STEP = int(os.environ.get("NC95_PREFILL_KEY_STEP", "2048"))
 def attn_mm_max_keys() -> int:
     """The dense PV's multi-core program is checked bitwise for key buckets 256..2048 (tools/n30_pv_config_check)."""
     return 2048
+
+
+# N32: the dense prefill attention's key width gets one masked key tile past prefill_keys. ttnn's matmul program
+# (bmm_large_block_zm_fused_bias_activation, packer L1 accumulation) sums K blocks 0..n-2 in L1 and reloads that sum
+# into Dest for the last block, so a row's bits depend on whether its last nonzero key tile is the program's last
+# block. With in0_block_w 1 (tt/mmcfg.pv_spec) and a zero last block for every row, a row's PV is the same at every key
+# width (a fixed row form's wider Sp, the dynamic path's ceil32). 0 = off (and NC95_MM_PIN=0 turns it off too).
+PV_TAIL = 32 if os.environ.get("NC95_PV_TAIL", "1") != "0" else 0
+
+
+def dense_keys(nkeys: int, smax: int) -> int:
+    from models.demos.blackhole.nc95.tt import mmcfg
+
+    return prefill_keys(nkeys, smax) + (PV_TAIL if mmcfg.PIN else 0)
+
+
+def _key_rows(cache, n: int):
+    """The first n rows of a [1, 1, rows, w] key cache; zero rows past its end (the dense PV's masked tail tile)."""
+    rows, w = int(tuple(cache.shape)[-2]), int(tuple(cache.shape)[-1])
+    if n <= rows:
+        return ttnn.slice(cache, [0, 0, 0, 0], [1, 1, n, w])
+    z = ttnn.zeros([1, 1, n - rows, w], dtype=cache.dtype, layout=ttnn.TILE_LAYOUT, device=cache.device(),
+                   memory_config=DRAM)
+    out = ttnn.concat([cache, z], dim=2)
+    ttnn.deallocate(z)
+    return out
 
 
 def prefill_keys(nkeys: int, smax: int) -> int:

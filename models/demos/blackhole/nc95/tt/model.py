@@ -99,11 +99,11 @@ PREFILL_FORMS = tuple(int(v) for v in os.environ["NC95_PREFILL_FORMS"].split(","
 
 
 def prefill_forms(pass_rows: int) -> tuple[int, ...]:
-    """The row forms of a prefill pass of `pass_rows` rows (ascending, the last = pass_rows): 64 .. 512 by powers of
-    two, 768, then steps of 512 (N32 cost table: pad cost avg ~36 ms, worst ~72 ms per prompt). NC95_PREFILL_FORMS
-    overrides the forms below pass_rows."""
+    """The row forms of a prefill pass of `pass_rows` rows (ascending, the last = pass_rows): 32 .. 512 by powers of
+    two, 768, then steps of 512 (N32 cost table: pad cost avg ~36 ms, worst ~72 ms per prompt; N34: 32 is a regular
+    form: a follow-up turn's first pass is often a few rows). NC95_PREFILL_FORMS overrides the forms below pass_rows."""
     assert pass_rows % 32 == 0
-    base = PREFILL_FORMS or (64, 128, 256, 512, 768) + tuple(range(1024, pass_rows, 512))
+    base = PREFILL_FORMS or (32, 64, 128, 256, 512, 768) + tuple(range(1024, pass_rows, 512))
     return tuple(sorted({f for f in base if 0 < f < pass_rows and f % 32 == 0} | {pass_rows}))
 
 
@@ -119,18 +119,35 @@ def dsa_gran(seg: int) -> int:
 def plan_prefill(P: int, pass_rows: int, room: int, forms: tuple[int, ...] | None = None) -> list[tuple[int, int, int]]:
     """Passes (start, real rows, form rows) of a P-token prefill from 0: full passes of pass_rows, then the tail padded
     to the smallest form; a pass never reaches past `room` (the cache rows): a tail that does is split greedily into
-    the largest forms that fit (the last 32 rows before the cache end: a 32-row form)."""
+    the largest forms that fit (the last 32 rows before the cache end: a 32-row form). plan_continue(P, 0)."""
+    return [(a, n, F) for a, _, n, F in plan_continue(P, 0, pass_rows, room, forms)]
+
+
+def plan_continue(P: int, start: int, pass_rows: int, room: int, forms: tuple[int, ...] | None = None,
+                  cross_grid: bool = False) -> list[tuple[int, int, int, int]]:
+    """N34: passes (a, front, n, F) of a prefill of positions [start, P) on a state that holds [0, start): pass rows
+    a .. a+F-1 (a tile-aligned), of which rows front .. front+n-1 are the tokens a+front .. a+front+n-1; the first pass
+    has front = start % 32 (rows before it: history, GDP identity rows, cache rows kept), every later pass front = 0.
+    A pass ends at the next multiple of pass_rows (the grid; unless `cross_grid`), at P, or where its form ends; it
+    never reaches past `room`. start 0: the cold plan (full passes, the tail on the smallest covering form, the greedy
+    split near the cache end); start a grid point: that plan's suffix, so a state saved at a grid point continues
+    with exactly the cold passes (tests/test_prefix_no_device)."""
+    assert 0 <= start < P <= room, (start, P, room)
     forms = forms or prefill_forms(pass_rows)
-    out, a = [], 0
-    while a < P:
-        n = min(pass_rows, P - a)
+    out = []
+    a, front, pos = start // 32 * 32, start % 32, start
+    while pos < P:
+        limit = P if cross_grid else min(P, (a // pass_rows + 1) * pass_rows)
+        n_max = min(limit - pos, pass_rows - front)
         fits = [f for f in forms if a + f <= room] or [32]  # (a tail within 64 rows of the cache end: one tile row)
-        assert a + fits[0] <= room, (a, room, forms)
-        cover = [f for f in fits if f >= n]
+        assert a + fits[0] <= room and front < fits[0], (a, front, room, forms)
+        cover = [f for f in fits if f >= front + n_max]
         F = cover[0] if cover else fits[-1]
-        n = min(n, F)
-        out.append((a, n, F))
-        a += n
+        n = min(n_max, F - front)
+        out.append((a, front, n, F))
+        pos += n
+        a, front = pos // 32 * 32, pos % 32
+        assert front == 0 or pos == P, ("a pass ended off the tile grid", out)
     return out
 
 
@@ -328,7 +345,8 @@ class NC95Device:
         ls = lane_layer(st, bi)
         if L["kind"] == "gdp":
             dev = not isinstance(pos, int)  # DevPos / LanePos: traced multi-row steps keep the per-token recurrence
-            y = L["mixer"](xm, ls, verify=dev and _has_snap(ls) and _lane_rows(pos, xm) > 1, chunked=not dev, real=real)
+            y = L["mixer"](xm, ls, verify=dev and _has_snap(ls) and _lane_rows(pos, xm) > 1, chunked=not dev, real=real,
+                           front=getattr(pos, "front", 0))
         else:
             y = L["mixer"](xm, ls, pos, self.masks)
         if trace is not None:
@@ -355,14 +373,16 @@ class NC95Device:
         return h
 
     def prefill(self, tokens, st, seg: int | None = None, mtp: bool = False, params=None):
-        """Prefill `tokens` from position 0 in segments of `seg` rows (default PREFILL_SEG; tile-aligned starts; bounds
-        the activation workspace). Returns (next token: greedy, or sampled under `params` (N23), drafter output hidden of the last
-        row or None). With mtp the
-        drafter KV rows 0..P-1 are written too (row j: token j+1, target hidden j)."""
+        """Prefill the prompt `tokens` (the whole sequence, history included) from the state's position st["pos"]
+        (0: a cold prefill; N34: > 0, a continuation on a state that holds tokens[:st["pos"]]) in passes of `seg` rows
+        (default PREFILL_SEG; plan_continue). Returns (next token: greedy, or sampled under `params` (N23), drafter output
+        hidden of the last row or None). With mtp the drafter KV rows start..P-1 are written too (row j: token j+1,
+        target hidden j); its row start-1 is the caller's (it holds token `start` if the state's last step wrote it with
+        that token, else `mtp_row` rewrites it). The target's final hidden of row P-1 is kept as st["h_last"]."""
         tokens = [int(t) for t in tokens]
         P = len(tokens)
         seg = seg or PREFILL_SEG or self.prefill_seg()
-        assert st["pos"] == 0 and seg % 32 == 0
+        assert 0 <= st["pos"] < P and seg % 32 == 0, (st["pos"], P)
         served = getattr(self, "serving", None)  # N32: open_serving warmed the passes of one segment size
         assert served is None or seg == served["seg"], ("prefill segment differs from the served one", seg, served["seg"])
         self.release_traces()  # prefill runs programs for new shapes: no captured trace may be alive (decode.py)
@@ -452,23 +472,25 @@ class NC95Device:
     def cache_rows(self) -> int:
         return (self.max_ctx + 31) // 32 * 32
 
-    def row_mask(self, F: int, n: int):
-        """[1, 1, F, 1] bf16 device row mask (1 on rows < n), one persistent buffer per form (values written per pass:
-        no program); None when n == F."""
-        if n == F:
+    def row_mask(self, F: int, n: int, front: int = 0):
+        """[1, 1, F, 1] bf16 device row mask (1 on rows front..n-1), one persistent buffer per form (values written per
+        pass: no program); None when every row is real (n == F, front 0)."""
+        if n == F and not front:
             return None
         masks = self.__dict__.setdefault("_rowmask", {})
         if F not in masks:
             masks[F] = ttnn.from_torch(torch.zeros(1, 1, F, 1), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
                                        device=self.mesh, mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
                                        memory_config=DRAM)
-        v = (torch.arange(F) < n).to(torch.float32).view(1, 1, F, 1)
+        r = torch.arange(F)
+        v = ((r >= front) & (r < n)).to(torch.float32).view(1, 1, F, 1)
         ttnn.copy_host_to_device_tensor(ttnn.from_torch(v, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
                                                         mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh)), masks[F])
         return masks[F]
 
-    def pass_pos(self, a: int, n: int, F: int, seg: int) -> PrefillPos:
-        return PrefillPos(a, n, dsa_gran(seg), self.row_mask(F, n))
+    def pass_pos(self, a: int, n: int, F: int, seg: int, front: int = 0) -> PrefillPos:
+        """n: the pass's real end row (front rows included)"""
+        return PrefillPos(a, n, dsa_gran(seg), self.row_mask(F, n, front), front)
 
     def _prefill_fixed(self, tokens, st, seg, mtp, params):
         """prefill() on the fixed row forms: passes from plan_prefill; pad rows carry PAD_TOKEN (target)
@@ -478,28 +500,54 @@ class NC95Device:
 
         P = len(tokens)
         t0 = g_last = None
-        for a, n, F in plan_prefill(P, seg, self.cache_rows()):
-            b = a + n
-            pos = self.pass_pos(a, n, F, seg)
-            h = self.forward_x(self.embed(tokens[a:b] + [PAD_TOKEN] * (F - n)), st, pos, own_x=True)  # N33: x freed once fanned out
+        old = st.pop("h_last", None)
+        if old is not None:
+            ttnn.deallocate(old)
+        for a, f, n, F in plan_continue(P, st["pos"], seg, self.cache_rows()):
+            s0, b = a + f, a + f + n  # the pass's tokens s0..b-1 on rows f..f+n-1 (N34: f front rows of history)
+            pos = self.pass_pos(a, f + n, F, seg, f)
+            pad_f, pad_t = [PAD_TOKEN] * f, [PAD_TOKEN] * (F - f - n)
+            h = self.forward_x(self.embed(pad_f + tokens[s0:b] + pad_t), st, pos, own_x=True)  # N33: x freed once fanned out
             st["pos"] = b
             self.masks.clear()
             if b == P:
-                hl = row_pick.run(h, n - 1)
+                hl = row_pick.run(h, f + n - 1)
                 if params is None or params.greedy:
                     t0 = int(self.pick_top1(R.card_tensors(self.head_top1(hl, self.vocab_ar))[0])[0])
                 else:  # N23: the first token sampled under `params` (keyed by P; pad rows never reach a draw)
                     t0 = self.sample_first(hl, params, P)
-                ttnn.deallocate(hl)
+                st["h_last"] = hl  # N34: the target hidden of row P-1 (a prompt-end point's drafter-row input)
             if mtp:
-                nxt = tokens[a + 1 : b + 1] if b < P else tokens[a + 1 : P] + [t0]
-                g = self.mtp_x(self.embed(nxt + [PAD_TOKEN] * (F - n)), h, st, pos, own_e=True)
+                nxt = tokens[s0 + 1 : b + 1] if b < P else tokens[s0 + 1 : P] + [t0]
+                g = self.mtp_x(self.embed(pad_f + nxt + pad_t), h, st, pos, own_e=True)
                 self.masks.clear()
                 if b == P:
-                    g_last = row_pick.run(g, n - 1)
+                    g_last = row_pick.run(g, f + n - 1)
                 ttnn.deallocate(g)
             ttnn.deallocate(h)
         return t0, g_last
+
+    def mtp_row(self, st, j: int, token: int, hidden, seg: int | None = None):
+        """N34: rewrite the drafter KV row j = (token j+1 = `token`, target hidden j = `hidden`, bf16 [1, 1, 1, D]
+        device or host [D]) as one 32-row drafter pass at the tile row of j (front j % 32, one real row). Cache rows
+        after j in that tile are zeroed (as past any pass's real rows): only for a state whose position is j+1.
+        Returns the drafter output hidden of row j [1, 1, 1, D]."""
+        from models.demos.blackhole.nc95.tt.fused import row_pick
+
+        seg = seg or getattr(self, "serve_seg", None) or PREFILL_SEG or self.prefill_seg()
+        a, f, F = j // 32 * 32, j % 32, 32
+        hid = hidden if isinstance(hidden, torch.Tensor) else ttnn.to_torch(ttnn.get_device_tensors(hidden)[0])
+        rows = torch.zeros(1, 1, F, self.d.dim)
+        rows[0, 0, f] = hid.reshape(-1).float()
+        hx = ttnn.from_torch(rows, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.mesh,
+                             mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh), memory_config=DRAM)
+        pos = self.pass_pos(a, f + 1, F, seg, f)
+        g = self.mtp_x(self.embed([PAD_TOKEN] * f + [int(token)] + [PAD_TOKEN] * (F - f - 1)), hx, st, pos, own_e=True)
+        self.masks.clear()
+        ttnn.deallocate(hx)
+        out = row_pick.run(g, f)
+        ttnn.deallocate(g)
+        return out
 
     def prefill_seg(self) -> int:
         """The default prefill segment rows: PREFILL_SEG (8192, or NC95_PREFILL_SEG=<rows>); with NC95_PREFILL_SEG=auto
@@ -609,7 +657,7 @@ class NC95Device:
         if L["kind"] == "gdp":
             dev = not isinstance(pos, int)
             y = L["mixer"](xm, ls, verify=dev and _has_snap(ls) and _lane_rows(pos, xm) > 1, chunked=not dev, parts=pp,
-                           real=real)
+                           real=real, front=getattr(pos, "front", 0))
         else:
             y = L["mixer"](xm, ls, pos, self.masks, parts=pp)
         drop(xm)

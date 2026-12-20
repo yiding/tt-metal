@@ -89,10 +89,11 @@ def run_lanes(lanes, rows):
 CHUNK_RM = f"{KDIR}/chunk_rm.cpp"
 
 
-def chunk_rows(k, v, kvp, pos: int, T: int, cores: int | None = None):
+def chunk_rows(k, v, kvp, pos: int, T: int, cores: int | None = None, lo: int = 0):
     """N30 prefill: rows 0..T-1 of k / v bf16 TILE [1, 1, Tp, 256] (rows >= T padding, not written) -> pages
     pos..pos+T-1 of the packed cache kvp bf16 ROW_MAJOR [1, 1, S, 512] ([V | K]). A RISC copy (exact), one unit per
-    row tile, both data-movement RISCs of each core taking units; pos and T are runtime args (one program per Tp)."""
+    row tile, both data-movement RISCs of each core taking units; pos, T and lo are runtime args (one program per Tp).
+    N34: rows < lo (a continuation's front rows: history already in the cache) are not written."""
     from models.demos.blackhole.nc95.tt import fused as F
 
     mesh = k.device()
@@ -100,15 +101,40 @@ def chunk_rows(k, v, kvp, pos: int, T: int, cores: int | None = None):
         assert t.dtype == ttnn.bfloat16 and t.layout == ttnn.TILE_LAYOUT and tuple(t.padded_shape)[-1] == 256, (t.dtype, t.padded_shape)
     assert kvp.dtype == ttnn.bfloat16 and kvp.layout == ttnn.ROW_MAJOR_LAYOUT and tuple(kvp.shape)[-1] == 512, kvp.shape
     Tp = int(tuple(k.padded_shape)[-2])
-    assert 0 < T <= Tp and pos + T <= int(tuple(kvp.shape)[-2]), (pos, T, Tp, kvp.shape)
+    assert 0 <= lo < T <= Tp and pos + T <= int(tuple(kvp.shape)[-2]), (pos, T, lo, Tp, kvp.shape)
     units = Tp // 32
     work = F.grid_cores(mesh, min(-(-units // 2), cores or 10**9))
     crs = F.core_ranges(work, mesh)
     n = len(work)
     ct = F.accessor_args(v) + F.accessor_args(k) + F.accessor_args(kvp)
     addrs = [v.buffer_address(), k.buffer_address(), kvp.buffer_address()]
-    k0 = F.reader(CHUNK_RM, crs, ct, [(w.core, addrs + [w.index, 2 * n, units, pos, T]) for w in work], named={"cb_g": 0})
-    k1 = F.writer(CHUNK_RM, crs, ct, [(w.core, addrs + [n + w.index, 2 * n, units, pos, T]) for w in work], named={"cb_g": 1})
+    k0 = F.reader(CHUNK_RM, crs, ct, [(w.core, addrs + [w.index, 2 * n, units, pos, T, lo]) for w in work], named={"cb_g": 0})
+    k1 = F.writer(CHUNK_RM, crs, ct, [(w.core, addrs + [n + w.index, 2 * n, units, pos, T, lo]) for w in work], named={"cb_g": 1})
     gbytes = 16 * 2048 + 32 * 1024 + 64
     cbs = [F.cb(0, ttnn.uint32, gbytes, 1, crs), F.cb(1, ttnn.uint32, gbytes, 1, crs)]
     return F.run([v, k, kvp], F.program([k0, k1], cbs))
+
+
+KEEP_FRONT = f"{KDIR}/keep_front.cpp"
+
+
+def keep_front(x, cache, pos: int, front: int):
+    """N34: rows 0..front-1 of row tile 0 of x (bf16 TILE [1, 1, T, W], DRAM interleaved) <- cache rows
+    pos..pos+front-1 (bf16 TILE [1, 1, S, W], pos tile-aligned), in place in x: a continuation pass's front rows are
+    history, so the whole-tile cache fill of x at pos that follows rewrites those cache rows with their own values. One
+    data-movement core per column tile, a RISC copy (exact); pos and front are runtime args (one program per W)."""
+    from models.demos.blackhole.nc95.tt import fused as F
+
+    W = int(tuple(x.padded_shape)[-1])
+    for t in (x, cache):
+        assert t.dtype == ttnn.bfloat16 and t.layout == ttnn.TILE_LAYOUT, (t.dtype, t.layout)
+        assert t.memory_config().buffer_type == ttnn.BufferType.DRAM and not t.is_sharded(), t.memory_config()
+    assert int(tuple(cache.padded_shape)[-1]) == W and W % 32 == 0, (x.shape, cache.shape)
+    assert pos % 32 == 0 and 0 < front < 32 and pos + 32 <= int(tuple(cache.padded_shape)[-2]), (pos, front)
+    mesh = x.device()
+    work = F.grid_cores(mesh, W // 32)
+    crs = F.core_ranges(work, mesh)
+    ct = F.accessor_args(x) + F.accessor_args(cache)
+    k0 = F.reader(KEEP_FRONT, crs, ct, [(w.core, [x.buffer_address(), cache.buffer_address(), w.index, W // 32, pos // 32,
+                                                  front]) for w in work])
+    return F.run([x, cache], F.program([k0], [F.cb(0, ttnn.bfloat16, 2048, 2, crs)]))

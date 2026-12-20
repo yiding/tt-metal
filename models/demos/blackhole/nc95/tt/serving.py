@@ -78,10 +78,19 @@ def _dsa_layer(m):
     return None, None
 
 
-def serve_passes(m, seg: int) -> set:
+# N34: prefills may continue a state from any position (prefix reuse): the warm covers every pass of plan_continue
+# (any tile-aligned start, every form that fits); 0 = the cold plans only (prefill from 0)
+CONTINUE = os.environ.get("NC95_PREFILL_CONTINUE", "1") != "0"
+
+
+def serve_passes(m, seg: int, continuation: bool | None = None) -> set:
     """every (start, form) pass any prefill of at most m.max_ctx tokens can run (plan_prefill: full passes from 0 by
-    seg, forms that fit the cache rows, the greedy split of a tail that would pass the cache end)"""
+    seg, forms that fit the cache rows, the greedy split of a tail that would pass the cache end). continuation
+    (default CONTINUE, N34): also every pass of a continuation from any position (plan_continue: a first pass at any
+    tile-aligned start on any form that fits, then the cold plan's grid passes)."""
     room, forms = m.cache_rows(), M.prefill_forms(seg)
+    if CONTINUE if continuation is None else continuation:
+        return {(a, F) for a in range(0, room, 32) for F in forms if a + F <= room}
     passes = set()
     for a in range(0, room, seg):
         for F in forms:
@@ -93,21 +102,20 @@ def serve_passes(m, seg: int) -> set:
     return passes
 
 
-def serve_forms(m, seg: int) -> list[int]:
+def serve_forms(m, seg: int, continuation: bool | None = None) -> list[int]:
     """the row forms a prefill at this model's max_ctx can run (forms past the cache rows never occur)"""
-    return sorted({F for _, F in serve_passes(m, seg)})
+    return sorted({F for _, F in serve_passes(m, seg, continuation)})
 
 
-def dsa_combos(m, st, seg: int) -> dict:
-    """{(form, key width): pass start} for every select-path pass any prefill on this model can run (plan_prefill
-    with full passes from 0 by seg; the greedy split of a tail that would pass the cache end)"""
+def dsa_combos(m, st, seg: int, continuation: bool | None = None) -> dict:
+    """{(form, key width): pass start} for every select-path pass any prefill on this model can run (serve_passes)"""
     bi, layer = _dsa_layer(m)
     if layer is None:
         return {}
     smax = layer.smax(st["layers"][bi])  # the index-key cache length (N30: K / V tile caches may be shorter)
     gran, topk = M.dsa_gran(seg), layer.topk
     out = {}
-    for a, F in sorted(serve_passes(m, seg)):
+    for a, F in sorted(serve_passes(m, seg, continuation)):
         if not (PREFILL_SELECT and (a + F > topk or PREFILL_SELECT >= 2) and smax >= topk):
             continue  # the composed dense chunks (position 0 only): warmed by the form passes
         W = max(topk, min(smax, -(-(a + F) // gran) * gran))
@@ -159,7 +167,37 @@ def warm_prefill(m, st, seg: int, info: dict):
     ttnn.synchronize_device(m.mesh)
     info["dsa_widths"] = sorted({W for _, W in combos})
     info["dsa_combos"] = len(combos)
+    # N34: a continuation's dense passes (a > 0, a + F <= topk): one key width (dsa.dense_cont_keys) per chunk rows,
+    # with front rows (kv_write.keep_front on the tile caches, the packed rows from `lo`)
+    dense = dense_cont_passes(m, st, seg)
+    for a, F in dense:
+        pos = PrefillPos(a, F, M.dsa_gran(seg), m.row_mask(F, F, 1), 1)
+        x = ttnn.from_torch(torch.zeros(1, 1, F, m.d.dim), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=m.mesh,
+                            mesh_mapper=ttnn.ReplicateTensorToMesh(m.mesh), memory_config=M.DRAM)
+        ttnn.deallocate(layer(x, st["layers"][bi], pos, m.masks, parts=pp))
+        if mtp:
+            ttnn.deallocate(m.mtp["dsa"](x, st["mtp"], pos, m.masks))
+        m.masks.clear()
+        ttnn.deallocate(x)
+    ttnn.synchronize_device(m.mesh)
+    info["dsa_dense_cont"] = [F for _, F in dense]
     info["dsa_s"] = round(time.time() - t0, 2)
+
+
+def dense_cont_passes(m, st, seg: int, continuation: bool | None = None) -> list:
+    """N34: one (start, form) per distinct dense attention chunk of a continuation pass (a > 0, a + F <= topk: the
+    composed chunks of min(F, 128) rows at the fixed key width), at the smallest such start"""
+    bi, layer = _dsa_layer(m)
+    if layer is None or not (CONTINUE if continuation is None else continuation):
+        return []
+    topk, out, seen = layer.topk, [], set()
+    lim = min(topk, m.cache_rows())
+    for F in sorted(serve_forms(m, seg, continuation)):
+        c = min(F, 128)
+        if 32 + F <= lim and not (PREFILL_SELECT >= 2) and c not in seen:
+            seen.add(c)
+            out.append((32, F))
+    return out
 
 
 class _Eager:

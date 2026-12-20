@@ -104,19 +104,22 @@ PRE2_CBS = (  # kernels/cbs.h gdp_pre2
     (6, FP32, FT, 3),  # cb_gates
     (7, BF16, BT, 22),  # cb_prev
     (8, BF16, BT, 1),  # cb_rscr
-    (9, BF16, BT, 27),  # cb_mat
+    (9, BF16, BT, 36),  # cb_mat
     (10, BF16, BT, 30),  # cb_out
     (11, FP32, FT, 6),  # cb_wscr
     (12, BF16, BT, 22),  # cb_p2
 )
 
 
-def pre2(P, db, win, taps, gc, win_out, q, k, v, g, beta, *, heads: int, tb0: int, n: int, real: int | None = None):
+def pre2(P, db, win, taps, gc, win_out, q, k, v, g, beta, *, heads: int, tb0: int, n: int, real: int | None = None,
+         front: int = 0):
     """pre v2 (N9 #3): one head per core, contiguous row-tile runs; row shifts and the 3T interleave as 0/1 matmuls.
     N32: `real` (<= n, default n) real tokens of the span's n rows, a run-time argument (one program per n): rows past
-    it get zero q / k / v / g / beta (identity updates); real 0 leaves win_out unwritten."""
+    it get zero q / k / v / g / beta (identity updates); real 0 leaves win_out unwritten.
+    N34: `front` (< 32, runtime): rows < front are history already in the state (a continuation from a position not on
+    the tile grid): zero outputs, and row `front`'s conv reads the window as its previous rows (kernels/pre2_reader)."""
     real = n if real is None else real
-    assert 0 <= real <= n
+    assert 0 <= real <= n and 0 <= front < 32 and (front == 0 or (tb0 == 0 and real > front)), (real, n, front, tb0)
     mesh = P.device()
     H = heads
     nq_t, nk_t = H * DK // 32, H * NH * DK // 32
@@ -129,14 +132,14 @@ def pre2(P, db, win, taps, gc, win_out, q, k, v, g, beta, *, heads: int, tb0: in
     named = {"heads": H, "nq_t": nq_t, "nk_t": nk_t, "pw": pw}
     r_in = (P, win, *taps, db, gc, win_out)
     rd = F.reader(F.kernel_source(NAME, "pre2_reader.cpp"), crs, [x for t in r_in for x in F.accessor_args(t)],
-                  [(w.core, [t.buffer_address() for t in r_in] + [h, b0, b1, tb0, real]) for w, (h, b0, b1) in zip(work, runs)],
+                  [(w.core, [t.buffer_address() for t in r_in] + [h, b0, b1, tb0, real, front]) for w, (h, b0, b1) in zip(work, runs)],
                   named=named)
     w_out = (q, k, v, g, beta)
     wr = F.writer(F.kernel_source(NAME, "pre2_writer.cpp"), crs, [x for t in w_out for x in F.accessor_args(t)],
-                  [(w.core, [t.buffer_address() for t in w_out] + [h, b0, b1, real]) for w, (h, b0, b1) in zip(work, runs)],
+                  [(w.core, [t.buffer_address() for t in w_out] + [h, b0, b1, real, front]) for w, (h, b0, b1) in zip(work, runs)],
                   named=named)
     cp = F.compute(F.kernel_source(NAME, "pre2_compute.cpp"), crs,
-                   rt_args=[(w.core, [h, b0, b1, real]) for w, (h, b0, b1) in zip(work, runs)],
+                   rt_args=[(w.core, [h, b0, b1, real, front]) for w, (h, b0, b1) in zip(work, runs)],
                    named={"heads": H}, fp32_dest=True, unpack_to_dest_fp32=PRE_COPY_CBS)
     F.run([P, db, win, *taps, gc, win_out, q, k, v, g, beta], F.program([rd, cp, wr], _cbs(PRE2_CBS, crs)))
 
@@ -171,14 +174,16 @@ def flat_inputs(mesh, heads: int, n: int):
             F.allocate([1, R, heads], FP32, ttnn.TILE_LAYOUT, mesh))
 
 
-def run(P, db, win, taps, gc, o_norm, S, *, heads: int, span: int, out=None, real: int | None = None):
+def run(P, db, win, taps, gc, o_norm, S, *, heads: int, span: int, out=None, real: int | None = None, front: int = 0):
     """The whole prefill mixer of one GDP layer over P's T tokens in spans of `span` (a multiple of 32) tokens.
     win (bf16 [1, 1, 3, C]) and S (fp32 [1, H, 128, 64]) are the fused state, updated in place. Returns out.
     N32: `real` (default T) = the real tokens of a fixed row form of T rows; the rest are pad rows with identity state
     updates (zero q / k / v, beta = g = 0), the next conv window comes from the last real rows, and their out rows are
-    the gated norm of a zero o (0). The same programs serve every `real` (run-time argument)."""
+    the gated norm of a zero o (0). The same programs serve every `real` (run-time argument).
+    N34: `front` (< 32) rows at the start are history (a continuation from a position off the tile grid; `real` counts
+    them): identity updates, zero out rows, and the first real row's conv reads the state's window (pre2)."""
     assert span % 32 == 0
-    assert real is None or PRE_V2, "fixed row forms need the pre v2 program"
+    assert (real is None and not front) or PRE_V2, "fixed row forms / front rows need the pre v2 program"
     mesh = P.device()
     T = int(tuple(P.shape)[-2])
     H = heads
@@ -192,7 +197,8 @@ def run(P, db, win, taps, gc, o_norm, S, *, heads: int, span: int, out=None, rea
         q, k, v, g, beta = flat_inputs(mesh, H, n)
         if PRE_V2:
             rs = None if real is None else max(0, min(n, real - c0))
-            pre2(P, db, win, taps, gc, win_out, q, k, v, g, beta, heads=H, tb0=c0 // 32, n=n, real=rs)
+            pre2(P, db, win, taps, gc, win_out, q, k, v, g, beta, heads=H, tb0=c0 // 32, n=n, real=rs,
+                 front=front if c0 == 0 else 0)
         else:
             pre(P, db, win, taps, gc, win_out, q, k, v, g, beta, heads=H, tb0=c0 // 32, n=n)
         if real is None or c0 < real:

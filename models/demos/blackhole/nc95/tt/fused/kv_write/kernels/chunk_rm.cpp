@@ -7,7 +7,8 @@
 // cache [1, 1, S, 512]. A pure copy (the hardware untilize flushes denormals / -0 and quiets NaNs). Both
 // data-movement RISCs run this kernel on different units.
 // Compile-time args: TensorAccessorArgs v, k, kvp. Named: cb_g.
-// Runtime args: v, k, kvp addresses, first unit, unit stride, unit count, pos, T.
+// Runtime args: v, k, kvp addresses, first unit, unit stride, unit count, pos, T, lo (N34: chunk rows < lo are a
+// continuation's front rows, history already in the cache: not written).
 
 #include <cstdint>
 
@@ -27,6 +28,7 @@ void kernel_main() {
     const uint32_t total = get_arg_val<uint32_t>(5);
     const uint32_t pos = get_arg_val<uint32_t>(6);
     const uint32_t T = get_arg_val<uint32_t>(7);
+    const uint32_t lo = get_arg_val<uint32_t>(8);
     constexpr auto v_args = TensorAccessorArgs<0>();
     constexpr auto k_args = TensorAccessorArgs<v_args.next_compile_time_args_offset()>();
     constexpr auto kvp_args = TensorAccessorArgs<k_args.next_compile_time_args_offset()>();
@@ -38,6 +40,9 @@ void kernel_main() {
     const uint32_t tiles = (get_write_ptr(cb_g) + 63) & ~63u;
     const uint32_t rows = tiles + 16 * tile_bytes;
     for (uint32_t u = first; u < total; u += stride) {
+        if (32 * u + 32 <= lo) {
+            continue;
+        }
         for (uint32_t ct = 0; ct < 8; ++ct) {
             noc_async_read(V.get_noc_addr(u * 8 + ct), tiles + ct * tile_bytes, tile_bytes);
             noc_async_read(K.get_noc_addr(u * 8 + ct), tiles + (8 + ct) * tile_bytes, tile_bytes);
@@ -60,7 +65,7 @@ void kernel_main() {
         }
         const uint32_t r0 = u * 32;
         const uint32_t n = T - r0 < 32 ? T - r0 : 32;
-        for (uint32_t i = 0; i < n; ++i) {
+        for (uint32_t i = r0 < lo ? lo - r0 : 0; i < n; ++i) {
             noc_async_write(rows + i * row_bytes, KVP.get_noc_addr(pos + r0 + i), row_bytes);
         }
     }

@@ -4,7 +4,7 @@
 // nc95 GDP prefill pre rows v2 (N9 #3), writer: per row tile b of the run, the compute's interleaved tiles (per m:
 // q 4 | k 4 | v 2) to the flat q, k, v row tiles 3b + m, and (h = 0) the g / beta tiles built from the gates as in
 // pre_writer.cpp. Named compile-time: heads. TensorAccessorArgs of q, k, v, g, beta. Runtime: their addresses; h, b0,
-// b1, n.
+// b1, n, front (N34: rows < front of row tile 0 are history: zero g / beta like pad rows).
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/circular_buffer.h"
@@ -31,6 +31,7 @@ void kernel_main() {
     const uint32_t b0 = get_arg_val<uint32_t>(a++);
     const uint32_t b1 = get_arg_val<uint32_t>(a++);
     const uint32_t n = get_arg_val<uint32_t>(a++);
+    const uint32_t front = get_arg_val<uint32_t>(a++);
 
     constexpr auto q_args = TensorAccessorArgs<0>();
     constexpr auto k_args = TensorAccessorArgs<q_args.next_compile_time_args_offset()>();
@@ -61,7 +62,7 @@ void kernel_main() {
                 volatile uint32_t* bo = reinterpret_cast<volatile uint32_t*>(bs + m * ft);
                 for (uint32_t r = 0; r < 32; ++r) {
                     const uint32_t idx = 32 * m + r, t = idx / 3, i = idx % 3;
-                    if (t >= live) {
+                    if (t >= live || (b == 0 && t < front)) {
                         continue;
                     }
                     for (uint32_t c = 0; c < heads; ++c) {

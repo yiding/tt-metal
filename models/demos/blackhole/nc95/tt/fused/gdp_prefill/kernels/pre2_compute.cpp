@@ -8,7 +8,8 @@
 //   conv:  sum_j slot_j * tap_j + x_b * tap_3 (bf16 x bf16 exact in fp32 DST, the composed order), silu, bf16 RNE;
 //   interleave: out row tile m = sum_i P_mi @ y_i (row 3t + i <- token t of householder i; q at i = 2 only), exact;
 //          the span's last row tile uses P masked to its real tokens (padding rows zero).
-// Named compile-time: heads. Runtime: h, b0, b1, n.
+//          N34: row tile 0 of a span with front rows uses P masked to its real rows (rows < front zero).
+// Named compile-time: heads. Runtime: h, b0, b1, n, front.
 
 #include <cstdint>
 
@@ -81,6 +82,7 @@ void kernel_main() {
     const uint32_t b0 = get_arg_val<uint32_t>(1);
     const uint32_t b1 = get_arg_val<uint32_t>(2);
     const uint32_t n = get_arg_val<uint32_t>(3);
+    const uint32_t front = get_arg_val<uint32_t>(4);
     const uint32_t b_last = n ? (n - 1) / 32 : 0;
     const bool masked_last = n - 32 * b_last < 32;
     const uint32_t b_end = clamp_end(b0, b1, n);  // N32: pad tiles are the writer's zeros
@@ -144,7 +146,7 @@ void kernel_main() {
 
         // interleave into the 3T layout: per m, q 4 | k 4 | v 2 tiles
         cb_wait_front(cb_y, conv_tiles);
-        const uint32_t pm = (b == b_last && masked_last) ? mat_pl : mat_p;
+        const uint32_t pm = (b == 0 && front > 0) ? mat_pf : (b == b_last && masked_last) ? mat_pl : mat_p;
         cb_reserve_back(cb_out, 30);
         pack_reconfig_data_format(cb_out);
         for (uint32_t m = 0; m < 3; ++m) {

@@ -40,6 +40,8 @@ def room_of(max_ctx: int) -> int:
 
 @pytest.mark.parametrize("max_ctx,seg", CONFIGS)
 def test_continue_from_zero_is_the_cold_plan(max_ctx, seg):
+    """(since stage A model.plan_prefill is plan_continue from 0; tests/test_prefill_plan_no_device checks it against
+    N32's own planner)"""
     room = room_of(max_ctx)
     for P in lengths(max_ctx, seg):
         assert [(a, 0, n, F) for a, n, F in M.plan_prefill(P, seg, room)] == X.plan_continue(P, 0, seg, room), P
@@ -111,10 +113,16 @@ def test_cold_keys_match_n32_dsa_combos():
     from models.demos.blackhole.nc95.tt import serving as S
 
     for max_ctx, seg in [(33792, 8192), (131072, 2048), (262144, 8192)]:
-        m = SimpleNamespace(max_ctx=max_ctx, layers={3: {"kind": "dsa", "mixer": SimpleNamespace(topk=2048)}},
-                            cache_rows=lambda c=max_ctx: room_of(c))
-        st = {"layers": {3: {"k": SimpleNamespace(shape=(1, 1, max_ctx, 256))}}}
-        combos = set(S.dsa_combos(m, st, seg))
+        from models.demos.blackhole.nc95.tt import dsa as DSA
+
+        m = SimpleNamespace(max_ctx=max_ctx, cache_rows=lambda c=max_ctx: room_of(c),
+                            layers={3: {"kind": "dsa", "mixer": SimpleNamespace(topk=2048, smax=DSA.DSALayer.smax)}})
+        st = {"layers": {3: {"k": SimpleNamespace(shape=(1, 1, max_ctx, 256)),
+                             "ik": SimpleNamespace(shape=(1, 1, max_ctx, 128))}}}
+        combos = set(S.dsa_combos(m, st, seg, continuation=False))
+        cont = set(S.dsa_combos(m, st, seg, continuation=True))
+        keys_c = X.warm_keys(room_of(max_ctx), seg, max_ctx, M.dsa_gran(seg), continuation=True)
+        assert {(F, W) for k, F, W in keys_c if k == "select"} == cont, (max_ctx, seg)
         keys = X.warm_keys(room_of(max_ctx), seg, max_ctx, M.dsa_gran(seg), continuation=False)
         assert {(F, W) for k, F, W in keys if k == "select"} == combos, (max_ctx, seg)
 

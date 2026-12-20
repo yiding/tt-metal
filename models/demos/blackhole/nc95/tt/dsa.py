@@ -162,9 +162,15 @@ class DSALayer:
                     ttnn.deallocate(xs)
             return
         rmask = getattr(pos, "rowmask", None)  # N32: a fixed row form's pad rows -> zero cache rows (>= P stay 0)
+        front = getattr(pos, "front", 0)
         for name, x in (("k", k), ("v", v), ("ik", ki)):
             if rmask is not None:
                 x = ttnn.multiply(x, rmask)  # x * 1.0 / 0.0: real rows exact
+            if front:  # N34: a continuation's front rows are history: the fill rewrites them with the cache's values
+                from models.demos.blackhole.nc95.tt.fused import kv_write
+
+                assert rmask is not None and T > 1
+                kv_write.keep_front(x, st[name], pos, front)
             if T == 1:
                 ttnn.update_cache(st[name], x, pos)
             else:
@@ -195,6 +201,8 @@ class DSALayer:
         T = int(tuple(k.shape)[-2])
         small = int(tuple(st["k"].shape)[-2])
         rmask = getattr(pos, "rowmask", None)  # N32: a fixed row form's pad rows (see write_cache)
+        front = getattr(pos, "front", 0)  # N34: a continuation's front rows (history: kept)
+        assert not front or (rmask is not None and T > 1), front
         if T == 1:
             ttnn.update_cache(st["ik"], ki, pos)
             if pos < small:
@@ -208,13 +216,15 @@ class DSALayer:
                 x = x if xm is None else xm
                 if name != "ik" and pos + T > small:  # the rows below the small cache's end (whole tiles)
                     x = ttnn.slice(x, [0, 0, 0, 0], [1, 1, small - pos, self.hd])
+                if front:
+                    kv_write.keep_front(x, st[name], pos, front)
                 if int(tuple(x.shape)[-2]) % 32 and PAD_ZERO:
                     ttnn.fill_implicit_tile_padding(x, 0.0)  # N25 (see write_cache)
                 ttnn.fill_cache(st[name], x, 0, update_idx=pos)
                 if xm is not None:
                     ttnn.deallocate(xm)
         # N32: only a fixed form's real rows go to the packed cache (T is a runtime arg: one program per form)
-        kv_write.chunk_rows(k, v, st["kvp"], pos, T if rmask is None else pos.nreal)
+        kv_write.chunk_rows(k, v, st["kvp"], pos, T if rmask is None else pos.nreal, lo=front)
 
     @staticmethod
     def smax(st) -> int:
@@ -493,11 +503,15 @@ class DSALayer:
             o = self.prefill_select(q, qi, wts, st, pos)
         else:
             outs = []
+            # N34: a fixed-form pass that does not start at 0 (a continuation) attends over a fixed key width (the
+            # small K / V caches' rows: <= topk keys here), so its programs do not follow the start; masks are values
+            cont = pos > 0 and getattr(pos, "gran", None) is not None and pos + T <= dense_cont_keys(st, self.topk)
             for c0 in range(0, T, chunk):
                 c1 = min(T, c0 + chunk)
                 sl = lambda t: t if (c0 == 0 and c1 == T) else ttnn.slice(t, [0, 0, c0, 0], [1, 1, c1, int(tuple(t.shape)[-1])])  # noqa: E731
-                # N32: one masked key tile past the chunk's keys (dense_keys), so every row's last PV block is zero
-                Sp = dense_keys(pos + c1, self.smax(st))
+                # N32: one masked key tile past the chunk's keys (dense_keys), so every row's last PV block is zero;
+                # N34: a continuation at the fixed width dense_cont_keys (+ that tile)
+                Sp = dense_keys(dense_cont_keys(st, self.topk) if cont else pos + c1, self.smax(st))
                 outs.append(self.attend(sl(q), sl(qi), sl(wts), st, Sp, masks.causal(pos + c0, c1 - c0, Sp), pos + c1 > self.topk))
             o = outs[0] if len(outs) == 1 else ttnn.concat(outs, dim=2)
         out = ops.linear_ar(o, self.wo, parts=parts)
@@ -566,12 +580,22 @@ def _row_shard(w):
 class PrefillPos(int):
     """N32: the host position of a fixed-row-form prefill pass (an int: every int-position path is unchanged) with the
     pass's real rows (`nreal`; rows past it are pad rows), the DSA key-width granule (`gran`) and the device row mask
-    [1, 1, T, 1] bf16 (1 on real rows; `rowmask`, None when every row is real)."""
+    [1, 1, T, 1] bf16 (1 on real rows; `rowmask`, None when every row is real).
+    N34: `front` rows before the first token (a continuation from pos + front, off the tile grid): history already in
+    the state and caches (GDP identity rows, cache rows kept); `nreal` counts them (the real rows are front..nreal-1)."""
 
-    def __new__(cls, pos, real, gran, rowmask=None):
+    def __new__(cls, pos, real, gran, rowmask=None, front=0):
         o = super().__new__(cls, pos)
         o.nreal, o.gran, o.rowmask = int(real), int(gran), rowmask  # (not "real": int.real is the value)
+        o.front = int(front)
+        assert 0 <= o.front < 32 and (o.front == 0 or (o.nreal > o.front and rowmask is not None)), (front, real)
         return o
+
+
+def dense_cont_keys(st, topk: int) -> int:
+    """N34: the key width of a continuation pass's dense attention chunks (every key < topk): the small K / V caches'
+    rows (min(max_ctx, topk); the K / V caches' when they are not split)."""
+    return min(topk, int(tuple(st["k"].shape)[-2]))
 
 
 class DevPos:

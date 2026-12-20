@@ -47,28 +47,10 @@ def _forms(seg: int, forms):
 
 
 def plan_continue(P: int, start: int, seg: int, room: int, forms=None, cross_grid: bool = False):
-    """Passes (a, front, n, F) of a prefill of positions [start, P) on a state that holds [0, start): pass rows
-    a .. a+F-1, of which rows front .. front+n-1 are the real tokens start' .. start'+n-1 (start' = a + front); the
-    first pass has front = start % 32, every later pass front = 0. A pass ends at the next multiple of `seg`
-    (unless `cross_grid`), at P, or where its form ends; it never reaches past `room` (the cache rows). With start = 0
-    this is model.plan_prefill (as (a, 0, n, F)); with start a grid point it is that plan's suffix."""
-    assert 0 <= start < P <= room, (start, P, room)
-    forms = _forms(seg, forms)
-    out = []
-    a, front, pos = start // TILE * TILE, start % TILE, start
-    while pos < P:
-        limit = P if cross_grid else min(P, (a // seg + 1) * seg)
-        n_max = min(limit - pos, seg - front)
-        fits = [f for f in forms if a + f <= room] or [TILE]
-        assert a + fits[0] <= room and front < fits[0], (a, front, room, forms)
-        cover = [f for f in fits if f >= front + n_max]
-        F = cover[0] if cover else fits[-1]
-        n = min(n_max, F - front)
-        out.append((a, front, n, F))
-        pos += n
-        a, front = pos // TILE * TILE, pos % TILE
-        assert front == 0 or pos == P, ("a pass ended off the tile grid", out)
-    return out
+    """model.plan_continue (moved there for stage A): passes (a, front, n, F) of a prefill of [start, P)"""
+    from models.demos.blackhole.nc95.tt.model import plan_continue as pc
+
+    return pc(P, start, seg, room, forms, cross_grid)
 
 
 def grid_points(P: int, seg: int, room: int, start: int = 0, forms=None) -> list[int]:

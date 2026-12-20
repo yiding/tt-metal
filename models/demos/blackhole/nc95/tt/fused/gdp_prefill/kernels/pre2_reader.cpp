@@ -7,7 +7,12 @@
 // conv window's tiles at b = 0); db tiles (h = 0). The row tile holding the span's last real token also writes the
 // next window (rows 0..2 = the last three conv inputs) to win_out.
 // Named compile-time: heads, nq_t, nk_t, pw. TensorAccessorArgs of P, win, tap0..3, db, gc, win_out.
-// Runtime: their addresses; h, b0, b1, tb0, n.
+// Runtime: their addresses; h, b0, b1, tb0, n, front.
+// N34 front rows (a continuation from a position p with p % 32 = front > 0, span row 0 = position p - front): rows
+// < front of row tile 0 are history already in the state. Their outputs are zero (identity updates: the P_mi matrices
+// masked to rows >= front), and the conv inputs of rows front-3 .. front-1 are the state's window: row tile 0 gets the
+// window rows there (rows below are zeroed) and the window tile is shifted down by front rows (row i <- row i - front),
+// so every 0/1 shift matrix reads the right conv input and the next window comes out as for any other span.
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/circular_buffer.h"
@@ -47,6 +52,7 @@ void kernel_main() {
     const uint32_t b1 = get_arg_val<uint32_t>(a++);
     const uint32_t tb0 = get_arg_val<uint32_t>(a++);
     const uint32_t n = get_arg_val<uint32_t>(a++);
+    const uint32_t front = get_arg_val<uint32_t>(a++);
 
     constexpr auto p_args = TensorAccessorArgs<0>();
     constexpr auto win_args = TensorAccessorArgs<p_args.next_compile_time_args_offset()>();
@@ -98,6 +104,9 @@ void kernel_main() {
             set1(mat + (mat_p + 3 * m + i) * bt, r, t);
             if (t < live_last) {
                 set1(mat + (mat_pl + 3 * m + i) * bt, r, t);
+            }
+            if (t >= front && t < (b_last == 0 ? live_last : 32)) {
+                set1(mat + (mat_pf + 3 * m + i) * bt, r, t);
             }
         }
     }
@@ -156,6 +165,35 @@ void kernel_main() {
             noc_async_read(P.get_noc_addr((tb0 + b) * pw + col_of(g)), cur + g * bt, bt);
         }
         noc_async_read_barrier();
+        if (b == 0 && front > 0) {
+            // N34: conv inputs of the virtual rows front-3 .. front-1 = the window rows 0 .. 2 (see the header): into
+            // row tile 0 (rows >= 0), the rows below zeroed, then the window tile shifted down by front rows
+            const uint32_t lo = front > 3 ? front - 3 : 0;
+            zero_words(scr, bt / 4);
+            for (uint32_t g = 0; g < conv_tiles; ++g) {
+                const uint32_t c = cur + g * bt, w = prev_l1 + g * bt;
+                for (uint32_t j = lo; j < front; ++j) {
+                    copy_row<2>(c, j, w, j + 3 - front);
+                }
+                for (uint32_t j = 0; j < lo; ++j) {
+                    copy_row<2>(c, j, scr, 0);
+                }
+                for (uint32_t i = 2; i >= front && i < 3; --i) {
+                    copy_row<2>(w, i, w, i - front);
+                }
+            }
+        }
+        if (b == 1 && b == b0 && front >= 30) {
+            // N34: a run starting at row tile 1 reads row tile 0's rows 29..31 from P as its previous rows: the ones
+            // below `front` are the window's rows (as row tile 0's own core put them in its L1 copy)
+            for (uint32_t g = 0; g < conv_tiles; ++g) {
+                noc_async_read(W.get_noc_addr(col_of(g)), scr, bt);
+                noc_async_read_barrier();
+                for (uint32_t j = front - 3 > 29 ? front - 3 : 29; j < front; ++j) {
+                    copy_row<2>(prev_l1 + g * bt, j, scr, j + 3 - front);
+                }
+            }
+        }
         if (b == b_last && live_last < 32) {
             // the span's padding tokens (rows >= live_last of the last row tile: whatever the projection left there,
             // non-finite values included) <- 0: the 0/1 slot and interleave matmuls multiply every input row (0 x NaN

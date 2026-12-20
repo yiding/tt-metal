@@ -12,8 +12,12 @@ before max_ctx, a seeded random sample in between):
   - every (start, form) is in serving.serve_passes (so its form is warmed: serve_forms);
   - every DSA select pass's (form, key width) is in serving.dsa_combos;
   - the warm itself never runs past the cache rows (forms at 0, DSA combos at their start).
-nc95 prefills always start at position 0 (one sequence per state; a lane is a state of its own at the per-lane
-context), so there is no continuation case.
+N34: prefills also continue a state from any position (prefix reuse; model.plan_continue): for every config, KVP on and
+off, continuations from every grid point h (a multiple of seg), from h + f for every front f = 1..31 (the first pass's
+front rows), and from random starts, to many lengths: every pass is tile-aligned within the cache, its (start, form)
+is warmed, its DSA select (form, width) is warmed, and its dense attention (a continuation pass at a > 0 with
+a + F <= topk) runs a warmed chunk at the fixed key width (serving.dense_cont_passes).
+(q38fn counterparts: test_streamed_prefill_padding_no_device's continuation / padded-plan tests.)
 """
 
 import random
@@ -145,3 +149,73 @@ def test_fixed_segment_evicts_by_resident_largest(monkeypatch, largest_res_mb, l
     m.emb_dev = SimpleNamespace(resident=True)
     m._budget_mb = (M.PREFILL_SEG_FRAC * largest_res_mb, M.PREFILL_SEG_FRAC * largest_rel_mb)
     assert m._prefill_evicts(P, 8192) is evicts
+
+
+def _starts(max_ctx: int, seg: int, r: random.Random) -> list[int]:
+    grid = list(range(seg, max_ctx, seg))
+    out = {1, 31, 32, 33, max_ctx - 1, max_ctx - 31, max_ctx - 33} | {h + f for h in grid for f in (0, 1, 2, 3, 29, 30, 31)}
+    out |= {r.randrange(1, max_ctx) for _ in range(60)}
+    out |= {g + r.randrange(1, 32) for g in r.sample(grid, min(len(grid), 8))} if grid else set()
+    return sorted(x for x in out if 0 < x < max_ctx)
+
+
+@pytest.mark.parametrize("max_ctx,seg,kvp", CONFIGS)
+def test_continuations_are_warmed(max_ctx: int, seg: int, kvp: bool) -> None:
+    m = FakeModel(max_ctx, kvp)
+    room = m.cache_rows()
+    gran = M.dsa_gran(seg)
+    passes = S.serve_passes(m, seg)
+    forms = set(S.serve_forms(m, seg))
+    combos = S.dsa_combos(m, m.state, seg)
+    dense = {min(F, 128) for _, F in S.dense_cont_passes(m, m.state, seg)}
+    r = random.Random(max_ctx * 7 + seg + kvp)
+    checked = 0
+    for start in _starts(max_ctx, seg, r):
+        ends = {start + d for d in (1, 2, 31, 32, 33, 100, seg - start % seg, seg - start % seg + 1, seg + 5)}
+        ends |= {r.randint(start + 1, max_ctx) for _ in range(6)} | {max_ctx}
+        for P in sorted(e for e in ends if start < e <= max_ctx):
+            plan = M.plan_continue(P, start, seg, room)
+            pos = start
+            for i, (a, f, n, F) in enumerate(plan):
+                assert a % 32 == 0 and a + f == pos and f == (start % 32 if i == 0 else 0), (start, P, plan)
+                assert 0 < n and f + n <= F and a + F <= room, ("a pass reaches past the cache rows", start, P, plan)
+                assert (a, F) in passes and F in forms, ("pass not in the warmed set", start, P, a, F)
+                W = dsa_width(a, F, max_ctx, gran)
+                if W is not None:
+                    assert (F, W) in combos, ("DSA (form, width) not warmed", start, P, a, F, W)
+                elif a > 0:
+                    assert a + F <= TOPK and min(F, 128) in dense, ("dense continuation chunk not warmed", start, P, a, F)
+                pos += n
+            assert pos == P, (start, P, plan)
+            checked += 1
+    assert checked > 100
+
+
+@pytest.mark.parametrize("max_ctx,seg,kvp", CONFIGS)
+def test_dense_continuation_warm_within_the_cache(max_ctx: int, seg: int, kvp: bool) -> None:
+    m = FakeModel(max_ctx, kvp)
+    for a, F in S.dense_cont_passes(m, m.state, seg):
+        assert a == 32 and a + F <= min(TOPK, m.cache_rows()) and (a, F) in S.serve_passes(m, seg)
+
+
+def test_cold_plan_is_unchanged_but_for_the_32_form() -> None:
+    """plan_continue(P, 0) == N32's plan_prefill (its code below) on N34's forms (32 is a regular form now)"""
+
+    def n32(P, pass_rows, room, forms):
+        out, a = [], 0
+        while a < P:
+            n = min(pass_rows, P - a)
+            fits = [f for f in forms if a + f <= room] or [32]
+            cover = [f for f in fits if f >= n]
+            F = cover[0] if cover else fits[-1]
+            n = min(n, F)
+            out.append((a, n, F))
+            a += n
+        return out
+
+    for max_ctx, seg in [(4096, 8192), (5000, 8192), (33792, 8192), (131072, 2048), (262144, 8192)]:
+        room = (max_ctx + 31) // 32 * 32
+        forms = M.prefill_forms(seg)
+        assert forms[0] == 32
+        for P in lengths(max_ctx, seg, 100):
+            assert M.plan_prefill(P, seg, room) == n32(P, seg, room, forms), P

@@ -56,11 +56,12 @@ constexpr uint32_t cb_y = 5;      // bf16 [22]: silu(conv) (compute-internal)
 constexpr uint32_t cb_gates = 6;  // fp32 [3] -> writer
 constexpr uint32_t cb_prev = 7;   // bf16 [22]: the previous row tile of a run's first (or the window tiles, b = 0)
 constexpr uint32_t cb_rscr = 8;   // bf16 [1]: reader scratch (window staging)
-constexpr uint32_t cb_mat = 9;    // bf16 [27]: 0/1 matrices (resident): Sc_s, Sp_s, Sw_s, P_mi, P_mi masked
+constexpr uint32_t cb_mat = 9;    // bf16 [36]: 0/1 matrices (resident): Sc_s, Sp_s, Sw_s, P_mi, P_mi masked to the
+                                  // last real row, P_mi masked to the real rows of row tile 0 (N34 front rows)
 constexpr uint32_t cb_out = 10;   // bf16 [30]: interleaved q|k|v tiles of a row tile -> writer (per m: q 4, k 4, v 2)
 constexpr uint32_t cb_wscr = 11;  // fp32 [6]: writer scratch (g / beta tiles)
 constexpr uint32_t cb_p2 = 12;    // bf16 [22]: the odd row tiles' (two CBs, so a held previous row tile and the current
                                   // one never straddle a CB's end: tile indices past the end do not wrap)
-constexpr uint32_t conv_tiles = 22, q_tiles = 4, k_tiles = 12, v_tiles = 6, n_mat = 27;
-constexpr uint32_t mat_sc = 0, mat_sp = 3, mat_sw = 6, mat_p = 9, mat_pl = 18;  // + (s - 1) / + 3 m + i
+constexpr uint32_t conv_tiles = 22, q_tiles = 4, k_tiles = 12, v_tiles = 6, n_mat = 36;
+constexpr uint32_t mat_sc = 0, mat_sp = 3, mat_sw = 6, mat_p = 9, mat_pl = 18, mat_pf = 27;  // + (s - 1) / + 3 m + i
 }  // namespace gdp_pre2

@@ -38,7 +38,8 @@
 #   131008 at 2), --max-num-seqs 1 (yours may set 2), --no-enable-prefix-caching (N34 reuses prefixes in the model),
 #   --speculative-config '{"method": "mtp", "num_speculative_tokens": K}' (NC95_VLLM_MTP=0: none, --max-num-seqs 1
 #   only), --generation-config auto (unless you pass one), --reasoning-parser mistral, --tool-call-parser mistral --enable-auto-tool-choice, --host 127.0.0.1, and
-#   --additional-config '{"tt": {"l1_small_size": 24576, "trace_region_size": 64 MiB, "sample_on_device_mode": "all"}}'.
+#   --additional-config '{"tt": {"l1_small_size": 24576, "trace_region_size": 64 MiB, "sample_on_device_mode": "all",
+#   "worker_l1_size": 1394752}}' (worker_l1_size: NC95_KERNEL_CONFIG_EXTRA_KIB*, default 64; 0 leaves it out).
 #
 # NC95_VLLM_MISTRAL_COMPAT=1 (default 0; vLLM change pending the user's approval): chat completions with vLLM 0.31.0 and
 #   mistral_common >= 1.13 fail (400 "get_lark_from_jinja() missing ... 'force_tool_names'"); this puts
@@ -169,7 +170,23 @@ elif [[ "${NC95_VLLM_MISTRAL_COMPAT:-0}" != 0 ]]; then
 fi
 export NC95_VLLM_MODEL="$VIEW"
 
-TT_CONFIG='{"tt": {"l1_small_size": 24576, "trace_region_size": 67108864, "sample_on_device_mode": "all"}}'
+# Kernel-config ring (N41, q38fn GL1): NC95_KERNEL_CONFIG_EXTRA_KIB* (default 64, 0-512) KiB more per-core L1 for the
+# ring of runtime args and kernel binaries, as worker_l1_size = the Blackhole default (1,460,288) minus that; 0 passes
+# no worker_l1_size (the tt-metal default ring). tt/runtime.mesh_open_l1_params is the same rule for the eager tools.
+kc_extra="${NC95_KERNEL_CONFIG_EXTRA_KIB:-64}"
+if [[ ! "$kc_extra" =~ ^[0-9]{1,3}$ ]] || ((10#$kc_extra > 512)); then
+    echo "nc95_vllm_serve.sh: NC95_KERNEL_CONFIG_EXTRA_KIB must be an integer 0-512, got '$kc_extra'" >&2
+    exit 2
+fi
+kc_extra=$((10#$kc_extra))
+export NC95_KERNEL_CONFIG_EXTRA_KIB="$kc_extra"
+l1_kwargs=""
+l1_note="worker_l1_size default (kernel-config ring +0 KiB)"
+if ((kc_extra > 0)); then
+    l1_kwargs=", \"worker_l1_size\": $((1460288 - kc_extra * 1024))"
+    l1_note="worker_l1_size $((1460288 - kc_extra * 1024)) (kernel-config ring +$kc_extra KiB)"
+fi
+TT_CONFIG='{"tt": {"l1_small_size": 24576, "trace_region_size": 67108864, "sample_on_device_mode": "all"'"$l1_kwargs"'}}'
 spec_args=()
 spec_kwargs=""
 if [[ "$mtp" == 1 ]]; then
@@ -187,7 +204,7 @@ serve=(vllm serve "$VIEW" --config-format hf --tokenizer "$VIEW" --tokenizer-mod
     --reasoning-parser mistral --tool-call-parser mistral --enable-auto-tool-choice "${host_args[@]}"
     --additional-config "$TT_CONFIG")
 
-summary="nc95 vLLM launch: max_num_seqs $max_num_seqs, max_model_len $MAX_MODEL_LEN, MTP $([[ $mtp == 1 ]] && echo "K=$NC95_SPEC_DEPTH" || echo off), sampling defaults: $DEFAULTS (the view's generation_config.json; per-request values win, min_p included), prefill segment ${NC95_PREFILL_SEG:-the model rule (free DRAM at open; logged)}; $compat_note; v1 limitation: penalties / logprobs / top_p<1 / top_k requests decode without MTP, and at max_num_seqs 2 slow the other request's steps too"
+summary="nc95 vLLM launch: max_num_seqs $max_num_seqs, max_model_len $MAX_MODEL_LEN, MTP $([[ $mtp == 1 ]] && echo "K=$NC95_SPEC_DEPTH" || echo off), sampling defaults: $DEFAULTS (the view's generation_config.json; per-request values win, min_p included), prefill segment ${NC95_PREFILL_SEG:-the model rule (free DRAM at open; logged)}, $l1_note; $compat_note; v1 limitation: penalties / logprobs / top_p<1 / top_k requests decode without MTP, and at max_num_seqs 2 slow the other request's steps too"
 case "$mode" in
     env)
         echo "$summary"

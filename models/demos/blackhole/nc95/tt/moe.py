@@ -255,10 +255,13 @@ class MoELayer:
         w = ttnn.multiply(w, valid)  # [1, 1, S, 1]
         return self.experts_slots(lat, ids, w)
 
-    def experts_slots(self, lat, ids, w, rows=False):
+    def experts_slots(self, lat, ids, w, rows=False, weights=None):
         """experts_indexed after the slot glue: ids uint16 row-major [1, 1, 1, S] (local ids), w fp32 [1, 1, S, 1].
-        rows (N39): row-major fp32 live rows when the fused experts program runs (else TILE)."""
+        rows (N39): row-major fp32 live rows when the fused experts program runs (else TILE). weights (N38): the
+        (w1, w2) to read instead of the layer's (a cached layer's K-slot pair; ids are then slots)."""
         ops = self.ops
+        w1, w2 = (self.w1, self.w2) if weights is None else weights
+        assert weights is None or self.banked, "slot weights are banked"
         c = int(tuple(lat.shape)[-2])
         k, H, L = self.k, self.d.expert_hidden, self.d.latent
         S = k * c
@@ -273,7 +276,7 @@ class MoELayer:
 
             # N49 / B1 stage 2: the TP2 all-gather inside the experts program (Ops.all_reduce passes it through)
             gather = bool(rows) and line_gather.XIDX and line_gather.admit(c, ops.tp)
-            return experts_idx.run(lat, ids, w, self.w1, self.w2, k, self.d.relu2_clamp, rows_out=rows, gather=gather)
+            return experts_idx.run(lat, ids, w, w1, w2, k, self.d.relu2_clamp, rows_out=rows, gather=gather)
         if self.banked:  # 9..16 rows: experts_idx on 8-row pieces (each row only reads its own k slots)
             from models.demos.blackhole.nc95.tt.fused import experts_idx
 
@@ -283,7 +286,7 @@ class MoELayer:
                 lp = ttnn.slice(lat, [0, 0, r0, 0], [1, 1, r1, L])
                 ip = ttnn.slice(ids, [0, 0, 0, r0 * k], [1, 1, 1, r1 * k])
                 wp = ttnn.slice(w, [0, 0, r0 * k, 0], [1, 1, r1 * k, 1])
-                outs.append(experts_idx.run(lp, ip, wp, self.w1, self.w2, k, self.d.relu2_clamp))
+                outs.append(experts_idx.run(lp, ip, wp, w1, w2, k, self.d.relu2_clamp))
                 for t in (lp, ip, wp):
                     ttnn.deallocate(t)
             out = ttnn.concat(outs, dim=2)
@@ -513,7 +516,7 @@ class MoELayer:
         cache.cut(self, T)
         fold = AR_FOLD and SMALL_FUSED and ops.tp > 1  # the latent norm sums the gathered parts
         rows = fold and ar_rows.admit(T, ops.tp)
-        acc = self.experts_slots(lat, ids, w, rows=rows)
+        acc = self.experts_slots(lat, ids, w, rows=rows, weights=cache.weights(self))
         zfold = self._zfold(parts, T)
         part = self._shared(xf, zfold)
         pg = ops.all_reduce(part, parts=True) if zfold else None

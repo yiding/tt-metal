@@ -408,8 +408,9 @@ def _moe_with_fakes(monkeypatch, log, tp=2):
     moe.d = SimpleNamespace(relu2_clamp=16.0)
     moe._route_fused = SimpleNamespace(run=lambda logits, b, o, k, e_local, scale, dense=True, remap=None: (
         log.op(f"route:{logits.name}:dense={dense}:remap={remap}"), "routing", "ids", "w")[1:])
-    moe.experts_slots = lambda lat, ids, w, rows=False: log.op(f"experts:{lat.name}:rows={rows}",
-                                                              SimpleNamespace(name="acc", shape=(1, 1, T, 768), rows=rows))
+    moe.experts_slots = lambda lat, ids, w, rows=False, weights=None: log.op(
+        f"experts:{lat.name}:rows={rows}" + ("" if weights is None else f":weights={weights}"),
+        SimpleNamespace(name="acc", shape=(1, 1, T, 768), rows=rows))
     monkeypatch.setattr(MO.ar_rows, "is_rows", lambda t: getattr(t, "rows", False))
     monkeypatch.setattr(MO.ttnn, "deallocate", lambda t: log.op("deallocate"))
     monkeypatch.setattr(MO.ttnn, "add", lambda a, b: log.op(f"add:{a.name}+{b}", SimpleNamespace(name="acc+h", shape=a.shape)))
@@ -425,6 +426,7 @@ def _moe_with_fakes(monkeypatch, log, tp=2):
         cut=lambda m, T: log.op(f"cut:{T}"),
         resume=lambda m, T: log.op(f"resume:{T}"),
         host_lat=lambda T, acc: f"host_lat({acc.name},rows={acc.rows})",
+        weights=lambda m: None,
     )
     moe.cache, moe.cache_row, moe.cache_layer = cache, 0, 6
     return moe, x
@@ -476,6 +478,15 @@ def test_gathered_form_follows_the_experts_idx_gather(monkeypatch) -> None:
     monkeypatch.setattr(CP, "rows_form", lambda tp, T: False)
     monkeypatch.setattr(line_gather, "XIDX", True)
     assert not CP.gathered_form(2, 3)
+
+
+def test_cached_moe_call_reads_the_slot_weights_of_the_cache(monkeypatch) -> None:
+    """With the cache manager (S3), experts_idx reads the layer's K-slot pair instead of its resident weights."""
+    log = _Log()
+    moe, x = _moe_with_fakes(monkeypatch, log)
+    moe.cache.weights = lambda m: ("slot_w1", "slot_w2")
+    moe(x, SimpleNamespace(name="xf", shape=(1, 1, 3, 3072)), parts=True)
+    assert "experts:down:rows=True:weights=('slot_w1', 'slot_w2')" in log
 
 
 def test_resident_moe_call_is_unchanged_by_the_refactor(monkeypatch) -> None:
@@ -533,7 +544,7 @@ def test_eager_cut_is_serviced_at_once_and_a_captured_cut_splits(fake_ttnn, monk
     path = CP.CachePath.__new__(CP.CachePath)
     path.recorder = SG.SegmentRecorder(object(), overlap=True)
     path.replayer = SG.SegmentReplayer(object(), read_cq_id=1)
-    path.eager_cuts = 0
+    path.eager_cuts, path._last, path._eager_open = 0, 9, True
     log = fake_ttnn.events
     monkeypatch.setattr(path, "read", lambda cut, cq: (log.append(("read", cut.layer, cq)), torch.zeros(1))[1], raising=False)
     monkeypatch.setattr(path, "compute", lambda cut, host, rp: log.append(("routed", cut.layer)), raising=False)
@@ -542,6 +553,7 @@ def test_eager_cut_is_serviced_at_once_and_a_captured_cut_splits(fake_ttnn, monk
     path.cut(moe, 1)
     path.resume(moe, 1)  # eager: nothing
     assert log == [("read", 9, 0), ("routed", 9), ("write", 9, 0)] and path.eager_cuts == 1
+    assert not path._eager_open  # the last cached layer's eager cut ends the eager pass
     log.clear()
     with path.recorder.capture("step") as trace:
         path.cut(moe, 3)
@@ -562,11 +574,12 @@ def test_cache_path_refuses_buffers_first_allocated_inside_a_capture(fake_ttnn) 
             path.buffers(5)
 
 
-def test_cache_path_s2_is_probe_only() -> None:
+def test_cache_path_without_the_cpu_needs_the_no_cpu_switch() -> None:
+    """Until the CPU MoE (S4) the cache drops its misses: only the probe or NC95_EXPERT_CACHE_NO_CPU=1 open."""
     from models.demos.blackhole.nc95.tt import cache_path as CP
 
     cfg = EC.config_from_env({"NC95_EXPERT_CACHE": "on"})
-    with pytest.raises(NotImplementedError, match="probe"):
+    with pytest.raises(NotImplementedError, match="NO_CPU"):
         CP.CachePath(SimpleNamespace(tp=2, lanes=1), cfg)
 
 

@@ -24,9 +24,13 @@ cut is serviced at once on cq 0. Every buffer a cut touches is persistent: the t
 count (allocated at construction for the decode forms ``ROWS``, before any capture; other row counts on their first,
 eager, use).
 
-S2 supports the probe mode only (NC95_EXPERT_CACHE_PROBE=1: K = 256, identity table, no host work: the misses are
-none, host_lat stays zero), the bitwise gate of the segmentation. The cache manager (slot tensors, uploads) is S3,
-the CPU MoE S4.
+Modes:
+- probe (NC95_EXPERT_CACHE_PROBE=1: K = 256, identity table, the resident weights, no host work: the misses are none,
+  host_lat stays zero): the bitwise gate of the segmentation (S2);
+- the cache (S3, tt/cache_manager.CacheManager): K-slot weights per cached layer, the LRU policy, uploads at the pass
+  boundary (the replayer's pass hook; an eager pass's at its first cached layer), the decision at the pass tail
+  (deferred behind the pass's last segment). Until the CPU MoE (S4) the misses are dropped, only behind
+  NC95_EXPERT_CACHE_NO_CPU=1 (mechanics checks).
 """
 
 from __future__ import annotations
@@ -67,7 +71,7 @@ def mesh_cqs(mesh) -> int:
 
 class _Rows:
     """Persistent per-row-count buffers: the record (uint32 row-major, replicated: every card writes its own copy,
-    the host reads card 0's), host_lat (fp32 [1, 1, T, L] per card: row-major in the rows form, else TILE) and their
+    the host reads card 0's), host_lat (fp32 [1, 1, T, L] per card: row-major in the rows form, else TILE; gathered: [tp, 1, T, L] replicated) and their
     host staging."""
 
     def __init__(self, mesh, tp: int, T: int, k: int, latent: int):
@@ -126,8 +130,10 @@ class CachePath:
     """The cut glue between MoELayer, the segment recorder / replayer and the host (the CutPort of tt/segments)."""
 
     def __init__(self, m, config: EC.ExpertCacheConfig):
-        if not config.probe:
-            raise NotImplementedError("N38 S2: only the probe mode (NC95_EXPERT_CACHE_PROBE=1); the cache manager is S3")
+        if not config.probe and not config.no_cpu:
+            raise NotImplementedError(
+                "N38 S3: the expert cache computes its misses on the CPU from S4 on; NC95_EXPERT_CACHE_NO_CPU=1 runs the "
+                "cache mechanics with the misses dropped (checks only), NC95_EXPERT_CACHE_PROBE=1 the probe")
         why = EC.launch_support(m.tp, getattr(m, "lanes", 1))
         if why is not None:
             raise ValueError(why)
@@ -141,6 +147,8 @@ class CachePath:
             if L is None:  # a block subset (tests): that layer is not built
                 continue
             moe = L["ffn_mod"]
+            if not config.probe and not moe.banked:
+                raise ValueError("the expert cache's slots are banked (N16): NC95_XBANKED=0 is not supported")
             moe.cache, moe.cache_row, moe.cache_layer = self, row, ordinal
             self.layers[ordinal] = moe
         self.k, self.latent = m.d.topk_experts, m.d.latent
@@ -153,6 +161,46 @@ class CachePath:
         for T in ROWS:
             self.buffers(T)
         self.eager_cuts = 0
+        self.observing = True  # False inside suspend() (the serving open's warm-up passes)
+        self._eager_open = False  # an eager pass passed its boundary (its first cached layer) and is not done
+        self._last = max(self.layers) if self.layers else None
+        self.manager = None
+        if not config.probe:
+            from models.demos.blackhole.nc95.tt import cache_manager as CM
+
+            images = CM.Images(CM.image_root(m), CM.image_names(m, sorted(self.layers)), self.tp)
+            self.manager = CM.CacheManager(self, images)
+            self.manager.tail_cq = 1 if cqs > 1 else None
+            self.replayer.pass_hooks.append(self._replay_boundary)
+
+    # ------------------------------------------------------------------------------------------- passes
+    def _replay_boundary(self, trace) -> None:
+        if self.observing:
+            self.manager.boundary(trace)
+
+    def suspend(self):
+        """Context: passes that are not traffic (the serving open's warm-up decode steps): no boundary, no
+        observation; the cuts are serviced as usual (misses dropped / zero)."""
+        import contextlib
+
+        @contextlib.contextmanager
+        def ctx():
+            before, self.observing = self.observing, False
+            try:
+                yield self
+            finally:
+                self.observing = before
+
+        return ctx()
+
+    def note_prompt(self) -> None:
+        """A prompt's prefill starts (reset mode: the warm contents back before its first decode pass)."""
+        if self.manager is not None and self.observing:
+            self.manager.note_prompt()
+
+    def weights(self, moe):
+        """The cached layer's (w1, w2) for experts_idx: the K-slot pair, or None (probe: the resident weights)."""
+        return None if self.manager is None else self.manager.weights(moe.cache_layer)
 
     # ------------------------------------------------------------------------------------------- buffers
     def _upload_table(self, table: np.ndarray):
@@ -181,6 +229,9 @@ class CachePath:
     def remap(self, moe, T: int, lat):
         from models.demos.blackhole.nc95.tt.fused import moe_route
 
+        if self.manager is not None and self.observing and not self.recorder.capturing and not self._eager_open:
+            self.manager.boundary(None)  # an eager pass: its boundary before its first cached layer reads the table
+            self._eager_open = True
         return moe_route.Remap(self.table, moe.cache_row, self.buffers(T).record, lat)
 
     def host_lat(self, T: int, acc):
@@ -201,6 +252,8 @@ class CachePath:
         cut = SG.SegmentCut(SG.EXPERT, f"moe {moe.cache_layer} eager", layer=moe.cache_layer, rows=T, port=self)
         self.replayer.service(cut, read_cq_id=0)
         self.eager_cuts += 1
+        if moe.cache_layer == self._last:
+            self._eager_open = False
 
     def resume(self, moe, T: int) -> None:
         if self.recorder.capturing:
@@ -211,10 +264,24 @@ class CachePath:
         return self.buffers(cut.rows).read(cq_id)
 
     def compute(self, cut, words: torch.Tensor, replayer):
-        """The miss sum fp32 [T, L], or None (no misses: host_lat is written with zeros). Probe: never a miss."""
-        if self.config.assert_mode:
-            from models.demos.blackhole.nc95.tt.fused import moe_route
+        """The miss sum fp32 [T, L], or None (no misses: host_lat is written with zeros). Probe: never a miss. The
+        cache: the pass's observation, the misses under the host's masks (S4: their CPU sum; S3: dropped), the pass
+        close at the last cached layer, whose tail work is deferred behind the pass's last segment."""
+        from models.demos.blackhole.nc95.tt.fused import moe_route
 
+        mgr = self.manager
+        if mgr is not None:
+            ids, _, _ = moe_route.unpack_record(words, cut.rows, self.k, self.latent)
+            ids = ids.numpy()
+            if self.observing:
+                mgr.observe(cut.layer, ids)
+            mgr.dropped_misses += int(mgr.misses(cut.layer, ids).sum())
+            if self.observing:
+                mgr.routed_done(cut.layer)
+                if cut.layer == self._last:
+                    replayer.defer(mgr.pass_tail)
+            return None
+        if self.config.assert_mode:
             ids, _, _ = moe_route.unpack_record(words, cut.rows, self.k, self.latent)
             rows = self.policy.table()[:, self.order.index(cut.layer)]
             misses = int(EC.miss_mask(rows, ids.numpy()).sum())
@@ -231,4 +298,10 @@ class CachePath:
         return {"probe": self.config.probe, "slots": self.config.slots, "cached": list(self.order),
                 "built": sorted(self.layers), "cqs": mesh_cqs(self.mesh), "overlap": self.recorder.overlap,
                 "rows": sorted(self.rows), "bytes_per_card": self.bytes_per_card(), "eager_cuts": self.eager_cuts,
-                "replay": self.replayer.counters.snapshot()}
+                "replay": self.replayer.counters.snapshot(),
+                "cache": None if self.manager is None else self.manager.summary()}
+
+    def close(self) -> None:
+        if self.manager is not None:
+            self.manager.close()
+            self.manager = None

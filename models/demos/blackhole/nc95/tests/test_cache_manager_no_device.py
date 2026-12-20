@@ -1,0 +1,536 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""No-device checks of the N38 S3 cache manager (tt/cache_manager.py) and its CachePath wiring.
+
+Ported from q38fn ``tests/test_expert_cache_no_device.py`` (the M5 C6 tail / boundary tests and the reset test, with
+the same fakes: stager, events, an inline plan thread): every stage mode switches like the boundary form; the tail's
+staging write ordering against queue 0's copies; observations after the pass's last cut are the next pass's; a reset
+waits for an in-flight tail write; reset mode applies once per prompt; the stage default.
+
+nc95: the upload batches; the table rebuilt per changed layer equals the policy's; the host masks; the image set's
+refusal names the build command; the stager's position assignment and the copy items (both matrices per expert, one
+program); the SlotCopier work-list layout; CachePath's pass hooks (an eager pass's boundary once, at its first cached
+layer; observation, the pass close and the deferred tail at the last cached layer; suspend)."""
+
+import os
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+ttnn = pytest.importorskip("ttnn")
+torch = pytest.importorskip("torch")
+
+from models.demos.blackhole.nc95.tt import banked_host as BH  # noqa: E402
+from models.demos.blackhole.nc95.tt import cache_manager as CM  # noqa: E402
+from models.demos.blackhole.nc95.tt import expert_cache as EC  # noqa: E402
+
+
+def _traffic(passes, layers, rows, seed):
+    """q38fn's traffic: per pass per layer ``rows`` x 10 global ids (5 per card, Zipf-like, a drifting hot set)."""
+    rng = np.random.default_rng(seed)
+    weights = 1.0 / np.arange(1, 257) ** 1.1
+    weights /= weights.sum()
+    perm = {l: [rng.permutation(256), rng.permutation(256) + 256] for l in layers}
+    out = []
+    for k in range(passes):
+        arr = {}
+        for l in layers:
+            a = np.zeros((rows, 10), np.int64)
+            for r in range(rows):
+                drift = (k // 50) % 3
+                card0 = perm[l][0][(rng.choice(256, 5, replace=False, p=weights) + drift * 17) % 256]
+                card1 = perm[l][1][(rng.choice(256, 5, replace=False, p=weights) + drift * 29) % 256]
+                a[r] = np.concatenate([card0, card1])
+            arr[l] = a
+        out.append(arr)
+    return {"ids": out}
+
+
+class _FakeStager:
+    def __init__(self, log, tp, staged=8):
+        self.log, self.tp, self.staged = log, tp, staged
+
+    def stage(self, items):
+        pairs = [[] for _ in range(self.tp)]
+        for layer, expert, slot in items:
+            d = EC.home_card(expert, self.tp)
+            pairs[d].append((len(pairs[d]), int(layer), int(slot)))
+        self.log.append(("stage", tuple(items)))
+        return pairs
+
+    def write(self, count, cq_id=0):
+        self.log.append(("write", count, cq_id))
+
+    def copy(self, slots, pairs):
+        self.log.append(("copy", tuple(tuple(p) for p in pairs)))
+
+
+class _FakeCpu:
+    def __init__(self, log):
+        self.log = log
+
+    def set_layer_mask(self, layer, cached):
+        self.log.append(("mask", layer, tuple(cached)))
+
+
+class _InlineFuture:
+    def __init__(self, job, args, log):
+        self.job, self.args, self.log, self.done = job, args, log, None
+
+    def result(self):
+        if self.done is None:
+            self.log.append(("plan_thread",))
+            self.done = self.job(*self.args)
+        return self.done
+
+
+class _InlineExecutor:
+    def __init__(self, log):
+        self.log = log
+
+    def submit(self, job, *args):
+        return _InlineFuture(job, args, self.log)
+
+
+@pytest.fixture
+def fake_events(monkeypatch):
+    log = []
+    counter = iter(range(1, 10**6))
+
+    def record_event(mesh, cq_id=0):
+        token = ("event", cq_id, next(counter))
+        log.append(("record", cq_id, token))
+        return token
+
+    def wait_for_event(cq_id, token):
+        log.append(("wait", cq_id, token))
+
+    monkeypatch.setattr(ttnn, "record_event", record_event)
+    monkeypatch.setattr(ttnn, "wait_for_event", wait_for_event)
+    return log
+
+
+def _warm(layers):
+    return {l: [list(range(0, 256)), list(range(256, 512))] for l in layers}
+
+
+def _fake_cache(log, *, stage, tail_cq, mode="lru", layers=(3, 7), slots=8, staged=8, budget=6.0):
+    tp = 2
+    cache = CM.CacheManager.__new__(CM.CacheManager)
+    cache.config = EC.ExpertCacheConfig(slots=slots, mode=mode, window=0, budget_mb=budget * EC.EXPERT_MB, stage=stage)
+    cache.policy = EC.ExpertCachePolicy(layers, slots, tp, budget=budget, window=0, mode=mode, warm=_warm(layers))
+    cache.tp, cache.layers, cache.stage, cache.tail_cq = tp, tuple(layers), stage, tail_cq
+    cache.row = {o: i for i, o in enumerate(cache.policy.order)}
+    cache.mesh, cache._last_layer = None, max(layers)
+    cache.closed, cache.passes, cache.policy_ms = False, 0, 0.0
+    cache._pass_rows, cache._pending_reset, cache._prefilling = {}, False, False
+    cache._observed, cache._plan = set(), None
+    cache._parts_ms = dict.fromkeys(("stage", "write", "copy", "table", "masks", "tail"), 0.0)
+    cache._table_np = cache.policy.table()
+    cache._masks = {l: frozenset(cache.policy.cached(l)) for l in layers}
+    cache.stager = _FakeStager(log, tp, staged)
+    cache.cpu = _FakeCpu(log)
+    cache.slots = {l: {"w1": None, "w2": None} for l in layers}
+    cache._background = _InlineExecutor(log)
+    cache._write_table = lambda: log.append(("table", cache._table_np.tobytes()))
+    cache._log = lambda stats: None
+    cache.dropped_misses = 0
+    return cache
+
+
+def _drive(cache, data, layers, *, tail=True, prompt_at=()):
+    """Decode passes: boundary, then each layer's cut (observe, routed_done), then the pass tail (CachePath's deferred
+    call). A prompt (``note_prompt``: the model's prefill, which reads no slot) starts before the passes in
+    ``prompt_at``."""
+    log = cache.stager.log
+    for k, arr in enumerate(data["ids"]):
+        if k in prompt_at:
+            log.append(("prompt",))
+            cache.note_prompt()
+        log.append(("boundary", "decode"))
+        cache.boundary()
+        for l in layers:
+            cache.observe(l, arr[l])
+            cache.routed_done(l)
+        log.append(("tail",))
+        if tail:
+            cache.pass_tail()
+    log.append(("boundary", "decode"))
+    cache.boundary()
+
+
+def _switches(log):
+    return [e for e in log if e[0] in ("copy", "table", "mask", "boundary", "tail", "prompt")]
+
+
+# ---------------------------------------------------------------- ported (q38fn M5 C6)
+
+
+@pytest.mark.parametrize("mode", ["lru", "reset"])
+def test_tail_stages_switch_like_the_boundary(fake_events, mode):
+    """Every stage mode (early with the plan thread, tail on the pass thread, with or without the pass tail, with or
+    without a tail queue) makes the same decisions and the same switches (slot copies, tables, masks) in the same order
+    as the boundary form; prompts in between see the reset (reset mode) at the next pass's boundary."""
+    layers = (3, 7)
+    data = _traffic(60, layers, 5, seed=11)
+    runs = {}
+    for stage, tail_cq, tail in [("boundary", None, False), ("early", 1, True), ("early", None, True),
+                                 ("early", 1, False), ("tail", 1, True), ("tail", 1, False)]:
+        log = []
+        cache = _fake_cache(log, stage=stage, tail_cq=tail_cq, mode=mode)
+        _drive(cache, data, layers, tail=tail, prompt_at=(20, 41))
+        runs[(stage, tail_cq, tail)] = (_switches(log), cache.policy.layer_summary(), cache.policy.table().tobytes())
+        assert np.array_equal(cache._table_np, cache.policy.table())
+        assert all(cache._masks[l] == frozenset(cache.policy.cached(l)) for l in layers)
+    reference = runs[("boundary", None, False)]
+    assert sum(e[0] == "copy" for e in reference[0]) > 20
+    for key, run in runs.items():
+        assert run == reference, key
+
+
+@pytest.mark.parametrize("stage", ["tail", "early"])
+def test_tail_write_ordering(fake_events, stage):
+    """The pass tail writes the first batch's staging on the tail queue after the last copy out of the positions
+    (queue 0's event), then records an event; the boundary waits for it on queue 0 before the copy and does not write
+    that batch again; with no tail queue the boundary writes on queue 0 (no events)."""
+    layers = (3, 7)
+    data = _traffic(12, layers, 5, seed=12)
+    shared = fake_events
+    cache = _fake_cache(shared, stage=stage, tail_cq=1)
+    _drive(cache, data, layers)
+    writes = [e for e in shared if e[0] == "write"]
+    assert writes and all(e[2] == 1 for e in writes), "every first-batch staging write is on the tail queue"
+    copies, last_release, pending = 0, None, None
+    for i, e in enumerate(shared):
+        if e[0] == "write":
+            if last_release is not None:
+                assert shared[i - 1] == ("wait", 1, last_release)
+            assert shared[i + 1][:2] == ("record", 1)
+            pending = shared[i + 1][2]
+        if e[0] == "copy":
+            copies += 1
+            j = max(k for k in range(i) if shared[k][0] in ("wait", "write"))
+            assert shared[j] == ("wait", 0, pending), "queue 0 waits for the tail's write, which it does not repeat"
+            assert shared[i + 1][:2] == ("record", 0), "the positions' release event follows the copy"
+            last_release = shared[i + 1][2]
+    assert copies >= 5
+    assert (("plan_thread",) in shared) == (stage == "early")
+    for i, e in enumerate(shared):
+        if e[0] == "stage":
+            assert max(k for k in range(i) if shared[k][0] in ("tail", "boundary")) == max(
+                k for k in range(i) if shared[k][0] == "tail"), "first-batch staging happens at the pass tail"
+    log = []
+    before = len(fake_events)
+    cache = _fake_cache(log, stage=stage, tail_cq=None)
+    _drive(cache, data, layers)
+    assert [e for e in log if e[0] == "write"] and all(e[2] == 0 for e in log if e[0] == "write")
+    assert len(fake_events) == before
+
+
+def test_observations_after_the_last_cut_are_the_next_pass(fake_events):
+    layers = (3, 7)
+    data = _traffic(3, layers, 5, seed=13)
+    results = []
+    for stage in ("early", "tail"):
+        cache = _fake_cache([], stage=stage, tail_cq=1)
+        for l in layers:
+            cache.observe(l, data["ids"][0][l])
+            cache.routed_done(l)
+        pending = cache._plan
+        assert pending is not None and not isinstance(pending, CM._Plan)
+        cache.observe(3, data["ids"][1][3])  # before the decision ran
+        assert set(cache.policy._seen) == {3}
+        cache.pass_tail()
+        assert isinstance(cache._plan, CM._Plan) and set(cache.policy._seen) == {3}
+        results.append((cache._plan.admissions, cache.policy.current.hits, cache.policy.current.misses))
+    reference = EC.ExpertCachePolicy(layers, 8, 2, budget=6.0, window=0, warm=_warm(layers))
+    for l in layers:
+        reference.observe(l, data["ids"][0][l])
+    admissions = reference.end_pass()
+    for got, hits, misses in results:
+        assert [(a.layer, a.expert, a.slot, a.victim) for a in got] == [(a.layer, a.expert, a.slot, a.victim) for a in admissions]
+        assert (hits, misses) == (reference.current.hits, reference.current.misses)
+
+
+@pytest.mark.parametrize("stage", ["tail", "early"])
+def test_reset_waits_for_the_tail_write(fake_events, stage):
+    """A reset due (a new prompt) after a pass tail wrote a staging batch: queue 0 waits for that write before it
+    stages and writes the reset's batches (they reuse the positions), and the table is rebuilt."""
+    layers = (3, 7)
+    data = _traffic(8, layers, 5, seed=14)
+    log = []
+    cache = _fake_cache(log, stage=stage, tail_cq=1, mode="reset")
+    _drive(cache, {"ids": data["ids"][:7]}, layers)
+    for l in layers:
+        cache.observe(l, data["ids"][7][l])
+        cache.routed_done(l)
+    cache.pass_tail()
+    written = cache._plan.written
+    assert written is not None
+    cache.note_prompt()
+    before = len(log), len(fake_events)
+    cache.pass_tail()  # a reset is due: the tail does nothing more
+    cache.boundary()
+    waits = [e for e in fake_events[before[1]:] if e[0] == "wait"]
+    assert waits[0] == ("wait", 0, written)
+    assert [e[2] for e in log[before[0]:] if e[0] == "write"] and all(e[2] == 0 for e in log[before[0]:] if e[0] == "write")
+    assert np.array_equal(cache._table_np, cache.policy.table())
+    assert all(cache.policy.cached(l) == tuple(range(8)) + tuple(range(256, 264)) for l in layers)
+
+
+def test_reset_mode_applies_once_per_prompt_at_its_first_decode_pass(fake_events):
+    """Reset mode restores the warm contents at the first decode pass after a prompt starts (nc95: the prefill reads no
+    slot, so no prefill boundary), once per prompt (repeated note_prompt calls are the same prompt); lru never resets."""
+    data = _traffic(30, (3,), 5, seed=4)
+    for mode in ("reset", "lru"):
+        log = []
+        cache = _fake_cache(log, stage="boundary", tail_cq=None, mode=mode, layers=(3,), budget=4.0)
+        fulls = []
+        apply = cache._apply
+        cache._apply = lambda adm, batches=None, prepared=None, *, full=False: (fulls.append(full),
+                                                                               apply(adm, batches, prepared, full=full))
+        warm_contents = cache.policy.cached(3)
+        for arr in data["ids"][:10]:
+            cache.boundary()
+            cache.observe(3, arr[3])
+        cache.boundary()
+        moved = cache.policy.cached(3)
+        assert moved != warm_contents
+        cache.note_prompt()
+        cache.note_prompt()  # the same prompt's next chunk
+        assert cache.policy.cached(3) == moved
+        cache.boundary()
+        if mode == "reset":
+            assert cache.policy.cached(3) == warm_contents and fulls[-1] is True and fulls.count(True) == 1
+        else:
+            assert fulls.count(True) == 0 and cache.policy.cached(3) != warm_contents
+        cache.boundary()  # the next pass: an ordinary boundary
+        assert fulls.count(True) == (1 if mode == "reset" else 0)
+
+
+def test_stage_default_is_tail():
+    assert EC.config_from_env({EC.CACHE_ENV: "on"}).stage == "tail" and EC.ExpertCacheConfig().stage == "tail"
+    for stage in ("early", "boundary", "tail"):
+        assert EC.config_from_env({EC.CACHE_ENV: "on", EC.STAGE_ENV: stage}).stage == stage
+    with pytest.raises(ValueError):
+        EC.config_from_env({EC.CACHE_ENV: "on", EC.STAGE_ENV: "bogus"})
+    assert not EC.config_from_env({EC.CACHE_ENV: "on"}).no_cpu
+    assert EC.config_from_env({EC.CACHE_ENV: "on", EC.NO_CPU_ENV: "1"}).no_cpu
+
+
+# ---------------------------------------------------------------- nc95
+
+
+def test_batches_split_per_card_and_skip_superseded_admissions():
+    cache = _fake_cache([], stage="boundary", tail_cq=None, staged=2)
+    A = EC.Admission
+    p = cache.policy
+    # make the policy hold what the admissions say (slot_of is the truth the batches check against)
+    for l, e, s in ((3, 300, 1), (3, 301, 2), (3, 302, 3), (7, 5, 0)):
+        p.layers[l].slot_of[e] = s
+    adm = [A(3, 300, 1, None), A(3, 301, 2, None), A(3, 302, 3, None), A(7, 5, 0, None), A(7, 6, 1, None)]
+    batches = cache._batches(adm)  # (7, 6) is not in the policy's contents (admitted then evicted): skipped
+    assert batches == [[(7, 5, 0), (3, 300, 1), (3, 301, 2)], [(3, 302, 3)]]
+    assert all(sum(EC.home_card(e, 2) == d for _, e, _ in b) <= 2 for b in batches for d in (0, 1))
+
+
+def test_table_rebuild_equals_the_policy_table_and_masks_follow():
+    log = []
+    cache = _fake_cache(log, stage="boundary", tail_cq=None)
+    data = _traffic(40, (3, 7), 5, seed=21)
+    for arr in data["ids"]:
+        cache.boundary()
+        for l in (3, 7):
+            cache.observe(l, arr[l])
+            cache.routed_done(l)
+        assert np.array_equal(cache._table_np, cache.policy.table())
+        for l in (3, 7):
+            rows = cache._table_np[:, cache.row[l]]
+            cached = {e for e in range(512) if rows[e // 256, e] != EC.NOT_CACHED}
+            assert cached == set(cache._masks[l]) == set(cache.policy.cached(l))
+            ids = arr[l]
+            want = np.array([[e not in cached for e in r] for r in ids])
+            assert np.array_equal(cache.misses(l, ids), want)
+    assert any(e[0] == "copy" for e in log)
+
+
+def test_images_refuse_missing_files_with_the_build_command(tmp_path):
+    with pytest.raises(FileNotFoundError, match="banked_host --layers L18"):
+        CM.Images(tmp_path, {6: "L18.moe"}, 2)
+    lay = BH.matrix_layout("w1")
+    assert CM.Images.__new__(CM.Images) is not None and lay.image_bytes == 8 * lay.bank_bytes
+
+
+def test_images_read_expert_runs_from_a_small_image(tmp_path, monkeypatch):
+    """read_expert = banked_host.expert_bytes of the file's image (per-bank runs at the bank offsets)."""
+    small = {"w1": BH.Layout(4, 24, 8, 1, 1, 0), "w2": BH.Layout(4, 8, 24, 1, 4, 0)}  # U 8 / 24: one run per bank
+    rng = np.random.default_rng(1)
+    imgs = {}
+    for k, lay in small.items():
+        for d in range(2):
+            img = rng.integers(0, 256, size=(8, lay.bank_bytes), dtype=np.uint8)
+            img.tofile(BH.image_path(tmp_path, f"L18.moe.{k}", d))
+            imgs[(k, d)] = img
+    monkeypatch.setattr(BH, "matrix_layout", lambda kind, E=256: small[kind].with_experts(E if E != 256 else 4))
+    im = CM.Images(tmp_path, {6: "L18.moe"}, 2)
+    for k, lay in small.items():
+        for d in range(2):
+            for e in range(4):
+                assert np.array_equal(im.expert_bytes(6, k, d, e), BH.expert_bytes(imgs[(k, d)], lay, e))
+    im.close()
+
+
+def test_stager_positions_and_copy_items():
+    """Card d's j-th item of a batch goes to position j; the copy moves both matrices of each staged expert into the
+    layer's slot pair, in one copier call; more than ``staged`` per card is refused."""
+    calls = []
+    st = CM.ExpertStager.__new__(CM.ExpertStager)
+    st.tp, st.staged, st._pool = 2, 2, None
+    st._read = lambda d, j, layer, expert: calls.append(("read", d, j, layer, expert))
+    st.positions = [{k: SimpleNamespace(banked=f"pos{j}.{k}") for k in CM.KINDS} for j in range(2)]
+    st.copier = SimpleNamespace(copy=lambda per_card: calls.append(("copy", per_card)))
+    pairs = st.stage([(6, 10, 4), (6, 300, 0), (9, 11, 7)])
+    assert pairs == [[(0, 6, 4), (1, 9, 7)], [(0, 6, 0)]]
+    assert calls == [("read", 0, 0, 6, 10), ("read", 1, 0, 6, 300), ("read", 0, 1, 9, 11)]
+    slots = {6: {"w1": "s6.w1", "w2": "s6.w2"}, 9: {"w1": "s9.w1", "w2": "s9.w2"}}
+    st.copy(slots, pairs)
+    assert calls[-1] == ("copy", [[("pos0.w1", 0, "s6.w1", 4), ("pos0.w2", 0, "s6.w2", 4),
+                                   ("pos1.w1", 0, "s9.w1", 7), ("pos1.w2", 0, "s9.w2", 7)],
+                                  [("pos0.w1", 0, "s6.w1", 0), ("pos0.w2", 0, "s6.w2", 0)]])
+    with pytest.raises(ValueError, match="more than 2"):
+        st.stage([(6, 1, 0), (6, 2, 1), (6, 3, 2)])
+
+
+def test_slot_copier_work_list_layout(monkeypatch):
+    """Items are (bank, src + e * run, dst + s * run) for the 8 banks, spread over the cores' rows (count first);
+    a run size of another layout, an expert outside its tensor or a doubly written slot is refused; no items: no
+    program."""
+    from models.demos.blackhole.nc95.tt.fused import xcache as XC
+    from models.demos.blackhole.nc95.tt.fused import xlayout as XL
+
+    runs = []
+    monkeypatch.setattr(XC.ttnn, "copy_host_to_device_tensor", lambda h, d, cq_id=0: runs.append(("list", cq_id)))
+    monkeypatch.setattr(XC.F, "run", lambda io, desc: runs.append(("run",)))
+    cp = XC.SlotCopier.__new__(XC.SlotCopier)
+    cp.tp, cp.cores, cp.capacity, cp.copies = 2, 4, 4, 0
+    lay_s, lay_k = XL.Layout(1, 24, 128, 1, 1, 0), XL.Layout(5, 24, 128, 1, 1, 0)
+    cp.run = XC.expert_run(lay_s)
+    assert cp.run == 221184 and XC.expert_run(XL.Layout(1, 128, 24, 1, 4, 0)) == cp.run
+    per = -(-cp.capacity * 8 // cp.cores)
+    cp.row_words = 1 + 3 * per + (-(1 + 3 * per)) % 16
+    cp.views = [np.zeros((cp.cores, cp.row_words), np.uint32) for _ in range(2)]
+    cp.list = cp.list_host = cp.descriptor = None
+
+    def banked(addr, lay):
+        return SimpleNamespace(buffer_address=lambda: addr, layout=lay)
+
+    src, dst = banked(1000, lay_s), banked(5000000, lay_k)
+    assert cp.copy([[], []]) == 0 and runs == []
+    assert cp.copy([[(src, 0, dst, 3)], []]) == 1
+    assert runs == [("list", 0), ("run",)]
+    v = cp.views[0]
+    assert list(v[:, 0]) == [2, 2, 2, 2]
+    got = [tuple(int(x) for x in v[i, 1 + 3 * j : 4 + 3 * j]) for i in range(4) for j in range(2)]
+    assert got == [(b, 1000, 5000000 + 3 * cp.run) for b in range(8)]
+    assert not cp.views[1].any()
+    with pytest.raises(ValueError, match="outside"):
+        cp.copy([[(src, 0, dst, 5)], []])
+    with pytest.raises(ValueError, match="twice"):
+        cp.copy([[(src, 0, dst, 1), (src, 0, dst, 1)], []])
+    with pytest.raises(ValueError, match="run"):
+        cp.copy([[(banked(0, XL.Layout(1, 24, 64, 1, 1, 0)), 0, dst, 0)], []])
+
+
+def _path_with_manager(monkeypatch, log, last=9):
+    from models.demos.blackhole.nc95.tt import cache_path as CP
+    from models.demos.blackhole.nc95.tt import segments as SG
+
+    path = CP.CachePath.__new__(CP.CachePath)
+    path.recorder = SG.SegmentRecorder(object())
+    path.replayer = SG.SegmentReplayer(object())
+    path.eager_cuts, path._last, path._eager_open, path.observing = 0, last, False, True
+    path.k, path.latent, path.config = 10, 768, EC.ExpertCacheConfig(no_cpu=True)
+    mgr = SimpleNamespace(
+        boundary=lambda trace=None: log.append(("boundary",)),
+        observe=lambda l, ids: log.append(("observe", l, ids.shape)),
+        misses=lambda l, ids: np.zeros(ids.shape, bool),
+        routed_done=lambda l: log.append(("routed_done", l)),
+        pass_tail=lambda: log.append(("pass_tail",)),
+        note_prompt=lambda: log.append(("note_prompt",)),
+        weights=lambda o: ("w1", "w2"),
+        dropped_misses=0,
+    )
+    path.manager = mgr
+    path.rows = {}
+    monkeypatch.setattr(path, "buffers", lambda T: SimpleNamespace(record="rec"), raising=False)
+    return path, mgr
+
+
+def test_eager_pass_boundary_once_at_its_first_cached_layer(monkeypatch):
+    """An eager pass runs the manager's boundary at its first cached layer's route (before it reads the table), not at
+    the others; the last cached layer's eager cut ends the pass; inside a capture or suspend(): no boundary."""
+    from models.demos.blackhole.nc95.tt.fused import moe_route
+
+    log = []
+    path, _ = _path_with_manager(monkeypatch, log)
+    monkeypatch.setattr(path, "read", lambda cut, cq: torch.zeros(moe_route.record_words(1, 10, 768), dtype=torch.int32), raising=False)
+    monkeypatch.setattr(path, "write", lambda cut, routed, cq: log.append(("write", cut.layer)), raising=False)
+    path.table = "table"
+    for o in (6, 7, 9):
+        moe = SimpleNamespace(cache_layer=o, cache_row=o - 6)
+        path.remap(moe, 1, "lat")
+        path.cut(moe, 1)
+    assert [e[0] for e in log].count("boundary") == 1 and log[0] == ("boundary",)
+    assert ("routed_done", 9) in log and log.index(("pass_tail",)) > log.index(("routed_done", 9))
+    assert not path._eager_open
+    log.clear()
+    with path.suspend():
+        path.remap(SimpleNamespace(cache_layer=6, cache_row=0), 1, "lat")
+        path.cut(SimpleNamespace(cache_layer=6, cache_row=0), 1)
+    assert not any(e[0] in ("boundary", "observe", "routed_done") for e in log) and ("write", 6) in log
+    log.clear()
+    path.recorder = SimpleNamespace(capturing=True)  # inside a capture: the replay's pass hook is the boundary
+    path.remap(SimpleNamespace(cache_layer=6, cache_row=0), 1, "lat")
+    assert log == []
+
+
+def test_compute_observes_closes_and_defers_the_tail_at_the_last_layer(monkeypatch):
+    """compute: observe the record's global ids, count the misses (S3: dropped), routed_done; at the last cached layer
+    the manager's pass_tail is deferred behind the next segment (D43 defer), not run inside the cut."""
+    from models.demos.blackhole.nc95.tt import segments as SG
+    from models.demos.blackhole.nc95.tt.fused import moe_route
+
+    log = []
+    path, mgr = _path_with_manager(monkeypatch, log)
+    mgr.misses = lambda l, ids: np.ones(ids.shape, bool)
+    words = torch.zeros(moe_route.record_words(3, 10, 768), dtype=torch.int32)
+    words[:30] = torch.arange(30)
+    rp = SG.SegmentReplayer(object())
+    assert path.compute(SimpleNamespace(layer=7, rows=3), words, rp) is None
+    assert log == [("observe", 7, (3, 10)), ("routed_done", 7)] and rp._deferred == [] and mgr.dropped_misses == 30
+    path.compute(SimpleNamespace(layer=9, rows=3), words, rp)
+    assert log[-1] == ("routed_done", 9) and ("pass_tail",) not in log and len(rp._deferred) == 1
+    rp.flush_deferred()
+    assert log[-1] == ("pass_tail",)
+
+
+def test_cache_path_hands_the_slot_weights_and_the_prompt():
+    log = []
+    from models.demos.blackhole.nc95.tt import cache_path as CP
+
+    path = CP.CachePath.__new__(CP.CachePath)
+    path.manager, path.observing = None, True
+    assert path.weights(SimpleNamespace(cache_layer=6)) is None
+    path.note_prompt()
+    path.manager = SimpleNamespace(weights=lambda o: ("w1", o), note_prompt=lambda: log.append("prompt"))
+    assert path.weights(SimpleNamespace(cache_layer=6)) == ("w1", 6)
+    path.note_prompt()
+    with path.suspend():
+        path.note_prompt()
+    assert log == ["prompt"]
+
+
+def test_s3_files_import_without_a_device():
+    assert os.path.basename(CM.__file__) == "cache_manager.py" and CM.KINDS == ("w1", "w2")

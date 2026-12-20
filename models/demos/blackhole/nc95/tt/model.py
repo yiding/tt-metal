@@ -463,6 +463,8 @@ class NC95Device:
         served = getattr(self, "serving", None)  # N32: open_serving warmed the passes of one segment size
         assert served is None or seg == served["seg"], ("prefill segment differs from the served one", seg, served["seg"])
         self.release_traces()  # prefill runs programs for new shapes: no captured trace may be alive (decode.py)
+        if self.cache_path is not None:  # N38: a prompt starts (the cache's reset mode)
+            self.cache_path.note_prompt()
         # N34: a continuation's passes are its plan's (the first one up to the next grid point): size the eviction
         # decision by its largest form, not min(P, seg) (a short follow-up on a long conversation keeps the table)
         rows = max(F for _, _, _, F in plan_continue(P, st["pos"], seg, self.cache_rows()))

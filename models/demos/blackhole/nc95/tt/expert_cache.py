@@ -19,7 +19,7 @@ Layers are **MoE ordinals** (0..27, the order of the MoE blocks; :func:`moe_bloc
 
 This module is host only (no ttnn import at module level): ids, tables, configuration, the LRU policy (verbatim
 q38fn ``ExpertCachePolicy``, ``EXPERT_MB`` = nc95's expert) and the warm ranks. The device-side manager (slots,
-stager, boundary / tail protocol) follows in N38 S3.
+stager, boundary / tail protocol) is ``tt/cache_manager.py`` (N38 S3).
 """
 
 from __future__ import annotations
@@ -129,6 +129,9 @@ WARM_ENV = "NC95_EXPERT_CACHE_SETS"  # warm ranking JSON (default: tt/expert_cac
 ASSERT_ENV = "NC95_EXPERT_CACHE_ASSERT"  # 1: per pass, compare the host's hit/miss view with the device's
 STAGED_ENV = "NC95_EXPERT_CACHE_STAGED"  # staging positions (experts per card per upload batch, default 8)
 PROBE_ENV = "NC95_EXPERT_CACHE_PROBE"  # 1: K = 256 identity contents, no CPU work (the segmentation bitwise gate)
+STAGE_ENV = "NC95_EXPERT_CACHE_STAGE"  # tail (default) | early | boundary (q38fn M5 C6: where a pass is decided)
+NO_CPU_ENV = "NC95_EXPERT_CACHE_NO_CPU"  # 1 (S3 mechanics checks only): misses are dropped (no CPU MoE before S4)
+STAGES = ("tail", "early", "boundary")
 DEFAULT_SLOTS = 85  # N36 / N37: bf4 33 %
 DEFAULT_RESIDENT = "0-5,8,27"  # N36: the 8 flattest layers fully resident (misses-per-step order 1, 0, 2, 4, 3, 5, 8, 27)
 WARM_FILE = str(Path(__file__).with_name("expert_cache_warm.json"))
@@ -178,6 +181,8 @@ class ExpertCacheConfig:
     assert_mode: bool = False
     staged: int = 8
     probe: bool = False
+    stage: str = "tail"
+    no_cpu: bool = False
 
     @property
     def cached(self) -> tuple[int, ...]:
@@ -221,6 +226,9 @@ def config_from_env(environ=None) -> ExpertCacheConfig | None:
     staged = int(environ.get(STAGED_ENV) or 8)
     if staged < 1:
         raise ValueError(f"{STAGED_ENV} must be >= 1, got {staged}")
+    stage = (environ.get(STAGE_ENV) or "tail").strip().lower()
+    if stage not in STAGES:
+        raise ValueError(f"{STAGE_ENV} must be one of {STAGES}, got {stage!r}")
     return ExpertCacheConfig(
         slots=slots,
         resident=resident,
@@ -231,6 +239,8 @@ def config_from_env(environ=None) -> ExpertCacheConfig | None:
         assert_mode=(environ.get(ASSERT_ENV) or "0").strip() == "1",
         staged=staged,
         probe=probe,
+        stage=stage,
+        no_cpu=(environ.get(NO_CPU_ENV) or "0").strip() == "1",
     )
 
 

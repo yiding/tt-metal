@@ -22,6 +22,7 @@ reset after the warm-up (KV rows past a sequence's position are masked / rewritt
 
 from __future__ import annotations
 
+import contextlib
 import os
 import time
 
@@ -540,8 +541,10 @@ def open_serving(m, states, decoders=(), seg: int | None = None, sampled: bool =
         else:
             flat.append(d)
     UNIT_S.clear()
-    info["decode_steps"] = {type(d).__name__: warm_decoder(m, d, sampled) for d in flat}
-    info["mask_rows"] = warm_masks(m, flat)
+    cp = getattr(m, "cache_path", None)  # N38: the warm-up steps are not traffic (no boundary, no observation)
+    with (cp.suspend() if cp is not None else contextlib.nullcontext()):
+        info["decode_steps"] = {type(d).__name__: warm_decoder(m, d, sampled) for d in flat}
+        info["mask_rows"] = warm_masks(m, flat)
     from models.demos.blackhole.nc95.tt import dsa as _dsa
 
     info["rt_width"], info["trace_resident"] = _dsa.RT_WIDTH, RS.RESIDENT  # N52: what this open ran with
@@ -578,7 +581,8 @@ def open_serving(m, states, decoders=(), seg: int | None = None, sampled: bool =
         t3 = time.time()
         m.serving = info  # residency active: the policy releases inside the decoders' first calls are skipped
         try:
-            info["record"] = record_resident(m, flat if record is None else record)
+            with (cp.suspend() if cp is not None else contextlib.nullcontext()):  # N38: not traffic either
+                info["record"] = record_resident(m, flat if record is None else record)
             for st in states:
                 m.reset_state(st)
             m.masks.clear()

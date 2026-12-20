@@ -48,7 +48,8 @@ def main():
     mesh = R.open_mesh(2, trace_region_size=384 << 20)
     import ttnn
 
-    from models.demos.blackhole.nc95.tt.decode import Decoder, SpecDecoder, bucket
+    from models.demos.blackhole.nc95.tt.decode import Decoder, SpecDecoder, bucket, gdp_states
+    from models.demos.blackhole.nc95.tt.gdp import settle
     from models.demos.blackhole.nc95.tt.model import NC95Device
 
     def prm(seed):
@@ -121,6 +122,7 @@ def main():
                 saved = [ttnn.clone(t) for t in gdp_tensors(st)]
                 res = []
                 for sd in seeds_list:
+                    settle(gdp_states(m, st))  # a folded commit pending from the last trial: materialize it first
                     for t, b in zip(gdp_tensors(st), saved):
                         ttnn.copy(b, t)
                     st["pos"] = P

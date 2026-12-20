@@ -5,8 +5,8 @@
 
     NC95ForCausalLM.initialize_vllm_model(hf_config, mesh, max_batch_size, max_seq_len)
         NC95Device(mesh, max_ctx, lanes, load_mtp) + one state per lane + the decoders (per lane: SpecDecoder and the
-        plain Decoder; 2 lanes: the LaneSpecDecoder), then tt/serving.open_serving (every program warmed at the fixed
-        8192-row prefill segment, program-cache misses forbidden for the life of the server).
+        plain Decoder; 2 lanes: the LaneSpecDecoder), then tt/serving.open_serving (every program warmed at the prefill
+        segment the model's rule picks, NC95Device.prefill_seg; program-cache misses forbidden for the server's life).
 
 The host-side logic (commit queue, lanes, sampling rows, stops) is tools/nc95_vllm_core.py; launch with
 tools/nc95_vllm_serve.sh.
@@ -59,8 +59,7 @@ def host_logits():
 class NC95DeviceBackend:
     """The device side of NC95VLLMAdapter (tools/nc95_vllm_core.py) on one NC95Device."""
 
-    def __init__(self, m: Any, lanes: int, depth: int, spec: bool, seg: int | None = core.PREFILL_SEG,
-                 open_serving: bool = True):
+    def __init__(self, m: Any, lanes: int, depth: int, spec: bool, seg: int | None = None, open_serving: bool = True):
         from models.demos.blackhole.nc95.tt.decode import Decoder, SpecDecoder
         from models.demos.blackhole.nc95.tt.lanes import LaneSpecDecoder
         from models.demos.blackhole.nc95.tt.sampling import SamplingParams
@@ -78,7 +77,10 @@ class NC95DeviceBackend:
 
             decs = [d for d in ((self.one or [None])[0], self.multi, self.plain[0]) if d is not None]
             self.serving = _open(m, self.states, decs, seg=seg)
-        self.seg = seg or m.prefill_seg()  # (None: the model's choice; the simulator smoke's small caches)
+        # the prefill segment: the model's rule (NC95Device.prefill_seg: NC95_PREFILL_SEG, else the largest segment whose
+        # worst-case transient fits the free DRAM after the states and decoders), the rule the n23_bench references use
+        self.seg = self.serving["seg"] if self.serving is not None else (seg or m.prefill_seg())
+        self.seg_info = getattr(m, "prefill_seg_info", None)
         self.stats = {"spec_b1": 0, "spec_multi": 0, "plain": 0, "prefill": 0}
 
     def prefill(self, lane, prompt, params, spec, logits):
@@ -191,6 +193,7 @@ class NC95ForCausalLM(core.NC95VLLMAdapter):
         backend = NC95DeviceBackend(m, lanes, depth, spec)
         model = cls(backend, lanes=lanes, depth=depth, speculative=spec, max_model_len=int(max_seq_len))
         model.serving = backend.serving
+        logger.info("nc95: prefill segment %s rows (%s)", backend.seg, backend.seg_info)
         logger.info("%s; serving open: %s programs, %.1f s; up in %.1f s", model.startup_summary(),
                     (backend.serving or {}).get("programs"), (backend.serving or {}).get("open_s", 0.0),
                     time.perf_counter() - started)

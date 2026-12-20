@@ -161,7 +161,7 @@ serve=(vllm serve "$VIEW" --config-format hf --tokenizer "$VIEW" --tokenizer-mod
     --reasoning-parser mistral --tool-call-parser mistral --enable-auto-tool-choice "${host_args[@]}"
     --additional-config "$TT_CONFIG")
 
-summary="nc95 vLLM launch: max_num_seqs $max_num_seqs, max_model_len $MAX_MODEL_LEN, MTP $([[ $mtp == 1 ]] && echo "K=$NC95_SPEC_DEPTH" || echo off), min_p $NC95_VLLM_MIN_P (every model-sampled row; per-request min_p is refused by vLLM under speculation); v1 limitation: penalties / logprobs / top_p<1 / top_k requests decode without MTP, and at max_num_seqs 2 slow the other request's steps too"
+summary="nc95 vLLM launch: max_num_seqs $max_num_seqs, max_model_len $MAX_MODEL_LEN, MTP $([[ $mtp == 1 ]] && echo "K=$NC95_SPEC_DEPTH" || echo off), min_p $NC95_VLLM_MIN_P (every model-sampled row; per-request min_p is refused by vLLM under speculation), prefill segment ${NC95_PREFILL_SEG:-the model rule (free DRAM at open; logged)}; v1 limitation: penalties / logprobs / top_p<1 / top_k requests decode without MTP, and at max_num_seqs 2 slow the other request's steps too"
 case "$mode" in
     env)
         echo "$summary"

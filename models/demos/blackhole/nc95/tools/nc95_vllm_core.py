@@ -64,7 +64,6 @@ PLACEHOLDER_TOKEN_ID = -1  # vllm_tt_plugin.spec_decode.PLACEHOLDER_TOKEN_ID
 VOCAB = 262144
 SPEC_METHOD = "mtp"
 ACCEPT_MODE = "argmax_ids"
-PREFILL_SEG = 8192  # fixed prefill chunk (user policy 2026-12-20: never shrink it)
 MAX_LANES = 2
 LANE_MAX_CTX = 131072  # tt/model.LANE_MAX_CTX
 MAX_CTX = 262144
@@ -461,7 +460,8 @@ class NC95VLLMAdapter:
     def startup_summary(self) -> str:
         return (f"nc95 vLLM: lanes {self.n_lanes}, MTP {'K=' + str(self.k) if self.speculative else 'off'}, "
                 f"max_model_len {self.max_model_len}, min_p {self.min_p} ({MIN_P_ENV}; applies to every row the model "
-                f"samples; vLLM refuses a per-request min_p on a speculative launch), prefill seg {PREFILL_SEG}. "
+                f"samples; vLLM refuses a per-request min_p on a speculative launch), "
+                f"prefill seg {getattr(self.backend, 'seg', None)}. "
                 "v1 limitation: requests vLLM samples on the host (penalties, logprobs) and the model's host fallback "
                 "(top_p < 1, top_k) decode one token per step without MTP; at B=2 a host-sampled request also turns "
                 "the other lane's steps into ordinary decodes")

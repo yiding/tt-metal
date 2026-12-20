@@ -99,8 +99,12 @@ class Geometry:
         return -(-self.chunk * TOP_K * 4 // 64) * 64
 
 
-def geometry(tokens: int, *, local_experts: int, columns: int, cores: int = DISPATCH_CORES) -> Geometry:
-    rows = -(-tokens // 32) * 32
+def geometry(tokens: int, *, local_experts: int, columns: int, cores: int = DISPATCH_CORES,
+             rows: int | None = None) -> Geometry:
+    """rows (N32): the row group's rows (a fixed row form; default tokens tile-padded). Only the first `tokens` rows
+    are routed (a run-time argument of the dispatch): pad rows cost no expert GEMM and combine to 0."""
+    rows = -(-tokens // 32) * 32 if rows is None else -(-rows // 32) * 32
+    assert tokens <= rows
     chunk = 32 * -(-rows // (32 * cores))
     n = -(-rows // chunk)
     # about CAPACITY_FACTOR x rows (at least one chunk's top_k pairs), plus one pad row tile per expert
@@ -294,19 +298,21 @@ def combine(out_sorted, d: Dispatch, out, *, pass_index: int):
 # ---------------------------------------------------------------- the routed partial
 
 
-def routed(lat, idx, rl, owner, w1, w2, *, clamp: float, columns: int | None = None, keep=None):
+def routed(lat, idx, rl, owner, w1, w2, *, clamp: float, columns: int | None = None, keep=None,
+           real: int | None = None):
     """This card's routed expert sum. ``lat`` bf16 TILE ``[1, 1, T, 768]``; ``idx`` the router's top-k ids TILE
     ``[1, 1, T, 10]``; ``rl`` this card's routing weights fp32 TILE ``[1, 1, T, E_local]`` (zeros off the top-k);
     ``owner`` uint16 ROW_MAJOR ``[1, 512]``; ``w1`` / ``w2`` bfp4_b TILE ``[1, E_local, 768, 4096]`` /
     ``[1, E_local, 4096, 768]``. Returns fp32 TILE ``[1, 1, T, 768]``. ``keep`` (debug): a dict that receives the
-    dispatch and the sorted rows instead of their deallocation."""
+    dispatch and the sorted rows instead of their deallocation. ``real`` (N32): only rows < real are routed (a fixed row
+    form's real rows; the rest return 0)."""
     mesh = lat.device()
     T = int(tuple(lat.shape)[-2])
     E = int(tuple(w1.shape)[1])
     assert tuple(w1.shape)[-2:] == (LATENT, HIDDEN) and tuple(w2.shape)[-2:] == (HIDDEN, LATENT)
     assert int(tuple(rl.shape)[-1]) == E and E % 16 == 0  # the dispatch scratch keeps 64-byte alignment
     g = mesh.compute_with_storage_grid_size()
-    geo = geometry(T, local_experts=E, columns=columns or g.x * g.y)
+    geo = geometry(T if real is None else real, local_experts=E, columns=columns or g.x * g.y, rows=T)
     lat_rm = ttnn.to_layout(lat, ttnn.ROW_MAJOR_LAYOUT)
     d = dispatch(idx, owner, geo)
     out_sorted = F.allocate((1, 1, geo.cap_rows, LATENT), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT, mesh)

@@ -127,9 +127,23 @@ class DevEmbedding:
         self.tp = m.tp
         V, D = tuple(m.emb.shape)
         self.D = D
-        mapper = ttnn.ShardTensorToMesh(mesh, dim=1) if self.tp > 1 else ttnn.ReplicateTensorToMesh(mesh)
-        self.w = ttnn.from_torch(m.emb.to(torch.bfloat16).contiguous(), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT,
-                                 device=mesh, mesh_mapper=mapper, memory_config=DRAM)
+        self.w = None
+        self.upload()
+
+    def upload(self):
+        """(re)allocate and write the table (N32 open_serving places it after the warm-up; N33 may evict it)"""
+        if self.w is None:
+            mesh = self.m.mesh
+            mapper = ttnn.ShardTensorToMesh(mesh, dim=1) if self.tp > 1 else ttnn.ReplicateTensorToMesh(mesh)
+            self.w = ttnn.from_torch(self.m.emb.to(torch.bfloat16).contiguous(), dtype=ttnn.bfloat16,
+                                     layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh, mesh_mapper=mapper, memory_config=DRAM)
+        return self.w
+
+    def release(self):
+        """free the table's DRAM (no trace using it may run until upload())"""
+        if self.w is not None:
+            ttnn.deallocate(self.w)
+            self.w = None
 
     def lookup(self, idx, x):
         n = int(tuple(idx.shape)[-1])

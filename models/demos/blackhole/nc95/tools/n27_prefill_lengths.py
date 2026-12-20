@@ -77,6 +77,7 @@ def main():
         out["open_s"] = time.time() - t_open
         out["l1_small_start"] = l1s()
         out["entries_start"] = int(mesh.num_program_cache_entries())
+        out["dram_start"] = R.dram_view(mesh)
         cyc = [None, DEV_PARAMS, HOST_PARAMS] if a.params else [None]
         for n, L in enumerate(lens):
             prm = cyc[n % len(cyc)]
@@ -98,6 +99,7 @@ def main():
             it = {"P": L, "tok": int(tok), "g_hash": hashlib.sha1(gb).hexdigest()[:16], "l1s_alloc": alloc,
                   "l1s_free": free, "s": s_pre, "entries": int(mesh.num_program_cache_entries()),
                   "dram_gb": round(R.dram_view(mesh)["allocated_gb"], 4),
+                  "largest_free_gb": round(R.dram_view(mesh)["largest_free_gb"], 4),
                   "params": None if prm is None else ("dev" if prm.device_ok else "host"), "gen": gen,
                   "load": load_avg()}
             out["items"].append(it)

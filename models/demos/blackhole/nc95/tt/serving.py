@@ -216,6 +216,26 @@ def warm_decoder(m, d, sampled: bool = True) -> int:
     return n
 
 
+def place_embedding(m, info: dict | None = None):
+    """(N32 / N33) allocate the device embedding table as the last large buffer: after the states, decoder / lane
+    buffers and every persistent tensor and program of the first prefills (the prefill warm), so an eviction of the
+    table (N33: multi-segment prefills) leaves a hole that merges with the top free block. Only the decode warm's
+    kernel binaries (KBs) are allocated after it. Records whether a release would merge (largest free block grows by
+    the table)."""
+    emb = m.emb_dev
+    emb.upload()
+    if info is None:
+        return
+    v0 = R.dram_view(m.mesh)
+    emb.release()
+    v1 = R.dram_view(m.mesh)
+    emb.upload()
+    tb = v1["free_gb"] - v0["free_gb"]
+    info["emb_table_gb"] = round(tb, 4)
+    info["emb_release_largest_gain_gb"] = round(v1["largest_free_gb"] - v0["largest_free_gb"], 4)
+    info["emb_merges_top"] = abs((v1["largest_free_gb"] - v0["largest_free_gb"]) - tb) < 1e-3
+
+
 def open_serving(m, states, decoders=(), seg: int | None = None, sampled: bool = True, forbid: bool = True) -> dict:
     """Warm every serving program of model `m` for `states` (the sequence states, all allocated) and `decoders`
     (Decoder / SpecDecoder / LaneDecoder / LaneSpecDecoder / LaneDriver), reset the states, then (forbid) make any
@@ -230,9 +250,15 @@ def open_serving(m, states, decoders=(), seg: int | None = None, sampled: bool =
     for F in M.prefill_forms(seg):  # the per-form row masks and the host-draw buffers: allocated before any capture
         m.row_mask(F, 0)
     m.samp_host()
+    emb = getattr(m, "emb_dev", None)  # the 0.8 GB device embedding table (spec decoders): placed after the prefill warm
+    if emb is not None:
+        emb.release()
     info = {"seg": seg, "max_ctx": m.max_ctx, "lanes": m.lanes, "before": snap(m.mesh)}
     warm_prefill(m, states[0], seg, info)
     info["after_prefill"] = snap(m.mesh)
+    info["dram_after_prefill_warm"] = R.dram_view(m.mesh)
+    if emb is not None:
+        place_embedding(m, info)
     t1 = time.time()
     flat = []
     for d in decoders:
@@ -251,7 +277,13 @@ def open_serving(m, states, decoders=(), seg: int | None = None, sampled: bool =
     info["programs"] = e["entries"] - b["entries"]
     info["program_dram_mb"] = round((e["dram_bytes"] - b["dram_bytes"]) / 1e6, 2)
     info["program_l1_small_kb"] = round((e["l1_small_bytes"] - b["l1_small_bytes"]) / 1e3, 2)
-    info["dram_free_gb"] = round(R.dram_view(m.mesh)["free_gb"], 3)
+    dv = R.dram_view(m.mesh)
+    info["dram_free_gb"], info["dram_largest_free_gb"] = round(dv["free_gb"], 4), round(dv["largest_free_gb"], 4)
+    if emb is not None:  # the decode warm's binaries: still merging?
+        emb.release()
+        v1 = R.dram_view(m.mesh)
+        emb.upload()
+        info["emb_merges_top_end"] = abs((v1["largest_free_gb"] - dv["largest_free_gb"]) - info["emb_table_gb"]) < 1e-3
     if forbid:
         m.mesh.set_program_cache_misses_allowed(False)
     info["forbidden"] = bool(forbid)

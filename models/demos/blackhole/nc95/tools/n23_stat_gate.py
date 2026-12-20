@@ -310,6 +310,12 @@ def main():
                     saved.append([ttnn.clone(t) for t in gdp_tensors(s)])
 
                 def restore():
+                    from models.demos.blackhole.nc95.tt import gdp
+                    from models.demos.blackhole.nc95.tt.decode import gdp_states
+
+                    # N29: a folded commit pending from the last trial is materialized (and its abuf reset) first,
+                    # else the next verify would fold the old snapshot over the restored state
+                    gdp.settle([x for s in ss for x in gdp_states(m, s)])
                     for s, sv in zip(ss, saved):
                         for t, b in zip(gdp_tensors(s), sv):
                             ttnn.copy(b, t)

@@ -60,7 +60,7 @@ import torch
 
 from models.demos.blackhole.nc95.tt.sampling import GREEDY, SamplingParams
 
-logger = logging.getLogger("nc95.vllm")
+logger = logging.getLogger("vllm.nc95")  # under "vllm": the server's logging config shows its info lines
 
 EOS = 2
 PLACEHOLDER_TOKEN_ID = -1  # vllm_tt_plugin.spec_decode.PLACEHOLDER_TOKEN_ID
@@ -566,8 +566,9 @@ class NC95VLLMAdapter:
             req.nxt = None if nxt is None else [int(t) for t in nxt]
             self.reqs[lane] = req
             self.slot_lane[slot] = lane
-            logger.info("nc95 prefill: lane %d slot %d, %d tokens, %s (%s), %.3f s", lane, slot, len(prompt), mode,
-                        rs.kind, time.perf_counter() - started)
+            # the API seed: a seeded request's device draws are keyed by its tile row, i.e. by this lane too
+            logger.info("nc95 prefill: lane %d slot %d, %d tokens, %s (%s), seed %s, %.3f s", lane, slot, len(prompt),
+                        mode, rs.kind, api_seed, time.perf_counter() - started)
         return out
 
     # -- decode

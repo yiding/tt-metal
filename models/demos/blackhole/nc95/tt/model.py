@@ -613,24 +613,35 @@ class NC95Device:
             seen.setdefault(sig, (bi, nxt))
         return sorted(seen.values())
 
-    def warm_forward(self, x, st, pos):
+    def warm_forward(self, x, st, pos, own_x=False):
         """forward_x's programs on the block cover only (N32 serving warm-up; state rows / values are junk: reset
-        after). Returns the readout of the last block (the final read's program, the shape of forward_x's)."""
-        S = ttnn.multiply(x, self.ones3)
+        after). Returns the readout of the last block (the final read's program, the shape of forward_x's). N33: the
+        prefill frees as forward_x (own_x: x freed once fanned out; each block's inputs / outputs at their last use,
+        the unused reads of the next block), so a seg-8192 warm peaks as a seg-8192 prefill does."""
         rows = int(tuple(x.shape)[-2])
         if not (RESID_FUSED and (rows <= resid.MAX_ROWS or RESID_PREFILL) and len(self.layers) == len(self.d.blocks)):
-            return self.forward_x(x, st, pos)
+            return self.forward_x(x, st, pos, own_x=own_x)
+        free = PREFILL_FREE and rows > resid.MAX_ROWS
+        S = ttnn.multiply(x, self.ones3)
+        if free and own_x:
+            ttnn.deallocate(x)
         h = None
         xcfg = self._ds_xcfg(S)  # N29: the same shard-writing program variants as forward_x
         try:
             for bi, nxt in self.block_cover():
                 _, outs = resid.run(S, reads=self._reads_of(bi), shards=self._ds_sh(xcfg, bi))
                 outs = self._ds_att(outs)
-                _, outs = self._fused_block(bi, S, outs, st, pos, nxt, xcfg=xcfg)  # (resid may write S in place)
+                S, outs = self._fused_block(bi, S, outs, st, pos, nxt, free=free, xcfg=xcfg)  # (S may move: junk values)
                 if nxt is None:
                     h = outs[0]
+                elif free:
+                    for t in outs:
+                        if isinstance(t, ttnn.Tensor):
+                            ttnn.deallocate(t)
         finally:
             self.ops.ds_drop()
+        if free:
+            ttnn.deallocate(S)
         return h
 
     def head_top1(self, h, vocab_ar):

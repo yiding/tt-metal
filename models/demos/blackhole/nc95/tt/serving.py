@@ -119,7 +119,7 @@ def warm_prefill(m, st, seg: int, info: dict):
         m.reset_state(st)
         pos = m.pass_pos(0, n, F, seg)
         x = m.embed([WARM_TOKEN] * F)
-        h = m.forward_x(x, st, pos) if WARM_FULL else m.warm_forward(x, st, pos)
+        h = m.forward_x(x, st, pos, own_x=True) if WARM_FULL else m.warm_forward(x, st, pos, own_x=True)
         m.masks.clear()
         hl = row_pick.run(h, n - 1)
         R.card_tensors(m.head_top1(hl, m.vocab_ar))
@@ -127,7 +127,7 @@ def warm_prefill(m, st, seg: int, info: dict):
         m.sample_first(hl, HOST_PARAMS, F)
         ttnn.deallocate(hl)
         if mtp:
-            g = m.mtp_x(m.embed([WARM_TOKEN] * F), h, st, pos)
+            g = m.mtp_x(m.embed([WARM_TOKEN] * F), h, st, pos, own_e=True)
             m.masks.clear()
             ttnn.deallocate(row_pick.run(g, n - 1))
             ttnn.deallocate(g)

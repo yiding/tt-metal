@@ -5,7 +5,9 @@
 sampled at min_p 0 (a request's own min_p), all on ONE model open, at the config the vLLM
 server opens (max_ctx, lanes, MTP depth, and the prefill segment from the same rule: NC95Device.prefill_seg, unless
 NC95_PREFILL_SEG fixes it). Each mode writes an n23_bench-format JSON (what n35_serve_gate --ref-* reads) with the
-segment it actually used ("seg", "seg_info").
+segment it actually used ("seg", "seg_info"). --lane-swap (B=2): the sampled modes also hold every prompt's tokens on
+each lane (b2.<arm>.by_lane), since the device keys its draws by tile row: a seeded request served on lane 1 draws
+differently from the same request on lane 0, and the server's lane depends on what else is running.
 
     PYTHONPATH=$PWD TT_METAL_HOME=/data/tt-metal python models/demos/blackhole/nc95/tools/n35_refs.py \
         --prompts bench_prompts.json --order capital math code long --batch 1 --max-ctx 262144 \
@@ -24,6 +26,34 @@ from models.demos.blackhole.nc95.tt import runtime as R
 from models.demos.blackhole.nc95.tt import sampling as S
 
 
+def lane_swap(m, states, arm, P, ids, params_for):
+    """{id: {lane: gen}}: the ids in pairs (ids[0], ids[1]), ... each run as [a, b] and [b, a] on one LaneDriver (both
+    lanes free at the start: the first request takes lane 0, the second lane 1), so every id runs on each lane."""
+    from models.demos.blackhole.nc95.tt.lanes import LaneDriver
+
+    k = B.depth_of(arm)
+    d = LaneDriver(m, spec=k is not None, states=states, depth=k)
+    B._serve(m, states, d, argparse.Namespace(seg=None))
+    d.log = []
+    by = {}
+    try:
+        for j in range(0, len(ids), 2):
+            pr = ids[j : j + 2]
+            for order in ([pr] if len(pr) == 1 else [pr, pr[::-1]]):
+                reqs = [{"id": i, "tokens": P[i]["tokens"], "max_new": P[i]["max_new"], "params": params_for(i, 0)}
+                        for i in order]
+                for s in d.run(reqs):
+                    gen = [int(t) for t in s["gen"]]
+                    prev = by.setdefault(s["id"], {}).setdefault(str(s["lane"]), gen)
+                    if prev != gen:
+                        raise RuntimeError(f"lane swap: {s['id']} on lane {s['lane']} gave two token sequences")
+    finally:
+        d.release()
+        m.release_traces()
+        B._unserve(m)
+    return by
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--prompts", required=True)
@@ -36,6 +66,9 @@ def main():
     ap.add_argument("--out-min-p0", help="sampled at min_p 0")
     ap.add_argument("--seed", type=int, default=20261219)
     ap.add_argument("--min-p", type=float, default=0.005, help="the sampled mode's min_p (the server's default)")
+    ap.add_argument("--lane-swap", action="store_true",
+                    help="B=2 sampled modes: also every prompt on each lane (pairs run as [a, b] and [b, a]); the "
+                         "device's draws are keyed by tile row, so a seeded request's tokens depend on its lane")
     a = ap.parse_args()
     P = {p["id"]: p for p in json.load(open(a.prompts))}
     prompts = [P[i] for i in a.order]
@@ -75,6 +108,13 @@ def main():
             else:
                 out["b2"] = B.run_b2(m, states, [arm], ba, P, params_for_mode(mode))
                 sv = out["b2"][arm].get("serving") or {}
+                if a.lane_swap and mode != "greedy":
+                    by = lane_swap(m, states, arm, P, a.order, params_for_mode(mode))
+                    seqs = out["b2"][arm]["seqs"]
+                    # the queue run's tokens vs the swap runs' on the same lane (partner and timing differ)
+                    same = {i: by.get(i, {}).get(str(v["lane"])) == [int(t) for t in v["gen"]] for i, v in seqs.items()}
+                    out["b2"][arm]["by_lane"], out["b2"][arm]["by_lane_consistent"] = by, same
+                    print("lane swap", mode, {i: sorted(v) for i, v in by.items()}, "consistent", same, flush=True)
             out["seg"] = sv.get("seg") or m.prefill_seg()
             out["seg_info"] = getattr(m, "prefill_seg_info", None)
             out["wall_s"], out["load_end"] = time.time() - t0, load_avg()

@@ -25,6 +25,7 @@ import argparse
 import ast
 import json
 import re
+import sys
 import threading
 import time
 import urllib.error
@@ -136,7 +137,9 @@ def completion(url, model, p, max_new, temperature, seed=None, stream=False, fie
 
 
 def ref_gens(path, arm, greedy, min_p=None):
-    """{prompt id: gen} from an n23_bench / n35_refs JSON (B=1 items, else the B=2 seqs); min_p: the run's must match"""
+    """{prompt id: {label: gen}} from an n23_bench / n35_refs JSON: B=1 items ({"b1": gen}), else the B=2 seqs
+    ({"lane<L>": gen} for the lane it ran on, plus n35_refs --lane-swap's other lane: the device's sampled draws depend
+    on the lane). min_p: the run's must match."""
     if not path:
         return {}
     d = json.load(open(path))
@@ -145,8 +148,24 @@ def ref_gens(path, arm, greedy, min_p=None):
     if min_p is not None and abs(float(d["args"].get("min_p", 0.005)) - min_p) > 1e-12:
         raise SystemExit(f"{path}: min_p {d['args'].get('min_p')}, wanted {min_p}")
     if d.get("b1"):
-        return {i["id"]: i["gen"] for i in d["b1"]["items"] if i["arm"] == arm and i["rep"] == 0}
-    return {k: v["gen"] for k, v in d["b2"][arm]["seqs"].items()}
+        return {i["id"]: {"b1": i["gen"]} for i in d["b1"]["items"] if i["arm"] == arm and i["rep"] == 0}
+    b2 = d["b2"][arm]
+    out = {k: {f"lane{v['lane']}": v["gen"]} for k, v in b2["seqs"].items()}
+    for k, lanes in (b2.get("by_lane") or {}).items():
+        for lane, gen in lanes.items():
+            prev = out.setdefault(k, {}).setdefault(f"lane{lane}", gen)
+            if list(prev) != list(gen):
+                raise SystemExit(f"{path}: {k} lane {lane}: the queue run and the lane-swap run differ")
+    return out
+
+
+def match_ref(ids, cands, n):
+    """(matched, label): the response's ids vs each reference's first n tokens (EOS stripped)"""
+    got = strip_eos(ids)
+    for label, gen in cands.items():
+        if got == strip_eos(gen[:n]):
+            return True, label
+    return False, None
 
 
 def run_parallel(fns):
@@ -200,9 +219,9 @@ def main():
         for i in a.ids:
             r = completion(a.url, a.model, P[i], n_of[i], 0.0)
             if "error" not in r and i in rg:
-                r["ref_match"] = strip_eos(r["ids"]) == strip_eos(rg[i][: n_of[i]])
+                r["ref_match"], r["ref_label"] = match_ref(r["ids"], rg[i], n_of[i])
                 if not r["ref_match"]:
-                    a_, b_ = strip_eos(r["ids"]), strip_eos(rg[i][: n_of[i]])
+                    a_, b_ = strip_eos(r["ids"]), strip_eos(next(iter(rg[i].values()))[: n_of[i]])
                     r["first_diff"] = next((j for j, (x, y) in enumerate(zip(a_, b_)) if x != y), min(len(a_), len(b_)))
             res[i] = r
             ok_all &= "error" not in r and r.get("ref_match", True)
@@ -214,7 +233,7 @@ def main():
         for i in a.ids:
             r = completion(a.url, a.model, P[i], n_of[i], 1.0, seed=seed_for(a.seed, i, 0), stream=True)
             if "error" not in r and i in rs:
-                r["ref_match"] = strip_eos(r["ids"]) == strip_eos(rs[i][: n_of[i]])
+                r["ref_match"], r["ref_label"] = match_ref(r["ids"], rs[i], n_of[i])
             res[i] = r
             ok_all &= "error" not in r and r.get("ref_match", True)
             print("sampled", i, {k: v for k, v in r.items() if k != "ids"}, flush=True)
@@ -250,9 +269,12 @@ def main():
                  "min_p_0": {k: v for k, v in zero.items() if k != "ids"}}
             ok = not any("error" in x for x in (dflt, expl, zero))
             if ok:
-                r["default_matches_ref"] = strip_eos(dflt["ids"]) == strip_eos(rs[i][: n_of[i]]) if i in rs else None
+                no = (None, None)
+                r["default_matches_ref"], r["default_ref_label"] = (match_ref(dflt["ids"], rs[i], n_of[i])
+                                                                    if i in rs else no)
                 r["explicit_matches_default"] = strip_eos(expl["ids"]) == strip_eos(dflt["ids"])
-                r["min_p_0_matches_ref"] = strip_eos(zero["ids"]) == strip_eos(r0[i][: n_of[i]]) if i in r0 else None
+                r["min_p_0_matches_ref"], r["min_p_0_ref_label"] = (match_ref(zero["ids"], r0[i], n_of[i])
+                                                                    if i in r0 else no)
                 r["min_p_0_differs"] = strip_eos(zero["ids"]) != strip_eos(dflt["ids"])
                 differs.append(r["min_p_0_differs"])
                 ok = (r["default_matches_ref"] is not False and r["explicit_matches_default"]
@@ -333,7 +355,7 @@ def main():
                     else:
                         ref = (rg if temp == 0 else rs).get(i)
                     if "error" not in r and ref is not None:
-                        r["ref_match"] = strip_eos(r["ids"]) == strip_eos(ref[: n_of[i]])
+                        r["ref_match"], r["ref_label"] = match_ref(r["ids"], ref, n_of[i])
                     ok_all &= "error" not in r and r.get("ref_match", True)
                     items[i] = {k: v for k, v in r.items() if k != "ids"}
                 agg_tok += sum(r.get("tokens", 0) for r in rr)
@@ -344,7 +366,8 @@ def main():
         save()
     save()
     print("N35 serve gate", "PASS" if ok_all else "FAIL", flush=True)
+    return 0 if ok_all else 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

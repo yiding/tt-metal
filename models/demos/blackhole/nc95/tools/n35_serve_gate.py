@@ -10,6 +10,10 @@
   ttft     ctx1k / ctx8k / ctx32k prompts, 2 output tokens, streamed: time to the first token (each twice);
   pairs    (--concurrency 2) the prompts two at a time: per-request ids (greedy) and aggregate tok/s (sampled), and
            "mixed_min_p": each pair's first request at the defaults, the second at min_p 0, concurrently, ids vs refs;
+           every sampled request must equal its lane-0 reference (B=2 sampled references are lane 0; n35_refs
+           --lane-swap gives every prompt a lane-0 run); --lane1-schedule-dependent (nc95 before N45, whose lane-1
+           draws follow the partner's timing: ref_gens) compares only the lane-0 member of a pair (lanes from the
+           --server-log prefill lines by seed) and requires the lane-1 member to complete.
   defaults the server log's "Default vLLM sampling parameters have been overridden" line (--server-log) carries exactly
            the view's generation_config.json: temperature 1.0, top_p 1.0, min_p 0.005;
   minp     per prompt: a request with no sampling fields (seed only) = the seeded reference at temperature 1.0 /
@@ -137,9 +141,12 @@ def completion(url, model, p, max_new, temperature, seed=None, stream=False, fie
 
 
 def ref_gens(path, arm, greedy, min_p=None):
-    """{prompt id: {label: gen}} from an n23_bench / n35_refs JSON: B=1 items ({"b1": gen}), else the B=2 seqs
-    ({"lane<L>": gen} for the lane it ran on, plus n35_refs --lane-swap's other lane: the device's sampled draws depend
-    on the lane). min_p: the run's must match."""
+    """{prompt id: {label: gen}} from an n23_bench / n35_refs JSON: B=1 items ({"b1": gen}); B=2 greedy: the seqs (any
+    lane: argmax draws nothing); B=2 sampled: lane 0 only ({"lane0": gen}, the queue run's lane-0 seqs and n35_refs
+    --lane-swap's lane-0 runs, which must agree). A lane-1 request's draws are not a function of the request alone: the
+    lanes decoder keys them by row = lane while the other lane is busy, a lone lane runs the B=1 decoder (row 0), so
+    they follow the partner's timing; lane 0 is row 0 either way, as is any request served alone.
+    min_p: the run's must match."""
     if not path:
         return {}
     d = json.load(open(path))
@@ -150,12 +157,34 @@ def ref_gens(path, arm, greedy, min_p=None):
     if d.get("b1"):
         return {i["id"]: {"b1": i["gen"]} for i in d["b1"]["items"] if i["arm"] == arm and i["rep"] == 0}
     b2 = d["b2"][arm]
-    out = {k: {f"lane{v['lane']}": v["gen"]} for k, v in b2["seqs"].items()}
+    if greedy:
+        return {k: {f"lane{v['lane']}": v["gen"]} for k, v in b2["seqs"].items()}
+    out = {k: {"lane0": v["gen"]} for k, v in b2["seqs"].items() if v["lane"] == 0}
     for k, lanes in (b2.get("by_lane") or {}).items():
-        for lane, gen in lanes.items():
-            prev = out.setdefault(k, {}).setdefault(f"lane{lane}", gen)
-            if list(prev) != list(gen):
-                raise SystemExit(f"{path}: {k} lane {lane}: the queue run and the lane-swap run differ")
+        if "0" in lanes:
+            prev = out.setdefault(k, {}).setdefault("lane0", lanes["0"])
+            if list(prev) != list(lanes["0"]):
+                raise SystemExit(f"{path}: {k} lane 0: the queue run and the lane-swap run differ")
+    return out
+
+
+LANE_LINE = re.compile(r"nc95 prefill: lane (\d+) slot \d+, .*?, seed (\S+), ")
+
+
+def log_lines(path):
+    if not path:
+        return []
+    with open(path, errors="replace") as f:
+        return f.readlines()
+
+
+def server_lanes(path, since):
+    """{seed: lane} from the server log's "nc95 prefill: lane L ... seed S" lines after line `since` (latest wins)"""
+    out = {}
+    for ln in log_lines(path)[since:]:
+        m = LANE_LINE.search(ln)
+        if m and m.group(2) != "None":
+            out[int(m.group(2))] = int(m.group(1))
     return out
 
 
@@ -193,6 +222,10 @@ def main():
     ap.add_argument("--ttft-ids", nargs="*", default=["ctx1k", "ctx8k", "ctx32k"])
     ap.add_argument("--max-new", type=int, default=0, help="0 = the prompt's max_new")
     ap.add_argument("--seed", type=int, default=20261219)
+    ap.add_argument("--lane1-schedule-dependent", action="store_true",
+                    help="sampled pairs: do not compare a lane-1 member (its lane from --server-log), for a model "
+                         "whose lane-1 draws follow the partner's timing (nc95 before N45); default: every request "
+                         "must equal the lane-0 reference (lane- and schedule-independent draws)")
     ap.add_argument("--ref-greedy", help="n23_bench --greedy JSON (same max_ctx / seg / prompts)")
     ap.add_argument("--ref-sampled", help="n23_bench sampled JSON (min_p 0.005)")
     ap.add_argument("--ref-min-p0", help="n35_refs sampled JSON at min_p 0")
@@ -348,16 +381,32 @@ def main():
                     fns = [lambda i=i: completion(a.url, a.model, P[i], n_of[i], temp,
                                                   seed=None if temp == 0 else seed_for(a.seed, i, 0), stream=True)
                            for i in pr]
+                since = len(log_lines(a.server_log))
                 rr, wall = run_parallel(fns)
+                lanes = server_lanes(a.server_log, since)
+                sampled = kind != "greedy"
+                matched = []
                 for j, (i, r) in enumerate(zip(pr, rr)):
                     if kind == "mixed_min_p":
                         ref = (rs if j == 0 else r0).get(i)
                     else:
                         ref = (rg if temp == 0 else rs).get(i)
-                    if "error" not in r and ref is not None:
+                    lane = lanes.get(seed_for(a.seed, i, 0)) if sampled else None
+                    r["lane"] = lane
+                    if "error" not in r and sampled and lane == 1 and a.lane1_schedule_dependent:
+                        r["ref_match"] = None  # draws follow the partner's timing (ref_gens): completion only
+                        r["compared"] = "no: lane 1 (schedule-dependent draws)"
+                    elif "error" not in r and ref is not None:
                         r["ref_match"], r["ref_label"] = match_ref(r["ids"], ref, n_of[i])
-                    ok_all &= "error" not in r and r.get("ref_match", True)
+                        matched.append(r["ref_match"])
+                        if lane is None and sampled and a.lane1_schedule_dependent:  # judged per pair below
+                            r["compared"] = "lane unknown"
+                    ok_all &= "error" not in r
+                    if r.get("compared") != "lane unknown":
+                        ok_all &= r.get("ref_match") is not False
                     items[i] = {k: v for k, v in r.items() if k != "ids"}
+                if sampled and a.lane1_schedule_dependent and any(rr_.get("compared") == "lane unknown" for rr_ in rr):
+                    ok_all &= any(matched)  # without lanes: the pair's lane-0 member must match
                 agg_tok += sum(r.get("tokens", 0) for r in rr)
                 agg_s += wall
                 print("pair", kind, pr, [items[i] for i in pr], round(wall, 2), flush=True)

@@ -38,6 +38,48 @@ constexpr uint32_t SP = RESID_SP;  // S parts (one stream only): gathered partia
 #define RESID_Z 0
 #endif
 constexpr bool has_z = RESID_Z != 0;  // a write's replicated term z [1, 1, rows, D] fp32 (N18)
+#ifndef RESID_ROWS
+#define RESID_ROWS 16
+#endif
+#ifndef RESID_Y_RM
+#define RESID_Y_RM 0
+#endif
+#ifndef RESID_S_RM
+#define RESID_S_RM 0
+#endif
+// N39 AR rows: y parts / S parts as row-major fp32 [P, 1, rows, D] (page p * rows + r = row r of part p): rows r < rows
+// go to faces 0 / 1 row r of the tile slot, the padding rows (faces 0 / 1 rows >= rows, faces 2 / 3) are zeros.
+constexpr bool y_rm = RESID_Y_RM != 0;
+constexpr bool s_rm = RESID_S_RM != 0;
+constexpr uint32_t live_rows = RESID_ROWS;
+static_assert(!(y_rm || s_rm) || (live_rows >= 1 && live_rows <= 16), "rows parts: live rows inside the top faces");
+
+inline void zero_l1(uint32_t dst, uint32_t bytes) {
+    const uint64_t z = get_noc_addr(MEM_ZEROS_BASE);
+    while (bytes > 0) {
+        const uint32_t n = bytes < MEM_ZEROS_SIZE ? bytes : MEM_ZEROS_SIZE;
+        noc_async_read(z, dst, n);
+        dst += n;
+        bytes -= n;
+    }
+}
+
+// fp32 tile slot dst <- hidden tile `col` (32 columns) of rows part `part` of a row-major [P, 1, live_rows, D] tensor
+template <typename Acc>
+inline void read_rows_tile(const Acc& A, uint32_t part, uint32_t col, uint32_t dst) {
+    constexpr uint32_t row_bytes = 64, face = 1024;
+    for (uint32_t r = 0; r < live_rows; ++r) {
+        for (uint32_t f = 0; f < 2; ++f) {
+            noc_async_read(A.get_noc_addr(part * live_rows + r, col * 2 * row_bytes + f * row_bytes),
+                           dst + f * face + r * row_bytes, row_bytes);
+        }
+    }
+    if constexpr (live_rows < 16) {
+        zero_l1(dst + live_rows * row_bytes, (16 - live_rows) * row_bytes);
+        zero_l1(dst + face + live_rows * row_bytes, (16 - live_rows) * row_bytes);
+    }
+    zero_l1(dst + 2 * face, 2 * face);
+}
 }  // namespace
 
 void kernel_main() {
@@ -66,7 +108,11 @@ void kernel_main() {
     const uint32_t ls = CircularBuffer(cb_s).get_write_ptr();
     for (uint32_t s = 0; s < NS * SP; ++s) {
         for (uint32_t k = 0; k < K; ++k) {
-            noc_async_read(S.get_noc_addr(s * DT + k0 + k), ls + (s * K + k) * fp32_tile_bytes, fp32_tile_bytes);
+            if constexpr (s_rm) {
+                read_rows_tile(S, s, k0 + k, ls + (s * K + k) * fp32_tile_bytes);
+            } else {
+                noc_async_read(S.get_noc_addr(s * DT + k0 + k), ls + (s * K + k) * fp32_tile_bytes, fp32_tile_bytes);
+            }
         }
     }
     if constexpr (do_write) {
@@ -74,7 +120,11 @@ void kernel_main() {
         const uint32_t ly = CircularBuffer(cb_y).get_write_ptr();
         for (uint32_t p = 0; p < YP; ++p) {
             for (uint32_t k = 0; k < K; ++k) {
-                noc_async_read(Y.get_noc_addr(p * DT + k0 + k), ly + (p * K + k) * y_bytes, y_bytes);
+                if constexpr (y_rm) {
+                    read_rows_tile(Y, p, k0 + k, ly + (p * K + k) * y_bytes);
+                } else {
+                    noc_async_read(Y.get_noc_addr(p * DT + k0 + k), ly + (p * K + k) * y_bytes, y_bytes);
+                }
             }
         }
         if constexpr (has_z) {

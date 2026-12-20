@@ -7,7 +7,8 @@
     read r: bf16( rms( bf16( sum_s f_s S'_s ) ) * norm_w_r )               (ops.read; 0..2 reads)
 
 S fp32 [1, 3, rows, D] with rows <= 16 (one tile row: decode / verify rows 1..8, B=2 included); y fp32 or bf16
-[1, 1, rows, D] or the all-gathered TP partials [tp, 1, rows, D] (summed in card order: ops.all_reduce's sum); norm weights fp32 [1, 1, 32, D] with the weight replicated on every row (`replicate_rows`). The
+[1, 1, rows, D] or the all-gathered TP partials [tp, 1, rows, D] (summed in card order: ops.all_reduce's sum; TILE, or
+N39's row-major live rows, tt/fused/ar_rows); norm weights fp32 [1, 1, 32, D] with the weight replicated on every row (`replicate_rows`). The
 scalars (ret, w, f) are host floats (the model's static connection factors). N cores split the hidden; the RMS
 statistic sums every core's partial (exchanged through L1 with semaphores), in core order on every core.
 """
@@ -115,6 +116,10 @@ def run(S, *, y=None, ret=None, wr=None, reads=(), cores: int | None = None, sha
         return run_rows(S, y=y, ret=ret, wr=wr, reads=reads, cores=cores)
     NS = sh[1]
     SP = sh[0]
+    s_rm = S.layout == ttnn.ROW_MAJOR_LAYOUT  # N39: gathered row-major parts (tt/fused/ar_rows)
+    if s_rm:
+        assert NS == 1 and SP > 1 and S.dtype == FP32 and y is None, (sh, S.dtype)
+        sh = (SP, 1, 32, sh[3])
     assert NS in (1, 3) and sh[2] == 32 and rows <= MAX_ROWS, sh
     assert SP == 1 or NS == 1 and y is None, "S parts: a one-stream read"
     assert NS == 3 or y is None, "one stream: reads only"
@@ -130,6 +135,8 @@ def run(S, *, y=None, ret=None, wr=None, reads=(), cores: int | None = None, sha
     crs = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cs])
     noc = noc_coords(mesh)
     y_dtype = y.dtype if write else FP32
+    y_rm = write and y.layout == ttnn.ROW_MAJOR_LAYOUT  # N39: gathered row-major parts (tt/fused/ar_rows)
+    assert not y_rm or y_dtype == FP32, y_dtype
     YP = int(tuple(y.shape)[0]) if write else 1  # gathered TP partials (ops.all_gather_parts): summed in order
     assert not write or tuple(y.shape)[1:] == (1, rows, D), (tuple(y.shape), rows, D)
     y_t = y if write else S
@@ -179,6 +186,10 @@ def run(S, *, y=None, ret=None, wr=None, reads=(), cores: int | None = None, sha
     defs = [("RESID_NS", str(NS)), ("RESID_YP", str(YP)), ("RESID_ROWS", str(rows))]  # N17: row-invariant sums
     if SP > 1:
         defs.append(("RESID_SP", str(SP)))
+    if s_rm:
+        defs.append(("RESID_S_RM", "1"))
+    if y_rm:
+        defs.append(("RESID_Y_RM", "1"))
     if z is not None:
         defs += [("RESID_Z", "1"), ("RESID_ZS", f"{f32bits(zs):#x}u")]
     reader = fp.reader_kernel(READER, crs, r_cta, r_rt, defines=defs)
@@ -260,6 +271,8 @@ def run_rows(S, *, y=None, ret=None, wr=None, reads=(), cores: int | None = None
     nr = len(reads)
     assert (write or nr > 0) and nr <= 2
     y_dtype = y.dtype if write else FP32
+    y_rm = write and y.layout == ttnn.ROW_MAJOR_LAYOUT  # N39: gathered row-major parts (tt/fused/ar_rows)
+    assert not y_rm or y_dtype == FP32, y_dtype
     YP = int(tuple(y.shape)[0]) if write else 1
     if write:
         assert tuple(y.padded_shape)[1:] == (1, Tp, D), (tuple(y.padded_shape), Tp, D)

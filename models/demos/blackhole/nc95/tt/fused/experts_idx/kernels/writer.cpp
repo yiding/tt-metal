@@ -28,6 +28,10 @@ constexpr uint32_t Q = get_compile_time_arg_val(4);
 constexpr uint32_t CT = get_compile_time_arg_val(5);
 constexpr uint32_t fp32_face_bytes = 1024, fp32_row_bytes = 64;
 static_assert(T >= 1 && T <= 16, "output rows inside the top faces");
+#ifndef XIDX_OUT_RM
+#define XIDX_OUT_RM 0
+#endif
+constexpr bool out_rm = XIDX_OUT_RM != 0;  // N39: output as row-major fp32 [1, 1, T, L] live rows (page = row)
 }  // namespace
 
 void kernel_main() {
@@ -48,7 +52,7 @@ void kernel_main() {
 
     // the owner's zero source for the output padding rows (filled while the experts run)
     uint32_t zero_l1 = 0;
-    if (q == 0) {
+    if (!out_rm && q == 0) {
         CircularBuffer(cb_zero).reserve_back(1);
         zero_l1 = CircularBuffer(cb_zero).get_write_ptr();
         CoreLocalMem<volatile uint32_t> z(zero_l1);
@@ -149,6 +153,14 @@ void kernel_main() {
     if (q == 0) {
         CircularBuffer(cb_out).wait_front(1);
         const uint32_t src = CircularBuffer(cb_out).get_read_ptr();
+        if constexpr (out_rm) {  // row t: column tile m's 32 values at byte m * 128 of page t
+            for (uint32_t t = 0; t < T; ++t) {
+                for (uint32_t f = 0; f < 2; ++f) {
+                    noc_async_write(src + f * fp32_face_bytes + t * fp32_row_bytes,
+                                    OUT.get_noc_addr(t, m * 2 * fp32_row_bytes + f * fp32_row_bytes), fp32_row_bytes);
+                }
+            }
+        } else {
         for (uint32_t f = 0; f < 2; ++f) {  // faces 0-1: rows 0..T-1 live, rows T..15 zero
             noc_async_write(src + f * fp32_face_bytes, OUT.get_noc_addr(m, f * fp32_face_bytes), T * fp32_row_bytes);
             if constexpr (T < 16) {
@@ -157,6 +169,7 @@ void kernel_main() {
             }
         }
         noc_async_write(zero_l1, OUT.get_noc_addr(m, 2 * fp32_face_bytes), 2 * fp32_face_bytes);  // faces 2-3
+        }
         noc_async_write_barrier();
         CircularBuffer(cb_out).pop_front(1);
     } else {

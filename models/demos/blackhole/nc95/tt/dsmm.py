@@ -157,9 +157,10 @@ def shard_x(x, plan: Plan):
     return ttnn.to_memory_config(x, plan.activation_memory_config())
 
 
-def linear(x, w, plan: Plan, *, dtype, ck, xs=None):
+def linear(x, w, plan: Plan, *, dtype, ck, xs=None, rows=False):
     """x bf16 [1, 1, T, K] DRAM interleaved (T <= 32) -> [1, 1, T, N] DRAM interleaved. xs: x already in the plan's
-    activation shard (shared by two linears of the same input)."""
+    activation shard (shared by two linears of the same input). rows (N39, fp32, T <= 16): the output as row-major
+    live rows (tt/fused/ar_rows.unshard in place of the to_memory_config unshard) for an all-reduce."""
     own = xs is None
     if own:
         xs = shard_x(x, plan)
@@ -167,6 +168,13 @@ def linear(x, w, plan: Plan, *, dtype, ck, xs=None):
                     dtype=dtype, compute_kernel_config=ck)
     if own:
         ttnn.deallocate(xs)
+    if rows:
+        from models.demos.blackhole.nc95.tt.fused import ar_rows
+
+        assert dtype == ttnn.float32 and int(tuple(y.shape)[-1]) == plan.n, (dtype, tuple(y.shape), plan.n)
+        out = ar_rows.unshard(y)
+        ttnn.deallocate(y)
+        return out
     out = ttnn.to_memory_config(y, DRAM)
     ttnn.deallocate(y)
     if int(tuple(out.shape)[-1]) != plan.n:

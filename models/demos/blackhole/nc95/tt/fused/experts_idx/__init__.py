@@ -49,7 +49,8 @@ def f32bits(v: float) -> int:
 
 
 def run(lat, ids, ws, w1, w2, k: int, clamp: float, q_split: int | None = None, na_cols: int | None = None,
-        fidelity: str | None = None, dedup: int | None = None):
+        fidelity: str | None = None, dedup: int | None = None, rows_out: bool = False):
+    """rows_out (N39): the output as row-major fp32 [1, 1, T, L] live rows (an all-reduce input, tt/fused/ar_rows)."""
     from models.demos.blackhole.nc95.tt.fused import xlayout as XL
 
     banked = isinstance(w1, XL.Banked)
@@ -73,7 +74,7 @@ def run(lat, ids, ws, w1, w2, k: int, clamp: float, q_split: int | None = None, 
     WST = (S + 31) // 32
     cs = resid.cores_for(mesh, N)
     noc = resid.noc_coords(mesh)
-    out = fp.allocate([1, 1, T, L], FP32, ttnn.TILE_LAYOUT, mesh)
+    out = fp.allocate([1, 1, T, L], FP32, ttnn.ROW_MAJOR_LAYOUT if rows_out else ttnn.TILE_LAYOUT, mesh)
     crs = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cs])
     ids_bytes = (2 * S + 63) // 64 * 64
     lat_face = (T + 1) // 2 * 64
@@ -103,7 +104,7 @@ def run(lat, ids, ws, w1, w2, k: int, clamp: float, q_split: int | None = None, 
     assert NA <= NB
     reader = fp.reader_kernel(READER, crs, r_cta, r_rt, named=[("banked", int(banked)),
                                                               ("dedup", int(DEDUP if dedup is None else dedup))])
-    writer = fp.writer_kernel(WRITER, crs, w_cta, w_rt)
+    writer = fp.writer_kernel(WRITER, crs, w_cta, w_rt, defines=[("XIDX_OUT_RM", "1")] if rows_out else ())
     fid = getattr(ttnn.MathFidelity, fidelity or FIDELITY)
     compute = fp.compute_kernel(COMPUTE, crs, c_cta, c_rt, fp32_dest=True, unpack_to_dest_fp32=(8, 9, 11), fidelity=fid)
     tb = fp.TILE_BYTES

@@ -20,6 +20,7 @@ import os
 import torch
 import ttnn
 
+from models.demos.blackhole.nc95.tt.fused import ar_rows
 from models.demos.blackhole.nc95.tt.ops import DRAM, Ops
 from models.demos.blackhole.nc95.tt.runtime import card_tensors
 
@@ -252,8 +253,9 @@ class MoELayer:
         w = ttnn.multiply(w, valid)  # [1, 1, S, 1]
         return self.experts_slots(lat, ids, w)
 
-    def experts_slots(self, lat, ids, w):
-        """experts_indexed after the slot glue: ids uint16 row-major [1, 1, 1, S] (local ids), w fp32 [1, 1, S, 1]."""
+    def experts_slots(self, lat, ids, w, rows=False):
+        """experts_indexed after the slot glue: ids uint16 row-major [1, 1, 1, S] (local ids), w fp32 [1, 1, S, 1].
+        rows (N39): row-major fp32 live rows when the fused experts program runs (else TILE)."""
         ops = self.ops
         c = int(tuple(lat.shape)[-2])
         k, H, L = self.k, self.d.expert_hidden, self.d.latent
@@ -265,7 +267,7 @@ class MoELayer:
         if EXPERTS_FUSED and c <= 8:
             from models.demos.blackhole.nc95.tt.fused import experts_idx
 
-            return experts_idx.run(lat, ids, w, self.w1, self.w2, k, self.d.relu2_clamp)
+            return experts_idx.run(lat, ids, w, self.w1, self.w2, k, self.d.relu2_clamp, rows_out=rows)
         if self.banked:  # 9..16 rows: experts_idx on 8-row pieces (each row only reads its own k slots)
             from models.demos.blackhole.nc95.tt.fused import experts_idx
 
@@ -450,7 +452,7 @@ class MoELayer:
                         ttnn.deallocate(self._xsh)
                     self._xsh = None
                 fold = AR_FOLD and SMALL_FUSED and ops.tp > 1  # the latent norm sums the gathered parts
-                acc = ops.all_reduce(self.experts_slots(lat, ids, w), parts=fold)
+                acc = ops.all_reduce(self.experts_slots(lat, ids, w, rows=fold and ar_rows.admit(T, ops.tp)), parts=fold)
                 return self._tail(acc, xf, routing, return_routing, parts)
             routing, idx = self.route(xs, want_idx=True)
             lat = ops.linear(xs, self.down)
@@ -489,8 +491,9 @@ class MoELayer:
             acc = ops.f32(ops.bf16(acc))  # reference rounding point r(acc) before the latent norm
             routed = ops.linear(ops.rms(acc, self.lnorm), self.up, dtype=ttnn.float32)  # replicated
         sh = _relu2_bf16(ops, ops.linear(xf, self.sw1), self.d.relu2_clamp, self.sw2)
-        part = ops.linear(sh, self.sw2, dtype=ttnn.float32)
-        if ops.tp > 1 and parts and AR_FOLD and T <= FUSED_ROWS:
+        zfold = ops.tp > 1 and parts and AR_FOLD and T <= FUSED_ROWS
+        part = ops.linear_ar(sh, self.sw2, parts=zfold)  # N39: row-major live rows when gathered for the residual write
+        if zfold:
             from models.demos.blackhole.nc95.tt.fused import resid
 
             out = resid.ZParts(ops.all_reduce(part, parts=True), routed, 1.0 / ops.tp)  # summed in the residual write
@@ -510,4 +513,4 @@ class DenseFFN:
     def __call__(self, xf, parts=False):
         ops = self.ops
         h = _relu2_bf16(ops, ops.linear(xf, self.w1), self.d.relu2_clamp, self.w2)
-        return ops.all_reduce(ops.linear(h, self.w2, dtype=ttnn.float32), parts=parts)
+        return ops.all_reduce(ops.linear_ar(h, self.w2, parts=parts), parts=parts)

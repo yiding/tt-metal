@@ -479,7 +479,7 @@ class DSALayer:
         q, k, v, qi, ki, wts = self.project(x)
         if isinstance(pos, LanePos):  # N13 lanes: one projection for every lane's rows, cache write + attention per lane
             o = self.lanes_attend(q, k, v, qi, ki, wts, st, pos)
-            out = ops.linear(o, self.wo, dtype=ttnn.float32)
+            out = ops.linear_ar(o, self.wo, parts=parts)
             return ops.all_reduce(out, parts=parts)
         self.write_cache(st, pos, k, v, ki)
         if isinstance(pos, DevPos) and SELECT and pos.Sp > self.topk and pos.pos_f is not None:
@@ -497,7 +497,7 @@ class DSALayer:
                 Sp = dense_keys(pos + c1, self.smax(st))
                 outs.append(self.attend(sl(q), sl(qi), sl(wts), st, Sp, masks.causal(pos + c0, c1 - c0, Sp), pos + c1 > self.topk))
             o = outs[0] if len(outs) == 1 else ttnn.concat(outs, dim=2)
-        out = ops.linear(o, self.wo, dtype=ttnn.float32)
+        out = ops.linear_ar(o, self.wo, parts=parts)
         return ops.all_reduce(out, parts=parts)
 
 

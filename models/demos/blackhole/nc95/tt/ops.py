@@ -77,11 +77,13 @@ class Ops:
         return x if x.dtype == ttnn.float32 else ttnn.typecast(x, ttnn.float32)
 
     # ------------------------------------------------------------------------------------------- linear
-    def linear(self, x, w, dtype=ttnn.bfloat16, ck=None, xs=None):
+    def linear(self, x, w, dtype=ttnn.bfloat16, ck=None, xs=None, rows=False):
         """x @ w. A weight relaid DRAM-sharded (tt/dsmm.py) runs the DRAM-sharded program for T <= 32 rows (xs: x
-        already in its activation shard, from ds_shard) and an interleaved copy of the weight for longer inputs."""
+        already in its activation shard, from ds_shard) and an interleaved copy of the weight for longer inputs.
+        rows (N39, via linear_ar only): the DS output unsharded as row-major fp32 live rows (tt/fused/ar_rows)."""
         plan = self.ds.plan(w)
         if plan is None:
+            assert not rows
             from models.demos.blackhole.nc95.tt import mmcfg
 
             xb = self.bf16(x)
@@ -94,11 +96,22 @@ class Ops:
                 own = self.ds_take(x, plan)
                 if own is not None:
                     try:
-                        return dsmm.linear(x, w, plan, dtype=dtype, ck=ck or self.mm_ck, xs=own)
+                        return dsmm.linear(x, w, plan, dtype=dtype, ck=ck or self.mm_ck, xs=own, rows=rows)
                     finally:
                         ttnn.deallocate(own)
-            return dsmm.linear(self.bf16(x), w, plan, dtype=dtype, ck=ck or self.mm_ck, xs=xs)
+            return dsmm.linear(self.bf16(x), w, plan, dtype=dtype, ck=ck or self.mm_ck, xs=xs, rows=rows)
+        assert not rows
         return dsmm.prefill_linear(self.bf16(x), w, dtype=dtype, ck=ck or self.mm_ck)
+
+    def linear_ar(self, x, w, parts=False):
+        """fp32 x @ w, the TP partial of an all-reduce. parts (the gathered parts go to resid.run) and N39's rows form
+        admitted (tt/fused/ar_rows: TP > 1, T <= 16, a DRAM-sharded weight): row-major live rows, else TILE. The input
+        side is linear's (N29: a producer-written activation shard is taken), only the output unshard differs."""
+        from models.demos.blackhole.nc95.tt.fused import ar_rows
+
+        T = int(tuple(x.shape)[-2])
+        rows = bool(parts) and self.ds.plan(w) is not None and ar_rows.admit(T, self.tp)
+        return self.linear(x, w, dtype=ttnn.float32, rows=rows)
 
     def ds_shard(self, x, *ws):
         """x in the activation shard every one of ws (DRAM-sharded weights of the same K) reads, or None (one of them
@@ -157,6 +170,9 @@ class Ops:
         """Exact fp32 sum over the TP cards of a [1, 1, T, N] partial (all-gather on dim 0 + local sum). parts=True
         stops after the all-gather: [tp, 1, T, N] for a consumer that sums the parts itself in card order (the fused
         residual write, N6a)."""
+        if x.layout == ttnn.ROW_MAJOR_LAYOUT:  # N39 rows form (tt/fused/ar_rows): parts only, no row padding
+            assert parts and self.tp > 1 and x.dtype == ttnn.float32, (parts, self.tp, x.dtype)
+            return self.cc.all_gather(x, dim=0, memory_config=DRAM)
         x = self.f32(x)
         if self.tp == 1:
             return x

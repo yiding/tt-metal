@@ -266,7 +266,7 @@ class GDPLayer:
         if xs is not None:
             ttnn.deallocate(xs)
         on = self.mix(P, db, st, verify, chunked, real=real, wo_shard=True)
-        out = ops.linear(on, self.wo, dtype=ttnn.float32)
+        out = ops.linear_ar(on, self.wo, parts=parts)
         ttnn.deallocate(on)
         return ops.all_reduce(out, parts=parts)
 

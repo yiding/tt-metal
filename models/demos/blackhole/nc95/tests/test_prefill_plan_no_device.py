@@ -121,3 +121,27 @@ def test_small_contexts_take_only_the_forms_that_fit() -> None:
     m = FakeModel(5000)
     plan = M.plan_prefill(5000, 8192, m.cache_rows())
     assert sum(n for _, n, _ in plan) == 5000 and plan[-1][2] == 32
+
+
+@pytest.mark.parametrize(
+    "largest_res_mb,largest_rel_mb,P,evicts",
+    [
+        (887.5, 887.5, 261632, True),  # qD 262k: the table's hole does not border the largest block (no budget gain)
+        (729.2, 837.5, 130000, True),  # 2x131k
+        (1682.7, 2488.1, 130000, False),  # 1x131k: the pass fits resident
+        (3057.8, 3863.1, 32000, False),  # 32k
+        (887.5, 887.5, 1000, False),  # a short prompt (one small form) never evicts
+    ],
+)
+def test_fixed_segment_evicts_by_resident_largest(monkeypatch, largest_res_mb, largest_rel_mb, P, evicts):
+    """(N33) fixed segment: the table is released iff the pass's estimated peak exceeds the largest free block with the
+    table resident, whatever the release does to the largest block (qD d_o262k OOM: gain 0, no eviction)."""
+    from models.demos.blackhole.nc95.tt import model as M
+
+    monkeypatch.setattr(M, "EMB_EVICT", True)
+    monkeypatch.setattr(M, "EMB_EVICT_FORCE", False)
+    monkeypatch.setattr(M, "PREFILL_SEG_AUTO", False)
+    m = M.NC95Device.__new__(M.NC95Device)
+    m.emb_dev = SimpleNamespace(resident=True)
+    m._budget_mb = (M.PREFILL_SEG_FRAC * largest_res_mb, M.PREFILL_SEG_FRAC * largest_rel_mb)
+    assert m._prefill_evicts(P, 8192) is evicts

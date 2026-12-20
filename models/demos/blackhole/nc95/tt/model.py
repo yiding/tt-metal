@@ -395,14 +395,21 @@ class NC95Device:
             print(f"nc95: embedding evict {rec}", flush=True)
 
     def _prefill_evicts(self, P: int, seg: int) -> bool:
-        """(N33) release the device table for this prefill iff the prompt's own worst-case need (rows min(P, seg),
-        P keys) is over the resident budget and releasing raises the budget (both from _budgets)."""
+        """(N33) release the device table for this prefill iff the prompt's own worst-case need (rows min(P, seg)) is
+        over the largest free block with the table resident (fixed segment), or (NC95_PREFILL_SEG=auto) over the
+        resident budget while releasing raises the budget (both from _budgets)."""
         emb = getattr(self, "emb_dev", None)
         if not EMB_EVICT or emb is None or not emb.resident:
             return False
         if EMB_EVICT_FORCE:
             return True
         rb, eb = self._budgets()
+        if not PREFILL_SEG_AUTO:
+            # N33 fixed segment: the open's fit proof (fit check (a)) is the form-seg warm with the table released, so
+            # a prefill runs with the table resident only when its estimated peak fits in the largest free block with
+            # the table resident. Not the budget gain of the auto rule below: the table's hole need not border the
+            # largest block (qD 262k: gain 0 -> no eviction -> OOM in the first pass), yet the pass uses both.
+            return prefill_need_mb(min(P, seg)) > rb / PREFILL_SEG_FRAC
         return eb > rb and prefill_need_mb(min(P, seg), P) > rb
 
     def _budgets(self):

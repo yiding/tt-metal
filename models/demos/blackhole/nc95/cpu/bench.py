@@ -93,11 +93,16 @@ def spin(ns):
         pass
 
 
-def nc95_engine(args, threads):
+def nc95_engine(args, threads, unit_major=False):
     real = args.real_layers
-    resolver = lambda v: layer_files(NC95_CACHE, real[v % len(real)])  # noqa: E731
+    if unit_major:
+        from models.demos.blackhole.nc95.cpu.cpu_cache import cpu_layer_files, default_dir
+
+        resolver = lambda v: cpu_layer_files(default_dir(NC95_CACHE), real[v % len(real)])  # noqa: E731
+    else:
+        resolver = lambda v: layer_files(NC95_CACHE, real[v % len(real)])  # noqa: E731
     return Nc95CpuMoE(None, layers=range(args.virtual_layers), threads=threads, resolver=resolver,
-                      share_mappings=False, spin_us=args.spin_us)
+                      share_mappings=False, spin_us=args.spin_us, unit_major=unit_major)
 
 
 def q38_engine(args, threads):
@@ -152,6 +157,8 @@ def main():
     p.add_argument("--real-layers", nargs="+", default=["L5", "L30", "L57"])
     p.add_argument("--q38-real-layers", type=int, nargs="+", default=[0, 20, 40])
     p.add_argument("--q38fn", action="store_true", help="ABAB against q38fn's Qwen38CpuMoE")
+    p.add_argument("--layouts", nargs="+", default=["unit"], choices=["unit", "device"],
+                   help="nc95 weight layouts to time: unit = the CPU cache (cpu_cache.py), device = the device cache")
     p.add_argument("--items", type=int, default=40)
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--units", type=int, nargs=5, default=None, help="nc95 set_units (fine_max fw1 fw2 cw1 cw2)")
@@ -175,11 +182,12 @@ def main():
     gap = int(args.gap_us * 1e3)
 
     t0 = time.time()
-    nc = nc95_engine(args, threads)
+    engines = {f"nc95_{lay}": nc95_engine(args, threads, lay == "unit") for lay in args.layouts}
+    nc = next(iter(engines.values()))
     q38 = q38_engine(args, threads) if args.q38fn else None
     meta["setup_s"] = round(time.time() - t0, 1)
     if args.units:
-        nc.set_units(*args.units)
+        nc.set_units(*args.units)  # process-wide knobs
     if args.spans:
         nc.set_spans(*args.spans)
     if args.prefetch is not None:
@@ -206,7 +214,7 @@ def main():
                 calls = calls_for(R, M, args.calls)
                 if calls is None:
                     continue
-                time_nc95(nc, calls[:10], gap, lat)  # warm
+                time_nc95(nc, calls[:10], gap, lat)  # warm (first --layouts engine)
                 row = {}
                 for b in range(args.blocks):
                     for cfg in configs:
@@ -225,31 +233,39 @@ def main():
                 if calls is None:
                     print(f"R{R} M{M}: infeasible (distinct experts < M)", flush=True)
                     continue
-                time_nc95(nc, calls[:10], gap, lat)
+                for e in engines.values():
+                    time_nc95(e, calls[:10], gap, lat)
                 if q38 is not None:
                     time_q38(q38, calls[:10], gap, hidden)
-                a, b = [], []
-                for _ in range(args.blocks):
-                    a += time_nc95(nc, calls, gap, lat)
+                t = {k: [] for k in engines}
+                b = []
+                for _ in range(args.blocks):  # ABAB(C): every engine once per block, same calls
+                    for k, e in engines.items():
+                        t[k] += time_nc95(e, calls, gap, lat)
                     if q38 is not None:
                         b += time_q38(q38, calls, gap, hidden)
                 pairs = sum(int(c[3].sum()) for c in calls) / len(calls)
-                r = {"nc95": stats(a), "pairs": pairs, "load": loadavg()}
-                line = f"R{R:2d} M{M:2d} pairs {pairs:5.1f} | nc95 med {r['nc95']['median_us']:7.1f} p90 {r['nc95']['p90_us']:7.1f}"
-                if M:
-                    r["nc95"]["GBps"] = M * NC95_EXPERT_BYTES / (r["nc95"]["median_us"] * 1e3)
-                    line += f" ({r['nc95']['GBps']:5.1f} GB/s)"
+                r = {"pairs": pairs, "load": loadavg()}
+                line = f"R{R:2d} M{M:2d} pairs {pairs:5.1f}"
+                for k in engines:
+                    r[k] = stats(t[k])
+                    line += f" | {k} med {r[k]['median_us']:7.1f} p90 {r[k]['p90_us']:7.1f}"
+                    if M:
+                        r[k]["GBps"] = M * NC95_EXPERT_BYTES / (r[k]["median_us"] * 1e3)
+                        line += f" ({r[k]['GBps']:5.1f} GB/s)"
                 if q38 is not None:
                     r["q38fn"] = stats(b)
-                    r["ratio_median"] = r["nc95"]["median_us"] / r["q38fn"]["median_us"]
-                    line += (f" | q38fn med {r['q38fn']['median_us']:7.1f} p90 {r['q38fn']['p90_us']:7.1f}"
-                             f" | ratio {r['ratio_median']:.2f}")
+                    line += f" | q38fn med {r['q38fn']['median_us']:7.1f} p90 {r['q38fn']['p90_us']:7.1f}"
+                    for k in engines:
+                        r[f"ratio_{k}"] = r[k]["median_us"] / r["q38fn"]["median_us"]
+                        line += f" | {k}/q38 {r[f'ratio_{k}']:.2f}"
                 results[f"R{R}_M{M}"] = r
                 print(line + f" | load {r['load']}", flush=True)
     meta["load_after"] = loadavg()
     meta["wall_s"] = round(time.time() - t0, 1)
     print(json.dumps({"load_after": meta["load_after"], "wall_s": meta["wall_s"]}), flush=True)
-    nc.close()
+    for e in engines.values():
+        e.close()
     if q38 is not None:
         q38.close()
     if args.json:

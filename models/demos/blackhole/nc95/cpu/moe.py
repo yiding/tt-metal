@@ -81,6 +81,8 @@ def _lib() -> ctypes.CDLL:
         lib.nc95_set_units.argtypes = [i, i, i, i, i]
         lib.nc95_default_units.argtypes = [vp]
         lib.nc95_set_spans.argtypes = [i, i]
+        lib.nc95_set_layer_layout.argtypes = [vp, i, i]
+        lib.nc95_set_layer_layout.restype = i
         lib.nc95_max_rows.restype = i
         lib.nc95_expert_bytes.restype = u64
         if lib.nc95_default_caller_idle_rows() != DEFAULT_CALLER_IDLE_ROWS:
@@ -167,6 +169,8 @@ class Nc95CpuMoE:
         populate: prefault the mapped expert tiles (MADV_POPULATE_READ; reads them into the page cache).
         resolver: ``layer -> (w1 path, w2 path)``, overriding ``layer_files``.
         share_mappings: map each file once (default). False maps it once per layer key (benchmarks: virtual layers).
+        unit_major: read the CPU cache (``cpu_cache.py``: the same bytes, each kernel unit's tiles contiguous; N37:
+            ~16 % faster per call than the device cache's TILE order) from ``cache_dir`` instead of the device cache.
     """
 
     def __init__(
@@ -180,6 +184,7 @@ class Nc95CpuMoE:
         populate: bool = True,
         resolver: Callable[[object], tuple[Path, Path]] | None = None,
         share_mappings: bool = True,
+        unit_major: bool = False,
     ):
         self._lib = _lib()
         self.layers = tuple(layers)
@@ -188,19 +193,31 @@ class Nc95CpuMoE:
         self._create(threads, pin, spin_us)
         self._slot = {layer: i for i, layer in enumerate(self.layers)}
         self._maps: dict[object, tuple[int, int]] = {}
-        resolve = resolver or (lambda layer: layer_files(cache_dir, layer))
+        if unit_major:
+            from models.demos.blackhole.nc95.cpu.cpu_cache import cpu_layer_files
+
+            resolve = resolver or (lambda layer: cpu_layer_files(cache_dir, layer))
+        else:
+            resolve = resolver or (lambda layer: layer_files(cache_dir, layer))
         try:
             regions = []
             for layer in self.layers:
                 w1p, w2p = resolve(layer)
                 ptrs = {}
                 for kind, path in (("w1", w1p), ("w2", w2p)):
-                    offsets = expert_shards(path, kind)
+                    if unit_major:  # raw [512][EXPERT_BYTES] (cpu_cache.py)
+                        if Path(path).stat().st_size != NUM_EXPERTS * EXPERT_BYTES:
+                            raise CacheFormatError(f"{path}: not a {NUM_EXPERTS}-expert unit-major file")
+                        offsets = [0, CARD_EXPERTS * EXPERT_BYTES]
+                    else:
+                        offsets = expert_shards(path, kind)
                     base, size = self._map(path, layer if not share_mappings else None)
                     ptrs[kind] = [base + offsets[e // CARD_EXPERTS] + (e % CARD_EXPERTS) * EXPERT_BYTES
                                   for e in range(NUM_EXPERTS)]
                     regions += [(base + off, CARD_EXPERTS * EXPERT_BYTES) for off in offsets]
                 self._set_layer(self._slot[layer], ptrs["w1"], ptrs["w2"])
+                if unit_major and self._lib.nc95_set_layer_layout(self._handle, self._slot[layer], 1):
+                    raise RuntimeError(self._lib.nc95_last_error().decode())
             if populate:
                 self._populate(regions)
         except BaseException:
@@ -308,6 +325,13 @@ class Nc95CpuMoE:
         """Most column groups read as one contiguous run per k tile inside a unit (w1 1/2, w2 1/2/3/6; defaults 1 / 1).
         Process-wide; bitwise the same for any setting."""
         self._lib.nc95_set_spans(int(w1_span), int(w2_span))
+
+    def set_layer_layout(self, layer, layout: int) -> None:
+        """Tile order of ``layer``'s expert pointers: 0 = the device cache's row-major TILE order (default), 1 =
+        unit-major (``reference.to_unit_major``: each kernel unit's tiles contiguous). Same bits either way."""
+        with self._lock:
+            if self._lib.nc95_set_layer_layout(self._live_handle(), self._slot[layer], int(layout)):
+                raise RuntimeError(self._lib.nc95_last_error().decode())
 
     def set_layer_mask(self, layer, experts: Iterable[int] | None) -> None:
         """q38fn M5 C1 layer mask: ``experts`` of ``layer`` are computed on the device; calls skip them."""

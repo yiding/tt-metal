@@ -418,6 +418,9 @@ struct LayerSlot {
     bool set = false;
     const uint8_t* w1[NUM_EXPERTS] = {};
     const uint8_t* w2[NUM_EXPERTS] = {};
+    // N37 layout: 0 = the device cache's row-major TILE order; 1 = unit-major (CPU copy): w1 group g's 24 x 4 tiles
+    // contiguous ([g][kt][4 tiles]), w2 (quarter q, group c)'s 32 x 4 tiles contiguous ([q][c][kt][4 tiles]).
+    int layout = 0;
     bool masked = false;  // q38fn M5 C1 layer mask: experts computed elsewhere (the device's cache slots)
     uint8_t cached[NUM_EXPERTS] = {};
 };
@@ -501,7 +504,11 @@ struct Engine {
     template <int S, int NR, typename XT>
     void w1_span_rows(const uint8_t* wb, int g, const XT* const* x, uint16_t* const* h) {
         alignas(64) __m512 total[4 * S][2][NR];
-        run_group<4 * S, jt_for<4 * S, NR>(), NR, XT>(wb + uint64_t(g) * 4 * TILE_BYTES, W1_ROW, LT, 0, x, total);
+        if (layer->layout == 1)
+            run_group<4 * S, jt_for<4 * S, NR>(), NR, XT>(wb + uint64_t(g) * LT * 4 * TILE_BYTES, 4 * TILE_BYTES, LT, 0, x,
+                                                         total);
+        else
+            run_group<4 * S, jt_for<4 * S, NR>(), NR, XT>(wb + uint64_t(g) * 4 * TILE_BYTES, W1_ROW, LT, 0, x, total);
         for (int r = 0; r < NR; ++r)
             for (int j = 0; j < 4 * S; ++j)
                 for (int hh = 0; hh < 2; ++hh) store_bf16x16(h[r] + (g * 4 + j) * 32 + 16 * hh, act16(total[j][hh][r]));
@@ -545,7 +552,7 @@ struct Engine {
             h[i] = hbuf + size_t(p0 + i) * HID;
         }
         const int block = std::clamp(g_row_block.load(std::memory_order_relaxed), 1, MAX_ROW_BLOCK);
-        const int span = std::min(w1w, g_w1_span.load(std::memory_order_relaxed));
+        const int span = layer->layout == 1 ? 1 : std::min(w1w, g_w1_span.load(std::memory_order_relaxed));
         for (int g = g0; g < g0 + w1w; g += span) {
             int done = 0;
             while (done < nr) {
@@ -566,8 +573,12 @@ struct Engine {
     template <int S, int NR>
     void w2_span_rows(const uint8_t* wb, int q, int c, const uint16_t* const* x, float* const* y) {
         alignas(64) __m512 total[4 * S][2][NR];
-        run_group<4 * S, jt_for<4 * S, NR>(), NR, uint16_t>(
-            wb + uint64_t(q) * KQ * W2_ROW + uint64_t(c) * 4 * TILE_BYTES, W2_ROW, KQ, q * KQ, x, total);
+        if (layer->layout == 1)
+            run_group<4 * S, jt_for<4 * S, NR>(), NR, uint16_t>(
+                wb + uint64_t(q * W2_GROUPS + c) * KQ * 4 * TILE_BYTES, 4 * TILE_BYTES, KQ, q * KQ, x, total);
+        else
+            run_group<4 * S, jt_for<4 * S, NR>(), NR, uint16_t>(
+                wb + uint64_t(q) * KQ * W2_ROW + uint64_t(c) * 4 * TILE_BYTES, W2_ROW, KQ, q * KQ, x, total);
         for (int r = 0; r < NR; ++r)
             for (int j = 0; j < 4 * S; ++j)
                 for (int hh = 0; hh < 2; ++hh) _mm512_storeu_ps(y[r] + (c * 4 + j) * 32 + 16 * hh, total[j][hh][r]);
@@ -612,7 +623,7 @@ struct Engine {
             y[i] = ybuf + (size_t(p0 + i) * QUARTERS + q) * LAT;
         }
         const int block = std::clamp(g_row_block.load(std::memory_order_relaxed), 1, MAX_ROW_BLOCK);
-        int span = std::min(w2w, g_w2_span.load(std::memory_order_relaxed));
+        int span = layer->layout == 1 ? 1 : std::min(w2w, g_w2_span.load(std::memory_order_relaxed));
         while (w2w % span) --span;
         for (int c = c0; c < c0 + w2w; c += span) {
             int done = 0;
@@ -931,6 +942,17 @@ int nc95_set_layer(void* h, int slot, const uint8_t* const* w1, const uint8_t* c
         s.w2[e] = w2[e];
     }
     s.set = true;
+    return 0;
+}
+
+// Tile order of a layer slot's expert pointers: 0 = device row-major TILE order (default), 1 = unit-major.
+int nc95_set_layer_layout(void* h, int slot, int layout) {
+    auto* eng = static_cast<Engine*>(h);
+    if (slot < 0 || size_t(slot) >= eng->layers.size() || (layout != 0 && layout != 1)) {
+        g_last_error = "layer slot or layout out of range";
+        return -1;
+    }
+    eng->layers[size_t(slot)].layout = layout;
     return 0;
 }
 

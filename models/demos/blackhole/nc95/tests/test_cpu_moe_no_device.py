@@ -264,6 +264,22 @@ def test_bitwise_across_threads_idle_caller_widths_blocking(syn):
             e.set_spans(1, 1)
 
 
+def test_unit_major_layout_is_bitwise_the_device_order(syn):
+    """layout 1 (cpu_cache.py's unit-major copy of the same tiles) computes the same bits as the device TILE order."""
+    um = [(ref.to_unit_major(syn.bufs[2 * i], "w1"), ref.to_unit_major(syn.bufs[2 * i + 1], "w2")) for i in range(syn.n)]
+    w1 = [um[e % syn.n][0].data_ptr() for e in range(512)]
+    w2 = [um[e % syn.n][1].data_ptr() for e in range(512)]
+    g = torch.Generator().manual_seed(13)
+    cases = _cases(g, [1, 3, 6, 12, 13, 40])
+    with syn.engine(threads=6) as a, Nc95CpuMoE.from_pointers([(w1, w2)], threads=6) as b:
+        b.set_layer_layout(0, 1)
+        assert all(torch.equal(x, y) for x, y in zip(_run(a, cases), _run(b, cases)))
+        for cfg in ((0, 1, 1, 8, 6), (512, 2, 3, 1, 1)):
+            b.set_units(*cfg)
+            assert all(torch.equal(x, y) for x, y in zip(_run(a, cases), _run(b, cases)))
+        b.set_units(*default_units())
+
+
 def test_rows_are_independent_of_the_call(syn, eng):
     """A row's result does not depend on the other rows of its call (so callers may split or merge rows)."""
     g = torch.Generator().manual_seed(8)
@@ -425,6 +441,26 @@ def real_inputs(ck, prefix, rows, seed):
     ids, wts = NC95.route(None, M, xs)
     lat = (xs @ ck.f32(prefix + "routed_expert_down_proj.weight").t()).to(torch.bfloat16)
     return lat, ids.to(torch.int32), wts.float()
+
+
+@needs_real
+def test_real_cpu_cache_is_bitwise_the_device_cache():
+    """The unit-major CPU cache (cpu_cache.py), where built, computes the device cache's bits."""
+    from models.demos.blackhole.nc95.cpu.cpu_cache import cpu_layer_files, default_dir
+
+    cache, ck = REAL
+    cdir = default_dir(cache)
+    layers = [l for l in ("L5", "L30", "L57") if cpu_layer_files(cdir, l)[0].exists()]
+    if not layers:
+        pytest.skip("no CPU cache layers built (python -m models.demos.blackhole.nc95.cpu.cpu_cache)")
+    g = torch.Generator().manual_seed(14)
+    with Nc95CpuMoE(cache, layers, threads=8, populate=False) as a, \
+            Nc95CpuMoE(cdir, layers, threads=8, populate=False, unit_major=True) as b:
+        for layer in layers:
+            for rows in (1, 3, 12):
+                lat = _lat(g, rows)
+                idx, w = _routing(g, rows)
+                assert torch.equal(a.routed(layer, lat, idx, w), b.routed(layer, lat, idx, w)), (layer, rows)
 
 
 @needs_real

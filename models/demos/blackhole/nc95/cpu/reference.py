@@ -144,3 +144,14 @@ def routed_dev_bf4_oracle(ck, prefix: str, lat, idx, w, miss=None) -> torch.Tens
         h = m.r(clamped_relu2(m.r(F.linear(xi, W1))))
         acc.index_add_(0, rows, wts[rows, slot].unsqueeze(1) * F.linear(h, W2))
     return acc
+
+
+def to_unit_major(b: torch.Tensor, kind: str) -> torch.Tensor:
+    """One expert's row-major bfp4 tiles -> the kernel's unit-major order (layout 1): w1 [32 groups][24 kt][4 tiles],
+    w2 [4 quarters][6 groups][32 kt][4 tiles]. Works on [..., 1769472] uint8 (any leading dims)."""
+    lead = b.shape[:-1]
+    if kind == "w1":
+        t = b.reshape(*lead, 24, 32, 4 * TILE_BYTES)  # kt, group, run
+        return t.transpose(-3, -2).reshape(*lead, -1).contiguous()
+    t = b.reshape(*lead, 4, 32, 6, 4 * TILE_BYTES)  # quarter, kt, group, run
+    return t.transpose(-3, -2).reshape(*lead, -1).contiguous()

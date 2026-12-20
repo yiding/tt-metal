@@ -289,7 +289,7 @@ def main():
             ok_all &= s.get("tokens", 0) > 0
             print("chat", effort, s, flush=True)
         body = {"model": a.model, "messages": [{"role": "user", "content": "Say hello."}], "max_tokens": 64,
-                "temperature": 1.0, "reasoning_effort": "none"}
+                "temperature": 1.0, "reasoning_effort": "low"}  # nc95 template: low / high / max
         r = post(a.url + "/v1/chat/completions", body)
         res["nonstream"] = {"error": r["error"], "body": r["body"]} if "error" in r else {
             "content": r["choices"][0]["message"].get("content"), "usage": r.get("usage"), "wall_s": r["_wall"]}

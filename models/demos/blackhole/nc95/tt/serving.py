@@ -63,6 +63,14 @@ def snap(mesh) -> dict:
     return out
 
 
+def ring_record(mesh) -> dict:
+    """N41: the kernel-config ring of this mesh: the knob it was opened with (None: opened elsewhere, e.g. by the vLLM
+    plugin from its tt config) and the worker L1 bank size the allocator reports (64 KiB smaller with the +64 ring)."""
+    v = ttnn.get_memory_view(mesh, ttnn.BufferType.L1)
+    return {"kernel_config_extra_kib": getattr(mesh, "nc95_kernel_config_extra_kib", None),
+            "l1_bank_bytes": int(v.total_bytes_per_bank), "l1_banks": int(v.num_banks)}
+
+
 def _dsa_layer(m):
     for bi, L in sorted(m.layers.items()):
         if L["kind"] == "dsa":
@@ -339,6 +347,7 @@ def open_serving(m, states, decoders=(), seg: int | None = None, sampled: bool =
     if forbid:
         m.mesh.set_program_cache_misses_allowed(False)
     info["forbidden"] = bool(forbid)
+    info.update(ring_record(m.mesh))
     info["open_s"] = round(time.time() - t0, 2)
     m.serving = info
     print("nc95: serving open", {k: v for k, v in info.items() if k not in ("before", "after", "after_prefill")}, flush=True)

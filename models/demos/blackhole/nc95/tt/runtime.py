@@ -71,6 +71,38 @@ def collectives():
 TRACE_MB = int(os.environ.get("NC95_TRACE_MB", "64"))
 
 
+# N41: kernel-config ring (q38fn GL1, [[2026-12-17 - q38fn gdn scan launch gap]]). tt-metal's trace allocator places each
+# traced program's runtime args, CB configs and kernel binaries in a per-core L1 ring (69 KiB by default) that starts
+# empty in every trace; when a large binary cannot be placed without overwriting a program launched one or two before,
+# the dispatcher waits for that program to end (nc95 DP12: 19 of 32 verify gdp_step programs start 11.9 us late).
+# Opening the mesh with worker_l1_size smaller by NC95_KERNEL_CONFIG_EXTRA_KIB KiB (default 64; 0 = the tt-metal
+# default, no worker_l1_size passed) grows the ring by as much: placement only, the same programs, arguments and
+# binaries. The rule is q38fn's config.mesh_open_l1_params (same Blackhole default, same 0-512 range) under nc95's knob.
+KERNEL_CONFIG_EXTRA_ENV = "NC95_KERNEL_CONFIG_EXTRA_KIB"
+KERNEL_CONFIG_EXTRA_KIB_DEFAULT = 64
+
+
+def kernel_config_extra_kib(environ=os.environ) -> int:
+    """NC95_KERNEL_CONFIG_EXTRA_KIB (0-512; default 64): extra kernel-config ring L1 per Tensix core, in KiB."""
+    raw = environ.get(KERNEL_CONFIG_EXTRA_ENV, str(KERNEL_CONFIG_EXTRA_KIB_DEFAULT))
+    try:
+        value = int(raw)
+    except ValueError:
+        raise ValueError(f"{KERNEL_CONFIG_EXTRA_ENV} must be an integer 0-512, got {raw!r}") from None
+    if not 0 <= value <= 512:
+        raise ValueError(f"{KERNEL_CONFIG_EXTRA_ENV} must be 0-512, got {value}")
+    return value
+
+
+def mesh_open_l1_params(environ=os.environ) -> dict:
+    """The open_mesh_device keyword for the ring: {"worker_l1_size": N}, or {} at 0 (also the value a vLLM launcher
+    passes as additional_config tt.worker_l1_size)."""
+    from models.demos.blackhole.qwen38_flash_next.config import BH_DEFAULT_WORKER_L1_SIZE
+
+    extra = kernel_config_extra_kib(environ)
+    return {"worker_l1_size": BH_DEFAULT_WORKER_L1_SIZE - extra * 1024} if extra else {}
+
+
 def open_mesh(tp_size: int, l1_small_size: int = 24576, trace_region_size: int = 0):
     mode = require_sim_or_card()
     require_kernel_root()
@@ -82,13 +114,15 @@ def open_mesh(tp_size: int, l1_small_size: int = 24576, trace_region_size: int =
     ttnn.set_fabric_config(**contracts.FABRIC_CONFIG)
     try:
         mesh = ttnn.open_mesh_device(
-            mesh_shape=ttnn.MeshShape(1, tp_size), l1_small_size=l1_small_size, trace_region_size=trace_region_size
+            mesh_shape=ttnn.MeshShape(1, tp_size), l1_small_size=l1_small_size, trace_region_size=trace_region_size,
+            **mesh_open_l1_params(),
         )
     except Exception:
         ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
         raise
     mesh.enable_program_cache()
     mesh.nc95_mode = mode
+    mesh.nc95_kernel_config_extra_kib = kernel_config_extra_kib()
     return mesh
 
 

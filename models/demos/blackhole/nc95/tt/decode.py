@@ -26,6 +26,7 @@ import time
 import torch
 import ttnn
 
+from models.demos.blackhole.nc95.tt import dsa as _dsa
 from models.demos.blackhole.nc95.tt.dsa import DevPos, ceil32
 from models.demos.blackhole.nc95.tt.ops import DRAM
 from models.demos.blackhole.nc95.tt.runtime import trace_mb
@@ -103,6 +104,28 @@ def gdp_states(m, st):
     """the fused GDP layer states of model state st"""
     return [st["layers"][bi] for bi, L in m.layers.items() if L["kind"] == "gdp" and st["layers"][bi].get("fused")]
 
+
+# N41: DevPos.mask (the 0 / -inf causal mask over the key bucket: a slice + le + where of the whole bucket per unit) is
+# read only by the dense attention, DSALayer.attend: decode / verify rows take attend_selected when NC95_DSA_SELECT is on
+# and the bucket is wider than the indexer's top-k (2048). Above that the mask was built and never read (DP12: 26 us
+# plain / 85 us spec per step at 8k, ~0.3-0.5 ms per call at 262k). "auto" builds it only when attend reads it;
+# "always" = the previous behaviour (every bucket).
+DEVPOS_MASK = os.environ.get("NC95_DEVPOS_MASK", "auto")
+assert DEVPOS_MASK in ("auto", "always"), DEVPOS_MASK
+
+
+def mask_needed(topk: int, Sp: int) -> bool:
+    """does a decode / verify DSA call over key bucket Sp read DevPos.mask (DSALayer.__call__ / lanes_attend's dense
+    branch: not SELECT, or Sp <= topk; DevPos.pos_f is always set here)"""
+    return DEVPOS_MASK == "always" or not _dsa.SELECT or Sp <= topk
+
+
+def causal_mask(key_ar, pos_f, Sp: int):
+    """the 0 / -inf mask [1, 1, rows, Sp] of rows at pos_f over keys 0..Sp-1 (key <= the row's position)"""
+    ar = key_ar if Sp == int(tuple(key_ar.shape)[-1]) else ttnn.slice(key_ar, [0, 0, 0, 0], [1, 1, 1, Sp])
+    return ttnn.where(ttnn.le(ar, pos_f), 0.0, float("-inf"))
+
+
 class StepInputs:
     """Persistent device inputs of a `rows`-row step: embedded rows x fp32 [1, 1, rows, D], row positions
     pos_f fp32 [1, 1, rows, 1] and pos_i (rows x int32 [1])."""
@@ -142,10 +165,11 @@ class StepInputs:
         assert other.rows == self.rows
         self.pos_f, self.pos_i = other.pos_f, other.pos_i
 
-    def devpos(self, key_ar, Sp: int) -> DevPos:
-        ar = key_ar if Sp == int(tuple(key_ar.shape)[-1]) else ttnn.slice(key_ar, [0, 0, 0, 0], [1, 1, 1, Sp])
-        mask = ttnn.where(ttnn.le(ar, self.pos_f), 0.0, float("-inf"))  # [1, 1, rows, Sp]
-        return DevPos(self.pos_i, mask, Sp, self.pos_f)
+    def devpos(self, key_ar, Sp: int, mask: bool | None = None) -> DevPos:
+        """mask: build DevPos.mask (None = only when the DSA calls read it, `mask_needed`; else None in the DevPos)"""
+        if mask is None:
+            mask = mask_needed(self.m.d.idx_topk, Sp)
+        return DevPos(self.pos_i, causal_mask(key_ar, self.pos_f, Sp) if mask else None, Sp, self.pos_f)
 
 
 class Decoder:

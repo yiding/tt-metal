@@ -46,7 +46,9 @@ from models.demos.blackhole.nc95.tt.decode import (
     SpecDecoder,
     _Host,
     bucket,
+    causal_mask,
     dev_embedding,
+    mask_needed,
 )
 from models.demos.blackhole.nc95.tt.dsa import DevPos, LanePos
 from models.demos.blackhole.nc95.tt.ops import DRAM
@@ -88,12 +90,12 @@ class LaneInputs:
                                                         dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=self._rep),
                                         self.x)
 
-    def lanepos(self, key_ar, Sps) -> LanePos:
+    def lanepos(self, key_ar, Sps, mask: bool | None = None) -> LanePos:
+        """each lane's DevPos; its mask [1, 1, R, Sp] only when that lane's DSA calls read it (decode.mask_needed, N41)"""
         dps = []
         for l, Sp in enumerate(Sps):
-            ar = key_ar if Sp == int(tuple(key_ar.shape)[-1]) else ttnn.slice(key_ar, [0, 0, 0, 0], [1, 1, 1, Sp])
-            mask = ttnn.where(ttnn.le(ar, self.pos_f[l]), 0.0, float("-inf"))  # [1, 1, R, Sp]
-            dps.append(DevPos(self.pos_i[l], mask, Sp, self.pos_f[l]))
+            need = mask_needed(self.m.d.idx_topk, Sp) if mask is None else mask
+            dps.append(DevPos(self.pos_i[l], causal_mask(key_ar, self.pos_f[l], Sp) if need else None, Sp, self.pos_f[l]))
         return LanePos(dps, self.rows)
 
 

@@ -128,7 +128,7 @@ def main():
             m.prefill(src[:P], st, mtp=False)
             od.inp.set(m.emb[torch.tensor([src[P]])].float(), P)
             Sp = bucket(P + 1, od.smax)
-            mk = host(od.inp.devpos(od.key_ar, Sp).mask).reshape(-1)[:Sp]
+            mk = host(od.inp.devpos(od.key_ar, Sp, mask=True).mask).reshape(-1)[:Sp]
             mask_info = {"Sp": Sp, "valid_keys": int((mk == 0).sum()), "last_valid": int((mk == 0).nonzero().max()),
                          "nonfinite_other": int((~torch.isfinite(mk)).sum())}
             o, _ = od._run(Sp, "h")

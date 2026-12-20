@@ -14,9 +14,9 @@ lg is the interleaved head's [1, 1, T, Vc] fp32 DRAM tensor, so every reader (he
 residual, host reads) is unchanged. BITWISE with the interleaved program when in0_block_w = 2 (its K blocking; the
 simulator, N31): fp32 dest + packer L1 accumulation in the same K order.
 
-T > 32 rows (tools: the teacher-forced logits) run the interleaved program on an interleaved copy of the whole head
-rebuilt from the chunks for the call (transient Vc x 3072 bf8 + chunk copies), so those logits stay those of the
-interleaved head at the same row count.
+T > 32 rows (tools: the teacher-forced logits) run Ops.linear's interleaved program (mmcfg's pinned config) on an
+interleaved copy of the whole head rebuilt from the chunks for the call (transient Vc x 3072 bf8 + chunk copies), so
+those logits stay those of the interleaved head at the same row count.
 
 NC95_HEAD_DS = "C:cores:variant[:G]" (C chunks at Vc = 131072, scaled with Vc; G chunks per unshard program) or "0"
 (the interleaved head).
@@ -91,9 +91,12 @@ class ChunkedHead:
     def __call__(self, x, dtype, ck):
         T = int(tuple(x.shape)[-2])
         if T > 32:
+            from models.demos.blackhole.nc95.tt import mmcfg
+
             w = self.interleaved()
-            try:
-                return ttnn.matmul(x, w, dtype=dtype, memory_config=DRAM, compute_kernel_config=ck)
+            try:  # Ops.linear's interleaved prefill program (N32: M-invariant pinned in0_block_w)
+                return ttnn.matmul(x, w, dtype=dtype, memory_config=DRAM, compute_kernel_config=ck,
+                                   program_config=mmcfg.linear_config(x, w))
             finally:
                 ttnn.deallocate(w)
         from models.demos.blackhole.nc95.tt.fused import head_unshard

@@ -8,7 +8,8 @@
 //   MODE 1 (residual): per lane l with a_l = abuf[l] < K: lg row l*R + a_l and qcache row l*K + a_l (V = 2B: virtual
 //   row 2l = target, 2l + 1 = draft); a lane with a_l >= K reads nothing (its rows are left unread, never scanned).
 // Compile-time args: 0 MODE, 1 T, 2 B, 3 R, 4 K, 5 batch; TensorAccessorArgs of lg, qc.
-// Runtime args: lg, qc, abuf, g0, ng.
+// Runtime args: lg, qc, abuf, g0, ng, qbase (N45b: the first draft-law slot / qcache row of lane 0; a lane's B=1
+// decoder shares the lane-major draft laws of the two-lane decoder at qbase = lane * K).
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/circular_buffer.h"
@@ -31,6 +32,7 @@ void kernel_main() {
     const uint32_t abuf = get_arg_val<uint32_t>(2);
     const uint32_t g0 = get_arg_val<uint32_t>(3);
     const uint32_t ng = get_arg_val<uint32_t>(4);
+    const uint32_t qbase = get_arg_val<uint32_t>(5);
     constexpr auto lg_args = TensorAccessorArgs<6>();
     constexpr auto qc_args = TensorAccessorArgs<lg_args.next_compile_time_args_offset()>();
     const auto LG = TensorAccessor(lg_args, lg_addr);
@@ -60,7 +62,7 @@ void kernel_main() {
                     if (a[l] >= K) {
                         continue;
                     }
-                    const uint32_t rp = (l * R + a[l]) * row_bytes, rq = (l * K + a[l]) * row_bytes;
+                    const uint32_t rp = (l * R + a[l]) * row_bytes, rq = (qbase + l * K + a[l]) * row_bytes;
                     noc_async_read(LG.get_noc_addr(g, rp), dst + 2 * l * row_bytes, row_bytes);
                     noc_async_read(LG.get_noc_addr(g, face_bytes + rp), dst + (V + 2 * l) * row_bytes, row_bytes);
                     noc_async_read(QC.get_noc_addr(g, rq), dst + (2 * l + 1) * row_bytes, row_bytes);

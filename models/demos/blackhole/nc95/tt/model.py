@@ -698,12 +698,13 @@ class NC95Device:
     def gather0(self, t):
         return t if self.tp == 1 else self.ops.cc.all_gather(t, dim=0, memory_config=DRAM)
 
-    def sample_rows(self, h, sp, drafts, pos, B, R, K, draft=False, probe=False, qc=None):
+    def sample_rows(self, h, sp, drafts, pos, B, R, K, draft=False, probe=False, qc=None, qbase=0):
         """head + head_sample.rows: (lg, gathered pairs, gathered sample rows [tp, 1, T, 16])"""
         from models.demos.blackhole.nc95.tt.fused import head_sample
 
         lg, pair = self.head_pair(h)
-        st = head_sample.rows(lg, pair, sp, drafts, self.vocab_ar, pos, B=B, R=R, K=K, draft=draft, probe=probe, qc=qc)
+        st = head_sample.rows(lg, pair, sp, drafts, self.vocab_ar, pos, B=B, R=R, K=K, draft=draft, probe=probe, qc=qc,
+                              qbase=qbase)
         return lg, pair, self.gather0(st)
 
     def samp_host(self):

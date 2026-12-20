@@ -12,9 +12,9 @@ test request X (prompt --x, seed --seed) runs in five arms:
 Reported per arm: X's tokens, the first token index that differs from b1_l0, and the token index where X's decoder
 first switched (paired "B" step -> alone "1" step). Pass:
   MTP off   every arm == b1_l0 (all tokens);
-  MTP on    b1_l1 == b1_l0, both dup copies equal, and every arm == b1_l0 up to X's first decoder switch. After a switch
-            the new decoder gets the drafts without their draft laws (point-mass accept for one step: decode.py /
-            lanes.py `fresh`), so tokens may differ there by design (same law, other draws); reported, not gated.
+  MTP on    b1_l1 == b1_l0, both dup copies equal, and every arm == b1_l0: all tokens with N45b's shared draft laws
+            (NC95_SHARED_LAWS, default on); with NC95_SHARED_LAWS=0 (or pre-N45b) only up to X's first decoder switch
+            (the new decoder then accepts the drafts as point masses for one step: other draws, same law).
 
     /data/tools/tt-hw -n nc95-n45 .../paged/hwguard.sh 1800 python models/demos/blackhole/nc95/tools/n45_lane_seed_gate.py \
         --prompts /data/q38fn-ws/validation/nc95-n13/bench_prompts.json --out g.json
@@ -121,11 +121,15 @@ def main():
                            "switch_at": sw, "steps_paired": sum(t["mode"] == "B" for t in s["steps"]),
                            "steps_alone": sum(t["mode"] == "1" for t in s["steps"]), "gen": s["gen"]}
             if spec:
+                from models.demos.blackhole.nc95.tt import lanes as LN
+
                 ok = r["b1_l1"]["same"] and arms["dup"]["gen"] == arms["dup2"]["gen"]
                 for name in ("L0", "L1", "dup", "dup2"):
                     fd, sw = r[name]["first_div"], r[name]["switch_at"]
                     r[name]["ok_until_switch"] = fd is None or (sw is not None and fd >= sw)
-                    ok &= r[name]["ok_until_switch"]
+                    # N45b (shared draft laws, NC95_SHARED_LAWS default on): every token, switches included
+                    ok &= r[name]["same"] if LN.SHARED_LAWS else r[name]["ok_until_switch"]
+                r["shared_laws"] = LN.SHARED_LAWS
             else:
                 ok = all(v["same"] for v in r.values())
             r["ok"] = bool(ok)

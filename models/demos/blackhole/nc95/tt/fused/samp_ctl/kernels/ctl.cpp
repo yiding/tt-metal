@@ -20,7 +20,8 @@
 //   the same on any lane and alone (the B=1 decoder); lane 0's keys are the pre-N45 ones.
 // Compile-time: 0 B, 1 R, 2 K, 3 TP, 4 EMB. Runtime: 0 mode, 1 stats (ACCEPT / FINAL: verify stats; PICK: sample
 //   rows), 2 pair (PICK: the draft pairs), 3 res (FINAL), 4 sp, 5 qbuf, 6 drafts, 7 abuf, 8 rec, then per lane l at
-//   9 + 4l: p (int32), one-hot tile, chain pos tile, chain int32 position; EMB: idx_d, idx_c, idx_v.
+//   9 + 4l: p (int32), one-hot tile, chain pos tile, chain int32 position; EMB: idx_d, idx_c, idx_v; then qbase (N45b:
+//   the qbuf slot of lane 0's draft 0; lane l's B=1 decoder shares the two-lane decoder's lane-major slots at l * K).
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/circular_buffer.h"
@@ -33,6 +34,7 @@ constexpr uint32_t K = get_compile_time_arg_val(2);
 constexpr uint32_t TP = get_compile_time_arg_val(3);
 constexpr uint32_t EMB = get_compile_time_arg_val(4);
 constexpr uint32_t A_EMB = 9 + 4 * B;
+constexpr uint32_t A_QB = A_EMB + (EMB ? 3 : 0);
 constexpr uint32_t face = 1024, small = 64;
 constexpr uint32_t o_st = 0, o_pr = o_st + TP * face, o_rs = o_pr + TP * face, o_sp = o_rs + TP * face;
 constexpr uint32_t o_qb = o_sp + 256, o_dr = o_qb + 256, o_ab = o_dr + 128, o_rec = o_ab + 128, o_oh = o_rec + 256;
@@ -104,6 +106,7 @@ void kernel_main() {
     const uint32_t l1 = CircularBuffer(0).get_write_ptr();
     const uint32_t a_qb = get_arg_val<uint32_t>(5), a_dr = get_arg_val<uint32_t>(6), a_ab = get_arg_val<uint32_t>(7);
     const uint32_t a_rec = get_arg_val<uint32_t>(8);
+    const uint32_t qbase = get_arg_val<uint32_t>(A_QB);
     read_pages(get_arg_val<uint32_t>(1), l1 + o_st);
     if (mode == 1) {
         read_pages(get_arg_val<uint32_t>(2), l1 + o_pr);
@@ -144,7 +147,7 @@ void kernel_main() {
                 const uint32_t row = l * R + a;
                 const uint64_t Sp = isum(l1 + o_st, row, 2);
                 const uint32_t Wp = static_cast<uint32_t>(isum(l1 + o_st, row, 6));
-                volatile tt_l1_ptr uint32_t* q = qb + (l * K + a) * 8;
+                volatile tt_l1_ptr uint32_t* q = qb + (qbase + l * K + a) * 8;
                 const uint64_t Sq = q[0] ? (static_cast<uint64_t>(q[1]) | (static_cast<uint64_t>(q[2]) << 32)) : 0;
                 const uint32_t Wq = q[0] ? q[3] : 0;
                 const uint32_t u = samp::hash32(s0, s1, p + a + 1, samp::tag(samp::DOM_ACC, a, 0, 0));
@@ -187,7 +190,7 @@ void kernel_main() {
                 dr[l * K + n] = t;
                 rc[48 + l * K + n] = t;
                 const uint64_t S = isum(l1 + o_st, l, 2);
-                volatile tt_l1_ptr uint32_t* q = qb + (l * K + n) * 8;
+                volatile tt_l1_ptr uint32_t* q = qb + (qbase + l * K + n) * 8;
                 q[0] = 1;
                 q[1] = static_cast<uint32_t>(S);
                 q[2] = static_cast<uint32_t>(S >> 32);

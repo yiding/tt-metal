@@ -18,7 +18,8 @@
 // Compile-time: 0 MODE, 1 T, 2 B, 3 R, 4 K, 5 batch, 6 cores, 7 TP, 8 Vc, 9 DOMK (0 tgt / 1 drf), 10 POSM, 11 PROBE,
 //   12 QC; TensorAccessorArgs of out, qc.
 // Runtime: 0 out, 1 qc, 2 g0, 3 ng, 4 core index, 5-8 owner NoC (NoC 0 x, y, NoC 1 x, y), 9 sem, 10 sp, 11 pair,
-//   12 drafts, 13 vocab_ar, 14 abuf, 15 qbuf, 16 stats, 17 + l: lane l's int32 position tensor.
+//   12 drafts, 13 vocab_ar, 14 abuf, 15 qbuf, 16 stats, 17 + l: lane l's int32 position tensor, 17 + B: qbase (N45b:
+//   qbuf slot / qcache row of lane 0's draft 0; lane l's B=1 decoder uses the shared lane-major laws at l * K).
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/circular_buffer.h"
@@ -125,6 +126,7 @@ void kernel_main() {
     const uint32_t me = get_arg_val<uint32_t>(4);
     const uint32_t owner_x = get_arg_val<uint32_t>(5 + 2 * noc_index), owner_y = get_arg_val<uint32_t>(6 + 2 * noc_index);
     const uint32_t sem = get_arg_val<uint32_t>(9);
+    const uint32_t qbase = get_arg_val<uint32_t>(17 + B);
     constexpr auto out_args = TensorAccessorArgs<13>();
     constexpr auto qc_args = TensorAccessorArgs<out_args.next_compile_time_args_offset()>();
     const auto OUT = TensorAccessor(out_args, out_addr);
@@ -197,7 +199,7 @@ void kernel_main() {
             if (r.on) {
                 const uint32_t prow = l * R + a;
                 r.p.set(pair_max(sc, prow), sp[1], sp[2], dmax);
-                volatile tt_l1_ptr uint32_t* qb = w(sc + o_qb + (l * K + a) * 32);
+                volatile tt_l1_ptr uint32_t* qb = w(sc + o_qb + (qbase + l * K + a) * 32);
                 const uint32_t dd = w(sc + o_dr)[l * K + a];
                 if (dd >= c0 && dd < c0 + Vc) {
                     r.d = dd - c0;
@@ -279,7 +281,7 @@ void kernel_main() {
     if constexpr (MODE == 0 && QC) {
         if (n < K) {
             for (uint32_t o = 0; o < O; ++o) {
-                const uint32_t rq = (o * K + n) * 64;  // R = 1 for draft rows: lane = o
+                const uint32_t rq = (qbase + o * K + n) * 64;  // R = 1 for draft rows: lane = o
                 for (uint32_t i = 0; i < ng; ++i) {
                     const uint32_t src = base + i * page_words * 4;
                     noc_async_write(src + o * 64, QCW.get_noc_addr(g0 + i, rq), 64);

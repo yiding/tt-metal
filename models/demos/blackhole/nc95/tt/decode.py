@@ -287,7 +287,9 @@ class SpecDecoder:
     Emits a+1 tokens per step. The target KV rows past p+a are stale until the next verify overwrites them (masked).
     """
 
-    def __init__(self, m, st, depth: int | None = None, use_trace: bool = True):
+    def __init__(self, m, st, depth: int | None = None, use_trace: bool = True, laws=None, lane: int = 0):
+        """laws / lane (N45b): a tt/fused/samp_ctl.SharedLaws shared with a two-lane decoder, this state being its lane
+        `lane` (draft laws then survive a switch between the two decoders); None = own buffers."""
         from models.demos.blackhole.nc95.tt.gdp import GDPLayer
 
         depth = SPEC_DEPTH if depth is None else depth
@@ -327,7 +329,7 @@ class SpecDecoder:
                            **vp)
             from models.demos.blackhole.nc95.tt.fused.samp_ctl import SampCtl
 
-            self.sctl = SampCtl(self.ctl, m.d.vocab, m.tp)  # N23 sampled accept (allocated before any capture)
+            self.sctl = SampCtl(self.ctl, m.d.vocab, m.tp, laws=laws, lane=lane)  # N23 (allocated before any capture)
         self.traces = {}
         self.capture_s = {}
         self.trace_mb = {}
@@ -400,11 +402,11 @@ class SpecDecoder:
             h = m.forward_x(self.vin.x, self.st, self.vin.devpos(self.key_ar, Sp))
         ttnn.copy(h, self.Hv)
         pos = [self.vin.pos_i[0]]
-        lg, pair, st = m.sample_rows(h, sc.sp, ctl.drafts, pos, 1, self.R, self.k, probe=True)
+        lg, pair, st = m.sample_rows(h, sc.sp, ctl.drafts, pos, 1, self.R, self.k, probe=True, qbase=sc.qbase)
         ctl.accept(pair)
         sc.accept(st)
         res = head_sample.residual(lg, pair, sc.sp, ctl.drafts, m.vocab_ar, pos, B=1, R=self.R, K=self.k, qc=sc.qcache,
-                                   abuf=ctl.abuf, qbuf=sc.qbuf, stats=st)
+                                   abuf=ctl.abuf, qbuf=sc.qbuf, stats=st, qbase=sc.qbase)
         sc.final(st, m.gather0(res))
         ttnn.deallocate(lg)
         if not self.fold:
@@ -413,7 +415,8 @@ class SpecDecoder:
 
     def _pick_s(self, hrow, bump):
         m, ctl, sc = self.m, self.ctl, self.sctl
-        lg, pair, st = m.sample_rows(hrow, sc.sp, ctl.drafts, [self.cin.pos_i[0]], 1, 1, self.k, draft=True, qc=sc.qcache)
+        lg, pair, st = m.sample_rows(hrow, sc.sp, ctl.drafts, [self.cin.pos_i[0]], 1, 1, self.k, draft=True, qc=sc.qcache,
+                                     qbase=sc.qbase)
         ttnn.deallocate(lg)
         ctl.pick(pair, bump=bump)
         sc.pick(st, pair)
@@ -451,15 +454,17 @@ class SpecDecoder:
         drafts = [int(d) for d in drafts]
         emb = self.emb is not None
         nxt_key = (int(t0), tuple(drafts), int(p)) if emb else (int(t0), tuple(drafts))
-        fresh = self._dev_next != nxt_key or self._dev_kind != "s"
+        # N45b: another decoder sharing the laws ran this lane since: fresh too (its device inputs are not ours)
+        fresh = self._dev_next != nxt_key or self._dev_kind != "s" or not sc.owner_is(0, self)
         if emb:
             if fresh:
                 self.vin.set(m.emb[torch.tensor([t0] + drafts)].float(), p)
         else:
             self.vin.set(m.emb[torch.tensor([t0] + drafts)].float(), p)
-        if fresh:  # the device's drafts are not this step's draws: point-mass accept for them
+        if fresh:  # the device's drafts are not this step's draws
             ctl.set_drafts([drafts])
-            sc.invalidate()
+            if not sc.keep(0, drafts, params, p):  # N45b: unless the shared slots hold exactly their laws
+                sc.invalidate()  # point-mass accept for them
         Sp = bucket(p + R, self.smax)
         if self.use_trace and not self._s_ran and (("step_s" if emb else "verify_s"), Sp) not in self.traces:
             m.release_traces()  # new sampled units: their first (eager) runs happen with no trace alive (once: the
@@ -490,6 +495,7 @@ class SpecDecoder:
             t3 = time.time()
             self._dev_next = (int(tgt[a]), tuple(nxt))
         self._dev_kind = "s"
+        sc.note(0, self, nxt, params, int(p) + a + 1)  # N45b: the slots hold the laws of the next drafts
         self.warm = True
         self._s_ran = True
         s = self.stats
@@ -556,6 +562,8 @@ class SpecDecoder:
         the first drafts (draft 1 from g_last, then the chain at P, P+1..)."""
         m = self.m
         self._dev_next = None
+        if self.ctl is not None:
+            self.sctl.forget(0)  # N45b: host drafts (point mass), whatever the shared slots hold
         self._enter(bucket(P + self.R, self.smax))
         ttnn.copy(g_last, self.Hc)
         d = [int(m.pick_top1(ttnn.to_torch(ttnn.get_device_tensors(m.head_top1(g_last, m.vocab_ar))[0]).float())[0])]

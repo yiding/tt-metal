@@ -28,6 +28,7 @@ a_l); draft B*R rows with each lane's accepted row picked by its own one-hot; ch
 
 from __future__ import annotations
 
+import os
 import time
 
 import torch
@@ -55,6 +56,10 @@ from models.demos.blackhole.nc95.tt.ops import DRAM
 from models.demos.blackhole.nc95.tt.runtime import trace_mb
 
 EOS = 2
+# N45b: LaneDriver's spec decoders share one lane-major draft-law store (tt/fused/samp_ctl.SharedLaws), so a request's
+# draft laws survive a switch between the lanes decoder and its lane's B=1 decoder (q38fn parity). 0 = per-decoder
+# stores (pre-N45b: point-mass accept for one step after every switch).
+SHARED_LAWS = os.environ.get("NC95_SHARED_LAWS", "1") != "0"
 
 
 class LaneInputs:
@@ -218,7 +223,8 @@ class LaneDecoder(_Traced):
 class LaneSpecDecoder(_Traced):
     """Greedy speculative decode of B lanes with the MTP drafter (depth k, the SpecDecoder step per lane)."""
 
-    def __init__(self, m, states, depth: int | None = None, use_trace: bool = True):
+    def __init__(self, m, states, depth: int | None = None, use_trace: bool = True, laws=None):
+        """laws (N45b): a tt/fused/samp_ctl.SharedLaws shared with the lanes' B=1 SpecDecoders (LaneDriver)."""
         depth = SPEC_DEPTH if depth is None else depth
         self.m, self.states, self.B, self.k, self.use_trace = m, list(states), len(states), depth, use_trace
         R = self.R = depth + 1
@@ -257,7 +263,7 @@ class LaneSpecDecoder(_Traced):
                            [self.cin.pos_i[l][0] for l in range(B)], **vp)
             from models.demos.blackhole.nc95.tt.fused.samp_ctl import SampCtl
 
-            self.sctl = SampCtl(self.ctl, m.d.vocab, m.tp)  # N23 (allocated before any capture)
+            self.sctl = SampCtl(self.ctl, m.d.vocab, m.tp, laws=laws)  # N23 (allocated before any capture)
         self._dev_kind = "g"
         self._setup(m)
         self.stats = {"steps": 0, "accepted": [], "verify_ms": [], "commit_ms": [], "draft_ms": [], "chain_ms": []}
@@ -332,11 +338,11 @@ class LaneSpecDecoder(_Traced):
             h = m.forward_x(self.vin.x, self.states, self.vin.lanepos(self.key_ar, Sps))
         ttnn.copy(h, self.Hv)
         pos = [self.vin.pos_i[l][0] for l in range(B)]
-        lg, pair, st = m.sample_rows(h, sc.sp, ctl.drafts, pos, B, self.R, self.k, probe=True)
+        lg, pair, st = m.sample_rows(h, sc.sp, ctl.drafts, pos, B, self.R, self.k, probe=True, qbase=sc.qbase)
         ctl.accept(pair)
         sc.accept(st)
         res = head_sample.residual(lg, pair, sc.sp, ctl.drafts, m.vocab_ar, pos, B=B, R=self.R, K=self.k, qc=sc.qcache,
-                                   abuf=ctl.abuf, qbuf=sc.qbuf, stats=st)
+                                   abuf=ctl.abuf, qbuf=sc.qbuf, stats=st, qbase=sc.qbase)
         sc.final(st, m.gather0(res))
         ttnn.deallocate(lg)
         for l in range(B if not self.fold else 0):  # N29 fold: the next verify folds it in
@@ -346,7 +352,7 @@ class LaneSpecDecoder(_Traced):
     def _pick_s(self, hrows, bump):
         m, ctl, sc = self.m, self.ctl, self.sctl
         lg, pair, st = m.sample_rows(hrows, sc.sp, ctl.drafts, [self.cin.pos_i[l][0] for l in range(self.B)], self.B, 1,
-                                     self.k, draft=True, qc=sc.qcache)
+                                     self.k, draft=True, qc=sc.qcache, qbase=sc.qbase)
         ttnn.deallocate(lg)
         ctl.pick(pair, bump=bump)
         sc.pick(st, pair)
@@ -385,7 +391,8 @@ class LaneSpecDecoder(_Traced):
         key = (tuple(int(t) for t in t0s), tuple(tuple(d) for d in drafts))
         if emb:
             key = key + (tuple(int(p) for p in ps),)
-        fresh = self._dev_next != key or self._dev_kind != "s"
+        # N45b: a lane's B=1 decoder ran since (shared laws): fresh too
+        fresh = self._dev_next != key or self._dev_kind != "s" or not all(sc.owner_is(l, self) for l in range(B))
         rows = []
         for l in range(B):
             rows += [int(t0s[l])] + drafts[l]
@@ -393,7 +400,8 @@ class LaneSpecDecoder(_Traced):
             self.vin.set(m.emb[torch.tensor(rows)].float(), ps)
         if fresh:
             ctl.set_drafts(drafts)
-            sc.invalidate()
+            # N45b: keep the lanes whose shared slots hold exactly these drafts' laws; point mass for the others
+            sc.invalidate([l for l in range(B) if not sc.keep(l, drafts[l], params[l], ps[l])])
         Sps = tuple(bucket(p + R, self.smax) for p in ps)
         if self.use_trace and not self._s_ran and (("step_s" if emb else "verify_s"), Sps) not in self.traces:
             m.release_traces()  # once (release clears warm; see decode.SpecDecoder._step_sampled)
@@ -424,6 +432,9 @@ class LaneSpecDecoder(_Traced):
         if emb:
             self._dev_next = self._dev_next + (tuple(int(ps[l]) + acc[l] + 1 for l in range(B)),)
         self._dev_kind = "s"
+        for l in range(B):  # N45b: sampled lanes' slots hold the laws of their next drafts (greedy lanes: none)
+            sampled = params[l] is not None and not params[l].greedy
+            sc.note(l, self, nxt[l] if sampled else None, params[l], int(ps[l]) + acc[l] + 1)
         self.warm = True
         self._s_ran = True
         s = self.stats
@@ -627,9 +638,15 @@ class LaneDriver:
         assert B >= 2, "LaneDriver: NC95Device(lanes >= 2)"
         self.states = list(states) if states is not None else [m.new_state(mtp=spec) for _ in range(B)]
         assert len(self.states) == B
+        self.laws = None
         if spec:
-            self.one = [SpecDecoder(m, st, depth=depth, use_trace=use_trace) for st in self.states]
-            self.multi = LaneSpecDecoder(m, self.states, depth=depth, use_trace=use_trace)
+            if SHARED_LAWS:  # N45b: one lane-major draft-law store for the lanes decoder and the lanes' B=1 decoders
+                from models.demos.blackhole.nc95.tt.fused.samp_ctl import SharedLaws
+
+                self.laws = SharedLaws(m.mesh, m.d.vocab, m.tp, B, SPEC_DEPTH if depth is None else depth)
+            self.one = [SpecDecoder(m, st, depth=depth, use_trace=use_trace, laws=self.laws, lane=l)
+                        for l, st in enumerate(self.states)]
+            self.multi = LaneSpecDecoder(m, self.states, depth=depth, use_trace=use_trace, laws=self.laws)
         else:
             self.one = [Decoder(m, st, use_trace=use_trace) for st in self.states]
             self.multi = LaneDecoder(m, self.states, use_trace=use_trace)

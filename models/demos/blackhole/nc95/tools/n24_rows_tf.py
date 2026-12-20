@@ -103,7 +103,7 @@ def main():
     try:
         m = NC95Device(mesh, max_ctx=max_ctx)
         st = m.new_state()
-        smax = int(tuple(st["mtp"]["k"].shape)[-2])
+        smax = int(tuple(st["mtp"]["ik"].shape)[-2])
         key_ar = m.key_arange(smax)
         print("loaded", m.load_s, "smax", smax, flush=True)
         probe = {"on": False, "rec": None}

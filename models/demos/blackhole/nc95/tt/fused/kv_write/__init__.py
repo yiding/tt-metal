@@ -9,6 +9,9 @@ face rows, write back. Exact (a copy).
 pairs: [(x bf16 [1, 1, T, W] TILE DRAM, cache bf16 [1, 1, S, W] TILE DRAM), ...]; pos: int32 [1] device tensor holding
 the position of row 0 (rows are consecutive). Returns the last cache.
 N13 lanes: rows=R, row0=r0 writes input rows r0..r0+R-1 (x holds every lane's rows) at the position.
+N30: a TILE cache with fewer rows than a position takes only the rows below its length (the small K / V caches of the
+first 2048 keys); a pair (x [1, 1, T, 256], kvp bf16 ROW_MAJOR [1, 1, S, 512], col0) writes x into the bytes
+col0..col0+511 of the packed cache's rows (V: col0 0, K: 512).
 """
 
 from __future__ import annotations
@@ -20,6 +23,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.fused import program as fp
 
 KDIR = "models/demos/blackhole/nc95/tt/fused/kv_write/kernels"
 ROWS = f"{KDIR}/rows.cpp"
+ROWS_RM = f"{KDIR}/rows_rm.cpp"
 MAX_ROWS = 32
 
 
@@ -35,25 +39,76 @@ def run_lanes(lanes, rows):
     mesh = x0.device()
     TX = int(tuple(x0.shape)[-2])
     T = rows
-    work = []
+    work, work_rm = [], []
     for pairs, pos, row0 in lanes:
         assert 1 <= T <= MAX_ROWS and row0 + T <= min(TX, 32), (T, row0, TX)
-        for x, cache in pairs:
+        for pr in pairs:
+            x, cache = pr[0], pr[1]
             W = int(tuple(x.shape)[-1])
-            assert int(tuple(x.shape)[-2]) == TX and W % 32 == 0 and int(tuple(cache.shape)[-1]) == W, (x.shape, cache.shape)
+            assert int(tuple(x.shape)[-2]) == TX and W % 32 == 0, x.shape
+            assert x.dtype == ttnn.bfloat16 and x.layout == ttnn.TILE_LAYOUT, (x.dtype, x.layout)
+            assert cache.dtype == ttnn.bfloat16, cache.dtype
             for t in (x, cache):
-                assert t.dtype == ttnn.bfloat16 and t.layout == ttnn.TILE_LAYOUT, (t.dtype, t.layout)
                 assert t.memory_config().buffer_type == ttnn.BufferType.DRAM and not t.is_sharded(), t.memory_config()
+            if len(pr) == 3:  # packed row-major cache
+                assert cache.layout == ttnn.ROW_MAJOR_LAYOUT and int(tuple(cache.shape)[-1]) == 512 and W == 256, cache.shape
+                for j in range(W // 32):
+                    work_rm.append((x, cache, pos, j, row0, pr[2]))
+                continue
+            assert cache.layout == ttnn.TILE_LAYOUT and int(tuple(cache.shape)[-1]) == W, (x.shape, cache.shape)
+            limit = int(tuple(cache.shape)[-2])
             for j in range(W // 32):
-                work.append((x, cache, pos, j, W // 32, row0))
-    cs = resid.cores_for(mesh, len(work))
+                work.append((x, cache, pos, j, W // 32, row0, limit))
+    cs = resid.cores_for(mesh, len(work) + len(work_rm))
+    kernels = []
+    if work:
+        c0 = cs[: len(work)]
+        rt = [(c, [x.buffer_address(), cache.buffer_address(), pos.buffer_address(), j, wt, row0, limit])
+              for c, (x, cache, pos, j, wt, row0, limit) in zip(c0, work)]
+        kernels.append(fp.reader_kernel(ROWS, ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in c0]), [T], rt))
+    if work_rm:
+        c1 = cs[len(work):]
+        rt = [(c, [x.buffer_address(), cache.buffer_address(), pos.buffer_address(), j, row0, col0])
+              for c, (x, cache, pos, j, row0, col0) in zip(c1, work_rm)]
+        kernels.append(fp.reader_kernel(ROWS_RM, ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in c1]), [T], rt))
     crs = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cs])
-    rt = [(c, [x.buffer_address(), cache.buffer_address(), pos.buffer_address(), j, wt, row0])
-          for c, (x, cache, pos, j, wt, row0) in zip(cs, work)]
-    k = fp.reader_kernel(ROWS, crs, [T], rt)
     cbs = [fp.cb_descriptor(0, ttnn.bfloat16, 2048, 3, crs), fp.cb_descriptor(1, ttnn.uint32, 64, 1, crs)]
     xs = []
-    for x, _ in lanes[0][0]:
-        xs.append(x)
-    io = xs + [pos for _, pos, _ in lanes] + [c for pairs, _, _ in lanes for _, c in pairs]
-    return fp.run_program(io, fp.program_descriptor([k], cbs))
+    for pr in lanes[0][0]:
+        if all(pr[0] is not x for x in xs):
+            xs.append(pr[0])
+    caches = []
+    for pairs, _, _ in lanes:
+        for pr in pairs:
+            if all(pr[1] is not c for c in caches):
+                caches.append(pr[1])
+    io = xs + [pos for _, pos, _ in lanes] + caches
+    return fp.run_program(io, fp.program_descriptor(kernels, cbs))
+
+
+CHUNK_RM = f"{KDIR}/chunk_rm.cpp"
+
+
+def chunk_rows(k, v, kvp, pos: int, T: int, cores: int | None = None):
+    """N30 prefill: rows 0..T-1 of k / v bf16 TILE [1, 1, Tp, 256] (rows >= T padding, not written) -> pages
+    pos..pos+T-1 of the packed cache kvp bf16 ROW_MAJOR [1, 1, S, 512] ([V | K]). A RISC copy (exact), one unit per
+    row tile, both data-movement RISCs of each core taking units; pos and T are runtime args (one program per Tp)."""
+    from models.demos.blackhole.nc95.tt import fused as F
+
+    mesh = k.device()
+    for t in (k, v):
+        assert t.dtype == ttnn.bfloat16 and t.layout == ttnn.TILE_LAYOUT and tuple(t.padded_shape)[-1] == 256, (t.dtype, t.padded_shape)
+    assert kvp.dtype == ttnn.bfloat16 and kvp.layout == ttnn.ROW_MAJOR_LAYOUT and tuple(kvp.shape)[-1] == 512, kvp.shape
+    Tp = int(tuple(k.padded_shape)[-2])
+    assert 0 < T <= Tp and pos + T <= int(tuple(kvp.shape)[-2]), (pos, T, Tp, kvp.shape)
+    units = Tp // 32
+    work = F.grid_cores(mesh, min(-(-units // 2), cores or 10**9))
+    crs = F.core_ranges(work, mesh)
+    n = len(work)
+    ct = F.accessor_args(v) + F.accessor_args(k) + F.accessor_args(kvp)
+    addrs = [v.buffer_address(), k.buffer_address(), kvp.buffer_address()]
+    k0 = F.reader(CHUNK_RM, crs, ct, [(w.core, addrs + [w.index, 2 * n, units, pos, T]) for w in work], named={"cb_g": 0})
+    k1 = F.writer(CHUNK_RM, crs, ct, [(w.core, addrs + [n + w.index, 2 * n, units, pos, T]) for w in work], named={"cb_g": 1})
+    gbytes = 16 * 2048 + 32 * 1024 + 64
+    cbs = [F.cb(0, ttnn.uint32, gbytes, 1, crs), F.cb(1, ttnn.uint32, gbytes, 1, crs)]
+    return F.run([v, k, kvp], F.program([k0, k1], cbs))

@@ -98,9 +98,9 @@ class LaneInputs:
 
 def _smax(st):
     for v in st["layers"].values():
-        if "k" in v:
-            return int(tuple(v["k"].shape)[-2])
-    return int(tuple(st["mtp"]["k"].shape)[-2])
+        if "ik" in v:
+            return int(tuple(v["ik"].shape)[-2])
+    return int(tuple(st["mtp"]["ik"].shape)[-2])
 
 
 class _Traced:
@@ -223,7 +223,7 @@ class LaneSpecDecoder(_Traced):
                 if "snap" not in ls or int(tuple(ls["snap"].shape)[0]) != R:
                     m.layers[bi]["mixer"].alloc_verify(ls, R)
         self.gdp = [[s["layers"][bi] for bi in self.gdp_bi] for s in self.states]  # per lane
-        self.smax = int(tuple(states[0]["mtp"]["k"].shape)[-2])
+        self.smax = int(tuple(states[0]["mtp"]["ik"].shape)[-2])
         self.vin, self.din, self.cin = LaneInputs(m, B, R), LaneInputs(m, B, R), LaneInputs(m, B, 1)
         rep = ttnn.ReplicateTensorToMesh(m.mesh)
 

@@ -143,7 +143,7 @@ class Decoder:
 
     def __init__(self, m, st, rows: int = 1, use_trace: bool = True):
         self.m, self.st, self.rows, self.use_trace = m, st, rows, use_trace
-        self.smax = int(tuple(next(iter(_dsa_states(m, st)))["k"].shape)[-2])
+        self.smax = int(tuple(next(iter(_dsa_states(m, st)))["ik"].shape)[-2])
         self.inp = StepInputs(m, rows)
         self.key_ar = m.key_arange(self.smax)
         self.vocab_ar = m.vocab_ar
@@ -244,7 +244,7 @@ class SpecDecoder:
             if L["kind"] == "gdp":
                 L["mixer"].alloc_verify(st["layers"][bi], R)
         self._commit = GDPLayer.commit
-        self.smax = int(tuple(st["mtp"]["k"].shape)[-2])
+        self.smax = int(tuple(st["mtp"]["ik"].shape)[-2])
         self.vin, self.din, self.cin = StepInputs(m, R), StepInputs(m, R), StepInputs(m, 1)
         rep = ttnn.ReplicateTensorToMesh(m.mesh)
 

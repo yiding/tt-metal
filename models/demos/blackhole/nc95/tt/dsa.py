@@ -46,6 +46,12 @@ PREFILL_SCORE_MB = int(os.environ.get("NC95_DSA_PREFILL_SCORE_MB", "128"))  # bf
 PREFILL_TOPK_SPLITS = int(os.environ.get("NC95_DSA_PREFILL_TOPK_SPLITS", "0"))  # topk num_row_splits (0 = off)
 PREFILL_STAGE_KB = int(os.environ.get("NC95_DSA_PREFILL_STAGE_KB", "1152"))  # sparse_sdpa L1 KV staging per core (0 = off)
 SPARSE_HEADS = 16  # sparse_sdpa's 16-head (16x32 tile) program; the card's 8 heads are padded to 16
+# N30: one persistent packed cache kvp = [V | K] bf16 ROW_MAJOR [1, 1, Smax, 512] (1 KB per key) replaces the tile K / V
+# caches past the first 2048 keys: the decode select path gathers 1 KB per key (dsa_select.gather_packed) instead of
+# 32 x 64 B, prefill's sparse_sdpa reads it directly (no kv_pack copy per chunk). The small tile K / V caches of the
+# first 2048 keys stay for the dense paths (decode / prefill with <= 2048 keys: bitwise the old layout).
+# 0 = the old layout (tile K / V of Smax rows).
+KVP = os.environ.get("NC95_DSA_KVP", "1") != "0"
 
 
 def ceil32(n):
@@ -82,13 +88,19 @@ class DSALayer:
     def new_state(self):
         mesh = self.ops.mesh
 
-        def z(w):
+        def z(w, rows=None):
             return ttnn.from_torch(
-                torch.zeros(1, 1, self.max_ctx, w), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh,
+                torch.zeros(1, 1, rows or self.max_ctx, w), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh,
                 mesh_mapper=ttnn.ReplicateTensorToMesh(mesh), memory_config=DRAM,
             )
 
-        return {"k": z(self.hd), "v": z(self.hd), "ik": z(self.ihd)}
+        if not KVP:
+            return {"k": z(self.hd), "v": z(self.hd), "ik": z(self.ihd)}
+        small = min(self.max_ctx, self.topk)
+        return {"kvp": ttnn.from_torch(torch.zeros(1, 1, self.max_ctx, 2 * self.hd), dtype=ttnn.bfloat16,
+                                       layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh,
+                                       mesh_mapper=ttnn.ReplicateTensorToMesh(mesh), memory_config=DRAM),
+                "k": z(self.hd, small), "v": z(self.hd, small), "ik": z(self.ihd)}
 
     # ------------------------------------------------------------------------------------------------ projections
     def project(self, x):
@@ -125,7 +137,11 @@ class DSALayer:
         if isinstance(pos, DevPos) and KV_WRITE_FUSED:
             from models.demos.blackhole.nc95.tt.fused import kv_write
 
-            kv_write.run([(k, st["k"]), (v, st["v"]), (ki, st["ik"])], pos.i32[0])
+            kv_write.run(self._write_pairs(st, k, v, ki), pos.i32[0])
+            return
+        if "kvp" in st:
+            assert not isinstance(pos, DevPos), "the packed cache takes decode rows through kv_write only"
+            self._write_rows_kvp(st, pos, k, v, ki)
             return
         if isinstance(pos, DevPos):
             for name, x in (("k", k), ("v", v), ("ik", ki)):
@@ -149,6 +165,42 @@ class DSALayer:
                     ttnn.fill_implicit_tile_padding(x, 0.0)
                 ttnn.fill_cache(st[name], x, 0, update_idx=pos)
 
+    def _write_pairs(self, st, k, v, ki):
+        """kv_write pairs: the old layout's three tile caches, or (N30) the same three with small tile K / V (rows
+        below their length only; the kernel skips the rest) + both halves of the packed row."""
+        if "kvp" not in st:
+            return [(k, st["k"]), (v, st["v"]), (ki, st["ik"])]
+        return [(k, st["k"]), (v, st["v"]), (ki, st["ik"]), (v, st["kvp"], 0), (k, st["kvp"], 2 * self.hd)]
+
+    def _write_rows_kvp(self, st, pos, k, v, ki):
+        """Prefill rows pos..pos+T-1 (host position, tile-aligned for T > 1) with the packed cache: ik as before
+        (fill_cache / update_cache, N25 pad zeroing), the small tile K / V for the rows below their length (the old
+        layout's writes there), and the T real rows into kvp (kv_write.chunk_rows; no padding rows are written)."""
+        from models.demos.blackhole.nc95.tt.fused import kv_write
+
+        T = int(tuple(k.shape)[-2])
+        small = int(tuple(st["k"].shape)[-2])
+        if T == 1:
+            ttnn.update_cache(st["ik"], ki, pos)
+            if pos < small:
+                ttnn.update_cache(st["k"], k, pos)
+                ttnn.update_cache(st["v"], v, pos)
+        else:
+            assert pos % 32 == 0, f"prefill chunks start tile-aligned (pos {pos})"
+            names = [("ik", ki)] + ([("k", k), ("v", v)] if pos < small else [])
+            for name, x in names:
+                if name != "ik" and pos + T > small:  # the rows below the small cache's end (whole tiles)
+                    x = ttnn.slice(x, [0, 0, 0, 0], [1, 1, small - pos, self.hd])
+                if int(tuple(x.shape)[-2]) % 32 and PAD_ZERO:
+                    ttnn.fill_implicit_tile_padding(x, 0.0)  # N25 (see write_cache)
+                ttnn.fill_cache(st[name], x, 0, update_idx=pos)
+        kv_write.chunk_rows(k, v, st["kvp"], pos, T)
+
+    @staticmethod
+    def smax(st) -> int:
+        """Cache length of a DSA layer state (the index-key cache has every row in both layouts)."""
+        return int(tuple(st["ik"].shape)[-2])
+
     # ------------------------------------------------------------------------------------------------ attention
     def attend(self, q, qi, wts, st, Sp, mask, use_index, dev=False):
         """One query chunk: q [1, 1, c, Hq*256], qi [1, 1, c, 512], wts [1, 1, c, 4]; keys = cache rows < Sp (a
@@ -157,6 +209,7 @@ class DSALayer:
         key bucket): the PV matmul on one core per output tile (tt/attn_mm, N30 1b). Returns bf16 [1, 1, c, Hq*256]."""
         ops = self.ops
         c = int(tuple(q.shape)[-2])
+        assert Sp <= int(tuple(st["k"].shape)[-2]), ("dense attention past the K / V tile caches", Sp, tuple(st["k"].shape))
         full = Sp == int(tuple(st["k"].shape)[-2])
         K = st["k"] if full else ttnn.slice(st["k"], [0, 0, 0, 0], [1, 1, Sp, self.hd])
         V = st["v"] if full else ttnn.slice(st["v"], [0, 0, 0, 0], [1, 1, Sp, self.hd])
@@ -200,7 +253,7 @@ class DSALayer:
         scores, bound = DS.score(ops.bf16(qi), ops.f32(wts), st["ik"], dp.pos_f, dp.Sp)
         idx = DS.topk(scores, bound)
         ttnn.deallocate(scores)
-        kg, vg, kmask = DS.gather(idx, st["k"], st["v"])
+        kg, vg, kmask = DS.gather_packed(idx, st["kvp"]) if "kvp" in st else DS.gather(idx, st["k"], st["v"])
         ttnn.deallocate(idx)
         qb = ttnn.reshape(q, (1, c, self.Hq, self.hd))  # [1, R, Hq, 256]
         sc = ttnn.matmul(qb, kg, transpose_b=True, dtype=ttnn.float32, memory_config=DRAM, compute_kernel_config=ops.mm_ck)
@@ -220,9 +273,10 @@ class DSALayer:
         if KV_WRITE_FUSED:
             from models.demos.blackhole.nc95.tt.fused import kv_write
 
-            kv_write.run_lanes([([(k, s["k"]), (v, s["v"]), (ki, s["ik"])], dp.i32[0], l * R)
+            kv_write.run_lanes([(self._write_pairs(s, k, v, ki), dp.i32[0], l * R)
                                 for l, (s, dp) in enumerate(zip(sts, lp.lanes))], R)
         else:
+            assert "kvp" not in sts[0], "the packed cache takes decode rows through kv_write only"
             for l, (s, dp) in enumerate(zip(sts, lp.lanes)):
                 for name, x in (("k", k), ("v", v), ("ik", ki)):
                     w = int(tuple(x.shape)[-1])
@@ -256,6 +310,16 @@ class DSALayer:
         """sparse_sdpa operands: the packed [V | K] row-major copy of cache rows < W [1, 1, W, 512] and the query
         [0 | q_h] padded to 16 heads, row-major [1, 16, Tp, 512]."""
         Hq, hd = self.Hq, self.hd
+        if "kvp" in st:  # N30: the persistent packed cache itself (rows >= W are never selected or staged)
+            if GLUE and q.dtype == ttnn.bfloat16 and Hq <= SPARSE_HEADS:
+                from models.demos.blackhole.nc95.tt.fused import dsa_glue
+
+                return st["kvp"], dsa_glue.q_pack(q, Hq)
+            qh = ttnn.permute(ttnn.reshape(q, (1, Tp, Hq, hd)), (0, 2, 1, 3))
+            qh = ttnn.concat([ttnn.zeros_like(qh), qh], dim=-1)
+            if Hq < SPARSE_HEADS:
+                qh = ttnn.pad(qh, [(0, 0), (0, SPARSE_HEADS - Hq), (0, 0), (0, 0)], 0.0)
+            return st["kvp"], ttnn.to_layout(qh, ttnn.ROW_MAJOR_LAYOUT)
         if GLUE and q.dtype == ttnn.bfloat16 and st["k"].dtype == ttnn.bfloat16 and Hq <= SPARSE_HEADS:
             from models.demos.blackhole.nc95.tt.fused import dsa_glue
 
@@ -280,7 +344,7 @@ class DSALayer:
             g1 = min(r1, g0 + PREFILL_GATHER_ROWS)
             c = g1 - g0
             ig = idx if (g0, g1) == (r0, r1) else ttnn.slice(idx, [0, 0, g0 - r0, 0], [1, 1, g1 - r0, self.topk])
-            kg, vg, kmask = DS.gather(ig, st["k"], st["v"])
+            kg, vg, kmask = DS.gather_packed(ig, st["kvp"]) if "kvp" in st else DS.gather(ig, st["k"], st["v"])
             qb = ttnn.reshape(ttnn.slice(q, [0, 0, g0, 0], [1, 1, g1, Hq * hd]), (1, c, Hq, hd))
             sc = ttnn.matmul(qb, kg, transpose_b=True, dtype=ttnn.float32, memory_config=DRAM, compute_kernel_config=ops.mm_ck)
             sc = ttnn.add(ttnn.multiply(sc, hd**-0.5), kmask)  # [1, c, Hq, 2048]
@@ -303,7 +367,7 @@ class DSALayer:
         ops = self.ops
         T = int(tuple(q.shape)[-2])
         Tp = ceil32(T)
-        smax = int(tuple(st["k"].shape)[-2])
+        smax = self.smax(st)
         kv_end = pos + T
         W = max(self.topk, prefill_keys(pos + Tp, smax))  # key slice width (bucketed: few compiled shapes)
         assert W <= smax, (W, smax)
@@ -322,6 +386,8 @@ class DSALayer:
             g = ops.mesh.compute_with_storage_grid_size()
             stage = {"kv_l1_stage_rows": (PREFILL_STAGE_KB * 1024 // (2 * 2 * hd)) * int(g.x) * int(g.y),
                      "kv_valid_rows": kv_end}
+            if "kvp" in st:  # the op stages min(rows, kv length): cap at the old W-row copy's length -> the same program
+                stage["kv_l1_stage_rows"] = min(stage["kv_l1_stage_rows"], W)
         rb = max(32, min(Tp, (PREFILL_SCORE_MB << 20) // (2 * W) // 32 * 32))
         outs = []
         glue_out = None
@@ -358,7 +424,7 @@ class DSALayer:
             if Hq < SPARSE_HEADS:
                 o = ttnn.slice(o, [0, 0, 0, 0], [1, Hq, n, hd])
             outs.append(o)
-        if kv is not None:
+        if kv is not None and "kvp" not in st:
             ttnn.deallocate(kv)
         if glue_out is not None:
             ttnn.deallocate(qh)
@@ -389,14 +455,14 @@ class DSALayer:
             o = self.attend_selected(q, qi, wts, st, pos)
         elif isinstance(pos, DevPos):
             o = self.attend(q, qi, wts, st, pos.Sp, pos.mask, pos.Sp > self.topk, dev=True)
-        elif PREFILL_SELECT and (pos + T > self.topk or PREFILL_SELECT >= 2) and int(tuple(st["k"].shape)[-2]) >= self.topk:
+        elif PREFILL_SELECT and (pos + T > self.topk or PREFILL_SELECT >= 2) and self.smax(st) >= self.topk:
             o = self.prefill_select(q, qi, wts, st, pos)
         else:
             outs = []
             for c0 in range(0, T, chunk):
                 c1 = min(T, c0 + chunk)
                 sl = lambda t: t if (c0 == 0 and c1 == T) else ttnn.slice(t, [0, 0, c0, 0], [1, 1, c1, int(tuple(t.shape)[-1])])  # noqa: E731
-                Sp = prefill_keys(pos + c1, int(tuple(st["k"].shape)[-2]))
+                Sp = prefill_keys(pos + c1, self.smax(st))
                 outs.append(self.attend(sl(q), sl(qi), sl(wts), st, Sp, masks.causal(pos + c0, c1 - c0, Sp), pos + c1 > self.topk))
             o = outs[0] if len(outs) == 1 else ttnn.concat(outs, dim=2)
         out = ops.linear(o, self.wo, dtype=ttnn.float32)

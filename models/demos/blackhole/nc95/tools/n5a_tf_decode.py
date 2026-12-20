@@ -69,7 +69,7 @@ def main():
                 for bi, L in m.layers.items():
                     if L["kind"] == "gdp":
                         L["mixer"].alloc_verify(st["layers"][bi], a.rows)
-            smax = int(tuple(next(st["layers"][bi] for bi, L in m.layers.items() if L["kind"] == "dsa")["k"].shape)[-2])
+            smax = int(tuple(next(st["layers"][bi] for bi, L in m.layers.items() if L["kind"] == "dsa")["ik"].shape)[-2])
             key_ar = m.key_arange(smax)
             tb = time.time()
             m.prefill(toks[: a.start], st)

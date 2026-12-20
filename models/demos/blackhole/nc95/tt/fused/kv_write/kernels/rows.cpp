@@ -7,13 +7,14 @@
 // copy (bitwise the per-row paged_update_cache). One core per (tensor, column tile).
 // Compile-time args: 0 T.
 // Runtime args: input address, cache address, position address, column tile j, Wt (column tiles of the tensor), row0
-// (N13 lanes: the rows are input rows row0..row0+T-1; 0 = B=1).
+// (N13 lanes: the rows are input rows row0..row0+T-1; 0 = B=1), limit (N30: cache rows; rows at positions >= limit are
+// not written: the small tile K / V caches of the first 2048 keys).
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/circular_buffer.h"
 
 namespace {
-constexpr uint32_t T = get_compile_time_arg_val(0);
+constexpr uint32_t T_max = get_compile_time_arg_val(0);
 constexpr uint32_t cb_buf = 0, cb_pos = 1;
 constexpr uint32_t tile_bytes = 2048, face_bytes = 512, row_bytes = 32;
 
@@ -27,6 +28,7 @@ void kernel_main() {
     const uint32_t j = get_arg_val<uint32_t>(3);
     const uint32_t Wt = get_arg_val<uint32_t>(4);
     const uint32_t row0 = get_arg_val<uint32_t>(5);
+    const uint32_t limit = get_arg_val<uint32_t>(6);
     const InterleavedAddrGen<true> IN = {.bank_base_address = in_addr, .page_size = tile_bytes};
     const InterleavedAddrGen<true> CA = {.bank_base_address = cache_addr, .page_size = tile_bytes};
     const InterleavedAddrGen<true> PO = {.bank_base_address = pos_addr, .page_size = 4};
@@ -37,6 +39,10 @@ void kernel_main() {
     noc_async_read(IN.get_noc_addr(j), l1, tile_bytes);
     noc_async_read_barrier();
     const uint32_t p = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(l1_pos);
+    if (p >= limit) {
+        return;
+    }
+    const uint32_t T = (limit - p < T_max) ? limit - p : T_max;
     const uint32_t tr0 = p >> 5, r0 = p & 31;
     const uint32_t ntiles = (r0 + T > 32) ? 2 : 1;
     for (uint32_t k = 0; k < ntiles; ++k) {

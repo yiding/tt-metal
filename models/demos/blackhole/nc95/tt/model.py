@@ -49,7 +49,11 @@ RESID_PREFILL = os.environ.get("NC95_RESID_PREFILL", "1") != "0"
 # trace region exist by then) from the largest free DRAM block, against the worst-case prefill transient at max_ctx
 # (`prefill_need_mb`); NC95_PREFILL_SEG=<rows> fixes it.
 PREFILL_SEG = int(os.environ["NC95_PREFILL_SEG"]) if os.environ.get("NC95_PREFILL_SEG") else None
-PREFILL_SEG_MIN = 2048  # always allowed (the 262k / 2x131k configs' segment before N26)
+PREFILL_SEG_MIN = 2048
+# N33: prefill (rows > resid.MAX_ROWS, no trace dict) frees its dead activations at their last use: the embedded rows
+# after the stream fan-out, each replaced residual stream S, the mixer / FFN inputs, and each block output y after its
+# stream write (Python references kept them alive across the next layer: ~600 MB of the seg-8192 peak). Bitwise.
+PREFILL_FREE = os.environ.get("NC95_PREFILL_FREE", "1") != "0"  # always allowed (the 262k / 2x131k configs' segment before N26)
 PREFILL_SEG_CHOICES = (8192, 4096)
 # fraction of the largest free block a segment's worst-case transient may take: the rest absorbs fragmentation (262k
 # seg 4096 died at an ~0.8 GB need with 1.09 GB free: 324 MB free but no 101 MB block) and the program-cache growth
@@ -267,7 +271,7 @@ class NC95Device:
         T = tokens.numel()
         pos = st["pos"]
         assert pos + T <= self.max_ctx, (pos, T, self.max_ctx)
-        h = self.forward_x(self.embed(tokens), st, pos, trace)
+        h = self.forward_x(self.embed(tokens), st, pos, trace, own_x=True)
         st["pos"] = pos + T
         self.masks.clear()
         return h
@@ -323,12 +327,16 @@ class NC95Device:
         for d in self.decoders:
             d.release()
 
-    def forward_x(self, x, st, pos, trace=None):
-        """Blocks + final read on embedded rows x fp32 [1, 1, T, D] at pos (int or DevPos); does not touch st["pos"]."""
+    def forward_x(self, x, st, pos, trace=None, own_x=False):
+        """Blocks + final read on embedded rows x fp32 [1, 1, T, D] at pos (int or DevPos); does not touch st["pos"].
+        own_x: x is this call's own temporary (forward's embedding), freed once fanned out (N33, prefill rows)."""
         S = ttnn.multiply(x, self.ones3)  # [1, 3, T, D]
         rows = int(tuple(x.shape)[-2])
+        free = PREFILL_FREE and rows > resid.MAX_ROWS and trace is None
+        if free and own_x:
+            ttnn.deallocate(x)
         if RESID_FUSED and (rows <= resid.MAX_ROWS or RESID_PREFILL) and len(self.layers) == len(self.d.blocks):
-            return self._forward_fused_resid(S, st, pos, trace)
+            return self._forward_fused_resid(S, st, pos, trace, free=free)
         for bi in sorted(self.layers):
             S = self.block(bi, S, st, pos, trace)
         return self.ops.read(S, self.readout, self.final_norm)
@@ -343,9 +351,24 @@ class NC95Device:
             rd.append((L["short_read_h"], L["short_norm_r"]))
         return rd
 
-    def _forward_fused_resid(self, S, st, pos, trace=None):
+    def _forward_fused_resid(self, S, st, pos, trace=None, free=False):
         """forward_x's blocks with each stream write fused with the reads after it (tt/fused/resid); the same math as
-        block() + ops.read up to the RMS statistic's summation order."""
+        block() + ops.read up to the RMS statistic's summation order. free (N33, prefill): S (the caller's fan-out
+        included), the mixer / FFN inputs and the block outputs are deallocated at their last use."""
+
+        def drop(*ts):
+            if free:
+                for t in ts:
+                    if isinstance(t, ttnn.Tensor):
+                        ttnn.deallocate(t)
+
+        def write(S, **kw):
+            Sn, outs = resid.run(S, **kw)
+            if free and Sn.buffer_address() != S.buffer_address():
+                ttnn.deallocate(S)
+            drop(kw.get("y"))
+            return Sn, outs
+
         order = sorted(self.layers)
         pp = RESID_FOLD and trace is None  # block outputs as the gathered TP partials (summed inside the write)
         _, outs = resid.run(S, reads=self._reads_of(order[0]))
@@ -359,17 +382,19 @@ class NC95Device:
                 y = L["mixer"](xm, ls, verify=dev and _has_snap(ls) and _lane_rows(pos, xm) > 1, chunked=not dev, parts=pp)
             else:
                 y = L["mixer"](xm, ls, pos, self.masks, parts=pp)
+            drop(xm)
             if trace is not None:
                 trace[(bi, "mixer")] = y
             cr = L["conn_a_h"]
             if L["ffn"] != "none":
-                S, (xf,) = resid.run(S, y=y, ret=cr["ret"], wr=cr["write"], reads=[(L["conn_f_h"]["read"], L["ffn_norm_r"])])
+                S, (xf,) = write(S, y=y, ret=cr["ret"], wr=cr["write"], reads=[(L["conn_f_h"]["read"], L["ffn_norm_r"])])
                 y = L["ffn_mod"](xf, parts=pp) if L["ffn"] == "dense" else L["ffn_mod"](xs, xf, parts=pp)
+                drop(xf, xs)
                 if trace is not None:
                     trace[(bi, "ffn")] = y
                 cr = L["conn_f_h"]
-            S, outs = resid.run(S, y=y, ret=cr["ret"], wr=cr["write"],
-                                reads=self._reads_of(order[n + 1] if n + 1 < len(order) else None))
+            S, outs = write(S, y=y, ret=cr["ret"], wr=cr["write"],
+                            reads=self._reads_of(order[n + 1] if n + 1 < len(order) else None))
         return outs[0]
 
     def head_top1(self, h, vocab_ar):

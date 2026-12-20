@@ -60,11 +60,14 @@ def grid_points(P: int, seg: int, room: int, start: int = 0, forms=None) -> list
     return [h for h in range((start // seg + 1) * seg, P + 1, seg) if h in bounds]
 
 
-def dsa_program(a: int, F: int, smax: int, gran: int, *, continuation: bool, topk: int = TOPK, select: int = 1):
+def dsa_program(a: int, F: int, smax: int, gran: int, *, continuation: bool, topk: int = TOPK, select: int | None = None):
     """The DSA prefill program key of a pass of form F at tile row a (tt/dsa.DSALayer.__call__ / prefill_select):
     ("select", F, W) or ("dense", F, Sp) for the masked-dense chunks. A continuation pass with <= topk keys (a > 0,
     a + F <= topk) would make the dense path's Sp follow a (new shapes); it takes the dense path at the fixed width
-    Sp = topk instead (masks are runtime values): one key per form."""
+    Sp = topk instead (masks are runtime values): one key per form. select: NC95_DSA_PREFILL_SELECT (dsa.PREFILL_SELECT)
+    by default."""
+    if select is None:
+        from models.demos.blackhole.nc95.tt.dsa import PREFILL_SELECT as select
     if select and (a + F > topk or select >= 2) and smax >= topk:
         return ("select", F, max(topk, min(smax, -(-(a + F) // gran) * gran)))
     return ("dense", F, topk if continuation and a > 0 else None)

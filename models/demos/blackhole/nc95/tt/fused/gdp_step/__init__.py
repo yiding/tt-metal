@@ -172,6 +172,8 @@ def run(P, db, win, taps, gc, o_norm, S, *, heads: int, rows: int, snap=None, hi
         defines.append(("GDP_DEBUG", "1"))
     if os.environ.get("NC95_GDP_ZONES") == "1":  # DP12 measurement only: compute profiler zones (kernels/gdp_zone.h)
         defines.append(("GDP_ZONES", "1"))
+    if os.environ.get("NC95_GDP_POISON_GALL") == "1":  # N44 check build only: the gate tiles no core reads -> NaN
+        defines.append(("GDP_POISON_GALL", "1"))
     noc = None
     if B > 1 or dvs > 1:
         from models.demos.blackhole.nc95.tt.fused import resid

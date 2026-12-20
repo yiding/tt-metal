@@ -33,8 +33,12 @@
 #include "api/compute/eltwise_unary/softplus.h"
 #include "api/compute/eltwise_unary/rsqrt.h"
 #include "api/compute/eltwise_unary/binop_with_scalar.h"
+#ifdef GDP_POISON_GALL
+#include "api/compute/eltwise_unary/fill.h"
+#endif
 #include "../../kernels/gdp_rows.h"
 #include "../../kernels/gdp_split.h"
+#include "../../kernels/gdp_prologue_rows.h"  // N44
 #include "cbs.h"
 #include "../../kernels/gdp_zone.h"  // DP12 measurement zones (off by default)
 
@@ -65,8 +69,20 @@ ALWI void copy_in(uint32_t cb, uint32_t tile, uint32_t dst) {
     copy_tile(cb, tile, dst);
 }
 
-// exp(-A softplus(a + dt_bias)) over db tile 0 (decay columns) -> cb_gall tile 0; sigmoid(db tile k) -> tile 1 + k
-ALWI void gates() {
+// N44 live rows: the prologue's SFPU work (gates, l2 norms) runs over rows [0, lr) only (gdp_rows.h; rows up to
+// 4 * ceil(lr / 4) get the whole-tile arithmetic, so every valid row is bitwise the whole-tile result). Diagnostics
+// (GDP_DEBUG) dump whole gate / k tiles, so they keep whole tiles.
+#ifdef GDP_DEBUG
+constexpr uint32_t lr = 32;
+#else
+constexpr uint32_t lr = rows;
+#endif
+
+// exp(-A softplus(a + dt_bias)) over db tile 0 (decay columns) -> cb_gall tile 0; sigmoid(db tile k) -> tile 1 + k.
+// Readers: the recurrence reads cb_gall only at (row t < rows, column head) of tile 0 and (t, heads + 3 head + i,
+// i < 3) of tiles 1 + k (read_tile_value), so only rows [0, lr) of tile 0 and of this head's one or two beta tiles
+// are computed; the other gate tiles are left unwritten (GDP_POISON_GALL, a check build: NaN-filled).
+ALWI void gates(uint32_t head) {
     CircularBuffer(cb_db).wait_front(dbt);
     CircularBuffer(cb_gc).wait_front(2);
     CircularBuffer(cb_gall).reserve_back(1 + dbt);
@@ -75,26 +91,45 @@ ALWI void gates() {
     copy_in(cb_db, 0, 0);
     copy_in(cb_gc, 0, 1);
     add_binary_tile_init();
-    add_binary_tile(0, 1, 0);
+    gdp_rows::add<lr>(0, 1, 0);
     softplus_tile_init();
-    softplus_tile(0, one_bits, one_bits, twenty_bits);
+    gdp_rows::softplus<lr>(0, one_bits, one_bits, twenty_bits);
     copy_in(cb_gc, 1, 1);
     mul_binary_tile_init();
-    mul_binary_tile(0, 1, 0);
+    gdp_rows::mul<lr>(0, 1, 0);
     exp_tile_init<false>();
-    exp_tile<false>(0);
+    gdp_rows::exp<lr>(0);
     tile_regs_commit();
     tile_regs_wait();
-    pack_tile(0, cb_gall);
+    pack_tile<true>(0, cb_gall, 0);
     tile_regs_release();
+#ifdef GDP_DEBUG
+    const uint32_t k0 = 0, k1 = dbt - 1;
+#else
+    const uint32_t k0 = (heads + 3 * head) / 32, k1 = (heads + 3 * head + 2) / 32;
+#endif
+#ifdef GDP_POISON_GALL
     for (uint32_t k = 0; k < dbt; ++k) {
+        if (k >= k0 && k <= k1) {
+            continue;
+        }
+        tile_regs_acquire();
+        fill_tile_init();
+        fill_tile(0, __builtin_nanf(""));
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_tile<true>(0, cb_gall, 1 + k);
+        tile_regs_release();
+    }
+#endif
+    for (uint32_t k = k0; k <= k1; ++k) {
         tile_regs_acquire();
         copy_in(cb_db, k, 0);
         sigmoid_tile_init<false>();
-        sigmoid_tile<VectorMode::RC, false>(0);
+        gdp_rows::sigmoid<lr>(0);
         tile_regs_commit();
         tile_regs_wait();
-        pack_tile(0, cb_gall);
+        pack_tile<true>(0, cb_gall, 1 + k);
         tile_regs_release();
     }
     CircularBuffer(cb_gall).push_back(1 + dbt);
@@ -137,7 +172,9 @@ ALWI void conv() {
 // rsqrt(sum_row(x * x) * scale + eps) over `n` tiles of the copy CB src from `base`, broadcast over the columns ->
 // cb_rsf. The squares and their sum stay on the SFPU in fp32 (an FPU matmul against an all-ones tile loses ~2^-12 of
 // the row sum once the terms' exponents spread, and reduce_tile keeps ~14 bits: n5a_fpu_probe). The column-0 result
-// is broadcast as hi + lo (two bcast_cols products accumulating keep ~20 bits).
+// is broadcast as hi + lo (two bcast_cols products accumulating keep ~20 bits). The element-wise SFPU steps run over
+// rows [0, R) (N44: R = lr for the l2 norms, 32 = whole tiles for the gated norm); the row reduce is per row.
+template <uint32_t R>
 ALWI void row_stat(uint32_t src, uint32_t base, uint32_t n, bool scale, uint32_t eps_bits) {
     CircularBuffer(src).wait_front(base + n);
     CircularBuffer(cb_sqh).reserve_back(1);
@@ -149,23 +186,23 @@ ALWI void row_stat(uint32_t src, uint32_t base, uint32_t n, bool scale, uint32_t
         copy_in(src, base + t, d);
         copy_tile(src, base + t, d + 1);
         mul_binary_tile_init();
-        mul_binary_tile(d, d + 1, d);
+        gdp_rows::mul<R>(d, d + 1, d);
         if (t > 0) {
             add_binary_tile_init();
-            add_binary_tile(0, 1, 0);
+            gdp_rows::add<R>(0, 1, 0);
         }
     }
     sfpu_reduce_init<PoolType::SUM, DataFormat::Float32>();
     sfpu_reduce<PoolType::SUM, DataFormat::Float32, ReduceDim::REDUCE_ROW>(0);
     binop_with_scalar_tile_init();
     if (scale) {
-        mul_unary_tile(0, inv_dv_bits);
+        gdp_rows::binop_scalar<R, MUL_UNARY>(0, inv_dv_bits);
     }
-    add_unary_tile(0, eps_bits);
+    gdp_rows::binop_scalar<R, ADD_UNARY>(0, eps_bits);
     rsqrt_tile_init();
-    rsqrt_tile(0);
+    gdp_rows::rsqrt<R>(0);
     gdp_split_tile_init();
-    gdp_split_tile(0, 1, 2);
+    gdp_rows::split<R>(0, 1, 2);
     tile_regs_commit();
     tile_regs_wait();
     pack_tile(1, cb_sqh);
@@ -192,10 +229,14 @@ ALWI void row_stat(uint32_t src, uint32_t base, uint32_t n, bool scale, uint32_t
     CircularBuffer(cb_sql).pop_front(1);
 }
 
-// out = x * rsqrt(sum(x * x) + 1e-6) for the head's 4 tiles of src from `base`, as hi / lo
+// out = x * rsqrt(sum(x * x) + 1e-6) for the head's 4 tiles of src from `base`, as hi / lo. N44: over rows
+// [0, lr) only. The padding rows' hi / lo stay finite (hi: the row statistic's padding (2 x the last tile's column 0),
+// lo: the released DST's zeros, as the matmuls' empty-DST accumulation relies on): q / k padding rows reach only
+// padding rows of vread / o (vread's are not read: the row-limited sub keeps v there; o's are masked to 0) and, as k
+// columns, the k^T delta contraction against delta's padding rows, which the one-hot mask makes exact zeros.
 ALWI void l2_norm(uint32_t src, uint32_t base, uint32_t out_h, uint32_t out_l) {
     CircularBuffer(src).wait_front(base + head_tiles);
-    row_stat(src, base, head_tiles, false, eps_l2_bits);
+    row_stat<lr>(src, base, head_tiles, false, eps_l2_bits);
     CircularBuffer(cb_rsf).wait_front(1);
     CircularBuffer(out_h).reserve_back(head_tiles);
     CircularBuffer(out_l).reserve_back(head_tiles);
@@ -205,9 +246,9 @@ ALWI void l2_norm(uint32_t src, uint32_t base, uint32_t out_h, uint32_t out_l) {
         copy_in(src, base + t, 0);
         copy_in(cb_rsf, 0, 1);
         mul_binary_tile_init();
-        mul_binary_tile(0, 1, 0);
+        gdp_rows::mul<lr>(0, 1, 0);
         gdp_split_tile_init();
-        gdp_split_tile(0, 1, 2);
+        gdp_rows::split<lr>(0, 1, 2);
         tile_regs_commit();
         tile_regs_wait();
         pack_tile(1, out_h);
@@ -485,7 +526,7 @@ ALWI void gated_norm(uint32_t d) {
     CircularBuffer(cb_g).wait_front(dv_tiles);
     GZE
     GZB("g-gn-stat")
-    row_stat(cb_g, 0, dv_tiles, true, eps_rms_bits);
+    row_stat<32>(cb_g, 0, dv_tiles, true, eps_rms_bits);
     GZE
     GZONE("g-gn-out")
 
@@ -521,7 +562,7 @@ void kernel_main() {
     compute_kernel_hw_startup(cb_slot, cb_tap, cb_qc);
     CircularBuffer(cb_one).wait_front(1);
 
-    GZB("g-gates") gates(); GZE
+    GZB("g-gates") gates(head); GZE
     GZB("g-conv") conv(); GZE
     GZB("g-l2")
     l2_norm(cb_qc, 0, cb_qh, cb_ql);

@@ -33,12 +33,26 @@ def cache(smax, g):
     return x.view(torch.bfloat16)
 
 
+def classify(x, y):
+    """Counts of differing bf16 bit patterns (int16 tensors x = exact, y = test) by kind: "denormal" (x a denormal),
+    "neg_zero" (x = -0), "nan" (x a NaN), "other" (anything else: a real mismatch)."""
+    d = x != y
+    xv = x[d].to(torch.int32) & 0xFFFF
+    exp, man = (xv >> 7) & 0xFF, xv & 0x7F
+    den = (exp == 0) & (man != 0)
+    nz = xv == 0x8000
+    nan = (exp == 0xFF) & (man != 0)
+    return {"denormal": int(den.sum()), "neg_zero": int(nz.sum()), "nan": int(nan.sum()),
+            "other": int((~(den | nz | nan)).sum())}
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--rows", type=int, nargs="*", default=[1, 2, 3, 4])
     ap.add_argument("--smax", type=int, default=4096)
     ap.add_argument("--cores", type=int, nargs="*", default=[0, 7])
     ap.add_argument("--seed", type=int, default=30)
+    ap.add_argument("--modes", nargs="*", default=["copy"], help="gather_packed modes: copy split tilize")
     ap.add_argument("--out")
     a = ap.parse_args()
     mesh = R.open_mesh(1)
@@ -67,9 +81,9 @@ def main():
             it = ttnn.from_torch((idx & 0xFFFFFFFF).view(1, 1, Rr, TOPK), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT,
                                  device=mesh, memory_config=DR)
             ref = [bits(t) for t in DS.gather(it, kt, vt)]
-            for c in a.cores:
-                got = [bits(t) for t in DS.gather_packed(it, kvp, cores=c or None)]
-                r = {"R": Rr, "cores": c}
+            for mode, c in [(m, c) for m in a.modes for c in a.cores]:
+                got = [bits(t) for t in DS.gather_packed(it, kvp, cores=c or None, mode=mode)]
+                r = {"R": Rr, "cores": c, "mode": mode}
                 for name, x, y in zip(("kg", "vg", "mask"), ref, got):
                     r[name] = bool(torch.equal(x, y))
                     if not r[name]:
@@ -80,7 +94,13 @@ def main():
                             kk = f"{xv & 0xFFFF:04x}->{yv & 0xFFFF:04x}"
                             pairs[kk] = pairs.get(kk, 0) + 1
                         r[name + "_pairs"] = dict(sorted(pairs.items(), key=lambda t: -t[1])[:12])
-                    ok &= r[name]
+                        if name != "mask":
+                            r[name + "_class"] = classify(x, y)
+                    if mode == "tilize":  # not expected bitwise: judged by its classes
+                        r[name + "_ok"] = r[name] or (name != "mask" and r[name + "_class"]["other"] == 0)
+                        ok &= r[name + "_ok"]
+                    else:
+                        ok &= r[name]
                 res["runs"].append(r)
                 print(json.dumps(r), flush=True)
             # host check of the reference itself: kg row (r, c) = k[idx] (sentinel -> row 0)

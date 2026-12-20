@@ -1,0 +1,278 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""N35 stage 4 client: drive a running `nc95_vllm_serve.sh serve` (stdlib only) and compare with tools/n23_bench.
+
+  greedy   completions on token-id prompts (temperature 0, return_token_ids): token ids vs the bench's greedy gen;
+  sampled  the same prompts at temperature 1.0 with the bench's seeds (seed_for(base, id, 0)): ids vs the bench's
+           sampled gen (same draws: the device keys them by (seed, position)), streamed: decode tok/s per request;
+  chat     sampled chat completions (reasoning_effort low / high), streamed: TTFT and inter-token gaps, reasoning split;
+  ttft     ctx1k / ctx8k / ctx32k prompts, 2 output tokens, streamed: time to the first token (each twice);
+  pairs    (--concurrency 2) the prompts two at a time: per-request ids (greedy) and aggregate tok/s (sampled).
+
+    python tools/n35_serve_gate.py --url http://127.0.0.1:8251 --prompts .../bench_prompts.json --out gate.json \
+        [--ref ref_b1.json] [--concurrency 2]
+"""
+
+import argparse
+import json
+import threading
+import time
+import urllib.error
+import urllib.request
+import zlib
+
+EOS = 2
+
+
+def seed_for(base, pid, rep):  # tools/n23_bench.seed_for
+    return (zlib.crc32(pid.encode()) ^ (base + rep * 0x9E3779B9)) & ((1 << 63) - 1)
+
+
+def post(url, body, stream=False, timeout=1800):
+    req = urllib.request.Request(url, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
+    t0 = time.perf_counter()
+    try:
+        r = urllib.request.urlopen(req, timeout=timeout)
+    except urllib.error.HTTPError as e:
+        return {"error": e.code, "body": e.read().decode(errors="replace")[:2000], "t": time.perf_counter() - t0}
+    if not stream:
+        out = json.loads(r.read())
+        out["_wall"] = time.perf_counter() - t0
+        return out
+    events = []  # (seconds since the request, chunk)
+    for raw in r:
+        line = raw.decode().strip()
+        if not line.startswith("data:"):
+            continue
+        data = line[5:].strip()
+        if data == "[DONE]":
+            break
+        events.append((time.perf_counter() - t0, json.loads(data)))
+    return {"events": events, "_wall": time.perf_counter() - t0}
+
+
+def wait_health(url, timeout):
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        try:
+            if urllib.request.urlopen(url + "/health", timeout=5).status == 200:
+                return time.time() - t0
+        except Exception:
+            pass
+        time.sleep(5)
+    raise SystemExit(f"server not healthy after {timeout} s")
+
+
+def strip_eos(ids):
+    ids = list(ids)
+    return ids[: ids.index(EOS) + 1] if EOS in ids else ids
+
+
+def stream_stats(ev, key):
+    """per chunk: arrival time and the tokens it carried"""
+    arr = []
+    for t, c in ev:
+        ch = c["choices"][0] if c.get("choices") else None
+        if ch is None:
+            continue
+        ids = ch.get("token_ids") or []
+        if key == "chat":
+            d = ch.get("delta", {})
+            n = len(ids) if ids else int(bool(d.get("content") or d.get("reasoning_content") or d.get("reasoning")))
+        else:
+            n = len(ids) if ids else int(bool(ch.get("text")))
+        if n:
+            arr.append((t, n, ids))
+    if not arr:
+        return {"chunks": 0}
+    toks = sum(n for _, n, _ in arr)
+    gaps = sorted(b[0] - a[0] for a, b in zip(arr, arr[1:]))
+    out = {"ttft_s": arr[0][0], "chunks": len(arr), "tokens": toks, "last_s": arr[-1][0],
+           "ids": [i for _, _, ids in arr for i in ids]}
+    if len(arr) > 1:
+        out["decode_tok_s"] = (toks - arr[0][1]) / (arr[-1][0] - arr[0][0])
+        out["gap_ms_p50"] = 1e3 * gaps[len(gaps) // 2]
+        out["gap_ms_p90"] = 1e3 * gaps[int(len(gaps) * 0.9)]
+        out["gap_ms_max"] = 1e3 * gaps[-1]
+        out["tokens_per_chunk"] = toks / len(arr)
+    return out
+
+
+def completion(url, model, p, max_new, temperature, seed=None, stream=False):
+    body = {"model": model, "prompt": p["tokens"], "max_tokens": max_new, "temperature": temperature, "top_p": 1.0,
+            "return_token_ids": True}
+    if seed is not None:
+        body["seed"] = seed
+    if stream:
+        body["stream"] = True
+        r = post(url + "/v1/completions", body, stream=True)
+        if "error" in r:
+            return r
+        s = stream_stats(r["events"], "completion")
+        s["wall_s"] = r["_wall"]
+        return s
+    r = post(url + "/v1/completions", body)
+    if "error" in r:
+        return r
+    ch = r["choices"][0]
+    return {"ids": ch.get("token_ids"), "finish": ch.get("finish_reason"), "wall_s": r["_wall"],
+            "usage": r.get("usage")}
+
+
+def ref_gens(path, arm, greedy):
+    """{prompt id: gen} from an n23_bench JSON (B=1 items, else the B=2 seqs)"""
+    if not path:
+        return {}
+    d = json.load(open(path))
+    if bool(d["args"].get("greedy")) != greedy:
+        return {}
+    if d.get("b1"):
+        return {i["id"]: i["gen"] for i in d["b1"]["items"] if i["arm"] == arm and i["rep"] == 0}
+    return {k: v["gen"] for k, v in d["b2"][arm]["seqs"].items()}
+
+
+def run_parallel(fns):
+    res = [None] * len(fns)
+
+    def go(i, f):
+        res[i] = f()
+
+    th = [threading.Thread(target=go, args=(i, f)) for i, f in enumerate(fns)]
+    t0 = time.perf_counter()
+    for t in th:
+        t.start()
+    for t in th:
+        t.join()
+    return res, time.perf_counter() - t0
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--url", default="http://127.0.0.1:8251")
+    ap.add_argument("--model", default="nc95")
+    ap.add_argument("--prompts", required=True)
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--ids", nargs="*", default=["capital", "math", "code", "long"])
+    ap.add_argument("--ttft-ids", nargs="*", default=["ctx1k", "ctx8k", "ctx32k"])
+    ap.add_argument("--max-new", type=int, default=0, help="0 = the prompt's max_new")
+    ap.add_argument("--seed", type=int, default=20261219)
+    ap.add_argument("--ref-greedy", help="n23_bench --greedy JSON (same max_ctx / seg / prompts)")
+    ap.add_argument("--ref-sampled", help="n23_bench sampled JSON")
+    ap.add_argument("--arm", default="d2")
+    ap.add_argument("--concurrency", type=int, default=1)
+    ap.add_argument("--health-timeout", type=int, default=3600)
+    ap.add_argument("--checks", nargs="*", default=["greedy", "sampled", "chat", "ttft", "pairs"])
+    a = ap.parse_args()
+    P = {p["id"]: p for p in json.load(open(a.prompts))}
+    out = {"args": vars(a), "health_s": wait_health(a.url, a.health_timeout), "checks": {}}
+    print("healthy after", round(out["health_s"], 1), "s", flush=True)
+    rg, rs = ref_gens(a.ref_greedy, a.arm, True), ref_gens(a.ref_sampled, a.arm, False)
+    n_of = {i: a.max_new or P[i]["max_new"] for i in P}
+    ok_all = True
+
+    def save():
+        out["ok"] = ok_all
+        json.dump(out, open(a.out, "w"), indent=1)
+
+    if "greedy" in a.checks:
+        res = {}
+        for i in a.ids:
+            r = completion(a.url, a.model, P[i], n_of[i], 0.0)
+            if "error" not in r and i in rg:
+                r["ref_match"] = strip_eos(r["ids"]) == strip_eos(rg[i][: n_of[i]])
+                if not r["ref_match"]:
+                    a_, b_ = strip_eos(r["ids"]), strip_eos(rg[i][: n_of[i]])
+                    r["first_diff"] = next((j for j, (x, y) in enumerate(zip(a_, b_)) if x != y), min(len(a_), len(b_)))
+            res[i] = r
+            ok_all &= "error" not in r and r.get("ref_match", True)
+            print("greedy", i, {k: v for k, v in r.items() if k != "ids"}, flush=True)
+        out["checks"]["greedy"] = res
+        save()
+    if "sampled" in a.checks:
+        res = {}
+        for i in a.ids:
+            r = completion(a.url, a.model, P[i], n_of[i], 1.0, seed=seed_for(a.seed, i, 0), stream=True)
+            if "error" not in r and i in rs:
+                r["ref_match"] = strip_eos(r["ids"]) == strip_eos(rs[i][: n_of[i]])
+            res[i] = r
+            ok_all &= "error" not in r and r.get("ref_match", True)
+            print("sampled", i, {k: v for k, v in r.items() if k != "ids"}, flush=True)
+        tok = sum(r.get("tokens", 0) - 1 for r in res.values() if "decode_tok_s" in r)
+        sec = sum(r["last_s"] - r["ttft_s"] for r in res.values() if "decode_tok_s" in r)
+        out["checks"]["sampled"] = {"items": res, "decode_tok_s": tok / sec if sec else None}
+        print("sampled decode tok/s", out["checks"]["sampled"]["decode_tok_s"], flush=True)
+        save()
+    if "chat" in a.checks:
+        res = {}
+        for effort in ("low", "high"):
+            body = {"model": a.model, "messages": [{"role": "user", "content": "Explain in a few sentences why the sky "
+                                                    "is blue, then give the answer to 17 * 23."}],
+                    "max_tokens": 512, "temperature": 1.0, "top_p": 1.0, "reasoning_effort": effort, "stream": True,
+                    "return_token_ids": True}
+            r = post(a.url + "/v1/chat/completions", body, stream=True)
+            if "error" in r:
+                res[effort] = r
+                ok_all = False
+                continue
+            s = stream_stats(r["events"], "chat")
+            text = "".join((c["choices"][0].get("delta", {}).get("content") or "") for _, c in r["events"] if c.get("choices"))
+            reason = "".join((c["choices"][0].get("delta", {}).get("reasoning_content")
+                              or c["choices"][0].get("delta", {}).get("reasoning") or "")
+                             for _, c in r["events"] if c.get("choices"))
+            s.update({"content": text[:600], "reasoning_chars": len(reason), "content_chars": len(text)})
+            s.pop("ids", None)
+            res[effort] = s
+            ok_all &= s.get("tokens", 0) > 0
+            print("chat", effort, s, flush=True)
+        body = {"model": a.model, "messages": [{"role": "user", "content": "Say hello."}], "max_tokens": 64,
+                "temperature": 1.0, "reasoning_effort": "none"}
+        r = post(a.url + "/v1/chat/completions", body)
+        res["nonstream"] = {"error": r["error"], "body": r["body"]} if "error" in r else {
+            "content": r["choices"][0]["message"].get("content"), "usage": r.get("usage"), "wall_s": r["_wall"]}
+        ok_all &= "error" not in r
+        print("chat nonstream", res["nonstream"], flush=True)
+        out["checks"]["chat"] = res
+        save()
+    if "ttft" in a.checks:
+        res = {}
+        for i in a.ttft_ids:
+            runs = []
+            for _ in range(2):
+                r = completion(a.url, a.model, P[i], 2, 1.0, seed=1, stream=True)
+                runs.append({k: v for k, v in r.items() if k != "ids"})
+                ok_all &= "error" not in r
+            res[i] = {"prompt_len": len(P[i]["tokens"]), "runs": runs}
+            print("ttft", i, res[i], flush=True)
+        out["checks"]["ttft"] = res
+        save()
+    if "pairs" in a.checks and a.concurrency > 1:
+        res = {}
+        ids = a.ids
+        pairs = [ids[j : j + 2] for j in range(0, len(ids), 2)]
+        for kind, temp in (("greedy", 0.0), ("sampled", 1.0)):
+            agg_tok = agg_s = 0.0
+            items = {}
+            for pr in pairs:
+                fns = [lambda i=i: completion(a.url, a.model, P[i], n_of[i], temp,
+                                              seed=None if temp == 0 else seed_for(a.seed, i, 0), stream=True)
+                       for i in pr]
+                rr, wall = run_parallel(fns)
+                for i, r in zip(pr, rr):
+                    ref = (rg if temp == 0 else rs).get(i)
+                    if "error" not in r and ref is not None:
+                        r["ref_match"] = strip_eos(r["ids"]) == strip_eos(ref[: n_of[i]])
+                    ok_all &= "error" not in r and r.get("ref_match", True)
+                    items[i] = {k: v for k, v in r.items() if k != "ids"}
+                agg_tok += sum(r.get("tokens", 0) for r in rr)
+                agg_s += wall
+                print("pair", kind, pr, [items[i] for i in pr], round(wall, 2), flush=True)
+            res[kind] = {"items": items, "agg_tok_s_wall": agg_tok / agg_s if agg_s else None}
+        out["checks"]["pairs"] = res
+        save()
+    save()
+    print("N35 serve gate", "PASS" if ok_all else "FAIL", flush=True)
+
+
+if __name__ == "__main__":
+    main()

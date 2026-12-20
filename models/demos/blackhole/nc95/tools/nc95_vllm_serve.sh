@@ -1,0 +1,181 @@
+#!/bin/bash
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Serve nc95 (NemoChonk-Nano-95B-A7B, two p150 cards, TP2) under vLLM + vllm-tt-plugin (N35).
+#
+#   nc95_vllm_serve.sh serve [vllm serve arguments ...]
+#   nc95_vllm_serve.sh offline SCRIPT [script arguments ...]
+#   nc95_vllm_serve.sh env [vllm serve arguments ...]
+#
+# Run it inside the card lock, from anywhere (it cds to this workspace's root: kernel sources resolve from the CWD):
+#     /data/tools/tt-hw -n nc95-vllm models/demos/blackhole/nc95/tools/nc95_vllm_serve.sh serve --port 8251 \
+#         --served-model-name nc95
+#
+# serve    `vllm serve VIEW` (VIEW: the checkpoint's files + a generated HF config.json, see below) with this port's
+#          arguments, then yours. Listens on 127.0.0.1 unless you pass --host.
+# offline  `python SCRIPT ...` in the same environment; the LLM(...) keyword arguments are in NC95_VLLM_LLM_KWARGS and
+#          the model path in NC95_VLLM_MODEL:  llm = LLM(os.environ["NC95_VLLM_MODEL"], **json.loads(...KWARGS))
+#          (guard the script with `if __name__ == "__main__":`: the EngineCore is spawned).
+# env      print the environment and the serve command line; run nothing.
+#
+# What it sets (* keeps a value already in the environment):
+#   NC95_CHECKPOINT* (/data/models/NemoChonk-Nano-95B-A7B-Preview); the vLLM venv NC95_VLLM_VENV*
+#   (/data/venvs/vllm-q38fn: activate-q38fn.sh, this workspace first on PYTHONPATH); the plugin source
+#   NC95_VLLM_PLUGIN_SRC* (/data/q38fn-ws/plugin-nc95/src: the nemochonk config registration + mtp mapping, ahead of
+#   the venv's editable plugin) on PYTHONPATH; EXTRA_MODELS_DIR (this model's vllm_bundle) and TT_MODEL_CLASS_OVERRIDES
+#   (NemoChonkForCausalLM); VLLM_WORKER_MULTIPROC_METHOD=spawn; QWEN38_TP=2; TT_VISIBLE_DEVICES=0,1;
+#   TT_MESH_GRAPH_DESC_PATH* (the 400G descriptor tt-hw exports); OMP_NUM_THREADS* (4); PYTHONNOUSERSITE=1;
+#   NC95_SPEC_DEPTH* (2: the speculative depth K; the plan refuses any other K); NC95_VLLM_MIN_P* (0.005).
+# The model path is a view of the checkpoint (NC95_VLLM_VIEW_ROOT*, /data/models/nc95-cache/vllm-view): its files as
+#   symlinks without params.json (vLLM's tokenizer loader would parse it and fail) plus a generated HF config.json.
+# vLLM arguments: --config-format hf --tokenizer VIEW --tokenizer-mode mistral (tekken v15; reasoning_effort
+#   none..max reaches the chat template), --max-model-len (NC95_VLLM_MAX_MODEL_LEN*: 262080 at --max-num-seqs 1,
+#   131008 at 2), --max-num-seqs 1 (yours may set 2), --no-enable-prefix-caching (N34 reuses prefixes in the model),
+#   --speculative-config '{"method": "mtp", "num_speculative_tokens": K}' (NC95_VLLM_MTP=0: none, --max-num-seqs 1
+#   only), --reasoning-parser mistral, --tool-call-parser mistral --enable-auto-tool-choice, --host 127.0.0.1, and
+#   --additional-config '{"tt": {"l1_small_size": 24576, "trace_region_size": 64 MiB, "sample_on_device_mode": "all"}}'.
+#
+# Sampling: greedy and temperature >= 0.05 with top_p 1 and no top_k sample on the device with MTP; min_p is the
+# launch's NC95_VLLM_MIN_P (vLLM refuses a per-request min_p on a speculative launch). v1 limitation: penalties and
+# logprobs (vLLM's host sampler) and top_p < 1 / top_k (the model's host fallback) decode one token per step without
+# MTP, and at --max-num-seqs 2 such a request turns the other request's steps into ordinary decodes too.
+
+set -euo pipefail
+
+TOOLS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+MODEL_DIR="$(dirname "$TOOLS_DIR")"
+REPO_ROOT="$(cd "$MODEL_DIR/../../../.." && pwd)"
+
+mode="${1:-}"
+[[ $# -gt 0 ]] && shift
+case "$mode" in
+    serve | env) ;;
+    offline)
+        if [[ $# -lt 1 ]]; then
+            echo "nc95_vllm_serve.sh: offline needs a script" >&2
+            exit 2
+        fi
+        ;;
+    *)
+        echo "usage: nc95_vllm_serve.sh {serve [vllm serve args] | offline SCRIPT [args] | env [vllm serve args]}" >&2
+        exit 2
+        ;;
+esac
+
+venv="${NC95_VLLM_VENV:-/data/venvs/vllm-q38fn}"
+if [[ ! -f "$venv/activate-q38fn.sh" ]]; then
+    echo "nc95_vllm_serve.sh: no $venv/activate-q38fn.sh (set NC95_VLLM_VENV)" >&2
+    exit 2
+fi
+plugin_src="${NC95_VLLM_PLUGIN_SRC:-/data/q38fn-ws/plugin-nc95/src}"
+if [[ -n "$plugin_src" ]]; then
+    if [[ ! -d "$plugin_src/vllm_tt_plugin" ]]; then
+        echo "nc95_vllm_serve.sh: no vllm_tt_plugin under NC95_VLLM_PLUGIN_SRC=$plugin_src" >&2
+        exit 2
+    fi
+    export PYTHONPATH="$plugin_src${PYTHONPATH:+:$PYTHONPATH}" # (the activation puts this workspace first)
+fi
+export Q38_WS="$REPO_ROOT"
+set +u
+# shellcheck disable=SC1091
+source "$venv/activate-q38fn.sh"
+set -u
+
+export NC95_CHECKPOINT="${NC95_CHECKPOINT:-/data/models/NemoChonk-Nano-95B-A7B-Preview}"
+export QWEN38_TP=2
+export TT_VISIBLE_DEVICES=0,1
+export TT_MESH_GRAPH_DESC_PATH="${TT_MESH_GRAPH_DESC_PATH:-/data/config/p150_x2_400g_mesh_graph_descriptor.textproto}"
+export OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}"
+export PYTHONNOUSERSITE=1
+export VLLM_WORKER_MULTIPROC_METHOD=spawn
+export EXTRA_MODELS_DIR="$MODEL_DIR/vllm_bundle"
+nc95_class="NemoChonkForCausalLM=models.demos.blackhole.nc95.tools.nc95_vllm:NC95ForCausalLM"
+case ",${TT_MODEL_CLASS_OVERRIDES:-}," in
+    *",NemoChonkForCausalLM="* | *",TTNemoChonkForCausalLM="*) ;;
+    *) export TT_MODEL_CLASS_OVERRIDES="${TT_MODEL_CLASS_OVERRIDES:+$TT_MODEL_CLASS_OVERRIDES,}$nc95_class" ;;
+esac
+export NC95_SPEC_DEPTH="${NC95_SPEC_DEPTH:-2}"
+if [[ ! "$NC95_SPEC_DEPTH" =~ ^[1-7]$ ]]; then
+    echo "nc95_vllm_serve.sh: NC95_SPEC_DEPTH must be 1-7, got '$NC95_SPEC_DEPTH'" >&2
+    exit 2
+fi
+export NC95_VLLM_MIN_P="${NC95_VLLM_MIN_P:-0.005}"
+
+max_num_seqs=1
+user_max_model_len=""
+user_host=0
+user_spec=0
+if [[ "$mode" != offline ]]; then
+    user_args=("$@")
+    for ((i = 0; i < ${#user_args[@]}; i++)); do
+        case "${user_args[i]}" in
+            --max-num-seqs) max_num_seqs="${user_args[i + 1]:-1}" ;;
+            --max-num-seqs=*) max_num_seqs="${user_args[i]#*=}" ;;
+            --max-model-len) user_max_model_len="${user_args[i + 1]:-}" ;;
+            --max-model-len=*) user_max_model_len="${user_args[i]#*=}" ;;
+            --host | --host=*) user_host=1 ;;
+            --speculative-config | --speculative-config=*) user_spec=1 ;;
+        esac
+    done
+fi
+if [[ "$max_num_seqs" != 1 && "$max_num_seqs" != 2 ]]; then
+    echo "nc95_vllm_serve.sh: --max-num-seqs must be 1 or 2, got '$max_num_seqs'" >&2
+    exit 2
+fi
+if ((user_spec)); then
+    echo "nc95_vllm_serve.sh: the launcher sets --speculative-config (K = NC95_SPEC_DEPTH; NC95_VLLM_MTP=0 for none)" >&2
+    exit 2
+fi
+default_len=262080
+[[ "$max_num_seqs" == 2 ]] && default_len=131008
+MAX_MODEL_LEN="${user_max_model_len:-${NC95_VLLM_MAX_MODEL_LEN:-$default_len}}"
+mtp="${NC95_VLLM_MTP:-1}"
+if [[ "$mtp" != 0 && "$mtp" != 1 ]]; then
+    echo "nc95_vllm_serve.sh: NC95_VLLM_MTP must be 0 or 1, got '$mtp'" >&2
+    exit 2
+fi
+if [[ "$mtp" == 0 && "$max_num_seqs" == 2 ]]; then
+    echo "nc95_vllm_serve.sh: --max-num-seqs 2 runs the MTP lanes (NC95_VLLM_MTP=1)" >&2
+    exit 2
+fi
+SPEC_CONFIG="{\"method\": \"mtp\", \"num_speculative_tokens\": $NC95_SPEC_DEPTH}"
+
+cd "$REPO_ROOT"
+view_root="${NC95_VLLM_VIEW_ROOT:-/data/models/nc95-cache/vllm-view}"
+VIEW="$(python -m models.demos.blackhole.nc95.tools.nc95_vllm_core view "$NC95_CHECKPOINT" "$view_root")"
+export NC95_VLLM_MODEL="$VIEW"
+
+TT_CONFIG='{"tt": {"l1_small_size": 24576, "trace_region_size": 67108864, "sample_on_device_mode": "all"}}'
+spec_args=()
+spec_kwargs=""
+if [[ "$mtp" == 1 ]]; then
+    spec_args=(--speculative-config "$SPEC_CONFIG")
+    spec_kwargs=", \"speculative_config\": $SPEC_CONFIG"
+fi
+host_args=(--host 127.0.0.1)
+((user_host)) && host_args=()
+export NC95_VLLM_LLM_KWARGS="{\"config_format\": \"hf\", \"tokenizer\": \"$VIEW\", \"tokenizer_mode\": \"mistral\", \"max_model_len\": $MAX_MODEL_LEN, \"max_num_seqs\": 1, \"enable_prefix_caching\": false$spec_kwargs, \"additional_config\": $TT_CONFIG}"
+serve=(vllm serve "$VIEW" --config-format hf --tokenizer "$VIEW" --tokenizer-mode mistral
+    --max-model-len "$MAX_MODEL_LEN" --max-num-seqs "$max_num_seqs" --no-enable-prefix-caching "${spec_args[@]}"
+    --reasoning-parser mistral --tool-call-parser mistral --enable-auto-tool-choice "${host_args[@]}"
+    --additional-config "$TT_CONFIG")
+
+summary="nc95 vLLM launch: max_num_seqs $max_num_seqs, max_model_len $MAX_MODEL_LEN, MTP $([[ $mtp == 1 ]] && echo "K=$NC95_SPEC_DEPTH" || echo off), min_p $NC95_VLLM_MIN_P (every model-sampled row; per-request min_p is refused by vLLM under speculation); v1 limitation: penalties / logprobs / top_p<1 / top_k requests decode without MTP, and at max_num_seqs 2 slow the other request's steps too"
+case "$mode" in
+    env)
+        echo "$summary"
+        env | grep -E '^(NC95_|QWEN38_TP|TT_|VLLM_|EXTRA_MODELS_DIR=|OMP_NUM_THREADS=|PYTHONPATH=|PYTHONNOUSERSITE=|VIRTUAL_ENV=)' | sort
+        printf 'serve:'
+        printf ' %q' "${serve[@]}"
+        printf '\n'
+        ;;
+    serve)
+        echo "$summary" >&2
+        exec "${serve[@]}" "$@"
+        ;;
+    offline)
+        echo "$summary" >&2
+        exec python "$@"
+        ;;
+esac

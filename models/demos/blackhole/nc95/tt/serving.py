@@ -70,14 +70,10 @@ def _dsa_layer(m):
     return None, None
 
 
-def dsa_combos(m, st, seg: int) -> dict:
-    """{(form, key width): pass start} for every select-path pass any prefill on this model can run (plan_prefill
-    with full passes from 0 by seg; the greedy split of a tail that would pass the cache end)"""
-    bi, layer = _dsa_layer(m)
-    if layer is None:
-        return {}
-    smax = int(tuple(st["layers"][bi]["k"].shape)[-2])
-    room, forms, gran, topk = m.cache_rows(), M.prefill_forms(seg), M.dsa_gran(seg), layer.topk
+def serve_passes(m, seg: int) -> set:
+    """every (start, form) pass any prefill of at most m.max_ctx tokens can run (plan_prefill: full passes from 0 by
+    seg, forms that fit the cache rows, the greedy split of a tail that would pass the cache end)"""
+    room, forms = m.cache_rows(), M.prefill_forms(seg)
     passes = set()
     for a in range(0, room, seg):
         for F in forms:
@@ -86,8 +82,24 @@ def dsa_combos(m, st, seg: int) -> dict:
     for a0 in range(max(0, room - 2 * seg) // seg * seg, room, seg):  # the tails split near the cache end
         for n in range(1, min(seg, room - a0) + 1):
             passes.update((a0 + a, F) for a, _, F in M.plan_prefill(n, seg, room - a0, forms))
+    return passes
+
+
+def serve_forms(m, seg: int) -> list[int]:
+    """the row forms a prefill at this model's max_ctx can run (forms past the cache rows never occur)"""
+    return sorted({F for _, F in serve_passes(m, seg)})
+
+
+def dsa_combos(m, st, seg: int) -> dict:
+    """{(form, key width): pass start} for every select-path pass any prefill on this model can run (plan_prefill
+    with full passes from 0 by seg; the greedy split of a tail that would pass the cache end)"""
+    bi, layer = _dsa_layer(m)
+    if layer is None:
+        return {}
+    smax = int(tuple(st["layers"][bi]["k"].shape)[-2])
+    gran, topk = M.dsa_gran(seg), layer.topk
     out = {}
-    for a, F in sorted(passes):
+    for a, F in sorted(serve_passes(m, seg)):
         if not (PREFILL_SELECT and (a + F > topk or PREFILL_SELECT >= 2) and smax >= topk):
             continue  # the composed dense chunks (position 0 only): warmed by the form passes
         W = max(topk, min(smax, -(-(a + F) // gran) * gran))
@@ -101,7 +113,7 @@ def warm_prefill(m, st, seg: int, info: dict):
 
     mtp = "mtp" in st and m.mtp is not None
     t0 = time.time()
-    forms = M.prefill_forms(seg)
+    forms = serve_forms(m, seg)
     for F in forms:
         n = F - 1  # pad rows present: the row-mask programs
         m.reset_state(st)
@@ -247,7 +259,7 @@ def open_serving(m, states, decoders=(), seg: int | None = None, sampled: bool =
     seg = seg or m.prefill_seg()
     m.serve_seg = seg
     m.release_traces()
-    for F in M.prefill_forms(seg):  # the per-form row masks and the host-draw buffers: allocated before any capture
+    for F in serve_forms(m, seg):  # the per-form row masks and the host-draw buffers: allocated before any capture
         m.row_mask(F, 0)
     m.samp_host()
     emb = getattr(m, "emb_dev", None)  # the 0.8 GB device embedding table (spec decoders): placed after the prefill warm

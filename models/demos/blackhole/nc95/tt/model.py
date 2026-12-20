@@ -102,13 +102,13 @@ def dsa_gran(seg: int) -> int:
 def plan_prefill(P: int, pass_rows: int, room: int, forms: tuple[int, ...] | None = None) -> list[tuple[int, int, int]]:
     """Passes (start, real rows, form rows) of a P-token prefill from 0: full passes of pass_rows, then the tail padded
     to the smallest form; a pass never reaches past `room` (the cache rows): a tail that does is split greedily into
-    the largest forms that fit."""
+    the largest forms that fit (the last 32 rows before the cache end: a 32-row form)."""
     forms = forms or prefill_forms(pass_rows)
     out, a = [], 0
     while a < P:
         n = min(pass_rows, P - a)
-        fits = [f for f in forms if a + f <= room]
-        assert fits, (a, room, forms)
+        fits = [f for f in forms if a + f <= room] or [32]  # (a tail within 64 rows of the cache end: one tile row)
+        assert a + fits[0] <= room, (a, room, forms)
         cover = [f for f in fits if f >= n]
         F = cover[0] if cover else fits[-1]
         n = min(n, F)

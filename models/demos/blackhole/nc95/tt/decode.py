@@ -152,6 +152,18 @@ class Decoder:
         m.decoders.append(self)
         self.trace_mb = {}  # trace region in use after each capture (MB per card)
         self.samp = _samp_buffers(m) if rows == 1 else None  # N23 (allocated before any capture)
+        self.lg_h = None  # N32 serving: persistent host-draw logits tile (host_logits_buf); None: a fresh output
+
+    def host_logits_buf(self):
+        """N32: allocate the host-draw ("h") logits output fp32 [1, 1, rows, V/tp] once (open_serving, before the warm):
+        the "h" trace then copies its logits into it instead of keeping a fresh 16.7 MB output alive while the trace
+        lives (which moved the largest free DRAM block with the sampling mode). Values unchanged (an exact copy)."""
+        m = self.m
+        if self.lg_h is None:
+            self.lg_h = ttnn.from_torch(
+                torch.zeros(1, 1, self.rows, m.d.vocab), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=m.mesh,
+                mesh_mapper=ttnn.ShardTensorToMesh(m.mesh, dim=3) if m.tp > 1 else None, memory_config=DRAM)
+        return self.lg_h
 
     def _run(self, Sp, kind="g"):
         dp = self.inp.devpos(self.key_ar, Sp)
@@ -161,7 +173,12 @@ class Decoder:
             ttnn.deallocate(lg)
             return st, h
         if kind == "h":  # N23 host fallback (top_p < 1 / top_k): the logits
-            return self.m.ops.linear(h, self.m.W["head"], dtype=ttnn.float32), h
+            lg = self.m.ops.linear(h, self.m.W["head"], dtype=ttnn.float32)
+            if self.lg_h is None:
+                return lg, h
+            ttnn.copy(lg, self.lg_h)  # N32 serving: into the persistent tile
+            ttnn.deallocate(lg)
+            return self.lg_h, h
         return self.m.head_top1(h, self.vocab_ar), h
 
     def _token(self, out, kind, params, pos0):

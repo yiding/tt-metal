@@ -261,6 +261,10 @@ def open_serving(m, states, decoders=(), seg: int | None = None, sampled: bool =
     for F in serve_forms(m, seg):  # the per-form row masks and the host-draw buffers: allocated before any capture
         m.row_mask(F, 0)
     m.samp_host()
+    for d in decoders:  # the plain decoders' host-draw logits tiles (fixed buffers, not trace outputs)
+        for x in ([d.one[0], d.multi] if isinstance(d, LaneDriver) else [d]):
+            if hasattr(x, "host_logits_buf") and x.samp is not None:
+                x.host_logits_buf()
     emb = getattr(m, "emb_dev", None)  # the 0.8 GB device embedding table (spec decoders): placed after the prefill warm
     if emb is not None:
         emb.release()

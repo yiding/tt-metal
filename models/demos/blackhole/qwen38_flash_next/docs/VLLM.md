@@ -19,9 +19,11 @@ bash "$MODEL/tools/qwen38_vllm_serve.sh" --tp 2 serve --served-model-name q38fn 
 - `--max-model-len 262080` selects the 262144 build (the context limit of one conversation).
 - `--max-num-seqs 2` gives two decode lanes and turns the interleaved prefill on.
 - `--kv-transfer-config` turns on the host swap. The serve script grows the pinned host memory limit by `host_gib`.
-- Start-up takes about 80-140 s with a warm JIT cache, plus about 4 s to reserve the host entries. The run prints
-  `"resident_count": 24` in `hybrid_expert_residency`: 24 of the 48 MoE layers keep their experts in DRAM, and the
-  other 24 run them on the CPU.
+- Start-up takes about 80-140 s with a warm JIT cache, plus about 4 s to reserve the host entries. The expert cache is
+  on by default here ([below](#decode-expert-cache)): the run prints `"resident_count": 7` in `hybrid_expert_residency`
+  (8 with MTP): 7 of the 48 MoE layers keep all their experts in DRAM, and the other 41 keep 85 per card there and run
+  the rest on the CPU. With `QWEN38_EXPERT_CACHE=0`, as in the 2026-11-24 measurements on this page, it is 24 (21 with
+  MTP).
 
 ## What the launch does
 
@@ -61,6 +63,36 @@ bash "$MODEL/tools/qwen38_vllm_serve.sh" --tp 2 serve --served-model-name q38fn 
 | `QWEN38_MTP_SAMPLED_DRAFTS` | 1 | with MTP: a sampled request's drafts are drawn on the device from the drafter's law and accepted by speculative sampling (D21; default since D21b). `0`: argmax drafts, point-mass acceptance. |
 | `QWEN38_MTP_SPEC_DEVICE_ACCEPT` | 1 | with MTP and `QWEN38_MTP_SAMPLED_DRAFTS` on: the accept program (`fused/mtp_spec_accept`) decides a sampled request's split passes on the device, so the host no longer stops mid-pass (D26, kernel D29; the default since D31). Requests the planner refuses (penalties, logprobs, top_k > 32, ...) keep the host-decided pass. `0`: every split pass host-decided, bitwise as before D26. Notes `2026-11-30 - q38fn d26 device mtp accept`, `2026-12-01 - q38fn d29 accept kernel speed`. |
 | fused candidate rows | on | with MTP: the split verify's candidate rows (head, tail and draft, B=1 and the seqs-2 batch) come from the greedy_tail scan's per-row lists (`fused/greedy_tail` `rows_scan` / `rows_merge`) instead of `ttnn.topk` (D32; the default since D34). Values are the chain's lane for lane; ids come in (value desc, id asc) order, which every consumer applies anyway, so the served tokens are the same. Saves ~2.5 ms per sampled pass at B=1 and ~3.3 ms per batch pass at B=2. `QWEN38_FUSED_OFF=candidate_row`: the topk chain, bitwise as before D32. Note `2026-12-02 - q38fn d32 cheaper candidate rows`. |
+
+## Structured outputs
+
+Served on this launch, with and without MTP: `response_format` (`json_schema`, `json_object`), `structured_outputs`
+(validated with `regex` and `choice`), and `tool_choice` `required`, a named function, or `auto` with
+`strict: true` tools (add `--enable-auto-tool-choice --tool-call-parser qwen3_coder`). Sampled or greedy, streamed or
+not, next to any other request, with logprobs, through a preemption and a next turn. vllm-tt-plugin compiles JSON
+grammars without free whitespace, so a request cannot loop on blanks.
+
+- **With MTP** a structured request keeps its drafts: vLLM cuts them to the prefix its grammar accepts, the lanes verify
+  them, and vLLM's accept walk samples every column under the grammar's mask (a `logits` verify). At
+  `--max-num-seqs 1` with MTP structured outputs are refused.
+- **With thinking on**, nothing is constrained before the end of the reasoning. vLLM's qwen3 parser also ends it at a
+  `<tool_call>` token, so a model that quotes one while thinking gets its grammar from there.
+- **Put the schema in the prompt too.** The mask guarantees the syntax only; a model that does not know the schema can
+  fill a legal string with anything until `max_tokens`.
+- **Refused** with MTP at `--max-num-seqs` > 1: `bad_words`, `allowed_token_ids`, `min_tokens`.
+- **Cost.** A step with a structured request runs on vLLM's host walk for every request in it. Sampled, 7k-token code
+  prompts, decode only (TP2, the launch above, note `2026-12-21 - q38fn so1 structured outputs with mtp`):
+
+  | live requests | MTP 4: ms per pass, tok/s each | MTP off: ms per step, tok/s each |
+  |---|---|---|
+  | one plain | 34, 79 | 23, 43 |
+  | one structured (thinking / JSON) | 50, 60 / 52, 51 | 44, 23 / 43, 24 |
+  | two plain | 46, 63 | 29, 34 |
+  | two structured (thinking / JSON) | 61, 49 / 66, 43 | 53, 19 / 53, 19 |
+  | structured JSON + plain | 64, 41 | 54, 19 |
+
+A chat text that quotes `<|image_pad|>` or `<|video_pad|>` (source code about this model family) is refused with a 400:
+the chat template's text is tokenized with its special tokens, so the server cannot tell it from an image's place.
 
 ## Decode expert cache
 
@@ -168,7 +200,7 @@ longer, and later prompts did not re-pin; at 72 GiB the first 1,064-token prompt
   and restored when the other ends, see above). The default stays 384,000. For true 2 x 262k concurrency set
   `QWEN38_QSA_POOL_TOKENS=524160`: both conversations then stay on the device to 262k, at the cost of two resident
   expert layers (22 instead of 24: about 2-3 ms/token of decode and about 2 s per 54k of prefill; measured above).
-- **MTP takes resident layers.** With MTP 4 `resident_count` is 21 instead of 24.
+- **MTP takes resident layers.** With MTP 4 and the expert cache off `resident_count` is 21 instead of 24.
 - **Pinned host memory.** The swap's entries and the offloaded experts share the pinned-memory LRU. The serve
   script's default covers both; an explicit `TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES` below them costs the first
   prompt after start-up about 1.5 s.

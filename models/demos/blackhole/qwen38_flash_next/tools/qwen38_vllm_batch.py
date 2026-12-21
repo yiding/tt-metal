@@ -75,6 +75,7 @@ import torch
 
 from models.demos.blackhole.qwen38_flash_next import vision_splice
 from models.demos.blackhole.qwen38_flash_next.chat import TOKENIZER_SIZE, VOCAB_SIZE
+from models.demos.blackhole.qwen38_flash_next.mrope import IMAGE_TOKEN_ID, VIDEO_TOKEN_ID
 from models.demos.blackhole.qwen38_flash_next.tools import qwen38_sampling as sampling_step
 from models.demos.blackhole.qwen38_flash_next.tools.qwen38_chat_session import Qwen38ChatChainError
 from models.demos.blackhole.qwen38_flash_next.tools.qwen38_vllm import (
@@ -161,12 +162,35 @@ def batch_request_refusal(params: Any, *, has_images: bool = False) -> str | Non
     return None
 
 
-def frontend_request_refusal(config: Any, processed_inputs: Any, params: Any) -> str | None:
-    """The frontend guard's decision for one request on the launch ``config`` (None: served). Only a launch of this
-    architecture with ``max_num_seqs`` > 1 refuses anything: penalties; images on the plain lanes (MTP off), which
-    carry no rotary shift (D22: the MTP lanes serve images, each lane carrying its prompt's shift); with MTP, the
-    controls :func:`speculative_batch_request_refusal` names."""
+def prompt_pads_refusal(processed_inputs: Any) -> str | None:
+    """SO1: why a prompt's image pads are not its images' (None: they are, or it has none). The chat template's text is
+    tokenized with its special tokens, so a user text that quotes ``<|image_pad|>`` (source code about this model
+    family) puts a pad without an image in the prompt. The prefill refuses that (``qwen38_vllm_vision.vision_inputs``),
+    and an exception there stops the engine for every client."""
 
+    prompt = processed_inputs or {}
+    ids = prompt.get("prompt_token_ids") or ()
+    if IMAGE_TOKEN_ID not in ids and VIDEO_TOKEN_ID not in ids:
+        return None
+    images = (prompt.get("mm_placeholders") or {}).get("image") or ()
+    if VIDEO_TOKEN_ID not in ids and len(vision_splice.image_spans(ids)) == len(images):
+        return None
+    return (
+        "the prompt's text contains the special token <|image_pad|> or <|video_pad|> outside an attached image, which "
+        "this server cannot tell from an image's place: remove it or split it (for example '<|image_ pad|>')"
+    )
+
+
+def frontend_request_refusal(config: Any, processed_inputs: Any, params: Any) -> str | None:
+    """The frontend guard's decision for one request on the launch ``config`` (None: served). Every launch of this
+    architecture refuses a prompt with stray image pads (:func:`prompt_pads_refusal`). Beyond that only one with
+    ``max_num_seqs`` > 1 refuses anything: penalties; images on the plain lanes (MTP off), which carry no rotary shift
+    (D22: the MTP lanes serve images, each lane carrying its prompt's shift); with MTP, the controls
+    :func:`speculative_batch_request_refusal` names."""
+
+    why = prompt_pads_refusal(processed_inputs) if launch_is_served_here(config) else None
+    if why is not None:
+        return why
     if not launch_is_batched(config):
         return None
     if not hasattr(params, "presence_penalty"):  # pooling params: not served by this model anyway
@@ -183,7 +207,7 @@ def install_request_guard() -> bool:
     """Refuse :func:`batch_request_refusal`'s requests in the frontend (a 400 to that client), before they reach the
     engine, where a refusal would stop the engine. The plugin has no model-level request check, so this wraps its
     platform's ``validate_request`` (the plugin is not changed; the clean fix is a model hook there). Only a launch of
-    this architecture with ``max_num_seqs`` > 1 is affected. True when the guard is (already) installed."""
+    this architecture is affected (:func:`frontend_request_refusal`). True when the guard is (already) installed."""
 
     try:
         import vllm_tt_plugin.platform as platform_module
@@ -254,7 +278,13 @@ def launch_is_batched(config: Any) -> bool:
     if config is None:
         return False
     seqs = int(getattr(getattr(config, "scheduler_config", None), "max_num_seqs", 1) or 1)
-    if seqs <= 1:
+    return seqs > 1 and launch_is_served_here(config)
+
+
+def launch_is_served_here(config: Any) -> bool:
+    """A vLLM config of this architecture (an undeclared one counts, as before)."""
+
+    if config is None:
         return False
     architectures = getattr(getattr(config, "model_config", None), "architectures", None) or ()
     hf_config = getattr(getattr(config, "model_config", None), "hf_config", None)

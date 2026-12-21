@@ -26,6 +26,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from models.demos.blackhole.qwen38_flash_next import mrope, vision_splice
 from models.demos.blackhole.qwen38_flash_next.tests.test_qwen38_vllm_batch_no_device import rows_params
 from models.demos.blackhole.qwen38_flash_next.tests.test_qwen38_vllm_mtp_batch_no_device import (
     BatchLoop,
@@ -459,6 +460,29 @@ def test_no_device_frontend_guard_refuses_images_on_the_plain_lanes_only(monkeyp
     assert "presence_penalty" in batch.frontend_request_refusal(_config(2, speculative=True), image, penalised)
     filtered = SimpleNamespace(**{**vars(params), "bad_words": ["x"]})
     assert "bad_words" in batch.frontend_request_refusal(_config(2, speculative=True), image, filtered)
+
+
+@pytest.mark.parametrize("seqs", [1, 2])
+@pytest.mark.parametrize("speculative", [False, True])
+def test_no_device_frontend_guard_refuses_pads_quoted_in_text(seqs, speculative) -> None:
+    """SO1: a user text quoting ``<|image_pad|>`` is a 400 for that request; at the prefill it stopped the engine."""
+
+    params = SimpleNamespace(presence_penalty=0.0, frequency_penalty=0.0, structured_outputs=None, bad_words=None,
+                             allowed_token_ids=None, min_tokens=0)  # fmt: skip
+    config = _config(seqs, speculative=speculative)
+    pad, video = vision_splice.IMAGE_TOKEN_ID, mrope.VIDEO_TOKEN_ID
+    for ids in ([5, pad, 6], [5, video, 6]):
+        why = batch.frontend_request_refusal(config, {"prompt_token_ids": ids}, params)
+        assert why is not None and "<|image_pad|>" in why
+    assert batch.frontend_request_refusal(config, {"prompt_token_ids": [5, 6, 7]}, params) is None
+    other = _config(seqs, speculative=speculative)
+    other.model_config.architectures = ["TTSomeOtherModel"]
+    assert batch.frontend_request_refusal(other, {"prompt_token_ids": [5, pad]}, params) is None
+    if speculative:  # an attached image's own run is fine; a quoted pad next to it is not
+        image = {"prompt_token_ids": [5, pad, pad, 6], "mm_placeholders": {"image": [object()]}}
+        assert batch.frontend_request_refusal(config, image, params) is None
+        image["prompt_token_ids"] += [pad, 7]
+        assert "outside an attached image" in batch.frontend_request_refusal(config, image, params)
 
 
 def test_no_device_paged_lanes_serve_an_image_beside_text_on_vllms_blocks() -> None:

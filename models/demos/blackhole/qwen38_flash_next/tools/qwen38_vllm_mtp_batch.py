@@ -46,8 +46,14 @@ generic, verify and draft states and its own captured B=1 pass-loop traces.
   points the lane at the null block. The chain's prefix reuse follows the batched class's rule (W14b,
   ``qwen38_vllm_batch``): the chain's last prefill's blocks are reused only while they still hold it.
 
-Refused at B > 1 as with MTP off (W15): penalties (the frontend guard and again at prefill), grammars and token filters
-with MTP (deferred device sampling is not declared).
+**Structured outputs** (SO1): served on the ``logits`` verifies. vLLM offers a lane the grammar-valid prefix of its
+drafts, so ``num_valid_drafts`` is anything from 0 to k in the middle of a generation, and masks each verify column with
+the grammar's state there. The device still verifies all k drafts; vLLM's verdict accepts at most the offered prefix,
+and the tail commits that verdict. A row whose drafts are all cut runs the half pass on the placeholder drafts.
+
+Refused at B > 1 (the frontend guard): penalties under ``QWEN38_DEVICE_PENALTIES=0`` (and again at prefill), and the
+token filters (``bad_words``, ``allowed_token_ids``, ``min_tokens``) with MTP. Deferred (grammar) device sampling is not
+declared.
 
 **Images** (D22): served, unlike the plain lanes. Each prefill row takes its slice of the plugin's per-request
 multimodal lists (``qwen38_vllm_vision.row_kwargs``) and prefills on the chain as the one-sequence class does (the host

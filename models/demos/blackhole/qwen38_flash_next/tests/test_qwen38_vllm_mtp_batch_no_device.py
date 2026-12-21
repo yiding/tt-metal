@@ -816,17 +816,177 @@ def test_no_device_mtp_lanes_logits_verify_short_commit_and_sampled_neighbour() 
     assert all(0 <= token < TOKENIZER_SIZE for token in done["s"])
 
 
-def test_no_device_mtp_lanes_speculative_batch_guard_keeps_grammars_refused() -> None:
+def test_no_device_mtp_lanes_speculative_batch_guard_serves_grammars_and_refuses_token_filters() -> None:
+    """SO1: grammars are served (vLLM cuts the drafts to the grammar's prefix and masks every verify column of a
+    ``logits`` verify); the token filters nobody validated on the lanes stay refused, alone and next to a grammar."""
+
     from models.demos.blackhole.qwen38_flash_next.tools import qwen38_vllm_batch as batch_adapter
 
-    plain = SimpleNamespace(structured_outputs=None, bad_words=None, allowed_token_ids=None, min_tokens=0)
+    plain = SimpleNamespace(
+        structured_outputs=None, bad_words=None, allowed_token_ids=None, min_tokens=0, presence_penalty=0.0
+    )
     assert batch_adapter.speculative_batch_request_refusal(plain) is None
-    for field, value in (("structured_outputs", object()), ("bad_words", ["x"]), ("allowed_token_ids", [1]), ("min_tokens", 4)):
-        params = SimpleNamespace(**{**vars(plain), field: value})
-        why = batch_adapter.speculative_batch_request_refusal(params)
-        assert why is not None and field in why
+    grammar = SimpleNamespace(**{**vars(plain), "structured_outputs": object()})
+    assert batch_adapter.speculative_batch_request_refusal(grammar) is None
+    config = SimpleNamespace(
+        scheduler_config=SimpleNamespace(max_num_seqs=2),
+        speculative_config=object(),
+        model_config=SimpleNamespace(architectures=[batch_adapter.ARCHITECTURE], hf_config=None),
+    )
+    assert batch_adapter.frontend_request_refusal(config, {}, grammar) is None
+    for field, value in (("bad_words", ["x"]), ("allowed_token_ids", [1]), ("min_tokens", 4)):
+        for base in (plain, grammar):
+            params = SimpleNamespace(**{**vars(base), field: value})
+            why = batch_adapter.speculative_batch_request_refusal(params)
+            assert why is not None and field in why and "structured_outputs" not in why
+            assert batch_adapter.frontend_request_refusal(config, {}, params) == why
     assert batch_adapter.launch_speculates(SimpleNamespace(speculative_config=object()))
     assert not batch_adapter.launch_speculates(SimpleNamespace(speculative_config=None))
+
+
+# -- SO1: structured outputs (vLLM offers a lane the grammar-valid prefix of its drafts, 0..K of them, mid-generation) --
+
+
+class GrammarLoop(BatchLoop):
+    """``BatchLoop`` with structured requests: a request added with ``cuts`` is host-decided, and before each step
+    vLLM's scheduler cuts its offered drafts to the next scripted length ``n`` (``update_draft_token_ids``); the
+    grammar's mask of column ``n`` forbids the first cut draft (``ban`` True). The accept walk reads the masked rows.
+    After every step each lane is checked against the request's own history: the rows the device holds, the next
+    position and the offered drafts must be those of a lane that never saw the cut drafts."""
+
+    def __init__(self, adapter, ext, *, ban: bool = True) -> None:
+        super().__init__(adapter)
+        self.ext = ext
+        self.ban = ban
+        self.scripts: dict[str, list[int]] = {}
+        self.bans: dict[str, dict[int, int]] = {}  # request -> {output index: the token forbidden there}
+        self.offers: dict[str, list[int]] = {}  # request -> the draft counts its verifies carried
+
+    def add_structured(self, name, ids, max_tokens, cuts, **kwargs) -> None:
+        self.scripts[name], self.bans[name], self.offers[name] = list(cuts), {}, []
+        self.add(name, ids, max_tokens, params="host", **kwargs)
+
+    def step(self) -> None:
+        for name, request in self.requests.items():
+            if name not in self.scripts:
+                continue
+            if request["drafts"] and self.scripts[name]:
+                n = self.scripts[name].pop(0)
+                if n < len(request["drafts"]) and self.ban:
+                    self.bans[name][len(request["out"]) + n] = request["drafts"][n]
+                request["drafts"] = request["drafts"][:n]
+            self.offers[name].append(len(request["drafts"]))
+        live = dict(self.requests)
+        real = self.adapter.decode_forward
+
+        def masked(**kwargs):
+            result = real(**kwargs)
+            for name, request in live.items():
+                for index, token in self.bans.get(name, {}).items():
+                    column = index - len(request["out"])
+                    if 0 <= column <= len(request["drafts"]):
+                        rows = result.logits[request["slot"]] if hasattr(result, "logits") else result[request["slot"]]
+                        rows[column, token] = float("-inf")
+            return result
+
+        self.adapter.decode_forward = masked
+        try:
+            super().step()
+        finally:
+            del self.adapter.decode_forward
+        for request in self.requests.values():
+            self._check_lane(request)
+
+    def _check_lane(self, request) -> None:
+        owner = self.adapter.lanes.owner_of(request["slot"])
+        lane, history = self.ext.items[owner.lane].chain, request["ids"] + request["out"]
+        assert owner.driver.half is None and lane.half is None
+        assert lane.inputs + (lane.pending or []) == history[:-1]
+        assert owner.driver.position == len(history) - 1
+        if request["drafts"]:
+            hits, context, drafts = draft_hits(len(history) - 1), list(history), []
+            for index in range(K):
+                true = next_token(context)
+                drafts.append(true if index < hits else true + 1)
+                context.append(drafts[-1])
+            assert request["drafts"] == drafts
+
+    def reference(self, name, ids, max_tokens) -> list[int]:
+        """One token at a time from the spread model under the same mask, no draft anywhere."""
+
+        history, out = list(ids), []
+        while len(out) < max_tokens:
+            logits = spread_logits(history)[:TOKENIZER_SIZE].clone()
+            if len(out) in self.bans.get(name, {}):
+                logits[self.bans[name][len(out)]] = float("-inf")
+            out.append(int(logits.argmax()))
+            history.append(out[-1])
+        return out
+
+
+CUT_SCRIPTS = {
+    "drop": [0] * 6,
+    "each": [0, 1, 2, 3, 4, 3, 2, 1, 0, 0, 4, 0],
+    "ones": [1] * 8,
+    "threes": [3, 3, 2, 3, 0, 3],
+}
+
+
+def script_names(value) -> str:
+    return "-".join(value)
+
+
+@pytest.mark.parametrize("ban", [True, False])
+@pytest.mark.parametrize("batch", [False, True])
+@pytest.mark.parametrize("script", sorted(CUT_SCRIPTS))
+def test_no_device_mtp_lanes_grammar_cut_drafts_next_to_a_plain_request(script, batch, ban) -> None:
+    adapter, _, ext = make_adapter(2, spread=True, batch=batch)
+    loop = GrammarLoop(adapter, ext, ban=ban)
+    a, g = prompt(60, seed=31), prompt(45, seed=32)
+    loop.add("a", a, 70)
+    for _ in range(2):
+        loop.step()
+    loop.add_structured("g", g, 40, CUT_SCRIPTS[script])
+    done = loop.run()
+    assert done["a"] == loop.reference("a", a, 70)
+    assert done["g"] == loop.reference("g", g, 40)
+    assert set(CUT_SCRIPTS[script]) <= set(loop.offers["g"])  # every cut length reached a step
+    assert not ban or loop.bans["g"]
+    assert adapter.lanes.active_lanes() == [] and not adapter.lanes.failed
+
+
+@pytest.mark.parametrize("batch", [False, True])
+@pytest.mark.parametrize("scripts", [("drop",) * 2, ("each", "ones"), sorted(CUT_SCRIPTS)], ids=script_names)
+def test_no_device_mtp_lanes_grammar_cut_drafts_on_every_lane(scripts, batch) -> None:
+    lanes = len(scripts)
+    adapter, _, ext = make_adapter(lanes, spread=True, batch=batch)
+    loop = GrammarLoop(adapter, ext)
+    specs = {}
+    for u, script in enumerate(scripts):
+        specs[f"g{u}"] = (prompt(40 + 13 * u, seed=60 + u), 36 + 5 * u)
+        loop.add_structured(f"g{u}", *specs[f"g{u}"], CUT_SCRIPTS[script])
+    done = loop.run()
+    for name, (ids, max_tokens) in specs.items():
+        assert done[name] == loop.reference(name, ids, max_tokens)
+    if set(scripts) == {"drop"}:  # vLLM dropped every row's drafts: ordinary decodes after the first one
+        assert loop.steps[:6].count("host") > 1
+    if batch:
+        assert ext.batch_heads  # and the lanes return to batch heads after it
+
+
+@pytest.mark.parametrize("batch", [False, True])
+def test_no_device_mtp_lanes_grammar_cut_next_to_a_sampled_request_and_back(batch) -> None:
+    """A device-sampled neighbour (its walk is vLLM's while the structured request lives) returns to its own pass
+    loop when the structured request ends."""
+
+    adapter, _, ext = make_adapter(2, spread=True, batch=batch)
+    loop = GrammarLoop(adapter, ext)
+    a, g = prompt(70, seed=51), prompt(80, seed=52)
+    loop.add("s", a, 80, params=sampled_params(seed=99))
+    loop.add_structured("g", g, 20, CUT_SCRIPTS["each"])
+    done = loop.run()
+    assert done["g"] == loop.reference("g", g, 20)
+    assert len(done["s"]) == 80 and loop.steps[-1] == "verify"
 
 
 # -- D14: logprobs answered with the ids ------------------------------------------------------------------------------

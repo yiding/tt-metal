@@ -118,9 +118,10 @@ default launch above, with or without MTP), the backbone layers whose experts wo
 `ttnn/expert_cache_warm.json`). It is on by default there: decode +7.6% at seqs 1 and +12.7% at seqs 2 on the
 sampled mix, about 0.1-0.45 s more time to first token, outputs not bitwise those of the cache-off launch (accuracy
 measured equal: note `2026-12-02 - q38fn m5 c4 gates`). `QWEN38_EXPERT_CACHE=0` turns it off and restores the
-cache-off launch exactly (resident layers and pinned cache size included). Every other launch (TP1, 262k, seqs 3-4)
-runs without it and says so in one info line; asking for it there (`QWEN38_EXPERT_CACHE=1`) falls back to off with
-a warning. [docs/VLLM.md](docs/VLLM.md#decode-expert-cache) has the knobs and the log lines.
+cache-off launch exactly (resident layers and pinned cache size included). The long two-conversation launch
+(`--max-num-seqs 2`, `--max-model-len` above 32768) has it on by default too, with 85 experts per card and its own
+resident layers. Every other launch (TP1, above 32768 at seqs 1, seqs 3-4) runs without it and says so in one info
+line; asking for it there (`QWEN38_EXPERT_CACHE=1`) falls back to off with a warning. [docs/VLLM.md](docs/VLLM.md#decode-expert-cache) has the knobs and the log lines.
 
 Idle power: a vLLM server with no request for `QWEN38_IDLE_CLOCK_S` seconds (default 30) puts both cards at the
 long-idle AI clock and powers their GDDR PHY down (self-refresh; about 150 to 97 W per card on a p150a), and wakes
@@ -153,7 +154,9 @@ optional. With MTP on:
   (logprobs or not) instead takes the device's own greedy decisions and answers the logprobs alongside the ids: the
   tail and draft run at once, and under them the host reads the head's logits and computes the committed columns'
   logprobs with vLLM's sampler (`spec_argmax_logprobs`; tokens and logprobs bitwise those of the `logits` path, about
-  9 ms a pass less at B=2). Grammars and token filters stay refused with MTP at `--max-num-seqs` > 1.
+  9 ms a pass less at B=2). Structured outputs (JSON schemas, regex, tool choice) are served on the same `logits`
+  verifies ([docs/VLLM.md](docs/VLLM.md#structured-outputs)); `bad_words`, `allowed_token_ids` and `min_tokens` stay
+  refused with MTP at `--max-num-seqs` > 1.
   A step that runs every lane's split head before the tails (a lane's first verify after an admission, in the
   `logits` path or the logprobs fallback) would overwrite a later lane's head roots with an earlier lane's trace
   scratch if they were allocated inside the head's capture, so the lanes allocate them before any capture (D15,

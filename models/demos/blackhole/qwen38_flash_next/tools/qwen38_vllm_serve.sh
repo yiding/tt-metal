@@ -72,7 +72,8 @@
 # with device sampling. With --max-num-seqs 1, a request with logprobs, a penalty or top_k unset / above 32 runs
 # unspeculated on vLLM's host sampler (one-row steps, MTP off for that request). With --max-num-seqs 2-4 (MTP lanes),
 # logprobs and host-sampled requests speculate too: vLLM's accept walk decides that step from the verify rows' logits
-# (raw logprobs of those rows, as vLLM computes them for spec decode); grammars stay refused. Logits on an MTP launch
+# (raw logprobs of those rows, as vLLM computes them for spec decode), and structured outputs are served the same way
+# (docs/VLLM.md, "Structured outputs"); bad_words, allowed_token_ids and min_tokens are refused. Logits on an MTP launch
 # differ from an MTP-off launch's by about a BF16 ulp, because the MTP layer's experts move backbone layers 30-31 to
 # the CPU at TP2 (same placement, QWEN38_RESIDENT_EXPERT_LAYERS=30 on the MTP-off launch: bitwise equal). Prompt
 # logprobs are refused on every launch.

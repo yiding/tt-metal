@@ -228,13 +228,12 @@ def launch_speculates(config: Any) -> bool:
 
 
 def speculative_batch_request_refusal(params: Any) -> str | None:
-    """M4 W35: the MTP lanes serve vLLM's ``logits`` accept mode (logprobs and host-sampled requests speculate on its
-    walk), which makes the plugin's admission take grammars and token filters too; they are not validated on the
-    lanes, so they stay refused as before (the plugin's refusal on an ``argmax_ids``-only launch)."""
+    """The controls the MTP lanes do not serve, or None. Their plan offers vLLM's ``logits`` accept mode (M4 W35), so
+    the plugin admits token filters as well as grammars. Grammars are served (SO1): vLLM offers a lane the
+    grammar-valid prefix of its drafts and masks each verify column with the grammar's state there. The token filters
+    are not validated on the lanes and stay refused."""
 
     controls = []
-    if getattr(params, "structured_outputs", None) is not None:
-        controls.append("structured_outputs")
     if getattr(params, "bad_words", None):
         controls.append("bad_words")
     if getattr(params, "allowed_token_ids", None):

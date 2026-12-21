@@ -68,6 +68,7 @@ class FakeMTPLaneChain(FakeMTPChain):
         self.half = None
         self.restarts: list[int] = []
         self.halves: list[int] = []
+        self.reforms = 0  # SO1: greedy loops that went on in the sampled form
         self.logits_heads: list[int] = []  # W35: positions of the split heads on offered drafts (logits verifies)
         self.decided: list[tuple[int, int]] = []  # (accepted, chosen) of every host-decided tail
 
@@ -78,6 +79,13 @@ class FakeMTPLaneChain(FakeMTPChain):
         self.inputs.extend(self.pending)
         self.restarts.append(len(self.inputs))
         return self._pass(list(tokens))
+
+    def mtp_reform(self, *, decide, spec_planner=None):
+        """SO1: the loop goes on in the sampled form (``Qwen38MTPLaneChain.mtp_reform``): only its decision changes."""
+
+        assert self.mtp.chain is not None and self.half is None and self.pending is not None and self.decide is None
+        self.decide = decide
+        self.reforms += 1
 
     def half_begin(self, token, position, ple_context, *, decide, sampled, drafts=None):
         """The split head on ``[token, drafts]`` (None: the placeholder drafts): every row's logits (W35)."""
@@ -987,6 +995,23 @@ def test_no_device_mtp_lanes_grammar_cut_next_to_a_sampled_request_and_back(batc
     done = loop.run()
     assert done["g"] == loop.reference("g", g, 20)
     assert len(done["s"]) == 80 and loop.steps[-1] == "verify"
+
+
+@pytest.mark.parametrize("batch", [False, True])
+def test_no_device_mtp_lanes_sampled_request_prefilled_with_a_structured_one_returns_to_the_device(batch) -> None:
+    """A sampled request whose prefill shared a step with a structured one (vLLM's host sampler for the whole step)
+    opens its lane's pass loop host-decided; once the structured request ends, its drafted step is the device's."""
+
+    adapter, _, ext = make_adapter(2, spread=True, batch=batch)
+    loop = GrammarLoop(adapter, ext)
+    a, g = prompt(70, seed=51), prompt(80, seed=52)
+    loop.add_structured("g", g, 20, CUT_SCRIPTS["each"])
+    loop.add("s", a, 80, params="host")
+    loop.requests["s"]["params"] = sampled_params(seed=99)  # the prefill step was host-sampled, the request is not
+    done = loop.run()
+    assert done["g"] == loop.reference("g", g, 20)
+    assert len(done["s"]) == 80 and loop.steps[-1] == "verify"
+    assert ext.items[1].chain.reforms == 1 and ext.items[1].chain.decisions  # then decided by its own request
 
 
 # -- D14: logprobs answered with the ids ------------------------------------------------------------------------------

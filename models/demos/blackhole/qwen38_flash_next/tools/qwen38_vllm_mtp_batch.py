@@ -228,6 +228,20 @@ class Qwen38MTPLaneDriver(Qwen38MTPDriver):
             return self.enter(token, position, decide, spec_planner)
         return self.restart(token, position)
 
+    def take_sampled(self, decide: Any, spec_planner: Any = None) -> None:
+        """SO1: a sampled request whose pass loop a host-sampled step opened in the greedy form (its prefill shared a
+        step with a structured or logprobs request) takes its device steps in the sampled form from here on."""
+
+        self._require_live()
+        if self.half is not None or self.run is None or self.prelaunched or self.drained_step is not None:
+            raise Qwen38ChatChainError("a pass loop changes form between a proposal and its verify only")
+        try:
+            self.chain.mtp_reform(decide=decide, spec_planner=spec_planner)
+        except BaseException:
+            self.sequence.failed = True
+            raise
+        self.sampled = True
+
     def restart(self, token: int, position: int) -> Qwen38MTPRun:
         """In verify mode after a whole commit: the next pass on ``[token, 0 .. 0]`` (the bootstrap's placeholder
         drafts; the plugin's token is the pass's ``t'``)."""
@@ -1246,6 +1260,10 @@ class Qwen38MTPBatchForCausalLM(Qwen38ForCausalLM):
                 return out
             self.counters["verify_steps"] += 1
             argmax = torch.full((rows, width), PLACEHOLDER_TOKEN_ID, dtype=torch.int32)
+            for row in live:
+                if valid[row] and kinds[row] == "sampled" and not owners[row].driver.sampled:
+                    owner = owners[row]
+                    owner.driver.take_sampled(self._decide(owner, "sampled"), self._spec_planner(owner, "sampled"))
             batched = self._verify_batch(owners, block, positions, valid, kinds, live)
             # SL1 F2: a single live lane's verify pass (its own pass, not a bootstrap) prelaunches its next pass
             single = batched is None and self.lane_early_next_pass and len(live) == 1 and valid[live[0]] > 0

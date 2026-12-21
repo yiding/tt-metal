@@ -531,6 +531,27 @@ class Qwen38MTPLaneChain:
         # SL1 F1: the lane's captured seed of P's ring residue (enqueued; the half pass's head follows on the same queue)
         seed = {} if switches is None else {"seed": lambda residue: self._enqueue(switches.seed[residue])}
         mtp_v2.enter_verify_mode(model, self.state, mtp.verify, position=position, ple_context=ple_context, **seed)
+        mtp.chain = self._new_loop(position, decide=decide, sampled=sampled)
+
+    def mtp_reform(self, *, decide: Callable[..., Any], spec_planner: Any = None) -> None:
+        """SO1: the pass loop, opened in the greedy form by a half pass (vLLM's host sampler for the whole step, before
+        the lane knew its request samples), goes on in the split form, decided by ``decide`` / ``spec_planner``. Nothing
+        runs: the last pass, its uncommitted rows and the assembled drafts are on the device either way (a half pass
+        writes them through the split traces whatever the loop's form), so only the host's loop object changes."""
+
+        loop = self.mtp.chain
+        if loop is None or not loop.records or self.half is not None or loop.prelaunched:
+            raise Qwen38ChatChainError("a pass loop changes form after a completed pass only")
+        new = self._new_loop(loop.position, decide=decide, sampled=True, spec_planner=spec_planner)
+        for name in ("records", "next_token", "first_draft", "next_tokens", "finished", "q_source"):
+            setattr(new, name, getattr(loop, name))
+        self.mtp.chain = new
+
+    def _new_loop(self, position: int, *, decide: Any, sampled: bool, spec_planner: Any = None) -> Any:
+        """The lane's pass loop at ``position``: the split form for a request the host or the planner decides, else the
+        fused greedy one."""
+
+        mtp, model = self.mtp, self.model
         if decide is not None or sampled:
             traces, verify_output, head_output = mtp.split_traces, mtp.split_verify_output, mtp.head_output
             decision = decide if decide is not None else mtp_v2.decide_greedy
@@ -539,7 +560,7 @@ class Qwen38MTPLaneChain:
         early_reader = None
         if mtp.ple_early and head_output is None:
             early_reader = mtp_v2.Qwen38TTNNEarlyRowsReader(self.mesh, verify_output.readback, cq_id=1, main_cq_id=0)
-        mtp.chain = mtp_v2.Qwen38TTNNMTPChain(
+        return mtp_v2.Qwen38TTNNMTPChain(
             model,
             mtp.verify,
             mtp.draft,
@@ -551,6 +572,7 @@ class Qwen38MTPLaneChain:
             head_output=head_output,
             decide=decision,
             early_reader=early_reader,
+            spec_planner=spec_planner,
             pass_tail=self._cache_pass_tail(),
         )
 

@@ -431,11 +431,13 @@ class Qwen38MTPLaneChain:
         decide: Callable[..., Any] | None = None,
         sampled: bool = False,
         drafts: Sequence[int] | None = None,
+        spec_planner: Any = None,
     ) -> Qwen38MTPHalfPass:
         """Row 0 = ``token`` at ``position`` through the split head; returns the half pass (every row's logits).
 
         From the 1-row mode (no pass loop) the eager seed comes first and the pass loop is created as ``mtp_enter``
-        creates it (``decide`` / ``sampled`` pick its form for the device passes that may follow); in verify mode
+        creates it (``decide`` / ``sampled`` pick its form for the device passes that may follow, ``spec_planner`` lets
+        the device decide those as after ``mtp_enter``); in verify mode
         the previous pass's commit trace runs first (the previous pass committed whole: the caller settles a
         partial commit before). Without ``drafts`` the drafts are the placeholder token (no draft row is verified);
         with them (a ``logits`` verify, W35: the k drafts the lane's last pass assembled) the head verifies them and
@@ -447,7 +449,7 @@ class Qwen38MTPLaneChain:
         if mtp.split_traces is None or mtp.head_output is None:
             raise Qwen38ChatChainError("the host-sampled half pass needs the split verify traces (mtp_sampled)")
         if mtp.chain is None:
-            self._open_loop(position, ple_context, decide=decide, sampled=sampled)
+            self._open_loop(position, ple_context, decide=decide, sampled=sampled, spec_planner=spec_planner)
         loop = mtp.chain
         if loop.position != position:
             raise Qwen38ChatChainError(f"half pass at {position}, the lane's pass loop is at {loop.position}")
@@ -520,7 +522,15 @@ class Qwen38MTPLaneChain:
         loop._early_rows = None
         return mtp.record(record)
 
-    def _open_loop(self, position: int, ple_context: Any, *, decide: Callable[..., Any] | None, sampled: bool):
+    def _open_loop(
+        self,
+        position: int,
+        ple_context: Any,
+        *,
+        decide: Callable[..., Any] | None,
+        sampled: bool,
+        spec_planner: Any = None,
+    ) -> None:
         """``mtp_enter`` without its bootstrap pass: the eager seed and the pass loop of the lane's form."""
 
         mtp, model = self.mtp, self.model
@@ -531,7 +541,7 @@ class Qwen38MTPLaneChain:
         # SL1 F1: the lane's captured seed of P's ring residue (enqueued; the half pass's head follows on the same queue)
         seed = {} if switches is None else {"seed": lambda residue: self._enqueue(switches.seed[residue])}
         mtp_v2.enter_verify_mode(model, self.state, mtp.verify, position=position, ple_context=ple_context, **seed)
-        mtp.chain = self._new_loop(position, decide=decide, sampled=sampled)
+        mtp.chain = self._new_loop(position, decide=decide, sampled=sampled, spec_planner=spec_planner)
 
     def mtp_reform(self, *, decide: Callable[..., Any], spec_planner: Any = None) -> None:
         """SO1: the pass loop, opened in the greedy form by a half pass (vLLM's host sampler for the whole step, before

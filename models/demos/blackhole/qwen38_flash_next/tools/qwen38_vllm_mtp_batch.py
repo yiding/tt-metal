@@ -288,10 +288,12 @@ class Qwen38MTPLaneDriver(Qwen38MTPDriver):
         decide: Any,
         sampled: bool,
         drafts: Sequence[int] | None = None,
+        spec_planner: Any = None,
     ) -> Any:
         """A host-decided step: the half pass on ``token`` at ``position`` (``drafts``: a ``logits`` verify of the
         offered drafts; None: a host-sampled ordinary step on the placeholder drafts). Returns the half pass (its
-        ``rows``: every verify row's fp32 logits)."""
+        ``rows``: every verify row's fp32 logits). ``spec_planner``: who decides the device passes that may follow, when
+        this step opens the pass loop."""
 
         if drafts is not None and self.drained_step is not None:
             return self._drained_half(token, drafts, position)
@@ -307,7 +309,13 @@ class Qwen38MTPLaneDriver(Qwen38MTPDriver):
         opened = self.chain.mtp.chain is None
         try:
             half = self.chain.half_begin(
-                token, position, self.session.ple_context, decide=decide, sampled=sampled, drafts=fed
+                token,
+                position,
+                self.session.ple_context,
+                decide=decide,
+                sampled=sampled,
+                drafts=fed,
+                **({} if spec_planner is None else {"spec_planner": spec_planner}),
             )
         except BaseException:
             self.sequence.failed = True
@@ -1539,9 +1547,13 @@ class Qwen38MTPBatchForCausalLM(Qwen38ForCausalLM):
     def _half_row(self, owner: Qwen38MTPLaneOwner, block: list[int], position: int, valid: int, count: int) -> Any:
         driver = owner.driver
         sampled = owner.request is not None
-        decide = self._decide(owner, "sampled" if sampled else "greedy")
+        kind = "sampled" if sampled else "greedy"
+        decide = self._decide(owner, kind)
+        planner = None if driver.run is not None else self._spec_planner(owner, kind)  # an open pass loop has its own
         drafts = [int(value) for value in block[1 : valid + 1]] if valid else None
-        return driver.half_begin(int(block[0]), position, count, decide=decide, sampled=sampled, drafts=drafts)
+        return driver.half_begin(
+            int(block[0]), position, count, decide=decide, sampled=sampled, drafts=drafts, spec_planner=planner
+        )
 
     def _host_row(self, owner: Qwen38MTPLaneOwner, token: int, position: int, count: int) -> torch.Tensor:
         started = owner.timing.start()

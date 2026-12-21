@@ -87,13 +87,14 @@ class FakeMTPLaneChain(FakeMTPChain):
         self.decide = decide
         self.reforms += 1
 
-    def half_begin(self, token, position, ple_context, *, decide, sampled, drafts=None):
+    def half_begin(self, token, position, ple_context, *, decide, sampled, drafts=None, spec_planner=None):
         """The split head on ``[token, drafts]`` (None: the placeholder drafts): every row's logits (W35)."""
 
         assert self.half is None
         if self.mtp.chain is None:  # the lane opens its pass loop (verify mode)
             assert drafts is None, "a logits verify of drafts the lane never assembled"
             self.decide = decide
+            self.opened_planner = spec_planner
             self.mtp.chain = SimpleNamespace(next_tokens=None)
         elif self.pending is not None:  # the commit trace commits the whole last pass
             self.inputs.extend(self.pending)
@@ -1012,6 +1013,21 @@ def test_no_device_mtp_lanes_sampled_request_prefilled_with_a_structured_one_ret
     assert done["g"] == loop.reference("g", g, 20)
     assert len(done["s"]) == 80 and loop.steps[-1] == "verify"
     assert ext.items[1].chain.reforms == 1 and ext.items[1].chain.decisions  # then decided by its own request
+
+
+def test_no_device_mtp_lanes_a_loop_opened_next_to_a_structured_request_keeps_the_device_planner() -> None:
+    """A device-sampled request admitted next to a structured one opens its pass loop on a host-decided step; the
+    passes after the structured request ends are the device's to decide, as after its own bootstrap."""
+
+    adapter, _, ext = make_adapter(2, spread=True)
+    loop = GrammarLoop(adapter, ext)
+    loop.add_structured("g", prompt(80, seed=52), 20, CUT_SCRIPTS["each"])
+    ext.items[1].chain.mtp_spec_device_accept = True
+    loop.add("s", prompt(70, seed=51), 40, params=sampled_params(seed=99))
+    loop.step()
+    planner = ext.items[1].chain.opened_planner
+    assert planner is not None and planner.request is adapter.lanes.owner_of(1).request
+    assert ext.items[0].chain.opened_planner is None
 
 
 # -- D14: logprobs answered with the ids ------------------------------------------------------------------------------

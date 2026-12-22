@@ -20,6 +20,7 @@ agreement with the oracle, KL(chain || fused).
 import argparse
 import json
 import os
+import sys
 import time
 
 import torch
@@ -109,6 +110,48 @@ def summary(parts):
     return out
 
 
+def switch_checks(runs, stats, again):
+    """Did the arm switch do what it says? runs {(pass, arm): (pos, logits)}, arms chain, fused and `again` (the chain
+    after the fused arm, passes `again`); stats {arm: {"fused_calls", "chain_calls", "new_programs", "replays"}}.
+    - only the chain's gather runs in the chain arms, only the fused attention in the fused arm, each arm replays traces;
+    - the fused arm compiles new programs, the repeated chain none;
+    - no row of the fused arm is bitwise the chain's; every row of the repeated chain is."""
+    c, f = stats["chain"], stats["fused"]
+    out = {"chain_only_chain": c["chain_calls"] > 0 and c["fused_calls"] == 0,
+           "fused_only_fused": f["fused_calls"] > 0 and f["chain_calls"] == 0,
+           "fused_new_programs": f["new_programs"] > 0,
+           "replayed": all(v["replays"] > 0 for v in stats.values())}
+    same = {p: int((runs[(p, "chain")][1] == runs[(p, "fused")][1]).all(-1).sum()) for p, a in runs if a == "chain"}
+    out["fused_differs"] = not any(same.values())
+    if again:
+        g = stats["again"]
+        out["again_only_chain"] = g["chain_calls"] > 0 and g["fused_calls"] == 0
+        out["again_no_new_programs"] = g["new_programs"] == 0
+        out["again_bitwise"] = all(runs[(p, "again")][0] == runs[(p, "chain")][0]
+                                   and torch.equal(runs[(p, "again")][1], runs[(p, "chain")][1]) for p in again)
+    return {"ok": all(out.values()), **out, "rows_equal_chain_fused": same}
+
+
+def sim_topk(ttnn, RT, mesh, DS, rows):
+    """Simulator only: topk_large_indices does not run on ttsim. With at most 2048 causal keys (this check's positions)
+    the selection is every causal key, so the stand-in returns a copy of a device buffer that `set_pos` fills before each
+    step (a device op, so it can sit in a trace). Returns set_pos(R, pos0)."""
+    k = DS.TOPK
+    buf = {r: RT.upload(mesh, torch.zeros(1, 1, r, k, dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
+           for r in rows}
+    DS.topk = lambda scores, bound: ttnn.clone(buf[int(tuple(scores.shape)[-2])])
+
+    def set_pos(r, pos0):
+        n = torch.arange(pos0 + 1, pos0 + 1 + r).view(-1, 1)
+        assert int(n.max()) <= k
+        i = torch.arange(k).view(1, -1).expand(r, k)
+        i = torch.where(i < n, i, torch.tensor(-1)).to(torch.int32).view(1, 1, r, k).contiguous()  # -1: the sentinel
+        ttnn.copy_host_to_device_tensor(ttnn.from_torch(i, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT,
+                                                        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh)), buf[r])
+
+    return set_pos
+
+
 def score(runs, C, hdir, head):
     """runs {(pass, arm): (positions, logits [n, V])} -> the result tables"""
     res, parts = {"passes": {}}, {}
@@ -149,6 +192,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--dir", required=True, help="n43_oracle.py's output directory")
     ap.add_argument("--passes", nargs="+", default=[])
+    ap.add_argument("--again", nargs="*", default=[], help="passes repeated on the chain after the fused arm (bitwise)")
     ap.add_argument("--max-ctx", type=int, default=0)
     ap.add_argument("--threads", type=int, default=16)
     ap.add_argument("--blocks", type=int, nargs="*", help="block subset (simulator check of the tool only)")
@@ -160,6 +204,7 @@ def main():
     C = {c["id"]: c for c in json.load(open(f"{a.dir}/corpus.json"))}
     if a.score:
         return finish(a, C)
+    assert set(a.again) <= set(a.passes)
     P = [parse_pass(p) for p in a.passes]
     for _, seq, _ in P:
         assert os.path.exists(f"{a.dir}/{seq}.pt"), f"no oracle hidden for {seq}"
@@ -169,11 +214,15 @@ def main():
     from models.demos.blackhole.nc95.tt import runtime as RT
 
     mesh = RT.open_mesh(2)
+    import ttnn
+
     from models.demos.blackhole.nc95.tt import dsa as D
-    from models.demos.blackhole.nc95.tt.decode import Decoder
-    from models.demos.blackhole.nc95.tt.fused import sparse_attend
+    from models.demos.blackhole.nc95.tt.decode import Decoder, bucket
+    from models.demos.blackhole.nc95.tt.fused import dsa_select, sparse_attend
     from models.demos.blackhole.nc95.tt.model import NC95Device
     from models.demos.blackhole.nc95.tt.sampling import SamplingParams
+
+    set_pos = [None]
 
     class TFDecoder(Decoder):
         """Decoder whose step returns the fp32 head logits of its rows (the host-draw kind, without the draw)"""
@@ -181,15 +230,27 @@ def main():
         def _token(self, o, kind, params, pos0):
             return RT.to_host(o, self.m.mesh, dim=-1).reshape(-1, self.m.d.vocab)[: self.rows].float().clone()
 
+        def step(self, tokens, pos0, params=None):
+            if set_pos[0]:
+                set_pos[0](self.rows, pos0)
+            n["replays"] += any(k[0] == bucket(pos0 + self.rows, self.smax) for k in self.traces)  # keys (Sp, "h")
+            return super().step(tokens, pos0, params)
+
     HOST = SamplingParams(temperature=1.0, top_p=0.5, seed=0)  # top_p < 1: kind "h"
-    n_fused = [0]
-    attend = sparse_attend.attend
+    n = {"fused_calls": 0, "chain_calls": 0, "replays": 0}
 
-    def counted(*args, **kw):
-        n_fused[0] += 1
-        return attend(*args, **kw)
+    def count(mod, name, key):
+        fn = getattr(mod, name)
 
-    sparse_attend.attend = counted
+        def f(*args, **kw):
+            n[key] += 1
+            return fn(*args, **kw)
+
+        setattr(mod, name, f)
+
+    count(sparse_attend, "attend", "fused_calls")
+    count(dsa_select, "gather_packed", "chain_calls")
+    stats = {}
     runs = {}
     try:
         m = NC95Device(mesh, max_ctx=max_ctx, load_mtp=False, blocks=a.blocks, load_head=True)
@@ -203,10 +264,16 @@ def main():
         assert set(dec) <= {1, rmax}, "one verify row count per run (the GDP snapshot buffers)"
         out["open_s"] = round(time.time() - t_all, 1)
         print("open", out["open_s"], flush=True)
-        for arm in ARMS:
+        if mesh.nc95_mode == "sim":
+            set_pos[0] = sim_topk(ttnn, RT, mesh, dsa_select, dec)
+        for arm in (*ARMS, "again") if a.again else ARMS:
             m.release_traces()
-            D.FUSED_ATTN, n_fused[0] = arm == "fused", 0
+            D.FUSED_ATTN = arm == "fused"
+            n.update(dict.fromkeys(n, 0))
+            e0 = int(mesh.num_program_cache_entries())
             for ps, (r, seq, tail) in zip(a.passes, P):
+                if arm == "again" and ps not in a.again:
+                    continue
                 tb, toks, pos, lg, pre = time.time(), C[seq]["tokens"], [], [], 0.0
                 m.reset_state(st)
                 for a0, steps in plan(C[seq]["rows"], r, tail):
@@ -223,16 +290,19 @@ def main():
                 out["wall"][f"{ps} {arm}"] = {"s": round(time.time() - tb, 1), "prefill_s": round(pre, 1),
                                               "steps": len(pos) // r}
                 print(ps, arm, json.dumps(out["wall"][f"{ps} {arm}"]), flush=True)
-            assert a.blocks or (n_fused[0] > 0) == (arm == "fused"), (arm, "fused attention calls", n_fused[0])
-            out[f"attend_calls_{arm}"] = n_fused[0]
+            stats[arm] = {**n, "new_programs": int(mesh.num_program_cache_entries()) - e0}
+            print(arm, json.dumps(stats[arm]), flush=True)
     finally:
         RT.close_mesh(mesh)
     out["card_s"] = round(time.time() - t_all, 1)
     out["load_cards_end"] = load_avg()
     torch.save(runs, a.logits)
-    out["ok"] = True
+    out["arms"], out["switch"] = stats, switch_checks(runs, stats, a.again)
+    out["ok"] = out["switch"]["ok"]
+    print("switch", json.dumps(out["switch"]), flush=True)
     json.dump(out, open(a.out, "w"), indent=1)
     print("card part done", out["card_s"], "s", flush=True)
+    return 0 if out["ok"] else 1
 
 
 def finish(a, C):
@@ -253,4 +323,4 @@ def finish(a, C):
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

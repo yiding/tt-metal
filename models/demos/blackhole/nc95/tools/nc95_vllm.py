@@ -134,10 +134,14 @@ class NC95DeviceBackend:
 
     def _state_changed(self, lane):
         """a lane's state was rewritten outside the decoders (cache restore / reset / rollback / prefill): their
-        device-side next-step inputs for it are stale (tt/lanes.LaneDriver._state_changed)"""
+        device-side next-step inputs for it are stale, and so is the lane's shared draft-law record (N45b), which is
+        dropped through SharedLaws.drop, as tt/lanes.LaneDriver._state_changed does (N34): laws noted for another history must never be kept
+        on an identical (drafts, params, position); the other lane's record stays"""
         for d in ((self.one or [None])[lane], self.multi, self.plain[lane]):
             if getattr(d, "_dev_next", None) is not None:
                 d._dev_next = None
+        if self.laws is not None:
+            self.laws.drop(lane)
 
     def choose_lane(self, prompt, free, spec):
         return core.choose_lane(self.cache, prompt, free, self.spec)  # the prefill's mtp (below)

@@ -45,6 +45,9 @@ def main():
     ap.add_argument("--lanes", type=int, default=1, choices=[1, 2])
     ap.add_argument("--max-ctx", type=int, default=16384)
     ap.add_argument("--prompt-len", type=int, default=700)
+    ap.add_argument("--replicas", action="store_true",
+                    help="N48: the lane's DSA / MTP cache rows [0, live) equal on every card after prefill, plain and "
+                         "spec decode, save / restore, rollback and the shared-prefix restore (one-replica KV images)")
     ap.add_argument("--allow-misses", action="store_true",
                     help="diagnostic: misses allowed after the open; each step records the program entries it added "
                          "(every missing program in one run; the check still FAILs on any)")
@@ -116,6 +119,28 @@ def main():
                 out.setdefault("wrong_mode", []).append({"step": tag, "lane": l, "want": want, "mode": mode,
                                                          "start": start})
 
+        def replica(l, rows, tag):
+            """N48 (--replicas): every DSA / MTP cache of lane l, rows [0, rows), bitwise equal on every card"""
+            if not a.replicas:
+                return
+            from models.demos.blackhole.nc95.tt.prefix_store import dsa_states, dsa_tensors
+
+            bad, n = [], 0
+            for j, s_ in enumerate(dsa_states(m, be.states[l])):
+                for t in dsa_tensors(s_):
+                    xs = [ttnn.to_torch(d_)[..., : min(rows, int(tuple(t.shape)[-2])), :].contiguous() for d_ in ttnn.get_device_tensors(t)]
+                    n += 1
+                    if len(xs) != a.tp or not all(torch.equal(xs[0].view(torch.uint8) if xs[0].dtype != torch.uint8 else xs[0],
+                                                              x.view(torch.uint8) if x.dtype != torch.uint8 else x) for x in xs[1:]):
+                        bad.append(f"state {j} {tuple(t.shape)}")
+            r = {"tag": tag, "lane": l, "rows": rows, "tensors": n, "bad": bad}
+            out.setdefault("replicas", []).append(r)
+            out["ok"] &= not bad
+            print("replica", json.dumps(r), flush=True)
+
+        def live(l):
+            return state[l]["p"] + len(state[l]["gen"]) - 1
+
         def step(lanes):
             st = {l: (state[l]["gen"][-1], state[l]["drafts"], state[l]["p"] + len(state[l]["gen"]) - 1, None)
                   for l in lanes}
@@ -128,9 +153,11 @@ def main():
 
         for l in range(a.lanes):
             prefill(l, prompts[l], "cold")
+            replica(l, P, "prefill cold")
         # host <-> device copies, each followed by a prefill
         for l in range(a.lanes):
             step([l])
+            replica(l, live(l), "spec step")
             hg, nb = ops.save_gdp(l)
             note("save_gdp", lane=l, bytes=nb)
             ops.restore_gdp(l, hg)
@@ -139,6 +166,7 @@ def main():
             note("save_kv", lane=l, bytes=img.nbytes)
             ops.restore_kv(l, img)
             note("restore_kv", lane=l)
+            replica(l, P + 8, "restore_kv")
             t, nb = ops.hidden(l)
             note("hidden", lane=l, bytes=nb)
             ops.reset(l)
@@ -155,6 +183,7 @@ def main():
                 o = 150 * (i + 1) + 75 * l  # each case and lane its own token stream (not prompts[0]'s either)
                 prefill(l, toks[o: o + base], f"cont base {base}")
                 prefill(l, toks[o: o + Pn], f"cont {base}->{Pn}", want="own")
+                replica(l, Pn, f"cont {base}->{Pn}")
         # rollback for every verify row a, after a pending (folded) commit; then prefill + a step
         for a_ in range(R_):
             for l in range(a.lanes):
@@ -176,6 +205,7 @@ def main():
             other_pending = None
             if a.lanes == 2:
                 other_pending = any(dict.get(s, "pend") is not None for s in gdp_states(m, be.states[1]))
+            replica(l, live(l), f"rollback a={a_}")
             r = {"a": a_, "pending_before": sum(pend), "states": len(sts), "mismatch": bad,
                  "lane1_pending_after": other_pending}
             out["rollbacks"].append(r)
@@ -301,6 +331,16 @@ def main():
             return {"rows": rows_hash(l, live), "gdp": h.hexdigest()[:16], "gen": list(state[l]["gen"]),
                     "drafts": safe_list(state[l]["drafts"]), "points": pts, "lane": repr(cache.lanes[l])[:200]}
 
+        if a.replicas:  # plain decode rows (the plain decoder, as vLLM's non-spec requests): 4 steps per lane
+            for l in lanes:
+                prefill(l, toks[3000 + 100 * l: 3000 + 100 * l + P], "plain base")
+                t, p_ = state[l]["gen"][0], state[l]["p"]
+                for i in range(4):
+                    t = int(be.plain_step(l, t, p_ + i, None).argmax())
+                note("plain steps", lane=l)
+                replica(l, p_ + 4, "plain decode")
+                cache.forget(l)
+                ops.reset(l)
         out["shared_prefix"] = {}
         for sl in lanes:
             # conversations sharing more than a grid segment on lane sl (post3 O1 chat): each new one starts in lane
@@ -334,6 +374,7 @@ def main():
                     g, v = state[sl]["gen"], state[sl]["verify"]
                     be.release(sl, g, g, v, delivered=g)
                 prefill(sl, A2, f"shared L{sl} {arm} A2")
+                replica(sl, len(A2), f"shared L{sl} {arm} A2 ({(be.last_prefix or {}).get('mode')})")
                 d = be.last_prefix
                 for _ in range(3):
                     step([sl])

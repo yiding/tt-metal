@@ -174,6 +174,9 @@ class NC95DeviceBackend:
             self.last_prefix = None
             return self.m.prefill(prompt, self.states[lane], seg=self.seg, mtp=spec, params=params)
         # mtp: the server's, not the request's: the drafter rows of every saved point and of the lane stay whole
+        T = getattr(self.cache.ops, "T", None)  # N48: this prefill's host <-> device copies, for the prefill log line
+        n0 = len(T.timings) if T is not None else 0
+        s0 = len(T.shared) if T is not None and hasattr(T, "shared") else 0
         try:
             t0, g_last, d = self.cache.prefill(lane, prompt, mtp=self.spec, params=params)
         except Exception as e:  # noqa: BLE001 (vLLM ends every request on a step exception: contained, retried once)
@@ -183,6 +186,15 @@ class NC95DeviceBackend:
             self._retry_cold(lane, prompt, d, e)
             t0, g_last, d = self.cache.prefill(lane, prompt, mtp=self.spec, params=params, cold=True)
         self.last_prefix = {"mode": d.mode, "start": d.start, "drafter": d.drafter}
+        if T is not None and len(T.timings) > n0:
+            kv = {}
+            for what, nb, sec in T.timings[n0:]:
+                k = kv.setdefault(what, [0, 0.0])
+                k[0] += int(nb)
+                k[1] += float(sec)
+            self.last_prefix["copies"] = {k: [round(v[0] / 1e6, 1), round(v[1], 3)] for k, v in kv.items()}  # MB, s
+            if hasattr(T, "shared") and len(T.shared) > s0:
+                self.last_prefix["shared_chunks"] = [list(x) for x in T.shared[s0:]]
         return t0, g_last
 
     def _retry_cold(self, lane, prompt, d, e):

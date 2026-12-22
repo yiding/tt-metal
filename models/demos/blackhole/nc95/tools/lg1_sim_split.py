@@ -61,13 +61,20 @@ def main():
         rec.append(("out", None, int(pos), cur["n"], torch.stack(R.card_tensors(h))))
         return h
 
-    def wrap(fn, part):
-        def w(*args, **kw):
-            y = fn(*args, **kw)
-            rec.append((part, cur["bi"], cur["pos"], cur["n"], torch.stack(R.card_tensors(y))))
+    class wrap:  # a recording proxy: calls are recorded, every attribute (new_state, ...) goes to the module
+        def __init__(self, mod, part):
+            self.__dict__["_m"], self.__dict__["_p"] = mod, part
+
+        def __call__(self, *args, **kw):
+            y = self._m(*args, **kw)
+            rec.append((self._p, cur["bi"], cur["pos"], cur["n"], torch.stack(R.card_tensors(y))))
             return y
 
-        return w
+        def __getattr__(self, k):
+            return getattr(self._m, k)
+
+        def __setattr__(self, k, v):
+            setattr(self._m, k, v)
 
     M.NC95Device._fused_block, M.NC95Device._forward_fused_resid = blk, fwd
     t_start = time.time()

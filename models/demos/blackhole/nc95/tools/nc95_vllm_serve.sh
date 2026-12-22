@@ -37,7 +37,7 @@
 #   low / high / max reaches the chat template; other values are a 400), --max-model-len (NC95_VLLM_MAX_MODEL_LEN*: 262080 at --max-num-seqs 1,
 #   131008 at 2), --max-num-seqs 1 (yours may set 2), --no-enable-prefix-caching (N34 reuses prefixes in the model),
 #   --speculative-config '{"method": "mtp", "num_speculative_tokens": K}' (NC95_VLLM_MTP=0: none, --max-num-seqs 1
-#   only), --generation-config auto (unless you pass one), --reasoning-parser mistral, --tool-call-parser mistral --enable-auto-tool-choice, --host 127.0.0.1, and
+#   only), --generation-config auto (unless you pass one), --reasoning-parser mistral, --tool-call-parser mistral --enable-auto-tool-choice (NC95_VLLM_PARSERS=0: none), --host 127.0.0.1, and
 #   --additional-config '{"tt": {"l1_small_size": 24576, "trace_region_size": 64 MiB, "sample_on_device_mode": "all",
 #   "worker_l1_size": 1394752}}' (worker_l1_size: NC95_KERNEL_CONFIG_EXTRA_KIB*, default 64; 0 leaves it out).
 #
@@ -210,14 +210,27 @@ host_args=(--host 127.0.0.1)
 ((user_host)) && host_args=()
 gen_args=(--generation-config auto)
 ((user_gen)) && gen_args=()
+# NC95_VLLM_PARSERS* (1: default; 0: test launches only): 0 drops --reasoning-parser / --tool-call-parser /
+#   --enable-auto-tool-choice. With vLLM 0.31.0 either mistral parser attaches a lark grammar (structured_outputs) to
+#   every chat request, which MTP's spec admission refuses (a 400 on every chat request, N35 open item 2026-12-22;
+#   tools/n35_chat_grammar_check.py). 0 serves chat on MTP with no reasoning split (the thinking is in content) and
+#   no tool calls.
+parsers="${NC95_VLLM_PARSERS:-1}"
+case "$parsers" in
+    1) parser_args=(--reasoning-parser mistral --tool-call-parser mistral --enable-auto-tool-choice)
+       parser_note="parsers: reasoning + tools (mistral; chat on MTP is a 400: N35 open item)" ;;
+    0) parser_args=()
+       parser_note="parsers OFF (NC95_VLLM_PARSERS=0, test launch: thinking in content, no tool calls)" ;;
+    *) echo "nc95_vllm_serve.sh: NC95_VLLM_PARSERS must be 0 or 1, got '$parsers'" >&2; exit 2 ;;
+esac
 export NC95_VLLM_LLM_KWARGS="{\"config_format\": \"hf\", \"tokenizer\": \"$VIEW\", \"tokenizer_mode\": \"mistral\", \"max_model_len\": $MAX_MODEL_LEN, \"max_num_seqs\": 1, \"enable_prefix_caching\": false$spec_kwargs, \"additional_config\": $TT_CONFIG}"
 serve=(vllm serve "$VIEW" --config-format hf --tokenizer "$VIEW" --tokenizer-mode mistral
     --max-model-len "$MAX_MODEL_LEN" --max-num-seqs "$max_num_seqs" --no-enable-prefix-caching "${spec_args[@]}"
     "${gen_args[@]}"
-    --reasoning-parser mistral --tool-call-parser mistral --enable-auto-tool-choice "${host_args[@]}"
+    "${parser_args[@]}" "${host_args[@]}"
     --additional-config "$TT_CONFIG")
 
-summary="nc95 vLLM launch: max_num_seqs $max_num_seqs, max_model_len $MAX_MODEL_LEN, MTP $([[ $mtp == 1 ]] && echo "K=$NC95_SPEC_DEPTH" || echo off), sampling defaults: $DEFAULTS (the view's generation_config.json; per-request values win, min_p included), prefill segment ${NC95_PREFILL_SEG:-the model rule (free DRAM at open; logged)}, $l1_note, prefix cache $NC95_VLLM_PREFIX_CACHE (model-side; vLLM's off); $compat_note; v1 limitation: penalties / logprobs / top_p<1 / top_k requests decode without MTP, and at max_num_seqs 2 slow the other request's steps too"
+summary="nc95 vLLM launch: max_num_seqs $max_num_seqs, max_model_len $MAX_MODEL_LEN, MTP $([[ $mtp == 1 ]] && echo "K=$NC95_SPEC_DEPTH" || echo off), sampling defaults: $DEFAULTS (the view's generation_config.json; per-request values win, min_p included), prefill segment ${NC95_PREFILL_SEG:-the model rule (free DRAM at open; logged)}, $l1_note, prefix cache $NC95_VLLM_PREFIX_CACHE (model-side; vLLM's off); $compat_note; $parser_note; v1 limitation: penalties / logprobs / top_p<1 / top_k requests decode without MTP, and at max_num_seqs 2 slow the other request's steps too"
 case "$mode" in
     env)
         echo "$summary"

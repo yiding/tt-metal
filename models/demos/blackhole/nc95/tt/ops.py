@@ -67,6 +67,11 @@ class Ops:
 
         self.ds = dsmm.Registry()
         self._ds_att = {}  # N29 producer-written activation shards (ds_attach)
+        if self.tp == 2:
+            from models.demos.blackhole.nc95.tt.fused import line_gather
+
+            if line_gather.ENABLED:
+                line_gather.prepare(mesh)  # N49 / B1: the fused gathers' global semaphores, made before any capture
 
     # ------------------------------------------------------------------------------------------- dtype
     @staticmethod
@@ -109,7 +114,8 @@ class Ops:
 
     def linear_ar(self, x, w, parts=False):
         """fp32 x @ w, the TP partial of an all-reduce. parts (the gathered parts go to resid.run) and N39's rows form
-        admitted (tt/fused/ar_rows: TP > 1, T <= 16, a DRAM-sharded weight): row-major live rows, else TILE. The input
+        admitted (tt/fused/ar_rows: TP > 1, T <= 16, a DRAM-sharded weight): row-major live rows (with N49's
+        line_gather admitted, TP2 and NC95_AR_FUSED: already gathered [tp, 1, T, N] by the unshard), else TILE. The input
         side is linear's (N29: a producer-written activation shard is taken), only the output unshard differs."""
         from models.demos.blackhole.nc95.tt.fused import ar_rows
 
@@ -176,6 +182,8 @@ class Ops:
         residual write, N6a)."""
         if x.layout == ttnn.ROW_MAJOR_LAYOUT:  # N39 rows form (tt/fused/ar_rows): parts only, no row padding
             assert parts and self.tp > 1 and x.dtype == ttnn.float32, (parts, self.tp, x.dtype)
+            if int(tuple(x.shape)[0]) == self.tp:  # N49 / B1: already gathered inside its producer (line_gather)
+                return x
             return self.cc.all_gather(x, dim=0, memory_config=DRAM)
         x = self.f32(x)
         if self.tp == 1:

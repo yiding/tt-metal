@@ -1,0 +1,165 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""N49 (B1 stage 1) card micro: one full-width all-reduce in the real program order, separate vs fused.
+
+    DS matmul (dsa wo / moe sw2 plan: bf8 [2048, 3072], fp32 L1 width-sharded out) -> ar_rows.unshard
+    -> ttnn.all_gather(dim 0)                    (sep: today's N39 rows form, NC95_AR_FUSED=0)
+    |  ar_rows.unshard(gather=True)              (fused: the gather inside the unshard, tt/fused/line_gather)
+    -> resid.run(S, y=the gathered parts, reads=[norm])  (the residual write + next norm, as in decode)
+
+per R in --rows, with no skew and with --skew-us of spin on one chip before each call (alternating chips, as the
+expert imbalance makes one card late). --n calls run back to back in one captured trace (different inputs per call,
+cycling --inputs); time = wall of execute_trace / n (profiler off), median of --reps, the arms interleaved. Per call
+the late chip sets the end, so sep - fused is the late chip's saving from its producer's last write to the end of
+resid, with the producer's own slowdown (the staging write + semaphore inc) inside it.
+
+Bitwise: every one of the n calls' gathered parts, S' and resid read (kept, read back after the trace) must equal the
+sep arm's (today's path), both cards must hold the same gathered parts, and the two parts must differ.
+
+    python models/demos/blackhole/nc95/tools/n49_ar_micro.py --rows 1 3 6 --out micro.json
+"""
+
+import argparse
+import json
+import sys
+import time
+
+import torch
+
+from models.demos.blackhole.nc95.tools.common import load_avg
+from models.demos.blackhole.nc95.tt import runtime as R
+
+CLOCK_MHZ = 1350  # Blackhole AICLK (spin cycles per us)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--rows", type=int, nargs="*", default=[1, 3, 6])
+    ap.add_argument("--K", type=int, default=2048)
+    ap.add_argument("--N", type=int, default=3072)
+    ap.add_argument("--skew-us", type=float, default=20.0)
+    ap.add_argument("--n", type=int, default=100)
+    ap.add_argument("--inputs", type=int, default=4)
+    ap.add_argument("--reps", type=int, default=7)
+    ap.add_argument("--seed", type=int, default=49)
+    ap.add_argument("--out")
+    a = ap.parse_args()
+    res = {"args": vars(a), "load_start": load_avg(), "us": {}, "bitwise": {}}
+    mesh = R.open_mesh(2, trace_region_size=R.TRACE_MB << 20)
+    import ttnn
+
+    from models.demos.blackhole.nc95.tt import dsmm
+    from models.demos.blackhole.nc95.tt.fused import line_gather as LG
+    from models.demos.blackhole.nc95.tt.fused import resid
+
+    DR = ttnn.DRAM_MEMORY_CONFIG
+    FP32 = ttnn.float32
+    g = torch.Generator().manual_seed(a.seed)
+    ck = R.compute_configs(mesh)["hifi4"]
+    plan = dsmm.PLANS[(a.K, a.N, "bf8")]
+    shard = ttnn.ShardTensorToMesh(mesh, dim=0)
+    rep = ttnn.ReplicateTensorToMesh(mesh)
+    cc = R.collectives()
+    skew = int(a.skew_us * CLOCK_MHZ)
+    ok_all = True
+    try:
+        LG.prepare(mesh)
+        w = ttnn.from_torch(torch.randn(2, 1, a.K, a.N, generator=g) * 0.02, dtype=ttnn.bfloat8_b,
+                            layout=ttnn.TILE_LAYOUT, device=mesh, mesh_mapper=shard, memory_config=plan.weight_memory_config())
+        nw = ttnn.from_torch(1 + 0.1 * torch.randn(1, 1, 32, a.N, generator=g), dtype=FP32, layout=ttnn.TILE_LAYOUT,
+                             device=mesh, mesh_mapper=rep, memory_config=DR)
+        def l1():
+            return int(ttnn.get_memory_view(mesh, ttnn.BufferType.L1).total_bytes_allocated_per_bank)
+
+        for T in a.rows:
+            l1_base = l1()
+            xh = [torch.randn(2, 1, T, a.K, generator=g) for _ in range(a.inputs)]  # card c's T live rows
+            xs = [ttnn.from_torch(x, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh, mesh_mapper=shard,
+                                  memory_config=plan.activation_memory_config()) for x in xh]
+            S = ttnn.from_torch(torch.randn(1, 3, T, a.N, generator=g), dtype=FP32, layout=ttnn.TILE_LAYOUT,
+                                device=mesh, mesh_mapper=rep, memory_config=DR)
+
+            def call(i, fused, sk):
+                if sk:
+                    LG.spin(mesh, i % 2, skew, S)
+                LG.ENABLED = fused
+                y = dsmm.linear(None, w, plan, dtype=FP32, ck=ck, xs=xs[i % a.inputs], rows=True)
+                gath = y if fused else cc.all_gather(y, dim=0, memory_config=DR)
+                if not fused:
+                    ttnn.deallocate(y)
+                Sn, outs = resid.run(S, y=gath, ret=(1.0, 0.5, 0.25), wr=(1.0, 1.0, 0.5),
+                                     reads=[((1.0, 1.0, 1.0), nw)])  # a new S' (no in-place write)
+                return gath, Sn, outs
+
+            arms = {}
+            for sk in (False, True):
+                for fused in (False, True):
+                    key = f"R{T}_{'skew' if sk else 'flat'}_{'fused' if fused else 'sep'}"
+                    for i in range(2):  # warm the program cache (both skew chips) before the capture
+                        for t in call(i, fused, sk):
+                            for u in (t if isinstance(t, list) else [t]):
+                                ttnn.deallocate(u)
+                    ttnn.synchronize_device(mesh)
+                    tid = ttnn.begin_trace_capture(mesh, cq_id=0)
+                    kept = [call(i, fused, sk) for i in range(a.n)]
+                    ttnn.end_trace_capture(mesh, tid, cq_id=0)
+                    arms[key] = {"tid": tid, "kept": kept, "ts": []}
+            keys = list(arms)
+            for rep_i in range(a.reps):  # interleaved: drift / load hit every arm alike
+                for key in (keys if rep_i % 2 == 0 else keys[::-1]):
+                    t0 = time.perf_counter()
+                    ttnn.execute_trace(mesh, arms[key]["tid"], cq_id=0, blocking=True)
+                    arms[key]["ts"].append((time.perf_counter() - t0) / a.n * 1e6)
+
+            def host(t):
+                return [ttnn.to_torch(d).float() for d in ttnn.get_device_tensors(t)]
+
+            for sk in ("flat", "skew"):
+                ref = arms[f"R{T}_{sk}_sep"]["kept"]
+                new = arms[f"R{T}_{sk}_fused"]["kept"]
+                bad = 0
+                for i, (r, n_) in enumerate(zip(ref, new)):
+                    rg, ng = host(r[0]), host(n_[0])
+                    shape_ok = tuple(n_[0].shape) == (2, 1, T, a.N)
+                    same = shape_ok and all(torch.equal(p, q) for p, q in zip(rg, ng))
+                    same &= all(torch.equal(p, q) for o1, o2 in zip(r[2], n_[2]) for p, q in zip(host(o1), host(o2)))
+                    same &= all(torch.equal(p, q) for p, q in zip(host(r[1]), host(n_[1])))
+                    same &= torch.equal(rg[0], rg[1]) and bool(torch.isfinite(rg[0]).all())  # both cards: all parts
+                    same &= not torch.equal(rg[0][0], rg[0][1])  # the two cards' parts differ (a slot mix-up shows)
+                    bad += not same
+                res["bitwise"][f"R{T}_{sk}"] = {"calls": a.n, "mismatched": bad}
+                ok_all &= bad == 0
+            for key, v in arms.items():
+                ts = sorted(v["ts"])
+                res["us"][key] = {"median": ts[len(ts) // 2], "min": ts[0], "max": ts[-1], "all": v["ts"]}
+                ttnn.release_trace(mesh, v["tid"])
+                for gath, Sn, outs in v["kept"]:
+                    for t in (gath, Sn, *outs):
+                        ttnn.deallocate(t)
+            for sk in ("flat", "skew"):
+                s, f = res["us"][f"R{T}_{sk}_sep"], res["us"][f"R{T}_{sk}_fused"]
+                res["us"][f"R{T}_{sk}_saving"] = {"median": s["median"] - f["median"],
+                                                  "low": s["min"] - f["max"],  # best sep vs worst fused
+                                                  "high": s["max"] - f["min"]}
+                print(f"R{T} {sk}: sep {s['median']:.2f} fused {f['median']:.2f} us/call; saving median "
+                      f"{s['median'] - f['median']:.2f} low {s['min'] - f['max']:.2f} high {s['max'] - f['min']:.2f}; bitwise "
+                      f"{res['bitwise'][f'R{T}_{sk}']}", flush=True)
+            for x in xs:
+                ttnn.deallocate(x)
+            ttnn.deallocate(S)
+            res.setdefault("l1_per_bank", []).append({"R": T, "base": l1_base, "end": l1()})
+            print(f"R{T} L1 per bank {l1_base} -> {l1()} after the arms", flush=True)
+            ok_all &= l1() == l1_base
+    finally:
+        R.close_mesh(mesh)
+    res["ok"] = bool(ok_all)
+    res["load_end"] = load_avg()
+    print("RESULT", "ALL OK" if ok_all else "MISMATCH", flush=True)
+    if a.out:
+        json.dump(res, open(a.out, "w"), indent=1)
+    return 0 if ok_all else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

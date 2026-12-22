@@ -6,7 +6,12 @@
 // whose output feeds an all-reduce, so the all-gather moves only the T live rows.
 // Per core (shard index i, NT tiles): rows r < T of faces 0 / 1 of each tile -> L1 row segment (NT * 128 bytes, NoC
 // local reads), then one DRAM write per row at byte offset i * NT * 128 of page r.
-// Compile-time args: 0 T, 1 NT; TensorAccessorArgs of the output. Runtime args: shard L1 address, out address, i.
+// AR_GATHER (N49 / B1, tt/fused/line_gather): the output is the gathered [2, 1, T, N] (this rank's rows = pages
+// rank * T + r) and each row segment also goes to its link's transport core staging (row r at staging + r * H + the
+// segment's offset inside the link's H bytes); after the writes landed the core raises the link core's ready
+// semaphore (program semaphore READY_SEM, defined on the producers and the transport cores).
+// Compile-time args: 0 T, 1 NT; TensorAccessorArgs of the output. Runtime args: shard L1 address, out address, i;
+//   AR_GATHER: rank, staging address, H, link core NoC 0 x, y, NoC 1 x, y.
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/circular_buffer.h"
@@ -38,8 +43,23 @@ void kernel_main() {
         }
     }
     noc_async_read_barrier();
+#ifdef AR_GATHER
+    const uint32_t rank = get_arg_val<uint32_t>(3);
+    const uint32_t staging = get_arg_val<uint32_t>(4);
+    const uint32_t H = get_arg_val<uint32_t>(5);
+    const uint32_t lx = get_arg_val<uint32_t>(6 + 2 * noc_index), ly = get_arg_val<uint32_t>(7 + 2 * noc_index);
+    const uint32_t in_link = (i * seg) % H;  // the segment never straddles a link (seg divides H, host-checked)
+    for (uint32_t r = 0; r < T; ++r) {
+        noc_async_write(l + r * seg, OUT.get_noc_addr(rank * T + r, i * seg), seg);
+        noc_async_write(l + r * seg, get_noc_addr(lx, ly, staging + r * H + in_link), seg);
+    }
+    noc_async_write_barrier();
+    noc_semaphore_inc(get_noc_addr(lx, ly, get_semaphore(AR_GATHER_READY_SEM)), 1);
+    noc_async_atomic_barrier();
+#else
     for (uint32_t r = 0; r < T; ++r) {
         noc_async_write(l + r * seg, OUT.get_noc_addr(r, i * seg), seg);
     }
     noc_async_write_barrier();
+#endif
 }

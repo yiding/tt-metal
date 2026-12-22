@@ -7,6 +7,9 @@
   sampled  the same prompts at temperature 1.0 with the bench's seeds (seed_for(base, id, 0)): ids vs the bench's
            sampled gen (same draws: the device keys them by (seed, position)), streamed: decode tok/s per request;
   chat     sampled chat completions (reasoning_effort low / high), streamed: TTFT and inter-token gaps, reasoning split;
+           --chat-parsers off (a NC95_VLLM_PARSERS=0 launch): no reasoning split, the thinking text is inside content
+           (required: content, no reasoning_content). On the default MTP launch every chat request is a 400 (vLLM's
+           mistral parser grammar vs the spec admission): FAIL, labelled known_open (N35 open item);
   ttft     ctx1k / ctx8k / ctx32k prompts, 2 output tokens, streamed: time to the first token (each twice);
   pairs    (--concurrency 2) the prompts two at a time: per-request ids (greedy) and aggregate tok/s (sampled), and
            "mixed_min_p": each pair's first request at the defaults, the second at min_p 0, concurrently, ids vs refs;
@@ -114,6 +117,7 @@ def stream_stats(ev, key):
     return out
 
 
+KNOWN_OPEN_CHAT = "N35 open: vLLM's mistral parser grammar on every chat request vs MTP spec admission"
 DEFAULTS = {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005}  # the view's generation_config.json (model card)
 
 
@@ -190,6 +194,18 @@ def log_lines(path):
         return f.readlines()
 
 
+def hand_back_errors(path, since=0, settle_s=1.0):
+    """the backend's caught hand-back failures (tools/nc95_vllm.py release: each drops the lane's prefix points; the
+    server survives them) in the server log after line `since`; waits settle_s first (a request's release is logged
+    just after its last token is streamed)"""
+    if not path:
+        return 0
+    import time
+
+    time.sleep(settle_s)
+    return sum(1 for ln in log_lines(path)[since:] if "nc95 prefix cache: lane" in ln and "hand-back failed" in ln)
+
+
 def server_lanes(path, since):
     """{seed: lane} from the server log's "nc95 prefill: lane L ... seed S" lines after line `since` (latest wins)"""
     out = {}
@@ -246,6 +262,8 @@ def main():
     ap.add_argument("--arm", default="d2")
     ap.add_argument("--concurrency", type=int, default=1)
     ap.add_argument("--health-timeout", type=int, default=3600)
+    ap.add_argument("--chat-parsers", choices=["on", "off"], default="on",
+                    help="the launch's parser flags (NC95_VLLM_PARSERS=0: off): off expects the thinking in content")
     ap.add_argument("--checks", nargs="*", default=["defaults", "greedy", "sampled", "minp", "chat", "ttft", "pairs"])
     a = ap.parse_args()
     P = {p["id"]: p for p in json.load(open(a.prompts))}
@@ -257,6 +275,7 @@ def main():
     r0 = ref_gens(a.ref_min_p0, a.arm, False, 0.0, lane_free=free)
     n_of = {i: a.max_new or P[i]["max_new"] for i in P}
     ok_all = True
+    since0 = len(log_lines(a.server_log))  # this client's window of the server log (hand-back failures)
 
     def save():
         out["ok"] = ok_all
@@ -344,8 +363,11 @@ def main():
                     "return_token_ids": True}
             r = post(a.url + "/v1/chat/completions", body, stream=True)
             if "error" in r:
+                if r["error"] == 400 and "structured_outputs" in r.get("body", ""):
+                    r["known_open"] = KNOWN_OPEN_CHAT
                 res[effort] = r
                 ok_all = False
+                print("chat", effort, r, flush=True)
                 continue
             s = stream_stats(r["events"], "chat")
             text = "".join((c["choices"][0].get("delta", {}).get("content") or "")
@@ -355,13 +377,18 @@ def main():
                              for _, c in r["events"] if c.get("choices"))
             s.update({"content": text[:600], "reasoning_chars": len(reason), "content_chars": len(text)})
             s.pop("ids", None)
+            s["parsers"] = a.chat_parsers
             res[effort] = s
             ok_all &= s.get("tokens", 0) > 0
+            if a.chat_parsers == "off":  # no reasoning parser: everything is content
+                ok_all &= len(text) > 0 and len(reason) == 0
             print("chat", effort, s, flush=True)
         body = {"model": a.model, "messages": [{"role": "user", "content": "Say hello."}], "max_tokens": 64,
                 "temperature": 1.0, "reasoning_effort": "low"}  # nc95 template: low / high / max
         r = post(a.url + "/v1/chat/completions", body)
-        res["nonstream"] = {"error": r["error"], "body": r["body"]} if "error" in r else {
+        res["nonstream"] = {"error": r["error"], "body": r["body"],
+                            **({"known_open": KNOWN_OPEN_CHAT} if r["error"] == 400 and "structured_outputs" in
+                               r.get("body", "") else {})} if "error" in r else {
             "content": r["choices"][0]["message"].get("content"), "usage": r.get("usage"), "wall_s": r["_wall"]}
         ok_all &= "error" not in r
         print("chat nonstream", res["nonstream"], flush=True)
@@ -428,6 +455,11 @@ def main():
             res[kind] = {"items": items, "agg_tok_s_wall": agg_tok / agg_s if agg_s else None}
         out["checks"]["pairs"] = res
         save()
+    hbe = hand_back_errors(a.server_log, since0)
+    out["hand_back_errors"] = hbe if a.server_log else None
+    if hbe:
+        ok_all = False
+        print(f"hand-back failures in the server log during this gate: {hbe} (FAIL)", flush=True)
     save()
     print("N35 serve gate", "PASS" if ok_all else "FAIL", flush=True)
     return 0 if ok_all else 1

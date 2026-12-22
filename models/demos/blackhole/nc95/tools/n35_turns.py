@@ -10,6 +10,19 @@ next turn. With --concurrency 2 the conversations' turns run two at a time (each
 the server's lane choice works). Per turn: prompt length, TTFT, tokens, the server's prefill line (lane, prefill
 seconds, prefix {mode, start, drafter}) matched by seed (--server-log).
 
+--api chat (a server launched with NC95_VLLM_PARSERS=0: no grammar on chat requests): the conversations are chat
+messages instead of token ids. Turn 1 is a document of --chat-chars characters from the --convs prompt's "source"
+files (ctx8k / ctx32k), later turns ask a fixed follow-up; the assistant's content (thinking text included: no
+reasoning parser) goes back into the history as text, so the template re-renders it and the next prompt's ids diverge
+from the lane's state at the start of the reply. The prompt ids come back with return_token_ids.
+
+Cache check (--cache, default the server's NC95_VLLM_PREFIX_CACHE; --seg 8192): per turn the least start the cache
+must find (expected_start: grid points inside earlier prefilled ranges, and with cache 1 earlier prompt ends, from the
+actual ids of every earlier request of this run) against the prefill line's start. FAIL if a turn with an expected
+start > 0 prefilled from 0, or (completions, cache 1) a turn that follows its conversation's previous turn on the same
+lane with no request in between did not continue the lane's own state (mode "own"). Also FAIL on any hand-back
+failure in the server log during the run (tools/nc95_vllm.py release catches them; the lane's points are dropped).
+
 --compare OTHER.json (the same conversations against another server, e.g. NC95_VLLM_PREFIX_CACHE=0): per turn
 TTFT ratio, and for greedy runs whether the ids are identical (strict / cold must be; a continuation off the seg grid
 is statistical) or where they first differ.
@@ -19,7 +32,9 @@ is statistical) or where they first differ.
 """
 
 import argparse
+import ast
 import json
+import os
 import re
 import statistics
 import sys
@@ -27,7 +42,7 @@ import threading
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from n35_serve_gate import completion, log_lines, seed_for  # noqa: E402
+from n35_serve_gate import completion, hand_back_errors, log_lines, post, seed_for  # noqa: E402
 
 PREFILL = re.compile(r"nc95 prefill: lane (\d+) slot \d+, (\d+) tokens, .*?, seed (\S+), ([0-9.]+) s, prefix (.*)$")
 
@@ -39,6 +54,99 @@ def server_prefills(path, since):
         m = PREFILL.search(ln.rstrip())
         if m and m.group(3) != "None":
             out[int(m.group(3))] = (int(m.group(1)), int(m.group(2)), float(m.group(4)), m.group(5))
+    return out
+
+
+def lcp(a, b):
+    n = 0
+    for x, y in zip(a, b):
+        if x != y:
+            break
+        n += 1
+    return n
+
+
+def expected_start(cache, seg, earlier, cur, lane=None):
+    """the least start PrefixCache must find for prompt ids `cur` on `lane`, given the run's earlier requests in order,
+    each {"ids": prompt ids, "start": prefill start, "lane": lane, "mode": prefix mode}: grid points h = k*seg the
+    earlier prefills passed (start <= h < P, saved in both modes; strict also needs the drafter token cur[h] = p[h],
+    true for h < lcp), and with cache 1 the prompt points h = P (prompt-end saves). Points crossed while decoding are
+    not saved, so they do not count. A point is reachable from `lane` when it was saved on that lane, or its lane later
+    spilled its points (a later cold / host prefill there), as tt/prefix_store.HostStore._reachable. cache "0": 0."""
+    if str(cache) == "0":
+        return 0
+    best = 0
+    for j, e in enumerate(earlier):
+        if lane is not None and e.get("lane") is not None and e["lane"] != lane:
+            if not any(f.get("lane") == e["lane"] and f.get("mode") in ("cold", "host") for f in earlier[j + 1:]):
+                continue
+        p, start = e["ids"], e.get("start") or 0
+        c = lcp(p, cur)
+        top = min(c, len(p), len(cur) - 1) - 1  # h <= top: inside the shared prefix, a token of cur pending
+        if top >= seg:
+            h = (top // seg) * seg
+            if h >= start:
+                best = max(best, h)
+            elif start % seg == 0 and 0 < start <= top:  # the restored grid point itself
+                best = max(best, start)
+        if str(cache) == "1" and c >= len(p) and len(cur) > len(p):
+            best = max(best, len(p))
+    return best
+
+
+def parse_prefix(text):
+    try:
+        return ast.literal_eval(text)
+    except (ValueError, SyntaxError):
+        return {}
+
+
+def check_turn(cache, api, rec, prev, between):
+    """the turn's cache verdict: None (ok) or the reason it fails. prev: this conversation's previous turn record (or
+    None); between: requests on rec's lane after prev and before rec"""
+    pf = rec.get("prefix_d") or {}
+    start = pf.get("start")
+    if start is None:
+        return "no prefill line matched (start unknown)"
+    if rec.get("expected_start", 0) > 0 and start == 0:
+        return f"prefilled from 0, expected a start >= {rec['expected_start']}"
+    if (api == "completions" and str(cache) == "1" and prev is not None and prev.get("lane") == rec.get("lane")
+            and not between and pf.get("mode") != "own"):
+        return f"did not continue its lane's own state (mode {pf.get('mode')}, start {start})"
+    return None
+
+
+CHAT_FOLLOW = ["Summarize the part above you found most important in three sentences.",
+               "Which numbers or limits are mentioned? List them briefly.",
+               "Now explain one of them to a new engineer in one paragraph.",
+               "Give a one-line title for this conversation."]
+
+
+def chat_turn(url, model, msgs, max_new, temperature, seed):
+    body = {"model": model, "messages": msgs, "max_tokens": max_new, "temperature": temperature, "top_p": 1.0,
+            "stream": True, "return_token_ids": True}
+    if seed is not None:
+        body["seed"] = seed
+    r = post(url + "/v1/chat/completions", body, stream=True)
+    if "error" in r:
+        return r
+    ids, pids, text, t_first, t_last = [], None, [], None, None
+    for t, c in r["events"]:
+        if pids is None and c.get("prompt_token_ids"):
+            pids = list(c["prompt_token_ids"])
+        if not c.get("choices"):
+            continue
+        ch = c["choices"][0]
+        got = ch.get("token_ids") or []
+        d = ch.get("delta", {})
+        if got or d.get("content"):
+            t_first = t if t_first is None else t_first
+            t_last = t
+        ids += got
+        text.append(d.get("content") or "")
+    out = {"ids": ids, "prompt_ids": pids, "content": "".join(text), "ttft_s": t_first, "wall_s": r["_wall"]}
+    if t_first is not None and t_last > t_first and len(ids) > 1:
+        out["decode_tok_s"] = (len(ids) - 1) / (t_last - t_first)
     return out
 
 
@@ -65,19 +173,41 @@ def main():
     ap.add_argument("--concurrency", type=int, default=1)
     ap.add_argument("--server-log")
     ap.add_argument("--compare", help="another run's JSON (same args): TTFT ratio per turn, greedy ids identity")
+    ap.add_argument("--api", choices=["completions", "chat"], default="completions")
+    ap.add_argument("--chat-chars", type=int, nargs="*", default=[36000, 130000],
+                    help="--api chat: turn-1 document characters per conversation (in --convs order)")
+    ap.add_argument("--cache", choices=["strict", "1", "0"], default=os.environ.get("NC95_VLLM_PREFIX_CACHE"),
+                    help="the server's prefix cache mode (default: NC95_VLLM_PREFIX_CACHE)")
+    ap.add_argument("--seg", type=int, default=8192)
     a = ap.parse_args()
+    if a.cache is None:
+        ap.error("--cache (or NC95_VLLM_PREFIX_CACHE) is required: the cache check needs the server's mode")
+    if a.cache != "0" and not a.server_log:
+        ap.error("--server-log is required for the cache check (prefill starts) unless --cache 0")
 
     P = {p["id"]: p for p in json.load(open(a.prompts))}
     src = P[a.user_from]["tokens"][1:]  # without BOS
     hist = {c: list(P[c]["tokens"]) for c in a.convs}
+    msgs = {}
+    if a.api == "chat":
+        for j, c in enumerate(a.convs):
+            doc = "\n\n".join(open(f, errors="replace").read() for f in P[c]["source"])
+            n = a.chat_chars[min(j, len(a.chat_chars) - 1)]
+            msgs[c] = [{"role": "user", "content": "Read this document, then answer briefly: what is it about?\n\n"
+                        + doc[:n]}]
     turns = {c: [] for c in a.convs}
     lock = threading.Lock()
     ok = True
+    ledger = []  # every finished request in order: {"ids", "start", "lane", "mode", "conv", "turn"}
+    since_run = len(log_lines(a.server_log))
 
     def one(c, k):
         seed = seed_for(a.seed, f"{c}.t{k}", 0)
-        r = completion(a.url, a.model, {"tokens": hist[c]}, a.max_new, 0.0 if a.greedy else 1.0,
-                       seed=None if a.greedy else seed, stream=True)
+        if a.api == "chat":
+            r = chat_turn(a.url, a.model, msgs[c], a.max_new, 0.0 if a.greedy else 1.0, None if a.greedy else seed)
+        else:
+            r = completion(a.url, a.model, {"tokens": hist[c]}, a.max_new, 0.0 if a.greedy else 1.0,
+                           seed=None if a.greedy else seed, stream=True)
         return c, k, seed, r
 
     groups = [a.convs[j : j + a.concurrency] for j in range(0, len(a.convs), a.concurrency)]
@@ -91,8 +221,10 @@ def main():
             for t in th:
                 t.join()
             pre = server_prefills(a.server_log, since)
+            before = list(ledger)  # the requests that finished before this group started
             for c, k_, seed, r in res:
-                P_len = len(hist[c])
+                pids = (r.get("prompt_ids") if a.api == "chat" else list(hist[c])) if "error" not in r else None
+                P_len = len(pids) if pids else (len(hist[c]) if a.api == "completions" else None)
                 rec = {"turn": k_, "prompt_len": P_len}
                 if "error" in r:
                     rec["error"] = r["error"]
@@ -111,19 +243,44 @@ def main():
                                     s = (int(m.group(1)), P_len, float(m.group(4)), m.group(5))
                     if s is not None:
                         rec.update({"lane": s[0], "prefill_s": s[2], "prefix": s[3]})
-                    user = [src[(P_len * 7 + j) % len(src)] for j in range(a.user_tokens)]
+                        rec["prefix_d"] = parse_prefix(s[3])
+                    if pids:
+                        rec["expected_start"] = expected_start(a.cache, a.seg, before, pids, rec.get("lane"))
+                    prev = turns[c][-1] if turns[c] else None
+                    between = [e for e in before if prev is not None and e["lane"] == rec.get("lane")
+                               and (e["conv"], e["turn"]) != (c, prev["turn"])
+                               and e["seq"] > prev.get("seq", -1)]
+                    why = check_turn(a.cache, a.api, rec, prev, between) if a.cache != "0" else None
+                    if why:
+                        rec["cache_fail"] = why
+                        ok = False
                     with lock:
-                        hist[c] = hist[c] + ids + user
+                        if a.api == "chat":
+                            msgs[c] = msgs[c] + [{"role": "assistant", "content": r.get("content") or ""},
+                                                 {"role": "user", "content": CHAT_FOLLOW[k_ % len(CHAT_FOLLOW)]}]
+                        else:
+                            user = [src[(P_len * 7 + j) % len(src)] for j in range(a.user_tokens)]
+                            hist[c] = hist[c] + ids + user
+                    rec["seq"] = len(ledger)
+                    ledger.append({"ids": pids or [], "start": (rec.get("prefix_d") or {}).get("start", 0),
+                                   "lane": rec.get("lane"), "mode": (rec.get("prefix_d") or {}).get("mode"),
+                                   "conv": c, "turn": k_, "seq": rec["seq"]})
                 turns[c].append(rec)
-                print("turn", c, {k2: v for k2, v in rec.items() if k2 != "ids"}, flush=True)
+                print("turn", c, {k2: v for k2, v in rec.items() if k2 not in ("ids", "prefix_d")}, flush=True)
 
-    out = {"args": vars(a), "turns": turns}
+    hbe = hand_back_errors(a.server_log, since_run)
+    out = {"args": vars(a), "turns": turns, "hand_back_errors": hbe if a.server_log else None}
+    if hbe:
+        ok = False
+        print(f"hand-back failures in the server log during this run: {hbe} (FAIL)", flush=True)
     summ = {}
     for c in a.convs:
         follow = [t["ttft_s"] for t in turns[c][1:] if t.get("ttft_s") is not None]
         summ[c] = {"first_ttft_s": turns[c][0].get("ttft_s"),
                    "follow_ttft_median_s": statistics.median(follow) if follow else None,
-                   "prefix": [t.get("prefix") for t in turns[c]], "lanes": [t.get("lane") for t in turns[c]]}
+                   "prefix": [t.get("prefix") for t in turns[c]], "lanes": [t.get("lane") for t in turns[c]],
+                   "expected_start": [t.get("expected_start") for t in turns[c]],
+                   "cache_fail": [t.get("cache_fail") for t in turns[c] if t.get("cache_fail")]}
     if a.compare:
         other = json.load(open(a.compare))["turns"]
         for c in a.convs:
@@ -141,7 +298,7 @@ def main():
     json.dump(out, open(a.out, "w"), indent=1)
     for c in a.convs:
         print("summary", c, summ[c], flush=True)
-    print("N35 turns", "OK" if ok else "ERROR", flush=True)
+    print("N35 turns", "OK" if ok else "FAIL", flush=True)
     return 0 if ok else 1
 
 

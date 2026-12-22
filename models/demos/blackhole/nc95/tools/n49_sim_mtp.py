@@ -11,6 +11,7 @@ and the fold must have run in the "on" arm (resid.run add= calls and N39 unshard
 
 import argparse
 import json
+import sys
 import time
 
 import torch
@@ -88,7 +89,8 @@ def main():
     print("RESULT", "ALL OK" if out.get("ok") else "MISMATCH", {k: out.get(k) for k in ("h_bitwise", "counts", "finite")},
           flush=True)
     json.dump(out, open(a.out, "w"), indent=1)
+    return 0 if out.get("ok") else 1  # N35 exit-code rule: a queue stops on the rc
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

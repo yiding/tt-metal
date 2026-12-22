@@ -14,6 +14,7 @@ the composed ops it replaces, bitwise, with the gathered parts as TILE and as N3
 
 import argparse
 import json
+import sys
 
 import torch
 
@@ -93,7 +94,8 @@ def main():
     print("ALL OK" if ok else "MISMATCH", flush=True)
     if a.out:
         json.dump(res, open(a.out, "w"), indent=1)
+    return 0 if ok else 1  # N35 exit-code rule: a queue stops on the rc
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

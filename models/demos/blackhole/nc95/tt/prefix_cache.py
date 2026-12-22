@@ -34,6 +34,7 @@ The device side is an `ops` object (DeviceOps here; tests use a host fake with t
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
 
 from models.demos.blackhole.nc95.tt.prefix import ChainKeys, Point, lcp
@@ -41,6 +42,11 @@ from models.demos.blackhole.nc95.tt.prefix_store import (DEFAULT_BUDGET, Entry, 
                                                          dsa_states, gdp_states, settle)
 
 KINDS = ("grid", "cont", "prompt", "turn")
+# N48: the cost rule. A host-mode hit (KV image H2D + the spill of the lane's own points) is taken only when it reuses
+# at least MIN_HOST rows; shorter prefixes prefill cold. A lane whose points are all below it is dropped, not spilled
+# (those points could never be taken). "own" / "lane" hits (no KV copy) are never affected. Default from the measured
+# break-even of the row-range copies (N48 card run); 0 = every hit (N34 behaviour).
+MIN_HOST = int(os.environ.get("NC95_PREFIX_MIN_HOST", "0"))
 
 
 @dataclass
@@ -67,8 +73,10 @@ class Decision:
 
 class PrefixCache:
     def __init__(self, ops, lanes: int, seg: int, budget: int = DEFAULT_BUDGET, *, strict_cold: bool = False,
-                 spill: bool = True, grid_points: bool = True, prompt_points: bool = True, turn_points: bool = True):
+                 spill: bool = True, grid_points: bool = True, prompt_points: bool = True, turn_points: bool = True,
+                 min_host: int | None = None):
         self.ops, self.seg = ops, seg
+        self.min_host = MIN_HOST if min_host is None else int(min_host)
         self.store = HostStore(seg, budget)
         self.lanes: list[LaneState | None] = [None] * lanes
         self.strict_cold, self.spill = strict_cold, spill
@@ -94,8 +102,11 @@ class PrefixCache:
                 best = Decision("own", L.pos, drafter="ok" if ok else "stale", clean=L.clean and ok and L.pos % self.seg == 0)
         kinds = ("grid",) if self.strict_cold else KINDS
         e = self.store.lookup_entry(tokens, kinds=kinds, lane=lane)
-        while e is not None and self.strict_cold and mtp and e.point.drafter_token != tokens[e.point.h]:
-            e = self.store.lookup_entry(tokens, kinds=kinds, lane=lane, max_h=e.point.h - 1)  # drafter row bitwise too
+        while e is not None and ((self.strict_cold and mtp and e.point.drafter_token != tokens[e.point.h])
+                                 or (e.point.where != f"lane:{lane}" and e.point.h < self.min_host)):
+            # drafter row bitwise too (strict_cold); N48 cost rule: a host hit shorter than min_host costs more than
+            # cold (a shorter lane point may still be taken: no KV copy)
+            e = self.store.lookup_entry(tokens, kinds=kinds, lane=lane, max_h=e.point.h - 1)
         if e is not None and e.point.h > best.start:
             h = e.point.h
             mode = "lane" if e.point.where == f"lane:{lane}" else "host"
@@ -270,7 +281,7 @@ class PrefixCache:
         """the lane takes another history: spill its points (one KV image) or drop them"""
         L, st = self.lanes[lane], self.store
         mine = st.lane_points(lane)
-        if mine and self.spill and L is not None:
+        if mine and self.spill and L is not None and max(e.point.h for e in mine) >= self.min_host:
             rows = max(e.point.h for e in mine)
             base = self.kv_mark(lane)
             kv = self.ops.save_kv(lane, rows) if base is None else self.ops.save_kv(lane, rows, base=base)

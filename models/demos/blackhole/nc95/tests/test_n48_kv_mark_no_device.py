@@ -127,3 +127,29 @@ def test_shared_chunks_whole_and_below_the_mark():
 def test_shared_chunks_bounded_by_image_rows():
     img = _Img(1500, PS.chunk_spans(1500))
     assert [c[2] for c in PS.shared_chunks((img, 5000), 1024)] == [0]
+
+
+def test_min_host_prefers_cold_for_short_host_hits_and_drops_short_lanes():
+    ops, c = _cache(lanes=1, min_host=1000)
+    a = _toks(600, 60)
+    em, _ = _turn(ops, c, 0, a, 4)
+    _turn(ops, c, 0, _toks(90, 61), 2)  # A's points all < 1000: dropped, not spilled
+    assert c.stats["spills"] == 0 and not any(x[0] == "save_kv" for x in ops.calls)
+    _, _, d = c.prefill(0, a + em + _toks(5, 62), mtp=True)
+    assert d.mode == "cold"
+
+
+def test_min_host_keeps_long_host_hits_and_lane_hits():
+    ops, c = _cache(lanes=1, min_host=500)
+    a = _toks(700, 70)
+    em, _ = _turn(ops, c, 0, a, 4)
+    _, _, d = c.prefill(0, a[:300] + _toks(400, 71), mtp=True)  # a lane point (256) below min_host: still taken
+    assert (d.mode, d.start) == ("lane", 256)
+    ops2, c2 = _cache(lanes=1, min_host=500)
+    em2, _ = _turn(ops2, c2, 0, a, 4)
+    _turn(ops2, c2, 0, _toks(90, 72), 2)  # spilled: A's points reach 703 >= 500
+    assert c2.stats["spills"] == 1
+    _, _, d = c2.prefill(0, a + em2 + _toks(5, 73), mtp=True)
+    assert d.mode == "host" and d.start >= 500
+    _, _, d = c2.prefill(0, a[:400] + _toks(50, 74), mtp=True)  # only host points < 500 match: cold
+    assert d.mode == "cold"

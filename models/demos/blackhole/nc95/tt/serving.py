@@ -181,7 +181,44 @@ def warm_prefill(m, st, seg: int, info: dict):
         ttnn.deallocate(x)
     ttnn.synchronize_device(m.mesh)
     info["dsa_dense_cont"] = [F for _, F in dense]
+    info["keep_front_warm"] = warm_keep_front(m, st, mtp)
     info["dsa_s"] = round(time.time() - t0, 2)
+
+
+def keep_front_caches(m, st, mtp: bool) -> dict:
+    """{W: one DSA tile cache of that width}: the caches a continuation pass's front rows are kept from
+    (kv_write.keep_front in DSA.write_cache / _write_rows_kvp: k, v, ik of every DSA layer and of the drafter)"""
+    sts = [st["layers"][bi] for bi, L in sorted(m.layers.items()) if L["kind"] == "dsa"]
+    if mtp:
+        sts.append(st["mtp"])
+    out = {}
+    for s in sts:
+        for name in ("k", "v", "ik"):
+            c = s.get(name) if isinstance(s, dict) else None
+            if c is not None:
+                out.setdefault(int(tuple(c.padded_shape)[-1]), c)
+    return out
+
+
+def warm_keep_front(m, st, mtp: bool) -> list:
+    """N35: kv_write.keep_front once per cache width when continuations run (CONTINUE). Under NC95_DSA_PREFILL_SELECT=2
+    (default) every continuation pass takes the select path, whose warm (dsa_combos) has no front rows, and
+    dense_cont_passes is empty, so nothing else runs it (n35_ops_check post2 ops_b1: a GenericOp miss at the first
+    off-grid continuation). Its program depends on the width only (pos and front are runtime args, the accessors are
+    DRAM interleaved bf16 tiles); x is a scratch tile row, the cache is only read. Returns the widths warmed."""
+    if not CONTINUE or _dsa_layer(m)[0] is None:
+        return []
+    from models.demos.blackhole.nc95.tt.fused import kv_write
+
+    out = []
+    for W, cache in sorted(keep_front_caches(m, st, mtp).items()):
+        x = ttnn.from_torch(torch.zeros(1, 1, 32, W), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=m.mesh,
+                            mesh_mapper=ttnn.ReplicateTensorToMesh(m.mesh), memory_config=M.DRAM)
+        kv_write.keep_front(x, cache, 0, 1)
+        ttnn.deallocate(x)
+        out.append(W)
+    ttnn.synchronize_device(m.mesh)
+    return out
 
 
 def dense_cont_passes(m, st, seg: int, continuation: bool | None = None) -> list:

@@ -42,6 +42,9 @@ def main():
     ap.add_argument("--lanes", type=int, default=1, choices=[1, 2])
     ap.add_argument("--max-ctx", type=int, default=16384)
     ap.add_argument("--prompt-len", type=int, default=700)
+    ap.add_argument("--allow-misses", action="store_true",
+                    help="diagnostic: misses allowed after the open; each step records the program entries it added "
+                         "(every missing program in one run; the check still FAILs on any)")
     a = ap.parse_args()
     os.environ["NC95_VLLM_PREFIX_CACHE"] = "1"  # the backend builds the cache (and warms the rollback) as served
 
@@ -69,7 +72,16 @@ def main():
         with gdp._inside():
             return host(dict.__getitem__(s, k))
 
+    last = [None]
+
     def note(what, **kw):
+        e = int(mesh.num_program_cache_entries())
+        if last[0] is not None:
+            kw["new_programs"] = e - last[0]
+            if e > last[0]:
+                out["ok"] = False
+                out.setdefault("missed", []).append({"step": what, "programs": e - last[0]})
+        last[0] = e
         out["steps"].append({"step": what, **kw})
         print("step", what, json.dumps(kw)[:200], flush=True)
 
@@ -78,8 +90,11 @@ def main():
         be = NC95DeviceBackend(m, a.lanes, SPEC_DEPTH, spec=True)
         sv = be.serving
         out["serving"] = {k: sv.get(k) for k in ("seg", "open_s", "decode_s", "rollback_warm", "rollback_warm_s",
-                                                 "forbidden", "programs")}
+                                                 "forbidden", "programs", "keep_front_warm")}
         assert sv.get("forbidden") and sv.get("rollback_warm") == a.lanes, out["serving"]
+        if a.allow_misses:
+            mesh.set_program_cache_misses_allowed(True)
+        note("open")
         cache, ops = be.cache, be.cache.ops
         R_ = SPEC_DEPTH + 1
         prompts = [toks[i * 3000: i * 3000 + P] for i in range(a.lanes)]

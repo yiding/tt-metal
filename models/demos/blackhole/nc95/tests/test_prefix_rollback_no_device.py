@@ -163,3 +163,36 @@ def test_prefill_settles_pending_first(rec):
     ops.m = _PrefillModel(rec)
     assert ops.prefill(0, [1, 2, 3], True, None, None) == (7, None)
     assert [r[0] for r in rec] == ["settle", "prefill"]
+
+
+class _Cache:
+    def __init__(self, w):
+        self.padded_shape = (1, 1, 2048, w)
+
+
+def test_warm_keep_front_once_per_width(monkeypatch):
+    """N35 (post2 ops_b1, 12-22): under SELECT=2 no warm pass has front rows, so the serving open runs
+    kv_write.keep_front once per DSA cache width (main layers and drafter), only when continuations run"""
+    from models.demos.blackhole.nc95.tt.fused import kv_write
+
+    calls = []
+    monkeypatch.setattr(kv_write, "keep_front", lambda x, c, pos, front: calls.append((x, c.padded_shape[-1], pos, front)))
+    monkeypatch.setattr(SV.ttnn, "from_torch", lambda t, **kw: ("x", tuple(t.shape)))
+    monkeypatch.setattr(SV.ttnn, "deallocate", lambda x: None)
+    monkeypatch.setattr(SV.ttnn, "synchronize_device", lambda m: None)
+    monkeypatch.setattr(SV.ttnn, "ReplicateTensorToMesh", lambda m: None)
+
+    class M_:
+        mesh = None
+        layers = {0: {"kind": "gdp"}, 1: {"kind": "dsa", "mixer": object()}, 3: {"kind": "dsa", "mixer": object()}}
+
+    dsa = lambda: {"k": _Cache(128), "v": _Cache(128), "ik": _Cache(64), "kvp": _Cache(512)}  # noqa: E731
+    st = {"layers": {0: {"S": None}, 1: dsa(), 3: dsa()}, "mtp": {"k": _Cache(128), "v": _Cache(128), "ik": _Cache(96)}}
+    monkeypatch.setattr(SV, "CONTINUE", True)
+    assert SV.warm_keep_front(M_(), st, True) == [64, 96, 128]
+    assert [(w, p, f) for _, w, p, f in calls] == [(64, 0, 1), (96, 0, 1), (128, 0, 1)]
+    assert all(x == ("x", (1, 1, 32, w)) for x, w, _, _ in calls)
+    calls.clear()
+    assert SV.warm_keep_front(M_(), st, False) == [64, 128]  # no drafter
+    monkeypatch.setattr(SV, "CONTINUE", False)
+    assert SV.warm_keep_front(M_(), st, True) == [] and len(calls) == 2

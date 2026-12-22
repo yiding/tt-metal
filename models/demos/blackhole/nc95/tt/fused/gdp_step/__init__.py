@@ -31,6 +31,24 @@ MAX_ROWS = 8
 # N19: each head's dv tiles over DVS cores (kernels/cbs.h Split; 1 = one core per head, 2 = one dv tile per core);
 # bitwise either way. GDP_DEBUG diagnostics need 1.
 DVS = int(os.environ.get("NC95_GDP_DVS", "2"))
+# N47 probe (timing what-if, default off; kernels/gdp_qk_once.h): each head's q / k prologue once per dv pair.
+# "none" = no exchange (the ceiling; deliberately WRONG output), "xfer" = with the 64 KB per-core row exchange.
+# NC95_GDP_F10=1: the P / window / history tiles read as their top faces only (inventory F10).
+_QKW = {"": 0, "0": 0, "off": 0, "none": 1, "xfer": 2}
+
+
+def qkw_mode() -> int:
+    v = os.environ.get("NC95_GDP_QKW", "")
+    if v not in _QKW:
+        raise ValueError(f"NC95_GDP_QKW={v!r}: one of {sorted(_QKW)}")
+    return _QKW[v]
+
+
+def f10_on() -> bool:
+    v = os.environ.get("NC95_GDP_F10", "0")
+    if v not in ("0", "1"):
+        raise ValueError(f"NC95_GDP_F10={v!r}: 0 or 1")
+    return v == "1"
 
 
 def cb_table(rows: int, dbt: int, dvs: int = 1):
@@ -174,6 +192,12 @@ def run(P, db, win, taps, gc, o_norm, S, *, heads: int, rows: int, snap=None, hi
         defines.append(("GDP_ZONES", "1"))
     if os.environ.get("NC95_GDP_POISON_GALL") == "1":  # N44 check build only: the gate tiles no core reads -> NaN
         defines.append(("GDP_POISON_GALL", "1"))
+    qkw = qkw_mode()
+    if qkw:  # N47 probe
+        assert dvs == 2, "NC95_GDP_QKW needs the dv split (NC95_GDP_DVS=2, no GDP_DEBUG)"
+        defines.append(("GDP_QKW", str(qkw)))
+    if f10_on():
+        defines.append(("GDP_F10", "1"))
     noc = None
     if B > 1 or dvs > 1:
         from models.demos.blackhole.nc95.tt.fused import resid
@@ -206,6 +230,9 @@ def run(P, db, win, taps, gc, o_norm, S, *, heads: int, rows: int, snap=None, hi
         cbs.append(fp.cb_descriptor(39, BF16, fp.TILE_BYTES[BF16], 2 // dvs, crs))
     if B > 1 or dvs > 1:  # semaphore 0: lanes arrivals; semaphore 1: the dv halves' g hand-off
         sems += [fp.semaphore_descriptor(i, crs) for i in (0, 1, 2)]  # 2 (N29): half 1's window reads landed
+    if qkw == 2:  # N47 probe "xfer": semaphore 3 (the other half's q / k rows landed), CB 41 (the compute's token)
+        sems.append(fp.semaphore_descriptor(3, crs))
+        cbs.append(fp.cb_descriptor(41, BF16, fp.TILE_BYTES[BF16], 1, crs))
     desc = fp.program_descriptor([reader, writer, compute], cbs, sems)
     io = [P, db, *wins, *taps, gc, o_norm, *Ss] + ([*snaps, *hists] if verify else []) + ([fold[0]] if fold is not None else []) + [out] + ([sht] if sht is not None else [])
     fp.run_program(io, desc)

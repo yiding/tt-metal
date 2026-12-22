@@ -18,6 +18,7 @@
 #include "api/dataflow/circular_buffer.h"
 #include "../../kernels/gdp_dm.h"
 #include "cbs.h"
+#include "../../kernels/gdp_qk_once.h"  // N47 probe (off unless GDP_QKW)
 
 using namespace gdp;
 using namespace gdp_dm;
@@ -73,8 +74,8 @@ void kernel_main() {
     for (uint32_t g = 0; g < ct; ++g) {
         col[g] = SP::col(g, q0, k0, v0, d);
     }
-    // dv split: the q / k columns are the same on both halves: half 0 writes them
-    const uint32_t g0 = d == 0 ? 0 : q_tiles + k_tiles;
+    // dv split: the q / k columns are the same on both halves: half 0 writes them (N47 probe: each half its own)
+    const uint32_t g0 = (d == 0 || gdp_qk::on) ? 0 : q_tiles + k_tiles;
 
     // window / history
     CircularBuffer(cb_x3).wait_front(ct);
@@ -82,10 +83,13 @@ void kernel_main() {
     const uint32_t x3_l1 = CircularBuffer(cb_x3).get_read_ptr();
     const uint32_t scr_l1 = CircularBuffer(cb_wscr).get_write_ptr();
     for (uint32_t g = g0; g < ct; ++g) {
+        if (!gdp_qk::owns_tile(g, d)) {
+            continue;
+        }
         copy_rows_top_bf16(scr_l1 + g * bf16_tile_bytes, 0, x3_l1 + g * bf16_tile_bytes, rows, 3);
     }
     noc_async_read_barrier();
-    if constexpr (dvs == 2) {  // N29: half 1's reader has read the shared q / k window (history) columns
+    if constexpr (dvs == 2 && !gdp_qk::on) {  // N29: half 1's reader has read the shared q / k window (history) columns
         if (d == 0) {
             volatile tt_l1_ptr uint32_t* sp2 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(2));
             noc_semaphore_wait(sp2, 1);
@@ -93,6 +97,9 @@ void kernel_main() {
         }
     }
     for (uint32_t g = g0; g < ct; ++g) {
+        if (!gdp_qk::owns_tile(g, d)) {
+            continue;
+        }
         noc_async_write(scr_l1 + g * bf16_tile_bytes, W.get_noc_addr(col[g]), bf16_tile_bytes);
         if constexpr (verify) {
             noc_async_write(x3_l1 + g * bf16_tile_bytes, HI.get_noc_addr(col[g]), bf16_tile_bytes);
@@ -100,6 +107,36 @@ void kernel_main() {
     }
     noc_async_write_barrier();
     CircularBuffer(cb_x3).pop_front(ct);
+
+    if constexpr (gdp_qk::mode == 2) {  // N47 probe "xfer": this half's normalised q / k rows into the other half's CBs
+        constexpr uint32_t fb = fp32_tile_bytes;
+        // compute pushes q, k_0, k_1, k_2 in order (slots it does not compute without a pack)
+        const uint32_t nk = d == 0 ? head_tiles : k_tiles;
+        CircularBuffer(cb_qh).wait_front(q_tiles);
+        CircularBuffer(cb_ql).wait_front(q_tiles);
+        CircularBuffer(cb_kh).wait_front(nk);
+        CircularBuffer(cb_kl).wait_front(nk);
+        auto send = [&](uint32_t l1, uint32_t bytes) { noc_async_write(l1, get_noc_addr(mate_x, mate_y, l1), bytes); };
+        const uint32_t qh = CircularBuffer(cb_qh).get_read_ptr(), ql = CircularBuffer(cb_ql).get_read_ptr();
+        const uint32_t kh = CircularBuffer(cb_kh).get_read_ptr(), kl = CircularBuffer(cb_kl).get_read_ptr();
+        if (d == 0) {  // q, k_0
+            send(qh, q_tiles * fb);
+            send(ql, q_tiles * fb);
+            send(kh, head_tiles * fb);
+            send(kl, head_tiles * fb);
+        } else {  // k_1, k_2
+            send(kh + head_tiles * fb, 2 * head_tiles * fb);
+            send(kl + head_tiles * fb, 2 * head_tiles * fb);
+        }
+        noc_async_write_barrier();
+        noc_semaphore_inc(get_noc_addr(mate_x, mate_y, get_semaphore(gdp_qk::sem_qkx)), 1);
+        noc_async_atomic_barrier();
+        volatile tt_l1_ptr uint32_t* sp = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(gdp_qk::sem_qkx));
+        noc_semaphore_wait(sp, 1);
+        noc_semaphore_set(sp, 0);
+        CircularBuffer(gdp_qk::cb_qkx).reserve_back(1);
+        CircularBuffer(gdp_qk::cb_qkx).push_back(1);
+    }
 
     // the state after each row
     for (uint32_t t = 0; t < rows; ++t) {

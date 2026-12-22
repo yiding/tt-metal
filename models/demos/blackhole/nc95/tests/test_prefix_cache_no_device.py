@@ -210,8 +210,11 @@ def test_lane_points_past_a_rewritten_row_are_dropped():
     kb = PC.ChainKeys(b, SEG)
     assert all(e.point.key == kb.key(e.point.h) for e in c.store.entries.values()
                if e.point.where == "lane:0" and e.point.h > 256), "a point of A past row 256 survived"
-    _, _, d = c.prefill(0, a + _toks(3, 11), mtp=True)  # A's rows past 256 are gone: back to grid 256
-    assert (d.mode, d.start) == ("lane", 256)
+    # N35: A's points past 256 were spilled to the host with one KV image of A's rows before B rewrote them (before:
+    # dropped, and A came back from grid 256); FakeOps.prefill checks the restored rows are A's
+    assert sorted(e.point.h for e in c.store.entries.values() if e.point.where == "host") == [384, 512, 600, 603]  # + the turn point
+    _, _, d = c.prefill(0, a + _toks(3, 11), mtp=True)
+    assert (d.mode, d.start) == ("host", 600)
 
 
 def test_drafter_row_rewrite_from_prompt_point():
@@ -278,3 +281,27 @@ def test_random_chat_workload_keeps_invariants(seed):
     s = c.stats
     assert s["prefills"] == 40 and s["reused"] > 0, s
 
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_two_conversations_sharing_a_prefix_on_one_lane_keep_their_deeper_points(strict):
+    """N35 (post3 O1 chat, strict, ctx8k + ctx32k on lane 0 sharing > 8192 tokens): a lane-mode prefill rewrites the
+    rows past the shared grid point. The other conversation's points there are spilled (one KV image), not dropped,
+    so its next turn restores its deepest point instead of re-prefilling from the shared one."""
+    ops, c = _cache(lanes=1, strict_cold=strict)
+    x = _toks(300, 40)  # the shared prefix (system prompt + document head): grid points 128, 256
+    A = x + _toks(40, 41)
+    B = x + _toks(1000, 42)
+    emA, _ = _turn(ops, c, 0, A, 4)
+    emB, dB = _turn(ops, c, 0, B, 4)
+    assert (dB.mode, dB.start) == ("lane", 256)
+    A1 = A + emA + _toks(30, 43)
+    _, dA = _turn(ops, c, 0, A1, 4)
+    assert dA.start >= 256
+    B1 = B + emB + _toks(30, 44)
+    _, dB1 = _turn(ops, c, 0, B1, 4)
+    want = 1280  # B's deepest grid point (strict: grid only); B's prompt end (1300) and turn point with cache 1
+    assert dB1.mode == "host" and dB1.start >= want, (dB1.mode, dB1.start)
+    A2 = A1 + _toks(20, 45)
+    _, dA2 = _turn(ops, c, 0, A2, 4)
+    assert dA2.start >= (256 if strict else len(A1)), (dA2.mode, dA2.start)

@@ -175,11 +175,13 @@ class HostStore:
     def lane_points(self, lane: int) -> list[Entry]:
         return [e for e in self.entries.values() if e.point.where == f"lane:{lane}"]
 
-    def spill_lane(self, lane: int, kv: KVImage | None) -> int:
+    def spill_lane(self, lane: int, kv: KVImage | None, above: int = -1) -> int:
         """The lane takes another sequence. With `kv` (its caches, copied to the host): its points with h <= kv.rows
         move to the host and share the image; the rest (and all of them without `kv`) are dropped. Returns the number
-        kept. The image is counted once; if it does not fit, the lane's points are dropped."""
-        mine = [(k, e) for k, e in self.entries.items() if e.point.where == f"lane:{lane}"]
+        kept. The image is counted once; if it does not fit, the lane's points are dropped.
+        above (N35): only the lane's points with h > above (a lane-mode prefill keeps rows < above and rewrites the
+        rest); the others stay the lane's."""
+        mine = [(k, e) for k, e in self.entries.items() if e.point.where == f"lane:{lane}" and e.point.h > above]
         keep = [(k, e) for k, e in mine if kv is not None and e.point.h <= kv.rows]
         kept = {k for k, _ in keep}
         for k, _ in mine:

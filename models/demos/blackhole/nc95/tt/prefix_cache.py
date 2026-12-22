@@ -123,6 +123,7 @@ class PrefixCache:
                 if d.entry is not None:
                     d.entry.pins -= 1
         elif d.mode == "lane":
+            self._spill_lane_above(lane, d.start)
             ops.restore_gdp(lane, d.entry.gdp)
         self._drop_lane_above(lane, d.start)
         ops.set_pos(lane, d.start)
@@ -224,6 +225,20 @@ class PrefixCache:
         for k in [k for k, e in st.entries.items() if e.point.where == f"lane:{lane}" and e.point.h > h]:
             assert st.entries[k].pins == 0
             st._drop(k)
+
+    def _spill_lane_above(self, lane: int, h: int):
+        """N35: a lane-mode prefill keeps the lane's rows < h and rewrites the rest. The lane's points past h belong to
+        the history it held (another conversation sharing the prefix up to h): spill them (one KV image of the rows up
+        to the highest) instead of dropping them, as _release_lane does for a cold / host prefill. Without it two
+        conversations sharing a prefix on one lane drop each other's deeper points every turn (post3 O1 chat ctx32k:
+        start 8192 instead of 24576 / 32768, ~24k rows re-prefilled per turn)."""
+        st = self.store
+        above = [e for e in st.lane_points(lane) if e.point.h > h]
+        if not above or not self.spill:
+            return
+        rows = max(e.point.h for e in above)
+        if st.spill_lane(lane, self.ops.save_kv(lane, rows), above=h):
+            self.stats["spills"] += 1
 
     def _release_lane(self, lane: int):
         """the lane takes another history: spill its points (one KV image) or drop them"""

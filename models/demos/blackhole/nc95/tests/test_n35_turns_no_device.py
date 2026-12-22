@@ -177,3 +177,12 @@ def test_serve_gate_fails_on_hand_back_errors(tmp_path, monkeypatch, bad):
                                       str(log), "--checks"])
     assert G.main() == (1 if bad else 0)
     assert json.loads(out.read_text())["hand_back_errors"] == (1 if bad else 0)
+
+
+def test_check_turn_fails_a_start_below_the_expected_one():
+    """post3 O1 chat ctx32k: lane 8192 where 24576 / 32768 were expected passed (only start 0 failed)"""
+    rec = {"prefix_d": {"mode": "lane", "start": 8192}, "expected_start": 24576, "lane": 0}
+    why = T.check_turn("strict", "chat", rec, {"lane": 0}, [])
+    assert why is not None and "prefilled from 8192" in why and ">= 24576" in why
+    rec = {"prefix_d": {"mode": "host", "start": 32768}, "expected_start": 24576, "lane": 0}
+    assert T.check_turn("strict", "chat", rec, {"lane": 0}, []) is None  # above the expected start: fine

@@ -110,6 +110,11 @@ def check_turn(cache, api, rec, prev, between):
         return "no prefill line matched (start unknown)"
     if rec.get("expected_start", 0) > 0 and start == 0:
         return f"prefilled from 0, expected a start >= {rec['expected_start']}"
+    if start < (rec.get("expected_start") or 0):
+        # N35 (post3 O1 chat: lane-mode prefills dropped the other conversation's deeper points; passed as start > 0).
+        # The only legitimate cause is a point evicted from a full host store (the server's prefix cache stats line).
+        return (f"prefilled from {start} (mode {pf.get('mode')}), expected a start >= {rec['expected_start']} "
+                f"(a missed point; legitimate only if the host store evicted it)")
     if (api == "completions" and str(cache) == "1" and prev is not None and prev.get("lane") == rec.get("lane")
             and not between and pf.get("mode") != "own"):
         return f"did not continue its lane's own state (mode {pf.get('mode')}, start {start})"

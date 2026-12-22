@@ -1,0 +1,183 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""N35 card check: every tt/prefix_cache.DeviceOps method under SERVING rules (a few card minutes, one block).
+
+Three times a prefix-cache path worked in isolation and failed when served (2026-12-22: the N29 pending commit at
+rollback; then the rollback's eager slices, a forbidden program-cache miss). This opens the model the way the vLLM
+backend does (tools/nc95_vllm.NC95DeviceBackend: decoders built, tt/serving.open_serving with every program warmed,
+the rollback warm included, traces on, then program-cache misses forbidden) and calls every DeviceOps method that
+PrefixCache.prefill / end_turn can reach, each followed by a prefill:
+
+  save_gdp / restore_gdp, save_kv / restore_kv, reset, hidden, mtp_row, rollback(lane, a) for every verify row a
+  (after two speculative steps: the second verify folds the first's commit, so the state is pending), then
+  PrefixCache.prefill (own / lane / host / cold, as the decisions fall) and one more speculative step.
+  --lanes 2: also the lanes decoder; lane 0 is rolled back while lane 1's commit is pending, then a two-lane step.
+
+PASS: no exception (no program-cache miss) and every rollback leaves, per GDP state and device, S = the verify
+snapshot row a and the window = history rows a+1..a+3 bitwise (what the eager GDPLayer._commit copies), read on the
+host before / after the rollback.
+
+    /data/tools/tt-hw -n n35-ops env PYTHONPATH=$PWD TT_METAL_HOME=/data/tt-metal \\
+        python models/demos/blackhole/nc95/tools/n35_ops_check.py --lanes 1 --out ops_b1.json
+"""
+
+import argparse
+import json
+import os
+import sys
+import time
+
+import torch
+
+CORPUS = "/data/q38fn-ws/validation/nc95-n0/n1/corpus.json"
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--tp", type=int, default=2)
+    ap.add_argument("--blocks", type=int, nargs="*", default=[0])
+    ap.add_argument("--lanes", type=int, default=1, choices=[1, 2])
+    ap.add_argument("--max-ctx", type=int, default=16384)
+    ap.add_argument("--prompt-len", type=int, default=700)
+    a = ap.parse_args()
+    os.environ["NC95_VLLM_PREFIX_CACHE"] = "1"  # the backend builds the cache (and warms the rollback) as served
+
+    from models.demos.blackhole.nc95.tools.common import load_avg
+    from models.demos.blackhole.nc95.tools.nc95_vllm import NC95DeviceBackend
+    from models.demos.blackhole.nc95.tt import runtime as R
+    from models.demos.blackhole.nc95.tt.decode import SPEC_DEPTH
+    from models.demos.blackhole.nc95.tt.model import NC95Device
+    from models.demos.blackhole.nc95.tt.prefix_store import gdp_states, settle
+
+    import ttnn
+
+    toks = next(c for c in json.load(open(CORPUS)) if c["id"] == "long")["tokens"]
+    P = a.prompt_len
+    out = {"args": vars(a), "load_start": load_avg(), "steps": [], "rollbacks": [], "ok": True}
+    mesh = R.open_mesh(a.tp)
+    t_all = time.time()
+
+    def host(t):
+        return [ttnn.to_torch(d).contiguous() for d in ttnn.get_device_tensors(t)]
+
+    def raw(s, k):
+        from models.demos.blackhole.nc95.tt import gdp
+
+        with gdp._inside():
+            return host(dict.__getitem__(s, k))
+
+    def note(what, **kw):
+        out["steps"].append({"step": what, **kw})
+        print("step", what, json.dumps(kw)[:200], flush=True)
+
+    try:
+        m = NC95Device(mesh, max_ctx=a.max_ctx, blocks=a.blocks, load_mtp=True, load_head=True, lanes=a.lanes)
+        be = NC95DeviceBackend(m, a.lanes, SPEC_DEPTH, spec=True)
+        sv = be.serving
+        out["serving"] = {k: sv.get(k) for k in ("seg", "open_s", "decode_s", "rollback_warm", "rollback_warm_s",
+                                                 "forbidden", "programs")}
+        assert sv.get("forbidden") and sv.get("rollback_warm") == a.lanes, out["serving"]
+        cache, ops = be.cache, be.cache.ops
+        R_ = SPEC_DEPTH + 1
+        prompts = [toks[i * 3000: i * 3000 + P] for i in range(a.lanes)]
+        state = {}
+
+        def prefill(l, prompt, tag):
+            t0, _, nxt = be.prefill(l, prompt, None, True, False)
+            state[l] = {"gen": [t0], "drafts": nxt, "p": len(prompt), "prompt": list(prompt)}
+            note(f"prefill {tag}", lane=l, P=len(prompt), prefix=be.last_prefix)
+
+        def step(lanes):
+            st = {l: (state[l]["gen"][-1], state[l]["drafts"], state[l]["p"] + len(state[l]["gen"]) - 1, None)
+                  for l in lanes}
+            res = be.spec_step(st)
+            for l, (em, nd) in res.items():
+                state[l]["verify"] = (st[l][2], len(em) - 1)
+                state[l]["gen"] += list(em)
+                state[l]["drafts"] = nd
+            note("spec step", lanes=list(lanes), emitted={l: len(e) for l, (e, _) in res.items()})
+
+        for l in range(a.lanes):
+            prefill(l, prompts[l], "cold")
+        # host <-> device copies, each followed by a prefill
+        for l in range(a.lanes):
+            step([l])
+            hg, nb = ops.save_gdp(l)
+            note("save_gdp", lane=l, bytes=nb)
+            ops.restore_gdp(l, hg)
+            note("restore_gdp", lane=l)
+            img = ops.save_kv(l, P + 8)
+            note("save_kv", lane=l, bytes=img.nbytes)
+            ops.restore_kv(l, img)
+            note("restore_kv", lane=l)
+            t, nb = ops.hidden(l)
+            note("hidden", lane=l, bytes=nb)
+            ops.reset(l)
+            note("reset", lane=l)
+            prefill(l, prompts[l], "after reset")
+            ops.set_pos(l, P)
+            ops.mtp_row(l, P - 1, state[l]["gen"][0], t)  # drafter row P-1 = (token P = t0, the kept hidden)
+            note("mtp_row", lane=l)
+            prefill(l, prompts[l] + toks[50000:50040], "after mtp_row")
+        # rollback for every verify row a, after a pending (folded) commit; then prefill + a step
+        for a_ in range(R_):
+            for l in range(a.lanes):
+                prefill(l, prompts[l], f"rb{a_} base")
+            step(list(range(a.lanes)) if a.lanes == 2 else [0])  # B=2: the lanes decoder (both lanes pending)
+            step(list(range(a.lanes)) if a.lanes == 2 else [0])  # the second verify folds the first's commit
+            l = 0
+            sts = gdp_states(m, be.states[l])
+            pend = [dict.get(s, "pend") is not None for s in sts]
+            snap = [raw(s, "snap") for s in sts]
+            hist = [raw(s, "hist") for s in sts]
+            ops.rollback(l, a_)
+            bad = 0
+            for s, sn, hi in zip(sts, snap, hist):
+                S, W = raw(s, "S"), raw(s, "win")
+                for d in range(len(S)):
+                    bad += not torch.equal(S[d].view(torch.uint8), sn[d][a_: a_ + 1].view(torch.uint8))
+                    bad += not torch.equal(W[d].view(torch.uint8), hi[d][:, :, a_ + 1: a_ + 4].view(torch.uint8))
+            other_pending = None
+            if a.lanes == 2:
+                other_pending = any(dict.get(s, "pend") is not None for s in gdp_states(m, be.states[1]))
+            r = {"a": a_, "pending_before": sum(pend), "states": len(sts), "mismatch": bad,
+                 "lane1_pending_after": other_pending}
+            out["rollbacks"].append(r)
+            out["ok"] &= bad == 0
+            note("rollback", **r)
+            v = state[l]["verify"]
+            keep = len(state[l]["gen"]) - (v[1] + 1) + a_ + 1  # the tokens up to verify row a
+            state[l]["gen"] = state[l]["gen"][:keep]
+            state[l]["drafts"] = [state[l]["gen"][-1]] * SPEC_DEPTH
+            be._state_changed(l)
+            step(list(range(a.lanes)) if a.lanes == 2 else [0])
+            settle([s for st in be.states for s in gdp_states(m, st)])
+        # the prefix cache's own paths, end to end: a turn, end_turn with a rollback, the next turn's prefill
+        prefill(0, prompts[0], "turn 1")
+        step([0])
+        step([0])
+        g, v = state[0]["gen"], state[0]["verify"]
+        emitted = g[: len(g) - 1] if v[1] >= 1 else g  # one overshoot token when the last verify accepted one
+        be.release(0, emitted, g, v, delivered=emitted)
+        note("release (end_turn)", hand_back=be.stats["hand_back"], errors=be.stats["hand_back_errors"],
+             rollbacks=cache.stats["rollbacks"])
+        out["ok"] &= be.stats["hand_back_errors"] == 0
+        prefill(0, prompts[0] + emitted[1:] + toks[60000:60030], "turn 2")
+        step([0])
+    except Exception as e:  # noqa: BLE001 (a miss is the finding)
+        out["ok"] = False
+        out["error"] = f"{type(e).__name__}: {e}"[:2000]
+        print("ERROR", out["error"][:400], flush=True)
+    finally:
+        out["wall_s"] = round(time.time() - t_all, 1)
+        out["load_end"] = load_avg()
+        json.dump(out, open(a.out, "w"), indent=1)
+        R.close_mesh(mesh)
+    print("N35 ops check", "PASS" if out["ok"] else "FAIL", out.get("serving"), flush=True)
+    return 0 if out["ok"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

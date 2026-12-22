@@ -11,6 +11,7 @@ across cards, -0 / +0 maxima, all / no drafts accepted). One device; simulator o
 
 import argparse
 import json
+import sys
 import time
 
 import torch
@@ -216,7 +217,8 @@ def main():
     if a.out:
         json.dump(res, open(a.out, "w"), indent=1)
     R.close_mesh(mesh) if hasattr(R, "close_mesh") else None
+    return 0 if bad == 0 else 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

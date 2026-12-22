@@ -13,6 +13,7 @@ dsa wo, moe latent + tail, dense w2) runs as in decode.
 
 import argparse
 import json
+import sys
 import time
 
 import torch
@@ -87,7 +88,8 @@ def main():
     print("RESULT", "ALL OK" if out.get("ok") else "MISMATCH", {k: out.get(k) for k in ("h_bitwise", "unshards", "finite")},
           flush=True)
     json.dump(out, open(a.out, "w"), indent=1)
+    return 0 if out.get("ok") else 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

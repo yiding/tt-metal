@@ -10,6 +10,7 @@ in the eager runs and compared bitwise between the arms; the emitted tokens of e
 
 import argparse
 import json
+import sys
 import time
 
 import torch
@@ -129,7 +130,8 @@ def main():
     out["load_end"] = load_avg()
     print("RESULT", "ALL OK" if ok else "MISMATCH", flush=True)
     json.dump(out, open(a.out, "w"), indent=1)
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

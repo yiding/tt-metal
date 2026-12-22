@@ -13,6 +13,7 @@ dense path:  p fp32 [1, Hq, c, Sp]   x V  bf16 [1, 1, Sp, 256] (V broadcast over
 
 import argparse
 import json
+import sys
 
 import torch
 
@@ -73,7 +74,8 @@ def main():
     print("ALL BITWISE" if ok else "MISMATCH")
     if a.out:
         json.dump(res, open(a.out, "w"), indent=1)
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

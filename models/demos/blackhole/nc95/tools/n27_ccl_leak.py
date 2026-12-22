@@ -13,6 +13,7 @@ each, the number of distinct gather shapes, and (with --check) the result agains
 
 import argparse
 import json
+import sys
 import time
 
 import torch
@@ -99,7 +100,8 @@ def main():
         if a.out:
             json.dump(res, open(a.out, "w"), indent=1)
         R.close_mesh(mesh)
+    return 0 if not (res["bad"] or res["pad_bad"]) else 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

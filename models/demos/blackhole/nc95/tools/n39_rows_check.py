@@ -15,6 +15,7 @@ Tile inputs get garbage (NaN / large) padding rows where it matters (--dirty), a
 
 import argparse
 import json
+import sys
 
 import torch
 
@@ -137,7 +138,8 @@ def main():
     print("ALL OK" if ok else "MISMATCH", flush=True)
     if a.out:
         json.dump(res, open(a.out, "w"), indent=1)
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

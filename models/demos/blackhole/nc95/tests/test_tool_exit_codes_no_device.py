@@ -4,8 +4,7 @@ A check that prints FAIL but exits 0 lets a queue go on past a failure (post_que
 FAIL with rc 0 and the queue went on into O1). Tools that print a PASS / FAIL verdict must end in
 `sys.exit(main())` (main returning 0 / 1) or call sys.exit / raise SystemExit themselves.
 
-KNOWN_OPEN lists the verdict-printing tools found without an exit call that the audit did not change yet. They
-belong to other tasks; shrink the list when they are fixed. A new tool without an exit call fails this test.
+Every verdict-printing tool found without an exit call was fixed (24); a new one without an exit call fails this test.
 """
 
 import ast
@@ -14,17 +13,16 @@ from pathlib import Path
 
 TOOLS = Path(__file__).resolve().parents[1] / "tools"
 
-# Fixed in the audit (the 16 with no exit call at all, N35 2026-12-22).
+# Fixed in the audit (N35 2026-12-22): the 16 with no exit call at all, then 8 that print ALL OK / MISMATCH.
 FIXED = [
     "n11_ln_check", "n11_write_check", "n16_ds_layout_check", "n16_xlayout_check", "n29_fold_check",
     "n29_shard_check", "n32_gdp_form_check", "n32_moe_form_check", "n32_row_pick_check", "n33_emb_evict_check",
     "n34_cache_sim", "n34_card_gate", "n34_continue_sim", "n34_gdp_front_check", "n35_sim_smoke", "n8_ds_check",
+    "n18_fold_check", "n22_ctl_check", "n27_ccl_leak", "n30_pv_config_check", "n39_rows_check", "n39_sim_fwd",
+    "n39_sim_model", "n40_route_check",
 ]
-# Print a verdict (ALL OK / MISMATCH / OK) but have no exit call; not changed yet.
-KNOWN_OPEN = {"n18_fold_check", "n22_ctl_check", "n27_ccl_leak", "n30_pv_config_check", "n39_rows_check", "n39_sim_fwd",
-              "n39_sim_model", "n40_route_check"}
 
-VERDICT = re.compile(r'print\(.*"(ALL OK|ALL PASS|PASS|FAIL|MISMATCH)')
+VERDICT = re.compile(r'print\(.*"(ALL OK|ALL PASS|ALL BITWISE|PASS|FAIL|MISMATCH)')
 
 
 def has_exit(src: str) -> bool:
@@ -51,4 +49,4 @@ def test_no_new_verdict_tool_without_exit():
         src = f.read_text()
         if "__main__" in src and VERDICT.search(src) and not has_exit(src):
             missing.add(f.stem)
-    assert missing <= KNOWN_OPEN, sorted(missing - KNOWN_OPEN)
+    assert not missing, sorted(missing)

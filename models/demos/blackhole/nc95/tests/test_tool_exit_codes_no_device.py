@@ -50,3 +50,20 @@ def test_no_new_verdict_tool_without_exit():
         if "__main__" in src and VERDICT.search(src) and not has_exit(src):
             missing.add(f.stem)
     assert not missing, sorted(missing)
+
+
+def test_fronts_replay_verdict_limits():
+    """post3b printed ok with KL 9.4 (32777 -> 32809, cold top-1 down 16): the replay now FAILs on it"""
+    from models.demos.blackhole.nc95.tools.n35_fronts_replay import verdict
+
+    base = {"kind": "case", "start": 32777, "P": 32809, "t0_equal": False, "max_abs_dlogit": 16.0,
+            "kl_cold_cont": 9.4, "dlogit_cold_top1": -16.0}
+    assert len(verdict(base, 8192)) == 2
+    ok = dict(base, kl_cold_cont=0.04, dlogit_cold_top1=-0.9, max_abs_dlogit=1.7)
+    assert verdict(ok, 8192) == []
+    assert verdict(dict(ok, dlogit_cold_top1=-2.5), 8192)  # top-1 drop alone
+    grid = dict(ok, start=16384, max_abs_dlogit=0.0, t0_equal=True)
+    assert verdict(grid, 8192) == []
+    assert verdict(dict(grid, max_abs_dlogit=0.1), 8192)  # a grid start must be bitwise
+    fl = {"kind": "floor", "P": 1145, "max_abs_dlogit": 0.0, "control_vs_host_head_max_abs": 0.0}
+    assert verdict(fl, 8192) == [] and verdict(dict(fl, max_abs_dlogit=0.5), 8192)

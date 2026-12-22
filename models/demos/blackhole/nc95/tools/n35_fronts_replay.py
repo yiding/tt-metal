@@ -14,7 +14,9 @@ A run does a cold prefill of src[:P] twice and the prefix + continuation twice (
 
   python models/demos/blackhole/nc95/tools/n35_fronts_replay.py --prompts .../prompts.json --src ctx262k \
       --max-ctx 262144 --cases 1144:1145 1006:9238 --sweep 1145 1 32 1120 1121 1144 --out r.json
-Exit 0 when every case ran (a diagnostic: no verdict on the numbers), 1 otherwise.
+Verdict (verdict()): a floor pair or a grid start (s % seg == 0) must be bitwise (and the floor's control); any other
+case FAILs on KL(cold || cont) > --kl-max (0.1) or the cold top-1 logit down by more than --drop-max (2.0) in the
+continuation. Exit 0 iff every case ran and none failed (out["bad"] lists the failures).
 """
 
 from __future__ import annotations
@@ -42,6 +44,24 @@ def stats(lc: torch.Tensor, lk: torch.Tensor) -> dict:
             "dlogit_cold_top1": float(lk[ic[0]] - lc[ic[0]]), "p_cold_top1": float(pc[ic[0]].exp())}
 
 
+def verdict(r: dict, seg: int, kl_max: float = 0.1, drop_max: float = 2.0) -> list[str]:
+    """the failures of one replay record (empty: within the limits)"""
+    if r["kind"] == "floor":
+        bad = [] if r["max_abs_dlogit"] == 0 else [f"floor P {r['P']}: rows differ (max |dlogit| {r['max_abs_dlogit']:.3g})"]
+        if r.get("control_vs_host_head_max_abs", 0) != 0:
+            bad.append(f"floor P {r['P']}: control differs ({r['control_vs_host_head_max_abs']:.3g})")
+        return bad
+    what = f"{r['kind']} {r['start']}->{r['P']}"
+    if r["start"] % seg == 0:
+        return [] if r["max_abs_dlogit"] == 0 and r["t0_equal"] else [f"{what}: grid start not bitwise"]
+    bad = []
+    if r["kl_cold_cont"] > kl_max:
+        bad.append(f"{what}: KL {r['kl_cold_cont']:.3g} > {kl_max}")
+    if r["dlogit_cold_top1"] < -drop_max:
+        bad.append(f"{what}: cold top-1 logit down {-r['dlogit_cold_top1']:.3g} > {drop_max}")
+    return bad
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--prompts", required=True)
@@ -53,13 +73,15 @@ def main() -> int:
     ap.add_argument("--floor", nargs="*", type=int, default=[],
                     help="floor pairs: row P-1 of cold src[:P] vs of cold src[:P + --floor-delta] (no cached start)")
     ap.add_argument("--floor-delta", type=int, default=300)
+    ap.add_argument("--kl-max", type=float, default=0.1)
+    ap.add_argument("--drop-max", type=float, default=2.0)
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     src = {p["id"]: p["tokens"] for p in json.load(open(a.prompts))}[a.src]
     cases = [tuple(int(x) for x in c.split(":")) + ("case",) for c in a.cases]
     if a.sweep:
         cases += [(s, a.sweep[0], "sweep") for s in a.sweep[1:]]
-    out = {"args": vars(a), "load_start": load_avg(), "cases": [], "ok": True}
+    out = {"args": vars(a), "load_start": load_avg(), "cases": [], "ok": True, "bad": []}
     t_all = time.time()
     mesh = R.open_mesh(2)  # before the model modules (TP assert)
     import ttnn
@@ -164,6 +186,11 @@ def main() -> int:
         out["traceback"] = traceback.format_exc()
         print("FAIL", out["error"], flush=True)
     finally:
+        seg_ = out.get("seg") or 8192
+        out["bad"] = [b for r in out["cases"] for b in verdict(r, seg_, a.kl_max, a.drop_max)]
+        if out["bad"]:
+            out["ok"] = False
+        print("ALL OK" if out["ok"] else f"FAIL {out['bad'][:12]}", flush=True)
         out["wall_s"] = round(time.time() - t_all, 1)
         out["load_end"] = load_avg()
         json.dump(out, open(a.out, "w"), indent=1)

@@ -241,6 +241,59 @@ def main():
         out["retry"] = r
         note("retry check", **r)
         out["ok"] &= r["retries"] == 1 and r["mode"] == "cold" and all(r["lanes_equal"].values())
+        # conversations sharing more than a grid segment on one lane (post3 O1 chat): each new one starts in lane mode
+        # from the shared grid point, so the lane's points past it (the previous conversation's) are spilled first
+        # (save_kv, then restore_gdp with no KV restore). Back to A: a host restore of A's spilled image. Arms: "ref"
+        # (A, then A's follow-up) and "switch" (A, B, C, then A's follow-up): the follow-up's KV image, first token
+        # and 3 spec steps must be bitwise equal (same start, same passes; only where A's rows came from differs).
+        seg = sv["seg"]
+        stream = (toks + toks[::-1]) * 3
+        Xs = stream[: seg + 108]  # shared prefix past the grid point seg
+        conv = {"A": Xs + toks[100:160], "B": Xs + toks[200:400], "C": Xs + toks[500:540]}
+        A2 = conv["A"] + toks[700:730]
+
+        def rows_hash(l, rows):
+            """sha1 of every DSA / MTP cache's rows [0, rows) per card (the lane's live history; rows past it are
+            whatever an earlier history left)"""
+            import hashlib
+
+            from models.demos.blackhole.nc95.tt.prefix_store import dsa_states, dsa_tensors
+
+            h = hashlib.sha1()
+            for t in [t for s_ in dsa_states(m, be.states[l]) for t in dsa_tensors(s_)]:
+                for d_ in ttnn.get_device_tensors(t):
+                    x = ttnn.to_torch(d_)
+                    h.update(x[..., :rows, :].contiguous().view(torch.uint8).numpy().tobytes())
+            return h.hexdigest()[:16]
+
+        shared = {}
+        for arm, order in (("ref", ["A"]), ("switch", ["A", "B", "C"])):
+            cache.forget(0)
+            ops.reset(0)
+            modes = []
+            for k in order:
+                prefill(0, conv[k], f"shared {arm} {k}", want=None if k == "A" else "lane")
+                modes.append((k, be.last_prefix))
+                step([0])
+                g, v = state[0]["gen"], state[0]["verify"]
+                be.release(0, g, g, v, delivered=g)
+            spills = cache.stats["spills"]
+            prefill(0, A2, f"shared {arm} A2")
+            d = be.last_prefix
+            for _ in range(3):
+                step([0])
+            shared[arm] = {"modes": modes + [("A2", d)], "spills_before_A2": spills, "gen": list(state[0]["gen"]),
+                           "image": rows_hash(0, len(A2) + len(state[0]["gen"]) - 1)}
+        r = {"ref_A2": shared["ref"]["modes"][-1][1], "switch_modes": shared["switch"]["modes"],
+             "gen_equal": shared["ref"]["gen"] == shared["switch"]["gen"],
+             "image_equal": shared["ref"]["image"] == shared["switch"]["image"]}
+        sw = shared["switch"]["modes"]
+        r["lane_spills"] = [m_[1].get("mode") for m_ in sw[1:3]] == ["lane", "lane"]
+        r["a2_host"] = sw[-1][1].get("mode") == "host" and sw[-1][1].get("start", 0) >= len(conv["A"])
+        r["a2_same_start"] = sw[-1][1].get("start") == r["ref_A2"].get("start")
+        out["shared_prefix"] = r
+        note("shared prefix check", **r)
+        out["ok"] &= all(r[k] for k in ("gen_equal", "image_equal", "lane_spills", "a2_host", "a2_same_start"))
     except Exception as e:  # noqa: BLE001 (a miss is the finding)
         out["ok"] = False
         out["error"] = f"{type(e).__name__}: {e}"[:2000]

@@ -123,7 +123,8 @@ class PrefixCache:
                 if d.entry is not None:
                     d.entry.pins -= 1
         elif d.mode == "lane":
-            self._spill_lane_above(lane, d.start)
+            with store.pinned(d.entry):  # the spill's image may evict to fit: not the point both histories share
+                self._spill_lane_above(lane, d.start)
             ops.restore_gdp(lane, d.entry.gdp)
         self._drop_lane_above(lane, d.start)
         ops.set_pos(lane, d.start)

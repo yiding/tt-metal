@@ -305,3 +305,20 @@ def test_two_conversations_sharing_a_prefix_on_one_lane_keep_their_deeper_points
     A2 = A1 + _toks(20, 45)
     _, dA2 = _turn(ops, c, 0, A2, 4)
     assert dA2.start >= (256 if strict else len(A1)), (dA2.mode, dA2.start)
+
+
+def test_lane_mode_spill_does_not_evict_the_shared_point():
+    """N35: the lane-mode spill adds a KV image and may evict to fit the budget; the point the prefill starts from
+    (the prefix both histories share) is pinned like a host restore's. Budget 13000 (FakeOps: image 10000, points
+    1000): unpinned, the image fits by evicting that point; pinned, the image is refused and the point stays."""
+    ops, c = _cache(lanes=1, budget=13000)
+    x = _toks(300, 40)
+    A, B = x + _toks(40, 41), x + _toks(1000, 42)
+    _turn(ops, c, 0, A, 4)
+    d = c.decide(0, B, True)
+    assert (d.mode, d.start) == ("lane", 256)
+    shared = d.entry
+    _, dB = _turn(ops, c, 0, B, 4)
+    assert (dB.mode, dB.start) == ("lane", 256)
+    assert any(e is shared for e in c.store.entries.values()), "the shared point was evicted by the spill"
+    assert c.store.used <= c.store.budget

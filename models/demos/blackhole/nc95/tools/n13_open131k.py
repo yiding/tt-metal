@@ -25,6 +25,7 @@ def main():
     ap.add_argument("--ctx", type=int, default=131072)
     ap.add_argument("--len0", type=int, default=120000)
     ap.add_argument("--steps", type=int, default=24)
+    ap.add_argument("--ignore-eos", action="store_true", help="soak (N49): every request runs to max_new")
     ap.add_argument("--trace-mb", type=int, default=R.TRACE_MB)
     a = ap.parse_args()
     t_all = time.time()
@@ -33,7 +34,11 @@ def main():
     long0 = (c[:1] + (c[1:] * (a.len0 // len(c) + 2)))[: a.len0]
     out = {"args": vars(a), "load_start": load_avg()}
     mesh = R.open_mesh(2, trace_region_size=a.trace_mb << 20)
+    from models.demos.blackhole.nc95.tt import lanes as L
     from models.demos.blackhole.nc95.tt.lanes import LaneDriver
+
+    if a.ignore_eos:
+        L.EOS = -1  # no token ends a request
     from models.demos.blackhole.nc95.tt.model import NC95Device
 
     try:

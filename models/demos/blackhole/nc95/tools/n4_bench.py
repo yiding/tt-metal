@@ -37,7 +37,11 @@ def main():
     ap.add_argument("--trace-mb", type=int, default=R.TRACE_MB)
     ap.add_argument("--no-trace", action="store_true")
     ap.add_argument("--tp", type=int, default=2)
+    ap.add_argument("--ignore-eos", action="store_true", help="soak (N49): decode to max_new whatever the tokens")
     a = ap.parse_args()
+    if a.ignore_eos:
+        global EOS
+        EOS = -1  # no token ends a request
     prompts = [p for p in json.load(open(a.prompts)) if a.ids is None or p["id"] in a.ids]
     need = max(len(p["tokens"]) + (a.max_new or p["max_new"]) + 8 for p in prompts)
     max_ctx = a.max_ctx or (need + 1023) // 1024 * 1024

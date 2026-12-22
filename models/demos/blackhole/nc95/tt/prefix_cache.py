@@ -76,6 +76,11 @@ class PrefixCache:
         self.stats = {"prefills": 0, "tokens": 0, "reused": 0, "modes": {}, "drafter": {}, "saved": {}, "spills": 0,
                       "rollbacks": 0}
         self.last_decision: Decision | None = None
+        # N48 step 2: per lane, the host KV image its caches came from and the row below which every row (target and
+        # MTP caches) still equals that image: a spill shares the image's chunks below the mark and copies the rest.
+        # Every rewrite of rows lowers the mark (a prefill from start, an MTP row rewrite, rows dropped above h); a new
+        # history replaces it (restore) or clears it (reset).
+        self.kv_base: list[list | None] = [None] * lanes
 
     # ---------------------------------------------------------------------------------------------- decide
     def decide(self, lane: int, tokens, mtp: bool = False) -> Decision:
@@ -116,9 +121,11 @@ class PrefixCache:
                 self._release_lane(lane)
                 if d.mode == "host":
                     ops.restore_kv(lane, d.entry.kv)
+                    self.kv_base[lane] = [d.entry.kv, d.entry.kv.rows]
                     ops.restore_gdp(lane, d.entry.gdp)
                 else:
                     ops.reset(lane)
+                    self.kv_base[lane] = None
             finally:
                 if d.entry is not None:
                     d.entry.pins -= 1
@@ -127,8 +134,11 @@ class PrefixCache:
                 self._spill_lane_above(lane, d.start)
             ops.restore_gdp(lane, d.entry.gdp)
         self._drop_lane_above(lane, d.start)
+        # the prefill writes rows from its first pass (floor32(start)); with the drafter, row start-1 may be rewritten
+        self._kv_rewrite(lane, d.start - 1 if mtp else d.start)
         ops.set_pos(lane, d.start)
         if mtp and d.start > 0 and d.drafter == "rewrite":
+            self._kv_rewrite(lane, d.start - 1)
             ops.mtp_row(lane, d.start - 1, tokens[d.start], d.entry.hidden)
         keys = ChainKeys(tokens, self.seg)
         hook = None
@@ -185,6 +195,7 @@ class PrefixCache:
         """the lane's state is changed by someone else (e.g. a prefill without the cache): drop what it holds"""
         self.store.drop_lane(lane)
         self.lanes[lane] = None
+        self.kv_base[lane] = None
 
     def drop_failed(self, lane: int, d: Decision) -> bool:
         """N35: a prefill on `lane` from decision `d` raised. The lane's history and points go (forget), and so does
@@ -220,8 +231,22 @@ class PrefixCache:
         if ok:
             self.stats["saved"][kind] = self.stats["saved"].get(kind, 0) + 1
 
+    def _kv_rewrite(self, lane: int, row: int):
+        """rows >= row of the lane are (about to be) rewritten: its image mark drops to the 32-row tile holding row"""
+        b = self.kv_base[lane]
+        if b is not None:
+            b[1] = min(b[1], max(0, int(row)) // 32 * 32)
+
+    def kv_mark(self, lane: int):
+        """(image, valid rows) the lane's caches share with a live host image, or None"""
+        b = self.kv_base[lane]
+        if b is None or b[0].tensors is None or b[1] <= 0:
+            return None
+        return b[0], b[1]
+
     def _drop_lane_above(self, lane: int, h: int):
         """KV rows >= h of the lane are about to be rewritten: its points past h go"""
+        self._kv_rewrite(lane, h)
         st = self.store
         for k in [k for k, e in st.entries.items() if e.point.where == f"lane:{lane}" and e.point.h > h]:
             assert st.entries[k].pins == 0
@@ -247,12 +272,14 @@ class PrefixCache:
         mine = st.lane_points(lane)
         if mine and self.spill and L is not None:
             rows = max(e.point.h for e in mine)
-            kv = self.ops.save_kv(lane, rows)
+            base = self.kv_mark(lane)
+            kv = self.ops.save_kv(lane, rows) if base is None else self.ops.save_kv(lane, rows, base=base)
             if st.spill_lane(lane, kv):
                 self.stats["spills"] += 1
         else:
             st.drop_lane(lane)
         self.lanes[lane] = None
+        self.kv_base[lane] = None  # the lane is about to be restored or reset
 
 
 # ------------------------------------------------------------------------------------------------------ device ops
@@ -282,8 +309,10 @@ class DeviceOps:
         self.T.restore_gdp(host, gdp_states(self.m, self.states[lane]))
         self._changed(lane)
 
-    def save_kv(self, lane, rows) -> KVImage:
-        return self.T.save_kv(dsa_states(self.m, self.states[lane]), rows)
+    def save_kv(self, lane, rows, base=None) -> KVImage:
+        """base (N48 step 2): (image, valid rows) the lane's caches still equal below `valid`: its chunks there are
+        shared, not copied"""
+        return self.T.save_kv(dsa_states(self.m, self.states[lane]), rows, base=base)
 
     def restore_kv(self, lane, image: KVImage):
         self.T.restore_kv(image, dsa_states(self.m, self.states[lane]))

@@ -53,9 +53,15 @@ class FakeOps:
         self.st[lane]["gdp"] = host
         self.st[lane]["snaps"] = None
 
-    def save_kv(self, lane, rows):
+    def save_kv(self, lane, rows, base=None):
         self.calls.append(("save_kv", lane, rows))
         s = self.st[lane]
+        if base is not None:  # N48 step 2: the lane's rows below the mark must still be the base image's (KV and MTP)
+            img, valid = base
+            assert img.tensors is not None and 0 < valid <= img.rows
+            assert s["kv"][:valid] == img.tensors[0][:valid], ("KV rows changed below the mark", valid)
+            assert s["dr"][:valid] == img.tensors[1][:valid], ("MTP rows changed below the mark", valid)
+            self.calls.append(("save_kv_base", lane, valid))
         return KVImage((list(s["kv"]), list(s["dr"])), rows, 10_000)
 
     def restore_kv(self, lane, image):

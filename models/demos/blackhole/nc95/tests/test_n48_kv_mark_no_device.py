@@ -1,0 +1,129 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""N48 step 2 (host only): a lane's KV image mark (PrefixCache.kv_base: the host image its caches came from and the row
+below which they still equal it) drops to the lowest rewritten row in every case that rewrites rows, MTP rows included,
+and a new history replaces or clears it. The fake's save_kv asserts the lane's KV and drafter rows below the mark
+equal the base image's (tests/test_prefix_cache_no_device.FakeOps), so a missing drop fails at the next spill.
+Also: shared_chunks (which chunks of the base a new row-range image takes by reference)."""
+
+import random
+
+import pytest
+
+from models.demos.blackhole.nc95.tests.test_prefix_cache_no_device import SEG, _cache, _toks, _turn
+from models.demos.blackhole.nc95.tt import prefix_store as PS
+
+
+def _restored(c, ops, lane=0, n=300, salt=1, **kw):
+    """A on `lane`, another history spills it, A's follow-up restores it from the host: returns (A, emitted, image)"""
+    a = _toks(n, salt)
+    em, _ = _turn(ops, c, lane, a, 6, **kw)
+    _turn(ops, c, lane, _toks(90, salt + 50), 2)  # spill A
+    img = next(e.kv for e in c.store.entries.values() if e.point.where == "host")
+    return a, em, img
+
+
+def _base_saves(ops):
+    return [x for x in ops.calls if x[0] == "save_kv_base"]
+
+
+def test_host_restore_sets_the_mark_and_a_continuation_lowers_it():
+    ops, c = _cache(lanes=1)
+    a, em, img = _restored(c, ops)
+    a2 = a + em + _toks(40, 3)
+    _, _, d = c.prefill(0, a2, mtp=True)
+    assert d.mode == "host" and c.kv_base[0][0] is img
+    assert c.kv_base[0][1] == (d.start - 1) // 32 * 32  # the drafter row start-1 and the pass's tile: rewritten
+    _turn(ops, c, 0, _toks(80, 4), 2)  # spill again: shares the image's rows below the mark
+    assert _base_saves(ops) == [("save_kv_base", 0, (d.start - 1) // 32 * 32)]
+
+
+def test_mtp_row_rewrite_lowers_the_mark():
+    ops, c = _cache(lanes=1, turn_points=False)
+    a = _toks(250, 12)
+    c.prefill(0, a, mtp=True)
+    _turn(ops, c, 0, _toks(90, 13), 2)  # spill A (its prompt point keeps the hidden)
+    _, _, d = c.prefill(0, a + [77777] + _toks(30, 14), mtp=True)  # token 250 differs: drafter row 249 rewritten
+    assert (d.mode, d.drafter) == ("host", "rewrite") and ("mtp_row", 0, 249) in ops.calls
+    assert c.kv_base[0][1] <= 249 // 32 * 32
+    _turn(ops, c, 0, _toks(70, 15), 2)  # the fake checks the drafter rows below the mark at this spill
+    assert _base_saves(ops) and _base_saves(ops)[-1][2] <= 249 // 32 * 32
+
+
+def test_drop_lane_above_lowers_the_mark():
+    ops, c = _cache(lanes=1)
+    a, em, img = _restored(c, ops, n=600, salt=20)
+    _, _, d = c.prefill(0, a + em + _toks(10, 21), mtp=True)  # host restore of A's turn point
+    mark = c.kv_base[0][1]
+    c._drop_lane_above(0, 200)
+    assert c.kv_base[0][1] == min(mark, 192)
+
+
+def test_overshoot_rollback_lowers_the_mark_to_the_kept_rows():
+    ops, c = _cache(lanes=1)
+    a, em, img = _restored(c, ops, n=400, salt=30)
+    a2 = a + em + _toks(5, 31)
+    em2, d = _turn(ops, c, 0, a2, 20, overshoot=3)  # end_turn rolls back to len(a2) + 20 and drops rows above
+    assert any(x[0] == "rollback" for x in ops.calls)
+    assert c.kv_base[0][1] <= (len(a2) - 1) // 32 * 32  # (the continuation's own drop is lower still)
+    _turn(ops, c, 0, _toks(60, 32), 2)
+    assert _base_saves(ops)
+
+
+def test_new_history_replaces_or_clears_the_mark():
+    ops, c = _cache(lanes=1)
+    a, em, img = _restored(c, ops, salt=40)
+    assert c.kv_base[0] is None  # the spill + cold prefill of another history: no base
+    c.prefill(0, a + em + _toks(5, 41), mtp=True)
+    assert c.kv_base[0][0] is img
+    c.forget(0)  # a prefill without the cache
+    assert c.kv_base[0] is None
+
+
+def test_freed_base_image_is_not_used():
+    ops, c = _cache(lanes=1)
+    a, em, img = _restored(c, ops, salt=50)
+    c.prefill(0, a + em + _toks(5, 51), mtp=True)
+    img.tensors = None  # evicted meanwhile
+    assert c.kv_mark(0) is None
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_random_workload_marks_stay_true(seed):
+    """the fake asserts the rows below the mark at every spill with a base; the run must spill with bases"""
+    rng = random.Random(500 + seed)
+    ops, c = _cache(lanes=2)
+    convs = []
+    for step in range(40):
+        lane = rng.randrange(2)
+        if convs and rng.random() < 0.7:
+            i = rng.randrange(len(convs))
+            hist = convs[i] + _toks(rng.randrange(1, 200), 3000 * seed + step)
+        else:
+            hist, i = _toks(rng.choice([130, 300, 520]), 7) + _toks(rng.randrange(1, 300), 4000 * seed + step), None
+        em, _ = _turn(ops, c, lane, hist, rng.randrange(1, 30), overshoot=rng.choice([0, 0, 2]), steps=rng.randrange(1, 4))
+        if i is None:
+            convs.append(hist + em)
+        else:
+            convs[i] = hist + em
+    assert _base_saves(ops), "no spill used a base image"
+
+
+class _Img:
+    def __init__(self, rows, chunks, chunk=1024):
+        self.rows, self.tensors = rows, PS.RowsPayload([("k", "i", lo, n) for lo, n in chunks], [], chunk)
+
+
+def test_shared_chunks_whole_and_below_the_mark():
+    img = _Img(3000, PS.chunk_spans(3000))  # chunks 0-1023, 1024-2047, 2048-3007
+    assert [c[2] for c in PS.shared_chunks((img, 3000), 1024)] == [0, 1024]  # the partial last chunk is not shared
+    assert [c[2] for c in PS.shared_chunks((img, 2047), 1024)] == [0]  # a chunk must end at or below the mark
+    assert PS.shared_chunks((img, 1000), 1024) == []
+    assert PS.shared_chunks(None, 1024) == []
+    assert PS.shared_chunks((img, 3000), 512) == []  # another chunk size
+
+
+def test_shared_chunks_bounded_by_image_rows():
+    img = _Img(1500, PS.chunk_spans(1500))
+    assert [c[2] for c in PS.shared_chunks((img, 5000), 1024)] == [0]

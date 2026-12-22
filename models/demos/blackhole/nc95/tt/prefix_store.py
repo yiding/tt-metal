@@ -271,6 +271,26 @@ class RowsPayload:
     chunk: int
 
 
+def shared_chunks(base, chunk: int) -> list:
+    """N48 step 2: the leading chunks of base = (image, valid) that a new image of the same lane can share: whole
+    chunks (chunk rows) ending at or below both `valid` and the image's own rows. A chunk is shared by reference (its
+    host tensors are never written after the save); the budget counts every image in full (shared bytes counted twice:
+    a safe overcount)."""
+    if base is None:
+        return []
+    img, valid = base
+    pl = img.tensors
+    if not isinstance(pl, RowsPayload) or pl.chunk != chunk:
+        return []
+    out = []
+    for c in pl.chunks:
+        lo, n = c[2], c[3]
+        if n != chunk or lo + n > min(int(valid), int(img.rows)) or lo != len(out) * chunk:
+            break
+        out.append(c)
+    return out
+
+
 def _ndev(t) -> int:
     return t.device().get_num_devices() if hasattr(t.device(), "get_num_devices") else 1
 
@@ -332,6 +352,7 @@ class Transfers:
         self.mesh, self.cq_id, self.staging = mesh, cq_id, staging
         self.timings: list[tuple[str, int, float]] = []
         self.verify: list[dict] = []  # NC95_PREFIX_VERIFY records
+        self.shared: list[tuple[int, int]] = []  # N48 step 2: (chunks shared, chunks) per row-range save
 
     def to_host(self, tensors, host=None, what="d2h") -> list:
         import ttnn
@@ -371,10 +392,12 @@ class Transfers:
         self.to_device(host, [t for s in states for t in gdp_tensors(s)], "gdp_h2d")
 
     # -------------------------------------------------------------------------------------------- KV
-    def save_kv(self, states, rows: int, host=None) -> KVImage:
-        """the DSA / MTP caches to a KV image whose rows [0, rows) are valid (v1: whole tensors; N48: row chunks)"""
+    def save_kv(self, states, rows: int, host=None, base=None) -> KVImage:
+        """the DSA / MTP caches to a KV image whose rows [0, rows) are valid (v1: whole tensors; N48: row chunks).
+        base (N48 step 2, row path only): (image, valid): the caches' rows [0, valid) equal that image's; its whole
+        chunks below `valid` are shared by the new image instead of copied."""
         if host is None and rows_ok(states, self.staging):
-            return self._save_rows(states, rows)
+            return self._save_rows(states, rows, base)
         ts = [t for s in states for t in dsa_tensors(s)]
         h = self.to_host(ts, host, "kv_d2h")
         return KVImage(h, rows, self.nbytes(ts))
@@ -424,7 +447,7 @@ class Transfers:
         if not rec["ok"]:
             raise RuntimeError(f"NC95_PREFIX_VERIFY failed: {rec}")
 
-    def _save_rows(self, states, rows: int) -> KVImage:
+    def _save_rows(self, states, rows: int, base=None) -> KVImage:
         import ttnn
 
         from models.demos.blackhole.nc95.tt.fused import kv_rows
@@ -432,8 +455,13 @@ class Transfers:
         t0 = time.perf_counter()
         sg = self.staging
         pairs = [kv_rows.Pair(s["kvp"], s["ik"]) for s in states]
-        chunks = []
+        chunks, shared = [], 0
+        reuse = shared_chunks(base, sg.chunk)
         for i, (lo, n) in enumerate(chunk_spans(rows, sg.chunk)):
+            if i < len(reuse) and reuse[i][2:] == (lo, n):
+                chunks.append(reuse[i])
+                shared += 1
+                continue
             b = sg.pairs[i % 2]
             kv_rows.run([kv_rows.Job(p, lo, b, j * sg.chunk, n) for j, p in enumerate(pairs)])
             if VERIFY:
@@ -442,6 +470,7 @@ class Transfers:
         small = [self._d2h_dev0(t) for s in states for t in (s["k"], s["v"])]
         nb = len(chunks) * sg.nbytes_device() // 2 + sum(tensor_bytes(t) // max(1, _ndev(t)) for s in states for t in (s["k"], s["v"]))
         self.timings.append(("kv_rows_d2h", nb, time.perf_counter() - t0))
+        self.shared.append((shared, len(chunks)))
         return KVImage(RowsPayload(chunks, small, sg.chunk), rows, nb)
 
     def _restore_rows(self, image: KVImage, states):

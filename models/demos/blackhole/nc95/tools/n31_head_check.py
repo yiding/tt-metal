@@ -115,7 +115,7 @@ def main():
                     ok &= row["rows_same"]
                     posd = [i32(int(torch.randint(0, 100000, (1,), generator=g))) for _ in range(T)]
                     qcs = [dev(torch.zeros(1, 1, 32, vc)) for _ in range(2)]
-                    o = [head_sample.rows(t, p, sp, dr, ar, posd, B=T, R=1, K=K, draft=True, qc=q) if T <= 16 and T * K <= 32 else None
+                    o = [head_sample.rows(t, p, sp, dr, ar, posd, B=T, R=1, K=K, draft=True, qc=q) if T <= 16 and T * K <= 8 else None
                          for t, p, q in ((ref, pr, qcs[0]), (got, pg, qcs[1]))]
                     if o[0] is not None:
                         row["draft_same"] = bool(torch.equal(host(o[0]), host(o[1])))

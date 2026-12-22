@@ -7,6 +7,9 @@ with the last row's fp32 logits (the host-fallback head, tools/nc95_vllm.host_lo
 Per case: greedy t0 of both (device head, params None, as the gate), the cold run's top-1 / top-2 logit gap, the
 continuation's, KL(cold || cont) and max |logit diff| at row P-1, and whether the host argmax matches the device t0.
 Cases: --cases s:P ... (gate cases) and --sweep P s1 s2 ... (one P, many starts: front / start-row dependence).
+--floor P ...: the row-form floor with no cached start: row P-1 of cold src[:P] vs of cold src[:P + delta] (both
+through m.prefill with row P-1 picked from its pass), with a control: the P side vs the plain cold prefill's last row
+(the same computation: expected bitwise).
 A run does a cold prefill of src[:P] twice and the prefix + continuation twice (params None, then the logits params).
 
   python models/demos/blackhole/nc95/tools/n35_fronts_replay.py --prompts .../prompts.json --src ctx262k \
@@ -47,6 +50,9 @@ def main() -> int:
     ap.add_argument("--seg", type=int, default=None)
     ap.add_argument("--cases", nargs="*", default=[])
     ap.add_argument("--sweep", nargs="*", type=int, default=[], help="P then starts")
+    ap.add_argument("--floor", nargs="*", type=int, default=[],
+                    help="floor pairs: row P-1 of cold src[:P] vs of cold src[:P + --floor-delta] (no cached start)")
+    ap.add_argument("--floor-delta", type=int, default=300)
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     src = {p["id"]: p["tokens"] for p in json.load(open(a.prompts))}[a.src]
@@ -87,7 +93,55 @@ def main() -> int:
             ttnn.synchronize_device(mesh)
             return got[-1]
 
+        def cold_row(P2, row):
+            """fp32 logits of `row` in a cold prefill of src[:P2] (m.prefill as served, embedding eviction included):
+            forward_x is wrapped to pick that row's hidden from the pass holding it (row_pick, as the last row's) and
+            run the same host-fallback head as the cold prefill's last row (sample_first under the logits params)"""
+            from models.demos.blackhole.nc95.tt.fused import row_pick
+
+            real, got = m.forward_x, []
+
+            def fx(x, st_, pos, *args, **kw):
+                h = real(x, st_, pos, *args, **kw)
+                a0, n = int(pos), int(getattr(pos, "nreal", 0))
+                if a0 + getattr(pos, "front", 0) <= row < a0 + n:
+                    hl = row_pick.run(h, row - a0)
+                    with host_logits() as lg:
+                        m.sample_first(hl, LP, row + 1)
+                    ttnn.deallocate(hl)
+                    got.append(lg[-1])
+                return h
+
+            m.reset_state(st)
+            m.forward_x = fx
+            try:
+                m.prefill(src[:P2], st, seg=seg, mtp=True)
+            finally:
+                m.forward_x = real
+            ttnn.synchronize_device(mesh)
+            if len(got) != 1:
+                raise ValueError(("row not picked once", P2, row, len(got)))
+            return got[0]
+
         cold_cache = {}
+        for P in a.floor:  # cold at P vs cold at P + delta, row P-1 (two pass forms, no cached start)
+            tb = time.time()
+            try:
+                ls, ll = cold_row(P, P - 1), cold_row(min(len(src), P + a.floor_delta), P - 1)
+            except Exception as e:  # noqa: BLE001 (the replay cases below still run)
+                out["ok"] = False
+                out.setdefault("floor_errors", []).append(f"{P}: {type(e).__name__}: {e}")
+                print("floor FAIL", P, type(e).__name__, e, flush=True)
+                continue
+            r = {"kind": "floor", "P": P, "P2": min(len(src), P + a.floor_delta), "row": P - 1}
+            r.update(stats(ls, ll))
+            if P not in cold_cache:  # control: this head form vs the host-fallback head of a cold prefill at P
+                cold_cache[P] = (run(0, P, None), run(0, P, LP))
+            r["control_vs_host_head_max_abs"] = float((ls - cold_cache[P][1]).abs().max())
+            r["control_argmax_eq_device_t0"] = int(ls.argmax()) == cold_cache[P][0]
+            r["s"] = round(time.time() - tb, 2)
+            out["cases"].append(r)
+            print("case", json.dumps(r), flush=True)
         for s, P, kind in cases:
             e0 = int(mesh.num_program_cache_entries())
             tb = time.time()

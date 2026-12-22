@@ -24,6 +24,7 @@ Nothing here runs a model; the caller (B2: prefill / LaneDriver) decides when to
 
 from __future__ import annotations
 
+import os
 import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
@@ -32,6 +33,21 @@ from models.demos.blackhole.nc95.tt.prefix import ChainKeys, Point
 
 GIB = 1 << 30
 DEFAULT_BUDGET = 32 * GIB
+# N48: row-range KV images (tt/fused/kv_rows through a staging pair allocated at the serving open): an image holds rows
+# [0, ceil32(rows)) in CHUNK-row host chunks, one replica (the cards' caches are replicated). "0" = whole tensors (v1).
+KV_ROWS = os.environ.get("NC95_PREFIX_KV_ROWS", "1") != "0"
+CHUNK = int(os.environ.get("NC95_PREFIX_KV_CHUNK", "1024"))
+# validation only: after a row-range save / restore, read the staging back from both cards and compare (replicas equal;
+# a restored chunk's rows equal the host chunk)
+VERIFY = os.environ.get("NC95_PREFIX_VERIFY", "0") != "0"
+
+
+def chunk_spans(rows: int, chunk: int = CHUNK) -> list[tuple[int, int]]:
+    """the (first row, rows) of the chunks covering rows [0, rows): the last one ends at the 32-row tile holding row
+    rows - 1 (its rows past `rows` are copied too: every reader masks by position, the next prefill rewrites them)"""
+    assert chunk % 32 == 0 and chunk > 0, chunk
+    r32 = -(-int(rows) // 32) * 32
+    return [(lo, min(chunk, r32 - lo)) for lo in range(0, r32, chunk)]
 
 
 # ------------------------------------------------------------------------------------------------------ the store
@@ -245,18 +261,77 @@ def dsa_tensors(s) -> list:
     return [s["k"], s["v"], s["ik"]] + ([s["kvp"]] if "kvp" in s else [])
 
 
+@dataclass
+class RowsPayload:
+    """N48: a row-range KV image's host data: chunks [(kv host, ik host, first row, rows)] (the staging pair's form,
+    one replica; state j at staging rows [j * chunk, j * chunk + rows)), the small dense K / V copies (one replica)"""
+
+    chunks: list
+    small: list
+    chunk: int
+
+
+def _ndev(t) -> int:
+    return t.device().get_num_devices() if hasattr(t.device(), "get_num_devices") else 1
+
+
 def tensor_bytes(t) -> int:
     """host bytes of a device tensor's copy: its padded volume x element size, one buffer per mesh device"""
     n = t.device().get_num_devices() if hasattr(t.device(), "get_num_devices") else 1
     return int(t.volume()) * int(t.element_size()) * n
 
 
-class Transfers:
-    """Whole-tensor host copies (v1). `timings` collects (what, bytes, seconds) per call."""
+class RowStaging:
+    """N48: two staging pairs (packed KV bf16 ROW_MAJOR [1, 1, n * chunk, W] + IK bf16 TILE [1, 1, n * chunk, 128], n =
+    the DSA states of one lane) for the row-range copies. Allocated at the serving open (before the warm: the prefill
+    fit and budgets see it), warmed there (one kv_rows program)."""
 
-    def __init__(self, mesh, cq_id: int = 0):
-        self.mesh, self.cq_id = mesh, cq_id
+    def __init__(self, mesh, n_states: int, width: int, chunk: int = CHUNK):
+        import ttnn
+
+        from models.demos.blackhole.nc95.tt.fused import kv_rows
+
+        self.n, self.chunk, self.width = int(n_states), int(chunk), int(width)
+        dram = ttnn.DRAM_MEMORY_CONFIG
+        self.pairs = [kv_rows.Pair(ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, self.n * chunk, width]), ttnn.bfloat16,
+                                                                  ttnn.ROW_MAJOR_LAYOUT, mesh, dram),
+                                   ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, self.n * chunk, kv_rows.IK_WIDTH]),
+                                                                  ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh, dram))
+                      for _ in range(2)]
+
+    def nbytes_device(self) -> int:
+        """device bytes per card"""
+        return 2 * self.n * self.chunk * (self.width + 128) * 2
+
+    def warm(self):
+        """the one kv_rows program (every launch is the same program)"""
+        from models.demos.blackhole.nc95.tt.fused import kv_rows
+
+        kv_rows.run([kv_rows.Job(self.pairs[0], 0, self.pairs[1], 0, 32)])
+
+    def free(self):
+        import ttnn
+
+        for p in self.pairs:
+            ttnn.deallocate(p.kv)
+            ttnn.deallocate(p.ik)
+        self.pairs = []
+
+
+def rows_ok(states, staging) -> bool:
+    """the row path applies: a staging pair of this lane's state count and every state packed (kvp + ik)"""
+    return (staging is not None and KV_ROWS and len(states) == staging.n
+            and all("kvp" in s and int(tuple(s["kvp"].shape)[-1]) == staging.width for s in states))
+
+
+class Transfers:
+    """Host copies: whole tensors (v1), or (N48) KV row ranges through a RowStaging. `timings` collects
+    (what, bytes, seconds) per call."""
+
+    def __init__(self, mesh, cq_id: int = 0, staging: RowStaging | None = None):
+        self.mesh, self.cq_id, self.staging = mesh, cq_id, staging
         self.timings: list[tuple[str, int, float]] = []
+        self.verify: list[dict] = []  # NC95_PREFIX_VERIFY records
 
     def to_host(self, tensors, host=None, what="d2h") -> list:
         import ttnn
@@ -297,11 +372,97 @@ class Transfers:
 
     # -------------------------------------------------------------------------------------------- KV
     def save_kv(self, states, rows: int, host=None) -> KVImage:
-        """the DSA / MTP caches to a KV image whose rows [0, rows) are valid (v1: whole tensors)"""
+        """the DSA / MTP caches to a KV image whose rows [0, rows) are valid (v1: whole tensors; N48: row chunks)"""
+        if host is None and rows_ok(states, self.staging):
+            return self._save_rows(states, rows)
         ts = [t for s in states for t in dsa_tensors(s)]
         h = self.to_host(ts, host, "kv_d2h")
         return KVImage(h, rows, self.nbytes(ts))
 
     def restore_kv(self, image: KVImage, states):
         assert image.tensors is not None, "KV image was freed"
+        if isinstance(image.tensors, RowsPayload):
+            assert rows_ok(states, self.staging), "a row-range image needs the staging pair"
+            return self._restore_rows(image, states)
         self.to_device(image.tensors, [t for s in states for t in dsa_tensors(s)], "kv_h2d")
+
+    # -------------------------------------------------------------------------------------------- KV rows (N48)
+    @staticmethod
+    def _dev0(t):
+        import ttnn
+
+        return ttnn.get_device_tensors(t)[0]
+
+    def _d2h_dev0(self, t):
+        """one card's buffer of a replicated tensor -> a host tensor (one replica)"""
+        import ttnn
+
+        d0 = self._dev0(t)
+        h = ttnn.allocate_tensor_on_host(d0.spec, d0.device())
+        ttnn.copy_device_to_host_tensor(d0, h, blocking=True, cq_id=self.cq_id)
+        return h
+
+    def _h2d_all(self, h, t):
+        """one host replica -> every card's buffer of `t` (in place)"""
+        import ttnn
+
+        ttnn.copy_host_to_device_tensor(h, t, cq_id=self.cq_id)
+
+    def _verify(self, what, pair, host=None):
+        """NC95_PREFIX_VERIFY: the staging pair's cards equal each other (and the host chunk, after an H2D)"""
+        import torch
+        import ttnn
+
+        rec = {"what": what}
+        for nm, t, hh in (("kv", pair.kv, None if host is None else host[0]), ("ik", pair.ik, None if host is None else host[1])):
+            xs = [ttnn.to_torch(d) for d in ttnn.get_device_tensors(t)]
+            rec[f"{nm}_replicas_equal"] = all(torch.equal(xs[0], x) for x in xs[1:])
+            if hh is not None:
+                rec[f"{nm}_host_equal"] = torch.equal(xs[0], ttnn.to_torch(hh))
+        rec["ok"] = all(v for k, v in rec.items() if k != "what")
+        self.verify.append(rec)
+        if not rec["ok"]:
+            raise RuntimeError(f"NC95_PREFIX_VERIFY failed: {rec}")
+
+    def _save_rows(self, states, rows: int) -> KVImage:
+        import ttnn
+
+        from models.demos.blackhole.nc95.tt.fused import kv_rows
+
+        t0 = time.perf_counter()
+        sg = self.staging
+        pairs = [kv_rows.Pair(s["kvp"], s["ik"]) for s in states]
+        chunks = []
+        for i, (lo, n) in enumerate(chunk_spans(rows, sg.chunk)):
+            b = sg.pairs[i % 2]
+            kv_rows.run([kv_rows.Job(p, lo, b, j * sg.chunk, n) for j, p in enumerate(pairs)])
+            if VERIFY:
+                self._verify("save", b)
+            chunks.append((self._d2h_dev0(b.kv), self._d2h_dev0(b.ik), lo, n))
+        small = [self._d2h_dev0(t) for s in states for t in (s["k"], s["v"])]
+        nb = len(chunks) * sg.nbytes_device() // 2 + sum(tensor_bytes(t) // max(1, _ndev(t)) for s in states for t in (s["k"], s["v"]))
+        self.timings.append(("kv_rows_d2h", nb, time.perf_counter() - t0))
+        return KVImage(RowsPayload(chunks, small, sg.chunk), rows, nb)
+
+    def _restore_rows(self, image: KVImage, states):
+        import ttnn
+
+        from models.demos.blackhole.nc95.tt.fused import kv_rows
+
+        t0 = time.perf_counter()
+        sg, pl = self.staging, image.tensors
+        assert pl.chunk == sg.chunk, (pl.chunk, sg.chunk)
+        pairs = [kv_rows.Pair(s["kvp"], s["ik"]) for s in states]
+        for i, (hk, hi, lo, n) in enumerate(pl.chunks):
+            b = sg.pairs[i % 2]
+            if i >= 2:  # the scatter of chunk i - 2 reads this buffer: done before the H2D overwrites it
+                ttnn.synchronize_device(self.mesh)
+            self._h2d_all(hk, b.kv)
+            self._h2d_all(hi, b.ik)
+            if VERIFY:
+                self._verify("restore", b, (hk, hi))
+            kv_rows.run([kv_rows.Job(b, j * sg.chunk, p, lo, n) for j, p in enumerate(pairs)])
+        for h, t in zip(pl.small, [t for s in states for t in (s["k"], s["v"])], strict=True):
+            self._h2d_all(h, t)
+        ttnn.synchronize_device(self.mesh)
+        self.timings.append(("kv_rows_h2d", image.nbytes, time.perf_counter() - t0))

@@ -268,7 +268,7 @@ class DeviceOps:
 
     def __init__(self, m, states, seg: int, transfers: Transfers | None = None):
         self.m, self.states, self.seg = m, list(states), seg
-        self.T = transfers or Transfers(m.mesh)
+        self.T = transfers or Transfers(m.mesh, staging=getattr(m, "kv_staging", None))  # N48: row ranges when opened
         self.on_change = None  # callback(lane): a decoder's device-side inputs for the lane are stale
 
     def _changed(self, lane):

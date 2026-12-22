@@ -371,6 +371,29 @@ def warm_rollback(m, states) -> int:
     return n
 
 
+def open_kv_staging(m, states) -> dict:
+    """N48: allocate (once) and warm the prefix cache's row-range staging pair (tt/prefix_store.RowStaging) for the lane
+    states' DSA caches; records the DRAM free / largest free block before and after. A no-op record when
+    NC95_PREFIX_KV_ROWS=0 or the caches are not packed (no kvp)."""
+    from models.demos.blackhole.nc95.tt import prefix_store as PS
+
+    sts = PS.dsa_states(m, states[0])
+    if not PS.KV_ROWS or not sts or "kvp" not in sts[0]:
+        return {"on": False}
+    if getattr(m, "kv_staging", None) is None:
+        v0 = R.dram_view(m.mesh)
+        m.kv_staging = PS.RowStaging(m.mesh, len(sts), int(tuple(sts[0]["kvp"].shape)[-1]))
+        v1 = R.dram_view(m.mesh)
+        m.kv_staging.warm()
+        rec = {"on": True, "chunk": m.kv_staging.chunk, "states": m.kv_staging.n,
+               "mb_per_card": round(m.kv_staging.nbytes_device() / 1e6, 2),
+               "free_gb": [round(v0["free_gb"], 4), round(v1["free_gb"], 4)],
+               "largest_free_gb": [round(v0["largest_free_gb"], 4), round(v1["largest_free_gb"], 4)]}
+        m.kv_staging_info = rec
+        print("nc95: prefix KV staging", rec, flush=True)
+    return m.kv_staging_info
+
+
 def open_serving(m, states, decoders=(), seg: int | None = None, sampled: bool = True, forbid: bool = True,
                  rollback: bool = False) -> dict:
     """Warm every serving program of model `m` for `states` (the sequence states, all allocated) and `decoders`
@@ -393,7 +416,11 @@ def open_serving(m, states, decoders=(), seg: int | None = None, sampled: bool =
     emb = getattr(m, "emb_dev", None)  # the 0.8 GB device embedding table (spec decoders): placed after the prefill warm
     if emb is not None:
         emb.release()
+    if rollback:  # N48: the prefix cache's row-range staging pair, before the warm (the prefill fit and budgets see it)
+        info_kv = open_kv_staging(m, states)
     info = {"seg": seg, "max_ctx": m.max_ctx, "lanes": m.lanes, "before": snap(m.mesh)}
+    if rollback:
+        info["kv_staging"] = info_kv
     try:  # N33: the form-seg warm with the table released is the fit proof of the fixed segment
         warm_prefill(m, states[0], seg, info)
     except RuntimeError as e:

@@ -429,7 +429,15 @@ class Transfers:
         """one host replica -> every card's buffer of `t` (in place)"""
         import ttnn
 
+        n = len(ttnn.get_device_tensors(t))
+        if n > 1:
+            # a one-replica host tensor would re-point `t` at card 0 alone (copy_host_to_device_tensor
+            # adopts the host tensor's shard set); a host tensor of n shards over the same replica
+            # writes every card
+            h = ttnn.from_host_shards([h] * n, t.device().shape)
         ttnn.copy_host_to_device_tensor(h, t, cq_id=self.cq_id)
+        if len(ttnn.get_device_tensors(t)) != n:
+            raise RuntimeError(f"H2D changed the tensor's card count {n} -> {len(ttnn.get_device_tensors(t))}")
 
     def _verify(self, what, pair, host=None):
         """NC95_PREFIX_VERIFY: the staging pair's cards equal each other (and the host chunk, after an H2D)"""
@@ -440,6 +448,7 @@ class Transfers:
         for nm, t, hh in (("kv", pair.kv, None if host is None else host[0]), ("ik", pair.ik, None if host is None else host[1])):
             xs = [ttnn.to_torch(d) for d in ttnn.get_device_tensors(t)]
             rec[f"{nm}_replicas_equal"] = all(torch.equal(xs[0], x) for x in xs[1:])
+            rec[f"{nm}_all_cards"] = len(xs) == self.mesh.get_num_devices()
             if hh is not None:
                 rec[f"{nm}_host_equal"] = torch.equal(xs[0], ttnn.to_torch(hh))
         rec["ok"] = all(v for k, v in rec.items() if k != "what")

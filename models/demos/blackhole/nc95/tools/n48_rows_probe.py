@@ -94,22 +94,24 @@ def main():
         return {"ok": torch.equal(x, cards(stage[0].kv)[0]) and torch.equal(ttnn.to_torch(hi), cards(stage[0].ik)[0]),
                 "host_shape": list(x.shape)}
 
+    def rep_host(h):
+        return ttnn.from_host_shards([h] * mesh.get_num_devices(), mesh.shape)
+
     def h2d_a():
-        ttnn.copy_host_to_device_tensor(host["kv"], stage[1].kv)
-        ttnn.copy_host_to_device_tensor(host["ik"], stage[1].ik)
+        # the one stored replica written to every card; the card count must not change
+        ttnn.copy_host_to_device_tensor(rep_host(host["kv"]), stage[1].kv)
+        ttnn.copy_host_to_device_tensor(rep_host(host["ik"]), stage[1].ik)
         kv, ik = cards(stage[1].kv), cards(stage[1].ik)
         ref_kv, ref_ik = ttnn.to_torch(host["kv"]), ttnn.to_torch(host["ik"])
-        return {"ok": all(torch.equal(x, ref_kv) for x in kv) and all(torch.equal(x, ref_ik) for x in ik)}
+        return {"ok": len(kv) == len(ik) == mesh.get_num_devices()
+                and all(torch.equal(x, ref_kv) for x in kv) and all(torch.equal(x, ref_ik) for x in ik),
+                "cards": len(kv)}
 
     def h2d_b():
-        z = [K.Pair(dev(torch.zeros(1, 1, NS * C, 512).bfloat16(), ttnn.ROW_MAJOR_LAYOUT),
-                    dev(torch.zeros(1, 1, NS * C, 128).bfloat16(), ttnn.TILE_LAYOUT))]
-        for t, h in ((z[0].kv, host["kv"]), (z[0].ik, host["ik"])):
-            for d in ttnn.get_device_tensors(t):
-                ttnn.copy_host_to_device_tensor(h, d)
-        kv, ik = cards(z[0].kv), cards(z[0].ik)
-        return {"ok": all(torch.equal(x, ttnn.to_torch(host["kv"])) for x in kv) and
-                all(torch.equal(x, ttnn.to_torch(host["ik"])) for x in ik)}
+        # informational: the trap found on the simulator (a one-replica host tensor re-points a mesh tensor at card 0)
+        z = dev(torch.zeros(1, 1, NS * C, 512).bfloat16(), ttnn.ROW_MAJOR_LAYOUT)
+        ttnn.copy_host_to_device_tensor(host["kv"], z)
+        return {"ok": True, "cards_after_one_replica_h2d": len(ttnn.get_device_tensors(z))}
 
     def rows():
         res = {}
@@ -117,6 +119,7 @@ def main():
             r32 = -(-h // 32) * 32
             dst = [K.Pair(dev(torch.zeros(1, 1, S, 512).bfloat16(), ttnn.ROW_MAJOR_LAYOUT),
                           dev(torch.zeros(1, 1, S, 128).bfloat16(), ttnn.TILE_LAYOUT)) for _ in range(NS)]
+            why = []
             for i in range(-(-r32 // C)):
                 lo, n = i * C, min(C, r32 - i * C)
                 b = stage[i % 2]
@@ -128,16 +131,25 @@ def main():
                     ttnn.copy_device_to_host_tensor(d0, hh, blocking=True)
                     hs.append(hh)
                 b2 = stage[(i + 1) % 2]  # restore through the other buffer (both carry data: a real overwrite)
-                ttnn.copy_host_to_device_tensor(hs[0], b2.kv)
-                ttnn.copy_host_to_device_tensor(hs[1], b2.ik)
+                ttnn.copy_host_to_device_tensor(rep_host(hs[0]), b2.kv)
+                ttnn.copy_host_to_device_tensor(rep_host(hs[1]), b2.ik)
                 K.run([K.Job(b2, j * C, d, lo, n) for j, d in enumerate(dst)])
-            ok = True
             for j, d in enumerate(dst):
+                if len(cards(d.kv)) != mesh.get_num_devices():
+                    why.append(f"s{j} dst has {len(cards(d.kv))} cards")
                 for c, (x, y) in enumerate(zip(cards(d.kv), cards(d.ik))):
-                    ok &= torch.equal(x[0, 0, :r32], src_kv[j][0, 0, :r32]) and torch.equal(y[0, 0, :r32], src_ik[j][0, 0, :r32])
-                    ok &= x[0, 0, r32:].abs().sum().item() == 0 and y[0, 0, r32:].abs().sum().item() == 0
+                    for nm, got, ref in (("kv", x, src_kv[j]), ("ik", y, src_ik[j])):
+                        if not torch.equal(got[0, 0, :r32], ref[0, 0, :r32]):
+                            bad_rows = (got[0, 0, :r32] != ref[0, 0, :r32]).any(-1).nonzero().flatten().tolist()
+                            why.append(f"{nm} s{j} c{c} rows<r32 differ: {bad_rows[:6]}.. n={len(bad_rows)}")
+                        if got[0, 0, r32:].abs().sum().item() != 0:
+                            nz = (got[0, 0, r32:] != 0).any(-1).nonzero().flatten().tolist()
+                            why.append(f"{nm} s{j} c{c} rows>=r32 nonzero: {[r + r32 for r in nz[:6]]}")
+            ok = not why
             res[str(h)] = bool(ok)
-        return {"ok": all(res.values()), "cases": res}
+            if why:
+                res[f"{h}_why"] = why[:6]
+        return {"ok": all(v for k, v in res.items() if not k.endswith("_why")), "cases": res}
 
     try:
         check("pages", pages)

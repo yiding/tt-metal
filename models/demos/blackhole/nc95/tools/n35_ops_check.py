@@ -273,13 +273,29 @@ def main():
             """another lane's whole state: live cache rows, GDP tensors, pending token / drafts, its stored points"""
             import hashlib
 
-            from models.demos.blackhole.nc95.tt.prefix_store import gdp_tensors
+            from models.demos.blackhole.nc95.tt import gdp
 
             h = hashlib.sha1()
-            for s_ in gdp_states(m, be.states[l]):
-                for t in gdp_tensors(s_):
-                    for d_ in ttnn.get_device_tensors(t):
-                        h.update(ttnn.to_torch(d_).contiguous().view(torch.uint8).numpy().tobytes())
+
+            def feed(k, v):
+                if isinstance(v, ttnn.Tensor):
+                    try:
+                        for d_ in ttnn.get_device_tensors(v):
+                            h.update(ttnn.to_torch(d_).contiguous().view(torch.uint8).numpy().tobytes())
+                    except Exception as e:  # noqa: BLE001 (a freed tensor: recorded as such)
+                        h.update(f"{k}:unreadable {type(e).__name__}".encode())
+                elif isinstance(v, (list, tuple)):
+                    for j, x in enumerate(v):
+                        feed(f"{k}.{j}", x)
+                elif v is None or isinstance(v, (bool, int, float, str)):
+                    h.update(f"{k}={v!r}".encode())
+
+            # raw (N29): a pending folded commit is part of the state; reading through the state would refuse it and
+            # settling it would change the lane being checked
+            with gdp._inside():
+                for s_ in gdp_states(m, be.states[l]):
+                    for k in sorted(dict.keys(s_), key=str):
+                        feed(str(k), dict.__getitem__(s_, k))
             live = state[l]["p"] + len(state[l]["gen"]) - 1
             pts = sorted((k[0], e.point.kind) for k, e in cache.store.entries.items() if e.point.where == f"lane:{l}")
             return {"rows": rows_hash(l, live), "gdp": h.hexdigest()[:16], "gen": list(state[l]["gen"]),

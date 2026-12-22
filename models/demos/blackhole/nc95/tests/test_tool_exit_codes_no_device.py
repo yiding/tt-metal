@@ -67,3 +67,24 @@ def test_fronts_replay_verdict_limits():
     assert verdict(dict(grid, max_abs_dlogit=0.1), 8192)  # a grid start must be bitwise
     fl = {"kind": "floor", "P": 1145, "max_abs_dlogit": 0.0, "control_vs_host_head_max_abs": 0.0}
     assert verdict(fl, 8192) == [] and verdict(dict(fl, max_abs_dlogit=0.5), 8192)
+
+
+def test_fronts_replay_defaults_score_assistant_rows():
+    """LG1: user-text rows cannot rank routes; the replay's default cases put row P-1 in a reply, one start per P on
+    the grid (bitwise), the others off it"""
+    import argparse
+    import os
+
+    import pytest
+
+    from models.demos.blackhole.nc95.tools import lg1_asst_check as L
+    from models.demos.blackhole.nc95.tools import n35_fronts_replay as F
+
+    if not (os.path.exists(L.PROMPTS) and os.path.exists(L.TURNS)):
+        pytest.skip("LG1 sequence data not on this machine")
+    seq, rows = F.load_seq(argparse.Namespace(seq="asst", prompts=None, src=None))
+    cases = [tuple(int(x) for x in c.split(":")) for c in F.default_cases()]
+    assert cases and all(P - 1 in rows and s < P <= len(seq) for s, P in cases)
+    for P in F.ASST_P:
+        starts = [s for s, p in cases if p == P]
+        assert sum(s % 8192 == 0 for s in starts) == 1 and len(starts) > 1

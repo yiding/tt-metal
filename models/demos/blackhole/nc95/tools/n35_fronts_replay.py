@@ -1,22 +1,38 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""N35 diagnostic: replay n34_card_gate fronts cases (continue src[:s] -> src[:P]) against the cold prefill of src[:P]
-with the last row's fp32 logits (the host-fallback head, tools/nc95_vllm.host_logits) instead of the first token only.
+"""N35 diagnostic: continuation prefill (continue src[:s] -> src[:P]) against the cold prefill of src[:P], scored on
+the last row's fp32 logits (the host-fallback head, tools/nc95_vllm.host_logits) instead of the first token only.
+
+Rows scored by default are ASSISTANT rows (--seq asst): the sequence is LG1's (tools/lg1_asst_check.sequence(turn1)):
+the ctx32k prompt + turn 0's greedy reply + turn 1's 300 user tokens + its reply (33372 tokens), and every default
+case puts row P-1 inside a reply. Why: LG1 (nc95 milestone 1 plan, 2026-12-22 06:31 / 06:49 UTC; validation/nc95-lg1
+depth.json, asst.json) found that the large cold-vs-continuation differences (post3b: 32777 -> 32809 KL 9.4) sit on
+user-text rows (ctx262k = ctx32k's prompt repeated), which every route predicts poorly, plain decode and the CPU oracle
+included (oracle NLL 4-6 per token on 'long''s user part vs 0.19 on its assistant part): they magnify rounding and
+cannot rank routes. On the 320 reply rows all four continuations and decode agree with cold to KL mean 0.0019-0.0037
+(max 0.098 cold vs continuation), top-1 97.5-99.1%. The default P (32855, 33264) are low-confidence reply rows (cold
+top-1 p 0.31 / 0.30) where LG1 measured KL <= 0.033 for every start, so the limits below have room.
+--seq prompt --src ID scores the last prompt row of a bench prompt instead (the old cases: user-text rows, expected to
+exceed the limits at depth; a diagnostic, not a gate).
 
 Per case: greedy t0 of both (device head, params None, as the gate), the cold run's top-1 / top-2 logit gap, the
 continuation's, KL(cold || cont) and max |logit diff| at row P-1, and whether the host argmax matches the device t0.
-Cases: --cases s:P ... (gate cases) and --sweep P s1 s2 ... (one P, many starts: front / start-row dependence).
+Cases: --cases s:P ... and --sweep P s1 s2 ... (one P, many starts: front / start-row dependence); with none of
+--cases / --sweep / --floor and --seq asst: LG1's starts 32700 32745 32751 32813 plus the grid start 32768 (bitwise)
+at each default P.
 --floor P ...: the row-form floor with no cached start: row P-1 of cold src[:P] vs of cold src[:P + delta] (both
 through m.prefill with row P-1 picked from its pass), with a control: the P side vs the plain cold prefill's last row
 (the same computation: expected bitwise).
 A run does a cold prefill of src[:P] twice and the prefix + continuation twice (params None, then the logits params).
 
-  python models/demos/blackhole/nc95/tools/n35_fronts_replay.py --prompts .../prompts.json --src ctx262k \
-      --max-ctx 262144 --cases 1144:1145 1006:9238 --sweep 1145 1 32 1120 1121 1144 --out r.json
+  python models/demos/blackhole/nc95/tools/n35_fronts_replay.py --out r.json        # assistant rows, defaults
+  python models/demos/blackhole/nc95/tools/n35_fronts_replay.py --seq prompt --prompts .../prompts.json \
+      --src ctx262k --max-ctx 262144 --cases 1144:1145 1006:9238 --sweep 1145 1 32 1120 1121 1144 --out r.json
 Verdict (verdict()): a floor pair or a grid start (s % seg == 0) must be bitwise (and the floor's control); any other
 case FAILs on KL(cold || cont) > --kl-max (0.1) or the cold top-1 logit down by more than --drop-max (2.0) in the
-continuation. Exit 0 iff every case ran and none failed (out["bad"] lists the failures).
+continuation. Exit 0 iff every case ran and none failed (out["bad"] lists the failures). Each case records its
+row_role (assistant / prompt).
 """
 
 from __future__ import annotations
@@ -62,11 +78,33 @@ def verdict(r: dict, seg: int, kl_max: float = 0.1, drop_max: float = 2.0) -> li
     return bad
 
 
+ASST_P = (32855, 33264)  # row P-1: low-confidence reply rows (turn 0, turn 1) in LG1's sequence
+ASST_STARTS = (32700, 32745, 32751, 32768, 32813)  # LG1's starts + the grid start (bitwise)
+
+
+def default_cases() -> list[str]:
+    return [f"{s}:{P}" for P in ASST_P for s in ASST_STARTS]
+
+
+def load_seq(a) -> tuple[list[int], set[int]]:
+    """the token sequence and its assistant rows (row r predicts token r + 1)"""
+    if a.seq == "asst":
+        from models.demos.blackhole.nc95.tools.lg1_asst_check import sequence
+
+        seq, rows = sequence(True)
+        return seq, set(rows)
+    if not a.prompts:
+        raise SystemExit("--seq prompt needs --prompts")
+    return {p["id"]: p["tokens"] for p in json.load(open(a.prompts))}[a.src], set()
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--prompts", required=True)
+    ap.add_argument("--seq", choices=["asst", "prompt"], default="asst",
+                    help="asst: LG1's ctx32k two-turn sequence, assistant rows; prompt: --prompts / --src")
+    ap.add_argument("--prompts", default=None)
     ap.add_argument("--src", default="ctx262k")
-    ap.add_argument("--max-ctx", type=int, default=262144)
+    ap.add_argument("--max-ctx", type=int, default=None, help="default 40960 (asst) / 262144 (prompt)")
     ap.add_argument("--seg", type=int, default=None)
     ap.add_argument("--cases", nargs="*", default=[])
     ap.add_argument("--sweep", nargs="*", type=int, default=[], help="P then starts")
@@ -77,7 +115,11 @@ def main() -> int:
     ap.add_argument("--drop-max", type=float, default=2.0)
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
-    src = {p["id"]: p["tokens"] for p in json.load(open(a.prompts))}[a.src]
+    if a.max_ctx is None:
+        a.max_ctx = 40960 if a.seq == "asst" else 262144
+    if a.seq == "asst" and not (a.cases or a.sweep or a.floor):
+        a.cases = default_cases()
+    src, asst_rows = load_seq(a)
     cases = [tuple(int(x) for x in c.split(":")) + ("case",) for c in a.cases]
     if a.sweep:
         cases += [(s, a.sweep[0], "sweep") for s in a.sweep[1:]]
@@ -155,7 +197,8 @@ def main() -> int:
                 out.setdefault("floor_errors", []).append(f"{P}: {type(e).__name__}: {e}")
                 print("floor FAIL", P, type(e).__name__, e, flush=True)
                 continue
-            r = {"kind": "floor", "P": P, "P2": min(len(src), P + a.floor_delta), "row": P - 1}
+            r = {"kind": "floor", "P": P, "P2": min(len(src), P + a.floor_delta), "row": P - 1,
+                 "row_role": "assistant" if P - 1 in asst_rows else "prompt"}
             r.update(stats(ls, ll))
             if P not in cold_cache:  # control: this head form vs the host-fallback head of a cold prefill at P
                 cold_cache[P] = (run(0, P, None), run(0, P, LP))
@@ -172,7 +215,8 @@ def main() -> int:
             t0c, lc = cold_cache[P]
             t0k, lk = run(s, P, None), run(s, P, LP)
             r = {"kind": kind, "start": s, "front": s % 32, "P": P, "suffix": P - s, "t0_cold": t0c, "t0_cont": t0k,
-                 "t0_equal": t0c == t0k, "host_argmax_eq_device": [int(lc.argmax()) == t0c, int(lk.argmax()) == t0k]}
+                 "t0_equal": t0c == t0k, "host_argmax_eq_device": [int(lc.argmax()) == t0c, int(lk.argmax()) == t0k],
+                 "row_role": "assistant" if P - 1 in asst_rows else "prompt"}
             r.update(stats(lc, lk))
             r["new_programs"] = int(mesh.num_program_cache_entries()) - e0
             r["s"] = round(time.time() - tb, 2)

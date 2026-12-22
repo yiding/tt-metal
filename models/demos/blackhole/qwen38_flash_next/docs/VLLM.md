@@ -78,8 +78,12 @@ grammars without free whitespace, so a request cannot loop on blanks.
 - **With thinking on**, nothing is constrained before the end of the reasoning, and until then a structured request runs
   at the speed of a plain one: the device samples it, and the step in which the reasoning can end, and every one after
   it, takes the host walk (needs vllm-tt-plugin with the reasoning rule, SPEC_DECODE_CONTRACT.md "A request that is
-  still reasoning"). Only the early next pass stays off beside it (1-2 ms a pass). vLLM's qwen3 parser also ends it at a
-  `<tool_call>` token, so a model that quotes one while thinking gets its grammar from there.
+  still reasoning"). Only the early next pass stays off beside it (1-2 ms a pass).
+- **A quoted `<tool_call>` loses the answer.** vLLM's qwen3 parser also ends the reasoning at a `<tool_call>` token, tools
+  in the request or not. A model that quotes one while thinking gets its grammar from there, and with
+  `--tool-call-parser qwen3_coder` the text after the marker is dropped as an unfinished tool call: the JSON is in the
+  token ids only, `content` and `tool_calls` are empty and `finish_reason` is `stop`. Treat an empty `content` as a failed
+  request and retry it. Plain requests lose text the same way, also when the answer itself quotes the marker.
 - **Put the schema in the prompt too.** The mask guarantees the syntax only; a model that does not know the schema can
   fill a legal string with anything until `max_tokens`.
 - **Refused** with MTP at `--max-num-seqs` > 1: `bad_words`, `allowed_token_ids`, `min_tokens`.
@@ -89,9 +93,9 @@ grammars without free whitespace, so a request cannot loop on blanks.
   | live requests | MTP 4: ms per pass, tok/s each | MTP off: ms per step, tok/s each |
   |---|---|---|
   | one plain | 34, 79 | 23, 43 |
-  | one structured (thinking / JSON) | 35, 88 / 52, 51 | - / 43, 24 |
+  | one structured (thinking / JSON) | 35, 88 / 52, 51 | 24, 42 / 43, 24 |
   | two plain | 46, 63 | 29, 34 |
-  | two structured (thinking / JSON) | 47, 69 / 66, 43 | - / 53, 19 |
+  | two structured (thinking / JSON) | 47, 69 / 66, 43 | 28, 35 / 53, 19 |
   | structured thinking + plain | 49, 64 | - |
   | structured JSON + plain | 64, 41 | 54, 19 |
 

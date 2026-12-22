@@ -315,6 +315,12 @@ def main():
                     {"A": (100, 160), "B": (200, 400), "C": (500, 540)}.items()}
             A2 = conv["A"] + toks[o0 + 700: o0 + 730]
             others = [l for l in lanes if l != sl]
+            # the other lane may hold a pending N29 folded commit (from the two-lane steps above); a later prefill /
+            # decoder switch settles it (post5 try 2: lane 1's raw GDP changed, pending -> applied), which is the same
+            # state. Settle it first so before / after compare the committed state (pending recorded).
+            pend_before = {l: any(dict.get(s_, "pend") is not None for s_ in gdp_states(m, be.states[l])) for l in others}
+            for l in others:
+                settle(gdp_states(m, be.states[l]))
             before = {l: lane_snapshot(l) for l in others}
             shared = {}
             for arm, order in (("ref", ["A"]), ("switch", ["A", "B", "C"])):
@@ -333,7 +339,6 @@ def main():
                     step([sl])
                 shared[arm] = {"modes": modes + [("A2", d)], "gen": list(state[sl]["gen"]),
                                "image": rows_hash(sl, len(A2) + len(state[sl]["gen"]) - 1)}
-            after = {l: lane_snapshot(l) for l in others}
             r = {"ref_A2": shared["ref"]["modes"][-1][1], "switch_modes": shared["switch"]["modes"],
                  "gen_equal": shared["ref"]["gen"] == shared["switch"]["gen"],
                  "image_equal": shared["ref"]["image"] == shared["switch"]["image"]}
@@ -341,6 +346,10 @@ def main():
             r["lane_spills"] = [m_[1].get("mode") for m_ in sw[1:3]] == ["lane", "lane"]
             r["a2_host"] = sw[-1][1].get("mode") == "host" and sw[-1][1].get("start", 0) >= len(conv["A"])
             r["a2_same_start"] = sw[-1][1].get("start") == r["ref_A2"].get("start")
+            for l in others:
+                settle(gdp_states(m, be.states[l]))  # (a pending commit the run left: compared committed, as before)
+            after = {l: lane_snapshot(l) for l in others}
+            r["others_pending_before"] = pend_before
             r["others_untouched"] = {l: {k: before[l][k] == after[l][k] for k in before[l]} for l in others}
             out["shared_prefix"][sl] = r
             note(f"shared prefix check L{sl}", **r)

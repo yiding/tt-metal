@@ -226,14 +226,23 @@ def main():
                 t0, g, d, s1 = timed(c, A1)
                 gen, raw, v = [t0], [t0], None
                 drafts = spec.start(g, len(A1))
-                for _ in range(a.conv_steps):
+                # until the last step accepted a draft (at most 16 more steps), so end_turn's overshoot rollback runs
+                # (DeviceOps.rollback on a folded device-accept state: the N35 served-run failure)
+                for i in range(a.conv_steps + 16):
                     p = len(A1) + len(raw) - 1
                     em, drafts = spec.step(raw[-1], drafts, p)
                     raw += [int(t) for t in em]
                     v = (p, len(em) - 1)
+                    if i + 1 >= a.conv_steps and v[1] >= 1:
+                        break
                 drop = min(2, v[1]) if v is not None else 0  # emitted < accepted (inside the last verify): the rollback
                 gen = raw[: len(raw) - drop]
+                n_rb = c.stats["rollbacks"]
                 c.end_turn(0, gen, raw, v)
+                if drop and c.stats["rollbacks"] != n_rb + 1:
+                    fail("conv: the overshoot did not roll back")
+                if not drop:
+                    fail("conv: no accepted draft in the last step: the rollback path was not reached")
                 return gen
 
             ops, c = new_cache(False)

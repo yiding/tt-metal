@@ -37,7 +37,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 from models.demos.blackhole.nc95.tt.prefix import ChainKeys, Point, lcp
-from models.demos.blackhole.nc95.tt.prefix_store import DEFAULT_BUDGET, Entry, HostStore, KVImage, Transfers, dsa_states, gdp_states
+from models.demos.blackhole.nc95.tt.prefix_store import (DEFAULT_BUDGET, Entry, HostStore, KVImage, Transfers,
+                                                         dsa_states, gdp_states, settle)
 
 KINDS = ("grid", "cont", "prompt", "turn")
 
@@ -264,7 +265,9 @@ class DeviceOps:
     def rollback(self, lane, a):
         from models.demos.blackhole.nc95.tt.gdp import GDPLayer
 
-        for s in gdp_states(self.m, self.states[lane]):
+        sts = gdp_states(self.m, self.states[lane])
+        settle(sts)  # N29: a pending folded commit is materialized first (as save_gdp / restore_gdp); snapshots stay
+        for s in sts:
             GDPLayer.commit(s, a, full=True)
         self._changed(lane)
 

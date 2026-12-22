@@ -189,3 +189,37 @@ def test_dropping_an_image_keeps_chunks_another_image_shares(how):
     assert [(list(k), list(i), lo, n) for k, i, lo, n in b.tensors.chunks] == snap
     if how != "spill_none":
         assert a.tensors is None and not a.stored  # A itself is freed (its payload reference only)
+
+
+def test_lane_mode_spill_makes_the_new_image_the_lane_base():
+    """N48 on N35's lane-mode spill: two conversations sharing a prefix alternate on one lane. Each lane-mode switch
+    spills the other history's rows to one image; that image becomes the lane's base with the mark at the shared
+    point (rows below it are kept), so the next switch shares its chunks there (FakeOps checks the lane's KV and MTP
+    rows below the mark equal the base image at every such save)."""
+    ops, c = _cache(lanes=1)
+    x = _toks(300, 60)
+    A, B = x + _toks(40, 61), x + _toks(1000, 62)
+    emA, _ = _turn(ops, c, 0, A, 4)
+    emB, dB = _turn(ops, c, 0, B, 4)
+    assert (dB.mode, dB.start) == ("lane", 256)
+    img = c.kv_base[0][0]
+    assert img.stored and img.tensors is not None and c.kv_base[0][1] <= 256  # A's rows, shared below the point
+    A1 = A + emA + _toks(30, 63)
+    _, dA = _turn(ops, c, 0, A1, 4)
+    B1 = B + emB + _toks(30, 64)
+    _turn(ops, c, 0, B1, 4)
+    A2 = A1 + _toks(20, 65)
+    _turn(ops, c, 0, A2, 4)
+    assert _base_saves(ops), "no later spill shared a base image's chunks"
+
+
+def test_failed_lane_spill_keeps_no_stale_base():
+    """a lane-mode spill whose image does not fit keeps the old base (or none): never an image that was not stored"""
+    ops, c = _cache(lanes=1, budget=13000)
+    x = _toks(300, 70)
+    A, B = x + _toks(40, 71), x + _toks(1000, 72)
+    _turn(ops, c, 0, A, 4)
+    _, dB = _turn(ops, c, 0, B, 4)
+    assert (dB.mode, dB.start) == ("lane", 256)
+    b = c.kv_base[0]
+    assert b is None or (b[0].stored and b[0].tensors is not None)

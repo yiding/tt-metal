@@ -274,8 +274,14 @@ class PrefixCache:
         if not above or not self.spill:
             return
         rows = max(e.point.h for e in above)
-        if st.spill_lane(lane, self.ops.save_kv(lane, rows), above=h):
+        # N48: the image shares the chunks below the lane's mark with the image the lane came from (if any); after it
+        # the lane's rows < h still equal the new image (they are kept), so the new image becomes the lane's base: a
+        # switch back and forth between two conversations sharing a prefix copies only the rows past it
+        base = self.kv_mark(lane)
+        kv = self.ops.save_kv(lane, rows) if base is None else self.ops.save_kv(lane, rows, base=base)
+        if st.spill_lane(lane, kv, above=h):
             self.stats["spills"] += 1
+            self.kv_base[lane] = [kv, min(int(h), int(kv.rows)) // 32 * 32]
 
     def _release_lane(self, lane: int):
         """the lane takes another history: spill its points (one KV image) or drop them"""

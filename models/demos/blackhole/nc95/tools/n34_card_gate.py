@@ -33,6 +33,51 @@ from models.demos.blackhole.nc95.tools.common import load_avg, serve_open
 from models.demos.blackhole.nc95.tt import runtime as R
 
 
+DRAFTER_ROW_TOL = 1e-2  # max |diff| allowed in the mtp_row-rewritten drafter row s-1 and the drafter output g (sim: <=2e-3)
+
+
+def grid_start_check(hcold, hcont, s, mtp_key, vcold, vcont, tol=DRAFTER_ROW_TOL):
+    """fronts, grid start s: the continuation must be the cold prefill bitwise, except that mtp_row rewrote drafter row
+    s-1 in a 32-row pass (N32 row-form dependence). Allowed: in the MTP caches (keys starting with mtp_key) a difference
+    in row s-1 only, and in the drafter output "g"; each at most tol in absolute value. Any other row of that tile, any
+    other tile, any other key, or a value above tol (or NaN) fails.
+
+    hcold / hcont: state_hash dicts (caches: per card, a tuple of per-32-row-tile hashes). vcold / vcont: values for the
+    keys that may differ: "g" -> per-card tensors; MTP keys -> per-card tensors of tile (s-1)//32 (row r of the tile =
+    cache row (s-1)//32*32 + r). Returns (bad keys, max |diff| measured in the allowed places)."""
+    bad, mx = [], 0.0
+    t_row, r_in = (s - 1) // 32, (s - 1) % 32
+    for k in sorted(hcold):
+        if hcold[k] == hcont.get(k):
+            continue
+        ds = []
+        if k == "g":
+            ds = [(a.float() - b.float()).abs().max().item() for a, b in zip(vcold[k], vcont[k])]
+        elif k.startswith(mtp_key):
+            tiles = {i for cx, cy in zip(hcold[k], hcont[k]) for i, (u, v) in enumerate(zip(cx, cy)) if u != v}
+            if not tiles <= {t_row} or k not in vcold or k not in vcont:
+                bad.append(k)
+                continue
+            other_rows_equal = True
+            for a, b in zip(vcold[k], vcont[k]):
+                keep = torch.ones(a.shape[0], dtype=torch.bool)
+                keep[r_in] = False
+                other_rows_equal &= torch.equal(a[keep], b[keep])
+                ds.append((a[r_in].float() - b[r_in].float()).abs().max().item())
+            if not other_rows_equal:
+                bad.append(k)
+                continue
+        else:
+            bad.append(k)
+            continue
+        for d in ds:
+            if d == d:
+                mx = max(mx, d)
+        if not ds or not all(d <= tol for d in ds):  # NaN fails too
+            bad.append(k)
+    return bad, mx
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--prompts", required=True)
@@ -73,6 +118,20 @@ def main():
             else:
                 r.append(hashlib.sha1(x.contiguous().view(torch.uint8).numpy().tobytes()).hexdigest()[:16])
         return r
+
+    def drafter_values(g, s, Pn):
+        """per-card values of the drafter output g and of the MTP caches' tile holding row s-1 (grid_start_check);
+        the same row layout as per_card's tile hashes"""
+        v = {"g": [ttnn.to_torch(d) for d in ttnn.get_device_tensors(g)]}
+        t_row = (s - 1) // 32
+        for nm, t in zip(("k", "v", "ik", "kvp"), dsa_tensors(dsa_states(m, st)[-1])):
+            tiles = []
+            for d in ttnn.get_device_tensors(t):
+                x = ttnn.to_torch(d)
+                x = x[..., :Pn, :].reshape(-1, x.shape[-1])
+                tiles.append(x[t_row * 32 : t_row * 32 + 32].clone())
+            v[f"dsa{len(dsa_states(m, st)) - 1}_{nm}"] = tiles
+        return v
 
     def l1s():
         v = ttnn.get_memory_view(mesh, ttnn.BufferType.L1_SMALL)
@@ -224,35 +283,26 @@ def main():
                 ttnn.synchronize_device(mesh)
                 s_c = time.time() - tb
                 grid = s % seg == 0
-                bad = []
+                bad, mx = [], None
                 if end_case:  # cache-end forms: the program-cache / L1_SMALL check below only
                     t0c, dd = None, []
                 else:
+                    mtp_key = f"dsa{len(dsa_states(m, st)) - 1}_"
                     hc = state_hash(Pn, g, t0)
+                    vc = drafter_values(g, s, Pn)  # read before cold() overwrites the state
                     t0c, gc, _ = cold(src[:Pn])
                     hcold = state_hash(Pn, gc, t0c)
                     dd = diff(hcold, hc)  # row by row (first differing row tile per cache)
-                    # a grid start runs the cold plan's passes for the target. The drafter row s-1 was rewritten here
-                    # by mtp_row (a 32-row pass, not the cold pass's form: N32 row-form dependence), so the MTP caches
-                    # may differ in that row's tile only, and the drafter output g (it attends to that row) may differ;
-                    # every other MTP tile must be bitwise (the hits scenario gates the cache path's drafter bitwise)
-                    mtp_key = f"dsa{len(dsa_states(m, st)) - 1}_"
-                    for k in sorted(hcold):
-                        if hcold[k] == hc.get(k) or k == "g":
-                            continue
-                        if k.startswith(mtp_key):
-                            tiles = {i for cx, cy in zip(hcold[k], hc[k]) for i, (u, v) in enumerate(zip(cx, cy)) if u != v}
-                            if tiles <= {(s - 1) // 32}:
-                                continue
-                        bad.append(k)
-                if grid and bad:
-                    fail(f"fronts: grid start {s} not bitwise to cold: {bad[:6]}")
-                r = {"start": s, "front": s % 32, "P": Pn, "grid": grid, "end": end_case,
+                    if grid:
+                        bad, mx = grid_start_check(hcold, hc, s, mtp_key, drafter_values(gc, s, Pn), vc)
+                r = {"start": s, "front": s % 32, "P": Pn, "grid": grid, "end": end_case, "drafter_row_maxdiff": mx,
                      "t0_equal": None if end_case else t0 == t0c, "diff": dd[:12],
                      "cont_s": round(s_c, 3),
                      "entries": int(mesh.num_program_cache_entries()), "l1_small": l1s()}
                 out["fronts"].append(r)
                 print("fronts", json.dumps(r), flush=True)
+                if grid and bad:
+                    fail(f"fronts: grid start {s} not bitwise to cold (drafter row max |diff| {mx}): {bad[:6]}")
             out["fronts_end"] = {"entries": int(mesh.num_program_cache_entries()), "l1_small": l1s()}
             if out["fronts_end"] != out["fronts_start"]:
                 fail("fronts: program cache / L1_SMALL changed")

@@ -50,6 +50,7 @@ def main() -> int:
     ap.add_argument("--src", default="ctx262k")
     ap.add_argument("--max-ctx", type=int, default=262144)
     ap.add_argument("--seg", type=int, default=None)
+    ap.add_argument("--skip-sweep", action="store_true")
     ap.add_argument("--sweep", nargs="*", type=int, default=[], help="P then starts")
     ap.add_argument("--decode-from", type=int, default=None)
     ap.add_argument("--dist", type=int, default=None, help="Q: teacher-forced rows up to Q")
@@ -89,7 +90,7 @@ def main() -> int:
             ttnn.synchronize_device(mesh)
             return got[-1]
 
-        if a.sweep:
+        if a.sweep and not a.skip_sweep:
             P, starts = a.sweep[0], a.sweep[1:]
             routes = {}
             tb = time.time()
@@ -122,39 +123,47 @@ def main() -> int:
                 print("vs cold", k, json.dumps({x: v[x] for x in ("kl_cold_cont", "dlogit_cold_top1", "max_abs_dlogit")}), flush=True)
 
         if a.dist:
+            # through prefill itself (its memory steps: N33 frees / embedding release); forward_x is wrapped to copy
+            # the readout rows >= R0 to the host; logits are a host step (tools/lg1_dist_logits.py, CPU head)
             Q, R0 = a.dist, a.dist_from
-            m.release_traces()  # forward_x runs prefill programs: no captured trace may be alive (as prefill)
-            arms = {}
-            for s in [0, *a.dist_starts]:
-                tb = time.time()
-                m.reset_state(st)
-                bounds = [0, s, Q] if s else [0, Q]
-                lgs = []
-                for s0, e0 in zip(bounds, bounds[1:]):
-                    for a0, f, nr, F in M.plan_continue(e0, s0, seg, m.cache_rows()):
-                        rows = [M.PAD_TOKEN] * f + src[a0 + f : a0 + f + nr] + [M.PAD_TOKEN] * (F - f - nr)
-                        h = m.forward_x(m.embed(rows), st, m.pass_pos(a0, f + nr, F, seg, f), own_x=True)
-                        st["pos"] = a0 + f + nr
-                        m.masks.clear()
-                        lo, hi = max(a0 + f, R0), a0 + f + nr  # positions kept: [R0, Q)
-                        if hi > lo:
-                            lgs.append(m.logits(h)[lo - a0 : hi - a0].clone())
-                        ttnn.deallocate(h)
-                ttnn.synchronize_device(mesh)
-                arms["cold" if s == 0 else f"s{s}"] = torch.cat(lgs)
-                print("dist arm", s, tuple(arms["cold" if s == 0 else f"s{s}"].shape), f"{time.time() - tb:.1f} s", flush=True)
-            names = list(arms)
-            n = min(v.shape[0] for v in arms.values())
-            res = {"rows": n, "first_pos": R0, "pairs": {}}
-            for i, x in enumerate(names):
-                for y in names[i + 1:]:
-                    A, B = arms[x][:n], arms[y][:n]
-                    k = kl_rows(A, B)
-                    res["pairs"][f"{x}||{y}"] = {"kl": summ(k), "top1_agree": float((A.argmax(-1) == B.argmax(-1)).double().mean()),
-                                                 "bitwise_rows": int((A == B).all(-1).sum())}
-                    print("dist", x, y, json.dumps(res["pairs"][f"{x}||{y}"]), flush=True)
-            out["dist"] = res
-            torch.save({k: v.to(torch.bfloat16) for k, v in arms.items()}, a.out.replace(".json", "_dist_logits_bf16.pt"))
+            fx = M.NC95Device.forward_x
+            cap = {"on": False, "rows": {}}
+
+            def fwd(self, x, st_, pos, *args, **kw):
+                h = fx(self, x, st_, pos, *args, **kw)
+                if not cap["on"] or not hasattr(pos, "nreal"):  # prefill passes only (PrefillPos)
+                    return h
+                a0, f, n = int(pos), int(pos.front), int(pos.nreal)  # real rows f..n-1 = positions a0+f..a0+n-1
+                lo, hi = max(a0 + f, R0), a0 + n
+                if hi > lo:
+                    hh = R.to_host(h, mesh).reshape(int(tuple(h.shape)[-2]), -1)  # as tools/n3_tf.py
+                    for p in range(lo, hi):
+                        cap["rows"][p] = hh[p - a0].clone()
+                return h
+
+            M.NC95Device.forward_x = fwd
+            hid = {}
+            try:
+                for s in [0, *a.dist_starts]:
+                    tb = time.time()
+                    m.reset_state(st)
+                    if s > 0:
+                        m.prefill(src[:s], st, seg=seg, mtp=True)
+                        m.mtp_row(st, s - 1, src[s], st["h_last"], seg=seg)
+                    cap["on"], cap["rows"] = True, {}
+                    t0 = m.prefill(src[:Q], st, seg=seg, mtp=True)[0]
+                    cap["on"] = False
+                    ttnn.synchronize_device(mesh)
+                    rows = sorted(cap["rows"])
+                    assert rows == list(range(R0, Q)), (rows[:3], rows[-3:], len(rows))
+                    name = "cold" if s == 0 else f"s{s}"
+                    hid[name] = torch.stack([cap["rows"][p] for p in rows])
+                    out["dist"][name] = {"t0": int(t0), "rows": len(rows), "s": round(time.time() - tb, 1)}
+                    print("dist arm", name, tuple(hid[name].shape), f"{time.time() - tb:.1f} s", flush=True)
+            finally:
+                M.NC95Device.forward_x = fx
+            out["dist"]["first_pos"], out["dist"]["Q"] = R0, Q
+            torch.save(hid, a.out.replace(".json", "_dist_hidden.pt"))
     except Exception as e:  # noqa: BLE001
         import traceback
 

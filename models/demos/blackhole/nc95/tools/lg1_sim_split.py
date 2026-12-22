@@ -49,15 +49,23 @@ def main():
 
         ttnn.experimental.topk_large_indices = host_topk(ttnn, mesh)
     rec, cur = [], {}
-    orig_block, orig_fwd = M.NC95Device._fused_block, M.NC95Device._forward_fused_resid
+    orig_block, orig_fused, orig_fwd = M.NC95Device.block, M.NC95Device._fused_block, M.NC95Device.forward_x
 
-    def blk(self, bi, S, outs, st, pos, *args, **kw):
+    def note(bi, pos, rows):
         cur["pos"], cur["bi"] = int(pos), bi
-        cur["n"] = int(getattr(pos, "nreal", 0)) or int(tuple(S.shape)[-2])
-        return orig_block(self, bi, S, outs, st, pos, *args, **kw)
+        cur["n"] = int(getattr(pos, "nreal", 0)) or rows
 
-    def fwd(self, S, st, pos, *args, **kw):
-        h = orig_fwd(self, S, st, pos, *args, **kw)
+    def blk(self, bi, S, st, pos, *args, **kw):  # a block subset runs block() (no fused resid)
+        note(bi, pos, int(tuple(S.shape)[-2]))
+        return orig_block(self, bi, S, st, pos, *args, **kw)
+
+    def fblk(self, bi, S, outs, st, pos, *args, **kw):
+        note(bi, pos, int(tuple(S.shape)[-2]))
+        return orig_fused(self, bi, S, outs, st, pos, *args, **kw)
+
+    def fwd(self, x, st, pos, *args, **kw):
+        note(None, pos, int(tuple(x.shape)[-2]))
+        h = orig_fwd(self, x, st, pos, *args, **kw)
         rec.append(("out", None, int(pos), cur["n"], torch.stack(R.card_tensors(h))))
         return h
 
@@ -76,7 +84,7 @@ def main():
         def __setattr__(self, k, v):
             setattr(self._m, k, v)
 
-    M.NC95Device._fused_block, M.NC95Device._forward_fused_resid = blk, fwd
+    M.NC95Device.block, M.NC95Device._fused_block, M.NC95Device.forward_x = blk, fblk, fwd
     t_start = time.time()
     try:
         m = M.NC95Device(mesh, max_ctx=a.max_ctx, blocks=a.blocks, load_mtp=False, load_head=True)

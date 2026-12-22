@@ -25,7 +25,7 @@ import pytest
 import torch
 
 from models.demos.blackhole.nc95.tools import nc95_vllm_core as core
-from models.demos.blackhole.nc95.tt.sampling import GREEDY
+from models.demos.blackhole.nc95.tt.sampling import GREEDY, SamplingParams
 
 V = 64  # the fake vocabulary
 K = 2
@@ -796,3 +796,50 @@ def test_lane_request_units():
         req.sync(12, 5)  # a commit moving back
     with pytest.raises(core.NC95VLLMError):
         req.sync(77, 6)  # not the device's token
+
+
+# ------------------------------------------------------------------------------------------------ fp32 parameters (V6)
+def _fp32(v):
+    return float(torch.tensor([v], dtype=torch.float32).item())
+
+
+def test_the_plugins_fp32_parameters_come_back_as_the_clients_decimals():
+    """q38fn test_no_device_the_plugins_fp32_parameters_come_back_as_the_clients_decimals"""
+    assert _fp32(0.7) != 0.7 and core.fp32_decimal(_fp32(0.7)) == 0.7
+    for value in (0.95, 0.6, 1.0, 0.123, 1.5, 0.0, 0.005, 0.05, 0.1, 0.8):
+        assert core.fp32_decimal(_fp32(value)) == value
+
+
+TEMPS = (0.05, 0.1, 0.3, 0.5, 0.6, 0.7, 0.75, 0.8, 0.9, 0.95, 1.0, 1.1, 1.3, 1.5, 2.0)
+MIN_PS = (0.0, 0.001, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5)
+
+
+def _plugin_row(temperature, min_p, top_p=1.0, top_k=V):
+    """one row as the plugin hands it over: fp32 tensors (TTMinPSamplingParams from the input batch's tensors)"""
+    f = lambda v: torch.tensor([v], dtype=torch.float32)  # noqa: E731
+    return SimpleNamespace(temperature=f(temperature), top_k=torch.tensor([top_k]), top_p=f(top_p),
+                           presence_penalty=f(0.0), frequency_penalty=f(0.0), repetition_penalty=f(1.0),
+                           seed=torch.tensor([-1]), enable_log_probs=torch.tensor([False]), min_p=f(min_p))
+
+
+@pytest.mark.parametrize("temperature", TEMPS)
+def test_device_constants_from_vllm_equal_the_benchs(temperature):
+    """the device words (c, Yth, dmax) of a vLLM row equal the bench's SamplingParams(the client's decimals) over the
+    grid, including T 0.6 / 0.7 / 0.8 and min_p 0.05 / 0.1 where the raw fp32 values give other constants"""
+    for min_p in MIN_PS:
+        got = core.row_sampling(_plugin_row(temperature, min_p), 0, 7, V)
+        bench = SamplingParams(temperature=temperature, top_p=1.0, min_p=min_p, top_k=0, seed=7)
+        assert got.kind == "device" and got.params == bench, (temperature, min_p, got.params)
+        assert got.params.words() == bench.words()
+    for top_p in (0.9, 0.95):  # the host fallback's parameters too
+        got = core.row_sampling(_plugin_row(temperature, 0.05, top_p=top_p), 0, 7, V)
+        assert got.kind == "model_host"
+        assert got.params == SamplingParams(temperature=temperature, top_p=top_p, min_p=0.05, top_k=0, seed=7)
+
+
+def test_raw_fp32_values_would_differ():
+    """the case the mapping exists for (inventory V6): the raw fp32 temperature / min_p give other device constants"""
+    for t, mp in ((0.7, 0.005), (0.6, 0.005), (0.8, 0.005), (1.0, 0.1), (1.0, 0.05)):
+        raw = SamplingParams(temperature=_fp32(t), min_p=_fp32(mp), seed=7)
+        bench = SamplingParams(temperature=t, min_p=mp, seed=7)
+        assert raw.words() != bench.words(), (t, mp)

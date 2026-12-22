@@ -226,6 +226,17 @@ def row_seed(sampling_params: Any, row: int) -> int | None:
     return int(seed) & ((1 << 64) - 1)
 
 
+def fp32_decimal(value: Any) -> float:
+    """The shortest decimal that rounds to ``value`` in fp32 (q38fn tools/qwen38_vllm.fp32_decimal). The plugin keeps
+    the sampling parameters in fp32 tensors, so a request's temperature 0.7 reaches the adapter as 0.699999988...;
+    the bench (tools/n23_bench) and every other caller build SamplingParams from the decimal the client sent, and the
+    device constants (c, Yth) are integers of those decimals. Every decimal with at most 7 significant digits comes
+    back unchanged."""
+    import numpy
+
+    return float(str(numpy.float32(float(value))))
+
+
 def row_sampling(sampling_params: Any, row: int, seed: int, vocab: int = VOCAB) -> RowSampling:
     """The plugin's TTMinPSamplingParams row -> how the model serves it (min_p per row: device_min_p).
     sampling_params None: a host-sampled step."""
@@ -242,13 +253,13 @@ def row_sampling(sampling_params: Any, row: int, seed: int, vocab: int = VOCAB) 
     logprobs = _cell(getattr(sampling_params, "enable_log_probs", None), row, False)
     if logprobs:
         raise NC95VLLMError(f"row {row}: a device-routed row asks for logprobs (the plugin's routing changed)")
-    temperature = float(_cell(sampling_params.temperature, row, 0.0))
+    temperature = fp32_decimal(_cell(sampling_params.temperature, row, 0.0))
     top_k = int(_cell(sampling_params.top_k, row, 0))
-    top_p = float(_cell(sampling_params.top_p, row, 1.0))
+    top_p = fp32_decimal(_cell(sampling_params.top_p, row, 1.0))
     if not hasattr(sampling_params, "min_p"):
         raise NC95VLLMError("device-routed rows without min_p: the class declares device_min_p, so the plugin must "
                             "hand over TTMinPSamplingParams (plugin older than q38fn/nc95-plugin's min_p change?)")
-    min_p = float(_cell(sampling_params.min_p, row, 0.0))
+    min_p = fp32_decimal(_cell(sampling_params.min_p, row, 0.0))
     if top_k <= 0 or top_k >= vocab:
         top_k = 0
     if temperature <= 0.0 or top_k == 1:

@@ -75,20 +75,24 @@ grammars without free whitespace, so a request cannot loop on blanks.
 - **With MTP** a structured request keeps its drafts: vLLM cuts them to the prefix its grammar accepts, the lanes verify
   them, and vLLM's accept walk samples every column under the grammar's mask (a `logits` verify). At
   `--max-num-seqs 1` with MTP structured outputs are refused.
-- **With thinking on**, nothing is constrained before the end of the reasoning. vLLM's qwen3 parser also ends it at a
+- **With thinking on**, nothing is constrained before the end of the reasoning, and until then a structured request runs
+  at the speed of a plain one: the device samples it, and the step in which the reasoning can end, and every one after
+  it, takes the host walk (needs vllm-tt-plugin with the reasoning rule, SPEC_DECODE_CONTRACT.md "A request that is
+  still reasoning"). Only the early next pass stays off beside it (1-2 ms a pass). vLLM's qwen3 parser also ends it at a
   `<tool_call>` token, so a model that quotes one while thinking gets its grammar from there.
 - **Put the schema in the prompt too.** The mask guarantees the syntax only; a model that does not know the schema can
   fill a legal string with anything until `max_tokens`.
 - **Refused** with MTP at `--max-num-seqs` > 1: `bad_words`, `allowed_token_ids`, `min_tokens`.
-- **Cost.** A step with a structured request runs on vLLM's host walk for every request in it. Sampled, 7k-token code
+- **Cost.** A step with a request in its constrained part runs on vLLM's host walk for every request in it. Sampled, 7k-token code
   prompts, decode only (TP2, the launch above, note `2026-12-21 - q38fn so1 structured outputs with mtp`):
 
   | live requests | MTP 4: ms per pass, tok/s each | MTP off: ms per step, tok/s each |
   |---|---|---|
   | one plain | 34, 79 | 23, 43 |
-  | one structured (thinking / JSON) | 50, 60 / 52, 51 | 44, 23 / 43, 24 |
+  | one structured (thinking / JSON) | 35, 88 / 52, 51 | - / 43, 24 |
   | two plain | 46, 63 | 29, 34 |
-  | two structured (thinking / JSON) | 61, 49 / 66, 43 | 53, 19 / 53, 19 |
+  | two structured (thinking / JSON) | 47, 69 / 66, 43 | - / 53, 19 |
+  | structured thinking + plain | 49, 64 | - |
   | structured JSON + plain | 64, 41 | 54, 19 |
 
 A chat text that quotes `<|image_pad|>` or `<|video_pad|>` (source code about this model family) is refused with a 400:

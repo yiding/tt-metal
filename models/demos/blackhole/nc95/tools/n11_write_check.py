@@ -10,6 +10,7 @@ GDPLayer.commit's slice + copy), bitwise, on random data, one device; optional t
 
 import argparse
 import json
+import sys
 import time
 
 import torch
@@ -132,7 +133,8 @@ def main():
     print("ALL PASS" if ok else "FAIL", flush=True)
     if a.out:
         json.dump(res, open(a.out, "w"), indent=1)
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

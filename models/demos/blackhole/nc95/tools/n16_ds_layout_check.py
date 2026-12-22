@@ -10,6 +10,7 @@ buffer_address + ((e * KT + kt) * (NT / 8) + n % (NT / 8)) * 576, bit-identical 
 
 import argparse
 import random
+import sys
 
 import torch
 
@@ -62,7 +63,8 @@ def main():
     finally:
         R.close_mesh(mesh)
     print("PASS" if ok else "FAIL")
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

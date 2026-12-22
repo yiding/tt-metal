@@ -13,6 +13,7 @@ host table rows; the allocator's free bytes must come back to the start value af
 
 import argparse
 import json
+import sys
 import time
 
 import torch
@@ -99,7 +100,8 @@ def main():
         if a.out:
             json.dump(res, open(a.out, "w"), indent=1)
         R.close_mesh(mesh)
+    return 0 if res.get("ok") else 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

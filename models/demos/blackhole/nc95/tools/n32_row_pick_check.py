@@ -8,6 +8,7 @@ random data incl. denormal-range / large values), and one program serves every r
 """
 
 import json
+import sys
 
 import torch
 
@@ -42,7 +43,8 @@ def main():
     finally:
         R.close_mesh(mesh)
     print("ALL OK" if ok else "FAIL")
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

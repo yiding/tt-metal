@@ -9,6 +9,7 @@ fp64 reference, on bf16 rows (the DSA indexer's inputs: D 3072 and 128); optiona
 
 import argparse
 import json
+import sys
 import time
 
 import torch
@@ -82,7 +83,8 @@ def main():
     print("PASS (<= 1 bf16 ulp vs composed)" if ok else "FAIL", flush=True)
     if a.out:
         json.dump(res, open(a.out, "w"), indent=1)
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

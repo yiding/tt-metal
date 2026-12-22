@@ -9,6 +9,7 @@ bit-identical to the interleaved source tiles, for several unit shapes. One devi
 
 import argparse
 import random
+import sys
 
 import torch
 
@@ -57,7 +58,8 @@ def main():
     finally:
         R.close_mesh(mesh)
     print("PASS" if ok else "FAIL")
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

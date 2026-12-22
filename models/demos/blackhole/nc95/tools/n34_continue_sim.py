@@ -16,6 +16,7 @@ against the cold prefill of the same prompt, on a block subset with the MTP draf
 
 import argparse
 import json
+import sys
 import time
 
 import torch
@@ -123,7 +124,8 @@ def main():
         json.dump(out, open(a.out, "w"), indent=1)
         R.close_mesh(mesh)
     print("ALL OK" if ok_all else "FAIL", flush=True)
+    return 0 if ok_all else 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

@@ -20,6 +20,7 @@ difference); the next conv window must be bitwise equal (a copy of inputs); fron
 
 import argparse
 import json
+import sys
 import time
 
 import torch
@@ -131,7 +132,8 @@ def main():
     print("ALL OK" if ok_all else "FAIL", flush=True)
     if a.out:
         json.dump(res, open(a.out, "w"), indent=1)
+    return 0 if ok_all else 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

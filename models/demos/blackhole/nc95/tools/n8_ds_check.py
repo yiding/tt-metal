@@ -10,6 +10,7 @@ prefill rows (interleaved copy). One device; simulator or card.
 
 import argparse
 import json
+import sys
 
 import torch
 
@@ -64,7 +65,8 @@ def main():
     finally:
         R.close_mesh(mesh)
     print("PASS" if ok else "FAIL")
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

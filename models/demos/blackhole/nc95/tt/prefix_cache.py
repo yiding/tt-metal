@@ -105,6 +105,7 @@ class PrefixCache:
         last_decision before any device work (the caller's view when this raises)."""
         tokens = [int(t) for t in tokens]
         P = len(tokens)
+        self.last_decision = None  # a raise before the decision must not show the previous request's
         d = Decision("cold", 0) if cold else self.decide(lane, tokens, mtp)
         self.last_decision = d
         ops, store = self.ops, self.store
@@ -182,6 +183,26 @@ class PrefixCache:
         """the lane's state is changed by someone else (e.g. a prefill without the cache): drop what it holds"""
         self.store.drop_lane(lane)
         self.lanes[lane] = None
+
+    def drop_failed(self, lane: int, d: Decision) -> bool:
+        """N35: a prefill on `lane` from decision `d` raised. The lane's history and points go (forget), and so does
+        the stored point it started from: left in place, every later request sharing that prefix would pick it again,
+        fail and go cold. Returns whether that point was dropped.
+        - host: the point is a host image entry (where "host"): dropped (its image goes when no other point shares it;
+          the image's other points stay).
+        - lane: the point is this lane's own (where "lane:<lane>"): forget drops it with the lane's other points.
+        - own: no stored point (the lane's live rows): forget drops the lane's points.
+        A point that holds another lane's live rows (where "lane:<other>") is never dropped: lookups from this lane
+        cannot reach it (HostStore._reachable), so it cannot be `d.entry`; checked anyway."""
+        dropped = False
+        e = d.entry
+        if e is not None and e.point.where in ("host", f"lane:{lane}"):
+            k = next((k for k, v in self.store.entries.items() if v is e), None)
+            if k is not None and e.pins == 0:
+                self.store._drop(k)
+                dropped = True
+        self.forget(lane)
+        return dropped
 
     # ---------------------------------------------------------------------------------------------- internals
     def _save(self, lane, keys: ChainKeys, h: int, kind: str, drafter_token, hidden: bool = False):

@@ -107,3 +107,72 @@ def test_a_failing_retry_propagates():
     with pytest.raises(RuntimeError, match="forbidden"):
         be._prefill(0, p0 + _toks(100, 9), True, None)
     assert be.stats["prefill_retries"] == 1
+
+
+def _key_of(cache, entry):
+    return next((k for k, e in cache.store.entries.items() if e is entry), None)
+
+
+def test_failed_host_point_is_dropped_so_a_shared_prefix_does_not_fail_again():
+    """multi-agent case: a stored host point that failed is not picked again by the next request sharing the prefix;
+    the image's other points stay"""
+    ops, cache, be = _backend()
+    a, b = _toks(600, 21), _toks(300, 22)
+    be._prefill(0, a, True, None)
+    be._prefill(0, b, True, None)  # a's points (grid 128..512, prompt 600) spilled to one host image
+    d = cache.decide(0, a + _toks(40, 23), True)
+    assert (d.mode, d.start) == ("host", 600)
+    failed, image = d.entry, d.entry.kv
+    ops.fail = 1
+    be._prefill(0, a + _toks(40, 23), True, None)
+    assert be.stats["prefill_retries"] == 1 and be.last_prefix["mode"] == "cold"
+    assert _key_of(cache, failed) is None, "the failed host point is still stored"
+    rest = [e for e in cache.store.entries.values() if e.kv is image]
+    assert sorted(e.point.h for e in rest) == [128, 256, 384, 512] and image.stored and image.refs == 4
+    d1 = cache.decide(1, a + _toks(10, 24), True)  # the next request sharing a's prefix, on the other lane
+    assert d1.entry is not failed and (d1.mode, d1.start) == ("host", 512)
+
+
+def test_failed_lane_point_is_dropped_and_the_other_lanes_points_stay():
+    ops, cache, be = _backend()
+    a = _toks(600, 25)
+    be._prefill(0, a, True, None)
+    be._prefill(1, _toks(400, 26), True, None)
+    ops.decode(1, [7, 8])
+    other = _other_lane(ops, cache, 1)
+    b = a[:300] + _toks(500, 27)
+    d = cache.decide(0, b, True)
+    assert (d.mode, d.start) == ("lane", 256)
+    failed = d.entry
+    ops.fail = 1
+    t0, _ = be._prefill(0, b, True, None)
+    assert be.stats["prefill_retries"] == 1 and be.last_prefix["mode"] == "cold"
+    assert all(e is not failed for e in cache.store.entries.values()), "the failed lane point is still stored"
+    assert _other_lane(ops, cache, 1) == other  # lane 1's state and points untouched
+    assert t0 == FakeOps(1).prefill(0, b, True, None, None)[0]
+
+
+def test_drop_failed_never_drops_another_lanes_live_point():
+    ops, cache, be = _backend()
+    be._prefill(1, _toks(300, 28), True, None)
+    e1 = next(e for e in cache.store.entries.values() if e.point.where == "lane:1")
+    assert cache.drop_failed(0, PC.Decision("lane", e1.point.h, e1)) is False
+    assert _key_of(cache, e1) is not None and cache.lanes[1] is not None
+
+
+def test_a_raise_before_the_decision_is_not_retried_on_the_previous_decision(monkeypatch):
+    """last_decision is cleared first: a raise in decide() must not be seen as a failed cached prefill of the
+    previous request's decision (here an own continuation, which the backend would retry)"""
+    ops, cache, be = _backend()
+    p0 = _toks(300, 29)
+    be._prefill(0, p0, True, None)
+    be._prefill(0, p0 + _toks(50, 30), True, None)
+    assert cache.last_decision.mode == "own" and cache.last_decision.start == 300
+
+    def boom(*a, **k):
+        raise RuntimeError("decide failed")
+
+    monkeypatch.setattr(cache, "decide", boom)
+    with pytest.raises(RuntimeError, match="decide failed"):
+        be._prefill(0, p0 + _toks(90, 31), True, None)
+    assert cache.last_decision is None and be.stats["prefill_retries"] == 0

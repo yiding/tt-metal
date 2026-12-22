@@ -188,7 +188,8 @@ class NC95DeviceBackend:
     def _retry_cold(self, lane, prompt, d, e):
         """N35: a prefill from a cached prefix (own / lane / host) raised. Logged (start, front, pass forms, mode) and
         counted (the serve gates FAIL on any), the failed pass's tensors released, the lane's history and points
-        dropped and its state reset; the caller then prefills the prompt cold. The other lane is not touched."""
+        dropped together with the stored point the pass started from (PrefixCache.drop_failed: a shared prefix would
+        pick it again), and the lane's state reset; the caller then prefills the prompt cold. The other lane is not touched."""
         from models.demos.blackhole.nc95.tt.model import release_failed_pass
 
         P = len(prompt)
@@ -200,10 +201,11 @@ class NC95DeviceBackend:
             forms = None
         release_failed_pass(e, getattr(self.m, "masks", None))
         self.stats["prefill_retries"] += 1
+        dropped = self.cache.drop_failed(lane, d)  # the lane's points and the stored point that failed
         logger.error("nc95 prefix cache: lane %d prefill from a cached prefix failed (mode %s, start %d, front %d, P %d, "
-                     "pass forms %s: %s: %s); prefill retried cold, the lane's points are dropped", lane, d.mode,
-                     d.start, d.start % 32, P, forms, type(e).__name__, str(e)[:300])
-        self.cache.forget(lane)
+                     "pass forms %s: %s: %s); prefill retried cold, the lane's points are dropped%s", lane, d.mode,
+                     d.start, d.start % 32, P, forms, type(e).__name__, str(e)[:300],
+                     " and the failed point" if dropped else "")
         self.cache.ops.reset(lane)
         self._state_changed(lane)
 

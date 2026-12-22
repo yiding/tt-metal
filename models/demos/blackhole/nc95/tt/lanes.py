@@ -659,10 +659,17 @@ class LaneDriver:
             prefix_cache.ops.on_change = self._state_changed
 
     def _state_changed(self, lane):
-        """a lane's state was rewritten outside the decoders: their device-side next-step inputs are stale"""
+        """a lane's state was rewritten outside the decoders (N34 prefix cache: restore, rollback, reset, prefill): their
+        device-side next-step inputs are stale, and so are the lane's shared draft laws (N45b): laws noted for another
+        history must never be kept (`keep` matches drafts / params / position only), so the lane's record is dropped
+        and its next sampled step takes the drafts as point masses (as after start())."""
         for d in (self.multi, self.one[lane]):
             if getattr(d, "_dev_next", None) is not None:
                 d._dev_next = None
+        laws = getattr(self, "laws", None)
+        if laws is not None:
+            laws.own[lane] = None
+            laws.writer[lane] = None
 
     def _admit(self, lane, req):
         m, st = self.m, self.states[lane]

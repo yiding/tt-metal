@@ -387,7 +387,10 @@ class NC95Device:
         served = getattr(self, "serving", None)  # N32: open_serving warmed the passes of one segment size
         assert served is None or seg == served["seg"], ("prefill segment differs from the served one", seg, served["seg"])
         self.release_traces()  # prefill runs programs for new shapes: no captured trace may be alive (decode.py)
-        if not self._prefill_evicts(P, seg):
+        # N34: a continuation's passes are its plan's (the first one up to the next grid point): size the eviction
+        # decision by its largest form, not min(P, seg) (a short follow-up on a long conversation keeps the table)
+        rows = max(F for _, _, _, F in plan_continue(P, st["pos"], seg, self.cache_rows()))
+        if not self._prefill_evicts(P, seg, rows):
             return self._prefill_fixed(tokens, st, seg, mtp, params, hook)
         emb, blk = self.emb_dev, None
         emb.release()
@@ -432,8 +435,9 @@ class NC95Device:
             self.evict_log.append(rec)
             print(f"nc95: embedding evict {rec}", flush=True)
 
-    def _prefill_evicts(self, P: int, seg: int) -> bool:
-        """(N33) release the device table for this prefill iff the prompt's own worst-case need (rows min(P, seg)) is
+    def _prefill_evicts(self, P: int, seg: int, rows: int | None = None) -> bool:
+        """(N33) release the device table for this prefill iff the prompt's own worst-case need (rows: the largest pass
+        form of the prefill, N34; default min(P, seg), a cold prefill's) is
         over the largest free block with the table resident (fixed segment), or (NC95_PREFILL_SEG=auto) over the
         resident budget while releasing raises the budget (both from _budgets)."""
         emb = getattr(self, "emb_dev", None)
@@ -447,8 +451,8 @@ class NC95Device:
             # a prefill runs with the table resident only when its estimated peak fits in the largest free block with
             # the table resident. Not the budget gain of the auto rule below: the table's hole need not border the
             # largest block (qD 262k: gain 0 -> no eviction -> OOM in the first pass), yet the pass uses both.
-            return prefill_need_mb(min(P, seg)) > rb / PREFILL_SEG_FRAC
-        return eb > rb and prefill_need_mb(min(P, seg), P) > rb
+            return prefill_need_mb(min(P, seg) if rows is None else rows) > rb / PREFILL_SEG_FRAC
+        return eb > rb and prefill_need_mb(min(P, seg) if rows is None else rows, P) > rb
 
     def _budgets(self):
         """(N33) (resident, released) prefill budgets in MB: PREFILL_SEG_FRAC x the largest free DRAM block with the

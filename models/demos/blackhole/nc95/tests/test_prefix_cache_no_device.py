@@ -277,3 +277,33 @@ def test_random_chat_workload_keeps_invariants(seed):
             convs[i] = conv
     s = c.stats
     assert s["prefills"] == 40 and s["reused"] > 0, s
+
+
+def test_state_change_drops_the_lanes_shared_draft_laws():
+    """N45b x N34: a restore / rollback / reset / prefill through the cache rewrites a lane's state, so the lane's shared
+    draft laws (noted for the old history's drafts at a verify position) must not survive: an identical (drafts,
+    params, position) on the new history would otherwise `keep` another history's laws. LaneDriver._state_changed (the
+    DeviceOps change hook) drops the lane's record; the other lane's stays."""
+    from types import SimpleNamespace
+
+    from models.demos.blackhole.nc95.tt.fused.samp_ctl import SampCtl
+    from models.demos.blackhole.nc95.tt.lanes import LaneDriver
+
+    params = object()
+    laws = SimpleNamespace(own=[((5, 6), params, 900), ((7, 8), params, 1200)], writer=[11, 22])
+    drv = LaneDriver.__new__(LaneDriver)
+    drv.laws = laws
+    drv.multi = SimpleNamespace(_dev_next=(1, (7, 8), 1200))
+    drv.one = [SimpleNamespace(_dev_next=None), SimpleNamespace(_dev_next=(1, (7, 8), 1200))]
+    sc = SampCtl.__new__(SampCtl)
+    sc.laws, sc.lane0 = laws, 1
+    assert sc.keep(0, [7, 8], params, 1200)
+    drv._state_changed(1)
+    assert not sc.keep(0, [7, 8], params, 1200) and laws.writer[1] is None
+    assert laws.own[0] == ((5, 6), params, 900) and laws.writer[0] == 11
+    assert drv.multi._dev_next is None and drv.one[1]._dev_next is None
+    ops = PC.DeviceOps.__new__(PC.DeviceOps)  # the hook LaneDriver installs runs on every state change
+    ops.on_change = drv._state_changed
+    laws.own[1] = ((7, 8), params, 1200)
+    ops._changed(1)
+    assert laws.own[1] is None

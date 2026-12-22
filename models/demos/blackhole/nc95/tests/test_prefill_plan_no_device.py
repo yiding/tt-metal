@@ -219,3 +219,20 @@ def test_cold_plan_is_unchanged_but_for_the_32_form() -> None:
         assert forms[0] == 32
         for P in lengths(max_ctx, seg, 100):
             assert M.plan_prefill(P, seg, room) == n32(P, seg, room, forms), P
+
+
+@pytest.mark.parametrize("start,P,evicts", [(100000, 100300, False), (100000, 108000, False), (100000, 115000, True), (0, 300, False), (0, 9000, True)])
+def test_continuation_eviction_uses_its_largest_pass(monkeypatch, start, P, evicts):
+    """(N34 on N33's fixed segment) prefill() sizes the eviction by the largest form of its plan from st["pos"]: a
+    300-token follow-up on a 100k conversation runs one small pass and keeps the table (min(P, seg) = 8192 would
+    evict and re-upload it, and drop the decode traces, every turn); a continuation that reaches a full pass evicts as
+    a cold prefill does. qD 262k budget (887.5 MB largest free block with the table resident)."""
+    monkeypatch.setattr(M, "EMB_EVICT", True)
+    monkeypatch.setattr(M, "EMB_EVICT_FORCE", False)
+    monkeypatch.setattr(M, "PREFILL_SEG_AUTO", False)
+    m = M.NC95Device.__new__(M.NC95Device)
+    m.emb_dev = SimpleNamespace(resident=True)
+    m._budget_mb = (M.PREFILL_SEG_FRAC * 887.5, M.PREFILL_SEG_FRAC * 887.5)
+    rows = max(F for _, _, _, F in M.plan_continue(P, start, 8192, 262144))
+    assert m._prefill_evicts(P, 8192, rows) is evicts
+    assert m._prefill_evicts(P, 8192) is True or P <= 8192  # the cold rule (min(P, seg)) for comparison

@@ -35,6 +35,7 @@ def main():
     ap.add_argument("--kvp", type=int, nargs="+", default=[1, 0])
     ap.add_argument("--hq", type=int, default=8)
     ap.add_argument("--out", required=True)
+    ap.add_argument("--select", type=int, default=2, help="dsa.PREFILL_SELECT (1: dense first segment, debug)")
     a = ap.parse_args()
     mesh = R.open_mesh(1)
     import ttnn
@@ -86,7 +87,7 @@ def main():
     def attend(st, xq, pos, T):
         q, qi = proj(xq, W_q), proj(xq, W_qi)
         wts = up(torch.full((1, 1, T, 4), 0.05), ttnn.float32)
-        if pos + T > lay.topk:
+        if pos + T > lay.topk or a.select >= 2:  # SELECT=2 (default since N33): every prefill row selects
             return lay.prefill_select(q, qi, wts, st, pos)
         Sp = D.dense_cont_keys(st, lay.topk) if pos > 0 else D.prefill_keys(pos + T, S)
         outs = []
@@ -98,7 +99,7 @@ def main():
         return outs[0] if len(outs) == 1 else ttnn.concat(outs, dim=2)
 
     try:
-        D.PREFILL_SELECT = 1
+        D.PREFILL_SELECT = a.select
         for kvp in a.kvp:
             D.KVP = bool(kvp)
             for case in a.cases:

@@ -153,3 +153,39 @@ def test_min_host_keeps_long_host_hits_and_lane_hits():
     assert d.mode == "host" and d.start >= 500
     _, _, d = c2.prefill(0, a[:400] + _toks(50, 74), mtp=True)  # only host points < 500 match: cold
     assert d.mode == "cold"
+
+
+def _rows_image(rows, chunks):
+    nb = sum(c[3] for c in chunks)
+    return PS.KVImage(PS.RowsPayload(chunks, small=[], chunk=1024), rows, nbytes=nb)
+
+
+@pytest.mark.parametrize("how", ["drop", "evict", "spill_none"])
+def test_dropping_an_image_keeps_chunks_another_image_shares(how):
+    """N35's cold retry drops the stored entry that failed (and LRU / lane drops do the same): an image whose chunks
+    another image shares by reference must not take those chunks with it."""
+    from models.demos.blackhole.nc95.tt.prefix import Point
+
+    a_chunks = [([f"a{i}k"], [f"a{i}i"], lo, n) for i, (lo, n) in enumerate(PS.chunk_spans(3000))]
+    a = _rows_image(3000, a_chunks)
+    st = PS.HostStore(SEG, budget=10**9)
+    pa = Point(b"A", 2999, "turn", "host" if how != "spill_none" else "lane:0")
+    assert st.put(pa, kv=a if how != "spill_none" else None)
+    shared = PS.shared_chunks((a, 3000), 1024)
+    assert [c[2] for c in shared] == [0, 1024]
+    b = _rows_image(4000, shared + [(["b2k"], ["b2i"], 2048, 1024), (["b3k"], ["b3i"], 3072, 928)])
+    assert st.put(Point(b"B", 3999, "turn", "host"), kv=b)
+    snap = [(list(k), list(i), lo, n) for k, i, lo, n in b.tensors.chunks]
+    if how == "drop":
+        st._drop((pa.h, pa.key))
+    elif how == "evict":
+        st.entries.move_to_end((3999, b"B"))  # A is the LRU victim
+        assert st.reserve(st.budget - st.used + a.nbytes, keep=((3999, b"B"),))
+    else:
+        st.drop_lane(0)
+    assert (pa.h, pa.key) not in st.entries
+    assert b.stored and b.tensors is not None and b.refs == 1
+    assert b.tensors.chunks[0] is shared[0] and b.tensors.chunks[1] is shared[1]
+    assert [(list(k), list(i), lo, n) for k, i, lo, n in b.tensors.chunks] == snap
+    if how != "spill_none":
+        assert a.tensors is None and not a.stored  # A itself is freed (its payload reference only)

@@ -98,9 +98,12 @@ def main() -> int:
             want = [p for p in range(a0 + f, a0 + n) if p in need]
             if want:
                 r0, r1 = (want[0] - a0) // 32 * 32, -(-(want[-1] + 1 - a0) // 32) * 32
-                hs = ttnn.slice(h, [0, 0, r0, 0], [1, 1, r1, self.d.dim])
+                F = int(tuple(h.shape)[-2])
+                whole = (r0, r1) == (0, F)  # (a whole-tensor slice may hand back h itself: never free it)
+                hs = h if whole else ttnn.slice(h, [0, 0, r0, 0], [1, 1, r1, self.d.dim])
                 L = self.logits(hs)
-                ttnn.deallocate(hs)
+                if not whole and hs.buffer_address() != h.buffer_address():
+                    ttnn.deallocate(hs)
                 for p in want:
                     cap["rows"][p] = L[p - a0 - r0].clone()
             return h

@@ -33,11 +33,13 @@ COLS = 16
 # rescanning the slice. The same integers: a full list (LIST_CAP) falls back to a rescan past its last column.
 LIST = os.environ.get("NC95_SAMPLE_LIST", "0") != "0"
 LIST_CAP = int(os.environ.get("NC95_SAMPLE_LIST_CAP", "64"))
+LOOP = os.environ.get("NC95_SCAN_LOOP", "0") != "0"  # the block prefilter scan (kernels/samp_scan.h; head_argmax too)
 ZONES = os.environ.get("NC95_SAMPLE_ZONES", "0") != "0"  # measurement only
 
 
 def _defines():
     d = [("SAMP_LIST", str(LIST_CAP))] if LIST else []
+    d += [("SAMP_LOOP", "1")] if LOOP else []
     return d + ([("SAMP_ZONES", "1")] if ZONES else [])
 
 

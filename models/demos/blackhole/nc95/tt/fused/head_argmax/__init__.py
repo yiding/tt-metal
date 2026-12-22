@@ -26,6 +26,8 @@ FP32 = ttnn.float32
 CORES = int(os.environ.get("NC95_ARGMAX_CORES", "64"))
 BATCH = int(os.environ.get("NC95_ARGMAX_BATCH", "8"))
 MAX_ROWS = 16
+LOOP = os.environ.get("NC95_SCAN_LOOP", "0") != "0"  # I3 stage A (default off): the block prefilter scan
+ZONES = os.environ.get("NC95_SAMPLE_ZONES", "0") != "0"  # measurement only
 
 
 def run(lg, vocab_ar, cores: int | None = None, batch: int | None = None):
@@ -50,7 +52,8 @@ def run(lg, vocab_ar, cores: int | None = None, batch: int | None = None):
         w_rt.append((c, [out.buffer_address(), g0, ng, i, *owner, 0]))
         g0 += ng
     reader = fp.reader_kernel(READER, crs, [T, B] + fp.accessor_args(lg) + fp.accessor_args(vocab_ar), r_rt)
-    writer = fp.writer_kernel(WRITER, crs, [T, B, N] + fp.accessor_args(out), w_rt)
+    writer = fp.writer_kernel(WRITER, crs, [T, B, N] + fp.accessor_args(out), w_rt,
+                              defines=([("SAMP_LOOP", "1")] if LOOP else []) + ([("SAMP_ZONES", "1")] if ZONES else []))
     cbs = [fp.cb_descriptor(0, FP32, T * 128, 2 * B, crs), fp.cb_descriptor(1, FP32, 128, N, crs),
            fp.cb_descriptor(2, FP32, 4096, 1, crs), fp.cb_descriptor(3, FP32, 64, 1, crs)]
     fp.run_program([lg, vocab_ar, out], fp.program_descriptor([reader, writer], cbs, [fp.semaphore_descriptor(0, crs)]))

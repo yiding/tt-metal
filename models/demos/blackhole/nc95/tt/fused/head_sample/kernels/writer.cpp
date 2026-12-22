@@ -24,11 +24,26 @@
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/circular_buffer.h"
 #include "../../kernels/samp.h"
+#if defined(SAMP_LOOP)
+#include "../../kernels/samp_scan.h"
+#endif
 
 // I3 stage A (defines; without them the kernel is the pre-I3 one):
 //   SAMP_LIST = L: pass 1 keeps the first L (column, weight) pairs of non-zero weight per output row in cb_ls; pass 2
 //     walks them and rescans the slice only past the last listed column (the draw falls beyond a full list).
+//   SAMP_LOOP: pass 1 skips blocks of 8 logits below the row's cut with one compare each (samp_scan.h).
+//   With either, a row with SAMP_CAP kept columns in this slice is dense and goes on with the pre-I3 scan.
 //   SAMP_ZONES: profiler zones (measurement only).
+#if defined(SAMP_LIST)
+#define SAMP_CAP SAMP_LIST
+#else
+#define SAMP_CAP 64
+#endif
+#if defined(SAMP_LOOP)
+#define SAMP_STEP 8
+#else
+#define SAMP_STEP 16
+#endif
 #if defined(SAMP_ZONES)
 #include "api/debug/kernel_profiler.hpp"
 #define SZB(name) { DeviceZoneScopedN(name);
@@ -242,7 +257,9 @@ void kernel_main() {
     const uint32_t base = CircularBuffer(cb_lg).get_read_ptr();
 #if defined(SAMP_LIST)
     const uint32_t ls = CircularBuffer(cb_ls).get_write_ptr();  // per output row: SAMP_LIST x [column, weight]
-    uint32_t nl[O];
+#endif
+#if defined(SAMP_LIST) || defined(SAMP_LOOP)
+    uint32_t nl[O];  // kept columns so far, up to SAMP_CAP
     for (uint32_t o = 0; o < O; ++o) {
         nl[o] = 0;
     }
@@ -258,6 +275,39 @@ void kernel_main() {
                 if (!r.on) {
                     continue;
                 }
+#if defined(SAMP_LIST) || defined(SAMP_LOOP)
+                // a row that has filled its list is dense: the plain scan below, without block tests and list stores
+                if (nl[o] < SAMP_CAP) {
+                    for (uint32_t h = 0; h < 32; h += SAMP_STEP) {
+                        const uint32_t fo = (h >> 4) * V * 16 - (h & 16);  // face offset; + h, + c: the column
+#if defined(SAMP_LOOP)
+                        const uint32_t vr = MODE == 0 ? o : 2 * o;  // the (target) row the cut applies to
+                        if (!samp::any_pass(const_cast<const tt_l1_ptr uint32_t*>(pg) + vr * 16 + fo + h, r.p.lkey)) {
+                            continue;
+                        }
+#endif
+                        for (uint32_t c = h; c < h + SAMP_STEP; ++c) {
+                            const uint32_t col = (g0 + i) * 32 + c;
+                            const uint32_t wv = weight(r, pg, o, fo + c, col);
+                            if (wv) {
+                                r.S += wv;
+                                if (col == r.probe) {
+                                    r.wprobe = wv;
+                                }
+                                if (nl[o] < SAMP_CAP) {
+#if defined(SAMP_LIST)
+                                    volatile tt_l1_ptr uint32_t* e = w(ls + (o * SAMP_LIST + nl[o]) * 8);
+                                    e[0] = col;
+                                    e[1] = wv;
+#endif
+                                    ++nl[o];
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+#endif
                 for (uint32_t f = 0; f < 2; ++f) {
                     for (uint32_t c = 0; c < 16; ++c) {
                         const uint32_t col = (g0 + i) * 32 + f * 16 + c;
@@ -267,14 +317,6 @@ void kernel_main() {
                             if (col == r.probe) {
                                 r.wprobe = wv;
                             }
-#if defined(SAMP_LIST)
-                            if (nl[o] < SAMP_LIST) {
-                                volatile tt_l1_ptr uint32_t* e = w(ls + (o * SAMP_LIST + nl[o]) * 8);
-                                e[0] = col;
-                                e[1] = wv;
-                                ++nl[o];
-                            }
-#endif
                         }
                     }
                 }

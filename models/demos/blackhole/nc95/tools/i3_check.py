@@ -112,6 +112,7 @@ def main():
     ap.add_argument("--cores", type=int, default=64)
     ap.add_argument("--arms", nargs="*", default=["list", "loop", "both"])
     ap.add_argument("--only", nargs="*", default=None)
+    ap.add_argument("--rows", type=int, nargs="*", default=None, help="row counts instead of the cases' own")
     ap.add_argument("--draws", type=int, default=1, help="repeats per case with new positions (new random draws)")
     ap.add_argument("--real", type=int, default=0, help="real-row tiles of 6 rows (lg1 decode rows, then n23 rows)")
     ap.add_argument("--real-rows", type=int, default=6)
@@ -152,7 +153,7 @@ def main():
 
     ar = [dev(torch.arange(c * Vc, (c + 1) * Vc, dtype=torch.float32).view(1, 1, 1, Vc)) for c in range(2)]
     todo = [(n, f, ps, T) for n, f, pss, Ts in cases(Vc, a.cores, HS.LIST_CAP, g) if not a.only or n in a.only
-            for ps in pss for T in Ts]
+            for ps in pss for T in (a.rows or Ts)]
     if a.real:
         assert V == 262144
         rows = torch.load(LG1, weights_only=False, mmap=True)["decode"]

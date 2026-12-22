@@ -11,6 +11,12 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/circular_buffer.h"
+#if defined(SAMP_LOOP)  // I3 stage A: skip blocks of 8 logits that cannot beat the running maximum
+#include "../../kernels/samp_scan.h"
+#endif
+#if defined(SAMP_ZONES)  // measurement only
+#include "api/debug/kernel_profiler.hpp"
+#endif
 
 namespace {
 constexpr uint32_t T = get_compile_time_arg_val(0);
@@ -48,6 +54,10 @@ void kernel_main() {
         best[t] = static_cast<int32_t>(0x80000000u);
         col[t] = 0xffffffffu;
     }
+#if defined(SAMP_ZONES)
+    {
+    DeviceZoneScopedN("s-argmax");
+#endif
     for (uint32_t b = 0; b < ng; b += batch) {
         const uint32_t n = ng - b < batch ? ng - b : batch;
         CircularBuffer(cb_lg).wait_front(n);
@@ -59,6 +69,23 @@ void kernel_main() {
                 uint32_t bc = col[t];
                 for (uint32_t f = 0; f < 2; ++f) {
                     volatile tt_l1_ptr uint32_t* r = p + i * page_words + f * T * 16 + t * 16;
+#if defined(SAMP_LOOP)
+                    // the block test stays outside the element loop: inside it every element pays for it
+                    for (uint32_t h = 0; h < 16; h += 8) {
+                        // strictly above bk: key >= bk + 1 (bk = the largest key wraps to the smallest: a full scan)
+                        const int32_t thr = static_cast<int32_t>(static_cast<uint32_t>(bk) + 1u);
+                        if (!samp::any_pass(const_cast<const tt_l1_ptr uint32_t*>(r) + h, thr)) {
+                            continue;
+                        }
+                        for (uint32_t c = h; c < h + 8; ++c) {
+                            const int32_t k = key_of(r[c]);
+                            if (k > bk) {
+                                bk = k;
+                                bc = base_col + f * 16 + c;
+                            }
+                        }
+                    }
+#else
                     for (uint32_t c = 0; c < 16; ++c) {
                         const int32_t k = key_of(r[c]);
                         if (k > bk) {
@@ -66,6 +93,7 @@ void kernel_main() {
                             bc = base_col + f * 16 + c;
                         }
                     }
+#endif
                 }
                 best[t] = bk;
                 col[t] = bc;
@@ -73,6 +101,9 @@ void kernel_main() {
         }
         CircularBuffer(cb_lg).pop_front(n);
     }
+#if defined(SAMP_ZONES)
+    }
+#endif
 
     const uint32_t part = CircularBuffer(cb_part).get_write_ptr();  // the same L1 address on every core
     if (me != 0) {

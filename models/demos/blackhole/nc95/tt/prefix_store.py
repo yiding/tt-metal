@@ -439,32 +439,72 @@ class Transfers:
         if len(ttnn.get_device_tensors(t)) != n:
             raise RuntimeError(f"H2D changed the tensor's card count {n} -> {len(ttnn.get_device_tensors(t))}")
 
-    def _verify(self, what, pair, host=None):
-        """NC95_PREFIX_VERIFY: the staging pair's cards equal each other (and the host chunk, after an H2D)"""
+    def _src_bits(self, states):
+        """NC95_PREFIX_VERIFY: every card's packed KV / IK caches of `states` on the host (bits), read once per save"""
+        import ttnn
+
+        return {nm: [[self._bits(ttnn.to_torch(d)) for d in ttnn.get_device_tensors(s[key])] for s in states]
+                for nm, key in (("kv", "kvp"), ("ik", "ik"))}
+
+    @staticmethod
+    def _bits(x):
+        import torch
+
+        x = x.contiguous()
+        return x.view(torch.int16) if x.element_size() == 2 else x.view(torch.int32)
+
+    def _verify(self, what, pair, valid, lo=0, host=None, src=None):
+        """NC95_PREFIX_VERIFY: the staging pair's live rows -- `valid` rows of each state slot (slot j at rows j * chunk;
+        the chunk's rows [lo, lo + valid) are below the image's rows; tile padding past them and the rest of a slot is
+        whatever an earlier copy or the allocation left, never read) -- are bitwise equal on every card (bits, so equal
+        NaN patterns compare equal), and equal the host chunk after an H2D / for a shared chunk. A failure names the
+        tensor, state slot, row (absolute: lo + row) and card. src (a save): _src_bits of the states gathered: each
+        card's slot j rows equal that card's state j cache rows [lo, lo + valid) (the gather read those caches)."""
         import torch
         import ttnn
 
-        rec = {"what": what}
+        C = self.staging.chunk
+        rec = {"what": what, "lo": lo, "valid": valid}
+
+        bits = self._bits
         for nm, t, hh in (("kv", pair.kv, None if host is None else host[0]), ("ik", pair.ik, None if host is None else host[1])):
             xs = [ttnn.to_torch(d) for d in ttnn.get_device_tensors(t)]
-            rec[f"{nm}_replicas_equal"] = all(torch.equal(xs[0], x) for x in xs[1:])
+            ns = xs[0].shape[-2] // C
+            sel = torch.cat([torch.arange(j * C, j * C + valid) for j in range(ns)])
+            xs = [bits(x[..., sel, :]) for x in xs]
             rec[f"{nm}_all_cards"] = len(xs) == self.mesh.get_num_devices()
+            bad = [c for c, x in enumerate(xs[1:], 1) if not torch.equal(xs[0], x)]
+            rec[f"{nm}_replicas_equal"] = not bad
+            if bad:
+                c = bad[0]
+                r = int((xs[0] != xs[c]).reshape(-1, xs[0].shape[-1]).any(-1).nonzero()[0])
+                rec[f"{nm}_first_diff"] = {"state": r // valid, "row": lo + r % valid, "card": c, "vs_card": 0}
+            if src is not None:
+                sb = [c for c, x in enumerate(xs) if not torch.equal(
+                    x, torch.cat([src[nm][j][c][..., lo:lo + valid, :] for j in range(ns)], dim=-2))]
+                rec[f"{nm}_source_equal"] = not sb
+                if sb:
+                    rec[f"{nm}_source_bad_cards"] = sb
             if hh is not None:
-                rec[f"{nm}_host_equal"] = torch.equal(xs[0], ttnn.to_torch(hh))
-        rec["ok"] = all(v for k, v in rec.items() if k != "what")
+                hb = bits(ttnn.to_torch(hh)[..., sel, :])
+                rec[f"{nm}_host_equal"] = torch.equal(xs[0], hb)
+                if not rec[f"{nm}_host_equal"]:
+                    r = int((xs[0] != hb).reshape(-1, hb.shape[-1]).any(-1).nonzero()[0])
+                    rec[f"{nm}_host_first_diff"] = {"state": r // valid, "row": lo + r % valid, "card": 0}
+        rec["ok"] = all(v for k, v in rec.items() if k.endswith(("_equal", "_cards")))
         self.verify.append(rec)
         if not rec["ok"]:
             raise RuntimeError(f"NC95_PREFIX_VERIFY failed: {rec}")
 
-    def _verify_small(self, states):
-        """NC95_PREFIX_VERIFY: the small dense K / V caches are equal on every card (one stored replica)"""
+    def _verify_small(self, states, rows):
+        """NC95_PREFIX_VERIFY: the small dense K / V caches' rows below `rows` are equal on every card (bits)"""
         import torch
         import ttnn
 
         rec = {"what": "small"}
         for j, s in enumerate(states):
             for nm in ("k", "v"):
-                xs = [ttnn.to_torch(d) for d in ttnn.get_device_tensors(s[nm])]
+                xs = [self._bits(ttnn.to_torch(d)[..., :rows, :]) for d in ttnn.get_device_tensors(s[nm])]
                 rec[f"{nm}{j}"] = len(xs) == self.mesh.get_num_devices() and all(torch.equal(xs[0], x) for x in xs[1:])
         rec["ok"] = all(v for k, v in rec.items() if k != "what")
         self.verify.append(rec)
@@ -482,6 +522,12 @@ class Transfers:
         chunks, shared = [], 0
         reuse = shared_chunks(base, sg.chunk)
         tv = 0.0  # NC95_PREFIX_VERIFY time, left out of the save timing
+        src = None
+        if VERIFY:
+            t1 = time.perf_counter()
+            ttnn.synchronize_device(self.mesh)
+            src = self._src_bits(states)
+            tv += time.perf_counter() - t1
         for i, (lo, n) in enumerate(chunk_spans(rows, sg.chunk)):
             b = sg.pairs[i % 2]
             if i < len(reuse) and reuse[i][2:] == (lo, n):
@@ -491,18 +537,18 @@ class Transfers:
                     t1 = time.perf_counter()
                     ttnn.synchronize_device(self.mesh)
                     kv_rows.run([kv_rows.Job(p, lo, b, j * sg.chunk, n) for j, p in enumerate(pairs)])
-                    self._verify("save_shared", b, reuse[i][:2])
+                    self._verify("save_shared", b, min(n, rows - lo), lo, reuse[i][:2], src)
                     tv += time.perf_counter() - t1
                 continue
             kv_rows.run([kv_rows.Job(p, lo, b, j * sg.chunk, n) for j, p in enumerate(pairs)])
             if VERIFY:  # both cards' live rows (gathered per card) equal: one stored replica is valid
                 t1 = time.perf_counter()
-                self._verify("save", b)
+                self._verify("save", b, min(n, rows - lo), lo, src=src)
                 tv += time.perf_counter() - t1
             chunks.append((self._d2h_dev0(b.kv), self._d2h_dev0(b.ik), lo, n))
         if VERIFY:
             t1 = time.perf_counter()
-            self._verify_small(states)
+            self._verify_small(states, rows)
             tv += time.perf_counter() - t1
         small = [self._d2h_dev0(t) for s in states for t in (s["k"], s["v"])]
         nb = len(chunks) * sg.nbytes_device() // 2 + sum(tensor_bytes(t) // max(1, _ndev(t)) for s in states for t in (s["k"], s["v"]))
@@ -528,7 +574,7 @@ class Transfers:
             self._h2d_all(hk, b.kv)
             self._h2d_all(hi, b.ik)
             if VERIFY:
-                self._verify("restore", b, (hk, hi))
+                self._verify("restore", b, min(n, image.rows - lo), lo, (hk, hi))
             kv_rows.run([kv_rows.Job(b, j * sg.chunk, p, lo, n) for j, p in enumerate(pairs)])
         for h, t in zip(pl.small, [t for s in states for t in (s["k"], s["v"])], strict=True):
             self._h2d_all(h, t)

@@ -29,6 +29,16 @@ FP32 = ttnn.float32
 CORES = int(os.environ.get("NC95_SAMPLE_CORES", "64"))
 BATCH = int(os.environ.get("NC95_SAMPLE_BATCH", "8"))
 COLS = 16
+# I3 stage A (default off): keep the slice's kept (column, weight) pairs of the first pass and draw from them instead of
+# rescanning the slice. The same integers: a full list (LIST_CAP) falls back to a rescan past its last column.
+LIST = os.environ.get("NC95_SAMPLE_LIST", "0") != "0"
+LIST_CAP = int(os.environ.get("NC95_SAMPLE_LIST_CAP", "64"))
+ZONES = os.environ.get("NC95_SAMPLE_ZONES", "0") != "0"  # measurement only
+
+
+def _defines():
+    d = [("SAMP_LIST", str(LIST_CAP))] if LIST else []
+    return d + ([("SAMP_ZONES", "1")] if ZONES else [])
 
 
 def _run(mode, lg, pair, sp, drafts, vocab_ar, pos, *, T, B, R, K, domk=0, posm=0, probe=0, qc=None, qcw=0, abuf=None,
@@ -66,11 +76,14 @@ def _run(mode, lg, pair, sp, drafts, vocab_ar, pos, *, T, B, R, K, domk=0, posm=
     Bt = min(BATCH, maxng)
     reader = fp.reader_kernel(READER, crs, [mode, T, B, R, K, Bt] + fp.accessor_args(lg) + fp.accessor_args(qct), r_rt)
     ct = [mode, T, B, R, K, Bt, N, tp, Vc, domk, posm, probe, qcw]
-    writer = fp.writer_kernel(WRITER, crs, ct + fp.accessor_args(out) + fp.accessor_args(qct), w_rt)
+    writer = fp.writer_kernel(WRITER, crs, ct + fp.accessor_args(out) + fp.accessor_args(qct), w_rt,
+                              defines=_defines())
     O8 = 8 * O * 4
     cbs = [fp.cb_descriptor(0, FP32, V * 128, maxng, crs), fp.cb_descriptor(1, FP32, O8, N, crs),
            fp.cb_descriptor(2, FP32, 4096, 1, crs), fp.cb_descriptor(4, FP32, 1280 + 2 * tp * 1024, 1, crs),
            fp.cb_descriptor(5, FP32, 128, 1, crs)]
+    if LIST:
+        cbs.append(fp.cb_descriptor(6, FP32, LIST_CAP * 8 * O, 1, crs))
     io = [lg, pair, sp, drafts, vocab_ar, *pos, out]
     for t in (qc, abuf, qbuf, stats):
         if t is not None:

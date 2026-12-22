@@ -25,6 +25,19 @@
 #include "api/dataflow/circular_buffer.h"
 #include "../../kernels/samp.h"
 
+// I3 stage A (defines; without them the kernel is the pre-I3 one):
+//   SAMP_LIST = L: pass 1 keeps the first L (column, weight) pairs of non-zero weight per output row in cb_ls; pass 2
+//     walks them and rescans the slice only past the last listed column (the draw falls beyond a full list).
+//   SAMP_ZONES: profiler zones (measurement only).
+#if defined(SAMP_ZONES)
+#include "api/debug/kernel_profiler.hpp"
+#define SZB(name) { DeviceZoneScopedN(name);
+#define SZE }
+#else
+#define SZB(name)
+#define SZE
+#endif
+
 namespace {
 constexpr uint32_t MODE = get_compile_time_arg_val(0);
 constexpr uint32_t T = get_compile_time_arg_val(1);
@@ -43,6 +56,9 @@ constexpr uint32_t V = MODE == 0 ? T : 2 * B;  // rows per page (reader)
 constexpr uint32_t O = MODE == 0 ? T : B;      // output rows
 constexpr uint32_t page_words = V * 32;
 constexpr uint32_t cb_lg = 0, cb_part = 1, cb_out = 2, cb_rd = 4;
+#if defined(SAMP_LIST)
+constexpr uint32_t cb_ls = 6;
+#endif
 constexpr uint32_t slot_words = 8 * O;  // per output row: S lo, S hi, t, Wt, Wprobe
 constexpr uint32_t NONE = 0xFFFFFFFFu;
 constexpr uint32_t DC = MODE == 1 ? samp::DOM_RES_CORE : (DOMK ? samp::DOM_DRF_CORE : samp::DOM_TGT_CORE);
@@ -224,6 +240,14 @@ void kernel_main() {
 
     // ---- pass 1: sums (and probes); the reader's slice arrives in batches
     const uint32_t base = CircularBuffer(cb_lg).get_read_ptr();
+#if defined(SAMP_LIST)
+    const uint32_t ls = CircularBuffer(cb_ls).get_write_ptr();  // per output row: SAMP_LIST x [column, weight]
+    uint32_t nl[O];
+    for (uint32_t o = 0; o < O; ++o) {
+        nl[o] = 0;
+    }
+#endif
+    SZB("s-pass1")
     for (uint32_t b = 0; b < ng; b += batch) {
         const uint32_t nb = ng - b < batch ? ng - b : batch;
         CircularBuffer(cb_lg).wait_front(b + nb);
@@ -243,13 +267,23 @@ void kernel_main() {
                             if (col == r.probe) {
                                 r.wprobe = wv;
                             }
+#if defined(SAMP_LIST)
+                            if (nl[o] < SAMP_LIST) {
+                                volatile tt_l1_ptr uint32_t* e = w(ls + (o * SAMP_LIST + nl[o]) * 8);
+                                e[0] = col;
+                                e[1] = wv;
+                                ++nl[o];
+                            }
+#endif
                         }
                     }
                 }
             }
         }
     }
+    SZE
     // ---- pass 2: this core's draw per row
+    SZB("s-pass2")
     for (uint32_t o = 0; o < O; ++o) {
         OutRow& r = rows[o];
         if (!r.on || r.S == 0) {
@@ -258,11 +292,32 @@ void kernel_main() {
         const uint64_t U = samp::draw(r.s0, r.s1, r.pos, samp::tag(DC, r.row, card, me), r.S);
         uint64_t cum = 0;
         bool found = false;
+#if defined(SAMP_LIST)
+        volatile tt_l1_ptr uint32_t* e = w(ls + o * SAMP_LIST * 8);
+        for (uint32_t j = 0; j < nl[o]; ++j) {
+            cum += e[2 * j + 1];
+            if (cum > U) {
+                r.t = e[2 * j];
+                r.wt = e[2 * j + 1];
+                found = true;
+                break;
+            }
+        }
+        // not found (U < S): the list is full; go on after its last column, cum = the weight up to it
+        const uint32_t next = found ? 0 : e[2 * SAMP_LIST - 2] + 1;
+        for (uint32_t i = found ? ng : next / 32 - g0; i < ng && !found; ++i) {
+#else
         for (uint32_t i = 0; i < ng && !found; ++i) {
+#endif
             volatile tt_l1_ptr uint32_t* pg = w(base + i * page_words * 4);
             for (uint32_t f = 0; f < 2 && !found; ++f) {
                 for (uint32_t c = 0; c < 16; ++c) {
                     const uint32_t col = (g0 + i) * 32 + f * 16 + c;
+#if defined(SAMP_LIST)
+                    if (col < next) {
+                        continue;
+                    }
+#endif
                     const uint32_t wv = weight(r, pg, o, f * V * 16 + c, col);
                     if (wv) {
                         cum += wv;
@@ -277,7 +332,9 @@ void kernel_main() {
             }
         }
     }
+    SZE
     // ---- the draft law for a later residual (qcache row l*K + n)
+    SZB("s-qcache")
     if constexpr (MODE == 0 && QC) {
         if (n < K) {
             for (uint32_t o = 0; o < O; ++o) {
@@ -291,9 +348,11 @@ void kernel_main() {
             noc_async_write_barrier();
         }
     }
+    SZE
     CircularBuffer(cb_lg).pop_front(ng);
 
     // ---- core merge
+    SZB("s-merge")
     const uint32_t part = CircularBuffer(cb_part).get_write_ptr();  // same L1 address on every core
     if (me != 0) {
         CircularBuffer(cb_out).reserve_back(1);
@@ -360,4 +419,5 @@ void kernel_main() {
     }
     noc_async_write(CircularBuffer(cb_out).get_write_ptr(), OUT.get_noc_addr(0), 4096);
     noc_async_write_barrier();
+    SZE
 }

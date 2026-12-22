@@ -110,7 +110,8 @@ def main():
             note(f"prefill {tag}", lane=l, P=len(prompt), prefix=pre)
             mode = pre.get("mode") if isinstance(pre, dict) else getattr(pre, "mode", None)
             start = pre.get("start") if isinstance(pre, dict) else getattr(pre, "start", None)
-            if want is not None and not (mode == want and start and start % 32 == 0 and start < len(prompt)):
+            # start: the first new token (off the tile grid: the pass starts at start // 32 * 32 with front rows)
+            if want is not None and not (mode == want and start and 0 < start < len(prompt)):
                 out["ok"] = False  # the step must exercise the continuation path it names
                 out.setdefault("wrong_mode", []).append({"step": tag, "lane": l, "want": want, "mode": mode,
                                                          "start": start})
@@ -149,10 +150,11 @@ def main():
             prefill(l, prompts[l] + toks[1500:1540], "after mtp_row", want="own")  # an off-grid own continuation
         # own continuations that start below the small K / V caches' end (2048) and run past it (kv_write.tile_rows),
         # with front rows 0 / > 0 (keep_front), and one that starts past it: (state tokens, prompt tokens)
-        for base, Pn in CONT_CASES:
+        for i, (base, Pn) in enumerate(CONT_CASES):
             for l in range(a.lanes):
-                prefill(l, toks[:base], f"cont base {base}")
-                prefill(l, toks[:Pn], f"cont {base}->{Pn}", want="own")
+                o = 150 * i + 75 * l  # each case and lane its own token stream: no other stored point matches it
+                prefill(l, toks[o: o + base], f"cont base {base}")
+                prefill(l, toks[o: o + Pn], f"cont {base}->{Pn}", want="own")
         # rollback for every verify row a, after a pending (folded) commit; then prefill + a step
         for a_ in range(R_):
             for l in range(a.lanes):

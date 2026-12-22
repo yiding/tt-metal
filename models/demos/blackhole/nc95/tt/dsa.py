@@ -214,13 +214,16 @@ class DSALayer:
             for name, x in names:
                 xm = ttnn.multiply(x, rmask) if rmask is not None else None  # N32: pad rows -> zero rows
                 x = x if xm is None else xm
-                if name != "ik" and pos + T > small:  # the rows below the small cache's end (whole tiles)
-                    x = ttnn.slice(x, [0, 0, 0, 0], [1, 1, small - pos, self.hd])
                 if front:
                     kv_write.keep_front(x, st[name], pos, front)
-                if int(tuple(x.shape)[-2]) % 32 and PAD_ZERO:
-                    ttnn.fill_implicit_tile_padding(x, 0.0)  # N25 (see write_cache)
-                ttnn.fill_cache(st[name], x, 0, update_idx=pos)
+                if name != "ik" and pos + T > small:
+                    # the rows below the small cache's end, whole tiles (small - pos: a multiple of 32). N35: a row
+                    # writer with runtime position and row count; slice + fill_cache was one program per start
+                    kv_write.tile_rows(x, st[name], pos, small - pos)
+                else:
+                    if int(tuple(x.shape)[-2]) % 32 and PAD_ZERO:
+                        ttnn.fill_implicit_tile_padding(x, 0.0)  # N25 (see write_cache)
+                    ttnn.fill_cache(st[name], x, 0, update_idx=pos)
                 if xm is not None:
                     ttnn.deallocate(xm)
         # N32: only a fixed form's real rows go to the packed cache (T is a runtime arg: one program per form)

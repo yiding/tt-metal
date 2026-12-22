@@ -138,3 +138,34 @@ def keep_front(x, cache, pos: int, front: int):
     k0 = F.reader(KEEP_FRONT, crs, ct, [(w.core, [x.buffer_address(), cache.buffer_address(), w.index, W // 32, pos // 32,
                                                   front]) for w in work])
     return F.run([x, cache], F.program([k0], [F.cb(0, ttnn.bfloat16, 2048, 2, crs)]))
+
+
+TILE_ROWS = f"{KDIR}/tile_rows.cpp"
+TILE_ROWS_CORES = 16
+
+
+def tile_rows(x, cache, pos: int, rows: int):
+    """N35: rows 0..rows-1 of x (bf16 TILE [1, 1, T, W], DRAM interleaved; rows a multiple of 32, <= T's padded rows)
+    -> cache rows pos..pos+rows-1 (bf16 TILE [1, 1, S, W], pos tile-aligned, pos + rows <= S), whole tiles. The same
+    tiles as fill_cache(cache, slice(x, rows 0..rows-1), 0, update_idx=pos) writes, without the slice: that pair's
+    programs depend on rows (= S - pos for the small K / V caches), one per continuation start, never warmed (fronts,
+    post2 g_gate262 2026-12-22). A RISC copy (exact) on TILE_ROWS_CORES cores; pos and rows are runtime args, so the
+    program depends on the widths only."""
+    from models.demos.blackhole.nc95.tt import fused as F
+
+    W = int(tuple(x.padded_shape)[-1])
+    for t in (x, cache):
+        assert t.dtype == ttnn.bfloat16 and t.layout == ttnn.TILE_LAYOUT, (t.dtype, t.layout)
+        assert t.memory_config().buffer_type == ttnn.BufferType.DRAM and not t.is_sharded(), t.memory_config()
+    assert int(tuple(cache.padded_shape)[-1]) == W and W % 32 == 0, (x.shape, cache.shape)
+    S, Tp = int(tuple(cache.padded_shape)[-2]), int(tuple(x.padded_shape)[-2])
+    if not (pos % 32 == 0 and rows % 32 == 0 and 0 < rows <= Tp and pos + rows <= S):
+        raise ValueError(f"kv_write.tile_rows: pos {pos}, rows {rows}, x rows {Tp}, cache rows {S}")
+    mesh = x.device()
+    work = F.grid_cores(mesh, TILE_ROWS_CORES)
+    crs = F.core_ranges(work, mesh)
+    n = len(work)
+    ct = F.accessor_args(x) + F.accessor_args(cache)
+    k0 = F.reader(TILE_ROWS, crs, ct, [(w.core, [x.buffer_address(), cache.buffer_address(), w.index, n, W // 32,
+                                                 pos // 32, rows // 32]) for w in work])
+    return F.run([x, cache], F.program([k0], [F.cb(0, ttnn.bfloat16, 2048, 2, crs)]))

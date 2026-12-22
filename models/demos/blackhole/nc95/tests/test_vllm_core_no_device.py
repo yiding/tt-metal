@@ -843,3 +843,39 @@ def test_raw_fp32_values_would_differ():
         raw = SamplingParams(temperature=_fp32(t), min_p=_fp32(mp), seed=7)
         bench = SamplingParams(temperature=t, min_p=mp, seed=7)
         assert raw.words() != bench.words(), (t, mp)
+
+
+# ------------------------------------------------------------------------------------------------ empty multimodal fields
+# the same shapes through the frontend guard and the adapter's prefill: a text prompt with empty multimodal fields is
+# served by both, media is refused by both (the guard as a 400; prefill_forward would be an engine stop)
+EMPTY_MEDIA = [None, [], (), [None, None], ([], (None,)), {}, {"image": []}, {"image": None}, torch.zeros(0),
+               [torch.zeros(0), None]]
+SOME_MEDIA = [torch.zeros(1, 3), [None, torch.zeros(1)], {"image": [object()]}, [object()]]
+
+
+@pytest.mark.parametrize("value", EMPTY_MEDIA, ids=repr)
+def test_empty_multimodal_fields_are_served_by_the_guard_and_the_prefill(value):
+    from models.demos.blackhole.nc95.tools import nc95_vllm_guard as guard
+
+    cfg = SimpleNamespace(model_config=SimpleNamespace(architectures=["NemoChonkForCausalLM"]))
+    ids = [1, 1000, 1001, 1002]
+    for key in guard.MULTIMODAL_KEYS:
+        assert guard.frontend_request_refusal(cfg, {"prompt_token_ids": ids, key: value}, SimpleNamespace()) is None
+    for key in core.MULTIMODAL_KWARGS:
+        m, _ = make()
+        m.prefill_forward(tokens=torch.tensor([ids]), prompt_lens=[4], sampling_params=None, **{key: value})
+
+
+@pytest.mark.parametrize("value", SOME_MEDIA, ids=lambda v: type(v).__name__)
+def test_present_media_is_refused_by_the_guard_and_the_prefill(value):
+    from models.demos.blackhole.nc95.tools import nc95_vllm_guard as guard
+
+    cfg = SimpleNamespace(model_config=SimpleNamespace(architectures=["NemoChonkForCausalLM"]))
+    for key in guard.MULTIMODAL_KEYS:
+        why = guard.frontend_request_refusal(cfg, {"prompt_token_ids": [1, 1000], key: value}, SimpleNamespace())
+        assert why is not None and "text only" in why
+    for key in core.MULTIMODAL_KWARGS:
+        m, _ = make()
+        with pytest.raises(core.NC95VLLMError, match="text only"):
+            m.prefill_forward(tokens=torch.tensor([[1, 1000, 1001, 1002]]), prompt_lens=[4], sampling_params=None,
+                              **{key: value})

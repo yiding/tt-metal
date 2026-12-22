@@ -32,6 +32,7 @@ lane; vLLM's host sampler), so unlike q38fn's batched lanes nothing here refuses
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
 ARCHITECTURE = "NemoChonkForCausalLM"
@@ -39,6 +40,23 @@ GUARD_MARK = "_nc95_request_guard"
 # tekken v15 (the checkpoint's tekken.json): media placeholders, by id and name (tests check them against the file)
 MEDIA_TOKENS = {10: "[IMG]", 12: "[IMG_BREAK]", 13: "[IMG_END]", 24: "[AUDIO]", 25: "[BEGIN_AUDIO]"}
 MULTIMODAL_KEYS = ("mm_kwargs", "mm_placeholders", "mm_hashes", "multi_modal_data")
+
+
+def media_present(value: Any) -> bool:
+    """Whether a multimodal field carries media (q38fn's ``image_input_present``, extended to mappings). Text prompts
+    may carry the fields empty: None, empty or all-None lists / tuples (per row), empty mappings or ones whose values
+    are all empty, zero-element tensors. The guard and the adapter's prefill both judge by this, so a shape the guard
+    serves never raises inside the engine."""
+    if value is None:
+        return False
+    if isinstance(value, Mapping):
+        return any(media_present(v) for v in value.values())
+    if isinstance(value, (list, tuple)):
+        return any(media_present(v) for v in value)
+    numel = getattr(value, "numel", None)
+    if callable(numel):
+        return int(numel()) > 0
+    return True
 
 
 def launch_is_served_here(config: Any) -> bool:
@@ -65,9 +83,11 @@ def structured_output_refusal(params: Any) -> str | None:
 
 def non_text_refusal(processed_inputs: Any) -> str | None:
     prompt = processed_inputs or {}
-    if not any(prompt.get(k) for k in MULTIMODAL_KEYS):  # empty mm fields on a text prompt are served
+    if not any(media_present(prompt.get(k)) for k in MULTIMODAL_KEYS):  # empty mm fields: a text prompt, served
         return None
-    kinds = sorted((prompt.get("mm_placeholders") or {}).keys()) or ["media"]
+    places = prompt.get("mm_placeholders")
+    kinds = sorted(k for k, v in places.items() if media_present(v)) if isinstance(places, Mapping) else []
+    kinds = kinds or ["media"]
     return (f"{'/'.join(kinds)} input is not served on NemoChonk-Nano-95B-A7B (nc95): this server is text only; send "
             "text content only")
 

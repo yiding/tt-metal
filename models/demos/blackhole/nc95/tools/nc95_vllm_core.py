@@ -70,6 +70,7 @@ from typing import Any, Mapping, Sequence
 
 import torch
 
+from models.demos.blackhole.nc95.tools.nc95_vllm_guard import media_present
 from models.demos.blackhole.nc95.tt.sampling import GREEDY, SamplingParams
 
 logger = logging.getLogger("vllm.nc95")  # under "vllm": the server's logging config shows its info lines
@@ -608,9 +609,12 @@ class NC95VLLMAdapter:
                         kv_cache: Any = None, enable_trace: bool = False, empty_slots: Any = None,
                         sampling_params: Any = None, **kwargs: Any) -> Any:
         self._require_open()
-        for key in ("stage_inputs", "mamba_state", *MULTIMODAL_KWARGS):
+        for key in ("stage_inputs", "mamba_state"):
             if kwargs.get(key) is not None:
-                raise NC95VLLMError(f"prefill input {key!r} is not served (text only, no vLLM prefix caching)")
+                raise NC95VLLMError(f"prefill input {key!r} is not served (no vLLM prefix caching)")
+        for key in MULTIMODAL_KWARGS:  # empty fields ride along with text prompts (the guard serves those too)
+            if media_present(kwargs.get(key)):
+                raise NC95VLLMError(f"prefill input {key!r} is not served (text only)")
         tokens = torch.as_tensor(tokens)
         if tokens.dim() != 2 or not 1 <= tokens.shape[0] <= self.n_lanes:
             raise NC95VLLMError(f"prefill tokens must be [rows <= {self.n_lanes}, T], got {tuple(tokens.shape)}")

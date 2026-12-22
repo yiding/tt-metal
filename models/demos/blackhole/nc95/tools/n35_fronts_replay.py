@@ -1,0 +1,121 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""N35 diagnostic: replay n34_card_gate fronts cases (continue src[:s] -> src[:P]) against the cold prefill of src[:P]
+with the last row's fp32 logits (the host-fallback head, tools/nc95_vllm.host_logits) instead of the first token only.
+
+Per case: greedy t0 of both (device head, params None, as the gate), the cold run's top-1 / top-2 logit gap, the
+continuation's, KL(cold || cont) and max |logit diff| at row P-1, and whether the host argmax matches the device t0.
+Cases: --cases s:P ... (gate cases) and --sweep P s1 s2 ... (one P, many starts: front / start-row dependence).
+A run does a cold prefill of src[:P] twice and the prefix + continuation twice (params None, then the logits params).
+
+  python models/demos/blackhole/nc95/tools/n35_fronts_replay.py --prompts .../prompts.json --src ctx262k \
+      --max-ctx 262144 --cases 1144:1145 1006:9238 --sweep 1145 1 32 1120 1121 1144 --out r.json
+Exit 0 when every case ran (a diagnostic: no verdict on the numbers), 1 otherwise.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+
+import torch
+
+from models.demos.blackhole.nc95.tools.common import load_avg, serve_open
+from models.demos.blackhole.nc95.tt import runtime as R
+
+
+def stats(lc: torch.Tensor, lk: torch.Tensor) -> dict:
+    """lc: cold logits, lk: continuation logits (fp32, full vocab)"""
+    tc, ic = lc.topk(2)
+    tk, ik = lk.topk(2)
+    pc, pk = torch.log_softmax(lc.double(), -1), torch.log_softmax(lk.double(), -1)
+    kl = float((pc.exp() * (pc - pk)).sum())
+    return {"cold_top2": [int(ic[0]), int(ic[1])], "cold_gap": float(tc[0] - tc[1]),
+            "cont_top2": [int(ik[0]), int(ik[1])], "cont_gap": float(tk[0] - tk[1]),
+            "kl_cold_cont": kl, "max_abs_dlogit": float((lc - lk).abs().max()),
+            "dlogit_cold_top1": float(lk[ic[0]] - lc[ic[0]]), "p_cold_top1": float(pc[ic[0]].exp())}
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--prompts", required=True)
+    ap.add_argument("--src", default="ctx262k")
+    ap.add_argument("--max-ctx", type=int, default=262144)
+    ap.add_argument("--seg", type=int, default=None)
+    ap.add_argument("--cases", nargs="*", default=[])
+    ap.add_argument("--sweep", nargs="*", type=int, default=[], help="P then starts")
+    ap.add_argument("--out", required=True)
+    a = ap.parse_args()
+    src = {p["id"]: p["tokens"] for p in json.load(open(a.prompts))}[a.src]
+    cases = [tuple(int(x) for x in c.split(":")) + ("case",) for c in a.cases]
+    if a.sweep:
+        cases += [(s, a.sweep[0], "sweep") for s in a.sweep[1:]]
+    out = {"args": vars(a), "load_start": load_avg(), "cases": [], "ok": True}
+    t_all = time.time()
+    mesh = R.open_mesh(2)  # before the model modules (TP assert)
+    import ttnn
+
+    from models.demos.blackhole.nc95.tools.nc95_vllm import host_logits
+    from models.demos.blackhole.nc95.tt.decode import Decoder, SpecDecoder
+    from models.demos.blackhole.nc95.tt.model import NC95Device
+    from models.demos.blackhole.nc95.tt.sampling import SamplingParams
+
+    LP = SamplingParams(temperature=1.0, top_p=0.5, seed=0)  # the host fallback kind (NC95DeviceBackend.logits_params)
+    try:
+        m = NC95Device(mesh, max_ctx=a.max_ctx)
+        st = m.new_state()
+        spec, dec = SpecDecoder(m, st), Decoder(m, st)
+        serve_open(m, [st], [spec, dec], seg=a.seg, out=out, rollback=True)
+        mesh.set_program_cache_misses_allowed(True)  # diagnostic: misses recorded per case, not thrown
+        seg = a.seg or (m.serving["seg"] if getattr(m, "serving", None) else m.prefill_seg())
+        out["seg"] = seg
+
+        def run(s, P, params):
+            m.reset_state(st)
+            if s > 0:
+                m.prefill(src[:s], st, seg=seg, mtp=True)
+                m.mtp_row(st, s - 1, src[s], st["h_last"], seg=seg)
+            if params is None:
+                t0, _ = m.prefill(src[:P], st, seg=seg, mtp=True)
+                ttnn.synchronize_device(mesh)
+                return int(t0)
+            with host_logits() as got:
+                m.prefill(src[:P], st, seg=seg, mtp=True, params=params)
+            ttnn.synchronize_device(mesh)
+            return got[-1]
+
+        cold_cache = {}
+        for s, P, kind in cases:
+            e0 = int(mesh.num_program_cache_entries())
+            tb = time.time()
+            if P not in cold_cache:
+                cold_cache[P] = (run(0, P, None), run(0, P, LP))
+            t0c, lc = cold_cache[P]
+            t0k, lk = run(s, P, None), run(s, P, LP)
+            r = {"kind": kind, "start": s, "front": s % 32, "P": P, "suffix": P - s, "t0_cold": t0c, "t0_cont": t0k,
+                 "t0_equal": t0c == t0k, "host_argmax_eq_device": [int(lc.argmax()) == t0c, int(lk.argmax()) == t0k]}
+            r.update(stats(lc, lk))
+            r["new_programs"] = int(mesh.num_program_cache_entries()) - e0
+            r["s"] = round(time.time() - tb, 2)
+            out["cases"].append(r)
+            print("case", json.dumps(r), flush=True)
+    except Exception as e:  # noqa: BLE001
+        import traceback
+
+        out["ok"] = False
+        out["error"] = f"{type(e).__name__}: {e}"
+        out["traceback"] = traceback.format_exc()
+        print("FAIL", out["error"], flush=True)
+    finally:
+        out["wall_s"] = round(time.time() - t_all, 1)
+        out["load_end"] = load_avg()
+        json.dump(out, open(a.out, "w"), indent=1)
+        R.close_mesh(mesh)
+    return 0 if out["ok"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -37,6 +37,7 @@ import ttnn
 from models.demos.blackhole.nc95.tt.decode import (
     COMMIT_FUSED,
     _commit_fold,
+    commit_gdp,
     DEBUG,
     SPEC_DEPTH,
     SPEC_DEV,
@@ -478,17 +479,8 @@ class LaneSpecDecoder(_Traced):
         lanes = [l for l in range(self.B) if acc[l] is not None]
         if not lanes:
             return None
-        if COMMIT_FUSED and all(s.get("fused") for s in self.gdp[0]):
-            from models.demos.blackhole.nc95.tt.fused import gdp_commit
-
-            for l in lanes:  # one program per lane (a lane's 32 GDP states fill most of the grid)
-                gdp_commit.run(self.gdp[l], acc[l])
-            return None
-        from models.demos.blackhole.nc95.tt.gdp import GDPLayer
-
-        for l in lanes:
-            for s in self.gdp[l]:
-                GDPLayer.commit(s, acc[l], full=True)
+        for l in lanes:  # one program per lane (a lane's 32 GDP states fill most of the grid); tt/decode.commit_gdp
+            commit_gdp(self.gdp[l], acc[l], full=True)
         return None
 
     # ------------------------------------------------------------------------------------------- host loop

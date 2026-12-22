@@ -316,11 +316,31 @@ def prefill_margin(m, seg: int, info: dict, released: dict | None) -> None:
           f"{f['free_resident_mb']} (largest {f['largest_resident_mb']})", flush=True)
 
 
-def open_serving(m, states, decoders=(), seg: int | None = None, sampled: bool = True, forbid: bool = True) -> dict:
+def warm_rollback(m, states) -> int:
+    """N35: the prefix cache's overshoot rollback (tt/prefix_cache.DeviceOps.rollback -> tt/decode.commit_gdp, the
+    host-row gdp_commit program) once per lane state that holds verify snapshots. The program hash covers the kernels,
+    core ranges and argument counts, not a or the buffer addresses (generic_op compute_program_descriptor_hash), so
+    one row per lane warms every row. Returns the programs run."""
+    from models.demos.blackhole.nc95.tt.decode import COMMIT_FUSED, commit_gdp
+    from models.demos.blackhole.nc95.tt.prefix_store import gdp_states
+
+    n = 0
+    for st in states:
+        sts = gdp_states(m, st)
+        if not (COMMIT_FUSED and sts and all(s.get("fused") and "snap" in s for s in sts)):
+            continue
+        commit_gdp(sts, 0, full=True)
+        n += 1
+    return n
+
+
+def open_serving(m, states, decoders=(), seg: int | None = None, sampled: bool = True, forbid: bool = True,
+                 rollback: bool = False) -> dict:
     """Warm every serving program of model `m` for `states` (the sequence states, all allocated) and `decoders`
     (Decoder / SpecDecoder / LaneDecoder / LaneSpecDecoder / LaneDriver), reset the states, then (forbid) make any
     later program-cache miss an error. seg: the prefill pass rows (default m.prefill_seg(): call after every buffer
-    is allocated). Returns the open record (times, program entries, DRAM / L1_SMALL use of the warmed programs)."""
+    is allocated). rollback (N35: a prefix cache will run): also the overshoot rollback's program (warm_rollback).
+    Returns the open record (times, program entries, DRAM / L1_SMALL use of the warmed programs)."""
     t0 = time.time()
     states = list(states)
     seg = seg or m.prefill_seg()
@@ -358,6 +378,10 @@ def open_serving(m, states, decoders=(), seg: int | None = None, sampled: bool =
             flat.append(d)
     info["decode_steps"] = {type(d).__name__: warm_decoder(m, d, sampled) for d in flat}
     info["decode_s"] = round(time.time() - t1, 2)
+    if rollback:
+        t2 = time.time()
+        info["rollback_warm"] = warm_rollback(m, states)
+        info["rollback_warm_s"] = round(time.time() - t2, 3)
     m.release_traces()
     for st in states:
         m.reset_state(st)

@@ -114,17 +114,18 @@ class NC95DeviceBackend:
         self.multi = LaneSpecDecoder(m, self.states, depth=depth, laws=self.laws) if spec and lanes > 1 else None
         self.plain = [Decoder(m, st) for st in self.states]
         self.serving = None
+        self.cache, self.cache_mode, self.last_prefix = None, prefix_cache_mode(), None
         if open_serving:
             from models.demos.blackhole.nc95.tt.serving import open_serving as _open
 
             decs = [d for d in ((self.one or [None])[0], self.multi, self.plain[0]) if d is not None]
-            self.serving = _open(m, self.states, decs, seg=seg)
+            # rollback: the prefix cache's overshoot rollback program is warmed too (N35)
+            self.serving = _open(m, self.states, decs, seg=seg, rollback=self.cache_mode != "off")
         # the prefill segment: the model's rule (NC95Device.prefill_seg: NC95_PREFILL_SEG, else the largest segment
         # whose worst-case transient fits the free DRAM after the states and decoders), as the n35_refs references
         self.seg = self.serving["seg"] if self.serving is not None else (seg or m.prefill_seg())
         self.seg_info = getattr(m, "prefill_seg_info", None)
         self.stats = {"spec_b1": 0, "spec_multi": 0, "plain": 0, "prefill": 0, "hand_back": {}, "hand_back_errors": 0}
-        self.cache, self.cache_mode, self.last_prefix = None, prefix_cache_mode(), None
         if self.cache_mode != "off":
             from models.demos.blackhole.nc95.tt.prefix_cache import DeviceOps, PrefixCache
 

@@ -217,6 +217,11 @@ class PrefixCache:
 # ------------------------------------------------------------------------------------------------------ device ops
 
 
+def serving_forbidden(m) -> bool:
+    """tt/serving.open_serving(forbid=True) ran on `m` and close_serving did not: program-cache misses throw"""
+    return bool((getattr(m, "serving", None) or {}).get("forbidden"))
+
+
 class DeviceOps:
     """PrefixCache's device side for NC95Device lane states (tt/prefix_store.Transfers: whole tensors, blocking)."""
 
@@ -263,12 +268,13 @@ class DeviceOps:
         ttnn.deallocate(g)
 
     def rollback(self, lane, a):
-        from models.demos.blackhole.nc95.tt.gdp import GDPLayer
+        from models.demos.blackhole.nc95.tt.decode import commit_gdp
 
         sts = gdp_states(self.m, self.states[lane])
         settle(sts)  # N29: a pending folded commit is materialized first (as save_gdp / restore_gdp); snapshots stay
-        for s in sts:
-            GDPLayer.commit(s, a, full=True)
+        # the decoders' own host-row commit (the gdp_commit program, warmed at the serving open: warm_rollback); the
+        # eager per-state commit is refused while misses are forbidden (it would throw mid-way through the states)
+        commit_gdp(sts, a, full=True, forbidden=serving_forbidden(self.m))
         self._changed(lane)
 
     def prefill(self, lane, tokens, mtp, params, hook):

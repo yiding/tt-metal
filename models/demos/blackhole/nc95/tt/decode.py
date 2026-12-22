@@ -94,6 +94,36 @@ def bucket(nkeys: int, smax: int) -> int:
 
 
 
+def commit_gdp(states, a, full=False, forbidden=False):
+    """N35: the host-row commit of ONE sequence's GDP states (`states`, settled) to their last verify's row a (state S
+    <- snapshot a, conv window <- history rows a+1..a+3), shared by SpecDecoder._commit_all, LaneSpecDecoder._commit (per
+    lane) and tt/prefix_cache.DeviceOps.rollback so they cannot drift apart. Fused states with COMMIT_FUSED: the
+    gdp_commit program (host-row form, one program; a and the addresses are runtime args, outside the program hash);
+    a = R - 1 without `full` is a no-op (the verify already left that state). Otherwise GDPLayer.commit per state, which
+    runs eager slices / copies: never warmed at the serving open, so refused while program-cache misses are forbidden
+    (`forbidden`). Returns "program" / "eager" / "none"."""
+    states = list(states)
+    if not states:
+        return "none"
+    if COMMIT_FUSED and all(s.get("fused") for s in states):
+        R = int(tuple(states[0]["snap"].shape)[0])
+        if a < R - 1 or full:
+            from models.demos.blackhole.nc95.tt.fused import gdp_commit
+
+            gdp_commit.run(states, a)
+            return "program"
+        return "none"
+    if forbidden:
+        raise RuntimeError("N35: eager GDP commit (GDPLayer.commit: slices / copies) while program-cache misses are "
+                           "forbidden; the serving paths commit through the gdp_commit program (NC95_COMMIT_FUSED=1, "
+                           "fused GDP states)")
+    from models.demos.blackhole.nc95.tt.gdp import GDPLayer
+
+    for s in states:
+        GDPLayer.commit(s, a, full)
+    return "eager"
+
+
 def _commit_fold():
     from models.demos.blackhole.nc95.tt import gdp
 
@@ -508,14 +538,7 @@ class SpecDecoder:
         return tgt[: a + 1], nxt
 
     def _commit_all(self, a, full=False):
-        if COMMIT_FUSED and all(s.get("fused") for s in self.gdp):
-            if a < self.R - 1 or full:  # all rows accepted: the verify already left that state
-                from models.demos.blackhole.nc95.tt.fused import gdp_commit
-
-                gdp_commit.run(self.gdp, a)
-            return None
-        for s in self.gdp:
-            self._commit(s, a, full)
+        commit_gdp(self.gdp, a, full)  # (all rows accepted, not full: the verify already left that state)
         return None
 
     def _exec(self, key, fn):

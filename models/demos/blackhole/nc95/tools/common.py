@@ -59,14 +59,15 @@ def env_threads(default=32) -> int:
     return int(os.environ.get("NC95_THREADS", default))
 
 
-def serve_open(m, states, decoders=(), seg=None, out=None):
+def serve_open(m, states, decoders=(), seg=None, out=None, rollback=False):
     """N32: the fixed-shape serving open (tt/serving.open_serving: warm every serving program, then forbid
-    program-cache misses) unless NC95_SERVE_OPEN=0 (then None). out: a tool's result dict (gets "serving")."""
+    program-cache misses) unless NC95_SERVE_OPEN=0 (then None). out: a tool's result dict (gets "serving").
+    rollback: a prefix cache (DeviceOps.rollback) will run: warm its program too (tt/serving.warm_rollback)."""
     if os.environ.get("NC95_SERVE_OPEN", "1") == "0":
         return None
     from models.demos.blackhole.nc95.tt.serving import open_serving
 
-    info = open_serving(m, states, [d for d in decoders if d is not None], seg=seg)
+    info = open_serving(m, states, [d for d in decoders if d is not None], seg=seg, rollback=rollback)
     if out is not None:
         out["serving"] = info
     return info

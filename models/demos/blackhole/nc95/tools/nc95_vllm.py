@@ -290,3 +290,15 @@ class NC95ForCausalLM(core.NC95VLLMAdapter):
                     (backend.serving or {}).get("programs"), (backend.serving or {}).get("open_s", 0.0),
                     time.perf_counter() - started)
         return model
+
+
+def _install_request_guard() -> None:
+    """Refuse what nc95 does not serve in vLLM's frontend, as a 400 (tools/nc95_vllm_guard; q38fn's W15 guard)."""
+    from models.demos.blackhole.nc95.tools import nc95_vllm_guard
+
+    if nc95_vllm_guard.install_request_guard():
+        logger.info("nc95: the request guard is installed on the platform's validate_request "
+                    "(structured outputs, non-text input, media placeholder ids -> 400)")
+
+
+_install_request_guard()

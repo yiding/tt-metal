@@ -456,6 +456,21 @@ class Transfers:
         if not rec["ok"]:
             raise RuntimeError(f"NC95_PREFIX_VERIFY failed: {rec}")
 
+    def _verify_small(self, states):
+        """NC95_PREFIX_VERIFY: the small dense K / V caches are equal on every card (one stored replica)"""
+        import torch
+        import ttnn
+
+        rec = {"what": "small"}
+        for j, s in enumerate(states):
+            for nm in ("k", "v"):
+                xs = [ttnn.to_torch(d) for d in ttnn.get_device_tensors(s[nm])]
+                rec[f"{nm}{j}"] = len(xs) == self.mesh.get_num_devices() and all(torch.equal(xs[0], x) for x in xs[1:])
+        rec["ok"] = all(v for k, v in rec.items() if k != "what")
+        self.verify.append(rec)
+        if not rec["ok"]:
+            raise RuntimeError(f"NC95_PREFIX_VERIFY failed: {rec}")
+
     def _save_rows(self, states, rows: int, base=None) -> KVImage:
         import ttnn
 
@@ -466,19 +481,34 @@ class Transfers:
         pairs = [kv_rows.Pair(s["kvp"], s["ik"]) for s in states]
         chunks, shared = [], 0
         reuse = shared_chunks(base, sg.chunk)
+        tv = 0.0  # NC95_PREFIX_VERIFY time, left out of the save timing
         for i, (lo, n) in enumerate(chunk_spans(rows, sg.chunk)):
+            b = sg.pairs[i % 2]
             if i < len(reuse) and reuse[i][2:] == (lo, n):
                 chunks.append(reuse[i])
                 shared += 1
+                if VERIFY:  # the assembled image against the live rows: the shared chunk must equal both cards' rows
+                    t1 = time.perf_counter()
+                    ttnn.synchronize_device(self.mesh)
+                    kv_rows.run([kv_rows.Job(p, lo, b, j * sg.chunk, n) for j, p in enumerate(pairs)])
+                    self._verify("save_shared", b, reuse[i][:2])
+                    tv += time.perf_counter() - t1
                 continue
-            b = sg.pairs[i % 2]
             kv_rows.run([kv_rows.Job(p, lo, b, j * sg.chunk, n) for j, p in enumerate(pairs)])
-            if VERIFY:
+            if VERIFY:  # both cards' live rows (gathered per card) equal: one stored replica is valid
+                t1 = time.perf_counter()
                 self._verify("save", b)
+                tv += time.perf_counter() - t1
             chunks.append((self._d2h_dev0(b.kv), self._d2h_dev0(b.ik), lo, n))
+        if VERIFY:
+            t1 = time.perf_counter()
+            self._verify_small(states)
+            tv += time.perf_counter() - t1
         small = [self._d2h_dev0(t) for s in states for t in (s["k"], s["v"])]
         nb = len(chunks) * sg.nbytes_device() // 2 + sum(tensor_bytes(t) // max(1, _ndev(t)) for s in states for t in (s["k"], s["v"]))
-        self.timings.append(("kv_rows_d2h", nb, time.perf_counter() - t0))
+        self.timings.append(("kv_rows_d2h", nb, time.perf_counter() - t0 - tv))
+        if VERIFY:
+            self.timings.append(("kv_rows_verify", 0, tv))
         self.shared.append((shared, len(chunks)))
         return KVImage(RowsPayload(chunks, small, sg.chunk), rows, nb)
 

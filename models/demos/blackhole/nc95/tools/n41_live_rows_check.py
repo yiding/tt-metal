@@ -10,6 +10,8 @@ Per form and row count, inputs carry tile padding rows (finite junk, or non-fini
   spad     live: S' rows >= 4*ceil(R/4) are S's rows (exact bytes): the padding passes through the write
   opad     live: a read's rows >= 4*ceil(R/4) are the first mixed term's rows rounded to bf16 by the packer
            (compared with the same call's own bytes across runs, and finite when the inputs' padding is finite)
+  RM forms (suffix r, N39 AR rows): y parts / S parts as row-major fp32 [2, 1, rows, D] (the reader zero-fills their
+           tile padding rows); the tile inputs (S streams, z) still carry poisoned padding
   repeat   the live call twice with another program (whole tiles, other data, non-finite padding) in between:
            every byte of every output tile (padding included) equal, i.e. no dependence on DST / L1 history
 
@@ -32,7 +34,8 @@ def main():
     ap.add_argument("--rows", type=int, nargs="*", default=[1, 2, 3, 4, 5, 6, 8, 13, 16])
     ap.add_argument("--forms", nargs="*", default=["w2", "w1", "r2", "w2p", "w2z", "n1", "n1p", "ln", "lnf"],
                     help="w2/w1: write + 2/1 reads, r2: 2 reads, suffix p: y as 2 gathered parts, z: ZParts; "
-                         "n1: resid.norm (one stream), n1p: norm of 2 gathered parts; ln: fused LayerNorm bf16 x, lnf fp32 x")
+                         "n1: resid.norm (one stream), n1p: norm of 2 gathered parts; ln: fused LayerNorm bf16 x, lnf fp32 x; "
+                         "w2pr / w2zr / n1pr: the p / z / n1p forms with the parts row-major (N39 AR rows)")
     ap.add_argument("--pads", nargs="*", default=["finite", "nonfinite"])
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
@@ -57,6 +60,11 @@ def main():
         t = ttnn.from_torch(full.to(torch.bfloat16 if dtype == ttnn.bfloat16 else torch.float32), dtype=dtype,
                             layout=ttnn.TILE_LAYOUT, device=mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         return ttnn.reshape(t, ttnn.Shape([a_, b_, rows, w]), ttnn.Shape([a_, b_, 32, w]))
+
+    def dev_rm(x):
+        """x [a, b, rows, w] fp32 -> device row-major (N39 AR rows parts: no tile padding)"""
+        return ttnn.from_torch(x.float(), dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh,
+                               memory_config=ttnn.DRAM_MEMORY_CONFIG)
 
     def padded(t):
         """every byte of the tile rows as an int tensor [.., 32, w]"""
@@ -87,8 +95,9 @@ def main():
             x = dev_rows(torch.randn(1, 1, rows, D, generator=g) * 2 + 0.3, pad, dt)
             return (x, nw[0], nw[1]), x, 1
         if form.startswith("n1"):
-            parts = 2 if form.endswith("p") else 1
-            S = dev_rows(torch.randn(parts, 1, rows, D, generator=g) * 1.5, pad)
+            parts = 2 if form.endswith(("p", "pr")) else 1
+            x = torch.randn(parts, 1, rows, D, generator=g) * 1.5
+            S = dev_rm(x) if form.endswith("r") else dev_rows(x, pad)
             return (S, nw[0]), S, 1
         S = dev_rows(torch.randn(1, 3, rows, D, generator=g) * torch.tensor([1.0, 3.0, 0.3]).view(1, 3, 1, 1), pad)
         write = form.startswith("w")
@@ -96,11 +105,13 @@ def main():
         fs = [[0.2, 0.5, 0.9], [0.6, 0.1, 0.33]]
         reads = [(fs[r], nw[r]) for r in range(nr)]
         y = None
+        rm = form.endswith("r")
+        parts = (lambda x: dev_rm(x)) if rm else (lambda x: dev_rows(x, pad))
         if write:
-            if form.endswith("p"):
-                y = dev_rows(torch.randn(2, 1, rows, D, generator=g) * 2, pad)
-            elif form.endswith("z"):
-                y = resid.ZParts(dev_rows(torch.randn(2, 1, rows, D, generator=g) * 2, pad),
+            if form.endswith(("p", "pr")):
+                y = parts(torch.randn(2, 1, rows, D, generator=g) * 2)
+            elif form.endswith(("z", "zr")):
+                y = resid.ZParts(parts(torch.randn(2, 1, rows, D, generator=g) * 2),
                                  dev_rows(torch.randn(1, 1, rows, D, generator=g), pad), 0.5)
             else:
                 y = dev_rows(torch.randn(1, 1, rows, D, generator=g) * 2, pad)

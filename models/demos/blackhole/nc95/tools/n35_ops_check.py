@@ -152,7 +152,7 @@ def main():
         # with front rows 0 / > 0 (keep_front), and one that starts past it: (state tokens, prompt tokens)
         for i, (base, Pn) in enumerate(CONT_CASES):
             for l in range(a.lanes):
-                o = 150 * i + 75 * l  # each case and lane its own token stream: no other stored point matches it
+                o = 150 * (i + 1) + 75 * l  # each case and lane its own token stream (not prompts[0]'s either)
                 prefill(l, toks[o: o + base], f"cont base {base}")
                 prefill(l, toks[o: o + Pn], f"cont {base}->{Pn}", want="own")
         # rollback for every verify row a, after a pending (folded) commit; then prefill + a step
@@ -201,6 +201,46 @@ def main():
         # the next turn continues the delivered history (prompt + every emitted token): an own continuation
         prefill(0, prompts[0] + emitted + toks[1600:1630], "turn 2", want="own")
         step([0])
+        # a cached prefill that raises (forced: the packed-cache row write of lane 0's own continuation) is retried
+        # cold by the backend; every lane's tokens equal a run where lane 0 prefilled cold (lane 1 undisturbed)
+        from models.demos.blackhole.nc95.tt.fused import kv_write as KW
+
+        lanes = list(range(a.lanes))
+        X = [toks[2000 + 300 * l: 2300 + 300 * l] for l in lanes]
+        ext = toks[2900:2960]
+        runs = {}
+        for arm in ("cold", "forced"):
+            for l in lanes:
+                cache.forget(l)
+                ops.reset(l)
+            for l in lanes:
+                prefill(l, X[l], f"retry {arm} base")
+            if arm == "cold":
+                cache.forget(0)
+                ops.reset(0)
+                prefill(0, X[0] + ext, "retry cold reference")
+            else:
+                orig, calls = KW.chunk_rows, [0]
+
+                def boom(*args, **kw):
+                    calls[0] += 1
+                    if calls[0] == 1:
+                        raise RuntimeError("N35 ops check: forced failure in a cached prefill")
+                    return orig(*args, **kw)
+
+                KW.chunk_rows = boom
+                try:
+                    prefill(0, X[0] + ext, "retry forced")
+                finally:
+                    KW.chunk_rows = orig
+            for _ in range(3):
+                step(lanes)
+            runs[arm] = {l: list(state[l]["gen"]) for l in lanes}
+        r = {"retries": be.stats["prefill_retries"], "mode": (be.last_prefix or {}).get("mode"),
+             "lanes_equal": {l: runs["cold"][l] == runs["forced"][l] for l in lanes}}
+        out["retry"] = r
+        note("retry check", **r)
+        out["ok"] &= r["retries"] == 1 and r["mode"] == "cold" and all(r["lanes_equal"].values())
     except Exception as e:  # noqa: BLE001 (a miss is the finding)
         out["ok"] = False
         out["error"] = f"{type(e).__name__}: {e}"[:2000]

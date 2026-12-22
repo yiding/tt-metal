@@ -34,6 +34,9 @@ import torch
 CORPUS = "/data/q38fn-ws/validation/nc95-n0/n1/corpus.json"
 
 
+CONT_CASES = [(32, 1569), (33, 1569), (700, 2200), (1000, 2600), (2000, 2600), (2100, 3000)]
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", required=True)
@@ -144,6 +147,12 @@ def main():
             ops.mtp_row(l, P - 1, state[l]["gen"][0], t)  # drafter row P-1 = (token P = t0, the kept hidden)
             note("mtp_row", lane=l)
             prefill(l, prompts[l] + toks[1500:1540], "after mtp_row", want="own")  # an off-grid own continuation
+        # own continuations that start below the small K / V caches' end (2048) and run past it (kv_write.tile_rows),
+        # with front rows 0 / > 0 (keep_front), and one that starts past it: (state tokens, prompt tokens)
+        for base, Pn in CONT_CASES:
+            for l in range(a.lanes):
+                prefill(l, toks[:base], f"cont base {base}")
+                prefill(l, toks[:Pn], f"cont {base}->{Pn}", want="own")
         # rollback for every verify row a, after a pending (folded) commit; then prefill + a step
         for a_ in range(R_):
             for l in range(a.lanes):

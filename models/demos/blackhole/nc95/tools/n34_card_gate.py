@@ -93,6 +93,10 @@ def main():
     ap.add_argument("--fronts-n", type=int, default=48)
     ap.add_argument("--fronts-end", type=int, default=3, help="continuations ending at the source's end (cache-end forms; "
                                                               "miss check only, no cold reference: each is a ~full-context prefill)")
+    ap.add_argument("--allow-misses", action="store_true",
+                    help="diagnostic: misses allowed after the open; fronts still FAILs on any new program and lists "
+                         "every case that added one (new_programs)")
+    ap.add_argument("--recover-len", type=int, default=40000, help="recover scenario prompt (evicting at 262k)")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     P = {p["id"]: p["tokens"] for p in json.load(open(a.prompts))}
@@ -147,6 +151,8 @@ def main():
         st = m.new_state()
         spec, dec = SpecDecoder(m, st), Decoder(m, st)
         serve_open(m, [st], [spec, dec], seg=a.seg, out=out, rollback=True)  # N35: end_turn's rollback program too
+        if a.allow_misses:  # N35 diagnostic: every miss is recorded (entries per fronts case) instead of thrown
+            mesh.set_program_cache_misses_allowed(True)
         seg = a.seg or m.serving["seg"] if getattr(m, "serving", None) else a.seg or m.prefill_seg()
         out["seg"] = seg
         rows_max = m.cache_rows()
@@ -309,6 +315,7 @@ def main():
                      "t0_equal": None if end_case else t0 == t0c, "diff": dd[:12],
                      "cont_s": round(s_c, 3),
                      "entries": int(mesh.num_program_cache_entries()), "l1_small": l1s()}
+                r["new_programs"] = r["entries"] - (out["fronts"][-1]["entries"] if out["fronts"] else e0)
                 out["fronts"].append(r)
                 print("fronts", json.dumps(r), flush=True)
                 if grid and bad:
@@ -316,6 +323,41 @@ def main():
             out["fronts_end"] = {"entries": int(mesh.num_program_cache_entries()), "l1_small": l1s()}
             if out["fronts_end"] != out["fronts_start"]:
                 fail("fronts: program cache / L1_SMALL changed")
+        if "recover" in a.scenarios:
+            # N35: a prefill that fails mid-pass (forced: the 3rd packed-cache row write raises) on an evicting
+            # 262k prompt must give back its DRAM before the table upload, so the next request runs normally
+            from models.demos.blackhole.nc95.tt.fused import kv_write as KW
+
+            Pr = min(a.recover_len, len(src), rows_max - 8)
+            t0c, _, s_cold = cold(src[:Pr])
+            m.reset_state(st)
+            dram0, orig, calls = R.dram_view(mesh), KW.chunk_rows, [0]
+
+            def boom(*args, **kw):
+                calls[0] += 1
+                if calls[0] == 3:
+                    raise RuntimeError("N35 recover: forced failure mid-prefill")
+                return orig(*args, **kw)
+
+            KW.chunk_rows, err = boom, None
+            try:
+                m.prefill(src[:Pr], st, seg=seg, mtp=True)
+            except RuntimeError as e:
+                err = str(e)[:200]
+            finally:
+                KW.chunk_rows = orig
+            m.reset_state(st)
+            dram1 = R.dram_view(mesh)
+            t0r, _, s_r = cold(src[:Pr])
+            emb = getattr(m, "emb_dev", None)
+            r = {"P": Pr, "error": err, "evicts": len(m.evict_log), "resident": bool(getattr(emb, "resident", True)),
+                 "allocated_gb": [dram0["allocated_gb"], dram1["allocated_gb"]], "t0_equal": t0r == t0c,
+                 "cold_s": round(s_cold, 3), "after_s": round(s_r, 3)}
+            out["recover"] = r
+            print("recover", json.dumps(r), flush=True)
+            if not (err and "forced failure" in err and r["resident"] and t0r == t0c
+                    and dram1["allocated_gb"] <= dram0["allocated_gb"]):
+                fail("recover: the request after a failed prefill")
     except Exception as e:
         out["error"] = repr(e)[:600]
         out["ok"] = False

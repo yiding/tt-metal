@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""N35 card check: every tt/prefix_cache.DeviceOps method under SERVING rules (a few card minutes, one block).
+"""N35 card check: every tt/prefix_cache.DeviceOps method under SERVING rules (a few card minutes, blocks 2 + 3).
 
 Three times a prefix-cache path worked in isolation and failed when served (2026-12-22: the N29 pending commit at
 rollback; then the rollback's eager slices, a forbidden program-cache miss). This opens the model the way the vLLM
@@ -27,6 +27,7 @@ import json
 import os
 import sys
 import time
+import traceback
 
 import torch
 
@@ -37,7 +38,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", required=True)
     ap.add_argument("--tp", type=int, default=2)
-    ap.add_argument("--blocks", type=int, nargs="*", default=[0])
+    ap.add_argument("--blocks", type=int, nargs="*", default=[2, 3])  # a GDP and a DSA + MoE block (N34 sims)
     ap.add_argument("--lanes", type=int, default=1, choices=[1, 2])
     ap.add_argument("--max-ctx", type=int, default=16384)
     ap.add_argument("--prompt-len", type=int, default=700)
@@ -169,6 +170,7 @@ def main():
     except Exception as e:  # noqa: BLE001 (a miss is the finding)
         out["ok"] = False
         out["error"] = f"{type(e).__name__}: {e}"[:2000]
+        out["traceback"] = traceback.format_exc()[-4000:]
         print("ERROR", out["error"][:400], flush=True)
     finally:
         out["wall_s"] = round(time.time() - t_all, 1)
